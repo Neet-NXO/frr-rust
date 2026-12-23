@@ -1027,3 +1027,49 @@ fn displays() {
         assert!(s.contains(l), "{l:?} in\n{s}");
     }
 }
+
+#[test]
+fn mib() {
+    use module_api::snmp::Value::{self, *};
+    let mut n = row(FAST);
+    n.run(12);
+    let walk = |n: &Net, r: usize| {
+        let mut o = proto_rt::mib::Objects::default();
+        n.nodes[r].e.mib(&mut o);
+        o.0
+    };
+    let o = walk(&n, 1);
+    // Two routes from the ends. Only the last neighbor asked when we were there.
+    assert_eq!((&o[&vec![1, 1, 0]], &o[&vec![1, 2, 0]]), (&Counter32(2), &Counter32(1)));
+    let of = |o: &BTreeMap<Vec<u32>, Value>, at: &[u32]| -> Vec<Value> {
+        let here = o.iter().filter(|(k, _)| k[0] == at[0] && k[3..] == at[1..]);
+        here.map(|v| v.1.clone()).collect()
+    };
+    let a = |s: &str| Value::from(s.parse::<Ipv4Addr>().unwrap());
+    let none = OctetString(vec![0, 0]);
+    let stat = of(&o, &[2, 10, 0, 1, 2]);
+    assert_eq!(stat[..3], [a("10.0.1.2"), Counter32(0), Counter32(0)]);
+    assert!(matches!(stat[3], Counter32(1..)) && stat[4] == Integer(1), "{stat:?}");
+    assert_eq!(
+        of(&o, &[3, 10, 0, 2, 2]),
+        [a("10.0.2.2"), none.clone(), Integer(1), "".into(), Integer(4), Integer(3), Integer(0), Integer(1), a("10.0.2.2")]
+    );
+    assert_eq!(
+        of(&o, &[4, 10, 0, 2, 3, 0, 0]),
+        [a("10.0.2.3"), none, Integer(2), Counter32(0), Counter32(0)]
+    );
+    // Garbage, and a route that cannot be.
+    n.inject(1, "10.0.1.1:520", &[2, 2, 0, 0, 1]);
+    n.inject(1, "10.0.1.1:520", &response(&[("127.0.0.0/8", 1)]));
+    let o = walk(&n, 1);
+    assert_eq!(of(&o, &[2, 10, 0, 1, 2])[1..3], [Counter32(1), Counter32(1)]);
+    assert_eq!(of(&o, &[4, 10, 0, 1, 1, 0, 0])[3..], [Counter32(1), Counter32(1)]);
+    // What is configured.
+    let more = " passive-interface eth2\n default-information originate\n";
+    let auth = "interface eth1\n ip rip authentication mode md5\n ip rip send version 1\n ip rip receive version 2\n";
+    n.conf(1, &format!("{auth}{FAST}{more}"));
+    let o = walk(&n, 1);
+    let [one, two] = [1, 2].map(|i| of(&o, &[3, 10, 0, i, 2]));
+    assert_eq!([&one[2], &one[4], &one[5], &one[6]], [&Integer(3), &Integer(2), &Integer(2), &Integer(1)]);
+    assert_eq!([&two[2], &two[4], &two[5]], [&Integer(1), &Integer(1), &Integer(3)]);
+}

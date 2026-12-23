@@ -56,6 +56,11 @@ impl From<&str> for Value {
         Value::OctetString(s.into())
     }
 }
+impl From<i32> for Value {
+    fn from(n: i32) -> Value {
+        Value::Integer(n)
+    }
+}
 /// TruthValue: true is 1, false is 2.
 impl From<bool> for Value {
     fn from(b: bool) -> Value {

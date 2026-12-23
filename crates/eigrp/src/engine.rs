@@ -3,6 +3,7 @@
 
 use crate::config::{Dir, IfConf, Instance};
 use crate::dual::{self, Advert, Dest, Event, From, Nbr, Path};
+use crate::mib::{LinkTraffic, Traffic};
 use crate::packet::{self, auth_of, flag, AuthMode, External, Hello, Metric, Op, Packet, Route, Signer, ROUTE_ACTIVE};
 use filter::{unix_time, Filters, KeyChain};
 use module_api::{debug, info, warn};
@@ -135,6 +136,9 @@ impl Neighbor {
     pub fn queued(&self) -> usize {
         self.queue.len()
     }
+    pub fn queued_routes(&self) -> usize {
+        self.queue.iter().map(|i| i.packet.routes.len()).sum()
+    }
     pub fn retries(&self) -> u32 {
         self.queue.front().map_or(0, |i| i.tries.saturating_sub(1))
     }
@@ -197,6 +201,10 @@ pub struct Engine {
     timers: Timers<Timer>,
     rng: Rng,
     batch: RouteBatch,
+    pub(crate) traffic: Traffic,
+    pub(crate) link_traffic: BTreeMap<u32, LinkTraffic>,
+    /// When we have last told that a packet was not authentic.
+    complained: Option<Instant>,
     pub out: Vec<Out>,
 }
 
@@ -255,12 +263,19 @@ impl Engine {
             timers: Timers::default(),
             rng,
             batch: RouteBatch::new(vrf),
+            traffic: Traffic::default(),
+            link_traffic: BTreeMap::new(),
+            complained: None,
             out: vec![],
         }
     }
 
     pub fn deadline(&self) -> Option<Instant> {
         self.timers.next()
+    }
+    /// The number of the last change of the topology.
+    pub fn serial(&self) -> u64 {
+        self.serial
     }
     pub fn name(&self, ifindex: u32) -> &str {
         self.links.get(&ifindex).map_or("?", |l| &l.info.name)
@@ -301,6 +316,7 @@ impl Engine {
             }
         }
         self.links = links;
+        self.link_traffic.retain(|i, _| self.links.contains_key(i));
         let mut resync = vec![];
         let mut relearn = new_filters || old.weights != conf.weights;
         for (i, l) in &self.links {
@@ -651,6 +667,10 @@ impl Engine {
             None => return,
         };
         let data = p.encode(Some(sign));
+        self.traffic.count(p, false);
+        let t = self.link_traffic.entry(ifindex).or_default();
+        let c = &mut t.sent[(p.seq == 0) as usize][to.is_some() as usize];
+        *c = c.wrapping_add(1);
         self.out.push(Out::Send { ifindex, src: l.addr, to, data });
     }
 
@@ -701,6 +721,9 @@ impl Engine {
                     self.wait_for(n, Item { packet: p.clone(), first: Some(now), tries: 1 }, now);
                 }
             } else {
+                if up.len() > 1 {
+                    self.link_traffic.entry(ifindex).or_default().exceptions += 1;
+                }
                 up.into_iter().for_each(|n| self.enqueue(n, p.clone(), now));
             }
         }
@@ -732,7 +755,10 @@ impl Engine {
         for _ in 1..i.tries {
             rto = (rto * 3 / 2).min(MAX_RTO);
         }
-        x.retransmits += (i.tries > 1) as u64;
+        if i.tries > 1 {
+            x.retransmits += 1;
+            self.link_traffic.entry(n.0).or_default().again += 1;
+        }
         let mut p = (*i.packet).clone();
         // FRR only listens to a neighbor whose first packet has confirmed its own.
         if p.flags & flag::INIT != 0 && x.greeted {
@@ -780,6 +806,9 @@ impl Engine {
     }
 
     fn down(&mut self, n: Nbr, why: &str, now: Instant) {
+        if self.up.contains(&n) {
+            self.notify_down(n);
+        }
         if self.neighbors.remove(&n).is_some() {
             info!("eigrp {}: neighbor {} ({}) is down: {why}", self.asn, n.1, self.name(n.0));
             self.timers.cancel(&Timer::Hold(n));
@@ -850,10 +879,17 @@ impl Engine {
             let (mode, id) = auth_of(data);
             let key = l.chain.as_ref().and_then(|c| c.accept(id, unix_time()));
             if mode != l.mode || !key.is_some_and(|k| packet::verify(data, Signer { mode, id, secret: &k.secret, source: src })) {
-                return bad("authentication failed");
+                bad("authentication failed");
+                // Whoever sends them must not make us send as many.
+                if self.complained.is_none_or(|t| now - t >= Duration::from_secs(1)) {
+                    self.complained = Some(now);
+                    self.notify_bad_auth(n);
+                }
+                return;
             }
         }
         self.log_packet("recv", p.op, &p, n);
+        self.traffic.count(&p, true);
         self.handle(n, &p, multicast, now);
         self.commit(now);
     }
@@ -873,6 +909,7 @@ impl Engine {
         let Some(x) = self.neighbors.get_mut(&n) else { return };
         if p.flags & flag::CONDITIONAL != 0 && multicast && x.expects.take() != Some(p.seq) {
             // It comes again for us alone.
+            self.link_traffic.entry(n.0).or_default().unexpected += 1;
             return;
         }
         let this = (p.seq, hash(p));
@@ -883,6 +920,9 @@ impl Engine {
         if first {
             if x.greeted {
                 info!("eigrp {}: neighbor {} ({}) is down: peer restarted", self.asn, n.1, self.name(n.0));
+                if self.up.contains(&n) {
+                    self.notify_down(n);
+                }
                 self.forget(n, now);
                 let old = self.neighbors.remove(&n).unwrap();
                 let new = Neighbor { hold: old.hold, version: old.version, greeted: true, last: Some(this), ..Neighbor::new(now) };
@@ -1080,6 +1120,7 @@ impl Engine {
         }
         if !lost.is_empty() {
             warn!("eigrp {}: {p} is stuck in active", self.asn);
+            lost.iter().for_each(|n| self.notify_stuck(&p, *n));
             self.reset(|n| lost.contains(n), "stuck in active", now);
         }
     }
