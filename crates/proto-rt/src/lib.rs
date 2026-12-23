@@ -9,6 +9,7 @@
 pub mod auth;
 pub mod cli;
 pub mod ifaces;
+pub mod mib;
 pub mod rng;
 pub mod service;
 pub mod sock;

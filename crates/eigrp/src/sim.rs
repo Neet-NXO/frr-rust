@@ -697,3 +697,86 @@ fn nonsense() {
     assert_eq!(t.nodes[0].e.neighbors.len(), n);
     t.nodes[0].e.out.clear();
 }
+
+#[test]
+fn mib() {
+    use module_api::snmp::Value::{self, *};
+    let mut t = line();
+    let walk = |t: &Net, n: usize| {
+        let mut o = proto_rt::mib::Objects::default();
+        t.nodes[n].e.mib("default", t.now, &mut o);
+        o.0
+    };
+    let bytes = |b: &[u8]| OctetString(b.to_vec());
+    let text = |s: &str| Value::from(s);
+    let row = |o: &BTreeMap<Vec<u32>, Value>, table: u32, index: &[u32]| -> BTreeMap<u32, Value> {
+        let of = |(k, v): (&Vec<u32>, &Value)| (k[0] == table && k[1..3] == [1, 1] && k[4..] == *index).then(|| (k[3], v.clone()));
+        o.iter().filter_map(of).collect()
+    };
+    let o = walk(&t, 1);
+    assert_eq!(o[&vec![1, 1, 1, 2, 0]], text("default"));
+    // The traffic is what was seen on the wire.
+    let mine = |f: &dyn Fn(&Packet) -> bool| Counter32(t.log.iter().filter(|l| l.0 == 1 && f(&l.3)).count() as u32);
+    let r = row(&o, 2, &[0, 1]);
+    assert_eq!(r.keys().copied().collect::<Vec<_>>(), (2..24).collect::<Vec<_>>());
+    assert_eq!(r[&2], Gauge32(2));
+    assert_eq!(r[&3], mine(&|p| p.op == Op::Hello && p.ack == 0));
+    assert_eq!(r[&5], mine(&|p| p.op == Op::Update));
+    assert_eq!(r[&11], mine(&|p| p.op == Op::Hello && p.ack != 0));
+    assert!(matches!((&r[&4], &r[&6], &r[&12]), (Counter32(1..), Counter32(1..), Counter32(1..))));
+    assert_eq!((&r[&17], &r[&18]), (&Integer(1), &bytes(&t.nodes[1].e.id.octets())));
+    assert_eq!((&r[&19], &r[&22]), (&Counter32(3), &Gauge32(0)));
+    let (Counter64(head), Counter64(next)) = (&r[&20], &r[&21]) else { panic!() };
+    assert!(head < next);
+    // The stub behind the neighbor, and a network of our own.
+    let r = row(&o, 3, &[0, 1, 1, 4, 10, 0, 100, 0, 24]);
+    let what = [Integer(2), Integer(2), Gauge32(1), Gauge32(30720), text("Internal"), Integer(1), bytes(&[10, 0, 2, 3]), Integer(1), bytes(&[10, 0, 2, 3])];
+    let what = what.into_iter().chain([text("eth2"), Gauge32(30720), Gauge32(28160), Counter64(30720), Counter64(30720), Counter64(28160)]);
+    assert_eq!(r, (5..).zip(what).collect());
+    let r = row(&o, 3, &[0, 1, 1, 4, 10, 0, 1, 0, 24]);
+    assert_eq!((&r[&9], &r[&12], &r[&13], &r[&14]), (&text("Connected"), &Integer(0), &text(""), &text("eth1")));
+    // The neighbors.
+    let r = row(&o, 4, &[0, 1, 1]);
+    assert_eq!(r.keys().copied().collect::<Vec<_>>(), (2..14).collect::<Vec<_>>());
+    let again = t.nodes[1].e.neighbors[&(2, v4("10.0.2.3"))].retransmits as u32;
+    assert_eq!((&r[&3], &r[&4], &r[&9], &r[&12]), (&bytes(&[10, 0, 2, 3]), &Integer(2), &Gauge32(0), &Counter32(again)));
+    assert!(matches!(r[&5], Gauge32(10..=15)) && matches!(&r[&6], OctetString(s) if s.len() == 8 && s.starts_with(b"00:00:0")), "{r:?}");
+    // The interfaces.
+    let r = row(&o, 5, &[0, 1, 2]);
+    assert_eq!(r.keys().copied().collect::<Vec<_>>(), (3..24).collect::<Vec<_>>());
+    assert_eq!((&r[&3], &r[&11], &r[&20], &r[&22], &r[&23]), (&Gauge32(1), &Gauge32(5), &Counter32(again), &Integer(1), &text("")));
+    let sent = |seq: bool, all: bool| Counter32(t.log.iter().filter(|l| l.0 == 1 && l.1 == 2 && (l.3.seq != 0) == seq && l.2.is_none() == all).count() as u32);
+    assert_eq!([&r[&13], &r[&14], &r[&15], &r[&16]], [&sent(false, true), &sent(true, true), &sent(false, false), &sent(true, false)]);
+
+    // Nobody answers the query for a route that is gone.
+    t.check = false;
+    t.dead.insert(2);
+    let short = "router eigrp 1\n network 10.0.0.0/8\n timers active-time 10\n";
+    let auth = "interface eth1\n ip authentication mode eigrp 1 md5\n ip authentication key-chain eigrp 1 K\n";
+    t.conf(1, short);
+    t.add(&[1, 200], short);
+    t.run(secs(6));
+    t.log.clear();
+    t.change(3, 2, short, |i| i.oper_up = false);
+    t.run(secs(3));
+    let lost = [0, 1, 1, 4, 10, 0, 200, 0, 24];
+    let o = walk(&t, 1);
+    let r = row(&o, 3, &lost);
+    assert_eq!((&r[&5], &r[&6], &r[&7]), (&Integer(1), &Integer(2), &Gauge32(0)));
+    let r = row(&o, 2, &[0, 1]);
+    assert_eq!((&r[&2], &r[&22]), (&Gauge32(3), &Gauge32(1)));
+    let r = row(&o, 5, &[0, 1, 2]);
+    assert!(matches!(&r[&20], Counter32(n) if *n > again) && matches!((&r[&4], &r[&10]), (Gauge32(1..), Gauge32(1..))), "{r:?}");
+    t.run(secs(3));
+    let o = walk(&t, 1);
+    assert_eq!(row(&o, 3, &lost)[&6], Integer(1));
+    // The one who has asked us is reminded that we are still waiting ourselves.
+    assert_eq!(row(&o, 2, &[0, 1])[&16], Counter32(1));
+    assert_eq!(row(&walk(&t, 3), 2, &[0, 1])[&15], Counter32(1));
+    // Authentication. Nobody is there any more who knows the key.
+    t.conf(1, &format!("{auth}{short}"));
+    t.run(secs(40));
+    let o = walk(&t, 1);
+    let r = row(&o, 5, &[0, 1, 1]);
+    assert_eq!((&r[&3], &r[&22], &r[&23]), (&Gauge32(0), &Integer(2), &text("K")));
+}

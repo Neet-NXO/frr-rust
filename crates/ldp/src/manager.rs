@@ -118,6 +118,7 @@ pub struct Manager {
     next_token: u64,
     timers: Timers<Timer>,
     hub: Arc<SyncHub>,
+    start: Instant,
 }
 
 const COMMANDS: &[Command] = {
@@ -498,6 +499,11 @@ impl Protocol for Manager {
     type Input = ();
     const NAME: &'static str = "ldp";
     const COMMANDS: &'static [Command] = COMMANDS;
+    const MIB: Option<&'static [u32]> = Some(crate::mib::ROOT);
+
+    fn mib(&self, now: Instant, o: &mut proto_rt::mib::Objects) {
+        self.ldp.mib(self.start, now, o);
+    }
 
     fn wants(l: &ConfigLine) -> bool {
         Config::wants(l) || l.line.starts_with("debug mpls ldp ")
@@ -544,6 +550,7 @@ impl Protocol for Manager {
             tokens: HashMap::new(),
             next_token: 0,
             timers: Timers::default(),
+            start: Instant::now(),
             hub: ctx.services().get::<SyncHub>().unwrap_or_default(),
         })
     }

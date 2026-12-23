@@ -14,6 +14,15 @@ EIGRP for IPv4 (RFC 7868). Corresponds to FRR's `eigrpd`, with the same commands
   in both directions, all K values, MD5 and HMAC-SHA-256 with key chains, VRFs.
 - Changes of filters, summaries and metrics take effect without losing neighbors.
 
+## SNMP
+
+CISCO-EIGRP-MIB of all instances (a VRF is a VPN, 0 the default one), and its notifications:
+authentication failure (at most one per second), stuck in active, neighbor down. Written from
+the definition of the MIB; FRR returns constants for most of it, so that there is nothing to
+compare with. The topology table has room for one path per prefix: the best. Always 0 are the
+input queue, pacing, conditional receive and suppressed acknowledgements, which do not exist
+here. With HMAC-SHA-256 `cEigrpAuthMode` is missing, because the MIB has no number for it.
+
 ## Structure
 
 `dual.rs` is the algorithm for one destination, `engine.rs` the protocol without input and
