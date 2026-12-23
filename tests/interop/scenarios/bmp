@@ -1,0 +1,48 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.11 description first
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.2 remote-as 65000
+ bmp targets T
+  bmp monitor ipv4 unicast pre-policy
+  bmp monitor ipv4 unicast post-policy
+  bmp monitor ipv4 unicast loc-rib
+  bmp connect 10.0.0.30 port 5000 min-retry 500 max-retry 1000
+ exit
+ address-family ipv4 unicast
+  network 10.99.0.0/16
+  neighbor 10.0.0.11 soft-reconfiguration inbound
+  neighbor 10.0.0.11 route-map R in
+  neighbor 10.0.0.2 soft-reconfiguration inbound
+ exit-address-family
+exit
+ip prefix-list L permit 10.0.0.0/8 le 24
+route-map R permit 10
+ match ip address prefix-list L
+ set metric 7
+---
+peer 11
+peer 12
+peer 2
+send 11 10.1.0.0/16 med=3 comm=1:2
+send 11 172.16.0.0/16
+send 12 10.1.0.0/16 path=65012,5
+send 12 10.2.0.0/16
+send 2 10.3.0.0/16 lp=200 orig=1.2.3.4 cluster=5.6.7.8
+eor 11
+settle
+collector 30 5000
+sleep 4
+dump tables at the start
+send 11 10.4.0.0/16
+send 11 172.16.0.0/16 med=5
+withdraw 11 10.1.0.0/16
+withdraw 12 10.2.0.0/16
+send 2 10.1.0.0/16 lp=300
+dump changes
+notify 12 6 2
+close 2
+dump sessions end

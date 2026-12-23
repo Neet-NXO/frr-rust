@@ -30,6 +30,8 @@ send 2 10.10.0.0/16 lp=300 path=7,8 med=3
 send 2 10.11.0.0/16 orig=10.0.0.1 path=1
 send 13 10.12.0.0/16 path=65013,5
 send 12 10.1.0.0/16 path=65012,100
+# The older of two equal eBGP paths wins.
+sleep 0.3
 send 13 10.1.0.0/16 path=65013
 send 12 10.13.0.0/16 aigp=5 otc=77 nh=10.0.0.20
 dump routes
