@@ -235,8 +235,10 @@ impl Engine {
         if before != state {
             a.state = state;
             a.since = now;
-            a.last_flap = now;
-            a.flaps += 1;
+            if up {
+                a.last_flap = now;
+                a.flaps += 1;
+            }
         }
         let differs = |o: &Adj| o.says.addrs4 != a.says.addrs4 || o.says.addrs6 != a.says.addrs6 || o.says.globals6 != a.says.globals6 || o.mt != a.mt || o.mac != a.mac;
         let changed = up && old.as_ref().is_some_and(differs);
@@ -290,7 +292,7 @@ impl Engine {
                 let at = self.now + 500;
                 let ids: Vec<LspId> = self.lv(l).db.keys().copied().collect();
                 if let Some(c) = self.circuits.get_mut(&i) {
-                    c.lv(l).srm.extend(ids.into_iter().map(|k| (k, at)));
+                    c.lv(l).srm.extend(ids.into_iter().map(|k| (k, (at, false))));
                 }
                 self.timers.set_min(T::Tx(i, l), at);
             } else {
