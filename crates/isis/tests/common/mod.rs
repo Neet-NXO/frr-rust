@@ -28,6 +28,7 @@ impl PartialOrd for Flight {
 }
 
 pub struct Node {
+    pub traps: Vec<module_api::snmp::Trap>,
     pub e: Engine,
     pub fib: BTreeMap<Prefix, RouteAttrs>,
     pub labels: BTreeMap<u32, LabelAction>,
@@ -62,9 +63,20 @@ impl Net {
         let mut e = Engine::new(VrfId::DEFAULT, self.now, 1_700_000_000_000, 1000 + i as u64);
         e.set_hostname(&format!("r{}", i + 1));
         e.set_router_id(Some((0x01010101 * (i as u32 + 1)).into()));
-        self.nodes.push(Node { e, fib: BTreeMap::new(), labels: BTreeMap::new(), links: BTreeMap::new(), bfd: BTreeSet::new() });
+        self.nodes.push(Node { e, fib: BTreeMap::new(), labels: BTreeMap::new(), links: BTreeMap::new(), bfd: BTreeSet::new(), traps: vec![] });
         self.configure(i, conf);
         i
+    }
+
+    /// Another process takes the place of this router.
+    pub fn replace(&mut self, i: usize, conf: &str) {
+        let mut e = Engine::new(VrfId::DEFAULT, self.now, 1_700_000_000_000, self.now);
+        e.set_hostname(&format!("r{}", i + 1));
+        let n = &mut self.nodes[i];
+        n.links.values().for_each(|l| e.set_link(l.clone()));
+        n.e = e;
+        n.fib.clear();
+        self.configure(i, conf);
     }
 
     pub fn configure(&mut self, i: usize, conf: &str) {
@@ -153,6 +165,7 @@ impl Net {
                 }
                 Out::Reserve(a, n) => self.nodes[i].e.sr_reserved(a, n),
                 Out::Release(..) => {}
+                Out::Trap(t) => self.nodes[i].traps.push(t),
                 Out::Labels(v) => {
                     for (l, a) in v {
                         match a {

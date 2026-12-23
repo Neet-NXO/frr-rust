@@ -1,6 +1,7 @@
 //! What makes an engine a module: configuration, commands and services.
 
 use crate::cfg::{Schema, Tree};
+use crate::mib::{self, Mib, Slot};
 use crate::rt::{self, Handle, Running};
 use bfd_api::{Bfd, BfdClient, BfdEvent, SessionKey, SessionParams};
 use filter::Filters;
@@ -29,6 +30,10 @@ pub trait Protocol: Clone + Send + Sync + 'static {
     fn run(p: &mut Self::Proc, w: &[&str], now: crate::timer::Ms) -> Option<String>;
     /// The router's configured name, which is not ours to keep.
     fn hostname(_p: &mut Self::Proc, _name: Option<String>, _now: crate::timer::Ms) {}
+    /// What SNMP shows of it.
+    fn mib(&self) -> Vec<Mib<Self::Proc>> {
+        vec![]
+    }
     /// We are about to be stopped, and started again at once.
     fn restarting(_p: &mut Self::Proc, _now: crate::timer::Ms) {}
 }
@@ -37,6 +42,8 @@ pub struct Inst<P: Protocol> {
     p: P,
     ctx: Context,
     state: Mutex<State<P>>,
+    /// For SNMP, which outlives a run of the protocol.
+    engine: Slot<P::Proc>,
 }
 
 struct State<P: Protocol> {
@@ -51,11 +58,16 @@ struct State<P: Protocol> {
 impl<P: Protocol> Inst<P> {
     pub fn new(p: P, ctx: Context) -> Inst<P> {
         let state = State { tree: Tree::default(), filters: Arc::default(), confs: vec![], hostname: None, watch: vec![], running: None };
-        Inst { p, ctx, state: Mutex::new(state) }
+        Inst { p, ctx, state: Mutex::new(state), engine: Slot::default() }
     }
 
     fn state(&self) -> MutexGuard<'_, State<P>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_running(&self, st: &mut State<P>, r: Option<Running<P::Proc>>) {
+        *self.engine.lock().unwrap_or_else(PoisonError::into_inner) = r.as_ref().map(|r| r.handle().clone());
+        st.running = r;
     }
 
     fn apply(&self, st: &mut State<P>) -> Result<(), String> {
@@ -69,14 +81,14 @@ impl<P: Protocol> Inst<P> {
             if let Some(r) = &st.running {
                 let _ = r.handle().post(|p, now| P::apply(p, vec![], now));
             }
-            st.running = None;
+            self.set_running(st, None);
             st.confs = confs;
             return Ok(());
         }
         if st.running.is_none() {
             let r = Running::start(&self.ctx, self.ctx.module(), |h| self.p.make(&self.ctx, h)).map_err(|e| e.to_string())?;
             st.watch = self.p.watch(&self.ctx, r.handle());
-            st.running = Some(r);
+            self.set_running(st, Some(r));
             self.name(st);
         }
         st.confs = confs.clone();
@@ -176,7 +188,11 @@ impl<P: Protocol> Instance for Inst<P> {
         if let Some(r) = st.running.as_ref().filter(|_| why == Stop::Restart) {
             let _ = r.handle().post(P::restarting);
         }
-        st.running = None;
+        self.set_running(&mut st, None);
+    }
+
+    fn mib(&self) -> Option<Arc<dyn module_api::snmp::Mib>> {
+        mib::serve(self.p.mib(), &self.engine)
     }
 }
 

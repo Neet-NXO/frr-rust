@@ -32,6 +32,7 @@ pub enum Out {
     Labels(Vec<(u32, Option<rib_api::LabelAction>)>),
     /// The RIB may forget what our predecessor had installed.
     Sweep,
+    Trap(module_api::snmp::Trap),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -805,6 +806,7 @@ impl Engine {
             _ => IfState::Waiting,
         };
         f.changes += 1;
+        let old = f.state;
         f.state = state;
         if state == IfState::Loopback || f.passive {
             if state == IfState::Waiting {
@@ -813,6 +815,7 @@ impl Engine {
                 f.state = IfState::Dr;
                 f.dr = me;
             }
+            self.if_changed(id, old);
             self.dirty = true;
             return;
         }
@@ -820,6 +823,7 @@ impl Engine {
             let at = self.now + f.dead();
             self.timers.set(T::Wait(id), at);
         }
+        self.if_changed(id, old);
         self.ldp_start(id);
         let hello = self.restart_iface(id);
         self.timers.set(T::Hello(id), hello);
@@ -856,10 +860,12 @@ impl Engine {
         }
         let Some(f) = self.ifs.get_mut(&id) else { return };
         f.nbrs.clear();
+        let old = f.state;
         f.state = IfState::Down;
         (f.dr, f.bdr) = (0, 0);
         f.acks.clear();
         f.flood.clear();
+        self.if_changed(id, old);
         self.timers.cancel(T::Hello(id));
         self.timers.cancel(T::Wait(id));
         self.timers.cancel(T::Ack(id));

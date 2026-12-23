@@ -52,6 +52,8 @@ telnet 不加密，不要在不可信的网络上开放。
 
 模块从 `Instance::mib` 返回自己的 MIB（通常用 `module_api::snmp::Objects` 组成），用 `snmp::trap` 发送通知。内核路由表（IP-FORWARD-MIB）由 `snmpd` 自己提供，这里不重复。
 
+OSPF、OSPFv3、IS-IS 提供 OSPF-MIB、OSPFV3-MIB、ISIS-MIB 及其通知，只显示默认 VRF 的第一个实例，与 FRR 相同。对比脚本为 `tools/interop_snmp.py`，其中列出了有意与 FRR 不同之处。
+
 ## 只检查，不生效
 
 `configure private` 里的 `commit check`、`configuration check FILE` 和 `frr -C` 另起一个进程，在独立的网络命名空间里运行全部模块并应用这份配置，因此每条语句由真正执行它的代码判断，进程结束后不留痕迹。命名空间里没有真实的接口和邻居，只在运行时才能发现的问题（例如端口被占用）查不出来。
