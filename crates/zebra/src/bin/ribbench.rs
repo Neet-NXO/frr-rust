@@ -4,9 +4,16 @@
 //! network. Routes have five next hops (neighbors), spread evenly.
 //!
 //!   ribbench [IPV4-ROUTES] [IPV6-ROUTES] [distinct attribute sets]
+//!   ribbench host [ROUTES]
+//!
+//! `host` uses the routes of FRR's `sharp install routes`, consecutive /32s, and
+//! reports the kernel's verdict on each route as zebra does to sharpd, to
+//! compare the two; see tools/frr-zebra-bench.sh.
 
 use rib_api::*;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zebra::{Handle, Options, Zebra};
 
@@ -62,13 +69,14 @@ fn prefixes(v4: usize, v6: usize) -> Vec<Prefix> {
 }
 
 fn main() {
-    let a: Vec<usize> = std::env::args().skip(1).map(|a| a.parse().expect("a number")).collect();
+    let host = std::env::args().nth(1).as_deref() == Some("host");
+    let a: Vec<usize> = std::env::args().skip(1 + host as usize).map(|a| a.parse().expect("a number")).collect();
     let (v4, v6) = (a.first().copied().unwrap_or(1_500_000), a.get(1).copied().unwrap_or(0));
     let sets = a.get(2).copied().unwrap_or(NEIGHBORS);
     assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0, "needs root");
     Command::new("ip").args(["link", "set", "lo", "up"]).status().expect("ip");
 
-    let all = prefixes(v4, v6);
+    let all = if host { (0..v4 as u32).map(|i| Prefix::v4((20 << 24) + i, 32)).collect() } else { prefixes(v4, v6) };
     let z = Zebra::start(Options::default()).expect("start");
     let h = z.handle();
     conf(&h, "interface up0 type veth peer up1");
@@ -81,14 +89,23 @@ fn main() {
     // The neighbors' addresses are reached through a route, as with iBGP.
     conf(&h, "ip route 192.0.2.0/24 10.0.0.2");
     conf(&h, "ip route 192.0.2.0/24 10.0.1.2 250");
-    let c = h.connect(Proto::Bgp, Box::new(|_| {})).unwrap();
+    let reported = Arc::new(AtomicUsize::new(0));
+    let r = reported.clone();
+    let count = move |e| {
+        if let RibEvent::FibResult { installed, .. } = e {
+            r.fetch_add(installed.len(), Ordering::Relaxed);
+        }
+    };
+    let c = h.connect(Proto::Bgp, Box::new(count)).unwrap();
+    c.subscribe(Subscription { fib_results: host, ..Default::default() }).unwrap();
     let (rss0, slab0) = (rss_mib("VmRSS"), slab_mib());
     println!("{} routes, {NEIGHBORS} next hops, {sets} attribute sets", all.len());
 
     let submit = |shift: usize| {
         for (n, chunk) in all.chunks(5000).enumerate() {
             let mut b = RouteBatch::with_capacity(VrfId::DEFAULT, chunk.len());
-            let k = (n + shift) % sets;
+            // As with sharpd, one neighbor after the other.
+            let k = (if host { n * NEIGHBORS / all.len().div_ceil(5000) } else { n } + shift) % sets;
             let mut attrs = |v6: bool| {
                 let gw = if v6 { format!("2001:db8::{}", k % NEIGHBORS + 2) } else { format!("192.0.2.{}", k % NEIGHBORS + 1) };
                 b.attrs(RouteAttrs::new(NextHopGroup::gateway(gw.parse().unwrap()), 20).metric((k / NEIGHBORS) as u32))
@@ -111,6 +128,10 @@ fn main() {
     std::thread::sleep(Duration::from_millis(200));
     println!("{:<34} {:.1} MiB (peak {:.1} MiB)", "process memory for the routes", rss_mib("VmRSS") - rss0, rss_mib("VmHWM") - rss0);
     println!("{:<34} {:.1} MiB", "kernel memory for the routes", slab_mib() - slab0);
+
+    if host {
+        assert_eq!(reported.load(Ordering::Relaxed), all.len());
+    }
 
     let t = Instant::now();
     submit(0);

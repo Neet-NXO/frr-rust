@@ -1247,7 +1247,8 @@ impl Server {
     fn write_config(&self) -> Result<String, String> {
         let path = self.opt.config.as_ref().ok_or("no configuration file given at start")?;
         let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, self.conf.render())
+        path.parent().map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|_| std::fs::write(&tmp, self.conf.render()))
             .and_then(|_| std::fs::rename(&tmp, path))
             .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(format!("Configuration saved to {}\n", path.display()))

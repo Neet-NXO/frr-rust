@@ -371,6 +371,61 @@ fn graceful_restart() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn interfaces_of_all_kinds() {
+    if !isolate() || !have_vrf() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, "vrf RED\n table auto\ninterface d0\n type dummy\n mac-address 02:00:00:00:00:01\ninterface bond0\n type bond 802.3ad\ninterface d1\n type dummy\n shutdown\n master bond0");
+    conf(&h, "interface br0 vrf RED\n type bridge\n ip address 10.5.0.1/24\ninterface d0.7\n type vlan 7 parent d0\n master br0\ninterface vx9\n type vxlan 9 local 10.0.0.1\n master br0\ninterface mv0\n type macvlan parent d0\n ip address 10.6.0.1/32");
+    let all = ip("-d link");
+    for x in ["vrf table 1001", "802.3ad", "vlan protocol 802.1Q id 7", "vxlan id 9 local 10.0.0.1", "macvlan mode bridge", "02:00:00:00:00:01"] {
+        assert!(all.contains(x), "{x}: {all}");
+    }
+    let members = ip("link show master br0");
+    assert!(members.contains("d0.7@d0") && members.contains("vx9"), "{members}");
+    assert!(ip("link show master bond0").contains("d1"));
+    assert!(ip("route show table 1001").contains("10.5.0.0/24 dev br0"));
+    assert!(h.run("show ip route").unwrap().contains("10.6.0.1/32"));
+
+    // A child goes and comes back with its parent.
+    ip("link del d0");
+    eventually("recreated", || {
+        let l = ip("link");
+        !l.contains("d0.7@") && !l.contains("mv0@")
+    });
+    wait();
+    let c = h.run("show running-config").unwrap();
+    assert!(!c.contains("interface d0\n") && c.contains("interface d0.7") && c.contains("interface mv0"), "{c}");
+    ip("link add d0 type dummy");
+    eventually("children", || ip("link show master br0").contains("d0.7@d0") && ip("addr").contains("10.6.0.1/32"));
+}
+
+/// More changes than the event queue holds.
+#[test]
+fn recovers_from_lost_events() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    let (c, _rx) = bgp(&h);
+    let mut b = RouteBatch::new(VrfId::DEFAULT);
+    let a = b.attrs(RouteAttrs::new(NextHopGroup::gateway("10.0.1.2".parse().unwrap()), 20));
+    (0..1000).for_each(|i| b.add(Prefix::v4((50 << 24) | i << 8, 24), a));
+    c.submit(b).unwrap();
+    eventually("installed", || ip("route show proto bgp").lines().count() == 1000);
+    // Tampering that is not announced looks the same as an announcement lost:
+    // routes of ours that we do not know, and foreign ones.
+    ip("route add 60.0.0.0/8 via 10.0.1.2 proto 186 metric 20");
+    for i in 0..200 {
+        ip(&format!("route del 50.0.{i}.0/24"));
+    }
+    conf(&h, "resync");
+    eventually("repaired", || ip("route show proto bgp").lines().count() == 1000 && ip("route show 60.0.0.0/8").is_empty());
+}
+
 /// Random routes, link flaps and vandalism; then kernel and RIB must agree with
 /// what was asked for.
 #[test]
@@ -419,6 +474,7 @@ fn converges_after_chaos() {
                     ip_ok(&format!("route del {}", l.split(' ').next().unwrap()));
                 }
             }
+            (3, _) => conf(&h, "resync"),
             (0, _) => conf(&h, "no ip route 192.0.2.0/24 10.0.1.2"),
             (5, _) => {
                 ip("link set a0 up");
