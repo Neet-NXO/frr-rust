@@ -10,6 +10,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 pub struct Core;
+pub const NAME: &str = "core";
 
 #[derive(Default)]
 struct Running {
@@ -46,9 +47,18 @@ const COMMANDS: &[Command] = {
     ]
 };
 
+/// Apply `log ...` statements in another process.
+pub fn set_log(text: &str) -> Result<(), String> {
+    let l: Vec<_> = text.lines().map(|l| (false, l.to_string())).collect();
+    logging::set(targets(&l)?)
+}
+
 impl Module for Core {
+    fn uses_rib(&self) -> bool {
+        false
+    }
     fn name(&self) -> &'static str {
-        "core"
+        NAME
     }
     fn commands(&self) -> &'static [Command] {
         COMMANDS
@@ -222,7 +232,7 @@ impl Instance for Running {
         writeln!(out, "stdout: {}", t.stdout.map_or("off".into(), |l| l.to_string()))?;
         writeln!(out, "syslog: {}", t.syslog.map_or("off".into(), |l| l.to_string()))?;
         writeln!(out, "file: {}\n", t.file.map_or("off".into(), |(p, l)| format!("{} {l}", p.display())))?;
-        for l in logging::recent() {
+        for l in logging::all() {
             writeln!(out, "{l}")?;
         }
         Ok(())

@@ -1,6 +1,6 @@
 [package]
 name = "frr"
-description = "All of FRR in one process, and its command line"
+description = "The FRR program: guards the processes of the protocols, and has the command line"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 module-api = { path = "../module-api" }
 filter = { path = "../filter" }
+bfd-api = { path = "../bfd-api" }
+ldp-api = { path = "../ldp-api" }
 zebra = { path = "../zebra" }
 ospf = { path = "../ospf" }
 libc = "0.2"
@@ -21,3 +23,7 @@ path = "src/bin/frr.rs"
 [[bin]]
 name = "vtysh"
 path = "src/bin/vtysh.rs"
+
+[[test]]
+name = "processes"
+harness = false

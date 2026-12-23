@@ -1,13 +1,19 @@
 [Unit]
-Description=FRR routing suite, all protocols in one process
+Description=FRR routing suite
 After=network-pre.target systemd-sysctl.service
 Before=network.target
 Wants=network.target
 
 [Service]
 Type=notify
-# Routes stay in the kernel while the process is replaced, and are taken over again.
+# The management process says when the configuration is loaded.
+NotifyAccess=all
+# The main process ends the others in the right order.
+KillMode=mixed
+# Routes stay in the kernel while the program is replaced, and are taken over again.
 ExecStart=/usr/sbin/frr -f /etc/frr/frr.conf -r -g 120
+# A protocol that dies is started again by the main process.
+OOMPolicy=continue
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=1

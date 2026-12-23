@@ -103,7 +103,8 @@ impl Schema {
             let rest = &w[1..];
             let old = kids.clone();
             let key = self.key(rest);
-            if self.levels.iter().any(|p| matches(p, rest).is_some()) {
+            let leveled = self.levels.iter().any(|p| matches(p, rest).is_some());
+            if leveled {
                 for n in kids.iter_mut() {
                     if let Some(l) = self.other_level(&n.line, &key) {
                         n.line = l;
@@ -112,7 +113,7 @@ impl Schema {
             }
             kids.retain(|n| {
                 let nw = words(&n.line);
-                !(self.key(&nw) == key || nw.starts_with(rest))
+                !(self.key(&nw) == key || nw.starts_with(rest) || leveled && self.key(&nw).starts_with(&key))
             });
             if self.negative.iter().any(|p| matches(p, rest).is_some()) && !kids.iter().any(|n| n.line == norm) {
                 kids.push(Node { line: norm, kids: vec![] });

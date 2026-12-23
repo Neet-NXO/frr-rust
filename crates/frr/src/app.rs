@@ -1,0 +1,219 @@
+//! The command line options, and what each kind of process does.
+
+use crate::child::{self, ServiceDef};
+use crate::guard::{self, Env, Guard, MGMT};
+use crate::host::{notify, Options, Processes};
+use crate::{core, logging, server, Host};
+use module_api::{error, info, Module};
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+Usage: frr [options]
+Runs all routing protocols, each in a process of its own that is started again
+if it dies. Command line: vtysh
+
+  -f FILE    configuration (default /etc/frr/frr.conf)
+  -s PATH    socket for vtysh (default /run/frr/vtysh.sock)
+  -R DIR     sockets between the processes (default: that of -s, with \".d\" for
+             `.sock`, or /run/frr)
+  -d DIR     state that survives restarts (default /var/lib/frr)
+  -g SECS    keep the routes of the previous run for this long while protocols
+             start; those not announced again by then are removed (default 0)
+  -r         leave the routes in the kernel at exit
+  -x NAME    do not start this module; can be repeated
+  -l         list the modules
+
+SIGHUP makes the configuration file the running configuration, SIGUSR1 opens the
+log files again.";
+
+pub struct Args {
+    pub config: PathBuf,
+    pub state_dir: PathBuf,
+    pub socket: PathBuf,
+    pub run_dir: PathBuf,
+    pub graceful: u64,
+    pub retain: bool,
+    without: Vec<String>,
+    list: bool,
+    /// Which child this process is.
+    child: Option<String>,
+}
+
+fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut a = Args {
+        config: "/etc/frr/frr.conf".into(),
+        state_dir: "/var/lib/frr".into(),
+        socket: "/run/frr/vtysh.sock".into(),
+        run_dir: "/run/frr".into(),
+        graceful: 0,
+        retain: false,
+        without: vec![],
+        list: false,
+        child: None,
+    };
+    let (mut socket, mut run_dir) = (None, None);
+    while let Some(o) = it.next() {
+        let mut v = || it.next().ok_or(format!("{o} needs a value"));
+        match o.as_str() {
+            "-f" => a.config = v()?.into(),
+            "-s" => socket = Some(PathBuf::from(v()?)),
+            "-R" => run_dir = Some(PathBuf::from(v()?)),
+            "-d" => a.state_dir = v()?.into(),
+            "-g" => a.graceful = v()?.parse().map_err(|_| "-g needs a number of seconds")?,
+            "-r" => a.retain = true,
+            "-x" => a.without.push(v()?),
+            "-l" => a.list = true,
+            "--child" => a.child = Some(v()?),
+            "-h" | "--help" => return Err(String::new()),
+            _ => return Err(format!("unknown option {o}")),
+        }
+    }
+    if let Some(s) = &socket {
+        a.run_dir = s.with_extension("d");
+        a.socket = s.clone();
+    }
+    if let Some(d) = run_dir {
+        if socket.is_none() {
+            a.socket = d.join("vtysh.sock");
+        }
+        a.run_dir = d;
+    }
+    Ok(a)
+}
+
+/// The whole program. `modules` in the order in which they start, `core` first.
+pub fn main(modules: impl Fn(&Args) -> Vec<Box<dyn Module>>, services: &'static [ServiceDef]) -> ExitCode {
+    let a = match parse(std::env::args().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{}{USAGE}", if e.is_empty() { e.clone() } else { format!("frr: {e}\n\n") });
+            return ExitCode::from(if e.is_empty() { 0 } else { 2 });
+        }
+    };
+    let mut all = modules(&a);
+    if a.list {
+        all.iter().for_each(|m| println!("{}", m.name()));
+        return ExitCode::SUCCESS;
+    }
+    if let Some(x) = a.without.iter().find(|x| !all.iter().any(|m| m.name() == **x)) {
+        eprintln!("frr: no module {x}; see frr -l");
+        return ExitCode::from(2);
+    }
+    all.retain(|m| !a.without.iter().any(|x| x == m.name()));
+    guard::block_signals();
+    guard::set_retain(a.retain);
+    logging::init();
+    let r = match a.child.clone() {
+        None => run_guard(&a, &all, services),
+        Some(name) => {
+            guard::offer_to_oom_killer();
+            let env = Env { run_dir: a.run_dir.clone(), state_dir: a.state_dir.clone(), restarted: std::env::var_os("FRR_RESTARTED").is_some() };
+            title(&name);
+            if name == MGMT {
+                module_api::context::set_process_name("mgmt");
+                run_management(&a, all, env)
+            } else if let Some(m) = all.into_iter().find(|m| m.name() == name) {
+                module_api::context::set_process_name(m.name());
+                child::run(m, env, services)
+            } else {
+                Err(format!("no module {name}"))
+            }
+        }
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            error!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// As `ps` and `top` show it.
+fn title(name: &str) {
+    if let Ok(n) = std::ffi::CString::new(format!("frr-{name}")) {
+        unsafe { libc::prctl(libc::PR_SET_NAME, n.as_ptr()) };
+    }
+}
+
+fn run_guard(a: &Args, all: &[Box<dyn Module>], services: &[ServiceDef]) -> Result<(), String> {
+    let modules: Vec<String> = all.iter().map(|m| m.name()).filter(|n| *n != core::NAME).map(str::to_string).collect();
+    let services = services.iter().filter(|s| modules.iter().any(|m| m == s.owner)).map(|s| (s.name.into(), s.owner.into())).collect();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    Guard { run_dir: a.run_dir.clone(), args, vtysh: a.socket.clone(), modules, services }.run()
+}
+
+fn run_management(a: &Args, all: Vec<Box<dyn Module>>, env: Env) -> Result<(), String> {
+    let vtysh = env.listener("vtysh").ok_or("not started by the main process")?;
+    let listener = env.listener(MGMT).ok_or("not started by the main process")?;
+    let processes = Processes { listener, run_dir: env.run_dir, local: vec![core::NAME], resume: env.restarted };
+    let opt = Options { config: a.config.clone(), state_dir: a.state_dir.clone() };
+    // The start can take long, and the main process may want to stop meanwhile.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("start".into())
+        .spawn(move || {
+            let r = Host::start(all, opt, Some(processes)).and_then(|(host, _)| {
+                server::serve(vtysh, host.clone()).map_err(|e| e.to_string())?;
+                Ok(host)
+            });
+            if r.is_ok() {
+                info!("ready");
+                notify("READY=1");
+            }
+            let failed = r.is_err();
+            let _ = tx.send(r);
+            if failed {
+                unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    let mut host: Option<std::sync::Arc<Host>> = None;
+    loop {
+        match guard::next_signal(None) {
+            Some(libc::SIGHUP) => {
+                if host.is_none() {
+                    host = rx.try_recv().ok().and_then(Result::ok);
+                }
+                // Not started yet: the file is only just being read.
+                let Some(h) = &host else { continue };
+                match std::fs::read_to_string(&h.opt.config) {
+                    Ok(t) => {
+                        h.archive(&h.running().render());
+                        h.replace(&t).iter().for_each(|e| error!("reload: {e}"));
+                        info!("reloaded {}", h.opt.config.display());
+                    }
+                    Err(e) => error!("{}: {e}", h.opt.config.display()),
+                }
+            }
+            Some(libc::SIGUSR1) => logging::reopen(),
+            Some(libc::SIGTERM) => break,
+            _ => {}
+        }
+    }
+    match rx.try_recv() {
+        Ok(Err(e)) => Err(e),
+        // Not by returning: threads that hang must not keep the process.
+        _ => std::process::exit(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directories() {
+        let p = |a: &str| {
+            let a = parse(a.split_whitespace().map(str::to_string)).unwrap();
+            (a.socket.display().to_string(), a.run_dir.display().to_string())
+        };
+        assert_eq!(p(""), ("/run/frr/vtysh.sock".into(), "/run/frr".into()));
+        assert_eq!(p("-s /tmp/a.sock"), ("/tmp/a.sock".into(), "/tmp/a.d".into()));
+        assert_eq!(p("-R /x"), ("/x/vtysh.sock".into(), "/x".into()));
+        assert_eq!(p("-R /x -s /y"), ("/y".into(), "/x".into()));
+        assert!(parse(["-g".to_string()].into_iter()).is_err());
+    }
+}

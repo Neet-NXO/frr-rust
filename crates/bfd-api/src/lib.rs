@@ -26,6 +26,8 @@
 //!
 //! Protocols can be tested with [`mock::MockBfd`].
 
+pub mod ipc;
+
 use rib_api::VrfId;
 use std::fmt;
 use std::net::IpAddr;
@@ -47,11 +49,23 @@ pub struct SessionKey {
 impl SessionKey {
     /// For a neighbor on a connected network (UDP port 3784).
     pub fn single_hop(peer: IpAddr, ifindex: u32, vrf: VrfId) -> SessionKey {
-        SessionKey { peer, local: None, ifindex, vrf, multihop: false }
+        SessionKey {
+            peer,
+            local: None,
+            ifindex,
+            vrf,
+            multihop: false,
+        }
     }
     /// For a neighbor that may be routers away (UDP port 4784).
     pub fn multihop(peer: IpAddr, local: IpAddr, vrf: VrfId) -> SessionKey {
-        SessionKey { peer, local: Some(local), ifindex: 0, vrf, multihop: true }
+        SessionKey {
+            peer,
+            local: Some(local),
+            ifindex: 0,
+            vrf,
+            multihop: true,
+        }
     }
     pub fn local(mut self, a: IpAddr) -> SessionKey {
         self.local = Some(a);
@@ -157,7 +171,14 @@ impl Diag {
     pub fn from_wire(v: u8) -> Diag {
         use Diag::*;
         [
-            None, ControlExpired, EchoFailed, NeighborDown, ForwardingReset, PathDown, ConcatenatedPathDown, AdminDown,
+            None,
+            ControlExpired,
+            EchoFailed,
+            NeighborDown,
+            ForwardingReset,
+            PathDown,
+            ConcatenatedPathDown,
+            AdminDown,
             ReverseConcatenatedPathDown,
         ]
         .get(v as usize)
@@ -254,16 +275,32 @@ pub mod mock {
         }
         /// Sessions asked for, by any client.
         pub fn sessions(&self) -> Vec<(SessionKey, SessionParams)> {
-            self.0.lock().unwrap().sessions.iter().map(|((_, k), (p, _))| (*k, p.clone())).collect()
+            self.0
+                .lock()
+                .unwrap()
+                .sessions
+                .iter()
+                .map(|((_, k), (p, _))| (*k, p.clone()))
+                .collect()
         }
         /// Change the state of every session to `peer` and tell the clients.
         pub fn set(&self, peer: IpAddr, state: SessionState) {
             let i = &mut *self.0.lock().unwrap();
             for ((c, key), (_, s)) in i.sessions.iter_mut().filter(|((_, k), _)| k.peer == peer) {
                 let previous = std::mem::replace(s, state);
-                let diag = if state == SessionState::Down { Diag::ControlExpired } else { Diag::None };
+                let diag = if state == SessionState::Down {
+                    Diag::ControlExpired
+                } else {
+                    Diag::None
+                };
                 if previous != state {
-                    i.sinks.get_mut(c).unwrap()(BfdEvent { key: *key, state, previous, diag, remote_control_plane_independent: false });
+                    i.sinks.get_mut(c).unwrap()(BfdEvent {
+                        key: *key,
+                        state,
+                        previous,
+                        diag,
+                        remote_control_plane_independent: false,
+                    });
                 }
             }
         }
@@ -291,7 +328,11 @@ pub mod mock {
             let state = SessionState::Down;
             i.sessions.insert((self.0, key), (params, state));
             i.sinks.get_mut(&self.0).unwrap()(BfdEvent {
-                key, state, previous: state, diag: Diag::None, remote_control_plane_independent: false,
+                key,
+                state,
+                previous: state,
+                diag: Diag::None,
+                remote_control_plane_independent: false,
             });
             Ok(())
         }
@@ -313,7 +354,9 @@ pub mod mock {
     fn mock() {
         let (tx, rx) = std::sync::mpsc::channel();
         let bfd = MockBfd::new();
-        let c = bfd.connect("test", Box::new(move |e| tx.send(e).unwrap())).unwrap();
+        let c = bfd
+            .connect("test", Box::new(move |e| tx.send(e).unwrap()))
+            .unwrap();
         let peer = "192.0.2.1".parse().unwrap();
         let key = SessionKey::single_hop(peer, 3, VrfId::DEFAULT);
         c.register(key, SessionParams::default()).unwrap();

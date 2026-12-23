@@ -47,14 +47,14 @@ impl<K: Ord + Clone, V: Clone + PartialEq> Owned<K, V> {
     pub fn get(&self, k: &K) -> Option<&V> {
         self.0.get(k)?.first().map(|o| &o.1)
     }
+    pub fn owners(&self, k: &K) -> Vec<Proto> {
+        self.0.get(k).map_or(vec![], |e| e.iter().map(|o| o.0 .0).collect())
+    }
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&K, &V)> {
         self.0.iter().filter_map(|(k, e)| Some((k, &e.first()?.1)))
     }
     pub fn range(&self, r: impl std::ops::RangeBounds<K>) -> impl Iterator<Item = (&K, &V)> {
         self.0.range(r).filter_map(|(k, e)| Some((k, &e.first()?.1)))
-    }
-    pub fn len(&self) -> usize {
-        self.0.len()
     }
 }
 
@@ -161,6 +161,6 @@ mod tests {
         assert_eq!(o.get(&1), Some(&"other"));
         assert!(!o.set(A, &2, None));
         assert!(o.set(B, &1, None));
-        assert_eq!(o.len(), 0);
+        assert!(o.0.is_empty());
     }
 }

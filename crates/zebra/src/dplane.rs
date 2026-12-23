@@ -1,6 +1,7 @@
 //! The thread that writes routes and next hop objects into the kernel.
 
 use crate::nl::{self, MsgBuf, Msgs, NlSock};
+use crate::fpm::Tap;
 use rib_api::{Prefix, Proto};
 use std::fs::File;
 use std::io;
@@ -64,7 +65,7 @@ impl Drop for CompatMode {
     }
 }
 
-pub fn run(mut sock: NlSock, rx: Receiver<Batch>, mut done: impl FnMut(Done)) {
+pub fn run(mut sock: NlSock, rx: Receiver<Batch>, tap: &Tap, mut done: impl FnMut(Done)) {
     let compat = CompatMode::open();
     while let Ok(mut b) = rx.recv() {
         if b.keys.is_empty() {
@@ -82,6 +83,7 @@ pub fn run(mut sock: NlSock, rx: Receiver<Batch>, mut done: impl FnMut(Done)) {
             crate::log!("writing routes to the kernel: {e}");
             (vec![], true)
         });
+        tap.push(b.msgs.buf);
         done(Done { keys: b.keys, errors, lost });
     }
 }
