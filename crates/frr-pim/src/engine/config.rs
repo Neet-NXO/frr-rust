@@ -1,7 +1,7 @@
 //! What can be configured, with FRR's defaults.
 
 use rib_api::Prefix;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,6 +18,70 @@ pub enum Spt {
 pub enum RpRange {
     Prefix(Prefix),
     List(String),
+}
+
+/// Which of our addresses a candidate uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AddrSelect {
+    Address(IpAddr),
+    /// The highest on this interface.
+    Interface(String),
+    /// The highest on loopback interfaces.
+    Loopback,
+    Any,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateBsr {
+    pub prio: u8,
+    pub source: AddrSelect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateRp {
+    pub prio: u8,
+    pub interval: u32,
+    pub source: AddrSelect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoRpConfig {
+    /// Listen to a mapping agent.
+    pub discovery: bool,
+    /// RPs we announce.
+    pub announce: BTreeMap<IpAddr, BTreeSet<RpRange>>,
+    pub announce_scope: u8,
+    pub announce_interval: u16,
+    pub announce_holdtime: Option<u16>,
+    /// Be a mapping agent.
+    pub mapping: Option<AddrSelect>,
+    pub discovery_scope: u8,
+    pub discovery_interval: u16,
+    pub discovery_holdtime: u16,
+}
+
+impl Default for AutoRpConfig {
+    fn default() -> AutoRpConfig {
+        AutoRpConfig {
+            discovery: true,
+            announce: BTreeMap::new(),
+            announce_scope: 31,
+            announce_interval: 60,
+            announce_holdtime: None,
+            mapping: None,
+            discovery_scope: 31,
+            discovery_interval: 60,
+            discovery_holdtime: 180,
+        }
+    }
+}
+
+/// RPs in IPv6 group addresses (RFC 3956).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmbeddedConfig {
+    pub on: bool,
+    pub list: Option<String>,
+    pub limit: Option<u32>,
 }
 
 /// `router pim` and `router pim6`.
@@ -42,6 +106,11 @@ pub struct Config {
     pub rps: BTreeSet<(IpAddr, RpRange)>,
     /// Warn at this number of groups on an interface.
     pub watermark: Option<u16>,
+    pub cand_bsr: Option<CandidateBsr>,
+    pub cand_rp: Option<CandidateRp>,
+    pub cand_rp_groups: BTreeSet<Prefix>,
+    pub autorp: AutoRpConfig,
+    pub embedded: EmbeddedConfig,
 }
 
 impl Default for Config {
@@ -63,6 +132,11 @@ impl Default for Config {
             dm_list: None,
             rps: BTreeSet::new(),
             watermark: None,
+            cand_bsr: None,
+            cand_rp: None,
+            cand_rp_groups: BTreeSet::new(),
+            autorp: AutoRpConfig::default(),
+            embedded: EmbeddedConfig::default(),
         }
     }
 }

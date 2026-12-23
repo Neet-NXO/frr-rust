@@ -114,6 +114,8 @@ pub struct Group {
     pub kind: Kind,
     pub rp: Option<IpAddr>,
     pub rp_is_me: bool,
+    /// The RP is part of the group's address.
+    pub embedded: bool,
     /// The way to the RP.
     pub rpf: Rpf,
     /// Interfaces that the configuration forbids for the group.
@@ -312,6 +314,7 @@ impl Engine {
     /// that follow from it.
     pub fn settle(&mut self) {
         loop {
+            self.bsr_route();
             if std::mem::take(&mut self.rps_changed) {
                 self.update_all_rps();
             }
@@ -504,6 +507,9 @@ impl Engine {
         if self.groups.get(&g).is_some_and(|e| e.star.is_none() && e.sources.is_empty()) {
             let e = self.groups.remove(&g).expect("exists");
             if let Some(rp) = e.rp {
+                if e.embedded {
+                    self.count_embedded(Some(rp), None);
+                }
                 self.untrack(rp);
             }
         }

@@ -10,6 +10,8 @@
 //! kernel were last told, and sends the difference. There are no incremental
 //! updates that could drift.
 
+mod autorp;
+mod bsr;
 pub mod config;
 mod gm;
 mod hello;
@@ -22,6 +24,8 @@ mod assert;
 #[cfg(test)]
 mod sim;
 
+pub use autorp::{AnnouncedRp, AutoRpState};
+pub use bsr::*;
 pub use config::*;
 pub use gm::*;
 pub use hello::Neighbor;
@@ -91,6 +95,8 @@ pub trait Io {
     fn track(&mut self, addr: IpAddr, on: bool);
     /// Join a group as a host does, or leave it.
     fn host_join(&mut self, ifindex: u32, group: IpAddr, source: Option<IpAddr>, on: bool) -> Result<(), String>;
+    /// From UDP port 496 to the same port.
+    fn send_autorp(&mut self, ifindex: u32, src: IpAddr, dst: IpAddr, ttl: u8, data: &[u8]);
     /// Follow a neighbor with BFD, or stop; [`Engine::bfd_down`] tells of a failure.
     fn bfd(&mut self, _ifindex: u32, _local: IpAddr, _peer: IpAddr, _on: Option<&BfdConfig>) {}
 }
@@ -107,6 +113,10 @@ pub enum Match {
 /// Named filters, which are configured outside of the multicast protocols.
 pub trait Filters {
     fn prefix_list(&self, name: &str, p: rib_api::Prefix) -> Match;
+    /// All rules of a list, in order: the range, and whether it is permitted.
+    fn prefix_list_rules(&self, _name: &str) -> Vec<(rib_api::Prefix, bool)> {
+        vec![]
+    }
     /// Extended access list for a source and group. `None` if there is no such list.
     fn access_list(&self, name: &str, s: IpAddr, g: IpAddr) -> Option<bool>;
     /// Route map with match on group, source, and interface.
@@ -203,6 +213,8 @@ enum Key {
     Sg(IpAddr, IpAddr),
     GmIf(u8),
     Gm(u8, IpAddr),
+    Bsr,
+    AutoRp,
 }
 
 pub struct Engine {
@@ -234,6 +246,8 @@ pub struct Engine {
     pub rps: rp::RpSet,
     out: jp::Queue,
     proxy_dirty: bool,
+    pub bsr: Bsr,
+    pub autorp: AutoRpState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,6 +283,8 @@ impl Engine {
             rps: Default::default(),
             out: Default::default(),
             proxy_dirty: false,
+            bsr: Bsr::new(),
+            autorp: Default::default(),
         }
     }
 
@@ -350,6 +366,8 @@ impl Engine {
                 Key::Sg(s, g) => self.sg_timer(s, g),
                 Key::GmIf(v) => self.gm_if_timer(v),
                 Key::Gm(v, g) => self.gm_timer(v, g),
+                Key::Bsr => self.bsr_timer(),
+                Key::AutoRp => self.autorp_timer(),
             }
         }
         self.settle();
@@ -360,8 +378,12 @@ impl Engine {
     pub fn link(&mut self, l: Link) {
         let i = l.ifindex;
         if self.links.get(&i) != Some(&l) {
-            self.links.insert(i, l);
+            let addrs = self.links.insert(i, l).map(|o| (o.up, o.addrs)) != self.links.get(&i).map(|l| (l.up, l.addrs.clone()));
             self.sync_vif(i);
+            if addrs && (self.conf.cand_bsr.is_some() || self.conf.cand_rp.is_some()) {
+                self.candidates_changed();
+                self.settle();
+            }
         }
     }
     pub fn link_gone(&mut self, ifindex: u32) {
@@ -494,6 +516,14 @@ impl Engine {
         match ty {
             pim::REGISTER => return self.register_received(v, src, dst, body),
             pim::REGISTER_STOP => return self.register_stop_received(v, src, body),
+            // Unicast, from anywhere.
+            pim::CANDIDATE_RP => {
+                if let Some(m) = pim::CandidateRp::decode(body) {
+                    self.candidate_received(m);
+                    self.settle();
+                }
+                return;
+            }
             _ if !pim_on || x.conf.passive => return,
             pim::HELLO => return self.hello_received(v, src, body),
             _ => {}
@@ -502,7 +532,6 @@ impl Engine {
             x.stats.errors += 1;
             return;
         }
-        let _ = flags;
         match ty {
             pim::JOIN_PRUNE => match pim::JoinPrune::decode(body) {
                 Some(m) => self.jp_received(v, src, m),
@@ -510,6 +539,10 @@ impl Engine {
             },
             pim::ASSERT => match pim::Assert::decode(body) {
                 Some(m) => self.assert_received(v, src, m),
+                None => x.stats.errors += 1,
+            },
+            pim::BOOTSTRAP => match pim::Bootstrap::decode(body) {
+                Some(m) => self.bsm_received(v, src, dst, flags, m),
                 None => x.stats.errors += 1,
             },
             _ => {}

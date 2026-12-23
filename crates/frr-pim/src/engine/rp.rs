@@ -23,7 +23,8 @@ pub struct RpEntry {
 #[derive(Default)]
 pub struct RpSet {
     pub bsr: BTreeMap<Prefix, IpAddr>,
-    pub autorp: BTreeMap<Prefix, IpAddr>,
+    /// RPs from group addresses, and how many groups use each.
+    pub embedded: BTreeMap<IpAddr, u32>,
 }
 
 impl Engine {
@@ -43,9 +44,34 @@ impl Engine {
         self.rp_entry_for(g).map(|e| e.rp)
     }
 
+    /// FF7x:0RLL:prefix:group, where the RP is prefix::R.
+    fn embedded_rp(&self, g: IpAddr) -> Option<IpAddr> {
+        let c = &self.conf.embedded;
+        let IpAddr::V6(a) = g else { return None };
+        let s = a.segments();
+        if !c.on || s[0] & 0xfff0 != 0xff70 || s[1] >> 12 != 0 {
+            return None;
+        }
+        let (id, len) = (s[1] >> 8 & 15, s[1] as u8);
+        if id == 0 || len == 0 || len > 64 {
+            return None;
+        }
+        if c.list.as_ref().is_some_and(|l| !self.permits(l, g)) {
+            return None;
+        }
+        let net = Prefix::v6((u128::from(a) >> 32 & u64::MAX as u128) << 64, len);
+        let IpAddr::V6(net) = net.addr() else { return None };
+        let rp = IpAddr::V6(Ipv6Addr::from(u128::from(net) | id as u128));
+        let full = c.limit.is_some_and(|l| self.rps.embedded.len() as u64 >= l as u64);
+        (!full || self.rps.embedded.contains_key(&rp)).then_some(rp)
+    }
+
     /// The most specific range wins. At the same length, the configuration is
     /// preferred to what others say.
     pub fn rp_entry_for(&self, g: IpAddr) -> Option<RpEntry> {
+        if let Some(rp) = self.embedded_rp(g) {
+            return Some(RpEntry { rp, range: RpRange::Prefix(Prefix::host(g)), source: RpSource::Embedded });
+        }
         let mut best: Option<(u8, RpSource, IpAddr, RpRange)> = None;
         let mut offer = |len: u8, source: RpSource, rp: IpAddr, range: RpRange| {
             let better = match &best {
@@ -67,9 +93,12 @@ impl Engine {
                 _ => {}
             }
         }
-        for (set, source) in [(&self.rps.bsr, RpSource::Bsr), (&self.rps.autorp, RpSource::AutoRp)] {
-            for (p, rp) in set.iter().filter(|x| x.0.contains(g)) {
-                offer(p.len(), source, *rp, RpRange::Prefix(*p));
+        for (p, rp) in self.rps.bsr.iter().filter(|x| x.0.contains(g)) {
+            offer(p.len(), RpSource::Bsr, *rp, RpRange::Prefix(*p));
+        }
+        for (rp, r) in &self.autorp.learned {
+            if let Some(len) = autorp::covers(&r.ranges, g) {
+                offer(len, RpSource::AutoRp, *rp, RpRange::Prefix(Prefix::new(g, len)));
             }
         }
         best.map(|(_, source, rp, range)| RpEntry { rp, range, source })
@@ -85,6 +114,19 @@ impl Engine {
         all.into_iter().for_each(|g| self.update_rp(g));
     }
 
+    pub(super) fn count_embedded(&mut self, old: Option<IpAddr>, new: Option<IpAddr>) {
+        if let Some(n) = new {
+            *self.rps.embedded.entry(n).or_default() += 1;
+        }
+        if let Some(o) = old {
+            let n = self.rps.embedded.get_mut(&o).expect("counted");
+            *n -= 1;
+            if *n == 0 {
+                self.rps.embedded.remove(&o);
+            }
+        }
+    }
+
     fn blocked(&self, g: IpAddr) -> VifSet {
         let any = self.any();
         self.active().filter(|v| self.filtered(v.vif, any, g)).fold(0, |s, v| s | bit(v.vif))
@@ -92,9 +134,17 @@ impl Engine {
 
     pub(super) fn update_rp(&mut self, g: IpAddr) {
         let kind = self.kind_of(g);
-        let rp = if kind == Kind::Asm { self.rp_for(g) } else { None };
+        let entry = if kind == Kind::Asm { self.rp_entry_for(g) } else { None };
+        let rp = entry.as_ref().map(|e| e.rp);
+        let embedded = entry.is_some_and(|e| e.source == RpSource::Embedded);
         let me = rp.is_some_and(|r| self.is_me(r));
         let blocked = self.blocked(g);
+        let Some(e) = self.groups.get_mut(&g) else { return };
+        if e.embedded != embedded || embedded && e.rp != rp {
+            let was = e.rp.filter(|_| e.embedded);
+            e.embedded = embedded;
+            self.count_embedded(was, rp.filter(|_| embedded));
+        }
         let Some(e) = self.groups.get_mut(&g) else { return };
         let old = (e.kind, e.rp, e.rp_is_me, e.blocked);
         if old == (kind, rp, me, blocked) {

@@ -94,6 +94,7 @@ impl Engine {
             // random delay for the Hello, and the Hello before any other message.
             self.hello_now(v);
             self.bfd_one(v, src);
+            self.bsm_to_neighbor(v, src);
             if restarted {
                 self.neighbor_restarted(v, src);
             }

@@ -57,6 +57,9 @@ impl Io for Hands {
     fn mfc_count(&mut self, s: IpAddr, g: IpAddr) -> Option<Counters> {
         self.0.borrow().mfc.get(&(s, g)).map(|m| m.count)
     }
+    fn send_autorp(&mut self, ifindex: u32, src: IpAddr, dst: IpAddr, ttl: u8, data: &[u8]) {
+        self.send(SendTo { ifindex, src, dst, proto: 17, ttl }, data);
+    }
     fn host_join(&mut self, ifindex: u32, g: IpAddr, s: Option<IpAddr>, on: bool) -> Result<(), String> {
         let j = &mut self.0.borrow_mut().joined;
         assert!(if on { j.insert((ifindex, g, s)) } else { j.remove(&(ifindex, g, s)) });
@@ -197,7 +200,9 @@ impl Net {
     fn transmit(&mut self, r: usize, to: SendTo, data: &[u8]) {
         if to.dst.is_multicast() {
             for x in self.on(to.ifindex).into_iter().filter(|x| *x != r) {
-                if to.proto == pim::PROTO {
+                if to.proto == 17 {
+                    self.r[x].e.autorp_packet(to.ifindex, to.src, data);
+                } else if to.proto == pim::PROTO {
                     self.r[x].e.pim_packet(to.ifindex, to.src, to.dst, data);
                 } else {
                     self.r[x].e.gm_packet(to.ifindex, to.src, to.dst, true, data);
@@ -699,4 +704,123 @@ fn igmp_configuration() {
     assert!(n.r[2].k.borrow().joined.is_empty());
     n.run(10);
     assert!(!n.data(1, s, ip("232.9.9.9")).contains_key(&4));
+}
+
+fn cand_bsr(e: &mut Engine, prio: u8) {
+    e.conf.cand_bsr = Some(CandidateBsr { prio, source: AddrSelect::Loopback });
+    e.candidates_changed();
+}
+fn cand_rp(e: &mut Engine, prio: u8, groups: &[&str]) {
+    e.conf.cand_rp = Some(CandidateRp { prio, interval: 60, source: AddrSelect::Loopback });
+    e.conf.cand_rp_groups = groups.iter().map(|g| g.parse().unwrap()).collect();
+    e.candidates_changed();
+}
+impl Net {
+    fn rps(&self, g: &str) -> Vec<Option<IpAddr>> {
+        self.r.iter().map(|r| r.e.rp_for(ip(g))).collect()
+    }
+}
+
+#[test]
+fn bootstrap() {
+    let mut n = Net::new(LINE, |_| ());
+    cand_bsr(&mut n.r[0].e, 64);
+    cand_bsr(&mut n.r[2].e, 100);
+    cand_rp(&mut n.r[1].e, 192, &[]);
+    cand_rp(&mut n.r[0].e, 192, &["239.1.0.0/16"]);
+    n.run(30_000);
+    let (r0, r1, r2) = (Some(Net::addr(LO, 0)), Some(Net::addr(LO, 1)), Some(Net::addr(LO, 2)));
+    assert!(n.r.iter().all(|r| r.e.bsr.addr == r2), "{:?}", n.r.iter().map(|r| (r.e.bsr.state, r.e.bsr.addr)).collect::<Vec<_>>());
+    assert_eq!(n.r[2].e.bsr.state, BsrState::Elected);
+    n.run(30_000);
+    assert_eq!(n.rps("239.1.1.1"), [r0; 3]);
+    assert_eq!(n.rps("239.2.1.1"), [r1; 3]);
+    // It is used.
+    let (s, g) = (ip("10.0.1.100"), ip("239.2.1.1"));
+    n.members(4, g, Member::Include);
+    n.run(100);
+    smooth(&n.stream(1, s, g, 20), 4);
+    // Equal priority: the hash decides, the same everywhere.
+    cand_rp(&mut n.r[2].e, 192, &[]);
+    n.run(30_000);
+    let x = n.rps("239.2.1.1");
+    assert!(x[0].is_some() && x.iter().all(|y| *y == x[0]), "{x:?}");
+    // The preferred one: a lower number.
+    cand_rp(&mut n.r[2].e, 10, &[]);
+    n.r[2].e.conf.cand_rp.as_mut().unwrap().prio = 10;
+    n.run(130_000);
+    assert_eq!(n.rps("239.2.1.1"), [r2; 3]);
+    // The BSR gives up, the other candidate takes over.
+    n.r[2].e.conf.cand_bsr = None;
+    n.r[2].e.candidates_changed();
+    n.run(200_000);
+    assert!(n.r.iter().all(|r| r.e.bsr.addr == r0));
+    assert_eq!(n.rps("239.2.1.1"), [r2; 3]);
+    // An RP withdraws.
+    n.r[2].e.conf.cand_rp = None;
+    n.r[2].e.candidates_changed();
+    n.run(20_000);
+    assert_eq!(n.rps("239.2.1.1"), [r1; 3]);
+    // And one vanishes.
+    n.r[0].e.conf.cand_rp = None;
+    n.r[0].e.bsr.rp = None;
+    n.run(400_000);
+    assert_eq!(n.rps("239.1.1.1"), [r1; 3]);
+    // The last one is gone, too.
+    n.r[1].e.conf.cand_rp = None;
+    n.r[1].e.candidates_changed();
+    n.run(30_000);
+    assert_eq!(n.rps("239.1.1.1"), [None; 3]);
+}
+
+#[test]
+fn bootstrap_for_a_late_router() {
+    let mut n = Net::new(LINE, |_| ());
+    cand_bsr(&mut n.r[0].e, 64);
+    cand_rp(&mut n.r[0].e, 192, &[]);
+    n.r[2].e.configure_if("eth3", |c| c.pim = false);
+    n.run(100_000);
+    assert_eq!(n.rps("239.1.1.1"), [Some(Net::addr(LO, 0)), Some(Net::addr(LO, 0)), None]);
+    n.r[2].e.configure_if("eth3", |c| c.pim = true);
+    n.run(6_000);
+    assert_eq!(n.rps("239.1.1.1"), [Some(Net::addr(LO, 0)); 3]);
+}
+
+#[test]
+fn auto_rp() {
+    // All on one link: dense mode would carry the messages further.
+    let mut n = Net::new(&[&[1], &[1], &[1]], |_| ());
+    let announce = |e: &mut Engine, r: usize, p: &str| {
+        e.conf.autorp.announce.insert(Net::addr(LO, r), [RpRange::Prefix(p.parse().unwrap())].into());
+        e.autorp_changed();
+    };
+    announce(&mut n.r[0].e, 0, "224.0.0.0/4");
+    announce(&mut n.r[1].e, 1, "239.1.0.0/16");
+    n.r[2].e.conf.autorp.mapping = Some(AddrSelect::Any);
+    n.r[2].e.autorp_changed();
+    n.run(130_000);
+    assert_eq!(n.rps("239.2.1.1"), [Some(Net::addr(LO, 0)); 3]);
+    assert_eq!(n.rps("239.1.1.1"), [Some(Net::addr(LO, 1)); 3]);
+    // Same range: the higher address.
+    announce(&mut n.r[1].e, 1, "224.0.0.0/4");
+    n.run(130_000);
+    assert_eq!(n.rps("239.2.1.1"), [Some(Net::addr(LO, 1)); 3]);
+    n.r[1].e.conf.autorp.announce.clear();
+    n.r[1].e.autorp_changed();
+    n.run(400_000);
+    assert_eq!(n.rps("239.2.1.1"), [Some(Net::addr(LO, 0)); 3]);
+}
+
+#[test]
+fn embedded_rp() {
+    let k = Rc::new(RefCell::new(Kernel::default()));
+    let mut e = Engine::new(true, 1, Box::new(Hands(k)), Box::new(NoFilters));
+    let g = ip("ff7e:140:2001:db8:beef:feed:0:1234");
+    assert_eq!(e.rp_for(g), None);
+    e.conf.embedded = EmbeddedConfig { on: true, list: None, limit: Some(1) };
+    assert_eq!(e.rp_for(g), Some(ip("2001:db8:beef:feed::1")));
+    assert_eq!(e.rp_for(ip("ff7e:0:2001:db8::1")), None);
+    e.sg(ip("2001:db8::9"), g);
+    assert_eq!(e.rp_for(ip("ff7e:240:2001:db8:beef:feed:0:1234")), None);
+    assert_eq!(e.rp_for(ip("ff7e:140:2001:db8:beef:feed:0:1235")), Some(ip("2001:db8:beef:feed::1")));
 }
