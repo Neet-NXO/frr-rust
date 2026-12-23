@@ -7,6 +7,7 @@
 pub mod config;
 pub mod engine;
 mod manager;
+mod mib;
 pub mod packet;
 mod show;
 #[cfg(test)]

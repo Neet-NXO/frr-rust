@@ -16,6 +16,15 @@ LDP（RFC 5036），对照 FRR 10.7.1 的 ldpd，作为 frr 的一个模块（`l
 
 未实现：伪线的数据面。Linux 内核没有对应功能，FRR 在 Linux 上也不下发。
 
+## SNMP
+
+MPLS-LDP-STD-MIB（RFC 3815）与 `mplsLdpSessionUp`、`mplsLdpSessionDown` 通知。整台路由器是一个 entity，不能通过 SNMP 创建。与 FRR 的不同：
+
+- 剩余保持时间按 MIB 以百分之一秒为单位（FRR 给的是秒）；时刻从 LDP 进程启动算起。
+- entity 不是 targeted peer（FRR 说是，地址是自己），行状态为 active（1），hello 保持时间给出实际值而不是 0。
+- 统计表的各种错误、未知报文和 TLV 是实际计数。
+- 通知中对象的索引没有 FRR 多出的 `.0`。
+
 ## 测试
 
 ```
