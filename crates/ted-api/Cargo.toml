@@ -3,6 +3,7 @@ name = "ted-api"
 description = "The nodes, links and prefixes that link state protocols know, for traffic engineering and BGP-LS"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
