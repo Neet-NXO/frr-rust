@@ -1,0 +1,19 @@
+[package]
+name = "ldp"
+description = "Label Distribution Protocol (RFC 5036, 4447, 5561, 5918, 5919, 6720, 7552)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+filter = { path = "../filter" }
+ldp-api = { path = "../ldp-api" }
+module-api = { path = "../module-api" }
+proto-rt = { path = "../proto-rt" }
+rib-api = { path = "../rib-api" }
+libc = "0.2"
+serde_json = "1"
+
+[dev-dependencies]
+serde_json = "1"
+testnet = { path = "../testnet" }
