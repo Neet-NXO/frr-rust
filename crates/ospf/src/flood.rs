@@ -345,6 +345,7 @@ impl Engine {
 
     /// The content of an LSA is new: what must be computed again?
     fn changed(&mut self, k: &DbKey) {
+        self.ted_soon(k.0);
         let topology = if self.v3 { matches!(k.1.kind, v3::ROUTER | v3::NETWORK) } else { matches!(k.1.kind, v2::ROUTER | v2::NETWORK) };
         if let (true, Scope::Area(a)) = (topology, k.0) {
             if let Some(a) = self.areas.get_mut(&a) {
@@ -579,6 +580,7 @@ impl Engine {
             if let Some(db) = self.db_mut(k.0) {
                 db.0.remove(&k.1);
             }
+            self.ted_soon(k.0);
             if let Some((opt, body)) = self.pending.remove(&k) {
                 self.timers.cancel(T::Pending(k));
                 self.put_own(k, opt, body);

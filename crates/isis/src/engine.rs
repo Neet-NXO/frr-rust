@@ -25,6 +25,8 @@ pub enum Out {
     Release(u32, u32),
     /// All our SRv6 segments.
     Sids(BTreeMap<std::net::Ipv6Addr, SidAction>),
+    /// What others may know of a level.
+    Ted(u8, Option<ted_api::Topology>),
     Trap(module_api::snmp::Trap),
     /// Watch a neighbour, or with `None` no longer.
     Bfd { ifindex: u32, local: IpAddr, peer: IpAddr, conf: Option<Option<String>> },
@@ -103,6 +105,8 @@ pub struct CircuitLevel {
     /// LSPs to send, and when; those that were sent before are waiting for
     /// their acknowledgement.
     pub srm: BTreeMap<LspId, (Ms, bool)>,
+    /// Those of them that the neighbour is to keep for itself.
+    pub quiet: BTreeSet<LspId>,
     /// LSPs to acknowledge or ask for.
     pub ssn: BTreeSet<LspId>,
 }
@@ -127,8 +131,8 @@ pub struct Circuit {
     /// By level (0 on point-to-point links) and system.
     pub adjs: BTreeMap<(u8, SysId), Adj>,
     pub lv: [CircuitLevel; 2],
-    pub rx: [u64; 9],
-    pub tx: [u64; 9],
+    pub rx: [u64; 10],
+    pub tx: [u64; 10],
     /// Hellos not accepted.
     pub rejected: u64,
     pub counts: Counts,
@@ -218,17 +222,22 @@ pub(crate) enum T {
     Expire(u8, LspId),
     Spf(u8),
     Overload,
+    /// OpenFabric: the first exchange, and the tier.
+    Sync,
+    Tier,
     Ldp(u32),
+    /// Others need to know what has changed at a level.
+    Ted(u8),
     /// Look at the routes from elsewhere.
     Ext,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
-    pub rx: [u64; 9],
-    pub tx: [u64; 9],
+    pub rx: [u64; 10],
+    pub tx: [u64; 10],
     /// Received, but of no use.
-    pub dropped: [u64; 9],
+    pub dropped: [u64; 10],
     /// LSPs that nobody acknowledged in time.
     pub resent: u64,
     pub errors: BTreeMap<&'static str, u64>,
@@ -242,6 +251,7 @@ pub fn slot(kind: u8) -> usize {
         P2P => 2,
         LSP_L1 => 3,
         LSP_L2 => 4,
+        LSP_CIRCUIT => 9,
         CSNP_L1 => 5,
         CSNP_L2 => 6,
         PSNP_L1 => 7,
@@ -273,11 +283,13 @@ pub struct Engine {
     pub rib_dirty: bool,
     pub sr: crate::sr::Sr,
     pub srv6: crate::srv6::Srv6,
+    pub fabric: crate::fabric::Fabric,
     /// Labels of remote routers, from LDP.
     pub remote: BTreeMap<ldp_api::Tunnel, ldp_api::RemoteLabels>,
     /// What LDP was asked for.
     pub(crate) asked: BTreeSet<ldp_api::Tunnel>,
     pub started: Ms,
+    pub(crate) ted_wanted: bool,
     /// Number of the latest circuit.
     next_num: u32,
     pub(crate) was_overloaded: bool,
@@ -290,8 +302,8 @@ impl Engine {
         Engine {
             now, wall, vrf, conf: Conf::new(false, ""), hostname: String::new(), rid: None, links: BTreeMap::new(), circuits: BTreeMap::new(),
             levels: Default::default(), timers: Timers::default(), rng: Rng::new(seed), out: vec![], stats: Stats::default(), names: BTreeMap::new(),
-            redist: BTreeMap::new(), starting: false, installed: BTreeMap::new(), rib_dirty: false, sr: Default::default(), srv6: Default::default(), remote: BTreeMap::new(), asked: BTreeSet::new(), started: now,
-            next_num: 0, was_overloaded: false, told: BTreeMap::new(),
+            redist: BTreeMap::new(), starting: false, installed: BTreeMap::new(), rib_dirty: false, sr: Default::default(), srv6: Default::default(), fabric: Default::default(), remote: BTreeMap::new(), asked: BTreeSet::new(), started: now,
+            ted_wanted: false, next_num: 0, was_overloaded: false, told: BTreeMap::new(),
         }
     }
 
@@ -336,7 +348,10 @@ impl Engine {
                     self.starting = false;
                     self.changed(L12);
                 }
+                T::Sync => self.sync_check(),
+                T::Tier => self.tier_due(),
                 T::Ldp(c) => self.ldp_timeout(c),
+                T::Ted(l) => self.give_ted(l),
                 T::Ext => self.sync_ext(),
             }
         }
@@ -385,6 +400,7 @@ impl Engine {
         for l in self.each_level().collect::<Vec<_>>() {
             self.spf_soon(l);
         }
+        self.ted_soon(L12);
         self.rib_dirty = true;
         self.timers.set_min(T::Spf(0), self.now);
     }
@@ -455,8 +471,8 @@ impl Engine {
                 addrs6: vec![],
                 adjs: BTreeMap::new(),
                 lv: Default::default(),
-                rx: [0; 9],
-                tx: [0; 9],
+                rx: [0; 10],
+                tx: [0; 10],
                 rejected: 0,
                 counts: Counts::default(),
                 ldp_waiting: None,
@@ -572,6 +588,7 @@ impl Engine {
         }
         self.circuits.clear();
         self.levels = Default::default();
+        self.fabric = Default::default();
         self.names.clear();
         let keep = self.timers.get(T::Overload);
         self.timers = Timers::default();
@@ -724,7 +741,14 @@ impl Engine {
                 }
                 r
             }
-            LSP_L1 | LSP_L2 => self.rx_lsp(i, src, level, p),
+            LSP_L1 | LSP_L2 => self.rx_lsp(i, src, level, p, false),
+            LSP_CIRCUIT if !self.conf.fabric || p[7] != SCOPE_L2 => Err("unknown PDU type"),
+            LSP_CIRCUIT => {
+                // It is kept like any other.
+                let mut p = p.to_vec();
+                (p[4], p[7]) = (LSP_L2, 0);
+                self.rx_lsp(i, src, level, &p, true)
+            }
             _ => self.rx_snp(i, src, level, p, hl, matches!(kind, CSNP_L1 | CSNP_L2)),
         }
     }

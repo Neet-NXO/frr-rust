@@ -3,11 +3,13 @@
 use crate::adj::level_name;
 use crate::conf::{L1, L12, L2};
 use crate::engine::*;
-use crate::lsptext::{nlpid, tlvs};
+use crate::fabric::NO_TIER;
+use crate::lsptext::{nlpid, te_params, tlvs};
 use crate::spf::Tree;
 use crate::sr::prefix_sid;
 use igp::sr::operation;
 use crate::tlv::*;
+use igp::ted::Request;
 use igp::timer::Ms;
 use rib_api::{Labels, Prefix};
 use serde_json::{json, Map, Value};
@@ -15,16 +17,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 use std::net::IpAddr;
 
-const PDUS: [(&str, &str); 9] = [
-    (" L1 IIH", "l1-iih"),
-    (" L2 IIH", "l2-iih"),
-    ("P2P IIH", "p2p-iih"),
-    (" L1 LSP", "l1-lsp"),
-    (" L2 LSP", "l2-lsp"),
-    ("L1 CSNP", "l1-csnp"),
-    ("L2 CSNP", "l2-csnp"),
-    ("L1 PSNP", "l1-psnp"),
-    ("L2 PSNP", "l2-psnp"),
+/// With their places in the counters.
+const PDUS: [(&str, &str, usize); 10] = [
+    (" L1 IIH", "l1-iih", 0),
+    (" L2 IIH", "l2-iih", 1),
+    ("P2P IIH", "p2p-iih", 2),
+    (" L1 LSP", "l1-lsp", 3),
+    (" L2 LSP", "l2-lsp", 4),
+    (" FS LSP", "fs-lsp", 9),
+    ("L1 CSNP", "l1-csnp", 5),
+    ("L2 CSNP", "l2-csnp", 6),
+    ("L1 PSNP", "l1-psnp", 7),
+    ("L2 PSNP", "l2-psnp", 8),
 ];
 
 macro_rules! put {
@@ -63,6 +67,10 @@ pub fn show(es: &[&Engine], w: &[&str]) -> Option<String> {
             ["algorithm", n] => Some(sr_nodes(es, &[n.parse().ok().filter(|n| *n >= 128)?])),
             _ => None,
         },
+        ["mpls-te", "router"] if !js => Some(te_routers(es)),
+        ["mpls-te", "interface", ref r @ ..] if !js && r.len() < 2 => Some(te_interfaces(es, r.first().copied())),
+        ["mpls-te", "database", ref r @ ..] => te_database(es, r, js),
+        ["flooding", ref r @ ..] if !js && r.len() < 2 => Some(flooding(es, r.first().copied())),
         ["segment-routing", "srv6", "node"] if !js => Some(srv6_nodes(es)),
         ["flex-algo", ref r @ ..] if !js => match *r {
             [] => Some(flex_algos(es, None)),
@@ -162,11 +170,11 @@ fn summary(es: &[&Engine], js: bool) -> String {
             let c = &e.conf;
             let _ = writeln!(o, "Area {}:", c.tag);
             if c.fabric {
-                let _ = writeln!(o, "  Tier: {}", c.tier.map_or("undefined".into(), |t| t.to_string()));
+                let _ = writeln!(o, "  Tier: {}", tier(e));
             }
             c.areas.iter().for_each(|a| put!(o, "  Net: {}", net(e, a)));
-            let counters = |o: &mut String, v: &[u64; 9]| {
-                PDUS.iter().zip(v).filter(|x| *x.1 != 0).for_each(|(n, v)| put!(o, "    {}: {v}", n.0));
+            let counters = |o: &mut String, v: &[u64; 10]| {
+                PDUS.iter().filter(|n| v[n.2] != 0).for_each(|n| put!(o, "    {}: {}", n.0, v[n.2]));
             };
             o.push_str("  TX counters per PDU type:\n");
             counters(&mut o, &e.stats.tx);
@@ -191,15 +199,22 @@ fn summary(es: &[&Engine], js: bool) -> String {
     if js { pretty(&json!({"vrfs": vrfs})) } else { o }
 }
 
+fn tier(e: &Engine) -> String {
+    match e.tier() {
+        NO_TIER => "undefined".into(),
+        t => t.to_string(),
+    }
+}
+
 fn summary_json(e: &Engine, net: impl Fn(&[u8]) -> String) -> Value {
     let c = &e.conf;
     let mut j = json!({"area": c.tag});
     if c.fabric {
-        j["tier"] = json!(c.tier.map_or("undefined".into(), |t| t.to_string()));
+        j["tier"] = json!(tier(e));
     }
     // More than one overwrite each other in FRR.
     c.areas.iter().for_each(|a| j["net"] = json!(net(a)));
-    let counters = |v: &[u64; 9]| PDUS.iter().zip(v).filter(|x| *x.1 != 0).map(|(n, v)| (n.1.to_string(), json!(v))).collect::<Map<_, _>>();
+    let counters = |v: &[u64; 10]| PDUS.iter().filter(|n| v[n.2] != 0).map(|n| (n.1.to_string(), json!(v[n.2]))).collect::<Map<_, _>>();
     let mut tx = counters(&e.stats.tx);
     tx.insert("lsp-rxmt".into(), json!(e.stats.resent));
     j["tx-pdu-type"] = Value::Object(tx);
@@ -544,6 +559,75 @@ fn adjacency(e: &Engine, c: &Circuit, a: &Adj, l: u8, left: u64, detail: bool, o
     j["expires-in"] = json!(span(left));
 }
 
+// ---- traffic engineering ----
+
+fn te_routers(es: &[&Engine]) -> String {
+    let mut o = String::new();
+    for e in es.iter().filter(|e| e.conf.te) {
+        let _ = writeln!(o, "Area {}:", e.conf.tag);
+        if let Some(a) = e.conf.te_router.or(e.rid) {
+            let _ = writeln!(o, "  MPLS-TE IPv4 Router-Address: {a}");
+        }
+        if let Some(a) = e.conf.te_router6 {
+            let _ = writeln!(o, "  MPLS-TE IPv6 Router-Address: {a}");
+        }
+        if e.conf.te_router.or(e.rid).is_none() && e.conf.te_router6.is_none() {
+            o.push_str("  N/A\n");
+        }
+    }
+    o
+}
+
+fn te_interfaces(es: &[&Engine], name: Option<&str>) -> String {
+    let mut o = String::new();
+    let mut found = false;
+    for e in es.iter().filter(|e| e.conf.te) {
+        if name.is_none() {
+            let _ = writeln!(o, "Area {}:", e.conf.tag);
+        }
+        for c in e.circuits.values().filter(|c| name.is_none_or(|n| n == c.name)) {
+            found = true;
+            if e.link_attrs(c).is_none() {
+                continue;
+            }
+            let l = e.each_level().find(|l| c.level & l != 0).unwrap_or(L1);
+            let _ = writeln!(o, "-- MPLS-TE link parameters for {} --\n{}---------------\n", c.name, te_params(&e.link_subs(c, l, None)));
+        }
+    }
+    match name {
+        Some(n) if !found => format!("ISIS is not enabled on circuit {n}\n"),
+        _ => o,
+    }
+}
+
+fn te_database(es: &[&Engine], w: &[&str], js: bool) -> Option<String> {
+    let (w, detail) = match w {
+        [r @ .., "detail"] if !js => (r, true),
+        _ => (w, false),
+    };
+    let mut o = String::new();
+    for e in es.iter().copied() {
+        if !e.conf.te {
+            let _ = writeln!(o, "MPLS-TE is disabled for Area {}", e.conf.tag);
+            continue;
+        }
+        if !js {
+            let _ = writeln!(o, "Area {}:", e.conf.tag);
+        }
+        let parts: Vec<_> = e.each_level().map(|l| (if l == L1 { "ISIS_L1" } else { "ISIS_L2" }, e.topology(l))).collect();
+        let find = |s: &str| {
+            let id = if s == "self" { lsp_id(&node(&e.conf.sys, 0), 0) } else { find_lsp(e, s)? };
+            Some(ted_api::NodeId::Isis { system: sys(&id), circuit: 0 })
+        };
+        let q = Request { name: "ISIS", detail, json: js, ..Default::default() };
+        match igp::ted::show(&parts, w, &q, find)? {
+            Ok(t) => o.push_str(&t),
+            Err(t) => return Some(o + &t),
+        }
+    }
+    Some(o)
+}
+
 // ---- database ----
 
 /// `name`, `name.00` or `name.00-00`.
@@ -843,6 +927,12 @@ fn paths(es: &[&Engine], w: &[&str], routes: bool, js: bool) -> Option<String> {
                     lj[ip] = rows_json(&rows, keys);
                 }
             }
+            if l == L2 && e.conf.fabric && !routes {
+                o.push_str("IS-IS paths to level-2 routers with hop-by-hop metric\n");
+                let rows = hop_rows(e);
+                let _ = writeln!(o, "{}\n", table(&rows));
+                lj["fabricd-paths"] = rows_json(&rows, &["vertex", "type", "metric", "nextHop", "interface", "parent"]);
+            }
             j[format!("level-{l}")] = lj;
         }
         if !routes {
@@ -852,6 +942,59 @@ fn paths(es: &[&Engine], w: &[&str], routes: bool, js: bool) -> Option<String> {
         all.push(j);
     }
     Some(if js { pretty(&json!(all)) } else { o })
+}
+
+/// By the number of routers on the way, for flooding in a fabric.
+fn hop_rows(e: &Engine) -> Vec<Vec<String>> {
+    let mut rows = vec![row(["Vertex", "Type", "Metric", "Next-Hop", "Interface", "Parent"])];
+    let links = e.fabric_links();
+    let mut all: Vec<_> = e.fabric.hops.iter().collect();
+    all.sort_by_key(|x| (x.1 .0, x.0));
+    for (s, (dist, first)) in &all {
+        if *dist == 0 {
+            rows.push(row([&e.name_of(&s[..]), "", "", "", "", ""]));
+            continue;
+        }
+        let first: Vec<&SysId> = first.iter().collect();
+        let parents: Vec<&SysId> = all.iter().filter(|(p, (d, _))| d + 1 == *dist && links.get(*p).is_some_and(|l| l.contains(*s))).map(|x| x.0).collect();
+        for i in 0..first.len().max(parents.len()) {
+            let via = |s: &SysId| e.circuits.values().find(|c| c.ups(L2).any(|a| a.sys == *s)).map_or("-", |c| &c.name);
+            let head = if i == 0 { [e.name_of(&s[..]), CLASSES[4].into(), dist.to_string()] } else { Default::default() };
+            let hop = first.get(i).map_or(Default::default(), |f| [e.name_of(&f[..]), via(f).to_string()]);
+            let parent = parents.get(i).map_or(String::new(), |p| format!("{}(4)", e.name_of(&p[..])));
+            rows.push(head.into_iter().chain(hop).chain([parent]).collect());
+        }
+    }
+    rows
+}
+
+/// `show openfabric flooding`
+fn flooding(es: &[&Engine], who: Option<&str>) -> String {
+    let mut o = String::new();
+    for e in es {
+        let _ = writeln!(o, "Area {}:", e.conf.tag);
+        let one = who.map(|w| find_lsp(e, w));
+        for id in e.lv(L2).db.keys().filter(|k| one.is_none_or(|w| w == Some(**k))) {
+            let _ = writeln!(o, "Flooding information for {}", e.show_id(id));
+            let Some(f) = e.fabric.log.get(id) else {
+                o.push_str("    Never received.\n");
+                continue;
+            };
+            let _ = writeln!(o, "    Last received on: {} ({} ago)", f.from.as_deref().unwrap_or("(null)"), clock(e, f.at));
+            if f.scoped {
+                o.push_str("    Received as circuit-scoped LSP, so not flooded.\n");
+            } else {
+                for (what, l) in [("RF", &f.normal), ("DNR", &f.quiet)] {
+                    let _ = writeln!(o, "    {what}:");
+                    l.iter().for_each(|s| put!(o, "        {}", e.name_of(&s[..])));
+                }
+            }
+            if who.is_none() {
+                o.push('\n');
+            }
+        }
+    }
+    o
 }
 
 fn rows_json(rows: &[Vec<String>], keys: &[&str]) -> Value {

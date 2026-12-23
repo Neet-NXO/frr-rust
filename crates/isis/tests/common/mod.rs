@@ -30,6 +30,8 @@ impl PartialOrd for Flight {
 
 pub struct Node {
     pub traps: Vec<module_api::snmp::Trap>,
+    /// What it lets others know, by level or area.
+    pub teds: BTreeMap<u8, Option<ted_api::Topology>>,
     pub e: Engine,
     pub fib: BTreeMap<Prefix, RouteAttrs>,
     pub labels: BTreeMap<u32, LabelAction>,
@@ -65,7 +67,7 @@ impl Net {
         let mut e = Engine::new(VrfId::DEFAULT, self.now, 1_700_000_000_000, 1000 + i as u64);
         e.set_hostname(&format!("r{}", i + 1));
         e.set_router_id(Some((0x01010101 * (i as u32 + 1)).into()));
-        self.nodes.push(Node { e, fib: BTreeMap::new(), labels: BTreeMap::new(), sids: BTreeMap::new(), links: BTreeMap::new(), bfd: BTreeSet::new(), traps: vec![] });
+        self.nodes.push(Node { e, fib: BTreeMap::new(), labels: BTreeMap::new(), sids: BTreeMap::new(), links: BTreeMap::new(), bfd: BTreeSet::new(), traps: vec![], teds: BTreeMap::new() });
         self.configure(i, conf);
         i
     }
@@ -176,6 +178,7 @@ impl Net {
                         self.nodes[i].e.remote_labels((pq, p), Some(r));
                     }
                 }
+                Out::Ted(a, t) => drop(self.nodes[i].teds.insert(a, t)),
                 Out::Trap(t) => self.nodes[i].traps.push(t),
                 Out::Labels(v) => {
                     for (l, a) in v {

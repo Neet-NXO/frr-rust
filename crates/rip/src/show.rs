@@ -18,6 +18,7 @@ fn code(p: Proto) -> char {
         Proto::Rip | Proto::Ripng => 'R',
         Proto::Ospf | Proto::Ospf6 => 'O',
         Proto::Isis => 'I',
+        Proto::OpenFabric => 'f',
         Proto::Bgp => 'B',
         Proto::Eigrp => 'E',
         Proto::Nhrp => 'N',

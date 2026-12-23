@@ -453,6 +453,7 @@ fn all_shows(net: &Net) {
     const CMDS: &[&str] = &[
         "summary", "interface", "interface detail", "neighbor", "neighbor detail", "database", "database detail", "topology", "topology level-1", "topology level-2",
         "route", "route level-1", "route level-2", "route prefix-sid", "hostname", "spf-delay-ietf", "mpls ldp-sync", "interface e1", "neighbor r1", "database r2",
+        "mpls-te database", "mpls-te database vertex", "mpls-te database edge", "mpls-te database subnet",
     ];
     for n in &net.nodes {
         for c in CMDS {
@@ -461,7 +462,7 @@ fn all_shows(net: &Net) {
             let js: Vec<&str> = w.iter().copied().chain(["json"]).collect();
             if let Some(o) = isis::show::show(&[&n.e], &js) {
                 let v: Result<serde_json::Value, _> = serde_json::from_str(&o);
-                assert!(v.is_ok() || o.starts_with("Invalid system id"), "show {c} json: {o}");
+                assert!(v.is_ok() || o.starts_with("Invalid system id") || o.starts_with("MPLS-TE is disabled"), "show {c} json: {o}");
             }
         }
     }
@@ -550,4 +551,59 @@ fn srv6() {
     net.run(10_000);
     assert_eq!((sids(&net, 1).len(), fib(&net, 0, "fc00:0:7::/48")), (0, None));
     assert!(!show(&net, "database detail").contains("fc00:0:7:"));
+}
+
+/// Everybody who may know has the same, except for which router it is itself.
+#[test]
+fn traffic_engineering_database() {
+    let params = " link-params\n  metric 77\n  max-bw 1.25e+09\n  delay 100 min 90 max 110\n  admin-grp 0x10\n exit-link-params\n";
+    let more = |i: usize, how: &str| format!(" is-type level-2-only\n metric-style wide\n mpls-te on\n mpls-te router-address 10.0.0.{i}\n segment-routing on\n segment-routing prefix 10.0.0.{i}/32 index {i}\n{how}");
+    let mut net = Net::new();
+    for i in 1..=3 {
+        let how = [" mpls-te export\n", " distribute link-state\n", ""][i - 1];
+        let r = net.router(&conf(i, "49.0001", &["lo", "eth0", "eth1"], &more(i, how), &(if i == 3 { P2P } else { "" }.to_string() + params)));
+        net.iface(r, "lo", &[&format!("10.0.0.{i}/32")]);
+        net.nodes[r].e.set_ted_wanted(true);
+    }
+    let two = conf(2, "49.0001", &["lo", "eth0"], &more(2, " distribute link-state\n"), params) + &format!("interface eth1\n ip router isis 1\n{P2P}{params}exit\n");
+    net.configure(1, &two);
+    wire(&mut net, (0, "eth0"), (1, "eth0"));
+    let last = wire(&mut net, (1, "eth1"), (2, "eth0"));
+    net.run(30_000);
+    let ted = |net: &Net, i: usize| net.nodes[i].teds[&2].clone();
+    let id = |n: u8, circuit| ted_api::NodeId::Isis { system: [0, 0, 0, 0, 0, n], circuit };
+    assert_eq!((ted(&net, 2), net.nodes[0].teds[&1].clone()), (None, None));
+    let (a, mut b) = (ted(&net, 0).unwrap(), ted(&net, 1).unwrap());
+    assert_eq!((a.local(), b.local()), (Some(id(1, 0)), Some(id(2, 0))));
+    b.nodes.get_mut(&id(2, 0)).unwrap().local = false;
+    b.nodes.get_mut(&id(1, 0)).unwrap().local = true;
+    assert_eq!(a, b);
+    assert_eq!(a.nodes.keys().filter(|n| n.is_network()).count(), 1);
+    let (k, l) = a.links_from(id(3, 0)).next().unwrap();
+    assert_eq!((k.to, k.local, k.remote), (id(2, 0), Some("10.2.3.3".parse().unwrap()), Some("10.2.3.2".parse().unwrap())));
+    assert_eq!((l.metric, l.te_metric, l.admin_group, l.max_bandwidth.unwrap().bytes()), (10, Some(77), Some(16), 1.25e9));
+    assert_eq!(l.delay, Some(ted_api::Delay { average: 100, range: Some((90, 110)) }));
+    assert_eq!((l.adj_sids.len(), l.adj_sids[0].to), (1, None));
+    // On the LAN the segment says where it leads.
+    let lan = a.links_from(id(1, 0)).next().unwrap().1;
+    assert_eq!(lan.adj_sids[0].to, Some(id(2, 0)));
+    let r = &a.prefixes[&ted_api::PrefixKey { node: id(3, 0), prefix: "10.0.0.3/32".parse().unwrap() }];
+    assert_eq!((r.node, r.sids[0].sid), (true, ted_api::Sid::Index(3)));
+    assert_eq!((a.nodes[&id(3, 0)].router_v4, a.nodes[&id(3, 0)].label(3)), (Some("10.0.0.3".parse().unwrap()), Some(16003)));
+
+    let show = |net: &Net, w: &str| isis::show::show(&[&net.nodes[0].e], &w.split(' ').collect::<Vec<_>>()).unwrap();
+    let db = show(&net, "mpls-te database");
+    assert!(db.contains("Total: 3 Vertices, 4 Edges, 7 Subnets") && db.contains("  Vertex (2): r2\tRouter Id: 10.0.0.2\tOrigin: ISIS_L2\tStatus: Sync\n\t2 Outgoing Edges, 2 Incoming Edges, 3 Subnets\n"), "{db}");
+    assert!(show(&net, "mpls-te database edge 10.2.3.3 detail").contains("    Min/Max Link Delay: 90/110 (micro-sec)\n    IPv4 Adjacency-SID: "));
+    assert_eq!(show(&net, "mpls-te database subnet 10.2.3.0/24").lines().nth(1), Some("  Subnet: 10.2.3.2/24\tAdv. Vertex: 0000.0000.0002\tMetric: 10\tStatus: Sync"));
+    let v: serde_json::Value = serde_json::from_str(&show(&net, "mpls-te database vertex r3 json")).unwrap();
+    assert_eq!((&v["vertex-id"], &v["segment-routing"]["srgb-lower"]), (&3.into(), &16000.into()));
+    assert!(show(&net, "mpls-te interface eth0").contains("    Administrative Group: 0x10\n"));
+    assert_eq!(show(&net, "mpls-te router"), "Area 1:\n  MPLS-TE IPv4 Router-Address: 10.0.0.1\n");
+    net.set_up(last, false, false);
+    net.run(10_000);
+    assert_eq!(ted(&net, 0).unwrap().links_from(id(2, 0)).count(), 1);
+    net.configure(0, &conf(1, "49.0001", &["lo", "eth0"], &more(1, ""), ""));
+    net.run(1000);
+    assert_eq!(ted(&net, 0), None);
 }
