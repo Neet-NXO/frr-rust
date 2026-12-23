@@ -150,7 +150,9 @@ impl From<io::Error> for CmdError {
 /// `show ip route [vrf NAME] [<A.B.C.D|A.B.C.D/M|summary>] [json]`
 ///
 /// Words with a lower case letter first are keywords, `[...]` is optional and
-/// `<a|b>` a choice; both nest and can hold several words. Anything else is an
+/// `<a|b>` a choice; both nest and can hold several words. `{a|b}` is one or more
+/// of them in any order, and `...` after brackets or an argument is one or more of
+/// that. Anything else is an
 /// argument: `NAME`, `A.B.C.D`, `X:X::X:X/M`, or `(1-255)` for a checked range. A
 /// final `LINE...` takes the rest of the line. Leave out `no`: it is accepted
 /// before any configuration command.
