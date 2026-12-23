@@ -215,7 +215,7 @@ fn srv6(sid: &str) -> (Net, Arc<Mock>) {
 
 fn locator(n: &mut Net, prefix: &str) {
     n.e.handle(Event::Rib(RibEvent::Locator(rib_api::Locator {
-        name: "MAIN".into(), prefix: prefix.parse().unwrap(), block_len: 32, node_len: 16, func_len: 16, usid: true,
+        name: "MAIN".into(), prefix: prefix.parse().unwrap(), block_len: 32, node_len: 16, func_len: 16, usid: true, psp: false,
     })));
     n.run();
 }

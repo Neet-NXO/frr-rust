@@ -113,7 +113,9 @@ impl Engine {
         if self.conf.wide {
             for mt in mts {
                 let (tlv, head) = if *mt == MT_STD { (T_IS, vec![]) } else { (T_IS_MT, mt.to_be_bytes().to_vec()) };
-                out.items.push(Item { tlv, head, name: name.clone(), entry: is_entry(n, metric, subs) });
+                // Segments that send IPv6 packets are of use only to its topology.
+                let entry = if *mt == self.conf.v6_mt() { is_entry(n, metric, subs) } else { is_entry(n, metric, &crate::srv6::without(subs)) };
+                out.items.push(Item { tlv, head, name: name.clone(), entry });
             }
         }
     }
@@ -215,6 +217,10 @@ impl Engine {
                 }
             }
         }
+        if let Some((tlv, head, entry)) = self.locator_tlv() {
+            out.items.push(Item { tlv, head, name: vec![], entry });
+        }
+        have.extend(self.srv6.locator.iter().map(|l| (l.prefix, 0)));
         for (p, m) in &self.lv(l).ext {
             if !have.contains_key(p) {
                 self.prefix(&mut out, p, (*m).min(MAX_WIDE), true);
@@ -223,7 +229,6 @@ impl Engine {
         for (p, m) in have {
             self.prefix(&mut out, &p, m, false);
         }
-        self.locator_items(l, |tlv, head, name, entry| out.items.push(Item { tlv, head, name, entry }));
         out
     }
 

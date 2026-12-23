@@ -47,7 +47,7 @@ impl LocatorConf {
         let node = self.node.or(self.block.map(|b| prefix.len().saturating_sub(b))).unwrap_or(node);
         let block = self.block.or(block).unwrap_or(prefix.len().saturating_sub(node));
         (block + node == prefix.len() && block + node + self.func.unwrap_or(func) <= 128).then(|| Locator {
-            name: name.into(), prefix, block_len: block, node_len: node, func_len: self.func.unwrap_or(func), usid,
+            name: name.into(), prefix, block_len: block, node_len: node, func_len: self.func.unwrap_or(func), usid, psp: self.psp,
         })
     }
 }
@@ -75,7 +75,6 @@ impl Server {
     fn wanted_sid(&self, sid: Ipv6Addr, a: &SidAction, dev: u32, proto: Proto) -> Result<Sid, String> {
         let loc = self.srv6.sent.values().filter(|l| l.prefix.contains(sid.into())).max_by_key(|l| l.prefix.len());
         let (block, node, func, usid) = loc.map_or((0, 0, 0, false), |l| (l.block_len, l.node_len, l.func_len, l.usid));
-        let psp = loc.is_some_and(|l| self.conf.locators.get(&l.name).is_some_and(|c| c.psp));
         // A micro-segment is a prefix: what follows are the next segments.
         let len = match a {
             _ if !usid => 128,
@@ -104,7 +103,7 @@ impl Server {
             SidAction::EndX { .. } if usid => Some((block, node + func)),
             _ => None,
         };
-        let psp = psp && *a == SidAction::End;
+        let psp = loc.is_some_and(|l| l.psp) && *a == SidAction::End;
         Ok(Sid { dst: Prefix::new(sid.into(), len), dev, action, next_csid, psp, proto: rib::rtprot(proto) })
     }
 

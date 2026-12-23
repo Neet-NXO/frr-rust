@@ -143,7 +143,7 @@ wire_struct! {
     LocalMac { vni, mac, ip, flags, seq, esi }
     RemoteMac { dest, flags, seq }
     SegmentInfo { esi, ifindex, up, df_preference, vnis }
-    Locator { name, prefix, block_len, node_len, func_len, usid }
+    Locator { name, prefix, block_len, node_len, func_len, usid, psp }
     FlowActions { rate_bytes, rate_packets, redirect_vrf, redirect_to, set_dscp, continue_ }
     FlowRule { ipv6, matches, actions }
     RedistributedRoute { prefix, proto, route }
@@ -577,7 +577,7 @@ mod tests {
             RibEvent::LocalMac(LocalMac { vni: 1, mac: [1; 6], ip: None, flags: MacFlags::default(), seq: 0, esi: Some([3; 10]) }),
             RibEvent::LocalMacGone { vni: 1, mac: [1; 6], ip: Some(a("::1")) },
             RibEvent::Segment(SegmentInfo { esi: [1; 10], ifindex: 1, up: true, df_preference: 32767, vnis: vec![1, 2] }), RibEvent::SegmentGone { esi: [1; 10] },
-            RibEvent::Locator(Locator { name: "L".into(), prefix: "fc00:1::/32".parse().unwrap(), block_len: 24, node_len: 8, func_len: 16, usid: true }),
+            RibEvent::Locator(Locator { name: "L".into(), prefix: "fc00:1::/32".parse().unwrap(), block_len: 24, node_len: 8, func_len: 16, usid: true, psp: true }),
             RibEvent::LocatorGone { name: "L".into() }, RibEvent::RouterNeighbor { ifindex: 1, addr: "fe80::1".parse().unwrap(), mac: None, up: true }, RibEvent::Closed,
             RibEvent::Policy { color: 7, endpoint: a("::1"), up: true },
             RibEvent::VxlanGroups(vec![(a("10.0.0.1"), a("239.1.1.1"))]),

@@ -70,6 +70,28 @@ RIP 提供 RIPv2-MIB，LDP 提供 MPLS-LDP-STD-MIB 和会话上下线通知，�
 
 `tools/interop_lfa.py` 在与 FRR 混合的组网中断开链路并检查丢包（需要带 MPLS 的内核，见 `tools/vm.sh`）。FRR 10.7.1 自身的问题不计入结果：使用远程 LFA 时，断链后其 isisd 会崩溃；其 ospfd 在拓扑变化后丢失备份路径的标签。
 
+## IS-IS 的 SRv6
+
+```
+segment-routing
+ srv6
+  locators
+   locator L
+    prefix fc00:0:1::/48 block-len 32 node-len 16 func-bits 16
+    behavior usid
+router isis 1
+ segment-routing srv6
+  locator L
+```
+
+IS-IS 通告 locator、本机的 End（uN）SID 和每个邻居的 End.X（uA）SID，并装入内核；`show isis segment-routing srv6 node` 列出各路由器的能力。与 FRR 一样只用于默认 VRF。
+
+- 邻居 SID 的功能号从自动分配范围的末尾往前取，BGP 从开头往后取，因此两者可以共用一个 locator。
+- `interface IFNAME` 可以配置，但 SID 总是装在 `sr0` 上，它由 zebra 自动创建。
+- 部分内核的 End.X 不能指定接口，邻居只有链路本地地址时该 SID 不能转发，FRR 也是如此。
+
+`tools/interop_srv6.py` 与 FRR 混合组网对照。
+
 ## NETCONF 与 gRPC
 
 默认关闭。`frr -M netconf` 打开 NETCONF，`frr -M grpc` 在 127.0.0.1:50051 打开 gRPC（`-M grpc:端口`、`-M grpc:地址:端口` 可改），两者可同时使用。
