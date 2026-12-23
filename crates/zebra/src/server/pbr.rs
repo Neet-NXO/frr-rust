@@ -59,12 +59,6 @@ pub(super) struct Pbr {
     watching: bool,
 }
 
-impl Pbr {
-    pub fn tables(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.tables.values().map(|t| (t.1, t.0))
-    }
-}
-
 fn have_ipv6() -> bool {
     std::path::Path::new("/proc/sys/net/ipv6").exists()
 }
@@ -136,7 +130,7 @@ impl Server {
                 continue;
             }
             let (vrf, table) = old.map_or_else(|| {
-                let used: HashSet<u32> = self.pbr.tables.values().map(|t| t.1).chain(self.net.links.values().filter(|l| l.is_vrf()).map(|l| l.table)).collect();
+                let used: HashSet<u32> = self.pbr.tables.values().map(|t| t.1).chain(self.net.links.values().filter(|l| l.is_vrf()).map(|l| l.table)).chain(self.rib.extra_tables()).collect();
                 let table = (self.conf.pbr_table.unwrap_or(FIRST_TABLE)..).find(|t| !used.contains(t)).expect("a free table");
                 let vrf = rib::INTERNAL | table;
                 self.rib.add_vrf(vrf, table);

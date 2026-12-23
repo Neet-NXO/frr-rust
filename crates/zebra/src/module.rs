@@ -29,7 +29,7 @@ const COMMANDS: &[Command] = {
     &[
         Command::exec("show interface [<brief|IFNAME>] [json]", "Interfaces and their addresses"),
         Command::exec("show vrf [json]", "VRFs"),
-        Command::exec("show ip route [vrf NAME] [<summary|kernel|connected|static|bgp|ospf|isis|rip|eigrp|babel|A.B.C.D|A.B.C.D/M>] [json]", "IPv4 routing table"),
+        Command::exec("show ip route [<vrf NAME|table (1-4294967295)>] [<summary|kernel|connected|static|bgp|ospf|isis|rip|eigrp|babel|A.B.C.D|A.B.C.D/M>] [json]", "IPv4 routing table"),
         Command::exec("show ipv6 route [vrf NAME] [<summary|kernel|connected|static|bgp|ospf6|isis|ripng|babel|X:X::X:X|X:X::X:X/M>] [json]", "IPv6 routing table"),
         Command::exec("show nexthop-group rib [json]", "Next hop groups of the RIB"),
         Command::exec("show zebra [json]", "Size of the RIB"),

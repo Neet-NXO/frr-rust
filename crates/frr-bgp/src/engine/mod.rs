@@ -422,16 +422,26 @@ pub struct Nexthops {
     map: HashMap<(u16, IpAddr), u32>,
 }
 
+/// What the RIB gets for a route, and the table if it is not that of the VRF (`set table`).
+type Fib = (RouteAttrs, u32);
+
 /// Next hop sets given to the RIB, shared and numbered (0 = none).
 #[derive(Default)]
 struct FibSets {
-    list: Vec<(Option<RouteAttrs>, u32)>,
-    map: HashMap<RouteAttrs, u32>,
+    list: Vec<(Option<Fib>, u32)>,
+    map: HashMap<Fib, u32>,
     free: Vec<u32>,
 }
 
 impl FibSets {
-    fn get(&mut self, a: RouteAttrs) -> u32 {
+    /// Where a route with this set goes.
+    fn target(&self, i: u32, vrf: VrfId) -> VrfId {
+        match self.list[i as usize].0 {
+            Some((_, t)) if t != 0 => VrfId::table(t),
+            _ => vrf,
+        }
+    }
+    fn get(&mut self, a: Fib) -> u32 {
         if let Some(&i) = self.map.get(&a) {
             return i;
         }
@@ -481,7 +491,8 @@ pub struct Tab {
     /// what changed.
     watch: u8,
     log: Vec<monitor::Change>,
-    fib_batch: Option<(RouteBatch, HashMap<u32, rib_api::AttrsRef>)>,
+    /// To be sent, by [`RouteBatch::vrf`]. Almost always one.
+    fib_batch: Vec<(RouteBatch, HashMap<u32, rib_api::AttrsRef>)>,
     pub version: u64,
 }
 
@@ -508,7 +519,7 @@ pub struct Inst {
     /// Some route had a link bandwidth.
     saw_bandwidth: bool,
     /// Installed routes, advertised after `fib_delay`.
-    fib_wait: std::collections::VecDeque<(Instant, Family, Vec<Prefix>)>,
+    fib_wait: std::collections::VecDeque<(Instant, Family, VrfId, Vec<Prefix>)>,
     /// By which the RIB knows packets for this VRF: IPv4 and IPv6 routes.
     vpn_label: [Option<vpn::VrfLabel>; 2],
     pub(self) stats: snmp::VrfStats,
@@ -780,7 +791,7 @@ impl Engine {
                 labels: None,
                 watch,
                 log: vec![],
-                fib_batch: None,
+                fib_batch: vec![],
                 version: 0,
             }));
         }
@@ -1695,7 +1706,7 @@ impl Engine {
             }
             RibEvent::FibResult { vrf, installed, .. } => {
                 for i in 0..self.insts.len() {
-                    if self.insts[i].vrf != vrf || !self.insts[i].conf.suppress_fib_pending {
+                    if self.insts[i].vrf != vrf && vrf.as_table().is_none() || !self.insts[i].conf.suppress_fib_pending {
                         continue;
                     }
                     let due = Instant::now() + Duration::from_millis(self.insts[i].conf.fib_delay as u64);
@@ -1703,7 +1714,7 @@ impl Engine {
                         let list: Vec<Prefix> =
                             installed.iter().filter(|p| p.is_ipv6() == v6).filter_map(|p| Prefix::new(p.addr(), p.len())).collect();
                         if !list.is_empty() {
-                            self.insts[i].fib_wait.push_back((due, f, list));
+                            self.insts[i].fib_wait.push_back((due, f, vrf, list));
                         }
                     }
                 }
@@ -1755,14 +1766,29 @@ impl Engine {
 
     /// The RIB dropped all routes of this VRF.
     fn forget_fib(&mut self, i: usize) {
-        for tab in self.insts[i].tabs.iter_mut().flatten() {
+        let vrf = self.insts[i].vrf;
+        // Those that are in a table of their own are still there.
+        let mut left: Vec<RouteBatch> = vec![];
+        for (f, tab) in FAMILIES.into_iter().zip(&mut self.insts[i].tabs) {
+            let Some(tab) = tab else { continue };
             for d in 0..tab.t.slots() as u32 {
                 let x = tab.t.dest_mut(d);
                 if x.fib != 0 {
+                    let t = self.fibs.target(x.fib, vrf);
                     self.fibs.release(x.fib);
                     x.fib = 0;
+                    if let (Some(_), Some(p)) = (t.as_table(), tab.t.key(d).prefix(f)) {
+                        let n = left.iter().position(|b| b.vrf == t).unwrap_or_else(|| {
+                            left.push(RouteBatch::new(t));
+                            left.len() - 1
+                        });
+                        left[n].withdraw(rib_api::Prefix::new(p.addr, p.len));
+                    }
                 }
             }
+        }
+        for b in left {
+            self.submit(b);
         }
     }
 
@@ -1814,12 +1840,12 @@ impl Engine {
         let mut hit = false;
         for x in &mut self.insts {
             while x.fib_wait.front().is_some_and(|w| w.0 <= now) {
-                let (_, f, list) = x.fib_wait.pop_front().unwrap();
+                let (_, f, vrf, list) = x.fib_wait.pop_front().unwrap();
                 let Some(tab) = x.tabs[f as usize].as_mut() else { continue };
                 for q in list {
                     let Some(d) = tab.t.find_prefix(&q) else { continue };
                     let e = tab.t.dest_mut(d);
-                    if e.flags & D_INSTALLED == 0 && e.fib != 0 {
+                    if e.flags & D_INSTALLED == 0 && e.fib != 0 && self.fibs.target(e.fib, x.vrf) == vrf {
                         e.flags |= D_INSTALLED;
                         tab.advertise(d);
                         hit = true;
@@ -2131,10 +2157,8 @@ impl Engine {
             }
         }
         self.send_labels();
-        if let (Some(tx), Some((b, _))) = (&self.fib_tx, tab.fib_batch.take()) {
-            if !b.is_empty() {
-                let _ = tx.send(rejoin::Fib::Routes(b));
-            }
+        for (b, _) in tab.fib_batch.drain(..) {
+            self.submit(b);
         }
         self.insts[i].tabs[f as usize] = Some(tab);
         if vpn_src {
@@ -2167,6 +2191,8 @@ impl Engine {
         if new == old {
             return;
         }
+        let vrf = inst.vrf;
+        let (from, to) = (self.fibs.target(old, vrf), self.fibs.target(new, vrf));
         if new != 0 {
             self.fibs.retain(new);
         }
@@ -2180,35 +2206,44 @@ impl Engine {
         }
         let Some(p) = tab.t.key(d).prefix(f) else { return };
         let q = rib_api::Prefix::new(p.addr, p.len);
-        let vrf = inst.vrf;
         if debug::on(debug::ZEBRA) && debug::prefix(debug::ZEBRA, &p) {
-            let what = if new == 0 { "withdraw".into() } else { format!("install, attributes {:?}", self.fibs.list[new as usize].0) };
+            let what = if new == 0 { "withdraw".into() } else { format!("install, attributes {:?}", self.fibs.list[new as usize].0.as_ref().map(|a| &a.0)) };
             module_api::debug!("zebra: {p} VRF {}: {what}", vrf.0);
         }
-        let (b, refs) = tab.fib_batch.get_or_insert_with(|| (RouteBatch::with_capacity(vrf, 4096), HashMap::new()));
-        if new == 0 {
-            b.withdraw(q);
-        } else {
-            let list = &self.fibs.list;
-            let r = *refs.entry(new).or_insert_with(|| b.attrs(list[new as usize].0.clone().unwrap()));
-            b.add(q, r);
-        }
-        if b.len() >= 8192 {
-            let (b, _) = tab.fib_batch.take().unwrap();
-            if let Some(tx) = &self.fib_tx {
-                let _ = tx.send(rejoin::Fib::Routes(b));
+        for t in [Some(from).filter(|t| old != 0 && (new == 0 || *t != to)), Some(to).filter(|_| new != 0)].into_iter().flatten() {
+            let n = tab.fib_batch.iter().position(|b| b.0.vrf == t).unwrap_or_else(|| {
+                tab.fib_batch.push((RouteBatch::with_capacity(t, 4096), HashMap::new()));
+                tab.fib_batch.len() - 1
+            });
+            let (b, refs) = &mut tab.fib_batch[n];
+            if new == 0 || t != to {
+                b.withdraw(q);
+            } else {
+                let list = &self.fibs.list;
+                let r = *refs.entry(new).or_insert_with(|| b.attrs(list[new as usize].0.clone().expect("in use").0));
+                b.add(q, r);
+            }
+            if b.len() >= 8192 {
+                let (b, _) = tab.fib_batch.swap_remove(n);
+                self.submit(b);
             }
         }
     }
 
-    fn route_attrs(&self, i: usize, f: Family, tab: &Tab, d: DestId, b: &Path) -> Option<RouteAttrs> {
+    fn submit(&self, b: RouteBatch) {
+        if let Some(tx) = self.fib_tx.as_ref().filter(|_| !b.is_empty()) {
+            let _ = tx.send(rejoin::Fib::Routes(b));
+        }
+    }
+
+    fn route_attrs(&self, i: usize, f: Family, tab: &Tab, d: DestId, b: &Path) -> Option<Fib> {
         let conf = &self.insts[i].conf;
         let af = &conf.af[f as usize];
         let e = self.store.get(b.attr);
         if b.peer == LOCAL {
             // Networks and redistributed routes are in the RIB already.
             if b.path_id == PID_AGGREGATE {
-                return Some(RouteAttrs::new(NextHopGroup::new(vec![NextHop::blackhole()], false), af.distance.map_or(200, |x| x.2)));
+                return Some((RouteAttrs::new(NextHopGroup::new(vec![NextHop::blackhole()], false), af.distance.map_or(200, |x| x.2)), 0));
             }
             if b.path_id < PID_IMPORT {
                 return None;
@@ -2273,10 +2308,16 @@ impl Engine {
         if hops.len() > 1 && a.x().overlay.is_none() {
             self.weigh(conf.bandwidth, tab, d, b, &mut hops);
         }
+        let table = a.x().table;
+        if table != 0 {
+            for h in &mut hops {
+                h.vrf = h.vrf.or(Some(self.insts[i].vrf));
+            }
+        }
         let mut r = RouteAttrs::new(NextHopGroup::new(hops, multihop), dist);
         r.metric = if a.has(attr::F_MED) { a.med } else { 0 };
         r.tag = a.x().tag;
-        Some(r)
+        Some((r, table))
     }
 
     /// Weighted ECMP by link bandwidth, or by the number of nodes behind each

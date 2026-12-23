@@ -169,7 +169,10 @@ pub fn text(raw: &[u8], v6: bool) -> String {
 
 /// The numbers up to `max` that fulfil the operators.
 fn ranges(ops: &[(u8, u64)], max: u16) -> Ranges {
-    let max = max as u64;
+    spans(ops, max as u64).into_iter().map(|(a, b)| (a as u16, b as u16)).collect()
+}
+
+fn spans(ops: &[(u8, u64)], max: u64) -> Vec<(u64, u64)> {
     let one = |(op, v): &(u8, u64)| {
         let mut r: Vec<(u64, u64)> = vec![];
         if op & LESS != 0 && *v > 0 {
@@ -200,7 +203,7 @@ fn ranges(ops: &[(u8, u64)], max: u16) -> Ranges {
             _ => out.push((a, b)),
         }
     }
-    out.into_iter().map(|(a, b)| (a as u16, b as u16)).collect()
+    out
 }
 
 /// Do these bits fulfil the operators?
@@ -250,7 +253,11 @@ fn matches(raw: &[u8], v6: bool) -> Option<Vec<FlowMatch>> {
     let mut out = vec![];
     for p in parse(raw, v6)? {
         out.push(match p {
-            Part::Prefix(_, _, skip) if skip != 0 => return None,
+            Part::Prefix(t, p, skip) if skip != 0 => {
+                let IpAddr::V6(value) = p.addr else { return None };
+                let mask = (u128::MAX.checked_shr(skip as u32).unwrap_or(0) & u128::MAX.checked_shl(128 - p.len as u32).unwrap_or(0)).into();
+                if t == 1 { FlowMatch::DestinationBits { mask, value } } else { FlowMatch::SourceBits { mask, value } }
+            }
             Part::Prefix(t, p, _) => {
                 let p = rib_api::Prefix::new(p.addr, p.len);
                 if t == 1 { FlowMatch::Destination(p) } else { FlowMatch::Source(p) }
@@ -269,7 +276,7 @@ fn matches(raw: &[u8], v6: bool) -> Option<Vec<FlowMatch>> {
                     Some(m) => m,
                     None => continue,
                 },
-                _ => return None,
+                _ => FlowMatch::FlowLabel(spans(&v, 0xfffff).into_iter().map(|(a, b)| (a as u32, b as u32)).collect()),
             },
         });
     }

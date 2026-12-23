@@ -546,6 +546,24 @@ fn routes_of_an_earlier_process_go_when_all_is_there() {
     n.finish();
 }
 
+/// `set table` in a route map.
+#[test]
+fn routes_in_another_table() {
+    let map = |t: &str| format!("route-map T permit 5\n match tag 7\nexit\nroute-map T permit 10\n{t}exit\n");
+    let conf = " address-family ipv4 unicast\n  neighbor 10.0.0.11 route-map T in\n  neighbor 10.0.0.11 soft-reconfiguration inbound\n";
+    let (mut n, m) = start(&[11, 12], conf);
+    n.conf(&map(" set table 77\n"));
+    n.send(11, P, "path=65011");
+    nh(&mut n, 0, 11, true, true, 0);
+    let t = VrfId::table(77).0;
+    assert_eq!((m.get(t, P), m.get(0, P)), ("10.0.0.11@0 [20/0]".into(), "-".into()));
+    n.conf(&map(" no set table 77\n"));
+    assert_eq!((m.get(t, P), m.get(0, P)), ("-".into(), "10.0.0.11 [20/0]".into()));
+    n.conf(&map(" set table 78\n"));
+    assert_eq!((m.get(VrfId::table(78).0, P), m.get(0, P)), ("10.0.0.11@0 [20/0]".into(), "-".into()));
+    n.finish();
+}
+
 fn end_of_patience(n: &mut Net) {
     n.e.rejoined();
     n.run();

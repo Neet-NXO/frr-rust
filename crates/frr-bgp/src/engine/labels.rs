@@ -147,7 +147,7 @@ impl Engine {
 
     /// Packets with a label for a route go where the route leads.
     fn follow(&self, vrf: VrfId, fib: u32) -> Option<LabelAction> {
-        let a = self.fibs.list.get(fib as usize)?.0.as_ref()?;
+        let a = &self.fibs.list.get(fib as usize)?.0.as_ref()?.0;
         let hops = a.group.nexthops().iter().map(|h| NextHop { vrf: h.vrf.or((vrf != VrfId::DEFAULT).then_some(vrf)), ..*h });
         Some(LabelAction::Forward(NextHopGroup::new(hops.collect(), a.group.recursive)))
     }

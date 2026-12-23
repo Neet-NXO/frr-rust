@@ -135,14 +135,23 @@ impl Engine {
                 let Some(tab) = tab else { continue };
                 let mut all = tab.t.iter().filter(|d| tab.t.dest(*d).fib != 0).peekable();
                 while all.peek().is_some() {
-                    let mut b = RouteBatch::with_capacity(x.vrf, 8192);
+                    let mut to: Vec<RouteBatch> = vec![RouteBatch::with_capacity(x.vrf, 8192)];
                     let mut refs = HashMap::new();
                     for d in all.by_ref().take(8192) {
                         let (Some(p), set) = (tab.t.key(d).prefix(f), tab.t.dest(d).fib) else { continue };
-                        let a = *refs.entry(set).or_insert_with(|| b.attrs(self.fibs.list[set as usize].0.clone().expect("in use")));
-                        b.add(rib_api::Prefix::new(p.addr, p.len), a);
+                        let (n, a) = *refs.entry(set).or_insert_with(|| {
+                            let t = self.fibs.target(set, x.vrf);
+                            let n = to.iter().position(|b| b.vrf == t).unwrap_or_else(|| {
+                                to.push(RouteBatch::new(t));
+                                to.len() - 1
+                            });
+                            (n, to[n].attrs(self.fibs.list[set as usize].0.clone().expect("in use").0))
+                        });
+                        to[n].add(rib_api::Prefix::new(p.addr, p.len), a);
                     }
-                    let _ = tx.send(Fib::Routes(b));
+                    for b in to {
+                        let _ = tx.send(Fib::Routes(b));
+                    }
                 }
             }
         }

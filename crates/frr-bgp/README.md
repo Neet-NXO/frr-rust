@@ -70,15 +70,13 @@ Different from FRR:
 * Flowspec: rules become filters of nftables, in the order of RFC 8955. More of
   them can be installed than in FRR: any set of values, only ports, limits of
   the rate, marking, redirection to IPv6 routers. A rule without an action lets
-  packets through. Rules with a flow label or with an IPv6 prefix that skips
-  bits are passed on, but not installed. As in FRR, the rules of a neighbour are
+  packets through. As in FRR, the rules of a neighbour are
   not compared with its unicast routes (RFC 8955, section 6); accept them only
   from neighbours that may filter traffic.
 * EVPN: duplicate addresses are found here, not in zebra. `show evpn <mac|
   arp-cache> vni <all|N> duplicate` lists them; a host that is frozen is
   withdrawn. A prefix route with the VNI of a VRF that is not known here
   (downstream VNI) is not used.
-* `set table` is accepted, but `rib-api` has no table for a single route.
 * Conditional advertisement reacts at once; its timer is accepted and unused.
 * With `capability dynamic`, address families can also be added and removed
   without a new session. Add-path still needs one.
