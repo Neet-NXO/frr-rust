@@ -6,6 +6,7 @@ use crate::tlv::*;
 use igp::graph::{Builder, Edge, Graph, Hop, NodeFlags, Spt, NONE};
 use igp::timer::Ms;
 use rib_api::*;
+use crate::sr::{prefix_sid, Caps, Fad, Flex, PrefixSid, P_VALUE};
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -17,6 +18,8 @@ pub const DISTANCE: u8 = 115;
 pub struct Tree {
     pub v6: bool,
     pub mt: u16,
+    /// 0, or a flexible algorithm.
+    pub algo: u8,
     pub nodes: Vec<NodeId>,
     pub index: HashMap<NodeId, u32>,
     pub graph: Graph,
@@ -41,12 +44,13 @@ pub struct Route {
     pub down: bool,
     pub external: bool,
     pub subs: Box<[u8]>,
+    pub sid: Option<PrefixSid>,
     pub since: Ms,
 }
 
 impl PartialEq for Route {
     fn eq(&self, o: &Route) -> bool {
-        (self.cost, &self.nhs, &self.from, self.down, self.external, &self.subs) == (o.cost, &o.nhs, &o.from, o.down, o.external, &o.subs)
+        (self.cost, &self.nhs, &self.from, self.down, self.external, &self.subs, self.sid) == (o.cost, &o.nhs, &o.from, o.down, o.external, &o.subs, o.sid)
     }
 }
 
@@ -84,9 +88,12 @@ impl Engine {
     }
 
     /// Our own links, as they are now and not as last announced.
-    fn root_edges(&self, l: u8, v6: bool, mt: u16, index: &HashMap<NodeId, u32>) -> Vec<Edge> {
+    fn root_edges(&self, l: u8, v6: bool, mt: u16, fad: Option<&Fad>, index: &HashMap<NodeId, u32>) -> Vec<Edge> {
         let mut out = vec![];
         for c in self.circuits.values().filter(|c| c.active() && c.level & l != 0) {
+            if fad.is_some() && !Engine::link_ok(fad, &self.link_subs(c, l, None)) {
+                continue;
+            }
             let cost = self.out_metric(c, l);
             let usable = |a: &&Adj| a.mt.contains(&mt) && self.next_hop(c, a, v6).is_some();
             if c.kind == Kind::Lan {
@@ -109,9 +116,9 @@ impl Engine {
         }
     }
 
-    fn tree(&self, l: u8, v6: bool, frags: &[Frags]) -> Tree {
+    fn tree(&self, l: u8, v6: bool, fad: Option<&Fad>, frags: &[Frags]) -> Tree {
         let mt = if v6 { self.conf.v6_mt() } else { MT_STD };
-        let mut t = Tree { v6, mt, ..Default::default() };
+        let mut t = Tree { v6, mt, algo: fad.map_or(0, |f| f.algo), ..Default::default() };
         let me = node(&self.conf.sys, 0);
         t.nodes = frags.iter().map(|f| f.id).collect();
         t.index = t.nodes.iter().enumerate().map(|(i, n)| (*n, i as u32)).collect();
@@ -121,17 +128,23 @@ impl Engine {
             let pseudo = f.id[6] != 0;
             b.node(NodeFlags { pseudo, no_transit: !pseudo && f.overloaded(mt) });
             if f.id == me {
-                self.root_edges(l, v6, mt, &t.index).into_iter().for_each(|e| b.edge(e));
+                self.root_edges(l, v6, mt, fad, &t.index).into_iter().for_each(|e| b.edge(e));
                 continue;
             }
             if !pseudo && !speaks(f, v6, mt) {
                 continue;
             }
+            // Only those who take part in an algorithm know where to send its packets.
+            if let Some(x) = fad.filter(|_| !pseudo) {
+                if !self.lv(l).caps.get(&sys(&f.id)).is_some_and(|c| c.algos.contains(&x.algo)) {
+                    continue;
+                }
+            }
             // Pseudonodes are the same in all topologies.
             let mt = if pseudo { MT_STD } else { mt };
             for (k, v) in f.list.iter().flat_map(|x| x.tlvs()) {
                 let _ = is_reach(k, v, |r| {
-                    if let Some(to) = t.index.get(&r.node).filter(|_| r.mt == mt) {
+                    if let Some(to) = t.index.get(&r.node).filter(|_| r.mt == mt && (pseudo || fad.is_none() || Engine::link_ok(fad, r.subs))) {
                         b.edge(Edge { to: *to, cost: r.metric, link: NONE });
                     }
                 });
@@ -163,18 +176,37 @@ impl Engine {
         }
         let t0 = std::time::Instant::now();
         let now = self.now;
+        let caps: BTreeMap<SysId, Caps> = self.alive(l).iter().filter(|f| f.id[6] == 0).map(|f| (sys(&f.id), Caps::parse(f.list.iter().flat_map(|x| x.tlvs().of(T_CAP))))).collect();
+        let fads = self.elect_fads(&caps);
+        let part = fads != self.lv(l).fads;
+        let x = self.lv_mut(l);
+        (x.caps, x.fads) = (caps, fads);
+        if part {
+            // Our LSP says in which algorithms we take part.
+            self.changed(l);
+        }
         let mut table: BTreeMap<Prefix, Route> = BTreeMap::new();
         let frags = self.alive(l);
         let families = [(false, self.circuits.values().any(|c| c.conf.v4)), (true, self.circuits.values().any(|c| c.conf.v6))];
-        let trees: Vec<Tree> = families.into_iter().filter(|f| f.1).map(|f| self.tree(l, f.0, &frags)).collect();
+        let trees: Vec<Tree> = families.into_iter().filter(|f| f.1).map(|f| self.tree(l, f.0, None, &frags)).collect();
         for t in &trees {
             self.collect(l, t, &frags, &mut table);
+        }
+        let mut flex = BTreeMap::new();
+        for (a, (_, fad)) in self.lv(l).fads.iter().filter(|f| f.1 .1.supported() && self.sr_on()) {
+            let trees: Vec<Tree> = families.into_iter().filter(|f| f.1).map(|f| self.tree(l, f.0, Some(fad), &frags)).collect();
+            let mut routes = BTreeMap::new();
+            for t in &trees {
+                self.collect(l, t, &frags, &mut routes);
+            }
+            flex.insert(*a, Flex { fad: fad.clone(), trees, routes });
         }
         let x = &mut self.levels[l as usize - 1];
         for (p, r) in &mut table {
             r.since = x.routes.get(p).filter(|o| *o == r).map_or(now, |o| o.since);
         }
         x.routes = table;
+        x.flex = flex;
         x.trees = trees;
         x.spf.ran(now);
         x.spf_runs += 1;
@@ -184,10 +216,15 @@ impl Engine {
 
     fn collect(&self, l: u8, t: &Tree, frags: &[Frags], table: &mut BTreeMap<Prefix, Route>) {
         let mut sets: HashMap<u32, Arc<[Nh]>> = HashMap::new();
-        let to_l2 = l == L1 && !self.conf.att_ignore && !self.l2_up();
+        // The first one to use an index keeps it.
+        let mut taken: HashMap<(u32, bool), Prefix> = HashMap::new();
+        let to_l2 = t.algo == 0 && l == L1 && !self.conf.att_ignore && !self.l2_up();
         for n in &t.spt.order {
             let f = &frags[*n as usize];
             if f.id[6] != 0 || (*n != t.spt.root && !speaks(f, t.v6, t.mt)) {
+                continue;
+            }
+            if t.algo != 0 && !own_or_takes_part(self, l, t, &f.id) {
                 continue;
             }
             let dist = t.spt.dist[*n as usize];
@@ -216,6 +253,17 @@ impl Engine {
                 wide.entry(any).or_insert(r);
             }
             for (p, r) in wide {
+                let mut sid = if self.sr_on() { prefix_sid(r.subs, t.algo) } else { None };
+                if let Some(s) = sid {
+                    let first = *taken.entry((s.value, s.flags & P_VALUE != 0)).or_insert(p);
+                    if first != p {
+                        module_api::warn!("ISIS {}: {p} and {first} have the same segment {}", self.conf.tag, s.value);
+                        sid = None;
+                    }
+                }
+                if t.algo != 0 && sid.is_none() {
+                    continue;
+                }
                 let cost = dist.saturating_add(r.metric);
                 match table.get_mut(&p) {
                     Some(o) if (o.down, o.cost) < (r.down, cost) => {}
@@ -230,7 +278,7 @@ impl Engine {
                         o.from.push(who);
                     }
                     o => {
-                        let new = Route { cost, nhs: nhs.clone(), from: vec![who], down: r.down, external: r.external, subs: r.subs.into(), since: 0 };
+                        let new = Route { cost, nhs: nhs.clone(), from: vec![who], down: r.down, external: r.external, subs: r.subs.into(), sid, since: 0 };
                         match o {
                             Some(o) => *o = new,
                             None => drop(table.insert(p, new)),
@@ -243,25 +291,22 @@ impl Engine {
 
     /// The best route of the two levels for each prefix.
     pub fn best(&self) -> BTreeMap<Prefix, (u8, &Route)> {
-        let mut out: BTreeMap<Prefix, (u8, &Route)> = BTreeMap::new();
-        for l in [L1, L2] {
-            for (p, r) in &self.levels[l as usize - 1].routes {
-                match out.get(p) {
-                    Some((_, o)) if !o.down => {}
-                    _ => drop(out.insert(*p, (l, r))),
-                }
-            }
-        }
-        out
+        best_of(self.levels.each_ref().map(|l| &l.routes))
+    }
+
+    /// A next hop on one of our links.
+    pub(crate) fn via(&self, ifindex: u32, gw: IpAddr) -> NextHop {
+        let mut h = NextHop::gateway(gw);
+        h.ifindex = ifindex;
+        h.onlink = gw.is_ipv4() && self.circuits.get(&ifindex).is_some_and(|c| {
+            !c.addrs4.iter().any(|a| Prefix::new(a.addr, a.len).contains(gw) || a.peer == Some(gw))
+        });
+        h
     }
 
     pub fn attrs(&self, l: u8, p: &Prefix, r: &Route) -> RouteAttrs {
         let one = |n: &Nh| {
-            let mut h = NextHop::gateway(n.gw);
-            h.ifindex = n.ifindex;
-            h.onlink = n.gw.is_ipv4() && self.circuits.get(&n.ifindex).is_some_and(|c| {
-                !c.addrs4.iter().any(|a| Prefix::new(a.addr, a.len).contains(n.gw) || a.peer == Some(n.gw))
-            });
+            let mut h = self.via(n.ifindex, n.gw);
             self.sr_encap(l, p, r, n, &mut h);
             h
         };
@@ -312,6 +357,25 @@ impl Engine {
             self.spf_soon(l);
         }
     }
+}
+
+/// The best route of level 1 and level 2 for each prefix.
+pub fn best_of(levels: [&BTreeMap<Prefix, Route>; 2]) -> BTreeMap<Prefix, (u8, &Route)> {
+    let mut out: BTreeMap<Prefix, (u8, &Route)> = BTreeMap::new();
+    for (l, routes) in [L1, L2].into_iter().zip(levels) {
+        for (p, r) in routes {
+            match out.get(p) {
+                Some((_, o)) if !o.down => {}
+                _ => drop(out.insert(*p, (l, r))),
+            }
+        }
+    }
+    out
+}
+
+/// Does the router take part in the tree's algorithm?
+fn own_or_takes_part(e: &Engine, l: u8, t: &Tree, n: &NodeId) -> bool {
+    sys(n) == e.conf.sys || e.lv(l).caps.get(&sys(n)).is_some_and(|c| c.algos.contains(&t.algo))
 }
 
 /// Does the router take part in the topology?

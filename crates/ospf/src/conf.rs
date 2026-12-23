@@ -3,6 +3,7 @@
 use filter::{parse_proto, Filters};
 use igp::auth::Algo;
 use igp::cfg::{after, dotted, num, Node, Schema, Tree};
+use igp::te::{affinity_map, AffinityMap, LinkParams};
 use igp::throttle::ThrottleConf;
 use rib_api::{Prefix, Proto};
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,26 +68,7 @@ pub struct IfParams {
     pub ti_lfa: Option<bool>,
     /// Version 3 point-to-multipoint: address, cost, poll interval.
     pub neighbors: BTreeMap<Ipv6Addr, NbrConf>,
-    pub link: LinkParams,
-}
-
-/// `link-params` of an interface, for traffic engineering.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LinkParams {
-    pub enable: bool,
-    pub metric: Option<u32>,
-    /// Bits/s as FRR takes them: bytes/s, IEEE float bits.
-    pub max_bw: Option<u32>,
-    pub max_rsv_bw: Option<u32>,
-    pub unrsv_bw: BTreeMap<u8, u32>,
-    pub admin_group: Option<u32>,
-    pub neighbor: Option<(Ipv4Addr, u32)>,
-    pub delay: Option<(u32, Option<(u32, u32)>)>,
-    pub delay_variation: Option<u32>,
-    pub loss: Option<u32>,
-    pub res_bw: Option<u32>,
-    pub ava_bw: Option<u32>,
-    pub use_bw: Option<u32>,
+    pub link: Option<LinkParams>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -239,8 +221,8 @@ pub struct RouterInfoConf {
     /// `Some(true)`: AS scope.
     pub on: Option<bool>,
     pub pce_addr: Option<Ipv4Addr>,
-    pub pce_scope: u32,
-    pub pce_flags: u32,
+    pub pce_scope: Option<u32>,
+    pub pce_flags: Option<u32>,
     pub pce_domains: BTreeSet<u32>,
     pub pce_neighbors: BTreeSet<u32>,
 }
@@ -297,6 +279,8 @@ pub struct Conf {
     pub ifs: BTreeMap<String, BTreeMap<Option<Ipv4Addr>, IfParams>>,
     /// Lists, route maps and key chains.
     pub filters: Arc<Filters>,
+    /// Names for bits of link attributes.
+    pub affinity: AffinityMap,
 }
 
 impl Conf {
@@ -346,6 +330,7 @@ impl Conf {
             fa_self: false,
             ifs: BTreeMap::new(),
             filters: Arc::default(),
+            affinity: AffinityMap::new(),
         }
     }
 
@@ -424,7 +409,7 @@ pub const SCHEMA: Schema = Schema {
         "ipv6 ospf6 bfd", "ipv6 ospf6 graceful-restart hello-delay", "ipv6 ospf6 neighbor % poll-interval",
         "ipv6 ospf6 neighbor % cost", "ipv6 ospf6 p2p-p2mp connected-prefixes",
         "metric", "max-bw", "max-rsv-bw", "unrsv-bw %", "admin-grp", "neighbor % as", "delay", "delay-variation",
-        "packet-loss", "res-bw", "ava-bw", "use-bw",
+        "packet-loss", "res-bw", "ava-bw", "use-bw", "affinity-mode", "affinity-map %",
     ],
     negative: &["passive-interface %", "graceful-restart helper strict-lsa-checking", "ip ospf capability opaque",
         "ip ospf passive", "ip ospf mpls ldp-sync"],
@@ -449,6 +434,7 @@ fn addr_tail<'a>(w: &'a [&'a str]) -> (&'a [&'a str], Option<Ipv4Addr>) {
 /// All instances of one version. What is wrong goes to `bad`, as text.
 pub fn compile(v3: bool, t: &Tree, filters: &Arc<Filters>, bad: &mut Vec<String>) -> Vec<Conf> {
     let mut out: Vec<Conf> = vec![];
+    let affinity: AffinityMap = t.0.iter().filter_map(|n| affinity_map(&n.line.split(' ').collect::<Vec<_>>())).collect();
     for n in &t.0 {
         let w: Vec<&str> = n.line.split(' ').collect();
         let r = match w.as_slice() {
@@ -472,6 +458,7 @@ pub fn compile(v3: bool, t: &Tree, filters: &Arc<Filters>, bad: &mut Vec<String>
             }
         }
         c.filters = filters.clone();
+        c.affinity = affinity.clone();
         out.push(c);
     }
     for n in &t.0 {
@@ -655,7 +642,7 @@ fn router_line(c: &mut Conf, w: &[&str]) -> R {
         }
         ["pce", k @ ("flag" | "scope"), n] => {
             let v = n.strip_prefix("0x").map_or_else(|| n.parse(), |h| u32::from_str_radix(h, 16)).map_err(|_| "bad number")?;
-            if *k == "flag" { c.ri.pce_flags = v } else { c.ri.pce_scope = v }
+            if *k == "flag" { c.ri.pce_flags = Some(v) } else { c.ri.pce_scope = Some(v) }
         }
         ["segment-routing", "on"] => c.sr.on = true,
         ["segment-routing", "global-block", a, b, r @ ..] => {
@@ -788,10 +775,7 @@ fn area_line(v3: bool, a: &mut AreaConf, w: &[&str]) -> R {
 fn if_line(v3: bool, inst: u16, m: &mut BTreeMap<Option<Ipv4Addr>, IfParams>, node: &Node) -> R {
     let w: Vec<&str> = node.line.split(' ').collect();
     if node.line == "link-params" {
-        let l = &mut m.entry(None).or_default().link;
-        for k in &node.kids {
-            link_line(l, &k.line.split(' ').collect::<Vec<_>>()).map_err(|e| format!("{}: {e}", k.line))?;
-        }
+        m.entry(None).or_default().link = Some(LinkParams::parse(node)?);
         return Ok(());
     }
     let (no, w) = match w.as_slice() {
@@ -923,39 +907,6 @@ fn if6_line(p: &mut IfParams, w: &[&str]) -> R {
         }
         ["graceful-restart", "hello-delay", n] => p.hello_delay = Some(num(Some(n), 1, 1800)?),
         ["bfd", r @ ..] => bfd(p, r)?,
-        _ => return Err(UNKNOWN.into()),
-    }
-    Ok(())
-}
-
-fn link_line(l: &mut LinkParams, w: &[&str]) -> R {
-    let bw = |s: &str| s.parse::<f32>().map(f32::to_bits).map_err(|_| "expected a bandwidth".to_string());
-    match w {
-        ["enable"] => l.enable = true,
-        ["metric", n] => l.metric = Some(num(Some(n), 0, u32::MAX)?),
-        ["max-bw", b] => l.max_bw = Some(bw(b)?),
-        ["max-rsv-bw", b] => l.max_rsv_bw = Some(bw(b)?),
-        ["unrsv-bw", c, b] => {
-            l.unrsv_bw.insert(num(Some(c), 0, 7)?, bw(b)?);
-        }
-        ["admin-grp", g] => {
-            l.admin_group = Some(
-                g.strip_prefix("0x").map_or_else(|| g.parse(), |h| u32::from_str_radix(h, 16)).map_err(|_| "bad number")?,
-            )
-        }
-        ["neighbor", a, "as", n] => {
-            l.neighbor = Some((a.parse().map_err(|_| "expected A.B.C.D")?, num(Some(n), 1, u32::MAX)?))
-        }
-        ["delay", d] => l.delay = Some((num(Some(d), 0, 0xff_ffff)?, None)),
-        ["delay", d, "min", a, "max", b] => {
-            l.delay = Some((num(Some(d), 0, 0xff_ffff)?, Some((num(Some(a), 0, 0xff_ffff)?, num(Some(b), 0, 0xff_ffff)?))))
-        }
-        ["delay-variation", d] => l.delay_variation = Some(num(Some(d), 0, 0xff_ffff)?),
-        ["packet-loss", p] => l.loss = Some((p.parse::<f64>().map_err(|_| "expected a percentage")? / 0.000003) as u32),
-        ["res-bw", b] => l.res_bw = Some(bw(b)?),
-        ["ava-bw", b] => l.ava_bw = Some(bw(b)?),
-        ["use-bw", b] => l.use_bw = Some(bw(b)?),
-        ["affinity", ..] | ["extended-admin-group", ..] => {}
         _ => return Err(UNKNOWN.into()),
     }
     Ok(())

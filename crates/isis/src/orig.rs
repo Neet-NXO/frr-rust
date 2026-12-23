@@ -126,7 +126,7 @@ impl Engine {
             let (tlv, head) = if mt == MT_STD { (T_IP6, vec![]) } else { (T_IP6_MT, mt.to_be_bytes().to_vec()) };
             // Without the external bit, as FRR: to it, a prefix that is external in one
             // LSP and internal in another is two, of which the farther one wins.
-            let entry = ip_entry(p, metric, false, &self.prefix_subs(p));
+            let entry = ip_entry(p, metric, false, &self.prefix_subs(p, external));
             out.items.push(Item { tlv, head, name, entry });
             return;
         }
@@ -139,7 +139,7 @@ impl Engine {
             out.items.push(Item { tlv: T_IP_INT, head: vec![], name: name.clone(), entry });
         }
         if self.conf.wide {
-            out.items.push(Item { tlv: T_IP, head: vec![], name, entry: ip_entry(p, metric, external, &self.prefix_subs(p)) });
+            out.items.push(Item { tlv: T_IP, head: vec![], name, entry: ip_entry(p, metric, external, &self.prefix_subs(p, external)) });
         }
     }
 
@@ -172,10 +172,9 @@ impl Engine {
             put_tlv(b, T_HOST, &self.hostname.as_bytes()[..self.hostname.len().min(255)]);
         }
         if let Some(r) = self.rid {
-            let mut v = r.octets().to_vec();
-            v.p8(0);
-            v.put(&self.capability_subs());
-            put_tlv(b, T_CAP, &v);
+            for subs in self.capability_subs() {
+                put_tlv(b, T_CAP, &[&r.octets()[..], &[0], &subs].concat());
+            }
             put_tlv(b, T_ADDR4, &r.octets());
             if self.conf.wide {
                 put_tlv(b, T_TE_ID, &self.conf.te_router.filter(|_| self.conf.te).unwrap_or(r).octets());
@@ -207,12 +206,12 @@ impl Engine {
                     let mut mts: Vec<u16> = c.ups(l).flat_map(|a| a.mt.iter().copied()).collect();
                     mts.sort();
                     mts.dedup();
-                    self.neighbor(&mut out, &x.dis, metric, &[], &self.lan_subs(c, l), &mts);
+                    self.neighbor(&mut out, &x.dis, metric, &[], &self.link_subs(c, l, None), &mts);
                 }
             } else {
                 for a in c.ups(l) {
                     let m = if self.conf.fabric && self.conf.tier == Some(0) { 0xffe } else { metric };
-                    self.neighbor(&mut out, &node(&a.sys, 0), m, &c.ifindex.to_be_bytes(), &self.p2p_subs(c, a), &a.mt);
+                    self.neighbor(&mut out, &node(&a.sys, 0), m, &c.ifindex.to_be_bytes(), &self.link_subs(c, l, Some(a)), &a.mt);
                 }
             }
         }

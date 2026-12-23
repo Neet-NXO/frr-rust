@@ -53,6 +53,12 @@ impl Engine {
         self.areas.get(&area).is_none_or(|a| a.conf.kind == AreaKind::Normal)
     }
 
+    /// The same for an opaque one.
+    pub(crate) fn opaque_options(&self, area: u32) -> u8 {
+        let nssa = self.areas.get(&area).is_some_and(|a| a.conf.kind == AreaKind::Nssa);
+        if nssa { v2::O_NP as u8 } else { self.lsa_options(area) }
+    }
+
     /// Version 2: the options field of an LSA for this area.
     fn lsa_options(&self, area: u32) -> u8 {
         (if self.normal(area) { v2::O_E } else { 0 }) as u8

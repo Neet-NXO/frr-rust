@@ -151,6 +151,8 @@ impl Net {
                         }
                     }
                 }
+                Out::Reserve(a, n) => self.nodes[i].e.sr_reserved(a, n),
+                Out::Release(..) => {}
                 Out::Labels(v) => {
                     for (l, a) in v {
                         match a {
@@ -212,6 +214,35 @@ impl Net {
                 v.join(" ")
             }
         }
+    }
+
+    /// The way of a packet with this label from a router: `2 3 pop` or `2 3/16003 lost`.
+    pub fn trace(&self, i: usize, label: u32) -> String {
+        let (mut i, mut stack, mut out) = (i, vec![label], vec![]);
+        for _ in 0..20 {
+            let Some(top) = stack.pop() else {
+                out.push("ip".to_string());
+                break;
+            };
+            match self.nodes[i].labels.get(&top) {
+                None => {
+                    out.push(format!("lost {top}"));
+                    break;
+                }
+                Some(LabelAction::PopToVrf(_)) => {}
+                Some(LabelAction::Forward(g)) => {
+                    let h = g.nexthops()[0];
+                    if let Encap::Mpls(l) = h.encap {
+                        stack.extend(l.as_slice().iter().rev());
+                    }
+                    let l = self.links.iter().find(|l| l.ends.contains(&(i, h.ifindex))).unwrap();
+                    let has = |n: usize, x: &u32| self.nodes[n].links[x].addrs.iter().any(|a| Some(a.addr) == h.gateway);
+                    i = l.ends.iter().find(|(n, x)| has(*n, x)).unwrap().0;
+                    out.push((i + 1).to_string());
+                }
+            }
+        }
+        out.join(" ")
     }
 
     pub fn adjacencies(&self, i: usize) -> usize {

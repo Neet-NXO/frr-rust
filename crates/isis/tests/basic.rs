@@ -1,5 +1,6 @@
 //! Routers talking to each other in virtual time.
 mod common;
+use rib_api::Encap;
 use common::*;
 use rib_api::Proto;
 
@@ -184,6 +185,93 @@ fn bfd_and_ldp_synchronization() {
     net.configure(0, &c(1, "", P2P));
     net.run(100);
     assert_eq!((net.adjacencies(0), net.nodes[0].bfd.len()), (2, 0));
+}
+
+#[test]
+fn segment_routing() {
+    let mut net = Net::new();
+    let more = |i: usize| {
+        let how = ["", " no-php-flag", " explicit-null", ""][i - 1];
+        // Another block on one of them.
+        let block = if i == 2 { " segment-routing global-block 20000 20999\n" } else { "" };
+        format!(" metric-style wide\n segment-routing on\n{block} segment-routing prefix 10.0.0.{i}/32 index {i}{how}\n segment-routing prefix 2001:db8::{i}/128 index 10{i}{how}\n")
+    };
+    for i in 1..=4 {
+        let r = net.router(&conf(i, "49.0001", &["lo", "eth0", "eth1"], &more(i), if i > 2 { P2P } else { "" }));
+        net.iface(r, "lo", &[&format!("10.0.0.{i}/32"), &format!("2001:db8::{i}/128")]);
+    }
+    wire(&mut net, (0, "eth0"), (1, "eth0"));
+    wire(&mut net, (1, "eth1"), (2, "eth0"));
+    let last = wire(&mut net, (2, "eth1"), (3, "eth0"));
+    // One LAN, one mismatch of circuit types, one point-to-point link.
+    net.configure(1, &(conf(2, "49.0001", &["lo", "eth0"], &more(2), "") + "interface eth1\n ip router isis 1\n ipv6 router isis 1\n isis network point-to-point\nexit\n"));
+    net.run(30_000);
+    // By FRR's rules: swapped to the block of the next router, and popped before the last.
+    assert_eq!([net.trace(0, 16004), net.trace(0, 16104), net.trace(3, 16001)], ["2 3 4 ip", "2 3 4 ip", "3 2 1 ip"]);
+    assert_eq!(net.trace(3, 16002), "3 2 ip");
+    assert!(net.nodes[1].labels.contains_key(&20002) && !net.nodes[2].labels.contains_key(&16003));
+    let encap = |net: &Net, i: usize, p: &str| match net.nodes[i].fib[&p.parse().unwrap()].group.nexthops()[0].encap {
+        Encap::Mpls(l) => l.as_slice().to_vec(),
+        _ => vec![],
+    };
+    assert_eq!(encap(&net, 0, "10.0.0.4/32"), [20004]);
+    assert_eq!(encap(&net, 0, "10.0.0.2/32"), [20002]);
+    assert_eq!(encap(&net, 2, "10.0.0.4/32"), [0; 0]);
+    assert_eq!((encap(&net, 3, "10.0.0.3/32"), encap(&net, 3, "2001:db8::3/128")), (vec![0], vec![2]));
+    // Adjacency segments, for both families.
+    let sids = |net: &Net, i: usize| net.nodes[i].labels.keys().filter(|l| **l < 16000).map(|l| net.trace(i, *l)).collect::<Vec<_>>();
+    // The LAN has a neighbour for each level.
+    assert_eq!(sids(&net, 1), ["1 ip", "1 ip", "1 ip", "1 ip", "3 ip", "3 ip"]);
+    assert_eq!(sids(&net, 3), ["3 ip", "3 ip"]);
+    let e = &net.nodes[0].e;
+    let show = |w: &str| isis::show::show(&[e], &w.split(' ').collect::<Vec<_>>()).unwrap();
+    assert!(show("segment-routing node").contains(" 0000.0000.0002  20000 - 20999  15000 - 15999  SPF        0    \n"), "{}", show("segment-routing node"));
+    assert!(show("route level-1 prefix-sid").contains("Swap(16004, 20004)"), "{}", show("route prefix-sid"));
+    // An index that two prefixes have belongs to the first one.
+    net.configure(3, &conf(4, "49.0001", &["lo", "eth0"], &more(4).replace("index 4", "index 2"), P2P));
+    net.run(10_000);
+    assert_eq!((net.trace(0, 16002), encap(&net, 0, "10.0.0.4/32").len()), ("2 ip".to_string(), 0));
+    net.set_up(last, false, false);
+    net.run(10_000);
+    assert_eq!((net.trace(0, 16104), sids(&net, 2).len()), ("lost 16104".to_string(), 2));
+    net.configure(0, &conf(1, "49.0001", &["lo", "eth0", "eth1"], "", ""));
+    net.run(10_000);
+    assert!(net.nodes[0].labels.is_empty());
+    assert!(net.nodes[0].fib.values().all(|a| a.group.nexthops().iter().all(|h| h.encap == Encap::None)));
+}
+
+#[test]
+fn flexible_algorithm() {
+    // A square; the short side is red.
+    let mut net = Net::new();
+    let map = "affinity-map red bit-position 3\naffinity-map far bit-position 70\n";
+    let more = |i: usize, algo: &str| format!(" segment-routing on\n segment-routing prefix 10.0.0.{i}/32 index {i}\n segment-routing prefix 10.0.0.{i}/32 algorithm 128 index 20{i}\n flex-algo 128\n{algo}  dataplane sr-mpls\n exit\n");
+    let def = "  advertise-definition\n  affinity exclude-any red far\n";
+    for i in 1..=4 {
+        let red = if i < 3 { "interface eth0\n link-params\n  affinity red\n exit-link-params\nexit\n" } else { "" };
+        let r = net.router(&format!("{map}{}{red}", conf(i, "49.0001", &["lo", "eth0", "eth1"], &more(i, if i == 3 { def } else { "" }), P2P)));
+        net.iface(r, "lo", &[&format!("10.0.0.{i}/32")]);
+    }
+    wire(&mut net, (0, "eth0"), (1, "eth0"));
+    wire(&mut net, (0, "eth1"), (2, "eth0"));
+    wire(&mut net, (2, "eth1"), (3, "eth1"));
+    wire(&mut net, (3, "eth0"), (1, "eth1"));
+    net.run(40_000);
+    assert_eq!([net.trace(0, 16002), net.trace(0, 16202), net.trace(1, 16201)], ["2 ip", "3 4 2 ip", "4 3 1 ip"]);
+    let e = &net.nodes[0].e;
+    let show = |w: &str| isis::show::show(&[e], &w.split(' ').collect::<Vec<_>>()).unwrap();
+    assert!(show("flex-algo").contains("Source: 0000.0000.0003\n  Priority: 128\n  Equal to local: no\n  Local state: enabled"), "{}", show("flex-algo"));
+    assert!(show("segment-routing node algorithm 128").matches("Flex-Algo 128").count() == 8);
+    assert!(show("route level-1 prefix-sid").contains(" 202  Swap(16202, 16202)  128 "), "{}", show("route level-1 prefix-sid"));
+    assert!(show("route level-1 algorithm 128 prefix-sid").contains("Swap(16202, 16202)"));
+    // A router that takes no part is not on the way.
+    net.configure(3, &conf(4, "49.0001", &["lo", "eth0", "eth1"], " segment-routing on\n", P2P));
+    net.run(10_000);
+    assert_eq!([net.trace(0, 16202), net.trace(0, 16203)], ["lost 16202", "3 ip"]);
+    // A better definition that nobody can carry out.
+    net.configure(1, &format!("{map}{}", conf(2, "49.0001", &["lo", "eth0", "eth1"], &more(2, "  advertise-definition\n  priority 200\n  metric-type te\n"), P2P)));
+    net.run(10_000);
+    assert_eq!([net.trace(0, 16203), net.trace(0, 16003)], ["lost 16203", "3 ip"]);
 }
 
 #[test]

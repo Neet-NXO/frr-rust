@@ -10,7 +10,7 @@ use igp::timer::Ms;
 use igp::wire::ip4;
 use rib_api::{InterfaceInfo, Prefix};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -183,13 +183,26 @@ pub fn show(ms: &mut [Member], a: &[&str], now: Ms) -> Option<String> {
             ["interface", "traffic", r @ ..] => traffic(e, r.first().copied(), &mut o, &mut j),
             ["interface", r @ ..] => interfaces(e, r.first().copied(), &mut o, &mut j),
             ["neighbor", r @ ..] => neighbors(e, r, &mut o, &mut j),
-            ["route", r @ ..] => routes(e, *r == ["detail"], &mut o, &mut j),
+            ["route", r @ ..] => {
+                routes(e, *r == ["detail"], &mut o, &mut j);
+                o.push('\n');
+            }
             ["border-routers"] => {
                 let mut x = Map::new();
                 routers(e, &mut o, &mut x);
                 j.insert("routers".into(), Value::Object(x));
             }
-            ["reachable-routers"] if !a.json => o.push_str("No OSPF reachable router information exist\n"),
+            ["reachable-routers"] if e.conf.opaque => {
+                reachable_routers(e, &mut o, &mut j);
+                o.push('\n');
+            }
+            ["reachable-routers"] => o.push_str("No OSPF reachable router information exist\n"),
+            ["database", "segment-routing", r @ ..] => {
+                o.push_str(&crate::sr::show(e, r, a.json)?);
+                if a.json {
+                    return Some(o);
+                }
+            }
             ["database", r @ ..] => database(e, r, a.json, &mut o, &mut j)?,
             ["summary-address", ..] => aggregates(e, a.words.len() > 1, &mut o, &mut j),
             ["graceful-restart", "helper", ..] => helper(e, a.words.len() > 2, &mut o, &mut j),
@@ -784,7 +797,7 @@ pub fn reason(r: u8) -> &'static str {
     }
 }
 
-fn hops(e: &Engine, nhs: &[Nh], adv: bool, detail: bool, o: &mut String) -> Value {
+fn hops(e: &Engine, nhs: &[Nh], adv: Option<Option<u32>>, detail: bool, o: &mut String) -> Value {
     let mut l = vec![];
     for n in nhs {
         let name = e.links.get(&n.ifindex).map_or("", |l| l.name.as_str());
@@ -792,10 +805,11 @@ fn hops(e: &Engine, nhs: &[Nh], adv: bool, detail: bool, o: &mut String) -> Valu
             Some(g) => {
                 let _ = writeln!(o, "{:24}   via {g}, {name}", "");
                 let mut j = obj(json!({"ip": g.to_string(), "via": name}));
-                if adv {
-                    j.insert("advertisedRouter".into(), json!(ip4(n.rid).to_string()));
+                if let Some(from) = adv {
+                    let from = ip4(from.unwrap_or(n.rid));
+                    j.insert("advertisedRouter".into(), json!(from.to_string()));
                     if detail {
-                        let _ = writeln!(o, "{:24}   adv {}", "", ip4(n.rid));
+                        let _ = writeln!(o, "{:24}   adv {from}", "");
                     }
                 }
                 l.push(Value::Object(j));
@@ -807,6 +821,12 @@ fn hops(e: &Engine, nhs: &[Nh], adv: bool, detail: bool, o: &mut String) -> Valu
         }
     }
     json!(l)
+}
+
+/// The router whose LSA led to a route, or that is on the way to it in our area.
+fn origin(e: &Engine, r: &Route) -> Option<u32> {
+    let near = |a: &Area| a.spf.routers.contains_key(&r.adv);
+    (matches!(r.kind, Kind::Intra | Kind::Inter) || e.areas.values().any(near)).then_some(r.adv)
 }
 
 fn routes(e: &Engine, detail: bool, o: &mut String, j: &mut Map<String, Value>) {
@@ -834,11 +854,14 @@ fn routes(e: &Engine, detail: bool, o: &mut String, j: &mut Map<String, Value>) 
         let _ = writeln!(o, "{t} {ps:<18}    [{}] area: {}", r.cost, ip4(r.area));
         v.insert("cost".into(), json!(r.cost));
         v.insert("area".into(), json!(ip4(r.area).to_string()));
-        v.insert("nexthops".into(), hops(e, &r.nhs, true, detail, o));
+        v.insert("nexthops".into(), hops(e, &r.nhs, Some(origin(e, r)), detail, o));
         j.insert(ps, Value::Object(v));
     }
     o.push('\n');
     routers(e, o, j);
+    if e.conf.opaque {
+        reachable_routers(e, o, j);
+    }
     o.push_str("============ OSPF external routing table ===========\n");
     for (p, r) in e.routes.table.iter().filter(|(_, r)| ext(r)) {
         let ps = p.to_string();
@@ -848,7 +871,7 @@ fn routes(e: &Engine, detail: bool, o: &mut String, j: &mut Map<String, Value>) 
         };
         let _ = writeln!(o, "N {t} {ps:<18}    [{cost}] tag: {}", r.tag);
         v.insert("tag".into(), json!(r.tag));
-        v.insert("nexthops".into(), hops(e, &r.nhs, true, detail, o));
+        v.insert("nexthops".into(), hops(e, &r.nhs, Some(origin(e, r)), detail, o));
         j.insert(ps, Value::Object(v));
     }
     o.push('\n');
@@ -865,29 +888,43 @@ pub fn border_routers(e: &Engine) -> Vec<(u32, &RouterPath)> {
 
 fn routers(e: &Engine, o: &mut String, j: &mut Map<String, Value>) {
     o.push_str("============ OSPF router routing table =============\n");
-    for (r, p) in border_routers(e) {
-        let inter = p.kind == Kind::Inter;
-        let abr = p.flags & R_B != 0 && !inter;
-        let asbr = p.flags & R_E != 0 || inter;
-        let _ = writeln!(
-            o,
-            "R    {:<15}    {} [{}] area: {}{}{}",
-            ip4(r).to_string(), if inter { "IA" } else { "  " }, p.cost, ip4(p.area), if abr { ", ABR" } else { "" }, if asbr { ", ASBR" } else { "" }
-        );
-        let mut v = obj(json!({"routeType": "R ", "cost": p.cost, "area": ip4(p.area).to_string()}));
-        if inter {
-            v.insert("IA".into(), json!(true));
-            v.insert("ia".into(), json!(true));
-        }
-        v.insert("routerType".into(), json!(match (abr, asbr) {
-            (true, true) => "abr asbr",
-            (true, _) => "abr",
-            _ => "asbr",
-        }));
-        v.insert("nexthops".into(), hops(e, &p.nhs, false, false, o));
-        j.insert(ip4(r).to_string(), Value::Object(v));
-    }
+    border_routers(e).into_iter().for_each(|(r, p)| router_route(e, r, p, o, j));
     o.push('\n');
+}
+
+/// Not only border routers. FRR has this for the users of opaque LSAs.
+fn reachable_routers(e: &Engine, o: &mut String, j: &mut Map<String, Value>) {
+    o.push_str("============ OSPF reachable routers table =============\n");
+    let all: BTreeMap<(u32, u32), &RouterPath> = e.areas.values().flat_map(|a| &a.spf.routers).filter(|(r, _)| **r != e.rid).map(|(r, p)| ((*r, p.area), p)).collect();
+    all.into_iter().for_each(|((r, _), p)| router_route(e, r, p, o, j));
+    o.push('\n');
+}
+
+fn router_route(e: &Engine, r: u32, p: &RouterPath, o: &mut String, j: &mut Map<String, Value>) {
+    let inter = p.kind == Kind::Inter;
+    let abr = p.flags & R_B != 0 && !inter;
+    let asbr = p.flags & R_E != 0 || inter;
+    let _ = writeln!(
+        o,
+        "R    {:<15}    {} [{}] area: {}{}{}",
+        ip4(r).to_string(), if inter { "IA" } else { "  " }, p.cost, ip4(p.area), if abr { ", ABR" } else { "" }, if asbr { ", ASBR" } else { "" }
+    );
+    let mut v = obj(json!({"routeType": "R ", "cost": p.cost, "area": ip4(p.area).to_string()}));
+    if inter {
+        v.insert("IA".into(), json!(true));
+        v.insert("ia".into(), json!(true));
+    }
+    let kind = match (abr, asbr) {
+        (true, true) => "abr asbr",
+        (true, _) => "abr",
+        (_, true) => "asbr",
+        _ => "",
+    };
+    if !kind.is_empty() {
+        v.insert("routerType".into(), json!(kind));
+    }
+    v.insert("nexthops".into(), hops(e, &p.nhs, None, false, o));
+    j.insert(ip4(r).to_string(), Value::Object(v));
 }
 
 struct Kinds {
@@ -1008,7 +1045,7 @@ fn table(e: &Engine, k: &Kinds, of: &str, l: &[(LsaKey, Lsa)], o: &mut String, j
     if l.is_empty() {
         return;
     }
-    let _ = write!(o, "                {}{of}\n\nLink ID         ADV Router      Age  Seq#       CkSum{}\n", k.title, match k.kind {
+    let _ = write!(o, "                {}{of}\n\n{}  ADV Router      Age  Seq#       CkSum{}\n", k.title, if k.kind >= v2::OPAQUE_LINK { "Opaque-Type/Id" } else { "Link ID       " }, match k.kind {
         v2::ROUTER => "  Link count",
         v2::SUMMARY | v2::EXTERNAL | v2::NSSA => "  Route",
         _ => "",
@@ -1060,6 +1097,7 @@ fn detail(e: &Engine, k: &LsaKey, l: &Lsa, o: &mut String) -> Value {
     });
     let flags = match (l.own, k.kind) {
         (true, v2::ROUTER | v2::NETWORK) => 0x3,
+        (true, v2::OPAQUE_LINK | v2::OPAQUE_AREA | v2::OPAQUE_AS) => 0x1,
         (true, _) if translated => 0x2b,
         (true, _) => 0xb,
         _ => 0x6,
@@ -1067,7 +1105,7 @@ fn detail(e: &Engine, k: &LsaKey, l: &Lsa, o: &mut String) -> Value {
     let opt = h.options() as u32;
     let _ = write!(
         o,
-        "  LS age: {}\n  Options: 0x{opt:x}  : {}\n  LS Flags: 0x{flags:x} {}\n",
+        "  LS age: {}\n  Options: 0x{opt:<2x} : {}\n  LS Flags: 0x{flags:x} {}\n",
         l.age(e.now), options(opt), if translated { "(Translated from Type-7)" } else { " " }
     );
     let mut j = obj(json!({"lsaAge": l.age(e.now), "options": options(opt), "lsaFlags": flags}));
@@ -1098,14 +1136,16 @@ fn detail(e: &Engine, k: &LsaKey, l: &Lsa, o: &mut String) -> Value {
             v2::ASBR => "(AS Boundary Router address)".into(),
             v2::EXTERNAL => "(External Network Number)".into(),
             v2::NSSA => "(External Network Number for NSSA)".into(),
-            v2::OPAQUE_LINK | v2::OPAQUE_AREA | v2::OPAQUE_AS => format!("({})", opaque_name(k.id)),
+            v2::OPAQUE_LINK => "(Link-Local Opaque-Type/ID)".into(),
+            v2::OPAQUE_AREA => "(Area-Local Opaque-Type/ID)".into(),
+            v2::OPAQUE_AS => "(AS-external Opaque-Type/ID)".into(),
             _ => String::new(),
         },
         h.seq(), h.cksum(), h.len()
     );
     for (a, b) in obj(json!({
         "lsaType": type_name(false, k.kind), "linkStateId": id, "advertisingRouter": adv, "lsaSeqNumber": format!("{:08x}", h.seq()),
-        "checksum": format!("{:04x}", h.cksum()), "length": h.len(),
+        "checksum": format!("{:x}", h.cksum()), "length": h.len(),
     })) {
         j.insert(a, b);
     }
@@ -1172,26 +1212,36 @@ fn detail(e: &Engine, k: &LsaKey, l: &Lsa, o: &mut String) -> Value {
             }
         }
         _ => {
-            o.push_str(&crate::te::describe(k, b));
-            j.insert("opaqueValues".into(), crate::te::describe_json(k, b));
+            let (kind, id) = (k.id >> 24, k.id & 0xff_ffff);
+            let whole = b.len() % 4 == 0;
+            let _ = write!(
+                o,
+                "  Opaque-Type {kind} ({})\n  Opaque-ID   0x{id:x}\n  Opaque-Info: {} octets of data{}\n",
+                opaque_name(kind), b.len(), if whole { "" } else { "(Invalid length?)" }
+            );
+            let (text, v) = crate::opaque::describe(k, b);
+            o.push_str(&text);
+            j.extend(obj(json!({"opaqueType": opaque_name(kind), "opaqueId": id, "opaqueLength": b.len(), "opaqueLengthValid": whole})));
+            if whole {
+                j.insert("opaqueValues".into(), v);
+            }
             o.push('\n');
         }
     }
     Value::Object(j)
 }
 
-fn opaque_name(id: u32) -> String {
-    let n = match id >> 24 {
+fn opaque_name(kind: u32) -> &'static str {
+    match kind {
         1 => "Traffic Engineering LSA",
         2 => "Sycamore Optical Topology Descriptions",
-        3 => "grace-LSA",
+        3 => "Grace-LSA",
         4 => "Router Information LSA",
         6 => "Inter-AS TE-v2 LSA",
         7 => "Extended Prefix Opaque LSA",
         8 => "Extended Link Opaque LSA",
-        _ => "Private or unassigned",
-    };
-    format!("{n}: {}/{}", id >> 24, id & 0xff_ffff)
+        _ => "Unknown",
+    }
 }
 
 fn aggregates(e: &Engine, detail: bool, o: &mut String, j: &mut Map<String, Value>) {

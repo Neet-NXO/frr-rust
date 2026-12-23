@@ -2,6 +2,7 @@
 
 use crate::conf::mt_name;
 use crate::tlv::*;
+use igp::te::g;
 use igp::wire::{be16, be32, Rd};
 use rib_api::Prefix;
 use serde_json::{json, Map, Value};
@@ -39,23 +40,6 @@ impl Out {
         self.text = o.text;
         Value::Object(o.json)
     }
-}
-
-/// `%g` of C.
-fn g(x: f32) -> String {
-    let x = x as f64;
-    if x == 0.0 || !x.is_finite() {
-        return if x == 0.0 { "0".into() } else { x.to_string().to_lowercase() };
-    }
-    let e = format!("{x:.5e}");
-    let (m, exp) = e.split_once('e').unwrap_or((&e, "0"));
-    let exp: i32 = exp.parse().unwrap_or(0);
-    let trim = |s: &str| if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s.to_string() };
-    if !(-4..6).contains(&exp) {
-        let sign = if exp < 0 { '-' } else { '+' };
-        return format!("{}e{sign}{:02}", trim(m), exp.abs());
-    }
-    trim(&format!("{x:.*}", (5 - exp) as usize))
 }
 
 /// Names as the TLV text uses them: "standard" for the first topology.
@@ -115,7 +99,7 @@ fn behavior(c: u16) -> &'static str {
 }
 
 /// The numbers of the bits that are set, broken into lines.
-fn bits(words: &[u32], indent: usize) -> String {
+pub fn bits(words: &[u32], indent: usize) -> String {
     let (mut s, mut line) = (String::new(), 0);
     let set = words.iter().enumerate().flat_map(|(i, w)| (0..32).filter(move |b| w >> b & 1 != 0).map(move |b| i * 32 + b));
     for (n, b) in set.enumerate() {
@@ -135,7 +119,7 @@ fn bits(words: &[u32], indent: usize) -> String {
 }
 
 /// An extended group, most significant word first.
-fn group(words: &[u32], indent: usize) -> String {
+pub fn group(words: &[u32], indent: usize) -> String {
     if words.is_empty() {
         return "not-set".into();
     }
@@ -664,9 +648,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn numbers_like_c() {
-        let f = [0.0, 1.25e8, 1e5, 123_456.0, 1_234_567.0, 0.5, 0.000_03, 100.0];
-        assert_eq!(f.map(g), ["0", "1.25e+08", "100000", "123456", "1.23457e+06", "0.5", "3e-05", "100"]);
+    fn groups() {
         assert_eq!(group(&[5, 0, 1], 3), "0x00000001 00000000 00000005 ");
         assert_eq!((bits(&[5, 1], 0), bits(&[0], 0)), ("0, 2, 32".into(), "not-set".into()));
     }

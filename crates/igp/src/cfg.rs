@@ -86,6 +86,14 @@ impl Schema {
         if w.is_empty() {
             return false;
         }
+        // Each affinity is a setting of its own, but many can be in one line.
+        let head = (w[0] == "no") as usize;
+        if w.get(head) == Some(&"affinity") {
+            let n = head + 1 + matches!(w.get(head + 1), Some(&("include-any" | "include-all" | "exclude-any"))) as usize;
+            if w.len() > n + 1 {
+                return w[n..].iter().fold(false, |c, name| c | self.edit(t, path, &format!("{} {name}", w[..n].join(" "))));
+            }
+        }
         let mut kids = &mut t.0;
         for p in path {
             let key = self.key(&words(p));

@@ -641,13 +641,7 @@ impl Engine {
             vec![NextHop::blackhole()]
         } else {
             let one = |n: &Nh| {
-                let mut h = match n.gw {
-                    Some(g) => NextHop::gateway(g),
-                    None => NextHop::interface(n.ifindex),
-                };
-                h.ifindex = n.ifindex;
-                // Unnumbered links have gateways outside of any subnet.
-                h.onlink = n.gw.is_some_and(|g| g.is_ipv4()) && self.ifs.get(&n.iface).is_some_and(|f| f.kind == NetType::P2p && !f.subnet().contains(n.gw.unwrap_or(f.addr)));
+                let mut h = self.via(n);
                 self.sr_encap(p, r, n, &mut h);
                 h
             };
@@ -666,8 +660,20 @@ impl Engine {
         }
     }
 
+    pub(crate) fn via(&self, n: &Nh) -> NextHop {
+        let mut h = match n.gw {
+            Some(g) => NextHop::gateway(g),
+            None => NextHop::interface(n.ifindex),
+        };
+        h.ifindex = n.ifindex;
+        // Unnumbered links have gateways outside of any subnet.
+        h.onlink = n.gw.is_some_and(|g| g.is_ipv4()) && self.ifs.get(&n.iface).is_some_and(|f| f.kind == NetType::P2p && !f.subnet().contains(n.gw.unwrap_or(f.addr)));
+        h
+    }
+
     fn install_routes(&mut self, table: BTreeMap<Prefix, Route>) {
         let old = std::mem::replace(&mut self.routes.table, table);
+        let old_paths = self.sr_paths();
         let backups = self.compute_backups();
         let old_backups = std::mem::replace(&mut self.routes.backups, backups);
         let force = std::mem::take(&mut self.routes.force);
@@ -691,7 +697,7 @@ impl Engine {
             if self.routes.local.contains(p) {
                 continue;
             }
-            if !force && old.get(p) == Some(r) && old_backups.get(p) == self.routes.backups.get(p) {
+            if !force && old.get(p) == Some(r) && old_backups.get(p) == self.routes.backups.get(p) && old_paths.get(p) == self.sr.paths.get(p) {
                 continue;
             }
             let a = self.attrs(p, r);

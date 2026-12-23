@@ -37,6 +37,7 @@ pub struct Node {
     pub links: BTreeMap<u32, InterfaceInfo>,
     pub groups: BTreeSet<(u32, IpAddr)>,
     pub bfd: BTreeMap<IpAddr, bool>,
+    pub labels: BTreeMap<u32, LabelAction>,
     /// Routes from before a restart.
     pub stale: BTreeSet<Prefix>,
 }
@@ -86,7 +87,7 @@ impl Net {
         let mut e = Engine::new(self.v3, VrfId::DEFAULT, self.now, 1_700_000_000_000, 1000 + i as u64);
         e.set_auto_rid(0x01010101 * (i as u32 + 1));
         self.nodes.push(Node {
-            name: format!("r{}", i + 1), e, conf: String::new(), fib: BTreeMap::new(), links: BTreeMap::new(), groups: BTreeSet::new(), bfd: BTreeMap::new(),
+            name: format!("r{}", i + 1), e, conf: String::new(), fib: BTreeMap::new(), links: BTreeMap::new(), groups: BTreeSet::new(), bfd: BTreeMap::new(), labels: BTreeMap::new(),
             stale: BTreeSet::new(),
         });
         self.configure(i, conf);
@@ -211,13 +212,51 @@ impl Net {
                     }
                 }
                 Out::Bfd { peer, conf, .. } => drop(self.nodes[i].bfd.insert(peer, conf.is_some())),
-                Out::Labels(_) => {}
+                Out::Reserve(a, n) => self.nodes[i].e.sr_reserved(a, n),
+                Out::Release(..) => {}
+                Out::Labels(v) => {
+                    for (l, a) in v {
+                        match a {
+                            Some(a) => drop(self.nodes[i].labels.insert(l, a)),
+                            None => assert!(self.nodes[i].labels.remove(&l).is_some(), "label {l} withdrawn twice"),
+                        }
+                    }
+                }
                 Out::Sweep => {
                     let n = &mut self.nodes[i];
                     std::mem::take(&mut n.stale).iter().for_each(|p| drop(n.fib.remove(p)));
                 }
             }
         }
+    }
+
+    /// The way of a packet with this label from a router: `2 3 pop` or `2 3/16003 lost`.
+    pub fn trace(&self, i: usize, label: u32) -> String {
+        let (mut i, mut stack, mut out) = (i, vec![label], vec![]);
+        for _ in 0..20 {
+            let Some(top) = stack.pop() else {
+                out.push("ip".to_string());
+                break;
+            };
+            match self.nodes[i].labels.get(&top) {
+                None => {
+                    out.push(format!("lost {top}"));
+                    break;
+                }
+                Some(LabelAction::PopToVrf(_)) => {}
+                Some(LabelAction::Forward(g)) => {
+                    let h = g.nexthops()[0];
+                    if let Encap::Mpls(l) = h.encap {
+                        stack.extend(l.as_slice().iter().rev());
+                    }
+                    let l = self.links.iter().find(|l| l.ends.contains(&(i, h.ifindex))).unwrap();
+                    let has = |n: usize, x: &u32| self.nodes[n].links[x].addrs.iter().any(|a| Some(a.addr) == h.gateway);
+                    i = l.ends.iter().find(|(n, x)| has(*n, x)).unwrap().0;
+                    out.push((i + 1).to_string());
+                }
+            }
+        }
+        out.join(" ")
     }
 
     pub fn run(&mut self, ms: u64) {
@@ -285,11 +324,11 @@ impl Net {
     pub fn deliver_to(&self, i: usize, dst: &str) -> BTreeSet<usize> {
         let dst: IpAddr = dst.parse().unwrap();
         let mut out = BTreeSet::new();
-        self.trace(i, dst, &mut vec![], &mut out);
+        self.walk(i, dst, &mut vec![], &mut out);
         out
     }
 
-    fn trace(&self, i: usize, dst: IpAddr, seen: &mut Vec<usize>, out: &mut BTreeSet<usize>) {
+    fn walk(&self, i: usize, dst: IpAddr, seen: &mut Vec<usize>, out: &mut BTreeSet<usize>) {
         assert!(!seen.contains(&i), "loop to {dst} at r{}: {seen:?}", i + 1);
         let n = &self.nodes[i];
         if n.links.values().any(|l| l.oper_up && l.addrs.iter().any(|a| a.addr == dst)) {
@@ -303,7 +342,7 @@ impl Net {
             let to = h.gateway.unwrap_or(dst);
             let next = l.ends.iter().find(|e| self.nodes[e.0].links[&e.1].addrs.iter().any(|a| a.addr == to));
             let next = next.unwrap_or_else(|| panic!("r{}: gateway {to} for {p} is not on the link", i + 1));
-            self.trace(next.0, dst, seen, out);
+            self.walk(next.0, dst, seen, out);
         }
         seen.pop();
     }

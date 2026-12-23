@@ -1,7 +1,7 @@
 //! The commands, for help and completion.
 
 use module_api::Command;
-use module_api::Section::{Interface, LinkParams, Ospf, Ospf6};
+use module_api::Section::{Interface, Ospf, Ospf6};
 
 const fn i(syntax: &'static str, help: &'static str) -> Command {
     Command::config(Interface, syntax, help)
@@ -11,9 +11,6 @@ const fn o(syntax: &'static str, help: &'static str) -> Command {
 }
 const fn s(syntax: &'static str, help: &'static str) -> Command {
     Command::config(Ospf6, syntax, help)
-}
-const fn l(syntax: &'static str, help: &'static str) -> Command {
-    Command::config(LinkParams, syntax, help)
 }
 const fn x(syntax: &'static str, help: &'static str) -> Command {
     Command::exec(syntax, help)
@@ -70,19 +67,6 @@ pub const V2: &[Command] = &[
     i("ip ospf bfd profile NAME", "BFD parameters"),
     i("ip ospf mpls ldp-sync", "Avoid the interface until LDP is ready"),
     i("ip ospf mpls ldp-sync holddown (0-10000)", "Longest time to wait for LDP"),
-    l("enable", "Turn on traffic engineering for the interface"),
-    l("metric (0-4294967295)", "Traffic engineering metric"),
-    l("max-bw BANDWIDTH", "Bandwidth in bytes per second"),
-    l("max-rsv-bw BANDWIDTH", "Bandwidth that can be reserved"),
-    l("unrsv-bw (0-7) BANDWIDTH", "Unreserved bandwidth by priority"),
-    l("admin-grp BITPATTERN", "Administrative group"),
-    l("neighbor A.B.C.D as (1-4294967295)", "Router in another AS"),
-    l("delay (0-16777215) [min (0-16777215) max (0-16777215)]", "Delay in microseconds"),
-    l("delay-variation (0-16777215)", "Jitter in microseconds"),
-    l("packet-loss PERCENTAGE", "Lost packets"),
-    l("res-bw BANDWIDTH", "Residual bandwidth"),
-    l("ava-bw BANDWIDTH", "Available bandwidth"),
-    l("use-bw BANDWIDTH", "Bandwidth in use"),
     o("ospf router-id A.B.C.D", "Our identity"),
     o("ospf abr-type <cisco|ibm|shortcut|standard>", "When to act as area border router"),
     o("ospf rfc1583compatibility", "Choose external routes as in RFC 1583"),
@@ -267,7 +251,6 @@ mod tests {
                 let path: &[&str] = match c.section {
                     Ospf | Ospf6 => &[router],
                     Interface => &["interface eth0"],
-                    LinkParams => &["interface eth0", "link-params"],
                     Top => &[],
                     _ => continue,
                 };

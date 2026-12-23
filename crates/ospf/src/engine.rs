@@ -23,6 +23,9 @@ pub enum Out {
     /// Receive packets for this multicast group.
     Member { ifindex: u32, group: IpAddr, on: bool },
     Routes(RouteBatch),
+    /// Claim a block of labels, by first label and size, or give it back.
+    Reserve(u32, u32),
+    Release(u32, u32),
     /// Watch this neighbor with BFD, or no longer.
     Bfd { ifindex: u32, local: IpAddr, peer: IpAddr, conf: Option<BfdConf> },
     /// Labels, for segment routing: the whole new state of those that changed.
@@ -335,12 +338,13 @@ pub struct Stats {
 #[derive(Default)]
 pub struct Ids {
     map: HashMap<(u16, u32, Prefix), u32>,
-    next: u32,
+    /// By kind of LSA.
+    next: HashMap<u16, u32>,
 }
 
 impl Ids {
     pub fn get(&mut self, kind: u16, area: u32, p: Prefix) -> u32 {
-        let next = &mut self.next;
+        let next = self.next.entry(kind).or_default();
         *self.map.entry((kind, area, p)).or_insert_with(|| {
             *next += 1;
             *next
@@ -348,7 +352,8 @@ impl Ids {
     }
     pub fn put(&mut self, kind: u16, area: u32, p: Prefix, id: u32) {
         self.map.insert((kind, area, p), id);
-        self.next = self.next.max(id);
+        let next = self.next.entry(kind).or_default();
+        *next = id.max(*next);
     }
 }
 
@@ -518,6 +523,7 @@ impl Engine {
         }
         self.check_helpers();
         self.sync_ldp();
+        self.sr_configure();
         self.dirty = true;
         self.dirty_ext = true;
         self.schedule_spf();
