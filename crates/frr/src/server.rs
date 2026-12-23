@@ -16,12 +16,9 @@ use std::sync::Arc;
 /// Longest accepted line.
 const LINE: u64 = 1 << 20;
 
-/// Claim the socket. Fails if another instance answers on it.
-pub fn bind(path: &Path) -> Result<UnixListener, String> {
+/// Make a socket, for root only or for the users of the command line too.
+pub fn bind(path: &Path, users: bool) -> Result<UnixListener, String> {
     let e = |e: io::Error| format!("{}: {e}", path.display());
-    if UnixStream::connect(path).is_ok() {
-        return Err(format!("another instance answers on {}", path.display()));
-    }
     // Left over from a crash.
     let _ = std::fs::remove_file(path);
     if let Some(d) = path.parent() {
@@ -34,7 +31,7 @@ pub fn bind(path: &Path) -> Result<UnixListener, String> {
     let l = l.map_err(e)?;
     // Whoever may connect may do everything, as with FRR's group `frrvty`.
     let group = unsafe { libc::getgrnam(c"frrvty".as_ptr()) };
-    if !group.is_null() {
+    if users && !group.is_null() {
         let gid = unsafe { (*group).gr_gid };
         if std::os::unix::fs::chown(path, None, Some(gid)).is_ok() {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)).map_err(e)?;

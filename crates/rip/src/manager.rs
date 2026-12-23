@@ -4,7 +4,9 @@ use crate::config::Config;
 use crate::engine::{port, Engine, Out};
 use bfd_api::{Bfd, BfdClient, BfdEvent, SessionKey, SessionParams};
 use filter::Filters;
-use module_api::{debug, warn, CmdError, Command, ConfigLine, Context, Section, Stop, Subscription};
+use module_api::{
+    debug, warn, CmdError, Command, ConfigLine, Context, Section, Stop, Subscription,
+};
 use proto_rt::{Handle, Ifaces, Protocol, Rng, SendOpt, Sock, Timers, Watch};
 use rib_api::{Proto, RibClient, RibEvent};
 use std::collections::{BTreeMap, BTreeSet};
@@ -159,7 +161,10 @@ impl<const V6: bool> Manager<V6> {
     fn open(vrf: &str) -> io::Result<Sock> {
         // Updates must not leave the link. Replies to requests from further away
         // are possible, but a hop limit of 1 is what keeps RIP inside.
-        let s = Sock::udp(V6)?.reuse()?.ttl(if V6 { 255 } else { 1 })?.multicast_loop(false)?;
+        let s = Sock::udp(V6)?
+            .reuse()?
+            .ttl(if V6 { 255 } else { 1 })?
+            .multicast_loop(false)?;
         let mut s = s.control_traffic()?.buffers(1 << 20)?;
         if !V6 {
             s.unicast_ttl(64)?;
@@ -179,8 +184,12 @@ impl<const V6: bool> Manager<V6> {
             .keys()
             .filter_map(|n| Some((n.clone(), self.ifaces.vrf(n)?)))
             .collect();
-        let gone: Vec<String> =
-            self.running.iter().filter(|(n, r)| vrfs.get(*n) != Some(&r.engine.vrf)).map(|(n, _)| n.clone()).collect();
+        let gone: Vec<String> = self
+            .running
+            .iter()
+            .filter(|(n, r)| vrfs.get(*n) != Some(&r.engine.vrf))
+            .map(|(n, _)| n.clone())
+            .collect();
         for n in gone {
             self.act(&n, now);
             if let Some(mut r) = self.running.remove(&n) {
@@ -195,7 +204,12 @@ impl<const V6: bool> Manager<V6> {
             let r = self.running.entry(n.clone()).or_insert_with(|| {
                 self.next_token += 1;
                 fresh.push(n.clone());
-                Running { engine: Engine::new(V6, id, Rng::from_system(), now), sock: None, token: self.next_token, joined: BTreeSet::new() }
+                Running {
+                    engine: Engine::new(V6, id, Rng::from_system(), now),
+                    sock: None,
+                    token: self.next_token,
+                    joined: BTreeSet::new(),
+                }
             });
             if r.sock.is_none() {
                 match Self::open(&n) {
@@ -211,7 +225,8 @@ impl<const V6: bool> Manager<V6> {
                 }
             }
             r.engine.debug = self.debug.clone();
-            r.engine.set_config(&self.conf.instances[&n], &self.filters, now);
+            r.engine
+                .set_config(&self.conf.instances[&n], &self.filters, now);
             r.engine.set_links(&self.ifaces, &self.conf.ifs, now);
             self.act(&n, now);
         }
@@ -220,9 +235,19 @@ impl<const V6: bool> Manager<V6> {
 
     /// Have the routes that are to be redistributed sent, all of them again if some are new.
     fn subscribe(&mut self, again: bool) {
-        let want: BTreeSet<Proto> = self.conf.instances.values().flat_map(|i| i.redistribute.keys().copied()).collect();
+        let want: BTreeSet<Proto> = self
+            .conf
+            .instances
+            .values()
+            .flat_map(|i| i.redistribute.keys().copied())
+            .collect();
         if want != self.subscribed || (again && !want.is_empty()) {
-            let s = |redistribute| rib_api::Subscription { interfaces: true, vrfs: true, redistribute, ..Default::default() };
+            let s = |redistribute| rib_api::Subscription {
+                interfaces: true,
+                vrfs: true,
+                redistribute,
+                ..Default::default()
+            };
             if again && !self.subscribed.is_empty() {
                 let _ = self.rib.subscribe(s(vec![]));
             }
@@ -232,7 +257,9 @@ impl<const V6: bool> Manager<V6> {
     }
 
     fn act(&mut self, vrf: &str, now: Instant) {
-        let Some(mut r) = self.running.remove(vrf) else { return };
+        let Some(mut r) = self.running.remove(vrf) else {
+            return;
+        };
         r.engine.flush();
         let out = std::mem::take(&mut r.engine.out);
         self.carry_out(&mut r, out, now);
@@ -249,27 +276,60 @@ impl<const V6: bool> Manager<V6> {
                     let Some(s) = &r.sock else { continue };
                     if on {
                         if let Err(e) = s.join(group(V6), ifindex) {
-                            warn!("{}: joining the group on {}: {e}", Self::NAME, self.ifaces.name(ifindex));
+                            warn!(
+                                "{}: joining the group on {}: {e}",
+                                Self::NAME,
+                                self.ifaces.name(ifindex)
+                            );
                         }
                         r.joined.insert(ifindex);
                     } else if r.joined.remove(&ifindex) {
                         let _ = s.leave(group(V6), ifindex);
                     }
                 }
-                Out::Send { ifindex, src, to, data } => {
+                Out::Send {
+                    ifindex,
+                    src,
+                    to,
+                    data,
+                } => {
                     let Some(s) = &r.sock else { continue };
                     let to = to.unwrap_or(SocketAddr::new(group(V6), port(V6)));
                     let to = match to {
-                        SocketAddr::V6(a) => SocketAddrV6::new(*a.ip(), a.port(), 0, ifindex).into(),
+                        SocketAddr::V6(a) => {
+                            SocketAddrV6::new(*a.ip(), a.port(), 0, ifindex).into()
+                        }
                         a => a,
                     };
-                    if let Err(e) = s.send(&data, to, SendOpt { src, ifindex, ttl: None }) {
-                        debug!("{}: sending to {to} on {}: {e}", Self::NAME, self.ifaces.name(ifindex));
+                    if let Err(e) = s.send(
+                        &data,
+                        to,
+                        SendOpt {
+                            src,
+                            ifindex,
+                            ttl: None,
+                        },
+                    ) {
+                        debug!(
+                            "{}: sending to {to} on {}: {e}",
+                            Self::NAME,
+                            self.ifaces.name(ifindex)
+                        );
                     }
                 }
-                Out::Watch { peer, ifindex, profile } => {
+                Out::Watch {
+                    peer,
+                    ifindex,
+                    profile,
+                } => {
                     if let Some(b) = &self.bfd {
-                        let _ = b.register(session(peer, ifindex), SessionParams { profile, ..Default::default() });
+                        let _ = b.register(
+                            session(peer, ifindex),
+                            SessionParams {
+                                profile,
+                                ..Default::default()
+                            },
+                        );
                     }
                 }
                 Out::Unwatch { peer, ifindex } => {
@@ -285,7 +345,9 @@ impl<const V6: bool> Manager<V6> {
         if !self.conf.instances.contains_key(vrf) {
             return Err(format!("% {} instance not found\n", Self::TITLE));
         }
-        self.running.get(vrf).ok_or_else(|| format!("% {} instance is disabled\n", Self::TITLE))
+        self.running
+            .get(vrf)
+            .ok_or_else(|| format!("% {} instance is disabled\n", Self::TITLE))
     }
 }
 
@@ -295,7 +357,9 @@ impl<const V6: bool> Protocol for Manager<V6> {
     const COMMANDS: &'static [Command] = if V6 { RIPNG } else { RIP };
 
     fn wants(l: &ConfigLine) -> bool {
-        Config::wants(V6, l) || l.line.starts_with(if V6 { "debug ripng " } else { "debug rip " })
+        Config::wants(V6, l)
+            || l.line
+                .starts_with(if V6 { "debug ripng " } else { "debug rip " })
     }
 
     fn idle_command(line: &str) -> Result<String, CmdError> {
@@ -308,8 +372,14 @@ impl<const V6: bool> Protocol for Manager<V6> {
 
     fn new(ctx: Context, me: Handle<Input>) -> io::Result<Self> {
         let proto = if V6 { Proto::Ripng } else { Proto::Rip };
-        let rib = ctx.connect_rib(proto, me.rib_sink()).map_err(io::Error::other)?;
-        let s = rib_api::Subscription { interfaces: true, vrfs: true, ..Default::default() };
+        let rib = ctx
+            .connect_rib(proto, me.rib_sink())
+            .map_err(io::Error::other)?;
+        let s = rib_api::Subscription {
+            interfaces: true,
+            vrfs: true,
+            ..Default::default()
+        };
         rib.subscribe(s).map_err(io::Error::other)?;
         let h = me.clone();
         let watch = (!V6).then(|| {
@@ -339,7 +409,10 @@ impl<const V6: bool> Protocol for Manager<V6> {
         match ev {
             RibEvent::Redistribute { vrf, routes } => {
                 for r in self.running.values_mut().filter(|r| r.engine.vrf == vrf) {
-                    routes.iter().for_each(|x| r.engine.redistributed(x.prefix, x.proto, x.route.as_ref(), now));
+                    routes.iter().for_each(|x| {
+                        r.engine
+                            .redistributed(x.prefix, x.proto, x.route.as_ref(), now)
+                    });
                 }
                 self.running.values_mut().for_each(|r| r.engine.flush());
             }
@@ -367,13 +440,24 @@ impl<const V6: bool> Protocol for Manager<V6> {
                     for ((peer, ifindex), profile) in r.engine.watched() {
                         let k = SessionKey::single_hop(*peer, *ifindex, r.engine.vrf);
                         if let Some(b) = &self.bfd {
-                            let _ = b.register(k, SessionParams { profile: profile.clone(), ..Default::default() });
+                            let _ = b.register(
+                                k,
+                                SessionParams {
+                                    profile: profile.clone(),
+                                    ..Default::default()
+                                },
+                            );
                         }
                     }
                 }
             }
             Input::Bfd(e) if e.failed() => {
-                let vrfs: Vec<String> = self.running.iter().filter(|r| r.1.engine.vrf == e.key.vrf).map(|r| r.0.clone()).collect();
+                let vrfs: Vec<String> = self
+                    .running
+                    .iter()
+                    .filter(|r| r.1.engine.vrf == e.key.vrf)
+                    .map(|r| r.0.clone())
+                    .collect();
                 for v in vrfs {
                     if let Some(r) = self.running.get_mut(&v) {
                         r.engine.peer_failed((e.key.peer, e.key.ifindex), now);
@@ -386,11 +470,24 @@ impl<const V6: bool> Protocol for Manager<V6> {
     }
 
     fn watches(&self, out: &mut Vec<Watch>) {
-        out.extend(self.running.values().filter_map(|r| Some(Watch { fd: r.sock.as_ref()?.fd(), token: r.token, write: false })));
+        out.extend(self.running.values().filter_map(|r| {
+            Some(Watch {
+                fd: r.sock.as_ref()?.fd(),
+                token: r.token,
+                write: false,
+            })
+        }));
     }
 
     fn ready(&mut self, token: u64, now: Instant) {
-        let Some(vrf) = self.running.iter().find(|r| r.1.token == token).map(|r| r.0.clone()) else { return };
+        let Some(vrf) = self
+            .running
+            .iter()
+            .find(|r| r.1.token == token)
+            .map(|r| r.0.clone())
+        else {
+            return;
+        };
         let r = self.running.get_mut(&vrf).unwrap();
         let mut buf = [0; 9100];
         for _ in 0..BURST {
@@ -398,7 +495,8 @@ impl<const V6: bool> Protocol for Manager<V6> {
             match s.recv(&mut buf) {
                 Ok(Some(m)) => {
                     let multicast = m.dst.is_some_and(|d| d.is_multicast());
-                    r.engine.receive(m.src, m.ifindex, m.ttl, multicast, &buf[..m.len], now);
+                    r.engine
+                        .receive(m.src, m.ifindex, m.ttl, multicast, &buf[..m.len], now);
                 }
                 Ok(None) => break,
                 Err(e) => {
@@ -411,7 +509,12 @@ impl<const V6: bool> Protocol for Manager<V6> {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        self.running.values().filter_map(|r| r.engine.deadline()).chain(self.dirty).chain(self.retry.next()).min()
+        self.running
+            .values()
+            .filter_map(|r| r.engine.deadline())
+            .chain(self.dirty)
+            .chain(self.retry.next())
+            .min()
     }
 
     fn tick(&mut self, now: Instant) {
@@ -470,7 +573,11 @@ impl<const V6: bool> Protocol for Manager<V6> {
         if both {
             proto_rt::putln!(o, "debug {} packet", Self::NAME);
         }
-        for d in self.debug.iter().filter(|d| !(both && d.starts_with("packet"))) {
+        for d in self
+            .debug
+            .iter()
+            .filter(|d| !(both && d.starts_with("packet")))
+        {
             proto_rt::putln!(o, "debug {} {d}", Self::NAME);
         }
         o + &self.conf.config()
@@ -479,15 +586,24 @@ impl<const V6: bool> Protocol for Manager<V6> {
     fn command(&mut self, line: &str, now: Instant) -> Result<String, CmdError> {
         let e = parse::<V6>(line)?;
         Ok(match e {
-            Exec::Routes(v) => self.instance(v).map_or_else(|e| e, |r| r.engine.show_routes(now)),
-            Exec::Status(v) => self.instance(v).map_or_else(|e| e, |r| r.engine.show_status(now)),
+            Exec::Routes(v) => self
+                .instance(v)
+                .map_or_else(|e| e, |r| r.engine.show_routes(now)),
+            Exec::Status(v) => self
+                .instance(v)
+                .map_or_else(|e| e, |r| r.engine.show_status(now)),
             Exec::Clear(v) => {
                 if let Some(v) = v {
                     if let Err(e) = self.instance(v) {
                         return Ok(e);
                     }
                 }
-                let all: Vec<String> = self.running.keys().filter(|n| v.is_none_or(|v| v == *n)).cloned().collect();
+                let all: Vec<String> = self
+                    .running
+                    .keys()
+                    .filter(|n| v.is_none_or(|v| v == *n))
+                    .cloned()
+                    .collect();
                 for v in all {
                     if let Some(r) = self.running.get_mut(&v) {
                         r.engine.clear(now);

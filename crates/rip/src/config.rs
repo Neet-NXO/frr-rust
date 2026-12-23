@@ -6,9 +6,13 @@ use proto_rt::cli::{num, parse};
 use proto_rt::putln;
 use rib_api::{Prefix, Proto};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 
-pub const TIMERS: Times = Times { update: 30, timeout: 180, garbage: 120 };
+pub const TIMERS: Times = Times {
+    update: 30,
+    timeout: 180,
+    garbage: 120,
+};
 /// `allow-ecmp` without a number.
 pub const MULTIPATH: u16 = 16;
 pub const DISTANCE: u8 = 120;
@@ -175,11 +179,18 @@ fn flip<T: Ord>(s: &mut BTreeSet<T>, v: T, on: bool) {
 
 impl Config {
     pub fn new(v6: bool) -> Config {
-        Config { v6, ..Default::default() }
+        Config {
+            v6,
+            ..Default::default()
+        }
     }
 
     fn name(&self) -> &'static str {
-        if self.v6 { "ripng" } else { "rip" }
+        if self.v6 {
+            "ripng"
+        } else {
+            "rip"
+        }
     }
 
     pub fn wants(v6: bool, l: &ConfigLine) -> bool {
@@ -194,7 +205,11 @@ impl Config {
 
     pub fn configure(&mut self, l: &ConfigLine) -> Result<(), CmdError> {
         let (no, w) = l.words();
-        let ours = if self.v6 { Section::Ripng } else { Section::Rip };
+        let ours = if self.v6 {
+            Section::Ripng
+        } else {
+            Section::Rip
+        };
         match l.section() {
             Section::Top => {
                 let vrf = match w[..] {
@@ -213,12 +228,21 @@ impl Config {
                 let head: Vec<&str> = l.parent(0).unwrap_or("").split(' ').collect();
                 let vrf = head.get(3).copied().unwrap_or("default");
                 let i = self.instances.get_mut(vrf).ok_or("the instance is gone")?;
-                if self.v6 { i.configure_v6(no, &w) } else { i.configure_v4(no, &w) }
+                if self.v6 {
+                    i.configure_v6(no, &w)
+                } else {
+                    i.configure_v4(no, &w)
+                }
             }
             Section::Interface => {
                 let head = l.parent(0).unwrap_or("").to_string();
-                let Some(name) = head.split(' ').nth(1).map(String::from) else { return Err(CmdError::Unknown) };
-                let (_, i) = self.ifs.entry(name.clone()).or_insert_with(|| (head, IfConf::default()));
+                let Some(name) = head.split(' ').nth(1).map(String::from) else {
+                    return Err(CmdError::Unknown);
+                };
+                let (_, i) = self
+                    .ifs
+                    .entry(name.clone())
+                    .or_insert_with(|| (head, IfConf::default()));
                 let r = match w[..] {
                     ["ipv6", "ripng", ref w @ ..] if self.v6 => i.split(no, w),
                     ["ip", "rip", ref w @ ..] if !self.v6 => i.configure_v4(no, w),
@@ -241,7 +265,11 @@ impl Config {
             o += "exit\n!\n";
         }
         for (vrf, i) in &self.instances {
-            let suffix = if vrf == "default" { String::new() } else { format!(" vrf {vrf}") };
+            let suffix = if vrf == "default" {
+                String::new()
+            } else {
+                format!(" vrf {vrf}")
+            };
             putln!(o, "router {}{suffix}", self.name());
             i.config(self.v6, &mut o);
             o += "exit\n!\n";
@@ -289,7 +317,9 @@ impl Instance {
     fn configure_v6(&mut self, no: bool, w: &[&str]) -> Result<(), CmdError> {
         match w {
             ["aggregate-address", p] => flip(&mut self.aggregates, prefix(p, true)?, !no),
-            ["ipv6", "distribute-list", w @ ..] | ["distribute-list", w @ ..] => self.distribute(no, w)?,
+            ["ipv6", "distribute-list", w @ ..] | ["distribute-list", w @ ..] => {
+                self.distribute(no, w)?
+            }
             _ => return self.both(true, no, w),
         }
         Ok(())
@@ -361,7 +391,11 @@ impl Instance {
             ["timers", "basic", ..] if no => self.times = TIMERS,
             ["timers", "basic", u, t, g] => {
                 let n = |s: &str| num(s, 1, if v6 { 65535 } else { 32767 });
-                self.times = Times { update: n(u)?, timeout: n(t)?, garbage: n(g)? };
+                self.times = Times {
+                    update: n(u)?,
+                    timeout: n(t)?,
+                    garbage: n(g)?,
+                };
             }
             _ => return Err(CmdError::Unknown),
         }
@@ -422,15 +456,31 @@ impl Instance {
             *o += " passive-interface default\n";
         }
         for i in &self.passive_exceptions {
-            putln!(o, " {}passive-interface {i}", if self.passive_default { "no " } else { "" });
+            putln!(
+                o,
+                " {}passive-interface {i}",
+                if self.passive_default { "no " } else { "" }
+            );
         }
         for ((i, d, p), n) in &self.distribute {
-            let (family, prefix) = (if v6 { "ipv6 " } else { "" }, if *p { "prefix " } else { "" });
-            putln!(o, " {family}distribute-list {prefix}{n} {}{}", d.text(), scope_text(i));
+            let (family, prefix) = (
+                if v6 { "ipv6 " } else { "" },
+                if *p { "prefix " } else { "" },
+            );
+            putln!(
+                o,
+                " {family}distribute-list {prefix}{n} {}{}",
+                d.text(),
+                scope_text(i)
+            );
         }
         for (p, r) in &self.redistribute {
             let m = r.metric.map(|m| format!(" metric {m}")).unwrap_or_default();
-            let n = r.route_map.as_ref().map(|m| format!(" route-map {m}")).unwrap_or_default();
+            let n = r
+                .route_map
+                .as_ref()
+                .map(|m| format!(" route-map {m}"))
+                .unwrap_or_default();
             putln!(o, " redistribute {}{m}{n}", p.name());
         }
         for ((i, d), n) in &self.route_maps {
@@ -443,7 +493,13 @@ impl Instance {
             putln!(o, " aggregate-address {p}");
         }
         if self.times != TIMERS {
-            putln!(o, " timers basic {} {} {}", self.times.update, self.times.timeout, self.times.garbage);
+            putln!(
+                o,
+                " timers basic {} {} {}",
+                self.times.update,
+                self.times.timeout,
+                self.times.garbage
+            );
         }
         if let Some(v) = self.version {
             putln!(o, " version {v}");
@@ -456,7 +512,11 @@ impl Instance {
 
 fn prefix(s: &str, v6: bool) -> Result<Prefix, CmdError> {
     let p: Prefix = parse(s, "prefix")?;
-    if p.is_ipv6() == v6 { Ok(p) } else { Err(format!("'{s}' is of the other address family").into()) }
+    if p.is_ipv6() == v6 {
+        Ok(p)
+    } else {
+        Err(format!("'{s}' is of the other address family").into())
+    }
 }
 
 impl IfConf {
@@ -481,10 +541,13 @@ impl IfConf {
             ["send", "version", v @ ..] => self.send = Some(versions(v)?),
             ["authentication", "mode", ..] if no => self.auth = AuthMode::None,
             ["authentication", "mode", "text"] => self.auth = AuthMode::Text,
-            ["authentication", "mode", "md5"] | ["authentication", "mode", "md5", "auth-length", "old-ripd"] => {
+            ["authentication", "mode", "md5"]
+            | ["authentication", "mode", "md5", "auth-length", "old-ripd"] => {
                 self.auth = AuthMode::Md5 { rfc: false }
             }
-            ["authentication", "mode", "md5", "auth-length", "rfc"] => self.auth = AuthMode::Md5 { rfc: true },
+            ["authentication", "mode", "md5", "auth-length", "rfc"] => {
+                self.auth = AuthMode::Md5 { rfc: true }
+            }
             ["authentication", "string", ..] if no => self.password = None,
             ["authentication", "string", s @ ..] if !s.is_empty() => {
                 let s = s.join(" ");
@@ -530,7 +593,11 @@ impl IfConf {
         match self.auth {
             AuthMode::None => {}
             AuthMode::Text => *o += " ip rip authentication mode text\n",
-            AuthMode::Md5 { rfc } => putln!(o, " ip rip authentication mode md5{}", if rfc { " auth-length rfc" } else { "" }),
+            AuthMode::Md5 { rfc } => putln!(
+                o,
+                " ip rip authentication mode md5{}",
+                if rfc { " auth-length rfc" } else { "" }
+            ),
         }
         if let Some(p) = &self.password {
             putln!(o, " ip rip authentication string {p}");
@@ -549,7 +616,10 @@ impl IfConf {
     /// The versions to send and to accept.
     pub fn versions(&self, i: &Instance) -> (Versions, Versions) {
         let global = i.version.map(|v| 1 << (v - 1));
-        (self.send.or(global).unwrap_or(2), self.receive.or(global).unwrap_or(3))
+        (
+            self.send.or(global).unwrap_or(2),
+            self.receive.or(global).unwrap_or(3),
+        )
     }
 }
 
@@ -562,8 +632,12 @@ mod tests {
         let mut c = Config::new(v6);
         // The host does not pass on what opens the section of an interface.
         let lines = parse(t);
-        let ours = lines.iter().filter(|l| !(l.path.is_empty() && l.line.starts_with("interface")));
-        let e = ours.filter_map(|l| c.configure(l).err().map(|e| format!("{}: {e}", l.line))).collect();
+        let ours = lines
+            .iter()
+            .filter(|l| !(l.path.is_empty() && l.line.starts_with("interface")));
+        let e = ours
+            .filter_map(|l| c.configure(l).err().map(|e| format!("{}: {e}", l.line)))
+            .collect();
         (c, e)
     }
 
@@ -648,7 +722,10 @@ exit
             have.sort();
             assert_eq!(have, want);
             assert_eq!(load(v6, &text).0, c);
-            assert!(parse(t).iter().filter(|l| l.path.is_empty() && l.line.starts_with("router")).all(|l| Config::wants(v6, l)));
+            assert!(parse(t)
+                .iter()
+                .filter(|l| l.path.is_empty() && l.line.starts_with("router"))
+                .all(|l| Config::wants(v6, l)));
         }
     }
 
@@ -657,13 +734,27 @@ exit
         for (v6, t) in [(false, RIP), (true, RIPNG)] {
             let (mut c, _) = load(v6, t);
             for l in parse(t).iter().rev().filter(|l| !l.path.is_empty()) {
-                let line = l.line.strip_prefix("no ").map_or_else(|| format!("no {}", l.line), String::from);
+                let line = l
+                    .line
+                    .strip_prefix("no ")
+                    .map_or_else(|| format!("no {}", l.line), String::from);
                 c.configure(&ConfigLine { line, ..l.clone() }).unwrap();
             }
             // Taking back poisoned reverse, or its absence, leaves plain split horizon.
             assert!(c.ifs.is_empty(), "{:?}", c.ifs);
-            assert!(c.instances.values().all(|i| *i == Instance::default()), "{:?}", c.instances);
-            c.configure(&parse(if v6 { "no router ripng" } else { "no router rip" })[0]).unwrap();
+            assert!(
+                c.instances.values().all(|i| *i == Instance::default()),
+                "{:?}",
+                c.instances
+            );
+            c.configure(
+                &parse(if v6 {
+                    "no router ripng"
+                } else {
+                    "no router rip"
+                })[0],
+            )
+            .unwrap();
             assert!(!c.instances.contains_key("default"));
         }
     }

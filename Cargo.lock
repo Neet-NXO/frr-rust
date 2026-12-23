@@ -105,12 +105,15 @@ name = "frr"
 version = "0.1.0"
 dependencies = [
  "bfd",
+ "bfd-api",
  "filter",
  "ldp",
+ "ldp-api",
  "libc",
  "mimalloc",
  "module-api",
  "regex",
+ "rip",
  "zebra",
 ]
 
@@ -409,6 +412,7 @@ dependencies = [
  "libc",
  "module-api",
  "rib-api",
+ "serde_json",
 ]
 
 [[package]]

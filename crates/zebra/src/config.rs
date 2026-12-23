@@ -4,7 +4,7 @@ use crate::net::{Cidr, Kind, BOND_MODES};
 use rib_api::{Encap, Esi, Labels, Mac, Prefix, Segments};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IfConf {
@@ -27,6 +27,233 @@ pub struct IfConf {
     pub df_pref: Option<u16>,
     /// Leads to the other VTEPs.
     pub uplink: bool,
+    pub nd: RaConf,
+    /// Policy routing map for packets that arrive here.
+    pub pbr_policy: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preference {
+    High,
+    Medium,
+    Low,
+}
+
+/// A prefix in router advertisements; lifetimes in seconds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RaPrefix {
+    pub valid: u32,
+    pub preferred: u32,
+    pub off_link: bool,
+    pub no_autoconfig: bool,
+    pub router_address: bool,
+}
+
+impl Default for RaPrefix {
+    fn default() -> RaPrefix {
+        RaPrefix { valid: 2_592_000, preferred: 604_800, off_link: false, no_autoconfig: false, router_address: false }
+    }
+}
+
+/// `ipv6 nd ...`: router advertisements.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RaConf {
+    /// `None`: only if a protocol needs them.
+    pub suppress: Option<bool>,
+    /// In milliseconds.
+    pub interval: Option<u32>,
+    pub lifetime: Option<u16>,
+    pub reachable: u32,
+    pub retransmit: u32,
+    pub hop_limit: Option<u8>,
+    pub managed: bool,
+    pub other: bool,
+    pub home_agent: bool,
+    pub home_agent_preference: u16,
+    pub home_agent_lifetime: Option<u16>,
+    pub interval_option: bool,
+    pub no_fast: bool,
+    pub preference: Option<Preference>,
+    pub mtu: Option<u16>,
+    pub prefixes: BTreeMap<Prefix, RaPrefix>,
+    pub rdnss: Vec<(Ipv6Addr, Option<u32>)>,
+    pub dnssl: Vec<(String, Option<u32>)>,
+    pub nat64: Option<(Prefix, Option<u16>)>,
+}
+
+fn seconds(s: &str) -> Result<u32, String> {
+    if s == "infinite" { Ok(u32::MAX) } else { s.parse().map_err(|_| format!("invalid time '{s}'")) }
+}
+
+fn fmt_seconds(s: u32) -> String {
+    if s == u32::MAX { "infinite".into() } else { s.to_string() }
+}
+
+impl RaConf {
+    /// The words after `ipv6 nd`. `None`: no such command.
+    pub fn configure(&mut self, on: bool, w: &[&str]) -> Option<Result<(), String>> {
+        fn set<T: std::str::FromStr + PartialOrd>(to: &mut Option<T>, on: bool, v: Option<&&str>, min: T, max: T) -> Result<(), String> {
+            *to = match v {
+                _ if !on => None,
+                Some(v) => Some(v.parse().ok().filter(|v| (min..=max).contains(v)).ok_or(format!("invalid value '{v}'"))?),
+                None => return Err("value missing".into()),
+            };
+            Ok(())
+        }
+        let v = w.get(1);
+        let mut number = None;
+        Some(match *w.first()? {
+            "suppress-ra" => {
+                self.suppress = Some(on);
+                Ok(())
+            }
+            "ra-interval" if v == Some(&"msec") => set(&mut self.interval, on, w.get(2), 70, 1_800_000),
+            "ra-interval" => set(&mut number, on, v, 1, 1800).map(|_| self.interval = number.map(|s: u32| s * 1000)),
+            "ra-lifetime" => set(&mut self.lifetime, on, v, 0, 9000),
+            "ra-hop-limit" => set(&mut self.hop_limit, on, v, 0, 255),
+            "ra-retrans-interval" => set(&mut number, on, v, 0, u32::MAX).map(|_| self.retransmit = number.unwrap_or(0)),
+            "reachable-time" => set(&mut number, on, v, 1, 3_600_000).map(|_| self.reachable = number.unwrap_or(0)),
+            "home-agent-preference" => set(&mut number, on, v, 0, 65535).map(|_| self.home_agent_preference = number.unwrap_or(0) as u16),
+            "home-agent-lifetime" => set(&mut self.home_agent_lifetime, on, v, 1, 65520),
+            "mtu" => set(&mut self.mtu, on, v, 1, u16::MAX),
+            flag @ ("managed-config-flag" | "other-config-flag" | "home-agent-config-flag" | "adv-interval-option" | "ra-fast-retrans") => {
+                match flag {
+                    "managed-config-flag" => self.managed = on,
+                    "other-config-flag" => self.other = on,
+                    "home-agent-config-flag" => self.home_agent = on,
+                    "adv-interval-option" => self.interval_option = on,
+                    _ => self.no_fast = !on,
+                }
+                Ok(())
+            }
+            "router-preference" => {
+                self.preference = match v {
+                    _ if !on => None,
+                    Some(&"high") => Some(Preference::High),
+                    Some(&"medium") => Some(Preference::Medium),
+                    Some(&"low") => Some(Preference::Low),
+                    _ => return Some(Err("expected: high, medium or low".into())),
+                };
+                Ok(())
+            }
+            "prefix" | "rdnss" | "dnssl" | "nat64" => self.list(on, w[0], w.get(1..).unwrap_or(&[])),
+            _ => return None,
+        })
+    }
+
+    fn list(&mut self, on: bool, what: &str, w: &[&str]) -> Result<(), String> {
+        let first = *w.first().ok_or("value missing")?;
+        let v6 = |s: &str| s.parse::<Prefix>().and_then(|p| if p.is_ipv6() { Ok(p) } else { Err(format!("{p} is not an IPv6 prefix")) });
+        match what {
+            "prefix" => {
+                let p = v6(first)?;
+                self.prefixes.remove(&p);
+                if on {
+                    let mut r = RaPrefix::default();
+                    let mut rest = &w[1..];
+                    if let [a, b, more @ ..] = rest {
+                        if let (Ok(v), Ok(q)) = (seconds(a), seconds(b)) {
+                            (r.valid, r.preferred, rest) = (v, q, more);
+                        }
+                    }
+                    for x in rest {
+                        match *x {
+                            "off-link" => r.off_link = true,
+                            "no-autoconfig" => r.no_autoconfig = true,
+                            "router-address" => r.router_address = true,
+                            _ => return Err(format!("unknown word '{x}'")),
+                        }
+                    }
+                    self.prefixes.insert(p, r);
+                }
+            }
+            "rdnss" => {
+                let a: Ipv6Addr = first.parse().map_err(|_| format!("invalid address '{first}'"))?;
+                self.rdnss.retain(|r| r.0 != a);
+                if on {
+                    self.rdnss.push((a, w.get(1).map(|s| seconds(s)).transpose()?));
+                }
+            }
+            "dnssl" => {
+                let good = |l: &str| (1..=63).contains(&l.len()) && l.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-');
+                if first.len() > 253 || !first.trim_end_matches('.').split('.').all(good) {
+                    return Err(format!("invalid domain '{first}'"));
+                }
+                self.dnssl.retain(|r| r.0 != first);
+                if on {
+                    self.dnssl.push((first.into(), w.get(1).map(|s| seconds(s)).transpose()?));
+                }
+            }
+            _ => {
+                let p = v6(first)?;
+                if ![96, 64, 56, 48, 40, 32].contains(&p.len()) {
+                    return Err("the length must be 32, 40, 48, 56, 64 or 96".into());
+                }
+                let life = match &w[1..] {
+                    [] | ["lifetime", "auto"] => None,
+                    ["lifetime", l] | [l] => Some(l.parse().map_err(|_| "invalid lifetime")?),
+                    _ => return Err("too many words".into()),
+                };
+                self.nat64 = on.then_some((p, life));
+            }
+        }
+        Ok(())
+    }
+
+    fn render(&self, s: &mut String) {
+        let mut line = |t: String| {
+            let _ = writeln!(s, " {t}");
+        };
+        if let Some(b) = self.suppress {
+            line(format!("{}ipv6 nd suppress-ra", if b { "" } else { "no " }));
+        }
+        let nd = |t: &str, v: String| format!("ipv6 nd {t} {v}");
+        match self.interval {
+            Some(i) if i % 1000 == 0 => line(nd("ra-interval", (i / 1000).to_string())),
+            Some(i) => line(nd("ra-interval msec", i.to_string())),
+            None => {}
+        }
+        let numbers = [
+            ("ra-lifetime", self.lifetime.map(|v| v as u32)), ("ra-hop-limit", self.hop_limit.map(|v| v as u32)),
+            ("ra-retrans-interval", Some(self.retransmit).filter(|v| *v != 0)), ("reachable-time", Some(self.reachable).filter(|v| *v != 0)),
+            ("home-agent-preference", Some(self.home_agent_preference as u32).filter(|v| *v != 0)),
+            ("home-agent-lifetime", self.home_agent_lifetime.map(|v| v as u32)), ("mtu", self.mtu.map(|v| v as u32)),
+        ];
+        for (t, v) in numbers {
+            if let Some(v) = v {
+                line(nd(t, v.to_string()));
+            }
+        }
+        let flags = [
+            (self.managed, "managed-config-flag"), (self.other, "other-config-flag"),
+            (self.home_agent, "home-agent-config-flag"), (self.interval_option, "adv-interval-option"),
+        ];
+        for (_, t) in flags.iter().filter(|f| f.0) {
+            line(format!("ipv6 nd {t}"));
+        }
+        if self.no_fast {
+            line("no ipv6 nd ra-fast-retrans".into());
+        }
+        if let Some(p) = self.preference {
+            line(nd("router-preference", format!("{p:?}").to_lowercase()));
+        }
+        for (p, r) in &self.prefixes {
+            let mut t = p.to_string();
+            if (r.valid, r.preferred) != (2_592_000, 604_800) {
+                t += &format!(" {} {}", fmt_seconds(r.valid), fmt_seconds(r.preferred));
+            }
+            for (on, w) in [(r.off_link, " off-link"), (r.no_autoconfig, " no-autoconfig"), (r.router_address, " router-address")] {
+                t += if on { w } else { "" };
+            }
+            line(nd("prefix", t));
+        }
+        let life = |l: &Option<u32>| l.map_or(String::new(), |l| format!(" {}", fmt_seconds(l)));
+        self.rdnss.iter().for_each(|(a, l)| line(nd("rdnss", format!("{a}{}", life(l)))));
+        self.dnssl.iter().for_each(|(d, l)| line(nd("dnssl", format!("{d}{}", life(l)))));
+        if let Some((p, l)) = &self.nat64 {
+            line(nd("nat64", format!("{p}{}", l.map_or(String::new(), |l| format!(" lifetime {l}")))));
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,15 +309,180 @@ pub struct Config {
     /// Static label switched paths: outgoing by incoming label and gateway.
     pub lsps: BTreeMap<(u32, IpAddr), u32>,
     pub label_block: Option<(u32, u32)>,
+    /// Where to export the forwarding table to.
+    pub fpm: Option<std::net::SocketAddr>,
     /// VNI by VRF, for routing between EVPN subnets.
     pub l3vnis: BTreeMap<String, u32>,
+    pub locators: BTreeMap<String, LocatorConf>,
+    /// Source address of packets with a segment list.
+    pub srv6_source: Option<Ipv6Addr>,
+    pub sids: BTreeMap<Prefix, StaticSid>,
+    /// As written by the user; the segments' addresses decide.
+    pub sid_locators: BTreeMap<Prefix, String>,
+    /// By name and sequence number.
+    pub pbr_maps: BTreeMap<(String, u32), PbrRule>,
+    pub nexthop_groups: BTreeMap<String, Vec<Hop>>,
+    /// First table for policy routing.
+    pub pbr_table: Option<u32>,
+}
+
+/// A next hop of policy routing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hop {
+    pub gateway: Option<IpAddr>,
+    pub ifname: Option<String>,
+    pub vrf: Option<String>,
+    pub weight: u8,
+    pub encap: Encap,
+    pub onlink: bool,
+    pub blackhole: bool,
+}
+
+impl Hop {
+    /// `[ADDRESS] [INTERFACE] [nexthop-vrf NAME] [label A/B] [weight N] [onlink]`
+    pub fn parse(w: &[&str]) -> Result<Hop, String> {
+        let mut h = Hop { gateway: None, ifname: None, vrf: None, weight: 1, encap: Encap::None, onlink: false, blackhole: false };
+        let mut i = 0;
+        while i < w.len() {
+            let arg = || w.get(i + 1).copied().ok_or(format!("'{}' needs a value", w[i]));
+            match w[i] {
+                "nexthop-vrf" => h.vrf = Some(check_name(arg()?)?),
+                "label" => h.encap = Encap::Mpls(parse_labels(arg()?)?),
+                "weight" => h.weight = arg()?.parse().ok().filter(|w| *w != 0).ok_or("invalid weight")?,
+                x => {
+                    match (x, x.parse::<IpAddr>()) {
+                        ("onlink", _) => h.onlink = true,
+                        ("blackhole" | "drop", _) if h.gateway.is_none() && h.ifname.is_none() => h.blackhole = true,
+                        (_, Ok(a)) if h.gateway.is_none() => h.gateway = Some(a),
+                        _ if h.ifname.is_none() => h.ifname = Some(check_name(x)?),
+                        _ => return Err(format!("unknown word '{x}'")),
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            i += 2;
+        }
+        if h.gateway.is_none() && h.ifname.is_none() && !h.blackhole {
+            return Err("gateway or interface missing".into());
+        }
+        Ok(h)
+    }
+}
+
+impl std::fmt::Display for Hop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut v: Vec<String> = vec![];
+        v.extend(self.blackhole.then(|| "blackhole".into()));
+        v.extend(self.gateway.map(|g| g.to_string()));
+        v.extend(self.ifname.clone());
+        v.extend(self.vrf.as_ref().map(|n| format!("nexthop-vrf {n}")));
+        if let Encap::Mpls(l) = &self.encap {
+            v.push(format!("label {}", crate::rib::fmt_labels(l)));
+        }
+        v.extend((self.weight != 1).then(|| format!("weight {}", self.weight)));
+        v.extend(self.onlink.then(|| "onlink".into()));
+        f.write_str(&v.join(" "))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PbrSet {
+    Nexthop(Hop),
+    Group(String),
+    Vrf(String),
+    /// Route as usual, in the VRF of the interface.
+    Unchanged,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PbrRule {
+    pub src: Option<Prefix>,
+    pub dst: Option<Prefix>,
+    pub proto: Option<u8>,
+    pub sport: Option<u16>,
+    pub dport: Option<u16>,
+    pub dscp: Option<u8>,
+    pub mark: Option<u32>,
+    pub set: Option<PbrSet>,
+}
+
+impl PbrRule {
+    pub fn render(&self) -> String {
+        let mut s = String::new();
+        let mut line = |what: &str, v: Option<String>| {
+            if let Some(v) = v {
+                let _ = writeln!(s, " {what} {v}");
+            }
+        };
+        line("match src-ip", self.src.map(|p| p.to_string()));
+        line("match dst-ip", self.dst.map(|p| p.to_string()));
+        line("match ip-protocol", self.proto.map(|p| p.to_string()));
+        line("match src-port", self.sport.map(|p| p.to_string()));
+        line("match dst-port", self.dport.map(|p| p.to_string()));
+        line("match dscp", self.dscp.map(|p| p.to_string()));
+        line("match mark", self.mark.map(|p| p.to_string()));
+        match &self.set {
+            Some(PbrSet::Nexthop(h)) => line("set nexthop", Some(h.to_string())),
+            Some(PbrSet::Group(g)) => line("set nexthop-group", Some(g.clone())),
+            Some(PbrSet::Vrf(v)) => line("set vrf", Some(v.clone())),
+            Some(PbrSet::Unchanged) => line("set vrf", Some("unchanged".into())),
+            None => {}
+        }
+        s
+    }
+}
+
+pub fn parse_protocol(s: &str) -> Result<u8, String> {
+    let known = [("icmp", 1), ("igmp", 2), ("tcp", 6), ("udp", 17), ("gre", 47), ("esp", 50), ("ah", 51), ("ipv6-icmp", 58), ("ospf", 89), ("pim", 103), ("vrrp", 112), ("sctp", 132)];
+    known.iter().find(|k| k.0 == s).map(|k| k.1).or_else(|| s.parse().ok()).filter(|p| *p != 0).ok_or(format!("unknown protocol '{s}'"))
+}
+
+pub fn parse_dscp(s: &str) -> Result<u8, String> {
+    let class = |s: &str| s.parse::<u8>().ok().filter(|n| *n < 8);
+    let v = match s.to_ascii_lowercase().as_str() {
+        "ef" => Some(46),
+        "voice-admit" => Some(44),
+        "lb" => Some(1),
+        x if x.starts_with("cs") => class(&x[2..]).map(|c| c * 8),
+        x if x.starts_with("af") && x.len() == 4 => match (class(&x[2..3]), class(&x[3..])) {
+            (Some(c @ 1..=4), Some(d @ 1..=3)) => Some(c * 8 + d * 2),
+            _ => None,
+        },
+        x => x.parse().ok().filter(|n| *n < 64),
+    };
+    v.ok_or(format!("invalid DSCP '{s}'"))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocatorConf {
+    pub prefix: Option<Prefix>,
+    pub block: Option<u8>,
+    pub node: Option<u8>,
+    pub func: Option<u8>,
+    pub usid: bool,
+    /// Remove the segment list before the last router.
+    pub psp: bool,
+    pub format: Option<String>,
+}
+
+/// A segment from the configuration, with names of interfaces and VRFs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StaticSid {
+    End,
+    Adjacency { ifname: String, gateway: Option<Ipv6Addr> },
+    Dt4(String),
+    Dt6(String),
+    Dt46(String),
 }
 
 impl Default for Config {
     fn default() -> Config {
         Config {
             vrfs: BTreeMap::new(), ifs: BTreeMap::new(), statics: vec![], forward4: None, forward6: None, via_default: true,
-            lsps: BTreeMap::new(), label_block: None, l3vnis: BTreeMap::new(),
+            lsps: BTreeMap::new(), label_block: None, fpm: None, l3vnis: BTreeMap::new(),
+            locators: BTreeMap::new(), srv6_source: None, sids: BTreeMap::new(), sid_locators: BTreeMap::new(),
+            pbr_maps: BTreeMap::new(), nexthop_groups: BTreeMap::new(), pbr_table: None,
         }
     }
 }
@@ -259,6 +651,10 @@ impl Config {
         if !self.via_default {
             s.push_str("no ip nht resolve-via-default\n");
         }
+        if let Some(a) = self.fpm {
+            let port = if a.port() == crate::fpm::PORT { String::new() } else { format!(" port {}", a.port()) };
+            let _ = writeln!(s, "fpm address {}{port}", a.ip());
+        }
         if let Some((a, b)) = self.label_block {
             let _ = writeln!(s, "mpls label dynamic-block {a} {b}");
         }
@@ -312,6 +708,10 @@ impl Config {
             if let Some(p) = c.df_pref {
                 let _ = writeln!(s, " evpn mh es-df-pref {p}");
             }
+            c.nd.render(&mut s);
+            if let Some(p) = &c.pbr_policy {
+                let _ = writeln!(s, " pbr-policy {p}");
+            }
             if c.uplink {
                 s.push_str(" evpn mh uplink\n");
             }
@@ -323,6 +723,20 @@ impl Config {
             s.push_str("exit\n");
         }
         s.push_str("!\n");
+        self.render_srv6(&mut s);
+        for (name, hops) in &self.nexthop_groups {
+            let _ = writeln!(s, "nexthop-group {name}");
+            for h in hops {
+                let _ = writeln!(s, " nexthop {h}");
+            }
+            s.push_str("exit\n!\n");
+        }
+        if let Some(t) = self.pbr_table {
+            let _ = writeln!(s, "pbr table range {t} 4294966272\n!");
+        }
+        for ((name, seq), r) in &self.pbr_maps {
+            let _ = writeln!(s, "pbr-map {name} seq {seq}\n{}exit\n!", r.render());
+        }
         for (vrf, vni) in self.l3vnis.iter().filter(|v| !self.vrfs.contains_key(v.0)) {
             let _ = writeln!(s, "vrf {vrf}\n vni {vni}\nexit-vrf\n!");
         }
@@ -335,6 +749,58 @@ impl Config {
             let _ = writeln!(s, "{} route {}{} vrf {}", if r.prefix.is_ipv6() { "ipv6" } else { "ip" }, r.prefix, r.target(), r.vrf);
         }
         s
+    }
+
+    fn render_srv6(&self, s: &mut String) {
+        if self.locators.is_empty() && self.srv6_source.is_none() && self.sids.is_empty() {
+            return;
+        }
+        s.push_str("segment-routing\n srv6\n");
+        if let Some(a) = self.srv6_source {
+            let _ = writeln!(s, "  encapsulation\n   source-address {a}\n  exit");
+        }
+        if !self.sids.is_empty() {
+            s.push_str("  static-sids\n");
+            for (p, a) in &self.sids {
+                let what = match a {
+                    StaticSid::End => "uN".into(),
+                    StaticSid::Adjacency { ifname, gateway: None } => format!("uA interface {ifname}"),
+                    StaticSid::Adjacency { ifname, gateway: Some(g) } => format!("uA interface {ifname} nexthop {g}"),
+                    StaticSid::Dt4(v) => format!("uDT4 vrf {v}"),
+                    StaticSid::Dt6(v) => format!("uDT6 vrf {v}"),
+                    StaticSid::Dt46(v) => format!("uDT46 vrf {v}"),
+                };
+                let _ = writeln!(s, "   sid {p} locator {} behavior {what}", self.sid_locators.get(p).map_or("-", |l| l));
+            }
+            s.push_str("  exit\n");
+        }
+        if !self.locators.is_empty() {
+            s.push_str("  locators\n");
+            for (n, c) in &self.locators {
+                let _ = writeln!(s, "   locator {n}");
+                if let Some(p) = c.prefix {
+                    let _ = write!(s, "    prefix {p}");
+                    for (what, v) in [("block-len", c.block), ("node-len", c.node), ("func-bits", c.func)] {
+                        if let Some(v) = v {
+                            let _ = write!(s, " {what} {v}");
+                        }
+                    }
+                    s.push('\n');
+                }
+                if c.usid {
+                    s.push_str("    behavior usid\n");
+                }
+                if c.psp {
+                    s.push_str("    flavor psp\n");
+                }
+                if let Some(f) = &c.format {
+                    let _ = writeln!(s, "    format {f}");
+                }
+                s.push_str("   exit\n");
+            }
+            s.push_str("  exit\n");
+        }
+        s.push_str(" exit\nexit\n!\n");
     }
 
     fn render_statics(&self, s: &mut String, vrf: &str, indent: &str) {
@@ -372,7 +838,7 @@ impl Node {
             (Node::SegmentRouting, [x, ..]) => *x == "srv6",
             (Node::Srv6, [x, ..]) => matches!(*x, "locators" | "encapsulation" | "static-sids"),
             (Node::Locators, [x, ..]) => *x == "locator",
-            (Node::Locator, [x, ..]) => matches!(*x, "prefix" | "behavior" | "format"),
+            (Node::Locator, [x, ..]) => matches!(*x, "prefix" | "behavior" | "format" | "flavor"),
             (Node::Encapsulation, [x, ..]) => *x == "source-address",
             (Node::StaticSids, [x, ..]) => *x == "sid",
             _ => false,
@@ -497,6 +963,26 @@ mod tests {
         assert!(p("10.0.0.0/8 1.1.1.1 2.2.2.2").is_err());
         assert!(p("2001:db8::/32 ::1").is_err());
         assert!(p("10.0.0.0/8").unwrap().is_complete().is_err());
+    }
+
+    #[test]
+    fn advertisements() {
+        let lines = [
+            "no ipv6 nd suppress-ra", "ipv6 nd ra-interval msec 1500", "ipv6 nd ra-lifetime 0", "ipv6 nd mtu 1400", "ipv6 nd managed-config-flag",
+            "no ipv6 nd ra-fast-retrans", "ipv6 nd router-preference high", "ipv6 nd prefix 2001:db8::/64 infinite 100 off-link no-autoconfig",
+            "ipv6 nd prefix 2001:db8:1::/64", "ipv6 nd rdnss 2001:db8::1 infinite", "ipv6 nd dnssl example.com", "ipv6 nd nat64 64:ff9b::/96 lifetime 600",
+        ];
+        let mut c = RaConf::default();
+        for l in lines {
+            let w: Vec<&str> = l.split(' ').filter(|w| *w != "no").collect();
+            c.configure(!l.starts_with("no "), &w[2..]).unwrap().unwrap();
+        }
+        let mut s = String::new();
+        c.render(&mut s);
+        assert_eq!(s.lines().map(str::trim).collect::<Vec<_>>(), lines);
+        assert!(c.configure(true, &["ra-interval", "1801"]).unwrap().is_err());
+        assert!(c.configure(true, &["dnssl", "a..b"]).unwrap().is_err());
+        assert!(c.configure(true, &["nonsense"]).is_none());
     }
 
     #[test]

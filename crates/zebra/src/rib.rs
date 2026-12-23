@@ -10,6 +10,8 @@
 //! to another interface or disappears, one message for the group changes all
 //! routes that use it.
 
+use crate::json::{text, Json};
+use crate::obj;
 use crate::dplane::{Batch, Done, Key};
 use crate::nl::{self, MsgBuf};
 use crate::table::{FastMap, PrefixTable};
@@ -629,8 +631,11 @@ impl Core {
             [i[0], i[1], i[2], i[3], w.max(&1) - 1, 0, 0, 0]
         }).collect();
         self.cur.replaces_group |= replaces;
+        // If the group should be there but has gone with a link that went down
+        // meanwhile, so have its routes. That must not go unnoticed.
+        let flags = nl::NLM_F_REPLACE | if replaces { 0 } else { nl::NLM_F_CREATE };
         self.msg(Key::Group(g), |m, seq| {
-            m.begin(nl::RTM_NEWNEXTHOP, nl::NLM_F_CREATE | nl::NLM_F_REPLACE, seq, &nl::nhmsg(0, RTPROT_ZEBRA, 0));
+            m.begin(nl::RTM_NEWNEXTHOP, flags, seq, &nl::nhmsg(0, RTPROT_ZEBRA, 0));
             m.u32(nl::NHA_ID, kid);
             m.attr(nl::NHA_GROUP, &members);
             m.end();
@@ -1671,7 +1676,12 @@ impl Rib {
                     if let Some(Some(g)) = self.core.groups.v.get_mut(*id as usize) {
                         g.lost = g.kernel.is_some();
                     }
-                    self.failed_groups = true;
+                    // Went with its link, and nothing speaks against another try.
+                    if *errno == libc::ENOENT {
+                        self.core.nh_dirty = true;
+                    } else {
+                        self.failed_groups = true;
+                    }
                 }
                 // Already gone is as good as deleted.
                 Some(Key::Label(l)) => {
@@ -1815,7 +1825,7 @@ impl Rib {
     // ---- show ----
 
     /// Rows for `show ip route`; formatting and sorting are left to the caller's thread.
-    pub fn view(&self, vrf: u32, want: impl Fn(&Prefix, Proto) -> bool, ifname: &dyn Fn(u32) -> String) -> RouteView {
+    pub fn view(&self, vrf: u32, want: impl Fn(&Prefix, Proto) -> bool, ifname: &dyn Fn(u32) -> String, json: bool) -> RouteView {
         let mut out = RouteView::default();
         let Some(v) = self.vrfs.get(&vrf) else { return out };
         v.table.for_each(|p, slot| {
@@ -1834,7 +1844,7 @@ impl Rib {
                     _ => '*',
                 };
                 out.rows.push(RouteRow { prefix: p, path: c, selected, mark });
-                out.paths.entry(c).or_insert_with(|| self.describe(&k, ifname));
+                out.paths.entry(c).or_insert_with(|| if json { self.describe_json(&k, ifname) } else { self.describe(&k, ifname) });
             }
         });
         out
@@ -1894,6 +1904,122 @@ impl Rib {
         (k.proto, s)
     }
 
+    /// The part of a route's object that is the same for all with this path.
+    /// `FIB` stands where installed next hops are marked.
+    fn describe_json(&self, k: &PathKey, ifname: &dyn Fn(u32) -> String) -> (Proto, String) {
+        let g = &self.core.groups[k.group];
+        let mut all = vec![];
+        let one = |gw: Option<IpAddr>, i: u32, encap: &Encap| {
+            let mut j = obj! {};
+            if let Some(a) = gw {
+                j.put("ip", text(&a));
+                j.put("afi", if a.is_ipv4() { "ipv4" } else { "ipv6" });
+            }
+            if i != 0 {
+                j.put("directlyConnected", gw.is_none());
+                j.put("interfaceIndex", i);
+                j.put("interfaceName", ifname(i));
+            }
+            match encap {
+                Encap::None => {}
+                Encap::Mpls(l) => j.put("labels", l.as_slice().iter().map(|l| Json::from(*l)).collect::<Vec<_>>()),
+                Encap::Srv6(l) => j.put("seg6", l.as_slice().iter().map(text).collect::<Vec<_>>()),
+                Encap::Vxlan { vni, router_mac } => {
+                    j.put("vni", *vni);
+                    j.put("rmac", crate::config::fmt_mac(router_mac));
+                }
+            }
+            j
+        };
+        for h in g.key.nhs.nexthops() {
+            let mut j = one(h.gateway, h.ifindex, &h.encap);
+            j.put("weight", h.weight as u32);
+            if h.backup {
+                j.put("backup", true);
+            }
+            if h.color != 0 {
+                j.put("srteColor", h.color);
+            }
+            if h.blackhole {
+                j.put("unreachable", true);
+                j.put("blackhole", true);
+            }
+            if h.gateway.is_some() && h.ifindex == 0 {
+                let nhs = NextHopGroup::new(vec![*h], g.key.nhs.recursive);
+                let r = self.resolver().group(&GroupKey { vrf: g.key.vrf, v6: g.key.v6, nhs, fec: g.key.fec.clone() });
+                let r = r.as_slice();
+                j.put("recursive", r.first().is_some_and(|f| r.len() > 1 || f.gw != h.gateway));
+                if !r.is_empty() {
+                    j.put("active", true);
+                }
+                all.push(j);
+                all.extend(r.iter().map(|r| {
+                    let mut j = one(r.gw, r.ifindex, &r.encap);
+                    j.put("resolver", true);
+                    j.put("active", true);
+                    j.put(FIB, true);
+                    j
+                }));
+                continue;
+            }
+            if h.blackhole || self.topo.usable.contains(&h.ifindex) {
+                j.put("active", true);
+                j.put(FIB, true);
+            }
+            all.push(j);
+        }
+        let j = obj! { "protocol" => k.proto.name(), "distance" => k.distance, "metric" => k.metric, "nexthops" => all }.to_string();
+        // Without the braces.
+        (k.proto, j[1..j.len() - 1].into())
+    }
+
+    pub fn json_labels(&self, ifname: &dyn Fn(u32) -> String) -> Json {
+        Json::map(self.core.labels.iter().map(|(l, e)| {
+            let mut all = vec![];
+            for (i, (p, a, _)) in e.from.iter().enumerate() {
+                let base = || obj! { "type" => p.name(), "installed" => i == 0 && e.installed };
+                match a {
+                    Lfe::Pop(v) => {
+                        let mut j = base();
+                        j.put("vrf", if *v == 0 { "default".into() } else { ifname(*v) });
+                        all.push(j);
+                    }
+                    Lfe::Forward(g) => all.extend(self.core.groups[*g].resolved.iter().map(|r| {
+                        let mut j = base();
+                        let labels = if let Encap::Mpls(l) = &r.encap { l.as_slice() } else { &[] };
+                        j.put("outLabelStack", labels.iter().map(|l| Json::from(*l)).collect::<Vec<_>>());
+                        if let Some(a) = r.gw {
+                            j.put("nexthop", text(&a));
+                        }
+                        j.put("interface", ifname(r.ifindex));
+                        j
+                    })),
+                }
+            }
+            (l.to_string(), obj! { "inLabel" => *l, "installed" => e.installed, "nexthops" => all })
+        }))
+    }
+
+    pub fn json_groups(&self, ifname: &dyn Fn(u32) -> String) -> Json {
+        let ids = self.core.groups.iter().filter_map(|(i, g)| Some((i, g, g.kernel.as_ref()?)));
+        Json::map(ids.map(|(i, g, k)| {
+            let hops = k.iter().filter_map(|(id, w)| {
+                let n = self.core.singles.v.get(*id as usize)?.as_ref()?;
+                let mut j = obj! { "id" => self.core.id_base + id, "weight" => *w as u32 };
+                match n.key.ifindex {
+                    0 => j.put("blackhole", true),
+                    i => j.put("interfaceName", ifname(i)),
+                }
+                if let Some(a) = n.key.gw {
+                    j.put("ip", text(&a));
+                }
+                Some(j)
+            }).collect::<Vec<_>>();
+            let id = self.core.id_base + GROUP_OFFSET + i;
+            (id.to_string(), obj! { "vrf" => if g.key.vrf == 0 { "default".into() } else { ifname(g.key.vrf) }, "refCount" => g.refs, "installed" => true, "nexthops" => hops })
+        }))
+    }
+
     pub fn show_labels(&self, ifname: &dyn Fn(u32) -> String) -> Vec<(u32, Proto, bool, String)> {
         let mut out = vec![];
         for (l, e) in &self.core.labels {
@@ -1923,7 +2049,7 @@ impl Rib {
         let mut s = String::new();
         for (i, g) in self.core.groups.iter() {
             let Some(k) = &g.kernel else { continue };
-            let _ = writeln!(s, "ID: {} (kernel) VRF {} paths {}", self.core.id_base + GROUP_OFFSET + i, ifname(g.key.vrf), g.refs);
+            let _ = writeln!(s, "ID: {} (kernel) VRF {} paths {}", self.core.id_base + GROUP_OFFSET + i, if g.key.vrf == 0 { "default".into() } else { ifname(g.key.vrf) }, g.refs);
             for (id, w) in k {
                 if let Some(Some(n)) = self.core.singles.v.get(*id as usize) {
                     let gw = n.key.gw.map_or("blackhole or attached".into(), |a| format!("via {a}"));
@@ -1954,6 +2080,11 @@ fn fmt_encap(e: &Encap) -> String {
     }
 }
 
+/// Name of a member that is only true for installed routes.
+pub const FIB: &str = "\u{1}fib";
+/// How it looks when written.
+pub const FIB_WRITTEN: &str = ",\"\\u0001fib\":true";
+
 #[derive(Clone, Debug)]
 pub struct RouteRow {
     pub prefix: Prefix,
@@ -1967,4 +2098,6 @@ pub struct RouteRow {
 pub struct RouteView {
     pub rows: Vec<RouteRow>,
     pub paths: FastMap<u32, (Proto, String)>,
+    /// For JSON: id, name and table of the VRF.
+    pub vrf: Option<(u32, String, u32)>,
 }

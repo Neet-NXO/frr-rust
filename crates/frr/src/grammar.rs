@@ -74,6 +74,8 @@ struct Syntax {
 enum Part {
     One(Token),
     Group(Vec<Vec<Part>>, bool),
+    /// At least one, in any order. That one is given twice is for the module to notice.
+    Many(Vec<Vec<Part>>),
 }
 
 struct Parser<'a> {
@@ -90,12 +92,18 @@ impl Parser<'_> {
                 return if close.is_none() { Ok(all) } else { Err(format!("missing {close:?}")) };
             };
             match c {
-                '[' | '<' => {
+                '[' | '<' | '{' => {
                     self.s = &self.s[1..];
-                    let a = self.alternatives(Some(if c == '[' { ']' } else { '>' }))?;
-                    all.last_mut().unwrap().push(Part::Group(a, c == '['));
+                    let a = self.alternatives(Some(if c == '[' { ']' } else if c == '<' { '>' } else { '}' }))?;
+                    let many = self.s.strip_prefix("...");
+                    self.s = many.unwrap_or(self.s);
+                    all.last_mut().unwrap().push(match (c, many) {
+                        ('[', Some(_)) => Part::Group(vec![vec![Part::Many(a)]], true),
+                        ('{', _) | (_, Some(_)) => Part::Many(a),
+                        _ => Part::Group(a, c == '['),
+                    });
                 }
-                ']' | '>' | '|' => {
+                ']' | '>' | '}' | '|' => {
                     self.s = &self.s[1..];
                     if c == '|' && close.is_some() {
                         all.push(vec![]);
@@ -106,10 +114,13 @@ impl Parser<'_> {
                     }
                 }
                 _ => {
-                    let n = self.s.find(|c: char| c.is_whitespace() || "[]<>|".contains(c)).unwrap_or(self.s.len());
+                    let n = self.s.find(|c: char| c.is_whitespace() || "[]<>{}|".contains(c)).unwrap_or(self.s.len());
                     let (w, rest) = self.s.split_at(n);
                     self.s = rest;
-                    all.last_mut().unwrap().push(Part::One(token(w)?));
+                    all.last_mut().unwrap().push(match w.strip_suffix("...") {
+                        Some(one) if !matches!(token(one)?, Token::Word(_) | Token::Key(_)) => Part::Many(vec![vec![Part::One(token(one)?)]]),
+                        _ => Part::One(token(w)?),
+                    });
                 }
             }
         }
@@ -152,6 +163,25 @@ impl Syntax {
                     }
                     self.nodes.push(Node { token: t.clone(), next });
                     next = vec![id];
+                }
+                Part::Many(alts) => {
+                    // Stands for the entry points, which are not known yet.
+                    let first = self.nodes.len();
+                    let again = usize::MAX - first;
+                    next.push(again);
+                    let mut e: Vec<usize> = alts.iter().flat_map(|a| self.build(a, next.clone())).collect();
+                    e.retain(|n| *n != again);
+                    for n in &mut self.nodes[first..] {
+                        if n.next.contains(&again) {
+                            n.next.retain(|n| *n != again);
+                            n.next.extend(&e);
+                            n.next.sort_unstable();
+                            n.next.dedup();
+                        }
+                    }
+                    e.sort_unstable();
+                    e.dedup();
+                    next = e;
                 }
                 Part::Group(alts, optional) => {
                     let mut e: Vec<usize> = alts.iter().flat_map(|a| self.build(a, next.clone())).collect();
@@ -327,6 +357,20 @@ mod tests {
         assert_eq!(r(&g, "a d e 10 f"), Match::Unknown(3));
         assert_eq!(r(&g, "sa many words here"), ok("say many words here", &[1]));
         assert!(Syntax::new(&Command::exec("a [b", ""), 0).is_err());
+    }
+
+    #[test]
+    fn many() {
+        let g = g(&["nssa [{x|metric (0-9)|deep [{y|z (1-2)}]}] end", "path (1-255)...", "peer <A.B.C.D|NAME>..."]);
+        for l in ["nssa end", "nssa metric 3 x end", "nssa x deep z 1 y metric 0 end", "nssa deep y y end"] {
+            assert_eq!(r(&g, l), ok(l, &[0]), "{l}");
+        }
+        assert_eq!(r(&g, "nssa metric x end"), Match::Unknown(2));
+        assert_eq!(r(&g, "nssa y end"), Match::Unknown(1));
+        assert_eq!(r(&g, "path 1 2 3"), ok("path 1 2 3", &[1]));
+        assert_eq!(r(&g, "path 1 2 300"), Match::Unknown(3));
+        assert_eq!(r(&g, "peer a 1.1.1.1 b"), ok("peer a 1.1.1.1 b", &[2]));
+        assert_eq!(r(&g, "path"), Match::Incomplete);
     }
 
     #[test]
