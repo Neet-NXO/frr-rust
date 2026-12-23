@@ -175,11 +175,13 @@ pub fn eventually(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
 /// Original FRR daemons in a namespace, killed when dropped.
 pub struct Frr {
     dir: PathBuf,
+    space: String,
     procs: Vec<Child>,
 }
 
 impl Frr {
     /// `daemons` in addition to zebra, each optionally followed by options.
+    /// With mgmtd among them, the configuration is given to vtysh.
     #[track_caller]
     pub fn start(ns: &Ns, daemons: &[&str], conf: &str) -> Frr {
         let dir = std::env::temp_dir().join(format!("frr-{}", ns.name));
@@ -187,7 +189,11 @@ impl Frr {
         std::fs::write(dir.join("frr.conf"), conf).unwrap();
         let d = dir.display().to_string();
         let _ = sh(&format!("chown -R frr:frr {d}; chmod 755 {d}"));
-        let mut f = Frr { dir, procs: vec![] };
+        // The sockets of mgmtd have fixed places below this directory.
+        let space = format!("/var/run/frr/{}", ns.name);
+        let _ = sh(&format!("mkdir -p {space}; chown frr:frr /var/run/frr {space}"));
+        let mut f = Frr { dir, space, procs: vec![] };
+        let mgmt = daemons.contains(&"mgmtd");
         for (n, line) in ["zebra"].iter().chain(daemons).enumerate() {
             let (name, opts) = line.split_once(' ').unwrap_or((line, ""));
             let log = std::fs::File::create(f.dir.join(format!("{name}.log"))).unwrap();
@@ -205,13 +211,14 @@ impl Frr {
                     &d,
                 ])
                 .args([
-                    "-f",
-                    &format!("{d}/frr.conf"),
+                    "-N",
+                    &ns.name,
                     "--log",
                     "stdout",
                     "--log-level",
                     "debug",
                 ])
+                .args(if mgmt { vec![] } else { vec!["-f".into(), format!("{d}/frr.conf")] })
                 .args(opts.split_whitespace())
                 .stdin(Stdio::null())
                 .stdout(log.try_clone().unwrap())
@@ -233,12 +240,21 @@ impl Frr {
                 std::thread::sleep(Duration::from_millis(300));
             }
         }
+        if mgmt {
+            // The daemons connect to mgmtd after they have their sockets.
+            std::thread::sleep(Duration::from_millis(500));
+            let r = f.run_vtysh(&[], &["-f", &format!("{d}/frr.conf")]);
+            assert!(!r.contains("% ") && !r.contains("rror"), "{r}");
+        }
         f
     }
     /// Run commands in vtysh.
     pub fn vtysh(&self, cmds: &[&str]) -> String {
+        self.run_vtysh(cmds, &[])
+    }
+    fn run_vtysh(&self, cmds: &[&str], opts: &[&str]) -> String {
         let mut c = Command::new(frr_prefix().join("bin/vtysh"));
-        c.arg("--vty_socket").arg(&self.dir);
+        c.arg("--vty_socket").arg(&self.dir).args(opts);
         for x in cmds {
             c.args(["-c", x]);
         }
@@ -270,6 +286,7 @@ impl Drop for Frr {
             let _ = p.wait();
         }
         let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_dir_all(&self.space);
     }
 }
 

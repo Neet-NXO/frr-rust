@@ -114,6 +114,7 @@ dependencies = [
  "module-api",
  "regex",
  "rip",
+ "testnet",
  "zebra",
 ]
 
@@ -282,6 +283,7 @@ dependencies = [
 name = "rip"
 version = "0.1.0"
 dependencies = [
+ "bfd",
  "bfd-api",
  "filter",
  "module-api",

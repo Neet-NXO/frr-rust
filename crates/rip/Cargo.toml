@@ -13,4 +13,5 @@ proto-rt = { path = "../proto-rt" }
 rib-api = { path = "../rib-api" }
 
 [dev-dependencies]
+bfd = { path = "../bfd" }
 testnet = { path = "../testnet" }

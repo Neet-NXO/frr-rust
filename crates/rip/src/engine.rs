@@ -390,7 +390,10 @@ impl Engine {
         let path = r.map(|r| {
             let h = r.group.nexthops().first();
             Path {
-                nexthop: h.and_then(|h| h.gateway),
+                // RIPng can only carry link-local ones.
+                nexthop: h
+                    .and_then(|h| h.gateway)
+                    .filter(|g| !matches!(g, IpAddr::V6(a) if !is_link_local(*a))),
                 blackhole: h.is_some_and(|h| h.blackhole),
                 ifindex: h.map_or(0, |h| h.ifindex),
                 tag: u16::try_from(r.tag).unwrap_or(0),

@@ -18,6 +18,9 @@ libc = "0.2"
 regex = "1"
 mimalloc = { version = "0.1", default-features = false }
 
+[dev-dependencies]
+testnet = { path = "../testnet" }
+
 [[bin]]
 name = "frr"
 path = "src/bin/frr.rs"

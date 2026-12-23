@@ -199,7 +199,7 @@ fn v4_entry(version: u8, e: &[u8], ifaddr: (Ipv4Addr, u8)) -> Result<Option<Rte>
 
 fn put_v4(o: &mut Vec<u8>, version: u8, r: &Rte) {
     let v2 = version != 1;
-    let mask = if r.prefix.len() == 0 {
+    let mask = if r.prefix.is_default() {
         0
     } else {
         u32::MAX << (32 - r.prefix.len() as u32)
