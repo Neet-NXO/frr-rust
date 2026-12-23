@@ -14,5 +14,6 @@
 | `crates/module-api` | 协议作为模块运行所需的接口：启动、停止、配置、命令、日志 |
 | `crates/filter` | 各协议共用的 prefix-list、access-list、route-map、key chain |
 | `crates/frr` | 主程序 `frr`（守护进程加各协议子进程）与命令行 `vtysh` |
+| `crates/northbound` | YANG 模块、配置与 YANG 数据的互相转换、NETCONF 与 gRPC |
 
 构建与测试：`cargo build --release`、`cargo test --workspace`。

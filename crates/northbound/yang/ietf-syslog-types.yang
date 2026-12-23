@@ -1,0 +1,55 @@
+module ietf-syslog-types {
+  namespace "urn:ietf:params:xml:ns:yang:ietf-syslog-types";
+  prefix syslogtypes;
+
+  description
+    "The severities and facilities of RFC 5424, under the name and the namespace that
+     frr-logging expects. Written for this program: only what is used.";
+
+  revision 2015-10-14 {
+    description "The revision that frr-logging was written for.";
+    reference "RFC 5424: The Syslog Protocol, tables 1 and 2.";
+  }
+
+  typedef severity {
+    description "How severe a message is.";
+    type enumeration {
+      enum emergency { value 0; }
+      enum alert { value 1; }
+      enum critical { value 2; }
+      enum error { value 3; }
+      enum warning { value 4; }
+      enum notice { value 5; }
+      enum info { value 6; }
+      enum debug { value 7; }
+    }
+  }
+
+  identity syslog-facility {
+    description "Where a message comes from.";
+  }
+  identity kern { base syslog-facility; }
+  identity user { base syslog-facility; }
+  identity mail { base syslog-facility; }
+  identity daemon { base syslog-facility; }
+  identity auth { base syslog-facility; }
+  identity syslog { base syslog-facility; }
+  identity lpr { base syslog-facility; }
+  identity news { base syslog-facility; }
+  identity uucp { base syslog-facility; }
+  identity cron { base syslog-facility; }
+  identity authpriv { base syslog-facility; }
+  identity ftp { base syslog-facility; }
+  identity ntp { base syslog-facility; }
+  identity audit { base syslog-facility; }
+  identity console { base syslog-facility; }
+  identity cron2 { base syslog-facility; }
+  identity local0 { base syslog-facility; }
+  identity local1 { base syslog-facility; }
+  identity local2 { base syslog-facility; }
+  identity local3 { base syslog-facility; }
+  identity local4 { base syslog-facility; }
+  identity local5 { base syslog-facility; }
+  identity local6 { base syslog-facility; }
+  identity local7 { base syslog-facility; }
+}

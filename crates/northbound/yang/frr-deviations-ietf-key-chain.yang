@@ -1,0 +1,17 @@
+module frr-deviations-ietf-key-chain {
+  yang-version 1.1;
+  namespace "http://frrouting.org/yang/frr-deviations-ietf-key-chain";
+  prefix frr-deviations-ietf-key-chain;
+
+  import ietf-key-chain { prefix kc; }
+
+  description
+    "A key without an algorithm is allowed, as the command line allows it.
+     Written for this program, under the name that FRR uses.";
+
+  revision 2024-03-03 { description "As in FRR 10.7.1."; }
+
+  deviation /kc:key-chains/kc:key-chain/kc:key/kc:crypto-algorithm {
+    deviate replace { mandatory false; }
+  }
+}
