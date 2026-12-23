@@ -1,0 +1,219 @@
+use super::*;
+use rib_api::wire::{Reader, Wire};
+use rib_api::VrfId;
+use std::net::IpAddr;
+use std::os::unix::net::UnixListener;
+use std::sync::mpsc::{channel, Receiver};
+use std::time::Duration;
+
+const SOON: Duration = Duration::from_secs(5);
+
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+fn origin(area: u32) -> Origin {
+    Origin { protocol: Protocol::Isis, instance: "A".into(), vrf: VrfId::DEFAULT, area }
+}
+fn node(n: u8, circuit: u8) -> NodeId {
+    NodeId::Isis { system: [0, 0, 0, 0, 0, n], circuit }
+}
+fn key(from: u8, to: u8) -> LinkKey {
+    LinkKey { from: node(from, 0), to: node(to, 0), local_id: 0, remote_id: 0, local: Some(ip(&format!("10.0.0.{from}"))), remote: None }
+}
+
+/// With a value for everything.
+fn full() -> Topology {
+    let bw = |v: f32| Some(Bandwidth(v.to_bits()));
+    let srgb = vec![LabelRange { start: 16000, size: 100 }, LabelRange { start: 30000, size: 50 }];
+    let n = Node {
+        local: true,
+        name: Some("r1".into()),
+        router_v4: Some([1, 1, 1, 1].into()),
+        router_v6: Some("2001:db8::1".parse().unwrap()),
+        overload: true,
+        areas: vec![vec![0x49, 0, 1]],
+        srgb,
+        srlb: vec![LabelRange { start: 15000, size: 1000 }],
+        algorithms: vec![0, 128],
+        msd: vec![(1, 8)],
+    };
+    let l = Link {
+        metric: 10,
+        name: Some("up".into()),
+        remote_as: Some((65001, [10, 0, 0, 2].into())),
+        local: vec![ip("10.0.0.1"), ip("2001:db8:1::1")],
+        remote: vec![ip("10.0.0.2")],
+        te_metric: Some(20),
+        admin_group: Some(0x8000_0001),
+        ext_admin_group: vec![1, 0, 7],
+        max_bandwidth: bw(1.25e9),
+        reservable: bw(1e9),
+        unreserved: Some(Unreserved([Bandwidth(5f32.to_bits()); 8])),
+        delay: Some(Delay { average: 10, range: Some((5, 20)) }),
+        delay_variation: Some(3),
+        loss: Some(4),
+        residual: bw(1.0),
+        available: bw(2.0),
+        used: bw(3.0),
+        srlg: vec![5, 6],
+        msd: vec![(2, 9)],
+        adj_sids: vec![AdjSid { label: 15001, weight: 3, v6: true, backup: true, set: false, persistent: true, to: Some(node(3, 0)) }],
+        end_x: vec![EndX { sid: "fc00::1".parse().unwrap(), behavior: 5, algorithm: 128, backup: false, set: true, persistent: false, to: None }],
+    };
+    let r = Reach {
+        metric: 3,
+        external: true,
+        inter_area: true,
+        node: true,
+        tag: Some(9),
+        sids: vec![
+            PrefixSid { algorithm: 0, sid: Sid::Index(7), no_php: true, explicit_null: false, readvertised: true },
+            PrefixSid { algorithm: 128, sid: Sid::Label(99), no_php: false, explicit_null: true, readvertised: false },
+        ],
+        locator: Some(Locator { algorithm: 1, metric: 2 }),
+    };
+    let mut t = Topology::default();
+    t.nodes.insert(node(1, 0), n);
+    t.nodes.insert(NodeId::Ospf { router: [1, 1, 1, 1].into(), network: Some([10, 0, 0, 1].into()) }, Node::default());
+    t.nodes.insert(NodeId::Ospf6 { router: [1, 1, 1, 1].into(), network: Some(3) }, Node::default());
+    t.links.insert(key(1, 2), l);
+    t.prefixes.insert(PrefixKey { node: node(1, 0), prefix: "1.1.1.1/32".parse().unwrap() }, r);
+    t
+}
+
+#[test]
+fn coding() {
+    let changes = full().changes_since(&Topology::default());
+    assert_eq!(changes.len(), 5);
+    let all = [Event::Update { origin: origin(2), changes }, Event::Gone(origin(1)), Event::Closed];
+    for e in all {
+        let mut b = vec![];
+        e.put(&mut b);
+        let mut r = Reader(&b);
+        assert_eq!(Event::get(&mut r), Some(e));
+        assert!(r.0.is_empty());
+        for n in 0..b.len() {
+            assert_eq!(Event::get(&mut Reader(&b[..n])), None, "{n}");
+        }
+    }
+}
+
+#[test]
+fn differences() {
+    let (old, mut new) = (full(), full());
+    new.nodes.remove(&NodeId::Ospf6 { router: [1, 1, 1, 1].into(), network: Some(3) });
+    new.nodes.get_mut(&node(1, 0)).unwrap().overload = false;
+    new.links.insert(key(2, 1), Link::default());
+    new.prefixes.clear();
+    let c = new.changes_since(&old);
+    assert_eq!(c.len(), 4, "{c:?}");
+    let mut t = old.clone();
+    t.apply(c);
+    assert_eq!(t, new);
+    assert!(new.changes_since(&t).is_empty());
+}
+
+#[test]
+fn labels_and_links() {
+    let mut t = full();
+    let n = &t.nodes[&node(1, 0)];
+    assert_eq!([0, 99, 100, 149, 150].map(|i| n.label(i)), [Some(16000), Some(16099), Some(30000), Some(30049), None]);
+    assert_eq!([15999, 16000, 16100, 30000, 30049, 30050].map(|l| n.index(l)), [None, Some(0), None, Some(100), Some(149), None]);
+    assert_eq!(t.local(), Some(node(1, 0)));
+    t.links.insert(key(2, 1), Link::default());
+    t.links.insert(key(1, 3), Link::default());
+    let to = |n| t.links_from(node(n, 0)).map(|l| l.0.to).collect::<Vec<_>>();
+    assert_eq!((to(1), to(2), to(3)), (vec![node(2, 0), node(3, 0)], vec![node(1, 0)], vec![]));
+    let names = [node(0x1f, 0), node(1, 2), NodeId::Ospf { router: [1, 2, 3, 4].into(), network: None }, NodeId::Ospf6 { router: [1, 2, 3, 4].into(), network: Some(5) }];
+    assert_eq!(names.map(|n| (n.to_string(), n.is_network())), [("0000.0000.001f.00".into(), false), ("0000.0000.0001.02".into(), true), ("1.2.3.4".into(), false), ("1.2.3.4/5".into(), true)]);
+}
+
+fn follow(t: &dyn Ted) -> (Box<dyn Send + Sync>, Receiver<Event>) {
+    let (tx, rx) = channel();
+    (t.watch(Box::new(move |e| drop(tx.send(e)))), rx)
+}
+
+#[test]
+fn only_while_it_is_wanted() {
+    let (tx, wanted) = channel();
+    let d = Database::new(move |w| tx.send(w).unwrap());
+    d.publish(origin(1), full());
+    assert!(!d.is_wanted() && lock(&d.0.state).all.is_empty());
+    let (a, ra) = follow(&d);
+    assert_eq!((wanted.try_recv(), ra.try_recv().is_err()), (Ok(true), true));
+    // An empty one is news too, but only once.
+    d.publish(origin(1), Topology::default());
+    d.publish(origin(1), Topology::default());
+    d.publish(origin(2), full());
+    let first = |e: Event| if let Event::Update { origin, changes } = e { (origin.area, changes.len()) } else { panic!() };
+    assert_eq!(ra.try_iter().map(first).collect::<Vec<_>>(), [(1, 0), (2, 5)]);
+    let (b, rb) = follow(&d);
+    assert_eq!(rb.try_iter().map(first).collect::<Vec<_>>(), [(1, 0), (2, 5)]);
+    d.withdraw(&origin(1));
+    d.withdraw(&origin(1));
+    assert_eq!(ra.try_iter().collect::<Vec<_>>(), [Event::Gone(origin(1))]);
+    drop(a);
+    assert!(wanted.try_recv().is_err());
+    drop(b);
+    assert_eq!(wanted.try_recv(), Ok(false));
+    assert!(lock(&d.0.state).all.is_empty());
+}
+
+/// Collect until it looks like this.
+fn until(v: &mut View, r: &Receiver<(Protocol, Event)>, f: impl Fn(&View) -> bool) {
+    while !f(v) {
+        let (p, e) = r.recv_timeout(SOON).unwrap();
+        v.handle(p, e);
+    }
+}
+
+#[test]
+fn from_other_processes() {
+    let path = std::env::temp_dir().join(format!("ted-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    let (d, other) = (Database::new(|_| ()), Database::new(|_| ()));
+    let server = |l: &UnixListener| ipc::serve(l.try_clone().unwrap(), Arc::new(d.clone()), Arc::new(|| {})).unwrap();
+    let s = server(&listener);
+
+    let services = Services::default();
+    let (tx, rx) = channel();
+    let w = watch(&services, &Protocol::ALL, move |p, e| drop(tx.send((p, e))));
+    let mut v = View::default();
+    let isis = services.provide(Arc::new(Provider::<ISIS>(ipc::remote(&path))));
+    let _ospf = services.provide(Arc::new(Provider::<OSPF>(Arc::new(other.clone()))));
+    while !d.is_wanted() {
+        std::thread::yield_now();
+    }
+    let from = Origin { protocol: Protocol::Ospf, instance: String::new(), ..origin(0) };
+    d.publish(origin(1), full());
+    d.publish(origin(2), Topology::default());
+    other.publish(from.clone(), full());
+    until(&mut v, &rx, |v| v.0.len() == 3);
+    assert_eq!((&v.0[&origin(1)], &v.0[&from]), (&full(), &full()));
+    let mut t = full();
+    t.links.clear();
+    d.publish(origin(1), t.clone());
+    d.withdraw(&origin(2));
+    until(&mut v, &rx, |v| v.0.len() == 2);
+    assert_eq!(v.0[&origin(1)], t);
+
+    // The connection ends and comes back. What the other one has stays.
+    drop(s);
+    until(&mut v, &rx, |v| v.0.len() == 1);
+    assert!(v.0.contains_key(&from) && !d.is_wanted());
+    let s = server(&listener);
+    while !d.is_wanted() {
+        std::thread::yield_now();
+    }
+    d.publish(origin(2), full());
+    until(&mut v, &rx, |v| v.0.len() == 2);
+    // The protocol ends while nobody answers at the socket.
+    drop(s);
+    until(&mut v, &rx, |v| v.0.len() == 1);
+    std::thread::sleep(Duration::from_millis(600));
+    drop(isis);
+    drop(w);
+    assert!(!other.is_wanted());
+    let _ = std::fs::remove_file(&path);
+}

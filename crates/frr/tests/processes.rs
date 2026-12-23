@@ -163,7 +163,7 @@ fn program() -> ExitCode {
     let f = |name, rib, survives| Box::new(Fake { name, rib, survives }) as Box<dyn Module>;
     app::main(
         |_| vec![Box::new(core::Core), f("zebra", false, false), f("aa", false, false), f("bb", true, false), f("cc", true, true)],
-        &[ServiceDef { name: "rib", owner: "zebra", client, server }],
+        &[ServiceDef { name: "rib", owner: "zebra", users: &[], client, server }],
     )
 }
 

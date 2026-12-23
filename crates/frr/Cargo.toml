@@ -10,6 +10,7 @@ module-api = { path = "../module-api" }
 filter = { path = "../filter" }
 bfd-api = { path = "../bfd-api" }
 ldp-api = { path = "../ldp-api" }
+ted-api = { path = "../ted-api" }
 zebra = { path = "../zebra" }
 frr-bgp = { path = "../frr-bgp" }
 bfd = { path = "../bfd" }

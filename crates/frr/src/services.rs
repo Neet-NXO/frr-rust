@@ -9,12 +9,19 @@ use module_api::*;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use ted_api::Provider;
 
 pub const SERVICES: &[ServiceDef] = &[
-    ServiceDef { name: RIB, owner: "zebra", client: rib_client, server: rib_server },
-    ServiceDef { name: "bfd", owner: "bfd", client: bfd_client, server: bfd_server },
-    ServiceDef { name: "ldp", owner: "ldp", client: ldp_client, server: ldp_server },
+    ServiceDef { name: RIB, owner: "zebra", users: &[], client: rib_client, server: rib_server },
+    ServiceDef { name: "bfd", owner: "bfd", users: &[], client: bfd_client, server: bfd_server },
+    ServiceDef { name: "ldp", owner: "ldp", users: &[], client: ldp_client, server: ldp_server },
+    ServiceDef { name: "ted-ospf", owner: "ospf", users: TED_USERS, client: ted_client::<{ ted_api::OSPF }>, server: ted_server::<{ ted_api::OSPF }> },
+    ServiceDef { name: "ted-ospf6", owner: "ospf6", users: TED_USERS, client: ted_client::<{ ted_api::OSPF6 }>, server: ted_server::<{ ted_api::OSPF6 }> },
+    ServiceDef { name: "ted-isis", owner: "isis", users: TED_USERS, client: ted_client::<{ ted_api::ISIS }>, server: ted_server::<{ ted_api::ISIS }> },
+    ServiceDef { name: "ted-openfabric", owner: "openfabric", users: TED_USERS, client: ted_client::<{ ted_api::FABRIC }>, server: ted_server::<{ ted_api::FABRIC }> },
 ];
+/// Who asks for the databases of link state protocols. `bgp` will, for BGP-LS.
+const TED_USERS: &[&str] = &["srte"];
 
 struct Rib(PathBuf);
 impl RibService for Rib {
@@ -62,6 +69,14 @@ fn ldp_client(s: &Services, path: &Path) -> Option<Subscription> {
 
 fn ldp_server(s: &Services, l: UnixListener) -> Subscription {
     serve_while_provided::<dyn LdpSync>(s, l, |l, p| ldp_api::ipc::serve(l, p, Arc::new(|| {})))
+}
+
+fn ted_client<const P: usize>(s: &Services, path: &Path) -> Option<Subscription> {
+    Some(s.provide(Arc::new(Provider::<P>(ted_api::ipc::remote(path)))))
+}
+
+fn ted_server<const P: usize>(s: &Services, l: UnixListener) -> Subscription {
+    serve_while_provided::<Provider<P>>(s, l, |l, p| ted_api::ipc::serve(l, p.0.clone(), Arc::new(|| {})))
 }
 
 /// Answer on the socket for as long as the module provides the service.

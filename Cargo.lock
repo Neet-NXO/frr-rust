@@ -299,6 +299,7 @@ dependencies = [
  "regex",
  "rip",
  "srte",
+ "ted-api",
  "testnet",
  "tokio",
  "vrrp",
@@ -1025,6 +1026,7 @@ dependencies = [
  "proto-rt",
  "rib-api",
  "serde_json",
+ "ted-api",
  "testnet",
 ]
 
@@ -1061,6 +1063,14 @@ name = "sync_wrapper"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
+
+[[package]]
+name = "ted-api"
+version = "0.1.0"
+dependencies = [
+ "module-api",
+ "rib-api",
+]
 
 [[package]]
 name = "testnet"
