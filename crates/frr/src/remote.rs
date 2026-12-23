@@ -273,6 +273,10 @@ impl Remote {
         Ok(Remote { s: c.s, sending: Mutex::default(), pid: c.pid, ended })
     }
 
+    pub fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+
     fn request(&self, op: Op, body: &[u8]) -> io::Result<UnixStream> {
         let (mut mine, theirs) = UnixStream::pair()?;
         {
@@ -294,6 +298,11 @@ impl Remote {
         (v.pop() == Some(b'.')).then_some(v)
     }
 
+    /// `None` if the process died.
+    pub fn config(&self) -> Option<String> {
+        String::from_utf8(self.ask(Op::Config, &[])?).ok()
+    }
+
     pub fn configure_all(&self, lines: &[ConfigLine]) -> Option<(Vec<Result<(), CmdError>>, String)> {
         let mut b = vec![];
         encode_lines(&mut b, lines);
@@ -310,11 +319,18 @@ impl Instance for Remote {
     }
 
     fn running_config(&self) -> String {
-        self.ask(Op::Config, &[]).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default()
+        self.config().unwrap_or_default()
     }
 
     fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
-        let died = |_| CmdError::from("the process died");
+        // Said only once everybody can see it, so that what follows finds it gone.
+        let died = |_: io::Error| {
+            let end = Instant::now() + Duration::from_secs(1);
+            while !self.has_ended() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            CmdError::from("the process died")
+        };
         let mut s = BufReader::with_capacity(1 << 16, self.request(Op::Command, line.as_bytes()).map_err(died)?);
         loop {
             let mut n = [0; 4];
@@ -323,10 +339,10 @@ impl Instance for Remote {
             if n == 0 {
                 let mut b = vec![];
                 s.read_to_end(&mut b)?;
-                return get_result(&mut Parser(&b)).unwrap_or(Err("the process died".into()));
+                return get_result(&mut Parser(&b)).unwrap_or_else(|| Err(died(io::ErrorKind::UnexpectedEof.into())));
             }
             if io::copy(&mut (&mut s).take(n), out)? != n {
-                return Err("the process died".into());
+                return Err(died(io::ErrorKind::UnexpectedEof.into()));
             }
         }
     }
@@ -335,7 +351,7 @@ impl Instance for Remote {
     fn stop(&self, _: Stop) {
         let end = Instant::now() + STOP;
         let _r = self.request(Op::Restart, &[]);
-        while !self.ended.load(Ordering::Acquire) {
+        while !self.has_ended() {
             if Instant::now() > end {
                 warn!("process {} does not stop; killing it", self.pid);
                 // It has the connection open, so the number is still its own.

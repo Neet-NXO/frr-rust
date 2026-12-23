@@ -158,6 +158,9 @@ struct GroupKey {
     nhs: NextHopGroup,
     /// Labels to add for the prefix of the route.
     fec: Option<Rc<Vec<FecLabel>>>,
+    /// Of the routes. Each MTU needs a group of its own: given a route without
+    /// one, the kernel takes over that of any other route with the same group.
+    mtu: Option<u32>,
 }
 
 struct Group {
@@ -513,7 +516,8 @@ impl Core {
     }
 
     fn attrs(&self, k: &PathKey) -> RouteAttrs {
-        RouteAttrs { group: self.groups[k.group].key.nhs.clone(), distance: k.distance, metric: k.metric, tag: k.tag, src: k.src }
+        let g = &self.groups[k.group].key;
+        RouteAttrs { group: g.nhs.clone(), distance: k.distance, metric: k.metric, tag: k.tag, src: k.src, mtu: g.mtu }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -771,11 +775,15 @@ impl Core {
                 }
                 slot |= INSTALLED;
                 let kid = self.id_base + GROUP_OFFSET + g;
+                let mtu = self.groups[g].key.mtu;
                 self.msg(Key::Route { vrf, prefix: p, installed: Some(proto) }, |m, seq| {
                     m.begin(libc::RTM_NEWROUTE, nl::NLM_F_CREATE | nl::NLM_F_REPLACE, seq, &body(rtprot(proto)));
                     common(m);
                     if let Some(a) = src {
                         m.ip(libc::RTA_PREFSRC, a);
+                    }
+                    if let Some(mtu) = mtu {
+                        m.nest(libc::RTA_METRICS, |m| m.u32(nl::RTAX_MTU, mtu));
                     }
                     m.u32(nl::RTA_NH_ID, kid);
                     m.end();
@@ -1074,7 +1082,7 @@ impl Rib {
 
     /// The caller must add a reference.
     fn intern(&mut self, vrf: u32, v6: bool, proto: Proto, generation: bool, a: &RouteAttrs, fec: Option<Rc<Vec<FecLabel>>>) -> u32 {
-        let group = self.intern_group(GroupKey { vrf, v6, nhs: a.group.clone(), fec });
+        let group = self.intern_group(GroupKey { vrf, v6, nhs: a.group.clone(), fec, mtu: a.mtu });
         let key = PathKey { group, metric: a.metric, tag: a.tag, proto, distance: a.distance, src: a.src, generation };
         let core = &mut self.core;
         *core.path_ids.entry(key).or_insert_with(|| {
@@ -1167,7 +1175,7 @@ impl Rib {
         self.set(vrf, p, Proto::Connected, Ok(&Self::connected_attrs(ifindex)));
     }
     pub fn del_connected(&mut self, vrf: u32, p: Prefix, ifindex: u32) {
-        let key = GroupKey { vrf, v6: p.is_ipv6(), nhs: Self::connected_attrs(ifindex).group, fec: None };
+        let key = GroupKey { vrf, v6: p.is_ipv6(), nhs: Self::connected_attrs(ifindex).group, fec: None, mtu: None };
         if let Some(g) = self.core.group_ids.get(&key).copied() {
             self.set(vrf, p, Proto::Connected, Err(g));
         }
@@ -1307,7 +1315,7 @@ impl Rib {
 
     pub fn set_policy(&mut self, color: u32, end: IpAddr, path: Option<NextHopGroup>) {
         let new = path.map(|nhs| {
-            let g = self.intern_group(GroupKey { vrf: 0, v6: end.is_ipv6(), nhs, fec: None });
+            let g = self.intern_group(GroupKey { vrf: 0, v6: end.is_ipv6(), nhs, fec: None, mtu: None });
             self.core.groups[g].refs += 1;
             g
         });
@@ -1325,7 +1333,7 @@ impl Rib {
         let new = action.map(|a| match a {
             LabelAction::PopToVrf(v) => Lfe::Pop(v.0),
             LabelAction::Forward(nhs) => {
-                let g = self.intern_group(GroupKey { vrf: 0, v6: false, nhs, fec: None });
+                let g = self.intern_group(GroupKey { vrf: 0, v6: false, nhs, fec: None, mtu: None });
                 self.core.groups[g].refs += 1;
                 Lfe::Forward(g)
             }
@@ -1861,6 +1869,9 @@ impl Rib {
     fn describe(&self, k: &PathKey, ifname: &dyn Fn(u32) -> String) -> (Proto, String) {
         let g = &self.core.groups[k.group];
         let mut s = format!(" [{}/{}]", k.distance, k.metric);
+        if let Some(m) = g.key.mtu {
+            let _ = write!(s, " mtu {m}");
+        }
         let one = |s: &mut String, gw: Option<IpAddr>, i: u32| match (gw, i) {
             (Some(a), 0) => write!(s, " via {a}"),
             (Some(a), i) => write!(s, " via {a}, {}", ifname(i)),
@@ -1875,7 +1886,7 @@ impl Rib {
             s.push_str(&fmt_encap(&h.encap));
             if h.gateway.is_some() && h.ifindex == 0 {
                 let r = NextHopGroup::new(vec![*h], g.key.nhs.recursive);
-                let r = self.resolver().group(&GroupKey { vrf: g.key.vrf, v6: g.key.v6, nhs: r, fec: g.key.fec.clone() });
+                let r = self.resolver().group(&GroupKey { vrf: g.key.vrf, v6: g.key.v6, nhs: r, fec: g.key.fec.clone(), mtu: None });
                 match r.as_slice() {
                     [] => s.push_str(" inactive"),
                     [r] if r.gw == h.gateway && r.encap == without_implicit_null(h.encap) => {
@@ -1948,7 +1959,7 @@ impl Rib {
             }
             if h.gateway.is_some() && h.ifindex == 0 {
                 let nhs = NextHopGroup::new(vec![*h], g.key.nhs.recursive);
-                let r = self.resolver().group(&GroupKey { vrf: g.key.vrf, v6: g.key.v6, nhs, fec: g.key.fec.clone() });
+                let r = self.resolver().group(&GroupKey { vrf: g.key.vrf, v6: g.key.v6, nhs, fec: g.key.fec.clone(), mtu: None });
                 let r = r.as_slice();
                 j.put("recursive", r.first().is_some_and(|f| r.len() > 1 || f.gw != h.gateway));
                 if !r.is_empty() {
@@ -1970,7 +1981,11 @@ impl Rib {
             }
             all.push(j);
         }
-        let j = obj! { "protocol" => k.proto.name(), "distance" => k.distance, "metric" => k.metric, "nexthops" => all }.to_string();
+        let mut j = obj! { "protocol" => k.proto.name(), "distance" => k.distance, "metric" => k.metric, "nexthops" => all };
+        if let Some(m) = g.key.mtu {
+            j.put("mtu", m);
+        }
+        let j = j.to_string();
         // Without the braces.
         (k.proto, j[1..j.len() - 1].into())
     }
