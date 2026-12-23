@@ -6,7 +6,6 @@
 
 use module_api::config::{parse, ConfigLine};
 use module_api::{CmdError, Context, Failure, Instance, Module, Services, Setup, Stop};
-use rib_api::{EventSink, Proto, RibClient, RibClosed};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};

@@ -6,6 +6,7 @@ use frr::child::ServiceDef;
 use frr::core;
 use module_api::*;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Run, ExitCode, Stdio};
@@ -152,23 +153,23 @@ impl Test {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("frr.conf"), config).unwrap();
-        Test { p: Test::launch(&dir), dir }.started()
+        Test { p: Test::launch(&dir), dir }
     }
     fn launch(dir: &Path) -> Child {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("out")).unwrap();
         let d = |n: &str| dir.join(n).display().to_string();
-        Run::new(std::env::current_exe().unwrap())
+        let p = Run::new(std::env::current_exe().unwrap())
             .args(["-f", &d("frr.conf"), "-s", &d("v.sock"), "-d", &d("state")])
             .stdin(Stdio::null())
             .stderr(log.try_clone().unwrap())
             .stdout(log)
             .spawn()
-            .unwrap()
-    }
-    /// This one, not a process that is left of the one before.
-    fn started(self) -> Test {
-        eventually("start", || self.dir.join("v.sock").exists() && UnixStream::connect(self.dir.join("v.sock")).is_ok() && self.pid("main") == self.p.id() as i32);
-        self
+            .unwrap();
+        // Not what an earlier one has left.
+        eventually("start", || UnixStream::connect(dir.join("v.sock")).is_ok_and(|mut s| {
+            listener(&s) == p.id() as i32 && s.write_all(b"show version\n").is_ok() && s.set_read_timeout(Some(Duration::from_secs(5))).is_ok() && s.read(&mut [0]).is_ok_and(|n| n > 0)
+        }));
+        p
     }
     /// Commands separated by `;` in one session. Ends early if the other side goes away.
     fn run(&self, lines: &str) -> String {
@@ -223,6 +224,14 @@ impl Test {
 fn kill(pid: i32, s: i32) {
     assert!(pid > 1);
     assert_eq!(unsafe { libc::kill(pid, s) }, 0);
+}
+/// The process that made the socket at the other end.
+fn listener(s: &UnixStream) -> i32 {
+    let mut c = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = size_of::<libc::ucred>() as u32;
+    let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut c).cast(), &mut len) };
+    assert_eq!(r, 0);
+    c.pid
 }
 fn alive(pid: i32) -> bool {
     // A zombie does not count.
@@ -341,12 +350,19 @@ fn the_management_restarts() {
 
 fn the_main_process_is_killed() {
     let mut t = Test::new("main", CONF);
-    let pids = t.pids();
+    let mut pids = t.pids();
+    let mgmt = t.pid("mgmt");
+    pids.push(mgmt);
+    // Its management is slow to end, and one can still connect to it.
+    kill(mgmt, libc::SIGSTOP);
     t.p.kill().unwrap();
     t.p.wait().unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        kill(mgmt, libc::SIGCONT);
+    });
     // The next one waits until they are gone.
     t.p = Test::launch(&t.dir);
-    let t = t.started();
     assert!(pids.iter().all(|p| !alive(*p)));
     eventually("start", || t.all_up());
     assert_eq!(sorted(&t.conf()), sorted(SHOWN));

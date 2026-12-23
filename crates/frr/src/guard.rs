@@ -9,7 +9,7 @@ use crate::server;
 use module_api::{error, info, warn};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -128,24 +128,26 @@ pub struct Guard {
     pub services: Vec<(String, String)>,
 }
 
-/// Held by all processes of a run: a new one must not start while old ones are
-/// still cleaning up, for example after the main process was killed.
-fn claim(dir: &Path) -> Result<std::fs::File, String> {
-    let p = dir.join("lock");
-    let e = |e: io::Error| format!("{}: {e}", p.display());
+/// Two locks, both to be kept for the whole run. `main` is only held by the main
+/// process, so another one that works is noticed at once. `lock` is held by all
+/// processes of a run: a new one must not start while old ones are still cleaning
+/// up, for example after the main process was killed. Those may even still answer on
+/// the command line's socket, so an answer there tells nothing before that.
+fn claim(dir: &Path) -> Result<[std::fs::File; 2], String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p).map_err(e)?;
-    let end = Instant::now() + LOCK;
-    let mut told = false;
+    // A child has the first one for a moment while it starts.
+    Ok([claim_one(&dir.join("main.lock"), Duration::from_secs(1), false)?, claim_one(&dir.join("lock"), LOCK, true)?])
+}
+
+fn claim_one(p: &Path, wait: Duration, tell: bool) -> Result<std::fs::File, String> {
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let end = Instant::now() + wait;
+    let mut told = !tell;
     loop {
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            // For the check below.
-            f.set_len(0).and_then(|_| (&f).write_all(std::process::id().to_string().as_bytes())).map_err(e)?;
             return Ok(f);
         }
-        // If its main process still lives, waiting is of no use.
-        let main = std::fs::read_to_string(&p).ok().and_then(|t| t.parse::<i32>().ok());
-        if Instant::now() > end || main.is_some_and(|m| unsafe { libc::kill(m, 0) } == 0) {
+        if Instant::now() > end {
             return Err(format!("{}: another instance is running", p.display()));
         }
         if !told {
@@ -168,7 +170,11 @@ const ALLOCATOR: [(&str, &str); 2] = [("MIMALLOC_PURGE_DELAY", "0"), ("MIMALLOC_
 impl Guard {
     /// Returns when all processes have ended after SIGTERM.
     pub fn run(self) -> Result<(), String> {
-        let lock = claim(&self.run_dir)?;
+        let [_main, lock] = claim(&self.run_dir)?;
+        // One with another directory.
+        if std::os::unix::net::UnixStream::connect(&self.vtysh).is_ok() {
+            return Err(format!("another instance answers on {}", self.vtysh.display()));
+        }
         // From an earlier run, not from an earlier management process of this one.
         let _ = std::fs::remove_file(self.run_dir.join(crate::host::SNAPSHOT));
         let _ = std::fs::remove_file(self.run_dir.join(crate::host::CONFIRM));

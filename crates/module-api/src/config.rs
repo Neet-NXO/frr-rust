@@ -88,7 +88,7 @@ impl Section {
 
     /// Statements that look like one of an enclosing section but are not.
     fn keeps(self, w: &[&str]) -> bool {
-        matches!((self, w), (Section::BfdPeer, ["profile", _]))
+        matches!((self, w), (Section::BfdPeer, ["profile", _]) | (Section::IsisSrv6, ["interface", _]))
     }
 
     /// As in the prompt `host(config-router)#`.
