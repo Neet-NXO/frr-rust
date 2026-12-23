@@ -7,7 +7,7 @@
 //! its sequence number is lower.
 
 use super::*;
-use crate::nl::{Fdb, FdbDest};
+use crate::nl::{Fdb, FdbDest, FdbIn};
 use std::fmt::Write;
 
 /// Neighbor states with a usable MAC address.
@@ -496,13 +496,16 @@ impl Server {
             // The bridge itself keeps the entry if the host is now on another port,
             // so do both parts separately.
             if o.to != FdbDest::Local {
-                self.rib.send(false, |m, seq| nl::put_fdb(m, seq, false, &o, true));
+                self.rib.send(false, |m, seq| nl::put_fdb(m, seq, false, &o, FdbIn::Tunnel));
             }
-            self.rib.send(false, |m, seq| nl::put_fdb(m, seq, false, &Fdb { to: FdbDest::Local, ..o }, false));
+            self.rib.send(false, |m, seq| nl::put_fdb(m, seq, false, &Fdb { to: FdbDest::Local, ..o }, FdbIn::Both));
         }
         match want {
             Some(w) => {
-                self.rib.send(true, |m, seq| nl::put_fdb(m, seq, true, &w, false));
+                let places = if matches!(w.to, FdbDest::Group(_)) { &[FdbIn::Tunnel, FdbIn::Bridge][..] } else { &[FdbIn::Both] };
+                for p in places {
+                    self.rib.send(true, |m, seq| nl::put_fdb(m, seq, true, &w, *p));
+                }
                 self.evpn.fdb_set.insert((vni, mac), w);
             }
             None => drop(self.evpn.fdb_set.remove(&(vni, mac))),
@@ -554,8 +557,8 @@ impl Server {
                 Some(ip) => nl::put_neigh(&mut m, 0, false, n.ifindex, ip, mac, false),
                 None => {
                     let e = Fdb { port: n.ifindex, mac, vlan: n.vlan, sticky: false, to: FdbDest::Local };
-                    nl::put_fdb(&mut m, 0, false, &e, false);
-                    nl::put_fdb(&mut m, 0, false, &Fdb { to: FdbDest::Vtep(IpAddr::from([0; 4])), ..e }, true);
+                    nl::put_fdb(&mut m, 0, false, &e, FdbIn::Both);
+                    nl::put_fdb(&mut m, 0, false, &Fdb { to: FdbDest::Vtep(IpAddr::from([0; 4])), ..e }, FdbIn::Tunnel);
                 }
             }
             self.ctl.send_and_forget(&m.buf);

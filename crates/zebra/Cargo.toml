@@ -3,6 +3,7 @@ name = "zebra"
 description = "Linux interface, address, VRF and route manager (the zebra part of FRR)"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

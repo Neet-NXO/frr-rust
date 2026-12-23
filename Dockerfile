@@ -1,4 +1,4 @@
-# FRR in Debian 13, built with nothing but Debian's own packages.
+# FRR in Debian 13, built with the newest stable Rust and otherwise Debian's own packages.
 #
 #   docker build -t frr-rust .
 #   docker run -d --name r1 --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_ADMIN \
@@ -10,7 +10,7 @@
 
 FROM debian:trixie AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential ca-certificates cargo cmake debhelper libpcre2-dev rustc
+    build-essential ca-certificates cmake debhelper libpcre2-dev rustup
 COPY . /src/frr-rust
 WORKDIR /src/frr-rust
 RUN dpkg-buildpackage -b -us -uc

@@ -3,6 +3,7 @@ name = "northbound"
 description = "The configuration and the state as YANG data, for NETCONF and gRPC"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

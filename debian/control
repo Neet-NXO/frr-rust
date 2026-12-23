@@ -4,8 +4,7 @@ Priority: optional
 Maintainer: NXO <26018576+Neet-NXO@users.noreply.github.com>
 Build-Depends: debhelper-compat (= 13),
                dh-sequence-installsysusers,
-               cargo (>= 1.85),
-               rustc (>= 1.85),
+               rustup,
                cmake,
                libpcre2-dev
 Standards-Version: 4.7.2

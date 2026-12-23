@@ -1,6 +1,7 @@
 [package]
 name = "frr-bgp"
 version.workspace = true
+rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "High-performance, low-memory BGP implementation (Rust re-implementation of FRR bgpd)"

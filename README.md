@@ -16,16 +16,24 @@
 | `crates/frr` | 主程序 `frr`（守护进程加各协议子进程）与命令行 `vtysh` |
 | `crates/northbound` | YANG 模块、配置与 YANG 数据的互相转换、NETCONF 与 gRPC |
 
-构建与测试：`cargo build --release`、`cargo test --workspace`。需要 Rust 1.85 或更新版本、C 编译器、CMake 和 PCRE2 的开发文件。
+构建与测试：`cargo build --release`、`cargo test --workspace`。需要官网最新的稳定版 Rust（`rustup update stable`）、C 编译器、CMake 和 PCRE2 的开发文件。
+
+每个 PR 和 `main` 的每次更新都由 `.github/workflows/ci.yml` 检查。与原版 FRR 对比的测试不在其中。
+
+## 约定
+
+- 使用最新的稳定版 Rust，不为旧版本改写代码。
+- 已有合适的 crate 就用它，不自己写，除非它的性能太差。
 
 ## Debian 13
 
-只用 Debian 13 自带的软件包即可编译（Rust 1.85）。
+Debian 13 自带的 Rust 太旧，用它的 `rustup` 软件包安装官网的最新版；其余都是 Debian 自带的软件包。
 
 在 Debian 13 上编译并安装 deb 包：
 
 ```
-apt install build-essential cargo cmake debhelper libpcre2-dev rustc
+apt install build-essential cmake debhelper libpcre2-dev rustup    # 会取代 cargo 和 rustc 软件包
+rustup update stable
 dpkg-buildpackage -b -us -uc
 apt install ../frr-rust_*.deb
 ```
