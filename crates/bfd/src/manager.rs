@@ -270,7 +270,36 @@ impl Entry {
     }
 }
 
+/// Whether a configured peer, now at `new`, is no longer where its session is.
+fn moved(old: &SessionKey, new: &SessionKey) -> bool {
+    old.vrf != new.vrf || (new.ifindex != 0 && old.ifindex != new.ifindex)
+}
+
 impl Manager {
+    fn assemble(rib: Arc<dyn RibClient>, store: Option<Store>, before: Vec<Record>) -> Manager {
+        Manager {
+            conf: Config::default(),
+            keys: Keychain::default(),
+            ifaces: Ifaces::default(),
+            sessions: BTreeMap::new(),
+            by_peer: HashMap::new(),
+            users: BTreeMap::new(),
+            timers: Timers::default(),
+            shared: HashMap::new(),
+            tokens: HashMap::new(),
+            next_token: 0,
+            raw6: None,
+            rng: Rng::from_system(),
+            dirty: false,
+            start: Instant::now(),
+            clock: clock(),
+            store,
+            before_until: (!before.is_empty()).then(|| Instant::now() + RETURN),
+            before,
+            _rib: rib,
+        }
+    }
+
     pub fn vrf_of(&self, e: &Entry) -> String {
         e.conf
             .as_ref()
@@ -540,7 +569,7 @@ impl Manager {
                 },
             };
             let e = self.sessions.get_mut(&id).unwrap();
-            if e.key.vrf != key.vrf || (key.ifindex != 0 && e.key.ifindex != key.ifindex) {
+            if moved(&e.key, &key) {
                 e.s.path_down(now);
                 e.key = key;
                 self.close(id);
@@ -557,7 +586,12 @@ impl Manager {
         let (p, profile) = self.params(id);
         let e = &self.sessions[&id];
         let bound = match &e.conf {
-            Some(c) => self.resolve(c).1,
+            // With an old key it waits for `reconcile`, which is due then.
+            // Bound before that, it would go down there.
+            Some(c) => {
+                let (key, there) = self.resolve(c);
+                there && !moved(&e.key, &key)
+            }
             None => self.exists(&e.key),
         };
         let source = e.key.local.or_else(|| self.source(&e.key));
@@ -1244,27 +1278,7 @@ impl Protocol for Manager {
         if !before.is_empty() {
             info!("going on with {} sessions", before.len());
         }
-        Ok(Manager {
-            conf: Config::default(),
-            keys: Keychain::default(),
-            ifaces: Ifaces::default(),
-            sessions: BTreeMap::new(),
-            by_peer: HashMap::new(),
-            users: BTreeMap::new(),
-            timers: Timers::default(),
-            shared: HashMap::new(),
-            tokens: HashMap::new(),
-            next_token: 0,
-            raw6: None,
-            rng: Rng::from_system(),
-            dirty: false,
-            start: Instant::now(),
-            clock: clock(),
-            store,
-            before_until: (!before.is_empty()).then(|| Instant::now() + RETURN),
-            before,
-            _rib: rib,
-        })
+        Ok(Manager::assemble(rib, store, before))
     }
 
     fn rib(&mut self, ev: RibEvent, _now: Instant) {
@@ -1496,5 +1510,109 @@ impl Protocol for Manager {
                 self.remove(id, now);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packet::Digest;
+    use crate::session::Saved;
+    use rib_api::{InterfaceInfo, RibClosed, RouteBatch};
+
+    struct NoRib;
+    impl RibClient for NoRib {
+        fn submit(&self, _: RouteBatch) -> Result<(), RibClosed> {
+            Ok(())
+        }
+        fn subscribe(&self, _: rib_api::Subscription) -> Result<(), RibClosed> {
+            Ok(())
+        }
+        fn track_nexthop(&self, _: VrfId, _: IpAddr) -> Result<(), RibClosed> {
+            Ok(())
+        }
+        fn untrack_nexthop(&self, _: VrfId, _: IpAddr) -> Result<(), RibClosed> {
+            Ok(())
+        }
+        fn flush(&self, _: Option<VrfId>) -> Result<(), RibClosed> {
+            Ok(())
+        }
+    }
+
+    /// A client may ask for a session between the news of its interface and
+    /// what follows from it.
+    #[test]
+    fn a_client_does_not_disturb_the_return() {
+        let peer = PeerKey {
+            peer: "127.0.0.2".parse().unwrap(),
+            local: Some("127.0.0.1".parse().unwrap()),
+            interface: Some("lo".into()),
+            mode: PeerMode::Bfd,
+            name: None,
+            multihop: false,
+            vrf: "default".into(),
+            srv6: None,
+        };
+        let key = SessionKey {
+            peer: peer.peer,
+            local: peer.local,
+            ifindex: 1,
+            vrf: VrfId::DEFAULT,
+            multihop: false,
+        };
+        let before = Record {
+            key,
+            conf: Some(hash(&peer)),
+            port: 50000,
+            s: Saved {
+                discr: 7,
+                remote_discr: 8,
+                remote_diag: 0,
+                remote_mult: 3,
+                remote_min_tx: 1_000_000,
+                remote_min_rx: 1_000_000,
+                remote_min_echo_rx: 0,
+                remote_demand: false,
+                remote_cpi: false,
+                used_tx: 1_000_000,
+                used_rx: 1_000_000,
+                polling: false,
+                since: clock(),
+                seq_tx: 0,
+                how: Digest::Rfc,
+            },
+        };
+        let mut m = Manager::assemble(Arc::new(NoRib), None, vec![before]);
+        let now = Instant::now();
+        m.conf.peers.insert(peer, Settings::default());
+        m.apply(now);
+        assert_eq!(m.sessions[&7].s.state, SessionState::Down);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = Box::new(move |e: BfdEvent| tx.send(e).unwrap());
+        m.input(Input::Connect(1, "rip".into(), sink), now);
+        let lo = InterfaceInfo {
+            ifindex: 1,
+            name: "lo".into(),
+            vrf: VrfId::DEFAULT,
+            mtu: 65536,
+            mac: vec![0; 6],
+            admin_up: true,
+            oper_up: true,
+            kind: String::new(),
+            parent: 0,
+            speed: None,
+            loopback: true,
+            broadcast: false,
+            pointopoint: false,
+            multicast: false,
+            addrs: vec![],
+        };
+        m.rib(RibEvent::Interface(lo), now);
+        m.input(Input::Register(1, SessionKey { local: None, ..key }, SessionParams::default()), now);
+        m.tick(now);
+        let s = &m.sessions[&7];
+        assert_eq!((m.sessions.len(), s.s.state, s.key), (1, SessionState::Up, key));
+        assert!(rx.try_iter().all(|e| e.state == SessionState::Up));
     }
 }
