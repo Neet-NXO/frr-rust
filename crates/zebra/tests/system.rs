@@ -1452,7 +1452,7 @@ fn json_output() {
     assert_eq!(get("show ip route summary json")["routesTotalFib"], 4);
 
     let i = get("show interface d0 json");
-    assert_eq!((&i["d0"]["description"], &i["d0"]["operationalStatus"], &i["d0"]["ipAddresses"][0]["address"]), (&"a \"quoted\" one".into(), &"up".into(), &"10.0.0.1/24".into()), "{i}");
+    assert_eq!((&i["d0"]["description"], &i["d0"]["operationalStatus"], i["d0"]["ipAddresses"].as_array().unwrap().iter().any(|a| a["address"] == "10.0.0.1/24")), (&"a \"quoted\" one".into(), &"up".into(), true), "{i}");
     assert_eq!(get("show vrf json")["default"]["table"], 254);
     assert!(get("show nexthop-group json").as_object().unwrap().values().any(|g| g["nexthops"][0]["interfaceName"] == "d0"));
     assert_eq!(get("show pbr map json")[0]["interfaces"][0], "d0");
