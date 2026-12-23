@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 module-api = { path = "../module-api" }
 filter = { path = "../filter" }
+bfd-api = { path = "../bfd-api" }
+ldp-api = { path = "../ldp-api" }
 zebra = { path = "../zebra" }
 libc = "0.2"
 regex = "1"

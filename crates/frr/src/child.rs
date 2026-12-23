@@ -27,8 +27,9 @@ pub struct ServiceDef {
     pub name: &'static str,
     /// The module that has it.
     pub owner: &'static str,
-    /// Offer what is behind the socket to the module in this process.
-    pub client: fn(&Services, &Path) -> Subscription,
+    /// Offer what is behind the socket to the module in this process. `None`:
+    /// it went away meanwhile.
+    pub client: fn(&Services, &Path) -> Option<Subscription>,
     /// Offer what the module in this process provides on the socket.
     pub server: fn(&Services, UnixListener) -> Subscription,
 }
@@ -89,7 +90,10 @@ pub fn run(module: Box<dyn Module>, env: Env, defs: &'static [ServiceDef]) -> ! 
                 std::thread::sleep(RECONNECT);
                 continue;
             };
-            let there = (d.client)(&services, &path);
+            let Some(there) = (d.client)(&services, &path) else {
+                std::thread::sleep(RECONNECT);
+                continue;
+            };
             if d.name == RIB {
                 let _ = tx.send(());
             }

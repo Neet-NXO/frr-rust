@@ -115,8 +115,8 @@ impl Instance for Live {
     }
 }
 
-fn client(s: &Services, _: &Path) -> Subscription {
-    s.provide::<dyn Num>(Arc::new(There))
+fn client(s: &Services, _: &Path) -> Option<Subscription> {
+    Some(s.provide::<dyn Num>(Arc::new(There)))
 }
 fn server(s: &Services, l: UnixListener) -> Subscription {
     std::thread::spawn(move || {

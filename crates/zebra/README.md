@@ -1,7 +1,8 @@
 # zebra：Linux 接口、地址、VRF 与路由管理
 
-对应 FRR 的 zebra 和 staticd。可以作为库嵌入（与 BGP 同进程，通过 `rib-api` 交互），也可以单独运行 `zebrad`。
-需要 root 权限和 Linux 5.3 以上内核（使用 nexthop object）。
+对应 FRR 的 zebra、staticd 和 pbrd。在 `frr` 程序里是一个子进程，也可以单独运行 `zebrad`。
+各协议用 `rib-api` 与它交互：跨进程用 `rib_api::ipc`（Unix 套接字），同进程用 `Handle::connect`，两者行为相同。
+需要 root 权限和 Linux 5.3 以上内核（使用 nexthop object）。Flowspec 和 EVPN 多归属的过滤需要 `nft` 命令。
 
 ## 使用
 
@@ -29,7 +30,46 @@ interface vlan10
 
 `type` 可以是 `dummy`、`bridge`、`bond MODE`、`vlan ID parent IF`、`macvlan parent IF`、`veth peer IF`、`vxlan VNI [local ADDR] [port N]`。
 
-查看：`show interface [NAME|brief]`、`show vrf`、`show ip|ipv6 route [vrf NAME] [summary|协议|地址|前缀]`、`show nexthop-group`、`show running-config`、`show memory`。
+### 其他功能
+
+```
+mpls lsp 100 10.0.0.2 200                      # 静态标签；接口下用 mpls enable 接收带标签的报文
+ip route 10.9.0.0/16 10.0.0.2 label 100/200    # 也可用 segments fc00::1/fc00::2、color N、onlink、nexthop-vrf V
+
+vrf RED
+ vni 5000                                      # EVPN 三层 VNI；二层 VNI 由 VXLAN 接口得出
+interface bond0
+ evpn mh es-id 1                               # 多归属：另有 es-sys-mac、es-df-pref，上行口用 evpn mh uplink
+
+segment-routing
+ srv6
+  locators
+   locator MAIN
+    prefix fc00:0:1::/48
+  static-sids
+   sid fc00:0:1:1::/64 locator MAIN behavior uDT46 vrf RED
+
+nexthop-group G
+ nexthop 10.0.0.2
+pbr-map M seq 10
+ match src-ip 10.1.0.0/16
+ set nexthop-group G                           # 或 set nexthop ... / set vrf ...
+interface eth1
+ pbr-policy M
+
+interface eth2                                 # IPv6 路由通告，选项与 FRR 的 ipv6 nd 相同
+ no ipv6 nd suppress-ra
+ ipv6 nd rdnss 2001:db8::53
+
+fpm address 192.0.2.10 port 2620               # 以 FPM（netlink 格式）导出转发表
+```
+
+内核没有 MPLS 时，LDP 给已有路由加的标签会被忽略，路由照常下发。
+
+### 查看
+
+`show interface [NAME|brief]`、`show vrf`、`show ip|ipv6 route [vrf NAME] [summary|协议|地址|前缀]`、`show nexthop-group`、`show mpls table`、`show label-table`、
+`show evpn [vni | mac vni N | arp-cache vni N | es]`、`show segment-routing srv6 locator|sid`、`show pbr map|interface|nexthop-groups`、`show ipv6 nd ra-interfaces`、`show fpm status`、`show memory`，末尾都可加 `json`，字段名沿用 FRR；另有 `show running-config`。
 `resync` 会与内核全量比对并修复差异。
 
 ## 与系统的同步规则
@@ -46,12 +86,16 @@ interface vlan10
 - 路由引用内核的 nexthop group。IGP 切换时只需改写 group，不必逐条改路由。
 - 等待下发期间多次变化的路由只写一次。
 
-对比 FRR 10.7.1：`tools/frr-zebra-bench.sh /opt/frr` 与 `ribbench host`。
+对比 FRR 10.7.1：`tools/frr-zebra-bench.sh /opt/frr` 与 `ribbench ipc host`（协议在另一个进程；去掉 `ipc` 则在同一进程）。
 
 ## 测试
 
-`cargo test` 以 root 运行时，每个测试使用独立的 network namespace。若本机内核没有 VRF 或 IPv6，可用 `tools/vmtest.sh` 在虚拟机里运行。
+`cargo test` 以 root 运行时，每个测试使用独立的 network namespace。若本机内核没有 VRF 或 IPv6，可用 `tools/vmtest.sh` 在虚拟机里运行。设置 `ZEBRA_TEST_IPC=1` 时，测试里的协议改经套接字连接。
 
-## 尚未实现
+## 限制
 
-MPLS 标签、EVPN（VNI/RMAC）、SRv6、策略路由（PBR）、IPv6 路由通告（RA）、FPM、ZAPI 协议（原版 FRR 守护进程不能接入）、JSON 输出。
+- 没有 ZAPI，原版 FRR 的守护进程不能接入。
+- EVPN：每个 VXLAN 设备对应一个 VNI（不支持单 VXLAN 设备模式）；地址重复检测只告警，不冻结。
+- 策略路由：不支持匹配 ECN、PCP、VLAN，也不支持改写报文字段。
+- FPM：路由总是引用 nexthop group（相当于 FRR 默认的 `fpm use-next-hop-groups`）。
+- 未支持 `mpls label bind`，以及自定义 SRv6 SID 格式的本地编号范围。

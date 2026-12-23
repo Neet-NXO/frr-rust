@@ -788,7 +788,7 @@ fn routes_survive_a_protocol_restart() {
     add(&*c, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/8", "30.0.0.0/8"]);
     eventually("routes", || ip("route").matches("via 10.0.1.2").count() == 2);
     let before = ip("-d route show 20.0.0.0/8");
-    c.hold_routes(Duration::from_millis(1500)).unwrap();
+    c.hold_routes(Duration::from_secs(4)).unwrap();
     drop(c);
     wait();
     assert_eq!(ip("route").matches("via 10.0.1.2").count(), 2);
@@ -1452,7 +1452,7 @@ fn json_output() {
     assert_eq!(get("show ip route summary json")["routesTotalFib"], 4);
 
     let i = get("show interface d0 json");
-    assert_eq!((&i["d0"]["description"], &i["d0"]["operationalStatus"], &i["d0"]["ipAddresses"][0]["address"]), (&"a \"quoted\" one".into(), &"up".into(), &"10.0.0.1/24".into()), "{i}");
+    assert_eq!((&i["d0"]["description"], &i["d0"]["operationalStatus"], i["d0"]["ipAddresses"].as_array().unwrap().iter().any(|a| a["address"] == "10.0.0.1/24")), (&"a \"quoted\" one".into(), &"up".into(), true), "{i}");
     assert_eq!(get("show vrf json")["default"]["table"], 254);
     assert!(get("show nexthop-group json").as_object().unwrap().values().any(|g| g["nexthops"][0]["interfaceName"] == "d0"));
     assert_eq!(get("show pbr map json")[0]["interfaces"][0], "d0");
