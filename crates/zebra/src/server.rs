@@ -964,6 +964,9 @@ impl Server {
         let old = std::mem::replace(&mut c.sub, sub);
         let locators = c.sub.locators && !old.locators;
         let evpn = c.sub.evpn && !old.evpn;
+        if c.sub.vxlan_groups && !old.vxlan_groups && !self.evpn.vxlan_groups.is_empty() {
+            (c.sink)(RibEvent::VxlanGroups(self.evpn.vxlan_groups.clone()));
+        }
         if c.sub.vrfs && !old.vrfs {
             self.sent_vrfs.values().for_each(|v| (c.sink)(RibEvent::Vrf(v.clone())));
         }

@@ -111,3 +111,124 @@ pub fn item(s: &str) -> Option<(Family, Nlri)> {
         _ => None,
     }
 }
+
+/// A BMP collector: what the messages of one connection say.
+#[derive(Default)]
+pub struct Collector {
+    data: Vec<u8>,
+    /// "NEIGHBOUR POLICY FAMILY PREFIX" -> attributes
+    pub routes: std::collections::BTreeMap<String, String>,
+    pub events: Vec<String>,
+    /// Families received with path ids, by neighbour.
+    addpath: std::collections::HashMap<String, Vec<Family>>,
+}
+
+impl Collector {
+    pub fn feed(&mut self, d: &[u8]) {
+        self.data.extend_from_slice(d);
+        loop {
+            let Some(l) = self.data.get(1..5).map(|l| u32::from_be_bytes(l.try_into().unwrap()) as usize) else { return };
+            if self.data.len() < l {
+                return;
+            }
+            let rest = self.data.split_off(l);
+            let m = std::mem::replace(&mut self.data, rest);
+            assert_eq!(m[0], 3, "version");
+            self.message(m[5], &m[6..]);
+        }
+    }
+
+    fn message(&mut self, typ: u8, m: &[u8]) {
+        use crate::wire::open::{negotiate, Open};
+        use crate::wire::update::{parse, Batch, Run};
+        let tlvs = |mut t: &[u8]| {
+            let mut o = vec![];
+            while t.len() >= 4 {
+                let l = u16::from_be_bytes([t[2], t[3]]) as usize;
+                o.push((u16::from_be_bytes([t[0], t[1]]), t[4..4 + l].to_vec()));
+                t = &t[4 + l..];
+            }
+            o
+        };
+        if typ == 4 {
+            let l = tlvs(m);
+            assert!(l.iter().any(|t| t.0 == 1) && l.iter().any(|t| t.0 == 2));
+            return self.events.push("initiation".into());
+        }
+        let (h, m) = m.split_at(42);
+        let a: [u8; 16] = h[10..26].try_into().unwrap();
+        let addr: std::net::IpAddr = if h[1] & 0x80 != 0 { a.into() } else { <[u8; 4]>::try_from(&a[12..]).unwrap().into() };
+        let peer = match (h[0], u64::from_be_bytes(h[2..10].try_into().unwrap())) {
+            (3, 0) => "loc-rib".to_string(),
+            (3, _) => "vrf loc-rib".into(),
+            (1, _) => format!("vrf {addr}"),
+            _ => addr.to_string(),
+        };
+        let asn = u32::from_be_bytes(h[26..30].try_into().unwrap());
+        let id = Ipv4Addr::from(<[u8; 4]>::try_from(&h[30..34]).unwrap());
+        match typ {
+            0 => {
+                let policy = if h[1] & 0x40 != 0 { "post" } else if h[0] == 3 { "rib" } else { "pre" };
+                let ctx = attr::ParseCtx { as4: true, confed: true, aigp: true, martian: true, ..Default::default() };
+                let mut b = Batch::default();
+                let ap = self.addpath.get(&peer).cloned().unwrap_or_default();
+                // Local routes have next hop 0.0.0.0, which `parse` refuses.
+                let mut m = m.to_vec();
+                if let Some(i) = m.windows(7).position(|w| w == [0x40, attr::NEXT_HOP, 4, 0, 0, 0, 0]) {
+                    m[i + 6] = 1;
+                }
+                parse(&m, &ctx, &crate::wire::nlri::FAMILIES, &ap, |_| 0, &mut b).expect("good UPDATE");
+                assert_eq!(b.errors, 0, "{:?}", b.last_error);
+                let name = |f: Family, n: &Nlri| format!("{peer} {policy} {} {}#{}", f.name(), n.key.as_ref().display(f), n.path_id);
+                for r in &b.runs {
+                    match r {
+                        Run::Announce(f, a, _, r) => {
+                            for n in &b.nlri[r.start as usize..r.end as usize] {
+                                let mut a = (**a).clone();
+                                a.label = n.label;
+                                self.routes.insert(name(*f, n), text(&a));
+                            }
+                        }
+                        Run::Withdraw(f, r) => {
+                            for n in &b.nlri[r.start as usize..r.end as usize] {
+                                self.routes.remove(&name(*f, n));
+                            }
+                        }
+                        Run::EndOfRib(f) => self.events.push(format!("{peer} {policy} end of rib {}", f.name())),
+                        Run::Refresh(..) => {}
+                    }
+                }
+            }
+            1 => {
+                let n = u32::from_be_bytes(m[..4].try_into().unwrap());
+                let l = tlvs(&m[4..]);
+                assert_eq!(n as usize, l.len());
+                let l: Vec<String> = l.iter().map(|(t, v)| format!("{t}={}", v.iter().fold(0u64, |n, b| n << 8 | *b as u64))).collect();
+                self.events.push(format!("{peer} statistics {}", l.join(" ")));
+            }
+            2 => {
+                let start = format!("{peer} ");
+                self.routes.retain(|k, _| !k.starts_with(&start));
+                self.events.push(match m[0] {
+                    1 | 3 => format!("{peer} down {} {}/{}", m[0], m[20], m[21]),
+                    r => format!("{peer} down {r}"),
+                });
+            }
+            3 => {
+                let len = |m: &[u8]| u16::from_be_bytes([m[16], m[17]]) as usize;
+                let (sent, rest) = m[20..].split_at(len(&m[20..]));
+                let (received, rest) = rest.split_at(len(rest));
+                let (s, r) = (Open::decode(sent).expect("OPEN"), Open::decode(received).expect("OPEN"));
+                self.addpath.insert(peer.clone(), negotiate(&s, &r).addpath_rx);
+                let info: String = tlvs(rest).iter().map(|(t, v)| format!(" {t}={}", String::from_utf8_lossy(v))).collect();
+                self.events.push(format!("{peer} up as={asn} id={id} open={}/{}{info}", s.asn, r.asn));
+            }
+            6 => {
+                for (t, v) in tlvs(m) {
+                    self.events.push(if t == 0 { format!("{peer} mirror type={} length={}", v[18], v.len()) } else { format!("{peer} mirror info {v:?}") });
+                }
+            }
+            _ => panic!("message type {typ}"),
+        }
+    }
+}

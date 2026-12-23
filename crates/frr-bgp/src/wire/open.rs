@@ -399,6 +399,8 @@ pub struct Negotiated {
     /// Families we send and accept outbound route filters for.
     pub orf_tx: Vec<Family>,
     pub orf_rx: Vec<Family>,
+    /// The OPEN messages, sent and received.
+    pub opens: std::sync::Arc<(Vec<u8>, Vec<u8>)>,
 }
 
 pub fn negotiate(l: &Open, r: &Open) -> Negotiated {
@@ -411,6 +413,7 @@ pub fn negotiate(l: &Open, r: &Open) -> Negotiated {
             .collect()
     };
     Negotiated {
+        opens: Default::default(),
         remote_as: r.asn,
         remote_id: r.router_id,
         hold: l.hold.min(r.hold),

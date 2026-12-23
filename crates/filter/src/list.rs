@@ -96,9 +96,30 @@ impl Display for PrefixRule {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PrefixList(Rules<PrefixRule>);
 
+/// A rule of a prefix list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rule {
+    pub permit: bool,
+    /// `None`: any.
+    pub prefix: Option<Prefix>,
+    pub ge: Option<u8>,
+    pub le: Option<u8>,
+}
+
 impl PrefixList {
+    /// All rules, in the order in which they are tried.
+    pub fn rules(&self) -> impl Iterator<Item = Rule> + '_ {
+        self.0.rules.values().map(|(permit, r)| Rule { permit: *permit, prefix: r.prefix, ge: r.ge, le: r.le })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// The first rule whose prefix contains an address, without regard to `ge` and
+    /// `le`. That is how multicast looks up groups and sources.
+    pub fn address(&self, a: IpAddr) -> Option<Rule> {
+        self.rules().find(|r| r.prefix.is_none_or(|p| p.contains(a)))
     }
 
     pub fn permits(&self, p: &Prefix) -> bool {

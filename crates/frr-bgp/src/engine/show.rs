@@ -7,7 +7,7 @@ use crate::wire::nlri::Key;
 use serde_json::json;
 use std::fmt::Write;
 
-fn uptime(s: u64) -> String {
+pub(super) fn uptime(s: u64) -> String {
     match s {
         0..=86_399 => format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60),
         86_400..=604_799 => format!("{}d{:02}h{:02}m", s / 86400, s / 3600 % 24, s / 60 % 60),
@@ -76,6 +76,7 @@ impl Engine {
         match t[..] {
             ["show", "running-config"] => self.tree.to_text(),
             ["show", "memory"] | ["show", "bgp", "memory"] => self.show_memory(js),
+            ["show", "bmp"] => self.show_bmp(),
             ["show", "rpki", ref r @ ..] => self.show_rpki(r, js),
             ["rpki", w @ ("start" | "stop" | "reset")] => self.rpki_command(w, None),
             ["rpki", w @ ("start" | "stop" | "reset"), "vrf", v] => self.rpki_command(w, Some(v.to_string()).filter(|v| v != "default")),

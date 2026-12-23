@@ -2,6 +2,7 @@
 # Compare frr-bgpd with FRR's bgpd: run each scenario against both and diff
 # what they advertise. Needs root and an FRR tree built in place.
 #   FRR_BUILD=/path/to/frr tests/interop/run.sh [scenario...]
+# FRR_BMP is FRR's bgpd_bmp.so, if it is not in the default place.
 # A scenario is <configuration>, a line "---", and a script for bgp-diff.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -23,7 +24,8 @@ one() { # scenario implementation
     grep -q ^route-map "$d/conf" && { echo "bgp route-map delay-timer 1" >> "$d/conf"; sleep 1; }
     ip netns exec $D $FRR_BUILD/zebra/zebra -A 127.0.0.1 -z "$d/zserv" -i "$d/zebra.pid" -f /dev/null --vty_socket "$d" >"$d/log" 2>&1 & pids+=($!)
     sleep 2
-    ip netns exec $D $FRR_BUILD/bgpd/bgpd -A 127.0.0.1 -n -z "$d/zserv" -i "$d/bgpd.pid" -f "$d/conf" --vty_socket "$d" >>"$d/log" 2>&1 & pids+=($!)
+    local mod=(); grep -q "bmp targets" "$d/conf" && mod=(-M "${FRR_BMP:-$FRR_BUILD/bgpd/.libs/bgpd_bmp.so}")
+    ip netns exec $D $FRR_BUILD/bgpd/bgpd "${mod[@]}" -A 127.0.0.1 -n -z "$d/zserv" -i "$d/bgpd.pid" -f "$d/conf" --vty_socket "$d" >>"$d/log" 2>&1 & pids+=($!)
     sleep 3
     local c="cat > $d/x; $FRR_BUILD/vtysh/vtysh --vty_socket $d -f $d/x >>$d/log 2>&1; sleep 2"
   else

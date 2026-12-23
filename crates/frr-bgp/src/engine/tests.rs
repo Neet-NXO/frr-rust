@@ -14,6 +14,7 @@ use Family::*;
 
 mod bfd;
 mod features;
+mod monitor;
 mod families;
 mod options;
 mod rib;
@@ -116,7 +117,7 @@ impl Net {
         };
         f(&mut o);
         let o = Open::decode(&o.encode()).unwrap();
-        let neg = negotiate(&Open::decode(&mine.encode()).unwrap(), &o);
+        let neg = Negotiated { opens: Arc::new((mine.encode(), o.encode())), ..negotiate(&Open::decode(&mine.encode()).unwrap(), &o) };
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let queued = Arc::new(AtomicUsize::new(0));
         self.epoch += 1;
@@ -208,7 +209,7 @@ impl Net {
                 Ctl::Start { peer, conf, sess, .. } => {
                     self.started.insert(peer, (*conf, *sess));
                 }
-                Ctl::Listen { .. } | Ctl::Rpki { .. } => {}
+                Ctl::Listen { .. } | Ctl::Rpki { .. } | Ctl::Bmp { .. } => {}
                 Ctl::Stop { peer, .. } => {
                     self.started.remove(&peer);
                 }
