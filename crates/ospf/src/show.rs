@@ -1260,7 +1260,7 @@ pub fn helper(e: &Engine, detail: bool, o: &mut String, j: &mut Map<String, Valu
     let mut v = Map::new();
     for (i, (f, n, h)) in list.iter().enumerate() {
         let left = h.until.saturating_sub(e.now) / 1000;
-        let _ = write!(o, " Neighbour {} :\n", i + 1);
+        let _ = writeln!(o, " Neighbour {} :", i + 1);
         if !e.v3 {
             let _ = writeln!(o, "   Address  : {}", n.addr);
         }

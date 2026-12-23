@@ -427,7 +427,7 @@ impl Engine {
         }
         let asbrs: BTreeMap<u32, RouterPath> = asbrs.into_iter().filter_map(|(r, v)| Some((r, self.best_router(v)?))).collect();
         self.external(&mut table, &asbrs);
-        for ((_, p), _) in &ranges {
+        for (_, p) in ranges.keys() {
             table.entry(*p).or_insert_with(discard);
         }
         // FRR does so for IPv6 only.
