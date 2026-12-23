@@ -37,6 +37,7 @@ pub fn attrs(n: u8, ebgp: bool, s: &str) -> Attrs {
             "orig" => a.edit_extra(|x| x.originator = Some(v.parse::<Ipv4Addr>().unwrap().octets())),
             "cluster" => a.edit_extra(|x| x.cluster = crate::blob::Blob::new(&v.parse::<Ipv4Addr>().unwrap().octets())),
             "other" => a.edit_extra(|x| x.other = vec![(0xc0, v.parse().unwrap(), crate::blob::Blob::new(&[1, 2]))]),
+            "psid" => a.set_other(0xc0, attr::PREFIX_SID, Some(&(0..v.len() / 2).map(|i| u8::from_str_radix(&v[2 * i..2 * i + 2], 16).unwrap()).collect::<Vec<_>>())),
             "label" => a.label = v.parse::<u32>().unwrap() << 4 | 1,
             _ => panic!("{k}"),
         }

@@ -66,6 +66,9 @@ impl Engine {
         if ebgp && conf.ebgp_requires_policy && !af.has_in_policy() && f != Family::Evpn {
             return Verdict::Reject(FILTERED);
         }
+        if f.vpn() && !af.encap_allows(attr::srv6_service(&a).is_some()) {
+            return Verdict::Reject(FILTERED);
+        }
         if self.unwanted(p.inst, f, &a) {
             return Verdict::Reject(FILTERED);
         }

@@ -31,6 +31,9 @@ Working:
 * MPLS: labels for labeled unicast (by prefix or from the global block), VPN
   labels by VRF or next hop, label switching between VPN domains; VPN routes in
   the RIB with their labels.
+* SRv6: segments for VRFs, by address family or for both, and for the default
+  VRF (`sid export`), from a locator of the RIB or explicit; routes with
+  segments are installed with them.
 * RPKI caches over TCP and SSH, by VRF and with preferences.
 * BMP: routes before and after policy, Loc-RIB, mirroring, statistics. MRT
   files with messages, state changes and tables.
@@ -38,7 +41,6 @@ Working:
 Not done yet:
 
 * EVPN: routes are passed on, but this router does not originate or use them.
-* SRv6: segments are carried, not allocated or installed.
 * Flowspec: rules are passed on, not installed.
 * SNMP, VNC, some `show` commands.
 * BGP sessions do not survive a restart of the RIB process yet.

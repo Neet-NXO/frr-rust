@@ -239,6 +239,7 @@ impl Engine {
                     _ => "% Unknown command\n".into(),
                 }
             }
+            ["segment-routing", "srv6"] => self.show_srv6(),
             ["update-groups"] => self.show_groups(inst),
             ["nexthop"] => {
                 let mut o = String::new();
