@@ -330,7 +330,7 @@ pub fn mt_name(mt: u16) -> String {
 pub fn parse_net(s: &str) -> Result<(Vec<u8>, SysId), String> {
     let bad = || format!("'{s}' is not a valid NET");
     let hex: String = s.chars().filter(|c| *c != '.').collect();
-    if !hex.len().is_multiple_of(2) || !hex.is_ascii() {
+    if hex.len() % 2 != 0 || !hex.is_ascii() {
         return Err(bad());
     }
     let b: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)).collect::<Result<_, _>>().map_err(|_| bad())?;
