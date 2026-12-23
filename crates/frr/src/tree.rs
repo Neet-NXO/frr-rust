@@ -2,6 +2,7 @@
 //! the difference between two.
 
 use module_api::config::{parse, ConfigLine, Cursor, Section};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9,12 +10,47 @@ pub struct Node {
     pub line: String,
     /// Set if the statement opens a section.
     pub section: Option<Section>,
-    pub sub: Vec<Node>,
+    pub sub: List,
+}
+
+/// Statements in order. Prefix lists can have tens of thousands, so they are
+/// found by a table.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct List {
+    nodes: Vec<Node>,
+    index: HashMap<Box<str>, usize>,
+}
+
+impl std::ops::Deref for List {
+    type Target = [Node];
+    fn deref(&self) -> &[Node] {
+        &self.nodes
+    }
+}
+
+impl List {
+    fn find(&self, line: &str, s: Option<Section>) -> Option<usize> {
+        self.index.get(key(line, s)).copied()
+    }
+
+    fn place(&mut self, line: &str, section: Option<Section>) -> usize {
+        if let Some(i) = self.find(line, section) {
+            let n = &mut self.nodes[i];
+            if line.len() > n.line.len() {
+                n.line = line.into();
+            }
+            n.section = n.section.or(section);
+            return i;
+        }
+        self.index.insert(key(line, section).into(), self.nodes.len());
+        self.nodes.push(Node { line: line.into(), section, sub: List::default() });
+        self.nodes.len() - 1
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tree {
-    pub top: Vec<Node>,
+    pub top: List,
 }
 
 /// `interface eth0` and `interface eth0 vrf RED` are the same section.
@@ -85,10 +121,10 @@ impl Tree {
     fn put(&mut self, l: &ConfigLine, opens: Option<Section>) {
         let mut list = &mut self.top;
         for (s, head) in l.path.iter() {
-            let i = place(list, head, Some(*s));
-            list = &mut list[i].sub;
+            let i = list.place(head, Some(*s));
+            list = &mut list.nodes[i].sub;
         }
-        place(list, &l.line, opens);
+        list.place(&l.line, opens);
     }
 
     pub fn render(&self) -> String {
@@ -134,22 +170,6 @@ impl Tree {
     }
 }
 
-fn place(list: &mut Vec<Node>, line: &str, section: Option<Section>) -> usize {
-    match list.iter().position(|n| key(&n.line, n.section) == key(line, section)) {
-        Some(i) => {
-            if line.len() > list[i].line.len() {
-                list[i].line = line.into();
-            }
-            list[i].section = list[i].section.or(section);
-            i
-        }
-        None => {
-            list.push(Node { line: line.into(), section, sub: vec![] });
-            list.len() - 1
-        }
-    }
-}
-
 fn write(s: &mut String, n: &Node, depth: usize) {
     let indent = " ".repeat(depth);
     s.push_str(&indent);
@@ -180,25 +200,28 @@ fn emptied_only(n: &Node) -> bool {
 
 type Path = Vec<(Section, Arc<str>)>;
 
-fn differ(old: &[Node], new: &[Node], path: &mut Path, replace: bool, gone: &mut Vec<ConfigLine>, come: &mut Vec<ConfigLine>) {
+fn differ(old: &List, new: &List, path: &mut Path, replace: bool, gone: &mut Vec<ConfigLine>, come: &mut Vec<ConfigLine>) {
     let at = |path: &Path, line: String| ConfigLine { path: path.as_slice().into(), line };
     let head = |l: &str| l.rsplit_once(' ').map(|x| x.0.to_string());
-    let find = |l: &[Node], n: &Node| l.iter().position(|m| key(&m.line, m.section) == key(&n.line, n.section));
-    for n in old {
+    let find = |l: &List, n: &Node| l.find(&n.line, n.section);
+    let none = List::default();
+    // Beginnings of the statements that are new here.
+    let fresh: HashSet<String> = if replace { new.iter().filter(|m| find(old, m).is_none()).filter_map(|m| head(&m.line)).collect() } else { HashSet::new() };
+    for n in old.iter() {
         let kept = find(new, n);
         match (n.section, kept) {
             (Some(s), k) if k.is_some() || emptied_only(n) => {
                 path.push((s, n.line.as_str().into()));
-                let sub = k.map_or(&[][..], |k| &new[k].sub);
+                let sub = k.map_or(&none, |k| &new[k].sub);
                 differ(&n.sub, sub, path, replace, gone, come);
                 path.pop();
             }
             (_, Some(_)) => {}
-            (None, None) if replace && new.iter().any(|m| head(&m.line).is_some_and(|h| head(&n.line) == Some(h)) && find(old, m).is_none()) => {}
+            (None, None) if head(&n.line).is_some_and(|h| fresh.contains(&h)) => {}
             (_, None) => gone.push(at(path, negate(&n.line))),
         }
     }
-    for n in new {
+    for n in new.iter() {
         if find(old, n).is_some_and(|i| n.section.is_none() || old[i].line == n.line) {
             continue;
         }
@@ -206,7 +229,7 @@ fn differ(old: &[Node], new: &[Node], path: &mut Path, replace: bool, gone: &mut
         come.push(at(path, n.line.clone()));
         if let (Some(s), false) = (n.section, known) {
             path.push((s, n.line.as_str().into()));
-            differ(&[], &n.sub, path, replace, gone, come);
+            differ(&none, &n.sub, path, replace, gone, come);
             path.pop();
         }
     }
@@ -266,6 +289,15 @@ exit
 !
 ");
         assert_eq!(Tree::parse(&t.render()).render(), t.render());
+    }
+
+    #[test]
+    fn large_configurations() {
+        let t = std::time::Instant::now();
+        let list = |n: std::ops::Range<u32>| n.map(|i| format!("ip prefix-list P seq {i} permit 10.{}.{}.0/24\n", i >> 8, i & 255)).collect::<String>();
+        let (a, b) = (Tree::parse(&list(1..50_000)), Tree::parse(&list(1000..50_500)));
+        assert_eq!(a.diff(&b, false).len(), 999 + 500);
+        assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
     }
 
     #[test]

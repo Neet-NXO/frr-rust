@@ -1,0 +1,295 @@
+//! Prefix lists and access lists.
+
+use crate::{num, Result};
+use rib_api::{mask4, mask6, Prefix};
+use std::collections::BTreeMap;
+use std::fmt::{Display, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+/// Rules by sequence number, and a description.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Rules<T> {
+    rules: BTreeMap<u32, (bool, T)>,
+    text: Option<String>,
+}
+
+impl<T> Default for Rules<T> {
+    fn default() -> Self {
+        Rules { rules: BTreeMap::new(), text: None }
+    }
+}
+
+fn verb(permit: bool) -> &'static str {
+    if permit { "permit" } else { "deny" }
+}
+
+impl<T: PartialEq + Display> Rules<T> {
+    fn is_empty(&self) -> bool {
+        self.rules.is_empty() && self.text.is_none()
+    }
+
+    /// `w`: what follows the name of the list.
+    fn configure(&mut self, no: bool, w: &[&str], about: &str, rule: impl Fn(&[&str]) -> Result<T>) -> Result {
+        let (seq, w) = match w {
+            ["seq", n, rest @ ..] => (Some(num(n, 1, u32::MAX)?), rest),
+            _ => (None, w),
+        };
+        let permit = match w {
+            [a, ..] if *a == about => {
+                self.text = (!no && w.len() > 1).then(|| w[1..].join(" "));
+                return Ok(());
+            }
+            [] if no && seq.is_some() => {
+                self.rules.retain(|s, _| Some(*s) != seq);
+                return Ok(());
+            }
+            ["permit", ..] => true,
+            ["deny", ..] => false,
+            _ => return Err("expected permit or deny".into()),
+        };
+        let r = (permit, rule(&w[1..])?);
+        if no {
+            self.rules.retain(|s, x| *x != r || seq.is_some_and(|n| n != *s));
+            return Ok(());
+        }
+        if seq.is_none() && self.rules.values().any(|x| *x == r) {
+            return Ok(());
+        }
+        let next = || self.rules.last_key_value().map_or(5, |l| (l.0 / 5).saturating_mul(5).saturating_add(5));
+        self.rules.insert(seq.unwrap_or_else(next), r);
+        Ok(())
+    }
+
+    fn config(&self, s: &mut String, head: &str, about: &str) {
+        if let Some(t) = &self.text {
+            let _ = writeln!(s, "{head} {about} {t}");
+        }
+        for (n, (permit, r)) in &self.rules {
+            let _ = writeln!(s, "{head} seq {n} {} {r}", verb(*permit));
+        }
+    }
+
+    fn first(&self, f: impl Fn(&T) -> bool) -> Option<bool> {
+        self.rules.values().find(|r| f(&r.1)).map(|r| r.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrefixRule {
+    /// `None` matches everything.
+    prefix: Option<Prefix>,
+    ge: Option<u8>,
+    le: Option<u8>,
+}
+
+impl Display for PrefixRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.prefix {
+            None => write!(f, "any")?,
+            Some(p) => write!(f, "{p}")?,
+        }
+        self.ge.map_or(Ok(()), |n| write!(f, " ge {n}"))?;
+        self.le.map_or(Ok(()), |n| write!(f, " le {n}"))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrefixList(Rules<PrefixRule>);
+
+impl PrefixList {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn permits(&self, p: &Prefix) -> bool {
+        // Only a description.
+        if self.0.rules.is_empty() {
+            return true;
+        }
+        let hit = |r: &PrefixRule| {
+            let Some(q) = r.prefix else { return true };
+            if p.len() < q.len() || !q.contains(p.addr()) {
+                return false;
+            }
+            match (r.ge, r.le) {
+                (None, None) => p.len() == q.len(),
+                (ge, le) => ge.is_none_or(|n| p.len() >= n) && le.is_none_or(|n| p.len() <= n),
+            }
+        };
+        self.0.first(hit).unwrap_or(false)
+    }
+
+    pub(crate) fn configure(&mut self, v6: bool, no: bool, w: &[&str]) -> Result {
+        self.0.configure(no, w, "description", |w| {
+            let max = if v6 { 128 } else { 32 };
+            let Some((what, mut opt)) = w.split_first() else { return Err("prefix missing".into()) };
+            let mut r = PrefixRule { prefix: None, ge: None, le: None };
+            if *what != "any" {
+                let p: Prefix = what.parse()?;
+                if p.is_ipv6() != v6 {
+                    return Err(format!("{p} is of the wrong address family").into());
+                }
+                r.prefix = Some(p);
+            }
+            while let [k @ ("ge" | "le"), n, rest @ ..] = opt {
+                let n = Some(num(n, 0, max)?);
+                *if *k == "ge" { &mut r.ge } else { &mut r.le } = n;
+                opt = rest;
+            }
+            if let Some(x) = opt.first() {
+                return Err(format!("unexpected '{x}'").into());
+            }
+            let len = r.prefix.map_or(0, |p| p.len());
+            if r.ge.is_some_and(|g| g < len || g > r.le.unwrap_or(max)) || r.le.is_some_and(|l| l < len) {
+                return Err("expected: prefix length <= ge <= le".into());
+            }
+            Ok(r)
+        })
+    }
+
+    pub(crate) fn config(&self, s: &mut String, v6: bool, name: &str) {
+        self.0.config(s, &format!("{} prefix-list {name}", if v6 { "ipv6" } else { "ip" }), "description");
+    }
+}
+
+/// Address and wildcard: set bits of the wildcard do not matter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wild {
+    Any,
+    Host(IpAddr),
+    Net(IpAddr, IpAddr),
+}
+
+fn bits(a: IpAddr) -> u128 {
+    match a {
+        IpAddr::V4(a) => u32::from(a) as u128,
+        IpAddr::V6(a) => a.into(),
+    }
+}
+
+impl Wild {
+    fn matches(&self, a: IpAddr) -> bool {
+        match self {
+            Wild::Any => true,
+            Wild::Host(h) => *h == a,
+            Wild::Net(n, w) => (bits(a) ^ bits(*n)) & !bits(*w) == 0,
+        }
+    }
+
+    /// Returns the rest too.
+    fn parse<'a, 'b>(v6: bool, w: &'a [&'b str]) -> Result<(Wild, &'a [&'b str])> {
+        let addr = |s: &str| match s.parse::<IpAddr>() {
+            Ok(a) if a.is_ipv6() == v6 => Ok(a),
+            _ => Err(format!("invalid address '{s}'")),
+        };
+        Ok(match w {
+            ["any", rest @ ..] => (Wild::Any, rest),
+            ["host", a, rest @ ..] => (Wild::Host(addr(a)?), rest),
+            [a, m, rest @ ..] => {
+                let (a, m) = (addr(a)?, addr(m)?);
+                // Bits that do not matter are not kept.
+                let n = bits(a) & !bits(m);
+                let n = if v6 { Ipv6Addr::from(n).into() } else { Ipv4Addr::from(n as u32).into() };
+                (Wild::Net(n, m), rest)
+            }
+            _ => return Err("address missing".into()),
+        })
+    }
+
+    fn show(&self) -> String {
+        match self {
+            Wild::Any => "any".into(),
+            Wild::Host(h) => format!("host {h}"),
+            Wild::Net(n, w) => format!("{n} {w}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AccessRule {
+    Any,
+    Prefix(Prefix, bool),
+    /// Only an address.
+    Standard(Wild),
+    /// Source and destination, or for routes address and mask.
+    Extended(Wild, Wild),
+}
+
+impl Display for AccessRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AccessRule::Any => write!(f, "any"),
+            AccessRule::Prefix(p, exact) => write!(f, "{p}{}", if *exact { " exact-match" } else { "" }),
+            AccessRule::Standard(Wild::Host(h)) => write!(f, "{h}"),
+            AccessRule::Standard(w) => write!(f, "{}", w.show()),
+            AccessRule::Extended(a, b) => {
+                let v6 = [a, b].iter().any(|w| matches!(w, Wild::Host(IpAddr::V6(_)) | Wild::Net(IpAddr::V6(_), _)));
+                write!(f, "{} {} {}", if v6 { "ipv6" } else { "ip" }, a.show(), b.show())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccessList(Rules<AccessRule>);
+
+impl AccessList {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn permits(&self, p: &Prefix) -> bool {
+        let hit = |r: &AccessRule| match r {
+            AccessRule::Any => true,
+            AccessRule::Prefix(q, exact) => p.len() >= q.len() && q.contains(p.addr()) && (!exact || p.len() == q.len()),
+            AccessRule::Standard(w) => w.matches(p.addr()),
+            AccessRule::Extended(a, m) => {
+                let mask = if p.is_ipv6() { Ipv6Addr::from(mask6(!0, p.len())).into() } else { Ipv4Addr::from(mask4(!0, p.len())).into() };
+                a.matches(p.addr()) && m.matches(mask)
+            }
+        };
+        self.0.first(hit).unwrap_or(false)
+    }
+
+    /// Source and group. Rules with one address look at the group.
+    pub fn permits_sg(&self, source: IpAddr, group: IpAddr) -> bool {
+        let hit = |r: &AccessRule| match r {
+            AccessRule::Any => true,
+            AccessRule::Prefix(q, exact) => q.contains(group) && (!exact || *q == Prefix::host(group)),
+            AccessRule::Standard(w) => w.matches(group),
+            AccessRule::Extended(s, g) => s.matches(source) && g.matches(group),
+        };
+        self.0.first(hit).unwrap_or(false)
+    }
+
+    pub(crate) fn configure(&mut self, v6: bool, no: bool, w: &[&str]) -> Result {
+        self.0.configure(no, w, "remark", |w| {
+            let (r, rest) = match w {
+                ["any", rest @ ..] => (AccessRule::Any, rest),
+                [f @ ("ip" | "ipv6"), rest @ ..] if (*f == "ipv6") == v6 => {
+                    let (a, rest) = Wild::parse(v6, rest)?;
+                    let (b, rest) = Wild::parse(v6, rest)?;
+                    (AccessRule::Extended(a, b), rest)
+                }
+                [p, rest @ ..] if p.contains('/') => {
+                    let p: Prefix = p.parse()?;
+                    if p.is_ipv6() != v6 {
+                        return Err(format!("{p} is of the wrong address family").into());
+                    }
+                    let exact = rest.first() == Some(&"exact-match");
+                    (AccessRule::Prefix(p, exact), if exact { &rest[1..] } else { rest })
+                }
+                [a] => (AccessRule::Standard(Wild::parse(v6, &["host", a])?.0), &[][..]),
+                w => Wild::parse(v6, w).map(|(a, rest)| (AccessRule::Standard(a), rest))?,
+            };
+            match rest.first() {
+                Some(x) => Err(format!("unexpected '{x}'").into()),
+                None => Ok(r),
+            }
+        })
+    }
+
+    pub(crate) fn config(&self, s: &mut String, v6: bool, name: &str) {
+        self.0.config(s, &format!("{}access-list {name}", if v6 { "ipv6 " } else { "" }), "remark");
+    }
+}
