@@ -56,7 +56,6 @@ Not done yet:
 * BGP-LS: static SRv6 segments (the RIB does not tell them), and what neighbours
   announce is not used for path computation.
 * VNC.
-* BGP sessions do not survive a restart of the RIB process yet.
 
 Different from FRR:
 
@@ -64,6 +63,10 @@ Different from FRR:
   too; links have the segments and all other attributes that the protocols know.
   All databases have the identifier 0: if two of the same kind name the same
   thing, the decision process picks one. Only those of the default VRF count.
+* When the process with the RIB (zebra) restarts, sessions, tables and labels
+  stay and the new process gets all routes again. Next hops, interfaces and
+  redistributed routes that it does not have yet count as before for up to 60
+  seconds, as other protocols need time to find them again.
 * Flowspec: rules become filters of nftables, in the order of RFC 8955. More of
   them can be installed than in FRR: any set of values, only ports, limits of
   the rate, marking, redirection to IPv6 routers. A rule without an action lets

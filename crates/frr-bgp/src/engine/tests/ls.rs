@@ -25,7 +25,7 @@ fn with_ted(more: &str) -> (Net, Database) {
     std::mem::forget(h.tx);
     let w = e.configure(&conf(&[2, 11], more)).unwrap();
     assert!(w.is_empty(), "{w:?}");
-    let mut n = Net { e, ctl: h.ctl, sims: BTreeMap::new(), started: BTreeMap::new(), epoch: 0 };
+    let mut n = Net { e, ctl: h.ctl, rib: None, sims: BTreeMap::new(), started: BTreeMap::new(), epoch: 0 };
     n.run();
     n.up(2);
     n.up(11);

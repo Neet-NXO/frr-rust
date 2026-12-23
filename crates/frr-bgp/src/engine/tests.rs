@@ -47,6 +47,7 @@ struct Net {
     sims: BTreeMap<u8, Sim>,
     started: BTreeMap<PeerId, (PeerConf, SessionConf)>,
     epoch: u32,
+    rib: Option<Arc<rib::Mock>>,
 }
 
 fn ip(n: u8) -> IpAddr {
@@ -75,12 +76,12 @@ fn net(peers: &[u8], more: &str) -> Net {
 }
 
 impl Net {
-    fn new(rib: Option<Arc<dyn RibClient>>, conf: &str) -> Net {
-        let (mut e, h) = Engine::new(rib);
+    fn new(rib: Option<Arc<rib::Mock>>, conf: &str) -> Net {
+        let (mut e, h) = Engine::new(rib.clone().map(|r| r as _));
         std::mem::forget(h.tx);
         let w = e.configure(conf).unwrap();
         assert!(w.is_empty(), "unsupported: {w:?}");
-        let mut n = Net { e, ctl: h.ctl, sims: BTreeMap::new(), started: BTreeMap::new(), epoch: 0 };
+        let mut n = Net { e, ctl: h.ctl, sims: BTreeMap::new(), started: BTreeMap::new(), epoch: 0, rib };
         n.run();
         n
     }
@@ -270,6 +271,8 @@ impl Net {
 
     /// Everything withdrawn and all sessions gone: nothing may be left over.
     fn finish(mut self) {
+        // Whatever was tested, a new RIB has to learn it too.
+        self.replace_rib();
         let ids: Vec<u8> = self.sims.keys().copied().collect();
         for n in ids {
             if self.e.peers[self.sims[&n].id as usize].as_ref().is_some_and(|p| p.sess.is_some()) {
@@ -288,6 +291,9 @@ impl Net {
             assert_eq!(t.t.len(), 0, "destinations leaked in {}", t.t.family.name());
         }
         assert!(self.e.nhs.list.iter().all(|n| n.refs == 0), "next hops leaked");
+        if let Some(r) = &self.rib {
+            r.assert_released();
+        }
     }
 }
 

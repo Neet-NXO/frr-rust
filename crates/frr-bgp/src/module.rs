@@ -6,7 +6,7 @@ use crate::engine::Spawn;
 use module_api::*;
 use rib_api::Proto;
 use std::io::Write;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 pub struct BgpModule;
 
@@ -14,6 +14,8 @@ struct Running {
     ctx: Context,
     /// For SNMP: the BGP that runs now.
     mib: Arc<Asked>,
+    /// Starts BGP if it had to wait for the RIB.
+    _rib: Subscription,
     state: Mutex<State>,
 }
 
@@ -46,7 +48,7 @@ impl snmp::Mib for Asked {
 struct State {
     tree: Tree,
     /// Runs while there is a `router bgp`.
-    bgp: Option<(Bgp, Subscription)>,
+    bgp: Option<(Bgp, [Subscription; 2])>,
     stopped: bool,
 }
 
@@ -58,7 +60,19 @@ impl Module for BgpModule {
         crate::commands::COMMANDS
     }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
-        Ok(Arc::new(Running { ctx, mib: Arc::default(), state: Mutex::default() }))
+        Ok(Arc::new_cyclic(|me: &Weak<Running>| {
+            let (me, c) = (me.clone(), ctx.clone());
+            let rib = ctx.services().watch::<dyn RibService>(move |r| {
+                // Not here: this must not wait.
+                if let (Some(_), Some(me)) = (r, me.upgrade()) {
+                    let _ = c.spawn("bgp-start", move || me.rib_there());
+                }
+            });
+            Running { ctx, mib: Arc::default(), _rib: rib, state: Mutex::default() }
+        }))
+    }
+    fn survives_rib(&self) -> bool {
+        true
     }
 }
 
@@ -150,12 +164,21 @@ impl Running {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn launch(&self) -> Result<(Bgp, Subscription), String> {
+    fn rib_there(&self) {
+        let mut st = self.lock();
+        if st.bgp.is_none() {
+            if let Err(e) = self.update(&mut st) {
+                error!("{e}");
+            }
+        }
+    }
+
+    fn launch(&self) -> Result<(Bgp, [Subscription; 2]), String> {
         let (c, d, e, t) = (self.ctx.clone(), self.ctx.clone(), self.ctx.clone(), self.ctx.clone());
         let spawn: Spawn = Arc::new(move |name, f| c.spawn(name, f));
-        if self.ctx.services().get::<dyn RibService>().is_none() {
-            return Err("the RIB is not running".into());
-        }
+        let Some(rib) = self.ctx.services().get::<dyn RibService>() else {
+            return Err("the RIB is not running; BGP will start together with it".into());
+        };
         let (bgp, _) = Bgp::start(Options {
             rib: Some(Box::new(move |sink| d.connect_rib(Proto::Bgp, sink))),
             ted: Some(Box::new(move |sink| Box::new(ted_api::watch(t.services(), &ted_api::Protocol::ALL, sink)))),
@@ -165,8 +188,15 @@ impl Running {
         })?;
         self.mib.set(Some(bgp.mib()));
         let set = bgp.bfd_setter();
-        let watch = self.ctx.services().watch::<dyn bfd_api::Bfd>(set);
-        Ok((bgp, watch))
+        let bfd = self.ctx.services().watch::<dyn bfd_api::Bfd>(set);
+        let (set, ctx, first) = (bgp.rib_setter(), self.ctx.clone(), Arc::downgrade(&rib));
+        let rib = self.ctx.services().watch::<dyn RibService>(move |r| {
+            // Not the one that it has started with.
+            if r.is_some_and(|r| !std::ptr::addr_eq(Arc::as_ptr(&r), first.as_ptr())) {
+                set(&|sink| ctx.connect_rib(Proto::Bgp, sink));
+            }
+        });
+        Ok((bgp, [bfd, rib]))
     }
 
     /// Bring the running BGP in line with the tree.
