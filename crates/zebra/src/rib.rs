@@ -221,6 +221,13 @@ struct Overlay {
     mac: Mac,
 }
 
+fn unmapped(a: IpAddr) -> IpAddr {
+    match a {
+        IpAddr::V6(x) => x.to_ipv4_mapped().map_or(a, IpAddr::V4),
+        a => a,
+    }
+}
+
 /// What to do with an incoming label.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lfe {
@@ -307,10 +314,13 @@ pub struct Topology {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct L3Vni {
+    pub vrf: u32,
     pub svi: u32,
     pub vxlan: u32,
     /// Of the bridge, if it filters by VLAN; otherwise 0.
     pub vlan: u16,
+    /// If the device serves many networks; otherwise 0.
+    pub vni: u32,
 }
 
 struct Tracked {
@@ -555,7 +565,11 @@ impl Core {
             Some(id) => *id,
             None => {
                 let overlay = match (key.encap, key.gw) {
-                    (Encap::Vxlan { vni, router_mac }, Some(vtep)) => self.l3vnis.get(&vni).map(|l3| Overlay { l3: *l3, vtep, mac: router_mac }),
+                    (Encap::Vxlan { vni, router_mac }, Some(vtep)) => {
+                        // Through the device itself if the network is not one of ours.
+                        let own = self.l3vnis.get(&vni).copied().filter(|l3| l3.svi == key.ifindex);
+                        Some(Overlay { l3: own.unwrap_or(L3Vni { vrf: 0, svi: key.ifindex, vxlan: 0, vlan: 0, vni }), vtep, mac: router_mac })
+                    }
                     _ => None,
                 };
                 let id = self.singles.insert(Single { key, overlay, refs: 0, installed: false });
@@ -569,6 +583,7 @@ impl Core {
                 self.overlay(o, true);
             }
             let kid = self.id_base + id;
+            let direct = self.singles[id].overlay.filter(|o| o.l3.vxlan == 0);
             let flags = if key.onlink { nl::RTNH_F_ONLINK } else { 0 };
             self.msg(Key::Nexthop(id), |m, seq| {
                 m.begin(nl::RTM_NEWNEXTHOP, nl::NLM_F_CREATE | nl::NLM_F_REPLACE, seq, &nl::nhmsg(nl::af(key.v6), RTPROT_ZEBRA, flags));
@@ -580,7 +595,10 @@ impl Core {
                     if let Some(gw) = key.gw {
                         m.ip(nl::NHA_GATEWAY, gw);
                     }
-                    nl::put_encap(m, nl::NHA_ENCAP_TYPE, nl::NHA_ENCAP, &key.encap);
+                    match direct {
+                        Some(o) => nl::put_vxlan_encap(m, nl::NHA_ENCAP_TYPE, nl::NHA_ENCAP, o.l3.vni, unmapped(o.vtep)),
+                        None => nl::put_encap(m, nl::NHA_ENCAP_TYPE, nl::NHA_ENCAP, &key.encap),
+                    }
                 }
                 m.end();
             });
@@ -606,17 +624,15 @@ impl Core {
 
     /// Set up or remove the MAC addresses for a router behind a tunnel.
     fn overlay(&mut self, o: Overlay, on: bool) {
-        let ip = match o.vtep {
-            IpAddr::V6(a) => a.to_ipv4_mapped().map_or(o.vtep, IpAddr::V4),
-            a => a,
-        };
+        let ip = unmapped(o.vtep);
+        // Of all networks that are not ours, the neighbors are in one place.
+        let dev = |x: &Overlay| if x.l3.vxlan == 0 { L3Vni { vni: 0, ..x.l3 } } else { x.l3 };
         let others: Vec<Overlay> = if on { vec![] } else { self.singles.iter().filter_map(|(_, s)| s.overlay).collect() };
-        if !others.iter().any(|x| (x.l3, x.vtep) == (o.l3, o.vtep)) {
+        if !others.iter().any(|x| (dev(x), x.vtep) == (dev(&o), o.vtep)) {
             self.msg(if on { Key::Neighbor } else { Key::Delete }, |m, seq| nl::put_neigh(m, seq, on, o.l3.svi, o.vtep, o.mac, false));
         }
-        let v4 = |a: IpAddr| if let IpAddr::V6(a) = a { a.to_ipv4_mapped().map_or(IpAddr::V6(a), IpAddr::V4) } else { a };
-        if !others.iter().any(|x| (x.l3, v4(x.vtep), x.mac) == (o.l3, ip, o.mac)) {
-            let e = nl::Fdb { port: o.l3.vxlan, mac: o.mac, vlan: o.l3.vlan, sticky: false, to: nl::FdbDest::Vtep(ip) };
+        if o.l3.vxlan != 0 && !others.iter().any(|x| (x.l3, unmapped(x.vtep), x.mac) == (o.l3, ip, o.mac)) {
+            let e = nl::Fdb { port: o.l3.vxlan, mac: o.mac, vlan: o.l3.vlan, vni: o.l3.vni, sticky: false, to: nl::FdbDest::Vtep(ip) };
             self.msg(if on { Key::Neighbor } else { Key::Delete }, |m, seq| nl::put_fdb(m, seq, on, &e, nl::FdbIn::Both));
         }
     }
@@ -887,9 +903,14 @@ impl Resolver<'_> {
 
     /// A router behind a VXLAN tunnel: a neighbor on the interface that routes
     /// for the L3 VNI, whose MAC addresses are set up along with the next hop.
-    fn overlay(&self, vtep: IpAddr, v6: bool, n: &NextHop, stack: &mut Vec<(u32, IpAddr)>) -> Option<Rnh> {
+    fn overlay(&self, vrf: u32, vtep: IpAddr, v6: bool, n: &NextHop, stack: &mut Vec<(u32, IpAddr)>) -> Option<Rnh> {
         let Encap::Vxlan { vni, .. } = n.encap else { return None };
-        let l3 = self.topo.l3vnis.get(&vni)?;
+        let dev = match self.topo.l3vnis.get(&vni) {
+            Some(l3) => l3.svi,
+            // The other router expects a VNI that is not used here (downstream VNI).
+            // A device that serves many networks can send to any.
+            None => self.topo.l3vnis.values().find(|l| l.vrf == vrf && l.vni != 0)?.vxlan,
+        };
         self.gateway(0, vtep, true, stack)?;
         // An IPv6 route cannot have an IPv4 gateway, but a mapped one will do,
         // as it only serves to find the MAC address.
@@ -897,8 +918,8 @@ impl Resolver<'_> {
             IpAddr::V4(a) if v6 => IpAddr::V6(a.to_ipv6_mapped()),
             a => a,
         };
-        let usable = self.topo.usable.contains(&l3.svi);
-        usable.then_some(Rnh { v6: gw.is_ipv6(), gw: Some(gw), ifindex: l3.svi, onlink: true, weight: n.weight, encap: n.encap })
+        let usable = self.topo.usable.contains(&dev);
+        usable.then_some(Rnh { v6: gw.is_ipv6(), gw: Some(gw), ifindex: dev, onlink: true, weight: n.weight, encap: n.encap })
     }
 
     fn members(&self, k: &GroupKey, stack: &mut Vec<(u32, IpAddr)>) -> Vec<Rnh> {
@@ -958,7 +979,7 @@ impl Resolver<'_> {
                 continue;
             }
             match n.gateway {
-                Some(vtep) if matches!(n.encap, Encap::Vxlan { .. }) => v.extend(self.overlay(vtep, k.v6, n, stack)),
+                Some(vtep) if matches!(n.encap, Encap::Vxlan { .. }) => v.extend(self.overlay(n.vrf.map_or(k.vrf, |v| v.0), vtep, k.v6, n, stack)),
                 gw => match (lookup_address(n), gw) {
                     (Some(a), _) => {
                         if let Some(r) = self.gateway(n.vrf.map_or(k.vrf, |v| v.0), a, k.nhs.recursive, stack) {
@@ -1564,8 +1585,9 @@ impl Rib {
     }
 
     /// MAC addresses of the routers behind tunnels: (interface, address).
-    pub fn router_macs(&self) -> HashSet<(u32, Mac)> {
-        self.core.singles.iter().filter_map(|(_, s)| s.overlay).flat_map(|o| [(o.l3.vxlan, o.mac), (o.l3.svi, o.mac)]).collect()
+    pub fn router_macs(&self) -> HashSet<(u32, Mac, u16, u32)> {
+        self.core.singles.iter().filter_map(|(_, s)| s.overlay)
+            .flat_map(|o| [(o.l3.vxlan, o.mac, o.l3.vlan, 0), (o.l3.vxlan, o.mac, 0, o.l3.vni), (o.l3.svi, o.mac, 0, 0)]).collect()
     }
 
     pub fn delete_kernel_nexthop(&mut self, kid: u32) {

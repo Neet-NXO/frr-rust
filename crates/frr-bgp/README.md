@@ -75,8 +75,8 @@ Different from FRR:
   from neighbours that may filter traffic.
 * EVPN: duplicate addresses are found here, not in zebra. `show evpn <mac|
   arp-cache> vni <all|N> duplicate` lists them; a host that is frozen is
-  withdrawn. A prefix route with the VNI of a VRF that is not known here
-  (downstream VNI) is not used.
+  withdrawn. As in FRR, a prefix route with a VNI that is not used here
+  (downstream VNI) needs a single VXLAN device (`external`).
 * Conditional advertisement reacts at once; its timer is accepted and unused.
 * With `capability dynamic`, address families can also be added and removed
   without a new session. Add-path still needs one.

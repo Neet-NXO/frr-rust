@@ -1050,6 +1050,139 @@ fn evpn_routing() {
     eventually("router MAC removed", || !ip("neigh show dev br500").contains("10.0.0.2"));
 }
 
+/// A bridge and one tunnel device for many networks, given as VLAN and VNI.
+fn shared_tunnel(vtep: &str, nets: &[(u16, u32)]) {
+    let bridge = |args: String| assert!(Command::new("bridge").args(args.split(' ')).status().unwrap().success(), "{args}");
+    ip("link add br0 type bridge vlan_filtering 1 vlan_default_pvid 0");
+    ip(&format!("link add vx0 type vxlan external local {vtep} dstport 4789 nolearning"));
+    ip("link set vx0 master br0");
+    bridge("link set dev vx0 vlan_tunnel on learning off neigh_suppress on".into());
+    for (vlan, vni) in nets {
+        bridge(format!("vlan add dev vx0 vid {vlan}"));
+        bridge(format!("vlan add dev vx0 vid {vlan} tunnel_info id {vni}"));
+    }
+    ip("link set br0 up");
+    ip("link set vx0 up");
+}
+
+#[test]
+fn evpn_with_one_tunnel_device() {
+    if !isolate() || !have_vxlan() || !have("VLANs in bridges", ip_ok("link add probe type bridge vlan_filtering 1") && ip_ok("link del probe")) {
+        return;
+    }
+    // Two hosts with the same MAC addresses, in different networks.
+    let (b, h1, h2) = (Ns::new(), Ns::new(), Ns::new());
+    b.cable("u0", "u0");
+    let nets = [(10, 1010), (20, 1021), (21, 1022)];
+    let access = |p: &str, vlan: u16| {
+        ip(&format!("link set {p} up master br0"));
+        assert!(Command::new("bridge").args(["vlan", "add", "dev", p, "vid", &vlan.to_string(), "pvid", "untagged"]).status().unwrap().success());
+    };
+    shared_tunnel("10.0.0.1", &nets);
+    b.run(move || shared_tunnel("10.0.0.2", &nets));
+    let tid = h2.tid;
+    for n in [1u16, 2] {
+        h1.cable(&format!("p{n}"), &format!("eth{n}"));
+        access(&format!("p{n}"), n * 10);
+        b.run(move || {
+            ip(&format!("link add p{n} type veth peer name eth{n} netns {tid}"));
+            access(&format!("p{n}"), n * 10);
+        });
+        h1.run(move || ip(&format!("addr add 10.10.{n}.11/24 dev eth{n}")));
+        h2.run(move || {
+            ip(&format!("link set eth{n} address 02:00:00:00:00:22 up"));
+            ip(&format!("addr add 10.10.{n}.12/24 dev eth{n}"))
+        });
+    }
+    let (za, a) = start();
+    conf(&a, "interface u0\n ip address 10.0.0.1/24");
+    let (_zb, hb) = run_there(&b, "interface u0\n ip address 10.0.0.2/24");
+    let (ca, ea) = bgp(&a);
+    let (cb, eb) = bgp(&hb);
+    let (ca, cb) = (std::sync::Arc::new(ca), std::sync::Arc::new(cb));
+    let ((la, seen_a), (lb, _seen_b)) = (channel(), channel());
+    relay(ea, cb.clone(), "10.0.0.1", la);
+    relay(eb, ca.clone(), "10.0.0.2", lb);
+    for c in [&ca, &cb] {
+        c.subscribe(Subscription { evpn: true, ..Default::default() }).unwrap();
+    }
+    for (_, n) in nets {
+        event(&seen_a, "VNI", |e| matches!(e, RibEvent::Vni(v) if v.up && v.vni == n && v.local_vtep == Some("10.0.0.1".parse().unwrap())));
+    }
+    for n in [1u16, 2] {
+        let tx = h1.run(move || udp(&format!("10.10.{n}.11:0"), None));
+        let rx = h2.run(move || udp(&format!("10.10.{n}.12:5000"), None));
+        rx.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        eventually("frame through the tunnel", || {
+            tx.send_to(b"hello", format!("10.10.{n}.12:5000")).unwrap();
+            rx.recv_from(&mut [0; 16]).is_ok()
+        });
+    }
+    let fdb = || String::from_utf8(Command::new("bridge").args(["fdb", "show", "dev", "vx0"]).output().unwrap().stdout).unwrap();
+    for (vlan, vni) in &nets[..2] {
+        eventually("in the device", || fdb().contains(&format!("02:00:00:00:00:22 dst 10.0.0.2 src_vni {vni} self extern_learn")));
+        eventually("in the bridge", || fdb().contains(&format!("02:00:00:00:00:22 vlan {vlan} extern_learn master br0")));
+        assert!(fdb().contains(&format!("00:00:00:00:00:00 dst 10.0.0.2 src_vni {vni} self permanent")), "{}", fdb());
+    }
+    // One of them goes away.
+    h2.run(|| ip("link del eth2"));
+    eventually("gone in one network", || !fdb().contains("22 dst 10.0.0.2 src_vni 1021") && !fdb().contains("22 vlan 20"));
+    assert!(fdb().contains("22 dst 10.0.0.2 src_vni 1010") && fdb().contains("22 vlan 10"));
+    // Deleted by other hands.
+    Command::new("bridge").args(["fdb", "del", "02:00:00:00:00:22", "dev", "vx0", "src_vni", "1010", "self"]).status().unwrap();
+    eventually("entry back", || fdb().contains("22 dst 10.0.0.2 src_vni 1010"));
+    // A network is taken off the device.
+    Command::new("bridge").args(["vlan", "del", "dev", "vx0", "vid", "21", "tunnel_info", "id", "1022"]).status().unwrap();
+    event(&seen_a, "VNI gone", |e| matches!(e, RibEvent::VniGone { vni: 1022 }));
+    drop(za);
+    assert!(!fdb().contains("dst 10.0.0.2"), "{}", fdb());
+}
+
+/// Each VTEP uses a VNI of its own for the same VRF.
+#[test]
+fn evpn_downstream_vni() {
+    if !isolate() || !have_vrf() || !have_vxlan() || !have("VLANs", ip_ok("link add probe type bridge vlan_filtering 1") && ip_ok("link add link probe probe9 type vlan id 9") && ip_ok("link del probe")) {
+        return;
+    }
+    let b = Ns::new();
+    b.cable("u0", "u0");
+    let l3 = |vtep: &str, vni: u32| {
+        shared_tunnel(vtep, &[(50, vni)]);
+        assert!(Command::new("bridge").args("vlan add dev br0 vid 50 self".split(' ')).status().unwrap().success());
+        ip("link add link br0 name svi type vlan id 50");
+    };
+    l3("10.0.0.1", 500);
+    b.run(move || l3("10.0.0.2", 600));
+    let (_za, a) = start();
+    conf(&a, "ip forwarding\nvrf RED\n table 10\n vni 500\ninterface u0\n ip address 10.0.0.1/24\ninterface svi\n master RED\n no shutdown\ninterface r0\n type dummy\n ip address 192.168.1.1/24\n master RED");
+    let (_zb, hb) = run_there(&b, "ip forwarding\nvrf RED\n table 10\n vni 600\ninterface u0\n ip address 10.0.0.2/24\ninterface svi\n master RED\n no shutdown\n\
+        interface r0\n type dummy\n ip address 192.168.2.1/24\n ipv6 address 2001:db8:2::1/64\n master RED");
+    let (ca, ea) = bgp(&a);
+    let (cb, eb) = bgp(&hb);
+    let up = |c: &dyn RibClient, ev: &Receiver<RibEvent>| {
+        c.subscribe(Subscription { evpn: true, ..Default::default() }).unwrap();
+        match event(ev, "L3 VNI", |e| matches!(e, RibEvent::Vni(v) if v.up && v.l3 && v.vrf.0 != 0)) {
+            RibEvent::Vni(v) => v,
+            _ => unreachable!(),
+        }
+    };
+    let (va, vb) = (up(&*ca, &ea), up(&*cb, &eb));
+    let route = |c: &dyn RibClient, vrf, vtep: &str, to: &VniInfo, prefixes: &[&str]| {
+        let mut b = RouteBatch::new(vrf);
+        let n = NextHop::gateway(vtep.parse().unwrap()).with_encap(Encap::Vxlan { vni: to.vni, router_mac: to.router_mac.unwrap() });
+        let a = b.attrs(RouteAttrs::new(NextHopGroup::new(vec![n], true), 20));
+        prefixes.iter().for_each(|x| b.add(p(x), a));
+        c.submit(b).unwrap();
+    };
+    route(&*ca, va.vrf, "10.0.0.2", &vb, &["192.168.2.0/24", "2001:db8:2::/64"]);
+    route(&*cb, vb.vrf, "10.0.0.1", &va, &["192.168.1.0/24"]);
+    eventually("route", || ip("route show vrf RED").contains("encap ip id 600"));
+    reaches(Some("RED"), "192.168.1.1:0", &b, Some("RED"), "192.168.2.1:5000");
+    eventually("IPv6 route", || ip("-6 route show vrf RED").contains("encap ip id 600"));
+    ca.flush(None).unwrap();
+    eventually("router MAC removed", || !ip("neigh show dev vx0").contains("10.0.0.2"));
+}
+
 /// A bond shared with other routers.
 #[test]
 fn evpn_multihoming() {

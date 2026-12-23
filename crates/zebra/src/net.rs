@@ -32,6 +32,7 @@ const IFLA_VXLAN_LEARNING: u16 = 7;
 const IFLA_VXLAN_GROUP: u16 = 2;
 const IFLA_VXLAN_GROUP6: u16 = 16;
 const IFLA_VXLAN_LOCAL: u16 = 4;
+const IFLA_VXLAN_COLLECT_METADATA: u16 = 25;
 const IFLA_VXLAN_PORT: u16 = 15;
 const IFLA_VXLAN_LOCAL6: u16 = 17;
 const IFA_F_DADFAILED: u32 = 0x08;
@@ -147,6 +148,8 @@ pub struct Vxlan {
     /// Where broadcasts go: a multicast group, or the only other endpoint.
     pub remote: Option<IpAddr>,
     pub learning: bool,
+    /// Serves many networks (`external`).
+    pub shared: bool,
 }
 
 impl Link {
@@ -244,6 +247,7 @@ pub fn parse_link(b: &[u8]) -> Option<Link> {
                             local: value(IFLA_VXLAN_LOCAL).or(value(IFLA_VXLAN_LOCAL6)).and_then(nl::get_ip).filter(|a| !a.is_unspecified()),
                             remote: value(IFLA_VXLAN_GROUP).or(value(IFLA_VXLAN_GROUP6)).and_then(nl::get_ip),
                             learning: value(IFLA_VXLAN_LEARNING).is_some_and(|a| a.first() == Some(&1)),
+                            shared: value(IFLA_VXLAN_COLLECT_METADATA).is_some_and(|a| a.first() == Some(&1)),
                         })
                     }
                     _ => {}
@@ -359,6 +363,8 @@ pub struct KNeigh {
     /// The bridge, for entries of the bridge itself rather than of the port.
     pub master: u32,
     pub vlan: u16,
+    /// For entries of a tunnel device that serves many networks; otherwise 0.
+    pub vni: u32,
     /// The kernel reports activity: an entry that we have set up.
     pub notify: bool,
     /// There has been none.
@@ -374,13 +380,14 @@ pub fn parse_neigh(b: &[u8]) -> Option<KNeigh> {
     if !bridge && !matches!(b[0] as i32, libc::AF_INET | libc::AF_INET6) {
         return None;
     }
-    let mut n = KNeigh { ifindex: nl::rd32(b, 4), state: nl::rd16(b, 8), flags: b[10], mac: None, ip: None, bridge, master: 0, vlan: 0, notify: false, inactive: false };
+    let mut n = KNeigh { ifindex: nl::rd32(b, 4), state: nl::rd16(b, 8), flags: b[10], mac: None, ip: None, bridge, master: 0, vlan: 0, vni: 0, notify: false, inactive: false };
     for (t, d) in Attrs::after(b, 12) {
         match t {
             libc::NDA_LLADDR => n.mac = d.try_into().ok(),
             libc::NDA_DST if !bridge => n.ip = nl::get_ip(d),
             libc::NDA_MASTER => n.master = nl::rd32(d, 0),
             libc::NDA_VLAN => n.vlan = nl::rd16(d, 0),
+            nl::NDA_SRC_VNI => n.vni = nl::rd32(d, 0),
             nl::NDA_FDB_EXT_ATTRS => {
                 let f = Attrs::new(d).find(|a| a.0 == nl::NFEA_ACTIVITY_NOTIFY).map_or(0, |a| a.1.first().copied().unwrap_or(0));
                 (n.notify, n.inactive) = (f & 1 != 0, f & 2 != 0);
@@ -399,9 +406,17 @@ pub fn dump_neighbors(s: &mut NlSock, bridge: bool, mut each: impl FnMut(KNeigh)
     Ok(())
 }
 
-/// The VLANs of all bridge ports, with a mark for the one of untagged frames.
-pub fn dump_port_vlans(s: &mut NlSock) -> std::io::Result<BTreeMap<u32, Vec<(u16, bool)>>> {
-    let mut v: BTreeMap<u32, Vec<(u16, bool)>> = BTreeMap::new();
+#[derive(Default)]
+pub struct PortVlans {
+    /// With a mark for the one of untagged frames.
+    pub vlans: Vec<(u16, bool)>,
+    /// VLAN and the VNI that its frames get in a tunnel device that serves many networks.
+    pub tunnels: Vec<(u16, u32)>,
+}
+
+/// The VLANs of all bridge ports.
+pub fn dump_port_vlans(s: &mut NlSock) -> std::io::Result<BTreeMap<u32, PortVlans>> {
+    let mut v: BTreeMap<u32, PortVlans> = BTreeMap::new();
     let mut b = nl::ifinfomsg(0, 0, 0);
     b[0] = libc::AF_BRIDGE as u8;
     s.dump(libc::RTM_GETLINK, &b, |m| m.u32(IFLA_EXT_MASK, 2), |m| {
@@ -409,15 +424,31 @@ pub fn dump_port_vlans(s: &mut NlSock) -> std::io::Result<BTreeMap<u32, Vec<(u16
             return;
         }
         let e = v.entry(nl::rd32(m.body, 4)).or_default();
-        let mut from = 0;
-        for (_, d) in Attrs::after(m.body, 16).filter(|a| a.0 == IFLA_AF_SPEC).flat_map(|a| Attrs::new(a.1)).filter(|a| a.0 == 2) {
+        let (mut from, mut tunnel) = (0, (0, 0));
+        for (t, d) in Attrs::after(m.body, 16).filter(|a| a.0 == IFLA_AF_SPEC).flat_map(|a| Attrs::new(a.1)) {
+            if t == 3 {
+                // IFLA_BRIDGE_VLAN_TUNNEL_INFO: id, VLAN and flags as below
+                let get = |t: u16| Attrs::new(d).find(|a| a.0 == t).map(|a| a.1);
+                let (Some(id), Some(vid)) = (get(1).map(|a| nl::rd32(a, 0)), get(2).map(|a| nl::rd16(a, 0))) else { continue };
+                let flags = get(3).map_or(0, |a| nl::rd16(a, 0));
+                if flags & 8 != 0 {
+                    tunnel = (vid, id);
+                    continue;
+                }
+                let (v0, id0) = if flags & 16 != 0 { tunnel } else { (vid, id) };
+                e.tunnels.extend((v0..=vid).map(|i| (i, id0 + (i - v0) as u32)));
+                continue;
+            }
+            if t != 2 {
+                continue;
+            }
             // struct bridge_vlan_info { u16 flags; u16 vid }
             let (flags, vid) = (nl::rd16(d, 0), nl::rd16(d, 2));
             if flags & 8 != 0 {
                 from = vid;
                 continue;
             }
-            e.extend((if flags & 16 != 0 { from } else { vid }..=vid).map(|i| (i, flags & 2 != 0)));
+            e.vlans.extend((if flags & 16 != 0 { from } else { vid }..=vid).map(|i| (i, flags & 2 != 0)));
         }
     })?;
     Ok(v)
