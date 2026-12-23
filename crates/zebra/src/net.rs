@@ -2,7 +2,7 @@
 //! that change them.
 
 use crate::nl::{self, Attrs, MsgBuf, NlError, NlSock};
-use rib_api::{NextHop, Prefix};
+use rib_api::{Mac, NextHop, Prefix};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
@@ -19,6 +19,15 @@ const IFLA_PROTO_DOWN: u16 = 39;
 const IFLA_PROTO_DOWN_REASON: u16 = 55;
 const IFLA_INFO_KIND: u16 = 1;
 const IFLA_INFO_DATA: u16 = 2;
+const IFLA_INFO_SLAVE_KIND: u16 = 4;
+const IFLA_INFO_SLAVE_DATA: u16 = 5;
+const IFLA_PROTINFO: u16 = 12;
+const IFLA_AF_SPEC: u16 = 26;
+const IFLA_EXT_MASK: u16 = 29;
+const IFLA_BR_VLAN_FILTERING: u16 = 7;
+const IFLA_BRPORT_LEARNING: u16 = 8;
+const IFLA_BRPORT_NEIGH_SUPPRESS: u16 = 32;
+const IFLA_VXLAN_LEARNING: u16 = 7;
 const IFLA_VXLAN_LOCAL: u16 = 4;
 const IFLA_VXLAN_PORT: u16 = 15;
 const IFLA_VXLAN_LOCAL6: u16 = 17;
@@ -116,6 +125,23 @@ pub struct Link {
     pub table: u32,
     pub alias: String,
     pub parent: u32,
+    pub vxlan: Option<Vxlan>,
+    /// Kind "vlan" only.
+    pub vlan: u16,
+    /// Bridge that treats VLANs separately.
+    pub vlan_filtering: bool,
+    /// For a bridge port: addresses are learned from its traffic; ARP and
+    /// neighbor discovery are answered on behalf of hosts behind it.
+    pub learning: bool,
+    pub suppress: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Vxlan {
+    /// 0 for a device that serves many networks.
+    pub vni: u32,
+    pub local: Option<IpAddr>,
+    pub learning: bool,
 }
 
 impl Link {
@@ -199,10 +225,27 @@ pub fn parse_link(b: &[u8]) -> Option<Link> {
             IFLA_MASTER => l.master = nl::rd32(d, 0),
             IFLA_IFALIAS => l.alias = nl::get_str(d),
             IFLA_LINKINFO => {
-                l.kind = Attrs::new(d).find(|a| a.0 == IFLA_INFO_KIND).map_or(String::new(), |a| nl::get_str(a.1));
-                if l.kind == "vrf" {
-                    let data = Attrs::new(d).find(|a| a.0 == IFLA_INFO_DATA).map_or(&[][..], |a| a.1);
-                    l.table = Attrs::new(data).find(|a| a.0 == 1).map_or(0, |a| nl::rd32(a.1, 0));
+                let get = |t: u16| Attrs::new(d).find(|a| a.0 == t).map(|a| a.1);
+                l.kind = get(IFLA_INFO_KIND).map_or(String::new(), nl::get_str);
+                let data = get(IFLA_INFO_DATA).unwrap_or(&[]);
+                let value = |t: u16| Attrs::new(data).find(|a| a.0 == t).map(|a| a.1);
+                match l.kind.as_str() {
+                    "vrf" => l.table = value(1).map_or(0, |a| nl::rd32(a, 0)),
+                    "vlan" => l.vlan = value(1).map_or(0, |a| nl::rd16(a, 0)),
+                    "bridge" => l.vlan_filtering = value(IFLA_BR_VLAN_FILTERING).is_some_and(|a| a.first() == Some(&1)),
+                    "vxlan" => {
+                        l.vxlan = Some(Vxlan {
+                            vni: value(1).map_or(0, |a| nl::rd32(a, 0)),
+                            local: value(IFLA_VXLAN_LOCAL).or(value(IFLA_VXLAN_LOCAL6)).and_then(nl::get_ip).filter(|a| !a.is_unspecified()),
+                            learning: value(IFLA_VXLAN_LEARNING).is_some_and(|a| a.first() == Some(&1)),
+                        })
+                    }
+                    _ => {}
+                }
+                if get(IFLA_INFO_SLAVE_KIND).map(nl::get_str).as_deref() == Some("bridge") {
+                    let port = get(IFLA_INFO_SLAVE_DATA).unwrap_or(&[]);
+                    let on = |t: u16| Attrs::new(port).any(|a| a.0 == t && a.1.first() == Some(&1));
+                    (l.learning, l.suppress) = (on(IFLA_BRPORT_LEARNING), on(IFLA_BRPORT_NEIGH_SUPPRESS));
                 }
             }
             _ => {}
@@ -297,6 +340,103 @@ pub fn parse_route(b: &[u8]) -> Option<KRoute> {
     Some(r)
 }
 
+/// A MAC address of a bridge port, or an IP neighbor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KNeigh {
+    pub ifindex: u32,
+    pub state: u16,
+    pub flags: u8,
+    pub mac: Option<Mac>,
+    /// `None` for bridge entries.
+    pub ip: Option<IpAddr>,
+    pub bridge: bool,
+    /// The bridge, for entries of the bridge itself rather than of the port.
+    pub master: u32,
+    pub vlan: u16,
+    /// The kernel reports activity: an entry that we have set up.
+    pub notify: bool,
+    /// There has been none.
+    pub inactive: bool,
+}
+
+/// RTM_NEWNEIGH, RTM_DELNEIGH
+pub fn parse_neigh(b: &[u8]) -> Option<KNeigh> {
+    if b.len() < 12 {
+        return None;
+    }
+    let bridge = b[0] == libc::AF_BRIDGE as u8;
+    if !bridge && !matches!(b[0] as i32, libc::AF_INET | libc::AF_INET6) {
+        return None;
+    }
+    let mut n = KNeigh { ifindex: nl::rd32(b, 4), state: nl::rd16(b, 8), flags: b[10], mac: None, ip: None, bridge, master: 0, vlan: 0, notify: false, inactive: false };
+    for (t, d) in Attrs::after(b, 12) {
+        match t {
+            libc::NDA_LLADDR => n.mac = d.try_into().ok(),
+            libc::NDA_DST if !bridge => n.ip = nl::get_ip(d),
+            libc::NDA_MASTER => n.master = nl::rd32(d, 0),
+            libc::NDA_VLAN => n.vlan = nl::rd16(d, 0),
+            nl::NDA_FDB_EXT_ATTRS => {
+                let f = Attrs::new(d).find(|a| a.0 == nl::NFEA_ACTIVITY_NOTIFY).map_or(0, |a| a.1.first().copied().unwrap_or(0));
+                (n.notify, n.inactive) = (f & 1 != 0, f & 2 != 0);
+            }
+            _ => {}
+        }
+    }
+    Some(n)
+}
+
+pub fn dump_neighbors(s: &mut NlSock, bridge: bool, mut each: impl FnMut(KNeigh)) -> std::io::Result<()> {
+    let families: &[i32] = if bridge { &[libc::AF_BRIDGE] } else { &[libc::AF_INET, libc::AF_INET6] };
+    for f in families {
+        s.dump(libc::RTM_GETNEIGH, &nl::ndmsg(*f as u8, 0, 0, 0), |_| {}, |m| parse_neigh(m.body).into_iter().for_each(&mut each))?;
+    }
+    Ok(())
+}
+
+/// The VLANs of all bridge ports, with a mark for the one of untagged frames.
+pub fn dump_port_vlans(s: &mut NlSock) -> std::io::Result<BTreeMap<u32, Vec<(u16, bool)>>> {
+    let mut v: BTreeMap<u32, Vec<(u16, bool)>> = BTreeMap::new();
+    let mut b = nl::ifinfomsg(0, 0, 0);
+    b[0] = libc::AF_BRIDGE as u8;
+    s.dump(libc::RTM_GETLINK, &b, |m| m.u32(IFLA_EXT_MASK, 2), |m| {
+        if m.body.len() < 16 {
+            return;
+        }
+        let e = v.entry(nl::rd32(m.body, 4)).or_default();
+        let mut from = 0;
+        for (_, d) in Attrs::after(m.body, 16).filter(|a| a.0 == IFLA_AF_SPEC).flat_map(|a| Attrs::new(a.1)).filter(|a| a.0 == 2) {
+            // struct bridge_vlan_info { u16 flags; u16 vid }
+            let (flags, vid) = (nl::rd16(d, 0), nl::rd16(d, 2));
+            if flags & 8 != 0 {
+                from = vid;
+                continue;
+            }
+            e.extend((if flags & 16 != 0 { from } else { vid }..=vid).map(|i| (i, flags & 2 != 0)));
+        }
+    })?;
+    Ok(v)
+}
+
+/// Leave a VXLAN device to the control plane: no learning from traffic.
+pub fn set_vxlan_learning(s: &mut NlSock, index: u32, on: bool) -> R {
+    set(s, index, |m| {
+        m.nest(IFLA_LINKINFO, |m| {
+            m.str(IFLA_INFO_KIND, "vxlan");
+            m.nest(IFLA_INFO_DATA, |m| m.attr(IFLA_VXLAN_LEARNING, &[on as u8]));
+        })
+    })
+}
+pub fn set_port_learning(s: &mut NlSock, index: u32, learning: bool, suppress: bool) -> R {
+    let mut b = nl::ifinfomsg(index, 0, 0);
+    b[0] = libc::AF_BRIDGE as u8;
+    s.request(libc::RTM_SETLINK, 0, &b, |m| {
+        m.nest(IFLA_PROTINFO | nl::NLA_F_NESTED, |m| {
+            m.attr(IFLA_BRPORT_LEARNING, &[learning as u8]);
+            m.attr(IFLA_BRPORT_NEIGH_SUPPRESS, &[suppress as u8]);
+        })
+    })
+}
+
 /// Label and protocol of an MPLS route.
 pub fn parse_label_route(b: &[u8]) -> Option<(u32, u8)> {
     if b.len() < 12 || b[0] != nl::AF_MPLS {
@@ -386,7 +526,11 @@ pub fn create_link(s: &mut NlSock, name: &str, k: &Kind, parent: u32) -> R {
     match k {
         Kind::Dummy => create(s, name, 0, "dummy", |_| {}),
         Kind::Bridge => create(s, name, 0, "bridge", |_| {}),
-        Kind::Bond { mode } => create(s, name, 0, "bond", |m| m.attr(1, &[*mode])),
+        Kind::Bond { mode } => create(s, name, 0, "bond", |m| {
+            m.attr(1, &[*mode]);
+            // Without this a bond does not notice that a member has lost its link.
+            m.u32(3, 100); // IFLA_BOND_MIIMON
+        }),
         Kind::Vlan { id, .. } => create(s, name, parent, "vlan", |m| m.attr(1, &id.to_ne_bytes())),
         Kind::Macvlan { .. } => create(s, name, parent, "macvlan", |m| m.u32(1, 4)), // bridge mode
         Kind::Vxlan { vni, local, port } => create(s, name, 0, "vxlan", |m| {

@@ -63,7 +63,7 @@ impl Listener {
             // An IPv4 key does not fit the IPv6 socket and the other way round.
             if fd.local_addr().is_ok_and(|a| a.is_ipv4() == addr.is_ipv4()) {
                 if let (Err(e), true) = (set_md5(&**fd, addr, key), key.is_some()) {
-                    eprintln!("bgp: {addr}: TCP MD5: {e}");
+                    module_api::error!("{addr}: TCP MD5: {e}");
                 }
             }
         }
@@ -126,7 +126,7 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                                 }
                                 listeners.insert(vrf, l);
                             }
-                            Err(e) => eprintln!("bgp: cannot listen on port {}: {e}", opt.port),
+                            Err(e) => module_api::error!("cannot listen on port {}: {e}", opt.port),
                         }
                     }
                 }
@@ -491,7 +491,7 @@ impl Task {
 
     fn note_received(&self, m: &[u8]) {
         let n = Notification { code: m[19], sub: m[20], data: m[21..].to_vec() };
-        eprintln!("bgp: {}: received NOTIFICATION: {n}", self.conf.addr);
+        module_api::info!("{}: received NOTIFICATION: {n}", self.conf.addr);
     }
 
     fn tune(&self, s: &Socket) -> io::Result<()> {
@@ -576,7 +576,7 @@ impl Task {
         match checked {
             Ok(neg) => Ok(Half { s, neg, outgoing }),
             Err(n) => {
-                eprintln!("bgp: {}: OPEN rejected: {n}", self.conf.addr);
+                module_api::info!("{}: OPEN rejected: {n}", self.conf.addr);
                 let t = n.to_string();
                 close(s, n).await;
                 Err(t)
@@ -623,7 +623,7 @@ impl Task {
         let neg = h.neg;
         let restartable = neg.gr.is_some();
         self.state(5);
-        eprintln!("bgp: {}: established", self.conf.addr);
+        module_api::info!("{}: established", self.conf.addr);
         let ctx = ParseCtx {
             as4: neg.as4,
             ebgp: self.sess.ebgp,
@@ -712,7 +712,7 @@ impl Task {
             let _ = tokio::time::timeout(Duration::from_secs(2), &mut wr).await;
         }
         wr.abort();
-        eprintln!("bgp: {}: down: {why:?}", self.conf.addr);
+        module_api::info!("{}: down: {why:?}", self.conf.addr);
         let _ = self.engine.send(Event::Down { peer: self.peer, epoch, why });
         end
     }

@@ -3,10 +3,12 @@
 //! See `README.md` in this crate for the architecture.
 
 pub mod blob;
+mod commands;
 pub mod config;
 pub mod daemon;
 pub mod decision;
 pub mod engine;
+pub mod module;
 pub mod policy;
 pub mod rpki;
 pub mod session;

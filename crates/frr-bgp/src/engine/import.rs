@@ -21,7 +21,7 @@ impl Engine {
         let p = self.peer_mut(id);
         p.errors += b.errors as u64;
         if let Some(e) = b.last_error {
-            eprintln!("bgp: {}: malformed UPDATE treated as withdraw: {e}", p.conf.addr);
+            module_api::info!("{}: malformed UPDATE treated as withdraw: {e}", p.conf.addr);
         }
         for r in b.runs {
             match r {
@@ -381,7 +381,7 @@ impl Engine {
         if n > m.max {
             if m.warning_only {
                 if !p.warned {
-                    eprintln!("bgp: {}: {} prefixes exceed the limit of {}", p.conf.addr, n, m.max);
+                    module_api::info!("{}: {} prefixes exceed the limit of {}", p.conf.addr, n, m.max);
                     self.peer_mut(id).warned = true;
                 }
                 return;
@@ -401,7 +401,7 @@ impl Engine {
                 let _ = self.ctl.send(Ctl::Stop { peer: id, why, remove: false });
             }
         } else if n as u64 * 100 > m.max as u64 * m.threshold as u64 && !p.warned {
-            eprintln!("bgp: {}: {} prefixes, limit is {}", p.conf.addr, n, m.max);
+            module_api::info!("{}: {} prefixes, limit is {}", p.conf.addr, n, m.max);
             self.peer_mut(id).warned = true;
         }
     }

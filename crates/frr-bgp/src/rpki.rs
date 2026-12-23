@@ -85,7 +85,7 @@ pub async fn client(server: usize, host: String, port: u16, mut emit: impl FnMut
         match session(server, &host, port, &mut version, &mut emit).await {
             Ok(false) => return,
             Ok(true) => {}
-            Err(e) => eprintln!("rpki: {host}:{port}: {e}"),
+            Err(e) => module_api::warn!("rpki: {host}:{port}: {e}"),
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
     }

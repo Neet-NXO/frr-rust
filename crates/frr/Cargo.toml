@@ -7,7 +7,9 @@ license.workspace = true
 
 [dependencies]
 module-api = { path = "../module-api" }
+filter = { path = "../filter" }
 zebra = { path = "../zebra" }
+frr-bgp = { path = "../frr-bgp" }
 libc = "0.2"
 regex = "1"
 mimalloc = { version = "0.1", default-features = false }

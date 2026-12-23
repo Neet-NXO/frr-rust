@@ -419,6 +419,11 @@ fn key_len(t: &[&str]) -> usize {
     }
 }
 
+/// Error of a route-map clause that BGP does not have. Others may.
+pub const UNKNOWN_CLAUSE: &str = "unknown route-map statement";
+/// Error of a `no` statement that matches nothing.
+pub const NOTHING: &str = "nothing to remove";
+
 impl Tree {
     pub fn parse(text: &str) -> Result<Tree, String> {
         let mut t = Tree::default();
@@ -449,17 +454,47 @@ impl Tree {
                 }
                 _ => {}
             }
-            let (neg, body) = match l.strip_prefix("no ") {
-                Some(b) => (true, b.trim()),
-                None => (false, l),
-            };
             // Leave sub-contexts that cannot contain this statement.
-            let t = toks(body);
+            let t = toks(l.strip_prefix("no ").unwrap_or(l));
             while !path.is_empty() && !self.fits(&path, &t) {
                 path.pop();
             }
-            let depth = path.len();
-            let list = self.at(&path);
+            self.statement(&mut path, l).map_err(|e| format!("line {}: {e} for '{l}'", n + 1))?;
+        }
+        Ok(())
+    }
+
+    /// Apply one statement inside the given sections. The sections are opened
+    /// if they do not exist yet.
+    pub fn set(&mut self, sections: &[&str], line: &str) -> Result<(), String> {
+        let mut path = vec![];
+        for s in sections {
+            self.statement(&mut path, s)?;
+        }
+        self.statement(&mut path, line)
+    }
+
+    /// `path` is the section to apply `l` in; an opened block is added to it.
+    fn statement(&mut self, path: &mut Vec<usize>, l: &str) -> Result<(), String> {
+        let (neg, body) = match l.strip_prefix("no ") {
+            Some(b) => (true, b.trim()),
+            None => (false, l),
+        };
+        let t = toks(body);
+        let depth = path.len();
+        if neg && depth == 0 && t.starts_with(&["router", "bgp"]) {
+            // Without a VRF only the default instance is meant.
+            let scope = |t: &[&str]| t.iter().position(|x| matches!(*x, "vrf" | "view")).map(|p| t[p + 1..].concat());
+            let asn = t.get(2).filter(|a| !matches!(**a, "vrf" | "view"));
+            let before = self.nodes.len();
+            self.nodes.retain(|n| {
+                let x = toks(&n.line);
+                !(x.starts_with(&["router", "bgp"]) && scope(&x) == scope(&t) && asn.is_none_or(|a| x.get(2) == Some(a)))
+            });
+            return if self.nodes.len() == before { Err(NOTHING.into()) } else { Ok(()) };
+        }
+        {
+            let list = self.at(path);
             let norm = t.join(" ");
             if neg {
                 if keeps_no(&t) {
@@ -468,11 +503,11 @@ impl Tree {
                 } else {
                     let hit = |x: &Node| x.line == norm || x.line.starts_with(&format!("{norm} "));
                     if !list.iter().any(hit) {
-                        return Err(format!("line {}: nothing to remove for '{l}'", n + 1));
+                        return Err(NOTHING.into());
                     }
                     list.retain(|x| !hit(x));
                 }
-                continue;
+                return Ok(());
             }
             if opens_block(&norm, depth) {
                 let i = match list.iter().position(|x| x.line == norm) {
@@ -483,7 +518,7 @@ impl Tree {
                     }
                 };
                 path.push(i);
-                continue;
+                return Ok(());
             }
             let k = key_len(&t);
             // Statements that name a direction last are keyed by it as well.
@@ -510,6 +545,11 @@ impl Tree {
             }
         }
         Ok(())
+    }
+
+    /// Is there any BGP instance?
+    pub fn active(&self) -> bool {
+        self.nodes.iter().any(|n| n.line.starts_with("router bgp"))
     }
 
     fn at(&mut self, path: &[usize]) -> &mut Vec<Node> {
@@ -861,7 +901,7 @@ fn compile_rm_line(t: &[&str], e: &mut RmEntry) -> Result<(), String> {
             _ => return Err("not an IPv4 address".into()),
         },
         ["set", "aigp-metric", v] => s.push(Set::Aigp(num(v)?)),
-        _ => return Err("unknown route-map statement".into()),
+        _ => return Err(UNKNOWN_CLAUSE.into()),
     }
     Ok(())
 }

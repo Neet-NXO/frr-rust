@@ -3,15 +3,16 @@
 //! [`Bgp::start`] runs BGP on threads of its own; everything stops when the
 //! handle is stopped or dropped. Several can run side by side.
 
-use crate::engine::{Engine, Event, Services};
+use crate::config::Config;
+use crate::engine::{spawner, Engine, Event, Services, Spawn};
 use crate::session;
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Receiver, Sender};
+use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-type RibConnect = Box<dyn FnOnce(rib_api::EventSink) -> Arc<dyn rib_api::RibClient> + Send>;
+type RibConnect = Box<dyn FnOnce(rib_api::EventSink) -> Result<Arc<dyn rib_api::RibClient>, rib_api::RibClosed> + Send>;
 
-#[derive(Default)]
 pub struct Options {
     /// Configuration in FRR syntax.
     pub config: String,
@@ -22,11 +23,37 @@ pub struct Options {
     pub sessions: session::Options,
     /// Threads for the sessions; 0 = one per CPU, at most 8.
     pub workers: usize,
+    /// How to start threads.
+    pub spawn: Spawn,
+    /// Called on each thread of the session runtime.
+    pub on_thread_start: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            config: String::new(),
+            rib: None,
+            bfd: None,
+            sessions: Default::default(),
+            workers: 0,
+            spawn: spawner(),
+            on_thread_start: Arc::new(|| {}),
+        }
+    }
+}
+
+fn connect_bfd(b: Arc<dyn bfd_api::Bfd>, tx: Sender<Event>) -> Option<Box<dyn bfd_api::BfdClient>> {
+    b.connect("bgp", Box::new(move |e| {
+        let _ = tx.send(Event::Bfd(e));
+    }))
+    .ok()
 }
 
 pub struct Bgp {
     tx: Sender<Event>,
-    engine: Option<std::thread::JoinHandle<()>>,
+    /// Gets a message when everything has ended; closed if BGP crashed.
+    done: Receiver<()>,
 }
 
 impl Bgp {
@@ -34,22 +61,21 @@ impl Bgp {
     /// because they are not supported.
     pub fn start(o: Options) -> Result<(Bgp, Vec<String>), String> {
         let (rib, bfd) = (o.rib, o.bfd);
+        let mut gone = None;
         let alone = rib.is_none();
-        let (mut engine, h) = Engine::with(|tx| -> Services {
-            let (a, b) = (tx.clone(), tx.clone());
+        let (mut engine, h) = Engine::with(&o.spawn, |tx| -> Services {
+            let a = tx.clone();
             let rib = rib.map(|f| {
                 f(Box::new(move |e| {
                     let _ = a.send(Event::Rib(e));
                 }))
             });
-            let bfd = bfd.and_then(|f| {
-                f.connect("bgp", Box::new(move |e| {
-                    let _ = b.send(Event::Bfd(e));
-                }))
-                .ok()
-            });
-            (rib, bfd)
+            let rib = rib.and_then(|r| r.map_err(|e| gone = Some(e)).ok());
+            (rib, bfd.and_then(|b| connect_bfd(b, tx.clone())))
         });
+        if let Some(e) = gone {
+            return Err(e.to_string());
+        }
         if alone {
             // Addresses decide about next hops on shared networks.
             for i in local_interfaces() {
@@ -58,37 +84,49 @@ impl Bgp {
         }
         let warn = engine.configure(&o.config)?;
         let n = if o.workers > 0 { o.workers } else { std::thread::available_parallelism().map_or(2, |n| n.get()).min(8) };
+        let enter = o.on_thread_start;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(n)
             .thread_name("bgp-io")
+            .on_thread_start(move || enter())
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
         let sessions = rt.spawn(session::supervise(h.ctl, h.tx.clone(), o.sessions));
         let tx = h.tx;
-        let engine = std::thread::Builder::new()
-            .name("bgp".into())
-            .spawn(move || {
-                engine.run();
-                let _ = rt.block_on(sessions);
-                rt.shutdown_timeout(Duration::from_millis(200));
-            })
-            .map_err(|e| e.to_string())?;
-        Ok((Bgp { tx, engine: Some(engine) }, warn))
+        let (end, done) = crossbeam_channel::bounded(1);
+        let run = move || {
+            engine.run();
+            let _ = rt.block_on(sessions);
+            rt.shutdown_timeout(Duration::from_millis(200));
+            let _ = end.send(());
+        };
+        (o.spawn)("bgp", Box::new(run)).map_err(|e| e.to_string())?;
+        Ok((Bgp { tx, done }, warn))
     }
 
     /// Execute an operational command, for example `show bgp summary json`.
     pub fn command(&self, line: &str) -> Result<String, String> {
-        self.commander()(line)
+        let mut o = vec![];
+        self.commander().run(line, &mut o)?;
+        Ok(String::from_utf8_lossy(&o).into_owned())
     }
 
-    /// Like [`Bgp::command`], but can be handed to other threads.
-    pub fn commander(&self) -> impl Fn(&str) -> Result<String, String> + Clone + Send + Sync + 'static {
+    /// Runs commands; can be handed to other threads.
+    pub fn commander(&self) -> Commander {
+        Commander(self.tx.clone())
+    }
+
+    /// Replace the whole configuration.
+    pub fn apply(&self, c: Config) -> Result<(), String> {
+        self.tx.send(Event::Apply(Box::new(c))).map_err(|_| GONE.into())
+    }
+
+    /// Use this BFD service from now on.
+    pub fn bfd_setter(&self) -> impl Fn(Option<Arc<dyn bfd_api::Bfd>>) + Send + Sync + 'static {
         let tx = self.tx.clone();
-        move |line| {
-            let (reply, rx) = crossbeam_channel::bounded(1);
-            tx.send(Event::Command { line: line.into(), reply }).map_err(|_| "BGP is not running")?;
-            rx.recv().map_err(|_| "BGP is not running".into())
+        move |b| {
+            let _ = tx.send(Event::BfdService(b.and_then(|b| connect_bfd(b, tx.clone()))));
         }
     }
 
@@ -96,8 +134,8 @@ impl Bgp {
     /// changes. Returns the lines that are not supported.
     pub fn configure(&self, text: &str) -> Result<Vec<String>, String> {
         let (reply, rx) = crossbeam_channel::bounded(1);
-        self.tx.send(Event::Configure { text: text.into(), reply }).map_err(|_| "BGP is not running")?;
-        rx.recv().map_err(|_| "BGP is not running")?
+        self.tx.send(Event::Configure { text: text.into(), reply }).map_err(|_| GONE)?;
+        rx.recv().map_err(|_| GONE)?
     }
 
     /// Ask BGP to stop without waiting; safe to call from a signal handler thread.
@@ -110,14 +148,39 @@ impl Bgp {
 
     /// Wait until BGP has stopped by itself or through a [`Bgp::stopper`].
     /// An error means that it crashed.
-    pub fn wait(mut self) -> Result<(), String> {
-        self.engine.take().map_or(Ok(()), |t| t.join().map_err(|_| "BGP stopped unexpectedly".into()))
+    pub fn wait(self) -> Result<(), String> {
+        self.done.recv().map_err(|_| "BGP stopped unexpectedly".into())
     }
 
     /// Close all sessions and wait for the end.
     pub fn stop(self) -> Result<(), String> {
         self.stopper()();
         self.wait()
+    }
+}
+
+const GONE: &str = "BGP is not running";
+
+#[derive(Clone)]
+pub struct Commander(Sender<Event>);
+
+impl Commander {
+    /// Output is written in parts as it is produced.
+    pub fn run(&self, line: &str, out: &mut dyn Write) -> Result<(), String> {
+        let mut from = None;
+        loop {
+            let (reply, rx) = crossbeam_channel::bounded(1);
+            self.0.send(Event::Command { line: line.into(), from: from.take(), reply }).map_err(|_| GONE)?;
+            let p = rx.recv().map_err(|_| GONE)?;
+            if let Some(e) = p.text.strip_prefix("% ") {
+                return Err(e.trim_end().into());
+            }
+            out.write_all(p.text.as_bytes()).map_err(|e| e.to_string())?;
+            if p.more.is_none() {
+                return Ok(());
+            }
+            from = p.more;
+        }
     }
 }
 
@@ -152,9 +215,8 @@ fn local_interfaces() -> Vec<rib_api::InterfaceInfo> {
 
 impl Drop for Bgp {
     fn drop(&mut self) {
-        if let Some(t) = self.engine.take() {
-            let _ = self.tx.send(Event::Stop);
-            let _ = t.join();
-        }
+        let _ = self.tx.send(Event::Stop);
+        // Closed or already received: nothing to wait for.
+        let _ = self.done.recv();
     }
 }

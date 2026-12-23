@@ -15,7 +15,7 @@ impl Bed {
         let bfd = MockBfd::new();
         let events: Arc<Mutex<Vec<BfdEvent>>> = Default::default();
         let (client, sink) = (bfd.clone(), events.clone());
-        let (mut e, h) = Engine::with(move |_| (None, Some(client.connect("bgp", Box::new(move |ev| sink.lock().unwrap().push(ev))).unwrap())));
+        let (mut e, h) = Engine::with(&spawner(), move |_| (None, Some(client.connect("bgp", Box::new(move |ev| sink.lock().unwrap().push(ev))).unwrap())));
         std::mem::forget(h.tx);
         assert!(e.configure(&conf(&[11, 12], more)).unwrap().is_empty());
         let n = Net { e, ctl: h.ctl, sims: BTreeMap::new(), started: BTreeMap::new(), epoch: 0 };

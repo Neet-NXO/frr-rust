@@ -1216,7 +1216,7 @@ impl Engine {
             }
         }
         tab.groups.push(h);
-        eprintln!("bgp: {}: slow neighbour, moved to its own update group", self.peer(id).conf.addr);
+        module_api::info!("{}: slow neighbour, moved to its own update group", self.peer(id).conf.addr);
     }
 
     /// Interned attributes of the default route for `default-originate`.

@@ -67,6 +67,7 @@ fn modules(a: &Args) -> Vec<Box<dyn Module>> {
     vec![
         Box::new(core::Core),
         Box::new(zebra::module::ZebraModule { graceful: Duration::from_secs(a.graceful), retain: a.retain }),
+        Box::new(frr_bgp::module::BgpModule),
     ]
 }
 

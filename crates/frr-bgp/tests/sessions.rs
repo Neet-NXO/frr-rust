@@ -27,8 +27,8 @@ impl Daemon {
     }
     fn cmd(&self, c: &str) -> String {
         let (reply, rx) = crossbeam_channel::bounded(1);
-        self.tx.send(Event::Command { line: c.into(), reply }).unwrap();
-        rx.recv_timeout(Duration::from_secs(20)).unwrap()
+        self.tx.send(Event::Command { line: c.into(), from: None, reply }).unwrap();
+        rx.recv_timeout(Duration::from_secs(20)).unwrap().text
     }
     fn conf(&self, c: &str) {
         assert_eq!(self.cmd(&format!("configure\n{c}")), "");

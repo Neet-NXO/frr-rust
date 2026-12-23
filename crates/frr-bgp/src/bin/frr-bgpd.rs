@@ -72,8 +72,8 @@ fn run() -> Result<(), String> {
                 let mut s = s;
                 let mut line = String::new();
                 if s.read_to_string(&mut line).is_ok() {
-                    if let Ok(o) = send(&line) {
-                        let _ = s.write_all(o.as_bytes());
+                    if let Err(e) = send.run(&line, &mut s) {
+                        let _ = writeln!(s, "% {e}");
                     }
                 }
             });

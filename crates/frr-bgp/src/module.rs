@@ -1,0 +1,206 @@
+//! BGP as a module of the single `frr` process.
+
+use crate::config::{Tree, NOTHING, UNKNOWN_CLAUSE};
+use crate::daemon::{Bgp, Options};
+use crate::engine::Spawn;
+use module_api::*;
+use rib_api::Proto;
+use std::io::Write;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+pub struct BgpModule;
+
+struct Running {
+    ctx: Context,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    tree: Tree,
+    /// Runs while there is a `router bgp`.
+    bgp: Option<(Bgp, Subscription)>,
+    stopped: bool,
+}
+
+impl Module for BgpModule {
+    fn name(&self) -> &'static str {
+        "bgp"
+    }
+    fn commands(&self) -> &'static [Command] {
+        crate::commands::COMMANDS
+    }
+    fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
+        Ok(Arc::new(Running { ctx, state: Mutex::default() }))
+    }
+}
+
+/// Is this a statement for BGP, or one that BGP shares with others?
+fn ours(l: &ConfigLine) -> bool {
+    use Section::*;
+    match l.section() {
+        Top => matches!(
+            l.words().1[..],
+            ["router", "bgp", ..]
+                | ["rpki"]
+                | ["bgp", ..]
+                | ["route-map", ..]
+                | ["access-list", ..]
+                | ["ip" | "ipv6", "prefix-list" | "access-list", ..]
+        ),
+        RouteMap | Bgp | BgpAf | BgpVni | BgpSrv6 | Bmp | Rpki => true,
+        _ => false,
+    }
+}
+
+/// Statements that the host keeps itself.
+fn shared(line: &str) -> bool {
+    let l = line.strip_prefix("no ").unwrap_or(line);
+    ["ip prefix-list ", "ipv6 prefix-list ", "access-list ", "ip access-list ", "ipv6 access-list "].iter().any(|p| l.starts_with(p))
+}
+
+fn set(t: &mut Tree, l: &ConfigLine) -> Result<(), String> {
+    let path: Vec<&str> = l.path.iter().map(|p| &*p.1).collect();
+    t.set(&path, &l.line)
+}
+
+fn problem(e: String, l: &ConfigLine) -> CmdError {
+    if e.contains(UNKNOWN_CLAUSE) {
+        return CmdError::Unknown;
+    }
+    // The statement is known to whoever typed it.
+    CmdError::Failed(e.strip_prefix(&format!("'{}': ", l.line)).unwrap_or(&e).to_string())
+}
+
+/// Apply the statements that work, all at once if possible. Otherwise the ones
+/// that do not are found by halving.
+fn apply(t: &mut Tree, lines: &[(usize, &ConfigLine)], out: &mut [Result<(), CmdError>]) {
+    let mut new = t.clone();
+    let mut bad = None;
+    for (_, l) in lines {
+        if let Err(e) = set(&mut new, l) {
+            bad = Some(if e == NOTHING { nothing(t, l) } else { problem(e, l) });
+            break;
+        }
+    }
+    if bad.is_none() {
+        match new.compile() {
+            Ok((_, w)) if w.is_empty() => {
+                *t = new;
+                return;
+            }
+            Ok(_) => bad = Some(CmdError::Unknown),
+            Err(e) => bad = Some(problem(e, lines[0].1)),
+        }
+    }
+    if let [(i, _)] = lines {
+        out[*i] = Err(bad.expect("a problem"));
+        return;
+    }
+    let (a, b) = lines.split_at(lines.len() / 2);
+    apply(t, a, out);
+    apply(t, b, out);
+}
+
+/// Why does `no X` remove nothing: is X not set, or not a statement at all?
+fn nothing(t: &Tree, l: &ConfigLine) -> CmdError {
+    let mut new = t.clone();
+    let positive = ConfigLine { path: l.path.clone(), line: l.line.trim_start_matches("no ").into() };
+    match set(&mut new, &positive).map(|()| new.compile()) {
+        Ok(Ok((_, w))) if !w.is_empty() => CmdError::Unknown,
+        Ok(Err(e)) if e.contains(UNKNOWN_CLAUSE) => CmdError::Unknown,
+        _ => CmdError::Failed("there is no such configuration".into()),
+    }
+}
+
+impl Running {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn launch(&self) -> Result<(Bgp, Subscription), String> {
+        let (c, d, e) = (self.ctx.clone(), self.ctx.clone(), self.ctx.clone());
+        let spawn: Spawn = Arc::new(move |name, f| c.spawn(name, f));
+        if self.ctx.services().get::<dyn RibService>().is_none() {
+            return Err("the RIB is not running".into());
+        }
+        let (bgp, _) = Bgp::start(Options {
+            rib: Some(Box::new(move |sink| d.connect_rib(Proto::Bgp, sink))),
+            spawn,
+            on_thread_start: Arc::new(move || e.enter()),
+            ..Default::default()
+        })?;
+        let set = bgp.bfd_setter();
+        let watch = self.ctx.services().watch::<dyn bfd_api::Bfd>(set);
+        Ok((bgp, watch))
+    }
+
+    /// Bring the running BGP in line with the tree.
+    fn update(&self, st: &mut State) -> Result<(), String> {
+        if !st.tree.active() || st.stopped {
+            let old = st.bgp.take();
+            return old.map_or(Ok(()), |(b, w)| {
+                drop(w);
+                b.stop()
+            });
+        }
+        let (conf, _) = st.tree.compile()?;
+        if st.bgp.is_none() {
+            st.bgp = Some(self.launch()?);
+        }
+        st.bgp.as_ref().expect("running").0.apply(conf)
+    }
+}
+
+impl Instance for Running {
+    fn configure(&self, lines: &[ConfigLine]) -> Vec<Result<(), CmdError>> {
+        let mut out: Vec<_> = lines.iter().map(|_| Ok(())).collect();
+        let mut mine = vec![];
+        for (i, l) in lines.iter().enumerate() {
+            if ours(l) {
+                mine.push((i, l));
+            } else {
+                out[i] = Err(CmdError::Unknown);
+            }
+        }
+        if mine.is_empty() {
+            return out;
+        }
+        let mut st = self.lock();
+        apply(&mut st.tree, &mine, &mut out);
+        if let Err(e) = self.update(&mut st) {
+            error!("{e}");
+            for (i, _) in mine {
+                if out[i].is_ok() {
+                    out[i] = Err(CmdError::Failed(e.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    fn running_config(&self) -> String {
+        self.lock().tree.to_text().lines().filter(|l| !shared(l)).fold(String::new(), |o, l| o + l + "\n")
+    }
+
+    fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        if !matches!(w[..], ["show" | "clear", "bgp", ..] | ["show" | "clear", "ip", "bgp", ..] | ["show", "rpki", ..]) {
+            return Err(CmdError::Unknown);
+        }
+        // Not while the output is written.
+        let Some(c) = self.lock().bgp.as_ref().map(|b| b.0.commander()) else {
+            return Err("BGP is not configured".into());
+        };
+        c.run(line, out).map_err(|e| if e == "Unknown command" { CmdError::Unknown } else { CmdError::Failed(e) })
+    }
+
+    fn stop(&self, _why: Stop) {
+        let mut st = self.lock();
+        st.stopped = true;
+        if let Some((b, w)) = st.bgp.take() {
+            drop(w);
+            let _ = b.stop();
+        }
+    }
+}

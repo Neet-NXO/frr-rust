@@ -3,6 +3,7 @@
 use super::*;
 use crate::config::family;
 use crate::wire::aspath;
+use crate::wire::nlri::Key;
 use serde_json::json;
 use std::fmt::Write;
 
@@ -14,9 +15,53 @@ fn uptime(s: u64) -> String {
     }
 }
 
+/// Large tables are shown in parts, so that neither the engine is held up nor
+/// all of the text is in memory at once. Changes in between are visible.
+pub struct Cursor {
+    keys: Vec<Key>,
+    at: usize,
+    shown: usize,
+}
+
+pub struct Page {
+    pub text: String,
+    pub more: Option<Cursor>,
+}
+
+/// Destinations looked at per part.
+const PAGE: usize = 5000;
+
+impl Cursor {
+    fn new(t: &Table) -> Cursor {
+        Cursor { keys: t.sorted().into_iter().map(|d| t.key(d).to_key()).collect(), at: 0, shown: 0 }
+    }
+}
+
 impl Engine {
-    /// Execute one operational or configuration command.
+    /// Execute a command and return all of its output.
+    #[cfg(test)]
     pub(super) fn command(&mut self, line: &str) -> String {
+        let mut o = String::new();
+        let mut from = None;
+        loop {
+            let p = self.page(line, from);
+            o += &p.text;
+            if p.more.is_none() {
+                return o;
+            }
+            from = p.more;
+        }
+    }
+
+    /// Execute one operational or configuration command.
+    pub(super) fn page(&mut self, line: &str, from: Option<Cursor>) -> Page {
+        let mut cur = from;
+        let text = self.run_command(line, &mut cur);
+        Page { text, more: cur }
+    }
+
+    /// Commands that show a table advance `cur`, and set it to `None` at the end.
+    fn run_command(&mut self, line: &str, cur: &mut Option<Cursor>) -> String {
         if let Some(text) = line.strip_prefix("configure\n") {
             return match self.configure(text) {
                 Ok(w) => w.iter().map(|w| format!("% not supported, ignored: {w}\n")).collect(),
@@ -34,7 +79,7 @@ impl Engine {
             ["show", "rpki", "prefix-table"] => format!("{} VRPs\n", self.vrps.len()),
             ["show", "bgp" | "ip", ref r @ ..] => {
                 let r = if t[1] == "ip" { r.get(1..).unwrap_or(&[]) } else { r };
-                self.show_bgp(r, js)
+                self.show_bgp(r, js, cur)
             }
             ["clear", "bgp" | "ip", ref r @ ..] => {
                 let r = if t[1] == "ip" { r.get(1..).unwrap_or(&[]) } else { r };
@@ -44,7 +89,7 @@ impl Engine {
         }
     }
 
-    fn show_bgp(&self, mut r: &[&str], js: bool) -> String {
+    fn show_bgp(&self, mut r: &[&str], js: bool, cur: &mut Option<Cursor>) -> String {
         let mut inst = 0;
         if let ["vrf" | "view", v, rest @ ..] = r {
             let v = if *v == "default" { None } else { Some(v.to_string()) };
@@ -76,14 +121,14 @@ impl Engine {
                 };
                 match rest {
                     [] => self.show_neighbor(self.peer(*p)),
-                    ["advertised-routes"] => self.show_advertised(inst, f, *p),
+                    ["advertised-routes"] => self.show_advertised(inst, f, *p, cur),
                     ["routes"] | ["received-routes"] | ["filtered-routes"] => {
                         let want = |x: &Path| x.peer == *p && match rest[0] {
                             "routes" => x.flags & P_FILTERED == 0,
                             "filtered-routes" => x.flags & P_FILTERED != 0,
                             _ => true,
                         };
-                        self.show_table(inst, f, js, |_, x| want(x))
+                        self.show_table(inst, f, js, cur, |_, x| want(x))
                     }
                     _ => "% Unknown command\n".into(),
                 }
@@ -96,17 +141,17 @@ impl Engine {
                 }
                 o
             }
-            [] => self.show_table(inst, f, js, |_, _| true),
+            [] => self.show_table(inst, f, js, cur, |_, _| true),
             [p, "longer-prefixes"] => match p.parse::<Prefix>() {
-                Ok(q) => self.show_table(inst, f, js, |k, _| k.prefix(f).is_some_and(|x| q.contains(&x))),
+                Ok(q) => self.show_table(inst, f, js, cur, |k, _| k.prefix(f).is_some_and(|x| q.contains(&x))),
                 Err(e) => format!("% {e}\n"),
             },
             ["community", c] => match attr::parse_community(c) {
-                Some(c) => self.show_table(inst, f, js, |_, x| self.store.get(x.attr).attrs.has_community(c)),
+                Some(c) => self.show_table(inst, f, js, cur, |_, x| self.store.get(x.attr).attrs.has_community(c)),
                 None => "% Bad community\n".into(),
             },
             ["regexp", re @ ..] => match crate::policy::cisco_regex(&re.join(" ")) {
-                Ok(re) => self.show_table(inst, f, js, |_, x| re.is_match(&aspath::to_string(&self.store.get(x.attr).attrs.as_path))),
+                Ok(re) => self.show_table(inst, f, js, cur, |_, x| re.is_match(&aspath::to_string(&self.store.get(x.attr).attrs.as_path))),
                 Err(e) => format!("% {e}\n"),
             },
             [p] => self.show_route(inst, f, p, js),
@@ -219,34 +264,53 @@ impl Engine {
         m
     }
 
-    fn show_table(&self, inst: usize, f: Family, js: bool, want: impl Fn(KeyRef<'_>, &Path) -> bool) -> String {
-        let Some(tab) = self.insts[inst].tabs[f as usize].as_ref() else { return String::new() };
-        let mut o = if js { String::new() } else { Self::HEAD.to_string() };
-        let mut m = serde_json::Map::new();
-        let mut n = 0;
-        for d in tab.t.sorted() {
+    /// Call `f` for the destinations of the next part. Returns true at the end.
+    fn step(tab: &Tab, cur: &mut Option<Cursor>, mut f: impl FnMut(DestId) -> bool) -> (usize, bool) {
+        let c = cur.get_or_insert_with(|| Cursor::new(&tab.t));
+        let end = (c.at + PAGE).min(c.keys.len());
+        for k in &c.keys[c.at..end] {
+            if let Some(d) = tab.t.find(k.as_ref()) {
+                c.shown += f(d) as usize;
+            }
+        }
+        c.at = end;
+        let (shown, done) = (c.shown, end == c.keys.len());
+        if done {
+            *cur = None;
+        }
+        (shown, done)
+    }
+
+    fn show_table(&self, inst: usize, f: Family, js: bool, cur: &mut Option<Cursor>, want: impl Fn(KeyRef<'_>, &Path) -> bool) -> String {
+        let first = cur.is_none();
+        let mut any = cur.as_ref().is_some_and(|c| c.shown > 0);
+        let mut o = String::from(if !first { "" } else if js { "{" } else { Self::HEAD });
+        let Some(tab) = self.insts[inst].tabs[f as usize].as_ref() else {
+            *cur = None;
+            return if js { "{}\n".into() } else { String::new() };
+        };
+        let (n, done) = Self::step(tab, cur, |d| {
             let k = tab.t.key(d);
-            let mut first = true;
             let mut list = vec![];
+            let mut first = true;
             for (i, p) in tab.t.paths(d).iter().enumerate().filter(|(_, p)| want(k, p)) {
-                let a = &self.store.get(p.attr).attrs;
                 if js {
                     list.push(self.path_json(tab, d, i, p));
                 } else {
                     let name = if first { k.display(f) } else { String::new() };
-                    o += &self.line(&name, a, &self.mark_of(tab, d, i, p));
+                    o += &self.line(&name, &self.store.get(p.attr).attrs, &self.mark_of(tab, d, i, p));
                 }
                 first = false;
             }
-            n += !first as usize;
             if !list.is_empty() {
-                m.insert(k.display(f), list.into());
+                let _ = write!(o, "{}\n  {}: {}", if any { "," } else { "" }, json!(k.display(f)), serde_json::Value::from(list));
+                any = true;
             }
+            !first
+        });
+        if done {
+            let _ = if js { writeln!(o, "\n}}") } else { writeln!(o, "\nDisplayed {n} routes") };
         }
-        if js {
-            return serde_json::to_string_pretty(&m).unwrap() + "\n";
-        }
-        let _ = writeln!(o, "\nDisplayed {n} routes");
         o
     }
 
@@ -323,21 +387,28 @@ impl Engine {
         o
     }
 
-    fn show_advertised(&self, inst: usize, f: Family, id: PeerId) -> String {
-        let Some(tab) = self.insts[inst].tabs[f as usize].as_ref() else { return String::new() };
-        let Some(g) = tab.groups.iter().find(|g| g.members.iter().any(|m| m.id == id)) else { return String::new() };
+    fn show_advertised(&self, inst: usize, f: Family, id: PeerId, cur: &mut Option<Cursor>) -> String {
+        let tab = self.insts[inst].tabs[f as usize].as_ref();
+        let group = tab.and_then(|t| Some((t, t.groups.iter().find(|g| g.members.iter().any(|m| m.id == id))?)));
+        let mut o = String::from(if cur.is_none() { Self::HEAD } else { "" });
+        let Some((tab, g)) = group else {
+            *cur = None;
+            return String::new();
+        };
         let v = self.view(inst, f, tab);
-        let mut o = Self::HEAD.to_string();
-        let mut n = 0;
-        for d in tab.t.sorted() {
+        let (n, done) = Self::step(tab, cur, |d| {
+            let mut any = false;
             for (_, e) in g.entries(d).into_iter().filter(|x| x.1.src != id) {
                 if let Some(a) = v.export(g, &g.p, d, e) {
                     o += &self.line(&tab.t.key(d).display(f), &a, "*>");
-                    n += 1;
+                    any = true;
                 }
             }
+            any
+        });
+        if done {
+            let _ = writeln!(o, "\nTotal number of prefixes {n}");
         }
-        let _ = writeln!(o, "\nTotal number of prefixes {n}");
         o
     }
 

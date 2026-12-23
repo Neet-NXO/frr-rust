@@ -106,10 +106,14 @@ pub enum Event {
     Drained,
     /// Connection from an address inside a listen range.
     Dynamic { inst: Option<String>, addr: IpAddr, reply: tokio::sync::oneshot::Sender<bool> },
-    Command { line: String, reply: Sender<String> },
+    /// `from`: where the previous part of the output ended.
+    Command { line: String, from: Option<show::Cursor>, reply: Sender<show::Page> },
     Configure { text: String, reply: Sender<Result<Vec<String>, String>> },
     Rib(RibEvent),
     Bfd(bfd_api::BfdEvent),
+    BfdService(Option<Box<dyn bfd_api::BfdClient>>),
+    /// A complete new configuration.
+    Apply(Box<Config>),
     Rpki(crate::rpki::Update),
     Stop,
 }
@@ -333,28 +337,33 @@ pub struct Handle {
     pub ctl: tokio::sync::mpsc::UnboundedReceiver<Ctl>,
 }
 
+/// Starts a thread, given its name and what it runs.
+pub type Spawn = Arc<dyn Fn(&str, Box<dyn FnOnce() + Send>) -> std::io::Result<()> + Send + Sync>;
+
+/// Plain threads.
+pub fn spawner() -> Spawn {
+    Arc::new(|name, f| std::thread::Builder::new().name(name.into()).spawn(f).map(|_| ()))
+}
+
 pub type Services = (Option<Arc<dyn RibClient>>, Option<Box<dyn bfd_api::BfdClient>>);
 
 const LOOP_BATCH: usize = 256;
 
 impl Engine {
     pub fn new(rib: Option<Arc<dyn RibClient>>) -> (Engine, Handle) {
-        Engine::with(|_| (rib, None))
+        Engine::with(&spawner(), |_| (rib, None))
     }
 
     /// `connect` attaches the engine to the services it uses; their events go
     /// to the channel it is given.
-    pub fn with(connect: impl FnOnce(&Sender<Event>) -> Services) -> (Engine, Handle) {
+    pub fn with(spawn: &Spawn, connect: impl FnOnce(&Sender<Event>) -> Services) -> (Engine, Handle) {
         let (tx, rx) = crossbeam_channel::unbounded();
         let (rib, bfd) = connect(&tx);
         let (ctl, ctl_rx) = tokio::sync::mpsc::unbounded_channel();
         let fib_tx = rib.clone().map(|r| {
             // submit() may block on the RIB; never block route processing on it.
             let (tx, rx) = crossbeam_channel::unbounded::<RouteBatch>();
-            std::thread::Builder::new()
-                .name("bgp-fib".into())
-                .spawn(move || while rx.recv().is_ok_and(|b| r.submit(b).is_ok()) {})
-                .expect("spawn");
+            spawn("bgp-fib", Box::new(move || while rx.recv().is_ok_and(|b| r.submit(b).is_ok()) {})).expect("spawn");
             tx
         });
         let e = Engine {
@@ -454,12 +463,14 @@ impl Engine {
             Event::Dynamic { inst, addr, reply } => {
                 let _ = reply.send(self.dynamic(inst, addr));
             }
-            Event::Command { line, reply } => {
-                let _ = reply.send(self.command(&line));
+            Event::Command { line, from, reply } => {
+                let _ = reply.send(self.page(&line, from));
             }
             Event::Configure { text, reply } => {
                 let _ = reply.send(self.configure(&text));
             }
+            Event::Apply(c) => self.apply(*c),
+            Event::BfdService(b) => self.bfd_service(b),
             Event::Rib(ev) => self.rib_event(ev),
             Event::Bfd(ev) => self.bfd_event(ev),
             Event::Rpki(u) => self.rpki_update(u),
@@ -1264,6 +1275,21 @@ impl Engine {
         let _ = client.register(key, params);
         if let Some((old, _)) = self.peer_mut(id).bfd.replace((key, up)) {
             let _ = self.bfd.as_ref().unwrap().deregister(&old);
+        }
+    }
+
+    /// The BFD service came, went or was restarted.
+    fn bfd_service(&mut self, client: Option<Box<dyn bfd_api::BfdClient>>) {
+        self.bfd = client;
+        let ids: Vec<PeerId> = self.live_peers().map(|p| p.id).collect();
+        for id in ids {
+            self.peer_mut(id).bfd = None;
+            let p = self.peer(id);
+            let strict = p.conf.bfd.as_ref().is_some_and(|b| b.strict);
+            let local = p.sess.as_ref().map(|s| s.local.ip());
+            if local.is_some() || strict {
+                self.bfd_register(id, local.or_else(|| self.peer(id).conf.update_source.as_ref().and_then(|a| a.parse().ok())));
+            }
         }
     }
 
