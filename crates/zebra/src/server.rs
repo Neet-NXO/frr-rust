@@ -41,6 +41,22 @@ pub struct Options {
     pub graceful: Duration,
     /// Leave our routes in the kernel at exit.
     pub retain: bool,
+    /// Called first by every thread.
+    pub on_thread_start: ThreadStart,
+}
+
+#[derive(Clone)]
+pub struct ThreadStart(pub Arc<dyn Fn() + Send + Sync>);
+
+impl Default for ThreadStart {
+    fn default() -> ThreadStart {
+        ThreadStart(Arc::new(|| {}))
+    }
+}
+impl std::fmt::Debug for ThreadStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ThreadStart")
+    }
 }
 
 pub enum Reply {
@@ -176,7 +192,7 @@ impl Zebra {
         let handle = Handle { tx, waker: waker.clone(), next_client: Arc::new(AtomicU64::new(1)) };
         let (ready_tx, ready) = channel();
         let h = handle.clone();
-        let thread = std::thread::Builder::new().name("rib".into()).spawn(move || match Server::new(opt, h, rx, waker) {
+        let thread = std::thread::Builder::new().name("rib".into()).spawn(move || match { (opt.on_thread_start.0)(); Server::new(opt, h, rx, waker) } {
             Ok(mut s) => {
                 let _ = ready_tx.send(Ok(()));
                 s.run();
@@ -312,7 +328,9 @@ impl Server {
         let dp_pid = dp.pid;
         // Must not keep the queue alive, or a lost RIB would not be noticed.
         let h = handle;
+        let start = opt.on_thread_start.clone();
         let dp_thread = std::thread::Builder::new().name("dplane".into()).spawn(move || {
+            (start.0)();
             dplane::run(dp, dp_rx, |d| {
                 let _ = h.send(Cmd::Done(d));
             })
