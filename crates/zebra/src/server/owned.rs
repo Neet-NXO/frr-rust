@@ -44,6 +44,10 @@ impl<K: Ord + Clone, V: Clone + PartialEq> Owned<K, V> {
         });
         changed
     }
+    /// The object of these settings no longer exists.
+    pub fn forget(&mut self, k: &K) {
+        self.0.remove(k);
+    }
     pub fn get(&self, k: &K) -> Option<&V> {
         self.0.get(k)?.first().map(|o| &o.1)
     }

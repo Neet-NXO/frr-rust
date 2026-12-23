@@ -5,6 +5,8 @@ Before=network.target
 Wants=network.target
 
 [Service]
+# As the main process sets it for the others.
+Environment=MIMALLOC_PURGE_DELAY=0 MIMALLOC_ALLOW_THP=0
 Type=notify
 # The management process says when the configuration is loaded.
 NotifyAccess=all
