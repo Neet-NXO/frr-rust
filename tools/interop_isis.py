@@ -57,7 +57,7 @@ def confs():
         3: iface("eth0", "circuit-type level-2-only", pw) + iface("eth6", p2p, "metric 25") + iface("lo") + router(3, 1, "is-type level-2-only", "domain-password md5 dom authenticate snp validate"),
         4: iface("eth2", p2p, *not6) + iface("eth5", "circuit-type level-1") + iface("lo") + static(4, 0)
         + router(4, 2, "area-password clear area", *red("static", "level-1"), "domain-password md5 dom authenticate snp validate"),
-        5: iface("eth4") + iface("eth6", p2p) + iface("lo") + router(5, 2, "is-type level-1", "area-password clear area", "metric-style transition"),
+        5: iface("eth4") + iface("eth6", p2p) + iface("lo") + router(5, 2, "is-type level-1", "area-password clear area", *([] if MT else ["metric-style transition"])),
         6: iface("eth3", p2p) + iface("eth5", p2p, "circuit-type level-1") + iface("eth7", "circuit-type level-2-only", "metric 7") + iface("lo", "metric 5")
         + router(6, 2, "area-password clear area", "lsp-mtu 1400", "domain-password md5 dom authenticate snp validate"),
         7: iface("eth6") + iface("lo") + static(7, 0, 1)
