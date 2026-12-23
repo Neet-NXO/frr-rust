@@ -95,6 +95,8 @@ pub struct Routes {
     pub ranges: BTreeMap<(u32, Prefix), u32>,
     /// Send everything to the RIB again.
     pub force: bool,
+    /// Our own addresses: not in the RIB.
+    pub local: BTreeSet<Prefix>,
     pub backups: BTreeMap<Prefix, Vec<NextHop>>,
 }
 
@@ -426,11 +428,12 @@ impl Engine {
         let asbrs: BTreeMap<u32, RouterPath> = asbrs.into_iter().filter_map(|(r, v)| Some((r, self.best_router(v)?))).collect();
         self.external(&mut table, &asbrs);
         for ((_, p), _) in &ranges {
-            table.entry(*p).or_insert_with(|| discard());
+            table.entry(*p).or_insert_with(discard);
         }
-        if self.asbr {
+        // FRR does so for IPv6 only.
+        if self.asbr && self.v3 {
             for (p, _) in self.conf.aggregates.iter().filter(|(p, a)| !a.no_advertise && self.aggregate_active(p)) {
-                table.entry(*p).or_insert_with(|| discard());
+                table.entry(*p).or_insert_with(discard);
             }
         }
         let changed = self.routes.table != table || self.routes.asbrs != asbrs || self.routes.ranges != ranges;
@@ -677,7 +680,15 @@ impl Engine {
         }
         let mut b = RouteBatch::new(self.vrf);
         let mut attrs = HashMap::new();
+        // The kernel has a route for each of its own addresses.
+        let own: BTreeSet<Prefix> = self.links.values().flat_map(|l| &l.addrs).map(|a| Prefix::host(a.addr)).collect();
+        let local = self.routes.table.iter().filter(|(p, r)| own.contains(p) && r.nhs.iter().all(|n| n.gw.is_none())).map(|(p, _)| *p).collect();
+        let was_local = std::mem::replace(&mut self.routes.local, local);
+        let old: BTreeMap<Prefix, Route> = old.into_iter().filter(|(p, _)| !was_local.contains(p)).collect();
         for (p, r) in &self.routes.table {
+            if self.routes.local.contains(p) {
+                continue;
+            }
             if !force && old.get(p) == Some(r) && old_backups.get(p) == self.routes.backups.get(p) {
                 continue;
             }
@@ -685,7 +696,7 @@ impl Engine {
             let h = *attrs.entry(a).or_insert_with_key(|a| b.attrs(a.clone()));
             b.add(*p, h);
         }
-        for p in old.keys().filter(|p| !self.routes.table.contains_key(p)) {
+        for p in old.keys().filter(|p| !self.routes.table.contains_key(p) || self.routes.local.contains(p)) {
             b.withdraw(*p);
         }
         if !b.is_empty() {

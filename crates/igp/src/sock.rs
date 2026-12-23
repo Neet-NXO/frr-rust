@@ -61,8 +61,6 @@ impl OspfSocket {
             opt(fd, libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_LOOP, &0i32)?;
             opt(fd, libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_IF, &(ifindex as i32))?;
             opt(fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, &0xc0i32)?;
-            opt(fd, libc::IPPROTO_RAW, 7 /* IPV6_CHECKSUM */, &12i32)
-                .or_else(|_| opt(fd, libc::IPPROTO_IPV6, 7, &12i32))?;
         } else {
             opt(fd, libc::IPPROTO_IP, libc::IP_MULTICAST_TTL, &1i32)?;
             opt(fd, libc::IPPROTO_IP, libc::IP_MULTICAST_LOOP, &0i32)?;

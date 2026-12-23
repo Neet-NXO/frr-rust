@@ -444,9 +444,10 @@ fn verify(n: &Net, v3: bool, count: usize) {
         for j in 0..count {
             let got = n.metric(i, &lo(v3, j + 1));
             // A loopback costs 0 (version 3) or, as in FRR, 0 in version 2 as well.
-            let want = (d[i][j] < INF).then_some(d[i][j]);
+            // Not our own, which is up to the kernel.
+            let want = (i != j && d[i][j] < INF).then_some(d[i][j]);
             assert_eq!(got, want, "r{} to r{}: {:?}", i + 1, j + 1, n.state(i));
-            if i != j && want.is_some() {
+            if want.is_some() {
                 assert_eq!(n.deliver_to(i, ip(&lo(v3, j + 1))), BTreeSet::from([j]));
             }
         }

@@ -210,12 +210,17 @@ impl Engine {
                 want.insert(mine(Scope::Link(*i), v3::LINK, f.ifindex), (0, build_link(f.prio(), options, ll, &f.prefixes)));
             }
             if !f.transit(true, self.rid) {
-                if f.kind == NetType::P2mp && f.params.exclude_connected != Some(true) || f.kind != NetType::P2mp {
+                let connected = match f.kind {
+                    NetType::P2mp => f.params.exclude_connected == Some(false),
+                    NetType::P2p => f.params.exclude_connected != Some(true),
+                    _ => true,
+                };
+                if connected {
                     let metric = if f.kind == NetType::Loopback { 0 } else { f.cost };
                     let la = if f.kind == NetType::Loopback { v3::P_LA } else { 0 };
                     stub.extend(f.prefixes.iter().map(|p| (*p, la, metric)));
                 }
-                if f.kind == NetType::P2mp {
+                if matches!(f.kind, NetType::P2mp | NetType::P2p) {
                     let l = self.links.get(&f.ifindex);
                     let host = l.into_iter().flat_map(|l| &l.addrs).filter(|a| matches!(a.addr, IpAddr::V6(x) if !x.is_unicast_link_local()));
                     stub.extend(host.map(|a| (Prefix::host(a.addr), v3::P_LA, 0)));

@@ -58,8 +58,9 @@ class Router:
         # Both have to know mgmtd, or static routes are lost.
         self.wait(lambda: open(f"{self.dir}/log").read().count("registers with mgmtd") >= 2, what="mgmtd's clients")
         out = sh(f"ip netns exec {self.name} {PREFIX}/bin/vtysh -N {self.name} -b 2>&1", check=False)
-        if out.strip():
-            print(self.name, out)
+        bad = [l for l in out.splitlines() if l.strip() and not l.endswith(("] sending configuration", "] done")) and not l.startswith("Waiting for")]
+        if bad:
+            print(self.name, *bad, sep="\n  ")
 
     def cmd(self, *c):
         a = " ".join(f"-c '{x}'" for x in c)
@@ -78,6 +79,9 @@ class Router:
         """Routes in the kernel as {prefix: sorted [(via, dev)]}."""
         out = {}
         for r in json.loads(sh(f"ip -n {self.name} -j {'-6' if v6 else ''} route show") or "[]"):
+            if r.get("type") == "blackhole":
+                out[r["dst"]] = "blackhole"
+                continue
             nh = r.get("nexthops") or [r]
             out[r["dst"]] = sorted((n.get("gateway", ""), n.get("dev", "")) for n in nh)
         return out
@@ -111,8 +115,14 @@ def start(*pairs):
     [t.join() for t in ts]
 
 
+def mac(name, dev):
+    """The same for the same numbers in the names, so that runs can be compared."""
+    n, d = (int("".join(filter(str.isdigit, x)) or 0) for x in (name, dev))
+    return f"address 02:00:00:00:{n % 256:02x}:{d % 256:02x}"
+
+
 def link(a, ia, b, ib):
-    sh(f"ip link add {ia} netns {a.name} type veth peer name {ib} netns {b.name}")
+    sh(f"ip link add {ia} netns {a.name} {mac(a.name, ia)} type veth peer name {ib} netns {b.name} {mac(b.name, ib)}")
     sh(f"ip -n {a.name} link set {ia} up; ip -n {b.name} link set {ib} up")
 
 
@@ -122,7 +132,7 @@ def lan(name, *ends):
     sh(f"ip netns add {name}; ip -n {name} link add br0 type bridge mcast_snooping 0; ip -n {name} link set br0 up")
     LANS.append(name)
     for i, (r, dev) in enumerate(ends):
-        sh(f"ip link add {dev} netns {r.name} type veth peer name p{i} netns {name}")
+        sh(f"ip link add {dev} netns {r.name} {mac(r.name, dev)} type veth peer name p{i} netns {name}")
         sh(f"ip -n {name} link set p{i} master br0 up; ip -n {r.name} link set {dev} up")
 
 

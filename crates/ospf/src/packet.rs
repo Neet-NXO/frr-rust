@@ -124,6 +124,9 @@ impl Engine {
                 let d = digest3(&p, &t, f.addr, a, &k);
                 p.put(&t);
                 p.put(&d);
+            } else {
+                let c = inet(&[&pseudo(f.addr, dst, p.len()), &p]);
+                p[12..14].copy_from_slice(&c.to_be_bytes());
             }
         } else {
             let (kind, field) = match &auth {
@@ -201,10 +204,17 @@ impl Engine {
         Ok(be32(pkt, 20) as u64)
     }
 
-    fn check3(&self, f: &Iface, src: IpAddr, pkt: &[u8], len: usize, options: Option<u32>) -> Result<u64, &'static str> {
+    fn check3(&self, f: &Iface, (src, dst): (IpAddr, IpAddr), pkt: &[u8], len: usize, options: Option<u32>) -> Result<u64, &'static str> {
         let auth = self.send_auth(f);
         if matches!(auth, Auth::None) {
-            return if options.is_some_and(|o| o & v3::O_AT != 0) { Err("authentication type mismatch") } else { Ok(0) };
+            if options.is_some_and(|o| o & v3::O_AT != 0) {
+                return Err("authentication type mismatch");
+            }
+            // With authentication there is no checksum.
+            if inet(&[&pseudo(src, dst, pkt.len()), pkt]) != 0 {
+                return Err("bad checksum");
+            }
+            return Ok(0);
         }
         let t = &pkt[len..];
         if t.len() < 16 {
@@ -224,9 +234,7 @@ impl Engine {
         if be16(t, 0) != 1 || n != 16 + algo.len() || t.len() < n {
             return Err("bad authentication trailer");
         }
-        let mut p = pkt[..len].to_vec();
-        p[12..14].fill(0);
-        if !same(&digest3(&p, &t[..16], src, algo, &key), &t[16..n]) {
+        if !same(&digest3(&pkt[..len], &t[..16], src, algo, &key), &t[16..n]) {
             return Err("wrong digest");
         }
         Ok(u64::from_be_bytes(t[8..16].try_into().unwrap_or_default()))
@@ -296,7 +304,7 @@ impl Engine {
                 DD if body.len() >= 4 => Some(be32(body, 0) & 0xff_ffff),
                 _ => None,
             };
-            self.check3(f, src, pkt, len, o)?
+            self.check3(f, (src, dst), pkt, len, o)?
         } else {
             self.check2(f, pkt, len)?
         };
@@ -520,6 +528,18 @@ fn digest2(pkt: &[u8], a: Algo, key: &str) -> Vec<u8> {
     } else {
         hmac(a, key.as_bytes(), &[pkt, &apad(a.len())])
     }
+}
+
+/// What the checksum covers besides an OSPFv3 packet.
+fn pseudo(src: IpAddr, dst: IpAddr, len: usize) -> [u8; 40] {
+    let mut b = [0; 40];
+    if let (IpAddr::V6(s), IpAddr::V6(d)) = (src, dst) {
+        b[..16].copy_from_slice(&s.octets());
+        b[16..32].copy_from_slice(&d.octets());
+    }
+    b[32..36].copy_from_slice(&(len as u32).to_be_bytes());
+    b[39] = 89;
+    b
 }
 
 /// RFC 7166; `trailer` is its first 16 bytes.
