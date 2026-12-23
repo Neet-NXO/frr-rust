@@ -2,6 +2,7 @@
 //! labels that go with them.
 
 use super::*;
+use crate::debug::{self, dbg_log};
 use crate::blob::Blob;
 use crate::config::{VpnConf, VpnLabel};
 use crate::policy::RmCtx;
@@ -39,6 +40,15 @@ pub struct VrfLabel {
     installed: bool,
 }
 
+impl VrfLabel {
+    pub(super) fn auto(&self) -> bool {
+        self.auto
+    }
+    pub(super) fn value(&self) -> u32 {
+        self.label
+    }
+}
+
 #[derive(Default)]
 pub struct VpnState {
     sig: String,
@@ -49,6 +59,13 @@ pub struct VpnState {
     /// Labels exchanged for those of another domain, by next hop and label field.
     pub switched: HashMap<(IpAddr, u32), Option<u32>>,
     sweep: Option<Instant>,
+}
+
+impl VpnState {
+    /// Labels for single next hops of an instance.
+    pub(super) fn nexthop_labels(&self, inst: usize) -> impl Iterator<Item = (IpAddr, Option<u32>)> + '_ {
+        self.per_nexthop.iter().filter(move |x| x.0 .0 == inst).map(|(k, l)| (k.1, *l))
+    }
 }
 
 /// One route of a source table with what it is going to be in the target.
@@ -209,7 +226,9 @@ impl Engine {
                 if let Some(m) = &v.rmap_export {
                     let mut c = RmCtx { prefix: Some(p), family: Some(f), asn: self.insts[0].conf.asn, source_vrf: self.vrf_name(a.scope), ..Default::default() };
                     let nh = a.nexthop;
-                    if !self.conf.policies.run(m, &mut a, &mut c) {
+                    let ok = self.conf.policies.run(m, &mut a, &mut c);
+            dbg_log!(debug::VPN_MAP, "vpn: route-map {m} for {p}: {}", if ok { "permit" } else { "deny" });
+            if !ok {
                         continue;
                     }
                     if a.nexthop != nh {
@@ -237,6 +256,7 @@ impl Engine {
                     list.push(Copied { attrs: a, from });
                 }
             }
+            dbg_log!(debug::LEAK_FROM, "vpn: {p} from {} to vpn with {}: {} paths", self.vname(i), l.rd, list.len());
             self.place_copies(j, vf, vpn_key(l.rd, &p).as_ref(), PID_EXPORT + i as u32, list);
         }
     }
@@ -310,6 +330,7 @@ impl Engine {
                         list.push(Copied { attrs: a, from });
                     }
                 }
+                dbg_log!(debug::LEAK_TO, "vpn: {p} from vpn to {}: {} paths", self.vname(x), list.len());
                 self.place_copies(x, f, p.key().as_ref(), PID_IMPORT + d, list);
             }
         }
@@ -370,7 +391,9 @@ impl Engine {
         a.weight = 0;
         if let Some(m) = map {
             let mut c = RmCtx { prefix: Some(p), family: Some(f), asn: self.insts[0].conf.asn, source_vrf: self.vrf_name(a.scope), ..Default::default() };
-            if !self.conf.policies.run(m, &mut a, &mut c) {
+            let ok = self.conf.policies.run(m, &mut a, &mut c);
+            dbg_log!(debug::VPN_MAP, "vpn: route-map {m} for {p}: {}", if ok { "permit" } else { "deny" });
+            if !ok {
                 return None;
             }
             if c.accept_gre {
@@ -412,6 +435,7 @@ impl Engine {
                     continue;
                 }
                 changed = true;
+                dbg_log!(debug::VPN_LABEL, "vpn: label for {} of {}: {:?}", f.name(), self.vname(i), new.map(|l| l.label));
                 self.insts[i].vpn_label[k] = new;
                 let special = |l: u32| !rib_api::Labels::DYNAMIC.contains(&l);
                 if let Some(o) = old.filter(|o| new.is_none_or(|n| n.label != o.label)) {

@@ -70,6 +70,7 @@ pub(super) fn name_of(f: Family, k: KeyRef<'_>) -> String {
     }
 }
 
+pub(super) const LEGEND: &str = "Status codes:  s suppressed, d damped, h history, * valid, > best, = multipath,\n               i internal, r RIB-failure, S Stale, R Removed\nOrigin codes:  i - IGP, e - EGP, ? - incomplete\n\n";
 const STATUS: &str = "Status codes:  s suppressed, d damped, h history, u unsorted, * valid, > best, = multipath,\n               i internal, r RIB-failure, S Stale, R Removed\n";
 const EVPN_KEYS: &str = "EVPN type-1 prefix: [1]:[EthTag]:[ESI]:[IPlen]:[VTEP-IP]:[Frag-id]\nEVPN type-2 prefix: [2]:[EthTag]:[MAClen]:[MAC]:[IPlen]:[IP]\nEVPN type-3 prefix: [3]:[EthTag]:[IPlen]:[OrigIP]\nEVPN type-4 prefix: [4]:[ESI]:[IPlen]:[OrigIP]\nEVPN type-5 prefix: [5]:[EthTag]:[IPlen]:[IP]\n";
 
@@ -143,7 +144,7 @@ impl Engine {
         o
     }
 
-    fn rpki_state(&self, inst: usize, f: Family, k: KeyRef<'_>, a: &Attrs) -> u8 {
+    pub(super) fn rpki_state(&self, inst: usize, f: Family, k: KeyRef<'_>, a: &Attrs) -> u8 {
         let q = matches!(f, Family::V4Unicast | Family::V6Unicast).then(|| k.prefix(f)).flatten();
         q.map_or(0, |q| self.vrps(inst).validate(&q, aspath::origin_as(&a.as_path)))
     }
@@ -754,7 +755,7 @@ impl Engine {
     }
 
     /// `show bgp A.B.C.D[/M]`, or a route by its name.
-    pub(super) fn show_route(&self, inst: usize, f: Family, p: &str, js: bool, only: &str) -> String {
+    pub(super) fn show_route(&self, inst: usize, f: Family, p: &str, js: bool, only: &str, rd: Option<RouteDist>) -> String {
         let none = || if js { "{}\n".into() } else { "% Network not in table\n".into() };
         let Some(tab) = self.insts[inst].tabs[f.table() as usize].as_ref() else { return none() };
         // EVPN routes: for hosts and prefixes.
@@ -776,7 +777,7 @@ impl Engine {
         let found: Vec<DestId> = match (p.parse::<Prefix>(), p.parse::<IpAddr>()) {
             (Ok(_), _) | (_, Ok(_)) if matches!(f, Family::V4Flowspec | Family::V6Flowspec) => tab.t.iter().filter(|&d| rule(d)).collect(),
             (Ok(q), _) if f.kind() == nlri::Kind::Raw => {
-                let mut v: Vec<DestId> = tab.t.iter().filter(|&d| covers(d) == Some(q)).collect();
+                let mut v: Vec<DestId> = tab.t.iter().filter(|&d| (p.contains('/') && covers(d) == Some(q) || !p.contains('/') && covers(d).is_some_and(|x| x.contains(&q))) && rd.is_none_or(|r| rd_of(f, tab.t.key(d)) == Some(r))).collect();
                 v.sort_by_key(|&d| tab.t.key(d).to_key());
                 v
             }
@@ -794,6 +795,9 @@ impl Engine {
                 let shown: Vec<bool> = tab.t.paths(d).iter().zip(&ranks).map(|(p, r)| p.flags & P_FILTERED == 0 && match only {
                     "bestpath" => r.best,
                     "multipath" => r.best || p.flags & P_MULTIPATH != 0,
+                    "valid" => self.rpki_state(inst, f, tab.t.key(d), &self.store.get(p.attr).attrs) == 1,
+                    "notfound" => self.rpki_state(inst, f, tab.t.key(d), &self.store.get(p.attr).attrs) == 2,
+                    "invalid" => self.rpki_state(inst, f, tab.t.key(d), &self.store.get(p.attr).attrs) == 3,
                     _ => true,
                 }).collect();
                 let paths = tab.t.paths(d);
@@ -816,7 +820,7 @@ impl Engine {
         }
     }
 
-    pub(super) fn show_advertised(&self, inst: usize, f: Family, id: PeerId, js: bool, cur: &mut Option<Cursor>) -> String {
+    pub(super) fn show_advertised(&self, inst: usize, f: Family, id: PeerId, js: bool, cur: &mut Option<Cursor>, want: &dyn Fn(KeyRef<'_>, &Attrs) -> bool) -> String {
         let tab = self.insts[inst].tabs[f.table() as usize].as_ref();
         let group = tab.and_then(|t| Some((t, t.groups.iter().find(|g| g.members.iter().any(|m| m.id == id))?)));
         let Some((tab, g)) = group else {
@@ -839,7 +843,7 @@ impl Engine {
             let k = tab.t.key(d);
             let name = if js && rd_family(f) { k.display(f) } else { name_of(f, k) };
             for (_, e) in g.entries(d).into_iter().filter(|x| x.1.src != id) {
-                let Some(a) = v.export(g, &g.p, d, e) else { continue };
+                let Some(a) = v.export(g, &g.p, d, e).filter(|a| want(k, a)) else { continue };
                 c.paths += 1;
                 if js {
                     if any {

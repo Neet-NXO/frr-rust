@@ -6,6 +6,7 @@
 //! between members; sessions patch it while writing.
 
 use super::*;
+use crate::debug::{self, dbg_log};
 use crate::blob::Blob;
 use crate::config::AddPathTx;
 use crate::policy::{BwStyle, Match, NhMode, PeerNames, Policies, RmCtx};
@@ -79,6 +80,9 @@ pub struct Params {
 }
 
 impl Params {
+    pub(super) fn max_message(&self) -> usize {
+        self.max
+    }
     /// Does the neighbour want segments with unicast routes?
     pub fn srv6(&self) -> bool {
         self.af.encap_srv6 || self.af.encap_srv6_relax
@@ -108,9 +112,31 @@ pub struct Group {
     /// Destinations to send although the selected path stayed the same.
     pub(super) force: HashSet<DestId>,
     pub(super) force_all: bool,
+    pub(super) since: Instant,
+}
+
+impl To {
+    fn includes(self, id: PeerId) -> bool {
+        match self {
+            To::All => true,
+            To::Except(x) => x != id,
+            To::Only(x) => x == id,
+        }
+    }
 }
 
 impl Group {
+    /// Destinations with a change that was not sent yet.
+    pub(super) fn waiting(&self) -> usize {
+        self.bits.iter().map(|b| b.count_ones() as usize).sum()
+    }
+    pub(super) fn sends_default(&self) -> bool {
+        self.default_attr.is_some()
+    }
+    /// Are the routes of the advertise map sent?
+    pub(super) fn condition_holds(&self) -> bool {
+        self.cond_ok
+    }
     fn new(p: Params) -> Group {
         Group {
             p,
@@ -132,6 +158,7 @@ impl Group {
             advertised: 0,
             force: HashSet::new(),
             force_all: false,
+            since: Instant::now(),
         }
     }
 
@@ -1008,9 +1035,33 @@ impl Group {
                 let w = |x: &Item, o: &mut Vec<u8>| nlri::encode(self.p.fam, v.t.key(x.d), tx(x), x.label, raw, o);
                 update::build_announce(a, self.p.fam, self.p.enc, self.p.max, own, run, w, &mut pk);
             }
+            if debug::on(debug::UPDATE_OUT) {
+                self.log_sent(v, to, run, (set != WITHDRAW).then(|| &sets[set as usize]));
+            }
             let last = i == items.len() || items[i].to != to;
             if pk.data.len() >= CHUNK || last {
                 self.deliver(v, to, std::mem::take(&mut pk));
+            }
+        }
+    }
+
+    /// `debug bgp updates out`
+    fn log_sent(&self, v: &View, to: To, run: &[Item], a: Option<&Attrs>) {
+        let f = self.p.fam;
+        for m in self.members.iter().filter(|m| to.includes(m.id)) {
+            let Some(name) = v.peers[m.id as usize].as_ref().map(|p| p.name()).filter(|n| debug::peer(debug::UPDATE_OUT, n)) else { continue };
+            let list = debug::list(debug::UPDATE_OUT, &name);
+            for x in run {
+                let k = v.t.key(x.d);
+                let p = k.prefix(f);
+                let wanted = p.is_none_or(|p| debug::update_prefix(&p));
+                let listed = list.as_ref().is_none_or(|l| p.is_some_and(|p| self.p.pol.prefix_lists.get(&(p.addr.is_ipv6(), l.clone())).is_some_and(|l| l.permits(&p))));
+                if wanted && listed {
+                    match a {
+                        Some(a) => module_api::debug!("{name} send UPDATE {} {} nexthop {}, path {}", k.display(f), f.name(), a.nexthop, aspath::to_string(&a.as_path)),
+                        None => module_api::debug!("{name} send UPDATE {} {} -- unreachable", k.display(f), f.name()),
+                    }
+                }
             }
         }
     }
@@ -1021,12 +1072,7 @@ impl Group {
         }
         let pk = Arc::new(pk);
         for m in &self.members {
-            let hit = match to {
-                To::All => true,
-                To::Except(x) => x != m.id,
-                To::Only(x) => x == m.id,
-            };
-            if !hit {
+            if !to.includes(m.id) {
                 continue;
             }
             if let Some(s) = v.peers[m.id as usize].as_ref().and_then(|p| p.sess.as_ref()) {
@@ -1230,6 +1276,7 @@ impl Engine {
                 g.members.push(m);
                 g.eor.push(id);
                 g.default_attr = def;
+                dbg_log!(debug::GROUPS, "create update group for {}, {}", f.name(), self.peer(id).name());
                 tab.groups.push(g);
             }
         }
@@ -1621,6 +1668,7 @@ impl Engine {
                     });
                     let ok = exists == adv.exist;
                     if ok != g.cond_ok {
+                        dbg_log!(debug::CONDITION, "conditional advertisement in {}: now {}", g.p.fam.name(), if ok { "advertised" } else { "withdrawn" });
                         g.cond_ok = ok;
                         g.full = true;
                         g.dirty.clear();
