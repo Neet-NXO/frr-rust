@@ -10,6 +10,8 @@ pub mod export;
 mod import;
 mod local;
 pub mod show;
+#[cfg(test)]
+mod tests;
 
 use crate::config::{Config, GrMode, Instance, PeerAf, PeerConf, RemoteAs, Tree};
 use crate::decision::{self, PeerInfo};
@@ -120,6 +122,8 @@ pub enum OrfOp {
 pub enum Ctl {
     Start { peer: PeerId, conf: Box<PeerConf>, sess: Box<SessionConf>, stats: Arc<Stats> },
     Stop { peer: PeerId, why: Notification, remove: bool },
+    /// Accept connections in a VRF, or stop doing so.
+    Listen { vrf: Option<String>, on: bool },
 }
 
 /// Instance-wide settings a session needs.
@@ -130,6 +134,7 @@ pub struct SessionConf {
     pub router_id: [u8; 4],
     pub confed: bool,
     pub ebgp: bool,
+    pub martian: bool,
     pub hostname: String,
     pub gr_time: u16,
     pub gr_restarting: bool,
@@ -434,7 +439,19 @@ impl Engine {
             }
             Event::Rib(ev) => self.rib_event(ev),
             Event::Rpki(u) => self.rpki_update(u),
-            Event::Stop => self.stopping = true,
+            Event::Stop => self.stop(),
+        }
+    }
+
+    /// Shut down. With graceful restart the connections just end, and the
+    /// neighbours keep our routes until we are back.
+    fn stop(&mut self) {
+        self.stopping = true;
+        let ids: Vec<PeerId> = self.live_peers().filter(|p| !self.insts[p.inst].conf.gr_restart).map(|p| p.id).collect();
+        for id in ids {
+            if let Some(s) = &self.peer(id).sess {
+                s.out.send(Out::Close(Notification::cease(2, "")));
+            }
         }
     }
 
@@ -499,6 +516,7 @@ impl Engine {
                 }
                 self.insts[i].conf.af = Default::default();
                 self.insts[i].conf.peers.clear();
+                let _ = self.ctl.send(Ctl::Listen { vrf: self.insts[i].conf.vrf.clone(), on: false });
                 self.sync_local(i);
             }
         }
@@ -528,6 +546,7 @@ impl Engine {
                 }
             }
             self.pick_vrf(i);
+            self.listen(i);
             let rid_changed = self.pick_router_id(i);
             let global = fresh || was.asn != n.asn || was.confed_id != n.confed_id || was.confed_peers != n.confed_peers || rid_changed;
             self.sync_peers(i, global, &was, policies_changed);
@@ -570,6 +589,11 @@ impl Engine {
         }
     }
 
+    fn listen(&self, i: usize) {
+        let x = &self.insts[i];
+        let _ = self.ctl.send(Ctl::Listen { vrf: x.conf.vrf.clone(), on: x.vrf_ready });
+    }
+
     /// Returns true if the router id changed.
     fn pick_router_id(&mut self, i: usize) -> bool {
         let inst = &self.insts[i];
@@ -597,6 +621,7 @@ impl Engine {
             router_id: inst.router_id.octets(),
             confed: kind == PeerKind::Confed,
             ebgp: kind == PeerKind::Ebgp,
+            martian: n.martian,
             hostname: self.hostname.clone(),
             gr_time: n.gr_restart_time,
             gr_restarting: inst.hold_until.is_some() && n.gr_restart,
@@ -635,7 +660,10 @@ impl Engine {
                         let (Some(a), Some(b)) = (&old.af[f as usize], &c.af[f as usize]) else { continue };
                         let policy = policies_changed && b.has_in_policy();
                         let ebgp_policy = was.ebgp_requires_policy != conf.ebgp_requires_policy && !b.has_in_policy();
-                        if policy || ebgp_policy || a.inbound_differs(b) {
+                        if b.soft_reconfig && !a.soft_reconfig {
+                            // What was received so far was not kept unmodified.
+                            self.send_refresh(id, f);
+                        } else if policy || ebgp_policy || a.inbound_differs(b) {
                             self.soft_in(id, f);
                         }
                     }
@@ -851,6 +879,29 @@ impl Engine {
         let Some(t) = self.llgr_time(id, f) else { return };
         let no: HashSet<AttrId> = self.store.iter().filter(|(_, e)| e.attrs.has_community(attr::C_NO_LLGR)).map(|x| x.0).collect();
         self.purge(id, Some(f), |p| no.contains(&p.attr));
+        // Neighbours learn from the community that these routes are stale.
+        let inst = self.peer(id).inst;
+        let mut marked: HashMap<AttrId, AttrId> = HashMap::new();
+        for d in 0..self.insts[inst].tabs[f as usize].as_ref().map_or(0, |t| t.t.slots()) as u32 {
+            for k in 0..self.insts[inst].tabs[f as usize].as_ref().unwrap().t.paths(d).len() {
+                let p = self.insts[inst].tabs[f as usize].as_ref().unwrap().t.paths(d)[k];
+                if p.peer != id || p.flags & P_FILTERED != 0 {
+                    continue;
+                }
+                let new = *marked.entry(p.attr).or_insert_with(|| {
+                    let mut a = self.store.get(p.attr).attrs.clone();
+                    a.set_communities(a.communities().chain([attr::C_LLGR_STALE]).collect());
+                    self.store.intern_new(a)
+                });
+                self.store.retain(new, 1);
+                self.attach_nh(new);
+                self.insts[inst].tabs[f as usize].as_mut().unwrap().t.paths_mut(d)[k].attr = new;
+                self.release(p.attr, 1);
+            }
+        }
+        for a in marked.into_values() {
+            self.release(a, 1);
+        }
         self.flag_paths(id, f, P_LLGR | P_STALE, 0);
         self.peer_mut(id).llgr[f as usize] = Some(Instant::now() + Duration::from_secs(t as u64));
     }
@@ -1002,6 +1053,9 @@ impl Engine {
                     let was = (self.insts[i].vrf, self.insts[i].vrf_ready);
                     self.pick_vrf(i);
                     let rid = self.pick_router_id(i);
+                    if was.0 != self.insts[i].vrf || was.1 != self.insts[i].vrf_ready {
+                        self.listen(i);
+                    }
                     if was != (self.insts[i].vrf, self.insts[i].vrf_ready) || rid {
                         if was.0 != self.insts[i].vrf {
                             self.retrack(i);
@@ -1018,6 +1072,8 @@ impl Engine {
                 for i in 0..self.insts.len() {
                     if self.insts[i].conf.vrf.as_deref() == Some(&name) {
                         self.insts[i].vrf_ready = false;
+                        self.forget_fib(i);
+                        self.listen(i);
                         let ids: Vec<_> = self.live_peers().filter(|p| p.inst == i).map(|p| p.id).collect();
                         for id in ids {
                             self.restart_peer(id, Notification::cease(6, ""));
@@ -1078,6 +1134,12 @@ impl Engine {
                 }
             }
         }
+        self.forget_fib(i);
+        self.redecide(i);
+    }
+
+    /// The RIB dropped all routes of this VRF.
+    fn forget_fib(&mut self, i: usize) {
         for tab in self.insts[i].tabs.iter_mut().flatten() {
             for d in 0..tab.t.slots() as u32 {
                 let x = tab.t.dest_mut(d);
@@ -1087,7 +1149,6 @@ impl Engine {
                 }
             }
         }
-        self.redecide(i);
     }
 
     /// Drop single-hop eBGP sessions on an interface that went down.
@@ -1419,8 +1480,8 @@ impl Engine {
         }
         self.damp_tick();
         self.conditional_tick();
-        let paused = self.insts.iter().flat_map(|i| i.tabs.iter().flatten()).any(|t| t.groups.iter().any(|g| g.pending()));
-        if paused {
+        let left = self.insts.iter().flat_map(|i| i.tabs.iter().flatten()).any(|t| !t.reap.is_empty() || t.groups.iter().any(|g| g.pending()));
+        if left {
             self.mark();
         }
         if self.dirty_since.is_none() {

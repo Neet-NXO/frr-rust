@@ -188,6 +188,8 @@ pub struct ParseCtx {
     /// Peer is external (not iBGP and not a confederation member).
     pub ebgp: bool,
     pub confed: bool,
+    /// Accept loopback and class E next hops.
+    pub martian: bool,
     pub discard: Vec<u8>,
     pub withdraw: Vec<u8>,
 }
@@ -274,7 +276,7 @@ pub fn parse_attrs<'a>(data: &'a [u8], ctx: &ParseCtx) -> Result<Parsed<'a>, Not
             },
             NEXT_HOP if v.len() == 4 => {
                 let ip = Ipv4Addr::from(ip4(v));
-                if ip.is_unspecified() || ip.is_multicast() || ip.is_loopback() || ip.octets()[0] >= 240 {
+                if ip.is_unspecified() || ip.is_multicast() || !ctx.martian && (ip.is_loopback() || ip.octets()[0] >= 240) {
                     taw = Some("invalid NEXT_HOP");
                 }
                 a.nexthop = IpAddr::V4(ip);

@@ -40,6 +40,7 @@ struct Entry {
     peer: u16,
     vrf: Option<String>,
     addr: IpAddr,
+    password: Option<String>,
     tx: mpsc::UnboundedSender<Cmd>,
 }
 
@@ -54,6 +55,19 @@ struct Accepted {
 struct Listener {
     fds: Vec<Arc<TcpListener>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Listener {
+    fn set_key(&self, addr: IpAddr, key: Option<&str>) {
+        for fd in &self.fds {
+            // An IPv4 key does not fit the IPv6 socket and the other way round.
+            if fd.local_addr().is_ok_and(|a| a.is_ipv4() == addr.is_ipv4()) {
+                if let (Err(e), true) = (set_md5(&**fd, addr, key), key.is_some()) {
+                    eprintln!("bgp: {addr}: TCP MD5: {e}");
+                }
+            }
+        }
+    }
 }
 
 impl Drop for Listener {
@@ -80,6 +94,7 @@ impl Default for Options {
 pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Event>, opt: Options) {
     let mut peers: HashMap<u16, Entry> = HashMap::new();
     let mut listeners: HashMap<Option<String>, Listener> = HashMap::new();
+    let mut tasks = tokio::task::JoinSet::new();
     let (acc_tx, mut acc_rx) = mpsc::unbounded_channel::<Accepted>();
     loop {
         tokio::select! {
@@ -87,33 +102,43 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
             c = ctl.recv() => match c {
                 None => break,
                 Some(Ctl::Start { peer, conf, sess, stats }) => {
-                    if opt.port != 0 && !listeners.contains_key(&sess.vrf) {
-                        match listen(&sess.vrf, &opt, &acc_tx) {
-                            Ok(l) => { listeners.insert(sess.vrf.clone(), l); }
+                    // Incoming SYNs are checked against the listener's keys.
+                    let old = peers.get(&peer).is_some_and(|e| e.password.is_some());
+                    if let Some(l) = listeners.get(&sess.vrf).filter(|_| conf.password.is_some() || old) {
+                        l.set_key(conf.addr, conf.password.as_deref());
+                    }
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    peers.insert(peer, Entry { peer, vrf: sess.vrf.clone(), addr: conf.addr, password: conf.password.clone(), tx });
+                    let p = Task { peer, conf: *conf, sess: *sess, stats, engine: engine.clone() };
+                    tasks.spawn(p.run(rx));
+                }
+                Some(Ctl::Listen { vrf, on }) => {
+                    // A VRF device can come back under a new index.
+                    if !on || vrf.is_some() {
+                        listeners.remove(&vrf);
+                    }
+                    if on && opt.port != 0 && !listeners.contains_key(&vrf) {
+                        match listen(&vrf, &opt, &acc_tx) {
+                            Ok(l) => {
+                                for e in peers.values().filter(|e| e.vrf == vrf && e.password.is_some()) {
+                                    l.set_key(e.addr, e.password.as_deref());
+                                }
+                                listeners.insert(vrf, l);
+                            }
                             Err(e) => eprintln!("bgp: cannot listen on port {}: {e}", opt.port),
                         }
                     }
-                    if let Some(l) = listeners.get(&sess.vrf) {
-                        for fd in &l.fds {
-                            // Incoming SYNs are checked against the listener's keys.
-                            if conf.password.is_some() || conf.ttl_security.is_some() {
-                                if let Err(e) = set_md5(&**fd, conf.addr, conf.password.as_deref()) {
-                                    if conf.password.is_some() { eprintln!("bgp: {}: TCP MD5: {e}", conf.addr); }
-                                }
-                            }
-                        }
-                    }
-                    let (tx, rx) = mpsc::unbounded_channel();
-                    peers.insert(peer, Entry { peer, vrf: sess.vrf.clone(), addr: conf.addr, tx });
-                    let p = Task { peer, conf: *conf, sess: *sess, stats, engine: engine.clone() };
-                    tokio::spawn(p.run(rx));
                 }
                 Some(Ctl::Stop { peer, why, .. }) => {
                     if let Some(e) = peers.remove(&peer) {
+                        if let (Some(l), true) = (listeners.get(&e.vrf), e.password.is_some()) {
+                            l.set_key(e.addr, None);
+                        }
                         let _ = e.tx.send(Cmd::Stop(why));
                     }
                 }
             },
+            Some(_) = tasks.join_next() => {}
             Some(a) = acc_rx.recv() => {
                 let ip = a.from.ip();
                 match peers.values().find(|e| e.addr == ip && e.vrf == a.vrf) {
@@ -137,6 +162,9 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
             }
         }
     }
+    // Let the sessions say goodbye.
+    drop(peers);
+    let _ = tokio::time::timeout(Duration::from_secs(3), async { while tasks.join_next().await.is_some() {} }).await;
 }
 
 fn listen(vrf: &Option<String>, opt: &Options, tx: &mpsc::UnboundedSender<Accepted>) -> io::Result<Listener> {
@@ -152,7 +180,9 @@ fn listen(vrf: &Option<String>, opt: &Options, tx: &mpsc::UnboundedSender<Accept
             if let Some(v) = vrf {
                 s.bind_device(Some(v.as_bytes()))?;
             }
-            let _ = s.set_tos(0xc0);
+            let _ = if a.is_ipv6() { s.set_tclass_v6(0xc0) } else { s.set_tos(0xc0) };
+            // SYN-ACKs must pass the neighbour's TTL security check.
+            let _ = if a.is_ipv6() { s.set_unicast_hops_v6(255) } else { s.set_ttl(255) };
             s.bind(&SocketAddr::new(*a, opt.port).into())?;
             s.listen(128)?;
             TcpListener::from_std(s.into())
@@ -240,10 +270,61 @@ struct Half {
 enum End {
     Stopped,
     Down,
-    Replaced(TcpStream),
+    Replaced(Half),
 }
 
 type Fut<'a> = Pin<Box<dyn Future<Output = Result<Half, String>> + Send + 'a>>;
+
+/// The OPEN message for a neighbour.
+pub fn open_message(c: &PeerConf, sess: &SessionConf) -> Open {
+    let families = c.families();
+    let addpath = families
+        .iter()
+        .filter_map(|f| {
+            let a = c.af[*f as usize].as_ref()?;
+            let (r, t) = (!a.no_addpath_rx, a.addpath_tx != Default::default());
+            (r || t).then_some((*f, r, t))
+        })
+        .collect();
+    let orf = families
+        .iter()
+        .filter_map(|f| {
+            let a = c.af[*f as usize].as_ref()?;
+            (a.orf_recv || a.orf_send).then_some((*f, a.orf_recv, a.orf_send))
+        })
+        .collect();
+    Open {
+        asn: sess.local_as,
+        hold: c.hold,
+        router_id: sess.router_id,
+        as4: true,
+        refresh: true,
+        enhanced_refresh: true,
+        ext_msg: !c.no_ext_msg,
+        addpath,
+        enhe: if c.ext_nexthop || c.addr.is_ipv6() && c.interface.is_some() {
+            families.iter().copied().filter(|f| matches!(f, Family::V4Unicast | Family::V4Vpn | Family::V4Labeled)).collect()
+        } else {
+            vec![]
+        },
+        gr: sess.gr.then(|| GrCap {
+            restarting: sess.gr_restarting,
+            notification: true,
+            time: sess.gr_time,
+            families: families.iter().map(|f| (*f, sess.gr_forwarding)).collect(),
+        }),
+        llgr: if sess.llgr_time > 0 {
+            families.iter().map(|f| (*f, sess.gr_forwarding, sess.llgr_time)).collect()
+        } else {
+            vec![]
+        },
+        role: c.role.filter(|_| sess.ebgp),
+        hostname: Some(sess.hostname.clone()).filter(|h| !h.is_empty()),
+        orf,
+        families,
+        codes: vec![],
+    }
+}
 
 impl Task {
     fn state(&self, s: u32) {
@@ -251,7 +332,7 @@ impl Task {
     }
 
     async fn run(self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
-        let mut pending = None;
+        let mut pending: Option<Half> = None;
         let mut first = true;
         loop {
             let Some(h) = self.establish(&mut rx, pending.take(), first).await else { break };
@@ -267,9 +348,17 @@ impl Task {
     }
 
     /// Get to the point where KEEPALIVEs have been exchanged. `None` = stop.
-    async fn establish(&self, rx: &mut mpsc::UnboundedReceiver<Cmd>, first_in: Option<TcpStream>, now: bool) -> Option<Half> {
+    async fn establish(&self, rx: &mut mpsc::UnboundedReceiver<Cmd>, first_in: Option<Half>, now: bool) -> Option<Half> {
         let connected = AtomicBool::new(false);
-        let mut inc: Option<Fut> = first_in.map(|s| -> Fut { Box::pin(self.handshake(s, false)) });
+        if let Some(h) = first_in {
+            self.state(4);
+            match self.confirm(h, rx).await {
+                Ok(h) => return Some(h),
+                Err(true) => return None,
+                Err(false) => {}
+            }
+        }
+        let mut inc: Option<Fut> = None;
         let mut out: Option<Fut> = None;
         // The connection that lost collision detection, kept until the other
         // one is usable.
@@ -334,6 +423,8 @@ impl Task {
                 timer.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(5));
                 continue;
             }
+            // Whatever is still being set up is not needed any more.
+            (inc, out) = (None, None);
             self.state(4);
             match self.confirm(h, rx).await {
                 Ok(h) => return Some(h),
@@ -443,63 +534,12 @@ impl Task {
         self.handshake(s, true).await
     }
 
-    fn open(&self) -> Open {
-        let c = &self.conf;
-        let families = c.families();
-        let addpath = families
-            .iter()
-            .filter_map(|f| {
-                let a = c.af[*f as usize].as_ref()?;
-                let (r, t) = (!a.no_addpath_rx, a.addpath_tx != Default::default());
-                (r || t).then_some((*f, r, t))
-            })
-            .collect();
-        let orf = families
-            .iter()
-            .filter_map(|f| {
-                let a = c.af[*f as usize].as_ref()?;
-                (a.orf_recv || a.orf_send).then_some((*f, a.orf_recv, a.orf_send))
-            })
-            .collect();
-        Open {
-            asn: self.sess.local_as,
-            hold: c.hold,
-            router_id: self.sess.router_id,
-            as4: true,
-            refresh: true,
-            enhanced_refresh: true,
-            ext_msg: !c.no_ext_msg,
-            addpath,
-            enhe: if c.ext_nexthop || c.addr.is_ipv6() && c.interface.is_some() {
-                families.iter().copied().filter(|f| matches!(f, Family::V4Unicast | Family::V4Vpn | Family::V4Labeled)).collect()
-            } else {
-                vec![]
-            },
-            gr: self.sess.gr.then(|| GrCap {
-                restarting: self.sess.gr_restarting,
-                notification: true,
-                time: self.sess.gr_time,
-                families: families.iter().map(|f| (*f, self.sess.gr_forwarding)).collect(),
-            }),
-            llgr: if self.sess.llgr_time > 0 {
-                families.iter().map(|f| (*f, self.sess.gr_forwarding, self.sess.llgr_time)).collect()
-            } else {
-                vec![]
-            },
-            role: c.role.filter(|_| self.sess.ebgp),
-            hostname: Some(self.sess.hostname.clone()).filter(|h| !h.is_empty()),
-            orf,
-            families,
-            codes: vec![],
-        }
-    }
-
     async fn handshake(&self, mut s: TcpStream, outgoing: bool) -> Result<Half, String> {
         if !outgoing {
             // Options that dial() sets before connecting.
             self.tune(&socket2::SockRef::from(&s)).map_err(|e| e.to_string())?;
         }
-        let mine = self.open();
+        let mine = open_message(&self.conf, &self.sess);
         s.write_all(&mine.encode()).await.map_err(|e| e.to_string())?;
         self.stats.msg_out.fetch_add(1, Relaxed);
         self.state(3);
@@ -580,6 +620,7 @@ impl Task {
             as4: neg.as4,
             ebgp: self.sess.ebgp,
             confed: self.sess.confed,
+            martian: self.sess.martian,
             discard: self.conf.discard_attrs.clone(),
             withdraw: self.conf.withdraw_attrs.clone(),
         };
@@ -618,6 +659,7 @@ impl Task {
         let mut wr = tokio::spawn(writer(w, out_rx, close_rx, queued, ka, hold, self.stats.clone(), self.engine.clone()));
         let mut close_tx = Some(close_tx);
         let limit = Duration::from_secs(hold as u64);
+        let mut again: Option<Fut> = None;
         let (why, notify, end) = loop {
             let idle = alive.idle();
             let wake = if hold == 0 { Duration::from_secs(3600) } else { limit.saturating_sub(idle) + Duration::from_millis(10) };
@@ -635,13 +677,19 @@ impl Task {
                 }
                 c = rx.recv() => match c {
                     Some(Cmd::Stop(n)) => break (Down::Sent(n.clone()), Some(n), End::Stopped),
-                    None => break (Down::Lost("shut down"), Some(Notification::cease(2, "")), End::Stopped),
-                    Some(Cmd::Incoming(s)) if restartable => {
-                        // RFC 4724 4.2: a restarting peer opens a new connection.
-                        break (Down::Lost("replaced by a new connection"), None, End::Replaced(s));
-                    }
+                    None => break (Down::Lost("shut down"), None, End::Stopped),
+                    // RFC 4724 4.2: a restarting peer opens a new connection.
+                    // It counts once a valid OPEN has arrived on it.
+                    Some(Cmd::Incoming(s)) if restartable => again = Some(Box::pin(self.handshake(s, false))),
                     Some(Cmd::Incoming(s)) => close(s, Notification::cease(7, "")).await,
                 },
+                r = async { again.as_mut().unwrap().await }, if again.is_some() => {
+                    again = None;
+                    self.state(5);
+                    if let Ok(h) = r {
+                        break (Down::Lost("replaced by a new connection"), None, End::Replaced(h));
+                    }
+                }
                 _ = tokio::time::sleep(wake) => {
                     if hold != 0 && alive.idle() >= limit {
                         let n = Notification::new(4, 0);

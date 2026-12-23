@@ -60,7 +60,7 @@ fn run() -> Result<(), String> {
     let rpki = engine.conf.rpki.clone();
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(workers).enable_all().build().map_err(|e| e.to_string())?;
-    rt.spawn(session::supervise(h.ctl, h.tx.clone(), opt));
+    let sessions = rt.spawn(session::supervise(h.ctl, h.tx.clone(), opt));
     for (i, (host, port)) in rpki.into_iter().enumerate() {
         let tx = h.tx.clone();
         rt.spawn(frr_bgp::rpki::client(i, host, port, move |u| tx.send(Event::Rpki(u)).is_ok()));
@@ -96,6 +96,7 @@ fn run() -> Result<(), String> {
     drop(h.tx);
     engine.run();
     let _ = std::fs::remove_file(&socket);
-    rt.shutdown_timeout(std::time::Duration::from_millis(500));
+    let _ = rt.block_on(sessions);
+    rt.shutdown_background();
     Ok(())
 }

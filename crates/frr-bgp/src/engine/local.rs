@@ -427,6 +427,8 @@ impl Engine {
             }
             let l = self.leak_conf(x, f);
             let map = self.insts[x].conf.af[f as usize].vpn.rmap_import.clone();
+            // Route targets are only an internal detail of `import vrf`.
+            let by_name = !self.insts[x].conf.af[f as usize].vpn.import_vrfs.is_empty();
             for &d in dests {
                 let tab = self.insts[j].tabs[vf as usize].as_ref().unwrap();
                 if !tab.t.used(d) {
@@ -445,6 +447,10 @@ impl Engine {
                         if !self.conf.policies.run(m, &mut a, &mut c) {
                             return None;
                         }
+                    }
+                    if by_name {
+                        let rest: Vec<u8> = a.ecomm.chunks_exact(8).filter(|c| c[1] != 2).flatten().copied().collect();
+                        a.ecomm = Blob::new(&rest);
                     }
                     a.weight = 0;
                     a.label = 0;

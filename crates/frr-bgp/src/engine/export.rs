@@ -62,6 +62,9 @@ pub struct Params {
     interval: Duration,
     /// ebgp-requires-policy is on and there is no outbound policy.
     closed: bool,
+    client_to_client: bool,
+    rr_outbound_policy: bool,
+    graceful_shutdown: bool,
 }
 
 pub struct Group {
@@ -77,7 +80,7 @@ pub struct Group {
     full: bool,
     eor: Vec<PeerId>,
     next: Option<Instant>,
-    paused: Option<Instant>,
+    pub(super) paused: Option<Instant>,
     default_attr: Option<AttrId>,
     cond_ok: bool,
     cond_version: u64,
@@ -233,7 +236,7 @@ impl View<'_> {
         let mut reflect = false;
         if src == Some(PeerKind::Ibgp) && p.kind == PeerKind::Ibgp {
             let from_client = self.peers[e.src as usize].as_ref().and_then(|x| x.af(fam)).is_some_and(|x| x.rr_client);
-            if !from_client && !af.rr_client || from_client && af.rr_client && !conf.client_to_client {
+            if !from_client && !af.rr_client || from_client && af.rr_client && !p.client_to_client {
                 return None;
             }
             reflect = true;
@@ -305,7 +308,7 @@ impl View<'_> {
             };
         // Route map.
         if let Some(m) = &af.rmap_out {
-            let keep_nh = reflect && !conf.rr_outbound_policy;
+            let keep_nh = reflect && !p.rr_outbound_policy;
             let (nh, ex) = (o.nexthop, o.extra.clone());
             let mut c = RmCtx {
                 peer: p.addr,
@@ -383,7 +386,7 @@ impl View<'_> {
                 x.cluster = Blob::new(&[&cid[..], &x.cluster].concat());
             });
         }
-        if conf.graceful_shutdown {
+        if p.graceful_shutdown {
             let mut c: Vec<u32> = o.communities().collect();
             c.push(attr::C_GSHUT);
             o.set_communities(c);
@@ -558,6 +561,9 @@ impl Group {
             }
         }
         let prev = self.prev.take();
+        let per_prefix = v.per_prefix(self, &self.p) || prev.as_ref().is_some_and(|p| v.per_prefix(self, p));
+        // Whether a route is suppressed can change while the route does not.
+        let again = prev.is_some() || per_prefix;
         let mut drop_refs = vec![];
         let mut items: Vec<Item> = Vec::with_capacity(dirty.len());
         let mut sets = OutSets::default();
@@ -580,7 +586,7 @@ impl Group {
                 let old = self.multi.get(&d).cloned().unwrap_or_default();
                 for (id, e) in &new {
                     let o = old.iter().find(|x| x.0 == *id).map_or(Entry::default(), |x| x.1);
-                    if o != *e || prev.is_some() {
+                    if o != *e || again {
                         work.push((*e, o, d, *id));
                     }
                 }
@@ -605,14 +611,13 @@ impl Group {
                     new = Entry::default();
                 }
                 let old = self.out[d as usize];
-                if new != old || prev.is_some() && new.attr != 0 {
+                if new != old || again && new.attr != 0 {
                     work.push((new, old, d, 0));
                 }
             }
         }
         work.sort_unstable_by_key(|w| ((w.0.attr as u64) << 16 | w.0.src as u64, w.2));
 
-        let per_prefix = v.per_prefix(self, &self.p) || prev.as_ref().is_some_and(|p| v.per_prefix(self, p));
         let suppress = v.inst.conf.suppress_duplicates || prev.is_some();
         let mut memo: (Entry, Option<u32>) = (Entry::default(), None);
         let mut old_memo: HashMap<Entry, Option<u32>> = HashMap::new();
@@ -627,7 +632,8 @@ impl Group {
                 s
             };
             let had = old.attr != 0;
-            let Some(set) = set else {
+            let room = had || self.p.af.max_prefix_out.is_none_or(|n| self.advertised < n as usize);
+            let Some(set) = set.filter(|_| room) else {
                 if had {
                     // The source never had it.
                     let to = if self.has(old.src) { To::Except(old.src) } else { To::All };
@@ -637,7 +643,7 @@ impl Group {
                 }
                 continue;
             };
-            let same = had && suppress && {
+            let same = new == old && prev.is_none() || had && suppress && {
                 let q = prev.as_ref().unwrap_or(&self.p);
                 let o = if per_prefix {
                     v.export(self, q, d, old).map(|a| sets.add(a))
@@ -837,14 +843,18 @@ impl Engine {
             loop_check: p.conf.as_loop_detection,
             interval: Duration::from_secs(p.conf.adv_interval as u64),
             orf,
+            client_to_client: conf.client_to_client,
+            rr_outbound_policy: conf.rr_outbound_policy,
+            graceful_shutdown: conf.graceful_shutdown,
         };
         // The peer may expect path ids even if we advertise only the best path.
         q.addpath = s.neg.addpath_tx.contains(&f);
         let solo = p.conf.solo || q.orf.is_some();
         q.key = format!(
-            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
+            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
             q.kind, q.af, q.local_as, q.also_as, q.remote_as, q.addr, q.role, q.enc, q.max, q.addpath, q.nh_len, q.enhe,
-            q.llgr, q.lan, q.loop_check, q.interval, q.closed, solo.then_some((id, &q.orf))
+            q.llgr, q.lan, q.loop_check, q.interval, q.closed,
+            (q.client_to_client, q.rr_outbound_policy, q.graceful_shutdown), solo.then_some((id, &q.orf))
         );
         Some((q, patch))
     }
@@ -985,7 +995,12 @@ impl Engine {
     pub(super) fn regroup(&mut self, policies: bool) {
         for i in 0..self.insts.len() {
             for f in FAMILIES {
-                let Some(mut tab) = self.insts[i].tabs[f as usize].take() else { continue };
+                let Some(tab) = self.insts[i].tabs[f as usize].as_ref() else { continue };
+                // Needs the table in place, so it comes first.
+                let ids: Vec<PeerId> = tab.groups.iter().flat_map(|g| g.members.iter().map(|m| m.id)).collect();
+                let mut defaults: HashMap<PeerId, AttrId> =
+                    ids.into_iter().filter_map(|id| Some((id, self.default_originate(id, f)?))).collect();
+                let mut tab = self.insts[i].tabs[f as usize].take().expect("table exists");
                 let mut out: Vec<Group> = vec![];
                 for mut g in std::mem::take(&mut tab.groups) {
                     // Partition the members by their new parameters.
@@ -1025,7 +1040,7 @@ impl Engine {
                             h
                         };
                         h.members = members;
-                        let def = self.default_originate(h.members[0].id, f);
+                        let def = defaults.remove(&h.members[0].id);
                         let def_changed = def != h.default_attr;
                         if let Some(a) = std::mem::replace(&mut h.default_attr, def) {
                             self.release(a, 1);
@@ -1048,6 +1063,9 @@ impl Engine {
                 }
                 tab.groups = out;
                 self.insts[i].tabs[f as usize] = Some(tab);
+                for a in defaults.into_values() {
+                    self.release(a, 1);
+                }
             }
         }
     }
@@ -1142,6 +1160,9 @@ impl Engine {
                 } else {
                     tab.t.remove(d);
                 }
+            }
+            if tab.t.is_empty() && tab.t.slots() > 0 && tab.groups.is_empty() {
+                tab.t = Table::new(f);
             }
             self.insts[i].tabs[f as usize] = Some(tab);
         }
