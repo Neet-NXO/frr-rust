@@ -13,6 +13,7 @@
 mod autorp;
 mod bsr;
 pub mod config;
+mod dense;
 mod gm;
 mod hello;
 mod jp;
@@ -28,6 +29,7 @@ mod sim;
 pub use autorp::{AnnouncedRp, AutoRpState};
 pub use bsr::*;
 pub use config::*;
+pub use dense::{Dense, DenseState};
 pub use gm::*;
 pub use hello::Neighbor;
 pub use msdp::{MsdpState, Peer, PeerState, Sa};
@@ -246,6 +248,8 @@ pub struct Engine {
     dr_set: VifSet,
     /// Interfaces with PIM, as opposed to IGMP or MLD only.
     pim_set: VifSet,
+    /// Interfaces that allow dense mode.
+    dense_set: VifSet,
     heap: BinaryHeap<Reverse<(Ms, Key)>>,
     rng: u64,
 
@@ -286,6 +290,7 @@ impl Engine {
             last_error: None,
             dr_set: 0,
             pim_set: 0,
+            dense_set: 0,
             heap: BinaryHeap::new(),
             rng: seed | 1,
             dirty: vec![],
@@ -445,6 +450,7 @@ impl Engine {
                     let bfd = x.conf.bfd != conf.bfd;
                     x.link = link;
                     x.conf = conf;
+                    self.set_mode(v);
                     if hello {
                         self.hello_now(v);
                         self.elect_dr(v);
@@ -485,6 +491,7 @@ impl Engine {
             gm: None,
             statics: BTreeSet::new(),
         }));
+        self.set_mode(vif);
         if pim {
             self.pim_set |= bit(vif);
             // RFC 7761, 4.3.1: wait up to 5 seconds before the first Hello.
@@ -499,6 +506,15 @@ impl Engine {
         self.settle();
     }
 
+    fn set_mode(&mut self, v: u8) {
+        let c = &self.vif(v).expect("exists").conf;
+        if c.pim && matches!(c.mode, Mode::Dense | Mode::SparseDense) {
+            self.dense_set |= bit(v);
+        } else {
+            self.dense_set &= !bit(v);
+        }
+    }
+
     fn vif_down(&mut self, v: u8) {
         self.send_hello(v, Some(0));
         self.bfd_off(v);
@@ -507,6 +523,7 @@ impl Engine {
         self.io.vif_del(v, x.link.ifindex);
         self.dr_set &= !bit(v);
         self.pim_set &= !bit(v);
+        self.dense_set &= !bit(v);
         self.forget_vif(v);
         self.all_changed = true;
         self.rps_changed = true;
@@ -554,6 +571,12 @@ impl Engine {
             },
             pim::ASSERT => match pim::Assert::decode(body) {
                 Some(m) => self.assert_received(v, src, m),
+                None => x.stats.errors += 1,
+            },
+            pim::GRAFT => self.graft_received(v, src, body),
+            pim::GRAFT_ACK => self.graft_ack_received(v, src, body),
+            pim::STATE_REFRESH => match pim::StateRefresh::decode(body) {
+                Some(m) => self.state_refresh_received(v, src, m),
                 None => x.stats.errors += 1,
             },
             pim::BOOTSTRAP => match pim::Bootstrap::decode(body) {

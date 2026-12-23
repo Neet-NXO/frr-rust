@@ -408,6 +408,7 @@ impl Net {
         }
     }
     /// Shown only when a test fails.
+    #[allow(dead_code)]
     fn dump(&self, s: IpAddr, g: IpAddr) {
         for (i, r) in self.r.iter().enumerate() {
             println!("R{i} vifs {:?}", r.k.borrow().vifs);
@@ -996,4 +997,126 @@ fn msdp_many_sources() {
     assert!(p.sa_tx <= 18, "{}", p.sa_tx);
     assert_eq!(n.r[0].e.msdp.peers[&Net::addr(1, 1)].sources, 700);
     assert_eq!(n.sas(1).len(), 1000);
+}
+
+fn dense(e: &mut Engine) {
+    for n in e.links.values().map(|l| l.name.clone()).collect::<Vec<_>>() {
+        e.configure_if(&n, |c| c.mode = Mode::SparseDense);
+    }
+}
+
+#[test]
+fn dense_mode() {
+    let mut n = Net::new(LINE, dense);
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    // The first packets go to all routers, but not to links without anybody.
+    // (The very first waits in the kernel for the route to the source.)
+    n.data(1, s, g);
+    let first = n.data(1, s, g);
+    assert_eq!(first, BTreeMap::from([(2, 1), (3, 1)]));
+    n.run(1000);
+    assert_eq!(n.r[2].e.find(s, g).unwrap().dm.as_ref().unwrap().state, DenseState::Pruned);
+    assert!(n.data(1, s, g).is_empty());
+    n.members(4, g, Member::Include);
+    n.run(100);
+    smooth(&n.stream(1, s, g, 300), 4);
+    n.members(4, g, Member::None);
+    n.run(5_000);
+    assert!(n.data(1, s, g).is_empty());
+    // State Refreshes keep the Prunes, without new floods.
+    assert!(n.stream(1, s, g, 1000).iter().all(|d| d.is_empty()));
+    // And whoever changes its mind is still known.
+    n.members(4, g, Member::Include);
+    n.run(100);
+    smooth(&n.stream(1, s, g, 10), 4);
+    n.members(3, g, Member::Include);
+    n.members(4, g, Member::None);
+    n.run(100);
+    smooth(&n.stream(1, s, g, 10), 3);
+    n.members(3, g, Member::None);
+    // An RP makes it a sparse group.
+    for r in &mut n.r {
+        rp(1)(&mut r.e);
+        r.e.rps_changed();
+        r.e.settle();
+    }
+    n.members(4, g, Member::Include);
+    n.run(1000);
+    n.stream(1, s, g, 5);
+    smooth(&n.stream(1, s, g, 10), 4);
+    for r in &mut n.r {
+        r.e.conf.rps.clear();
+        r.e.rps_changed();
+        r.e.settle();
+    }
+    n.run(5_000);
+    n.stream(1, s, g, 40);
+    smooth(&n.stream(1, s, g, 10), 4);
+    // The source stops: nothing is left.
+    n.members(4, g, Member::None);
+    n.run(900_000);
+    assert!(n.r.iter().all(|r| r.e.groups.is_empty()), "{:?}", n.r.iter().map(|r| r.e.groups.len()).collect::<Vec<_>>());
+}
+
+/// Two routers between the source and a link: only one may forward. A third
+/// router on it prunes, the fourth objects.
+#[test]
+fn dense_mode_on_a_lan() {
+    let mut n = Net::new(&[&[1, 2], &[1, 2], &[2, 3], &[2, 4]], dense);
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.members(3, g, Member::Include);
+    n.stream(1, s, g, 5);
+    let l = n.stream(1, s, g, 400);
+    smooth(&l, 3);
+    assert!(l.iter().all(|d| d[&2] == 1), "{l:?}");
+    n.members(3, g, Member::None);
+    n.run(5_000);
+    let l = n.stream(1, s, g, 400);
+    assert!(l.iter().all(|d| d.is_empty()), "{l:?}");
+    n.members(4, g, Member::Include);
+    n.run(100);
+    let l = n.stream(1, s, g, 100);
+    smooth(&l[5..], 4);
+}
+
+/// Packets go round a ring in both directions.
+#[test]
+fn dense_mode_in_a_ring() {
+    ring(false);
+    ring(true);
+}
+fn ring(pointopoint: bool) {
+    let mut n = Net::new(&[&[1, 2, 5], &[2, 3], &[3, 4], &[4, 5, 6]], |e| {
+        dense(e);
+        for mut l in e.links.values().filter(|l| (2..=5).contains(&l.ifindex)).cloned().collect::<Vec<_>>() {
+            l.pointopoint = pointopoint;
+            e.link(l);
+        }
+    });
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.members(6, g, Member::Include);
+    n.stream(1, s, g, 10);
+    let l = n.stream(1, s, g, 300);
+    smooth(&l, 6);
+    let all: u32 = l.iter().flat_map(|d| d.values()).sum();
+    let runs: Vec<_> = l.iter().map(|d| format!("{d:?}")).collect();
+    let mut runs: Vec<_> = runs.chunk_by(|a, b| a == b).map(|c| (c.len(), &c[0])).collect();
+    runs.truncate(20);
+    assert!(all < 2 * 300 + 30, "{all} {runs:#?}");
+    // The short way breaks.
+    n.down.insert(5);
+    n.r[0].ifs[2].up = false;
+    n.r[3].ifs[1].up = false;
+    for r in [0, 3] {
+        let mut l = n.r[r].ifs.iter().find(|i| i.ifindex == 5).unwrap().clone();
+        l.pointopoint = pointopoint;
+        n.r[r].e.link(l);
+    }
+    n.reroute();
+    n.run(5_000);
+    n.stream(1, s, g, 40);
+    smooth(&n.stream(1, s, g, 60), 6);
 }

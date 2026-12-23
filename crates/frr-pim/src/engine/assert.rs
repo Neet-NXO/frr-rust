@@ -28,6 +28,11 @@ impl Engine {
     fn conditions(&self, s: Option<IpAddr>, g: IpAddr) -> Conditions {
         let none = Conditions { could: 0, tracking: 0, metric: Metric::INFINITE };
         let Some(e) = self.groups.get(&g) else { return none };
+        if let (Kind::Dense, Some(s)) = (e.kind, s) {
+            let Some(x) = e.sources.get(&s) else { return none };
+            let metric = Metric { rpt: false, pref: x.rpf.distance as u32, metric: x.rpf.metric };
+            return Conditions { could: (self.dense_set | self.dense_wanted(s, g)) & !x.rpf.set(), tracking: self.dense_set, metric };
+        }
         let empty = Star::default();
         let st = e.star.as_deref().unwrap_or(&empty);
         let rpf_rp = e.rpf.set();
@@ -91,6 +96,9 @@ impl Engine {
         let Some(x) = self.vif(v) else { return };
         let at = self.now + x.conf.assert_interval as Ms;
         self.set_assert(s, g, Assert { vif: v, won: false, winner, metric, at, since: self.now });
+        if let (Some(s), Some(Kind::Dense)) = (s, self.groups.get(&g).map(|e| e.kind)) {
+            self.dense_lost(v, winner, s, g);
+        }
     }
     fn set_assert(&mut self, s: Option<IpAddr>, g: IpAddr, a: Assert) {
         let l = self.asserts(s, g);

@@ -95,6 +95,7 @@ impl Engine {
             self.hello_now(v);
             self.bfd_one(v, src);
             self.bsm_to_neighbor(v, src);
+            self.dense_neighbor(v);
             if restarted {
                 self.neighbor_restarted(v, src);
             }

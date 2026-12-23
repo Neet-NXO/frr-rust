@@ -20,6 +20,8 @@ pub struct Down {
     /// When a Prune received takes effect. 0: none was.
     pub prune_at: Ms,
     pub since: Ms,
+    /// Holdtime of the last Prune (dense mode).
+    pub hold: u16,
 }
 
 /// A local member's interest.
@@ -91,7 +93,7 @@ pub struct Sg {
     pub kat: Ms,
     /// Keeps an entry without any interest, so that the kernel stops asking.
     pub idle: Ms,
-    poll_at: Ms,
+    pub(super) poll_at: Ms,
     pub counters: Counters,
     /// SPTbit: packets are taken from the shortest path tree.
     pub spt: bool,
@@ -103,6 +105,8 @@ pub struct Sg {
     pub(super) tunneled: bool,
     /// While Registers for it arrive.
     pub(super) registered: Ms,
+    /// Dense mode.
+    pub dm: Option<Box<Dense>>,
     /// Known from MSDP.
     pub msdp: bool,
     // Computed.
@@ -205,15 +209,15 @@ impl Sg {
     }
     fn deadline(&self) -> Ms {
         let d = self.rpt.iter().map(down_deadline);
-        d.chain([self.e.deadline(), self.rpt_at, self.kat, self.idle, self.poll_at, self.reg_at, self.registered]).filter(|t| *t != 0).min().unwrap_or(0)
+        d.chain([self.e.deadline(), self.rpt_at, self.kat, self.idle, self.poll_at, self.reg_at, self.registered]).chain(self.dm.iter().flat_map(|d| d.deadline())).filter(|t| *t != 0).min().unwrap_or(0)
     }
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.e.is_empty() && self.exclude == 0 && self.rpt.is_empty() && self.kat == 0 && self.idle == 0 && !self.msdp
     }
 }
 
 /// How often the kernel is asked if a source still sends.
-const POLL: Ms = 30_000;
+pub(super) const POLL: Ms = 30_000;
 
 impl Engine {
     /// The state of a group, made if necessary.
@@ -362,7 +366,7 @@ impl Engine {
 
     /// The upstream state machine of an entry: compare what is desired with what
     /// the neighbors know.
-    fn upstream(&mut self, s: Option<IpAddr>, g: IpAddr, desired: bool, to: Option<(u8, IpAddr)>) {
+    pub(super) fn upstream(&mut self, s: Option<IpAddr>, g: IpAddr, desired: bool, to: Option<(u8, IpAddr)>) {
         let next = to.map_or(0, |t| self.next_join(t.0));
         let now = self.now;
         let soon = match to {
@@ -412,7 +416,7 @@ impl Engine {
         }
     }
 
-    fn install(&mut self, s: Option<IpAddr>, g: IpAddr, mfc: Option<(u8, VifSet)>) {
+    pub(super) fn install(&mut self, s: Option<IpAddr>, g: IpAddr, mfc: Option<(u8, VifSet)>) {
         let src = s.unwrap_or(self.any());
         let Some(e) = self.entry_mut(s, g) else { return };
         if e.mfc == mfc {
@@ -433,7 +437,7 @@ impl Engine {
     }
 
     /// Put an entry into the timer queue, unless it already is there early enough.
-    fn arm(&mut self, s: Option<IpAddr>, g: IpAddr) {
+    pub(super) fn arm(&mut self, s: Option<IpAddr>, g: IpAddr) {
         let Some(x) = self.groups.get_mut(&g) else { return };
         let (e, at) = match s {
             None => match &mut x.star {
@@ -503,7 +507,7 @@ impl Engine {
                 self.arm(None, g);
             }
         }
-        if changed {
+        if changed || kind == Kind::Dense {
             let (e, dirty) = (self.groups.get_mut(&g).expect("exists"), &mut self.dirty);
             e.sources.iter_mut().for_each(|(s, x)| x.mark(*s, g, dirty));
         }
@@ -532,7 +536,11 @@ impl Engine {
             x.native = false;
         }
         x.rpf = rpf;
+        self.find_mut(s, g).expect("exists").e.dirty = false;
         self.check_asserts(Some(s), g);
+        if self.groups[&g].kind == Kind::Dense {
+            return self.recompute_dense(s, g);
+        }
 
         let e = self.groups.get_mut(&g).expect("exists");
         let (rp, me, kind, blocked, rp_rpf, star_up) = (e.rp, e.rp_is_me, e.kind, e.blocked, e.rpf, e.upstream());
@@ -540,6 +548,10 @@ impl Engine {
         let star = e.star.as_deref().filter(|_| kind == Kind::Asm).unwrap_or(&none);
         let x = e.sources.get_mut(&s).expect("exists");
         x.e.dirty = false;
+        if x.dm.take().is_some() && x.rpf.connected && x.kat == 0 {
+            // It was dense until now. The source sends, others have to know.
+            x.kat = x.idle;
+        }
 
         let losers = x.e.losers();
         let ours = x.e.responsible(dr);
@@ -608,12 +620,16 @@ impl Engine {
         }
         self.install(Some(s), g, iif.filter(|_| !gone).map(|i| (i, oifs)));
         if gone {
-            self.groups.get_mut(&g).expect("exists").sources.remove(&s);
-            self.untrack(s);
-            self.drop_group_if_empty(g);
+            self.remove_sg(s, g);
         } else {
             self.arm(Some(s), g);
         }
+    }
+
+    pub(super) fn remove_sg(&mut self, s: IpAddr, g: IpAddr) {
+        self.groups.get_mut(&g).expect("exists").sources.remove(&s);
+        self.untrack(s);
+        self.drop_group_if_empty(g);
     }
 
     // ---- Timers ----
@@ -666,11 +682,13 @@ impl Engine {
         x.e.queued = 0;
         let (mut changed, pruned) = Self::expire_joins(&mut x.e.joins, now);
         let due = x.e.join_at != 0 && x.e.join_at <= now;
+        let mut in_effect = vec![];
         // A pending prune becomes one, the others expire.
         for d in &mut x.rpt {
             if d.prune_at != 0 && d.prune_at <= now {
                 d.prune_at = 0;
                 changed = true;
+                in_effect.push(d.vif);
             }
         }
         let n = x.rpt.len();
@@ -694,6 +712,10 @@ impl Engine {
             }
         }
         pruned.into_iter().for_each(|v| self.prune_echo(v, Some(s), g));
+        if self.groups[&g].kind == Kind::Dense {
+            in_effect.into_iter().for_each(|v| self.prune_echo(v, Some(s), g));
+            self.dense_timer(s, g);
+        }
         self.assert_timers(Some(s), g);
         if due {
             self.refresh_join(Some(s), g);
@@ -727,13 +749,17 @@ impl Engine {
         if !active {
             return;
         }
+        let dense = x.dm.is_some();
         if x.kat != 0 {
             x.kat = x.kat.max(now + life);
-        } else if wanted {
+        } else if wanted || x.rpf.connected && !dense {
             x.kat = now + life;
             self.touch(s, g);
         } else if x.idle != 0 {
             x.idle = now + life;
+        }
+        if dense {
+            self.dense_active(s, g);
         }
     }
 
@@ -772,6 +798,9 @@ impl Engine {
         if self.vif(v).is_none() || !self.routable(s, g) || self.filtered(v, s, g) {
             return;
         }
+        if self.vif(v).is_some_and(|x| x.conf.mode == Mode::Ssm) && !self.is_ssm(g) {
+            return;
+        }
         let life = self.conf.keep_alive as Ms * 1000;
         let now = self.now;
         self.sg(s, g).idle = now + life;
@@ -788,6 +817,9 @@ impl Engine {
         }
         self.data(v, s, g);
         self.settle();
+        if self.kind_of(g) == Kind::Dense {
+            self.dense_wrong_vif(v, s, g);
+        }
         self.data_on_oif(v, s, g);
         self.settle();
     }

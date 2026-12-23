@@ -37,7 +37,13 @@ impl Engine {
     }
 
     pub fn kind_of(&self, g: IpAddr) -> Kind {
-        if self.is_ssm(g) { Kind::Ssm } else { Kind::Asm }
+        if self.is_ssm(g) {
+            Kind::Ssm
+        } else if self.is_dense(g) {
+            Kind::Dense
+        } else {
+            Kind::Asm
+        }
     }
 
     pub fn rp_for(&self, g: IpAddr) -> Option<IpAddr> {

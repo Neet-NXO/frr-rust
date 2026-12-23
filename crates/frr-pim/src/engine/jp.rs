@@ -76,7 +76,8 @@ impl Engine {
         if let Some((j, rp)) = p.star {
             add(j, rp, SPARSE | WC | RPT);
         }
-        p.sg.iter().for_each(|(s, j)| add(*j, *s, SPARSE));
+        let sparse = if e.is_some_and(|e| e.kind == Kind::Dense) { 0 } else { SPARSE };
+        p.sg.iter().for_each(|(s, j)| add(*j, *s, sparse));
         p.rpt.iter().for_each(|(s, j)| add(*j, *s, SPARSE | RPT));
         m
     }
@@ -188,6 +189,11 @@ impl Engine {
             filter.as_ref().is_none_or(|f| e.filters.route_map(f, s, g, &ifname).unwrap_or(false))
                 && !e.filtered(v, s, g)
         };
+        if kind == Kind::Dense {
+            m.joins.iter().filter(|j| j.flags & (WC | RPT) == 0).for_each(|j| self.dense_join(v, j.addr, g));
+            m.prunes.iter().filter(|p| p.flags & (WC | RPT) == 0).for_each(|p| self.dense_prune(v, p.addr, g, hold, wait));
+            return;
+        }
         // RFC 7761, 4.5.3: a Join(*,G) ends all (S,G,rpt) state that the message
         // does not renew.
         let star_join = m.joins.iter().any(|s| s.flags & WC != 0 && self.rp_matches(v, g, s.addr));
@@ -265,7 +271,7 @@ impl Engine {
                     let x = self.sg(p.addr, g);
                     match x.rpt.iter_mut().find(|d| d.vif == v) {
                         Some(d) => d.expires = d.expires.max(expires),
-                        None => x.rpt.push(Down { vif: v, expires, prune_at: if wait == 0 { 0 } else { now + wait }, since: now }),
+                        None => x.rpt.push(Down { vif: v, expires, prune_at: if wait == 0 { 0 } else { now + wait }, since: now, hold }),
                     }
                     self.touch(p.addr, g);
                 }
@@ -298,6 +304,11 @@ impl Engine {
     fn jp_for_other(&mut self, v: u8, to: IpAddr, hold: u16, m: JpGroup) {
         let (now, g) = (self.now, m.group);
         let Some(to) = self.neighbor_with(v, to) else { return };
+        if self.kind_of(g) == Kind::Dense {
+            m.prunes.iter().for_each(|p| self.dense_overheard((v, to), p.addr, g, false));
+            m.joins.iter().for_each(|j| self.dense_overheard((v, to), j.addr, g, true));
+            return;
+        }
         let period = self.join_period(v);
         let suppress = (period + period * (100 + self.random(301)) / 1000).min(hold as Ms * 1000);
         let each = |e: &mut Engine, l: &[JpSource], joins: bool| {
@@ -383,7 +394,7 @@ fn join(l: &mut Vec<Down>, v: u8, expires: Ms, now: Ms) -> bool {
             false
         }
         None => {
-            l.push(Down { vif: v, expires, prune_at: 0, since: now });
+            l.push(Down { vif: v, expires, prune_at: 0, since: now, hold: 0 });
             true
         }
     }
