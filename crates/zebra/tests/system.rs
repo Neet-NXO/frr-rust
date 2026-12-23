@@ -1263,3 +1263,53 @@ fn flowspec() {
     drop(z);
     assert!(!r.run(|| String::from_utf8(Command::new("nft").args(["list", "tables"]).output().unwrap().stdout).unwrap()).contains("frr"));
 }
+
+/// Two routers find each other, as for BGP without configured addresses, and a
+/// host configures itself.
+#[test]
+fn router_advertisements() {
+    if !isolate() || !have_v6() {
+        return;
+    }
+    let (b, host) = (Ns::new(), Ns::new());
+    b.cable("a0", "b0");
+    host.cable("a1", "eth0");
+    host.run(|| std::fs::write("/proc/sys/net/ipv6/conf/eth0/accept_ra", "2").unwrap());
+    let (_za, a) = start();
+    conf(&a, "ipv6 forwarding\ninterface a1\n ipv6 address 2001:db8:1::1/64\n ipv6 nd ra-interval 5\n ipv6 nd mtu 1400\n ipv6 nd prefix 2001:db8:9::/64 1000 500\n no ipv6 nd suppress-ra");
+    let (zb, hb) = run_there(&b, "ipv6 forwarding");
+    let (ca, ea) = bgp(&a);
+    let (cb, _eb) = bgp(&hb);
+    let (i, ib) = (net_index("a0"), b.run(|| net_index("b0")));
+    ca.set_advertise(i, true).unwrap();
+    cb.set_advertise(ib, true).unwrap();
+    let RibEvent::RouterNeighbor { addr, mac, .. } = event(&ea, "router", |e| matches!(e, RibEvent::RouterNeighbor { ifindex, up: true, .. } if *ifindex == i)) else { unreachable!() };
+    assert!(b.run(|| ip("addr show b0")).contains(&addr.to_string()));
+    assert!(mac.is_some());
+    // Also for those who come later.
+    let (ospf, eo) = client(&a, Proto::Ospf6);
+    ospf.set_advertise(i, true).unwrap();
+    event(&eo, "known router", |e| matches!(e, RibEvent::RouterNeighbor { up: true, .. }));
+    // Routes through it.
+    let mut r = RouteBatch::new(VrfId::DEFAULT);
+    let x = r.attrs(RouteAttrs::new(NextHopGroup::new(vec![NextHop { ifindex: i, ..NextHop::gateway(addr.into()) }], false), 20));
+    r.add(p("20.0.0.0/8"), x);
+    ca.submit(r).unwrap();
+    eventually("IPv4 route over IPv6", || ip("route show 20.0.0.0/8").contains(&format!("via inet6 {addr} dev a0")));
+
+    eventually("host addresses", || {
+        let t = host.run(|| ip("-6 addr show eth0"));
+        t.contains("2001:db8:1:0:") && t.contains("2001:db8:9:0:")
+    });
+    let r = host.run(|| ip("-6 route"));
+    assert!(r.contains("default via fe80:"), "{r}");
+    assert_eq!(host.run(|| std::fs::read_to_string("/proc/sys/net/ipv6/conf/eth0/mtu").unwrap()).trim(), "1400");
+    let c = a.run("show running-config").unwrap();
+    assert!(c.contains(" no ipv6 nd suppress-ra\n ipv6 nd ra-interval 5\n ipv6 nd mtu 1400\n ipv6 nd prefix 2001:db8:9::/64 1000 500"), "{c}");
+
+    // It says goodbye.
+    drop((cb, hb, zb));
+    event(&ea, "router gone", |e| matches!(e, RibEvent::RouterNeighbor { up: false, .. }));
+    conf(&a, "interface a1\n ipv6 nd suppress-ra");
+    eventually("no default route any more", || !host.run(|| ip("-6 route")).contains("default"));
+}

@@ -47,6 +47,9 @@ impl<K: Ord + Clone, V: Clone + PartialEq> Owned<K, V> {
     pub fn get(&self, k: &K) -> Option<&V> {
         self.0.get(k)?.first().map(|o| &o.1)
     }
+    pub fn owners(&self, k: &K) -> Vec<Proto> {
+        self.0.get(k).map_or(vec![], |e| e.iter().map(|o| o.0 .0).collect())
+    }
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&K, &V)> {
         self.0.iter().filter_map(|(k, e)| Some((k, &e.first()?.1)))
     }

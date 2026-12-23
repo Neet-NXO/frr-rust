@@ -14,6 +14,7 @@ mod mpls;
 mod flow;
 mod owned;
 pub mod pbr;
+mod ra;
 mod srv6;
 
 use crate::config::*;
@@ -100,6 +101,7 @@ enum Cmd {
     Set(Proto, Set),
     Hold(Proto, Duration),
     Sweep(Proto),
+    Router(ra::Heard),
     Stop,
 }
 
@@ -120,6 +122,7 @@ enum Set {
     EsDf(Esi, Option<bool>),
     Sid(Ipv6Addr, Option<SidAction>),
     Flows(u32, Option<Vec<FlowRule>>),
+    Advertise(u32, Option<()>),
 }
 
 #[derive(Default)]
@@ -133,6 +136,7 @@ struct Owners {
     es_df: Owned<Esi, bool>,
     sids: Owned<Ipv6Addr, (Proto, SidAction)>,
     flows: Owned<u32, Vec<FlowRule>>,
+    adv: Owned<u32, ()>,
 }
 
 /// What a protocol left behind for its next connection.
@@ -293,6 +297,9 @@ impl RibClient for Client {
     fn set_flows(&self, vrf: VrfId, rules: Vec<FlowRule>) -> Result<(), RibClosed> {
         self.set(Set::Flows(vrf.0, (!rules.is_empty()).then_some(rules)))
     }
+    fn set_advertise(&self, ifindex: u32, on: bool) -> Result<(), RibClosed> {
+        self.set(Set::Advertise(ifindex, on.then_some(())))
+    }
 }
 impl Client {
     fn set(&self, s: Set) -> Result<(), RibClosed> {
@@ -424,6 +431,8 @@ struct Server {
     evpn: evpn::Evpn,
     srv6: srv6::Srv6,
     pbr: pbr::Pbr,
+    ra: ra::Ra,
+    handle: Handle,
     /// Packet filters have to be written again.
     filters_dirty: bool,
     filters: filter::Filters,
@@ -473,7 +482,7 @@ impl Server {
         let (dp_tx, dp_rx) = channel();
         let dp_pid = dp.pid;
         // Must not keep the queue alive, or a lost RIB would not be noticed.
-        let h = handle;
+        let (h, h2) = (handle.clone(), handle);
         let dp_thread = std::thread::Builder::new().name("dplane".into()).spawn(move || {
             dplane::run(dp, dp_rx, |d| {
                 let _ = h.send(Cmd::Done(d));
@@ -486,7 +495,7 @@ impl Server {
             net: Net::default(), net_dirty: true, conf: Config::default(), ifs: HashMap::new(), vrf_gone: HashMap::new(), speeds: HashMap::new(),
             rib: Rib::new(range), connected: HashSet::new(), statics: BTreeMap::new(),
             foreign: HashMap::new(), foreign_nh: HashMap::new(), touched: vec![],
-            clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), held_down: HashSet::new(), label_room: 0, holds: BTreeMap::new(), evpn: Default::default(), srv6: Default::default(), pbr: Default::default(), filters_dirty: false, filters: Default::default(), sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
+            clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), held_down: HashSet::new(), label_room: 0, holds: BTreeMap::new(), evpn: Default::default(), srv6: Default::default(), pbr: Default::default(), ra: Default::default(), handle: h2, filters_dirty: false, filters: Default::default(), sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
             resync_at: None, foreign_audit_at: None, retry_at: None, retry_delay: RETRY, sweep_at: None,
             old_range: 1 - range, since_trim: 0,
         };
@@ -664,13 +673,10 @@ impl Server {
 
     fn stop(&mut self) {
         self.dp_tx = None;
-        // The kernel thread may be waiting for room in our queue.
-        while self.dp_thread.as_ref().is_some_and(|t| !t.is_finished()) {
-            let _ = self.rx.recv_timeout(Duration::from_millis(10));
-        }
         if let Some(t) = self.dp_thread.take() {
-            let _ = t.join();
+            self.wait_for(t);
         }
+        self.stop_ra();
         if !self.opt.retain {
             if let Ok(all) = dump_nexthops(&mut self.ctl) {
                 self.sweep_nexthops(&all);
@@ -686,6 +692,14 @@ impl Server {
                 self.apply_protodown(i);
             }
         }
+    }
+
+    /// Wait for a thread that may in turn be waiting for room in our queue.
+    fn wait_for(&mut self, t: std::thread::JoinHandle<()>) {
+        while !t.is_finished() {
+            let _ = self.rx.recv_timeout(Duration::from_millis(5));
+        }
+        let _ = t.join();
     }
 
     /// Delete the next hop objects of the previous run, and so its routes.
@@ -766,6 +780,7 @@ impl Server {
                 };
                 (c.sink)(RibEvent::Labels { start, size });
             }
+            Cmd::Router(r) => self.on_router(r),
             Cmd::SetLabels(proto, l) => self.set_labels(proto, l),
             Cmd::Set(proto, s) => self.set(proto, s),
             Cmd::Hold(proto, time) => {
@@ -819,6 +834,12 @@ impl Server {
             Set::EsVteps(e, v) => if self.own.es_vteps.set(who, &e, v) {
                 self.apply_es_vteps(e);
             },
+            Set::Advertise(i, on) => {
+                if on.is_some() && !self.own.adv.owners(&i).contains(&proto) {
+                    self.tell_routers(proto, i);
+                }
+                self.net_dirty |= self.own.adv.set(who, &i, on);
+            }
             Set::Flows(vrf, r) => self.net_dirty |= self.own.flows.set(who, &vrf, r),
             Set::Sid(s, a) => self.net_dirty |= self.own.sids.set(who, &s, a.map(|a| (proto, a))),
             Set::EsDf(e, df) => self.filters_dirty |= self.own.es_df.set(who, &e, df),
@@ -872,6 +893,7 @@ impl Server {
         self.own.es_vteps.purge(doomed).into_iter().for_each(|k| self.apply_es_vteps(k));
         self.net_dirty |= !self.own.sids.purge(doomed).is_empty();
         self.net_dirty |= !self.own.flows.purge(doomed).is_empty();
+        self.net_dirty |= !self.own.adv.purge(doomed).is_empty();
         self.filters_dirty |= !self.own.es_df.purge(doomed).is_empty();
     }
 
@@ -1401,14 +1423,16 @@ impl Server {
         self.sync_statics();
         self.sync_srv6();
         self.sync_pbr();
+        self.sync_ra();
         // Written only if the text has changed.
         self.filters_dirty |= self.own.flows.iter().next().is_some() || self.filters.active();
         self.announce(gone);
     }
 
     /// The other router on a link, if there is just one.
-    fn router_on(&self, _ifindex: u32) -> Option<IpAddr> {
-        None
+    fn router_on(&self, ifindex: u32) -> Option<IpAddr> {
+        let mut r = self.ra.routers.keys().filter(|r| r.0 == ifindex);
+        r.next().filter(|_| r.next().is_none()).map(|r| r.1.into())
     }
 
     fn sync_statics(&mut self) {
@@ -1889,6 +1913,10 @@ impl Server {
                 }
                 Ok(())
             }
+            ["ipv6", "nd", rest @ ..] | ["no", "ipv6", "nd", rest @ ..] => match c.nd.configure(w[0] != "no", rest) {
+                Some(r) => r,
+                None => return Err(CmdError::Unknown),
+            },
             ["pbr-policy", m] => {
                 c.pbr_policy = Some(m.to_string());
                 Ok(())
@@ -2003,6 +2031,7 @@ impl Server {
             }
             ["evpn", rest @ ..] => return self.show_evpn(rest),
             ["pbr", rest @ ..] => return self.show_pbr(rest),
+            ["ipv6", "nd", "ra-interfaces", ..] => return Ok(self.show_ra()),
             ["segment-routing", "srv6", rest @ ..] => return self.show_srv6(rest),
             ["mpls", "table"] => return Ok(self.show_mpls()),
             ["label-table"] => {
