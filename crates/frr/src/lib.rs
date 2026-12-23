@@ -2,6 +2,7 @@
 //! supervises the others: the management ([`host`]) with the configuration and
 //! the command line, and one per protocol ([`child`]).
 
+pub mod agentx;
 pub mod app;
 pub mod check;
 pub mod child;

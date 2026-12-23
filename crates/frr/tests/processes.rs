@@ -101,6 +101,7 @@ impl Instance for Live {
             }
             "abort" => std::process::abort(),
             "overflow" => drop(writeln!(out, "{}", overflow(0))),
+            "trap" => snmp::trap(snmp::Trap { oid: oid("9"), objects: vec![(oid("1.0"), "x".into())] }),
             "panic" => panic!("in a command"),
             "seen" => writeln!(out, "{}", self.seen.lock().unwrap())?,
             "lots" => {
@@ -112,8 +113,33 @@ impl Instance for Live {
         }
         Ok(())
     }
+    fn mib(&self) -> Option<Arc<dyn snmp::Mib>> {
+        let mut o = snmp::Objects::new(&oid(""));
+        let name = self.name;
+        o.scalar(&[1], move || Some(name.into()));
+        o.table(&[2, 1], Three);
+        (name == "aa").then(|| Arc::new(vec![o]) as _)
+    }
     fn stop(&self, why: Stop) {
         info!("stopped: {why:?}");
+    }
+}
+
+const MIB: &str = "1.3.6.1.4.1.48233.7";
+fn oid(rest: &str) -> Vec<u32> {
+    format!("{MIB}.{rest}").split('.').filter_map(|n| n.parse().ok()).collect()
+}
+struct Three;
+impl snmp::Table for Three {
+    fn columns(&self) -> &[u32] {
+        &[1, 2]
+    }
+    fn next(&self, after: Option<&[u32]>) -> Option<Vec<u32>> {
+        (1..=3).map(|n| vec![n]).find(|i| after.is_none_or(|a| i.as_slice() > a))
+    }
+    fn value(&self, index: &[u32], column: u32) -> Option<snmp::Value> {
+        let n = index.first().filter(|n| (1..=3).contains(*n) && index.len() == 1)?;
+        Some(if column == 1 { snmp::Value::Integer(*n as i32) } else { snmp::Value::Counter64(*n as u64 * 5_000_000_000) })
     }
 }
 
@@ -486,6 +512,64 @@ fn telnet() {
     t.end();
 }
 
+/// With net-snmp's agent, if it is installed.
+fn snmp() {
+    if Run::new("snmpd").arg("-v").output().is_err() || Run::new("snmpbulkwalk").arg("-V").output().is_err() {
+        println!("skipped: no snmpd");
+        return;
+    }
+    let t = Test::new("snmp", CONF);
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let traps = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    traps.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let agent = t.dir.join("agentx");
+    std::fs::write(t.dir.join("snmpd.conf"), format!(
+        "master agentx\nagentXSocket {}\nagentXPerms 0777 0777\nrwcommunity public 127.0.0.1\nagentaddress udp:127.0.0.1:{udp}\ntrap2sink 127.0.0.1:{} public\n",
+        agent.display(), traps.local_addr().unwrap().port())).unwrap();
+    // Not started yet: it is tried again.
+    t.run(&format!("conf t;agentx {}", agent.display()));
+    struct Agent(Child);
+    impl Drop for Agent {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let start = || {
+        Agent(Run::new("snmpd").args(["-f", "-Lf", "/dev/null", "-C", "-c"]).arg(t.dir.join("snmpd.conf"))
+            .env("SNMP_PERSISTENT_DIR", t.dir.join("snmp")).spawn().unwrap())
+    };
+    let d = start();
+    let snmp = |what: &str, args: &[&str]| {
+        let o = Run::new(what).args(["-v2c", "-c", "public", "-On", "-Oe", &format!("127.0.0.1:{udp}")]).args(args).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)
+    };
+    let root = format!(".{MIB}.");
+    let all = format!("{root}1.0 = STRING: \"aa\"\n{root}2.1.1.1 = INTEGER: 1\n{root}2.1.1.2 = INTEGER: 2\n{root}2.1.1.3 = INTEGER: 3\n\
+        {root}2.1.2.1 = Counter64: 5000000000\n{root}2.1.2.2 = Counter64: 10000000000\n{root}2.1.2.3 = Counter64: 15000000000\n");
+    eventually("walk", || snmp("snmpbulkwalk", &[MIB]) == all);
+    assert_eq!(snmp("snmpwalk", &[MIB]), all);
+    assert_eq!(snmp("snmpget", &[&format!("{MIB}.2.1.1.2"), &format!("{MIB}.2.1.1.9")]), format!("{root}2.1.1.2 = INTEGER: 2\n{root}2.1.1.9 = No Such Object available on this agent at this OID\n"));
+    assert!(snmp("snmpset", &[&format!("{MIB}.2.1.1.2"), "i", "7"]).contains("notWritable"));
+    t.run("aa trap");
+    let mut b = [0; 1500];
+    // Those of the agent itself are not meant.
+    let oid = [43, 6, 1, 4, 1, 0x82, 0xf8, 0x69, 7, 9];
+    while !b.windows(oid.len()).any(|w| w == oid) {
+        traps.recv(&mut b).unwrap();
+    }
+    // Another agent, and another process.
+    drop(d);
+    let d = start();
+    eventually("a new agent", || snmp("snmpwalk", &[MIB]) == all);
+    t.run("module restart aa");
+    eventually("a new process", || snmp("snmpwalk", &[MIB]) == all);
+    t.run("conf t;no agentx");
+    eventually("the end", || snmp("snmpwalk", &[MIB]).contains("No Such Object"));
+    drop(d);
+    t.end();
+}
+
 fn signals() {
     let t = Test::new("signals", CONF);
     let log = t.dir.join("log");
@@ -509,7 +593,7 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "-f" || a == "--child") {
         return program();
     }
-    let all: [(&str, fn()); 8] = [
+    let all: [(&str, fn()); 9] = [
         ("protocols_die_alone", protocols_die_alone),
         ("configuration_goes_on_without_a_module", configuration_goes_on_without_a_module),
         ("the_rib_restarts", the_rib_restarts),
@@ -517,6 +601,7 @@ fn main() -> ExitCode {
         ("the_main_process_is_killed", the_main_process_is_killed),
         ("a_check_changes_nothing", a_check_changes_nothing),
         ("telnet", telnet),
+        ("snmp", snmp),
         ("signals", signals),
     ];
     let want: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
