@@ -724,6 +724,14 @@ pub struct Node {
 #[derive(Clone, Debug, Default)]
 pub struct Tree {
     pub nodes: Vec<Node>,
+    /// Hash of the start of a filter rule -> where it was put. Rules can have
+    /// moved since, but one whose hash is missing is not there.
+    rules: std::collections::HashMap<u64, u32>,
+}
+
+fn hash(s: &str) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(s)
 }
 
 type Toks<'a> = Vec<&'a str>;
@@ -810,7 +818,10 @@ fn key_len(t: &[&str]) -> usize {
         ["distance", _, p, ..] if p.contains('/') => 3,
         ["update-delay" | "advertisement-delay", ..] => 1,
         ["import", "vrf", "route-map", ..] => 3,
-        ["ip" | "ipv6", "prefix-list", _, "seq", _, ..] => 5,
+        ["ip" | "ipv6", "prefix-list" | "access-list", _, "seq", _, ..] => 5,
+        ["ip" | "ipv6", "prefix-list", _, "description", ..] | ["ip" | "ipv6", "access-list", _, "remark", ..] => 4,
+        ["access-list", _, "seq", _, ..] => 4,
+        ["access-list", _, "remark", ..] => 3,
         ["hostname", ..] => 1,
         ["set", "as-path" | "extcommunity" | "ipv6" | "ip" | "evpn" | "ipv4" | "vpnv4" | "vpnv6" | "sr-te" | "l3vpn", ..] => 3.min(t.len()),
         ["set", ..] => 2,
@@ -936,7 +947,8 @@ impl Tree {
                     });
                     list.push(Node { line: format!("no {norm}"), sub: vec![] });
                 } else {
-                    let hit = |x: &Node| x.line == norm || x.line.starts_with(&format!("{norm} "));
+                    let more = format!("{norm} ");
+                    let hit = |x: &Node| x.line == norm || x.line.starts_with(&more);
                     if !list.iter().any(hit) {
                         return Err(NOTHING.into());
                     }
@@ -987,8 +999,20 @@ impl Tree {
             };
             // Repeatable neighbour statement: name first, then membership.
             let member = matches!(t[..], ["neighbor", _, "peer-group", _]);
+            // There can be very many rules.
+            let rule = (depth == 0 && matches!(t[..], ["ip" | "ipv6" | "access-list", ..])).then(|| hash(&t[..k].join(" ")));
             let node = Node { line: norm, sub: vec![] };
-            match list.iter().position(same) {
+            let at = match rule.map(|r| self.rules.get(&r)) {
+                None => self.at(path).iter().position(same),
+                Some(None) => None,
+                Some(Some(&i)) if self.nodes.get(i as usize).is_some_and(same) => Some(i as usize),
+                Some(_) => self.nodes.iter().position(same),
+            };
+            if let Some(r) = rule {
+                self.rules.insert(r, at.unwrap_or(self.nodes.len()) as u32);
+            }
+            let list = self.at(path);
+            match at {
                 // The last of these wins, so it must stay in order.
                 Some(i) if t.get(2) == Some(&"send-community") => {
                     list.remove(i);
@@ -1188,7 +1212,7 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
                 (None, Some(l)) => (prefix.len, l),
                 (Some(g), Some(l)) => (g, l),
             };
-            l.0.insert(seq, PrefixRule { permit: *act == "permit", prefix, ge: g, le: l2, any });
+            l.0.insert(seq, PrefixRule { permit: *act == "permit", prefix, ge: g, le: l2, any, wild: None });
         }
         ["access-list", name, rest @ ..] | ["ip" | "ipv6", "access-list", name, rest @ ..] => {
             let v6 = t[0] == "ipv6";
@@ -1197,12 +1221,43 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
                 ["seq", s, r @ ..] => (num(s)?, r),
                 r => (l.0.keys().last().map_or(5, |k| k + 5), r),
             };
-            let [act, pfx, opts @ ..] = rest else { return Err("incomplete access-list".into()) };
-            let any = *pfx == "any";
-            let prefix: Prefix = if any { "0.0.0.0/0" } else { pfx }.parse()?;
-            let max = if prefix.addr.is_ipv4() { 32 } else { 128 };
-            let le = if opts.contains(&"exact-match") { prefix.len } else { max };
-            l.0.insert(seq, PrefixRule { permit: *act == "permit", prefix, ge: prefix.len, le, any });
+            let (act, rest) = match rest {
+                ["remark", ..] => return Ok(true),
+                [act @ ("permit" | "deny"), rest @ ..] if !rest.is_empty() => (act, rest),
+                _ => return Err("incomplete access-list".into()),
+            };
+            let any = rest == ["any"];
+            let mut rule = PrefixRule { permit: *act == "permit", prefix: "0.0.0.0/0".parse()?, ge: 0, le: 128, any, wild: None };
+            match rest {
+                ["any"] => {}
+                [p, opts @ ..] if p.contains('/') => {
+                    rule.prefix = p.parse()?;
+                    rule.ge = rule.prefix.len;
+                    if opts == ["exact-match"] {
+                        rule.le = rule.prefix.len;
+                    } else if let Some(o) = opts.first() {
+                        return Err(format!("unexpected '{o}'"));
+                    }
+                }
+                [proto @ ("ip" | "ipv6"), r @ ..] => {
+                    let v6 = *proto == "ipv6" || v6;
+                    let (a, r) = Wild::parse(v6, r)?;
+                    let (m, r) = Wild::parse(v6, r)?;
+                    if let Some(o) = r.first() {
+                        return Err(format!("unexpected '{o}'"));
+                    }
+                    rule.wild = Some(Box::new((a, Some(m))));
+                }
+                r => {
+                    let host = [&["host"], r].concat();
+                    let (a, r) = Wild::parse(v6, if r.len() == 1 { &host } else { r })?;
+                    if let Some(o) = r.first() {
+                        return Err(format!("unexpected '{o}'"));
+                    }
+                    rule.wild = Some(Box::new((a, None)));
+                }
+            }
+            l.0.insert(seq, rule);
         }
         ["bgp", "as-path", "access-list", name, rest @ ..] => {
             let rest = if let ["seq", _, r @ ..] = rest { r } else { rest };
@@ -2565,5 +2620,44 @@ route-map B permit 10
         assert_eq!(crate::wire::attr::ecomm_string(&a), "RT:65000:1");
         a.med = 6;
         assert!(!c.policies.run("A", &mut a, &mut RmCtx::default()));
+    }
+
+    #[test]
+    fn access_lists() {
+        let t = Tree::parse(
+            "access-list AL remark all kinds\naccess-list AL seq 10 permit 192.0.2.3\naccess-list AL seq 20 permit 192.0.4.0 0.0.0.255\n\
+             access-list AL seq 30 permit ip host 10.0.0.0 host 255.0.0.0\naccess-list AL seq 40 deny 10.1.0.0/16\naccess-list AL seq 50 permit 10.0.0.0/8\n\
+             ipv6 access-list A6 seq 5 permit 2001:db8::/32 exact-match\naccess-list ANY permit any\n",
+        )
+        .unwrap();
+        let (c, w) = t.compile().unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        let ok = |n: &str, p: &str| c.policies.prefix_permitted(&format!("acl:{n}"), &p.parse().unwrap());
+        for (p, want) in [
+            ("192.0.2.3/32", true), ("192.0.2.4/32", false), ("192.0.4.128/25", true), ("192.0.5.0/24", false),
+            ("10.0.0.0/8", true), ("10.1.2.0/24", false), ("10.2.0.0/16", true),
+        ] {
+            assert_eq!(ok("AL", p), want, "{p}");
+        }
+        assert!(ok("A6", "2001:db8::/32") && !ok("A6", "2001:db8::/48"));
+        assert!(ok("ANY", "192.0.2.0/24"));
+        for bad in ["permit", "permit 1.2.3.4 5", "permit 10.0.0.0/8 x", "allow any"] {
+            assert!(Tree::parse(&format!("access-list X {bad}")).unwrap().compile().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn many_filter_rules() {
+        let mut t = Tree::default();
+        let text: String = (0..30_000).map(|i| format!("ip prefix-list L{} seq {i} permit 10.{}.{}.0/24\n", i % 300, i >> 8 & 255, i & 255)).collect();
+        let start = std::time::Instant::now();
+        t.apply(&text).unwrap();
+        t.apply(&text).unwrap();
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        assert_eq!(t.to_text(), text);
+        t.apply("ip prefix-list L7 seq 7 deny any\nno ip prefix-list L3\nip prefix-list L299 seq 299 deny any").unwrap();
+        let o = t.to_text();
+        assert_eq!(o.lines().count(), 29_900);
+        assert_eq!((o.matches(" seq 299 ").count(), o.matches("L299 seq 299 deny any\n").count(), o.matches("L7 seq 7 ").count()), (1, 1, 1));
     }
 }

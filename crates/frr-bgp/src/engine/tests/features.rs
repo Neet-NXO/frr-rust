@@ -292,7 +292,7 @@ fn soft_reconfiguration() {
     assert!(n.cmd("show bgp 10.2.0.0/16").contains("metric 55"));
     n.conf("router bgp 65000\n address-family ipv4 unicast\n no neighbor 10.0.0.11 route-map IN in\n no neighbor 10.0.0.11 prefix-list ONE in");
     let j: serde_json::Value = serde_json::from_str(&n.cmd("show bgp 10.1.0.0/16 json")).unwrap();
-    assert_eq!((&j["paths"][0]["med"], &j["paths"][0]["nexthop"]), (&1.into(), &"10.0.0.11".into()), "original attributes are back");
+    assert_eq!((&j["paths"][0]["metric"], &j["paths"][0]["nexthops"][0]["ip"]), (&1.into(), &"10.0.0.11".into()), "original attributes are back");
     n.finish();
 }
 
@@ -612,14 +612,14 @@ fn outbound_route_filtering() {
     n.send(11, P, "");
     n.send(11, "20.0.0.0/8", "");
     let (id, ep) = (n.sims[&12].id, n.sims[&12].epoch);
-    let rule = crate::policy::PrefixRule { permit: true, prefix: "20.0.0.0/8".parse().unwrap(), ge: 8, le: 8, any: false };
+    let rule = crate::policy::PrefixRule { permit: true, prefix: "20.0.0.0/8".parse().unwrap(), ge: 8, le: 8, any: false, wild: None };
     n.e.handle(Event::Orf { peer: id, epoch: ep, family: V4Unicast, entries: vec![OrfOp::Add { seq: 5, rule }] });
     assert_eq!(n.sims[&12].adj.len(), 0, "waits for the filter");
     n.run();
     assert_eq!(n.sims[&12].adj.keys().collect::<Vec<_>>(), ["20.0.0.0/8"]);
     assert_eq!(n.sims[&13].adj.len(), 2);
     // Another filter: only the difference is sent.
-    let rule = crate::policy::PrefixRule { permit: true, prefix: "10.0.0.0/8".parse().unwrap(), ge: 8, le: 32, any: false };
+    let rule = crate::policy::PrefixRule { permit: true, prefix: "10.0.0.0/8".parse().unwrap(), ge: 8, le: 32, any: false, wild: None };
     n.e.handle(Event::Orf { peer: id, epoch: ep, family: V4Unicast, entries: vec![OrfOp::Clear, OrfOp::Add { seq: 5, rule }] });
     n.run();
     assert_eq!(n.sims[&12].adj.keys().collect::<Vec<_>>(), [P]);
@@ -658,7 +658,7 @@ fn flap_damping() {
     }
     n.send(11, P, "");
     assert_eq!(n.adv(12, P), "-", "suppressed");
-    assert!(n.cmd("show bgp 10.1.0.0/16").contains("damped"));
+    assert!(n.cmd("show bgp 10.1.0.0/16").contains("dampening"));
     // Three half lives later the penalty is below the reuse limit.
     n.e.start -= Duration::from_secs(180);
     n.e.tick();
@@ -687,7 +687,7 @@ fn rpki_changes_apply() {
     assert!(n.cmd("show bgp 10.1.0.0/16").contains("localpref 200"));
     n.e.handle(up(vec![], vec![vrp(1), vrp(65011)]));
     n.run();
-    assert!(n.cmd("show bgp 10.1.0.0/16").contains("localpref 100"));
+    assert!(!n.cmd("show bgp 10.1.0.0/16").contains("localpref"));
     n.finish();
 }
 

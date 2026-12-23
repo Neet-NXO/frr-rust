@@ -5,6 +5,8 @@
 //! indexed by MAC address, IP address and tunnel endpoint; what the RIB has to
 //! know about one of these is selected among all routes found there.
 
+mod show;
+
 use super::vpn::{Copied, NTH, UNICAST};
 use super::*;
 use crate::blob::Blob;
@@ -272,7 +274,7 @@ impl Nlri {
         o
     }
 
-    fn prefix(&self) -> Option<Prefix> {
+    pub fn prefix(&self) -> Option<Prefix> {
         match self.kind {
             Kind::Host { ip: Some(ip), .. } => Prefix::new(ip, if ip.is_ipv4() { 32 } else { 128 }),
             Kind::Prefix { prefix, .. } => Some(prefix),
@@ -986,7 +988,7 @@ impl Engine {
     }
 
     /// The best path among those of several destinations.
-    fn evpn_select(&self, j: usize, paths: &[Path]) -> Option<usize> {
+    fn evpn_select(&self, j: usize, paths: &[Path]) -> decision::Selection {
         let conf = &self.insts[j].conf;
         let peers = |p: PeerId| self.peers[p as usize].as_ref().map_or(decision::LOCAL_PEER, |p| p.info());
         let nexthop = |_: &Path, e: &crate::store::Entry, _: PeerId| self.nhs.list.get(e.nh as usize).map_or((false, 0), |n| (n.ok, n.metric));
@@ -1002,7 +1004,7 @@ impl Engine {
             equal_cluster: false,
             mac: Some(&mac),
         };
-        decision::select(&cx, paths, None, (1, 1), &mut vec![]).best
+        decision::select(&cx, paths, None, (1, 1), &mut vec![])
     }
 
     /// Paths for a host in a network.
@@ -1032,7 +1034,7 @@ impl Engine {
     pub(super) fn evpn_best(&self, j: usize, vni: u32, h: Host) -> (Vec<(DestId, Path)>, Option<usize>) {
         let v = self.evpn_paths(j, vni, h);
         let paths: Vec<Path> = v.iter().map(|x| x.1).collect();
-        let b = self.evpn_select(j, &paths);
+        let b = self.evpn_select(j, &paths).best;
         (v, b)
     }
 

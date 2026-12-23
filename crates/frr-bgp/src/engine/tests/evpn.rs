@@ -305,3 +305,62 @@ exit
     let e = &c.instances[0].evpn;
     assert!(e.all_vni && e.vnis[&10].svi_ip && !e.dup.on && e.advertise[0].as_ref().unwrap().gateway && e.ead_fragment == 5 && e.networks[0].router_mac == M1);
 }
+
+#[test]
+fn show_commands() {
+    let (mut n, _m) = setup("");
+    n.evpn(2, &route(Kind::Host { mac: M1, ip: Some("192.0.2.1".parse().unwrap()), vni: 10, l3: 50 }), Some("rt=65000:10,65000:50 ecomm=0603020000000009"));
+    n.evpn(2, &route(Kind::Flood { ip: vtep(2) }), Some("rt=65000:10"));
+    n.evpn(3, &Route { esi: ES, tag: 0, ..route(Kind::Ead { label: 10 }) }, Some("rt=65000:10"));
+    n.evpn(3, &Route { esi: ES, tag: u32::MAX, ..route(Kind::Ead { label: 0 }) }, Some("rt=65000:10"));
+    let mut bad = String::new();
+    for (c, want) in [
+        ("l2vpn evpn", "Route Distinguisher: "),
+        ("l2vpn evpn summary", "10.0.0.2"),
+        ("l2vpn evpn vni", "Number of L3 VNIs: 1"),
+        ("l2vpn evpn vni 10", "Import Route Target:\n    65000:10\n"),
+        ("l2vpn evpn vni 50", "Tenant VRF: red"),
+        ("l2vpn evpn es", "10.0.0.3(A)"),
+        ("l2vpn evpn es detail", "Remote VNI Count: 1"),
+        ("l2vpn evpn es-evi", "10.0.0.3(EV)"),
+        ("l2vpn evpn es-evi vni 10 detail", "VNI: 10 ESI: "),
+        ("l2vpn evpn es-vrf", "red "),
+        ("l2vpn evpn next-hops", "02:00:00:00:00:09 1"),
+        ("l2vpn evpn import-rt", "Route-target: 0:20"),
+        ("l2vpn evpn vrf-import-rt", "red"),
+        ("vrf red vni", "L3-VNI: 50"),
+        ("l2vpn evpn route type 3", "Displayed 3 prefixes (3 paths)"),
+        ("l2vpn evpn route rd all type macip", "Displayed 1 prefixes"),
+        ("l2vpn evpn route rd all mac 02:00:00:00:00:01 ip 192.0.2.1", "VNI 10/50"),
+        ("l2vpn evpn route esi 00:01:02:03:04:05:06:00:00:07", "Displayed 2 prefixes"),
+        ("l2vpn evpn route vni 10", "Displayed 5 prefixes"),
+        ("l2vpn evpn route vni 10 multicast 10.0.0.2", "best #1"),
+        ("l2vpn evpn route vni all vtep 10.0.0.2", "Displayed 2 prefixes"),
+        ("vni 10", "MAC Table:"),
+        ("vni 10 type 2 mac 02:00:00:00:00:01", "Imported from"),
+        ("vni 10 type 2 ip 192.0.2.1", "Imported from"),
+        ("vni 10 type 1", "Displayed 2 prefixes"),
+        ("l2vpn evpn rt 65000:50", "Displayed 1 prefixes"),
+        ("l2vpn evpn rt 65000:50 exact-match", "No EVPN prefixes"),
+        ("l2vpn evpn 192.0.2.1", "[192.0.2.1]"),
+        ("l2vpn evpn neighbors 10.0.0.2 routes", "Displayed 2 prefixes"),
+        ("l2vpn evpn neighbors 10.0.0.11 advertised-routes", "Total number of prefixes 6"),
+        ("vrf red ipv4", "192.0.2.1/32"),
+        ("vrf red ipv4 192.0.2.1", "Imported from"),
+        ("evpn route", "Displayed 6 prefixes"),
+    ] {
+        let o = n.cmd(&format!("show bgp {c}"));
+        if !o.contains(want) {
+            bad += &format!("{c}: no '{want}' in\n{o}");
+        }
+        let o = n.cmd(&format!("show bgp {c} json"));
+        if serde_json::from_str::<serde_json::Value>(&o).is_err() {
+            bad += &format!("{c} json:\n{o}");
+        }
+    }
+    assert!(bad.is_empty(), "{bad}");
+    assert!(n.cmd("show bgp l2vpn evpn all tags").contains("notag/10"));
+    assert!(n.cmd("show bgp l2vpn evpn all overlay").contains("/02:00:00:00:00:09"));
+    assert!(n.cmd("show bgp l2vpn evpn route bad").contains("Unknown command"));
+    assert!(n.cmd("show bgp l2vpn evpn route rd x").contains("Malformed"));
+}

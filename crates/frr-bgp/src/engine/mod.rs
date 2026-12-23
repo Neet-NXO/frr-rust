@@ -13,6 +13,7 @@ mod labels;
 mod local;
 mod monitor;
 pub mod show;
+mod show_path;
 pub mod srv6;
 mod vpn;
 #[cfg(test)]
@@ -1855,6 +1856,37 @@ impl Engine {
         self.flush_groups(idle);
     }
 
+    /// Single-hop eBGP requires a connected next hop.
+    fn needs_connected(&self, p: PeerId) -> bool {
+        self.peers[p as usize].as_ref().is_some_and(|p| {
+            p.kind == PeerKind::Ebgp && p.conf.ebgp_multihop.is_none() && p.conf.ttl_security.is_none() && !p.conf.disable_connected_check
+                && !self.insts[p.inst].conf.no_connected_check
+        })
+    }
+
+    /// Can the path be used, and how far away is the next hop?
+    fn usable(&self, f: Family, p: &Path, nh: u32, from: PeerId, need_conn: bool) -> (bool, u32) {
+        let nhs = &self.nhs.list;
+        match nhs.get(nh as usize) {
+            _ if f.flowspec() || f == Family::LinkState => (true, 0),
+            // VPN routes are passed on whether or not we could use them.
+            n if f.vpn() && p.peer != LOCAL => (true, n.map_or(0, |n| n.metric)),
+            // Endpoints of tunnels can be anywhere.
+            Some(n) if f == Family::Evpn => (n.ok, n.metric),
+            // Through a gateway in the VRF itself.
+            _ if p.peer == LOCAL && p.path_id >= PID_IMPORT_EVPN && self.store.get(p.attr).nh != NO_NH => {
+                nhs.get(self.store.get(p.attr).nh as usize).map_or((false, 0), |n| (n.ok, n.metric))
+            }
+            Some(n) if n.ok && p.peer == LOCAL && p.path_id >= PID_IMPORT => {
+                let a = &self.store.get(p.attr).attrs;
+                let ok = a.label == 0 || attr::srv6_service(a).is_some() || self.label_path(n, from, a.has(attr::F_GRE));
+                (ok, n.metric)
+            }
+            Some(n) => (n.ok && (n.connected || !need_conn), n.metric),
+            None => (false, 0),
+        }
+    }
+
     fn decide(&mut self, i: usize, f: Family) {
         let mut tab = self.insts[i].tabs[f as usize].take().unwrap();
         let dirty = std::mem::take(&mut tab.dirty);
@@ -1872,33 +1904,9 @@ impl Engine {
         let mut leaks = vec![];
         let mut multi = vec![];
         let infos: Vec<PeerInfo> = self.peers.iter().map(|p| p.as_ref().map_or(decision::LOCAL_PEER, |p| p.info())).collect();
-        // Single-hop eBGP requires a connected next hop.
-        let need_conn: Vec<bool> = self.peers.iter().map(|p| p.as_ref().is_some_and(|p| {
-            p.kind == PeerKind::Ebgp && p.conf.ebgp_multihop.is_none() && p.conf.ttl_security.is_none() && !p.conf.disable_connected_check
-                && !conf.no_connected_check
-        })).collect();
-        let nhs = &self.nhs.list;
+        let need_conn: Vec<bool> = (0..self.peers.len()).map(|p| self.needs_connected(p as PeerId)).collect();
         let peers = |p: PeerId| infos[p as usize];
-        let nexthop = |p: &Path, e: &crate::store::Entry, from: PeerId| {
-            match nhs.get(e.nh as usize) {
-                _ if f.flowspec() || f == Family::LinkState => (true, 0),
-                // VPN routes are passed on whether or not we could use them.
-                n if f.vpn() && p.peer != LOCAL => (true, n.map_or(0, |n| n.metric)),
-                // Endpoints of tunnels can be anywhere.
-                Some(n) if f == Family::Evpn => (n.ok, n.metric),
-                // Through a gateway in the VRF itself.
-                _ if p.peer == LOCAL && p.path_id >= PID_IMPORT_EVPN && self.store.get(p.attr).nh != NO_NH => {
-                    nhs.get(self.store.get(p.attr).nh as usize).map_or((false, 0), |n| (n.ok, n.metric))
-                }
-                Some(n) if n.ok && p.peer == LOCAL && p.path_id >= PID_IMPORT => {
-                    let a = &self.store.get(p.attr).attrs;
-                    let ok = a.label == 0 || attr::srv6_service(a).is_some() || self.label_path(n, from, a.has(attr::F_GRE));
-                    (ok, n.metric)
-                }
-                Some(n) => (n.ok && (n.connected || !need_conn[from as usize]), n.metric),
-                None => (false, 0),
-            }
-        };
+        let nexthop = |p: &Path, e: &crate::store::Entry, from: PeerId| self.usable(f, p, e.nh, from, need_conn[from as usize]);
         // Destination being decided, for the lookups below.
         let cur: std::cell::Cell<(DestId, Option<Prefix>)> = Default::default();
         let origins = std::mem::take(&mut tab.origin);
