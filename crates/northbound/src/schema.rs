@@ -10,7 +10,7 @@ macro_rules! modules {
 }
 
 /// Those with data, or with identities that data can have.
-const IMPLEMENTED: &[(&str, &str)] = modules!["frr-interface" "frr-vrf" "frr-routing" "frr-staticd" "frr-zebra" "frr-filter" "frr-route-map" "frr-affinity-map" "frr-host" "ietf-syslog-types" "frr-logging" "ietf-key-chain" "frr-deviations-ietf-key-chain" "frr-bfdd" "frr-eigrpd" "frr-gmp" "frr-if-rmap" "frr-isisd" "frr-pim" "frr-pim-rp" "frr-pim-candidate" "frr-ripd" "frr-ripngd" "frr-vrrpd" "ietf-routing-types" "ietf-netconf-monitoring"];
+const IMPLEMENTED: &[(&str, &str)] = modules!["frr-interface" "frr-vrf" "frr-routing" "frr-staticd" "frr-zebra" "frr-filter" "frr-route-map" "frr-affinity-map" "frr-host" "ietf-syslog-types" "frr-logging" "ietf-key-chain" "frr-deviations-ietf-key-chain" "frr-bfdd" "frr-eigrpd" "frr-gmp" "frr-if-rmap" "frr-isisd" "frr-pathd" "frr-pim" "frr-pim-rp" "frr-pim-candidate" "frr-ripd" "frr-ripngd" "frr-vrrpd" "ietf-routing-types" "ietf-netconf-monitoring"];
 /// Types and groupings.
 const IMPORTED: &[(&str, &str)] = modules!["frr-nexthop" "frr-route-types" "ietf-srv6-types" "ietf-interfaces" "ietf-netconf-acm"];
 /// As FRR enables them.
