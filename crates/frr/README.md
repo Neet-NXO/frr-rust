@@ -46,6 +46,12 @@ systemd 单元：`tools/frr.service`。
 
 telnet 不加密，不要在不可信的网络上开放。
 
+## SNMP
+
+配置 `agentx` 后，每个协议进程作为 AgentX 子代理连接系统的 SNMP 代理（net-snmp 的 `snmpd`，需要 `master agentx`），断开后自动重连。`agentx PATH` 或 `agentx tcp:地址:端口` 指定其他套接字。只能读取，不能通过 SNMP 修改配置。
+
+模块从 `Instance::mib` 返回自己的 MIB（通常用 `module_api::snmp::Objects` 组成），用 `snmp::trap` 发送通知。内核路由表（IP-FORWARD-MIB）由 `snmpd` 自己提供，这里不重复。
+
 ## 只检查，不生效
 
 `configure private` 里的 `commit check`、`configuration check FILE` 和 `frr -C` 另起一个进程，在独立的网络命名空间里运行全部模块并应用这份配置，因此每条语句由真正执行它的代码判断，进程结束后不留痕迹。命名空间里没有真实的接口和邻居，只在运行时才能发现的问题（例如端口被占用）查不出来。
@@ -69,4 +75,4 @@ telnet 不加密，不要在不可信的网络上开放。
 
 ## 尚未实现
 
-NETCONF/gRPC 等 YANG 接口、SNMP。
+NETCONF/gRPC 等 YANG 接口。各协议的 MIB 见各自的 README。
