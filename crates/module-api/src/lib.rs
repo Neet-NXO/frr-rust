@@ -1,0 +1,162 @@
+//! What a protocol implements to run inside the single `frr` process.
+//!
+//! A protocol is a library crate with a [`Module`]; the host starts it, feeds
+//! it configuration and commands, and restarts it alone if it panics.
+//!
+//! ```ignore
+//! pub struct Rip;
+//! impl Module for Rip {
+//!     fn name(&self) -> &'static str { "rip" }
+//!     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
+//!         let (tx, rx) = channel();
+//!         ctx.spawn("rip", move || engine(rx)).map_err(|e| e.to_string())?;
+//!         Ok(Arc::new(Running { tx }))
+//!     }
+//! }
+//! ```
+//!
+//! Rules:
+//!
+//! * Threads are started with [`Context::spawn`]. Threads of an async runtime
+//!   call [`Context::enter`] first (tokio: `on_thread_start`). That is how a
+//!   panic is traced to its module.
+//! * Every module is always started. Until there is configuration for it, it
+//!   opens no sockets, and starts no threads and allocates no tables it can do without.
+//! * No process-wide side effects: no signal handlers, no `exit`, no
+//!   `#[global_allocator]`, no panic hook, no `chdir`, no `panic = "abort"`.
+//!   Panics are contained; aborts (stack overflow, a panic while unwinding,
+//!   undefined behaviour in `unsafe`) are not and take all protocols down.
+//! * Log with [`error!`], [`warn!`], [`info!`] and [`debug!`].
+
+pub mod config;
+mod context;
+pub mod log;
+mod service;
+
+pub use config::{ConfigLine, Cursor, Section};
+pub use context::{Context, Failure, Setup};
+pub use rib_api;
+pub use service::{Services, Subscription};
+
+use std::fmt;
+use std::io::{self, Write};
+use std::sync::Arc;
+
+/// A protocol that can be started, and started again after a crash.
+pub trait Module: Send + Sync {
+    /// Short and lower case: `bgp`, `ospf6`.
+    fn name(&self) -> &'static str;
+
+    /// Known commands, for completion, abbreviations and help. Commands that
+    /// are missing here still work if typed in full.
+    fn commands(&self) -> &'static [Command] {
+        &[]
+    }
+
+    /// The configuration may change without a command, because it follows the
+    /// system. The host then reads it regularly.
+    fn follows_system(&self) -> bool {
+        false
+    }
+
+    /// Start without configuration. It follows with [`Instance::configure`].
+    fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String>;
+}
+
+/// A running protocol. Methods are called from any thread, also concurrently.
+/// `configure` calls do not overlap.
+pub trait Instance: Send + Sync {
+    /// Change the configuration. `lines` can be a single typed command or a
+    /// whole file; take in all lines first and act on the result once.
+    ///
+    /// Returns one result per line. A line is offered to every module, so
+    /// answer [`CmdError::Unknown`] for whatever is not yours, silently.
+    /// Several modules may accept the same line (`interface`, `route-map`).
+    /// Setting what is already set succeeds. Lines are independent: one that
+    /// fails does not stop the others.
+    fn configure(&self, lines: &[ConfigLine]) -> Vec<Result<(), CmdError>>;
+
+    /// The configuration in effect, in FRR's syntax, without defaults. Given to
+    /// `configure` of a fresh instance it must have the same effect. Objects shared
+    /// with other modules may be included; the host merges equal lines.
+    fn running_config(&self) -> String;
+
+    /// Execute an operational command (`show`, `clear`, `debug`, ...). Runs on
+    /// the caller's thread. Write large output piecemeal instead of collecting it,
+    /// and do not hold locks that routing needs while writing: the reader may be slow.
+    fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError>;
+
+    /// Stop all threads and close all sockets, within a few seconds. After a
+    /// panic this is called too, so it must not wait for a dead thread.
+    fn stop(&self, why: Stop);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// Tell the neighbours goodbye.
+    Shutdown,
+    /// Will be started again at once: use graceful restart where the protocol has it.
+    Restart,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CmdError {
+    /// Not a command of this module.
+    Unknown,
+    /// This module's command, but it cannot be done. Without leading `%`.
+    Failed(String),
+}
+
+impl fmt::Display for CmdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CmdError::Unknown => f.write_str("Unknown command"),
+            CmdError::Failed(s) => f.write_str(s),
+        }
+    }
+}
+impl std::error::Error for CmdError {}
+impl From<String> for CmdError {
+    fn from(s: String) -> CmdError {
+        CmdError::Failed(s)
+    }
+}
+impl From<&str> for CmdError {
+    fn from(s: &str) -> CmdError {
+        CmdError::Failed(s.into())
+    }
+}
+impl From<io::Error> for CmdError {
+    fn from(e: io::Error) -> CmdError {
+        CmdError::Failed(e.to_string())
+    }
+}
+
+/// The syntax of one command, for the command line.
+///
+/// `show ip route [vrf NAME] [<A.B.C.D|A.B.C.D/M|summary>] [json]`
+///
+/// Words with a lower case letter first are keywords, `[...]` is optional and
+/// `<a|b>` a choice; both nest and can hold several words. Anything else is an
+/// argument: `NAME`, `A.B.C.D`, `X:X::X:X/M`, or `(1-255)` for a checked range. A
+/// final `LINE...` takes the rest of the line. Leave out `no`: it is accepted
+/// before any configuration command.
+#[derive(Clone, Copy, Debug)]
+pub struct Command {
+    /// Where it is valid; [`Section::Exec`] for operational commands.
+    pub section: Section,
+    pub syntax: &'static str,
+    pub help: &'static str,
+}
+
+impl Command {
+    pub const fn exec(syntax: &'static str, help: &'static str) -> Command {
+        Command { section: Section::Exec, syntax, help }
+    }
+    pub const fn config(section: Section, syntax: &'static str, help: &'static str) -> Command {
+        Command { section, syntax, help }
+    }
+}
+
+/// Registered in [`Services`] by the module that owns the RIB.
+pub use rib_api::RibService;
