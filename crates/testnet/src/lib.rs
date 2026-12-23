@@ -291,6 +291,7 @@ impl Drop for Frr {
 /// calls into them are made from inside it, since they may start threads.
 pub struct Host {
     ns: String,
+    state: PathBuf,
     /// Zebra is the first.
     mods: Vec<Arc<dyn Instance>>,
     pub services: Services,
@@ -319,6 +320,8 @@ impl Host {
             graceful: Duration::ZERO,
             retain: false,
         };
+        let state = std::env::temp_dir().join(format!("state-{}", ns.name));
+        std::fs::create_dir_all(&state).unwrap();
         let mods = inside(&ns.name, || {
             let start = |m: &&dyn Module| {
                 let f = failures.clone();
@@ -326,7 +329,7 @@ impl Host {
                     module: m.name(),
                     generation: 0,
                     restarted: false,
-                    state_dir: std::env::temp_dir(),
+                    state_dir: state.clone(),
                     services: services.clone(),
                     on_failure: Box::new(move |x| f.lock().unwrap().push(x)),
                 });
@@ -337,6 +340,7 @@ impl Host {
         });
         let h = Host {
             ns: ns.name.clone(),
+            state,
             mods,
             services,
             failures,
@@ -404,6 +408,7 @@ impl Drop for Host {
         for m in self.mods.drain(..).rev() {
             m.stop(Stop::Shutdown);
         }
+        let _ = std::fs::remove_dir_all(&self.state);
         let f = self.failures.lock().unwrap();
         if !std::thread::panicking() {
             assert!(f.is_empty(), "{f:?}");
