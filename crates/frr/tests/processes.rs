@@ -25,6 +25,7 @@ struct Live {
     name: &'static str,
     ctx: Context,
     lines: Mutex<Vec<String>>,
+    lists: Mutex<Vec<String>>,
     /// How often the RIB was there.
     seen: Arc<Mutex<u32>>,
     _keep: Subscription,
@@ -59,7 +60,7 @@ impl Module for Fake {
             ctx.services().watch::<dyn Num>(move |v| *s.lock().unwrap() += v.is_some() as u32)
         };
         info!("started, again: {}", ctx.restarted());
-        Ok(Arc::new(Live { name: self.name, ctx, lines: Mutex::default(), seen, _keep: keep }))
+        Ok(Arc::new(Live { name: self.name, ctx, lines: Mutex::default(), lists: Mutex::default(), seen, _keep: keep }))
     }
 }
 
@@ -70,6 +71,15 @@ impl Instance for Live {
             .map(|l| {
                 let (no, w) = l.words();
                 if l.line == "bfd" {
+                    return Ok(());
+                }
+                // Like the protocols: used, but shown by the core.
+                if w.starts_with(&["ip", "prefix-list"]) {
+                    let mut lists = self.lists.lock().unwrap();
+                    lists.retain(|o| *o != w.join(" "));
+                    if !no {
+                        lists.push(l.line.clone());
+                    }
                     return Ok(());
                 }
                 if l.section() != Section::Bfd || (w[0] != self.name && w[0] != "all") {
@@ -103,6 +113,7 @@ impl Instance for Live {
             "overflow" => drop(writeln!(out, "{}", overflow(0))),
             "trap" => snmp::trap(snmp::Trap { oid: oid("9"), objects: vec![(oid("1.0"), "x".into())] }),
             "panic" => panic!("in a command"),
+            "lists" => writeln!(out, "{}", self.lists.lock().unwrap().join(","))?,
             "seen" => writeln!(out, "{}", self.seen.lock().unwrap())?,
             "lots" => {
                 for n in 0..200_000 {
@@ -289,13 +300,17 @@ fn sorted(t: &str) -> Vec<String> {
 fn protocols_die_alone() {
     let t = Test::new("die", CONF);
     assert_eq!(sorted(&t.conf()), sorted(SHOWN));
+    const LISTS: &str = "ip prefix-list P seq 5 permit 10.0.0.0/8,ip prefix-list Q seq 5 deny any";
+    t.run(&format!("conf t;password x;{}", LISTS.replace(',', ";")));
+    let shown = t.conf();
     let mut before = t.pids();
     for (n, how) in ["boom", "abort", "overflow"].into_iter().enumerate() {
         assert_eq!(t.run(&format!("aa {how}")), "% the process died\n");
         eventually(how, || t.is_new("aa", before[1]) && t.all_up());
         let now = t.pids();
         assert_eq!((now[0], now[2], now[3]), (before[0], before[2], before[3]));
-        assert_eq!(sorted(&t.conf()), sorted(SHOWN));
+        assert_eq!(sorted(&t.conf()), sorted(&shown));
+        assert_eq!(t.run("aa lists"), format!("{LISTS}\n"));
         assert_eq!(t.run("show modules | include ^aa").split_whitespace().nth(4).unwrap(), (n + 1).to_string());
         before = now;
     }
@@ -625,7 +640,7 @@ fn telnet() {
     let port = free_port();
     let t = Test::with("telnet", CONF, &["-P", &port.to_string()]);
     Telnet::new(port).until("Vty password is not set.\r\n");
-    t.run("conf t;password look;enable password change;banner motd line Welcome");
+    assert_eq!(t.run("conf t;password look;enable password change;banner motd line Welcome"), "", "{}", t.log());
     let mut c = Telnet::new(port);
     assert!(c.until("Password: ").contains("Welcome\r\n"));
     c.say("wrong", "Password: ");

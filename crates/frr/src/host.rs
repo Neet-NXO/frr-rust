@@ -369,13 +369,17 @@ impl Host {
             // It was not away; this process was.
             lock(&slot.state).pending.clear();
             self.feed(i, &live, &[])?;
-        } else if !config.is_empty() || !pending.is_empty() {
-            let (mut lines, _) = tree::numbered(&config);
+        } else {
+            // First the lists that it shares with others, which are not in its own text.
+            let mut lines = self.shared_lists(name);
+            let shared = lines.len();
+            lines.extend(tree::numbered(&config).0);
             let own = lines.len();
             lines.extend(pending.into_iter().map(|p| p.line));
             // Not tried again if they are what makes it crash.
             lock(&slot.state).pending.clear();
-            for (n, r) in self.feed(i, &live, &lines)?.into_iter().enumerate().take(lines.len()) {
+            let r = if lines.is_empty() { vec![] } else { self.feed(i, &live, &lines)? };
+            for (n, r) in r.into_iter().enumerate().take(lines.len()).skip(shared) {
                 match r {
                     Err(CmdError::Unknown) if n >= own => {}
                     Err(e) => warn!("{name}: '{}' after the restart: {e}", lines[n].line),
@@ -389,6 +393,18 @@ impl Host {
             let _ = r.ask(Op::Ready, &[]);
         }
         Ok(())
+    }
+
+    /// Prefix lists, access lists, route maps and key chains, for a module that starts.
+    /// `core` has them; what the others give as their configuration refers to them.
+    fn shared_lists(&self, name: &str) -> Vec<ConfigLine> {
+        if name == crate::core::NAME {
+            return vec![];
+        }
+        let mut f = filter::Filters::default();
+        let (mut lines, _) = tree::numbered(&self.core_config());
+        lines.retain(|l| f.configure(l) != Err(CmdError::Unknown));
+        lines
     }
 
     /// Stop a module and let go of it. A module that hangs is left behind.

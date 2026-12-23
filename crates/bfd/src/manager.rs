@@ -8,11 +8,12 @@ use crate::store::{Record, Store};
 use bfd_api::{
     Bfd, BfdClient, BfdClosed, BfdEvent, EventSink, SessionKey, SessionParams, SessionState,
 };
+use filter::Filters;
 use module_api::{
     debug, info, warn, CmdError, Command, ConfigLine, Context, Section, Stop, Subscription,
 };
 use proto_rt::ifaces::{ipv4_of, ipv6_of, is_link_local, link_local_of};
-use proto_rt::{cli, Handle, Ifaces, Keychain, Lazy, Protocol, Rng, SendOpt, Sock, Timers, Watch};
+use proto_rt::{cli, Handle, Ifaces, Lazy, Protocol, Rng, SendOpt, Sock, Timers, Watch};
 use rib_api::{Mac, Prefix, Proto, RibClient, RibEvent, VrfId};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
@@ -144,7 +145,8 @@ enum Token {
 
 pub struct Manager {
     pub conf: Config,
-    pub keys: Keychain,
+    /// Only the key chains are used.
+    pub keys: Filters,
     pub ifaces: Ifaces,
     pub sessions: BTreeMap<u32, Entry>,
     by_peer: HashMap<IpAddr, Vec<u32>>,
@@ -164,6 +166,9 @@ pub struct Manager {
     /// Sessions of the previous process that nobody has asked for yet.
     before: Vec<Record>,
     before_until: Option<Instant>,
+    /// What clients asked for that belongs to a configured peer of the previous
+    /// process, until the configuration is there.
+    waiting: Vec<(u64, SessionKey)>,
     _rib: Arc<dyn RibClient>,
 }
 
@@ -270,7 +275,37 @@ impl Entry {
     }
 }
 
+/// Whether a configured peer, now at `new`, is no longer where its session is.
+fn moved(old: &SessionKey, new: &SessionKey) -> bool {
+    old.vrf != new.vrf || (new.ifindex != 0 && old.ifindex != new.ifindex)
+}
+
 impl Manager {
+    fn assemble(rib: Arc<dyn RibClient>, store: Option<Store>, before: Vec<Record>) -> Manager {
+        Manager {
+            conf: Config::default(),
+            keys: Filters::default(),
+            ifaces: Ifaces::default(),
+            sessions: BTreeMap::new(),
+            by_peer: HashMap::new(),
+            users: BTreeMap::new(),
+            timers: Timers::default(),
+            shared: HashMap::new(),
+            tokens: HashMap::new(),
+            next_token: 0,
+            raw6: None,
+            rng: Rng::from_system(),
+            dirty: false,
+            start: Instant::now(),
+            clock: clock(),
+            store,
+            before_until: (!before.is_empty()).then(|| Instant::now() + RETURN),
+            before,
+            waiting: vec![],
+            _rib: rib,
+        }
+    }
+
     pub fn vrf_of(&self, e: &Entry) -> String {
         e.conf
             .as_ref()
@@ -326,14 +361,25 @@ impl Manager {
             .iter()
             .position(|r| h.is_some() && r.conf == h)
             .or_else(|| {
-                let same = |r: &Record| is_bfd && r.key == *key;
+                // Those of configured peers are not for clients, see `waits`.
+                let same =
+                    |r: &Record| is_bfd && r.key == *key && (conf.is_some() || r.conf.is_none());
                 self.before.iter().position(same)
             })
             .or_else(|| {
-                let fits = |r: &Record| conf.is_none() && compatible(&r.key, key);
+                let fits =
+                    |r: &Record| conf.is_none() && r.conf.is_none() && compatible(&r.key, key);
                 self.before.iter().position(fits)
             })?;
         Some(self.before.swap_remove(i))
+    }
+
+    /// Whether a client has to wait for the configuration, as its session is
+    /// that of a configured peer.
+    fn waits(&self, key: &SessionKey) -> bool {
+        let mut fit = self.before.iter().filter(|r| compatible(&r.key, key));
+        let first = fit.next();
+        first.is_some() && first.into_iter().chain(fit).all(|r| r.conf.is_some())
     }
 
     fn create(&mut self, key: SessionKey, conf: Option<PeerKey>) -> u32 {
@@ -468,6 +514,7 @@ impl Manager {
             self.forget(id);
             self.refresh(id, now);
         }
+        self.wait_no_more(now);
     }
 
     fn close(&mut self, id: u32) {
@@ -525,7 +572,12 @@ impl Manager {
             .collect();
         for p in self.conf.peers.keys().cloned().collect::<Vec<_>>() {
             let (key, bound) = self.resolve(&p);
-            let id = match have.get(&p) {
+            // One that has not begun gives way to that of a client.
+            let old = have.get(&p).filter(|id| {
+                let e = &self.sessions[id];
+                e.bound || e.resume.is_some() || !e.users.is_empty()
+            });
+            let id = match old {
                 Some(id) => *id,
                 None => match self
                     .find(&key)
@@ -533,14 +585,25 @@ impl Manager {
                 {
                     // A client was first.
                     Some(id) => {
-                        self.sessions.get_mut(&id).unwrap().conf = Some(p.clone());
+                        if let Some(old) = have.get(&p) {
+                            self.remove(*old, now);
+                        }
+                        let e = self.sessions.get_mut(&id).unwrap();
+                        e.conf = Some(p.clone());
+                        if key.local.is_some() && e.key.local != key.local {
+                            e.key.local = key.local;
+                            self.close(id);
+                        }
                         id
                     }
-                    None => self.create(key, Some(p)),
+                    None => match have.get(&p) {
+                        Some(id) => *id,
+                        None => self.create(key, Some(p)),
+                    },
                 },
             };
             let e = self.sessions.get_mut(&id).unwrap();
-            if e.key.vrf != key.vrf || (key.ifindex != 0 && e.key.ifindex != key.ifindex) {
+            if moved(&e.key, &key) {
                 e.s.path_down(now);
                 e.key = key;
                 self.close(id);
@@ -549,7 +612,15 @@ impl Manager {
         for id in self.sessions.keys().copied().collect::<Vec<_>>() {
             self.refresh(id, now);
         }
+        self.wait_no_more(now);
         self.open_shared();
+    }
+
+    /// Try again what clients asked for too early.
+    fn wait_no_more(&mut self, now: Instant) {
+        for (user, key) in std::mem::take(&mut self.waiting) {
+            self.attach(user, key, now);
+        }
     }
 
     /// Parameters, sockets and whether the session can run.
@@ -557,7 +628,12 @@ impl Manager {
         let (p, profile) = self.params(id);
         let e = &self.sessions[&id];
         let bound = match &e.conf {
-            Some(c) => self.resolve(c).1,
+            // With an old key it waits for `reconcile`, which is due then.
+            // Bound before that, it would go down there.
+            Some(c) => {
+                let (key, there) = self.resolve(c);
+                there && !moved(&e.key, &key)
+            }
             None => self.exists(&e.key),
         };
         let source = e.key.local.or_else(|| self.source(&e.key));
@@ -776,7 +852,7 @@ impl Manager {
         &mut self,
         id: u32,
         now: Instant,
-        f: impl FnOnce(&mut Session, &Keychain, &mut Vec<Out>),
+        f: impl FnOnce(&mut Session, &Filters, &mut Vec<Out>),
     ) {
         let Some(e) = self.sessions.get_mut(&id) else {
             return;
@@ -857,13 +933,25 @@ impl Manager {
         let Some(u) = self.users.get_mut(&user) else {
             return;
         };
-        let known = u.sessions.insert(key, params).is_some();
-        let id = match self
-            .sessions
-            .iter()
-            .find(|(_, e)| known && e.users.contains(&(user, key)))
+        u.sessions.insert(key, params);
+        self.attach(user, key, now);
+        self.open_shared();
+    }
+
+    /// Give a client the session that it has asked for.
+    fn attach(&mut self, user: u64, key: SessionKey, now: Instant) {
+        if self.waiting.contains(&(user, key)) {
+            return;
+        }
+        let same = self.by_peer.get(&key.peer).into_iter().flatten();
+        let id = match same
+            .copied()
+            .find(|id| self.sessions[id].users.contains(&(user, key)))
         {
-            Some((id, _)) => *id,
+            Some(id) => id,
+            None if self.find(&key).is_none() && self.waits(&key) => {
+                return self.waiting.push((user, key));
+            }
             None => {
                 let id = self.find(&key).unwrap_or_else(|| self.create(key, None));
                 let e = self.sessions.get_mut(&id).unwrap();
@@ -888,13 +976,13 @@ impl Manager {
             }
         };
         self.refresh(id, now);
-        self.open_shared();
     }
 
     fn deregister(&mut self, user: u64, key: &SessionKey, now: Instant) {
         if let Some(u) = self.users.get_mut(&user) {
             u.sessions.remove(key);
         }
+        self.waiting.retain(|x| *x != (user, *key));
         let ids = self.by_peer.get(&key.peer).cloned().unwrap_or_default();
         for id in ids {
             let e = self.sessions.get_mut(&id).unwrap();
@@ -1244,27 +1332,7 @@ impl Protocol for Manager {
         if !before.is_empty() {
             info!("going on with {} sessions", before.len());
         }
-        Ok(Manager {
-            conf: Config::default(),
-            keys: Keychain::default(),
-            ifaces: Ifaces::default(),
-            sessions: BTreeMap::new(),
-            by_peer: HashMap::new(),
-            users: BTreeMap::new(),
-            timers: Timers::default(),
-            shared: HashMap::new(),
-            tokens: HashMap::new(),
-            next_token: 0,
-            raw6: None,
-            rng: Rng::from_system(),
-            dirty: false,
-            start: Instant::now(),
-            clock: clock(),
-            store,
-            before_until: (!before.is_empty()).then(|| Instant::now() + RETURN),
-            before,
-            _rib: rib,
-        })
+        Ok(Manager::assemble(rib, store, before))
     }
 
     fn rib(&mut self, ev: RibEvent, _now: Instant) {
@@ -1409,9 +1477,11 @@ impl Protocol for Manager {
     }
 
     fn configure(&mut self, l: &ConfigLine, _now: Instant) -> Result<(), CmdError> {
-        match self.conf.configure(l) {
-            Err(CmdError::Unknown) => self.keys.configure(l),
-            r => r,
+        let (_, w) = l.words();
+        match l.section() {
+            Section::Top if w.starts_with(&["key", "chain"]) => self.keys.configure(l),
+            Section::KeyChain | Section::Key => self.keys.configure(l),
+            _ => self.conf.configure(l),
         }
     }
 
@@ -1420,7 +1490,7 @@ impl Protocol for Manager {
     }
 
     fn running_config(&self) -> String {
-        self.keys.config() + &self.conf.render()
+        self.conf.render()
     }
 
     fn command(&mut self, line: &str, now: Instant) -> Result<String, CmdError> {
@@ -1496,5 +1566,178 @@ impl Protocol for Manager {
                 self.remove(id, now);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packet::Digest;
+    use crate::session::Saved;
+    use rib_api::{InterfaceInfo, RibClosed, RouteBatch};
+
+    struct NoRib;
+    impl RibClient for NoRib {
+        fn submit(&self, _: RouteBatch) -> Result<(), RibClosed> {
+            Ok(())
+        }
+        fn subscribe(&self, _: rib_api::Subscription) -> Result<(), RibClosed> {
+            Ok(())
+        }
+        fn track_nexthop(&self, _: VrfId, _: IpAddr) -> Result<(), RibClosed> {
+            Ok(())
+        }
+        fn untrack_nexthop(&self, _: VrfId, _: IpAddr) -> Result<(), RibClosed> {
+            Ok(())
+        }
+        fn flush(&self, _: Option<VrfId>) -> Result<(), RibClosed> {
+            Ok(())
+        }
+    }
+
+    fn peer() -> (PeerKey, SessionKey) {
+        let peer = PeerKey {
+            peer: "127.0.0.2".parse().unwrap(),
+            local: Some("127.0.0.1".parse().unwrap()),
+            interface: Some("lo".into()),
+            mode: PeerMode::Bfd,
+            name: None,
+            multihop: false,
+            vrf: "default".into(),
+            srv6: None,
+        };
+        let key = SessionKey {
+            peer: peer.peer,
+            local: peer.local,
+            ifindex: 1,
+            vrf: VrfId::DEFAULT,
+            multihop: false,
+        };
+        (peer, key)
+    }
+
+    fn before(conf: Option<&PeerKey>) -> Manager {
+        let before = Record {
+            key: peer().1,
+            conf: conf.map(hash),
+            port: 50000,
+            s: Saved {
+                discr: 7,
+                remote_discr: 8,
+                remote_diag: 0,
+                remote_mult: 3,
+                remote_min_tx: 1_000_000,
+                remote_min_rx: 1_000_000,
+                remote_min_echo_rx: 0,
+                remote_demand: false,
+                remote_cpi: false,
+                used_tx: 1_000_000,
+                used_rx: 1_000_000,
+                polling: false,
+                since: clock(),
+                seq_tx: 0,
+                how: Digest::Rfc,
+            },
+        };
+        Manager::assemble(Arc::new(NoRib), None, vec![before])
+    }
+
+    fn lo() -> RibEvent {
+        RibEvent::Interface(InterfaceInfo {
+            ifindex: 1,
+            name: "lo".into(),
+            vrf: VrfId::DEFAULT,
+            mtu: 65536,
+            mac: vec![0; 6],
+            admin_up: true,
+            oper_up: true,
+            kind: String::new(),
+            parent: 0,
+            speed: None,
+            loopback: true,
+            broadcast: false,
+            pointopoint: false,
+            multicast: false,
+            addrs: vec![],
+        })
+    }
+
+    /// The new process hears of its interface and its configuration, and what a
+    /// client wants of it, in any order. The session goes on in each.
+    #[test]
+    fn returns_whatever_comes_first() {
+        let (conf, key) = peer();
+        for order in ["cir", "cri", "irc", "icr", "ric", "rci"] {
+            for reconcile in [false, true] {
+                let mut m = before(Some(&conf));
+                let now = Instant::now();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let sink = Box::new(move |e: BfdEvent| tx.send(e).unwrap());
+                m.input(Input::Connect(1, "rip".into(), sink), now);
+                for what in order.chars() {
+                    match what {
+                        'c' => {
+                            m.conf.peers.insert(conf.clone(), Settings::default());
+                            m.apply(now);
+                        }
+                        'i' => m.rib(lo(), now),
+                        _ => {
+                            let k = SessionKey { local: None, ..key };
+                            m.input(Input::Register(1, k, SessionParams::default()), now);
+                        }
+                    }
+                    if reconcile {
+                        m.tick(now);
+                    }
+                }
+                m.tick(now);
+                let ids: Vec<u32> = m.sessions.keys().copied().collect();
+                assert_eq!(ids, [7], "{order}");
+                let e = &m.sessions[&7];
+                assert_eq!((e.s.state, e.key), (SessionState::Up, key), "{order}");
+                assert_eq!(
+                    (e.users.len(), &e.conf),
+                    (1, &Some(conf.clone())),
+                    "{order}"
+                );
+                let told: Vec<_> = rx.try_iter().map(|e| e.state).collect();
+                assert_eq!(told, [SessionState::Up], "{order}");
+            }
+        }
+    }
+
+    /// A peer that is no longer configured does not keep a client waiting for ever.
+    #[test]
+    fn a_client_waits_only_so_long() {
+        let (conf, key) = peer();
+        let mut m = before(Some(&conf));
+        let now = Instant::now();
+        m.input(Input::Connect(1, "rip".into(), Box::new(|_| {})), now);
+        m.rib(lo(), now);
+        m.input(Input::Register(1, key, SessionParams::default()), now);
+        m.tick(now);
+        assert!(m.sessions.is_empty());
+        m.tick(now + RETURN + Duration::from_secs(1));
+        let e = m.sessions.values().next().unwrap();
+        assert_ne!(e.s.discr, 7);
+        assert_eq!((m.sessions.len(), e.bound, e.users.len()), (1, true, 1));
+    }
+
+    /// Without a previous process: one session, even if the client is first.
+    #[test]
+    fn one_session_whatever_comes_first() {
+        let (conf, key) = peer();
+        let mut m = Manager::assemble(Arc::new(NoRib), None, vec![]);
+        let now = Instant::now();
+        m.input(Input::Connect(1, "rip".into(), Box::new(|_| {})), now);
+        let k = SessionKey { local: None, ..key };
+        m.input(Input::Register(1, k, SessionParams::default()), now);
+        m.conf.peers.insert(conf.clone(), Settings::default());
+        m.apply(now);
+        m.rib(lo(), now);
+        m.tick(now);
+        assert_eq!(m.sessions.len(), 1);
+        let e = m.sessions.values().next().unwrap();
+        assert_eq!((&e.conf, e.key.local), (&Some(conf), key.local));
     }
 }
