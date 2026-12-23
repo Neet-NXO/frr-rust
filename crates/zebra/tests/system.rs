@@ -516,3 +516,283 @@ fn converges_after_chaos() {
     drop(c);
     eventually("clean", || !ip("nexthop").contains("group") || ip("nexthop").matches("group").count() == 2);
 }
+
+/// Another network namespace, with a thread that works in it.
+struct Ns {
+    tx: std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>,
+    tid: i32,
+}
+
+impl Ns {
+    fn new() -> Ns {
+        let (tx, rx) = channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::spawn(move || rx.into_iter().for_each(|f| f()));
+        let mut ns = Ns { tx, tid: 0 };
+        ns.tid = ns.run(|| {
+            assert!(isolate());
+            unsafe { libc::gettid() }
+        });
+        ns
+    }
+    #[track_caller]
+    fn run<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = channel();
+        self.tx.send(Box::new(move || drop(tx.send(f())))).unwrap();
+        rx.recv().expect("failed in the other namespace")
+    }
+    /// Connect with a cable: `here` in this namespace, `there` in the other.
+    fn cable(&self, here: &str, there: &str) {
+        ip(&format!("link add {here} type veth peer name {there} netns {}", self.tid));
+        ip(&format!("link set {here} up"));
+        let there = there.to_string();
+        self.run(move || ip(&format!("link set {there} up")));
+    }
+}
+
+fn udp(bind: &str, vrf: Option<&str>) -> std::net::UdpSocket {
+    use std::os::fd::AsRawFd;
+    // Bound to a device first, or the address may not be found.
+    let v6 = bind.starts_with('[');
+    let s = std::net::UdpSocket::bind(if v6 { "[::]:0" } else { "0.0.0.0:0" }).unwrap();
+    let _ = &s;
+    if let Some(v) = vrf {
+        let s2 = unsafe {
+            use std::os::fd::FromRawFd;
+            let fd = libc::socket(if v6 { libc::AF_INET6 } else { libc::AF_INET }, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+            std::net::UdpSocket::from_raw_fd(fd)
+        };
+        let r = unsafe { libc::setsockopt(s2.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BINDTODEVICE, v.as_ptr() as *const _, v.len() as u32) };
+        assert_eq!(r, 0, "bind to {v}");
+        let a: std::net::SocketAddr = bind.parse().unwrap();
+        let r = unsafe {
+            match a {
+                std::net::SocketAddr::V4(a) => {
+                    let sa = libc::sockaddr_in {
+                        sin_family: libc::AF_INET as u16, sin_port: a.port().to_be(),
+                        sin_addr: libc::in_addr { s_addr: u32::from(*a.ip()).to_be() }, sin_zero: [0; 8],
+                    };
+                    libc::bind(s2.as_raw_fd(), &sa as *const _ as *const _, 16)
+                }
+                std::net::SocketAddr::V6(a) => {
+                    let mut sa: libc::sockaddr_in6 = std::mem::zeroed();
+                    sa.sin6_family = libc::AF_INET6 as u16;
+                    sa.sin6_port = a.port().to_be();
+                    sa.sin6_addr.s6_addr = a.ip().octets();
+                    libc::bind(s2.as_raw_fd(), &sa as *const _ as *const _, 28)
+                }
+            }
+        };
+        assert_eq!(r, 0, "bind to {bind}: {}", std::io::Error::last_os_error());
+        return s2;
+    }
+    drop(s);
+    std::net::UdpSocket::bind(bind).unwrap()
+}
+
+/// Send packets from here to `dst` in `to` until one arrives.
+#[track_caller]
+fn reaches(vrf: Option<&'static str>, src: &str, to: &Ns, to_vrf: Option<&'static str>, dst: &'static str) {
+    let tx = udp(src, vrf);
+    let rx = to.run(move || udp(dst, to_vrf));
+    rx.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let mut b = [0; 16];
+    eventually(&format!("packet from {src} to {dst}"), || {
+        let _ = tx.send_to(b"hello", dst);
+        rx.recv_from(&mut b).is_ok_and(|(n, _)| &b[..n] == b"hello")
+    });
+}
+
+fn have_mpls() -> bool {
+    have("MPLS", std::path::Path::new("/proc/sys/net/mpls").exists())
+}
+
+fn label(l: u32) -> Encap {
+    Encap::Mpls(Labels::new(&[l]).unwrap())
+}
+
+fn run_there(ns: &Ns, conf_text: &'static str) -> (Zebra, Handle) {
+    ns.run(move || {
+        let r = start();
+        conf(&r.1, conf_text);
+        r
+    })
+}
+
+/// Two provider edge routers with one between them, as in an MPLS L3VPN.
+#[test]
+fn mpls_vpn() {
+    if !isolate() || !have_vrf() || !have_mpls() {
+        return;
+    }
+    let (core, far) = (Ns::new(), Ns::new());
+    core.cable("a0", "c0");
+    let tid = far.tid;
+    core.run(move || {
+        ip(&format!("link add c1 type veth peer name b0 netns {tid}"));
+        ip("link set c1 up");
+    });
+    far.run(|| ip("link set b0 up"));
+
+    let (_z, h) = start();
+    conf(&h, "vrf RED\n table 10\ninterface r0\n type dummy\n ip address 192.168.1.1/24\n master RED\ninterface a0\n ip address 10.0.1.1/24\n mpls enable");
+    let (_c, hc) = run_there(&core, "ip forwarding\ninterface c0\n ip address 10.0.1.2/24\n mpls enable\ninterface c1\n ip address 10.0.2.2/24\n mpls enable\n\
+        mpls lsp 1000 10.0.2.1 implicit-null\nmpls lsp 2000 10.0.1.1 implicit-null");
+    let (_f, hf) = run_there(&far, "vrf RED\n table 10\ninterface r0\n type dummy\n ip address 192.168.2.1/24\n master RED\ninterface b0\n ip address 10.0.2.1/24\n mpls enable\n\
+        ip route 10.0.1.1/32 10.0.2.2 label 2000");
+    assert!(core.run(|| ip("-f mpls route")).contains("1000 via inet 10.0.2.1 dev c1"));
+
+    // The way to the other edge comes from an IGP, its label from LDP.
+    let (vrf, vrf_far) = (VrfId(net_index("RED")), VrfId(far.run(|| net_index("RED"))));
+    let (ospf, _r1) = client(&h, Proto::Ospf);
+    let (ldp, _r2) = client(&h, Proto::Ldp);
+    let (c, ev) = bgp(&h);
+    c.track_nexthop(VrfId::DEFAULT, "10.0.2.1".parse().unwrap()).unwrap();
+    add(&*ospf, VrfId::DEFAULT, &["10.0.1.2"], &["10.0.2.1/32"]);
+    ldp.set_fec(p("10.0.2.1/32"), vec![FecLabel { gateway: "10.0.1.2".parse().unwrap(), ifindex: 0, label: 1000 }]).unwrap();
+    event(&ev, "labeled next hop", |e| matches!(e, RibEvent::NextHop(s) if s.reachable && s.labels.as_slice() == [1000]));
+
+    let vpn = |c: &dyn RibClient, vrf, gw: &str, l, prefix: &str| {
+        let mut b = RouteBatch::new(vrf);
+        let n = NextHop { vrf: Some(VrfId::DEFAULT), ..NextHop::gateway(gw.parse().unwrap()).with_encap(label(l)) };
+        let a = b.attrs(RouteAttrs::new(NextHopGroup::new(vec![n], true), 200));
+        b.add(p(prefix), a);
+        c.submit(b).unwrap();
+    };
+    vpn(&*c, vrf, "10.0.2.1", 50, "192.168.2.0/24");
+    let (cf, evf) = bgp(&hf);
+    vpn(&*cf, vrf_far, "10.0.1.1", 60, "192.168.1.0/24");
+    c.set_label(60, Some(LabelAction::PopToVrf(vrf))).unwrap();
+    cf.allocate_labels(10).unwrap();
+    let e = event(&evf, "labels", |e| matches!(e, RibEvent::Labels { size: 10, .. }));
+    let RibEvent::Labels { start, .. } = e else { unreachable!() };
+    assert!(start >= 16);
+    cf.set_label(50, Some(LabelAction::PopToVrf(vrf_far))).unwrap();
+    eventually("label stack", || h.run("show ip route vrf RED").unwrap().contains("via 10.0.1.2, a0, label 1000/50"));
+    eventually("kernel label", || far.run(|| ip("-f mpls route")).contains("50 dev RED"));
+    reaches(Some("RED"), "192.168.1.1:0", &far, Some("RED"), "192.168.2.1:5000");
+
+    // Without the label from LDP the outer one goes; the core cannot forward that.
+    ldp.set_fec(p("10.0.2.1/32"), vec![]).unwrap();
+    eventually("outer label gone", || h.run("show ip route vrf RED").unwrap().contains("via 10.0.1.2, a0, label 50"));
+
+    // Everything goes with the client.
+    drop(cf);
+    eventually("label removed", || !far.run(|| ip("-f mpls route")).contains("50 dev RED"));
+    assert!(hf.run("show label-table").unwrap().lines().count() == 1);
+    assert!(hc.run("no mpls lsp 1000").is_ok());
+    eventually("static label removed", || !core.run(|| ip("-f mpls route")).contains("1000"));
+    let c = hc.run("show running-config").unwrap();
+    assert!(c.contains("mpls lsp 2000 10.0.1.1 implicit-null") && c.contains(" mpls enable"), "{c}");
+
+    // Left over from a crash.
+    core.run(|| ip("-f mpls route add 3000 via inet 10.0.1.1 dev c0 proto 186"));
+    drop((_c, hc));
+    let (_c, _) = core.run(start);
+    eventually("old labels removed", || core.run(|| ip("-f mpls route")).is_empty());
+}
+
+fn net_index(name: &str) -> u32 {
+    let n = std::ffi::CString::new(name).unwrap();
+    unsafe { libc::if_nametoindex(n.as_ptr()) }
+}
+
+fn client(h: &Handle, proto: Proto) -> (Box<dyn RibClient>, Receiver<RibEvent>) {
+    let (tx, rx) = channel();
+    let c = h.connect(proto, Box::new(move |e| drop(tx.send(e)))).unwrap();
+    (c, rx)
+}
+
+/// Wait for a certain event.
+#[track_caller]
+fn event(rx: &Receiver<RibEvent>, what: &str, f: impl Fn(&RibEvent) -> bool) -> RibEvent {
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut seen = vec![];
+    while let Ok(e) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        if f(&e) {
+            return e;
+        }
+        seen.push(e);
+    }
+    panic!("no event: {what}; seen: {seen:#?}");
+}
+
+/// A segment routing policy steers colored routes, and labels change path with
+/// their next hops.
+#[test]
+fn policies_and_backup() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    let (a0, b0) = (net_index("a0"), net_index("b0"));
+    let gw = |a: &str, i| NextHop { ifindex: i, ..NextHop::gateway(a.parse().unwrap()) };
+    let (te, _r) = client(&h, Proto::SrTe);
+    let (c, ev) = bgp(&h);
+    let end: std::net::IpAddr = "9.9.9.9".parse().unwrap();
+    add(&*te, VrfId::DEFAULT, &["10.0.1.2"], &["9.9.9.9/32"]);
+    let mut b = RouteBatch::new(VrfId::DEFAULT);
+    let a = b.attrs(RouteAttrs::new(NextHopGroup::new(vec![NextHop { color: 7, ..NextHop::gateway(end) }], true), 20));
+    b.add(p("20.0.0.0/8"), a);
+    c.submit(b).unwrap();
+    c.track_colored(VrfId::DEFAULT, end, 7).unwrap();
+    let via = |what: &'static str| eventually(what, || ip("route show 20.0.0.0/8").contains(what));
+    via("via 10.0.1.2 dev a0");
+    te.set_policy(7, end, Some(NextHopGroup::new(vec![gw("10.0.2.2", b0)], false))).unwrap();
+    via("via 10.0.2.2 dev b0");
+    event(&ev, "policy", |e| matches!(e, RibEvent::NextHop(s) if s.color == 7 && s.ifindexes == [b0]));
+    te.set_policy(7, end, None).unwrap();
+    via("via 10.0.1.2 dev a0");
+
+    // Fast reroute.
+    let backup = NextHop { backup: true, ..gw("10.0.2.2", b0) };
+    let mut b = RouteBatch::new(VrfId::DEFAULT);
+    let a = b.attrs(RouteAttrs::new(NextHopGroup::new(vec![gw("10.0.1.2", a0), backup], false), 110));
+    b.add(p("20.0.0.0/8"), a);
+    c.submit(b).unwrap();
+    assert!(!ip("route show 20.0.0.0/8").contains("b0"));
+    ip("link set a1 down");
+    via("via 10.0.2.2 dev b0");
+    ip("link set a1 up");
+    via("via 10.0.1.2 dev a0");
+}
+
+/// A protocol that restarts keeps its routes, without the kernel noticing.
+#[test]
+fn routes_survive_a_protocol_restart() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    let (c, _r) = bgp(&h);
+    add(&*c, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/8", "30.0.0.0/8"]);
+    eventually("routes", || ip("route").matches("via 10.0.1.2").count() == 2);
+    let before = ip("-d route show 20.0.0.0/8");
+    c.hold_routes(Duration::from_millis(1500)).unwrap();
+    drop(c);
+    wait();
+    assert_eq!(ip("route").matches("via 10.0.1.2").count(), 2);
+    let (c, _r) = bgp(&h);
+    add(&*c, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/8"]);
+    wait();
+    assert!(ip("route").contains("30.0.0.0/8"));
+    eventually("old route swept", || !ip("route").contains("30.0.0.0/8"));
+    assert_eq!(ip("-d route show 20.0.0.0/8"), before);
+
+    // Nobody comes back.
+    c.hold_routes(Duration::from_millis(300)).unwrap();
+    drop(c);
+    eventually("all withdrawn", || !ip("route").contains("20.0.0.0/8"));
+
+    // Told that it is complete.
+    let (c, _r) = bgp(&h);
+    add(&*c, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/8", "30.0.0.0/8"]);
+    c.hold_routes(Duration::from_secs(60)).unwrap();
+    drop(c);
+    let (c, _r) = bgp(&h);
+    add(&*c, VrfId::DEFAULT, &["10.0.1.2"], &["30.0.0.0/8"]);
+    c.sweep().unwrap();
+    eventually("swept", || !ip("route").contains("20.0.0.0/8"));
+    assert!(ip("route").contains("30.0.0.0/8"));
+}

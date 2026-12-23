@@ -1,0 +1,115 @@
+//! Labels: the kernel's limits and leftovers, and static label switched paths.
+
+use super::*;
+
+const LABELS: &str = "/proc/sys/net/mpls/platform_labels";
+const STATIC: Owner = (Proto::Static, false);
+
+/// Make the kernel's label table big enough for `label`.
+fn make_room(label: u32) -> Result<(), String> {
+    let read = || std::fs::read_to_string(LABELS).map(|s| s.trim().parse().unwrap_or(0u32));
+    let have = read().or_else(|_| {
+        load_module("mpls_router");
+        load_module("mpls_iptunnel");
+        read()
+    });
+    let have = have.map_err(|_| "the kernel has no MPLS support (module mpls_router)")?;
+    if have > label {
+        return Ok(());
+    }
+    let n = (label + 1).next_power_of_two().clamp(1024, 1 << 20);
+    std::fs::write(LABELS, n.to_string()).map_err(|e| format!("{LABELS}: {e}"))
+}
+
+pub fn load_module(name: &str) {
+    let _ = std::process::Command::new("modprobe").arg("-q").arg(name).stdin(std::process::Stdio::null()).status();
+}
+
+impl Server {
+    pub(super) fn set_labels(&mut self, proto: Proto, labels: Vec<(u32, Option<LabelAction>)>) {
+        let max = labels.iter().filter(|l| l.1.is_some()).map(|l| l.0).max();
+        if let Some(m) = max.filter(|m| self.label_room <= *m) {
+            match make_room(m) {
+                Ok(()) => self.label_room = m + 1,
+                Err(e) => {
+                    crate::log!("MPLS: {e}");
+                    for (label, _) in labels.iter().filter(|l| l.1.is_some()) {
+                        self.tell(proto, RibEvent::LabelFailed { label: *label, error: e.clone() });
+                    }
+                }
+            }
+        }
+        for (l, a) in labels {
+            self.rib.set_label(proto, l, a);
+        }
+    }
+
+    pub(super) fn report_labels(&mut self) {
+        for (label, errno) in std::mem::take(&mut self.rib.label_errors) {
+            let error = io::Error::from_raw_os_error(errno).to_string();
+            crate::log!("label {label}: {error}");
+            for c in self.clients.values_mut() {
+                if self.rib.label_owners(label).contains(&c.proto) {
+                    (c.sink)(RibEvent::LabelFailed { label, error: error.clone() });
+                }
+            }
+        }
+    }
+
+    /// Remove labels from the kernel that nobody has asked for, such as those
+    /// of a previous run.
+    pub(super) fn sweep_labels(&mut self, all: bool) {
+        let mut have = vec![];
+        let r = self.ctl.dump(libc::RTM_GETROUTE, &[nl::AF_MPLS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], |_| {}, |m| {
+            have.extend(net::parse_label_route(m.body));
+        });
+        if r.is_err() {
+            return; // No MPLS in this kernel.
+        }
+        for (l, proto) in have {
+            if rib::is_our_rtprot(proto) && (all || !self.rib.has_label(l)) {
+                let _ = self.ctl.request(libc::RTM_DELROUTE, 0, &nl::label_msg(0), |m| m.attr(libc::RTA_DST, &nl::label_bytes(&[l])));
+            }
+        }
+    }
+
+    /// `mpls lsp IN GATEWAY OUT`
+    pub(super) fn configure_lsp(&mut self, on: bool, w: &[&str]) -> Result<(), CmdError> {
+        let label = |s: &str| s.parse::<u32>().ok().filter(|l| Labels::DYNAMIC.contains(l)).ok_or(format!("invalid label '{s}'"));
+        let input = label(w[0])?;
+        let gw: Option<IpAddr> = w.get(1).map(|g| g.parse().map_err(|_| format!("invalid address '{g}'"))).transpose()?;
+        if on {
+            let (Some(gw), Some(out)) = (gw, w.get(2)) else { return Err("expected: mpls lsp LABEL GATEWAY (LABEL|explicit-null|implicit-null)".into()) };
+            let out = match *out {
+                "implicit-null" => Labels::IMPLICIT_NULL,
+                "explicit-null" => if gw.is_ipv4() { 0 } else { 2 },
+                l => label(l)?,
+            };
+            if !self.pool.reserve(STATIC, input, 1) {
+                return Err(format!("label {input} is in use").into());
+            }
+            self.conf.lsps.insert((input, gw), out);
+        } else {
+            let n = self.conf.lsps.len();
+            self.conf.lsps.retain(|k, _| !(k.0 == input && gw.is_none_or(|g| g == k.1)));
+            if n == self.conf.lsps.len() {
+                return Err("no such LSP".into());
+            }
+        }
+        let paths: Vec<NextHop> = self.conf.lsps.range((input, IpAddr::from([0; 4]))..).take_while(|(k, _)| k.0 == input)
+            .map(|((_, gw), out)| NextHop::gateway(*gw).with_encap(Encap::Mpls(Labels::new(&[*out]).expect("checked")))).collect();
+        if paths.is_empty() {
+            self.pool.release(Proto::Static, input, 1);
+        }
+        self.set_labels(Proto::Static, vec![(input, (!paths.is_empty()).then(|| LabelAction::Forward(NextHopGroup::new(paths, true))))]);
+        Ok(())
+    }
+
+    pub(super) fn show_mpls(&self) -> String {
+        let mut s = format!("{:<10}{:<10}{:<10}Next hop\n", "Label", "Protocol", "Status");
+        for (l, p, on, to) in self.rib.show_labels(&|i| self.net.name(i)) {
+            s += &format!("{l:<10}{:<10}{:<10}{to}\n", p.name(), if on { "installed" } else { "" });
+        }
+        s
+    }
+}

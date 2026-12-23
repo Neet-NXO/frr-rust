@@ -20,7 +20,7 @@ for f in "$root/bin/ip" "$root/bin/$(basename "$prog")"; do
     ldd "$f" | grep -o '/[^ ]*' | while read -r l; do mkdir -p "$root$(dirname "$l")"; [ -e "$root$l" ] || cp -L "$l" "$root$l"; done
 done
 n=100
-for m in dummy veth vrf bonding 8021q macvlan bridge vxlan; do
+for m in dummy veth vrf bonding 8021q macvlan bridge vxlan mpls_router mpls_iptunnel; do
     for f in $(modprobe -d "$modroot" -S "$ver" --show-depends $m | awk '$1=="insmod"{print $2}'); do
         b=$(basename "$f" .zst)
         ls "$root/mods" | grep -q -- "-$b\$" && continue
