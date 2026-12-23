@@ -43,6 +43,8 @@ pub struct Route {
     pub nhs: Nhs,
     /// Whose LSA it comes from.
     pub adv: u32,
+    /// Where an external route leads to, if not to that router.
+    pub fwd: Option<IpAddr>,
     pub since: Since,
 }
 
@@ -97,7 +99,9 @@ pub struct Routes {
     pub force: bool,
     /// Our own addresses: not in the RIB.
     pub local: BTreeSet<Prefix>,
-    pub backups: BTreeMap<Prefix, Vec<NextHop>>,
+    pub backups: crate::lfa::Protection,
+    /// Neighbours that are gone, and the routes do not yet know.
+    pub lost: BTreeSet<(IfId, u32)>,
 }
 
 fn merge(a: &Nhs, b: &Nhs) -> Nhs {
@@ -232,7 +236,7 @@ impl Engine {
     }
 
     /// A first hop as interface and address.
-    fn resolve(&self, s: &AreaSpf, routers: &BTreeMap<u32, (RouterInfo, Vec<Link>)>, h: &Hop) -> Vec<Nh> {
+    pub(crate) fn resolve(&self, s: &AreaSpf, routers: &BTreeMap<u32, (RouterInfo, Vec<Link>)>, h: &Hop) -> Vec<Nh> {
         let Some(f) = self.ifs.get(&h.link) else { return vec![] };
         if let Some((transit, rid)) = f.vlink {
             return self.areas.get(&transit).and_then(|a| a.spf.routers.get(&rid)).map_or(vec![], |p| p.nhs.to_vec());
@@ -288,7 +292,7 @@ impl Engine {
         let s = &a.spf;
         let mut add = |p: Prefix, cost: u32, node: u32, adv: u32| {
             let nhs = if node == s.root { self.local(&p) } else { s.nhs(node) };
-            Engine::put(table, p, Route { kind: Kind::Intra, area, cost, cost2: 0, tag: 0, nhs, adv, since: Since(0) });
+            Engine::put(table, p, Route { kind: Kind::Intra, area, cost, cost2: 0, tag: 0, nhs, adv, fwd: None, since: Since(0) });
         };
         if self.v3 {
             for (k, l) in a.db.of(v3::INTRA_PREFIX) {
@@ -476,7 +480,7 @@ impl Engine {
                 continue;
             }
             let cost = br.cost.saturating_add(m);
-            let r = Route { kind: Kind::Inter, area, cost, cost2: 0, tag: 0, nhs: br.nhs.clone(), adv: k.adv, since: Since(0) };
+            let r = Route { kind: Kind::Inter, area, cost, cost2: 0, tag: 0, nhs: br.nhs.clone(), adv: k.adv, fwd: None, since: Since(0) };
             if transit {
                 // Shortcut for a path through the backbone, RFC 2328, 16.3.
                 if let Some(o) = table.get_mut(&p).filter(|o| o.area == 0 && matches!(o.kind, Kind::Intra | Kind::Inter)) {
@@ -562,6 +566,7 @@ impl Engine {
                     tag: x.tag,
                     nhs,
                     adv: k.adv,
+                    fwd: x.fwd,
                     since: Since(0),
                 };
                 if r.nhs.is_empty() {
@@ -645,11 +650,9 @@ impl Engine {
                 self.sr_encap(p, r, n, &mut h);
                 h
             };
-            r.nhs.iter().take(self.conf.max_paths).map(one).collect()
+            self.usable(p, r).take(self.conf.max_paths).map(one).collect()
         };
-        if let Some(b) = self.routes.backups.get(p) {
-            hops.extend(b.iter().copied());
-        }
+        hops.extend(self.backups(p, false));
         RouteAttrs {
             group: NextHopGroup::new(hops, false),
             distance: self.distance(r),
@@ -674,8 +677,13 @@ impl Engine {
     fn install_routes(&mut self, table: BTreeMap<Prefix, Route>) {
         let old = std::mem::replace(&mut self.routes.table, table);
         let old_paths = self.sr_paths();
-        let backups = self.compute_backups();
-        let old_backups = std::mem::replace(&mut self.routes.backups, backups);
+        let new = self.protect();
+        // Backup segments of the links come and go.
+        if !new.adjs.keys().eq(self.routes.backups.adjs.keys()) {
+            self.dirty = true;
+        }
+        let old_backups = std::mem::replace(&mut self.routes.backups, new).routes;
+        let lost = std::mem::take(&mut self.routes.lost);
         let force = std::mem::take(&mut self.routes.force);
         // Keeps routing on the old paths until the restart is over.
         if self.restarting {
@@ -697,7 +705,7 @@ impl Engine {
             if self.routes.local.contains(p) {
                 continue;
             }
-            if !force && old.get(p) == Some(r) && old_backups.get(p) == self.routes.backups.get(p) && old_paths.get(p) == self.sr.paths.get(p) {
+            if !force && old.get(p) == Some(r) && old_backups.get(p) == self.routes.backups.routes.get(p) && !r.nhs.iter().any(|n| lost.contains(&(n.iface, n.rid))) && old_paths.get(p) == self.sr.paths.get(p) {
                 continue;
             }
             let a = self.attrs(p, r);
@@ -718,5 +726,5 @@ impl Engine {
 }
 
 pub fn discard() -> Route {
-    Route { kind: Kind::Discard, area: 0, cost: 0, cost2: 0, tag: 0, nhs: Arc::from([]), adv: 0, since: Since(0) }
+    Route { kind: Kind::Discard, area: 0, cost: 0, cost2: 0, tag: 0, nhs: Arc::from([]), adv: 0, fwd: None, since: Since(0) }
 }

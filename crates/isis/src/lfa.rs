@@ -24,25 +24,7 @@ pub enum Kind {
 }
 
 /// A backup next hop.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Way {
-    pub nh: Nh,
-    /// Labels for the way, the outermost first.
-    pub labels: Vec<u32>,
-    /// The label that the prefix segment has after those.
-    pub inner: Option<u32>,
-}
-
-impl Way {
-    /// All labels. `segment`: for packets of the prefix segment.
-    pub fn stack(&self, segment: bool) -> Option<Labels> {
-        if segment && self.inner.is_none() {
-            return None;
-        }
-        let all: Vec<u32> = self.labels.iter().copied().chain(self.inner.filter(|l| *l != Labels::IMPLICIT_NULL)).collect();
-        Labels::new(&all)
-    }
-}
+pub type Way = igp::lfa::Way<Nh>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Backup {

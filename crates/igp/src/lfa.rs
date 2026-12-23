@@ -8,6 +8,7 @@
 //! others, who do not know of the failure, forward it to the destination.
 
 use crate::graph::{Edge, Graph, Hop, Spt, INF, NONE};
+use rib_api::Labels;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -26,6 +27,27 @@ pub struct Repair {
     pub hop: Hop,
     pub segs: Vec<Seg>,
     pub end: u32,
+}
+
+/// A backup next hop: a repair in labels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Way<N> {
+    pub nh: N,
+    /// Labels for the way, the outermost first.
+    pub labels: Vec<u32>,
+    /// The label that the prefix segment has after those.
+    pub inner: Option<u32>,
+}
+
+impl<N> Way<N> {
+    /// All labels. `segment`: for packets of the prefix segment.
+    pub fn stack(&self, segment: bool) -> Option<Labels> {
+        if segment && self.inner.is_none() {
+            return None;
+        }
+        let all: Vec<u32> = self.labels.iter().copied().chain(self.inner.filter(|l| *l != Labels::IMPLICIT_NULL)).collect();
+        Labels::new(&all)
+    }
 }
 
 /// Where a prefix is.
