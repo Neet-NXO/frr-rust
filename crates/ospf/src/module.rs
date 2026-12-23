@@ -1,0 +1,401 @@
+//! OSPF as modules of the single process: configuration, sockets and services.
+
+use crate::conf::{compile, BfdConf, Conf, SCHEMA};
+use crate::engine::{Engine, Out};
+use bfd_api::{Bfd, SessionKey, SessionParams};
+use filter::Filters;
+use igp::cfg::{Schema, Tree};
+use igp::inst::{BfdSessions, Inst, Protocol};
+use igp::rt::{self, Handle};
+use igp::sock::OspfSocket;
+use igp::timer::Ms;
+use module_api::{Command, ConfigLine, Context, Instance, Module, Section};
+use rib_api::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::IpAddr;
+use std::os::fd::RawFd;
+use std::sync::Arc;
+
+/// `router ospf`.
+pub struct Ospf;
+/// `router ospf6`.
+pub struct Ospf6;
+
+impl Module for Ospf {
+    fn name(&self) -> &'static str {
+        "ospf"
+    }
+    fn commands(&self) -> &'static [Command] {
+        crate::syntax::V2
+    }
+    fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
+        Ok(Arc::new(Inst::new(Version { v3: false }, ctx)))
+    }
+}
+
+impl Module for Ospf6 {
+    fn name(&self) -> &'static str {
+        "ospf6"
+    }
+    fn commands(&self) -> &'static [Command] {
+        crate::syntax::V3
+    }
+    fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
+        Ok(Arc::new(Inst::new(Version { v3: true }, ctx)))
+    }
+}
+
+#[derive(Clone)]
+struct Version {
+    v3: bool,
+}
+
+/// Is this line, or the section it opens, for us?
+fn ours(v3: bool, l: &ConfigLine) -> bool {
+    let (_, w) = l.words();
+    let me = if v3 { "ospf6" } else { "ospf" };
+    match l.section() {
+        Section::Top => match w[..] {
+            ["router", x, ..] => x == me,
+            ["interface", ..] => true,
+            _ => false,
+        },
+        Section::Ospf => !v3,
+        Section::Ospf6 => v3,
+        Section::Interface => match w[..] {
+            ["ip", "ospf", ..] => !v3,
+            ["ipv6", "ospf6", ..] => v3,
+            ["link-params"] => !v3,
+            _ => false,
+        },
+        Section::LinkParams => !v3,
+        _ => false,
+    }
+}
+
+impl Protocol for Version {
+    type Conf = Conf;
+    type Proc = Proc;
+
+    fn schema(&self) -> &'static Schema {
+        &SCHEMA
+    }
+    fn ours(&self, l: &ConfigLine) -> bool {
+        ours(self.v3, l)
+    }
+    fn compile(&self, t: &Tree, filters: &Arc<Filters>, bad: &mut Vec<String>) -> Vec<Conf> {
+        compile(self.v3, t, filters, bad)
+    }
+    fn make(&self, ctx: &Context, h: Handle<Proc>) -> io::Result<Proc> {
+        Proc::new(self.v3, ctx, h)
+    }
+    fn watch(&self, ctx: &Context, h: &Handle<Proc>) -> Vec<module_api::Subscription> {
+        let h = h.clone();
+        vec![ctx.services().watch::<dyn Bfd>(move |b| {
+            let _ = h.post(move |p: &mut Proc, _| p.set_bfd(b));
+        })]
+    }
+    fn apply(p: &mut Proc, confs: Vec<Conf>, now: Ms) {
+        p.confs = confs;
+        p.sync(now);
+    }
+    fn command(&self, w: &[&str]) -> Option<Vec<String>> {
+        let v3 = self.v3;
+        let r = match w {
+            [v @ ("show" | "clear"), "ip", "ospf", r @ ..] if !v3 => [&[*v], r].concat(),
+            [v @ ("show" | "clear"), "ipv6", "ospf6", r @ ..] if v3 => [&[*v], r].concat(),
+            ["debug", x, ..] | ["no", "debug", x, ..] if *x == if v3 { "ospf6" } else { "ospf" } => vec![],
+            _ => return None,
+        };
+        Some(r.into_iter().map(str::to_string).collect())
+    }
+    fn run(p: &mut Proc, w: &[&str], now: Ms) -> Option<String> {
+        if w[0] == "show" { p.show(&w[1..], now) } else { p.clear(&w[1..], now) }
+    }
+}
+
+/// One engine and its sockets.
+pub struct Member {
+    pub name: (u16, String),
+    pub e: Engine,
+    socks: BTreeMap<u32, OspfSocket>,
+}
+
+/// Everything on the protocol's thread.
+pub struct Proc {
+    v3: bool,
+    rib: Arc<dyn RibClient>,
+    handle: Handle<Proc>,
+    wall: i64,
+    links: BTreeMap<u32, InterfaceInfo>,
+    vrfs: BTreeMap<String, VrfInfo>,
+    confs: Vec<Conf>,
+    pub members: Vec<Member>,
+    subscribed: BTreeSet<Proto>,
+    bfd: BfdSessions,
+    buf: Vec<u8>,
+}
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+impl Proc {
+    fn new(v3: bool, ctx: &Context, handle: Handle<Proc>) -> io::Result<Proc> {
+        let h = handle.clone();
+        let rib = ctx.connect_rib(if v3 { Proto::Ospf6 } else { Proto::Ospf }, Box::new(move |ev| h.rib_event(ev))).map_err(io::Error::other)?;
+        rib.subscribe(Subscription { interfaces: true, vrfs: true, ..Default::default() }).map_err(io::Error::other)?;
+        Ok(Proc {
+            v3, rib, handle, wall: 0, links: BTreeMap::new(), vrfs: BTreeMap::new(), confs: vec![], members: vec![],
+            subscribed: BTreeSet::new(), bfd: BfdSessions::default(), buf: vec![0; 65536],
+        })
+    }
+
+    /// Start, configure and stop engines.
+    fn sync(&mut self, now: Ms) {
+        if self.wall == 0 {
+            self.wall = unix_ms() - now as i64;
+        }
+        let vrfs = &self.vrfs;
+        let confs = &self.confs;
+        let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.members)
+            .into_iter()
+            .partition(|m| confs.iter().any(|c| (c.instance, &c.vrf) == (m.name.0, &m.name.1)) && vrfs.get(&m.name.1).is_some_and(|v| v.id == m.e.vrf));
+        self.members = keep;
+        for mut m in gone {
+            m.e.now = now;
+            m.e.stop();
+            self.act(&mut m);
+            let mut b = RouteBatch::new(m.e.vrf);
+            m.e.routes.table.keys().for_each(|p| b.withdraw(*p));
+            let _ = self.rib.submit(b);
+        }
+        let mut fresh = false;
+        for c in self.confs.clone() {
+            let Some(vrf) = self.vrfs.get(&c.vrf) else { continue };
+            let name = (c.instance, c.vrf.clone());
+            let at = match self.members.iter().position(|m| m.name == name) {
+                Some(i) => i,
+                None => {
+                    let mut e = Engine::new(self.v3, vrf.id, now, self.wall, unix_ms() as u64 ^ (c.instance as u64) << 40 ^ (vrf.id.0 as u64) << 20);
+                    e.set_auto_rid(vrf.router_id.map_or(0, u32::from));
+                    self.members.push(Member { name, e, socks: BTreeMap::new() });
+                    fresh = true;
+                    self.members.len() - 1
+                }
+            };
+            let m = &mut self.members[at];
+            m.e.now = now;
+            let before = m.e.redist_protos();
+            m.e.configure(c);
+            for l in self.links.values() {
+                if l.vrf == m.e.vrf && !m.e.links.contains_key(&l.ifindex) {
+                    m.e.set_link(l.clone());
+                }
+            }
+            fresh |= !m.e.redist_protos().is_subset(&before);
+        }
+        self.subscribe(fresh);
+    }
+
+    fn subscribe(&mut self, again: bool) {
+        let want: BTreeSet<Proto> = self.members.iter().flat_map(|m| m.e.redist_protos()).collect();
+        if want != self.subscribed || again && !want.is_empty() {
+            self.subscribed = want.clone();
+            let s = Subscription { interfaces: true, vrfs: true, redistribute: want.into_iter().collect(), ..Default::default() };
+            let _ = self.rib.subscribe(s);
+        }
+    }
+
+    /// Carry out what an engine wants.
+    fn act(&mut self, m: &mut Member) {
+        for o in std::mem::take(&mut m.e.out) {
+            match o {
+                Out::Send { ifindex, src, dst, pkt } => {
+                    let Some(s) = self.socket(m, ifindex) else { continue };
+                    if let Err(e) = s.send(src, dst, &pkt) {
+                        if e.kind() == io::ErrorKind::WouldBlock {
+                            // Retransmission takes care of it.
+                            continue;
+                        }
+                        module_api::debug!("sending to {dst} on interface {ifindex}: {e}");
+                    }
+                }
+                Out::Member { ifindex, group, on } => {
+                    if let Some(s) = self.socket(m, ifindex) {
+                        if let Err(e) = s.member(group, on) {
+                            if on {
+                                module_api::warn!("joining {group} on interface {ifindex}: {e}");
+                            }
+                        }
+                    }
+                }
+                Out::Routes(b) => {
+                    let _ = self.rib.submit(b);
+                }
+                Out::Labels(l) => {
+                    let _ = self.rib.set_labels(l);
+                }
+                Out::Bfd { ifindex, local, peer, conf } => self.session(m.e.vrf, ifindex, local, peer, conf),
+            }
+        }
+    }
+
+    fn socket<'a>(&self, m: &'a mut Member, ifindex: u32) -> Option<&'a OspfSocket> {
+        if let std::collections::btree_map::Entry::Vacant(v) = m.socks.entry(ifindex) {
+            let l = self.links.get(&ifindex)?;
+            match OspfSocket::open(self.v3, &l.name, ifindex) {
+                Ok(s) => drop(v.insert(s)),
+                Err(e) => {
+                    module_api::error!("cannot open a socket on {}: {e}", l.name);
+                    return None;
+                }
+            }
+        }
+        m.socks.get(&ifindex)
+    }
+
+    fn session(&mut self, vrf: VrfId, ifindex: u32, local: IpAddr, peer: IpAddr, conf: Option<BfdConf>) {
+        let params = conf.map(|c| {
+            let mut p = SessionParams::default();
+            if let Some(n) = &c.profile {
+                p = p.profile(n);
+            }
+            if let Some((m, r, t)) = c.timers {
+                p = p.intervals(m, r, t);
+            }
+            p
+        });
+        self.bfd.set(SessionKey::single_hop(peer, ifindex, vrf).local(local), params);
+    }
+
+    fn set_bfd(&mut self, b: Option<Arc<dyn Bfd>>) {
+        let h = self.handle.clone();
+        self.bfd.service(if self.v3 { "ospf6" } else { "ospf" }, b, move |k| {
+            let _ = h.post(move |p: &mut Proc, now| p.bfd_down(k, now));
+        });
+    }
+
+    fn bfd_down(&mut self, k: SessionKey, now: Ms) {
+        for m in self.members.iter_mut().filter(|m| m.e.vrf == k.vrf) {
+            m.e.now = now;
+            m.e.bfd_down(k.ifindex, k.peer);
+        }
+    }
+
+    /// Close the sockets of interfaces that are no longer in use.
+    fn trim(&mut self) {
+        for m in &mut self.members {
+            let used: BTreeSet<u32> = m.e.ifs.values().map(|f| f.ifindex).collect();
+            m.socks.retain(|i, _| used.contains(i));
+        }
+    }
+
+    fn show(&mut self, a: &[&str], now: Ms) -> Option<String> {
+        if self.v3 { crate::show6::show(&mut self.members, a, now) } else { crate::show::show(&mut self.members, a, now) }
+    }
+
+    fn clear(&mut self, a: &[&str], now: Ms) -> Option<String> {
+        let a: Vec<&str> = a.iter().copied().filter(|x| x.parse::<u16>().is_err()).collect();
+        for m in &mut self.members {
+            m.e.now = now;
+            match a.as_slice() {
+                ["process"] => m.e.reset(),
+                ["neighbor"] | ["interface", ..] => m.e.clear_neighbors(a.get(1).copied()),
+                ["neighbor", r] => {
+                    let r: std::net::Ipv4Addr = r.parse().ok()?;
+                    m.e.clear_neighbor(r.into());
+                }
+                _ => return None,
+            }
+        }
+        Some(String::new())
+    }
+}
+
+impl rt::Engine for Proc {
+    fn tick(&mut self, now: Ms) {
+        for mut m in std::mem::take(&mut self.members) {
+            if m.e.deadline().is_some_and(|d| d <= now) || !m.e.out.is_empty() {
+                m.e.tick(now);
+                self.act(&mut m);
+            }
+            self.members.push(m);
+        }
+    }
+
+    fn deadline(&self) -> Option<Ms> {
+        self.members.iter().filter_map(|m| m.e.deadline()).min()
+    }
+
+    fn rib_event(&mut self, ev: RibEvent, now: Ms) {
+        for m in &mut self.members {
+            m.e.now = now;
+        }
+        match ev {
+            RibEvent::Interface(i) => {
+                for m in &mut self.members {
+                    m.e.set_link(i.clone());
+                }
+                self.links.insert(i.ifindex, i);
+                self.trim();
+            }
+            RibEvent::InterfaceGone { ifindex, .. } => {
+                self.links.remove(&ifindex);
+                for m in &mut self.members {
+                    m.e.del_link(ifindex);
+                }
+                self.trim();
+            }
+            RibEvent::Vrf(v) => {
+                for m in self.members.iter_mut().filter(|m| m.e.vrf == v.id) {
+                    m.e.set_auto_rid(v.router_id.map_or(0, u32::from));
+                }
+                let new = self.vrfs.get(&v.name).is_none_or(|o| o.id != v.id);
+                self.vrfs.insert(v.name.clone(), v);
+                if new {
+                    self.sync(now);
+                }
+            }
+            RibEvent::VrfGone { name, .. } => {
+                self.vrfs.remove(&name);
+                self.sync(now);
+            }
+            RibEvent::Redistribute { vrf, routes } => {
+                for m in self.members.iter_mut().filter(|m| m.e.vrf == vrf) {
+                    m.e.redistributed(routes.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn fds(&self, out: &mut Vec<RawFd>) {
+        out.extend(self.members.iter().flat_map(|m| m.socks.values().map(|s| s.fd())));
+    }
+
+    fn readable(&mut self, fd: RawFd, now: Ms) {
+        for m in &mut self.members {
+            let Some((ifindex, s)) = m.socks.iter().find(|(_, s)| s.fd() == fd) else { continue };
+            m.e.now = now;
+            // Bounded, for the sake of the other sockets and timers.
+            for _ in 0..256 {
+                match s.recv(&mut self.buf) {
+                    Ok((meta, pkt)) => m.e.rx(*ifindex, meta.src, meta.dst, pkt),
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {}
+                    Err(_) => break,
+                }
+            }
+            return;
+        }
+    }
+
+    fn stop(&mut self, now: Ms) {
+        for mut m in std::mem::take(&mut self.members) {
+            m.e.now = now;
+            m.e.stop();
+            self.act(&mut m);
+        }
+    }
+}

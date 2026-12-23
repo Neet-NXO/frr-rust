@@ -1,0 +1,214 @@
+//! What makes an engine a module: configuration, commands and services.
+
+use crate::cfg::{Schema, Tree};
+use crate::rt::{self, Handle, Running};
+use bfd_api::{Bfd, BfdClient, BfdEvent, SessionKey, SessionParams};
+use filter::Filters;
+use module_api::{CmdError, ConfigLine, Context, Instance, Stop};
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// How a protocol differs from the others.
+pub trait Protocol: Clone + Send + Sync + 'static {
+    type Conf: Clone + PartialEq + Send + 'static;
+    type Proc: rt::Engine;
+
+    fn schema(&self) -> &'static Schema;
+    /// Is this line, or the section it opens, for us?
+    fn ours(&self, l: &ConfigLine) -> bool;
+    /// What is wrong goes to `bad`, as "where: what".
+    fn compile(&self, t: &Tree, filters: &Arc<Filters>, bad: &mut Vec<String>) -> Vec<Self::Conf>;
+    fn make(&self, ctx: &Context, h: Handle<Self::Proc>) -> io::Result<Self::Proc>;
+    /// Watch services for as long as the protocol runs.
+    fn watch(&self, ctx: &Context, h: &Handle<Self::Proc>) -> Vec<module_api::Subscription>;
+    fn apply(p: &mut Self::Proc, confs: Vec<Self::Conf>, now: crate::timer::Ms);
+    /// The part of a command that `run` wants, `None` if it is for others.
+    fn command(&self, w: &[&str]) -> Option<Vec<String>>;
+    /// The output, or `None` if there is no such command.
+    fn run(p: &mut Self::Proc, w: &[&str], now: crate::timer::Ms) -> Option<String>;
+    /// The router's configured name, which is not ours to keep.
+    fn hostname(_p: &mut Self::Proc, _name: Option<String>, _now: crate::timer::Ms) {}
+}
+
+pub struct Inst<P: Protocol> {
+    p: P,
+    ctx: Context,
+    state: Mutex<State<P>>,
+}
+
+struct State<P: Protocol> {
+    tree: Tree,
+    filters: Arc<Filters>,
+    confs: Vec<P::Conf>,
+    hostname: Option<String>,
+    watch: Vec<module_api::Subscription>,
+    running: Option<Running<P::Proc>>,
+}
+
+impl<P: Protocol> Inst<P> {
+    pub fn new(p: P, ctx: Context) -> Inst<P> {
+        let state = State { tree: Tree::default(), filters: Arc::default(), confs: vec![], hostname: None, watch: vec![], running: None };
+        Inst { p, ctx, state: Mutex::new(state) }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State<P>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn apply(&self, st: &mut State<P>) -> Result<(), String> {
+        let confs = self.p.compile(&st.tree, &st.filters, &mut vec![]);
+        if confs == st.confs {
+            return Ok(());
+        }
+        if confs.is_empty() {
+            st.watch.clear();
+            st.running = None;
+            st.confs = confs;
+            return Ok(());
+        }
+        if st.running.is_none() {
+            let r = Running::start(&self.ctx, self.ctx.module(), |h| self.p.make(&self.ctx, h)).map_err(|e| e.to_string())?;
+            st.watch = self.p.watch(&self.ctx, r.handle());
+            st.running = Some(r);
+            self.name(st);
+        }
+        st.confs = confs.clone();
+        if let Some(r) = &st.running {
+            r.handle().post(move |p, now| P::apply(p, confs, now)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn name(&self, st: &State<P>) {
+        if let Some(r) = &st.running {
+            let n = st.hostname.clone();
+            let _ = r.handle().post(move |p, now| P::hostname(p, n, now));
+        }
+    }
+}
+
+impl<P: Protocol> Instance for Inst<P> {
+    fn configure(&self, lines: &[ConfigLine]) -> Vec<Result<(), CmdError>> {
+        let mut st = self.state();
+        let schema = self.p.schema();
+        let mut changed = false;
+        let hostname = st.hostname.clone();
+        let mut filters = (*st.filters).clone();
+        let mut out: Vec<Result<(), CmdError>> = lines
+            .iter()
+            .map(|l| {
+                match filters.configure(l) {
+                    Err(CmdError::Unknown) => {}
+                    r => return r,
+                }
+                if let (true, (yes, ["hostname", n @ ..])) = (l.path.is_empty(), (!l.words().0, &l.words().1[..])) {
+                    st.hostname = n.first().filter(|_| yes).map(|n| n.to_string());
+                }
+                if !self.p.ours(l) {
+                    return Err(CmdError::Unknown);
+                }
+                let path: Vec<&str> = l.path.iter().map(|p| &*p.1).collect();
+                if !l.words().0 {
+                    // Alone, so that a mistake is found once and for this line.
+                    let mut t = Tree::default();
+                    schema.edit(&mut t, &path, &l.line);
+                    let mut bad = vec![];
+                    self.p.compile(&t, &Arc::default(), &mut bad);
+                    if let Some(e) = bad.first() {
+                        if e.ends_with("unknown command") {
+                            return Err(CmdError::Unknown);
+                        }
+                        return Err(CmdError::Failed(e.rsplit(": ").next().unwrap_or(e).into()));
+                    }
+                }
+                changed |= schema.edit(&mut st.tree, &path, &l.line);
+                Ok(())
+            })
+            .collect();
+        if hostname != st.hostname {
+            self.name(&st);
+        }
+        if filters != *st.filters {
+            st.filters = Arc::new(filters);
+            changed = true;
+        }
+        if changed {
+            if let Err(e) = self.apply(&mut st) {
+                if let Some(r) = out.iter_mut().rev().find(|r| r.is_ok()) {
+                    *r = Err(CmdError::Failed(e));
+                }
+            }
+        }
+        out
+    }
+
+    fn running_config(&self) -> String {
+        let mut t = self.state().tree.clone();
+        // Interfaces without a line of ours belong to others.
+        t.0.retain(|n| !n.line.starts_with("interface ") || !n.kids.is_empty());
+        t.render()
+    }
+
+    fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
+        let args = self.p.command(&crate::cfg::words(line)).ok_or(CmdError::Unknown)?;
+        if args.is_empty() {
+            return Ok(());
+        }
+        let Some(h) = self.state().running.as_ref().map(|r| r.handle().clone()) else { return Ok(()) };
+        let text = h.call(move |p, now| P::run(p, &args.iter().map(|s| s.as_str()).collect::<Vec<_>>(), now));
+        match text {
+            Ok(Some(t)) => Ok(out.write_all(t.as_bytes())?),
+            Ok(None) => Err(CmdError::Unknown),
+            Err(e) => Err(CmdError::Failed(e.to_string())),
+        }
+    }
+
+    fn stop(&self, _why: Stop) {
+        let mut st = self.state();
+        st.watch.clear();
+        st.running = None;
+    }
+}
+
+/// BFD sessions, which outlive the BFD service.
+#[derive(Default)]
+pub struct BfdSessions {
+    client: Option<Box<dyn BfdClient>>,
+    sessions: BTreeMap<SessionKey, SessionParams>,
+}
+
+impl BfdSessions {
+    /// Watch or, without parameters, no longer.
+    pub fn set(&mut self, key: SessionKey, p: Option<SessionParams>) {
+        match p {
+            Some(p) => {
+                if let Some(b) = &self.client {
+                    let _ = b.register(key, p.clone());
+                }
+                self.sessions.insert(key, p);
+            }
+            None => {
+                self.sessions.remove(&key);
+                if let Some(b) = &self.client {
+                    let _ = b.deregister(&key);
+                }
+            }
+        }
+    }
+
+    /// The service has come or gone. `down` gets the sessions that fail.
+    pub fn service(&mut self, name: &str, b: Option<Arc<dyn Bfd>>, down: impl Fn(SessionKey) + Send + Sync + 'static) {
+        let sink = move |ev: BfdEvent| {
+            if ev.failed() {
+                down(ev.key);
+            }
+        };
+        self.client = b.and_then(|b| b.connect(name, Box::new(sink)).ok());
+        if let Some(b) = &self.client {
+            for (k, p) in &self.sessions {
+                let _ = b.register(*k, p.clone());
+            }
+        }
+    }
+}
