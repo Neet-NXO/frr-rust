@@ -69,6 +69,7 @@ impl Engine {
             return;
         }
         f.changes += 1;
+        self.if_changed(i, old.2);
         if (dr, bdr) != (old.0, old.1) || self.restarting {
             for n in self.ifs[&i].nbrs.keys().copied().collect::<Vec<_>>() {
                 self.adj_ok(i, n);
@@ -171,6 +172,7 @@ impl Engine {
         }
         let helped = x.helper.is_some();
         self.log_nbr(i, n, old, s, why);
+        self.nbr_changed(i, n, old);
         if (old == NbrState::Full) != (s == NbrState::Full) && !helped {
             self.dirty = true;
             self.schedule_spf();

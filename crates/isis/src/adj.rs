@@ -144,7 +144,7 @@ impl Engine {
         }
         let h = hello(Tlvs(&p[hl..])).ok_or("malformed TLVs")?;
         if h.areas.is_empty() {
-            return Err("no area addresses");
+            return Err(E_NO_AREA);
         }
         if h.protos.is_empty() {
             return Err("no supported protocols");
@@ -179,7 +179,7 @@ impl Engine {
             if c.adjs.contains_key(&key) {
                 self.adj_down(i, key, "Area mismatch");
             }
-            return Err(if same_area { "wrong level" } else { "area mismatch" });
+            return Err(if same_area { "wrong level" } else { E_AREA });
         }
         let old = c.adjs.get(&key).cloned();
         let mut threeway = UP;
@@ -212,7 +212,7 @@ impl Engine {
         }
         let (now, state) = (self.now, if up { AdjState::Up } else { AdjState::Initializing });
         let mut a = old.clone().unwrap_or_else(|| Adj {
-            sys: who, mac: src, state: AdjState::Down, levels, circuit: theirs, hold, since: now, priority: 0, lan_id: [0; 7], threeway: DOWN, ext_circuit: None,
+            num: 0, sys: who, mac: src, state: AdjState::Down, levels, circuit: theirs, hold, since: now, priority: 0, lan_id: [0; 7], threeway: DOWN, ext_circuit: None,
             says: Hello::default(), mt: vec![], flaps: 0, last_flap: now, reason: "", bfd: None, dis_changes: 0, is_dis: false, dis_since: now, sids: [None; 4],
         });
         a.mac = src;
@@ -244,7 +244,14 @@ impl Engine {
         let changed = up && old.as_ref().is_some_and(differs);
         self.timers.set(T::Hold(i, l, who), now + hold as Ms * 1000);
         if let Some(c) = self.circuits.get_mut(&i) {
+            if a.num == 0 {
+                c.counts.adjs += 1;
+                a.num = c.counts.adjs;
+            }
             c.adjs.insert(key, a);
+        }
+        if before != state {
+            self.adj_changed(i, key);
         }
         if before == AdjState::Up && !up {
             self.adj_lost(i, key, if l == 0 { "Neighbor restarted" } else { "own SNPA not found in LAN Neighbours TLV" });
@@ -329,6 +336,7 @@ impl Engine {
         let Some(a) = self.circuits.get_mut(&i).and_then(|c| c.adjs.get_mut(&key)) else { return };
         let was = a.state;
         a.state = AdjState::Down;
+        self.adj_changed(i, key);
         if was == AdjState::Up {
             self.adj_lost(i, key, why);
         }
