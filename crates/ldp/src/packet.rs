@@ -187,7 +187,9 @@ pub enum Fec {
     Prefix(Prefix),
     Pw(PwFec),
     /// All prefixes of a family.
-    AllPrefixes { ipv6: bool },
+    AllPrefixes {
+        ipv6: bool,
+    },
     /// All pseudowires of a type.
     AllPws(u16),
 }
@@ -243,7 +245,10 @@ pub enum Body {
     KeepAlive,
     /// Capability TLV types and whether they are turned on.
     Capability(Vec<(u16, bool)>),
-    Address { withdraw: bool, addrs: Vec<IpAddr> },
+    Address {
+        withdraw: bool,
+        addrs: Vec<IpAddr>,
+    },
     Label(LabelMsg),
 }
 
@@ -356,7 +361,9 @@ impl Message {
                     b.p16(tlv::CONFIG_SEQUENCE).p16(4).p32(s);
                 }
                 if let Some(d) = h.dual_stack {
-                    b.p16(tlv::DUAL_STACK | tlv::U).p16(4).p32((d as u32) << if h.cisco { 0 } else { 28 });
+                    b.p16(tlv::DUAL_STACK | tlv::U)
+                        .p16(4)
+                        .p32((d as u32) << if h.cisco { 0 } else { 28 });
                 }
             }
             Body::Init(i) => {
@@ -367,7 +374,10 @@ impl Message {
                 for (on, ty) in [
                     (i.caps.dynamic, tlv::DYNAMIC),
                     (i.caps.typed_wildcard, tlv::TYPED_WILDCARD),
-                    (i.caps.unrecognized_notification, tlv::UNRECOGNIZED_NOTIFICATION),
+                    (
+                        i.caps.unrecognized_notification,
+                        tlv::UNRECOGNIZED_NOTIFICATION,
+                    ),
                 ] {
                     if on {
                         b.p16(ty | tlv::U).p16(1).p8(0x80);
@@ -381,7 +391,11 @@ impl Message {
             }
             Body::Address { addrs, .. } => {
                 let t = open(b, tlv::ADDRESSES);
-                b.p16(if addrs.first().is_some_and(|a| a.is_ipv6()) { 2 } else { 1 });
+                b.p16(if addrs.first().is_some_and(|a| a.is_ipv6()) {
+                    2
+                } else {
+                    1
+                });
                 for a in addrs {
                     b.addr(*a);
                 }
@@ -504,7 +518,9 @@ fn next_tlv<'a>(r: &mut Rd<'a>) -> Result<(u16, bool, Rd<'a>), u32> {
 }
 
 fn whole<T>(v: Parse<T>, r: &Rd) -> Result<T, u32> {
-    v.ok().filter(|_| r.is_empty()).ok_or(status::BAD_TLV_LENGTH)
+    v.ok()
+        .filter(|_| r.is_empty())
+        .ok_or(status::BAD_TLV_LENGTH)
 }
 fn word(mut r: Rd) -> Result<u32, u32> {
     let v = r.u32();
@@ -712,7 +728,10 @@ fn body(ty: u16, mut r: Rd) -> Result<Body, u32> {
             {
                 return Err(status::MISSING_PARAMETER);
             }
-            if op == LabelOp::Mapping && l.fecs.iter().any(|f| !matches!(f, Fec::Prefix(_) | Fec::Pw(_)))
+            if op == LabelOp::Mapping
+                && l.fecs
+                    .iter()
+                    .any(|f| !matches!(f, Fec::Prefix(_) | Fec::Pw(_)))
             {
                 return Err(status::UNKNOWN_FEC);
             }
@@ -822,14 +841,23 @@ mod tests {
             },
             Body::Label(LabelMsg {
                 op: LabelOp::Mapping,
-                fecs: vec![p("10.128.0.0/9"), p("0.0.0.0/0"), p("2001:db8::/33"), Fec::Pw(pw)],
+                fecs: vec![
+                    p("10.128.0.0/9"),
+                    p("0.0.0.0/0"),
+                    p("2001:db8::/33"),
+                    Fec::Pw(pw),
+                ],
                 label: Some(1000),
                 request: Some(3),
                 status: None,
                 pw_status: Some(0),
             }),
             Body::Label(LabelMsg::new(LabelOp::Withdraw, Fec::Wildcard, None)),
-            Body::Label(LabelMsg::new(LabelOp::Release, Fec::AllPrefixes { ipv6: true }, None)),
+            Body::Label(LabelMsg::new(
+                LabelOp::Release,
+                Fec::AllPrefixes { ipv6: true },
+                None,
+            )),
             Body::Label(LabelMsg::new(LabelOp::Request, Fec::AllPws(5), None)),
         ]
     }
@@ -892,12 +920,20 @@ mod tests {
     fn faults() {
         let e = |b: &[u8]| message(&mut Rd(b)).map_err(|f| f.status);
         // Unknown messages, with and without the bit that says to ignore them.
-        assert_eq!(e(&[0x0f, 0, 0, 4, 0, 0, 0, 1]), Err(status::UNKNOWN_MESSAGE));
+        assert_eq!(
+            e(&[0x0f, 0, 0, 4, 0, 0, 0, 1]),
+            Err(status::UNKNOWN_MESSAGE)
+        );
         assert_eq!(e(&[0x8f, 0, 0, 4, 0, 0, 0, 1]), Ok(None));
         assert_eq!(e(&[4, 0, 0, 4, 0, 0, 0, 1]), Err(status::MISSING_PARAMETER));
-        assert_eq!(e(&[4, 0, 0, 40, 0, 0, 0, 1]), Err(status::BAD_MESSAGE_LENGTH));
+        assert_eq!(
+            e(&[4, 0, 0, 40, 0, 0, 0, 1]),
+            Err(status::BAD_MESSAGE_LENGTH)
+        );
         // Prefix length 33.
-        let b = [4, 0, 0, 17, 0, 0, 0, 1, 1, 0, 0, 9, 2, 0, 1, 33, 1, 2, 3, 4, 5];
+        let b = [
+            4, 0, 0, 17, 0, 0, 0, 1, 1, 0, 0, 9, 2, 0, 1, 33, 1, 2, 3, 4, 5,
+        ];
         assert_eq!(e(&b), Err(status::MALFORMED_TLV));
     }
 }

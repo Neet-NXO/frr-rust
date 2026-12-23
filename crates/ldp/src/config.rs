@@ -264,9 +264,7 @@ impl Config {
                         n.keepalive = None;
                         Ok(())
                     }
-                    ["session", "holdtime", s] => {
-                        num(s, 15, 65535).map(|s| n.keepalive = Some(s))
-                    }
+                    ["session", "holdtime", s] => num(s, 15, 65535).map(|s| n.keepalive = Some(s)),
                     ["ttl-security", ..] if no => {
                         n.gtsm = None;
                         Ok(())
@@ -446,7 +444,11 @@ impl AfConf {
         times_config(o, "  ", "hello", &self.link);
         times_config(o, "  ", "targeted-hello", &self.targeted);
         if let Some(a) = &self.accept_targeted {
-            putln!(o, "  discovery targeted-hello accept{}", acl_suffix("from", a));
+            putln!(
+                o,
+                "  discovery targeted-hello accept{}",
+                acl_suffix("from", a)
+            );
         }
         match self.transport {
             Some(a) => putln!(o, "  discovery transport-address {a}"),
@@ -459,14 +461,28 @@ impl AfConf {
         }
         let (to, for_) = (&self.advertise_to, &self.advertise_for);
         if to.is_some() || for_.is_some() {
-            putln!(o, "  label local advertise{}{}", acl_suffix("to", to), acl_suffix("for", for_));
+            putln!(
+                o,
+                "  label local advertise{}{}",
+                acl_suffix("to", to),
+                acl_suffix("for", for_)
+            );
         }
         if let Some(a) = &self.explicit_null {
-            putln!(o, "  label local advertise explicit-null{}", acl_suffix("for", a));
+            putln!(
+                o,
+                "  label local advertise explicit-null{}",
+                acl_suffix("for", a)
+            );
         }
         let (from, for_) = (&self.accept_from, &self.accept_for);
         if from.is_some() || for_.is_some() {
-            putln!(o, "  label remote accept{}{}", acl_suffix("from", from), acl_suffix("for", for_));
+            putln!(
+                o,
+                "  label remote accept{}{}",
+                acl_suffix("from", from),
+                acl_suffix("for", for_)
+            );
         }
         if self.no_gtsm {
             *o += "  ttl-security disable\n";

@@ -9,6 +9,8 @@ license.workspace = true
 module-api = { path = "../module-api" }
 filter = { path = "../filter" }
 zebra = { path = "../zebra" }
+bfd = { path = "../bfd" }
+ldp = { path = "../ldp" }
 libc = "0.2"
 regex = "1"
 mimalloc = { version = "0.1", default-features = false }

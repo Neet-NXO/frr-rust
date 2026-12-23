@@ -46,6 +46,17 @@ pub fn strip<'a, 'b>(w: &'a [&'b str], word: &str) -> (&'a [&'b str], bool) {
     }
 }
 
+/// The usual `HH:MM:SS`, `1d02h03m` or `01w2d03h`.
+pub fn uptime(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    let (m, h, days) = (s / 60 % 60, s / 3600 % 24, s / 86400);
+    match (days / 7, days % 7) {
+        (0, 0) => format!("{h:02}:{m:02}:{:02}", s % 60),
+        (0, d) => format!("{d}d{h:02}h{m:02}m"),
+        (w, d) => format!("{w:02}w{d}d{h:02}h"),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyAlgo {
     Null,
@@ -299,6 +310,15 @@ pub fn stable_id(name: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uptimes() {
+        let f = |s| uptime(std::time::Duration::from_secs(s));
+        assert_eq!(
+            [f(3661), f(90000), f(700000)],
+            ["01:01:01", "1d01h00m", "01w1d02h"]
+        );
+    }
 
     #[test]
     fn keychain() {

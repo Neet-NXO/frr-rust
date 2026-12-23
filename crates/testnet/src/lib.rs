@@ -5,7 +5,7 @@
 //! (default `/opt/frr`), installed there from the frr-10.7.1 sources.
 
 use module_api::config::{parse, ConfigLine};
-use module_api::{CmdError, Context, Failure, Instance, Module, RibService, Services, Setup, Stop};
+use module_api::{CmdError, Context, Failure, Instance, Module, Services, Setup, Stop};
 use rib_api::{EventSink, Proto, RibClient, RibClosed};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -243,7 +243,20 @@ impl Frr {
             c.args(["-c", x]);
         }
         let o = c.output().unwrap();
-        String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr)
+        // It complains about its own missing configuration file.
+        let noise = |l: &&str| {
+            !l.starts_with("% Can't open configuration file")
+                && !l.starts_with("Configuration file[")
+        };
+        let err = String::from_utf8_lossy(&o.stderr)
+            .lines()
+            .filter(noise)
+            .map(|l| format!("{l}\n"))
+            .collect::<String>();
+        String::from_utf8_lossy(&o.stdout)
+            .trim_start_matches('\n')
+            .to_string()
+            + err.trim_start_matches('\n')
     }
     pub fn log(&self, daemon: &str) -> String {
         std::fs::read_to_string(self.dir.join(format!("{daemon}.log"))).unwrap_or_default()
@@ -260,22 +273,14 @@ impl Drop for Frr {
     }
 }
 
-struct Rib(zebra::Handle);
-impl RibService for Rib {
-    fn connect(&self, proto: Proto, sink: EventSink) -> Result<Box<dyn RibClient>, RibClosed> {
-        self.0.connect(proto, sink)
-    }
-}
-
 /// Our own router: the zebra crate and protocol modules, in a namespace. All
 /// calls into them are made from inside it, since they may start threads.
 pub struct Host {
     ns: String,
-    zebra: Option<zebra::Zebra>,
+    /// Zebra is the first.
     mods: Vec<Arc<dyn Instance>>,
     pub services: Services,
     failures: Arc<Mutex<Vec<Failure>>>,
-    _rib: module_api::Subscription,
 }
 
 fn inside<T: Send>(ns: &str, f: impl FnOnce() -> T + Send) -> T {
@@ -296,9 +301,11 @@ impl Host {
     pub fn start(ns: &Ns, modules: &[&dyn Module], conf: &str) -> Host {
         let services = Services::default();
         let failures = Arc::new(Mutex::new(vec![]));
-        let (zebra, rib, mods) = inside(&ns.name, || {
-            let z = zebra::Zebra::start(Default::default()).unwrap();
-            let rib = services.provide::<dyn RibService>(Arc::new(Rib(z.handle())));
+        let zebra = zebra::module::ZebraModule {
+            graceful: Duration::ZERO,
+            retain: false,
+        };
+        let mods = inside(&ns.name, || {
             let start = |m: &&dyn Module| {
                 let f = failures.clone();
                 let ctx = Context::new(Setup {
@@ -311,16 +318,14 @@ impl Host {
                 });
                 m.start(ctx).unwrap()
             };
-            let mods: Vec<_> = modules.iter().map(start).collect();
-            (z, rib, mods)
+            let zebra: &dyn Module = &zebra;
+            [&zebra].into_iter().chain(modules).map(start).collect()
         });
         let h = Host {
             ns: ns.name.clone(),
-            zebra: Some(zebra),
             mods,
             services,
             failures,
-            _rib: rib,
         };
         h.conf(conf);
         h
@@ -356,8 +361,10 @@ impl Host {
         };
         lines.iter().enumerate().filter_map(verdict).collect()
     }
+    /// The configuration of all modules but zebra.
     pub fn config(&self) -> String {
-        self.mods.iter().map(|m| m.running_config()).collect()
+        let mods = &self.mods[1..];
+        mods.iter().map(|m| m.running_config()).collect()
     }
     /// Run an operational command of a module or of zebra.
     #[track_caller]
@@ -374,14 +381,15 @@ impl Host {
                 Err(CmdError::Failed(e)) => return Err(e),
             }
         }
-        self.zebra.as_ref().unwrap().handle().run(line)
+        Err("Unknown command".into())
     }
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
-        self.mods.drain(..).for_each(|m| m.stop(Stop::Shutdown));
-        self.zebra.take();
+        for m in self.mods.drain(..).rev() {
+            m.stop(Stop::Shutdown);
+        }
         let f = self.failures.lock().unwrap();
         if !std::thread::panicking() {
             assert!(f.is_empty(), "{f:?}");

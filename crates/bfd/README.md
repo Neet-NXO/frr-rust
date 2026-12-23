@@ -1,6 +1,6 @@
 # bfd
 
-BFD（RFC 5880/5881/5883）与 SBFD（RFC 7880/7881），对照 FRR 10.7.1 的 bfdd，作为单进程 frr 里的一个模块（`bfd::MODULE`）。
+BFD（RFC 5880/5881/5883）与 SBFD（RFC 7880/7881），对照 FRR 10.7.1 的 bfdd，作为 frr 的一个模块（`bfd::MODULE`）。
 
 | 功能 | 说明 |
 |---|---|
