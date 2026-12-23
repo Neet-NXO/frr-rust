@@ -14,7 +14,9 @@ mod labels;
 mod local;
 mod monitor;
 pub mod show;
+mod show_misc;
 mod show_path;
+mod show_peer;
 pub mod srv6;
 mod vpn;
 #[cfg(test)]
@@ -34,6 +36,7 @@ use crate::wire::{
     update::{end_of_rib, Batch, Packed},
     Notification,
 };
+use crate::debug::{self, dbg_log, dbg_peer};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use export::Group;
 use rib_api::{NextHop, NextHopGroup, RibClient, RibEvent, RouteAttrs, RouteBatch, VrfId};
@@ -104,10 +107,13 @@ pub const REJECTS: usize = 7;
 
 #[derive(Default, Debug)]
 pub struct Stats {
-    pub msg_in: AtomicU64,
-    pub msg_out: AtomicU64,
-    pub upd_in: AtomicU64,
-    pub upd_out: AtomicU64,
+    /// Messages received and sent, by type.
+    pub rx: [AtomicU64; 7],
+    pub tx: [AtomicU64; 7],
+    /// When the last message was received, sent, and the last UPDATE received.
+    pub last_rx: AtomicU32,
+    pub last_tx: AtomicU32,
+    pub last_update: AtomicU32,
     pub state: AtomicU32,
     /// Round trip time in ms.
     pub rtt: AtomicU32,
@@ -115,6 +121,32 @@ pub struct Stats {
     pub tap: AtomicBool,
     /// Routes refused, by reason.
     pub rejects: [AtomicU32; REJECTS],
+}
+
+/// Seconds since the first call.
+pub fn clock() -> u32 {
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    START.elapsed().as_secs() as u32
+}
+
+impl Stats {
+    pub fn received(&self, kind: u8) {
+        self.rx[(kind as usize).min(6)].fetch_add(1, Relaxed);
+        self.last_rx.store(clock(), Relaxed);
+        if kind == wire::MSG_UPDATE {
+            self.last_update.store(clock(), Relaxed);
+        }
+    }
+    pub fn sent(&self, kind: u8, n: u64) {
+        self.tx[(kind as usize).min(6)].fetch_add(n, Relaxed);
+        self.last_tx.store(clock(), Relaxed);
+    }
+    pub fn clear(&self) {
+        self.rx.iter().chain(&self.tx).for_each(|x| x.store(0, Relaxed));
+    }
+    pub fn total(of: &[AtomicU64; 7]) -> u64 {
+        of.iter().map(|x| x.load(Relaxed)).sum()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -254,6 +286,11 @@ pub struct Peer {
     pub count: [AfCount; NFAM],
     pub stats: Arc<Stats>,
     pub last_reset: Option<String>,
+    pub reset_at: Option<Instant>,
+    /// The last NOTIFICATION, and whether we sent it.
+    pub last_notify: Option<(bool, Notification)>,
+    /// Sessions that came up, and that ended.
+    pub ups: u32,
     pub flaps: u32,
     /// Stale paths are dropped at this time (graceful restart).
     gr_until: Option<Instant>,
@@ -328,6 +365,32 @@ pub struct Nh {
     /// Outgoing interface, 0 if unknown, and number of neighbours to send to.
     pub ifindex: u32,
     pub hops: usize,
+    /// Prefix of the resolving route, and where packets go: (gateway, interface).
+    resolved: Option<rib_api::Prefix>,
+    gates: Vec<(Option<IpAddr>, u32)>,
+    /// Last change.
+    at: Instant,
+}
+
+/// Flap history of a path.
+#[derive(Clone, Copy)]
+struct Flap {
+    penalty: f32,
+    /// When `penalty` was computed, and the first flap.
+    time: u32,
+    start: u32,
+    flaps: u32,
+}
+
+impl Flap {
+    /// Seconds until a damped path is used again.
+    fn reuse_in(&self, c: &crate::config::Damp, now: u32) -> u32 {
+        let v = self.at(c, now);
+        (c.half_life as f32 * (v / c.reuse as f32).log2()).max(0.0) as u32
+    }
+    fn at(&self, c: &crate::config::Damp, now: u32) -> f32 {
+        self.penalty * 0.5f32.powf((now - self.time) as f32 / c.half_life as f32)
+    }
 }
 
 #[derive(Default)]
@@ -386,7 +449,7 @@ pub struct Tab {
     /// Received attributes of paths that policy modified, kept for
     /// `soft-reconfiguration inbound`. Unmodified paths need no entry.
     pre: HashMap<(DestId, PeerId, u32), AttrId>,
-    damp: HashMap<(DestId, PeerId, u32), (f32, u32)>,
+    damp: HashMap<(DestId, PeerId, u32), Flap>,
     /// Attributes and neighbour of leaked paths in the table they came from.
     origin: HashMap<(DestId, u32), (AttrId, PeerId)>,
     aggs: Vec<local::Agg>,
@@ -706,6 +769,7 @@ impl Engine {
     fn apply(&mut self, mut new: Config) {
         self.implied(&mut new);
         let new = Arc::new(new);
+        debug::configure(new.debug.clone());
         let old = std::mem::replace(&mut self.conf, new.clone());
         self.hostname = new.hostname.clone().unwrap_or_else(|| {
             std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string()
@@ -975,6 +1039,9 @@ impl Engine {
             count: Default::default(),
             stats: Arc::default(),
             last_reset: None,
+            reset_at: None,
+            last_notify: None,
+            ups: 0,
             flaps: 0,
             gr_until: None,
             llgr: Default::default(),
@@ -1146,6 +1213,7 @@ impl Engine {
             i => i,
         };
         let p = self.peers[id as usize].as_mut().unwrap();
+        p.ups += 1;
         p.sess = Some(Session { neg, local, remote, out, since: Instant::now(), ifindex });
         p.iface = self.ifaces.get(&ifindex).map(|i| i.name.as_str().into());
         if self.peer(id).conf.remote_as == RemoteAs::Auto {
@@ -1214,6 +1282,31 @@ impl Engine {
         }
     }
 
+    /// Tell a neighbour our name and version again (`clear bgp ... capabilities`).
+    fn send_capabilities(&self, id: PeerId) {
+        use crate::wire::open::{Open, CAP_FQDN, CAP_VERSION};
+        let Some(s) = &self.peer(id).sess else { return };
+        let (Ok(ours), Ok(theirs)) = (Open::decode(&s.neg.opens.0), Open::decode(&s.neg.opens.1)) else { return };
+        if !ours.dynamic || !theirs.dynamic {
+            return;
+        }
+        let mut m = wire::begin(wire::MSG_CAPABILITY);
+        if let Some(h) = &ours.hostname {
+            m.extend_from_slice(&[0, CAP_FQDN, h.len() as u8 + 2, h.len() as u8]);
+            m.extend_from_slice(h.as_bytes());
+            m.push(0);
+        }
+        if let Some((v, old)) = &ours.version {
+            m.extend_from_slice(&[0, CAP_VERSION, v.len() as u8 + *old as u8]);
+            m.extend((*old).then_some(v.len() as u8));
+            m.extend_from_slice(v.as_bytes());
+        }
+        if m.len() > wire::HEADER_LEN {
+            wire::finish(&mut m, 0);
+            s.out.send(Out::Own(m));
+        }
+    }
+
     /// RFC 8538 3.1: a session that ends for good says so, or the neighbour
     /// would keep our routes.
     fn hard_reset(&self, id: PeerId, n: Notification) -> Notification {
@@ -1233,6 +1326,7 @@ impl Engine {
         if self.peer(id).sess.is_some() {
             self.monitor_down(id, &why);
         }
+        dbg_peer!(debug::EVENTS, self.peer(id).name(), "{} session ends: {why:?}", self.peer(id).name());
         let p = self.peer_mut(id);
         let Some(s) = p.sess.take() else { return };
         if let Some(n) = p.reach.take() {
@@ -1244,6 +1338,12 @@ impl Engine {
         }
         p.iface = None;
         p.flaps += 1;
+        p.reset_at = Some(Instant::now());
+        p.last_notify = match &why {
+            Down::Sent(n) | Down::Shutdown(n) => Some((true, n.clone())),
+            Down::Received(n) => Some((false, n.clone())),
+            Down::Lost(_) => None,
+        };
         p.last_reset = Some(match &why {
             Down::Sent(n) | Down::Shutdown(n) => format!("notification sent: {n}"),
             Down::Received(n) => format!("notification received: {n}"),
@@ -1430,7 +1530,7 @@ impl Engine {
                     0 => !tracked,
                     i => !tracked || self.ifaces.get(&i).is_some_and(|i| i.oper_up),
                 };
-                let n = Nh { inst: key.0, addr: key.1, refs: 0, ok: up, connected: up, metric: 0, labeled: false, ifindex: scope::of(addr), hops: 1 };
+                let n = Nh { inst: key.0, addr: key.1, refs: 0, ok: up, connected: up, metric: 0, labeled: false, ifindex: scope::of(addr), hops: 1, resolved: None, gates: vec![], at: Instant::now() };
                 let i = match self.nhs.free.pop() {
                     Some(i) => {
                         self.nhs.list[i as usize] = n;
@@ -1471,9 +1571,12 @@ impl Engine {
                     }
                     let Some(&n) = self.nhs.map.get(&(i as u16, s.addr)) else { continue };
                     let e = &mut self.nhs.list[n as usize];
+                    e.resolved = s.prefix;
+                    e.gates = s.nexthops.iter().map(|n| (n.gateway, n.ifindex)).collect();
                     let new = (s.reachable, s.connected, s.metric, !s.labels.is_empty(), s.ifindexes.first().copied().unwrap_or(0), s.nexthops.len());
                     if (e.ok, e.connected, e.metric, e.labeled, e.ifindex, e.hops) != new {
                         (e.ok, e.connected, e.metric, e.labeled, e.ifindex, e.hops) = new;
+                        e.at = Instant::now();
                         self.nh_changed(i, n);
                         if !s.reachable {
                             // `bgp fast-convergence`: do not wait for the hold timer.
@@ -1675,6 +1778,8 @@ impl Engine {
 
     /// Decide again where a next hop counts, also for routes leaked elsewhere.
     fn nh_changed(&mut self, i: usize, n: u32) {
+        let h = &self.nhs.list[n as usize];
+        dbg_log!(debug::NHT, "nexthop {} in {}: {}, metric {}, {} ways", h.addr, self.vname(i), if h.ok { "valid" } else { "unreachable" }, h.metric, h.gates.len());
         self.redecide_where(i, |st, p| st.get(p.attr).nh == n);
         for x in &mut self.insts {
             for tab in x.tabs.iter_mut().flatten() {
@@ -1777,6 +1882,7 @@ impl Engine {
 
     fn bfd_event(&mut self, ev: bfd_api::BfdEvent) {
         let up = ev.state == bfd_api::SessionState::Up;
+        dbg_log!(debug::BFD, "bfd: {:?}", ev);
         let ids: Vec<PeerId> = self.live_peers().filter(|p| p.bfd.is_some_and(|b| b.0 == ev.key)).map(|p| p.id).collect();
         for id in ids {
             self.peer_mut(id).bfd = Some((ev.key, up));
@@ -1961,6 +2067,10 @@ impl Engine {
                 }
             }
             let changed = touched || best != was;
+            if let Some(p) = cur.get().1.filter(|_| debug::on(debug::BESTPATH)).filter(|p| debug::prefix(debug::BESTPATH, p)) {
+                let name = |b: u16| tab.t.paths(d).get(b as usize).map_or("none".into(), |x| self.peers[x.peer as usize].as_ref().map_or("self".into(), |p| p.name()));
+                module_api::debug!("{p}({}): {n} paths, best path from {}, {} multipaths{}", self.vname(i), name(best), multi.len(), if changed { ", changed" } else { "" });
+            }
             // Leaking is about all paths, not only the selected ones.
             if vpn_src || vpn_dst || evpn_src || evpn_dst {
                 leaks.push(d);
@@ -2050,6 +2160,10 @@ impl Engine {
         let Some(p) = tab.t.key(d).prefix(f) else { return };
         let q = rib_api::Prefix::new(p.addr, p.len);
         let vrf = inst.vrf;
+        if debug::on(debug::ZEBRA) && debug::prefix(debug::ZEBRA, &p) {
+            let what = if new == 0 { "withdraw".into() } else { format!("install, attributes {:?}", self.fibs.list[new as usize].0) };
+            module_api::debug!("zebra: {p} VRF {}: {what}", vrf.0);
+        }
         let (b, refs) = tab.fib_batch.get_or_insert_with(|| (RouteBatch::with_capacity(vrf, 4096), HashMap::new()));
         if new == 0 {
             b.withdraw(q);

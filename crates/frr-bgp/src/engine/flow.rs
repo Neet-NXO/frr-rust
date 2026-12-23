@@ -2,6 +2,7 @@
 //! their installation as packet filters.
 
 use super::*;
+use crate::debug::{self, dbg_log};
 use rib_api::{FlowActions, FlowMatch, FlowRule, FragmentKind, Ranges};
 use std::cmp::Ordering;
 
@@ -388,6 +389,7 @@ impl Engine {
                 let _ = r.set_flows(old.0, vec![]);
             }
             let (vrf, rules) = &self.insts[i].flows;
+            dbg_log!(debug::FLOWSPEC | debug::PBR, "flowspec: {} rules for VRF {}", rules.len(), vrf.0);
             if old.0 == *vrf || !rules.is_empty() {
                 let _ = r.set_flows(*vrf, rules.clone());
             }

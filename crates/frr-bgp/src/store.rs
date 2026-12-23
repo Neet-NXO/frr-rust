@@ -36,6 +36,13 @@ pub struct Entry {
     pub nh: u32,
 }
 
+impl Entry {
+    /// How many hold this set.
+    pub fn uses(&self) -> u32 {
+        self.refs.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 #[derive(Default)]
 pub struct AttrStore {
     entries: Vec<Option<Entry>>,

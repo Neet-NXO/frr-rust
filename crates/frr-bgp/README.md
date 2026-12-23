@@ -40,10 +40,12 @@ Working:
 * RPKI caches over TCP and SSH, by VRF and with preferences.
 * BMP: routes before and after policy, Loc-RIB, mirroring, statistics. MRT
   files with messages, state changes and tables.
+* The `show`, `clear` and `debug` commands of FRR for all of this, with the
+  same text and JSON.
 
 Not done yet:
 
-* SNMP, VNC, some `show` commands.
+* SNMP, VNC, link-state routes of our own.
 * BGP sessions do not survive a restart of the RIB process yet.
 
 Different from FRR:
@@ -71,6 +73,9 @@ Different from FRR:
   `soft-reconfiguration inbound`. A collector that is too slow skips
   intermediate states. Changing listeners or destinations of a target
   reconnects all its collectors.
+* `show bgp ... version N`, `debug bgp lptest` and the event counters of update
+  groups have no counterpart: routes carry no version here, and update groups
+  are built in another way.
 * TCP-AO is not supported by FRR either.
 
 ## Tests
