@@ -544,6 +544,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
+ "ted-api",
 ]
 
 [[package]]
@@ -568,6 +569,7 @@ dependencies = [
  "module-api",
  "rib-api",
  "serde_json",
+ "ted-api",
 ]
 
 [[package]]
@@ -751,6 +753,7 @@ dependencies = [
  "module-api",
  "rib-api",
  "serde_json",
+ "ted-api",
 ]
 
 [[package]]

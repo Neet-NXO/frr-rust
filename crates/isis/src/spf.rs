@@ -74,7 +74,7 @@ impl Frags<'_> {
 }
 
 impl Engine {
-    fn alive(&self, l: u8) -> Vec<Frags<'_>> {
+    pub(crate) fn alive(&self, l: u8) -> Vec<Frags<'_>> {
         let mut out: Vec<Frags> = vec![];
         for (id, x) in self.lv(l).db.iter().filter(|(_, x)| !x.dead()) {
             let n = node_of(id);

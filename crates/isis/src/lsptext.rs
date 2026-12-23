@@ -240,6 +240,22 @@ fn link_attrs(o: &mut Out, i: usize, subs: &[(u8, &[u8])], app: bool) {
     }
 }
 
+/// The attributes of a link, as `show isis mpls-te interface` has them.
+pub fn te_params(subs: &[u8]) -> String {
+    let all: Vec<(u8, &[u8])> = Tlvs(subs).collect();
+    let mut o = Out::default();
+    link_attrs(&mut o, 4, &all, false);
+    let mut out = String::new();
+    // Bit positions are not shown here, and two names are longer.
+    for l in o.text.lines().filter(|l| !l.contains("Bit positions") && !l.contains("Ext Admin Group")) {
+        match l.trim().strip_prefix("Admin Group: ").and_then(|n| u32::from_str_radix(n.trim_start_matches("0x"), 16).ok()) {
+            Some(n) => out.push_str(&format!("    Administrative Group: 0x{n:x}\n")),
+            None => out.push_str(&(l.replace("Unidir. ", "Unidirectional ") + "\n")),
+        }
+    }
+    out
+}
+
 const ADJ_FLAGS: [(char, u8); 6] = [('F', 0x80), ('B', 0x40), ('V', 0x20), ('L', 0x10), ('S', 0x08), ('P', 0x04)];
 
 /// Label (3 bytes) or index (4 bytes).

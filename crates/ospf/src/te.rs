@@ -159,7 +159,7 @@ impl Engine {
     }
 }
 
-pub fn show(e: &Engine, a: &[&str], _json: bool) -> Option<String> {
+pub fn show(e: &Engine, a: &[&str], json: bool) -> Option<String> {
     let mut o = String::new();
     match a {
         ["router-info"] if e.conf.ri.on.is_none() && !e.sr_on() => o.push_str("  Router Information is disabled on this router\n"),
@@ -204,6 +204,30 @@ pub fn show(e: &Engine, a: &[&str], _json: bool) -> Option<String> {
                     }
                 }
             }
+        }
+        ["mpls-te", "database", ..] if !e.conf.te.on => o.push_str("MPLS-TE database is not enabled\n"),
+        ["mpls-te", "database", r @ ..] => {
+            let (r, detail) = match r {
+                [r @ .., "verbose"] => (r, true),
+                _ => (r, false),
+            };
+            let me = std::net::Ipv4Addr::from(e.rid).to_string();
+            let one;
+            let r = match r {
+                ["vertex", "self-originate"] => {
+                    one = ["vertex", &me];
+                    &one[..]
+                }
+                ["vertex", "adv-router", a] => {
+                    one = ["vertex", a];
+                    &one[..]
+                }
+                _ => r,
+            };
+            let parts: Vec<_> = e.areas.keys().map(|a| ("OSPFv2", e.topology(*a))).collect();
+            let q = igp::ted::Request { name: "OSPF", detail, json, kinds: e.ted_kinds() };
+            let find = |s: &str| Some(ted_api::NodeId::Ospf { router: s.parse().ok()?, network: None });
+            o.push_str(&igp::ted::show(&parts, r, &q, find)?.unwrap_or_else(|e| e));
         }
         _ => return None,
     }

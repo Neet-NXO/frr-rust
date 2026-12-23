@@ -99,6 +99,7 @@ impl Engine {
         }
         if relevant {
             self.spf_soon(l);
+            self.ted_soon(l);
         }
     }
 

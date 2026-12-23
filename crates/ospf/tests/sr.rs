@@ -148,3 +148,60 @@ fn traffic_engineering() {
     assert_eq!(opaque(&net, 1, true, 1).iter().filter(|x| x.contains("#0: 10.1.1.1\n")).count(), 1);
     assert_eq!(opaque(&net, 0, true, 1).iter().filter(|x| x.contains("#0: 10.1.1.1\n")).count(), 0);
 }
+
+#[test]
+fn traffic_engineering_database() {
+    let params = " link-params\n  metric 77\n  max-bw 1.25e+09\n  delay 100 min 90 max 110\n  admin-grp 0x10\n exit-link-params\n";
+    let mut net = row(|i| {
+        let links = format!("exit\ninterface left\n{params}exit\ninterface right\n{params}exit\n");
+        (links, format!("{} mpls-te on\n mpls-te router-address 10.0.0.{i}\n{}", segments(i), if i < 4 { " mpls-te export\n" } else { "" }))
+    });
+    net.nodes.iter_mut().for_each(|n| n.e.set_ted_wanted(true));
+    net.run(120_000);
+    let ted = |net: &Net, i: usize| net.nodes[i].teds[&0].clone();
+    let id = |n: u8| ted_api::NodeId::Ospf { router: [10, 0, 0, n].into(), network: None };
+    assert_eq!(ted(&net, 3), None);
+    let (a, mut b) = (ted(&net, 0).unwrap(), ted(&net, 2).unwrap());
+    assert_eq!((a.local(), b.local()), (Some(id(1)), Some(id(3))));
+    b.nodes.get_mut(&id(3)).unwrap().local = false;
+    b.nodes.get_mut(&id(1)).unwrap().local = true;
+    assert_eq!(a, b);
+    assert_eq!((a.nodes.len(), a.links.len()), (6, 10));
+    let (k, l) = a.links_from(id(4)).next().unwrap();
+    assert_eq!((k.to, k.local, k.remote), (id(3), Some("10.1.3.2".parse().unwrap()), Some("10.1.3.1".parse().unwrap())));
+    assert_eq!((l.metric, l.te_metric, l.admin_group, l.max_bandwidth.unwrap().bytes()), (1, Some(77), Some(16), 1.25e9));
+    assert_eq!((l.delay, l.adj_sids.len()), (Some(ted_api::Delay { average: 100, range: Some((90, 110)) }), 1));
+    let r = &a.prefixes[&ted_api::PrefixKey { node: id(4), prefix: "10.0.0.4/32".parse().unwrap() }];
+    assert_eq!((r.node, r.sids[0].sid), (true, ted_api::Sid::Index(4)));
+    let n = &a.nodes[&id(2)];
+    assert_eq!((n.router_v4, n.label(3), n.algorithms.clone()), (Some("10.0.0.2".parse().unwrap()), Some(20003), vec![0]));
+
+    let show = |net: &Net, w: &str| ospf::te::show(&net.nodes[0].e, &w.split(' ').collect::<Vec<_>>(), w.contains("json")).unwrap();
+    let db = show(&net, "mpls-te database");
+    assert!(db.contains("Total: 4 Vertices, 6 Edges, 6 Subnets") && db.contains("10.0.0.3\tOrigin: OSPFv2\tStatus: Sync\n\t2 Outgoing Edges, 1 Incoming Edges, 2 Subnets\n"), "{db}");
+    assert!(show(&net, "mpls-te database vertex adv-router 10.0.0.4 verbose").contains("    Type: Standard\n"));
+    assert!(show(&net, "mpls-te database vertex adv-router 10.0.0.9").starts_with("No vertex found"));
+    net.set_up(2, false, false);
+    net.run(10_000);
+    assert_eq!(ted(&net, 0).unwrap().links_from(id(3)).count(), 1);
+}
+
+/// Version 3 gives what it has without being told to.
+#[test]
+fn database_of_version_3() {
+    let mut net = Net::new(true);
+    for i in 1..=3 {
+        let r = net.router(&format!("interface lo\n ipv6 ospf6 area 0\ninterface eth0\n ipv6 ospf6 area 0\nrouter ospf6\n ospf6 router-id 10.0.0.{i}\n"));
+        net.iface(r, "lo", &[&format!("2001:db8::{i}/128")]);
+    }
+    let a: Vec<String> = (1..=3).map(|i| format!("2001:db8:1::{i}/64")).collect();
+    net.link(&a.iter().enumerate().map(|(i, a)| (i, "eth0", a.as_str())).collect::<Vec<_>>());
+    net.nodes[0].e.set_ted_wanted(true);
+    net.run(120_000);
+    let t = net.nodes[0].teds[&0].clone().unwrap();
+    assert_eq!((t.nodes.len(), t.links.len(), t.nodes.values().filter(|n| n.overload).count()), (4, 6, 0));
+    let nets: Vec<_> = t.nodes.keys().filter(|n| n.is_network()).collect();
+    assert!(t.links.keys().all(|k| (k.from == *nets[0]) != (k.to == *nets[0])));
+    assert!(t.prefixes.contains_key(&ted_api::PrefixKey { node: *nets[0], prefix: "2001:db8:1::/64".parse().unwrap() }));
+    assert_eq!(t.prefixes.len(), 4);
+}

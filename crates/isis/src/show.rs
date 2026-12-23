@@ -3,11 +3,12 @@
 use crate::adj::level_name;
 use crate::conf::{L1, L12, L2};
 use crate::engine::*;
-use crate::lsptext::{nlpid, tlvs};
+use crate::lsptext::{nlpid, te_params, tlvs};
 use crate::spf::Tree;
 use crate::sr::prefix_sid;
 use igp::sr::operation;
 use crate::tlv::*;
+use igp::ted::Request;
 use igp::timer::Ms;
 use rib_api::{Labels, Prefix};
 use serde_json::{json, Map, Value};
@@ -63,6 +64,9 @@ pub fn show(es: &[&Engine], w: &[&str]) -> Option<String> {
             ["algorithm", n] => Some(sr_nodes(es, &[n.parse().ok().filter(|n| *n >= 128)?])),
             _ => None,
         },
+        ["mpls-te", "router"] if !js => Some(te_routers(es)),
+        ["mpls-te", "interface", ref r @ ..] if !js && r.len() < 2 => Some(te_interfaces(es, r.first().copied())),
+        ["mpls-te", "database", ref r @ ..] => te_database(es, r, js),
         ["segment-routing", "srv6", "node"] if !js => Some(srv6_nodes(es)),
         ["flex-algo", ref r @ ..] if !js => match *r {
             [] => Some(flex_algos(es, None)),
@@ -542,6 +546,75 @@ fn adjacency(e: &Engine, c: &Circuit, a: &Adj, l: u8, left: u64, detail: bool, o
     j["interface"] = i;
     j["level"] = json!(level);
     j["expires-in"] = json!(span(left));
+}
+
+// ---- traffic engineering ----
+
+fn te_routers(es: &[&Engine]) -> String {
+    let mut o = String::new();
+    for e in es.iter().filter(|e| e.conf.te) {
+        let _ = writeln!(o, "Area {}:", e.conf.tag);
+        if let Some(a) = e.conf.te_router.or(e.rid) {
+            let _ = writeln!(o, "  MPLS-TE IPv4 Router-Address: {a}");
+        }
+        if let Some(a) = e.conf.te_router6 {
+            let _ = writeln!(o, "  MPLS-TE IPv6 Router-Address: {a}");
+        }
+        if e.conf.te_router.or(e.rid).is_none() && e.conf.te_router6.is_none() {
+            o.push_str("  N/A\n");
+        }
+    }
+    o
+}
+
+fn te_interfaces(es: &[&Engine], name: Option<&str>) -> String {
+    let mut o = String::new();
+    let mut found = false;
+    for e in es.iter().filter(|e| e.conf.te) {
+        if name.is_none() {
+            let _ = writeln!(o, "Area {}:", e.conf.tag);
+        }
+        for c in e.circuits.values().filter(|c| name.is_none_or(|n| n == c.name)) {
+            found = true;
+            if e.link_attrs(c).is_none() {
+                continue;
+            }
+            let l = e.each_level().find(|l| c.level & l != 0).unwrap_or(L1);
+            let _ = writeln!(o, "-- MPLS-TE link parameters for {} --\n{}---------------\n", c.name, te_params(&e.link_subs(c, l, None)));
+        }
+    }
+    match name {
+        Some(n) if !found => format!("ISIS is not enabled on circuit {n}\n"),
+        _ => o,
+    }
+}
+
+fn te_database(es: &[&Engine], w: &[&str], js: bool) -> Option<String> {
+    let (w, detail) = match w {
+        [r @ .., "detail"] if !js => (r, true),
+        _ => (w, false),
+    };
+    let mut o = String::new();
+    for e in es.iter().copied() {
+        if !e.conf.te {
+            let _ = writeln!(o, "MPLS-TE is disabled for Area {}", e.conf.tag);
+            continue;
+        }
+        if !js {
+            let _ = writeln!(o, "Area {}:", e.conf.tag);
+        }
+        let parts: Vec<_> = e.each_level().map(|l| (if l == L1 { "ISIS_L1" } else { "ISIS_L2" }, e.topology(l))).collect();
+        let find = |s: &str| {
+            let id = if s == "self" { lsp_id(&node(&e.conf.sys, 0), 0) } else { find_lsp(e, s)? };
+            Some(ted_api::NodeId::Isis { system: sys(&id), circuit: 0 })
+        };
+        let q = Request { name: "ISIS", detail, json: js, ..Default::default() };
+        match igp::ted::show(&parts, w, &q, find)? {
+            Ok(t) => o.push_str(&t),
+            Err(t) => return Some(o + &t),
+        }
+    }
+    Some(o)
 }
 
 // ---- database ----

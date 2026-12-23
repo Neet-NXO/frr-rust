@@ -14,6 +14,7 @@ pub mod spf;
 pub mod sr;
 pub mod srv6;
 mod syntax;
+mod ted;
 pub mod tlv;
 
 pub use module::{Isis, OpenFabric};

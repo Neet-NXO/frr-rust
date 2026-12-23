@@ -11,6 +11,7 @@ use igp::inst::{BfdSessions, Inst, Protocol};
 use igp::mib::Mib;
 use igp::rt::{self, Handle};
 use igp::sock::IsisSocket;
+use igp::ted::Publisher;
 use igp::timer::Ms;
 use ldp_api::{Asking, LdpSync, RemoteLabels, Tunnel};
 use module_api::{Command, ConfigLine, Context, Instance, Module, Section};
@@ -230,11 +231,17 @@ pub struct Proc {
     pool: Arc<Mutex<Pool>>,
     segments: BTreeMap<(String, String), BTreeMap<Ipv6Addr, SidAction>>,
     sids: BTreeMap<Ipv6Addr, SidAction>,
+    ted: Publisher,
     buf: Vec<u8>,
     /// After a restart: when the RIB may forget what is still missing. IS-IS itself
     /// has no graceful restart, as in FRR.
     again: bool,
     sweep: Option<Ms>,
+}
+
+fn origin(m: &Member, area: u32) -> ted_api::Origin {
+    let protocol = if m.e.conf.fabric { ted_api::Protocol::Fabric } else { ted_api::Protocol::Isis };
+    ted_api::Origin { protocol, instance: m.name.0.clone(), vrf: m.e.vrf, area }
 }
 
 fn unix_ms() -> i64 {
@@ -246,9 +253,14 @@ impl Proc {
         let h = handle.clone();
         let rib = ctx.connect_rib(Proto::Isis, Box::new(move |ev| h.rib_event(ev))).map_err(io::Error::other)?;
         rib.subscribe(Subscription { interfaces: true, vrfs: true, locators: !fabric, ..Default::default() }).map_err(io::Error::other)?;
+        let h = handle.clone();
+        let wanted = move |on| {
+            let _ = h.post(move |p: &mut Proc, now| p.ted_wanted(on, now));
+        };
+        let ted = if fabric { Publisher::new::<{ ted_api::FABRIC }>(ctx.services(), wanted) } else { Publisher::new::<{ ted_api::ISIS }>(ctx.services(), wanted) };
         Ok(Proc {
             fabric, hostname: system_name(), rib, handle, wall: 0, links: BTreeMap::new(), vrfs: BTreeMap::new(), confs: vec![], members: vec![],
-            subscribed: BTreeSet::new(), bfd: BfdSessions::default(), synced: BTreeSet::new(), ldp: None, segments: BTreeMap::new(), sids: BTreeMap::new(), pool: Default::default(), locators: BTreeMap::new(), wanted: BTreeMap::new(), remote: BTreeMap::new(), buf: vec![0; 65536],
+            subscribed: BTreeSet::new(), bfd: BfdSessions::default(), synced: BTreeSet::new(), ldp: None, segments: BTreeMap::new(), sids: BTreeMap::new(), ted, pool: Default::default(), locators: BTreeMap::new(), wanted: BTreeMap::new(), remote: BTreeMap::new(), buf: vec![0; 65536],
             again: ctx.restarted(), sweep: None,
         })
     }
@@ -272,6 +284,7 @@ impl Proc {
             m.e.installed.keys().for_each(|p| b.withdraw(*p));
             let _ = self.rib.submit(b);
             let _ = self.rib.set_labels(m.e.sr.labels.keys().map(|l| (*l, None)).collect());
+            [1, 2].into_iter().for_each(|l| self.ted.publish(origin(&m, l), None));
             if self.segments.remove(&m.name).is_some() {
                 self.set_sids();
             }
@@ -293,6 +306,7 @@ impl Proc {
                     let mut e = Engine::new(vrf.id, now, self.wall, seed);
                     e.set_hostname(&self.hostname);
                     e.set_router_id(vrf.router_id);
+                    e.set_ted_wanted(self.ted.is_wanted());
                     e.srv6.pool = self.pool.clone();
                     e.srv6.locators = self.locators.clone();
                     self.members.push(Member { name, e, socks: BTreeMap::new() });
@@ -337,6 +351,13 @@ impl Proc {
         self.sids = want;
     }
 
+    fn ted_wanted(&mut self, on: bool, now: Ms) {
+        for m in &mut self.members {
+            m.e.now = now;
+            m.e.set_ted_wanted(on);
+        }
+    }
+
     fn locator(&mut self, name: &str, l: Option<Locator>, now: Ms) {
         for m in &mut self.members {
             m.e.now = now;
@@ -371,6 +392,7 @@ impl Proc {
                     self.segments.insert(m.name.clone(), s);
                     self.set_sids();
                 }
+                Out::Ted(l, t) => self.ted.publish(origin(m, l as u32), t),
                 Out::Trap(t) => module_api::snmp::trap(t),
                 // LDP runs in the default VRF only.
                 Out::Remote(want) if m.e.vrf == VrfId::DEFAULT => {

@@ -25,6 +25,8 @@ pub enum Out {
     Release(u32, u32),
     /// All our SRv6 segments.
     Sids(BTreeMap<std::net::Ipv6Addr, SidAction>),
+    /// What others may know of a level.
+    Ted(u8, Option<ted_api::Topology>),
     Trap(module_api::snmp::Trap),
     /// Watch a neighbour, or with `None` no longer.
     Bfd { ifindex: u32, local: IpAddr, peer: IpAddr, conf: Option<Option<String>> },
@@ -219,6 +221,8 @@ pub(crate) enum T {
     Spf(u8),
     Overload,
     Ldp(u32),
+    /// Others need to know what has changed at a level.
+    Ted(u8),
     /// Look at the routes from elsewhere.
     Ext,
 }
@@ -278,6 +282,7 @@ pub struct Engine {
     /// What LDP was asked for.
     pub(crate) asked: BTreeSet<ldp_api::Tunnel>,
     pub started: Ms,
+    pub(crate) ted_wanted: bool,
     /// Number of the latest circuit.
     next_num: u32,
     pub(crate) was_overloaded: bool,
@@ -291,7 +296,7 @@ impl Engine {
             now, wall, vrf, conf: Conf::new(false, ""), hostname: String::new(), rid: None, links: BTreeMap::new(), circuits: BTreeMap::new(),
             levels: Default::default(), timers: Timers::default(), rng: Rng::new(seed), out: vec![], stats: Stats::default(), names: BTreeMap::new(),
             redist: BTreeMap::new(), starting: false, installed: BTreeMap::new(), rib_dirty: false, sr: Default::default(), srv6: Default::default(), remote: BTreeMap::new(), asked: BTreeSet::new(), started: now,
-            next_num: 0, was_overloaded: false, told: BTreeMap::new(),
+            ted_wanted: false, next_num: 0, was_overloaded: false, told: BTreeMap::new(),
         }
     }
 
@@ -337,6 +342,7 @@ impl Engine {
                     self.changed(L12);
                 }
                 T::Ldp(c) => self.ldp_timeout(c),
+                T::Ted(l) => self.give_ted(l),
                 T::Ext => self.sync_ext(),
             }
         }
@@ -385,6 +391,7 @@ impl Engine {
         for l in self.each_level().collect::<Vec<_>>() {
             self.spf_soon(l);
         }
+        self.ted_soon(L12);
         self.rib_dirty = true;
         self.timers.set_min(T::Spf(0), self.now);
     }

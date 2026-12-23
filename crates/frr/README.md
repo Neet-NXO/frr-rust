@@ -93,6 +93,14 @@ IS-IS 通告 locator、本机的 End（uN）SID 和每个邻居的 End.X（uA）
 
 `tools/interop_srv6.py` 与 FRR 混合组网对照。
 
+## 流量工程数据库
+
+IS-IS、OSPFv2、OSPFv3 和 OpenFabric 把链路状态数据库整理成节点、链路和前缀，经 `ted-api` 提供给 SR policy、BGP-LS 等使用者；没有使用者时不计算。
+
+- IS-IS：`mpls-te on` 加 `mpls-te export`，或 `distribute link-state`。OSPFv2：`mpls-te on` 加 `mpls-te export`。OSPFv3 和 OpenFabric 没有对应的命令，有使用者就提供。
+- `show isis [vrf NAME] mpls-te <database|router|interface>`、`show ip ospf mpls-te database` 只要求 `mpls-te on`。
+- 广播网络用伪节点表示；FRR 的数据库没有伪节点，因此 show 命令不显示它们。OSPF 的 show 还会列出 FRR 不收的末梢网段（掩码不是 /32 的）。
+
 ## NETCONF 与 gRPC
 
 默认关闭。`frr -M netconf` 打开 NETCONF，`frr -M grpc` 在 127.0.0.1:50051 打开 gRPC（`-M grpc:端口`、`-M grpc:地址:端口` 可改），两者可同时使用。
