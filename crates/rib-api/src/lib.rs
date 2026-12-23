@@ -401,6 +401,13 @@ pub trait RibClient: Send + Sync {
     fn untrack_nexthop(&self, vrf: VrfId, addr: IpAddr) -> Result<(), RibClosed>;
     /// Withdraw all routes of this protocol, in one VRF or in all.
     fn flush(&self, vrf: Option<VrfId>) -> Result<(), RibClosed>;
+    /// Called by the host when the protocol is about to restart: do not withdraw
+    /// its routes when this client is dropped. A new client of the same protocol
+    /// takes them over; those that it has not submitted again after `time` are
+    /// withdrawn, as is everything if no new client has come by then.
+    fn hold_routes(&self, _time: std::time::Duration) -> Result<(), RibClosed> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
