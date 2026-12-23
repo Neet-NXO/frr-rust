@@ -6,7 +6,7 @@
 #
 # KERNEL is a vmlinuz; MODULE_ROOT contains lib/modules/VERSION. For example from
 # the unpacked Ubuntu packages linux-image-*, linux-modules-* and
-# linux-modules-extra-*. Needs qemu-system-x86, busybox-static, nftables, cpio, kmod and zstd.
+# linux-modules-extra-*. Needs qemu-system-x86, busybox-static, nftables, cpio, kmod and zstd or xz.
 set -euo pipefail
 kernel=$1 modroot=$2 prog=$(realpath "$3"); shift 3
 ver=$(ls "$modroot/lib/modules" | head -1)
@@ -19,13 +19,15 @@ cp "$(command -v ip)" "$(command -v bridge)" "$(command -v nft)" "$prog" "$root/
 for f in "$root"/bin/{ip,bridge,nft} "$root/bin/$(basename "$prog")"; do
     ldd "$f" | grep -o '/[^ ]*' | while read -r l; do mkdir -p "$root$(dirname "$l")"; [ -e "$root$l" ] || cp -L "$l" "$root$l"; done
 done
+# A module without its compression: Ubuntu has .ko.zst, Debian .ko.xz.
+ko() { case $1 in *.zst) zstd -qdc "$1" ;; *.xz) xz -dc "$1" ;; *) cat "$1" ;; esac; }
 n=100
 for m in dummy veth vrf bonding 8021q macvlan bridge vxlan mpls_router mpls_iptunnel nft_meta_bridge nft_reject_bridge nft_limit nft_ct nft_fib_inet; do
     for f in $(modprobe -d "$modroot" -S "$ver" --show-depends $m | awk '$1=="insmod"{print $2}'); do
-        b=$(basename "$f" .zst)
+        b=$(basename "$f"); b=${b%.ko*}.ko
         ls "$root/mods" | grep -q -- "-$b\$" && continue
         n=$((n + 1))
-        case $f in *.zst) zstd -qdc "$f" ;; *) cat "$f" ;; esac >"$root/mods/$n-$b"
+        ko "$f" >"$root/mods/$n-$b"
     done
 done
 cat >"$root/init" <<EOF
