@@ -20,7 +20,7 @@ fn modules(a: &Args) -> Vec<Box<dyn Module>> {
         Box::new(ldp::MODULE),
         Box::new(rip::RIP),
         Box::new(rip::RIPNG),
-        Box::new(ospf::Ospf),
+        Box::new(ospf::Ospf { api: a.ospf_api }),
         Box::new(ospf::Ospf6),
         Box::new(isis::Isis),
         Box::new(isis::OpenFabric),

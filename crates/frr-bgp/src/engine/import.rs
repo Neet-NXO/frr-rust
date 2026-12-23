@@ -1,6 +1,7 @@
 //! Inbound processing: from parsed UPDATEs to paths in the table.
 
 use super::*;
+use crate::debug::{self, dbg_log, dbg_peer};
 use crate::config::Damp;
 use crate::policy::{BwStyle, PrefixList, RmCtx};
 use crate::store::hash_of;
@@ -34,6 +35,7 @@ impl Engine {
                     }
                 }
                 Run::EndOfRib(f) => {
+                    dbg_peer!(debug::UPDATE_IN | debug::GR, self.peer(id).name(), "rcvd End-of-RIB for {} from {}", f.name(), self.peer(id).name());
                     self.peer_mut(id).count[f as usize].eor = true;
                     self.purge(id, Some(f), |x| x.flags & P_STALE != 0);
                     self.peer_mut(id).llgr[f as usize] = None;
@@ -179,7 +181,7 @@ impl Engine {
         }
     }
 
-    fn rm_ctx(&self, id: PeerId, f: Family, k: KeyRef<'_>, a: &Attrs) -> RmCtx {
+    pub(super) fn rm_ctx(&self, id: PeerId, f: Family, k: KeyRef<'_>, a: &Attrs) -> RmCtx {
         let p = self.peer(id);
         let conf = &self.insts[p.inst].conf;
         let mut c = RmCtx {
@@ -254,6 +256,24 @@ impl Engine {
         let i = self.store.intern_new(a);
         self.attach_nh(i);
         i
+    }
+
+    /// Log what a neighbour sent (`debug bgp updates in`).
+    fn log_update(&self, id: PeerId, f: Family, k: KeyRef<'_>, what: std::fmt::Arguments<'_>) {
+        let name = self.peer(id).name();
+        if !self.logged(debug::UPDATE_IN, &name, k.prefix(f)) {
+            return;
+        }
+        module_api::debug!("{name} rcvd {} {} {what}", k.display(f), f.name());
+    }
+
+    /// Is the topic on for this neighbour and prefix?
+    pub(super) fn logged(&self, t: debug::Topic, name: &str, p: Option<Prefix>) -> bool {
+        if !debug::peer(t, name) || p.is_some_and(|p| !debug::update_prefix(&p)) {
+            return false;
+        }
+        let list = debug::list(t, name);
+        list.is_none_or(|l| p.is_some_and(|p| self.conf.policies.prefix_lists.get(&(p.addr.is_ipv6(), l)).is_some_and(|l| l.permits(&p))))
     }
 
     fn announce(&mut self, id: PeerId, f: Family, raw: Attrs, hash: u64, nlri: &[Nlri]) {
@@ -353,6 +373,16 @@ impl Engine {
     /// Store the result of import for one NLRI. `raw` is set when received
     /// attributes must be remembered in addition to (or instead of) `acc`.
     fn place(&mut self, id: PeerId, f: Family, k: KeyRef<'_>, path_id: u32, acc: Option<AttrId>, raw: Option<AttrId>) {
+        if debug::on(debug::UPDATE_IN) {
+            let text = match acc {
+                Some(a) => {
+                    let a = &self.store.get(a).attrs;
+                    format!("nexthop {}, path {}{}", a.nexthop, self.path_text(a), if debug::on(debug::UPDATE_DETAIL) { format!(", metric {}, localpref {}, community {}, extcommunity {}", a.med, a.local_pref, attr::comm_string(a), attr::ecomm_string(a)) } else { String::new() })
+                }
+                None => "-- DENIED due to policy or a loop".into(),
+            };
+            self.log_update(id, f, k, format_args!("{text}"));
+        }
         let inst = self.peer(id).inst;
         let (attr, flags) = match (acc, raw) {
             (Some(a), _) => (a, 0),
@@ -420,6 +450,9 @@ impl Engine {
                 } else {
                     tab.touch(d, false);
                     tab.note(d, &p);
+                    if t < 2 {
+                        self.insts[inst].stats.added += 1;
+                    }
                     if p.peer != LOCAL {
                         let c = &mut self.peers[p.peer as usize].as_mut().expect("live peer").count[t];
                         c.paths += 1;
@@ -450,6 +483,9 @@ impl Engine {
             }
             (k, _) => k.as_ref(),
         };
+        if debug::on(debug::UPDATE_IN) {
+            self.log_update(id, f, k, format_args!("-- withdrawn"));
+        }
         let Some(d) = self.insts[inst].tabs[f.table() as usize].as_ref().and_then(|t| t.t.find(k)) else {
             return self.count(id, UNKNOWN_WITHDRAW, 1);
         };
@@ -622,7 +658,7 @@ impl Engine {
 
     // ---- route flap damping (RFC 2439) -----------------------------------
 
-    fn damp_conf(&self, id: PeerId, f: Family) -> Option<Damp> {
+    pub(super) fn damp_conf(&self, id: PeerId, f: Family) -> Option<Damp> {
         let p = self.peers[id as usize].as_ref()?;
         if p.kind != PeerKind::Ebgp {
             return None;
@@ -638,11 +674,10 @@ impl Engine {
         if add == 0.0 && !tab.damp.contains_key(&key) {
             return;
         }
-        let e = tab.damp.entry(key).or_insert((0.0, now));
-        let ceiling = c.reuse as f32 * 2f32.powf(c.max as f32 / c.half_life as f32);
-        e.0 = (e.0 * 0.5f32.powf((now - e.1) as f32 / c.half_life as f32) + add).min(ceiling);
-        e.1 = now;
-        let v = e.0;
+        let e = tab.damp.entry(key).or_insert(Flap { penalty: 0.0, time: now, start: now, flaps: 0 });
+        let v = (e.at(&c, now) + add).min(c.ceiling());
+        (e.penalty, e.time) = (v, now);
+        e.flaps += (add > 0.0) as u32;
         if let Some(p) = tab.t.paths_mut(d).iter_mut().find(|p| p.peer == id && p.path_id == path_id) {
             let was = p.flags & P_DAMPED != 0;
             let is = if was { v >= c.reuse as f32 } else { v >= c.suppress as f32 };
@@ -666,7 +701,7 @@ impl Engine {
                         Some(c) => {
                             self.damp_check(i, f, d, id, pid, 0.0, c);
                             let tab = self.insts[i].tabs[f as usize].as_mut().unwrap();
-                            if tab.damp[&(d, id, pid)].0 < c.reuse as f32 / 2.0 {
+                            if tab.damp[&(d, id, pid)].penalty < c.reuse as f32 / 2.0 {
                                 tab.damp.remove(&(d, id, pid));
                             }
                         }
@@ -718,6 +753,7 @@ impl Engine {
         let Some(r) = self.rpki.get_mut(&u.vrf).filter(|r| r.run == u.run && u.run != 0) else { return };
         let before = r.vrps.connected();
         let changed = r.vrps.apply(u.server, u.what);
+        dbg_log!(debug::RPKI, "rpki: update from cache {}, data changed: {changed:?}, connected: {}", u.server, r.vrps.connected());
         if !before && r.vrps.connected() {
             // Neighbours with `rpki strict` waited for this.
             let ids: Vec<PeerId> = self

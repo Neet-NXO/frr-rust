@@ -325,6 +325,13 @@ pub struct Damp {
     pub max: u32,
 }
 
+impl Damp {
+    /// The highest penalty: a path is not held longer than `max`.
+    pub fn ceiling(&self) -> f32 {
+        self.reuse as f32 * 2f32.powf(self.max as f32 / self.half_life as f32)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Aggregate {
     pub prefix: Prefix,
@@ -709,8 +716,28 @@ pub struct Config {
     /// Interfaces with `mpls bgp forwarding`: labels may be sent to eBGP
     /// neighbours there.
     pub mpls_forwarding: BTreeSet<String>,
+    /// What to log in detail (`debug bgp ...`).
+    pub debug: BTreeSet<String>,
     /// `mpls bgp l3vpn-multi-domain-switching`
     pub mpls_switching: BTreeSet<String>,
+    pub traps: Traps,
+}
+
+/// Which SNMP notifications are sent (`bgp snmp traps ...`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Traps {
+    /// rfc4273
+    pub bgp4: bool,
+    /// bgp4-mibv2
+    pub bgp4v2: bool,
+    /// rfc4382
+    pub l3vpn: bool,
+}
+
+impl Default for Traps {
+    fn default() -> Traps {
+        Traps { bgp4: true, bgp4v2: false, l3vpn: true }
+    }
 }
 
 /// VRF or view of a `router bgp` line.
@@ -771,6 +798,7 @@ fn keeps_no(t: &[&str]) -> bool {
             | ["bgp", "hard-administrative-reset"]
             | ["bgp", "graceful-restart", "notification"]
             | ["bgp", "ipv6-auto-ra"]
+            | ["bgp", "snmp", "traps", "rfc4273" | "rfc4382"]
             | ["bgp", "retain", "route-target", "all"]
             | ["bmp", "stats", "send-experimental"]
             | ["srv6-only"]
@@ -1060,12 +1088,13 @@ impl Tree {
                 | ["ip" | "ipv6", "prefix-list" | "route" | "access-list", ..]
                 | ["mac", "access-list", ..]
                 | ["dump", "bgp", ..]
-                | ["bgp", "as-path" | "community" | "community-list" | "large-community-list" | "extcommunity-list", ..]
+                | ["bgp", "snmp" | "as-path" | "community" | "community-list" | "large-community-list" | "extcommunity-list", ..]
                 | ["access-list", ..]
                 | ["hostname", ..]
                 | ["interface", ..]
                 | ["mpls", "label", ..]
                 | ["log", ..]
+                | ["debug", ..]
                 | ["rpki"]
         ) || matches!(t, ["route-map", _, "permit" | "deny", _]);
         if global {
@@ -1124,6 +1153,23 @@ impl Tree {
                     };
                     let asn = parse_as(asn).ok_or_else(|| e("bad AS number"))?;
                     c.instances.push(compile_instance(n, asn, vrf, &mut warn)?);
+                }
+                ["debug", "bgp", ref w @ ..] => {
+                    let w = w.join(" ");
+                    if !crate::debug::valid(&w) {
+                        return Err(e("unknown debugging command"));
+                    }
+                    c.debug.insert(w);
+                }
+                ["debug", "rpki"] => drop(c.debug.insert("rpki".into())),
+                ["bgp", "snmp", "traps", w] | ["no", "bgp", "snmp", "traps", w] => {
+                    let on = t[0] != "no";
+                    match w {
+                        "rfc4273" => c.traps.bgp4 = on,
+                        "rfc4382" => c.traps.l3vpn = on,
+                        "bgp4-mibv2" => c.traps.bgp4v2 = on,
+                        _ => return Err(e("unknown kind of trap")),
+                    }
                 }
                 ["rpki"] => c.rpki.push(compile_rpki(None, n)?),
                 ["dump", "bgp", kind, path, ref i @ ..] if i.len() < 2 => {

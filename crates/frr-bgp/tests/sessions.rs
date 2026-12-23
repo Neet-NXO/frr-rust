@@ -89,8 +89,8 @@ fn two_daemons_exchange_routes() {
     // Both connect at the same time; exactly one session must survive.
     std::thread::sleep(Duration::from_millis(4500));
     let o = a.cmd("show bgp neighbors");
-    assert!(o.contains("Connections dropped 0"), "keepalives hold the session: {o}");
-    assert!(o.contains("extended message true"));
+    assert!(o.contains("Connections established 1; dropped 0"), "keepalives hold the session: {o}");
+    assert!(o.contains("Extended Message: advertised and received"));
     a.conf("router bgp 65001\n address-family ipv4 unicast\n no network 10.1.0.0/16");
     b.wait("show bgp", "Displayed 1 routes");
     a.cmd("clear bgp *");
@@ -111,7 +111,7 @@ fn graceful_restart_between_daemons() {
     drop(a);
     b.wait("show bgp", "S>");
     let a = Daemon::start("127.0.0.13", p, &ca);
-    b.wait("show bgp neighbors", "End-of-RIB received");
+    b.wait("show bgp neighbors", "End-of-RIB received: Yes");
     let o = b.wait("show bgp", "*>  10.1.0.0/16");
     assert!(!o.contains("S>"));
     drop(a);
@@ -252,7 +252,7 @@ fn hold_timer_and_message_errors() {
     let mut m = Manual::connect(23, 24, p);
     m.establish(&Manual::open(23));
     m.s.write_all(&Notification::cease(2, "maintenance").encode()).unwrap();
-    d.wait("show bgp neighbors", "notification received: Cease/Administrative Shutdown");
+    d.wait("show bgp neighbors", "Notification received (Cease/Administrative Shutdown)");
 }
 
 #[test]

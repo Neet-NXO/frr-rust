@@ -323,6 +323,9 @@ impl Engine {
         } else {
             self.aged.remove(&k);
         }
+        if !(aged && old.as_ref().is_some_and(|o| o.max_aged(now))) {
+            self.api_lsa(&k, aged);
+        }
         // Newer than what neighbors have been sent.
         if old.is_some() {
             self.drop_rxmt(&k);

@@ -45,6 +45,15 @@ impl Notification {
         }
         Notification { code: 6, sub, data }
     }
+    /// Text sent with an administrative shutdown or reset.
+    pub fn shutdown_text(&self) -> Option<String> {
+        let data = match (self.code, self.sub, &self.data[..]) {
+            (6, 9, [6, 2 | 4, d @ ..]) | (6, 2 | 4, d) => d,
+            _ => return None,
+        };
+        let (n, text) = data.split_first()?;
+        text.get(..*n as usize).filter(|t| !t.is_empty()).map(|t| String::from_utf8_lossy(t).into_owned())
+    }
     pub fn encode(&self) -> Vec<u8> {
         let mut v = begin(MSG_NOTIFICATION);
         v.push(self.code);

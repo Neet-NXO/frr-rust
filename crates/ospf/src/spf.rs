@@ -444,6 +444,7 @@ impl Engine {
         self.routes.ranges = ranges;
         self.routes.asbrs = asbrs;
         self.install_routes(table);
+        self.api_routers();
         self.stats.spf_us = t0.elapsed().as_micros() as u64;
         if changed {
             self.dirty = true;

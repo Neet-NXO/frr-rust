@@ -12,7 +12,34 @@ pub struct BgpModule;
 
 struct Running {
     ctx: Context,
+    /// For SNMP: the BGP that runs now.
+    mib: Arc<Asked>,
     state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct Asked(Mutex<Option<crate::daemon::Mib>>);
+
+impl Asked {
+    fn ask(&self, oid: &[u32], next: bool) -> Option<(Vec<u32>, snmp::Value)> {
+        let m = self.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        m?.ask(oid, next)
+    }
+    fn set(&self, m: Option<crate::daemon::Mib>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = m;
+    }
+}
+
+impl snmp::Mib for Asked {
+    fn roots(&self) -> Vec<Vec<u32>> {
+        crate::engine::snmp::roots()
+    }
+    fn get(&self, oid: &[u32]) -> Option<snmp::Value> {
+        self.ask(oid, false).map(|x| x.1)
+    }
+    fn next(&self, oid: &[u32]) -> Option<(Vec<u32>, snmp::Value)> {
+        self.ask(oid, true)
+    }
 }
 
 #[derive(Default)]
@@ -31,7 +58,7 @@ impl Module for BgpModule {
         crate::commands::COMMANDS
     }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
-        Ok(Arc::new(Running { ctx, state: Mutex::default() }))
+        Ok(Arc::new(Running { ctx, mib: Arc::default(), state: Mutex::default() }))
     }
 }
 
@@ -135,6 +162,7 @@ impl Running {
             on_thread_start: Arc::new(move || e.enter()),
             ..Default::default()
         })?;
+        self.mib.set(Some(bgp.mib()));
         let set = bgp.bfd_setter();
         let watch = self.ctx.services().watch::<dyn bfd_api::Bfd>(set);
         Ok((bgp, watch))
@@ -143,6 +171,7 @@ impl Running {
     /// Bring the running BGP in line with the tree.
     fn update(&self, st: &mut State) -> Result<(), String> {
         if !st.tree.active() || st.stopped {
+            self.mib.set(None);
             let old = st.bgp.take();
             return old.map_or(Ok(()), |(b, w)| {
                 drop(w);
@@ -190,7 +219,7 @@ impl Instance for Running {
 
     fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
         let w: Vec<&str> = line.split_whitespace().collect();
-        if !matches!(w[..], ["show" | "clear", "bgp", ..] | ["show" | "clear", "ip", "bgp", ..] | ["show", "rpki", ..] | ["show", "bmp"] | ["rpki", ..]) {
+        if !matches!(w[..], ["show" | "clear" | "debug", "bgp", ..] | ["show" | "clear", "ip", "bgp", ..] | ["show", "ip", "as-path-access-list", ..] | ["show", "debugging", ..] | ["no", "debug", ..] | ["debug", "rpki"] | ["show", "rpki", ..] | ["show", "bmp"] | ["rpki", ..]) {
             return Err(CmdError::Unknown);
         }
         // Not while the output is written.
@@ -200,9 +229,14 @@ impl Instance for Running {
         c.run(line, out).map_err(|e| if e == "Unknown command" { CmdError::Unknown } else { CmdError::Failed(e) })
     }
 
+    fn mib(&self) -> Option<Arc<dyn snmp::Mib>> {
+        Some(self.mib.clone())
+    }
+
     fn stop(&self, _why: Stop) {
         let mut st = self.lock();
         st.stopped = true;
+        self.mib.set(None);
         if let Some((b, w)) = st.bgp.take() {
             drop(w);
             let _ = b.stop();

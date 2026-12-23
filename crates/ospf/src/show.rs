@@ -1219,7 +1219,12 @@ fn detail(e: &Engine, k: &LsaKey, l: &Lsa, o: &mut String) -> Value {
                 "  Opaque-Type {kind} ({})\n  Opaque-ID   0x{id:x}\n  Opaque-Info: {} octets of data{}\n",
                 opaque_name(kind), b.len(), if whole { "" } else { "(Invalid length?)" }
             );
-            let (text, v) = crate::opaque::describe(k, b);
+            let (mut text, mut v) = crate::opaque::describe(k, b);
+            if whole && e.api.types.contains(&(k.kind, kind as u8)) {
+                let hex: String = b.iter().map(|x| format!("0x{x:x} ")).collect();
+                text = format!("  Added using OSPF API: {} octets of opaque data \n  Opaque data: {hex}\n", b.len());
+                v = json!({"opaqueData": b.iter().map(|x| format!("{x:02x}")).collect::<String>()});
+            }
             o.push_str(&text);
             j.extend(obj(json!({"opaqueType": opaque_name(kind), "opaqueId": id, "opaqueLength": b.len(), "opaqueLengthValid": whole})));
             if whole {

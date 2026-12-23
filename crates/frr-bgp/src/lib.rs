@@ -7,6 +7,7 @@ pub mod bmp;
 mod commands;
 pub mod config;
 pub mod daemon;
+pub mod debug;
 pub mod decision;
 pub mod engine;
 pub mod module;

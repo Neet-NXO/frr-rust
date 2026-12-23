@@ -2,6 +2,7 @@
 //! writing. One task per neighbour drives connection setup; an established
 //! session adds a reader and a writer task.
 
+use crate::debug::{self, dbg_peer};
 use crate::config::PeerConf;
 use crate::engine::{Ctl, Down, Event, OrfOp, Out, Outbox, SessionConf, Stats, HIGH_WATER};
 use crate::policy::PrefixRule;
@@ -76,6 +77,8 @@ impl Drop for Listener {
         for t in &self.tasks {
             t.abort();
         }
+        let fds: Vec<i32> = self.fds.iter().map(|s| s.as_raw_fd()).collect();
+        LISTENING.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| !fds.contains(&l.1));
     }
 }
 
@@ -89,6 +92,13 @@ impl Default for Options {
     fn default() -> Self {
         Options { port: 179, listen: vec![Ipv4Addr::UNSPECIFIED.into(), Ipv6Addr::UNSPECIFIED.into()] }
     }
+}
+
+/// Listening sockets: VRF, descriptor, address.
+static LISTENING: std::sync::Mutex<Vec<(Option<String>, i32, SocketAddr)>> = std::sync::Mutex::new(vec![]);
+
+pub fn listening() -> Vec<(Option<String>, i32, SocketAddr)> {
+    LISTENING.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Execute the engine's session requests until it goes away.
@@ -210,6 +220,9 @@ fn listen(vrf: &Option<String>, opt: &Options, tx: &mpsc::UnboundedSender<Accept
         })();
         match r {
             Ok(s) => {
+                if let Ok(a) = s.local_addr() {
+                    LISTENING.lock().unwrap_or_else(|e| e.into_inner()).push((vrf.clone(), s.as_raw_fd(), a));
+                }
                 let s = Arc::new(s);
                 l.fds.push(s.clone());
                 let (tx, vrf) = (tx.clone(), vrf.clone());
@@ -366,7 +379,11 @@ impl Task {
     }
 
     fn state(&self, s: u32) {
-        self.stats.state.store(s, Relaxed);
+        let old = self.stats.state.swap(s, Relaxed);
+        if old != s {
+            let name = |i: u32| STATES[(i as usize).min(STATES.len() - 1)];
+            dbg_peer!(debug::EVENTS, self.name(), "{} went from {} to {}", self.name(), name(old), name(s));
+        }
     }
 
     async fn run(self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
@@ -489,7 +506,7 @@ impl Task {
         if h.s.write_all(&wire::keepalive()).await.is_err() {
             return Err(false);
         }
-        self.stats.msg_out.fetch_add(1, Relaxed);
+        self.stats.sent(wire::MSG_KEEPALIVE, 1);
         let limit = Duration::from_secs(if h.neg.hold == 0 { 240 } else { h.neg.hold as u64 });
         let r = loop {
             tokio::select! {
@@ -505,7 +522,10 @@ impl Task {
             }
         };
         match r {
-            Ok(Ok(m)) if m[18] == wire::MSG_KEEPALIVE => Ok(h),
+            Ok(Ok(m)) if m[18] == wire::MSG_KEEPALIVE => {
+                self.stats.received(wire::MSG_KEEPALIVE);
+                Ok(h)
+            }
             Ok(Ok(m)) if m[18] == wire::MSG_NOTIFICATION => {
                 self.note_received(&m);
                 Err(false)
@@ -529,7 +549,11 @@ impl Task {
         let mut h = self.handshake(s, false).await?;
         h.s.write_all(&wire::keepalive()).await.map_err(|e| e.to_string())?;
         match tokio::time::timeout(Duration::from_secs(10), read_msg(&mut h.s, wire::MAX_MSG)).await {
-            Ok(Ok(m)) if m[18] == wire::MSG_KEEPALIVE => Ok(Half { confirmed: true, ..h }),
+            Ok(Ok(m)) if m[18] == wire::MSG_KEEPALIVE => {
+                self.stats.sent(wire::MSG_KEEPALIVE, 1);
+                self.stats.received(wire::MSG_KEEPALIVE);
+                Ok(Half { confirmed: true, ..h })
+            }
             _ => Err("not confirmed".into()),
         }
     }
@@ -617,8 +641,9 @@ impl Task {
         }
         let sent = mine.encode();
         s.write_all(&sent).await.map_err(|e| e.to_string())?;
-        self.stats.msg_out.fetch_add(1, Relaxed);
+        self.stats.sent(wire::MSG_OPEN, 1);
         self.state(3);
+        dbg_peer!(debug::EVENTS, self.name(), "{} sending OPEN, version 4, my as {}, holdtime {}", self.name(), mine.asn, mine.hold);
         let m = match tokio::time::timeout(Duration::from_secs(240), read_msg(&mut s, wire::MAX_MSG)).await {
             Ok(Ok(m)) => m,
             Ok(Err(Fail::Bad(n))) => {
@@ -632,7 +657,8 @@ impl Task {
                 return Err("no OPEN received".into());
             }
         };
-        self.stats.msg_in.fetch_add(1, Relaxed);
+        self.stats.received(m[18]);
+        dbg_peer!(debug::EVENTS, self.name(), "{} rcvd message type {}, length {}", self.name(), m[18], m.len());
         let checked = match m[18] {
             wire::MSG_OPEN => Open::decode(&m).and_then(|o| self.check(&mine, o)),
             wire::MSG_NOTIFICATION => {
@@ -642,7 +668,11 @@ impl Task {
             _ => Err(Notification::new(5, 1)),
         };
         match checked {
-            Ok(neg) => Ok(Half { s, neg: Negotiated { opens: Arc::new((sent, m)), ..neg }, outgoing, confirmed: false }),
+            Ok(neg) => {
+                dbg_peer!(debug::EVENTS, self.name(), "{} rcvd OPEN, version 4, remote-as (in open) {}, holdtime {}, id {}", self.name(), neg.remote_as, neg.hold, std::net::Ipv4Addr::from(neg.remote_id));
+                dbg_peer!(debug::AS4, self.name(), "{} 4-octet AS numbers: {}", self.name(), neg.as4);
+                Ok(Half { s, neg: Negotiated { opens: Arc::new((sent, m)), ..neg }, outgoing, confirmed: false })
+            }
             Err(n) => {
                 module_api::info!("{}: OPEN rejected: {n}", self.name());
                 let t = n.to_string();
@@ -734,6 +764,7 @@ impl Task {
         let (r, w) = h.s.into_split();
         let alive = Arc::new(Alive { start: Instant::now(), last: AtomicU64::new(0), busy: AtomicBool::new(false) });
         let reader = Reader {
+            name: self.name(),
             peer: self.peer,
             epoch,
             ctx,
@@ -752,7 +783,7 @@ impl Task {
         };
         let (close_tx, close_rx) = oneshot::channel::<Notification>();
         let mut rd = tokio::spawn(reader.run(r));
-        let mut wr = tokio::spawn(writer(w, out_rx, close_rx, queued, ka, hold, self.stats.clone(), self.engine.clone()));
+        let mut wr = tokio::spawn(writer(w, out_rx, close_rx, queued, ka, hold, self.stats.clone(), self.engine.clone(), self.name()));
         let mut close_tx = Some(close_tx);
         let limit = Duration::from_secs(hold as u64);
         let mut again: Option<Fut> = None;
@@ -922,6 +953,7 @@ struct Reader {
     /// Highest round trip time (ms) and how often it may be exceeded.
     rtt_limit: Option<(u32, u8)>,
     dynamic: bool,
+    name: String,
 }
 
 /// Bytes parsed per batch, and batches one session may have in flight.
@@ -961,15 +993,15 @@ impl Reader {
                 }
                 let m = &buf[o..o + len];
                 o += len;
-                self.stats.msg_in.fetch_add(1, Relaxed);
+                self.stats.received(typ);
                 match typ {
                     wire::MSG_UPDATE => {
-                        self.stats.upd_in.fetch_add(1, Relaxed);
                         if let Err(e) = update::parse(m, &self.ctx, &self.families, &self.addpath, hash_of, &mut b) {
                             fail = Some(Down::Sent(e));
                         }
                     }
                     wire::MSG_KEEPALIVE => {
+                        dbg_peer!(debug::KEEPALIVE, self.name, "{} KEEPALIVE rcvd", self.name);
                         let rtt = tcp_rtt(r.as_ref());
                         self.stats.rtt.store(rtt, Relaxed);
                         match self.rtt_limit {
@@ -1115,6 +1147,7 @@ async fn writer(
     hold: u16,
     stats: Arc<Stats>,
     engine: Sender<Event>,
+    name: String,
 ) -> Down {
     // RFC 9687: give up on a peer that stops reading.
     let send_hold = Duration::from_secs(if hold == 0 { 3600 } else { (hold as u64 * 2).max(480) });
@@ -1129,6 +1162,7 @@ async fn writer(
             n = &mut close, if !closed => match n {
                 Ok(n) => {
                     let _ = w.write_all(&n.encode()).await;
+                    stats.sent(wire::MSG_NOTIFICATION, 1);
                     let _ = w.shutdown().await;
                     return Down::Sent(n);
                 }
@@ -1138,7 +1172,8 @@ async fn writer(
                 if w.write_all(&wire::keepalive()).await.is_err() {
                     return Down::Lost("connection failed");
                 }
-                stats.msg_out.fetch_add(1, Relaxed);
+                stats.sent(wire::MSG_KEEPALIVE, 1);
+                dbg_peer!(debug::KEEPALIVE, name, "{name} sending KEEPALIVE");
             }
             o = rx.recv() => {
                 let Some(o) = o else {
@@ -1147,12 +1182,11 @@ async fn writer(
                 };
                 let data: &[u8] = match &o {
                     Out::Own(v) => {
-                        stats.msg_out.fetch_add(1, Relaxed);
+                        stats.sent(v.get(18).copied().unwrap_or(0), 1);
                         v
                     }
                     Out::Shared(p, patch) => {
-                        stats.msg_out.fetch_add(p.messages as u64, Relaxed);
-                        stats.upd_out.fetch_add(p.messages as u64, Relaxed);
+                        stats.sent(wire::MSG_UPDATE, p.messages as u64);
                         if p.nh_offsets.is_empty() {
                             &p.data
                         } else {
@@ -1166,6 +1200,7 @@ async fn writer(
                     }
                     Out::Close(n) => {
                         let _ = w.write_all(&n.encode()).await;
+                        stats.sent(wire::MSG_NOTIFICATION, 1);
                         let _ = w.shutdown().await;
                         return Down::Sent(n.clone());
                     }

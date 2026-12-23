@@ -773,15 +773,15 @@ fn slow_neighbours_do_not_block_others() {
 fn update_groups_are_shared_and_split() {
     let mut n = net(&[11, 12, 13, 14], "");
     n.send(11, P, "");
-    assert_eq!(n.cmd("show bgp update-groups").lines().count(), 1);
+    assert_eq!(n.cmd("show bgp update-groups").matches("Update-group").count(), 1);
     n.log(12);
     n.log(13);
     n.conf("router bgp 65000\n address-family ipv4 unicast\n neighbor 10.0.0.13 route-map X out\nroute-map X permit 10\n set metric 1");
-    assert_eq!(n.cmd("show bgp update-groups").lines().count(), 2);
+    assert_eq!(n.cmd("show bgp update-groups").matches("Update-group").count(), 2);
     assert_eq!((n.log(12).len(), n.log(13).len()), (0, 1));
     n.conf("router bgp 65000\n neighbor 10.0.0.14 solo\n");
     n.up(14);
-    assert_eq!(n.cmd("show bgp update-groups").lines().count(), 3);
+    assert_eq!(n.cmd("show bgp update-groups").matches("Update-group").count(), 3);
     assert_eq!(n.adv(14, P), n.adv(12, P));
     n.finish();
 }
@@ -796,7 +796,7 @@ fn malformed_updates_are_withdrawn_and_counted() {
     n.feed(11, &d);
     n.run();
     assert_eq!(n.adv(12, P), "-");
-    assert!(n.cmd("show bgp neighbors 10.0.0.11").contains("treated as withdraw 1"));
+    assert!(n.cmd("show bgp neighbors 10.0.0.11").contains("Attributes discarded: 1\n"));
     n.finish();
 }
 
@@ -826,7 +826,7 @@ fn show_commands() {
         ("show bgp regexp _77$", "Displayed 1 routes"),
         ("show bgp neighbors 10.0.0.12 advertised-routes", "Total number of prefixes 2"),
         ("show bgp neighbors 10.0.0.11 routes", "Displayed 2 routes"),
-        ("show bgp neighbors", "Hold time 90"),
+        ("show bgp neighbors", "Hold time is 90 seconds"),
         ("show bgp nexthop", "10.0.0.11 valid"),
         ("show running-config", "neighbor 10.0.0.11 remote-as 65011"),
         ("show memory", "2 prefixes, 2 paths"),
@@ -840,7 +840,7 @@ fn show_commands() {
         assert!(o.contains(want), "{c}: {o}");
     }
     let j: serde_json::Value = serde_json::from_str(&n.cmd("show bgp summary json")).unwrap();
-    assert_eq!(j["ipv4 unicast"]["peers"]["10.0.0.11"]["pfxRcd"], 2, "{j}");
+    assert_eq!(j["ipv4Unicast"]["peers"]["10.0.0.11"]["pfxRcd"], 2, "{j}");
     serde_json::from_str::<serde_json::Value>(&n.cmd("show bgp json")).unwrap();
     serde_json::from_str::<serde_json::Value>(&n.cmd("show memory json")).unwrap();
     n.finish();
@@ -912,5 +912,97 @@ route-map M permit 10
             }
         }
     }
+    n.finish();
+}
+
+/// Every way to write a command, each choice once: `a <b|c> [d]` gives
+/// `a b`, `a c` and `a b d`.
+fn forms(syntax: &str) -> Vec<String> {
+    fn split(s: &str, at: char) -> Vec<&str> {
+        let (mut v, mut depth, mut from) = (vec![], 0, 0);
+        for (i, c) in s.char_indices() {
+            match c {
+                '<' | '[' | '(' => depth += 1,
+                '>' | ']' | ')' => depth -= 1,
+                c if c == at && depth == 0 => {
+                    v.push(&s[from..i]);
+                    from = i + 1;
+                }
+                _ => {}
+            }
+        }
+        v.push(&s[from..]);
+        v
+    }
+    fn word(w: &str) -> Vec<String> {
+        let w = w.strip_suffix("...").unwrap_or(w);
+        if let Some(x) = w.strip_prefix('[').and_then(|w| w.strip_suffix(']')) {
+            return [String::new()].into_iter().chain(split(x, '|').into_iter().flat_map(forms)).collect();
+        }
+        if let Some(x) = w.strip_prefix('<').and_then(|w| w.strip_suffix('>')) {
+            return split(x, '|').into_iter().flat_map(forms).collect();
+        }
+        vec![match w {
+            "A.B.C.D" => "10.0.0.11",
+            "A.B.C.D/M" => "10.1.0.0/16",
+            "X:X::X:X" => "2001:db8::1",
+            "X:X::X:X/M" => "2001:db8::/32",
+            "X:X:X:X:X:X" => "00:01:02:03:04:05",
+            "NAME" | "WORD" => "L",
+            "COMMUNITY" => "1:1",
+            "RD" | "RT" => "65000:1",
+            "ESI" => "03:00:00:00:00:00:01:00:00:01",
+            "ASN" => "65011",
+            "LINE" => "77",
+            "(1-16777215)" | "(1-4294967295)" => "1",
+            w => w,
+        }
+        .into()]
+    }
+    let parts: Vec<Vec<String>> = split(syntax, ' ').into_iter().map(word).collect();
+    let mut v = vec![];
+    for (i, p) in parts.iter().enumerate() {
+        for k in 0..p.len() {
+            let l: Vec<&str> = parts.iter().enumerate().map(|(j, q)| &*q[if i == j { k } else { 0 }]).filter(|w| !w.is_empty()).collect();
+            v.push(l.join(" "));
+        }
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+#[test]
+fn every_command_is_known() {
+    let mut n = net(&[11, 12], "");
+    n.conf(
+        "ip prefix-list L permit 10.0.0.0/8 le 32\naccess-list L permit any\nbgp as-path access-list L permit .*\nbgp community-list standard L permit 1:1\n\
+         bgp large-community-list standard L permit 1:1:1\nroute-map L permit 10\nbgp community alias 1:1 L\nrouter bgp 65000 vrf L\n bgp router-id 1.1.1.1\n\
+         neighbor 10.0.0.11 remote-as 65011\n neighbor L peer-group\n address-family ipv4 unicast\n network 10.1.0.0/16\n",
+    );
+    n.send(11, P, "path=65011,77 comm=1:1");
+    let (mut count, mut bad) = (0, vec![]);
+    for c in crate::commands::COMMANDS.iter().filter(|c| c.section == module_api::Section::Exec) {
+        let list = forms(c.syntax);
+        for l in list {
+            if l.starts_with("rpki") || l.contains(" all") && l.contains("advertise-queue") {
+                continue;
+            }
+            for l in [l.replace("vrf L", "vrf all"), l] {
+                let o = n.cmd(&l);
+                if o.contains("nknown command") {
+                    bad.push(l);
+                    continue;
+                }
+                if l.ends_with(" json") {
+                    assert!(o.starts_with('%') || o.is_empty() || serde_json::from_str::<serde_json::Value>(&o).is_ok(), "{l}: {o}");
+                }
+                count += 1;
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(count > 900, "{count}");
+    crate::debug::command("", false).unwrap();
     n.finish();
 }
