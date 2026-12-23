@@ -642,6 +642,9 @@ impl Server {
                 (c.sink)(RibEvent::NextHop(s.clone()));
             }
         }
+        for (color, endpoint, up) in std::mem::take(&mut self.rib.policy_events) {
+            self.tell(Proto::SrTe, RibEvent::Policy { color, endpoint, up });
+        }
         let routes = self.rib.take_redistributed();
         if !routes.is_empty() {
             for c in self.clients.values_mut() {

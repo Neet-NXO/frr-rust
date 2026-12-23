@@ -56,6 +56,15 @@ pub const C_NO_ADVERTISE: u32 = 0xffffff02;
 pub const C_LOCAL_AS: u32 = 0xffffff03;
 pub const C_NO_PEER: u32 = 0xffffff04;
 
+/// Way to a destination in another router's VRF through VXLAN.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Overlay {
+    pub vni: u32,
+    pub router_mac: [u8; 6],
+    /// Of the segment with the host, or 0.
+    pub esi: [u8; 10],
+}
+
 /// Rarely used attributes, out of line.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Extra {
@@ -75,6 +84,8 @@ pub struct Extra {
     pub distance: u8,
     /// Full NLRI for families with non-key NLRI fields (EVPN).
     pub nlri: Blob,
+    /// Where EVPN routes imported to a VRF lead (local, never sent).
+    pub overlay: Option<Overlay>,
     /// Transitive attributes carried opaquely: (flags, type, value), sorted by type.
     pub other: Vec<(u8, u8, Blob)>,
 }
@@ -133,6 +144,7 @@ static NO_EXTRA: Extra = Extra {
     color: 0,
     distance: 0,
     nlri: Blob::EMPTY,
+    overlay: None,
     other: Vec::new(),
 };
 
@@ -677,7 +689,21 @@ pub fn ecomm_string(a: &Attrs) -> String {
                         format!("Color:{}{}:{v}", c[2] >> 7, c[2] >> 6 & 1)
                     }
                     (3, 0x0c) => format!("ET:{}", u16::from_be_bytes([c[6], c[7]])),
-                    (6, 0) => format!("MM:{}", u32::from_be_bytes([c[4], c[5], c[6], c[7]])),
+                    (6, 0) => {
+                        let sticky = if c[2] & 1 != 0 { ", sticky MAC" } else { "" };
+                        format!("MM:{}{sticky}", u32::from_be_bytes([c[4], c[5], c[6], c[7]]))
+                    }
+                    (6, 1) => format!("ESI-label-Rt:{}", if c[2] & 1 != 0 { "SA" } else { "AA" }),
+                    (6, 2) => {
+                        let m: Vec<String> = c[2..8].iter().map(|b| format!("{b:02x}")).collect();
+                        format!("ES-Import-Rt:{}", m.join(":"))
+                    }
+                    (6, 6) => format!("DF: (alg: {}, pref: {})", c[2] & 0x1f, u16::from_be_bytes([c[6], c[7]])),
+                    (6, 8) => {
+                        let f: Vec<&str> = [(4, "Proxy"), (2, "Override Flag"), (1, "Router Flag")].iter().filter(|x| c[2] & x.0 != 0).map(|x| x.1).collect();
+                        format!("ND:{}", f.join(", "))
+                    }
+                    (3, 0x0d) => "Default Gateway".into(),
                     (6, 3) => {
                         let m: Vec<String> = c[2..8].iter().map(|b| format!("{b:02x}")).collect();
                         format!("Rmac:{}", m.join(":"))

@@ -92,6 +92,27 @@ pub struct Stats {
     pub auth_seq: u64,
 }
 
+/// What a new process needs to go on with a session that is up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Saved {
+    pub discr: u32,
+    pub remote_discr: u32,
+    pub remote_diag: u8,
+    pub remote_mult: u8,
+    pub remote_min_tx: u32,
+    pub remote_min_rx: u32,
+    pub remote_min_echo_rx: u32,
+    pub remote_demand: bool,
+    pub remote_cpi: bool,
+    pub used_tx: u32,
+    pub used_rx: u32,
+    pub polling: bool,
+    /// Since when it is up, by the system's monotonic clock in nanoseconds.
+    pub since: u64,
+    pub seq_tx: u32,
+    pub how: Digest,
+}
+
 #[derive(Debug)]
 pub enum Out {
     Control(Vec<u8>),
@@ -196,6 +217,69 @@ impl Session {
             seq,
             rng,
         }
+    }
+
+    /// `clock`: the system's monotonic clock at `start`, any point in time.
+    pub fn save(&self, start: Instant, clock: u64) -> Option<Saved> {
+        let since = self.since.filter(|_| self.state == SessionState::Up)?;
+        let r = &self.remote;
+        Some(Saved {
+            discr: self.discr,
+            remote_discr: r.discr,
+            remote_diag: r.diag,
+            remote_mult: r.mult,
+            remote_min_tx: r.min_tx,
+            remote_min_rx: r.min_rx,
+            remote_min_echo_rx: r.min_echo_rx,
+            remote_demand: r.demand,
+            remote_cpi: r.cpi,
+            used_tx: self.used_tx,
+            used_rx: self.used_rx,
+            polling: self.polling,
+            since: (clock + (since.saturating_duration_since(start)).as_nanos() as u64)
+                .saturating_sub(start.saturating_duration_since(since).as_nanos() as u64),
+            seq_tx: self.seq.tx,
+            how: self.seq.how,
+        })
+    }
+
+    /// Go on with a session of an earlier process. This one is new and
+    /// configured. The neighbor gets a full detection time to be heard.
+    pub fn resume(&mut self, o: &Saved, now: Instant, start: Instant, clock: u64) {
+        if self.state == SessionState::AdminDown {
+            return;
+        }
+        self.state = SessionState::Up;
+        self.diag = Diag::None;
+        self.since = Some(
+            (start + Duration::from_nanos(o.since.saturating_sub(clock)))
+                .checked_sub(Duration::from_nanos(clock.saturating_sub(o.since)))
+                .unwrap_or(now)
+                .min(now),
+        );
+        self.remote = Remote {
+            discr: o.remote_discr,
+            state: SessionState::Up,
+            diag: o.remote_diag,
+            mult: o.remote_mult,
+            min_tx: o.remote_min_tx,
+            min_rx: o.remote_min_rx,
+            min_echo_rx: o.remote_min_echo_rx,
+            demand: o.remote_demand,
+            cpi: o.remote_cpi,
+            heard: true,
+        };
+        (self.used_tx, self.used_rx, self.polling) = (o.used_tx, o.used_rx, o.polling);
+        self.seq = AuthSeq {
+            tx: o.seq_tx,
+            rx: None,
+            how: o.how,
+        };
+        self.last_rx = Some(now);
+        self.last_tx = None;
+        // The configuration may be another one than before.
+        self.renegotiate();
+        self.adjust_echo(now);
     }
 
     pub fn configure(&mut self, p: Params, now: Instant, out: &mut Vec<Out>) {
@@ -858,6 +942,89 @@ mod tests {
         let t = n.now;
         n.s[0].configure(fast(10, 3), t, &mut out);
         n.up();
+    }
+
+    /// One end is started again and hears nothing meanwhile.
+    fn restart(n: &mut Net, ms: u64, p: Params) {
+        let saved = n.s[0].save(n.now, 5_000_000_000).unwrap();
+        let mut s = Session::new(saved.discr, Mode::Async, Params::default(), Rng::new(9));
+        // Silent, but its counterpart goes on.
+        n.s[0].p.passive = true;
+        n.s[0].forget();
+        let end = n.now + Duration::from_millis(ms);
+        while n.now < end {
+            n.wire.retain(|w| w.1 == 1);
+            let left = (end - n.now).as_millis() as u64;
+            n.run(left.min(1), |_| false);
+            n.s[0].forget();
+        }
+        n.wire.retain(|w| w.1 == 1);
+        s.configure(p, n.now, &mut vec![]);
+        s.resume(&saved, n.now, n.now, 5_000_000_000 + ms * 1_000_000);
+        s.set_echo_ready(true, n.now);
+        n.s[0] = s;
+    }
+
+    #[test]
+    fn restart_unnoticed() {
+        let signed = Params {
+            key_chain: Some("k".into()),
+            meticulous: true,
+            ..fast(50, 3)
+        };
+        let echo = Params {
+            echo: true,
+            ..fast(50, 3)
+        };
+        for p in [fast(50, 3), signed, echo] {
+            let mut n = Net::new(p.clone(), p.clone());
+            n.up();
+            let since = n.s[0].since.unwrap();
+            restart(&mut n, 100, p.clone());
+            assert_eq!(n.states(), [Up, Up]);
+            let off = n.s[0].since.unwrap().max(since) - n.s[0].since.unwrap().min(since);
+            assert!(off < Duration::from_millis(2), "{off:?}");
+            n.run(5000, |n| n.states() != [Up, Up]);
+            assert_eq!(n.states(), [Up, Up]);
+            assert_eq!(n.s[1].stats.downs, 0);
+            assert_eq!(n.s[1].stats.auth_fail, 0);
+            assert_eq!(n.s[0].detection_time(), n.s[1].detection_time());
+            // It works as before.
+            n.cut = true;
+            n.run(3500, |n| n.states() == [Down, Down]);
+            assert_eq!(n.states(), [Down, Down]);
+        }
+    }
+
+    #[test]
+    fn restart_with_other_parameters() {
+        for new in [fast(20, 3), fast(200, 3)] {
+            let mut n = Net::new(fast(50, 3), fast(50, 3));
+            n.up();
+            restart(&mut n, 60, new.clone());
+            n.run(5000, |n| n.states() != [Up, Up]);
+            assert_eq!((n.states(), n.s[1].stats.downs), ([Up, Up], 0));
+            assert_eq!(n.s[1].remote.min_rx, new.min_rx);
+            assert_eq!(n.s[0].used_tx, new.min_tx);
+        }
+    }
+
+    #[test]
+    fn restart_that_takes_too_long() {
+        let mut n = Net::new(fast(50, 3), fast(50, 3));
+        n.up();
+        restart(&mut n, 400, fast(50, 3));
+        assert_eq!(n.states(), [Up, Down]);
+        // One that is down sends slowly, so silence tells first.
+        let t = n.run(1500, |n| n.s[0].state == Down);
+        assert!(t <= 151, "{t}");
+        n.up();
+        // Nobody there any more.
+        restart(&mut n, 10, fast(50, 3));
+        n.cut = true;
+        let t = n.run(1000, |n| n.s[0].state == Down);
+        assert!((100..=200).contains(&t), "{t}");
+        assert_eq!(n.s[0].diag, Diag::ControlExpired);
     }
 
     #[test]

@@ -1,0 +1,78 @@
+!vni 50 10.0.0.1 EVRED l3
+!vni 60 10.0.0.1 EVBLUE l3
+!vni 10 10.0.0.1 EVRED
+!host 10 02:00:00:00:00:11 192.0.2.11
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp default ipv4-unicast
+ no bgp ebgp-requires-policy
+ neighbor 10.0.0.2 remote-as 65000
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ address-family l2vpn evpn
+  neighbor 10.0.0.2 activate
+  neighbor 10.0.0.12 activate
+  neighbor 10.0.0.13 activate
+  neighbor 10.0.0.2 route-reflector-client
+  advertise-all-vni
+  vni 10
+   rd 65000:10
+  exit-vni
+ exit-address-family
+router bgp 65000 vrf EVRED
+ bgp router-id 10.0.0.1
+ no bgp network import-check
+ address-family ipv4 unicast
+  network 10.1.0.0/16
+  network 10.1.1.0/24 route-map MED
+ exit-address-family
+ address-family ipv6 unicast
+  network 2001:db8:1::/48
+ exit-address-family
+ address-family l2vpn evpn
+  rd 65000:50
+  route-target both 65000:5000
+  advertise ipv4 unicast
+  advertise ipv6 unicast route-map V6
+ exit-address-family
+router bgp 65000 vrf EVBLUE
+ bgp router-id 10.0.0.1
+ no bgp network import-check
+ address-family ipv4 unicast
+  network 10.2.0.0/16
+ exit-address-family
+ address-family l2vpn evpn
+  rd 65000:60
+  route-target import *:6000
+  route-target export 65000:6000
+  route-target export 65000:6001
+  advertise ipv4 unicast
+  default-originate ipv4
+  default-originate ipv6
+ exit-address-family
+route-map MED permit 10
+ set metric 77
+route-map V6 permit 10
+ set community 65000:6
+---
+peer 2 af=evpn
+peer 12 af=evpn
+peer 13 af=evpn
+dump own routes
+send 12 evpn|prefix,65012:1,198.51.100.0/24,-,50 rt=65000:5000 ecomm=030c0000000000080603020000000012
+send 12 evpn|prefix,65012:1,2001:db8:12::/48,-,50 rt=65000:5000 ecomm=030c0000000000080603020000000012
+send 13 evpn|prefix,65013:1,198.51.100.0/24,-,50 rt=65000:5000 med=5 ecomm=030c0000000000080603020000000013
+send 13 evpn|mac,65013:1,02:00:00:00:00:99,192.0.2.99,10,50 rt=65000:10,65000:5000 ecomm=030c0000000000080603020000000013
+dump relayed
+conf router bgp 65000 vrf EVRED; address-family ipv4 unicast; no network 10.1.1.0/24; network 10.1.2.0/24
+dump other networks
+conf router bgp 65000 vrf EVRED; address-family l2vpn evpn; no advertise ipv6 unicast; no route-target both 65000:5000; route-target export 65000:5001
+dump other target
+conf router bgp 65000 vrf EVRED; address-family l2vpn evpn; advertise ipv4 unicast gateway-ip
+dump gateway
+conf router bgp 65000 vrf EVBLUE; address-family l2vpn evpn; no default-originate ipv4; no rd 65000:60; rd 65000:61
+dump default and RD
+conf router bgp 65000 vrf EVBLUE; address-family l2vpn evpn; network 10.77.0.0/16 rd 65000:77 ethtag 0 label 60 esi 00:00:00:00:00:00:00:00:00:00 gwip 10.2.0.9 routermac 02:00:00:00:00:77
+dump static
+conf router bgp 65000 vrf EVRED; address-family l2vpn evpn; no advertise ipv4 unicast
+dump nothing of red

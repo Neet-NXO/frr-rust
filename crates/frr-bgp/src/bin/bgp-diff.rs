@@ -11,7 +11,7 @@
 //!
 //! ITEM and attributes: see `frr_bgp::testing`.
 
-use frr_bgp::testing::{attrs, item, text, Collector};
+use frr_bgp::testing::{attrs, evpn_text, item, text, Collector};
 use frr_bgp::wire::aspath;
 use frr_bgp::wire::attr::{EncodeCtx, ParseCtx};
 use frr_bgp::wire::nlri::{self, Family, Key, Nlri};
@@ -131,7 +131,8 @@ fn reader(mut s: TcpStream, me: (u32, [u8; 4]), neg: Negotiated, st: Arc<Mutex<S
                                     st.adj.remove(&format!("{k}#{id}"));
                                     continue;
                                 }
-                                st.adj.insert(format!("{k}#{id}"), text(&a));
+                                let more = if let Key::Raw(r) = &x.key { evpn_text(r) } else { String::new() };
+                                st.adj.insert(format!("{k}#{id}"), text(&a) + &more);
                             }
                         }
                         Run::Withdraw(f, r) => {

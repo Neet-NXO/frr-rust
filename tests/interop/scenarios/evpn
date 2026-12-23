@@ -1,0 +1,60 @@
+!vni 10 10.0.0.1
+!vni 20 10.0.0.1
+!vni 30 10.0.0.1
+!host 10 02:00:00:00:00:11
+!host 10 02:00:00:00:00:12 192.0.2.12
+!host 20 02:00:00:00:00:21 192.0.2.21
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp default ipv4-unicast
+ no bgp ebgp-requires-policy
+ neighbor 10.0.0.2 remote-as 65000
+ neighbor 10.0.0.3 remote-as 65000
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ address-family l2vpn evpn
+  neighbor 10.0.0.2 activate
+  neighbor 10.0.0.3 activate
+  neighbor 10.0.0.12 activate
+  neighbor 10.0.0.13 activate
+  neighbor 10.0.0.2 route-reflector-client
+  advertise-all-vni
+  vni 10
+   rd 65000:10
+   route-target import 65000:1010
+   route-target export 65000:1010
+   route-target export 65000:11
+  exit-vni
+  vni 20
+   rd 65000:20
+  exit-vni
+  vni 30
+   rd 65000:30
+   route-target both 65000:30
+  exit-vni
+ exit-address-family
+---
+peer 2 af=evpn
+peer 3 af=evpn
+peer 12 af=evpn
+peer 13 af=evpn
+dump own routes
+send 12 evpn|flood,65012:10,10.0.0.12 rt=65000:1010 ecomm=030c000000000008
+send 12 evpn|mac,65012:10,02:00:00:00:00:99,-,10 rt=65000:1010 ecomm=030c000000000008
+send 12 evpn|mac,65012:10,02:00:00:00:00:99,192.0.2.99,10 rt=65000:1010 ecomm=030c000000000008
+send 13 evpn|mac,65013:77,02:00:00:00:00:98,192.0.2.98,77 rt=65000:77 ecomm=030c000000000008
+send 13 evpn|ead,65013:1,00:01:02:03:04:05:06:00:00:07,4294967295,0 rt=65000:1010 ecomm=0601000000000000
+send 13 evpn|es,65013:1,00:01:02:03:04:05:06:00:00:07,10.0.0.13 ecomm=0602010203040506
+send 2 evpn|prefix,65002:1,198.51.100.0/24,-,50 rt=65000:50 ecomm=030c0000000000080603020000000002
+send 3 evpn|prefix,65003:1,198.51.100.0/24,192.0.2.3,50 rt=65000:50
+dump relayed
+send 12 evpn|mac,65012:10,02:00:00:00:00:11,-,10 rt=65000:1010 ecomm=0600000000000001030c000000000008
+dump host moved away
+conf router bgp 65000; address-family l2vpn evpn; vni 10; no route-target export 65000:11
+dump other target
+conf router bgp 65000; address-family l2vpn evpn; vni 10; no rd 65000:10; rd 65000:110
+dump other RD
+conf router bgp 65000; address-family l2vpn evpn; flooding disable
+dump no flooding
+conf router bgp 65000; address-family l2vpn evpn; no advertise-all-vni
+dump nothing of ours

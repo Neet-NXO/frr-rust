@@ -176,6 +176,9 @@ impl Engine {
         if (old == NbrState::Full) != (s == NbrState::Full) && !helped {
             self.dirty = true;
             self.schedule_spf();
+            if s < old {
+                self.use_backups(i, n);
+            }
         }
         if s == NbrState::Full {
             self.nbr_full(i, n);
