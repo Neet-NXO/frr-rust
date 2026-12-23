@@ -1,0 +1,38 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ neighbor 10.0.0.14 remote-as 65014
+ neighbor 10.0.0.15 remote-as 65015
+ neighbor 10.0.0.16 remote-as 65016
+ neighbor 10.0.0.17 remote-as 65017
+ neighbor 10.0.0.12 local-as 64000 no-prepend
+ neighbor 10.0.0.13 local-as 64000 no-prepend replace-as
+ neighbor 10.0.0.17 sender-as-path-loop-detection
+ address-family ipv4 unicast
+  neighbor 10.0.0.14 remove-private-AS
+  neighbor 10.0.0.15 remove-private-AS all
+  neighbor 10.0.0.16 remove-private-AS all replace-AS
+  neighbor 10.0.0.17 as-override
+  neighbor 10.0.0.11 allowas-in 2
+---
+peer 11 as=65011
+peer 12
+peer 13
+peer 14
+peer 15
+peer 16
+peer 17
+send 11 10.1.0.0/16 path=65011,3000,65016,64600
+send 11 10.2.0.0/16 path=65011,64700
+send 11 10.3.0.0/16 path=65011,65017,5
+send 11 10.4.0.0/16 path=65011,65000,65000
+send 11 10.5.0.0/16 path=65011,65000,65000,65000
+send 11 10.6.0.0/16 path=65011,4200000000,5
+send 12 10.7.0.0/16
+send 13 10.8.0.0/16
+send 12 10.9.0.0/16 path=65012,64000
+dump a

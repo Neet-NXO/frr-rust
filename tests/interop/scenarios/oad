@@ -1,0 +1,27 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ neighbor 10.0.0.2 remote-as 65000
+ neighbor 10.0.0.11 oad
+ neighbor 10.0.0.12 oad
+ neighbor 10.0.0.11 aigp
+ neighbor 10.0.0.12 aigp
+---
+# Two paths from OAD neighbours are left out: FRR prefers whichever it looks at
+# last, because each wins the peer type step against the other.
+peer 11 oad
+peer 12 oad
+peer 13
+peer 2
+send 11 10.1.0.0/16 med=7 lp=300 comm=no-export
+send 11 10.2.0.0/16 ecomm=4004000000000001 aigp=50
+send 11 10.3.0.0/16 comm=65535:65283
+send 2 10.4.0.0/16 path=9 lp=400 med=3 aigp=9
+send 13 10.5.0.0/16 aigp=50 med=4
+send 13 10.6.0.0/16
+send 12 10.6.0.0/16 path=65012,7,8 lp=150
+dump a

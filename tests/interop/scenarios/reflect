@@ -1,0 +1,29 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ bgp cluster-id 7.7.7.7
+ neighbor 10.0.0.2 remote-as 65000
+ neighbor 10.0.0.3 remote-as 65000
+ neighbor 10.0.0.4 remote-as 65000
+ neighbor 10.0.0.5 remote-as 65000
+ neighbor 10.0.0.11 remote-as 65011
+ address-family ipv4 unicast
+  neighbor 10.0.0.2 route-reflector-client
+  neighbor 10.0.0.3 route-reflector-client
+  neighbor 10.0.0.3 next-hop-self
+  neighbor 10.0.0.5 next-hop-self force
+---
+peer 2
+peer 3
+peer 4
+peer 5
+peer 11
+send 4 10.1.0.0/16 lp=300 path=5
+send 2 10.2.0.0/16 orig=1.1.1.1 cluster=8.8.8.8
+send 11 10.3.0.0/16 med=5
+send 3 10.4.0.0/16 aigp=5 path=9
+send 2 10.5.0.0/16 cluster=7.7.7.7
+dump a
+conf router bgp 65000; no bgp client-to-client reflection
+dump no client-to-client

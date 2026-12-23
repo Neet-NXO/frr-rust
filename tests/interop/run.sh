@@ -1,0 +1,50 @@
+#!/bin/bash
+# Compare frr-bgpd with FRR's bgpd: run each scenario against both and diff
+# what they advertise. Needs root and an FRR tree built in place.
+#   FRR_BUILD=/path/to/frr tests/interop/run.sh [scenario...]
+# A scenario is <configuration>, a line "---", and a script for bgp-diff.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+bin=$(cd "${BIN:-$here/../../target/release}" && pwd)
+out=${OUT:-/tmp/bgp-interop}; mkdir -p "$out"; chmod 755 "$out"
+one() { # scenario implementation
+  local s=$1 w=$2 id="$(printf %s "$1$2" | md5sum | cut -c1-6)" d="$out/$1.$2"
+  local D=d$id G=g$id
+  rm -rf "$d"; mkdir -p "$d"
+  sed '/^---$/,$d' "$here/scenarios/$s" > "$d/conf"; sed '1,/^---$/d' "$here/scenarios/$s" > "$d/script"
+  ip netns add $D; ip netns add $G
+  ip link add vd netns $D type veth peer name vg netns $G
+  ip -n $D addr add 10.0.0.1/24 dev vd; ip -n $D link set lo up; ip -n $D link set vd up; ip -n $G link set vg up
+  for i in $(seq 2 30); do ip -n $G addr add 10.0.0.$i/24 dev vg; done
+  local pids=()
+  if [ $w = frr ]; then
+    chown frr:frr "$d"
+    # Route map changes apply after 5 s by default, also while starting.
+    grep -q ^route-map "$d/conf" && { echo "bgp route-map delay-timer 1" >> "$d/conf"; sleep 1; }
+    ip netns exec $D $FRR_BUILD/zebra/zebra -A 127.0.0.1 -z "$d/zserv" -i "$d/zebra.pid" -f /dev/null --vty_socket "$d" >"$d/log" 2>&1 & pids+=($!)
+    sleep 2
+    ip netns exec $D $FRR_BUILD/bgpd/bgpd -A 127.0.0.1 -n -z "$d/zserv" -i "$d/bgpd.pid" -f "$d/conf" --vty_socket "$d" >>"$d/log" 2>&1 & pids+=($!)
+    sleep 3
+    local c="cat > $d/x; $FRR_BUILD/vtysh/vtysh --vty_socket $d -f $d/x >>$d/log 2>&1; sleep 2"
+  else
+    ip netns exec $D "$bin/frr-bgpd" -f "$d/conf" --socket "$d/sock" >"$d/log" 2>&1 & pids+=($!)
+    sleep 1
+    local c="(echo configure; cat) > $d/x; $bin/frr-bgpd --socket $d/sock -c \"\$(cat $d/x)\" >>$d/log 2>&1"
+  fi
+  ip netns exec $G timeout 120 "$bin/bgp-diff" "$d/script" "$c" > "$out/$s.$w.txt" 2>&1
+  kill "${pids[@]}" 2>/dev/null; wait "${pids[@]}" 2>/dev/null
+  ip netns del $D; ip netns del $G
+}
+cd "$here/scenarios"; list=("$@"); [ $# = 0 ] && list=(*)
+n=0
+for s in "${list[@]}"; do for w in frr rust; do
+  one $s $w & n=$((n+1)); [ $((n % ${JOBS:-12})) = 0 ] && wait
+done; done; wait
+bad=0
+for s in "${list[@]}"; do
+  if diff -U2 "$out/$s.frr.txt" "$out/$s.rust.txt" > "$out/$s.diff"; then echo "same  $s ($(grep -c '^  ' "$out/$s.frr.txt") routes)"
+  elif [ -f "$here/known/$s" ] && diff <(grep '^[-+] ' "$out/$s.diff") <(grep '^[-+] ' "$here/known/$s") >/dev/null; then
+    echo "known $s: $(grep '^#' "$here/known/$s" | tr -d '#\n')"
+  else echo "DIFF  $s"; cat "$out/$s.diff"; bad=1; fi
+done
+exit $bad

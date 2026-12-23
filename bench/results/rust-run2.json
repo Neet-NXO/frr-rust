@@ -1,0 +1,18 @@
+{
+  "converged_s": 1.89,
+  "cpu_s": 1.71,
+  "neighbour_loss_cpu_s": 0.6,
+  "neighbour_loss_s": 0.77,
+  "rss_after_loss_mb": 206.56,
+  "rss_after_tx_mb": 262.46,
+  "rss_bytes_per_path": 209.95,
+  "rss_converged_mb": 280.31,
+  "rss_idle_mb": 16.07,
+  "rss_peak_mb": 280.31,
+  "rx_all_accepted_s": 0.61,
+  "rx_paths_per_s": 739028.85,
+  "tx_cpu_s": 0.22,
+  "tx_full_table_s": 0.38,
+  "tx_prefixes_per_s": 1795653.78,
+  "tx_since_connect_s": 0.56
+}

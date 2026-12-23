@@ -37,7 +37,7 @@ mkdir -p /new/dev/pts /new/dev/shm; mount -t devpts pts /new/dev/pts; mount -t t
 mount -t tmpfs tmpfs /new/tmp; mount -t tmpfs tmpfs /new/run
 cat >/new/tmp/run.sh <<'RUN'
 export HOME=$HOME PATH=$PATH:/usr/sbin:/sbin FRR_TEST_ALL=1 RUST_BACKTRACE=0
-for m in dummy veth vrf bonding 8021q macvlan bridge vxlan ip_gre ip6_gre mpls_router mpls_iptunnel mpls_gso; do
+for m in dummy veth vrf bonding 8021q macvlan bridge vxlan ip_gre ip6_gre mpls_router mpls_iptunnel mpls_gso nft_compat nft_log xt_NFLOG nfnetlink_log xt_hashlimit; do
     modprobe -d $kr -S $ver \$m
 done
 ip link set lo up

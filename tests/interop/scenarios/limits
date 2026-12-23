@@ -1,0 +1,46 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ neighbor 10.0.0.14 remote-as 65014
+ neighbor 10.0.0.15 remote-as 65015
+ address-family ipv4 unicast
+  neighbor 10.0.0.11 maximum-prefix 2
+  neighbor 10.0.0.12 default-originate
+  neighbor 10.0.0.13 maximum-prefix-out 2
+  neighbor 10.0.0.14 default-originate route-map D
+  neighbor 10.0.0.15 default-originate route-map N
+exit
+ip prefix-list ONE seq 5 permit 10.1.0.0/16
+ip prefix-list NONE seq 5 permit 99.0.0.0/8
+route-map D permit 10
+ match ip address prefix-list ONE
+ set metric 9
+exit
+route-map N permit 10
+ match ip address prefix-list NONE
+ set metric 9
+exit
+---
+peer 11
+peer 12
+peer 13
+send 11 10.1.0.0/16
+settle
+send 11 10.2.0.0/16
+settle
+send 12 10.4.0.0/16
+settle
+peer 14
+peer 15
+dump a
+withdraw 12 10.4.0.0/16
+dump withdrawn
+send 11 10.3.0.0/16
+sleep 6
+dump limit
+conf router bgp 65000; address-family ipv4 unicast; no neighbor 10.0.0.12 default-originate
+dump no default

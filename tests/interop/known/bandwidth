@@ -1,0 +1,15 @@
+# FRR does not send a route again when only the next hop characteristics changed, so the neighbour keeps next-next hops that are gone
+@@ -34,5 +34,5 @@
+   ipv4 unicast 10.4.0.0/16 nh=10.0.0.11 path=65000,65011
+ peer 13: 
+-  ipv4 unicast 10.1.0.0/16 nh=10.0.0.11 path=65000,65011 ecomm=LB:65011:125000000,(1.000,Gbps) other=39:000101040a00000b0002000c0a0000010a00000b0a00000c
++  ipv4 unicast 10.1.0.0/16 nh=10.0.0.11 path=65000,65011 ecomm=LB:65011:125000000,(1.000,Gbps)
+   ipv4 unicast 10.2.0.0/16 nh=10.0.0.11 path=65000,65011 ecomm=LB:65011:125000000,(1.000,Gbps) other=39:000101040a00000b0002000c0a0000010a00000b0a00000c
+   ipv4 unicast 10.3.0.0/16 nh=10.0.0.11 path=65000,65011 other=39:000101040a00000b0002000c0a0000010a00000b0a00000c
+@@ -56,5 +56,5 @@
+   ipv4 unicast 10.4.0.0/16 nh=10.0.0.11 path=65000,65011
+ peer 13: 
+-  ipv4 unicast 10.1.0.0/16 nh=10.0.0.11 path=65000,65011 ecomm=LB:65011:125000000,(1.000,Gbps) other=39:000101040a00000b0002000c0a0000010a00000b0a00000c
++  ipv4 unicast 10.1.0.0/16 nh=10.0.0.11 path=65000,65011 ecomm=LB:65011:125000000,(1.000,Gbps)
+   ipv4 unicast 10.2.0.0/16 nh=10.0.0.11 path=65000,65011 ecomm=LB:65011:125000000,(1.000,Gbps) other=39:000101040a00000b0002000c0a0000010a00000b0a00000c
+   ipv4 unicast 10.3.0.0/16 nh=10.0.0.11 path=65000,65011 other=39:000101040a00000b0002000c0a0000010a00000b0a00000c

@@ -1,0 +1,47 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp default ipv4-unicast
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.2 remote-as 65000
+ address-family ipv4 multicast
+  neighbor 10.0.0.11 activate
+  neighbor 10.0.0.12 activate
+  neighbor 10.0.0.2 activate
+ exit-address-family
+ address-family ipv4 labeled-unicast
+  neighbor 10.0.0.11 activate
+  neighbor 10.0.0.12 activate
+  neighbor 10.0.0.2 activate
+ exit-address-family
+ address-family ipv4 vpn
+  neighbor 10.0.0.11 activate
+  neighbor 10.0.0.12 activate
+  neighbor 10.0.0.2 activate
+ exit-address-family
+ address-family l2vpn evpn
+  neighbor 10.0.0.11 activate
+  neighbor 10.0.0.12 activate
+  neighbor 10.0.0.2 activate
+ exit-address-family
+ address-family ipv4 flowspec
+  neighbor 10.0.0.11 activate
+  neighbor 10.0.0.12 activate
+  neighbor 10.0.0.2 activate
+ exit-address-family
+---
+peer 11 af=v4m,lab4,vpn4,evpn,flow4
+peer 12 af=v4m,lab4,vpn4,evpn,flow4
+peer 2 af=v4m,lab4,vpn4,evpn,flow4
+send 11 v4m|10.1.0.0/16 med=3
+send 11 lab4|10.2.0.0/16,77
+send 11 vpn4|65000:1,10.3.0.0/16,78 rt=65000:5
+send 11 evpn|05220000fde8000000010000000000000000000000000000180a09080000000000001388 rt=65000:5
+send 11 evpn|03110000fde80000000100000000200a000014 rt=65000:5
+dump a
+withdraw 11 v4m|10.1.0.0/16
+withdraw 11 lab4|10.2.0.0/16,77
+withdraw 11 vpn4|65000:1,10.3.0.0/16,78
+dump b
