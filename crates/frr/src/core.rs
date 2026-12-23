@@ -39,11 +39,18 @@ const COMMANDS: &[Command] = {
         Command::config(Top, "log timestamp precision (0-6)", "Digits after the second"),
         Command::config(Top, "log commands", "Log all commands"),
         Command::config(Top, "service integrated-vtysh-config", "One configuration file (always the case)"),
-        Command::config(Top, "service password-encryption", "Accepted for compatibility"),
+        Command::config(Top, "service password-encryption", "Do not keep passwords of the command line readable"),
         Command::config(Top, "service advanced-vty", "Accepted for compatibility"),
-        Command::config(Top, "service terminal-length (0-512)", "Accepted for compatibility"),
-        Command::config(Top, "banner motd line LINE...", "Text shown at login"),
-        Command::config(LineVty, "exec-timeout (0-35791) [(0-2147483)]", "Accepted for compatibility"),
+        Command::config(Top, "service terminal-length (0-512)", "Lines of the screens of telnet users, 0 for no pauses"),
+        Command::config(Top, "banner motd line LINE...", "Text shown to telnet users"),
+        Command::config(Top, "banner motd file FILE", "Text shown to telnet users"),
+        Command::config(Top, "banner motd default", "Text shown to telnet users"),
+        Command::config(Top, "password [8] WORD", "Password for telnet; 8: it is encrypted already"),
+        Command::config(Top, "enable password [8] WORD", "Password for `enable` over telnet; 8: it is encrypted already"),
+        Command::config(LineVty, "exec-timeout (0-35791) [(0-2147483)]", "Minutes and seconds after which idle telnet users are disconnected, 0 for never"),
+        Command::config(LineVty, "login", "Telnet users need the password (default)"),
+        Command::config(LineVty, "access-class NAME", "Access list for the addresses of telnet users"),
+        Command::config(LineVty, "ipv6 access-class NAME", "Access list for the IPv6 addresses of telnet users"),
     ]
 };
 
@@ -186,6 +193,11 @@ impl Instance for Running {
                 Ok(())
             })
             .collect();
+        if g.iter().any(|l| l.1 == "service password-encryption") {
+            for l in g.iter_mut().filter(|l| !l.0) {
+                l.1 = crate::password::encrypted(&l.1);
+            }
+        }
         if let Ok(t) = targets(&g) {
             if t != before {
                 if let Err(e) = logging::set(t) {

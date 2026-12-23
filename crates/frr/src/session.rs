@@ -3,6 +3,8 @@
 use crate::grammar::Match;
 use crate::host::Host;
 use crate::logging::local_time;
+use crate::check;
+use crate::password;
 use crate::tree::{self, Tree};
 use module_api::*;
 use std::io::{self, Write};
@@ -17,6 +19,7 @@ pub const COMMANDS: &[Command] = {
         Command::exec("configure private", "Collect changes that take effect together with `commit`"),
         Command::exec("configuration load <merge|replace> FILE", "Add a file to the configuration, or make it the configuration"),
         Command::exec("configuration reload", "Make the startup configuration the running one, changing only what differs"),
+        Command::exec("configuration check FILE", "Try a file out where it has no effect"),
         Command::exec("rollback configuration (1-4294967295)", "Go back to an archived configuration"),
         Command::exec("commit", "Keep the configuration of the last `commit confirmed`"),
         Command::exec("show running-config [NAME]", "Configuration in effect, of all modules or one"),
@@ -31,9 +34,10 @@ pub const COMMANDS: &[Command] = {
         Command::exec("copy running-config startup-config", "Save the configuration"),
         Command::exec("exit", "Leave"),
         Command::exec("quit", "Leave"),
-        Command::exec("enable", "Accepted for compatibility"),
-        Command::exec("terminal length (0-512)", "Accepted for compatibility"),
-        Command::config(Top, "commit [confirmed (1-60)]", "Apply the collected changes; with `confirmed`, take them back after that many minutes unless `commit` follows"),
+        Command::exec("enable", "Allow everything; for users of telnet, who can have to enter a password"),
+        Command::exec("disable", "Allow only to look, as before `enable`; for users of telnet"),
+        Command::exec("terminal length (0-512)", "Lines of the screen, 0 for no pauses; for users of telnet"),
+        Command::config(Top, "commit [<confirmed (1-60)|check>]", "Apply the collected changes; with `confirmed`, take them back after that many minutes unless `commit` follows; with `check`, only try them out where they have no effect"),
         Command::config(Top, "discard", "Forget the collected changes"),
         Command::config(Top, "show configuration candidate", "Collected changes"),
     ]
@@ -105,6 +109,23 @@ pub const SECTIONS: &[Command] = {
     ]
 };
 
+/// What a user may do.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum Level {
+    /// Look at the state, not at the configuration, which has passwords in it.
+    View,
+    Enabled,
+}
+
+/// Whether a command, with its words in full, is for everybody.
+fn harmless(w: &[&str]) -> bool {
+    match w {
+        ["show", what, ..] => !matches!(*what, "running-config" | "startup-config" | "configuration" | "logging"),
+        ["exit" | "quit" | "enable" | "show"] | ["terminal", ..] => true,
+        _ => false,
+    }
+}
+
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Mode {
     Exec,
@@ -118,6 +139,7 @@ pub struct Session {
     mode: Mode,
     cursor: Cursor,
     candidate: Vec<ConfigLine>,
+    pub level: Level,
     pub closed: bool,
 }
 
@@ -125,7 +147,7 @@ type Result<T = ()> = std::result::Result<T, CmdError>;
 
 impl Session {
     pub fn new(host: Arc<Host>) -> Session {
-        Session { host, mode: Mode::Exec, cursor: Cursor::default(), candidate: vec![], closed: false }
+        Session { host, mode: Mode::Exec, cursor: Cursor::default(), candidate: vec![], level: Level::Enabled, closed: false }
     }
 
     fn section(&self) -> Section {
@@ -135,8 +157,19 @@ impl Session {
     pub fn prompt(&self) -> String {
         let name = self.host.hostname();
         match self.section().prompt() {
+            "" if self.level == Level::View => format!("{name}> "),
             "" => format!("{name}# "),
             p => format!("{name}({p})# "),
+        }
+    }
+
+    /// An operational command with its words in full; empty if this is none.
+    pub fn resolved(&self, line: &str) -> String {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        match self.host.grammar.resolve(Section::Exec, &w, false) {
+            Match::Complete(l, _) if self.mode == Mode::Exec => l,
+            _ if self.mode == Mode::Exec => w.join(" "),
+            _ => String::new(),
         }
     }
 
@@ -145,6 +178,9 @@ impl Session {
         let line = line.trim();
         if line.is_empty() || line.starts_with(['!', '#']) {
             return Ok(true);
+        }
+        if self.host.core_config().lines().any(|l| l == "log commands") {
+            info!("command: {}", password::hide(line));
         }
         let config = self.mode != Mode::Exec && !line.starts_with("do ") && !line.starts_with("show ");
         // `|` is a filter only for output; in the configuration it can be part of a regular expression.
@@ -178,6 +214,7 @@ impl Session {
                 Ok(())
             }
             ["show", ..] => self.exec(&w, out),
+            ["commit", "check"] => self.check(out),
             ["commit", ..] | ["discard"] => self.commit(&w),
             ["end"] => self.leave(),
             ["exit" | "quit"] if self.cursor.section() == Section::Top => self.leave(),
@@ -248,6 +285,18 @@ impl Session {
         }
     }
 
+    fn check(&self, out: &mut dyn Write) -> Result {
+        if self.mode != Mode::Private {
+            return Err("nothing to check; see `configure private`".into());
+        }
+        if self.candidate.is_empty() {
+            return Err("no changes".into());
+        }
+        let r = check::run(&self.host.running().render(), &self.candidate)?;
+        fail(r.into_iter().map(|(n, e)| format!("'{}': {e}", self.candidate[n].line)).collect())?;
+        Ok(writeln!(out, "No errors")?)
+    }
+
     fn commit(&mut self, w: &[&str]) -> Result {
         if self.mode != Mode::Private {
             return if self.host.set_confirm(None) { Ok(()) } else { Err("nothing to commit; see `configure private`".into()) };
@@ -260,7 +309,7 @@ impl Session {
         let minutes: Option<u64> = match w[1..] {
             [] => None,
             ["confirmed", m] => Some(m.parse().ok().filter(|m| (1..=60).contains(m)).ok_or("expected: commit confirmed (1-60)")?),
-            _ => return Err("expected: commit [confirmed (1-60)]".into()),
+            _ => return Err("expected: commit [confirmed (1-60) | check]".into()),
         };
         if lines.is_empty() {
             return if self.host.set_confirm(None) { Ok(()) } else { Err("no changes".into()) };
@@ -288,6 +337,9 @@ impl Session {
             m => {
                 // Not in the grammar, but a module may know it.
                 let line = w.join(" ");
+                if self.level == Level::View && !harmless(w) {
+                    return Err(format!("Unknown command: {line}").into());
+                }
                 return match (self.host.command(&line, &[], out), m) {
                     (Err(CmdError::Unknown), Match::Ambiguous) => Err(format!("Ambiguous command: {line}").into()),
                     (Err(CmdError::Unknown), Match::Incomplete) => Err(format!("Command incomplete: {line}").into()),
@@ -296,6 +348,9 @@ impl Session {
                 };
             }
         };
+        if self.level == Level::View && !harmless(&line.split(' ').collect::<Vec<_>>()) {
+            return Err("not allowed before `enable`".into());
+        }
         if owners.contains(&usize::MAX) {
             return self.own(&line, out);
         }
@@ -313,7 +368,7 @@ impl Session {
             ["configure", "private"] => self.mode = Mode::Private,
             ["configure", ..] => self.mode = Mode::Config,
             ["exit" | "quit"] => self.closed = true,
-            ["enable"] | ["terminal", ..] => {}
+            ["enable" | "disable"] | ["terminal", ..] => {}
             ["show", "running-config"] | ["show", "configuration", "running"] | ["write", "terminal"] => out.write_all(h.running().render().as_bytes())?,
             ["show", "running-config", m] => {
                 if !h.modules().iter().any(|i| i.name == m) {
@@ -348,6 +403,10 @@ impl Session {
                 fail(errors)?;
             }
             ["configuration", "load", "replace", f] => self.replace(&read(f)?)?,
+            ["configuration", "check", f] => {
+                fail(check::text(f, &read(f)?)?)?;
+                writeln!(out, "No errors")?;
+            }
             ["configuration", "reload"] => self.replace(&read(&h.opt.config.to_string_lossy())?)?,
             ["rollback", "configuration", n] => self.replace(&h.archived_text(n.parse().map_err(|_| "bad number")?)?)?,
             ["module", "restart", m] => h.restart_module(m)?,
@@ -404,7 +463,8 @@ impl Session {
         for s in sections {
             let c = self.host.grammar.complete(s, &w, part);
             if !c.is_empty() {
-                return c.into_iter().map(|(t, key, h)| format!("{}{t}\t{h}", if key { "" } else { " " })).collect();
+                let allowed = |t: &str| self.level == Level::Enabled || harmless(&w.iter().copied().chain([t]).collect::<Vec<_>>());
+                return c.into_iter().filter(|c| allowed(&c.0)).map(|(t, key, h)| format!("{}{t}\t{h}", if key { "" } else { " " })).collect();
             }
         }
         vec![]

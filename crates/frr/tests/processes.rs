@@ -77,6 +77,7 @@ impl Instance for Live {
                 }
                 match w[1] {
                     "crash" => panic!("bad statement"),
+                    "abort" => std::process::abort(),
                     "refuse" => return Err("refused".into()),
                     _ => {}
                 }
@@ -149,17 +150,21 @@ struct Test {
 
 impl Test {
     fn new(name: &str, config: &str) -> Test {
+        Test::with(name, config, &[])
+    }
+    fn with(name: &str, config: &str, args: &[&str]) -> Test {
         let dir = std::env::temp_dir().join(format!("frr-proc-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("frr.conf"), config).unwrap();
-        Test { p: Test::launch(&dir), dir }
+        Test { p: Test::launch(&dir, args), dir }
     }
-    fn launch(dir: &Path) -> Child {
+    fn launch(dir: &Path, args: &[&str]) -> Child {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("out")).unwrap();
         let d = |n: &str| dir.join(n).display().to_string();
         let p = Run::new(std::env::current_exe().unwrap())
             .args(["-f", &d("frr.conf"), "-s", &d("v.sock"), "-d", &d("state")])
+            .args(args)
             .stdin(Stdio::null())
             .stderr(log.try_clone().unwrap())
             .stdout(log)
@@ -362,7 +367,7 @@ fn the_main_process_is_killed() {
         kill(mgmt, libc::SIGCONT);
     });
     // The next one waits until they are gone.
-    t.p = Test::launch(&t.dir);
+    t.p = Test::launch(&t.dir, &[]);
     assert!(pids.iter().all(|p| !alive(*p)));
     eventually("start", || t.all_up());
     assert_eq!(sorted(&t.conf()), sorted(SHOWN));
@@ -370,6 +375,114 @@ fn the_main_process_is_killed() {
     let d = |n: &str| t.dir.join(n).display().to_string();
     let o = Run::new(std::env::current_exe().unwrap()).args(["-f", &d("frr.conf"), "-s", &d("v.sock"), "-d", &d("state")]).output().unwrap();
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stdout).contains("another instance"));
+    t.end();
+}
+
+/// Nothing of it has an effect.
+fn a_check_changes_nothing() {
+    let t = Test::new("check", CONF);
+    let pids = t.pids();
+    assert_eq!(t.run("conf private;bfd;aa 5;no bb 2;commit check"), "No errors\n");
+    assert_eq!(t.run("conf private;bfd;aa 5;xx 6;commit check"), "% 'xx 6': Unknown command: xx 6\n");
+    // What would kill it.
+    assert!(t.run("conf private;bfd;aa crash;commit check").ends_with(": aa: panic: bad statement\n"));
+    assert!(t.run("conf private;bfd;aa abort;commit check").starts_with("% this configuration ends the process"));
+    assert_eq!(t.run("conf private;commit check"), "% no changes\n");
+    assert_eq!(t.run("conf t;commit check"), "% nothing to check; see `configure private`\n");
+    let f = t.dir.join("new.conf");
+    let log = t.dir.join("not-made");
+    std::fs::write(&f, format!("log file {}\nbfd\n aa 1\n\n yy\n", log.display())).unwrap();
+    assert_eq!(t.run(&format!("configuration check {}", f.display())), format!("% {} line 5: Unknown command: yy\n", f.display()));
+    let o = Run::new(std::env::current_exe().unwrap()).arg("-C").arg("-f").arg(&f).output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("line 5: Unknown command: yy"), "{o:?}");
+    assert!(!log.exists());
+    assert_eq!(sorted(&t.conf()), sorted(SHOWN));
+    assert_eq!(t.pids(), pids);
+    t.end();
+}
+
+/// Answers up to what is waited for.
+struct Telnet(std::net::TcpStream);
+impl Telnet {
+    fn new(port: u16) -> Telnet {
+        let s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        Telnet(s)
+    }
+    fn until(&mut self, end: &str) -> String {
+        let mut v = vec![];
+        let mut b = [0];
+        while !v.ends_with(end.as_bytes()) {
+            match self.0.read(&mut b) {
+                Ok(1) => v.push(b[0]),
+                _ => panic!("no '{end}' in '{}'", String::from_utf8_lossy(&v)),
+            }
+        }
+        String::from_utf8_lossy(&v).into_owned()
+    }
+    fn say(&mut self, line: &str, end: &str) -> String {
+        self.0.write_all(line.as_bytes()).unwrap();
+        self.0.write_all(b"\r\0").unwrap();
+        self.until(end)
+    }
+    fn is_over(&mut self) -> bool {
+        self.0.read_to_end(&mut vec![]).is_ok()
+    }
+}
+
+fn telnet() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let t = Test::with("telnet", CONF, &["-P", &port.to_string()]);
+    Telnet::new(port).until("Vty password is not set.\r\n");
+    t.run("conf t;password look;enable password change;banner motd line Welcome");
+    let mut c = Telnet::new(port);
+    assert!(c.until("Password: ").contains("Welcome\r\n"));
+    c.say("wrong", "Password: ");
+    c.say("look", "r> \x1b[K");
+    // Not everything before `enable`.
+    assert!(c.say("show version", "r> \x1b[K").contains("frr-rust"));
+    for l in ["sh run", "show running-config", "conf t", "write", "aa boom", "show startup-config"] {
+        assert!(c.say(l, "r> \x1b[K").contains("\n% "), "{l}");
+    }
+    c.0.write_all(b"?").unwrap();
+    let help = c.until("r> \x1b[K");
+    assert!(help.contains("show") && !help.contains("configure"), "{help}");
+    c.say("en", "Password: ");
+    c.say("change", "r# \x1b[K");
+    assert!(c.say("show running-config aa", "r# \x1b[K").contains(" aa 1\r\n"));
+    c.say("conf t", "r(config)# \x1b[K");
+    c.say("service password-encryption", "r(config)# \x1b[K");
+    c.say("end", "r# \x1b[K");
+    let conf = t.conf();
+    assert!(conf.contains("\npassword 8 $6$") && conf.contains("\nenable password 8 $6$"), "{conf}");
+    // Pauses.
+    c.say("terminal length 5", "r# \x1b[K");
+    c.say("aa lots", "line 3\r\n --More-- ");
+    c.0.write_all(b"\r").unwrap();
+    assert!(c.until("--More-- ").contains("line 4\r\n"));
+    c.0.write_all(b" ").unwrap();
+    assert!(c.until("--More-- ").contains("line 8\r\n"));
+    c.0.write_all(b"q").unwrap();
+    c.until("r# \x1b[K");
+    c.say("disable", "r> \x1b[K");
+    // The connection waits for a new management process.
+    kill(t.pid("mgmt"), libc::SIGKILL);
+    assert!(c.is_over());
+    let mut c = Telnet::new(port);
+    c.until("Password: ");
+    c.say("look", "r> \x1b[K");
+    c.0.write_all(b"exit\r\n").unwrap();
+    assert!(c.is_over());
+    // Plain passwords in the file are the same as the encrypted ones.
+    std::fs::write(t.dir.join("frr.conf"), format!("{CONF}password look\nenable password change\nservice password-encryption\n")).unwrap();
+    assert_eq!(t.run("configuration reload"), "");
+    assert_eq!(t.conf().matches("password 8 ").count(), 2);
+    t.run("conf t;access-list N deny any;line vty;exec-timeout 0 1;no login");
+    let mut c = Telnet::new(port);
+    c.until("r> \x1b[K");
+    c.until("timed out.\r\n");
+    t.run("conf t;line vty;access-class N");
+    assert!(Telnet::new(port).is_over());
     t.end();
 }
 
@@ -396,12 +509,14 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "-f" || a == "--child") {
         return program();
     }
-    let all: [(&str, fn()); 6] = [
+    let all: [(&str, fn()); 8] = [
         ("protocols_die_alone", protocols_die_alone),
         ("configuration_goes_on_without_a_module", configuration_goes_on_without_a_module),
         ("the_rib_restarts", the_rib_restarts),
         ("the_management_restarts", the_management_restarts),
         ("the_main_process_is_killed", the_main_process_is_killed),
+        ("a_check_changes_nothing", a_check_changes_nothing),
+        ("telnet", telnet),
         ("signals", signals),
     ];
     let want: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
