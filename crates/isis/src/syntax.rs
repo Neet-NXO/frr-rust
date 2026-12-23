@@ -1,7 +1,7 @@
 //! The commands, for help and completion.
 
 use module_api::Command;
-use module_api::Section::{self, Interface, IsisFlexAlgo, IsisSrv6, IsisSrv6Msd};
+use module_api::Section::{self, Interface, IsisFlexAlgo, IsisSrv6, IsisSrv6Msd, LinkParams, Top};
 
 const fn i(syntax: &'static str, help: &'static str) -> Command {
     Command::config(Interface, syntax, help)
@@ -14,6 +14,9 @@ const fn f(syntax: &'static str, help: &'static str) -> Command {
 }
 const fn a(syntax: &'static str, help: &'static str) -> Command {
     Command::config(IsisFlexAlgo, syntax, help)
+}
+const fn l(syntax: &'static str, help: &'static str) -> Command {
+    Command::config(LinkParams, syntax, help)
 }
 const fn x(syntax: &'static str, help: &'static str) -> Command {
     Command::exec(syntax, help)
@@ -108,6 +111,7 @@ pub const ISIS: &[Command] = &[
     r("fast-reroute lfa tiebreaker <downstream|lowest-backup-metric|node-protecting> index (1-255) [<level-1|level-2>]", "Which alternate to prefer"),
     r("fast-reroute load-sharing disable [<level-1|level-2>]", "One backup only"),
     r("fast-reroute remote-lfa prefix-list NAME [<level-1|level-2>]", "Permitted remote alternates"),
+    Command::config(Top, "affinity-map NAME bit-position (0-1023)", "Name for a bit of administrative groups"),
     a("advertise-definition", "Announce the definition"),
     a("priority (0-255)", "Priority of the definition"),
     a("metric-type <igp|te|delay>", "What to minimize"),
@@ -120,6 +124,21 @@ pub const ISIS: &[Command] = &[
     Command::config(IsisSrv6Msd, "max-end-pop (0-255)", "Most segments that can be removed"),
     Command::config(IsisSrv6Msd, "max-h-encaps (0-255)", "Most segments that can be added"),
     Command::config(IsisSrv6Msd, "max-end-d (0-255)", "Most segments for decapsulation"),
+    l("enable", "Turn on traffic engineering for the interface"),
+    l("metric (0-4294967295)", "Traffic engineering metric"),
+    l("max-bw BANDWIDTH", "Bandwidth in bytes per second"),
+    l("max-rsv-bw BANDWIDTH", "Bandwidth that can be reserved"),
+    l("unrsv-bw (0-7) BANDWIDTH", "Unreserved bandwidth by priority"),
+    l("admin-grp BITPATTERN", "Administrative group"),
+    l("affinity NAME...", "Affinities of the link"),
+    l("affinity-mode <standard|extended|both>", "How affinities are announced"),
+    l("neighbor A.B.C.D as (1-4294967295)", "Router in another AS"),
+    l("delay (0-16777215) [min (0-16777215) max (0-16777215)]", "Delay in microseconds"),
+    l("delay-variation (0-16777215)", "Jitter in microseconds"),
+    l("packet-loss PERCENTAGE", "Lost packets"),
+    l("res-bw BANDWIDTH", "Residual bandwidth"),
+    l("ava-bw BANDWIDTH", "Available bandwidth"),
+    l("use-bw BANDWIDTH", "Bandwidth in use"),
 ];
 
 pub const FABRIC: &[Command] = &[
@@ -183,6 +202,7 @@ mod tests {
                 let path: &[&str] = match c.section {
                     Section::Isis | Section::OpenFabric => &[router],
                     Interface => &["interface eth0"],
+                    LinkParams => &["interface eth0", "link-params"],
                     IsisFlexAlgo => &[router, "flex-algo 128"],
                     IsisSrv6 => &[router, "segment-routing srv6"],
                     IsisSrv6Msd => &[router, "segment-routing srv6", "node-msd"],

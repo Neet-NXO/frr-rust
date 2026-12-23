@@ -5,9 +5,10 @@ use crate::conf::{L1, L12, L2};
 use crate::engine::*;
 use crate::lsptext::{nlpid, tlvs};
 use crate::spf::Tree;
+use crate::sr::prefix_sid;
 use crate::tlv::*;
 use igp::timer::Ms;
-use rib_api::Prefix;
+use rib_api::{Labels, Prefix};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
@@ -55,6 +56,17 @@ pub fn show(es: &[&Engine], w: &[&str]) -> Option<String> {
             let names: Vec<&str> = r.iter().filter(|x| **x != "detail").copied().collect();
             (names.len() < 2 && r.len() - names.len() < 2).then(|| database(es, names.first().copied(), names.len() < r.len(), js))
         }
+        ["segment-routing", "node", ref r @ ..] if !js => match *r {
+            [] => Some(sr_nodes(es, &[0])),
+            ["algorithm"] => Some(sr_nodes(es, &(128..=255).collect::<Vec<_>>())),
+            ["algorithm", n] => Some(sr_nodes(es, &[n.parse().ok().filter(|n| *n >= 128)?])),
+            _ => None,
+        },
+        ["flex-algo", ref r @ ..] if !js => match *r {
+            [] => Some(flex_algos(es, None)),
+            [n] => Some(flex_algos(es, Some(n.parse().ok()?))),
+            _ => None,
+        },
         ["topology", ref r @ ..] => paths(es, r, false, js),
         ["route", ref r @ ..] => paths(es, r, true, js),
         _ => None,
@@ -671,11 +683,13 @@ fn vertices(e: &Engine, l: u8, t: &Tree) -> Vec<Vertex> {
     if t.nodes.is_empty() {
         return vec![];
     }
+    let fad = e.lv(l).flex.get(&t.algo).map(|f| &f.fad);
+    let member = |n: &NodeId| t.algo == 0 || n[6] != 0 || e.lv(l).caps.get(&sys(n)).is_some_and(|c| c.algos.contains(&t.algo));
     let class = |n: &NodeId, narrow: bool| if n[6] != 0 { PSEUDO } else { SYSTEM } + !narrow as Class;
     let frags = |n: &NodeId| db.range(lsp_id(n, 0)..=lsp_id(n, 255)).map(|x| x.1).filter(|x| !x.dead());
     let mut out = vec![Vertex { goal: Goal::Node(me), class: class(&me, e.conf.narrow), cost: 0, direct: false, parents: vec![], hops: vec![] }];
     let mut tent = Tent::default();
-    let of_topology = |v: &IpReach| v.mt == t.mt && v.prefix.is_ipv6() == t.v6 && (if v.narrow { e.conf.narrow } else { e.conf.wide });
+    let of_topology = |v: &IpReach| (t.algo == 0 || prefix_sid(v.subs, t.algo).is_some()) && v.mt == t.mt && v.prefix.is_ipv6() == t.v6 && (if v.narrow { e.conf.narrow } else { e.conf.wide });
     let nets = |tent: &mut Tent, n: &NodeId, parent: usize, from: &Vertex| {
         for x in frags(n) {
             for (k, v) in x.view().tlvs() {
@@ -713,7 +727,7 @@ fn vertices(e: &Engine, l: u8, t: &Tree) -> Vec<Vertex> {
             let _ = is_reach(k, v, |r| {
                 let styled = if r.narrow { e.conf.narrow } else { e.conf.wide };
                 let known = t.index.get(&r.node).is_some_and(|i| t.spt.reached(*i) || alone);
-                if r.mt == mt && r.node != me && styled && known {
+                if r.mt == mt && r.node != me && styled && known && (n[6] != 0 || Engine::link_ok(fad, r.subs)) {
                     let v = Vertex { goal: Goal::Node(r.node), class: class(&r.node, r.narrow), cost: cost.saturating_add(r.metric), direct: parent == 0, parents: vec![parent], hops: hops(&r.node) };
                     tent.add(v);
                 }
@@ -723,7 +737,7 @@ fn vertices(e: &Engine, l: u8, t: &Tree) -> Vec<Vertex> {
 
     let root = out[0].clone();
     nets(&mut tent, &me, 0, &root);
-    for c in e.circuits.values().filter(|c| c.active() && c.level & l != 0) {
+    for c in e.circuits.values().filter(|c| c.active() && c.level & l != 0 && (fad.is_none() || Engine::link_ok(fad, &e.link_subs(c, l, None)))) {
         let cost = e.out_metric(c, l);
         let usable = |a: &&Adj| a.mt.contains(&t.mt) && e.next_hop(c, a, t.v6).is_some();
         if c.kind == Kind::Lan {
@@ -748,13 +762,13 @@ fn vertices(e: &Engine, l: u8, t: &Tree) -> Vec<Vertex> {
             }
         }
     }
-    let to_l2 = l == L1 && !e.conf.att_ignore && !e.l2_up();
+    let to_l2 = t.algo == 0 && l == L1 && !e.conf.att_ignore && !e.l2_up();
     while let Some((_, v)) = tent.queue.pop_first() {
         // It stays in the index: whatever comes later is longer.
         let i = out.len();
         out.push(v.clone());
         let Goal::Node(n) = v.goal else { continue };
-        if !speaks(&n) {
+        if !speaks(&n) || !member(&n) {
             continue;
         }
         if !overloaded(&n) {
@@ -773,7 +787,7 @@ fn vertices(e: &Engine, l: u8, t: &Tree) -> Vec<Vertex> {
 
 fn paths(es: &[&Engine], w: &[&str], routes: bool, js: bool) -> Option<String> {
     let mut levels = L12;
-    let (mut sids, mut algorithm) = (false, false);
+    let (mut sids, mut algos) = (false, vec![0]);
     let mut w = w;
     while let [x, r @ ..] = w {
         w = r;
@@ -782,9 +796,9 @@ fn paths(es: &[&Engine], w: &[&str], routes: bool, js: bool) -> Option<String> {
             "level-2" => levels = L2,
             "prefix-sid" if routes => sids = true,
             "algorithm" => {
-                algorithm = true;
+                algos = (128..=255).collect();
                 if let [n, r @ ..] = r {
-                    n.parse::<u8>().ok().filter(|n| *n >= 128)?;
+                    algos = vec![n.parse().ok().filter(|n| *n >= 128)?];
                     w = r;
                 }
             }
@@ -792,15 +806,15 @@ fn paths(es: &[&Engine], w: &[&str], routes: bool, js: bool) -> Option<String> {
         }
     }
     let (mut o, mut all) = (String::new(), vec![]);
-    for e in es.iter().copied() {
-        if algorithm {
+    for (e, algo) in es.iter().flat_map(|e| algos.iter().map(move |a| (*e, *a))) {
+        if algo != 0 && !e.conf.flex.contains_key(&algo) {
             continue;
         }
-        let mut j = json!({"area": e.conf.tag, "algorithm": 0});
-        let _ = writeln!(o, "Area {}:", e.conf.tag);
+        let mut j = json!({"area": e.conf.tag, "algorithm": algo});
+        let _ = writeln!(o, "Area {}:{}", e.conf.tag, if algo == 0 { String::new() } else { format!(" Algorithm {algo}") });
         for l in [L1, L2].into_iter().filter(|l| levels & l != 0) {
             let mut lj = json!({"area": e.conf.tag});
-            for t in &e.lv(l).trees {
+            for t in if algo == 0 { &e.lv(l).trees[..] } else { e.lv(l).flex.get(&algo).map_or(&[][..], |f| &f.trees) } {
                 let vs = vertices(e, l, t);
                 let ip = if t.v6 { "ipv6" } else { "ipv4" };
                 if !vs.is_empty() {
@@ -811,7 +825,7 @@ fn paths(es: &[&Engine], w: &[&str], routes: bool, js: bool) -> Option<String> {
                 }
                 if routes {
                     let _ = writeln!(o, "IS-IS {} IPv{} routing table:\n", level_name(l), if t.v6 { 6 } else { 4 });
-                    let rows = route_rows(e, &vs, sids, js);
+                    let rows = route_rows(e, l, t, &vs, sids, js);
                     if rows.len() > 1 {
                         let _ = writeln!(o, "{}", table(&rows));
                     }
@@ -881,7 +895,7 @@ fn path_rows(e: &Engine, vs: &[Vertex]) -> Vec<Vec<String>> {
     rows
 }
 
-fn route_rows(e: &Engine, vs: &[Vertex], sids: bool, js: bool) -> Vec<Vec<String>> {
+fn route_rows(e: &Engine, l: u8, t: &Tree, vs: &[Vertex], sids: bool, js: bool) -> Vec<Vec<String>> {
     let mut rows = vec![if sids { row(["Prefix", "Metric", "Interface", "Nexthop", "SID", "Label Op.", "Algo"]) } else { row(["Prefix", "Metric", "Interface", "Nexthop", "Label(s)"]) }];
     let mut table: BTreeMap<Prefix, &Vertex> = BTreeMap::new();
     let wide: BTreeSet<Prefix> = vs.iter().filter(|v| v.class == WIDE).filter_map(|v| if let Goal::Net(p) = v.goal { Some(p) } else { None }).collect();
@@ -892,28 +906,139 @@ fn route_rows(e: &Engine, vs: &[Vertex], sids: bool, js: bool) -> Vec<Vec<String
             }
         }
     }
+    let routes = if t.algo == 0 { Some(&e.lv(l).routes) } else { e.lv(l).flex.get(&t.algo).map(|f| &f.routes) };
     for (p, v) in table {
+        let route = routes.and_then(|r| r.get(&p));
+        let sid = route.and_then(|r| r.sid).filter(|_| e.sr_on());
         let gw = |(i, s): &(u32, SysId)| {
             let c = e.circuits.get(i)?;
             let a = c.adjs.values().find(|a| a.sys == *s && a.up())?;
-            Some((c.name.clone(), e.next_hop(c, a, p.is_ipv6())?.to_string()))
+            let gw = e.next_hop(c, a, p.is_ipv6())?;
+            let out = route.and_then(|r| e.hop_label(l, &p, r, &crate::spf::Nh { ifindex: *i, gw, sys: *s }));
+            Some((c.name.clone(), gw.to_string(), out))
         };
-        let mut hops: Vec<(String, String)> = v.hops.iter().filter_map(gw).collect();
+        let mut hops: Vec<(String, String, Option<u32>)> = v.hops.iter().filter_map(gw).collect();
         let none = hops.is_empty();
         if none {
-            hops.push(("-".into(), "-".into()));
+            hops.push(("-".into(), "-".into(), Some(Labels::IMPLICIT_NULL)));
         }
-        for (i, (dev, gw)) in hops.into_iter().enumerate() {
+        for (i, (dev, gw, out)) in hops.into_iter().enumerate() {
             let head = if i == 0 || js { [p.to_string(), v.cost.to_string()] } else { Default::default() };
-            let labels: &[&str] = match (sids, none) {
-                (false, _) => &["-"],
-                (true, false) => &["-", "-", "0"],
-                (true, true) => &["-", "-", ""],
+            let algo = if none { String::new() } else { t.algo.to_string() };
+            let labels = match (sids, sid) {
+                (true, Some(s)) => vec![s.value.to_string(), operation(e.in_label(&s, none), out), algo],
+                (true, None) => vec!["-".into(), "-".into(), algo],
+                (false, Some(_)) if !none => vec![out.map_or("-".into(), label)],
+                (false, _) => vec!["-".into()],
             };
-            rows.push(head.into_iter().chain([dev, gw]).chain(labels.iter().map(|s| s.to_string())).collect());
+            rows.push(head.into_iter().chain([dev, gw]).chain(labels).collect());
+        }
+        if !sids || t.algo != 0 {
+            continue;
+        }
+        for (algo, f) in &e.lv(l).flex {
+            let Some((r, s)) = f.routes.get(&p).and_then(|r| Some((r, r.sid?))) else { continue };
+            for n in r.nhs.iter() {
+                let head = if js { [p.to_string(), v.cost.to_string()] } else { Default::default() };
+                let op = operation(e.in_label(&s, false), e.hop_label(l, &p, r, n));
+                let dev = interface(e, n.ifindex).to_string();
+                rows.push(head.into_iter().chain([dev, n.gw.to_string(), s.value.to_string(), op, algo.to_string()]).collect());
+            }
         }
     }
     rows
+}
+
+/// A label by its name, if it has one.
+fn label(l: u32) -> String {
+    match l {
+        0 => "IPv4 Explicit Null".into(),
+        1 => "Router Alert".into(),
+        2 => "IPv6 Explicit Null".into(),
+        3 => "implicit-null".into(),
+        l => l.to_string(),
+    }
+}
+
+fn operation(from: Option<u32>, to: Option<u32>) -> String {
+    match (from, to) {
+        (Some(i), Some(3)) => format!("Pop({i})"),
+        (Some(i), Some(0 | 2)) => format!("Swap({i}, null)"),
+        (Some(i), Some(o)) => format!("Swap({i}, {o})"),
+        _ => "no-op.".into(),
+    }
+}
+
+// ---- segment routing ----
+
+fn sr_nodes(es: &[&Engine], algos: &[u8]) -> String {
+    let mut o = String::new();
+    for e in es {
+        let _ = writeln!(o, "Area {}:", e.conf.tag);
+        if !e.sr_on() {
+            o.push_str(" Segment Routing is disabled\n");
+            continue;
+        }
+        for (l, algo) in [L1, L2].into_iter().flat_map(|l| algos.iter().map(move |a| (l, a))) {
+            let mut rows = vec![row(["System ID", "SRGB", "SRLB", "Algorithm", "MSD"])];
+            for (s, c) in e.lv(l).caps.iter().filter(|c| c.1.algos.contains(algo)) {
+                let range = |b: Option<crate::sr::Block>| {
+                    let b = b.unwrap_or_default();
+                    format!("{} - {}", b.base, (b.base + b.size).wrapping_sub(1))
+                };
+                let name = if *algo == 0 { "SPF".into() } else { format!("Flex-Algo {algo}") };
+                rows.push(row([&Id(s).to_string(), &range(c.srgb), &range(c.srlb), &name, &c.msd.to_string()]));
+            }
+            if rows.len() > 1 {
+                let _ = writeln!(o, " IS-IS {} SR-Nodes:\n\n{}", level_name(l), table(&rows));
+            }
+        }
+    }
+    o
+}
+
+fn flex_algos(es: &[&Engine], only: Option<u8>) -> String {
+    let mut o = String::new();
+    for e in es {
+        for (a, c) in e.conf.flex.iter().filter(|f| only.is_none_or(|a| a == *f.0)) {
+            let _ = writeln!(o, "Area {}: Algorithm {a}\n", e.conf.tag);
+            let planes: String = [(c.mpls, " SR-MPLS"), (c.srv6, " SRv6"), (c.ip, " IP")].iter().filter(|p| p.0).map(|p| p.1).collect();
+            let _ = writeln!(o, " Enabled Data-Planes:{}\n", if planes.is_empty() { " None" } else { &planes });
+            if planes.is_empty() {
+                continue;
+            }
+            o.push_str(" Elected and running Flexible-Algorithm Definition:\n");
+            let Some((s, f)) = e.levels.iter().find_map(|l| l.fads.get(a)) else {
+                o.push_str("  Source: Not found\n\n");
+                continue;
+            };
+            let yes = |b: bool| if b { "enabled" } else { "disabled" };
+            let _ = writeln!(o, "  Source: {}\n  Priority: {}", Id(s), f.priority);
+            let _ = writeln!(o, "  Equal to local: {}", if *f == e.definition(*a, c) { "yes" } else { "no" });
+            let _ = writeln!(o, "  Local state: {}", if f.supported() { "enabled" } else { "disabled (unsupported definition)" });
+            let _ = writeln!(o, "  Calculation type: {}", if f.calc == 0 { "spf".into() } else { f.calc.to_string() });
+            let _ = writeln!(o, "  Metric type: {}", ["igp", "delay", "te"].get(f.metric as usize).copied().unwrap_or("unknown"));
+            let _ = writeln!(o, "  Prefix-metric: {}", yes(f.flags & 0x80 != 0));
+            if f.flags & 0x7f != 0 {
+                let _ = writeln!(o, "  Flags: 0x{:x}", f.flags);
+            }
+            let _ = writeln!(o, "  Exclude SRLG: {}", yes(f.exclude_srlg));
+            for (what, g) in [("Exclude-any", &f.exclude_any), ("Include-all", &f.include_all), ("Include-any", &f.include_any)] {
+                let head = format!("  {what} admin-group: ");
+                if g.iter().all(|w| *w == 0) {
+                    let _ = writeln!(o, "{head}not-set");
+                } else {
+                    let _ = writeln!(o, "{head}{}", crate::lsptext::group(g, head.len()));
+                    let _ = writeln!(o, "            Bit positions: {}", crate::lsptext::bits(g, head.len()));
+                }
+            }
+            if f.unknown {
+                o.push_str("  Unsupported sub-TLV: Present (see logs)");
+            }
+            o.push('\n');
+        }
+    }
+    o
 }
 
 #[cfg(test)]

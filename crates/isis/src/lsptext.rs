@@ -115,7 +115,7 @@ fn behavior(c: u16) -> &'static str {
 }
 
 /// The numbers of the bits that are set, broken into lines.
-fn bits(words: &[u32], indent: usize) -> String {
+pub fn bits(words: &[u32], indent: usize) -> String {
     let (mut s, mut line) = (String::new(), 0);
     let set = words.iter().enumerate().flat_map(|(i, w)| (0..32).filter(move |b| w >> b & 1 != 0).map(move |b| i * 32 + b));
     for (n, b) in set.enumerate() {
@@ -135,7 +135,7 @@ fn bits(words: &[u32], indent: usize) -> String {
 }
 
 /// An extended group, most significant word first.
-fn group(words: &[u32], indent: usize) -> String {
+pub fn group(words: &[u32], indent: usize) -> String {
     if words.is_empty() {
         return "not-set".into();
     }

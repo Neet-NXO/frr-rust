@@ -17,6 +17,9 @@ pub enum Out {
     Send { ifindex: u32, dst: [u8; 6], pdu: Vec<u8> },
     Routes(RouteBatch),
     Labels(Vec<(u32, Option<LabelAction>)>),
+    /// Ranges of labels, by their start and size.
+    Reserve(u32, u32),
+    Release(u32, u32),
     /// Watch a neighbour, or with `None` no longer.
     Bfd { ifindex: u32, local: IpAddr, peer: IpAddr, conf: Option<Option<String>> },
 }
@@ -172,6 +175,10 @@ pub struct Level {
     pub db: BTreeMap<LspId, Lsp>,
     pub trees: Vec<crate::spf::Tree>,
     pub routes: BTreeMap<Prefix, crate::spf::Route>,
+    pub caps: BTreeMap<SysId, crate::sr::Caps>,
+    /// The definitions in use of flexible algorithms, and whose they are.
+    pub fads: BTreeMap<u8, (SysId, crate::sr::Fad)>,
+    pub flex: BTreeMap<u8, crate::sr::Flex>,
     pub spf: Throttle,
     pub ietf: Ietf,
     pub spf_runs: u32,
@@ -254,6 +261,7 @@ pub struct Engine {
     /// Routes in the RIB.
     pub installed: BTreeMap<Prefix, RouteAttrs>,
     pub rib_dirty: bool,
+    pub sr: crate::sr::Sr,
     pub started: Ms,
 }
 
@@ -262,7 +270,7 @@ impl Engine {
         Engine {
             now, wall, vrf, conf: Conf::new(false, ""), hostname: String::new(), rid: None, links: BTreeMap::new(), circuits: BTreeMap::new(),
             levels: Default::default(), timers: Timers::default(), rng: Rng::new(seed), out: vec![], stats: Stats::default(), names: BTreeMap::new(),
-            redist: BTreeMap::new(), starting: false, installed: BTreeMap::new(), rib_dirty: false, started: now,
+            redist: BTreeMap::new(), starting: false, installed: BTreeMap::new(), rib_dirty: false, sr: Default::default(), started: now,
         }
     }
 
@@ -311,6 +319,9 @@ impl Engine {
                 T::Ext => self.sync_ext(),
             }
         }
+        if std::mem::take(&mut self.sr.check) {
+            self.sync_adj_sids();
+        }
         if std::mem::take(&mut self.rib_dirty) {
             self.install();
         }
@@ -345,6 +356,7 @@ impl Engine {
                 self.hello_all();
             }
         }
+        self.sr_configure();
         self.changed(L12);
         self.sync_ext();
         for l in self.each_level().collect::<Vec<_>>() {
@@ -569,6 +581,7 @@ impl Engine {
 
     /// Our own LSPs are out of date.
     pub fn changed(&mut self, levels: u8) {
+        self.sr.check = true;
         if !self.running() {
             return;
         }
@@ -594,6 +607,7 @@ impl Engine {
     }
 
     pub(crate) fn spf_soon(&mut self, l: u8) {
+        self.sr.check = true;
         if self.timers.active(T::Spf(l)) {
             return;
         }
