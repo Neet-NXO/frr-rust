@@ -516,7 +516,7 @@ fn create(s: &mut NlSock, name: &str, link: u32, kind: &str, data: impl FnOnce(&
     })
 }
 
-fn up_by_name(s: &mut NlSock, name: &str) -> R {
+pub fn up_by_name(s: &mut NlSock, name: &str) -> R {
     let up = libc::IFF_UP as u32;
     s.request(libc::RTM_NEWLINK, 0, &nl::ifinfomsg(0, up, up), |m| m.str(IFLA_IFNAME, name))
 }

@@ -53,9 +53,6 @@ impl<K: Ord + Clone, V: Clone + PartialEq> Owned<K, V> {
     pub fn range(&self, r: impl std::ops::RangeBounds<K>) -> impl Iterator<Item = (&K, &V)> {
         self.0.range(r).filter_map(|(k, e)| Some((k, &e.first()?.1)))
     }
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
 }
 
 /// Hands out ranges of MPLS labels.
@@ -161,6 +158,6 @@ mod tests {
         assert_eq!(o.get(&1), Some(&"other"));
         assert!(!o.set(A, &2, None));
         assert!(o.set(B, &1, None));
-        assert_eq!(o.len(), 0);
+        assert!(o.0.is_empty());
     }
 }

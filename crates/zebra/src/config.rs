@@ -4,7 +4,7 @@ use crate::net::{Cidr, Kind, BOND_MODES};
 use rib_api::{Encap, Esi, Labels, Mac, Prefix, Segments};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IfConf {
@@ -84,6 +84,34 @@ pub struct Config {
     pub label_block: Option<(u32, u32)>,
     /// VNI by VRF, for routing between EVPN subnets.
     pub l3vnis: BTreeMap<String, u32>,
+    pub locators: BTreeMap<String, LocatorConf>,
+    /// Source address of packets with a segment list.
+    pub srv6_source: Option<Ipv6Addr>,
+    pub sids: BTreeMap<Prefix, StaticSid>,
+    /// As written by the user; the segments' addresses decide.
+    pub sid_locators: BTreeMap<Prefix, String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocatorConf {
+    pub prefix: Option<Prefix>,
+    pub block: Option<u8>,
+    pub node: Option<u8>,
+    pub func: Option<u8>,
+    pub usid: bool,
+    /// Remove the segment list before the last router.
+    pub psp: bool,
+    pub format: Option<String>,
+}
+
+/// A segment from the configuration, with names of interfaces and VRFs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StaticSid {
+    End,
+    Adjacency { ifname: String, gateway: Option<Ipv6Addr> },
+    Dt4(String),
+    Dt6(String),
+    Dt46(String),
 }
 
 impl Default for Config {
@@ -91,6 +119,7 @@ impl Default for Config {
         Config {
             vrfs: BTreeMap::new(), ifs: BTreeMap::new(), statics: vec![], forward4: None, forward6: None, via_default: true,
             lsps: BTreeMap::new(), label_block: None, l3vnis: BTreeMap::new(),
+            locators: BTreeMap::new(), srv6_source: None, sids: BTreeMap::new(), sid_locators: BTreeMap::new(),
         }
     }
 }
@@ -323,6 +352,7 @@ impl Config {
             s.push_str("exit\n");
         }
         s.push_str("!\n");
+        self.render_srv6(&mut s);
         for (vrf, vni) in self.l3vnis.iter().filter(|v| !self.vrfs.contains_key(v.0)) {
             let _ = writeln!(s, "vrf {vrf}\n vni {vni}\nexit-vrf\n!");
         }
@@ -335,6 +365,58 @@ impl Config {
             let _ = writeln!(s, "{} route {}{} vrf {}", if r.prefix.is_ipv6() { "ipv6" } else { "ip" }, r.prefix, r.target(), r.vrf);
         }
         s
+    }
+
+    fn render_srv6(&self, s: &mut String) {
+        if self.locators.is_empty() && self.srv6_source.is_none() && self.sids.is_empty() {
+            return;
+        }
+        s.push_str("segment-routing\n srv6\n");
+        if let Some(a) = self.srv6_source {
+            let _ = writeln!(s, "  encapsulation\n   source-address {a}\n  exit");
+        }
+        if !self.sids.is_empty() {
+            s.push_str("  static-sids\n");
+            for (p, a) in &self.sids {
+                let what = match a {
+                    StaticSid::End => "uN".into(),
+                    StaticSid::Adjacency { ifname, gateway: None } => format!("uA interface {ifname}"),
+                    StaticSid::Adjacency { ifname, gateway: Some(g) } => format!("uA interface {ifname} nexthop {g}"),
+                    StaticSid::Dt4(v) => format!("uDT4 vrf {v}"),
+                    StaticSid::Dt6(v) => format!("uDT6 vrf {v}"),
+                    StaticSid::Dt46(v) => format!("uDT46 vrf {v}"),
+                };
+                let _ = writeln!(s, "   sid {p} locator {} behavior {what}", self.sid_locators.get(p).map_or("-", |l| l));
+            }
+            s.push_str("  exit\n");
+        }
+        if !self.locators.is_empty() {
+            s.push_str("  locators\n");
+            for (n, c) in &self.locators {
+                let _ = writeln!(s, "   locator {n}");
+                if let Some(p) = c.prefix {
+                    let _ = write!(s, "    prefix {p}");
+                    for (what, v) in [("block-len", c.block), ("node-len", c.node), ("func-bits", c.func)] {
+                        if let Some(v) = v {
+                            let _ = write!(s, " {what} {v}");
+                        }
+                    }
+                    s.push('\n');
+                }
+                if c.usid {
+                    s.push_str("    behavior usid\n");
+                }
+                if c.psp {
+                    s.push_str("    flavor psp\n");
+                }
+                if let Some(f) = &c.format {
+                    let _ = writeln!(s, "    format {f}");
+                }
+                s.push_str("   exit\n");
+            }
+            s.push_str("  exit\n");
+        }
+        s.push_str(" exit\nexit\n!\n");
     }
 
     fn render_statics(&self, s: &mut String, vrf: &str, indent: &str) {
@@ -372,7 +454,7 @@ impl Node {
             (Node::SegmentRouting, [x, ..]) => *x == "srv6",
             (Node::Srv6, [x, ..]) => matches!(*x, "locators" | "encapsulation" | "static-sids"),
             (Node::Locators, [x, ..]) => *x == "locator",
-            (Node::Locator, [x, ..]) => matches!(*x, "prefix" | "behavior" | "format"),
+            (Node::Locator, [x, ..]) => matches!(*x, "prefix" | "behavior" | "format" | "flavor"),
             (Node::Encapsulation, [x, ..]) => *x == "source-address",
             (Node::StaticSids, [x, ..]) => *x == "sid",
             _ => false,

@@ -12,6 +12,7 @@ mod evpn;
 mod filter;
 mod mpls;
 mod owned;
+mod srv6;
 
 use crate::config::*;
 use crate::dplane::{self, Batch, Done};
@@ -23,7 +24,7 @@ use owned::*;
 use rib_api::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TryRecvError};
@@ -115,6 +116,7 @@ enum Set {
     Mac(evpn::HostKey, Option<RemoteMac>),
     EsVteps(Esi, Option<Vec<IpAddr>>),
     EsDf(Esi, Option<bool>),
+    Sid(Ipv6Addr, Option<SidAction>),
 }
 
 #[derive(Default)]
@@ -126,6 +128,7 @@ struct Owners {
     macs: Owned<evpn::HostKey, RemoteMac>,
     es_vteps: Owned<Esi, Vec<IpAddr>>,
     es_df: Owned<Esi, bool>,
+    sids: Owned<Ipv6Addr, (Proto, SidAction)>,
 }
 
 /// What a protocol left behind for its next connection.
@@ -280,6 +283,9 @@ impl RibClient for Client {
     fn set_es_df(&self, esi: Esi, df: bool) -> Result<(), RibClosed> {
         self.set(Set::EsDf(esi, Some(df)))
     }
+    fn set_sid(&self, sid: Ipv6Addr, a: Option<SidAction>) -> Result<(), RibClosed> {
+        self.set(Set::Sid(sid, a))
+    }
 }
 impl Client {
     fn set(&self, s: Set) -> Result<(), RibClosed> {
@@ -409,6 +415,7 @@ struct Server {
     label_room: u32,
     holds: BTreeMap<Proto, Hold>,
     evpn: evpn::Evpn,
+    srv6: srv6::Srv6,
     /// Packet filters have to be written again.
     filters_dirty: bool,
     filters: filter::Filters,
@@ -471,7 +478,7 @@ impl Server {
             net: Net::default(), net_dirty: true, conf: Config::default(), ifs: HashMap::new(), vrf_gone: HashMap::new(), speeds: HashMap::new(),
             rib: Rib::new(range), connected: HashSet::new(), statics: BTreeMap::new(),
             foreign: HashMap::new(), foreign_nh: HashMap::new(), touched: vec![],
-            clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), held_down: HashSet::new(), label_room: 0, holds: BTreeMap::new(), evpn: Default::default(), filters_dirty: false, filters: Default::default(), sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
+            clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), held_down: HashSet::new(), label_room: 0, holds: BTreeMap::new(), evpn: Default::default(), srv6: Default::default(), filters_dirty: false, filters: Default::default(), sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
             resync_at: None, foreign_audit_at: None, retry_at: None, retry_delay: RETRY, sweep_at: None,
             old_range: 1 - range, since_trim: 0,
         };
@@ -519,7 +526,7 @@ impl Server {
     fn run(&mut self) {
         let mut more = true;
         loop {
-            let timeout = if more { 0 } else { self.timeout() };
+            let timeout = if more || self.net_dirty { 0 } else { self.timeout() };
             let mut fds = [
                 libc::pollfd { fd: self.mon.raw(), events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: self.waker.fd, events: libc::POLLIN, revents: 0 },
@@ -623,6 +630,7 @@ impl Server {
             }
             self.sweep_labels(false);
             self.sweep_evpn(false);
+            self.sweep_srv6(false);
             let filters = self.evpn_filters();
             self.filters.start(filters);
             self.resync_at = Some(t);
@@ -662,6 +670,7 @@ impl Server {
             }
             self.sweep_labels(true);
             self.sweep_evpn(true);
+            self.sweep_srv6(true);
             self.filters.stop();
             for i in std::mem::take(&mut self.own.protodown).iter().map(|p| *p.0) {
                 self.apply_protodown(i);
@@ -800,6 +809,7 @@ impl Server {
             Set::EsVteps(e, v) => if self.own.es_vteps.set(who, &e, v) {
                 self.apply_es_vteps(e);
             },
+            Set::Sid(s, a) => self.net_dirty |= self.own.sids.set(who, &s, a.map(|a| (proto, a))),
             Set::EsDf(e, df) => self.filters_dirty |= self.own.es_df.set(who, &e, df),
         }
     }
@@ -849,6 +859,7 @@ impl Server {
         self.own.flood.purge(doomed).into_iter().for_each(|k| self.apply_flood(k));
         self.own.macs.purge(doomed).into_iter().for_each(|k| self.apply_mac(k));
         self.own.es_vteps.purge(doomed).into_iter().for_each(|k| self.apply_es_vteps(k));
+        self.net_dirty |= !self.own.sids.purge(doomed).is_empty();
         self.filters_dirty |= !self.own.es_df.purge(doomed).is_empty();
     }
 
@@ -870,6 +881,7 @@ impl Server {
         let routes = self.rib.selected(&sub.redistribute);
         let Some(c) = self.clients.get_mut(&id) else { return };
         let old = std::mem::replace(&mut c.sub, sub);
+        let locators = c.sub.locators && !old.locators;
         let evpn = c.sub.evpn && !old.evpn;
         if c.sub.vrfs && !old.vrfs {
             self.sent_vrfs.values().for_each(|v| (c.sink)(RibEvent::Vrf(v.clone())));
@@ -882,6 +894,9 @@ impl Server {
         self.update_redistribution();
         if evpn {
             self.evpn_subscribe(id);
+        }
+        if locators {
+            self.locators_subscribe(id);
         }
     }
 
@@ -1069,6 +1084,8 @@ impl Server {
         if rib::is_our_rtprot(r.proto) {
             if r.metric == rib::KERNEL_METRIC {
                 self.touched.push((vrf, r.prefix));
+            } else if r.metric == srv6::SID_METRIC && vrf == 0 {
+                self.sid_touched(r.prefix);
             }
             return;
         }
@@ -1164,6 +1181,7 @@ impl Server {
         }
         self.sync_net();
         self.resync_evpn();
+        self.resync_srv6();
 
         let nhs = dump_nexthops(&mut self.ctl)?;
         let ids: HashSet<u32> = nhs.iter().map(|n| n.id).collect();
@@ -1361,7 +1379,13 @@ impl Server {
         }
         self.connected = connected;
         self.sync_statics();
+        self.sync_srv6();
         self.announce(gone);
+    }
+
+    /// The other router on a link, if there is just one.
+    fn router_on(&self, _ifindex: u32) -> Option<IpAddr> {
+        None
     }
 
     fn sync_statics(&mut self) {
@@ -1678,6 +1702,16 @@ impl Server {
                 self.conf.label_block = None;
                 Ok(())
             }
+            ["segment-routing"] => Ok(()),
+            ["segment-routing", "srv6", rest @ ..] => match rest.iter().position(|x| *x == "no") {
+                Some(i) => self.configure_srv6(false, &[&rest[..i], &rest[i + 1..]].concat()),
+                None => self.configure_srv6(true, rest),
+            },
+            ["segment-routing", "no", rest @ ..] | ["no", "segment-routing", rest @ ..] => match rest {
+                [] => self.configure_srv6(false, &[]),
+                ["srv6", rest @ ..] => self.configure_srv6(false, rest),
+                _ => Err(CmdError::Unknown),
+            },
             ["ip", "forwarding"] | ["no", "ip", "forwarding"] => {
                 let on = w[0] != "no";
                 sysctl("net/ipv4/ip_forward", on)?;
@@ -1919,6 +1953,7 @@ impl Server {
                 let _ = writeln!(s, "Failed installations   {}", self.rib.failed);
             }
             ["evpn", rest @ ..] => return self.show_evpn(rest),
+            ["segment-routing", "srv6", rest @ ..] => return self.show_srv6(rest),
             ["mpls", "table"] => return Ok(self.show_mpls()),
             ["label-table"] => {
                 let _ = writeln!(s, "Dynamic labels: {} to {}", self.pool.dynamic.0, self.pool.dynamic.1);
