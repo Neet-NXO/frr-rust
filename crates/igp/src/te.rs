@@ -173,9 +173,32 @@ pub fn match_all(want: &[u32], have: &[u32]) -> bool {
     want.iter().enumerate().all(|(i, w)| w & !have.get(i).copied().unwrap_or(0) == 0)
 }
 
+/// `%g` of C.
+pub fn g(x: f32) -> String {
+    let x = x as f64;
+    if x == 0.0 || !x.is_finite() {
+        return if x == 0.0 { "0".into() } else { x.to_string().to_lowercase() };
+    }
+    let e = format!("{x:.5e}");
+    let (m, exp) = e.split_once('e').unwrap_or((&e, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let trim = |s: &str| if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s.to_string() };
+    if !(-4..6).contains(&exp) {
+        let sign = if exp < 0 { '-' } else { '+' };
+        return format!("{}e{sign}{:02}", trim(m), exp.abs());
+    }
+    trim(&format!("{x:.*}", (5 - exp) as usize))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_like_c() {
+        let f = [0.0, 1.25e8, 1e5, 123_456.0, 1_234_567.0, 0.5, 0.000_03, 100.0];
+        assert_eq!(f.map(g), ["0", "1.25e+08", "100000", "123456", "1.23457e+06", "0.5", "3e-05", "100"]);
+    }
 
     #[test]
     fn affinities() {

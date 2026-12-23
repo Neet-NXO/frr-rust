@@ -87,6 +87,9 @@ def state(x):
             adj.append(hops(r))
         else:
             out[f"label {l}"] = hops(r)
+    if not ISIS:
+        # FRR has two for each, and on a LAN only one for the last neighbour.
+        adj = {str(a): a for a in adj if a[0][1] != "eth0"}.values()
     out["adjacencies"] = sorted(adj)
     return out
 
@@ -110,7 +113,7 @@ def run(kind):
         now = {i: state(r[i]) for i in r}
         if now != seen:
             seen, since = now, time.time()
-        if time.time() - since > 8 and all(len(v["adjacencies"]) >= 2 for v in now.values()):
+        if time.time() - since > 8 and all(len(v["adjacencies"]) >= 2 * ISIS for v in now.values()) and all(f"{j}.{j}.{j}.{j}" in now[i] for i in r for j in r if i != j):
             break
         time.sleep(0.5)
     for c in filter(None, os.environ.get("SHOW", "").split(";")):

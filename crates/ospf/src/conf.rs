@@ -3,7 +3,7 @@
 use filter::{parse_proto, Filters};
 use igp::auth::Algo;
 use igp::cfg::{after, dotted, num, Node, Schema, Tree};
-use igp::te::LinkParams;
+use igp::te::{affinity_map, AffinityMap, LinkParams};
 use igp::throttle::ThrottleConf;
 use rib_api::{Prefix, Proto};
 use std::collections::{BTreeMap, BTreeSet};
@@ -221,8 +221,8 @@ pub struct RouterInfoConf {
     /// `Some(true)`: AS scope.
     pub on: Option<bool>,
     pub pce_addr: Option<Ipv4Addr>,
-    pub pce_scope: u32,
-    pub pce_flags: u32,
+    pub pce_scope: Option<u32>,
+    pub pce_flags: Option<u32>,
     pub pce_domains: BTreeSet<u32>,
     pub pce_neighbors: BTreeSet<u32>,
 }
@@ -279,6 +279,8 @@ pub struct Conf {
     pub ifs: BTreeMap<String, BTreeMap<Option<Ipv4Addr>, IfParams>>,
     /// Lists, route maps and key chains.
     pub filters: Arc<Filters>,
+    /// Names for bits of link attributes.
+    pub affinity: AffinityMap,
 }
 
 impl Conf {
@@ -328,6 +330,7 @@ impl Conf {
             fa_self: false,
             ifs: BTreeMap::new(),
             filters: Arc::default(),
+            affinity: AffinityMap::new(),
         }
     }
 
@@ -406,7 +409,7 @@ pub const SCHEMA: Schema = Schema {
         "ipv6 ospf6 bfd", "ipv6 ospf6 graceful-restart hello-delay", "ipv6 ospf6 neighbor % poll-interval",
         "ipv6 ospf6 neighbor % cost", "ipv6 ospf6 p2p-p2mp connected-prefixes",
         "metric", "max-bw", "max-rsv-bw", "unrsv-bw %", "admin-grp", "neighbor % as", "delay", "delay-variation",
-        "packet-loss", "res-bw", "ava-bw", "use-bw", "affinity-mode",
+        "packet-loss", "res-bw", "ava-bw", "use-bw", "affinity-mode", "affinity-map %",
     ],
     negative: &["passive-interface %", "graceful-restart helper strict-lsa-checking", "ip ospf capability opaque",
         "ip ospf passive", "ip ospf mpls ldp-sync"],
@@ -431,6 +434,7 @@ fn addr_tail<'a>(w: &'a [&'a str]) -> (&'a [&'a str], Option<Ipv4Addr>) {
 /// All instances of one version. What is wrong goes to `bad`, as text.
 pub fn compile(v3: bool, t: &Tree, filters: &Arc<Filters>, bad: &mut Vec<String>) -> Vec<Conf> {
     let mut out: Vec<Conf> = vec![];
+    let affinity: AffinityMap = t.0.iter().filter_map(|n| affinity_map(&n.line.split(' ').collect::<Vec<_>>())).collect();
     for n in &t.0 {
         let w: Vec<&str> = n.line.split(' ').collect();
         let r = match w.as_slice() {
@@ -454,6 +458,7 @@ pub fn compile(v3: bool, t: &Tree, filters: &Arc<Filters>, bad: &mut Vec<String>
             }
         }
         c.filters = filters.clone();
+        c.affinity = affinity.clone();
         out.push(c);
     }
     for n in &t.0 {
@@ -637,7 +642,7 @@ fn router_line(c: &mut Conf, w: &[&str]) -> R {
         }
         ["pce", k @ ("flag" | "scope"), n] => {
             let v = n.strip_prefix("0x").map_or_else(|| n.parse(), |h| u32::from_str_radix(h, 16)).map_err(|_| "bad number")?;
-            if *k == "flag" { c.ri.pce_flags = v } else { c.ri.pce_scope = v }
+            if *k == "flag" { c.ri.pce_flags = Some(v) } else { c.ri.pce_scope = Some(v) }
         }
         ["segment-routing", "on"] => c.sr.on = true,
         ["segment-routing", "global-block", a, b, r @ ..] => {

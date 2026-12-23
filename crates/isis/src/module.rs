@@ -246,7 +246,7 @@ impl Proc {
             m.e.installed.keys().for_each(|p| b.withdraw(*p));
             let _ = self.rib.submit(b);
             let _ = self.rib.set_labels(m.e.sr.labels.keys().map(|l| (*l, None)).collect());
-            for (a, n) in &m.e.sr.held {
+            for (a, n) in m.e.sr.blocks.all() {
                 let _ = self.rib.release_labels(*a, *n);
             }
         }

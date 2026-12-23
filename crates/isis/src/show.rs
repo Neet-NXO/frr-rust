@@ -6,6 +6,7 @@ use crate::engine::*;
 use crate::lsptext::{nlpid, tlvs};
 use crate::spf::Tree;
 use crate::sr::prefix_sid;
+use igp::sr::operation;
 use crate::tlv::*;
 use igp::timer::Ms;
 use rib_api::{Labels, Prefix};
@@ -957,15 +958,6 @@ fn label(l: u32) -> String {
         2 => "IPv6 Explicit Null".into(),
         3 => "implicit-null".into(),
         l => l.to_string(),
-    }
-}
-
-fn operation(from: Option<u32>, to: Option<u32>) -> String {
-    match (from, to) {
-        (Some(i), Some(3)) => format!("Pop({i})"),
-        (Some(i), Some(0 | 2)) => format!("Swap({i}, null)"),
-        (Some(i), Some(o)) => format!("Swap({i}, {o})"),
-        _ => "no-op.".into(),
     }
 }
 

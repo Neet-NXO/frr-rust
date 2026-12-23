@@ -11,6 +11,7 @@ mod gr;
 pub mod lsa;
 pub mod module;
 mod nbr;
+pub mod opaque;
 mod orig;
 pub mod packet;
 pub mod spf;

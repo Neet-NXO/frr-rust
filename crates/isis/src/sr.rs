@@ -180,10 +180,7 @@ fn colors(subs: &[u8]) -> Vec<u32> {
 /// Segment routing on this router.
 #[derive(Clone, Debug, Default)]
 pub struct Sr {
-    /// The ranges we want, or have.
-    pub ranges: Vec<(u32, u32)>,
-    /// Those that the RIB gave us.
-    pub held: BTreeSet<(u32, u32)>,
+    pub blocks: igp::sr::Blocks,
     /// Handling of labels in the RIB.
     pub labels: BTreeMap<u32, LabelAction>,
     /// Neighbours or their addresses may have changed.
@@ -195,35 +192,25 @@ pub const SLOTS: [(bool, bool); 4] = [(false, false), (true, false), (false, tru
 
 impl Engine {
     pub fn sr_on(&self) -> bool {
-        self.conf.sr.on && self.running() && !self.sr.ranges.is_empty() && self.sr.held.len() == self.sr.ranges.len()
+        self.conf.sr.on && self.running() && self.sr.blocks.ready()
     }
 
     /// Ask for the labels that the configuration names, and give back others.
     pub(crate) fn sr_configure(&mut self) {
         let c = &self.conf.sr;
-        let range = |(a, b): (u32, u32)| (a, b - a + 1);
-        let want = if c.on && self.running() { vec![range(c.srgb), range(c.srlb)] } else { vec![] };
-        if want == self.sr.ranges && self.sr.held.len() == want.len() {
-            return;
-        }
-        for r in std::mem::take(&mut self.sr.held) {
-            self.out.push(Out::Release(r.0, r.1));
-        }
-        want.iter().for_each(|r| self.out.push(Out::Reserve(r.0, r.1)));
-        self.sr.ranges = want;
+        let want: &[_] = if c.on && self.running() { &[c.srgb, c.srlb] } else { &[] };
+        let Some((old, new)) = self.sr.blocks.set(want) else { return };
+        self.out.extend(old.iter().map(|r| Out::Release(r.0, r.1)));
+        self.out.extend(new.iter().map(|r| Out::Reserve(r.0, r.1)));
         self.sr.check = true;
         self.rib_dirty = true;
     }
 
     /// The RIB's answer; without a size it refuses.
     pub fn sr_reserved(&mut self, start: u32, size: u32) {
-        let Some(r) = self.sr.ranges.iter().find(|r| r.0 == start).copied() else { return };
-        if size == 0 {
-            module_api::error!("ISIS {}: labels {start} to {} are in use, no segment routing", self.conf.tag, start + r.1 - 1);
-            return;
-        }
-        self.sr.held.insert(r);
-        if self.sr_on() {
+        if let Some(Err((a, b))) = self.sr.blocks.answer(start, size) {
+            module_api::error!("ISIS {}: labels {a} to {b} are in use, no segment routing", self.conf.tag);
+        } else if self.sr_on() {
             self.changed(L1 | L2);
             self.each_level().collect::<Vec<_>>().into_iter().for_each(|l| self.spf_soon(l));
             self.rib_dirty = true;
@@ -579,9 +566,7 @@ impl Engine {
     /// Tell the RIB which labels have changed.
     pub fn sr_labels(&mut self) {
         let want = self.wanted_labels();
-        let mut diff: Vec<(u32, Option<LabelAction>)> = self.sr.labels.keys().filter(|l| !want.contains_key(l)).map(|l| (*l, None)).collect();
-        diff.extend(want.iter().filter(|(l, a)| self.sr.labels.get(l) != Some(a)).map(|(l, a)| (*l, Some(a.clone()))));
-        self.sr.labels = want;
+        let diff = igp::sr::replace(&mut self.sr.labels, want);
         if !diff.is_empty() {
             self.out.push(Out::Labels(diff));
         }

@@ -12,6 +12,7 @@ pub mod graph;
 pub mod inst;
 pub mod rt;
 pub mod sock;
+pub mod sr;
 pub mod te;
 pub mod throttle;
 pub mod timer;

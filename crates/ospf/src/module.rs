@@ -64,6 +64,7 @@ fn ours(v3: bool, l: &ConfigLine) -> bool {
         Section::Top => match w[..] {
             ["router", x, ..] => x == me,
             ["interface", ..] => true,
+            ["affinity-map", ..] => !v3,
             _ => false,
         },
         Section::Ospf => !v3,
@@ -254,6 +255,10 @@ impl Proc {
             let mut b = RouteBatch::new(m.e.vrf);
             m.e.routes.table.keys().for_each(|p| b.withdraw(*p));
             let _ = self.rib.submit(b);
+            let _ = self.rib.set_labels(m.e.sr.labels.keys().map(|l| (*l, None)).collect());
+            for (a, n) in m.e.sr.blocks.all() {
+                let _ = self.rib.release_labels(*a, *n);
+            }
         }
         let mut fresh = false;
         for c in self.confs.clone() {
@@ -381,6 +386,12 @@ impl Proc {
                 }
                 Out::Routes(b) => {
                     let _ = self.rib.submit(b);
+                }
+                Out::Reserve(a, n) => {
+                    let _ = self.rib.reserve_labels(a, n);
+                }
+                Out::Release(a, n) => {
+                    let _ = self.rib.release_labels(a, n);
                 }
                 Out::Labels(l) => {
                     let _ = self.rib.set_labels(l);
@@ -523,6 +534,12 @@ impl rt::Engine for Proc {
                 self.vrfs.remove(&name);
                 self.sync(now);
             }
+            RibEvent::Labels { start, size } => {
+                for m in &mut self.members {
+                    m.e.sr_reserved(start, size);
+                }
+            }
+            RibEvent::LabelFailed { label, error } => module_api::warn!("label {label}: {error}"),
             RibEvent::Redistribute { vrf, routes } => {
                 for m in self.members.iter_mut().filter(|m| m.e.vrf == vrf) {
                     m.e.redistributed(routes.clone());
