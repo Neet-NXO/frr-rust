@@ -3,6 +3,7 @@
 //! Adjacencies, flooding and route calculation are the same in both versions.
 //! What differs is mostly the layout of packets and LSAs, in [`codec`].
 
+pub mod api;
 pub mod codec;
 pub mod conf;
 pub mod engine;

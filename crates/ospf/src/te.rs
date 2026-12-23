@@ -27,6 +27,7 @@ impl Engine {
         if self.v3 || !self.conf.opaque {
             return;
         }
+        self.api_lsas(want);
         self.sync_adj_sids();
         if let Some(b) = self.router_info() {
             if self.conf.ri.on == Some(true) && !self.sr_on() {
