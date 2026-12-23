@@ -16,6 +16,7 @@ mod bfd;
 mod evpn;
 mod features;
 mod labels;
+mod ls;
 mod monitor;
 mod families;
 mod flow;

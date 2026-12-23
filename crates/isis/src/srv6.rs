@@ -208,9 +208,9 @@ pub(crate) fn without(subs: &[u8]) -> Vec<u8> {
     b
 }
 
-/// The locators for the usual algorithm in a TLV: topology, prefix, metric and
-/// whether it came from level 2.
-pub fn locators(v: &[u8], mut f: impl FnMut(u16, Prefix, u32, bool)) -> Option<()> {
+/// The locators for the usual algorithm in a TLV: topology, prefix, metric,
+/// whether it came from level 2, and what else is said of it.
+pub fn locators(v: &[u8], mut f: impl FnMut(u16, Prefix, u32, bool, &[u8])) -> Option<()> {
     let mut r = Rd(v);
     let mt = r.u16()? & 0xfff;
     while !r.is_empty() {
@@ -222,9 +222,9 @@ pub fn locators(v: &[u8], mut f: impl FnMut(u16, Prefix, u32, bool)) -> Option<(
         let n = (len as usize).div_ceil(8);
         a[..n].copy_from_slice(r.take(n)?);
         let subs = r.u8()?;
-        r.take(subs as usize)?;
+        let subs = r.take(subs as usize)?;
         if algo == 0 {
-            f(mt, Prefix::v6(u128::from_be_bytes(a), len), metric, flags & 0x80 != 0);
+            f(mt, Prefix::v6(u128::from_be_bytes(a), len), metric, flags & 0x80 != 0, subs);
         }
     }
     Some(())

@@ -31,12 +31,18 @@ fn full() -> Topology {
         router_v4: Some([1, 1, 1, 1].into()),
         router_v6: Some("2001:db8::1".parse().unwrap()),
         overload: true,
+        attached: true,
+        abr: true,
+        asbr: true,
         areas: vec![vec![0x49, 0, 1]],
         srgb,
         srlb: vec![LabelRange { start: 15000, size: 1000 }],
         algorithms: vec![0, 128],
         msd: vec![(1, 8)],
+        srv6: Some(0x4000),
+        topologies: vec![0, 2],
     };
+    let structure = Some(Structure { block: 32, node: 16, function: 16, argument: 0 });
     let l = Link {
         metric: 10,
         name: Some("up".into()),
@@ -58,11 +64,15 @@ fn full() -> Topology {
         srlg: vec![5, 6],
         msd: vec![(2, 9)],
         adj_sids: vec![AdjSid { label: 15001, weight: 3, v6: true, backup: true, set: false, persistent: true, to: Some(node(3, 0)) }],
-        end_x: vec![EndX { sid: "fc00::1".parse().unwrap(), behavior: 5, algorithm: 128, backup: false, set: true, persistent: false, to: None }],
+        end_x: vec![EndX { sid: "fc00::1".parse().unwrap(), behavior: 5, algorithm: 128, weight: 4, backup: false, set: true, persistent: false, to: None, structure }],
+        topologies: vec![2],
     };
     let r = Reach {
         metric: 3,
         external: true,
+        type2: true,
+        nssa: true,
+        forward: Some("10.0.0.9".parse().unwrap()),
         inter_area: true,
         node: true,
         tag: Some(9),
@@ -70,7 +80,8 @@ fn full() -> Topology {
             PrefixSid { algorithm: 0, sid: Sid::Index(7), no_php: true, explicit_null: false, readvertised: true },
             PrefixSid { algorithm: 128, sid: Sid::Label(99), no_php: false, explicit_null: true, readvertised: false },
         ],
-        locator: Some(Locator { algorithm: 1, metric: 2 }),
+        locator: Some(Locator { algorithm: 1, metric: 2, ends: vec![End { sid: "fc00::2".parse().unwrap(), behavior: 1, structure }] }),
+        topology: 2,
     };
     let mut t = Topology::default();
     t.nodes.insert(node(1, 0), n);

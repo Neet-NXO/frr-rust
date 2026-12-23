@@ -72,6 +72,7 @@ pub(super) fn name_of(f: Family, k: KeyRef<'_>) -> String {
 
 pub(super) const LEGEND: &str = "Status codes:  s suppressed, d damped, h history, * valid, > best, = multipath,\n               i internal, r RIB-failure, S Stale, R Removed\nOrigin codes:  i - IGP, e - EGP, ? - incomplete\n\n";
 const STATUS: &str = "Status codes:  s suppressed, d damped, h history, u unsorted, * valid, > best, = multipath,\n               i internal, r RIB-failure, S Stale, R Removed\n";
+const LS_KEYS: &str = "Prefix codes: E link, V node, T IP reachable prefix, S SRv6 SID, U unknown\n          I identifier, N local node, R remote node, L link, P prefix, S SID\n          L1/L2 IS-IS level 1/2, O OSPFv2, O3 OSPFv3, D direct, ST static, B BGP\n          a area ID, l link ID, t topology ID, s ISO ID, c AS number, b BGP-LS identifier\n          r router ID, q BGP router ID, i interface address, n neighbor address\n          p prefix, sd SRv6 SID, br BGP route type\n";
 const EVPN_KEYS: &str = "EVPN type-1 prefix: [1]:[EthTag]:[ESI]:[IPlen]:[VTEP-IP]:[Frag-id]\nEVPN type-2 prefix: [2]:[EthTag]:[MAClen]:[MAC]:[IPlen]:[IP]\nEVPN type-3 prefix: [3]:[EthTag]:[IPlen]:[OrigIP]\nEVPN type-4 prefix: [4]:[ESI]:[IPlen]:[OrigIP]\nEVPN type-5 prefix: [5]:[EthTag]:[IPlen]:[IP]\n";
 
 impl Engine {
@@ -138,6 +139,9 @@ impl Engine {
         }
         let _ = write!(o, ", vrf id {}\nDefault local pref {}, local AS {}\n{STATUS}", i.vrf.0, i.conf.default_local_pref, self.asn(i.conf.asn));
         o += "Nexthop codes: @NNN nexthop's vrf id, < announce-nh-self\nOrigin codes:  i - IGP, e - EGP, ? - incomplete\nRPKI validation codes: V valid, I invalid, N Not found\n";
+        if f == Family::LinkState {
+            o += LS_KEYS;
+        }
         if style != Style::Detail {
             o += "\n     Network          Next Hop            Metric LocPrf Weight Path\n";
         }
@@ -393,6 +397,9 @@ impl Engine {
             let list = clusters(x.cluster.as_ref()).iter().map(|c| format!("{c} ")).collect::<String>();
             let _ = writeln!(o, "      {id}{}{}", if id.is_empty() || list.is_empty() { "" } else { ", " }, if list.is_empty() { list } else { format!("Cluster list: {list}") });
         }
+        if let Some(v) = ls::attr_of(a) {
+            *o += &crate::wire::ls::attr_text(v);
+        }
         if a.label != 0 {
             let _ = writeln!(o, "      Remote label: {}", a.label >> 4);
         }
@@ -520,6 +527,9 @@ impl Engine {
         if a.label != 0 {
             put("remoteLabel", (a.label >> 4).into());
         }
+        if let Some(v) = ls::attr_of(a) {
+            put("linkStateAttrs", crate::wire::ls::attr_json(v));
+        }
         if p.path_id != 0 && p.peer != LOCAL {
             put("addpathRxId", p.path_id.into());
         }
@@ -582,6 +592,10 @@ impl Engine {
             if f == Family::Evpn {
                 m.extend(evpn_fields(&self.store.get(list[0].0.attr).attrs, true));
             }
+            if let (Family::LinkState, KeyRef::Raw(raw)) = (f, k) {
+                m.insert("nlriStr".into(), k.display(f).into());
+                m.extend(crate::wire::ls::Nlri::parse(raw).map(|n| ("nlri".into(), n.json())));
+            }
             if !to.is_empty() {
                 m.insert("advertisedTo".into(), to.into_iter().map(|p| (p.name(), p.hostname().map_or(json!({}), |h| json!({ "hostname": h })))).collect::<Map<_, _>>().into());
             }
@@ -590,7 +604,14 @@ impl Engine {
             m.insert("paths".into(), if f == Family::Evpn { v.into_iter().map(|x| json!([x])).collect::<Vec<_>>().into() } else { v.into() });
             return Some((String::new(), m.into()));
         }
-        let mut o = format!("BGP routing table entry for {}\nPaths: ({known} available, ", k.display(f));
+        let mut o = format!("BGP routing table entry for {}", k.display(f));
+        if let (Family::LinkState, KeyRef::Raw(raw)) = (f, k) {
+            // Length in bits, without the header.
+            let _ = write!(o, "/{}\n{}", raw.len().saturating_sub(4) * 8, crate::wire::ls::Nlri::parse(raw).map_or(String::new(), |n| n.text()));
+        } else {
+            o.push('\n');
+        }
+        let _ = write!(o, "Paths: ({known} available, ");
         let _ = match ranks.iter().position(|r| r.best) {
             Some(b) => write!(o, "best #{}", b + 1),
             None => write!(o, "no best path"),

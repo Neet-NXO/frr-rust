@@ -488,6 +488,7 @@ impl Engine {
                 Ok(re) => table(Style::Short, &|_, _, x| re.is_match(&aspath::to_string(&self.store.get(x.attr).attrs.as_path)), cur),
                 Err(e) => format!("% {e}\n"),
             },
+            ["route", n] | [n] if f == Family::LinkState && n.starts_with('[') => self.ls_route(inst, n, js),
             [p, only @ ..] if evpn && p.contains(['.', '/', '[']) && matches!(only, [] | ["bestpath" | "multipath"]) => {
                 self.show_route(inst, Family::Evpn, p, js, only.first().unwrap_or(&""), None)
             }

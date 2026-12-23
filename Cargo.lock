@@ -321,6 +321,7 @@ dependencies = [
  "rib-api",
  "serde_json",
  "socket2 0.5.10",
+ "ted-api",
  "tokio",
 ]
 
