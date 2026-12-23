@@ -11,6 +11,7 @@ module-api = { path = "../module-api" }
 proto-rt = { path = "../proto-rt" }
 rib-api = { path = "../rib-api" }
 serde_json = "1"
+ted-api = { path = "../ted-api" }
 
 [dev-dependencies]
 testnet = { path = "../testnet" }

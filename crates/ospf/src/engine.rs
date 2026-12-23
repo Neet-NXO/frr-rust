@@ -32,6 +32,8 @@ pub enum Out {
     Labels(Vec<(u32, Option<rib_api::LabelAction>)>),
     /// The RIB may forget what our predecessor had installed.
     Sweep,
+    /// What others may know of an area.
+    Ted(u32, Option<ted_api::Topology>),
     Trap(module_api::snmp::Trap),
 }
 
@@ -66,6 +68,8 @@ pub enum T {
     Sweep,
     /// Do not wait any longer for LDP.
     Ldp(IfId),
+    /// Others need to know what has changed.
+    Ted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -321,6 +325,9 @@ pub struct Engine {
     /// NSSA translation: areas where another router does it.
     pub translating: BTreeSet<u32>,
     pub sr: crate::sr::Sr,
+    pub(crate) ted_wanted: bool,
+    /// Areas about which others are to be told.
+    pub(crate) ted_dirty: BTreeSet<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -407,6 +414,8 @@ impl Engine {
             ids: Ids::default(),
             translating: BTreeSet::new(),
             sr: Default::default(),
+            ted_wanted: false,
+            ted_dirty: BTreeSet::new(),
         }
     }
 
@@ -482,6 +491,7 @@ impl Engine {
             T::GrEnd => self.restart_end("grace period over"),
             T::Aggregate => self.dirty_ext = true,
             T::Purge => self.purge(),
+            T::Ted => self.give_ted(),
             T::Grace(i) => self.grace_timer(i),
             T::GrCheck => self.late_check(),
             T::Ldp(i) => self.ldp_done(i),
@@ -525,6 +535,7 @@ impl Engine {
         self.check_helpers();
         self.sync_ldp();
         self.sr_configure();
+        self.ted_soon(Scope::As);
         self.dirty = true;
         self.dirty_ext = true;
         self.schedule_spf();

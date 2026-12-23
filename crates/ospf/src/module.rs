@@ -8,6 +8,7 @@ use filter::Filters;
 use igp::cfg::{Schema, Tree};
 use igp::inst::{BfdSessions, Inst, Protocol};
 use igp::mib::Mib;
+use igp::ted::Publisher;
 use igp::rt::{self, Handle};
 use igp::sock::OspfSocket;
 use igp::timer::Ms;
@@ -177,6 +178,7 @@ pub struct Proc {
     bfd: BfdSessions,
     /// Links on which LDP is ready.
     synced: BTreeSet<u32>,
+    ted: Publisher,
     buf: Vec<u8>,
     /// Where to note that we may be back soon.
     file: PathBuf,
@@ -222,6 +224,12 @@ fn key(name: &(u16, String)) -> String {
     if name.0 == 0 { name.1.clone() } else { format!("{} {}", name.0, name.1) }
 }
 
+fn origin(m: &Member, area: u32) -> ted_api::Origin {
+    let protocol = if m.e.v3 { ted_api::Protocol::Ospf6 } else { ted_api::Protocol::Ospf };
+    let instance = if m.name.0 == 0 { String::new() } else { m.name.0.to_string() };
+    ted_api::Origin { protocol, instance, vrf: m.e.vrf, area }
+}
+
 fn unix_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
@@ -232,9 +240,14 @@ impl Proc {
         let file = ctx.state_dir().join(format!("{}-restart.json", ctx.module()));
         let rib = ctx.connect_rib(if v3 { Proto::Ospf6 } else { Proto::Ospf }, Box::new(move |ev| h.rib_event(ev))).map_err(io::Error::other)?;
         rib.subscribe(Subscription { interfaces: true, vrfs: true, ..Default::default() }).map_err(io::Error::other)?;
+        let h = handle.clone();
+        let wanted = move |on| {
+            let _ = h.post(move |p: &mut Proc, now| p.ted_wanted(on, now));
+        };
+        let ted = if v3 { Publisher::new::<{ ted_api::OSPF6 }>(ctx.services(), wanted) } else { Publisher::new::<{ ted_api::OSPF }>(ctx.services(), wanted) };
         Ok(Proc {
             v3, rib, handle, wall: 0, links: BTreeMap::new(), vrfs: BTreeMap::new(), confs: vec![], members: vec![],
-            subscribed: BTreeSet::new(), bfd: BfdSessions::default(), synced: BTreeSet::new(), buf: vec![0; 65536],
+            subscribed: BTreeSet::new(), bfd: BfdSessions::default(), synced: BTreeSet::new(), ted, buf: vec![0; 65536],
             before: read_notes(&file), file, noted: BTreeMap::new(), again: ctx.restarted(), started: 0,
         })
     }
@@ -260,6 +273,7 @@ impl Proc {
             m.e.routes.table.keys().for_each(|p| b.withdraw(*p));
             let _ = self.rib.submit(b);
             let _ = self.rib.set_labels(m.e.sr.labels.keys().map(|l| (*l, None)).collect());
+            m.e.areas.keys().for_each(|a| self.ted.publish(origin(&m, *a), None));
             for (a, n) in m.e.sr.blocks.all() {
                 let _ = self.rib.release_labels(*a, *n);
             }
@@ -273,6 +287,7 @@ impl Proc {
                 None => {
                     let mut e = Engine::new(self.v3, vrf.id, now, self.wall, unix_ms() as u64 ^ (c.instance as u64) << 40 ^ (vrf.id.0 as u64) << 20);
                     e.ldp_ready = self.synced.clone();
+                    e.set_ted_wanted(self.ted.is_wanted());
                     e.set_auto_rid(vrf.router_id.map_or(0, u32::from));
                     self.resume(&name, &c, &mut e);
                     self.members.push(Member { name, e, socks: BTreeMap::new(), swept: false });
@@ -293,6 +308,13 @@ impl Proc {
         }
         self.subscribe(fresh);
         self.note();
+    }
+
+    fn ted_wanted(&mut self, on: bool, now: Ms) {
+        for m in &mut self.members {
+            m.e.now = now;
+            m.e.set_ted_wanted(on);
+        }
     }
 
     /// Go on where our predecessor stopped, if its neighbors wait for us.
@@ -401,6 +423,7 @@ impl Proc {
                     let _ = self.rib.set_labels(l);
                 }
                 Out::Sweep => m.swept = true,
+                Out::Ted(a, t) => self.ted.publish(origin(m, a), t),
                 Out::Trap(t) => module_api::snmp::trap(t),
                 Out::Bfd { ifindex, local, peer, conf } => self.session(m.e.vrf, ifindex, local, peer, conf),
             }

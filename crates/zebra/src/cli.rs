@@ -58,6 +58,7 @@ fn code(p: Proto) -> char {
         Proto::Bgp => 'B',
         Proto::Ospf | Proto::Ospf6 => 'O',
         Proto::Isis => 'I',
+        Proto::OpenFabric => 'F',
         Proto::Rip | Proto::Ripng => 'R',
         Proto::Eigrp => 'E',
         Proto::Babel => 'A',
@@ -76,7 +77,7 @@ pub fn write_routes(out: &mut impl Write, mut v: RouteView) -> io::Result<()> {
     if v.rows.is_empty() {
         return Ok(());
     }
-    writeln!(out, "Codes: K kernel, C connected, S static, B BGP, O OSPF, I IS-IS, R RIP, E EIGRP, A Babel, N NHRP, T SR policy")?;
+    writeln!(out, "Codes: K kernel, C connected, S static, B BGP, O OSPF, I IS-IS, F OpenFabric, R RIP, E EIGRP, A Babel, N NHRP, T SR policy")?;
     writeln!(out, "       > selected, * installed, q queued, r refused by the kernel\n")?;
     for r in &v.rows {
         let (proto, text) = &v.paths[&r.path];

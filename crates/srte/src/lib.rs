@@ -10,5 +10,6 @@ pub mod policy;
 pub mod show;
 #[cfg(test)]
 mod sim;
+pub mod ted;
 
 pub const MODULE: proto_rt::ProtoModule<manager::Manager> = proto_rt::ProtoModule::new();
