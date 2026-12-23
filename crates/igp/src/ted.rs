@@ -149,7 +149,7 @@ impl<'a> All<'a> {
     fn vertex(&self, o: &mut String, id: u64, q: &Request) {
         let Some((origin, k, n)) = self.nodes.get(&id) else { return };
         let (name, rid) = self.name(k);
-        let _ = write!(o, "  Vertex ({id}): {name}\tRouter Id: {rid}\tOrigin: {origin}\tStatus: Sync\n");
+        let _ = writeln!(o, "  Vertex ({id}): {name}\tRouter Id: {rid}\tOrigin: {origin}\tStatus: Sync");
         let subnets: Vec<_> = self.subnets.iter().filter(|s| number(&s.1 .1.node) == id).map(|s| s.0).collect();
         if !q.detail {
             let _ = writeln!(o, "\t{} Outgoing Edges, {} Incoming Edges, {} Subnets\n", self.out(id).count(), self.into(id).count(), subnets.len());
