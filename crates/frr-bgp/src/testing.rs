@@ -1,6 +1,7 @@
 //! Text notation for routes, shared by the unit tests and `bgp-diff`.
 
 use crate::blob::Blob;
+use crate::engine::evpn;
 use crate::wire::{
     aspath,
     attr::{self, Attrs},
@@ -88,8 +89,44 @@ fn path(s: &str) -> Blob {
     Blob::new(&p)
 }
 
+fn evpn(s: &str) -> Option<evpn::Nlri> {
+    use crate::config::parse_octets;
+    use evpn::Kind::*;
+    let f: Vec<&str> = s.split(',').collect();
+    let at = |i: usize| f.get(i).copied().filter(|x| *x != "-");
+    let num = |i: usize| at(i).map_or(Some(0), |x| x.parse().ok());
+    let esi = |i: usize| at(i).map_or(Some([0; 10]), parse_octets);
+    let (esi, tag, kind) = match f[0] {
+        "mac" => (esi(6)?, 0, Host { mac: parse_octets(at(2)?)?, ip: at(3).map(|a| a.parse()).transpose().ok()?, vni: num(4)?, l3: num(5)? }),
+        "flood" => ([0; 10], 0, Flood { ip: at(2)?.parse().ok()? }),
+        "ead" => (esi(2)?, num(3)?, Ead { label: num(4)? }),
+        "es" => (esi(2)?, 0, Es { ip: at(3)?.parse().ok()? }),
+        "prefix" => (esi(5)?, 0, Prefix { prefix: at(2)?.parse().ok()?, gateway: at(3).map(|a| a.parse()).transpose().ok()?, vni: num(4)? }),
+        _ => return None,
+    };
+    Some(evpn::Nlri { rd: at(1)?.parse().ok()?, esi, tag, kind })
+}
+
+/// What is not part of the name of an EVPN route.
+pub fn evpn_text(raw: &[u8]) -> String {
+    let Some(n) = evpn::Nlri::parse(raw) else { return String::new() };
+    let mut o = match n.kind {
+        evpn::Kind::Ead { label } => format!(" vni={label}"),
+        evpn::Kind::Host { vni, l3, .. } => format!(" vni={vni},{l3}"),
+        evpn::Kind::Prefix { gateway, vni, .. } => format!(" vni={vni}{}", gateway.map_or(String::new(), |g| format!(" gateway={g}"))),
+        _ => String::new(),
+    };
+    if n.esi != [0; 10] {
+        o += &format!(" esi={}", crate::wire::nlri::octets(&n.esi));
+    }
+    o
+}
+
 /// A route: `[family|]prefix[#path id]`. Families: `v4m`, `lab4` (`prefix,label`),
 /// `vpn4` (`rd,prefix,label`), and `evpn` or `flow4` with the NLRI in hex.
+/// EVPN routes can also be `mac,RD,MAC,IP,VNI,VNI of the VRF,ESI`,
+/// `flood,RD,IP`, `ead,RD,ESI,TAG,LABEL`, `es,RD,ESI,IP`, and
+/// `prefix,RD,PREFIX,GATEWAY,VNI,ESI`, with `-` for what is not there.
 pub fn item(s: &str) -> Option<(Family, Nlri)> {
     let (s, id) = s.split_once('#').unwrap_or((s, "0"));
     let path_id = id.parse().ok()?;
@@ -109,6 +146,7 @@ pub fn item(s: &str) -> Option<(Family, Nlri)> {
             let v: Vec<&str> = x.split(',').collect();
             mk(Family::V4Vpn, vpn_key(v.first()?.parse().ok()?, &plain(v.get(1)?)?), v.get(2)?.parse().ok()?)
         }
+        Some(("evpn", h)) if h.contains(',') => mk(Family::Evpn, Key::Raw(evpn(h)?.encode().into()), 0),
         Some((f @ ("evpn" | "flow4"), h)) => {
             let raw: Option<Vec<u8>> = (0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()).collect();
             mk(if f == "evpn" { Family::Evpn } else { Family::V4Flowspec }, Key::Raw(raw?.into()), 0)
