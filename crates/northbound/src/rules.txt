@@ -38,7 +38,7 @@ route-map {n} {a:permit|deny} {s} => /frr-route-map:lib/route-map[name={n}]/entr
 key chain {n} => /key-chains/key-chain[name={n}]
  key {i} => key[key-id={i}]
   key-string {s...} => key-string/keystring={s}
-  cryptographic-algorithm {a:md5=ietf-key-chain:md5|hmac-sha-1=ietf-key-chain:hmac-sha-1|hmac-sha-256=ietf-key-chain:hmac-sha-256|hmac-sha-384=ietf-key-chain:hmac-sha-384|hmac-sha-512=ietf-key-chain:hmac-sha-512} => crypto-algorithm={a}
+  cryptographic-algorithm {a:cleartext=ietf-key-chain:cleartext|md5=ietf-key-chain:md5|hmac-sha-1=ietf-key-chain:hmac-sha-1|hmac-sha-256=ietf-key-chain:hmac-sha-256|hmac-sha-384=ietf-key-chain:hmac-sha-384|hmac-sha-512=ietf-key-chain:hmac-sha-512} => crypto-algorithm={a}
   @for WHAT = accept | send
    $WHAT-lifetime {a:time} infinite => lifetime/$WHAT-lifetime/start-date-time={a} ; lifetime/$WHAT-lifetime/no-end-time=true
    $WHAT-lifetime {a:time} duration {d} => lifetime/$WHAT-lifetime/start-date-time={a} ; lifetime/$WHAT-lifetime/duration={d}

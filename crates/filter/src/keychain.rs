@@ -8,6 +8,8 @@ use std::fmt::Write;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Algo {
     Null,
+    /// The key itself is sent, as a password.
+    Clear,
     /// Keyed MD5 or HMAC-MD5, as the protocol defines it.
     Md5,
     HmacSha1,
@@ -17,8 +19,8 @@ pub enum Algo {
 }
 
 impl Algo {
-    const ALL: [(&'static str, Algo); 6] = [
-        ("null", Algo::Null), ("md5", Algo::Md5), ("hmac-sha-1", Algo::HmacSha1), ("hmac-sha-256", Algo::HmacSha256),
+    const ALL: [(&'static str, Algo); 7] = [
+        ("null", Algo::Null), ("cleartext", Algo::Clear), ("md5", Algo::Md5), ("hmac-sha-1", Algo::HmacSha1), ("hmac-sha-256", Algo::HmacSha256),
         ("hmac-sha-384", Algo::HmacSha384), ("hmac-sha-512", Algo::HmacSha512),
     ];
     pub fn parse(s: &str) -> Option<Algo> {
