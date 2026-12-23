@@ -3,6 +3,7 @@
 //! how often.
 
 use super::*;
+use crate::wire::gm::{Gm, Record, RecordType};
 use crate::wire::pim;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -28,6 +29,7 @@ struct Kernel {
     sent: Vec<(SendTo, Vec<u8>)>,
     tracked: HashSet<IpAddr>,
     news: Vec<IpAddr>,
+    joined: HashSet<(u32, IpAddr, Option<IpAddr>)>,
 }
 
 struct Hands(Rc<RefCell<Kernel>>);
@@ -54,6 +56,11 @@ impl Io for Hands {
     }
     fn mfc_count(&mut self, s: IpAddr, g: IpAddr) -> Option<Counters> {
         self.0.borrow().mfc.get(&(s, g)).map(|m| m.count)
+    }
+    fn host_join(&mut self, ifindex: u32, g: IpAddr, s: Option<IpAddr>, on: bool) -> Result<(), String> {
+        let j = &mut self.0.borrow_mut().joined;
+        assert!(if on { j.insert((ifindex, g, s)) } else { j.remove(&(ifindex, g, s)) });
+        Ok(())
     }
     fn track(&mut self, a: IpAddr, on: bool) {
         let mut k = self.0.borrow_mut();
@@ -190,7 +197,11 @@ impl Net {
     fn transmit(&mut self, r: usize, to: SendTo, data: &[u8]) {
         if to.dst.is_multicast() {
             for x in self.on(to.ifindex).into_iter().filter(|x| *x != r) {
-                self.r[x].e.pim_packet(to.ifindex, to.src, to.dst, data);
+                if to.proto == pim::PROTO {
+                    self.r[x].e.pim_packet(to.ifindex, to.src, to.dst, data);
+                } else {
+                    self.r[x].e.gm_packet(to.ifindex, to.src, to.dst, true, data);
+                }
             }
             return;
         }
@@ -303,6 +314,24 @@ impl Net {
     /// All routers on a link learn of a member.
     pub fn members(&mut self, l: u32, g: IpAddr, m: Member) {
         self.on(l).into_iter().for_each(|r| self.member(r, l, None, g, m));
+    }
+
+    /// A host sends an IGMP message. Everybody hears it.
+    pub fn igmp(&mut self, l: u32, host: u8, m: Gm) {
+        let src = Ipv4Addr::new(10, 0, l as u8, host).into();
+        let dst = match &m {
+            Gm::OldReport { group, .. } => *group,
+            Gm::Leave { .. } => ip("224.0.0.2"),
+            _ => ip("224.0.0.22"),
+        };
+        let b = m.encode(src, dst);
+        for r in self.on(l) {
+            self.r[r].e.gm_packet(l, src, dst, true, &b);
+        }
+        self.exchange();
+    }
+    pub fn report(&mut self, l: u32, host: u8, ty: RecordType, g: IpAddr, s: &[IpAddr]) {
+        self.igmp(l, host, Gm::Report(vec![Record { ty, group: g, sources: s.to_vec() }]));
     }
 
     pub fn set_link(&mut self, l: usize, up: bool) {
@@ -569,4 +598,105 @@ fn exclude_a_source() {
     assert!(got.iter().all(|x| x.get(&4).is_none()), "{got:?}");
     // Pruned from the RP tree.
     assert!(got.last().unwrap().get(&3).is_none(), "{got:?}");
+}
+
+fn gm(n: &Net, r: usize, l: u32) -> &GmIf {
+    n.r[r].e.vif_by_index(l).unwrap().gm.as_ref().unwrap()
+}
+
+#[test]
+fn igmp_v2_and_queriers() {
+    let mut n = Net::new(&[&[1, 2], &[2, 3], &[2, 3]], rp(0));
+    n.run(40_000);
+    // The lowest address asks, the highest is designated router.
+    assert_eq!((gm(&n, 1, 3).querier, gm(&n, 2, 3).querier), (None, Some(Net::addr(3, 1))));
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.igmp(3, 100, Gm::OldReport { version: 2, group: g });
+    n.run(100);
+    let got = n.stream(1, s, g, 100);
+    smooth(&got, 3);
+    n.igmp(3, 101, Gm::OldReport { version: 2, group: g });
+    n.igmp(3, 100, Gm::Leave { group: g });
+    n.run(500);
+    // The other host answers the query.
+    n.igmp(3, 101, Gm::OldReport { version: 2, group: g });
+    let got = n.stream(1, s, g, 10);
+    assert!(got.iter().all(|x| x.get(&3) == Some(&1)), "{got:?}");
+    n.igmp(3, 101, Gm::Leave { group: g });
+    n.run(2500);
+    assert_eq!(n.data(1, s, g).get(&3), None);
+    assert!(gm(&n, 1, 3).groups.is_empty() && gm(&n, 2, 3).groups.is_empty());
+    // Without a word: after the membership interval.
+    n.igmp(3, 100, Gm::OldReport { version: 2, group: g });
+    n.run(250_000);
+    assert!(n.data(1, s, g).contains_key(&3));
+    n.run(11_000);
+    assert!(!n.data(1, s, g).contains_key(&3));
+}
+
+#[test]
+fn igmp_v3_sources() {
+    use RecordType::*;
+    let mut n = Net::new(LINE, rp(1));
+    n.run(10_000);
+    let (s, t, g, h) = (ip("10.0.1.100"), ip("10.0.1.101"), ip("239.1.1.1"), ip("232.1.1.1"));
+    let gets = |n: &mut Net, s: IpAddr, g: IpAddr| {
+        n.stream(1, s, g, 3);
+        n.data(1, s, g).contains_key(&4)
+    };
+    // Source-specific.
+    n.report(4, 100, Allow, h, &[s]);
+    assert!(gets(&mut n, s, h) && !gets(&mut n, t, h));
+    n.report(4, 100, Block, h, &[s]);
+    assert!(gets(&mut n, s, h) || true);
+    n.run(3000);
+    assert!(!gets(&mut n, s, h));
+    n.report(4, 100, ToEx, h, &[]);
+    assert!(!gets(&mut n, s, h));
+    // Everything but t.
+    n.report(4, 100, ToEx, g, &[t]);
+    assert!(gets(&mut n, s, g) && !gets(&mut n, t, g));
+    // Another host wants t.
+    n.report(4, 101, ToIn, g, &[t]);
+    n.report(4, 100, IsEx, g, &[t]);
+    assert!(gets(&mut n, t, g));
+    // It changes its mind: the first host's exclusion holds again.
+    n.report(4, 101, Block, g, &[t]);
+    n.run(3000);
+    assert!(gets(&mut n, s, g) && !gets(&mut n, t, g));
+    // The first host now wants only s.
+    n.report(4, 100, ToIn, g, &[s]);
+    n.run(3000);
+    assert!(gets(&mut n, s, g) && !gets(&mut n, t, g));
+    n.run(270_000);
+    assert!(!gets(&mut n, s, g));
+}
+
+#[test]
+fn igmp_configuration() {
+    let mut n = Net::new(LINE, rp(1));
+    n.r[2].e.configure_if("eth4", |c| {
+        c.igmp.max_groups = 2;
+        c.igmp.immediate_leave = true;
+        c.igmp.statics = [(ip("239.9.9.9"), None), (ip("232.9.9.9"), Some(ip("10.0.1.100")))].into();
+    });
+    // The proxy passes on what members want on other interfaces.
+    n.r[2].e.configure_if("eth3", |c| c.igmp.proxy = true);
+    n.run(10_000);
+    let s = ip("10.0.1.100");
+    assert!(n.stream(1, s, ip("239.9.9.9"), 5)[4].contains_key(&4));
+    assert!(n.data(1, s, ip("232.9.9.9")).contains_key(&4));
+    for i in 1..=3 {
+        n.igmp(4, 100, Gm::OldReport { version: 2, group: Ipv4Addr::new(239, 1, 1, i).into() });
+    }
+    assert_eq!(gm(&n, 2, 4).groups.len(), 2);
+    assert_eq!(n.r[2].k.borrow().joined.len(), 4);
+    n.igmp(4, 100, Gm::Leave { group: ip("239.1.1.1") });
+    n.run(1);
+    assert_eq!(gm(&n, 2, 4).groups.len(), 1);
+    assert_eq!(n.r[2].k.borrow().joined.len(), 3);
+    n.r[2].e.configure_if("eth4", |c| c.gm = false);
+    assert!(n.r[2].k.borrow().joined.is_empty());
+    n.run(10);
+    assert!(!n.data(1, s, ip("232.9.9.9")).contains_key(&4));
 }

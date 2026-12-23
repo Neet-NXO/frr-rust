@@ -40,6 +40,8 @@ pub struct Config {
     pub v6_secondary: bool,
     pub dm_list: Option<String>,
     pub rps: BTreeSet<(IpAddr, RpRange)>,
+    /// Warn at this number of groups on an interface.
+    pub watermark: Option<u16>,
 }
 
 impl Default for Config {
@@ -60,6 +62,7 @@ impl Default for Config {
             v6_secondary: true,
             dm_list: None,
             rps: BTreeSet::new(),
+            watermark: None,
         }
     }
 }
@@ -85,6 +88,53 @@ pub struct BfdConfig {
     pub profile: Option<String>,
     /// Multiplier, receive and transmit interval in milliseconds.
     pub timers: Option<(u8, u32, u32)>,
+}
+
+/// IGMP or MLD on an interface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GmConfig {
+    pub version: Option<u8>,
+    /// Seconds.
+    pub query_interval: u16,
+    /// Tenths of a second.
+    pub max_response: u16,
+    pub last_member_interval: u16,
+    pub last_member_count: Option<u8>,
+    pub robustness: u8,
+    pub max_groups: u32,
+    pub max_sources: u32,
+    pub immediate_leave: bool,
+    pub require_router_alert: bool,
+    pub access_list: Option<String>,
+    pub route_map: Option<String>,
+    pub proxy: bool,
+    pub proxy_route_map: Option<String>,
+    /// Groups this host joins, and such that are forwarded without members.
+    pub joins: BTreeSet<(IpAddr, Option<IpAddr>)>,
+    pub statics: BTreeSet<(IpAddr, Option<IpAddr>)>,
+}
+
+impl Default for GmConfig {
+    fn default() -> GmConfig {
+        GmConfig {
+            version: None,
+            query_interval: 125,
+            max_response: 100,
+            last_member_interval: 10,
+            last_member_count: None,
+            robustness: 2,
+            max_groups: u32::MAX,
+            max_sources: u32::MAX,
+            immediate_leave: false,
+            require_router_alert: false,
+            access_list: None,
+            route_map: None,
+            proxy: false,
+            proxy_route_map: None,
+            joins: BTreeSet::new(),
+            statics: BTreeSet::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +164,7 @@ pub struct IfConfig {
     pub boundary_oil: Option<String>,
     pub boundary: Option<String>,
     pub active_active: bool,
+    pub igmp: GmConfig,
 }
 
 impl IfConfig {
@@ -140,6 +191,7 @@ impl IfConfig {
             boundary_oil: None,
             boundary: None,
             active_active: false,
+            igmp: GmConfig::default(),
         }
     }
     pub fn holdtime(&self) -> u16 {

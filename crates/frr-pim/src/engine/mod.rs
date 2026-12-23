@@ -11,6 +11,7 @@
 //! updates that could drift.
 
 pub mod config;
+mod gm;
 mod hello;
 mod jp;
 mod register;
@@ -22,6 +23,7 @@ mod assert;
 mod sim;
 
 pub use config::*;
+pub use gm::*;
 pub use hello::Neighbor;
 pub use rp::{RpEntry, RpSource};
 pub use rpf::{NextHop, Rpf, Route};
@@ -29,7 +31,7 @@ pub use tib::*;
 
 use crate::wire::{self, pim};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Milliseconds since some moment before the engine was made. 0 means "not running"
@@ -87,6 +89,8 @@ pub trait Io {
     fn mfc_count(&mut self, source: IpAddr, group: IpAddr) -> Option<Counters>;
     /// Follow the unicast route to an address; answered with [`Engine::route`].
     fn track(&mut self, addr: IpAddr, on: bool);
+    /// Join a group as a host does, or leave it.
+    fn host_join(&mut self, ifindex: u32, group: IpAddr, source: Option<IpAddr>, on: bool) -> Result<(), String>;
     /// Follow a neighbor with BFD, or stop; [`Engine::bfd_down`] tells of a failure.
     fn bfd(&mut self, _ifindex: u32, _local: IpAddr, _peer: IpAddr, _on: Option<&BfdConfig>) {}
 }
@@ -170,6 +174,8 @@ pub struct Vif {
     pub since: Ms,
     hello_at: Ms,
     pub stats: IfStats,
+    pub gm: Option<Box<GmIf>>,
+    statics: BTreeSet<(IpAddr, Option<IpAddr>)>,
 }
 
 impl Vif {
@@ -195,6 +201,8 @@ enum Key {
     Neighbors(u8),
     Star(IpAddr),
     Sg(IpAddr, IpAddr),
+    GmIf(u8),
+    Gm(u8, IpAddr),
 }
 
 pub struct Engine {
@@ -225,6 +233,7 @@ pub struct Engine {
     rps_changed: bool,
     pub rps: rp::RpSet,
     out: jp::Queue,
+    proxy_dirty: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,6 +268,7 @@ impl Engine {
             rps_changed: false,
             rps: Default::default(),
             out: Default::default(),
+            proxy_dirty: false,
         }
     }
 
@@ -338,6 +348,8 @@ impl Engine {
                 Key::Neighbors(v) => self.neighbor_timer(v),
                 Key::Star(g) => self.star_timer(g),
                 Key::Sg(s, g) => self.sg_timer(s, g),
+                Key::GmIf(v) => self.gm_if_timer(v),
+                Key::Gm(v, g) => self.gm_timer(v, g),
             }
         }
         self.settle();
@@ -403,6 +415,7 @@ impl Engine {
                     if bfd {
                         self.bfd_all(v);
                     }
+                    self.gm_configured(v);
                     self.all_changed = true;
                     self.rps_changed = true;
                     self.settle();
@@ -432,6 +445,8 @@ impl Engine {
             since: self.now,
             hello_at: 0,
             stats: IfStats::default(),
+            gm: None,
+            statics: BTreeSet::new(),
         }));
         if pim {
             self.pim_set |= bit(vif);
@@ -441,6 +456,7 @@ impl Engine {
             self.at(self.now + wait, Key::Hello(vif));
         }
         self.dr_set |= bit(vif);
+        self.gm_start(vif);
         self.all_changed = true;
         self.rps_changed = true;
         self.settle();
@@ -449,6 +465,7 @@ impl Engine {
     fn vif_down(&mut self, v: u8) {
         self.send_hello(v, Some(0));
         self.bfd_off(v);
+        self.gm_stop(v);
         let x = self.vifs[v as usize].take().expect("exists");
         self.io.vif_del(v, x.link.ifindex);
         self.dr_set &= !bit(v);

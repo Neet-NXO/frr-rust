@@ -333,6 +333,7 @@ impl Engine {
             }
         }
         self.flush_jp();
+        self.proxy_sync();
     }
 
     pub(super) fn join_period(&self, v: u8) -> Ms {
