@@ -1,0 +1,461 @@
+//! IS-IS and OpenFabric as modules: configuration, sockets and services.
+
+use crate::conf::{compile, Conf, SCHEMA};
+use crate::engine::{Engine, Kind, Out, ALL_IS, ALL_L1, ALL_L2};
+use crate::tlv::SysId;
+use bfd_api::{Bfd, SessionKey, SessionParams};
+use filter::Filters;
+use igp::cfg::{Schema, Tree};
+use igp::inst::{BfdSessions, Inst, Protocol};
+use igp::rt::{self, Handle};
+use igp::sock::IsisSocket;
+use igp::timer::Ms;
+use ldp_api::LdpSync;
+use module_api::{Command, ConfigLine, Context, Instance, Module, Section};
+use rib_api::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::os::fd::RawFd;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// `router isis`.
+pub struct Isis;
+/// `router openfabric`.
+pub struct OpenFabric;
+
+impl Module for Isis {
+    fn name(&self) -> &'static str {
+        "isis"
+    }
+    fn commands(&self) -> &'static [Command] {
+        crate::syntax::ISIS
+    }
+    fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
+        Ok(Arc::new(Inst::new(Variant { fabric: false }, ctx)))
+    }
+}
+
+impl Module for OpenFabric {
+    fn name(&self) -> &'static str {
+        "openfabric"
+    }
+    fn commands(&self) -> &'static [Command] {
+        crate::syntax::FABRIC
+    }
+    fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
+        Ok(Arc::new(Inst::new(Variant { fabric: true }, ctx)))
+    }
+}
+
+#[derive(Clone)]
+struct Variant {
+    fabric: bool,
+}
+
+impl Variant {
+    fn name(&self) -> &'static str {
+        if self.fabric { "openfabric" } else { "isis" }
+    }
+}
+
+impl Protocol for Variant {
+    type Conf = Conf;
+    type Proc = Proc;
+
+    fn schema(&self) -> &'static Schema {
+        &SCHEMA
+    }
+
+    fn ours(&self, l: &ConfigLine) -> bool {
+        let (_, w) = l.words();
+        let me = self.name();
+        match l.section() {
+            Section::Top => match w[..] {
+                ["router", x, ..] => x == me,
+                ["interface", ..] => true,
+                _ => false,
+            },
+            Section::Isis | Section::IsisFlexAlgo | Section::IsisSrv6 | Section::IsisSrv6Msd => !self.fabric,
+            Section::OpenFabric => self.fabric,
+            Section::Interface => match w[..] {
+                ["ip" | "ipv6", "router", x, ..] | [x, ..] => x == me,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn compile(&self, t: &Tree, filters: &Arc<Filters>, bad: &mut Vec<String>) -> Vec<Conf> {
+        compile(self.fabric, t, filters, bad)
+    }
+
+    fn make(&self, ctx: &Context, h: Handle<Proc>) -> io::Result<Proc> {
+        Proc::new(self.fabric, ctx, h)
+    }
+
+    fn watch(&self, ctx: &Context, h: &Handle<Proc>) -> Vec<module_api::Subscription> {
+        let (b, l) = (h.clone(), h.clone());
+        // Ends with the next service, or with the module.
+        let watching: Mutex<Option<Box<dyn Send + Sync>>> = Mutex::new(None);
+        vec![
+            ctx.services().watch::<dyn Bfd>(move |s| {
+                let _ = b.post(move |p: &mut Proc, _| p.set_bfd(s));
+            }),
+            ctx.services().watch::<dyn LdpSync>(move |s| {
+                let _ = l.post(|p: &mut Proc, now| p.ldp_gone(now));
+                let sink = l.clone();
+                let w = s.map(|s| {
+                    s.watch(Box::new(move |i, up| {
+                        let _ = sink.post(move |p: &mut Proc, now| p.ldp_sync(i, up, now));
+                    }))
+                });
+                *watching.lock().unwrap_or_else(PoisonError::into_inner) = w;
+            }),
+        ]
+    }
+
+    fn apply(p: &mut Proc, confs: Vec<Conf>, now: Ms) {
+        p.confs = confs;
+        p.sync(now);
+    }
+
+    fn command(&self, w: &[&str]) -> Option<Vec<String>> {
+        let me = self.name();
+        let r = match w {
+            [v @ ("show" | "clear"), x, r @ ..] if *x == me => [&[*v], r].concat(),
+            ["show", "ip" | "ipv6", x, r @ ..] if *x == me => [&["show"], r].concat(),
+            ["debug", x, ..] | ["no", "debug", x, ..] if *x == me => vec![],
+            _ => return None,
+        };
+        Some(r.into_iter().map(str::to_string).collect())
+    }
+
+    fn run(p: &mut Proc, w: &[&str], now: Ms) -> Option<String> {
+        for m in &mut p.members {
+            m.e.now = now;
+        }
+        // `vrf` can be in front of every command.
+        let (vrf, w) = match w {
+            [v, "vrf", n, r @ ..] => (*n, [&[*v], r].concat()),
+            w => ("default", w.to_vec()),
+        };
+        let mut chosen: Vec<&mut Member> = p.members.iter_mut().filter(|m| vrf == "all" || m.name.1 == vrf).collect();
+        if w[0] == "show" {
+            let engines: Vec<&Engine> = chosen.iter().map(|m| &m.e).collect();
+            return crate::show::show(&engines, &w[1..]);
+        }
+        let who: Option<&str> = match w[1..] {
+            ["neighbor"] => None,
+            ["neighbor", n] => Some(n),
+            [] => {
+                chosen.iter_mut().for_each(|m| m.e.restart());
+                return Some(String::new());
+            }
+            _ => return None,
+        };
+        for m in &mut chosen {
+            match who {
+                None => m.e.clear_neighbors(None),
+                Some(n) => match m.e.find_system(n) {
+                    Some(s) => m.e.clear_neighbors(Some(s)),
+                    None => return Some(format!("Invalid system id {n}\n")),
+                },
+            }
+        }
+        Some(String::new())
+    }
+
+    fn hostname(p: &mut Proc, name: Option<String>, now: Ms) {
+        p.hostname = name.unwrap_or_else(system_name);
+        for m in &mut p.members {
+            m.e.now = now;
+            m.e.set_hostname(&p.hostname);
+        }
+    }
+}
+
+fn system_name() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+/// One area and its sockets.
+pub struct Member {
+    /// Tag and VRF.
+    pub name: (String, String),
+    pub e: Engine,
+    socks: BTreeMap<u32, IsisSocket>,
+}
+
+/// Everything on the protocol's thread.
+pub struct Proc {
+    fabric: bool,
+    hostname: String,
+    rib: Arc<dyn RibClient>,
+    handle: Handle<Proc>,
+    wall: i64,
+    links: BTreeMap<u32, InterfaceInfo>,
+    vrfs: BTreeMap<String, VrfInfo>,
+    confs: Vec<Conf>,
+    pub members: Vec<Member>,
+    subscribed: BTreeSet<Proto>,
+    bfd: BfdSessions,
+    /// Interfaces on which LDP is ready.
+    synced: BTreeSet<u32>,
+    buf: Vec<u8>,
+}
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+impl Proc {
+    fn new(fabric: bool, ctx: &Context, handle: Handle<Proc>) -> io::Result<Proc> {
+        let h = handle.clone();
+        let rib = ctx.connect_rib(Proto::Isis, Box::new(move |ev| h.rib_event(ev))).map_err(io::Error::other)?;
+        rib.subscribe(Subscription { interfaces: true, vrfs: true, ..Default::default() }).map_err(io::Error::other)?;
+        Ok(Proc {
+            fabric, hostname: system_name(), rib, handle, wall: 0, links: BTreeMap::new(), vrfs: BTreeMap::new(), confs: vec![], members: vec![],
+            subscribed: BTreeSet::new(), bfd: BfdSessions::default(), synced: BTreeSet::new(), buf: vec![0; 65536],
+        })
+    }
+
+    /// Start, configure and stop engines.
+    fn sync(&mut self, now: Ms) {
+        if self.wall == 0 {
+            self.wall = unix_ms() - now as i64;
+        }
+        let (vrfs, confs) = (&self.vrfs, &self.confs);
+        let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.members)
+            .into_iter()
+            .partition(|m| confs.iter().any(|c| (&c.tag, &c.vrf) == (&m.name.0, &m.name.1)) && vrfs.get(&m.name.1).is_some_and(|v| v.id == m.e.vrf));
+        self.members = keep;
+        for mut m in gone {
+            m.e.now = now;
+            m.e.stop();
+            self.act(&mut m);
+            let mut b = RouteBatch::new(m.e.vrf);
+            m.e.installed.keys().for_each(|p| b.withdraw(*p));
+            let _ = self.rib.submit(b);
+        }
+        let mut fresh = false;
+        for c in self.confs.clone() {
+            let Some(vrf) = self.vrfs.get(&c.vrf) else { continue };
+            let name = (c.tag.clone(), c.vrf.clone());
+            let at = match self.members.iter().position(|m| m.name == name) {
+                Some(i) => i,
+                None => {
+                    let seed = unix_ms() as u64 ^ (self.members.len() as u64) << 40 ^ (vrf.id.0 as u64) << 20;
+                    let mut e = Engine::new(vrf.id, now, self.wall, seed);
+                    e.set_hostname(&self.hostname);
+                    e.set_router_id(vrf.router_id);
+                    self.members.push(Member { name, e, socks: BTreeMap::new() });
+                    fresh = true;
+                    self.members.len() - 1
+                }
+            };
+            let m = &mut self.members[at];
+            m.e.now = now;
+            let before = m.e.redist_protos();
+            for l in self.links.values() {
+                if l.vrf == m.e.vrf && !m.e.links.contains_key(&l.ifindex) {
+                    m.e.set_link(l.clone());
+                }
+            }
+            m.e.configure(c);
+            self.synced.iter().for_each(|i| m.e.ldp_synced(*i, true));
+            fresh |= !m.e.redist_protos().is_subset(&before);
+        }
+        self.trim();
+        self.subscribe(fresh);
+    }
+
+    fn subscribe(&mut self, again: bool) {
+        let want: BTreeSet<Proto> = self.members.iter().flat_map(|m| m.e.redist_protos()).collect();
+        if want != self.subscribed || again && !want.is_empty() {
+            self.subscribed = want.clone();
+            let s = Subscription { interfaces: true, vrfs: true, redistribute: want.into_iter().collect(), ..Default::default() };
+            let _ = self.rib.subscribe(s);
+        }
+    }
+
+    /// Carry out what an engine wants.
+    fn act(&mut self, m: &mut Member) {
+        for o in std::mem::take(&mut m.e.out) {
+            match o {
+                Out::Send { ifindex, dst, pdu } => {
+                    let Some(s) = m.socks.get(&ifindex) else { continue };
+                    if let Err(e) = s.send(dst, &pdu) {
+                        module_api::debug!("sending on interface {ifindex}: {e}");
+                    }
+                }
+                Out::Routes(b) => {
+                    let _ = self.rib.submit(b);
+                }
+                Out::Labels(l) => {
+                    let _ = self.rib.set_labels(l);
+                }
+                Out::Bfd { ifindex, local, peer, conf } => {
+                    let params = conf.map(|profile| match profile {
+                        Some(n) => SessionParams::default().profile(&n),
+                        None => SessionParams::default(),
+                    });
+                    self.bfd.set(SessionKey::single_hop(peer, ifindex, m.e.vrf).local(local), params);
+                }
+            }
+        }
+    }
+
+    /// Sockets for the circuits in use, and no others.
+    fn trim(&mut self) {
+        for m in &mut self.members {
+            let e = &m.e;
+            let used = |i: &u32| e.circuits.get(i).is_some_and(|c| c.active());
+            m.socks.retain(|i, _| used(i));
+            for c in e.circuits.values().filter(|c| c.active()) {
+                if m.socks.contains_key(&c.ifindex) {
+                    continue;
+                }
+                let groups: &[[u8; 6]] = if c.kind == Kind::P2p { &[ALL_IS, ALL_L1, ALL_L2] } else { &[ALL_L1, ALL_L2] };
+                match IsisSocket::open(c.ifindex, groups) {
+                    Ok(s) => drop(m.socks.insert(c.ifindex, s)),
+                    Err(x) => module_api::error!("cannot open a socket on {}: {x}", c.name),
+                }
+            }
+        }
+    }
+
+    fn set_bfd(&mut self, b: Option<Arc<dyn Bfd>>) {
+        let h = self.handle.clone();
+        self.bfd.service(if self.fabric { "openfabric" } else { "isis" }, b, move |k| {
+            let _ = h.post(move |p: &mut Proc, now| p.bfd_down(k, now));
+        });
+    }
+
+    fn bfd_down(&mut self, k: SessionKey, now: Ms) {
+        for m in self.members.iter_mut().filter(|m| m.e.vrf == k.vrf) {
+            m.e.now = now;
+            m.e.bfd_down(k.ifindex, k.peer);
+        }
+    }
+
+    fn ldp_sync(&mut self, ifindex: u32, up: bool, now: Ms) {
+        if up { self.synced.insert(ifindex) } else { self.synced.remove(&ifindex) };
+        for m in &mut self.members {
+            m.e.now = now;
+            m.e.ldp_synced(ifindex, up);
+        }
+    }
+
+    fn ldp_gone(&mut self, now: Ms) {
+        for i in std::mem::take(&mut self.synced) {
+            self.ldp_sync(i, false, now);
+        }
+    }
+}
+
+impl rt::Engine for Proc {
+    fn tick(&mut self, now: Ms) {
+        for mut m in std::mem::take(&mut self.members) {
+            if m.e.deadline().is_some_and(|d| d <= now) || !m.e.out.is_empty() {
+                m.e.tick(now);
+                self.act(&mut m);
+            }
+            self.members.push(m);
+        }
+    }
+
+    fn deadline(&self) -> Option<Ms> {
+        self.members.iter().filter_map(|m| m.e.deadline()).min()
+    }
+
+    fn rib_event(&mut self, ev: RibEvent, now: Ms) {
+        for m in &mut self.members {
+            m.e.now = now;
+        }
+        match ev {
+            RibEvent::Interface(i) => {
+                for m in &mut self.members {
+                    m.e.set_link(i.clone());
+                }
+                self.links.insert(i.ifindex, i);
+                self.trim();
+            }
+            RibEvent::InterfaceGone { ifindex, .. } => {
+                self.links.remove(&ifindex);
+                for m in &mut self.members {
+                    m.e.del_link(ifindex);
+                }
+                self.trim();
+            }
+            RibEvent::Vrf(v) => {
+                for m in self.members.iter_mut().filter(|m| m.e.vrf == v.id) {
+                    m.e.set_router_id(v.router_id);
+                }
+                let new = self.vrfs.get(&v.name).is_none_or(|o| o.id != v.id);
+                self.vrfs.insert(v.name.clone(), v);
+                if new {
+                    self.sync(now);
+                }
+            }
+            RibEvent::VrfGone { name, .. } => {
+                self.vrfs.remove(&name);
+                self.sync(now);
+            }
+            RibEvent::Redistribute { vrf, routes } => {
+                for m in self.members.iter_mut().filter(|m| m.e.vrf == vrf) {
+                    m.e.redistributed(routes.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn fds(&self, out: &mut Vec<RawFd>) {
+        out.extend(self.members.iter().flat_map(|m| m.socks.values().map(|s| s.fd())));
+    }
+
+    fn readable(&mut self, fd: RawFd, now: Ms) {
+        for m in &mut self.members {
+            let Some((ifindex, s)) = m.socks.iter().find(|(_, s)| s.fd() == fd) else { continue };
+            m.e.now = now;
+            // Bounded, for the sake of the other sockets and timers.
+            for _ in 0..256 {
+                match s.recv(&mut self.buf) {
+                    Ok((src, pdu)) => m.e.rx(*ifindex, src, pdu),
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {}
+                    Err(_) => break,
+                }
+            }
+            return;
+        }
+    }
+
+    fn stop(&mut self, now: Ms) {
+        for mut m in std::mem::take(&mut self.members) {
+            m.e.now = now;
+            m.e.stop();
+            self.act(&mut m);
+        }
+    }
+}
+
+impl Engine {
+    /// A system by its name or id.
+    pub fn find_system(&self, s: &str) -> Option<SysId> {
+        if s == self.hostname {
+            return Some(self.conf.sys);
+        }
+        if let Some((k, _)) = self.names.iter().find(|(_, n)| n.0 == s) {
+            return Some(*k);
+        }
+        let hex: String = s.chars().filter(|c| *c != '.').collect();
+        if hex.len() != 12 || !hex.is_ascii() {
+            return None;
+        }
+        let mut out = [0; 6];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+        }
+        Some(out)
+    }
+}

@@ -1,7 +1,7 @@
 //! Whole networks in namespaces, with real packets. Runs where the kernel has
 //! multicast routing, for example in a virtual machine:
 //!
-//!   VMTEST_FRR=/opt/frr tools/vmtest.sh KERNEL MODULE_ROOT target/debug/deps/system-...
+//!   tools/vmtest-crates.sh frr-pim
 
 use std::net::{IpAddr, UdpSocket};
 use std::os::fd::AsRawFd;

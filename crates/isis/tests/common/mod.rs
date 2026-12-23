@@ -1,0 +1,237 @@
+//! A network of routers in virtual time.
+#![allow(dead_code)]
+
+use filter::Filters;
+use isis::conf::{compile, SCHEMA};
+use isis::engine::{Engine, Out};
+use rib_api::*;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::net::IpAddr;
+
+#[derive(PartialEq, Eq)]
+struct Flight {
+    at: u64,
+    n: u64,
+    link: usize,
+    from: (usize, u32),
+    pdu: Vec<u8>,
+}
+impl Ord for Flight {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        (o.at, o.n).cmp(&(self.at, self.n))
+    }
+}
+impl PartialOrd for Flight {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+pub struct Node {
+    pub e: Engine,
+    pub fib: BTreeMap<Prefix, RouteAttrs>,
+    pub labels: BTreeMap<u32, LabelAction>,
+    pub links: BTreeMap<u32, InterfaceInfo>,
+    pub bfd: BTreeSet<IpAddr>,
+}
+
+pub struct Link {
+    pub ends: Vec<(usize, u32)>,
+    pub up: bool,
+    /// Per mille.
+    pub loss: u32,
+}
+
+pub struct Net {
+    pub now: u64,
+    pub nodes: Vec<Node>,
+    pub links: Vec<Link>,
+    flights: BinaryHeap<Flight>,
+    n: u64,
+    pub rng: igp::timer::Rng,
+    pub sent: u64,
+}
+
+impl Net {
+    pub fn new() -> Net {
+        Net { now: 100_000_000, nodes: vec![], links: vec![], flights: BinaryHeap::new(), n: 0, rng: igp::timer::Rng::new(99), sent: 0 }
+    }
+
+    pub fn router(&mut self, conf: &str) -> usize {
+        let i = self.nodes.len();
+        let mut e = Engine::new(VrfId::DEFAULT, self.now, 1_700_000_000_000, 1000 + i as u64);
+        e.set_hostname(&format!("r{}", i + 1));
+        e.set_router_id(Some((0x01010101 * (i as u32 + 1)).into()));
+        self.nodes.push(Node { e, fib: BTreeMap::new(), labels: BTreeMap::new(), links: BTreeMap::new(), bfd: BTreeSet::new() });
+        self.configure(i, conf);
+        i
+    }
+
+    pub fn configure(&mut self, i: usize, conf: &str) {
+        let mut bad = vec![];
+        let lines = module_api::config::parse(conf);
+        let fabric = conf.contains("openfabric");
+        let c = compile(fabric, &SCHEMA.parse(conf), &Filters::parse(&lines).0.into(), &mut bad);
+        assert!(bad.is_empty(), "{bad:?}");
+        self.nodes[i].e.now = self.now;
+        self.nodes[i].e.configure(c.into_iter().next().expect("an instance"));
+    }
+
+    pub fn iface(&mut self, i: usize, name: &str, addrs: &[&str]) -> u32 {
+        let ifindex = self.nodes[i].links.len() as u32 + 1;
+        let ll = format!("fe80::{}:{ifindex}/64", i + 1);
+        let addrs = addrs
+            .iter()
+            .copied()
+            .chain((name != "lo").then_some(&ll[..]))
+            .map(|a| {
+                let (x, l) = a.split_once('/').unwrap();
+                InterfaceAddr { addr: x.parse().unwrap(), len: l.parse().unwrap(), peer: None }
+            })
+            .collect();
+        let info = InterfaceInfo {
+            ifindex, name: name.into(), vrf: VrfId::DEFAULT, mtu: 1500, mac: vec![2, 0, 0, 0, i as u8, ifindex as u8], admin_up: true,
+            oper_up: true, kind: String::new(), parent: 0, speed: None, loopback: name == "lo", broadcast: true, pointopoint: false,
+            multicast: true, addrs,
+        };
+        self.set_info(i, info);
+        ifindex
+    }
+
+    pub fn set_info(&mut self, i: usize, x: InterfaceInfo) {
+        let n = &mut self.nodes[i];
+        n.links.insert(x.ifindex, x.clone());
+        n.e.now = self.now;
+        n.e.set_link(x);
+    }
+
+    /// Connect interfaces, given as (router, name, addresses).
+    pub fn link(&mut self, ends: &[(usize, &str, &[&str])]) -> usize {
+        let e = ends.iter().map(|(i, n, a)| (*i, self.iface(*i, n, a))).collect();
+        self.links.push(Link { ends: e, up: true, loss: 0 });
+        self.links.len() - 1
+    }
+
+    /// Carrier for all ends, or, with `silent`, just no packets.
+    pub fn set_up(&mut self, l: usize, up: bool, silent: bool) {
+        self.links[l].up = up;
+        if !silent {
+            for (i, x) in self.links[l].ends.clone() {
+                let mut info = self.nodes[i].links[&x].clone();
+                info.oper_up = up;
+                self.set_info(i, info);
+            }
+        }
+    }
+
+    pub fn redist(&mut self, i: usize, proto: Proto, p: &str, on: bool) {
+        let g = NextHopGroup::new(vec![NextHop::blackhole()], false);
+        let r = RedistributedRoute { prefix: p.parse().unwrap(), proto, route: on.then(|| RouteAttrs::new(g, 1)) };
+        self.nodes[i].e.redistributed(vec![r]);
+    }
+
+    fn collect(&mut self, i: usize) {
+        for o in std::mem::take(&mut self.nodes[i].e.out) {
+            match o {
+                Out::Send { ifindex, pdu, .. } => {
+                    self.sent += 1;
+                    assert!(pdu.len() <= 1497);
+                    let Some(l) = self.links.iter().position(|l| l.ends.contains(&(i, ifindex))) else { continue };
+                    if !self.links[l].up || self.rng.u32() % 1000 < self.links[l].loss {
+                        continue;
+                    }
+                    self.n += 1;
+                    self.flights.push(Flight { at: self.now + 1, n: self.n, link: l, from: (i, ifindex), pdu });
+                }
+                Out::Routes(b) => {
+                    for op in b.ops() {
+                        match op.attrs {
+                            Some(a) => drop(self.nodes[i].fib.insert(op.prefix, b.all_attrs()[a.index()].clone())),
+                            None => assert!(self.nodes[i].fib.remove(&op.prefix).is_some(), "withdrawn twice: {}", op.prefix),
+                        }
+                    }
+                }
+                Out::Labels(v) => {
+                    for (l, a) in v {
+                        match a {
+                            Some(a) => drop(self.nodes[i].labels.insert(l, a)),
+                            None => assert!(self.nodes[i].labels.remove(&l).is_some(), "label {l} withdrawn twice"),
+                        }
+                    }
+                }
+                Out::Bfd { peer, conf, .. } => {
+                    if conf.is_some() {
+                        self.nodes[i].bfd.insert(peer);
+                    } else {
+                        assert!(self.nodes[i].bfd.remove(&peer));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn run(&mut self, ms: u64) {
+        let end = self.now + ms;
+        loop {
+            for i in 0..self.nodes.len() {
+                if self.nodes[i].e.deadline().is_some_and(|d| d <= self.now) {
+                    self.nodes[i].e.tick(self.now);
+                }
+                self.collect(i);
+            }
+            let t = self.flights.peek().map(|f| f.at).into_iter().chain(self.nodes.iter().filter_map(|n| n.e.deadline())).min().unwrap_or(end);
+            if t > end {
+                self.now = end;
+                return;
+            }
+            self.now = self.now.max(t);
+            while self.flights.peek().is_some_and(|f| f.at <= self.now) {
+                let f = self.flights.pop().unwrap();
+                if !self.links[f.link].up {
+                    continue;
+                }
+                let src = self.nodes[f.from.0].links[&f.from.1].mac[..].try_into().unwrap();
+                for (i, x) in self.links[f.link].ends.clone() {
+                    if (i, x) != f.from {
+                        self.nodes[i].e.now = self.now;
+                        self.nodes[i].e.rx(x, src, &f.pdu);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Next hops of a route: "10.0.12.2 10.0.13.3 metric".
+    pub fn route(&self, i: usize, p: &str) -> String {
+        match self.nodes[i].fib.get(&p.parse().unwrap()) {
+            None => "-".into(),
+            Some(a) => {
+                let mut v: Vec<String> = a.group.nexthops().iter().filter(|n| !n.backup).filter_map(|n| n.gateway).map(|g| g.to_string()).collect();
+                v.sort();
+                v.push(format!("[{}]", a.metric));
+                v.join(" ")
+            }
+        }
+    }
+
+    pub fn adjacencies(&self, i: usize) -> usize {
+        self.nodes[i].e.circuits.values().flat_map(|c| c.adjs.values()).filter(|a| a.up()).count()
+    }
+
+    /// Everybody has the same live LSPs of a level.
+    pub fn assert_synced(&self, level: u8, routers: &[usize]) {
+        let db = |i: usize| -> Vec<_> {
+            let e = &self.nodes[i].e;
+            e.lv(level).db.values().filter(|x| !x.dead()).map(|x| (isis::tlv::Id(&x.view().id()).to_string(), x.view().seq(), x.view().cksum())).collect()
+        };
+        let first = db(routers[0]);
+        assert!(!first.is_empty());
+        for i in &routers[1..] {
+            assert_eq!(db(*i), first, "r{} and r{}", routers[0] + 1, i + 1);
+        }
+    }
+
+    pub fn errors(&self) -> Vec<String> {
+        self.nodes.iter().enumerate().flat_map(|(i, n)| n.e.stats.errors.iter().map(move |(e, c)| format!("r{}: {e}: {c}", i + 1))).collect()
+    }
+}

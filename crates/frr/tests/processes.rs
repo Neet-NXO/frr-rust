@@ -6,6 +6,7 @@ use frr::child::ServiceDef;
 use frr::core;
 use module_api::*;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Run, ExitCode, Stdio};
@@ -122,9 +123,10 @@ fn server(s: &Services, l: UnixListener) -> Subscription {
     std::thread::spawn(move || {
         for c in l.incoming() {
             let mut c = c.unwrap();
-            c.read_exact(&mut [0]).unwrap();
-            c.write_all(&[1]).unwrap();
-            std::mem::forget(c);
+            // The other side can have died while it was waiting.
+            if c.read_exact(&mut [0]).is_ok() && c.write_all(&[1]).is_ok() {
+                std::mem::forget(c);
+            }
         }
     });
     s.watch::<dyn Num>(|_| {})
@@ -163,17 +165,21 @@ impl Test {
             .stdout(log)
             .spawn()
             .unwrap();
+        // Not what an earlier one has left.
         eventually("start", || UnixStream::connect(dir.join("v.sock")).is_ok_and(|mut s| {
-            s.write_all(b"show version\n").is_ok() && s.set_read_timeout(Some(Duration::from_secs(5))).is_ok() && s.read(&mut [0]).is_ok_and(|n| n > 0)
+            listener(&s) == p.id() as i32 && s.write_all(b"show version\n").is_ok() && s.set_read_timeout(Some(Duration::from_secs(5))).is_ok() && s.read(&mut [0]).is_ok_and(|n| n > 0)
         }));
         p
     }
     /// Commands separated by `;` in one session. Ends early if the other side goes away.
     fn run(&self, lines: &str) -> String {
-        let mut s = UnixStream::connect(self.dir.join("v.sock")).unwrap();
+        let Ok(mut s) = UnixStream::connect(self.dir.join("v.sock")) else { return "connection lost".into() };
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         let mut o = vec![];
         for l in lines.split(';') {
-            s.write_all(format!("{l}\n").as_bytes()).unwrap();
+            if s.write_all(format!("{l}\n").as_bytes()).is_err() {
+                return "connection lost".into();
+            }
             let mut b = [0; 4096];
             let mut answer = vec![];
             while !(answer.ends_with(b"\n") && answer.contains(&0)) {
@@ -189,6 +195,10 @@ impl Test {
     fn pid(&self, name: &str) -> i32 {
         let t = self.run("show memory");
         t.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|w| w[0] == name).map_or(0, |w| w[1].parse().unwrap())
+    }
+    fn is_new(&self, name: &str, old: i32) -> bool {
+        let p = self.pid(name);
+        p > 0 && p != old
     }
     fn pids(&self) -> Vec<i32> {
         ["zebra", "aa", "bb", "cc"].iter().map(|n| self.pid(n)).collect()
@@ -214,6 +224,14 @@ impl Test {
 fn kill(pid: i32, s: i32) {
     assert!(pid > 1);
     assert_eq!(unsafe { libc::kill(pid, s) }, 0);
+}
+/// The process that made the socket at the other end.
+fn listener(s: &UnixStream) -> i32 {
+    let mut c = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = size_of::<libc::ucred>() as u32;
+    let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut c).cast(), &mut len) };
+    assert_eq!(r, 0);
+    c.pid
 }
 fn alive(pid: i32) -> bool {
     // A zombie does not count.
@@ -243,7 +261,7 @@ fn protocols_die_alone() {
     let mut before = t.pids();
     for (n, how) in ["boom", "abort", "overflow"].into_iter().enumerate() {
         assert_eq!(t.run(&format!("aa {how}")), "% the process died\n");
-        eventually(how, || t.all_up() && t.pid("aa") != before[1]);
+        eventually(how, || t.is_new("aa", before[1]) && t.all_up());
         let now = t.pids();
         assert_eq!((now[0], now[2], now[3]), (before[0], before[2], before[3]));
         assert_eq!(sorted(&t.conf()), sorted(SHOWN));
@@ -283,7 +301,7 @@ fn the_rib_restarts() {
     let t = Test::new("rib", CONF);
     let old = t.pids();
     kill(old[0], libc::SIGKILL);
-    eventually("restart", || t.all_up() && t.pid("zebra") != old[0] && t.pid("bb") != old[2]);
+    eventually("restart", || t.is_new("zebra", old[0]) && t.is_new("bb", old[2]) && t.all_up());
     let new = t.pids();
     // One does not use it, and one can do without for a while.
     assert_eq!((new[1], new[3]), (old[1], old[3]));
@@ -332,9 +350,17 @@ fn the_management_restarts() {
 
 fn the_main_process_is_killed() {
     let mut t = Test::new("main", CONF);
-    let pids = t.pids();
+    let mut pids = t.pids();
+    let mgmt = t.pid("mgmt");
+    pids.push(mgmt);
+    // Its management is slow to end, and one can still connect to it.
+    kill(mgmt, libc::SIGSTOP);
     t.p.kill().unwrap();
     t.p.wait().unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        kill(mgmt, libc::SIGCONT);
+    });
     // The next one waits until they are gone.
     t.p = Test::launch(&t.dir);
     assert!(pids.iter().all(|p| !alive(*p)));

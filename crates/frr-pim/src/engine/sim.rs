@@ -1142,7 +1142,7 @@ fn static_entries() {
     // Now they count.
     expect(&n.data(1, s, g), &[3]);
     n.member(0, 3, Some(s), g, Member::None);
-    n.r[0].e.configure_if("eth1", |c| drop(c.mroutes.insert(("eth3".into(), g, Some(s)))));
+    n.r[0].e.configure_if("eth1", |c| { c.mroutes.insert(("eth3".into(), g, Some(s))); });
     expect(&n.data(1, s, g), &[3]);
     // The interface goes, and with it the entry.
     n.r[0].e.link_gone(3);
@@ -1169,7 +1169,7 @@ fn routes_for_multicast_only() {
         n.r[1].e.configure(c);
         n.exchange();
     };
-    let mode = |m: RpfMode| move |c: &mut Config| drop(c.rpf_modes.insert(Default::default(), m));
+    let mode = |m: RpfMode| move |c: &mut Config| { c.rpf_modes.insert(Default::default(), m); };
     set(&mut n, &|c| drop(c.mrib.insert("10.0.0.0/16".parse().unwrap(), hop(1))));
     assert_eq!(used(&n).as_deref(), Some(other));
     n.stream(1, s, g, 3).iter().for_each(|x| expect(x, &[if other == "eth2" { 2 } else { 3 }, 4]));

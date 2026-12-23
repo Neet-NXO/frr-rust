@@ -130,7 +130,7 @@ impl Wire for RouteBatch {
 wire_struct! {
     NextHop { gateway, ifindex, vrf, weight, onlink, blackhole, encap, backup, color }
     NextHopGroup { nexthops, recursive }
-    RouteAttrs { group, distance, metric, tag, src }
+    RouteAttrs { group, distance, metric, tag, src, mtu }
     InterfaceInfo { ifindex, name, vrf, mtu, mac, admin_up, oper_up, kind, parent, speed, loopback, broadcast, pointopoint, multicast, addrs }
     InterfaceAddr { addr, len, peer }
     VrfInfo { id, name, table, router_id }
@@ -517,7 +517,7 @@ mod tests {
             NextHop { vrf: Some(VrfId(3)), onlink: true, ..NextHop::interface(4).with_encap(Encap::Srv6(Segments::new(&["fc00::1".parse().unwrap()]).unwrap())) },
             NextHop::blackhole().with_encap(Encap::Vxlan { vni: 100, router_mac: [1, 2, 3, 4, 5, 6] }),
         ];
-        let x = b.attrs(RouteAttrs { tag: 5, src: Some(a("::1")), ..RouteAttrs::new(NextHopGroup::new(hops, false), 200).metric(u32::MAX) });
+        let x = b.attrs(RouteAttrs { tag: 5, src: Some(a("::1")), ..RouteAttrs::new(NextHopGroup::new(hops, false), 200).metric(u32::MAX).mtu(1400) });
         let y = b.attrs(RouteAttrs::new(NextHopGroup::gateway(a("2001:db8::1")), 20));
         for (p, k) in [("0.0.0.0/0", x), ("10.128.0.0/9", x), ("1.2.3.4/32", y), ("2001:db8::/33", y), ("::/0", x), ("::1/128", x)] {
             b.add(p.parse().unwrap(), k);

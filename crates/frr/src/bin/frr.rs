@@ -15,6 +15,15 @@ fn modules(a: &Args) -> Vec<Box<dyn Module>> {
     vec![
         Box::new(core::Core),
         Box::new(zebra::module::ZebraModule { graceful: Duration::from_secs(a.graceful), retain: a.retain }),
+        Box::new(bfd::MODULE),
+        Box::new(ldp::MODULE),
+        Box::new(rip::RIP),
+        Box::new(rip::RIPNG),
+        Box::new(ospf::Ospf),
+        Box::new(ospf::Ospf6),
+        Box::new(isis::Isis),
+        Box::new(isis::OpenFabric),
+        Box::new(vrrp::MODULE),
         Box::new(frr_pim::run::PimModule::<false>),
         Box::new(frr_pim::run::PimModule::<true>),
     ]

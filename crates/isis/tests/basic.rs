@@ -1,0 +1,364 @@
+//! Routers talking to each other in virtual time.
+mod common;
+use common::*;
+use rib_api::Proto;
+
+/// Configuration of router `n` with IPv4 and IPv6 on these interfaces.
+fn conf(n: usize, area: &str, ifs: &[&str], more: &str, each: &str) -> String {
+    let mut s = String::new();
+    for i in ifs {
+        s += &format!("interface {i}\n ip router isis 1\n ipv6 router isis 1\n");
+        if *i != "lo" {
+            s += each;
+        }
+        s += "exit\n";
+    }
+    s + &format!("router isis 1\n net {area}.0000.0000.{n:04}.00\n{more}exit\n")
+}
+
+/// `n` routers with loopbacks 10.0.0.x and 2001:db8::x.
+fn routers(net: &mut Net, n: usize, ifs: &[&str], more: &str, each: &str) {
+    for i in 1..=n {
+        let r = net.router(&conf(i, "49.0001", &[&["lo"], ifs].concat(), more, each));
+        net.iface(r, "lo", &[&format!("10.0.0.{i}/32"), &format!("2001:db8::{i}/128")]);
+    }
+}
+
+fn wire(net: &mut Net, a: (usize, &str), b: (usize, &str)) -> usize {
+    let (x, y) = (a.0.min(b.0) + 1, a.0.max(b.0) + 1);
+    let addr = |i: usize| format!("10.{x}.{y}.{}/24", i + 1);
+    let (p, q) = (addr(a.0), addr(b.0));
+    net.link(&[(a.0, a.1, &[&p]), (b.0, b.1, &[&q])])
+}
+
+const P2P: &str = " isis network point-to-point\n";
+
+#[test]
+fn two_routers_on_a_link() {
+    let mut net = Net::new();
+    routers(&mut net, 2, &["eth0"], "", P2P);
+    let l = wire(&mut net, (0, "eth0"), (1, "eth0"));
+    net.run(5000);
+    assert_eq!(net.adjacencies(0), 1);
+    assert_eq!(net.route(0, "10.0.0.2/32"), "10.1.2.2 [20]");
+    assert_eq!(net.route(0, "2001:db8::2/128"), "fe80::2:2 [20]");
+    assert_eq!(net.route(0, "10.1.2.0/24"), "-");
+    net.assert_synced(1, &[0, 1]);
+    net.assert_synced(2, &[0, 1]);
+    // The neighbour stops talking.
+    net.set_up(l, false, true);
+    net.run(31_000);
+    assert_eq!(net.route(0, "10.0.0.2/32"), "-");
+    net.set_up(l, true, true);
+    net.run(6000);
+    assert_eq!(net.route(0, "10.0.0.2/32"), "10.1.2.2 [20]");
+    // Loss of carrier is noticed at once.
+    net.set_up(l, false, false);
+    net.run(300);
+    assert_eq!(net.route(0, "10.0.0.2/32"), "-");
+    assert_eq!(net.errors(), Vec::<String>::new());
+}
+
+#[test]
+fn designated_router_on_a_lan() {
+    let mut net = Net::new();
+    routers(&mut net, 4, &["eth0"], " is-type level-2-only\n", "");
+    let ends: Vec<_> = (0..4).map(|i| (i, format!("10.9.0.{}/24", i + 1))).collect();
+    let addrs: Vec<[&str; 1]> = ends.iter().map(|e| [&e.1[..]]).collect();
+    let l = net.link(&(0..4).map(|i| (i, "eth0", &addrs[i][..])).collect::<Vec<_>>());
+    net.run(20_000);
+    let dis = |net: &Net, i: usize| net.nodes[i].e.circuits[&2].lv[1].dis;
+    // The highest MAC address wins.
+    assert_eq!(dis(&net, 0)[5], 4);
+    assert!((0..4).all(|i| dis(&net, i) == dis(&net, 0)));
+    assert_eq!(net.route(0, "10.0.0.3/32"), "10.9.0.3 [20]");
+    assert_eq!(net.route(3, "2001:db8::1/128"), "fe80::1:2 [20]");
+    net.assert_synced(2, &[0, 1, 2, 3]);
+    // Someone with a higher priority takes over.
+    net.configure(1, &conf(2, "49.0001", &["lo", "eth0"], " is-type level-2-only\n", " isis priority 100\n"));
+    net.run(20_000);
+    assert_eq!(dis(&net, 0)[5], 2);
+    assert_eq!(net.route(0, "10.0.0.3/32"), "10.9.0.3 [20]");
+    net.assert_synced(2, &[0, 1, 2, 3]);
+    // And vanishes.
+    let gone = net.links[l].ends.remove(1);
+    net.run(40_000);
+    assert_eq!(net.route(0, "10.0.0.2/32"), "-");
+    assert_eq!(dis(&net, 0)[5], 4);
+    net.links[l].ends.push(gone);
+    net.run(30_000);
+    assert!((0..4).all(|i| dis(&net, i)[5] == 2));
+    net.assert_synced(2, &[0, 1, 2, 3]);
+    assert_eq!(net.route(3, "10.0.0.2/32"), "10.9.0.2 [20]");
+    let errors: Vec<String> = net.errors().into_iter().filter(|e| !e.contains("no neighbor")).collect();
+    assert_eq!(errors, Vec::<String>::new());
+}
+
+#[test]
+fn two_areas() {
+    let mut net = Net::new();
+    // r1 and r2 in area 1, r3 and r4 in area 2; r2 and r3 join them.
+    for (i, a, t) in [(1, 1, "level-1"), (2, 1, "level-1-2"), (3, 2, "level-1-2"), (4, 2, "level-1")] {
+        let r = net.router(&conf(i, &format!("49.000{a}"), &["lo", "eth0", "eth1"], &format!(" is-type {t}\n"), ""));
+        net.iface(r, "lo", &[&format!("10.0.0.{i}/32"), &format!("2001:db8::{i}/128")]);
+    }
+    wire(&mut net, (0, "eth0"), (1, "eth0"));
+    let core = wire(&mut net, (1, "eth1"), (2, "eth0"));
+    wire(&mut net, (2, "eth1"), (3, "eth0"));
+    net.run(30_000);
+    assert_eq!(net.route(0, "10.0.0.2/32"), "10.1.2.2 [20]");
+    // The way out of the area.
+    assert_eq!(net.route(0, "0.0.0.0/0"), "10.1.2.2 [10]");
+    assert_eq!(net.route(0, "::/0"), "fe80::2:2 [10]");
+    assert_eq!(net.route(0, "10.0.0.3/32"), "-");
+    assert_eq!(net.route(1, "10.0.0.3/32"), "10.2.3.3 [20]");
+    assert_eq!(net.route(1, "0.0.0.0/0"), "-");
+    net.set_up(core, false, false);
+    net.run(5000);
+    assert_eq!(net.route(0, "0.0.0.0/0"), "-");
+    let errors: Vec<String> = net.errors().into_iter().filter(|e| !e.contains("wrong level") && !e.contains("area mismatch")).collect();
+    assert_eq!(errors, Vec::<String>::new());
+}
+
+#[test]
+fn equal_paths_metrics_and_overload() {
+    let mut net = Net::new();
+    routers(&mut net, 4, &["eth0", "eth1"], "", P2P);
+    wire(&mut net, (0, "eth0"), (1, "eth0"));
+    wire(&mut net, (0, "eth1"), (2, "eth0"));
+    wire(&mut net, (1, "eth1"), (3, "eth0"));
+    wire(&mut net, (2, "eth1"), (3, "eth1"));
+    net.run(10_000);
+    assert_eq!(net.route(0, "10.0.0.4/32"), "10.1.2.2 10.1.3.3 [30]");
+    net.configure(1, &conf(2, "49.0001", &["lo", "eth0", "eth1"], " set-overload-bit\n", P2P));
+    net.run(3000);
+    assert_eq!(net.route(0, "10.0.0.4/32"), "10.1.3.3 [30]");
+    assert_eq!(net.route(0, "10.0.0.2/32"), "10.1.2.2 [20]");
+    net.configure(1, &conf(2, "49.0001", &["lo", "eth0", "eth1"], " advertise-high-metrics\n", P2P));
+    net.run(3000);
+    assert_eq!(net.route(3, "10.0.0.1/32"), "10.3.4.3 [30]");
+    net.configure(0, &conf(1, "49.0001", &["lo", "eth0", "eth1"], "", &format!("{P2P} isis metric 100\n")));
+    net.run(8000);
+    assert_eq!(net.route(0, "10.0.0.4/32"), "10.1.3.3 [120]");
+}
+
+#[test]
+fn authentication() {
+    let mut net = Net::new();
+    let more = " area-password md5 a authenticate snp validate\n domain-password clear d authenticate snp send-only\n";
+    routers(&mut net, 3, &["eth0", "eth1"], more, " isis password md5 x\n");
+    wire(&mut net, (0, "eth0"), (1, "eth0"));
+    wire(&mut net, (1, "eth1"), (2, "eth0"));
+    net.run(20_000);
+    assert_eq!(net.route(0, "10.0.0.3/32"), "10.1.2.2 [30]");
+    assert_eq!(net.errors(), Vec::<String>::new());
+    net.configure(2, &conf(3, "49.0001", &["lo", "eth0"], more, " isis password md5 y\n"));
+    net.run(40_000);
+    assert_eq!(net.route(0, "10.0.0.3/32"), "-");
+    assert!(!net.errors().is_empty());
+}
+
+#[test]
+fn multi_topology() {
+    let mut net = Net::new();
+    let mt = " topology ipv6-unicast\n";
+    routers(&mut net, 3, &["eth0", "eth1"], mt, P2P);
+    let only4 = format!("{P2P} no isis topology ipv6-unicast\n");
+    // IPv6 has to go the long way round.
+    net.configure(0, &conf(1, "49.0001", &["lo", "eth0"], mt, P2P));
+    let r1 = conf(1, "49.0001", &["lo", "eth1"], mt, P2P) + "interface eth0\n ip router isis 1\n ipv6 router isis 1\n" + &only4 + "exit\n";
+    net.configure(0, &r1);
+    wire(&mut net, (0, "eth0"), (1, "eth0"));
+    wire(&mut net, (0, "eth1"), (2, "eth0"));
+    wire(&mut net, (1, "eth1"), (2, "eth1"));
+    net.run(10_000);
+    assert_eq!(net.route(0, "10.0.0.2/32"), "10.1.2.2 [20]");
+    assert_eq!(net.route(0, "2001:db8::2/128"), "fe80::3:2 [30]");
+    assert_eq!(net.route(1, "2001:db8::1/128"), "fe80::3:3 [30]");
+}
+
+#[test]
+fn many_external_routes() {
+    let mut net = Net::new();
+    let more = " redistribute ipv4 static level-2 metric 7\n default-information originate ipv4 level-2 always\n";
+    routers(&mut net, 3, &["eth0", "eth1"], more, P2P);
+    wire(&mut net, (0, "eth0"), (1, "eth0"));
+    wire(&mut net, (1, "eth1"), (2, "eth0"));
+    for i in 0..5000 {
+        net.redist(0, Proto::Static, &format!("20.{}.{}.0/24", i / 256, i % 256), true);
+    }
+    net.run(40_000);
+    let count = |net: &Net, i: usize| net.nodes[i].fib.keys().filter(|p| p.to_string().starts_with("20.")).count();
+    assert_eq!(count(&net, 2), 5000);
+    assert_eq!(net.route(2, "20.0.7.0/24"), "10.2.3.2 [27]");
+    assert_eq!(net.route(2, "0.0.0.0/0"), "-");
+    net.assert_synced(2, &[0, 1, 2]);
+    let seqs = |net: &Net| net.nodes[2].e.lv(2).db.values().map(|x| x.view().seq()).collect::<Vec<_>>();
+    let before = seqs(&net);
+    assert!(before.len() > 25);
+    // A change affects one fragment only.
+    net.redist(0, Proto::Static, "20.0.7.0/24", false);
+    net.run(3000);
+    let changed = before.iter().zip(seqs(&net)).filter(|(a, b)| **a != *b).count();
+    assert_eq!(changed, 1);
+    assert_eq!(count(&net, 2), 4999);
+    for i in 0..4900 {
+        net.redist(0, Proto::Static, &format!("20.{}.{}.0/24", i / 256, i % 256), false);
+    }
+    net.run(100_000);
+    assert_eq!(count(&net, 2), 100);
+    net.assert_synced(2, &[0, 1, 2]);
+    assert_eq!(net.errors(), Vec::<String>::new());
+}
+
+#[test]
+fn a_restarted_router_outbids_its_past() {
+    let mut net = Net::new();
+    routers(&mut net, 3, &["eth0", "eth1"], "", P2P);
+    wire(&mut net, (0, "eth0"), (1, "eth0"));
+    wire(&mut net, (1, "eth1"), (2, "eth0"));
+    net.run(10_000);
+    // New LSPs start at 1 again, without anybody told.
+    for _ in 0..3 {
+        net.nodes[2].e.now = net.now;
+        net.nodes[2].e.restart();
+        net.run(10_000);
+        net.assert_synced(1, &[0, 1, 2]);
+        net.assert_synced(2, &[0, 1, 2]);
+        assert_eq!(net.route(0, "10.0.0.3/32"), "10.1.2.2 [30]");
+        assert_eq!(net.route(2, "10.0.0.1/32"), "10.2.3.2 [30]");
+    }
+    // A clean stop removes its routes at once, not after the lifetime.
+    net.nodes[2].e.now = net.now;
+    net.nodes[2].e.stop();
+    net.run(1000);
+    assert_eq!(net.route(0, "10.0.0.3/32"), "-");
+}
+
+#[test]
+fn stays_alive_for_hours() {
+    let mut net = Net::new();
+    routers(&mut net, 3, &["eth0", "eth1"], "", "");
+    wire(&mut net, (0, "eth0"), (1, "eth0"));
+    wire(&mut net, (1, "eth1"), (2, "eth0"));
+    for l in 0..2 {
+        net.links[l].loss = 20;
+    }
+    net.run(30_000);
+    for _ in 0..60 {
+        net.run(120_000);
+        assert_eq!(net.route(0, "10.0.0.3/32"), "10.1.2.2 [30]");
+        assert_eq!(net.nodes[0].e.lv(2).purges, 0);
+    }
+    assert_eq!(net.errors(), Vec::<String>::new());
+}
+
+/// Random networks with losses and failures end with the shortest paths.
+#[test]
+fn random_networks() {
+    for seed in 0..12 {
+        let mut net = Net::new();
+        net.rng = igp::timer::Rng::new(seed);
+        let n = 8;
+        let names: Vec<String> = (0..n).map(|i| format!("e{i}")).collect();
+        let ifs: Vec<&str> = names.iter().map(|s| &s[..]).collect();
+        routers(&mut net, n, &ifs, " is-type level-2-only\n", if seed % 2 == 0 { P2P } else { "" });
+        let mut edges = vec![];
+        for b in 1..n {
+            let a = net.rng.u32() as usize % b;
+            edges.push((a, b));
+        }
+        for _ in 0..6 {
+            let (a, b) = (net.rng.u32() as usize % n, net.rng.u32() as usize % n);
+            if a != b && !edges.contains(&(a.min(b), a.max(b))) {
+                edges.push((a.min(b), a.max(b)));
+            }
+        }
+        for (a, b) in &edges {
+            let l = wire(&mut net, (*a, &names[*b]), (*b, &names[*a]));
+            net.links[l].loss = 50;
+        }
+        for _ in 0..10 {
+            let l = net.rng.u32() as usize % edges.len();
+            let up = net.links[l].up;
+            let silent = net.rng.u32() % 2 == 0;
+            net.set_up(l, !up, silent);
+            let t = net.rng.u32() as u64 % 20_000;
+            net.run(t);
+            all_shows(&net);
+        }
+        for l in 0..edges.len() {
+            net.links[l].loss = 0;
+            net.set_up(l, l < n - 1 || l % 2 == 0, false);
+        }
+        net.run(80_000);
+        net.assert_synced(2, &(0..n).collect::<Vec<_>>());
+        let mut d = vec![vec![1000; n]; n];
+        for (l, (a, b)) in edges.iter().enumerate() {
+            if net.links[l].up {
+                (d[*a][*b], d[*b][*a]) = (10, 10);
+            }
+        }
+        for k in 0..n {
+            for i in 0..n {
+                for j in 0..n {
+                    d[i][j] = d[i][j].min(d[i][k] + d[k][j]);
+                }
+            }
+        }
+        for i in 0..n {
+            for j in (0..n).filter(|j| *j != i) {
+                for p in [format!("10.0.0.{}/32", j + 1), format!("2001:db8::{}/128", j + 1)] {
+                    let r = net.route(i, &p);
+                    assert!(r.ends_with(&format!("[{}]", d[i][j] + 10)), "seed {seed}: r{} to {p}: {r}, not {}", i + 1, d[i][j] + 10);
+                }
+            }
+        }
+    }
+}
+
+/// Every show command, over whatever state the network is in.
+fn all_shows(net: &Net) {
+    const CMDS: &[&str] = &[
+        "summary", "interface", "interface detail", "neighbor", "neighbor detail", "database", "database detail", "topology", "topology level-1", "topology level-2",
+        "route", "route level-1", "route level-2", "route prefix-sid", "hostname", "spf-delay-ietf", "mpls ldp-sync", "interface e1", "neighbor r1", "database r2",
+    ];
+    for n in &net.nodes {
+        for c in CMDS {
+            let w: Vec<&str> = c.split(' ').collect();
+            assert!(isis::show::show(&[&n.e], &w).is_some(), "show {c}");
+            let js: Vec<&str> = w.iter().copied().chain(["json"]).collect();
+            if let Some(o) = isis::show::show(&[&n.e], &js) {
+                let v: Result<serde_json::Value, _> = serde_json::from_str(&o);
+                assert!(v.is_ok() || o.starts_with("Invalid system id"), "show {c} json: {o}");
+            }
+        }
+    }
+}
+
+#[test]
+fn show_commands() {
+    let mut net = Net::new();
+    routers(&mut net, 3, &["e0", "e1"], "", P2P);
+    all_shows(&net);
+    let l = wire(&mut net, (0, "e1"), (1, "e0"));
+    wire(&mut net, (1, "e1"), (2, "e0"));
+    // While the adjacencies form.
+    for _ in 0..20 {
+        net.run(100);
+        all_shows(&net);
+    }
+    net.run(10_000);
+    all_shows(&net);
+    let show = |net: &Net, c: &str| isis::show::show(&[&net.nodes[0].e], &c.split(' ').collect::<Vec<_>>()).unwrap();
+    let up = |s: &str| s.lines().filter(|l| l.contains(" Up ")).count();
+    assert_eq!(up(&show(&net, "neighbor")), 1);
+    let far = |s: &str| s.lines().any(|l| l.contains("10.0.0.3/32") && l.contains("30"));
+    assert!(far(&show(&net, "route")), "{}", show(&net, "route"));
+    assert!(show(&net, "hostname").contains("r3"));
+    net.set_up(l, false, false);
+    net.run(5000);
+    all_shows(&net);
+    assert_eq!(up(&show(&net, "neighbor")), 0);
+    assert!(!far(&show(&net, "route")), "{}", show(&net, "route"));
+}

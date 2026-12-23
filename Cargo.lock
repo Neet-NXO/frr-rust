@@ -12,6 +12,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bfd"
+version = "0.1.0"
+dependencies = [
+ "bfd-api",
+ "libc",
+ "module-api",
+ "proto-rt",
+ "rib-api",
+ "serde_json",
+ "testnet",
+]
+
+[[package]]
 name = "bfd-api"
 version = "0.1.0"
 dependencies = [
@@ -103,14 +116,21 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 name = "frr"
 version = "0.1.0"
 dependencies = [
+ "bfd",
  "bfd-api",
  "filter",
  "frr-pim",
+ "isis",
+ "ldp",
  "ldp-api",
  "libc",
  "mimalloc",
  "module-api",
+ "ospf",
  "regex",
+ "rip",
+ "testnet",
+ "vrrp",
  "zebra",
 ]
 
@@ -155,6 +175,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "igp"
+version = "0.1.0"
+dependencies = [
+ "bfd-api",
+ "filter",
+ "hmac",
+ "libc",
+ "md-5",
+ "module-api",
+ "rib-api",
+ "serde_json",
+ "sha1",
+ "sha2",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -165,10 +201,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "isis"
+version = "0.1.0"
+dependencies = [
+ "bfd-api",
+ "filter",
+ "igp",
+ "ldp-api",
+ "libc",
+ "module-api",
+ "rib-api",
+ "serde_json",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "ldp"
+version = "0.1.0"
+dependencies = [
+ "filter",
+ "ldp-api",
+ "libc",
+ "module-api",
+ "proto-rt",
+ "rib-api",
+ "serde_json",
+ "testnet",
+]
 
 [[package]]
 name = "ldp-api"
@@ -222,6 +286,19 @@ name = "module-api"
 version = "0.1.0"
 dependencies = [
  "rib-api",
+]
+
+[[package]]
+name = "ospf"
+version = "0.1.0"
+dependencies = [
+ "bfd-api",
+ "filter",
+ "igp",
+ "libc",
+ "module-api",
+ "rib-api",
+ "serde_json",
 ]
 
 [[package]]
@@ -290,6 +367,19 @@ name = "rib-api"
 version = "0.1.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "rip"
+version = "0.1.0"
+dependencies = [
+ "bfd",
+ "bfd-api",
+ "filter",
+ "module-api",
+ "proto-rt",
+ "rib-api",
+ "testnet",
 ]
 
 [[package]]
@@ -408,6 +498,17 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vrrp"
+version = "0.1.0"
+dependencies = [
+ "module-api",
+ "proto-rt",
+ "rib-api",
+ "serde_json",
+ "testnet",
+]
 
 [[package]]
 name = "zebra"
