@@ -27,7 +27,7 @@ mod list;
 mod routemap;
 
 pub use keychain::{unix_time, Algo, Key, KeyChain, Lifetime};
-pub use list::{AccessList, PrefixList};
+pub use list::{AccessList, PrefixList, Rule};
 pub use routemap::{parse_proto, Action, MetricType, Route, RouteMap};
 
 use module_api::{CmdError, Command, ConfigLine, Section};
@@ -182,6 +182,9 @@ pub const COMMANDS: &[Command] = {
         Command::config(Top, "ipv6 access-list NAME remark LINE...", "Description"),
         Command::config(RouteMap, "match <ip|ipv6> address <prefix-list NAME|prefix-len (0-128)|NAME>", "Destination"),
         Command::config(RouteMap, "match <ip|ipv6> next-hop <prefix-list NAME|address ADDRESS|type blackhole|NAME>", "Next hop"),
+        Command::config(RouteMap, "match ip <multicast-source|multicast-group> <A.B.C.D|prefix-list NAME>", "Multicast source or group"),
+        Command::config(RouteMap, "match ipv6 <multicast-source|multicast-group> <X:X::X:X|prefix-list NAME>", "Multicast source or group"),
+        Command::config(RouteMap, "match <multicast-interface|multicast-source-interface> IFNAME", "Interface of the member or of the source"),
         Command::config(RouteMap, "match interface IFNAME", "Outgoing interface"),
         Command::config(RouteMap, "match metric (0-4294967295)", "Metric"),
         Command::config(RouteMap, "match tag <untagged|(1-4294967295)>", "Tag"),
@@ -270,6 +273,36 @@ ipv6 access-list 6 seq 5 permit 2001:db8::/32
         assert!(t("Z", "10.0.0.0/8") && !t("Z", "10.0.0.0/9") && t("Z", "11.3.0.0/16"));
         let g = |s: &str, g: &str| f.access_list_sg("100", s.parse().unwrap(), g.parse().unwrap()).unwrap();
         assert!(g("10.0.0.1", "239.1.1.1") && !g("10.0.0.2", "239.1.1.1") && !g("10.0.0.1", "10.0.0.1"));
+    }
+
+    #[test]
+    fn multicast_route_maps() {
+        let text = "ip prefix-list G seq 5 permit 239.0.0.0/8
+route-map M deny 10
+ match ip multicast-group 239.1.1.1
+ match multicast-interface eth1
+exit
+route-map M permit 20
+ match ip multicast-group prefix-list G
+ match ip multicast-source 10.0.0.1
+ match multicast-source-interface eth0
+exit
+";
+        let f = load(text);
+        assert_eq!(f.config(), text);
+        let run = |s: &str, g: &str, i, o| {
+            let g: IpAddr = g.parse().unwrap();
+            let mut r = Route { sg: Some((s.parse().unwrap(), g)), ifname: o, source_ifname: i, ..Route::new(Prefix::host(g)) };
+            f.route_map("M", &mut r).unwrap()
+        };
+        assert!(run("10.0.0.1", "239.1.1.1", "eth0", "eth2") && !run("10.0.0.1", "239.1.1.1", "eth0", "eth1"));
+        assert!(!run("10.0.0.2", "239.1.1.1", "eth0", "eth2") && !run("10.0.0.1", "225.1.1.1", "eth0", "eth2") && !run("10.0.0.1", "239.1.1.1", "eth3", "eth2"));
+        // Other routes match none of these clauses.
+        for m in ["ip multicast-group 239.1.1.1", "ip multicast-group prefix-list G", "ip multicast-source 10.0.0.1", "multicast-interface eth1", "multicast-source-interface eth1"] {
+            let f = load(&format!("ip prefix-list G permit any\nroute-map M permit 10\n match {m}"));
+            let mut r = Route { ifname: "eth1", ..Route::new(p("239.1.1.1/32")) };
+            assert_eq!(f.route_map("M", &mut r), Some(false), "{m}");
+        }
     }
 
     #[test]

@@ -31,13 +31,17 @@ pub struct Route<'a> {
     pub forward: Option<IpAddr>,
     /// Preferred source address.
     pub src: Option<IpAddr>,
+    /// Multicast: source and group, and the interface that packets come in on.
+    /// `ifname` is the one to which they go or where a member is.
+    pub sg: Option<(IpAddr, IpAddr)>,
+    pub source_ifname: &'a str,
 }
 
 impl Route<'_> {
     pub fn new(prefix: Prefix) -> Route<'static> {
         Route {
             prefix, metric: None, tag: 0, proto: None, nexthop: None, blackhole: false, ifname: "",
-            metric_type: None, forward: None, src: None,
+            metric_type: None, forward: None, src: None, sg: None, source_ifname: "",
         }
     }
 }
@@ -60,6 +64,11 @@ enum Match {
     Tag(u32),
     Metric(u32),
     Proto(Proto),
+    /// Multicast group (true) or source.
+    Multicast(bool, IpAddr),
+    MulticastPrefixList(bool, bool, String),
+    MulticastInterface(String),
+    MulticastSourceInterface(String),
 }
 
 /// One thing that `set` changes, for protocols that want to know what a map does.
@@ -104,6 +113,16 @@ const HEADS: &[&[&str]] = &[
     &["match", "ipv6", "address"],
     &["match", "ip", "next-hop"],
     &["match", "ipv6", "next-hop"],
+    &["match", "ip", "multicast-source", "prefix-list"],
+    &["match", "ipv6", "multicast-source", "prefix-list"],
+    &["match", "ip", "multicast-group", "prefix-list"],
+    &["match", "ipv6", "multicast-group", "prefix-list"],
+    &["match", "ip", "multicast-source"],
+    &["match", "ipv6", "multicast-source"],
+    &["match", "ip", "multicast-group"],
+    &["match", "ipv6", "multicast-group"],
+    &["match", "multicast-interface"],
+    &["match", "multicast-source-interface"],
     &["match", "interface"],
     &["match", "metric"],
     &["match", "tag"],
@@ -166,6 +185,10 @@ fn clause(head: usize, w: &[&str]) -> Result<Clause> {
         ("match", &"next-hop", "type") => Err(format!("unknown type '{v}'").into()),
         // FRR also takes the address itself, for IPv6.
         ("match", &"next-hop", _) => m(v.parse().map_or_else(|_| Match::NextHopAccessList(v6, v.into()), Match::NextHop)),
+        ("match", &w @ ("multicast-source" | "multicast-group"), "prefix-list") => m(Match::MulticastPrefixList(w == "multicast-group", v6, v.into())),
+        ("match", &w @ ("multicast-source" | "multicast-group"), _) => m(Match::Multicast(w == "multicast-group", same_family(addr()?)?)),
+        ("match", _, "multicast-interface") => m(Match::MulticastInterface(v.into())),
+        ("match", _, "multicast-source-interface") => m(Match::MulticastSourceInterface(v.into())),
         ("match", _, "interface") => m(Match::Interface(v.into())),
         ("match", _, "metric") => m(Match::Metric(number(v)?)),
         ("match", _, "tag") => m(Match::Tag(tag()?)),
@@ -306,6 +329,13 @@ impl Filters {
             Match::Tag(t) => r.tag == *t,
             Match::Metric(x) => r.metric == Some(*x),
             Match::Proto(p) => r.proto == Some(*p),
+            Match::Multicast(group, a) => r.sg.is_some_and(|x| *a == if *group { x.1 } else { x.0 }),
+            Match::MulticastPrefixList(group, f, n) => r.sg.is_some_and(|x| {
+                let a = if *group { x.1 } else { x.0 };
+                a.is_ipv6() == *f && self.prefix_lists.get(&(*f, n.clone())).is_some_and(|l| l.address(a).is_some_and(|r| r.permit))
+            }),
+            Match::MulticastInterface(n) => r.sg.is_some() && r.ifname == n,
+            Match::MulticastSourceInterface(n) => r.sg.is_some() && r.source_ifname == n,
         }
     }
 }

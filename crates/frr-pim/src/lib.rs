@@ -6,4 +6,5 @@
 //!   sockets and no clock, so whole networks can be simulated in a test.
 
 pub mod engine;
+pub mod kernel;
 pub mod wire;
