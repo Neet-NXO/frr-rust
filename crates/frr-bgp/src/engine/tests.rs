@@ -13,6 +13,7 @@ use std::sync::Mutex;
 use Family::*;
 
 mod bfd;
+mod evpn;
 mod features;
 mod labels;
 mod monitor;
@@ -272,7 +273,7 @@ impl Net {
                 self.down(n, Down::Received(Notification::cease(2, "")));
             }
         }
-        let vrfs: Vec<_> = self.e.insts.iter().map(|i| (i.conf.asn, i.conf.vrf.clone())).collect();
+        let vrfs: Vec<_> = self.e.insts.iter().filter(|i| !i.conf.implied).map(|i| (i.conf.asn, i.conf.vrf.clone())).collect();
         for (asn, v) in vrfs.into_iter().rev() {
             self.conf(&format!("no router bgp {asn}{}", v.map_or(String::new(), |v| format!(" vrf {v}"))));
         }

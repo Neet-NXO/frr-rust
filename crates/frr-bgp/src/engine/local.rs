@@ -80,7 +80,7 @@ impl Engine {
         }
     }
 
-    fn drop_key(&mut self, i: usize, f: Family, k: KeyRef<'_>, pid: u32) {
+    pub(super) fn drop_key(&mut self, i: usize, f: Family, k: KeyRef<'_>, pid: u32) {
         let Some(tab) = self.insts[i].tabs[f as usize].as_ref() else { return };
         let Some(d) = tab.t.find(k) else { return };
         if let Some(x) = tab.t.paths(d).iter().position(|x| x.peer == LOCAL && x.path_id == pid) {

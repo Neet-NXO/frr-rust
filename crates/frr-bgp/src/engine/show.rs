@@ -1,5 +1,6 @@
 //! Operational commands.
 
+use super::show_path::{Style, Want};
 use super::*;
 use crate::config::family;
 use crate::wire::aspath;
@@ -20,7 +21,13 @@ pub(super) fn uptime(s: u64) -> String {
 pub struct Cursor {
     keys: Vec<Key>,
     at: usize,
-    shown: usize,
+    /// Destinations and paths shown so far.
+    pub(super) shown: usize,
+    pub(super) paths: usize,
+    /// Route distinguisher of the last route.
+    pub(super) rd: Option<[u8; 8]>,
+    /// Nothing was shown yet (with this distinguisher).
+    pub(super) first: bool,
 }
 
 pub struct Page {
@@ -32,8 +39,25 @@ pub struct Page {
 const PAGE: usize = 5000;
 
 impl Cursor {
-    fn new(t: &Table) -> Cursor {
-        Cursor { keys: t.sorted().into_iter().map(|d| t.key(d).to_key()).collect(), at: 0, shown: 0 }
+    pub(super) fn new(t: &Table) -> Cursor {
+        let mut keys: Vec<Key> = t.sorted().into_iter().map(|d| t.key(d).to_key()).collect();
+        if t.family == Family::Evpn {
+            // By route distinguisher, then by type.
+            keys.sort_by_cached_key(|k| if let Key::Raw(b) = k { (b.get(1..9).map(<[u8]>::to_vec), b.clone()) } else { Default::default() });
+        }
+        Cursor { keys, at: 0, shown: 0, paths: 0, rd: None, first: true }
+    }
+
+    /// Call `f` for the destinations of the next part. Returns true at the end.
+    pub(super) fn step(&mut self, tab: &Tab, mut f: impl FnMut(&mut Cursor, DestId)) -> bool {
+        let end = (self.at + PAGE).min(self.keys.len());
+        for i in self.at..end {
+            if let Some(d) = tab.t.find(self.keys[i].as_ref()) {
+                f(self, d);
+            }
+        }
+        self.at = end;
+        end == self.keys.len()
     }
 }
 
@@ -218,8 +242,14 @@ impl Engine {
             }
         }
         let f = fam.unwrap_or(Family::V4Unicast);
+        // Older form of the commands.
+        let evpn = f == Family::Evpn || r.first() == Some(&"evpn") && fam.is_none();
+        if evpn && fam.is_none() {
+            r = &r[1..];
+        }
+        let table = |want: Want<'_>, cur: &mut Option<Cursor>| self.show_table(inst, f, Style::Short, js, cur, want);
         match r {
-            ["summary"] => self.show_summary(inst, fam, js),
+            ["summary"] => self.show_summary(inst, fam.or(evpn.then_some(Family::Evpn)), js),
             ["neighbors"] | ["neighbor"] => self.live_peers().filter(|p| p.inst == inst).map(|p| self.show_neighbor(p)).collect(),
             ["neighbors" | "neighbor", a, rest @ ..] => {
                 let Some(p) = self.by_addr.get(&(inst, a.parse().unwrap_or_else(|_| crate::config::unnumbered_id(a)))) else {
@@ -227,18 +257,15 @@ impl Engine {
                 };
                 match rest {
                     [] => self.show_neighbor(self.peer(*p)),
-                    ["advertised-routes"] => self.show_advertised(inst, f, *p, cur),
-                    ["routes"] | ["received-routes"] | ["filtered-routes"] => {
-                        let want = |x: &Path| x.peer == *p && match rest[0] {
-                            "routes" => x.flags & P_FILTERED == 0,
-                            "filtered-routes" => x.flags & P_FILTERED != 0,
-                            _ => true,
-                        };
-                        self.show_table(inst, f, js, cur, |_, x| want(x))
-                    }
+                    ["advertised-routes"] => self.show_advertised(inst, f, *p, js, cur),
+                    ["routes"] => table(&|_, _, x| x.peer == *p, cur),
+                    ["received-routes"] => self.show_table(inst, f, Style::Received, js, cur, &|_, _, x| x.peer == *p),
+                    ["filtered-routes"] => self.show_table(inst, f, Style::Received, js, cur, &|_, _, x| x.peer == *p && x.flags & P_FILTERED != 0),
                     _ => "% Unknown command\n".into(),
                 }
             }
+            ["vni"] if fam.is_none() && !evpn => self.show_vrf_vni(inst, js),
+            ["vni", rest @ ..] if fam.is_none() && !evpn => self.evpn_show_tables(rest, true, js),
             ["segment-routing", "srv6"] => self.show_srv6(),
             ["update-groups"] => self.show_groups(inst),
             ["nexthop"] => {
@@ -248,28 +275,42 @@ impl Engine {
                 }
                 o
             }
-            [] => self.show_table(inst, f, js, cur, |_, _| true),
+            [] => table(&|_, _, _| true, cur),
+            ["detail" | "detail-routes"] => self.show_table(inst, f, Style::Detail, js, cur, &|_, _, _| true),
             [p, "longer-prefixes"] => match p.parse::<Prefix>() {
-                Ok(q) => self.show_table(inst, f, js, cur, |k, _| k.prefix(f).is_some_and(|x| q.contains(&x))),
+                Ok(q) => table(&|k, _, _| k.prefix(f).is_some_and(|x| q.contains(&x)), cur),
                 Err(e) => format!("% {e}\n"),
             },
-            ["community", c] => match attr::parse_community(c) {
-                Some(c) => self.show_table(inst, f, js, cur, |_, x| self.store.get(x.attr).attrs.has_community(c)),
-                None => "% Bad community\n".into(),
-            },
+            ["community", c @ .., "exact-match"] | ["community", c @ ..] if !c.is_empty() => {
+                let Some(mut l) = c.iter().map(|c| attr::parse_community(c)).collect::<Option<Vec<_>>>() else { return "% Bad community\n".into() };
+                l.sort_unstable();
+                let exact = r.last() == Some(&"exact-match");
+                let has = |a: &Attrs| if exact { a.communities().eq(l.iter().copied()) } else { l.iter().all(|c| a.has_community(*c)) };
+                table(&|_, _, x| has(&self.store.get(x.attr).attrs), cur)
+            }
+            ["large-community", c @ .., "exact-match"] | ["large-community", c @ ..] if !c.is_empty() => {
+                let Some(mut l) = c.iter().map(|c| attr::parse_lcomm(c)).collect::<Option<Vec<_>>>() else { return "% Bad large community\n".into() };
+                l.sort_unstable();
+                let exact = r.last() == Some(&"exact-match");
+                let has = |a: &Attrs| if exact { *a.lcomm == *l.concat() } else { l.iter().all(|c| a.lcomm.chunks_exact(12).any(|x| x == c)) };
+                table(&|_, _, x| has(&self.store.get(x.attr).attrs), cur)
+            }
             ["regexp", re @ ..] => match crate::policy::cisco_regex(&re.join(" ")) {
-                Ok(re) => self.show_table(inst, f, js, cur, |_, x| re.is_match(&aspath::to_string(&self.store.get(x.attr).attrs.as_path))),
+                Ok(re) => table(&|_, _, x| re.is_match(&aspath::to_string(&self.store.get(x.attr).attrs.as_path)), cur),
                 Err(e) => format!("% {e}\n"),
             },
-            [p] => self.show_route(inst, f, p, js),
+            [p] if evpn && p.contains(['.', '/', '[']) => self.show_route(inst, Family::Evpn, p, js, ""),
+            _ if evpn => self.show_evpn(inst, r, js, cur),
+            [p, only @ ("bestpath" | "multipath")] => self.show_route(inst, f, p, js, only),
+            [p] => self.show_route(inst, f, p, js, ""),
             _ => "% Unknown command\n".into(),
         }
     }
 
-    fn asn(&self, a: u32) -> String {
+    pub(super) fn asn(&self, a: u32) -> String {
         self.conf.notation.show(a)
     }
-    fn path_text(&self, a: &Attrs) -> String {
+    pub(super) fn path_text(&self, a: &Attrs) -> String {
         aspath::to_text(&a.as_path, self.conf.notation)
     }
 
@@ -363,170 +404,6 @@ impl Engine {
         let _ = writeln!(o, "  UPDATEs in {}, out {}, treated as withdraw {}", p.stats.upd_in.load(Relaxed), p.stats.upd_out.load(Relaxed), p.errors);
         let _ = writeln!(o, "  Connections dropped {}, last reset: {}", p.flaps, p.last_reset.as_deref().unwrap_or("never"));
         o.push('\n');
-        o
-    }
-
-    fn line(&self, key: &str, a: &Attrs, mark: &str) -> String {
-        let med = if a.has(attr::F_MED) { a.med.to_string() } else { String::new() };
-        let org = ["i", "e", "?"][a.origin.min(2) as usize];
-        format!("{mark:<3}{key:<20} {:<20} {med:>10} {:>6} {:>6} {} {org}\n", scope::bare(a.nexthop).to_string(), a.local_pref, a.weight, self.path_text(a))
-    }
-
-    const HEAD: &'static str = "   Network              Next Hop                 Metric LocPrf Weight Path\n";
-
-    fn mark_of(&self, tab: &Tab, d: DestId, i: usize, p: &Path) -> String {
-        let best = tab.t.dest(d).best as usize == i;
-        let mut m = String::new();
-        m.push(if p.flags & P_STALE != 0 { 'S' } else if p.flags & P_DAMPED != 0 { 'd' } else if p.flags & P_FILTERED != 0 { 'f' } else { '*' });
-        m.push(if best { '>' } else if p.flags & P_MULTIPATH != 0 { '=' } else { ' ' });
-        m
-    }
-
-    /// Call `f` for the destinations of the next part. Returns true at the end.
-    fn step(tab: &Tab, cur: &mut Option<Cursor>, mut f: impl FnMut(DestId) -> bool) -> (usize, bool) {
-        let c = cur.get_or_insert_with(|| Cursor::new(&tab.t));
-        let end = (c.at + PAGE).min(c.keys.len());
-        for k in &c.keys[c.at..end] {
-            if let Some(d) = tab.t.find(k.as_ref()) {
-                c.shown += f(d) as usize;
-            }
-        }
-        c.at = end;
-        let (shown, done) = (c.shown, end == c.keys.len());
-        if done {
-            *cur = None;
-        }
-        (shown, done)
-    }
-
-    fn show_table(&self, inst: usize, f: Family, js: bool, cur: &mut Option<Cursor>, want: impl Fn(KeyRef<'_>, &Path) -> bool) -> String {
-        let first = cur.is_none();
-        let mut any = cur.as_ref().is_some_and(|c| c.shown > 0);
-        let mut o = String::from(if !first { "" } else if js { "{" } else { Self::HEAD });
-        let Some(tab) = self.insts[inst].tabs[f.table() as usize].as_ref() else {
-            *cur = None;
-            return if js { "{}\n".into() } else { String::new() };
-        };
-        let (n, done) = Self::step(tab, cur, |d| {
-            let k = tab.t.key(d);
-            let mut list = vec![];
-            let mut first = true;
-            for (i, p) in tab.t.paths(d).iter().enumerate().filter(|(_, p)| want(k, p)) {
-                if js {
-                    list.push(self.path_json(tab, d, i, p));
-                } else {
-                    let name = if first { k.display(f) } else { String::new() };
-                    o += &self.line(&name, &self.store.get(p.attr).attrs, &self.mark_of(tab, d, i, p));
-                }
-                first = false;
-            }
-            if !list.is_empty() {
-                let _ = write!(o, "{}\n  {}: {}", if any { "," } else { "" }, json!(k.display(f)), serde_json::Value::from(list));
-                any = true;
-            }
-            !first
-        });
-        if done {
-            let _ = if js { writeln!(o, "\n}}") } else { writeln!(o, "\nDisplayed {n} routes") };
-        }
-        o
-    }
-
-    fn path_json(&self, tab: &Tab, d: DestId, i: usize, p: &Path) -> serde_json::Value {
-        let a = &self.store.get(p.attr).attrs;
-        json!({
-            "best": tab.t.dest(d).best as usize == i,
-            "multipath": p.flags & P_MULTIPATH != 0,
-            "stale": p.flags & P_STALE != 0,
-            "filtered": p.flags & P_FILTERED != 0,
-            "damped": p.flags & P_DAMPED != 0,
-            "peer": if p.peer == LOCAL { "local".into() } else { self.peer(p.peer).name() },
-            "pathId": p.path_id,
-            "nexthop": scope::bare(a.nexthop).to_string(),
-            "origin": (["IGP", "EGP", "incomplete"][a.origin.min(2) as usize]),
-            "asPath": self.path_text(a),
-            "med": a.has(attr::F_MED).then_some(a.med),
-            "localPref": a.local_pref,
-            "weight": a.weight,
-            "community": attr::comm_string(a),
-            "largeCommunity": attr::lcomm_string(a),
-            "extendedCommunity": attr::ecomm_string(a),
-            "label": (a.label != 0).then_some(a.label >> 4),
-        })
-    }
-
-    fn show_route(&self, inst: usize, f: Family, p: &str, js: bool) -> String {
-        let Some(tab) = self.insts[inst].tabs[f.table() as usize].as_ref() else { return "% Network not in table\n".into() };
-        let d = if p.contains('/') {
-            match p.parse::<Prefix>() {
-                Ok(q) if f.vpn() => tab.t.iter().find(|&d| tab.t.key(d).prefix(f) == Some(q)),
-                Ok(q) => tab.t.find_prefix(&q),
-                Err(e) => return format!("% {e}\n"),
-            }
-        } else {
-            match p.parse::<IpAddr>() {
-                Ok(a) => tab.t.lookup(a, if a.is_ipv4() { 32 } else { 128 }, |d| tab.t.dest(d).best != NO_BEST),
-                Err(_) => tab.t.iter().find(|&d| tab.t.key(d).display(f) == p),
-            }
-        };
-        let Some(d) = d else { return "% Network not in table\n".into() };
-        let paths = tab.t.paths(d);
-        if js {
-            let v: Vec<_> = paths.iter().enumerate().map(|(i, p)| self.path_json(tab, d, i, p)).collect();
-            return serde_json::to_string_pretty(&json!({ "prefix": tab.t.key(d).display(f), "paths": v })).unwrap() + "\n";
-        }
-        let mut o = format!("BGP routing table entry for {}\nPaths: {}\n", tab.t.key(d).display(f), paths.len());
-        for (i, p) in paths.iter().enumerate() {
-            let a = &self.store.get(p.attr).attrs;
-            let from = if p.peer == LOCAL { "local".into() } else { self.peer(p.peer).name() };
-            let s = self.path_text(a);
-            let _ = writeln!(o, "  {}{}", if s.is_empty() { "Local" } else { &s }, match self.mark_of(tab, d, i, p).as_bytes()[1] { b'>' => ", best", b'=' => ", multipath", _ => "" });
-            let _ = writeln!(o, "    {} from {from}, age {}", scope::bare(a.nexthop), uptime((self.now() - p.time) as u64));
-            let _ = write!(o, "      Origin {}, localpref {}, weight {}", ["IGP", "EGP", "incomplete"][a.origin.min(2) as usize], a.local_pref, a.weight);
-            if a.has(attr::F_MED) {
-                let _ = write!(o, ", metric {}", a.med);
-            }
-            for (fl, n) in [(P_STALE, "stale"), (P_FILTERED, "filtered"), (P_DAMPED, "damped")] {
-                if p.flags & fl != 0 {
-                    let _ = write!(o, ", {n}");
-                }
-            }
-            o.push('\n');
-            for (n, v) in [("Community", attr::comm_string(a)), ("Large Community", attr::lcomm_string(a)), ("Extended Community", attr::ecomm_string(a))] {
-                if !v.is_empty() {
-                    let _ = writeln!(o, "      {n}: {v}");
-                }
-            }
-            if let Some(g) = a.x().originator {
-                let c: Vec<String> = a.x().cluster.chunks_exact(4).map(|c| Ipv4Addr::from(<[u8; 4]>::try_from(c).unwrap()).to_string()).collect();
-                let _ = writeln!(o, "      Originator: {}, Cluster list: {}", Ipv4Addr::from(g), c.join(" "));
-            }
-        }
-        o
-    }
-
-    fn show_advertised(&self, inst: usize, f: Family, id: PeerId, cur: &mut Option<Cursor>) -> String {
-        let tab = self.insts[inst].tabs[f.table() as usize].as_ref();
-        let group = tab.and_then(|t| Some((t, t.groups.iter().find(|g| g.members.iter().any(|m| m.id == id))?)));
-        let mut o = String::from(if cur.is_none() { Self::HEAD } else { "" });
-        let Some((tab, g)) = group else {
-            *cur = None;
-            return String::new();
-        };
-        let v = self.view(inst, f.table(), tab);
-        let (n, done) = Self::step(tab, cur, |d| {
-            let mut any = false;
-            for (_, e) in g.entries(d).into_iter().filter(|x| x.1.src != id) {
-                if let Some(a) = v.export(g, &g.p, d, e) {
-                    o += &self.line(&tab.t.key(d).display(f), &a, "*>");
-                    any = true;
-                }
-            }
-            any
-        });
-        if done {
-            let _ = writeln!(o, "\nTotal number of prefixes {n}");
-        }
         o
     }
 

@@ -3,10 +3,12 @@
 //!
 //!   frr-bgpd -f bgpd.conf [--socket PATH] [--port N] [--listen ADDR]...
 //!           [--locator NAME,PREFIX,BLOCK,NODE,FUNCTION[,usid]]...
+//!           [--vni VNI,ADDRESS[,VRF[,l3]]]... [--host VNI,MAC[,IP]]...
 //!   frr-bgpd --socket PATH -c "show bgp summary"      send a command
 
 use frr_bgp::daemon::{self, Bgp};
 use frr_bgp::session::Options;
+use rib_api::RibEvent;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -26,7 +28,7 @@ fn run() -> Result<(), String> {
     let mut opt = Options::default();
     let mut cmds: Vec<String> = vec![];
     let mut listen = vec![];
-    let mut locators = vec![];
+    let mut events = vec![];
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut v = || it.next().ok_or(format!("{a} needs a value"));
@@ -35,7 +37,9 @@ fn run() -> Result<(), String> {
             "--socket" => socket = v()?,
             "--port" | "-p" => opt.port = v()?.parse().map_err(|_| "bad port")?,
             "--listen" | "-l" => listen.push(v()?.parse().map_err(|_| "bad address")?),
-            "--locator" => locators.push(locator(&v()?).ok_or("bad locator")?),
+            "--locator" => events.push(locator(&v()?).ok_or("bad locator")?),
+            "--vni" => vni(&v()?, &mut events).ok_or("bad VNI")?,
+            "--host" => events.extend(host(&v()?).ok_or("bad host")?),
             "-c" => cmds.push(v()?),
             _ => return Err(format!("unknown option {a}")),
         }
@@ -58,7 +62,7 @@ fn run() -> Result<(), String> {
         Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?,
         None => String::new(),
     };
-    let (bgp, warn) = Bgp::start(daemon::Options { config, sessions: opt, locators, ..Default::default() })?;
+    let (bgp, warn) = Bgp::start(daemon::Options { config, sessions: opt, events, ..Default::default() })?;
     for w in warn {
         eprintln!("not supported, ignored: {w}");
     }
@@ -88,17 +92,47 @@ fn run() -> Result<(), String> {
 }
 
 /// NAME,PREFIX, then the lengths of block, node and function, and `usid`.
-fn locator(s: &str) -> Option<rib_api::Locator> {
+fn locator(s: &str) -> Option<RibEvent> {
     let f: Vec<&str> = s.split(',').collect();
     let n = |i: usize| f.get(i)?.parse().ok();
-    Some(rib_api::Locator {
+    Some(RibEvent::Locator(rib_api::Locator {
         name: f.first()?.to_string(),
         prefix: f.get(1)?.parse().ok()?,
         block_len: n(2)?,
         node_len: n(3)?,
         func_len: n(4)?,
         usid: f.get(5) == Some(&"usid"),
-    })
+    }))
+}
+
+/// The network's MAC address is 02:00:00:00:02:VNI.
+fn vni(s: &str, events: &mut Vec<RibEvent>) -> Option<()> {
+    let f: Vec<&str> = s.split(',').collect();
+    let vni: u32 = f.first()?.parse().ok()?;
+    let mut vrf = rib_api::VrfId::DEFAULT;
+    if let Some(name) = f.get(2) {
+        let known = events.iter().find_map(|e| if let RibEvent::Vrf(v) = e { (v.name == *name).then_some(v.id) } else { None });
+        vrf = known.unwrap_or_else(|| {
+            let id = rib_api::VrfId(1000 + events.len() as u32);
+            events.push(RibEvent::Vrf(rib_api::VrfInfo { id, name: name.to_string(), table: id.0, router_id: None }));
+            id
+        });
+    }
+    let (l3, local_vtep) = (f.get(3) == Some(&"l3"), Some(f.get(1)?.parse().ok()?));
+    events.push(RibEvent::Vni(rib_api::VniInfo { vni, l3, up: true, vrf, local_vtep, svi: 0, router_mac: Some([2, 0, 0, 0, 2, vni as u8]) }));
+    Some(())
+}
+
+/// A host's MAC address, and then with its IP address.
+fn host(s: &str) -> Option<Vec<RibEvent>> {
+    let f: Vec<&str> = s.split(',').collect();
+    let (vni, mac) = (f.first()?.parse().ok()?, frr_bgp::config::parse_octets(f.get(1)?)?);
+    let mut ips = vec![None];
+    if let Some(a) = f.get(2) {
+        ips.push(Some(a.parse().ok()?));
+    }
+    let event = |ip| RibEvent::LocalMac(rib_api::LocalMac { vni, mac, ip, flags: Default::default(), seq: 0, esi: None });
+    Some(ips.into_iter().map(event).collect())
 }
 
 /// Run `f` once on SIGINT or SIGTERM.
