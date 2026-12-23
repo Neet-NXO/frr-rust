@@ -463,9 +463,7 @@ impl Engine {
             self.dirty = true;
         }
         let ident = x.ident(v3);
-        if x.helper.is_none() {
-            self.timers.set(T::Inactive(i, n), self.now + dead);
-        }
+        self.timers.set(T::Inactive(i, n), self.now + dead);
         if first {
             self.set_state(i, n, NbrState::Init, "hello received");
             // Answer at once instead of at the next interval.
@@ -481,11 +479,17 @@ impl Engine {
         } else if x.state >= NbrState::TwoWay && x.helper.is_none() {
             self.one_way(i, n);
         }
-        let f = &self.ifs[&i];
-        if !f.multi_access() || !f.nbrs.contains_key(&n) {
+        let (me, restarting) = (self.rid, self.restarting);
+        let Some(f) = self.ifs.get_mut(&i) else { return Ok(()) };
+        // No elections because of a neighbor that restarts.
+        if !f.multi_access() || f.nbrs.get(&n).is_none_or(|x| x.helper.is_some()) {
             return Ok(());
         }
         if f.state == IfState::Waiting {
+            if restarting && dr != 0 && dr == f.ident(v3, me) {
+                // So we were before the restart.
+                f.dr = dr;
+            }
             // Somebody has already elected, or the time is over.
             if seen && (bdr == ident || dr == ident && bdr == 0) {
                 self.elect(i);

@@ -1,7 +1,8 @@
 //! OSPF as modules of the single process: configuration, sockets and services.
 
 use crate::conf::{compile, BfdConf, Conf, SCHEMA};
-use crate::engine::{Engine, Out};
+use crate::engine::{Engine, Out, T};
+use crate::gr;
 use bfd_api::{Bfd, SessionKey, SessionParams};
 use filter::Filters;
 use igp::cfg::{Schema, Tree};
@@ -9,13 +10,17 @@ use igp::inst::{BfdSessions, Inst, Protocol};
 use igp::rt::{self, Handle};
 use igp::sock::OspfSocket;
 use igp::timer::Ms;
+use ldp_api::LdpSync;
 use module_api::{Command, ConfigLine, Context, Instance, Module, Section};
 use rib_api::*;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::IpAddr;
 use std::os::fd::RawFd;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 /// `router ospf`.
 pub struct Ospf;
@@ -91,10 +96,25 @@ impl Protocol for Version {
         Proc::new(self.v3, ctx, h)
     }
     fn watch(&self, ctx: &Context, h: &Handle<Proc>) -> Vec<module_api::Subscription> {
-        let h = h.clone();
-        vec![ctx.services().watch::<dyn Bfd>(move |b| {
-            let _ = h.post(move |p: &mut Proc, _| p.set_bfd(b));
-        })]
+        let (b, l) = (h.clone(), h.clone());
+        let mut out = vec![ctx.services().watch::<dyn Bfd>(move |s| {
+            let _ = b.post(move |p: &mut Proc, _| p.set_bfd(s));
+        })];
+        if !self.v3 {
+            // Ends with the next service, or with the module.
+            let watching: Mutex<Option<Box<dyn Send + Sync>>> = Mutex::new(None);
+            out.push(ctx.services().watch::<dyn LdpSync>(move |s| {
+                let _ = l.post(|p: &mut Proc, now| std::mem::take(&mut p.synced).into_iter().for_each(|i| p.ldp_sync(i, false, now)));
+                let sink = l.clone();
+                let w = s.map(|s| {
+                    s.watch(Box::new(move |i, up| {
+                        let _ = sink.post(move |p: &mut Proc, now| p.ldp_sync(i, up, now));
+                    }))
+                });
+                *watching.lock().unwrap_or_else(PoisonError::into_inner) = w;
+            }));
+        }
+        out
     }
     fn apply(p: &mut Proc, confs: Vec<Conf>, now: Ms) {
         p.confs = confs;
@@ -105,13 +125,27 @@ impl Protocol for Version {
         let r = match w {
             [v @ ("show" | "clear"), "ip", "ospf", r @ ..] if !v3 => [&[*v], r].concat(),
             [v @ ("show" | "clear"), "ipv6", "ospf6", r @ ..] if v3 => [&[*v], r].concat(),
+            ["graceful-restart", "prepare", x, "ospf"] if *x == if v3 { "ipv6" } else { "ip" } => vec!["prepare"],
             ["debug", x, ..] | ["no", "debug", x, ..] if *x == if v3 { "ospf6" } else { "ospf" } => vec![],
             _ => return None,
         };
         Some(r.into_iter().map(str::to_string).collect())
     }
     fn run(p: &mut Proc, w: &[&str], now: Ms) -> Option<String> {
-        if w[0] == "show" { p.show(&w[1..], now) } else { p.clear(&w[1..], now) }
+        match w[0] {
+            "show" => p.show(&w[1..], now),
+            "prepare" => {
+                if let Some(m) = p.members.iter().find(|m| !m.e.can_restart()) {
+                    return Some(format!("% Can't start graceful restart: opaque capability not enabled (VRF {})\n\n", m.name.1));
+                }
+                p.prepare(now);
+                Some(String::new())
+            }
+            _ => p.clear(&w[1..], now),
+        }
+    }
+    fn restarting(p: &mut Proc, now: Ms) {
+        p.prepare(now);
     }
 }
 
@@ -120,6 +154,8 @@ pub struct Member {
     pub name: (u16, String),
     pub e: Engine,
     socks: BTreeMap<u32, OspfSocket>,
+    /// All that it knows is in the RIB.
+    swept: bool,
 }
 
 /// Everything on the protocol's thread.
@@ -134,7 +170,51 @@ pub struct Proc {
     pub members: Vec<Member>,
     subscribed: BTreeSet<Proto>,
     bfd: BfdSessions,
+    /// Links on which LDP is ready.
+    synced: BTreeSet<u32>,
     buf: Vec<u8>,
+    /// Where to note that we may be back soon.
+    file: PathBuf,
+    /// What the file says.
+    noted: BTreeMap<String, Note>,
+    /// The file as our predecessor left it.
+    before: BTreeMap<String, Note>,
+    /// We take the place of another instance.
+    again: bool,
+    started: Ms,
+}
+
+/// About the graceful restart of an instance.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Note {
+    /// The grace period in seconds.
+    period: u32,
+    /// Its end in Unix time, if the neighbors have been told.
+    until: Option<i64>,
+}
+
+fn read_notes(p: &Path) -> BTreeMap<String, Note> {
+    let v: Value = std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let one = |v: &Value| Some(Note { period: v["gracePeriod"].as_u64()?.try_into().ok()?, until: v["timestamp"].as_i64() });
+    v["instances"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), one(v)?))).collect()
+}
+
+fn write_notes(p: &Path, notes: &BTreeMap<String, Note>) -> io::Result<()> {
+    if notes.is_empty() {
+        return std::fs::remove_file(p).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) });
+    }
+    let one = |n: &Note| match n.until {
+        Some(t) => json!({"gracePeriod": n.period, "timestamp": t}),
+        None => json!({"gracePeriod": n.period}),
+    };
+    let all: serde_json::Map<String, Value> = notes.iter().map(|(k, n)| (k.clone(), one(n))).collect();
+    let new = p.with_extension("new");
+    std::fs::write(&new, json!({"instances": all}).to_string())?;
+    std::fs::rename(new, p)
+}
+
+fn key(name: &(u16, String)) -> String {
+    if name.0 == 0 { name.1.clone() } else { format!("{} {}", name.0, name.1) }
 }
 
 fn unix_ms() -> i64 {
@@ -144,11 +224,13 @@ fn unix_ms() -> i64 {
 impl Proc {
     fn new(v3: bool, ctx: &Context, handle: Handle<Proc>) -> io::Result<Proc> {
         let h = handle.clone();
+        let file = ctx.state_dir().join(format!("{}-restart.json", ctx.module()));
         let rib = ctx.connect_rib(if v3 { Proto::Ospf6 } else { Proto::Ospf }, Box::new(move |ev| h.rib_event(ev))).map_err(io::Error::other)?;
         rib.subscribe(Subscription { interfaces: true, vrfs: true, ..Default::default() }).map_err(io::Error::other)?;
         Ok(Proc {
             v3, rib, handle, wall: 0, links: BTreeMap::new(), vrfs: BTreeMap::new(), confs: vec![], members: vec![],
-            subscribed: BTreeSet::new(), bfd: BfdSessions::default(), buf: vec![0; 65536],
+            subscribed: BTreeSet::new(), bfd: BfdSessions::default(), synced: BTreeSet::new(), buf: vec![0; 65536],
+            before: read_notes(&file), file, noted: BTreeMap::new(), again: ctx.restarted(), started: 0,
         })
     }
 
@@ -156,6 +238,7 @@ impl Proc {
     fn sync(&mut self, now: Ms) {
         if self.wall == 0 {
             self.wall = unix_ms() - now as i64;
+            self.started = now;
         }
         let vrfs = &self.vrfs;
         let confs = &self.confs;
@@ -165,6 +248,7 @@ impl Proc {
         self.members = keep;
         for mut m in gone {
             m.e.now = now;
+            m.e.prepared = None;
             m.e.stop();
             self.act(&mut m);
             let mut b = RouteBatch::new(m.e.vrf);
@@ -179,8 +263,10 @@ impl Proc {
                 Some(i) => i,
                 None => {
                     let mut e = Engine::new(self.v3, vrf.id, now, self.wall, unix_ms() as u64 ^ (c.instance as u64) << 40 ^ (vrf.id.0 as u64) << 20);
+                    e.ldp_ready = self.synced.clone();
                     e.set_auto_rid(vrf.router_id.map_or(0, u32::from));
-                    self.members.push(Member { name, e, socks: BTreeMap::new() });
+                    self.resume(&name, &c, &mut e);
+                    self.members.push(Member { name, e, socks: BTreeMap::new(), swept: false });
                     fresh = true;
                     self.members.len() - 1
                 }
@@ -197,6 +283,68 @@ impl Proc {
             fresh |= !m.e.redist_protos().is_subset(&before);
         }
         self.subscribe(fresh);
+        self.note();
+    }
+
+    /// Go on where our predecessor stopped, if its neighbors wait for us.
+    fn resume(&mut self, name: &(u16, String), c: &Conf, e: &mut Engine) {
+        let now = e.now;
+        if self.again {
+            // Without graceful restart the RIB keeps the old routes for a while too.
+            e.timers.set(T::Sweep, now + 60_000);
+        }
+        let Some(period) = c.gr.restart else { return };
+        let known = self.before.remove(&key(name));
+        if now > self.started + 30_000 || !(self.v3 || c.opaque) {
+            return;
+        }
+        match known {
+            Some(Note { until: Some(t), period }) => {
+                let left = t * 1000 - unix_ms();
+                if left > 0 {
+                    e.enter_restart(period, left as Ms, gr::SOFTWARE);
+                }
+            }
+            // It had no time to say goodbye.
+            Some(n) => e.enter_restart(n.period, n.period as Ms * 1000, gr::UNKNOWN),
+            None if self.again => e.enter_restart(period, period as Ms * 1000, gr::UNKNOWN),
+            None => {}
+        }
+        if let Some(r) = e.restart {
+            // Not before the routes are complete.
+            e.timers.set(T::Sweep, r.until + 60_000);
+        }
+    }
+
+    /// Keep the file up to date.
+    fn note(&mut self) {
+        let wall = self.wall;
+        let one = |m: &Member| {
+            let until = m.e.prepared.filter(|_| m.e.is_prepared()).map(|p| (p.until as i64 + wall) / 1000);
+            Some((key(&m.name), Note { period: m.e.conf.gr.restart?, until }))
+        };
+        let want: BTreeMap<String, Note> = self.members.iter().filter_map(one).collect();
+        if want != self.noted {
+            if let Err(e) = write_notes(&self.file, &want) {
+                module_api::warn!("{}: {e}", self.file.display());
+            }
+            self.noted = want;
+        }
+    }
+
+    /// Tell the neighbors that we will be back soon.
+    fn prepare(&mut self, now: Ms) {
+        for mut m in std::mem::take(&mut self.members) {
+            m.e.now = now;
+            m.e.prepare_restart();
+            self.act(&mut m);
+            self.members.push(m);
+        }
+        self.note();
+        // The RIB has to keep the routes for as long.
+        if let Some(t) = self.members.iter().filter_map(|m| m.e.prepared).map(|p| p.period).max() {
+            let _ = self.rib.hold_routes(Duration::from_secs(t.max(300) as u64));
+        }
     }
 
     fn subscribe(&mut self, again: bool) {
@@ -237,6 +385,7 @@ impl Proc {
                 Out::Labels(l) => {
                     let _ = self.rib.set_labels(l);
                 }
+                Out::Sweep => m.swept = true,
                 Out::Bfd { ifindex, local, peer, conf } => self.session(m.e.vrf, ifindex, local, peer, conf),
             }
         }
@@ -275,6 +424,14 @@ impl Proc {
         self.bfd.service(if self.v3 { "ospf6" } else { "ospf" }, b, move |k| {
             let _ = h.post(move |p: &mut Proc, now| p.bfd_down(k, now));
         });
+    }
+
+    fn ldp_sync(&mut self, ifindex: u32, up: bool, now: Ms) {
+        if up { self.synced.insert(ifindex) } else { self.synced.remove(&ifindex) };
+        for m in &mut self.members {
+            m.e.now = now;
+            m.e.ldp_synced(ifindex, up);
+        }
     }
 
     fn bfd_down(&mut self, k: SessionKey, now: Ms) {
@@ -322,6 +479,10 @@ impl rt::Engine for Proc {
                 self.act(&mut m);
             }
             self.members.push(m);
+        }
+        if self.members.iter().any(|m| m.swept) && self.members.iter().all(|m| m.swept || !m.e.timers.active(T::Sweep)) {
+            self.members.iter_mut().for_each(|m| m.swept = false);
+            let _ = self.rib.sweep();
         }
     }
 
@@ -396,6 +557,11 @@ impl rt::Engine for Proc {
             m.e.now = now;
             m.e.stop();
             self.act(&mut m);
+            if !m.e.is_prepared() {
+                self.noted.remove(&key(&m.name));
+            }
         }
+        // What is left tells our successor what to expect.
+        let _ = write_notes(&self.file, &self.noted);
     }
 }

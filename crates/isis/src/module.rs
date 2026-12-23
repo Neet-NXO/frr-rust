@@ -202,6 +202,10 @@ pub struct Proc {
     /// Interfaces on which LDP is ready.
     synced: BTreeSet<u32>,
     buf: Vec<u8>,
+    /// After a restart: when the RIB may forget what is still missing. IS-IS itself
+    /// has no graceful restart, as in FRR.
+    again: bool,
+    sweep: Option<Ms>,
 }
 
 fn unix_ms() -> i64 {
@@ -216,6 +220,7 @@ impl Proc {
         Ok(Proc {
             fabric, hostname: system_name(), rib, handle, wall: 0, links: BTreeMap::new(), vrfs: BTreeMap::new(), confs: vec![], members: vec![],
             subscribed: BTreeSet::new(), bfd: BfdSessions::default(), synced: BTreeSet::new(), buf: vec![0; 65536],
+            again: ctx.restarted(), sweep: None,
         })
     }
 
@@ -223,6 +228,7 @@ impl Proc {
     fn sync(&mut self, now: Ms) {
         if self.wall == 0 {
             self.wall = unix_ms() - now as i64;
+            self.sweep = self.again.then_some(now + 60_000);
         }
         let (vrfs, confs) = (&self.vrfs, &self.confs);
         let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.members)
@@ -362,10 +368,14 @@ impl rt::Engine for Proc {
             }
             self.members.push(m);
         }
+        if self.sweep.is_some_and(|t| t <= now) {
+            self.sweep = None;
+            let _ = self.rib.sweep();
+        }
     }
 
     fn deadline(&self) -> Option<Ms> {
-        self.members.iter().filter_map(|m| m.e.deadline()).min()
+        self.members.iter().filter_map(|m| m.e.deadline()).chain(self.sweep).min()
     }
 
     fn rib_event(&mut self, ev: RibEvent, now: Ms) {

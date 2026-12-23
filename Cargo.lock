@@ -393,6 +393,7 @@ dependencies = [
  "bfd-api",
  "filter",
  "igp",
+ "ldp-api",
  "libc",
  "module-api",
  "rib-api",

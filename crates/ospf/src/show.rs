@@ -193,6 +193,7 @@ pub fn show(ms: &mut [Member], a: &[&str], now: Ms) -> Option<String> {
             ["database", r @ ..] => database(e, r, a.json, &mut o, &mut j)?,
             ["summary-address", ..] => aggregates(e, a.words.len() > 1, &mut o, &mut j),
             ["graceful-restart", "helper", ..] => helper(e, a.words.len() > 2, &mut o, &mut j),
+            ["mpls", "ldp-sync", r @ ..] => ldp_sync(e, r, &mut o, &mut j)?,
             ["statistics"] => {
                 let _ = writeln!(o, "{:#?}", e.stats);
             }
@@ -343,6 +344,13 @@ fn general(e: &Engine, instance: u16, o: &mut String, j: &mut Map<String, Value>
         let (t, k) = if c.log_adj_detail { ("All adjacency", "adjacencyChangesLoggedAll") } else { ("Adjacency", "adjacencyChangesLogged") };
         let _ = writeln!(o, " {t} changes are logged");
         j.insert(k.into(), json!(true));
+    }
+    if let Some(l) = c.ldp_sync {
+        let hold = l.holddown.unwrap_or(0);
+        o.push_str(" MPLS LDP-IGP Sync is enabled\n");
+        let _ = if hold == 0 { writeln!(o, " MPLS LDP-IGP Sync holddown timer is disabled") } else { writeln!(o, " MPLS LDP-IGP Sync holddown timer {hold} sec") };
+        j.insert("mplsLdpIgpSyncEnabled".into(), json!(true));
+        j.insert("mplsLdpIgpSyncHolddown".into(), json!(hold));
     }
     let mut areas = Map::new();
     for (id, a) in &e.areas {
@@ -506,7 +514,7 @@ fn interface(e: &Engine, i: IfId, f: &Iface, o: &mut String, j: &mut Map<String,
         o,
         "  Internet Address {addr}/{}, {kind} {dest}, Area {area}\n  MTU mismatch detection: {}\n  Router ID {}, Network Type {}, Cost: {}\n  \
          Transmit Delay is {} sec, State {}, Priority {}\n",
-        f.plen, yes(ignore), ip4(e.rid), net_type(f.kind), f.cost, f.delay(), if_state(f.state), f.prio()
+        f.plen, yes(ignore), ip4(e.rid), net_type(f.kind), f.metric(), f.delay(), if_state(f.state), f.prio()
     );
     let opaque = f.params.no_opaque != Some(true);
     if !opaque {
@@ -522,7 +530,7 @@ fn interface(e: &Engine, i: IfId, f: &Iface, o: &mut String, j: &mut Map<String,
         j.insert("mtuMismatchDetect".into(), json!(true));
     }
     for (k, v) in obj(json!({
-        "routerId": ip4(e.rid).to_string(), "networkType": net_type(f.kind), "cost": f.cost, "transmitDelaySecs": f.delay(),
+        "routerId": ip4(e.rid).to_string(), "networkType": net_type(f.kind), "cost": f.metric(), "transmitDelaySecs": f.delay(),
         "state": if_state(f.state), "priority": f.prio(), "opaqueCapable": opaque,
     })) {
         j.insert(k, v);
@@ -754,6 +762,14 @@ fn neighbor(e: &Engine, i: IfId, f: &Iface, x: NbrId, n: &Nbr, o: &mut String) -
             o.push_str("None\n");
             j.insert("grHelperStatus".into(), json!("None"));
         }
+    }
+    if let Some(w) = n.refused {
+        let _ = writeln!(o, "      Helper rejected reason: {w}.");
+        j.insert("helperRejectReason".into(), json!(w));
+    }
+    if let Some(w) = n.helped {
+        let _ = writeln!(o, "      Last helper exit reason: {w}.");
+        j.insert("helperExitReason".into(), json!(w));
     }
     o.push('\n');
     Value::Object(j)
@@ -1201,12 +1217,14 @@ fn aggregates(e: &Engine, detail: bool, o: &mut String, j: &mut Map<String, Valu
 
 pub fn helper(e: &Engine, detail: bool, o: &mut String, j: &mut Map<String, Value>) {
     let g = &e.conf.gr;
+    let onoff = |x| if x { "enabled" } else { "disabled" };
+    if !e.v3 {
+        let _ = write!(o, "\n       OSPF Router with ID ({})\n\n", ip4(e.rid));
+    }
     let _ = write!(
         o,
-        "       OSPF Router with ID ({})\n\n Graceful restart helper support {}.\n Strict LSA check is {}.\n Helper supported for {}.\n \
-         Supported Graceful restart interval: {}(in seconds).\n",
-        ip4(e.rid), if g.helper { "enabled" } else { "disabled" }, if g.strict { "enabled" } else { "disabled" },
-        if g.planned_only { "Planned Restarts Only" } else { "Planned and Unplanned Restarts" }, g.max_grace
+        " Graceful restart helper support {}.\n Strict LSA check is {}.\n Helper supported for {}.\n Supported Graceful restart interval: {}(in seconds).\n",
+        onoff(g.helper), onoff(g.strict), if g.planned_only { "planned restarts only" } else { "Planned and Unplanned Restarts" }, g.max_grace
     );
     for (k, v) in obj(json!({
         "routerId": ip4(e.rid).to_string(), "helperSupport": if g.helper { "Enabled" } else { "Disabled" },
@@ -1216,30 +1234,100 @@ pub fn helper(e: &Engine, detail: bool, o: &mut String, j: &mut Map<String, Valu
         j.insert(k, v);
     }
     if !g.helper_only.is_empty() {
-        o.push_str("\n Enable Router list:\n   ");
+        o.push_str(" Enable Router list:\n   ");
         for r in &g.helper_only {
-            let _ = write!(o, "{}, ", ip4(*r));
+            let _ = write!(o, "{:<6},", ip4(*r).to_string());
         }
         o.push_str("\n\n");
-        j.insert("enabledRouterIds".into(), json!(g.helper_only.iter().map(|r| json!({"routerId": ip4(*r).to_string()})).collect::<Vec<_>>()));
+    }
+    if let Some(w) = e.last_helped {
+        let _ = writeln!(o, " Last Helper exit Reason :{w}");
+        j.insert("lastExitReason".into(), json!(w));
     }
     let list: Vec<(&Iface, &Nbr, &Helper)> = e.ifs.values().flat_map(|f| f.nbrs.values().filter_map(move |n| Some((f, n, n.helper.as_ref()?)))).collect();
-    if !list.is_empty() {
-        let _ = writeln!(o, "\n Number of Active neighbours in graceful restart: {}", list.len());
+    if list.is_empty() {
+        o.push('\n');
+    } else {
+        let _ = writeln!(o, " Number of Active neighbours in graceful restart: {}", list.len());
         j.insert("activeRestarterCnt".into(), json!(list.len()));
-        let mut v = vec![];
-        for (i, (f, n, h)) in list.iter().enumerate() {
-            let left = h.until.saturating_sub(e.now) / 1000;
-            if detail {
-                let _ = write!(
-                    o,
-                    " Neighbour {} :\n   Address : {}\n   Routerid : {}\n   Received Grace period : {}(in seconds).\n   Actual Grace period : {}(in seconds)\n   \
-                     Remaining GraceTime:{left}(in seconds).\n   Graceful Restart reason: {}.\n",
-                    i + 1, n.addr, ip4(n.rid), h.period, h.period, reason(h.reason)
-                );
-            }
-            v.push(json!({"nbrAddr": n.addr.to_string(), "routerId": ip4(n.rid).to_string(), "ifaceName": f.name, "graceInterval": h.period, "remainGracetime": left, "restartReason": reason(h.reason)}));
-        }
-        j.insert("neighbors".into(), json!(v));
     }
+    if !g.helper_only.is_empty() {
+        j.insert("enabledRouterIds".into(), json!(g.helper_only.iter().map(|r| json!({"routerId": ip4(*r).to_string()})).collect::<Vec<_>>()));
+    }
+    if !detail {
+        return;
+    }
+    let mut v = Map::new();
+    for (i, (f, n, h)) in list.iter().enumerate() {
+        let left = h.until.saturating_sub(e.now) / 1000;
+        let _ = writeln!(o, " Neighbour {} :", i + 1);
+        if !e.v3 {
+            let _ = writeln!(o, "   Address  : {}", n.addr);
+        }
+        let _ = write!(
+            o,
+            "   Routerid : {}\n   Received Grace period : {}(in seconds).\n   Actual Grace period : {}(in seconds)\n   \
+             Remaining GraceTime:{left}(in seconds).\n   Graceful Restart reason: {}.\n\n",
+            ip4(n.rid), h.period, h.actual, reason(h.reason)
+        );
+        let mut x = Map::new();
+        if !e.v3 {
+            x.insert("srcAddr".into(), json!(f.addr.to_string()));
+        }
+        x.extend(obj(json!({
+            "routerid": ip4(n.rid).to_string(), "recvdGraceInterval": h.period, "actualGraceInterval": h.actual, "remainGracetime": left,
+            "restartReason": reason(h.reason),
+        })));
+        v.insert(if e.v3 { format!("{}%{}", ip4(n.rid), f.name) } else { n.addr.to_string() }, Value::Object(x));
+    }
+    j.insert("neighbors".into(), Value::Object(v));
+}
+
+fn ldp_sync(e: &Engine, a: &[&str], o: &mut String, j: &mut Map<String, Value>) -> Option<()> {
+    let name = match a {
+        [] | ["interface", "all"] => None,
+        ["interface", n] => Some(*n),
+        _ => return None,
+    };
+    let mut links: Vec<_> = e.links.values().filter(|l| name.is_none_or(|n| l.name == n)).collect();
+    links.sort_by_key(|l| &l.name);
+    for l in links {
+        let mut any = false;
+        for (i, f) in e.ifs.iter().filter(|(_, f)| f.ifindex == l.ifindex && f.vlink.is_none()) {
+            any = true;
+            let (on, hold) = e.ldp_conf(f);
+            if f.kind == NetType::Loopback {
+                j.insert(l.name.clone(), json!({}));
+                continue;
+            }
+            // Nothing is known of it as long as nobody asks for it.
+            if !on && e.conf.ldp_sync.is_none() && f.params.ldp_sync.is_none() {
+                continue;
+            }
+            let _ = write!(o, "{:<10}\n  LDP-IGP Synchronization enabled: {}\n  Holddown timer in seconds: {hold}\n", l.name, if on { "yes" } else { "no" });
+            let mut x = Map::new();
+            x.insert("ldpIgpSyncEnabled".into(), json!(on));
+            x.insert("holdDownTimeInSec".into(), json!(hold));
+            let state = match f.ldp {
+                LdpSync::Done => "Sync achieved",
+                LdpSync::Waiting(None) => "Sync not achieved",
+                LdpSync::Waiting(Some(_)) => {
+                    let left = e.timers.get(T::Ldp(*i)).unwrap_or(e.now).saturating_sub(e.now);
+                    let _ = writeln!(o, "  Holddown timer is running {} remaining", span(left));
+                    x.insert("ldpIgpSyncTimeRemainInMsec".into(), json!(left));
+                    "Holding down until Sync"
+                }
+                LdpSync::Off if f.kind != NetType::P2p => "Sync not required: non-p2p link",
+                LdpSync::Off => "Sync not required",
+            };
+            let _ = writeln!(o, "  State: {state}");
+            x.insert("ldpIgpSyncState".into(), json!(state));
+            j.insert(l.name.clone(), Value::Object(x));
+        }
+        let up = l.admin_up && l.oper_up;
+        if !any && (name.is_some() || !up) {
+            let _ = writeln!(o, "{}\n  {}", l.name, if up { "OSPF not enabled" } else { "Interface down" });
+        }
+    }
+    Some(())
 }

@@ -27,6 +27,8 @@ pub enum Out {
     Bfd { ifindex: u32, local: IpAddr, peer: IpAddr, conf: Option<BfdConf> },
     /// Labels, for segment routing: the whole new state of those that changed.
     Labels(Vec<(u32, Option<rib_api::LabelAction>)>),
+    /// The RIB may forget what our predecessor had installed.
+    Sweep,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -52,6 +54,14 @@ pub enum T {
     GrEnd,
     Aggregate,
     Purge,
+    /// Announce our restart again.
+    Grace(IfId),
+    /// Our restart: do not wait for adjacencies that will not come.
+    GrCheck,
+    /// By now we have all the routes that there are.
+    Sweep,
+    /// Do not wait any longer for LDP.
+    Ldp(IfId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -114,12 +124,17 @@ pub struct Nbr {
     pub conf: Option<NbrConf>,
     /// We help it restart: until then, and why.
     pub helper: Option<Helper>,
+    /// Why we last stopped helping, or did not begin.
+    pub helped: Option<&'static str>,
+    pub refused: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Helper {
     pub until: Ms,
+    /// In seconds: as asked for, and as granted.
     pub period: u32,
+    pub actual: u32,
     pub reason: u8,
 }
 
@@ -128,7 +143,7 @@ impl Nbr {
         Nbr {
             rid, addr, state: NbrState::Down, prio: 0, dr: 0, bdr: 0, options: 0, iface_id: 0, dd_seq: 0, master: false,
             last_dd: (0, 0, 0), dd_sent: vec![], summary: vec![], peer_more: true, requests: BTreeMap::new(), asked: None, rxmt: BTreeMap::new(),
-            crypt_seq: 0, changes: 0, resent: 0, regressed: None, full_since: 0, last_change: 0, bfd: false, conf: None, helper: None,
+            crypt_seq: 0, changes: 0, resent: 0, regressed: None, full_since: 0, last_change: 0, bfd: false, conf: None, helper: None, helped: None, refused: None,
         }
     }
     /// How hello packets name it as designated router.
@@ -138,6 +153,15 @@ impl Nbr {
             _ => self.rid,
         }
     }
+}
+
+/// Whether labels for the neighbor are awaited (RFC 5443).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LdpSync {
+    Off,
+    /// At most until then. In the meantime the link has the highest metric.
+    Waiting(Option<Ms>),
+    Done,
 }
 
 pub struct Iface {
@@ -172,7 +196,7 @@ pub struct Iface {
     pub tx: [u64; 5],
     /// Has joined AllSPFRouters, AllDRouters.
     pub groups: (bool, bool),
-    pub ldp_wait: bool,
+    pub ldp: LdpSync,
 }
 
 impl Iface {
@@ -187,6 +211,10 @@ impl Iface {
     }
     pub fn retransmit(&self) -> Ms {
         self.params.retransmit.unwrap_or(5) as Ms * 1000
+    }
+    /// What we tell others that it costs.
+    pub fn metric(&self) -> u32 {
+        if matches!(self.ldp, LdpSync::Waiting(_)) { 0xffff } else { self.cost }
     }
     pub fn delay(&self) -> u16 {
         self.params.transmit_delay.unwrap_or(1)
@@ -277,6 +305,12 @@ pub struct Engine {
     pub stopping: bool,
     /// Graceful restart: do not originate until the adjacencies are back.
     pub restarting: bool,
+    pub restart: Option<crate::gr::Restart>,
+    /// The neighbors know that we are about to go away.
+    pub prepared: Option<crate::gr::Restart>,
+    pub last_helped: Option<&'static str>,
+    /// Links on which LDP is ready.
+    pub ldp_ready: BTreeSet<u32>,
     pub stats: Stats,
     /// Numbers of version 3 LSAs, by what they describe.
     pub ids: Ids,
@@ -311,6 +345,10 @@ impl Ids {
             *next += 1;
             *next
         })
+    }
+    pub fn put(&mut self, kind: u16, area: u32, p: Prefix, id: u32) {
+        self.map.insert((kind, area, p), id);
+        self.next = self.next.max(id);
     }
 }
 
@@ -355,6 +393,10 @@ impl Engine {
             stub_router: false,
             stopping: false,
             restarting: false,
+            restart: None,
+            prepared: None,
+            last_helped: None,
+            ldp_ready: BTreeSet::new(),
             stats: Stats::default(),
             ids: Ids::default(),
             translating: BTreeSet::new(),
@@ -419,7 +461,7 @@ impl Engine {
             T::Req(i, n) => self.send_requests(i, n),
             T::Rxmt(i, n) => self.retransmit(i, n),
             T::Poll(i, n) => self.poll_timer(i, n),
-            T::Helper(i, n) => self.helper_end(i, n, "grace period over"),
+            T::Helper(i, n) => self.helper_end(i, n, crate::gr::TIMEOUT),
             T::Spf => self.run_spf(),
             T::Lsa(k) => self.lsa_timer(k),
             T::Pending(k) => {
@@ -434,6 +476,10 @@ impl Engine {
             T::GrEnd => self.restart_end("grace period over"),
             T::Aggregate => self.dirty_ext = true,
             T::Purge => self.purge(),
+            T::Grace(i) => self.grace_timer(i),
+            T::GrCheck => self.late_check(),
+            T::Ldp(i) => self.ldp_done(i),
+            T::Sweep => self.out.push(Out::Sweep),
         }
     }
 
@@ -470,6 +516,8 @@ impl Engine {
         for i in nbma {
             self.sync_nbma(i);
         }
+        self.check_helpers();
+        self.sync_ldp();
         self.dirty = true;
         self.dirty_ext = true;
         self.schedule_spf();
@@ -640,7 +688,7 @@ impl Engine {
         Iface {
             ifindex: l.ifindex, name: l.name.clone(), area, kind, state: IfState::Down, addr, plen, peer, prefixes,
             mtu: p.ifmtu.unwrap_or(l.mtu).min(l.mtu.max(1)), cost, params: p, passive, dr: 0, bdr: 0, nbrs: BTreeMap::new(),
-            db: Db::default(), acks: vec![], flood: BTreeSet::new(), vlink: None, changes: 0, rx: [0; 5], tx: [0; 5], groups: (false, false), ldp_wait: false,
+            db: Db::default(), acks: vec![], flood: BTreeSet::new(), vlink: None, changes: 0, rx: [0; 5], tx: [0; 5], groups: (false, false), ldp: LdpSync::Off,
         }
     }
 
@@ -723,7 +771,7 @@ impl Engine {
                 ifindex: 0, name: format!("VLINK{}", id - 1), area: 0, kind: NetType::Virtual, state: IfState::Down,
                 addr: Ipv4Addr::UNSPECIFIED.into(), plen: 32, peer: None, prefixes: vec![], mtu: 1500, cost: 0, params: p,
                 passive: false, dr: 0, bdr: 0, nbrs: BTreeMap::new(), db: Db::default(), acks: vec![], flood: BTreeSet::new(),
-                vlink: Some(v), changes: 0, rx: [0; 5], tx: [0; 5], groups: (true, false), ldp_wait: false,
+                vlink: Some(v), changes: 0, rx: [0; 5], tx: [0; 5], groups: (true, false), ldp: LdpSync::Off,
             };
             // It comes up when the shortest path tree reaches the other end.
             self.ifs.insert(id, f);
@@ -766,7 +814,9 @@ impl Engine {
             let at = self.now + f.dead();
             self.timers.set(T::Wait(id), at);
         }
-        self.timers.set(T::Hello(id), self.now);
+        self.ldp_start(id);
+        let hello = self.restart_iface(id);
+        self.timers.set(T::Hello(id), hello);
         self.update_groups(id);
         self.sync_nbma(id);
         self.dirty = true;
@@ -777,7 +827,7 @@ impl Engine {
         self.iface_down(id);
         let Some(f) = self.ifs.remove(&id) else { return };
         self.timers.cancel_if(|t| match t {
-            T::Hello(i) | T::Wait(i) | T::Ack(i) => *i == id,
+            T::Hello(i) | T::Wait(i) | T::Ack(i) | T::Grace(i) | T::Ldp(i) => *i == id,
             T::Lsa((Scope::Link(i), _)) | T::Pending((Scope::Link(i), _)) => *i == id,
             T::Poll(i, _) => *i == id,
             _ => false,
@@ -807,6 +857,7 @@ impl Engine {
         self.timers.cancel(T::Hello(id));
         self.timers.cancel(T::Wait(id));
         self.timers.cancel(T::Ack(id));
+        self.timers.cancel(T::Grace(id));
         self.update_groups(id);
         self.dirty = true;
     }
@@ -831,6 +882,60 @@ impl Engine {
 
     fn link_groups(&self, ifindex: u32) -> (bool, bool) {
         self.ifs.values().filter(|f| f.ifindex == ifindex && f.vlink.is_none()).fold((false, false), |g, f| (g.0 | f.groups.0, g.1 | f.groups.1))
+    }
+
+    // ---- LDP ----
+
+    /// Settings of an interface: whether, and for how long, to wait for LDP.
+    pub fn ldp_conf(&self, f: &Iface) -> (bool, u16) {
+        let (all, one) = (self.conf.ldp_sync, f.params.ldp_sync.unwrap_or_default());
+        let on = one.enable.unwrap_or(all.is_some()) && self.vrf == VrfId::DEFAULT && !self.v3 && f.kind != NetType::Loopback && f.vlink.is_none();
+        (on, one.holddown.or(all.and_then(|a| a.holddown)).unwrap_or(0))
+    }
+
+    /// Start or stop waiting where the configuration has changed.
+    fn sync_ldp(&mut self) {
+        for i in self.ifs.keys().copied().collect::<Vec<_>>() {
+            let f = &self.ifs[&i];
+            if (self.ldp_conf(f).0 && f.kind == NetType::P2p) != (f.ldp != LdpSync::Off) {
+                self.ldp_start(i);
+            }
+        }
+    }
+
+    fn ldp_start(&mut self, i: IfId) {
+        let Some(f) = self.ifs.get(&i) else { return };
+        let (on, hold) = self.ldp_conf(f);
+        let until = (hold > 0).then_some(self.now + hold as Ms * 1000);
+        let want = match (on && f.kind == NetType::P2p, self.ldp_ready.contains(&f.ifindex)) {
+            (false, _) => LdpSync::Off,
+            (_, true) => LdpSync::Done,
+            _ => LdpSync::Waiting(until),
+        };
+        self.timers.cancel(T::Ldp(i));
+        if let LdpSync::Waiting(Some(t)) = want {
+            self.timers.set(T::Ldp(i), t);
+        }
+        if let Some(f) = self.ifs.get_mut(&i) {
+            self.dirty |= f.ldp != want;
+            f.ldp = want;
+        }
+    }
+
+    fn ldp_done(&mut self, i: IfId) {
+        self.timers.cancel(T::Ldp(i));
+        if let Some(f) = self.ifs.get_mut(&i).filter(|f| matches!(f.ldp, LdpSync::Waiting(_))) {
+            f.ldp = LdpSync::Done;
+            self.dirty = true;
+        }
+    }
+
+    /// LDP has, or no longer has, exchanged all labels on this link.
+    pub fn ldp_synced(&mut self, ifindex: u32, up: bool) {
+        if up { self.ldp_ready.insert(ifindex) } else { self.ldp_ready.remove(&ifindex) };
+        for i in self.ifs.iter().filter(|(_, f)| f.ifindex == ifindex).map(|(i, _)| *i).collect::<Vec<_>>() {
+            if up { self.ldp_done(i) } else { self.ldp_start(i) }
+        }
     }
 
     // ---- redistribution ----
@@ -891,6 +996,11 @@ impl Engine {
     /// Before the end: withdraw what we have said.
     pub fn stop(&mut self) {
         self.stopping = true;
+        if self.is_prepared() {
+            // The neighbors go on as if we were there.
+            self.send_floods();
+            return;
+        }
         self.flush_all();
         let ids: Vec<IfId> = self.ifs.keys().copied().collect();
         self.send_floods();
