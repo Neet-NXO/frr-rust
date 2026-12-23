@@ -1292,6 +1292,7 @@ fn flowspec() {
         ipv6: false,
         matches: vec![FlowMatch::Destination(p("99.0.0.0/24")), FlowMatch::Protocol(vec![(17, 17)]), FlowMatch::DestinationPort(vec![(port, port)])],
         actions,
+        interfaces: vec![],
     };
     let to = Some("10.3.0.2".parse().unwrap());
     let every = |ipv6, port| FlowRule {
@@ -1301,6 +1302,7 @@ fn flowspec() {
             FlowMatch::Length(vec![(20, 1500)]), FlowMatch::Dscp(vec![(0, 63)]), FlowMatch::Fragment(vec![FragmentKind::NotFragment]),
         ],
         actions: FlowActions { rate_bytes: Some(0), ..Default::default() },
+        interfaces: vec![],
     };
     c.set_flows(VrfId::DEFAULT, vec![
         rule(5001, FlowActions { rate_bytes: Some(0), ..Default::default() }),
@@ -1311,10 +1313,10 @@ fn flowspec() {
         rule(5004, FlowActions { rate_bytes: Some(1_000_000), rate_packets: Some(100_000), ..Default::default() }),
         every(false, 5005),
         every(true, 5005),
-        FlowRule { ipv6: false, matches: vec![FlowMatch::IcmpType(vec![(8, 8)]), FlowMatch::IcmpCode(vec![(0, 0)])], actions: FlowActions::default() },
-        FlowRule { ipv6: false, matches: vec![FlowMatch::TcpFlags(vec![(0x12, 0x02)])], actions: FlowActions::default() },
-        FlowRule { ipv6: false, matches: vec![FlowMatch::Fragment(vec![FragmentKind::DontFragment, FragmentKind::IsFragment, FragmentKind::First, FragmentKind::Last])], actions: FlowActions { continue_: true, ..Default::default() } },
-        FlowRule { ipv6: true, matches: vec![FlowMatch::IcmpType(vec![(128, 129)]), FlowMatch::Fragment(vec![FragmentKind::IsFragment, FragmentKind::First, FragmentKind::Last])], actions: FlowActions::default() },
+        FlowRule { ipv6: false, matches: vec![FlowMatch::IcmpType(vec![(8, 8)]), FlowMatch::IcmpCode(vec![(0, 0)])], actions: FlowActions::default(), interfaces: vec![] },
+        FlowRule { ipv6: false, matches: vec![FlowMatch::TcpFlags(vec![(0x12, 0x02)])], actions: FlowActions::default(), interfaces: vec![] },
+        FlowRule { ipv6: false, matches: vec![FlowMatch::Fragment(vec![FragmentKind::DontFragment, FragmentKind::IsFragment, FragmentKind::First, FragmentKind::Last])], actions: FlowActions { continue_: true, ..Default::default() }, interfaces: vec![] },
+        FlowRule { ipv6: true, matches: vec![FlowMatch::IcmpType(vec![(128, 129)]), FlowMatch::Fragment(vec![FragmentKind::IsFragment, FragmentKind::First, FragmentKind::Last])], actions: FlowActions::default(), interfaces: vec![] },
     ]).unwrap();
     reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5002");
     reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5000");
@@ -1334,7 +1336,7 @@ fn flowspec() {
         c.set_flows(VrfId::DEFAULT, vec![rule(5001, FlowActions { redirect_vrf: Some(red), ..Default::default() })]).unwrap();
         reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5001");
         // The other direction arrives in the VRF.
-        c.set_flows(red, vec![FlowRule { ipv6: false, matches: vec![], actions: FlowActions { rate_bytes: Some(0), ..Default::default() } }]).unwrap();
+        c.set_flows(red, vec![FlowRule { ipv6: false, matches: vec![], actions: FlowActions { rate_bytes: Some(0), ..Default::default() }, interfaces: vec![] }]).unwrap();
         eventually("filter in the VRF", || r.run(|| String::from_utf8(Command::new("nft").args(["list", "table", "inet", "frr_flowspec"]).output().unwrap().stdout).unwrap()).contains("iifname \"p3\" jump"));
         reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5001");
     }

@@ -87,6 +87,15 @@ fn chains(name: &str, vrf: u32, rules: &[FlowRule], marks: &BTreeMap<Redirect, u
     let (mut acts, mut list) = (String::new(), String::new());
     for (n, r) in rules.iter().enumerate() {
         let mut alt = vec![format!("meta nfproto {}", if r.ipv6 { "ipv6" } else { "ipv4" })];
+        if !r.interfaces.is_empty() {
+            // Names come from the configuration; none with these can exist.
+            let ok = |n: &&String| !n.is_empty() && n.len() < 16 && !n.contains(['"', '\\', '*', '\n']);
+            let names: Vec<String> = r.interfaces.iter().filter(ok).map(|n| format!("\"{n}\"")).collect();
+            if names.is_empty() {
+                continue;
+            }
+            alt[0] += &format!(" iifname {{ {} }}", names.join(", "));
+        }
         for m in &r.matches {
             let a = alternatives(m, r.ipv6);
             alt = alt.iter().flat_map(|x| a.iter().map(move |y| format!("{x} {y}"))).collect();
@@ -177,9 +186,10 @@ mod tests {
             ipv6: false,
             matches: vec![FlowMatch::Destination("10.0.0.0/8".parse().unwrap()), FlowMatch::Port(vec![(80, 80)]), FlowMatch::TcpFlags(vec![(2, 2)])],
             actions: FlowActions { rate_bytes: Some(0), ..Default::default() },
+            interfaces: vec!["eth0".into(), "a\"b".into()],
         };
         let t = chains("x", 0, std::slice::from_ref(&r), &BTreeMap::new());
-        assert!(t.contains("  drop\n") && t.contains("ip daddr 10.0.0.0/8 meta l4proto { 6, 17, 33, 132, 136 } th dport { 80 } meta l4proto 6 @th,104,8 { 2-3, 6-7,"), "{t}");
+        assert!(t.contains("  drop\n") && t.contains("iifname { \"eth0\" } ip daddr") && t.contains("ip daddr 10.0.0.0/8 meta l4proto { 6, 17, 33, 132, 136 } th dport { 80 } meta l4proto 6 @th,104,8 { 2-3, 6-7,"), "{t}");
         assert_eq!(t.matches("jump x_0").count(), 2);
         // An impossible condition: no rule rather than one that matches everything.
         let r = FlowRule { matches: vec![FlowMatch::Length(vec![])], ..r };
