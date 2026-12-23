@@ -246,6 +246,11 @@ pub struct Conf {
 }
 
 impl Conf {
+    /// Whose routes ours are.
+    pub fn proto(&self) -> Proto {
+        if self.fabric { Proto::OpenFabric } else { Proto::Isis }
+    }
+
     pub fn new(fabric: bool, tag: &str) -> Conf {
         Conf {
             fabric, tag: tag.into(), vrf: "default".into(), areas: vec![], sys: [0; 6], is_type: if fabric { L2 } else { L12 }, narrow: false, wide: true,

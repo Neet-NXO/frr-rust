@@ -3,6 +3,7 @@
 mod adj;
 pub mod conf;
 pub mod engine;
+pub mod fabric;
 mod flood;
 pub mod lfa;
 mod lsptext;

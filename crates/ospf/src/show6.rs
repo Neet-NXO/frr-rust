@@ -1033,6 +1033,7 @@ fn code(p: Proto) -> char {
         Proto::Bgp => 'B',
         Proto::Ospf | Proto::Ospf6 => 'O',
         Proto::Isis => 'I',
+        Proto::OpenFabric => 'f',
         Proto::Rip | Proto::Ripng => 'R',
         Proto::Eigrp => 'E',
         Proto::Babel => 'A',

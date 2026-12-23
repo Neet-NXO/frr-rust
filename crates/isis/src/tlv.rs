@@ -16,6 +16,9 @@ pub const LAN_L2: u8 = 16;
 pub const P2P: u8 = 17;
 pub const LSP_L1: u8 = 18;
 pub const LSP_L2: u8 = 20;
+/// An LSP of level 2 that is not to be sent on (RFC 7356), and what its header says.
+pub const LSP_CIRCUIT: u8 = 10;
+pub const SCOPE_L2: u8 = 2;
 pub const CSNP_L1: u8 = 24;
 pub const CSNP_L2: u8 = 25;
 pub const PSNP_L1: u8 = 26;
@@ -141,7 +144,7 @@ pub fn header(kind: u8) -> Vec<u8> {
     let len = match kind {
         LAN_L1 | LAN_L2 => 27,
         P2P => 20,
-        LSP_L1 | LSP_L2 => LSP_HDR as u8,
+        LSP_L1 | LSP_L2 | LSP_CIRCUIT => LSP_HDR as u8,
         CSNP_L1 | CSNP_L2 => 33,
         _ => 17,
     };
@@ -173,7 +176,7 @@ pub fn check_header(p: &[u8]) -> Result<(u8, usize), &'static str> {
         return Err(E_ID_LEN);
     }
     let want = match kind {
-        LAN_L1 | LAN_L2 | P2P | LSP_L1 | LSP_L2 | CSNP_L1 | CSNP_L2 | PSNP_L1 | PSNP_L2 => header(kind)[1] as usize,
+        LAN_L1 | LAN_L2 | P2P | LSP_L1 | LSP_L2 | LSP_CIRCUIT | CSNP_L1 | CSNP_L2 | PSNP_L1 | PSNP_L2 => header(kind)[1] as usize,
         _ => return Err("unknown PDU type"),
     };
     if p[1] as usize != want || p.len() < want {

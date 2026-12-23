@@ -93,6 +93,15 @@ IS-IS 通告 locator、本机的 End（uN）SID 和每个邻居的 End.X（uA）
 
 `tools/interop_srv6.py` 与 FRR 混合组网对照。
 
+## OpenFabric
+
+配置用 `router openfabric`，路由在 RIB 里的来源是 `openfabric`，与 IS-IS 分开。除 IS-IS 的功能外：
+
+- 首次同步：先和一个邻居交换完数据库，再与其他邻居建立邻接。
+- 层级：叶子配置 `fabric-tier 0`，其余路由器在至少有两个叶子时自行算出层级，`show openfabric summary` 显示。
+- 洪泛：收到新 LSP 后只让少数邻居继续转发，其余邻居收到标明不转发的副本（circuit-scoped LSP），再用 CSNP 补漏。`show openfabric flooding [LSPID]` 显示每个 LSP 发给了谁。
+- 接口不必配 IPv4 地址，会使用环回口的地址。
+
 ## 流量工程数据库
 
 IS-IS、OSPFv2、OSPFv3 和 OpenFabric 把链路状态数据库整理成节点、链路和前缀，经 `ted-api` 提供给 SR policy、BGP-LS 等使用者；没有使用者时不计算。

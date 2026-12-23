@@ -44,17 +44,18 @@ impl Engine {
     }
 
     /// Send this LSP on a circuit, on all others not.
-    fn want_send(&mut self, i: u32, l: u8, id: LspId) {
+    pub(crate) fn want_send(&mut self, i: u32, l: u8, id: LspId) {
         let at = self.now + 1;
         if let Some(c) = self.circuits.get_mut(&i) {
             let x = c.lv(l);
             x.srm.insert(id, (at, false));
+            x.quiet.remove(&id);
             x.ssn.remove(&id);
             self.timers.set_min(T::Tx(i, l), at);
         }
     }
 
-    fn sent_is_known(&mut self, i: u32, l: u8, id: &LspId) {
+    pub(crate) fn sent_is_known(&mut self, i: u32, l: u8, id: &LspId) {
         if let Some(c) = self.circuits.get_mut(&i) {
             c.lv(l).srm.remove(id);
         }
@@ -71,6 +72,11 @@ impl Engine {
 
     /// Put an LSP into the database and send it to all neighbours but those on `except`.
     pub(crate) fn store(&mut self, l: u8, pdu: Vec<u8>, except: Option<u32>, own: bool) {
+        self.keep(l, pdu, except, own, false);
+    }
+
+    /// `scoped`: it is not to be sent on.
+    fn keep(&mut self, l: u8, pdu: Vec<u8>, except: Option<u32>, own: bool, scoped: bool) {
         let v = LspView(&pdu);
         let (id, lifetime) = (v.id(), v.lifetime());
         let now = self.now;
@@ -90,7 +96,10 @@ impl Engine {
         self.timers.set(T::Expire(l, id), gone_at.unwrap_or(expires));
         self.lv_mut(l).db.insert(id, Lsp { pdu: pdu.into(), expires, gone_at, installed: now, own });
         let on: Vec<u32> = self.circuits.values().filter(|c| c.active() && c.ups(l).next().is_some()).map(|c| c.ifindex).collect();
-        for i in on {
+        if self.conf.fabric {
+            self.fabric_flood(id, except, scoped);
+        }
+        for i in if self.conf.fabric { vec![] } else { on } {
             if Some(i) == except {
                 self.sent_is_known(i, l, &id);
             } else {
@@ -130,6 +139,7 @@ impl Engine {
         let Some(x) = self.lv(l).db.get(&id) else { return };
         if x.dead() {
             self.lv_mut(l).db.remove(&id);
+            self.fabric.log.remove(&id);
             for c in self.circuits.values_mut() {
                 c.lv(l).srm.remove(&id);
                 c.lv(l).ssn.remove(&id);
@@ -139,7 +149,13 @@ impl Engine {
         }
     }
 
-    pub(crate) fn rx_lsp(&mut self, i: u32, src: [u8; 6], l: u8, p: &[u8]) -> Result<(), &'static str> {
+    pub(crate) fn rx_lsp(&mut self, i: u32, src: [u8; 6], l: u8, p: &[u8], scoped: bool) -> Result<(), &'static str> {
+        let r = self.rx_new(i, src, l, p, scoped);
+        self.soon_csnp(scoped);
+        r
+    }
+
+    fn rx_new(&mut self, i: u32, src: [u8; 6], l: u8, p: &[u8], scoped: bool) -> Result<(), &'static str> {
         let v = LspView(p);
         let id = v.id();
         let e = Entry { lifetime: v.lifetime(), id, seq: v.seq(), cksum: v.cksum() };
@@ -180,7 +196,7 @@ impl Engine {
             }
             Is::Newer if e.lifetime == 0 && have.is_none() => self.ack(i, l, e, p2p),
             Is::Newer => {
-                self.store(l, p.to_vec(), Some(i), false);
+                self.keep(l, p.to_vec(), Some(i), false, scoped);
                 if p2p {
                     self.want_psnp(i, l, id, false);
                 } else if let Some(c) = self.circuits.get_mut(&i) {
@@ -259,7 +275,7 @@ impl Engine {
     pub(crate) fn csnp_due(&mut self, i: u32, l: u8) {
         let Some(c) = self.circuits.get(&i) else { return };
         let every = c.conf.csnp.at(l) as Ms * 1000;
-        if c.kind == Kind::Lan && c.lv[l as usize - 1].is_dis {
+        if self.conf.fabric || c.kind == Kind::Lan && c.lv[l as usize - 1].is_dis {
             self.send_csnp(i, l);
         }
         let at = self.now + self.rng.jitter(every, 10);
@@ -374,6 +390,9 @@ impl Engine {
                 continue;
             }
             let dst = self.dest(&self.circuits[&i], l);
+            if self.circuits[&i].lv[l as usize - 1].quiet.contains(id) {
+                (pdu[4], pdu[7]) = (LSP_CIRCUIT, SCOPE_L2);
+            }
             self.stats.resent += *again as u64;
             self.emit(i, dst, pdu);
         }

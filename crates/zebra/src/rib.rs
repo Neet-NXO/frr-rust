@@ -45,6 +45,7 @@ pub fn rtprot(p: Proto) -> u8 {
         Proto::Ospf => 188,
         Proto::Ospf6 => 188,
         Proto::Isis => 187,
+        Proto::OpenFabric => 197,
         Proto::Rip => 189,
         Proto::Ripng => 190,
         Proto::Eigrp => 192,
@@ -60,7 +61,7 @@ pub fn rtprot(p: Proto) -> u8 {
 pub const RTPROT_ZEBRA: u8 = 11;
 
 pub fn is_our_rtprot(p: u8) -> bool {
-    p == RTPROT_ZEBRA || matches!(p, 186..=193 | 196 | 198)
+    p == RTPROT_ZEBRA || matches!(p, 186..=193 | 196..=198)
 }
 
 struct Slab<T> {

@@ -251,7 +251,7 @@ fn unix_ms() -> i64 {
 impl Proc {
     fn new(fabric: bool, ctx: &Context, handle: Handle<Proc>) -> io::Result<Proc> {
         let h = handle.clone();
-        let rib = ctx.connect_rib(Proto::Isis, Box::new(move |ev| h.rib_event(ev))).map_err(io::Error::other)?;
+        let rib = ctx.connect_rib(if fabric { Proto::OpenFabric } else { Proto::Isis }, Box::new(move |ev| h.rib_event(ev))).map_err(io::Error::other)?;
         rib.subscribe(Subscription { interfaces: true, vrfs: true, locators: !fabric, ..Default::default() }).map_err(io::Error::other)?;
         let h = handle.clone();
         let wanted = move |on| {

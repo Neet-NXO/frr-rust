@@ -1805,7 +1805,7 @@ impl Engine {
             fib |= i.conf.suppress_fib_pending;
             for a in &i.conf.af {
                 if !a.networks.is_empty() && i.conf.import_check {
-                    protos.extend([Kernel, Connected, Static, Ospf, Ospf6, Isis, Rip, Ripng, Eigrp, Babel]);
+                    protos.extend([Kernel, Connected, Static, Ospf, Ospf6, Isis, OpenFabric, Rip, Ripng, Eigrp, Babel]);
                 }
                 protos.extend(a.redistribute.iter().filter_map(|x| rib_api::Proto::ALL.into_iter().find(|p| p.name() == x.0)));
             }

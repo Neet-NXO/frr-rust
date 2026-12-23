@@ -214,7 +214,7 @@ fn proto_number(p: Proto) -> u8 {
         Proto::Static => 3,
         Proto::Rip => 4,
         Proto::Ospf => 6,
-        Proto::Isis => 7,
+        Proto::Isis | Proto::OpenFabric => 7,
         Proto::Bgp => 9,
         Proto::Connected => 11,
         _ => 0,
