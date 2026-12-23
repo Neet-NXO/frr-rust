@@ -29,7 +29,18 @@ struct Kernel {
     sent: Vec<(SendTo, Vec<u8>)>,
     tracked: HashSet<IpAddr>,
     news: Vec<IpAddr>,
+    wires: Vec<Wire>,
+    listening: HashSet<IpAddr>,
+    /// Our address towards each MSDP peer.
+    locals: BTreeMap<IpAddr, IpAddr>,
     joined: HashSet<(u32, IpAddr, Option<IpAddr>)>,
+}
+
+/// What happens to MSDP connections.
+enum Wire {
+    Connect(IpAddr),
+    Data(IpAddr, Vec<u8>),
+    Close(IpAddr),
 }
 
 struct Hands(Rc<RefCell<Kernel>>);
@@ -59,6 +70,22 @@ impl Io for Hands {
     }
     fn send_autorp(&mut self, ifindex: u32, src: IpAddr, dst: IpAddr, ttl: u8, data: &[u8]) {
         self.send(SendTo { ifindex, src, dst, proto: 17, ttl }, data);
+    }
+    fn msdp_connect(&mut self, peer: IpAddr, local: IpAddr, _: Option<&str>) {
+        assert!(local < peer);
+        self.0.borrow_mut().locals.insert(peer, local);
+        self.0.borrow_mut().wires.push(Wire::Connect(peer));
+    }
+    fn msdp_listen(&mut self, peer: IpAddr, local: IpAddr, _: Option<&str>, on: bool) {
+        self.0.borrow_mut().locals.insert(peer, local);
+        let l = &mut self.0.borrow_mut().listening;
+        assert!(if on { l.insert(peer) } else { l.remove(&peer) });
+    }
+    fn msdp_send(&mut self, peer: IpAddr, data: &[u8]) {
+        self.0.borrow_mut().wires.push(Wire::Data(peer, data.to_vec()));
+    }
+    fn msdp_close(&mut self, peer: IpAddr) {
+        self.0.borrow_mut().wires.push(Wire::Close(peer));
     }
     fn host_join(&mut self, ifindex: u32, g: IpAddr, s: Option<IpAddr>, on: bool) -> Result<(), String> {
         let j = &mut self.0.borrow_mut().joined;
@@ -182,6 +209,33 @@ impl Net {
                     self.r[r].e.route(a, x);
                     self.r[r].e.settle();
                     idle = false;
+                }
+                let wires = std::mem::take(&mut self.r[r].k.borrow_mut().wires);
+                for w in wires {
+                    idle = false;
+                    let to = match &w { Wire::Connect(a) | Wire::Data(a, _) | Wire::Close(a) => *a };
+                    let me = self.r[r].k.borrow().locals[&to];
+                    let x = self.r.iter().position(|x| x.ifs.iter().any(|i| i.addrs[0].0 == to)).unwrap();
+                    if self.route(r, to).nexthops.is_empty() {
+                        continue;
+                    }
+                    match w {
+                        Wire::Connect(a) => {
+                            if self.r[x].e.msdp_accept(me, a) {
+                                self.r[x].e.msdp_connected(me);
+                                self.r[r].e.msdp_connected(a);
+                            } else {
+                                self.r[r].e.msdp_closed(a, "refused");
+                            }
+                        }
+                        Wire::Data(_, d) => {
+                            // Streams have no messages.
+                            let (a, b) = d.split_at(d.len() / 2);
+                            self.r[x].e.msdp_data(me, a);
+                            self.r[x].e.msdp_data(me, b);
+                        }
+                        Wire::Close(_) => self.r[x].e.msdp_closed(me, "closed"),
+                    }
                 }
                 let sent = std::mem::take(&mut self.r[r].k.borrow_mut().sent);
                 for (to, data) in sent {
@@ -823,4 +877,123 @@ fn embedded_rp() {
     e.sg(ip("2001:db8::9"), g);
     assert_eq!(e.rp_for(ip("ff7e:240:2001:db8:beef:feed:0:1234")), None);
     assert_eq!(e.rp_for(ip("ff7e:140:2001:db8:beef:feed:0:1235")), Some(ip("2001:db8:beef:feed::1")));
+}
+
+/// Link and router of each peer. For the RPF check it must have the address that
+/// routes lead to.
+fn msdp_peers(n: &mut Net, r: usize, peers: &[(u32, usize)]) {
+    let c = &mut n.r[r].e.conf.msdp;
+    c.peers = peers.iter().map(|(l, p)| (Net::addr(*l, *p), MsdpPeer { source: Some(Net::addr(*l, r)), ..Default::default() })).collect();
+    n.r[r].e.msdp_changed();
+}
+impl Net {
+    fn sas(&self, r: usize) -> Vec<(IpAddr, IpAddr)> {
+        self.r[r].e.msdp.sources.keys().map(|(g, s)| (*s, *g)).collect()
+    }
+}
+
+/// Each router is its own RP; only MSDP connects them.
+#[test]
+fn msdp_between_domains() {
+    let mut n = Net::new(LINE, |_| ());
+    for r in 0..3 {
+        rp(r)(&mut n.r[r].e);
+        n.r[r].e.rps_changed();
+        n.r[r].e.settle();
+    }
+    msdp_peers(&mut n, 0, &[(2, 1)]);
+    msdp_peers(&mut n, 1, &[(2, 0), (3, 2)]);
+    n.run(40_000);
+    msdp_peers(&mut n, 2, &[(3, 1)]);
+    n.run(40_000);
+    assert!(n.r.iter().all(|r| r.e.msdp.peers.values().all(|p| p.state == PeerState::Established)));
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.stream(1, s, g, 3);
+    for r in 0..3 {
+        assert_eq!(n.sas(r), [(s, g)], "{r}");
+    }
+    assert!(n.r[0].e.msdp.sources[&(g, s)].local && n.r[2].e.msdp.sources[&(g, s)].peer == Some(Net::addr(3, 1)));
+    // Nobody wants it: no state.
+    assert!(n.r[2].e.groups.is_empty());
+    n.members(4, g, Member::Include);
+    n.run(100);
+    smooth(&n.stream(1, s, g, 400), 4);
+    n.members(4, g, Member::None);
+    n.run(1000);
+    assert!(n.r[2].e.groups.is_empty() && n.sas(2).len() == 1);
+    // Member first, source later.
+    n.members(4, g, Member::Include);
+    let s2 = ip("10.0.1.101");
+    n.stream(1, s2, g, 2);
+    smooth(&n.stream(1, s2, g, 20), 4);
+    assert_eq!(n.r[2].e.msdp.peers[&Net::addr(3, 1)].sources, 2);
+    // Sources end.
+    n.run(600_000);
+    assert!((0..3).all(|r| n.sas(r).is_empty()));
+    assert_eq!(n.r[2].e.msdp.peers[&Net::addr(3, 1)].sources, 0);
+    assert!(n.r[2].e.find(s2, g).is_none());
+    // A peer goes away and comes back.
+    n.r[1].e.conf.msdp.shutdown = true;
+    n.r[1].e.msdp_changed();
+    n.run(1000);
+    assert!(n.r[0].e.msdp.peers.values().all(|p| p.state != PeerState::Established));
+    n.r[1].e.conf.msdp.shutdown = false;
+    n.r[1].e.msdp_changed();
+    n.run(100_000);
+    assert!(n.r[0].e.msdp.peers.values().all(|p| p.state == PeerState::Established && p.flaps == 1));
+    n.stream(1, s, g, 3);
+    assert_eq!(n.sas(2), [(s, g)]);
+    // No configuration, no state.
+    for r in 0..3 {
+        msdp_peers(&mut n, r, &[]);
+    }
+    n.run(1000);
+    assert!(n.r.iter().all(|r| r.e.msdp.sources.is_empty() && r.k.borrow().listening.is_empty()));
+}
+
+/// Routers of a mesh group do not repeat each other.
+#[test]
+fn msdp_mesh_group() {
+    let mut n = Net::new(LINE, |_| ());
+    for r in 0..3 {
+        let e = &mut n.r[r].e;
+        rp(r)(e);
+        e.rps_changed();
+        let members = (0..3).filter(|x| *x != r).map(|x| Net::addr(LO, x)).collect();
+        e.conf.msdp.mesh.insert("M".into(), MeshGroup { source: Some(Net::addr(LO, r)), members });
+        e.msdp_changed();
+    }
+    n.run(70_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.stream(1, s, g, 1);
+    assert!((0..3).all(|r| n.sas(r) == [(s, g)]));
+    assert_eq!(n.r[0].e.msdp.peers.values().map(|p| p.sa_tx).collect::<Vec<_>>(), [1, 1]);
+    assert_eq!(n.r[1].e.msdp.peers.values().map(|p| p.sa_tx).collect::<Vec<_>>(), [0, 0]);
+    n.members(4, g, Member::Include);
+    n.run(100);
+    smooth(&n.stream(1, s, g, 20), 4);
+}
+
+/// A flood of sources: many fit into one message, and limits hold.
+#[test]
+fn msdp_many_sources() {
+    let mut n = Net::new(&[&[1], &[1]], |_| ());
+    for r in 0..2 {
+        rp(r)(&mut n.r[r].e);
+        n.r[r].e.rps_changed();
+    }
+    n.run(1000);
+    for i in 0..1000u32 {
+        n.data(1, ip("10.0.1.100"), Ipv4Addr::from(0xef010000 + i).into());
+    }
+    msdp_peers(&mut n, 0, &[(1, 1)]);
+    msdp_peers(&mut n, 1, &[(1, 0)]);
+    n.r[0].e.conf.msdp.peers.get_mut(&Net::addr(1, 1)).unwrap().limit = Some(700);
+    n.r[0].e.msdp_changed();
+    n.run(65_000);
+    // Router 1 is the DR of the link.
+    let p = &n.r[1].e.msdp.peers[&Net::addr(1, 0)];
+    assert!(p.sa_tx <= 18, "{}", p.sa_tx);
+    assert_eq!(n.r[0].e.msdp.peers[&Net::addr(1, 1)].sources, 700);
+    assert_eq!(n.sas(1).len(), 1000);
 }

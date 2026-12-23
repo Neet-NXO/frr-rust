@@ -16,6 +16,7 @@ pub mod config;
 mod gm;
 mod hello;
 mod jp;
+mod msdp;
 mod register;
 mod rp;
 mod rpf;
@@ -29,6 +30,7 @@ pub use bsr::*;
 pub use config::*;
 pub use gm::*;
 pub use hello::Neighbor;
+pub use msdp::{MsdpState, Peer, PeerState, Sa};
 pub use rp::{RpEntry, RpSource};
 pub use rpf::{NextHop, Rpf, Route};
 pub use tib::*;
@@ -97,6 +99,15 @@ pub trait Io {
     fn host_join(&mut self, ifindex: u32, group: IpAddr, source: Option<IpAddr>, on: bool) -> Result<(), String>;
     /// From UDP port 496 to the same port.
     fn send_autorp(&mut self, ifindex: u32, src: IpAddr, dst: IpAddr, ttl: u8, data: &[u8]);
+    /// Connect to port 639 of an MSDP peer; [`Engine::msdp_connected`] tells of
+    /// success. Then, and for connections accepted, [`Engine::msdp_data`] and
+    /// [`Engine::msdp_closed`].
+    fn msdp_connect(&mut self, _peer: IpAddr, _local: IpAddr, _password: Option<&str>) {}
+    /// Take connections from a peer, or stop that.
+    fn msdp_listen(&mut self, _peer: IpAddr, _local: IpAddr, _password: Option<&str>, _on: bool) {}
+    fn msdp_send(&mut self, _peer: IpAddr, _data: &[u8]) {}
+    fn msdp_close(&mut self, _peer: IpAddr) {}
+    fn log(&mut self, _message: &str) {}
     /// Follow a neighbor with BFD, or stop; [`Engine::bfd_down`] tells of a failure.
     fn bfd(&mut self, _ifindex: u32, _local: IpAddr, _peer: IpAddr, _on: Option<&BfdConfig>) {}
 }
@@ -215,6 +226,7 @@ enum Key {
     Gm(u8, IpAddr),
     Bsr,
     AutoRp,
+    Msdp,
 }
 
 pub struct Engine {
@@ -248,6 +260,7 @@ pub struct Engine {
     proxy_dirty: bool,
     pub bsr: Bsr,
     pub autorp: AutoRpState,
+    pub msdp: MsdpState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,6 +298,7 @@ impl Engine {
             proxy_dirty: false,
             bsr: Bsr::new(),
             autorp: Default::default(),
+            msdp: Default::default(),
         }
     }
 
@@ -368,6 +382,7 @@ impl Engine {
                 Key::Gm(v, g) => self.gm_timer(v, g),
                 Key::Bsr => self.bsr_timer(),
                 Key::AutoRp => self.autorp_timer(),
+                Key::Msdp => self.msdp_timer(),
             }
         }
         self.settle();

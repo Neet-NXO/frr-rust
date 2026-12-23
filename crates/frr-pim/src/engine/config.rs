@@ -76,6 +76,52 @@ impl Default for AutoRpConfig {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MsdpPeer {
+    /// Our address. A mesh group has its own for all members.
+    pub source: Option<IpAddr>,
+    pub asn: Option<u32>,
+    pub password: Option<String>,
+    pub filter_in: Option<String>,
+    pub filter_out: Option<String>,
+    pub limit: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MeshGroup {
+    pub source: Option<IpAddr>,
+    pub members: BTreeSet<IpAddr>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MsdpConfig {
+    pub peers: BTreeMap<IpAddr, MsdpPeer>,
+    pub mesh: BTreeMap<String, MeshGroup>,
+    pub originator: Option<IpAddr>,
+    pub hold: u16,
+    pub keepalive: u16,
+    pub retry: u16,
+    pub shutdown: bool,
+    pub log_neighbors: bool,
+    pub log_sources: bool,
+}
+
+impl Default for MsdpConfig {
+    fn default() -> MsdpConfig {
+        MsdpConfig {
+            peers: BTreeMap::new(),
+            mesh: BTreeMap::new(),
+            originator: None,
+            hold: 75,
+            keepalive: 60,
+            retry: 30,
+            shutdown: false,
+            log_neighbors: false,
+            log_sources: false,
+        }
+    }
+}
+
 /// RPs in IPv6 group addresses (RFC 3956).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EmbeddedConfig {
@@ -111,6 +157,7 @@ pub struct Config {
     pub cand_rp_groups: BTreeSet<Prefix>,
     pub autorp: AutoRpConfig,
     pub embedded: EmbeddedConfig,
+    pub msdp: MsdpConfig,
 }
 
 impl Default for Config {
@@ -137,6 +184,7 @@ impl Default for Config {
             cand_rp_groups: BTreeSet::new(),
             autorp: AutoRpConfig::default(),
             embedded: EmbeddedConfig::default(),
+            msdp: MsdpConfig::default(),
         }
     }
 }

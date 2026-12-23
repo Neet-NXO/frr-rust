@@ -101,6 +101,8 @@ pub struct Sg {
     pub reg_at: Ms,
     /// We are the RP and forward packets from Registers.
     pub(super) tunneled: bool,
+    /// While Registers for it arrive.
+    pub(super) registered: Ms,
     /// Known from MSDP.
     pub msdp: bool,
     // Computed.
@@ -203,7 +205,7 @@ impl Sg {
     }
     fn deadline(&self) -> Ms {
         let d = self.rpt.iter().map(down_deadline);
-        d.chain([self.e.deadline(), self.rpt_at, self.kat, self.idle, self.poll_at, self.reg_at]).filter(|t| *t != 0).min().unwrap_or(0)
+        d.chain([self.e.deadline(), self.rpt_at, self.kat, self.idle, self.poll_at, self.reg_at, self.registered]).filter(|t| *t != 0).min().unwrap_or(0)
     }
     fn is_empty(&self) -> bool {
         self.e.is_empty() && self.exclude == 0 && self.rpt.is_empty() && self.kat == 0 && self.idle == 0 && !self.msdp
@@ -319,9 +321,10 @@ impl Engine {
                 self.update_all_rps();
             }
             self.scan_rpf();
+            self.msdp_groups();
             // Stars first: their sources depend on them.
             let list = std::mem::take(&mut self.dirty);
-            if list.is_empty() {
+            if list.is_empty() && self.msdp.groups.is_empty() {
                 break;
             }
             for d in &list {
@@ -485,12 +488,16 @@ impl Engine {
             // Sources of which only the last hop router sees packets.
             let lhr = s.include & !s.lost != 0;
             changed |= old != new;
+            if old != new && !self.msdp.sources.is_empty() {
+                self.msdp.groups.insert(g);
+            }
             self.upstream(None, g, desired, up);
             let iif = if me { Some(REG_VIF) } else { rpf.vif };
             let reg = if lhr && !me && self.spt_desired(g) { bit(REG_VIF) } else { 0 };
             // The kernel uses a (*,G) entry only for packets from interfaces in it.
             self.install(None, g, iif.filter(|_| desired).map(|i| (i, olist | bit(i) | reg)));
             if gone {
+                self.msdp.groups.insert(g);
                 self.groups.get_mut(&g).expect("exists").star = None;
             } else {
                 self.arm(None, g);
@@ -590,6 +597,11 @@ impl Engine {
         } else if x.poll_at == 0 {
             x.poll_at = self.now + POLL;
         }
+        // MSDP: tell other RPs about the sources that are ours.
+        let announce = me && kat && kind == Kind::Asm && !gone && (x.registered != 0 || rpf.connected && rpf.set() & dr != 0);
+        if !self.msdp.peers.is_empty() && !self.conf.msdp.shutdown {
+            self.msdp_local(s, g, announce);
+        }
         self.upstream(Some(s), g, desired, up);
         if let Some(Some(to)) = tell {
             self.send_rpt(to, s, g, !prune);
@@ -688,6 +700,10 @@ impl Engine {
         }
         if rpt_due {
             self.override_rpt(s, g);
+        }
+        if let Some(x) = self.find_mut(s, g).filter(|x| over(x.registered)) {
+            x.registered = 0;
+            changed = true;
         }
         self.register_timer(s, g);
         if changed {

@@ -73,6 +73,14 @@ impl Engine {
         let (life, rp_life) = (self.conf.keep_alive as Ms * 1000, self.conf.rp_keep_alive() as Ms * 1000);
         // Computes the outgoing interfaces, and joins towards the source if there are any.
         self.keep_alive(s, g, 1);
+        if !self.msdp.peers.is_empty() {
+            // As long as the source's router keeps on asking.
+            let t = self.now + self.conf.register_suppress as Ms * 4500;
+            let x = self.sg(s, g);
+            if std::mem::replace(&mut x.registered, t) == 0 {
+                self.touch(s, g);
+            }
+        }
         if flags & NULL == 0 {
             // Until packets come from the source itself, stay with the Registers.
             self.sg(s, g).tunneled = true;
