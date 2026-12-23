@@ -9,6 +9,7 @@ pub mod engine;
 mod flood;
 mod gr;
 pub mod lsa;
+pub mod mib;
 pub mod module;
 mod nbr;
 pub mod opaque;

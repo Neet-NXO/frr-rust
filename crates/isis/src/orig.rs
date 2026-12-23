@@ -292,6 +292,9 @@ impl Engine {
                 }
             }
             changed = true;
+            if seq == u32::MAX {
+                self.numbers_used_up(l, &id);
+            }
             let pdu = build_lsp(l, &id, seq.saturating_add(1), lifetime, c.flags, body, &auth);
             self.store(l, pdu, None, true);
         }
@@ -325,7 +328,11 @@ impl Engine {
         let lifetime = self.conf.lifetime.at(l);
         let Some(x) = self.lv(l).db.get(&id) else { return };
         let body = x.pdu[LSP_HDR + auth.len()..].to_vec();
-        let pdu = build_lsp(l, &id, seq.max(x.view().seq()).saturating_add(1), lifetime, x.pdu[26], &body, &auth);
+        let last = seq.max(x.view().seq());
+        let pdu = build_lsp(l, &id, last.saturating_add(1), lifetime, x.pdu[26], &body, &auth);
+        if last == u32::MAX {
+            self.numbers_used_up(l, &id);
+        }
         self.store(l, pdu, None, true);
     }
 

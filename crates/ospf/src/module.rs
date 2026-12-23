@@ -7,6 +7,7 @@ use bfd_api::{Bfd, SessionKey, SessionParams};
 use filter::Filters;
 use igp::cfg::{Schema, Tree};
 use igp::inst::{BfdSessions, Inst, Protocol};
+use igp::mib::Mib;
 use igp::rt::{self, Handle};
 use igp::sock::OspfSocket;
 use igp::timer::Ms;
@@ -144,6 +145,9 @@ impl Protocol for Version {
             }
             _ => p.clear(&w[1..], now),
         }
+    }
+    fn mib(&self) -> Vec<Mib<Proc>> {
+        vec![crate::mib::mib(self.v3, |p: &mut Proc| p.members.iter().find(|m| m.name.0 == 0 && m.e.vrf == VrfId::DEFAULT).map(|m| &m.e))]
     }
     fn restarting(p: &mut Proc, now: Ms) {
         p.prepare(now);
@@ -397,6 +401,7 @@ impl Proc {
                     let _ = self.rib.set_labels(l);
                 }
                 Out::Sweep => m.swept = true,
+                Out::Trap(t) => module_api::snmp::trap(t),
                 Out::Bfd { ifindex, local, peer, conf } => self.session(m.e.vrf, ifindex, local, peer, conf),
             }
         }

@@ -5,6 +5,7 @@ pub mod conf;
 pub mod engine;
 mod flood;
 mod lsptext;
+pub mod mib;
 pub mod module;
 mod orig;
 pub mod show;

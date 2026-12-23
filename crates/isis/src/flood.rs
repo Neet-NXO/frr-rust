@@ -10,10 +10,10 @@ use igp::wire::Wr;
 /// How long a dead LSP is kept, so that everybody hears of its death.
 const ZERO_AGE: Ms = 60_000;
 /// Until an LSP that was not acknowledged is sent again.
-const RETRY: Ms = 5000;
+pub(crate) const RETRY: Ms = 5000;
 /// LSPs sent in one go, and the pause after them.
 const BURST: usize = 50;
-const PAUSE: Ms = 20;
+pub(crate) const PAUSE: Ms = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Is {
@@ -143,7 +143,7 @@ impl Engine {
         let id = v.id();
         let e = Entry { lifetime: v.lifetime(), id, seq: v.seq(), cksum: v.cksum() };
         if (e.lifetime != 0 || e.cksum != 0) && !fletcher_ok(&p[12..]) {
-            return Err("wrong LSP checksum");
+            return Err(E_CHECKSUM);
         }
         if e.seq == 0 {
             return Err("LSP with sequence number 0");
@@ -160,6 +160,7 @@ impl Engine {
         match is {
             Is::Newer if mine => {
                 if have.is_some_and(|h| h.1) {
+                    self.own_received(i, l, &id, e.lifetime == 0);
                     // A remnant from before our restart, or somebody purged it.
                     self.sent_is_known(i, l, &id);
                     self.outbid(l, id, e.seq);
@@ -367,6 +368,7 @@ impl Engine {
             pdu[10..12].copy_from_slice(&x.lifetime(now).to_be_bytes());
             if pdu.len() > mtu {
                 srm.remove(id);
+                self.too_large(i, l, id, pdu.len());
                 self.error("LSP longer than the MTU of a circuit");
                 continue;
             }

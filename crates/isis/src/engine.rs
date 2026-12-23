@@ -2,6 +2,7 @@
 //! `flood`, our own LSPs in `orig` and routes in `spf`.
 
 use crate::conf::{Conf, IfConf, L1, L12, L2};
+use crate::mib::{Counts, LevelCounts};
 use crate::tlv::*;
 use igp::throttle::{Ietf, Throttle, ThrottleConf};
 use igp::timer::{Ms, Rng, Timers};
@@ -20,6 +21,7 @@ pub enum Out {
     /// Ranges of labels, by their start and size.
     Reserve(u32, u32),
     Release(u32, u32),
+    Trap(module_api::snmp::Trap),
     /// Watch a neighbour, or with `None` no longer.
     Bfd { ifindex: u32, local: IpAddr, peer: IpAddr, conf: Option<Option<String>> },
 }
@@ -41,6 +43,8 @@ pub enum AdjState {
 /// A neighbour on a circuit. On a LAN there is one for each level.
 #[derive(Clone, Debug)]
 pub struct Adj {
+    /// For SNMP, on its circuit.
+    pub num: u32,
     pub sys: SysId,
     pub mac: [u8; 6],
     pub state: AdjState,
@@ -123,6 +127,7 @@ pub struct Circuit {
     pub tx: [u64; 9],
     /// Hellos not accepted.
     pub rejected: u64,
+    pub counts: Counts,
     pub ldp_waiting: Option<Option<Ms>>,
 }
 
@@ -189,6 +194,7 @@ pub struct Level {
     pub places: BTreeMap<u8, std::collections::HashMap<Vec<u8>, u8>>,
     pub gen_count: u32,
     pub purges: u32,
+    pub counts: LevelCounts,
     /// External routes that we announce.
     pub ext: BTreeMap<Prefix, u32>,
 }
@@ -263,6 +269,11 @@ pub struct Engine {
     pub rib_dirty: bool,
     pub sr: crate::sr::Sr,
     pub started: Ms,
+    /// Number of the latest circuit.
+    next_num: u32,
+    pub(crate) was_overloaded: bool,
+    /// When notifications of each kind were last sent.
+    pub(crate) told: BTreeMap<u32, Ms>,
 }
 
 impl Engine {
@@ -271,6 +282,7 @@ impl Engine {
             now, wall, vrf, conf: Conf::new(false, ""), hostname: String::new(), rid: None, links: BTreeMap::new(), circuits: BTreeMap::new(),
             levels: Default::default(), timers: Timers::default(), rng: Rng::new(seed), out: vec![], stats: Stats::default(), names: BTreeMap::new(),
             redist: BTreeMap::new(), starting: false, installed: BTreeMap::new(), rib_dirty: false, sr: Default::default(), started: now,
+            next_num: 0, was_overloaded: false, told: BTreeMap::new(),
         }
     }
 
@@ -325,6 +337,7 @@ impl Engine {
         if std::mem::take(&mut self.rib_dirty) {
             self.install();
         }
+        self.check_overload();
     }
 
     pub fn error(&mut self, what: &'static str) {
@@ -435,6 +448,7 @@ impl Engine {
                 rx: [0; 9],
                 tx: [0; 9],
                 rejected: 0,
+                counts: Counts::default(),
                 ldp_waiting: None,
                 conf,
             };
@@ -450,6 +464,8 @@ impl Engine {
             match self.circuits.get(&i) {
                 None => {
                     c.id = (1..=255).find(|n| !self.circuits.values().any(|c| c.id == *n)).unwrap_or(0);
+                    self.next_num += 1;
+                    c.counts.num = self.next_num;
                     let start = c.up;
                     self.circuits.insert(i, c);
                     if start {
@@ -471,6 +487,7 @@ impl Engine {
                     }
                     if let Some(o) = self.circuits.get_mut(&i) {
                         (c.id, c.rx, c.tx, c.rejected) = (o.id, o.rx, o.tx, o.rejected);
+                        c.counts = std::mem::take(&mut o.counts);
                         c.adjs = std::mem::take(&mut o.adjs);
                         c.lv = std::mem::take(&mut o.lv);
                         c.ldp_waiting = o.ldp_waiting;
@@ -500,6 +517,9 @@ impl Engine {
     }
 
     fn circuit_up(&mut self, i: u32) {
+        if let Some(c) = self.circuits.get_mut(&i) {
+            c.counts.up_since = Some(self.now);
+        }
         let c = &self.circuits[&i];
         if !c.active() {
             return;
@@ -643,6 +663,7 @@ impl Engine {
     pub fn rx(&mut self, i: u32, src: [u8; 6], p: &[u8]) {
         if let Err(e) = self.receive(i, src, p) {
             self.error(e);
+            self.refused(i, p, e);
             if let Ok((kind, _)) = check_header(p) {
                 self.stats.dropped[slot(kind)] += 1;
             }

@@ -38,6 +38,7 @@ pub struct Node {
     pub groups: BTreeSet<(u32, IpAddr)>,
     pub bfd: BTreeMap<IpAddr, bool>,
     pub labels: BTreeMap<u32, LabelAction>,
+    pub traps: Vec<module_api::snmp::Trap>,
     /// Routes from before a restart.
     pub stale: BTreeSet<Prefix>,
 }
@@ -87,7 +88,7 @@ impl Net {
         let mut e = Engine::new(self.v3, VrfId::DEFAULT, self.now, 1_700_000_000_000, 1000 + i as u64);
         e.set_auto_rid(0x01010101 * (i as u32 + 1));
         self.nodes.push(Node {
-            name: format!("r{}", i + 1), e, conf: String::new(), fib: BTreeMap::new(), links: BTreeMap::new(), groups: BTreeSet::new(), bfd: BTreeMap::new(), labels: BTreeMap::new(),
+            name: format!("r{}", i + 1), e, conf: String::new(), fib: BTreeMap::new(), links: BTreeMap::new(), groups: BTreeSet::new(), bfd: BTreeMap::new(), labels: BTreeMap::new(), traps: vec![],
             stale: BTreeSet::new(),
         });
         self.configure(i, conf);
@@ -214,6 +215,7 @@ impl Net {
                 Out::Bfd { peer, conf, .. } => drop(self.nodes[i].bfd.insert(peer, conf.is_some())),
                 Out::Reserve(a, n) => self.nodes[i].e.sr_reserved(a, n),
                 Out::Release(..) => {}
+                Out::Trap(t) => self.nodes[i].traps.push(t),
                 Out::Labels(v) => {
                     for (l, a) in v {
                         match a {
