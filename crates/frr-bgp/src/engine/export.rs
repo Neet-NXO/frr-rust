@@ -78,6 +78,13 @@ pub struct Params {
     reject_as_sets: bool,
 }
 
+impl Params {
+    /// Does the neighbour want segments with unicast routes?
+    pub fn srv6(&self) -> bool {
+        self.af.encap_srv6 || self.af.encap_srv6_relax
+    }
+}
+
 pub struct Group {
     pub p: Params,
     /// Parameters the current Adj-RIB-Out was built with, if they changed.
@@ -201,6 +208,11 @@ pub struct View<'a> {
     pub insts: &'a [Inst],
     pub switched: &'a HashMap<(IpAddr, u32), Option<u32>>,
     pub origins: &'a HashMap<(DestId, u32), (AttrId, PeerId)>,
+    pub srv6: &'a [Option<srv6::UnicastSid>; 2],
+}
+
+fn unicast_table(f: Family) -> bool {
+    matches!(f, Family::V4Unicast | Family::V6Unicast)
 }
 
 impl View<'_> {
@@ -224,6 +236,7 @@ impl View<'_> {
             || self.aggs.iter().any(|a| a.active && (a.conf.summary_only || a.conf.suppress_map.is_some()))
             || self.inst.conf.suppress_fib_pending
             || p.nhc.is_some()
+            || unicast_table(self.fam) && p.srv6()
             || p.fam != self.fam
             || a.send_ecomm_rpki
             || a.accept_own
@@ -351,7 +364,7 @@ impl View<'_> {
             reflect = true;
         }
         // RFC 9234 egress.
-        let unicast = matches!(fam, Family::V4Unicast | Family::V6Unicast);
+        let unicast = unicast_table(fam);
         if ebgp && unicast && a.x().otc.is_some() && matches!(p.role, Some(Role::Customer | Role::Peer | Role::RsClient)) {
             return None;
         }
@@ -392,7 +405,7 @@ impl View<'_> {
 
         let mut o = a.clone();
         o.weight = 0;
-        o.flags &= !(attr::F_SELF | attr::F_GRE);
+        o.flags &= !(attr::F_SELF | attr::F_GRE | attr::F_OWN_SID);
         if outside {
             if o.has(attr::F_MED) && e.src != LOCAL && !transparent && !af.med_unchanged {
                 o.flags &= !attr::F_MED;
@@ -555,6 +568,22 @@ impl View<'_> {
         if af.no_send_lcomm {
             o.lcomm = Blob::EMPTY;
         }
+        if fam.vpn() && !af.encap_allows(attr::srv6_service(a).is_some()) {
+            return None;
+        }
+        if unicast && (p.srv6() || a.other(attr::PREFIX_SID).is_some()) {
+            // Segments go only to those who want them, a label index only
+            // along with labels.
+            let index = attr::label_index(a).filter(|_| p.fam != fam);
+            let service = if p.srv6() { self.segment(p, d, e, a) } else { None };
+            if af.encap_srv6 && service.is_none() {
+                return None;
+            }
+            o.set_other(0xc0, attr::PREFIX_SID, service.as_deref());
+            if let Some(x) = index {
+                attr::set_label_index(&mut o, x);
+            }
+        }
         if p.fam != fam {
             // Our own label, unless the next hop stays that of the source.
             let theirs = reflect && !af.nh_self_force || af.nh_unchanged;
@@ -586,6 +615,21 @@ impl View<'_> {
             o.flags &= !attr::F_LOCAL_PREF;
         }
         Some(o)
+    }
+
+    /// The segment for a unicast route: the one received, or else ours.
+    fn segment(&self, p: &Params, d: DestId, e: Entry, a: &Attrs) -> Option<Vec<u8>> {
+        if let Some((t, v)) = attr::srv6_service(a) {
+            return Some([&[t][..], &(v.len() as u16).to_be_bytes(), v].concat());
+        }
+        let s = self.srv6[(self.fam == Family::V6Unicast) as usize].as_ref().filter(|_| self.inst.conf.vrf.is_none())?;
+        if let Some(m) = &s.route_map {
+            let mut c = self.rm_ctx(p, d, e, a);
+            if !p.pol.run(m, &mut a.clone(), &mut c) {
+                return None;
+            }
+        }
+        Some(s.tlv.clone())
     }
 
     /// Next hop dependent characteristics: the neighbours behind us, plus what
@@ -1192,7 +1236,7 @@ impl Engine {
     }
 
     pub(super) fn view<'a>(&'a self, inst: usize, fam: Family, tab: &'a Tab) -> View<'a> {
-        View { fam, index: inst, inst: &self.insts[inst], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t: &tab.t, aggs: &tab.aggs, labels: tab.labels.as_ref(), vrps: self.vrps(inst), insts: &self.insts, switched: &self.vpn.switched, origins: &tab.origin }
+        View { fam, index: inst, inst: &self.insts[inst], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t: &tab.t, aggs: &tab.aggs, labels: tab.labels.as_ref(), vrps: self.vrps(inst), insts: &self.insts, switched: &self.vpn.switched, origins: &tab.origin, srv6: &self.srv6.unicast }
     }
 
     pub(super) fn leave_groups(&mut self, id: PeerId, f: Family) {
@@ -1368,7 +1412,7 @@ impl Engine {
                     if !g.p.interval.is_zero() {
                         g.next = Some(now + g.p.interval);
                     }
-                    let v = View { fam: *f, index: *i, inst: &self.insts[*i], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t, aggs, labels: labels.as_ref(), vrps: self.vrps(*i), insts: &self.insts, switched: &self.vpn.switched, origins: origin };
+                    let v = View { fam: *f, index: *i, inst: &self.insts[*i], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t, aggs, labels: labels.as_ref(), vrps: self.vrps(*i), insts: &self.insts, switched: &self.vpn.switched, origins: origin, srv6: &self.srv6.unicast };
                     jobs.push((v, g));
                 }
             }

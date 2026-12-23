@@ -3,6 +3,7 @@
 use crate::tlv::{Password, SysId, MT_STD};
 use filter::{parse_proto, Filters};
 use igp::cfg::{after, num, Node, Schema, Tree};
+use igp::te::{affinity_map, AffinityMap, LinkParams};
 use igp::throttle::IetfConf;
 use rib_api::{Prefix, Proto};
 use std::collections::{BTreeMap, BTreeSet};
@@ -172,6 +173,7 @@ pub struct IfConf {
     pub ldp_sync: Option<bool>,
     pub ldp_holddown: Option<u16>,
     pub frr: [FrrConf; 2],
+    pub link: Option<LinkParams>,
 }
 
 impl Default for IfConf {
@@ -180,7 +182,7 @@ impl Default for IfConf {
             v4: false, v6: false, circuit: L12, p2p: false, passive: false, metric: PerLevel::both(10), hello: PerLevel::both(3),
             multiplier: PerLevel::both(10), csnp: PerLevel::both(10), psnp: PerLevel::both(2), priority: PerLevel::both(64),
             password: Password::None, padding: Padding::Always, no_threeway: false, bfd: false, bfd_profile: None, no_mt: BTreeSet::new(),
-            ldp_sync: None, ldp_holddown: None, frr: Default::default(),
+            ldp_sync: None, ldp_holddown: None, frr: Default::default(), link: None,
         }
     }
 }
@@ -238,6 +240,7 @@ pub struct Conf {
     pub csnp_delay: Option<(u16, bool)>,
     pub ifs: BTreeMap<String, IfConf>,
     pub filters: Arc<Filters>,
+    pub affinity: AffinityMap,
 }
 
 impl Conf {
@@ -251,7 +254,7 @@ impl Conf {
             te_router: None, te_router6: None, te_export: false,
             sr: SrConf { srgb: (16000, 23999), srlb: (15000, 15999), ..Default::default() },
             srv6: None, flex: BTreeMap::new(), lfa: Default::default(), spf_priority: Default::default(), ldp_sync: false, ldp_holddown: 0,
-            tier: None, csnp_delay: None, ifs: BTreeMap::new(), filters: Arc::default(),
+            tier: None, csnp_delay: None, ifs: BTreeMap::new(), filters: Arc::default(), affinity: BTreeMap::new(),
         }
     }
     /// The topology for IPv6.
@@ -271,7 +274,9 @@ pub static SCHEMA: Schema = Schema {
         "mpls ldp-sync holddown", "segment-routing global-block", "segment-routing node-msd", "segment-routing prefix %",
         "segment-routing prefix % algorithm %", "fast-reroute priority-limit", "fast-reroute lfa tiebreaker % index %",
         "fast-reroute remote-lfa prefix-list", "topology %", "fabric-tier", "triggered-csnp-delay", "locator", "interface",
-        "max-segs-left", "max-end-pop", "max-h-encaps", "max-end-d", "priority", "metric-type", "affinity %",
+        "max-segs-left", "max-end-pop", "max-h-encaps", "max-end-d", "priority", "metric-type", "affinity-map %",
+        "metric", "max-bw", "max-rsv-bw", "unrsv-bw %", "admin-grp", "neighbor % as", "delay", "delay-variation", "packet-loss", "res-bw",
+        "ava-bw", "use-bw", "affinity-mode",
         "isis circuit-type", "isis metric", "isis hello-interval", "isis hello-multiplier", "isis csnp-interval", "isis psnp-interval",
         "isis priority", "isis password", "isis bfd profile", "isis hello padding", "isis mpls ldp-sync holddown",
         "isis fast-reroute remote-lfa maximum-metric", "isis fast-reroute remote-lfa tunnel", "isis fast-reroute ti-lfa",
@@ -366,6 +371,7 @@ fn password(kind: &str, p: &str) -> Result<Password, String> {
 pub fn compile(fabric: bool, t: &Tree, filters: &Arc<Filters>, bad: &mut Vec<String>) -> Vec<Conf> {
     let me = if fabric { "openfabric" } else { "isis" };
     let mut out: Vec<Conf> = vec![];
+    let affinity: AffinityMap = t.0.iter().filter_map(|n| affinity_map(&n.line.split(' ').collect::<Vec<_>>())).collect();
     for n in &t.0 {
         let w: Vec<&str> = n.line.split(' ').collect();
         let (tag, vrf) = match w.as_slice() {
@@ -385,6 +391,7 @@ pub fn compile(fabric: bool, t: &Tree, filters: &Arc<Filters>, bad: &mut Vec<Str
             }
         }
         c.filters = filters.clone();
+        c.affinity = affinity.clone();
         out.push(c);
     }
     for n in &t.0 {
@@ -404,6 +411,7 @@ pub fn compile(fabric: bool, t: &Tree, filters: &Arc<Filters>, bad: &mut Vec<Str
                     Ok(())
                 }
                 [x, r @ ..] if *x == me => if_line(&mut f, r),
+                ["link-params"] => LinkParams::parse(k).map(|l| f.link = Some(l)),
                 ["no", x, r @ ..] if *x == me => no_if_line(&mut f, r),
                 _ => continue,
             };

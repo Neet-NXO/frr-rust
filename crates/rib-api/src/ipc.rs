@@ -64,11 +64,13 @@ impl Wire for Labels {
 
 impl Wire for Segments {
     fn put(&self, out: &mut Vec<u8>) {
+        out.push(self.reduced as u8);
         out.push(self.len);
         self.as_slice().iter().for_each(|s| s.put(out));
     }
     fn get(r: &mut Reader) -> Option<Segments> {
-        Vec::get(r).and_then(|v: Vec<Ipv6Addr>| Segments::new(&v))
+        let reduced = u8::get(r)? != 0;
+        Vec::get(r).and_then(|v: Vec<Ipv6Addr>| Segments::new(&v)).map(|s| s.reduced(reduced))
     }
 }
 
@@ -514,7 +516,7 @@ mod tests {
         let mut b = RouteBatch::new(VrfId(7));
         let hops = vec![
             NextHop { weight: 200, color: 9, backup: true, ..NextHop::gateway(a("10.0.0.1")).with_encap(Encap::Mpls(Labels::new(&[16, 1_000_000]).unwrap())) },
-            NextHop { vrf: Some(VrfId(3)), onlink: true, ..NextHop::interface(4).with_encap(Encap::Srv6(Segments::new(&["fc00::1".parse().unwrap()]).unwrap())) },
+            NextHop { vrf: Some(VrfId(3)), onlink: true, ..NextHop::interface(4).with_encap(Encap::Srv6(Segments::new(&["fc00::1".parse().unwrap()]).unwrap().reduced(true))) },
             NextHop::blackhole().with_encap(Encap::Vxlan { vni: 100, router_mac: [1, 2, 3, 4, 5, 6] }),
         ];
         let x = b.attrs(RouteAttrs { tag: 5, src: Some(a("::1")), ..RouteAttrs::new(NextHopGroup::new(hops, false), 200).metric(u32::MAX).mtu(1400) });

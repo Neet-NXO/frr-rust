@@ -6,11 +6,12 @@ use rib_api::{InterfaceAddr, InterfaceInfo, NextHopStatus, Proto, RedistributedR
 #[derive(Default)]
 pub(super) struct Mock {
     pub(super) labels: Mutex<BTreeMap<u32, String>>,
+    pub(super) sids: Mutex<BTreeMap<std::net::Ipv6Addr, String>>,
     /// Calls to allocate, reserve and release labels.
     pub(super) ranges: Mutex<Vec<String>>,
     fib: Mutex<BTreeMap<(u32, String), String>>,
     tracked: Mutex<Vec<(u32, IpAddr)>>,
-    sub: Mutex<Option<Subscription>>,
+    pub(super) sub: Mutex<Option<Subscription>>,
     advertise: Mutex<Vec<u32>>,
 }
 
@@ -32,7 +33,10 @@ fn hops(g: &rib_api::NextHopGroup) -> String {
             }
             s
         }
-        None => "blackhole".into(),
+        None => match &n.encap {
+            rib_api::Encap::Srv6(s) => format!("seg6 {:?}{}", s.as_slice(), if s.is_reduced() { " reduced" } else { "" }),
+            _ => "blackhole".into(),
+        },
     }).collect();
     h.join(",")
 }
@@ -59,6 +63,14 @@ impl RibClient for Mock {
                 Some(rib_api::LabelAction::Forward(g)) => m.insert(l, hops(&g)),
             };
         }
+        Ok(())
+    }
+    fn set_sid(&self, sid: std::net::Ipv6Addr, a: Option<rib_api::SidAction>) -> Result<(), RibClosed> {
+        let mut m = self.sids.lock().unwrap();
+        match a {
+            Some(a) => m.insert(sid, format!("{a:?}")),
+            None => m.remove(&sid),
+        };
         Ok(())
     }
     fn submit(&self, b: RouteBatch) -> Result<(), RibClosed> {

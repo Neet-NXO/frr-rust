@@ -42,6 +42,8 @@ pub const F_WEIGHT: u8 = 16;
 pub const F_SELF: u8 = 32;
 /// Labels may be sent through a GRE tunnel to the next hop.
 pub const F_GRE: u8 = 64;
+/// The SRv6 segment is one of ours.
+pub const F_OWN_SID: u8 = 128;
 
 // Well-known communities.
 pub const C_GSHUT: u32 = 0xffff0000;
@@ -759,6 +761,42 @@ pub fn srv6_service(a: &Attrs) -> Option<(u8, &[u8])> {
         if t == 4 || t == 5 {
             return Some((t, v));
         }
+    }
+    None
+}
+
+/// The segment that packets have to be sent to for SRv6. Part of it may be in
+/// the label field.
+pub fn srv6_sid(a: &Attrs) -> Option<std::net::Ipv6Addr> {
+    let (t, v) = srv6_service(a)?;
+    if t == 4 {
+        // Reserved, type, flags, segment.
+        return v.get(3..19).map(|s| <[u8; 16]>::try_from(s).unwrap().into());
+    }
+    let mut r = Rd(v.get(1..)?);
+    while let (Some(t), Some(l)) = (r.u8(), r.u16()) {
+        let v = r.take(l as usize)?;
+        if t != 1 {
+            continue;
+        }
+        let mut sid = u128::from_be_bytes(v.get(1..17)?.try_into().unwrap());
+        // SID structure: lengths of block, node, function and argument, then
+        // how much is in the label, and where it belongs.
+        let mut r = Rd(v.get(21..)?);
+        while let (Some(t), Some(l)) = (r.u8(), r.u16()) {
+            let v = r.take(l as usize)?;
+            if t != 1 || l < 6 || v[4] == 0 {
+                continue;
+            }
+            let (len, at, label) = (v[4] as u32, v[5] as u32, a.label >> 4);
+            // Special labels are none, so there is nothing that could be right.
+            if len > 20 || len + at > 128 || label < 16 {
+                return None;
+            }
+            let shift = 128 - at - len;
+            sid = sid & !((u128::MAX >> (128 - len)) << shift) | ((label >> (20 - len)) as u128) << shift;
+        }
+        return Some(sid.into()).filter(|_| sid != 0);
     }
     None
 }
