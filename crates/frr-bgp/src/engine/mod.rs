@@ -7,6 +7,7 @@
 //! times while the engine is busy is decided and advertised once.
 
 pub mod evpn;
+pub mod flow;
 pub mod export;
 mod import;
 mod labels;
@@ -425,6 +426,8 @@ pub struct Inst {
     fib_wait: std::collections::VecDeque<(Instant, Family, Vec<Prefix>)>,
     /// By which the RIB knows packets for this VRF: IPv4 and IPv6 routes.
     vpn_label: [Option<vpn::VrfLabel>; 2],
+    /// Installed Flowspec rules, and for which VRF.
+    flows: (VrfId, Vec<rib_api::FlowRule>),
 }
 
 pub struct Engine {
@@ -460,6 +463,8 @@ pub struct Engine {
     vpn: vpn::VpnState,
     srv6: srv6::State,
     pub evpn: evpn::State,
+    /// Look at the Flowspec rules again.
+    flows_dirty: bool,
 }
 
 pub struct Handle {
@@ -525,6 +530,7 @@ impl Engine {
             vpn: Default::default(),
             srv6: Default::default(),
             evpn: Default::default(),
+            flows_dirty: false,
         };
         (e, Handle { tx, ctl: ctl_rx })
     }
@@ -756,6 +762,7 @@ impl Engine {
                         saw_bandwidth: false,
                         fib_wait: Default::default(),
                         vpn_label: [None; 2],
+                        flows: Default::default(),
                     });
                     (self.insts.len() - 1, true)
                 }
@@ -804,6 +811,7 @@ impl Engine {
         self.sync_sids();
         self.sync_leaks();
         self.evpn.stale = true;
+        self.flows_dirty = true;
         self.subscribe();
         self.find_neighbours();
         for v in checked {
@@ -1504,6 +1512,7 @@ impl Engine {
             }
             RibEvent::Vrf(v) => {
                 self.vrfs.insert(v.name.clone(), v);
+                self.flows_dirty = true;
                 for i in 0..self.insts.len() {
                     let was = (self.insts[i].vrf, self.insts[i].vrf_ready);
                     self.pick_vrf(i);
@@ -1529,6 +1538,7 @@ impl Engine {
             }
             RibEvent::VrfGone { name, .. } => {
                 self.vrfs.remove(&name);
+                self.flows_dirty = true;
                 for i in 0..self.insts.len() {
                     if self.insts[i].conf.vrf.as_deref() == Some(&name) {
                         self.insts[i].vrf_ready = false;
@@ -1852,6 +1862,7 @@ impl Engine {
                 break;
             }
         }
+        self.flow_update();
         self.monitor();
         self.flush_groups(idle);
     }
@@ -1895,6 +1906,7 @@ impl Engine {
         let max = (af.max_paths.unwrap_or(1), af.max_paths_ibgp.unwrap_or(1));
         let vpn_src = matches!(f, Family::V4Unicast | Family::V6Unicast) && self.exports(i, f);
         let vpn_dst = f.vpn() && conf.vrf.is_none() && self.insts.iter().any(|x| self.imports(x, f));
+        self.flows_dirty |= f.flowspec();
         let evpn_src = self.evpn_exports(i, f);
         let evpn_dst = f == Family::Evpn && self.evpn.inst == Some(i);
         let to_fib = self.fib_tx.is_some()

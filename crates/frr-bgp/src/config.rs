@@ -582,6 +582,10 @@ pub struct AfConf {
     /// `no bgp retain route-target all`: forget VPN routes that no VRF imports.
     pub drop_unwanted: bool,
     pub sid_export: Option<SidExport>,
+    /// Route targets of Flowspec rules that send packets into this VRF.
+    pub redirect_import: Vec<Vec<u8>>,
+    /// Flowspec rules apply to packets from these interfaces only.
+    pub local_install: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -832,6 +836,7 @@ fn key_len(t: &[&str]) -> usize {
         ["sid", "vpn", ..] => 3,
         ["sid", "export", ..] => 2,
         ["locator" | "encap-behavior", ..] => 1,
+        ["rt" | "route-target" | "rt6" | "route-target6", "redirect", "import", ..] => 3,
         ["rt" | "route-map", "vpn", ..] => 3,
         ["rd", _] | ["flooding" | "advertise-pip", ..] => 1,
         ["dup-addr-detection", ..] | ["mac-vrf", "soo", ..] | ["ead-es-frag", ..] => 2.min(t.len()),
@@ -2270,6 +2275,8 @@ fn compile_af(t: &[&str], fam: Family, a: &mut AfConf) -> Result<bool, String> {
                 a.vpn.rt_export = r;
             }
         }
+        ["rt" | "route-target" | "rt6" | "route-target6", "redirect", "import", v @ ..] => a.redirect_import = v.iter().map(|x| redirect_target(x).ok_or_else(|| format!("bad route target '{x}'"))).collect::<Result<_, _>>()?,
+        ["local-install", n] => a.local_install.push(n.to_string()),
         ["label", "vpn", "export", "allocation-mode", v] => a.vpn.per_nexthop = *v == "per-nexthop",
         ["label", "vpn", "export", "auto"] => a.vpn.label = VpnLabel::Auto,
         ["label", "vpn", "export", v] => a.vpn.label = VpnLabel::Fixed(num::<u32>(v).ok().filter(|l| *l <= 0xf_ffff).ok_or("bad label")?),
@@ -2291,6 +2298,18 @@ fn compile_af(t: &[&str], fam: Family, a: &mut AfConf) -> Result<bool, String> {
         return Err("prefix does not belong to this address family".into());
     }
     Ok(true)
+}
+
+/// `AS:N`, `IPV4:N`, or `IPV6:N` as an IPv6 address specific community.
+fn redirect_target(s: &str) -> Option<Vec<u8>> {
+    if let Some(v) = parse_ecomm(2, s) {
+        return Some(v.to_vec());
+    }
+    let (a, n) = s.rsplit_once(':')?;
+    let mut o = vec![0, 2];
+    o.extend(a.parse::<std::net::Ipv6Addr>().ok()?.octets());
+    o.extend(n.parse::<u16>().ok()?.to_be_bytes());
+    Some(o)
 }
 
 fn compile_nbr(p: &mut PeerConf, fam: Option<Family>, no: bool, t: &[&str]) -> Result<bool, String> {
