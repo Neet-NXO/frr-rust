@@ -101,6 +101,7 @@ X
 exit
 router ospf
  ospf router-id $1.$1.$1.$1
+ mpls ldp-sync
 exit
 router isis CORE
  net 49.0001.0000.0000.000$1.00
