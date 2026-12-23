@@ -371,7 +371,7 @@ fn the_management_restarts() {
     let old = t.conf();
     assert!(old.contains("other") && old.contains("aa 9") && old.contains("bb 9"));
     let pids = t.pids();
-    // The copy is made at most once in a second.
+    // The copy follows a little later.
     eventually("copy", || std::fs::read_to_string(t.dir.join("v.d/running.conf")).is_ok_and(|c| c == old));
     kill(t.pid("mgmt"), libc::SIGKILL);
     std::thread::sleep(Duration::from_millis(100));
@@ -601,6 +601,7 @@ impl Telnet {
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         Telnet(s)
     }
+    #[track_caller]
     fn until(&mut self, end: &str) -> String {
         let mut v = vec![];
         let mut b = [0];
@@ -612,6 +613,7 @@ impl Telnet {
         }
         String::from_utf8_lossy(&v).into_owned()
     }
+    #[track_caller]
     fn say(&mut self, line: &str, end: &str) -> String {
         self.0.write_all(line.as_bytes()).unwrap();
         self.0.write_all(b"\r\0").unwrap();
@@ -671,7 +673,8 @@ fn telnet() {
     c.0.write_all(b"q").unwrap();
     c.until("r# \x1b[K");
     c.say("disable", "r> \x1b[K");
-    // The connection waits for a new management process.
+    // The connection waits for a new management process, which knows what has been copied.
+    eventually("copy", || std::fs::read_to_string(t.dir.join("v.d/running.conf")).unwrap().contains("\npassword 8 "));
     kill(t.pid("mgmt"), libc::SIGKILL);
     assert!(c.is_over());
     let mut c = Telnet::new(port);

@@ -27,8 +27,10 @@ const STABLE: Duration = Duration::from_secs(300);
 const ARRIVE: Duration = Duration::from_secs(30);
 /// How long to wait for a process that restarts by command.
 const RETURN: Duration = Duration::from_secs(15);
-/// The least time between two copies of the running configuration.
-const SNAPSHOT_EVERY: Duration = Duration::from_secs(1);
+/// The least time between two copies of the running configuration is ten times what
+/// one takes, within these bounds. What was configured since the last one is lost for
+/// `core` if the management process dies.
+const SNAPSHOT_EVERY: (Duration, Duration) = (Duration::from_millis(10), Duration::from_secs(1));
 /// Follows the reason when a statement ends a module.
 pub const RESTARTS: &str = "; it restarts with its previous configuration";
 /// Copy of the running configuration, for a new management process.
@@ -502,13 +504,14 @@ impl Host {
     fn supervise(&self, rx: Receiver<Event>) {
         let mut copy = String::new();
         let mut copy_at = Some(Instant::now());
+        let mut next_copy = Instant::now();
         loop {
             let confirm = lock(&self.confirm).as_ref().map(|c| Instant::now() + c.0.duration_since(SystemTime::now()).unwrap_or_default());
             let next = self.slots.iter().filter_map(|s| lock(&s.state).retry_at).chain(confirm).chain(copy_at).min();
             let wait = next.map_or(TICK, |t| t.saturating_duration_since(Instant::now()).min(TICK));
             let e = rx.recv_timeout(wait);
             if copy_at.is_none() {
-                copy_at = Some(Instant::now() + SNAPSHOT_EVERY);
+                copy_at = Some(next_copy);
             }
             match e {
                 Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => break,
@@ -525,7 +528,9 @@ impl Host {
             self.unconfirmed();
             if copy_at.is_some_and(|t| t <= Instant::now()) {
                 copy_at = None;
+                let start = Instant::now();
                 self.snapshot(&mut copy);
+                next_copy = Instant::now() + (start.elapsed() * 10).clamp(SNAPSHOT_EVERY.0, SNAPSHOT_EVERY.1);
             }
         }
         // Processes are up to the main process.
