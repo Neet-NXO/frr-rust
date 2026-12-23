@@ -355,10 +355,14 @@ fn vrf_instances_follow_the_kernel() {
 }
 
 pub(super) fn link(n: &mut Net, ifindex: u32, name: &str, addrs: &[&str], up: bool) {
+    link_in(n, 0, ifindex, name, addrs, up);
+}
+
+pub(super) fn link_in(n: &mut Net, vrf: u32, ifindex: u32, name: &str, addrs: &[&str], up: bool) {
     let i = InterfaceInfo {
         ifindex,
         name: name.into(),
-        vrf: VrfId(0),
+        vrf: VrfId(vrf),
         mtu: 1500,
         mac: vec![],
         kind: String::new(),

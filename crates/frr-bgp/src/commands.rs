@@ -116,6 +116,7 @@ pub const COMMANDS: &[Command] = &[
     Command::config(Top, "bgp community-list <standard|expanded> NAME [seq (0-4294967295)] <permit|deny> LINE...", "Community filter"),
     Command::config(Top, "bgp large-community-list <standard|expanded> NAME [seq (0-4294967295)] <permit|deny> LINE...", "Large community filter"),
     Command::config(Top, "bgp extcommunity-list <standard|expanded> NAME [seq (0-4294967295)] <permit|deny> LINE...", "Extended community filter"),
+    Command::config(Top, "bgp snmp traps <rfc4273|rfc4382|bgp4-mibv2>", "SNMP notifications to send"),
     Command::config(Top, "bgp community alias COMMUNITY NAME", "Name for a community"),
     Command::config(Top, "mac access-list NAME [seq (1-4294967295)] <permit|deny> <X:X:X:X:X:X|any>", "MAC address filter"),
     Command::config(Top, "dump bgp <all|all-et|updates|updates-et|routes-mrt> PATH [INTERVAL]", "Write messages or routes to MRT files"),
