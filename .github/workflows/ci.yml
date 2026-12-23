@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  clippy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup update stable --no-self-update && rustup show
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Fails for errors only, not for warnings.
+      - run: cargo clippy --workspace --all-targets --locked
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup update stable --no-self-update && rustup show
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Programs and kernel modules for the system tests
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq iproute2 iputils-ping iptables nftables snmp snmpd "linux-modules-extra-$(uname -r)"
+          sudo systemctl disable --now snmpd
+          sudo modprobe -a dummy veth vrf bonding 8021q macvlan bridge vxlan ip_gre ip6_gre mpls_router mpls_iptunnel
+      - run: cargo test --workspace --no-run --locked
+      # The system tests need root. With ZEBRA_TEST_ALL those of zebra fail instead of
+      # being skipped if the kernel lacks something. FRR is not installed, so
+      # the comparisons with it are skipped.
+      - run: cargo test --workspace --no-fail-fast --locked
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          ZEBRA_TEST_ALL: 1

@@ -68,17 +68,12 @@ impl Drop for Entered {
     }
 }
 
-/// What a panic says. (`payload_as_str` needs a newer Rust than Debian 13 has.)
-fn text(payload: &(dyn std::any::Any + Send)) -> &str {
-    payload.downcast_ref::<String>().map(String::as_str).or(payload.downcast_ref::<&str>().copied()).unwrap_or("panic")
-}
-
 impl Context {
     pub fn new(s: Setup) -> Context {
         static HOOK: Once = Once::new();
         HOOK.call_once(|| {
             std::panic::set_hook(Box::new(|p| {
-                let msg = text(p.payload());
+                let msg = p.payload_as_str().unwrap_or("panic");
                 let at = p.location().map(|l| format!(" at {}:{}", l.file(), l.line())).unwrap_or_default();
                 let reason = format!("{msg}{at}");
                 crate::error!("panic in thread '{}': {reason}\n{}", std::thread::current().name().unwrap_or("?"), std::backtrace::Backtrace::capture());
@@ -181,7 +176,10 @@ impl Context {
     /// For the host: call into the module. A panic is returned, not reported.
     pub fn guard<R>(&self, f: impl FnOnce() -> R) -> Result<R, String> {
         let _e = Entered { old: CURRENT.with(|c| c.replace(Some(self.clone()))), guarded: GUARDED.replace(true) };
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| text(&*p).to_string())
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
+            let s = p.downcast_ref::<String>().map(String::as_str).or(p.downcast_ref::<&str>().copied());
+            s.unwrap_or("panic").to_string()
+        })
     }
 
     /// For the host: names of the module's threads that still run.

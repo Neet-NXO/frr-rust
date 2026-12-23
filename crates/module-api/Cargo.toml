@@ -3,6 +3,7 @@ name = "module-api"
 description = "What a protocol implements to run inside the single frr process"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

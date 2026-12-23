@@ -3,6 +3,7 @@ name = "rib-api"
 description = "Interface between routing protocols (BGP, ...) and the Linux RIB/interface manager"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

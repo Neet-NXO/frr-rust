@@ -3,6 +3,7 @@ name = "ldp"
 description = "Label Distribution Protocol (RFC 5036, 4447, 5561, 5918, 5919, 6720, 7552)"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

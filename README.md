@@ -16,4 +16,11 @@
 | `crates/frr` | 主程序 `frr`（守护进程加各协议子进程）与命令行 `vtysh` |
 | `crates/northbound` | YANG 模块、配置与 YANG 数据的互相转换、NETCONF 与 gRPC |
 
-构建与测试：`cargo build --release`、`cargo test --workspace`。
+构建与测试：`cargo build --release`、`cargo test --workspace`。需要官网最新的稳定版 Rust：`rustup update stable`。
+
+每个 PR 和 `main` 的每次更新都由 `.github/workflows/ci.yml` 检查。与原版 FRR 对比的测试不在其中。
+
+## 约定
+
+- 使用最新的稳定版 Rust，不为旧版本改写代码。
+- 已有合适的 crate 就用它，不自己写，除非它的性能太差。
