@@ -7,11 +7,13 @@ use crate::config::Config;
 use crate::engine::{spawner, Engine, Event, Services, Spawn};
 use crate::session;
 use crossbeam_channel::{Receiver, Sender};
+use rib_api::{EventSink, RibClient, RibClosed};
 use std::io::Write;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-type RibConnect = Box<dyn FnOnce(rib_api::EventSink) -> Result<Arc<dyn rib_api::RibClient>, rib_api::RibClosed> + Send>;
+type RibConnect = Box<dyn FnOnce(EventSink) -> Result<Arc<dyn RibClient>, RibClosed> + Send>;
 
 pub struct Options {
     /// Configuration in FRR syntax.
@@ -53,8 +55,22 @@ fn connect_bfd(b: Arc<dyn bfd_api::Bfd>, tx: Sender<Event>) -> Option<Box<dyn bf
     .ok()
 }
 
+/// Passes the events of one connection to the RIB on. When there is another
+/// one, what still comes from this one is of no interest.
+fn sink(run: &Arc<AtomicU32>, tx: Sender<Event>) -> EventSink {
+    let mine = run.fetch_add(1, Ordering::AcqRel) + 1;
+    let run = run.clone();
+    Box::new(move |e| {
+        if run.load(Ordering::Acquire) == mine {
+            let _ = tx.send(Event::Rib(e));
+        }
+    })
+}
+
 pub struct Bgp {
     tx: Sender<Event>,
+    /// Number of the current connection to the RIB.
+    run: Arc<AtomicU32>,
     /// Gets a message when everything has ended; closed if BGP crashed.
     done: Receiver<()>,
 }
@@ -66,13 +82,9 @@ impl Bgp {
         let (rib, bfd) = (o.rib, o.bfd);
         let mut gone = None;
         let alone = rib.is_none();
+        let run_number = Arc::new(AtomicU32::new(0));
         let (mut engine, h) = Engine::with(&o.spawn, |tx| -> Services {
-            let a = tx.clone();
-            let rib = rib.map(|f| {
-                f(Box::new(move |e| {
-                    let _ = a.send(Event::Rib(e));
-                }))
-            });
+            let rib = rib.map(|f| f(sink(&run_number, tx.clone())));
             let rib = rib.and_then(|r| r.map_err(|e| gone = Some(e)).ok());
             (rib, bfd.and_then(|b| connect_bfd(b, tx.clone())))
         });
@@ -108,7 +120,7 @@ impl Bgp {
             let _ = end.send(());
         };
         (o.spawn)("bgp", Box::new(run)).map_err(|e| e.to_string())?;
-        Ok((Bgp { tx, done }, warn))
+        Ok((Bgp { tx, run: run_number, done }, warn))
     }
 
     /// Execute an operational command, for example `show bgp summary json`.
@@ -138,6 +150,18 @@ impl Bgp {
         let tx = self.tx.clone();
         move |b| {
             let _ = tx.send(Event::BfdService(b.and_then(|b| connect_bfd(b, tx.clone()))));
+        }
+    }
+
+    /// Call the result when the RIB has restarted, with a function that connects
+    /// to it. Sessions and tables stay.
+    pub fn rib_setter(&self) -> impl Fn(&dyn Fn(EventSink) -> Result<Arc<dyn RibClient>, RibClosed>) + Send + Sync + 'static {
+        let (tx, run) = (self.tx.clone(), self.run.clone());
+        move |connect| {
+            // If that one has ended already, there will be another.
+            if let Ok(r) = connect(sink(&run, tx.clone())) {
+                let _ = tx.send(Event::RibService(r));
+            }
         }
     }
 

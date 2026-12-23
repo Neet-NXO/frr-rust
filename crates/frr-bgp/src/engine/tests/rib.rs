@@ -161,6 +161,11 @@ impl Mock {
     pub(super) fn overlay(&self) -> String {
         self.evpn.lock().unwrap().iter().map(|(k, v)| format!("{k}={v}\n")).collect()
     }
+    /// BGP has ended.
+    pub(super) fn assert_released(&self) {
+        assert!(self.tracked.lock().unwrap().is_empty(), "next hops are still tracked");
+        assert!(self.advertise.lock().unwrap().is_empty());
+    }
     pub(super) fn get(&self, vrf: u32, p: &str) -> String {
         // The submitting thread runs behind the engine.
         std::thread::sleep(Duration::from_millis(30));
@@ -181,6 +186,42 @@ pub(super) fn start(peers: &[u8], more: &str) -> (Net, Arc<Mock>) {
     }
     n.run();
     (n, m)
+}
+
+impl Mock {
+    /// All that it knows and has to keep.
+    fn state(&self, e: &Engine) -> Vec<String> {
+        // The submitting thread runs behind the engine.
+        std::thread::sleep(Duration::from_millis(30));
+        let mut s = vec![];
+        let there = |v: u32| v == 0 || e.vrfs.values().any(|x| x.id.0 == v);
+        // With a VRF its routes are gone.
+        s.extend(self.fib.lock().unwrap().iter().filter(|r| there(r.0 .0)).map(|(k, v)| format!("route {k:?} {v}")));
+        s.extend(self.labels.lock().unwrap().iter().map(|(k, v)| format!("label {k} {v}")));
+        s.extend(self.sids.lock().unwrap().iter().map(|(k, v)| format!("segment {k} {v}")));
+        // Nobody forwards into a segment without being told to.
+        s.extend(self.evpn.lock().unwrap().iter().map(|(k, v)| format!("evpn {k} {v}")).filter(|l| !l.ends_with("df false")));
+        s.extend(self.flows.lock().unwrap().iter().filter(|f| !f.1.is_empty()).map(|(k, v)| format!("flows {k} {v:?}")));
+        let mut t: Vec<_> = self.tracked.lock().unwrap().iter().map(|t| format!("next hop {t:?}")).collect();
+        t.extend(self.advertise.lock().unwrap().iter().map(|i| format!("advertise {i}")));
+        t.sort();
+        s.extend(t);
+        s.push(format!("{:?}", self.sub.lock().unwrap()));
+        s
+    }
+}
+
+impl Net {
+    /// The RIB restarts and knows nothing any more.
+    pub(super) fn replace_rib(&mut self) -> Option<Arc<Mock>> {
+        let old = self.rib.take()?;
+        let new = Arc::new(Mock::default());
+        self.rib = Some(new.clone());
+        self.e.handle(Event::RibService(new.clone()));
+        self.run();
+        assert_eq!(new.state(&self.e).join("\n"), old.state(&self.e).join("\n"));
+        Some(new)
+    }
 }
 
 const P: &str = "10.1.0.0/16";
@@ -205,7 +246,6 @@ fn installs_best_paths() {
     n.lost(11);
     assert_eq!(m.get(0, P), "-");
     n.finish();
-    assert!(m.tracked.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -467,4 +507,74 @@ fn link_local_neighbour_by_address() {
     assert_eq!((scope::of(c.addr), scope::bare(c.addr).to_string()), (8, "fe80::9".into()));
     assert!(m.advertise.lock().unwrap().is_empty());
     n.finish();
+}
+
+fn end_of_patience(n: &mut Net) {
+    n.e.rejoined();
+    n.run();
+}
+
+#[test]
+fn sessions_survive_a_new_rib() {
+    let (mut n, m) = start(&[11, 12], " address-family ipv4 unicast\n redistribute static\n exit-address-family\n");
+    redist(&mut n, 0, "10.8.0.0/16", Proto::Static, Some(5));
+    redist(&mut n, 0, "10.9.0.0/16", Proto::Static, Some(5));
+    n.send(11, P, "path=65011");
+    nh(&mut n, 0, 11, true, true, 0);
+    assert_eq!(m.get(0, P), "10.0.0.11 [20/0]");
+    let before = n.sims[&12].adj.clone();
+    assert_eq!(before.len(), 3);
+    n.sims.get_mut(&12).unwrap().log.clear();
+    let m = n.replace_rib().unwrap();
+    assert_eq!(m.get(0, P), "10.0.0.11 [20/0]");
+    // It does not know the next hop yet; OSPF has to start again as well.
+    nh(&mut n, 0, 11, false, false, 0);
+    redist(&mut n, 0, "10.8.0.0/16", Proto::Static, Some(5));
+    n.run();
+    assert_eq!(m.get(0, P), "10.0.0.11 [20/0]");
+    assert_eq!(n.sims[&12].log, [""; 0], "neighbours notice nothing");
+    // New routes are handled as always.
+    n.send(11, "10.2.0.0/16", "path=65011");
+    assert_eq!(m.get(0, "10.2.0.0/16"), "10.0.0.11 [20/0]");
+    nh(&mut n, 0, 11, true, true, 0);
+    end_of_patience(&mut n);
+    assert_eq!(m.get(0, P), "10.0.0.11 [20/0]");
+    // This one is not there any more.
+    assert_eq!(n.adv(12, "10.9.0.0/16"), "-");
+    assert_ne!(n.adv(12, "10.8.0.0/16"), "-");
+    // From now on everything counts at once.
+    nh(&mut n, 0, 11, false, false, 0);
+    assert_eq!(m.get(0, P), "-");
+    n.finish();
+}
+
+#[test]
+fn next_hops_that_stay_away_after_a_restart() {
+    let (mut n, _) = start(&[11, 12], "");
+    n.send(11, P, "path=65011");
+    nh(&mut n, 0, 11, true, true, 0);
+    let m = n.replace_rib().unwrap();
+    nh(&mut n, 0, 11, false, false, 0);
+    assert_ne!(n.adv(12, P), "-");
+    end_of_patience(&mut n);
+    assert_eq!((m.get(0, P), n.adv(12, P)), ("-".into(), "-".into()));
+    n.finish();
+}
+
+#[test]
+fn a_vrf_that_vanished_with_the_rib() {
+    let m = Arc::new(Mock::default());
+    let mut n = Net::new(Some(m.clone()), "router bgp 65000 vrf RED\n bgp router-id 10.0.0.1\n no bgp ebgp-requires-policy\n neighbor 10.0.0.11 remote-as 65011\n");
+    n.e.handle(Event::Rib(RibEvent::Vrf(VrfInfo { id: VrfId(7), name: "RED".into(), table: 7, router_id: None })));
+    n.run();
+    n.up(11);
+    n.send(11, P, "path=65011");
+    nh(&mut n, 7, 11, true, true, 0);
+    assert_eq!(m.get(7, P), "10.0.0.11 [20/0]");
+    let m = n.replace_rib().unwrap();
+    assert_eq!(m.get(7, P), "10.0.0.11 [20/0]");
+    assert!(n.sims[&11].closed.is_none());
+    end_of_patience(&mut n);
+    // The RIB has removed its routes with it.
+    assert!(n.e.vrfs.is_empty() && n.sims[&11].closed.is_some());
 }

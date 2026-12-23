@@ -13,6 +13,7 @@ mod import;
 mod labels;
 mod local;
 mod monitor;
+mod rejoin;
 pub mod show;
 mod show_misc;
 mod show_path;
@@ -176,6 +177,8 @@ pub enum Event {
     Command { line: String, from: Option<show::Cursor>, reply: Sender<show::Page> },
     Configure { text: String, reply: Sender<Result<Vec<String>, String>> },
     Rib(RibEvent),
+    /// The RIB has restarted; this is the new connection.
+    RibService(Arc<dyn RibClient>),
     Bfd(bfd_api::BfdEvent),
     BfdService(Option<Box<dyn bfd_api::BfdClient>>),
     /// A complete new configuration.
@@ -533,6 +536,8 @@ pub struct Engine {
     /// Look at the Flowspec rules again.
     flows_dirty: bool,
     snmp: snmp::State,
+    rejoin: rejoin::Rejoin,
+    spawn: Spawn,
 }
 
 pub struct Handle {
@@ -563,12 +568,7 @@ impl Engine {
         let (tx, rx) = crossbeam_channel::unbounded();
         let (rib, bfd) = connect(&tx);
         let (ctl, ctl_rx) = tokio::sync::mpsc::unbounded_channel();
-        let fib_tx = rib.clone().map(|r| {
-            // submit() may block on the RIB; never block route processing on it.
-            let (tx, rx) = crossbeam_channel::unbounded::<RouteBatch>();
-            spawn("bgp-fib", Box::new(move || while rx.recv().is_ok_and(|b| r.submit(b).is_ok()) {})).expect("spawn");
-            tx
-        });
+        let fib_tx = rib.as_ref().map(|r| rejoin::fib_thread(spawn, r).expect("spawn"));
         let e = Engine {
             start: Instant::now(),
             rx,
@@ -600,6 +600,8 @@ impl Engine {
             evpn: Default::default(),
             flows_dirty: false,
             snmp: Default::default(),
+            rejoin: Default::default(),
+            spawn: spawn.clone(),
         };
         (e, Handle { tx, ctl: ctl_rx })
     }
@@ -699,6 +701,7 @@ impl Engine {
             Event::Apply(c) => self.apply(*c),
             Event::BfdService(b) => self.bfd_service(b),
             Event::Rib(ev) => self.rib_event(ev),
+            Event::RibService(r) => self.rib_back(r),
             Event::Bfd(ev) => self.bfd_event(ev),
             Event::Rpki(u) => self.rpki_update(u),
             Event::Bmp(e) => self.bmp_event(e),
@@ -1580,6 +1583,7 @@ impl Engine {
     }
 
     fn rib_event(&mut self, ev: RibEvent) {
+        let Some(ev) = self.rejoin_filter(ev) else { return };
         match ev {
             RibEvent::NextHop(s) => {
                 for i in 0..self.insts.len() {
@@ -1722,8 +1726,8 @@ impl Engine {
             RibEvent::Locator(l) => self.locator_event(l),
             RibEvent::LocatorGone { name } => self.locator_gone(&name),
             RibEvent::SidFailed { sid, error } => module_api::info!("segment {sid} was not installed: {error}"),
-            // EVPN does not use the RIB yet.
-            _ => {}
+            RibEvent::Closed => module_api::info!("the RIB has ended; sessions and routes stay until it is back"),
+            RibEvent::VxlanGroups(_) | RibEvent::Policy { .. } => {}
         }
         self.mark();
     }
@@ -2356,6 +2360,7 @@ impl Engine {
         self.sweep_labels();
         self.evpn_tick();
         self.mib_tick();
+        self.rejoin_tick();
         let now = Instant::now();
         let ids: Vec<PeerId> = self.live_peers().map(|p| p.id).collect();
         for id in ids {
