@@ -350,6 +350,13 @@ fn input(c: &Conv, x: &str) -> Option<String> {
         Conv::Prefix4 => ok(prefix(x).is_some_and(|p| p.0.is_ipv4())),
         Conv::Prefix6 => ok(prefix(x).is_some_and(|p| p.0.is_ipv6())),
         Conv::Prefix => ok(prefix(x).is_some()),
+        Conv::Hex => u32::from_str_radix(x.strip_prefix("0x")?, 16).ok().map(|n| n.to_string()),
+        Conv::Decimal => {
+            // In the canonical form: at least one digit after the point, and no more zeros.
+            let s = x.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| format!("{v:.6}"))?;
+            let (n, f) = s.split_once('.')?;
+            Some(format!("{n}.{}{}", &f[..1], f[1..].trim_end_matches('0')))
+        }
         Conv::Number => ok(x.bytes().all(|b| b.is_ascii_digit())),
         Conv::Name => ok(x.parse::<IpAddr>().is_err() && prefix(x).is_none()),
     }
@@ -361,6 +368,8 @@ fn output(c: &Conv, x: &str) -> Option<String> {
         Conv::Mul(n) => input(&Conv::Div(*n), x),
         Conv::Div(n) => input(&Conv::Mul(*n), x),
         Conv::Front(f) => x.strip_prefix(f.as_str()).map(String::from),
+        Conv::Hex => x.parse::<u32>().ok().map(|n| format!("{n:#010x}")),
+        Conv::Decimal => x.parse::<f64>().ok().map(|v| if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v:.6}") }),
         _ => input(c, x),
     }
 }
