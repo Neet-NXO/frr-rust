@@ -37,7 +37,7 @@ jobs:
       - name: Programs and kernel modules for the system tests
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq iproute2 iputils-ping iptables nftables snmp snmpd "linux-modules-extra-$(uname -r)"
+          sudo apt-get install -yq iproute2 iputils-ping iptables nftables snmp snmpd
           sudo systemctl disable --now snmpd
           sudo modprobe -a dummy veth vrf bonding 8021q macvlan bridge vxlan ip_gre ip6_gre mpls_router mpls_iptunnel
       - run: cargo test --workspace --no-run --locked
