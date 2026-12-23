@@ -687,7 +687,7 @@ fn mpls_vpn() {
     // Left over from a crash.
     core.run(|| ip("-f mpls route add 3000 via inet 10.0.1.1 dev c0 proto 186"));
     drop((_c, hc));
-    let (_c, _) = core.run(start);
+    let (_c, _) = core.run(self::start);
     eventually("old labels removed", || core.run(|| ip("-f mpls route")).is_empty());
 }
 
@@ -795,4 +795,269 @@ fn routes_survive_a_protocol_restart() {
     c.sweep().unwrap();
     eventually("swept", || !ip("route").contains("20.0.0.0/8"));
     assert!(ip("route").contains("30.0.0.0/8"));
+}
+
+fn have_vxlan() -> bool {
+    let ok = ip_ok("link add probe type bridge") && ip_ok("link add probe2 type vxlan id 1 dstport 4789");
+    let _ = (ip_ok("link del probe"), ip_ok("link del probe2"));
+    have("VXLAN", ok)
+}
+
+/// Stands in for BGP: tells each side about the hosts of the other.
+fn relay(from: Receiver<RibEvent>, to: std::sync::Arc<Box<dyn RibClient>>, vtep: &str, log: std::sync::mpsc::Sender<RibEvent>) {
+    let dest = MacDest::Vtep(vtep.parse().unwrap());
+    std::thread::spawn(move || {
+        for e in from {
+            let _ = match &e {
+                RibEvent::LocalMac(m) => to.set_remote_mac(m.vni, m.mac, m.ip, Some(RemoteMac { dest, flags: m.flags, seq: m.seq })),
+                RibEvent::LocalMacGone { vni, mac, ip } => to.set_remote_mac(*vni, *mac, *ip, None),
+                RibEvent::Vni(v) if !v.l3 => to.set_flood(v.vni, dest_ip(dest), v.up),
+                RibEvent::VniGone { vni } => to.set_flood(*vni, dest_ip(dest), false),
+                _ => Ok(()),
+            };
+            let _ = log.send(e);
+        }
+    });
+}
+
+fn dest_ip(d: MacDest) -> std::net::IpAddr {
+    match d {
+        MacDest::Vtep(a) => a,
+        MacDest::Segment(_) => unreachable!(),
+    }
+}
+
+/// Two VTEPs with a host each. Hosts reach each other, and one moves.
+#[test]
+fn evpn_bridging() {
+    if !isolate() || !have_vxlan() {
+        return;
+    }
+    let (b, h1, h2) = (Ns::new(), Ns::new(), Ns::new());
+    b.cable("u0", "u0");
+    h1.cable("p1", "eth0");
+    h1.cable("p9", "eth9");
+    let tid = h2.tid;
+    b.run(move || {
+        ip(&format!("link add p2 type veth peer name eth0 netns {tid}"));
+        ip("link set p2 up");
+    });
+    h1.run(|| ip("addr add 10.10.0.11/24 dev eth0"));
+    h2.run(|| {
+        ip("link set eth0 address 02:00:00:00:00:22 up");
+        ip("addr add 10.10.0.12/24 dev eth0")
+    });
+
+    let (_za, a) = start();
+    conf(&a, "interface u0\n ip address 10.0.0.1/24\ninterface br10\n type bridge\n ip address 10.10.0.1/24\ninterface vx100\n type vxlan 100 local 10.0.0.1\n master br10\n\
+        interface p1\n master br10\ninterface p9\n master br10");
+    let (_zb, hb) = run_there(&b, "interface u0\n ip address 10.0.0.2/24\ninterface br10\n type bridge\n ip address 10.10.0.2/24\ninterface vx100\n type vxlan 100 local 10.0.0.2\n master br10\n\
+        interface p2\n master br10");
+    let (ca, ea) = bgp(&a);
+    let (cb, eb) = bgp(&hb);
+    let (ca, cb) = (std::sync::Arc::new(ca), std::sync::Arc::new(cb));
+    let ((la, seen_a), (lb, seen_b)) = (channel(), channel());
+    relay(ea, cb.clone(), "10.0.0.1", la);
+    relay(eb, ca.clone(), "10.0.0.2", lb);
+    for c in [&ca, &cb] {
+        c.subscribe(Subscription { evpn: true, ..Default::default() }).unwrap();
+    }
+    let v = event(&seen_a, "VNI", |e| matches!(e, RibEvent::Vni(v) if v.up));
+    let RibEvent::Vni(v) = v else { unreachable!() };
+    assert_eq!((v.vni, v.l3, v.svi, v.local_vtep), (100, false, net_index("br10"), Some("10.0.0.1".parse().unwrap())));
+
+    // Across the tunnel, with ARP flooded.
+    let mac2 = [2, 0, 0, 0, 0, 0x22];
+    h1.run(|| ()); // both are ready
+    let tx = h1.run(|| udp("10.10.0.11:0", None));
+    let rx = h2.run(|| udp("10.10.0.12:5000", None));
+    rx.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let mut buf = [0; 16];
+    eventually("frame through the tunnel", || {
+        tx.send_to(b"hello", "10.10.0.12:5000").unwrap();
+        rx.recv_from(&mut buf).is_ok()
+    });
+    event(&seen_b, "host", |e| matches!(e, RibEvent::LocalMac(m) if m.mac == mac2 && m.ip.is_none() && m.seq == 0));
+    eventually("remote MAC", || a.run("show evpn mac vni 100").unwrap().contains("02:00:00:00:00:22  remote  10.0.0.2"));
+    let fdb = || String::from_utf8(Command::new("bridge").args(["fdb", "show", "dev", "vx100"]).output().unwrap().stdout).unwrap();
+    eventually("kernel entry", || fdb().contains("02:00:00:00:00:22 dst 10.0.0.2 self extern_learn"));
+    assert!(fdb().contains("00:00:00:00:00:00 dst 10.0.0.2 self permanent"), "{}", fdb());
+    // Learning is left to us on the tunnel.
+    assert!(ip("-d link show vx100").contains("nolearning"));
+
+    // The switch talks to its host, and so learns its IP address.
+    let sw = b.run(|| udp("10.10.0.2:0", None));
+    eventually("neighbor", || {
+        sw.send_to(b"hello", "10.10.0.12:5000").unwrap();
+        ip("neigh show dev br10").contains("10.10.0.12 lladdr 02:00:00:00:00:22 extern_learn")
+    });
+
+    // The host moves over here.
+    h2.run(|| ip("link set eth0 address 02:00:00:00:00:99"));
+    h1.run(|| {
+        ip("link set eth9 address 02:00:00:00:00:22");
+        ip("addr add 10.10.0.12/24 dev eth9")
+    });
+    let moved = h1.run(|| udp("10.10.0.12:0", Some("eth9")));
+    eventually("move", || {
+        moved.send_to(b"hello", "10.10.0.1:9").unwrap();
+        a.run("show evpn mac vni 100").unwrap().contains("02:00:00:00:00:22  local   p9")
+    });
+    event(&seen_a, "moved host", |e| matches!(e, RibEvent::LocalMac(m) if m.mac == mac2 && m.ip.is_none() && m.seq == 1));
+    event(&seen_a, "moved address", |e| matches!(e, RibEvent::LocalMac(m) if m.mac == mac2 && m.ip.is_some() && m.seq == 1));
+    eventually("other side follows", || hb.run("show evpn mac vni 100").unwrap().contains("02:00:00:00:00:22  remote  10.0.0.1"));
+    eventually("local entry gone", || !fdb().contains("02:00:00:00:00:22"));
+    eventually("neighbor on the other side", || b.run(|| ip("neigh show dev br10")).contains("10.10.0.12 lladdr 02:00:00:00:00:22 extern_learn"));
+
+    // Deleted by other hands; and lost with the link.
+    let there = |b: &Ns| b.run(|| String::from_utf8(Command::new("bridge").args(["fdb", "show", "dev", "vx100"]).output().unwrap().stdout).unwrap());
+    eventually("entry there", || there(&b).contains("02:00:00:00:00:22 dst 10.0.0.1 self extern_learn"));
+    b.run(|| Command::new("bridge").args(["fdb", "del", "02:00:00:00:00:22", "dev", "vx100", "self"]).status().unwrap());
+    eventually("entry back", || there(&b).contains("02:00:00:00:00:22 dst 10.0.0.1 self extern_learn"));
+    b.run(|| (ip("link set vx100 down"), ip("link set vx100 up")));
+    eventually("entries back", || there(&b).contains("02:00:00:00:00:22 dst 10.0.0.1 self extern_learn") && there(&b).contains("00:00:00:00:00:00 dst 10.0.0.1 self permanent"));
+
+    // The host goes away for good.
+    ip("link del p9");
+    event(&seen_a, "host gone", |e| matches!(e, RibEvent::LocalMacGone { mac, ip: None, .. } if *mac == mac2));
+    eventually("gone everywhere", || !there(&b).contains("02:00:00:00:00:22"));
+
+    // Nothing of ours is left at the end.
+    ca.set_remote_mac(100, [2, 0, 0, 0, 0, 0x33], Some("10.10.0.33".parse().unwrap()),
+        Some(RemoteMac { dest: MacDest::Vtep("10.0.0.2".parse().unwrap()), flags: MacFlags { sticky: true, ..Default::default() }, seq: 0 })).unwrap();
+    eventually("sticky entry", || fdb().contains("02:00:00:00:00:33"));
+    drop(_za);
+    assert!(!fdb().contains("02:00:00:00:00:33") && !fdb().contains("00:00:00:00:00:00"), "{}", fdb());
+    assert!(!ip("neigh").contains("10.10.0.33"));
+}
+
+/// Symmetric routing between two VTEPs through an L3 VNI.
+#[test]
+fn evpn_routing() {
+    if !isolate() || !have_vrf() || !have_vxlan() {
+        return;
+    }
+    let b = Ns::new();
+    b.cable("u0", "u0");
+    let (_za, a) = start();
+    conf(&a, "ip forwarding\nvrf RED\n table 10\n vni 500\ninterface u0\n ip address 10.0.0.1/24\ninterface br500\n type bridge\n master RED\ninterface vx500\n type vxlan 500 local 10.0.0.1\n master br500\n\
+        interface r0\n type dummy\n ip address 192.168.1.1/24\n master RED");
+    let (_zb, hb) = run_there(&b, "ip forwarding\nvrf RED\n table 10\n vni 500\ninterface u0\n ip address 10.0.0.2/24\ninterface br500\n type bridge\n master RED\ninterface vx500\n type vxlan 500 local 10.0.0.2\n master br500\n\
+        interface r0\n type dummy\n ip address 192.168.2.1/24\n ipv6 address 2001:db8:2::1/64\n master RED");
+    let up = |ev: &Receiver<RibEvent>| match event(ev, "L3 VNI", |e| matches!(e, RibEvent::Vni(v) if v.up && v.l3 && v.vrf.0 != 0)) {
+        RibEvent::Vni(v) => v,
+        _ => unreachable!(),
+    };
+    let (ca, ea) = bgp(&a);
+    let (cb, eb) = bgp(&hb);
+    for c in [&ca, &cb] {
+        c.subscribe(Subscription { evpn: true, ..Default::default() }).unwrap();
+    }
+    let (va, vb) = (up(&ea), up(&eb));
+    let route = |c: &dyn RibClient, vrf, vtep: &str, mac: Option<Mac>, prefixes: &[&str]| {
+        let mut b = RouteBatch::new(vrf);
+        let n = NextHop::gateway(vtep.parse().unwrap()).with_encap(Encap::Vxlan { vni: 500, router_mac: mac.unwrap() });
+        let a = b.attrs(RouteAttrs::new(NextHopGroup::new(vec![n], true), 20));
+        prefixes.iter().for_each(|x| b.add(p(x), a));
+        c.submit(b).unwrap();
+    };
+    route(&*ca, va.vrf, "10.0.0.2", vb.router_mac, &["192.168.2.0/24", "2001:db8:2::/64"]);
+    route(&*cb, vb.vrf, "10.0.0.1", va.router_mac, &["192.168.1.0/24"]);
+    reaches(Some("RED"), "192.168.1.1:0", &b, Some("RED"), "192.168.2.1:5000");
+    eventually("IPv6 route", || ip("-6 route show vrf RED").contains("via ::ffff:10.0.0.2 dev br500"));
+
+    // The VTEP is unreachable: so are the networks behind it.
+    ip("link set u0 down");
+    eventually("withdrawn", || !ip("route show vrf RED").contains("192.168.2.0"));
+    ip("link set u0 up");
+    reaches(Some("RED"), "192.168.1.1:0", &b, Some("RED"), "192.168.2.1:5001");
+    ca.flush(None).unwrap();
+    eventually("router MAC removed", || !ip("neigh show dev br500").contains("10.0.0.2"));
+}
+
+/// A bond shared with other routers.
+#[test]
+fn evpn_multihoming() {
+    if !isolate() || !have_vxlan() || !have("bonding", ip_ok("link add bond9 type bond")) {
+        return;
+    }
+    ip("link del bond9");
+    let (_z, h) = start();
+    conf(&h, "interface u0\n type veth peer u1\n ip address 10.0.0.1/24\ninterface br10\n type bridge\ninterface vx100\n type vxlan 100 local 10.0.0.1\n master br10\n\
+        interface m0\n type veth peer m1\n shutdown\ninterface bond1\n type bond active-backup\n master br10\n evpn mh es-id 7\n evpn mh es-sys-mac 00:11:22:33:44:55\n evpn mh es-df-pref 100");
+    conf(&h, "interface m0\n master bond1\n no shutdown");
+    let (c, ev) = bgp(&h);
+    c.subscribe(Subscription { evpn: true, ..Default::default() }).unwrap();
+    let esi = [3, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0, 0, 7];
+    event(&ev, "segment", |e| matches!(e, RibEvent::Segment(s) if s.esi == esi && s.up && s.vnis == [100] && s.df_preference == 100));
+    let bond = net_index("bond1");
+    let fdb = |dev: &str| String::from_utf8(Command::new("bridge").args(["-d", "fdb", "show", "dev", dev]).output().unwrap().stdout).unwrap();
+    let to = |dest| Some(RemoteMac { dest, flags: MacFlags::default(), seq: 0 });
+    let v = |a: &str| a.parse::<std::net::IpAddr>().unwrap();
+
+    // A host behind a segment that is not here: balanced over its routers.
+    let far = [3, 9, 9, 9, 9, 9, 9, 0, 0, 1];
+    c.set_remote_mac(100, [2, 0, 0, 0, 0, 1], None, to(MacDest::Segment(far))).unwrap();
+    c.set_es_vteps(far, vec![v("10.0.0.2"), v("10.0.0.3")]).unwrap();
+    eventually("balanced", || fdb("vx100").contains("02:00:00:00:00:01 nhid"));
+    eventually("two endpoints", || ip("nexthop").matches("scope link proto zebra fdb").count() == 2);
+    c.set_es_vteps(far, vec![v("10.0.0.3")]).unwrap();
+    eventually("one endpoint", || ip("nexthop").matches("scope link proto zebra fdb").count() == 1);
+    assert!(fdb("vx100").contains("02:00:00:00:00:01 nhid"));
+    c.set_es_vteps(far, vec![]).unwrap();
+    eventually("none", || !fdb("vx100").contains("02:00:00:00:00:01") && !ip("nexthop").contains("fdb"));
+
+    // One that another router has seen behind the segment that we share.
+    c.set_remote_mac(100, [2, 0, 0, 0, 0, 2], None, to(MacDest::Segment(esi))).unwrap();
+    eventually("on our own bond", || fdb("bond1").contains("02:00:00:00:00:02"));
+    wait();
+    assert!(!h.run("show evpn mac vni 100").unwrap().contains("02:00:00:00:00:02  local"));
+    // It is heard here as well: announced, but not as a move.
+    let send = |src: [u8; 6]| raw_frame("m1", &[&[0xff; 6][..], &src, &[0x88, 0xb5], &[0; 46]].concat());
+    send([2, 0, 0, 0, 0, 2]);
+    event(&ev, "heard here", |e| matches!(e, RibEvent::LocalMac(m) if m.mac[5] == 2 && m.seq <= 1 && m.esi == Some(esi)));
+
+    // The bond fails: the others have it.
+    c.set_es_vteps(esi, vec![v("10.0.0.2")]).unwrap();
+    c.set_remote_mac(100, [2, 0, 0, 0, 0, 3], None, to(MacDest::Segment(esi))).unwrap();
+    eventually("on the bond", || fdb("bond1").contains("02:00:00:00:00:03"));
+    ip("link set m1 down");
+    eventually("through the tunnel", || fdb("vx100").contains("02:00:00:00:00:03 nhid"));
+    ip("link set m1 up");
+    eventually("on the bond again", || fdb("bond1").contains("02:00:00:00:00:03") && !fdb("vx100").contains("02:00:00:00:00:03"));
+
+    // Flooded frames.
+    let nft = || String::from_utf8(Command::new("nft").args(["list", "ruleset"]).output().unwrap().stdout).unwrap();
+    if have("nftables", Command::new("nft").args(["add", "table", "bridge", "probe"]).status().is_ok_and(|s| s.success())) {
+        eventually("split horizon", || nft().contains("ip saddr 10.0.0.2 udp dport 4789"));
+        c.set_es_df(esi, false).unwrap();
+        eventually("not forwarding", || nft().contains("iifname \"vx100\" oifname \"bond1\""));
+        c.set_es_df(esi, true).unwrap();
+        eventually("forwarding", || !nft().contains("iifname"));
+        drop(c);
+        eventually("no filters", || !nft().contains("frr_evpn"));
+    }
+
+    // Cut off from the network.
+    conf(&h, "interface u0\n evpn mh uplink");
+    ip("link set u1 down");
+    eventually("bond held down", || !ip("link show bond1").contains("UP"));
+    wait();
+    assert!(h.run("show running-config").unwrap().contains("es-df-pref 100\n no shutdown"));
+    ip("link set u1 up");
+    eventually("bond released", || ip("link show bond1").contains(",UP"));
+    assert_eq!(net_index("bond1"), bond);
+}
+
+fn raw_frame(dev: &str, f: &[u8]) {
+    unsafe {
+        let fd = libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0);
+        let mut a: libc::sockaddr_ll = std::mem::zeroed();
+        a.sll_family = libc::AF_PACKET as u16;
+        a.sll_ifindex = net_index(dev) as i32;
+        a.sll_halen = 6;
+        let n = libc::sendto(fd, f.as_ptr() as *const _, f.len(), 0, &a as *const _ as *const _, std::mem::size_of_val(&a) as u32);
+        assert_eq!(n, f.len() as isize);
+        libc::close(fd);
+    }
 }

@@ -102,7 +102,7 @@ impl Host {
                 }
             }
         }
-        for c in crate::session::COMMANDS.iter().chain(crate::session::SECTIONS) {
+        for c in crate::session::COMMANDS.iter().chain(crate::session::SECTIONS).chain(filter::COMMANDS) {
             grammar.add(usize::MAX, c)?;
         }
         let (tx, rx) = channel();
@@ -459,7 +459,9 @@ impl Host {
                 true
             });
         }
+        // Several modules can have the same complaint.
         errors.sort();
+        errors.dedup();
         Report { errors }
     }
 
@@ -548,8 +550,12 @@ impl Host {
             r => r.map_err(|e| format!("{}: {e}", p.display()))?,
         };
         let (lines, at) = tree::numbered(&text);
-        for (n, e) in self.configure(&lines).errors {
-            error!("{} line {}: {e}", p.display(), at[n]);
+        let errors = self.configure(&lines).errors;
+        for (n, e) in errors.iter().take(100) {
+            error!("{} line {}: {e}", p.display(), at[*n]);
+        }
+        if errors.len() > 100 {
+            error!("{}: {} more errors", p.display(), errors.len() - 100);
         }
         Ok(())
     }

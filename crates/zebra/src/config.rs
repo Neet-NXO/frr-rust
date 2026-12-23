@@ -1,7 +1,7 @@
 //! The configuration, in the style of frr.conf.
 
 use crate::net::{Cidr, Kind, BOND_MODES};
-use rib_api::{Encap, Labels, Prefix, Segments};
+use rib_api::{Encap, Esi, Labels, Mac, Prefix, Segments};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::net::IpAddr;
@@ -20,9 +20,33 @@ pub struct IfConf {
     pub addrs: BTreeSet<Cidr>,
     /// Accept labeled packets.
     pub mpls: Option<bool>,
+    /// EVPN multihoming: the segment, either complete or as a number that
+    /// goes with the system MAC address.
+    pub es_id: Option<EsId>,
+    pub es_sys_mac: Option<Mac>,
+    pub df_pref: Option<u16>,
+    /// Leads to the other VTEPs.
+    pub uplink: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EsId {
+    Esi(Esi),
+    Local(u32),
 }
 
 impl IfConf {
+    pub fn esi(&self) -> Option<Esi> {
+        match (self.es_id?, self.es_sys_mac) {
+            (EsId::Esi(e), _) => Some(e),
+            (EsId::Local(n), Some(m)) => {
+                // Type 3: system MAC address and local discriminator.
+                let n = n.to_be_bytes();
+                Some([3, m[0], m[1], m[2], m[3], m[4], m[5], n[1], n[2], n[3]])
+            }
+            _ => None,
+        }
+    }
     /// Kernel switches of the interface: description, path under /proc/sys, state.
     pub fn switches(&self, name: &str) -> Vec<(&'static str, String, bool)> {
         self.mpls.iter().map(|on| ("set MPLS input", format!("net/mpls/conf/{name}/input"), *on)).collect()
@@ -58,13 +82,15 @@ pub struct Config {
     /// Static label switched paths: outgoing by incoming label and gateway.
     pub lsps: BTreeMap<(u32, IpAddr), u32>,
     pub label_block: Option<(u32, u32)>,
+    /// VNI by VRF, for routing between EVPN subnets.
+    pub l3vnis: BTreeMap<String, u32>,
 }
 
 impl Default for Config {
     fn default() -> Config {
         Config {
             vrfs: BTreeMap::new(), ifs: BTreeMap::new(), statics: vec![], forward4: None, forward6: None, via_default: true,
-            lsps: BTreeMap::new(), label_block: None,
+            lsps: BTreeMap::new(), label_block: None, l3vnis: BTreeMap::new(),
         }
     }
 }
@@ -246,6 +272,9 @@ impl Config {
         }
         for (name, table) in &self.vrfs {
             let _ = writeln!(s, "!\nvrf {name}\n table {table}");
+            if let Some(v) = self.l3vnis.get(name) {
+                let _ = writeln!(s, " vni {v}");
+            }
             self.render_statics(&mut s, name, " ");
             s.push_str("exit-vrf\n");
         }
@@ -272,6 +301,20 @@ impl Config {
             if let Some(on) = c.mpls {
                 let _ = writeln!(s, " mpls {}", if on { "enable" } else { "disable" });
             }
+            match c.es_id {
+                Some(EsId::Esi(e)) => drop(writeln!(s, " evpn mh es-id {}", fmt_mac(&e))),
+                Some(EsId::Local(n)) => drop(writeln!(s, " evpn mh es-id {n}")),
+                None => {}
+            }
+            if let Some(m) = &c.es_sys_mac {
+                let _ = writeln!(s, " evpn mh es-sys-mac {}", fmt_mac(m));
+            }
+            if let Some(p) = c.df_pref {
+                let _ = writeln!(s, " evpn mh es-df-pref {p}");
+            }
+            if c.uplink {
+                s.push_str(" evpn mh uplink\n");
+            }
             match c.up {
                 Some(true) => s.push_str(" no shutdown\n"),
                 Some(false) => s.push_str(" shutdown\n"),
@@ -280,6 +323,9 @@ impl Config {
             s.push_str("exit\n");
         }
         s.push_str("!\n");
+        for (vrf, vni) in self.l3vnis.iter().filter(|v| !self.vrfs.contains_key(v.0)) {
+            let _ = writeln!(s, "vrf {vrf}\n vni {vni}\nexit-vrf\n!");
+        }
         self.render_statics(&mut s, "default", "");
         // Routes of VRFs that are not ours to create.
         let mut other: Vec<&String> = self.statics.iter().map(|r| &r.vrf).filter(|v| *v != "default" && !self.vrfs.contains_key(*v)).collect();

@@ -371,6 +371,8 @@ pub struct Stats {
 const LOW: u32 = 10_000_000;
 /// Ids of group objects start this much higher than those of single next hops.
 const GROUP_OFFSET: u32 = 5_000_000;
+/// And those for bridges, which are not managed here, this much.
+const BRIDGE_OFFSET: u32 = 8_000_000;
 
 /// Our kernel object ids lie in one of two ranges, used in turn by successive
 /// runs. This tells which range (0 or 1) an id is in.
@@ -588,11 +590,12 @@ impl Core {
         };
         let others: Vec<Overlay> = if on { vec![] } else { self.singles.iter().filter_map(|(_, s)| s.overlay).collect() };
         if !others.iter().any(|x| (x.l3, x.vtep) == (o.l3, o.vtep)) {
-            self.msg(Key::Neighbor, |m, seq| nl::put_neigh(m, seq, on, o.l3.svi, o.vtep, o.mac, false));
+            self.msg(if on { Key::Neighbor } else { Key::Delete }, |m, seq| nl::put_neigh(m, seq, on, o.l3.svi, o.vtep, o.mac, false));
         }
         let v4 = |a: IpAddr| if let IpAddr::V6(a) = a { a.to_ipv4_mapped().map_or(IpAddr::V6(a), IpAddr::V4) } else { a };
         if !others.iter().any(|x| (x.l3, v4(x.vtep), x.mac) == (o.l3, ip, o.mac)) {
-            self.msg(Key::Neighbor, |m, seq| nl::put_fdb(m, seq, on, o.l3.vxlan, o.mac, nl::FdbDest::Vtep(ip), o.l3.vlan, false));
+            let e = nl::Fdb { port: o.l3.vxlan, mac: o.mac, vlan: o.l3.vlan, sticky: false, to: nl::FdbDest::Vtep(ip) };
+            self.msg(if on { Key::Neighbor } else { Key::Delete }, |m, seq| nl::put_fdb(m, seq, on, &e, false));
         }
     }
 
@@ -1455,7 +1458,7 @@ impl Rib {
     pub fn kernel_changed_group(&mut self, kid: u32, members: &[(u32, u8)]) {
         let core = &mut self.core;
         let id = kid.wrapping_sub(core.id_base);
-        if !(GROUP_OFFSET..LOW).contains(&id) {
+        if !(GROUP_OFFSET..BRIDGE_OFFSET).contains(&id) {
             return;
         }
         let g = id - GROUP_OFFSET;
@@ -1482,6 +1485,22 @@ impl Rib {
         let s = c.singles.iter().filter(|(_, s)| s.installed).map(|(i, _)| c.id_base + i);
         let g = c.groups.iter().filter(|(_, g)| g.kernel.is_some()).map(|(i, _)| c.id_base + GROUP_OFFSET + i);
         s.chain(g).collect()
+    }
+
+    /// First of the ids for next hop objects of bridges.
+    pub fn bridge_ids(&self) -> u32 {
+        self.core.id_base + BRIDGE_OFFSET
+    }
+
+    /// Send another message to the kernel in order with those of the RIB.
+    /// Errors are reported unless it is a deletion.
+    pub fn send(&mut self, add: bool, f: impl FnOnce(&mut MsgBuf, u32)) {
+        self.core.msg(if add { Key::Neighbor } else { Key::Delete }, f);
+    }
+
+    /// MAC addresses of the routers behind tunnels: (interface, address).
+    pub fn router_macs(&self) -> HashSet<(u32, Mac)> {
+        self.core.singles.iter().filter_map(|(_, s)| s.overlay).flat_map(|o| [(o.l3.vxlan, o.mac), (o.l3.svi, o.mac)]).collect()
     }
 
     pub fn delete_kernel_nexthop(&mut self, kid: u32) {
@@ -1661,7 +1680,7 @@ impl Rib {
                 }
                 Some(Key::Neighbor) => {
                     let e = std::io::Error::from_raw_os_error(*errno);
-                    crate::log!("setting up the MAC address of a tunnel endpoint: {e}");
+                    crate::log!("setting up a MAC address or neighbor: {e}");
                 }
                 Some(Key::Delete) | Some(Key::Route { installed: None, .. }) | None => {}
             }

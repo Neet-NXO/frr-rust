@@ -1,7 +1,9 @@
-//! The settings that belong to no protocol: names, logging, access.
+//! The settings that belong to no protocol: names, logging, access, and the
+//! definitions of lists, route maps and keys. Protocols keep copies of these.
 
 use crate::host::lock;
 use crate::logging::{self, Targets};
+use filter::Filters;
 use module_api::log::Level;
 use module_api::*;
 use std::io::Write;
@@ -13,6 +15,7 @@ pub struct Core;
 struct Running {
     /// Section (`line vty` or none) and statement.
     lines: Mutex<Vec<(bool, String)>>,
+    filters: Mutex<Filters>,
 }
 
 const COMMANDS: &[Command] = {
@@ -20,6 +23,9 @@ const COMMANDS: &[Command] = {
     const LEVELS: &str = "Log messages up to this level";
     &[
         Command::exec("show logging", "Where messages go, and the latest ones"),
+        Command::exec("show <ip|ipv6> prefix-list [NAME]", "Prefix lists"),
+        Command::exec("show <ip|ipv6> access-list [NAME]", "Access lists"),
+        Command::exec("show route-map [NAME]", "Route maps"),
         Command::config(Top, "hostname NAME", "Name shown in the prompt"),
         Command::config(Top, "domainname NAME", "Domain name"),
         Command::config(Top, "frr version LINE...", "Version that wrote the configuration"),
@@ -151,12 +157,16 @@ impl Running {
 impl Instance for Running {
     fn configure(&self, new: &[ConfigLine]) -> Vec<Result<(), CmdError>> {
         let mut g = lock(&self.lines);
+        let mut filters = lock(&self.filters);
         let before = targets(&g).unwrap_or_default();
         let r = new
             .iter()
             .map(|l| {
                 let mut v = g.clone();
-                Running::one(&mut v, l)?;
+                match Running::one(&mut v, l) {
+                    Err(CmdError::Unknown) => return filters.configure(l),
+                    r => r?,
+                }
                 let t = targets(&v)?;
                 // Open the file now, to answer for it.
                 if t.file != before.file && t.file != targets(&g).unwrap_or_default().file {
@@ -184,12 +194,29 @@ impl Instance for Running {
             s.extend(g.iter().filter(|l| l.0).map(|l| format!(" {}\n", l.1)));
             s.push_str("exit\n");
         }
-        s
+        s + &lock(&self.filters).config()
     }
 
     fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
-        if line != "show logging" {
-            return Err(CmdError::Unknown);
+        let w: Vec<&str> = line.split(' ').collect();
+        let mut f = lock(&self.filters).clone();
+        let shown = |v6: bool, n: &String, f: &&str, want: Option<&&str>| v6 == (*f == "ipv6") && want.is_none_or(|w| w == n);
+        match &w[..] {
+            ["show", "logging"] => {}
+            ["show", family @ ("ip" | "ipv6"), kind @ ("prefix-list" | "access-list"), name @ ..] if name.len() < 2 => {
+                f = Filters {
+                    prefix_lists: f.prefix_lists.into_iter().filter(|(k, _)| *kind == "prefix-list" && shown(k.0, &k.1, family, name.first())).collect(),
+                    access_lists: f.access_lists.into_iter().filter(|(k, _)| *kind == "access-list" && shown(k.0, &k.1, family, name.first())).collect(),
+                    ..Filters::default()
+                };
+                return Ok(out.write_all(f.config().as_bytes())?);
+            }
+            ["show", "route-map", name @ ..] if name.len() < 2 => {
+                f.route_maps.retain(|k, _| name.first().is_none_or(|n| n == k));
+                let f = Filters { route_maps: f.route_maps, ..Filters::default() };
+                return Ok(out.write_all(f.config().as_bytes())?);
+            }
+            _ => return Err(CmdError::Unknown),
         }
         let t = targets(&lock(&self.lines))?;
         writeln!(out, "stdout: {}", t.stdout.map_or("off".into(), |l| l.to_string()))?;
@@ -217,6 +244,15 @@ mod tests {
         assert_eq!(r.running_config(), "hostname b\nline vty\n exec-timeout 0 0\n no login\nexit\n");
         assert_eq!(c("no hostname\nno line vty\nhostname"), [Ok(()), Ok(()), Err("Command incomplete".into())]);
         assert_eq!(r.running_config(), "");
+        assert_eq!(c("ip prefix-list P permit any\nroute-map M permit 1\n set tag 5\n set community 1:1")[3], Err(CmdError::Unknown));
+        assert_eq!(r.running_config(), "ip prefix-list P seq 5 permit any\nroute-map M permit 1\n set tag 5\nexit\n");
+        let show = |l| {
+            let mut o = vec![];
+            r.command(l, &mut o).map(|_| String::from_utf8(o).unwrap())
+        };
+        assert_eq!(show("show ip prefix-list P").unwrap(), "ip prefix-list P seq 5 permit any\n");
+        assert_eq!(show("show ipv6 prefix-list").unwrap(), "");
+        assert_eq!(show("show route-map M").unwrap(), "route-map M permit 1\n set tag 5\nexit\n");
         assert_eq!(c("log syslog warnings\nlog stdout loud")[1], Err("unknown level 'loud'".into()));
     }
 }
