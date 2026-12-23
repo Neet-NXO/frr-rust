@@ -16,6 +16,14 @@ impl Item<'_> {
     fn rpf(&self) -> Rpf {
         self.sg.map_or(self.group.rpf, |x| x.rpf)
     }
+    /// The kernel gets all packets of our own RP through the register interface.
+    /// Shown is the interface with the address of the RP.
+    fn iif_name<'v>(&self, v: &View<'v>) -> Option<&'v str> {
+        match self.iif()? {
+            REG_VIF => Some(rp_interface(v, self.group.rp)),
+            n => Some(v.e.vif_name(n)),
+        }
+    }
     fn iif(&self) -> Option<u8> {
         if self.sg.is_none() && self.group.rp_is_me { Some(REG_VIF) } else { self.rpf().vif }
     }
@@ -28,6 +36,10 @@ impl Item<'_> {
         let x = self.sg;
         (self.e.joins.len() + self.e.include.count_ones() as usize + x.map_or(0, |x| x.rpt.len() + (x.kat != 0) as usize + x.msdp as usize)).max(1)
     }
+}
+
+pub fn rp_interface<'v>(v: &View<'v>, rp: Option<IpAddr>) -> &'v str {
+    v.e.vif_name(rp.and_then(|a| v.e.active().find(|x| x.is_mine(a))).map_or(REG_VIF, |x| x.vif))
 }
 
 pub fn is_first_hop(x: &Sg) -> bool {
@@ -158,6 +170,7 @@ pub fn channel(v: &View, _: &[&str], o: &mut Out) {
 fn upstream_flags(i: &Item) -> Obj {
     let x = i.sg;
     let last_hop = i.e.include != 0;
+    let star = i.group.star.as_ref().is_some_and(|s| s.e.include != 0);
     obj(json!({
         "drJoinDesired": i.e.joined,
         "drJoinDesiredUpdated": false,
@@ -167,7 +180,7 @@ fn upstream_flags(i: &Item) -> Obj {
         "sourceStream": x.is_some_and(|x| x.kat != 0),
         "sourceMsdp": x.is_some_and(|x| x.msdp),
         "sendSGRptPrune": x.is_some_and(|x| x.rpt_pruned),
-        "lastHopRouter": last_hop && x.is_some(),
+        "lastHopRouter": (last_hop || star) && x.is_some_and(|x| !is_first_hop(x)),
         "disableKATExpiry": false,
         "staticIncomingInterface": false,
         "allowIncomingInterfaceinOil": false,
@@ -183,7 +196,7 @@ fn upstream_flags(i: &Item) -> Obj {
 pub fn upstream(v: &View, args: &[&str], o: &mut Out) {
     let mut t = Table::new("Iif|Source|Group|State|Uptime|JoinTimer|RSTimer|KATimer|RefCnt");
     for i in items(v).iter().filter(|i| wanted(args, i.s, i.g)) {
-        let iif = i.iif().map_or("Unknown", |n| v.e.vif_name(n));
+        let iif = i.iif_name(v).unwrap_or("Unknown");
         let s = source(i.s);
         let reg = i.sg.map_or(Reg::NoInfo, |x| x.reg);
         let state = format!("{}{}", if i.e.joined { "J" } else { "NotJ" }, match reg {
@@ -245,7 +258,9 @@ fn path(v: &View, i: &Item) -> (String, IpAddr, IpAddr) {
     let r = i.rpf();
     let any = v.e.any();
     let to = i.e.joined_to.map(|t| t.1).or(r.neighbor);
-    (i.iif().map_or("<ifname?>".into(), |n| v.e.vif_name(n).into()), r.gateway.unwrap_or(any), to.unwrap_or(any))
+    // The next hop to a connected address is that address.
+    let hop = r.gateway.or_else(|| i.iif().and_then(|_| i.s.or(i.group.rp)));
+    (i.iif_name(v).unwrap_or("<ifname?>").into(), hop.unwrap_or(any), to.unwrap_or(any))
 }
 
 pub fn upstream_rpf(v: &View, _: &[&str], o: &mut Out) {
@@ -311,7 +326,7 @@ pub fn nexthops(v: &View, _: &[&str], o: &mut Out) {
         let mut rows = vec![];
         for (h, mrib) in v.e.mrib_route(*a).iter().map(|h| (*h, true)).chain(r.iter().flat_map(|r| &r.nexthops).map(|h| (*h, false))) {
             let name = v.e.links.get(&h.ifindex).map_or("NULL", |l| &l.name);
-            let gate = h.gateway.unwrap_or(v.e.any());
+            let gate = h.gateway.unwrap_or(*a);
             let table = if mrib { "MRIB" } else { "URIB" };
             t.row(&[a, &name, &gate, &table]);
             rows.push(json!({"interface": name, "pimEnabled": v.e.vif_by_index(h.ifindex).is_some_and(|x| x.conf.pim), "nexthop": gate, "table": table}));
@@ -344,7 +359,7 @@ pub fn lookup(v: &View, args: &[&str], o: &mut Out) {
         match if s.is_unspecified() { v.e.rp_for(g) } else { Some(s) } {
             None => { out!(o, "({}, {g}) --- Nexthop Lookup failed, no RP.", star(s)); }
             Some(a) => match route(v, a, g) {
-                Some(r) => { out!(o, "({}, {}) --- Nexthop {} Interface {}", star(s), star(g), star(r.gateway.unwrap_or(a)), r.vif.map_or("", |n| v.e.vif_name(n))); }
+                Some(r) => { out!(o, "({}, {}) --- Nexthop {} Interface {}", star(s), star(g), r.gateway.map_or(a.to_string(), |g| g.to_string()), r.vif.map_or("", |n| v.e.vif_name(n))); }
                 None => { out!(o, "({}, {g}) --- Nexthop Lookup failed, no usable routes returned.", star(s)); }
             },
         }
@@ -356,7 +371,7 @@ pub fn rib(v: &View, args: &[&str], o: &mut Out) {
     match a.parse().ok().and_then(|x| route(v, x, v.e.any())) {
         Some(r) => {
             out!(o, "Address         NextHop         Interface Metric Preference");
-            let hop = star(r.gateway.unwrap_or(v.e.any()));
+            let hop = r.gateway.map_or(a.to_string(), |g| g.to_string());
             out!(o, "{a:<15} {hop:<15} {:<9} {:>6} {:>10}", r.vif.map_or("<ifname?>", |n| v.e.vif_name(n)), r.metric, r.distance);
         }
         None => { out!(o, "Failure querying RIB nexthop for unicast address {a}"); }
@@ -393,10 +408,13 @@ fn outgoing(v: &View, i: &Item) -> Vec<Reason> {
     let Some((iif, oifs)) = i.e.mfc else { return vec![] };
     vifs(oifs & !bit(iif)).map(|vif| {
         let b = bit(vif);
-        let pim = i.e.join_set() & b != 0 || vif == REG_VIF || i.group.kind == Kind::Dense;
+        // To the last hop router members are the reason to look at packets from the RP.
+        let last_hop = vif == REG_VIF && i.s.is_none();
+        let pim = i.e.join_set() & b != 0 || vif == REG_VIF && !last_hop || i.group.kind == Kind::Dense;
         let vxlan = i.group.star.as_ref().is_some_and(|s| s.e.include & b != 0) && v.e.vxlan.values().any(|t| t.oif == Some(vif));
-        let member = i.e.include & b != 0 && !vxlan;
-        Reason { vif, pim, member, vxlan, inherited: !pim && !member && !vxlan }
+        let member = (i.e.include & b != 0 || last_hop) && !vxlan;
+        let star = i.group.star.as_ref().filter(|_| i.s.is_some()).is_some_and(|s| (s.e.join_set() | s.e.include) & b != 0);
+        Reason { vif, pim, member, vxlan, inherited: star || !pim && !member && !vxlan }
     }).collect()
 }
 
@@ -414,7 +432,7 @@ fn fixed(v: &View) -> Vec<Fixed> {
 
 pub fn state(v: &View, args: &[&str], o: &mut Out) {
     if o.json.is_none() {
-        out!(o, "Codes: J -> Pim Join, I -> IGMP Report, S -> Source, * -> Inherited from (*,G), V -> VxLAN, M -> Muted");
+        out!(o, "Codes: J -> Pim Join, I -> {} Report, S -> Source, * -> Inherited from (*,G), V -> VxLAN, M -> Muted", if v.v6 { "MLD" } else { "IGMP" });
         if !v.v6 {
             out!(o, "Active Source           Group            RPT  IIF               OIL");
         }
@@ -422,7 +440,7 @@ pub fn state(v: &View, args: &[&str], o: &mut Out) {
     let mut t = Table::new("Active|Source|Group|RPT|IIF|OIL");
     for i in items(v).iter().filter(|i| wanted(args, i.s, i.g)) {
         let (s, g, rpt, on) = (source(i.s), i.g, i.on_rp_tree(), i.e.mfc.is_some());
-        let iif = i.e.mfc.map(|m| m.0).or(i.iif()).map_or("<iif?>", |n| v.e.vif_name(n));
+        let iif = i.iif_name(v).unwrap_or("<iif?>");
         let l = outgoing(v, i);
         if let Some(j) = &mut o.json {
             let c = if on { v.count(i.s, g) } else { Counters::default() };
@@ -439,10 +457,14 @@ pub fn state(v: &View, args: &[&str], o: &mut Out) {
         }
         let oil: Vec<String> = l.iter().map(|r| {
             let f = |on: bool, c: &'static str| if on { c } else { " " };
-            format!("{}({}{} {}{} )", v.e.vif_name(r.vif), f(r.pim, "J"), f(r.member, "I"), f(r.inherited, "*"), f(r.vxlan, "V"))
+            format!("{}({}{}{}{} )", v.e.vif_name(r.vif), f(r.member, "I"), f(r.pim, "J"), f(r.vxlan, "V"), f(r.inherited, "*"))
         }).collect();
         if v.v6 {
-            t.row(&[&(on as u8), &s, &g, &if rpt { "y" } else { "n" }, &iif, &oil.join(", ")]);
+            let mut oil = oil.iter();
+            t.row(&[&(on as u8), &s, &g, &if rpt { "y" } else { "n" }, &iif, &oil.next().map_or("", |x| x)]);
+            for x in oil {
+                t.row(&[&"", &"", &"", &"", &"", x]);
+            }
         } else {
             out!(o, "{:<6} {s:<15}  {:<15}  {:<3}  {iif:<16}  {}", on as u8, g.to_string(), if rpt { "y" } else { "n" }, oil.join(", "));
         }
@@ -470,7 +492,7 @@ pub fn mroute(v: &View, args: &[&str], o: &mut Out) {
     let mut t = Table::new("Source|Group|Flags|Proto|Input|Output|TTL|Uptime");
     for i in items(v).iter().filter(|i| wanted(args, i.s, i.g)) {
         let Some((iif, _)) = i.e.mfc else { continue };
-        let (s, g, input) = (source(i.s), i.g, v.e.vif_name(iif));
+        let (s, g, input) = (source(i.s), i.g, if iif == REG_VIF { rp_interface(v, i.group.rp) } else { v.e.vif_name(iif) });
         let l = outgoing(v, i);
         let dense = i.group.kind == Kind::Dense;
         let mut flags = String::from(if dense { "" } else { "S" });

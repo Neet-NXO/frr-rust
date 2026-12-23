@@ -263,7 +263,8 @@ pub fn link_of(i: &InterfaceInfo) -> Link {
         name: i.name.clone(),
         up: i.admin_up && i.oper_up,
         mtu: i.mtu,
-        loopback: i.loopback,
+        // The device of a VRF is its loopback.
+        loopback: i.loopback || i.kind == "vrf",
         pointopoint: i.pointopoint,
         multicast: i.multicast,
         addrs: i.addrs.iter().map(|a| (a.addr, a.len, a.peer)).collect(),

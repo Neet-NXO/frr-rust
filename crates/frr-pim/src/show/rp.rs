@@ -1,5 +1,6 @@
 //! Rendezvous points and how they are learned.
 
+use super::tree::rp_interface;
 use super::*;
 use rib_api::Prefix;
 use serde_json::json;
@@ -36,7 +37,7 @@ pub fn rp_info(v: &View, args: &[&str], o: &mut Out) {
     for r in all(v).iter().filter(|r| only.is_none_or(|p| p.contains(r.range.addr()) && p.len() <= r.range.len())) {
         let me = v.e.is_me(r.addr);
         let way = v.e.rpf(r.addr, r.range.addr(), &Rpf::default());
-        let oif = if me { v.e.vif_name(REG_VIF) } else { way.vif.map_or("Unknown", |n| v.e.vif_name(n)) };
+        let oif = if me { rp_interface(v, Some(r.addr)) } else { way.vif.map_or("Unknown", |n| v.e.vif_name(n)) };
         let kind = if v.e.is_ssm(r.range.addr()) { "SSM" } else { "ASM" };
         if let Some(j) = &mut o.json {
             let mut x = obj(json!({"rpAddress": r.addr, "outboundInterface": oif, "iAmRP": me}));
@@ -60,7 +61,7 @@ pub fn rp_info(v: &View, args: &[&str], o: &mut Out) {
 
 pub fn group_type(v: &View, args: &[&str], o: &mut Out) {
     let Some(a) = args.first() else {
-        let standard = if v.v6 { "ff3x::/32" } else { "232.0.0.0/8" };
+        let standard = if v.v6 { "FF30::/32" } else { "232.0.0.0/8" };
         let list = v.e.conf.ssm_list.as_deref().unwrap_or(standard);
         match &mut o.json {
             Some(j) => drop(j.insert("ssmGroups".into(), list.into())),

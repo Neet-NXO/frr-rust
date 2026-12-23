@@ -504,11 +504,17 @@ impl Engine {
 
     /// The address to speak from on an interface.
     fn pick_addr(&self, l: &Link, c: &IfConfig) -> Option<IpAddr> {
-        let mut a = l.addrs.iter().map(|a| a.0).filter(|a| a.is_ipv6() == self.v6);
-        match self.v6 {
-            false => c.use_source.filter(|s| l.addrs.iter().any(|a| a.0 == *s)).or_else(|| a.next()),
-            true => a.find(is_link_local).or_else(|| if l.loopback { l.addrs.iter().map(|a| a.0).find(|a| a.is_ipv6()) } else { None }),
+        let own = |l: &Link| {
+            let a = l.addrs.iter().map(|a| a.0).filter(|a| a.is_ipv6() == self.v6);
+            a.clone().find(|a| !a.is_loopback()).or(a.clone().next())
+        };
+        if self.v6 {
+            let local = l.addrs.iter().map(|a| a.0).filter(is_link_local).max();
+            return local.or_else(|| if l.loopback { own(l) } else { None });
         }
+        // An interface that has only IPv6 addresses borrows from the loopback.
+        let unnumbered = || self.links.values().filter(|x| x.loopback && !l.addrs.is_empty()).find_map(own);
+        c.use_source.filter(|s| l.addrs.iter().any(|a| a.0 == *s)).or_else(|| own(l)).or_else(unnumbered)
     }
 
     /// Make the running interface agree with the system and the configuration.

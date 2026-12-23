@@ -37,7 +37,7 @@ fn list(v: &View, args: &[&str], mlag: bool, o: &mut Out) {
             r.insert("pimNeighbors".into(), nbrs.into());
             r.insert("pimIfChannels".into(), n.into());
             r.insert("firstHopRouterCount".into(), fhr.into());
-            r.insert("pimDesignatedRouter".into(), dr.unwrap_or(addr).to_string().into());
+            r.insert("pimDesignatedRouter".into(), star(dr.unwrap_or(addr)).into());
             if dr.is_none() {
                 r.insert("pimDesignatedRouterLocal".into(), true.into());
             }
@@ -66,7 +66,7 @@ fn single(v: &View, ifs: &[If], name: &str, o: &mut Out) {
             continue;
         };
         let (c, st) = (&x.conf, &x.stats);
-        let more: Vec<String> = x.link.addrs.iter().filter(|a| a.0 != x.addr && a.0.is_ipv6() == v.v6).map(|a| format!("{}/{}", a.0, a.1)).collect();
+        let more: Vec<_> = x.link.addrs.iter().filter(|a| a.0 != x.addr && a.0.is_ipv6() == v.v6 && !a.0.is_loopback()).collect();
         let sources = first_hop(v, x.vif);
         let hello = v.left(if c.passive { 0 } else { x.hello_at() });
         let up = v.ago(x.since);
@@ -78,9 +78,7 @@ fn single(v: &View, ifs: &[If], name: &str, o: &mut Out) {
             if let Some(a) = c.use_source {
                 set("useSource", a.to_string().into());
             }
-            if !more.is_empty() {
-                set("secondaryAddressList", more.into());
-            }
+            set("secondaryAddressList", more.iter().map(|a| a.0.to_string()).collect::<Vec<_>>().into());
             if c.passive {
                 set("passive", true.into());
             }
@@ -132,9 +130,9 @@ fn single(v: &View, ifs: &[If], name: &str, o: &mut Out) {
         if let Some(a) = c.use_source {
             out!(o, "Use Source : {a}");
         }
-        out!(o, "Address    : {}{}", x.addr, if more.is_empty() { "" } else { " (primary)" });
+        out!(o, "Address    : {} (primary)", x.addr);
         for a in &more {
-            out!(o, "             {a}");
+            out!(o, "             {}/{}", a.0, a.1);
         }
         if c.passive {
             out!(o, "Passive    : yes");
@@ -276,7 +274,7 @@ pub fn traffic(v: &View, args: &[&str], o: &mut Out) {
     if o.json.is_none() {
         out!(o, "\n{:<16}{:<17}{:<17}{:<17}{:<17}{:<17}{:<17}{:<17}", "Interface", "    HELLO", "    JOIN", "   PRUNE", "   REGISTER", "  REGISTER-STOP", "  ASSERT", "    BSM");
         out!(o, "{:<14}{:<18}{:<17}{:<17}{:<17}{:<17}{:<17}{:<17}", "", "      Rx/Tx", "     Rx/Tx", "    Rx/Tx", "    Rx/Tx", "     Rx/Tx", "    Rx/Tx", "    Rx/Tx");
-        out!(o, "{}", "-".repeat(127));
+        out!(o, "{}", "-".repeat(111));
     }
     let mut found = false;
     for i in v.ifs().iter().filter(|i| args.first().is_none_or(|n| *n == i.name)) {

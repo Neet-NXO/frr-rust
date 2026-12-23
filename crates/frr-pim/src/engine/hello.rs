@@ -26,7 +26,7 @@ impl Engine {
         if !x.conf.pim || x.conf.passive || x.link.loopback {
             return;
         }
-        let secondary = |a: &IpAddr| *a != x.addr && (a.is_ipv6() == self.v6 || !self.v6 && self.conf.v6_secondary) && !is_link_local(a) && !a.is_loopback();
+        let secondary = |a: &IpAddr| *a != x.addr && (a.is_ipv6() == self.v6 || !self.v6 && self.conf.v6_secondary) && !(self.v6 && is_link_local(a)) && !a.is_loopback();
         let h = Hello {
             holdtime: Some(holdtime.unwrap_or(x.conf.holdtime())),
             lan_delay: Some((x.conf.propagation_delay, x.conf.override_interval, false)),

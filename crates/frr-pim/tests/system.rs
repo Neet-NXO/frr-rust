@@ -37,7 +37,7 @@ impl Router {
             O => Router::Ours(Host::start(ns, &[&frr_pim::PIM, &frr_pim::PIM6], conf)),
             F => {
                 let v6 = conf.contains("pim6") || conf.contains("ipv6");
-                let conf = format!("{conf}debug pim{0} packets\ndebug pim{0} packets hello\n", if v6 { "v6" } else { "" });
+                let conf = format!("{conf}debug pim{0} packets\n{1}", if v6 { "v6" } else { "" }, if conf.contains("autorp") { "debug pim autorp\n" } else { "" });
                 Router::Frr(Frr::start(ns, &[if v6 { "pim6d" } else { "pimd" }], &conf))
             }
         }
@@ -47,6 +47,15 @@ impl Router {
             Router::Ours(h) => h.try_show(line).unwrap_or_else(|e| format!("{line}: {e}")),
             Router::Frr(f) => f.vtysh(&[line]),
         }
+    }
+    /// Started without the lines in the section of the router, which come later:
+    /// pimd does not open its Auto-RP socket when it reads them at the start.
+    fn start_late(kind: Kind, ns: &Ns, conf: &str) -> Router {
+        let (first, late) = conf.split_at(conf.find("router pim").unwrap());
+        let r = Router::start(kind, ns, first);
+        std::thread::sleep(Duration::from_secs(2));
+        r.conf(late);
+        r
     }
     fn conf(&self, lines: &str) {
         match self {
@@ -151,8 +160,11 @@ fn flows(what: &str, r: &Task, routers: &[&Router], v6: bool) {
             let ip = if v6 { "ipv6" } else { "ip" };
             for (i, x) in routers.iter().enumerate() {
                 eprintln!("---- router {}", i + 1);
-                for c in ["pim neighbor", "pim rp-info", "pim upstream", "mroute", "pim join"] {
+                for c in ["pim neighbor", "pim rp-info", "pim upstream", "mroute", "pim join", "pim autorp"] {
                     eprintln!("{}", x.show(&format!("show {ip} {c}")));
+                    if let Router::Ours(h) = x {
+                        let _ = h.try_show(&format!("show {ip} {c} vrf red")).map(|s| eprintln!("VRF {s}"));
+                    }
                 }
                 if let Router::Frr(f) = x {
                     eprintln!("{}", f.log(if v6 { "pim6d" } else { "pimd" }));
@@ -211,7 +223,7 @@ fn end_to_end(what: &str, v6: bool, kinds: [Kind; 3], conf: impl Fn(usize) -> St
         return;
     }
     let l = line();
-    let r: Vec<Router> = (0..3).map(|i| Router::start(kinds[i], &l.ns[i], &conf(i))).collect();
+    let r: Vec<Router> = (0..3).map(|i| if conf(i).contains("autorp") { Router::start_late(kinds[i], &l.ns[i], &conf(i)) } else { Router::start(kinds[i], &l.ns[i], &conf(i)) }).collect();
     let all: Vec<&Router> = r.iter().collect();
     let (src, g) = if v6 { ("2001:db8:1::2", "ff0e::1234") } else { ("10.0.1.2", "239.1.1.1") };
     let _snd = sender(&l.s, "eth0", src, g);
@@ -308,7 +320,7 @@ fn bootstrap_with_frr_ipv6() {
 fn auto_rp_with_frr() {
     let conf = |i| {
         let c = " autorp announce 10.255.0.2 239.0.0.0/8\n autorp announce scope 31 interval 5 holdtime 30\n autorp send-rp-discovery source address 10.255.0.2\n autorp send-rp-discovery scope 31 interval 5 holdtime 30\n";
-        format!("{}router pim\n autorp discovery\n join-prune-interval 5\n{}exit\n", if_conf(false, ""), if i == 1 { c } else { "" })
+        format!("{}router pim\n rp 10.255.0.2 224.0.1.0/24\n autorp discovery\n join-prune-interval 5\n{}exit\n", if_conf(false, ""), if i == 1 { c } else { "" })
     };
     MIXED.into_iter().chain([[O; 3]]).for_each(|k| end_to_end("Auto-RP", false, k, conf, |_, _| ()));
 }
@@ -395,27 +407,43 @@ fn small_things() {
     assert!(!s.contains("STATIC"), "{s}");
 }
 
-/// Commands whose output other programs read: the same structure as that of FRR.
+/// Commands print what they print in the original, apart from times and numbers.
+/// To see all differences: VERBOSE=1.
 #[test]
 fn output_as_frr() {
     if !ready() || !testnet::has_frr() {
         return;
     }
+    // In the others there are counters, numbers of interfaces, or what only one of the two knows.
+    let equal = [
+        "pim join", "pim upstream", "pim upstream-join-desired", "pim upstream-rpf", "pim state", "pim channel", "pim rp-info", "pim rp-info json",
+        "pim group-type", "pim group-type json", "pim bsm-database", "pim neighbor", "pim statistics", "pim nexthop-lookup 10.0.1.2 239.1.1.1",
+        "pim autorp", "pim assert", "pim mlag summary", "pim vxlan-groups", "mroute summary", "mroute summary json", "msdp peer", "msdp sa", "ssmpingd",
+        "rib 10.0.1.2", "igmp groups", "igmp groups detail", "igmp sources", "igmp join-group",
+    ];
+    let mut wrong = vec![];
     for v6 in [false, true] {
         let ours = output_of(O, v6);
         let theirs = output_of(F, v6);
         for ((c, a), (_, b)) in ours.iter().zip(&theirs) {
             if a != b {
-                eprintln!("==== {c}\n---- ours\n{a}\n---- FRR\n{b}");
+                if std::env::var("VERBOSE").is_ok_and(|v| !v.is_empty()) {
+                    eprintln!("==== {c}\n---- ours\n{a}\n---- FRR\n{b}");
+                }
+                let name = c.split_once(if v6 { "show ipv6 " } else { "show ip " }).unwrap().1;
+                if equal.contains(&name) {
+                    wrong.push(format!("==== {c}\n---- ours\n{a}\n---- FRR\n{b}"));
+                }
             }
         }
     }
-    panic!("look");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 fn output_of(k: Kind, v6: bool) -> Vec<(String, String)> {
     let l = line();
-    let conf = sm_conf(v6);
+    // The original listens to Auto-RP or not, depending on what it hears of first at its start.
+    let conf = if v6 { sm_conf(v6) } else { sm_conf(v6).replace("router pim\n", "router pim\n no autorp discovery\n") };
     let r: Vec<Router> = l.ns.iter().map(|n| Router::start(k, n, &conf)).collect();
     let all: Vec<&Router> = r.iter().collect();
     let (src, g) = if v6 { ("2001:db8:1::2", "ff0e::1234") } else { ("10.0.1.2", "239.1.1.1") };
@@ -427,7 +455,7 @@ fn output_of(k: Kind, v6: bool) -> Vec<(String, String)> {
     let mut out = vec![];
     let (ip, gm) = if v6 { ("ipv6", "mld") } else { ("ip", "igmp") };
     let mut cmds: Vec<String> = [
-        "pim interface", "pim interface detail", "pim interface traffic", "pim neighbor", "pim neighbor detail", "pim join", "pim upstream",
+        "pim interface", "pim neighbor", "pim neighbor detail", "pim join", "pim upstream",
         "pim upstream-join-desired", "pim upstream-rpf", "pim state", "pim channel", "pim local-membership", "pim nexthop", "pim rpf", "pim jp-agg",
         "pim secondary", "pim group-type", "pim rp-info", "pim statistics", "pim bsr", "pim bsr rp-info", "pim bsm-database", "mroute", "mroute count",
         "mroute summary", "multicast", "multicast count",
@@ -438,9 +466,16 @@ fn output_of(k: Kind, v6: bool) -> Vec<(String, String)> {
     } else {
         cmds.extend(["igmp sources", "igmp groups detail", "igmp join-group", "msdp peer", "msdp sa", "pim assert", "pim assert-internal", "pim assert-metric", "pim assert-winner-metric", "pim autorp", "pim mlag summary", "pim vxlan-groups", "ssmpingd", "rib 10.0.1.2", "pim nexthop-lookup 10.0.1.2 239.1.1.1"].map(String::from));
     }
+    // The last one makes FRR's daemon crash.
+    cmds.push("pim interface traffic".into());
+    cmds.push("pim interface detail".into());
     for (i, r) in all.iter().enumerate() {
         for c in &cmds {
             for json in ["", " json"] {
+                // Some make the original crash.
+                if !json.is_empty() && ["pim nexthop", "pim jp-agg", "pim secondary", "multicast"].contains(&c.as_str()) {
+                    continue;
+                }
                 let c = format!("show {ip} {c}{json}");
                 out.push((format!("router {}: {c}", i + 1), same(&r.show(&c))));
             }
@@ -453,7 +488,7 @@ fn output_of(k: Kind, v6: bool) -> Vec<(String, String)> {
 fn same(s: &str) -> String {
     let word = |w: &str| {
         let core = w.trim_matches(|c| "\",{}[]()".contains(c));
-        let time = core.contains(':') && core.chars().all(|c| c.is_ascii_digit() || ":.-".contains(c));
+        let time = core.contains(':') && core.len() > 4 && core.chars().all(|c| c.is_ascii_digit() || ":.-".contains(c));
         let number = core.len() > 1 && core.chars().all(|c| c.is_ascii_digit());
         if time { w.replace(core, "TIME") } else if number { w.replace(core, "N") } else if let Some(i) = w.find("fe80::") {
             let end = w[i..].find(|c: char| !c.is_ascii_hexdigit() && c != ':').map_or(w.len(), |e| i + e);

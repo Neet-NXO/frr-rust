@@ -75,11 +75,12 @@ impl Engine {
         l
     }
 
-    fn autorp_send(&mut self, dst: IpAddr, ttl: u8, m: &AutoRp) {
+    fn autorp_send(&mut self, src: IpAddr, dst: IpAddr, ttl: u8, m: &AutoRp) {
         let to: Vec<(u32, IpAddr)> = self.active().filter(|x| x.conf.pim && !x.conf.passive && !x.link.loopback).map(|x| (x.link.ifindex, x.addr)).collect();
         let b = m.encode();
-        for (ifindex, src) in to {
-            self.io.send_autorp(ifindex, src, dst, ttl, &b);
+        let mine = self.is_me(src);
+        for (ifindex, addr) in to {
+            self.io.send_autorp(ifindex, if mine { src } else { addr }, dst, ttl, &b);
         }
     }
 
@@ -97,9 +98,11 @@ impl Engine {
             self.autorp.announce_at = now + c.announce_interval as Ms * 1000;
             let holdtime = c.announce_holdtime.unwrap_or((c.announce_interval as u32 * 3).min(65535) as u16);
             let rps: Vec<_> = c.announce.iter().map(|(rp, l)| autorp::RpEntry { addr: *rp, groups: self.autorp_ranges(l) }).filter(|r| !r.groups.is_empty()).take(255).collect();
-            if !rps.is_empty() {
-                let m = AutoRp { discovery: false, holdtime, rps };
-                self.autorp_send(autorp::ANNOUNCE, c.announce_scope, &m);
+            // One message for each: agents may insist on the RP as its source.
+            for rp in rps {
+                let src = rp.addr;
+                let m = AutoRp { discovery: false, holdtime, rps: vec![rp] };
+                self.autorp_send(src, autorp::ANNOUNCE, c.announce_scope, &m);
                 // Our own mapping agent does not hear what we send.
                 if self.autorp.agent.is_some() {
                     self.autorp_announced(&m);
@@ -111,10 +114,11 @@ impl Engine {
             self.autorp.active = true;
             self.autorp.discover_at = now + c.discovery_interval as Ms * 1000;
             let rps = self.resolve();
+            let src = self.autorp.agent.expect("there is a time only with an address");
             self.autorp.sent = rps.clone();
             for chunk in split(rps) {
                 let m = AutoRp { discovery: true, holdtime: c.discovery_holdtime, rps: chunk };
-                self.autorp_send(autorp::DISCOVERY, c.discovery_scope, &m);
+                self.autorp_send(src, autorp::DISCOVERY, c.discovery_scope, &m);
                 if c.discovery {
                     self.autorp_learned(&m);
                 }
