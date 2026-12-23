@@ -276,6 +276,8 @@ struct Half {
     s: TcpStream,
     neg: Negotiated,
     outgoing: bool,
+    /// KEEPALIVEs have been exchanged as well.
+    confirmed: bool,
 }
 
 enum End {
@@ -375,6 +377,9 @@ impl Task {
     async fn establish(&self, rx: &mut mpsc::UnboundedReceiver<Cmd>, first_in: Option<Half>, now: bool) -> Option<Half> {
         let connected = AtomicBool::new(false);
         if let Some(h) = first_in {
+            if h.confirmed {
+                return Some(h);
+            }
             self.state(4);
             match self.confirm(h, rx).await {
                 Ok(h) => return Some(h),
@@ -505,6 +510,18 @@ impl Task {
         }
     }
 
+    /// Get a second connection ready while a session is up. The neighbour's
+    /// KEEPALIVE shows that it wants this one: it closes the loser of a
+    /// collision instead.
+    async fn takeover(&self, s: TcpStream) -> Result<Half, String> {
+        let mut h = self.handshake(s, false).await?;
+        h.s.write_all(&wire::keepalive()).await.map_err(|e| e.to_string())?;
+        match tokio::time::timeout(Duration::from_secs(10), read_msg(&mut h.s, wire::MAX_MSG)).await {
+            Ok(Ok(m)) if m[18] == wire::MSG_KEEPALIVE => Ok(Half { confirmed: true, ..h }),
+            _ => Err("not confirmed".into()),
+        }
+    }
+
     fn note_received(&self, m: &[u8]) {
         let n = Notification { code: m[19], sub: m[20], data: m[21..].to_vec() };
         if (n.code, n.sub) == (2, 2) && self.sess.dual_as.is_some() {
@@ -612,7 +629,7 @@ impl Task {
             _ => Err(Notification::new(5, 1)),
         };
         match checked {
-            Ok(neg) => Ok(Half { s, neg, outgoing }),
+            Ok(neg) => Ok(Half { s, neg, outgoing, confirmed: false }),
             Err(n) => {
                 module_api::info!("{}: OPEN rejected: {n}", self.name());
                 let t = n.to_string();
@@ -746,14 +763,17 @@ impl Task {
                     None => break (Down::Lost("shut down"), None, End::Stopped),
                     // RFC 4724 4.2: a restarting peer opens a new connection.
                     // It counts once a valid OPEN has arrived on it.
-                    Some(Cmd::Incoming(s)) if restartable => again = Some(Box::pin(self.handshake(s, false))),
+                    Some(Cmd::Incoming(s)) if restartable => again = Some(Box::pin(self.takeover(s))),
                     Some(Cmd::Incoming(s)) => close(s, Notification::cease(7, "")).await,
                 },
                 r = async { again.as_mut().unwrap().await }, if again.is_some() => {
                     again = None;
                     self.state(5);
                     if let Ok(h) = r {
-                        break (Down::Lost("replaced by a new connection"), None, End::Replaced(h));
+                        // The old connection may still tell why it ended.
+                        let why = tokio::time::timeout(Duration::from_millis(100), &mut rd).await;
+                        let why = why.ok().and_then(|r| r.ok()).filter(|w| matches!(w, Down::Received(_)));
+                        break (why.unwrap_or(Down::Lost("replaced by a new connection")), None, End::Replaced(h));
                     }
                 }
                 _ = tokio::time::sleep(wake) => {
