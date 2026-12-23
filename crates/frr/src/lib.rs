@@ -3,6 +3,7 @@
 //! the command line, and one per protocol ([`child`]).
 
 pub mod app;
+pub mod check;
 pub mod child;
 pub mod core;
 pub mod grammar;

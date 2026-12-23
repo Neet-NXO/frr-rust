@@ -77,6 +77,7 @@ impl Instance for Live {
                 }
                 match w[1] {
                     "crash" => panic!("bad statement"),
+                    "abort" => std::process::abort(),
                     "refuse" => return Err("refused".into()),
                     _ => {}
                 }
@@ -373,6 +374,29 @@ fn the_main_process_is_killed() {
     t.end();
 }
 
+/// Nothing of it has an effect.
+fn a_check_changes_nothing() {
+    let t = Test::new("check", CONF);
+    let pids = t.pids();
+    assert_eq!(t.run("conf private;bfd;aa 5;no bb 2;commit check"), "No errors\n");
+    assert_eq!(t.run("conf private;bfd;aa 5;xx 6;commit check"), "% 'xx 6': Unknown command: xx 6\n");
+    // What would kill it.
+    assert!(t.run("conf private;bfd;aa crash;commit check").ends_with(": aa: panic: bad statement\n"));
+    assert!(t.run("conf private;bfd;aa abort;commit check").starts_with("% this configuration ends the process"));
+    assert_eq!(t.run("conf private;commit check"), "% no changes\n");
+    assert_eq!(t.run("conf t;commit check"), "% nothing to check; see `configure private`\n");
+    let f = t.dir.join("new.conf");
+    let log = t.dir.join("not-made");
+    std::fs::write(&f, format!("log file {}\nbfd\n aa 1\n\n yy\n", log.display())).unwrap();
+    assert_eq!(t.run(&format!("configuration check {}", f.display())), format!("% {} line 5: Unknown command: yy\n", f.display()));
+    let o = Run::new(std::env::current_exe().unwrap()).arg("-C").arg("-f").arg(&f).output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("line 5: Unknown command: yy"), "{o:?}");
+    assert!(!log.exists());
+    assert_eq!(sorted(&t.conf()), sorted(SHOWN));
+    assert_eq!(t.pids(), pids);
+    t.end();
+}
+
 fn signals() {
     let t = Test::new("signals", CONF);
     let log = t.dir.join("log");
@@ -396,12 +420,13 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "-f" || a == "--child") {
         return program();
     }
-    let all: [(&str, fn()); 6] = [
+    let all: [(&str, fn()); 7] = [
         ("protocols_die_alone", protocols_die_alone),
         ("configuration_goes_on_without_a_module", configuration_goes_on_without_a_module),
         ("the_rib_restarts", the_rib_restarts),
         ("the_management_restarts", the_management_restarts),
         ("the_main_process_is_killed", the_main_process_is_killed),
+        ("a_check_changes_nothing", a_check_changes_nothing),
         ("signals", signals),
     ];
     let want: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();

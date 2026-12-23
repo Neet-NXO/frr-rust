@@ -29,6 +29,8 @@ const ARRIVE: Duration = Duration::from_secs(30);
 const RETURN: Duration = Duration::from_secs(15);
 /// The least time between two copies of the running configuration.
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(1);
+/// Follows the reason when a statement ends a module.
+pub const RESTARTS: &str = "; it restarts with its previous configuration";
 /// Copy of the running configuration, for a new management process.
 pub const SNAPSHOT: &str = "running.conf";
 /// Time and configuration to go back to, if a commit is not confirmed.
@@ -719,7 +721,7 @@ impl Host {
                     Err(e) => {
                         // Which statements it knew cannot be told any more.
                         known.fill(true);
-                        errors.push((todo[0].0, format!("{}: {e}; it restarts with its previous configuration", s.module.name())));
+                        errors.push((todo[0].0, format!("{}: {e}{RESTARTS}", s.module.name())));
                     }
                 }
             }

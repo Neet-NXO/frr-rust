@@ -3,7 +3,7 @@
 use crate::child::{self, ServiceDef};
 use crate::guard::{self, Env, Guard, MGMT};
 use crate::host::{notify, Options, Processes};
-use crate::{core, logging, server, Host};
+use crate::{check, core, logging, server, Host};
 use module_api::{error, info, Module};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -24,6 +24,7 @@ if it dies. Command line: vtysh
   -r         leave the routes in the kernel at exit
   -x NAME    do not start this module; can be repeated
   -l         list the modules
+  -C         check the configuration file, change nothing, and exit
 
 SIGHUP makes the configuration file the running configuration, SIGUSR1 opens the
 log files again.";
@@ -37,6 +38,9 @@ pub struct Args {
     pub retain: bool,
     without: Vec<String>,
     list: bool,
+    check: bool,
+    /// Try what comes on standard input.
+    check_child: bool,
     /// Which child this process is.
     child: Option<String>,
 }
@@ -51,6 +55,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         retain: false,
         without: vec![],
         list: false,
+        check: false,
+        check_child: false,
         child: None,
     };
     let (mut socket, mut run_dir) = (None, None);
@@ -65,6 +71,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "-r" => a.retain = true,
             "-x" => a.without.push(v()?),
             "-l" => a.list = true,
+            "-C" | "--dryrun" => a.check = true,
+            "--check" => a.check_child = true,
             "--child" => a.child = Some(v()?),
             "-h" | "--help" => return Err(String::new()),
             _ => return Err(format!("unknown option {o}")),
@@ -102,6 +110,12 @@ pub fn main(modules: impl Fn(&Args) -> Vec<Box<dyn Module>>, services: &'static 
         return ExitCode::from(2);
     }
     all.retain(|m| !a.without.iter().any(|x| x == m.name()));
+    if a.check_child {
+        check::child(all);
+    }
+    if a.check {
+        return check_file(&a.config);
+    }
     guard::block_signals();
     guard::set_retain(a.retain);
     logging::init();
@@ -129,6 +143,14 @@ pub fn main(modules: impl Fn(&Args) -> Vec<Box<dyn Module>>, services: &'static 
             ExitCode::FAILURE
         }
     }
+}
+
+fn check_file(p: &std::path::Path) -> ExitCode {
+    let name = p.display().to_string();
+    let r = std::fs::read_to_string(p).map_err(|e| format!("{name}: {e}")).and_then(|t| check::text(&name, &t));
+    let errors = r.unwrap_or_else(|e| vec![e]);
+    errors.iter().for_each(|e| eprintln!("{e}"));
+    if errors.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 /// As `ps` and `top` show it.

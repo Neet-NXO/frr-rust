@@ -8,6 +8,7 @@ use std::fmt::Arguments;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -47,7 +48,22 @@ pub fn init() {
     log::set_sink(Box::new(write));
 }
 
+static DRY: AtomicBool = AtomicBool::new(false);
+
+/// From now on log nowhere, whatever is configured.
+pub fn dry_run() {
+    let _ = set(Targets { stdout: None, ..Targets::default() });
+    DRY.store(true, Ordering::Release);
+}
+
 pub fn set(to: Targets) -> Result<(), String> {
+    if DRY.load(Ordering::Acquire) {
+        // Whether the file could be written, without making it.
+        return match to.file.as_ref().map(|f| (&f.0, f.0.parent())) {
+            Some((p, d)) if p.is_dir() || !d.is_some_and(|d| d == Path::new("") || d.is_dir()) => Err(format!("{}: no such file or directory", p.display())),
+            _ => Ok(()),
+        };
+    }
     let mut g = lock(&LOG);
     let file = match &to.file {
         Some((p, _)) => Some(open(p).map_err(|e| format!("{}: {e}", p.display()))?),

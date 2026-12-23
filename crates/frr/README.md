@@ -17,6 +17,7 @@ vtysh                           # 交互式命令行，Tab 补全，? 帮助，�
 vtysh -c 'show ip route'
 vtysh -c 'show running-config | include bgp'
 vtysh -f changes.conf           # 整个文件作为一批应用
+frr -C -f new.conf              # 只检查文件，不产生任何影响
 kill -HUP <pid>                 # 重新加载配置文件，只改动有差异的部分
 ```
 
@@ -30,9 +31,13 @@ systemd 单元：`tools/frr.service`。
 | watchfrr | 主进程；`show modules`、`module restart NAME` |
 | ZAPI、BFD 套接字 | `rib-api`、`bfd-api` 的 trait，经运行目录下的 `rib.sock` 等传输 |
 | vtysh 向各守护进程分发命令 | `frr-mgmt` 向各子进程分发，`vtysh` 只是终端 |
-| mgmtd 的候选配置与提交 | `configure private`、`commit`、`commit confirmed 分钟`、`discard` |
+| mgmtd 的候选配置与提交 | `configure private`、`commit`、`commit check`、`commit confirmed 分钟`、`discard` |
 | frr-reload.py | `configuration reload`、`configuration load replace FILE`、SIGHUP |
 | 配置历史 | `show configuration archive`、`rollback configuration N`（保留 20 份） |
+
+## 只检查，不生效
+
+`configure private` 里的 `commit check`、`configuration check FILE` 和 `frr -C` 另起一个进程，在独立的网络命名空间里运行全部模块并应用这份配置，因此每条语句由真正执行它的代码判断，进程结束后不留痕迹。命名空间里没有真实的接口和邻居，只在运行时才能发现的问题（例如端口被占用）查不出来。
 
 ## 隔离
 
@@ -53,4 +58,4 @@ systemd 单元：`tools/frr.service`。
 
 ## 尚未实现
 
-NETCONF/gRPC 等 YANG 接口、SNMP、telnet 端口（`line vty` 只为兼容而接受）、`commit check`。
+NETCONF/gRPC 等 YANG 接口、SNMP。

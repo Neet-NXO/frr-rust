@@ -3,6 +3,7 @@
 use crate::grammar::Match;
 use crate::host::Host;
 use crate::logging::local_time;
+use crate::check;
 use crate::tree::{self, Tree};
 use module_api::*;
 use std::io::{self, Write};
@@ -17,6 +18,7 @@ pub const COMMANDS: &[Command] = {
         Command::exec("configure private", "Collect changes that take effect together with `commit`"),
         Command::exec("configuration load <merge|replace> FILE", "Add a file to the configuration, or make it the configuration"),
         Command::exec("configuration reload", "Make the startup configuration the running one, changing only what differs"),
+        Command::exec("configuration check FILE", "Try a file out where it has no effect"),
         Command::exec("rollback configuration (1-4294967295)", "Go back to an archived configuration"),
         Command::exec("commit", "Keep the configuration of the last `commit confirmed`"),
         Command::exec("show running-config [NAME]", "Configuration in effect, of all modules or one"),
@@ -33,7 +35,7 @@ pub const COMMANDS: &[Command] = {
         Command::exec("quit", "Leave"),
         Command::exec("enable", "Accepted for compatibility"),
         Command::exec("terminal length (0-512)", "Accepted for compatibility"),
-        Command::config(Top, "commit [confirmed (1-60)]", "Apply the collected changes; with `confirmed`, take them back after that many minutes unless `commit` follows"),
+        Command::config(Top, "commit [<confirmed (1-60)|check>]", "Apply the collected changes; with `confirmed`, take them back after that many minutes unless `commit` follows; with `check`, only try them out where they have no effect"),
         Command::config(Top, "discard", "Forget the collected changes"),
         Command::config(Top, "show configuration candidate", "Collected changes"),
     ]
@@ -178,6 +180,7 @@ impl Session {
                 Ok(())
             }
             ["show", ..] => self.exec(&w, out),
+            ["commit", "check"] => self.check(out),
             ["commit", ..] | ["discard"] => self.commit(&w),
             ["end"] => self.leave(),
             ["exit" | "quit"] if self.cursor.section() == Section::Top => self.leave(),
@@ -248,6 +251,18 @@ impl Session {
         }
     }
 
+    fn check(&self, out: &mut dyn Write) -> Result {
+        if self.mode != Mode::Private {
+            return Err("nothing to check; see `configure private`".into());
+        }
+        if self.candidate.is_empty() {
+            return Err("no changes".into());
+        }
+        let r = check::run(&self.host.running().render(), &self.candidate)?;
+        fail(r.into_iter().map(|(n, e)| format!("'{}': {e}", self.candidate[n].line)).collect())?;
+        Ok(writeln!(out, "No errors")?)
+    }
+
     fn commit(&mut self, w: &[&str]) -> Result {
         if self.mode != Mode::Private {
             return if self.host.set_confirm(None) { Ok(()) } else { Err("nothing to commit; see `configure private`".into()) };
@@ -260,7 +275,7 @@ impl Session {
         let minutes: Option<u64> = match w[1..] {
             [] => None,
             ["confirmed", m] => Some(m.parse().ok().filter(|m| (1..=60).contains(m)).ok_or("expected: commit confirmed (1-60)")?),
-            _ => return Err("expected: commit [confirmed (1-60)]".into()),
+            _ => return Err("expected: commit [confirmed (1-60) | check]".into()),
         };
         if lines.is_empty() {
             return if self.host.set_confirm(None) { Ok(()) } else { Err("no changes".into()) };
@@ -348,6 +363,10 @@ impl Session {
                 fail(errors)?;
             }
             ["configuration", "load", "replace", f] => self.replace(&read(f)?)?,
+            ["configuration", "check", f] => {
+                fail(check::text(f, &read(f)?)?)?;
+                writeln!(out, "No errors")?;
+            }
             ["configuration", "reload"] => self.replace(&read(&h.opt.config.to_string_lossy())?)?,
             ["rollback", "configuration", n] => self.replace(&h.archived_text(n.parse().map_err(|_| "bad number")?)?)?,
             ["module", "restart", m] => h.restart_module(m)?,
