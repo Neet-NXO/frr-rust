@@ -652,3 +652,56 @@ fn garbage() {
     n.run(300);
     assert!(n.up(1, 2));
 }
+
+#[test]
+fn mib() {
+    use module_api::snmp::Value::{self, *};
+    let mut n = Net::row(3, basic);
+    // We are a second old.
+    let start = n.now - Duration::from_secs(1);
+    n.run(12);
+    let walk = |n: &Net, r: u8| {
+        let mut o = proto_rt::mib::Objects::default();
+        n.ldp(r).mib(start, n.now, &mut o);
+        o.0
+    };
+    /// The columns of a row.
+    fn row(o: &BTreeMap<Vec<u32>, Value>, entry: &[u32], index: &[u32]) -> Vec<Value> {
+        let at = entry.len();
+        let here = |k: &Vec<u32>| k.starts_with(entry) && k[at + 1..] == *index;
+        o.iter().filter(|(k, _)| here(k)).map(|v| v.1.clone()).collect()
+    }
+    let o = walk(&n, 2);
+    assert_eq!(o[&vec![1, 1, 1, 0]], OctetString(vec![2, 2, 2, 2]));
+    assert_eq!(o[&vec![1, 2, 1, 0]], TimeTicks(100));
+    let us = [2, 2, 2, 2, 0, 0, 1];
+    let entity = row(&o, &[1, 2, 3, 1], &us);
+    assert_eq!(entity.len(), 23);
+    assert_eq!(entity[0], OctetString(vec![2, 2, 2, 2, 0, 0]));
+    assert_eq!((&entity[5], &entity[8], &entity[9]), (&Gauge32(646), &Gauge32(180), &Gauge32(15)));
+    assert_eq!(row(&o, &[1, 2, 4, 1], &us), vec![Counter32(0); 13]);
+    let to = |r: u32| [&us[..], &[r, r, r, r, 0, 0]].concat();
+    let peer = |r: u8| vec![OctetString(vec![r, r, r, r, 0, 0]), Integer(2), Integer(0), Integer(1), OctetString(vec![r; 4])];
+    assert_eq!([row(&o, &[1, 3, 2, 1], &to(1)), row(&o, &[1, 3, 2, 1], &to(3))], [peer(1), peer(3)]);
+    let s = [1, 3].map(|r| row(&o, &[1, 3, 3, 1], &to(r)));
+    // Operational; the one with the higher address is active.
+    assert_eq!([&s[0][1], &s[0][2], &s[1][1], &s[1][2]], [&Integer(5), &Integer(2), &Integer(5), &Integer(3)]);
+    assert!(matches!((&s[0][0], &s[0][4]), (TimeTicks(100..=1300), Integer(16000..=18000))), "{s:?}");
+    assert_eq!((&s[0][5], &s[0][6]), (&Gauge32(180), &Gauge32(4096)));
+    let adj = row(&o, &[1, 3, 5, 1, 1], &[&to(3)[..], &[1]].concat());
+    assert!(adj[0] == Gauge32(1) && matches!(adj[1], Integer(900..=1500)) && adj[2..] == [Gauge32(15), Integer(1)], "{adj:?}");
+    // A neighbor is lost.
+    n.cut = vec![2];
+    n.run(200);
+    n.configure(2, &format!("{}\n interface eth3", basic(2)));
+    let o = walk(&n, 2);
+    assert!(row(&o, &[1, 3, 3, 1], &to(3)).is_empty() && row(&o, &[1, 3, 5, 1, 1], &[&to(3)[..], &[1]].concat()).is_empty());
+    assert_eq!(o[&vec![1, 2, 1, 0]], TimeTicks(21300));
+    // Another one says goodbye.
+    n.configure(1, "no mpls ldp");
+    let o = walk(&n, 2);
+    let mut stats = vec![Counter32(0); 13];
+    stats[11] = Counter32(1);
+    assert_eq!(row(&o, &[1, 2, 4, 1], &us), stats);
+    assert_eq!(row(&o, &[1, 3, 3, 1], &to(1))[1], Integer(1), "its hello is still valid");
+}

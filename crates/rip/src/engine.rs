@@ -108,6 +108,15 @@ pub struct Peer {
 
 pub type PeerKey = (IpAddr, u32);
 
+/// Counted per interface for SNMP.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counters {
+    pub bad_packets: u32,
+    pub bad_routes: u32,
+    /// Triggered updates sent.
+    pub triggered: u32,
+}
+
 /// A summary route of RIPng.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Aggregate {
@@ -165,6 +174,11 @@ pub struct Engine {
     pub table: BTreeMap<Prefix, Entry>,
     pub aggregates: BTreeMap<Prefix, Aggregate>,
     pub peers: BTreeMap<PeerKey, Peer>,
+    pub counters: BTreeMap<u32, Counters>,
+    /// Changes of the routing table.
+    pub changes: u32,
+    /// Requests that were answered.
+    pub queries: u32,
     watched: BTreeMap<PeerKey, Option<String>>,
     timers: Timers<Timer>,
     /// Something changed while triggered updates were held.
@@ -209,6 +223,9 @@ impl Engine {
             table: BTreeMap::new(),
             aggregates: BTreeMap::new(),
             peers: BTreeMap::new(),
+            counters: BTreeMap::new(),
+            changes: 0,
+            queries: 0,
             watched: BTreeMap::new(),
             timers,
             pending: false,
@@ -317,6 +334,7 @@ impl Engine {
                 );
             }
             e.installed = installed;
+            self.changes = self.changes.wrapping_add(1);
         }
         e.changed = true;
         self.trigger(now);
@@ -872,6 +890,7 @@ impl Engine {
         }
         // Replies to a request from the port of RIP itself are for everyone there.
         self.peer((src.ip(), ifindex), now).version = version;
+        self.queries = self.queries.wrapping_add(1);
         if packet::wants_all(self.v6, entries) {
             return self.send_routes(ifindex, Some(src), version, Which::All, now);
         }
@@ -928,6 +947,7 @@ impl Engine {
         let peer = self.peer(key, now);
         peer.version = version;
         peer.bad_routes += bad;
+        self.count(ifindex).bad_routes += bad;
         for r in routes {
             self.learn(key, r, now);
         }
@@ -1050,8 +1070,13 @@ impl Engine {
 
     // ---- neighbors ----
 
+    fn count(&mut self, ifindex: u32) -> &mut Counters {
+        self.counters.entry(ifindex).or_default()
+    }
+
     /// Count it, unless the source is made up.
     fn bad_packet(&mut self, key: PeerKey, now: Instant) {
+        self.count(key.1).bad_packets += 1;
         let near = match key.0 {
             IpAddr::V6(a) => is_link_local(a),
             a => self.links[&key.1]
@@ -1384,6 +1409,9 @@ impl Engine {
                 to,
                 data,
             }));
+        }
+        if which == Which::Changed && !out.is_empty() {
+            self.count(ifindex).triggered += 1;
         }
         self.out.extend(out);
     }

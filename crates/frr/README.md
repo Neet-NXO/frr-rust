@@ -55,6 +55,8 @@ telnet 不加密，不要在不可信的网络上开放。
 
 OSPF、OSPFv3、IS-IS 提供 OSPF-MIB、OSPFV3-MIB、ISIS-MIB 及其通知，只显示默认 VRF 的第一个实例，与 FRR 相同。对比脚本为 `tools/interop_snmp.py`，其中列出了有意与 FRR 不同之处。
 
+RIP 提供 RIPv2-MIB，LDP 提供 MPLS-LDP-STD-MIB 和会话上下线通知，对比脚本为 `tools/interop_snmp_rip_ldp.py`；EIGRP 提供 CISCO-EIGRP-MIB 及其通知（FRR 的 eigrpd 大多返回固定值，没有对比）。细节见各 crate 的 README。
+
 ## NETCONF 与 gRPC
 
 默认关闭。`frr -M netconf` 打开 NETCONF，`frr -M grpc` 在 127.0.0.1:50051 打开 gRPC（`-M grpc:端口`、`-M grpc:地址:端口` 可改），两者可同时使用。

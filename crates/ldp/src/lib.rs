@@ -8,6 +8,7 @@ mod bindings;
 pub mod config;
 pub mod engine;
 mod manager;
+mod mib;
 pub mod packet;
 mod pw;
 mod show;

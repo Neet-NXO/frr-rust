@@ -355,6 +355,13 @@ impl<const V6: bool> Protocol for Manager<V6> {
     type Input = Input;
     const NAME: &'static str = if V6 { "ripng" } else { "rip" };
     const COMMANDS: &'static [Command] = if V6 { RIPNG } else { RIP };
+    const MIB: Option<&'static [u32]> = if V6 { None } else { Some(crate::mib::ROOT) };
+
+    fn mib(&self, _now: Instant, o: &mut proto_rt::mib::Objects) {
+        if let Some(r) = self.running.get("default") {
+            r.engine.mib(o);
+        }
+    }
 
     fn wants(l: &ConfigLine) -> bool {
         Config::wants(V6, l)

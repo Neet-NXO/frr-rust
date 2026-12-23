@@ -3,6 +3,7 @@
 
 use crate::bindings::Lib;
 use crate::config::{Config, Gtsm, NbrConf, KEEPALIVE, LINK_HOLD, TARGET_HOLD};
+use crate::mib::{self, Troubles};
 use crate::packet::{self, status, *};
 use crate::pw::Pws;
 use filter::Filters;
@@ -123,6 +124,10 @@ pub struct Neighbor {
     pub conn: Option<Conn>,
     pub ports: (u16, u16),
     pub up_since: Option<Instant>,
+    /// The last change of its state.
+    pub since: Instant,
+    /// Messages and TLVs that we do not know.
+    pub unknown: (u32, u32),
     pub keepalive: u16,
     pub max_pdu: usize,
     pub caps: Capabilities,
@@ -162,7 +167,7 @@ struct Tcp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum Timer {
+pub(crate) enum Timer {
     LinkHello(u32, bool),
     TargetHello(IpAddr),
     Adj(Source, Id),
@@ -269,7 +274,11 @@ pub struct Ldp {
     conns: BTreeMap<Conn, Tcp>,
     next_conn: Conn,
     msg_id: u32,
-    timers: Timers<Timer>,
+    pub(crate) timers: Timers<Timer>,
+    /// Counted for SNMP.
+    pub troubles: Troubles,
+    /// When the configuration was last changed.
+    pub changed: Option<Instant>,
 }
 
 fn secs(s: impl Into<u64>) -> Duration {
@@ -316,6 +325,7 @@ impl Ldp {
             return;
         }
         let old = std::mem::replace(&mut self.conf, conf);
+        self.changed = Some(now);
         let refilter = self.filters != filters;
         self.filters = filters;
         let global = |c: &Config| (c.prefer_ipv4, c.cisco, c.dual_stack(), c.enabled);
@@ -785,6 +795,8 @@ impl Ldp {
             conn: None,
             ports: (0, 0),
             up_since: None,
+            since: now,
+            unknown: (0, 0),
             keepalive: KEEPALIVE,
             max_pdu: MAX_PDU,
             caps: Capabilities::default(),
@@ -935,6 +947,7 @@ impl Ldp {
         };
         n.ports = ports;
         n.state = State::Initialized;
+        n.since = now;
         self.send_init(id, now);
         self.nbrs.get_mut(&id).unwrap().state = State::OpenSent;
         self.timers.set(Timer::Init(id), now + INIT_TIMEOUT);
@@ -981,6 +994,7 @@ impl Ldp {
         n.conn = Some(conn);
         n.ports = c.ports;
         n.state = State::Initialized;
+        n.since = now;
         self.timers.set(Timer::Init(id), now + INIT_TIMEOUT);
         if let Some(ttl) = ttl {
             self.out.push(Out::MinTtl { conn, ttl });
@@ -1073,6 +1087,12 @@ impl Ldp {
                 }
                 Err(f) => {
                     debug!("ldp: neighbor {id}: {}", status::text(f.status));
+                    let n = self.nbrs.get_mut(&id).unwrap();
+                    match f.status {
+                        status::UNKNOWN_MESSAGE => n.unknown.0 += 1,
+                        status::UNKNOWN_TLV => n.unknown.1 += 1,
+                        _ => {}
+                    }
                     self.notify(id, f.status, f.msg_id, f.msg_type, now);
                 }
             }
@@ -1098,6 +1118,9 @@ impl Ldp {
         };
         if let Some(s) = stat(&body) {
             n.stats.sent[s] += 1;
+        }
+        if let Body::Notification(x) = &body {
+            self.troubles.count(x.status, true, n.operational());
         }
         let quiet = if body == Body::KeepAlive {
             "messages sent all"
@@ -1199,6 +1222,7 @@ impl Ldp {
         n.queue.clear();
         n.pdu = 0;
         n.up_since = None;
+        n.since = now;
         n.max_pdu = MAX_PDU;
         n.caps = Capabilities::default();
         n.addrs.clear();
@@ -1211,6 +1235,9 @@ impl Ldp {
         }
         if state == State::Operational {
             info!("ldp: neighbor {id} down: {why}");
+            if let Some(us) = self.id {
+                mib::session_changed(us, id, &self.nbrs[&id]);
+            }
             self.session_gone(id, now);
             self.pw_session_gone(id);
             self.refresh_syncs(now);
@@ -1324,6 +1351,7 @@ impl Ldp {
             n.max_pdu = MAX_PDU.min(i.max_pdu as usize);
         }
         n.state = State::OpenRec;
+        n.since = now;
         self.send(id, Body::KeepAlive, now);
         self.timers.set(Timer::Init(id), now + INIT_TIMEOUT);
     }
@@ -1333,8 +1361,12 @@ impl Ldp {
         let n = self.nbrs.get_mut(&id).unwrap();
         n.state = State::Operational;
         n.up_since = Some(now);
+        n.since = now;
         n.failures = 0;
         info!("ldp: neighbor {id} up");
+        if let Some(us) = self.id {
+            mib::session_changed(us, id, n);
+        }
         self.keepalive_received(id, now);
         self.timers.set(
             Timer::KeepaliveSend(id),
@@ -1370,6 +1402,8 @@ impl Ldp {
     }
 
     fn notification(&mut self, id: Id, x: Notification, now: Instant) {
+        let up = self.nbrs[&id].operational();
+        self.troubles.count(x.status, false, up);
         if x.status & status::FATAL != 0 {
             info!(
                 "ldp: neighbor {id} closed the session: {}",
