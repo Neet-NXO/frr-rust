@@ -22,6 +22,7 @@ frr-pim = { path = "../frr-pim" }
 nhrp = { path = "../nhrp" }
 eigrp = { path = "../eigrp" }
 babel = { path = "../babel" }
+srte = { path = "../srte" }
 libc = "0.2"
 regex = "1"
 mimalloc = { version = "0.1", default-features = false }
