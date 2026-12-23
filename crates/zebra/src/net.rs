@@ -29,6 +29,8 @@ const IFLA_BR_VLAN_FILTERING: u16 = 7;
 const IFLA_BRPORT_LEARNING: u16 = 8;
 const IFLA_BRPORT_NEIGH_SUPPRESS: u16 = 32;
 const IFLA_VXLAN_LEARNING: u16 = 7;
+const IFLA_VXLAN_GROUP: u16 = 2;
+const IFLA_VXLAN_GROUP6: u16 = 16;
 const IFLA_VXLAN_LOCAL: u16 = 4;
 const IFLA_VXLAN_PORT: u16 = 15;
 const IFLA_VXLAN_LOCAL6: u16 = 17;
@@ -142,6 +144,8 @@ pub struct Vxlan {
     /// 0 for a device that serves many networks.
     pub vni: u32,
     pub local: Option<IpAddr>,
+    /// Where broadcasts go: a multicast group, or the only other endpoint.
+    pub remote: Option<IpAddr>,
     pub learning: bool,
 }
 
@@ -238,6 +242,7 @@ pub fn parse_link(b: &[u8]) -> Option<Link> {
                         l.vxlan = Some(Vxlan {
                             vni: value(1).map_or(0, |a| nl::rd32(a, 0)),
                             local: value(IFLA_VXLAN_LOCAL).or(value(IFLA_VXLAN_LOCAL6)).and_then(nl::get_ip).filter(|a| !a.is_unspecified()),
+                            remote: value(IFLA_VXLAN_GROUP).or(value(IFLA_VXLAN_GROUP6)).and_then(nl::get_ip),
                             learning: value(IFLA_VXLAN_LEARNING).is_some_and(|a| a.first() == Some(&1)),
                         })
                     }

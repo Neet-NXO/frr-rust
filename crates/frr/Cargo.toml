@@ -11,12 +11,15 @@ filter = { path = "../filter" }
 bfd-api = { path = "../bfd-api" }
 ldp-api = { path = "../ldp-api" }
 zebra = { path = "../zebra" }
+frr-bgp = { path = "../frr-bgp" }
 bfd = { path = "../bfd" }
 ldp = { path = "../ldp" }
 rip = { path = "../rip" }
 ospf = { path = "../ospf" }
 isis = { path = "../isis" }
 vrrp = { path = "../vrrp" }
+frr-pim = { path = "../frr-pim" }
+nhrp = { path = "../nhrp" }
 libc = "0.2"
 regex = "1"
 mimalloc = { version = "0.1", default-features = false }

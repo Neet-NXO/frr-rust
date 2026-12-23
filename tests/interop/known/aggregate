@@ -1,0 +1,2 @@
+# FRR applies "no aggregates to contributing ASes" (RFC 9774) of one neighbour to its whole update group
++  ipv4 unicast 20.0.0.0/8 nh=10.0.0.1 path=65000,65011,5 origin=2 med=0 comm=1:1,1:2 agg=65000/10.0.0.1 atomic=1

@@ -1,0 +1,16 @@
+[package]
+name = "nhrp"
+description = "Next Hop Resolution Protocol (RFC 2332) for DMVPN"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+module-api = { path = "../module-api" }
+proto-rt = { path = "../proto-rt" }
+rib-api = { path = "../rib-api" }
+serde_json = "1"
+libc = "0.2"
+
+[dev-dependencies]
+testnet = { path = "../testnet" }

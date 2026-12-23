@@ -1,0 +1,2 @@
+# FRR counts the N of addpath-tx-best-selected without the best path, so it sends N+1; its manual says N
+-  ipv4 unicast 10.1.0.0/16 nh=10.0.0.12 path=65012,1,2,3 lp=100
