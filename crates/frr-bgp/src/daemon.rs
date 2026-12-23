@@ -20,6 +20,8 @@ pub struct Options {
     /// routes are installed.
     pub rib: Option<RibConnect>,
     pub bfd: Option<Arc<dyn bfd_api::Bfd>>,
+    /// The databases of link state protocols, for BGP-LS.
+    pub ted: Option<crate::engine::ls::TedSource>,
     /// What a RIB would tell, if there is none.
     pub events: Vec<rib_api::RibEvent>,
     pub sessions: session::Options,
@@ -37,6 +39,7 @@ impl Default for Options {
             config: String::new(),
             rib: None,
             bfd: None,
+            ted: None,
             events: vec![],
             sessions: Default::default(),
             workers: 0,
@@ -84,6 +87,9 @@ impl Bgp {
             for i in local_interfaces() {
                 engine.handle(Event::Rib(rib_api::RibEvent::Interface(i)));
             }
+        }
+        if let Some(t) = o.ted {
+            engine.ls.set_source(t, h.tx.clone());
         }
         let warn = engine.configure(&o.config)?;
         for e in o.events {

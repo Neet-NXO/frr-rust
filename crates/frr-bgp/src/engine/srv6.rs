@@ -197,12 +197,16 @@ impl Engine {
 
     pub(super) fn locator_event(&mut self, l: Locator) {
         self.srv6.locators.insert(l.name.clone(), l);
+        self.ls.stale = true;
+        self.mark();
         self.sync_sids();
         self.sync_leaks();
     }
 
     pub(super) fn locator_gone(&mut self, name: &str) {
         if self.srv6.locators.remove(name).is_some() {
+            self.ls.stale = true;
+            self.mark();
             self.sync_sids();
             self.sync_leaks();
         }

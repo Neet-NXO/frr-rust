@@ -137,17 +137,18 @@ impl Engine {
         }
 
         // Version 3 may have several for one router.
-        let mut routers: BTreeMap<u32, (u32, Vec<crate::codec::Link>)> = BTreeMap::new();
+        let mut routers: BTreeMap<u32, (crate::codec::RouterInfo, Vec<crate::codec::Link>)> = BTreeMap::new();
         for (k, b) in live(db, router) {
             let Some((i, l)) = parse_router(self.v3, &b[HDR..]) else { continue };
-            let r = routers.entry(k.adv).or_insert((i.options, vec![]));
+            let r = routers.entry(k.adv).or_insert((i, vec![]));
+            r.0.flags |= i.flags;
             r.1.extend(l);
         }
-        for (rid, (options, links)) in &routers {
+        for (rid, (info, links)) in &routers {
             let me = self.ted_node(*rid);
             let mut transit = links.iter().filter(|l| l.kind != LINK_STUB).peekable();
-            let overload = if self.v3 { options & v3::O_R == 0 } else { transit.peek().is_some() && transit.all(|l| l.metric >= MAX_METRIC) };
-            t.nodes.insert(me, Node { local: *rid == self.rid, overload, ..Default::default() });
+            let overload = if self.v3 { info.options & v3::O_R == 0 } else { transit.peek().is_some() && transit.all(|l| l.metric >= MAX_METRIC) };
+            t.nodes.insert(me, Node { local: *rid == self.rid, overload, abr: info.flags & R_B != 0, asbr: info.flags & R_E != 0, ..Default::default() });
             for l in links {
                 let mut k = LinkKey { from: me, to: self.ted_node(l.peer), local_id: 0, remote_id: 0, local: None, remote: None };
                 match l.kind {
@@ -207,7 +208,7 @@ impl Engine {
                 continue;
             }
             if let Some(x) = parse_external(self.v3, &k, b[2], &b[HDR..]).filter(|x| x.metric < LS_INFINITY) {
-                let r = Reach { metric: x.metric, external: true, tag: (x.tag != 0).then_some(x.tag), ..Default::default() };
+                let r = Reach { metric: x.metric, external: true, type2: x.type2, nssa: k.kind == nssa, forward: x.fwd, tag: (x.tag != 0).then_some(x.tag), ..Default::default() };
                 t.prefixes.entry(PrefixKey { node: self.ted_node(k.adv), prefix: x.prefix }).or_insert(r);
             }
         }

@@ -215,6 +215,8 @@ pub struct PeerConf {
     pub rpki_strict: bool,
     pub graceful_shutdown: bool,
     pub send_nhc: bool,
+    /// Numbers of the link to it, for BGP-LS.
+    pub link_ids: (Option<u32>, Option<u32>),
     pub ext_link_bw: bool,
     pub no_ieee_bw: bool,
     /// Shut down when the round trip takes longer (ms, count).
@@ -273,6 +275,7 @@ impl PeerConf {
             rpki_strict: false,
             graceful_shutdown: false,
             send_nhc: false,
+            link_ids: (None, None),
             ext_link_bw: false,
             no_ieee_bw: false,
             shutdown_rtt: None,
@@ -302,6 +305,7 @@ impl PeerConf {
             c.graceful_shutdown = false;
             c.aigp = false;
             c.send_nhc = false;
+            c.link_ids = (None, None);
             c.ext_link_bw = false;
             c.no_ieee_bw = false;
             c
@@ -570,6 +574,8 @@ pub enum Bandwidth {
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct AfConf {
+    /// Tell in BGP-LS what BGP itself knows, with this instance number.
+    pub fabric: Option<u64>,
     /// Static `network` statements.
     pub networks: Vec<Network>,
     pub redistribute: Vec<(String, Option<u32>, Option<String>)>,
@@ -810,6 +816,7 @@ fn key_len(t: &[&str]) -> usize {
         ["bmp", "stats", ..] => 2,
         ["ip" | "ipv6", "access-list", _] => 2,
         ["neighbor", ..] => 3,
+        ["distribute", ..] => 2,
         ["bgp", "router-id" | "cluster-id" | "coalesce-time" | "update-delay", ..] => 2,
         ["bgp", "graceful-restart", "restart-time" | "stalepath-time" | "select-defer-time" | "rib-stale-time", ..] => 3,
         ["bgp", "minimum-holdtime" | "session-dscp" | "tcp-keepalive" | "suppress-fib-pending" | "advertisement-delay" | "labeled-unicast", ..] => 2,
@@ -2231,11 +2238,22 @@ fn with_mask(a: &str, mask: Option<&str>) -> Result<Prefix, String> {
 
 const MAX_MED: u32 = u32::MAX - 1;
 
+fn link_id(v: &str) -> Result<u32, String> {
+    num(v).ok().filter(|n| *n > 0).ok_or_else(|| "the number must be 1 to 4294967295".into())
+}
+
 fn compile_af(t: &[&str], fam: Family, a: &mut AfConf) -> Result<bool, String> {
     let rts = |v: &[&str]| -> Result<Vec<[u8; 8]>, String> {
         v.iter().map(|x| parse_ecomm(2, x).ok_or_else(|| format!("bad route target '{x}'"))).collect()
     };
     match t {
+        ["distribute", "bgp-fabric-link-state", o @ ..] if fam == Family::LinkState => {
+            a.fabric = Some(match o {
+                [] => 0,
+                ["instance-id", n] => n.parse().map_err(|_| format!("bad instance id '{n}'"))?,
+                _ => return Ok(false),
+            });
+        }
         ["network", p, o @ ..] if !o.contains(&"rd") => {
             let after = |k: &str| o.iter().position(|x| *x == k).and_then(|p| o.get(p + 1));
             let prefix = match (p.contains('/'), after("mask")) {
@@ -2396,6 +2414,8 @@ fn compile_nbr(p: &mut PeerConf, fam: Option<Family>, no: bool, t: &[&str]) -> R
         ["oad"] => p.oad = true,
         ["rpki", "strict"] => p.rpki_strict = true,
         ["graceful-shutdown"] => p.graceful_shutdown = true,
+        ["local-link-id", v] => p.link_ids.0 = Some(link_id(v)?),
+        ["remote-link-id", v] => p.link_ids.1 = Some(link_id(v)?),
         ["send-nexthop-characteristics"] => p.send_nhc = true,
         ["extended-link-bandwidth"] => p.ext_link_bw = true,
         ["disable-link-bw-encoding-ieee"] => p.no_ieee_bw = true,

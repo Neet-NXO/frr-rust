@@ -119,12 +119,14 @@ pub struct Caps {
     pub msd: u8,
     /// Limits for SRv6: segments left, removed, added, and at decapsulation.
     pub srv6: [u8; 4],
+    /// Its flags for SRv6, if it can do that.
+    pub srv6_flags: Option<u16>,
     pub fads: Vec<Fad>,
 }
 
 impl Default for Caps {
     fn default() -> Caps {
-        Caps { router: Ipv4Addr::UNSPECIFIED, srgb: None, srlb: None, algos: BTreeSet::new(), msd: 0, srv6: [0; 4], fads: vec![] }
+        Caps { router: Ipv4Addr::UNSPECIFIED, srgb: None, srlb: None, algos: BTreeSet::new(), msd: 0, srv6: [0; 4], srv6_flags: None, fads: vec![] }
     }
 }
 
@@ -164,6 +166,7 @@ impl Caps {
                             }
                         }
                     }
+                    25 if v.len() >= 2 => c.srv6_flags = Some(u16::from_be_bytes([v[0], v[1]])),
                     26 => c.fads.extend(Fad::parse(v)),
                     _ => {}
                 }

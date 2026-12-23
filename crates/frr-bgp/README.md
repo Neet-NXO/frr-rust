@@ -37,6 +37,12 @@ Working:
 * SRv6: segments for VRFs, by address family or for both, and for the default
   VRF (`sid export`), from a locator of the RIB or explicit; routes with
   segments are installed with them.
+* BGP-LS: while a neighbour has the link-state family, the databases of IS-IS,
+  OpenFabric, OSPFv2 and OSPFv3 (`ted-api`) become routes: nodes, links,
+  prefixes and SRv6 segments with their attributes. As in FRR, OSPFv2 and
+  IS-IS tell them only with `mpls-te on` and `mpls-te export`. With `distribute
+  bgp-fabric-link-state` also this router, its BGP sessions and its prefixes
+  (RFC 9086).
 * RPKI caches over TCP and SSH, by VRF and with preferences.
 * BMP: routes before and after policy, Loc-RIB, mirroring, statistics. MRT
   files with messages, state changes and tables.
@@ -45,11 +51,17 @@ Working:
 
 Not done yet:
 
-* SNMP, VNC, link-state routes of our own.
+* SNMP, VNC.
+* BGP-LS: static SRv6 segments (the RIB does not tell them), and what neighbours
+  announce is not used for path computation.
 * BGP sessions do not survive a restart of the RIB process yet.
 
 Different from FRR:
 
+* BGP-LS: networks with several routers (pseudonodes) and OSPFv3 are announced
+  too; links have the segments and all other attributes that the protocols know.
+  All databases have the identifier 0: if two of the same kind name the same
+  thing, the decision process picks one. Only those of the default VRF count.
 * Flowspec: rules become filters of nftables, in the order of RFC 8955. More of
   them can be installed than in FRR: any set of values, only ports, limits of
   the rate, marking, redirection to IPv6 routers. A rule without an action lets

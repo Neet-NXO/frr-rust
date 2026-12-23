@@ -124,13 +124,14 @@ impl Running {
     }
 
     fn launch(&self) -> Result<(Bgp, Subscription), String> {
-        let (c, d, e) = (self.ctx.clone(), self.ctx.clone(), self.ctx.clone());
+        let (c, d, e, t) = (self.ctx.clone(), self.ctx.clone(), self.ctx.clone(), self.ctx.clone());
         let spawn: Spawn = Arc::new(move |name, f| c.spawn(name, f));
         if self.ctx.services().get::<dyn RibService>().is_none() {
             return Err("the RIB is not running".into());
         }
         let (bgp, _) = Bgp::start(Options {
             rib: Some(Box::new(move |sink| d.connect_rib(Proto::Bgp, sink))),
+            ted: Some(Box::new(move |sink| Box::new(ted_api::watch(t.services(), &ted_api::Protocol::ALL, sink)))),
             spawn,
             on_thread_start: Arc::new(move || e.enter()),
             ..Default::default()

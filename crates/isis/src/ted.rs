@@ -38,7 +38,7 @@ fn sid(v: &[u8]) -> Option<Sid> {
 
 fn link(from: &[u8], r: &IsReach) -> (LinkKey, Link) {
     let mut k = LinkKey { from: id(from), to: id(&r.node), local_id: 0, remote_id: 0, local: None, remote: None };
-    let mut l = Link { metric: r.metric, ..Default::default() };
+    let mut l = Link { metric: r.metric, topologies: if r.mt == MT_STD { vec![] } else { vec![r.mt] }, ..Default::default() };
     let mut asn = None;
     for (t, v) in Tlvs(r.subs) {
         let n = || (v.len() == 4).then(|| be32(v, 0));
@@ -91,16 +91,44 @@ fn adj_sid(lan: bool, v: &[u8]) -> Option<AdjSid> {
     Some(AdjSid { label, weight, v6: f & 0x80 != 0, backup: f & 0x40 != 0, set: f & 8 != 0, persistent: f & 4 != 0, to })
 }
 
+/// Among what is said of a segment.
+fn structure(subs: &[u8]) -> Option<Structure> {
+    match Tlvs(subs).of(1).next()? {
+        &[block, node, function, argument] => Some(Structure { block, node, function, argument }),
+        _ => None,
+    }
+}
+
+/// Segments of a locator for the router itself.
+fn ends(subs: &[u8]) -> Vec<End> {
+    let one = |v| {
+        let mut r = Rd(v);
+        r.u8()?;
+        let behavior = r.u16()?;
+        let sid = r.arr::<16>()?.into();
+        let n = r.u8()?;
+        Some(End { sid, behavior, structure: structure(r.take(n as usize)?) })
+    };
+    Tlvs(subs).of(5).filter_map(one).collect()
+}
+
 fn end_x(lan: bool, v: &[u8]) -> Option<EndX> {
     let mut r = Rd(v);
     let to = to(lan, &mut r)?;
-    let (f, algorithm, _) = (r.u8()?, r.u8()?, r.u8()?);
+    let (f, algorithm, weight) = (r.u8()?, r.u8()?, r.u8()?);
     let behavior = r.u16()?;
-    Some(EndX { sid: r.arr::<16>()?.into(), behavior, algorithm, backup: f & 0x80 != 0, set: f & 0x40 != 0, persistent: f & 0x20 != 0, to })
+    let sid = r.arr::<16>()?.into();
+    let structure = r.u8().and_then(|n| structure(r.take(n as usize)?));
+    Some(EndX { sid, behavior, algorithm, weight, backup: f & 0x80 != 0, set: f & 0x40 != 0, persistent: f & 0x20 != 0, to, structure })
+}
+
+/// With the bits for overload and a way out in front.
+fn topologies<'a>(v: impl Iterator<Item = &'a [u8]>) -> Vec<u16> {
+    v.flat_map(|v| v.chunks_exact(2)).map(|c| be16(c, 0) & 0xfff).collect()
 }
 
 fn reach(r: &IpReach) -> Reach {
-    let mut x = Reach { metric: r.metric, external: r.external, inter_area: r.down, ..Default::default() };
+    let mut x = Reach { metric: r.metric, external: r.external, inter_area: r.down, topology: r.mt, ..Default::default() };
     for (t, v) in Tlvs(r.subs) {
         match t {
             1 if v.len() >= 4 => x.tag = Some(be32(v, 0)),
@@ -160,11 +188,14 @@ impl Engine {
                 router_v4: of(T_TE_ID).find(|v| v.len() == 4).map(|v| be32(v, 0).into()),
                 router_v6: of(T_TE_ID6).find_map(v6),
                 overload: f.list[0].flags() & 4 != 0,
+                attached: f.list[0].flags() & 0x78 != 0,
                 areas: of(T_AREA).filter_map(areas).flatten().collect(),
                 srgb: c.srgb.iter().map(range).collect(),
                 srlb: c.srlb.iter().map(range).collect(),
                 algorithms: c.algos.iter().copied().collect(),
-                msd: vec![],
+                topologies: topologies(of(T_MT)),
+                srv6: c.srv6_flags,
+                ..Default::default()
             };
             n.msd.extend((c.msd != 0).then_some((1, c.msd)));
             n.msd.extend(MSD_SRV6.into_iter().zip(c.srv6).filter(|m| m.1 != 0));
@@ -172,12 +203,20 @@ impl Engine {
             for (kind, v) in all() {
                 // Metrics of old TLVs are small, and there is nothing but them.
                 let _ = is_reach(kind, v, |r| {
-                    let (k, x) = link(&f.id, &r);
+                    let (k, mut x) = link(&f.id, &r);
                     match t.links.entry(k) {
                         Entry::Vacant(e) => drop(e.insert(x)),
                         // The other topology.
                         Entry::Occupied(mut e) => {
                             let o = e.get_mut();
+                            // The standard one has to be named now.
+                            for t in [&mut o.topologies, &mut x.topologies] {
+                                if t.is_empty() {
+                                    t.push(MT_STD);
+                                }
+                            }
+                            let new: Vec<u16> = x.topologies.into_iter().filter(|t| !o.topologies.contains(t)).collect();
+                            o.topologies.extend(new);
                             let new: Vec<EndX> = x.end_x.into_iter().filter(|s| !o.end_x.contains(s)).collect();
                             o.end_x.extend(new);
                             let new: Vec<AdjSid> = x.adj_sids.into_iter().filter(|s| !o.adj_sids.contains(s)).collect();
@@ -196,9 +235,9 @@ impl Engine {
                 });
             }
             for v in of(T_SRV6).filter(|v| v.len() > 2 && matches!(be16(v, 0) & 0xfff, MT_STD | MT_V6)) {
-                let _ = locators(v, |_, prefix: Prefix, metric, down| {
-                    let r = t.prefixes.entry(PrefixKey { node: me, prefix }).or_insert(Reach { metric, inter_area: down, ..Default::default() });
-                    r.locator = Some(Locator { algorithm: 0, metric });
+                let _ = locators(v, |mt, prefix: Prefix, metric, down, subs| {
+                    let r = t.prefixes.entry(PrefixKey { node: me, prefix }).or_insert(Reach { metric, inter_area: down, topology: mt, ..Default::default() });
+                    r.locator = Some(Locator { algorithm: 0, metric, ends: ends(subs) });
                 });
             }
         }

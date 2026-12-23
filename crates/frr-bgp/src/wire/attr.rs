@@ -365,6 +365,8 @@ pub fn parse_attrs<'a>(data: &'a [u8], ctx: &ParseCtx) -> Result<Parsed<'a>, Not
             CLUSTER_LIST => taw = Some("malformed CLUSTER_LIST"),
             OTC if v.len() == 4 => ex.otc = Some(u32::from_be_bytes(ip4(v))),
             OTC => taw = Some("malformed OTC"),
+            // Useless, but no reason to lose the route (RFC 9552, 8.2.2).
+            LINK_STATE if !super::ls::well_formed(v) => {}
             AIGP => {
                 if !ctx.ebgp || ctx.aigp || ctx.oad {
                     let mut t = Rd(v);
