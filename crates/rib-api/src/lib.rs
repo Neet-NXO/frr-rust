@@ -323,14 +323,20 @@ pub struct RouteAttrs {
     pub tag: u32,
     /// Source address for packets this host sends over the route.
     pub src: Option<IpAddr>,
+    /// Largest packet to send over the route, if not that of the interface.
+    pub mtu: Option<u32>,
 }
 
 impl RouteAttrs {
     pub fn new(group: NextHopGroup, distance: u8) -> RouteAttrs {
-        RouteAttrs { group, distance, metric: 0, tag: 0, src: None }
+        RouteAttrs { group, distance, metric: 0, tag: 0, src: None, mtu: None }
     }
     pub fn metric(mut self, m: u32) -> RouteAttrs {
         self.metric = m;
+        self
+    }
+    pub fn mtu(mut self, m: u32) -> RouteAttrs {
+        self.mtu = Some(m);
         self
     }
 }

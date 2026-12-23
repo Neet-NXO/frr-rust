@@ -812,8 +812,11 @@ fn routes_survive_a_protocol_restart() {
     let (c, _r) = bgp(&h);
     add(&*c, VrfId::DEFAULT, &["10.0.1.2"], &["30.0.0.0/8"]);
     c.sweep().unwrap();
-    eventually("swept", || !ip("route").contains("20.0.0.0/8"));
-    assert!(ip("route").contains("30.0.0.0/8"));
+    // Neither may be there yet.
+    eventually("swept", || {
+        let r = ip("route");
+        r.contains("30.0.0.0/8") && !r.contains("20.0.0.0/8")
+    });
 }
 
 fn have_vxlan() -> bool {
@@ -1544,6 +1547,42 @@ fn protodown_outlives_its_owner() {
     let (c, _e) = client(&h, Proto::Vrrp);
     c.set_protodown(i, false).unwrap();
     eventually("up", || !down());
+}
+
+#[test]
+fn routes_with_an_mtu() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    let (c, _e) = client(&h, Proto::Nhrp);
+    let set = |mtu: Option<u32>| {
+        let mut b = RouteBatch::new(VrfId::DEFAULT);
+        let a = b.attrs(RouteAttrs { mtu, ..RouteAttrs::new(NextHopGroup::gateway("10.0.1.2".parse().unwrap()), 10) });
+        b.add(p("20.0.0.0/8"), a);
+        c.submit(b).unwrap();
+    };
+    let shown = || ip("route show 20.0.0.0/8");
+    set(Some(1400));
+    eventually("MTU", || shown().contains("mtu 1400"));
+    assert!(h.run("show ip route 20.0.0.0/8").unwrap().contains(" mtu 1400 "));
+    set(Some(1300));
+    eventually("another MTU", || shown().contains("mtu 1300"));
+    // Must not spread to others with the same next hop.
+    add(&*c, VrfId::DEFAULT, &["10.0.1.2"], &["30.0.0.0/8"]);
+    eventually("other route", || ip("route show 30.0.0.0/8").contains("via"));
+    assert!(!ip("route show 30.0.0.0/8").contains("mtu"));
+    if have_v6() {
+        conf(&h, "interface a0\n ipv6 address 2001:db8::1/64");
+        let mut b = RouteBatch::new(VrfId::DEFAULT);
+        let a = b.attrs(RouteAttrs::new(NextHopGroup::gateway("2001:db8::2".parse().unwrap()), 10).mtu(1350));
+        b.add(p("2a00::/16"), a);
+        c.submit(b).unwrap();
+        eventually("IPv6 MTU", || ip("-6 route show 2a00::/16").contains("mtu 1350"));
+    }
+    set(None);
+    eventually("no MTU", || shown().contains("via") && !shown().contains("mtu"));
 }
 
 /// Labels from LDP do no harm on a kernel without MPLS.
