@@ -15,6 +15,7 @@ pub(super) struct Mock {
     advertise: Mutex<Vec<u32>>,
     /// Hosts, tunnel endpoints and segments of EVPN.
     pub(super) evpn: Mutex<BTreeMap<String, String>>,
+    pub(super) flows: Mutex<BTreeMap<u32, Vec<rib_api::FlowRule>>>,
 }
 
 fn hops(g: &rib_api::NextHopGroup) -> String {
@@ -100,6 +101,10 @@ impl RibClient for Mock {
     }
     fn set_es_df(&self, esi: rib_api::Esi, df: bool) -> Result<(), RibClosed> {
         self.evpn(format!("es {} df", esi[9]), Some(df.to_string()));
+        Ok(())
+    }
+    fn set_flows(&self, vrf: VrfId, r: Vec<rib_api::FlowRule>) -> Result<(), RibClosed> {
+        self.flows.lock().unwrap().insert(vrf.0, r);
         Ok(())
     }
     fn submit(&self, b: RouteBatch) -> Result<(), RibClosed> {

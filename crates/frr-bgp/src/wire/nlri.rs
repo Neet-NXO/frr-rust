@@ -318,7 +318,11 @@ pub fn parse(fam: Family, addpath: bool, withdraw: bool, data: &[u8], mut f: imp
                 if l >= 0xf0 {
                     l = (l & 0xf) << 8 | r.u8()? as usize;
                 }
-                Key::Raw(r.take(l)?.into())
+                let b = r.take(l)?;
+                if matches!(fam, V4Flowspec | V6Flowspec) {
+                    crate::engine::flow::parse(b, fam == V6Flowspec)?;
+                }
+                Key::Raw(b.into())
             }
             _ => {
                 let mut bits = r.u8()? as usize;
@@ -419,6 +423,7 @@ impl KeyRef<'_> {
                 None => format!("{b:02x?}"),
             },
             KeyRef::Raw(b) if fam == Evpn => evpn_display(b),
+            KeyRef::Raw(b) if matches!(fam, V4Flowspec | V6Flowspec) => crate::engine::flow::text(b, fam == V6Flowspec),
             KeyRef::Raw(b) => {
                 let mut s = String::from("0x");
                 for x in b {
@@ -558,7 +563,9 @@ mod tests {
         let rd: RouteDist = "65000:10".parse().unwrap();
         rt(V4Vpn, false, Nlri { key: vpn_key(rd, &p), path_id: 0, label: 100 << 4 | 1 });
         rt(V6Vpn, false, Nlri { key: vpn_key(rd, &p6), path_id: 0, label: 100 << 4 | 1 });
-        rt(V4Flowspec, false, Nlri { key: Key::Raw(vec![7; 300].into()), path_id: 0, label: 0 });
+        // Many port numbers, so that the length takes two octets.
+        let long = [&[4][..], &[1, 6].repeat(149), &[0x81, 6]].concat();
+        rt(V4Flowspec, false, Nlri { key: Key::Raw(long.into()), path_id: 0, label: 0 });
         assert_eq!(vpn_key(rd, &p).as_ref().display(V4Vpn), "65000:10:10.1.128.0/17");
     }
 

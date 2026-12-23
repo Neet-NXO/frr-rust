@@ -703,6 +703,19 @@ pub fn ecomm_string(a: &Attrs) -> String {
                         let f: Vec<&str> = [(4, "Proxy"), (2, "Override Flag"), (1, "Router Flag")].iter().filter(|x| c[2] & x.0 != 0).map(|x| x.1).collect();
                         format!("ND:{}", f.join(", "))
                     }
+                    (1, 0x0c) => format!("NH:{}:{}", Ipv4Addr::new(c[2], c[3], c[4], c[5]), c[7]),
+                    (8, 0) => format!("FS:redirect IP {:#x}", c[7]),
+                    (0x80..=0x82, 8) => {
+                        let mut rd = [0u8; 8];
+                        rd[1] = c[0] & 0x7f;
+                        rd[2..].copy_from_slice(&c[2..]);
+                        format!("FS:redirect VRF RT:{}", super::nlri::RouteDist(rd))
+                    }
+                    (0x80, 7) => {
+                        format!("FS:action {}{}", if c[7] & 1 != 0 { "terminate (apply)" } else { "eval stops" }, if c[7] & 2 != 0 { ", sample" } else { "" })
+                    }
+                    (0x80, 6) => format!("FS:rate {:.6}", f32::from_be_bytes([c[4], c[5], c[6], c[7]])),
+                    (0x80, 9) => format!("FS:marking {}", c[7]),
                     (3, 0x0d) => "Default Gateway".into(),
                     (6, 3) => {
                         let m: Vec<String> = c[2..8].iter().map(|b| format!("{b:02x}")).collect();

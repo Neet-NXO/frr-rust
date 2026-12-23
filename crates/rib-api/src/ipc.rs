@@ -145,7 +145,7 @@ wire_struct! {
     SegmentInfo { esi, ifindex, up, df_preference, vnis }
     Locator { name, prefix, block_len, node_len, func_len, usid }
     FlowActions { rate_bytes, rate_packets, redirect_vrf, redirect_to, set_dscp, continue_ }
-    FlowRule { ipv6, matches, actions }
+    FlowRule { ipv6, matches, actions, interfaces }
     RedistributedRoute { prefix, proto, route }
     Subscription { interfaces, vrfs, redistribute, fib_results, evpn, locators, vxlan_groups }
 }
@@ -537,6 +537,7 @@ mod tests {
                 FlowMatch::Fragment(vec![FragmentKind::First, FragmentKind::NotFragment]),
             ],
             actions: FlowActions { rate_bytes: Some(u64::MAX), set_dscp: Some(46), continue_: true, ..Default::default() },
+            interfaces: vec!["eth0".into()],
         }];
         let fec = FecLabel { gateway: a("10.0.0.1"), ifindex: 3, label: 17 };
         vec![

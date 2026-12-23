@@ -207,6 +207,8 @@ pub const COMMANDS: &[Command] = &[
     Command::config(BgpAf, "distance bgp (1-255) (1-255) (1-255)", "Distance of external, internal and local routes"),
     Command::config(BgpAf, "bgp dampening [(1-45)] [(1-20000)] [(1-50000)] [(1-255)]", "Suppress unstable routes"),
     Command::config(BgpAf, "rd vpn export RD", "Route distinguisher"),
+    Command::config(BgpAf, "<rt|route-target|rt6|route-target6> redirect import RT...", "Flowspec rules with these route targets send packets into this VRF"),
+    Command::config(BgpAf, "local-install INTERFACE", "Apply Flowspec rules to this interface only"),
     Command::config(BgpAf, "rt vpn <import|export|both> RT...", "Route targets"),
     Command::config(BgpAf, "label vpn export <auto|(0-1048575)>", "VPN label"),
     Command::config(BgpAf, "label vpn export allocation-mode <per-vrf|per-nexthop>", "One VPN label for the VRF, or one for each next hop"),
