@@ -276,6 +276,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rip"
+version = "0.1.0"
+dependencies = [
+ "bfd-api",
+ "filter",
+ "module-api",
+ "proto-rt",
+ "rib-api",
+ "testnet",
+]
+
+[[package]]
 name = "serde"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"

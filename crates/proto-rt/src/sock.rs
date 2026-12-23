@@ -307,6 +307,11 @@ impl Sock {
         }
         Ok(self)
     }
+    /// Allow sending to broadcast addresses.
+    pub fn broadcast(self) -> io::Result<Sock> {
+        self.opt(libc::SOL_SOCKET, libc::SO_BROADCAST, 1)?;
+        Ok(self)
+    }
     pub fn multicast_loop(self, on: bool) -> io::Result<Sock> {
         if self.v6 {
             self.opt(libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_LOOP, on as i32)?;
