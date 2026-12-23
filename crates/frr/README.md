@@ -102,6 +102,16 @@ IS-IS 通告 locator、本机的 End（uN）SID 和每个邻居的 End.X（uA）
 - 洪泛：收到新 LSP 后只让少数邻居继续转发，其余邻居收到标明不转发的副本（circuit-scoped LSP），再用 CSNP 补漏。`show openfabric flooding [LSPID]` 显示每个 LSP 发给了谁。
 - 接口不必配 IPv4 地址，会使用环回口的地址。
 
+## OSPF API
+
+默认关闭。`frr -M ospfapi` 在 127.0.0.1:2607 打开（`-M ospfapi:端口`、`-M ospfapi:地址:端口` 可改），相当于原版 ospfd 的 `-a`、`-l`；原版默认监听所有地址，这里只监听本机。它不验证身份，不要在不可信的网络上开放。
+
+- 报文与 FRR 相同，原版的 `ospfclient.py`、`ospfclient` 和 `libfrrospfapiclient` 可以直接连接。客户端能读取 OSPFv2 数据库、跟踪接口和邻居、发布自己的 opaque LSA；连接断开后它发布的 LSA 会撤回。
+- 只针对默认 VRF 里没有编号的 OSPF 实例。
+- `ospfclient HOST` 打印数据库的变化，参数与原版相同时还会发布一个 LSA。Rust 程序可以用 `ospf::api::net::Client`。
+
+`tools/interop_api.py` 与 FRR 双向对照。
+
 ## 流量工程数据库
 
 IS-IS、OSPFv2、OSPFv3 和 OpenFabric 把链路状态数据库整理成节点、链路和前缀，经 `ted-api` 提供给 SR policy、BGP-LS 等使用者；没有使用者时不计算。

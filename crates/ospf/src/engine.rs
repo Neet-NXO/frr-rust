@@ -35,6 +35,8 @@ pub enum Out {
     /// What others may know of an area.
     Ted(u32, Option<ted_api::Topology>),
     Trap(module_api::snmp::Trap),
+    /// For the clients of the OSPF API.
+    Api(crate::api::Event),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -325,6 +327,7 @@ pub struct Engine {
     /// NSSA translation: areas where another router does it.
     pub translating: BTreeSet<u32>,
     pub sr: crate::sr::Sr,
+    pub api: crate::api::Api,
     pub(crate) ted_wanted: bool,
     /// Areas about which others are to be told.
     pub(crate) ted_dirty: BTreeSet<u32>,
@@ -414,6 +417,7 @@ impl Engine {
             ids: Ids::default(),
             translating: BTreeSet::new(),
             sr: Default::default(),
+            api: Default::default(),
             ted_wanted: false,
             ted_dirty: BTreeSet::new(),
         }
@@ -553,12 +557,14 @@ impl Engine {
             self.reset();
         }
         self.rid = want;
+        self.api_rid();
     }
 
     pub fn set_auto_rid(&mut self, rid: u32) {
         self.auto_rid = rid;
         if self.rid == 0 && self.conf.router_id.is_none() {
             self.rid = rid;
+            self.api_rid();
             self.sync_ifaces();
             self.dirty = true;
             self.dirty_ext = true;
@@ -800,11 +806,13 @@ impl Engine {
     fn add_iface(&mut self, f: Iface) {
         let id = self.next_if;
         self.next_if += 1;
-        if !self.areas.contains_key(&f.area) {
+        let new_area = !self.areas.contains_key(&f.area);
+        if new_area {
             self.areas.insert(f.area, Area { conf: self.conf.area(f.area), ..Default::default() });
             self.schedule_spf();
         }
         self.ifs.insert(id, f);
+        self.api_new_if(id, new_area);
         self.iface_up(id);
     }
 
@@ -859,6 +867,7 @@ impl Engine {
             self.timers.cancel_if(|t| matches!(t, T::Lsa((Scope::Area(a), _)) | T::Pending((Scope::Area(a), _)) if *a == f.area));
             self.pending.retain(|k, _| k.0 != Scope::Area(f.area));
         }
+        self.api_del_if(id, &f);
         self.dirty = true;
         self.dirty_ext = true;
         self.schedule_spf();

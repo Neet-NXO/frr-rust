@@ -24,7 +24,7 @@ class Router:
         self.name, self.ours, self.daemons = name, ours, daemons
         self.dir = f"{RUN}/{name}"
         self.procs = []
-        # Shell commands before each daemon, and more arguments for those of FRR.
+        # Shell commands before each daemon, and more arguments.
         self.before, self.args = "", ""
         shutil.rmtree(self.dir, ignore_errors=True)
         os.makedirs(self.dir)
@@ -48,7 +48,7 @@ class Router:
                 c = f"sh -c '{self.before}; exec {c}'"
             self.procs.append(subprocess.Popen(["unshare", "-u", "sh", "-c", f"hostname r{self.name[1:]}; exec ip netns exec {self.name} {c}"], stdout=log, stderr=log))
         if self.ours:
-            run(f"{BIN}/frr -f {self.dir}/frr.conf -s {self.dir}/vtysh.sock -d {self.dir}")
+            run(f"{BIN}/frr -f {self.dir}/frr.conf -s {self.dir}/vtysh.sock -d {self.dir} {self.args}")
             self.wait(lambda: os.path.exists(f"{self.dir}/vtysh.sock"))
             return
         etc = f"/etc/frr/{self.name}"

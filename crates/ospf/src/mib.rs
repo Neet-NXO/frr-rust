@@ -381,6 +381,9 @@ impl Engine {
     }
 
     pub(crate) fn if_changed(&mut self, id: IfId, old: IfState) {
+        if self.ifs.get(&id).is_some_and(|f| f.state != old) {
+            self.api_if(id);
+        }
         let Some(f) = self.ifs.get(&id).filter(|f| f.state != old && self.watched()) else { return };
         // Steps on the way up are of no interest.
         if f.state < IfState::P2p && f.state > old {
@@ -403,6 +406,7 @@ impl Engine {
     }
 
     pub(crate) fn nbr_changed(&mut self, id: IfId, n: NbrId, old: NbrState) {
+        self.api_nbr(id, n);
         let Some(f) = self.ifs.get(&id).filter(|_| self.watched()) else { return };
         let Some(x) = f.nbrs.get(&n) else { return };
         if x.state > old && !matches!(x.state, NbrState::Full | NbrState::TwoWay) {

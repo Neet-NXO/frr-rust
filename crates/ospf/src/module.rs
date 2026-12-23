@@ -1,5 +1,7 @@
 //! OSPF as modules of the single process: configuration, sockets and services.
 
+
+use crate::api::net::{Did, Listener, Pair};
 use crate::conf::{compile, BfdConf, Conf, SCHEMA};
 use crate::engine::{Engine, Out, T};
 use crate::gr;
@@ -18,14 +20,17 @@ use rib_api::*;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-/// `router ospf`.
-pub struct Ospf;
+/// `router ospf`. `api`: where to offer the OSPF API, if at all.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ospf {
+    pub api: Option<SocketAddr>,
+}
 /// `router ospf6`.
 pub struct Ospf6;
 
@@ -37,7 +42,7 @@ impl Module for Ospf {
         crate::syntax::V2
     }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
-        Ok(Arc::new(Inst::new(Version { v3: false }, ctx)))
+        Ok(Arc::new(Inst::new(Version { v3: false, api: self.api }, ctx)))
     }
 }
 
@@ -49,13 +54,14 @@ impl Module for Ospf6 {
         crate::syntax::V3
     }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
-        Ok(Arc::new(Inst::new(Version { v3: true }, ctx)))
+        Ok(Arc::new(Inst::new(Version { v3: true, api: None }, ctx)))
     }
 }
 
 #[derive(Clone)]
 struct Version {
     v3: bool,
+    api: Option<SocketAddr>,
 }
 
 /// Is this line, or the section it opens, for us?
@@ -96,7 +102,9 @@ impl Protocol for Version {
         compile(self.v3, t, filters, bad)
     }
     fn make(&self, ctx: &Context, h: Handle<Proc>) -> io::Result<Proc> {
-        Proc::new(self.v3, ctx, h)
+        let mut p = Proc::new(self.v3, ctx, h)?;
+        p.api = self.api.and_then(|a| Listener::new(a).inspect_err(|e| module_api::error!("OSPF API on {a}: {e}")).ok());
+        Ok(p)
     }
     fn watch(&self, ctx: &Context, h: &Handle<Proc>) -> Vec<module_api::Subscription> {
         let (b, l) = (h.clone(), h.clone());
@@ -179,6 +187,7 @@ pub struct Proc {
     /// Links on which LDP is ready.
     synced: BTreeSet<u32>,
     ted: Publisher,
+    api: Option<Listener>,
     buf: Vec<u8>,
     /// Where to note that we may be back soon.
     file: PathBuf,
@@ -234,6 +243,11 @@ fn unix_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
+/// The instance that the OSPF API is about.
+fn api_engine(m: &mut [Member]) -> Option<&mut Engine> {
+    m.iter_mut().find(|m| m.name.0 == 0 && m.e.vrf == VrfId::DEFAULT).map(|m| &mut m.e)
+}
+
 impl Proc {
     fn new(v3: bool, ctx: &Context, handle: Handle<Proc>) -> io::Result<Proc> {
         let h = handle.clone();
@@ -247,7 +261,7 @@ impl Proc {
         let ted = if v3 { Publisher::new::<{ ted_api::OSPF6 }>(ctx.services(), wanted) } else { Publisher::new::<{ ted_api::OSPF }>(ctx.services(), wanted) };
         Ok(Proc {
             v3, rib, handle, wall: 0, links: BTreeMap::new(), vrfs: BTreeMap::new(), confs: vec![], members: vec![],
-            subscribed: BTreeSet::new(), bfd: BfdSessions::default(), synced: BTreeSet::new(), ted, buf: vec![0; 65536],
+            subscribed: BTreeSet::new(), bfd: BfdSessions::default(), synced: BTreeSet::new(), ted, api: None, buf: vec![0; 65536],
             before: read_notes(&file), file, noted: BTreeMap::new(), again: ctx.restarted(), started: 0,
         })
     }
@@ -308,6 +322,81 @@ impl Proc {
         }
         self.subscribe(fresh);
         self.note();
+        // Another engine, or none at all.
+        if let Some(a) = self.api.as_mut().filter(|a| a.server.has_clients()) {
+            match api_engine(&mut self.members) {
+                Some(e) if e.has_api() => {}
+                e => a.server.engine(e, false),
+            }
+        }
+        self.api_send();
+    }
+
+    // ---- the OSPF API ----
+
+    fn api_open(&mut self, p: Pair) {
+        let Some(a) = &mut self.api else { return };
+        match a.open(p) {
+            Ok(()) => {
+                if let Some(e) = api_engine(&mut self.members).filter(|e| !e.has_api()) {
+                    a.server.engine(Some(e), true);
+                }
+            }
+            Err(e) => module_api::warn!("OSPF API: {e}"),
+        }
+        self.api_send();
+    }
+
+    fn api_close(&mut self, id: u32) {
+        let Some(a) = &mut self.api else { return };
+        a.drop_conn(id);
+        let mut e = api_engine(&mut self.members);
+        a.server.close(id, e.as_deref_mut());
+        if let Some(e) = e {
+            a.server.tell_types(e);
+            e.set_api(a.server.has_clients());
+        }
+    }
+
+    /// Is this one of its sockets? Then see what has come.
+    fn api_readable(&mut self, fd: RawFd, now: Ms) -> bool {
+        let Some(a) = &mut self.api else { return false };
+        if a.is_listener(fd) {
+            let h = self.handle.clone();
+            a.accept(move |c| {
+                let _ = h.post(move |p: &mut Proc, _| p.api_open(c));
+            });
+            return true;
+        }
+        let Some((id, all)) = a.read(fd) else { return false };
+        for d in all {
+            let mut e = api_engine(&mut self.members);
+            let Some(a) = &mut self.api else { break };
+            match d {
+                Did::Request(kind, seq, body) => {
+                    if let Some(e) = &mut e {
+                        e.now = now;
+                    }
+                    a.server.request(id, kind, seq, &body, e.as_deref_mut());
+                    if let Some(e) = e {
+                        a.server.tell_types(e);
+                    }
+                }
+                Did::Close => {
+                    self.api_close(id);
+                    break;
+                }
+            }
+        }
+        self.api_send();
+        true
+    }
+
+    fn api_send(&mut self) {
+        for id in self.api.as_mut().map_or(vec![], |a| a.send()) {
+            module_api::warn!("OSPF API: a client does not read what we send");
+            self.api_close(id);
+        }
     }
 
     fn ted_wanted(&mut self, on: bool, now: Ms) {
@@ -425,6 +514,11 @@ impl Proc {
                 Out::Sweep => m.swept = true,
                 Out::Ted(a, t) => self.ted.publish(origin(m, a), t),
                 Out::Trap(t) => module_api::snmp::trap(t),
+                Out::Api(e) => {
+                    if let Some(a) = &mut self.api {
+                        a.server.event(e);
+                    }
+                }
                 Out::Bfd { ifindex, local, peer, conf } => self.session(m.e.vrf, ifindex, local, peer, conf),
             }
         }
@@ -519,6 +613,7 @@ impl rt::Engine for Proc {
             }
             self.members.push(m);
         }
+        self.api_send();
         if self.members.iter().any(|m| m.swept) && self.members.iter().all(|m| m.swept || !m.e.timers.active(T::Sweep)) {
             self.members.iter_mut().for_each(|m| m.swept = false);
             let _ = self.rib.sweep();
@@ -579,9 +674,15 @@ impl rt::Engine for Proc {
 
     fn fds(&self, out: &mut Vec<RawFd>) {
         out.extend(self.members.iter().flat_map(|m| m.socks.values().map(|s| s.fd())));
+        if let Some(a) = &self.api {
+            a.fds(out);
+        }
     }
 
     fn readable(&mut self, fd: RawFd, now: Ms) {
+        if self.api_readable(fd, now) {
+            return;
+        }
         for m in &mut self.members {
             let Some((ifindex, s)) = m.socks.iter().find(|(_, s)| s.fd() == fd) else { continue };
             m.e.now = now;
