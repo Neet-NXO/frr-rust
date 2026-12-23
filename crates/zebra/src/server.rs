@@ -972,6 +972,7 @@ impl Server {
         let Some(c) = self.clients.get_mut(&id) else { return };
         let old = std::mem::replace(&mut c.sub, sub);
         let locators = c.sub.locators && !old.locators;
+        let static_sids = c.sub.static_sids && !old.static_sids;
         let evpn = c.sub.evpn && !old.evpn;
         if c.sub.vxlan_groups && !old.vxlan_groups && !self.evpn.vxlan_groups.is_empty() {
             (c.sink)(RibEvent::VxlanGroups(self.evpn.vxlan_groups.clone()));
@@ -990,6 +991,9 @@ impl Server {
         }
         if locators {
             self.locators_subscribe(id);
+        }
+        if static_sids {
+            self.static_sids_subscribe(id);
         }
     }
 

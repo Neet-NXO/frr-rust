@@ -20,6 +20,7 @@ enum Known {
     Vrf(VrfId, String),
     Route(VrfId, Proto, rib_api::Prefix),
     Locator(String),
+    StaticSid(Ipv6Addr),
     Vni(u32),
     Mac(u32, Mac, Option<IpAddr>),
     Segment(Esi),
@@ -106,6 +107,7 @@ impl Engine {
             k.extend(x.rib_routes.iter().map(|(p, r)| Known::Route(x.vrf, r.0, rib_api::Prefix::new(p.addr, p.len))));
         }
         k.extend(self.srv6.locators.keys().map(|l| Known::Locator(l.clone())));
+        k.extend(self.ls.sids.keys().map(|s| Known::StaticSid(*s)));
         k.extend(self.evpn.vnis.keys().map(|v| Known::Vni(*v)));
         k.extend(self.evpn.local_macs().map(|(v, m, i)| Known::Mac(v, m, i)));
         k.extend(self.evpn.segs.keys().map(|e| Known::Segment(*e)));
@@ -182,6 +184,7 @@ impl Engine {
                 }
             }
             RibEvent::Locator(l) => drop(unseen.remove(&Known::Locator(l.name.clone()))),
+            RibEvent::StaticSid(s) => drop(unseen.remove(&Known::StaticSid(s.sid))),
             RibEvent::Vni(v) => drop(unseen.remove(&Known::Vni(v.vni))),
             RibEvent::LocalMac(m) => drop(unseen.remove(&Known::Mac(m.vni, m.mac, m.ip))),
             RibEvent::Segment(s) => drop(unseen.remove(&Known::Segment(s.esi))),
@@ -220,6 +223,7 @@ impl Engine {
                     RibEvent::Redistribute { vrf, routes: vec![rib_api::RedistributedRoute { prefix, proto, route: None }] }
                 }
                 Known::Locator(name) => RibEvent::LocatorGone { name },
+                Known::StaticSid(sid) => RibEvent::StaticSidGone { sid },
                 Known::Vni(vni) => RibEvent::VniGone { vni },
                 Known::Mac(vni, mac, ip) => RibEvent::LocalMacGone { vni, mac, ip },
                 Known::Segment(esi) => RibEvent::SegmentGone { esi },

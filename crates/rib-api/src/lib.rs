@@ -616,6 +616,15 @@ pub enum SidAction {
     EndDt46(VrfId),
 }
 
+/// An SRv6 segment from the configuration, as it is in the kernel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaticSid {
+    pub sid: Ipv6Addr,
+    pub action: SidAction,
+    /// The one that it lies in, if any.
+    pub locator: Option<Locator>,
+}
+
 /// Inclusive ranges; a value matches if it is in one of them.
 pub type Ranges = Vec<(u16, u16)>;
 
@@ -714,6 +723,8 @@ pub enum RibEvent {
     SegmentGone { esi: Esi },
     Locator(Locator),
     LocatorGone { name: String },
+    StaticSid(StaticSid),
+    StaticSidGone { sid: Ipv6Addr },
     /// Multicast groups that carry the broadcast traffic of VXLAN devices: the local
     /// tunnel endpoint and the group. Always all of them.
     VxlanGroups(Vec<(IpAddr, IpAddr)>),
@@ -738,6 +749,8 @@ pub struct Subscription {
     pub evpn: bool,
     /// SRv6 locators.
     pub locators: bool,
+    /// SRv6 segments from the configuration.
+    pub static_sids: bool,
     /// [`RibEvent::VxlanGroups`].
     pub vxlan_groups: bool,
 }

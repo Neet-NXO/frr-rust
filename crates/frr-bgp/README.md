@@ -41,7 +41,8 @@ Working:
   OpenFabric, OSPFv2 and OSPFv3 (`ted-api`) become routes: nodes, links,
   prefixes and SRv6 segments with their attributes. As in FRR, OSPFv2 and
   IS-IS tell them only with `mpls-te on` and `mpls-te export`. With `distribute
-  bgp-fabric-link-state` also this router, its BGP sessions and its prefixes
+  bgp-fabric-link-state` also this router, its BGP sessions, its prefixes and the static
+  SRv6 segments of the RIB
   (RFC 9086).
 * RPKI caches over TCP and SSH, by VRF and with preferences.
 * BMP: routes before and after policy, Loc-RIB, mirroring, statistics. MRT
@@ -53,8 +54,7 @@ Working:
 
 Not done yet:
 
-* BGP-LS: static SRv6 segments (the RIB does not tell them), and what neighbours
-  announce is not used for path computation.
+* BGP-LS: what neighbours announce is not used for path computation.
 * VNC.
 
 Different from FRR:

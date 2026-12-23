@@ -43,7 +43,9 @@ pub struct State {
     all: BTreeMap<Origin, Database>,
     /// Instance number in routes about BGP, if wanted.
     pub fabric: Option<u64>,
-    /// Sessions, locators or names changed.
+    /// Segments from the configuration of the RIB.
+    pub sids: BTreeMap<Ipv6Addr, rib_api::StaticSid>,
+    /// Sessions, locators, segments or names changed.
     pub stale: bool,
     /// (instance number, AS, router ID) in the routes now.
     id: Option<(u64, u32, Ipv4Addr)>,
@@ -51,6 +53,26 @@ pub struct State {
     own: BTreeMap<Vec<u8>, Vec<u8>>,
     /// Kinds of routes, one bit each, for which there is one about a prefix.
     prefixes: HashMap<(Family, Prefix), u8>,
+}
+
+/// What a static segment does, as it is announced (RFC 8986, RFC 9800).
+fn behavior(s: &rib_api::StaticSid) -> Option<u16> {
+    let (usid, psp) = s.locator.as_ref().map_or((false, false), |l| (l.usid, l.psp));
+    Some(match (s.action, usid, psp) {
+        (rib_api::SidAction::End, false, false) => 1,
+        (rib_api::SidAction::End, false, true) => 2,
+        (rib_api::SidAction::End, true, false) => 43,
+        (rib_api::SidAction::End, true, true) => 44,
+        // The RIB installs these without PSP.
+        (rib_api::SidAction::EndX { .. }, false, _) => 5,
+        (rib_api::SidAction::EndX { .. }, true, _) => 52,
+        // Those with a VRF belong to VPN routes.
+        _ => return None,
+    })
+}
+
+fn static_structure(s: &rib_api::StaticSid) -> Option<[u8; 4]> {
+    s.locator.as_ref().map(|l| [l.block_len, l.node_len, l.func_len, 0])
 }
 
 const PID_OWN: u32 = PID_LS + 1;
@@ -436,6 +458,29 @@ impl Engine {
 
     // ---- about BGP itself ----
 
+    pub(super) fn ls_sid(&mut self, sid: Ipv6Addr, s: Option<rib_api::StaticSid>) {
+        match s {
+            Some(s) => drop(self.ls.sids.insert(sid, s)),
+            None => drop(self.ls.sids.remove(&sid)),
+        }
+        self.ls.stale = true;
+        self.mark();
+    }
+
+    /// The neighbour that a static segment for a link leads to: the one with that
+    /// address, or the only one there, whose link-local address we need not know.
+    fn ls_across(&self, i: usize, gateway: IpAddr, ifindex: u32) -> Option<PeerId> {
+        let there = |p: &&Peer| p.inst == i && p.sess.as_ref().is_some_and(|s| s.ifindex == ifindex && scope::from_socket(s.remote).is_ipv6());
+        let addr = |p: &Peer| p.sess.as_ref().map(|s| scope::bare(scope::from_socket(s.remote)));
+        if let Some(p) = self.live_peers().filter(there).find(|p| addr(p) == Some(gateway)) {
+            return Some(p.id);
+        }
+        let mut all = self.live_peers().filter(there);
+        let one = all.next().filter(|_| matches!(gateway, IpAddr::V6(g) if g.is_unicast_link_local()))?;
+        let known = addr(one).is_some_and(|a| matches!(a, IpAddr::V6(a) if a.is_unicast_link_local()));
+        (all.next().is_none() && !known).then_some(one.id)
+    }
+
     /// Bring the routes about this node and its sessions up to date.
     pub(super) fn ls_refresh(&mut self) {
         if !std::mem::take(&mut self.ls.stale) {
@@ -480,6 +525,28 @@ impl Engine {
             let prefix = Prefix { addr: l.prefix.addr(), len: l.prefix.len() };
             out.insert(nlri(Part::Prefix { prefix, topology: None, ospf: None, bgp: Some(wire_ls::LOCAL) }), p.done());
         }
+        let mut across: HashMap<PeerId, Parts> = HashMap::new();
+        for s in self.ls.sids.values() {
+            let Some(b) = behavior(s) else { continue };
+            let [b0, b1] = b.to_be_bytes();
+            let structure = static_structure(s);
+            if let rib_api::SidAction::EndX { gateway, ifindex } = s.action {
+                let Some(p) = self.ls_across(i, gateway, ifindex) else { continue };
+                let mut v = [&[b0, b1, 0, 0, 0, 0], &s.sid.octets()[..]].concat();
+                if let Some(x) = structure {
+                    wire_ls::put(&mut v, STRUCTURE, &x);
+                }
+                across.entry(p).or_default().put(END_X, v);
+                continue;
+            }
+            let mut p = Parts::default();
+            p.put(BEHAVIOR, [b0, b1, 0, 0]);
+            if let Some(x) = structure {
+                p.put(STRUCTURE, x);
+            }
+            let node = Node { bgp: Some(id), ..Default::default() };
+            out.insert(Nlri { protocol: STATIC, instance, node, part: Part::Segment { sid: s.sid, topology: None } }.encode(), p.done());
+        }
         for p in self.live_peers().filter(|p| p.inst == i) {
             let Some(s) = &p.sess else { continue };
             let local = p.conf.link_ids.0.unwrap_or(s.ifindex);
@@ -494,7 +561,7 @@ impl Engine {
                 _ => {}
             }
             let to = Node { asn: Some(p.remote_as), bgp: Some(p.remote_id.into()), ..Default::default() };
-            out.insert(nlri(Part::Link { to, link }), vec![]);
+            out.insert(nlri(Part::Link { to, link }), across.remove(&p.id).unwrap_or_default().done());
         }
         out
     }

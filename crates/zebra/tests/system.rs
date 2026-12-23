@@ -1291,7 +1291,7 @@ fn srv6_vpn() {
     let (c, ev) = bgp(&h);
     let (cf, evf) = bgp(&hf);
     for x in [&c, &cf] {
-        x.subscribe(Subscription { locators: true, ..Default::default() }).unwrap();
+        x.subscribe(Subscription { locators: true, static_sids: true, ..Default::default() }).unwrap();
     }
     event(&ev, "locator", |e| matches!(e, RibEvent::Locator(l) if l.usid && l.prefix == p("fc00:0:1::/48") && (l.block_len, l.node_len, l.func_len) == (32, 16, 16)));
     event(&evf, "locator", |e| matches!(e, RibEvent::Locator(l) if !l.usid && (l.block_len, l.node_len) == (40, 24)));
@@ -1328,12 +1328,15 @@ fn srv6_vpn() {
     eventually("back", || sids().contains("End.DT46"));
     conf(&h, "segment-routing\n srv6\n  static-sids\n   sid fc00:0:1::/48 locator MAIN behavior uN\n   sid fc00:0:1:fe00::/64 locator MAIN behavior uDT6 vrf RED");
     eventually("static", || sids().contains("fc00:0:1::/48  encap seg6local action End flavors next-csid lblen 32 nflen 16 dev sr0"));
+    let end = |e: &RibEvent| matches!(e, RibEvent::StaticSid(s) if s.sid == v6("fc00:0:1::") && s.action == SidAction::End && s.locator.as_ref().is_some_and(|l| l.usid));
+    event(&ev, "static segment", end);
     c.set_sid(v6("fc00:0:1:e001::"), Some(SidAction::EndX { gateway: "2001:db8::2".parse().unwrap(), ifindex: net_index("a0") })).unwrap();
     eventually("adjacency", || sids().contains("fc00:0:1:e001::/64  encap seg6local action End.X nh6 2001:db8::2 "));
     c.set_sid(v6("fc00:0:1:e002::"), Some(SidAction::EndDt4(VrfId::DEFAULT))).unwrap();
     event(&ev, "refused", |e| matches!(e, RibEvent::SidFailed { sid, .. } if *sid == v6("fc00:0:1:e002::")));
     conf(&h, "no vrf RED");
     eventually("gone with the VRF", || !sids().contains("DT"));
+    event(&ev, "static segment gone", |e| matches!(e, RibEvent::StaticSidGone { sid } if *sid == v6("fc00:0:1:fe00::")));
     let r = h.run("show running-config").unwrap();
     assert!(r.contains("   locator MAIN\n    prefix fc00:0:1::/48 block-len 32 node-len 16 func-bits 16\n    behavior usid\n") && r.contains("behavior uDT6 vrf RED"), "{r}");
     conf(&h, "segment-routing\n srv6\n  locators\n   no locator MAIN");
