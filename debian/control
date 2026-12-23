@@ -1,0 +1,26 @@
+Source: frr-rust
+Section: net
+Priority: optional
+Maintainer: NXO <26018576+Neet-NXO@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13),
+               dh-sequence-installsysusers,
+               cargo (>= 1.85),
+               rustc (>= 1.85),
+               cmake,
+               libpcre2-dev
+Standards-Version: 4.7.2
+Homepage: https://github.com/neet-nxo/frr-rust
+Rules-Requires-Root: no
+
+Package: frr-rust
+Architecture: linux-any
+Depends: ${shlibs:Depends}, ${misc:Depends}, kmod, nftables
+Suggests: openssh-client, openssh-server, snmpd
+Conflicts: frr, quagga-core
+Replaces: frr
+Description: FRR routing suite, written in Rust
+ BGP, OSPF, OSPFv3, IS-IS, OpenFabric, RIP, RIPng, EIGRP, Babel, LDP, BFD, PIM,
+ VRRP and NHRP, with the configuration language and the command line (vtysh) of
+ FRR. It manages interfaces, addresses, VRFs and routes of the kernel itself.
+ .
+ It takes the place of the package frr and reads the same /etc/frr/frr.conf.
