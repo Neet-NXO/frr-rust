@@ -106,9 +106,19 @@ pub struct PeerAf {
     pub send_ecomm_rpki: bool,
     /// Most paths per prefix the neighbour should send.
     pub addpath_limit: u16,
+    /// `encapsulation-srv6`: unicast only with a segment, VPN routes with one.
+    pub encap_srv6: bool,
+    /// `encapsulation-srv6-relax`: unicast with a segment if there is one.
+    pub encap_srv6_relax: bool,
+    /// `encapsulation-mpls`: VPN routes with a label.
+    pub encap_mpls: bool,
 }
 
 impl PeerAf {
+    /// Are VPN routes with or without a segment exchanged?
+    pub fn encap_allows(&self, srv6: bool) -> bool {
+        self.encap_srv6 == self.encap_mpls || self.encap_srv6 == srv6
+    }
     pub fn has_in_policy(&self) -> bool {
         self.rmap_in.is_some() || self.plist_in.is_some() || self.flist_in.is_some() || self.dlist_in.is_some()
     }
@@ -119,6 +129,8 @@ impl PeerAf {
         // Everything that decides how received routes are accepted.
         PeerAf {
             allowas_in: self.allowas_in,
+            encap_srv6: self.encap_srv6,
+            encap_mpls: self.encap_mpls,
             allowas_origin: self.allowas_origin,
             allowas_map: self.allowas_map.clone(),
             soo: self.soo,
@@ -365,6 +377,54 @@ pub struct VpnConf {
     pub rmap_import: Option<String>,
     pub rmap_export: Option<String>,
     pub import_vrfs: Vec<String>,
+    /// `sid vpn export`
+    pub sid: Option<SidConf>,
+}
+
+/// How to get a segment (SID).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SidConf {
+    Auto,
+    /// The function.
+    Index(u32),
+    Explicit(std::net::Ipv6Addr),
+}
+
+fn sid_conf(t: &[&str]) -> Result<SidConf, String> {
+    match t {
+        ["auto"] => Ok(SidConf::Auto),
+        ["explicit", a] => a.parse().map(SidConf::Explicit).map_err(|_| "bad segment".into()),
+        [n] => num(n).ok().filter(|n| *n != 0).map(SidConf::Index).ok_or("bad index".into()),
+        _ => Err("incomplete".into()),
+    }
+}
+
+/// `sid export`: SRv6 for unicast routes of the default instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidExport {
+    pub sid: SidConf,
+    /// One segment for both address families.
+    pub dt46: bool,
+    /// Only for routes that it permits.
+    pub route_map: Option<String>,
+}
+
+/// `segment-routing srv6`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Srv6Conf {
+    pub locator: Option<String>,
+    /// H.Encaps.Red: no routing header if there is just one segment.
+    pub reduced: bool,
+    /// Do not use MPLS for VPNs if there is a locator.
+    pub only: bool,
+    /// `sid vpn per-vrf export`
+    pub sid: Option<SidConf>,
+}
+
+impl Default for Srv6Conf {
+    fn default() -> Self {
+        Srv6Conf { locator: None, reduced: false, only: true, sid: None }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -407,6 +467,7 @@ pub struct AfConf {
     pub vpn_networks: Vec<VpnNetwork>,
     /// `no bgp retain route-target all`: forget VPN routes that no VRF imports.
     pub drop_unwanted: bool,
+    pub sid_export: Option<SidExport>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -472,6 +533,7 @@ pub struct Instance {
     pub fast_convergence: bool,
     pub no_connected_check: bool,
     pub explicit_null: Option<String>,
+    pub srv6: Srv6Conf,
     pub fib_delay: u32,
     pub adv_delay: u32,
     /// Wait this long for neighbours to connect.
@@ -559,7 +621,7 @@ fn opens_block(l: &str, depth: usize) -> bool {
     if depth == 0 {
         matches!(t[..], ["router", "bgp", ..] | ["route-map", ..] | ["rpki", ..] | ["vrf", _] | ["interface", ..])
     } else {
-        matches!(t[..], ["address-family", ..] | ["bmp", "targets", ..] | ["rpki"])
+        matches!(t[..], ["address-family", ..] | ["bmp", "targets", ..] | ["segment-routing", "srv6"] | ["rpki"])
     }
 }
 
@@ -580,6 +642,7 @@ fn keeps_no(t: &[&str]) -> bool {
             | ["bgp", "ipv6-auto-ra"]
             | ["bgp", "retain", "route-target", "all"]
             | ["bmp", "stats", "send-experimental"]
+            | ["srv6-only"]
             | ["neighbor", _, "capability", "fqdn"]
             | ["neighbor", _, "capability", "link-local" | "dynamic" | "software-version", ..]
             | ["neighbor", _, "activate" | "shutdown"]
@@ -633,6 +696,10 @@ fn key_len(t: &[&str]) -> usize {
         ["on-match", ..] | ["call", ..] => 1,
         ["label", "vpn", "export", "allocation-mode", ..] => 4,
         ["rd" | "label" | "nexthop", "vpn", ..] => 3,
+        ["sid", "vpn", "per-vrf", ..] => 4,
+        ["sid", "vpn", ..] => 3,
+        ["sid", "export", ..] => 2,
+        ["locator" | "encap-behavior", ..] => 1,
         ["rt" | "route-map", "vpn", ..] => 3,
         _ => t.len(),
     }
@@ -807,6 +874,9 @@ impl Tree {
         }
         if path.len() == 2 && self.nodes[path[0]].sub[path[1]].line.starts_with("bmp targets ") {
             return matches!(t, ["bmp", "listener" | "connect" | "stats" | "monitor" | "import-vrf-view", ..] | ["bmp", "mirror"] | ["ip" | "ipv6", "access-list", _]);
+        }
+        if path.len() == 2 && self.nodes[path[0]].sub[path[1]].line == "segment-routing srv6" {
+            return matches!(t, ["locator" | "encap-behavior", _] | ["srv6-only"]);
         }
         let global = matches!(
             t,
@@ -1402,6 +1472,7 @@ fn default_instance(asn: u32, vrf: Option<String>) -> Instance {
         fast_convergence: false,
         no_connected_check: false,
         explicit_null: None,
+        srv6: Srv6Conf::default(),
         fib_delay: 1000,
         adv_delay: 0,
         establish_wait: 0,
@@ -1537,6 +1608,18 @@ fn compile_instance(
                     }
                 }
             }
+            ["segment-routing", "srv6"] => {
+                for s in &l.sub {
+                    match toks(&s.line)[..] {
+                        ["locator", n] => i.srv6.locator = Some(n.to_string()),
+                        ["encap-behavior", b] => i.srv6.reduced = b == "H_Encaps_Red",
+                        ["srv6-only"] => i.srv6.only = true,
+                        ["no", "srv6-only"] => i.srv6.only = false,
+                        _ => warn.push(s.line.clone()),
+                    }
+                }
+            }
+            ["sid", "vpn", "per-vrf", "export", v @ ..] => i.srv6.sid = Some(sid_conf(v).map_err(&e)?),
             ["bmp", "targets", name] => i.bmp.push(compile_bmp(name, l)?),
             ["bmp", "mirror", "buffer-limit", v] => i.bmp_mirror_limit = Some(num(v).map_err(&e)?),
             ["bgp", rest @ ..] => {
@@ -1746,6 +1829,17 @@ fn compile_instance(
             }
         }
     }
+    let vpn_sid = [Family::V4Unicast, Family::V6Unicast].iter().any(|f| i.af[*f as usize].vpn.sid.is_some());
+    let own_sid = [Family::V4Unicast, Family::V6Unicast].iter().any(|f| i.af[*f as usize].sid_export.is_some());
+    if vpn_sid && i.srv6.sid.is_some() {
+        return Err("'sid vpn per-vrf export' and 'sid vpn export' are mutually exclusive".into());
+    }
+    if own_sid && i.vrf.is_some() {
+        return Err("'sid export' is only supported in the default VRF".into());
+    }
+    if own_sid && (vpn_sid || i.srv6.sid.is_some()) {
+        return Err("'sid export' and 'sid vpn' are mutually exclusive".into());
+    }
     // Labeled routes are in the unicast table, so this can be set in either.
     for l in [Family::V4Labeled, Family::V6Labeled] {
         let c = std::mem::take(&mut i.af[l as usize]);
@@ -1869,6 +1963,11 @@ fn compile_af(t: &[&str], fam: Family, a: &mut AfConf) -> Result<bool, String> {
         ["label", "vpn", "export", "allocation-mode", v] => a.vpn.per_nexthop = *v == "per-nexthop",
         ["label", "vpn", "export", "auto"] => a.vpn.label = VpnLabel::Auto,
         ["label", "vpn", "export", v] => a.vpn.label = VpnLabel::Fixed(num::<u32>(v).ok().filter(|l| *l <= 0xf_ffff).ok_or("bad label")?),
+        ["sid", "vpn", "export", v @ ..] => a.vpn.sid = Some(sid_conf(v)?),
+        ["sid", "export", v @ ..] => {
+            let n = if v.first() == Some(&"explicit") { 2 } else { 1 };
+            a.sid_export = Some(SidExport { sid: sid_conf(&v[..n.min(v.len())])?, dt46: v.contains(&"dt46"), route_map: rmap_opt(v) });
+        }
         ["nexthop", "vpn", "export", v] => a.vpn.nexthop = v.parse().ok(),
         ["route-map", "vpn", "import", m] => a.vpn.rmap_import = Some(m.to_string()),
         ["route-map", "vpn", "export", m] => a.vpn.rmap_export = Some(m.to_string()),
@@ -2026,6 +2125,9 @@ fn compile_nbr(p: &mut PeerConf, fam: Option<Family>, no: bool, t: &[&str]) -> R
                 }
                 ["soo", v] => a.soo = Some(parse_ecomm(3, v).ok_or("bad site of origin")?),
                 ["accept-own"] => a.accept_own = true,
+                ["encapsulation-srv6"] => a.encap_srv6 = true,
+                ["encapsulation-srv6-relax"] => a.encap_srv6_relax = true,
+                ["encapsulation-mpls"] => a.encap_mpls = true,
                 ["nexthop-local", "unchanged"] => a.nh_local_unchanged = true,
                 ["addpath-rx-paths-limit", n] => a.addpath_limit = num(n)?,
                 ["allowas-in", "origin"] => a.allowas_origin = true,

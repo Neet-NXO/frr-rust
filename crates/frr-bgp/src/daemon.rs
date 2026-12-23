@@ -20,6 +20,8 @@ pub struct Options {
     /// routes are installed.
     pub rib: Option<RibConnect>,
     pub bfd: Option<Arc<dyn bfd_api::Bfd>>,
+    /// SRv6 locators, if there is no RIB to tell them.
+    pub locators: Vec<rib_api::Locator>,
     pub sessions: session::Options,
     /// Threads for the sessions; 0 = one per CPU, at most 8.
     pub workers: usize,
@@ -35,6 +37,7 @@ impl Default for Options {
             config: String::new(),
             rib: None,
             bfd: None,
+            locators: vec![],
             sessions: Default::default(),
             workers: 0,
             spawn: spawner(),
@@ -81,6 +84,9 @@ impl Bgp {
             for i in local_interfaces() {
                 engine.handle(Event::Rib(rib_api::RibEvent::Interface(i)));
             }
+        }
+        for l in o.locators {
+            engine.handle(Event::Rib(rib_api::RibEvent::Locator(l)));
         }
         let warn = engine.configure(&o.config)?;
         let n = if o.workers > 0 { o.workers } else { std::thread::available_parallelism().map_or(2, |n| n.get()).min(8) };

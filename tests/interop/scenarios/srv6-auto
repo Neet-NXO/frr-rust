@@ -1,0 +1,46 @@
+!locator MAIN fc00:0:1::/48 32 16 16 usid-f3216
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp default ipv4-unicast
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ neighbor 10.0.0.13 remote-as 65013
+ neighbor 10.0.0.2 remote-as 65000
+ segment-routing srv6
+  locator MAIN
+ exit
+ address-family ipv4 vpn
+  neighbor 10.0.0.2 activate
+ exit-address-family
+ address-family ipv4 unicast
+  neighbor 10.0.0.13 activate
+  neighbor 10.0.0.13 encapsulation-srv6
+  network 10.9.0.0/16
+ exit-address-family
+router bgp 65000 vrf S6GRN
+ bgp router-id 10.0.0.1
+ no bgp network import-check
+ address-family ipv4 unicast
+  network 10.1.0.0/16
+  rd vpn export 65000:1
+  rt vpn both 65000:100
+  export vpn
+  import vpn
+ exit-address-family
+---
+peer 13 af=v4
+peer 2 af=vpn4
+sleep 2
+dump a
+conf router bgp 65000 vrf S6GRN; address-family ipv4 unicast; sid vpn export auto
+sleep 1
+dump b
+conf router bgp 65000 vrf S6GRN; address-family ipv4 unicast; no sid vpn export auto
+sleep 1
+dump c
+conf router bgp 65000 vrf S6GRN; sid vpn per-vrf export explicit fc00:0:1:fe05::
+sleep 1
+dump d
+conf router bgp 65000; address-family ipv4 unicast; sid export explicit fc00:0:1:fe06::
+sleep 1
+dump e

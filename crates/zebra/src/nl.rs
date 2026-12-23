@@ -469,10 +469,10 @@ pub fn put_encap(m: &mut MsgBuf, type_attr: u16, attr: u16, e: &Encap) {
             m.nest(attr | NLA_F_NESTED, |m| m.attr(1, &label_bytes(l.as_slice())));
         }
         Encap::Srv6(s) => {
+            // int mode (1: encapsulate, 3: with a reduced header), then struct ipv6_sr_hdr
+            let mut b = if s.is_reduced() { 3i32 } else { 1 }.to_ne_bytes().to_vec();
             let s = s.as_slice();
             let n = s.len() as u8;
-            // int mode (1: encapsulate), then struct ipv6_sr_hdr
-            let mut b = 1i32.to_ne_bytes().to_vec();
             b.extend([0, 2 * n, 4, n - 1, n - 1, 0, 0, 0]);
             s.iter().rev().for_each(|a| b.extend(a.octets()));
             m.attr(type_attr, &5u16.to_ne_bytes());

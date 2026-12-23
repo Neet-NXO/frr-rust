@@ -47,6 +47,7 @@ fn fam(s: &str) -> Family {
         "v4m" => Family::V4Multicast,
         "lab4" => Family::V4Labeled,
         "vpn4" => Family::V4Vpn,
+        "vpn6" => Family::V6Vpn,
         "evpn" => Family::Evpn,
         "flow4" => Family::V4Flowspec,
         _ => panic!("family {s}"),

@@ -170,6 +170,9 @@ impl Engine {
         let v = self.vpn_conf(i, f).clone();
         let to_vpn = self.exports_vpn(i, f);
         let by_name = self.imported_by_name(i, f);
+        let service = self.vpn_sid(i, f).map(|s| s.service(true));
+        let mpls = to_vpn && !self.srv6_only(i);
+        let unlabeled = v.label == VpnLabel::None && !v.per_nexthop;
         for &d in dests {
             let tab = self.insts[i].tabs[f as usize].as_ref().unwrap();
             if !tab.t.used(d) {
@@ -185,7 +188,7 @@ impl Engine {
                 if tab.aggs.iter().any(|x| x.suppresses(&p, attrs, &self.conf.policies)) {
                     continue;
                 }
-                let label = if to_vpn { self.export_label(i, f, &v, &b) } else { Some(0) };
+                let label = if mpls { self.export_label(i, f, &v, &b) } else { Some(0) };
                 let Some(label) = label else { continue };
                 let mut a = self.store.get(b.attr).attrs.clone();
                 a.ecomm = attr::canon_list(&[&a.ecomm[..], &l.export.concat()].concat(), 8);
@@ -208,14 +211,26 @@ impl Engine {
                         a.flags &= !attr::F_SELF;
                     }
                 }
-                a.label = label;
-                if a.route_targets().next().is_none() {
-                    if !by_name {
-                        continue;
-                    }
-                    a.label = 0;
+                let from = Some((b.attr, b.peer));
+                // A label that only this VRF understands does not go further.
+                a.label = 0;
+                a.set_other(0xc0, attr::PREFIX_SID, None);
+                let targets = a.route_targets().next().is_some();
+                let n = list.len();
+                if let Some((tlv, label)) = service.as_ref().filter(|_| to_vpn && targets) {
+                    let mut a = a.clone();
+                    a.label = *label;
+                    a.set_other(0xc0, attr::PREFIX_SID, Some(tlv));
+                    a.flags |= attr::F_OWN_SID;
+                    list.push(Copied { attrs: a, from });
                 }
-                list.push(Copied { attrs: a, from: Some((b.attr, b.peer)) });
+                // With both, neighbours choose.
+                if mpls && targets && !(unlabeled && service.is_some()) {
+                    list.push(Copied { attrs: Attrs { label, ..a.clone() }, from });
+                }
+                if list.len() == n && by_name {
+                    list.push(Copied { attrs: a, from });
+                }
             }
             self.place_copies(j, vf, vpn_key(l.rd, &p).as_ref(), PID_EXPORT + i as u32, list);
         }
@@ -312,7 +327,8 @@ impl Engine {
                 a.scope = o.scope;
             }
             a.label = 0;
-            a.flags &= !attr::F_SELF;
+            a.set_other(0xc0, attr::PREFIX_SID, None);
+            a.flags &= !(attr::F_SELF | attr::F_OWN_SID);
             let src = PID_EXPORT..PID_EXPORT + self.insts.len() as u32;
             let base = b.path_id & !(0x3f << NTH);
             if src.contains(&base) {
@@ -502,6 +518,9 @@ impl Engine {
                 sig.push_str(&format!("{:?}{:?}{:?}", i.conf.vrf, i.conf.af[f as usize].vpn, i.conf.af[vpn_of(f) as usize].vpn_networks));
             }
             sig.push_str(&format!("{}{:?}", i.router_id, i.vpn_label));
+        }
+        for i in 0..self.insts.len() {
+            sig.push_str(&format!("{}{:?}", self.srv6_only(i), UNICAST.map(|f| self.vpn_sid(i, f))));
         }
         let vpn_used = self.insts.iter().any(|i| UNICAST.iter().any(|f| {
             i.conf.af[*f as usize].vpn != Default::default() || !i.conf.af[vpn_of(*f) as usize].vpn_networks.is_empty()

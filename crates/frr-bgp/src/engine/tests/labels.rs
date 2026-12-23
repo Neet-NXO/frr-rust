@@ -202,3 +202,113 @@ fn statements_in_the_labeled_family() {
     assert!(t.compile().unwrap_err().contains("cannot activate both"));
     n.finish();
 }
+
+/// Router with the VRF RED, which exports into SRv6. RED's own segment is `sid`.
+fn srv6(sid: &str) -> (Net, Arc<Mock>) {
+    let more = VRFS.replace("  label vpn export auto\n", &format!("  {sid}\n")).replace(" address-family ipv4 vpn", " segment-routing srv6\n  locator MAIN\n exit\n address-family ipv4 vpn");
+    let (mut n, m) = start(&[2], &more);
+    vrf(&mut n, 7, "RED");
+    n.up_in(11, 1, |_| {});
+    n.run();
+    (n, m)
+}
+
+fn locator(n: &mut Net, prefix: &str) {
+    n.e.handle(Event::Rib(RibEvent::Locator(rib_api::Locator {
+        name: "MAIN".into(), prefix: prefix.parse().unwrap(), block_len: 32, node_len: 16, func_len: 16, usid: true,
+    })));
+    n.run();
+}
+
+fn sids(m: &Mock) -> String {
+    m.sids.lock().unwrap().iter().map(|(s, a)| format!("{s} {a}")).collect::<Vec<_>>().join(" | ")
+}
+
+fn psid(sid: &str, transposed: bool) -> String {
+    let s: std::net::Ipv6Addr = sid.parse().unwrap();
+    let s: String = s.octets().iter().map(|b| format!("{b:02x}")).collect();
+    format!("psid=0500220001001e00{s}00003f0001000620101000{}", if transposed { "1030" } else { "0000" })
+}
+
+#[test]
+fn srv6_vpn_exports_a_segment() {
+    let (mut n, m) = srv6("sid vpn export 300");
+    assert!(m.sub.lock().unwrap().as_ref().unwrap().locators);
+    n.send(11, P, "");
+    nh(&mut n, 7, 11, true, true, 0);
+    assert_eq!((only(&n, 2), sids(&m)), (String::new(), String::new()), "waits for the locator");
+    locator(&mut n, "fc00:0:1::/48");
+    assert_eq!(sids(&m), "fc00:0:1:12c:: EndDt4(VrfId(7))");
+    let a = only(&n, 2);
+    assert!(a.contains("fc000000000100000000000000000000") && a.ends_with("label=4800"), "{a}");
+    // The locator moves, and the segment with it.
+    locator(&mut n, "fc00:0:2::/48");
+    assert_eq!(sids(&m), "fc00:0:2:12c:: EndDt4(VrfId(7))");
+    assert!(only(&n, 2).contains("fc000000000200000000000000000000"));
+    // The RIB refuses it.
+    n.e.handle(Event::Rib(RibEvent::SidFailed { sid: "fc00:0:2:12c::".parse().unwrap(), error: "in use".into() }));
+    n.run();
+    n.e.handle(Event::Rib(RibEvent::LocatorGone { name: "MAIN".into() }));
+    n.run();
+    assert_eq!((only(&n, 2), sids(&m)), (String::new(), String::new()));
+    n.finish();
+}
+
+#[test]
+fn srv6_per_vrf_and_explicit_segments() {
+    let (mut n, m) = srv6("exit\n sid vpn per-vrf export auto\n address-family ipv4 unicast");
+    locator(&mut n, "fc00:0:1::/48");
+    n.send(11, P, "");
+    nh(&mut n, 7, 11, true, true, 0);
+    assert_eq!(sids(&m), "fc00:0:1:e000:: EndDt46(VrfId(7))");
+    assert!(only(&n, 2).ends_with("label=917504"), "{}", only(&n, 2));
+    n.conf("router bgp 65000 vrf RED\n no sid vpn per-vrf export auto\n address-family ipv4 unicast\n sid vpn export explicit fc00:0:1:fe01::");
+    assert_eq!(sids(&m), "fc00:0:1:fe01:: EndDt4(VrfId(7))");
+    n.e.handle(Event::Rib(RibEvent::VrfGone { id: VrfId(7), name: "RED".into() }));
+    n.run();
+    assert_eq!((only(&n, 2), sids(&m)), (String::new(), String::new()));
+    n.finish();
+}
+
+#[test]
+fn srv6_import_encapsulates() {
+    let (mut n, m) = srv6("sid vpn export 300");
+    locator(&mut n, "fc00:0:1::/48");
+    let k = vpn_key("65009:1".parse().unwrap(), &"10.9.0.0/16".parse().unwrap());
+    send(&mut n, 2, V4Vpn, k.clone(), 0xe0010, Some(&format!("rt=65000:100 {}", psid("fc00:0:9::", true))));
+    let sid: IpAddr = "fc00:0:9:e001::".parse().unwrap();
+    let reach = |n: &mut Net, reachable| {
+        n.e.handle(Event::Rib(RibEvent::NextHop(rib_api::NextHopStatus {
+            vrf: VrfId::DEFAULT, addr: sid, reachable, connected: false, metric: 10, ifindexes: vec![3], color: 0,
+            labels: Default::default(), nexthops: vec![], distance: 110, prefix: None,
+        })));
+        n.run();
+    };
+    // It is the segment that has to be reachable, not the BGP next hop.
+    nh(&mut n, 0, 2, true, true, 0);
+    assert_eq!(m.get(7, "10.9.0.0/16"), "-");
+    reach(&mut n, true);
+    assert_eq!(m.get(7, "10.9.0.0/16"), "seg6 [fc00:0:9:e001::] [200/0] recursive");
+    n.conf("router bgp 65000\n segment-routing srv6\n encap-behavior H_Encaps_Red");
+    assert_eq!(m.get(7, "10.9.0.0/16"), "seg6 [fc00:0:9:e001::] reduced [200/0] recursive");
+    reach(&mut n, false);
+    assert_eq!(m.get(7, "10.9.0.0/16"), "-");
+    // Complete, without a part in the label.
+    reach(&mut n, true);
+    send(&mut n, 2, V4Vpn, k.clone(), 3, Some(&format!("rt=65000:100 {}", psid("fc00:0:9:e001::", false))));
+    assert_eq!(m.get(7, "10.9.0.0/16"), "seg6 [fc00:0:9:e001::] reduced [200/0] recursive");
+    send(&mut n, 2, V4Vpn, k, 0, None);
+    assert_eq!(m.get(7, "10.9.0.0/16"), "-");
+    n.finish();
+}
+
+#[test]
+fn srv6_statements_that_exclude_each_other() {
+    let vrf = "router bgp 1 vrf X\n address-family ipv4 unicast\n  sid vpn export auto\n exit-address-family\n sid vpn per-vrf export auto\n";
+    let default = "router bgp 1\n address-family ipv4 unicast\n  sid export auto\n  sid vpn export auto\n";
+    let other = "router bgp 1 vrf X\n address-family ipv4 unicast\n  sid export auto\n";
+    for (c, e) in [(vrf, "per-vrf"), (default, "mutually exclusive"), (other, "default VRF")] {
+        let r = crate::config::Tree::parse(c).and_then(|t| t.compile().map(|_| ()));
+        assert!(r.as_ref().is_err_and(|x| x.to_string().contains(e)), "{r:?}");
+    }
+}

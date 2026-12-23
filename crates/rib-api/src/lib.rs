@@ -211,6 +211,7 @@ impl Labels {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Segments {
     len: u8,
+    reduced: bool,
     v: [Ipv6Addr; Segments::MAX],
 }
 
@@ -223,10 +224,18 @@ impl Segments {
         }
         let mut v = [Ipv6Addr::UNSPECIFIED; Segments::MAX];
         v[..s.len()].copy_from_slice(s);
-        Some(Segments { len: s.len() as u8, v })
+        Some(Segments { len: s.len() as u8, reduced: false, v })
     }
     pub fn as_slice(&self) -> &[Ipv6Addr] {
         &self.v[..self.len as usize]
+    }
+    /// Leave the first segment out of the routing header (H.Encaps.Red), so
+    /// that there is none with a single segment.
+    pub fn reduced(self, reduced: bool) -> Segments {
+        Segments { reduced, ..self }
+    }
+    pub fn is_reduced(&self) -> bool {
+        self.reduced
     }
 }
 
