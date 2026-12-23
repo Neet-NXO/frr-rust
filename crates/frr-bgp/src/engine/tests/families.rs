@@ -39,7 +39,7 @@ fn af(f: &str, peers: &[u8]) -> String {
 
 /// Send one route of any family, expect it at 12 and 2, then withdraw it.
 fn relay(name: &str, f: Family, item: Nlri, sent: &str, at12: &str, at2: &str) {
-    let mut n = net(&[11, 12, 2], &af(name, &[11, 12, 2]));
+    let mut n = net(&[11, 12, 2], &format!(" no bgp default ipv4-unicast\n{}", af(name, &[11, 12, 2])));
     let a = attrs(11, true, sent);
     let d = n.encode(11, f, std::slice::from_ref(&item), Some(&a));
     n.feed(11, &d);
@@ -64,8 +64,8 @@ fn other_families_are_relayed() {
     let it = |key: Key, label: u32| Nlri { key, path_id: 0, label };
     relay("ipv4 multicast", V4Multicast, it(p4.key(), 0), "", "nh=10.0.0.1 path=65000,65011", "nh=10.0.0.11 path=65011 lp=100");
     relay("ipv6 multicast", V6Multicast, it(p6.key(), 0), "nh=fd00::11", "nh=::ffff:10.0.0.1 path=65000,65011", "nh=fd00::11 path=65011 lp=100");
-    relay("ipv4 labeled-unicast", V4Labeled, it(p4.key(), 77 << 4 | 1), "", "nh=10.0.0.1 path=65000,65011 label=77", "nh=10.0.0.11 path=65011 lp=100 label=77");
-    relay("ipv6 labeled-unicast", V6Labeled, it(p6.key(), 78 << 4 | 1), "nh=fd00::11", "nh=::ffff:10.0.0.1 path=65000,65011 label=78", "nh=fd00::11 path=65011 lp=100 label=78");
+    relay("ipv4 labeled-unicast", V4Labeled, it(p4.key(), 77 << 4 | 1), "", "nh=10.0.0.1 path=65000,65011 label=16", "nh=10.0.0.11 path=65011 lp=100 label=16");
+    relay("ipv6 labeled-unicast", V6Labeled, it(p6.key(), 78 << 4 | 1), "nh=fd00::11", "nh=::ffff:10.0.0.1 path=65000,65011 label=16", "nh=fd00::11 path=65011 lp=100 label=16");
     relay("ipv4 vpn", V4Vpn, it(vpn_key(rd, &p4), 79 << 4 | 1), "rt=65000:5", "nh=10.0.0.1 path=65000,65011 ecomm=RT:65000:5 label=79", "nh=10.0.0.11 path=65011 lp=100 ecomm=RT:65000:5 label=79");
     relay("ipv6 vpn", V6Vpn, it(vpn_key(rd, &p6), 80 << 4 | 1), "rt=65000:5 nh=fd00::11", "nh=10.0.0.1 path=65000,65011 ecomm=RT:65000:5 label=80", "nh=fd00::11 path=65011 lp=100 ecomm=RT:65000:5 label=80");
 }
@@ -160,7 +160,7 @@ fn vrf_leaking_through_vpn() {
     assert_eq!(n.sims[&2].adj.len(), 1);
     let (k, v) = n.sims[&2].adj.iter().next().unwrap();
     assert!(k.contains("65000:1") && k.contains("10.1.0.0/16"), "{k}");
-    assert_eq!(v, "nh=10.0.0.11 path=65011 med=4 lp=100 comm=1:1 ecomm=RT:65000:100 label=1001");
+    assert_eq!(v, "nh=10.0.0.1 path=65011 med=4 lp=100 comm=1:1 ecomm=RT:65000:100 label=1001");
     // Into the other VRF by route target, then out to its neighbour.
     assert!(n.adv(12, "10.1.0.0/16").starts_with("nh=10.0.0.1 path=65000,65011 med=4 comm=1:1 ecomm=RT:65000:100"), "{}", n.adv(12, "10.1.0.0/16"));
     // BLUE does not export.

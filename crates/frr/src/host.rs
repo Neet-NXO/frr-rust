@@ -29,6 +29,8 @@ const ARRIVE: Duration = Duration::from_secs(30);
 const RETURN: Duration = Duration::from_secs(15);
 /// The least time between two copies of the running configuration.
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(1);
+/// Follows the reason when a statement ends a module.
+pub const RESTARTS: &str = "; it restarts with its previous configuration";
 /// Copy of the running configuration, for a new management process.
 pub const SNAPSHOT: &str = "running.conf";
 /// Time and configuration to go back to, if a commit is not confirmed.
@@ -127,8 +129,9 @@ pub struct Host {
     run_dir: Option<PathBuf>,
     /// Signals a change of `Slot::conn`.
     arrived: Condvar,
-    /// Settings for logging that the processes have.
+    /// Settings that the processes have.
     log: Mutex<String>,
+    snmp: Mutex<String>,
 }
 
 pub struct ModuleInfo {
@@ -168,6 +171,7 @@ impl Host {
             run_dir: processes.as_ref().map(|p| p.run_dir.clone()),
             arrived: Condvar::new(),
             log: Mutex::default(),
+            snmp: Mutex::default(),
         });
         let mut resume = false;
         if let Some(p) = processes {
@@ -262,19 +266,22 @@ impl Host {
         }
     }
 
-    /// Pass on where to log to.
-    fn log_settings(&self) {
-        let conf = self.slots.iter().find(|s| s.module.name() == crate::core::NAME).map(|s| lock(&s.state).config.clone()).unwrap_or_default();
-        let text: String = conf.lines().filter(|l| l.starts_with("log ")).flat_map(|l| [l, "\n"]).collect();
-        let mut g = lock(&self.log);
-        if *g != text {
-            for s in &self.slots {
-                let remote = lock(&s.state).live.as_ref().and_then(|l| l.remote.clone());
-                if let Some(r) = remote {
-                    let _ = r.ask(Op::Log, text.as_bytes());
+    /// Pass on where to log to, and where the SNMP agent is.
+    fn settings(&self) {
+        let conf = self.core_config();
+        let log: String = conf.lines().filter(|l| l.starts_with("log ")).flat_map(|l| [l, "\n"]).collect();
+        let snmp = conf.lines().find_map(crate::core::agent).unwrap_or_default();
+        for (op, last, new) in [(Op::Log, &self.log, log), (Op::Snmp, &self.snmp, snmp.to_string())] {
+            let mut g = lock(last);
+            if *g != new {
+                for s in &self.slots {
+                    let remote = lock(&s.state).live.as_ref().and_then(|l| l.remote.clone());
+                    if let Some(r) = remote {
+                        let _ = r.ask(op, new.as_bytes());
+                    }
                 }
+                *g = new;
             }
-            *g = text;
         }
     }
 
@@ -377,6 +384,8 @@ impl Host {
             }
         }
         if let Some(r) = &live.remote {
+            // What SNMP shows is complete only now.
+            let _ = r.ask(Op::Snmp, lock(&self.snmp).as_bytes());
             let _ = r.ask(Op::Ready, &[]);
         }
         Ok(())
@@ -666,9 +675,13 @@ impl Host {
         rx.recv().unwrap_or_else(|_| Err("shutting down".into()))
     }
 
+    /// Settings of the command line, lists and maps, as in the configuration.
+    pub fn core_config(&self) -> String {
+        self.slots.iter().find(|s| s.module.name() == crate::core::NAME).map(|s| lock(&s.state).config.clone()).unwrap_or_default()
+    }
+
     pub fn hostname(&self) -> String {
-        let i = self.slots.iter().position(|s| s.module.name() == crate::core::NAME);
-        let conf = i.and_then(|i| lock(&self.slots[i].state).config.lines().find_map(|l| l.strip_prefix("hostname ").map(str::to_string)));
+        let conf = self.core_config().lines().find_map(|l| l.strip_prefix("hostname ").map(str::to_string));
         conf.or_else(|| Some(std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?.trim().to_string())).unwrap_or_else(|| "frr".into())
     }
 
@@ -719,7 +732,7 @@ impl Host {
                     Err(e) => {
                         // Which statements it knew cannot be told any more.
                         known.fill(true);
-                        errors.push((todo[0].0, format!("{}: {e}; it restarts with its previous configuration", s.module.name())));
+                        errors.push((todo[0].0, format!("{}: {e}{RESTARTS}", s.module.name())));
                     }
                 }
             }
@@ -750,7 +763,7 @@ impl Host {
             }
         }
         drop(_o);
-        self.log_settings();
+        self.settings();
         let _ = lock(&self.tx).send(Event::Wake);
         // Several modules can have the same complaint.
         errors.sort();
@@ -760,10 +773,11 @@ impl Host {
 
     /// Make this the configuration. Returns what could not be done.
     pub fn replace(&self, text: &str) -> Vec<String> {
-        let new = Tree::parse(text);
+        // Again each time: the new configuration can be what turns encryption on.
+        let new = || Tree::parse(&crate::password::keep_encrypted(text, &self.core_config()));
         let mut problems = vec![];
         for round in 0..3 {
-            let lines = self.running().diff(&new, round == 0);
+            let lines = self.running().diff(&new(), round == 0);
             if lines.is_empty() {
                 return vec![];
             }
@@ -771,7 +785,7 @@ impl Host {
             // In the last round there is no further chance to get it right.
             problems = r.errors.into_iter().map(|(n, e)| format!("'{}': {e}", lines[n].line)).collect();
         }
-        let left = self.running().diff(&new, false);
+        let left = self.running().diff(&new(), false);
         if left.is_empty() {
             return vec![];
         }

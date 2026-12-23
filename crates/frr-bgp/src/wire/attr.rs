@@ -38,6 +38,10 @@ pub const F_LOCAL_PREF: u8 = 2;
 pub const F_ATOMIC: u8 = 4;
 pub const F_NEXTHOP: u8 = 8;
 pub const F_WEIGHT: u8 = 16;
+/// Exported from a VRF: VPN neighbours get our own address as next hop.
+pub const F_SELF: u8 = 32;
+/// Labels may be sent through a GRE tunnel to the next hop.
+pub const F_GRE: u8 = 64;
 
 // Well-known communities.
 pub const C_GSHUT: u32 = 0xffff0000;
@@ -734,6 +738,17 @@ pub fn set_bandwidth(a: &mut Attrs, asn: u32, bytes: u64, local: bool, style: cr
 pub fn set_label_index(a: &mut Attrs, i: u32) {
     let v = [&[1, 0, 7, 0, 0, 0][..], &i.to_be_bytes()].concat();
     a.set_other(0xc0, PREFIX_SID, Some(&v));
+}
+
+pub fn label_index(a: &Attrs) -> Option<u32> {
+    let mut r = Rd(a.other(PREFIX_SID)?);
+    while let (Some(t), Some(l)) = (r.u8(), r.u16()) {
+        let v = r.take(l as usize)?;
+        if t == 1 && l == 7 {
+            return Some(u32::from_be_bytes(v[3..].try_into().unwrap()));
+        }
+    }
+    None
 }
 
 /// SRv6 service TLV (RFC 9252): 4 is the older VPN SID, 5 an L3 service.

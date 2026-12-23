@@ -66,6 +66,9 @@ impl Engine {
         if ebgp && conf.ebgp_requires_policy && !af.has_in_policy() && f != Family::Evpn {
             return Verdict::Reject(FILTERED);
         }
+        if self.unwanted(p.inst, f, &a) {
+            return Verdict::Reject(FILTERED);
+        }
         if conf.reject_as_sets && aspath::has_set(&a.as_path) {
             return Verdict::Reject(FILTERED);
         }
@@ -366,7 +369,8 @@ impl Engine {
     /// Add or replace a path, taking a reference on its attributes.
     pub(super) fn upsert(&mut self, inst: usize, f: Family, k: KeyRef<'_>, mut p: Path, pre: Option<AttrId>) {
         p.time = self.now();
-        let tab = self.insts[inst].tabs[f as usize].as_mut().expect("table exists");
+        let t = f.table() as usize;
+        let tab = self.insts[inst].tabs[t].as_mut().expect("table exists");
         let d = tab.t.find_or_insert(k);
         let pos = tab.t.paths(d).iter().position(|x| x.peer == p.peer && x.path_id == p.path_id);
         self.store.retain(p.attr, 1);
@@ -401,7 +405,7 @@ impl Engine {
                     tab.touch(d, best && old.attr != p.attr || best && (old.flags ^ p.flags) & P_LLGR != 0);
                 }
                 if p.peer != LOCAL && (old.flags ^ p.flags) & P_FILTERED != 0 {
-                    let c = &mut self.peers[p.peer as usize].as_mut().expect("live peer").count[f as usize];
+                    let c = &mut self.peers[p.peer as usize].as_mut().expect("live peer").count[t];
                     if p.flags & P_FILTERED != 0 { c.filtered += 1 } else { c.filtered -= 1 }
                 }
                 self.release(old.attr, 1);
@@ -413,7 +417,7 @@ impl Engine {
                     tab.touch(d, false);
                     tab.note(d, &p);
                     if p.peer != LOCAL {
-                        let c = &mut self.peers[p.peer as usize].as_mut().expect("live peer").count[f as usize];
+                        let c = &mut self.peers[p.peer as usize].as_mut().expect("live peer").count[t];
                         c.paths += 1;
                         c.filtered += (p.flags & P_FILTERED != 0) as u32;
                         self.check_max_prefix(p.peer, f);
@@ -442,7 +446,7 @@ impl Engine {
             }
             (k, _) => k.as_ref(),
         };
-        let Some(d) = self.insts[inst].tabs[f as usize].as_ref().and_then(|t| t.t.find(k)) else {
+        let Some(d) = self.insts[inst].tabs[f.table() as usize].as_ref().and_then(|t| t.t.find(k)) else {
             return self.count(id, UNKNOWN_WITHDRAW, 1);
         };
         self.remove_from(id, f, d, n.path_id);
@@ -450,7 +454,7 @@ impl Engine {
 
     fn remove_from(&mut self, id: PeerId, f: Family, d: DestId, path_id: u32) {
         let inst = self.peer(id).inst;
-        let tab = self.insts[inst].tabs[f as usize].as_ref().expect("table exists");
+        let tab = self.insts[inst].tabs[f.table() as usize].as_ref().expect("table exists");
         if let Some(i) = tab.t.paths(d).iter().position(|x| x.peer == id && x.path_id == path_id) {
             if let Some(c) = self.damp_conf(id, f) {
                 self.damp_check(inst, f, d, id, path_id, 1000.0, c);
@@ -463,7 +467,7 @@ impl Engine {
     fn check_max_prefix(&mut self, id: PeerId, f: Family) {
         let p = self.peer(id);
         let Some(m) = p.af(f).and_then(|a| a.max_prefix.clone()) else { return };
-        let c = p.count[f as usize];
+        let c = p.count[f.table() as usize];
         let n = if m.force { c.paths } else { c.paths - c.filtered };
         if n > m.max {
             if m.warning_only {
@@ -501,7 +505,7 @@ impl Engine {
         if !s.neg.families.contains(&f) {
             return;
         }
-        let stored = p.af(f).is_some_and(|a| a.soft_reconfig) && p.count[f as usize].paths > 0;
+        let stored = p.af(f).is_some_and(|a| a.soft_reconfig) && p.count[f.table() as usize].paths > 0;
         if !stored {
             if s.neg.refresh {
                 self.send_refresh(id, f);
@@ -509,7 +513,7 @@ impl Engine {
             return;
         }
         let inst = p.inst;
-        let Some(tab) = self.insts[inst].tabs[f as usize].as_ref() else { return };
+        let Some(tab) = self.insts[inst].tabs[f.table() as usize].as_ref() else { return };
         let mut work: Vec<(Key, u32, AttrId)> = vec![];
         for d in tab.t.iter() {
             for x in tab.t.paths(d).iter().filter(|x| x.peer == id) {
@@ -619,13 +623,13 @@ impl Engine {
         if p.kind != PeerKind::Ebgp {
             return None;
         }
-        p.af(f)?.damp.or(self.insts[p.inst].conf.af[f as usize].damp)
+        p.af(f)?.damp.or(self.insts[p.inst].conf.af[f.table() as usize].damp)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn damp_check(&mut self, inst: usize, f: Family, d: DestId, id: PeerId, path_id: u32, add: f32, c: Damp) {
         let now = self.now();
-        let tab = self.insts[inst].tabs[f as usize].as_mut().expect("table exists");
+        let tab = self.insts[inst].tabs[f.table() as usize].as_mut().expect("table exists");
         let key = (d, id, path_id);
         if add == 0.0 && !tab.damp.contains_key(&key) {
             return;
@@ -654,7 +658,7 @@ impl Engine {
                 }
                 let keys: Vec<_> = tab.damp.keys().copied().collect();
                 for (d, id, pid) in keys {
-                    match self.damp_conf(id, f) {
+                    match self.damp_conf(id, self.peers[id as usize].as_ref().map_or(f, |p| p.fam(f))) {
                         Some(c) => {
                             self.damp_check(i, f, d, id, pid, 0.0, c);
                             let tab = self.insts[i].tabs[f as usize].as_mut().unwrap();

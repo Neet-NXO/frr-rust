@@ -25,6 +25,8 @@ pub enum Op {
     Command,
     /// Where to log to.
     Log,
+    /// Where the SNMP agent is; empty for none.
+    Snmp,
     /// The latest log messages.
     Recent,
     /// The module has all its configuration.
@@ -36,7 +38,7 @@ pub enum Op {
 impl Op {
     fn from(b: u8) -> Option<Op> {
         use Op::*;
-        [Configure, Config, Command, Log, Recent, Ready, Restart].into_iter().find(|o| *o as u8 == b)
+        [Configure, Config, Command, Log, Snmp, Recent, Ready, Restart].into_iter().find(|o| *o as u8 == b)
     }
 }
 

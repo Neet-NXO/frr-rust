@@ -33,6 +33,7 @@ pub mod config;
 pub mod context;
 pub mod log;
 mod service;
+pub mod snmp;
 
 pub use config::{ConfigLine, Cursor, Section};
 pub use context::{Context, Failure, Setup};
@@ -98,6 +99,12 @@ pub trait Instance: Send + Sync {
     /// the caller's thread. Write large output piecemeal instead of collecting it,
     /// and do not hold locks that routing needs while writing: the reader may be slow.
     fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError>;
+
+    /// What SNMP can read, if there is anything. Asked for once, when SNMP is turned on,
+    /// so it must also show what is configured later. Traps are sent with [`snmp::trap`].
+    fn mib(&self) -> Option<Arc<dyn snmp::Mib>> {
+        None
+    }
 
     /// Stop all threads and close all sockets, within a few seconds. After a
     /// panic this is called too, so it must not wait for a dead thread.
