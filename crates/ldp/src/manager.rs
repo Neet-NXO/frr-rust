@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::engine::{Conn, Ldp, Out};
 use crate::packet::PORT;
 use filter::Filters;
-use ldp_api::LdpSync;
+use ldp_api::{Asking, LdpSync, RemoteLabels, Tunnel, TunnelSink};
 use module_api::{
     debug, warn, CmdError, Command, ConfigLine, Context, Section, Stop, Subscription,
 };
@@ -28,7 +28,7 @@ const BURST: usize = 64;
 
 type SyncSink = Arc<dyn Fn(u32, bool) + Send + Sync>;
 
-/// Tells IGPs about the state of interfaces.
+/// Tells IGPs about the state of interfaces and about labels.
 #[derive(Default)]
 struct SyncHub(Mutex<SyncState>);
 #[derive(Default)]
@@ -36,6 +36,9 @@ struct SyncState {
     up: BTreeSet<u32>,
     sinks: BTreeMap<u64, SyncSink>,
     next: u64,
+    /// Who wants labels of distant routers, and which.
+    asking: BTreeMap<u64, (TunnelSink, BTreeSet<Tunnel>)>,
+    labels: BTreeMap<Tunnel, RemoteLabels>,
 }
 struct SyncWatch(Weak<SyncHub>, u64);
 
@@ -52,6 +55,23 @@ impl SyncHub {
         };
         s.sinks.values().for_each(|f| f(ifindex, up));
     }
+    fn set_labels(&self, t: Tunnel, l: Option<RemoteLabels>) {
+        let mut s = self.lock();
+        match &l {
+            Some(l) => drop(s.labels.insert(t, l.clone())),
+            None => drop(s.labels.remove(&t)),
+        }
+        for (sink, _) in s.asking.values().filter(|a| a.1.contains(&t)) {
+            sink(t, l.clone());
+        }
+    }
+    /// All tunnels that somebody wants.
+    fn wanted(&self) -> BTreeSet<Tunnel> {
+        let mut s = self.lock();
+        let all: BTreeSet<Tunnel> = s.asking.values().flat_map(|a| &a.1).copied().collect();
+        s.labels.retain(|t, _| all.contains(t));
+        all
+    }
 }
 impl Drop for SyncWatch {
     fn drop(&mut self) {
@@ -61,7 +81,45 @@ impl Drop for SyncWatch {
     }
 }
 
-struct SyncService(Arc<SyncHub>);
+struct SyncService(Arc<SyncHub>, Weak<Lazy<Manager>>);
+
+impl SyncService {
+    /// Have the manager look at what is wanted, if it is there already.
+    fn wake(l: &Weak<Lazy<Manager>>) {
+        if let Some(h) = l.upgrade().and_then(|l| l.running()) {
+            h.send(());
+        }
+    }
+}
+
+struct Client(Weak<SyncHub>, u64, Weak<Lazy<Manager>>);
+
+impl Asking for Client {
+    fn want(&self, all: BTreeSet<Tunnel>) {
+        let Some(h) = self.0.upgrade() else { return };
+        {
+            let mut g = h.lock();
+            let s = &mut *g;
+            let Some((sink, old)) = s.asking.get_mut(&self.1) else { return };
+            for t in all.difference(old) {
+                if let Some(l) = s.labels.get(t) {
+                    sink(*t, Some(l.clone()));
+                }
+            }
+            *old = all;
+        }
+        SyncService::wake(&self.2);
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.upgrade() {
+            h.lock().asking.remove(&self.1);
+            SyncService::wake(&self.2);
+        }
+    }
+}
 
 impl LdpSync for SyncService {
     fn watch(&self, sink: Box<dyn Fn(u32, bool) + Send + Sync>) -> Box<dyn Send + Sync> {
@@ -71,6 +129,14 @@ impl LdpSync for SyncService {
         let id = s.next;
         s.sinks.insert(id, sink.into());
         Box::new(SyncWatch(Arc::downgrade(&self.0), id))
+    }
+
+    fn remote_labels(&self, sink: TunnelSink) -> Box<dyn Asking> {
+        let mut s = self.0.lock();
+        s.next += 1;
+        let id = s.next;
+        s.asking.insert(id, (sink, BTreeSet::new()));
+        Box::new(Client(Arc::downgrade(&self.0), id, self.1.clone()))
     }
 }
 
@@ -300,6 +366,7 @@ impl Manager {
             Out::Fec(p, l) => drop(self.rib.set_fec(p, l)),
             Out::AllocateLabels(n) => drop(self.rib.allocate_labels(n)),
             Out::Sync { ifindex, up } => self.hub.set(ifindex, up),
+            Out::Remote(t, l) => self.hub.set_labels(t, l),
             Out::LinkHello { ifindex, v6, data } => {
                 let Some(f) = &self.families[v6 as usize] else {
                     return;
@@ -518,12 +585,12 @@ impl Protocol for Manager {
         }
     }
 
-    fn on_start(ctx: &Context, _me: &Arc<Lazy<Self>>) -> Vec<Subscription> {
+    fn on_start(ctx: &Context, me: &Arc<Lazy<Self>>) -> Vec<Subscription> {
         let hub = Arc::new(SyncHub::default());
         vec![
             ctx.services().provide::<SyncHub>(hub.clone()),
             ctx.services()
-                .provide::<dyn LdpSync>(Arc::new(SyncService(hub))),
+                .provide::<dyn LdpSync>(Arc::new(SyncService(hub, Arc::downgrade(me)))),
         ]
     }
 
@@ -581,7 +648,11 @@ impl Protocol for Manager {
         }
     }
 
-    fn input(&mut self, _: (), _now: Instant) {}
+    /// An IGP wants other labels.
+    fn input(&mut self, _: (), now: Instant) {
+        self.ldp.set_remote(self.hub.wanted(), now);
+        self.act(now);
+    }
 
     fn watches(&self, out: &mut Vec<Watch>) {
         for f in self.families.iter().flatten() {
@@ -698,6 +769,8 @@ impl Protocol for Manager {
     fn apply(&mut self, now: Instant) {
         self.ldp
             .set_config(self.conf.clone(), self.filters.clone(), now);
+        // From before LDP was configured.
+        self.ldp.set_remote(self.hub.wanted(), now);
         self.sockets(now);
         self.subscribe(now);
         self.act(now);
