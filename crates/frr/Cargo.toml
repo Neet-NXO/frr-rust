@@ -18,6 +18,7 @@ rip = { path = "../rip" }
 ospf = { path = "../ospf" }
 isis = { path = "../isis" }
 vrrp = { path = "../vrrp" }
+frr-pim = { path = "../frr-pim" }
 nhrp = { path = "../nhrp" }
 libc = "0.2"
 regex = "1"

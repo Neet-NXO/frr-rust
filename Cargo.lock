@@ -157,6 +157,7 @@ dependencies = [
  "bfd-api",
  "filter",
  "frr-bgp",
+ "frr-pim",
  "isis",
  "ldp",
  "ldp-api",
@@ -188,6 +189,21 @@ dependencies = [
  "serde_json",
  "socket2 0.5.10",
  "tokio",
+]
+
+[[package]]
+name = "frr-pim"
+version = "0.1.0"
+dependencies = [
+ "bfd-api",
+ "filter",
+ "libc",
+ "module-api",
+ "proto-rt",
+ "rib-api",
+ "serde_json",
+ "testnet",
+ "zebra",
 ]
 
 [[package]]

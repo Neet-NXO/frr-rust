@@ -63,6 +63,8 @@ pub(super) struct Evpn {
     fdb_set: BTreeMap<(u32, Mac), Fdb>,
     neigh_set: BTreeMap<(u32, IpAddr), (u32, Mac, bool)>,
     flood_set: BTreeSet<(u32, IpAddr, u32)>,
+    /// Tunnel endpoints and multicast groups, as last told.
+    pub(super) vxlan_groups: Vec<(IpAddr, IpAddr)>,
     /// (VNI, IP, MAC) of remote entries.
     remote_ips: BTreeSet<(u32, IpAddr, Mac)>,
     moves: HashMap<(u32, Mac), (Instant, u32)>,
@@ -184,6 +186,7 @@ impl Server {
         }
         self.evpn.vlans_dirty = false;
         let new = self.find_vnis();
+        self.tell_vxlan_groups();
         let old = std::mem::replace(&mut self.evpn.vnis, new.clone());
         self.evpn.by_domain = new.values().filter(|v| v.bridge != 0 && !v.info.l3).map(|v| ((v.bridge, v.vlan), v.info.vni)).collect();
         self.evpn.by_svi = new.values().filter(|v| v.info.svi != 0 && !v.info.l3).map(|v| (v.info.svi, v.info.vni)).collect();
@@ -208,6 +211,17 @@ impl Server {
         self.sync_segments();
         new.values().filter(|v| v.info.l3 && v.info.up)
             .map(|v| (v.info.vni, rib::L3Vni { svi: v.info.svi, vxlan: v.vxlan, vlan: v.vlan })).collect()
+    }
+
+    fn tell_vxlan_groups(&mut self) {
+        let of = |l: &net::Link| l.vxlan.filter(|_| l.up()).and_then(|x| Some((x.local?, x.remote.filter(|r| r.is_multicast())?)));
+        let mut l: Vec<(IpAddr, IpAddr)> = self.net.links.values().filter_map(of).collect();
+        l.sort();
+        l.dedup();
+        if l != self.evpn.vxlan_groups {
+            self.evpn.vxlan_groups = l.clone();
+            self.clients.values_mut().filter(|c| c.sub.vxlan_groups).for_each(|c| (c.sink)(RibEvent::VxlanGroups(l.clone())));
+        }
     }
 
     /// Forget and remove everything that depends on where a VNI is.

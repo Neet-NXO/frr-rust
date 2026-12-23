@@ -1,0 +1,552 @@
+//! `pim` and `pim6` as protocols of the host: one engine and its sockets for
+//! each VRF, on one thread.
+
+use crate::cli::{self, Changed, Conf};
+use crate::debug::Debug;
+use crate::engine::*;
+use crate::io::{IoRef, Kern, Shared, Source};
+use crate::kernel::{MRoute, Upcall};
+use bfd_api::{Bfd, BfdEvent};
+use module_api::{debug, warn, CmdError, Command, ConfigLine, Context, Instance, Module, Stop};
+use proto_rt::sock::strip_ipv4;
+use proto_rt::{Handle, Ifaces, Lazy, Protocol, Watch};
+use rib_api::{InterfaceInfo, NextHopStatus, Prefix, Proto, RibEvent, VrfId};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
+use std::net::IpAddr;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Packets read from a socket before others get their turn.
+const BURST: usize = 256;
+
+pub enum Input {
+    /// BFD has started, or stopped.
+    Bfd(Option<Arc<dyn Bfd>>),
+    Session(BfdEvent),
+}
+
+/// The filters of the configuration, as the engine asks for them.
+struct Lists {
+    v6: bool,
+    f: Rc<RefCell<filter::Filters>>,
+}
+
+impl Filters for Lists {
+    fn prefix_list(&self, name: &str, p: Prefix) -> Match {
+        let f = self.f.borrow();
+        let Some(l) = f.prefix_lists.get(&(self.v6, name.to_string())) else { return Match::Missing };
+        if l.rules().next().is_none() {
+            return Match::Permit(0);
+        }
+        match l.address(p.addr()) {
+            Some(r) if r.permit => Match::Permit(r.prefix.map_or(0, |p| p.len())),
+            _ => Match::Deny,
+        }
+    }
+    fn prefix_list_rules(&self, name: &str) -> Vec<(Prefix, bool)> {
+        let all = cli::all_groups(self.v6);
+        let f = self.f.borrow();
+        f.prefix_lists.get(&(self.v6, name.to_string())).map_or(vec![], |l| l.rules().map(|r| (r.prefix.unwrap_or(all), r.permit)).collect())
+    }
+    fn access_list(&self, name: &str, s: IpAddr, g: IpAddr) -> Option<bool> {
+        self.f.borrow().access_list_sg(name, s, g)
+    }
+    fn route_map(&self, name: &str, s: IpAddr, g: IpAddr, ifname: &str) -> Option<bool> {
+        let mut r = filter::Route::new(Prefix::host(g));
+        r.sg = Some((s, g));
+        r.ifname = ifname;
+        self.f.borrow().route_map(name, &mut r)
+    }
+}
+
+pub struct Vrf {
+    pub e: Engine,
+    pub kern: Rc<RefCell<Kern>>,
+    pub id: VrfId,
+    /// What `clear ip mroute count` has set to zero.
+    pub cleared: crate::show::Cleared,
+}
+
+pub struct Pim<const V6: bool> {
+    pub shared: Rc<Shared>,
+    pub ifaces: Ifaces,
+    pub conf: Conf,
+    /// Those that exist and have a use for multicast routing.
+    pub vrfs: BTreeMap<String, Vrf>,
+    filters: Rc<RefCell<filter::Filters>>,
+    filters_changed: bool,
+    changed_vrfs: BTreeSet<String>,
+    changed_ifs: BTreeSet<String>,
+    epoch: Instant,
+    /// Of the time zero of the engines, in seconds since 1970.
+    pub started: Instant,
+    /// Of the tunnels, which are in the default VRF.
+    vxlan: BTreeSet<(IpAddr, IpAddr)>,
+    seed: u64,
+    buf: Vec<u8>,
+    me: Handle<Input>,
+    _bfd: module_api::Subscription,
+}
+
+impl<const V6: bool> Pim<V6> {
+    pub fn ms(&self, now: Instant) -> Ms {
+        now.saturating_duration_since(self.epoch).as_millis() as Ms + 1
+    }
+
+    fn vrf_by_id(&mut self, id: VrfId) -> Option<&mut Vrf> {
+        self.vrfs.values_mut().find(|v| v.id == id)
+    }
+
+    /// Start or stop multicast routing in a VRF as needed.
+    fn sync_vrf(&mut self, name: &str) {
+        let id = self.ifaces.vrf(name);
+        let table = self.ifaces.vrfs.values().find(|v| v.name == name).map(|v| v.table);
+        let wanted = |i: &InterfaceInfo| Some(i.vrf) == id && self.conf.ifs.contains_key(&i.name);
+        let used = self.conf.vrfs.contains_key(name) || self.ifaces.ifs.values().any(wanted);
+        let id = id.filter(|_| used);
+        if self.vrfs.get(name).map(|v| v.id) != id {
+            self.vrfs.remove(name);
+            let Some(id) = id else { return };
+            let table = if id == VrfId::DEFAULT { None } else { table };
+            let kern = Rc::new(RefCell::new(Kern::new(self.shared.clone(), id, name.into(), table)));
+            self.seed = self.seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            let lists = Lists { v6: V6, f: self.filters.clone() };
+            let mut e = Engine::new(V6, self.seed, Box::new(IoRef(kern.clone())), Box::new(lists));
+            e.now = self.ms(Instant::now());
+            e.configure(self.conf.effective(name));
+            self.vrfs.insert(name.into(), Vrf { e, kern, id, cleared: Default::default() });
+            let ifs: Vec<u32> = self.ifaces.ifs.values().filter(|i| i.vrf == id).map(|i| i.ifindex).collect();
+            ifs.into_iter().for_each(|i| self.sync_link(i));
+            if id == VrfId::DEFAULT && !self.vxlan.is_empty() {
+                self.sync_vxlan();
+            }
+        }
+    }
+
+    fn sync_vxlan(&mut self) {
+        let l = std::mem::take(&mut self.vxlan);
+        if let Some(v) = self.vrf_by_id(VrfId::DEFAULT) {
+            v.e.vxlan_groups(&l);
+        }
+        self.vxlan = l;
+    }
+
+    /// Tell the engine of an interface's VRF about it, and all others that it is gone.
+    fn sync_link(&mut self, ifindex: u32) {
+        let info = self.ifaces.get(ifindex);
+        for v in self.vrfs.values_mut() {
+            match info.filter(|i| i.vrf == v.id) {
+                Some(i) => {
+                    let conf = self.conf.ifs.get(&i.name).cloned().unwrap_or_else(|| IfConfig::new(V6));
+                    if v.e.if_conf.get(&i.name).unwrap_or(&IfConfig::new(V6)) != &conf {
+                        v.e.configure_if(&i.name, |c| *c = conf);
+                    }
+                    v.e.link(link_of(i));
+                }
+                None if v.e.links.contains_key(&ifindex) => v.e.link_gone(ifindex),
+                None => {}
+            }
+        }
+    }
+
+    /// After the engine of a VRF has worked: tell it which connections failed.
+    fn after(v: &mut Vrf) {
+        for _ in 0..4 {
+            let broken = std::mem::take(&mut v.kern.borrow_mut().broken);
+            if broken.is_empty() {
+                break;
+            }
+            broken.iter().for_each(|(p, why)| v.e.msdp_closed(*p, why));
+        }
+        if let Some(e) = v.e.last_error.take() {
+            warn!("{e}");
+        }
+        let a = &v.e.conf.autorp;
+        let mut k = v.kern.borrow_mut();
+        k.listen_autorp([a.discovery, a.mapping.is_some()]);
+        if k.pings.len() != v.e.conf.ssmpingd.len() || k.pings.keys().any(|a| !v.e.conf.ssmpingd.contains(a)) {
+            k.listen_ssmping(&v.e.conf.ssmpingd);
+        }
+    }
+
+    fn raw_packets(v: &mut Vrf, src: Source, buf: &mut [u8]) {
+        let dbg = v.kern.borrow().shared.debug.get();
+        for _ in 0..BURST {
+            let m = v.kern.borrow().recv(src, buf);
+            let Some(m) = m else { return };
+            let p = &buf[..m.len];
+            // IPv4 raw sockets deliver the IP header, IPv6 ones do not.
+            let (header, body) = if V6 || src == Source::AutoRp { (&[][..], p) } else {
+                let Some(x) = strip_ipv4(p) else { continue };
+                x
+            };
+            let dst = if header.is_empty() { m.dst } else { Some(IpAddr::from([header[16], header[17], header[18], header[19]])) };
+            let Some(dst) = dst.or(m.dst) else { continue };
+            let gm = |v: &mut Vrf, ra: bool| {
+                if dbg.has(Debug::GM_PACKETS) {
+                    debug!("receive {} from {} to {dst}, interface {}, length {}", crate::debug::packet_name(if V6 { 58 } else { 2 }, body), m.src, m.ifindex, body.len());
+                }
+                v.e.gm_packet(m.ifindex, m.src, dst, ra, body);
+            };
+            match src {
+                Source::MRoute => {
+                    let u = MRoute::upcall(V6, p);
+                    if dbg.has(Debug::MROUTE) && !matches!(u, Some(Upcall::Packet)) {
+                        debug!("from the kernel: {u:?}");
+                    }
+                    match u {
+                        Some(Upcall::NoCache { vif, source, group }) => v.e.no_cache(vif, source, group),
+                        Some(Upcall::WrongVif { vif, source, group }) => v.e.wrong_vif(vif, source, group),
+                        Some(Upcall::Whole(p)) => v.e.whole_packet(p),
+                        Some(Upcall::Packet) => gm(v, router_alert(header)),
+                        None => {}
+                    }
+                }
+                Source::Mld => gm(v, m.router_alert),
+                Source::Pim => {
+                    if dbg.has(Debug::pim_packet(body)) {
+                        debug!("receive {} from {} to {dst}, interface {}, length {}", crate::debug::packet_name(103, body), m.src, m.ifindex, body.len());
+                    }
+                    if dbg.has(Debug::DUMP_RECEIVE) {
+                        debug!("{}", crate::debug::dump(body));
+                    }
+                    v.e.pim_packet(m.ifindex, m.src, dst, body);
+                }
+                Source::AutoRp => {
+                    if dbg.has(Debug::AUTORP) {
+                        debug!("receive Auto-RP message from {} to {dst}, interface {}, length {}", m.src, m.ifindex, body.len());
+                    }
+                    v.e.autorp_packet(m.ifindex, m.src, body);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn msdp(v: &mut Vrf, peer: IpAddr, buf: &mut [u8]) {
+        let r = v.kern.borrow_mut().msdp_progress(peer);
+        match r {
+            Ok(false) => {}
+            Ok(true) => v.e.msdp_connected(peer),
+            Err(e) => return v.e.msdp_closed(peer, &e),
+        }
+        for _ in 0..16 {
+            let r = v.kern.borrow_mut().msdp_read(peer, buf);
+            match r {
+                Ok(None) => return,
+                Ok(Some(n)) => v.e.msdp_data(peer, &buf[..n]),
+                Err(e) => return v.e.msdp_closed(peer, &e),
+            }
+        }
+    }
+}
+
+fn router_alert(header: &[u8]) -> bool {
+    let mut o = header.get(20..).unwrap_or_default();
+    while let [t, rest @ ..] = o {
+        match t {
+            0 => return false,
+            1 => o = rest,
+            0x94 => return true,
+            _ => o = rest.first().and_then(|n| o.get((*n as usize).max(2)..)).unwrap_or_default(),
+        }
+    }
+    false
+}
+
+pub fn link_of(i: &InterfaceInfo) -> Link {
+    Link {
+        ifindex: i.ifindex,
+        name: i.name.clone(),
+        up: i.admin_up && i.oper_up,
+        mtu: i.mtu,
+        // The device of a VRF is its loopback.
+        loopback: i.loopback || i.kind == "vrf",
+        pointopoint: i.pointopoint,
+        multicast: i.multicast,
+        addrs: i.addrs.iter().map(|a| (a.addr, a.len, a.peer)).collect(),
+    }
+}
+
+fn route_of(n: &NextHopStatus) -> Route {
+    if !n.reachable {
+        return Route::default();
+    }
+    let hop = |h: &rib_api::NextHop| NextHop { gateway: h.gateway, ifindex: h.ifindex };
+    Route {
+        nexthops: n.nexthops.iter().filter(|h| !h.blackhole && !h.backup).map(hop).collect(),
+        connected: n.connected,
+        distance: n.distance,
+        metric: n.metric,
+        prefix_len: n.prefix.map_or(0, |p| p.len()),
+    }
+}
+
+impl<const V6: bool> Protocol for Pim<V6> {
+    type Input = Input;
+    const NAME: &'static str = if V6 { "pim6" } else { "pim" };
+    const COMMANDS: &'static [Command] = if V6 { crate::commands::PIM6 } else { crate::commands::PIM };
+
+    fn wants(line: &ConfigLine) -> bool {
+        cli::wants(V6, line)
+    }
+
+    fn new(ctx: Context, me: Handle<Input>) -> io::Result<Self> {
+        let rib = ctx.connect_rib(Proto::SrTe, me.rib_sink()).map_err(io::Error::other)?;
+        rib.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, vxlan_groups: !V6, ..Default::default() }).map_err(io::Error::other)?;
+        let h = me.clone();
+        let bfd = ctx.services().watch::<dyn Bfd>(move |b| {
+            h.send(Input::Bfd(b));
+        });
+        let mut seed = [0u8; 8];
+        unsafe { libc::getrandom(seed.as_mut_ptr() as *mut _, 8, 0) };
+        let now = Instant::now();
+        Ok(Pim {
+            shared: Rc::new(Shared::new(V6, rib)),
+            ifaces: Ifaces::default(),
+            conf: Conf::default(),
+            vrfs: BTreeMap::new(),
+            filters: Rc::default(),
+            filters_changed: false,
+            changed_vrfs: BTreeSet::new(),
+            changed_ifs: BTreeSet::new(),
+            epoch: now,
+            started: now,
+            vxlan: BTreeSet::new(),
+            seed: u64::from_ne_bytes(seed),
+            buf: vec![0; 1 << 16],
+            me,
+            _bfd: bfd,
+        })
+    }
+
+    fn rib(&mut self, ev: RibEvent, now: Instant) {
+        let t = self.ms(now);
+        let dbg = self.shared.debug.get();
+        if dbg.has(Debug::ZEBRA) || dbg.has(Debug::NHT) && matches!(ev, RibEvent::NextHop(_)) {
+            debug!("from the RIB: {ev:?}");
+        }
+        self.ifaces.update(&ev);
+        match ev {
+            RibEvent::Interface(i) => {
+                let name = self.ifaces.vrf_name(i.vrf);
+                if self.conf.ifs.contains_key(&i.name) {
+                    self.sync_vrf(&name);
+                }
+                self.vrfs.values_mut().for_each(|v| v.e.advance(t));
+                self.sync_link(i.ifindex);
+            }
+            RibEvent::InterfaceGone { ifindex, .. } => {
+                self.vrfs.values_mut().for_each(|v| v.e.advance(t));
+                self.sync_link(ifindex);
+            }
+            RibEvent::Vrf(v) => self.sync_vrf(&v.name),
+            RibEvent::VrfGone { name, .. } => self.sync_vrf(&name),
+            RibEvent::VxlanGroups(l) => {
+                self.vxlan = l.into_iter().filter(|x| x.0.is_ipv6() == V6).collect();
+                if let Some(v) = self.vrf_by_id(VrfId::DEFAULT) {
+                    v.e.advance(t);
+                }
+                self.sync_vxlan();
+            }
+            RibEvent::NextHop(n) => {
+                if let Some(v) = self.vrf_by_id(n.vrf) {
+                    v.e.advance(t);
+                    v.e.route(n.addr, route_of(&n));
+                    v.e.settle();
+                }
+            }
+            _ => {}
+        }
+        self.vrfs.values_mut().for_each(Self::after);
+    }
+
+    fn input(&mut self, i: Input, now: Instant) {
+        match i {
+            Input::Bfd(b) => {
+                let me = self.me.clone();
+                let c = b.and_then(|b| b.connect(Self::NAME, Box::new(move |e| {
+                    me.send(Input::Session(e));
+                })).ok());
+                self.shared.bfd.borrow_mut().connect(c);
+            }
+            Input::Session(e) if e.failed() => {
+                let t = self.ms(now);
+                if let Some(v) = self.vrf_by_id(e.key.vrf) {
+                    v.e.advance(t);
+                    v.e.bfd_down(e.key.ifindex, e.key.peer);
+                    Self::after(v);
+                }
+            }
+            Input::Session(_) => {}
+        }
+    }
+
+    fn watches(&self, out: &mut Vec<Watch>) {
+        self.vrfs.values().for_each(|v| v.kern.borrow().watches(out));
+    }
+
+    fn ready(&mut self, token: u64, now: Instant) {
+        let t = self.ms(now);
+        for v in self.vrfs.values_mut() {
+            let Some(s) = v.kern.borrow().source(token) else { continue };
+            v.e.advance(t);
+            match s {
+                Source::MsdpListener => {
+                    let c = v.kern.borrow_mut().accept();
+                    if let Some((sock, peer, local)) = c {
+                        if v.e.msdp_accept(peer, local) {
+                            v.kern.borrow_mut().adopt(peer, sock);
+                            v.e.msdp_connected(peer);
+                        }
+                    }
+                }
+                Source::Ping(a) => v.kern.borrow_mut().ssmping(a, &mut self.buf),
+                Source::Msdp(peer) => Self::msdp(v, peer, &mut self.buf),
+                s => Self::raw_packets(v, s, &mut self.buf),
+            }
+            Self::after(v);
+            return;
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        let t = self.vrfs.values().filter_map(|v| v.e.deadline()).min()?;
+        Some(self.epoch + Duration::from_millis(t.saturating_sub(1)))
+    }
+    fn tick(&mut self, now: Instant) {
+        let t = self.ms(now);
+        for v in self.vrfs.values_mut().filter(|v| v.e.deadline().is_some_and(|d| d <= t)) {
+            v.e.advance(t);
+            Self::after(v);
+        }
+    }
+
+    fn configure(&mut self, line: &ConfigLine, _now: Instant) -> Result<(), CmdError> {
+        let r = self.filters.borrow_mut().configure(line);
+        match r {
+            Err(CmdError::Unknown) => {}
+            Ok(()) => {
+                self.filters_changed = true;
+                return Ok(());
+            }
+            e => return e,
+        }
+        if let (Some(cmd), Some(i)) = (line.line.strip_prefix("ip igmp generate-query-once"), line.parent(0).and_then(|p| p.split(' ').nth(1))) {
+            let version = cmd.trim().strip_prefix("version").and_then(|v| v.trim().parse().ok());
+            let done = self.vrfs.values_mut().any(|v| v.e.gm_query_once(i, version));
+            return if done { Ok(()) } else { Err(CmdError::Failed(format!("IGMP/PIM is not enabled on the interface {i}"))) };
+        }
+        match self.conf.configure(V6, line)? {
+            Changed::Vrf(v) => drop(self.changed_vrfs.insert(v)),
+            Changed::AllVrfs => self.changed_vrfs.extend(self.conf.vrfs.keys().chain(self.vrfs.keys()).cloned()),
+            Changed::Interface(i) => drop(self.changed_ifs.insert(i)),
+            Changed::Debug => self.shared.debug.set(self.conf.debug),
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, now: Instant) {
+        let t = self.ms(now);
+        self.vrfs.values_mut().for_each(|v| v.e.advance(t));
+        for n in std::mem::take(&mut self.changed_vrfs) {
+            let c = self.conf.effective(&n);
+            if self.conf.vrfs.get(&n).is_some_and(|c| *c == Config::default()) {
+                self.conf.vrfs.remove(&n);
+            }
+            if let Some(v) = self.vrfs.get_mut(&n) {
+                v.e.configure(c);
+            }
+            self.sync_vrf(&n);
+        }
+        for n in std::mem::take(&mut self.changed_ifs) {
+            if let Some((i, vrf)) = self.ifaces.by_name(&n).map(|i| (i.ifindex, i.vrf)) {
+                let vrf = self.ifaces.vrf_name(vrf);
+                self.sync_vrf(&vrf);
+                self.sync_link(i);
+                // Without its last interface a VRF has no use for an engine.
+                self.sync_vrf(&vrf);
+            }
+        }
+        if std::mem::take(&mut self.filters_changed) {
+            self.vrfs.values_mut().for_each(|v| v.e.filters_changed());
+        }
+        self.vrfs.values_mut().for_each(Self::after);
+    }
+
+    fn running_config(&self) -> String {
+        self.conf.text(V6)
+    }
+
+    fn command(&mut self, line: &str, now: Instant) -> Result<String, CmdError> {
+        let t = self.ms(now);
+        self.vrfs.values_mut().for_each(|v| v.e.advance(t));
+        let r = self.exec(line);
+        self.vrfs.values_mut().for_each(Self::after);
+        r
+    }
+
+    fn stop(&mut self, _why: Stop, _now: Instant) {
+        self.vrfs.values_mut().for_each(|v| v.e.shutdown());
+    }
+}
+
+/// `pim` or `pim6`, for the host.
+pub struct PimModule<const V6: bool>;
+
+/// Remembers filters until multicast routing is first configured: they can come
+/// long before.
+struct Waiting<const V6: bool> {
+    lazy: Arc<Lazy<Pim<V6>>>,
+    filters: Mutex<filter::Filters>,
+}
+
+impl<const V6: bool> Module for PimModule<V6> {
+    fn name(&self) -> &'static str {
+        Pim::<V6>::NAME
+    }
+    fn commands(&self) -> &'static [Command] {
+        Pim::<V6>::COMMANDS
+    }
+    fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
+        Ok(Arc::new(Waiting::<V6> { lazy: Lazy::new(ctx), filters: Mutex::default() }))
+    }
+}
+
+impl<const V6: bool> Instance for Waiting<V6> {
+    fn configure(&self, lines: &[ConfigLine]) -> Vec<Result<(), CmdError>> {
+        if self.lazy.running().is_some() {
+            return self.lazy.configure(lines);
+        }
+        let mut f = self.filters.lock().unwrap_or_else(PoisonError::into_inner);
+        if !lines.iter().any(Pim::<V6>::wants) {
+            return lines.iter().map(|l| f.configure(l)).collect();
+        }
+        let mut all = module_api::config::parse(&std::mem::take(&mut *f).config());
+        let known = all.len();
+        all.extend_from_slice(lines);
+        self.lazy.configure(&all).split_off(known)
+    }
+    fn running_config(&self) -> String {
+        self.lazy.running_config()
+    }
+    fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
+        self.lazy.command(line, out)
+    }
+    fn stop(&self, why: Stop) {
+        self.lazy.stop(why)
+    }
+}
+
+#[test]
+fn router_alert_option() {
+    let mut h = vec![0x46; 20];
+    assert!(!router_alert(&h));
+    h.extend([1, 7, 3, 0, 0x94, 4, 0, 0]);
+    assert!(router_alert(&h));
+    h[21] = 0;
+    assert!(!router_alert(&h));
+}
