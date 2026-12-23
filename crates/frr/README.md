@@ -144,7 +144,7 @@ Subsystem netconf /usr/bin/vtysh --netconf
 
 | 故障 | 后果 |
 |---|---|
-| 协议 panic、abort、栈溢出或被杀 | 只有它的子进程重启并恢复配置；内核中的路由保留，最长 5 分钟，等它重新提交 |
+| 协议 panic、abort、栈溢出或被杀 | 只有它的子进程重启并恢复配置，包括它引用的列表、route-map 和 key chain；内核中的路由保留，最长 5 分钟，等它重新提交 |
 | 一条配置使协议崩溃 | 同上，并回到这条配置之前 |
 | `show` 命令 panic | 只有这条命令失败 |
 | zebra 退出 | zebra 重启；依赖它的协议也重启，`Module::survives_rib` 为真的除外。内核中的路由保留 |

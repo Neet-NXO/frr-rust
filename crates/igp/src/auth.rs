@@ -16,7 +16,7 @@ impl Algo {
     /// `None` for a key without a digest.
     pub fn of(a: filter::Algo) -> Option<Algo> {
         Some(match a {
-            filter::Algo::Null => return None,
+            filter::Algo::Null | filter::Algo::Clear => return None,
             filter::Algo::Md5 => Algo::Md5,
             filter::Algo::HmacSha1 => Algo::Sha1,
             filter::Algo::HmacSha256 => Algo::Sha256,

@@ -389,13 +389,17 @@ exit
   accept-lifetime 00:00:00 1 Feb 2020 00:00:00 Mar 1 2020
   send-lifetime 12:30:00 Feb 29 2024 infinite
  exit
+ key 4
+  key-string s4
+  cryptographic-algorithm cleartext
+ exit
 exit
 ";
         let mut f = load(text);
         assert_eq!(f.config(), text);
         let k = &f.key_chains["K"];
         assert_eq!(k.send(1_709_209_799).unwrap().id, 1);
-        assert_eq!(k.accepted(1_577_836_830).count(), 1);
+        assert_eq!(k.accepted(1_577_836_830).count(), 2);
         assert!(k.accept(1, 1_577_836_860).is_none() && k.accept(2, 1_580_515_200).is_some());
         assert_eq!(k.keys[&2].send.start, Some(1_709_209_800));
         let r = change(&mut f, "key chain K\n key 3\n  cryptographic-algorithm rot13\n  send-lifetime 25:00:00 1 Jan 2020 infinite\n  what\n exit\n no key 1\nexit\nno key chain K");
