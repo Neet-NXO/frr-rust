@@ -14,6 +14,9 @@ pub enum Key {
     Route { vrf: u32, prefix: Prefix, installed: Option<Proto> },
     Nexthop(u32),
     Group(u32),
+    Label(u32),
+    /// A MAC or neighbor entry.
+    Neighbor,
     Delete,
 }
 
