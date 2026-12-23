@@ -9,7 +9,6 @@ pub mod auth;
 pub mod cfg;
 pub mod cksum;
 pub mod graph;
-pub mod policy;
 pub mod rt;
 pub mod sock;
 pub mod throttle;

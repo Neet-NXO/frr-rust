@@ -582,7 +582,7 @@ impl Engine {
                         IpAddr::V6(x) if !x.is_unicast_link_local() && !x.is_loopback() => Some(if l.loopback { Prefix::host(a.addr) } else { Prefix::new(a.addr, a.len) }),
                         _ => None,
                     })
-                    .filter(|p2| p.advertise_list.as_ref().is_none_or(|n| self.conf.policy.prefix_list(n, p2)))
+                    .filter(|p2| p.advertise_list.as_ref().is_none_or(|n| self.conf.prefix_list(n, p2)))
                     .collect();
                 prefixes.sort_unstable();
                 prefixes.dedup();

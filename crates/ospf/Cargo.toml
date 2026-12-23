@@ -9,5 +9,6 @@ license.workspace = true
 igp = { path = "../igp" }
 rib-api = { path = "../rib-api" }
 bfd-api = { path = "../bfd-api" }
+filter = { path = "../filter" }
 module-api = { path = "../module-api" }
 libc = "0.2"

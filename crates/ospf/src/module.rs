@@ -3,6 +3,7 @@
 use crate::conf::{compile, BfdConf, Conf, SCHEMA};
 use crate::engine::{Engine, Out};
 use bfd_api::{Bfd, BfdClient, BfdEvent, SessionKey, SessionParams};
+use filter::Filters;
 use igp::cfg::{words, Tree};
 use igp::rt::{self, Handle, Running};
 use igp::sock::OspfSocket;
@@ -53,6 +54,7 @@ struct Inst {
 #[derive(Default)]
 struct State {
     tree: Tree,
+    filters: Arc<Filters>,
     confs: Vec<Conf>,
     running: Option<Running<Proc>>,
     watch: Option<module_api::Subscription>,
@@ -65,9 +67,7 @@ fn ours(v3: bool, l: &ConfigLine) -> bool {
     match l.section() {
         Section::Top => match w[..] {
             ["router", x, ..] => x == me,
-            ["interface" | "route-map" | "access-list", ..] | ["key", "chain", ..] => true,
-            ["ip", "prefix-list", ..] => !v3,
-            ["ipv6", "prefix-list" | "access-list", ..] => v3,
+            ["interface", ..] => true,
             _ => false,
         },
         Section::Ospf => !v3,
@@ -79,7 +79,6 @@ fn ours(v3: bool, l: &ConfigLine) -> bool {
             _ => false,
         },
         Section::LinkParams => !v3,
-        Section::RouteMap | Section::KeyChain | Section::Key => true,
         _ => false,
     }
 }
@@ -98,7 +97,7 @@ impl Inst {
     }
 
     fn apply(&self, st: &mut State) -> Result<(), String> {
-        let confs = compile(self.v3, &st.tree, &mut vec![]);
+        let confs = compile(self.v3, &st.tree, &st.filters, &mut vec![]);
         if confs == st.confs {
             return Ok(());
         }
@@ -129,9 +128,14 @@ impl Instance for Inst {
     fn configure(&self, lines: &[ConfigLine]) -> Vec<Result<(), CmdError>> {
         let mut st = self.state();
         let mut changed = false;
+        let mut filters = (*st.filters).clone();
         let mut out: Vec<Result<(), CmdError>> = lines
             .iter()
             .map(|l| {
+                match filters.configure(l) {
+                    Err(CmdError::Unknown) => {}
+                    r => return r,
+                }
                 if !ours(self.v3, l) {
                     return Err(CmdError::Unknown);
                 }
@@ -141,10 +145,9 @@ impl Instance for Inst {
                     let mut t = Tree::default();
                     SCHEMA.edit(&mut t, &path, &l.line);
                     let mut bad = vec![];
-                    compile(self.v3, &t, &mut bad);
+                    compile(self.v3, &t, &Arc::default(), &mut bad);
                     if let Some(e) = bad.first() {
-                        let policy = matches!(l.section(), Section::RouteMap | Section::KeyChain | Section::Key);
-                        if policy || e.ends_with("unknown command") {
+                        if e.ends_with("unknown command") {
                             return Err(CmdError::Unknown);
                         }
                         return Err(CmdError::Failed(e.rsplit(": ").next().unwrap_or(e).into()));
@@ -154,6 +157,10 @@ impl Instance for Inst {
                 Ok(())
             })
             .collect();
+        if filters != *st.filters {
+            st.filters = Arc::new(filters);
+            changed = true;
+        }
         if changed {
             if let Err(e) = self.apply(&mut st) {
                 if let Some(r) = out.iter_mut().rev().find(|r| r.is_ok()) {

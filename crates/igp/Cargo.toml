@@ -1,12 +1,13 @@
 [package]
 name = "igp"
-description = "What the link-state protocols share: shortest paths, policy, authentication, configuration, event loop"
+description = "What the link-state protocols share: shortest paths, authentication, configuration, event loop"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 
 [dependencies]
 rib-api = { path = "../rib-api" }
+filter = { path = "../filter" }
 module-api = { path = "../module-api" }
 libc = "0.2"
 hmac = "0.12"

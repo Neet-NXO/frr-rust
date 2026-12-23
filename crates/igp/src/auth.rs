@@ -1,4 +1,4 @@
-//! Message digests and key chains.
+//! Message digests.
 
 use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
@@ -13,15 +13,19 @@ pub enum Algo {
 }
 
 impl Algo {
-    pub fn parse(s: &str) -> Option<Algo> {
-        Some(match s {
-            "md5" => Algo::Md5,
-            "hmac-sha-1" => Algo::Sha1,
-            "hmac-sha-256" => Algo::Sha256,
-            "hmac-sha-384" => Algo::Sha384,
-            "hmac-sha-512" => Algo::Sha512,
-            _ => return None,
+    /// `None` for a key without a digest.
+    pub fn of(a: filter::Algo) -> Option<Algo> {
+        Some(match a {
+            filter::Algo::Null => return None,
+            filter::Algo::Md5 => Algo::Md5,
+            filter::Algo::HmacSha1 => Algo::Sha1,
+            filter::Algo::HmacSha256 => Algo::Sha256,
+            filter::Algo::HmacSha384 => Algo::Sha384,
+            filter::Algo::HmacSha512 => Algo::Sha512,
         })
+    }
+    pub fn parse(s: &str) -> Option<Algo> {
+        filter::Algo::parse(s).and_then(Algo::of)
     }
     pub fn len(self) -> usize {
         match self {
@@ -77,49 +81,6 @@ pub fn same(a: &[u8], b: &[u8]) -> bool {
 /// `n` bytes of the Apad pattern of RFC 5709 and RFC 7166.
 pub fn apad(n: usize) -> Vec<u8> {
     [0x87, 0x8f, 0xe1, 0xf3].into_iter().cycle().take(n).collect()
-}
-
-/// Seconds since 1970, `None` for no limit.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Lifetime {
-    pub start: Option<i64>,
-    pub end: Option<i64>,
-}
-
-impl Lifetime {
-    pub fn contains(&self, t: i64) -> bool {
-        self.start.is_none_or(|s| t >= s) && self.end.is_none_or(|e| t < e)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Key {
-    pub id: u32,
-    pub secret: String,
-    pub algo: Option<Algo>,
-    pub accept: Lifetime,
-    pub send: Lifetime,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct KeyChain(pub Vec<Key>);
-
-impl KeyChain {
-    /// The key to send with at Unix time `t`.
-    pub fn send(&self, t: i64) -> Option<&Key> {
-        self.0.iter().find(|k| !k.secret.is_empty() && k.send.contains(t))
-    }
-    /// The key `id` if it is accepted at `t`.
-    pub fn accept(&self, id: u32, t: i64) -> Option<&Key> {
-        self.accepted(t).find(|k| k.id == id)
-    }
-    pub fn accepted(&self, t: i64) -> impl Iterator<Item = &Key> {
-        self.0.iter().filter(move |k| !k.secret.is_empty() && k.accept.contains(t))
-    }
-}
-
-pub fn unix_time() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 #[cfg(test)]

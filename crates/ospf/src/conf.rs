@@ -1,8 +1,8 @@
 //! Typed configuration of OSPF instances, compiled from FRR's syntax.
 
-use igp::auth::{Algo, KeyChain};
+use filter::{parse_proto, Filters};
+use igp::auth::Algo;
 use igp::cfg::{after, dotted, num, Node, Schema, Tree};
-use igp::policy::{key_chains, parse_proto, Policy};
 use igp::throttle::ThrottleConf;
 use rib_api::{Prefix, Proto};
 use std::collections::{BTreeMap, BTreeSet};
@@ -295,8 +295,8 @@ pub struct Conf {
     pub fa_self: bool,
     /// By interface name; the address selects one of several networks.
     pub ifs: BTreeMap<String, BTreeMap<Option<Ipv4Addr>, IfParams>>,
-    pub policy: Arc<Policy>,
-    pub keys: Arc<BTreeMap<String, KeyChain>>,
+    /// Lists, route maps and key chains.
+    pub filters: Arc<Filters>,
 }
 
 impl Conf {
@@ -306,7 +306,7 @@ impl Conf {
             instance: 0,
             vrf: "default".into(),
             router_id: None,
-            ref_bw: 100,
+            ref_bw: 100_000,
             abr: AbrType::Cisco,
             rfc1583: false,
             networks: BTreeMap::new(),
@@ -345,13 +345,20 @@ impl Conf {
             ldp_sync: None,
             fa_self: false,
             ifs: BTreeMap::new(),
-            policy: Arc::default(),
-            keys: Arc::default(),
+            filters: Arc::default(),
         }
     }
 
     pub fn area(&self, id: u32) -> AreaConf {
         self.areas.get(&id).cloned().unwrap_or_default()
+    }
+
+    /// A list that does not exist permits everything.
+    pub fn prefix_list(&self, name: &str, p: &Prefix) -> bool {
+        self.filters.prefix_list(name, p).unwrap_or(true)
+    }
+    pub fn access_list(&self, name: &str, p: &Prefix) -> bool {
+        self.filters.access_list(name, p).unwrap_or(true)
     }
 
     /// Settings for an interface, those for `addr` going first.
@@ -418,12 +425,6 @@ pub const SCHEMA: Schema = Schema {
         "ipv6 ospf6 neighbor % cost", "ipv6 ospf6 p2p-p2mp connected-prefixes",
         "metric", "max-bw", "max-rsv-bw", "unrsv-bw %", "admin-grp", "neighbor % as", "delay", "delay-variation",
         "packet-loss", "res-bw", "ava-bw", "use-bw",
-        "key-string", "cryptographic-algorithm", "accept-lifetime", "send-lifetime",
-        "ip prefix-list % seq %", "ipv6 prefix-list % seq %", "ip prefix-list % description", "ipv6 prefix-list % description",
-        "access-list % seq %", "ipv6 access-list % seq %",
-        "set metric", "set metric-type", "set tag", "set forwarding-address", "set src", "match metric", "match tag",
-        "match interface", "match source-protocol", "match ip address prefix-list", "match ip address",
-        "match ipv6 address prefix-list", "match ipv6 address", "match ip next-hop", "call", "on-match",
     ],
     negative: &["passive-interface %", "graceful-restart helper strict-lsa-checking", "ip ospf capability opaque",
         "ip ospf passive", "ip ospf mpls ldp-sync"],
@@ -445,9 +446,7 @@ fn addr_tail<'a>(w: &'a [&'a str]) -> (&'a [&'a str], Option<Ipv4Addr>) {
 }
 
 /// All instances of one version. What is wrong goes to `bad`, as text.
-pub fn compile(v3: bool, t: &Tree, bad: &mut Vec<String>) -> Vec<Conf> {
-    let policy = Arc::new(Policy::compile(t, bad));
-    let keys = Arc::new(key_chains(t, bad));
+pub fn compile(v3: bool, t: &Tree, filters: &Arc<Filters>, bad: &mut Vec<String>) -> Vec<Conf> {
     let mut out: Vec<Conf> = vec![];
     for n in &t.0 {
         let w: Vec<&str> = n.line.split(' ').collect();
@@ -471,8 +470,7 @@ pub fn compile(v3: bool, t: &Tree, bad: &mut Vec<String>) -> Vec<Conf> {
                 bad.push(format!("{}: {}: {e}", n.line, k.line));
             }
         }
-        c.policy = policy.clone();
-        c.keys = keys.clone();
+        c.filters = filters.clone();
         out.push(c);
     }
     for n in &t.0 {
@@ -975,7 +973,7 @@ mod tests {
              \u{20}redistribute static metric 5 metric-type 1 route-map M\nrouter ospf 2\n",
         );
         let mut bad = vec![];
-        let c = compile(false, &t, &mut bad);
+        let c = compile(false, &t, &Arc::default(), &mut bad);
         assert_eq!(bad, ["router ospf: bogus: unknown command"]);
         assert_eq!(c.len(), 2);
         assert_eq!(c[0].if_params("eth0", Some("10.0.0.1".parse().unwrap())).cost, Some(9));

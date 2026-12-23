@@ -57,8 +57,8 @@ impl Engine {
 
     fn send_auth(&self, f: &Iface) -> Auth {
         let chain = |n: &String| {
-            let k = self.conf.keys.get(n)?.send(self.unix())?;
-            Some(Auth::Crypto(k.id as u16, k.algo?, k.secret.clone()))
+            let k = self.conf.filters.key_chains.get(n)?.send(self.unix())?;
+            Some(Auth::Crypto(k.id as u16, k.algo.and_then(Algo::of)?, k.secret.clone()))
         };
         if self.v3 {
             if let Some((id, a, k)) = &f.params.manual_key {
@@ -186,8 +186,8 @@ impl Engine {
         let (id, alen) = (pkt[18], pkt[19] as usize);
         let (algo, key) = match self.auth_kind(f) {
             AuthKind::KeyChain(n) => {
-                let k = self.conf.keys.get(n).and_then(|c| c.accept(id as u32, self.unix())).ok_or("unknown key id")?;
-                (k.algo.ok_or("key without algorithm")?, k.secret.as_str())
+                let k = self.conf.filters.key_chains.get(n).and_then(|c| c.accept(id as u32, self.unix())).ok_or("unknown key id")?;
+                (k.algo.and_then(Algo::of).ok_or("key without algorithm")?, k.secret.as_str())
             }
             _ => (Algo::Md5, f.params.md5.get(&id).ok_or("unknown key id")?.as_str()),
         };
@@ -210,8 +210,8 @@ impl Engine {
         let (id, n) = (be16(t, 6), be16(t, 2) as usize);
         let (algo, key) = match &f.params.auth {
             Some(AuthKind::KeyChain(n)) if f.params.manual_key.is_none() => {
-                let k = self.conf.keys.get(n).and_then(|c| c.accept(id as u32, self.unix())).ok_or("unknown key id")?;
-                (k.algo.ok_or("key without algorithm")?, k.secret.clone())
+                let k = self.conf.filters.key_chains.get(n).and_then(|c| c.accept(id as u32, self.unix())).ok_or("unknown key id")?;
+                (k.algo.and_then(Algo::of).ok_or("key without algorithm")?, k.secret.clone())
             }
             _ => match auth {
                 Auth::Crypto(i, a, k) if i == id => (a, k),
@@ -408,7 +408,7 @@ impl Engine {
         if (options ^ self.options(f)) & opt_mask != 0 {
             return Err("area type mismatch");
         }
-        if f.params.neighbor_filter.as_ref().is_some_and(|l| !self.conf.policy.prefix_list(l, &rib_api::Prefix::host(src))) {
+        if f.params.neighbor_filter.as_ref().is_some_and(|l| !self.conf.prefix_list(l, &rib_api::Prefix::host(src))) {
             return Err("filtered neighbor");
         }
         if self.v3 && f.params.only_configured == Some(true) && !matches!(src, IpAddr::V6(a) if f.params.neighbors.contains_key(&a)) {

@@ -6,7 +6,7 @@ use crate::conf::*;
 use crate::engine::*;
 use crate::lsa::*;
 use crate::spf::Kind;
-use igp::policy::MetricType;
+use filter::MetricType;
 use igp::wire::Wr;
 use rib_api::{Prefix, Proto};
 use std::collections::{BTreeMap, BTreeSet};
@@ -279,7 +279,7 @@ impl Engine {
         if conf.kind == AreaKind::Stub || conf.kind == AreaKind::Nssa && conf.no_summary {
             out.insert(default, conf.default_cost.unwrap_or(1));
         }
-        let pol = &self.conf.policy;
+        let pol = &self.conf;
         let allowed = |from: u32, p: &Prefix| {
             let src = self.areas.get(&from).map(|a| &a.conf);
             conf.import_list.as_ref().is_none_or(|l| pol.access_list(l, p))
@@ -383,7 +383,7 @@ impl Engine {
             if proto == Proto::Connected && self.ifs.values().any(|f| f.vlink.is_none() && if self.v3 { f.prefixes.contains(p) } else { f.subnet() == *p }) {
                 continue;
             }
-            if self.conf.dist_out.get(&proto).is_some_and(|l| !self.conf.policy.access_list(l, p)) {
+            if self.conf.dist_out.get(&proto).is_some_and(|l| !self.conf.access_list(l, p)) {
                 continue;
             }
             let base = self.conf.default_metric.unwrap_or(if proto == Proto::Bgp && !self.v3 { 1 } else { 20 });
@@ -423,19 +423,19 @@ impl Engine {
     fn apply_redist(&self, p: &Prefix, proto: Proto, c: &Redist, a: Option<&rib_api::RouteAttrs>, base: u32) -> Option<Ext> {
         let nh = a.and_then(|a| a.group.nexthops().first());
         let gw = nh.and_then(|n| n.gateway);
-        let mut r = igp::policy::Route {
+        let mut r = filter::Route {
             metric: a.map(|a| a.metric),
             tag: a.map_or(0, |a| a.tag),
             proto: Some(proto),
             nexthop: gw,
             ifname: nh.and_then(|n| self.links.get(&n.ifindex)).map_or("", |l| l.name.as_str()),
-            ..igp::policy::Route::new(*p)
+            ..filter::Route::new(*p)
         };
         let mut metric = c.metric.unwrap_or(base);
         let mut type2 = !c.type1;
         if let Some(m) = &c.map {
             let before = r.metric;
-            if !self.conf.policy.apply(m, &mut r) {
+            if self.conf.filters.route_map(m, &mut r) != Some(true) {
                 return None;
             }
             if r.metric != before {

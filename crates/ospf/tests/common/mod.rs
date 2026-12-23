@@ -1,6 +1,7 @@
 //! A network of routers in virtual time.
 #![allow(dead_code)]
 
+use filter::Filters;
 use ospf::conf::{compile, SCHEMA};
 use ospf::engine::{all_dr, all_spf, Engine, NbrState, Out};
 use rib_api::*;
@@ -91,7 +92,8 @@ impl Net {
 
     pub fn configure(&mut self, i: usize, conf: &str) {
         let mut bad = vec![];
-        let c = compile(self.v3, &SCHEMA.parse(conf), &mut bad);
+        let lines = module_api::config::parse(conf);
+        let c = compile(self.v3, &SCHEMA.parse(conf), &Filters::parse(&lines).0.into(), &mut bad);
         assert!(bad.is_empty(), "{bad:?}");
         self.nodes[i].conf = conf.into();
         self.nodes[i].e.now = self.now;

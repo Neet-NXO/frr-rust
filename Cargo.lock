@@ -141,6 +141,7 @@ dependencies = [
 name = "igp"
 version = "0.1.0"
 dependencies = [
+ "filter",
  "hmac",
  "libc",
  "md-5",
@@ -219,6 +220,7 @@ name = "ospf"
 version = "0.1.0"
 dependencies = [
  "bfd-api",
+ "filter",
  "igp",
  "libc",
  "module-api",
