@@ -264,7 +264,7 @@ impl<const V6: bool> Pim<V6> {
         match w[..] {
             ["show", "debugging", ..] => {
                 let c = self.conf.debug.config(V6);
-                return Ok(format!("PIM{} debugging status\n{c}", if V6 { "v6" } else { "" }));
+                Ok(format!("PIM{} debugging status\n{c}", if V6 { "v6" } else { "" }))
             }
             ["show", x, ref rest @ ..] if x == ip => {
                 let (f, args, style) = find(V6, gm, rest).ok_or(CmdError::Unknown)?;

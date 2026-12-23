@@ -3,6 +3,7 @@
 //!
 //!   tools/vmtest-crates.sh frr-pim
 
+use bfd_api::{mock::MockBfd, Bfd, SessionState};
 use std::net::{IpAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -405,6 +406,44 @@ fn small_things() {
     r.conf("interface e0\n no ip mroute e1 239.5.5.5 10.0.1.2\n");
     let s = r.show("show ip mroute");
     assert!(!s.contains("STATIC"), "{s}");
+}
+
+/// A neighbor is gone when BFD says so, and only what the filters permit can be joined.
+#[test]
+fn bfd_and_filters() {
+    if !ready() {
+        return;
+    }
+    let l = line();
+    let filters = "route-map M permit 1\n match ip multicast-group 239.1.1.2\nexit\naccess-list A seq 5 permit 239.1.1.3/32\n";
+    let conf = |bfd: &str, gm: &str| format!("{filters}interface e0\n ip pim\n {bfd}\nexit\ninterface e1\n ip pim\n ip igmp\n {gm}\nexit\n");
+    let r2 = Router::start(O, &l.ns[1], &if_conf(false, ""));
+    let r3 = Router::start(O, &l.ns[2], &conf("ip pim bfd profile fast", "ip igmp route-map M"));
+    let Router::Ours(h) = &r3 else { unreachable!() };
+    let bfd = MockBfd::new();
+    let _provided = h.services.provide::<dyn Bfd>(Arc::new(bfd.clone()));
+    let nbr: IpAddr = "10.0.23.2".parse().unwrap();
+    eventually("there is a session", 20, || bfd.sessions().iter().any(|(k, p)| k.peer == nbr && p.profile.as_deref() == Some("fast")));
+    bfd.set(nbr, SessionState::Up);
+    assert!(r3.show("show ip pim neighbor").contains("10.0.23.2"));
+    // Its Hellos would keep it.
+    drop(r2);
+    let _r2 = Router::start(O, &l.ns[1], "interface e1\n ip pim\n ip pim hello 60 200\nexit\n");
+    eventually("the neighbor is back", 20, || r3.show("show ip pim neighbor").contains("00:03:"));
+    eventually("there is a session again", 20, || bfd.sessions().iter().any(|(k, _)| k.peer == nbr));
+    bfd.set(nbr, SessionState::Up);
+    bfd.set(nbr, SessionState::Down);
+    eventually("the neighbor is gone", 5, || !r3.show("show ip pim neighbor").contains("10.0.23.2"));
+
+    let _hosts: Vec<Task> = (1..=3).map(|i| receiver(&l.h, "eth0", &format!("239.1.1.{i}"), None)).collect();
+    let groups = || {
+        let s = r3.show("show ip igmp groups");
+        (1..=3).filter(|i| s.contains(&format!("239.1.1.{i} "))).collect::<Vec<_>>()
+    };
+    eventually("the route-map permits one", 20, || groups() == [2]);
+    r3.conf("interface e1\n no ip igmp route-map M\n ip igmp access-list A\n");
+    r3.show("clear ip igmp interfaces");
+    eventually("the access-list permits another", 40, || groups() == [3]);
 }
 
 /// Commands print what they print in the original, apart from times and numbers.

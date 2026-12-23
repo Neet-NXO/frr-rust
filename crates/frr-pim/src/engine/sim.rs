@@ -283,10 +283,8 @@ impl Net {
             k.mfc.get(&(s, g)).map(|_| (s, g)).or_else(star)
         };
         let k = self.r[r].k.clone();
-        if find(&k.borrow()).is_none() {
-            if vif != REG_VIF {
-                self.r[r].e.no_cache(vif, s, g);
-            }
+        if find(&k.borrow()).is_none() && vif != REG_VIF {
+            self.r[r].e.no_cache(vif, s, g);
         }
         let Some(key) = find(&k.borrow()) else { return };
         let (iif, oifs, upcall) = {

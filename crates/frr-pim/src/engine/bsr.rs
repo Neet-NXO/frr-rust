@@ -133,9 +133,9 @@ impl Engine {
         if me != self.bsr.me {
             let was = std::mem::replace(&mut self.bsr.me, me);
             if self.bsr.state == BsrState::Elected || self.bsr.state == BsrState::Pending {
-                if self.bsr.state == BsrState::Elected && was.is_some() && me.is_none() {
+                if let (BsrState::Elected, Some(was), None) = (self.bsr.state, was, me) {
                     // Let another one take over at once.
-                    let bye = Bootstrap { prio: 0, groups: vec![], ..self.our_header(was.expect("checked")) };
+                    let bye = Bootstrap { prio: 0, groups: vec![], ..self.our_header(was) };
                     self.flood(None, &bye);
                 }
                 self.bsr.state = BsrState::AcceptAny;

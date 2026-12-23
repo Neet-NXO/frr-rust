@@ -324,7 +324,7 @@ impl Engine {
                 e.until = 0;
                 e.sources.retain(|_, s| s.until != 0);
             }
-            gone.iter().for_each(|s| drop(e.sources.remove(s)));
+            e.sources.retain(|s, _| !gone.contains(s));
             // The SSM range may have changed as well.
             self.gm_sync(v, g, gone);
         }
@@ -500,7 +500,7 @@ impl Engine {
                         }
                     }
                 }
-                gone.iter().for_each(|s| drop(e.sources.remove(s)));
+                e.sources.retain(|s, _| !gone.contains(s));
                 e.exclude = true;
                 e.until = now + gmi;
             }
@@ -666,7 +666,7 @@ impl Engine {
                 }
             }
         }
-        gone.iter().for_each(|s| drop(e.sources.remove(s)));
+        e.sources.retain(|s, _| !gone.contains(s));
 
         let mut send: Vec<(bool, Vec<IpAddr>)> = vec![];
         let version = c.newest(v6);
