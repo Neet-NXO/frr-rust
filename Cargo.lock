@@ -157,12 +157,14 @@ dependencies = [
  "bfd-api",
  "filter",
  "frr-bgp",
+ "frr-pim",
  "isis",
  "ldp",
  "ldp-api",
  "libc",
  "mimalloc",
  "module-api",
+ "nhrp",
  "ospf",
  "regex",
  "rip",
@@ -187,6 +189,21 @@ dependencies = [
  "serde_json",
  "socket2 0.5.10",
  "tokio",
+]
+
+[[package]]
+name = "frr-pim"
+version = "0.1.0"
+dependencies = [
+ "bfd-api",
+ "filter",
+ "libc",
+ "module-api",
+ "proto-rt",
+ "rib-api",
+ "serde_json",
+ "testnet",
+ "zebra",
 ]
 
 [[package]]
@@ -343,6 +360,18 @@ name = "module-api"
 version = "0.1.0"
 dependencies = [
  "rib-api",
+]
+
+[[package]]
+name = "nhrp"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "module-api",
+ "proto-rt",
+ "rib-api",
+ "serde_json",
+ "testnet",
 ]
 
 [[package]]

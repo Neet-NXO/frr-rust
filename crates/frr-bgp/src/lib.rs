@@ -3,6 +3,7 @@
 //! See `README.md` in this crate for the architecture.
 
 pub mod blob;
+pub mod bmp;
 mod commands;
 pub mod config;
 pub mod daemon;

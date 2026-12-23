@@ -9,6 +9,7 @@
 pub mod export;
 mod import;
 mod local;
+mod monitor;
 pub mod show;
 #[cfg(test)]
 mod tests;
@@ -32,7 +33,7 @@ use export::Group;
 use rib_api::{NextHop, NextHopGroup, RibClient, RibEvent, RouteAttrs, RouteBatch, VrfId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -80,6 +81,17 @@ impl Outbox {
 /// Queue length above which an update group is paused.
 pub const HIGH_WATER: usize = 48 << 20;
 
+/// Reasons to refuse routes; indices in `Stats::rejects`.
+pub const FILTERED: usize = 0;
+pub const AS_LOOP: usize = 1;
+pub const ORIGINATOR_LOOP: usize = 2;
+pub const CLUSTER_LOOP: usize = 3;
+pub const OWN_NEXTHOP: usize = 4;
+/// Not refusals, but counted with them.
+pub const UNKNOWN_WITHDRAW: usize = 5;
+pub const MALFORMED: usize = 6;
+pub const REJECTS: usize = 7;
+
 #[derive(Default, Debug)]
 pub struct Stats {
     pub msg_in: AtomicU64,
@@ -89,6 +101,10 @@ pub struct Stats {
     pub state: AtomicU32,
     /// Round trip time in ms.
     pub rtt: AtomicU32,
+    /// Somebody wants a copy of the received messages.
+    pub tap: AtomicBool,
+    /// Routes refused, by reason.
+    pub rejects: [AtomicU32; REJECTS],
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +138,9 @@ pub enum Event {
     /// A complete new configuration.
     Apply(Box<Config>),
     Rpki(crate::rpki::Update),
+    Bmp(crate::bmp::BmpEvent),
+    /// Received messages, for those who want a copy.
+    Tap { peer: PeerId, epoch: u32, data: Vec<u8> },
     Stop,
 }
 
@@ -141,6 +160,8 @@ pub enum Ctl {
     /// Use these RPKI cache servers in a VRF from now on. `run` is part of
     /// their updates.
     Rpki { run: u32, conf: crate::rpki::Rpki },
+    /// Keep connections to these monitoring collectors, or end them.
+    Bmp { run: u32, conf: Option<(Arc<crate::bmp::Targets>, crate::bmp::StatusList)> },
 }
 
 /// Instance-wide settings a session needs.
@@ -344,6 +365,10 @@ pub struct Tab {
     /// Attributes and neighbour of leaked paths in the table they came from.
     origin: HashMap<(DestId, u32), (AttrId, PeerId)>,
     aggs: Vec<local::Agg>,
+    /// What monitoring wants to know of this table (`bmp::PRE` ...), and
+    /// what changed.
+    watch: u8,
+    log: Vec<monitor::Change>,
     fib_batch: Option<(RouteBatch, HashMap<u32, rib_api::AttrsRef>)>,
     pub version: u64,
 }
@@ -399,6 +424,7 @@ pub struct Engine {
     /// RPKI data by VRF.
     pub rpki: HashMap<Option<String>, Rpki>,
     rpki_run: u32,
+    mon: monitor::Monitor,
     dirty_since: Option<Instant>,
     hostname: String,
     stopping: bool,
@@ -460,6 +486,7 @@ impl Engine {
             vrfs: HashMap::new(),
             rpki: HashMap::new(),
             rpki_run: 0,
+            mon: Default::default(),
             dirty_since: None,
             hostname: String::new(),
             stopping: false,
@@ -562,6 +589,12 @@ impl Engine {
             Event::Rib(ev) => self.rib_event(ev),
             Event::Bfd(ev) => self.bfd_event(ev),
             Event::Rpki(u) => self.rpki_update(u),
+            Event::Bmp(e) => self.bmp_event(e),
+            Event::Tap { peer, epoch, data } => {
+                if self.peers[peer as usize].as_ref().is_some_and(|p| p.epoch == epoch && p.sess.is_some()) {
+                    self.tap(peer, &data);
+                }
+            }
             Event::Stop => self.stop(),
         }
     }
@@ -597,6 +630,7 @@ impl Engine {
         let aggs = || conf.af[f as usize].aggregates.iter().cloned().map(local::Agg::new).collect();
         if self.insts[inst].tabs[f as usize].is_none() {
             let aggs = aggs();
+            let watch = self.watched(inst, f);
             self.insts[inst].tabs[f as usize] = Some(Box::new(Tab {
                 t: Table::new(f),
                 dirty: vec![],
@@ -606,6 +640,8 @@ impl Engine {
                 damp: HashMap::new(),
                 origin: HashMap::new(),
                 aggs,
+                watch,
+                log: vec![],
                 fib_batch: None,
                 version: 0,
             }));
@@ -726,6 +762,7 @@ impl Engine {
         for v in checked {
             self.revalidate(&v);
         }
+        self.monitor_configure();
         self.regroup(&changed);
         self.mark();
     }
@@ -1059,6 +1096,7 @@ impl Engine {
             let same = remote_as == self.insts[inst].conf.asn;
             self.peer_mut(id).kind = if same { PeerKind::Ibgp } else { PeerKind::Ebgp };
         }
+        self.monitor_up(id);
         self.first_session(inst);
         if self.insts[inst].conf.fast_convergence && self.peer(id).reach.is_none() {
             let n = self.nh_get(inst as u16, scope::from_socket(remote));
@@ -1135,6 +1173,9 @@ impl Engine {
     fn down(&mut self, id: PeerId, mut why: Down) {
         if let Down::Sent(n) | Down::Shutdown(n) = &mut why {
             *n = self.hard_reset(id, n.clone());
+        }
+        if self.peer(id).sess.is_some() {
+            self.monitor_down(id, &why);
         }
         let p = self.peer_mut(id);
         let Some(s) = p.sess.take() else { return };
@@ -1274,6 +1315,7 @@ impl Engine {
         let was_best = tab.t.dest(d).best as usize == i;
         let p = tab.t.remove_path(d, i);
         tab.touch(d, was_best);
+        tab.note(d, &p);
         if p.flags & P_MULTIPATH != 0 {
             tab.t.dest_mut(d).flags |= D_MULTIMOD;
         }
@@ -1737,6 +1779,7 @@ impl Engine {
                 break;
             }
         }
+        self.monitor();
         self.flush_groups(idle);
     }
 
@@ -1806,6 +1849,9 @@ impl Engine {
                 }
             }
             let changed = touched || best != was;
+            if changed && tab.watch & crate::bmp::LOC_RIB != 0 {
+                tab.log.push((d, LOCAL, 0));
+            }
             if changed || multi_changed {
                 tab.version += 1;
                 if to_fib {
@@ -2065,6 +2111,7 @@ impl Engine {
             }
         }
         self.damp_tick();
+        self.monitor_tick();
         self.conditional_tick();
         self.default_tick();
         let left = self.insts.iter().flat_map(|i| i.tabs.iter().flatten()).any(|t| !t.reap.is_empty() || t.groups.iter().any(|g| g.pending()));
@@ -2117,6 +2164,13 @@ impl Tab {
         if x.flags & D_DIRTY == 0 {
             x.flags |= D_DIRTY;
             self.dirty.push(d);
+        }
+    }
+    /// A received path changed or went away.
+    #[inline]
+    fn note(&mut self, d: DestId, p: &Path) {
+        if self.watch & (crate::bmp::PRE | crate::bmp::POST) != 0 && p.peer != LOCAL {
+            self.log.push((d, p.peer, p.path_id));
         }
     }
     /// Re-evaluate advertisement of `d` in all groups.

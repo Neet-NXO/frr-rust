@@ -5,7 +5,7 @@
 #
 #   r1 ---- r2 ---- r3 ---- r4
 #
-# r1, r2, r3: OSPF, OSPFv3 and IS-IS on the same links, all with BFD, and LDP.
+# r1, r2, r3: OSPF, OSPFv3 and IS-IS on the same links, all with BFD, LDP and PIM.
 # r1, r3: iBGP between their loopbacks. With MPLS, r2 has no BGP routes at all.
 # r1, r2: VRRP on another link.   r3, r4: RIP (and RIPng), passed on to BGP.
 set -u
@@ -41,6 +41,7 @@ want() {
 
 has() { [ -e "/proc/sys/net/$1" ]; }
 v6() { if has ipv6; then cat; else cat >/dev/null; fi; }
+mcast() { if [ -e /proc/net/ip_mr_vif ]; then cat; else cat >/dev/null; fi; }
 mpls() { if has mpls; then cat; else cat >/dev/null; fi; }
 for r in 1 2 3 4; do ip netns add "$(n $r)"; done
 for l in "1 e2 2 e1" "2 e3 3 e2" "3 e4 4 e3" "1 lan 2 lan"; do
@@ -71,6 +72,9 @@ interface $2
 X
     mpls <<X
  mpls enable
+X
+    mcast <<X
+ ip pim
 X
     v6 <<X
  ipv6 address 2001:db8:$4::$1/64
@@ -110,6 +114,14 @@ X
     for i in $2; do printf '  interface %s\n  exit\n' "$i"; done
     cat <<X
  exit-address-family
+exit
+X
+    mcast <<X
+interface lo
+ ip pim
+exit
+router pim
+ rp 2.2.2.2
 exit
 X
     v6 <<X
@@ -172,6 +184,12 @@ X
 { core 2 e1 10.0.12.2 12; core 2 e3 10.0.23.2 23; router 2 "e1 e3"; lan 2 100; } >"$dir/2.conf"
 {
     core 3 e2 10.0.23.3 23; router 3 e2
+    mcast <<X
+interface e4
+ ip pim
+ ip igmp
+exit
+X
     edge 3 e4; printf ' default-information originate\nexit\n'
     v6 <<X
 router ripng
@@ -203,6 +221,11 @@ for r in 1 2 3 4; do
     pids="$pids $!"
 done
 
+# r4 is also a multicast receiver. The group must not be its first address, which
+# is the source of what it sends.
+want "r4: an address" "10.0.34.4" ip -n "$(n 4)" addr show e3
+ip -n "$(n 4)" addr add 239.1.1.1/32 dev e3 autojoin
+on 4 sh -c 'echo 0 >/proc/sys/net/ipv4/icmp_echo_ignore_broadcasts'
 r1=$(n 1) r2=$(n 2) r3=$(n 3)
 up() { # after each change
     want "$1: OSPF" "2.2.2.2 .*Full" vt 1 -c "show ip ospf neighbor"
@@ -215,12 +238,15 @@ up() { # after each change
         want ! "$1: r2 without BGP" "10.4.0.0" ip -n $r2 route
         want "$1: ping r1-r4" " 0% packet loss" on 1 ping -c1 -W1 -I 10.1.0.1 10.4.0.1
     fi
+    if [ -e /proc/net/ip_mr_vif ]; then
+        want "$1: multicast r1-r4" "from 10.0.34.4" on 1 ping -c1 -W1 -t8 -I e2 239.1.1.1
+    fi
     if has ipv6; then
         want "$1: OSPFv3" "2.2.2.2 .*Full" vt 1 -c "show ipv6 ospf6 neighbor"
-        want "$1: IPv6 route to r4" "^2001:db8:4::/64 .*proto bgp" ip -n $r1 -6 route
+        want "$1: OSPFv3 and BGP: IPv6 route to r4" "^2001:db8:4::/64 .*proto bgp" ip -n $r1 -6 route
     fi
 }
-up start; [ -n "${HOLD:-}" ] && . "$HOLD"
+up start
 want "RIP: a default route" "^default .*10.0.34.3" ip -n "$(n 4)" route
 # Not where the kernel has no macvlan.
 ip -n $r1 link show vip >/dev/null 2>&1 && want "VRRP: r1 is master" "Status \(v4\) +Master" vt 1 -c "show vrrp"
@@ -231,13 +257,12 @@ vt 1 -c "configure terminal" -c "no router ospf"
 want "without OSPF: IS-IS takes over" "^I>?\*? *3.3.3.3/32.*|^I.*3.3.3.3/32" vt 1 -c "show ip route"
 want "without OSPF: the route stays" "^10.4.0.0/24 .*10.0.12.2" ip -n $r1 route
 grep -v '^!' "$dir/1.conf" | sed -n '/^router ospf$/,/^exit/p;/^interface \(lo\|e2\)$/,/^exit/p' >"$dir/again"
-vt 1 -c "configure terminal" $(:) >/dev/null
 { echo "configure terminal"; cat "$dir/again"; } | vt 1 >/dev/null
 up "OSPF again"
 
 for r in 1 2 3 4; do grep "conf line" "$dir/$r.log" && fail=1; done
 
-for p in ospf isis bfd ldp bgp mgmt zebra; do
+for p in ospf isis bfd ldp bgp pim mgmt zebra; do
     old=$(vt 1 -c "show memory" | awk -v p=$p '$1 == p { print $2 }')
     [ -n "$old" ] && kill -9 "$old" || { echo "FAILED: no process $p"; fail=1; continue; }
     want "$p was killed: a new process" "^$p +[0-9]+" sh -c "'$bin/vtysh' -s '$dir/1.sock' -c 'show memory' | grep -v ' $old '"

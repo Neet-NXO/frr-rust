@@ -96,6 +96,7 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
     let mut peers: HashMap<u16, Entry> = HashMap::new();
     let mut listeners: HashMap<Option<String>, Listener> = HashMap::new();
     let mut rpki: HashMap<Option<String>, tokio::task::JoinSet<()>> = HashMap::new();
+    let mut bmp: HashMap<u32, tokio::task::JoinSet<()>> = HashMap::new();
     let mut tasks = tokio::task::JoinSet::new();
     let (acc_tx, mut acc_rx) = mpsc::unbounded_channel::<Accepted>();
     loop {
@@ -140,6 +141,14 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                         set.spawn(crate::rpki::client(conf.clone(), server, emit));
                     }
                     rpki.insert(conf.vrf, set);
+                }
+                Some(Ctl::Bmp { run, conf }) => {
+                    bmp.remove(&run);
+                    if let Some((t, status)) = conf {
+                        let mut set = tokio::task::JoinSet::new();
+                        set.spawn(crate::bmp::run(run, t, status, engine.clone()));
+                        bmp.insert(run, set);
+                    }
                 }
                 Some(Ctl::Stop { peer, why, .. }) => {
                     if let Some(e) = peers.remove(&peer) {
@@ -606,7 +615,8 @@ impl Task {
             // Let the neighbour speak first if it wants to.
             let _ = tokio::time::timeout(Duration::from_secs(self.conf.delay_open as u64), s.readable()).await;
         }
-        s.write_all(&mine.encode()).await.map_err(|e| e.to_string())?;
+        let sent = mine.encode();
+        s.write_all(&sent).await.map_err(|e| e.to_string())?;
         self.stats.msg_out.fetch_add(1, Relaxed);
         self.state(3);
         let m = match tokio::time::timeout(Duration::from_secs(240), read_msg(&mut s, wire::MAX_MSG)).await {
@@ -632,7 +642,7 @@ impl Task {
             _ => Err(Notification::new(5, 1)),
         };
         match checked {
-            Ok(neg) => Ok(Half { s, neg, outgoing, confirmed: false }),
+            Ok(neg) => Ok(Half { s, neg: Negotiated { opens: Arc::new((sent, m)), ..neg }, outgoing, confirmed: false }),
             Err(n) => {
                 module_api::info!("{}: OPEN rejected: {n}", self.name());
                 let t = n.to_string();
@@ -848,7 +858,7 @@ pub fn interface_addrs() -> Vec<(String, IpAddr, u8)> {
 
 /// First address of an interface, for `update-source <interface>`. Not 127.0.0.1 or
 /// ::1: the kernel gives them to `lo`, before the router's own.
-fn interface_addr(name: &str, v6: bool) -> Option<IpAddr> {
+pub fn interface_addr(name: &str, v6: bool) -> Option<IpAddr> {
     interface_addrs()
         .into_iter()
         .filter(|(n, a, _)| n == name && a.is_ipv6() == v6)
@@ -994,6 +1004,9 @@ impl Reader {
                     wire::MSG_CAPABILITY => fail = Some(Down::Sent(Notification::with(1, 3, &[typ]))),
                     _ => fail = Some(Down::Sent(Notification::new(5, 3))),
                 }
+            }
+            if o > 0 && self.stats.tap.load(Relaxed) {
+                let _ = self.engine.send(Event::Tap { peer: self.peer, epoch: self.epoch, data: buf[..o].to_vec() });
             }
             buf.copy_within(o..n, 0);
             let full = n == buf.len();
