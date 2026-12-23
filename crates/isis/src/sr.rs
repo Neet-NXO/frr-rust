@@ -27,6 +27,8 @@ const A_LABEL: u8 = 0x20 | 0x10;
 /// Applications that link attributes are for: flexible algorithms.
 const APP_FLEX: u8 = 0x10;
 
+/// Types of the limits in [`Caps::srv6`].
+const MSD_SRV6: [u8; 4] = [41, 42, 44, 45];
 /// Longest list of sub-TLVs that fits together with its neighbour or prefix.
 const MAX_SUBS: usize = 240;
 
@@ -115,12 +117,14 @@ pub struct Caps {
     pub srlb: Option<Block>,
     pub algos: BTreeSet<u8>,
     pub msd: u8,
+    /// Limits for SRv6: segments left, removed, added, and at decapsulation.
+    pub srv6: [u8; 4],
     pub fads: Vec<Fad>,
 }
 
 impl Default for Caps {
     fn default() -> Caps {
-        Caps { router: Ipv4Addr::UNSPECIFIED, srgb: None, srlb: None, algos: BTreeSet::new(), msd: 0, fads: vec![] }
+        Caps { router: Ipv4Addr::UNSPECIFIED, srgb: None, srlb: None, algos: BTreeSet::new(), msd: 0, srv6: [0; 4], fads: vec![] }
     }
 }
 
@@ -148,7 +152,18 @@ impl Caps {
                     2 if c.srgb.is_none() => c.srgb = block(v),
                     22 if c.srlb.is_none() => c.srlb = block(v),
                     19 => c.algos.extend(v),
-                    23 => v.chunks_exact(2).filter(|x| x[0] == 1).for_each(|x| c.msd = x[1]),
+                    23 => {
+                        for x in v.chunks_exact(2) {
+                            match x[0] {
+                                1 => c.msd = x[1],
+                                t => {
+                                    if let Some(i) = MSD_SRV6.iter().position(|k| *k == t) {
+                                        c.srv6[i] = x[1];
+                                    }
+                                }
+                            }
+                        }
+                    }
                     26 => c.fads.extend(Fad::parse(v)),
                     _ => {}
                 }
@@ -325,8 +340,7 @@ impl Engine {
             if !self.sr_on() {
                 put_tlv(&mut one, 19, &[0]);
             }
-            let msd = [(41, s.segs_left), (42, s.end_pop), (44, s.h_encaps), (45, s.end_d)];
-            let msd: Vec<u8> = msd.into_iter().filter(|m| m.1 != 0).flat_map(|m| [m.0, m.1]).collect();
+            let msd: Vec<u8> = MSD_SRV6.into_iter().zip([s.segs_left, s.end_pop, s.h_encaps, s.end_d]).filter(|m| m.1 != 0).flat_map(|m| [m.0, m.1]).collect();
             if !msd.is_empty() {
                 put_tlv(&mut one, 23, &msd);
             }
@@ -457,6 +471,9 @@ impl Engine {
                 put(if c.kind == Kind::Lan { 32 } else { 31 }, &v);
             }
         }
+        for (t, v) in adjs.iter().filter_map(|a| self.end_x(c, a)) {
+            put(t, &v);
+        }
         if let Some(a) = attrs.filter(|_| !self.conf.flex.is_empty()) {
             let mut v = vec![1, 1, APP_FLEX, 0];
             if self.conf.asla_legacy {
@@ -480,8 +497,6 @@ impl Engine {
         }
         b
     }
-
-    pub fn locator_items(&self, _l: u8, _f: impl FnMut(u8, Vec<u8>, Vec<u8>, Vec<u8>)) {}
 
     // ---- labels ----
 

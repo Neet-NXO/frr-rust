@@ -3,6 +3,7 @@ name = "eigrp"
 description = "Enhanced Interior Gateway Routing Protocol (RFC 7868)"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

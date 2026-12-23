@@ -27,6 +27,11 @@ fn isolate() -> bool {
         eprintln!("skipped: needs root");
         return false;
     }
+    // Distributions set this to 2, and it is inherited. Packets that come back through
+    // another VRF would be dropped.
+    for x in ["all", "default"] {
+        let _ = std::fs::write(format!("/proc/sys/net/ipv4/conf/{x}/rp_filter"), "0");
+    }
     ip("link set lo up");
     true
 }
@@ -398,7 +403,7 @@ fn interfaces_of_all_kinds() {
     conf(&h, "vrf RED\n table auto\ninterface d0\n type dummy\n mac-address 02:00:00:00:00:01\ninterface bond0\n type bond 802.3ad\ninterface d1\n type dummy\n shutdown\n master bond0");
     conf(&h, "interface br0 vrf RED\n type bridge\n ip address 10.5.0.1/24\ninterface d0.7\n type vlan 7 parent d0\n master br0\ninterface vx9\n type vxlan 9 local 10.0.0.1\n master br0\ninterface mv0\n type macvlan parent d0\n ip address 10.6.0.1/32");
     let all = ip("-d link");
-    for x in ["vrf table 1001", "802.3ad", "vlan protocol 802.1Q id 7", "vxlan id 9 local 10.0.0.1", "macvlan mode bridge", "02:00:00:00:00:01"] {
+    for x in ["vrf table 1001", "802.3ad", "vlan protocol 802.1Q id 7", "vxlan id 9 ", " local 10.0.0.1 ", "macvlan mode bridge", "02:00:00:00:00:01"] {
         assert!(all.contains(x), "{x}: {all}");
     }
     let members = ip("link show master br0");
@@ -1070,6 +1075,9 @@ fn evpn_multihoming() {
     c.set_remote_mac(100, [2, 0, 0, 0, 0, 1], None, to(MacDest::Segment(far))).unwrap();
     c.set_es_vteps(far, vec![v("10.0.0.2"), v("10.0.0.3")]).unwrap();
     eventually("balanced", || fdb("vx100").contains("02:00:00:00:00:01 nhid"));
+    // In the bridge as well, but not static there: it has to age if the host moves here.
+    let bridge = || fdb("vx100").lines().find(|l| l.starts_with("02:00:00:00:00:01") && l.contains("master br10")).map(String::from);
+    eventually("in the bridge", || bridge().is_some_and(|l| l.contains("extern_learn") && !l.contains("static")));
     eventually("two endpoints", || ip("nexthop").matches("scope link proto zebra fdb").count() == 2);
     c.set_es_vteps(far, vec![v("10.0.0.3")]).unwrap();
     eventually("one endpoint", || ip("nexthop").matches("scope link proto zebra fdb").count() == 1);
@@ -1284,6 +1292,7 @@ fn flowspec() {
         ipv6: false,
         matches: vec![FlowMatch::Destination(p("99.0.0.0/24")), FlowMatch::Protocol(vec![(17, 17)]), FlowMatch::DestinationPort(vec![(port, port)])],
         actions,
+        interfaces: vec![],
     };
     let to = Some("10.3.0.2".parse().unwrap());
     let every = |ipv6, port| FlowRule {
@@ -1293,6 +1302,7 @@ fn flowspec() {
             FlowMatch::Length(vec![(20, 1500)]), FlowMatch::Dscp(vec![(0, 63)]), FlowMatch::Fragment(vec![FragmentKind::NotFragment]),
         ],
         actions: FlowActions { rate_bytes: Some(0), ..Default::default() },
+        interfaces: vec![],
     };
     c.set_flows(VrfId::DEFAULT, vec![
         rule(5001, FlowActions { rate_bytes: Some(0), ..Default::default() }),
@@ -1303,10 +1313,10 @@ fn flowspec() {
         rule(5004, FlowActions { rate_bytes: Some(1_000_000), rate_packets: Some(100_000), ..Default::default() }),
         every(false, 5005),
         every(true, 5005),
-        FlowRule { ipv6: false, matches: vec![FlowMatch::IcmpType(vec![(8, 8)]), FlowMatch::IcmpCode(vec![(0, 0)])], actions: FlowActions::default() },
-        FlowRule { ipv6: false, matches: vec![FlowMatch::TcpFlags(vec![(0x12, 0x02)])], actions: FlowActions::default() },
-        FlowRule { ipv6: false, matches: vec![FlowMatch::Fragment(vec![FragmentKind::DontFragment, FragmentKind::IsFragment, FragmentKind::First, FragmentKind::Last])], actions: FlowActions { continue_: true, ..Default::default() } },
-        FlowRule { ipv6: true, matches: vec![FlowMatch::IcmpType(vec![(128, 129)]), FlowMatch::Fragment(vec![FragmentKind::IsFragment, FragmentKind::First, FragmentKind::Last])], actions: FlowActions::default() },
+        FlowRule { ipv6: false, matches: vec![FlowMatch::IcmpType(vec![(8, 8)]), FlowMatch::IcmpCode(vec![(0, 0)])], actions: FlowActions::default(), interfaces: vec![] },
+        FlowRule { ipv6: false, matches: vec![FlowMatch::TcpFlags(vec![(0x12, 0x02)])], actions: FlowActions::default(), interfaces: vec![] },
+        FlowRule { ipv6: false, matches: vec![FlowMatch::Fragment(vec![FragmentKind::DontFragment, FragmentKind::IsFragment, FragmentKind::First, FragmentKind::Last])], actions: FlowActions { continue_: true, ..Default::default() }, interfaces: vec![] },
+        FlowRule { ipv6: true, matches: vec![FlowMatch::IcmpType(vec![(128, 129)]), FlowMatch::Fragment(vec![FragmentKind::IsFragment, FragmentKind::First, FragmentKind::Last])], actions: FlowActions::default(), interfaces: vec![] },
     ]).unwrap();
     reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5002");
     reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5000");
@@ -1326,7 +1336,7 @@ fn flowspec() {
         c.set_flows(VrfId::DEFAULT, vec![rule(5001, FlowActions { redirect_vrf: Some(red), ..Default::default() })]).unwrap();
         reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5001");
         // The other direction arrives in the VRF.
-        c.set_flows(red, vec![FlowRule { ipv6: false, matches: vec![], actions: FlowActions { rate_bytes: Some(0), ..Default::default() } }]).unwrap();
+        c.set_flows(red, vec![FlowRule { ipv6: false, matches: vec![], actions: FlowActions { rate_bytes: Some(0), ..Default::default() }, interfaces: vec![] }]).unwrap();
         eventually("filter in the VRF", || r.run(|| String::from_utf8(Command::new("nft").args(["list", "table", "inet", "frr_flowspec"]).output().unwrap().stdout).unwrap()).contains("iifname \"p3\" jump"));
         reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5001");
     }

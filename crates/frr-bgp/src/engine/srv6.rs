@@ -334,7 +334,7 @@ mod tests {
     use super::*;
 
     fn loc(p: &str, block: u8, node: u8, func: u8, usid: bool) -> Locator {
-        Locator { name: "L".into(), prefix: p.parse().unwrap(), block_len: block, node_len: node, func_len: func, usid }
+        Locator { name: "L".into(), prefix: p.parse().unwrap(), block_len: block, node_len: node, func_len: func, usid, psp: false }
     }
     fn sid(l: &Locator, c: SidConf) -> Option<Sid> {
         Sid::new(l, &c, Dt::V4, VrfId(1), &|f| f == 0xe000)

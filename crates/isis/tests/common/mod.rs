@@ -33,6 +33,7 @@ pub struct Node {
     pub e: Engine,
     pub fib: BTreeMap<Prefix, RouteAttrs>,
     pub labels: BTreeMap<u32, LabelAction>,
+    pub sids: BTreeMap<std::net::Ipv6Addr, SidAction>,
     pub links: BTreeMap<u32, InterfaceInfo>,
     pub bfd: BTreeSet<IpAddr>,
 }
@@ -64,7 +65,7 @@ impl Net {
         let mut e = Engine::new(VrfId::DEFAULT, self.now, 1_700_000_000_000, 1000 + i as u64);
         e.set_hostname(&format!("r{}", i + 1));
         e.set_router_id(Some((0x01010101 * (i as u32 + 1)).into()));
-        self.nodes.push(Node { e, fib: BTreeMap::new(), labels: BTreeMap::new(), links: BTreeMap::new(), bfd: BTreeSet::new(), traps: vec![] });
+        self.nodes.push(Node { e, fib: BTreeMap::new(), labels: BTreeMap::new(), sids: BTreeMap::new(), links: BTreeMap::new(), bfd: BTreeSet::new(), traps: vec![] });
         self.configure(i, conf);
         i
     }
@@ -166,6 +167,7 @@ impl Net {
                 }
                 Out::Reserve(a, n) => self.nodes[i].e.sr_reserved(a, n),
                 Out::Release(..) => {}
+                Out::Sids(s) => self.nodes[i].sids = s,
                 Out::Remote(want) => {
                     // Labels as in the tests of FRR.
                     for (pq, p) in want {

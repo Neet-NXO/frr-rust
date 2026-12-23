@@ -615,7 +615,7 @@ impl Core {
         let v4 = |a: IpAddr| if let IpAddr::V6(a) = a { a.to_ipv4_mapped().map_or(IpAddr::V6(a), IpAddr::V4) } else { a };
         if !others.iter().any(|x| (x.l3, v4(x.vtep), x.mac) == (o.l3, ip, o.mac)) {
             let e = nl::Fdb { port: o.l3.vxlan, mac: o.mac, vlan: o.l3.vlan, sticky: false, to: nl::FdbDest::Vtep(ip) };
-            self.msg(if on { Key::Neighbor } else { Key::Delete }, |m, seq| nl::put_fdb(m, seq, on, &e, false));
+            self.msg(if on { Key::Neighbor } else { Key::Delete }, |m, seq| nl::put_fdb(m, seq, on, &e, nl::FdbIn::Both));
         }
     }
 

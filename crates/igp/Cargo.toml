@@ -3,6 +3,7 @@ name = "igp"
 description = "What the link-state protocols share: shortest paths, authentication, configuration, event loop"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

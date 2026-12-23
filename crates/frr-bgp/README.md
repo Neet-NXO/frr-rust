@@ -43,12 +43,18 @@ Working:
 
 Not done yet:
 
-* Flowspec: rules are passed on, not installed.
 * SNMP, VNC, some `show` commands.
 * BGP sessions do not survive a restart of the RIB process yet.
 
 Different from FRR:
 
+* Flowspec: rules become filters of nftables, in the order of RFC 8955. More of
+  them can be installed than in FRR: any set of values, only ports, limits of
+  the rate, marking, redirection to IPv6 routers. A rule without an action lets
+  packets through. Rules with a flow label or with an IPv6 prefix that skips
+  bits are passed on, but not installed. As in FRR, the rules of a neighbour are
+  not compared with its unicast routes (RFC 8955, section 6); accept them only
+  from neighbours that may filter traffic.
 * EVPN: `advertise-pip` makes no difference, because `rib-api` does not tell the
   anycast MAC address. Duplicate addresses are not detected. A prefix route
   with the VNI of a VRF that is not known here (downstream VNI) is not used.

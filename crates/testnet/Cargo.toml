@@ -3,6 +3,7 @@ name = "testnet"
 description = "Networks of namespaces in which protocol modules and original FRR daemons run, for tests"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

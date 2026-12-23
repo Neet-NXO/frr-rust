@@ -587,6 +587,8 @@ pub struct Locator {
     pub func_len: u8,
     /// Micro-segments (behavior uSID).
     pub usid: bool,
+    /// The last router but one removes the routing header (flavor PSP).
+    pub psp: bool,
 }
 
 /// What a local SRv6 segment does.
@@ -654,6 +656,8 @@ pub struct FlowRule {
     /// All must match.
     pub matches: Vec<FlowMatch>,
     pub actions: FlowActions,
+    /// Only for packets that come in there; none: anywhere in the VRF.
+    pub interfaces: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
