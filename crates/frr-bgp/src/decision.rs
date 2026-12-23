@@ -33,6 +33,35 @@ pub struct Ctx<'a> {
     pub distance: &'a dyn Fn(&Path) -> u8,
     /// iBGP multipath needs cluster lists of equal length.
     pub equal_cluster: bool,
+    /// EVPN: properties of routes for MAC addresses.
+    pub mac: Option<&'a dyn Fn(&attr::Attrs) -> Option<MacRank>>,
+}
+
+/// What decides between routes for a MAC address before anything else.
+#[derive(Clone, Copy, Debug)]
+pub struct MacRank {
+    pub sticky: bool,
+    /// Counts how often the address moved.
+    pub seq: u32,
+    pub esi: Option<[u8; 10]>,
+    /// The segment is attached to this router as well.
+    pub local_segment: bool,
+    /// Only repeats what another router on the segment says.
+    pub proxy: bool,
+}
+
+fn mac_order(a: (&Path, &attr::Attrs, MacRank), b: (&Path, &attr::Attrs, MacRank)) -> (Ordering, &'static str) {
+    let (x, y) = (a.2, b.2);
+    let same = x.esi.is_some() && x.esi == y.esi;
+    let local = |p: &Path| p.peer == 0;
+    let steps = [
+        (y.sticky.cmp(&x.sticky), "Sticky MAC"),
+        (if same { local(b.0).cmp(&local(a.0)) } else { Ordering::Equal }, "Local ES"),
+        (y.seq.cmp(&x.seq), "MM Seq"),
+        (if same && x.local_segment { x.proxy.cmp(&y.proxy) } else { Ordering::Equal }, "Non-proxy"),
+        (a.1.nexthop.cmp(&b.1.nexthop), "MM Seq equal, lower next hop"),
+    ];
+    steps.into_iter().find(|s| s.0 != Ordering::Equal).unwrap_or((Ordering::Equal, ""))
 }
 
 #[derive(Clone, Copy)]
@@ -71,6 +100,12 @@ fn major(cx: &Ctx, a: &Cand, b: &Cand) -> (Ordering, &'static str) {
     if (a.p.flags | b.p.flags) & P_LLGR != 0 || !x.comm.is_empty() || !y.comm.is_empty() {
         step!(lo(llgr(a), llgr(b)), "LLGR stale");
     }
+    if let Some(m) = cx.mac {
+        if let (Some(p), Some(q)) = (m(x), m(y)) {
+            let (o, why) = mac_order((a.p, x, p), (b.p, y, q));
+            step!(o, why);
+        }
+    }
     let redist = |c: &Cand| c.p.peer == 0 && c.p.path_id == crate::engine::PID_REDIST;
     if redist(a) && b.from != 0 || redist(b) && a.from != 0 {
         step!(lo((cx.distance)(a.p) as u64, (cx.distance)(b.p) as u64), "Admin Distance");
@@ -78,7 +113,7 @@ fn major(cx: &Ctx, a: &Cand, b: &Cand) -> (Ordering, &'static str) {
     step!(hi(x.weight as u64, y.weight as u64), "Weight");
     step!(hi(x.local_pref as u64, y.local_pref as u64), "Local Pref");
     // Routes leaked from another VRF do not count as locally originated.
-    let local = |c: &Cand| (c.p.peer == 0 && c.p.path_id < crate::engine::PID_EXPORT) as u64;
+    let local = |c: &Cand| (c.p.peer == 0 && (cx.mac.is_some() || c.p.path_id < crate::engine::PID_EXPORT)) as u64;
     step!(hi(local(a), local(b)), "Local Route");
     if c.aigp {
         if let (Some(g), Some(h)) = (x.x().aigp, y.x().aigp) {
@@ -308,7 +343,7 @@ mod tests {
             };
             let base = self.paths.as_ptr() as usize;
             let nh = |p: &Path, _: &Entry, _: u16| self.metrics[(p as *const _ as usize - base) / 16 + 1];
-            let cx = Ctx { conf: &self.conf, store: &self.s, peers: &peers, nexthop: &nh, origin: &|_| None, distance: &|_| 20, equal_cluster: false };
+            let cx = Ctx { conf: &self.conf, store: &self.s, peers: &peers, nexthop: &nh, origin: &|_| None, distance: &|_| 20, equal_cluster: false, mac: None };
             let s = select(&cx, &self.paths, cur, (max, max), &mut m);
             (s.best.unwrap_or(99), s.reason, m)
         }

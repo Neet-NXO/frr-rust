@@ -729,6 +729,7 @@ impl View<'_> {
                     origin: &origin,
                     distance: &distance,
                     equal_cluster: false,
+                    mac: (self.fam == Family::Evpn).then_some(&|a: &Attrs| evpn::rank(a, &|_| false)),
                 };
                 let mut left = all;
                 let mut out: Vec<Path> = vec![];

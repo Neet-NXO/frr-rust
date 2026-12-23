@@ -8,6 +8,10 @@ use crate::wire::{
 };
 use std::net::Ipv4Addr;
 
+fn add_ecomm(a: &mut Attrs, v: Vec<u8>) {
+    a.ecomm = if a.ecomm.is_empty() { crate::blob::Blob::new(&v) } else { attr::canon_list(&[&a.ecomm[..], &v].concat(), 8) };
+}
+
 /// Attributes from "key=value" words. Default: a route of neighbour `n`.
 pub fn attrs(n: u8, ebgp: bool, s: &str) -> Attrs {
     let mut a = Attrs { origin: 0, nexthop: Ipv4Addr::new(10, 0, 0, n).into(), flags: attr::F_NEXTHOP, ..Default::default() };
@@ -30,8 +34,8 @@ pub fn attrs(n: u8, ebgp: bool, s: &str) -> Attrs {
             "origin" => a.origin = v.parse().unwrap(),
             "comm" => a.set_communities(v.split(',').map(|c| attr::parse_community(c).unwrap()).collect()),
             "lcomm" => a.lcomm = attr::canon_list(&attr::parse_lcomm(v).unwrap(), 12),
-            "rt" => a.ecomm = attr::canon_list(&v.split(',').flat_map(|x| attr::parse_ecomm(2, x).unwrap()).collect::<Vec<_>>(), 8),
-            "ecomm" => a.ecomm = crate::blob::Blob::new(&(0..v.len() / 2).map(|i| u8::from_str_radix(&v[2 * i..2 * i + 2], 16).unwrap()).collect::<Vec<_>>()),
+            "rt" => add_ecomm(&mut a, v.split(',').flat_map(|x| attr::parse_ecomm(2, x).unwrap()).collect()),
+            "ecomm" => add_ecomm(&mut a, (0..v.len() / 2).map(|i| u8::from_str_radix(&v[2 * i..2 * i + 2], 16).unwrap()).collect()),
             "otc" => a.edit_extra(|x| x.otc = Some(v.parse().unwrap())),
             "aigp" => a.edit_extra(|x| x.aigp = Some(v.parse().unwrap())),
             "orig" => a.edit_extra(|x| x.originator = Some(v.parse::<Ipv4Addr>().unwrap().octets())),
