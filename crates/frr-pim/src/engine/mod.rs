@@ -12,16 +12,20 @@
 
 mod autorp;
 mod bsr;
+mod clear;
 pub mod config;
 mod dense;
 mod gm;
 mod hello;
 mod jp;
 mod msdp;
+mod mtrace;
 mod register;
 mod rp;
 mod rpf;
+mod statics;
 mod tib;
+mod vxlan;
 mod assert;
 #[cfg(test)]
 mod sim;
@@ -35,7 +39,9 @@ pub use hello::Neighbor;
 pub use msdp::{MsdpState, Peer, PeerState, Sa};
 pub use rp::{RpEntry, RpSource};
 pub use rpf::{NextHop, Rpf, Route};
+pub use statics::Fixed;
 pub use tib::*;
+pub use vxlan::Tunnel;
 
 use crate::wire::{self, pim};
 use std::cmp::Reverse;
@@ -109,6 +115,10 @@ pub trait Io {
     fn msdp_listen(&mut self, _peer: IpAddr, _local: IpAddr, _password: Option<&str>, _on: bool) {}
     fn msdp_send(&mut self, _peer: IpAddr, _data: &[u8]) {}
     fn msdp_close(&mut self, _peer: IpAddr) {}
+    /// Middle 32 bits of the time as in NTP.
+    fn ntp_time(&mut self) -> u32 {
+        0
+    }
     fn log(&mut self, _message: &str) {}
     /// Follow a neighbor with BFD, or stop; [`Engine::bfd_down`] tells of a failure.
     fn bfd(&mut self, _ifindex: u32, _local: IpAddr, _peer: IpAddr, _on: Option<&BfdConfig>) {}
@@ -178,7 +188,23 @@ pub struct IfStats {
     pub state_refresh_rx: u32, pub state_refresh_tx: u32,
     /// Could not be decoded, or not from a neighbor.
     pub hello_errors: u32,
+    /// Bootstrap messages refused: configured so, unicast, or another scope.
+    pub bsm_refused: [u32; 3],
     pub errors: u32,
+}
+
+/// What the engine has done, for `show`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ops {
+    /// Routes looked up, and events that made that necessary for many entries.
+    pub lookups: u64,
+    pub scans: u64,
+    pub scan_at: Ms,
+    pub mfc_adds: u64,
+    pub mfc_add_at: Ms,
+    pub mfc_dels: u64,
+    pub mfc_del_at: Ms,
+    pub since: Ms,
 }
 
 /// An interface that takes part in multicast routing.
@@ -202,6 +228,9 @@ pub struct Vif {
 }
 
 impl Vif {
+    pub fn hello_at(&self) -> Ms {
+        self.hello_at
+    }
     pub fn is_dr(&self) -> bool {
         self.dr == self.addr
     }
@@ -229,6 +258,7 @@ enum Key {
     Bsr,
     AutoRp,
     Msdp,
+    Vxlan,
 }
 
 pub struct Engine {
@@ -243,6 +273,7 @@ pub struct Engine {
     pub io: Box<dyn Io>,
     pub filters: Box<dyn Filters>,
     pub last_error: Option<String>,
+    pub ops: Ops,
 
     /// Interfaces on which we are the designated router.
     dr_set: VifSet,
@@ -265,6 +296,11 @@ pub struct Engine {
     pub bsr: Bsr,
     pub autorp: AutoRpState,
     pub msdp: MsdpState,
+    fixed: BTreeMap<(IpAddr, IpAddr), Fixed>,
+    /// By source and group; the source is unspecified for the receiving side.
+    pub vxlan: BTreeMap<(IpAddr, IpAddr), Tunnel>,
+    /// The last traceroute query.
+    mtrace_last: Option<(IpAddr, u32)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,6 +324,7 @@ impl Engine {
             io,
             filters,
             last_error: None,
+            ops: Ops::default(),
             dr_set: 0,
             pim_set: 0,
             dense_set: 0,
@@ -304,6 +341,9 @@ impl Engine {
             bsr: Bsr::new(),
             autorp: Default::default(),
             msdp: Default::default(),
+            fixed: BTreeMap::new(),
+            vxlan: BTreeMap::new(),
+            mtrace_last: None,
         }
     }
 
@@ -342,9 +382,16 @@ impl Engine {
     pub fn vif_name(&self, v: u8) -> &str {
         match self.vif(v) {
             Some(x) => &x.link.name,
-            None if v == REG_VIF => if self.v6 { "pim6reg" } else { "pimreg" },
+            None if v == REG_VIF => self.reg_link().map_or(if self.v6 { "pim6reg" } else { "pimreg" }, |l| &l.name),
             None => "<unknown>",
         }
+    }
+
+    /// The kernel's interface for Registers, which has the number of the routing
+    /// table in its name.
+    pub fn reg_link(&self) -> Option<&Link> {
+        let base = if self.v6 { "pim6reg" } else { "pimreg" };
+        self.links.values().find(|l| l.name.strip_prefix(base).is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())))
     }
 
     /// A prefix list that is missing permits nothing, as in FRR.
@@ -388,6 +435,7 @@ impl Engine {
                 Key::Bsr => self.bsr_timer(),
                 Key::AutoRp => self.autorp_timer(),
                 Key::Msdp => self.msdp_timer(),
+                Key::Vxlan => self.vxlan_timer(),
             }
         }
         self.settle();
@@ -467,8 +515,8 @@ impl Engine {
     fn sync_vif(&mut self, ifindex: u32) {
         let old = self.vif_by_index(ifindex).map(|v| v.vif);
         let new = self.links.get(&ifindex).and_then(|l| {
-            let c = self.if_conf.get(&l.name).filter(|c| l.up && (c.pim || c.gm))?;
-            Some((l.clone(), c.clone(), self.pick_addr(l, c)?))
+            let c = self.if_conf.get(&l.name).filter(|c| c.pim || c.gm).cloned().or_else(|| self.implied_conf(&l.name)).filter(|_| l.up)?;
+            Some((l.clone(), c.clone(), self.pick_addr(l, &c)?))
         });
         match (old, new) {
             (None, None) => {}

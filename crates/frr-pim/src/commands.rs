@@ -80,6 +80,7 @@ pub const PIM: &[Command] = &[
     c(Interface, "ip igmp route-map NAME", "Sources and groups that may be joined"),
     c(Interface, "ip igmp join-group A.B.C.D [A.B.C.D]", "Join a group (and source) as a host"),
     c(Interface, "ip igmp static-group A.B.C.D [A.B.C.D]", "Forward a group (and source) without members"),
+    c(Interface, "ip igmp generate-query-once [version (2-3)]", "Send a query now"),
     c(Interface, "ip igmp proxy [route-map NAME]", "Join here what hosts on other interfaces join"),
     c(Top, "debug igmp [<events|packets|trace [detail]>]", "Log IGMP"),
     c(Top, "debug mroute [detail]", "Log changes to the forwarding cache"),
@@ -133,6 +134,7 @@ pub const PIM: &[Command] = &[
     c(Exec, "clear ip msdp [vrf WORD] peer [A.B.C.D] counters", "Reset the counters"),
     c(Exec, "clear ip pim [vrf NAME] <bsr-data|interface traffic|interfaces|oil>", "Forget learned RPs, counters, neighbors or forwarding entries"),
     c(Exec, "clear ip pim statistics [vrf NAME]", "Reset the counters"),
+    c(Exec, "test pim [vrf NAME] keepalive-reset A.B.C.D A.B.C.D", "Restart the timer of a source"),
 ];
 
 pub const PIM6: &[Command] = &[

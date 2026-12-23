@@ -85,14 +85,16 @@ pub struct Bsr {
     fresh: bool,
     pub groups: BTreeMap<Prefix, BsrGroup>,
     expire_at: Ms,
-    pub dropped: u32,
+    pub received: u64,
+    pub sent: u64,
+    pub dropped: u64,
 
     /// Our address as candidate BSR.
     pub me: Option<IpAddr>,
     /// Candidate RPs that have told the elected BSR (us).
     pub candidates: BTreeMap<IpAddr, Candidate>,
     /// RPs that are to be withdrawn: ranges to announce as empty, and how often.
-    dead: BTreeMap<Prefix, u8>,
+    pub dead: BTreeMap<Prefix, u8>,
     /// Extra messages after a change.
     triggers: u8,
 
@@ -252,7 +254,21 @@ impl Engine {
         x.stats.bsm_rx += 1;
         let (on, unicast) = (x.conf.bsm, x.conf.unicast_bsm);
         let no_forward = flags & NO_FORWARD != 0;
-        if !on || m.groups.iter().any(|g| g.flags & 1 != 0) || m.bsr.is_unspecified() || !dst.is_multicast() && !unicast || self.is_me(m.bsr) {
+        let refused = if !on {
+            Some(0)
+        } else if !dst.is_multicast() && !unicast {
+            Some(1)
+        } else if m.groups.iter().any(|g| g.flags & 1 != 0) {
+            // For an administrative scope, which FRR does not support either.
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(i) = refused {
+            x.stats.bsm_refused[i] += 1;
+        }
+        self.bsr.received += 1;
+        if refused.is_some() || m.bsr.is_unspecified() || self.is_me(m.bsr) {
             self.bsr.dropped += 1;
             return;
         }
@@ -281,6 +297,7 @@ impl Engine {
                 let dst = self.all_routers();
                 self.bsm_received(v, src, dst, 0, m);
                 self.vif_mut(v).expect("exists").stats.bsm_rx -= 1;
+                self.bsr.received -= 1;
             }
         }
     }
@@ -437,6 +454,7 @@ impl Engine {
         let to = SendTo { ifindex: x.link.ifindex, src: x.addr, dst, proto: pim::PROTO, ttl: 1 };
         let parts = m.fragments((x.link.mtu.clamp(576, 9000) as usize) - ip - 4);
         x.stats.bsm_tx += parts.len() as u32;
+        self.bsr.sent += parts.len() as u64;
         for f in parts {
             let b = pim::message(pim::BOOTSTRAP, flags, to.src, dst, |b| f.encode(b));
             self.io.send(to, &b);

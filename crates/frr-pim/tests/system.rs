@@ -3,7 +3,7 @@
 //!
 //!   VMTEST_FRR=/opt/frr tools/vmtest.sh KERNEL MODULE_ROOT target/debug/deps/system-...
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -37,7 +37,8 @@ impl Router {
             O => Router::Ours(Host::start(ns, &[&frr_pim::PIM, &frr_pim::PIM6], conf)),
             F => {
                 let v6 = conf.contains("pim6") || conf.contains("ipv6");
-                Router::Frr(Frr::start(ns, &["mgmtd", "staticd", if v6 { "pim6d" } else { "pimd" }], conf))
+                let conf = format!("{conf}debug pim{0} packets\ndebug pim{0} packets hello\n", if v6 { "v6" } else { "" });
+                Router::Frr(Frr::start(ns, &[if v6 { "pim6d" } else { "pimd" }], &conf))
             }
         }
     }
@@ -92,9 +93,6 @@ fn task(ns: &Ns, mut f: impl FnMut(&AtomicU64) + Send + 'static, setup: impl FnO
 
 const PORT: u16 = 5000;
 
-fn any(v6: bool) -> SocketAddr {
-    if v6 { (Ipv6Addr::UNSPECIFIED, PORT).into() } else { (Ipv4Addr::UNSPECIFIED, PORT).into() }
-}
 
 /// Send to a group, ten packets a second.
 fn sender(ns: &Ns, ifname: &str, src: &str, group: &str) -> Task {
@@ -132,7 +130,7 @@ fn receiver(ns: &Ns, ifname: &str, group: &str, source: Option<&str>) -> Task {
     let cell = Arc::new(std::sync::Mutex::new(None::<UdpSocket>));
     let c2 = cell.clone();
     let setup = move || {
-        let s = UdpSocket::bind(any(group.is_ipv6())).unwrap();
+        let s = UdpSocket::bind((group, PORT)).unwrap();
         s.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
         frr_pim::kernel::join(s.as_raw_fd(), i, group, source).unwrap();
         s
@@ -199,7 +197,7 @@ fn line() -> Line {
 fn sm_conf(v6: bool) -> String {
     let (ip, gm, r, rp) = if v6 { ("ipv6", "mld", "pim6", "2001:db8:ff::2") } else { ("ip", "igmp", "pim", "10.255.0.2") };
     let mut t = String::new();
-    for i in ["a", "e1", "lo"] {
+    for i in ["e0", "e1", "lo"] {
         t += &format!("interface {i}\n {ip} pim\n {ip} pim hello 1\n {ip} {gm}\nexit\n");
     }
     t + &format!("router {r}\n rp {rp}\n join-prune-interval 5\nexit\n")
@@ -253,6 +251,12 @@ fn sparse_mode_with_frr() {
 fn sparse_mode_with_frr_ipv6() {
     sparse(true, [O, F, O]);
     sparse(true, [F, O, F]);
+}
+
+#[test]
+#[ignore = "FRR alone, to compare with"]
+fn only_frr_ipv6() {
+    sparse(true, [F, F, F]);
 }
 
 #[test]

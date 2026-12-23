@@ -15,9 +15,11 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Instant, SystemTime};
 
 pub const AUTORP_PORT: u16 = 496;
 pub const MSDP_PORT: u16 = 639;
+pub const SSMPING_PORT: u16 = 4321;
 /// A peer that takes nothing for so long is gone.
 const MAX_UNSENT: usize = 16 << 20;
 
@@ -88,6 +90,19 @@ struct Conn {
     unsent: Vec<u8>,
 }
 
+/// Answers `ssmping` for one of our addresses.
+pub struct Ping {
+    token: u64,
+    sock: Sock,
+    pub since: Instant,
+    pub requests: u64,
+}
+impl Ping {
+    pub fn fd(&self) -> i32 {
+        self.sock.fd()
+    }
+}
+
 /// Which socket has something for us.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -97,6 +112,7 @@ pub enum Source {
     AutoRp,
     MsdpListener,
     Msdp(IpAddr),
+    Ping(IpAddr),
 }
 
 /// The sockets of one VRF.
@@ -115,7 +131,8 @@ pub struct Kern {
     ports: BTreeMap<u8, Port>,
     /// Input interface of the kernel's entries, needed to remove (*,G).
     star_iif: HashMap<IpAddr, u8>,
-    joins: HashMap<(u32, IpAddr, Option<IpAddr>), Sock>,
+    joins: HashMap<(u32, IpAddr, Option<IpAddr>), (Sock, Instant)>,
+    pub pings: BTreeMap<IpAddr, Ping>,
     listener: Option<(u64, Sock)>,
     /// With password.
     msdp_peers: BTreeMap<IpAddr, String>,
@@ -140,6 +157,7 @@ impl Kern {
             ports: BTreeMap::new(),
             star_iif: HashMap::new(),
             joins: HashMap::new(),
+            pings: BTreeMap::new(),
             listener: None,
             msdp_peers: BTreeMap::new(),
             conns: BTreeMap::new(),
@@ -243,6 +261,7 @@ impl Kern {
         for (t, s) in [&self.pim, &self.mld, &self.autorp, &self.listener].into_iter().flatten() {
             add(s.fd(), *t, false);
         }
+        self.pings.values().for_each(|p| add(p.sock.fd(), p.token, false));
         self.conns.values().for_each(|c| add(c.sock.fd(), c.token, !c.up || !c.unsent.is_empty()));
     }
     pub fn source(&self, token: u64) -> Option<Source> {
@@ -257,6 +276,8 @@ impl Kern {
             Source::AutoRp
         } else if is(&self.listener) {
             Source::MsdpListener
+        } else if let Some(p) = self.pings.iter().find(|p| p.1.token == token) {
+            Source::Ping(*p.0)
         } else {
             Source::Msdp(self.conns.iter().find(|c| c.1.token == token).map(|c| *c.0)?)
         })
@@ -272,6 +293,66 @@ impl Kern {
         };
         // Errors such as "no route to host" belong to packets sent earlier.
         kernel::recv(fd, buf).ok().flatten()
+    }
+
+    /// Answer from these addresses.
+    pub fn listen_ssmping(&mut self, want: &BTreeSet<IpAddr>) {
+        self.pings.retain(|a, _| want.contains(a));
+        for a in want {
+            if self.pings.contains_key(a) {
+                continue;
+            }
+            let s = Sock::udp(self.shared.v6).and_then(|s| s.reuse()).and_then(|s| self.device(s)).and_then(|s| s.bind(SocketAddr::new(*a, SSMPING_PORT)));
+            match s {
+                Ok(sock) => drop(self.pings.insert(*a, Ping { token: self.shared.token(), sock, since: Instant::now(), requests: 0 })),
+                // The address may appear later: this is called again then.
+                Err(e) => debug!("ssmping responder {a}: {e}"),
+            }
+        }
+    }
+    /// Answer a request, to the sender and to the group it listens to.
+    pub fn ssmping(&mut self, a: IpAddr, buf: &mut [u8]) {
+        let group: IpAddr = if self.shared.v6 { Ipv6Addr::new(0xff3e, 0, 0, 0, 0, 0, 0x4321, 0x1234).into() } else { Ipv4Addr::new(232, 43, 211, 234).into() };
+        let show = self.debug(Debug::SSMPINGD);
+        let Some(p) = self.pings.get_mut(&a) else { return };
+        for _ in 0..64 {
+            let Ok(Some(m)) = p.sock.recv(buf) else { return };
+            if show {
+                debug!("ssmping request from {}, length {}", m.src, m.len);
+            }
+            if m.len == 0 || buf[0] != b'Q' {
+                continue;
+            }
+            p.requests += 1;
+            buf[0] = b'A';
+            let src = m.dst.filter(|d| !d.is_multicast()).or(Some(a).filter(|a| !a.is_unspecified()));
+            for to in [m.src, SocketAddr::new(group, m.src.port())] {
+                if let Err(e) = p.sock.send(&buf[..m.len], to, SendOpt { src, ifindex: 0, ttl: Some(64) }) {
+                    if show {
+                        debug!("ssmping answer to {to}: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- For `show` ----
+
+    /// The sockets for the kernel's messages and for PIM.
+    pub fn descriptors(&self) -> (i32, i32) {
+        (self.mroute.as_ref().map_or(-1, |m| m.1.fd()), self.pim.as_ref().map_or(-1, |p| p.1.fd()))
+    }
+    pub fn vif_count(&self, vif: u8) -> Option<[u64; 4]> {
+        self.mroute.as_ref()?.1.vif_count(vif)
+    }
+    /// Socket and age in seconds of a membership.
+    pub fn join_info(&self, ifindex: u32, group: IpAddr, source: Option<IpAddr>) -> Option<(i32, u64)> {
+        self.joins.get(&(ifindex, group, source)).map(|j| (j.0.fd(), j.1.elapsed().as_secs()))
+    }
+    /// Our end and the other of a connection.
+    pub fn msdp_addrs(&self, peer: IpAddr) -> Option<(SocketAddr, SocketAddr)> {
+        let s = &self.conns.get(&peer)?.sock;
+        Some((s.local_addr().ok()?, s.peer_addr().ok()?))
     }
 
     pub fn accept(&mut self) -> Option<(Sock, IpAddr, IpAddr)> {
@@ -438,7 +519,7 @@ impl Io for IoRef {
             return Ok(());
         }
         let s = Sock::udp(k.shared.v6).and_then(|s| kernel::join(s.fd(), ifindex, group, source).map(|_| s));
-        k.joins.insert(key, s.map_err(|e| e.to_string())?);
+        k.joins.insert(key, (s.map_err(|e| e.to_string())?, Instant::now()));
         Ok(())
     }
 
@@ -498,6 +579,12 @@ impl Io for IoRef {
         self.0.borrow_mut().conns.remove(&peer);
     }
 
+    fn ntp_time(&mut self) -> u32 {
+        let t = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+        // Seconds since 1900, 16 bits; and fractions, 16 bits.
+        let s = t.as_secs().wrapping_add(2_208_988_800) as u32;
+        s << 16 | ((t.subsec_nanos() as u64) << 16).div_euclid(1_000_000_000) as u32
+    }
     fn log(&mut self, message: &str) {
         info!("{message}");
     }

@@ -85,7 +85,7 @@ impl Engine {
         if let Some(v) = self.active().find(|v| v.is_mine(a)) {
             return Rpf { vif: Some(v.vif), connected: true, ..Rpf::default() };
         }
-        let Some(r) = self.routes.get(&a).and_then(|t| t.route.as_ref()) else {
+        let Some(r) = self.best_route(a, group) else {
             // Do not wait for the RIB if the source is next to us.
             let v = self.active().find(|v| v.on_link(a));
             return v.map_or(Rpf::default(), |v| Rpf { vif: Some(v.vif), neighbor: self.neighbor_with(v.vif, a), connected: true, ..Rpf::default() });
@@ -119,6 +119,60 @@ impl Engine {
         good[i]
     }
 
+    /// The best static route for multicast (`ip mroute PREFIX NEXTHOP`) that works.
+    fn mrib_lookup(&self, a: IpAddr) -> Option<Route> {
+        for len in (0..=if self.v6 { 128 } else { 32 }).rev() {
+            let Some(hops) = self.conf.mrib.get(&rib_api::Prefix::new(a, len)) else { continue };
+            let l: Vec<(NextHop, u8, u32)> = hops.iter().filter_map(|(h, (distance, metric))| {
+                let l = self.links.values().filter(|l| l.up).find(|l| match h {
+                    MribHop::Interface(n) => l.name == *n,
+                    MribHop::Gateway(g) => l.addrs.iter().any(|(x, len, _)| x != g && rib_api::Prefix::new(*x, *len).contains(*g)),
+                })?;
+                let gateway = if let MribHop::Gateway(g) = h { Some(*g) } else { None };
+                Some((NextHop { gateway, ifindex: l.ifindex }, *distance, *metric))
+            }).collect();
+            if let Some(distance) = l.iter().map(|x| x.1).min() {
+                let l: Vec<_> = l.into_iter().filter(|x| x.1 == distance).collect();
+                return Some(Route { metric: l[0].2, nexthops: l.into_iter().map(|x| x.0).collect(), connected: false, distance, prefix_len: len });
+            }
+        }
+        None
+    }
+    /// Next hops of static multicast routes to an address.
+    pub fn mrib_route(&self, a: IpAddr) -> Vec<NextHop> {
+        self.mrib_lookup(a).map_or(vec![], |r| r.nexthops)
+    }
+
+    /// `rpf-lookup-mode` for a source or RP, and group. Rules with both lists come
+    /// first, then those for groups, then those for sources.
+    fn lookup_mode(&self, a: IpAddr, g: IpAddr) -> RpfMode {
+        let fits = |list: &str, a: IpAddr| list.is_empty() || !a.is_unspecified() && self.permits(list, a);
+        let l = self.conf.rpf_modes.iter().filter(|((gl, sl), _)| fits(gl, g) && fits(sl, a));
+        l.min_by_key(|((gl, sl), _)| (gl.is_empty(), sl.is_empty())).map_or(RpfMode::default(), |x| *x.1)
+    }
+
+    fn best_route(&self, a: IpAddr, group: IpAddr) -> Option<std::borrow::Cow<'_, Route>> {
+        use std::borrow::Cow::*;
+        let uni = self.routes.get(&a).and_then(|t| t.route.as_ref());
+        if self.conf.mrib.is_empty() && self.conf.rpf_modes.is_empty() {
+            return uni.map(Borrowed);
+        }
+        let mut multi = self.mrib_lookup(a);
+        // Subnets of ours are in both tables.
+        if let Some(u) = uni.filter(|u| u.connected && multi.as_ref().is_none_or(|m| m.prefix_len <= u.prefix_len)) {
+            multi = Some(u.clone());
+        }
+        let known = uni.filter(|u| !u.nexthops.is_empty());
+        let multi = match (self.lookup_mode(a, group), multi, known) {
+            (RpfMode::UnicastOnly, ..) => None,
+            (RpfMode::MulticastOnly, m, _) => return m.map(Owned).or(uni.map(|_| Owned(Route::default()))),
+            (RpfMode::LowerDistance, Some(m), Some(u)) if m.distance > u.distance => None,
+            (RpfMode::LongerPrefix, Some(m), Some(u)) if m.prefix_len < u.prefix_len => None,
+            (_, m, _) => m,
+        };
+        multi.map(Owned).or(uni.map(Borrowed))
+    }
+
     /// After routes, neighbors or interfaces changed: mark the entries concerned.
     pub(super) fn scan_rpf(&mut self) {
         let all = std::mem::take(&mut self.all_changed);
@@ -126,6 +180,12 @@ impl Engine {
         if !all && changed.is_empty() {
             return;
         }
+        if all {
+            self.vxlan_sync();
+            self.statics_sync();
+        }
+        self.ops.scans += 1;
+        self.ops.scan_at = self.now;
         let dirty = &mut self.dirty;
         for (g, e) in &mut self.groups {
             if all || e.rp.is_some_and(|r| changed.contains(&r)) {

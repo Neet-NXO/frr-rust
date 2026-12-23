@@ -15,17 +15,17 @@ pub struct Assert {
 }
 
 /// Which interfaces the conditions of the state machine hold for.
-struct Conditions {
+pub struct Conditions {
     /// CouldAssert
-    could: VifSet,
+    pub could: VifSet,
     /// AssertTrackingDesired
-    tracking: VifSet,
+    pub tracking: VifSet,
     /// Our metric where `could` holds.
-    metric: Metric,
+    pub metric: Metric,
 }
 
 impl Engine {
-    fn conditions(&self, s: Option<IpAddr>, g: IpAddr) -> Conditions {
+    pub fn conditions(&self, s: Option<IpAddr>, g: IpAddr) -> Conditions {
         let none = Conditions { could: 0, tracking: 0, metric: Metric::INFINITE };
         let Some(e) = self.groups.get(&g) else { return none };
         if let (Kind::Dense, Some(s)) = (e.kind, s) {

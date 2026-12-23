@@ -26,7 +26,7 @@ impl Engine {
         if !x.conf.pim || x.conf.passive || x.link.loopback {
             return;
         }
-        let secondary = |a: &IpAddr| *a != x.addr && (a.is_ipv6() == self.v6 || self.conf.v6_secondary) && !is_link_local(a) && !a.is_loopback();
+        let secondary = |a: &IpAddr| *a != x.addr && (a.is_ipv6() == self.v6 || !self.v6 && self.conf.v6_secondary) && !is_link_local(a) && !a.is_loopback();
         let h = Hello {
             holdtime: Some(holdtime.unwrap_or(x.conf.holdtime())),
             lan_delay: Some((x.conf.propagation_delay, x.conf.override_interval, false)),
@@ -190,7 +190,7 @@ impl Engine {
     }
 
     /// Propagation delay and override interval in use on the link.
-    fn lan_delay(&self, v: u8) -> (Ms, Ms) {
+    pub fn lan_delay(&self, v: u8) -> (Ms, Ms) {
         let Some(x) = self.vif(v) else { return (500, 2500) };
         let mut d = (x.conf.propagation_delay, x.conf.override_interval);
         for n in x.neighbors.values() {

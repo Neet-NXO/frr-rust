@@ -22,7 +22,7 @@ cp "$(command -v ip)" "$(command -v bridge)" "$(command -v nft)" "$prog" "$root/
 # Not that of busybox, which prefers its own `ip`.
 cp "$(command -v dash)" "$root/bin/sh"
 for f in "$root"/bin/{sh,ip,bridge,nft} "$root/bin/$(basename "$prog")"; do
-    ldd "$f" | grep -o '/[^ ]*' | while read -r l; do mkdir -p "$root$(dirname "$l")"; [ -e "$root$l" ] || cp -L "$l" "$root$l"; done
+    ldd "$f" | grep -o '/[^ ]*' | while read -r l; do mkdir -p "$root$(dirname "$l")"; [ -e "$root$l" ] || cp -L "$l" "$root$l"; done || true
 done
 users=
 if [ -n "${VMTEST_FRR:-}" ]; then
@@ -33,7 +33,7 @@ if [ -n "${VMTEST_FRR:-}" ]; then
     [ ! -d "$VMTEST_FRR/share/yang" ] || cp -r "$VMTEST_FRR/share/yang" "$root$VMTEST_FRR/share/"
     find "$root$VMTEST_FRR" -type f \( -path '*bin/*' -o -name '*.so*' \) -exec strip --strip-debug {} + 2>/dev/null || true
     for f in "$root$VMTEST_FRR"/{bin,sbin}/* "$root$VMTEST_FRR"/lib/*.so; do
-        ldd "$f" | grep -o '/[^ ]*' | grep -v "^$VMTEST_FRR" | while read -r l; do mkdir -p "$root$(dirname "$l")"; [ -e "$root$l" ] || cp -L "$l" "$root$l"; done
+        ldd "$f" | grep -o '/[^ ]*' | grep -v "^$VMTEST_FRR" | while read -r l; do mkdir -p "$root$(dirname "$l")"; [ -e "$root$l" ] || cp -L "$l" "$root$l"; done || true
     done
     users='mkdir -p /var/run /var/lib/frr /var/tmp; chown 92:92 /var/lib/frr
 echo "root:x:0:0::/:/bin/sh

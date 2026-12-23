@@ -66,6 +66,8 @@ pub struct Vrf {
     pub e: Engine,
     pub kern: Rc<RefCell<Kern>>,
     pub id: VrfId,
+    /// What `clear ip mroute count` has set to zero.
+    pub cleared: crate::show::Cleared,
 }
 
 pub struct Pim<const V6: bool> {
@@ -113,7 +115,7 @@ impl<const V6: bool> Pim<V6> {
             let mut e = Engine::new(V6, self.seed, Box::new(IoRef(kern.clone())), Box::new(lists));
             e.now = self.ms(Instant::now());
             e.configure(self.conf.effective(name));
-            self.vrfs.insert(name.into(), Vrf { e, kern, id });
+            self.vrfs.insert(name.into(), Vrf { e, kern, id, cleared: Default::default() });
             let ifs: Vec<u32> = self.ifaces.ifs.values().filter(|i| i.vrf == id).map(|i| i.ifindex).collect();
             ifs.into_iter().for_each(|i| self.sync_link(i));
         }
@@ -150,7 +152,11 @@ impl<const V6: bool> Pim<V6> {
             warn!("{e}");
         }
         let a = &v.e.conf.autorp;
-        v.kern.borrow_mut().listen_autorp([a.discovery, a.mapping.is_some()]);
+        let mut k = v.kern.borrow_mut();
+        k.listen_autorp([a.discovery, a.mapping.is_some()]);
+        if k.pings.len() != v.e.conf.ssmpingd.len() || k.pings.keys().any(|a| !v.e.conf.ssmpingd.contains(a)) {
+            k.listen_ssmping(&v.e.conf.ssmpingd);
+        }
     }
 
     fn raw_packets(v: &mut Vrf, src: Source, buf: &mut [u8]) {
@@ -376,6 +382,7 @@ impl<const V6: bool> Protocol for Pim<V6> {
                         }
                     }
                 }
+                Source::Ping(a) => v.kern.borrow_mut().ssmping(a, &mut self.buf),
                 Source::Msdp(peer) => Self::msdp(v, peer, &mut self.buf),
                 s => Self::raw_packets(v, s, &mut self.buf),
             }
@@ -405,6 +412,11 @@ impl<const V6: bool> Protocol for Pim<V6> {
                 return Ok(());
             }
             e => return e,
+        }
+        if let (Some(cmd), Some(i)) = (line.line.strip_prefix("ip igmp generate-query-once"), line.parent(0).and_then(|p| p.split(' ').nth(1))) {
+            let version = cmd.trim().strip_prefix("version").and_then(|v| v.trim().parse().ok());
+            let done = self.vrfs.values_mut().any(|v| v.e.gm_query_once(i, version));
+            return if done { Ok(()) } else { Err(CmdError::Failed(format!("IGMP/PIM is not enabled on the interface {i}"))) };
         }
         match self.conf.configure(V6, line)? {
             Changed::Vrf(v) => drop(self.changed_vrfs.insert(v)),

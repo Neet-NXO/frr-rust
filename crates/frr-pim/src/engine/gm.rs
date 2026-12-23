@@ -11,7 +11,7 @@ pub struct GmSource {
     pub until: Ms,
     pub since: Ms,
     /// Queries about it still to be sent.
-    queries: u8,
+    pub queries: u8,
     told: Option<Member>,
 }
 
@@ -26,7 +26,7 @@ pub struct GmGroup {
     /// Hosts that speak an old version are present until then, by version.
     old: [Ms; 3],
     /// Group-specific queries still to be sent, and when to send the next.
-    queries: u8,
+    pub queries: u8,
     pub query_at: Ms,
     pub last_reporter: Option<IpAddr>,
     told: bool,
@@ -43,16 +43,22 @@ impl GmGroup {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GmStats {
     /// By version.
-    pub queries: [u32; 4],
+    /// By version, and kind: general, of a group, of a group and sources.
+    pub queries: [[u32; 3]; 4],
+    /// Queries that ask routers not to act.
+    pub suppressed: u32,
     pub reports: [u32; 4],
     pub leaves: u32,
-    pub queries_sent: [u32; 4],
+    pub queries_sent: [[u32; 3]; 4],
+    pub received: u32,
+    pub no_alert: u32,
     pub groups_peak: u32,
     pub sources_peak: u32,
     pub bad_checksum: u32,
     pub unsupported: u32,
     pub mtrace_query: u32,
     pub mtrace_response: u32,
+    pub joins_sent: u32,
     pub joins_failed: u32,
 }
 
@@ -64,7 +70,8 @@ pub struct GmIf {
     pub querier: Option<IpAddr>,
     pub other_until: Ms,
     pub query_at: Ms,
-    startup: u8,
+    /// Queries to come at the shorter interval.
+    pub startup: u8,
     pub since: Ms,
     pub stats: GmStats,
     /// Memberships passed on to this interface from the others (IGMP proxy).
@@ -102,6 +109,10 @@ impl GmConfig {
     pub fn other_querier(&self) -> Ms {
         self.robustness as Ms * self.query() + self.response() / 2
     }
+}
+
+fn kind(group: bool, sources: &[IpAddr]) -> usize {
+    group as usize + (group && !sources.is_empty()) as usize
 }
 
 impl Engine {
@@ -167,7 +178,10 @@ impl Engine {
                 continue;
             }
             match self.io.host_join(i, *g, *s, true) {
-                Ok(()) => drop(now.insert((*g, *s))),
+                Ok(()) => {
+                    m.stats.joins_sent += 1;
+                    now.insert((*g, *s));
+                }
                 Err(e) => {
                     m.stats.joins_failed += 1;
                     self.last_error = Some(format!("{}: cannot join {g}: {e}", x.link.name));
@@ -327,18 +341,27 @@ impl Engine {
         let v6 = self.v6;
         let x = self.vif_mut(v).expect("exists");
         if x.conf.igmp.require_router_alert && !router_alert {
+            x.gm.as_mut().expect("checked").stats.no_alert += 1;
             return;
+        }
+        if !v6 && super::mtrace::is_mtrace(data) {
+            let st = &mut x.gm.as_mut().expect("checked").stats;
+            st.received += 1;
+            *(if data[0] == gm::IGMP_MTRACE_QUERY { &mut st.mtrace_query } else { &mut st.mtrace_response }) += 1;
+            return self.mtrace_packet(v, src, dst, data);
         }
         let newest = x.conf.igmp.newest(v6);
         let mine = x.is_mine(src);
         let st = &mut x.gm.as_mut().expect("checked").stats;
+        st.received += 1;
         let Some(m) = Gm::decode(src, dst, data) else {
             st.unsupported += 1;
             return;
         };
         match m {
             Gm::Query(q) => {
-                st.queries[q.version as usize & 3] += 1;
+                st.queries[q.version as usize & 3][kind(!q.group.is_unspecified(), &q.sources)] += 1;
+                st.suppressed += q.suppress as u32;
                 if !mine {
                     self.gm_query_received(v, src, q);
                 }
@@ -535,6 +558,7 @@ impl Engine {
         let c = &x.conf.igmp;
         let all: IpAddr = if v6 { Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1).into() } else { Ipv4Addr::new(224, 0, 0, 1).into() };
         let any: IpAddr = if v6 { Ipv6Addr::UNSPECIFIED.into() } else { Ipv4Addr::UNSPECIFIED.into() };
+        let k = kind(g.is_some(), &sources);
         let q = Query {
             version,
             group: g.unwrap_or(any),
@@ -546,7 +570,7 @@ impl Engine {
         };
         let dst = g.unwrap_or(all);
         let to = SendTo { ifindex: x.link.ifindex, src: x.addr, dst, proto: if v6 { gm::ICMPV6 } else { gm::IGMP }, ttl: 1 };
-        x.gm.as_mut().expect("checked").stats.queries_sent[version as usize & 3] += 1;
+        x.gm.as_mut().expect("checked").stats.queries_sent[version as usize & 3][k] += 1;
         let b = Gm::Query(q).encode(to.src, dst);
         self.io.send(to, &b);
     }

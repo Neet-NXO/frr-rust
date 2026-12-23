@@ -134,11 +134,11 @@ impl Entry {
     fn new(now: Ms) -> Entry {
         Entry { since: now, changed: now, ..Entry::default() }
     }
-    pub(super) fn join_set(&self) -> VifSet {
+    pub fn join_set(&self) -> VifSet {
         self.joins.iter().fold(0, |s, d| s | bit(d.vif))
     }
     /// Interfaces where an Assert was lost.
-    pub(super) fn losers(&self) -> VifSet {
+    pub fn losers(&self) -> VifSet {
         self.asserts.iter().filter(|a| !a.won).fold(0, |s, a| s | bit(a.vif))
     }
     fn winners(&self) -> VifSet {
@@ -148,7 +148,7 @@ impl Entry {
         self.asserts.iter().find(|a| Some(a.vif) == v && !a.won).map(|a| a.winner)
     }
     /// Where local members are ours to serve.
-    fn responsible(&self, dr: VifSet) -> VifSet {
+    pub fn responsible(&self, dr: VifSet) -> VifSet {
         dr & !self.losers() | self.winners()
     }
     fn deadline(&self) -> Ms {
@@ -209,7 +209,11 @@ impl Sg {
     }
     fn deadline(&self) -> Ms {
         let d = self.rpt.iter().map(down_deadline);
-        d.chain([self.e.deadline(), self.rpt_at, self.kat, self.idle, self.poll_at, self.reg_at, self.registered]).chain(self.dm.iter().flat_map(|d| d.deadline())).filter(|t| *t != 0).min().unwrap_or(0)
+        d.chain([self.e.deadline(), self.rpt_at, self.kat, self.idle, self.poll_at, self.reg_at, self.registered]).chain(self.dm.iter().flat_map(|d| d.deadline())).filter(|t| *t != 0 && *t != Ms::MAX).min().unwrap_or(0)
+    }
+    /// As if the source had never sent.
+    pub(super) fn forget(&mut self) {
+        (self.kat, self.idle, self.registered, self.native, self.spt) = (0, 0, 0, false, false);
     }
     pub(super) fn is_empty(&self) -> bool {
         self.e.is_empty() && self.exclude == 0 && self.rpt.is_empty() && self.kat == 0 && self.idle == 0 && !self.msdp
@@ -423,6 +427,12 @@ impl Engine {
             return;
         }
         e.mfc = mfc;
+        let (n, at) = if mfc.is_some() { (&mut self.ops.mfc_adds, &mut self.ops.mfc_add_at) } else { (&mut self.ops.mfc_dels, &mut self.ops.mfc_del_at) };
+        *n += 1;
+        *at = self.now;
+        if self.fixed.contains_key(&(src, g)) {
+            return;
+        }
         match mfc {
             Some((iif, oifs)) => {
                 if let Err(x) = self.io.mfc_set(src, g, iif, oifs) {
@@ -468,6 +478,7 @@ impl Engine {
             Some(rp) if !e.rp_is_me => self.rpf(rp, g, &e.rpf),
             _ => Rpf::default(),
         };
+        self.ops.lookups += 1;
         let e = self.groups.get_mut(&g).expect("exists");
         let mut changed = e.rpf != rpf;
         e.rpf = rpf;
@@ -529,6 +540,7 @@ impl Engine {
     fn recompute_sg(&mut self, s: IpAddr, g: IpAddr) {
         let Some(x) = self.find(s, g) else { return };
         let rpf = self.rpf(s, g, &x.rpf);
+        self.ops.lookups += 1;
         let dr = self.dr_set;
         let x = self.find_mut(s, g).expect("exists");
         if x.rpf.vif != rpf.vif {

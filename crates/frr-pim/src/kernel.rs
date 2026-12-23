@@ -23,6 +23,8 @@ const MRT_DEL_MFC_PROXY: i32 = 211;
 const VIFF_REGISTER: u8 = 4;
 const VIFF_USE_IFINDEX: u8 = 8;
 const MIFF_REGISTER: u8 = 1;
+/// The same numbers for IPv6.
+const SIOCGETVIFCNT: u64 = 0x89e0;
 const SIOCGETSGCNT: u64 = 0x89e1;
 const ICMP6_FILTER: i32 = 1;
 
@@ -328,6 +330,20 @@ impl MRoute {
             get(&mut r as *mut _ as *mut _).then_some(())?;
             ok(r.packets, r.bytes, r.wrong_if)
         }
+    }
+
+    /// Packets in and out, bytes in and out of an interface.
+    pub fn vif_count(&self, vif: u8) -> Option<[u64; 4]> {
+        // struct sioc_vif_req and sioc_mif_req6 are alike.
+        #[repr(C)]
+        struct Req {
+            vif: u16,
+            n: [libc::c_ulong; 4],
+        }
+        let mut r = Req { vif: vif as u16, n: [0; 4] };
+        let ok = unsafe { libc::ioctl(self.fd(), SIOCGETVIFCNT as _, &mut r as *mut Req) } == 0;
+        #[allow(clippy::useless_conversion)]
+        ok.then(|| r.n.map(u64::from))
     }
 
     /// Tell upcalls from IGMP packets, which come through the same socket.
