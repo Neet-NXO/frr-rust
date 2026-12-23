@@ -8,6 +8,7 @@ pub mod conf;
 pub mod engine;
 mod flood;
 mod gr;
+pub mod lfa;
 pub mod lsa;
 pub mod mib;
 pub mod module;

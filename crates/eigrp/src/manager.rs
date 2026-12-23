@@ -291,6 +291,13 @@ impl Protocol for Manager {
     type Input = ();
     const NAME: &'static str = "eigrp";
     const COMMANDS: &'static [Command] = COMMANDS;
+    const MIB: Option<&'static [u32]> = Some(crate::mib::ROOT);
+
+    fn mib(&self, now: Instant, o: &mut proto_rt::mib::Objects) {
+        for ((_, vrf), r) in &self.running {
+            r.engine.mib(vrf, now, o);
+        }
+    }
 
     fn wants(l: &ConfigLine) -> bool {
         Config::wants(l) || (l.path.is_empty() && l.words().1.starts_with(&["debug", "eigrp"]))

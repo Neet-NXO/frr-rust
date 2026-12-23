@@ -39,7 +39,7 @@ pub struct Config {
 
 fn interval(ms: &str) -> Result<u16, CmdError> {
     let ms: u16 = num(ms, 10, 40950)?;
-    if !ms.is_multiple_of(10) {
+    if ms % 10 != 0 {
         return Err("Value must be a multiple of 10".into());
     }
     Ok(ms / 10)

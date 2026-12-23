@@ -286,6 +286,8 @@ impl Engine {
         let Some(levels) = self.circuits.get(&i).and_then(|c| c.adjs.get(&key)).map(|a| a.levels) else { return };
         self.log_adj(i, &key.1, levels, "Up", "");
         self.sync_bfd(i);
+        // Backups take over until there are new paths.
+        self.rib_dirty = true;
         // The attached bit at level 1 depends on level 2.
         self.changed(if levels & L2 != 0 { L12 } else { levels });
         self.spf_levels(levels);
@@ -317,6 +319,8 @@ impl Engine {
         let Some(levels) = self.circuits.get(&i).and_then(|c| c.adjs.get(&key)).map(|a| a.levels) else { return };
         self.log_adj(i, &key.1, levels, "Down", why);
         self.sync_bfd(i);
+        // Backups take over until there are new paths.
+        self.rib_dirty = true;
         // The attached bit at level 1 depends on level 2.
         self.changed(if levels & L2 != 0 { L12 } else { levels });
         self.spf_levels(levels);

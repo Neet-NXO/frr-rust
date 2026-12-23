@@ -1,3 +1,4 @@
+use crate::mib::{Objects, Snapshot};
 use module_api::{CmdError, Command, ConfigLine, Context, Instance, Module, Stop, Subscription};
 use rib_api::{EventSink, RibEvent};
 use std::io::{self, Write};
@@ -58,7 +59,14 @@ pub trait Protocol: Sized + 'static {
     fn command(&mut self, line: &str, now: Instant) -> Result<String, CmdError>;
     /// Say goodbye to neighbors. Dropped afterwards.
     fn stop(&mut self, _why: Stop, _now: Instant) {}
+
+    /// The subtree of SNMP that [`Protocol::mib`] fills.
+    const MIB: Option<&'static [u32]> = None;
+    fn mib(&self, _now: Instant, _o: &mut Objects) {}
 }
+
+/// Objects of SNMP by their numbers.
+pub type Rows = std::collections::BTreeMap<Vec<u32>, module_api::snmp::Value>;
 
 enum Msg<I> {
     Rib(RibEvent),
@@ -66,6 +74,7 @@ enum Msg<I> {
     Configure(Vec<ConfigLine>, Sender<Vec<Result<(), CmdError>>>),
     Command(String, Sender<Result<String, CmdError>>),
     Config(Sender<String>),
+    Mib(Sender<Objects>),
     Stop(Stop, Sender<()>),
 }
 
@@ -131,7 +140,7 @@ impl<I: Send + 'static> Handle<I> {
 /// Starts the protocol's thread when it is first needed.
 pub struct Lazy<P: Protocol> {
     ctx: Context,
-    running: Mutex<Option<Handle<P::Input>>>,
+    running: Arc<Mutex<Option<Handle<P::Input>>>>,
     stopped: AtomicBool,
     keep: Mutex<Vec<Subscription>>,
 }
@@ -140,7 +149,7 @@ impl<P: Protocol> Lazy<P> {
     pub fn new(ctx: Context) -> Arc<Lazy<P>> {
         Arc::new(Lazy {
             ctx,
-            running: Mutex::new(None),
+            running: Arc::default(),
             stopped: AtomicBool::new(false),
             keep: Mutex::default(),
         })
@@ -224,6 +233,18 @@ impl<P: Protocol> Instance for Lazy<P> {
             None => P::idle_command(line),
         };
         Ok(out.write_all(r?.as_bytes())?)
+    }
+    fn mib(&self) -> Option<Arc<dyn module_api::snmp::Mib>> {
+        let running = self.running.clone();
+        let take = move || {
+            let h = running.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            h.and_then(|h| h.ask(Msg::Mib)).unwrap_or_default().0
+        };
+        Some(Arc::new(Snapshot {
+            root: P::MIB?,
+            take,
+            last: Mutex::default(),
+        }))
     }
     fn stop(&self, why: Stop) {
         self.stopped.store(true, Ordering::Release);
@@ -324,6 +345,11 @@ fn run<P: Protocol>(p: &mut P, rx: Receiver<Msg<P::Input>>, waker: &Waker) {
                         }
                         Msg::Command(line, tx) => drop(tx.send(p.command(&line, now))),
                         Msg::Config(tx) => drop(tx.send(p.running_config())),
+                        Msg::Mib(tx) => {
+                            let mut o = Objects::default();
+                            p.mib(now, &mut o);
+                            let _ = tx.send(o);
+                        }
                         Msg::Stop(why, tx) => {
                             p.stop(why, now);
                             let _ = tx.send(());

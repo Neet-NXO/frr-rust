@@ -10,6 +10,7 @@ pub mod cfg;
 pub mod cksum;
 pub mod graph;
 pub mod inst;
+pub mod lfa;
 pub mod mib;
 pub mod rt;
 pub mod sock;

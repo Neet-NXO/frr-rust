@@ -1,12 +1,12 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
 edition = "2021"
 license = "MIT"
 version = "0.1.0"
-rust-version = "1.82"
+rust-version = "1.85" # what Debian 13 has
 
 [profile.release]
 opt-level = 3

@@ -4,6 +4,7 @@ pub mod config;
 pub mod dual;
 pub mod engine;
 pub mod manager;
+mod mib;
 pub mod packet;
 pub mod show;
 #[cfg(test)]

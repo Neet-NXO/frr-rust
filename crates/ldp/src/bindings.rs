@@ -174,6 +174,7 @@ impl Ldp {
 
     /// Bring everything about a prefix in line with the current state.
     pub(crate) fn update(&mut self, p: Prefix, now: Instant) {
+        self.remote.touch(&p);
         let v6 = p.is_ipv6();
         let Some(mut b) = self.lib.map.remove(&p) else {
             return;

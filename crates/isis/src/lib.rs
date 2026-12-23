@@ -4,6 +4,7 @@ mod adj;
 pub mod conf;
 pub mod engine;
 mod flood;
+pub mod lfa;
 mod lsptext;
 pub mod mib;
 pub mod module;

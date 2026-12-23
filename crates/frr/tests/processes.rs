@@ -613,7 +613,9 @@ fn free_port() -> u16 {
     loop {
         let n = std::process::id() * 7 + N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let p = 20_000 + (n % 10_000) as u16;
-        if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
+        // Not by listening there: a process that another test is just starting would inherit
+        // the socket, and keep the port busy until it runs its own program.
+        if std::net::TcpStream::connect(("127.0.0.1", p)).is_err() {
             return p;
         }
     }

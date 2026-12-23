@@ -54,7 +54,7 @@ impl Engine {
             // The kernel forwards those that are for others.
             return;
         }
-        let Some(h) = header(b).filter(|_| checksum(b) == 0 && (b.len() - HEADER).is_multiple_of(BLOCK)) else { return };
+        let Some(h) = header(b).filter(|_| checksum(b) == 0 && (b.len() - HEADER) % BLOCK == 0) else { return };
         let done = (b.len() - HEADER) / BLOCK;
         if done > MAX_HOPS || dst.is_multicast() && !is_link_scope(&dst) {
             return;
