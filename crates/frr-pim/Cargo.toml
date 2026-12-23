@@ -1,0 +1,14 @@
+[package]
+name = "frr-pim"
+description = "PIM-SM/SSM/DM, IGMP, MLD, BSR, Auto-RP and MSDP (the pimd and pim6d parts of FRR)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+rib-api = { path = "../rib-api" }
+bfd-api = { path = "../bfd-api" }
+libc = "0.2"
+
+[dev-dependencies]
+zebra = { path = "../zebra" }
