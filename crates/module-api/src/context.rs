@@ -1,8 +1,7 @@
 use crate::{RibService, Services};
-use rib_api::{EventSink, Proto, RibClient, RibClosed, RouteBatch, Subscription, VrfId};
+use rib_api::{EventSink, Proto, RibClient, RibClosed};
 use std::cell::{Cell, RefCell};
 use std::io;
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, PoisonError, Weak};
@@ -117,12 +116,13 @@ impl Context {
 
     /// Connect to the RIB. See [`EventSink`] for what the sink must not do.
     /// If the RIB restarts, so do all modules; nothing needs to be done about it.
-    pub fn connect_rib(&self, proto: Proto, sink: EventSink) -> Result<Box<dyn RibClient>, RibClosed> {
+    /// Dropping the last clone withdraws the routes.
+    pub fn connect_rib(&self, proto: Proto, sink: EventSink) -> Result<Arc<dyn RibClient>, RibClosed> {
         let c: Arc<dyn RibClient> = Arc::from(self.services().get::<dyn RibService>().ok_or(RibClosed)?.connect(proto, sink)?);
         let mut r = self.0.ribs.lock().unwrap_or_else(PoisonError::into_inner);
         r.retain(|c| c.strong_count() > 0);
         r.push(Arc::downgrade(&c));
-        Ok(Box::new(Tracked(c)))
+        Ok(c)
     }
 
     /// For the host, before a restart. See [`RibClient::hold_routes`].
@@ -180,30 +180,6 @@ impl Context {
         let mut t = self.0.threads.lock().unwrap_or_else(PoisonError::into_inner);
         t.retain(|h| !h.is_finished());
         t.iter().map(|h| h.thread().name().unwrap_or("?").to_string()).collect()
-    }
-}
-
-/// The module owns the connection, the context only knows it.
-struct Tracked(Arc<dyn RibClient>);
-
-impl RibClient for Tracked {
-    fn submit(&self, b: RouteBatch) -> Result<(), RibClosed> {
-        self.0.submit(b)
-    }
-    fn subscribe(&self, s: Subscription) -> Result<(), RibClosed> {
-        self.0.subscribe(s)
-    }
-    fn track_nexthop(&self, vrf: VrfId, a: IpAddr) -> Result<(), RibClosed> {
-        self.0.track_nexthop(vrf, a)
-    }
-    fn untrack_nexthop(&self, vrf: VrfId, a: IpAddr) -> Result<(), RibClosed> {
-        self.0.untrack_nexthop(vrf, a)
-    }
-    fn flush(&self, vrf: Option<VrfId>) -> Result<(), RibClosed> {
-        self.0.flush(vrf)
-    }
-    fn hold_routes(&self, t: Duration) -> Result<(), RibClosed> {
-        self.0.hold_routes(t)
     }
 }
 
