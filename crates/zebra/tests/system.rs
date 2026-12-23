@@ -1516,6 +1516,36 @@ fn crashing_client() {
     std::thread::sleep(Duration::from_secs(60));
 }
 
+/// The interface of a VRRP backup stays down whoever ends, until told otherwise.
+#[test]
+fn protodown_outlives_its_owner() {
+    if !isolate() || !have("macvlan", ip_ok("link add probe0 type veth peer probe1") && ip_ok("link add link probe0 name probe2 type macvlan mode bridge")) {
+        return;
+    }
+    ip("link set probe0 up");
+    ip("link set probe2 up");
+    let i = net_index("probe2");
+    let down = || ip("-d link show probe2").contains("protodown on");
+    let (z, h) = start();
+    let (c, _e) = client(&h, Proto::Vrrp);
+    let (b, _eb) = client(&h, Proto::Bfd);
+    b.set_advertise(i, true).unwrap();
+    c.set_protodown(i, true).unwrap();
+    eventually("down", down);
+    drop((b, c));
+    wait();
+    assert!(down());
+    let (c, _e) = client(&h, Proto::Vrrp);
+    c.sweep().unwrap();
+    drop((c, z, h));
+    wait();
+    assert!(down());
+    let (_z, h) = start();
+    let (c, _e) = client(&h, Proto::Vrrp);
+    c.set_protodown(i, false).unwrap();
+    eventually("up", || !down());
+}
+
 /// Labels from LDP do no harm on a kernel without MPLS.
 #[test]
 fn labels_without_kernel_support() {

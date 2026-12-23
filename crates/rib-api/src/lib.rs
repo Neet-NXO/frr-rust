@@ -139,13 +139,16 @@ pub enum Proto {
     Ldp,
     /// Segment routing policies.
     SrTe,
+    /// These two have no routes.
+    Vrrp,
+    Bfd,
 }
 
 impl Proto {
-    pub const ALL: [Proto; 14] = [
+    pub const ALL: [Proto; 16] = [
         Proto::Kernel, Proto::Connected, Proto::Static, Proto::Bgp, Proto::Ospf, Proto::Ospf6,
         Proto::Isis, Proto::Rip, Proto::Ripng, Proto::Eigrp, Proto::Babel,
-        Proto::Nhrp, Proto::Ldp, Proto::SrTe,
+        Proto::Nhrp, Proto::Ldp, Proto::SrTe, Proto::Vrrp, Proto::Bfd,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -163,6 +166,8 @@ impl Proto {
             Proto::Nhrp => "nhrp",
             Proto::Ldp => "ldp",
             Proto::SrTe => "srte",
+            Proto::Vrrp => "vrrp",
+            Proto::Bfd => "bfd",
         }
     }
 }
@@ -776,6 +781,11 @@ pub trait RibClient: Send + Sync {
     }
 
     /// Hold an interface down (`protodown`), as VRRP does with its virtual ones.
+    ///
+    /// Unlike the rest, this stays when the client or the RIB ends, until it is
+    /// called with `false`: the address of a backup router must not answer just
+    /// because nobody watches over it any more. A new client may release what its
+    /// predecessor has set.
     fn set_protodown(&self, _ifindex: u32, _down: bool) -> Result<(), RibClosed> {
         Ok(())
     }
