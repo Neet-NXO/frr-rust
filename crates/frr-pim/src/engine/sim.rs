@@ -1120,3 +1120,178 @@ fn ring(pointopoint: bool) {
     n.stream(1, s, g, 40);
     smooth(&n.stream(1, s, g, 60), 6);
 }
+
+#[test]
+fn static_entries() {
+    let mut n = Net::new(&[&[1, 2, 3]], |_| ());
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    let e = &mut n.r[0].e;
+    e.configure_if("eth1", |c| {
+        c.mroutes.insert(("eth2".into(), g, Some(s)));
+        c.mroutes.insert(("later".into(), g, Some(s)));
+        c.mroutes.insert(("eth3".into(), ip("239.2.2.2"), None));
+    });
+    n.run(1000);
+    expect(&n.data(1, s, g), &[2]);
+    expect(&n.data(1, ip("10.0.1.7"), ip("239.2.2.2")), &[3]);
+    // Members do not change it.
+    n.member(0, 3, Some(s), g, Member::Include);
+    expect(&n.data(1, s, g), &[2]);
+    n.r[0].e.configure_if("eth1", |c| c.mroutes.clear());
+    n.run(1000);
+    // Now they count.
+    expect(&n.data(1, s, g), &[3]);
+    n.member(0, 3, Some(s), g, Member::None);
+    n.r[0].e.configure_if("eth1", |c| drop(c.mroutes.insert(("eth3".into(), g, Some(s)))));
+    expect(&n.data(1, s, g), &[3]);
+    // The interface goes, and with it the entry.
+    n.r[0].e.link_gone(3);
+    assert!(n.r[0].e.static_routes().next().is_none());
+    n.run(400_000);
+    assert!(n.empty());
+}
+
+#[test]
+fn routes_for_multicast_only() {
+    // Two ways from R1 to R0: links 2 and 3. Unicast uses 2, the shorter one.
+    let mut n = Net::new(&[&[1, 2, 3], &[2, 3, 4]], |_| ());
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("232.1.1.1"));
+    n.member(1, 4, Some(s), g, Member::Include);
+    n.exchange();
+    let used = |n: &Net| n.r[1].e.find(s, g).and_then(|x| x.rpf.vif).map(|v| n.r[1].e.vif_name(v).to_string());
+    let uni = used(&n).unwrap();
+    let other = if uni == "eth2" { "eth3" } else { "eth2" };
+    let hop = |d: u8| BTreeMap::from([(MribHop::Interface(other.into()), (d, 0))]);
+    let set = |n: &mut Net, f: &dyn Fn(&mut Config)| {
+        let mut c = n.r[1].e.conf.clone();
+        f(&mut c);
+        n.r[1].e.configure(c);
+        n.exchange();
+    };
+    let mode = |m: RpfMode| move |c: &mut Config| drop(c.rpf_modes.insert(Default::default(), m));
+    set(&mut n, &|c| drop(c.mrib.insert("10.0.0.0/16".parse().unwrap(), hop(1))));
+    assert_eq!(used(&n).as_deref(), Some(other));
+    n.stream(1, s, g, 3).iter().for_each(|x| expect(x, &[if other == "eth2" { 2 } else { 3 }, 4]));
+    set(&mut n, &mode(RpfMode::UnicastOnly));
+    assert_eq!(used(&n), Some(uni.clone()));
+    // The route of the simulation has length 32 and distance 110.
+    set(&mut n, &mode(RpfMode::LongerPrefix));
+    assert_eq!(used(&n), Some(uni.clone()));
+    set(&mut n, &mode(RpfMode::LowerDistance));
+    assert_eq!(used(&n).as_deref(), Some(other));
+    set(&mut n, &|c| drop(c.mrib.insert("10.0.0.0/16".parse().unwrap(), hop(200))));
+    assert_eq!(used(&n), Some(uni.clone()));
+    set(&mut n, &mode(RpfMode::MulticastOnly));
+    assert_eq!(used(&n).as_deref(), Some(other));
+    set(&mut n, &|c| c.mrib.clear());
+    assert_eq!(used(&n), None);
+    set(&mut n, &|c| c.rpf_modes.clear());
+    assert_eq!(used(&n), Some(uni));
+}
+
+#[test]
+fn traceroute() {
+    let mut n = Net::new(LINE, rp(1));
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.members(4, g, Member::Include);
+    n.stream(1, s, g, 10);
+    let query = |g: IpAddr, id: u8, hops: u8| {
+        let mut b = vec![0x1f, hops, 0, 0];
+        for a in [g, s, ip("10.0.4.100"), ip("10.0.4.100")] {
+            wire::put_ip(&mut b, a);
+        }
+        b.extend([64, 0, 0, id]);
+        let c = wire::checksum(&b);
+        b[2..4].copy_from_slice(&c.to_be_bytes());
+        b
+    };
+    // Follows a query from router to router and returns the answer: for each hop
+    // the incoming, outgoing and previous address, and the last code.
+    let trace = |n: &mut Net, q: Vec<u8>| {
+        let (mut r, mut l, mut q, mut src) = (2, 4, q, ip("10.0.4.100"));
+        loop {
+            n.r[r].e.gm_packet(l, src, ip("224.0.0.2"), true, &q);
+            let sent = std::mem::take(&mut n.r[r].k.borrow_mut().sent);
+            let Some((to, b)) = sent.into_iter().find(|x| x.0.proto == 2) else { return None };
+            assert_eq!(wire::checksum(&b), 0);
+            if b[0] == 0x1e {
+                assert_eq!(to.dst, ip("10.0.4.100"));
+                let hops: Vec<[IpAddr; 3]> = b[24..].chunks(32).map(|c| [4, 8, 12].map(|i| IpAddr::from([c[i], c[i + 1], c[i + 2], c[i + 3]]))).collect();
+                return Some((hops, *b.last().unwrap()));
+            }
+            (src, q, l) = (to.src, b, to.ifindex);
+            r = (0..3).find(|x| Net::addr(l, *x) == to.dst).unwrap();
+        }
+    };
+    let a = Net::addr;
+    let all = vec![[a(3, 2), a(4, 2), a(3, 1)], [a(2, 1), a(3, 1), a(2, 0)], [a(1, 0), a(2, 0), s]];
+    let (hops, code) = trace(&mut n, query(g, 1, 32)).unwrap();
+    assert_eq!((&hops, code), (&all, 0));
+    // The same query again is not answered, and an unknown group ends at once.
+    assert_eq!(trace(&mut n, query(g, 1, 32)), None);
+    assert_eq!(trace(&mut n, query(g, 2, 2)).unwrap().0, all[..2]);
+    assert_eq!(trace(&mut n, query(ip("239.9.9.9"), 3, 32)).unwrap().1, 5);
+    // Without a group, routes alone are followed.
+    assert_eq!(trace(&mut n, query(ip("0.0.0.0"), 4, 32)).unwrap().0, all);
+    // Nonsense does not hurt.
+    for len in 0..60 {
+        let mut b = query(g, 5, 1);
+        b.resize(len, 0x1f);
+        n.r[2].e.gm_packet(4, s, ip("224.0.0.2"), true, &b);
+    }
+}
+
+#[test]
+fn vxlan_tunnels() {
+    // Endpoints are the loopbacks of R0 and R2; R1 is the RP.
+    let mut n = Net::new(LINE, rp(1));
+    n.run(10_000);
+    let g = ip("239.1.1.1");
+    let vtep = |r| Net::addr(LO, r);
+    for r in [0, 2] {
+        let l = Link { ifindex: 500, name: "ipmr-lo".into(), up: true, mtu: 1500, multicast: true, addrs: vec![(ip("192.0.2.1"), 32, None)], ..Link::default() };
+        n.r[r].e.link(l.clone());
+        n.r[r].ifs.push(l);
+        n.r[r].e.vxlan_groups(&[(vtep(r), g)].into());
+    }
+    n.run(20_000);
+    // Without any traffic there are trees from both to both.
+    for (from, to) in [(0, 2), (2, 0)] {
+        let x = n.r[to].e.find(vtep(from), g);
+        assert!(n.r[to].e.find_star(g).unwrap().e.joined && x.is_none());
+        assert!(n.r[1].e.find(vtep(from), g).unwrap().e.joined);
+        assert_ne!(n.r[from].e.find(vtep(from), g).unwrap().e.join_set(), 0);
+    }
+    n.run(1_000_000);
+    assert!(n.r[0].e.find(vtep(0), g).is_some() && n.r[1].e.find(vtep(0), g).is_some());
+    let v = n.r[0].k.borrow().vifs.iter().find(|v| *v.1 == LO).map(|v| *v.0).unwrap();
+    n.seen.clear();
+    n.forward(0, v, vtep(0), g, 16);
+    assert_eq!(n.seen.keys().map(|k| k.0).collect::<Vec<_>>(), [2, 3, 500]);
+    for r in [0, 2] {
+        n.r[r].e.vxlan_groups(&BTreeSet::new());
+    }
+    n.run(1_000_000);
+    assert!(n.empty());
+}
+
+#[test]
+fn clear_commands() {
+    let mut n = Net::new(LINE, rp(1));
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.members(4, g, Member::Include);
+    n.stream(1, s, g, 10);
+    n.r[1].e.clear();
+    assert!(!n.r[1].e.find(s, g).is_some_and(|x| x.kat != 0));
+    smooth(&n.stream(1, s, g, 10), 4);
+    n.r[1].e.neighbors_clear();
+    n.run(10_000);
+    assert!(n.r[1].e.active().filter(|v| !v.link.loopback).all(|v| v.neighbors.len() == 1));
+    expect(n.stream(1, s, g, 5).last().unwrap(), &[2, 3, 4]);
+    n.r[1].e.reinstall();
+    expect(&n.data(1, s, g), &[2, 3, 4]);
+    assert!(n.r[1].e.keep_alive_reset(s, g) && !n.r[1].e.keep_alive_reset(g, g));
+}

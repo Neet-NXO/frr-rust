@@ -11,6 +11,7 @@ filter = { path = "../filter" }
 bfd-api = { path = "../bfd-api" }
 ldp-api = { path = "../ldp-api" }
 zebra = { path = "../zebra" }
+frr-pim = { path = "../frr-pim" }
 libc = "0.2"
 regex = "1"
 mimalloc = { version = "0.1", default-features = false }

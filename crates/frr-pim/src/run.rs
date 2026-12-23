@@ -83,6 +83,8 @@ pub struct Pim<const V6: bool> {
     epoch: Instant,
     /// Of the time zero of the engines, in seconds since 1970.
     pub started: Instant,
+    /// Of the tunnels, which are in the default VRF.
+    vxlan: BTreeSet<(IpAddr, IpAddr)>,
     seed: u64,
     buf: Vec<u8>,
     me: Handle<Input>,
@@ -118,7 +120,18 @@ impl<const V6: bool> Pim<V6> {
             self.vrfs.insert(name.into(), Vrf { e, kern, id, cleared: Default::default() });
             let ifs: Vec<u32> = self.ifaces.ifs.values().filter(|i| i.vrf == id).map(|i| i.ifindex).collect();
             ifs.into_iter().for_each(|i| self.sync_link(i));
+            if id == VrfId::DEFAULT && !self.vxlan.is_empty() {
+                self.sync_vxlan();
+            }
         }
+    }
+
+    fn sync_vxlan(&mut self) {
+        let l = std::mem::take(&mut self.vxlan);
+        if let Some(v) = self.vrf_by_id(VrfId::DEFAULT) {
+            v.e.vxlan_groups(&l);
+        }
+        self.vxlan = l;
     }
 
     /// Tell the engine of an interface's VRF about it, and all others that it is gone.
@@ -282,7 +295,7 @@ impl<const V6: bool> Protocol for Pim<V6> {
 
     fn new(ctx: Context, me: Handle<Input>) -> io::Result<Self> {
         let rib = ctx.connect_rib(Proto::SrTe, me.rib_sink()).map_err(io::Error::other)?;
-        rib.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, ..Default::default() }).map_err(io::Error::other)?;
+        rib.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, vxlan_groups: !V6, ..Default::default() }).map_err(io::Error::other)?;
         let h = me.clone();
         let bfd = ctx.services().watch::<dyn Bfd>(move |b| {
             h.send(Input::Bfd(b));
@@ -301,6 +314,7 @@ impl<const V6: bool> Protocol for Pim<V6> {
             changed_ifs: BTreeSet::new(),
             epoch: now,
             started: now,
+            vxlan: BTreeSet::new(),
             seed: u64::from_ne_bytes(seed),
             buf: vec![0; 1 << 16],
             me,
@@ -330,6 +344,13 @@ impl<const V6: bool> Protocol for Pim<V6> {
             }
             RibEvent::Vrf(v) => self.sync_vrf(&v.name),
             RibEvent::VrfGone { name, .. } => self.sync_vrf(&name),
+            RibEvent::VxlanGroups(l) => {
+                self.vxlan = l.into_iter().filter(|x| x.0.is_ipv6() == V6).collect();
+                if let Some(v) = self.vrf_by_id(VrfId::DEFAULT) {
+                    v.e.advance(t);
+                }
+                self.sync_vxlan();
+            }
             RibEvent::NextHop(n) => {
                 if let Some(v) = self.vrf_by_id(n.vrf) {
                     v.e.advance(t);

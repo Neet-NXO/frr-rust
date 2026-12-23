@@ -93,7 +93,6 @@ fn task(ns: &Ns, mut f: impl FnMut(&AtomicU64) + Send + 'static, setup: impl FnO
 
 const PORT: u16 = 5000;
 
-
 /// Send to a group, ten packets a second.
 fn sender(ns: &Ns, ifname: &str, src: &str, group: &str) -> Task {
     let i = ns.ifindex(ifname);
@@ -179,7 +178,9 @@ fn line() -> Line {
     link((&ns[0], "e1", "10.0.12.1/24 2001:db8:12::1/64"), (&ns[1], "e0", "10.0.12.2/24 2001:db8:12::2/64"));
     link((&ns[1], "e1", "10.0.23.2/24 2001:db8:23::2/64"), (&ns[2], "e0", "10.0.23.3/24 2001:db8:23::3/64"));
     link((&ns[2], "e1", "10.0.3.1/24 2001:db8:3::1/64"), (&h, "eth0", "10.0.3.2/24 2001:db8:3::2/64"));
-    ns[1].sh("ip addr add 10.255.0.2/32 dev lo; ip addr add 2001:db8:ff::2/128 dev lo nodad");
+    for (i, n) in ns.iter().enumerate() {
+        n.sh(&format!("ip addr add 10.255.0.{0}/32 dev lo; ip addr add 2001:db8:ff::{0}/128 dev lo nodad", i + 1));
+    }
     let route = |n: &Ns, dsts: &str, v4: &str, v6: &str| {
         for d in dsts.split(' ') {
             n.sh(&format!("ip route add {d} via {}", if d.contains(':') { v6 } else { v4 }));
@@ -187,21 +188,38 @@ fn line() -> Line {
     };
     route(&s, "default", "10.0.1.1", "");
     route(&h, "default", "10.0.3.1", "");
-    route(&ns[0], "10.255.0.2/32 10.0.3.0/24 10.0.23.0/24 2001:db8:ff::2/128 2001:db8:3::/64 2001:db8:23::/64", "10.0.12.2", "2001:db8:12::2");
-    route(&ns[1], "10.0.1.0/24 2001:db8:1::/64", "10.0.12.1", "2001:db8:12::1");
-    route(&ns[1], "10.0.3.0/24 2001:db8:3::/64", "10.0.23.3", "2001:db8:23::3");
-    route(&ns[2], "10.255.0.2/32 10.0.1.0/24 10.0.12.0/24 2001:db8:ff::2/128 2001:db8:1::/64 2001:db8:12::/64", "10.0.23.2", "2001:db8:23::2");
+    route(&ns[0], "10.255.0.2/32 10.255.0.3/32 10.0.3.0/24 10.0.23.0/24 2001:db8:ff::2/128 2001:db8:ff::3/128 2001:db8:3::/64 2001:db8:23::/64", "10.0.12.2", "2001:db8:12::2");
+    route(&ns[1], "10.255.0.1/32 10.0.1.0/24 2001:db8:ff::1/128 2001:db8:1::/64", "10.0.12.1", "2001:db8:12::1");
+    route(&ns[1], "10.255.0.3/32 10.0.3.0/24 2001:db8:ff::3/128 2001:db8:3::/64", "10.0.23.3", "2001:db8:23::3");
+    route(&ns[2], "10.255.0.2/32 10.255.0.1/32 10.0.1.0/24 10.0.12.0/24 2001:db8:ff::2/128 2001:db8:ff::1/128 2001:db8:1::/64 2001:db8:12::/64", "10.0.23.2", "2001:db8:23::2");
     Line { s, h, ns }
 }
 
-fn sm_conf(v6: bool) -> String {
-    let (ip, gm, r, rp) = if v6 { ("ipv6", "mld", "pim6", "2001:db8:ff::2") } else { ("ip", "igmp", "pim", "10.255.0.2") };
-    let mut t = String::new();
-    for i in ["e0", "e1", "lo"] {
-        t += &format!("interface {i}\n {ip} pim\n {ip} pim hello 1\n {ip} {gm}\nexit\n");
-    }
-    t + &format!("router {r}\n rp {rp}\n join-prune-interval 5\nexit\n")
+/// PIM and IGMP or MLD on all interfaces, with fast timers.
+fn if_conf(v6: bool, mode: &str) -> String {
+    let (ip, gm) = if v6 { ("ipv6", "mld") } else { ("ip", "igmp") };
+    ["e0", "e1", "lo"].map(|i| format!("interface {i}\n {ip} pim {mode}\n {ip} pim hello 1\n {ip} {gm}\nexit\n")).concat()
 }
+fn sm_conf(v6: bool) -> String {
+    let (r, rp) = if v6 { ("pim6", "2001:db8:ff::2") } else { ("pim", "10.255.0.2") };
+    format!("{}router {r}\n rp {rp}\n join-prune-interval 5\nexit\n", if_conf(v6, ""))
+}
+
+/// Any-source multicast from one end to the other, with a configuration for each router.
+fn end_to_end(what: &str, v6: bool, kinds: [Kind; 3], conf: impl Fn(usize) -> String, check: impl Fn(&Line, &[&Router])) {
+    if !ready() || kinds.contains(&F) && !testnet::has_frr() {
+        return;
+    }
+    let l = line();
+    let r: Vec<Router> = (0..3).map(|i| Router::start(kinds[i], &l.ns[i], &conf(i))).collect();
+    let all: Vec<&Router> = r.iter().collect();
+    let (src, g) = if v6 { ("2001:db8:1::2", "ff0e::1234") } else { ("10.0.1.2", "239.1.1.1") };
+    let _snd = sender(&l.s, "eth0", src, g);
+    let rcv = receiver(&l.h, "eth0", g, None);
+    flows(&format!("{what} {kinds:?}"), &rcv, &all, v6);
+    check(&l, &all);
+}
+const MIXED: [[Kind; 3]; 2] = [[O, F, O], [F, O, F]];
 
 /// Any-source and source-specific multicast through three routers.
 fn sparse(v6: bool, kinds: [Kind; 3]) {
@@ -251,6 +269,204 @@ fn sparse_mode_with_frr() {
 fn sparse_mode_with_frr_ipv6() {
     sparse(true, [O, F, O]);
     sparse(true, [F, O, F]);
+}
+
+#[test]
+fn dense_mode() {
+    for v6 in [false, true] {
+        end_to_end("dense mode", v6, [O; 3], |_| if_conf(v6, "dm"), |_, _| ());
+    }
+}
+#[test]
+fn dense_mode_with_frr() {
+    MIXED.into_iter().for_each(|k| end_to_end("dense mode", false, k, |_| if_conf(false, "dm"), |_, _| ()));
+}
+
+fn bsr_conf(v6: bool, i: usize) -> String {
+    let (r, a, g) = if v6 { ("pim6", "2001:db8:ff::2", "ff00::/8") } else { ("pim", "10.255.0.2", "239.0.0.0/8") };
+    let c = format!(" bsr candidate-bsr priority 9 source address {a}\n bsr candidate-rp source address {a}\n bsr candidate-rp group {g}\n");
+    format!("{}router {r}\n join-prune-interval 5\n{}exit\n", if_conf(v6, ""), if i == 1 { &c } else { "" })
+}
+#[test]
+fn bootstrap() {
+    for v6 in [false, true] {
+        end_to_end("bootstrap", v6, [O; 3], |i| bsr_conf(v6, i), |_, r| {
+            assert!(r[0].show(&format!("show {} pim rp-info", if v6 { "ipv6" } else { "ip" })).contains("BSR"));
+        });
+    }
+}
+#[test]
+fn bootstrap_with_frr() {
+    MIXED.into_iter().for_each(|k| end_to_end("bootstrap", false, k, |i| bsr_conf(false, i), |_, _| ()));
+}
+#[test]
+fn bootstrap_with_frr_ipv6() {
+    MIXED.into_iter().for_each(|k| end_to_end("bootstrap", true, k, |i| bsr_conf(true, i), |_, _| ()));
+}
+
+#[test]
+fn auto_rp_with_frr() {
+    let conf = |i| {
+        let c = " autorp announce 10.255.0.2 239.0.0.0/8\n autorp announce scope 31 interval 5 holdtime 30\n autorp send-rp-discovery source address 10.255.0.2\n autorp send-rp-discovery scope 31 interval 5 holdtime 30\n";
+        format!("{}router pim\n autorp discovery\n join-prune-interval 5\n{}exit\n", if_conf(false, ""), if i == 1 { c } else { "" })
+    };
+    MIXED.into_iter().chain([[O; 3]]).for_each(|k| end_to_end("Auto-RP", false, k, conf, |_, _| ()));
+}
+
+#[test]
+fn msdp_with_frr() {
+    // Two domains: routers 1 and 2, and router 3 alone.
+    let conf = |i| {
+        let peer = match i {
+            0 => " msdp peer 10.255.0.3 source 10.255.0.1\n",
+            2 => " msdp peer 10.255.0.1 source 10.255.0.3\n",
+            _ => "",
+        };
+        format!("{}router pim\n rp 10.255.0.{}\n join-prune-interval 5\n msdp timers 10 30 3\n{peer}exit\n", if_conf(false, ""), if i == 2 { 3 } else { 1 })
+    };
+    for k in [[O, O, F], [F, O, O], [O, F, O]] {
+        end_to_end("MSDP", false, k, conf, |_, r| {
+            let s = r[2].show("show ip msdp sa");
+            assert!(s.contains("10.0.1.2") && s.contains("10.255.0.1"), "{s}");
+        });
+    }
+}
+
+/// The router in the middle has its interfaces in a VRF.
+#[test]
+fn vrf() {
+    for v6 in [false, true] {
+        if !ready() {
+            return;
+        }
+        let l = line();
+        l.ns[1].sh("ip link add red type vrf table 10; ip link set red up; sysctl -qw net.ipv6.conf.all.keep_addr_on_down=1; ip addr add 10.255.0.2/32 dev red; ip addr add 2001:db8:ff::2/128 dev red nodad; ip addr del 10.255.0.2/32 dev lo; ip addr del 2001:db8:ff::2/128 dev lo; ip link set e0 master red; ip link set e1 master red");
+        for (d, v) in [("10.0.1.0/24", "10.0.12.1"), ("10.0.3.0/24", "10.0.23.3"), ("2001:db8:1::/64", "2001:db8:12::1"), ("2001:db8:3::/64", "2001:db8:23::3")] {
+            l.ns[1].sh(&format!("ip route replace {d} via {v} table 10"));
+        }
+        let (p, conf) = (if v6 { "pim6" } else { "pim" }, sm_conf(v6));
+        let middle = conf.replace("interface lo", "interface red").replace(&format!("router {p}"), &format!("router {p} vrf red"));
+        let r: Vec<Router> = (0..3).map(|i| Router::start(O, &l.ns[i], if i == 1 { &middle } else { &conf })).collect();
+        let (src, g) = if v6 { ("2001:db8:1::2", "ff0e::1234") } else { ("10.0.1.2", "239.1.1.1") };
+        let _snd = sender(&l.s, "eth0", src, g);
+        let rcv = receiver(&l.h, "eth0", g, None);
+        flows("VRF", &rcv, &r.iter().collect::<Vec<_>>(), v6);
+        let c = format!("show {} mroute vrf red json", if v6 { "ipv6" } else { "ip" });
+        assert!(r[1].show(&c).contains(src), "{}", r[1].show(&c));
+    }
+}
+
+/// One router alone: static entries, ssmping, tunnels.
+#[test]
+fn small_things() {
+    if !ready() {
+        return;
+    }
+    let l = line();
+    let r = Router::start(O, &l.ns[0], &format!("{}interface e0\n ip mroute e1 239.5.5.5 10.0.1.2\nexit\nip ssmpingd 10.0.1.1\n", if_conf(false, "")));
+    let rcv = receiver(&l.ns[1], "e0", "239.5.5.5", None);
+    let _snd = sender(&l.s, "eth0", "10.0.1.2", "239.5.5.5");
+    flows("static", &rcv, &[&r], false);
+    let s = r.show("show ip mroute");
+    assert!(s.contains("STATIC"), "{s}");
+    let n = r.show("show ip multicast count json");
+    assert!(n.contains("\"pktsIn\":"), "{n}");
+
+    let a = l.s.run(|| {
+        let s = UdpSocket::bind("10.0.1.2:0").unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.send_to(b"Q123", "10.0.1.1:4321").unwrap();
+        let mut b = [0; 10];
+        let (n, from) = s.recv_from(&mut b).unwrap();
+        (b[..n].to_vec(), from.to_string())
+    });
+    assert_eq!(a, (b"A123".to_vec(), "10.0.1.1:4321".into()));
+    let s = r.show("show ip ssmpingd");
+    assert!(s.contains("10.0.1.1") && s.trim_end().ends_with('1'), "{s}");
+
+    l.ns[0].sh("ip link add ipmr-lo type dummy; ip addr add 192.0.2.1/32 dev ipmr-lo; ip link set ipmr-lo up; ip link add vx type vxlan id 5 local 10.255.0.1 group 239.9.9.9 dstport 4789 dev e1; ip link set vx up");
+    let mut s = String::new();
+    eventually("the tunnel is there", 10, || {
+        s = r.show("show ip pim vxlan-groups");
+        s.contains("ipmr-lo") && s.contains("10.255.0.1")
+    });
+    r.conf("interface e0\n no ip mroute e1 239.5.5.5 10.0.1.2\n");
+    let s = r.show("show ip mroute");
+    assert!(!s.contains("STATIC"), "{s}");
+}
+
+/// Commands whose output other programs read: the same structure as that of FRR.
+#[test]
+fn output_as_frr() {
+    if !ready() || !testnet::has_frr() {
+        return;
+    }
+    for v6 in [false, true] {
+        let ours = output_of(O, v6);
+        let theirs = output_of(F, v6);
+        for ((c, a), (_, b)) in ours.iter().zip(&theirs) {
+            if a != b {
+                eprintln!("==== {c}\n---- ours\n{a}\n---- FRR\n{b}");
+            }
+        }
+    }
+    panic!("look");
+}
+
+fn output_of(k: Kind, v6: bool) -> Vec<(String, String)> {
+    let l = line();
+    let conf = sm_conf(v6);
+    let r: Vec<Router> = l.ns.iter().map(|n| Router::start(k, n, &conf)).collect();
+    let all: Vec<&Router> = r.iter().collect();
+    let (src, g) = if v6 { ("2001:db8:1::2", "ff0e::1234") } else { ("10.0.1.2", "239.1.1.1") };
+    let rcv = receiver(&l.h, "eth0", g, None);
+    std::thread::sleep(Duration::from_secs(3));
+    let _snd = sender(&l.s, "eth0", src, g);
+    flows("output", &rcv, &all, v6);
+    std::thread::sleep(Duration::from_secs(8));
+    let mut out = vec![];
+    let (ip, gm) = if v6 { ("ipv6", "mld") } else { ("ip", "igmp") };
+    let mut cmds: Vec<String> = [
+        "pim interface", "pim interface detail", "pim interface traffic", "pim neighbor", "pim neighbor detail", "pim join", "pim upstream",
+        "pim upstream-join-desired", "pim upstream-rpf", "pim state", "pim channel", "pim local-membership", "pim nexthop", "pim rpf", "pim jp-agg",
+        "pim secondary", "pim group-type", "pim rp-info", "pim statistics", "pim bsr", "pim bsr rp-info", "pim bsm-database", "mroute", "mroute count",
+        "mroute summary", "multicast", "multicast count",
+    ].map(String::from).to_vec();
+    cmds.extend(["groups", "interface", "interface detail", "statistics"].map(|c| format!("{gm} {c}")));
+    if v6 {
+        cmds.push("mld joins".into());
+    } else {
+        cmds.extend(["igmp sources", "igmp groups detail", "igmp join-group", "msdp peer", "msdp sa", "pim assert", "pim assert-internal", "pim assert-metric", "pim assert-winner-metric", "pim autorp", "pim mlag summary", "pim vxlan-groups", "ssmpingd", "rib 10.0.1.2", "pim nexthop-lookup 10.0.1.2 239.1.1.1"].map(String::from));
+    }
+    for (i, r) in all.iter().enumerate() {
+        for c in &cmds {
+            for json in ["", " json"] {
+                let c = format!("show {ip} {c}{json}");
+                out.push((format!("router {}: {c}", i + 1), same(&r.show(&c))));
+            }
+        }
+    }
+    out
+}
+
+/// Without what differs between two runs: times, numbers, link-local addresses.
+fn same(s: &str) -> String {
+    let word = |w: &str| {
+        let core = w.trim_matches(|c| "\",{}[]()".contains(c));
+        let time = core.contains(':') && core.chars().all(|c| c.is_ascii_digit() || ":.-".contains(c));
+        let number = core.len() > 1 && core.chars().all(|c| c.is_ascii_digit());
+        if time { w.replace(core, "TIME") } else if number { w.replace(core, "N") } else if let Some(i) = w.find("fe80::") {
+            let end = w[i..].find(|c: char| !c.is_ascii_hexdigit() && c != ':').map_or(w.len(), |e| i + e);
+            format!("{}LL{}", &w[..i], &w[end..])
+        } else { w.into() }
+    };
+    let line = |l: &str| {
+        let indent = l.len() - l.trim_start().len();
+        // A JSON value counts as a word.
+        let l = l.replace("\":", "\": ");
+        " ".repeat(indent) + &l.split_whitespace().map(word).collect::<Vec<_>>().join(" ")
+    };
+    s.trim_end().lines().map(line).collect::<Vec<_>>().join("\n")
 }
 
 #[test]

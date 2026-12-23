@@ -666,6 +666,9 @@ pub enum RibEvent {
     SegmentGone { esi: Esi },
     Locator(Locator),
     LocatorGone { name: String },
+    /// Multicast groups that carry the broadcast traffic of VXLAN devices: the local
+    /// tunnel endpoint and the group. Always all of them.
+    VxlanGroups(Vec<(IpAddr, IpAddr)>),
     /// Another router on a link where advertisements are enabled.
     RouterNeighbor { ifindex: u32, addr: Ipv6Addr, mac: Option<Mac>, up: bool },
     /// The RIB has ended or cannot be reached any more. Always the last event.
@@ -684,6 +687,8 @@ pub struct Subscription {
     pub evpn: bool,
     /// SRv6 locators.
     pub locators: bool,
+    /// [`RibEvent::VxlanGroups`].
+    pub vxlan_groups: bool,
 }
 
 /// Runs on the RIB thread: it must hand the event over and return at once, and
