@@ -8,7 +8,7 @@ use crate::policy::*;
 use crate::wire::attr::{parse_community, parse_ecomm, parse_lcomm};
 use crate::wire::nlri::{Family, Prefix, RouteDist, FAMILIES, NFAM};
 use crate::wire::open::Role;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -334,6 +334,23 @@ pub struct Dump {
     pub interval: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VpnLabel {
+    #[default]
+    None,
+    Auto,
+    Fixed(u32),
+}
+
+/// `network` of a VPN family.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VpnNetwork {
+    pub prefix: Prefix,
+    pub rd: RouteDist,
+    pub label: u32,
+    pub route_map: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct VpnConf {
     pub rd: Option<RouteDist>,
@@ -341,7 +358,9 @@ pub struct VpnConf {
     pub rt_export: Vec<[u8; 8]>,
     pub import: bool,
     pub export: bool,
-    pub label: u32,
+    pub label: VpnLabel,
+    /// A label for each next hop where possible.
+    pub per_nexthop: bool,
     pub nexthop: Option<IpAddr>,
     pub rmap_import: Option<String>,
     pub rmap_export: Option<String>,
@@ -385,6 +404,9 @@ pub struct AfConf {
     pub distances: Vec<(u8, Prefix, Option<String>)>,
     pub prefer_global: bool,
     pub vpn: VpnConf,
+    pub vpn_networks: Vec<VpnNetwork>,
+    /// `no bgp retain route-target all`: forget VPN routes that no VRF imports.
+    pub drop_unwanted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -450,7 +472,6 @@ pub struct Instance {
     pub fast_convergence: bool,
     pub no_connected_check: bool,
     pub explicit_null: Option<String>,
-    pub retain_rt_all: bool,
     pub fib_delay: u32,
     pub adv_delay: u32,
     /// Wait this long for neighbours to connect.
@@ -500,6 +521,13 @@ pub struct Config {
     /// `dump bgp`: everything, updates, routes.
     pub dumps: [Option<Dump>; 3],
     pub notation: AsNotation,
+    /// Labels for prefixes with an index: first and last.
+    pub srgb: Option<(u32, u32)>,
+    /// Interfaces with `mpls bgp forwarding`: labels may be sent to eBGP
+    /// neighbours there.
+    pub mpls_forwarding: BTreeSet<String>,
+    /// `mpls bgp l3vpn-multi-domain-switching`
+    pub mpls_switching: BTreeSet<String>,
 }
 
 /// VRF or view of a `router bgp` line.
@@ -588,7 +616,9 @@ fn key_len(t: &[&str]) -> usize {
         ["bgp", "default", "local-preference", ..] => 3,
         ["bgp", "confederation", "identifier", ..] => 3,
         ["redistribute", "ospf" | "table" | "table-direct", ..] => 3,
+        ["network", _, "rd", ..] => 4,
         ["network", ..] | ["redistribute", ..] => 2,
+        ["mpls", "label", "global-block", ..] => 3,
         ["aggregate-address", ..] => 2,
         ["maximum-paths", "ibgp", ..] => 2,
         ["maximum-paths", ..] => 1,
@@ -601,6 +631,7 @@ fn key_len(t: &[&str]) -> usize {
         ["set", "as-path" | "extcommunity" | "ipv6" | "ip" | "evpn" | "ipv4" | "vpnv4" | "vpnv6" | "sr-te" | "l3vpn", ..] => 3.min(t.len()),
         ["set", ..] => 2,
         ["on-match", ..] | ["call", ..] => 1,
+        ["label", "vpn", "export", "allocation-mode", ..] => 4,
         ["rd" | "label" | "nexthop", "vpn", ..] => 3,
         ["rt" | "route-map", "vpn", ..] => 3,
         _ => t.len(),
@@ -786,6 +817,8 @@ impl Tree {
                 | ["bgp", "as-path" | "community" | "community-list" | "large-community-list" | "extcommunity-list", ..]
                 | ["access-list", ..]
                 | ["hostname", ..]
+                | ["interface", ..]
+                | ["mpls", "label", ..]
                 | ["log", ..]
                 | ["rpki"]
         ) || matches!(t, ["route-map", _, "permit" | "deny", _]);
@@ -850,6 +883,22 @@ impl Tree {
                     };
                     let interval = i.first().map_or(Some(0), |i| interval(i)).ok_or_else(|| e("bad interval"))?;
                     c.dumps[slot] = Some(Dump { path: path.into(), et: kind.ends_with("-et"), interval });
+                }
+                ["mpls", "label", "global-block", a, b] => {
+                    let (a, b) = (num(a).map_err(|m| e(&m))?, num(b).map_err(|m| e(&m))?);
+                    if a < 16 || b > 0xf_ffff || a > b {
+                        return Err(e("bad range"));
+                    }
+                    c.srgb = Some((a, b));
+                }
+                ["interface", name, ..] => {
+                    for s in &n.sub {
+                        match s.line.as_str() {
+                            "mpls bgp forwarding" => c.mpls_forwarding.insert(name.to_string()),
+                            "mpls bgp l3vpn-multi-domain-switching" => c.mpls_switching.insert(name.to_string()),
+                            _ => false,
+                        };
+                    }
                 }
                 ["vrf", v] => {
                     for r in n.sub.iter().filter(|x| x.line == "rpki") {
@@ -1353,7 +1402,6 @@ fn default_instance(asn: u32, vrf: Option<String>) -> Instance {
         fast_convergence: false,
         no_connected_check: false,
         explicit_null: None,
-        retain_rt_all: true,
         fib_delay: 1000,
         adv_delay: 0,
         establish_wait: 0,
@@ -1482,6 +1530,8 @@ fn compile_instance(
                     let (no, t) = if all[0] == "no" { (true, &all[1..]) } else { (false, &all[..]) };
                     if let ["neighbor", _, _, ..] = t {
                         add_nbr(Some(fam), no, t);
+                    } else if let ["bgp", "retain", "route-target", "all"] = t {
+                        i.af[fam as usize].drop_unwanted = no;
                     } else if !compile_af(t, fam, &mut i.af[fam as usize]).map_err(|m| format!("'{}': {m}", s.line))? {
                         warn.push(s.line.clone());
                     }
@@ -1550,7 +1600,6 @@ fn compile_instance(
                     ["fast-convergence"] => i.fast_convergence = true,
                     ["disable-ebgp-connected-route-check"] => i.no_connected_check = true,
                     ["labeled-unicast", v] => i.explicit_null = Some(v.to_string()),
-                    ["retain", "route-target", "all"] => i.retain_rt_all = on,
                     ["advertisement-delay", v] => i.adv_delay = num(v).map_err(&e)?,
                     ["conditional-advertisement", "timer", v] => i.cond_timer = num(v).map_err(&e)?,
                     ["default-originate", "timer", v] => i.default_timer = num(v).map_err(&e)?,
@@ -1690,6 +1739,32 @@ fn compile_instance(
             return Err(format!("neighbor {name}: there is no such peer group or interface neighbour"));
         }
     }
+    for (name, p) in peers.values().map(|p: &PeerConf| (p.addr.to_string(), p)).chain(groups.iter().map(|(n, p)| (n.clone(), p))) {
+        for (v, u, l) in [("ipv4", Family::V4Unicast, Family::V4Labeled), ("ipv6", Family::V6Unicast, Family::V6Labeled)] {
+            if p.af[u as usize].is_some() && p.af[l as usize].is_some() {
+                return Err(format!("neighbor {name}: cannot activate both '{v} unicast' and '{v} labeled-unicast'"));
+            }
+        }
+    }
+    // Labeled routes are in the unicast table, so this can be set in either.
+    for l in [Family::V4Labeled, Family::V6Labeled] {
+        let c = std::mem::take(&mut i.af[l as usize]);
+        let u = &mut i.af[l.table() as usize];
+        for n in c.networks {
+            if !u.networks.iter().any(|x| x.prefix == n.prefix) {
+                u.networks.push(n);
+            }
+        }
+        for a in c.aggregates {
+            if !u.aggregates.iter().any(|x| x.prefix == a.prefix) {
+                u.aggregates.push(a);
+            }
+        }
+        u.max_paths = u.max_paths.or(c.max_paths);
+        u.max_paths_ibgp = u.max_paths_ibgp.or(c.max_paths_ibgp);
+        u.equal_cluster |= c.equal_cluster;
+        u.damp = u.damp.take().or(c.damp);
+    }
     i.peers = peers;
     i.groups = groups;
     Ok(i)
@@ -1747,6 +1822,9 @@ fn compile_af(t: &[&str], fam: Family, a: &mut AfConf) -> Result<bool, String> {
                 label_index: after("label-index").map(|x| num(x)).transpose()?,
             });
         }
+        ["network", p, "rd", rd, "label" | "tag", l, o @ ..] => {
+            a.vpn_networks.push(VpnNetwork { prefix: p.parse()?, rd: rd.parse()?, label: num(l)?, route_map: rmap_opt(o) });
+        }
         ["redistribute", proto, o @ ..] => {
             // An OSPF instance or a kernel table.
             let (proto, o) = match o.first() {
@@ -1788,7 +1866,9 @@ fn compile_af(t: &[&str], fam: Family, a: &mut AfConf) -> Result<bool, String> {
                 a.vpn.rt_export = r;
             }
         }
-        ["label", "vpn", "export", v] => a.vpn.label = if *v == "auto" { 0 } else { num(v)? },
+        ["label", "vpn", "export", "allocation-mode", v] => a.vpn.per_nexthop = *v == "per-nexthop",
+        ["label", "vpn", "export", "auto"] => a.vpn.label = VpnLabel::Auto,
+        ["label", "vpn", "export", v] => a.vpn.label = VpnLabel::Fixed(num::<u32>(v).ok().filter(|l| *l <= 0xf_ffff).ok_or("bad label")?),
         ["nexthop", "vpn", "export", v] => a.vpn.nexthop = v.parse().ok(),
         ["route-map", "vpn", "import", m] => a.vpn.rmap_import = Some(m.to_string()),
         ["route-map", "vpn", "export", m] => a.vpn.rmap_export = Some(m.to_string()),

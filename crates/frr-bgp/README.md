@@ -28,6 +28,9 @@ Working:
   max-med, `network`, `redistribute`, default-originate, maximum-prefix.
 * MD5, TTL security, BFD, RPKI, VRFs and route leaking between them.
 * RFC 7606 error handling, send hold timer.
+* MPLS: labels for labeled unicast (by prefix or from the global block), VPN
+  labels by VRF or next hop, label switching between VPN domains; VPN routes in
+  the RIB with their labels.
 * RPKI caches over TCP and SSH, by VRF and with preferences.
 * BMP: routes before and after policy, Loc-RIB, mirroring, statistics. MRT
   files with messages, state changes and tables.
@@ -35,7 +38,7 @@ Working:
 Not done yet:
 
 * EVPN: routes are passed on, but this router does not originate or use them.
-* MPLS VPN and SRv6: labels and segments are carried, not allocated or installed.
+* SRv6: segments are carried, not allocated or installed.
 * Flowspec: rules are passed on, not installed.
 * SNMP, VNC, some `show` commands.
 * BGP sessions do not survive a restart of the RIB process yet.
@@ -46,6 +49,8 @@ Different from FRR:
 * Conditional advertisement reacts at once; its timer is accepted and unused.
 * A capability change on a running session, other than of the hostname or
   software version, restarts the session.
+* After a change of `bgp labeled-unicast explicit-null`, routes of our own are
+  announced again with the new label.
 * BMP: routes of an iBGP neighbour are reported as received, without our
   cluster id; LOCAL_PREF is reported for all selected routes; add-path ids are
   included; a route whose next hop is not reachable is still reported as

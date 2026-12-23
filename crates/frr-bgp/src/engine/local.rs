@@ -1,12 +1,11 @@
-//! Routes that originate here: networks, redistribution, aggregates, and
-//! leaking between VRFs through the VPN tables.
+//! Routes that originate here: networks, redistribution and aggregates.
 
 use super::*;
 use crate::blob::Blob;
 use crate::config::{Aggregate, Network};
 use crate::policy::{Policies, RmCtx};
 use crate::wire::aspath;
-use crate::wire::nlri::{vpn_key, vpn_key_split, RouteDist};
+use super::vpn::UNICAST;
 
 pub struct Agg {
     pub conf: Aggregate,
@@ -65,21 +64,6 @@ impl Tab {
     }
 }
 
-const UNICAST: [Family; 2] = [Family::V4Unicast, Family::V6Unicast];
-
-fn vpn_of(f: Family) -> Family {
-    if f.afi_safi().0 == 1 { Family::V4Vpn } else { Family::V6Vpn }
-}
-fn unicast_of(f: Family) -> Family {
-    if f.afi_safi().0 == 1 { Family::V4Unicast } else { Family::V6Unicast }
-}
-
-struct Leak {
-    rd: RouteDist,
-    import: Vec<[u8; 8]>,
-    export: Vec<[u8; 8]>,
-}
-
 impl Engine {
     fn put_local(&mut self, i: usize, f: Family, p: Prefix, pid: u32, mut a: Attrs) {
         a.scope = i as u16;
@@ -88,20 +72,6 @@ impl Engine {
         self.upsert(i, f, p.key().as_ref(), Path { attr: id, path_id: pid, peer: LOCAL, flags: 0, time: 0 }, None);
         self.release(id, 1);
         self.insts[i].local.insert((f, p, pid));
-    }
-
-    /// Remember where a leaked path came from.
-    fn set_origin(&mut self, i: usize, f: Family, k: KeyRef<'_>, pid: u32, from: Option<(AttrId, PeerId)>) {
-        let Some(from) = from else { return };
-        let tab = self.insts[i].tabs[f as usize].as_mut().expect("table exists");
-        let Some(d) = tab.t.find(k) else { return };
-        self.store.retain(from.0, 1);
-        if let Some(old) = tab.origin.insert((d, pid), from) {
-            if old != from {
-                tab.touch(d, false);
-            }
-            self.release(old.0, 1);
-        }
     }
 
     fn drop_local(&mut self, i: usize, f: Family, p: Prefix, pid: u32) {
@@ -119,7 +89,7 @@ impl Engine {
         }
     }
 
-    fn local_attrs(&self, i: usize, f: Family, p: Prefix, origin: u8, med: Option<u32>, map: &Option<String>, proto: &'static str) -> Option<Attrs> {
+    pub(super) fn local_attrs(&self, i: usize, f: Family, p: Prefix, origin: u8, med: Option<u32>, map: &Option<String>, proto: &'static str) -> Option<Attrs> {
         let mut a = Attrs {
             origin,
             weight: 32768,
@@ -231,6 +201,11 @@ impl Engine {
             tab.agg_track(d, has, true);
             tab.advertise(d);
         }
+        // Until the new aggregates are active they hide nothing.
+        if UNICAST.contains(&f) && self.exports(i, f) {
+            let all: Vec<_> = self.insts[i].tabs[f as usize].as_ref().unwrap().t.iter().collect();
+            self.leak_export(i, f, &all);
+        }
         self.mark();
     }
 
@@ -249,12 +224,17 @@ impl Engine {
                 let attrs = if tab.aggs[k].count > 0 { self.merge(i, f, k) } else { None };
                 let tab = self.insts[i].tabs[f as usize].as_mut().unwrap();
                 tab.aggs[k].active = attrs.is_some();
+                let mut hidden = vec![];
                 if was != attrs.is_some() && (c.summary_only || c.suppress_map.is_some()) {
                     for d in 0..tab.t.slots() as u32 {
                         if tab.t.dest(d).flags & D_AGG != 0 && tab.t.key(d).prefix(f).is_some_and(|q| tab.aggs[k].covers(&q)) {
                             tab.advertise(d);
+                            hidden.push(d);
                         }
                     }
+                }
+                if !hidden.is_empty() && UNICAST.contains(&f) && self.exports(i, f) {
+                    self.leak_export(i, f, &hidden);
                 }
                 match attrs {
                     Some(a) => self.put_local(i, f, c.prefix, PID_AGGREGATE, a),
@@ -349,208 +329,5 @@ impl Engine {
             }
         }
         Some(a)
-    }
-
-    // ---- VRF route leaking -------------------------------------------------
-
-    fn leak_conf(&self, i: usize, f: Family) -> Leak {
-        let auto = |i: usize| {
-            let mut o = [0u8; 8];
-            o[1] = 1;
-            o[2..6].copy_from_slice(&self.insts[0].router_id.octets());
-            o[6..].copy_from_slice(&(i as u16 + 1).to_be_bytes());
-            o
-        };
-        let rt = |i: usize| {
-            let mut o = auto(i);
-            o[0] = 1;
-            o[1] = 2;
-            o
-        };
-        let v = &self.insts[i].conf.af[unicast_of(f) as usize].vpn;
-        let mut import = v.rt_import.clone();
-        for n in &v.import_vrfs {
-            let n = if n == "default" { None } else { Some(n.clone()) };
-            if let Some(j) = self.insts.iter().position(|x| x.conf.vrf == n) {
-                import.push(rt(j));
-            }
-        }
-        let mut export = v.rt_export.clone();
-        if self.imported_by_name(i, f) {
-            export.push(rt(i));
-        }
-        Leak { rd: v.rd.unwrap_or(RouteDist(auto(i))), import, export }
-    }
-
-    fn vrf_name(&self, scope: u16) -> Option<Arc<str>> {
-        self.insts.get(scope as usize).map(|i| i.conf.vrf.as_deref().unwrap_or("default").into())
-    }
-
-    fn imported_by_name(&self, i: usize, f: Family) -> bool {
-        let me = self.insts[i].conf.vrf.as_deref().unwrap_or("default");
-        self.insts.iter().any(|x| x.conf.af[unicast_of(f) as usize].vpn.import_vrfs.iter().any(|n| n == me))
-    }
-
-    pub(super) fn exports(&self, i: usize, f: Family) -> bool {
-        self.insts[i].conf.af[f as usize].vpn.export || self.imported_by_name(i, f)
-    }
-
-    pub(super) fn imports(&self, x: &Inst, vpn: Family) -> bool {
-        let v = &x.conf.af[unicast_of(vpn) as usize].vpn;
-        v.import || !v.import_vrfs.is_empty()
-    }
-
-    fn default_inst(&self) -> Option<usize> {
-        self.insts.iter().position(|x| x.conf.vrf.is_none())
-    }
-
-    /// Copy best routes of a VRF table to the VPN table.
-    pub(super) fn leak_export(&mut self, i: usize, f: Family, dests: &[DestId]) {
-        let Some(j) = self.default_inst() else { return };
-        let vf = vpn_of(f);
-        let l = self.leak_conf(i, f);
-        let v = self.insts[i].conf.af[f as usize].vpn.clone();
-        let pid = PID_EXPORT + i as u32;
-        for &d in dests {
-            let tab = self.insts[i].tabs[f as usize].as_ref().unwrap();
-            if !tab.t.used(d) {
-                continue;
-            }
-            let Some(p) = tab.t.key(d).prefix(f) else { continue };
-            let key = vpn_key(l.rd, &p);
-            // Imported routes are not exported again.
-            let b = tab.t.best(d).filter(|b| !(b.peer == LOCAL && b.path_id >= PID_IMPORT)).copied();
-            let a = b.and_then(|b| {
-                let mut a = self.store.get(b.attr).attrs.clone();
-                if let Some(m) = &v.rmap_export {
-                    let mut c = RmCtx { prefix: Some(p), family: Some(f), asn: self.insts[0].conf.asn, source_vrf: self.vrf_name(a.scope), ..Default::default() };
-                    if !self.conf.policies.run(m, &mut a, &mut c) {
-                        return None;
-                    }
-                }
-                let mut e = a.ecomm.to_vec();
-                e.extend(l.export.concat());
-                a.ecomm = attr::canon_list(&e, 8);
-                a.weight = 0;
-                let label = if v.label != 0 { v.label } else { 100_000 + i as u32 };
-                a.label = label << 4 | 1;
-                if let Some(n) = v.nexthop {
-                    a.nexthop = n;
-                }
-                Some(a)
-            });
-            match a {
-                Some(a) => {
-                    self.tab(j, vf);
-                    let id = self.store.intern_new(a);
-                    self.upsert(j, vf, key.as_ref(), Path { attr: id, path_id: pid, peer: LOCAL, flags: 0, time: 0 }, None);
-                    self.set_origin(j, vf, key.as_ref(), pid, b.map(|b| (b.attr, b.peer)));
-                    self.release(id, 1);
-                }
-                None => self.drop_key(j, vf, key.as_ref(), pid),
-            }
-        }
-    }
-
-    /// Copy VPN routes with a matching route target to the importing VRFs.
-    pub(super) fn leak_import(&mut self, j: usize, vf: Family, dests: &[DestId]) {
-        let f = unicast_of(vf);
-        for x in 0..self.insts.len() {
-            if !self.imports(&self.insts[x], vf) {
-                continue;
-            }
-            let l = self.leak_conf(x, f);
-            let map = self.insts[x].conf.af[f as usize].vpn.rmap_import.clone();
-            // Route targets are only an internal detail of `import vrf`.
-            let by_name = !self.insts[x].conf.af[f as usize].vpn.import_vrfs.is_empty();
-            for &d in dests {
-                let tab = self.insts[j].tabs[vf as usize].as_ref().unwrap();
-                if !tab.t.used(d) {
-                    continue;
-                }
-                let KeyRef::Raw(raw) = tab.t.key(d) else { continue };
-                let Some((_, p)) = vpn_key_split(vf, raw) else { continue };
-                let own = PID_EXPORT + x as u32;
-                let best = tab.t.best(d).filter(|b| !(b.peer == LOCAL && b.path_id == own)).copied();
-                let from = best.map(|b| tab.origin.get(&(d, b.path_id)).copied().filter(|_| b.peer == LOCAL).unwrap_or((b.attr, b.peer)));
-                let a = best.and_then(|b| {
-                    let mut a = self.store.get(b.attr).attrs.clone();
-                    if !a.route_targets().any(|t| l.import.contains(&t)) {
-                        return None;
-                    }
-                    if let Some(m) = &map {
-                        let mut c = RmCtx { prefix: Some(p), family: Some(f), asn: self.insts[0].conf.asn, source_vrf: self.vrf_name(a.scope), ..Default::default() };
-                        if !self.conf.policies.run(m, &mut a, &mut c) {
-                            return None;
-                        }
-                    }
-                    if by_name {
-                        let rest: Vec<u8> = a.ecomm.chunks_exact(8).filter(|c| c[1] != 2).flatten().copied().collect();
-                        a.ecomm = Blob::new(&rest);
-                    }
-                    a.weight = 0;
-                    a.label = 0;
-                    Some(a)
-                });
-                let pid = PID_IMPORT + d;
-                match a {
-                    Some(a) => {
-                        self.tab(x, f);
-                        let id = self.store.intern_new(a);
-                        self.upsert(x, f, p.key().as_ref(), Path { attr: id, path_id: pid, peer: LOCAL, flags: 0, time: 0 }, None);
-                        self.set_origin(x, f, p.key().as_ref(), pid, from);
-                        self.release(id, 1);
-                    }
-                    None => self.drop_key(x, f, p.key().as_ref(), pid),
-                }
-            }
-        }
-    }
-
-    /// Rebuild all leaked routes when the leaking configuration changed.
-    pub(super) fn sync_leaks(&mut self) {
-        let mut sig = String::new();
-        for i in &self.insts {
-            for f in UNICAST {
-                sig.push_str(&format!("{:?}{:?}", i.conf.vrf, i.conf.af[f as usize].vpn));
-            }
-            sig.push_str(&i.router_id.to_string());
-        }
-        let vpn_used = self.insts.iter().any(|i| UNICAST.iter().any(|f| i.conf.af[*f as usize].vpn != Default::default()));
-        if vpn_used {
-            sig.push_str(&self.conf.policy_text);
-        }
-        if sig == self.leak_sig {
-            return;
-        }
-        self.leak_sig = sig;
-        for i in 0..self.insts.len() {
-            for (f, min) in [(Family::V4Unicast, PID_IMPORT), (Family::V6Unicast, PID_IMPORT), (Family::V4Vpn, PID_EXPORT), (Family::V6Vpn, PID_EXPORT)] {
-                for d in 0..self.insts[i].tabs[f as usize].as_ref().map_or(0, |t| t.t.slots() as u32) {
-                    while let Some(k) = self.insts[i].tabs[f as usize].as_ref().unwrap().t.paths(d).iter()
-                        .position(|p| p.peer == LOCAL && p.path_id >= min)
-                    {
-                        self.drop_path(i, f, d, k);
-                    }
-                }
-            }
-        }
-        for i in 0..self.insts.len() {
-            for f in UNICAST {
-                if self.exports(i, f) && self.insts[i].tabs[f as usize].is_some() {
-                    let all: Vec<_> = self.insts[i].tabs[f as usize].as_ref().unwrap().t.iter().collect();
-                    self.leak_export(i, f, &all);
-                }
-            }
-        }
-        if let Some(j) = self.default_inst() {
-            for f in [Family::V4Vpn, Family::V6Vpn] {
-                if let Some(t) = self.insts[j].tabs[f as usize].as_ref() {
-                    let all: Vec<_> = t.t.iter().collect();
-                    self.leak_import(j, f, &all);
-                }
-            }
-        }
-        self.mark();
     }
 }

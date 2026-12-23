@@ -1,0 +1,58 @@
+# FRR leaks 10.2.0.0/16 only after a later change: it does not look at routes again when the label of the VRF arrives
+--- /tmp/bgp-interop/l3vpn.frr.txt	2026-12-23 06:18:40.499657414 +0000
++++ /tmp/bgp-interop/l3vpn.rust.txt	2026-12-23 06:18:27.239656940 +0000
+@@ -2,12 +2,15 @@
+ peer 2: end of rib ipv4 vpn
+   ipv4 vpn 65000:1:10.1.0.0/16 nh=10.0.0.1 path= med=0 lp=100 ecomm=RT:65000:100 label=1001
++  ipv4 vpn 65000:2:10.2.0.0/16 nh=10.0.0.1 path= med=0 lp=100 ecomm=RT:65000:200 label=dynamic
+   ipv4 vpn 65000:3:10.3.0.0/16 nh=192.0.2.1 path= med=7 lp=100 comm=1:1 ecomm=RT:65000:300 label=3
+   ipv4 vpn 65000:99:10.99.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=99
+ peer 3: end of rib ipv4 vpn
+   ipv4 vpn 65000:1:10.1.0.0/16 nh=10.0.0.1 path= med=0 lp=100 ecomm=RT:65000:100 label=1001
++  ipv4 vpn 65000:2:10.2.0.0/16 nh=10.0.0.1 path= med=0 lp=100 ecomm=RT:65000:200 label=dynamic
+   ipv4 vpn 65000:3:10.3.0.0/16 nh=192.0.2.1 path= med=7 lp=100 comm=1:1 ecomm=RT:65000:300 label=3
+   ipv4 vpn 65000:99:10.99.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=99
+ peer 12: end of rib ipv4 vpn
+   ipv4 vpn 65000:1:10.1.0.0/16 nh=10.0.0.1 path=65000 med=0 ecomm=RT:65000:100 label=1001
++  ipv4 vpn 65000:2:10.2.0.0/16 nh=10.0.0.1 path=65000 med=0 ecomm=RT:65000:200 label=dynamic
+   ipv4 vpn 65000:3:10.3.0.0/16 nh=10.0.0.1 path=65000 med=7 comm=1:1 ecomm=RT:65000:300 label=3
+   ipv4 vpn 65000:99:10.99.0.0/16 nh=10.0.0.1 path=65000 med=0 label=99
+@@ -15,4 +18,5 @@
+ peer 2: 
+   ipv4 vpn 65000:1:10.1.0.0/16 nh=10.0.0.1 path= med=0 lp=100 ecomm=RT:65000:100 label=1001
++  ipv4 vpn 65000:2:10.2.0.0/16 nh=10.0.0.1 path= med=0 lp=100 ecomm=RT:65000:200 label=dynamic
+   ipv4 vpn 65000:3:10.3.0.0/16 nh=192.0.2.1 path= med=7 lp=100 comm=1:1 ecomm=RT:65000:300 label=3
+   ipv4 vpn 65000:99:10.99.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=99
+@@ -20,4 +24,5 @@
+ peer 3: 
+   ipv4 vpn 65000:1:10.1.0.0/16 nh=10.0.0.1 path= med=0 lp=100 ecomm=RT:65000:100 label=1001
++  ipv4 vpn 65000:2:10.2.0.0/16 nh=10.0.0.1 path= med=0 lp=100 ecomm=RT:65000:200 label=dynamic
+   ipv4 vpn 65000:3:10.3.0.0/16 nh=192.0.2.1 path= med=7 lp=100 comm=1:1 ecomm=RT:65000:300 label=3
+   ipv4 vpn 65000:99:10.99.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=99
+@@ -26,4 +31,5 @@
+ peer 12: 
+   ipv4 vpn 65000:1:10.1.0.0/16 nh=10.0.0.1 path=65000 med=0 ecomm=RT:65000:100 label=1001
++  ipv4 vpn 65000:2:10.2.0.0/16 nh=10.0.0.1 path=65000 med=0 ecomm=RT:65000:200 label=dynamic
+   ipv4 vpn 65000:3:10.3.0.0/16 nh=10.0.0.1 path=65000 med=7 comm=1:1 ecomm=RT:65000:300 label=3
+   ipv4 vpn 65000:99:10.99.0.0/16 nh=10.0.0.1 path=65000 med=0 label=99
+@@ -50,5 +56,5 @@
+   ipv4 vpn 65009:2:10.6.0.0/16 nh=10.0.0.2 path=65000 ecomm=RT:65000:100 label=79
+ == d
+-peer 2: refresh request, 23 octets; refresh request, 23 octets
++peer 2: refresh request, 23 octets
+   ipv4 vpn 65000:1:10.1.0.0/16 nh=10.0.0.1 path= med=0 lp=100 ecomm=RT:65000:101 label=1002
+   ipv4 vpn 65000:2:10.2.0.0/16 nh=10.0.0.1 path= med=0 lp=100 ecomm=RT:65000:200 label=dynamic
+@@ -56,5 +62,5 @@
+   ipv4 vpn 65000:99:10.99.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=99
+   ipv4 vpn 65009:1:10.8.0.0/16 nh=10.0.0.12 path=65012 lp=100 ecomm=RT:65000:100 label=78
+-peer 3: refresh request, 23 octets; refresh request, 23 octets
++peer 3: refresh request, 23 octets
+   ipv4 vpn 65000:1:10.1.0.0/16 nh=10.0.0.1 path= med=0 lp=100 ecomm=RT:65000:101 label=1002
+   ipv4 vpn 65000:2:10.2.0.0/16 nh=10.0.0.1 path= med=0 lp=100 ecomm=RT:65000:200 label=dynamic
+@@ -63,5 +69,5 @@
+   ipv4 vpn 65009:1:10.8.0.0/16 nh=10.0.0.12 path=65012 lp=100 ecomm=RT:65000:100 label=78
+   ipv4 vpn 65009:2:10.6.0.0/16 nh=10.0.0.2 path= lp=100 ecomm=RT:65000:100 orig=10.0.0.2 cluster=10.0.0.1 label=79
+-peer 12: refresh request, 23 octets; refresh request, 23 octets
++peer 12: refresh request, 23 octets
+   ipv4 vpn 65000:1:10.1.0.0/16 nh=10.0.0.1 path=65000 med=0 ecomm=RT:65000:101 label=1002
+   ipv4 vpn 65000:2:10.2.0.0/16 nh=10.0.0.1 path=65000 med=0 ecomm=RT:65000:200 label=dynamic

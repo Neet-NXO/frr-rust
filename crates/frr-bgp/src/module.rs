@@ -49,7 +49,9 @@ fn ours(l: &ConfigLine) -> bool {
                 | ["access-list", ..]
                 | ["mac", "access-list", ..]
                 | ["ip" | "ipv6", "prefix-list" | "access-list", ..]
+                | ["mpls", "label", "global-block", ..]
         ),
+        Interface => matches!(l.words().1[..], ["mpls", "bgp", ..]),
         RouteMap | Bgp | BgpAf | BgpVni | BgpSrv6 | Bmp | Rpki | VrfRpki => true,
         Vrf => l.words().1[..] == ["rpki"],
         _ => false,

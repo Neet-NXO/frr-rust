@@ -296,7 +296,7 @@ impl Engine {
             if peers.is_empty() {
                 continue;
             }
-            let tab = i.tabs[f as usize].as_ref();
+            let tab = i.tabs[f.table() as usize].as_ref();
             let (n, paths, ver) = tab.map_or((0, 0, 0), |t| (t.t.len(), t.t.path_count(), t.version));
             let _ = writeln!(o, "{} Summary (VRF {}):", f.name(), i.conf.vrf.as_deref().unwrap_or("default"));
             let _ = writeln!(o, "BGP router identifier {}, local AS number {}", i.router_id, self.asn(i.conf.asn));
@@ -305,7 +305,7 @@ impl Engine {
             let mut m = serde_json::Map::new();
             for p in peers {
                 let up = p.active(f);
-                let c = p.count[f as usize];
+                let c = p.count[f.table() as usize];
                 let sent = tab.and_then(|t| t.groups.iter().find(|g| g.members.iter().any(|m| m.id == p.id))).map_or(0, |g| g.advertised);
                 let since = p.sess.as_ref().map(|s| uptime(s.since.elapsed().as_secs())).unwrap_or("never".into());
                 let q = p.sess.as_ref().map_or(0, |s| s.out.queued.load(Relaxed));
@@ -356,7 +356,7 @@ impl Engine {
             }
         }
         for f in p.conf.families() {
-            let c = p.count[f as usize];
+            let c = p.count[f.table() as usize];
             let _ = writeln!(o, "  For address family {}: {} accepted, {} filtered{}", f.name(), c.paths - c.filtered, c.filtered, if c.eor { ", End-of-RIB received" } else { "" });
         }
         let _ = writeln!(o, "  UPDATEs in {}, out {}, treated as withdraw {}", p.stats.upd_in.load(Relaxed), p.stats.upd_out.load(Relaxed), p.errors);
@@ -402,7 +402,7 @@ impl Engine {
         let first = cur.is_none();
         let mut any = cur.as_ref().is_some_and(|c| c.shown > 0);
         let mut o = String::from(if !first { "" } else if js { "{" } else { Self::HEAD });
-        let Some(tab) = self.insts[inst].tabs[f as usize].as_ref() else {
+        let Some(tab) = self.insts[inst].tabs[f.table() as usize].as_ref() else {
             *cur = None;
             return if js { "{}\n".into() } else { String::new() };
         };
@@ -455,7 +455,7 @@ impl Engine {
     }
 
     fn show_route(&self, inst: usize, f: Family, p: &str, js: bool) -> String {
-        let Some(tab) = self.insts[inst].tabs[f as usize].as_ref() else { return "% Network not in table\n".into() };
+        let Some(tab) = self.insts[inst].tabs[f.table() as usize].as_ref() else { return "% Network not in table\n".into() };
         let d = if p.contains('/') {
             match p.parse::<Prefix>() {
                 Ok(q) if f.vpn() => tab.t.iter().find(|&d| tab.t.key(d).prefix(f) == Some(q)),
@@ -505,14 +505,14 @@ impl Engine {
     }
 
     fn show_advertised(&self, inst: usize, f: Family, id: PeerId, cur: &mut Option<Cursor>) -> String {
-        let tab = self.insts[inst].tabs[f as usize].as_ref();
+        let tab = self.insts[inst].tabs[f.table() as usize].as_ref();
         let group = tab.and_then(|t| Some((t, t.groups.iter().find(|g| g.members.iter().any(|m| m.id == id))?)));
         let mut o = String::from(if cur.is_none() { Self::HEAD } else { "" });
         let Some((tab, g)) = group else {
             *cur = None;
             return String::new();
         };
-        let v = self.view(inst, f, tab);
+        let v = self.view(inst, f.table(), tab);
         let (n, done) = Self::step(tab, cur, |d| {
             let mut any = false;
             for (_, e) in g.entries(d).into_iter().filter(|x| x.1.src != id) {
