@@ -1,0 +1,572 @@
+//! Networks of engines in simulated time. The forwarding of the kernel is
+//! simulated too, so tests can check what matters: who gets the packets, and
+//! how often.
+
+use super::*;
+use crate::wire::pim;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+#[derive(Default)]
+struct Mfc {
+    iif: u8,
+    oifs: VifSet,
+    count: Counters,
+    last_upcall: Option<Ms>,
+}
+
+/// What a router has done to its surroundings.
+#[derive(Default)]
+struct Kernel {
+    now: Ms,
+    vifs: BTreeMap<u8, u32>,
+    mfc: BTreeMap<(IpAddr, IpAddr), Mfc>,
+    sent: Vec<(SendTo, Vec<u8>)>,
+    tracked: HashSet<IpAddr>,
+    news: Vec<IpAddr>,
+}
+
+struct Hands(Rc<RefCell<Kernel>>);
+impl Io for Hands {
+    fn send(&mut self, to: SendTo, data: &[u8]) {
+        self.0.borrow_mut().sent.push((to, data.to_vec()));
+    }
+    fn vif_add(&mut self, vif: u8, ifindex: u32) -> Result<(), String> {
+        assert!(self.0.borrow_mut().vifs.insert(vif, ifindex).is_none());
+        Ok(())
+    }
+    fn vif_del(&mut self, vif: u8, _: u32) {
+        self.0.borrow_mut().vifs.remove(&vif).unwrap();
+    }
+    fn mfc_set(&mut self, s: IpAddr, g: IpAddr, iif: u8, oifs: VifSet) -> Result<(), String> {
+        let mut k = self.0.borrow_mut();
+        assert!(vifs(oifs & !1).all(|v| k.vifs.contains_key(&v)));
+        let m = k.mfc.entry((s, g)).or_default();
+        (m.iif, m.oifs) = (iif, oifs);
+        Ok(())
+    }
+    fn mfc_del(&mut self, s: IpAddr, g: IpAddr) {
+        self.0.borrow_mut().mfc.remove(&(s, g)).unwrap();
+    }
+    fn mfc_count(&mut self, s: IpAddr, g: IpAddr) -> Option<Counters> {
+        self.0.borrow().mfc.get(&(s, g)).map(|m| m.count)
+    }
+    fn track(&mut self, a: IpAddr, on: bool) {
+        let mut k = self.0.borrow_mut();
+        if on {
+            assert!(k.tracked.insert(a));
+            k.news.push(a);
+        } else {
+            assert!(k.tracked.remove(&a));
+        }
+    }
+}
+
+struct Router {
+    e: Engine,
+    k: Rc<RefCell<Kernel>>,
+    ifs: Vec<Link>,
+}
+
+/// Routers `0..n`, links `1..`. The interface of a router on link `l` has
+/// ifindex `l` and address 10.0.l.(router+1); its loopback is 1.1.1.(router+1).
+pub struct Net {
+    now: Ms,
+    r: Vec<Router>,
+    links: usize,
+    down: HashSet<usize>,
+    /// Packets seen on each link, sent there by routers.
+    seen: BTreeMap<(usize, IpAddr, IpAddr), u32>,
+    pub messages: u32,
+}
+
+const LO: u32 = 1000;
+
+impl Net {
+    fn addr(l: u32, r: usize) -> IpAddr {
+        if l == LO { Ipv4Addr::new(1, 1, 1, r as u8 + 1).into() } else { Ipv4Addr::new(10, 0, l as u8, r as u8 + 1).into() }
+    }
+
+    /// `at[r]`: the links router `r` is on.
+    pub fn new(at: &[&[u32]], conf: impl Fn(&mut Engine)) -> Net {
+        let mut n = Net { now: 1000, r: vec![], links: 0, down: HashSet::new(), seen: BTreeMap::new(), messages: 0 };
+        for (r, links) in at.iter().enumerate() {
+            let k = Rc::new(RefCell::new(Kernel::default()));
+            let mut e = Engine::new(false, 77 + r as u64 * 1_000_003, Box::new(Hands(k.clone())), Box::new(NoFilters));
+            e.now = n.now;
+            let mut ifs = vec![];
+            for l in links.iter().copied().chain([LO]) {
+                n.links = n.links.max(if l == LO { 0 } else { l as usize });
+                let name = if l == LO { "lo".into() } else { format!("eth{l}") };
+                let link = Link {
+                    ifindex: l, name: name.clone(), up: true, mtu: 1500, loopback: l == LO, multicast: true, pointopoint: false,
+                    addrs: vec![(Net::addr(l, r), if l == LO { 32 } else { 24 }, None)],
+                };
+                e.configure_if(&name, |c| (c.pim, c.gm) = (true, true));
+                e.link(link.clone());
+                ifs.push(link);
+            }
+            conf(&mut e);
+            e.rps_changed();
+            e.settle();
+            n.r.push(Router { e, k, ifs });
+        }
+        n
+    }
+
+    fn on(&self, l: u32) -> Vec<usize> {
+        if self.down.contains(&(l as usize)) {
+            return vec![];
+        }
+        (0..self.r.len()).filter(|r| self.r[*r].ifs.iter().any(|i| i.ifindex == l && i.up)).collect()
+    }
+
+    /// Unicast routing: all shortest paths.
+    fn route(&self, from: usize, a: IpAddr) -> Route {
+        let IpAddr::V4(v4) = a else { panic!() };
+        let o = v4.octets();
+        let dist = |start: usize| {
+            let mut d = vec![u32::MAX; self.r.len()];
+            d[start] = 0;
+            let mut q = std::collections::VecDeque::from([start]);
+            while let Some(r) = q.pop_front() {
+                for i in self.r[r].ifs.iter().filter(|i| i.ifindex != LO && i.up) {
+                    for x in self.on(i.ifindex) {
+                        if d[x] == u32::MAX {
+                            d[x] = d[r] + 1;
+                            q.push_back(x);
+                        }
+                    }
+                }
+            }
+            d
+        };
+        let targets = if o[0] == 1 { vec![o[3] as usize - 1] } else { self.on(o[2] as u32) };
+        if o[0] == 10 && targets.contains(&from) {
+            return Route { nexthops: vec![NextHop { gateway: None, ifindex: o[2] as u32 }], connected: true, ..Route::default() };
+        }
+        let d: Vec<Vec<u32>> = targets.iter().map(|t| dist(*t)).collect();
+        let best = |r: usize| d.iter().map(|d| d[r]).min().unwrap_or(u32::MAX);
+        let mut n = vec![];
+        if best(from) != u32::MAX {
+            for i in self.r[from].ifs.iter().filter(|i| i.ifindex != LO && i.up) {
+                for x in self.on(i.ifindex).into_iter().filter(|x| *x != from && best(*x) + 1 == best(from)) {
+                    n.push(NextHop { gateway: Some(Net::addr(i.ifindex, x)), ifindex: i.ifindex });
+                }
+            }
+        }
+        Route { nexthops: n, connected: false, distance: 110, metric: best(from).min(999), prefix_len: 32 }
+    }
+
+    fn exchange(&mut self) {
+        for _ in 0..200 {
+            let mut idle = true;
+            for r in 0..self.r.len() {
+                let news = std::mem::take(&mut self.r[r].k.borrow_mut().news);
+                for a in news {
+                    let x = self.route(r, a);
+                    self.r[r].e.route(a, x);
+                    self.r[r].e.settle();
+                    idle = false;
+                }
+                let sent = std::mem::take(&mut self.r[r].k.borrow_mut().sent);
+                for (to, data) in sent {
+                    idle = false;
+                    self.messages += 1;
+                    self.transmit(r, to, &data);
+                }
+            }
+            if idle {
+                return;
+            }
+        }
+        panic!("the routers do not stop talking");
+    }
+
+    fn transmit(&mut self, r: usize, to: SendTo, data: &[u8]) {
+        if to.dst.is_multicast() {
+            for x in self.on(to.ifindex).into_iter().filter(|x| *x != r) {
+                self.r[x].e.pim_packet(to.ifindex, to.src, to.dst, data);
+            }
+            return;
+        }
+        let Some(x) = (0..self.r.len()).find(|x| self.r[*x].ifs.iter().any(|i| i.addrs[0].0 == to.dst)) else { return };
+        let way = self.route(x, to.src);
+        let Some(i) = way.nexthops.first().map(|n| n.ifindex) else { return };
+        self.r[x].e.pim_packet(i, to.src, to.dst, data);
+        if data[0] & 15 == pim::REGISTER && data[4] & 0x40 == 0 {
+            let (s, g) = pim::inner_header(&data[8..]).unwrap();
+            self.forward(x, REG_VIF, s, g, 16);
+        }
+    }
+
+    /// A packet comes in, as in the kernel's `ip_mr_forward`.
+    fn forward(&mut self, r: usize, vif: u8, s: IpAddr, g: IpAddr, ttl: u8) {
+        assert!(ttl > 0, "forwarding loop");
+        let any = ip("0.0.0.0");
+        let find = |k: &Kernel| {
+            let star = || k.mfc.get(&(any, g)).filter(|m| m.oifs & bit(vif) != 0).map(|_| (any, g));
+            k.mfc.get(&(s, g)).map(|_| (s, g)).or_else(star)
+        };
+        let k = self.r[r].k.clone();
+        if find(&k.borrow()).is_none() {
+            if vif != REG_VIF {
+                self.r[r].e.no_cache(vif, s, g);
+            }
+        }
+        let Some(key) = find(&k.borrow()) else { return };
+        let (iif, oifs, upcall) = {
+            let mut k = k.borrow_mut();
+            let now = k.now;
+            let m = k.mfc.get_mut(&key).unwrap();
+            m.count.packets += 1;
+            let mut upcall = false;
+            if m.iif != vif {
+                m.count.wrong_if += 1;
+                if m.last_upcall.is_none_or(|t| now > t + 3000) {
+                    m.last_upcall = Some(now);
+                    upcall = true;
+                }
+            }
+            (m.iif, m.oifs, upcall)
+        };
+        if iif != vif {
+            if upcall && vif != REG_VIF {
+                self.r[r].e.wrong_vif(vif, s, g);
+            }
+            return;
+        }
+        for o in vifs(oifs & !bit(vif)) {
+            if o == REG_VIF {
+                self.r[r].e.whole_packet(&pim::null_packet(s, g));
+                continue;
+            }
+            let l = k.borrow().vifs[&o];
+            if l != LO && !self.down.contains(&(l as usize)) {
+                *self.seen.entry((l as usize, s, g)).or_default() += 1;
+                self.arrive(l, Some(r), s, g, ttl - 1);
+            }
+        }
+    }
+
+    fn arrive(&mut self, l: u32, from: Option<usize>, s: IpAddr, g: IpAddr, ttl: u8) {
+        for x in self.on(l).into_iter().filter(|x| Some(*x) != from) {
+            let v = self.r[x].k.borrow().vifs.iter().find(|v| *v.1 == l).map(|v| *v.0);
+            if let Some(v) = v {
+                self.forward(x, v, s, g, ttl);
+            }
+        }
+    }
+
+    pub fn run(&mut self, ms: Ms) {
+        let end = self.now + ms;
+        loop {
+            self.exchange();
+            let next = self.r.iter().filter_map(|r| r.e.deadline()).min().unwrap_or(end).max(self.now + 1).min(end);
+            if self.now == end {
+                return;
+            }
+            self.now = next;
+            for r in &mut self.r {
+                r.k.borrow_mut().now = next;
+                r.e.advance(next);
+            }
+        }
+    }
+
+    /// A host sends one packet. Returns how often it was forwarded to each link.
+    pub fn data(&mut self, l: u32, s: IpAddr, g: IpAddr) -> BTreeMap<usize, u32> {
+        self.seen.clear();
+        self.arrive(l, None, s, g, 16);
+        self.exchange();
+        self.seen.iter().filter(|x| x.0 .1 == s && x.0 .2 == g).map(|(k, n)| (k.0, *n)).collect()
+    }
+    /// A packet every second.
+    pub fn stream(&mut self, l: u32, s: IpAddr, g: IpAddr, secs: u32) -> Vec<BTreeMap<usize, u32>> {
+        (0..secs).map(|_| {
+            let r = self.data(l, s, g);
+            self.run(1000);
+            r
+        }).collect()
+    }
+
+    pub fn member(&mut self, r: usize, l: u32, s: Option<IpAddr>, g: IpAddr, m: Member) {
+        let e = &mut self.r[r].e;
+        let v = e.vif_by_index(l).unwrap().vif;
+        e.member(v, s, g, m);
+        e.settle();
+    }
+    /// All routers on a link learn of a member.
+    pub fn members(&mut self, l: u32, g: IpAddr, m: Member) {
+        self.on(l).into_iter().for_each(|r| self.member(r, l, None, g, m));
+    }
+
+    pub fn set_link(&mut self, l: usize, up: bool) {
+        if up { self.down.remove(&l) } else { self.down.insert(l) };
+        self.reroute();
+    }
+    fn reroute(&mut self) {
+        for r in 0..self.r.len() {
+            let t: Vec<IpAddr> = self.r[r].k.borrow().tracked.iter().copied().collect();
+            for a in t {
+                let x = self.route(r, a);
+                self.r[r].e.route(a, x);
+            }
+            self.r[r].e.settle();
+        }
+    }
+    /// Shown only when a test fails.
+    fn dump(&self, s: IpAddr, g: IpAddr) {
+        for (i, r) in self.r.iter().enumerate() {
+            println!("R{i} vifs {:?}", r.k.borrow().vifs);
+            if let Some(e) = r.e.groups.get(&g) {
+                println!("  star {:?}\n  rp rpf {:?}\n  sg {:?}", e.star, e.rpf, e.sources.get(&s));
+            }
+        }
+    }
+    fn empty(&self) -> bool {
+        self.r.iter().all(|r| r.e.groups.is_empty() && r.k.borrow().mfc.is_empty() && r.k.borrow().tracked.is_empty())
+    }
+}
+
+fn rp(r: usize) -> impl Fn(&mut Engine) {
+    move |e| {
+        e.conf.rps.insert((Net::addr(LO, r), RpRange::Prefix("224.0.0.0/4".parse().unwrap())));
+    }
+}
+/// Every packet reached exactly these links, once each.
+#[track_caller]
+fn expect(got: &BTreeMap<usize, u32>, links: &[usize]) {
+    assert_eq!(*got, links.iter().map(|l| (*l, 1)).collect());
+}
+
+/// All packets but at most one arrive on link `l`, none twice. The kernel drops the
+/// packet that tells us of a source's arrival over the shortest path.
+#[track_caller]
+fn smooth(got: &[BTreeMap<usize, u32>], l: usize) {
+    let lost = got.iter().filter(|x| x.get(&l).is_none()).count();
+    assert!(lost <= 1 && got.iter().all(|x| x.get(&l).is_none_or(|n| *n == 1)), "{lost} lost: {:?}", &got[..got.len().min(20)]);
+}
+
+#[test]
+fn neighbors_and_dr() {
+    let mut n = Net::new(&[&[1], &[1], &[1]], |_| ());
+    n.run(10_000);
+    for r in &n.r {
+        let v = r.e.vif_by_index(1).unwrap();
+        assert_eq!((v.neighbors.len(), v.dr), (2, Net::addr(1, 2)));
+    }
+    n.r[0].e.configure_if("eth1", |c| c.dr_priority = 5);
+    n.run(100);
+    assert!(n.r.iter().all(|r| r.e.vif_by_index(1).unwrap().dr == Net::addr(1, 0)));
+    // Router 0 vanishes silently, router 2 says goodbye.
+    n.r[0].e.configure_if("eth1", |c| c.passive = true);
+    n.run(1000);
+    assert_eq!(n.r[1].e.vif_by_index(1).unwrap().dr, Net::addr(1, 2));
+    n.r[2].e.link_gone(1);
+    n.run(120_000);
+    assert_eq!(n.r[1].e.vif_by_index(1).unwrap().neighbors.len(), 0);
+    assert!(n.r[1].e.vif_by_index(1).unwrap().is_dr());
+}
+
+// Host - 1 - R0 - 2 - R1 - 3 - R2 - 4 - Host
+const LINE: &[&[u32]] = &[&[1, 2], &[2, 3], &[3, 4]];
+
+#[test]
+fn sparse_mode_with_rp_in_every_place() {
+    for place in 0..3 {
+        let mut n = Net::new(LINE, rp(place));
+        n.run(10_000);
+        let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+        n.members(4, g, Member::Include);
+        n.run(1000);
+        let got = n.stream(1, s, g, 600);
+        smooth(&got, 4);
+        for (i, x) in got.iter().enumerate() {
+            if i > 5 {
+                expect(x, &[2, 3, 4]);
+            }
+        }
+        // On the shortest path tree, registering has stopped.
+        assert_eq!(n.r[0].e.find(s, g).unwrap().reg != Reg::NoInfo, place != 0);
+        assert_ne!(n.r[0].e.find(s, g).unwrap().reg, Reg::Join);
+        assert!(n.r[2].e.find(s, g).unwrap().spt);
+        // The member leaves: all forwarding ends, but the first router remembers.
+        n.members(4, g, Member::None);
+        n.run(5000);
+        n.dump(s, g);
+        expect(&n.data(1, s, g), &[]);
+        n.run(500_000);
+        assert!(n.empty(), "RP {place}: {:#?}", n.r.iter().map(|r| &r.e.groups).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn source_before_member() {
+    let mut n = Net::new(LINE, rp(1));
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    for x in n.stream(1, s, g, 200) {
+        expect(&x, &[]);
+    }
+    n.members(4, g, Member::Include);
+    n.run(100);
+    let got = n.stream(1, s, g, 5);
+    got.iter().for_each(|x| expect(x, &[2, 3, 4]));
+}
+
+#[test]
+fn stay_on_the_rp_tree() {
+    // R0 - R1(RP) - R2, and a direct link 5 between R0 and R2.
+    let mut n = Net::new(&[&[1, 2, 5], &[2, 3], &[3, 4, 5]], |e| {
+        rp(1)(e);
+        e.conf.spt = Spt::Never;
+    });
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.members(4, g, Member::Include);
+    n.run(1000);
+    let got = n.stream(1, s, g, 300);
+    smooth(&got, 4);
+    expect(got.last().unwrap(), &[2, 3, 4]);
+    // Now switch over.
+    n.r.iter_mut().for_each(|r| r.e.conf.spt = Spt::Immediate);
+    n.r[2].e.touch_star(g);
+    n.r[2].e.settle();
+    let got = n.stream(1, s, g, 100);
+    smooth(&got, 4);
+    expect(got.last().unwrap(), &[4, 5]);
+    // The RP tree carries this source no longer.
+    assert!(n.r[2].e.find(s, g).unwrap().rpt_pruned);
+    assert_eq!(n.r[1].e.find(s, g).unwrap().olist_rpt, 0);
+}
+
+#[test]
+fn ssm() {
+    let mut n = Net::new(LINE, |_| ());
+    n.run(10_000);
+    let (s, t, g) = (ip("10.0.1.100"), ip("10.0.1.101"), ip("232.1.1.1"));
+    n.member(2, 4, Some(s), g, Member::Include);
+    n.run(100);
+    n.stream(1, s, g, 300).iter().for_each(|x| expect(x, &[2, 3, 4]));
+    expect(&n.data(1, t, g), &[]);
+    n.member(2, 4, Some(s), g, Member::None);
+    n.run(100);
+    expect(&n.data(1, s, g), &[]);
+    n.run(500_000);
+    assert!(n.empty());
+}
+
+#[test]
+fn assert_on_a_lan() {
+    // Source on 1, both R0 and R1 lead to LAN 3, where R2 and R3 have members
+    // on 4 and 5. R2 prefers R0 and R3 prefers R1.
+    let mut n = Net::new(&[&[1, 3], &[1, 3], &[3, 4], &[3, 5]], |_| ());
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("232.1.1.1"));
+    n.member(2, 4, Some(s), g, Member::Include);
+    n.member(3, 5, Some(s), g, Member::Include);
+    // By hand: different routes.
+    for (r, up) in [(2, 0), (3, 1)] {
+        let mut x = n.route(r, s);
+        x.nexthops.retain(|h| h.gateway == Some(Net::addr(3, up)));
+        n.r[r].e.route(s, x);
+        n.r[r].e.settle();
+    }
+    n.run(100);
+    let got = n.stream(1, s, g, 700);
+    assert_eq!(got[0].get(&3), Some(&2));
+    let twice: Vec<_> = got.iter().enumerate().filter(|x| x.1.get(&3) != Some(&1)).map(|x| x.0).collect();
+    assert_eq!(twice, [0], "duplicates");
+    assert!(got[1..].iter().all(|x| x.get(&4) == Some(&1) && x.get(&5) == Some(&1)));
+    // The higher address has won, and R2 has changed its upstream.
+    assert_eq!(n.r[2].e.find(s, g).unwrap().upstream().unwrap().1, Net::addr(3, 1));
+    // The winner dies.
+    n.r[1].e.link_gone(3);
+    n.r[1].ifs[1].up = false;
+    n.reroute();
+    n.run(5000);
+    n.stream(1, s, g, 5).iter().for_each(|x| expect(x, &[3, 4, 5]));
+}
+
+#[test]
+fn prune_is_overridden() {
+    // R0 upstream, R1 and R2 downstream on LAN 2.
+    let mut n = Net::new(&[&[1, 2], &[2, 3], &[2, 4]], |_| ());
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("232.1.1.1"));
+    n.member(1, 3, Some(s), g, Member::Include);
+    n.member(2, 4, Some(s), g, Member::Include);
+    n.run(10);
+    n.stream(1, s, g, 100).iter().for_each(|x| expect(x, &[2, 3, 4]));
+    n.member(1, 3, Some(s), g, Member::None);
+    n.run(10);
+    n.stream(1, s, g, 100).iter().for_each(|x| expect(x, &[2, 4]));
+    n.member(2, 4, Some(s), g, Member::None);
+    n.run(4000);
+    expect(&n.data(1, s, g), &[]);
+}
+
+#[test]
+fn reroute_and_neighbor_loss() {
+    // Two ways from R0 to R3: over R1 (links 2, 3) and R2 (links 4, 5).
+    let mut n = Net::new(&[&[1, 2, 4], &[2, 3], &[4, 5], &[3, 5, 6]], rp(0));
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.members(6, g, Member::Include);
+    n.run(100);
+    let got = n.stream(1, s, g, 20);
+    let first = if got[19].contains_key(&2) { 2 } else { 4 };
+    smooth(&got, 6);
+    n.set_link(first, false);
+    n.run(100);
+    n.dump(s, g);
+    n.stream(1, s, g, 20).iter().for_each(|x| expect(x, if first == 2 { &[4, 5, 6] } else { &[2, 3, 6] }));
+    n.set_link(first, true);
+    n.run(40_000);
+    let got = n.stream(1, s, g, 20);
+    smooth(&got, 6);
+    n.members(6, g, Member::None);
+    n.run(600_000);
+    assert!(n.empty());
+}
+
+#[test]
+fn many_joins_share_packets() {
+    let mut n = Net::new(LINE, |_| ());
+    n.run(10_000);
+    let s = ip("10.0.1.100");
+    for i in 0..2000u32 {
+        let g = Ipv4Addr::from(0xe8000100 + i).into();
+        let e = &mut n.r[2].e;
+        let v = e.vif_by_index(4).unwrap().vif;
+        e.member(v, Some(s), g, Member::Include);
+    }
+    n.r[2].e.settle();
+    n.run(1000);
+    assert_eq!(n.r[0].k.borrow().mfc.len(), 2000);
+    let before = n.messages;
+    n.run(60_000);
+    assert!(n.messages - before < 100, "{} messages", n.messages - before);
+    assert_eq!(n.r[0].k.borrow().mfc.len(), 2000);
+}
+
+#[test]
+fn exclude_a_source() {
+    let mut n = Net::new(LINE, rp(1));
+    n.run(10_000);
+    let (s, t, g) = (ip("10.0.1.100"), ip("10.0.1.101"), ip("239.1.1.1"));
+    n.members(4, g, Member::Include);
+    n.member(2, 4, Some(t), g, Member::Exclude);
+    n.run(100);
+    let got = n.stream(1, s, g, 20);
+    smooth(&got, 4);
+    let got = n.stream(1, t, g, 20);
+    assert!(got.iter().all(|x| x.get(&4).is_none()), "{got:?}");
+    // Pruned from the RP tree.
+    assert!(got.last().unwrap().get(&3).is_none(), "{got:?}");
+}
