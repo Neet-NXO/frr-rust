@@ -99,7 +99,7 @@ exit
         );
         Router::start(ns, &conf)
     };
-    let (a, b) = (start(a, 1), start(b, 2));
+    let (a, _b) = (start(a, 1), start(b, 2));
     let bfd = || {
         a.show("show bfd peers brief")
             .lines()

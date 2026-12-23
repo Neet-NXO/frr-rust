@@ -1,0 +1,15 @@
+[package]
+name = "vrrp"
+description = "Virtual Router Redundancy Protocol (RFC 3768, 5798)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+module-api = { path = "../module-api" }
+proto-rt = { path = "../proto-rt" }
+rib-api = { path = "../rib-api" }
+serde_json = "1"
+
+[dev-dependencies]
+testnet = { path = "../testnet" }

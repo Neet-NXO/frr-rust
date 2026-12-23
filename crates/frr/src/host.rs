@@ -314,7 +314,8 @@ impl Host {
         let slot = &self.slots[i];
         let name = slot.module.name();
         let rib_down = |s: &Slot| s.module.name() == RIB && lock(&s.state).live.is_none();
-        if self.slots[..i].iter().any(rib_down) {
+        // A process waits for the RIB itself, before it connects.
+        if !slot.remote && self.slots[..i].iter().any(rib_down) {
             return Err(format!("{RIB} is not running"));
         }
         let (generation, config, pending) = {
@@ -552,7 +553,19 @@ impl Host {
         if lock(&s.conn).is_none() {
             return;
         }
-        if lock(&s.state).live.is_some() {
+        let old = lock(&s.state).live.as_ref().and_then(|l| l.remote.clone());
+        if let Some(old) = old {
+            // There is only ever one, so the old one is dead, seen to be or not yet.
+            let end = Instant::now() + Duration::from_secs(1);
+            while !old.has_ended() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if old.has_ended() {
+                // Why is about to be said; first things first.
+                std::thread::sleep(Duration::from_millis(1));
+                let _ = lock(&self.tx).send(Event::Arrived(i));
+                return;
+            }
             self.halt(i, Stop::Restart);
         }
         if self.launch(i, true).is_ok() {
@@ -566,7 +579,11 @@ impl Host {
         let all = self.slots[i].module.name() == RIB;
         let mut set: Vec<usize> = if all { (i..self.slots.len()).collect() } else { vec![i] };
         set.retain(|n| *n == i || !self.slots[*n].remote || (self.slots[*n].module.uses_rib() && !self.slots[*n].module.survives_rib()));
-        for &i in set.iter().rev() {
+        // Processes that need the RIB end after it: a new one could otherwise find
+        // the old RIB, and would have to start once more.
+        let mut order: Vec<usize> = set.iter().rev().copied().collect();
+        order.sort_by_key(|n| *n != i || !self.slots[i].remote);
+        for i in order {
             self.halt(i, Stop::Restart);
             lock(&self.slots[i].state).restarts += 1;
         }
@@ -682,12 +699,14 @@ impl Host {
         let mut errors: Vec<(usize, String)> = vec![];
         let mut todo: Vec<(usize, ConfigLine)> = lines.iter().cloned().enumerate().collect();
         let mut unknown = vec![];
+        // Including those whose end has been seen but not dealt with.
+        let down: Vec<bool> = self.slots.iter().map(|s| lock(&s.state).live.as_ref().is_none_or(|l| l.remote.as_ref().is_some_and(|r| r.has_ended()))).collect();
         while !todo.is_empty() {
             let batch: Vec<ConfigLine> = todo.iter().map(|t| t.1.clone()).collect();
             let mut known = vec![false; batch.len()];
             for (i, s) in self.slots.iter().enumerate() {
                 let live = lock(&s.state).live.clone();
-                let Some(live) = live else { continue };
+                let Some(live) = live.filter(|_| !down[i]) else { continue };
                 match self.feed(i, &live, &batch) {
                     Ok(r) => {
                         for (n, r) in r.into_iter().enumerate().take(batch.len()) {
@@ -708,7 +727,7 @@ impl Host {
             todo.retain_mut(|(n, l)| {
                 if l.path.is_empty() {
                     // Perhaps a module that is down knows it.
-                    let down: Vec<_> = self.slots.iter().filter(|s| lock(&s.state).live.is_none()).map(|s| s.module.name()).collect();
+                    let down: Vec<_> = self.slots.iter().zip(&down).filter(|s| *s.1).map(|s| s.0.module.name()).collect();
                     unknown.push(*n);
                     let hint = if down.is_empty() { String::new() } else { format!(" (kept for {}, which is not running)", down.join(", ")) };
                     errors.push((*n, format!("Unknown command: {}{hint}", lines[*n].line)));
@@ -718,12 +737,9 @@ impl Host {
                 true
             });
         }
-        for s in &self.slots {
+        // One that failed just now does not get them again.
+        for (s, _) in self.slots.iter().zip(&down).filter(|s| *s.1) {
             let mut st = lock(&s.state);
-            // One that failed just now does not get them again.
-            if st.live.is_some() {
-                continue;
-            }
             for (n, l) in lines.iter().enumerate() {
                 let (no, w) = l.words();
                 if no {
@@ -774,7 +790,12 @@ impl Host {
                 (st.live.clone(), st.config.clone(), st.pending.clone())
             };
             // Of one that is down, what it will be started with.
-            let c = live.and_then(|l| l.ctx.guard(|| l.instance.running_config()).ok()).unwrap_or(last);
+            let now = live.and_then(|l| match &l.remote {
+                // Ending without an answer is no empty configuration.
+                Some(r) => r.config(),
+                None => l.ctx.guard(|| l.instance.running_config()).ok(),
+            });
+            let c = now.unwrap_or(last);
             t.merge(&c);
             pending.iter().filter(|p| !p.known).for_each(|p| t.add(&p.line));
         }

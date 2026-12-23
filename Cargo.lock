@@ -108,6 +108,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "equivalent"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
 name = "errno"
 version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -138,6 +144,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
 name = "frr"
 version = "0.1.0"
 dependencies = [
@@ -145,14 +157,17 @@ dependencies = [
  "bfd-api",
  "filter",
  "frr-bgp",
+ "isis",
  "ldp",
  "ldp-api",
  "libc",
  "mimalloc",
  "module-api",
+ "ospf",
  "regex",
  "rip",
  "testnet",
+ "vrrp",
  "zebra",
 ]
 
@@ -162,8 +177,8 @@ version = "0.1.0"
 dependencies = [
  "bfd-api",
  "crossbeam-channel",
- "foldhash",
- "hashbrown",
+ "foldhash 0.1.5",
+ "hashbrown 0.15.5",
  "libc",
  "mimalloc",
  "module-api",
@@ -191,12 +206,58 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 
 [[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+
+[[package]]
 name = "hmac"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
 dependencies = [
  "digest",
+]
+
+[[package]]
+name = "igp"
+version = "0.1.0"
+dependencies = [
+ "bfd-api",
+ "filter",
+ "hmac",
+ "libc",
+ "md-5",
+ "module-api",
+ "rib-api",
+ "serde_json",
+ "sha1",
+ "sha2",
+]
+
+[[package]]
+name = "indexmap"
+version = "2.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
+dependencies = [
+ "equivalent",
+ "hashbrown 0.17.2",
+]
+
+[[package]]
+name = "isis"
+version = "0.1.0"
+dependencies = [
+ "bfd-api",
+ "filter",
+ "igp",
+ "ldp-api",
+ "libc",
+ "module-api",
+ "rib-api",
+ "serde_json",
 ]
 
 [[package]]
@@ -282,6 +343,19 @@ name = "module-api"
 version = "0.1.0"
 dependencies = [
  "rib-api",
+]
+
+[[package]]
+name = "ospf"
+version = "0.1.0"
+dependencies = [
+ "bfd-api",
+ "filter",
+ "igp",
+ "libc",
+ "module-api",
+ "rib-api",
+ "serde_json",
 ]
 
 [[package]]
@@ -406,6 +480,8 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",
@@ -542,6 +618,17 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vrrp"
+version = "0.1.0"
+dependencies = [
+ "module-api",
+ "proto-rt",
+ "rib-api",
+ "serde_json",
+ "testnet",
+]
 
 [[package]]
 name = "wasi"
