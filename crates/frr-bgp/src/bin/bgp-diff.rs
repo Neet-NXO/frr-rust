@@ -3,7 +3,7 @@
 //! frr-bgpd and comparing the output shows differences in behaviour; see
 //! tests/interop/run.sh.
 //!
-//!   peer N [as=ASN] [af=v4,vpn4,...] [addpath] [noas4] [gr] [role=NAME] [orf]
+//!   peer N [as=ASN] [af=v4,vpn4,...] [addpath] [noas4] [gr] [role=NAME] [orf] [oad]
 //!   send N ITEM [attributes]      withdraw N ITEM      eor N [family]
 //!   refresh N                     close N              notify N CODE SUB
 //!   conf LINE; LINE; ...          sleep SECONDS        dump [LABEL]
@@ -33,6 +33,8 @@ struct Peer {
     s: TcpStream,
     neg: Negotiated,
     ebgp: bool,
+    /// Sends LOCAL_PREF although its AS differs.
+    oad: bool,
     st: Arc<Mutex<State>>,
 }
 
@@ -93,7 +95,7 @@ fn connect(n: u8, dut: SocketAddr, mine: &Open) -> Result<(TcpStream, Negotiated
 
 /// `me`: AS number and router id of the simulated neighbour.
 fn reader(mut s: TcpStream, me: (u32, [u8; 4]), neg: Negotiated, st: Arc<Mutex<State>>, last: Shared) {
-    let ctx = ParseCtx { as4: neg.as4, confed: true, ..Default::default() };
+    let ctx = ParseCtx { as4: neg.as4, confed: true, aigp: true, ..Default::default() };
     while let Some(m) = read_msg(&mut s) {
         let mut st = st.lock().unwrap();
         match m[18] {
@@ -179,6 +181,7 @@ fn main() {
                     ..Default::default()
                 };
                 let mut late: Vec<&str> = vec![];
+                let mut oad = false;
                 for x in w {
                     match x.split_once('=') {
                         Some(("as", v)) => o.asn = v.parse().unwrap(),
@@ -195,6 +198,7 @@ fn main() {
                         "llgr" => o.llgr = o.families.iter().map(|f| (*f, true, 100)).collect(),
                         "orf" => o.orf = o.families.iter().map(|f| (*f, true, true)).collect(),
                         "ext" => o.ext_msg = true,
+                        "oad" => oad = true,
                         _ => panic!("{x}"),
                     }
                 }
@@ -207,7 +211,7 @@ fn main() {
                         let me = (o.asn, o.router_id);
                         std::thread::spawn(move || reader(r, me, g, t, l));
                         // The DUT's AS as seen in its OPEN is not kept; 65000 is internal.
-                        peers.insert(n, Peer { s, ebgp: o.asn != 65000, neg, st });
+                        peers.insert(n, Peer { s, ebgp: o.asn != 65000, oad, neg, st });
                     }
                 }
             }
@@ -223,7 +227,7 @@ fn main() {
                 };
                 if cmd == "send" {
                     let a = attrs(n, p.ebgp, &w.collect::<Vec<_>>().join(" "));
-                    update::build_announce(&a, f, EncodeCtx { as4: p.neg.as4, ibgp: !p.ebgp }, 4096, false, &[i], wr, &mut pk);
+                    update::build_announce(&a, f, EncodeCtx { as4: p.neg.as4, ibgp: !p.ebgp || p.oad }, 4096, false, &[i], wr, &mut pk);
                 } else {
                     update::build_withdraw(f, 4096, &[i], wr, &mut pk);
                 }

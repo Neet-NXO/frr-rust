@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::blob::Blob;
-use crate::config::Aggregate;
+use crate::config::{Aggregate, Network};
 use crate::policy::{Policies, RmCtx};
 use crate::wire::aspath;
 use crate::wire::nlri::{vpn_key, vpn_key_split, RouteDist};
@@ -90,6 +90,20 @@ impl Engine {
         self.insts[i].local.insert((f, p, pid));
     }
 
+    /// Remember where a leaked path came from.
+    fn set_origin(&mut self, i: usize, f: Family, k: KeyRef<'_>, pid: u32, from: Option<(AttrId, PeerId)>) {
+        let Some(from) = from else { return };
+        let tab = self.insts[i].tabs[f as usize].as_mut().expect("table exists");
+        let Some(d) = tab.t.find(k) else { return };
+        self.store.retain(from.0, 1);
+        if let Some(old) = tab.origin.insert((d, pid), from) {
+            if old != from {
+                tab.touch(d, false);
+            }
+            self.release(old.0, 1);
+        }
+    }
+
     fn drop_local(&mut self, i: usize, f: Family, p: Prefix, pid: u32) {
         if self.insts[i].local.remove(&(f, p, pid)) {
             self.drop_key(i, f, p.key().as_ref(), pid);
@@ -115,7 +129,7 @@ impl Engine {
             ..Default::default()
         };
         if let Some(m) = map {
-            let mut c = RmCtx { prefix: Some(p), family: Some(f), proto: Some(proto), local_route: true, local_as: self.insts[i].conf.asn, ..Default::default() };
+            let mut c = RmCtx { prefix: Some(p), family: Some(f), proto: Some(proto), local_route: true, asn: self.insts[i].conf.asn, local_as: self.insts[i].conf.asn, ..Default::default() };
             if !self.conf.policies.run(m, &mut a, &mut c) {
                 return None;
             }
@@ -129,13 +143,17 @@ impl Engine {
         let inst = &self.insts[i];
         for f in FAMILIES {
             let c = &inst.conf.af[f as usize];
-            for (p, map) in &c.networks {
+            for n in c.networks.iter().filter(|n| !n.backdoor) {
+                let (p, map) = (&n.prefix, &n.route_map);
                 let known = inst.rib_routes.contains_key(p);
                 if inst.conf.import_check && self.rib.is_some() && !known {
                     continue;
                 }
                 let med = inst.rib_routes.get(p).map_or(0, |r| r.1);
-                if let Some(a) = self.local_attrs(i, f, *p, 0, Some(med), map, "static") {
+                if let Some(mut a) = self.local_attrs(i, f, *p, 0, Some(med), map, "static") {
+                    if let Some(x) = n.label_index {
+                        attr::set_label_index(&mut a, x);
+                    }
                     want.insert((f, *p, PID_NETWORK), a);
                 }
             }
@@ -145,7 +163,7 @@ impl Engine {
                 want.insert((f, *p, PID_REDIST), a);
             }
         }
-        let old: Vec<_> = inst.local.iter().filter(|x| !want.contains_key(x)).copied().collect();
+        let old: Vec<_> = inst.local.iter().filter(|x| matches!(x.2, PID_NETWORK | PID_REDIST) && !want.contains_key(x)).copied().collect();
         for (f, p, pid) in old {
             self.drop_local(i, f, p, pid);
         }
@@ -157,9 +175,13 @@ impl Engine {
     fn redistributed(&self, i: usize, p: Prefix) -> Option<(Family, Attrs)> {
         let inst = &self.insts[i];
         let f = UNICAST[p.addr.is_ipv6() as usize];
-        let (proto, metric, _) = inst.rib_routes.get(&p)?;
+        let (proto, metric, _, dist) = inst.rib_routes.get(&p)?;
         let (_, m, map) = inst.conf.af[f as usize].redistribute.iter().find(|x| x.0 == proto.name())?;
-        Some((f, self.local_attrs(i, f, p, 2, Some(m.unwrap_or(*metric)), map, proto.name())?))
+        let mut a = self.local_attrs(i, f, p, 2, Some(m.unwrap_or(*metric)), map, proto.name())?;
+        if a.x().distance == 0 {
+            a.edit_extra(|x| x.distance = *dist);
+        }
+        Some((f, a))
     }
 
     /// One RIB route changed.
@@ -170,11 +192,16 @@ impl Engine {
             None => self.drop_local(i, f, p, PID_REDIST),
         }
         if self.insts[i].conf.import_check {
-            let net = self.insts[i].conf.af[f as usize].networks.iter().find(|n| n.0 == p).cloned();
-            if let Some((_, map)) = net {
+            let net = self.insts[i].conf.af[f as usize].networks.iter().find(|n| n.prefix == p && !n.backdoor).cloned();
+            if let Some(Network { route_map: map, label_index, .. }) = net {
                 let a = self.insts[i].rib_routes.get(&p).map(|r| self.local_attrs(i, f, p, 0, Some(r.1), &map, "static"));
                 match a.flatten() {
-                    Some(a) => self.put_local(i, f, p, PID_NETWORK, a),
+                    Some(mut a) => {
+                        if let Some(x) = label_index {
+                            attr::set_label_index(&mut a, x);
+                        }
+                        self.put_local(i, f, p, PID_NETWORK, a)
+                    }
                     None => self.drop_local(i, f, p, PID_NETWORK),
                 }
             }
@@ -355,6 +382,10 @@ impl Engine {
         Leak { rd: v.rd.unwrap_or(RouteDist(auto(i))), import, export }
     }
 
+    fn vrf_name(&self, scope: u16) -> Option<Arc<str>> {
+        self.insts.get(scope as usize).map(|i| i.conf.vrf.as_deref().unwrap_or("default").into())
+    }
+
     fn imported_by_name(&self, i: usize, f: Family) -> bool {
         let me = self.insts[i].conf.vrf.as_deref().unwrap_or("default");
         self.insts.iter().any(|x| x.conf.af[unicast_of(f) as usize].vpn.import_vrfs.iter().any(|n| n == me))
@@ -392,7 +423,7 @@ impl Engine {
             let a = b.and_then(|b| {
                 let mut a = self.store.get(b.attr).attrs.clone();
                 if let Some(m) = &v.rmap_export {
-                    let mut c = RmCtx { prefix: Some(p), family: Some(f), ..Default::default() };
+                    let mut c = RmCtx { prefix: Some(p), family: Some(f), asn: self.insts[0].conf.asn, source_vrf: self.vrf_name(a.scope), ..Default::default() };
                     if !self.conf.policies.run(m, &mut a, &mut c) {
                         return None;
                     }
@@ -413,6 +444,7 @@ impl Engine {
                     self.tab(j, vf);
                     let id = self.store.intern_new(a);
                     self.upsert(j, vf, key.as_ref(), Path { attr: id, path_id: pid, peer: LOCAL, flags: 0, time: 0 }, None);
+                    self.set_origin(j, vf, key.as_ref(), pid, b.map(|b| (b.attr, b.peer)));
                     self.release(id, 1);
                 }
                 None => self.drop_key(j, vf, key.as_ref(), pid),
@@ -439,13 +471,15 @@ impl Engine {
                 let KeyRef::Raw(raw) = tab.t.key(d) else { continue };
                 let Some((_, p)) = vpn_key_split(vf, raw) else { continue };
                 let own = PID_EXPORT + x as u32;
-                let a = tab.t.best(d).filter(|b| !(b.peer == LOCAL && b.path_id == own)).and_then(|b| {
+                let best = tab.t.best(d).filter(|b| !(b.peer == LOCAL && b.path_id == own)).copied();
+                let from = best.map(|b| tab.origin.get(&(d, b.path_id)).copied().filter(|_| b.peer == LOCAL).unwrap_or((b.attr, b.peer)));
+                let a = best.and_then(|b| {
                     let mut a = self.store.get(b.attr).attrs.clone();
                     if !a.route_targets().any(|t| l.import.contains(&t)) {
                         return None;
                     }
                     if let Some(m) = &map {
-                        let mut c = RmCtx { prefix: Some(p), family: Some(f), ..Default::default() };
+                        let mut c = RmCtx { prefix: Some(p), family: Some(f), asn: self.insts[0].conf.asn, source_vrf: self.vrf_name(a.scope), ..Default::default() };
                         if !self.conf.policies.run(m, &mut a, &mut c) {
                             return None;
                         }
@@ -464,6 +498,7 @@ impl Engine {
                         self.tab(x, f);
                         let id = self.store.intern_new(a);
                         self.upsert(x, f, p.key().as_ref(), Path { attr: id, path_id: pid, peer: LOCAL, flags: 0, time: 0 }, None);
+                        self.set_origin(x, f, p.key().as_ref(), pid, from);
                         self.release(id, 1);
                     }
                     None => self.drop_key(x, f, p.key().as_ref(), pid),

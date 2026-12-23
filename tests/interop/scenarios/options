@@ -1,0 +1,50 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ neighbor 10.0.0.14 remote-as 65014
+ neighbor 10.0.0.2 remote-as 65000
+ neighbor 10.0.0.3 remote-as 65000
+ neighbor 10.0.0.11 graceful-shutdown
+ bgp max-med administrative 1000
+ address-family ipv4 unicast
+  neighbor 10.0.0.12 soo 65000:5
+  neighbor 10.0.0.13 soo 65000:5
+  neighbor 10.0.0.14 allowas-in route-map ONLY 2
+  neighbor 10.0.0.2 accept-own
+  neighbor 10.0.0.3 route-reflector-client
+  aggregate-address 10.20.0.0/16 summary-only
+  neighbor 10.0.0.12 unsuppress-map U
+ip prefix-list L permit 10.1.0.0/16
+ip prefix-list M permit 10.20.1.0/24
+route-map ONLY permit 10
+ match ip address prefix-list L
+route-map U permit 10
+ match ip address prefix-list M
+ set community 1:1
+---
+# FRR reads route maps with a delay and does not judge routes again.
+sleep 4
+peer 11
+peer 12
+peer 13
+peer 14
+peer 2
+peer 3
+send 11 10.8.0.0/16 med=5
+send 12 10.9.0.0/16
+send 14 10.1.0.0/16 path=65014,65000
+send 14 10.2.0.0/16 path=65014,65000
+send 12 10.3.0.0/16 comm=blackhole
+send 13 10.4.0.0/16 ecomm=0003fde800000005
+send 13 10.5.0.0/16 ecomm=0003fde800000006
+send 14 10.20.1.0/24
+send 14 10.20.2.0/24
+dump a
+conf router bgp 65000; no neighbor 10.0.0.11 graceful-shutdown; no bgp max-med administrative
+dump b
+send 14 10.1.0.0/16 path=65014,65000,65000,65000
+dump c

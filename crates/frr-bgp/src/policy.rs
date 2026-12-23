@@ -4,10 +4,11 @@ use crate::blob::Blob;
 use crate::config::PeerAf;
 use crate::wire::attr::{self, Attrs};
 use crate::wire::aspath;
-use crate::wire::nlri::{Family, KeyRef, Prefix};
+use crate::wire::nlri::{Family, KeyRef, Prefix, RouteDist};
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct PrefixRule {
@@ -97,7 +98,7 @@ pub enum Match {
     AsPath(String),
     Community(String, bool, bool),
     LargeCommunity(String, bool, bool),
-    ExtCommunity(String),
+    ExtCommunity(String, bool, bool),
     Metric(u32),
     LocalPref(u32),
     Origin(u8),
@@ -108,6 +109,72 @@ pub enum Match {
     SourceProto(String),
     EvpnType(u8),
     Probability(u8),
+    /// Hops in the AS path.
+    AsPathCount(u32),
+    /// At most this many communities.
+    CommunityLimit(usize),
+    ExtCommunityLimit(usize),
+    /// RPKI state received as a community (RFC 8097).
+    RpkiCommunity(u8),
+    Dataplane(Dataplane),
+    Alias(String),
+    EvpnDefault,
+    EvpnRd(RouteDist),
+    EvpnVni(u32),
+    /// Address of the neighbour in a prefix list; true = IPv6.
+    RouteSource(bool, String),
+    Mac(String),
+    /// Interface or peer group of the neighbour.
+    PeerName(String),
+    SrcPeer(IpAddr),
+    SrcPeerName(String),
+    SourceVrf(String),
+    /// No next hop: a blackhole route.
+    Blackhole(bool),
+    Interface(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dataplane {
+    Mpls,
+    Srv6,
+    Vxlan,
+}
+
+/// A number, or a value that belongs to the route.
+#[derive(Clone, Copy, Debug)]
+pub enum Metric {
+    Num(Arith),
+    Rtt(Arith),
+    Igp,
+    Aigp,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum LinkBw {
+    /// Mbit/s
+    Value(u64),
+    Cumulative,
+    NumMultipaths,
+}
+
+/// ASNs to change in an AS path.
+#[derive(Clone, Debug)]
+pub enum Which {
+    All,
+    These(Vec<u32>),
+    /// Those that match an AS path list.
+    List(String),
+}
+
+impl Which {
+    fn hit(&self, p: &Policies, asn: u32) -> bool {
+        match self {
+            Which::All => true,
+            Which::These(v) => v.contains(&asn),
+            Which::List(l) => p.as_path_lists.get(l).is_some_and(|l| l.0.iter().any(|(_, r)| r.is_match(&asn.to_string()))),
+        }
+    }
 }
 
 /// `=`, `+` or `-` of a number.
@@ -139,9 +206,9 @@ impl Arith {
 pub enum Set {
     Prepend(Vec<u32>),
     PrependLast(usize),
-    Exclude(Vec<u32>),
-    /// Replace all (`None`) or one ASN with the local AS.
-    Replace(Option<u32>),
+    Exclude(Which),
+    /// By the given AS, or else the local one.
+    Replace(Which, Option<u32>),
     Community(Vec<u32>, bool),
     CommunityNone,
     CommListDelete(String),
@@ -152,9 +219,11 @@ pub enum Set {
     /// (subtype 4) replaces what is there.
     ExtCommunity(u8, Vec<[u8; 8]>),
     ExtCommunityNone,
+    ExtCommListDelete(String),
+    /// Bandwidth, and whether it is non-transitive.
+    Bandwidth(LinkBw, bool),
     LocalPref(Arith),
-    Metric(Arith),
-    MetricIgp,
+    Metric(Metric),
     Origin(u8),
     Weight(u32),
     Tag(u32),
@@ -166,7 +235,17 @@ pub enum Set {
     Atomic,
     Aggregator(u32, [u8; 4]),
     Aigp(u64),
+    AigpIgp,
     Distance(u8),
+    PreferGlobal,
+    LabelIndex(u32),
+    /// Install in this kernel table.
+    Table(u32),
+    Color(u32),
+    VpnNextHop(IpAddr),
+    EvpnGateway(IpAddr),
+    /// Resolve VPN next hops through GRE tunnels.
+    AcceptGre,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -197,6 +276,10 @@ pub struct Policies {
     pub lcomm_lists: HashMap<String, CommList>,
     pub ecomm_lists: HashMap<String, CommList>,
     pub route_maps: HashMap<String, RouteMap>,
+    /// (permit, address, mask)
+    pub mac_lists: HashMap<String, Vec<(bool, [u8; 6], [u8; 6])>>,
+    /// Alias to the communities it stands for, as text.
+    pub aliases: HashMap<String, Vec<String>>,
 }
 
 /// Which policies differ between two configurations. A route map counts as
@@ -219,21 +302,27 @@ impl Changes {
         let lcomm = diff(&old.lcomm_lists, &new.lcomm_lists);
         let ecomm = diff(&old.ecomm_lists, &new.ecomm_lists);
         let paths = diff(&old.as_path_lists, &new.as_path_lists);
+        let macs = diff(&old.mac_lists, &new.mac_lists);
+        let alias = diff(&old.aliases, &new.aliases);
         let mut maps = diff(&old.route_maps, &new.route_maps);
         loop {
             let hit = |e: &RmEntry| {
                 e.call.as_ref().is_some_and(|c| maps.contains(c))
                     || e.matches.iter().any(|m| match m {
-                        Match::PrefixList(v6, n) | Match::NextHopList(v6, n) => pl.contains(&(*v6, n.clone())),
+                        Match::PrefixList(v6, n) | Match::NextHopList(v6, n) | Match::RouteSource(v6, n) => pl.contains(&(*v6, n.clone())),
                         Match::AsPath(n) => paths.contains(n),
                         Match::Community(n, ..) => comm.contains(n),
                         Match::LargeCommunity(n, ..) => lcomm.contains(n),
-                        Match::ExtCommunity(n) => ecomm.contains(n),
+                        Match::ExtCommunity(n, ..) => ecomm.contains(n),
+                        Match::Mac(n) => macs.contains(n),
+                        Match::Alias(n) => alias.contains(n),
                         _ => false,
                     })
                     || e.sets.iter().any(|s| match s {
                         Set::CommListDelete(n) => comm.contains(n),
                         Set::LargeCommListDelete(n) => lcomm.contains(n),
+                        Set::ExtCommListDelete(n) => ecomm.contains(n),
+                        Set::Exclude(Which::List(n)) | Set::Replace(Which::List(n), _) => paths.contains(n),
                         _ => false,
                     })
             };
@@ -261,7 +350,7 @@ impl Changes {
         name.as_ref().is_some_and(|n| self.route_maps.contains(n))
     }
     pub fn inbound(&self, a: &PeerAf) -> bool {
-        self.any(&[&a.rmap_in], &[&a.plist_in, &a.dlist_in], &a.flist_in)
+        self.any(&[&a.rmap_in, &a.allowas_map], &[&a.plist_in, &a.dlist_in], &a.flist_in)
     }
     pub fn outbound(&self, a: &PeerAf) -> bool {
         self.any(&[&a.rmap_out, &a.unsuppress, &a.default_originate], &[&a.plist_out, &a.dlist_out], &a.flist_out)
@@ -280,20 +369,58 @@ pub enum NhMode {
     Unchanged,
 }
 
+/// How a neighbour can be referred to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerNames {
+    pub addr: IpAddr,
+    pub interface: Option<String>,
+    pub group: Option<String>,
+}
+
+impl PeerNames {
+    fn named(&self, n: &str) -> bool {
+        self.interface.as_deref() == Some(n) || self.group.as_deref() == Some(n)
+    }
+}
+
+/// What a route map does with link bandwidths depends on the neighbour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BwStyle {
+    /// In an IPv6 extended community with 64 bits.
+    pub extended: bool,
+    /// As an integer instead of a float.
+    pub integer: bool,
+}
+
 /// Input and output of a route map run besides the attributes.
 #[derive(Clone, Debug, Default)]
 pub struct RmCtx {
     pub family: Option<Family>,
     pub prefix: Option<Prefix>,
     pub evpn_type: u8,
-    pub peer: Option<IpAddr>,
+    pub peer: Option<Arc<PeerNames>>,
+    /// Neighbour the route was learned from, when it is sent.
+    pub src_peer: Option<Arc<PeerNames>>,
+    pub ebgp: bool,
+    /// AS of the instance, and the one that replaces others in a path.
+    pub asn: u32,
     pub local_as: u32,
+    pub rtt: u32,
+    /// Sum of the bandwidths of all paths in use, and their number.
+    pub multipath: (u64, u16),
+    pub reference_bw: u64,
+    pub bw_style: BwStyle,
+    pub bw_set: bool,
+    pub source_vrf: Option<Arc<str>>,
+    pub interface: Option<Arc<str>>,
+    pub accept_gre: bool,
+    /// Key of an EVPN route.
+    pub evpn_key: Box<[u8]>,
     pub local_route: bool,
     pub proto: Option<&'static str>,
     pub rpki: u8,
     pub igp_metric: u32,
     pub nh_mode: NhMode,
-    pub distance: Option<u8>,
     /// Match against these attributes instead of the ones being changed.
     pub view: Option<Attrs>,
     /// Sequence number of the first entry that matched.
@@ -304,10 +431,11 @@ impl RmCtx {
     pub fn set_key(&mut self, fam: Family, k: KeyRef<'_>) {
         self.family = Some(fam);
         self.prefix = k.prefix(fam);
-        self.evpn_type = match (fam, k) {
-            (Family::Evpn, KeyRef::Raw(b)) => b.first().copied().unwrap_or(0),
-            _ => 0,
-        };
+        self.evpn_type = 0;
+        if let (Family::Evpn, KeyRef::Raw(b)) = (fam, k) {
+            self.evpn_type = b.first().copied().unwrap_or(0);
+            self.evpn_key = b.into();
+        }
     }
 }
 
@@ -332,12 +460,33 @@ impl Policies {
                             | Match::Probability(_)
                             | Match::Rpki(_)
                             | Match::SourceProto(_)
+                            | Match::EvpnDefault
+                            | Match::EvpnRd(_)
+                            | Match::EvpnVni(_)
+                            | Match::Mac(_)
+                            | Match::Interface(_)
                     )
+                }) || e.sets.iter().any(|s| {
+                    matches!(s, Set::Bandwidth(LinkBw::Cumulative | LinkBw::NumMultipaths, _) | Set::EvpnGateway(_))
                 }) || e.call.as_ref().is_some_and(|c| self.per_prefix_depth(c, depth + 1))
             })
         })
     }
 
+    /// Does a map, or one it calls, contain a condition like this?
+    pub fn uses(&self, map: &str, f: &dyn Fn(&Match) -> bool) -> bool {
+        self.entries(map, 0).iter().any(|e| e.matches.iter().any(f))
+    }
+    pub fn uses_rtt(&self, map: &str) -> bool {
+        self.entries(map, 0).iter().any(|e| e.sets.iter().any(|s| matches!(s, Set::Metric(Metric::Rtt(_)))))
+    }
+    fn entries(&self, map: &str, depth: u32) -> Vec<&RmEntry> {
+        let mut v: Vec<&RmEntry> = self.route_maps.get(map).into_iter().flat_map(|m| m.values()).collect();
+        for c in v.clone().iter().filter_map(|e| e.call.as_ref()).filter(|_| depth < 8) {
+            v.extend(self.entries(c, depth + 1));
+        }
+        v
+    }
     pub fn prefix_permitted(&self, list: &str, p: &Prefix) -> bool {
         self.prefix_lists.get(&(p.addr.is_ipv6(), list.to_string())).is_some_and(|l| l.permits(p))
     }
@@ -388,6 +537,12 @@ impl Policies {
         permitted
     }
 
+    fn mac_permitted(&self, list: &str, mac: &[u8]) -> bool {
+        self.mac_lists.get(list).is_some_and(|l| {
+            l.iter().find(|(_, a, m)| mac.iter().zip(a).zip(m).all(|((x, a), m)| x & m == *a & m)).is_some_and(|r| r.0)
+        })
+    }
+
     fn matches(&self, m: &Match, a: &Attrs, c: &RmCtx) -> bool {
         let a = c.view.as_ref().unwrap_or(a);
         match m {
@@ -404,18 +559,59 @@ impl Policies {
             Match::LargeCommunity(n, exact, any) => {
                 self.lcomm_lists.get(n).is_some_and(|l| l.permits(&a.lcomm, || attr::lcomm_string(a), *exact, *any))
             }
-            Match::ExtCommunity(n) => {
-                self.ecomm_lists.get(n).is_some_and(|l| l.permits(&a.ecomm, || attr::ecomm_string(a), false, false))
+            Match::ExtCommunity(n, exact, any) => {
+                self.ecomm_lists.get(n).is_some_and(|l| l.permits(&a.ecomm, || attr::ecomm_string(a), *exact, *any))
             }
             Match::Metric(v) => a.has(attr::F_MED) && a.med == *v,
             Match::LocalPref(v) => a.local_pref == *v,
             Match::Origin(v) => a.origin == *v,
-            Match::Peer(p) => c.peer == Some(*p),
+            Match::Peer(p) => c.peer.as_ref().is_some_and(|x| x.addr == *p),
             Match::PeerLocal => c.local_route,
             Match::Tag(t) => a.x().tag == *t,
             Match::Rpki(s) => c.rpki == *s,
             Match::SourceProto(p) => c.proto.unwrap_or("bgp") == p,
             Match::EvpnType(t) => c.evpn_type == *t,
+            Match::AsPathCount(n) => aspath::length(&a.as_path) <= *n,
+            Match::CommunityLimit(n) => a.comm.len() / 4 <= *n,
+            Match::ExtCommunityLimit(n) => a.ecomm.len() / 8 <= *n,
+            Match::RpkiCommunity(s) => {
+                let v = a.ecomm.chunks_exact(8).find(|c| c[0] == 0x43 && c[1] == 0).map(|c| c[7]);
+                // The wire values differ from ours.
+                v.and_then(|v| [1, 2, 3].get(v as usize)) == Some(s)
+            }
+            Match::Dataplane(d) => match c.family {
+                Some(Family::Evpn) => *d == attr::tunnel_type(a),
+                Some(f) if f.vpn() => match d {
+                    Dataplane::Mpls => a.label >> 4 > 3 && attr::srv6_service(a).is_none(),
+                    Dataplane::Srv6 => attr::srv6_service(a).is_some(),
+                    Dataplane::Vxlan => false,
+                },
+                _ => true,
+            },
+            Match::Alias(n) => self.aliases.get(n).is_some_and(|v| {
+                let have = |t: String| t.split(' ').any(|x| v.iter().any(|y| y == x));
+                have(attr::comm_string(a)) || have(attr::lcomm_string(a))
+            }),
+            Match::EvpnDefault => c.evpn_type == 5 && c.evpn_key.get(13) == Some(&0),
+            Match::EvpnRd(rd) => c.evpn_key.get(1..9) == Some(&rd.0[..]),
+            Match::EvpnVni(v) => match c.evpn_type {
+                2 | 5 => attr::evpn_vni(&a.x().nlri) == Some(*v),
+                3 => attr::pmsi_vni(a) == Some(*v),
+                _ => false,
+            },
+            Match::RouteSource(v6, n) => c
+                .peer
+                .as_ref()
+                .is_some_and(|p| p.addr.is_ipv6() == *v6 && self.prefix_permitted(n, &Prefix::host(p.addr))),
+            Match::Mac(n) => c.evpn_type == 2 && c.evpn_key.get(14..20).is_some_and(|m| self.mac_permitted(n, m)),
+            Match::PeerName(n) => c.peer.as_ref().is_some_and(|p| p.named(n)),
+            Match::SrcPeer(p) => c.src_peer.as_ref().is_some_and(|x| x.addr == *p),
+            Match::SrcPeerName(n) => c.src_peer.as_ref().is_some_and(|x| x.named(n)),
+            Match::SourceVrf(n) => c.source_vrf.as_deref() == Some(n),
+            Match::Blackhole(v6) => {
+                c.prefix.is_some_and(|p| p.addr.is_ipv6() == *v6) && a.nexthop.is_unspecified() && c.interface.is_none()
+            }
+            Match::Interface(n) => c.interface.as_deref() == Some(n),
             Match::Probability(p) => {
                 use std::hash::{BuildHasher, Hasher};
                 let r = std::collections::hash_map::RandomState::new().build_hasher().finish();
@@ -436,10 +632,12 @@ impl Policies {
                     a.as_path = Blob::new(&aspath::prepend(&a.as_path, l, *n, aspath::SEQ));
                 }
             }
-            Set::Exclude(v) => a.as_path = Blob::new(&aspath::map(&a.as_path, |x| (!v.contains(&x)).then_some(x))),
-            Set::Replace(w) => {
-                let me = c.local_as;
-                a.as_path = Blob::new(&aspath::map(&a.as_path, |x| Some(if w.is_none_or(|w| w == x) { me } else { x })))
+            Set::Exclude(_) if !c.ebgp => {}
+            Set::Exclude(w) => a.as_path = Blob::new(&aspath::map(&a.as_path, |x| (!w.hit(self, x)).then_some(x))),
+            Set::Replace(..) if !c.ebgp => {}
+            Set::Replace(w, by) => {
+                let by = by.unwrap_or(c.local_as);
+                a.as_path = Blob::new(&aspath::map(&a.as_path, |x| Some(if w.hit(self, x) { by } else { x })))
             }
             Set::Community(v, additive) => {
                 let mut n: Vec<u32> = v.clone();
@@ -487,16 +685,40 @@ impl Policies {
                 a.ecomm = attr::canon_list(&b, 8);
             }
             Set::ExtCommunityNone => a.ecomm = Blob::EMPTY,
+            Set::ExtCommListDelete(l) => {
+                if let Some(l) = self.ecomm_lists.get(l) {
+                    let keep = |x: &&[u8]| {
+                        let one = Attrs { ecomm: Blob::new(x), ..Default::default() };
+                        !l.permits_one(x, attr::ecomm_string(&one))
+                    };
+                    a.ecomm = Blob::new(&a.ecomm.chunks_exact(8).filter(keep).collect::<Vec<_>>().concat());
+                }
+            }
+            Set::Bandwidth(b, local) => {
+                let bytes = match b {
+                    LinkBw::Value(v) => v * 125_000,
+                    LinkBw::Cumulative => c.multipath.0,
+                    LinkBw::NumMultipaths => c.reference_bw * 125_000 * c.multipath.1 as u64,
+                };
+                if bytes > 0 || matches!(b, LinkBw::Value(_)) {
+                    attr::set_bandwidth(a, c.asn, bytes, *local, c.bw_style);
+                    c.bw_set = true;
+                }
+            }
             Set::LocalPref(v) => {
                 a.local_pref = v.apply(a.local_pref);
                 a.flags |= attr::F_LOCAL_PREF;
             }
             Set::Metric(v) => {
-                a.med = v.apply(if a.has(attr::F_MED) { a.med } else { 0 });
-                a.flags |= attr::F_MED;
-            }
-            Set::MetricIgp => {
-                a.med = c.igp_metric;
+                let med = if a.has(attr::F_MED) { a.med } else { 0 };
+                a.med = match v {
+                    Metric::Num(n) => n.apply(med),
+                    Metric::Rtt(Arith::Add(_)) => med.saturating_add(c.rtt),
+                    Metric::Rtt(Arith::Sub(_)) => med.saturating_sub(c.rtt),
+                    Metric::Rtt(_) => c.rtt,
+                    Metric::Igp => c.igp_metric,
+                    Metric::Aigp => a.x().aigp.unwrap_or(0).min(u32::MAX as u64) as u32,
+                };
                 a.flags |= attr::F_MED;
             }
             Set::Origin(o) => a.origin = *o,
@@ -521,7 +743,28 @@ impl Policies {
             Set::Atomic => a.flags |= attr::F_ATOMIC,
             Set::Aggregator(asn, id) => a.edit_extra(|x| x.aggregator = Some((*asn, *id))),
             Set::Aigp(v) => a.edit_extra(|x| x.aigp = Some(*v)),
-            Set::Distance(d) => c.distance = Some(*d),
+            Set::AigpIgp => {
+                let m = c.igp_metric as u64;
+                a.edit_extra(|x| x.aigp = Some(m));
+            }
+            Set::Distance(d) => a.edit_extra(|x| x.distance = *d),
+            Set::PreferGlobal => {
+                if a.x().nh_ll.is_some() {
+                    a.edit_extra(|x| x.nh_ll = None);
+                }
+            }
+            Set::LabelIndex(0) => {}
+            Set::LabelIndex(i) => attr::set_label_index(a, *i),
+            Set::Table(t) => a.edit_extra(|x| x.table = *t),
+            Set::Color(t) => a.edit_extra(|x| x.color = *t),
+            Set::VpnNextHop(n) => {
+                if c.family.is_some_and(|f| f.vpn() && (f.afi_safi().0 == 2) == n.is_ipv6()) {
+                    a.nexthop = *n;
+                    c.nh_mode = NhMode::Explicit;
+                }
+            }
+            Set::EvpnGateway(g) => attr::set_evpn_gateway(a, *g),
+            Set::AcceptGre => c.accept_gre = true,
         }
     }
 }

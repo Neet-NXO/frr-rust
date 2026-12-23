@@ -200,7 +200,7 @@ fn send_community_switches() {
     assert_eq!(n.adv(13, P), "nh=10.0.0.1 path=65000,65011 comm=1:1 lcomm=1:2:3");
     // Unknown transitive attributes pass with the partial bit, others do not.
     n.send(11, P, "other=99");
-    assert_eq!(n.adv(12, P), "nh=10.0.0.1 path=65000,65011 other=99");
+    assert_eq!(n.adv(12, P), "nh=10.0.0.1 path=65000,65011 other=99:0102");
     n.conf("router bgp 65000\n neighbor 10.0.0.11 path-attribute discard 99");
     n.up(11);
     n.send(11, P, "other=99");

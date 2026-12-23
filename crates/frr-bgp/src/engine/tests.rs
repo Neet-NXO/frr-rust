@@ -15,6 +15,7 @@ use Family::*;
 mod bfd;
 mod features;
 mod families;
+mod options;
 mod rib;
 
 /// One simulated neighbour, 10.0.0.<n>.
@@ -140,7 +141,7 @@ impl Net {
     fn feed(&mut self, n: u8, data: &[u8]) {
         let s = &self.sims[&n];
         let (c, sc) = &self.started[&s.id];
-        let ctx = ParseCtx { as4: s.neg.as4, ebgp: sc.ebgp, confed: sc.confed, martian: sc.martian, discard: c.discard_attrs.clone(), withdraw: c.withdraw_attrs.clone() };
+        let ctx = ParseCtx { as4: s.neg.as4, ebgp: sc.ebgp, confed: sc.confed, oad: c.oad, aigp: c.aigp, martian: sc.martian, discard: c.discard_attrs.clone(), withdraw: c.withdraw_attrs.clone() };
         let mut b = Batch::default();
         let mut o = 0;
         while o < data.len() {
@@ -160,7 +161,7 @@ impl Net {
             nlri::encode(f, x.key.as_ref(), ap.then_some(x.path_id), x.label, raw, o)
         };
         match a {
-            Some(a) => build_announce(a, f, EncodeCtx { as4: s.neg.as4, ibgp: !s.ebgp }, 4096, false, items, w, &mut p),
+            Some(a) => build_announce(a, f, EncodeCtx { as4: s.neg.as4, ibgp: !s.ebgp || self.started[&s.id].0.oad }, 4096, false, items, w, &mut p),
             None => build_withdraw(f, 4096, items, w, &mut p),
         }
         p.data

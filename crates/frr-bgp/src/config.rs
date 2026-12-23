@@ -5,7 +5,6 @@
 //! difference between two compiled configurations.
 
 use crate::policy::*;
-use crate::wire::aspath;
 use crate::wire::attr::{parse_community, parse_ecomm, parse_lcomm};
 use crate::wire::nlri::{Family, Prefix, RouteDist, FAMILIES, NFAM};
 use crate::wire::open::Role;
@@ -17,6 +16,8 @@ pub enum RemoteAs {
     As(u32),
     Internal,
     External,
+    /// Whatever the OPEN message says.
+    Auto,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +25,8 @@ pub struct LocalAs {
     pub asn: u32,
     pub no_prepend: bool,
     pub replace_as: bool,
+    /// Accept neighbours that expect either AS number.
+    pub dual_as: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +96,16 @@ pub struct PeerAf {
     pub orf_send: bool,
     pub orf_recv: bool,
     pub damp: Option<Damp>,
+    /// Limit `allowas_in` to the routes this map permits.
+    pub allowas_map: Option<String>,
+    /// Site of origin: added to received routes, never sent back there.
+    pub soo: Option<[u8; 8]>,
+    pub accept_own: bool,
+    pub nh_local_unchanged: bool,
+    /// Announce the RPKI state (RFC 8097).
+    pub send_ecomm_rpki: bool,
+    /// Most paths per prefix the neighbour should send.
+    pub addpath_limit: u16,
 }
 
 impl PeerAf {
@@ -107,6 +120,9 @@ impl PeerAf {
         PeerAf {
             allowas_in: self.allowas_in,
             allowas_origin: self.allowas_origin,
+            allowas_map: self.allowas_map.clone(),
+            soo: self.soo,
+            accept_own: self.accept_own,
             weight: self.weight,
             rmap_in: self.rmap_in.clone(),
             plist_in: self.plist_in.clone(),
@@ -165,6 +181,28 @@ pub struct PeerConf {
     pub no_ext_msg: bool,
     pub bfd: Option<BfdConf>,
     pub dynamic: bool,
+    /// Exchange the accumulated IGP metric although the neighbour is external.
+    pub aigp: bool,
+    pub no_fqdn: bool,
+    /// Announce our version; `true` in the older encoding with a length octet.
+    pub cap_version: Option<bool>,
+    pub cap_link_local: bool,
+    pub cap_dynamic: bool,
+    pub dont_negotiate: bool,
+    pub override_cap: bool,
+    pub ext_opt_params: bool,
+    /// Source address may be foreign (IP_TRANSPARENT).
+    pub ip_transparent: bool,
+    /// One administrative domain: exchange what usually stays inside an AS.
+    pub oad: bool,
+    pub rpki_strict: bool,
+    pub graceful_shutdown: bool,
+    pub send_nhc: bool,
+    pub ext_link_bw: bool,
+    pub no_ieee_bw: bool,
+    /// Shut down when the round trip takes longer (ms, count).
+    pub shutdown_rtt: Option<(u32, u8)>,
+    pub delay_open: u16,
     pub af: [Option<PeerAf>; NFAM],
 }
 
@@ -203,6 +241,23 @@ impl PeerConf {
             no_ext_msg: false,
             bfd: None,
             dynamic: false,
+            aigp: false,
+            no_fqdn: false,
+            cap_version: None,
+            cap_link_local: false,
+            cap_dynamic: false,
+            dont_negotiate: false,
+            override_cap: false,
+            ext_opt_params: false,
+            ip_transparent: false,
+            oad: false,
+            rpki_strict: false,
+            graceful_shutdown: false,
+            send_nhc: false,
+            ext_link_bw: false,
+            no_ieee_bw: false,
+            shutdown_rtt: None,
+            delay_open: 0,
             af: Default::default(),
         }
     }
@@ -214,7 +269,7 @@ impl PeerConf {
         let strip = |c: &PeerConf| {
             let mut c = c.clone();
             for a in c.af.iter_mut().flatten() {
-                *a = PeerAf { addpath_tx: a.addpath_tx, no_addpath_rx: a.no_addpath_rx, orf_recv: a.orf_recv, orf_send: a.orf_send, rr_client: a.rr_client, ..Default::default() };
+                *a = PeerAf { addpath_tx: a.addpath_tx, no_addpath_rx: a.no_addpath_rx, orf_recv: a.orf_recv, orf_send: a.orf_send, rr_client: a.rr_client, addpath_limit: a.addpath_limit, ..Default::default() };
             }
             c.description.clear();
             c.group = None;
@@ -223,6 +278,13 @@ impl PeerConf {
             c.as_loop_detection = false;
             c.solo = false;
             c.connect_retry = 0;
+            c.delay_open = 0;
+            c.shutdown_rtt = None;
+            c.graceful_shutdown = false;
+            c.aigp = false;
+            c.send_nhc = false;
+            c.ext_link_bw = false;
+            c.no_ieee_bw = false;
             c
         };
         strip(self) != strip(n)
@@ -269,10 +331,30 @@ pub struct VpnConf {
     pub import_vrfs: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Network {
+    pub prefix: Prefix,
+    pub route_map: Option<String>,
+    /// Only prefer another protocol's route; not announced.
+    pub backdoor: bool,
+    pub label_index: Option<u32>,
+}
+
+/// `bgp bestpath bandwidth`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Bandwidth {
+    /// Use it if all paths have one.
+    #[default]
+    All,
+    Ignore,
+    SkipMissing,
+    DefaultWeight,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct AfConf {
-    /// Static `network` statements with their route map.
-    pub networks: Vec<(Prefix, Option<String>)>,
+    /// Static `network` statements.
+    pub networks: Vec<Network>,
     pub redistribute: Vec<(String, Option<u32>, Option<String>)>,
     pub aggregates: Vec<Aggregate>,
     pub max_paths: Option<u16>,
@@ -280,6 +362,11 @@ pub struct AfConf {
     pub distance: Option<(u8, u8, u8)>,
     pub damp: Option<Damp>,
     pub table_map: Option<String>,
+    /// iBGP multipath needs cluster lists of equal length.
+    pub equal_cluster: bool,
+    /// Distance of routes from neighbours in a prefix: (distance, neighbours, access list).
+    pub distances: Vec<(u8, Prefix, Option<String>)>,
+    pub prefer_global: bool,
     pub vpn: VpnConf,
 }
 
@@ -329,6 +416,57 @@ pub struct Instance {
     pub groups: BTreeMap<String, PeerConf>,
     pub af: [AfConf; NFAM],
     pub shutdown: bool,
+    pub min_hold: u16,
+    pub tos: u8,
+    /// Idle time, interval (s) and number of probes.
+    pub tcp_keepalive: Option<(u16, u16, u8)>,
+    pub max_med: Option<u32>,
+    /// (seconds, value) after the first session came up.
+    pub max_med_startup: Option<(u32, u32)>,
+    pub gr_select_defer: u32,
+    pub gr_rib_stale: u32,
+    pub gr_notification: bool,
+    pub gr_no_eor: bool,
+    pub hard_admin_reset: bool,
+    pub default_shutdown: bool,
+    pub default_families: Vec<Family>,
+    pub fast_convergence: bool,
+    pub no_connected_check: bool,
+    pub explicit_null: Option<String>,
+    pub retain_rt_all: bool,
+    pub fib_delay: u32,
+    pub adv_delay: u32,
+    /// Wait this long for neighbours to connect.
+    pub establish_wait: u32,
+    pub cond_timer: u32,
+    pub default_timer: u32,
+    pub bandwidth: Bandwidth,
+    pub reference_bw: u64,
+    pub use_imported: bool,
+    pub ipv6_auto_ra: bool,
+    pub no_rib: bool,
+    pub show_hostname: bool,
+    pub show_nh_hostname: bool,
+}
+
+/// How AS numbers are printed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AsNotation {
+    #[default]
+    Plain,
+    /// Only numbers above 65535 with a dot.
+    Dot,
+    DotPlus,
+}
+
+impl AsNotation {
+    pub fn show(self, a: u32) -> String {
+        match self {
+            AsNotation::Plain => a.to_string(),
+            AsNotation::Dot if a <= 0xffff => a.to_string(),
+            _ => format!("{}.{}", a >> 16, a & 0xffff),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -340,6 +478,12 @@ pub struct Config {
     pub policy_text: String,
     pub rpki: Vec<(String, u16)>,
     pub bmp: Vec<(String, u16)>,
+    pub notation: AsNotation,
+}
+
+/// VRF or view of a `router bgp` line.
+fn scope(t: &[&str]) -> Option<String> {
+    t.iter().position(|x| matches!(*x, "vrf" | "view")).and_then(|p| t.get(p + 1)).map(|v| v.to_string())
 }
 
 /// One configuration line with its sub-lines.
@@ -382,7 +526,13 @@ fn keeps_no(t: &[&str]) -> bool {
             | ["bgp", "client-to-client", ..]
             | ["bgp", "fast-external-failover"]
             | ["bgp", "enforce-first-as"]
-            | ["neighbor", _, "activate"]
+            | ["bgp", "hard-administrative-reset"]
+            | ["bgp", "graceful-restart", "notification"]
+            | ["bgp", "ipv6-auto-ra"]
+            | ["bgp", "retain", "route-target", "all"]
+            | ["neighbor", _, "capability", "fqdn"]
+            | ["neighbor", _, "capability", "link-local" | "dynamic" | "software-version", ..]
+            | ["neighbor", _, "activate" | "shutdown"]
             | ["neighbor", _, "send-community", ..]
             | ["neighbor", _, "enforce-first-as"]
             | ["neighbor", _, "capability", "extended-message"]
@@ -394,23 +544,32 @@ fn keeps_no(t: &[&str]) -> bool {
 fn key_len(t: &[&str]) -> usize {
     match t {
         ["neighbor", _, "route-map" | "prefix-list" | "filter-list" | "distribute-list", ..] => t.len(),
-        ["neighbor", _, "timers", "connect", ..] => 4,
+        ["neighbor", _, "timers", "connect" | "delayopen", ..] | ["neighbor", _, "shutdown", "rtt", ..] => 4,
         ["neighbor", _, "path-attribute", _, ..] => 4,
-        ["neighbor", _, "capability", ..] => t.len(),
+        ["neighbor", _, "capability" | "send-community" | "next-hop-self", ..] => t.len(),
         ["neighbor", _, "peer-group"] => 3,
         ["neighbor", ..] => 3,
         ["bgp", "router-id" | "cluster-id" | "coalesce-time" | "update-delay", ..] => 2,
-        ["bgp", "graceful-restart", "restart-time" | "stalepath-time", ..] => 3,
+        ["bgp", "graceful-restart", "restart-time" | "stalepath-time" | "select-defer-time" | "rib-stale-time", ..] => 3,
+        ["bgp", "minimum-holdtime" | "session-dscp" | "tcp-keepalive" | "suppress-fib-pending" | "advertisement-delay" | "labeled-unicast", ..] => 2,
+        ["bgp", "max-med" | "conditional-advertisement" | "default-originate" | "listen", "administrative" | "on-startup" | "timer" | "limit", ..] => 3,
+        ["bgp", "bestpath", "bandwidth" | "med", ..] => 3,
+        ["bgp", "bestpath", "as-path", "multipath-relax", ..] => 4,
+        ["bgp", "community", "alias", ..] => 4,
         ["bgp", "default", "local-preference", ..] => 3,
         ["bgp", "confederation", "identifier", ..] => 3,
+        ["redistribute", "ospf" | "table" | "table-direct", ..] => 3,
         ["network", ..] | ["redistribute", ..] => 2,
         ["aggregate-address", ..] => 2,
         ["maximum-paths", "ibgp", ..] => 2,
         ["maximum-paths", ..] => 1,
         ["distance", "bgp", ..] => 2,
+        ["distance", _, p, ..] if p.contains('/') => 3,
+        ["update-delay" | "advertisement-delay", ..] => 1,
+        ["import", "vrf", "route-map", ..] => 3,
         ["ip" | "ipv6", "prefix-list", _, "seq", _, ..] => 5,
         ["hostname", ..] => 1,
-        ["set", "as-path" | "extcommunity" | "ipv6" | "ip", ..] => 3.min(t.len()),
+        ["set", "as-path" | "extcommunity" | "ipv6" | "ip" | "evpn" | "ipv4" | "vpnv4" | "vpnv6" | "sr-te" | "l3vpn", ..] => 3.min(t.len()),
         ["set", ..] => 2,
         ["on-match", ..] | ["call", ..] => 1,
         ["rd" | "label" | "nexthop", "vpn", ..] => 3,
@@ -484,8 +643,7 @@ impl Tree {
         let depth = path.len();
         if neg && depth == 0 && t.starts_with(&["router", "bgp"]) {
             // Without a VRF only the default instance is meant.
-            let scope = |t: &[&str]| t.iter().position(|x| matches!(*x, "vrf" | "view")).map(|p| t[p + 1..].concat());
-            let asn = t.get(2).filter(|a| !matches!(**a, "vrf" | "view"));
+            let asn = t.get(2).filter(|a| !matches!(**a, "vrf" | "view" | "as-notation"));
             let before = self.nodes.len();
             self.nodes.retain(|n| {
                 let x = toks(&n.line);
@@ -498,7 +656,10 @@ impl Tree {
             let norm = t.join(" ");
             if neg {
                 if keeps_no(&t) {
-                    list.retain(|x| x.line != norm && x.line != format!("no {norm}"));
+                    let more = format!("{norm} ");
+                    list.retain(|x| {
+                        x.line != norm && x.line != format!("no {norm}") && (!x.line.starts_with(&more) || x.line[more.len()..].starts_with("rtt "))
+                    });
                     list.push(Node { line: format!("no {norm}"), sub: vec![] });
                 } else {
                     let hit = |x: &Node| x.line == norm || x.line.starts_with(&format!("{norm} "));
@@ -506,11 +667,25 @@ impl Tree {
                         return Err(NOTHING.into());
                     }
                     list.retain(|x| !hit(x));
+                    if matches!(t[..], ["neighbor", _]) {
+                        // Nothing about it stays, in the address families either.
+                        let gone = |x: &Node| hit(x) || x.line.starts_with(&format!("no {norm} "));
+                        list.retain(|x| !gone(x));
+                        list.iter_mut().for_each(|x| x.sub.retain(|y| !gone(y)));
+                    }
                 }
                 return Ok(());
             }
             if opens_block(&norm, depth) {
-                let i = match list.iter().position(|x| x.line == norm) {
+                // One instance per VRF, whatever its notation.
+                let instance = |x: &Node| {
+                    let y = toks(&x.line);
+                    t[0] == "router" && y.starts_with(&t[..3.min(t.len())]) && scope(&y) == scope(&t)
+                };
+                if let (Some(x), true) = (list.iter_mut().find(|x| instance(x)), t.contains(&"as-notation")) {
+                    x.line = norm.clone();
+                }
+                let i = match list.iter().position(|x| x.line == norm || instance(x)) {
                     Some(i) => i,
                     None => {
                         list.push(Node { line: norm, sub: vec![] });
@@ -540,6 +715,11 @@ impl Tree {
             let member = matches!(t[..], ["neighbor", _, "peer-group", _]);
             let node = Node { line: norm, sub: vec![] };
             match list.iter().position(same) {
+                // The last of these wins, so it must stay in order.
+                Some(i) if t.get(2) == Some(&"send-community") => {
+                    list.remove(i);
+                    list.push(node);
+                }
                 Some(i) if !member => list[i] = node,
                 _ => list.push(node),
             }
@@ -566,7 +746,8 @@ impl Tree {
             t,
             ["router", ..]
                 | ["ip" | "ipv6", "prefix-list" | "route" | "access-list", ..]
-                | ["bgp", "as-path" | "community-list" | "large-community-list" | "extcommunity-list", ..]
+                | ["mac", "access-list", ..]
+                | ["bgp", "as-path" | "community" | "community-list" | "large-community-list" | "extcommunity-list", ..]
                 | ["access-list", ..]
                 | ["hostname", ..]
                 | ["log", ..]
@@ -614,9 +795,11 @@ impl Tree {
             match t[..] {
                 ["hostname", h] => c.hostname = Some(h.into()),
                 ["router", "bgp", asn, ..] => {
-                    let vrf = match t.get(3..5) {
-                        Some(["vrf" | "view", v]) => Some(v.to_string()),
-                        _ => None,
+                    let vrf = scope(&t);
+                    c.notation = match t.iter().position(|x| *x == "as-notation").and_then(|p| t.get(p + 1)) {
+                        Some(&"dot") => AsNotation::Dot,
+                        Some(&"dot+") => AsNotation::DotPlus,
+                        _ => c.notation,
                     };
                     let asn = parse_as(asn).ok_or_else(|| e("bad AS number"))?;
                     c.instances.push(compile_instance(n, asn, vrf, &mut warn, &mut c.bmp)?);
@@ -639,7 +822,7 @@ impl Tree {
                             text.push_str(&s.line);
                         }
                         text.push('\n');
-                    } else if !matches!(t[0], "frr" | "log" | "service" | "line" | "password" | "enable" | "debug" | "no" | "vrf" | "interface" | "ip" | "ipv6") {
+                    } else if !matches!(t[0], "frr" | "log" | "service" | "line" | "mac" | "password" | "enable" | "debug" | "no" | "vrf" | "interface" | "ip" | "ipv6") {
                         warn.push(n.line.clone());
                     }
                 }
@@ -761,6 +944,31 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
                 }
             }
         }
+        ["mac", "access-list", name, rest @ ..] => {
+            let rest = if let ["seq", _, r @ ..] = rest { r } else { rest };
+            let bad = || "bad MAC address".to_string();
+            let (act, mac) = match rest {
+                [act, "any"] => (act, ([0; 6], [0; 6])),
+                [act, m, ..] => {
+                    let (m, len) = m.split_once('/').unwrap_or((m, "48"));
+                    let v: Vec<u8> = m.split(':').map(|x| u8::from_str_radix(x, 16)).collect::<Result<_, _>>().map_err(|_| bad())?;
+                    let len = num::<u32>(len)?.min(48);
+                    let mask = (!0u64 << (48 - len)).to_be_bytes();
+                    (act, (v.try_into().map_err(|_| bad())?, mask[2..].try_into().unwrap()))
+                }
+                _ => return Err("incomplete access-list".into()),
+            };
+            p.mac_lists.entry(name.to_string()).or_default().push((*act == "permit", mac.0, mac.1));
+        }
+        ["bgp", "community", "alias", c, name] => {
+            // Written as BGP prints it.
+            let c = match (parse_community(c), parse_lcomm(c)) {
+                (Some(c), _) => crate::wire::attr::community_str(c),
+                (None, Some(_)) => c.to_string(),
+                _ => return Err("bad community".into()),
+            };
+            p.aliases.entry(name.to_string()).or_default().push(c);
+        }
         ["route-map", name, act, seq] => {
             let mut e = RmEntry { permit: *act == "permit", ..Default::default() };
             for s in &n.sub {
@@ -783,10 +991,26 @@ fn origin(s: &str) -> Result<u8, String> {
     }
 }
 
+fn rpki_state(v: &str) -> Result<u8, String> {
+    match v {
+        "valid" => Ok(1),
+        "notfound" => Ok(2),
+        "invalid" => Ok(3),
+        _ => Err("bad RPKI state".into()),
+    }
+}
+
 fn compile_rm_line(t: &[&str], e: &mut RmEntry) -> Result<(), String> {
     let m = &mut e.matches;
     let s = &mut e.sets;
     let ip = |x: &str| x.parse::<IpAddr>().map_err(|_| format!("bad address '{x}'"));
+    let which = |v: &[&str]| -> Result<Which, String> {
+        Ok(match v {
+            ["any" | "all"] => Which::All,
+            ["as-path-access-list", n] => Which::List(n.to_string()),
+            v => Which::These(v.iter().map(|x| parse_as(x).ok_or("bad AS")).collect::<Result<_, _>>()?),
+        })
+    };
     match t {
         ["description", ..] => {}
         ["call", n] => e.call = Some(n.to_string()),
@@ -802,6 +1026,7 @@ fn compile_rm_line(t: &[&str], e: &mut RmEntry) -> Result<(), String> {
         ["match", f @ ("ip" | "ipv6"), "next-hop", rest @ ..] => match rest {
             ["prefix-list", n] => m.push(Match::NextHopList(*f == "ipv6", n.to_string())),
             ["address", a] => m.push(Match::NextHop(ip(a)?)),
+            ["type", "blackhole"] => m.push(Match::Blackhole(*f == "ipv6")),
             [n] => m.push(match ip(n) {
                 Ok(a) => Match::NextHop(a),
                 Err(_) => Match::NextHopList(*f == "ipv6", format!("acl:{n}")),
@@ -815,19 +1040,40 @@ fn compile_rm_line(t: &[&str], e: &mut RmEntry) -> Result<(), String> {
         ["match", "large-community", n, o @ ..] => {
             m.push(Match::LargeCommunity(n.to_string(), o.contains(&"exact-match"), o.contains(&"any")))
         }
-        ["match", "extcommunity", n] => m.push(Match::ExtCommunity(n.to_string())),
+        ["match", "extcommunity", n, o @ ..] => {
+            m.push(Match::ExtCommunity(n.to_string(), o.contains(&"exact-match"), o.contains(&"any")))
+        }
+        ["match", f @ ("ip" | "ipv6"), "route-source", rest @ ..] => match rest {
+            ["prefix-list", n] => m.push(Match::RouteSource(*f == "ipv6", n.to_string())),
+            [n] => m.push(Match::RouteSource(*f == "ipv6", format!("acl:{n}"))),
+            _ => return Err("unsupported match".into()),
+        },
+        ["match", "as-path-count", n] => m.push(Match::AsPathCount(num(n)?)),
+        ["match", "community-limit", n] => m.push(Match::CommunityLimit(num(n)?)),
+        ["match", "extcommunity-limit", n] => m.push(Match::ExtCommunityLimit(num(n)?)),
+        ["match", "rpki-extcommunity", v] => m.push(Match::RpkiCommunity(rpki_state(v)?)),
+        ["match", "vpn", "dataplane", v] => m.push(Match::Dataplane(match *v {
+            "mpls" => Dataplane::Mpls,
+            "srv6" => Dataplane::Srv6,
+            "vxlan" => Dataplane::Vxlan,
+            _ => return Err("bad data plane".into()),
+        })),
+        ["match", "alias", n] => m.push(Match::Alias(n.to_string())),
+        ["match", "evpn", "default-route"] => m.push(Match::EvpnDefault),
+        ["match", "evpn", "rd", v] => m.push(Match::EvpnRd(v.parse()?)),
+        ["match", "evpn", "vni", v] => m.push(Match::EvpnVni(num(v)?)),
+        ["match", "mac", "address", n] => m.push(Match::Mac(n.to_string())),
+        ["match", "interface", n] => m.push(Match::Interface(n.to_string())),
+        ["match", "source-vrf", n] => m.push(Match::SourceVrf(n.to_string())),
+        ["match", "src-peer", a] => m.push(ip(a).map_or_else(|_| Match::SrcPeerName(a.to_string()), Match::SrcPeer)),
         ["match", "metric", v] => m.push(Match::Metric(num(v)?)),
         ["match", "local-preference", v] => m.push(Match::LocalPref(num(v)?)),
         ["match", "origin", v] => m.push(Match::Origin(origin(v)?)),
         ["match", "peer", "local"] => m.push(Match::PeerLocal),
-        ["match", "peer", a] => m.push(Match::Peer(ip(a)?)),
+        ["match", "peer", a] => m.push(ip(a).map_or_else(|_| Match::PeerName(a.to_string()), Match::Peer)),
+        ["match", "tag", "untagged"] => m.push(Match::Tag(0)),
         ["match", "tag", v] => m.push(Match::Tag(num(v)?)),
-        ["match", "rpki", v] => m.push(Match::Rpki(match *v {
-            "valid" => 1,
-            "notfound" => 2,
-            "invalid" => 3,
-            _ => return Err("bad RPKI state".into()),
-        })),
+        ["match", "rpki", v] => m.push(Match::Rpki(rpki_state(v)?)),
         ["match", "source-protocol", v] => m.push(Match::SourceProto(v.to_string())),
         ["match", "evpn", "route-type", v] => m.push(Match::EvpnType(match *v {
             "ead" => 1,
@@ -842,11 +1088,11 @@ fn compile_rm_line(t: &[&str], e: &mut RmEntry) -> Result<(), String> {
         ["set", "as-path", "prepend", v @ ..] if !v.is_empty() => {
             s.push(Set::Prepend(v.iter().map(|x| parse_as(x).ok_or("bad AS")).collect::<Result<_, _>>()?))
         }
-        ["set", "as-path", "exclude", v @ ..] if !v.is_empty() => {
-            s.push(Set::Exclude(v.iter().map(|x| parse_as(x).ok_or("bad AS")).collect::<Result<_, _>>()?))
+        ["set", "as-path", "exclude", v @ ..] if !v.is_empty() => s.push(Set::Exclude(which(v)?)),
+        ["set", "as-path", "replace", v @ .., by] if v.len() == 1 && v != ["as-path-access-list"] || v.len() == 2 => {
+            s.push(Set::Replace(which(v)?, Some(parse_as(by).ok_or("bad AS")?)))
         }
-        ["set", "as-path", "replace", "any"] => s.push(Set::Replace(None)),
-        ["set", "as-path", "replace", v] => s.push(Set::Replace(Some(parse_as(v).ok_or("bad AS")?))),
+        ["set", "as-path", "replace", v @ ..] if !v.is_empty() => s.push(Set::Replace(which(v)?, None)),
         ["set", "community", "none"] => s.push(Set::CommunityNone),
         ["set", "community", v @ ..] if !v.is_empty() => {
             let add = v.last() == Some(&"additive");
@@ -871,17 +1117,50 @@ fn compile_rm_line(t: &[&str], e: &mut RmEntry) -> Result<(), String> {
             let c = v.iter().map(|x| parse_ecomm(sub, x).ok_or("bad extended community")).collect::<Result<_, _>>()?;
             s.push(Set::ExtCommunity(sub, c));
         }
-        ["set", "extcommunity", "bandwidth", v, o @ ..] => {
-            // draft-ietf-idr-link-bandwidth: IEEE float, bytes per second.
-            let b = (num::<u32>(v)? as f32 * 1_000_000.0 / 8.0).to_be_bytes();
-            let t = if o.contains(&"non-transitive") { 0x40 } else { 0 };
-            s.push(Set::ExtCommunity(4, vec![[t, 4, 0, 0, b[0], b[1], b[2], b[3]]]));
+        ["set", "extcommunity", "nt", v @ ..] => {
+            let c = v
+                .iter()
+                .map(|x| {
+                    let a = x.split(':').next().unwrap_or(x).parse::<Ipv4Addr>().map_err(|_| "bad node target")?.octets();
+                    Ok([1, 9, a[0], a[1], a[2], a[3], 0, 0])
+                })
+                .collect::<Result<_, String>>()?;
+            s.push(Set::ExtCommunity(9, c));
         }
+        ["set", "extcommunity", "color", v @ ..] => {
+            // `CO:value` with the CO bits written out, e.g. `01:100`.
+            let c = v
+                .iter()
+                .map(|x| {
+                    let (co, n) = x.split_once(':').unwrap_or(("00", x));
+                    let co = u8::from_str_radix(co, 2).ok().filter(|c| *c < 4).ok_or("bad color")?;
+                    let n = num::<u32>(n)?.to_be_bytes();
+                    Ok([3, 0x0b, co << 6, 0, n[0], n[1], n[2], n[3]])
+                })
+                .collect::<Result<_, String>>()?;
+            s.push(Set::ExtCommunity(0x0b, c));
+        }
+        ["set", "extcommunity", "bandwidth", v, o @ ..] => {
+            let b = match *v {
+                "cumulative" => LinkBw::Cumulative,
+                "num-multipaths" => LinkBw::NumMultipaths,
+                v => LinkBw::Value(num::<u32>(v)? as u64),
+            };
+            s.push(Set::Bandwidth(b, o.contains(&"non-transitive")));
+        }
+        ["set", "extended-comm-list", n, "delete"] => s.push(Set::ExtCommListDelete(n.to_string())),
         ["set", "local-preference", v] => s.push(Set::LocalPref(Arith::parse(v).ok_or("bad number")?)),
-        ["set", "metric", "igp"] => s.push(Set::MetricIgp),
-        ["set", "metric", v] => s.push(Set::Metric(Arith::parse(v).ok_or("bad number")?)),
+        ["set", "metric", v] => s.push(Set::Metric(match *v {
+            "igp" => Metric::Igp,
+            "aigp" => Metric::Aigp,
+            "rtt" => Metric::Rtt(Arith::Set(0)),
+            "+rtt" => Metric::Rtt(Arith::Add(0)),
+            "-rtt" => Metric::Rtt(Arith::Sub(0)),
+            v => Metric::Num(Arith::parse(v).ok_or("bad number")?),
+        })),
         ["set", "origin", v] => s.push(Set::Origin(origin(v)?)),
         ["set", "weight", v] => s.push(Set::Weight(num(v)?)),
+        ["set", "tag", "untagged"] => s.push(Set::Tag(0)),
         ["set", "tag", v] => s.push(Set::Tag(num(v)?)),
         ["set", "distance", v] => s.push(Set::Distance(num(v)?)),
         ["set", "ip" | "ipv6", "next-hop", "peer-address"] => s.push(Set::NextHopPeer),
@@ -900,6 +1179,14 @@ fn compile_rm_line(t: &[&str], e: &mut RmEntry) -> Result<(), String> {
             IpAddr::V4(a) => s.push(Set::Aggregator(parse_as(n).ok_or("bad AS")?, a.octets())),
             _ => return Err("not an IPv4 address".into()),
         },
+        ["set", "ipv6", "next-hop", "prefer-global"] => s.push(Set::PreferGlobal),
+        ["set", "label-index", v] => s.push(Set::LabelIndex(num(v)?)),
+        ["set", "table", v] => s.push(Set::Table(num(v)?)),
+        ["set", "sr-te", "color", v] => s.push(Set::Color(num(v)?)),
+        ["set", "ipv4" | "ipv6", "vpn", "next-hop", a] | ["set", "vpnv4" | "vpnv6", "next-hop", a] => s.push(Set::VpnNextHop(ip(a)?)),
+        ["set", "evpn", "gateway-ip", "ipv4" | "ipv6", a] => s.push(Set::EvpnGateway(ip(a)?)),
+        ["set", "l3vpn", "next-hop", "encapsulation", "gre" | "gretap"] => s.push(Set::AcceptGre),
+        ["set", "aigp-metric", "igp-metric"] => s.push(Set::AigpIgp),
         ["set", "aigp-metric", v] => s.push(Set::Aigp(num(v)?)),
         _ => return Err(UNKNOWN_CLAUSE.into()),
     }
@@ -971,6 +1258,34 @@ fn default_instance(asn: u32, vrf: Option<String>) -> Instance {
         groups: BTreeMap::new(),
         af: Default::default(),
         shutdown: false,
+        min_hold: 0,
+        tos: 0xc0,
+        tcp_keepalive: None,
+        max_med: None,
+        max_med_startup: None,
+        gr_select_defer: 120,
+        gr_rib_stale: 500,
+        gr_notification: true,
+        gr_no_eor: false,
+        hard_admin_reset: true,
+        default_shutdown: false,
+        default_families: vec![],
+        fast_convergence: false,
+        no_connected_check: false,
+        explicit_null: None,
+        retain_rt_all: true,
+        fib_delay: 1000,
+        adv_delay: 0,
+        establish_wait: 0,
+        cond_timer: 60,
+        default_timer: 5,
+        bandwidth: Bandwidth::All,
+        reference_bw: 1,
+        use_imported: false,
+        ipv6_auto_ra: true,
+        no_rib: false,
+        show_hostname: false,
+        show_nh_hostname: false,
     }
 }
 
@@ -999,6 +1314,7 @@ fn compile_instance(
     // configured after its members.
     let mut nbr: NbrLines = BTreeMap::new();
     let mut first_as = true;
+    let (mut cap_version, mut cap_link_local, mut cap_dynamic) = (None, false, false);
     let mut add_nbr = |fam: Option<Family>, no: bool, t: &[&str]| {
         nbr.entry(t[1].to_string()).or_default().push((fam, no, t[2..].iter().map(|s| s.to_string()).collect()));
     };
@@ -1056,6 +1372,58 @@ fn compile_instance(
                     }
                     ["default", "local-preference", v] => i.default_local_pref = num(v).map_err(&e)?,
                     ["default", "ipv4-unicast"] => i.default_ipv4_unicast = on,
+                    ["default", "shutdown"] => i.default_shutdown = true,
+                    ["default", "show-hostname"] => i.show_hostname = true,
+                    ["default", "show-nexthop-hostname"] => i.show_nh_hostname = true,
+                    ["default", "software-version-capability", o @ ..] => cap_version = Some(o.is_empty()),
+                    ["default", "link-local-capability"] => cap_link_local = true,
+                    ["default", "dynamic-capability"] => cap_dynamic = true,
+                    // Update groups have no queue of their own.
+                    ["default", "subgroup-pkt-queue-max", v] => {
+                        num::<u8>(v).map_err(&e)?;
+                    }
+                    ["default", f] => i.default_families.push(
+                        FAMILIES.iter().copied().find(|x| x.name().replace(' ', "-") == *f).ok_or_else(|| e("unknown address family".into()))?,
+                    ),
+                    ["minimum-holdtime", v] => i.min_hold = num(v).map_err(&e)?,
+                    ["session-dscp", v] => i.tos = num::<u8>(v).map_err(&e)? << 2,
+                    ["tcp-keepalive", a, b, c] => {
+                        i.tcp_keepalive = Some((num(a).map_err(&e)?, num(b).map_err(&e)?, num(c).map_err(&e)?))
+                    }
+                    ["max-med", "administrative", v @ ..] => {
+                        i.max_med = Some(v.first().map_or(Ok(MAX_MED), |v| num(v)).map_err(&e)?)
+                    }
+                    ["max-med", "on-startup", t, v @ ..] => {
+                        i.max_med_startup = Some((num(t).map_err(&e)?, v.first().map_or(Ok(MAX_MED), |v| num(v)).map_err(&e)?))
+                    }
+                    ["graceful-restart", "select-defer-time", v] => i.gr_select_defer = num(v).map_err(&e)?,
+                    ["graceful-restart", "rib-stale-time", v] => i.gr_rib_stale = num(v).map_err(&e)?,
+                    ["graceful-restart", "notification"] => i.gr_notification = on,
+                    ["graceful-restart", "disable-eor"] => i.gr_no_eor = true,
+                    ["hard-administrative-reset"] => i.hard_admin_reset = on,
+                    ["fast-convergence"] => i.fast_convergence = true,
+                    ["disable-ebgp-connected-route-check"] => i.no_connected_check = true,
+                    ["labeled-unicast", v] => i.explicit_null = Some(v.to_string()),
+                    ["retain", "route-target", "all"] => i.retain_rt_all = on,
+                    ["advertisement-delay", v] => i.adv_delay = num(v).map_err(&e)?,
+                    ["conditional-advertisement", "timer", v] => i.cond_timer = num(v).map_err(&e)?,
+                    ["default-originate", "timer", v] => i.default_timer = num(v).map_err(&e)?,
+                    ["bestpath", "bandwidth", v] => {
+                        i.bandwidth = match *v {
+                            "ignore" => Bandwidth::Ignore,
+                            "skip-missing" => Bandwidth::SkipMissing,
+                            "default-weight-for-missing" => Bandwidth::DefaultWeight,
+                            _ => return Err(e("unknown option".into())),
+                        }
+                    }
+                    ["bestpath", "use-imported-attributes"] => i.use_imported = true,
+                    ["ipv6-auto-ra"] => i.ipv6_auto_ra = on,
+                    ["no-rib"] => i.no_rib = true,
+                    // Tuning of FRR's queues, which do not exist here.
+                    ["input-queue-limit" | "output-queue-limit", v] | ["route-map", "delay-timer", v] => {
+                        num::<u32>(v).map_err(&e)?;
+                    }
+                    ["send-extra-data", "zebra"] => {}
                     ["ebgp-requires-policy"] => i.ebgp_requires_policy = on,
                     ["enforce-first-as"] => first_as = on,
                     ["network", "import-check"] => i.import_check = on,
@@ -1065,7 +1433,12 @@ fn compile_instance(
                     ["client-to-client", "reflection"] => i.client_to_client = on,
                     ["route-reflector", "allow-outbound-policy"] => i.rr_outbound_policy = true,
                     ["fast-external-failover"] => i.fast_external_failover = on,
-                    ["suppress-fib-pending"] => i.suppress_fib_pending = true,
+                    ["suppress-fib-pending", v @ ..] => {
+                        i.suppress_fib_pending = true;
+                        if let [v] = v {
+                            i.fib_delay = num(v).map_err(&e)?;
+                        }
+                    }
                     ["graceful-shutdown"] => i.graceful_shutdown = true,
                     ["graceful-restart"] => i.gr_restart = true,
                     ["graceful-restart", "preserve-fw-state"] => i.gr_preserve_fw = true,
@@ -1073,7 +1446,10 @@ fn compile_instance(
                     ["graceful-restart", "stalepath-time", v] => i.gr_stale_time = num(v).map_err(&e)?,
                     ["graceful-restart-disable"] => i.gr_disable = true,
                     ["long-lived-graceful-restart", "stale-time", v] => i.llgr_stale_time = num(v).map_err(&e)?,
-                    ["update-delay", v, ..] => i.update_delay = num(v).map_err(&e)?,
+                    ["update-delay", v, w @ ..] => {
+                        i.update_delay = num(v).map_err(&e)?;
+                        i.establish_wait = w.first().map_or(Ok(0), |w| num(w)).map_err(&e)?;
+                    }
                     ["listen", "limit", v] => i.listen_limit = num(v).map_err(&e)?,
                     ["listen", "range", p, "peer-group", g] => i.listen_ranges.push((p.parse().map_err(&e)?, g.to_string())),
                     ["shutdown", ..] => i.shutdown = true,
@@ -1082,6 +1458,14 @@ fn compile_instance(
                 }
             }
             ["coalesce-time", v] => i.coalesce_ms = num(v).map_err(&e)?,
+            ["advertisement-delay", v] => i.adv_delay = num(v).map_err(&e)?,
+            ["update-delay", v, w @ ..] => {
+                i.update_delay = num(v).map_err(&e)?;
+                i.establish_wait = w.first().map_or(Ok(0), |w| num(w)).map_err(&e)?;
+            }
+            ["read-quanta" | "write-quanta", v] => {
+                num::<u8>(v).map_err(&e)?;
+            }
             ["timers", "bgp", ..] => {}
             // Statements of the default family may appear at the top level.
             _ => {
@@ -1103,8 +1487,14 @@ fn compile_instance(
             p.keepalive = k;
             p.hold = h;
         }
-        if i.default_ipv4_unicast {
-            p.af[0] = Some(PeerAf::default());
+        p.cap_version = cap_version;
+        p.cap_link_local = cap_link_local;
+        p.cap_dynamic = cap_dynamic;
+        if i.default_shutdown {
+            p.shutdown = Some(String::new());
+        }
+        for f in i.default_families.iter().copied().chain(i.default_ipv4_unicast.then_some(Family::V4Unicast)) {
+            p.af[f as usize] = Some(PeerAf::default());
         }
         let own = &nbr[name];
         let group = own.iter().find_map(|(_, _, t)| (t.len() == 2 && t[0] == "peer-group").then(|| t[1].clone()));
@@ -1154,15 +1544,55 @@ fn rmap_opt(t: &[&str]) -> Option<String> {
     t.iter().position(|x| *x == "route-map").and_then(|p| t.get(p + 1)).map(|s| s.to_string())
 }
 
+/// Prefix from an address with a mask, or with the classful length.
+fn with_mask(a: &str, mask: Option<&str>) -> Result<Prefix, String> {
+    let ip: Ipv4Addr = a.parse().map_err(|_| format!("bad address '{a}'"))?;
+    let len = match mask {
+        Some(m) => {
+            let m = u32::from(m.parse::<Ipv4Addr>().map_err(|_| format!("bad mask '{m}'"))?);
+            if m.leading_ones() + m.trailing_zeros().min(32) != 32 {
+                return Err("the mask is not contiguous".into());
+            }
+            m.leading_ones() as u8
+        }
+        None => match ip.octets()[0] {
+            0 => 0,
+            1..=127 => 8,
+            128..=191 => 16,
+            _ => 24,
+        },
+    };
+    Prefix::new(IpAddr::V4(ip), len).ok_or_else(|| "bad prefix".into())
+}
+
+const MAX_MED: u32 = u32::MAX - 1;
+
 fn compile_af(t: &[&str], fam: Family, a: &mut AfConf) -> Result<bool, String> {
     let rts = |v: &[&str]| -> Result<Vec<[u8; 8]>, String> {
         v.iter().map(|x| parse_ecomm(2, x).ok_or_else(|| format!("bad route target '{x}'"))).collect()
     };
     match t {
-        ["network", p, o @ ..] => a.networks.push((p.parse()?, rmap_opt(o))),
+        ["network", p, o @ ..] if !o.contains(&"rd") => {
+            let after = |k: &str| o.iter().position(|x| *x == k).and_then(|p| o.get(p + 1));
+            let prefix = match (p.contains('/'), after("mask")) {
+                (true, _) => p.parse()?,
+                (false, m) => with_mask(p, m.copied())?,
+            };
+            a.networks.push(Network {
+                prefix,
+                route_map: rmap_opt(o),
+                backdoor: o.contains(&"backdoor"),
+                label_index: after("label-index").map(|x| num(x)).transpose()?,
+            });
+        }
         ["redistribute", proto, o @ ..] => {
+            // An OSPF instance or a kernel table.
+            let (proto, o) = match o.first() {
+                Some(n) if matches!(*proto, "ospf" | "table" | "table-direct") && n.parse::<u16>().is_ok() => (format!("{proto} {n}"), &o[1..]),
+                _ => (proto.to_string(), o),
+            };
             let m = o.iter().position(|x| *x == "metric").and_then(|p| o.get(p + 1));
-            a.redistribute.push((proto.to_string(), m.map(|m| num(m)).transpose()?, rmap_opt(o)));
+            a.redistribute.push((proto, m.map(|m| num(m)).transpose()?, rmap_opt(o)));
         }
         ["aggregate-address", p, o @ ..] => {
             let after = |k: &str| o.iter().position(|x| *x == k).and_then(|p| o.get(p + 1));
@@ -1176,9 +1606,14 @@ fn compile_af(t: &[&str], fam: Family, a: &mut AfConf) -> Result<bool, String> {
                 suppress_map: after("suppress-map").map(|s| s.to_string()),
             });
         }
-        ["maximum-paths", "ibgp", n, ..] => a.max_paths_ibgp = Some(num(n)?),
+        ["maximum-paths", "ibgp", n, o @ ..] => {
+            a.max_paths_ibgp = Some(num(n)?);
+            a.equal_cluster = o.contains(&"equal-cluster-length");
+        }
         ["maximum-paths", n] => a.max_paths = Some(num(n)?),
         ["distance", "bgp", x, y, z] => a.distance = Some((num(x)?, num(y)?, num(z)?)),
+        ["distance", d, p, l @ ..] if p.contains('/') => a.distances.push((num(d)?, p.parse()?, l.first().map(|x| x.to_string()))),
+        ["nexthop", "prefer-global"] => a.prefer_global = true,
         ["bgp", "dampening", v @ ..] => a.damp = Some(damp(v)?),
         ["table-map", m] => a.table_map = Some(m.to_string()),
         ["rd", "vpn", "export", v] => a.vpn.rd = Some(v.parse()?),
@@ -1197,10 +1632,11 @@ fn compile_af(t: &[&str], fam: Family, a: &mut AfConf) -> Result<bool, String> {
         ["route-map", "vpn", "export", m] => a.vpn.rmap_export = Some(m.to_string()),
         ["import", "vpn"] => a.vpn.import = true,
         ["export", "vpn"] => a.vpn.export = true,
+        ["import", "vrf", "route-map", m] => a.vpn.rmap_import = Some(m.to_string()),
         ["import", "vrf", v] => a.vpn.import_vrfs.push(v.to_string()),
         _ => return Ok(false),
     }
-    if a.networks.iter().any(|(p, _)| p.addr.is_ipv6() != (fam.afi_safi().0 == 2)) {
+    if a.networks.iter().any(|n| n.prefix.addr.is_ipv6() != (fam.afi_safi().0 == 2)) {
         return Err("prefix does not belong to this address family".into());
     }
     Ok(true)
@@ -1214,11 +1650,16 @@ fn compile_nbr(p: &mut PeerConf, fam: Option<Family>, no: bool, t: &[&str]) -> R
             p.remote_as = match *v {
                 "internal" => RemoteAs::Internal,
                 "external" => RemoteAs::External,
+                "auto" => RemoteAs::Auto,
                 v => RemoteAs::As(parse_as(v).ok_or("bad AS number")?),
             }
         }
         ["description", v @ ..] => p.description = v.join(" "),
         ["password", v] => p.password = Some(v.to_string()),
+        ["shutdown", "rtt", v, o @ ..] => {
+            p.shutdown_rtt = Some((num(v)?, if let ["count", n] = o { num(n)? } else { 1 }))
+        }
+        ["shutdown", ..] if no => p.shutdown = None,
         ["shutdown", v @ ..] => {
             p.shutdown = Some(if let ["message", m @ ..] = v { m.join(" ") } else { String::new() })
         }
@@ -1234,9 +1675,11 @@ fn compile_nbr(p: &mut PeerConf, fam: Option<Family>, no: bool, t: &[&str]) -> R
                 asn: parse_as(v).ok_or("bad AS number")?,
                 no_prepend: o.contains(&"no-prepend"),
                 replace_as: o.contains(&"replace-as"),
+                dual_as: o.contains(&"dual-as"),
             })
         }
         ["timers", "connect", v] => p.connect_retry = num(v)?,
+        ["timers", "delayopen", v] => p.delay_open = num(v)?,
         ["timers", k, h] => {
             p.keepalive = num(k)?;
             p.hold = num(h)?;
@@ -1252,6 +1695,22 @@ fn compile_nbr(p: &mut PeerConf, fam: Option<Family>, no: bool, t: &[&str]) -> R
         ["enforce-first-as"] => p.enforce_first_as = on,
         ["capability", "extended-nexthop"] => p.ext_nexthop = true,
         ["capability", "extended-message"] => p.no_ext_msg = no,
+        ["capability", "fqdn"] => p.no_fqdn = no,
+        ["capability", "software-version", o @ ..] => p.cap_version = on.then_some(o.is_empty()),
+        ["capability", "link-local"] => p.cap_link_local = on,
+        ["capability", "dynamic"] => p.cap_dynamic = on,
+        ["dont-capability-negotiate"] => p.dont_negotiate = true,
+        ["override-capability"] => p.override_cap = true,
+        ["extended-optional-parameters"] => p.ext_opt_params = true,
+        ["enforce-multihop"] => p.disable_connected_check = true,
+        ["ip-transparent"] => p.ip_transparent = true,
+        ["oad"] => p.oad = true,
+        ["rpki", "strict"] => p.rpki_strict = true,
+        ["graceful-shutdown"] => p.graceful_shutdown = true,
+        ["send-nexthop-characteristics"] => p.send_nhc = true,
+        ["extended-link-bandwidth"] => p.ext_link_bw = true,
+        ["disable-link-bw-encoding-ieee"] => p.no_ieee_bw = true,
+        ["aigp"] => p.aigp = true,
         ["capability", "orf", "prefix-list", d] => {
             let a = p.af[fam.unwrap_or(Family::V4Unicast) as usize].as_mut();
             if let Some(a) = a {
@@ -1291,7 +1750,7 @@ fn compile_nbr(p: &mut PeerConf, fam: Option<Family>, no: bool, t: &[&str]) -> R
             match t {
                 ["next-hop-self", o @ ..] => {
                     a.nh_self = true;
-                    a.nh_self_force = o.contains(&"force");
+                    a.nh_self_force = o.contains(&"force") || o.contains(&"all");
                 }
                 ["attribute-unchanged", o @ ..] => {
                     a.as_unchanged = o.is_empty() || o.contains(&"as-path");
@@ -1301,6 +1760,7 @@ fn compile_nbr(p: &mut PeerConf, fam: Option<Family>, no: bool, t: &[&str]) -> R
                 ["route-reflector-client"] => a.rr_client = true,
                 ["route-server-client"] => a.rs_client = true,
                 ["soft-reconfiguration", "inbound"] => a.soft_reconfig = true,
+                ["send-community", "extended", "rpki"] => a.send_ecomm_rpki = on,
                 ["send-community", o @ ..] => {
                     let k = o.first().copied().unwrap_or("all");
                     if matches!(k, "all" | "both" | "standard") {
@@ -1313,6 +1773,18 @@ fn compile_nbr(p: &mut PeerConf, fam: Option<Family>, no: bool, t: &[&str]) -> R
                         a.no_send_lcomm = no;
                     }
                 }
+                ["allowas-in", "route-map", m, o @ ..] => {
+                    a.allowas_map = Some(m.to_string());
+                    match o.first() {
+                        Some(&"origin") => a.allowas_origin = true,
+                        Some(n) => a.allowas_in = Some(num(n)?),
+                        None => a.allowas_in = Some(3),
+                    }
+                }
+                ["soo", v] => a.soo = Some(parse_ecomm(3, v).ok_or("bad site of origin")?),
+                ["accept-own"] => a.accept_own = true,
+                ["nexthop-local", "unchanged"] => a.nh_local_unchanged = true,
+                ["addpath-rx-paths-limit", n] => a.addpath_limit = num(n)?,
                 ["allowas-in", "origin"] => a.allowas_origin = true,
                 ["allowas-in", o @ ..] => a.allowas_in = Some(o.first().map_or(Ok(3), |x| num(x))?),
                 ["as-override"] => a.as_override = true,
@@ -1363,23 +1835,12 @@ impl Instance {
     pub fn public_as(&self) -> u32 {
         self.confed_id.unwrap_or(self.asn)
     }
-    pub fn peer_as_ok(&self, p: &PeerConf, asn: u32) -> bool {
-        let me = p.local_as.as_ref().map_or(self.asn, |l| l.asn);
-        match p.remote_as {
-            RemoteAs::As(a) => a == asn,
-            RemoteAs::Internal => asn == me,
-            RemoteAs::External => asn != me,
-        }
-    }
-}
-
-pub fn origin_is_private(a: u32) -> bool {
-    aspath::is_private(a)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::aspath;
 
     const SAMPLE: &str = "
 hostname r1
@@ -1497,7 +1958,7 @@ route-map B permit 10
         let mut a = crate::wire::attr::Attrs { med: 5, flags: crate::wire::attr::F_MED, as_path: aspath::from_seq(&[1, 2]), ..Default::default() };
         a.set_communities(vec![65000 << 16 | 9, 66]);
         assert!(!c.policies.per_prefix("A"));
-        assert!(c.policies.run("A", &mut a, &mut RmCtx::default()));
+        assert!(c.policies.run("A", &mut a, &mut RmCtx { ebgp: true, ..Default::default() }));
         assert_eq!(aspath::to_string(&a.as_path), "7 8 2");
         assert_eq!((a.med, a.origin), (15, 1));
         assert_eq!(a.communities().collect::<Vec<_>>(), vec![66]);

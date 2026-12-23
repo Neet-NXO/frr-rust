@@ -50,6 +50,8 @@ pub const D_BESTMOD: u8 = 4;
 pub const D_AGG: u8 = 8;
 /// The kernel confirmed the route (suppress-fib-pending).
 pub const D_INSTALLED: u8 = 0x10;
+/// A path that was used besides the best one is gone.
+pub const D_MULTIMOD: u8 = 0x20;
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]

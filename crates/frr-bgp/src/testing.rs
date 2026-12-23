@@ -65,7 +65,7 @@ pub fn text(a: &Attrs) -> String {
     add("cluster", x.cluster.chunks(4).map(|c| Ipv4Addr::from(<[u8; 4]>::try_from(c).unwrap()).to_string()).collect::<Vec<_>>().join(","));
     add("otc", x.otc.map_or(String::new(), |x| x.to_string()));
     add("aigp", x.aigp.map_or(String::new(), |x| x.to_string()));
-    add("other", x.other.iter().map(|o| o.1.to_string()).collect::<Vec<_>>().join(","));
+    add("other", x.other.iter().map(|o| format!("{}:{}", o.1, o.2.iter().map(|b| format!("{b:02x}")).collect::<String>())).collect::<Vec<_>>().join(","));
     add("label", if a.label != 0 { (a.label >> 4).to_string() } else { String::new() });
     o
 }

@@ -27,7 +27,11 @@ pub const AIGP: u8 = 26;
 pub const LINK_STATE: u8 = 29;
 pub const LARGE_COMMUNITIES: u8 = 32;
 pub const OTC: u8 = 35;
+/// Next hop dependent characteristics.
+pub const NHC: u8 = 39;
 pub const PREFIX_SID: u8 = 40;
+/// Characteristic: next-next-hop nodes.
+pub const NHC_NNHN: u16 = 2;
 
 pub const F_MED: u8 = 1;
 pub const F_LOCAL_PREF: u8 = 2;
@@ -38,6 +42,7 @@ pub const F_WEIGHT: u8 = 16;
 // Well-known communities.
 pub const C_GSHUT: u32 = 0xffff0000;
 pub const C_LLGR_STALE: u32 = 0xffff0006;
+pub const C_ACCEPT_OWN: u32 = 0xffff0001;
 pub const C_NO_LLGR: u32 = 0xffff0007;
 pub const C_BLACKHOLE: u32 = 0xffff029a;
 pub const C_NO_EXPORT: u32 = 0xffffff01;
@@ -57,6 +62,11 @@ pub struct Extra {
     pub aigp: Option<u64>,
     /// Route tag (local, never sent).
     pub tag: u32,
+    /// Kernel table and SR policy color set by policy (local, never sent).
+    pub table: u32,
+    pub color: u32,
+    /// Administrative distance set by policy, 0 = none.
+    pub distance: u8,
     /// Full NLRI for families with non-key NLRI fields (EVPN).
     pub nlri: Blob,
     /// Transitive attributes carried opaquely: (flags, type, value), sorted by type.
@@ -113,6 +123,9 @@ static NO_EXTRA: Extra = Extra {
     otc: None,
     aigp: None,
     tag: 0,
+    table: 0,
+    color: 0,
+    distance: 0,
     nlri: Blob::EMPTY,
     other: Vec::new(),
 };
@@ -129,6 +142,19 @@ impl Attrs {
         let mut e = (*self.x()).clone();
         f(&mut e);
         self.extra = if e == NO_EXTRA { None } else { Some(Arc::new(e)) };
+    }
+    /// Value of an attribute that is carried opaquely.
+    pub fn other(&self, typ: u8) -> Option<&Blob> {
+        self.x().other.iter().find(|o| o.1 == typ).map(|o| &o.2)
+    }
+    pub fn set_other(&mut self, flags: u8, typ: u8, v: Option<&[u8]>) {
+        self.edit_extra(|x| {
+            x.other.retain(|o| o.1 != typ);
+            if let Some(v) = v {
+                x.other.push((flags, typ, Blob::new(v)));
+                x.other.sort_by_key(|o| o.1);
+            }
+        });
     }
     pub fn communities(&self) -> impl Iterator<Item = u32> + '_ {
         self.comm.chunks_exact(4).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
@@ -188,6 +214,10 @@ pub struct ParseCtx {
     /// Peer is external (not iBGP and not a confederation member).
     pub ebgp: bool,
     pub confed: bool,
+    /// External, but in the same administrative domain.
+    pub oad: bool,
+    /// Use the accumulated IGP metric.
+    pub aigp: bool,
     /// Accept loopback and class E next hops.
     pub martian: bool,
     pub discard: Vec<u8>,
@@ -252,7 +282,7 @@ pub fn parse_attrs<'a>(data: &'a [u8], ctx: &ParseCtx) -> Result<Parsed<'a>, Not
             ORIGIN | AS_PATH | NEXT_HOP | LOCAL_PREF | ATOMIC_AGGREGATE => Some(0x40),
             MED | ORIGINATOR_ID | CLUSTER_LIST | MP_REACH | MP_UNREACH | AIGP | LINK_STATE => Some(0x80),
             AGGREGATOR | COMMUNITIES | EXT_COMMUNITIES | AS4_PATH | AS4_AGGREGATOR | LARGE_COMMUNITIES
-            | PMSI_TUNNEL | TUNNEL_ENCAP | IPV6_EXT_COMMUNITIES | OTC | PREFIX_SID => Some(0xc0),
+            | PMSI_TUNNEL | TUNNEL_ENCAP | IPV6_EXT_COMMUNITIES | OTC | NHC | PREFIX_SID => Some(0xc0),
             _ => None,
         };
         if want.is_some_and(|w| w != flags & 0xc0) {
@@ -288,7 +318,7 @@ pub fn parse_attrs<'a>(data: &'a [u8], ctx: &ParseCtx) -> Result<Parsed<'a>, Not
                 a.flags |= F_MED;
             }
             MED => taw = Some("invalid MED"),
-            LOCAL_PREF if ctx.ebgp => {}
+            LOCAL_PREF if ctx.ebgp && !ctx.oad => {}
             LOCAL_PREF if v.len() == 4 => {
                 a.local_pref = u32::from_be_bytes(ip4(v));
                 a.flags |= F_LOCAL_PREF;
@@ -305,13 +335,7 @@ pub fn parse_attrs<'a>(data: &'a [u8], ctx: &ParseCtx) -> Result<Parsed<'a>, Not
             COMMUNITIES if !v.is_empty() && v.len() % 4 == 0 => a.comm = canon_list(v, 4),
             COMMUNITIES => taw = Some("malformed COMMUNITIES"),
             EXT_COMMUNITIES if !v.is_empty() && v.len() % 8 == 0 => {
-                a.ecomm = if ctx.ebgp {
-                    // Non-transitive extended communities do not cross AS borders.
-                    let keep: Vec<u8> = v.chunks_exact(8).filter(|c| c[0] & 0x40 == 0).flatten().copied().collect();
-                    canon_list(&keep, 8)
-                } else {
-                    canon_list(v, 8)
-                }
+                a.ecomm = canon_list(v, 8)
             }
             EXT_COMMUNITIES => taw = Some("malformed EXTENDED COMMUNITIES"),
             LARGE_COMMUNITIES if !v.is_empty() && v.len() % 12 == 0 => a.lcomm = canon_list(v, 12),
@@ -324,12 +348,12 @@ pub fn parse_attrs<'a>(data: &'a [u8], ctx: &ParseCtx) -> Result<Parsed<'a>, Not
             OTC if v.len() == 4 => ex.otc = Some(u32::from_be_bytes(ip4(v))),
             OTC => taw = Some("malformed OTC"),
             AIGP => {
-                if !ctx.ebgp {
+                if !ctx.ebgp || ctx.aigp || ctx.oad {
                     let mut t = Rd(v);
                     while let (Some(ty), Some(l)) = (t.u8(), t.u16()) {
                         let Some(b) = t.take((l as usize).saturating_sub(3)) else { break };
                         if ty == 1 && b.len() == 8 {
-                            ex.aigp = Some(u64::from_be_bytes(b.try_into().unwrap()));
+                            ex.aigp = Some(u64::from_be_bytes(b.try_into().unwrap())).filter(|m| *m != u64::MAX);
                             break;
                         }
                     }
@@ -418,6 +442,8 @@ pub fn parse_attrs<'a>(data: &'a [u8], ctx: &ParseCtx) -> Result<Parsed<'a>, Not
             p.attrs.flags |= F_NEXTHOP;
         }
     }
+    // The characteristics are those of the next hop named in them.
+    ex.other.retain(|(_, t, v)| *t != NHC || nhc_next_hop(v) == Some(p.attrs.nexthop));
     if ex != NO_EXTRA {
         ex.other.sort_by_key(|o| o.1);
         p.attrs.extra = Some(Arc::new(ex));
@@ -558,6 +584,7 @@ pub fn community_str(c: u32) -> String {
     match c {
         C_GSHUT => "graceful-shutdown".into(),
         C_LLGR_STALE => "llgr-stale".into(),
+        C_ACCEPT_OWN => "accept-own".into(),
         C_NO_LLGR => "no-llgr".into(),
         C_BLACKHOLE => "blackhole".into(),
         C_NO_EXPORT => "no-export".into(),
@@ -572,6 +599,7 @@ pub fn parse_community(s: &str) -> Option<u32> {
     Some(match s {
         "graceful-shutdown" => C_GSHUT,
         "llgr-stale" => C_LLGR_STALE,
+        "accept-own" => C_ACCEPT_OWN,
         "no-llgr" => C_NO_LLGR,
         "blackhole" => C_BLACKHOLE,
         "no-export" => C_NO_EXPORT,
@@ -627,6 +655,21 @@ pub fn ecomm_string(a: &Attrs) -> String {
             3 if c[0] <= 2 => "SoO",
             _ => {
                 return match (c[0], c[1]) {
+                    (0 | 0x40, 4) => {
+                        let bw = f32::from_be_bytes([c[4], c[5], c[6], c[7]]).max(0.0) as u64;
+                        let unit = match bw {
+                            125_000_000.. => format!("{:.3} Gbps", (bw / 125_000_000) as f32),
+                            125_000.. => format!("{:.3} Mbps", (bw / 125_000) as f32),
+                            125.. => format!("{:.3} Kbps", (bw / 125) as f32),
+                            _ => format!("{} bps", bw * 8),
+                        };
+                        format!("LB:{}:{bw} ({unit})", u16::from_be_bytes([c[2], c[3]]))
+                    }
+                    (1 | 0x41, 9) => format!("NT:{}", Ipv4Addr::new(c[2], c[3], c[4], c[5])),
+                    (3, 0x0b) => {
+                        let v = u32::from_be_bytes([c[4], c[5], c[6], c[7]]);
+                        format!("Color:{}{}:{v}", c[2] >> 7, c[2] >> 6 & 1)
+                    }
                     (3, 0x0c) => format!("ET:{}", u16::from_be_bytes([c[6], c[7]])),
                     (6, 0) => format!("MM:{}", u32::from_be_bytes([c[4], c[5], c[6], c[7]])),
                     (6, 3) => {
@@ -650,10 +693,127 @@ pub fn ecomm_string(a: &Attrs) -> String {
 }
 
 /// Link bandwidth extended community, in bytes per second.
-pub fn link_bandwidth(a: &Attrs) -> Option<f32> {
-    a.ecomm
-        .chunks_exact(8)
-        .find(|c| c[0] & 0xbf == 0 && c[1] == 4)
-        .map(|c| f32::from_be_bytes([c[4], c[5], c[6], c[7]]))
-        .filter(|b| b.is_finite() && *b > 0.0)
+/// Link bandwidth in octets per second. `integer`: the short form does not
+/// hold a float.
+pub fn bandwidth(a: &Attrs, integer: bool) -> Option<u64> {
+    let short = a.ecomm.chunks_exact(8).find(|c| c[0] & 0xbf == 0 && c[1] == 4).map(|c| {
+        let v = [c[4], c[5], c[6], c[7]];
+        if integer { u32::from_be_bytes(v) as u64 } else { f32::from_be_bytes(v).max(0.0) as u64 }
+    });
+    let long = || {
+        let v = a.other(IPV6_EXT_COMMUNITIES)?;
+        let c = v.chunks_exact(20).find(|c| c[0] & 0xbf == 2 && c[1] == 6)?;
+        Some(u64::from_be_bytes(c[4..12].try_into().unwrap()))
+    };
+    short.filter(|b| *b > 0).or_else(long).filter(|b| *b > 0)
+}
+
+/// Replace the link bandwidth.
+pub fn set_bandwidth(a: &mut Attrs, asn: u32, bytes: u64, local: bool, style: crate::policy::BwStyle) {
+    let t = if local { 0x40 } else { 0 };
+    if style.extended {
+        let mut c = [0u8; 20];
+        c[0] = 2 | t;
+        c[1] = 6;
+        c[4..12].copy_from_slice(&bytes.to_be_bytes());
+        c[12..16].copy_from_slice(&asn.to_be_bytes());
+        let old = a.other(IPV6_EXT_COMMUNITIES).cloned().unwrap_or_default();
+        let mut v: Vec<u8> = old.chunks_exact(20).filter(|c| !(c[0] & 0xbf == 2 && c[1] == 6)).flatten().copied().collect();
+        v.extend_from_slice(&c);
+        a.set_other(0xc0, IPV6_EXT_COMMUNITIES, Some(&v));
+        return;
+    }
+    let b = if style.integer { bytes.min(u32::MAX as u64) as u32 } else { (bytes as f32).to_bits() }.to_be_bytes();
+    let asn = u16::try_from(asn).unwrap_or(aspath::AS_TRANS as u16).to_be_bytes();
+    let mut v: Vec<u8> = a.ecomm.chunks_exact(8).filter(|c| !(c[0] & 0xbf == 0 && c[1] == 4)).flatten().copied().collect();
+    v.extend_from_slice(&[t, 4, asn[0], asn[1], b[0], b[1], b[2], b[3]]);
+    a.ecomm = canon_list(&v, 8);
+}
+
+/// Label index of a prefix SID (RFC 8669).
+pub fn set_label_index(a: &mut Attrs, i: u32) {
+    let v = [&[1, 0, 7, 0, 0, 0][..], &i.to_be_bytes()].concat();
+    a.set_other(0xc0, PREFIX_SID, Some(&v));
+}
+
+/// SRv6 service TLV (RFC 9252): 4 is the older VPN SID, 5 an L3 service.
+pub fn srv6_service(a: &Attrs) -> Option<(u8, &[u8])> {
+    let mut r = Rd(a.other(PREFIX_SID)?);
+    while let (Some(t), Some(l)) = (r.u8(), r.u16()) {
+        let v = r.take(l as usize)?;
+        if t == 4 || t == 5 {
+            return Some((t, v));
+        }
+    }
+    None
+}
+
+/// Tunnel type from the encapsulation community.
+pub fn tunnel_type(a: &Attrs) -> crate::policy::Dataplane {
+    use crate::policy::Dataplane::*;
+    if srv6_service(a).is_some() {
+        return Srv6;
+    }
+    match a.ecomm.chunks_exact(8).find(|c| c[0] == 3 && c[1] == 0x0c).map(|c| c[7]) {
+        Some(10) => Mpls,
+        _ => Vxlan,
+    }
+}
+
+/// VNI in the first label of an EVPN MAC/IP or prefix route as received.
+pub fn evpn_vni(raw: &[u8]) -> Option<u32> {
+    let at = match raw.first()? {
+        2 => 2 + 30 + *raw.get(31)? as usize / 8,
+        5 => raw.len().checked_sub(3)?,
+        _ => return None,
+    };
+    let b = raw.get(at..at + 3)?;
+    Some(u32::from_be_bytes([0, b[0], b[1], b[2]]))
+}
+
+/// VNI in the provider tunnel attribute.
+pub fn pmsi_vni(a: &Attrs) -> Option<u32> {
+    let b = a.other(PMSI_TUNNEL)?.get(2..5)?;
+    Some(u32::from_be_bytes([0, b[0], b[1], b[2]]))
+}
+
+/// Set the gateway of an EVPN prefix route of the same address family.
+pub fn set_evpn_gateway(a: &mut Attrs, g: IpAddr) {
+    let gw = match g {
+        IpAddr::V4(g) => g.octets().to_vec(),
+        IpAddr::V6(g) => g.octets().to_vec(),
+    };
+    let mut raw = a.x().nlri.to_vec();
+    // Type, length, RD, ESI, tag, length, prefix, gateway, label.
+    if raw.first() == Some(&5) && raw.len() == 2 + 8 + 10 + 4 + 1 + 2 * gw.len() + 3 {
+        let at = raw.len() - 3 - gw.len();
+        raw[at..at + gw.len()].copy_from_slice(&gw);
+        a.edit_extra(|x| x.nlri = Blob::new(&raw));
+    }
+}
+
+/// Next hop in a characteristics attribute.
+fn nhc_next_hop(v: &[u8]) -> Option<IpAddr> {
+    match v.get(3)? {
+        4 => Some(IpAddr::V4(<[u8; 4]>::try_from(v.get(4..8)?).ok()?.into())),
+        16 => Some(IpAddr::V6(<[u8; 16]>::try_from(v.get(4..20)?).ok()?.into())),
+        _ => None,
+    }
+}
+
+/// Characteristics after the next hop, as (code, value).
+pub fn nhc_tlvs(v: &[u8]) -> Vec<(u16, &[u8])> {
+    let mut r = Rd(v.get(4 + v.get(3).copied().unwrap_or(0) as usize..).unwrap_or(&[]));
+    let mut out = vec![];
+    while let (Some(c), Some(l)) = (r.u16(), r.u16()) {
+        let Some(b) = r.take(l as usize) else { break };
+        out.push((c, b));
+    }
+    out
+}
+
+/// Number of next-next hops behind the next hop.
+pub fn next_next_hops(a: &Attrs) -> Option<u64> {
+    let v = a.other(NHC)?;
+    nhc_tlvs(v).iter().find(|t| t.0 == NHC_NNHN).map(|t| (t.1.len() as u64 / 4).saturating_sub(1)).filter(|n| *n > 0)
 }

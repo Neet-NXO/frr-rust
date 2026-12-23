@@ -186,7 +186,7 @@ fn aggregate_installs_a_blackhole() {
 
 #[test]
 fn suppress_fib_pending() {
-    let (mut n, m) = start(&[11, 12], " bgp suppress-fib-pending\n");
+    let (mut n, m) = start(&[11, 12], " bgp suppress-fib-pending 0\n");
     nh(&mut n, 0, 11, true, true, 0);
     n.send(11, P, "");
     nh(&mut n, 0, 11, true, true, 0);

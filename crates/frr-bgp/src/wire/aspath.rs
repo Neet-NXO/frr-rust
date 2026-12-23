@@ -264,6 +264,10 @@ pub fn from_seq(a: &[u32]) -> Blob {
 }
 
 pub fn to_string(p: &[u8]) -> String {
+    to_text(p, Default::default())
+}
+
+pub fn to_text(p: &[u8], n: crate::config::AsNotation) -> String {
     use std::fmt::Write;
     let mut o = String::new();
     for (t, s) in segments(p) {
@@ -281,7 +285,12 @@ pub fn to_string(p: &[u8]) -> String {
             if i > 0 {
                 o.push_str(sep);
             }
-            let _ = write!(o, "{a}");
+            match n {
+                crate::config::AsNotation::Plain => {
+                    let _ = write!(o, "{a}");
+                }
+                n => o.push_str(&n.show(a)),
+            }
         }
         o.push_str(close);
     }

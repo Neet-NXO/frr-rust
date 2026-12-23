@@ -1,0 +1,33 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ neighbor 10.0.0.14 remote-as 65014
+ neighbor 10.0.0.2 remote-as 65000
+ bgp bestpath as-path multipath-relax
+ neighbor 10.0.0.14 extended-link-bandwidth
+ neighbor 10.0.0.13 send-nexthop-characteristics
+ address-family ipv4 unicast
+  maximum-paths 4
+---
+peer 11
+peer 12
+peer 13
+peer 14
+peer 2
+send 11 10.1.0.0/16 ecomm=0004fdf34cee6b28
+sleep 0.2
+send 12 10.2.0.0/16
+send 12 10.3.0.0/16
+send 12 10.1.0.0/16 ecomm=0004fdf34db2d05e
+send 11 10.2.0.0/16 ecomm=0004fdf34cee6b28
+send 11 10.3.0.0/16
+send 11 10.4.0.0/16 ecomm=4004fdf34cee6b28
+dump a
+withdraw 12 10.1.0.0/16
+dump b
+conf router bgp 65000; bgp bestpath bandwidth skip-missing
+dump c

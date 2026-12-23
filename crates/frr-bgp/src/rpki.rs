@@ -26,6 +26,7 @@ pub struct Update {
 pub struct Vrps {
     by_server: HashMap<usize, HashSet<Vrp>>,
     map: HashMap<Prefix, Vec<(u8, u32)>>,
+    connected: HashSet<usize>,
 }
 
 pub const NOT_CHECKED: u8 = 0;
@@ -53,6 +54,14 @@ impl Vrps {
             self.map.entry(v.prefix).or_default().push((v.max_len, v.asn));
         }
         true
+    }
+
+    /// A server delivered its data. Returns true for the first one.
+    pub fn connect(&mut self, server: usize) -> bool {
+        self.connected.insert(server) && self.connected.len() == 1
+    }
+    pub fn connected(&self) -> bool {
+        !self.connected.is_empty()
     }
 
     pub fn len(&self) -> usize {

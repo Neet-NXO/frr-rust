@@ -14,6 +14,10 @@ pub const CAP_ADDPATH: u8 = 69;
 pub const CAP_ENHANCED_RR: u8 = 70;
 pub const CAP_LLGR: u8 = 71;
 pub const CAP_FQDN: u8 = 73;
+pub const CAP_DYNAMIC: u8 = 67;
+pub const CAP_VERSION: u8 = 75;
+pub const CAP_PATHS_LIMIT: u8 = 76;
+pub const CAP_LINK_LOCAL: u8 = 77;
 
 /// RFC 9234 roles, by wire value.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -79,6 +83,18 @@ pub struct Open {
     pub hostname: Option<String>,
     /// (family, can receive ORF, can send ORF), prefix ORF type 64.
     pub orf: Vec<(Family, bool, bool)>,
+    /// A link-local address alone is a complete next hop.
+    pub link_local: bool,
+    /// CAPABILITY messages are understood.
+    pub dynamic: bool,
+    /// Software version, and whether to use the older encoding.
+    pub version: Option<(String, bool)>,
+    /// Most paths per prefix we want to get.
+    pub paths_limit: Vec<(Family, u16)>,
+    /// Always use the long format for optional parameters (RFC 9072).
+    pub ext_params: bool,
+    /// Send no capabilities at all.
+    pub bare: bool,
     /// Capability codes seen, for diagnostics.
     pub codes: Vec<u8>,
 }
@@ -164,12 +180,36 @@ impl Open {
             v.push(0);
             cap(&mut c, CAP_FQDN, &v);
         }
+        if self.link_local {
+            cap(&mut c, CAP_LINK_LOCAL, &[]);
+        }
+        if self.dynamic {
+            cap(&mut c, CAP_DYNAMIC, &[]);
+        }
+        if let Some((s, old)) = &self.version {
+            let s = &s.as_bytes()[..s.len().min(64)];
+            let v = if *old { [&[s.len() as u8], s].concat() } else { s.to_vec() };
+            cap(&mut c, CAP_VERSION, &v);
+        }
+        if !self.paths_limit.is_empty() {
+            let mut v = vec![];
+            for (f, n) in &self.paths_limit {
+                push_fam(&mut v, *f);
+                v.extend_from_slice(&n.to_be_bytes());
+            }
+            cap(&mut c, CAP_PATHS_LIMIT, &v);
+        }
+        if self.bare {
+            c.clear();
+        }
         let mut m = begin(MSG_OPEN);
         m.push(4);
         m.extend_from_slice(&u16::try_from(self.asn).unwrap_or(AS_TRANS as u16).to_be_bytes());
         m.extend_from_slice(&self.hold.to_be_bytes());
         m.extend_from_slice(&self.router_id);
-        if c.len() + 2 <= 255 {
+        if c.is_empty() {
+            m.push(0);
+        } else if c.len() + 2 <= 255 && !self.ext_params {
             m.extend_from_slice(&[c.len() as u8 + 2, 2, c.len() as u8]);
         } else {
             // RFC 9072 extended optional parameters.
@@ -233,7 +273,7 @@ impl Open {
         Ok(o)
     }
 
-    fn capability(&mut self, code: u8, v: &[u8]) -> Option<()> {
+    pub fn capability(&mut self, code: u8, v: &[u8]) -> Option<()> {
         self.codes.push(code);
         let mut r = Rd(v);
         match code {
@@ -309,6 +349,20 @@ impl Open {
                 let n = r.u8()? as usize;
                 self.hostname = Some(String::from_utf8_lossy(r.take(n)?).into_owned());
             }
+            CAP_DYNAMIC => self.dynamic = true,
+            CAP_LINK_LOCAL => self.link_local = true,
+            CAP_VERSION => {
+                let old = v.len() > 1 && v[0] as usize == v.len() - 1;
+                self.version = Some((String::from_utf8_lossy(&v[old as usize..]).into_owned(), old));
+            }
+            CAP_PATHS_LIMIT => {
+                while !r.is_empty() {
+                    let (a, s, n) = (r.u16()?, r.u8()?, r.u16()?);
+                    if let Some(f) = Family::from_afi_safi(a, s) {
+                        self.paths_limit.push((f, n));
+                    }
+                }
+            }
             _ => {}
         }
         Some(())
@@ -333,7 +387,15 @@ pub struct Negotiated {
     pub llgr: Vec<(Family, bool, u32)>,
     pub hostname: Option<String>,
     pub remote_role: Option<Role>,
-    /// We may send prefix ORFs for these families.
+    /// AS number in our OPEN message.
+    pub local_as: u32,
+    /// RFC 8538: both sides keep routes across NOTIFICATIONs.
+    pub gr_notification: bool,
+    pub link_local: bool,
+    pub dynamic: bool,
+    pub version: Option<String>,
+    /// Most paths per prefix the neighbour wants (not 0).
+    pub paths_limit: Vec<(Family, u16)>,
     /// Families we send and accept outbound route filters for.
     pub orf_tx: Vec<Family>,
     pub orf_rx: Vec<Family>,
@@ -363,6 +425,12 @@ pub fn negotiate(l: &Open, r: &Open) -> Negotiated {
         llgr: if l.llgr.is_empty() { vec![] } else { r.llgr.clone() },
         hostname: r.hostname.clone(),
         remote_role: r.role,
+        local_as: l.asn,
+        gr_notification: [l, r].iter().all(|x| x.gr.as_ref().is_some_and(|g| g.notification)),
+        link_local: l.link_local && r.link_local,
+        dynamic: l.dynamic && r.dynamic,
+        version: r.version.as_ref().map(|v| v.0.clone()),
+        paths_limit: r.paths_limit.iter().copied().filter(|x| x.1 > 0).collect(),
         orf_tx: dir(&r.orf, &l.orf),
         orf_rx: dir(&l.orf, &r.orf),
         families,
@@ -389,6 +457,12 @@ mod tests {
             role: Some(Role::Customer),
             hostname: Some("r1".into()),
             orf: vec![(Family::V4Unicast, true, true)],
+            link_local: true,
+            dynamic: true,
+            version: Some(("FRRouting/10".into(), false)),
+            paths_limit: vec![(Family::V4Unicast, 3)],
+            ext_params: false,
+            bare: false,
             codes: vec![],
         }
     }
@@ -409,6 +483,23 @@ mod tests {
         let mut d = Open::decode(&m).unwrap();
         d.codes.clear();
         assert_eq!(d, big);
+    }
+    #[test]
+    fn formats() {
+        let mut o = full();
+        o.families.truncate(1);
+        o.ext_params = true;
+        o.version = Some(("FRRouting/10".into(), true));
+        let m = o.encode();
+        assert_eq!(m[28], 255);
+        let mut d = Open::decode(&m).unwrap();
+        d.codes.clear();
+        d.ext_params = true;
+        assert_eq!(d, o);
+        o.bare = true;
+        let m = o.encode();
+        assert_eq!((m.len(), m[28]), (29, 0));
+        assert_eq!(Open::decode(&m).unwrap().asn, AS_TRANS);
     }
     #[test]
     fn negotiation() {

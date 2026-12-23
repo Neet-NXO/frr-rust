@@ -8,7 +8,7 @@
 use super::*;
 use crate::blob::Blob;
 use crate::config::AddPathTx;
-use crate::policy::{NhMode, Policies, RmCtx};
+use crate::policy::{BwStyle, Match, NhMode, PeerNames, Policies, RmCtx};
 use crate::wire::attr::EncodeCtx;
 use crate::wire::nlri;
 use crate::wire::open::Role;
@@ -46,7 +46,15 @@ pub struct Params {
     local_as: u32,
     also_as: Option<u32>,
     remote_as: u32,
-    addr: Option<IpAddr>,
+    names: Option<Arc<PeerNames>>,
+    oad: bool,
+    aigp: bool,
+    bw_style: BwStyle,
+    /// Send next hop characteristics, with this address as our next hop.
+    nhc: Option<IpAddr>,
+    max_med: Option<u32>,
+    rtt: u32,
+    paths_limit: usize,
     role: Option<Role>,
     enc: EncodeCtx,
     max: usize,
@@ -88,6 +96,9 @@ pub struct Group {
     cond_ok: bool,
     cond_version: u64,
     pub advertised: usize,
+    /// Destinations to send although the selected path stayed the same.
+    pub(super) force: HashSet<DestId>,
+    pub(super) force_all: bool,
 }
 
 impl Group {
@@ -110,6 +121,8 @@ impl Group {
             cond_ok: true,
             cond_version: u64::MAX,
             advertised: 0,
+            force: HashSet::new(),
+            force_all: false,
         }
     }
 
@@ -126,6 +139,20 @@ impl Group {
             self.bits[w] |= b;
             self.dirty.push(d);
         }
+    }
+    /// Something besides the best path changed that is part of the message.
+    pub(super) fn mark_force(&mut self, d: DestId) {
+        self.mark(d);
+        self.force.insert(d);
+    }
+    pub(super) fn mark_all(&mut self) {
+        self.full = true;
+        self.force_all = true;
+        self.dirty.clear();
+    }
+    pub(super) fn uses_rpki(&self) -> bool {
+        let map = |m: &String| self.p.pol.uses(m, &|m| matches!(m, Match::Rpki(_)));
+        self.p.af.send_ecomm_rpki || self.p.af.rmap_out.as_ref().is_some_and(map)
     }
     pub(super) fn all_paths(&self) -> bool {
         self.p.addpath
@@ -167,6 +194,9 @@ pub struct View<'a> {
     pub nhs: &'a [Nh],
     pub t: &'a Table,
     pub aggs: &'a [local::Agg],
+    pub vrps: &'a crate::rpki::Vrps,
+    pub insts: &'a [Inst],
+    pub origins: &'a HashMap<(DestId, u32), (AttrId, PeerId)>,
 }
 
 impl View<'_> {
@@ -189,6 +219,67 @@ impl View<'_> {
             || g.default_attr.is_some()
             || self.aggs.iter().any(|a| a.active && (a.conf.summary_only || a.conf.suppress_map.is_some()))
             || self.inst.conf.suppress_fib_pending
+            || p.nhc.is_some()
+            || a.send_ecomm_rpki
+            || a.accept_own
+            || self.inst.saw_bandwidth && self.multipath()
+    }
+
+    fn multipath(&self) -> bool {
+        let a = &self.inst.conf.af[self.fam as usize];
+        a.max_paths.unwrap_or(1) > 1 || a.max_paths_ibgp.unwrap_or(1) > 1
+    }
+
+    /// The selected paths, best first.
+    fn chosen(&self, d: DestId) -> impl Iterator<Item = &Path> {
+        self.t.best(d).into_iter().chain(self.t.paths(d).iter().filter(|p| p.flags & P_MULTIPATH != 0))
+    }
+
+    /// Sum of the link bandwidths, number of selected paths, and whether all
+    /// of them have a bandwidth.
+    fn cumulative(&self, d: DestId) -> (u64, u16, bool) {
+        let (mut sum, mut n, mut all) = (0u64, 0, true);
+        for p in self.chosen(d) {
+            let int = self.peers[p.peer as usize].as_ref().is_some_and(|p| p.conf.no_ieee_bw);
+            let bw = attr::bandwidth(&self.store.get(p.attr).attrs, int);
+            sum = sum.saturating_add(bw.unwrap_or(0));
+            all &= bw.is_some();
+            n += 1;
+        }
+        (sum, n, all)
+    }
+
+    /// Policy context for a route sent to a group.
+    pub(super) fn rm_ctx(&self, p: &Params, d: DestId, e: Entry, a: &Attrs) -> RmCtx {
+        let conf = &self.inst.conf;
+        let ent = self.store.get(e.attr);
+        let nh = self.nhs.get(ent.nh as usize);
+        let (sum, n, _) = if self.multipath() { self.cumulative(d) } else { (0, 1, false) };
+        let mut c = RmCtx {
+            peer: p.names.clone(),
+            src_peer: self.peers[e.src as usize].as_ref().map(|p| p.names.clone()),
+            ebgp: p.kind == PeerKind::Ebgp,
+            asn: conf.asn,
+            local_as: p.local_as,
+            rtt: p.rtt,
+            multipath: (sum, n),
+            reference_bw: conf.reference_bw,
+            bw_style: p.bw_style,
+            source_vrf: self.insts.get(a.scope as usize).map(|i| i.conf.vrf.as_deref().unwrap_or("default").into()),
+            interface: self.peers[e.src as usize].as_ref().and_then(|p| p.iface.clone()),
+            local_route: e.src == LOCAL,
+            igp_metric: nh.map_or(0, |n| n.metric),
+            ..Default::default()
+        };
+        c.set_key(self.fam, self.t.key(d));
+        c.rpki = c.prefix.map_or(0, |q| self.vrps.validate(&q, aspath::origin_as(&a.as_path)));
+        if e.src == LOCAL {
+            c.proto = Some(match self.t.best(d).map(|p| p.path_id) {
+                Some(PID_REDIST) => local::proto_name(self.inst, c.prefix),
+                _ => "static",
+            });
+        }
+        c
     }
 
     /// Outbound attributes of a route towards a group, or `None` if it must
@@ -221,12 +312,14 @@ impl View<'_> {
             && self.peers.get(e.src as usize).and_then(|x| x.as_ref()).and_then(|x| x.af(fam)).is_some_and(|x| x.rs_client);
         // Well-known communities.
         let ebgp = p.kind == PeerKind::Ebgp;
+        // Neighbours in our administrative domain get what stays inside an AS.
+        let outside = ebgp && !p.oad;
         if !a.comm.is_empty() {
             for c in a.communities() {
                 match c {
                     attr::C_NO_ADVERTISE if !transparent => return None,
-                    attr::C_NO_EXPORT if ebgp && !transparent => return None,
-                    attr::C_LOCAL_AS if p.kind != PeerKind::Ibgp && !transparent => return None,
+                    attr::C_NO_EXPORT if outside && !transparent => return None,
+                    attr::C_LOCAL_AS if (outside || p.kind == PeerKind::Confed) && !transparent => return None,
                     // RFC 9494: only to peers that understand it.
                     attr::C_LLGR_STALE if !p.llgr => return None,
                     _ => {}
@@ -257,16 +350,15 @@ impl View<'_> {
         if p.loop_check && aspath::count(&a.as_path, p.remote_as) > 0 {
             return None;
         }
-        let pfx = key.prefix(fam);
-        if let Some(q) = pfx {
-            let hidden = self.aggs.iter().any(|x| x.suppresses(&q, a, &p.pol));
-            if hidden {
-                let mut t = a.clone();
-                let mut c = RmCtx::default();
-                c.set_key(fam, key);
-                if !af.unsuppress.as_ref().is_some_and(|m| p.pol.run(m, &mut t, &mut c)) {
-                    return None;
-                }
+        if af.soo.is_some_and(|s| a.ecomm.chunks_exact(8).any(|c| c == s)) {
+            return None;
+        }
+        // Routes hidden by an aggregate need the unsuppress map, which then
+        // takes the place of the outbound route map.
+        let mut map = af.rmap_out.as_ref();
+        if let Some(q) = key.prefix(fam) {
+            if self.aggs.iter().any(|x| x.suppresses(&q, a, &p.pol)) {
+                map = Some(af.unsuppress.as_ref()?);
             }
             for l in [&af.plist_out, &af.dlist_out].into_iter().flatten() {
                 if !p.pol.prefix_permitted(l, &q) {
@@ -284,8 +376,7 @@ impl View<'_> {
         }
         if let Some(adv) = &af.advertise {
             let mut t = a.clone();
-            let mut c = RmCtx::default();
-            c.set_key(fam, key);
+            let mut c = self.rm_ctx(p, d, e, a);
             if !g.cond_ok && p.pol.run(&adv.map, &mut t, &mut c) {
                 return None;
             }
@@ -293,7 +384,7 @@ impl View<'_> {
 
         let mut o = a.clone();
         o.weight = 0;
-        if ebgp {
+        if outside {
             if o.has(attr::F_MED) && e.src != LOCAL && !transparent && !af.med_unchanged {
                 o.flags &= !attr::F_MED;
                 o.med = 0;
@@ -313,26 +404,15 @@ impl View<'_> {
                 && !af.nh_unchanged
                 && if af.nh_self || af.nh_self_force { !reflect || af.nh_self_force } else { ebgp && !third_party && !evpn };
         // Route map.
-        if let Some(m) = &af.rmap_out {
+        let mut bw_set = false;
+        if let Some(m) = map {
             let keep_nh = reflect && !p.rr_outbound_policy;
             let (nh, ex) = (o.nexthop, o.extra.clone());
-            let mut c = RmCtx {
-                peer: p.addr,
-                local_as: conf.asn,
-                local_route: e.src == LOCAL,
-                igp_metric: self.nhs.get(ent.nh as usize).map_or(0, |n| n.metric),
-                ..Default::default()
-            };
-            c.set_key(fam, key);
-            if e.src == LOCAL {
-                c.proto = Some(match self.t.best(d).map(|p| p.path_id) {
-                    Some(PID_REDIST) => local::proto_name(self.inst, pfx),
-                    _ => "static",
-                });
-            }
+            let mut c = self.rm_ctx(p, d, e, a);
             if !p.pol.run(m, &mut o, &mut c) {
                 return None;
             }
+            bw_set = c.bw_set;
             if keep_nh {
                 o.nexthop = nh;
                 let ll = ex.as_ref().and_then(|x| x.nh_ll);
@@ -358,7 +438,7 @@ impl View<'_> {
             if o.x().nh_ll != ll {
                 o.edit_extra(|x| x.nh_ll = ll);
             }
-        } else if o.x().nh_ll.is_some() && !third_party {
+        } else if o.x().nh_ll.is_some() && !third_party && !af.nh_local_unchanged {
             o.edit_extra(|x| x.nh_ll = None);
         }
         // AS path.
@@ -377,16 +457,11 @@ impl View<'_> {
                 o.edit_extra(|x| x.otc = Some(asn));
             }
             let x = o.x();
-            if x.aigp.is_some() || x.originator.is_some() || !x.cluster.is_empty() {
+            if x.originator.is_some() || !x.cluster.is_empty() {
                 o.edit_extra(|x| {
-                    x.aigp = None;
                     x.originator = None;
                     x.cluster = Blob::EMPTY;
                 });
-            }
-            if o.ecomm.chunks_exact(8).any(|c| c[0] & 0x40 != 0) {
-                let v: Vec<u8> = o.ecomm.chunks_exact(8).filter(|c| c[0] & 0x40 == 0).flatten().copied().collect();
-                o.ecomm = Blob::new(&v);
             }
         } else if p.kind == PeerKind::Confed {
             o.as_path = Blob::new(&aspath::prepend(&o.as_path, conf.asn, 1, aspath::CONFED_SEQ));
@@ -398,8 +473,54 @@ impl View<'_> {
                 x.cluster = Blob::new(&[&cid[..], &x.cluster].concat());
             });
         }
+        if let Some(m) = o.x().aigp {
+            // The metric to our own next hop starts here.
+            let new = match (p.aigp, own) {
+                (false, _) => None,
+                (true, false) => Some(m),
+                (true, true) => Some(m.saturating_add(self.nhs.get(ent.nh as usize).map_or(0, |n| n.metric) as u64)),
+            };
+            if new != Some(m) {
+                o.edit_extra(|x| x.aigp = new);
+            }
+        }
+        if af.send_ecomm_rpki && !outside && p.kind != PeerKind::Confed {
+            let state = key.prefix(fam).map_or(0, |q| self.vrps.validate(&q, aspath::origin_as(&a.as_path)));
+            if state != crate::rpki::NOT_CHECKED {
+                let mut v: Vec<u8> = o.ecomm.chunks_exact(8).filter(|c| c[..2] != [0x43, 0]).flatten().copied().collect();
+                v.extend_from_slice(&[0x43, 0, 0, 0, 0, 0, 0, state - 1]);
+                o.ecomm = attr::canon_list(&v, 8);
+            }
+        }
+        if own && !bw_set && self.inst.saw_bandwidth && self.multipath() && conf.bandwidth != crate::config::Bandwidth::Ignore {
+            let (sum, n, all) = self.cumulative(d);
+            if sum > 0 && n > 1 && (all || conf.bandwidth != crate::config::Bandwidth::All) {
+                attr::set_bandwidth(&mut o, conf.asn, sum, false, p.bw_style);
+            }
+        }
+        let from_outside = self.peers[e.src as usize].as_ref().is_some_and(|x| x.kind == PeerKind::Ebgp && !x.conf.oad);
+        if outside && from_outside {
+            // Non-transitive extended communities do not cross our AS.
+            let strip = |b: &Blob, n: usize| {
+                b.chunks_exact(n).any(|c| c[0] & 0x40 != 0).then(|| b.chunks_exact(n).filter(|c| c[0] & 0x40 == 0).collect::<Vec<_>>().concat())
+            };
+            if let Some(v) = strip(&o.ecomm, 8) {
+                o.ecomm = Blob::new(&v);
+            }
+            if let Some(v) = o.other(attr::IPV6_EXT_COMMUNITIES).and_then(|b| strip(b, 20)) {
+                o.set_other(0xc0, attr::IPV6_EXT_COMMUNITIES, (!v.is_empty()).then_some(&v[..]));
+            }
+        }
+        if p.nhc.is_some() || o.other(attr::NHC).is_some() {
+            let v = p.nhc.and_then(|me| self.characteristics(d, if own { me } else { o.nexthop }, a));
+            o.set_other(0xc0, attr::NHC, v.as_deref());
+        }
+        if let Some(m) = p.max_med {
+            o.med = m;
+            o.flags |= attr::F_MED;
+        }
         if p.graceful_shutdown {
-            if ebgp {
+            if outside {
                 let mut c: Vec<u32> = o.communities().collect();
                 c.push(attr::C_GSHUT);
                 o.set_communities(c);
@@ -418,14 +539,52 @@ impl View<'_> {
         }
         // Local-only values must not split otherwise equal updates.
         o.scope = 0;
-        if o.x().tag != 0 {
-            o.edit_extra(|x| x.tag = 0);
+        let x = o.x();
+        if (x.tag, x.table, x.color, x.distance) != (0, 0, 0, 0) {
+            o.edit_extra(|x| (x.tag, x.table, x.color, x.distance) = (0, 0, 0, 0));
         }
-        if ebgp {
+        if outside {
             o.local_pref = 0;
             o.flags &= !attr::F_LOCAL_PREF;
         }
         Some(o)
+    }
+
+    /// Next hop dependent characteristics: the neighbours behind us, plus what
+    /// we received ourselves (draft-ietf-idr-entropy-label, -nnhn).
+    fn characteristics(&self, d: DestId, nh: IpAddr, a: &Attrs) -> Option<Vec<u8>> {
+        let ids: Vec<[u8; 4]> = self.chosen(d).filter_map(|p| Some(self.peers[p.peer as usize].as_ref()?.remote_id)).collect();
+        let old = a.other(attr::NHC);
+        if ids.len() < 2 && old.is_none() {
+            return None;
+        }
+        let (afi, safi) = self.fam.afi_safi();
+        let mut v = afi.to_be_bytes().to_vec();
+        v.push(safi);
+        match nh {
+            IpAddr::V4(n) => {
+                v.push(4);
+                v.extend_from_slice(&n.octets());
+            }
+            IpAddr::V6(n) => {
+                v.push(16);
+                v.extend_from_slice(&n.octets());
+            }
+        }
+        let mut tlv = |code: u16, b: &[u8]| {
+            v.extend_from_slice(&code.to_be_bytes());
+            v.extend_from_slice(&(b.len() as u16).to_be_bytes());
+            v.extend_from_slice(b);
+        };
+        if ids.len() > 1 {
+            tlv(attr::NHC_NNHN, &[&self.inst.router_id.octets()[..], &ids.concat()].concat());
+        }
+        for (code, b) in old.iter().flat_map(|o| attr::nhc_tlvs(o)) {
+            if code != attr::NHC_NNHN || ids.len() < 2 {
+                tlv(code, b);
+            }
+        }
+        Some(v)
     }
 
     fn ebgp_path(&self, p: &Params, o: &mut Attrs, af: Option<&PeerAf>) {
@@ -473,8 +632,22 @@ impl View<'_> {
             AddPathTx::All => all,
             AddPathTx::BestPerAs | AddPathTx::BestSelected(_) => {
                 let peers = |p: PeerId| self.peers[p as usize].as_ref().map_or(decision::LOCAL_PEER, |p| p.info());
-                let nh = |_: &Path, e: &crate::store::Entry| (true, self.nhs.get(e.nh as usize).map_or(0, |n| n.metric));
-                let cx = decision::Ctx { conf: &self.inst.conf, store: self.store, peers: &peers, nexthop: &nh };
+                let nh = |_: &Path, e: &crate::store::Entry, _: PeerId| (true, self.nhs.get(e.nh as usize).map_or(0, |n| n.metric));
+                let origin = |p: &Path| self.origins.get(&(d, p.path_id)).copied();
+                let distance = |p: &Path| match self.store.get(p.attr).attrs.x().distance {
+                    0 if self.src_kind(p.peer) == Some(PeerKind::Ebgp) => 20,
+                    0 => 200,
+                    n => n,
+                };
+                let cx = decision::Ctx {
+                    conf: &self.inst.conf,
+                    store: self.store,
+                    peers: &peers,
+                    nexthop: &nh,
+                    origin: &origin,
+                    distance: &distance,
+                    equal_cluster: false,
+                };
                 let mut left = all;
                 let mut out: Vec<Path> = vec![];
                 let mut m = vec![];
@@ -577,6 +750,8 @@ impl Group {
         let per_prefix = v.per_prefix(self, &self.p) || prev.as_ref().is_some_and(|p| v.per_prefix(self, p));
         // Whether a route is suppressed can change while the route does not.
         let again = prev.is_some() || per_prefix;
+        let force = std::mem::take(&mut self.force);
+        let force_all = std::mem::take(&mut self.force_all);
         let mut drop_refs = vec![];
         let mut items: Vec<Item> = Vec::with_capacity(dirty.len());
         let mut sets = OutSets::default();
@@ -590,6 +765,7 @@ impl Group {
             let ids = tx_ids();
             for d in dirty {
                 let mut new = v.tx_paths(self.p.af.addpath_tx, d, ids);
+                new.truncate(self.p.paths_limit);
                 if let (Some(a), true) = (self.default_attr, default_key(d)) {
                     new = vec![(1, Entry { attr: a, src: LOCAL })];
                 }
@@ -599,7 +775,7 @@ impl Group {
                 let old = self.multi.get(&d).cloned().unwrap_or_default();
                 for (id, e) in &new {
                     let o = old.iter().find(|x| x.0 == *id).map_or(Entry::default(), |x| x.1);
-                    if o != *e || again {
+                    if o != *e || again || force_all || force.contains(&d) {
                         work.push((*e, o, d, *id));
                     }
                 }
@@ -624,7 +800,7 @@ impl Group {
                     new = Entry::default();
                 }
                 let old = self.out[d as usize];
-                if new != old || again && new.attr != 0 {
+                if new != old || (again || force_all || force.contains(&d)) && new.attr != 0 {
                     work.push((new, old, d, 0));
                 }
             }
@@ -656,7 +832,7 @@ impl Group {
                 }
                 continue;
             };
-            let same = new == old && prev.is_none() || had && suppress && self.default_attr != Some(new.attr) && {
+            let same = !force_all && !force.contains(&d) && (new == old && prev.is_none() || had && suppress && self.default_attr != Some(new.attr) && {
                 let q = prev.as_ref().unwrap_or(&self.p);
                 let o = if per_prefix {
                     v.export(self, q, d, old).map(|a| sets.add(a))
@@ -664,7 +840,7 @@ impl Group {
                     *old_memo.entry(old).or_insert_with(|| v.export(self, q, d, old).map(|a| sets.add(a)))
                 };
                 o == Some(set)
-            };
+            });
             let new_in = self.has(new.src);
             if same {
                 if old.src != new.src {
@@ -692,7 +868,9 @@ impl Group {
         self.emit(v, items, &sets.sets);
         for id in std::mem::take(&mut self.eor) {
             if let Some(s) = v.peers[id as usize].as_ref().and_then(|p| p.sess.as_ref()) {
-                s.out.send(Out::Own(end_of_rib(v.fam)));
+                if !v.inst.conf.gr_no_eor {
+                    s.out.send(Out::Own(end_of_rib(v.fam)));
+                }
             }
         }
         drop_refs
@@ -822,9 +1000,11 @@ impl Engine {
         out_af.weight = None;
         out_af.allowas_in = None;
         out_af.allowas_origin = false;
+        out_af.allowas_map = None;
+        out_af.addpath_limit = 0;
         out_af.no_addpath_rx = false;
         out_af.damp = None;
-        let (local_as, also_as) = match &p.conf.local_as {
+        let (local_as, also_as) = match p.local_as(conf) {
             Some(l) if ebgp => (l.asn, (!l.replace_as && l.asn != conf.public_as()).then_some(conf.public_as())),
             _ => (conf.public_as(), None),
         };
@@ -832,11 +1012,14 @@ impl Engine {
         // neighbours they were made from.
         let sets = conf.reject_as_sets && conf.af[f as usize].aggregates.iter().any(|a| a.as_set);
         let needs_as = af.as_override || af.remove_private || p.conf.as_loop_detection || sets;
-        let uses_peer = af.rmap_out.as_ref().is_some_and(|m| {
-            self.conf.policies.route_maps.get(m).is_some_and(|m| {
-                m.values().any(|e| e.call.is_some() || e.matches.iter().any(|m| matches!(m, crate::policy::Match::Peer(_))))
-            })
-        });
+        let peer_match = |m: &Match| matches!(m, Match::Peer(_) | Match::PeerName(_) | Match::RouteSource(..));
+        let maps = [&af.rmap_out, &af.unsuppress];
+        let uses_peer = maps.into_iter().flatten().any(|m| self.conf.policies.uses(m, &peer_match));
+        let uses_rtt = maps.into_iter().flatten().any(|m| self.conf.policies.uses_rtt(m));
+        let own_nh = match patch.len() {
+            4 => IpAddr::V4(<[u8; 4]>::try_from(&patch[..]).unwrap().into()),
+            _ => IpAddr::V6(<[u8; 16]>::try_from(&patch[..16]).unwrap().into()),
+        };
         let orf = p.orf[f as usize].clone();
         let mut q = Params {
             key: String::new(),
@@ -847,9 +1030,16 @@ impl Engine {
             local_as,
             also_as,
             remote_as: if needs_as { p.remote_as } else { 0 },
-            addr: uses_peer.then_some(p.conf.addr),
+            names: uses_peer.then(|| p.names.clone()),
+            oad: p.conf.oad,
+            aigp: p.conf.aigp || p.conf.oad || !ebgp,
+            bw_style: BwStyle { extended: p.conf.ext_link_bw, integer: p.conf.no_ieee_bw },
+            nhc: p.conf.send_nhc.then_some(own_nh),
+            max_med: conf.max_med.or(conf.max_med_startup.filter(|_| inst.max_med_until.is_some()).map(|m| m.1)),
+            rtt: if uses_rtt { p.stats.rtt.load(Relaxed) } else { 0 },
+            paths_limit: s.neg.paths_limit.iter().find(|x| x.0 == f).map_or(usize::MAX, |x| x.1 as usize),
             role: p.conf.role.filter(|_| ebgp),
-            enc: EncodeCtx { as4: s.neg.as4, ibgp: !ebgp },
+            enc: EncodeCtx { as4: s.neg.as4, ibgp: !ebgp || p.conf.oad },
             max: if s.neg.ext_msg { wire::MAX_EXT_MSG } else { wire::MAX_MSG },
             addpath: s.neg.addpath_tx.contains(&f) && af.addpath_tx != AddPathTx::None,
             nh_len: patch.len(),
@@ -861,7 +1051,7 @@ impl Engine {
             orf,
             client_to_client: conf.client_to_client,
             rr_outbound_policy: conf.rr_outbound_policy,
-            graceful_shutdown: conf.graceful_shutdown,
+            graceful_shutdown: conf.graceful_shutdown || p.conf.graceful_shutdown,
             reject_as_sets: conf.reject_as_sets,
         };
         // The peer may expect path ids even if we advertise only the best path.
@@ -869,9 +1059,10 @@ impl Engine {
         let solo = p.conf.solo || q.orf.is_some();
         q.key = format!(
             "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
-            q.kind, q.af, q.local_as, q.also_as, q.remote_as, q.addr, q.role, q.enc, q.max, q.addpath, q.nh_len, q.enhe,
+            q.kind, q.af, q.local_as, q.also_as, q.remote_as, q.names, q.role, q.enc, q.max, q.addpath, q.nh_len, q.enhe,
             q.llgr, q.lan, q.loop_check, q.interval, q.closed,
-            (q.client_to_client, q.rr_outbound_policy, q.graceful_shutdown, q.reject_as_sets), solo.then_some((id, &q.orf))
+            (q.client_to_client, q.rr_outbound_policy, q.graceful_shutdown, q.reject_as_sets, q.oad, q.aigp, q.bw_style, q.nhc, q.max_med, q.rtt, q.paths_limit),
+            solo.then_some((id, &q.orf))
         );
         Some((q, patch))
     }
@@ -899,6 +1090,8 @@ impl Engine {
             match (global, ll.filter(|_| shared), me) {
                 (Some(g), Some(l), _) => [g.octets(), l.octets()].concat(),
                 (Some(g), None, _) => g.octets().to_vec(),
+                // RFC draft: alone if the neighbour understands it.
+                (None, Some(l), _) if s.neg.link_local => l.octets().to_vec(),
                 (None, Some(l), _) => [l.octets(), l.octets()].concat(),
                 (None, None, IpAddr::V4(a)) => a.to_ipv6_mapped().octets().to_vec(),
                 (None, None, IpAddr::V6(a)) => a.octets().to_vec(),
@@ -954,7 +1147,7 @@ impl Engine {
     }
 
     pub(super) fn view<'a>(&'a self, inst: usize, fam: Family, tab: &'a Tab) -> View<'a> {
-        View { fam, index: inst, inst: &self.insts[inst], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t: &tab.t, aggs: &tab.aggs }
+        View { fam, index: inst, inst: &self.insts[inst], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t: &tab.t, aggs: &tab.aggs, vrps: &self.vrps, insts: &self.insts, origins: &tab.origin }
     }
 
     pub(super) fn leave_groups(&mut self, id: PeerId, f: Family) {
@@ -1094,7 +1287,7 @@ impl Engine {
         // rest of the engine is shared between the flushing threads.
         let mut taken: Vec<(usize, Family, Box<Tab>)> = vec![];
         for i in 0..self.insts.len() {
-            let held = self.insts[i].hold_until.is_some();
+            let held = self.insts[i].hold_until.is_some() || self.insts[i].adv_until.is_some();
             for f in FAMILIES {
                 let Some(t) = self.insts[i].tabs[f as usize].as_ref() else { continue };
                 if held && t.groups.iter().any(|g| g.pending()) {
@@ -1110,7 +1303,7 @@ impl Engine {
         {
             let mut jobs: Vec<(View, &mut Group)> = vec![];
             for (i, f, tab) in taken.iter_mut() {
-                let Tab { t, groups, aggs, .. } = &mut **tab;
+                let Tab { t, groups, aggs, origin, .. } = &mut **tab;
                 for g in groups.iter_mut().filter(|g| g.pending()) {
                     if g.next.is_some_and(|t| t > now) {
                         later = true;
@@ -1130,7 +1323,7 @@ impl Engine {
                     if !g.p.interval.is_zero() {
                         g.next = Some(now + g.p.interval);
                     }
-                    let v = View { fam: *f, index: *i, inst: &self.insts[*i], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t, aggs };
+                    let v = View { fam: *f, index: *i, inst: &self.insts[*i], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t, aggs, vrps: &self.vrps, insts: &self.insts, origins: origin };
                     jobs.push((v, g));
                 }
             }
@@ -1277,6 +1470,7 @@ impl Engine {
             for f in [Family::V4Unicast, Family::V6Unicast] {
                 let n = self.insts[i].tabs[f as usize].as_ref().map_or(0, |t| t.groups.len());
                 for k in 0..n {
+                    let delay = self.insts[i].conf.default_timer as u64;
                     let tab = self.insts[i].tabs[f as usize].as_mut().unwrap();
                     let (version, large) = (tab.version, tab.t.len() > 100_000);
                     let g = &mut tab.groups[k];
@@ -1286,7 +1480,7 @@ impl Engine {
                     }
                     g.default_version = version;
                     // Scanning a full table is not free.
-                    g.default_next = large.then(|| now + Duration::from_secs(5));
+                    g.default_next = large.then(|| now + Duration::from_secs(delay));
                     let Some(id) = g.members.first().map(|m| m.id) else { continue };
                     let new = self.default_originate(id, f);
                     let zero = Prefix::new(if f == Family::V4Unicast { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() }, 0);

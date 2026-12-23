@@ -15,6 +15,7 @@ pub const MSG_UPDATE: u8 = 2;
 pub const MSG_NOTIFICATION: u8 = 3;
 pub const MSG_KEEPALIVE: u8 = 4;
 pub const MSG_ROUTE_REFRESH: u8 = 5;
+pub const MSG_CAPABILITY: u8 = 6;
 
 /// A NOTIFICATION, either received or to be sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +137,7 @@ pub fn parse_header(h: &[u8], max: usize) -> Result<(usize, u8), Notification> {
         MSG_NOTIFICATION => 21,
         MSG_KEEPALIVE => 19,
         MSG_ROUTE_REFRESH => 23,
+        MSG_CAPABILITY => 22,
         _ => return Err(Notification::with(1, 3, &[typ])),
     };
     // RFC 8654: OPEN and KEEPALIVE stay limited to 4096 octets.

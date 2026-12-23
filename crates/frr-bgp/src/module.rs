@@ -46,6 +46,7 @@ fn ours(l: &ConfigLine) -> bool {
                 | ["bgp", ..]
                 | ["route-map", ..]
                 | ["access-list", ..]
+                | ["mac", "access-list", ..]
                 | ["ip" | "ipv6", "prefix-list" | "access-list", ..]
         ),
         RouteMap | Bgp | BgpAf | BgpVni | BgpSrv6 | Bmp | Rpki => true,

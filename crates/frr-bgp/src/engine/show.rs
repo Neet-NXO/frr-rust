@@ -159,6 +159,13 @@ impl Engine {
         }
     }
 
+    fn asn(&self, a: u32) -> String {
+        self.conf.notation.show(a)
+    }
+    fn path_text(&self, a: &Attrs) -> String {
+        aspath::to_text(&a.as_path, self.conf.notation)
+    }
+
     pub fn state_name(p: &Peer) -> &'static str {
         if p.sess.is_some() {
             "Established"
@@ -186,7 +193,7 @@ impl Engine {
             let tab = i.tabs[f as usize].as_ref();
             let (n, paths, ver) = tab.map_or((0, 0, 0), |t| (t.t.len(), t.t.path_count(), t.version));
             let _ = writeln!(o, "{} Summary (VRF {}):", f.name(), i.conf.vrf.as_deref().unwrap_or("default"));
-            let _ = writeln!(o, "BGP router identifier {}, local AS number {}", i.router_id, i.conf.asn);
+            let _ = writeln!(o, "BGP router identifier {}, local AS number {}", i.router_id, self.asn(i.conf.asn));
             let _ = writeln!(o, "BGP table version {ver}, {n} prefixes, {paths} paths, {} attribute sets", self.store.len());
             let _ = writeln!(o, "\n{:<24} {:>10} {:>9} {:>9} {:>6} {:>10} {:>12} {:>9}", "Neighbor", "AS", "MsgRcvd", "MsgSent", "OutQ", "Up/Down", "State/PfxRcd", "PfxSnt");
             let mut m = serde_json::Map::new();
@@ -198,7 +205,7 @@ impl Engine {
                 let q = p.sess.as_ref().map_or(0, |s| s.out.queued.load(Relaxed));
                 let st = if up { (c.paths - c.filtered).to_string() } else if p.sess.is_some() { "NoNeg".into() } else { Self::state_name(p).to_string() };
                 let (mi, mo) = (p.stats.msg_in.load(Relaxed), p.stats.msg_out.load(Relaxed));
-                let _ = writeln!(o, "{:<24} {:>10} {mi:>9} {mo:>9} {q:>6} {since:>10} {st:>12} {sent:>9}", p.conf.addr.to_string(), p.remote_as);
+                let _ = writeln!(o, "{:<24} {:>10} {mi:>9} {mo:>9} {q:>6} {since:>10} {st:>12} {sent:>9}", p.conf.addr.to_string(), self.asn(p.remote_as));
                 m.insert(p.conf.addr.to_string(), json!({
                     "remoteAs": p.remote_as, "msgRcvd": mi, "msgSent": mo, "outq": q, "state": Self::state_name(p),
                     "pfxRcd": c.paths - c.filtered, "pfxFiltered": c.filtered, "pfxSnt": sent, "connectionsDropped": p.flaps,
@@ -217,7 +224,7 @@ impl Engine {
         let mut o = String::new();
         let i = &self.insts[p.inst];
         let kind = match p.kind { PeerKind::Ebgp => "external", PeerKind::Ibgp => "internal", PeerKind::Confed => "confed-external" };
-        let _ = writeln!(o, "BGP neighbor is {}, remote AS {}, local AS {}, {kind} link", p.conf.addr, p.remote_as, i.conf.asn);
+        let _ = writeln!(o, "BGP neighbor is {}, remote AS {}, local AS {}, {kind} link", p.conf.addr, self.asn(p.remote_as), self.asn(i.conf.asn));
         if !p.conf.description.is_empty() {
             let _ = writeln!(o, "  Description: {}", p.conf.description);
         }
@@ -229,6 +236,10 @@ impl Engine {
                 let _ = writeln!(o, "  Hostname: {h}");
             }
             let _ = writeln!(o, "  Hold time {}, 4-octet AS {}, route refresh {}, enhanced {}, extended message {}", n.hold, n.as4, n.refresh, n.enhanced_refresh, n.ext_msg);
+            if let Some(v) = &n.version {
+                let _ = writeln!(o, "  Software version: {v}");
+            }
+            let _ = writeln!(o, "  Round trip time {} ms", p.stats.rtt.load(Relaxed));
             let names = |v: &[Family]| v.iter().map(|f| f.name()).collect::<Vec<_>>().join(", ");
             let _ = writeln!(o, "  Families: {}", names(&n.families));
             if !n.addpath_rx.is_empty() || !n.addpath_tx.is_empty() {
@@ -251,7 +262,7 @@ impl Engine {
     fn line(&self, key: &str, a: &Attrs, mark: &str) -> String {
         let med = if a.has(attr::F_MED) { a.med.to_string() } else { String::new() };
         let org = ["i", "e", "?"][a.origin.min(2) as usize];
-        format!("{mark:<3}{key:<20} {:<20} {med:>10} {:>6} {:>6} {} {org}\n", a.nexthop.to_string(), a.local_pref, a.weight, aspath::to_string(&a.as_path))
+        format!("{mark:<3}{key:<20} {:<20} {med:>10} {:>6} {:>6} {} {org}\n", a.nexthop.to_string(), a.local_pref, a.weight, self.path_text(a))
     }
 
     const HEAD: &'static str = "   Network              Next Hop                 Metric LocPrf Weight Path\n";
@@ -326,7 +337,7 @@ impl Engine {
             "pathId": p.path_id,
             "nexthop": a.nexthop.to_string(),
             "origin": (["IGP", "EGP", "incomplete"][a.origin.min(2) as usize]),
-            "asPath": aspath::to_string(&a.as_path),
+            "asPath": self.path_text(a),
             "med": a.has(attr::F_MED).then_some(a.med),
             "localPref": a.local_pref,
             "weight": a.weight,
@@ -361,7 +372,7 @@ impl Engine {
         for (i, p) in paths.iter().enumerate() {
             let a = &self.store.get(p.attr).attrs;
             let from = if p.peer == LOCAL { "local".into() } else { self.peer(p.peer).conf.addr.to_string() };
-            let s = aspath::to_string(&a.as_path);
+            let s = self.path_text(a);
             let _ = writeln!(o, "  {}{}", if s.is_empty() { "Local" } else { &s }, match self.mark_of(tab, d, i, p).as_bytes()[1] { b'>' => ", best", b'=' => ", multipath", _ => "" });
             let _ = writeln!(o, "    {} from {from}, age {}", a.nexthop, uptime((self.now() - p.time) as u64));
             let _ = write!(o, "      Origin {}, localpref {}, weight {}", ["IGP", "EGP", "incomplete"][a.origin.min(2) as usize], a.local_pref, a.weight);

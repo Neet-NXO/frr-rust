@@ -21,7 +21,7 @@ fn statements_are_judged_one_by_one() {
         "ip prefix-list P permit 10.0.0.0/8 le 24
 route-map M permit 10
  match ip address prefix-list P
- match interface eth0
+ match metric-type type-1
  set local-preference 200
  set community 1:x
 exit

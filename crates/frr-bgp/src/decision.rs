@@ -1,7 +1,7 @@
 //! The decision process (RFC 4271 section 9.1), in FRR's order.
 
 use crate::config::Instance;
-use crate::store::{AttrStore, Entry};
+use crate::store::{AttrId, AttrStore, Entry};
 use crate::table::*;
 use crate::wire::{aspath, attr};
 use std::cmp::Ordering;
@@ -12,19 +12,27 @@ use std::net::IpAddr;
 pub struct PeerInfo {
     pub ebgp: bool,
     pub confed: bool,
+    /// External, but in our administrative domain.
+    pub oad: bool,
     pub router_id: [u8; 4],
     pub addr: IpAddr,
 }
 
 pub const LOCAL_PEER: PeerInfo =
-    PeerInfo { ebgp: false, confed: false, router_id: [0; 4], addr: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED) };
+    PeerInfo { ebgp: false, confed: false, oad: false, router_id: [0; 4], addr: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED) };
 
 pub struct Ctx<'a> {
     pub conf: &'a Instance,
     pub store: &'a AttrStore,
     pub peers: &'a dyn Fn(u16) -> PeerInfo,
-    /// (usable, IGP metric) of a path's next hop.
-    pub nexthop: &'a dyn Fn(&Path, &Entry) -> (bool, u32),
+    /// (usable, IGP metric) of the next hop of a path from this neighbour.
+    pub nexthop: &'a dyn Fn(&Path, &Entry, u16) -> (bool, u32),
+    /// For a route leaked from another table: attributes and neighbour there.
+    pub origin: &'a dyn Fn(&Path) -> Option<(AttrId, u16)>,
+    /// Administrative distance of a path.
+    pub distance: &'a dyn Fn(&Path) -> u8,
+    /// iBGP multipath needs cluster lists of equal length.
+    pub equal_cluster: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -32,14 +40,21 @@ struct Cand<'a> {
     i: usize,
     p: &'a Path,
     e: &'a Entry,
+    /// Entry whose AS path, origin and MED count, and the one with the
+    /// attributes of the neighbour. They differ from `e` for leaked routes.
+    m: &'a Entry,
+    s: &'a Entry,
+    /// Neighbour, 0 for routes from here.
+    from: u16,
     peer: PeerInfo,
     metric: u32,
     current: bool,
 }
 
 /// Steps up to the IGP metric; `Equal` means the paths are multipath candidates.
-fn major(c: &Instance, a: &Cand, b: &Cand) -> (Ordering, &'static str) {
+fn major(cx: &Ctx, a: &Cand, b: &Cand) -> (Ordering, &'static str) {
     use Ordering::Equal;
+    let c = cx.conf;
     // Higher is better for `hi`, lower for `lo`. `Less` = `a` is preferred.
     let hi = |x: u64, y: u64| y.cmp(&x);
     let lo = |x: u64, y: u64| x.cmp(&y);
@@ -56,19 +71,24 @@ fn major(c: &Instance, a: &Cand, b: &Cand) -> (Ordering, &'static str) {
     if (a.p.flags | b.p.flags) & P_LLGR != 0 || !x.comm.is_empty() || !y.comm.is_empty() {
         step!(lo(llgr(a), llgr(b)), "LLGR stale");
     }
+    let redist = |c: &Cand| c.p.peer == 0 && c.p.path_id == crate::engine::PID_REDIST;
+    if redist(a) && b.from != 0 || redist(b) && a.from != 0 {
+        step!(lo((cx.distance)(a.p) as u64, (cx.distance)(b.p) as u64), "Admin Distance");
+    }
     step!(hi(x.weight as u64, y.weight as u64), "Weight");
     step!(hi(x.local_pref as u64, y.local_pref as u64), "Local Pref");
     // Routes leaked from another VRF do not count as locally originated.
-    let local = |c: &Cand| (c.p.peer == 0 && c.p.path_id < crate::engine::PID_IMPORT) as u64;
+    let local = |c: &Cand| (c.p.peer == 0 && c.p.path_id < crate::engine::PID_EXPORT) as u64;
     step!(hi(local(a), local(b)), "Local Route");
     if c.aigp {
         if let (Some(g), Some(h)) = (x.x().aigp, y.x().aigp) {
             step!(lo(g.saturating_add(a.metric as u64), h.saturating_add(b.metric as u64)), "AIGP");
         }
     }
+    let (x, y) = (&a.m.attrs, &b.m.attrs);
     if !c.aspath_ignore {
         let l = |c2: &Cand| {
-            c2.e.path_len as u64 + if c.aspath_confed { aspath::confed_length(&c2.e.attrs.as_path) as u64 } else { 0 }
+            c2.m.path_len as u64 + if c.aspath_confed { aspath::confed_length(&c2.m.attrs.as_path) as u64 } else { 0 }
         };
         step!(lo(l(a), l(b)), "AS Path");
     }
@@ -81,7 +101,7 @@ fn major(c: &Instance, a: &Cand, b: &Cand) -> (Ordering, &'static str) {
         };
         step!(lo(m(x), m(y)), "MED");
     }
-    let ext = |c: &Cand| (c.peer.ebgp && c.p.peer != 0) as u64;
+    let ext = |c: &Cand| (c.peer.ebgp && !c.peer.oad && c.from != 0) as u64;
     if !c.peer_type_relax {
         step!(hi(ext(a), ext(b)), "Peer Type");
     }
@@ -93,19 +113,19 @@ fn comparable_med(c: &Instance, a: &Cand, b: &Cand) -> bool {
     if c.always_compare_med {
         return true;
     }
-    if a.e.neighbor_as != 0 && a.e.neighbor_as == b.e.neighbor_as {
+    if a.m.neighbor_as != 0 && a.m.neighbor_as == b.m.neighbor_as {
         return true;
     }
     // Both originated inside this AS (or confederation).
-    a.e.neighbor_as == 0 && b.e.neighbor_as == 0 && {
-        let confed = |c: &Cand| aspath::confed_length(&c.e.attrs.as_path) > 0;
+    a.m.neighbor_as == 0 && b.m.neighbor_as == 0 && {
+        let confed = |c: &Cand| aspath::confed_length(&c.m.attrs.as_path) > 0;
         if confed(a) || confed(b) { c.med_confed } else { true }
     }
 }
 
 fn minor(c: &Instance, a: &Cand, b: &Cand) -> (Ordering, &'static str) {
     use Ordering::*;
-    if a.peer.ebgp && b.peer.ebgp && !c.compare_router_id && a.p.peer != b.p.peer {
+    if a.peer.ebgp && b.peer.ebgp && !c.compare_router_id && a.from != b.from {
         // Prefer the path already in use, to avoid flaps.
         if a.current {
             return (Less, "Older Path");
@@ -114,12 +134,12 @@ fn minor(c: &Instance, a: &Cand, b: &Cand) -> (Ordering, &'static str) {
             return (Greater, "Older Path");
         }
     }
-    let id = |c: &Cand| c.e.attrs.x().originator.unwrap_or(c.peer.router_id);
+    let id = |c: &Cand| c.m.attrs.x().originator.unwrap_or(c.peer.router_id);
     let o = id(a).cmp(&id(b));
     if o != Equal {
         return (o, "Router ID");
     }
-    let cl = |c: &Cand| c.e.attrs.x().cluster.len();
+    let cl = |c: &Cand| c.s.attrs.x().cluster.len();
     let o = cl(a).cmp(&cl(b));
     if o != Equal {
         return (o, "Cluster length");
@@ -131,9 +151,9 @@ fn minor(c: &Instance, a: &Cand, b: &Cand) -> (Ordering, &'static str) {
     (a.p.path_id.cmp(&b.p.path_id), "Path ID")
 }
 
-fn cmp(c: &Instance, a: &Cand, b: &Cand) -> (Ordering, &'static str) {
-    let r = major(c, a, b);
-    if r.0 != Ordering::Equal { r } else { minor(c, a, b) }
+fn cmp(cx: &Ctx, a: &Cand, b: &Cand) -> (Ordering, &'static str) {
+    let r = major(cx, a, b);
+    if r.0 != Ordering::Equal { r } else { minor(cx.conf, a, b) }
 }
 
 pub struct Selection {
@@ -152,12 +172,17 @@ pub fn select(cx: &Ctx, paths: &[Path], current: Option<usize>, max: (u16, u16),
             return None;
         }
         let e = cx.store.get(p.attr);
-        let (ok, metric) = if p.peer == 0 { (true, 0) } else { (cx.nexthop)(p, e) };
+        let src = if p.peer == 0 && p.path_id >= crate::engine::PID_EXPORT { (cx.origin)(p) } else { None };
+        let (s, from) = src.map_or((e, p.peer), |(a, peer)| (cx.store.get(a), peer));
+        let (ok, metric) = if from == 0 { (true, 0) } else { (cx.nexthop)(p, s, from) };
         ok.then(|| Cand {
             i,
             p,
             e,
-            peer: if p.peer == 0 { LOCAL_PEER } else { (cx.peers)(p.peer) },
+            m: if c.use_imported { e } else { s },
+            s,
+            from,
+            peer: if from == 0 { LOCAL_PEER } else { (cx.peers)(from) },
             metric,
             current: current == Some(i),
         })
@@ -168,9 +193,9 @@ pub fn select(cx: &Ctx, paths: &[Path], current: Option<usize>, max: (u16, u16),
         let all: Vec<Cand> = (0..paths.len()).filter_map(cand).collect();
         let mut winners: Vec<Cand> = Vec::new();
         for x in &all {
-            match winners.iter_mut().find(|w| w.e.neighbor_as == x.e.neighbor_as) {
+            match winners.iter_mut().find(|w| w.m.neighbor_as == x.m.neighbor_as) {
                 Some(w) => {
-                    if cmp(c, x, w).0 == Ordering::Less {
+                    if cmp(cx, x, w).0 == Ordering::Less {
                         *w = *x;
                     }
                 }
@@ -178,7 +203,7 @@ pub fn select(cx: &Ctx, paths: &[Path], current: Option<usize>, max: (u16, u16),
             }
         }
         winners.into_iter().reduce(|a, b| {
-            let (o, r) = cmp(c, &a, &b);
+            let (o, r) = cmp(cx, &a, &b);
             reason = r;
             if o == Ordering::Greater { b } else { a }
         })
@@ -189,7 +214,7 @@ pub fn select(cx: &Ctx, paths: &[Path], current: Option<usize>, max: (u16, u16),
             best = Some(match best {
                 None => x,
                 Some(b) => {
-                    let (o, r) = cmp(c, &x, &b);
+                    let (o, r) = cmp(cx, &x, &b);
                     reason = r;
                     if o == Ordering::Less { x } else { b }
                 }
@@ -199,16 +224,17 @@ pub fn select(cx: &Ctx, paths: &[Path], current: Option<usize>, max: (u16, u16),
     };
     let Some(b) = best else { return Selection { best: None, reason: "" } };
     let limit = if b.peer.ebgp { max.0 } else { max.1 };
-    if limit > 1 && b.p.peer != 0 && paths.len() > 1 {
+    if limit > 1 && b.from != 0 && paths.len() > 1 {
         let mut eq: Vec<Cand> = (0..paths.len())
             .filter(|&i| i != b.i)
             .filter_map(cand)
             .filter(|x| {
-                x.p.peer != 0
+                x.from != 0
                     && (c.peer_type_relax || x.peer.ebgp == b.peer.ebgp)
-                    && major(c, x, &b).0 == Ordering::Equal
+                    && major(cx, x, &b).0 == Ordering::Equal
                     && x.e.attrs.nexthop != b.e.attrs.nexthop
-                    && (c.multipath_relax || c.aspath_ignore || same_path(x.e, b.e, b.peer.ebgp))
+                    && (c.multipath_relax || c.aspath_ignore || same_path(x.m, b.m, b.peer.ebgp))
+                    && (!cx.equal_cluster || b.peer.ebgp || x.s.attrs.x().cluster.len() == b.s.attrs.x().cluster.len())
             })
             .collect();
         eq.sort_by(|a, b| minor(c, a, b).0);
@@ -272,14 +298,15 @@ mod tests {
         fn run(&self, cur: Option<usize>, max: u16) -> (usize, &'static str, Vec<usize>) {
             let mut m = vec![];
             let peers = |p: u16| PeerInfo {
+                oad: false,
                 ebgp: p < 10,
                 confed: false,
                 router_id: [0, 0, 0, p as u8],
                 addr: IpAddr::V4([10, 0, 0, p as u8].into()),
             };
             let base = self.paths.as_ptr() as usize;
-            let nh = |p: &Path, _: &Entry| self.metrics[(p as *const _ as usize - base) / 16 + 1];
-            let cx = Ctx { conf: &self.conf, store: &self.s, peers: &peers, nexthop: &nh };
+            let nh = |p: &Path, _: &Entry, _: u16| self.metrics[(p as *const _ as usize - base) / 16 + 1];
+            let cx = Ctx { conf: &self.conf, store: &self.s, peers: &peers, nexthop: &nh, origin: &|_| None, distance: &|_| 20, equal_cluster: false };
             let s = select(&cx, &self.paths, cur, (max, max), &mut m);
             (s.best.unwrap_or(99), s.reason, m)
         }

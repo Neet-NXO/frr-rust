@@ -13,9 +13,9 @@ pub mod show;
 #[cfg(test)]
 mod tests;
 
-use crate::config::{Config, GrMode, Instance, PeerAf, PeerConf, RemoteAs, Tree};
+use crate::config::{Bandwidth, Config, GrMode, LocalAs, Instance, PeerAf, PeerConf, RemoteAs, Tree};
 use crate::decision::{self, PeerInfo};
-use crate::policy::Changes;
+use crate::policy::{Changes, PeerNames};
 use crate::store::{AttrId, AttrStore, NO_NH};
 use crate::table::*;
 use crate::wire::{
@@ -86,12 +86,16 @@ pub struct Stats {
     pub upd_in: AtomicU64,
     pub upd_out: AtomicU64,
     pub state: AtomicU32,
+    /// Round trip time in ms.
+    pub rtt: AtomicU32,
 }
 
 #[derive(Debug, Clone)]
 pub enum Down {
     Sent(Notification),
     Received(Notification),
+    /// Sent, and stay down until the user acts.
+    Shutdown(Notification),
     /// Transport failure, hold timer or replaced by a new connection.
     Lost(&'static str),
 }
@@ -102,6 +106,8 @@ pub enum Event {
     Updates { peer: PeerId, epoch: u32, batch: Batch, permit: Option<tokio::sync::OwnedSemaphorePermit> },
     /// ORF received: (family, defer, entries).
     Orf { peer: PeerId, epoch: u32, family: Family, entries: Vec<OrfOp> },
+    /// CAPABILITY message: (set, code, value).
+    Capability { peer: PeerId, epoch: u32, caps: Vec<(bool, u8, Vec<u8>)> },
     /// A paused session has room again.
     Drained,
     /// Connection from an address inside a listen range.
@@ -150,6 +156,13 @@ pub struct SessionConf {
     pub gr_forwarding: bool,
     pub gr: bool,
     pub llgr_time: u32,
+    pub gr_notification: bool,
+    /// AS of the instance, and the one to try as well with `dual-as`.
+    pub asn: u32,
+    pub dual_as: Option<u32>,
+    pub min_hold: u16,
+    pub tos: u8,
+    pub tcp_keepalive: Option<(u16, u16, u8)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -179,6 +192,11 @@ pub struct Peer {
     pub id: PeerId,
     pub inst: usize,
     pub conf: PeerConf,
+    pub names: Arc<PeerNames>,
+    /// Interface the session runs over.
+    iface: Option<Arc<str>>,
+    /// Tracked address of the neighbour (`bgp fast-convergence`).
+    reach: Option<u32>,
     pub kind: PeerKind,
     pub epoch: u32,
     pub sess: Option<Session>,
@@ -209,12 +227,18 @@ impl Peer {
         PeerInfo {
             ebgp: self.kind == PeerKind::Ebgp,
             confed: self.kind == PeerKind::Confed,
+            oad: self.conf.oad,
             router_id: self.remote_id,
             addr: self.conf.addr,
         }
     }
     pub fn af(&self, f: Family) -> Option<&PeerAf> {
         self.conf.af[f as usize].as_ref()
+    }
+    /// `local-as`, unless the neighbour expected the real one (`dual-as`).
+    fn local_as(&self, n: &Instance) -> Option<&LocalAs> {
+        let real = self.sess.as_ref().is_some_and(|s| s.neg.local_as == n.public_as());
+        self.conf.local_as.as_ref().filter(|l| !(l.dual_as && real))
     }
     fn active(&self, f: Family) -> bool {
         self.sess.as_ref().is_some_and(|s| s.neg.families.contains(&f))
@@ -288,6 +312,8 @@ pub struct Tab {
     /// `soft-reconfiguration inbound`. Unmodified paths need no entry.
     pre: HashMap<(DestId, PeerId, u32), AttrId>,
     damp: HashMap<(DestId, PeerId, u32), (f32, u32)>,
+    /// Attributes and neighbour of leaked paths in the table they came from.
+    origin: HashMap<(DestId, u32), (AttrId, PeerId)>,
     aggs: Vec<local::Agg>,
     fib_batch: Option<(RouteBatch, HashMap<u32, rib_api::AttrsRef>)>,
     pub version: u64,
@@ -300,11 +326,23 @@ pub struct Inst {
     pub router_id: Ipv4Addr,
     pub tabs: [Option<Box<Tab>>; NFAM],
     /// Routes offered by the RIB for redistribution and import checks.
-    rib_routes: HashMap<Prefix, (rib_api::Proto, u32, Option<IpAddr>)>,
+    /// (protocol, metric, gateway, distance)
+    rib_routes: HashMap<Prefix, (rib_api::Proto, u32, Option<IpAddr>, u8)>,
     /// Local routes present in the tables: (family, prefix, pseudo path id).
     local: HashSet<(Family, Prefix, u32)>,
     /// Advertise nothing before this time (restarting speaker, update-delay).
     hold_until: Option<Instant>,
+    /// Same, counted from the first session (`advertisement-delay`).
+    adv_until: Option<Instant>,
+    /// Advertise the start-up MED before this time.
+    max_med_until: Option<Instant>,
+    /// When this instance was created, and whether a session ever came up.
+    since: Instant,
+    started: bool,
+    /// Some route had a link bandwidth.
+    saw_bandwidth: bool,
+    /// Installed routes, advertised after `fib_delay`.
+    fib_wait: std::collections::VecDeque<(Instant, Family, Vec<Prefix>)>,
 }
 
 pub struct Engine {
@@ -399,7 +437,13 @@ impl Engine {
     pub fn run(mut self) {
         let mut tick = Instant::now();
         while !self.stopping {
-            let wait = if self.dirty_since.is_some() { Duration::from_millis(5) } else { Duration::from_millis(500) };
+            let wait = if self.dirty_since.is_some() {
+                Duration::from_millis(5)
+            } else if self.insts.iter().any(|i| !i.fib_wait.is_empty()) {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(500)
+            };
             let mut n = 0;
             match self.rx.recv_timeout(wait) {
                 Ok(ev) => {
@@ -423,6 +467,7 @@ impl Engine {
             if self.dirty_since.is_some_and(|t| idle || t.elapsed() >= limit) {
                 self.settle(idle);
             }
+            self.fib_ready();
             if tick.elapsed() >= Duration::from_secs(1) {
                 tick = Instant::now();
                 self.tick();
@@ -457,6 +502,11 @@ impl Engine {
             Event::Orf { peer, epoch, family, entries } => {
                 if self.peers[peer as usize].as_ref().is_some_and(|p| p.epoch == epoch && p.sess.is_some()) {
                     self.orf(peer, family, entries);
+                }
+            }
+            Event::Capability { peer, epoch, caps } => {
+                if self.peers[peer as usize].as_ref().is_some_and(|p| p.epoch == epoch && p.sess.is_some()) {
+                    self.capabilities(peer, caps);
                 }
             }
             Event::Drained => self.mark(),
@@ -516,6 +566,7 @@ impl Engine {
                 groups: vec![],
                 pre: HashMap::new(),
                 damp: HashMap::new(),
+                origin: HashMap::new(),
                 aggs,
                 fib_batch: None,
                 version: 0,
@@ -577,13 +628,19 @@ impl Engine {
                         rib_routes: HashMap::new(),
                         local: HashSet::new(),
                         hold_until: None,
+                        adv_until: None,
+                        max_med_until: None,
+                        since: Instant::now(),
+                        started: false,
+                        saw_bandwidth: false,
+                        fib_wait: Default::default(),
                     });
                     (self.insts.len() - 1, true)
                 }
             };
             let was = std::mem::replace(&mut self.insts[i].conf, n.clone());
             if fresh {
-                let d = if n.gr_restart { n.gr_restart_time as u64 } else { n.update_delay as u64 };
+                let d = if n.gr_restart { n.gr_select_defer as u64 } else { n.update_delay as u64 };
                 if d > 0 {
                     self.insts[i].hold_until = Some(Instant::now() + Duration::from_secs(d));
                 }
@@ -673,7 +730,17 @@ impl Engine {
             gr_forwarding: n.gr_preserve_fw,
             gr: !n.gr_disable && c.graceful_restart != Some(GrMode::Disable),
             llgr_time: n.llgr_stale_time,
+            gr_notification: n.gr_notification,
+            asn: n.asn,
+            dual_as: c.local_as.as_ref().filter(|l| l.dual_as).map(|_| n.public_as()),
+            min_hold: n.min_hold,
+            tos: n.tos,
+            tcp_keepalive: n.tcp_keepalive,
         }
+    }
+
+    fn names(c: &PeerConf) -> Arc<PeerNames> {
+        Arc::new(PeerNames { addr: c.addr, interface: c.interface.clone(), group: c.group.clone() })
     }
 
     fn sync_peers(&mut self, i: usize, all: bool, was: &Instance, changed: &Changes) {
@@ -695,7 +762,10 @@ impl Engine {
                     let kind = kind_of(&conf, c);
                     let p = self.peer_mut(id);
                     let old = std::mem::replace(&mut p.conf, c.clone());
-                    p.kind = kind;
+                    if kind != PeerKind::Ebgp || c.remote_as != RemoteAs::Auto || p.sess.is_none() {
+                        p.kind = kind;
+                    }
+                    p.names = Self::names(c);
                     if old.bfd != c.bfd {
                         self.bfd_release(id);
                         if let Some(a) = self.peer(id).sess.as_ref().map(|s| s.local.ip()) {
@@ -711,7 +781,10 @@ impl Engine {
                         let (Some(a), Some(b)) = (&old.af[f as usize], &c.af[f as usize]) else { continue };
                         let policy = changed.inbound(b);
                         let ebgp_policy = was.ebgp_requires_policy != conf.ebgp_requires_policy && !b.has_in_policy()
-                            || was.reject_as_sets != conf.reject_as_sets;
+                            || was.reject_as_sets != conf.reject_as_sets
+                            || was.graceful_shutdown != conf.graceful_shutdown
+                            || old.graceful_shutdown != c.graceful_shutdown
+                            || was.af[f as usize].prefer_global != conf.af[f as usize].prefer_global;
                         if b.soft_reconfig && !a.soft_reconfig {
                             // What was received so far was not kept unmodified.
                             self.send_refresh(id, f);
@@ -749,6 +822,9 @@ impl Engine {
             epoch: 0,
             sess: None,
             remote_as: match c.remote_as { RemoteAs::As(a) => a, _ => 0 },
+            names: Self::names(&c),
+            iface: None,
+            reach: None,
             conf: c,
             remote_id: [0; 4],
             count: Default::default(),
@@ -775,6 +851,9 @@ impl Engine {
         let inst = &self.insts[p.inst];
         if p.conf.shutdown.is_some() || inst.conf.shutdown || !inst.vrf_ready || p.held.is_some() {
             return;
+        }
+        if p.conf.rpki_strict && !self.vrps.connected() {
+            return; // `rpki_update` starts the session
         }
         if self.bfd.is_some() && p.conf.bfd.as_ref().is_some_and(|b| b.strict) && !p.bfd.is_some_and(|b| b.1) {
             // Strict mode: `bfd_event` starts the session.
@@ -846,6 +925,7 @@ impl Engine {
         p.epoch = epoch;
         p.remote_as = neg.remote_as;
         p.remote_id = neg.remote_id;
+        let remote_as = neg.remote_as;
         p.orf = Default::default();
         for c in &mut p.count {
             c.eor = false;
@@ -864,6 +944,18 @@ impl Engine {
         let refresh = neg.refresh;
         p.orf_wait = neg.orf_rx.iter().copied().filter(|f| p.af(*f).is_some_and(|a| a.orf_recv)).collect();
         p.sess = Some(Session { neg, local, remote, out, since: Instant::now() });
+        let iface = self.ifaces.values().find(|i| i.addrs.iter().any(|a| a.addr == local.ip())).map(|i| i.name.as_str().into());
+        self.peer_mut(id).iface = iface;
+        if self.peer(id).conf.remote_as == RemoteAs::Auto {
+            let same = remote_as == self.insts[inst].conf.asn;
+            self.peer_mut(id).kind = if same { PeerKind::Ibgp } else { PeerKind::Ebgp };
+        }
+        self.first_session(inst);
+        if self.insts[inst].conf.fast_convergence && self.peer(id).reach.is_none() {
+            let n = self.nh_get(inst as u16, remote.ip());
+            self.nhs.list[n as usize].refs += 1;
+            self.peer_mut(id).reach = Some(n);
+        }
         self.bfd_register(id, Some(local.ip()));
         if stale {
             for f in drop {
@@ -886,25 +978,83 @@ impl Engine {
         self.mark();
     }
 
-    fn down(&mut self, id: PeerId, why: Down) {
+    /// Timers that start when the first neighbour comes up.
+    fn first_session(&mut self, i: usize) {
+        let x = &mut self.insts[i];
+        if std::mem::replace(&mut x.started, true) {
+            return;
+        }
+        let after = |s: u32| Some(Instant::now() + Duration::from_secs(s as u64));
+        if x.conf.adv_delay > 0 {
+            x.adv_until = after(x.conf.adv_delay);
+        }
+        if let Some((s, _)) = x.conf.max_med_startup {
+            x.max_med_until = after(s);
+        }
+    }
+
+    /// A neighbour changed its capabilities during the session. What only
+    /// concerns display is taken over; the rest needs a new negotiation.
+    fn capabilities(&mut self, id: PeerId, caps: Vec<(bool, u8, Vec<u8>)>) {
+        use crate::wire::open::{Open, CAP_FQDN, CAP_VERSION};
+        for (set, code, v) in caps {
+            let mut o = Open::default();
+            if set && o.capability(code, &v).is_none() {
+                continue;
+            }
+            let Some(s) = self.peer_mut(id).sess.as_mut() else { return };
+            match code {
+                CAP_FQDN => s.neg.hostname = o.hostname,
+                CAP_VERSION => s.neg.version = o.version.map(|v| v.0),
+                _ => return self.restart_peer(id, Notification::cease(6, "")),
+            }
+        }
+    }
+
+    /// RFC 8538 3.1: a session that ends for good says so, or the neighbour
+    /// would keep our routes.
+    fn hard_reset(&self, id: PeerId, n: Notification) -> Notification {
+        let p = self.peer(id);
+        let both = p.sess.as_ref().is_some_and(|s| s.neg.gr_notification);
+        let hard = matches!(n.sub, 1 | 2 | 3 | 10) || n.sub == 4 && self.insts[p.inst].conf.hard_admin_reset;
+        if both && n.code == 6 && hard {
+            return Notification { code: 6, sub: 9, data: [&[n.code, n.sub], &n.data[..]].concat() };
+        }
+        n
+    }
+
+    fn down(&mut self, id: PeerId, mut why: Down) {
+        if let Down::Sent(n) | Down::Shutdown(n) = &mut why {
+            *n = self.hard_reset(id, n.clone());
+        }
         let p = self.peer_mut(id);
         let Some(s) = p.sess.take() else { return };
+        if let Some(n) = p.reach.take() {
+            self.nh_release(n);
+        }
+        let p = self.peer_mut(id);
+        if matches!(why, Down::Shutdown(_)) {
+            p.held = Some(None);
+        }
+        p.iface = None;
         p.flaps += 1;
         p.last_reset = Some(match &why {
-            Down::Sent(n) => format!("notification sent: {n}"),
+            Down::Sent(n) | Down::Shutdown(n) => format!("notification sent: {n}"),
             Down::Received(n) => format!("notification received: {n}"),
             Down::Lost(w) => w.to_string(),
         });
-        if let Down::Sent(n) = &why {
+        if let Down::Sent(n) | Down::Shutdown(n) = &why {
             s.out.send(Out::Close(n.clone()));
         }
         let inst = p.inst;
         let conf = &self.insts[inst].conf;
-        let nbit = s.neg.gr.as_ref().is_some_and(|g| g.notification);
+        let nbit = s.neg.gr_notification;
         let keep = match &why {
             Down::Lost(_) => true,
             // RFC 8538: with the N bit, only a hard reset flushes.
-            Down::Sent(n) | Down::Received(n) => nbit && !(n.code == 6 && matches!(n.sub, 2 | 3 | 9)) && matches!(why, Down::Received(_)) || nbit && n.code == 4,
+            Down::Received(n) => nbit && (n.code, n.sub) != (6, 9),
+            Down::Sent(n) => nbit && n.code == 4,
+            Down::Shutdown(_) => false,
         } && !conf.gr_disable
             && self.peer(id).conf.graceful_restart != Some(GrMode::Disable);
         let time = s.neg.gr.as_ref().map_or(0, |g| g.time);
@@ -1015,7 +1165,11 @@ impl Engine {
         let was_best = tab.t.dest(d).best as usize == i;
         let p = tab.t.remove_path(d, i);
         tab.touch(d, was_best);
+        if p.flags & P_MULTIPATH != 0 {
+            tab.t.dest_mut(d).flags |= D_MULTIMOD;
+        }
         let pre = if tab.pre.is_empty() { None } else { tab.pre.remove(&(d, p.peer, p.path_id)) };
+        let origin = if p.peer == LOCAL { tab.origin.remove(&(d, p.path_id)) } else { None };
         if p.peer != LOCAL {
             if let Some(x) = self.peers[p.peer as usize].as_mut() {
                 let c = &mut x.count[f as usize];
@@ -1027,6 +1181,9 @@ impl Engine {
         }
         self.release(p.attr, 1);
         if let Some(a) = pre {
+            self.release(a, 1);
+        }
+        if let Some((a, _)) = origin {
             self.release(a, 1);
         }
     }
@@ -1047,8 +1204,16 @@ impl Engine {
         if e.nh != NO_NH || !e.attrs.has(attr::F_NEXTHOP) {
             return;
         }
-        let key = (e.attrs.scope, e.attrs.nexthop);
-        let i = match self.nhs.map.get(&key) {
+        let (scope, addr) = (e.attrs.scope, e.attrs.nexthop);
+        let i = self.nh_get(scope, addr);
+        self.nhs.list[i as usize].refs += 1;
+        self.store.set_nh(a, i);
+    }
+
+    /// Tracking entry of a next hop, without a reference.
+    fn nh_get(&mut self, scope: u16, addr: IpAddr) -> u32 {
+        let key = (scope, addr);
+        match self.nhs.map.get(&key) {
             Some(&i) => i,
             None => {
                 let tracked = self.rib.is_some();
@@ -1069,9 +1234,7 @@ impl Engine {
                 }
                 i
             }
-        };
-        self.nhs.list[i as usize].refs += 1;
-        self.store.set_nh(a, i);
+        }
     }
 
     fn nh_release(&mut self, i: u32) {
@@ -1097,7 +1260,14 @@ impl Engine {
                     let e = &mut self.nhs.list[n as usize];
                     if (e.ok, e.connected, e.metric) != (s.reachable, s.connected, s.metric) {
                         (e.ok, e.connected, e.metric) = (s.reachable, s.connected, s.metric);
-                        self.redecide_where(i, |st, p| p.peer != LOCAL && st.get(p.attr).nh == n);
+                        self.nh_changed(i, n);
+                        if !s.reachable {
+                            // `bgp fast-convergence`: do not wait for the hold timer.
+                            let ids: Vec<PeerId> = self.live_peers().filter(|p| p.reach == Some(n)).map(|p| p.id).collect();
+                            for id in ids {
+                                self.lost(id, "neighbour unreachable");
+                            }
+                        }
                     }
                 }
             }
@@ -1157,7 +1327,7 @@ impl Engine {
                         match &r.route {
                             Some(a) => {
                                 let gw = a.group.nexthops().iter().find_map(|n| n.gateway);
-                                self.insts[i].rib_routes.insert(p, (r.proto, a.metric, gw));
+                                self.insts[i].rib_routes.insert(p, (r.proto, a.metric, gw, a.distance));
                             }
                             None => {
                                 self.insts[i].rib_routes.remove(&p);
@@ -1172,20 +1342,16 @@ impl Engine {
                     if self.insts[i].vrf != vrf || !self.insts[i].conf.suppress_fib_pending {
                         continue;
                     }
-                    for p in &installed {
-                        let f = if p.is_ipv6() { Family::V6Unicast } else { Family::V4Unicast };
-                        let Some(q) = Prefix::new(p.addr(), p.len()) else { continue };
-                        if let Some(tab) = self.insts[i].tabs[f as usize].as_mut() {
-                            if let Some(d) = tab.t.find_prefix(&q) {
-                                let x = tab.t.dest_mut(d);
-                                if x.flags & D_INSTALLED == 0 {
-                                    x.flags |= D_INSTALLED;
-                                    tab.advertise(d);
-                                }
-                            }
+                    let due = Instant::now() + Duration::from_millis(self.insts[i].conf.fib_delay as u64);
+                    for (f, v6) in [(Family::V4Unicast, false), (Family::V6Unicast, true)] {
+                        let list: Vec<Prefix> =
+                            installed.iter().filter(|p| p.is_ipv6() == v6).filter_map(|p| Prefix::new(p.addr(), p.len())).collect();
+                        if !list.is_empty() {
+                            self.insts[i].fib_wait.push_back((due, f, list));
                         }
                     }
                 }
+                self.fib_ready();
             }
             // MPLS, SRv6, EVPN and unnumbered neighbours do not use the RIB yet.
             _ => {}
@@ -1232,11 +1398,54 @@ impl Engine {
             .map(|p| p.id)
             .collect();
         for id in ids {
-            self.down(id, Down::Lost("interface down"));
-            if self.peers[id as usize].is_some() {
-                let _ = self.ctl.send(Ctl::Stop { peer: id, why: Notification::cease(6, ""), remove: false });
-                self.start_peer(id);
+            self.lost(id, "interface down");
+        }
+    }
+
+    /// End a session whose neighbour cannot be reached any more.
+    fn lost(&mut self, id: PeerId, why: &'static str) {
+        self.down(id, Down::Lost(why));
+        if self.peers[id as usize].is_some() {
+            let _ = self.ctl.send(Ctl::Stop { peer: id, why: Notification::cease(6, ""), remove: false });
+            self.start_peer(id);
+        }
+    }
+
+    /// Decide again where a next hop counts, also for routes leaked elsewhere.
+    fn nh_changed(&mut self, i: usize, n: u32) {
+        self.redecide_where(i, |st, p| p.peer != LOCAL && st.get(p.attr).nh == n);
+        for x in &mut self.insts {
+            for tab in x.tabs.iter_mut().flatten() {
+                let hit: Vec<DestId> =
+                    tab.origin.iter().filter(|(_, o)| o.1 != LOCAL && self.store.get(o.0).nh == n).map(|(k, _)| k.0).collect();
+                for d in hit {
+                    tab.touch(d, false);
+                }
             }
+        }
+    }
+
+    /// Advertise routes whose installation was confirmed `fib_delay` ago.
+    fn fib_ready(&mut self) {
+        let now = Instant::now();
+        let mut hit = false;
+        for x in &mut self.insts {
+            while x.fib_wait.front().is_some_and(|w| w.0 <= now) {
+                let (_, f, list) = x.fib_wait.pop_front().unwrap();
+                let Some(tab) = x.tabs[f as usize].as_mut() else { continue };
+                for q in list {
+                    let Some(d) = tab.t.find_prefix(&q) else { continue };
+                    let e = tab.t.dest_mut(d);
+                    if e.flags & D_INSTALLED == 0 && e.fib != 0 {
+                        e.flags |= D_INSTALLED;
+                        tab.advertise(d);
+                        hit = true;
+                    }
+                }
+            }
+        }
+        if hit {
+            self.mark();
         }
     }
 
@@ -1394,38 +1603,56 @@ impl Engine {
         let max = (af.max_paths.unwrap_or(1), af.max_paths_ibgp.unwrap_or(1));
         let vpn_src = matches!(f, Family::V4Unicast | Family::V6Unicast) && self.exports(i, f);
         let vpn_dst = f.vpn() && conf.vrf.is_none() && self.insts.iter().any(|x| self.imports(x, f));
-        let to_fib = self.fib_tx.is_some() && matches!(f, Family::V4Unicast | Family::V6Unicast) && self.insts[i].vrf_ready;
+        let to_fib = self.fib_tx.is_some()
+            && matches!(f, Family::V4Unicast | Family::V6Unicast)
+            && self.insts[i].vrf_ready
+            && !conf.no_rib;
         let mut leaks = vec![];
         let mut multi = vec![];
         let infos: Vec<PeerInfo> = self.peers.iter().map(|p| p.as_ref().map_or(decision::LOCAL_PEER, |p| p.info())).collect();
         // Single-hop eBGP requires a connected next hop.
         let need_conn: Vec<bool> = self.peers.iter().map(|p| p.as_ref().is_some_and(|p| {
             p.kind == PeerKind::Ebgp && p.conf.ebgp_multihop.is_none() && p.conf.ttl_security.is_none() && !p.conf.disable_connected_check
+                && !conf.no_connected_check
         })).collect();
         let nhs = &self.nhs.list;
         let peers = |p: PeerId| infos[p as usize];
-        let nexthop = |p: &Path, e: &crate::store::Entry| {
+        let nexthop = |_: &Path, e: &crate::store::Entry, from: PeerId| {
             match nhs.get(e.nh as usize) {
                 _ if f.flowspec() || f == Family::LinkState => (true, 0),
-                Some(n) => (n.ok && (n.connected || !need_conn[p.peer as usize]), n.metric),
+                Some(n) => (n.ok && (n.connected || !need_conn[from as usize]), n.metric),
                 None => (false, 0),
             }
         };
-        let cx = decision::Ctx { conf, store: &self.store, peers: &peers, nexthop: &nexthop };
+        // Destination being decided, for the lookups below.
+        let cur: std::cell::Cell<(DestId, Option<Prefix>)> = Default::default();
+        let origins = std::mem::take(&mut tab.origin);
+        let origin = |p: &Path| origins.get(&(cur.get().0, p.path_id)).copied();
+        let distance = |p: &Path| self.distance(i, f, cur.get().1, p, origin(p).map_or(p.peer, |o| o.1));
+        let cx = decision::Ctx {
+            conf,
+            store: &self.store,
+            peers: &peers,
+            nexthop: &nexthop,
+            origin: &origin,
+            distance: &distance,
+            equal_cluster: af.equal_cluster,
+        };
         let mut changes: Vec<DestId> = Vec::with_capacity(if to_fib { dirty.len() } else { 0 });
         for d in dirty {
             let x = tab.t.dest_mut(d);
             let touched = x.flags & D_BESTMOD != 0;
-            x.flags &= !(D_DIRTY | D_BESTMOD);
+            let mut multi_changed = x.flags & D_MULTIMOD != 0;
+            x.flags &= !(D_DIRTY | D_BESTMOD | D_MULTIMOD);
             let was = x.best;
             let n = tab.t.paths(d).len();
             if n == 0 {
                 tab.reap.push(d);
             }
+            cur.set((d, tab.t.key(d).prefix(f)));
             let s = decision::select(&cx, tab.t.paths(d), (was != NO_BEST).then_some(was as usize), max, &mut multi);
             let best = s.best.map_or(NO_BEST, |b| b as u16);
             tab.t.dest_mut(d).best = best;
-            let mut multi_changed = false;
             if max.0 > 1 || max.1 > 1 {
                 for (k, p) in tab.t.paths_mut(d).iter_mut().enumerate() {
                     let fl = if multi.contains(&k) { p.flags | P_MULTIPATH } else { p.flags & !P_MULTIPATH };
@@ -1447,12 +1674,17 @@ impl Engine {
                 let has = best != NO_BEST && tab.t.paths(d)[best as usize].path_id != PID_AGGREGATE;
                 tab.agg_track(d, has, changed);
             }
+            // Messages may carry a sum over all selected paths.
+            let sums = multi_changed && (self.insts[i].saw_bandwidth || self.insts[i].conf.peers.values().any(|p| p.send_nhc));
             for g in &mut tab.groups {
-                if changed || g.all_paths() {
+                if sums {
+                    g.mark_force(d);
+                } else if changed || g.all_paths() {
                     g.mark(d);
                 }
             }
         }
+        tab.origin = origins;
         for d in changes {
             self.fib_update(i, f, &mut tab, d);
         }
@@ -1526,23 +1758,24 @@ impl Engine {
                 return None;
             }
         }
-        let ebgp = b.peer != LOCAL && self.peer(b.peer).kind == PeerKind::Ebgp;
-        let multihop = b.peer == LOCAL || !ebgp || self.peer(b.peer).conf.ebgp_multihop.is_some();
-        let mut dist = match (af.distance, ebgp) {
-            (Some((e, _, _)), true) => e,
-            (Some((_, i, _)), false) => i,
-            (None, true) => 20,
-            (None, false) => 200,
-        };
+        // Leaked routes behave like in the table they came from.
+        let from = if b.peer == LOCAL { tab.origin.get(&(d, b.path_id)).map_or(LOCAL, |o| o.1) } else { b.peer };
+        let multihop = self.peers[from as usize].as_ref().is_none_or(|p| {
+            p.kind != PeerKind::Ebgp || p.conf.ebgp_multihop.is_some() || p.conf.disable_connected_check || conf.no_connected_check
+        });
+        let key = tab.t.key(d);
         let mut a = e.attrs.clone();
         if let Some(m) = &af.table_map {
             let mut c = crate::policy::RmCtx::default();
-            c.set_key(f, tab.t.key(d));
+            c.set_key(f, key);
             if !self.conf.policies.run(m, &mut a, &mut c) {
                 return None;
             }
-            dist = c.distance.unwrap_or(dist);
         }
+        let dist = match a.x().distance {
+            0 => self.distance(i, f, key.prefix(f), b, from),
+            n => n,
+        };
         let hop = |a: &Attrs, p: &Path| -> NextHop {
             let ll = a.x().nh_ll.map(Ipv6Addr::from);
             let mut n = NextHop::gateway(ll.map_or(a.nexthop, IpAddr::V6));
@@ -1563,22 +1796,73 @@ impl Engine {
             hops.push(hop(&self.store.get(p.attr).attrs, p));
         }
         if hops.len() > 1 {
-            // Weighted ECMP when every path carries a link bandwidth.
-            let ids: Vec<AttrId> = std::iter::once(b.attr)
-                .chain(tab.t.paths(d).iter().filter(|p| p.flags & P_MULTIPATH != 0).map(|p| p.attr))
-                .collect();
-            let bw: Option<Vec<f32>> = ids.iter().map(|x| attr::link_bandwidth(&self.store.get(*x).attrs)).collect();
-            if let Some(bw) = bw {
-                let m = bw.iter().cloned().fold(1.0f32, f32::max);
-                for (h, w) in hops.iter_mut().zip(bw) {
-                    h.weight = ((w / m * 100.0).round() as u32).clamp(1, 255) as u8;
-                }
-            }
+            self.weigh(conf.bandwidth, tab, d, b, &mut hops);
         }
         let mut r = RouteAttrs::new(NextHopGroup::new(hops, multihop), dist);
         r.metric = if a.has(attr::F_MED) { a.med } else { 0 };
         r.tag = a.x().tag;
         Some(r)
+    }
+
+    /// Weighted ECMP by link bandwidth, or by the number of nodes behind each
+    /// next hop.
+    fn weigh(&self, how: Bandwidth, tab: &Tab, d: DestId, b: &Path, hops: &mut Vec<NextHop>) {
+        let paths: Vec<&Path> = std::iter::once(b).chain(tab.t.paths(d).iter().filter(|p| p.flags & P_MULTIPATH != 0)).collect();
+        let bw = |p: &Path| {
+            let int = self.peers[p.peer as usize].as_ref().is_some_and(|p| p.conf.no_ieee_bw);
+            attr::bandwidth(&self.store.get(p.attr).attrs, int)
+        };
+        let mut w: Vec<Option<u64>> = if how == Bandwidth::Ignore {
+            let w: Vec<_> = paths.iter().map(|p| attr::next_next_hops(&self.store.get(p.attr).attrs)).collect();
+            if w.iter().any(|x| x.is_none()) {
+                return;
+            }
+            w
+        } else {
+            paths.iter().map(|p| bw(p)).collect()
+        };
+        match how {
+            _ if w.iter().all(|x| x.is_none()) => return,
+            Bandwidth::All if w.iter().any(|x| x.is_none()) => return,
+            Bandwidth::SkipMissing => {
+                let mut it = w.iter();
+                hops.retain(|_| it.next().is_some_and(|x| x.is_some()));
+                w.retain(|x| x.is_some());
+            }
+            _ => {}
+        }
+        let max = w.iter().flatten().copied().max().unwrap_or(1).max(1);
+        for (h, w) in hops.iter_mut().zip(w) {
+            h.weight = w.map_or(1, |w| (w as f64 / max as f64 * 100.0).round().clamp(1.0, 255.0) as u8);
+        }
+    }
+
+    /// Administrative distance of a path. `from`: the neighbour it is from.
+    fn distance(&self, i: usize, f: Family, q: Option<Prefix>, p: &Path, from: PeerId) -> u8 {
+        let set = self.store.get(p.attr).attrs.x().distance;
+        if set != 0 {
+            return set;
+        }
+        let af = &self.insts[i].conf.af[f as usize];
+        let peer = self.peers[from as usize].as_ref();
+        if let (Some(p), Some(q)) = (peer, q) {
+            let best = af.distances.iter().filter(|x| x.1.contains_addr(p.conf.addr)).max_by_key(|x| x.1.len);
+            if let Some((n, _, acl)) = best {
+                if acl.as_ref().is_none_or(|l| self.conf.policies.prefix_permitted(&format!("acl:{l}"), &q)) {
+                    return *n;
+                }
+            }
+            if af.networks.iter().any(|n| n.backdoor && n.prefix == q) {
+                return af.distance.map_or(200, |x| x.2);
+            }
+        }
+        match (peer.map(|p| p.kind), af.distance) {
+            (Some(PeerKind::Ebgp), Some((e, _, _))) => e,
+            (Some(PeerKind::Ebgp), None) => 20,
+            (Some(PeerKind::Ibgp), Some((_, i, _))) => i,
+            (_, Some((_, _, l))) => l,
+            _ => 200,
+        }
     }
 
     fn ifindex_of(&self, a: IpAddr) -> Option<u32> {
@@ -1626,6 +1910,16 @@ impl Engine {
                 }
             }
         }
+        for i in 0..self.insts.len() {
+            if self.insts[i].adv_until.is_some_and(|t| t <= now) {
+                self.insts[i].adv_until = None;
+                self.mark();
+            }
+            if self.insts[i].max_med_until.is_some_and(|t| t <= now) {
+                self.insts[i].max_med_until = None;
+                self.regroup(&Changes::default());
+            }
+        }
         self.damp_tick();
         self.conditional_tick();
         self.default_tick();
@@ -1641,7 +1935,10 @@ impl Engine {
     /// All configured neighbours have sent End-of-RIB for all families.
     fn initial_sync_done(&self, i: usize) -> bool {
         let mut any = false;
-        let ok = self.live_peers().filter(|p| p.inst == i && p.conf.shutdown.is_none()).all(|p| {
+        let n = &self.insts[i];
+        // After `establish-wait`, only neighbours that are there count.
+        let wait = n.conf.gr_restart || n.conf.establish_wait == 0 || n.since.elapsed().as_secs() < n.conf.establish_wait as u64;
+        let ok = self.live_peers().filter(|p| p.inst == i && p.conf.shutdown.is_none() && (wait || p.sess.is_some())).all(|p| {
             any = true;
             p.sess.as_ref().is_some_and(|s| s.neg.families.iter().all(|f| p.count[*f as usize].eor))
         });
@@ -1655,7 +1952,9 @@ impl Engine {
     }
 
     pub fn send_eor(&self, id: PeerId, f: Family) {
-        self.send(id, Out::Own(end_of_rib(f)));
+        if !self.insts[self.peer(id).inst].conf.gr_no_eor {
+            self.send(id, Out::Own(end_of_rib(f)));
+        }
     }
 
     fn send_refresh(&self, id: PeerId, f: Family) {
@@ -1690,7 +1989,8 @@ impl Tab {
 pub fn kind_of(n: &Instance, c: &PeerConf) -> PeerKind {
     match c.remote_as {
         RemoteAs::Internal => PeerKind::Ibgp,
-        RemoteAs::External => PeerKind::Ebgp,
+        // `Auto` is settled by the OPEN message.
+        RemoteAs::External | RemoteAs::Auto => PeerKind::Ebgp,
         RemoteAs::As(a) if a == n.asn || c.local_as.as_ref().is_some_and(|l| l.asn == a) => PeerKind::Ibgp,
         RemoteAs::As(a) if n.confed_id.is_some() && n.confed_peers.contains(&a) => PeerKind::Confed,
         RemoteAs::As(_) => PeerKind::Ebgp,

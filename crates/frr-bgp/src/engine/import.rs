@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::config::Damp;
-use crate::policy::{PrefixList, RmCtx};
+use crate::policy::{BwStyle, PrefixList, RmCtx};
 use crate::store::hash_of;
 use crate::wire::aspath;
 use crate::wire::nlri::{evpn_key, Key, Nlri};
@@ -62,6 +62,7 @@ impl Engine {
         let conf = &inst.conf;
         let Some(af) = p.af(f) else { return Verdict::Reject };
         let ebgp = p.kind == PeerKind::Ebgp;
+        let accept_own = af.accept_own && a.has_community(attr::C_ACCEPT_OWN);
         if ebgp && conf.ebgp_requires_policy && !af.has_in_policy() && f != Family::Evpn {
             return Verdict::Reject;
         }
@@ -71,30 +72,17 @@ impl Engine {
         if p.kind != PeerKind::Ibgp && p.conf.enforce_first_as && aspath::first_as(&a.as_path) != Some(p.remote_as) {
             return Verdict::Reject;
         }
-        // Loop detection: our AS numbers, router id and cluster id.
-        let own = |asn: u32| {
-            let n = aspath::count(&a.as_path, asn);
-            let origin_only = af.allowas_origin && n > 0 && aspath::origin_as(&a.as_path) == Some(asn) && {
-                let others = aspath::all_asns(&a.as_path).filter(|x| *x == asn).count();
-                others == n
-            };
-            n > af.allowas_in.unwrap_or(0) as usize && !origin_only
-        };
-        if own(conf.asn) || conf.confed_id.is_some_and(own) {
+        // With a map, `allowas-in` depends on the prefix; see `import_prefix`.
+        if af.allowas_map.is_none() && self.own_as(id, f, &a, true) {
             return Verdict::Reject;
-        }
-        if let Some(l) = &p.conf.local_as {
-            if ebgp && own(l.asn) {
-                return Verdict::Reject;
-            }
         }
         let x = a.x();
         let rid = inst.router_id.octets();
-        if x.originator == Some(rid) || x.cluster.chunks_exact(4).any(|c| c == conf.cluster_id.unwrap_or(rid)) {
+        if !accept_own && x.originator == Some(rid) || x.cluster.chunks_exact(4).any(|c| c == conf.cluster_id.unwrap_or(rid)) {
             return Verdict::Reject;
         }
-        if a.has(attr::F_NEXTHOP) && p.sess.as_ref().is_some_and(|s| s.local.ip() == a.nexthop)
-            || self.ifaces.values().any(|i| i.vrf == inst.vrf && i.addrs.iter().any(|x| x.addr == a.nexthop))
+        if !accept_own && (a.has(attr::F_NEXTHOP) && p.sess.as_ref().is_some_and(|s| s.local.ip() == a.nexthop)
+            || self.ifaces.values().any(|i| i.vrf == inst.vrf && i.addrs.iter().any(|x| x.addr == a.nexthop)))
         {
             return Verdict::Reject; // next hop is ourselves
         }
@@ -114,10 +102,7 @@ impl Engine {
         if !a.has(attr::F_LOCAL_PREF) {
             a.local_pref = conf.default_local_pref;
         }
-        if ebgp && a.has_community(attr::C_GSHUT) {
-            a.local_pref = 0; // RFC 8326
-        }
-        if let Some(l) = &p.conf.local_as {
+        if let Some(l) = p.local_as(conf) {
             if ebgp && !l.no_prepend && l.asn != conf.public_as() {
                 a.as_path = crate::blob::Blob::new(&aspath::prepend(&a.as_path, l.asn, 1, aspath::SEQ));
             }
@@ -133,9 +118,67 @@ impl Engine {
         Verdict::Accept(a)
     }
 
-    fn rm_ctx(&self, id: PeerId) -> RmCtx {
+    /// Is one of our AS numbers in the path more often than allowed?
+    /// `allow`: `allowas-in` applies to the route.
+    fn own_as(&self, id: PeerId, f: Family, a: &Attrs, allow: bool) -> bool {
         let p = self.peer(id);
-        RmCtx { peer: Some(p.conf.addr), local_as: self.insts[p.inst].conf.asn, ..Default::default() }
+        let conf = &self.insts[p.inst].conf;
+        let Some(af) = p.af(f) else { return true };
+        let own = |asn: u32| {
+            let n = aspath::count(&a.as_path, asn);
+            let origin_only = allow && af.allowas_origin && n > 0 && aspath::origin_as(&a.as_path) == Some(asn) && {
+                let others = aspath::all_asns(&a.as_path).filter(|x| *x == asn).count();
+                others == n
+            };
+            n > af.allowas_in.filter(|_| allow).unwrap_or(0) as usize && !origin_only
+        };
+        own(conf.asn)
+            || conf.confed_id.is_some_and(own)
+            || p.kind == PeerKind::Ebgp && p.conf.local_as.as_ref().is_some_and(|l| own(l.asn))
+    }
+
+    /// What applies to received routes after policy.
+    fn finish_import(&self, id: PeerId, f: Family, a: &mut Attrs) {
+        let p = self.peer(id);
+        if !a.comm.is_empty() && a.has_community(attr::C_BLACKHOLE) && !a.has_community(attr::C_NO_EXPORT) {
+            a.set_communities(a.communities().chain([attr::C_NO_EXPORT]).collect()); // RFC 7999
+        }
+        if p.kind == PeerKind::Ebgp {
+            // RFC 8326
+            if a.has_community(attr::C_GSHUT) {
+                a.local_pref = 0;
+            } else if self.insts[p.inst].conf.graceful_shutdown || p.conf.graceful_shutdown {
+                a.set_communities(a.communities().chain([attr::C_GSHUT]).collect());
+                a.local_pref = 0;
+            }
+        }
+        let Some(af) = p.af(f) else { return };
+        if let Some(s) = af.soo {
+            a.ecomm = attr::canon_list(&[&a.ecomm[..], &s].concat(), 8);
+        }
+        if self.insts[p.inst].conf.af[f as usize].prefer_global && a.x().nh_ll.is_some() {
+            a.edit_extra(|x| x.nh_ll = None);
+        }
+    }
+
+    fn rm_ctx(&self, id: PeerId, f: Family, k: KeyRef<'_>, a: &Attrs) -> RmCtx {
+        let p = self.peer(id);
+        let conf = &self.insts[p.inst].conf;
+        let mut c = RmCtx {
+            peer: Some(p.names.clone()),
+            ebgp: p.kind == PeerKind::Ebgp,
+            asn: conf.asn,
+            local_as: conf.asn,
+            rtt: p.stats.rtt.load(Relaxed),
+            multipath: (attr::bandwidth(a, p.conf.no_ieee_bw).unwrap_or(0), 1),
+            reference_bw: conf.reference_bw,
+            bw_style: BwStyle { extended: p.conf.ext_link_bw, integer: p.conf.no_ieee_bw },
+            interface: p.iface.clone(),
+            ..Default::default()
+        };
+        c.set_key(f, k);
+        c.rpki = c.prefix.map_or(0, |p| self.vrps.validate(&p, aspath::origin_as(&a.as_path)));
+        c
     }
 
     /// Does import need to look at each prefix separately?
@@ -143,12 +186,19 @@ impl Engine {
         let Some(af) = self.peer(id).af(f) else { return false };
         af.plist_in.is_some()
             || af.dlist_in.is_some()
+            || af.allowas_map.is_some()
             || af.rmap_in.as_ref().is_some_and(|m| self.conf.policies.per_prefix(m))
     }
 
     fn import_prefix(&self, id: PeerId, f: Family, k: KeyRef<'_>, a: &Attrs) -> Verdict {
         let af = self.peer(id).af(f).expect("checked in import_common");
         let pol = &self.conf.policies;
+        if let Some(m) = &af.allowas_map {
+            let allow = pol.run(m, &mut a.clone(), &mut self.rm_ctx(id, f, k, a));
+            if self.own_as(id, f, a, allow) {
+                return Verdict::Reject;
+            }
+        }
         if let Some(p) = k.prefix(f) {
             for l in [&af.plist_in, &af.dlist_in].into_iter().flatten() {
                 if !pol.prefix_permitted(l, &p) {
@@ -158,9 +208,7 @@ impl Engine {
         }
         let mut a = a.clone();
         if let Some(m) = &af.rmap_in {
-            let mut c = self.rm_ctx(id);
-            c.set_key(f, k);
-            c.rpki = c.prefix.map_or(0, |p| self.vrps.validate(&p, aspath::origin_as(&a.as_path)));
+            let mut c = self.rm_ctx(id, f, k, &a);
             if !pol.run(m, &mut a, &mut c) {
                 return Verdict::Reject;
             }
@@ -169,6 +217,25 @@ impl Engine {
             }
         }
         Verdict::Accept(a)
+    }
+
+    /// Would `finish_import` leave the attributes alone?
+    fn unchanged(&self, id: PeerId, f: Family, a: &Attrs) -> bool {
+        let mut b = a.clone();
+        self.finish_import(id, f, &mut b);
+        b == *a
+    }
+
+    /// Intern accepted attributes.
+    fn keep(&mut self, id: PeerId, f: Family, mut a: Attrs) -> AttrId {
+        self.finish_import(id, f, &mut a);
+        let inst = self.peer(id).inst;
+        if !self.insts[inst].saw_bandwidth && attr::bandwidth(&a, false).is_some() {
+            self.insts[inst].saw_bandwidth = true;
+        }
+        let i = self.store.intern_new(a);
+        self.attach_nh(i);
+        i
     }
 
     fn announce(&mut self, id: PeerId, f: Family, raw: Attrs, hash: u64, nlri: &[Nlri]) {
@@ -195,16 +262,12 @@ impl Engine {
                 r => r,
             };
             let raw_id = match (&v, soft) {
-                (Verdict::Accept(a), true) if *a == raw => None,
+                (Verdict::Accept(a), true) if *a == raw && self.unchanged(id, f, a) => None,
                 (_, true) => Some(self.store.intern(raw, hash)),
                 _ => None,
             };
             let acc = match v {
-                Verdict::Accept(a) => {
-                    let i = self.store.intern_new(a);
-                    self.attach_nh(i);
-                    Some(i)
-                }
+                Verdict::Accept(a) => Some(self.keep(id, f, a)),
                 Verdict::Reject => None,
             };
             for n in nlri {
@@ -240,7 +303,7 @@ impl Engine {
                 Verdict::Reject => Verdict::Reject,
             };
             let raw_id = match (&v, soft) {
-                (Verdict::Accept(a), true) if *a == one => None,
+                (Verdict::Accept(a), true) if *a == one && self.unchanged(id, f, a) => None,
                 (_, true) => {
                     let h = hash_of(&one);
                     Some(self.store.intern(one, h))
@@ -248,11 +311,7 @@ impl Engine {
                 _ => None,
             };
             let acc = match v {
-                Verdict::Accept(a) => {
-                    let i = self.store.intern_new(a);
-                    self.attach_nh(i);
-                    Some(i)
-                }
+                Verdict::Accept(a) => Some(self.keep(id, f, a)),
                 Verdict::Reject => None,
             };
             self.place(id, f, key, n.path_id, acc, raw_id);
@@ -591,14 +650,26 @@ impl Engine {
     }
 
     pub(super) fn rpki_update(&mut self, u: crate::rpki::Update) {
-        if !self.vrps.apply(u) {
+        let server = u.server;
+        let changed = self.vrps.apply(u);
+        if self.vrps.connect(server) {
+            // Neighbours with `rpki strict` waited for this.
+            let ids: Vec<PeerId> = self.live_peers().filter(|p| p.conf.rpki_strict && p.sess.is_none()).map(|p| p.id).collect();
+            for id in ids {
+                self.start_peer(id);
+            }
+        }
+        if !changed {
             return;
         }
-        let uses = |m: &String| {
-            self.conf.policies.route_maps.get(m).is_some_and(|m| {
-                m.values().any(|e| e.matches.iter().any(|m| matches!(m, crate::policy::Match::Rpki(_))) || e.call.is_some())
-            })
-        };
+        let pol = self.conf.policies.clone();
+        let uses = |m: &String| pol.uses(m, &|m| matches!(m, crate::policy::Match::Rpki(_)));
+        for tab in self.insts.iter_mut().flat_map(|i| i.tabs.iter_mut().flatten()) {
+            for g in tab.groups.iter_mut().filter(|g| g.uses_rpki()) {
+                g.mark_all();
+            }
+        }
+        self.mark();
         let mut todo = vec![];
         for p in self.live_peers() {
             for f in [Family::V4Unicast, Family::V6Unicast] {

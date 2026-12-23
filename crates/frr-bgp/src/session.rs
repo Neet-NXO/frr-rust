@@ -110,7 +110,7 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                     }
                     let (tx, rx) = mpsc::unbounded_channel();
                     peers.insert(peer, Entry { peer, vrf: sess.vrf.clone(), addr: conf.addr, password: conf.password.clone(), tx });
-                    let p = Task { peer, conf: *conf, sess: *sess, stats, engine: engine.clone() };
+                    let p = Task { peer, conf: *conf, sess: *sess, stats, engine: engine.clone(), other_as: AtomicBool::new(false) };
                     tasks.spawn(p.run(rx));
                 }
                 Some(Ctl::Listen { vrf, on }) => {
@@ -266,6 +266,8 @@ struct Task {
     sess: SessionConf,
     stats: Arc<Stats>,
     engine: Sender<Event>,
+    /// `local-as ... dual-as`: use the other AS number for the next OPEN.
+    other_as: AtomicBool,
 }
 
 /// A connection whose OPENs have been exchanged.
@@ -305,11 +307,11 @@ pub fn open_message(c: &PeerConf, sess: &SessionConf) -> Open {
         asn: sess.local_as,
         hold: c.hold,
         router_id: sess.router_id,
-        as4: true,
-        refresh: true,
-        enhanced_refresh: true,
-        ext_msg: !c.no_ext_msg,
-        addpath,
+        as4: !c.dont_negotiate,
+        refresh: !c.dont_negotiate,
+        enhanced_refresh: !c.dont_negotiate,
+        ext_msg: !c.no_ext_msg && !c.dont_negotiate,
+        addpath: if c.dont_negotiate { vec![] } else { addpath },
         enhe: if c.ext_nexthop || c.addr.is_ipv6() && c.interface.is_some() {
             families.iter().copied().filter(|f| matches!(f, Family::V4Unicast | Family::V4Vpn | Family::V4Labeled)).collect()
         } else {
@@ -317,7 +319,7 @@ pub fn open_message(c: &PeerConf, sess: &SessionConf) -> Open {
         },
         gr: sess.gr.then(|| GrCap {
             restarting: sess.gr_restarting,
-            notification: true,
+            notification: sess.gr_notification,
             time: sess.gr_time,
             families: families.iter().map(|f| (*f, sess.gr_forwarding)).collect(),
         }),
@@ -327,8 +329,14 @@ pub fn open_message(c: &PeerConf, sess: &SessionConf) -> Open {
             vec![]
         },
         role: c.role.filter(|_| sess.ebgp),
-        hostname: Some(sess.hostname.clone()).filter(|h| !h.is_empty()),
+        hostname: Some(sess.hostname.clone()).filter(|h| !h.is_empty() && !c.no_fqdn),
         orf,
+        link_local: c.cap_link_local,
+        dynamic: c.cap_dynamic,
+        version: c.cap_version.map(|old| (concat!("frr-rust/", env!("CARGO_PKG_VERSION")).to_string(), old)),
+        paths_limit: families.iter().map(|f| (*f, c.af[*f as usize].as_ref().map_or(0, |a| a.addpath_limit))).collect(),
+        ext_params: c.ext_opt_params,
+        bare: c.dont_negotiate,
         families,
         codes: vec![],
     }
@@ -491,12 +499,23 @@ impl Task {
 
     fn note_received(&self, m: &[u8]) {
         let n = Notification { code: m[19], sub: m[20], data: m[21..].to_vec() };
+        if (n.code, n.sub) == (2, 2) && self.sess.dual_as.is_some() {
+            self.other_as.fetch_xor(true, Relaxed);
+        }
         module_api::info!("{}: received NOTIFICATION: {n}", self.conf.addr);
     }
 
     fn tune(&self, s: &Socket) -> io::Result<()> {
         let v6 = self.conf.addr.is_ipv6();
-        let _ = if v6 { s.set_tclass_v6(0xc0) } else { s.set_tos(0xc0) };
+        let tos = self.sess.tos as u32;
+        let _ = if v6 { s.set_tclass_v6(tos) } else { s.set_tos(tos) };
+        if let Some((idle, every, probes)) = self.sess.tcp_keepalive {
+            let k = socket2::TcpKeepalive::new()
+                .with_time(Duration::from_secs(idle.max(1) as u64))
+                .with_interval(Duration::from_secs(every.max(1) as u64))
+                .with_retries(probes.max(1) as u32);
+            s.set_tcp_keepalive(&k)?;
+        }
         s.set_nodelay(true)?;
         let ttl = match (self.conf.ttl_security, self.conf.ebgp_multihop, self.sess.ebgp) {
             (Some(_), ..) => 255,
@@ -525,6 +544,10 @@ impl Task {
         if let Some(v) = self.sess.vrf.as_ref().or(self.conf.interface.as_ref()) {
             s.bind_device(Some(v.as_bytes())).map_err(e)?;
         }
+        if self.conf.ip_transparent {
+            let (l, n) = if to.is_ipv6() { (libc::IPPROTO_IPV6, libc::IPV6_TRANSPARENT) } else { (libc::IPPROTO_IP, libc::IP_TRANSPARENT) };
+            set_int(&s, l, n, 1).map_err(e)?;
+        }
         if let Some(a) = self.conf.update_source.as_ref().and_then(|x| x.parse::<IpAddr>().ok()) {
             s.set_reuse_address(true).map_err(e)?;
             s.bind(&SocketAddr::new(a, 0).into()).map_err(e)?;
@@ -547,7 +570,14 @@ impl Task {
             // Options that dial() sets before connecting.
             self.tune(&socket2::SockRef::from(&s)).map_err(|e| e.to_string())?;
         }
-        let mine = open_message(&self.conf, &self.sess);
+        let mut mine = open_message(&self.conf, &self.sess);
+        if let (Some(a), true) = (self.sess.dual_as, self.other_as.load(Relaxed)) {
+            mine.asn = a;
+        }
+        if self.conf.delay_open > 0 {
+            // Let the neighbour speak first if it wants to.
+            let _ = tokio::time::timeout(Duration::from_secs(self.conf.delay_open as u64), s.readable()).await;
+        }
         s.write_all(&mine.encode()).await.map_err(|e| e.to_string())?;
         self.stats.msg_out.fetch_add(1, Relaxed);
         self.state(3);
@@ -584,18 +614,26 @@ impl Task {
         }
     }
 
-    fn check(&self, mine: &Open, o: Open) -> Result<Negotiated, Notification> {
+    fn check(&self, mine: &Open, mut o: Open) -> Result<Negotiated, Notification> {
         use crate::config::RemoteAs::*;
         let ok = match self.conf.remote_as {
             As(a) => a == o.asn,
             Internal => o.asn == mine.asn,
             External => o.asn != mine.asn,
+            Auto => true,
         };
         if !ok {
             return Err(Notification::with(2, 2, &o.asn.to_be_bytes()));
         }
-        if o.router_id == mine.router_id && !self.sess.ebgp {
+        if o.router_id == mine.router_id && !self.ebgp(o.asn) {
             return Err(Notification::with(2, 3, &o.router_id));
+        }
+        if o.hold != 0 && o.hold < self.sess.min_hold {
+            return Err(Notification::new(2, 6));
+        }
+        // Without its families we assume that the neighbour has ours.
+        if self.conf.override_cap || !o.codes.contains(&wire::open::CAP_MP) {
+            o.families = mine.families.clone();
         }
         if let Some(r) = mine.role {
             match o.role {
@@ -614,6 +652,14 @@ impl Task {
         Ok(n)
     }
 
+    /// Is a neighbour with this AS number external?
+    fn ebgp(&self, asn: u32) -> bool {
+        match self.conf.remote_as {
+            crate::config::RemoteAs::Auto => asn != self.sess.asn,
+            _ => self.sess.ebgp,
+        }
+    }
+
     async fn established(&self, h: Half, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> End {
         let epoch = EPOCH.fetch_add(1, Relaxed);
         let (Ok(local), Ok(remote)) = (h.s.local_addr(), h.s.peer_addr()) else { return End::Down };
@@ -621,13 +667,15 @@ impl Task {
         let (tx, out_rx) = mpsc::unbounded_channel();
         let queued = Arc::new(AtomicUsize::new(0));
         let neg = h.neg;
-        let restartable = neg.gr.is_some();
+        let (restartable, dynamic) = (neg.gr.is_some(), neg.dynamic);
         self.state(5);
         module_api::info!("{}: established", self.conf.addr);
         let ctx = ParseCtx {
             as4: neg.as4,
-            ebgp: self.sess.ebgp,
+            ebgp: self.ebgp(neg.remote_as),
             confed: self.sess.confed,
+            oad: self.conf.oad,
+            aigp: self.conf.aigp,
             martian: self.sess.martian,
             discard: self.conf.discard_attrs.clone(),
             withdraw: self.conf.withdraw_attrs.clone(),
@@ -657,6 +705,8 @@ impl Task {
             stats: self.stats.clone(),
             engine: self.engine.clone(),
             alive: alive.clone(),
+            rtt_limit: self.conf.shutdown_rtt,
+            dynamic,
         };
         let ka = match (self.conf.keepalive, hold) {
             (_, 0) | (0, _) => None,
@@ -674,7 +724,7 @@ impl Task {
             tokio::select! {
                 r = &mut rd => {
                     let why = r.unwrap_or(Down::Lost("internal error"));
-                    let n = if let Down::Sent(n) = &why { Some(n.clone()) } else { None };
+                    let n = if let Down::Sent(n) | Down::Shutdown(n) = &why { Some(n.clone()) } else { None };
                     break (why, n, End::Down);
                 }
                 r = &mut wr => {
@@ -827,6 +877,9 @@ struct Reader {
     stats: Arc<Stats>,
     engine: Sender<Event>,
     alive: Arc<Alive>,
+    /// Highest round trip time (ms) and how often it may be exceeded.
+    rtt_limit: Option<(u32, u8)>,
+    dynamic: bool,
 }
 
 /// Bytes parsed per batch, and batches one session may have in flight.
@@ -839,6 +892,7 @@ impl Reader {
         // Grows to READ_BUF only while the peer sends that much at once.
         let mut buf = vec![0u8; 4096.max(self.max.min(8192))];
         let mut n = 0;
+        let mut slow = 0u32;
         loop {
             match r.read(&mut buf[n..]).await {
                 Ok(0) => return Down::Lost("connection closed by peer"),
@@ -873,7 +927,24 @@ impl Reader {
                             fail = Some(Down::Sent(e));
                         }
                     }
-                    wire::MSG_KEEPALIVE => {}
+                    wire::MSG_KEEPALIVE => {
+                        let rtt = tcp_rtt(r.as_ref());
+                        self.stats.rtt.store(rtt, Relaxed);
+                        match self.rtt_limit {
+                            Some((max, times)) if rtt > max => {
+                                slow += 1;
+                                if slow > times as u32 {
+                                    let why = format!("shutdown due to high round-trip-time ({rtt}ms > {max}ms, hit {slow} times)");
+                                    fail = Some(Down::Shutdown(Notification::cease(2, &why)));
+                                }
+                            }
+                            _ => slow = slow.saturating_sub(1),
+                        }
+                    }
+                    wire::MSG_CAPABILITY if self.dynamic => {
+                        let caps = parse_capabilities(&m[19..]);
+                        let _ = self.engine.send(Event::Capability { peer: self.peer, epoch: self.epoch, caps });
+                    }
                     wire::MSG_NOTIFICATION => {
                         fail = Some(Down::Received(Notification { code: m[19], sub: m[20], data: m[21..].to_vec() }));
                     }
@@ -888,6 +959,7 @@ impl Reader {
                             }
                         }
                     }
+                    wire::MSG_CAPABILITY => fail = Some(Down::Sent(Notification::with(1, 3, &[typ]))),
                     _ => fail = Some(Down::Sent(Notification::new(5, 3))),
                 }
             }
@@ -913,6 +985,28 @@ impl Reader {
                 return f;
             }
         }
+    }
+}
+
+/// (set, code, value) in a CAPABILITY message (draft-ietf-idr-dynamic-cap).
+fn parse_capabilities(d: &[u8]) -> Vec<(bool, u8, Vec<u8>)> {
+    let mut r = Rd(d);
+    let mut out = vec![];
+    while let (Some(action), Some(code), Some(len)) = (r.u8(), r.u8(), r.u8()) {
+        let Some(v) = r.take(len as usize) else { break };
+        out.push((action == 0, code, v.to_vec()));
+    }
+    out
+}
+
+/// Smoothed round trip time in milliseconds.
+fn tcp_rtt(s: &TcpStream) -> u32 {
+    // SAFETY: all-zero is a valid tcp_info; the kernel writes at most `len` bytes.
+    unsafe {
+        let mut i: libc::tcp_info = std::mem::zeroed();
+        let mut len = std::mem::size_of_val(&i) as libc::socklen_t;
+        libc::getsockopt(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_INFO, &mut i as *mut _ as *mut libc::c_void, &mut len);
+        i.tcpi_rtt / 1000
     }
 }
 
