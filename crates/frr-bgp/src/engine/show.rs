@@ -4,7 +4,7 @@ use super::show_path::{Style, Want};
 use super::*;
 use crate::config::family;
 use crate::wire::aspath;
-use crate::wire::nlri::Key;
+use crate::wire::nlri::{self, Key, KeyRef};
 use serde_json::json;
 use std::fmt::Write;
 
@@ -28,6 +28,8 @@ pub struct Cursor {
     pub(super) rd: Option<[u8; 8]>,
     /// Nothing was shown yet (with this distinguisher).
     pub(super) first: bool,
+    /// Which of several tables this is about; `true`: not begun yet.
+    stage: (usize, bool),
 }
 
 pub struct Page {
@@ -45,7 +47,11 @@ impl Cursor {
             // By route distinguisher, then by type.
             keys.sort_by_cached_key(|k| if let Key::Raw(b) = k { (b.get(1..9).map(<[u8]>::to_vec), b.clone()) } else { Default::default() });
         }
-        Cursor { keys, at: 0, shown: 0, paths: 0, rd: None, first: true }
+        Cursor { keys, at: 0, shown: 0, paths: 0, rd: None, first: true, stage: (0, false) }
+    }
+
+    fn next(stage: usize) -> Cursor {
+        Cursor { keys: vec![], at: 0, shown: 0, paths: 0, rd: None, first: true, stage: (stage, true) }
     }
 
     /// Call `f` for the destinations of the next part. Returns true at the end.
@@ -93,14 +99,29 @@ impl Engine {
             };
         }
         let mut t: Vec<&str> = line.split_whitespace().collect();
-        let js = t.last() == Some(&"json");
-        if js {
+        if t.last() == Some(&"wide") && !t.contains(&"summary") {
             t.pop();
+        }
+        // `json`, `json detail` or `json brief`
+        let mut js = false;
+        if let [.., "json"] | [.., "json", "detail" | "brief"] = t[..] {
+            js = true;
+            let full = t.last() == Some(&"detail");
+            t.retain(|w| !matches!(*w, "json" | "detail" | "brief"));
+            if full {
+                t.push("detail");
+            }
         }
         match t[..] {
             ["show", "running-config"] => self.tree.to_text(),
             ["show", "memory"] | ["show", "bgp", "memory"] => self.show_memory(js),
             ["show", "bmp"] => self.show_bmp(),
+            ["show", "debugging"] | ["show", "debugging", "bgp"] => crate::debug::show(),
+            ["debug", "bgp", ref r @ ..] => debug(&r.join(" "), true),
+            ["no", "debug", "bgp", ref r @ ..] => debug(&r.join(" "), false),
+            ["debug", "rpki"] => debug("rpki", true),
+            ["no", "debug", "rpki"] => debug("rpki", false),
+            ["show", "ip", "as-path-access-list", ref n @ ..] if n.len() < 2 => self.show_lists("as-path", n.first().copied(), js),
             ["show", "rpki", ref r @ ..] => self.show_rpki(r, js),
             ["rpki", w @ ("start" | "stop" | "reset")] => self.rpki_command(w, None),
             ["rpki", w @ ("start" | "stop" | "reset"), "vrf", v] => self.rpki_command(w, Some(v.to_string()).filter(|v| v != "default")),
@@ -219,91 +240,266 @@ impl Engine {
         }
     }
 
+    /// The instance that `vrf NAME` or `view NAME` stands for.
+    fn instance(&self, name: &str) -> Option<usize> {
+        (0..self.insts.len()).find(|&i| self.vname(i) == name)
+    }
+
     fn show_bgp(&self, mut r: &[&str], js: bool, cur: &mut Option<Cursor>) -> String {
-        let mut inst = 0;
+        let mut insts = vec![0];
         if let ["vrf" | "view", v, rest @ ..] = r {
-            let v = if *v == "default" { None } else { Some(v.to_string()) };
-            match self.insts.iter().position(|i| i.conf.vrf == v) {
-                Some(i) => inst = i,
-                None => return "% BGP instance not found\n".into(),
-            }
+            insts = match self.instance(v) {
+                Some(i) => vec![i],
+                None if *v == "all" => (0..self.insts.len()).collect(),
+                None => return format!("% BGP instance {v} not found\n"),
+            };
             r = rest;
         }
+        // Commands that are not about one instance.
+        match *r {
+            ["community-list" | "large-community-list" | "extcommunity-list", ref n @ ..] if n.len() < 3 && !matches!(n, [_] | [_, "exact-match"]) => return self.show_lists(r[0], n.first().copied(), js),
+            ["extcommunity-list", n] => return self.show_lists(r[0], Some(n), js),
+            ["as-path-access-list", ref n @ ..] if n.len() < 2 => return self.show_lists("as-path", n.first().copied(), js),
+            _ => {}
+        }
         if self.insts.is_empty() {
-            return "% BGP is not configured\n".into();
+            return if js { "{}\n".into() } else { "% BGP is not configured\n".into() };
+        }
+        match *r {
+            ["vrfs"] => return self.show_vrfs(None, js),
+            ["vrfs", v] => return self.show_vrfs(Some(v), js),
+            ["views"] => return self.show_views(),
+            ["router"] => return self.show_router(js),
+            ["listeners"] => return self.show_listeners(),
+            ["peerhash"] => return self.show_peer_hash(),
+            ["mac", "hash"] => return self.show_macs(),
+            ["labelpool", what] => return self.show_labelpool(what, js),
+            ["paths"] | ["unicast" | "multicast" | "vpn", "paths"] => return self.show_attr_info("paths", false),
+            [w @ ("attribute-info" | "community-info" | "large-community-info"), ref s @ ..] if matches!(s, [] | ["summary"]) => return self.show_attr_info(w, !s.is_empty()),
+            ["segment-routing", "srv6"] => return self.show_srv6(),
+            _ => {}
         }
         let mut fam = None;
         for n in [2, 1] {
-            if r.len() >= n && fam.is_none() {
-                if let Some(f) = family(&r[..n]) {
-                    fam = Some(f);
-                    r = &r[n..];
+            if let Some(f) = r.get(..n).and_then(family).filter(|_| fam.is_none()) {
+                fam = Some(f);
+                r = &r[n..];
+            }
+        }
+        // `all`: every family, or every one of this protocol.
+        let mut fams = vec![fam.unwrap_or(Family::V4Unicast)];
+        let mut every = false;
+        if let ["all", rest @ ..] = r {
+            if !matches!(fam, Some(Family::V4Vpn | Family::V6Vpn | Family::Evpn)) {
+                let afi = fam.map(|f| f.afi_safi().0);
+                fams = FAMILIES.into_iter().filter(|f| afi.is_none_or(|a| f.afi_safi().0 == a) && insts.iter().any(|&i| self.insts[i].tabs[f.table() as usize].is_some())).filter(|f| f.table() == *f).collect();
+                every = true;
+                r = rest;
+            }
+        }
+        if insts.len() == 1 && fams.len() == 1 && !every {
+            return self.show_one(insts[0], fam, r, js, cur);
+        }
+        // One after the other. The parts of a large table are parts of all this.
+        let per_family = !matches!(r.first(), Some(&("summary" | "neighbors" | "nexthop" | "update-groups" | "peer-group" | "bestpath" | "statistics-all"))) || every;
+        let mut list: Vec<(usize, Option<Family>)> = vec![];
+        for &i in &insts {
+            match per_family && every {
+                true => list.extend(fams.iter().map(|f| (i, Some(*f)))),
+                false => list.push((i, fam)),
+            }
+        }
+        let (stage, fresh) = cur.as_ref().map_or((0, true), |c| c.stage);
+        if fresh {
+            *cur = None;
+        }
+        let Some(&(i, f)) = list.get(stage) else {
+            *cur = None;
+            return if js { "{}\n".into() } else { String::new() };
+        };
+        let mut o = String::new();
+        let first = |n: usize| list.iter().position(|x| x.0 == list[n].0) == Some(n);
+        if fresh && js {
+            o += if stage == 0 { "{" } else { "," };
+            if insts.len() > 1 && first(stage) {
+                let _ = write!(o, "\n\"{}\": ", self.vname(i));
+                o += if every { "{" } else { "" };
+            }
+            if every {
+                let _ = write!(o, "\n\"{}\": ", super::show_peer::camel(f.unwrap_or(Family::V4Unicast)));
+            }
+        } else if fresh {
+            if insts.len() > 1 && first(stage) {
+                let _ = writeln!(o, "\nInstance {}:", self.vname(i));
+            }
+            if every {
+                let _ = writeln!(o, "\nFor address family: {}", super::show_peer::title(f.unwrap_or(Family::V4Unicast)));
+            }
+        }
+        o += &self.show_one(i, f, r, js, cur);
+        match cur {
+            Some(c) => c.stage = (stage, false),
+            None => {
+                let last = stage + 1 == list.len();
+                if js && every && insts.len() > 1 && (last || first(stage + 1)) {
+                    o.push('}');
+                }
+                if last {
+                    o += if js { "}\n" } else { "" };
+                } else {
+                    *cur = Some(Cursor::next(stage + 1));
                 }
             }
         }
+        o
+    }
+
+    /// Commands about one instance, and about one family or none.
+    fn show_one(&self, inst: usize, fam: Option<Family>, mut r: &[&str], js: bool, cur: &mut Option<Cursor>) -> String {
+        const UNKNOWN: &str = "% Unknown command\n";
         let f = fam.unwrap_or(Family::V4Unicast);
         // Older form of the commands.
         let evpn = f == Family::Evpn || r.first() == Some(&"evpn") && fam.is_none();
         if evpn && fam.is_none() {
             r = &r[1..];
         }
-        let table = |want: Want<'_>, cur: &mut Option<Cursor>| self.show_table(inst, f, Style::Short, js, cur, want);
+        // VPN routes can be limited to a route distinguisher.
+        let mut rd = None;
+        if matches!(f, Family::V4Vpn | Family::V6Vpn) {
+            if let ["all", rest @ ..] = r {
+                r = rest;
+            }
+            if let ["rd", x, rest @ ..] = r {
+                r = rest;
+                if *x != "all" {
+                    match x.parse::<nlri::RouteDist>() {
+                        Ok(x) => rd = Some(x),
+                        Err(_) => return "% Malformed Route Distinguisher\n".into(),
+                    }
+                }
+            }
+        }
+        let fams = || match fam {
+            Some(f) => vec![f],
+            None => FAMILIES.to_vec(),
+        };
+        let table = |style: Style, want: Want<'_>, cur: &mut Option<Cursor>| match rd {
+            Some(x) => self.show_table(inst, f, style, js, cur, &|k, d, p| super::show_path::rd_of(f, k) == Some(x) && want(k, d, p)),
+            None => self.show_table(inst, f, style, js, cur, want),
+        };
         match r {
-            ["summary"] => self.show_summary(inst, fam.or(evpn.then_some(Family::Evpn)), js),
-            ["neighbors"] | ["neighbor"] => self.live_peers().filter(|p| p.inst == inst).map(|p| self.show_neighbor(p)).collect(),
+            ["summary", rest @ ..] => self.show_summary(inst, fam.or(evpn.then_some(Family::Evpn)), rest, js),
+            ["neighbors" | "neighbor"] => self.show_neighbors(inst, fam, None, false, js),
+            ["neighbors" | "neighbor", "graceful-restart"] => self.show_neighbors(inst, fam, None, true, js),
             ["neighbors" | "neighbor", a, rest @ ..] => {
-                let Some(p) = self.by_addr.get(&(inst, a.parse().unwrap_or_else(|_| crate::config::unnumbered_id(a)))) else {
-                    return "% No such neighbor\n".into();
+                let addr = |a: &str| a.parse().ok().and_then(|a| self.by_addr.get(&(inst, a)).copied());
+                let by_name = || self.by_addr.get(&(inst, crate::config::unnumbered_id(a))).copied();
+                let Some(p) = addr(a).or_else(by_name).or_else(|| self.live_peers().find(|p| p.inst == inst && (p.name() == *a || p.addr.is_some_and(|x| scope::bare(x).to_string() == *a))).map(|p| p.id)) else {
+                    return if js { "{\n  \"bgpNoSuchNeighbor\": true\n}\n".into() } else { "% No such neighbor in this view/vrf\n".into() };
                 };
                 match rest {
-                    [] => self.show_neighbor(self.peer(*p)),
-                    ["advertised-routes"] => self.show_advertised(inst, f, *p, js, cur),
-                    ["routes"] => table(&|_, _, x| x.peer == *p, cur),
-                    ["received-routes"] => self.show_table(inst, f, Style::Received, js, cur, &|_, _, x| x.peer == *p),
-                    ["filtered-routes"] => self.show_table(inst, f, Style::Received, js, cur, &|_, _, x| x.peer == *p && x.flags & P_FILTERED != 0),
-                    _ => "% Unknown command\n".into(),
+                    [] => self.show_neighbors(inst, fam, Some(p), false, js),
+                    ["graceful-restart"] => self.show_neighbors(inst, fam, Some(p), true, js),
+                    ["prefix-counts"] => self.show_counts(inst, f, p, js),
+                    ["dampening", "parameters"] => self.show_damp_conf(inst, &[f], Some(p), js),
+                    ["flap-statistics"] => self.show_flaps(inst, f, false, Some(p), js),
+                    ["dampened-routes"] => self.show_flaps(inst, f, true, Some(p), js),
+                    ["received", "prefix-filter"] => self.show_prefix_filter(f, p, js),
+                    ["routes"] => table(Style::Short, &|_, _, x| x.peer == p, cur),
+                    ["bestpath-routes", d @ ..] if matches!(d, [] | ["detail"]) => {
+                        let Some(tab) = self.insts[inst].tabs[f.table() as usize].as_ref() else { return String::new() };
+                        let style = if d.is_empty() { Style::Short } else { Style::Detail };
+                        table(style, &|_, d, x| x.peer == p && tab.t.best(d) == Some(x), cur)
+                    }
+                    [what @ ("advertised-routes" | "received-routes" | "filtered-routes"), opt @ ..] => {
+                        let (map, prefix) = match opt {
+                            [] | ["detail"] => (None, None),
+                            ["route-map", m] | ["route-map", m, "detail"] => (Some(*m), None),
+                            [x] | [x, "detail"] => (None, Some(*x)),
+                            _ => return UNKNOWN.into(),
+                        };
+                        let prefix = match prefix.map(|p| p.parse::<Prefix>()) {
+                            Some(Err(e)) => return format!("% {e}\n"),
+                            Some(Ok(p)) => Some(p),
+                            None => None,
+                        };
+                        let pol = &self.conf.policies;
+                        if let Some(m) = map.filter(|m| !pol.route_maps.contains_key(*m)) {
+                            return format!("% {m} is not a valid route-map name\n");
+                        }
+                        let ok = |k: KeyRef<'_>, a: &Attrs| {
+                            prefix.is_none_or(|q| k.prefix(f) == Some(q)) && map.is_none_or(|m| pol.run(m, &mut a.clone(), &mut self.rm_ctx(p, f, k, a)))
+                        };
+                        if *what == "advertised-routes" {
+                            return self.show_advertised(inst, f, p, js, cur, &ok);
+                        }
+                        let refused = *what == "filtered-routes";
+                        self.show_table(inst, f, Style::Received, js, cur, &|k, _, x| {
+                            x.peer == p && (!refused || x.flags & P_FILTERED != 0) && ok(k, &self.store.get(x.attr).attrs)
+                        })
+                    }
+                    _ => UNKNOWN.into(),
                 }
             }
             ["vni"] if fam.is_none() && !evpn => self.show_vrf_vni(inst, js),
             ["vni", rest @ ..] if fam.is_none() && !evpn => self.evpn_show_tables(rest, true, js),
-            ["segment-routing", "srv6"] => self.show_srv6(),
-            ["update-groups"] => self.show_groups(inst),
-            ["nexthop"] => {
-                let mut o = String::new();
-                for n in self.nhs.list.iter().filter(|n| n.refs > 0 && n.inst as usize == inst) {
-                    let _ = writeln!(o, "{} {} metric {} used by {} attribute sets", n.addr, if n.ok { "valid" } else { "invalid" }, n.metric, n.refs);
-                }
-                o
+            ["update-groups", rest @ ..] => self.show_groups(inst, fam, rest, js, cur),
+            ["nexthop", rest @ ..] => self.show_nexthops(inst, rest, js),
+            ["import-check-table", ..] => self.show_import_check(inst, js),
+            ["statistics"] => self.show_statistics(inst, &[f], js),
+            ["statistics-all"] => {
+                let l: Vec<Family> = FAMILIES.into_iter().filter(|f| self.insts[inst].tabs[*f as usize].is_some()).collect();
+                self.show_statistics(inst, &l, js)
             }
-            [] => table(&|_, _, _| true, cur),
-            ["detail" | "detail-routes"] => self.show_table(inst, f, Style::Detail, js, cur, &|_, _, _| true),
+            ["bestpath"] => self.show_bestpath(inst, js),
+            ["route-leak"] => self.show_leaks(inst, f, js),
+            ["redistribute"] => self.show_redistribute(inst, f, js),
+            ["martian", "next-hop"] => self.show_martians(inst),
+            ["label-nexthop", d @ ..] => self.show_label_nexthops(inst, d == ["detail"]),
+            ["mplsvpn-nh-label-bind", d @ ..] => self.show_label_bind(inst, d == ["detail"]),
+            ["peer-group"] => self.show_peer_groups(inst, None, js),
+            ["peer-group", g] => self.show_peer_groups(inst, Some(g), js),
+            ["dampening", "parameters"] => self.show_damp_conf(inst, &fams(), None, js),
+            ["dampening", w @ ("flap-statistics" | "dampened-paths")] => self.show_flaps(inst, f, *w == "dampened-paths", None, js),
+            [] => table(Style::Short, &|_, _, _| true, cur),
+            ["detail" | "detail-routes", ..] => table(Style::Detail, &|_, _, _| true, cur),
+            ["tags"] if !evpn => table(Style::Tags, &|_, _, _| true, cur),
             [p, "longer-prefixes"] => match p.parse::<Prefix>() {
-                Ok(q) => table(&|k, _, _| k.prefix(f).is_some_and(|x| q.contains(&x)), cur),
+                Ok(q) => table(Style::Short, &|k, _, _| k.prefix(f).is_some_and(|x| q.contains(&x)), cur),
                 Err(e) => format!("% {e}\n"),
             },
             ["community", c @ .., "exact-match"] | ["community", c @ ..] if !c.is_empty() => {
-                let Some(mut l) = c.iter().map(|c| attr::parse_community(c)).collect::<Option<Vec<_>>>() else { return "% Bad community\n".into() };
+                let Some(mut l) = c.iter().map(|c| attr::parse_community(c)).collect::<Option<Vec<_>>>() else { return "% Community malformed\n".into() };
                 l.sort_unstable();
                 let exact = r.last() == Some(&"exact-match");
                 let has = |a: &Attrs| if exact { a.communities().eq(l.iter().copied()) } else { l.iter().all(|c| a.has_community(*c)) };
-                table(&|_, _, x| has(&self.store.get(x.attr).attrs), cur)
+                table(Style::Short, &|_, _, x| has(&self.store.get(x.attr).attrs), cur)
             }
             ["large-community", c @ .., "exact-match"] | ["large-community", c @ ..] if !c.is_empty() => {
-                let Some(mut l) = c.iter().map(|c| attr::parse_lcomm(c)).collect::<Option<Vec<_>>>() else { return "% Bad large community\n".into() };
+                let Some(mut l) = c.iter().map(|c| attr::parse_lcomm(c)).collect::<Option<Vec<_>>>() else { return "% Large-community malformed\n".into() };
                 l.sort_unstable();
                 let exact = r.last() == Some(&"exact-match");
                 let has = |a: &Attrs| if exact { *a.lcomm == *l.concat() } else { l.iter().all(|c| a.lcomm.chunks_exact(12).any(|x| x == c)) };
-                table(&|_, _, x| has(&self.store.get(x.attr).attrs), cur)
+                table(Style::Short, &|_, _, x| has(&self.store.get(x.attr).attrs), cur)
             }
             ["regexp", re @ ..] => match crate::policy::cisco_regex(&re.join(" ")) {
-                Ok(re) => table(&|_, _, x| re.is_match(&aspath::to_string(&self.store.get(x.attr).attrs.as_path)), cur),
+                Ok(re) => table(Style::Short, &|_, _, x| re.is_match(&aspath::to_string(&self.store.get(x.attr).attrs.as_path)), cur),
                 Err(e) => format!("% {e}\n"),
             },
-            [p] if evpn && p.contains(['.', '/', '[']) => self.show_route(inst, Family::Evpn, p, js, ""),
+            [p, only @ ..] if evpn && p.contains(['.', '/', '[']) && matches!(only, [] | ["bestpath" | "multipath"]) => {
+                self.show_route(inst, Family::Evpn, p, js, only.first().unwrap_or(&""), None)
+            }
+            [w @ ("cidr-only" | "community" | "large-community" | "self-originate" | "prefix-list" | "access-list" | "filter-list" | "community-list" | "large-community-list" | "alias" | "route-map" | "rpki"), rest @ ..] => {
+                let words: Vec<&str> = [w].into_iter().chain(rest).copied().collect();
+                match self.path_filter(inst, f, &words) {
+                    Ok(want) => table(Style::Short, &*want, cur),
+                    Err(e) => e,
+                }
+            }
             _ if evpn => self.show_evpn(inst, r, js, cur),
-            [p, only @ ("bestpath" | "multipath")] => self.show_route(inst, f, p, js, only),
-            [p] => self.show_route(inst, f, p, js, ""),
-            _ => "% Unknown command\n".into(),
+            [p, "internal"] | [p] => self.show_route(inst, f, p, js, "", rd),
+            [p, only @ ("bestpath" | "multipath")] | [p, "rpki", only @ ("valid" | "invalid" | "notfound")] => self.show_route(inst, f, p, js, only, rd),
+            _ => UNKNOWN.into(),
         }
     }
 
@@ -326,98 +522,6 @@ impl Engine {
         }
     }
 
-    fn show_summary(&self, inst: usize, fam: Option<Family>, js: bool) -> String {
-        let i = &self.insts[inst];
-        let mut o = String::new();
-        let mut all = serde_json::Map::new();
-        for f in FAMILIES {
-            if fam.is_some_and(|x| x != f) {
-                continue;
-            }
-            let peers: Vec<&Peer> = self.live_peers().filter(|p| p.inst == inst && p.af(f).is_some()).collect();
-            if peers.is_empty() {
-                continue;
-            }
-            let tab = i.tabs[f.table() as usize].as_ref();
-            let (n, paths, ver) = tab.map_or((0, 0, 0), |t| (t.t.len(), t.t.path_count(), t.version));
-            let _ = writeln!(o, "{} Summary (VRF {}):", f.name(), i.conf.vrf.as_deref().unwrap_or("default"));
-            let _ = writeln!(o, "BGP router identifier {}, local AS number {}", i.router_id, self.asn(i.conf.asn));
-            let _ = writeln!(o, "BGP table version {ver}, {n} prefixes, {paths} paths, {} attribute sets", self.store.len());
-            let _ = writeln!(o, "\n{:<24} {:>10} {:>9} {:>9} {:>6} {:>10} {:>12} {:>9}", "Neighbor", "AS", "MsgRcvd", "MsgSent", "OutQ", "Up/Down", "State/PfxRcd", "PfxSnt");
-            let mut m = serde_json::Map::new();
-            for p in peers {
-                let up = p.active(f);
-                let c = p.count[f.table() as usize];
-                let sent = tab.and_then(|t| t.groups.iter().find(|g| g.members.iter().any(|m| m.id == p.id))).map_or(0, |g| g.advertised);
-                let since = p.sess.as_ref().map(|s| uptime(s.since.elapsed().as_secs())).unwrap_or("never".into());
-                let q = p.sess.as_ref().map_or(0, |s| s.out.queued.load(Relaxed));
-                let st = if up { (c.paths - c.filtered).to_string() } else if p.sess.is_some() { "NoNeg".into() } else { Self::state_name(p).to_string() };
-                let (mi, mo) = (p.stats.msg_in.load(Relaxed), p.stats.msg_out.load(Relaxed));
-                let _ = writeln!(o, "{:<24} {:>10} {mi:>9} {mo:>9} {q:>6} {since:>10} {st:>12} {sent:>9}", p.name(), self.asn(p.remote_as));
-                m.insert(p.name(), json!({
-                    "remoteAs": p.remote_as, "msgRcvd": mi, "msgSent": mo, "outq": q, "state": Self::state_name(p),
-                    "pfxRcd": c.paths - c.filtered, "pfxFiltered": c.filtered, "pfxSnt": sent, "connectionsDropped": p.flaps,
-                }));
-            }
-            o.push('\n');
-            all.insert(f.name().into(), json!({
-                "routerId": i.router_id.to_string(), "as": i.conf.asn, "tableVersion": ver,
-                "ribCount": n, "pathCount": paths, "peers": m,
-            }));
-        }
-        if js { serde_json::to_string_pretty(&all).unwrap() + "\n" } else { o }
-    }
-
-    fn show_neighbor(&self, p: &Peer) -> String {
-        let mut o = String::new();
-        let i = &self.insts[p.inst];
-        let kind = match p.kind { PeerKind::Ebgp => "external", PeerKind::Ibgp => "internal", PeerKind::Confed => "confed-external" };
-        let _ = writeln!(o, "BGP neighbor is {}, remote AS {}, local AS {}, {kind} link", p.name(), self.asn(p.remote_as), self.asn(i.conf.asn));
-        if !p.conf.description.is_empty() {
-            let _ = writeln!(o, "  Description: {}", p.conf.description);
-        }
-        let _ = writeln!(o, "  BGP state = {}", Self::state_name(p));
-        if let Some(s) = &p.sess {
-            let n = &s.neg;
-            let _ = writeln!(o, "  Up for {}, remote router ID {}, {} -> {}", uptime(s.since.elapsed().as_secs()), Ipv4Addr::from(p.remote_id), s.local, s.remote);
-            if let Some(h) = &n.hostname {
-                let _ = writeln!(o, "  Hostname: {h}");
-            }
-            let _ = writeln!(o, "  Hold time {}, 4-octet AS {}, route refresh {}, enhanced {}, extended message {}", n.hold, n.as4, n.refresh, n.enhanced_refresh, n.ext_msg);
-            if let Some(v) = &n.version {
-                let _ = writeln!(o, "  Software version: {v}");
-            }
-            let _ = writeln!(o, "  Round trip time {} ms", p.stats.rtt.load(Relaxed));
-            let names = |v: &[Family]| v.iter().map(|f| f.name()).collect::<Vec<_>>().join(", ");
-            let _ = writeln!(o, "  Families: {}", names(&n.families));
-            if !n.addpath_rx.is_empty() || !n.addpath_tx.is_empty() {
-                let _ = writeln!(o, "  Add-path receive: {}; send: {}", names(&n.addpath_rx), names(&n.addpath_tx));
-            }
-            if let Some(g) = &n.gr {
-                let _ = writeln!(o, "  Graceful restart: time {}, families {}", g.time, names(&g.families.iter().map(|f| f.0).collect::<Vec<_>>()));
-            }
-        }
-        for f in p.conf.families() {
-            let c = p.count[f.table() as usize];
-            let _ = writeln!(o, "  For address family {}: {} accepted, {} filtered{}", f.name(), c.paths - c.filtered, c.filtered, if c.eor { ", End-of-RIB received" } else { "" });
-        }
-        let _ = writeln!(o, "  UPDATEs in {}, out {}, treated as withdraw {}", p.stats.upd_in.load(Relaxed), p.stats.upd_out.load(Relaxed), p.errors);
-        let _ = writeln!(o, "  Connections dropped {}, last reset: {}", p.flaps, p.last_reset.as_deref().unwrap_or("never"));
-        o.push('\n');
-        o
-    }
-
-    fn show_groups(&self, inst: usize) -> String {
-        let mut o = String::new();
-        for t in self.insts[inst].tabs.iter().flatten() {
-            for (i, g) in t.groups.iter().enumerate() {
-                let m: Vec<String> = g.members.iter().map(|m| self.peer(m.id).name()).collect();
-                let _ = writeln!(o, "{} group {}: {} prefixes, members {}", t.t.family.name(), i + 1, g.advertised, m.join(" "));
-            }
-        }
-        o
-    }
-
     pub fn show_memory(&self, js: bool) -> String {
         let mut tables = 0;
         let mut out = 0;
@@ -438,43 +542,11 @@ impl Engine {
             tables >> 10, self.store.len(), self.store.as_paths(), attrs >> 10, out >> 10
         )
     }
+}
 
-    fn clear(&mut self, r: &[&str]) -> String {
-        let (target, rest) = match r {
-            [t, rest @ ..] => (*t, rest),
-            [] => return "% Incomplete command\n".into(),
-        };
-        let ids: Vec<PeerId> = self
-            .live_peers()
-            .filter(|p| target == "*" || p.name() == target || target == p.remote_as.to_string())
-            .map(|p| p.id)
-            .collect();
-        if ids.is_empty() {
-            return "% No such neighbor\n".into();
-        }
-        for id in ids {
-            match rest {
-                [] => {
-                    self.held_clear(id);
-                    if self.peer(id).conf.dynamic {
-                        self.remove_peer(id);
-                    } else {
-                        self.restart_peer(id, Notification::cease(4, ""));
-                    }
-                }
-                ["soft", d @ ..] | [d @ ..] if matches!(d, [] | ["in"] | ["out"]) => {
-                    for f in self.peer(id).sess.as_ref().map(|s| s.neg.families.clone()).unwrap_or_default() {
-                        if d != ["out"] {
-                            self.soft_in(id, f);
-                        }
-                        if d != ["in"] {
-                            self.resend(id, f);
-                        }
-                    }
-                }
-                _ => return "% Unknown command\n".into(),
-            }
-        }
-        String::new()
+fn debug(cmd: &str, on: bool) -> String {
+    match crate::debug::command(cmd, on) {
+        Ok(()) => String::new(),
+        Err(e) => format!("% {e}\n"),
     }
 }

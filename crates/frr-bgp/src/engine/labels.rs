@@ -2,6 +2,7 @@
 //! unicast.
 
 use super::*;
+use crate::debug::{self, dbg_log};
 use rib_api::{Encap, LabelAction, Labels};
 use std::collections::VecDeque;
 
@@ -34,9 +35,23 @@ pub struct Pool {
     /// Destinations that got no label yet.
     waiting: Vec<(usize, Family, DestId)>,
     pub taken: usize,
+    /// All ranges we got: (first, size).
+    pub(super) chunks: Vec<(u32, u32)>,
 }
 
 impl Pool {
+    pub(super) fn waiting(&self) -> &[(usize, Family, DestId)] {
+        &self.waiting
+    }
+    /// Labels asked for that did not come yet.
+    pub(super) fn pending(&self) -> u32 {
+        if self.asked { self.size } else { 0 }
+    }
+    pub(super) fn free_in(&self, first: u32, size: u32) -> usize {
+        let fresh = self.fresh.iter().filter(|r| (first..first + size).contains(&r.0)).map(|r| r.1 as usize).sum::<usize>();
+        fresh + self.used.iter().filter(|l| (first..first + size).contains(l)).count()
+    }
+
     pub(super) fn wait(&mut self, i: usize, f: Family, d: DestId) {
         self.waiting.push((i, f, d));
     }
@@ -72,6 +87,10 @@ struct Local {
 }
 
 impl PerPrefix {
+    /// Labels from the pool.
+    pub(super) fn iter(&self) -> impl Iterator<Item = (DestId, u32)> + '_ {
+        self.map.iter().filter(|l| !l.1.index).map(|(d, l)| (*d, l.label))
+    }
     /// Label field that neighbours should use for the selected route.
     pub fn get(&self, t: &Table, store: &AttrStore, d: DestId) -> Option<u32> {
         let b = t.best(d)?;
@@ -101,12 +120,14 @@ impl Engine {
             None
         })?;
         self.labels.taken += 1;
+        dbg_log!(debug::LABELPOOL, "labelpool: label {l} taken, {} in use", self.labels.taken);
         Some(l)
     }
 
     pub(super) fn give_label(&mut self, label: u32) {
         self.labels.taken -= 1;
         self.labels.used.push_back(label);
+        dbg_log!(debug::LABELPOOL, "labelpool: label {label} returned, {} in use", self.labels.taken);
     }
 
     pub(super) fn set_label(&mut self, label: u32, a: Option<LabelAction>) {
@@ -131,6 +152,8 @@ impl Engine {
             module_api::info!("no MPLS labels left");
             return;
         }
+        dbg_log!(debug::LABELPOOL, "labelpool: got labels {start} to {}", start + size - 1);
+        self.labels.chunks.push((start, size));
         self.labels.fresh.push_back((start, size));
         for (i, f, d) in std::mem::take(&mut self.labels.waiting) {
             if let Some(t) = self.insts[i].tabs[f as usize].as_mut().filter(|t| t.t.used(d)) {

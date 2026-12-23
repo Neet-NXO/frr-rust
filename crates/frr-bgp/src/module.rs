@@ -190,7 +190,7 @@ impl Instance for Running {
 
     fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
         let w: Vec<&str> = line.split_whitespace().collect();
-        if !matches!(w[..], ["show" | "clear", "bgp", ..] | ["show" | "clear", "ip", "bgp", ..] | ["show", "rpki", ..] | ["show", "bmp"] | ["rpki", ..]) {
+        if !matches!(w[..], ["show" | "clear" | "debug", "bgp", ..] | ["show" | "clear", "ip", "bgp", ..] | ["show", "ip", "as-path-access-list", ..] | ["show", "debugging", ..] | ["no", "debug", ..] | ["debug", "rpki"] | ["show", "rpki", ..] | ["show", "bmp"] | ["rpki", ..]) {
             return Err(CmdError::Unknown);
         }
         // Not while the output is written.

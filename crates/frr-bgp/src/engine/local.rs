@@ -1,6 +1,7 @@
 //! Routes that originate here: networks, redistribution and aggregates.
 
 use super::*;
+use crate::debug;
 use crate::blob::Blob;
 use crate::config::{Aggregate, Network};
 use crate::policy::{Policies, RmCtx};
@@ -235,6 +236,9 @@ impl Engine {
                 }
                 if !hidden.is_empty() && UNICAST.contains(&f) && self.exports(i, f) {
                     self.leak_export(i, f, &hidden);
+                }
+                if debug::on(debug::AGGREGATE) && debug::prefix(debug::AGGREGATE, &c.prefix) {
+                    module_api::debug!("aggregate {} in {}: {}", c.prefix, self.vname(i), if attrs.is_some() { "announced" } else { "withdrawn" });
                 }
                 match attrs {
                     Some(a) => self.put_local(i, f, c.prefix, PID_AGGREGATE, a),

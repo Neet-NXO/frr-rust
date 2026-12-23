@@ -325,6 +325,13 @@ pub struct Damp {
     pub max: u32,
 }
 
+impl Damp {
+    /// The highest penalty: a path is not held longer than `max`.
+    pub fn ceiling(&self) -> f32 {
+        self.reuse as f32 * 2f32.powf(self.max as f32 / self.half_life as f32)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Aggregate {
     pub prefix: Prefix,
@@ -709,6 +716,8 @@ pub struct Config {
     /// Interfaces with `mpls bgp forwarding`: labels may be sent to eBGP
     /// neighbours there.
     pub mpls_forwarding: BTreeSet<String>,
+    /// What to log in detail (`debug bgp ...`).
+    pub debug: BTreeSet<String>,
     /// `mpls bgp l3vpn-multi-domain-switching`
     pub mpls_switching: BTreeSet<String>,
 }
@@ -1066,6 +1075,7 @@ impl Tree {
                 | ["interface", ..]
                 | ["mpls", "label", ..]
                 | ["log", ..]
+                | ["debug", ..]
                 | ["rpki"]
         ) || matches!(t, ["route-map", _, "permit" | "deny", _]);
         if global {
@@ -1125,6 +1135,14 @@ impl Tree {
                     let asn = parse_as(asn).ok_or_else(|| e("bad AS number"))?;
                     c.instances.push(compile_instance(n, asn, vrf, &mut warn)?);
                 }
+                ["debug", "bgp", ref w @ ..] => {
+                    let w = w.join(" ");
+                    if !crate::debug::valid(&w) {
+                        return Err(e("unknown debugging command"));
+                    }
+                    c.debug.insert(w);
+                }
+                ["debug", "rpki"] => drop(c.debug.insert("rpki".into())),
                 ["rpki"] => c.rpki.push(compile_rpki(None, n)?),
                 ["dump", "bgp", kind, path, ref i @ ..] if i.len() < 2 => {
                     let slot = match kind {

@@ -430,7 +430,7 @@ fn unnumbered_neighbours() {
     assert!(n.adv(22, P).starts_with("nh=fe80::1 path=65000,65021"), "{}", n.adv(22, P));
     n.send(21, "2001:db8::/32", "nh=2001:db8:1::2");
     assert!(n.cmd("show bgp summary").contains("eth1 "));
-    assert!(n.cmd("show bgp neighbors eth1").contains("BGP neighbor is eth1"));
+    assert!(n.cmd("show bgp neighbors eth1").contains("BGP neighbor on eth1: "));
     assert!(n.cmd(&format!("show bgp {P}")).contains("fe80::2 from eth1"));
     // The link goes down, then the router disappears.
     link(&mut n, 5, "eth1", &["fe80::1/64"], false);

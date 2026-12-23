@@ -9,6 +9,7 @@ mod show;
 
 use super::vpn::{Copied, NTH, UNICAST};
 use super::*;
+use crate::debug::{self, dbg_log};
 use crate::blob::Blob;
 use crate::config::{implied_instance, EvpnTargets};
 use crate::decision::MacRank;
@@ -722,6 +723,7 @@ impl Engine {
 
     /// Routes for our segments.
     fn evpn_segments(&mut self, j: usize) {
+        dbg_log!(debug::EVPN_ES, "evpn: looking at {} segments again", self.evpn.es.len());
         let e = &self.insts[j].conf.evpn;
         let (fragment, all_rts, evi_tx) = (e.ead_fragment, e.ead_targets.clone(), e.ead_evi_tx);
         let mut keep: HashSet<What> = HashSet::new();
@@ -1109,6 +1111,7 @@ impl Engine {
 
     /// Tell the RIB about a remote host.
     fn evpn_give(&mut self, vni: u32, mac: Mac, ip: Option<IpAddr>, r: Option<RemoteMac>) {
+        dbg_log!(debug::EVPN_ROUTE, "evpn: host {} {ip:?} in VNI {vni}: {r:?}", crate::wire::nlri::octets(&mac));
         let k = (vni, mac, ip);
         let old = match r {
             Some(r) => self.evpn.remote.insert(k, r),
