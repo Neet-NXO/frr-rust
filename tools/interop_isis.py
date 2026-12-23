@@ -37,7 +37,7 @@ def iface(dev, *more):
 
 
 def router(i, area, *more):
-    mt = ["topology ipv6-unicast"] if MT else []
+    mt = ["lsp-gen-interval 1"] + (["topology ipv6-unicast"] if MT else [])
     return "".join([f"router isis A\n net 49.000{area}.0000.0000.000{i}.00\n"] + [f" {m}\n" for m in mt + list(more)]) + "exit\n"
 
 
