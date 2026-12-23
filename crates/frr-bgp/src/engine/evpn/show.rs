@@ -314,7 +314,7 @@ impl Engine {
             let name = name_of(F, tab.t.key(v[s.best.unwrap_or(0)].0));
             let rank = |i: usize, p: &Path| {
                 let (valid, metric) = self.usable(F, p, self.store.get(p.attr).nh, p.peer, false);
-                Rank { best: s.best == Some(i), valid: valid || p.peer == LOCAL, reason: s.reason, metric }
+                Rank { best: s.best == Some(i), valid: valid || p.peer == LOCAL, reason: s.reason, metric, suppressed: false, multi: p.flags & P_MULTIPATH != 0 }
             };
             let mut list = vec![];
             if detail && m.is_none() {

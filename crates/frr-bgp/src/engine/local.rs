@@ -19,6 +19,10 @@ impl Agg {
     pub fn new(conf: Aggregate) -> Agg {
         Agg { conf, active: false, count: 0, dirty: true }
     }
+    /// Number of routes that contribute.
+    pub fn count(&self) -> u32 {
+        self.count
+    }
     fn covers(&self, q: &Prefix) -> bool {
         q.len > self.conf.prefix.len && self.conf.prefix.contains(q)
     }

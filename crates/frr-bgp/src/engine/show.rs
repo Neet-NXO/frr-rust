@@ -99,7 +99,8 @@ impl Engine {
             };
         }
         let mut t: Vec<&str> = line.split_whitespace().collect();
-        if t.last() == Some(&"wide") && !t.contains(&"summary") {
+        self.wide = t.last() == Some(&"wide") && !t.contains(&"summary");
+        if self.wide {
             t.pop();
         }
         // `json`, `json detail` or `json brief`
@@ -295,7 +296,8 @@ impl Engine {
             if !matches!(fam, Some(Family::V4Vpn | Family::V6Vpn | Family::Evpn)) {
                 let afi = fam.map(|f| f.afi_safi().0);
                 fams = FAMILIES.into_iter().filter(|f| afi.is_none_or(|a| f.afi_safi().0 == a) && insts.iter().any(|&i| self.insts[i].tabs[f.table() as usize].is_some())).filter(|f| f.table() == *f).collect();
-                every = true;
+                // A summary has a part for every family anyway.
+                every = rest.first() != Some(&"summary") || fam.is_some();
                 r = rest;
             }
         }

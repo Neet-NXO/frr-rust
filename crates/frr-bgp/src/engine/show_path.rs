@@ -32,6 +32,10 @@ pub(super) struct Rank {
     pub valid: bool,
     pub reason: &'static str,
     pub metric: u32,
+    /// Hidden by an aggregate.
+    pub suppressed: bool,
+    /// One of several that are used, the best included.
+    pub multi: bool,
 }
 
 /// `Wed Dec 23 11:03:06 2026`
@@ -70,7 +74,7 @@ pub(super) fn name_of(f: Family, k: KeyRef<'_>) -> String {
     }
 }
 
-pub(super) const LEGEND: &str = "Status codes:  s suppressed, d damped, h history, * valid, > best, = multipath,\n               i internal, r RIB-failure, S Stale, R Removed\nOrigin codes:  i - IGP, e - EGP, ? - incomplete\n\n";
+pub(super) const LEGEND: &str = "Status codes:  s suppressed, d damped, h history, u unsorted, * valid, > best, = multipath,\n               i internal, r RIB-failure, S Stale, R Removed\nNexthop codes: @NNN nexthop's vrf id, < announce-nh-self\nOrigin codes:  i - IGP, e - EGP, ? - incomplete\nRPKI validation codes: V valid, I invalid, N Not found\n\n";
 const STATUS: &str = "Status codes:  s suppressed, d damped, h history, u unsorted, * valid, > best, = multipath,\n               i internal, r RIB-failure, S Stale, R Removed\n";
 const LS_KEYS: &str = "Prefix codes: E link, V node, T IP reachable prefix, S SRv6 SID, U unknown\n          I identifier, N local node, R remote node, L link, P prefix, S SID\n          L1/L2 IS-IS level 1/2, O OSPFv2, O3 OSPFv3, D direct, ST static, B BGP\n          a area ID, l link ID, t topology ID, s ISO ID, c AS number, b BGP-LS identifier\n          r router ID, q BGP router ID, i interface address, n neighbor address\n          p prefix, sd SRv6 SID, br BGP route type\n";
 const EVPN_KEYS: &str = "EVPN type-1 prefix: [1]:[EthTag]:[ESI]:[IPlen]:[VTEP-IP]:[Frag-id]\nEVPN type-2 prefix: [2]:[EthTag]:[MAClen]:[MAC]:[IPlen]:[IP]\nEVPN type-3 prefix: [3]:[EthTag]:[IPlen]:[OrigIP]\nEVPN type-4 prefix: [4]:[ESI]:[IPlen]:[OrigIP]\nEVPN type-5 prefix: [5]:[EthTag]:[IPlen]:[IP]\n";
@@ -101,10 +105,20 @@ impl Engine {
             // It may be the best only because it was the first of equal ones.
             let s = decision::select(&cx, paths, None, (1, 1), &mut vec![]);
             let reason = if s.best == Some(best) { s.reason } else { "Older Path" };
+            let several = paths.iter().any(|p| p.flags & P_MULTIPATH != 0);
+            let pol = &self.conf.policies;
+            let q = tab.t.key(d).prefix(f);
             let rank = |(i, p): (usize, &Path)| {
                 let (a, from) = origin(p).unwrap_or((p.attr, p.peer));
                 let (ok, metric) = if from == LOCAL { (true, 0) } else { nexthop(p, self.store.get(a), from) };
-                Rank { best: i == best, valid: ok && p.flags & (P_FILTERED | P_DAMPED) == 0, reason: if i == best { reason } else { "" }, metric }
+                Rank {
+                    best: i == best,
+                    valid: ok && p.flags & P_FILTERED == 0,
+                    reason: if i == best { reason } else { "" },
+                    metric,
+                    suppressed: p.path_id != PID_AGGREGATE && q.is_some_and(|q| tab.aggs.iter().any(|x| x.suppresses(&q, &self.store.get(p.attr).attrs, pol))),
+                    multi: several && i == best || p.flags & P_MULTIPATH != 0,
+                }
             };
             paths.iter().enumerate().map(rank).collect()
         })
@@ -132,6 +146,12 @@ impl Engine {
             Style::Detail if f == Family::Evpn => return EVPN_KEYS.into(),
             _ => {}
         }
+        if style == Style::Detail && f != Family::LinkState {
+            return format!(
+                "BGP table version is {version}, local router ID is {}, vrf id {}\nDefault local pref {}, local AS {}\n",
+                i.router_id, i.vrf.0, i.conf.default_local_pref, self.asn(i.conf.asn)
+            );
+        }
         let mut o = format!("BGP table version is {version}, local router ID is {}", i.router_id);
         if f == Family::Evpn {
             o += &format!("\n{STATUS}Origin codes:  i - IGP, e - EGP, ? - incomplete\n{EVPN_KEYS}\n   Network          Next Hop            Metric LocPrf Weight Path\n");
@@ -143,7 +163,10 @@ impl Engine {
             o += LS_KEYS;
         }
         if style != Style::Detail {
-            o += "\n     Network          Next Hop            Metric LocPrf Weight Path\n";
+            o += match self.wide {
+                true => "\n     Network                                      Next Hop                                  Metric LocPrf Weight Path\n",
+                false => "\n     Network          Next Hop            Metric LocPrf Weight Path\n",
+            };
         }
         o
     }
@@ -156,12 +179,11 @@ impl Engine {
     pub(super) fn status(p: &Path, r: &Rank, internal: bool, rpki: u8) -> String {
         let a = match p.flags {
             f if f & P_STALE != 0 => 'S',
-            f if f & P_SUPPRESSED != 0 => 's',
-            f if f & P_DAMPED != 0 => 'd',
+            _ if r.suppressed => 's',
             _ if r.valid || p.flags & P_FILTERED != 0 => '*',
             _ => ' ',
         };
-        let b = if r.best { '>' } else if p.flags & P_MULTIPATH != 0 { '=' } else { ' ' };
+        let b = if r.best { '>' } else if p.flags & P_DAMPED != 0 { 'd' } else if r.multi { '=' } else { ' ' };
         let v = match rpki {
             crate::rpki::VALID => 'V',
             crate::rpki::INVALID => 'I',
@@ -177,6 +199,16 @@ impl Engine {
             Some(h) if self.insts[p.inst].conf.show_hostname => format!("{h}({})", p.name()),
             _ => p.name(),
         }
+    }
+
+    /// Communities, with the names from `bgp community alias`.
+    pub(super) fn named(&self, s: String) -> String {
+        let l = &self.conf.policies.aliases;
+        if l.is_empty() {
+            return s;
+        }
+        let name = |c: &str| l.iter().find(|(_, v)| v.iter().any(|x| x == c)).map(|x| x.0.clone());
+        s.split(' ').map(|c| name(c).unwrap_or(c.into())).collect::<Vec<_>>().join(" ")
     }
 
     /// The host that a next hop was learned from, with `bgp default show-nexthop-hostname`.
@@ -200,19 +232,23 @@ impl Engine {
             let _ = write!(o, "{status} {:18}", if name.is_empty() { name.into() } else { format!(" {name:<30}") });
         } else {
             let _ = write!(o, "{status} ");
-            pad(o, name, 17, 20);
+            pad(o, name, if self.wide { 45 } else { 17 }, 20);
         }
         if f.flowspec() {
             o.extend(std::iter::repeat_n(' ', if name.is_empty() { 0 } else { 17 }));
         } else {
-            pad(o, &format!("{}{}", scope::bare(a.nexthop), self.nexthop_host(src)), 16, 36);
+            // Our own IPv6 routes have no next hop yet.
+            let own = f == Family::V6Unicast && a.nexthop == IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+            let nh = if own { Ipv6Addr::UNSPECIFIED.into() } else { scope::bare(a.nexthop) };
+            pad(o, &format!("{nh}{}", self.nexthop_host(src)), if self.wide { 41 } else { 16 }, 36);
         }
+        let (med, worst) = (a.has(attr::F_MED), src.is_some_and(|s| self.insts[s.inst].conf.med_missing_worst));
         let opt = |on: bool, v: u32, w: usize| if on { format!("{v:>w$}") } else { " ".repeat(w) };
         let path = self.path_text(a);
         let _ = writeln!(
             o,
             "{}{}{:>7} {path}{}{}",
-            opt(a.has(attr::F_MED), a.med, 10),
+            opt(med || worst, if med { a.med } else { u32::MAX }, if self.wide { 7 } else { 10 }),
             opt(a.has(attr::F_LOCAL_PREF), a.local_pref, 7),
             a.weight,
             if path.is_empty() { "" } else { " " },
@@ -263,8 +299,8 @@ impl Engine {
             ("valid", r.valid),
             ("damped", p.flags & P_DAMPED != 0),
             ("stale", p.flags & P_STALE != 0),
-            ("suppressed", p.flags & P_SUPPRESSED != 0),
-            ("multipath", p.flags & P_MULTIPATH != 0 && !r.best),
+            ("suppressed", r.suppressed),
+            ("multipath", r.multi && !r.best),
             ("bestpath", r.best),
         ];
         m.extend(flags.into_iter().filter(|x| x.1).map(|x| (x.0.into(), true.into())));
@@ -329,13 +365,14 @@ impl Engine {
             (p.flags & P_DAMPED != 0, "suppressed due to dampening"),
             (p.flags & P_LLGR != 0, "long-lived stale"),
             (p.flags & P_STALE != 0, "stale"),
+            (r.suppressed, "suppressed"),
         ] {
             if on {
                 let _ = write!(o, ", ({s})");
             }
         }
         let _ = write!(o, "\n    {}{}", scope::bare(a.nexthop), self.nexthop_host(src));
-        if !r.valid && p.flags & P_DAMPED == 0 {
+        if !r.valid {
             *o += " (inaccessible)";
         } else if r.metric > 0 {
             let _ = write!(o, " (metric {})", r.metric);
@@ -347,6 +384,8 @@ impl Engine {
         let _ = write!(o, "      Origin {}", ORIGIN[a.origin.min(2) as usize]);
         if a.has(attr::F_MED) {
             let _ = write!(o, ", metric {}", a.med);
+        } else if src.is_some() && self.insts[inst].conf.med_missing_worst {
+            let _ = write!(o, ", metric {}", u32::MAX);
         }
         if a.has(attr::F_LOCAL_PREF) {
             let _ = write!(o, ", localpref {}", a.local_pref);
@@ -366,7 +405,11 @@ impl Engine {
         *o += if r.valid { ", valid" } else { ", invalid" };
         let kind = match (src, p.path_id) {
             (Some(_), _) => Self::internal(src),
-            (_, PID_AGGREGATE) => "aggregated, local",
+            (_, PID_AGGREGATE) => {
+                let n = tab.t.key(d).prefix(f).and_then(|q| tab.aggs.iter().find(|g| g.conf.prefix == q)).map_or(0, |g| g.count());
+                let _ = write!(o, ", aggregated ({n})");
+                "local"
+            }
             (_, PID_REDIST) => "sourced",
             _ => "sourced, local",
         };
@@ -374,7 +417,7 @@ impl Engine {
         if a.has(attr::F_ATOMIC) {
             *o += ", atomic-aggregate";
         }
-        if p.flags & P_MULTIPATH != 0 {
+        if r.multi {
             *o += ", multipath";
         }
         match self.rpki_state(inst, f, tab.t.key(d), a) {
@@ -387,7 +430,7 @@ impl Engine {
             let _ = write!(o, ", best ({})", r.reason);
         }
         o.push('\n');
-        for (n, v) in [("Community", attr::comm_string(a)), ("Extended Community", attr::ecomm_string(a)), ("Large Community", attr::lcomm_string(a))] {
+        for (n, v) in [("Community", self.named(attr::comm_string(a))), ("Extended Community", attr::ecomm_string(a)), ("Large Community", self.named(attr::lcomm_string(a)))] {
             if !v.is_empty() {
                 let _ = writeln!(o, "      {n}: {v}");
             }
@@ -414,6 +457,15 @@ impl Engine {
         }
         if p.path_id != 0 && p.peer != LOCAL {
             let _ = writeln!(o, "      AddPath ID: RX {}", p.path_id);
+        }
+        if let Some(e) = tab.damp.get(&(d, p.peer, p.path_id)) {
+            let now = self.now();
+            let conf = self.peers.get(p.peer as usize).and_then(Option::as_ref).and_then(|s| self.damp_conf(p.peer, s.fam(f)));
+            let _ = write!(o, "      Dampinfo: penalty {}, flapped {} times in {}", conf.map_or(e.penalty, |c| e.at(&c, now)) as u32, e.flaps, super::show::uptime((now - e.start) as u64));
+            if let Some(c) = conf.filter(|_| p.flags & P_DAMPED != 0) {
+                let _ = write!(o, ", reuse in {}", super::show::uptime(e.reuse_in(&c, now) as u64));
+            }
+            o.push('\n');
         }
         let _ = writeln!(o, "      Last update: {}", date(when((self.now() - p.time) as u64).0));
     }
@@ -501,8 +553,9 @@ impl Engine {
             ("dampened", p.flags & P_DAMPED != 0),
             ("stale", p.flags & P_STALE != 0),
             ("atomicAggregate", a.has(attr::F_ATOMIC)),
-            ("multipath", p.flags & P_MULTIPATH != 0),
-            ("sourced", src.is_none()),
+            ("multipath", r.multi),
+            ("suppressed", r.suppressed),
+            ("sourced", src.is_none() && p.path_id != PID_AGGREGATE),
             ("local", src.is_none() && p.path_id != PID_REDIST),
             ("aggregated", src.is_none() && p.path_id == PID_AGGREGATE),
         ] {
@@ -510,10 +563,15 @@ impl Engine {
                 put(k, true.into());
             }
         }
+        if src.is_none() && p.path_id == PID_AGGREGATE {
+            if let Some(g) = tab.t.key(d).prefix(f).and_then(|q| tab.aggs.iter().find(|g| g.conf.prefix == q)) {
+                put("aggregateCount", g.count().into());
+            }
+        }
         if r.best {
             put("bestpath", json!({ "overall": true, "selectionReason": r.reason }));
         }
-        for (k, s, list) in [("community", attr::comm_string(a), true), ("extendedCommunity", attr::ecomm_string(a), false), ("largeCommunity", attr::lcomm_string(a), true)] {
+        for (k, s, list) in [("community", self.named(attr::comm_string(a)), true), ("extendedCommunity", attr::ecomm_string(a), false), ("largeCommunity", self.named(attr::lcomm_string(a)), true)] {
             if !s.is_empty() {
                 put(k, if list { json!({ "string": s, "list": s.split(' ').collect::<Vec<_>>() }) } else { json!({ "string": s }) });
             }
@@ -597,9 +655,16 @@ impl Engine {
                 m.extend(crate::wire::ls::Nlri::parse(raw).map(|n| ("nlri".into(), n.json())));
             }
             if !to.is_empty() {
-                m.insert("advertisedTo".into(), to.into_iter().map(|p| (p.name(), p.hostname().map_or(json!({}), |h| json!({ "hostname": h })))).collect::<Map<_, _>>().into());
+                m.insert("advertisedTo".into(), to.into_iter().map(|p| (p.name(), {
+                    let mut m = Map::new();
+                    m.extend(p.hostname().map(|h| ("hostname".into(), h.into())));
+                    m.extend(p.conf.group.as_ref().map(|g| ("peerGroup".into(), g.as_str().into())));
+                    Value::from(m)
+                })).collect::<Map<_, _>>().into());
             }
             m.insert("pathCount".into(), known.into());
+            m.insert("multiPathCount".into(), ranks.iter().filter(|r| r.multi || r.best).count().into());
+            m.insert("flags".into(), json!({ "bestPathExists": ranks.iter().any(|r| r.best) }));
             let v: Vec<Value> = list.iter().map(|(p, r)| self.detail_json(inst, f, tab, d, p, r)).collect();
             m.insert("paths".into(), if f == Family::Evpn { v.into_iter().map(|x| json!([x])).collect::<Vec<_>>().into() } else { v.into() });
             return Some((String::new(), m.into()));
@@ -617,9 +682,12 @@ impl Engine {
             None => write!(o, "no best path"),
         };
         match &self.insts[inst].conf.vrf {
-            _ if f == Family::Evpn => {}
+            _ if f == Family::Evpn || !ranks.iter().any(|r| r.best) => {}
             Some(v) => o += &format!(", vrf {v}"),
             None => o += ", table default",
+        }
+        if ranks.iter().any(|r| r.best && r.suppressed) {
+            o += ", Advertisements suppressed by an aggregate.";
         }
         o += ")\n";
         if to.is_empty() {
@@ -747,7 +815,7 @@ impl Engine {
                         list.push(if f == Family::Evpn { json!([v]) } else { v });
                         continue;
                     }
-                    let st = Self::status(p, r, src.is_some_and(|s| s.kind == PeerKind::Ibgp), rpki);
+                    let st = if refused { " *>".into() } else { Self::status(p, r, src.is_some_and(|s| s.kind == PeerKind::Ibgp), rpki) };
                     let name = if n == 0 { &name[..] } else { "" };
                     match style {
                         Style::Tags | Style::Overlay => self.special(&mut o, style, &st, name, a),
@@ -791,7 +859,8 @@ impl Engine {
             }
             (_, Family::Evpn) if matches!(style, Style::Tags | Style::Overlay) => writeln!(o, "\nDisplayed {n} out of {} total prefixes", tab.t.len()),
             (_, Family::Evpn) => writeln!(o, "\nDisplayed {n} prefixes ({m} paths)"),
-            _ if refused => writeln!(o, "\nTotal number of prefixes {n}"),
+            _ if refused && n == 0 => Ok(()),
+            _ if refused => writeln!(o, "\nTotal number of prefixes {n}, total number of paths {m}"),
             _ => writeln!(o, "\nDisplayed {n} routes and {all} total paths"),
         };
         o
@@ -899,6 +968,9 @@ impl Engine {
                     }
                     if a.has(attr::F_MED) {
                         m["metric"] = a.med.into();
+                    }
+                    if a.has(attr::F_LOCAL_PREF) {
+                        m["locPrf"] = a.local_pref.into();
                     }
                     let _ = write!(o, "{}\n{}: {m}", if std::mem::replace(&mut c.first, false) { "" } else { "," }, json!(name));
                 } else {

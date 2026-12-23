@@ -76,6 +76,39 @@ const MESSAGES: [(&str, &str, u8); 6] = [
     ("Capability:", "capability", wire::MSG_CAPABILITY),
 ];
 
+/// Access lists are kept under a name that prefix lists cannot have.
+fn list_name(n: &str) -> &str {
+    n.strip_prefix("acl:").unwrap_or(n)
+}
+
+/// A description for a column of `n` octets, cut at a space if it is longer.
+fn strip(s: &str, n: usize) -> &str {
+    if s.len() <= n {
+        return s;
+    }
+    let cut = (0..=n).rev().find(|i| s.is_char_boundary(*i)).unwrap_or(0);
+    let s = &s[..cut];
+    s.rfind(' ').filter(|i| *i > 0).map_or(s, |i| s[..i].trim_end())
+}
+
+/// Options of the best path selection, in the summary.
+fn best_path(c: &Instance) -> Value {
+    let mut m = Map::new();
+    let mut put = |on: bool, k: &str, v: Value| {
+        if on {
+            m.insert(k.into(), v);
+        }
+    };
+    put(c.aspath_ignore, "asPath", "ignore".into());
+    put(c.aspath_confed, "asPath", "confed".into());
+    put(true, "multiPathRelax", if !c.multipath_relax { "false" } else if c.multipath_as_set { "as-set" } else { "true" }.into());
+    put(c.peer_type_relax, "peerTypeRelax", true.into());
+    put(c.compare_router_id, "compareRouterId", "true".into());
+    put(c.med_confed, "med", "true".into());
+    put(c.med_missing_worst, "med", "missing-as-worst".into());
+    m.into()
+}
+
 fn role_name(r: Option<Role>) -> &'static str {
     match r {
         Some(Role::Provider) => "provider",
@@ -130,8 +163,8 @@ impl Engine {
         }
         let i = &self.insts[inst];
         let filtered = k.up.is_some() || k.only.is_some() || k.asn.is_some();
-        let picked = |p: &Peer| {
-            k.up.is_none_or(|u| u == p.sess.is_some())
+        let picked = |p: &Peer, f: Family| {
+            k.up.is_none_or(|u| u == p.active(f))
                 && k.only.is_none_or(|n| p.name() == n)
                 && k.asn.is_none_or(|a| match a {
                     "internal" => p.kind == PeerKind::Ibgp,
@@ -150,6 +183,18 @@ impl Engine {
             if peers.is_empty() {
                 continue;
             }
+            let failures = peers.iter().filter(|p| !p.active(f)).count();
+            let dynamic = self.live_peers().filter(|p| p.inst == inst && p.conf.dynamic).count();
+            if k.up == Some(false) && failures == 0 {
+                if fam.is_none() {
+                    let _ = writeln!(o, "\n{} Summary:", title(f));
+                }
+                o += "% No failed BGP neighbors found\n";
+                all.insert(camel(f).into(), json!({ "failedPeersCount": 0, "dynamicPeers": dynamic, "totalPeers": peers.len() }));
+                continue;
+            }
+            let damped = i.conf.af[f as usize].damp.is_some();
+            let groups = (i.conf.groups.len(), i.conf.groups.len() * std::mem::size_of::<PeerConf>());
             let tab = i.tabs[f.table() as usize].as_ref();
             let (n, mem, ver) = tab.map_or((0, 0, 0), |t| (t.t.len(), t.t.memory(), t.version));
             if fam.is_none() {
@@ -158,7 +203,19 @@ impl Engine {
             let _ = writeln!(o, "BGP router identifier {}, local AS number {} VRF {vrf} vrf-id {}", i.router_id, self.asn(i.conf.asn), i.vrf.0);
             if !k.terse {
                 let size = peers.len() * std::mem::size_of::<Peer>();
+                if i.max_med_until.is_some() {
+                    o += "Max-med on-startup active\n";
+                }
+                if i.conf.max_med.is_some() {
+                    o += "Max-med administrative active\n";
+                }
                 let _ = writeln!(o, "BGP table version {ver}\nRIB entries {n}, using {} of memory\nPeers {}, using {} of memory", bytes(mem), peers.len(), bytes(size));
+                if groups.0 > 0 {
+                    let _ = writeln!(o, "Peer groups {}, using {} of memory", groups.0, bytes(groups.1));
+                }
+                if damped {
+                    o += "Dampening enabled.\n";
+                }
             }
             let width = peers.iter().map(|p| self.shown(p).len()).max().unwrap_or(0).max(15);
             let failed = k.up == Some(false);
@@ -170,22 +227,36 @@ impl Engine {
             };
             let mut m = Map::new();
             let (mut shown, total) = (0, peers.len());
-            for p in peers.into_iter().filter(|p| picked(p)) {
+            for p in peers.into_iter().filter(|p| picked(p, f)) {
                 shown += 1;
                 let up = p.active(f);
                 let got = Self::accepted(p, f);
                 let sent = self.group_number(inst, f.table(), p.id).map_or(0, |g| g.1.advertised);
                 let since = p.sess.as_ref().map(|s| uptime(s.since.elapsed().as_secs())).unwrap_or("never".into());
                 let q = p.sess.as_ref().map_or(0, |s| s.out.queued.load(Relaxed));
-                let st = if up { got.to_string() } else if p.sess.is_some() { "NoNeg".into() } else { Self::state_name(p).to_string() };
+                // Without a policy, nothing is exchanged with an eBGP neighbour.
+                let af = p.af(f).filter(|_| i.conf.ebgp_requires_policy && p.kind == PeerKind::Ebgp && f != Family::Evpn);
+                let closed = (af.is_some_and(|a| !a.has_in_policy()), af.is_some_and(|a| !a.has_out_policy()));
+                let st = if up && closed.0 { "(Policy)".into() } else if up { got.to_string() } else if p.sess.is_some() { "NoNeg".into() } else { Self::state_name(p).to_string() };
                 let (mi, mo) = (Stats::total(&p.stats.rx), Stats::total(&p.stats.tx));
                 let v = if p.sess.is_some() { ver } else { 0 };
-                let desc = if p.conf.description.is_empty() { "N/A" } else { &p.conf.description };
-                if js {
+                let desc = if p.conf.description.is_empty() { p.sess.as_ref().and_then(|s| s.neg.version.as_deref()).unwrap_or("N/A") } else { &p.conf.description };
+                let desc = strip(desc, if k.wide { 64 } else { 20 });
+                if js && failed {
+                    let mut j = json!({
+                        "connectionsEstablished": p.ups, "connectionsDropped": p.flaps, "peerUptime": since, "peerUptimeMsec": 0, "softwareVersion": "n/a",
+                        "idType": if p.conf.unnumbered { "interface" } else if p.conf.addr.is_ipv4() { "ipv4" } else { "ipv6" },
+                    });
+                    self.reset_json(p, &mut |k, v| j[k] = v);
+                    if p.conf.dynamic {
+                        j["dynamicPeer"] = true.into();
+                    }
+                    m.insert(p.name(), j);
+                } else if js {
                     let mut j = json!({
                         "remoteAs": p.remote_as, "localAs": self.local_as(p), "version": 4, "msgRcvd": mi, "msgSent": mo, "tableVersion": v,
                         "outq": q, "inq": 0, "peerUptime": since, "peerUptimeMsec": p.sess.as_ref().map_or(0, |s| s.since.elapsed().as_secs() * 1000),
-                        "pfxRcd": got, "pfxSnt": sent, "state": Self::state_name(p), "peerState": Self::peer_state(p),
+                        "pfxRcd": got, "pfxSnt": sent, "state": Self::state_name(p), "peerState": if Self::peer_state(p) == "OK" && (closed.0 || closed.1) { "Policy" } else { Self::peer_state(p) },
                         "connectionsEstablished": p.ups, "connectionsDropped": p.flaps,
                         "softwareVersion": p.sess.as_ref().and_then(|s| s.neg.version.as_deref()).unwrap_or("n/a"),
                         "idType": if p.conf.unnumbered { "interface" } else if p.conf.addr.is_ipv4() { "ipv4" } else { "ipv6" },
@@ -197,35 +268,51 @@ impl Engine {
                         }
                     }
                     if !p.conf.description.is_empty() {
-                        j["desc"] = desc.into();
+                        j["desc"] = p.conf.description.as_str().into();
                     }
                     if p.conf.dynamic {
                         j["dynamicPeer"] = true.into();
                     }
-                    if failed {
-                        j["lastResetDueTo"] = self.reset_reason(p).into();
-                    }
                     m.insert(p.name(), j);
                 } else if failed {
                     let at = p.reset_at.map_or("never".into(), |t| uptime(t.elapsed().as_secs()));
-                    let _ = writeln!(o, "{:<width$} {:>7} {:>7} {at:>9} {}", self.shown(p), p.ups, p.flaps, self.reset_reason(p));
+                    let _ = writeln!(o, "{:<width$} {:>7} {:>7} {at:>9} {}", self.shown(p), p.ups, p.flaps, self.reset_reason(p).0);
                 } else {
                     let las = if k.wide { format!(" {:>10}", self.asn(self.local_as(p))) } else { String::new() };
                     let name = format!("{}{}", if p.conf.dynamic { "*" } else { "" }, self.shown(p));
+                    let sent = if !up && p.sess.is_some() { "NoNeg".into() } else if up && closed.1 { "(Policy)".into() } else { sent.to_string() };
                     let _ = writeln!(o, "{name:<width$} 4 {:>10}{las} {mi:>9} {mo:>9} {v:>8} {:>4} {q:>4} {since:>8} {st:>12} {sent:>8} {desc}", self.asn(p.remote_as), 0);
                 }
             }
-            if filtered {
+            if shown == 0 {
+                o += "\n% No matching neighbor\n";
+            } else if filtered {
                 let _ = writeln!(o, "\nDisplayed neighbors {shown}");
             } else {
                 o.push('\n');
             }
-            let _ = writeln!(o, "Total number of neighbors {total}");
-            all.insert(camel(f).into(), json!({
+            if shown > 0 {
+                let _ = writeln!(o, "Total number of neighbors {total}");
+            }
+            if dynamic > 0 {
+                let _ = writeln!(o, "* - dynamic neighbor\n{dynamic} dynamic neighbor(s), limit {}", i.conf.listen_limit);
+            }
+            let mut j = json!({
                 "routerId": i.router_id.to_string(), "as": i.conf.asn, "vrfId": i.vrf.0, "vrfName": vrf, "tableVersion": ver,
                 "ribCount": n, "ribMemory": mem, "peerCount": total, "peerMemory": total * std::mem::size_of::<Peer>(), "peers": m,
-                "displayedPeers": shown, "totalPeers": total, "dynamicPeers": self.live_peers().filter(|p| p.inst == inst && p.conf.dynamic).count(),
-            }));
+                "failedPeers": failures, "displayedPeers": shown, "totalPeers": total, "dynamicPeers": dynamic,
+            });
+            if groups.0 > 0 {
+                j["peerGroupCount"] = groups.0.into();
+                j["peerGroupMemory"] = groups.1.into();
+            }
+            if damped {
+                j["dampeningEnabled"] = true.into();
+            }
+            if !failed {
+                j["bestPath"] = best_path(&i.conf);
+            }
+            all.insert(camel(f).into(), j);
         }
         if js {
             return pretty(&match fam {
@@ -250,14 +337,46 @@ impl Engine {
         match Self::state_name(p) {
             "Idle (Admin)" => "Admin",
             "Idle (PfxCt)" => "PfxCt",
+            _ if p.conf.passive => "Passive",
             _ => "OK",
         }
     }
 
-    fn reset_reason(&self, p: &Peer) -> String {
+    /// Why there is no session, and FRR's number of the reason if it has one.
+    fn reset_reason(&self, p: &Peer) -> (String, Option<u8>) {
+        let told = |s: &str| format!("{s} (n/a)");
         match &p.last_notify {
-            Some((sent, n)) => format!("Notification {} ({})", if *sent { "sent" } else { "received" }, notification(n)),
-            None => p.last_reset.clone().unwrap_or("Waiting for peer OPEN".into()),
+            _ if p.conf.shutdown.is_some() => (told("Admin. shutdown"), Some(11)),
+            Some((sent, n)) => (format!("Notification {} ({})", if *sent { "sent" } else { "received" }, notification(n)), Some(if *sent { 14 } else { 13 })),
+            None => match &p.last_reset {
+                Some(r) => (told(r), Some(15)),
+                None => ("Waiting for peer OPEN".into(), None),
+            },
+        }
+    }
+
+    /// When the session ended. One that is shut down counts from the start.
+    fn reset_at(&self, p: &Peer) -> Option<Instant> {
+        p.reset_at.or(p.conf.shutdown.is_some().then_some(self.start))
+    }
+
+    fn reset_json(&self, p: &Peer, put: &mut dyn FnMut(&str, Value)) {
+        let (why, code) = self.reset_reason(p);
+        match &p.last_notify {
+            Some((sent, n)) if p.conf.shutdown.is_none() => {
+                let inner = inner(n);
+                put("lastErrorCodeSubcode", format!("{:02X}{:02X}", inner.0, inner.1).into());
+                put("lastNotificationReason", notification(n).into());
+                put("lastNotificationHardReset", ((n.code, n.sub) == (6, 9)).into());
+                put("lastResetDueTo", if *sent { "BGP Notification send" } else { "BGP Notification received" }.into());
+                if let Some(t) = n.shutdown_text().filter(|_| !sent) {
+                    put("lastShutdownDescription", t.into());
+                }
+            }
+            _ => put("lastResetDueTo", why.trim_end_matches(" (n/a)").into()),
+        }
+        if let Some(c) = code {
+            put("lastResetCode", c.into());
         }
     }
 
@@ -284,8 +403,13 @@ impl Engine {
     fn state_line(&self, p: &Peer) -> String {
         match &p.sess {
             Some(s) => format!("Established, up for {}", uptime(s.since.elapsed().as_secs())),
-            None => Self::state_name(p).into(),
+            None => Self::fsm(p).into(),
         }
+    }
+
+    /// The state itself. That the neighbour is shut down is told separately.
+    fn fsm(p: &Peer) -> &'static str {
+        Self::state_name(p).split(' ').next().unwrap_or_default()
     }
 
     /// The OPEN messages of the session: ours and theirs.
@@ -410,7 +534,7 @@ impl Engine {
             "  Prefix statistics:\n    Inbound filtered: {}\n    AS-PATH loop: {}\n    Originator loop: {}\n    Cluster loop: {}\n    Invalid next-hop: {}\n    Withdrawn: {}\n    Attributes discarded: {}\n",
             r(FILTERED), r(AS_LOOP), r(ORIGINATOR_LOOP), r(CLUSTER_LOOP), r(OWN_NEXTHOP), r(UNKNOWN_WITHDRAW), r(MALFORMED) as u64 + p.errors
         );
-        let left = self.insts[p.inst].hold_until.map_or(0, |t| t.saturating_duration_since(Instant::now()).as_secs());
+        let left = self.insts[p.inst].hold_until.filter(|_| c.update_delay > 0).map_or(0, |t| t.saturating_duration_since(Instant::now()).as_secs());
         let _ = writeln!(o, "  Minimum time between advertisement runs is {} seconds\n  Update delay timer is {} seconds (remaining: {left})", p.conf.adv_interval, c.update_delay);
         if let Some(s) = &p.conf.update_source {
             let _ = writeln!(o, "  Update source is {s}");
@@ -420,8 +544,8 @@ impl Engine {
             self.family_text(o, p, f);
         }
         let _ = writeln!(o, "  Connections established {}; dropped {}", p.ups, p.flaps);
-        let _ = match p.reset_at {
-            Some(t) => writeln!(o, "  Last reset {},  {}", uptime(t.elapsed().as_secs()), self.reset_reason(p)),
+        let _ = match self.reset_at(p) {
+            Some(t) => writeln!(o, "  Last reset {},  {}", uptime(t.elapsed().as_secs()), self.reset_reason(p).0),
             None => writeln!(o, "  Last reset never"),
         };
         if let Some(t) = p.held {
@@ -568,11 +692,11 @@ impl Engine {
             if let Some(n) = name {
                 let there = match on {
                     0 => q.prefix_lists.contains_key(&(v6, n.clone())),
-                    1 => q.prefix_lists.contains_key(&(v6, format!("acl:{n}"))),
+                    1 => q.prefix_lists.contains_key(&(v6, n.clone())),
                     2 => q.as_path_lists.contains_key(n),
                     _ => q.route_maps.contains_key(n),
                 };
-                line(true, &format!("{what} is {}{n}", self.star(there)));
+                line(true, &format!("{what} is {}{}", self.star(there), list_name(n)));
             }
         }
         let needs = self.insts[p.inst].conf.ebgp_requires_policy && p.kind == PeerKind::Ebgp;
@@ -621,6 +745,15 @@ impl Engine {
         put("neighborAddr", p.addr.map_or(p.name(), |a| scope::bare(a).to_string()).into());
         put("remoteAs", p.remote_as.into());
         put("localAs", self.local_as(p).into());
+        for (k, on) in [("localAsNoPrepend", p.conf.local_as.as_ref().is_some_and(|l| l.no_prepend)), ("localAsReplaceAs", p.conf.local_as.as_ref().is_some_and(|l| l.replace_as))] {
+            if on {
+                put(k, true.into());
+            }
+        }
+        if let Some((ms, n)) = p.conf.shutdown_rtt {
+            put("shutdownRttInMsecs", ms.into());
+            put("shutdownRttAfterCount", n.into());
+        }
         put("localAsReplaceAsDualAs", p.conf.local_as.as_ref().is_some_and(|l| l.dual_as).into());
         put(match p.kind { PeerKind::Ibgp => "nbrInternalLink", PeerKind::Confed => "nbrConfedExternalLink", PeerKind::Ebgp => "nbrExternalLink" }, true.into());
         put("localRole", role_name(p.conf.role).into());
@@ -641,7 +774,7 @@ impl Engine {
         put("bgpVersion", 4.into());
         put("remoteRouterId", p.sess.as_ref().map_or(Ipv4Addr::UNSPECIFIED, |_| Ipv4Addr::from(p.remote_id)).to_string().into());
         put("localRouterId", i.router_id.to_string().into());
-        put("bgpState", Self::state_name(p).into());
+        put("bgpState", Self::fsm(p).into());
         let ago = |at: &AtomicU32| clock().saturating_sub(at.load(Relaxed)) as u64 * 1000;
         if let Some(s) = &p.sess {
             let up = s.since.elapsed().as_secs();
@@ -688,30 +821,17 @@ impl Engine {
         }));
         put("minBtwnAdvertisementRunsTimerMsecs", (p.conf.adv_interval as u64 * 1000).into());
         put("bgpUpdateDelayTimerMsecs", (c.update_delay as u64 * 1000).into());
-        put("bgpUpdateDelayTimerMsecsRemaining", i.hold_until.map_or(0, |t| t.saturating_duration_since(Instant::now()).as_millis() as u64).into());
+        put("bgpUpdateDelayTimerMsecsRemaining", i.hold_until.filter(|_| i.conf.update_delay > 0).map_or(0, |t| t.saturating_duration_since(Instant::now()).as_millis() as u64).into());
         if let Some(s) = &p.conf.update_source {
             put("updateSource", s.as_str().into());
         }
         put("addressFamilyInfo", p.conf.families().into_iter().map(|f| (camel(f).to_string(), self.family_json(p, f))).collect::<Map<_, _>>().into());
         put("connectionsEstablished", p.ups.into());
         put("connectionsDropped", p.flaps.into());
-        match p.reset_at {
+        match self.reset_at(p) {
             Some(t) => {
                 put("lastResetTimerMsecs", (t.elapsed().as_secs() * 1000).into());
-                if let Some((sent, n)) = &p.last_notify {
-                    let inner = inner(n);
-                    put("lastErrorCodeSubcode", format!("{:02X}{:02X}", inner.0, inner.1).into());
-                    put("lastNotificationReason", notification(n).into());
-                    put("lastNotificationHardReset", ((n.code, n.sub) == (6, 9)).into());
-                    put("lastResetDueTo", if *sent { "BGP Notification send" } else { "BGP Notification received" }.into());
-                    put("lastResetCode", if *sent { 14 } else { 13 }.into());
-                    if let Some(t) = n.shutdown_text().filter(|_| !sent) {
-                        put("lastShutdownDescription", t.into());
-                    }
-                } else {
-                    put("lastResetDueTo", self.reset_reason(p).into());
-                    put("lastResetCode", 15.into());
-                }
+                self.reset_json(p, &mut put);
             }
             None => put("lastReset", "never".into()),
         }
@@ -790,8 +910,7 @@ impl Engine {
             ("privateAsNumsRemovedInUpdatesToNbr", a.remove_private && !a.remove_private_all && !a.remove_private_replace),
             ("allowAsInOrigin", a.allowas_origin),
             ("addpathTxAllPaths", a.addpath_tx == AddPathTx::All),
-            ("addpathTxBestpathPerAs", a.addpath_tx == AddPathTx::BestPerAs),
-            ("overrideASNsInOutboundUpdates", a.as_override),
+            ("addpathTxBestpathPerAS", a.addpath_tx == AddPathTx::BestPerAs),
             ("routerAlwaysNextHop", a.nh_self || a.nh_self_force),
             ("unchangedAsPathPropogatedToNbr", a.as_unchanged),
             ("unchangedNextHopPropogatedToNbr", a.nh_unchanged),
@@ -800,6 +919,12 @@ impl Engine {
             if on {
                 put(k, true.into());
             }
+        }
+        if a.as_override {
+            put("overrideASNsInOutboundUpdates", "ifAspathEqualRemoteAs".into());
+        }
+        if f == Family::Evpn && self.evpn.inst.is_some_and(|i| self.insts[i].conf.evpn.all_vni) {
+            put("advertiseAllVnis", true.into());
         }
         if let Some(n) = a.allowas_in.filter(|_| !a.allowas_origin) {
             put("allowAsInCount", n.into());
@@ -832,7 +957,7 @@ impl Engine {
             ("selectiveUnsuppressRouteMap", &a.unsuppress),
         ] {
             if let Some(v) = v {
-                put(k, v.as_str().into());
+                put(k, list_name(v).into());
             }
         }
         if let Some(x) = &a.advertise {

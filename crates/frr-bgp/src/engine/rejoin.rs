@@ -248,7 +248,7 @@ impl Engine {
         let stale = self.insts.iter().map(|x| x.conf.gr_rib_stale).max().unwrap_or(0);
         if self.left.since.elapsed().as_secs() < stale as u64 {
             let quiet = |i: usize| !self.live_peers().any(|p| p.inst == i && p.conf.shutdown.is_none());
-            let done = |i: usize| self.insts[i].hold_until.is_none() && (quiet(i) || self.initial_sync_done(i));
+            let done = |i: usize| !self.holding(i) && (quiet(i) || self.initial_sync_done(i));
             let all = 0..self.insts.len();
             let synced = self.dirty_since.is_none() && all.clone().all(done) && !all.clone().all(quiet);
             if !std::mem::replace(&mut self.left.synced, synced) || !synced {

@@ -184,12 +184,7 @@ impl Engine {
             let vni = l3.map_or(0, |l| l.vni);
             let svi = l3.and_then(|l| self.ifaces.get(&self.evpn.vnis.get(&l.vni)?.svi)).map_or("unknown", |i| i.name.as_str());
             let _ = writeln!(o, "{kind:<4}  {:<5}  {:<16}  {cfg:<9}  {up:<10}  {:<37}\n             {vni:<16}  {mac:<21}  {svi:<20}", i.vrf.0 as i32, i.router_id, self.vname(n));
-            let v6 = |x: &(Prefix, String)| x.0.addr.is_ipv6();
-            let mut listen = json!({});
-            if !c.listen_ranges.is_empty() {
-                let range = |v: bool| c.listen_ranges.iter().filter(|r| v6(r) == v).map(|r| (r.0.to_string(), json!({ "peerGroup": r.1 }))).collect::<Map<_, _>>();
-                listen = json!({ "limit": c.listen_limit, "count": self.live_peers().filter(|p| p.inst == n && p.conf.dynamic).count(), "ipv4": range(false), "ipv6": range(true) });
-            }
+            let listen: Map<_, _> = c.listen_ranges.iter().map(|r| (r.0.to_string(), json!({ "peerGroup": r.1 }))).collect();
             let mut fams = Map::new();
             for f in FAMILIES {
                 let a = &c.af[f as usize];
@@ -202,18 +197,40 @@ impl Engine {
                 }
                 if let Some(m) = a.max_paths_ibgp {
                     v["ibgpMaximumPaths"] = m.into();
+                    v["equalClusterLength"] = a.equal_cluster.into();
                 }
-                v["network"] = a.networks.iter().map(|n| (n.prefix.to_string(), json!({}))).collect::<Map<_, _>>().into();
-                v["aggregateAddress"] = a.aggregates.iter().map(|n| (n.prefix.to_string(), json!({}))).collect::<Map<_, _>>().into();
+                if let Some((e, i, l)) = a.distance {
+                    (v["ebgpDistance"], v["ibgpDistance"], v["localDistance"]) = (e.into(), i.into(), l.into());
+                }
+                v["network"] = a.networks.iter().map(|n| (n.prefix.to_string(), n.route_map.as_ref().map_or(json!({}), |r| json!({ "routeMap": r })))).collect::<Map<_, _>>().into();
+                v["aggregateAddress"] = a.aggregates.iter().map(|n| (n.prefix.to_string(), {
+                    let mut m = Map::new();
+                    m.extend(n.as_set.then(|| ("asSet".into(), true.into())));
+                    m.extend(n.summary_only.then(|| ("summaryOnly".into(), true.into())));
+                    m.extend(n.route_map.as_ref().map(|r| ("routeMap".into(), r.as_str().into())));
+                    Value::from(m)
+                })).collect::<Map<_, _>>().into();
                 fams.insert(camel(f).into(), v);
             }
-            all.insert(self.vname(n).into(), json!({
+            let mut all_of = json!({
                 "type": kind, "vrfId": i.vrf.0 as i32, "routerId": i.router_id.to_string(), "as": c.asn, "numConfiguredPeers": cfg, "numEstablishedPeers": up,
                 "l3vni": vni, "rmac": mac, "interface": svi, "grRestartTime": c.gr_restart_time, "grStalePathTime": c.gr_stale_time,
-                "grSelectDeferTime": c.gr_select_defer, "grMode": if c.gr_disable { "Disable" } else if c.gr_restart { "Restart" } else { "Helper" },
+                "grSelectDeferTime": c.gr_select_defer, "grMode": if c.gr_disable { "Disabled" } else if c.gr_restart { "Restarter" } else { "Helper" },
                 "waitForFibSet": c.suppress_fib_pending, "gShutEnabled": c.graceful_shutdown, "rrAllowOutboundPolicy": c.rr_outbound_policy,
                 "noClientToClientReflection": !c.client_to_client, "dynamicNeighListen": listen, "addressFamilyInfo": fams,
-            }));
+            });
+            if c.listen_limit != crate::config::LISTEN_LIMIT {
+                all_of["dynamicNeighLimit"] = c.listen_limit.into();
+            }
+            if let Some(id) = c.cluster_id {
+                all_of["bgpClusterId"] = Ipv4Addr::from(id).to_string().into();
+            }
+            if let Some((keepalive, hold)) = c.timers {
+                all_of["keepaliveTimer"] = keepalive.into();
+                all_of["holdTimer"] = hold.into();
+                all_of["sendHoldTimer"] = (hold as u32 * 2).into();
+            }
+            all.insert(self.vname(n).into(), all_of);
         }
         let n = all.len();
         if js {
@@ -243,10 +260,7 @@ impl Engine {
             }));
         }
         let mut o = format!("BGP started at {}\n", ago(self.start));
-        if c.graceful_shutdown {
-            o += "Graceful shutdown (maintenance mode) is in effect\n";
-        }
-        let _ = writeln!(o, "Number of BGP instances (including default): {}\nWait for the FIB: {}\nUpdate delay time: {}, establish wait time: {}", self.insts.len(), on(fib), c.update_delay, c.establish_wait);
+        let _ = writeln!(o, "Number of BGP instances (including default): {}\nBGP Graceful Shutdown is {}\nBGP suppress FIB pending is {}\nBGP Global Update Delay Timers:\n  Update Delay Time: {}s\n  Establish Wait Time: {}s", self.insts.len(), on(c.graceful_shutdown).to_lowercase(), on(fib).to_lowercase(), c.update_delay, c.establish_wait);
         o
     }
 
@@ -624,11 +638,11 @@ impl Engine {
             }
             "community-info" => {
                 o += "Address Refcnt Community\n";
-                values(&mut o, self.uses(|a| some(attr::comm_string(a))));
+                values(&mut o, self.uses(|a| some(self.named(attr::comm_string(a)))));
             }
             "large-community-info" => {
                 o += "Address Refcnt Large-community\n";
-                values(&mut o, self.uses(|a| some(attr::lcomm_string(a))));
+                values(&mut o, self.uses(|a| some(self.named(attr::lcomm_string(a)))));
             }
             _ if summary => {
                 let _ = writeln!(o, "{} attribute sets, {} AS paths, {} octets", self.store.len(), self.store.as_paths(), self.store.memory());
@@ -840,7 +854,7 @@ impl Engine {
         let mut o = format!(
             "BGP table version is {}, local router ID is {}, vrf id {}\nDefault local pref {}, local AS {}\n{}{}",
             tab.version, i.router_id, i.vrf.0, i.conf.default_local_pref, self.asn(i.conf.asn), super::show_path::LEGEND,
-            if damped { "     Network          From             Reuse    Path\n" } else { "     Network          From            Flaps Duration Reuse    Path\n" }
+            if damped { "   Network          From             Reuse    Path\n" } else { "   Network          From            Flaps Duration Reuse    Path\n" }
         );
         let mut j: Map<String, Value> = Map::new();
         let mut n = 0;
@@ -856,7 +870,7 @@ impl Engine {
             let reuse = conf.filter(|_| held).map(|c| uptime(e.reuse_in(&c, self.now()) as u64));
             let status = match (path, held) {
                 (None, _) => " h  ",
-                (_, true) => " d  ",
+                (_, true) => " *d ",
                 _ => " *  ",
             };
             let (as_path, origin) = path.map_or(Default::default(), |p| {
@@ -868,7 +882,7 @@ impl Engine {
             let _ = if damped {
                 writeln!(o, "{status} {name:<16} {:<16} {:<8} {as_path}{sep}{origin}", p.name(), reuse.as_deref().unwrap_or(""))
             } else {
-                writeln!(o, "{status} {name:<16} {:<15} {:<5} {} {:<8} {as_path}{sep}{origin}", p.name(), e.flaps, uptime((self.now() - e.start) as u64), reuse.as_deref().unwrap_or(""))
+                writeln!(o, "{status} {name:<16} {:<15} {:<4} {} {:<8} {as_path}{sep}{origin}", p.name(), e.flaps, uptime((self.now() - e.start) as u64), reuse.as_deref().unwrap_or(""))
             };
             let mut v = json!({ "peerHost": p.name(), "asPath": as_path, "origin": origin });
             if !damped {

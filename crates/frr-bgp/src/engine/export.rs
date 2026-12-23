@@ -271,8 +271,8 @@ impl View<'_> {
     }
 
     fn multipath(&self) -> bool {
-        let a = &self.inst.conf.af[self.fam as usize];
-        a.max_paths.unwrap_or(1) > 1 || a.max_paths_ibgp.unwrap_or(1) > 1
+        let (e, i) = self.inst.conf.af[self.fam as usize].paths();
+        e > 1 || i > 1
     }
 
     /// The selected paths, best first.
@@ -1424,7 +1424,7 @@ impl Engine {
         // rest of the engine is shared between the flushing threads.
         let mut taken: Vec<(usize, Family, Box<Tab>)> = vec![];
         for i in 0..self.insts.len() {
-            let held = self.insts[i].hold_until.is_some() || self.insts[i].adv_until.is_some();
+            let held = self.holding(i) || self.insts[i].adv_until.is_some();
             for f in FAMILIES {
                 let Some(t) = self.insts[i].tabs[f as usize].as_ref() else { continue };
                 if held && t.groups.iter().any(|g| g.pending()) {

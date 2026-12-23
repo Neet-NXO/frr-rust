@@ -589,6 +589,19 @@ pub enum Bandwidth {
     DefaultWeight,
 }
 
+/// Dynamic neighbours unless `bgp listen limit` says otherwise.
+pub const LISTEN_LIMIT: usize = 100;
+
+/// Equal paths that are used unless `maximum-paths` says otherwise.
+const MAX_PATHS: u16 = 16;
+
+impl AfConf {
+    /// Limits of multipath: eBGP and iBGP.
+    pub fn paths(&self) -> (u16, u16) {
+        (self.max_paths.unwrap_or(MAX_PATHS), self.max_paths_ibgp.unwrap_or(MAX_PATHS))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct AfConf {
     /// Tell in BGP-LS what BGP itself knows, with this instance number.
@@ -658,6 +671,8 @@ pub struct Instance {
     pub coalesce_ms: u32,
     pub update_delay: u32,
     pub listen_limit: usize,
+    /// `timers bgp`: keepalive and hold time.
+    pub timers: Option<(u16, u16)>,
     pub listen_ranges: Vec<(Prefix, String)>,
     pub peers: BTreeMap<IpAddr, PeerConf>,
     /// Templates for dynamic neighbours.
@@ -1734,7 +1749,8 @@ fn default_instance(asn: u32, vrf: Option<String>) -> Instance {
         llgr_stale_time: 0,
         coalesce_ms: 50,
         update_delay: 0,
-        listen_limit: 100,
+        listen_limit: LISTEN_LIMIT,
+        timers: None,
         listen_ranges: vec![],
         peers: BTreeMap::new(),
         groups: BTreeMap::new(),
@@ -2018,7 +2034,12 @@ fn compile_instance(
                     ["listen", "range", p, "peer-group", g] => i.listen_ranges.push((p.parse().map_err(&e)?, g.to_string())),
                     ["shutdown", ..] => i.shutdown = true,
                     ["log-neighbor-changes"] => {}
-                    _ => warn.push(l.line.clone()),
+                    // `bgp dampening` belongs to the default family.
+                    _ => {
+                        if !compile_af(t, Family::V4Unicast, &mut i.af[0]).map_err(&e)? {
+                            warn.push(l.line.clone());
+                        }
+                    }
                 }
             }
             ["coalesce-time", v] => i.coalesce_ms = num(v).map_err(&e)?,
@@ -2065,7 +2086,9 @@ fn compile_instance(
         let group = own.iter().find_map(|(_, _, t)| (t.len() == 2 && t[0] == "peer-group").then(|| t[1].clone()));
         let mut lines = vec![];
         if let Some(g) = &group {
-            lines.extend(nbr.get(g).ok_or_else(|| format!("neighbor {name}: unknown peer-group {g}"))?);
+            let l = nbr.get(g).ok_or_else(|| format!("neighbor {name}: unknown peer-group {g}"))?;
+            // The description of a group is not that of its members.
+            lines.extend(l.iter().filter(|x| x.2[0] != "description"));
         }
         lines.extend(own);
         p.group = group;
@@ -2147,6 +2170,7 @@ fn compile_instance(
     }
     i.peers = peers;
     i.groups = groups;
+    i.timers = timers;
     Ok(i)
 }
 

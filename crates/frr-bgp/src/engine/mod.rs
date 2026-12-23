@@ -562,6 +562,8 @@ pub struct Engine {
     pub evpn: evpn::State,
     /// Look at the Flowspec rules again.
     flows_dirty: bool,
+    /// The command being answered asks for wide columns.
+    wide: bool,
     pub ls: ls::State,
     snmp: snmp::State,
     rejoin: rejoin::Rejoin,
@@ -628,6 +630,7 @@ impl Engine {
             srv6: Default::default(),
             evpn: Default::default(),
             flows_dirty: false,
+            wide: false,
             ls: Default::default(),
             snmp: Default::default(),
             rejoin: Default::default(),
@@ -2054,7 +2057,7 @@ impl Engine {
         let dirty = std::mem::take(&mut tab.dirty);
         let conf = &self.insts[i].conf;
         let af = &conf.af[f as usize];
-        let max = (af.max_paths.unwrap_or(1), af.max_paths_ibgp.unwrap_or(1));
+        let max = af.paths();
         let vpn_src = matches!(f, Family::V4Unicast | Family::V6Unicast) && self.exports(i, f);
         let vpn_dst = f.vpn() && conf.vrf.is_none() && self.insts.iter().any(|x| self.imports(x, f));
         self.flows_dirty |= f.flowspec();
@@ -2433,7 +2436,7 @@ impl Engine {
         }
         for i in 0..self.insts.len() {
             if let Some(t) = self.insts[i].hold_until {
-                if t <= now || self.initial_sync_done(i) {
+                if t <= now || if self.insts[i].conf.gr_restart { self.helpers_done(i) } else { self.initial_sync_done(i) } {
                     self.insts[i].hold_until = None;
                     self.mark();
                 }
@@ -2461,6 +2464,28 @@ impl Engine {
         if self.dirty_since.is_none() {
             self.store.shrink();
         }
+    }
+
+    /// Is there a neighbour that kept our routes while we restarted?
+    fn helper_there(&self, i: usize) -> bool {
+        self.live_peers().any(|p| {
+            let there = p.sess.as_ref().and_then(|s| s.neg.gr.as_ref()).is_some_and(|g| !g.restarting);
+            p.inst == i && there && matches!(p.conf.graceful_restart, None | Some(GrMode::Restart))
+        })
+    }
+
+    /// Neighbours without graceful restart, or that restarted as well, are not waited for.
+    fn helpers_done(&self, i: usize) -> bool {
+        self.helper_there(i)
+            && self.live_peers().filter(|p| p.inst == i && p.conf.shutdown.is_none() && matches!(p.conf.graceful_restart, None | Some(GrMode::Restart))).all(|p| {
+                p.sess.as_ref().is_some_and(|s| s.neg.gr.as_ref().is_none_or(|g| g.restarting) || s.neg.families.iter().all(|f| p.count[*f as usize].eor))
+            })
+    }
+
+    /// Announcements wait for what the neighbours have to say.
+    fn holding(&self, i: usize) -> bool {
+        let n = &self.insts[i];
+        n.hold_until.is_some() && (!n.conf.gr_restart || self.helper_there(i))
     }
 
     /// All configured neighbours have sent End-of-RIB for all families.
