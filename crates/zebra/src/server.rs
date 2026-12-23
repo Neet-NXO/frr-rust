@@ -1595,6 +1595,10 @@ impl Server {
             s.again = false;
             s.failed.clear();
         }
+        if self.conf.ifs.values().any(|c| c.mpls == Some(true)) {
+            // The switches of the interfaces come with the module.
+            self.mpls_ready();
+        }
         for (name, table) in &self.conf.vrfs {
             if self.net.by_name(name).is_none() && !self.vrf_gone.contains_key(name) {
                 let s = self.ifs.entry(name.clone()).or_default();
