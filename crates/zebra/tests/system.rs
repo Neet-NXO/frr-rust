@@ -79,10 +79,28 @@ fn conf(h: &Handle, lines: &str) {
     }
 }
 
+/// Through a socket if ZEBRA_TEST_IPC is set, as from another process.
+fn connect(h: &Handle, proto: Proto, sink: EventSink) -> Box<dyn RibClient> {
+    if std::env::var_os("ZEBRA_TEST_IPC").is_none() {
+        return h.connect(proto, sink).unwrap();
+    }
+    // The socket lives as long as the RIB: the service ends with the process.
+    let (path, server) = serve(h);
+    std::mem::forget(server);
+    ipc::connect(&path, proto, sink).unwrap()
+}
+
+fn serve(h: &Handle) -> (std::path::PathBuf, wire::Acceptor) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!("rib-{}-{}.sock", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let _ = std::fs::remove_file(&path);
+    let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    (path, ipc::serve(l, std::sync::Arc::new(h.clone()), std::sync::Arc::new(|| {})).unwrap())
+}
+
 fn bgp(h: &Handle) -> (Box<dyn RibClient>, Receiver<RibEvent>) {
     let (tx, rx) = channel();
-    let c = h.connect(Proto::Bgp, Box::new(move |e| drop(tx.send(e)))).unwrap();
-    (c, rx)
+    (connect(h, Proto::Bgp, Box::new(move |e| drop(tx.send(e)))), rx)
 }
 
 fn p(s: &str) -> Prefix {
@@ -355,7 +373,7 @@ fn graceful_restart() {
     let conf_before = z.handle().run("show running-config").unwrap();
     // The client outlives the service, so that nothing is withdrawn.
     drop(z);
-    assert!(c.flush(None).is_err());
+    eventually("the end is known", || c.flush(None).is_err());
     assert!(route("20.0.0.0/8").contains("bgp"));
 
     let z = Zebra::start(Options { graceful: Duration::from_secs(2), ..opt }).unwrap();
@@ -700,8 +718,7 @@ fn net_index(name: &str) -> u32 {
 
 fn client(h: &Handle, proto: Proto) -> (Box<dyn RibClient>, Receiver<RibEvent>) {
     let (tx, rx) = channel();
-    let c = h.connect(proto, Box::new(move |e| drop(tx.send(e)))).unwrap();
-    (c, rx)
+    (connect(h, proto, Box::new(move |e| drop(tx.send(e)))), rx)
 }
 
 /// Wait for a certain event.
@@ -1447,4 +1464,73 @@ fn json_output() {
     ] {
         get(&format!("show {cmd} json"));
     }
+}
+
+/// A protocol process crashes and comes back, and so does the RIB.
+#[test]
+fn processes_come_and_go() {
+    if !isolate() {
+        return;
+    }
+    let (z, h) = start();
+    conf(&h, TWO_LINKS);
+    let (path, server) = serve(&h);
+    let remote = || {
+        let (tx, rx) = channel();
+        (ipc::connect(&path, Proto::Bgp, Box::new(move |e| drop(tx.send(e)))).unwrap(), rx)
+    };
+    // This one really is another process, so that it can be killed.
+    let mut child = Command::new(std::env::current_exe().unwrap()).args(["--exact", "crashing_client", "--include-ignored"]).env("RIB_SOCKET", &path).spawn().unwrap();
+    let mut watch = wire::dial(&path, wire::WATCH).unwrap();
+    eventually("routes", || ip("route").contains("20.0.1.0/24"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // Back at once: what was there stays until all has been submitted again.
+    let (c, _e) = remote();
+    add(&*c, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/24"]);
+    wait();
+    assert!(ip("route").contains("20.0.1.0/24"));
+    c.sweep().unwrap();
+    eventually("old route swept", || !ip("route").contains("20.0.1.0/24"));
+    assert!(ip("route").contains("20.0.0.0/24"));
+    // A regular end takes the routes away at once.
+    drop(c);
+    eventually("withdrawn", || !ip("route").contains("20.0.0.0/24"));
+
+    // The RIB ends.
+    let (c, e) = remote();
+    drop((server, z));
+    event(&e, "end", |e| *e == RibEvent::Closed);
+    assert!(e.recv_timeout(Duration::from_secs(5)).is_err());
+    assert_eq!(c.sweep(), Err(RibClosed));
+    assert_eq!(std::io::Read::read(&mut watch, &mut [0]).unwrap(), 0);
+}
+
+/// Not a test: see [`processes_come_and_go`].
+#[test]
+#[ignore]
+fn crashing_client() {
+    let Some(path) = std::env::var_os("RIB_SOCKET") else { return };
+    let c = ipc::connect(path.as_ref(), Proto::Bgp, Box::new(|_| {})).unwrap();
+    add(&*c, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/24", "20.0.1.0/24"]);
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+/// Labels from LDP do no harm on a kernel without MPLS.
+#[test]
+fn labels_without_kernel_support() {
+    if !isolate() || std::path::Path::new("/proc/sys/net/mpls").exists() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    let (o, _eo) = client(&h, Proto::Ospf);
+    add(&*o, VrfId::DEFAULT, &["10.0.1.2"], &["3.3.3.3/32"]);
+    eventually("route", || ip("route").contains("3.3.3.3"));
+    let (l, el) = client(&h, Proto::Ldp);
+    l.set_fec(p("3.3.3.3/32"), vec![FecLabel { gateway: "10.0.1.2".parse().unwrap(), ifindex: 0, label: 100 }]).unwrap();
+    l.set_label(200, Some(LabelAction::PopToVrf(VrfId::DEFAULT))).unwrap();
+    event(&el, "refusal", |e| matches!(e, RibEvent::LabelFailed { label: 200, .. }));
+    wait();
+    assert!(ip("route").contains("3.3.3.3"));
 }

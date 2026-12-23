@@ -48,6 +48,9 @@ dependencies = [
 [[package]]
 name = "rib-api"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "serde"

@@ -159,6 +159,4 @@ impl Command {
 }
 
 /// Registered in [`Services`] by the module that owns the RIB.
-pub trait RibService: Send + Sync {
-    fn connect(&self, proto: rib_api::Proto, sink: rib_api::EventSink) -> Result<Box<dyn rib_api::RibClient>, rib_api::RibClosed>;
-}
+pub use rib_api::RibService;

@@ -245,6 +245,12 @@ impl Handle {
     }
 }
 
+impl RibService for Handle {
+    fn connect(&self, proto: Proto, sink: EventSink) -> Result<Box<dyn RibClient>, RibClosed> {
+        Handle::connect(self, proto, sink)
+    }
+}
+
 struct Client {
     h: Handle,
     id: u64,
@@ -455,6 +461,8 @@ struct Server {
     srv6: srv6::Srv6,
     pbr: pbr::Pbr,
     ra: ra::Ra,
+    /// The kernel has no MPLS, and that has been reported.
+    no_mpls: bool,
     tap: Tap,
     export: Option<Export>,
     handle: Handle,
@@ -526,7 +534,7 @@ impl Server {
             net: Net::default(), net_dirty: true, conf: Config::default(), ifs: HashMap::new(), vrf_gone: HashMap::new(), speeds: HashMap::new(),
             rib: Rib::new(range), connected: HashSet::new(), statics: BTreeMap::new(),
             foreign: HashMap::new(), foreign_nh: HashMap::new(), touched: vec![],
-            clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), held_down: HashSet::new(), label_room: 0, holds: BTreeMap::new(), evpn: Default::default(), srv6: Default::default(), pbr: Default::default(), ra: Default::default(), handle: h2, tap, export: None, filters_dirty: false, filters, sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
+            clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), held_down: HashSet::new(), label_room: 0, holds: BTreeMap::new(), evpn: Default::default(), srv6: Default::default(), pbr: Default::default(), ra: Default::default(), no_mpls: false, handle: h2, tap, export: None, filters_dirty: false, filters, sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
             resync_at: None, foreign_audit_at: None, retry_at: None, retry_delay: RETRY, sweep_at: None,
             old_range: 1 - range, since_trim: 0,
         };
@@ -708,6 +716,9 @@ impl Server {
             self.wait_for(t);
         }
         self.stop_ra();
+        for (_, mut c) in std::mem::take(&mut self.clients) {
+            (c.sink)(RibEvent::Closed);
+        }
         if !self.opt.retain {
             if let Ok(all) = dump_nexthops(&mut self.ctl) {
                 self.sweep_nexthops(&all);
@@ -847,7 +858,10 @@ impl Server {
     fn set(&mut self, proto: Proto, s: Set) {
         let who = (proto, self.rib.generation(proto));
         match s {
-            Set::Fec(p, l) => if self.own.fecs.set(who, &p, l) {
+            // Without support in the kernel, routes with labels would fail, while
+            // those without still lead to the neighbor.
+            Set::Fec(p, l) => if l.is_some() && !self.mpls_ready() {
+            } else if self.own.fecs.set(who, &p, l) {
                 self.apply_fec(p);
             },
             Set::Policy(k, path) => if self.own.policies.set(who, &k, path) {

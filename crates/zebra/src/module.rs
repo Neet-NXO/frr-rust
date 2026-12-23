@@ -5,7 +5,6 @@ use crate::cli;
 use crate::config::Sections;
 use crate::server;
 use module_api::*;
-use rib_api::{EventSink, Proto, RibClient, RibClosed};
 use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -23,13 +22,6 @@ const RESTART_TIME: Duration = Duration::from_secs(300);
 struct Running {
     h: Handle,
     zebra: Mutex<Option<(Zebra, Subscription)>>,
-}
-
-struct Rib(Handle);
-impl RibService for Rib {
-    fn connect(&self, proto: Proto, sink: EventSink) -> Result<Box<dyn RibClient>, RibClosed> {
-        self.0.connect(proto, sink)
-    }
 }
 
 const COMMANDS: &[Command] = {
@@ -142,7 +134,7 @@ impl Module for ZebraModule {
         })
         .map_err(|e| e.to_string())?;
         let h = zebra.handle();
-        let s = ctx.services().provide::<dyn RibService>(Arc::new(Rib(h.clone())));
+        let s = ctx.services().provide::<dyn RibService>(Arc::new(h.clone()));
         Ok(Arc::new(Running { h, zebra: Mutex::new(Some((zebra, s))) }))
     }
 }
