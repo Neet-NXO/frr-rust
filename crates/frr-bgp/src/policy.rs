@@ -18,6 +18,48 @@ pub struct PrefixRule {
     pub le: u8,
     /// `any`: matches every prefix of either family.
     pub any: bool,
+    /// Access lists only: address, and netmask if there is one, instead of a prefix.
+    pub wild: Option<Box<(Wild, Option<Wild>)>>,
+}
+
+/// An address, and the bits of it that do not matter.
+#[derive(Clone, Copy, Debug)]
+pub struct Wild(pub IpAddr, pub IpAddr);
+
+fn bits(a: IpAddr) -> u128 {
+    match a {
+        IpAddr::V4(a) => u32::from(a) as u128,
+        IpAddr::V6(a) => a.into(),
+    }
+}
+
+impl Wild {
+    /// `any`, `host A` or `A WILDCARD`, and what follows.
+    pub fn parse<'a, 'b>(v6: bool, w: &'a [&'b str]) -> Result<(Wild, &'a [&'b str]), String> {
+        let addr = |s: &str| s.parse::<IpAddr>().ok().filter(|a| a.is_ipv6() == v6).ok_or(format!("invalid address '{s}'"));
+        let zero: IpAddr = if v6 { std::net::Ipv6Addr::UNSPECIFIED.into() } else { std::net::Ipv4Addr::UNSPECIFIED.into() };
+        let ones: IpAddr = if v6 { std::net::Ipv6Addr::from(!0u128).into() } else { std::net::Ipv4Addr::BROADCAST.into() };
+        Ok(match w {
+            ["any", rest @ ..] => (Wild(zero, ones), rest),
+            ["host", a, rest @ ..] => (Wild(addr(a)?, zero), rest),
+            [a, m, rest @ ..] => (Wild(addr(a)?, addr(m)?), rest),
+            _ => return Err("address missing".into()),
+        })
+    }
+    fn matches(&self, a: u128) -> bool {
+        (a ^ bits(self.0)) & !bits(self.1) == 0
+    }
+}
+
+impl PrefixRule {
+    fn matches(&self, p: &Prefix) -> bool {
+        if let Some(w) = &self.wild {
+            let max = if p.addr.is_ipv4() { 32 } else { 128 };
+            let mask = if p.len == 0 { 0 } else { (!0u128 >> (128 - p.len)) << (max - p.len) };
+            return w.0 .0.is_ipv4() == p.addr.is_ipv4() && w.0.matches(bits(p.addr)) && w.1.is_none_or(|m| m.matches(mask));
+        }
+        self.any || (p.len >= self.ge && p.len <= self.le && self.prefix.contains(p))
+    }
 }
 
 /// Rules by sequence number; the implicit end is deny.
@@ -28,7 +70,7 @@ impl PrefixList {
     pub fn permits(&self, p: &Prefix) -> bool {
         self.0
             .values()
-            .find(|r| r.any || (p.len >= r.ge && p.len <= r.le && r.prefix.contains(p)))
+            .find(|r| r.matches(p))
             .is_some_and(|r| r.permit)
     }
 }

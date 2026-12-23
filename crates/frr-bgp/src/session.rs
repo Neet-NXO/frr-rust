@@ -1098,7 +1098,7 @@ fn parse_orf(f: Family, d: &[u8]) -> Vec<OrfOp> {
                     (0, l) => (prefix.len, l),
                     (g, l) => (g, l),
                 };
-                OrfOp::Add { seq, rule: PrefixRule { permit: h & 0x20 == 0, prefix, ge, le, any: false } }
+                OrfOp::Add { seq, rule: PrefixRule { permit: h & 0x20 == 0, prefix, ge, le, any: false, wild: None } }
             });
         }
     }
