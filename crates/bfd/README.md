@@ -12,7 +12,7 @@ BFD（RFC 5880/5881/5883）与 SBFD（RFC 7880/7881），对照 FRR 10.7.1 的 b
 
 其他协议通过 `services().watch::<dyn bfd_api::Bfd>` 取得服务并登记会话。没有配置也没有登记时不开线程和套接字。
 
-未实现：分布式数据面（bfddp），`show bfd distributed` 只返回空的统计。
+未实现：分布式数据面（bfddp），`show bfd distributed` 只说明数据面未分布。
 
 ## 测试
 
