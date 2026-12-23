@@ -324,7 +324,7 @@ impl Engine {
             a.transit = transit.contains(id);
         }
         for (i, (area, rid)) in links {
-            let path = self.areas.get(&area).filter(|a| a.conf.kind == AreaKind::Normal).and_then(|a| a.spf.routers.get(&rid)).filter(|p| p.flags & R_B != 0 && p.cost < 0xffff).cloned();
+            let path = self.areas.get(&area).filter(|a| a.conf.kind == AreaKind::Normal).and_then(|a| a.spf.routers.get(&rid)).filter(|p| p.cost < 0xffff).cloned();
             let set = path.and_then(|p| {
                 let nh = p.nhs.first()?;
                 let me = self.ifs.get(&nh.iface)?;

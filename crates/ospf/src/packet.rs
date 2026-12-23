@@ -431,6 +431,7 @@ impl Engine {
             return self.rx_hello(i, n, rid, src, body);
         }
         let first = x.state < NbrState::Init;
+        let was_two_way = x.state >= NbrState::TwoWay;
         let old = (x.prio, x.dr, x.bdr, x.ident(v3));
         x.rid = rid;
         if x.addr != src {
@@ -476,7 +477,7 @@ impl Engine {
             return Ok(());
         }
         let claims = |dr: u32, bdr: u32| (dr == ident, bdr == ident);
-        if !first && seen && (old.0 != prio || claims(old.1, old.2) != claims(dr, bdr)) || first && seen {
+        if seen && was_two_way && (old.0 != prio || claims(old.1, old.2) != claims(dr, bdr)) {
             self.elect(i);
         }
         Ok(())

@@ -269,17 +269,20 @@ impl Net {
         self.nodes[i].fib.get(&p.parse().unwrap()).map(|a| a.metric)
     }
 
-    /// All routers of an area must have the same database.
+    fn area_db(&self, i: usize, area: u32) -> Vec<(ospf::lsa::LsaKey, i32, u16)> {
+        let db = &self.nodes[i].e.areas[&area].db;
+        db.0.iter().filter(|(_, l)| !l.max_aged(self.now)).map(|(k, l)| (*k, l.hdr().seq(), l.hdr().cksum())).collect()
+    }
+
+    /// Routers on a link must have the same database for its area.
     pub fn check_sync(&self) {
-        let mut seen: BTreeMap<u32, (usize, Vec<_>)> = BTreeMap::new();
-        for (i, n) in self.nodes.iter().enumerate() {
-            for (id, a) in &n.e.areas {
-                let mut v: Vec<_> = a.db.0.iter().filter(|(_, l)| !l.max_aged(self.now)).map(|(k, l)| (*k, l.hdr().seq(), l.hdr().cksum())).collect();
-                v.sort_unstable();
-                match seen.get(id) {
-                    Some((j, w)) => assert!(*w == v, "area {id}: r{} and r{} differ\n{w:x?}\n{v:x?}", j + 1, i + 1),
-                    None => drop(seen.insert(*id, (i, v))),
-                }
+        for l in self.links.iter().filter(|l| l.up) {
+            let area = |e: &(usize, u32)| self.nodes[e.0].e.ifs.values().find(|f| f.ifindex == e.1).map(|f| f.area);
+            for w in l.ends.windows(2) {
+                let (Some(a), Some(b)) = (area(&w[0]), area(&w[1])) else { continue };
+                assert_eq!(a, b);
+                let (x, y) = (self.area_db(w[0].0, a), self.area_db(w[1].0, a));
+                assert!(x == y, "area {a}: r{} and r{} differ\n{x:x?}\n{y:x?}", w[0].0 + 1, w[1].0 + 1);
             }
         }
     }

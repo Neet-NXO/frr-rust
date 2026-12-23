@@ -243,6 +243,10 @@ impl Engine {
     pub fn two_way(&mut self, i: IfId, n: NbrId) {
         self.set_state(i, n, NbrState::TwoWay, "two-way communication");
         let f = &self.ifs[&i];
+        if f.multi_access() && f.state > IfState::Waiting {
+            self.elect(i);
+        }
+        let f = &self.ifs[&i];
         if f.state != IfState::Waiting || !f.multi_access() {
             self.adj_ok(i, n);
         }

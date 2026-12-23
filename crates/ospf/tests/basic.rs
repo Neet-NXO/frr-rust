@@ -1,21 +1,454 @@
+//! Networks of simulated routers, both versions.
 mod common;
 use common::Net;
-use ospf::engine::NbrState::*;
+use ospf::engine::{IfState, NbrState::*};
+use rib_api::Proto;
+use std::collections::BTreeSet;
 
-const V2: &str = "interface lo\n ip ospf area 0\nrouter ospf\n network 10.0.0.0/8 area 0\n";
+/// Configuration for either version. Interfaces are given as `name:area[:extra;extra]`.
+fn conf(v3: bool, router: &str, ifs: &[&str]) -> String {
+    let (pre, head) = if v3 { ("ipv6 ospf6", "router ospf6") } else { ("ip ospf", "router ospf") };
+    let mut s = String::new();
+    for i in ifs {
+        let mut p = i.splitn(3, ':');
+        s += &format!("interface {}\n {pre} area {}\n", p.next().unwrap(), p.next().unwrap());
+        for x in p.next().unwrap_or("").split(';').filter(|x| !x.is_empty()) {
+            s += &format!(" {pre} {x}\n");
+        }
+    }
+    s + head + "\n" + &router.replace(';', "\n") + "\n"
+}
+
+/// Address of router `i` (from 1) on network `n`.
+fn a(v3: bool, n: usize, i: usize) -> String {
+    if v3 { format!("2001:db8:{n:x}::{i}/64") } else { format!("10.0.{n}.{i}/24") }
+}
+fn net(v3: bool, n: usize) -> String {
+    if v3 { format!("2001:db8:{n:x}::/64") } else { format!("10.0.{n}.0/24") }
+}
+fn lo(v3: bool, i: usize) -> String {
+    if v3 { format!("2001:db8:ffff::{i}/128") } else { format!("{i}.{i}.{i}.{i}/32") }
+}
+fn ip(s: &str) -> &str {
+    s.split('/').next().unwrap()
+}
+fn both(f: impl Fn(bool)) {
+    for v3 in [false, true] {
+        println!("version {}", if v3 { 3 } else { 2 });
+        f(v3);
+    }
+}
+
+/// `r1 - r2 - ... `, each link of cost 10, loopbacks in the area of the left link.
+fn chain(v3: bool, routers: &[(&str, &[&str])]) -> Net {
+    let mut n = Net::new(v3);
+    for (i, (r, ifs)) in routers.iter().enumerate() {
+        n.router(&conf(v3, r, ifs));
+        n.iface(i, "lo", &[&lo(v3, i + 1)]);
+    }
+    for i in 1..routers.len() {
+        n.link(&[(i - 1, "right", &a(v3, i, i)), (i, "left", &a(v3, i, i + 1))]);
+    }
+    n
+}
+
+fn all_reach(n: &Net, v3: bool) {
+    for i in 0..n.nodes.len() {
+        for j in 0..n.nodes.len() {
+            assert_eq!(n.deliver_to(i, ip(&lo(v3, j + 1))), BTreeSet::from([j]));
+        }
+    }
+}
 
 #[test]
-fn two_routers_on_a_lan() {
-    let mut n = Net::new(false);
-    for _ in 0..2 {
-        n.router(V2);
-    }
-    n.iface(0, "lo", &["1.1.1.1/32"]);
-    n.iface(1, "lo", &["2.2.2.2/32"]);
-    n.link(&[(0, "eth0", "10.0.0.1/24"), (1, "eth0", "10.0.0.2/24")]);
-    n.run(60_000);
-    assert_eq!(n.state(0), [(0x02020202, Full)]);
+fn lan_election() {
+    both(|v3| {
+        let mut n = Net::new(v3);
+        for i in 0..4 {
+            let prio = ["eth:0:priority 5", "eth:0", "eth:0", "eth:0:priority 0"][i];
+            n.router(&conf(v3, "", &["lo:0", prio]));
+            n.iface(i, "lo", &[&lo(v3, i + 1)]);
+        }
+        let ends: Vec<String> = (0..4).map(|i| a(v3, 1, i + 1)).collect();
+        n.link(&ends.iter().enumerate().map(|(i, x)| (i, "eth", x.as_str())).collect::<Vec<_>>());
+        n.run(100_000);
+        let state = |n: &Net, i: usize| n.nodes[i].e.ifs.values().find(|f| f.name == "eth").unwrap().state;
+        assert_eq!([0, 1, 2, 3].map(|i| state(&n, i)), [IfState::Dr, IfState::DrOther, IfState::Backup, IfState::DrOther]);
+        assert_eq!(n.state(1).iter().filter(|s| s.1 == Full).count(), 2);
+        assert_eq!(n.state(1).iter().filter(|s| s.1 == TwoWay).count(), 1);
+        n.check_sync();
+        all_reach(&n, v3);
+        // The DR vanishes without a word.
+        n.links[0].ends.remove(0);
+        n.run(60_000);
+        assert_eq!([1, 2, 3].map(|i| state(&n, i)), [IfState::Backup, IfState::Dr, IfState::DrOther]);
+        assert!(n.metric(1, &lo(v3, 1)).is_none());
+        assert_eq!(n.deliver_to(1, ip(&lo(v3, 4))), BTreeSet::from([3]));
+    });
+}
+
+#[test]
+fn point_to_point_and_failure() {
+    both(|v3| {
+        // A square.
+        let p = "network point-to-point";
+        let mut n = Net::new(v3);
+        for i in 0..4 {
+            let left = format!("left:0:{p}");
+            n.router(&conf(v3, "", &["lo:0", &format!("right:0:{p}"), &left]));
+            n.iface(i, "lo", &[&lo(v3, i + 1)]);
+        }
+        let mut l = vec![];
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            l.push(n.link(&[(i, "right", &a(v3, i + 1, i + 1)), (j, "left", &a(v3, i + 1, j + 1))]));
+        }
+        n.run(30_000);
+        n.check_sync();
+        all_reach(&n, v3);
+        // Two ways to the opposite corner.
+        let nh = |n: &Net, i: usize, j| n.nodes[i].fib[&lo(v3, j).parse().unwrap()].group.nexthops().len();
+        assert_eq!(nh(&n, 0, 3), 2);
+        assert_eq!(n.metric(0, &lo(v3, 3)), Some(2));
+        n.set_up(l[0], false, false);
+        n.run(6_000);
+        assert_eq!(n.metric(0, &lo(v3, 2)), Some(3));
+        n.check_sync();
+        all_reach(&n, v3);
+        n.set_up(l[0], true, false);
+        n.run(20_000);
+        assert_eq!(nh(&n, 0, 3), 2);
+        n.check_sync();
+    });
+}
+
+#[test]
+fn three_areas() {
+    both(|v3| {
+        let mut n = chain(v3, &[
+            ("", &["lo:1", "right:1"]),
+            ("", &["lo:1", "left:1", "right:0"]),
+            (if v3 { "area 2 range 2001:db8:3::/48" } else { "area 2 range 10.0.3.0/24 cost 77" }, &["lo:0", "left:0", "right:2"]),
+            ("", &["lo:2", "left:2"]),
+        ]);
+        n.run(100_000);
+        n.check_sync();
+        all_reach(&n, v3);
+        assert_eq!(n.metric(0, &lo(v3, 4)), Some(3));
+        assert_eq!(n.nodes[0].e.routes.table[&lo(v3, 4).parse().unwrap()].kind, ospf::spf::Kind::Inter);
+        if v3 {
+            // Condensed.
+            assert_eq!(n.metric(0, "2001:db8:3::/48"), Some(3));
+            assert_eq!(n.metric(0, &net(v3, 3)), None);
+        } else {
+            assert_eq!(n.metric(0, &net(v3, 3)), Some(79));
+        }
+        // An area cut off from the backbone.
+        n.set_up(1, false, false);
+        n.run(50_000);
+        assert_eq!(n.metric(0, &lo(v3, 4)), None);
+        assert_eq!(n.metric(0, &lo(v3, 2)), Some(1));
+    });
+}
+
+#[test]
+fn stub_and_nssa() {
+    both(|v3| {
+        // r1 in NSSA 1, r4 in totally stubby 2.
+        let ext = |i| if v3 { format!("2001:db8:e{i}::/48") } else { format!("192.168.{i}.0/24") };
+        let mut n = chain(v3, &[
+            ("redistribute static metric 7;area 1 nssa", &["lo:1", "right:1"]),
+            ("area 1 nssa", &["lo:0", "left:1", "right:0"]),
+            ("redistribute static metric-type 1;area 2 stub no-summary", &["lo:0", "left:0", "right:2"]),
+            ("area 2 stub no-summary", &["lo:2", "left:2"]),
+        ]);
+        n.redist(0, Proto::Static, &ext(1), None);
+        n.redist(2, Proto::Static, &ext(3), None);
+        n.run(100_000);
+        n.check_sync();
+        // Type 7, translated by r2.
+        assert_eq!(n.metric(1, &ext(1)), Some(7));
+        assert_eq!(n.metric(2, &ext(1)), Some(7));
+        // Type 1 adds up.
+        assert_eq!(n.metric(1, &ext(3)), Some(21));
+        // Not into the NSSA and not into the stub.
+        assert_eq!(n.metric(0, &ext(3)), None);
+        assert_eq!(n.metric(3, &ext(3)), None);
+        assert_eq!(n.metric(3, &lo(v3, 1)), None);
+        let d = if v3 { "::/0" } else { "0.0.0.0/0" };
+        assert_eq!(n.metric(3, d), Some(2));
+        assert_eq!(n.deliver_to(3, ip(&lo(v3, 1))), BTreeSet::from([0]));
+        n.unredist(0, Proto::Static, &ext(1));
+        n.run(10_000);
+        assert_eq!(n.metric(2, &ext(1)), None);
+    });
+}
+
+#[test]
+fn external_and_default() {
+    both(|v3| {
+        let mut n = chain(v3, &[
+            ("redistribute bgp route-map M;default-information originate always metric 3", &["lo:0", "right:0"]),
+            ("", &["lo:0", "left:0", "right:5"]),
+            ("", &["lo:5", "left:5"]),
+        ]);
+        let (x, y) = if v3 { ("2001:db8:aa::/48", "2001:db8:bb::/48") } else { ("172.16.0.0/16", "172.17.0.0/16") };
+        let f = if v3 { "ipv6" } else { "ip" };
+        let c = n.nodes[0].conf.clone();
+        n.configure(0, &format!("{c}\nexit\n{f} prefix-list P permit {x}\nroute-map M permit 10\n match {f} address prefix-list P\n set metric 44\n set tag 9\n"));
+        n.redist(0, Proto::Bgp, x, None);
+        n.redist(0, Proto::Bgp, y, None);
+        n.run(100_000);
+        n.check_sync();
+        // The area border router told area 5 where the boundary router is.
+        assert_eq!(n.metric(2, x), Some(44));
+        assert_eq!(n.nodes[2].fib[&x.parse().unwrap()].tag, 9);
+        assert_eq!(n.metric(2, y), None);
+        assert_eq!(n.metric(2, if v3 { "::/0" } else { "0.0.0.0/0" }), Some(3));
+        // Many at once, then gone.
+        n.configure(0, &conf(v3, "redistribute bgp", &["lo:0", "right:0"]));
+        let p = |i: usize| if v3 { format!("2001:db9:{i:x}::/48") } else { format!("172.{}.{}.0/24", 20 + i / 256, i % 256) };
+        for i in 0..2000 {
+            n.redist(0, Proto::Bgp, &p(i), None);
+        }
+        n.run(20_000);
+        assert_eq!(n.metric(2, &p(1999)), Some(if v3 { 20 } else { 1 }));
+        n.check_sync();
+        for i in 0..2000 {
+            n.unredist(0, Proto::Bgp, &p(i));
+        }
+        n.run(20_000);
+        assert_eq!(n.metric(2, &p(5)), None);
+        assert!(n.nodes[2].e.as_db.0.len() <= 2, "left over: {}", n.nodes[2].e.as_db.0.len());
+    });
+}
+
+#[test]
+fn virtual_link() {
+    let mut n = chain(false, &[
+        ("", &["lo:0", "right:0"]),
+        ("area 1 virtual-link 3.3.3.3", &["lo:0", "left:0", "right:1"]),
+        ("area 1 virtual-link 2.2.2.2", &["lo:1", "left:1", "right:2"]),
+        ("", &["lo:2", "left:2"]),
+    ]);
+    n.run(200_000);
+    assert!(n.state(1).contains(&(0x03030303, Full)));
+    assert_eq!(n.state(2).iter().filter(|s| **s == (0x02020202, Full)).count(), 2);
+    all_reach(&n, false);
     n.check_sync();
-    assert!(n.deliver_to(0, "2.2.2.2").contains(&1));
-    assert!(n.deliver_to(1, "1.1.1.1").contains(&0));
+}
+
+#[test]
+fn authentication() {
+    let keys = "key chain K\n key 1\n  key-string sesame\n  cryptographic-algorithm hmac-sha-256\n";
+    for (v3, extra) in [
+        (false, "authentication;authentication-key secret"),
+        (false, "authentication message-digest;message-digest-key 3 md5 secret"),
+        (false, "authentication key-chain K"),
+        (true, "authentication keychain K"),
+        (true, "authentication key-id 5 hash-algo hmac-sha-1 key secret"),
+        (true, "authentication key-id 5 hash-algo md5 key secret"),
+    ] {
+        let i = ["lo:0".to_string(), format!("right:0:{extra}"), format!("left:0:{extra}")];
+        let i: Vec<&str> = i.iter().map(|s| s.as_str()).collect();
+        let mut n = chain(v3, &[("", &i), ("", &i)]);
+        for r in 0..2 {
+            let c = format!("{keys}{}", conf(v3, "", &i));
+            n.configure(r, &c);
+        }
+        n.run(100_000);
+        assert_eq!(n.state(0), [(0x02020202, Full)], "{extra}");
+        let c = format!("{keys}{}", conf(v3, "", &i)).replace("secret", "wrong").replace("sesame", "wrong");
+        n.configure(1, &c);
+        n.run(100_000);
+        assert_eq!(n.state(0), [], "{extra}");
+    }
+}
+
+#[test]
+fn non_broadcast() {
+    // Unicast only, and a hub with spokes.
+    let hub = |k: &str| conf(false, "neighbor 10.0.1.2;neighbor 10.0.1.3", &["lo:0", &format!("eth:0:{k};priority 9")]);
+    let spoke = |k: &str| conf(false, "neighbor 10.0.1.1 priority 9", &["lo:0", &format!("eth:0:{k};priority 0")]);
+    for k in ["network non-broadcast", "network point-to-multipoint non-broadcast", "network point-to-multipoint"] {
+        let mut n = Net::new(false);
+        for i in 0..3 {
+            n.router(&if i == 0 { hub(k) } else { spoke(k) });
+            n.iface(i, "lo", &[&lo(false, i + 1)]);
+        }
+        n.link(&[(0, "eth", "10.0.1.1/24"), (1, "eth", "10.0.1.2/24"), (2, "eth", "10.0.1.3/24")]);
+        n.run(150_000);
+        n.check_sync();
+        assert_eq!(n.state(0).iter().filter(|s| s.1 == Full).count(), 2, "{k}");
+        all_reach(&n, false);
+    }
+}
+
+#[test]
+fn unnumbered() {
+    let mut n = Net::new(false);
+    for i in 0..3 {
+        n.router(&conf(false, "", &["lo:0", "a:0:network point-to-point", "b:0:network point-to-point"]));
+        n.iface(i, "lo", &[&lo(false, i + 1)]);
+    }
+    n.link(&[(0, "a", "1.1.1.1/32"), (1, "a", "2.2.2.2/32")]);
+    n.link(&[(1, "b", "2.2.2.2/32"), (2, "b", "3.3.3.3/32")]);
+    n.link(&[(0, "b", "1.1.1.1/32"), (2, "a", "3.3.3.3/32")]);
+    n.run(60_000);
+    n.check_sync();
+    all_reach(&n, false);
+    assert_eq!(n.metric(0, "2.2.2.2/32"), Some(1));
+}
+
+#[test]
+fn restart_with_old_lsas_about() {
+    both(|v3| {
+        let mut n = chain(v3, &[("", &["lo:0", "right:0"]), ("", &["lo:0", "left:0", "right:0"]), ("", &["lo:0", "left:0"])]);
+        n.run(100_000);
+        let seq = |n: &Net| n.nodes[2].e.areas[&0].db.0.iter().find(|(k, _)| k.adv == 0x01010101).unwrap().1.hdr().seq();
+        let before = seq(&n);
+        // r1 comes back without memory, its old LSAs are still at r3.
+        let old = std::mem::replace(&mut n.nodes[0].e, ospf::engine::Engine::new(v3, rib_api::VrfId::DEFAULT, n.now, 1_700_000_000_000, 5));
+        drop(old);
+        n.nodes[0].e.set_auto_rid(0x01010101);
+        n.nodes[0].fib.clear();
+        let c = n.nodes[0].conf.clone();
+        n.configure(0, &c);
+        for l in n.nodes[0].links.clone().into_values() {
+            n.set_info(0, l);
+        }
+        n.run(100_000);
+        assert!(seq(&n) > before);
+        n.check_sync();
+        all_reach(&n, v3);
+    });
+}
+
+#[test]
+fn aging_and_refresh() {
+    both(|v3| {
+        let mut n = chain(v3, &[("", &["lo:0", "right:0"]), ("", &["lo:0", "left:0"])]);
+        n.run(4 * 3600 * 1000);
+        all_reach(&n, v3);
+        n.check_sync();
+        let age = n.nodes[1].e.areas[&0].db.0.values().map(|l| l.age(n.now)).max().unwrap();
+        assert!(age <= 1810, "{age}");
+        assert!(n.nodes[1].e.stats.spf_runs < 20);
+        // Silence: the other side's LSAs do not live longer than an hour.
+        n.set_up(0, false, true);
+        n.run(3700 * 1000);
+        assert!(!n.nodes[1].e.areas[&0].db.0.keys().any(|k| k.adv == 0x01010101));
+    });
+}
+
+#[test]
+fn sequence_wrap() {
+    let mut n = chain(false, &[("", &["lo:0", "right:0"]), ("", &["lo:0", "left:0"])]);
+    n.run(60_000);
+    let k = (ospf::lsa::Scope::Area(0), ospf::lsa::LsaKey { kind: 1, id: 0x01010101, adv: 0x01010101 });
+    let l = n.nodes[0].e.lsa(&k).unwrap().clone();
+    let last = ospf::lsa::build(false, k.1, 2, ospf::lsa::MAX_SEQ, 0, l.body());
+    n.nodes[0].e.install(k, last, true);
+    n.nodes[0].e.flood(k, None);
+    n.run(5_000);
+    // Something changes, and there is no number left.
+    let c = conf(false, "", &["lo:0:cost 9", "right:0"]);
+    n.configure(0, &c);
+    n.run(30_000);
+    assert_eq!(n.metric(1, "1.1.1.1/32"), Some(10));
+    assert!(n.nodes[1].e.lsa(&k).unwrap().hdr().seq() < 0);
+    n.check_sync();
+}
+
+#[test]
+fn lossy_random_networks() {
+    both(|v3| {
+        for seed in 1..40u64 {
+            let mut r = igp::timer::Rng::new(seed);
+            let count = 9;
+            let mut n = Net::new(v3);
+            // Cost by interface number; everything in the backbone.
+            let ifs: Vec<String> = (0..12).map(|i| format!("e{i}:0:cost {}{}", 1 + r.u32() % 20, if i % 2 == 0 { ";network point-to-point" } else { "" })).collect();
+            let mut ifs: Vec<&str> = ifs.iter().map(|s| s.as_str()).collect();
+            ifs.push("lo:0");
+            for i in 0..count {
+                n.router(&conf(v3, "", &ifs));
+                n.iface(i, "lo", &[&lo(v3, i + 1)]);
+            }
+            let mut used = vec![[0usize; 2]; count];
+            let mut nets = vec![];
+            for k in 0..15 {
+                let lan = k % 2;
+                let members = if lan == 1 { 2 + r.u32() as usize % 3 } else { 2 };
+                let mut m: BTreeSet<usize> = BTreeSet::new();
+                if k > 0 && k < count {
+                    m.insert(k);
+                    m.insert(r.u32() as usize % k);
+                }
+                while m.len() < members {
+                    m.insert(r.u32() as usize % count);
+                }
+                if m.iter().any(|i| used[*i][lan] >= 6) {
+                    continue;
+                }
+                let e: Vec<(usize, String, String)> = m
+                    .iter()
+                    .map(|i| {
+                        used[*i][lan] += 1;
+                        (*i, format!("e{}", (used[*i][lan] - 1) * 2 + lan), a(v3, k + 1, i + 1))
+                    })
+                    .collect();
+                let l = n.link(&e.iter().map(|x| (x.0, x.1.as_str(), x.2.as_str())).collect::<Vec<_>>());
+                n.links[l].loss = 150;
+                nets.push(l);
+            }
+            n.run(300_000);
+            for round in 0..6 {
+                let l = nets[r.u32() as usize % nets.len()];
+                let up = n.links[l].up;
+                n.set_up(l, !up, round % 2 == 0 && up);
+                if !up {
+                    n.set_up(l, true, false);
+                }
+                n.run(r.u32() as u64 % 60_000);
+            }
+            n.links.iter_mut().for_each(|l| l.loss = 0);
+            n.run(200_000);
+            n.check_sync();
+            verify(&n, v3, count);
+        }
+    });
+}
+
+/// Compare with Floyd-Warshall over the links that are up.
+fn verify(n: &Net, v3: bool, count: usize) {
+    const INF: u32 = 1 << 30;
+    let mut d = vec![vec![INF; count]; count];
+    (0..count).for_each(|i| d[i][i] = 0);
+    for l in n.links.iter().filter(|l| l.up) {
+        for (i, x) in &l.ends {
+            for (j, _) in l.ends.iter().filter(|e| e.0 != *i) {
+                let c = n.nodes[*i].e.ifs.values().find(|f| f.ifindex == *x).unwrap().cost;
+                d[*i][*j] = d[*i][*j].min(c);
+            }
+        }
+    }
+    for k in 0..count {
+        for i in 0..count {
+            for j in 0..count {
+                d[i][j] = d[i][j].min(d[i][k] + d[k][j]);
+            }
+        }
+    }
+    for i in 0..count {
+        for j in 0..count {
+            let got = n.metric(i, &lo(v3, j + 1));
+            // A loopback costs 0 (version 3) or, as in FRR, 0 in version 2 as well.
+            let want = (d[i][j] < INF).then_some(d[i][j]);
+            assert_eq!(got, want, "r{} to r{}: {:?}", i + 1, j + 1, n.state(i));
+            if i != j && want.is_some() {
+                assert_eq!(n.deliver_to(i, ip(&lo(v3, j + 1))), BTreeSet::from([j]));
+            }
+        }
+    }
 }

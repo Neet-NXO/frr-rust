@@ -81,7 +81,7 @@ impl Engine {
         if self.abr {
             flags |= R_B;
         }
-        if self.asbr && kind != AreaKind::Stub || self.abr && kind == AreaKind::Nssa {
+        if (self.asbr || !self.translating.is_empty()) && kind != AreaKind::Stub || self.abr && kind == AreaKind::Nssa {
             flags |= R_E;
         }
         if self.ifs.values().any(|f| f.vlink.is_some_and(|v| v.0 == area) && f.full().next().is_some()) {
@@ -479,6 +479,7 @@ impl Engine {
             self.asbr = asbr;
             self.dirty = true;
         }
+        self.translating.retain(|a| nssa.contains(a));
         let mut want = Wanted::new();
         let mut global: BTreeMap<Prefix, Ext> = ext.clone();
         for area in &nssa {
@@ -545,12 +546,15 @@ impl Engine {
     fn translate(&mut self, area: u32) -> BTreeMap<Prefix, Ext> {
         let mut out: BTreeMap<Prefix, Ext> = BTreeMap::new();
         let elected = self.abr && self.elected(area);
-        if elected {
-            self.translating.insert(area);
-        } else {
+        if elected != self.translating.contains(&area) {
+            // It makes us an AS boundary router.
+            self.dirty = true;
+        }
+        if !elected {
             self.translating.remove(&area);
             return out;
         }
+        self.translating.insert(area);
         let a = &self.areas[&area];
         let kind = if self.v3 { v3::NSSA } else { v2::NSSA };
         for (k, l) in a.db.of(kind) {
