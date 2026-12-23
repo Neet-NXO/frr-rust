@@ -208,7 +208,7 @@ impl Net {
                 Ctl::Start { peer, conf, sess, .. } => {
                     self.started.insert(peer, (*conf, *sess));
                 }
-                Ctl::Listen { .. } | Ctl::Rpki(_) => {}
+                Ctl::Listen { .. } | Ctl::Rpki { .. } => {}
                 Ctl::Stop { peer, .. } => {
                     self.started.remove(&peer);
                 }

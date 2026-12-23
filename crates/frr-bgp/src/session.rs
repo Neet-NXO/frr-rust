@@ -95,7 +95,7 @@ impl Default for Options {
 pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Event>, opt: Options) {
     let mut peers: HashMap<u16, Entry> = HashMap::new();
     let mut listeners: HashMap<Option<String>, Listener> = HashMap::new();
-    let mut rpki = tokio::task::JoinSet::new();
+    let mut rpki: HashMap<Option<String>, tokio::task::JoinSet<()>> = HashMap::new();
     let mut tasks = tokio::task::JoinSet::new();
     let (acc_tx, mut acc_rx) = mpsc::unbounded_channel::<Accepted>();
     loop {
@@ -131,12 +131,15 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                         }
                     }
                 }
-                Some(Ctl::Rpki(servers)) => {
-                    rpki.abort_all();
-                    for (i, (host, port)) in servers.into_iter().enumerate() {
-                        let tx = engine.clone();
-                        rpki.spawn(crate::rpki::client(i, host, port, move |u| tx.send(Event::Rpki(u)).is_ok()));
+                Some(Ctl::Rpki { run, conf }) => {
+                    // Dropping the old set ends its tasks.
+                    let mut set = tokio::task::JoinSet::new();
+                    for server in 0..conf.caches.len() {
+                        let (tx, vrf) = (engine.clone(), conf.vrf.clone());
+                        let emit = move |what| tx.send(Event::Rpki(crate::rpki::Update { vrf: vrf.clone(), run, server, what })).is_ok();
+                        set.spawn(crate::rpki::client(conf.clone(), server, emit));
                     }
+                    rpki.insert(conf.vrf, set);
                 }
                 Some(Ctl::Stop { peer, why, .. }) => {
                     if let Some(e) = peers.remove(&peer) {

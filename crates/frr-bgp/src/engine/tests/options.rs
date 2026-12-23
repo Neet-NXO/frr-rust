@@ -270,17 +270,61 @@ fn as_notation_and_names() {
 
 #[test]
 fn rpki_state_for_internal_neighbours() {
-    let mut n = net(&[11, 2], " address-family ipv4 unicast\n  neighbor 10.0.0.2 send-community extended rpki\n");
+    let mut n = net(&[11, 2], " address-family ipv4 unicast\n  neighbor 10.0.0.2 send-community extended rpki\nrpki\n rpki cache tcp a 323 preference 1\n");
     n.send(11, P, "");
     assert!(!n.adv(2, P).contains("ecomm"));
+    let rpki = |add| Event::Rpki(crate::rpki::Update { vrf: None, run: 1, server: 0, what: crate::rpki::What::Data { reset: true, add, del: vec![] } });
     let vrp = |asn| crate::rpki::Vrp { prefix: P.parse().unwrap(), max_len: 16, asn };
-    n.e.handle(Event::Rpki(crate::rpki::Update { server: 0, reset: true, add: vec![vrp(65011)], del: vec![] }));
+    n.e.handle(rpki(vec![vrp(65011)]));
     n.run();
     let valid = n.adv(2, P).to_string();
     assert!(valid.contains("ecomm"));
-    n.e.handle(Event::Rpki(crate::rpki::Update { server: 0, reset: true, add: vec![vrp(1)], del: vec![] }));
+    n.e.handle(rpki(vec![vrp(1)]));
     n.run();
     assert!(n.adv(2, P).contains("ecomm") && n.adv(2, P) != valid);
+    n.finish();
+}
+
+#[test]
+fn rpki_caches_by_vrf_and_commands() {
+    use crate::rpki::{Update, What};
+    const RPKI: &str = "rpki
+ rpki polling_period 100
+ rpki cache tcp 192.0.2.1 323 source 192.0.2.9 preference 2
+ rpki cache ssh rtr.example 22 user /key /hosts preference 1
+exit
+vrf red
+ rpki
+  rpki cache tcp 192.0.2.7 323 preference 1
+";
+    let mut n = net(&[11], RPKI);
+    let vrp = |p: &str, asn| crate::rpki::Vrp { prefix: p.parse().unwrap(), max_len: 24, asn };
+    let red = Some("red".to_string());
+    let up = |vrf: &Option<String>, run, server, add| Event::Rpki(Update { vrf: vrf.clone(), run, server, what: What::Data { reset: true, add, del: vec![] } });
+    assert_eq!(n.cmd("show rpki prefix-table"), "No connection to RPKI cache server.\n");
+    n.e.handle(up(&None, 1, 0, vec![vrp("10.0.0.0/8", 1), vrp("2001:db8::/20", 2)]));
+    n.e.handle(up(&red, 2, 0, vec![vrp("10.2.0.0/16", 3)]));
+    assert!(n.cmd("show rpki prefix-count").contains("IPv4 Prefixes: 1\nNumber of IPv6 Prefixes: 1"));
+    let row = format!("{:<40}    16 -  24   3", "10.2.0.0");
+    assert!(n.cmd("show rpki prefix-table vrf red").contains(&row), "{}", n.cmd("show rpki prefix-table vrf red"));
+    assert!(n.cmd("show rpki as-number 2").contains("2001::"));
+    assert!(n.cmd("show rpki prefix 10.9.0.0/16").contains("10.0.0.0"));
+    assert!(!n.cmd("show rpki prefix 10.9.0.0/16 5").contains("10.0.0.0"));
+    assert!(!n.cmd("show rpki prefix 10.9.0.0/25").contains("10.0.0.0"));
+    let o = n.cmd("show rpki cache-connection");
+    assert!(o.contains("group 2") && o.contains("192.0.2.1 323 pref 2 (connected)") && o.contains("rpki ssh cache rtr.example 22 pref 1\n"), "{o}");
+    assert!(n.cmd("show rpki cache-server").contains("source: 192.0.2.9"));
+    assert!(n.cmd("show rpki configuration json").contains("\"pollingPeriodSeconds\": 100"));
+    // What a stopped client still sends does not count.
+    n.cmd("rpki stop");
+    n.e.handle(up(&None, 1, 0, vec![vrp("10.0.0.0/8", 1)]));
+    assert_eq!(n.cmd("show rpki prefix-table"), "No connection to RPKI cache server.\n");
+    n.cmd("rpki start");
+    n.e.handle(up(&None, 3, 1, vec![vrp("10.0.0.0/8", 1)]));
+    assert!(n.cmd("show rpki cache-connection").contains("group 1"));
+    n.conf("vrf red\n no rpki");
+    assert_eq!(n.cmd("show rpki prefix-table vrf red"), "");
+    assert!(crate::config::Tree::parse("rpki\n rpki cache tcp a 0x3 preference 1").unwrap().compile().is_err());
     n.finish();
 }
 

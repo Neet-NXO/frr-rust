@@ -186,7 +186,7 @@ impl Engine {
             ..Default::default()
         };
         c.set_key(f, k);
-        c.rpki = c.prefix.map_or(0, |p| self.vrps.validate(&p, aspath::origin_as(&a.as_path)));
+        c.rpki = c.prefix.map_or(0, |q| self.vrps(p.inst).validate(&q, aspath::origin_as(&a.as_path)));
         c
     }
 
@@ -658,29 +658,66 @@ impl Engine {
         }
     }
 
+    pub fn vrps(&self, inst: usize) -> &crate::rpki::Vrps {
+        self.rpki.get(&self.insts[inst].conf.vrf).map_or(&NO_VRPS, |r| &r.vrps)
+    }
+
+    /// Start with the configured servers and without data.
+    pub(super) fn rpki_start(&mut self, vrf: &Option<String>) {
+        let Some(conf) = self.conf.rpki.iter().find(|r| r.vrf == *vrf).cloned() else { return };
+        self.rpki_run += 1;
+        let run = self.rpki_run;
+        self.rpki.insert(vrf.clone(), Rpki { vrps: crate::rpki::Vrps::new(&conf), conf: conf.clone(), run });
+        let _ = self.ctl.send(Ctl::Rpki { run, conf });
+    }
+
+    /// `rpki <start|stop|reset>`
+    pub(super) fn rpki_command(&mut self, what: &str, vrf: Option<String>) -> String {
+        let Some(r) = self.rpki.get_mut(&vrf) else { return "% RPKI is not configured\n".into() };
+        match what {
+            "start" if r.run != 0 => return String::new(),
+            "stop" => {
+                r.run = 0;
+                r.vrps = Default::default();
+                let _ = self.ctl.send(Ctl::Rpki { run: 0, conf: crate::rpki::Rpki::new(vrf.clone()) });
+            }
+            _ => self.rpki_start(&vrf),
+        }
+        self.revalidate(&vrf);
+        String::new()
+    }
+
     pub(super) fn rpki_update(&mut self, u: crate::rpki::Update) {
-        let server = u.server;
-        let changed = self.vrps.apply(u);
-        if self.vrps.connect(server) {
+        let Some(r) = self.rpki.get_mut(&u.vrf).filter(|r| r.run == u.run && u.run != 0) else { return };
+        let before = r.vrps.connected();
+        let changed = r.vrps.apply(u.server, u.what);
+        if !before && r.vrps.connected() {
             // Neighbours with `rpki strict` waited for this.
-            let ids: Vec<PeerId> = self.live_peers().filter(|p| p.conf.rpki_strict && p.sess.is_none()).map(|p| p.id).collect();
+            let ids: Vec<PeerId> = self
+                .live_peers()
+                .filter(|p| p.conf.rpki_strict && p.sess.is_none() && self.insts[p.inst].conf.vrf == u.vrf)
+                .map(|p| p.id)
+                .collect();
             for id in ids {
                 self.start_peer(id);
             }
         }
-        if !changed {
-            return;
+        if changed {
+            self.revalidate(&u.vrf);
         }
+    }
+
+    /// The data changed: apply policies that use it again.
+    pub(super) fn revalidate(&mut self, vrf: &Option<String>) {
+        let Some(i) = self.insts.iter().position(|i| i.conf.vrf == *vrf) else { return };
         let pol = self.conf.policies.clone();
         let uses = |m: &String| pol.uses(m, &|m| matches!(m, crate::policy::Match::Rpki(_)));
-        for tab in self.insts.iter_mut().flat_map(|i| i.tabs.iter_mut().flatten()) {
-            for g in tab.groups.iter_mut().filter(|g| g.uses_rpki()) {
-                g.mark_all();
-            }
+        for g in self.insts[i].tabs.iter_mut().flatten().flat_map(|t| t.groups.iter_mut()).filter(|g| g.uses_rpki()) {
+            g.mark_all();
         }
         self.mark();
         let mut todo = vec![];
-        for p in self.live_peers() {
+        for p in self.live_peers().filter(|p| p.inst == i) {
             for f in [Family::V4Unicast, Family::V6Unicast] {
                 if p.af(f).and_then(|a| a.rmap_in.as_ref()).is_some_and(uses) {
                     todo.push((p.id, f));

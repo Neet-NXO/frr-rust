@@ -76,7 +76,9 @@ impl Engine {
         match t[..] {
             ["show", "running-config"] => self.tree.to_text(),
             ["show", "memory"] | ["show", "bgp", "memory"] => self.show_memory(js),
-            ["show", "rpki", "prefix-table"] => format!("{} VRPs\n", self.vrps.len()),
+            ["show", "rpki", ref r @ ..] => self.show_rpki(r, js),
+            ["rpki", w @ ("start" | "stop" | "reset")] => self.rpki_command(w, None),
+            ["rpki", w @ ("start" | "stop" | "reset"), "vrf", v] => self.rpki_command(w, Some(v.to_string()).filter(|v| v != "default")),
             ["show", "bgp" | "ip", ref r @ ..] => {
                 let r = if t[1] == "ip" { r.get(1..).unwrap_or(&[]) } else { r };
                 self.show_bgp(r, js, cur)
@@ -84,6 +86,109 @@ impl Engine {
             ["clear", "bgp" | "ip", ref r @ ..] => {
                 let r = if t[1] == "ip" { r.get(1..).unwrap_or(&[]) } else { r };
                 self.clear(r)
+            }
+            _ => "% Unknown command\n".into(),
+        }
+    }
+
+    fn show_rpki(&self, r: &[&str], js: bool) -> String {
+        let (r, vrf) = match r {
+            [r @ .., "vrf", v] => (r, Some(v.to_string()).filter(|v| v != "default")),
+            _ => (r, None),
+        };
+        let out = |text: String, j: serde_json::Value| if js { serde_json::to_string_pretty(&j).unwrap() + "\n" } else { text };
+        let Some(s) = self.rpki.get(&vrf) else { return out(String::new(), json!({})) };
+        let c = &s.conf;
+        let mode = |x: &crate::rpki::Cache| if x.ssh.is_some() { "ssh" } else { "tcp" };
+        match r {
+            ["configuration"] => {
+                let n = c.caches.len();
+                let mut o = if n > 0 { format!("rpki is Enabled ({n} cache servers configured)\n") } else { "rpki is Disabled\n".into() };
+                if n > 0 {
+                    let _ = writeln!(o, "\tpolling period {}\n\tretry interval {}\n\texpire interval {}", c.polling, c.retry, c.expire);
+                }
+                return out(o, json!({
+                    "enabled": n > 0, "serversCount": n, "pollingPeriodSeconds": c.polling,
+                    "retryIntervalSeconds": c.retry, "expireIntervalSeconds": c.expire,
+                }));
+            }
+            ["cache-server"] => {
+                let mut o = String::new();
+                let mut l = vec![];
+                for x in &c.caches {
+                    let mut j = json!({ "mode": mode(x), "host": x.host, "port": x.port.to_string(), "preference": x.preference });
+                    if let Some(h) = &x.ssh {
+                        let known = h.known_hosts.as_deref().unwrap_or("");
+                        let _ = write!(o, "host: {}, port: {}, username: {}, server_hostkey_path: {known}, client_privkey_path: {}, preference: {}, protocol: ssh", x.host, x.port, h.user, h.key, x.preference);
+                        j["port"] = x.port.into();
+                        j["username"] = h.user.as_str().into();
+                        j["serverHostkeyPath"] = known.into();
+                        j["clientPrivkeyPath"] = h.key.as_str().into();
+                    } else {
+                        let _ = write!(o, "host: {} port: {}, preference: {}, protocol: tcp", x.host, x.port, x.preference);
+                    }
+                    if let Some(a) = x.source {
+                        let _ = write!(o, ", source: {a}");
+                        j["source"] = a.to_string().into();
+                    }
+                    o.push('\n');
+                    l.push(j);
+                }
+                return out(o, json!({ "servers": l }));
+            }
+            _ => {}
+        }
+        let Some(group) = s.vrps.group() else {
+            return out("No connection to RPKI cache server.\n".into(), json!({ "error": "No Connection to RPKI cache server." }));
+        };
+        let table = |v: Vec<crate::rpki::Vrp>, total: bool| {
+            let mut o = format!("{:<40} Prefix Length  Origin-AS\n", "Prefix");
+            let mut l = vec![];
+            let n6 = v.iter().filter(|x| x.prefix.addr.is_ipv6()).count();
+            for x in &v {
+                if js {
+                    l.push(json!({ "prefix": x.prefix.addr.to_string(), "prefixLenMin": x.prefix.len, "prefixLenMax": x.max_len, "asn": x.asn }));
+                } else {
+                    let _ = writeln!(o, "{:<40}   {:>3} - {:>3}   {}", x.prefix.addr.to_string(), x.prefix.len, x.max_len, self.asn(x.asn));
+                }
+            }
+            let mut j = json!({ "prefixes": l });
+            if total {
+                let _ = write!(o, "Number of IPv4 Prefixes: {}\nNumber of IPv6 Prefixes: {n6}\n", v.len() - n6);
+                j["ipv4PrefixCount"] = (v.len() - n6).into();
+                j["ipv6PrefixCount"] = n6.into();
+            }
+            out(o, j)
+        };
+        match r {
+            ["prefix-table"] => table(s.vrps.list(), true),
+            ["prefix-count"] => {
+                let v = s.vrps.list();
+                let n6 = v.iter().filter(|x| x.prefix.addr.is_ipv6()).count();
+                let n4 = v.len() - n6;
+                out(
+                    format!("Number of IPv4 Prefixes: {n4}\nNumber of IPv6 Prefixes: {n6}\n"),
+                    json!({ "ipv4PrefixCount": n4, "ipv6PrefixCount": n6 }),
+                )
+            }
+            ["as-number", a] => match crate::config::parse_as(a).or((*a == "0").then_some(0)) {
+                Some(a) => table(s.vrps.list().into_iter().filter(|x| x.asn == a).collect(), true),
+                None => "% Bad AS number\n".into(),
+            },
+            ["prefix", p, a @ ..] => {
+                let asn = a.first().map(|a| crate::config::parse_as(a).unwrap_or(0));
+                let Ok(p) = p.parse::<Prefix>() else { return "% Bad prefix\n".into() };
+                table(s.vrps.covering(&p).into_iter().filter(|x| x.max_len >= p.len && asn.is_none_or(|a| a == x.asn)).collect(), false)
+            }
+            ["cache-connection"] => {
+                let mut o = format!("Connected to group {group}\n");
+                let mut l = vec![];
+                for (i, x) in c.caches.iter().enumerate() {
+                    let up = s.vrps.is_connected(i);
+                    let _ = writeln!(o, "rpki {} cache {} {} pref {}{}", mode(x), x.host, x.port, x.preference, if up { " (connected)" } else { "" });
+                    l.push(json!({ "mode": mode(x), "host": x.host, "port": x.port.to_string(), "preference": x.preference, "state": if up { "connected" } else { "disconnected" } }));
+                }
+                out(o, json!({ "connectedGroup": group, "connections": l }))
             }
             _ => "% Unknown command\n".into(),
         }

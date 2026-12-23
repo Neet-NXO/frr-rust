@@ -1153,7 +1153,7 @@ impl Engine {
     }
 
     pub(super) fn view<'a>(&'a self, inst: usize, fam: Family, tab: &'a Tab) -> View<'a> {
-        View { fam, index: inst, inst: &self.insts[inst], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t: &tab.t, aggs: &tab.aggs, vrps: &self.vrps, insts: &self.insts, origins: &tab.origin }
+        View { fam, index: inst, inst: &self.insts[inst], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t: &tab.t, aggs: &tab.aggs, vrps: self.vrps(inst), insts: &self.insts, origins: &tab.origin }
     }
 
     pub(super) fn leave_groups(&mut self, id: PeerId, f: Family) {
@@ -1329,7 +1329,7 @@ impl Engine {
                     if !g.p.interval.is_zero() {
                         g.next = Some(now + g.p.interval);
                     }
-                    let v = View { fam: *f, index: *i, inst: &self.insts[*i], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t, aggs, vrps: &self.vrps, insts: &self.insts, origins: origin };
+                    let v = View { fam: *f, index: *i, inst: &self.insts[*i], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t, aggs, vrps: self.vrps(*i), insts: &self.insts, origins: origin };
                     jobs.push((v, g));
                 }
             }

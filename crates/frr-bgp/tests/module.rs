@@ -50,3 +50,14 @@ fn without_a_rib_the_reason_is_given() {
     assert!(matches!(&r[0], Err(CmdError::Failed(e)) if e.contains("RIB")), "{r:?}");
     assert!(i.command("show bgp summary", &mut vec![]).is_err());
 }
+
+#[test]
+fn rpki_belongs_to_bgp_also_in_a_vrf() {
+    let i = start();
+    let r = configure(&i, "vrf red\n rpki\n  rpki cache tcp 192.0.2.1 323 preference 1\n exit\n vni 5\nexit\nrpki\n rpki expire_interval 5\n rpki retry_interval 5");
+    let bad: Vec<_> = r.iter().enumerate().filter(|(_, r)| r.is_err()).map(|x| x.0).collect();
+    // The `vrf` line itself and the VNI belong to others.
+    assert_eq!(bad, [0, 3, 5], "{r:?}");
+    assert!(i.running_config().starts_with("vrf red\n rpki\n  rpki cache tcp 192.0.2.1 323 preference 1\n"), "{}", i.running_config());
+    i.stop(Stop::Shutdown);
+}

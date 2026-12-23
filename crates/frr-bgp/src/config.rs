@@ -483,7 +483,7 @@ pub struct Config {
     pub policies: std::sync::Arc<Policies>,
     /// Text form of the policies, to detect changes.
     pub policy_text: String,
-    pub rpki: Vec<(String, u16)>,
+    pub rpki: Vec<crate::rpki::Rpki>,
     pub bmp: Vec<(String, u16)>,
     pub notation: AsNotation,
 }
@@ -517,7 +517,7 @@ fn opens_block(l: &str, depth: usize) -> bool {
     if depth == 0 {
         matches!(t[..], ["router", "bgp", ..] | ["route-map", ..] | ["rpki", ..] | ["vrf", _] | ["interface", ..])
     } else {
-        matches!(t[..], ["address-family", ..] | ["bmp", "targets", ..])
+        matches!(t[..], ["address-family", ..] | ["bmp", "targets", ..] | ["rpki"])
     }
 }
 
@@ -555,6 +555,8 @@ fn key_len(t: &[&str]) -> usize {
         ["neighbor", _, "path-attribute", _, ..] => 4,
         ["neighbor", _, "capability" | "send-community" | "next-hop-self", ..] => t.len(),
         ["neighbor", _, "peer-group"] => 3,
+        ["rpki", "cache", ..] => t.iter().rposition(|x| *x == "source" || *x == "preference").map_or(t.len(), |i| i.min(5).max(4)),
+        ["rpki", ..] => 2,
         ["neighbor", ..] => 3,
         ["bgp", "router-id" | "cluster-id" | "coalesce-time" | "update-delay", ..] => 2,
         ["bgp", "graceful-restart", "restart-time" | "stalepath-time" | "select-defer-time" | "rib-stale-time", ..] => 3,
@@ -749,6 +751,12 @@ impl Tree {
 
     fn fits(&self, path: &[usize], t: &[&str]) -> bool {
         let top = &self.nodes[path[0]].line;
+        if path.len() == 1 && top.starts_with("vrf ") && matches!(t, ["rpki"]) {
+            return true;
+        }
+        if path.len() == 2 && self.nodes[path[0]].sub[path[1]].line.starts_with("bmp targets ") {
+            return matches!(t, ["bmp", "listener" | "connect" | "stats" | "monitor" | "import-vrf-view", ..] | ["bmp", "mirror"] | ["ip" | "ipv6", "access-list", _]);
+        }
         let global = matches!(
             t,
             ["router", ..]
@@ -811,14 +819,10 @@ impl Tree {
                     let asn = parse_as(asn).ok_or_else(|| e("bad AS number"))?;
                     c.instances.push(compile_instance(n, asn, vrf, &mut warn, &mut c.bmp)?);
                 }
-                ["rpki"] => {
-                    for s in &n.sub {
-                        match toks(&s.line)[..] {
-                            ["rpki", "cache", "tcp", h, port, ..] | ["rpki", "cache", h, port, ..] => {
-                                c.rpki.push((h.into(), port.parse().map_err(|_| e("bad port"))?))
-                            }
-                            _ => warn.push(s.line.clone()),
-                        }
+                ["rpki"] => c.rpki.push(compile_rpki(None, n)?),
+                ["vrf", v] => {
+                    for r in n.sub.iter().filter(|x| x.line == "rpki") {
+                        c.rpki.push(compile_rpki(Some(v.to_string()), r)?);
                     }
                 }
                 _ => {
@@ -996,6 +1000,44 @@ fn origin(s: &str) -> Result<u8, String> {
         "incomplete" => Ok(2),
         _ => Err("bad origin".into()),
     }
+}
+
+fn compile_rpki(vrf: Option<String>, n: &Node) -> Result<crate::rpki::Rpki, String> {
+    use crate::rpki::{Cache, Rpki, Ssh};
+    let mut r = Rpki::new(vrf);
+    let range = |v: &str, min: u32, max: u32| -> Result<u32, String> {
+        num(v).ok().filter(|x| (min..=max).contains(x)).ok_or(format!("'{v}' is not between {min} and {max}"))
+    };
+    for l in &n.sub {
+        let e = |m: String| format!("'{}': {m}", l.line);
+        let mut t = toks(&l.line);
+        match t[..] {
+            ["rpki", "polling_period", v] => r.polling = range(v, 1, 86400).map_err(e)?,
+            ["rpki", "expire_interval", v] => r.expire = range(v, 600, 172800).map_err(e)?,
+            ["rpki", "retry_interval", v] => r.retry = range(v, 1, 7200).map_err(e)?,
+            ["rpki", "cache", ..] => {
+                let mut option = |name: &str| {
+                    let i = t.iter().rposition(|x| *x == name).filter(|i| *i > 4 && i + 1 < t.len())?;
+                    let v = t[i + 1].to_string();
+                    t.drain(i..i + 2);
+                    Some(v)
+                };
+                let preference = option("preference").map_or(Ok(1), |v| range(&v, 1, 255)).map_err(e)? as u8;
+                let source = option("source").map(|v| v.parse()).transpose().map_err(|_| e("bad source address".into()))?;
+                let (host, port, ssh) = match t[2..] {
+                    ["ssh", h, p, user, key, ref k @ ..] if k.len() < 2 => {
+                        (h, p, Some(Ssh { user: user.into(), key: key.into(), known_hosts: k.first().map(|k| k.to_string()) }))
+                    }
+                    ["tcp", h, p] | [h, p] => (h, p, None),
+                    _ => return Err(e("incomplete".into())),
+                };
+                let port = num(port).map_err(e)?;
+                r.caches.push(Cache { host: host.into(), port, ssh, source, preference });
+            }
+            _ => return Err(e("unknown statement".into())),
+        }
+    }
+    Ok(r)
 }
 
 fn rpki_state(v: &str) -> Result<u8, String> {

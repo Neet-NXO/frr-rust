@@ -674,11 +674,11 @@ fn flap_damping() {
 
 #[test]
 fn rpki_changes_apply() {
-    let mut n = net(&[11, 12], " address-family ipv4 unicast\n neighbor 10.0.0.11 route-map R in\n neighbor 10.0.0.11 soft-reconfiguration inbound\nroute-map R deny 10\n match rpki invalid\nroute-map R permit 20\n match rpki valid\n set local-preference 200\nroute-map R permit 30\n");
+    let mut n = net(&[11, 12], " address-family ipv4 unicast\n neighbor 10.0.0.11 route-map R in\n neighbor 10.0.0.11 soft-reconfiguration inbound\nroute-map R deny 10\n match rpki invalid\nroute-map R permit 20\n match rpki valid\n set local-preference 200\nroute-map R permit 30\nrpki\n rpki cache tcp a 323 preference 1\n");
     n.send(11, P, "");
     assert_ne!(n.adv(12, P), "-");
     let vrp = |asn| crate::rpki::Vrp { prefix: P.parse().unwrap(), max_len: 16, asn };
-    let up = |add: Vec<_>, del: Vec<_>| Event::Rpki(crate::rpki::Update { server: 0, reset: false, add, del });
+    let up = |add: Vec<_>, del: Vec<_>| Event::Rpki(crate::rpki::Update { vrf: None, run: 1, server: 0, what: crate::rpki::What::Data { reset: false, add, del } });
     n.e.handle(up(vec![vrp(1)], vec![]));
     n.run();
     assert_eq!(n.adv(12, P), "-", "invalid");

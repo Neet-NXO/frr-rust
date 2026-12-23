@@ -49,7 +49,8 @@ fn ours(l: &ConfigLine) -> bool {
                 | ["mac", "access-list", ..]
                 | ["ip" | "ipv6", "prefix-list" | "access-list", ..]
         ),
-        RouteMap | Bgp | BgpAf | BgpVni | BgpSrv6 | Bmp | Rpki => true,
+        RouteMap | Bgp | BgpAf | BgpVni | BgpSrv6 | Bmp | Rpki | VrfRpki => true,
+        Vrf => l.words().1[..] == ["rpki"],
         _ => false,
     }
 }
@@ -186,7 +187,7 @@ impl Instance for Running {
 
     fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
         let w: Vec<&str> = line.split_whitespace().collect();
-        if !matches!(w[..], ["show" | "clear", "bgp", ..] | ["show" | "clear", "ip", "bgp", ..] | ["show", "rpki", ..]) {
+        if !matches!(w[..], ["show" | "clear", "bgp", ..] | ["show" | "clear", "ip", "bgp", ..] | ["show", "rpki", ..] | ["rpki", ..]) {
             return Err(CmdError::Unknown);
         }
         // Not while the output is written.

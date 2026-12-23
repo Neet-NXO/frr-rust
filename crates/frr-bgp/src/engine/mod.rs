@@ -138,8 +138,9 @@ pub enum Ctl {
     Stop { peer: PeerId, why: Notification, remove: bool },
     /// Accept connections in a VRF, or stop doing so.
     Listen { vrf: Option<String>, on: bool },
-    /// Use these RPKI cache servers (host, port) from now on.
-    Rpki(Vec<(String, u16)>),
+    /// Use these RPKI cache servers in a VRF from now on. `run` is part of
+    /// their updates.
+    Rpki { run: u32, conf: crate::rpki::Rpki },
 }
 
 /// Instance-wide settings a session needs.
@@ -190,6 +191,17 @@ pub struct AfCount {
     pub filtered: u32,
     pub eor: bool,
 }
+
+/// RPKI in one VRF.
+pub struct Rpki {
+    pub conf: crate::rpki::Rpki,
+    pub vrps: crate::rpki::Vrps,
+    /// The current clients. 0: stopped by command.
+    run: u32,
+}
+
+/// What instances without RPKI use.
+static NO_VRPS: std::sync::LazyLock<crate::rpki::Vrps> = std::sync::LazyLock::new(Default::default);
 
 pub struct Peer {
     pub id: PeerId,
@@ -384,7 +396,9 @@ pub struct Engine {
     /// Interfaces where we asked for router advertisements.
     advertise: BTreeSet<u32>,
     vrfs: HashMap<String, rib_api::VrfInfo>,
-    pub vrps: crate::rpki::Vrps,
+    /// RPKI data by VRF.
+    pub rpki: HashMap<Option<String>, Rpki>,
+    rpki_run: u32,
     dirty_since: Option<Instant>,
     hostname: String,
     stopping: bool,
@@ -444,7 +458,8 @@ impl Engine {
             routers: BTreeMap::new(),
             advertise: BTreeSet::new(),
             vrfs: HashMap::new(),
-            vrps: Default::default(),
+            rpki: HashMap::new(),
+            rpki_run: 0,
             dirty_since: None,
             hostname: String::new(),
             stopping: false,
@@ -616,9 +631,17 @@ impl Engine {
         self.hostname = new.hostname.clone().unwrap_or_else(|| {
             std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string()
         });
-        if old.rpki != new.rpki {
-            self.vrps = Default::default();
-            let _ = self.ctl.send(Ctl::Rpki(new.rpki.clone()));
+        let mut checked = vec![];
+        for r in &old.rpki {
+            if !new.rpki.iter().any(|n| n.vrf == r.vrf) {
+                self.rpki.remove(&r.vrf);
+                let _ = self.ctl.send(Ctl::Rpki { run: 0, conf: crate::rpki::Rpki::new(r.vrf.clone()) });
+                checked.push(r.vrf.clone());
+            }
+        }
+        for r in new.rpki.iter().filter(|r| !old.rpki.contains(r)) {
+            self.rpki_start(&r.vrf);
+            checked.push(r.vrf.clone());
         }
         // Instances keep their index for the lifetime of the process.
         for i in 0..self.insts.len() {
@@ -700,6 +723,9 @@ impl Engine {
         self.sync_leaks();
         self.subscribe();
         self.find_neighbours();
+        for v in checked {
+            self.revalidate(&v);
+        }
         self.regroup(&changed);
         self.mark();
     }
@@ -878,7 +904,7 @@ impl Engine {
         if p.conf.shutdown.is_some() || inst.conf.shutdown || !inst.vrf_ready || p.held.is_some() {
             return;
         }
-        if p.conf.rpki_strict && !self.vrps.connected() {
+        if p.conf.rpki_strict && !self.vrps(p.inst).connected() {
             return; // `rpki_update` starts the session
         }
         if self.bfd.is_some() && p.conf.bfd.as_ref().is_some_and(|b| b.strict) && !p.bfd.is_some_and(|b| b.1) {
