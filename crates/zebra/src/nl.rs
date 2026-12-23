@@ -10,6 +10,8 @@ pub const RTM_NEWNEXTHOP: u16 = 104;
 pub const RTM_DELNEXTHOP: u16 = 105;
 pub const RTM_GETNEXTHOP: u16 = 106;
 pub const NHA_ID: u16 = 1;
+/// In `RTA_METRICS`.
+pub const RTAX_MTU: u16 = 2;
 pub const NHA_GROUP: u16 = 2;
 pub const NHA_BLACKHOLE: u16 = 4;
 pub const NHA_OIF: u16 = 5;

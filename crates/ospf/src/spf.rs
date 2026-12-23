@@ -662,6 +662,7 @@ impl Engine {
             metric: if r.kind == Kind::E2 { r.cost2 } else { r.cost },
             tag: r.tag,
             src: None,
+            mtu: None,
         }
     }
 
