@@ -42,6 +42,10 @@ impl Filters {
         self.set(tables);
     }
 
+    pub fn active(&self) -> bool {
+        !self.last.is_empty()
+    }
+
     pub fn set(&mut self, tables: String) {
         if tables == self.last {
             return;

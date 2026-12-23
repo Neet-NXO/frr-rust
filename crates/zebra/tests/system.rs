@@ -1130,3 +1130,136 @@ fn srv6_vpn() {
     drop(_z);
     assert!(!sids().contains("seg6local") && !ip("link").contains("sr0"));
 }
+
+/// A router with a host (this namespace) on one side and two others that both
+/// answer for 99.0.0.1.
+fn two_ways() -> (Ns, Ns, Ns, Zebra, Handle) {
+    let (r, g1, g2) = (Ns::new(), Ns::new(), Ns::new());
+    r.cable("e0", "p1");
+    ip("addr add 10.1.0.2/24 dev e0");
+    ip("route add default via 10.1.0.1");
+    for (g, dev, there, addr) in [(&g1, "p2", "10.2.0.2/24", "10.2.0.1"), (&g2, "p3", "10.3.0.2/24", "10.3.0.1")] {
+        let tid = g.tid;
+        r.run(move || {
+            ip(&format!("link add {dev} type veth peer name e0 netns {tid}"));
+            ip(&format!("link set {dev} up"));
+        });
+        g.run(move || {
+            ip(&format!("addr add {there} dev e0"));
+            ip("link set e0 up");
+            ip(&format!("route add default via {addr}"));
+            ip("addr add 99.0.0.1/32 dev lo")
+        });
+    }
+    let (z, h) = run_there(&r, "ip forwarding\ninterface p1\n ip address 10.1.0.1/24\ninterface p2\n ip address 10.2.0.1/24\ninterface p3\n ip address 10.3.0.1/24\nip route 99.0.0.0/24 10.2.0.2");
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5000");
+    (r, g1, g2, z, h)
+}
+
+/// Packets to `dst` do not get to `to`.
+#[track_caller]
+fn blocked(to: &Ns, dst: &'static str) {
+    let tx = udp("10.1.0.2:0", None);
+    let rx = to.run(move || udp(dst, None));
+    rx.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    for _ in 0..5 {
+        let _ = tx.send_to(b"hello", dst);
+    }
+    assert!(rx.recv_from(&mut [0; 16]).is_err(), "{dst} was reached");
+}
+
+#[test]
+fn policy_routing() {
+    if !isolate() {
+        return;
+    }
+    let (r, g1, g2, z, h) = two_ways();
+    conf(&h, "nexthop-group G\n nexthop 10.3.0.2\npbr-map M seq 5\n match dst-ip 99.0.0.0/24\n match dst-port 5001\n match ip-protocol udp\n set nexthop-group G\n\
+        pbr-map M seq 6\n match src-ip 10.1.0.0/24\n match dst-port 5002\n match ip-protocol udp\n set nexthop 10.3.0.2\ninterface p1\n pbr-policy M");
+    reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5001");
+    reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5002");
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5000");
+    let rules = || r.run(|| ip("rule"));
+    assert!(rules().contains("305:	from all to 99.0.0.0/24 iif p1") && rules().contains("dport 5001 lookup 10000 proto zebra"), "{}", rules());
+    assert!(h.run("show pbr map").unwrap().contains("pbr-map M seq 5 rule 305"));
+
+    // A rule deleted by others returns.
+    r.run(|| ip("rule del prio 305"));
+    eventually("rule is back", || rules().contains("305:"));
+    // Without a usable next hop packets go the normal way.
+    r.run(|| ip("link set p3 down"));
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5001");
+    r.run(|| ip("link set p3 up"));
+    reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5001");
+
+    let c = h.run("show running-config").unwrap();
+    for x in ["nexthop-group G\n nexthop 10.3.0.2\nexit", "pbr-map M seq 5\n match dst-ip 99.0.0.0/24\n match ip-protocol 17\n match dst-port 5001\n set nexthop-group G\nexit", " pbr-policy M\n"] {
+        assert!(c.contains(x), "{x} in {c}");
+    }
+    conf(&h, "no pbr-map M seq 5");
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5001");
+    assert!(h.run("pbr-map M seq 6 match dst-port 0").is_err());
+    drop(z);
+    assert!(!rules().contains("zebra"));
+}
+
+#[test]
+fn flowspec() {
+    if !isolate() || !have("nftables", Command::new("nft").args(["add", "table", "inet", "probe"]).output().is_ok_and(|s| s.status.success())) {
+        return;
+    }
+    let (r, g1, g2, z, h) = two_ways();
+    let (c, _ev) = bgp(&h);
+    let rule = |port, actions| FlowRule {
+        ipv6: false,
+        matches: vec![FlowMatch::Destination(p("99.0.0.0/24")), FlowMatch::Protocol(vec![(17, 17)]), FlowMatch::DestinationPort(vec![(port, port)])],
+        actions,
+    };
+    let to = Some("10.3.0.2".parse().unwrap());
+    let every = |ipv6, port| FlowRule {
+        ipv6,
+        matches: vec![
+            FlowMatch::Source(p(if ipv6 { "2001:db8::/32" } else { "10.0.0.0/8" })), FlowMatch::Port(vec![(port, port), (6000, 6100)]), FlowMatch::SourcePort(vec![(1, 65535)]),
+            FlowMatch::Length(vec![(20, 1500)]), FlowMatch::Dscp(vec![(0, 63)]), FlowMatch::Fragment(vec![FragmentKind::NotFragment]),
+        ],
+        actions: FlowActions { rate_bytes: Some(0), ..Default::default() },
+    };
+    c.set_flows(VrfId::DEFAULT, vec![
+        rule(5001, FlowActions { rate_bytes: Some(0), ..Default::default() }),
+        rule(5002, FlowActions { redirect_to: to, ..Default::default() }),
+        // Goes on to the next one, which drops it.
+        rule(5003, FlowActions { redirect_to: to, set_dscp: Some(8), continue_: true, ..Default::default() }),
+        rule(5003, FlowActions { rate_packets: Some(0), ..Default::default() }),
+        rule(5004, FlowActions { rate_bytes: Some(1_000_000), rate_packets: Some(100_000), ..Default::default() }),
+        every(false, 5005),
+        every(true, 5005),
+        FlowRule { ipv6: false, matches: vec![FlowMatch::IcmpType(vec![(8, 8)]), FlowMatch::IcmpCode(vec![(0, 0)])], actions: FlowActions::default() },
+        FlowRule { ipv6: false, matches: vec![FlowMatch::TcpFlags(vec![(0x12, 0x02)])], actions: FlowActions::default() },
+        FlowRule { ipv6: false, matches: vec![FlowMatch::Fragment(vec![FragmentKind::DontFragment, FragmentKind::IsFragment, FragmentKind::First, FragmentKind::Last])], actions: FlowActions { continue_: true, ..Default::default() } },
+        FlowRule { ipv6: true, matches: vec![FlowMatch::IcmpType(vec![(128, 129)]), FlowMatch::Fragment(vec![FragmentKind::IsFragment, FragmentKind::First, FragmentKind::Last])], actions: FlowActions::default() },
+    ]).unwrap();
+    reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5002");
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5000");
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5004");
+    for d in ["99.0.0.1:5001", "99.0.0.1:5003", "99.0.0.1:5005"] {
+        blocked(&g1, d);
+        blocked(&g2, d);
+    }
+    drop(c);
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5001");
+    eventually("rules gone", || !r.run(|| ip("rule")).contains("zebra"));
+
+    if have_vrf() {
+        conf(&h, "vrf RED\n table 77\ninterface p3\n master RED\nip route 99.0.0.0/24 10.3.0.2 vrf RED");
+        let (c, _ev) = bgp(&h);
+        let red = VrfId(r.run(|| net_index("RED")));
+        c.set_flows(VrfId::DEFAULT, vec![rule(5001, FlowActions { redirect_vrf: Some(red), ..Default::default() })]).unwrap();
+        reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5001");
+        // The other direction arrives in the VRF.
+        c.set_flows(red, vec![FlowRule { ipv6: false, matches: vec![], actions: FlowActions { rate_bytes: Some(0), ..Default::default() } }]).unwrap();
+        eventually("filter in the VRF", || r.run(|| String::from_utf8(Command::new("nft").args(["list", "table", "inet", "frr_flowspec"]).output().unwrap().stdout).unwrap()).contains("iifname \"p3\" jump"));
+        reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5001");
+    }
+    drop(z);
+    assert!(!r.run(|| String::from_utf8(Command::new("nft").args(["list", "tables"]).output().unwrap().stdout).unwrap()).contains("frr"));
+}

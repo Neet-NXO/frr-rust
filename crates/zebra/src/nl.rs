@@ -39,6 +39,8 @@ pub const RTNLGRP_IPV4_IFADDR: u32 = 5;
 pub const RTNLGRP_IPV4_ROUTE: u32 = 7;
 pub const RTNLGRP_IPV6_IFADDR: u32 = 9;
 pub const RTNLGRP_IPV6_ROUTE: u32 = 11;
+pub const RTNLGRP_IPV4_RULE: u32 = 8;
+pub const RTNLGRP_IPV6_RULE: u32 = 19;
 pub const RTNLGRP_NEXTHOP: u32 = 32;
 
 const SOL_NETLINK: i32 = 270;

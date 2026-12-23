@@ -27,6 +27,8 @@ pub struct IfConf {
     pub df_pref: Option<u16>,
     /// Leads to the other VTEPs.
     pub uplink: bool,
+    /// Policy routing map for packets that arrive here.
+    pub pbr_policy: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +92,139 @@ pub struct Config {
     pub sids: BTreeMap<Prefix, StaticSid>,
     /// As written by the user; the segments' addresses decide.
     pub sid_locators: BTreeMap<Prefix, String>,
+    /// By name and sequence number.
+    pub pbr_maps: BTreeMap<(String, u32), PbrRule>,
+    pub nexthop_groups: BTreeMap<String, Vec<Hop>>,
+    /// First table for policy routing.
+    pub pbr_table: Option<u32>,
+}
+
+/// A next hop of policy routing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hop {
+    pub gateway: Option<IpAddr>,
+    pub ifname: Option<String>,
+    pub vrf: Option<String>,
+    pub weight: u8,
+    pub encap: Encap,
+    pub onlink: bool,
+    pub blackhole: bool,
+}
+
+impl Hop {
+    /// `[ADDRESS] [INTERFACE] [nexthop-vrf NAME] [label A/B] [weight N] [onlink]`
+    pub fn parse(w: &[&str]) -> Result<Hop, String> {
+        let mut h = Hop { gateway: None, ifname: None, vrf: None, weight: 1, encap: Encap::None, onlink: false, blackhole: false };
+        let mut i = 0;
+        while i < w.len() {
+            let arg = || w.get(i + 1).copied().ok_or(format!("'{}' needs a value", w[i]));
+            match w[i] {
+                "nexthop-vrf" => h.vrf = Some(check_name(arg()?)?),
+                "label" => h.encap = Encap::Mpls(parse_labels(arg()?)?),
+                "weight" => h.weight = arg()?.parse().ok().filter(|w| *w != 0).ok_or("invalid weight")?,
+                x => {
+                    match (x, x.parse::<IpAddr>()) {
+                        ("onlink", _) => h.onlink = true,
+                        ("blackhole" | "drop", _) if h.gateway.is_none() && h.ifname.is_none() => h.blackhole = true,
+                        (_, Ok(a)) if h.gateway.is_none() => h.gateway = Some(a),
+                        _ if h.ifname.is_none() => h.ifname = Some(check_name(x)?),
+                        _ => return Err(format!("unknown word '{x}'")),
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            i += 2;
+        }
+        if h.gateway.is_none() && h.ifname.is_none() && !h.blackhole {
+            return Err("gateway or interface missing".into());
+        }
+        Ok(h)
+    }
+}
+
+impl std::fmt::Display for Hop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut v: Vec<String> = vec![];
+        v.extend(self.blackhole.then(|| "blackhole".into()));
+        v.extend(self.gateway.map(|g| g.to_string()));
+        v.extend(self.ifname.clone());
+        v.extend(self.vrf.as_ref().map(|n| format!("nexthop-vrf {n}")));
+        if let Encap::Mpls(l) = &self.encap {
+            v.push(format!("label {}", crate::rib::fmt_labels(l)));
+        }
+        v.extend((self.weight != 1).then(|| format!("weight {}", self.weight)));
+        v.extend(self.onlink.then(|| "onlink".into()));
+        f.write_str(&v.join(" "))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PbrSet {
+    Nexthop(Hop),
+    Group(String),
+    Vrf(String),
+    /// Route as usual, in the VRF of the interface.
+    Unchanged,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PbrRule {
+    pub src: Option<Prefix>,
+    pub dst: Option<Prefix>,
+    pub proto: Option<u8>,
+    pub sport: Option<u16>,
+    pub dport: Option<u16>,
+    pub dscp: Option<u8>,
+    pub mark: Option<u32>,
+    pub set: Option<PbrSet>,
+}
+
+impl PbrRule {
+    pub fn render(&self) -> String {
+        let mut s = String::new();
+        let mut line = |what: &str, v: Option<String>| {
+            if let Some(v) = v {
+                let _ = writeln!(s, " {what} {v}");
+            }
+        };
+        line("match src-ip", self.src.map(|p| p.to_string()));
+        line("match dst-ip", self.dst.map(|p| p.to_string()));
+        line("match ip-protocol", self.proto.map(|p| p.to_string()));
+        line("match src-port", self.sport.map(|p| p.to_string()));
+        line("match dst-port", self.dport.map(|p| p.to_string()));
+        line("match dscp", self.dscp.map(|p| p.to_string()));
+        line("match mark", self.mark.map(|p| p.to_string()));
+        match &self.set {
+            Some(PbrSet::Nexthop(h)) => line("set nexthop", Some(h.to_string())),
+            Some(PbrSet::Group(g)) => line("set nexthop-group", Some(g.clone())),
+            Some(PbrSet::Vrf(v)) => line("set vrf", Some(v.clone())),
+            Some(PbrSet::Unchanged) => line("set vrf", Some("unchanged".into())),
+            None => {}
+        }
+        s
+    }
+}
+
+pub fn parse_protocol(s: &str) -> Result<u8, String> {
+    let known = [("icmp", 1), ("igmp", 2), ("tcp", 6), ("udp", 17), ("gre", 47), ("esp", 50), ("ah", 51), ("ipv6-icmp", 58), ("ospf", 89), ("pim", 103), ("vrrp", 112), ("sctp", 132)];
+    known.iter().find(|k| k.0 == s).map(|k| k.1).or_else(|| s.parse().ok()).filter(|p| *p != 0).ok_or(format!("unknown protocol '{s}'"))
+}
+
+pub fn parse_dscp(s: &str) -> Result<u8, String> {
+    let class = |s: &str| s.parse::<u8>().ok().filter(|n| *n < 8);
+    let v = match s.to_ascii_lowercase().as_str() {
+        "ef" => Some(46),
+        "voice-admit" => Some(44),
+        "lb" => Some(1),
+        x if x.starts_with("cs") => class(&x[2..]).map(|c| c * 8),
+        x if x.starts_with("af") && x.len() == 4 => match (class(&x[2..3]), class(&x[3..])) {
+            (Some(c @ 1..=4), Some(d @ 1..=3)) => Some(c * 8 + d * 2),
+            _ => None,
+        },
+        x => x.parse().ok().filter(|n| *n < 64),
+    };
+    v.ok_or(format!("invalid DSCP '{s}'"))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -120,6 +255,7 @@ impl Default for Config {
             vrfs: BTreeMap::new(), ifs: BTreeMap::new(), statics: vec![], forward4: None, forward6: None, via_default: true,
             lsps: BTreeMap::new(), label_block: None, l3vnis: BTreeMap::new(),
             locators: BTreeMap::new(), srv6_source: None, sids: BTreeMap::new(), sid_locators: BTreeMap::new(),
+            pbr_maps: BTreeMap::new(), nexthop_groups: BTreeMap::new(), pbr_table: None,
         }
     }
 }
@@ -341,6 +477,9 @@ impl Config {
             if let Some(p) = c.df_pref {
                 let _ = writeln!(s, " evpn mh es-df-pref {p}");
             }
+            if let Some(p) = &c.pbr_policy {
+                let _ = writeln!(s, " pbr-policy {p}");
+            }
             if c.uplink {
                 s.push_str(" evpn mh uplink\n");
             }
@@ -353,6 +492,19 @@ impl Config {
         }
         s.push_str("!\n");
         self.render_srv6(&mut s);
+        for (name, hops) in &self.nexthop_groups {
+            let _ = writeln!(s, "nexthop-group {name}");
+            for h in hops {
+                let _ = writeln!(s, " nexthop {h}");
+            }
+            s.push_str("exit\n!\n");
+        }
+        if let Some(t) = self.pbr_table {
+            let _ = writeln!(s, "pbr table range {t} 4294966272\n!");
+        }
+        for ((name, seq), r) in &self.pbr_maps {
+            let _ = writeln!(s, "pbr-map {name} seq {seq}\n{}exit\n!", r.render());
+        }
         for (vrf, vni) in self.l3vnis.iter().filter(|v| !self.vrfs.contains_key(v.0)) {
             let _ = writeln!(s, "vrf {vrf}\n vni {vni}\nexit-vrf\n!");
         }

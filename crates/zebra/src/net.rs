@@ -2,6 +2,7 @@
 //! that change them.
 
 use crate::nl::{self, Attrs, MsgBuf, NlError, NlSock};
+use crate::server::pbr::Rule;
 use rib_api::{Mac, NextHop, Prefix};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -435,6 +436,93 @@ pub fn set_port_learning(s: &mut NlSock, index: u32, learning: bool, suppress: b
             m.attr(IFLA_BRPORT_NEIGH_SUPPRESS, &[suppress as u8]);
         })
     })
+}
+
+const FRA_DST: u16 = 1;
+const FRA_SRC: u16 = 2;
+const FRA_IIFNAME: u16 = 3;
+const FRA_PRIORITY: u16 = 6;
+const FRA_FWMARK: u16 = 10;
+const FRA_TABLE: u16 = 15;
+const FRA_FWMASK: u16 = 16;
+const FRA_PROTOCOL: u16 = 21;
+const FRA_IP_PROTO: u16 = 22;
+const FRA_SPORT_RANGE: u16 = 23;
+const FRA_DPORT_RANGE: u16 = 24;
+const FRA_DSCP: u16 = 25;
+
+/// Add or delete a policy routing rule.
+pub fn rule(s: &mut NlSock, add: bool, r: &Rule) -> R {
+    let mut put = |new_dscp: bool| {
+        let len = |p: &Option<Prefix>| p.map_or(0, |p| p.len());
+        let tos = r.dscp.filter(|_| !new_dscp).map_or(0, |d| d << 2);
+        let t = if r.table < 256 { r.table as u8 } else { libc::RT_TABLE_COMPAT };
+        // struct fib_rule_hdr, with action FR_ACT_TO_TBL
+        let b = [nl::af(r.v6), len(&r.dst), len(&r.src), tos, t, 0, 0, 1, 0, 0, 0, 0];
+        let (ty, flags) = if add { (libc::RTM_NEWRULE, nl::NLM_F_CREATE | nl::NLM_F_EXCL) } else { (libc::RTM_DELRULE, 0) };
+        s.request(ty, flags, &b, |m| {
+            m.u32(FRA_PRIORITY, r.priority);
+            m.u32(FRA_TABLE, r.table);
+            m.attr(FRA_PROTOCOL, &[crate::rib::RTPROT_ZEBRA]);
+            for (t, p) in [(FRA_DST, r.dst), (FRA_SRC, r.src)] {
+                if let Some(p) = p.filter(|p| !p.is_default()) {
+                    m.ip(t, p.addr());
+                }
+            }
+            if !r.iif.is_empty() {
+                m.str(FRA_IIFNAME, &r.iif);
+            }
+            if r.proto != 0 {
+                m.attr(FRA_IP_PROTO, &[r.proto]);
+            }
+            for (t, p) in [(FRA_SPORT_RANGE, r.sport), (FRA_DPORT_RANGE, r.dport)] {
+                if let Some((a, b)) = p {
+                    m.attr(t, &[a.to_ne_bytes(), b.to_ne_bytes()].concat());
+                }
+            }
+            if let Some((v, mask)) = r.mark {
+                m.u32(FRA_FWMARK, v);
+                m.u32(FRA_FWMASK, mask);
+            }
+            if let (Some(d), true) = (r.dscp, new_dscp) {
+                m.attr(FRA_DSCP, &[d]);
+            }
+        })
+    };
+    // Older kernels only know the old type of service field, without the upper bits.
+    match put(true) {
+        Err(_) if r.dscp.is_some_and(|d| d < 8 || r.v6) => put(false),
+        x => x,
+    }
+}
+
+/// A rule of ours.
+pub fn parse_rule(b: &[u8]) -> Option<Rule> {
+    if b.len() < 12 {
+        return None;
+    }
+    let mut r = Rule { v6: b[0] == libc::AF_INET6 as u8, table: b[4] as u32, dscp: (b[3] != 0).then_some(b[3] >> 2), ..Default::default() };
+    let (mut proto, mut mark, mut mask) = (0, None, u32::MAX);
+    let range = |d: &[u8]| Some((nl::rd16(d, 0), nl::rd16(d, 2)));
+    for (t, d) in Attrs::after(b, 12) {
+        match t {
+            FRA_DST => r.dst = Some(Prefix::new(nl::get_ip(d)?, b[1])),
+            FRA_SRC => r.src = Some(Prefix::new(nl::get_ip(d)?, b[2])),
+            FRA_IIFNAME => r.iif = nl::get_str(d),
+            FRA_PRIORITY => r.priority = nl::rd32(d, 0),
+            FRA_FWMARK => mark = Some(nl::rd32(d, 0)),
+            FRA_FWMASK => mask = nl::rd32(d, 0),
+            FRA_TABLE => r.table = nl::rd32(d, 0),
+            FRA_PROTOCOL => proto = *d.first()?,
+            FRA_IP_PROTO => r.proto = *d.first()?,
+            FRA_SPORT_RANGE => r.sport = range(d),
+            FRA_DPORT_RANGE => r.dport = range(d),
+            FRA_DSCP => r.dscp = d.first().copied(),
+            _ => {}
+        }
+    }
+    r.mark = mark.filter(|m| *m != 0).map(|m| (m, mask));
+    (proto == crate::rib::RTPROT_ZEBRA).then_some(r)
 }
 
 /// Label and protocol of an MPLS route.
