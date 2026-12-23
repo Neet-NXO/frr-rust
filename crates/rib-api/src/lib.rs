@@ -1,7 +1,8 @@
 //! The contract between a routing protocol and the RIB.
 //!
-//! This crate has no dependencies, so a protocol can be built and tested
-//! against a mock [`RibClient`] without touching the kernel.
+//! A protocol can be built and tested against a mock [`RibClient`] without
+//! touching the kernel. The RIB may be in the same process or, with [`ipc`], in
+//! another one.
 //!
 //! Typical use by BGP:
 //!
@@ -20,6 +21,9 @@
 //! Only the best path (or ECMP set) goes into the RIB. Gateways are resolved
 //! by the RIB, recursively if asked, and re-resolved whenever the network
 //! changes: BGP must not re-submit routes because an IGP path moved.
+
+pub mod ipc;
+pub mod wire;
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -331,7 +335,7 @@ impl RouteAttrs {
 pub struct AttrsRef(u32);
 
 /// `attrs == None` withdraws the prefix.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RouteOp {
     pub prefix: Prefix,
     pub attrs: Option<AttrsRef>,
@@ -339,7 +343,7 @@ pub struct RouteOp {
 
 /// A self-contained list of route changes in one VRF, applied in order.
 /// 1 000 to 10 000 changes per batch is a good size.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RouteBatch {
     pub vrf: VrfId,
     attrs: Vec<RouteAttrs>,
@@ -664,6 +668,8 @@ pub enum RibEvent {
     LocatorGone { name: String },
     /// Another router on a link where advertisements are enabled.
     RouterNeighbor { ifindex: u32, addr: Ipv6Addr, mac: Option<Mac>, up: bool },
+    /// The RIB has ended or cannot be reached any more. Always the last event.
+    Closed,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -693,6 +699,11 @@ impl fmt::Display for RibClosed {
     }
 }
 impl std::error::Error for RibClosed {}
+
+/// Something that gives access to the RIB.
+pub trait RibService: Send + Sync {
+    fn connect(&self, proto: Proto, sink: EventSink) -> Result<Box<dyn RibClient>, RibClosed>;
+}
 
 /// A protocol's connection to the RIB. Calls are applied in order.
 /// Dropping it withdraws the protocol's routes.

@@ -11,10 +11,19 @@
 mod evpn;
 mod filter;
 mod mpls;
+mod flow;
 mod owned;
+pub mod pbr;
+mod ra;
+mod show_json;
+mod srv6;
+pub use srv6::SID_METRIC;
 
 use crate::config::*;
 use crate::dplane::{self, Batch, Done};
+use crate::fpm::{self, Export, Tap};
+use crate::json::{text, Json};
+use crate::obj;
 use crate::net::{self, *};
 use crate::nl::{self, Msg, Msgs, NlError, NlSock};
 use crate::rib::{self, Rib, RouteView, Topology};
@@ -23,7 +32,7 @@ use owned::*;
 use rib_api::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TryRecvError};
@@ -113,6 +122,7 @@ enum Cmd {
     Set(Proto, Set),
     Hold(Proto, Duration),
     Sweep(Proto),
+    Router(ra::Heard),
     Stop,
 }
 
@@ -131,6 +141,9 @@ enum Set {
     Mac(evpn::HostKey, Option<RemoteMac>),
     EsVteps(Esi, Option<Vec<IpAddr>>),
     EsDf(Esi, Option<bool>),
+    Sid(Ipv6Addr, Option<SidAction>),
+    Flows(u32, Option<Vec<FlowRule>>),
+    Advertise(u32, Option<()>),
 }
 
 #[derive(Default)]
@@ -142,6 +155,9 @@ struct Owners {
     macs: Owned<evpn::HostKey, RemoteMac>,
     es_vteps: Owned<Esi, Vec<IpAddr>>,
     es_df: Owned<Esi, bool>,
+    sids: Owned<Ipv6Addr, (Proto, SidAction)>,
+    flows: Owned<u32, Vec<FlowRule>>,
+    adv: Owned<u32, ()>,
 }
 
 /// What a protocol left behind for its next connection.
@@ -229,6 +245,12 @@ impl Handle {
     }
 }
 
+impl RibService for Handle {
+    fn connect(&self, proto: Proto, sink: EventSink) -> Result<Box<dyn RibClient>, RibClosed> {
+        Handle::connect(self, proto, sink)
+    }
+}
+
 struct Client {
     h: Handle,
     id: u64,
@@ -295,6 +317,15 @@ impl RibClient for Client {
     }
     fn set_es_df(&self, esi: Esi, df: bool) -> Result<(), RibClosed> {
         self.set(Set::EsDf(esi, Some(df)))
+    }
+    fn set_sid(&self, sid: Ipv6Addr, a: Option<SidAction>) -> Result<(), RibClosed> {
+        self.set(Set::Sid(sid, a))
+    }
+    fn set_flows(&self, vrf: VrfId, rules: Vec<FlowRule>) -> Result<(), RibClosed> {
+        self.set(Set::Flows(vrf.0, (!rules.is_empty()).then_some(rules)))
+    }
+    fn set_advertise(&self, ifindex: u32, on: bool) -> Result<(), RibClosed> {
+        self.set(Set::Advertise(ifindex, on.then_some(())))
     }
 }
 impl Client {
@@ -382,6 +413,8 @@ struct IfState {
     gone: Option<Instant>,
     /// Changes the kernel refused. Not tried again until something changes.
     failed: BTreeMap<String, String>,
+    /// Something has changed: forget the refusals at the next opportunity.
+    again: bool,
     /// Kernel switches as last set, with the ifindex.
     switches: HashMap<String, (u32, bool)>,
 }
@@ -425,6 +458,14 @@ struct Server {
     label_room: u32,
     holds: BTreeMap<Proto, Hold>,
     evpn: evpn::Evpn,
+    srv6: srv6::Srv6,
+    pbr: pbr::Pbr,
+    ra: ra::Ra,
+    /// The kernel has no MPLS, and that has been reported.
+    no_mpls: bool,
+    tap: Tap,
+    export: Option<Export>,
+    handle: Handle,
     /// Packet filters have to be written again.
     filters_dirty: bool,
     filters: filter::Filters,
@@ -474,11 +515,15 @@ impl Server {
         let (dp_tx, dp_rx) = channel();
         let dp_pid = dp.pid;
         // Must not keep the queue alive, or a lost RIB would not be noticed.
-        let h = handle;
+        let (h, h2) = (handle.clone(), handle);
         let start = opt.on_thread_start.clone();
+        let filters = filter::Filters::new(start.clone());
+        let tap = Tap::default();
+        ctl.tap = Some(tap.clone());
+        let t = tap.clone();
         let dp_thread = std::thread::Builder::new().name("dplane".into()).spawn(move || {
             (start.0)();
-            dplane::run(dp, dp_rx, |d| {
+            dplane::run(dp, dp_rx, &t, |d| {
                 let _ = h.send(Cmd::Done(d));
             })
         })?;
@@ -489,7 +534,7 @@ impl Server {
             net: Net::default(), net_dirty: true, conf: Config::default(), ifs: HashMap::new(), vrf_gone: HashMap::new(), speeds: HashMap::new(),
             rib: Rib::new(range), connected: HashSet::new(), statics: BTreeMap::new(),
             foreign: HashMap::new(), foreign_nh: HashMap::new(), touched: vec![],
-            clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), held_down: HashSet::new(), label_room: 0, holds: BTreeMap::new(), evpn: Default::default(), filters_dirty: false, filters: Default::default(), sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
+            clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), held_down: HashSet::new(), label_room: 0, holds: BTreeMap::new(), evpn: Default::default(), srv6: Default::default(), pbr: Default::default(), ra: Default::default(), no_mpls: false, handle: h2, tap, export: None, filters_dirty: false, filters, sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
             resync_at: None, foreign_audit_at: None, retry_at: None, retry_delay: RETRY, sweep_at: None,
             old_range: 1 - range, since_trim: 0,
         };
@@ -537,7 +582,7 @@ impl Server {
     fn run(&mut self) {
         let mut more = true;
         loop {
-            let timeout = if more { 0 } else { self.timeout() };
+            let timeout = if more || self.net_dirty { 0 } else { self.timeout() };
             let mut fds = [
                 libc::pollfd { fd: self.mon.raw(), events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: self.waker.fd, events: libc::POLLIN, revents: 0 },
@@ -566,7 +611,7 @@ impl Server {
             self.settle_rib();
             if self.filters_dirty && self.sweep_at.is_none() {
                 self.filters_dirty = false;
-                let t = self.evpn_filters();
+                let t = self.evpn_filters() + &self.flow_filters();
                 self.filters.set(t);
             }
             self.feed();
@@ -641,7 +686,9 @@ impl Server {
             }
             self.sweep_labels(false);
             self.sweep_evpn(false);
-            let filters = self.evpn_filters();
+            self.sweep_srv6(false);
+            self.sweep_rules(false);
+            let filters = self.evpn_filters() + &self.flow_filters();
             self.filters.start(filters);
             self.resync_at = Some(t);
         }
@@ -665,12 +712,12 @@ impl Server {
 
     fn stop(&mut self) {
         self.dp_tx = None;
-        // The kernel thread may be waiting for room in our queue.
-        while self.dp_thread.as_ref().is_some_and(|t| !t.is_finished()) {
-            let _ = self.rx.recv_timeout(Duration::from_millis(10));
-        }
         if let Some(t) = self.dp_thread.take() {
-            let _ = t.join();
+            self.wait_for(t);
+        }
+        self.stop_ra();
+        for (_, mut c) in std::mem::take(&mut self.clients) {
+            (c.sink)(RibEvent::Closed);
         }
         if !self.opt.retain {
             if let Ok(all) = dump_nexthops(&mut self.ctl) {
@@ -680,11 +727,21 @@ impl Server {
             }
             self.sweep_labels(true);
             self.sweep_evpn(true);
+            self.sweep_srv6(true);
+            self.sweep_rules(true);
             self.filters.stop();
             for i in std::mem::take(&mut self.own.protodown).iter().map(|p| *p.0) {
                 self.apply_protodown(i);
             }
         }
+    }
+
+    /// Wait for a thread that may in turn be waiting for room in our queue.
+    fn wait_for(&mut self, t: std::thread::JoinHandle<()>) {
+        while !t.is_finished() {
+            let _ = self.rx.recv_timeout(Duration::from_millis(5));
+        }
+        let _ = t.join();
     }
 
     /// Delete the next hop objects of the previous run, and so its routes.
@@ -765,6 +822,7 @@ impl Server {
                 };
                 (c.sink)(RibEvent::Labels { start, size });
             }
+            Cmd::Router(r) => self.on_router(r),
             Cmd::SetLabels(proto, l) => self.set_labels(proto, l),
             Cmd::Set(proto, s) => self.set(proto, s),
             Cmd::Hold(proto, time) => {
@@ -800,7 +858,10 @@ impl Server {
     fn set(&mut self, proto: Proto, s: Set) {
         let who = (proto, self.rib.generation(proto));
         match s {
-            Set::Fec(p, l) => if self.own.fecs.set(who, &p, l) {
+            // Without support in the kernel, routes with labels would fail, while
+            // those without still lead to the neighbor.
+            Set::Fec(p, l) => if l.is_some() && !self.mpls_ready() {
+            } else if self.own.fecs.set(who, &p, l) {
                 self.apply_fec(p);
             },
             Set::Policy(k, path) => if self.own.policies.set(who, &k, path) {
@@ -818,6 +879,14 @@ impl Server {
             Set::EsVteps(e, v) => if self.own.es_vteps.set(who, &e, v) {
                 self.apply_es_vteps(e);
             },
+            Set::Advertise(i, on) => {
+                if on.is_some() && !self.own.adv.owners(&i).contains(&proto) {
+                    self.tell_routers(proto, i);
+                }
+                self.net_dirty |= self.own.adv.set(who, &i, on);
+            }
+            Set::Flows(vrf, r) => self.net_dirty |= self.own.flows.set(who, &vrf, r),
+            Set::Sid(s, a) => self.net_dirty |= self.own.sids.set(who, &s, a.map(|a| (proto, a))),
             Set::EsDf(e, df) => self.filters_dirty |= self.own.es_df.set(who, &e, df),
         }
     }
@@ -867,6 +936,9 @@ impl Server {
         self.own.flood.purge(doomed).into_iter().for_each(|k| self.apply_flood(k));
         self.own.macs.purge(doomed).into_iter().for_each(|k| self.apply_mac(k));
         self.own.es_vteps.purge(doomed).into_iter().for_each(|k| self.apply_es_vteps(k));
+        self.net_dirty |= !self.own.sids.purge(doomed).is_empty();
+        self.net_dirty |= !self.own.flows.purge(doomed).is_empty();
+        self.net_dirty |= !self.own.adv.purge(doomed).is_empty();
         self.filters_dirty |= !self.own.es_df.purge(doomed).is_empty();
     }
 
@@ -888,6 +960,7 @@ impl Server {
         let routes = self.rib.selected(&sub.redistribute);
         let Some(c) = self.clients.get_mut(&id) else { return };
         let old = std::mem::replace(&mut c.sub, sub);
+        let locators = c.sub.locators && !old.locators;
         let evpn = c.sub.evpn && !old.evpn;
         if c.sub.vrfs && !old.vrfs {
             self.sent_vrfs.values().for_each(|v| (c.sink)(RibEvent::Vrf(v.clone())));
@@ -900,6 +973,9 @@ impl Server {
         self.update_redistribution();
         if evpn {
             self.evpn_subscribe(id);
+        }
+        if locators {
+            self.locators_subscribe(id);
         }
     }
 
@@ -945,6 +1021,10 @@ impl Server {
             for e in ev {
                 match e {
                     Event::Neigh(n, add) => self.on_neigh(n, add),
+                    Event::Rule => {
+                        self.pbr.check = true;
+                        self.net_dirty = true;
+                    }
                     Event::PortVlans => {
                         self.evpn.vlans_dirty = true;
                         self.net_dirty = true;
@@ -999,7 +1079,7 @@ impl Server {
                 s.last_down = Some(now());
             }
             s.gone = None;
-            s.failed.clear();
+            s.again = true;
         }
         self.vrf_gone.remove(&l.name);
         self.net.links.insert(l.index, l);
@@ -1048,7 +1128,8 @@ impl Server {
         if table == libc::RT_TABLE_MAIN as u32 {
             return Some(0);
         }
-        self.net.links.values().find(|l| l.is_vrf() && l.table == table).map(|l| l.index)
+        let vrf = self.net.links.values().find(|l| l.is_vrf() && l.table == table).map(|l| l.index);
+        vrf.or_else(|| self.pbr.tables().find(|t| t.0 == table).map(|t| t.1))
     }
 
     fn on_route(&mut self, r: KRoute, replaced: bool) {
@@ -1087,6 +1168,8 @@ impl Server {
         if rib::is_our_rtprot(r.proto) {
             if r.metric == rib::KERNEL_METRIC {
                 self.touched.push((vrf, r.prefix));
+            } else if r.metric == srv6::SID_METRIC && vrf == 0 {
+                self.sid_touched(r.prefix);
             }
             return;
         }
@@ -1182,6 +1265,9 @@ impl Server {
         }
         self.sync_net();
         self.resync_evpn();
+        self.resync_srv6();
+        self.pbr.check = true;
+        self.sync_pbr();
 
         let nhs = dump_nexthops(&mut self.ctl)?;
         let ids: HashSet<u32> = nhs.iter().map(|n| n.id).collect();
@@ -1200,6 +1286,7 @@ impl Server {
 
         let mut tables: HashMap<u32, u32> = self.net.links.values().filter(|l| l.is_vrf()).map(|l| (l.table, l.index)).collect();
         tables.insert(libc::RT_TABLE_MAIN as u32, 0);
+        tables.extend(self.pbr.tables());
         let mut ours: FastMap<u32, PrefixTable> = Default::default();
         let mut foreign = vec![];
         let sweeping = self.sweep_at.is_some();
@@ -1379,7 +1466,19 @@ impl Server {
         }
         self.connected = connected;
         self.sync_statics();
+        self.sync_srv6();
+        self.sync_pbr();
+        self.sync_ra();
+        self.sync_fpm();
+        // Written only if the text has changed.
+        self.filters_dirty |= self.own.flows.iter().next().is_some() || self.filters.active();
         self.announce(gone);
+    }
+
+    /// The other router on a link, if there is just one.
+    fn router_on(&self, ifindex: u32) -> Option<IpAddr> {
+        let mut r = self.ra.routers.keys().filter(|r| r.0 == ifindex);
+        r.next().filter(|_| r.next().is_none()).map(|r| r.1.into())
     }
 
     fn sync_statics(&mut self) {
@@ -1485,6 +1584,10 @@ impl Server {
     /// Make the system as configured. Does one round; the resulting events
     /// lead to the next.
     fn reconcile(&mut self) {
+        for s in self.ifs.values_mut().filter(|s| s.again) {
+            s.again = false;
+            s.failed.clear();
+        }
         for (name, table) in &self.conf.vrfs {
             if self.net.by_name(name).is_none() && !self.vrf_gone.contains_key(name) {
                 let s = self.ifs.entry(name.clone()).or_default();
@@ -1681,6 +1784,24 @@ impl Server {
                 });
                 if n == self.conf.statics.len() { Err("no such route".into()) } else { Ok(()) }
             }
+            ["fpm", "address", a, rest @ ..] => {
+                let port = match rest {
+                    [] => Some(fpm::PORT),
+                    ["port", p] => p.parse().ok().filter(|p| *p != 0),
+                    _ => return Err(CmdError::Unknown),
+                };
+                match (a.parse::<IpAddr>(), port) {
+                    (Ok(a), Some(p)) => {
+                        self.conf.fpm = Some((a, p).into());
+                        Ok(())
+                    }
+                    _ => Err("expected: fpm address ADDRESS [port (1-65535)]".into()),
+                }
+            }
+            ["no", "fpm", "address", ..] => {
+                self.conf.fpm = None;
+                Ok(())
+            }
             ["mpls", "lsp", rest @ ..] if !rest.is_empty() => self.configure_lsp(true, rest),
             ["no", "mpls", "lsp", rest @ ..] if !rest.is_empty() => self.configure_lsp(false, rest),
             ["mpls", "label", "dynamic-block", a, b] => match (a.parse(), b.parse()) {
@@ -1696,6 +1817,34 @@ impl Server {
                 self.conf.label_block = None;
                 Ok(())
             }
+            ["pbr-map", name, "seq", n, "no", rest @ ..] => self.configure_pbr(name, n, false, rest),
+            ["pbr-map", name, "seq", n, rest @ ..] => self.configure_pbr(name, n, true, rest),
+            ["no", "pbr-map", name, "seq", n] => self.configure_pbr(name, n, false, &[]),
+            ["no", "pbr-map", name] => {
+                self.conf.pbr_maps.retain(|k, _| k.0 != *name);
+                Ok(())
+            }
+            ["nexthop-group", name, "no", rest @ ..] => self.configure_nexthop_group(name, false, rest),
+            ["nexthop-group", name, rest @ ..] => self.configure_nexthop_group(name, true, rest),
+            ["no", "nexthop-group", name] => self.configure_nexthop_group(name, false, &[]),
+            ["pbr", "table", "range", a, _] => {
+                self.conf.pbr_table = Some(a.parse().ok().filter(|t| *t >= pbr::FIRST_TABLE).ok_or("invalid table")?);
+                Ok(())
+            }
+            ["no", "pbr", "table", "range", ..] => {
+                self.conf.pbr_table = None;
+                Ok(())
+            }
+            ["segment-routing"] => Ok(()),
+            ["segment-routing", "srv6", rest @ ..] => match rest.iter().position(|x| *x == "no") {
+                Some(i) => self.configure_srv6(false, &[&rest[..i], &rest[i + 1..]].concat()),
+                None => self.configure_srv6(true, rest),
+            },
+            ["segment-routing", "no", rest @ ..] | ["no", "segment-routing", rest @ ..] => match rest {
+                [] => self.configure_srv6(false, &[]),
+                ["srv6", rest @ ..] => self.configure_srv6(false, rest),
+                _ => Err(CmdError::Unknown),
+            },
             ["ip", "forwarding"] | ["no", "ip", "forwarding"] => {
                 let on = w[0] != "no";
                 sysctl("net/ipv4/ip_forward", on)?;
@@ -1717,10 +1866,10 @@ impl Server {
         }
     }
 
-    /// Forget earlier refusals.
+    /// Try again what was refused earlier.
     fn retry(&mut self, name: &str) {
         if let Some(s) = self.ifs.get_mut(name) {
-            s.failed.clear();
+            s.again = true;
         }
     }
 
@@ -1760,7 +1909,7 @@ impl Server {
         let ctl = &mut self.ctl;
         let c = self.conf.ifs.entry(name.clone()).or_default();
         let s = self.ifs.entry(name.clone()).or_default();
-        s.failed.clear();
+        s.again = true;
         let text = |e: NlError| e.to_string();
         let r: Result<(), String> = match w {
             ["type", k @ ..] => parse_kind(k).and_then(|k| {
@@ -1832,6 +1981,18 @@ impl Server {
                 }
                 Ok(())
             }
+            ["ipv6", "nd", rest @ ..] | ["no", "ipv6", "nd", rest @ ..] => match c.nd.configure(w[0] != "no", rest) {
+                Some(r) => r,
+                None => return Err(CmdError::Unknown),
+            },
+            ["pbr-policy", m] => {
+                c.pbr_policy = Some(m.to_string());
+                Ok(())
+            }
+            ["no", "pbr-policy", ..] => {
+                c.pbr_policy = None;
+                Ok(())
+            }
             ["master", m] => check_name(m).map(|m| c.master = Some(m)),
             ["no", "master" | "vrf", ..] => {
                 c.master = None;
@@ -1867,9 +2028,33 @@ impl Server {
         r.map_err(CmdError::Failed)
     }
 
+    fn sync_fpm(&mut self) {
+        if self.export.as_ref().map(|e| e.to) == self.conf.fpm {
+            return;
+        }
+        self.export = None;
+        if let Some(to) = self.conf.fpm {
+            match Export::start(to, self.tap.clone(), self.opt.on_thread_start.clone()) {
+                Ok(e) => self.export = Some(e),
+                Err(e) => crate::log!("FPM: {e}"),
+            }
+        }
+    }
+
+    fn json_fpm(&self) -> Json {
+        let Some(e) = &self.export else { return obj! { "configured" => false } };
+        obj! {
+            "configured" => true, "address" => text(&e.to.ip()), "port" => e.to.port() as u32, "connected" => e.feed.connected(),
+            "connections" => e.feed.connects.load(Ordering::Relaxed), "messagesSent" => e.feed.messages.load(Ordering::Relaxed),
+        }
+    }
+
     fn show(&self, w: &[&str]) -> Result<String, CmdError> {
         use std::fmt::Write;
         let mut s = String::new();
+        if let [w @ .., "json"] = w {
+            return self.show_json(w);
+        }
         match w {
             ["running-config"] => return Ok(self.conf.render()),
             ["interface", "brief"] => {
@@ -1924,7 +2109,7 @@ impl Server {
                     let _ = writeln!(s, "vrf {n} table {t} inactive");
                 }
             }
-            ["nexthop-group", ..] => return Ok(self.rib.show_groups(&|i| self.net.vrf_name(i))),
+            ["nexthop-group", ..] => return Ok(self.rib.show_groups(&|i| self.net.name(i))),
             ["memory"] | ["zebra"] => {
                 let r = self.rib.stats();
                 let _ = writeln!(s, "IPv4 prefixes          {}", r.routes4);
@@ -1936,7 +2121,17 @@ impl Server {
                 let _ = writeln!(s, "Waiting for the kernel {}", r.queued + self.in_flight);
                 let _ = writeln!(s, "Failed installations   {}", self.rib.failed);
             }
+            ["fpm", "status" | "counters"] => match &self.export {
+                None => s += "FPM is not configured\n",
+                Some(e) => {
+                    let _ = writeln!(s, "FPM {} {}", e.to, if e.feed.connected() { "connected" } else { "not connected" });
+                    let _ = writeln!(s, "Connections   {}\nMessages sent {}", e.feed.connects.load(Ordering::Relaxed), e.feed.messages.load(Ordering::Relaxed));
+                }
+            },
             ["evpn", rest @ ..] => return self.show_evpn(rest),
+            ["pbr", rest @ ..] => return self.show_pbr(rest),
+            ["ipv6", "nd", "ra-interfaces", ..] => return Ok(self.show_ra()),
+            ["segment-routing", "srv6", rest @ ..] => return self.show_srv6(rest),
             ["mpls", "table"] => return Ok(self.show_mpls()),
             ["label-table"] => {
                 let _ = writeln!(s, "Dynamic labels: {} to {}", self.pool.dynamic.0, self.pool.dynamic.1);
@@ -1960,8 +2155,15 @@ impl Server {
             }
             w = rest;
         }
+        let mut json = false;
+        if let [rest @ .., "json"] = w {
+            (json, w) = (true, rest);
+        }
         let name = |i: u32| self.net.name(i);
-        let view = |want: &dyn Fn(&Prefix, Proto) -> bool| self.rib.view(vrf, |p, r| p.is_ipv6() == v6 && want(p, r), &name);
+        let view = |want: &dyn Fn(&Prefix, Proto) -> bool| {
+            let v = self.rib.view(vrf, |p, r| p.is_ipv6() == v6 && want(p, r), &name, json);
+            RouteView { vrf: json.then(|| (vrf, self.net.vrf_name(vrf), self.sent_vrfs.get(&vrf).map_or(254, |v| v.table))), ..v }
+        };
         Reply::Routes(match w {
             [] => view(&|_, _| true),
             ["summary"] => {
@@ -1971,6 +2173,12 @@ impl Server {
                     let e = n.entry(v.paths[&r.path].0).or_default();
                     e.0 += 1;
                     e.1 += (r.mark == '*') as usize;
+                }
+                if json {
+                    let one = |(p, (a, b)): (&Proto, &(usize, usize))| obj! { "type" => p.name(), "rib" => *a, "fib" => *b };
+                    let sum = |f: fn(&(usize, usize)) -> usize| n.values().map(f).sum::<usize>();
+                    let j = obj! { "routes" => n.iter().map(one).collect::<Vec<_>>(), "routesTotal" => sum(|x| x.0), "routesTotalFib" => sum(|x| x.1) };
+                    return Reply::Text(Ok(format!("{j}\n")));
                 }
                 let mut s = format!("{:<12}{:>10}{:>10}\n", "Source", "Routes", "FIB");
                 for (p, (a, b)) in n {
@@ -2031,6 +2239,8 @@ enum Event {
     Neigh(KNeigh, bool),
     /// Something about a bridge port has changed.
     PortVlans,
+    /// One of our policy routing rules is gone.
+    Rule,
     Link(Link),
     LinkGone(u32),
     Addr(u32, Addr),
@@ -2047,6 +2257,7 @@ fn parse_event(m: &Msg, our_pid: u32) -> Option<Event> {
     let ours = m.pid == our_pid;
     Some(match m.ty {
         libc::RTM_NEWNEIGH | libc::RTM_DELNEIGH => Event::Neigh(parse_neigh(m.body)?, m.ty == libc::RTM_NEWNEIGH),
+        libc::RTM_DELRULE => parse_rule(m.body).map(|_| Event::Rule)?,
         libc::RTM_NEWLINK if m.body.first() == Some(&(libc::AF_BRIDGE as u8)) => Event::PortVlans,
         libc::RTM_NEWLINK => Event::Link(parse_link(m.body)?),
         libc::RTM_DELLINK => Event::LinkGone(parse_link(m.body)?.index),

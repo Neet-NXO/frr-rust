@@ -11,6 +11,7 @@ pub mod host;
 pub mod logging;
 pub mod remote;
 pub mod server;
+pub mod services;
 pub mod session;
 pub mod tree;
 

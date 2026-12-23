@@ -9,6 +9,6 @@
 | `crates/zebra` | Linux 接口、IP、VRF 与内核路由 |
 | `crates/module-api` | 协议作为模块运行所需的接口：启动、停止、配置、命令、日志 |
 | `crates/filter` | 各协议共用的 prefix-list、access-list、route-map、key chain |
-| `crates/frr` | 单进程主程序 `frr` 与命令行 `vtysh` |
+| `crates/frr` | 主程序 `frr`（守护进程加各协议子进程） 与命令行 `vtysh` |
 
 构建与测试：`cargo build --release`、`cargo test --workspace`。

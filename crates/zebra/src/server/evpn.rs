@@ -756,6 +756,77 @@ impl Server {
     }
 }
 
+impl Server {
+    pub(super) fn json_evpn(&self, w: &[&str]) -> Result<Json, CmdError> {
+        let vni = |v: &str| if v == "all" { Ok(None) } else { v.parse::<u32>().map(Some).map_err(|_| CmdError::from("invalid VNI")) };
+        // With "all" there is one more level.
+        let by_vni = |only: Option<u32>, all: BTreeMap<u32, Vec<(String, Json)>>, count: &str, name: &str| {
+            let one = |v: Vec<(String, Json)>| obj! { count => v.len(), name => Json::Object(v) };
+            match only {
+                Some(n) => one(all.into_iter().find(|a| a.0 == n).map_or(vec![], |a| a.1)),
+                None => Json::map(all.into_iter().map(|(n, v)| (n.to_string(), one(v)))),
+            }
+        };
+        let mut all: BTreeMap<u32, Vec<(String, Json)>> = BTreeMap::new();
+        Ok(match w {
+            [] | ["vni"] => Json::map(self.evpn.vnis.iter().map(|(n, v)| {
+                let i = &v.info;
+                let mut j = obj! {
+                    "vni" => *n, "type" => if i.l3 { "L3" } else { "L2" }, "vxlanIf" => self.net.name(v.vxlan),
+                    "numMacs" => self.evpn.hosts.keys().filter(|h| h.0 == *n).count() + self.evpn.fdb_set.keys().filter(|h| h.0 == *n).count(),
+                    "numArpNd" => self.evpn.hosts.iter().filter(|h| h.0 .0 == *n).map(|h| h.1.ips.len()).sum::<usize>() + self.evpn.neigh_set.keys().filter(|h| h.0 == *n).count(),
+                    "numRemoteVteps" => self.own.flood.iter().filter(|f| f.0 .0 == *n).count(),
+                    "tenantVrf" => self.net.vrf_name(i.vrf.0), "state" => if i.up { "Up" } else { "Down" },
+                };
+                if i.svi != 0 {
+                    j.put("sviIf", self.net.name(i.svi));
+                }
+                (n.to_string(), j)
+            })),
+            ["mac", "vni", v] => {
+                for ((vni, mac), h) in &self.evpn.hosts {
+                    let j = obj! { "type" => "local", "intf" => self.net.name(h.port), "sticky" => h.sticky, "localSequence" => h.seq };
+                    all.entry(*vni).or_default().push((fmt_mac(mac), j));
+                }
+                for (vni, mac) in self.evpn.fdb_set.keys() {
+                    let Some(r) = self.remote_of(*vni, *mac) else { continue };
+                    let mut j = obj! { "type" => "remote", "remoteSequence" => r.seq };
+                    match &r.dest {
+                        MacDest::Vtep(a) => j.put("remoteVtep", text(&a)),
+                        MacDest::Segment(e) => j.put("remoteEs", fmt_esi(e)),
+                    }
+                    all.entry(*vni).or_default().push((fmt_mac(mac), j));
+                }
+                by_vni(vni(v)?, all, "numMacs", "macs")
+            }
+            ["arp-cache" | "neigh", "vni", v] => {
+                for ((vni, mac), h) in &self.evpn.hosts {
+                    all.entry(*vni).or_default().extend(h.ips.keys().map(|ip| (ip.to_string(), obj! { "type" => "local", "mac" => fmt_mac(mac) })));
+                }
+                for ((vni, ip), (_, mac, _)) in &self.evpn.neigh_set {
+                    all.entry(*vni).or_default().push((ip.to_string(), obj! { "type" => "remote", "mac" => fmt_mac(mac) }));
+                }
+                by_vni(vni(v)?, all, "numArpNd", "neighbors")
+            }
+            ["es", ..] => {
+                let mut v: BTreeMap<Esi, Json> = BTreeMap::new();
+                for g in self.evpn.segments.values() {
+                    let df = self.own.es_df.get(&g.esi).is_none_or(|d| *d);
+                    v.insert(g.esi, obj! {
+                        "esi" => fmt_esi(&g.esi), "accessPort" => self.net.name(g.ifindex), "up" => g.up, "dfPreference" => g.df_preference as u32, "designatedForwarder" => df,
+                    });
+                }
+                for (e, a) in self.own.es_vteps.iter() {
+                    let vteps = a.iter().map(text).collect::<Vec<_>>();
+                    v.entry(*e).or_insert_with(|| obj! { "esi" => fmt_esi(e) }).put("vteps", vteps);
+                }
+                Json::Array(v.into_values().collect())
+            }
+            _ => return Err("expected: show evpn [vni | mac vni (N|all) | arp-cache vni (N|all) | es] json".into()),
+        })
+    }
+}
+
 fn segment_of(s: &BTreeMap<Esi, SegmentInfo>, port: u32) -> Option<Esi> {
     s.values().find(|s| s.ifindex == port).map(|s| s.esi)
 }

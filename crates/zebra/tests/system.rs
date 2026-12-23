@@ -79,10 +79,28 @@ fn conf(h: &Handle, lines: &str) {
     }
 }
 
+/// Through a socket if ZEBRA_TEST_IPC is set, as from another process.
+fn connect(h: &Handle, proto: Proto, sink: EventSink) -> Box<dyn RibClient> {
+    if std::env::var_os("ZEBRA_TEST_IPC").is_none() {
+        return h.connect(proto, sink).unwrap();
+    }
+    // The socket lives as long as the RIB: the service ends with the process.
+    let (path, server) = serve(h);
+    std::mem::forget(server);
+    ipc::connect(&path, proto, sink).unwrap()
+}
+
+fn serve(h: &Handle) -> (std::path::PathBuf, wire::Acceptor) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!("rib-{}-{}.sock", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let _ = std::fs::remove_file(&path);
+    let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    (path, ipc::serve(l, std::sync::Arc::new(h.clone()), std::sync::Arc::new(|| {})).unwrap())
+}
+
 fn bgp(h: &Handle) -> (Box<dyn RibClient>, Receiver<RibEvent>) {
     let (tx, rx) = channel();
-    let c = h.connect(Proto::Bgp, Box::new(move |e| drop(tx.send(e)))).unwrap();
-    (c, rx)
+    (connect(h, Proto::Bgp, Box::new(move |e| drop(tx.send(e)))), rx)
 }
 
 fn p(s: &str) -> Prefix {
@@ -355,7 +373,7 @@ fn graceful_restart() {
     let conf_before = z.handle().run("show running-config").unwrap();
     // The client outlives the service, so that nothing is withdrawn.
     drop(z);
-    assert!(c.flush(None).is_err());
+    eventually("the end is known", || c.flush(None).is_err());
     assert!(route("20.0.0.0/8").contains("bgp"));
 
     let z = Zebra::start(Options { graceful: Duration::from_secs(2), ..opt }).unwrap();
@@ -493,8 +511,9 @@ fn converges_after_chaos() {
             // Next hops can be on lines of their own.
             ip(a).replace("\n\t", " ").lines().map(|l| {
                 let w: Vec<&str> = l.split_whitespace().collect();
-                let at = w.iter().position(|w| *w == "via").unwrap_or_else(|| panic!("no gateway: {l}"));
-                (p(w[0]), format!("{} {}", w[0], w[at..at + 4].join(" ")))
+                // Without a gateway while its group is being replaced.
+                let at = w.iter().position(|w| *w == "via").unwrap_or(w.len());
+                (p(w[0]), format!("{} {}", w[0], w[at..].iter().take(4).copied().collect::<Vec<_>>().join(" ")))
             }).collect::<Vec<_>>()
         }).collect::<Vec<_>>();
         got.sort();
@@ -685,6 +704,7 @@ fn mpls_vpn() {
     assert!(c.contains("mpls lsp 2000 10.0.1.1 implicit-null") && c.contains(" mpls enable"), "{c}");
 
     // Left over from a crash.
+    core.run(|| std::fs::write("/proc/sys/net/mpls/platform_labels", "10000").unwrap());
     core.run(|| ip("-f mpls route add 3000 via inet 10.0.1.1 dev c0 proto 186"));
     drop((_c, hc));
     let (_c, _) = core.run(self::start);
@@ -698,8 +718,7 @@ fn net_index(name: &str) -> u32 {
 
 fn client(h: &Handle, proto: Proto) -> (Box<dyn RibClient>, Receiver<RibEvent>) {
     let (tx, rx) = channel();
-    let c = h.connect(proto, Box::new(move |e| drop(tx.send(e)))).unwrap();
-    (c, rx)
+    (connect(h, proto, Box::new(move |e| drop(tx.send(e)))), rx)
 }
 
 /// Wait for a certain event.
@@ -1060,4 +1079,458 @@ fn raw_frame(dev: &str, f: &[u8]) {
         assert_eq!(n, f.len() as isize);
         libc::close(fd);
     }
+}
+
+/// An L3VPN over SRv6, with micro-segments on one side and a transit segment.
+#[test]
+fn srv6_vpn() {
+    if !isolate() || !have_v6() || !have_vrf() {
+        return;
+    }
+    let far = Ns::new();
+    far.cable("a0", "b0");
+    let (_z, h) = start();
+    conf(&h, "ipv6 forwarding\nvrf RED\n table 10\ninterface r0\n type dummy\n ip address 192.168.1.1/24\n ipv6 address 2001:db8:1::1/64\n master RED\n\
+        interface a0\n ipv6 address 2001:db8::1/64\nipv6 route fc00:0:2::/48 2001:db8::2\n\
+        segment-routing\n srv6\n  encapsulation\n   source-address 2001:db8::1\n  locators\n   locator MAIN\n    prefix fc00:0:1::/48 block-len 32 node-len 16 func-bits 16\n    behavior usid");
+    let (_f, hf) = run_there(&far, "ipv6 forwarding\nvrf RED\n table 10\ninterface r0\n type dummy\n ip address 192.168.2.1/24\n ipv6 address 2001:db8:2::1/64\n master RED\n\
+        interface b0\n ipv6 address 2001:db8::2/64\nipv6 route fc00:0:1::/48 2001:db8::1\n\
+        segment-routing\n srv6\n  locators\n   locator MAIN\n    prefix fc00:0:2::/64 block-len 40 node-len 24");
+    let (c, ev) = bgp(&h);
+    let (cf, evf) = bgp(&hf);
+    for x in [&c, &cf] {
+        x.subscribe(Subscription { locators: true, ..Default::default() }).unwrap();
+    }
+    event(&ev, "locator", |e| matches!(e, RibEvent::Locator(l) if l.usid && l.prefix == p("fc00:0:1::/48") && (l.block_len, l.node_len, l.func_len) == (32, 16, 16)));
+    event(&evf, "locator", |e| matches!(e, RibEvent::Locator(l) if !l.usid && (l.block_len, l.node_len) == (40, 24)));
+
+    let (vrf, vrf_far) = (VrfId(net_index("RED")), VrfId(far.run(|| net_index("RED"))));
+    let v6 = |a: &str| a.parse::<std::net::Ipv6Addr>().unwrap();
+    c.set_sid(v6("fc00:0:1:e000::"), Some(SidAction::EndDt46(vrf))).unwrap();
+    cf.set_sid(v6("fc00:0:2::44"), Some(SidAction::EndDt4(vrf_far))).unwrap();
+    cf.set_sid(v6("fc00:0:2::66"), Some(SidAction::EndDt6(vrf_far))).unwrap();
+    cf.set_sid(v6("fc00:0:2::1"), Some(SidAction::End)).unwrap();
+    let sids = || ip("-6 route show table main");
+    eventually("SID", || sids().contains("fc00:0:1:e000::/64  encap seg6local action End.DT46 vrftable 10 dev RED proto bgp metric 10"));
+    eventually("SIDs there", || far.run(|| ip("-6 route show table main")).matches("seg6local").count() == 3);
+
+    let route = |c: &dyn RibClient, vrf, segs: &[&str], prefix: &str| {
+        let mut b = RouteBatch::new(vrf);
+        let s = Segments::new(&segs.iter().map(|s| s.parse().unwrap()).collect::<Vec<_>>()).unwrap();
+        let n = NextHop { vrf: Some(VrfId::DEFAULT), ..NextHop::interface(0) }.with_encap(Encap::Srv6(s));
+        let a = b.attrs(RouteAttrs::new(NextHopGroup::new(vec![n], true), 200));
+        b.add(p(prefix), a);
+        c.submit(b).unwrap();
+    };
+    // The first one goes through a transit segment on the same router.
+    route(&*c, vrf, &["fc00:0:2::1", "fc00:0:2::44"], "192.168.2.0/24");
+    route(&*c, vrf, &["fc00:0:2::66"], "2001:db8:2::/64");
+    route(&*cf, vrf_far, &["fc00:0:1:e000::"], "192.168.1.0/24");
+    route(&*cf, vrf_far, &["fc00:0:1:e000::"], "2001:db8:1::/64");
+    reaches(Some("RED"), "192.168.1.1:0", &far, Some("RED"), "192.168.2.1:5000");
+    reaches(Some("RED"), "[2001:db8:1::1]:0", &far, Some("RED"), "[2001:db8:2::1]:5000");
+    assert!(h.run("show segment-routing srv6 locator").unwrap().contains("MAIN"));
+
+    // Deleted by others, lost with the VRF, and withdrawn.
+    ip("-6 route del fc00:0:1:e000::/64 metric 10");
+    eventually("back", || sids().contains("End.DT46"));
+    conf(&h, "segment-routing\n srv6\n  static-sids\n   sid fc00:0:1::/48 locator MAIN behavior uN\n   sid fc00:0:1:fe00::/64 locator MAIN behavior uDT6 vrf RED");
+    eventually("static", || sids().contains("fc00:0:1::/48  encap seg6local action End flavors next-csid lblen 32 nflen 16 dev sr0"));
+    c.set_sid(v6("fc00:0:1:e001::"), Some(SidAction::EndX { gateway: "2001:db8::2".parse().unwrap(), ifindex: net_index("a0") })).unwrap();
+    eventually("adjacency", || sids().contains("fc00:0:1:e001::/64  encap seg6local action End.X nh6 2001:db8::2 "));
+    c.set_sid(v6("fc00:0:1:e002::"), Some(SidAction::EndDt4(VrfId::DEFAULT))).unwrap();
+    event(&ev, "refused", |e| matches!(e, RibEvent::SidFailed { sid, .. } if *sid == v6("fc00:0:1:e002::")));
+    conf(&h, "no vrf RED");
+    eventually("gone with the VRF", || !sids().contains("DT"));
+    let r = h.run("show running-config").unwrap();
+    assert!(r.contains("   locator MAIN\n    prefix fc00:0:1::/48 block-len 32 node-len 16 func-bits 16\n    behavior usid\n") && r.contains("behavior uDT6 vrf RED"), "{r}");
+    conf(&h, "segment-routing\n srv6\n  locators\n   no locator MAIN");
+    event(&ev, "locator gone", |e| matches!(e, RibEvent::LocatorGone { .. }));
+    drop(_z);
+    assert!(!sids().contains("seg6local") && !ip("link").contains("sr0"));
+}
+
+/// A router with a host (this namespace) on one side and two others that both
+/// answer for 99.0.0.1.
+fn two_ways() -> (Ns, Ns, Ns, Zebra, Handle) {
+    let (r, g1, g2) = (Ns::new(), Ns::new(), Ns::new());
+    r.cable("e0", "p1");
+    ip("addr add 10.1.0.2/24 dev e0");
+    ip("route add default via 10.1.0.1");
+    for (g, dev, there, addr) in [(&g1, "p2", "10.2.0.2/24", "10.2.0.1"), (&g2, "p3", "10.3.0.2/24", "10.3.0.1")] {
+        let tid = g.tid;
+        r.run(move || {
+            ip(&format!("link add {dev} type veth peer name e0 netns {tid}"));
+            ip(&format!("link set {dev} up"));
+        });
+        g.run(move || {
+            ip(&format!("addr add {there} dev e0"));
+            ip("link set e0 up");
+            ip(&format!("route add default via {addr}"));
+            ip("addr add 99.0.0.1/32 dev lo")
+        });
+    }
+    let (z, h) = run_there(&r, "ip forwarding\ninterface p1\n ip address 10.1.0.1/24\ninterface p2\n ip address 10.2.0.1/24\ninterface p3\n ip address 10.3.0.1/24\nip route 99.0.0.0/24 10.2.0.2");
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5000");
+    (r, g1, g2, z, h)
+}
+
+/// Packets to `dst` do not get to `to`.
+#[track_caller]
+fn blocked(to: &Ns, dst: &'static str) {
+    let tx = udp("10.1.0.2:0", None);
+    let rx = to.run(move || udp(dst, None));
+    rx.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    for _ in 0..5 {
+        let _ = tx.send_to(b"hello", dst);
+    }
+    assert!(rx.recv_from(&mut [0; 16]).is_err(), "{dst} was reached");
+}
+
+#[test]
+fn policy_routing() {
+    if !isolate() {
+        return;
+    }
+    let (r, g1, g2, z, h) = two_ways();
+    conf(&h, "nexthop-group G\n nexthop 10.3.0.2\npbr-map M seq 5\n match dst-ip 99.0.0.0/24\n match dst-port 5001\n match ip-protocol udp\n set nexthop-group G\n\
+        pbr-map M seq 6\n match src-ip 10.1.0.0/24\n match dst-port 5002\n match ip-protocol udp\n set nexthop 10.3.0.2\ninterface p1\n pbr-policy M");
+    reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5001");
+    reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5002");
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5000");
+    let rules = || r.run(|| ip("rule"));
+    assert!(rules().contains("305:	from all to 99.0.0.0/24 iif p1") && rules().contains("dport 5001 lookup 10000 proto zebra"), "{}", rules());
+    assert!(h.run("show pbr map").unwrap().contains("pbr-map M seq 5 rule 305"));
+
+    // A rule deleted by others returns.
+    r.run(|| ip("rule del prio 305"));
+    eventually("rule is back", || rules().contains("305:"));
+    // Without a usable next hop packets go the normal way.
+    r.run(|| ip("link set p3 down"));
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5001");
+    r.run(|| ip("link set p3 up"));
+    reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5001");
+
+    let c = h.run("show running-config").unwrap();
+    for x in ["nexthop-group G\n nexthop 10.3.0.2\nexit", "pbr-map M seq 5\n match dst-ip 99.0.0.0/24\n match ip-protocol 17\n match dst-port 5001\n set nexthop-group G\nexit", " pbr-policy M\n"] {
+        assert!(c.contains(x), "{x} in {c}");
+    }
+    conf(&h, "no pbr-map M seq 5");
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5001");
+    assert!(h.run("pbr-map M seq 6 match dst-port 0").is_err());
+    drop(z);
+    assert!(!rules().contains("zebra"));
+}
+
+#[test]
+fn flowspec() {
+    if !isolate() || !have("nftables", Command::new("nft").args(["add", "table", "inet", "probe"]).output().is_ok_and(|s| s.status.success())) {
+        return;
+    }
+    let (r, g1, g2, z, h) = two_ways();
+    let (c, _ev) = bgp(&h);
+    let rule = |port, actions| FlowRule {
+        ipv6: false,
+        matches: vec![FlowMatch::Destination(p("99.0.0.0/24")), FlowMatch::Protocol(vec![(17, 17)]), FlowMatch::DestinationPort(vec![(port, port)])],
+        actions,
+    };
+    let to = Some("10.3.0.2".parse().unwrap());
+    let every = |ipv6, port| FlowRule {
+        ipv6,
+        matches: vec![
+            FlowMatch::Source(p(if ipv6 { "2001:db8::/32" } else { "10.0.0.0/8" })), FlowMatch::Port(vec![(port, port), (6000, 6100)]), FlowMatch::SourcePort(vec![(1, 65535)]),
+            FlowMatch::Length(vec![(20, 1500)]), FlowMatch::Dscp(vec![(0, 63)]), FlowMatch::Fragment(vec![FragmentKind::NotFragment]),
+        ],
+        actions: FlowActions { rate_bytes: Some(0), ..Default::default() },
+    };
+    c.set_flows(VrfId::DEFAULT, vec![
+        rule(5001, FlowActions { rate_bytes: Some(0), ..Default::default() }),
+        rule(5002, FlowActions { redirect_to: to, ..Default::default() }),
+        // Goes on to the next one, which drops it.
+        rule(5003, FlowActions { redirect_to: to, set_dscp: Some(8), continue_: true, ..Default::default() }),
+        rule(5003, FlowActions { rate_packets: Some(0), ..Default::default() }),
+        rule(5004, FlowActions { rate_bytes: Some(1_000_000), rate_packets: Some(100_000), ..Default::default() }),
+        every(false, 5005),
+        every(true, 5005),
+        FlowRule { ipv6: false, matches: vec![FlowMatch::IcmpType(vec![(8, 8)]), FlowMatch::IcmpCode(vec![(0, 0)])], actions: FlowActions::default() },
+        FlowRule { ipv6: false, matches: vec![FlowMatch::TcpFlags(vec![(0x12, 0x02)])], actions: FlowActions::default() },
+        FlowRule { ipv6: false, matches: vec![FlowMatch::Fragment(vec![FragmentKind::DontFragment, FragmentKind::IsFragment, FragmentKind::First, FragmentKind::Last])], actions: FlowActions { continue_: true, ..Default::default() } },
+        FlowRule { ipv6: true, matches: vec![FlowMatch::IcmpType(vec![(128, 129)]), FlowMatch::Fragment(vec![FragmentKind::IsFragment, FragmentKind::First, FragmentKind::Last])], actions: FlowActions::default() },
+    ]).unwrap();
+    reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5002");
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5000");
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5004");
+    for d in ["99.0.0.1:5001", "99.0.0.1:5003", "99.0.0.1:5005"] {
+        blocked(&g1, d);
+        blocked(&g2, d);
+    }
+    drop(c);
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5001");
+    eventually("rules gone", || !r.run(|| ip("rule")).contains("zebra"));
+
+    if have_vrf() {
+        conf(&h, "vrf RED\n table 77\ninterface p3\n master RED\nip route 99.0.0.0/24 10.3.0.2 vrf RED");
+        let (c, _ev) = bgp(&h);
+        let red = VrfId(r.run(|| net_index("RED")));
+        c.set_flows(VrfId::DEFAULT, vec![rule(5001, FlowActions { redirect_vrf: Some(red), ..Default::default() })]).unwrap();
+        reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5001");
+        // The other direction arrives in the VRF.
+        c.set_flows(red, vec![FlowRule { ipv6: false, matches: vec![], actions: FlowActions { rate_bytes: Some(0), ..Default::default() } }]).unwrap();
+        eventually("filter in the VRF", || r.run(|| String::from_utf8(Command::new("nft").args(["list", "table", "inet", "frr_flowspec"]).output().unwrap().stdout).unwrap()).contains("iifname \"p3\" jump"));
+        reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5001");
+    }
+    drop(z);
+    assert!(!r.run(|| String::from_utf8(Command::new("nft").args(["list", "tables"]).output().unwrap().stdout).unwrap()).contains("frr"));
+}
+
+/// Two routers find each other, as for BGP without configured addresses, and a
+/// host configures itself.
+#[test]
+fn router_advertisements() {
+    if !isolate() || !have_v6() {
+        return;
+    }
+    let (b, host) = (Ns::new(), Ns::new());
+    b.cable("a0", "b0");
+    host.cable("a1", "eth0");
+    host.run(|| std::fs::write("/proc/sys/net/ipv6/conf/eth0/accept_ra", "2").unwrap());
+    let (_za, a) = start();
+    conf(&a, "ipv6 forwarding\ninterface a1\n ipv6 address 2001:db8:1::1/64\n ipv6 nd ra-interval 5\n ipv6 nd mtu 1400\n ipv6 nd prefix 2001:db8:9::/64 1000 500\n no ipv6 nd suppress-ra");
+    let (zb, hb) = run_there(&b, "ipv6 forwarding");
+    let (ca, ea) = bgp(&a);
+    let (cb, _eb) = bgp(&hb);
+    let (i, ib) = (net_index("a0"), b.run(|| net_index("b0")));
+    ca.set_advertise(i, true).unwrap();
+    cb.set_advertise(ib, true).unwrap();
+    let RibEvent::RouterNeighbor { addr, mac, .. } = event(&ea, "router", |e| matches!(e, RibEvent::RouterNeighbor { ifindex, up: true, .. } if *ifindex == i)) else { unreachable!() };
+    assert!(b.run(|| ip("addr show b0")).contains(&addr.to_string()));
+    assert!(mac.is_some());
+    // Also for those who come later.
+    let (ospf, eo) = client(&a, Proto::Ospf6);
+    ospf.set_advertise(i, true).unwrap();
+    event(&eo, "known router", |e| matches!(e, RibEvent::RouterNeighbor { up: true, .. }));
+    // Routes through it.
+    let mut r = RouteBatch::new(VrfId::DEFAULT);
+    let x = r.attrs(RouteAttrs::new(NextHopGroup::new(vec![NextHop { ifindex: i, ..NextHop::gateway(addr.into()) }], false), 20));
+    r.add(p("20.0.0.0/8"), x);
+    ca.submit(r).unwrap();
+    eventually("IPv4 route over IPv6", || ip("route show 20.0.0.0/8").contains(&format!("via inet6 {addr} dev a0")));
+
+    eventually("host addresses", || {
+        let t = host.run(|| ip("-6 addr show eth0"));
+        t.contains("2001:db8:1:0:") && t.contains("2001:db8:9:0:")
+    });
+    let r = host.run(|| ip("-6 route"));
+    assert!(r.contains("default via fe80:"), "{r}");
+    assert_eq!(host.run(|| std::fs::read_to_string("/proc/sys/net/ipv6/conf/eth0/mtu").unwrap()).trim(), "1400");
+    let c = a.run("show running-config").unwrap();
+    assert!(c.contains(" no ipv6 nd suppress-ra\n ipv6 nd ra-interval 5\n ipv6 nd mtu 1400\n ipv6 nd prefix 2001:db8:9::/64 1000 500"), "{c}");
+
+    let j: serde_json::Value = serde_json::from_str(&a.run("show ipv6 nd ra-interfaces json").unwrap()).unwrap();
+    assert_eq!(j["a0"]["routers"][0]["address"], addr.to_string(), "{j}");
+
+    // It says goodbye.
+    drop((cb, hb, zb));
+    event(&ea, "router gone", |e| matches!(e, RibEvent::RouterNeighbor { up: false, .. }));
+    conf(&a, "interface a1\n ipv6 nd suppress-ra");
+    eventually("no default route any more", || !host.run(|| ip("-6 route")).contains("default"));
+}
+
+/// Accept one connection and collect the types and bodies of what arrives.
+#[allow(clippy::type_complexity)]
+fn receiver(l: &std::net::TcpListener) -> (std::net::TcpStream, std::sync::Arc<std::sync::Mutex<Vec<(u16, Vec<u8>)>>>) {
+    use std::io::Read;
+    let (s, _) = l.accept().unwrap();
+    let got = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let (mut r, g) = (s.try_clone().unwrap(), got.clone());
+    std::thread::spawn(move || loop {
+        let mut h = [0; 4];
+        if r.read_exact(&mut h).is_err() {
+            return;
+        }
+        assert_eq!(h[..2], [1, 1]);
+        let mut m = vec![0; u16::from_be_bytes([h[2], h[3]]) as usize - 4];
+        r.read_exact(&mut m).unwrap();
+        assert_eq!(u32::from_ne_bytes(m[..4].try_into().unwrap()) as usize, m.len());
+        g.lock().unwrap().push((u16::from_ne_bytes([m[4], m[5]]), m[16..].to_vec()));
+    });
+    (s, got)
+}
+
+/// The forwarding table goes to a receiver, all of it again when it reconnects.
+#[test]
+fn forwarding_plane_export() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, "interface d0\n type veth peer d1\n ip address 10.0.0.1/24\ninterface d1");
+    eventually("link", || ip("addr show d0").contains("10.0.0.1/24"));
+    let (c, _e) = bgp(&h);
+    add(&*c, VrfId::DEFAULT, &["10.0.0.2", "10.0.0.3"], &["20.0.0.0/24", "20.0.1.0/24"]);
+    eventually("routes", || ip("route").contains("20.0.1.0/24"));
+
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    conf(&h, &format!("fpm address 127.0.0.1 port {}", l.local_addr().unwrap().port()));
+    // Prefixes in the order they came.
+    let routes = |v: &[(u16, Vec<u8>)], ty: u16| v.iter().filter(|m| m.0 == ty && m.1[1] == 24).map(|m| {
+        let mut a = &m.1[12..];
+        while a[2] != 1 {
+            a = &a[(a[0] as usize + 3) & !3..];
+        }
+        [a[4], a[5], a[6]]
+    }).collect::<std::collections::BTreeSet<_>>();
+    let (s, got) = receiver(&l);
+    let both = [[20, 0, 0], [20, 0, 1]].into();
+    eventually("all routes", || routes(&got.lock().unwrap(), libc::RTM_NEWROUTE) == both);
+    let first = got.lock().unwrap().iter().map(|m| m.0).collect::<Vec<_>>();
+    // Two next hops and their group, before any route.
+    assert_eq!(first[..3], [104, 104, 104]);
+
+    // Changes.
+    add(&*c, VrfId::DEFAULT, &["10.0.0.3"], &["20.0.2.0/24"]);
+    let mut b = RouteBatch::new(VrfId::DEFAULT);
+    b.withdraw(p("20.0.0.0/24"));
+    c.submit(b).unwrap();
+    eventually("changes", || {
+        let v = got.lock().unwrap();
+        routes(&v, libc::RTM_NEWROUTE).contains(&[20, 0, 2]) && routes(&v, libc::RTM_DELROUTE).contains(&[20, 0, 0])
+    });
+    let j: serde_json::Value = serde_json::from_str(&h.run("show fpm status json").unwrap()).unwrap();
+    assert_eq!((&j["connected"], &j["connections"]), (&true.into(), &1.into()), "{j}");
+
+    // Lost and back.
+    s.shutdown(std::net::Shutdown::Both).unwrap();
+    let (_s, got) = receiver(&l);
+    eventually("all routes again", || routes(&got.lock().unwrap(), libc::RTM_NEWROUTE) == [[20, 0, 1], [20, 0, 2]].into());
+
+    assert!(h.run("show running-config").unwrap().contains("fpm address 127.0.0.1 port "));
+    conf(&h, "no fpm address");
+    assert!(h.run("show fpm status").unwrap().contains("not configured"));
+}
+
+/// Everything that has a JSON form is valid JSON and says what the text says.
+#[test]
+fn json_output() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, "interface d0\n type veth peer d1\n description a \"quoted\" one\n ip address 10.0.0.1/24\ninterface d1\nip route 30.0.0.0/8 blackhole\n\
+        nexthop-group G\n nexthop 10.0.0.2\npbr-map M seq 5\n match dst-ip 40.0.0.0/8\n set nexthop-group G\ninterface d0\n pbr-policy M\n\
+        segment-routing\n srv6\n  locators\n   locator L\n    prefix fc00:1::/32 block-len 24 node-len 8");
+    eventually("link", || ip("addr show d0").contains("10.0.0.1/24"));
+    let (c, _e) = bgp(&h);
+    // One through another, and one that is not reachable.
+    add(&*c, VrfId::DEFAULT, &["10.0.0.2"], &["20.0.0.0/24"]);
+    add(&*c, VrfId::DEFAULT, &["20.0.0.9"], &["21.0.0.0/24"]);
+    add(&*c, VrfId::DEFAULT, &["10.0.0.2"], &["30.0.0.0/8"]);
+    eventually("routes", || ip("route").contains("21.0.0.0/24"));
+
+    let get = |cmd: &str| -> serde_json::Value {
+        // Routes come as a view that is written elsewhere.
+        let mut v = vec![];
+        match h.command(cmd) {
+            zebra::server::Reply::Text(t) => v = t.unwrap().into_bytes(),
+            zebra::server::Reply::Routes(r) => zebra::cli::write_routes(&mut v, r).unwrap(),
+        }
+        serde_json::from_slice(&v).unwrap_or_else(|e| panic!("{cmd}: {e}: {}", String::from_utf8_lossy(&v)))
+    };
+    let r = get("show ip route json");
+    let one = &r["20.0.0.0/24"][0];
+    assert_eq!((&one["protocol"], &one["installed"], &one["vrfName"], &one["prefixLen"], &one["table"]), (&"bgp".into(), &true.into(), &"default".into(), &24.into(), &254.into()), "{one}");
+    assert_eq!(one["nexthops"][0]["ip"], "10.0.0.2");
+    let hops = &r["21.0.0.0/24"][0]["nexthops"];
+    assert_eq!((&hops[0]["recursive"], &hops[1]["ip"], &hops[1]["interfaceName"], &hops[1]["fib"]), (&true.into(), &"10.0.0.2".into(), &"d0".into(), &true.into()), "{hops}");
+    // The static route wins.
+    let two = r["30.0.0.0/8"].as_array().unwrap();
+    assert_eq!((two.len(), &two[0]["protocol"], &two[0]["nexthops"][0]["blackhole"]), (2, &"static".into(), &true.into()), "{two:?}");
+    assert!(two[1].get("installed").is_none() && two[1]["nexthops"][0].get("fib").is_none(), "{two:?}");
+    assert_eq!(get("show ip route 20.0.0.7 json").as_object().unwrap().len(), 1);
+    assert_eq!(get("show ip route ospf json").as_object().unwrap().len(), 0);
+    assert_eq!(get("show ipv6 route vrf default ospf json").as_object().unwrap().len(), 0);
+    assert_eq!(get("show ip route summary json")["routesTotalFib"], 4);
+
+    let i = get("show interface d0 json");
+    assert_eq!((&i["d0"]["description"], &i["d0"]["operationalStatus"], &i["d0"]["ipAddresses"][0]["address"]), (&"a \"quoted\" one".into(), &"up".into(), &"10.0.0.1/24".into()), "{i}");
+    assert_eq!(get("show vrf json")["default"]["table"], 254);
+    assert!(get("show nexthop-group json").as_object().unwrap().values().any(|g| g["nexthops"][0]["interfaceName"] == "d0"));
+    assert_eq!(get("show pbr map json")[0]["interfaces"][0], "d0");
+    assert_eq!(get("show pbr nexthop-groups json")[0]["name"], "G");
+    assert_eq!(get("show segment-routing srv6 locator json")["locators"][0]["nodeBitsLength"], 8);
+    for cmd in [
+        "interface", "interface brief", "zebra", "mpls table", "label-table", "fpm status", "ipv6 nd ra-interfaces", "evpn", "evpn vni", "evpn mac vni all",
+        "evpn mac vni 7", "evpn arp-cache vni all", "evpn es", "segment-routing srv6 sid", "pbr interface",
+    ] {
+        get(&format!("show {cmd} json"));
+    }
+}
+
+/// A protocol process crashes and comes back, and so does the RIB.
+#[test]
+fn processes_come_and_go() {
+    if !isolate() {
+        return;
+    }
+    let (z, h) = start();
+    conf(&h, TWO_LINKS);
+    let (path, server) = serve(&h);
+    let remote = || {
+        let (tx, rx) = channel();
+        (ipc::connect(&path, Proto::Bgp, Box::new(move |e| drop(tx.send(e)))).unwrap(), rx)
+    };
+    // This one really is another process, so that it can be killed.
+    let mut child = Command::new(std::env::current_exe().unwrap()).args(["--exact", "crashing_client", "--include-ignored"]).env("RIB_SOCKET", &path).spawn().unwrap();
+    let mut watch = wire::dial(&path, wire::WATCH).unwrap();
+    eventually("routes", || ip("route").contains("20.0.1.0/24"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // Back at once: what was there stays until all has been submitted again.
+    let (c, _e) = remote();
+    add(&*c, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/24"]);
+    wait();
+    assert!(ip("route").contains("20.0.1.0/24"));
+    c.sweep().unwrap();
+    eventually("old route swept", || !ip("route").contains("20.0.1.0/24"));
+    assert!(ip("route").contains("20.0.0.0/24"));
+    // A regular end takes the routes away at once.
+    drop(c);
+    eventually("withdrawn", || !ip("route").contains("20.0.0.0/24"));
+
+    // The RIB ends.
+    let (c, e) = remote();
+    drop((server, z));
+    event(&e, "end", |e| *e == RibEvent::Closed);
+    assert!(e.recv_timeout(Duration::from_secs(5)).is_err());
+    assert_eq!(c.sweep(), Err(RibClosed));
+    assert_eq!(std::io::Read::read(&mut watch, &mut [0]).unwrap(), 0);
+}
+
+/// Not a test: see [`processes_come_and_go`].
+#[test]
+#[ignore]
+fn crashing_client() {
+    let Some(path) = std::env::var_os("RIB_SOCKET") else { return };
+    let c = ipc::connect(path.as_ref(), Proto::Bgp, Box::new(|_| {})).unwrap();
+    add(&*c, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/24", "20.0.1.0/24"]);
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+/// Labels from LDP do no harm on a kernel without MPLS.
+#[test]
+fn labels_without_kernel_support() {
+    if !isolate() || std::path::Path::new("/proc/sys/net/mpls").exists() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    let (o, _eo) = client(&h, Proto::Ospf);
+    add(&*o, VrfId::DEFAULT, &["10.0.1.2"], &["3.3.3.3/32"]);
+    eventually("route", || ip("route").contains("3.3.3.3"));
+    let (l, el) = client(&h, Proto::Ldp);
+    l.set_fec(p("3.3.3.3/32"), vec![FecLabel { gateway: "10.0.1.2".parse().unwrap(), ifindex: 0, label: 100 }]).unwrap();
+    l.set_label(200, Some(LabelAction::PopToVrf(VrfId::DEFAULT))).unwrap();
+    event(&el, "refusal", |e| matches!(e, RibEvent::LabelFailed { label: 200, .. }));
+    wait();
+    assert!(ip("route").contains("3.3.3.3"));
 }

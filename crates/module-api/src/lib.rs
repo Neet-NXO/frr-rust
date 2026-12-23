@@ -37,6 +37,7 @@ mod service;
 pub use config::{ConfigLine, Cursor, Section};
 pub use context::{Context, Failure, Setup};
 pub use rib_api;
+pub use rib_api::RibService;
 pub use service::{Services, Subscription};
 
 use std::fmt;
@@ -168,9 +169,4 @@ impl Command {
     pub const fn config(section: Section, syntax: &'static str, help: &'static str) -> Command {
         Command { section, syntax, help }
     }
-}
-
-/// Registered in [`Services`] by the module that owns the RIB.
-pub trait RibService: Send + Sync {
-    fn connect(&self, proto: rib_api::Proto, sink: rib_api::EventSink) -> Result<Box<dyn rib_api::RibClient>, rib_api::RibClosed>;
 }
