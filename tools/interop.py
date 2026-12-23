@@ -24,6 +24,8 @@ class Router:
         self.name, self.ours, self.daemons = name, ours, daemons
         self.dir = f"{RUN}/{name}"
         self.procs = []
+        # Shell commands before each daemon, and more arguments for those of FRR.
+        self.before, self.args = "", ""
         shutil.rmtree(self.dir, ignore_errors=True)
         os.makedirs(self.dir)
         sh(f"ip netns del {name}", check=False)
@@ -41,7 +43,10 @@ class Router:
         with open(f"{self.dir}/frr.conf", "w") as f:
             f.write(conf)
         log = open(f"{self.dir}/log", "a")
-        run = lambda c: self.procs.append(subprocess.Popen(["unshare", "-u", "sh", "-c", f"hostname r{self.name[1:]}; exec ip netns exec {self.name} {c}"], stdout=log, stderr=log))
+        def run(c):
+            if self.before:
+                c = f"sh -c '{self.before}; exec {c}'"
+            self.procs.append(subprocess.Popen(["unshare", "-u", "sh", "-c", f"hostname r{self.name[1:]}; exec ip netns exec {self.name} {c}"], stdout=log, stderr=log))
         if self.ours:
             run(f"{BIN}/frr -f {self.dir}/frr.conf -s {self.dir}/vtysh.sock -d {self.dir}")
             self.wait(lambda: os.path.exists(f"{self.dir}/vtysh.sock"))
@@ -55,7 +60,7 @@ class Router:
         open(f"{etc}/vtysh.conf", "w").close()
         shutil.copy(f"{self.dir}/frr.conf", f"{etc}/frr.conf")
         for d in ["zebra", "mgmtd", "staticd"] + self.daemons:
-            run(f"{PREFIX}/sbin/{d} -A 127.0.0.1 -i {self.dir}/{d}.pid --log stdout --log-level info -u root -g root -N {self.name}")
+            run(f"{PREFIX}/sbin/{d} -A 127.0.0.1 -i {self.dir}/{d}.pid --log stdout --log-level info -u root -g root -N {self.name} {self.args if d in self.daemons else ''}")
             self.wait(lambda: os.path.exists(f"/var/run/frr/{self.name}/{d}.vty"), what=d)
         # Both have to know mgmtd, or static routes are lost.
         self.wait(lambda: open(f"{self.dir}/log").read().count("registers with mgmtd") >= 2, what="mgmtd's clients")

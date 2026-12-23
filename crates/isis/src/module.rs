@@ -7,6 +7,7 @@ use bfd_api::{Bfd, SessionKey, SessionParams};
 use filter::Filters;
 use igp::cfg::{Schema, Tree};
 use igp::inst::{BfdSessions, Inst, Protocol};
+use igp::mib::Mib;
 use igp::rt::{self, Handle};
 use igp::sock::IsisSocket;
 use igp::timer::Ms;
@@ -168,6 +169,13 @@ impl Protocol for Variant {
         Some(String::new())
     }
 
+    fn mib(&self) -> Vec<Mib<Proc>> {
+        if self.fabric {
+            return vec![];
+        }
+        vec![crate::mib::mib(|p: &mut Proc| p.members.iter().find(|m| m.e.vrf == VrfId::DEFAULT).map(|m| &m.e))]
+    }
+
     fn hostname(p: &mut Proc, name: Option<String>, now: Ms) {
         p.hostname = name.unwrap_or_else(system_name);
         for m in &mut p.members {
@@ -310,6 +318,7 @@ impl Proc {
                 Out::Release(a, n) => {
                     let _ = self.rib.release_labels(a, n);
                 }
+                Out::Trap(t) => module_api::snmp::trap(t),
                 Out::Labels(l) => {
                     let _ = self.rib.set_labels(l);
                 }

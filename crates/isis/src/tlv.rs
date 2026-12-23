@@ -149,16 +149,28 @@ pub fn header(kind: u8) -> Vec<u8> {
 }
 
 /// The type of a PDU and the length of its header, if it is one we can read.
+/// Why PDUs are refused, as far as it is counted.
+pub const E_VERSION: &str = "not IS-IS version 1";
+pub const E_ID_LEN: &str = "wrong length of system ids";
+pub const E_MAX_AREA: &str = "wrong maximum of area addresses";
+pub const E_NO_AUTH: &str = "no authentication";
+pub const E_AUTH_TYPE: &str = "authentication type mismatch";
+pub const E_DIGEST: &str = "wrong digest";
+pub const E_PASSWORD: &str = "wrong password";
+pub const E_CHECKSUM: &str = "wrong LSP checksum";
+pub const E_AREA: &str = "area mismatch";
+pub const E_NO_AREA: &str = "no area addresses";
+
 pub fn check_header(p: &[u8]) -> Result<(u8, usize), &'static str> {
     if p.len() < 17 {
         return Err("too short");
     }
     let kind = p[4] & 0x1f;
     if p[0] != 0x83 || p[2] != 1 || p[5] != 1 {
-        return Err("not IS-IS version 1");
+        return Err(E_VERSION);
     }
     if p[3] != 0 && p[3] != 6 {
-        return Err("wrong length of system ids");
+        return Err(E_ID_LEN);
     }
     let want = match kind {
         LAN_L1 | LAN_L2 | P2P | LSP_L1 | LSP_L2 | CSNP_L1 | CSNP_L2 | PSNP_L1 | PSNP_L2 => header(kind)[1] as usize,
@@ -168,7 +180,7 @@ pub fn check_header(p: &[u8]) -> Result<(u8, usize), &'static str> {
         return Err("wrong header length");
     }
     if matches!(kind, LAN_L1 | LAN_L2 | P2P) && p[7] != 0 && p[7] != 3 {
-        return Err("wrong maximum of area addresses");
+        return Err(E_MAX_AREA);
     }
     Ok((kind, want))
 }
@@ -557,7 +569,7 @@ impl Password {
             match t.next() {
                 Some((T_AUTH, v)) => break (pdu.len() - left + 2, v),
                 Some(_) => {}
-                None => return Err("no authentication"),
+                None => return Err(E_NO_AUTH),
             }
         };
         match (self, v.1) {
@@ -570,10 +582,10 @@ impl Password {
                     c[24..26].fill(0);
                 }
                 let want = igp::auth::hmac(igp::auth::Algo::Md5, k.as_bytes(), &[&c]);
-                if want.iter().zip(d).fold(0, |a, (x, y)| a | (x ^ y)) == 0 { Ok(()) } else { Err("wrong digest") }
+                if want.iter().zip(d).fold(0, |a, (x, y)| a | (x ^ y)) == 0 { Ok(()) } else { Err(E_DIGEST) }
             }
-            (Password::Clear(_), [1, ..]) => Err("wrong password"),
-            _ => Err("authentication type mismatch"),
+            (Password::Clear(_), [1, ..]) => Err(E_PASSWORD),
+            _ => Err(E_AUTH_TYPE),
         }
     }
 }
