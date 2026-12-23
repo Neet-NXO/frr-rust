@@ -166,7 +166,7 @@ wire_enum! {
         8 => LabelFailed { label, error }, 9 => SidFailed { sid, error }, 10 => Vni(v), 11 => VniGone { vni },
         12 => LocalMac(m), 13 => LocalMacGone { vni, mac, ip }, 14 => Segment(s), 15 => SegmentGone { esi },
         16 => Locator(l), 17 => LocatorGone { name }, 18 => RouterNeighbor { ifindex, addr, mac, up }, 19 => Closed,
-        20 => VxlanGroups(l),
+        20 => VxlanGroups(l), 21 => Policy { color, endpoint, up },
     }
     Request {
         0 => Bye, 1 => Hello(p), 2 => Submit(b), 3 => Subscribe(s), 4 => Track(v, a, c), 5 => Untrack(v, a, c), 6 => Flush(v),
@@ -579,6 +579,7 @@ mod tests {
             RibEvent::Segment(SegmentInfo { esi: [1; 10], ifindex: 1, up: true, df_preference: 32767, vnis: vec![1, 2] }), RibEvent::SegmentGone { esi: [1; 10] },
             RibEvent::Locator(Locator { name: "L".into(), prefix: "fc00:1::/32".parse().unwrap(), block_len: 24, node_len: 8, func_len: 16, usid: true }),
             RibEvent::LocatorGone { name: "L".into() }, RibEvent::RouterNeighbor { ifindex: 1, addr: "fe80::1".parse().unwrap(), mac: None, up: true }, RibEvent::Closed,
+            RibEvent::Policy { color: 7, endpoint: a("::1"), up: true },
             RibEvent::VxlanGroups(vec![(a("10.0.0.1"), a("239.1.1.1"))]),
         ]
     }
