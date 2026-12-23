@@ -112,7 +112,7 @@ fn graceful_restart_between_daemons() {
     b.wait("show bgp", "S>");
     let a = Daemon::start("127.0.0.13", p, &ca);
     b.wait("show bgp neighbors", "End-of-RIB received");
-    let o = b.wait("show bgp", "*> 10.1.0.0/16");
+    let o = b.wait("show bgp", "*>  10.1.0.0/16");
     assert!(!o.contains("S>"));
     drop(a);
 }

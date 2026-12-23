@@ -312,6 +312,7 @@ impl Engine {
                 (k, _) => k.as_ref(),
             };
             let v = match &common {
+                Verdict::Accept(_) if f == Family::Evpn && evpn::malformed(&one.x().nlri, &one) => Verdict::Reject(MALFORMED),
                 Verdict::Accept(a) => {
                     let mut a = a.clone();
                     a.label = one.label;

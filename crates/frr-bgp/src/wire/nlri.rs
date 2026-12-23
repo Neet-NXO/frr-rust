@@ -431,6 +431,11 @@ impl KeyRef<'_> {
     }
 }
 
+/// Octets in hex, separated by colons.
+pub fn octets(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+}
+
 fn evpn_display(k: &[u8]) -> String {
     if k.get(1).is_some_and(|l| *l as usize + 2 == k.len()) && k.len() > 2 {
         return evpn_display(&evpn_key(k)); // as received
@@ -447,10 +452,13 @@ fn evpn_display(k: &[u8]) -> String {
     match k.first() {
         Some(2) if k.len() >= 21 => {
             let m: Vec<String> = k[14..20].iter().map(|b| format!("{b:02x}")).collect();
-            format!("{rd}:[2]:[{}]:[48]:[{}]:[{}]:[{}]", tag(9), m.join(":"), k[20], ip(&k[21..]))
+            let host = if k[20] == 0 { String::new() } else { format!(":[{}]:[{}]", k[20], ip(&k[21..])) };
+            format!("{rd}:[2]:[{}]:[48]:[{}]{host}", tag(9), m.join(":"))
         }
         Some(3) if k.len() >= 14 => format!("{rd}:[3]:[{}]:[{}]:[{}]", tag(9), k[13], ip(&k[14..])),
         Some(5) if k.len() >= 14 => format!("{rd}:[5]:[{}]:[{}]:[{}]", tag(9), k[13], ip(&k[14..])),
+        Some(1) if k.len() == 23 => format!("{rd}:[1]:[{}]:[{}]:[32]:[0.0.0.0]:[0]", tag(19), octets(&k[9..19])),
+        Some(4) if k.len() >= 20 => format!("{rd}:[4]:[{}]:[{}]:[{}]", octets(&k[9..19]), k[19], ip(&k[20..])),
         Some(t) => format!("{rd}:[{t}]:{:02x?}", k.get(9..).unwrap_or(&[])),
         None => String::new(),
     }

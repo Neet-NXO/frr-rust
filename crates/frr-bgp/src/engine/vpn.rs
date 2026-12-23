@@ -13,7 +13,7 @@ pub(super) const UNICAST: [Family; 2] = [Family::V4Unicast, Family::V6Unicast];
 /// Paths of one destination that are copied at most.
 const MAX_COPIES: usize = 64;
 /// Path ids of copies: number of the path, then what it is a copy of.
-const NTH: u32 = 24;
+pub(super) const NTH: u32 = 24;
 
 pub(super) fn vpn_of(f: Family) -> Family {
     if f.afi_safi().0 == 1 { Family::V4Vpn } else { Family::V6Vpn }
@@ -52,9 +52,9 @@ pub struct VpnState {
 }
 
 /// One route of a source table with what it is going to be in the target.
-struct Copied {
-    attrs: Attrs,
-    from: Option<(AttrId, PeerId)>,
+pub(super) struct Copied {
+    pub attrs: Attrs,
+    pub from: Option<(AttrId, PeerId)>,
 }
 
 impl Engine {
@@ -73,12 +73,17 @@ impl Engine {
     }
 
     /// Make the copies of one source destination exactly `list`.
-    fn place_copies(&mut self, i: usize, f: Family, k: KeyRef<'_>, base: u32, list: Vec<Copied>) {
+    pub(super) fn place_copies(&mut self, i: usize, f: Family, k: KeyRef<'_>, base: u32, list: Vec<Copied>) {
         let n = list.len() as u32;
         for (nth, c) in list.into_iter().enumerate() {
             let pid = base | (nth as u32) << NTH;
             self.tab(i, f);
+            // Usually the original has the next hop that counts.
+            let own_hop = base >= PID_IMPORT_EVPN && c.attrs.x().overlay.is_none();
             let id = self.store.intern_new(c.attrs);
+            if own_hop {
+                self.attach_nh(id);
+            }
             self.upsert(i, f, k, Path { attr: id, path_id: pid, peer: LOCAL, flags: 0, time: 0 }, None);
             self.set_origin(i, f, k, pid, c.from);
             self.release(id, 1);
@@ -98,7 +103,7 @@ impl Engine {
             let mut o = [0u8; 8];
             o[1] = 1;
             o[2..6].copy_from_slice(&self.insts[0].router_id.octets());
-            o[6..].copy_from_slice(&(i as u16 + 1).to_be_bytes());
+            o[6..].copy_from_slice(&self.rd_number(i).to_be_bytes());
             RouteDist(o)
         });
         let find = |n: &String| self.insts.iter().position(|x| x.conf.vrf.as_deref().unwrap_or("default") == n);
@@ -147,7 +152,7 @@ impl Engine {
     }
 
     /// Indexes of the paths to copy, the selected one first.
-    fn candidates(tab: &Tab, d: DestId, skip: impl Fn(&Path) -> bool) -> Vec<Path> {
+    pub(super) fn candidates(tab: &Tab, d: DestId, skip: impl Fn(&Path) -> bool) -> Vec<Path> {
         let best = tab.t.dest(d).best as usize;
         let mut v: Vec<(bool, Path)> = tab
             .t
@@ -179,8 +184,8 @@ impl Engine {
                 continue;
             }
             let Some(p) = tab.t.key(d).prefix(f) else { continue };
-            // Imported routes are not exported again.
-            let paths = Self::candidates(tab, d, |b| b.peer == LOCAL && b.path_id >= PID_IMPORT);
+            // Imported routes are not exported again, except those from EVPN.
+            let paths = Self::candidates(tab, d, |b| b.peer == LOCAL && (PID_IMPORT..PID_IMPORT_EVPN).contains(&b.path_id));
             let mut list = vec![];
             for b in paths {
                 let attrs = &self.store.get(b.attr).attrs;

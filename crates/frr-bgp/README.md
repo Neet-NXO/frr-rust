@@ -19,6 +19,9 @@ Working:
   graceful restart, long-lived graceful restart, extended messages, extended
   next hop, ORF, roles, hostname, dynamic, software version, paths limit,
   link-local next hop.
+* EVPN over VXLAN: routes for our networks, hosts and Ethernet segments
+  (types 1 to 4, with election of the designated forwarder), prefixes of VRFs
+  (type 5), and the hosts, endpoints and prefixes that others announce.
 * iBGP, eBGP, confederations, route reflection, route server, dynamic
   neighbours, peer groups, neighbours by interface (unnumbered), one
   administrative domain, local-as, as-override, remove-private-as, allowas-in.
@@ -40,13 +43,15 @@ Working:
 
 Not done yet:
 
-* EVPN: routes are passed on, but this router does not originate or use them.
 * Flowspec: rules are passed on, not installed.
 * SNMP, VNC, some `show` commands.
 * BGP sessions do not survive a restart of the RIB process yet.
 
 Different from FRR:
 
+* EVPN: `advertise-pip` makes no difference, because `rib-api` does not tell the
+  anycast MAC address. Duplicate addresses are not detected. A prefix route
+  with the VNI of a VRF that is not known here (downstream VNI) is not used.
 * `set table` is accepted, but `rib-api` has no table for a single route.
 * Conditional advertisement reacts at once; its timer is accepted and unused.
 * A capability change on a running session, other than of the hostname or
