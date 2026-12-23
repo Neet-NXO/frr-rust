@@ -20,3 +20,7 @@ path = "src/bin/frr.rs"
 [[bin]]
 name = "vtysh"
 path = "src/bin/vtysh.rs"
+
+[[test]]
+name = "processes"
+harness = false

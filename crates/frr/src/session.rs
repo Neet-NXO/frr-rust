@@ -25,7 +25,7 @@ pub const COMMANDS: &[Command] = {
         Command::exec("show configuration compare (1-4294967295)", "Changes since an archived configuration"),
         Command::exec("show modules", "Protocols and their state"),
         Command::exec("show version", "Version"),
-        Command::exec("show memory", "Memory of the process and of the protocols"),
+        Command::exec("show memory", "Memory of the processes and of the protocols"),
         Command::exec("module restart NAME", "Restart one protocol"),
         Command::exec("write [<memory|file|terminal>]", "Save the configuration"),
         Command::exec("copy running-config startup-config", "Save the configuration"),
@@ -353,18 +353,22 @@ impl Session {
             ["module", "restart", m] => h.restart_module(m)?,
             ["show", "version"] => writeln!(out, "frr-rust {} (feature reference: FRR 10.7.1), one process", env!("CARGO_PKG_VERSION"))?,
             ["show", "modules"] => {
-                writeln!(out, "{:<12}{:<10}{:>12}{:>10}  Last failure", "Module", "State", "Uptime", "Restarts")?;
+                writeln!(out, "{:<12}{:<10}{:>8}{:>12}{:>10}  Last failure", "Module", "State", "Process", "Uptime", "Restarts")?;
+                let own = std::process::id() as i32;
                 for m in h.modules() {
                     let up = m.up.map_or("-".into(), |d| uptime(d.as_secs()));
                     let state = if m.up.is_some() { "running" } else { "down" };
-                    writeln!(out, "{:<12}{state:<10}{up:>12}{:>10}  {}", m.name, m.restarts, m.last_failure.as_deref().unwrap_or("-"))?;
+                    writeln!(out, "{:<12}{state:<10}{:>8}{up:>12}{:>10}  {}", m.name, m.pid.unwrap_or(own), m.restarts, m.last_failure.as_deref().unwrap_or("-"))?;
                 }
             }
             ["show", "memory"] => {
-                for l in std::fs::read_to_string("/proc/self/status")?.lines() {
-                    if let Some((k @ ("VmRSS" | "VmHWM" | "RssAnon" | "Threads"), v)) = l.split_once(':') {
-                        writeln!(out, "{k:<10}{}", v.trim())?;
-                    }
+                writeln!(out, "{:<12}{:>8}{:>12}{:>12}{:>9}", "Process", "PID", "Memory kB", "Peak kB", "Threads")?;
+                let mine = [("main", Some(std::os::unix::process::parent_id() as i32)), ("mgmt", Some(std::process::id() as i32))];
+                for (name, pid) in mine.into_iter().chain(h.modules().into_iter().map(|m| (m.name, m.pid))) {
+                    let Some(pid) = pid else { continue };
+                    let Ok(t) = std::fs::read_to_string(format!("/proc/{pid}/status")) else { continue };
+                    let v = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)?.split_whitespace().nth(1)).unwrap_or("-");
+                    writeln!(out, "{name:<12}{pid:>8}{:>12}{:>12}{:>9}", v("VmRSS"), v("VmHWM"), v("Threads"))?;
                 }
                 match h.command(line, &[], out) {
                     Err(CmdError::Unknown) => {}
