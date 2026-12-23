@@ -3,6 +3,9 @@
 pub mod cli;
 pub mod config;
 pub mod dplane;
+pub mod fpm;
+pub mod json;
+pub mod module;
 pub mod net;
 pub mod nl;
 pub mod rib;
@@ -11,8 +14,8 @@ pub mod table;
 
 pub use server::{Handle, Options, Zebra};
 
-/// Log to standard error, where systemd picks it up.
+/// Log through the host, or to standard error without one.
 #[macro_export]
 macro_rules! log {
-    ($($a:tt)*) => { eprintln!("zebra: {}", format_args!($($a)*)) };
+    ($($a:tt)*) => { module_api::info!($($a)*) };
 }

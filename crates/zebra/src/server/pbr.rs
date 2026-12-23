@@ -337,6 +337,39 @@ impl Server {
     }
 }
 
+impl Server {
+    pub(super) fn json_pbr(&self, w: &[&str]) -> Result<Json, CmdError> {
+        let policy = |n: &str| self.conf.ifs.get(n).and_then(|c| c.pbr_policy.as_ref());
+        Ok(match w {
+            ["map", name @ ..] => Json::Array(self.conf.pbr_maps.iter().filter(|m| name.first().is_none_or(|n| *n == m.0 .0)).map(|((n, seq), m)| {
+                let at = FIRST_RULE + seq;
+                let users: BTreeSet<&str> = self.pbr.rules.iter().filter(|r| r.priority == at && policy(&r.iif) == Some(n)).map(|r| r.iif.as_str()).collect();
+                let rules: Vec<Json> = m.render().lines().map(|l| l.trim().into()).collect();
+                let refused: Vec<Json> = self.pbr.failed.iter().filter(|r| r.0.priority == at).map(|r| text(r.1)).collect();
+                obj! {
+                    "name" => n.as_str(), "sequenceNumber" => *seq, "ruleNumber" => at, "rules" => rules, "installed" => !users.is_empty(),
+                    "interfaces" => users.into_iter().map(Json::from).collect::<Vec<_>>(), "refused" => refused,
+                }
+            }).collect()),
+            ["interface", ..] => Json::Array(self.conf.ifs.keys().filter_map(|n| {
+                let p = policy(n)?;
+                Some(obj! { "name" => n.as_str(), "policy" => p.as_str(), "valid" => self.conf.pbr_maps.keys().any(|k| k.0 == *p) })
+            }).collect()),
+            ["nexthop-groups", ..] => Json::Array(self.pbr.tables.iter().filter_map(|(u, (vrf, table, _))| {
+                let name = match u {
+                    Use::Group(g) => g.clone(),
+                    Use::Sequence(m, q) => format!("{m}{q}"),
+                    Use::Redirect(Redirect::To(_, a)) => format!("to {a}"),
+                    Use::Redirect(Redirect::Vrf(_)) => return None,
+                };
+                let ok = [false, true].iter().any(|v6| self.rib.owns(*vrf, &any(*v6)));
+                Some(obj! { "name" => name, "table" => *table, "installed" => ok })
+            }).collect()),
+            _ => return Err("expected: show pbr (map [NAME] | interface | nexthop-groups) json".into()),
+        })
+    }
+}
+
 fn any(v6: bool) -> Prefix {
     if v6 { Prefix::v6(0, 0) } else { Prefix::v4(0, 0) }
 }

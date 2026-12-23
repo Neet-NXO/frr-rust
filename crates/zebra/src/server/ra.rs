@@ -46,6 +46,13 @@ pub(super) struct Ra {
     pub routers: BTreeMap<(u32, Ipv6Addr), Option<Mac>>,
 }
 
+impl Ra {
+    /// (interface, its name, interval)
+    pub fn sending(&self) -> impl Iterator<Item = (u32, &str, Duration)> {
+        self.sent.iter().map(|a| (a.ifindex, a.name.as_str(), a.interval))
+    }
+}
+
 fn option(b: &mut Vec<u8>, ty: u8, body: &[u8]) {
     let len = (body.len() + 2).div_ceil(8);
     b.extend([ty, len as u8]);
@@ -175,7 +182,11 @@ impl Server {
         let waker = Arc::new(Waker { fd, signaled: AtomicBool::new(false) });
         let (tx, rx) = channel();
         let (w, h) = (waker.clone(), self.handle.clone());
-        self.ra.thread = Some(std::thread::Builder::new().name("ipv6-ra".into()).spawn(move || run(rx, w, |r| h.send(Cmd::Router(r)).is_ok()))?);
+        let start = self.opt.on_thread_start.clone();
+        self.ra.thread = Some(std::thread::Builder::new().name("ipv6-ra".into()).spawn(move || {
+            (start.0)();
+            run(rx, w, |r| h.send(Cmd::Router(r)).is_ok())
+        })?);
         self.ra.tx = Some((tx, waker));
         Ok(())
     }

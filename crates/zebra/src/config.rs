@@ -309,6 +309,8 @@ pub struct Config {
     /// Static label switched paths: outgoing by incoming label and gateway.
     pub lsps: BTreeMap<(u32, IpAddr), u32>,
     pub label_block: Option<(u32, u32)>,
+    /// Where to export the forwarding table to.
+    pub fpm: Option<std::net::SocketAddr>,
     /// VNI by VRF, for routing between EVPN subnets.
     pub l3vnis: BTreeMap<String, u32>,
     pub locators: BTreeMap<String, LocatorConf>,
@@ -478,7 +480,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             vrfs: BTreeMap::new(), ifs: BTreeMap::new(), statics: vec![], forward4: None, forward6: None, via_default: true,
-            lsps: BTreeMap::new(), label_block: None, l3vnis: BTreeMap::new(),
+            lsps: BTreeMap::new(), label_block: None, fpm: None, l3vnis: BTreeMap::new(),
             locators: BTreeMap::new(), srv6_source: None, sids: BTreeMap::new(), sid_locators: BTreeMap::new(),
             pbr_maps: BTreeMap::new(), nexthop_groups: BTreeMap::new(), pbr_table: None,
         }
@@ -648,6 +650,10 @@ impl Config {
         }
         if !self.via_default {
             s.push_str("no ip nht resolve-via-default\n");
+        }
+        if let Some(a) = self.fpm {
+            let port = if a.port() == crate::fpm::PORT { String::new() } else { format!(" port {}", a.port()) };
+            let _ = writeln!(s, "fpm address {}{port}", a.ip());
         }
         if let Some((a, b)) = self.label_block {
             let _ = writeln!(s, "mpls label dynamic-block {a} {b}");

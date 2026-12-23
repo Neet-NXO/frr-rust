@@ -1307,9 +1307,142 @@ fn router_advertisements() {
     let c = a.run("show running-config").unwrap();
     assert!(c.contains(" no ipv6 nd suppress-ra\n ipv6 nd ra-interval 5\n ipv6 nd mtu 1400\n ipv6 nd prefix 2001:db8:9::/64 1000 500"), "{c}");
 
+    let j: serde_json::Value = serde_json::from_str(&a.run("show ipv6 nd ra-interfaces json").unwrap()).unwrap();
+    assert_eq!(j["a0"]["routers"][0]["address"], addr.to_string(), "{j}");
+
     // It says goodbye.
     drop((cb, hb, zb));
     event(&ea, "router gone", |e| matches!(e, RibEvent::RouterNeighbor { up: false, .. }));
     conf(&a, "interface a1\n ipv6 nd suppress-ra");
     eventually("no default route any more", || !host.run(|| ip("-6 route")).contains("default"));
+}
+
+/// Accept one connection and collect the types and bodies of what arrives.
+#[allow(clippy::type_complexity)]
+fn receiver(l: &std::net::TcpListener) -> (std::net::TcpStream, std::sync::Arc<std::sync::Mutex<Vec<(u16, Vec<u8>)>>>) {
+    use std::io::Read;
+    let (s, _) = l.accept().unwrap();
+    let got = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let (mut r, g) = (s.try_clone().unwrap(), got.clone());
+    std::thread::spawn(move || loop {
+        let mut h = [0; 4];
+        if r.read_exact(&mut h).is_err() {
+            return;
+        }
+        assert_eq!(h[..2], [1, 1]);
+        let mut m = vec![0; u16::from_be_bytes([h[2], h[3]]) as usize - 4];
+        r.read_exact(&mut m).unwrap();
+        assert_eq!(u32::from_ne_bytes(m[..4].try_into().unwrap()) as usize, m.len());
+        g.lock().unwrap().push((u16::from_ne_bytes([m[4], m[5]]), m[16..].to_vec()));
+    });
+    (s, got)
+}
+
+/// The forwarding table goes to a receiver, all of it again when it reconnects.
+#[test]
+fn forwarding_plane_export() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, "interface d0\n type veth peer d1\n ip address 10.0.0.1/24\ninterface d1");
+    eventually("link", || ip("addr show d0").contains("10.0.0.1/24"));
+    let (c, _e) = bgp(&h);
+    add(&*c, VrfId::DEFAULT, &["10.0.0.2", "10.0.0.3"], &["20.0.0.0/24", "20.0.1.0/24"]);
+    eventually("routes", || ip("route").contains("20.0.1.0/24"));
+
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    conf(&h, &format!("fpm address 127.0.0.1 port {}", l.local_addr().unwrap().port()));
+    // Prefixes in the order they came.
+    let routes = |v: &[(u16, Vec<u8>)], ty: u16| v.iter().filter(|m| m.0 == ty && m.1[1] == 24).map(|m| {
+        let mut a = &m.1[12..];
+        while a[2] != 1 {
+            a = &a[(a[0] as usize + 3) & !3..];
+        }
+        [a[4], a[5], a[6]]
+    }).collect::<std::collections::BTreeSet<_>>();
+    let (s, got) = receiver(&l);
+    let both = [[20, 0, 0], [20, 0, 1]].into();
+    eventually("all routes", || routes(&got.lock().unwrap(), libc::RTM_NEWROUTE) == both);
+    let first = got.lock().unwrap().iter().map(|m| m.0).collect::<Vec<_>>();
+    // Two next hops and their group, before any route.
+    assert_eq!(first[..3], [104, 104, 104]);
+
+    // Changes.
+    add(&*c, VrfId::DEFAULT, &["10.0.0.3"], &["20.0.2.0/24"]);
+    let mut b = RouteBatch::new(VrfId::DEFAULT);
+    b.withdraw(p("20.0.0.0/24"));
+    c.submit(b).unwrap();
+    eventually("changes", || {
+        let v = got.lock().unwrap();
+        routes(&v, libc::RTM_NEWROUTE).contains(&[20, 0, 2]) && routes(&v, libc::RTM_DELROUTE).contains(&[20, 0, 0])
+    });
+    let j: serde_json::Value = serde_json::from_str(&h.run("show fpm status json").unwrap()).unwrap();
+    assert_eq!((&j["connected"], &j["connections"]), (&true.into(), &1.into()), "{j}");
+
+    // Lost and back.
+    s.shutdown(std::net::Shutdown::Both).unwrap();
+    let (_s, got) = receiver(&l);
+    eventually("all routes again", || routes(&got.lock().unwrap(), libc::RTM_NEWROUTE) == [[20, 0, 1], [20, 0, 2]].into());
+
+    assert!(h.run("show running-config").unwrap().contains("fpm address 127.0.0.1 port "));
+    conf(&h, "no fpm address");
+    assert!(h.run("show fpm status").unwrap().contains("not configured"));
+}
+
+/// Everything that has a JSON form is valid JSON and says what the text says.
+#[test]
+fn json_output() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, "interface d0\n type veth peer d1\n description a \"quoted\" one\n ip address 10.0.0.1/24\ninterface d1\nip route 30.0.0.0/8 blackhole\n\
+        nexthop-group G\n nexthop 10.0.0.2\npbr-map M seq 5\n match dst-ip 40.0.0.0/8\n set nexthop-group G\ninterface d0\n pbr-policy M\n\
+        segment-routing\n srv6\n  locators\n   locator L\n    prefix fc00:1::/32 block-len 24 node-len 8");
+    eventually("link", || ip("addr show d0").contains("10.0.0.1/24"));
+    let (c, _e) = bgp(&h);
+    // One through another, and one that is not reachable.
+    add(&*c, VrfId::DEFAULT, &["10.0.0.2"], &["20.0.0.0/24"]);
+    add(&*c, VrfId::DEFAULT, &["20.0.0.9"], &["21.0.0.0/24"]);
+    add(&*c, VrfId::DEFAULT, &["10.0.0.2"], &["30.0.0.0/8"]);
+    eventually("routes", || ip("route").contains("21.0.0.0/24"));
+
+    let get = |cmd: &str| -> serde_json::Value {
+        // Routes come as a view that is written elsewhere.
+        let mut v = vec![];
+        match h.command(cmd) {
+            zebra::server::Reply::Text(t) => v = t.unwrap().into_bytes(),
+            zebra::server::Reply::Routes(r) => zebra::cli::write_routes(&mut v, r).unwrap(),
+        }
+        serde_json::from_slice(&v).unwrap_or_else(|e| panic!("{cmd}: {e}: {}", String::from_utf8_lossy(&v)))
+    };
+    let r = get("show ip route json");
+    let one = &r["20.0.0.0/24"][0];
+    assert_eq!((&one["protocol"], &one["installed"], &one["vrfName"], &one["prefixLen"], &one["table"]), (&"bgp".into(), &true.into(), &"default".into(), &24.into(), &254.into()), "{one}");
+    assert_eq!(one["nexthops"][0]["ip"], "10.0.0.2");
+    let hops = &r["21.0.0.0/24"][0]["nexthops"];
+    assert_eq!((&hops[0]["recursive"], &hops[1]["ip"], &hops[1]["interfaceName"], &hops[1]["fib"]), (&true.into(), &"10.0.0.2".into(), &"d0".into(), &true.into()), "{hops}");
+    // The static route wins.
+    let two = r["30.0.0.0/8"].as_array().unwrap();
+    assert_eq!((two.len(), &two[0]["protocol"], &two[0]["nexthops"][0]["blackhole"]), (2, &"static".into(), &true.into()), "{two:?}");
+    assert!(two[1].get("installed").is_none() && two[1]["nexthops"][0].get("fib").is_none(), "{two:?}");
+    assert_eq!(get("show ip route 20.0.0.7 json").as_object().unwrap().len(), 1);
+    assert_eq!(get("show ip route ospf json").as_object().unwrap().len(), 0);
+    assert_eq!(get("show ipv6 route vrf default ospf json").as_object().unwrap().len(), 0);
+    assert_eq!(get("show ip route summary json")["routesTotalFib"], 4);
+
+    let i = get("show interface d0 json");
+    assert_eq!((&i["d0"]["description"], &i["d0"]["operationalStatus"], &i["d0"]["ipAddresses"][0]["address"]), (&"a \"quoted\" one".into(), &"up".into(), &"10.0.0.1/24".into()), "{i}");
+    assert_eq!(get("show vrf json")["default"]["table"], 254);
+    assert!(get("show nexthop-group json").as_object().unwrap().values().any(|g| g["nexthops"][0]["interfaceName"] == "d0"));
+    assert_eq!(get("show pbr map json")[0]["interfaces"][0], "d0");
+    assert_eq!(get("show pbr nexthop-groups json")[0]["name"], "G");
+    assert_eq!(get("show segment-routing srv6 locator json")["locators"][0]["nodeBitsLength"], 8);
+    for cmd in [
+        "interface", "interface brief", "zebra", "mpls table", "label-table", "fpm status", "ipv6 nd ra-interfaces", "evpn", "evpn vni", "evpn mac vni all",
+        "evpn mac vni 7", "evpn arp-cache vni all", "evpn es", "segment-routing srv6 sid", "pbr interface",
+    ] {
+        get(&format!("show {cmd} json"));
+    }
 }

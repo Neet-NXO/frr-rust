@@ -369,6 +369,33 @@ impl Server {
     }
 }
 
+impl Server {
+    pub(super) fn json_srv6(&self, w: &[&str]) -> Result<Json, CmdError> {
+        Ok(match w {
+            ["locator", ..] if !w.contains(&"sid") => {
+                let all = self.conf.locators.iter().map(|(n, c)| {
+                    let mut j = obj! { "name" => n.as_str(), "statusUp" => self.srv6.sent.contains_key(n) };
+                    if let Some(p) = c.prefix {
+                        j.put("prefix", text(&p));
+                    }
+                    if let Some(l) = self.srv6.sent.get(n) {
+                        j.put("blockBitsLength", l.block_len);
+                        j.put("nodeBitsLength", l.node_len);
+                        j.put("functionBitsLength", l.func_len);
+                        j.put("usid", l.usid);
+                    }
+                    j
+                }).collect::<Vec<_>>();
+                obj! { "locators" => all }
+            }
+            ["sid", ..] | ["locator", _, "sid", ..] => Json::map(self.srv6.installed.values().map(|(sid, ok)| {
+                (sid.dst.to_string(), obj! { "behavior" => text(&sid.action), "interface" => self.net.name(sid.dev), "installed" => *ok })
+            })),
+            _ => return Err("expected: show segment-routing srv6 (locator | sid) json".into()),
+        })
+    }
+}
+
 fn delete_sid_route(ctl: &mut NlSock, p: Prefix) {
     let b = nl::rtmsg(true, p.len(), libc::RT_TABLE_MAIN as u32, 0, 0, 0, 0);
     let _ = ctl.request(libc::RTM_DELROUTE, 0, &b, |m| {

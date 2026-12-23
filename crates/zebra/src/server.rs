@@ -15,10 +15,15 @@ mod flow;
 mod owned;
 pub mod pbr;
 mod ra;
+mod show_json;
 mod srv6;
+pub use srv6::SID_METRIC;
 
 use crate::config::*;
 use crate::dplane::{self, Batch, Done};
+use crate::fpm::{self, Export, Tap};
+use crate::json::{text, Json};
+use crate::obj;
 use crate::net::{self, *};
 use crate::nl::{self, Msg, Msgs, NlError, NlSock};
 use crate::rib::{self, Rib, RouteView, Topology};
@@ -51,6 +56,22 @@ pub struct Options {
     pub graceful: Duration,
     /// Leave our routes in the kernel at exit.
     pub retain: bool,
+    /// Called first by every thread.
+    pub on_thread_start: ThreadStart,
+}
+
+#[derive(Clone)]
+pub struct ThreadStart(pub Arc<dyn Fn() + Send + Sync>);
+
+impl Default for ThreadStart {
+    fn default() -> ThreadStart {
+        ThreadStart(Arc::new(|| {}))
+    }
+}
+impl std::fmt::Debug for ThreadStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ThreadStart")
+    }
 }
 
 /// Why a command was not carried out.
@@ -330,7 +351,7 @@ impl Zebra {
         let handle = Handle { tx, waker: waker.clone(), next_client: Arc::new(AtomicU64::new(1)) };
         let (ready_tx, ready) = channel();
         let h = handle.clone();
-        let thread = std::thread::Builder::new().name("rib".into()).spawn(move || match Server::new(opt, h, rx, waker) {
+        let thread = std::thread::Builder::new().name("rib".into()).spawn(move || match { (opt.on_thread_start.0)(); Server::new(opt, h, rx, waker) } {
             Ok(mut s) => {
                 let _ = ready_tx.send(Ok(()));
                 s.run();
@@ -432,6 +453,8 @@ struct Server {
     srv6: srv6::Srv6,
     pbr: pbr::Pbr,
     ra: ra::Ra,
+    tap: Tap,
+    export: Option<Export>,
     handle: Handle,
     /// Packet filters have to be written again.
     filters_dirty: bool,
@@ -483,8 +506,14 @@ impl Server {
         let dp_pid = dp.pid;
         // Must not keep the queue alive, or a lost RIB would not be noticed.
         let (h, h2) = (handle.clone(), handle);
+        let start = opt.on_thread_start.clone();
+        let filters = filter::Filters::new(start.clone());
+        let tap = Tap::default();
+        ctl.tap = Some(tap.clone());
+        let t = tap.clone();
         let dp_thread = std::thread::Builder::new().name("dplane".into()).spawn(move || {
-            dplane::run(dp, dp_rx, |d| {
+            (start.0)();
+            dplane::run(dp, dp_rx, &t, |d| {
                 let _ = h.send(Cmd::Done(d));
             })
         })?;
@@ -495,7 +524,7 @@ impl Server {
             net: Net::default(), net_dirty: true, conf: Config::default(), ifs: HashMap::new(), vrf_gone: HashMap::new(), speeds: HashMap::new(),
             rib: Rib::new(range), connected: HashSet::new(), statics: BTreeMap::new(),
             foreign: HashMap::new(), foreign_nh: HashMap::new(), touched: vec![],
-            clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), held_down: HashSet::new(), label_room: 0, holds: BTreeMap::new(), evpn: Default::default(), srv6: Default::default(), pbr: Default::default(), ra: Default::default(), handle: h2, filters_dirty: false, filters: Default::default(), sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
+            clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), held_down: HashSet::new(), label_room: 0, holds: BTreeMap::new(), evpn: Default::default(), srv6: Default::default(), pbr: Default::default(), ra: Default::default(), handle: h2, tap, export: None, filters_dirty: false, filters, sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
             resync_at: None, foreign_audit_at: None, retry_at: None, retry_delay: RETRY, sweep_at: None,
             old_range: 1 - range, since_trim: 0,
         };
@@ -1424,6 +1453,7 @@ impl Server {
         self.sync_srv6();
         self.sync_pbr();
         self.sync_ra();
+        self.sync_fpm();
         // Written only if the text has changed.
         self.filters_dirty |= self.own.flows.iter().next().is_some() || self.filters.active();
         self.announce(gone);
@@ -1734,6 +1764,24 @@ impl Server {
                 });
                 if n == self.conf.statics.len() { Err("no such route".into()) } else { Ok(()) }
             }
+            ["fpm", "address", a, rest @ ..] => {
+                let port = match rest {
+                    [] => Some(fpm::PORT),
+                    ["port", p] => p.parse().ok().filter(|p| *p != 0),
+                    _ => return Err(CmdError::Unknown),
+                };
+                match (a.parse::<IpAddr>(), port) {
+                    (Ok(a), Some(p)) => {
+                        self.conf.fpm = Some((a, p).into());
+                        Ok(())
+                    }
+                    _ => Err("expected: fpm address ADDRESS [port (1-65535)]".into()),
+                }
+            }
+            ["no", "fpm", "address", ..] => {
+                self.conf.fpm = None;
+                Ok(())
+            }
             ["mpls", "lsp", rest @ ..] if !rest.is_empty() => self.configure_lsp(true, rest),
             ["no", "mpls", "lsp", rest @ ..] if !rest.is_empty() => self.configure_lsp(false, rest),
             ["mpls", "label", "dynamic-block", a, b] => match (a.parse(), b.parse()) {
@@ -1960,9 +2008,33 @@ impl Server {
         r.map_err(CmdError::Failed)
     }
 
+    fn sync_fpm(&mut self) {
+        if self.export.as_ref().map(|e| e.to) == self.conf.fpm {
+            return;
+        }
+        self.export = None;
+        if let Some(to) = self.conf.fpm {
+            match Export::start(to, self.tap.clone(), self.opt.on_thread_start.clone()) {
+                Ok(e) => self.export = Some(e),
+                Err(e) => crate::log!("FPM: {e}"),
+            }
+        }
+    }
+
+    fn json_fpm(&self) -> Json {
+        let Some(e) = &self.export else { return obj! { "configured" => false } };
+        obj! {
+            "configured" => true, "address" => text(&e.to.ip()), "port" => e.to.port() as u32, "connected" => e.feed.connected(),
+            "connections" => e.feed.connects.load(Ordering::Relaxed), "messagesSent" => e.feed.messages.load(Ordering::Relaxed),
+        }
+    }
+
     fn show(&self, w: &[&str]) -> Result<String, CmdError> {
         use std::fmt::Write;
         let mut s = String::new();
+        if let [w @ .., "json"] = w {
+            return self.show_json(w);
+        }
         match w {
             ["running-config"] => return Ok(self.conf.render()),
             ["interface", "brief"] => {
@@ -2017,7 +2089,7 @@ impl Server {
                     let _ = writeln!(s, "vrf {n} table {t} inactive");
                 }
             }
-            ["nexthop-group", ..] => return Ok(self.rib.show_groups(&|i| self.net.vrf_name(i))),
+            ["nexthop-group", ..] => return Ok(self.rib.show_groups(&|i| self.net.name(i))),
             ["memory"] | ["zebra"] => {
                 let r = self.rib.stats();
                 let _ = writeln!(s, "IPv4 prefixes          {}", r.routes4);
@@ -2029,6 +2101,13 @@ impl Server {
                 let _ = writeln!(s, "Waiting for the kernel {}", r.queued + self.in_flight);
                 let _ = writeln!(s, "Failed installations   {}", self.rib.failed);
             }
+            ["fpm", "status" | "counters"] => match &self.export {
+                None => s += "FPM is not configured\n",
+                Some(e) => {
+                    let _ = writeln!(s, "FPM {} {}", e.to, if e.feed.connected() { "connected" } else { "not connected" });
+                    let _ = writeln!(s, "Connections   {}\nMessages sent {}", e.feed.connects.load(Ordering::Relaxed), e.feed.messages.load(Ordering::Relaxed));
+                }
+            },
             ["evpn", rest @ ..] => return self.show_evpn(rest),
             ["pbr", rest @ ..] => return self.show_pbr(rest),
             ["ipv6", "nd", "ra-interfaces", ..] => return Ok(self.show_ra()),
@@ -2056,8 +2135,15 @@ impl Server {
             }
             w = rest;
         }
+        let mut json = false;
+        if let [rest @ .., "json"] = w {
+            (json, w) = (true, rest);
+        }
         let name = |i: u32| self.net.name(i);
-        let view = |want: &dyn Fn(&Prefix, Proto) -> bool| self.rib.view(vrf, |p, r| p.is_ipv6() == v6 && want(p, r), &name);
+        let view = |want: &dyn Fn(&Prefix, Proto) -> bool| {
+            let v = self.rib.view(vrf, |p, r| p.is_ipv6() == v6 && want(p, r), &name, json);
+            RouteView { vrf: json.then(|| (vrf, self.net.vrf_name(vrf), self.sent_vrfs.get(&vrf).map_or(254, |v| v.table))), ..v }
+        };
         Reply::Routes(match w {
             [] => view(&|_, _| true),
             ["summary"] => {
@@ -2067,6 +2153,12 @@ impl Server {
                     let e = n.entry(v.paths[&r.path].0).or_default();
                     e.0 += 1;
                     e.1 += (r.mark == '*') as usize;
+                }
+                if json {
+                    let one = |(p, (a, b)): (&Proto, &(usize, usize))| obj! { "type" => p.name(), "rib" => *a, "fib" => *b };
+                    let sum = |f: fn(&(usize, usize)) -> usize| n.values().map(f).sum::<usize>();
+                    let j = obj! { "routes" => n.iter().map(one).collect::<Vec<_>>(), "routesTotal" => sum(|x| x.0), "routesTotalFib" => sum(|x| x.1) };
+                    return Reply::Text(Ok(format!("{j}\n")));
                 }
                 let mut s = format!("{:<12}{:>10}{:>10}\n", "Source", "Routes", "FIB");
                 for (p, (a, b)) in n {

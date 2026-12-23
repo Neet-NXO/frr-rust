@@ -235,6 +235,8 @@ pub struct NlSock {
     pub pid: u32,
     seq: u32,
     rbuf: Vec<u8>,
+    /// Gets copies of accepted requests about routes and next hops.
+    pub tap: Option<crate::fpm::Tap>,
 }
 
 fn check(r: isize) -> io::Result<usize> {
@@ -258,7 +260,7 @@ impl NlSock {
             let mut len = std::mem::size_of_val(&sa) as u32;
             check(libc::bind(raw, &sa as *const _ as *const _, len) as isize)?;
             check(libc::getsockname(raw, &mut sa as *mut _ as *mut _, &mut len) as isize)?;
-            let s = NlSock { fd, pid: sa.nl_pid, seq: 0, rbuf: vec![0; 64 * 1024] };
+            let s = NlSock { fd, pid: sa.nl_pid, seq: 0, rbuf: vec![0; 64 * 1024], tap: None };
             for (force, plain) in [(libc::SO_RCVBUFFORCE, libc::SO_RCVBUF), (libc::SO_SNDBUFFORCE, libc::SO_SNDBUF)] {
                 if s.opt(libc::SOL_SOCKET, force, buf as i32).is_err() {
                     s.opt(libc::SOL_SOCKET, plain, buf as i32)?;
@@ -368,7 +370,13 @@ impl NlSock {
             for r in Msgs(b) {
                 if r.ty == NLMSG_ERROR && r.seq == seq {
                     return match error_of(&r) {
-                        0 => Ok(()),
+                        0 => {
+                            let wanted = [libc::RTM_NEWROUTE, libc::RTM_DELROUTE, RTM_NEWNEXTHOP, RTM_DELNEXTHOP].contains(&ty);
+                            if let Some(t) = self.tap.as_ref().filter(|_| wanted) {
+                                t.push(m.buf);
+                            }
+                            Ok(())
+                        }
                         e => Err(NlError { errno: e, text: error_text(&r) }),
                     };
                 }
