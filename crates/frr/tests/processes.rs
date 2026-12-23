@@ -1,0 +1,390 @@
+//! The whole program with modules made for testing: this file is both the test
+//! and, when started with options, the program.
+
+use frr::app;
+use frr::child::ServiceDef;
+use frr::core;
+use module_api::*;
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as Run, ExitCode, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+// ---- the program ----
+
+/// Keeps `NAME ...` statements in the section `bfd`.
+struct Fake {
+    name: &'static str,
+    rib: bool,
+    survives: bool,
+}
+struct Live {
+    name: &'static str,
+    ctx: Context,
+    lines: Mutex<Vec<String>>,
+    /// How often the RIB was there.
+    seen: Arc<Mutex<u32>>,
+    _keep: Subscription,
+}
+
+/// Stands for the RIB.
+trait Num: Send + Sync {}
+struct There;
+impl Num for There {}
+
+fn overflow(n: u64) -> u64 {
+    let a = std::hint::black_box([n; 1000]);
+    if a[3] == u64::MAX { 0 } else { overflow(n + 1) + a[5] }
+}
+
+impl Module for Fake {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn uses_rib(&self) -> bool {
+        self.rib
+    }
+    fn survives_rib(&self) -> bool {
+        self.survives
+    }
+    fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
+        let seen = Arc::new(Mutex::new(0));
+        let s = seen.clone();
+        let keep = if self.name == "zebra" {
+            ctx.services().provide::<dyn Num>(Arc::new(There))
+        } else {
+            ctx.services().watch::<dyn Num>(move |v| *s.lock().unwrap() += v.is_some() as u32)
+        };
+        info!("started, again: {}", ctx.restarted());
+        Ok(Arc::new(Live { name: self.name, ctx, lines: Mutex::default(), seen, _keep: keep }))
+    }
+}
+
+impl Instance for Live {
+    fn configure(&self, new: &[ConfigLine]) -> Vec<Result<(), CmdError>> {
+        let mut g = self.lines.lock().unwrap();
+        new.iter()
+            .map(|l| {
+                let (no, w) = l.words();
+                if l.line == "bfd" {
+                    return Ok(());
+                }
+                if l.section() != Section::Bfd || (w[0] != self.name && w[0] != "all") {
+                    return Err(CmdError::Unknown);
+                }
+                match w[1] {
+                    "crash" => panic!("bad statement"),
+                    "refuse" => return Err("refused".into()),
+                    _ => {}
+                }
+                g.retain(|o| *o != w.join(" "));
+                if !no {
+                    g.push(l.line.clone());
+                }
+                Ok(())
+            })
+            .collect()
+    }
+    fn running_config(&self) -> String {
+        let g = self.lines.lock().unwrap();
+        if g.is_empty() { String::new() } else { format!("bfd\n{}exit\n", g.iter().map(|l| format!(" {l}\n")).collect::<String>()) }
+    }
+    fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
+        match line.strip_prefix(self.name).ok_or(CmdError::Unknown)?.trim() {
+            "boom" => {
+                self.ctx.spawn("boom", || panic!("boom")).unwrap();
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            "abort" => std::process::abort(),
+            "overflow" => drop(writeln!(out, "{}", overflow(0))),
+            "panic" => panic!("in a command"),
+            "seen" => writeln!(out, "{}", self.seen.lock().unwrap())?,
+            "lots" => {
+                for n in 0..200_000 {
+                    writeln!(out, "line {n}")?;
+                }
+            }
+            _ => return Err(CmdError::Unknown),
+        }
+        Ok(())
+    }
+    fn stop(&self, why: Stop) {
+        info!("stopped: {why:?}");
+    }
+}
+
+fn client(s: &Services, _: &Path) -> Option<Subscription> {
+    Some(s.provide::<dyn Num>(Arc::new(There)))
+}
+fn server(s: &Services, l: UnixListener) -> Subscription {
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let mut c = c.unwrap();
+            c.read_exact(&mut [0]).unwrap();
+            c.write_all(&[1]).unwrap();
+            std::mem::forget(c);
+        }
+    });
+    s.watch::<dyn Num>(|_| {})
+}
+
+fn program() -> ExitCode {
+    let f = |name, rib, survives| Box::new(Fake { name, rib, survives }) as Box<dyn Module>;
+    app::main(
+        |_| vec![Box::new(core::Core), f("zebra", false, false), f("aa", false, false), f("bb", true, false), f("cc", true, true)],
+        &[ServiceDef { name: "rib", owner: "zebra", client, server }],
+    )
+}
+
+// ---- the test ----
+
+struct Test {
+    dir: PathBuf,
+    p: Child,
+}
+
+impl Test {
+    fn new(name: &str, config: &str) -> Test {
+        let dir = std::env::temp_dir().join(format!("frr-proc-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("frr.conf"), config).unwrap();
+        Test { p: Test::launch(&dir), dir }
+    }
+    fn launch(dir: &Path) -> Child {
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("out")).unwrap();
+        let d = |n: &str| dir.join(n).display().to_string();
+        let p = Run::new(std::env::current_exe().unwrap())
+            .args(["-f", &d("frr.conf"), "-s", &d("v.sock"), "-d", &d("state")])
+            .stdin(Stdio::null())
+            .stderr(log.try_clone().unwrap())
+            .stdout(log)
+            .spawn()
+            .unwrap();
+        eventually("start", || UnixStream::connect(dir.join("v.sock")).is_ok_and(|mut s| {
+            s.write_all(b"show version\n").is_ok() && s.set_read_timeout(Some(Duration::from_secs(5))).is_ok() && s.read(&mut [0]).is_ok_and(|n| n > 0)
+        }));
+        p
+    }
+    /// Commands separated by `;` in one session. Ends early if the other side goes away.
+    fn run(&self, lines: &str) -> String {
+        let mut s = UnixStream::connect(self.dir.join("v.sock")).unwrap();
+        let mut o = vec![];
+        for l in lines.split(';') {
+            s.write_all(format!("{l}\n").as_bytes()).unwrap();
+            let mut b = [0; 4096];
+            let mut answer = vec![];
+            while !(answer.ends_with(b"\n") && answer.contains(&0)) {
+                match s.read(&mut b) {
+                    Ok(n) if n > 0 => answer.extend(&b[..n]),
+                    _ => return "connection lost".into(),
+                }
+            }
+            o.extend(answer.split(|c| *c == 0).next().unwrap());
+        }
+        String::from_utf8(o).unwrap()
+    }
+    fn pid(&self, name: &str) -> i32 {
+        let t = self.run("show memory");
+        t.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|w| w[0] == name).map_or(0, |w| w[1].parse().unwrap())
+    }
+    fn pids(&self) -> Vec<i32> {
+        ["zebra", "aa", "bb", "cc"].iter().map(|n| self.pid(n)).collect()
+    }
+    fn all_up(&self) -> bool {
+        self.pids().iter().all(|p| *p > 0)
+    }
+    fn conf(&self) -> String {
+        self.run("show running-config")
+    }
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("out")).unwrap()
+    }
+    fn end(mut self) {
+        kill(self.p.id() as i32, libc::SIGTERM);
+        assert!(self.p.wait().unwrap().success(), "{}", self.log());
+        assert!(!self.dir.join("v.sock").exists());
+        assert!(!self.log().contains("does not"), "{}", self.log());
+        std::fs::remove_dir_all(&self.dir).unwrap();
+    }
+}
+
+fn kill(pid: i32, s: i32) {
+    assert!(pid > 1);
+    assert_eq!(unsafe { libc::kill(pid, s) }, 0);
+}
+fn alive(pid: i32) -> bool {
+    // A zombie does not count.
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|t| !t.contains(") Z "))
+}
+fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !f() {
+        assert!(Instant::now() < end, "timeout: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+const CONF: &str = "hostname r\nbfd\n aa 1\n bb 2\n cc 3\n all 4\nexit\n";
+const SHOWN: &str = "!\nhostname r\n!\nbfd\n all 4\n aa 1\n bb 2\n cc 3\nexit\n!\n";
+
+fn sorted(t: &str) -> Vec<String> {
+    let mut v: Vec<String> = t.lines().map(str::to_string).collect();
+    v.sort();
+    v
+}
+
+/// Whatever way a protocol dies, the others do not notice.
+fn protocols_die_alone() {
+    let t = Test::new("die", CONF);
+    assert_eq!(sorted(&t.conf()), sorted(SHOWN));
+    let mut before = t.pids();
+    for (n, how) in ["boom", "abort", "overflow"].into_iter().enumerate() {
+        assert_eq!(t.run(&format!("aa {how}")), "% the process died\n");
+        eventually(how, || t.all_up() && t.pid("aa") != before[1]);
+        let now = t.pids();
+        assert_eq!((now[0], now[2], now[3]), (before[0], before[2], before[3]));
+        assert_eq!(sorted(&t.conf()), sorted(SHOWN));
+        assert_eq!(t.run("show modules | include ^aa").split_whitespace().nth(4).unwrap(), (n + 1).to_string());
+        before = now;
+    }
+    assert_eq!(t.run("aa panic"), "% aa: internal error: in a command\n");
+    assert_eq!(t.run("aa lots | count").trim().split(' ').next_back().map(|_| ()), Some(()));
+    assert_eq!(t.pids(), before);
+    // Reasons are kept, and the log is that of all processes.
+    assert!(t.log().contains("AA: error: panic in thread 'boom': boom at "), "{}", t.log());
+    assert!(t.log().contains("aa failed: boom at "));
+    assert!(t.log().contains("SIGABRT"));
+    assert!(t.run("show logging | include CC: started").contains("started, again: false"));
+    t.end();
+}
+
+fn configuration_goes_on_without_a_module() {
+    let t = Test::new("down", CONF);
+    // The first statement that kills it is not kept; then it is away for a while.
+    assert_eq!(t.run("conf t;bfd;aa crash"), "% aa: the process died; it restarts with its previous configuration\n");
+    eventually("restart", || t.all_up());
+    t.run("aa abort");
+    eventually("restart", || t.all_up());
+    t.run("aa abort");
+    assert_eq!(t.run("conf t;bfd;aa 5;bb 6"), "% Unknown command: aa 5 (kept for aa, which is not running)\n");
+    // Known to others, but it must learn it too.
+    assert_eq!(t.run("conf t;bfd;no all 4;all 7"), "");
+    assert!(t.conf().contains(" aa 5\n"));
+    eventually("restart", || t.all_up());
+    assert_eq!(sorted(&t.run("show running-config aa")), sorted("!\nbfd\n aa 1\n aa 5\n all 7\nexit\n!\n"));
+    assert!(t.log().contains("again: true"));
+    t.end();
+}
+
+fn the_rib_restarts() {
+    let t = Test::new("rib", CONF);
+    let old = t.pids();
+    kill(old[0], libc::SIGKILL);
+    eventually("restart", || t.all_up() && t.pid("zebra") != old[0] && t.pid("bb") != old[2]);
+    let new = t.pids();
+    // One does not use it, and one can do without for a while.
+    assert_eq!((new[1], new[3]), (old[1], old[3]));
+    eventually("the service is back", || t.run("cc seen") == "2\n");
+    assert_eq!(sorted(&t.conf()), sorted(SHOWN));
+    assert!(t.log().contains("bb restarts: the RIB restarts"));
+    // By command, everything is back when the command is.
+    assert_eq!(t.run("module restart zebra"), "");
+    let newer = t.pids();
+    assert!(newer[0] != new[0] && newer[2] != new[2] && newer[1] == new[1] && newer[3] == new[3] && t.all_up());
+    assert_eq!(t.run("module restart aa;module restart x"), "% no module x\n");
+    assert!(t.pid("aa") != new[1] && t.pid("aa") > 0);
+    assert_eq!(sorted(&t.conf()), sorted(SHOWN));
+    t.end();
+}
+
+fn the_management_restarts() {
+    let t = Test::new("mgmt", CONF);
+    // Not in the file.
+    t.run("conf t;hostname other;ip prefix-list P permit any;bfd;aa 9;end;conf private;bfd;bb 9;commit confirmed 1");
+    let old = t.conf();
+    assert!(old.contains("other") && old.contains("aa 9") && old.contains("bb 9"));
+    let pids = t.pids();
+    // The copy is made at most once in a second.
+    eventually("copy", || std::fs::read_to_string(t.dir.join("v.d/running.conf")).is_ok_and(|c| c == old));
+    kill(t.pid("mgmt"), libc::SIGKILL);
+    std::thread::sleep(Duration::from_millis(100));
+    eventually("restart", || t.run("show version") != "connection lost");
+    assert_eq!(t.conf(), old);
+    assert_eq!(t.pids(), pids);
+    // Nobody has been given anything again.
+    assert_eq!(t.log().matches("started, again").count(), 4);
+    assert!(std::fs::read_to_string(t.dir.join("v.d/confirm.conf")).unwrap().contains("bfd"));
+    assert_eq!(t.run("conf t;bfd;no aa 9"), "");
+    // A protocol that dies together with the management gets everything back too.
+    eventually("copy", || !std::fs::read_to_string(t.dir.join("v.d/running.conf")).unwrap().contains("aa 9"));
+    let old = t.conf();
+    let mgmt = t.pid("mgmt");
+    kill(t.pid("aa"), libc::SIGKILL);
+    kill(mgmt, libc::SIGKILL);
+    std::thread::sleep(Duration::from_millis(100));
+    eventually("restart", || t.run("show version") != "connection lost" && t.all_up());
+    assert_eq!(sorted(&t.conf()), sorted(&old));
+    t.end();
+}
+
+fn the_main_process_is_killed() {
+    let mut t = Test::new("main", CONF);
+    let pids = t.pids();
+    t.p.kill().unwrap();
+    t.p.wait().unwrap();
+    // The next one waits until they are gone.
+    t.p = Test::launch(&t.dir);
+    assert!(pids.iter().all(|p| !alive(*p)));
+    eventually("start", || t.all_up());
+    assert_eq!(sorted(&t.conf()), sorted(SHOWN));
+    // Only one at a time.
+    let d = |n: &str| t.dir.join(n).display().to_string();
+    let o = Run::new(std::env::current_exe().unwrap()).args(["-f", &d("frr.conf"), "-s", &d("v.sock"), "-d", &d("state")]).output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stdout).contains("another instance"));
+    t.end();
+}
+
+fn signals() {
+    let t = Test::new("signals", CONF);
+    let log = t.dir.join("log");
+    t.run(&format!("conf t;log file {}", log.display()));
+    std::fs::rename(&log, t.dir.join("log.1")).unwrap();
+    kill(t.p.id() as i32, libc::SIGUSR1);
+    eventually("log file", || log.exists());
+    std::thread::sleep(Duration::from_millis(200));
+    // Every process writes to the new one.
+    t.run("aa boom");
+    eventually("message", || std::fs::read_to_string(&log).unwrap().contains("AA: error: panic"));
+    eventually("restart", || t.all_up());
+    std::fs::write(t.dir.join("frr.conf"), CONF.replace("aa 1", "aa 8")).unwrap();
+    kill(t.p.id() as i32, libc::SIGHUP);
+    eventually("reload", || t.conf().contains("aa 8") && !t.conf().contains("aa 1"));
+    t.end();
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-f" || a == "--child") {
+        return program();
+    }
+    let all: [(&str, fn()); 6] = [
+        ("protocols_die_alone", protocols_die_alone),
+        ("configuration_goes_on_without_a_module", configuration_goes_on_without_a_module),
+        ("the_rib_restarts", the_rib_restarts),
+        ("the_management_restarts", the_management_restarts),
+        ("the_main_process_is_killed", the_main_process_is_killed),
+        ("signals", signals),
+    ];
+    let want: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+    let run: Vec<_> = all.into_iter().filter(|t| want.is_empty() || want.iter().any(|w| t.0.contains(w.as_str()))).map(|(n, f)| (n, std::thread::Builder::new().name(n.into()).spawn(f).unwrap())).collect();
+    let results: Vec<_> = run.into_iter().map(|(n, h)| (n, h.join().is_ok())).collect();
+    for (n, ok) in &results {
+        println!("test {n} ... {}", if *ok { "ok" } else { "FAILED" });
+    }
+    let failed = results.iter().filter(|r| !r.1).count();
+    println!("\ntest result: {}. {} passed; {failed} failed", if failed == 0 { "ok" } else { "FAILED" }, results.len() - failed);
+    if failed == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}

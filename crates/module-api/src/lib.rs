@@ -1,7 +1,9 @@
-//! What a protocol implements to run inside the single `frr` process.
+//! What a protocol implements to be a part of the `frr` program.
 //!
-//! A protocol is a library crate with a [`Module`]; the host starts it, feeds
-//! it configuration and commands, and restarts it alone if it panics.
+//! A protocol is a library crate with a [`Module`]. `frr` runs it in a child
+//! process of its own, feeds it configuration and commands, and starts it again
+//! if it dies. Modules reach each other through [`Services`] only; what is
+//! behind a service is in another process, and nothing else is shared.
 //!
 //! ```ignore
 //! pub struct Rip;
@@ -19,23 +21,23 @@
 //!
 //! * Threads are started with [`Context::spawn`]. Threads of an async runtime
 //!   call [`Context::enter`] first (tokio: `on_thread_start`). That is how a
-//!   panic is traced to its module.
+//!   panic is noticed: it ends the process, which then starts again.
 //! * Every module is always started. Until there is configuration for it, it
 //!   opens no sockets, and starts no threads and allocates no tables it can do without.
 //! * No process-wide side effects: no signal handlers, no `exit`, no
 //!   `#[global_allocator]`, no panic hook, no `chdir`, no `panic = "abort"`.
-//!   Panics are contained; aborts (stack overflow, a panic while unwinding,
-//!   undefined behaviour in `unsafe`) are not and take all protocols down.
+//!   In tests, several modules share a process.
 //! * Log with [`error!`], [`warn!`], [`info!`] and [`debug!`].
 
 pub mod config;
-mod context;
+pub mod context;
 pub mod log;
 mod service;
 
 pub use config::{ConfigLine, Cursor, Section};
 pub use context::{Context, Failure, Setup};
 pub use rib_api;
+pub use rib_api::RibService;
 pub use service::{Services, Subscription};
 
 use std::fmt;
@@ -56,6 +58,17 @@ pub trait Module: Send + Sync {
     /// The configuration may change without a command, because it follows the
     /// system. The host then reads it regularly.
     fn follows_system(&self) -> bool {
+        false
+    }
+
+    /// Needs the RIB: [`Module::start`] is called once it is there.
+    fn uses_rib(&self) -> bool {
+        true
+    }
+
+    /// Goes on when the RIB restarts: watches for [`RibService`], connects again
+    /// and sends everything again. Others are restarted together with the RIB.
+    fn survives_rib(&self) -> bool {
         false
     }
 
@@ -137,7 +150,9 @@ impl From<io::Error> for CmdError {
 /// `show ip route [vrf NAME] [<A.B.C.D|A.B.C.D/M|summary>] [json]`
 ///
 /// Words with a lower case letter first are keywords, `[...]` is optional and
-/// `<a|b>` a choice; both nest and can hold several words. Anything else is an
+/// `<a|b>` a choice; both nest and can hold several words. `{a|b}` is one or more
+/// of them in any order, and `...` after brackets or an argument is one or more of
+/// that. Anything else is an
 /// argument: `NAME`, `A.B.C.D`, `X:X::X:X/M`, or `(1-255)` for a checked range. A
 /// final `LINE...` takes the rest of the line. Leave out `no`: it is accepted
 /// before any configuration command.
@@ -157,6 +172,3 @@ impl Command {
         Command { section, syntax, help }
     }
 }
-
-/// Registered in [`Services`] by the module that owns the RIB.
-pub use rib_api::RibService;

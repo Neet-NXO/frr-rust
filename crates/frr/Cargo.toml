@@ -1,0 +1,28 @@
+[package]
+name = "frr"
+description = "The FRR program: guards the processes of the protocols, and has the command line"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+module-api = { path = "../module-api" }
+filter = { path = "../filter" }
+bfd-api = { path = "../bfd-api" }
+ldp-api = { path = "../ldp-api" }
+zebra = { path = "../zebra" }
+libc = "0.2"
+regex = "1"
+mimalloc = { version = "0.1", default-features = false }
+
+[[bin]]
+name = "frr"
+path = "src/bin/frr.rs"
+
+[[bin]]
+name = "vtysh"
+path = "src/bin/vtysh.rs"
+
+[[test]]
+name = "processes"
+harness = false

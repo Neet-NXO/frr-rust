@@ -121,6 +121,9 @@ impl Module for ZebraModule {
     fn commands(&self) -> &'static [Command] {
         COMMANDS
     }
+    fn uses_rib(&self) -> bool {
+        false
+    }
     fn follows_system(&self) -> bool {
         true
     }

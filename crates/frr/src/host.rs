@@ -1,0 +1,928 @@
+//! The management of the modules: holds the configuration together, feeds the
+//! modules with it, and restores it to those that were restarted.
+//!
+//! A module is either in this process (`core`, and modules made for tests) or
+//! in one of its own, which the main process starts and which then connects.
+
+use crate::grammar::Grammar;
+use crate::remote::{Conn, End, Op, Parser, Remote};
+use crate::tree::{self, Tree};
+use module_api::*;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::os::unix::net::UnixListener;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// How long the RIB keeps the routes of a module that restarts.
+pub const HOLD: Duration = Duration::from_secs(300);
+/// How long a module may take to stop.
+const STOP: Duration = Duration::from_secs(10);
+/// How long a module may take over a configuration before it counts as hung.
+const CONFIGURE: Duration = Duration::from_secs(300);
+/// A module that ran for this long starts anew with short restart delays.
+const STABLE: Duration = Duration::from_secs(300);
+/// How long to wait at the start for the processes of all modules.
+const ARRIVE: Duration = Duration::from_secs(30);
+/// How long to wait for a process that restarts by command.
+const RETURN: Duration = Duration::from_secs(15);
+/// The least time between two copies of the running configuration.
+const SNAPSHOT_EVERY: Duration = Duration::from_secs(1);
+/// Copy of the running configuration, for a new management process.
+pub const SNAPSHOT: &str = "running.conf";
+/// Time and configuration to go back to, if a commit is not confirmed.
+pub const CONFIRM: &str = "confirm.conf";
+const TICK: Duration = Duration::from_secs(10);
+/// The module that all after it depend on.
+const RIB: &str = "zebra";
+
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Clone)]
+struct Live {
+    ctx: Context,
+    instance: Arc<dyn Instance>,
+    /// The same, if it is in another process.
+    remote: Option<Arc<Remote>>,
+}
+
+#[derive(Default)]
+struct State {
+    live: Option<Live>,
+    generation: u64,
+    started: Option<Instant>,
+    /// Since the module was last stable.
+    failures: u32,
+    restarts: u32,
+    last_failure: Option<String>,
+    retry_at: Option<Instant>,
+    /// What to give the next instance.
+    config: String,
+    /// Statements from the time when this module was down.
+    pending: Vec<Pending>,
+}
+
+#[derive(Clone)]
+struct Pending {
+    line: ConfigLine,
+    /// Another module knew it, which has it in its configuration.
+    known: bool,
+}
+
+struct Slot {
+    module: Box<dyn Module>,
+    state: Mutex<State>,
+    remote: bool,
+    /// A process that waits for its module's configuration.
+    conn: Mutex<Option<Conn>>,
+}
+
+enum Event {
+    Failed(Failure),
+    /// A process ended because it wanted to be started again.
+    Left(usize, u64, String),
+    Arrived(usize),
+    Restart(usize, Sender<Result<(), String>>),
+    Wake,
+    Stop,
+}
+
+pub struct Options {
+    pub config: PathBuf,
+    pub state_dir: PathBuf,
+}
+
+/// For modules in other processes.
+pub struct Processes {
+    /// Where they connect.
+    pub listener: UnixListener,
+    /// For what must survive this process, but not all of them.
+    pub run_dir: PathBuf,
+    /// Names of the modules that are not in another process.
+    pub local: Vec<&'static str>,
+    /// Take over from a management process that has died.
+    pub resume: bool,
+}
+
+/// The outcome of configuration statements.
+#[derive(Debug, Default)]
+pub struct Report {
+    /// Index of the statement and what is wrong with it.
+    pub errors: Vec<(usize, String)>,
+}
+
+pub struct Host {
+    pub opt: Options,
+    slots: Vec<Slot>,
+    services: Services,
+    pub grammar: Grammar,
+    /// Held while the configuration changes and while modules start and stop.
+    order: Mutex<()>,
+    tx: Mutex<Sender<Event>>,
+    /// `commit confirmed`: when to go back, and to what.
+    confirm: Mutex<Option<(SystemTime, String)>>,
+    run_dir: Option<PathBuf>,
+    /// Signals a change of `Slot::conn`.
+    arrived: Condvar,
+    /// Settings for logging that the processes have.
+    log: Mutex<String>,
+}
+
+pub struct ModuleInfo {
+    pub name: &'static str,
+    pub up: Option<Duration>,
+    pub restarts: u32,
+    pub last_failure: Option<String>,
+    /// Its process, if it is not this one.
+    pub pid: Option<i32>,
+}
+
+impl Host {
+    /// The first modules start first; the RIB must come before its users.
+    pub fn start(modules: Vec<Box<dyn Module>>, opt: Options, processes: Option<Processes>) -> Result<(Arc<Host>, std::thread::JoinHandle<()>), String> {
+        std::fs::create_dir_all(&opt.state_dir).map_err(|e| format!("{}: {e}", opt.state_dir.display()))?;
+        let mut grammar = Grammar::default();
+        for (i, m) in modules.iter().enumerate() {
+            for c in m.commands() {
+                if let Err(e) = grammar.add(i, c) {
+                    warn!("{}: {e}", m.name());
+                }
+            }
+        }
+        for c in crate::session::COMMANDS.iter().chain(crate::session::SECTIONS).chain(filter::COMMANDS) {
+            grammar.add(usize::MAX, c)?;
+        }
+        let (tx, rx) = channel();
+        let remote = |n: &str| processes.as_ref().is_some_and(|p| !p.local.contains(&n));
+        let host = Arc::new(Host {
+            opt,
+            slots: modules.into_iter().map(|module| Slot { remote: remote(module.name()), module, state: Mutex::default(), conn: Mutex::default() }).collect(),
+            services: Services::default(),
+            grammar,
+            order: Mutex::default(),
+            tx: Mutex::new(tx),
+            confirm: Mutex::default(),
+            run_dir: processes.as_ref().map(|p| p.run_dir.clone()),
+            arrived: Condvar::new(),
+            log: Mutex::default(),
+        });
+        let mut resume = false;
+        if let Some(p) = processes {
+            resume = p.resume && host.resume();
+            let h = host.clone();
+            std::thread::Builder::new().name("arrivals".into()).spawn(move || h.arrivals(p.listener)).map_err(|e| e.to_string())?;
+            let end = Instant::now() + ARRIVE;
+            for s in &host.slots {
+                if !host.wait_for(s, end) {
+                    error!("{} does not start; going on without it", s.module.name());
+                }
+            }
+        }
+        {
+            let _o = lock(&host.order);
+            for i in 0..host.slots.len() {
+                if let Err(e) = host.launch(i, false) {
+                    if host.slots[i].module.name() == RIB && !host.slots[i].remote {
+                        return Err(format!("{RIB}: {e}"));
+                    }
+                }
+            }
+        }
+        if !resume {
+            host.load_startup()?;
+        }
+        let h = host.clone();
+        let t = std::thread::Builder::new().name("supervisor".into()).spawn(move || h.supervise(rx)).map_err(|e| e.to_string())?;
+        Ok((host, t))
+    }
+
+    // ---- processes ----
+
+    fn arrivals(&self, l: UnixListener) {
+        for s in l.incoming() {
+            match s.and_then(Conn::accept) {
+                Ok(c) => {
+                    let Some(i) = self.slots.iter().position(|s| s.remote && s.module.name() == c.name) else {
+                        warn!("unexpected process {} ({})", c.pid, c.name);
+                        continue;
+                    };
+                    *lock(&self.slots[i].conn) = Some(c);
+                    self.arrived.notify_all();
+                    let _ = lock(&self.tx).send(Event::Arrived(i));
+                }
+                Err(e) => {
+                    warn!("a process could not connect: {e}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+
+    /// Whether the module's process is there, at the latest at `end`.
+    fn wait_for(&self, s: &Slot, end: Instant) -> bool {
+        if !s.remote {
+            return true;
+        }
+        let g = lock(&s.conn);
+        let left = end.saturating_duration_since(Instant::now());
+        let (g, _) = self.arrived.wait_timeout_while(g, left, |c| c.is_none()).unwrap_or_else(PoisonError::into_inner);
+        g.is_some()
+    }
+
+    /// Take over what the previous management process left. False: nothing.
+    fn resume(&self) -> bool {
+        let Some(d) = &self.run_dir else { return false };
+        let Ok(text) = std::fs::read_to_string(d.join(SNAPSHOT)) else { return false };
+        info!("taking over from the previous management process");
+        // Those that have their configuration still will not be given this.
+        let (lines, _) = tree::numbered(&text);
+        for s in &self.slots {
+            lock(&s.state).pending = lines.iter().map(|l| Pending { line: l.clone(), known: true }).collect();
+        }
+        if let Ok(t) = std::fs::read_to_string(d.join(CONFIRM)) {
+            if let Some((at, old)) = t.split_once('\n').and_then(|(a, t)| Some((a.parse().ok()?, t))) {
+                *lock(&self.confirm) = Some((UNIX_EPOCH + Duration::from_secs(at), old.into()));
+            }
+        }
+        true
+    }
+
+    /// Keep a copy of the running configuration.
+    fn snapshot(&self, last: &mut String) {
+        let Some(d) = &self.run_dir else { return };
+        let text = self.running().render();
+        if text != *last {
+            match save(&d.join(SNAPSHOT), &text) {
+                Ok(()) => *last = text,
+                Err(e) => warn!("{}: {e}", d.join(SNAPSHOT).display()),
+            }
+        }
+    }
+
+    /// Pass on where to log to.
+    fn log_settings(&self) {
+        let conf = self.slots.iter().find(|s| s.module.name() == crate::core::NAME).map(|s| lock(&s.state).config.clone()).unwrap_or_default();
+        let text: String = conf.lines().filter(|l| l.starts_with("log ")).flat_map(|l| [l, "\n"]).collect();
+        let mut g = lock(&self.log);
+        if *g != text {
+            for s in &self.slots {
+                let remote = lock(&s.state).live.as_ref().and_then(|l| l.remote.clone());
+                if let Some(r) = remote {
+                    let _ = r.ask(Op::Log, text.as_bytes());
+                }
+            }
+            *g = text;
+        }
+    }
+
+    /// The latest log messages of all processes.
+    fn collect_log(&self) {
+        let mut v = vec![];
+        for s in &self.slots {
+            let remote = lock(&s.state).live.as_ref().and_then(|l| l.remote.clone());
+            if let Some(b) = remote.and_then(|r| r.ask(Op::Recent, &[])) {
+                let mut p = Parser(&b);
+                v.extend(std::iter::from_fn(|| p.str().map(str::to_string)));
+            }
+        }
+        crate::logging::set_others(v);
+    }
+
+    // ---- life of a module; `order` is held ----
+
+    fn launch(&self, i: usize, restarted: bool) -> Result<(), String> {
+        let slot = &self.slots[i];
+        let name = slot.module.name();
+        let r = self.try_launch(i, restarted);
+        let mut st = lock(&slot.state);
+        match &r {
+            Ok(()) => st.retry_at = None,
+            Err(e) => {
+                error!("{name} did not start: {e}");
+                st.last_failure = Some(e.clone());
+                st.failures += 1;
+                st.retry_at = Some(Instant::now() + delay(st.failures));
+            }
+        }
+        r
+    }
+
+    fn try_launch(&self, i: usize, restarted: bool) -> Result<(), String> {
+        let slot = &self.slots[i];
+        let name = slot.module.name();
+        let rib_down = |s: &Slot| s.module.name() == RIB && lock(&s.state).live.is_none();
+        if self.slots[..i].iter().any(rib_down) {
+            return Err(format!("{RIB} is not running"));
+        }
+        let (generation, config, pending) = {
+            let mut st = lock(&slot.state);
+            st.generation += 1;
+            (st.generation, st.config.clone(), st.pending.clone())
+        };
+        let tx = Mutex::new(lock(&self.tx).clone());
+        let conn = if slot.remote { Some(lock(&slot.conn).take().ok_or("its process is not running")?) } else { None };
+        let ctx = Context::new(Setup {
+            module: name,
+            generation,
+            restarted,
+            state_dir: self.opt.state_dir.clone(),
+            services: self.services.clone(),
+            on_failure: Box::new(move |f| {
+                let _ = lock(&tx).send(Event::Failed(f));
+            }),
+        });
+        let mut ready = false;
+        let live = match conn {
+            None => {
+                let instance = ctx.guard(|| slot.module.start(ctx.clone())).unwrap_or_else(|e| Err(format!("panic: {e}")))?;
+                Live { ctx, instance, remote: None }
+            }
+            Some(conn) => {
+                ready = conn.ready;
+                let (c, tx) = (ctx.clone(), Mutex::new(lock(&self.tx).clone()));
+                let r = Remote::new(conn, move |e| match e {
+                    End::Failed(e) => c.fail(e),
+                    End::Restart(e) => drop(lock(&tx).send(Event::Left(i, generation, e))),
+                });
+                let r = Arc::new(r.map_err(|e| e.to_string())?);
+                let _ = r.ask(Op::Log, lock(&self.log).as_bytes());
+                Live { ctx, instance: r.clone(), remote: Some(r) }
+            }
+        };
+        {
+            let mut st = lock(&slot.state);
+            st.live = Some(live.clone());
+            st.started = Some(Instant::now());
+        }
+        if ready {
+            // It was not away; this process was.
+            lock(&slot.state).pending.clear();
+            self.feed(i, &live, &[])?;
+        } else if !config.is_empty() || !pending.is_empty() {
+            let (mut lines, _) = tree::numbered(&config);
+            let own = lines.len();
+            lines.extend(pending.into_iter().map(|p| p.line));
+            // Not tried again if they are what makes it crash.
+            lock(&slot.state).pending.clear();
+            for (n, r) in self.feed(i, &live, &lines)?.into_iter().enumerate().take(lines.len()) {
+                match r {
+                    Err(CmdError::Unknown) if n >= own => {}
+                    Err(e) => warn!("{name}: '{}' after the restart: {e}", lines[n].line),
+                    Ok(()) => {}
+                }
+            }
+        }
+        if let Some(r) = &live.remote {
+            let _ = r.ask(Op::Ready, &[]);
+        }
+        Ok(())
+    }
+
+    /// Stop a module and let go of it. A module that hangs is left behind.
+    fn halt(&self, i: usize, why: Stop) {
+        let slot = &self.slots[i];
+        let Some(live) = lock(&slot.state).live.take() else { return };
+        let name = slot.module.name();
+        if why == Stop::Restart {
+            live.ctx.hold_routes(HOLD);
+        }
+        let ctx = live.ctx.clone();
+        let (tx, rx) = channel();
+        let _ = std::thread::Builder::new().name(format!("{name}-stop")).spawn(move || {
+            let c = live.ctx.clone();
+            // Also dropped under guard, on this thread.
+            let r = c.guard(move || {
+                live.instance.stop(why);
+                drop(live);
+            });
+            let _ = tx.send(r);
+        });
+        let end = Instant::now() + STOP;
+        match rx.recv_timeout(STOP) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!("{name}: panic while stopping: {e}"),
+            Err(_) => warn!("{name} does not stop"),
+        }
+        while !ctx.threads().is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let left = ctx.threads();
+        if !left.is_empty() {
+            warn!("{name}: threads left behind: {}", left.join(", "));
+        }
+    }
+
+    /// Give statements to one module and note its configuration.
+    fn feed(&self, i: usize, live: &Live, lines: &[ConfigLine]) -> Result<Vec<Result<(), CmdError>>, String> {
+        let name = self.slots[i].module.name();
+        let (tx, rx) = channel();
+        let (l, v) = (live.clone(), lines.to_vec());
+        // On its own thread, so that a module that hangs does not take the host along.
+        std::thread::Builder::new()
+            .name(format!("{name}-conf"))
+            .spawn(move || {
+                let r = match &l.remote {
+                    Some(r) => match r.configure_all(&v) {
+                        Some(r) => Ok(r),
+                        None => {
+                            // The process says why just before it ends.
+                            let end = Instant::now() + Duration::from_secs(2);
+                            while !l.ctx.has_failed() && Instant::now() < end {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            Err("the process died".into())
+                        }
+                    },
+                    None => l.ctx.guard(|| {
+                        let r = l.instance.configure(&v);
+                        (r, l.instance.running_config())
+                    }).map_err(|e| format!("panic: {e}")),
+                };
+                let _ = tx.send(r);
+            })
+            .map_err(|e| e.to_string())?;
+        let end = Instant::now() + CONFIGURE;
+        let r = loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(r) => break r,
+                Err(RecvTimeoutError::Disconnected) => break Err("thread lost".into()),
+                Err(RecvTimeoutError::Timeout) if live.ctx.has_failed() => break Err("it failed".into()),
+                Err(RecvTimeoutError::Timeout) if Instant::now() > end => break Err("it does not answer".into()),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        };
+        match r {
+            // If it failed meanwhile, these statements may be the reason: do not keep them.
+            Ok(_) if live.ctx.has_failed() => Err("it failed".into()),
+            Ok((r, config)) => {
+                if r.len() != lines.len() {
+                    warn!("{name}: {} results for {} statements", r.len(), lines.len());
+                }
+                lock(&self.slots[i].state).config = config;
+                Ok(r)
+            }
+            Err(e) => {
+                live.ctx.fail(e.clone());
+                Err(e)
+            }
+        }
+    }
+
+    // ---- supervision ----
+
+    fn supervise(&self, rx: Receiver<Event>) {
+        let mut copy = String::new();
+        let mut copy_at = Some(Instant::now());
+        loop {
+            let confirm = lock(&self.confirm).as_ref().map(|c| Instant::now() + c.0.duration_since(SystemTime::now()).unwrap_or_default());
+            let next = self.slots.iter().filter_map(|s| lock(&s.state).retry_at).chain(confirm).chain(copy_at).min();
+            let wait = next.map_or(TICK, |t| t.saturating_duration_since(Instant::now()).min(TICK));
+            let e = rx.recv_timeout(wait);
+            if copy_at.is_none() {
+                copy_at = Some(Instant::now() + SNAPSHOT_EVERY);
+            }
+            match e {
+                Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(Event::Failed(f)) => self.failed(f),
+                Ok(Event::Left(i, generation, why)) => self.left(i, generation, &why),
+                Ok(Event::Arrived(i)) => self.arrival(i),
+                Ok(Event::Restart(i, reply)) => {
+                    let _ = reply.send(self.restart(i, Duration::ZERO));
+                }
+                Ok(Event::Wake) | Err(RecvTimeoutError::Timeout) => {}
+            }
+            self.retry();
+            self.refresh();
+            self.unconfirmed();
+            if copy_at.is_some_and(|t| t <= Instant::now()) {
+                copy_at = None;
+                self.snapshot(&mut copy);
+            }
+        }
+        // Processes are up to the main process.
+        let _o = lock(&self.order);
+        for i in (0..self.slots.len()).rev().filter(|i| !self.slots[*i].remote) {
+            self.halt(i, Stop::Shutdown);
+        }
+    }
+
+    fn failed(&self, f: Failure) {
+        let Some(i) = self.slots.iter().position(|s| s.module.name() == f.module) else { return };
+        let wait = {
+            let mut st = lock(&self.slots[i].state);
+            if st.generation != f.generation || (self.slots[i].remote && st.live.is_none()) {
+                return;
+            }
+            if st.started.is_some_and(|t| t.elapsed() > STABLE) {
+                st.failures = 0;
+            }
+            st.failures += 1;
+            st.last_failure = Some(f.reason.clone());
+            delay(st.failures)
+        };
+        if self.slots[i].remote {
+            error!("{} failed: {}", f.module, f.reason);
+            // The main process starts it again.
+            let _o = lock(&self.order);
+            self.halt(i, Stop::Restart);
+            lock(&self.slots[i].state).restarts += 1;
+            return;
+        }
+        error!("{} failed: {}; restarting it in {} s", f.module, f.reason, wait.as_secs());
+        let _ = self.restart(i, wait);
+    }
+
+    fn left(&self, i: usize, generation: u64, why: &str) {
+        let _o = lock(&self.order);
+        let mut st = lock(&self.slots[i].state);
+        if st.generation == generation && st.live.take().is_some() {
+            st.restarts += 1;
+            info!("{} restarts: {why}", self.slots[i].module.name());
+        }
+    }
+
+    /// The process of a module is there.
+    fn arrival(&self, i: usize) {
+        let _o = lock(&self.order);
+        let s = &self.slots[i];
+        // It can have been taken care of already.
+        if lock(&s.conn).is_none() {
+            return;
+        }
+        if lock(&s.state).live.is_some() {
+            self.halt(i, Stop::Restart);
+        }
+        if self.launch(i, true).is_ok() {
+            info!("{} runs again", s.module.name());
+        }
+    }
+
+    /// Restart a module; with the RIB, all that use it.
+    fn restart(&self, i: usize, wait: Duration) -> Result<(), String> {
+        let _o = lock(&self.order);
+        let all = self.slots[i].module.name() == RIB;
+        let mut set: Vec<usize> = if all { (i..self.slots.len()).collect() } else { vec![i] };
+        set.retain(|n| *n == i || !self.slots[*n].remote || (self.slots[*n].module.uses_rib() && !self.slots[*n].module.survives_rib()));
+        for &i in set.iter().rev() {
+            self.halt(i, Stop::Restart);
+            lock(&self.slots[i].state).restarts += 1;
+        }
+        if !wait.is_zero() {
+            for &i in &set {
+                lock(&self.slots[i].state).retry_at = Some(Instant::now() + wait);
+            }
+            return Ok(());
+        }
+        let end = Instant::now() + RETURN;
+        set.iter().fold(Ok(()), |r, &i| {
+            self.wait_for(&self.slots[i], end);
+            r.and(self.launch(i, true))
+        })
+    }
+
+    fn retry(&self) {
+        // Processes are waited for instead.
+        let due = |s: &Slot| !s.remote && lock(&s.state).retry_at.is_some_and(|t| t <= Instant::now());
+        if self.slots.iter().any(due) {
+            let _o = lock(&self.order);
+            for i in 0..self.slots.len() {
+                if due(&self.slots[i]) && self.launch(i, true).is_ok() {
+                    info!("{} runs again", self.slots[i].module.name());
+                }
+            }
+        }
+    }
+
+    /// Modules that follow the system change their configuration by themselves.
+    fn refresh(&self) {
+        // Somebody is configuring: next time.
+        let Ok(_o) = self.order.try_lock() else { return };
+        for (i, s) in self.slots.iter().enumerate().filter(|s| s.1.module.follows_system()) {
+            let live = lock(&s.state).live.clone();
+            if let Some(l) = live {
+                let _ = self.feed(i, &l, &[]);
+            }
+        }
+    }
+
+    fn unconfirmed(&self) {
+        let due = lock(&self.confirm).take_if(|c| c.0 <= SystemTime::now());
+        if let Some((_, old)) = due {
+            self.keep_confirm(&None);
+            warn!("the last commit was not confirmed; going back");
+            for e in self.replace(&old) {
+                warn!("{e}");
+            }
+        }
+    }
+
+    /// Not to be forgotten if this process dies.
+    fn keep_confirm(&self, c: &Option<(SystemTime, String)>) {
+        let Some(p) = self.run_dir.as_ref().map(|d| d.join(CONFIRM)) else { return };
+        let r = match c {
+            Some((t, s)) => save(&p, &format!("{}\n{s}", t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs())),
+            None => Ok(drop(std::fs::remove_file(&p))),
+        };
+        if let Err(e) = r {
+            warn!("{}: {e}", p.display());
+        }
+    }
+
+    pub fn set_confirm(&self, c: Option<(Duration, String)>) -> bool {
+        let new = c.map(|(d, s)| (SystemTime::now() + d, s));
+        self.keep_confirm(&new);
+        let old = std::mem::replace(&mut *lock(&self.confirm), new);
+        // To look at the time again.
+        let _ = lock(&self.tx).send(Event::Wake);
+        old.is_some()
+    }
+
+    // ---- for the command line ----
+
+    pub fn restart_module(&self, name: &str) -> Result<(), String> {
+        let i = self.slots.iter().position(|s| s.module.name() == name).ok_or(format!("no module {name}"))?;
+        let (tx, rx) = channel();
+        lock(&self.tx).send(Event::Restart(i, tx)).map_err(|_| "shutting down")?;
+        rx.recv().unwrap_or_else(|_| Err("shutting down".into()))
+    }
+
+    pub fn hostname(&self) -> String {
+        let i = self.slots.iter().position(|s| s.module.name() == crate::core::NAME);
+        let conf = i.and_then(|i| lock(&self.slots[i].state).config.lines().find_map(|l| l.strip_prefix("hostname ").map(str::to_string)));
+        conf.or_else(|| Some(std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?.trim().to_string())).unwrap_or_else(|| "frr".into())
+    }
+
+    pub fn stop(&self) {
+        let _ = lock(&self.tx).send(Event::Stop);
+    }
+
+    pub fn modules(&self) -> Vec<ModuleInfo> {
+        self.slots
+            .iter()
+            .map(|s| {
+                let st = lock(&s.state);
+                ModuleInfo {
+                    name: s.module.name(),
+                    up: st.live.as_ref().and(st.started).map(|t| t.elapsed()),
+                    restarts: st.restarts,
+                    last_failure: st.last_failure.clone(),
+                    pid: st.live.as_ref().and_then(|l| Some(l.remote.as_ref()?.pid)),
+                }
+            })
+            .collect()
+    }
+
+    /// Apply statements. One that no module knows in its section is tried in the
+    /// enclosing ones, because `exit` may be left out.
+    pub fn configure(&self, lines: &[ConfigLine]) -> Report {
+        let _o = lock(&self.order);
+        let mut errors: Vec<(usize, String)> = vec![];
+        let mut todo: Vec<(usize, ConfigLine)> = lines.iter().cloned().enumerate().collect();
+        let mut unknown = vec![];
+        while !todo.is_empty() {
+            let batch: Vec<ConfigLine> = todo.iter().map(|t| t.1.clone()).collect();
+            let mut known = vec![false; batch.len()];
+            for (i, s) in self.slots.iter().enumerate() {
+                let live = lock(&s.state).live.clone();
+                let Some(live) = live else { continue };
+                match self.feed(i, &live, &batch) {
+                    Ok(r) => {
+                        for (n, r) in r.into_iter().enumerate().take(batch.len()) {
+                            known[n] |= r != Err(CmdError::Unknown);
+                            if let Err(CmdError::Failed(e)) = r {
+                                errors.push((todo[n].0, e));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        // Which statements it knew cannot be told any more.
+                        known.fill(true);
+                        errors.push((todo[0].0, format!("{}: {e}; it restarts with its previous configuration", s.module.name())));
+                    }
+                }
+            }
+            todo = todo.into_iter().zip(known).filter(|t| !t.1).map(|t| t.0).collect();
+            todo.retain_mut(|(n, l)| {
+                if l.path.is_empty() {
+                    // Perhaps a module that is down knows it.
+                    let down: Vec<_> = self.slots.iter().filter(|s| lock(&s.state).live.is_none()).map(|s| s.module.name()).collect();
+                    unknown.push(*n);
+                    let hint = if down.is_empty() { String::new() } else { format!(" (kept for {}, which is not running)", down.join(", ")) };
+                    errors.push((*n, format!("Unknown command: {}{hint}", lines[*n].line)));
+                    return false;
+                }
+                l.path = l.path[..l.path.len() - 1].into();
+                true
+            });
+        }
+        for s in &self.slots {
+            let mut st = lock(&s.state);
+            // One that failed just now does not get them again.
+            if st.live.is_some() {
+                continue;
+            }
+            for (n, l) in lines.iter().enumerate() {
+                let (no, w) = l.words();
+                if no {
+                    let gone = w.join(" ");
+                    st.pending.iter_mut().filter(|p| p.line.path == l.path && p.line.line == gone).for_each(|p| p.known = true);
+                }
+                st.pending.push(Pending { line: l.clone(), known: no || !unknown.contains(&n) });
+            }
+        }
+        drop(_o);
+        self.log_settings();
+        let _ = lock(&self.tx).send(Event::Wake);
+        // Several modules can have the same complaint.
+        errors.sort();
+        errors.dedup();
+        Report { errors }
+    }
+
+    /// Make this the configuration. Returns what could not be done.
+    pub fn replace(&self, text: &str) -> Vec<String> {
+        let new = Tree::parse(text);
+        let mut problems = vec![];
+        for round in 0..3 {
+            let lines = self.running().diff(&new, round == 0);
+            if lines.is_empty() {
+                return vec![];
+            }
+            let r = self.configure(&lines);
+            // In the last round there is no further chance to get it right.
+            problems = r.errors.into_iter().map(|(n, e)| format!("'{}': {e}", lines[n].line)).collect();
+        }
+        let left = self.running().diff(&new, false);
+        if left.is_empty() {
+            return vec![];
+        }
+        problems.extend(left.iter().map(|l| format!("left over: {}", l.path.iter().map(|p| &*p.1).chain([l.line.as_str()]).collect::<Vec<_>>().join(" / "))));
+        problems
+    }
+
+    /// The configuration of one module, or of all.
+    pub fn running_of(&self, name: Option<&str>) -> Tree {
+        // Not while a module starts and has only a part of it.
+        let _o = lock(&self.order);
+        let mut t = Tree::default();
+        for s in self.slots.iter().filter(|s| name.is_none_or(|n| n == s.module.name())) {
+            let (live, last, pending) = {
+                let st = lock(&s.state);
+                (st.live.clone(), st.config.clone(), st.pending.clone())
+            };
+            // Of one that is down, what it will be started with.
+            let c = live.and_then(|l| l.ctx.guard(|| l.instance.running_config()).ok()).unwrap_or(last);
+            t.merge(&c);
+            pending.iter().filter(|p| !p.known).for_each(|p| t.add(&p.line));
+        }
+        t
+    }
+    pub fn running(&self) -> Tree {
+        self.running_of(None)
+    }
+
+    /// Execute an operational command in the modules that know it; `owners` are
+    /// asked first, all if they are none or do not know it after all.
+    pub fn command(&self, line: &str, owners: &[usize], out: &mut dyn Write) -> Result<(), CmdError> {
+        if line == "show logging" {
+            self.collect_log();
+        }
+        let mut result = Err(CmdError::Unknown);
+        for round in 0..2 {
+            for (i, s) in self.slots.iter().enumerate() {
+                if owners.contains(&i) != (round == 0) {
+                    continue;
+                }
+                let live = lock(&s.state).live.clone();
+                let Some(l) = live else {
+                    if round == 0 {
+                        result = Err(CmdError::Failed(format!("{} is not running", s.module.name())));
+                    }
+                    continue;
+                };
+                // A crash here does not touch the module's threads, so it goes on.
+                match l.ctx.guard(|| l.instance.command(line, out)) {
+                    Ok(Err(CmdError::Unknown)) => {}
+                    Ok(r) => result = if result == Ok(()) { result } else { r },
+                    Err(e) => result = Err(CmdError::Failed(format!("{}: internal error: {e}", s.module.name()))),
+                }
+            }
+            if result != Err(CmdError::Unknown) {
+                break;
+            }
+        }
+        result
+    }
+
+    // ---- files ----
+
+    /// Load the configuration at start.
+    fn load_startup(&self) -> Result<(), String> {
+        let p = &self.opt.config;
+        let text = match std::fs::read_to_string(p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                warn!("{} does not exist; starting without configuration", p.display());
+                return Ok(());
+            }
+            r => r.map_err(|e| format!("{}: {e}", p.display()))?,
+        };
+        let (lines, at) = tree::numbered(&text);
+        let errors = self.configure(&lines).errors;
+        for (n, e) in errors.iter().take(100) {
+            error!("{} line {}: {e}", p.display(), at[*n]);
+        }
+        if errors.len() > 100 {
+            error!("{}: {} more errors", p.display(), errors.len() - 100);
+        }
+        Ok(())
+    }
+
+    /// Save the running configuration.
+    pub fn write(&self) -> Result<String, String> {
+        let p = &self.opt.config;
+        let text = self.running().render();
+        // In case something was not understood when the old file was read.
+        let mut old = p.as_os_str().to_owned();
+        old.push(".sav");
+        let _ = std::fs::remove_file(&old);
+        let _ = std::fs::hard_link(p, &old);
+        save(p, &text).map_err(|e| format!("{}: {e}", p.display()))?;
+        self.archive(&text);
+        Ok(format!("Configuration saved to {}\n", p.display()))
+    }
+
+    fn history(&self) -> PathBuf {
+        self.opt.state_dir.join("history")
+    }
+
+    /// Numbers of archived configurations, oldest first.
+    pub fn archived(&self) -> Vec<(u64, std::time::SystemTime)> {
+        let mut v: Vec<_> = std::fs::read_dir(self.history())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| Some((e.file_name().to_str()?.strip_suffix(".conf")?.parse().ok()?, e.metadata().ok()?.modified().ok()?)))
+            .collect();
+        v.sort_unstable();
+        v
+    }
+    pub fn archived_text(&self, n: u64) -> Result<String, String> {
+        std::fs::read_to_string(self.history().join(format!("{n}.conf"))).map_err(|_| format!("no configuration {n}"))
+    }
+    /// Keep a configuration for `rollback`. The same one twice in a row is kept once.
+    pub fn archive(&self, text: &str) {
+        let old = self.archived();
+        let last = old.last().map_or(0, |l| l.0);
+        if last > 0 && self.archived_text(last).is_ok_and(|t| t == text) {
+            return;
+        }
+        let r = std::fs::create_dir_all(self.history()).and_then(|_| save(&self.history().join(format!("{}.conf", last + 1)), text));
+        if let Err(e) = r {
+            warn!("cannot archive the configuration: {e}");
+        }
+        for (n, _) in old.iter().rev().skip(19) {
+            let _ = std::fs::remove_file(self.history().join(format!("{n}.conf")));
+        }
+    }
+}
+
+pub fn delay(failures: u32) -> Duration {
+    match failures {
+        0 | 1 => Duration::ZERO,
+        n => Duration::from_secs(1 << (n - 2).min(6)).min(Duration::from_secs(60)),
+    }
+}
+
+/// Replace a file so that at any time the old or the new one is complete.
+/// Readable by root only: there are passwords in it.
+fn save(p: &Path, text: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut tmp = p.as_os_str().to_owned();
+    tmp.push(".new");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o640).open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, p)
+}
+
+/// Tell systemd, if it is there.
+pub fn notify(state: &str) {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    let Some(p) = std::env::var_os("NOTIFY_SOCKET") else { return };
+    let p = p.as_encoded_bytes();
+    let addr = match p.strip_prefix(b"@") {
+        Some(name) => SocketAddr::from_abstract_name(name),
+        None => SocketAddr::from_pathname(std::str::from_utf8(p).unwrap_or("")),
+    };
+    if let (Ok(a), Ok(s)) = (addr, UnixDatagram::unbound()) {
+        let _ = s.send_to_addr(state.as_bytes(), &a);
+    }
+}

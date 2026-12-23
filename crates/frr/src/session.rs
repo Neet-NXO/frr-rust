@@ -1,0 +1,482 @@
+//! One user of the command line, or one script.
+
+use crate::grammar::Match;
+use crate::host::Host;
+use crate::logging::local_time;
+use crate::tree::{self, Tree};
+use module_api::*;
+use std::io::{self, Write};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Commands of the host itself.
+pub const COMMANDS: &[Command] = {
+    use Section::*;
+    &[
+        Command::exec("configure [terminal]", "Change the configuration; each statement takes effect at once"),
+        Command::exec("configure private", "Collect changes that take effect together with `commit`"),
+        Command::exec("configuration load <merge|replace> FILE", "Add a file to the configuration, or make it the configuration"),
+        Command::exec("configuration reload", "Make the startup configuration the running one, changing only what differs"),
+        Command::exec("rollback configuration (1-4294967295)", "Go back to an archived configuration"),
+        Command::exec("commit", "Keep the configuration of the last `commit confirmed`"),
+        Command::exec("show running-config [NAME]", "Configuration in effect, of all modules or one"),
+        Command::exec("show startup-config", "Saved configuration"),
+        Command::exec("show configuration <running|archive>", "Configuration, or the archived ones"),
+        Command::exec("show configuration compare (1-4294967295)", "Changes since an archived configuration"),
+        Command::exec("show modules", "Protocols and their state"),
+        Command::exec("show version", "Version"),
+        Command::exec("show memory", "Memory of the processes and of the protocols"),
+        Command::exec("module restart NAME", "Restart one protocol"),
+        Command::exec("write [<memory|file|terminal>]", "Save the configuration"),
+        Command::exec("copy running-config startup-config", "Save the configuration"),
+        Command::exec("exit", "Leave"),
+        Command::exec("quit", "Leave"),
+        Command::exec("enable", "Accepted for compatibility"),
+        Command::exec("terminal length (0-512)", "Accepted for compatibility"),
+        Command::config(Top, "commit [confirmed (1-60)]", "Apply the collected changes; with `confirmed`, take them back after that many minutes unless `commit` follows"),
+        Command::config(Top, "discard", "Forget the collected changes"),
+        Command::config(Top, "show configuration candidate", "Collected changes"),
+    ]
+};
+
+/// Statements that open sections. The modules only list what is inside.
+pub const SECTIONS: &[Command] = {
+    use Section::*;
+    const fn c(s: Section, syntax: &'static str, help: &'static str) -> Command {
+        Command::config(s, syntax, help)
+    }
+    &[
+        c(Top, "interface IFNAME [vrf NAME]", "Interface"),
+        c(Top, "vrf NAME", "VRF"),
+        c(Top, "nexthop-group NAME", "Next hop group"),
+        c(Top, "route-map NAME <permit|deny> (1-65535)", "Route map entry"),
+        c(Top, "pbr-map NAME seq (1-700)", "Policy routing rule"),
+        c(Top, "key chain NAME", "Authentication keys"),
+        c(Top, "line vty", "Terminal settings"),
+        c(Top, "pseudowire IFNAME", "Static pseudowire"),
+        c(Top, "router bgp [ASN] [<vrf|view> NAME] [as-notation <dot|dot+|plain>]", "BGP"),
+        c(Top, "router ospf [(1-65535)] [vrf NAME]", "OSPF"),
+        c(Top, "router ospf6 [vrf NAME]", "OSPF for IPv6"),
+        c(Top, "router isis TAG [vrf NAME]", "IS-IS"),
+        c(Top, "router openfabric TAG", "OpenFabric"),
+        c(Top, "router rip [vrf NAME]", "RIP"),
+        c(Top, "router ripng [vrf NAME]", "RIPng"),
+        c(Top, "router eigrp (1-65535) [vrf NAME]", "EIGRP"),
+        c(Top, "router babel", "Babel"),
+        c(Top, "router pim [vrf NAME]", "PIM"),
+        c(Top, "router pim6 [vrf NAME]", "PIM for IPv6"),
+        c(Top, "mpls ldp", "LDP"),
+        c(Top, "l2vpn NAME type vpls", "Layer 2 VPN"),
+        c(Top, "rpki", "RPKI"),
+        c(Top, "bfd", "BFD"),
+        c(Top, "segment-routing", "Segment routing"),
+        c(Interface, "link-params", "Traffic engineering parameters"),
+        c(Vrf, "rpki", "RPKI in this VRF"),
+        c(KeyChain, "key (0-4294967295)", "Key"),
+        c(Bgp, "address-family <ipv4|ipv6> [<unicast|multicast|vpn|labeled-unicast|flowspec>]", "Address family"),
+        c(Bgp, "address-family l2vpn evpn", "Address family"),
+        c(Bgp, "address-family link-state link-state", "Address family"),
+        c(Bgp, "segment-routing srv6", "SRv6"),
+        c(Bgp, "bmp targets NAME", "BGP monitoring"),
+        c(BgpAf, "vni (1-16777215)", "VXLAN network"),
+        c(Isis, "flex-algo (128-255)", "Flexible algorithm"),
+        c(Isis, "segment-routing srv6", "SRv6"),
+        c(IsisSrv6, "node-msd", "Maximum SID depths"),
+        c(Ldp, "address-family <ipv4|ipv6>", "Address family"),
+        c(LdpAf, "interface IFNAME", "Interface"),
+        c(L2vpn, "member pseudowire IFNAME", "Pseudowire"),
+        c(Bfd, "peer <A.B.C.D|X:X::X:X> [multihop] [local-address <A.B.C.D|X:X::X:X>] [interface IFNAME] [vrf NAME]", "Session"),
+        c(Bfd, "profile NAME", "Session settings"),
+        c(SegmentRouting, "traffic-eng", "Traffic engineering"),
+        c(SegmentRouting, "srv6", "SRv6"),
+        c(TrafficEng, "segment-list NAME", "List of segments"),
+        c(TrafficEng, "policy color (0-4294967295) endpoint <A.B.C.D|X:X::X:X>", "Policy"),
+        c(TrafficEng, "pcep", "Path computation"),
+        c(SrPolicy, "candidate-path preference (0-4294967295) name NAME dynamic", "Path computed elsewhere"),
+        c(Pcep, "pce-config NAME", "Settings shared by servers"),
+        c(Pcep, "pce NAME", "Server"),
+        c(Pcep, "pcc", "Client"),
+        c(Srv6, "static-sids", "Static SIDs"),
+        c(Srv6, "locators", "Locators"),
+        c(Srv6, "encapsulation", "Encapsulation"),
+        c(Srv6, "formats", "SID formats"),
+        c(Srv6Locators, "locator NAME", "Locator"),
+        c(Srv6Formats, "format NAME", "Format"),
+    ]
+};
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Mode {
+    Exec,
+    Config,
+    /// Statements are collected.
+    Private,
+}
+
+pub struct Session {
+    host: Arc<Host>,
+    mode: Mode,
+    cursor: Cursor,
+    candidate: Vec<ConfigLine>,
+    pub closed: bool,
+}
+
+type Result<T = ()> = std::result::Result<T, CmdError>;
+
+impl Session {
+    pub fn new(host: Arc<Host>) -> Session {
+        Session { host, mode: Mode::Exec, cursor: Cursor::default(), candidate: vec![], closed: false }
+    }
+
+    fn section(&self) -> Section {
+        if self.mode == Mode::Exec { Section::Exec } else { self.cursor.section() }
+    }
+
+    pub fn prompt(&self) -> String {
+        let name = self.host.hostname();
+        match self.section().prompt() {
+            "" => format!("{name}# "),
+            p => format!("{name}({p})# "),
+        }
+    }
+
+    /// Execute a line and report success. Errors are written like other output.
+    pub fn execute(&mut self, line: &str, out: &mut dyn Write) -> io::Result<bool> {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(['!', '#']) {
+            return Ok(true);
+        }
+        let config = self.mode != Mode::Exec && !line.starts_with("do ") && !line.starts_with("show ");
+        // `|` is a filter only for output; in the configuration it can be part of a regular expression.
+        let r = match line.split_once(" | ") {
+            Some((l, f)) if !config => match Filter::new(f, out) {
+                Ok(mut f) => self.run(l, &mut f).and_then(|_| Ok(f.finish()?)),
+                Err(e) => Err(CmdError::Failed(e)),
+            },
+            _ => self.run(line, out),
+        };
+        match r {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                writeln!(out, "% {e}")?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn run(&mut self, line: &str, out: &mut dyn Write) -> Result {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        if self.mode == Mode::Exec {
+            return self.exec(&w, out);
+        }
+        match w[..] {
+            ["do", ref rest @ ..] if !rest.is_empty() => self.exec(rest, out),
+            ["show", "configuration", "candidate"] => {
+                for l in &self.candidate {
+                    writeln!(out, "{}{}", " ".repeat(l.path.len()), l.line)?;
+                }
+                Ok(())
+            }
+            ["show", ..] => self.exec(&w, out),
+            ["commit", ..] | ["discard"] => self.commit(&w),
+            ["end"] => self.leave(),
+            ["exit" | "quit"] if self.cursor.section() == Section::Top => self.leave(),
+            _ => self.statement(&w),
+        }
+    }
+
+    fn leave(&mut self) -> Result {
+        if self.mode == Mode::Private && !self.candidate.is_empty() {
+            self.cursor.truncate(0);
+            return Err("there are changes: `commit` or `discard` them first".into());
+        }
+        self.mode = Mode::Exec;
+        self.cursor.truncate(0);
+        Ok(())
+    }
+
+    /// Full keywords for a statement, looked for in this and the enclosing sections.
+    fn expand(&mut self, w: &[&str]) -> Result<String> {
+        let (no, body) = match w {
+            ["no", rest @ ..] if !rest.is_empty() => (true, rest),
+            _ => (false, w),
+        };
+        let path = self.cursor.path();
+        for d in (0..=path.len()).rev() {
+            let s = if d == 0 { Section::Top } else { path[d - 1].0 };
+            match self.host.grammar.resolve(s, body, no) {
+                Match::Complete(l, _) => return Ok(if no { format!("no {l}") } else { l }),
+                // It can still be a complete command that the grammar does not know.
+                Match::Ambiguous | Match::Incomplete | Match::Unknown(_) => {}
+            }
+        }
+        Ok(w.join(" "))
+    }
+
+    fn statement(&mut self, w: &[&str]) -> Result {
+        let line = self.expand(w)?;
+        let before = self.cursor.clone();
+        let Some(l) = self.cursor.feed(&line) else { return Ok(()) };
+        if self.mode == Mode::Private {
+            self.candidate.push(l);
+            return Ok(());
+        }
+        let depth = l.path.len();
+        let opened = self.cursor.path().len() > depth;
+        let r = self.host.configure(&[l]);
+        match r.errors.into_iter().next() {
+            None => Ok(()),
+            Some((_, e)) => {
+                if opened {
+                    self.cursor = before;
+                }
+                Err(self.explain(w, e))
+            }
+        }
+    }
+
+    /// Say more than "unknown" if the grammar can.
+    fn explain(&self, w: &[&str], e: String) -> CmdError {
+        if !e.starts_with("Unknown command") {
+            return e.into();
+        }
+        let body = if w[0] == "no" { &w[1..] } else { w };
+        match self.host.grammar.resolve(self.section(), body, false) {
+            Match::Ambiguous => format!("Ambiguous command: {}", w.join(" ")).into(),
+            Match::Incomplete => format!("Command incomplete: {}", w.join(" ")).into(),
+            _ => e.into(),
+        }
+    }
+
+    fn commit(&mut self, w: &[&str]) -> Result {
+        if self.mode != Mode::Private {
+            return if self.host.set_confirm(None) { Ok(()) } else { Err("nothing to commit; see `configure private`".into()) };
+        }
+        let lines = std::mem::take(&mut self.candidate);
+        self.cursor.truncate(0);
+        if w[0] == "discard" {
+            return Ok(());
+        }
+        let minutes: Option<u64> = match w[1..] {
+            [] => None,
+            ["confirmed", m] => Some(m.parse().ok().filter(|m| (1..=60).contains(m)).ok_or("expected: commit confirmed (1-60)")?),
+            _ => return Err("expected: commit [confirmed (1-60)]".into()),
+        };
+        if lines.is_empty() {
+            return if self.host.set_confirm(None) { Ok(()) } else { Err("no changes".into()) };
+        }
+        let old = self.host.running().render();
+        let r = self.host.configure(&lines);
+        if let Some((n, e)) = r.errors.first() {
+            // All or nothing.
+            let mut msg = format!("not committed: '{}': {e}", lines[*n].line);
+            for p in self.host.replace(&old) {
+                msg += &format!("\n% cannot take back {p}");
+            }
+            self.candidate = lines;
+            return Err(msg.into());
+        }
+        self.host.archive(&old);
+        self.host.archive(&self.host.running().render());
+        self.host.set_confirm(minutes.map(|m| (Duration::from_secs(m * 60), old)));
+        Ok(())
+    }
+
+    fn exec(&mut self, w: &[&str], out: &mut dyn Write) -> Result {
+        let (line, owners) = match self.host.grammar.resolve(Section::Exec, w, false) {
+            Match::Complete(l, o) => (l, o),
+            m => {
+                // Not in the grammar, but a module may know it.
+                let line = w.join(" ");
+                return match (self.host.command(&line, &[], out), m) {
+                    (Err(CmdError::Unknown), Match::Ambiguous) => Err(format!("Ambiguous command: {line}").into()),
+                    (Err(CmdError::Unknown), Match::Incomplete) => Err(format!("Command incomplete: {line}").into()),
+                    (Err(CmdError::Unknown), _) => Err(format!("Unknown command: {line}").into()),
+                    (r, _) => r,
+                };
+            }
+        };
+        if owners.contains(&usize::MAX) {
+            return self.own(&line, out);
+        }
+        match self.host.command(&line, &owners, out) {
+            Err(CmdError::Unknown) => Err(format!("Unknown command: {line}").into()),
+            r => r,
+        }
+    }
+
+    fn own(&mut self, line: &str, out: &mut dyn Write) -> Result {
+        let h = self.host.clone();
+        let w: Vec<&str> = line.split(' ').collect();
+        let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
+        match w[..] {
+            ["configure", "private"] => self.mode = Mode::Private,
+            ["configure", ..] => self.mode = Mode::Config,
+            ["exit" | "quit"] => self.closed = true,
+            ["enable"] | ["terminal", ..] => {}
+            ["show", "running-config"] | ["show", "configuration", "running"] | ["write", "terminal"] => out.write_all(h.running().render().as_bytes())?,
+            ["show", "running-config", m] => {
+                if !h.modules().iter().any(|i| i.name == m) {
+                    return Err(format!("no module {m}").into());
+                }
+                out.write_all(h.running_of(Some(m)).render().as_bytes())?;
+            }
+            ["show", "startup-config"] => out.write_all(read(&h.opt.config.to_string_lossy())?.as_bytes())?,
+            ["write", ..] | ["copy", ..] => out.write_all(h.write()?.as_bytes())?,
+            ["commit"] => {
+                if !h.set_confirm(None) {
+                    return Err("nothing to confirm".into());
+                }
+            }
+            ["show", "configuration", "archive"] => {
+                for (n, t) in h.archived() {
+                    writeln!(out, "{n:>6}  {}", local_time(t))?;
+                }
+            }
+            ["show", "configuration", "compare", n] => {
+                let old = h.archived_text(n.parse().map_err(|_| "bad number")?)?;
+                let d = Tree::parse(&old).diff(&h.running(), false);
+                for l in d {
+                    writeln!(out, "{}", l.path.iter().map(|p| &*p.1).chain([l.line.as_str()]).collect::<Vec<_>>().join(" / "))?;
+                }
+            }
+            ["configuration", "load", "merge", f] => {
+                let (lines, at) = tree::numbered(&read(f)?);
+                let old = h.running().render();
+                let errors: Vec<String> = h.configure(&lines).errors.iter().map(|(n, e)| format!("{f} line {}: {e}", at[*n])).collect();
+                h.archive(&old);
+                fail(errors)?;
+            }
+            ["configuration", "load", "replace", f] => self.replace(&read(f)?)?,
+            ["configuration", "reload"] => self.replace(&read(&h.opt.config.to_string_lossy())?)?,
+            ["rollback", "configuration", n] => self.replace(&h.archived_text(n.parse().map_err(|_| "bad number")?)?)?,
+            ["module", "restart", m] => h.restart_module(m)?,
+            ["show", "version"] => writeln!(out, "frr-rust {} (feature reference: FRR 10.7.1), one process", env!("CARGO_PKG_VERSION"))?,
+            ["show", "modules"] => {
+                writeln!(out, "{:<12}{:<10}{:>8}{:>12}{:>10}  Last failure", "Module", "State", "Process", "Uptime", "Restarts")?;
+                let own = std::process::id() as i32;
+                for m in h.modules() {
+                    let up = m.up.map_or("-".into(), |d| uptime(d.as_secs()));
+                    let state = if m.up.is_some() { "running" } else { "down" };
+                    writeln!(out, "{:<12}{state:<10}{:>8}{up:>12}{:>10}  {}", m.name, m.pid.unwrap_or(own), m.restarts, m.last_failure.as_deref().unwrap_or("-"))?;
+                }
+            }
+            ["show", "memory"] => {
+                writeln!(out, "{:<12}{:>8}{:>12}{:>12}{:>9}", "Process", "PID", "Memory kB", "Peak kB", "Threads")?;
+                let mine = [("main", Some(std::os::unix::process::parent_id() as i32)), ("mgmt", Some(std::process::id() as i32))];
+                for (name, pid) in mine.into_iter().chain(h.modules().into_iter().map(|m| (m.name, m.pid))) {
+                    let Some(pid) = pid else { continue };
+                    let Ok(t) = std::fs::read_to_string(format!("/proc/{pid}/status")) else { continue };
+                    let v = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)?.split_whitespace().nth(1)).unwrap_or("-");
+                    writeln!(out, "{name:<12}{pid:>8}{:>12}{:>12}{:>9}", v("VmRSS"), v("VmHWM"), v("Threads"))?;
+                }
+                match h.command(line, &[], out) {
+                    Err(CmdError::Unknown) => {}
+                    r => r?,
+                }
+            }
+            _ => return Err(CmdError::Unknown),
+        }
+        Ok(())
+    }
+
+    fn replace(&self, text: &str) -> Result {
+        self.host.archive(&self.host.running().render());
+        fail(self.host.replace(text))
+    }
+
+    /// What can follow at the end of `line`: `word<TAB>help` for each possibility,
+    /// where words to be filled in rather than typed begin with a space.
+    pub fn complete(&mut self, line: &str) -> Vec<String> {
+        let part = line.rsplit(char::is_whitespace).next().unwrap_or("");
+        let mut w: Vec<&str> = line[..line.len() - part.len()].split_whitespace().collect();
+        let mut sections = vec![self.section()];
+        if self.mode != Mode::Exec {
+            if w.first() == Some(&"do") || w.first() == Some(&"show") {
+                sections = vec![Section::Exec];
+                w.retain(|x| *x != "do");
+            } else {
+                let path = self.cursor.path();
+                sections = path.iter().rev().map(|p| p.0).chain([Section::Top]).collect();
+                w = w.strip_prefix(&["no"]).map_or(w.clone(), <[_]>::to_vec);
+            }
+        }
+        for s in sections {
+            let c = self.host.grammar.complete(s, &w, part);
+            if !c.is_empty() {
+                return c.into_iter().map(|(t, key, h)| format!("{}{t}\t{h}", if key { "" } else { " " })).collect();
+            }
+        }
+        vec![]
+    }
+}
+
+fn fail(e: Vec<String>) -> Result {
+    if e.is_empty() { Ok(()) } else { Err(e.join("\n% ").into()) }
+}
+
+fn uptime(s: u64) -> String {
+    match s {
+        0..=86_399 => format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60),
+        _ => format!("{}d{:02}h{:02}m", s / 86_400, s / 3600 % 24, s / 60 % 60),
+    }
+}
+
+/// `| include RE`, `exclude`, `begin` or `count`.
+struct Filter<'a> {
+    out: &'a mut dyn Write,
+    kind: char,
+    re: regex::Regex,
+    line: Vec<u8>,
+    began: bool,
+    n: usize,
+}
+
+impl<'a> Filter<'a> {
+    fn new(s: &str, out: &'a mut dyn Write) -> std::result::Result<Filter<'a>, String> {
+        let (k, re) = s.trim().split_once(' ').unwrap_or((s.trim(), ""));
+        let kind = ["include", "exclude", "begin", "count"].iter().find(|w| !k.is_empty() && w.starts_with(k)).ok_or("expected: | include|exclude|begin|count REGEX")?;
+        let re = regex::Regex::new(re.trim()).map_err(|_| format!("bad regular expression '{re}'"))?;
+        Ok(Filter { out, kind: kind.chars().next().unwrap_or('i'), re, line: vec![], began: false, n: 0 })
+    }
+    fn line(&mut self) -> io::Result<()> {
+        let hit = self.re.is_match(String::from_utf8_lossy(&self.line).trim_end_matches('\n'));
+        self.began |= hit;
+        self.n += hit as usize;
+        let show = match self.kind {
+            'i' => hit,
+            'e' => !hit,
+            'b' => self.began,
+            _ => false,
+        };
+        if show {
+            self.out.write_all(&self.line)?;
+        }
+        self.line.clear();
+        Ok(())
+    }
+    fn finish(mut self) -> io::Result<()> {
+        if !self.line.is_empty() {
+            self.line()?;
+        }
+        if self.kind == 'c' {
+            writeln!(self.out, "{}", self.n)?;
+        }
+        Ok(())
+    }
+}
+
+impl Write for Filter<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        for l in b.split_inclusive(|c| *c == b'\n') {
+            self.line.extend_from_slice(l);
+            if l.ends_with(b"\n") {
+                self.line()?;
+            }
+        }
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}

@@ -1,0 +1,85 @@
+//! The interfaces between protocols, across processes.
+
+use bfd_api::{Bfd, BfdClient, BfdClosed};
+use crate::child::{ServiceDef, RIB};
+use crate::host::lock;
+use module_api::rib_api::{ipc, wire, EventSink, Proto, RibClient, RibClosed};
+use ldp_api::LdpSync;
+use module_api::*;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub const SERVICES: &[ServiceDef] = &[
+    ServiceDef { name: RIB, owner: "zebra", client: rib_client, server: rib_server },
+    ServiceDef { name: "bfd", owner: "bfd", client: bfd_client, server: bfd_server },
+    ServiceDef { name: "ldp", owner: "ldp", client: ldp_client, server: ldp_server },
+];
+
+struct Rib(PathBuf);
+impl RibService for Rib {
+    fn connect(&self, proto: Proto, sink: EventSink) -> Result<Box<dyn RibClient>, RibClosed> {
+        ipc::connect(&self.0, proto, sink).map_err(|e| {
+            warn!("{}: {e}", self.0.display());
+            RibClosed
+        })
+    }
+}
+
+fn rib_client(s: &Services, path: &Path) -> Option<Subscription> {
+    Some(s.provide::<dyn RibService>(Arc::new(Rib(path.into()))))
+}
+
+fn rib_server(s: &Services, l: UnixListener) -> Subscription {
+    serve_while_provided::<dyn RibService>(s, l, |l, rib| ipc::serve(l, rib, Arc::new(|| {})))
+}
+
+struct RemoteBfd(PathBuf);
+impl Bfd for RemoteBfd {
+    fn connect(&self, name: &str, sink: bfd_api::EventSink) -> Result<Box<dyn BfdClient>, BfdClosed> {
+        bfd_api::ipc::connect(&self.0, name, sink).map_err(|e| {
+            warn!("{}: {e}", self.0.display());
+            BfdClosed
+        })
+    }
+}
+
+fn bfd_client(s: &Services, path: &Path) -> Option<Subscription> {
+    Some(s.provide::<dyn Bfd>(Arc::new(RemoteBfd(path.into()))))
+}
+
+fn bfd_server(s: &Services, l: UnixListener) -> Subscription {
+    serve_while_provided::<dyn Bfd>(s, l, |l, b| bfd_api::ipc::serve(l, b, Arc::new(|| {})))
+}
+
+fn ldp_client(s: &Services, path: &Path) -> Option<Subscription> {
+    match ldp_api::ipc::connect(path) {
+        Ok(l) => Some(s.provide::<dyn LdpSync>(l)),
+        // It went away again.
+        Err(_) => None,
+    }
+}
+
+fn ldp_server(s: &Services, l: UnixListener) -> Subscription {
+    serve_while_provided::<dyn LdpSync>(s, l, |l, p| ldp_api::ipc::serve(l, p, Arc::new(|| {})))
+}
+
+/// Answer on the socket for as long as the module provides the service.
+fn serve_while_provided<T: ?Sized + Send + Sync + 'static>(
+    s: &Services,
+    l: UnixListener,
+    serve: impl Fn(UnixListener, Arc<T>) -> std::io::Result<wire::Acceptor> + Send + Sync + 'static,
+) -> Subscription {
+    let running = Mutex::new(None);
+    s.watch::<T>(move |v| {
+        let mut g = lock(&running);
+        // The old one first: both would take connections from the same socket.
+        *g = None;
+        if let Some(v) = v {
+            match l.try_clone().and_then(|l| serve(l, v)) {
+                Ok(a) => *g = Some(a),
+                Err(e) => error!("cannot offer a service to other modules: {e}"),
+            }
+        }
+    })
+}
