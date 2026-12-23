@@ -167,8 +167,21 @@ impl Engine {
         format!("{v}{a}{b}{}", if internal { 'i' } else { ' ' })
     }
 
+    /// A neighbour's name, after the name of its host with `bgp default show-hostname`.
+    pub(super) fn shown(&self, p: &Peer) -> String {
+        match p.hostname() {
+            Some(h) if self.insts[p.inst].conf.show_hostname => format!("{h}({})", p.name()),
+            _ => p.name(),
+        }
+    }
+
+    /// The host that a next hop was learned from, with `bgp default show-nexthop-hostname`.
+    fn nexthop_host(&self, src: Option<&Peer>) -> String {
+        src.filter(|p| self.insts[p.inst].conf.show_nh_hostname).and_then(Peer::hostname).map_or(String::new(), |h| format!("({h})"))
+    }
+
     /// One line, or more if the name is long.
-    pub(super) fn short(&self, o: &mut String, f: Family, status: &str, name: &str, a: &Attrs) {
+    pub(super) fn short(&self, o: &mut String, f: Family, status: &str, name: &str, a: &Attrs, src: Option<&Peer>) {
         let pad = |o: &mut String, s: &str, w: usize, col: usize| {
             o.push_str(s);
             match w.checked_sub(s.len()).filter(|n| *n > 0) {
@@ -188,7 +201,7 @@ impl Engine {
         if f.flowspec() {
             o.extend(std::iter::repeat_n(' ', if name.is_empty() { 0 } else { 17 }));
         } else {
-            pad(o, &scope::bare(a.nexthop).to_string(), 16, 36);
+            pad(o, &format!("{}{}", scope::bare(a.nexthop), self.nexthop_host(src)), 16, 36);
         }
         let opt = |on: bool, v: u32, w: usize| if on { format!("{v:>w$}") } else { " ".repeat(w) };
         let path = self.path_text(a);
@@ -280,7 +293,11 @@ impl Engine {
             m.insert("remoteLabel".into(), (a.label >> 4).into());
         }
         let nh = scope::bare(a.nexthop);
-        m.insert("nexthops".into(), json!([{ "ip": nh.to_string(), "afi": if nh.is_ipv4() { "ipv4" } else { "ipv6" }, "used": true }]));
+        let mut nh = json!({ "ip": nh.to_string(), "afi": if nh.is_ipv4() { "ipv4" } else { "ipv6" }, "used": true });
+        if let Some(h) = src.and_then(Peer::hostname) {
+            nh["hostname"] = h.into();
+        }
+        m.insert("nexthops".into(), json!([nh]));
         m.into()
     }
 
@@ -313,14 +330,14 @@ impl Engine {
                 let _ = write!(o, ", ({s})");
             }
         }
-        let _ = write!(o, "\n    {}", scope::bare(a.nexthop));
+        let _ = write!(o, "\n    {}{}", scope::bare(a.nexthop), self.nexthop_host(src));
         if !r.valid && p.flags & P_DAMPED == 0 {
             *o += " (inaccessible)";
         } else if r.metric > 0 {
             let _ = write!(o, " (metric {})", r.metric);
         }
         let _ = match src {
-            Some(s) => writeln!(o, " from {} ({})", s.name(), Ipv4Addr::from(x.originator.unwrap_or(s.remote_id))),
+            Some(s) => writeln!(o, " from {} ({})", self.shown(s), Ipv4Addr::from(x.originator.unwrap_or(s.remote_id))),
             None => writeln!(o, " from 0.0.0.0 ({})", self.insts[inst].router_id),
         };
         let _ = write!(o, "      Origin {}", ORIGIN[a.origin.min(2) as usize]);
@@ -510,28 +527,33 @@ impl Engine {
         put("lastUpdate", json!({ "epoch": t, "string": date(t) }));
         put("lastUpdateStr", s.into());
         let nh = scope::bare(a.nexthop);
-        put("nexthops", json!([{ "ip": nh.to_string(), "afi": if nh.is_ipv4() { "ipv4" } else { "ipv6" }, "metric": r.metric, "accessible": r.valid, "used": true }]));
-        put("peer", match src {
+        let mut nh = json!({ "ip": nh.to_string(), "afi": if nh.is_ipv4() { "ipv4" } else { "ipv6" }, "metric": r.metric, "accessible": r.valid, "used": true });
+        let mut peer = match src {
             Some(s) => json!({ "peerId": s.name(), "routerId": Ipv4Addr::from(s.remote_id).to_string(), "type": Self::internal(src) }),
             None => json!({ "peerId": "0.0.0.0", "routerId": self.insts[inst].router_id.to_string() }),
-        });
+        };
+        if let Some(h) = src.and_then(Peer::hostname) {
+            nh["hostname"] = h.into();
+            peer["hostname"] = h.into();
+        }
+        put("nexthops", json!([nh]));
+        put("peer", peer);
         m.into()
     }
 
     /// Neighbours that a destination is sent to.
-    fn sent_to(&self, tab: &Tab, d: DestId) -> Vec<String> {
-        let mut v: Vec<(IpAddr, String)> = vec![];
+    fn sent_to(&self, tab: &Tab, d: DestId) -> Vec<&Peer> {
+        let mut v: Vec<&Peer> = vec![];
         for g in &tab.groups {
             let e = g.entries(d);
             for m in &g.members {
                 if e.iter().any(|x| x.1.src != m.id) {
-                    let p = self.peer(m.id);
-                    v.push((p.conf.addr, p.name()));
+                    v.push(self.peer(m.id));
                 }
             }
         }
-        v.sort();
-        v.into_iter().map(|x| x.1).collect()
+        v.sort_by_cached_key(|p| (p.conf.addr, p.name()));
+        v
     }
 
     /// One destination in full.
@@ -561,7 +583,7 @@ impl Engine {
                 m.extend(evpn_fields(&self.store.get(list[0].0.attr).attrs, true));
             }
             if !to.is_empty() {
-                m.insert("advertisedTo".into(), to.into_iter().map(|p| (p, json!({}))).collect::<Map<_, _>>().into());
+                m.insert("advertisedTo".into(), to.into_iter().map(|p| (p.name(), p.hostname().map_or(json!({}), |h| json!({ "hostname": h })))).collect::<Map<_, _>>().into());
             }
             m.insert("pathCount".into(), known.into());
             let v: Vec<Value> = list.iter().map(|(p, r)| self.detail_json(inst, f, tab, d, p, r)).collect();
@@ -582,7 +604,7 @@ impl Engine {
         if to.is_empty() {
             o += "  Not advertised to any peer\n";
         } else {
-            let _ = writeln!(o, "  Advertised to peers:\n  {}", to.join(" "));
+            let _ = writeln!(o, "  Advertised to peers:\n  {}", to.iter().map(|p| self.shown(p)).collect::<Vec<_>>().join(" "));
         }
         for (p, r) in list {
             self.detail(&mut o, inst, f, tab, d, p, r);
@@ -708,7 +730,7 @@ impl Engine {
                     let name = if n == 0 { &name[..] } else { "" };
                     match style {
                         Style::Tags | Style::Overlay => self.special(&mut o, style, &st, name, a),
-                        _ => self.short(&mut o, f, &st, name, a),
+                        _ => self.short(&mut o, f, &st, name, a, src),
                     }
                 }
                 if js {
@@ -864,7 +886,7 @@ impl Engine {
                         let _ = writeln!(o, "Route Distinguisher: {}", RouteDist(c.rd.unwrap_or_default()));
                     }
                     let st = if e.src != LOCAL && self.peers[e.src as usize].as_ref().is_some_and(|p| p.kind == PeerKind::Ibgp) { " *>i" } else { " *> " };
-                    self.short(&mut o, f, st, if any { "" } else { &name }, &a);
+                    self.short(&mut o, f, st, if any { "" } else { &name }, &a, self.peers.get(e.src as usize).and_then(Option::as_ref));
                 }
                 any = true;
             }

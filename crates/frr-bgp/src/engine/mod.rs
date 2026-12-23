@@ -332,6 +332,10 @@ impl Peer {
             addr: self.ip(),
         }
     }
+    /// What it calls itself.
+    fn hostname(&self) -> Option<&str> {
+        self.sess.as_ref()?.neg.hostname.as_deref()
+    }
     /// Its address, or what stands for it.
     fn ip(&self) -> IpAddr {
         self.addr.unwrap_or(self.conf.addr)
@@ -521,7 +525,7 @@ pub struct Engine {
     by_addr: HashMap<(usize, IpAddr), PeerId>,
     rib: Option<Arc<dyn RibClient>>,
     bfd: Option<Box<dyn bfd_api::BfdClient>>,
-    fib_tx: Option<Sender<RouteBatch>>,
+    fib_tx: Option<Sender<rejoin::Fib>>,
     fibs: FibSets,
     labels: labels::Pool,
     /// Interface index -> (name, vrf, addresses).
@@ -545,6 +549,7 @@ pub struct Engine {
     flows_dirty: bool,
     snmp: snmp::State,
     rejoin: rejoin::Rejoin,
+    left: rejoin::Left,
     spawn: Spawn,
 }
 
@@ -609,6 +614,7 @@ impl Engine {
             flows_dirty: false,
             snmp: Default::default(),
             rejoin: Default::default(),
+            left: Default::default(),
             spawn: spawn.clone(),
         };
         (e, Handle { tx, ctl: ctl_rx })
@@ -2113,7 +2119,7 @@ impl Engine {
         self.send_labels();
         if let (Some(tx), Some((b, _))) = (&self.fib_tx, tab.fib_batch.take()) {
             if !b.is_empty() {
-                let _ = tx.send(b);
+                let _ = tx.send(rejoin::Fib::Routes(b));
             }
         }
         self.insts[i].tabs[f as usize] = Some(tab);
@@ -2173,7 +2179,7 @@ impl Engine {
         if b.len() >= 8192 {
             let (b, _) = tab.fib_batch.take().unwrap();
             if let Some(tx) = &self.fib_tx {
-                let _ = tx.send(b);
+                let _ = tx.send(rejoin::Fib::Routes(b));
             }
         }
     }
@@ -2381,6 +2387,7 @@ impl Engine {
                 self.regroup(&Changes::default());
             }
         }
+        self.left_tick();
         self.damp_tick();
         self.monitor_tick();
         self.conditional_tick();

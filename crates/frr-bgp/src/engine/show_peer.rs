@@ -160,7 +160,7 @@ impl Engine {
                 let size = peers.len() * std::mem::size_of::<Peer>();
                 let _ = writeln!(o, "BGP table version {ver}\nRIB entries {n}, using {} of memory\nPeers {}, using {} of memory", bytes(mem), peers.len(), bytes(size));
             }
-            let width = peers.iter().map(|p| p.name().len()).max().unwrap_or(0).max(15);
+            let width = peers.iter().map(|p| self.shown(p).len()).max().unwrap_or(0).max(15);
             let failed = k.up == Some(false);
             let _ = if failed {
                 writeln!(o, "\n{:<width$} EstdCnt DropCnt ResetTime Reason", "Neighbor")
@@ -208,10 +208,10 @@ impl Engine {
                     m.insert(p.name(), j);
                 } else if failed {
                     let at = p.reset_at.map_or("never".into(), |t| uptime(t.elapsed().as_secs()));
-                    let _ = writeln!(o, "{:<width$} {:>7} {:>7} {at:>9} {}", p.name(), p.ups, p.flaps, self.reset_reason(p));
+                    let _ = writeln!(o, "{:<width$} {:>7} {:>7} {at:>9} {}", self.shown(p), p.ups, p.flaps, self.reset_reason(p));
                 } else {
                     let las = if k.wide { format!(" {:>10}", self.asn(self.local_as(p))) } else { String::new() };
-                    let name = format!("{}{}", if p.conf.dynamic { "*" } else { "" }, p.name());
+                    let name = format!("{}{}", if p.conf.dynamic { "*" } else { "" }, self.shown(p));
                     let _ = writeln!(o, "{name:<width$} 4 {:>10}{las} {mi:>9} {mo:>9} {v:>8} {:>4} {q:>4} {since:>8} {st:>12} {sent:>8} {desc}", self.asn(p.remote_as), 0);
                 }
             }
