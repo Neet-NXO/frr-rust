@@ -25,10 +25,13 @@ pub const RTNH_F_ONLINK: u32 = 4;
 pub const RTM_F_CLONED: u32 = 0x200;
 
 /// Next hop objects insist on this.
-const NLA_F_NESTED: u16 = 0x8000;
+pub const NLA_F_NESTED: u16 = 0x8000;
 
 pub const AF_MPLS: u8 = 28;
 const NDA_NH_ID: u16 = 13;
+pub const NDA_FDB_EXT_ATTRS: u16 = 14;
+pub const NFEA_ACTIVITY_NOTIFY: u16 = 1;
+pub const NHA_FDB: u16 = 11;
 
 pub const RTNLGRP_NEIGH: u32 = 3;
 pub const RTNLGRP_LINK: u32 = 1;
@@ -269,6 +272,10 @@ impl NlSock {
         check(r as isize).map(drop)
     }
 
+    pub fn join(&self, group: u32) -> io::Result<()> {
+        self.opt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, group as i32)
+    }
+
     /// Get error texts from the kernel with [`NlSock::request`].
     pub fn ext_ack(&self) {
         let _ = self.opt(SOL_NETLINK, NETLINK_EXT_ACK, 1);
@@ -311,6 +318,11 @@ impl NlSock {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// Send messages with sequence number 0, whose outcome does not matter.
+    pub fn send_and_forget(&self, b: &[u8]) {
+        let _ = self.send(b);
     }
 
     /// `Ok(None)`: nothing to read (only if `!wait`).
@@ -467,6 +479,7 @@ pub fn begin_label(m: &mut MsgBuf, seq: u32, add: bool, label: u32, proto: u8) {
 
 const NTF_SELF: u8 = 0x02;
 const NTF_MASTER: u8 = 0x04;
+const NTF_STICKY: u8 = 0x40;
 pub const NTF_EXT_LEARNED: u8 = 0x10;
 pub const NTF_ROUTER: u8 = 0x80;
 
@@ -488,27 +501,59 @@ pub fn put_neigh(m: &mut MsgBuf, seq: u32, add: bool, ifindex: u32, ip: IpAddr, 
     m.end();
 }
 
+/// Hand a neighbor back to the kernel, which checks it at its next use.
+pub fn put_stale_neigh(m: &mut MsgBuf, seq: u32, ifindex: u32, ip: IpAddr, mac: Mac) {
+    m.begin(libc::RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE, seq, &ndmsg(af(ip.is_ipv6()), ifindex, libc::NUD_STALE, 0));
+    m.ip(libc::NDA_DST, ip);
+    m.attr(libc::NDA_LLADDR, &mac);
+    m.end();
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FdbDest {
+    /// Behind a tunnel.
     Vtep(IpAddr),
     /// Id of a next hop group for bridges.
     Group(u32),
+    /// On the port itself. The kernel tells when the host is heard there.
+    Local,
 }
 
-/// Set or delete a MAC address behind the tunnel `vxlan`, for the device and for
-/// the bridge it is in.
-#[allow(clippy::too_many_arguments)]
-pub fn put_fdb(m: &mut MsgBuf, seq: u32, add: bool, vxlan: u32, mac: Mac, to: FdbDest, vlan: u16, sticky: bool) {
-    let state = libc::NUD_REACHABLE | if sticky { libc::NUD_NOARP } else { 0 };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fdb {
+    pub port: u32,
+    pub mac: Mac,
+    /// 0 if the bridge does not separate VLANs.
+    pub vlan: u16,
+    pub sticky: bool,
+    pub to: FdbDest,
+}
+
+/// Set or delete a MAC address for a bridge port and, for tunnels, in the
+/// device itself. `tunnel_only`: leave the bridge alone.
+pub fn put_fdb(m: &mut MsgBuf, seq: u32, add: bool, e: &Fdb, tunnel_only: bool) {
+    let local = e.to == FdbDest::Local;
+    let state = libc::NUD_REACHABLE | if e.sticky || local { libc::NUD_NOARP } else { 0 };
     let (ty, f) = if add { (libc::RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE) } else { (libc::RTM_DELNEIGH, 0) };
-    m.begin(ty, f, seq, &ndmsg(libc::AF_BRIDGE as u8, vxlan, state, NTF_SELF | NTF_MASTER | NTF_EXT_LEARNED));
-    m.attr(libc::NDA_LLADDR, &mac);
-    match to {
+    // The kernel only reports activity for entries that are not marked as learned
+    // elsewhere.
+    let mut flags = if local { 0 } else { NTF_EXT_LEARNED | NTF_SELF };
+    if !tunnel_only {
+        flags |= NTF_MASTER;
+    }
+    if e.sticky {
+        flags |= NTF_STICKY;
+    }
+    m.begin(ty, f, seq, &ndmsg(libc::AF_BRIDGE as u8, e.port, state, flags));
+    m.attr(libc::NDA_LLADDR, &e.mac);
+    match e.to {
         FdbDest::Vtep(a) => m.ip(libc::NDA_DST, a),
         FdbDest::Group(id) => m.u32(NDA_NH_ID, id),
+        FdbDest::Local if add => m.nest(NDA_FDB_EXT_ATTRS | NLA_F_NESTED, |m| m.attr(NFEA_ACTIVITY_NOTIFY, &[3])),
+        FdbDest::Local => {}
     }
-    if vlan != 0 {
-        m.attr(libc::NDA_VLAN, &vlan.to_ne_bytes());
+    if e.vlan != 0 {
+        m.attr(libc::NDA_VLAN, &e.vlan.to_ne_bytes());
     }
     m.end();
 }
@@ -519,6 +564,24 @@ pub fn put_flood(m: &mut MsgBuf, seq: u32, add: bool, vxlan: u32, vtep: IpAddr) 
     m.begin(ty, f, seq, &ndmsg(libc::AF_BRIDGE as u8, vxlan, libc::NUD_NOARP | libc::NUD_PERMANENT, NTF_SELF));
     m.attr(libc::NDA_LLADDR, &[0; 6]);
     m.ip(libc::NDA_DST, vtep);
+    m.end();
+}
+
+/// A next hop object for bridges: a tunnel endpoint.
+pub fn put_bridge_nexthop(m: &mut MsgBuf, seq: u32, id: u32, vtep: IpAddr) {
+    m.begin(RTM_NEWNEXTHOP, NLM_F_CREATE | NLM_F_REPLACE, seq, &nhmsg(af(vtep.is_ipv6()), crate::rib::RTPROT_ZEBRA, 0));
+    m.u32(NHA_ID, id);
+    m.attr(NHA_FDB, &[]);
+    m.ip(NHA_GATEWAY, vtep);
+    m.end();
+}
+
+pub fn put_bridge_group(m: &mut MsgBuf, seq: u32, id: u32, members: &[u32]) {
+    let g: Vec<u8> = members.iter().flat_map(|i| [i.to_ne_bytes(), [0; 4]].concat()).collect();
+    m.begin(RTM_NEWNEXTHOP, NLM_F_CREATE | NLM_F_REPLACE, seq, &nhmsg(0, crate::rib::RTPROT_ZEBRA, 0));
+    m.u32(NHA_ID, id);
+    m.attr(NHA_FDB, &[]);
+    m.attr(NHA_GROUP, &g);
     m.end();
 }
 
