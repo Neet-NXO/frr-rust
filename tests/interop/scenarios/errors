@@ -1,0 +1,70 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+---
+peer 11
+peer 12
+send 11 10.1.0.0/16
+send 11 10.2.0.0/16
+send 11 10.1.0.0/16
+settle
+# bad origin value
+raw 11 2 000000144001010940020602010000fdf34003040a00000b100a01
+dump bad origin value
+send 11 10.2.0.0/16
+settle
+# missing as path
+raw 11 2 0000000b400101004003040a00000b100a02
+dump missing as path
+send 11 10.3.0.0/16
+settle
+# bad next hop length
+raw 11 2 000000134001010040020602010000fdf34003030a0000100a03
+dump bad next hop length
+send 11 10.4.0.0/16
+settle
+# bad med length
+raw 11 2 0000001a4001010040020602010000fdf34003040a00000b800403000000100a04
+dump bad med length
+send 11 10.5.0.0/16
+settle
+# bad community length
+raw 11 2 0000001a4001010040020602010000fdf34003040a00000bc00803000000100a05
+dump bad community length
+send 11 10.6.0.0/16
+settle
+# duplicate origin
+raw 11 2 00000018400101004001010140020602010000fdf34003040a00000b100a06
+dump duplicate origin
+send 11 10.7.0.0/16
+settle
+# unknown well-known
+raw 11 2 000000184001010040020602010000fdf34003040a00000b40630100100a07
+dump unknown well-known
+send 11 10.8.0.0/16
+settle
+# bad aggregator length
+raw 11 2 0000001c4001010040020602010000fdf34003040a00000bc007050000000000100a08
+dump bad aggregator length
+send 11 10.9.0.0/16
+settle
+# atomic with data
+raw 11 2 000000184001010040020602010000fdf34003040a00000b40060100100a09
+dump atomic with data
+send 11 10.10.0.0/16
+settle
+# as 0 in path
+raw 11 2 00000014400101004002060201000000004003040a00000b100a0a
+dump as 0 in path
+send 11 10.11.0.0/16
+settle
+# wrong flags
+raw 11 2 00000014c001010040020602010000fdf34003040a00000b100a0b
+dump wrong flags
+settle
+# prefix too long
+raw 11 2 000000144001010040020602010000fdf34003040a00000b210a0c000000
+dump prefix too long

@@ -15,6 +15,7 @@ mod tests;
 
 use crate::config::{Config, GrMode, Instance, PeerAf, PeerConf, RemoteAs, Tree};
 use crate::decision::{self, PeerInfo};
+use crate::policy::Changes;
 use crate::store::{AttrId, AttrStore, NO_NH};
 use crate::table::*;
 use crate::wire::{
@@ -106,7 +107,9 @@ pub enum Event {
     /// Connection from an address inside a listen range.
     Dynamic { inst: Option<String>, addr: IpAddr, reply: tokio::sync::oneshot::Sender<bool> },
     Command { line: String, reply: Sender<String> },
+    Configure { text: String, reply: Sender<Result<Vec<String>, String>> },
     Rib(RibEvent),
+    Bfd(bfd_api::BfdEvent),
     Rpki(crate::rpki::Update),
     Stop,
 }
@@ -124,6 +127,8 @@ pub enum Ctl {
     Stop { peer: PeerId, why: Notification, remove: bool },
     /// Accept connections in a VRF, or stop doing so.
     Listen { vrf: Option<String>, on: bool },
+    /// Use these RPKI cache servers (host, port) from now on.
+    Rpki(Vec<(String, u16)>),
 }
 
 /// Instance-wide settings a session needs.
@@ -187,8 +192,12 @@ pub struct Peer {
     /// Maximum-prefix exceeded: retry at this time (`None` = never).
     held: Option<Option<Instant>>,
     orf: [Option<crate::policy::PrefixList>; NFAM],
+    /// Nothing is advertised before the neighbour has sent its filter.
+    orf_wait: Vec<Family>,
     warned: bool,
     pub errors: u64,
+    /// BFD session asked for, and whether it was seen up.
+    bfd: Option<(bfd_api::SessionKey, bool)>,
 }
 
 impl Peer {
@@ -306,6 +315,7 @@ pub struct Engine {
     pub peers: Vec<Option<Peer>>,
     by_addr: HashMap<(usize, IpAddr), PeerId>,
     rib: Option<Arc<dyn RibClient>>,
+    bfd: Option<Box<dyn bfd_api::BfdClient>>,
     fib_tx: Option<Sender<RouteBatch>>,
     fibs: FibSets,
     /// Interface index -> (name, vrf, addresses).
@@ -323,11 +333,20 @@ pub struct Handle {
     pub ctl: tokio::sync::mpsc::UnboundedReceiver<Ctl>,
 }
 
+pub type Services = (Option<Arc<dyn RibClient>>, Option<Box<dyn bfd_api::BfdClient>>);
+
 const LOOP_BATCH: usize = 256;
 
 impl Engine {
     pub fn new(rib: Option<Arc<dyn RibClient>>) -> (Engine, Handle) {
+        Engine::with(|_| (rib, None))
+    }
+
+    /// `connect` attaches the engine to the services it uses; their events go
+    /// to the channel it is given.
+    pub fn with(connect: impl FnOnce(&Sender<Event>) -> Services) -> (Engine, Handle) {
         let (tx, rx) = crossbeam_channel::unbounded();
+        let (rib, bfd) = connect(&tx);
         let (ctl, ctl_rx) = tokio::sync::mpsc::unbounded_channel();
         let fib_tx = rib.clone().map(|r| {
             // submit() may block on the RIB; never block route processing on it.
@@ -350,6 +369,7 @@ impl Engine {
             peers: vec![None],
             by_addr: HashMap::new(),
             rib,
+            bfd,
             fib_tx,
             fibs: FibSets::default(),
             ifaces: BTreeMap::new(),
@@ -437,7 +457,11 @@ impl Engine {
             Event::Command { line, reply } => {
                 let _ = reply.send(self.command(&line));
             }
+            Event::Configure { text, reply } => {
+                let _ = reply.send(self.configure(&text));
+            }
             Event::Rib(ev) => self.rib_event(ev),
+            Event::Bfd(ev) => self.bfd_event(ev),
             Event::Rpki(u) => self.rpki_update(u),
             Event::Stop => self.stop(),
         }
@@ -507,6 +531,10 @@ impl Engine {
         self.hostname = new.hostname.clone().unwrap_or_else(|| {
             std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string()
         });
+        if old.rpki != new.rpki {
+            self.vrps = Default::default();
+            let _ = self.ctl.send(Ctl::Rpki(new.rpki.clone()));
+        }
         // Instances keep their index for the lifetime of the process.
         for i in 0..self.insts.len() {
             if !new.instances.iter().any(|n| n.vrf == self.insts[i].conf.vrf) {
@@ -520,7 +548,11 @@ impl Engine {
                 self.sync_local(i);
             }
         }
-        let policies_changed = old.policy_text != new.policy_text;
+        let changed = if old.policy_text != new.policy_text {
+            Changes::between(&old.policies, &new.policies)
+        } else {
+            Changes::default()
+        };
         for n in &new.instances {
             let (i, fresh) = match self.insts.iter().position(|x| x.conf.vrf == n.vrf) {
                 Some(i) => (i, false),
@@ -549,10 +581,12 @@ impl Engine {
             self.listen(i);
             let rid_changed = self.pick_router_id(i);
             let global = fresh || was.asn != n.asn || was.confed_id != n.confed_id || was.confed_peers != n.confed_peers || rid_changed;
-            self.sync_peers(i, global, &was, policies_changed);
+            self.sync_peers(i, global, &was, &changed);
             for f in FAMILIES {
                 if self.insts[i].tabs[f as usize].is_some() || n.af[f as usize] != Default::default() {
-                    let aggs_changed = was.af[f as usize].aggregates != n.af[f as usize].aggregates;
+                    let aggs = &n.af[f as usize].aggregates;
+                    let aggs_changed = was.af[f as usize].aggregates != *aggs
+                        || aggs.iter().any(|a| changed.map(&a.route_map) || changed.map(&a.suppress_map));
                     self.tab(i, f);
                     if aggs_changed || fresh {
                         self.reset_aggregates(i, f);
@@ -574,7 +608,7 @@ impl Engine {
         }
         self.sync_leaks();
         self.subscribe();
-        self.regroup(policies_changed);
+        self.regroup(&changed);
         self.mark();
     }
 
@@ -631,7 +665,7 @@ impl Engine {
         }
     }
 
-    fn sync_peers(&mut self, i: usize, all: bool, was: &Instance, policies_changed: bool) {
+    fn sync_peers(&mut self, i: usize, all: bool, was: &Instance, changed: &Changes) {
         let conf = self.insts[i].conf.clone();
         let gone: Vec<_> = self
             .live_peers()
@@ -651,6 +685,12 @@ impl Engine {
                     let p = self.peer_mut(id);
                     let old = std::mem::replace(&mut p.conf, c.clone());
                     p.kind = kind;
+                    if old.bfd != c.bfd {
+                        self.bfd_release(id);
+                        if let Some(a) = self.peer(id).sess.as_ref().map(|s| s.local.ip()) {
+                            self.bfd_register(id, Some(a));
+                        }
+                    }
                     if all || old.session_differs(c) {
                         self.held_clear(id);
                         self.restart_peer(id, Notification::cease(6, ""));
@@ -658,8 +698,9 @@ impl Engine {
                     }
                     for f in FAMILIES {
                         let (Some(a), Some(b)) = (&old.af[f as usize], &c.af[f as usize]) else { continue };
-                        let policy = policies_changed && b.has_in_policy();
-                        let ebgp_policy = was.ebgp_requires_policy != conf.ebgp_requires_policy && !b.has_in_policy();
+                        let policy = changed.inbound(b);
+                        let ebgp_policy = was.ebgp_requires_policy != conf.ebgp_requires_policy && !b.has_in_policy()
+                            || was.reject_as_sets != conf.reject_as_sets;
                         if b.soft_reconfig && !a.soft_reconfig {
                             // What was received so far was not kept unmodified.
                             self.send_refresh(id, f);
@@ -709,8 +750,10 @@ impl Engine {
             llgr_cap: vec![],
             held: None,
             orf: Default::default(),
+            orf_wait: vec![],
             warned: false,
             errors: 0,
+            bfd: None,
         });
         self.start_peer(id);
         Some(id)
@@ -722,6 +765,12 @@ impl Engine {
         if p.conf.shutdown.is_some() || inst.conf.shutdown || !inst.vrf_ready || p.held.is_some() {
             return;
         }
+        if self.bfd.is_some() && p.conf.bfd.as_ref().is_some_and(|b| b.strict) && !p.bfd.is_some_and(|b| b.1) {
+            // Strict mode: `bfd_event` starts the session.
+            self.bfd_register(id, p.conf.update_source.as_ref().and_then(|a| a.parse().ok()));
+            return;
+        }
+        let p = self.peer(id);
         let sess = Box::new(self.session_conf(p.inst, &p.conf, p.kind));
         let _ = self.ctl.send(Ctl::Start { peer: id, conf: Box::new(p.conf.clone()), sess, stats: p.stats.clone() });
     }
@@ -748,6 +797,7 @@ impl Engine {
     }
 
     fn remove_peer(&mut self, id: PeerId) {
+        self.bfd_release(id);
         self.down(id, Down::Sent(Notification::cease(3, "")));
         self.purge(id, None, |_| true);
         let _ = self.ctl.send(Ctl::Stop { peer: id, why: Notification::cease(3, ""), remove: true });
@@ -801,7 +851,9 @@ impl Engine {
         let inst = p.inst;
         let fams = neg.families.clone();
         let refresh = neg.refresh;
+        p.orf_wait = neg.orf_rx.iter().copied().filter(|f| p.af(*f).is_some_and(|a| a.orf_recv)).collect();
         p.sess = Some(Session { neg, local, remote, out, since: Instant::now() });
+        self.bfd_register(id, Some(local.ip()));
         if stale {
             for f in drop {
                 self.purge(id, Some(f), |x| x.flags & (P_STALE | P_LLGR) != 0);
@@ -814,9 +866,11 @@ impl Engine {
         for f in fams {
             self.tab(inst, f);
             if self.peer(id).af(f).is_some_and(|a| a.orf_send) && refresh {
-                self.send_orf(id, f);
+                self.send_orf(id, f, true);
             }
-            self.join_group(id, f);
+            if !self.peer(id).orf_wait.contains(&f) {
+                self.join_group(id, f);
+            }
         }
         self.mark();
     }
@@ -861,6 +915,7 @@ impl Engine {
         }
         if self.peer(id).conf.dynamic && self.peer(id).gr_until.is_none() {
             // Dynamic neighbours exist only while connected.
+            self.bfd_release(id);
             self.purge(id, None, |_| true);
             let _ = self.ctl.send(Ctl::Stop { peer: id, why: Notification::cease(3, ""), remove: true });
             let p = self.peers[id as usize].take().unwrap();
@@ -1167,6 +1222,71 @@ impl Engine {
             self.down(id, Down::Lost("interface down"));
             if self.peers[id as usize].is_some() {
                 let _ = self.ctl.send(Ctl::Stop { peer: id, why: Notification::cease(6, ""), remove: false });
+                self.start_peer(id);
+            }
+        }
+    }
+
+    // ---- BFD -------------------------------------------------------------
+
+    fn bfd_register(&mut self, id: PeerId, local: Option<IpAddr>) {
+        let p = self.peer(id);
+        let (Some(client), Some(c)) = (&self.bfd, &p.conf.bfd) else { return };
+        let vrf = self.insts[p.inst].vrf;
+        // The neighbour is adjacent if it is on one of our subnets.
+        let on = local.and_then(|l| self.ifaces.values().find(|i| i.addrs.iter().any(|a| a.addr == l)));
+        let shared = on.is_some_and(|i| {
+            i.addrs.iter().any(|a| Prefix::new(a.addr, a.len).is_some_and(|n| n.contains_addr(p.conf.addr)))
+        });
+        let multihop = p.conf.ebgp_multihop.is_some() || p.kind == PeerKind::Ibgp && !shared;
+        let mut key = match (multihop, local) {
+            (true, Some(l)) => bfd_api::SessionKey::multihop(p.conf.addr, l, vrf),
+            _ => bfd_api::SessionKey::single_hop(p.conf.addr, on.map_or(0, |i| i.ifindex), vrf),
+        };
+        key.local = local;
+        let params = bfd_api::SessionParams {
+            profile: c.profile.clone(),
+            detect_mult: c.timers.map(|t| t.0),
+            min_rx_ms: c.timers.map(|t| t.1),
+            min_tx_ms: c.timers.map(|t| t.2),
+            min_ttl: multihop.then(|| 255 - p.conf.ebgp_multihop.unwrap_or(254).min(254)).filter(|t| *t > 0),
+            control_plane_independent: c.check_control_plane,
+        };
+        // Strict mode starts before the local address is known. That session
+        // stays in use.
+        let early = bfd_api::SessionKey { local: None, ifindex: 0, ..key };
+        if p.bfd.is_some_and(|b| b.0 == key || b.0 == early) {
+            return;
+        }
+        let up = p.bfd.is_some_and(|b| b.1);
+        let _ = client.register(key, params);
+        if let Some((old, _)) = self.peer_mut(id).bfd.replace((key, up)) {
+            let _ = self.bfd.as_ref().unwrap().deregister(&old);
+        }
+    }
+
+    fn bfd_release(&mut self, id: PeerId) {
+        if let (Some((k, _)), Some(c)) = (self.peer_mut(id).bfd.take(), &self.bfd) {
+            let _ = c.deregister(&k);
+        }
+    }
+
+    fn bfd_event(&mut self, ev: bfd_api::BfdEvent) {
+        let up = ev.state == bfd_api::SessionState::Up;
+        let ids: Vec<PeerId> = self.live_peers().filter(|p| p.bfd.is_some_and(|b| b.0 == ev.key)).map(|p| p.id).collect();
+        for id in ids {
+            self.peer_mut(id).bfd = Some((ev.key, up));
+            let p = self.peer(id);
+            let strict = p.conf.bfd.as_ref().is_some_and(|b| b.strict);
+            if ev.failed() && p.sess.is_some() {
+                // During a graceful restart BFD may only have died with the
+                // control plane, unless it runs independently of it.
+                let check = p.conf.bfd.as_ref().is_some_and(|b| b.check_control_plane);
+                if p.gr_until.is_some() && check && !ev.remote_control_plane_independent {
+                    continue;
+                }
+                self.restart_peer(id, Notification::cease(10, ""));
+            } else if up && strict && p.sess.is_none() {
                 self.start_peer(id);
             }
         }
@@ -1480,6 +1600,7 @@ impl Engine {
         }
         self.damp_tick();
         self.conditional_tick();
+        self.default_tick();
         let left = self.insts.iter().flat_map(|i| i.tabs.iter().flatten()).any(|t| !t.reap.is_empty() || t.groups.iter().any(|g| g.pending()));
         if left {
             self.mark();

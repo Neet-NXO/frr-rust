@@ -438,10 +438,7 @@ mod tests {
         let mut b = Batch::default();
         parse(&mk(&base[..13]), &ctx, &[Family::V4Unicast], &[], |_| 0, &mut b).unwrap();
         assert!(matches!(b.runs[0], Run::Withdraw(..)));
-        // unknown well-known attribute resets the session
-        let mut b = Batch::default();
-        let e = parse(&mk(&[&base[..], &[0x40, 99, 0]].concat()), &ctx, &[Family::V4Unicast], &[], |_| 0, &mut b);
-        assert_eq!(e.unwrap_err().sub, 2);
+        assert_eq!(run(&[0x40, 99, 0]), (true, 1)); // unknown well-known
     }
 
     /// Mutated messages must never panic.

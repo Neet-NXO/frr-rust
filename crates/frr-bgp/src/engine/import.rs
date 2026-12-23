@@ -42,6 +42,7 @@ impl Engine {
                         self.peer_mut(id).gr_until = None;
                     }
                 }
+                Run::Refresh(f, 0) if self.orf_done(id, f) => {}
                 Run::Refresh(f, 0) => self.resend(id, f),
                 // Enhanced route refresh (RFC 7313): mark, then sweep.
                 Run::Refresh(f, 1) => self.flag_paths(id, f, P_STALE, 0),
@@ -466,21 +467,33 @@ impl Engine {
             self.peer_mut(id).orf[f as usize] = None;
         }
         // The peer gets an update group of its own with the filter applied.
-        self.leave_groups(id, f);
-        self.join_group(id, f);
+        if !self.orf_done(id, f) {
+            self.regroup(&Default::default());
+        }
         self.mark();
     }
 
-    pub(super) fn send_orf(&self, id: PeerId, f: Family) {
+    /// The neighbour's filter (or a refresh without one) has arrived.
+    fn orf_done(&mut self, id: PeerId, f: Family) -> bool {
+        let w = &mut self.peer_mut(id).orf_wait;
+        let Some(i) = w.iter().position(|x| *x == f) else { return false };
+        w.swap_remove(i);
+        self.join_group(id, f);
+        true
+    }
+
+    pub(super) fn send_orf(&self, id: PeerId, f: Family, first: bool) {
         let p = self.peer(id);
-        let (Some(s), Some(name)) = (&p.sess, p.af(f).and_then(|a| a.plist_in.clone())) else { return };
+        let Some(s) = &p.sess else { return };
         if !s.neg.orf_tx.contains(&f) {
             return;
         }
         let v6 = f.afi_safi().0 == 2;
-        let Some(l) = self.conf.policies.prefix_lists.get(&(v6, name)) else { return };
-        let mut body = vec![0x80];
-        for (seq, r) in &l.0 {
+        let name = p.af(f).and_then(|a| a.plist_in.clone());
+        let list = name.and_then(|n| self.conf.policies.prefix_lists.get(&(v6, n)));
+        // Later filters replace the earlier one ("remove all").
+        let mut body = if first { vec![] } else { vec![0x80] };
+        for (seq, r) in list.iter().flat_map(|l| &l.0) {
             body.push(if r.permit { 0 } else { 0x20 });
             body.extend_from_slice(&seq.to_be_bytes());
             let (min, max) = if r.any {
@@ -498,6 +511,10 @@ impl Engine {
             }
         }
         let mut m = wire::route_refresh(f, 0);
+        if body.is_empty() {
+            // The neighbour waits for a filter or a refresh.
+            return self.send(id, Out::Own(m));
+        }
         m.push(1); // immediate
         m.push(64);
         m.extend_from_slice(&(body.len() as u16).to_be_bytes());

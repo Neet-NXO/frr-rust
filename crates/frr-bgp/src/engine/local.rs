@@ -134,7 +134,8 @@ impl Engine {
                 if inst.conf.import_check && self.rib.is_some() && !known {
                     continue;
                 }
-                if let Some(a) = self.local_attrs(i, f, *p, 0, None, map, "static") {
+                let med = inst.rib_routes.get(p).map_or(0, |r| r.1);
+                if let Some(a) = self.local_attrs(i, f, *p, 0, Some(med), map, "static") {
                     want.insert((f, *p, PID_NETWORK), a);
                 }
             }
@@ -171,7 +172,7 @@ impl Engine {
         if self.insts[i].conf.import_check {
             let net = self.insts[i].conf.af[f as usize].networks.iter().find(|n| n.0 == p).cloned();
             if let Some((_, map)) = net {
-                let a = self.insts[i].rib_routes.contains_key(&p).then(|| self.local_attrs(i, f, p, 0, None, &map, "static"));
+                let a = self.insts[i].rib_routes.get(&p).map(|r| self.local_attrs(i, f, p, 0, Some(r.1), &map, "static"));
                 match a.flatten() {
                     Some(a) => self.put_local(i, f, p, PID_NETWORK, a),
                     None => self.drop_local(i, f, p, PID_NETWORK),
@@ -287,6 +288,7 @@ impl Engine {
             origin: c.origin.unwrap_or(origin),
             weight: 32768,
             local_pref: inst.conf.default_local_pref,
+            flags: attr::F_MED,
             ..Default::default()
         };
         if c.as_set {

@@ -1,0 +1,48 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ address-family ipv4 unicast
+  aggregate-address 10.0.0.0/8 summary-only
+  aggregate-address 20.0.0.0/8 as-set
+  aggregate-address 30.0.0.0/8 suppress-map S
+  aggregate-address 40.0.0.0/8 matching-MED-only
+  aggregate-address 50.0.0.0/8 origin egp route-map A
+  neighbor 10.0.0.13 unsuppress-map S
+exit
+ip prefix-list S seq 5 permit 30.1.0.0/16
+ip prefix-list S seq 6 permit 10.2.0.0/16
+route-map S permit 10
+ match ip address prefix-list S
+exit
+route-map A permit 10
+ set community 5:5
+exit
+---
+peer 11
+peer 12
+peer 13
+send 11 10.1.0.0/16 path=65011,1
+send 11 10.2.0.0/16 path=65011,2 comm=3:3
+send 11 20.1.0.0/16 path=65011,5,1 comm=1:1
+send 11 20.2.0.0/16 path=65011,5,2 comm=1:2 origin=2
+send 11 30.1.0.0/16
+send 11 30.2.0.0/16
+send 11 40.1.0.0/16 med=1
+send 11 40.2.0.0/16 med=1
+send 11 50.1.0.0/16 med=1
+dump a
+send 11 40.2.0.0/16 med=2
+withdraw 11 10.1.0.0/16
+send 11 20.2.0.0/16 path=65011,5,1 comm=1:1
+dump b
+withdraw 11 10.2.0.0/16
+withdraw 11 20.1.0.0/16
+withdraw 11 20.2.0.0/16
+send 11 40.2.0.0/16 med=1
+dump c
+conf router bgp 65000; address-family ipv4 unicast; no aggregate-address 30.0.0.0/8 suppress-map S
+dump d

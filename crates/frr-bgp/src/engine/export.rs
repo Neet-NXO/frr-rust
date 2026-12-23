@@ -65,6 +65,7 @@ pub struct Params {
     client_to_client: bool,
     rr_outbound_policy: bool,
     graceful_shutdown: bool,
+    reject_as_sets: bool,
 }
 
 pub struct Group {
@@ -82,6 +83,8 @@ pub struct Group {
     next: Option<Instant>,
     pub(super) paused: Option<Instant>,
     default_attr: Option<AttrId>,
+    default_version: u64,
+    default_next: Option<Instant>,
     cond_ok: bool,
     cond_version: u64,
     pub advertised: usize,
@@ -102,6 +105,8 @@ impl Group {
             next: None,
             paused: None,
             default_attr: None,
+            default_version: u64::MAX,
+            default_next: None,
             cond_ok: true,
             cond_version: u64::MAX,
             advertised: 0,
@@ -211,16 +216,19 @@ impl View<'_> {
         if e.src != LOCAL && src.is_none() {
             return None;
         }
+        // Between two route server clients nothing is changed or held back.
+        let transparent = af.rs_client
+            && self.peers.get(e.src as usize).and_then(|x| x.as_ref()).and_then(|x| x.af(fam)).is_some_and(|x| x.rs_client);
         // Well-known communities.
         let ebgp = p.kind == PeerKind::Ebgp;
         if !a.comm.is_empty() {
             for c in a.communities() {
                 match c {
-                    attr::C_NO_ADVERTISE => return None,
-                    attr::C_NO_EXPORT if ebgp => return None,
-                    attr::C_LOCAL_AS if p.kind != PeerKind::Ibgp => return None,
+                    attr::C_NO_ADVERTISE if !transparent => return None,
+                    attr::C_NO_EXPORT if ebgp && !transparent => return None,
+                    attr::C_LOCAL_AS if p.kind != PeerKind::Ibgp && !transparent => return None,
                     // RFC 9494: only to peers that understand it.
-                    attr::C_LLGR_STALE if !p.llgr && ebgp => return None,
+                    attr::C_LLGR_STALE if !p.llgr => return None,
                     _ => {}
                 }
             }
@@ -285,7 +293,6 @@ impl View<'_> {
 
         let mut o = a.clone();
         o.weight = 0;
-        let transparent = af.rs_client;
         if ebgp {
             if o.has(attr::F_MED) && e.src != LOCAL && !transparent && !af.med_unchanged {
                 o.flags &= !attr::F_MED;
@@ -302,10 +309,9 @@ impl View<'_> {
         let foreign = matches!(fam, Family::V4Unicast | Family::V6Unicast) && a.scope as usize != self.index;
         let mut own = unspecified
             || foreign
-            || match p.kind {
-                PeerKind::Ebgp => !(transparent || af.nh_unchanged || third_party || evpn),
-                _ => af.nh_self && (src != Some(PeerKind::Ibgp) || af.nh_self_force),
-            };
+            || !transparent
+                && !af.nh_unchanged
+                && if af.nh_self || af.nh_self_force { !reflect || af.nh_self_force } else { ebgp && !third_party && !evpn };
         // Route map.
         if let Some(m) = &af.rmap_out {
             let keep_nh = reflect && !p.rr_outbound_policy;
@@ -356,10 +362,16 @@ impl View<'_> {
             o.edit_extra(|x| x.nh_ll = None);
         }
         // AS path.
-        if ebgp {
-            if !transparent {
-                self.ebgp_path(p, &mut o, Some(af));
+        if p.reject_as_sets && aspath::has_set(&o.as_path) {
+            // RFC 9774: advertise a consistent brief aggregate instead.
+            if e.src == LOCAL && aspath::count(&o.as_path, p.remote_as) > 0 {
+                return None;
             }
+            o.as_path = Blob::new(&aspath::drop_sets(&o.as_path));
+            o.flags |= attr::F_ATOMIC;
+        }
+        if ebgp {
+            self.ebgp_path(p, &mut o, Some(af));
             if unicast && o.x().otc.is_none() && matches!(p.role, Some(Role::Provider | Role::Peer | Role::RsServer)) {
                 let asn = p.local_as;
                 o.edit_extra(|x| x.otc = Some(asn));
@@ -387,10 +399,11 @@ impl View<'_> {
             });
         }
         if p.graceful_shutdown {
-            let mut c: Vec<u32> = o.communities().collect();
-            c.push(attr::C_GSHUT);
-            o.set_communities(c);
-            if !ebgp {
+            if ebgp {
+                let mut c: Vec<u32> = o.communities().collect();
+                c.push(attr::C_GSHUT);
+                o.set_communities(c);
+            } else {
                 o.local_pref = 0;
             }
         }
@@ -432,7 +445,7 @@ impl View<'_> {
             if af.as_override {
                 path = aspath::map(&path, |x| Some(if x == p.remote_as { p.local_as } else { x }));
             }
-            if af.as_unchanged {
+            if af.rs_client || af.as_unchanged && !path.is_empty() {
                 o.as_path = Blob::new(&path);
                 return;
             }
@@ -643,7 +656,7 @@ impl Group {
                 }
                 continue;
             };
-            let same = new == old && prev.is_none() || had && suppress && {
+            let same = new == old && prev.is_none() || had && suppress && self.default_attr != Some(new.attr) && {
                 let q = prev.as_ref().unwrap_or(&self.p);
                 let o = if per_prefix {
                     v.export(self, q, d, old).map(|a| sets.add(a))
@@ -797,7 +810,7 @@ impl Engine {
         let lan = iface
             .and_then(|i| i.addrs.iter().find(|a| a.addr == s.local.ip()))
             .and_then(|a| Prefix::new(a.addr, a.len))
-            .filter(|n| n.contains_addr(s.remote.ip()) && ebgp && f.afi_safi().1 == 1);
+            .filter(|n| n.contains_addr(s.remote.ip()) && ebgp && !matches!(f, Family::Evpn | Family::LinkState) && !f.flowspec());
         // Keep only settings that influence export.
         let mut out_af = af.clone();
         out_af.rmap_in = None;
@@ -815,7 +828,10 @@ impl Engine {
             Some(l) if ebgp => (l.asn, (!l.replace_as && l.asn != conf.public_as()).then_some(conf.public_as())),
             _ => (conf.public_as(), None),
         };
-        let needs_as = af.as_override || af.remove_private || p.conf.as_loop_detection;
+        // An AS_SET is only built for aggregates, which must not go to the
+        // neighbours they were made from.
+        let sets = conf.reject_as_sets && conf.af[f as usize].aggregates.iter().any(|a| a.as_set);
+        let needs_as = af.as_override || af.remove_private || p.conf.as_loop_detection || sets;
         let uses_peer = af.rmap_out.as_ref().is_some_and(|m| {
             self.conf.policies.route_maps.get(m).is_some_and(|m| {
                 m.values().any(|e| e.call.is_some() || e.matches.iter().any(|m| matches!(m, crate::policy::Match::Peer(_))))
@@ -846,6 +862,7 @@ impl Engine {
             client_to_client: conf.client_to_client,
             rr_outbound_policy: conf.rr_outbound_policy,
             graceful_shutdown: conf.graceful_shutdown,
+            reject_as_sets: conf.reject_as_sets,
         };
         // The peer may expect path ids even if we advertise only the best path.
         q.addpath = s.neg.addpath_tx.contains(&f);
@@ -854,7 +871,7 @@ impl Engine {
             "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
             q.kind, q.af, q.local_as, q.also_as, q.remote_as, q.addr, q.role, q.enc, q.max, q.addpath, q.nh_len, q.enhe,
             q.llgr, q.lan, q.loop_check, q.interval, q.closed,
-            (q.client_to_client, q.rr_outbound_policy, q.graceful_shutdown), solo.then_some((id, &q.orf))
+            (q.client_to_client, q.rr_outbound_policy, q.graceful_shutdown, q.reject_as_sets), solo.then_some((id, &q.orf))
         );
         Some((q, patch))
     }
@@ -992,7 +1009,7 @@ impl Engine {
 
     /// Re-derive group membership after a configuration change. Only actual
     /// differences in the resulting advertisements are sent.
-    pub(super) fn regroup(&mut self, policies: bool) {
+    pub(super) fn regroup(&mut self, changed: &Changes) {
         for i in 0..self.insts.len() {
             for f in FAMILIES {
                 let Some(tab) = self.insts[i].tabs[f as usize].as_ref() else { continue };
@@ -1045,7 +1062,7 @@ impl Engine {
                         if let Some(a) = std::mem::replace(&mut h.default_attr, def) {
                             self.release(a, 1);
                         }
-                        let pol = policies && (q.af.has_out_policy() || q.af.unsuppress.is_some() || q.af.advertise.is_some());
+                        let pol = changed.outbound(&q.af);
                         if h.p.key != q.key || pol || def_changed || !tab.aggs.is_empty() {
                             let old = std::mem::replace(&mut h.p, q);
                             h.prev.get_or_insert(old);
@@ -1213,18 +1230,85 @@ impl Engine {
         }
         .parse()
         .unwrap();
-        let mut a = Attrs { origin: 0, local_pref: self.insts[inst].conf.default_local_pref, ..Default::default() };
+        let mut a = Attrs { origin: 0, local_pref: self.insts[inst].conf.default_local_pref, flags: attr::F_MED, ..Default::default() };
         if !map.is_empty() {
-            let mut c = RmCtx { prefix: Some(zero), family: Some(f), ..Default::default() };
-            if !self.conf.policies.run(&map, &mut a, &mut c) {
-                return None;
-            }
+            a = self.conditional_default(inst, f, &map, &a)?;
         }
         // The destination must exist to have an Adj-RIB-Out slot.
         let k = zero.key();
         let tab = self.tab(inst, f);
         tab.t.find_or_insert(k.as_ref());
         Some(self.store.intern_new(a))
+    }
+
+    /// `default-originate route-map`: the default route exists while the map
+    /// permits any route of the table. The lowest matching entry provides the
+    /// attributes.
+    fn conditional_default(&self, inst: usize, f: Family, map: &str, base: &Attrs) -> Option<Attrs> {
+        let tab = self.insts[inst].tabs[f as usize].as_ref()?;
+        let pol = &self.conf.policies;
+        let first = *pol.route_maps.get(map)?.keys().next()?;
+        let mut best: Option<(u32, Attrs)> = None;
+        for d in tab.t.iter() {
+            for p in tab.t.paths(d) {
+                let mut a = base.clone();
+                let mut c = RmCtx { view: Some(self.store.get(p.attr).attrs.clone()), local_route: p.peer == LOCAL, ..Default::default() };
+                c.set_key(f, tab.t.key(d));
+                if !pol.run(map, &mut a, &mut c) {
+                    continue;
+                }
+                let seq = c.seq.unwrap_or(0);
+                if best.as_ref().is_none_or(|b| seq < b.0) {
+                    best = Some((seq, a));
+                }
+                if seq == first {
+                    return best.map(|b| b.1);
+                }
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    /// Re-evaluate `default-originate route-map` after table changes.
+    pub(super) fn default_tick(&mut self) {
+        let now = Instant::now();
+        let mut hit = false;
+        for i in 0..self.insts.len() {
+            for f in [Family::V4Unicast, Family::V6Unicast] {
+                let n = self.insts[i].tabs[f as usize].as_ref().map_or(0, |t| t.groups.len());
+                for k in 0..n {
+                    let tab = self.insts[i].tabs[f as usize].as_mut().unwrap();
+                    let (version, large) = (tab.version, tab.t.len() > 100_000);
+                    let g = &mut tab.groups[k];
+                    let mapped = g.p.af.default_originate.as_ref().is_some_and(|m| !m.is_empty());
+                    if !mapped || g.default_version == version || g.default_next.is_some_and(|t| t > now) {
+                        continue;
+                    }
+                    g.default_version = version;
+                    // Scanning a full table is not free.
+                    g.default_next = large.then(|| now + Duration::from_secs(5));
+                    let Some(id) = g.members.first().map(|m| m.id) else { continue };
+                    let new = self.default_originate(id, f);
+                    let zero = Prefix::new(if f == Family::V4Unicast { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() }, 0);
+                    let tab = self.insts[i].tabs[f as usize].as_mut().unwrap();
+                    let d = zero.and_then(|z| tab.t.find(z.key().as_ref()));
+                    let g = &mut tab.groups[k];
+                    let old = std::mem::replace(&mut g.default_attr, new);
+                    if old != new {
+                        if let Some(d) = d {
+                            g.mark(d);
+                        }
+                        hit = true;
+                    }
+                    if let Some(a) = old {
+                        self.release(a, 1);
+                    }
+                }
+            }
+        }
+        if hit {
+            self.mark();
+        }
     }
 
     /// Conditional advertisement (advertise-map with exist/non-exist-map).

@@ -1,10 +1,11 @@
-//! Stand-alone BGP daemon.
+//! BGP alone in a process, for benchmarks and interoperability tests. Normally
+//! BGP runs inside the main program, see `frr_bgp::daemon`.
 //!
 //!   frr-bgpd -f bgpd.conf [--socket PATH] [--port N] [--listen ADDR]...
 //!   frr-bgpd --socket PATH -c "show bgp summary"      send a command
 
-use frr_bgp::engine::{Engine, Event};
-use frr_bgp::session::{self, Options};
+use frr_bgp::daemon::{self, Bgp};
+use frr_bgp::session::Options;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -50,53 +51,48 @@ fn run() -> Result<(), String> {
     if !listen.is_empty() {
         opt.listen = listen;
     }
-    let (mut engine, h) = Engine::new(None);
-    if let Some(f) = file {
-        let text = std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?;
-        for w in engine.configure(&text)? {
-            eprintln!("{f}: not supported, ignored: {w}");
-        }
+    let config = match &file {
+        Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?,
+        None => String::new(),
+    };
+    let (bgp, warn) = Bgp::start(daemon::Options { config, sessions: opt, ..Default::default() })?;
+    for w in warn {
+        eprintln!("not supported, ignored: {w}");
     }
-    let rpki = engine.conf.rpki.clone();
-    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8);
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(workers).enable_all().build().map_err(|e| e.to_string())?;
-    let sessions = rt.spawn(session::supervise(h.ctl, h.tx.clone(), opt));
-    for (i, (host, port)) in rpki.into_iter().enumerate() {
-        let tx = h.tx.clone();
-        rt.spawn(frr_bgp::rpki::client(i, host, port, move |u| tx.send(Event::Rpki(u)).is_ok()));
-    }
-    let tx = h.tx.clone();
-    rt.spawn(async move {
-        use tokio::signal::unix::{signal, SignalKind};
-        let (Ok(mut t), Ok(mut i)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else { return };
-        tokio::select! { _ = t.recv() => {}, _ = i.recv() => {} }
-        let _ = tx.send(Event::Stop);
-    });
+    let stop = bgp.stopper();
+    ctrlc(stop);
     let _ = std::fs::remove_file(&socket);
     let l = UnixListener::bind(&socket).map_err(|e| format!("{socket}: {e}"))?;
     let _ = std::fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o660));
-    let tx = h.tx.clone();
+    let send = bgp.commander();
     std::thread::spawn(move || {
         for s in l.incoming().flatten() {
-            let tx = tx.clone();
+            let send = send.clone();
             std::thread::spawn(move || {
                 let mut s = s;
                 let mut line = String::new();
-                if s.read_to_string(&mut line).is_err() {
-                    return;
-                }
-                let (reply, rx) = crossbeam_channel::bounded(1);
-                let _ = tx.send(Event::Command { line, reply });
-                if let Ok(o) = rx.recv() {
-                    let _ = s.write_all(o.as_bytes());
+                if s.read_to_string(&mut line).is_ok() {
+                    if let Ok(o) = send(&line) {
+                        let _ = s.write_all(o.as_bytes());
+                    }
                 }
             });
         }
     });
-    drop(h.tx);
-    engine.run();
+    let r = bgp.wait();
     let _ = std::fs::remove_file(&socket);
-    let _ = rt.block_on(sessions);
-    rt.shutdown_background();
-    Ok(())
+    r
+}
+
+/// Run `f` once on SIGINT or SIGTERM.
+fn ctrlc(f: impl Fn() + Send + 'static) {
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        rt.block_on(async {
+            use tokio::signal::unix::{signal, SignalKind};
+            let (Ok(mut t), Ok(mut i)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else { return };
+            tokio::select! { _ = t.recv() => {}, _ = i.recv() => {} }
+            f();
+        });
+    });
 }

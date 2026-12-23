@@ -121,6 +121,16 @@ impl PeerAf {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct BfdConf {
+    pub profile: Option<String>,
+    /// Detection multiplier, receive and transmit interval (ms).
+    pub timers: Option<(u8, u32, u32)>,
+    pub check_control_plane: bool,
+    /// Keep the session down until BFD is up.
+    pub strict: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PeerConf {
     pub addr: IpAddr,
@@ -153,7 +163,7 @@ pub struct PeerConf {
     pub withdraw_attrs: Vec<u8>,
     pub strict_capability: bool,
     pub no_ext_msg: bool,
-    pub bfd: bool,
+    pub bfd: Option<BfdConf>,
     pub dynamic: bool,
     pub af: [Option<PeerAf>; NFAM],
 }
@@ -191,7 +201,7 @@ impl PeerConf {
             withdraw_attrs: vec![],
             strict_capability: false,
             no_ext_msg: false,
-            bfd: false,
+            bfd: None,
             dynamic: false,
             af: Default::default(),
         }
@@ -368,6 +378,7 @@ fn keeps_no(t: &[&str]) -> bool {
             | ["bgp", "default", "ipv4-unicast"]
             | ["bgp", "network", "import-check"]
             | ["bgp", "suppress-duplicates"]
+            | ["bgp", "reject-as-sets"]
             | ["bgp", "client-to-client", ..]
             | ["bgp", "fast-external-failover"]
             | ["bgp", "enforce-first-as"]
@@ -813,8 +824,7 @@ fn compile_rm_line(t: &[&str], e: &mut RmEntry) -> Result<(), String> {
         }
         ["set", "large-comm-list", n, "delete"] => s.push(Set::LargeCommListDelete(n.to_string())),
         ["set", "extcommunity", "none"] => {
-            s.push(Set::ExtCommunity(2, vec![]));
-            s.push(Set::ExtCommunity(3, vec![]));
+            s.push(Set::ExtCommunityNone);
         }
         ["set", "extcommunity", k @ ("rt" | "soo"), v @ ..] => {
             let sub = if *k == "rt" { 2 } else { 3 };
@@ -900,7 +910,7 @@ fn default_instance(asn: u32, vrf: Option<String>) -> Instance {
         ebgp_requires_policy: true,
         import_check: true,
         suppress_duplicates: true,
-        reject_as_sets: false,
+        reject_as_sets: true,
         martian: false,
         client_to_client: true,
         rr_outbound_policy: false,
@@ -1010,7 +1020,7 @@ fn compile_instance(
                     ["enforce-first-as"] => first_as = on,
                     ["network", "import-check"] => i.import_check = on,
                     ["suppress-duplicates"] => i.suppress_duplicates = on,
-                    ["reject-as-sets"] => i.reject_as_sets = true,
+                    ["reject-as-sets"] => i.reject_as_sets = on,
                     ["allow-martian-nexthop"] => i.martian = true,
                     ["client-to-client", "reflection"] => i.client_to_client = on,
                     ["route-reflector", "allow-outbound-policy"] => i.rr_outbound_policy = true,
@@ -1221,9 +1231,17 @@ fn compile_nbr(p: &mut PeerConf, fam: Option<Family>, no: bool, t: &[&str]) -> R
         ["path-attribute", "treat-as-withdraw", v @ ..] => {
             p.withdraw_attrs = v.iter().map(|x| num(x)).collect::<Result<_, _>>()?
         }
-        ["bfd", ..] => {
-            p.bfd = true;
-            return Ok(false);
+        ["bfd", o @ ..] => {
+            let b = p.bfd.get_or_insert_with(BfdConf::default);
+            match o {
+                [] => {}
+                ["profile", n] => b.profile = Some(n.to_string()),
+                ["check-control-plane-failure"] => b.check_control_plane = true,
+                ["strict"] => b.strict = true,
+                ["strict", "hold-time", _] => b.strict = true,
+                [m, rx, tx] => b.timers = Some((num(m)?, num(rx)?, num(tx)?)),
+                _ => return Ok(false),
+            }
         }
         _ => {
             // Per address family settings; outside a family they mean IPv4 unicast.

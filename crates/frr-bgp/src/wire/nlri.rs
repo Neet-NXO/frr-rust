@@ -423,6 +423,9 @@ impl KeyRef<'_> {
 }
 
 fn evpn_display(k: &[u8]) -> String {
+    if k.get(1).is_some_and(|l| *l as usize + 2 == k.len()) && k.len() > 2 {
+        return evpn_display(&evpn_key(k)); // as received
+    }
     let ip = |b: &[u8]| -> String {
         match b.len() {
             4 => Ipv4Addr::from(<[u8; 4]>::try_from(b).unwrap()).to_string(),

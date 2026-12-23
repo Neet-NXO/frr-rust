@@ -1,11 +1,12 @@
 //! Prefix lists, AS-path lists, community lists and route maps.
 
 use crate::blob::Blob;
+use crate::config::PeerAf;
 use crate::wire::attr::{self, Attrs};
 use crate::wire::aspath;
 use crate::wire::nlri::{Family, KeyRef, Prefix};
 use regex::Regex;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 
 #[derive(Clone, Debug)]
@@ -147,8 +148,10 @@ pub enum Set {
     LargeCommunity(Vec<[u8; 12]>, bool),
     LargeCommunityNone,
     LargeCommListDelete(String),
-    /// Subtype and values; replaces the existing ones of that subtype.
+    /// Subtype and values, added to the existing ones. Only a link bandwidth
+    /// (subtype 4) replaces what is there.
     ExtCommunity(u8, Vec<[u8; 8]>),
+    ExtCommunityNone,
     LocalPref(Arith),
     Metric(Arith),
     MetricIgp,
@@ -196,6 +199,76 @@ pub struct Policies {
     pub route_maps: HashMap<String, RouteMap>,
 }
 
+/// Which policies differ between two configurations. A route map counts as
+/// changed when a list or route map it refers to has changed.
+#[derive(Default, Debug)]
+pub struct Changes {
+    prefix_lists: HashSet<String>,
+    as_path_lists: HashSet<String>,
+    route_maps: HashSet<String>,
+}
+
+impl Changes {
+    pub fn between(old: &Policies, new: &Policies) -> Changes {
+        fn diff<K: Clone + Eq + std::hash::Hash, V: std::fmt::Debug>(a: &HashMap<K, V>, b: &HashMap<K, V>) -> HashSet<K> {
+            let text = |v: Option<&V>| v.map(|v| format!("{v:?}"));
+            a.keys().chain(b.keys()).filter(|k| text(a.get(k)) != text(b.get(k))).cloned().collect()
+        }
+        let pl = diff(&old.prefix_lists, &new.prefix_lists);
+        let comm = diff(&old.comm_lists, &new.comm_lists);
+        let lcomm = diff(&old.lcomm_lists, &new.lcomm_lists);
+        let ecomm = diff(&old.ecomm_lists, &new.ecomm_lists);
+        let paths = diff(&old.as_path_lists, &new.as_path_lists);
+        let mut maps = diff(&old.route_maps, &new.route_maps);
+        loop {
+            let hit = |e: &RmEntry| {
+                e.call.as_ref().is_some_and(|c| maps.contains(c))
+                    || e.matches.iter().any(|m| match m {
+                        Match::PrefixList(v6, n) | Match::NextHopList(v6, n) => pl.contains(&(*v6, n.clone())),
+                        Match::AsPath(n) => paths.contains(n),
+                        Match::Community(n, ..) => comm.contains(n),
+                        Match::LargeCommunity(n, ..) => lcomm.contains(n),
+                        Match::ExtCommunity(n) => ecomm.contains(n),
+                        _ => false,
+                    })
+                    || e.sets.iter().any(|s| match s {
+                        Set::CommListDelete(n) => comm.contains(n),
+                        Set::LargeCommListDelete(n) => lcomm.contains(n),
+                        _ => false,
+                    })
+            };
+            let more: Vec<String> = new
+                .route_maps
+                .iter()
+                .filter(|(n, m)| !maps.contains(*n) && m.values().any(hit))
+                .map(|(n, _)| n.clone())
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            maps.extend(more);
+        }
+        Changes { prefix_lists: pl.into_iter().map(|x| x.1).collect(), as_path_lists: paths, route_maps: maps }
+    }
+
+    fn any(&self, maps: &[&Option<String>], prefix: &[&Option<String>], paths: &Option<String>) -> bool {
+        let has = |s: &HashSet<String>, n: &Option<String>| n.as_ref().is_some_and(|n| s.contains(n));
+        maps.iter().any(|m| has(&self.route_maps, m))
+            || prefix.iter().any(|m| has(&self.prefix_lists, m))
+            || has(&self.as_path_lists, paths)
+    }
+    pub fn map(&self, name: &Option<String>) -> bool {
+        name.as_ref().is_some_and(|n| self.route_maps.contains(n))
+    }
+    pub fn inbound(&self, a: &PeerAf) -> bool {
+        self.any(&[&a.rmap_in], &[&a.plist_in, &a.dlist_in], &a.flist_in)
+    }
+    pub fn outbound(&self, a: &PeerAf) -> bool {
+        self.any(&[&a.rmap_out, &a.unsuppress, &a.default_originate], &[&a.plist_out, &a.dlist_out], &a.flist_out)
+            || a.advertise.as_ref().is_some_and(|m| self.route_maps.contains(&m.map) || self.route_maps.contains(&m.cond))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum NhMode {
     /// Leave the decision to the neighbour configuration.
@@ -221,6 +294,10 @@ pub struct RmCtx {
     pub igp_metric: u32,
     pub nh_mode: NhMode,
     pub distance: Option<u8>,
+    /// Match against these attributes instead of the ones being changed.
+    pub view: Option<Attrs>,
+    /// Sequence number of the first entry that matched.
+    pub seq: Option<u32>,
 }
 
 impl RmCtx {
@@ -289,6 +366,7 @@ impl Policies {
             if !e.matches.iter().all(|x| self.matches(x, a, c)) {
                 continue;
             }
+            c.seq.get_or_insert(*seq);
             if !e.permit {
                 return false;
             }
@@ -311,6 +389,7 @@ impl Policies {
     }
 
     fn matches(&self, m: &Match, a: &Attrs, c: &RmCtx) -> bool {
+        let a = c.view.as_ref().unwrap_or(a);
         match m {
             Match::PrefixList(v6, n) => c.prefix.is_some_and(|p| p.addr.is_ipv6() == *v6 && self.prefix_permitted(n, &p)),
             Match::PrefixLen(v6, l) => c.prefix.is_some_and(|p| p.addr.is_ipv6() == *v6 && p.len == *l),
@@ -403,10 +482,11 @@ impl Policies {
                 }
             }
             Set::ExtCommunity(sub, v) => {
-                let mut b: Vec<u8> = a.ecomm.chunks_exact(8).filter(|x| x[1] != *sub).flatten().copied().collect();
+                let mut b: Vec<u8> = a.ecomm.chunks_exact(8).filter(|x| *sub != 4 || x[1] != 4).flatten().copied().collect();
                 b.extend(v.concat());
                 a.ecomm = attr::canon_list(&b, 8);
             }
+            Set::ExtCommunityNone => a.ecomm = Blob::EMPTY,
             Set::LocalPref(v) => {
                 a.local_pref = v.apply(a.local_pref);
                 a.flags |= attr::F_LOCAL_PREF;

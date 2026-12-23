@@ -334,7 +334,9 @@ pub struct Negotiated {
     pub hostname: Option<String>,
     pub remote_role: Option<Role>,
     /// We may send prefix ORFs for these families.
+    /// Families we send and accept outbound route filters for.
     pub orf_tx: Vec<Family>,
+    pub orf_rx: Vec<Family>,
 }
 
 pub fn negotiate(l: &Open, r: &Open) -> Negotiated {
@@ -362,6 +364,7 @@ pub fn negotiate(l: &Open, r: &Open) -> Negotiated {
         hostname: r.hostname.clone(),
         remote_role: r.role,
         orf_tx: dir(&r.orf, &l.orf),
+        orf_rx: dir(&l.orf, &r.orf),
         families,
     }
 }

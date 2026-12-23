@@ -94,6 +94,7 @@ impl Default for Options {
 pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Event>, opt: Options) {
     let mut peers: HashMap<u16, Entry> = HashMap::new();
     let mut listeners: HashMap<Option<String>, Listener> = HashMap::new();
+    let mut rpki = tokio::task::JoinSet::new();
     let mut tasks = tokio::task::JoinSet::new();
     let (acc_tx, mut acc_rx) = mpsc::unbounded_channel::<Accepted>();
     loop {
@@ -127,6 +128,13 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                             }
                             Err(e) => eprintln!("bgp: cannot listen on port {}: {e}", opt.port),
                         }
+                    }
+                }
+                Some(Ctl::Rpki(servers)) => {
+                    rpki.abort_all();
+                    for (i, (host, port)) in servers.into_iter().enumerate() {
+                        let tx = engine.clone();
+                        rpki.spawn(crate::rpki::client(i, host, port, move |u| tx.send(Event::Rpki(u)).is_ok()));
                     }
                 }
                 Some(Ctl::Stop { peer, why, .. }) => {
@@ -721,39 +729,49 @@ async fn wait_stop(rx: &mut mpsc::UnboundedReceiver<Cmd>) -> End {
     }
 }
 
-/// First address of an interface, for `update-source <interface>`.
-fn interface_addr(name: &str, v6: bool) -> Option<IpAddr> {
+/// (interface, address, prefix length) of everything configured.
+pub fn interface_addrs() -> Vec<(String, IpAddr, u8)> {
+    let ip = |sa: *const libc::sockaddr| -> Option<IpAddr> {
+        // SAFETY: a socket address from getifaddrs, null or valid.
+        unsafe {
+            match sa.as_ref()?.sa_family as i32 {
+                libc::AF_INET => Some(IpAddr::V4(u32::from_be((*(sa as *const libc::sockaddr_in)).sin_addr.s_addr).into())),
+                libc::AF_INET6 => Some(IpAddr::V6((*(sa as *const libc::sockaddr_in6)).sin6_addr.s6_addr.into())),
+                _ => None,
+            }
+        }
+    };
+    let ones = |m: IpAddr| match m {
+        IpAddr::V4(m) => u32::from(m).leading_ones(),
+        IpAddr::V6(m) => u128::from(m).leading_ones(),
+    } as u8;
+    let mut out = vec![];
     // SAFETY: walks the list returned by getifaddrs and frees it once.
     unsafe {
         let mut head = std::ptr::null_mut();
         if libc::getifaddrs(&mut head) != 0 {
-            return None;
+            return out;
         }
         let mut p = head;
-        let mut found = None;
-        while !p.is_null() && found.is_none() {
-            let i = &*p;
+        while let Some(i) = p.as_ref() {
             p = i.ifa_next;
-            if i.ifa_addr.is_null() || std::ffi::CStr::from_ptr(i.ifa_name).to_bytes() != name.as_bytes() {
-                continue;
-            }
-            match (*i.ifa_addr).sa_family as i32 {
-                libc::AF_INET if !v6 => {
-                    let a = &*(i.ifa_addr as *const libc::sockaddr_in);
-                    found = Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr))));
-                }
-                libc::AF_INET6 if v6 => {
-                    let a = Ipv6Addr::from((*(i.ifa_addr as *const libc::sockaddr_in6)).sin6_addr.s6_addr);
-                    if a.segments()[0] & 0xffc0 != 0xfe80 {
-                        found = Some(IpAddr::V6(a));
-                    }
-                }
-                _ => {}
+            if let Some(a) = ip(i.ifa_addr) {
+                let name = std::ffi::CStr::from_ptr(i.ifa_name).to_string_lossy().into_owned();
+                out.push((name, a, ip(i.ifa_netmask).map_or(0, ones)));
             }
         }
         libc::freeifaddrs(head);
-        found
     }
+    out
+}
+
+/// First address of an interface, for `update-source <interface>`.
+fn interface_addr(name: &str, v6: bool) -> Option<IpAddr> {
+    interface_addrs()
+        .into_iter()
+        .filter(|(n, a, _)| n == name && a.is_ipv6() == v6)
+        .map(|x| x.1)
+        .find(|a| !matches!(a, IpAddr::V6(a) if a.segments()[0] & 0xffc0 == 0xfe80))
 }
 
 async fn close(mut s: TcpStream, n: Notification) {

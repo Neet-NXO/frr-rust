@@ -157,7 +157,7 @@ route-map C permit 10
     assert!(s.interfaces && s.vrfs && s.redistribute.contains(&Proto::Static) && s.redistribute.contains(&Proto::Connected));
     assert_eq!(n.adv(11, "192.0.2.0/24"), "-", "not in the RIB");
     redist(&mut n, 0, "192.0.2.0/24", Proto::Ospf, Some(5));
-    assert_eq!(n.adv(11, "192.0.2.0/24"), "nh=10.0.0.1 path=65000");
+    assert_eq!(n.adv(11, "192.0.2.0/24"), "nh=10.0.0.1 path=65000 med=5");
     redist(&mut n, 0, "10.7.0.0/16", Proto::Static, Some(5));
     assert_eq!(n.adv(2, "10.7.0.0/16"), "nh=10.0.0.1 path= origin=2 med=77 lp=100");
     redist(&mut n, 0, "10.8.0.0/16", Proto::Connected, Some(0));
@@ -231,7 +231,7 @@ fn interfaces_next_hops_and_failover() {
     n.send(11, P, "");
     nh(&mut n, 0, 11, true, true, 0);
     assert_eq!(n.adv(12, P), "nh=10.0.0.11 path=65000,65011");
-    assert_eq!(n.adv(12, "2001:db8::/32"), "nh=fd00::1 path=65000");
+    assert_eq!(n.adv(12, "2001:db8::/32"), "nh=fd00::1 path=65000 med=0");
     // Interface down: external sessions end at once, internal ones stay.
     iface(&mut n, false);
     assert!(n.sims[&12].closed.is_none());

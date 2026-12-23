@@ -130,6 +130,17 @@ pub fn has_set(p: &[u8]) -> bool {
     segments(p).any(|(t, _)| t == SET || t == CONFED_SET)
 }
 
+/// RFC 9774: the path without AS_SET and AS_CONFED_SET.
+pub fn drop_sets(p: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(p.len());
+    for (t, s) in segments(p).filter(|x| x.0 == SEQ || x.0 == CONFED_SEQ) {
+        out.push(t);
+        out.push((s.len() / 4) as u8);
+        out.extend_from_slice(s);
+    }
+    out
+}
+
 /// Prepend `asn` `n` times in a segment of type `t`.
 pub fn prepend(p: &[u8], asn: u32, n: usize, t: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(p.len() + 2 + n * 4);

@@ -1,0 +1,21 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ bgp confederation identifier 100
+ bgp confederation peers 65012 65013
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ neighbor 10.0.0.2 remote-as 65000
+---
+peer 11
+peer 12
+peer 13
+peer 2
+send 11 10.1.0.0/16 med=4
+send 12 10.2.0.0/16 path=
+send 11 10.3.0.0/16 path=65011,100
+send 2 10.4.0.0/16 lp=50
+send 12 10.5.0.0/16 path=65000
+dump a

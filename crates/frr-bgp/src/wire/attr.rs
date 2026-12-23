@@ -384,7 +384,9 @@ pub fn parse_attrs<'a>(data: &'a [u8], ctx: &ParseCtx) -> Result<Parsed<'a>, Not
             }
             _ => {
                 if want.is_none() && flags & 0x80 == 0 {
-                    return Err(Notification::with(3, 2, &[flags, typ]));
+                    // RFC 7606 prefers this over resetting the session.
+                    taw = taw.or(Some("unrecognized well-known attribute"));
+                    continue;
                 }
                 // Carried opaquely; unknown non-transitive ones are dropped.
                 if want.is_some() || flags & 0x40 != 0 {

@@ -140,9 +140,9 @@ fn route_reflection() {
 
 #[test]
 fn route_server_is_transparent() {
-    let mut n = net(&[11, 12], " address-family ipv4 unicast\n neighbor 10.0.0.12 route-server-client\n");
-    n.send(11, P, "path=65011,5 med=9");
-    assert_eq!(n.adv(12, P), "nh=10.0.0.11 path=65011,5 med=9");
+    let mut n = net(&[11, 12], " address-family ipv4 unicast\n neighbor 10.0.0.11 route-server-client\n neighbor 10.0.0.12 route-server-client\n");
+    n.send(11, P, "path=65011,5 med=9 comm=no-export");
+    assert_eq!(n.adv(12, P), "nh=10.0.0.11 path=65011,5 med=9 comm=no-export");
     n.finish();
 }
 
@@ -184,7 +184,7 @@ fn well_known_communities() {
     // Our own maintenance mode.
     n.conf("router bgp 65000\n bgp graceful-shutdown");
     assert!(n.adv(2, "10.1.0.0/16").contains("lp=0 comm="), "{}", n.adv(2, "10.1.0.0/16"));
-    assert!(n.adv(2, "10.1.0.0/16").contains("graceful-shutdown"));
+    assert!(n.adv(12, "10.4.0.0/16").contains("graceful-shutdown"));
     n.finish();
 }
 
@@ -375,6 +375,7 @@ fn multipath_marks_paths() {
 #[test]
 fn aggregates() {
     let mut n = net(&[11, 12, 13], "
+ no bgp reject-as-sets
  address-family ipv4 unicast
   aggregate-address 10.0.0.0/8 summary-only
   aggregate-address 20.0.0.0/8 as-set
@@ -388,7 +389,7 @@ route-map S permit 10
     n.send(11, "10.1.0.0/16", "path=65011,1");
     n.send(11, "10.2.0.0/16", "path=65011,2");
     assert_eq!(n.sims[&12].adj.keys().collect::<Vec<_>>(), ["10.0.0.0/8"]);
-    assert_eq!(n.adv(12, "10.0.0.0/8"), "nh=10.0.0.1 path=65000 agg=65000/10.0.0.1 atomic=1");
+    assert_eq!(n.adv(12, "10.0.0.0/8"), "nh=10.0.0.1 path=65000 med=0 agg=65000/10.0.0.1 atomic=1");
     assert_eq!(n.sims[&13].adj.keys().collect::<Vec<_>>(), ["10.0.0.0/8", "10.2.0.0/16"]);
     n.withdraw(11, "10.1.0.0/16");
     assert_ne!(n.adv(12, "10.0.0.0/8"), "-");
@@ -396,9 +397,9 @@ route-map S permit 10
     assert_eq!(n.sims[&12].adj.len(), 0);
     n.send(11, "20.1.0.0/16", "path=65011,5,1 comm=1:1");
     n.send(11, "20.2.0.0/16", "path=65011,5,2 comm=1:2");
-    assert_eq!(n.adv(12, "20.0.0.0/8"), "nh=10.0.0.1 path=65000,65011,5,{1,2} comm=1:1,1:2 agg=65000/10.0.0.1");
+    assert_eq!(n.adv(12, "20.0.0.0/8"), "nh=10.0.0.1 path=65000,65011,5,{1,2} med=0 comm=1:1,1:2 agg=65000/10.0.0.1");
     n.send(11, "20.2.0.0/16", "path=65011,5,1 comm=1:1");
-    assert_eq!(n.adv(12, "20.0.0.0/8"), "nh=10.0.0.1 path=65000,65011,5,1 comm=1:1 agg=65000/10.0.0.1");
+    assert_eq!(n.adv(12, "20.0.0.0/8"), "nh=10.0.0.1 path=65000,65011,5,1 med=0 comm=1:1 agg=65000/10.0.0.1");
     n.send(11, "30.1.0.0/16", "");
     n.send(11, "30.2.0.0/16", "");
     assert_eq!((n.adv(12, "30.1.0.0/16"), n.adv(12, "30.2.0.0/16") != "-"), ("-", true));
@@ -418,9 +419,9 @@ route-map C permit 10
  set community 65000:1
  set metric 3
 ");
-    assert_eq!(n.adv(11, "192.0.2.0/24"), "nh=10.0.0.1 path=65000");
+    assert_eq!(n.adv(11, "192.0.2.0/24"), "nh=10.0.0.1 path=65000 med=0");
     assert_eq!(n.adv(11, "198.51.100.0/24"), "nh=10.0.0.1 path=65000 med=3 comm=65000:1");
-    assert_eq!((n.adv(11, "0.0.0.0/0"), n.adv(12, "0.0.0.0/0")), ("-", "nh=10.0.0.1 path=65000"));
+    assert_eq!((n.adv(11, "0.0.0.0/0"), n.adv(12, "0.0.0.0/0")), ("-", "nh=10.0.0.1 path=65000 med=0"));
     n.conf("router bgp 65000\n address-family ipv4 unicast\n no neighbor 10.0.0.12 default-originate\n neighbor 10.0.0.11 default-originate route-map C\n no network 192.0.2.0/24");
     assert_eq!((n.adv(12, "0.0.0.0/0"), n.adv(12, "192.0.2.0/24")), ("-", "-"));
     assert_eq!(n.adv(11, "0.0.0.0/0"), "nh=10.0.0.1 path=65000 med=3 comm=65000:1");
@@ -613,10 +614,15 @@ fn outbound_route_filtering() {
     let (id, ep) = (n.sims[&12].id, n.sims[&12].epoch);
     let rule = crate::policy::PrefixRule { permit: true, prefix: "20.0.0.0/8".parse().unwrap(), ge: 8, le: 8, any: false };
     n.e.handle(Event::Orf { peer: id, epoch: ep, family: V4Unicast, entries: vec![OrfOp::Add { seq: 5, rule }] });
-    n.sims.get_mut(&12).unwrap().adj.clear();
+    assert_eq!(n.sims[&12].adj.len(), 0, "waits for the filter");
     n.run();
     assert_eq!(n.sims[&12].adj.keys().collect::<Vec<_>>(), ["20.0.0.0/8"]);
     assert_eq!(n.sims[&13].adj.len(), 2);
+    // Another filter: only the difference is sent.
+    let rule = crate::policy::PrefixRule { permit: true, prefix: "10.0.0.0/8".parse().unwrap(), ge: 8, le: 32, any: false };
+    n.e.handle(Event::Orf { peer: id, epoch: ep, family: V4Unicast, entries: vec![OrfOp::Clear, OrfOp::Add { seq: 5, rule }] });
+    n.run();
+    assert_eq!(n.sims[&12].adj.keys().collect::<Vec<_>>(), [P]);
     n.finish();
 }
 

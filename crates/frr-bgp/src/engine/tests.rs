@@ -7,10 +7,12 @@ use crate::wire::attr::{EncodeCtx, ParseCtx};
 use crate::wire::aspath;
 use crate::wire::nlri::{self, Key, Nlri};
 use crate::wire::open::{negotiate, GrCap, Negotiated, Open};
+use crate::testing::{attrs, text};
 use crate::wire::update::{build_announce, build_withdraw, parse, Batch, Packed, Run};
 use std::sync::Mutex;
 use Family::*;
 
+mod bfd;
 mod features;
 mod families;
 mod rib;
@@ -63,68 +65,6 @@ fn net(peers: &[u8], more: &str) -> Net {
     }
     n.run();
     n
-}
-
-/// Attributes from "key=value" words. Default: a route of neighbour `n`.
-fn attrs(n: u8, ebgp: bool, s: &str) -> Attrs {
-    let mut a = Attrs { origin: 0, nexthop: ip(n), flags: attr::F_NEXTHOP, ..Default::default() };
-    if ebgp {
-        a.as_path = aspath::from_seq(&[65000 + n as u32]);
-    }
-    for w in s.split_whitespace() {
-        let (k, v) = w.split_once('=').unwrap();
-        match k {
-            "nh" => a.nexthop = v.parse().unwrap(),
-            "path" => a.as_path = aspath::from_seq(&v.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect::<Vec<_>>()),
-            "med" => {
-                a.med = v.parse().unwrap();
-                a.flags |= attr::F_MED;
-            }
-            "lp" => {
-                a.local_pref = v.parse().unwrap();
-                a.flags |= attr::F_LOCAL_PREF;
-            }
-            "origin" => a.origin = v.parse().unwrap(),
-            "comm" => a.set_communities(v.split(',').map(|c| attr::parse_community(c).unwrap()).collect()),
-            "lcomm" => a.lcomm = attr::canon_list(&attr::parse_lcomm(v).unwrap(), 12),
-            "rt" => a.ecomm = attr::canon_list(&v.split(',').flat_map(|x| attr::parse_ecomm(2, x).unwrap()).collect::<Vec<_>>(), 8),
-            "ecomm" => a.ecomm = crate::blob::Blob::new(&(0..v.len() / 2).map(|i| u8::from_str_radix(&v[2 * i..2 * i + 2], 16).unwrap()).collect::<Vec<_>>()),
-            "otc" => a.edit_extra(|x| x.otc = Some(v.parse().unwrap())),
-            "aigp" => a.edit_extra(|x| x.aigp = Some(v.parse().unwrap())),
-            "orig" => a.edit_extra(|x| x.originator = Some(v.parse::<Ipv4Addr>().unwrap().octets())),
-            "cluster" => a.edit_extra(|x| x.cluster = crate::blob::Blob::new(&v.parse::<Ipv4Addr>().unwrap().octets())),
-            "other" => a.edit_extra(|x| x.other = vec![(0xc0, v.parse().unwrap(), crate::blob::Blob::new(&[1, 2]))]),
-            "label" => a.label = v.parse::<u32>().unwrap() << 4 | 1,
-            _ => panic!("{k}"),
-        }
-    }
-    a
-}
-
-/// Compact text form of received attributes; absent ones are left out.
-fn text(a: &Attrs) -> String {
-    let mut o = format!("nh={} path={}", a.nexthop, aspath::to_string(&a.as_path).replace(' ', ","));
-    let mut add = |k: &str, v: String| {
-        if !v.is_empty() {
-            o += &format!(" {k}={}", v.replace(' ', ","));
-        }
-    };
-    add("origin", if a.origin == 0 { String::new() } else { a.origin.to_string() });
-    add("med", if a.has(attr::F_MED) { a.med.to_string() } else { String::new() });
-    add("lp", if a.has(attr::F_LOCAL_PREF) { a.local_pref.to_string() } else { String::new() });
-    add("comm", attr::comm_string(a));
-    add("lcomm", attr::lcomm_string(a));
-    add("ecomm", attr::ecomm_string(a));
-    let x = a.x();
-    add("agg", x.aggregator.map_or(String::new(), |(n, r)| format!("{n}/{}", Ipv4Addr::from(r))));
-    add("atomic", if a.has(attr::F_ATOMIC) { "1".into() } else { String::new() });
-    add("orig", x.originator.map_or(String::new(), |r| Ipv4Addr::from(r).to_string()));
-    add("cluster", x.cluster.chunks(4).map(|c| Ipv4Addr::from(<[u8; 4]>::try_from(c).unwrap()).to_string()).collect::<Vec<_>>().join(","));
-    add("otc", x.otc.map_or(String::new(), |x| x.to_string()));
-    add("aigp", x.aigp.map_or(String::new(), |x| x.to_string()));
-    add("other", x.other.iter().map(|o| o.1.to_string()).collect::<Vec<_>>().join(","));
-    add("label", if a.label != 0 { (a.label >> 4).to_string() } else { String::new() });
-    o
 }
 
 impl Net {
@@ -263,7 +203,7 @@ impl Net {
                 Ctl::Start { peer, conf, sess, .. } => {
                     self.started.insert(peer, (*conf, *sess));
                 }
-                Ctl::Listen { .. } => {}
+                Ctl::Listen { .. } | Ctl::Rpki(_) => {}
                 Ctl::Stop { peer, .. } => {
                     self.started.remove(&peer);
                 }

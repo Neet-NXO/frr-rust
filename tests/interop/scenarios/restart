@@ -1,0 +1,23 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ bgp graceful-restart-helper
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.11 graceful-restart-helper
+---
+peer 11 gr
+peer 12
+send 11 10.1.0.0/16
+send 11 10.2.0.0/16
+eor 11
+dump a
+close 11
+dump kept
+peer 11 gr
+send 11 10.1.0.0/16
+eor 11
+dump swept
+notify 11 6 4
+dump admin reset

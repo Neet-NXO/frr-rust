@@ -7,6 +7,7 @@ description = "High-performance, low-memory BGP implementation (Rust re-implemen
 
 [dependencies]
 rib-api = { path = "../rib-api" }
+bfd-api = { path = "../bfd-api" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
 socket2 = { version = "0.5", features = ["all"] }
 hashbrown = { version = "0.15", default-features = false, features = ["inline-more"] }
