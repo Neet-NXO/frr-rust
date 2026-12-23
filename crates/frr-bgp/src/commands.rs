@@ -78,6 +78,8 @@ pub const COMMANDS: &[Command] = &[
     Command::exec("show bgp <community-list|large-community-list|extcommunity-list> NAME detail", "One community filter"),
     Command::exec("show bgp as-path-access-list [NAME] [json]", "AS path filters"),
     Command::exec("show debugging bgp", "What is being logged"),
+    Command::exec("clear evpn dup-addr vni <all|(1-16777215)> [<mac X:X:X:X:X:X|ip <A.B.C.D|X:X::X:X>>]", "Use addresses again that were found twice"),
+    Command::exec("show evpn <mac|arp-cache> vni <all|(1-16777215)> duplicate [json]", "Addresses that are used twice"),
     Command::exec("clear bgp [<vrf|view> NAME] [<ipv4|ipv6> [<unicast|multicast|labeled-unicast|vpn|flowspec>]|l2vpn evpn] <*|A.B.C.D|X:X::X:X|WORD|ASN|external|peer-group NAME> [<soft [<in|out>]|in [prefix-filter]|out|message-stats|capabilities>]", "Restart sessions, or exchange routes again"),
     Command::exec("clear bgp [<vrf|view> NAME] [<ipv4|ipv6> [<unicast|multicast|vpn>]] prefix <A.B.C.D/M|X:X::X:X/M>", "Look at a route again"),
     Command::exec("clear bgp [<vrf|view> NAME] [<ipv4|ipv6> [<unicast|multicast|vpn>]] dampening [<A.B.C.D [A.B.C.D]|A.B.C.D/M|X:X::X:X/M>]", "Forget that routes were unstable"),

@@ -398,8 +398,8 @@ pub(super) fn link(n: &mut Net, ifindex: u32, name: &str, addrs: &[&str], up: bo
     link_in(n, 0, ifindex, name, addrs, up);
 }
 
-pub(super) fn link_in(n: &mut Net, vrf: u32, ifindex: u32, name: &str, addrs: &[&str], up: bool) {
-    let i = InterfaceInfo {
+pub(super) fn link_info(vrf: u32, ifindex: u32, name: &str, addrs: &[&str], up: bool) -> InterfaceInfo {
+    InterfaceInfo {
         ifindex,
         name: name.into(),
         vrf: VrfId(vrf),
@@ -421,8 +421,11 @@ pub(super) fn link_in(n: &mut Net, vrf: u32, ifindex: u32, name: &str, addrs: &[
                 InterfaceAddr { addr: a.parse().unwrap(), len: len.parse().unwrap(), peer: None }
             })
             .collect(),
-    };
-    n.e.handle(Event::Rib(RibEvent::Interface(i)));
+    }
+}
+
+pub(super) fn link_in(n: &mut Net, vrf: u32, ifindex: u32, name: &str, addrs: &[&str], up: bool) {
+    n.e.handle(Event::Rib(RibEvent::Interface(link_info(vrf, ifindex, name, addrs, up))));
     n.run();
 }
 

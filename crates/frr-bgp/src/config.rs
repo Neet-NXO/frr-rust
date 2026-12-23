@@ -2138,7 +2138,7 @@ pub fn implied_instance(asn: u32, vrf: String) -> Instance {
     Instance { implied: true, ..default_instance(asn, Some(vrf)) }
 }
 
-fn parse_mac(s: &str) -> Result<[u8; 6], String> {
+pub(crate) fn parse_mac(s: &str) -> Result<[u8; 6], String> {
     parse_octets(s).ok_or_else(|| format!("bad MAC address '{s}'"))
 }
 

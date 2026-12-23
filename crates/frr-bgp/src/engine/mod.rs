@@ -1734,7 +1734,9 @@ impl Engine {
 
     /// An interface appeared, changed or went away.
     fn link_changed(&mut self, ifindex: u32) {
-        if self.evpn.vnis.values().any(|v| v.svi == ifindex) {
+        // Or one on top of it.
+        let on_top = self.ifaces.get(&ifindex).is_none_or(|i| i.kind == "macvlan");
+        if self.evpn.vnis.values().any(|v| v.svi == ifindex || on_top) {
             self.evpn.stale = true;
             self.mark();
         }

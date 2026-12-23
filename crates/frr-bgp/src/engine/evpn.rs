@@ -5,6 +5,7 @@
 //! indexed by MAC address, IP address and tunnel endpoint; what the RIB has to
 //! know about one of these is selected among all routes found there.
 
+mod dup;
 mod show;
 
 use super::vpn::{Copied, NTH, UNICAST};
@@ -78,8 +79,9 @@ pub struct L2 {
     pub tenant: Option<usize>,
     /// Added to routes for hosts with an address.
     l3: Option<(u32, Mac, Vec<Rt>)>,
-    /// Our own MAC and addresses to announce; as the default gateway?
-    own: Option<(Mac, Vec<IpAddr>, bool)>,
+    /// Our own MACs and addresses to announce; as the default gateway?
+    own: Vec<(Mac, Vec<IpAddr>, bool)>,
+    pip: Option<(IpAddr, Mac)>,
 }
 
 /// A VRF with a network that connects it to those of others.
@@ -87,7 +89,10 @@ pub struct L2 {
 pub struct L3 {
     pub vni: u32,
     pub vtep: IpAddr,
+    /// The one that is shared with other routers, if there is one.
     pub mac: Mac,
+    /// `advertise-pip`: address and MAC that only this router has.
+    pub pip: Option<(IpAddr, Mac)>,
     pub rd: RouteDist,
     pub import: Vec<Rt>,
     pub export: Vec<Rt>,
@@ -158,6 +163,9 @@ pub struct State {
     gateways: HashMap<IpAddr, HashSet<DestId>>,
     /// Router MACs of remote endpoints, by instance.
     rmacs: HashMap<(usize, IpAddr), Mac>,
+    /// Hosts that move about.
+    dups: HashMap<(u32, Host), dup::Dup>,
+    dup_conf: Option<crate::config::DupDetect>,
     /// Configuration that the prefix routes of an instance were made with.
     sig: HashMap<usize, String>,
     import_sig: String,
@@ -453,6 +461,18 @@ impl Engine {
         }
     }
 
+    /// The interface with an address that several routers share: a macvlan on
+    /// top of the one that routes for a network.
+    fn anycast(&self, svi: u32) -> Option<(u32, Mac)> {
+        let i = self.ifaces.values().find(|i| i.kind == "macvlan" && i.parent == svi && svi != 0 && i.admin_up)?;
+        Some((i.ifindex, i.mac.clone().try_into().ok()?))
+    }
+
+    /// `advertise-pip`: what is configured, or else the router id and the MAC of the SVI.
+    fn system_address(&self, j: usize, c: &crate::config::EvpnConf, svi: Option<Mac>) -> (IpAddr, Mac) {
+        (c.pip_ip.unwrap_or(self.insts[j].router_id).into(), c.pip_mac.or(svi).unwrap_or_default())
+    }
+
     fn auto_rd(&mut self, who: Owner) -> RouteDist {
         let ids = &mut self.evpn.ids;
         let id = match ids.get(&who) {
@@ -515,7 +535,10 @@ impl Engine {
             let c = self.insts[i].conf.evpn.clone();
             let (import, export) = targets(&c.targets, auto_target(self.insts[i].conf.asn, v.vni, e.autort_8365));
             let rd = c.rd.unwrap_or_else(|| self.auto_rd(Owner::Inst(i)));
-            l3.insert(i, L3 { vni: v.vni, vtep: v.local_vtep.unwrap(), mac: v.router_mac.unwrap_or_default(), rd, import, export });
+            let vtep = v.local_vtep.unwrap();
+            let anycast = self.anycast(v.svi).map(|a| a.1);
+            let pip = anycast.filter(|_| c.pip && vtep.is_ipv4()).map(|_| self.system_address(j, &c, v.router_mac));
+            l3.insert(i, L3 { vni: v.vni, vtep, mac: anycast.or(v.router_mac).unwrap_or_default(), pip, rd, import, export });
         }
         let mut l2 = BTreeMap::new();
         for v in vnis.iter().filter(|v| !v.l3) {
@@ -523,10 +546,11 @@ impl Engine {
             let (import, export) = targets(&c.targets, auto_target(conf.asn, v.vni, e.autort_8365));
             let tenant = (0..self.insts.len()).find(|&i| known[i] && self.insts[i].vrf == v.vrf);
             let gateway = c.default_gw || e.default_gw;
-            let own = v.router_mac.filter(|_| gateway || c.svi_ip || e.svi_ip).map(|m| {
-                let addrs = self.ifaces.get(&v.svi).map(|i| i.addrs.iter().map(|a| a.addr).filter(|a| !is_link_local(a)).collect());
-                (m, addrs.unwrap_or_default(), gateway)
-            });
+            let addrs = |ifindex: u32| self.ifaces.get(&ifindex).map_or(vec![], |i| i.addrs.iter().map(|a| a.addr).filter(|a| !is_link_local(a)).collect());
+            let own = [
+                v.router_mac.filter(|_| gateway || c.svi_ip || e.svi_ip).map(|m| (m, addrs(v.svi), gateway)),
+                self.anycast(v.svi).filter(|_| gateway).map(|(i, m)| (m, addrs(i), true)),
+            ];
             l2.insert(v.vni, L2 {
                 vtep: v.local_vtep.unwrap(),
                 rd: c.rd.unwrap_or_else(|| self.auto_rd(Owner::Vni(v.vni))),
@@ -536,7 +560,8 @@ impl Engine {
                 soo: e.soo,
                 tenant,
                 l3: tenant.and_then(|t| l3.get(&t)).filter(|x: &&L3| x.mac != [0; 6]).map(|x| (x.vni, x.mac, x.export.clone())),
-                own,
+                own: own.into_iter().flatten().collect(),
+                pip: tenant.and_then(|t| l3.get(&t)).and_then(|x| x.pip),
             });
         }
         let State { ids, segs, .. } = &mut self.evpn;
@@ -577,6 +602,7 @@ impl Engine {
             self.evpn_prefixes(i, j);
         }
         self.evpn_networks(j);
+        self.dup_refresh();
         self.evpn_eval();
     }
 
@@ -690,7 +716,7 @@ impl Engine {
     fn evpn_host(&mut self, vni: u32, mac: Mac, ip: Option<IpAddr>) -> bool {
         let what = What::Host(mac, ip);
         let (Some(j), Some(l)) = (self.evpn.inst, self.evpn.l2.get(&vni)) else { return false };
-        let ours = l.own.as_ref().filter(|o| o.0 == mac && ip.is_some_and(|i| o.1.contains(&i))).map(|o| LocalMac {
+        let ours = l.own.iter().find(|o| o.0 == mac && ip.is_some_and(|i| o.1.contains(&i))).map(|o| LocalMac {
             vni,
             mac,
             ip,
@@ -698,14 +724,19 @@ impl Engine {
             seq: 0,
             esi: None,
         });
+        let single = ours.is_some_and(|o| !o.flags.gateway);
         let Some(h) = ours.or_else(|| self.evpn.macs.get(&(vni, mac, ip)).copied()) else {
             self.evpn_remove(vni, what);
             return false;
         };
         let l3 = l.l3.as_ref().filter(|_| ip.is_some_and(|i| !is_link_local(&i)));
-        let mut a = self.evpn_attrs(j, l.vtep, &[&l.export, l.soo.as_slice()]);
+        // Our own address in the network is only here, not on all that share
+        // an endpoint.
+        let pip = l.pip.filter(|_| l3.is_some() && single);
+        let mut a = self.evpn_attrs(j, pip.map_or(l.vtep, |p| p.0), &[&l.export, l.soo.as_slice()]);
         let mut v: Vec<Rt> = vec![];
         if let Some((_, m, rts)) = l3 {
+            let m = pip.map_or(*m, |p| p.1);
             v.extend(rts);
             v.push([EVPN, 3, m[0], m[1], m[2], m[3], m[4], m[5]]);
         }
@@ -840,7 +871,8 @@ impl Engine {
     }
 
     fn evpn_prefix_attrs(&self, i: usize, j: usize, l: &L3, mut a: Attrs, raw: &[u8]) -> Attrs {
-        a.nexthop = l.vtep;
+        let (nexthop, m) = l.pip.unwrap_or((l.vtep, l.mac));
+        a.nexthop = nexthop;
         a.flags = a.flags & !(attr::F_SELF | attr::F_OWN_SID | attr::F_GRE) | attr::F_NEXTHOP;
         a.label = 0;
         a.scope = j as u16;
@@ -850,7 +882,6 @@ impl Engine {
             x.nh_ll = None;
             x.overlay = None;
         });
-        let m = l.mac;
         let mac = [EVPN, 3, m[0], m[1], m[2], m[3], m[4], m[5]];
         add_communities(&mut a, &[&[ENCAP_VXLAN], &l.export, if m == [0; 6] { &[] } else { std::slice::from_ref(&mac) }]);
         let (from, to) = (self.insts[i].conf.asn, self.insts[j].conf.asn);
@@ -1065,14 +1096,36 @@ impl Engine {
         let (v, b) = self.evpn_best(j, vni, h);
         let best = b.map(|b| v[b].1);
         let hidden = best.is_some_and(|b| b.peer != LOCAL);
+        let on_ours = |p: &Path| {
+            let raw = &self.store.get(p.attr).attrs.x().nlri;
+            raw.get(10..20).is_some_and(|e| self.evpn.segs.contains_key(e))
+        };
+        // Hosts on a segment of ours are heard here and there.
+        if let Some(p) = best.filter(|p| !on_ours(p)) {
+            let known = match h {
+                Host::Mac(m) => Some((m, None)),
+                Host::Ip(ip) => self.evpn.mac_of.get(&(vni, ip)).map(|m| (*m, Some(ip))),
+                Host::Vtep(_) => None,
+            };
+            let old = known.and_then(|(m, ip)| self.evpn.remote.get(&(vni, m, ip))).map(|r| r.dest);
+            match old {
+                Some(MacDest::Vtep(a)) if !hidden => self.dup_moved(vni, h, true, Some(a)),
+                None if hidden => {
+                    let to = self.store.get(p.attr).attrs.nexthop;
+                    self.dup_moved(vni, h, false, Some(to));
+                }
+                _ => {}
+            }
+        }
         // Our own routes are only announced while no other is better.
         for (d, p) in v.iter().filter(|x| x.1.peer == LOCAL) {
             let Some(Kind::Host { mac, ip, .. }) = Nlri::parse(&self.store.get(p.attr).attrs.x().nlri).map(|n| n.kind) else { continue };
             let what = (vni, What::Host(mac, ip));
-            if if hidden { self.evpn.lost.insert(what) } else { self.evpn.lost.remove(&what) } {
+            let hide = hidden || self.dup_held(vni, h, Some(mac), true);
+            if if hide { self.evpn.lost.insert(what) } else { self.evpn.lost.remove(&what) } {
                 let tab = self.insts[j].tabs[Family::Evpn as usize].as_mut().unwrap();
                 if let Some(x) = tab.t.paths_mut(*d).iter_mut().find(|x| x.peer == LOCAL && x.path_id == p.path_id) {
-                    x.flags = x.flags & !P_FILTERED | if hidden { P_FILTERED } else { 0 };
+                    x.flags = x.flags & !P_FILTERED | if hide { P_FILTERED } else { 0 };
                     tab.touch(*d, false);
                     self.mark();
                 }
@@ -1112,7 +1165,8 @@ impl Engine {
             self.evpn.es.entry(*esi).or_default().hosts.insert((vni, h));
         }
         if let Some(m) = mac {
-            self.evpn_give(vni, m, ip, new.map(|n| n.2));
+            let held = self.dup_held(vni, h, mac, false);
+            self.evpn_give(vni, m, ip, new.map(|n| n.2).filter(|_| !held));
         }
     }
 
@@ -1272,7 +1326,7 @@ impl Engine {
         let n = Nlri::parse(&a.x().nlri)?;
         n.prefix()?;
         let mac = router_mac(a);
-        if mac.is_some() && self.evpn.l3.values().any(|l| Some(l.mac) == mac) {
+        if mac.is_some() && self.evpn.l3.values().any(|l| Some(l.mac) == mac && l.pip.is_none_or(|p| p.0 == a.nexthop || l.vtep == a.nexthop) || l.pip.is_some_and(|p| Some(p.1) == mac)) {
             return None;
         }
         let me = &self.insts[x].conf;
@@ -1335,6 +1389,7 @@ impl Engine {
     }
 
     pub(super) fn evpn_tick(&mut self) {
+        self.dup_tick();
         let e = &mut self.evpn;
         let wait: Vec<Esi> = e.segs.keys().filter(|x| e.es.get(*x).is_some_and(|s| s.df != Some(true) && s.since.is_some_and(|t| t.elapsed() < DF_DELAY + Duration::from_secs(2)))).copied().collect();
         if !wait.is_empty() {

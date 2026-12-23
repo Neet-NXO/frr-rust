@@ -364,3 +364,78 @@ fn show_commands() {
     assert!(n.cmd("show bgp l2vpn evpn route bad").contains("Unknown command"));
     assert!(n.cmd("show bgp l2vpn evpn route rd x").contains("Malformed"));
 }
+
+#[test]
+fn addresses_that_are_used_twice() {
+    let (mut n, m) = setup("  dup-addr-detection max-moves 3 time 100\n");
+    let dup = "show evpn mac vni all duplicate json";
+    let away = |n: &mut Net, seq: u32| n.evpn(2, &host(M1, None, 10, 0), Some(&format!("rt=65000:10 ecomm=06000000{seq:08x}")));
+    let here = |n: &mut Net, seq: u32| {
+        n.rib(RibEvent::LocalMac(mac(10, M1, None, seq)));
+        n.rib(RibEvent::LocalMac(mac(10, M1, Some("192.168.1.9"), seq)));
+    };
+    // Moving away does not start anything, only coming back does.
+    here(&mut n, 0);
+    away(&mut n, 1);
+    here(&mut n, 2);
+    away(&mut n, 3);
+    // Too slow.
+    n.e.dup_age(Duration::from_secs(101));
+    here(&mut n, 4);
+    away(&mut n, 5);
+    assert_eq!(n.e.command(dup), "{}\n");
+    here(&mut n, 6);
+    // Without `freeze` there is only a warning.
+    assert!(n.e.command(dup).contains("02:00:00:00:00:01") && n.evpn_adv(3).contains("MM:6"));
+    n.conf("router bgp 65000\n address-family l2vpn evpn\n dup-addr-detection freeze 60");
+    assert!(!n.evpn_adv(3).contains("MM:6"), "{}", n.evpn_adv(3));
+    assert!(!m.overlay().contains(":01="));
+    away(&mut n, 7);
+    assert!(!m.overlay().contains(":01="), "{}", m.overlay());
+    // After a while it gets another chance.
+    n.e.dup_age(Duration::from_secs(61));
+    n.e.tick();
+    n.run();
+    assert!(m.overlay().contains("10 02:00:00:00:00:01=10.0.0.2 seq 7"), "{}", m.overlay());
+    here(&mut n, 8);
+    away(&mut n, 9);
+    here(&mut n, 10);
+    assert!(!n.evpn_adv(3).contains("MM:10"));
+    assert!(n.e.command("clear evpn dup-addr vni 10 mac 02:00:00:00:00:02").contains("not a duplicate"));
+    assert_eq!(n.e.command("clear evpn dup-addr vni 10 mac 02:00:00:00:00:01"), "");
+    n.run();
+    assert_eq!(n.evpn_adv(3).matches("MM:10").count(), 2, "{}", n.evpn_adv(3));
+    n.finish();
+}
+
+#[test]
+fn primary_address_of_routers_that_share_one() {
+    let (mut n, _) = setup("  advertise-svi-ip\nrouter bgp 65000 vrf red\n no bgp network import-check\n address-family ipv4 unicast\n  network 172.16.0.0/16\n exit-address-family\n address-family l2vpn evpn\n  advertise ipv4 unicast\n");
+    let shared = [0, 0, 0x5e, 0, 1, 1];
+    let link = |ifindex: u32, parent: u32, mac: [u8; 6], addr: &str| {
+        let i = super::rib::link_info(7, ifindex, &format!("if{ifindex}"), &[&format!("{addr}/24")], true);
+        RibEvent::Interface(rib_api::InterfaceInfo { parent, mac: mac.to_vec(), kind: if parent > 0 { "macvlan" } else { "bridge" }.into(), ..i })
+    };
+    n.rib(link(110, 0, [2, 0, 0, 0, 2, 10], "192.168.1.1"));
+    n.rib(RibEvent::LocalMac(mac(10, M1, Some("192.168.1.9"), 0)));
+    let line = |n: &Net, w: &str| n.evpn_adv(2).lines().find(|l| l.contains(w)).unwrap_or("-").to_string();
+    assert!(line(&n, "172.16.0.0").contains("Rmac:02:00:00:00:01:32"));
+    let RibEvent::Vni(v) = vni(50, true, 7) else { unreachable!() };
+    n.rib(RibEvent::Vni(VniInfo { local_vtep: Some(vtep(100)), ..v }));
+    n.rib(link(151, 150, shared, "192.168.50.1"));
+    // Prefixes and our own address lead only here, hosts to both.
+    let own = [line(&n, "172.16.0.0"), line(&n, "192.168.1.1]")];
+    assert!(own.iter().all(|l| l.contains("nh=10.0.0.1 ") && l.contains("Rmac:02:00:00:00:01:32")), "{own:?}");
+    assert!(line(&n, "192.168.1.9]").contains("Rmac:00:00:5e:00:01:01"), "{}", n.evpn_adv(2));
+    let show = n.e.command("show bgp l2vpn evpn vni 50");
+    assert!(show.contains("  System-IP: 10.0.0.1\n  System-MAC: 02:00:00:00:01:32\n  Router-MAC: 00:00:5e:00:01:01\n"), "{show}");
+    // The other router: its prefixes are of use, as it announces its own MAC.
+    let r = route(Kind::Prefix { prefix: "172.17.0.0/16".parse().unwrap(), gateway: None, vni: 50 });
+    n.evpn(2, &r, Some("rt=65000:50 ecomm=060300005e000101"));
+    assert!(n.e.command("show bgp vrf red ipv4 unicast json").contains("172.17"));
+    n.conf("router bgp 65000 vrf red\n address-family l2vpn evpn\n  advertise-pip ip 10.0.0.200 mac 02:00:00:00:00:99");
+    assert!(line(&n, "172.16.0.0").contains("nh=10.0.0.200 ") && line(&n, "172.16.0.0").contains("Rmac:02:00:00:00:00:99"));
+    n.conf("router bgp 65000 vrf red\n address-family l2vpn evpn\n  no advertise-pip");
+    assert!(line(&n, "172.16.0.0").contains("nh=10.0.0.100 ") && line(&n, "172.16.0.0").contains("Rmac:00:00:5e:00:01:01"));
+    n.finish();
+}
