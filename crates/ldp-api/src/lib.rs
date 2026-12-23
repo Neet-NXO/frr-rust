@@ -13,6 +13,8 @@
 //! reported, there is no synchronization: LDP is not running there. As FRR does,
 //! stop waiting after the configured hold time.
 
+pub mod ipc;
+
 /// Registered by the LDP module in the services. Using it does not start LDP.
 pub trait LdpSync: Send + Sync {
     /// Calls `sink` at once for every interface that is in sync, then for every

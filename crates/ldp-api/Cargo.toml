@@ -6,3 +6,4 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+rib-api = { path = "../rib-api" }
