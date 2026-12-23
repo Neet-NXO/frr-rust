@@ -36,6 +36,7 @@ mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576,cache=loose,ro root /
 mount -t tmpfs tmpfs /rw; mkdir /rw/up /rw/work
 mount -t overlay -o lowerdir=/lower,upperdir=/rw/up,workdir=/rw/work overlay /new
 mount -t proc proc /new/proc; mount -t sysfs sys /new/sys; mount --bind /dev /new/dev
+ln -s /proc/self/fd /new/dev/fd; ln -s fd/0 /new/dev/stdin; ln -s fd/1 /new/dev/stdout; ln -s fd/2 /new/dev/stderr
 mkdir -p /new/dev/pts /new/dev/shm; mount -t devpts pts /new/dev/pts; mount -t tmpfs shm /new/dev/shm
 mount -t tmpfs tmpfs /new/tmp; mount -t tmpfs tmpfs /new/run
 cat >/new/tmp/run.sh <<'RUN'

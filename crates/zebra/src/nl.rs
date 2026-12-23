@@ -30,6 +30,7 @@ pub const RTM_F_CLONED: u32 = 0x200;
 pub const NLA_F_NESTED: u16 = 0x8000;
 
 pub const AF_MPLS: u8 = 28;
+pub const NDA_SRC_VNI: u16 = 11;
 const NDA_NH_ID: u16 = 13;
 pub const NDA_FDB_EXT_ATTRS: u16 = 14;
 pub const NFEA_ACTIVITY_NOTIFY: u16 = 1;
@@ -481,6 +482,16 @@ pub fn put_encap(m: &mut MsgBuf, type_attr: u16, attr: u16, e: &Encap) {
     }
 }
 
+/// For a next hop on a VXLAN device that serves many networks: which one, and where to.
+pub fn put_vxlan_encap(m: &mut MsgBuf, type_attr: u16, attr: u16, vni: u32, vtep: IpAddr) {
+    // LWTUNNEL_ENCAP_IP, LWTUNNEL_ENCAP_IP6; the attributes have the same numbers.
+    m.attr(type_attr, &if vtep.is_ipv4() { 2u16 } else { 4 }.to_ne_bytes());
+    m.nest(attr | NLA_F_NESTED, |m| {
+        m.attr(1, &(vni as u64).to_be_bytes());
+        m.ip(2, vtep);
+    });
+}
+
 pub fn label_msg(proto: u8) -> [u8; 12] {
     [AF_MPLS, 20, 0, 0, libc::RT_TABLE_MAIN, proto, 0, libc::RTN_UNICAST, 0, 0, 0, 0]
 }
@@ -625,6 +636,8 @@ pub struct Fdb {
     pub mac: Mac,
     /// 0 if the bridge does not separate VLANs.
     pub vlan: u16,
+    /// For a tunnel device that serves many networks; otherwise 0.
+    pub vni: u32,
     pub sticky: bool,
     pub to: FdbDest,
 }
@@ -672,15 +685,21 @@ pub fn put_fdb(m: &mut MsgBuf, seq: u32, add: bool, e: &Fdb, place: FdbIn) {
     if e.vlan != 0 {
         m.attr(libc::NDA_VLAN, &e.vlan.to_ne_bytes());
     }
+    if e.vni != 0 && place != FdbIn::Bridge {
+        m.u32(NDA_SRC_VNI, e.vni);
+    }
     m.end();
 }
 
 /// Add or remove a tunnel endpoint for broadcast, unknown and multicast frames.
-pub fn put_flood(m: &mut MsgBuf, seq: u32, add: bool, vxlan: u32, vtep: IpAddr) {
+pub fn put_flood(m: &mut MsgBuf, seq: u32, add: bool, vxlan: u32, vni: u32, vtep: IpAddr) {
     let (ty, f) = if add { (libc::RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_APPEND) } else { (libc::RTM_DELNEIGH, 0) };
     m.begin(ty, f, seq, &ndmsg(libc::AF_BRIDGE as u8, vxlan, libc::NUD_NOARP | libc::NUD_PERMANENT, NTF_SELF));
     m.attr(libc::NDA_LLADDR, &[0; 6]);
     m.ip(libc::NDA_DST, vtep);
+    if vni != 0 {
+        m.u32(NDA_SRC_VNI, vni);
+    }
     m.end();
 }
 

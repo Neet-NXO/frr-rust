@@ -23,6 +23,15 @@ struct Vni {
     bridge: u32,
     /// 0 if the bridge does not separate VLANs.
     vlan: u16,
+    /// The device serves other networks as well.
+    shared: bool,
+}
+
+impl Vni {
+    /// To tell its entries from others in the device; 0 if there are none.
+    fn tag(&self) -> u32 {
+        if self.shared { self.info.vni } else { 0 }
+    }
 }
 
 /// A host behind a local port, as announced.
@@ -59,13 +68,14 @@ pub(super) struct Evpn {
     /// Remote entries in the kernel.
     fdb_set: BTreeMap<(u32, Mac), Fdb>,
     neigh_set: BTreeMap<(u32, IpAddr), (u32, Mac, bool)>,
-    flood_set: BTreeSet<(u32, IpAddr, u32)>,
+    /// (VNI, endpoint, device, tag)
+    flood_set: BTreeSet<(u32, IpAddr, u32, u32)>,
     /// Tunnel endpoints and multicast groups, as last told.
     pub(super) vxlan_groups: Vec<(IpAddr, IpAddr)>,
     /// (VNI, IP, MAC) of remote entries.
     remote_ips: BTreeSet<(u32, IpAddr, Mac)>,
 
-    port_vlans: BTreeMap<u32, Vec<(u16, bool)>>,
+    port_vlans: BTreeMap<u32, net::PortVlans>,
     pub vlans_dirty: bool,
     segments: BTreeMap<Esi, SegmentInfo>,
     groups: HashMap<Esi, EsGroup>,
@@ -148,26 +158,32 @@ impl Server {
     fn find_vnis(&self) -> BTreeMap<u32, Vni> {
         let mut v = BTreeMap::new();
         for l in self.net.links.values() {
-            let Some(x) = l.vxlan.filter(|x| x.vni != 0) else { continue };
+            let Some(x) = l.vxlan.filter(|x| x.vni != 0 || x.shared) else { continue };
             let bridge = self.net.links.get(&l.master).filter(|b| b.kind == "bridge");
             let filtering = bridge.is_some_and(|b| b.vlan_filtering);
-            let vlan = if !filtering { 0 } else {
-                self.evpn.port_vlans.get(&l.index).and_then(|v| v.iter().find(|v| v.1)).map_or(0, |v| v.0)
+            let port = self.evpn.port_vlans.get(&l.index);
+            let nets: Vec<(u16, u32)> = match port {
+                _ if x.shared && !filtering => continue,
+                p if x.shared => p.map_or(vec![], |p| p.tunnels.iter().filter(|t| t.1 != 0).copied().collect()),
+                Some(p) if filtering => vec![(p.vlans.iter().find(|v| v.1).map_or(0, |v| v.0), x.vni)],
+                _ => vec![(0, x.vni)],
             };
-            let svi = match bridge {
-                Some(b) if filtering => self.net.links.values().find(|s| s.kind == "vlan" && s.parent == b.index && s.vlan == vlan),
-                b => b,
-            };
-            let conf = self.conf.l3vnis.iter().find(|c| *c.1 == x.vni).map(|c| c.0);
-            let l3_vrf = conf.and_then(|n| self.net.by_name(n)).map(|l| l.index);
-            let vrf = conf.map_or(svi.map_or(0, |s| self.net.vrf_of(s)), |_| l3_vrf.unwrap_or(0));
-            let up = l.usable() && bridge.is_some_and(|b| b.usable())
-                && (conf.is_none() || l3_vrf.is_some() && svi.is_some_and(|s| s.usable() && self.net.vrf_of(s) == vrf));
-            let info = VniInfo {
-                vni: x.vni, l3: conf.is_some(), up, vrf: VrfId(vrf), local_vtep: x.local, svi: svi.map_or(0, |s| s.index),
-                router_mac: svi.and_then(|s| s.mac.clone().try_into().ok()),
-            };
-            v.insert(x.vni, Vni { info, vxlan: l.index, bridge: l.master, vlan });
+            for (vlan, vni) in nets {
+                let svi = match bridge {
+                    Some(b) if filtering => self.net.links.values().find(|s| s.kind == "vlan" && s.parent == b.index && s.vlan == vlan),
+                    b => b,
+                };
+                let conf = self.conf.l3vnis.iter().find(|c| *c.1 == vni).map(|c| c.0);
+                let l3_vrf = conf.and_then(|n| self.net.by_name(n)).map(|l| l.index);
+                let vrf = conf.map_or(svi.map_or(0, |s| self.net.vrf_of(s)), |_| l3_vrf.unwrap_or(0));
+                let up = l.usable() && bridge.is_some_and(|b| b.usable())
+                    && (conf.is_none() || l3_vrf.is_some() && svi.is_some_and(|s| s.usable() && self.net.vrf_of(s) == vrf));
+                let info = VniInfo {
+                    vni, l3: conf.is_some(), up, vrf: VrfId(vrf), local_vtep: x.local, svi: svi.map_or(0, |s| s.index),
+                    router_mac: svi.and_then(|s| s.mac.clone().try_into().ok()),
+                };
+                v.insert(vni, Vni { info, vxlan: l.index, bridge: l.master, vlan, shared: x.shared });
+            }
         }
         v
     }
@@ -186,7 +202,7 @@ impl Server {
         let old = std::mem::replace(&mut self.evpn.vnis, new.clone());
         self.evpn.by_domain = new.values().filter(|v| v.bridge != 0 && !v.info.l3).map(|v| ((v.bridge, v.vlan), v.info.vni)).collect();
         self.evpn.by_svi = new.values().filter(|v| v.info.svi != 0 && !v.info.l3).map(|v| (v.info.svi, v.info.vni)).collect();
-        let place = |v: &Vni| (v.vxlan, v.bridge, v.vlan, v.info.svi, v.info.l3, v.info.up);
+        let place = |v: &Vni| (v.vxlan, v.bridge, v.vlan, v.shared, v.info.svi, v.info.l3, v.info.up);
         for (vni, o) in &old {
             if new.get(vni).is_none_or(|n| place(n) != place(o)) {
                 self.clear_vni(*vni);
@@ -206,7 +222,7 @@ impl Server {
         }
         self.sync_segments();
         new.values().filter(|v| v.info.l3 && v.info.up)
-            .map(|v| (v.info.vni, rib::L3Vni { svi: v.info.svi, vxlan: v.vxlan, vlan: v.vlan })).collect()
+            .map(|v| (v.info.vni, rib::L3Vni { vrf: v.info.vrf.0, svi: v.info.svi, vxlan: v.vxlan, vlan: v.vlan, vni: v.tag() })).collect()
     }
 
     fn tell_vxlan_groups(&mut self) {
@@ -234,7 +250,7 @@ impl Server {
         for f in flood {
             self.evpn.flood_set.remove(&f);
             if self.net.links.contains_key(&f.2) {
-                self.rib.send(false, |m, seq| nl::put_flood(m, seq, false, f.2, f.1));
+                self.rib.send(false, |m, seq| nl::put_flood(m, seq, false, f.2, f.3, f.1));
             }
         }
     }
@@ -258,11 +274,11 @@ impl Server {
     }
 
     pub(super) fn apply_flood(&mut self, k: (u32, IpAddr)) {
-        let Some(dev) = self.evpn.vnis.get(&k.0).map(|v| v.vxlan) else { return };
+        let Some((dev, tag)) = self.evpn.vnis.get(&k.0).map(|v| (v.vxlan, v.tag())) else { return };
         let on = self.own.flood.get(&k).is_some();
-        let e = (k.0, k.1, dev);
+        let e = (k.0, k.1, dev, tag);
         if if on { self.evpn.flood_set.insert(e) } else { self.evpn.flood_set.remove(&e) } {
-            self.rib.send(on, |m, seq| nl::put_flood(m, seq, on, dev, k.1));
+            self.rib.send(on, |m, seq| nl::put_flood(m, seq, on, dev, tag, k.1));
         }
     }
 
@@ -286,7 +302,7 @@ impl Server {
             // The device's own table. An entry of ours is gone with the device's
             // link, or by other hands.
             if !add && tunnel {
-                let lost = self.evpn.fdb_set.iter().find(|(k, e)| k.1 == mac && e.port == n.ifindex).map(|e| *e.0);
+                let lost = self.evpn.fdb_set.iter().find(|(k, e)| k.1 == mac && e.port == n.ifindex && e.vni == n.vni).map(|e| *e.0);
                 if let Some(k) = lost.filter(|_| self.net.links.get(&n.ifindex).is_some_and(|l| l.usable())) {
                     self.evpn.fdb_set.remove(&k);
                     self.sync_remote(k.0, k.1);
@@ -446,7 +462,7 @@ impl Server {
     /// Bring the kernel's entries for a MAC address in line.
     fn sync_remote(&mut self, vni: u32, mac: Mac) {
         let Some(v) = self.evpn.vnis.get(&vni).filter(|v| !v.info.l3 && v.bridge != 0) else { return };
-        let (vxlan, vlan) = (v.vxlan, v.vlan);
+        let (vxlan, vlan, vni_tag) = (v.vxlan, v.vlan, v.tag());
         let local = self.evpn.hosts.contains_key(&(vni, mac));
         let want = self.remote_of(vni, mac).filter(|_| !local).and_then(|r| {
             let (port, to) = match r.dest {
@@ -456,7 +472,7 @@ impl Server {
                     None => (vxlan, FdbDest::Group(self.evpn.groups.get(&e)?.id)),
                 },
             };
-            Some(Fdb { port, mac, vlan, sticky: r.flags.sticky, to })
+            Some(Fdb { port, mac, vlan, vni: if port == vxlan { vni_tag } else { 0 }, sticky: r.flags.sticky, to })
         });
         self.write_fdb(vni, mac, want);
         let ips: Vec<IpAddr> = self.own.macs.range((vni, mac, None)..).take_while(|r| (r.0 .0, r.0 .1) == (vni, mac)).filter_map(|r| r.0 .2).collect();
@@ -523,17 +539,18 @@ impl Server {
             let _ = net::dump_neighbors(&mut self.ctl, bridge, |n| if n.flags & nl::NTF_EXT_LEARNED != 0 || n.notify { have.push(n) });
         }
         let routers = self.rib.router_macs();
-        let ours: HashSet<(u32, Mac)> = self.evpn.fdb_set.values().map(|e| (e.port, e.mac))
-            .chain(self.evpn.neigh_set.values().map(|n| (n.0, n.1))).chain(routers).collect();
+        // By interface, address, and VLAN (in a bridge) or VNI (in a tunnel device).
+        let ours: HashSet<(u32, Mac, u16, u32)> = self.evpn.fdb_set.values().flat_map(|e| [(e.port, e.mac, e.vlan, 0), (e.port, e.mac, 0, e.vni)])
+            .chain(self.evpn.neigh_set.values().map(|n| (n.0, n.1, 0, 0))).chain(routers).collect();
         // Others use such entries as well; keep to the interfaces of VNIs.
         let places: HashSet<u32> = self.evpn.vnis.values().flat_map(|v| [v.vxlan, v.info.svi]).collect();
         for n in have.into_iter().filter(|n| n.notify || places.contains(&n.ifindex)) {
-            let Some(mac) = n.mac.filter(|m| all || !ours.contains(&(n.ifindex, *m))) else { continue };
+            let Some(mac) = n.mac.filter(|m| all || !ours.contains(&(n.ifindex, *m, n.vlan, n.vni))) else { continue };
             let mut m = nl::MsgBuf::new();
             match n.ip {
                 Some(ip) => nl::put_neigh(&mut m, 0, false, n.ifindex, ip, mac, false),
                 None => {
-                    let e = Fdb { port: n.ifindex, mac, vlan: n.vlan, sticky: false, to: FdbDest::Local };
+                    let e = Fdb { port: n.ifindex, mac, vlan: n.vlan, vni: n.vni, sticky: false, to: FdbDest::Local };
                     nl::put_fdb(&mut m, 0, false, &e, FdbIn::Both);
                     nl::put_fdb(&mut m, 0, false, &Fdb { to: FdbDest::Vtep(IpAddr::from([0; 4])), ..e }, FdbIn::Tunnel);
                 }
@@ -541,9 +558,9 @@ impl Server {
             self.ctl.send_and_forget(&m.buf);
         }
         if all {
-            for (_, vtep, dev) in std::mem::take(&mut self.evpn.flood_set) {
+            for (_, vtep, dev, tag) in std::mem::take(&mut self.evpn.flood_set) {
                 let mut m = nl::MsgBuf::new();
-                nl::put_flood(&mut m, 0, false, dev, vtep);
+                nl::put_flood(&mut m, 0, false, dev, tag, vtep);
                 self.ctl.send_and_forget(&m.buf);
             }
         }
@@ -556,7 +573,7 @@ impl Server {
         for (name, c) in &self.conf.ifs {
             let (Some(esi), Some(l)) = (c.esi(), self.net.by_name(name)) else { continue };
             let carried = |v: &&Vni| v.bridge == l.master && l.master != 0 && !v.info.l3
-                && (v.vlan == 0 || self.evpn.port_vlans.get(&l.index).is_some_and(|p| p.iter().any(|p| p.0 == v.vlan)));
+                && (v.vlan == 0 || self.evpn.port_vlans.get(&l.index).is_some_and(|p| p.vlans.iter().any(|p| p.0 == v.vlan)));
             let vnis = self.evpn.vnis.values().filter(carried).map(|v| v.info.vni).collect();
             new.insert(esi, SegmentInfo { esi, ifindex: l.index, up: l.usable(), df_preference: c.df_pref.unwrap_or(32767), vnis });
         }
