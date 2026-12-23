@@ -169,6 +169,8 @@ struct Peer {
     sock: TcpStream,
     rx: Arc<Rx>,
     stop: Arc<AtomicBool>,
+    /// Per prefix: currently held (only filled for diagnosis).
+    miss: Arc<Mutex<Vec<bool>>>,
 }
 
 fn connect(local: Ipv4Addr, dut: SocketAddr, asn: u32, v6: bool) -> std::io::Result<TcpStream> {
@@ -221,6 +223,8 @@ fn start_rx(sock: TcpStream, t0: Instant, index: Option<Arc<Index>>) -> Peer {
         last: 0.into(), first: u64::MAX.into(), unique: 0.into(),
     });
     let stop = Arc::new(AtomicBool::new(false));
+    let miss = Arc::new(Mutex::new(Vec::new()));
+    let miss2 = miss.clone();
     let (r2, st2, mut s) = (rx.clone(), stop.clone(), sock.try_clone().unwrap());
     std::thread::spawn(move || {
         let mut buf = vec![0u8; 1 << 20];
@@ -269,6 +273,9 @@ fn start_rx(sock: TcpStream, t0: Instant, index: Option<Arc<Index>>) -> Peer {
                 }
                 o += l;
             }
+            if std::env::var_os("BENCH_MISSING").is_some() {
+                *miss2.lock().unwrap() = seen.clone().unwrap_or_default();
+            }
             buf.copy_within(o..n, 0);
             n -= o;
         }
@@ -276,7 +283,7 @@ fn start_rx(sock: TcpStream, t0: Instant, index: Option<Arc<Index>>) -> Peer {
             eprintln!("session closed by DUT");
         }
     });
-    Peer { sock, rx, stop }
+    Peer { sock, rx, stop, miss }
 }
 
 /// Call `f(family, nlri bytes, withdraw)` for each NLRI field of an UPDATE.
@@ -400,6 +407,14 @@ fn main() -> std::io::Result<()> {
             if let Err(e) = s.write_all(&f) { eprintln!("send: {e}"); }
             let mut m = sent.lock().unwrap();
             *m = m.max(t0.elapsed().as_secs_f64());
+            drop(m);
+            // FRR 10.7.1 can leave the last ~1000 UPDATEs of a burst unread until
+            // more data arrives, so keep a trickle of KEEPALIVEs going.
+            std::thread::spawn(move || {
+                while s.write_all(&wire::keepalive()).is_ok() {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            });
         })
     }).collect();
     for w in wr { let _ = w.join(); }
@@ -418,6 +433,29 @@ fn main() -> std::io::Result<()> {
             p.rx.announced.load(Relaxed), p.rx.withdrawn.load(Relaxed), p.rx.updates.load(Relaxed), p.rx.unique.load(Relaxed));
     }
 
+    if opt.contains_key("missing") {
+        // Diagnose routes the DUT did not advertise: print the sender's attributes.
+        let miss = all[1].miss.lock().unwrap().clone();
+        let mut shown = 0;
+        let f = feed(0, 65001, ip(0), &t4, &t6, 0..n4).0;
+        let mut o = 0;
+        while o < f.len() && shown < 12 {
+            let l = u16::from_be_bytes([f[o + 16], f[o + 17]]) as usize;
+            let mut b = update::Batch::default();
+            let ctx = wire::attr::ParseCtx { as4: true, ebgp: true, ..Default::default() };
+            update::parse(&f[o..o + l], &ctx, &[Family::V4Unicast], &[], |_| 0, &mut b).unwrap();
+            for r in &b.runs {
+                if let update::Run::Announce(_, a, _, r) = r {
+                    let k = &b.nlri[r.start as usize].key;
+                    if !miss[index[k] as usize] {
+                        shown += 1;
+                        eprintln!("  missing {} path {} comm [{}] med {}", k.as_ref().display(Family::V4Unicast), aspath::to_string(&a.as_path), wire::attr::comm_string(a), a.med);
+                    }
+                }
+            }
+            o += l;
+        }
+    }
     if let Some(h) = opt.get("hook") {
         let _ = std::process::Command::new("sh").args(["-c", h]).status();
     }

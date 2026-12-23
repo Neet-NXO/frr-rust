@@ -44,6 +44,12 @@ pub const NO_BEST: u16 = u16::MAX;
 pub const D_USED: u8 = 1;
 /// Waiting for the decision process.
 pub const D_DIRTY: u8 = 2;
+/// The best path was replaced or modified since the last decision.
+pub const D_BESTMOD: u8 = 4;
+/// Counted as a contributor of an aggregate.
+pub const D_AGG: u8 = 8;
+/// The kernel confirmed the route (suppress-fib-pending).
+pub const D_INSTALLED: u8 = 0x10;
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]

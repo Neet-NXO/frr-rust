@@ -1,0 +1,1500 @@
+//! The routing engine: one thread owns all tables.
+//!
+//! Sessions parse and hash UPDATEs on their own tasks and hand over batches.
+//! The engine applies import policy, stores paths, marks destinations dirty,
+//! and runs the decision process and the update groups over the dirty sets.
+//! Because work is deferred to dirty sets, a destination that changes five
+//! times while the engine is busy is decided and advertised once.
+
+pub mod export;
+mod import;
+mod local;
+pub mod show;
+
+use crate::config::{Config, GrMode, Instance, PeerAf, PeerConf, RemoteAs, Tree};
+use crate::decision::{self, PeerInfo};
+use crate::store::{AttrId, AttrStore, NO_NH};
+use crate::table::*;
+use crate::wire::{
+    self,
+    attr::{self, Attrs},
+    nlri::{Family, KeyRef, Prefix, FAMILIES, NFAM},
+    open::Negotiated,
+    update::{end_of_rib, Batch, Packed},
+    Notification,
+};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use export::Group;
+use rib_api::{NextHop, NextHopGroup, RibClient, RibEvent, RouteAttrs, RouteBatch, VrfId};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub type PeerId = u16;
+/// Paths originated here.
+pub const LOCAL: PeerId = 0;
+
+/// Pseudo path ids of local paths, by origin.
+pub const PID_NETWORK: u32 = 1;
+pub const PID_REDIST: u32 = 2;
+pub const PID_AGGREGATE: u32 = 3;
+/// VPN route exported from instance n: PID_EXPORT + n.
+pub const PID_EXPORT: u32 = 0x4000_0000;
+/// Route imported from the VPN table: PID_IMPORT + destination id there.
+pub const PID_IMPORT: u32 = 0x8000_0000;
+
+/// Data for a session's writer. Messages may be shared between sessions.
+#[derive(Debug, Clone)]
+pub enum Out {
+    /// Messages and this session's next hop bytes.
+    Shared(Arc<Packed>, Arc<[u8]>),
+    Own(Vec<u8>),
+    Close(Notification),
+}
+
+/// Engine side of a session's transmit queue.
+pub struct Outbox {
+    pub tx: tokio::sync::mpsc::UnboundedSender<Out>,
+    /// Bytes queued and not yet handed to the kernel.
+    pub queued: Arc<AtomicUsize>,
+}
+
+impl Outbox {
+    fn send(&self, o: Out) {
+        let n = match &o {
+            Out::Shared(p, _) => p.data.len(),
+            Out::Own(v) => v.len(),
+            Out::Close(_) => 0,
+        };
+        self.queued.fetch_add(n, Relaxed);
+        let _ = self.tx.send(o);
+    }
+}
+
+/// Queue length above which an update group is paused.
+pub const HIGH_WATER: usize = 48 << 20;
+
+#[derive(Default, Debug)]
+pub struct Stats {
+    pub msg_in: AtomicU64,
+    pub msg_out: AtomicU64,
+    pub upd_in: AtomicU64,
+    pub upd_out: AtomicU64,
+    pub state: AtomicU32,
+}
+
+#[derive(Debug, Clone)]
+pub enum Down {
+    Sent(Notification),
+    Received(Notification),
+    /// Transport failure, hold timer or replaced by a new connection.
+    Lost(&'static str),
+}
+
+pub enum Event {
+    Established { peer: PeerId, epoch: u32, neg: Box<Negotiated>, local: SocketAddr, remote: SocketAddr, out: Outbox },
+    Down { peer: PeerId, epoch: u32, why: Down },
+    Updates { peer: PeerId, epoch: u32, batch: Batch, permit: Option<tokio::sync::OwnedSemaphorePermit> },
+    /// ORF received: (family, defer, entries).
+    Orf { peer: PeerId, epoch: u32, family: Family, entries: Vec<OrfOp> },
+    /// A paused session has room again.
+    Drained,
+    /// Connection from an address inside a listen range.
+    Dynamic { inst: Option<String>, addr: IpAddr, reply: tokio::sync::oneshot::Sender<bool> },
+    Command { line: String, reply: Sender<String> },
+    Rib(RibEvent),
+    Rpki(crate::rpki::Update),
+    Stop,
+}
+
+#[derive(Debug, Clone)]
+pub enum OrfOp {
+    Clear,
+    Add { seq: u32, rule: crate::policy::PrefixRule },
+    Remove { seq: u32 },
+}
+
+/// Requests from the engine to the session layer.
+pub enum Ctl {
+    Start { peer: PeerId, conf: Box<PeerConf>, sess: Box<SessionConf>, stats: Arc<Stats> },
+    Stop { peer: PeerId, why: Notification, remove: bool },
+}
+
+/// Instance-wide settings a session needs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionConf {
+    pub vrf: Option<String>,
+    pub local_as: u32,
+    pub router_id: [u8; 4],
+    pub confed: bool,
+    pub ebgp: bool,
+    pub hostname: String,
+    pub gr_time: u16,
+    pub gr_restarting: bool,
+    pub gr_forwarding: bool,
+    pub gr: bool,
+    pub llgr_time: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum PeerKind {
+    Ibgp,
+    Confed,
+    Ebgp,
+}
+
+pub struct Session {
+    pub neg: Negotiated,
+    pub local: SocketAddr,
+    pub remote: SocketAddr,
+    pub out: Outbox,
+    pub since: Instant,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct AfCount {
+    /// Paths in the table, filtered ones included.
+    pub paths: u32,
+    pub filtered: u32,
+    pub eor: bool,
+}
+
+pub struct Peer {
+    pub id: PeerId,
+    pub inst: usize,
+    pub conf: PeerConf,
+    pub kind: PeerKind,
+    pub epoch: u32,
+    pub sess: Option<Session>,
+    pub remote_as: u32,
+    pub remote_id: [u8; 4],
+    pub count: [AfCount; NFAM],
+    pub stats: Arc<Stats>,
+    pub last_reset: Option<String>,
+    pub flaps: u32,
+    /// Stale paths are dropped at this time (graceful restart).
+    gr_until: Option<Instant>,
+    llgr: [Option<Instant>; NFAM],
+    gr_cap: Vec<Family>,
+    llgr_cap: Vec<(Family, bool, u32)>,
+    /// Maximum-prefix exceeded: retry at this time (`None` = never).
+    held: Option<Option<Instant>>,
+    orf: [Option<crate::policy::PrefixList>; NFAM],
+    warned: bool,
+    pub errors: u64,
+}
+
+impl Peer {
+    pub fn info(&self) -> PeerInfo {
+        PeerInfo {
+            ebgp: self.kind == PeerKind::Ebgp,
+            confed: self.kind == PeerKind::Confed,
+            router_id: self.remote_id,
+            addr: self.conf.addr,
+        }
+    }
+    pub fn af(&self, f: Family) -> Option<&PeerAf> {
+        self.conf.af[f as usize].as_ref()
+    }
+    fn active(&self, f: Family) -> bool {
+        self.sess.as_ref().is_some_and(|s| s.neg.families.contains(&f))
+    }
+}
+
+/// Next hop tracking entry.
+pub struct Nh {
+    inst: u16,
+    addr: IpAddr,
+    refs: u32,
+    pub ok: bool,
+    pub connected: bool,
+    pub metric: u32,
+}
+
+#[derive(Default)]
+pub struct Nexthops {
+    list: Vec<Nh>,
+    free: Vec<u32>,
+    map: HashMap<(u16, IpAddr), u32>,
+}
+
+/// Next hop sets given to the RIB, shared and numbered (0 = none).
+#[derive(Default)]
+struct FibSets {
+    list: Vec<(Option<RouteAttrs>, u32)>,
+    map: HashMap<RouteAttrs, u32>,
+    free: Vec<u32>,
+}
+
+impl FibSets {
+    fn get(&mut self, a: RouteAttrs) -> u32 {
+        if let Some(&i) = self.map.get(&a) {
+            return i;
+        }
+        let i = self.free.pop().unwrap_or_else(|| {
+            if self.list.is_empty() {
+                self.list.push((None, 0));
+            }
+            self.list.push((None, 0));
+            self.list.len() as u32 - 1
+        });
+        self.list[i as usize] = (Some(a.clone()), 0);
+        self.map.insert(a, i);
+        i
+    }
+    fn retain(&mut self, i: u32) {
+        self.list[i as usize].1 += 1;
+    }
+    fn release(&mut self, i: u32) {
+        let e = &mut self.list[i as usize];
+        e.1 -= 1;
+        if e.1 == 0 {
+            if let Some(a) = e.0.take() {
+                self.map.remove(&a);
+            }
+            self.free.push(i);
+        }
+    }
+}
+
+/// One address family of one instance.
+pub struct Tab {
+    pub t: Table,
+    dirty: Vec<DestId>,
+    /// Empty destinations to free once no update group refers to them.
+    reap: Vec<DestId>,
+    pub groups: Vec<Group>,
+    /// Received attributes of paths that policy modified, kept for
+    /// `soft-reconfiguration inbound`. Unmodified paths need no entry.
+    pre: HashMap<(DestId, PeerId, u32), AttrId>,
+    damp: HashMap<(DestId, PeerId, u32), (f32, u32)>,
+    aggs: Vec<local::Agg>,
+    fib_batch: Option<(RouteBatch, HashMap<u32, rib_api::AttrsRef>)>,
+    pub version: u64,
+}
+
+pub struct Inst {
+    pub conf: Instance,
+    pub vrf: VrfId,
+    pub vrf_ready: bool,
+    pub router_id: Ipv4Addr,
+    pub tabs: [Option<Box<Tab>>; NFAM],
+    /// Routes offered by the RIB for redistribution and import checks.
+    rib_routes: HashMap<Prefix, (rib_api::Proto, u32, Option<IpAddr>)>,
+    /// Local routes present in the tables: (family, prefix, pseudo path id).
+    local: HashSet<(Family, Prefix, u32)>,
+    /// Advertise nothing before this time (restarting speaker, update-delay).
+    hold_until: Option<Instant>,
+}
+
+pub struct Engine {
+    pub start: Instant,
+    rx: Receiver<Event>,
+    ctl: tokio::sync::mpsc::UnboundedSender<Ctl>,
+    pub tree: Tree,
+    pub conf: Arc<Config>,
+    pub store: AttrStore,
+    pub nhs: Nexthops,
+    pub insts: Vec<Inst>,
+    pub peers: Vec<Option<Peer>>,
+    by_addr: HashMap<(usize, IpAddr), PeerId>,
+    rib: Option<Arc<dyn RibClient>>,
+    fib_tx: Option<Sender<RouteBatch>>,
+    fibs: FibSets,
+    /// Interface index -> (name, vrf, addresses).
+    ifaces: BTreeMap<u32, rib_api::InterfaceInfo>,
+    vrfs: HashMap<String, rib_api::VrfInfo>,
+    pub vrps: crate::rpki::Vrps,
+    dirty_since: Option<Instant>,
+    hostname: String,
+    stopping: bool,
+    leak_sig: String,
+}
+
+pub struct Handle {
+    pub tx: Sender<Event>,
+    pub ctl: tokio::sync::mpsc::UnboundedReceiver<Ctl>,
+}
+
+const LOOP_BATCH: usize = 256;
+
+impl Engine {
+    pub fn new(rib: Option<Arc<dyn RibClient>>) -> (Engine, Handle) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (ctl, ctl_rx) = tokio::sync::mpsc::unbounded_channel();
+        let fib_tx = rib.clone().map(|r| {
+            // submit() may block on the RIB; never block route processing on it.
+            let (tx, rx) = crossbeam_channel::unbounded::<RouteBatch>();
+            std::thread::Builder::new()
+                .name("bgp-fib".into())
+                .spawn(move || while rx.recv().is_ok_and(|b| r.submit(b).is_ok()) {})
+                .expect("spawn");
+            tx
+        });
+        let e = Engine {
+            start: Instant::now(),
+            rx,
+            ctl,
+            tree: Tree::default(),
+            conf: Arc::default(),
+            store: AttrStore::new(),
+            nhs: Nexthops::default(),
+            insts: vec![],
+            peers: vec![None],
+            by_addr: HashMap::new(),
+            rib,
+            fib_tx,
+            fibs: FibSets::default(),
+            ifaces: BTreeMap::new(),
+            vrfs: HashMap::new(),
+            vrps: Default::default(),
+            dirty_since: None,
+            hostname: String::new(),
+            stopping: false,
+            leak_sig: String::new(),
+        };
+        (e, Handle { tx, ctl: ctl_rx })
+    }
+
+    fn now(&self) -> u32 {
+        self.start.elapsed().as_secs() as u32
+    }
+
+    pub fn run(mut self) {
+        let mut tick = Instant::now();
+        while !self.stopping {
+            let wait = if self.dirty_since.is_some() { Duration::from_millis(5) } else { Duration::from_millis(500) };
+            let mut n = 0;
+            match self.rx.recv_timeout(wait) {
+                Ok(ev) => {
+                    self.handle(ev);
+                    n = 1;
+                    while n < LOOP_BATCH {
+                        match self.rx.try_recv() {
+                            Ok(ev) => self.handle(ev),
+                            Err(_) => break,
+                        }
+                        n += 1;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            // Decide when idle; under load only every coalesce interval, which
+            // lets several neighbours' copies of a route arrive first.
+            let idle = n == 0 || self.rx.is_empty() && n < 4;
+            let limit = Duration::from_millis(self.insts.iter().map(|i| i.conf.coalesce_ms).max().unwrap_or(0).max(500) as u64);
+            if self.dirty_since.is_some_and(|t| idle || t.elapsed() >= limit) {
+                self.settle(idle);
+            }
+            if tick.elapsed() >= Duration::from_secs(1) {
+                tick = Instant::now();
+                self.tick();
+            }
+        }
+    }
+
+    /// Process everything pending (used by tests and at shutdown).
+    pub fn drain(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            self.handle(ev);
+        }
+        self.settle(true);
+    }
+
+    pub fn handle(&mut self, ev: Event) {
+        match ev {
+            Event::Established { peer, epoch, neg, local, remote, out } => {
+                self.established(peer, epoch, *neg, local, remote, out)
+            }
+            Event::Down { peer, epoch, why } => {
+                if self.peers[peer as usize].as_ref().is_some_and(|p| p.epoch == epoch && p.sess.is_some()) {
+                    self.down(peer, why);
+                }
+            }
+            Event::Updates { peer, epoch, batch, permit } => {
+                if self.peers[peer as usize].as_ref().is_some_and(|p| p.epoch == epoch && p.sess.is_some()) {
+                    self.updates(peer, batch);
+                }
+                drop(permit);
+            }
+            Event::Orf { peer, epoch, family, entries } => {
+                if self.peers[peer as usize].as_ref().is_some_and(|p| p.epoch == epoch && p.sess.is_some()) {
+                    self.orf(peer, family, entries);
+                }
+            }
+            Event::Drained => self.mark(),
+            Event::Dynamic { inst, addr, reply } => {
+                let _ = reply.send(self.dynamic(inst, addr));
+            }
+            Event::Command { line, reply } => {
+                let _ = reply.send(self.command(&line));
+            }
+            Event::Rib(ev) => self.rib_event(ev),
+            Event::Rpki(u) => self.rpki_update(u),
+            Event::Stop => self.stopping = true,
+        }
+    }
+
+    fn mark(&mut self) {
+        self.dirty_since.get_or_insert_with(Instant::now);
+    }
+
+    pub fn peer(&self, id: PeerId) -> &Peer {
+        self.peers[id as usize].as_ref().expect("live peer")
+    }
+    fn peer_mut(&mut self, id: PeerId) -> &mut Peer {
+        self.peers[id as usize].as_mut().expect("live peer")
+    }
+    pub fn live_peers(&self) -> impl Iterator<Item = &Peer> {
+        self.peers.iter().flatten()
+    }
+
+    fn tab(&mut self, inst: usize, f: Family) -> &mut Tab {
+        let conf = &self.insts[inst].conf;
+        let aggs = || conf.af[f as usize].aggregates.iter().cloned().map(local::Agg::new).collect();
+        if self.insts[inst].tabs[f as usize].is_none() {
+            let aggs = aggs();
+            self.insts[inst].tabs[f as usize] = Some(Box::new(Tab {
+                t: Table::new(f),
+                dirty: vec![],
+                reap: vec![],
+                groups: vec![],
+                pre: HashMap::new(),
+                damp: HashMap::new(),
+                aggs,
+                fib_batch: None,
+                version: 0,
+            }));
+        }
+        self.insts[inst].tabs[f as usize].as_mut().unwrap()
+    }
+
+    // ---- configuration -------------------------------------------------
+
+    /// Apply configuration commands. On error nothing changes.
+    pub fn configure(&mut self, text: &str) -> Result<Vec<String>, String> {
+        let mut tree = self.tree.clone();
+        tree.apply(text)?;
+        let (conf, warn) = tree.compile()?;
+        self.tree = tree;
+        self.apply(conf);
+        Ok(warn)
+    }
+
+    fn apply(&mut self, new: Config) {
+        let new = Arc::new(new);
+        let old = std::mem::replace(&mut self.conf, new.clone());
+        self.hostname = new.hostname.clone().unwrap_or_else(|| {
+            std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string()
+        });
+        // Instances keep their index for the lifetime of the process.
+        for i in 0..self.insts.len() {
+            if !new.instances.iter().any(|n| n.vrf == self.insts[i].conf.vrf) {
+                let ids: Vec<_> = self.live_peers().filter(|p| p.inst == i).map(|p| p.id).collect();
+                for id in ids {
+                    self.remove_peer(id);
+                }
+                self.insts[i].conf.af = Default::default();
+                self.insts[i].conf.peers.clear();
+                self.sync_local(i);
+            }
+        }
+        let policies_changed = old.policy_text != new.policy_text;
+        for n in &new.instances {
+            let (i, fresh) = match self.insts.iter().position(|x| x.conf.vrf == n.vrf) {
+                Some(i) => (i, false),
+                None => {
+                    self.insts.push(Inst {
+                        conf: n.clone(),
+                        vrf: VrfId::DEFAULT,
+                        vrf_ready: n.vrf.is_none(),
+                        router_id: Ipv4Addr::UNSPECIFIED,
+                        tabs: Default::default(),
+                        rib_routes: HashMap::new(),
+                        local: HashSet::new(),
+                        hold_until: None,
+                    });
+                    (self.insts.len() - 1, true)
+                }
+            };
+            let was = std::mem::replace(&mut self.insts[i].conf, n.clone());
+            if fresh {
+                let d = if n.gr_restart { n.gr_restart_time as u64 } else { n.update_delay as u64 };
+                if d > 0 {
+                    self.insts[i].hold_until = Some(Instant::now() + Duration::from_secs(d));
+                }
+            }
+            self.pick_vrf(i);
+            let rid_changed = self.pick_router_id(i);
+            let global = fresh || was.asn != n.asn || was.confed_id != n.confed_id || was.confed_peers != n.confed_peers || rid_changed;
+            self.sync_peers(i, global, &was, policies_changed);
+            for f in FAMILIES {
+                if self.insts[i].tabs[f as usize].is_some() || n.af[f as usize] != Default::default() {
+                    let aggs_changed = was.af[f as usize].aggregates != n.af[f as usize].aggregates;
+                    self.tab(i, f);
+                    if aggs_changed || fresh {
+                        self.reset_aggregates(i, f);
+                    }
+                }
+            }
+            self.sync_local(i);
+            // Anything that enters the decision process may have changed.
+            let sel = |c: &Instance| {
+                let mut c = c.clone();
+                c.peers.clear();
+                c.groups.clear();
+                c.listen_ranges.clear();
+                c
+            };
+            if !fresh && sel(&was) != sel(n) {
+                self.redecide(i);
+            }
+        }
+        self.sync_leaks();
+        self.subscribe();
+        self.regroup(policies_changed);
+        self.mark();
+    }
+
+    fn pick_vrf(&mut self, i: usize) {
+        let Some(name) = self.insts[i].conf.vrf.clone() else { return };
+        match self.vrfs.get(&name) {
+            Some(v) => {
+                self.insts[i].vrf = v.id;
+                self.insts[i].vrf_ready = true;
+            }
+            None => self.insts[i].vrf_ready = self.rib.is_none(),
+        }
+    }
+
+    /// Returns true if the router id changed.
+    fn pick_router_id(&mut self, i: usize) -> bool {
+        let inst = &self.insts[i];
+        let name = inst.conf.vrf.as_deref().unwrap_or("default");
+        let id = inst.conf.router_id
+            .or_else(|| self.vrfs.get(name).and_then(|v| v.router_id))
+            .or_else(|| (!inst.router_id.is_unspecified()).then_some(inst.router_id))
+            .unwrap_or_else(default_router_id);
+        let changed = id != inst.router_id;
+        self.insts[i].router_id = id;
+        changed
+    }
+
+    fn session_conf(&self, i: usize, c: &PeerConf, kind: PeerKind) -> SessionConf {
+        let inst = &self.insts[i];
+        let n = &inst.conf;
+        let local_as = match (&c.local_as, kind) {
+            (Some(l), _) => l.asn,
+            (None, PeerKind::Ebgp) => n.public_as(),
+            _ => n.asn,
+        };
+        SessionConf {
+            vrf: n.vrf.clone(),
+            local_as,
+            router_id: inst.router_id.octets(),
+            confed: kind == PeerKind::Confed,
+            ebgp: kind == PeerKind::Ebgp,
+            hostname: self.hostname.clone(),
+            gr_time: n.gr_restart_time,
+            gr_restarting: inst.hold_until.is_some() && n.gr_restart,
+            gr_forwarding: n.gr_preserve_fw,
+            gr: !n.gr_disable && c.graceful_restart != Some(GrMode::Disable),
+            llgr_time: n.llgr_stale_time,
+        }
+    }
+
+    fn sync_peers(&mut self, i: usize, all: bool, was: &Instance, policies_changed: bool) {
+        let conf = self.insts[i].conf.clone();
+        let gone: Vec<_> = self
+            .live_peers()
+            .filter(|p| p.inst == i && !p.conf.dynamic && !conf.peers.contains_key(&p.conf.addr))
+            .map(|p| p.id)
+            .collect();
+        for id in gone {
+            self.remove_peer(id);
+        }
+        for c in conf.peers.values() {
+            match self.by_addr.get(&(i, c.addr)).copied() {
+                None => {
+                    self.add_peer(i, c.clone());
+                }
+                Some(id) => {
+                    let kind = kind_of(&conf, c);
+                    let p = self.peer_mut(id);
+                    let old = std::mem::replace(&mut p.conf, c.clone());
+                    p.kind = kind;
+                    if all || old.session_differs(c) {
+                        self.held_clear(id);
+                        self.restart_peer(id, Notification::cease(6, ""));
+                        continue;
+                    }
+                    for f in FAMILIES {
+                        let (Some(a), Some(b)) = (&old.af[f as usize], &c.af[f as usize]) else { continue };
+                        let policy = policies_changed && b.has_in_policy();
+                        let ebgp_policy = was.ebgp_requires_policy != conf.ebgp_requires_policy && !b.has_in_policy();
+                        if policy || ebgp_policy || a.inbound_differs(b) {
+                            self.soft_in(id, f);
+                        }
+                    }
+                }
+            }
+        }
+        let dynamic: Vec<_> = self.live_peers().filter(|p| p.inst == i && p.conf.dynamic).map(|p| p.id).collect();
+        for id in dynamic {
+            let g = self.peer(id).conf.group.clone().unwrap_or_default();
+            if !conf.groups.contains_key(&g) || !conf.listen_ranges.iter().any(|(r, n)| *n == g && r.contains_addr(self.peer(id).conf.addr)) {
+                self.remove_peer(id);
+            }
+        }
+    }
+
+    fn add_peer(&mut self, i: usize, c: PeerConf) -> Option<PeerId> {
+        let kind = kind_of(&self.insts[i].conf, &c);
+        let id = match (1..self.peers.len()).find(|&x| self.peers[x].is_none()) {
+            Some(x) => x,
+            None if self.peers.len() < u16::MAX as usize => {
+                self.peers.push(None);
+                self.peers.len() - 1
+            }
+            None => return None,
+        } as PeerId;
+        self.by_addr.insert((i, c.addr), id);
+        self.peers[id as usize] = Some(Peer {
+            id,
+            inst: i,
+            kind,
+            epoch: 0,
+            sess: None,
+            remote_as: match c.remote_as { RemoteAs::As(a) => a, _ => 0 },
+            conf: c,
+            remote_id: [0; 4],
+            count: Default::default(),
+            stats: Arc::default(),
+            last_reset: None,
+            flaps: 0,
+            gr_until: None,
+            llgr: Default::default(),
+            gr_cap: vec![],
+            llgr_cap: vec![],
+            held: None,
+            orf: Default::default(),
+            warned: false,
+            errors: 0,
+        });
+        self.start_peer(id);
+        Some(id)
+    }
+
+    fn start_peer(&mut self, id: PeerId) {
+        let p = self.peer(id);
+        let inst = &self.insts[p.inst];
+        if p.conf.shutdown.is_some() || inst.conf.shutdown || !inst.vrf_ready || p.held.is_some() {
+            return;
+        }
+        let sess = Box::new(self.session_conf(p.inst, &p.conf, p.kind));
+        let _ = self.ctl.send(Ctl::Start { peer: id, conf: Box::new(p.conf.clone()), sess, stats: p.stats.clone() });
+    }
+
+    fn restart_peer(&mut self, id: PeerId, why: Notification) {
+        if self.peer(id).sess.is_some() {
+            let w = match &self.peer(id).conf.shutdown {
+                Some(m) => Notification::cease(2, m),
+                None => why.clone(),
+            };
+            self.down(id, Down::Sent(w));
+        }
+        let why = match &self.peer(id).conf.shutdown {
+            Some(m) => Notification::cease(2, m),
+            None => why,
+        };
+        let _ = self.ctl.send(Ctl::Stop { peer: id, why, remove: false });
+        self.start_peer(id);
+    }
+
+    fn held_clear(&mut self, id: PeerId) {
+        self.peer_mut(id).held = None;
+        self.peer_mut(id).warned = false;
+    }
+
+    fn remove_peer(&mut self, id: PeerId) {
+        self.down(id, Down::Sent(Notification::cease(3, "")));
+        self.purge(id, None, |_| true);
+        let _ = self.ctl.send(Ctl::Stop { peer: id, why: Notification::cease(3, ""), remove: true });
+        let p = self.peers[id as usize].take().expect("live peer");
+        self.by_addr.remove(&(p.inst, p.conf.addr));
+    }
+
+    fn dynamic(&mut self, vrf: Option<String>, addr: IpAddr) -> bool {
+        let Some(i) = self.insts.iter().position(|x| x.conf.vrf == vrf) else { return false };
+        if self.by_addr.contains_key(&(i, addr)) {
+            return true;
+        }
+        let c = &self.insts[i].conf;
+        let n = self.live_peers().filter(|p| p.inst == i && p.conf.dynamic).count();
+        let Some((_, g)) = c.listen_ranges.iter().filter(|(r, _)| r.contains_addr(addr)).max_by_key(|(r, _)| r.len) else {
+            return false;
+        };
+        let (Some(t), true) = (c.groups.get(g), n < c.listen_limit) else { return false };
+        let mut t = t.clone();
+        t.addr = addr;
+        t.dynamic = true;
+        t.passive = true;
+        t.group = Some(g.clone());
+        self.add_peer(i, t).is_some()
+    }
+
+    // ---- sessions ------------------------------------------------------
+
+    fn established(&mut self, id: PeerId, epoch: u32, neg: Negotiated, local: SocketAddr, remote: SocketAddr, out: Outbox) {
+        let Some(p) = self.peers[id as usize].as_mut() else { return };
+        if p.sess.is_some() {
+            self.down(id, Down::Lost("replaced by a new connection"));
+        }
+        let p = self.peers[id as usize].as_mut().unwrap();
+        p.epoch = epoch;
+        p.remote_as = neg.remote_as;
+        p.remote_id = neg.remote_id;
+        p.orf = Default::default();
+        for c in &mut p.count {
+            c.eor = false;
+        }
+        // Families the peer did not keep forwarding for lose their stale paths.
+        let drop: Vec<Family> = FAMILIES
+            .iter()
+            .copied()
+            .filter(|f| !neg.gr.as_ref().is_some_and(|g| g.families.contains(&(*f, true))) || !neg.families.contains(f))
+            .collect();
+        let stale = p.gr_until.take().is_some() || p.llgr.iter().any(|l| l.is_some());
+        p.gr_cap = neg.gr.iter().flat_map(|g| &g.families).map(|f| f.0).collect();
+        p.llgr_cap = neg.llgr.clone();
+        let inst = p.inst;
+        let fams = neg.families.clone();
+        let refresh = neg.refresh;
+        p.sess = Some(Session { neg, local, remote, out, since: Instant::now() });
+        if stale {
+            for f in drop {
+                self.purge(id, Some(f), |x| x.flags & (P_STALE | P_LLGR) != 0);
+                self.peer_mut(id).llgr[f as usize] = None;
+            }
+            // The rest waits for End-of-RIB, but not forever.
+            let t = self.insts[inst].conf.gr_stale_time as u64;
+            self.peer_mut(id).gr_until = Some(Instant::now() + Duration::from_secs(t));
+        }
+        for f in fams {
+            self.tab(inst, f);
+            if self.peer(id).af(f).is_some_and(|a| a.orf_send) && refresh {
+                self.send_orf(id, f);
+            }
+            self.join_group(id, f);
+        }
+        self.mark();
+    }
+
+    fn down(&mut self, id: PeerId, why: Down) {
+        let p = self.peer_mut(id);
+        let Some(s) = p.sess.take() else { return };
+        p.flaps += 1;
+        p.last_reset = Some(match &why {
+            Down::Sent(n) => format!("notification sent: {n}"),
+            Down::Received(n) => format!("notification received: {n}"),
+            Down::Lost(w) => w.to_string(),
+        });
+        if let Down::Sent(n) = &why {
+            s.out.send(Out::Close(n.clone()));
+        }
+        let inst = p.inst;
+        let conf = &self.insts[inst].conf;
+        let nbit = s.neg.gr.as_ref().is_some_and(|g| g.notification);
+        let keep = match &why {
+            Down::Lost(_) => true,
+            // RFC 8538: with the N bit, only a hard reset flushes.
+            Down::Sent(n) | Down::Received(n) => nbit && !(n.code == 6 && matches!(n.sub, 2 | 3 | 9)) && matches!(why, Down::Received(_)) || nbit && n.code == 4,
+        } && !conf.gr_disable
+            && self.peer(id).conf.graceful_restart != Some(GrMode::Disable);
+        let time = s.neg.gr.as_ref().map_or(0, |g| g.time);
+        for f in s.neg.families.iter().copied() {
+            self.leave_groups(id, f);
+            let gr = keep && time > 0 && self.peer(id).gr_cap.contains(&f);
+            let ll = keep && self.llgr_time(id, f).is_some();
+            if gr || ll {
+                self.flag_paths(id, f, P_STALE, 0);
+                if !gr {
+                    self.enter_llgr(id, f);
+                }
+            } else {
+                self.purge(id, Some(f), |_| true);
+            }
+        }
+        if keep && time > 0 && !self.peer(id).gr_cap.is_empty() {
+            self.peer_mut(id).gr_until = Some(Instant::now() + Duration::from_secs(time as u64));
+        }
+        if self.peer(id).conf.dynamic && self.peer(id).gr_until.is_none() {
+            // Dynamic neighbours exist only while connected.
+            self.purge(id, None, |_| true);
+            let _ = self.ctl.send(Ctl::Stop { peer: id, why: Notification::cease(3, ""), remove: true });
+            let p = self.peers[id as usize].take().unwrap();
+            self.by_addr.remove(&(p.inst, p.conf.addr));
+        }
+        self.mark();
+    }
+
+    fn llgr_time(&self, id: PeerId, f: Family) -> Option<u32> {
+        let p = self.peer(id);
+        let local = self.insts[p.inst].conf.llgr_stale_time;
+        p.llgr_cap.iter().find(|x| x.0 == f).map(|x| x.2.min(local)).filter(|t| *t > 0)
+    }
+
+    fn enter_llgr(&mut self, id: PeerId, f: Family) {
+        let Some(t) = self.llgr_time(id, f) else { return };
+        let no: HashSet<AttrId> = self.store.iter().filter(|(_, e)| e.attrs.has_community(attr::C_NO_LLGR)).map(|x| x.0).collect();
+        self.purge(id, Some(f), |p| no.contains(&p.attr));
+        self.flag_paths(id, f, P_LLGR | P_STALE, 0);
+        self.peer_mut(id).llgr[f as usize] = Some(Instant::now() + Duration::from_secs(t as u64));
+    }
+
+    /// Set and clear flags on all paths of a peer in one family.
+    fn flag_paths(&mut self, id: PeerId, f: Family, set: u16, clear: u16) {
+        let inst = self.peer(id).inst;
+        let Some(tab) = self.insts[inst].tabs[f as usize].as_mut() else { return };
+        for d in 0..tab.t.slots() as u32 {
+            let mut hit = false;
+            for p in tab.t.paths_mut(d) {
+                if p.peer == id && (p.flags | set) & !clear != p.flags {
+                    p.flags = (p.flags | set) & !clear;
+                    hit = true;
+                }
+            }
+            if hit {
+                tab.touch(d, true);
+            }
+        }
+        self.mark();
+    }
+
+    /// Remove a peer's paths that satisfy `which`.
+    fn purge(&mut self, id: PeerId, fam: Option<Family>, which: impl Fn(&Path) -> bool) {
+        let inst = self.peer(id).inst;
+        for f in FAMILIES {
+            if fam.is_some_and(|x| x != f) || self.peer(id).count[f as usize].paths == 0 {
+                continue;
+            }
+            for d in 0..self.insts[inst].tabs[f as usize].as_ref().map_or(0, |t| t.t.slots() as u32) {
+                loop {
+                    let tab = self.insts[inst].tabs[f as usize].as_mut().unwrap();
+                    let Some(i) = tab.t.paths(d).iter().position(|p| p.peer == id && which(p)) else { break };
+                    self.drop_path(inst, f, d, i);
+                }
+            }
+        }
+        self.mark();
+    }
+
+    /// Remove one path and everything that hangs on it.
+    fn drop_path(&mut self, inst: usize, f: Family, d: DestId, i: usize) {
+        let tab = self.insts[inst].tabs[f as usize].as_mut().unwrap();
+        let was_best = tab.t.dest(d).best as usize == i;
+        let p = tab.t.remove_path(d, i);
+        tab.touch(d, was_best);
+        let pre = if tab.pre.is_empty() { None } else { tab.pre.remove(&(d, p.peer, p.path_id)) };
+        if p.peer != LOCAL {
+            if let Some(x) = self.peers[p.peer as usize].as_mut() {
+                let c = &mut x.count[f as usize];
+                c.paths -= 1;
+                if p.flags & P_FILTERED != 0 {
+                    c.filtered -= 1;
+                }
+            }
+        }
+        self.release(p.attr, 1);
+        if let Some(a) = pre {
+            self.release(a, 1);
+        }
+    }
+
+    fn release(&mut self, a: AttrId, n: u32) {
+        if let Some((nh, _)) = self.store.release(a, n) {
+            if nh != NO_NH {
+                self.nh_release(nh);
+            }
+        }
+    }
+
+    // ---- next hops -----------------------------------------------------
+
+    /// Attach next hop tracking to a freshly interned attribute set.
+    fn attach_nh(&mut self, a: AttrId) {
+        let e = self.store.get(a);
+        if e.nh != NO_NH || !e.attrs.has(attr::F_NEXTHOP) {
+            return;
+        }
+        let key = (e.attrs.scope, e.attrs.nexthop);
+        let i = match self.nhs.map.get(&key) {
+            Some(&i) => i,
+            None => {
+                let tracked = self.rib.is_some();
+                let n = Nh { inst: key.0, addr: key.1, refs: 0, ok: !tracked, connected: !tracked, metric: 0 };
+                let i = match self.nhs.free.pop() {
+                    Some(i) => {
+                        self.nhs.list[i as usize] = n;
+                        i
+                    }
+                    None => {
+                        self.nhs.list.push(n);
+                        self.nhs.list.len() as u32 - 1
+                    }
+                };
+                self.nhs.map.insert(key, i);
+                if let Some(r) = &self.rib {
+                    let _ = r.track_nexthop(self.insts[key.0 as usize].vrf, key.1);
+                }
+                i
+            }
+        };
+        self.nhs.list[i as usize].refs += 1;
+        self.store.set_nh(a, i);
+    }
+
+    fn nh_release(&mut self, i: u32) {
+        let n = &mut self.nhs.list[i as usize];
+        n.refs -= 1;
+        if n.refs == 0 {
+            self.nhs.map.remove(&(n.inst, n.addr));
+            self.nhs.free.push(i);
+            if let Some(r) = &self.rib {
+                let _ = r.untrack_nexthop(self.insts[n.inst as usize].vrf, n.addr);
+            }
+        }
+    }
+
+    fn rib_event(&mut self, ev: RibEvent) {
+        match ev {
+            RibEvent::NextHop(s) => {
+                for i in 0..self.insts.len() {
+                    if self.insts[i].vrf != s.vrf {
+                        continue;
+                    }
+                    let Some(&n) = self.nhs.map.get(&(i as u16, s.addr)) else { continue };
+                    let e = &mut self.nhs.list[n as usize];
+                    if (e.ok, e.connected, e.metric) != (s.reachable, s.connected, s.metric) {
+                        (e.ok, e.connected, e.metric) = (s.reachable, s.connected, s.metric);
+                        self.redecide_where(i, |st, p| p.peer != LOCAL && st.get(p.attr).nh == n);
+                    }
+                }
+            }
+            RibEvent::Interface(info) => {
+                let was = self.ifaces.insert(info.ifindex, info.clone());
+                let down = was.is_some_and(|w| w.oper_up) && !info.oper_up;
+                if down {
+                    self.fast_failover(&info);
+                }
+            }
+            RibEvent::InterfaceGone { ifindex, .. } => {
+                if let Some(i) = self.ifaces.remove(&ifindex) {
+                    self.fast_failover(&i);
+                }
+            }
+            RibEvent::Vrf(v) => {
+                self.vrfs.insert(v.name.clone(), v);
+                for i in 0..self.insts.len() {
+                    let was = (self.insts[i].vrf, self.insts[i].vrf_ready);
+                    self.pick_vrf(i);
+                    let rid = self.pick_router_id(i);
+                    if was != (self.insts[i].vrf, self.insts[i].vrf_ready) || rid {
+                        if was.0 != self.insts[i].vrf {
+                            self.retrack(i);
+                        }
+                        let ids: Vec<_> = self.live_peers().filter(|p| p.inst == i).map(|p| p.id).collect();
+                        for id in ids {
+                            self.restart_peer(id, Notification::cease(6, ""));
+                        }
+                    }
+                }
+            }
+            RibEvent::VrfGone { name, .. } => {
+                self.vrfs.remove(&name);
+                for i in 0..self.insts.len() {
+                    if self.insts[i].conf.vrf.as_deref() == Some(&name) {
+                        self.insts[i].vrf_ready = false;
+                        let ids: Vec<_> = self.live_peers().filter(|p| p.inst == i).map(|p| p.id).collect();
+                        for id in ids {
+                            self.restart_peer(id, Notification::cease(6, ""));
+                        }
+                    }
+                }
+            }
+            RibEvent::Redistribute { vrf, routes } => {
+                for i in 0..self.insts.len() {
+                    if self.insts[i].vrf != vrf || !self.insts[i].vrf_ready {
+                        continue;
+                    }
+                    for r in &routes {
+                        let Some(p) = Prefix::new(r.prefix.addr(), r.prefix.len()) else { continue };
+                        match &r.route {
+                            Some(a) => {
+                                let gw = a.group.nexthops().iter().find_map(|n| n.gateway);
+                                self.insts[i].rib_routes.insert(p, (r.proto, a.metric, gw));
+                            }
+                            None => {
+                                self.insts[i].rib_routes.remove(&p);
+                            }
+                        }
+                        self.sync_rib_route(i, p);
+                    }
+                }
+            }
+            RibEvent::FibResult { vrf, installed, .. } => {
+                for i in 0..self.insts.len() {
+                    if self.insts[i].vrf != vrf || !self.insts[i].conf.suppress_fib_pending {
+                        continue;
+                    }
+                    for p in &installed {
+                        let f = if p.is_ipv6() { Family::V6Unicast } else { Family::V4Unicast };
+                        let Some(q) = Prefix::new(p.addr(), p.len()) else { continue };
+                        if let Some(tab) = self.insts[i].tabs[f as usize].as_mut() {
+                            if let Some(d) = tab.t.find_prefix(&q) {
+                                let x = tab.t.dest_mut(d);
+                                if x.flags & D_INSTALLED == 0 {
+                                    x.flags |= D_INSTALLED;
+                                    tab.advertise(d);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.mark();
+    }
+
+    /// The VRF got a new kernel id: track next hops and install routes again.
+    fn retrack(&mut self, i: usize) {
+        if let Some(r) = &self.rib {
+            for n in &self.nhs.list {
+                if n.refs > 0 && n.inst as usize == i {
+                    let _ = r.track_nexthop(self.insts[i].vrf, n.addr);
+                }
+            }
+        }
+        for tab in self.insts[i].tabs.iter_mut().flatten() {
+            for d in 0..tab.t.slots() as u32 {
+                let x = tab.t.dest_mut(d);
+                if x.fib != 0 {
+                    self.fibs.release(x.fib);
+                    x.fib = 0;
+                }
+            }
+        }
+        self.redecide(i);
+    }
+
+    /// Drop single-hop eBGP sessions on an interface that went down.
+    fn fast_failover(&mut self, info: &rib_api::InterfaceInfo) {
+        let ids: Vec<PeerId> = self
+            .live_peers()
+            .filter(|p| {
+                p.kind == PeerKind::Ebgp
+                    && p.conf.ebgp_multihop.is_none()
+                    && self.insts[p.inst].conf.fast_external_failover
+                    && p.sess.as_ref().is_some_and(|s| info.addrs.iter().any(|a| a.addr == s.local.ip()))
+            })
+            .map(|p| p.id)
+            .collect();
+        for id in ids {
+            self.down(id, Down::Lost("interface down"));
+            if self.peers[id as usize].is_some() {
+                let _ = self.ctl.send(Ctl::Stop { peer: id, why: Notification::cease(6, ""), remove: false });
+                self.start_peer(id);
+            }
+        }
+    }
+
+    fn subscribe(&self) {
+        let Some(r) = &self.rib else { return };
+        use rib_api::Proto::*;
+        let mut protos: Vec<rib_api::Proto> = vec![];
+        let mut fib = false;
+        for i in &self.insts {
+            fib |= i.conf.suppress_fib_pending;
+            for a in &i.conf.af {
+                if !a.networks.is_empty() && i.conf.import_check {
+                    protos.extend([Kernel, Connected, Static, Ospf, Ospf6, Isis, Rip, Ripng, Eigrp, Babel]);
+                }
+                protos.extend(a.redistribute.iter().filter_map(|x| rib_api::Proto::ALL.into_iter().find(|p| p.name() == x.0)));
+            }
+        }
+        protos.sort_unstable();
+        protos.dedup();
+        let _ = r.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, redistribute: protos, fib_results: fib });
+    }
+
+    // ---- decision process ----------------------------------------------
+
+    fn redecide(&mut self, i: usize) {
+        self.redecide_where(i, |_, _| true);
+        for tab in self.insts[i].tabs.iter_mut().flatten() {
+            for d in 0..tab.t.slots() as u32 {
+                if tab.t.used(d) {
+                    tab.touch(d, true);
+                }
+            }
+        }
+    }
+
+    fn redecide_where(&mut self, i: usize, f: impl Fn(&AttrStore, &Path) -> bool) {
+        for tab in self.insts[i].tabs.iter_mut().flatten() {
+            for d in 0..tab.t.slots() as u32 {
+                if tab.t.paths(d).iter().any(|p| f(&self.store, p)) {
+                    tab.touch(d, false);
+                }
+            }
+        }
+        self.mark();
+    }
+
+    /// Run the decision process and the update groups until nothing is pending.
+    pub fn settle(&mut self, idle: bool) {
+        self.dirty_since = None;
+        for _ in 0..8 {
+            let mut again = false;
+            for i in 0..self.insts.len() {
+                for f in FAMILIES {
+                    if self.insts[i].tabs[f as usize].as_ref().is_some_and(|t| !t.dirty.is_empty()) {
+                        self.decide(i, f);
+                        again = true;
+                    }
+                }
+            }
+            for i in 0..self.insts.len() {
+                again |= self.update_aggregates(i);
+            }
+            if !again {
+                break;
+            }
+        }
+        self.flush_groups(idle);
+    }
+
+    fn decide(&mut self, i: usize, f: Family) {
+        let mut tab = self.insts[i].tabs[f as usize].take().unwrap();
+        let dirty = std::mem::take(&mut tab.dirty);
+        let conf = &self.insts[i].conf;
+        let af = &conf.af[f as usize];
+        let max = (af.max_paths.unwrap_or(1), af.max_paths_ibgp.unwrap_or(1));
+        let vpn_src = matches!(f, Family::V4Unicast | Family::V6Unicast) && self.exports(i, f);
+        let vpn_dst = f.vpn() && conf.vrf.is_none() && self.insts.iter().any(|x| self.imports(x, f));
+        let to_fib = self.fib_tx.is_some() && matches!(f, Family::V4Unicast | Family::V6Unicast) && self.insts[i].vrf_ready;
+        let mut leaks = vec![];
+        let mut multi = vec![];
+        let infos: Vec<PeerInfo> = self.peers.iter().map(|p| p.as_ref().map_or(decision::LOCAL_PEER, |p| p.info())).collect();
+        // Single-hop eBGP requires a connected next hop.
+        let need_conn: Vec<bool> = self.peers.iter().map(|p| p.as_ref().is_some_and(|p| {
+            p.kind == PeerKind::Ebgp && p.conf.ebgp_multihop.is_none() && p.conf.ttl_security.is_none() && !p.conf.disable_connected_check
+        })).collect();
+        let nhs = &self.nhs.list;
+        let peers = |p: PeerId| infos[p as usize];
+        let nexthop = |p: &Path, e: &crate::store::Entry| {
+            match nhs.get(e.nh as usize) {
+                _ if f.flowspec() || f == Family::LinkState => (true, 0),
+                Some(n) => (n.ok && (n.connected || !need_conn[p.peer as usize]), n.metric),
+                None => (false, 0),
+            }
+        };
+        let cx = decision::Ctx { conf, store: &self.store, peers: &peers, nexthop: &nexthop };
+        let mut changes: Vec<DestId> = Vec::with_capacity(if to_fib { dirty.len() } else { 0 });
+        for d in dirty {
+            let x = tab.t.dest_mut(d);
+            let touched = x.flags & D_BESTMOD != 0;
+            x.flags &= !(D_DIRTY | D_BESTMOD);
+            let was = x.best;
+            let n = tab.t.paths(d).len();
+            if n == 0 {
+                tab.reap.push(d);
+            }
+            let s = decision::select(&cx, tab.t.paths(d), (was != NO_BEST).then_some(was as usize), max, &mut multi);
+            let best = s.best.map_or(NO_BEST, |b| b as u16);
+            tab.t.dest_mut(d).best = best;
+            let mut multi_changed = false;
+            if max.0 > 1 || max.1 > 1 {
+                for (k, p) in tab.t.paths_mut(d).iter_mut().enumerate() {
+                    let fl = if multi.contains(&k) { p.flags | P_MULTIPATH } else { p.flags & !P_MULTIPATH };
+                    multi_changed |= fl != p.flags || p.flags & P_MULTIPATH != 0;
+                    p.flags = fl;
+                }
+            }
+            let changed = touched || best != was;
+            if changed || multi_changed {
+                tab.version += 1;
+                if to_fib {
+                    changes.push(d);
+                }
+                if vpn_src || vpn_dst {
+                    leaks.push(d);
+                }
+            }
+            if !tab.aggs.is_empty() {
+                let has = best != NO_BEST && tab.t.paths(d)[best as usize].path_id != PID_AGGREGATE;
+                tab.agg_track(d, has, changed);
+            }
+            for g in &mut tab.groups {
+                if changed || g.all_paths() {
+                    g.mark(d);
+                }
+            }
+        }
+        for d in changes {
+            self.fib_update(i, f, &mut tab, d);
+        }
+        if let (Some(tx), Some((b, _))) = (&self.fib_tx, tab.fib_batch.take()) {
+            if !b.is_empty() {
+                let _ = tx.send(b);
+            }
+        }
+        self.insts[i].tabs[f as usize] = Some(tab);
+        if vpn_src {
+            self.leak_export(i, f, &leaks);
+        }
+        if vpn_dst {
+            self.leak_import(i, f, &leaks);
+        }
+        self.mark();
+    }
+
+    /// Bring the RIB in line with the selected path(s) of one destination.
+    fn fib_update(&mut self, i: usize, f: Family, tab: &mut Tab, d: DestId) {
+        let inst = &self.insts[i];
+        let set = tab.t.best(d).copied().and_then(|b| self.route_attrs(i, f, tab, d, &b));
+        let old = tab.t.dest(d).fib;
+        let new = match set {
+            Some(a) => self.fibs.get(a),
+            None => 0,
+        };
+        if new == old {
+            return;
+        }
+        if new != 0 {
+            self.fibs.retain(new);
+        }
+        if old != 0 {
+            self.fibs.release(old);
+        }
+        let x = tab.t.dest_mut(d);
+        x.fib = new;
+        if old == 0 || new == 0 {
+            x.flags &= !D_INSTALLED;
+        }
+        let Some(p) = tab.t.key(d).prefix(f) else { return };
+        let q = rib_api::Prefix::new(p.addr, p.len);
+        let vrf = inst.vrf;
+        let (b, refs) = tab.fib_batch.get_or_insert_with(|| (RouteBatch::with_capacity(vrf, 4096), HashMap::new()));
+        if new == 0 {
+            b.withdraw(q);
+        } else {
+            let list = &self.fibs.list;
+            let r = *refs.entry(new).or_insert_with(|| b.attrs(list[new as usize].0.clone().unwrap()));
+            b.add(q, r);
+        }
+        if b.len() >= 8192 {
+            let (b, _) = tab.fib_batch.take().unwrap();
+            if let Some(tx) = &self.fib_tx {
+                let _ = tx.send(b);
+            }
+        }
+    }
+
+    fn route_attrs(&self, i: usize, f: Family, tab: &Tab, d: DestId, b: &Path) -> Option<RouteAttrs> {
+        let conf = &self.insts[i].conf;
+        let af = &conf.af[f as usize];
+        let e = self.store.get(b.attr);
+        if b.peer == LOCAL {
+            // Networks and redistributed routes are in the RIB already.
+            if b.path_id == PID_AGGREGATE {
+                return Some(RouteAttrs::new(NextHopGroup::new(vec![NextHop::blackhole()], false), af.distance.map_or(200, |x| x.2)));
+            }
+            if b.path_id < PID_IMPORT {
+                return None;
+            }
+        }
+        let ebgp = b.peer != LOCAL && self.peer(b.peer).kind == PeerKind::Ebgp;
+        let multihop = b.peer == LOCAL || !ebgp || self.peer(b.peer).conf.ebgp_multihop.is_some();
+        let mut dist = match (af.distance, ebgp) {
+            (Some((e, _, _)), true) => e,
+            (Some((_, i, _)), false) => i,
+            (None, true) => 20,
+            (None, false) => 200,
+        };
+        let mut a = e.attrs.clone();
+        if let Some(m) = &af.table_map {
+            let mut c = crate::policy::RmCtx::default();
+            c.set_key(f, tab.t.key(d));
+            if !self.conf.policies.run(m, &mut a, &mut c) {
+                return None;
+            }
+            dist = c.distance.unwrap_or(dist);
+        }
+        let hop = |a: &Attrs, p: &Path| -> NextHop {
+            let ll = a.x().nh_ll.map(Ipv6Addr::from);
+            let mut n = NextHop::gateway(ll.map_or(a.nexthop, IpAddr::V6));
+            if ll.is_some() || matches!(a.nexthop, IpAddr::V6(x) if x.segments()[0] & 0xffc0 == 0xfe80) {
+                let local = self.peers[p.peer as usize].as_ref().and_then(|p| p.sess.as_ref()).map(|s| s.local);
+                n.ifindex = local.and_then(|l| self.ifindex_of(l.ip())).unwrap_or(0);
+                if n.ifindex == 0 {
+                    n.gateway = Some(a.nexthop);
+                }
+            }
+            if a.scope as usize != i {
+                n.vrf = Some(self.insts[a.scope as usize].vrf);
+            }
+            n
+        };
+        let mut hops = vec![hop(&a, b)];
+        for p in tab.t.paths(d).iter().filter(|p| p.flags & P_MULTIPATH != 0) {
+            hops.push(hop(&self.store.get(p.attr).attrs, p));
+        }
+        if hops.len() > 1 {
+            // Weighted ECMP when every path carries a link bandwidth.
+            let ids: Vec<AttrId> = std::iter::once(b.attr)
+                .chain(tab.t.paths(d).iter().filter(|p| p.flags & P_MULTIPATH != 0).map(|p| p.attr))
+                .collect();
+            let bw: Option<Vec<f32>> = ids.iter().map(|x| attr::link_bandwidth(&self.store.get(*x).attrs)).collect();
+            if let Some(bw) = bw {
+                let m = bw.iter().cloned().fold(1.0f32, f32::max);
+                for (h, w) in hops.iter_mut().zip(bw) {
+                    h.weight = ((w / m * 100.0).round() as u32).clamp(1, 255) as u8;
+                }
+            }
+        }
+        let mut r = RouteAttrs::new(NextHopGroup::new(hops, multihop), dist);
+        r.metric = if a.has(attr::F_MED) { a.med } else { 0 };
+        r.tag = a.x().tag;
+        Some(r)
+    }
+
+    fn ifindex_of(&self, a: IpAddr) -> Option<u32> {
+        self.ifaces.values().find(|i| i.addrs.iter().any(|x| x.addr == a)).map(|i| i.ifindex)
+    }
+
+    // ---- timers --------------------------------------------------------
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let ids: Vec<PeerId> = self.live_peers().map(|p| p.id).collect();
+        for id in ids {
+            let p = self.peer(id);
+            if p.gr_until.is_some_and(|t| t <= now) {
+                let up = p.sess.is_some();
+                self.peer_mut(id).gr_until = None;
+                for f in FAMILIES {
+                    if !up && self.llgr_time(id, f).is_some() && self.peer(id).count[f as usize].paths > 0 {
+                        self.enter_llgr(id, f);
+                    } else {
+                        self.purge(id, Some(f), |x| x.flags & P_STALE != 0 && x.flags & P_LLGR == 0);
+                    }
+                }
+                if self.peer(id).conf.dynamic && !up {
+                    self.remove_peer(id);
+                    continue;
+                }
+            }
+            for f in FAMILIES {
+                if self.peer(id).llgr[f as usize].is_some_and(|t| t <= now) {
+                    self.peer_mut(id).llgr[f as usize] = None;
+                    self.purge(id, Some(f), |x| x.flags & P_LLGR != 0);
+                }
+            }
+            if matches!(self.peer(id).held, Some(Some(t)) if t <= now) {
+                self.held_clear(id);
+                self.start_peer(id);
+            }
+        }
+        for i in 0..self.insts.len() {
+            if let Some(t) = self.insts[i].hold_until {
+                if t <= now || self.initial_sync_done(i) {
+                    self.insts[i].hold_until = None;
+                    self.mark();
+                }
+            }
+        }
+        self.damp_tick();
+        self.conditional_tick();
+        let paused = self.insts.iter().flat_map(|i| i.tabs.iter().flatten()).any(|t| t.groups.iter().any(|g| g.pending()));
+        if paused {
+            self.mark();
+        }
+        if self.dirty_since.is_none() {
+            self.store.shrink();
+        }
+    }
+
+    /// All configured neighbours have sent End-of-RIB for all families.
+    fn initial_sync_done(&self, i: usize) -> bool {
+        let mut any = false;
+        let ok = self.live_peers().filter(|p| p.inst == i && p.conf.shutdown.is_none()).all(|p| {
+            any = true;
+            p.sess.as_ref().is_some_and(|s| s.neg.families.iter().all(|f| p.count[*f as usize].eor))
+        });
+        any && ok
+    }
+
+    fn send(&self, id: PeerId, o: Out) {
+        if let Some(s) = &self.peer(id).sess {
+            s.out.send(o);
+        }
+    }
+
+    pub fn send_eor(&self, id: PeerId, f: Family) {
+        self.send(id, Out::Own(end_of_rib(f)));
+    }
+
+    fn send_refresh(&self, id: PeerId, f: Family) {
+        self.send(id, Out::Own(wire::route_refresh(f, 0)));
+    }
+}
+
+impl Tab {
+    /// Queue `d` for the decision process. `best`: the best path itself changed.
+    #[inline]
+    fn touch(&mut self, d: DestId, best: bool) {
+        let x = self.t.dest_mut(d);
+        if best {
+            x.flags |= D_BESTMOD;
+        }
+        if x.flags & D_DIRTY == 0 {
+            x.flags |= D_DIRTY;
+            self.dirty.push(d);
+        }
+    }
+    /// Re-evaluate advertisement of `d` in all groups.
+    fn advertise(&mut self, d: DestId) {
+        for g in &mut self.groups {
+            g.mark(d);
+        }
+    }
+    pub fn lookup_key(&self, k: KeyRef<'_>) -> Option<DestId> {
+        self.t.find(k)
+    }
+}
+
+pub fn kind_of(n: &Instance, c: &PeerConf) -> PeerKind {
+    match c.remote_as {
+        RemoteAs::Internal => PeerKind::Ibgp,
+        RemoteAs::External => PeerKind::Ebgp,
+        RemoteAs::As(a) if a == n.asn || c.local_as.as_ref().is_some_and(|l| l.asn == a) => PeerKind::Ibgp,
+        RemoteAs::As(a) if n.confed_id.is_some() && n.confed_peers.contains(&a) => PeerKind::Confed,
+        RemoteAs::As(_) => PeerKind::Ebgp,
+    }
+}
+
+/// Address of the default route's interface; used without a RIB.
+fn default_router_id() -> Ipv4Addr {
+    let a = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| {
+        s.connect("192.0.2.1:9")?;
+        s.local_addr()
+    });
+    match a {
+        Ok(SocketAddr::V4(a)) if !a.ip().is_unspecified() => *a.ip(),
+        _ => Ipv4Addr::new(127, 0, 0, 1),
+    }
+}

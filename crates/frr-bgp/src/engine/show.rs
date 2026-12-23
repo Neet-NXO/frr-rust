@@ -1,0 +1,414 @@
+//! Operational commands.
+
+use super::*;
+use crate::config::family;
+use crate::wire::aspath;
+use serde_json::json;
+use std::fmt::Write;
+
+fn uptime(s: u64) -> String {
+    match s {
+        0..=86_399 => format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60),
+        86_400..=604_799 => format!("{}d{:02}h{:02}m", s / 86400, s / 3600 % 24, s / 60 % 60),
+        _ => format!("{}w{}d{:02}h", s / 604800, s / 86400 % 7, s / 3600 % 24),
+    }
+}
+
+impl Engine {
+    /// Execute one operational or configuration command.
+    pub(super) fn command(&mut self, line: &str) -> String {
+        if let Some(text) = line.strip_prefix("configure\n") {
+            return match self.configure(text) {
+                Ok(w) => w.iter().map(|w| format!("% not supported, ignored: {w}\n")).collect(),
+                Err(e) => format!("% {e}\n"),
+            };
+        }
+        let mut t: Vec<&str> = line.split_whitespace().collect();
+        let js = t.last() == Some(&"json");
+        if js {
+            t.pop();
+        }
+        match t[..] {
+            ["show", "running-config"] => self.tree.to_text(),
+            ["show", "memory"] | ["show", "bgp", "memory"] => self.show_memory(js),
+            ["show", "rpki", "prefix-table"] => format!("{} VRPs\n", self.vrps.len()),
+            ["show", "bgp" | "ip", ref r @ ..] => {
+                let r = if t[1] == "ip" { r.get(1..).unwrap_or(&[]) } else { r };
+                self.show_bgp(r, js)
+            }
+            ["clear", "bgp" | "ip", ref r @ ..] => {
+                let r = if t[1] == "ip" { r.get(1..).unwrap_or(&[]) } else { r };
+                self.clear(r)
+            }
+            _ => "% Unknown command\n".into(),
+        }
+    }
+
+    fn show_bgp(&self, mut r: &[&str], js: bool) -> String {
+        let mut inst = 0;
+        if let ["vrf" | "view", v, rest @ ..] = r {
+            let v = if *v == "default" { None } else { Some(v.to_string()) };
+            match self.insts.iter().position(|i| i.conf.vrf == v) {
+                Some(i) => inst = i,
+                None => return "% BGP instance not found\n".into(),
+            }
+            r = rest;
+        }
+        if self.insts.is_empty() {
+            return "% BGP is not configured\n".into();
+        }
+        let mut fam = None;
+        for n in [2, 1] {
+            if r.len() >= n && fam.is_none() {
+                if let Some(f) = family(&r[..n]) {
+                    fam = Some(f);
+                    r = &r[n..];
+                }
+            }
+        }
+        let f = fam.unwrap_or(Family::V4Unicast);
+        match r {
+            ["summary"] => self.show_summary(inst, fam, js),
+            ["neighbors"] | ["neighbor"] => self.live_peers().filter(|p| p.inst == inst).map(|p| self.show_neighbor(p)).collect(),
+            ["neighbors" | "neighbor", a, rest @ ..] => {
+                let Some(p) = a.parse().ok().and_then(|a: IpAddr| self.by_addr.get(&(inst, a))) else {
+                    return "% No such neighbor\n".into();
+                };
+                match rest {
+                    [] => self.show_neighbor(self.peer(*p)),
+                    ["advertised-routes"] => self.show_advertised(inst, f, *p),
+                    ["routes"] | ["received-routes"] | ["filtered-routes"] => {
+                        let want = |x: &Path| x.peer == *p && match rest[0] {
+                            "routes" => x.flags & P_FILTERED == 0,
+                            "filtered-routes" => x.flags & P_FILTERED != 0,
+                            _ => true,
+                        };
+                        self.show_table(inst, f, js, |_, x| want(x))
+                    }
+                    _ => "% Unknown command\n".into(),
+                }
+            }
+            ["update-groups"] => self.show_groups(inst),
+            ["nexthop"] => {
+                let mut o = String::new();
+                for n in self.nhs.list.iter().filter(|n| n.refs > 0 && n.inst as usize == inst) {
+                    let _ = writeln!(o, "{} {} metric {} used by {} attribute sets", n.addr, if n.ok { "valid" } else { "invalid" }, n.metric, n.refs);
+                }
+                o
+            }
+            [] => self.show_table(inst, f, js, |_, _| true),
+            [p, "longer-prefixes"] => match p.parse::<Prefix>() {
+                Ok(q) => self.show_table(inst, f, js, |k, _| k.prefix(f).is_some_and(|x| q.contains(&x))),
+                Err(e) => format!("% {e}\n"),
+            },
+            ["community", c] => match attr::parse_community(c) {
+                Some(c) => self.show_table(inst, f, js, |_, x| self.store.get(x.attr).attrs.has_community(c)),
+                None => "% Bad community\n".into(),
+            },
+            ["regexp", re @ ..] => match crate::policy::cisco_regex(&re.join(" ")) {
+                Ok(re) => self.show_table(inst, f, js, |_, x| re.is_match(&aspath::to_string(&self.store.get(x.attr).attrs.as_path))),
+                Err(e) => format!("% {e}\n"),
+            },
+            [p] => self.show_route(inst, f, p, js),
+            _ => "% Unknown command\n".into(),
+        }
+    }
+
+    pub fn state_name(p: &Peer) -> &'static str {
+        if p.sess.is_some() {
+            "Established"
+        } else if p.conf.shutdown.is_some() {
+            "Idle (Admin)"
+        } else if p.held.is_some() {
+            "Idle (PfxCt)"
+        } else {
+            crate::session::STATES[(p.stats.state.load(Relaxed) as usize).min(4)]
+        }
+    }
+
+    fn show_summary(&self, inst: usize, fam: Option<Family>, js: bool) -> String {
+        let i = &self.insts[inst];
+        let mut o = String::new();
+        let mut all = serde_json::Map::new();
+        for f in FAMILIES {
+            if fam.is_some_and(|x| x != f) {
+                continue;
+            }
+            let peers: Vec<&Peer> = self.live_peers().filter(|p| p.inst == inst && p.af(f).is_some()).collect();
+            if peers.is_empty() {
+                continue;
+            }
+            let tab = i.tabs[f as usize].as_ref();
+            let (n, paths, ver) = tab.map_or((0, 0, 0), |t| (t.t.len(), t.t.path_count(), t.version));
+            let _ = writeln!(o, "{} Summary (VRF {}):", f.name(), i.conf.vrf.as_deref().unwrap_or("default"));
+            let _ = writeln!(o, "BGP router identifier {}, local AS number {}", i.router_id, i.conf.asn);
+            let _ = writeln!(o, "BGP table version {ver}, {n} prefixes, {paths} paths, {} attribute sets", self.store.len());
+            let _ = writeln!(o, "\n{:<24} {:>10} {:>9} {:>9} {:>6} {:>10} {:>12} {:>9}", "Neighbor", "AS", "MsgRcvd", "MsgSent", "OutQ", "Up/Down", "State/PfxRcd", "PfxSnt");
+            let mut m = serde_json::Map::new();
+            for p in peers {
+                let up = p.active(f);
+                let c = p.count[f as usize];
+                let sent = tab.and_then(|t| t.groups.iter().find(|g| g.members.iter().any(|m| m.id == p.id))).map_or(0, |g| g.advertised);
+                let since = p.sess.as_ref().map(|s| uptime(s.since.elapsed().as_secs())).unwrap_or("never".into());
+                let q = p.sess.as_ref().map_or(0, |s| s.out.queued.load(Relaxed));
+                let st = if up { (c.paths - c.filtered).to_string() } else if p.sess.is_some() { "NoNeg".into() } else { Self::state_name(p).to_string() };
+                let (mi, mo) = (p.stats.msg_in.load(Relaxed), p.stats.msg_out.load(Relaxed));
+                let _ = writeln!(o, "{:<24} {:>10} {mi:>9} {mo:>9} {q:>6} {since:>10} {st:>12} {sent:>9}", p.conf.addr.to_string(), p.remote_as);
+                m.insert(p.conf.addr.to_string(), json!({
+                    "remoteAs": p.remote_as, "msgRcvd": mi, "msgSent": mo, "outq": q, "state": Self::state_name(p),
+                    "pfxRcd": c.paths - c.filtered, "pfxFiltered": c.filtered, "pfxSnt": sent, "connectionsDropped": p.flaps,
+                }));
+            }
+            o.push('\n');
+            all.insert(f.name().into(), json!({
+                "routerId": i.router_id.to_string(), "as": i.conf.asn, "tableVersion": ver,
+                "ribCount": n, "pathCount": paths, "peers": m,
+            }));
+        }
+        if js { serde_json::to_string_pretty(&all).unwrap() + "\n" } else { o }
+    }
+
+    fn show_neighbor(&self, p: &Peer) -> String {
+        let mut o = String::new();
+        let i = &self.insts[p.inst];
+        let kind = match p.kind { PeerKind::Ebgp => "external", PeerKind::Ibgp => "internal", PeerKind::Confed => "confed-external" };
+        let _ = writeln!(o, "BGP neighbor is {}, remote AS {}, local AS {}, {kind} link", p.conf.addr, p.remote_as, i.conf.asn);
+        if !p.conf.description.is_empty() {
+            let _ = writeln!(o, "  Description: {}", p.conf.description);
+        }
+        let _ = writeln!(o, "  BGP state = {}", Self::state_name(p));
+        if let Some(s) = &p.sess {
+            let n = &s.neg;
+            let _ = writeln!(o, "  Up for {}, remote router ID {}, {} -> {}", uptime(s.since.elapsed().as_secs()), Ipv4Addr::from(p.remote_id), s.local, s.remote);
+            if let Some(h) = &n.hostname {
+                let _ = writeln!(o, "  Hostname: {h}");
+            }
+            let _ = writeln!(o, "  Hold time {}, 4-octet AS {}, route refresh {}, enhanced {}, extended message {}", n.hold, n.as4, n.refresh, n.enhanced_refresh, n.ext_msg);
+            let names = |v: &[Family]| v.iter().map(|f| f.name()).collect::<Vec<_>>().join(", ");
+            let _ = writeln!(o, "  Families: {}", names(&n.families));
+            if !n.addpath_rx.is_empty() || !n.addpath_tx.is_empty() {
+                let _ = writeln!(o, "  Add-path receive: {}; send: {}", names(&n.addpath_rx), names(&n.addpath_tx));
+            }
+            if let Some(g) = &n.gr {
+                let _ = writeln!(o, "  Graceful restart: time {}, families {}", g.time, names(&g.families.iter().map(|f| f.0).collect::<Vec<_>>()));
+            }
+        }
+        for f in p.conf.families() {
+            let c = p.count[f as usize];
+            let _ = writeln!(o, "  For address family {}: {} accepted, {} filtered{}", f.name(), c.paths - c.filtered, c.filtered, if c.eor { ", End-of-RIB received" } else { "" });
+        }
+        let _ = writeln!(o, "  UPDATEs in {}, out {}, treated as withdraw {}", p.stats.upd_in.load(Relaxed), p.stats.upd_out.load(Relaxed), p.errors);
+        let _ = writeln!(o, "  Connections dropped {}, last reset: {}", p.flaps, p.last_reset.as_deref().unwrap_or("never"));
+        o.push('\n');
+        o
+    }
+
+    fn line(&self, key: &str, a: &Attrs, mark: &str) -> String {
+        let med = if a.has(attr::F_MED) { a.med.to_string() } else { String::new() };
+        let org = ["i", "e", "?"][a.origin.min(2) as usize];
+        format!("{mark:<3}{key:<20} {:<20} {med:>10} {:>6} {:>6} {} {org}\n", a.nexthop.to_string(), a.local_pref, a.weight, aspath::to_string(&a.as_path))
+    }
+
+    const HEAD: &'static str = "   Network              Next Hop                 Metric LocPrf Weight Path\n";
+
+    fn mark_of(&self, tab: &Tab, d: DestId, i: usize, p: &Path) -> String {
+        let best = tab.t.dest(d).best as usize == i;
+        let mut m = String::new();
+        m.push(if p.flags & P_STALE != 0 { 'S' } else if p.flags & P_DAMPED != 0 { 'd' } else if p.flags & P_FILTERED != 0 { 'f' } else { '*' });
+        m.push(if best { '>' } else if p.flags & P_MULTIPATH != 0 { '=' } else { ' ' });
+        m
+    }
+
+    fn show_table(&self, inst: usize, f: Family, js: bool, want: impl Fn(KeyRef<'_>, &Path) -> bool) -> String {
+        let Some(tab) = self.insts[inst].tabs[f as usize].as_ref() else { return String::new() };
+        let mut o = if js { String::new() } else { Self::HEAD.to_string() };
+        let mut m = serde_json::Map::new();
+        let mut n = 0;
+        for d in tab.t.sorted() {
+            let k = tab.t.key(d);
+            let mut first = true;
+            let mut list = vec![];
+            for (i, p) in tab.t.paths(d).iter().enumerate().filter(|(_, p)| want(k, p)) {
+                let a = &self.store.get(p.attr).attrs;
+                if js {
+                    list.push(self.path_json(tab, d, i, p));
+                } else {
+                    let name = if first { k.display(f) } else { String::new() };
+                    o += &self.line(&name, a, &self.mark_of(tab, d, i, p));
+                }
+                first = false;
+            }
+            n += !first as usize;
+            if !list.is_empty() {
+                m.insert(k.display(f), list.into());
+            }
+        }
+        if js {
+            return serde_json::to_string_pretty(&m).unwrap() + "\n";
+        }
+        let _ = writeln!(o, "\nDisplayed {n} routes");
+        o
+    }
+
+    fn path_json(&self, tab: &Tab, d: DestId, i: usize, p: &Path) -> serde_json::Value {
+        let a = &self.store.get(p.attr).attrs;
+        json!({
+            "best": tab.t.dest(d).best as usize == i,
+            "multipath": p.flags & P_MULTIPATH != 0,
+            "stale": p.flags & P_STALE != 0,
+            "filtered": p.flags & P_FILTERED != 0,
+            "damped": p.flags & P_DAMPED != 0,
+            "peer": if p.peer == LOCAL { "local".into() } else { self.peer(p.peer).conf.addr.to_string() },
+            "pathId": p.path_id,
+            "nexthop": a.nexthop.to_string(),
+            "origin": (["IGP", "EGP", "incomplete"][a.origin.min(2) as usize]),
+            "asPath": aspath::to_string(&a.as_path),
+            "med": a.has(attr::F_MED).then_some(a.med),
+            "localPref": a.local_pref,
+            "weight": a.weight,
+            "community": attr::comm_string(a),
+            "largeCommunity": attr::lcomm_string(a),
+            "extendedCommunity": attr::ecomm_string(a),
+            "label": (a.label != 0).then_some(a.label >> 4),
+        })
+    }
+
+    fn show_route(&self, inst: usize, f: Family, p: &str, js: bool) -> String {
+        let Some(tab) = self.insts[inst].tabs[f as usize].as_ref() else { return "% Network not in table\n".into() };
+        let d = if p.contains('/') {
+            match p.parse::<Prefix>() {
+                Ok(q) if f.vpn() => tab.t.iter().find(|&d| tab.t.key(d).prefix(f) == Some(q)),
+                Ok(q) => tab.t.find_prefix(&q),
+                Err(e) => return format!("% {e}\n"),
+            }
+        } else {
+            match p.parse::<IpAddr>() {
+                Ok(a) => tab.t.lookup(a, if a.is_ipv4() { 32 } else { 128 }, |d| tab.t.dest(d).best != NO_BEST),
+                Err(_) => tab.t.iter().find(|&d| tab.t.key(d).display(f) == p),
+            }
+        };
+        let Some(d) = d else { return "% Network not in table\n".into() };
+        let paths = tab.t.paths(d);
+        if js {
+            let v: Vec<_> = paths.iter().enumerate().map(|(i, p)| self.path_json(tab, d, i, p)).collect();
+            return serde_json::to_string_pretty(&json!({ "prefix": tab.t.key(d).display(f), "paths": v })).unwrap() + "\n";
+        }
+        let mut o = format!("BGP routing table entry for {}\nPaths: {}\n", tab.t.key(d).display(f), paths.len());
+        for (i, p) in paths.iter().enumerate() {
+            let a = &self.store.get(p.attr).attrs;
+            let from = if p.peer == LOCAL { "local".into() } else { self.peer(p.peer).conf.addr.to_string() };
+            let s = aspath::to_string(&a.as_path);
+            let _ = writeln!(o, "  {}{}", if s.is_empty() { "Local" } else { &s }, match self.mark_of(tab, d, i, p).as_bytes()[1] { b'>' => ", best", b'=' => ", multipath", _ => "" });
+            let _ = writeln!(o, "    {} from {from}, age {}", a.nexthop, uptime((self.now() - p.time) as u64));
+            let _ = write!(o, "      Origin {}, localpref {}, weight {}", ["IGP", "EGP", "incomplete"][a.origin.min(2) as usize], a.local_pref, a.weight);
+            if a.has(attr::F_MED) {
+                let _ = write!(o, ", metric {}", a.med);
+            }
+            for (fl, n) in [(P_STALE, "stale"), (P_FILTERED, "filtered"), (P_DAMPED, "damped")] {
+                if p.flags & fl != 0 {
+                    let _ = write!(o, ", {n}");
+                }
+            }
+            o.push('\n');
+            for (n, v) in [("Community", attr::comm_string(a)), ("Large Community", attr::lcomm_string(a)), ("Extended Community", attr::ecomm_string(a))] {
+                if !v.is_empty() {
+                    let _ = writeln!(o, "      {n}: {v}");
+                }
+            }
+            if let Some(g) = a.x().originator {
+                let c: Vec<String> = a.x().cluster.chunks_exact(4).map(|c| Ipv4Addr::from(<[u8; 4]>::try_from(c).unwrap()).to_string()).collect();
+                let _ = writeln!(o, "      Originator: {}, Cluster list: {}", Ipv4Addr::from(g), c.join(" "));
+            }
+        }
+        o
+    }
+
+    fn show_advertised(&self, inst: usize, f: Family, id: PeerId) -> String {
+        let Some(tab) = self.insts[inst].tabs[f as usize].as_ref() else { return String::new() };
+        let Some(g) = tab.groups.iter().find(|g| g.members.iter().any(|m| m.id == id)) else { return String::new() };
+        let v = self.view(inst, f, tab);
+        let mut o = Self::HEAD.to_string();
+        let mut n = 0;
+        for d in tab.t.sorted() {
+            for (_, e) in g.entries(d).into_iter().filter(|x| x.1.src != id) {
+                if let Some(a) = v.export(g, &g.p, d, e) {
+                    o += &self.line(&tab.t.key(d).display(f), &a, "*>");
+                    n += 1;
+                }
+            }
+        }
+        let _ = writeln!(o, "\nTotal number of prefixes {n}");
+        o
+    }
+
+    fn show_groups(&self, inst: usize) -> String {
+        let mut o = String::new();
+        for t in self.insts[inst].tabs.iter().flatten() {
+            for (i, g) in t.groups.iter().enumerate() {
+                let m: Vec<String> = g.members.iter().map(|m| self.peer(m.id).conf.addr.to_string()).collect();
+                let _ = writeln!(o, "{} group {}: {} prefixes, members {}", t.t.family.name(), i + 1, g.advertised, m.join(" "));
+            }
+        }
+        o
+    }
+
+    pub fn show_memory(&self, js: bool) -> String {
+        let mut tables = 0;
+        let mut out = 0;
+        let (mut paths, mut dests) = (0, 0);
+        for t in self.insts.iter().flat_map(|i| i.tabs.iter().flatten()) {
+            tables += t.t.memory();
+            out += t.groups.iter().map(|g| g.memory()).sum::<usize>();
+            paths += t.t.path_count();
+            dests += t.t.len();
+        }
+        let attrs = self.store.memory();
+        if js {
+            return json!({ "prefixes": dests, "paths": paths, "attributes": self.store.len(), "asPaths": self.store.as_paths(),
+                "tableBytes": tables, "attributeBytes": attrs, "adjRibOutBytes": out }).to_string() + "\n";
+        }
+        format!(
+            "{dests} prefixes, {paths} paths\nRouting tables: {} KiB\n{} attribute sets, {} AS paths: {} KiB\nAdj-RIB-Out: {} KiB\n",
+            tables >> 10, self.store.len(), self.store.as_paths(), attrs >> 10, out >> 10
+        )
+    }
+
+    fn clear(&mut self, r: &[&str]) -> String {
+        let (target, rest) = match r {
+            [t, rest @ ..] => (*t, rest),
+            [] => return "% Incomplete command\n".into(),
+        };
+        let ids: Vec<PeerId> = self
+            .live_peers()
+            .filter(|p| target == "*" || p.conf.addr.to_string() == target || target == p.remote_as.to_string())
+            .map(|p| p.id)
+            .collect();
+        if ids.is_empty() {
+            return "% No such neighbor\n".into();
+        }
+        for id in ids {
+            match rest {
+                [] => {
+                    self.held_clear(id);
+                    if self.peer(id).conf.dynamic {
+                        self.remove_peer(id);
+                    } else {
+                        self.restart_peer(id, Notification::cease(4, ""));
+                    }
+                }
+                ["soft", d @ ..] | [d @ ..] if matches!(d, [] | ["in"] | ["out"]) => {
+                    for f in self.peer(id).sess.as_ref().map(|s| s.neg.families.clone()).unwrap_or_default() {
+                        if d != ["out"] {
+                            self.soft_in(id, f);
+                        }
+                        if d != ["in"] {
+                            self.resend(id, f);
+                        }
+                    }
+                }
+                _ => return "% Unknown command\n".into(),
+            }
+        }
+        String::new()
+    }
+}

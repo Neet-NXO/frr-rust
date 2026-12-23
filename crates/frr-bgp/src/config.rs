@@ -204,7 +204,7 @@ impl PeerConf {
         let strip = |c: &PeerConf| {
             let mut c = c.clone();
             for a in c.af.iter_mut().flatten() {
-                *a = PeerAf { addpath_tx: a.addpath_tx, no_addpath_rx: a.no_addpath_rx, orf_recv: a.orf_recv, orf_send: a.orf_send, ..Default::default() };
+                *a = PeerAf { addpath_tx: a.addpath_tx, no_addpath_rx: a.no_addpath_rx, orf_recv: a.orf_recv, orf_send: a.orf_send, rr_client: a.rr_client, ..Default::default() };
             }
             c.description.clear();
             c.group = None;
@@ -1062,7 +1062,7 @@ fn compile_instance(
         lines.extend(own);
         p.group = group;
         // `activate` first, so that the family exists for the other statements.
-        for (f, no, t) in lines.iter().filter(|x| x.2[0] == "activate") {
+        for (f, no, _t) in lines.iter().filter(|x| x.2[0] == "activate") {
             p.af[f.unwrap_or(Family::V4Unicast) as usize] = (!no).then(PeerAf::default);
         }
         for (f, no, t) in lines {

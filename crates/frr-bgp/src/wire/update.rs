@@ -56,7 +56,7 @@ pub fn parse(
         return Ok(());
     }
     let ap = |f: Family| addpath.contains(&f);
-    let mut withdraw = |b: &mut Batch, f: Family, data: &[u8]| -> Result<(), Notification> {
+    let withdraw = |b: &mut Batch, f: Family, data: &[u8]| -> Result<(), Notification> {
         let s = b.nlri.len() as u32;
         nlri::parse(f, ap(f), true, data, |n| b.nlri.push(n)).ok_or_else(|| Notification::new(3, 10))?;
         let e = b.nlri.len() as u32;
@@ -111,7 +111,7 @@ pub fn parse(
         }
         return Ok(());
     }
-    let mut announce = |b: &mut Batch, f: Family, data: &[u8], a: Attrs| -> Result<(), Notification> {
+    let announce = |b: &mut Batch, f: Family, data: &[u8], a: Attrs| -> Result<(), Notification> {
         let s = b.nlri.len() as u32;
         nlri::parse(f, ap(f), false, data, |n| b.nlri.push(n)).ok_or_else(|| Notification::new(3, 10))?;
         let e = b.nlri.len() as u32;

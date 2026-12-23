@@ -333,7 +333,7 @@ impl Policies {
             Match::Origin(v) => a.origin == *v,
             Match::Peer(p) => c.peer == Some(*p),
             Match::PeerLocal => c.local_route,
-            Match::Tag(t) => a.tag == *t,
+            Match::Tag(t) => a.x().tag == *t,
             Match::Rpki(s) => c.rpki == *s,
             Match::SourceProto(p) => c.proto.unwrap_or("bgp") == p,
             Match::EvpnType(t) => c.evpn_type == *t,
@@ -424,7 +424,7 @@ impl Policies {
                 a.weight = *w;
                 a.flags |= attr::F_WEIGHT;
             }
-            Set::Tag(t) => a.tag = *t,
+            Set::Tag(t) => a.edit_extra(|x| x.tag = *t),
             Set::NextHop(n) => {
                 // `set ip next-hop` acts on IPv4 routes, `set ipv6 next-hop` on IPv6 routes.
                 let v6 = c.prefix.map(|p| p.addr.is_ipv6()).or(c.family.map(|f| f.afi_safi().0 == 2));

@@ -55,6 +55,8 @@ pub struct Extra {
     pub nh_ll: Option<[u8; 16]>,
     pub otc: Option<u32>,
     pub aigp: Option<u64>,
+    /// Route tag (local, never sent).
+    pub tag: u32,
     /// Full NLRI for families with non-key NLRI fields (EVPN).
     pub nlri: Blob,
     /// Transitive attributes carried opaquely: (flags, type, value), sorted by type.
@@ -66,11 +68,12 @@ pub struct Extra {
 pub struct Attrs {
     pub flags: u8,
     pub origin: u8,
+    /// BGP instance the next hop belongs to (set on import, not on the wire).
+    pub scope: u16,
     pub nexthop: IpAddr,
     pub med: u32,
     pub local_pref: u32,
     pub weight: u32,
-    pub tag: u32,
     /// 24-bit label field of labelled NLRI; 0 = none.
     pub label: u32,
     pub as_path: Blob,
@@ -87,11 +90,11 @@ impl Default for Attrs {
         Attrs {
             flags: 0,
             origin: 2,
+            scope: 0,
             nexthop: NO_NEXTHOP,
             med: 0,
             local_pref: 100,
             weight: 0,
-            tag: 0,
             label: 0,
             as_path: Blob::EMPTY,
             comm: Blob::EMPTY,
@@ -109,6 +112,7 @@ static NO_EXTRA: Extra = Extra {
     nh_ll: None,
     otc: None,
     aigp: None,
+    tag: 0,
     nlri: Blob::EMPTY,
     other: Vec::new(),
 };
@@ -639,4 +643,13 @@ pub fn ecomm_string(a: &Attrs) -> String {
         format!("{name}:{}", super::nlri::RouteDist(rd))
     };
     a.ecomm.chunks_exact(8).map(f).collect::<Vec<_>>().join(" ")
+}
+
+/// Link bandwidth extended community, in bytes per second.
+pub fn link_bandwidth(a: &Attrs) -> Option<f32> {
+    a.ecomm
+        .chunks_exact(8)
+        .find(|c| c[0] & 0xbf == 0 && c[1] == 4)
+        .map(|c| f32::from_be_bytes([c[4], c[5], c[6], c[7]]))
+        .filter(|b| b.is_finite() && *b > 0.0)
 }
