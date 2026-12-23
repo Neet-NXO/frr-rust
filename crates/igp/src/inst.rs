@@ -29,6 +29,8 @@ pub trait Protocol: Clone + Send + Sync + 'static {
     fn run(p: &mut Self::Proc, w: &[&str], now: crate::timer::Ms) -> Option<String>;
     /// The router's configured name, which is not ours to keep.
     fn hostname(_p: &mut Self::Proc, _name: Option<String>, _now: crate::timer::Ms) {}
+    /// We are about to be stopped, and started again at once.
+    fn restarting(_p: &mut Self::Proc, _now: crate::timer::Ms) {}
 }
 
 pub struct Inst<P: Protocol> {
@@ -63,6 +65,10 @@ impl<P: Protocol> Inst<P> {
         }
         if confs.is_empty() {
             st.watch.clear();
+            // First as if there were others: this is no restart.
+            if let Some(r) = &st.running {
+                let _ = r.handle().post(|p, now| P::apply(p, vec![], now));
+            }
             st.running = None;
             st.confs = confs;
             return Ok(());
@@ -164,9 +170,12 @@ impl<P: Protocol> Instance for Inst<P> {
         }
     }
 
-    fn stop(&self, _why: Stop) {
+    fn stop(&self, why: Stop) {
         let mut st = self.state();
         st.watch.clear();
+        if let Some(r) = st.running.as_ref().filter(|_| why == Stop::Restart) {
+            let _ = r.handle().post(P::restarting);
+        }
         st.running = None;
     }
 }

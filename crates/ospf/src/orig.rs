@@ -92,8 +92,7 @@ impl Engine {
         }
         let mut links = vec![];
         for f in self.ifs.values().filter(|f| f.area == area && f.state != IfState::Down) {
-            let ldp = f.ldp_wait;
-            let metric = if self.stub_metric() || ldp { 0xffff } else { f.cost };
+            let metric = if self.stub_metric() { 0xffff } else { f.metric() };
             if self.v3 {
                 self.links6(f, metric, &mut links);
             } else {
@@ -350,9 +349,9 @@ impl Engine {
             return;
         }
         let (v3, now) = (self.v3, self.now);
-        let mut gone: Vec<DbKey> = self.pending.keys().filter(|k| managed(v3, k.1.kind) && !want.contains_key(k)).copied().collect();
+        let mut gone: Vec<DbKey> = self.pending.keys().filter(|k| managed(v3, k.1.kind) && !want.contains_key(k) && !self.is_grace(&k.1)).copied().collect();
         let mut look = |s: Scope, db: &Db| {
-            gone.extend(db.0.iter().filter(|(k, l)| l.own && managed(v3, k.kind) && !l.max_aged(now)).map(|(k, _)| (s, *k)).filter(|k| !want.contains_key(k)));
+            gone.extend(db.0.iter().filter(|(k, l)| l.own && managed(v3, k.kind) && !self.is_grace(k) && !l.max_aged(now)).map(|(k, _)| (s, *k)).filter(|k| !want.contains_key(k)));
         };
         look(Scope::As, &self.as_db);
         self.areas.iter().for_each(|(a, x)| look(Scope::Area(*a), &x.db));

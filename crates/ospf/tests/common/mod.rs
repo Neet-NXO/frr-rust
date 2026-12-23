@@ -37,6 +37,8 @@ pub struct Node {
     pub links: BTreeMap<u32, InterfaceInfo>,
     pub groups: BTreeSet<(u32, IpAddr)>,
     pub bfd: BTreeMap<IpAddr, bool>,
+    /// Routes from before a restart.
+    pub stale: BTreeSet<Prefix>,
 }
 
 #[derive(Default)]
@@ -85,6 +87,7 @@ impl Net {
         e.set_auto_rid(0x01010101 * (i as u32 + 1));
         self.nodes.push(Node {
             name: format!("r{}", i + 1), e, conf: String::new(), fib: BTreeMap::new(), links: BTreeMap::new(), groups: BTreeSet::new(), bfd: BTreeMap::new(),
+            stale: BTreeSet::new(),
         });
         self.configure(i, conf);
         i
@@ -146,6 +149,39 @@ impl Net {
         self.nodes[i].e.redistributed(vec![RedistributedRoute { prefix: p.parse().unwrap(), proto, route: None }]);
     }
 
+    /// The process ends and another takes its place after `away`. Routes stay.
+    pub fn restart(&mut self, i: usize, planned: bool, away: u64) {
+        let now = self.now;
+        let old = &mut self.nodes[i].e;
+        old.now = now;
+        let conf = old.conf.clone();
+        let (auto, period) = (old.auto_rid, conf.gr.restart.unwrap());
+        if planned {
+            old.prepare_restart();
+            old.stop();
+            self.collect(i);
+        }
+        let mut e = Engine::new(self.v3, VrfId::DEFAULT, now, 1_700_000_000_000, now);
+        std::mem::swap(&mut self.nodes[i].e, &mut e);
+        self.nodes[i].groups.clear();
+        self.run(away);
+        self.nodes[i].stale = self.nodes[i].fib.keys().copied().collect();
+        let n = &mut self.nodes[i];
+        n.e.now = self.now;
+        n.e.set_auto_rid(auto);
+        n.e.enter_restart(period, period as u64 * 1000 - if planned { away } else { 0 }, if planned { 1 } else { 0 });
+        n.e.timers.set(ospf::engine::T::Sweep, self.now + period as u64 * 1000 + 60_000);
+        n.e.configure(conf);
+        for l in n.links.values().cloned().collect::<Vec<_>>() {
+            n.e.set_link(l);
+        }
+        for (p, m) in e.redist {
+            for (proto, a) in m {
+                n.e.redistributed(vec![RedistributedRoute { prefix: p, proto, route: Some(a) }]);
+            }
+        }
+    }
+
     fn collect(&mut self, i: usize) {
         for o in std::mem::take(&mut self.nodes[i].e.out) {
             match o {
@@ -167,6 +203,7 @@ impl Net {
                 }
                 Out::Routes(b) => {
                     for op in b.ops() {
+                        self.nodes[i].stale.remove(&op.prefix);
                         match op.attrs {
                             Some(a) => drop(self.nodes[i].fib.insert(op.prefix, b.all_attrs()[a.index()].clone())),
                             None => assert!(self.nodes[i].fib.remove(&op.prefix).is_some(), "withdrawn twice: {}", op.prefix),
@@ -175,6 +212,10 @@ impl Net {
                 }
                 Out::Bfd { peer, conf, .. } => drop(self.nodes[i].bfd.insert(peer, conf.is_some())),
                 Out::Labels(_) => {}
+                Out::Sweep => {
+                    let n = &mut self.nodes[i];
+                    std::mem::take(&mut n.stale).iter().for_each(|p| drop(n.fib.remove(p)));
+                }
             }
         }
     }

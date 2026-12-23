@@ -143,6 +143,50 @@ fn equal_paths_metrics_and_overload() {
 }
 
 #[test]
+fn bfd_and_ldp_synchronization() {
+    let mut net = Net::new();
+    let each = format!("{P2P} isis bfd\n");
+    let c = |i: usize, more: &str, each: &str| conf(i, "49.0001", &["lo", "eth0", "eth1"], &format!(" metric-style wide\n{more}"), each);
+    for i in 1..=3 {
+        let r = net.router(&c(i, if i == 1 { " mpls ldp-sync\n mpls ldp-sync holddown 100\n" } else { "" }, &each));
+        net.iface(r, "lo", &[&format!("10.0.0.{i}/32"), &format!("2001:db8::{i}/128")]);
+    }
+    wire(&mut net, (0, "eth0"), (1, "eth0"));
+    wire(&mut net, (0, "eth1"), (2, "eth0"));
+    wire(&mut net, (1, "eth1"), (2, "eth1"));
+    net.run(30_000);
+    let ifindex = |net: &Net, name: &str| *net.nodes[0].e.circuits.iter().find(|(_, c)| c.name == name).unwrap().0;
+    let sync = |net: &mut Net, name: &str, up| {
+        let i = ifindex(net, name);
+        net.nodes[0].e.now = net.now;
+        net.nodes[0].e.ldp_synced(i, up);
+        net.run(20_000);
+    };
+    sync(&mut net, "eth1", true);
+    assert_eq!(net.route(0, "10.0.0.2/32"), "10.1.3.3 [30]");
+    sync(&mut net, "eth0", true);
+    assert_eq!(net.route(0, "10.0.0.2/32"), "10.1.2.2 [20]");
+    sync(&mut net, "eth0", false);
+    assert_eq!(net.route(0, "10.0.0.2/32"), "10.1.3.3 [30]");
+    net.run(90_000);
+    assert_eq!(net.route(0, "10.0.0.2/32"), "10.1.2.2 [20]");
+
+    let all = net.nodes[0].bfd.clone();
+    assert_eq!(all.len(), 2);
+    // IPv6 is preferred, as in FRR.
+    let (i, peer) = (ifindex(&net, "eth0"), "fe80::2:2".parse().unwrap());
+    assert!(all.contains(&peer), "{all:?}");
+    net.nodes[0].e.now = net.now;
+    net.nodes[0].e.bfd_down(i, peer);
+    assert_eq!(net.adjacencies(0), 1);
+    net.run(30_000);
+    assert_eq!((net.adjacencies(0), &net.nodes[0].bfd), (2, &all));
+    net.configure(0, &c(1, "", P2P));
+    net.run(100);
+    assert_eq!((net.adjacencies(0), net.nodes[0].bfd.len()), (2, 0));
+}
+
+#[test]
 fn authentication() {
     let mut net = Net::new();
     let more = " area-password md5 a authenticate snp validate\n domain-password clear d authenticate snp send-only\n";

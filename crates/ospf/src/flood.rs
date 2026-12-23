@@ -215,14 +215,20 @@ impl Engine {
             // Ours, from before a restart or changed by somebody.
             if k.adv == self.rid || self.is_our_network(&k) {
                 self.rx_own(key, b);
+                self.check_consistency(area);
                 direct.push(hdr);
                 if let Some(x) = self.ifs.get_mut(&i).and_then(|f| f.nbrs.get_mut(&n)) {
                     x.requests.remove(&k);
                 }
                 return false;
             }
+            if self.is_grace(&k) && !self.rx_grace(i, &k, b) {
+                self.delay_ack(i, hdr);
+                return false;
+            }
             self.install(key, b.into(), false);
             let flooded_back = self.flood(key, Some((i, n)));
+            self.check_consistency(area);
             let f = &self.ifs[&i];
             let from_dr = f.nbrs.get(&n).is_some_and(|x| x.ident(self.v3) == f.dr);
             if !flooded_back && (f.state != IfState::Backup || from_dr) {
@@ -291,7 +297,7 @@ impl Engine {
     pub fn install(&mut self, k: DbKey, data: Arc<[u8]>, own: bool) {
         let age = Hdr(&data).age();
         let aged = is_max_age(age);
-        let l = Lsa { data, since: self.now, own };
+        let l = Lsa { data, since: self.now, own, new: false };
         let now = self.now;
         let Some(db) = self.db_mut(k.0) else { return };
         let new_body = l.data.clone();
@@ -322,6 +328,9 @@ impl Engine {
             self.drop_rxmt(&k);
         }
         if !same {
+            if let Some(l) = self.db_mut(k.0).and_then(|d| d.0.get_mut(&k.1)) {
+                l.new = true;
+            }
             self.changed(&k);
         }
     }
@@ -431,6 +440,7 @@ impl Engine {
         let h = Hdr(b);
         if self.restarting {
             // Kept, and used, until the restart is over.
+            self.learn_id(&k, b);
             self.install(k, b.into(), k.1.adv == self.rid);
             self.flood(k, None);
             return;
@@ -544,6 +554,7 @@ impl Engine {
             return self.flush(k);
         }
         if self.restarting {
+            self.timers.set(T::Lsa(k), self.now + 60_000);
             return;
         }
         let (opt, body) = (l.hdr().options(), l.body().to_vec());

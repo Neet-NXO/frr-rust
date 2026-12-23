@@ -139,6 +139,8 @@ pub struct Lsa {
     pub since: Ms,
     /// We have originated it, in this run or before.
     pub own: bool,
+    /// It differed from the instance before it.
+    pub new: bool,
 }
 
 impl Lsa {

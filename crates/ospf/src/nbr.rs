@@ -69,7 +69,7 @@ impl Engine {
             return;
         }
         f.changes += 1;
-        if (dr, bdr) != (old.0, old.1) {
+        if (dr, bdr) != (old.0, old.1) || self.restarting {
             for n in self.ifs[&i].nbrs.keys().copied().collect::<Vec<_>>() {
                 self.adj_ok(i, n);
             }
