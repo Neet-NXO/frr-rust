@@ -7,14 +7,8 @@ const STATIC: Owner = (Proto::Static, false);
 
 /// Make the kernel's label table big enough for `label`.
 fn make_room(label: u32) -> Result<(), String> {
-    let read = || std::fs::read_to_string(LABELS).map(|s| s.trim().parse().unwrap_or(0u32));
-    let have = read().or_else(|_| {
-        load_module("mpls_router");
-        load_module("mpls_iptunnel");
-        read()
-    });
-    let have = have.map_err(|_| "the kernel has no MPLS support (module mpls_router)")?;
-    if have > label {
+    let have = std::fs::read_to_string(LABELS).map_err(|e| format!("{LABELS}: {e}"))?;
+    if have.trim().parse().unwrap_or(0u32) > label {
         return Ok(());
     }
     let n = (label + 1).next_power_of_two().clamp(1024, 1 << 20);
@@ -26,16 +20,37 @@ pub fn load_module(name: &str) {
 }
 
 impl Server {
+    pub(super) fn mpls_ready(&mut self) -> bool {
+        let there = || std::path::Path::new(LABELS).exists();
+        if !there() && !self.no_mpls {
+            load_module("mpls_router");
+            load_module("mpls_iptunnel");
+            if !there() {
+                crate::log!("MPLS: the kernel has no support for it (module mpls_router), so labels are ignored");
+            }
+        }
+        self.no_mpls = !there();
+        !self.no_mpls
+    }
+
     pub(super) fn set_labels(&mut self, proto: Proto, labels: Vec<(u32, Option<LabelAction>)>) {
         let max = labels.iter().filter(|l| l.1.is_some()).map(|l| l.0).max();
         if let Some(m) = max.filter(|m| self.label_room <= *m) {
-            match make_room(m) {
+            let room = if self.mpls_ready() { make_room(m) } else { Err("the kernel has no MPLS support".into()) };
+            match room {
                 Ok(()) => self.label_room = m + 1,
                 Err(e) => {
-                    crate::log!("MPLS: {e}");
+                    if !self.no_mpls {
+                        crate::log!("MPLS: {e}");
+                    }
                     for (label, _) in labels.iter().filter(|l| l.1.is_some()) {
                         self.tell(proto, RibEvent::LabelFailed { label: *label, error: e.clone() });
                     }
+                    // Only removals make sense then.
+                    for (l, _) in labels.into_iter().filter(|l| l.1.is_none()) {
+                        self.rib.set_label(proto, l, None);
+                    }
+                    return;
                 }
             }
         }

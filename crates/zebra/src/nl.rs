@@ -39,6 +39,8 @@ pub const RTNLGRP_IPV4_IFADDR: u32 = 5;
 pub const RTNLGRP_IPV4_ROUTE: u32 = 7;
 pub const RTNLGRP_IPV6_IFADDR: u32 = 9;
 pub const RTNLGRP_IPV6_ROUTE: u32 = 11;
+pub const RTNLGRP_IPV4_RULE: u32 = 8;
+pub const RTNLGRP_IPV6_RULE: u32 = 19;
 pub const RTNLGRP_NEXTHOP: u32 = 32;
 
 const SOL_NETLINK: i32 = 270;
@@ -233,6 +235,8 @@ pub struct NlSock {
     pub pid: u32,
     seq: u32,
     rbuf: Vec<u8>,
+    /// Gets copies of accepted requests about routes and next hops.
+    pub tap: Option<crate::fpm::Tap>,
 }
 
 fn check(r: isize) -> io::Result<usize> {
@@ -242,8 +246,12 @@ fn check(r: isize) -> io::Result<usize> {
 impl NlSock {
     /// `buf`: socket buffer size in both directions.
     pub fn open(groups: &[u32], buf: usize) -> io::Result<NlSock> {
+        NlSock::open_protocol(libc::NETLINK_ROUTE, groups, buf)
+    }
+
+    fn open_protocol(protocol: i32, groups: &[u32], buf: usize) -> io::Result<NlSock> {
         unsafe {
-            let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE);
+            let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, protocol);
             check(fd as isize)?;
             let fd = OwnedFd::from_raw_fd(fd);
             let raw = fd.as_raw_fd();
@@ -252,7 +260,7 @@ impl NlSock {
             let mut len = std::mem::size_of_val(&sa) as u32;
             check(libc::bind(raw, &sa as *const _ as *const _, len) as isize)?;
             check(libc::getsockname(raw, &mut sa as *mut _ as *mut _, &mut len) as isize)?;
-            let s = NlSock { fd, pid: sa.nl_pid, seq: 0, rbuf: vec![0; 64 * 1024] };
+            let s = NlSock { fd, pid: sa.nl_pid, seq: 0, rbuf: vec![0; 64 * 1024], tap: None };
             for (force, plain) in [(libc::SO_RCVBUFFORCE, libc::SO_RCVBUF), (libc::SO_SNDBUFFORCE, libc::SO_SNDBUF)] {
                 if s.opt(libc::SOL_SOCKET, force, buf as i32).is_err() {
                     s.opt(libc::SOL_SOCKET, plain, buf as i32)?;
@@ -362,7 +370,13 @@ impl NlSock {
             for r in Msgs(b) {
                 if r.ty == NLMSG_ERROR && r.seq == seq {
                     return match error_of(&r) {
-                        0 => Ok(()),
+                        0 => {
+                            let wanted = [libc::RTM_NEWROUTE, libc::RTM_DELROUTE, RTM_NEWNEXTHOP, RTM_DELNEXTHOP].contains(&ty);
+                            if let Some(t) = self.tap.as_ref().filter(|_| wanted) {
+                                t.push(m.buf);
+                            }
+                            Ok(())
+                        }
                         e => Err(NlError { errno: e, text: error_text(&r) }),
                     };
                 }
@@ -467,6 +481,90 @@ pub fn put_encap(m: &mut MsgBuf, type_attr: u16, attr: u16, e: &Encap) {
 
 pub fn label_msg(proto: u8) -> [u8; 12] {
     [AF_MPLS, 20, 0, 0, libc::RT_TABLE_MAIN, proto, 0, libc::RTN_UNICAST, 0, 0, 0, 0]
+}
+
+/// What the kernel does with packets for a local segment. VRFs are given by table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seg6Action {
+    End,
+    /// Interface 0: left to the kernel.
+    EndX(Ipv6Addr, u32),
+    /// `true`: the table belongs to a VRF.
+    EndDt6(u32, bool),
+    EndDt4(u32),
+    EndDt46(u32),
+}
+
+impl std::fmt::Display for Seg6Action {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Seg6Action::End => write!(f, "End"),
+            Seg6Action::EndX(g, _) => write!(f, "End.X {g}"),
+            Seg6Action::EndDt6(t, _) => write!(f, "End.DT6 table {t}"),
+            Seg6Action::EndDt4(t) => write!(f, "End.DT4 table {t}"),
+            Seg6Action::EndDt46(t) => write!(f, "End.DT46 table {t}"),
+        }
+    }
+}
+
+/// `next_csid`: for micro-segments, the bits of the block and those to shift out.
+pub fn put_seg6_local(m: &mut MsgBuf, a: &Seg6Action, next_csid: Option<(u8, u8)>, psp: bool) {
+    const TABLE: u16 = 3;
+    const NH6: u16 = 5;
+    const OIF: u16 = 7;
+    const VRFTABLE: u16 = 9;
+    const FLAVORS: u16 = 11;
+    m.attr(RTA_ENCAP_TYPE, &7u16.to_ne_bytes()); // LWTUNNEL_ENCAP_SEG6_LOCAL
+    m.nest(RTA_ENCAP | NLA_F_NESTED, |m| {
+        let code = match a {
+            Seg6Action::End => 1,
+            Seg6Action::EndX(..) => 2,
+            Seg6Action::EndDt6(..) => 7,
+            Seg6Action::EndDt4(_) => 8,
+            Seg6Action::EndDt46(_) => 16,
+        };
+        m.u32(1, code);
+        match *a {
+            Seg6Action::End => {}
+            Seg6Action::EndX(g, i) => {
+                m.ip(NH6, g.into());
+                if i != 0 {
+                    m.u32(OIF, i);
+                }
+            }
+            Seg6Action::EndDt6(t, false) => m.u32(TABLE, t),
+            Seg6Action::EndDt6(t, true) | Seg6Action::EndDt4(t) | Seg6Action::EndDt46(t) => m.u32(VRFTABLE, t),
+        }
+        if next_csid.is_some() || psp {
+            m.nest(FLAVORS | NLA_F_NESTED, |m| {
+                m.u32(1, (next_csid.is_some() as u32) << 4 | (psp as u32) << 1);
+                if let Some((block, node)) = next_csid {
+                    m.attr(2, &[block]);
+                    m.attr(3, &[node]);
+                }
+            });
+        }
+    });
+}
+
+/// Set the source address of packets that get a segment list.
+pub fn set_seg6_source(a: Ipv6Addr) -> Result<(), NlError> {
+    let mut s = NlSock::open_protocol(libc::NETLINK_GENERIC, &[], 1 << 16)?;
+    // struct genlmsghdr { u8 cmd; u8 version; u16 }. First ask for the number of
+    // the family: CTRL_CMD_GETFAMILY.
+    let mut m = MsgBuf::new();
+    m.begin(16, 0, 1, &[3, 1, 0, 0]);
+    m.str(2, "SEG6");
+    m.end();
+    s.send(&m.buf)?;
+    let mut family = 0;
+    for r in Msgs(s.recv(true)?.unwrap_or(&[])).filter(|r| r.ty == 16) {
+        family = Attrs::after(r.body, 4).find(|a| a.0 == 1).map_or(0, |a| rd16(a.1, 0));
+    }
+    if family == 0 {
+        return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP).into());
+    }
+    s.request(family, 0, &[3, 1, 0, 0], |m| m.ip(1, a.into())) // SEG6_CMD_SET_TUNSRC
 }
 
 /// Start a route for an incoming MPLS label.

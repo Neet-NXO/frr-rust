@@ -14,6 +14,7 @@ Manages interfaces, addresses, VRFs and routes of the current network namespace.
   -r        leave our routes in the kernel at exit";
 
 fn main() -> ExitCode {
+    zebra::use_one_heap();
     let mut opt = Options { config: Some("/etc/frr-rust/zebra.conf".into()), ..Default::default() };
     let mut socket = PathBuf::from("/run/zebra-rs.sock");
     let mut args = std::env::args().skip(1);

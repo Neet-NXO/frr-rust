@@ -175,6 +175,18 @@ pub struct ConfigLine {
     pub line: String,
 }
 
+/// The path with these opening statements, as [`Cursor`] would build it.
+/// `None` if they do not open sections of each other.
+pub fn path<'a>(open: impl IntoIterator<Item = &'a str>) -> Option<Arc<[(Section, Arc<str>)]>> {
+    let mut at = Section::Top;
+    open.into_iter()
+        .map(|l| {
+            at = at.opens(&l.split(' ').collect::<Vec<_>>())?;
+            Some((at, l.into()))
+        })
+        .collect()
+}
+
 impl ConfigLine {
     pub fn section(&self) -> Section {
         self.path.last().map_or(Section::Top, |p| p.0)

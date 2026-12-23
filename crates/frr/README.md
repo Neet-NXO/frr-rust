@@ -1,6 +1,15 @@
-# frr：单进程主程序与命令行
+# frr：主程序与命令行
 
-原版 FRR 每个协议是一个守护进程，再由 watchfrr、vtysh、mgmtd 串起来。这里只有一个进程 `frr`，所有协议都是链接在里面的模块。
+只启动一个程序 `frr`。它的主进程只做守护：启动各子进程，子进程退出后重新拉起。协议逻辑全部在子进程里，所有子进程都是同一个可执行文件。
+
+```
+frr（主进程：守护）
+├─ frr-mgmt    vtysh、配置、提交与回滚
+├─ frr-zebra   接口、地址、VRF、内核路由
+└─ frr-<协议>  每个协议一个
+```
+
+主进程还持有所有监听套接字，因此某个子进程重启期间，发往它的连接会等待，不会被拒绝。
 
 ```
 frr -f /etc/frr/frr.conf        # 启动全部；-g 秒数：平滑重启；-r：退出时保留路由；-x 名称：不启动某模块
@@ -17,10 +26,10 @@ systemd 单元：`tools/frr.service`。
 
 | 原版 | 这里 |
 |---|---|
-| zebra、bgpd、ospfd 等进程 | 模块，实现 `module-api` 的 `Module` |
-| ZAPI 套接字 | 直接函数调用（`rib-api`、`bfd-api`） |
-| watchfrr | 主程序内的监督线程，`show modules`、`module restart NAME` |
-| vtysh 向各守护进程分发命令 | 主程序向各模块分发，`vtysh` 只是终端 |
+| zebra、bgpd、ospfd 等守护进程 | 子进程，各运行一个实现了 `module-api` 的 `Module` 的模块 |
+| watchfrr | 主进程；`show modules`、`module restart NAME` |
+| ZAPI、BFD 套接字 | `rib-api`、`bfd-api` 的 trait，经运行目录下的 `rib.sock` 等传输 |
+| vtysh 向各守护进程分发命令 | `frr-mgmt` 向各子进程分发，`vtysh` 只是终端 |
 | mgmtd 的候选配置与提交 | `configure private`、`commit`、`commit confirmed 分钟`、`discard` |
 | frr-reload.py | `configuration reload`、`configuration load replace FILE`、SIGHUP |
 | 配置历史 | `show configuration archive`、`rollback configuration N`（保留 20 份） |
@@ -29,16 +38,18 @@ systemd 单元：`tools/frr.service`。
 
 | 故障 | 后果 |
 |---|---|
-| 模块线程 panic | 只重启该模块并恢复它的配置；内核中的路由保留，最长 5 分钟，等它重新提交 |
-| 一条配置使模块 panic | 同上，并回到这条配置之前 |
+| 协议 panic、abort、栈溢出或被杀 | 只有它的子进程重启并恢复配置；内核中的路由保留，最长 5 分钟，等它重新提交 |
+| 一条配置使协议崩溃 | 同上，并回到这条配置之前 |
 | `show` 命令 panic | 只有这条命令失败 |
-| zebra 模块 panic | zebra 和使用它的协议都重启，内核中的路由保留 |
+| zebra 退出 | zebra 重启；依赖它的协议也重启，`Module::survives_rib` 为真的除外。内核中的路由保留 |
+| mgmt 退出 | 重启后接回正在运行的协议，协议不受影响。最后一秒内改动的主机名、日志和列表定义可能丢失 |
 | 连续崩溃 | 重启间隔逐次加倍，最长 60 秒；其他协议照常运行 |
-| 栈溢出、内存耗尽、`unsafe` 代码出错 | **整个进程退出**，所有协议一起中断；由 systemd 拉起 |
+| 内存耗尽 | 内核优先结束子进程，而不是主进程 |
+| 主进程被杀 | 子进程有序退出；systemd 重新启动 `frr`，它等旧的子进程都退出后才开始 |
 
-最后一行是单进程相对多进程的代价。`tools/frr.service` 用 `-r -g 120` 启动，因此进程被拉起期间内核继续转发，协议恢复后再接管路由。邻居会话会断开，除非协议启用了 graceful restart。
+`tools/frr.service` 用 `-r -g 120` 启动：整个程序重启期间内核继续转发，协议恢复后再接管路由。
 
-模块没有配置时不开套接字、不建表，因此全部启动不会多占多少内存。
+模块没有配置时不开套接字、不建表。
 
 ## 尚未实现
 

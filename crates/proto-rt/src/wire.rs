@@ -108,7 +108,10 @@ pub fn checksum(parts: &[&[u8]]) -> u16 {
     let mut s: u64 = 0;
     for p in parts {
         let mut c = p.chunks_exact(2);
-        s += c.by_ref().map(|w| u16::from_be_bytes([w[0], w[1]]) as u64).sum::<u64>();
+        s += c
+            .by_ref()
+            .map(|w| u16::from_be_bytes([w[0], w[1]]) as u64)
+            .sum::<u64>();
         if let [b] = c.remainder() {
             s += (*b as u64) << 8;
         }
@@ -142,11 +145,21 @@ pub fn pseudo4(src: Ipv4Addr, dst: Ipv4Addr, len: u16, proto: u8) -> [u8; 12] {
 #[test]
 fn fields() {
     let mut b = vec![];
-    b.p8(1).p16(0x0203).p32(4).p64(5).addr("10.0.0.1".parse().unwrap());
+    b.p8(1)
+        .p16(0x0203)
+        .p32(4)
+        .p64(5)
+        .addr("10.0.0.1".parse().unwrap());
     let mut r = Rd(&b);
-    assert_eq!((r.u8(), r.u16(), r.u32(), r.u64()), (Ok(1), Ok(0x0203), Ok(4), Ok(5)));
+    assert_eq!(
+        (r.u8(), r.u16(), r.u32(), r.u64()),
+        (Ok(1), Ok(0x0203), Ok(4), Ok(5))
+    );
     assert_eq!(r.ipv4(), Ok(Ipv4Addr::new(10, 0, 0, 1)));
     assert_eq!(r.u8(), Err(Malformed));
     // The example of RFC 1071, section 3.
-    assert_eq!(checksum(&[&[0, 1, 0xf2, 3, 0xf4, 0xf5, 0xf6, 0xf7]]), !0xddf2);
+    assert_eq!(
+        checksum(&[&[0, 1, 0xf2, 3, 0xf4, 0xf5, 0xf6, 0xf7]]),
+        !0xddf2
+    );
 }

@@ -34,27 +34,52 @@ impl Ifaces {
         self.ifs.values().find(|i| i.name == name)
     }
     pub fn name(&self, ifindex: u32) -> String {
-        self.get(ifindex).map_or_else(|| format!("if{ifindex}"), |i| i.name.clone())
+        self.get(ifindex)
+            .map_or_else(|| format!("if{ifindex}"), |i| i.name.clone())
     }
     /// The id of a VRF; the default VRF is always known.
     pub fn vrf(&self, name: &str) -> Option<VrfId> {
-        if name == "default" { Some(VrfId::DEFAULT) } else { self.vrfs.values().find(|v| v.name == name).map(|v| v.id) }
+        if name == "default" {
+            Some(VrfId::DEFAULT)
+        } else {
+            self.vrfs.values().find(|v| v.name == name).map(|v| v.id)
+        }
     }
     pub fn vrf_name(&self, id: VrfId) -> String {
-        if id == VrfId::DEFAULT { "default".into() } else { self.vrfs.get(&id).map_or_else(|| format!("vrf{}", id.0), |v| v.name.clone()) }
+        if id == VrfId::DEFAULT {
+            "default".into()
+        } else {
+            self.vrfs
+                .get(&id)
+                .map_or_else(|| format!("vrf{}", id.0), |v| v.name.clone())
+        }
     }
     /// The interface that owns an address.
     pub fn owner(&self, a: IpAddr, vrf: VrfId) -> Option<&InterfaceInfo> {
-        self.ifs.values().find(|i| i.vrf == vrf && i.addrs.iter().any(|x| x.addr == a))
+        self.ifs
+            .values()
+            .find(|i| i.vrf == vrf && i.addrs.iter().any(|x| x.addr == a))
     }
 }
 
 pub fn ipv4_of(i: &InterfaceInfo) -> impl Iterator<Item = (Ipv4Addr, u8)> + '_ {
-    i.addrs.iter().filter_map(|a| if let IpAddr::V4(v) = a.addr { Some((v, a.len)) } else { None })
+    i.addrs.iter().filter_map(|a| {
+        if let IpAddr::V4(v) = a.addr {
+            Some((v, a.len))
+        } else {
+            None
+        }
+    })
 }
 
 pub fn ipv6_of(i: &InterfaceInfo) -> impl Iterator<Item = (Ipv6Addr, u8)> + '_ {
-    i.addrs.iter().filter_map(|a| if let IpAddr::V6(v) = a.addr { Some((v, a.len)) } else { None })
+    i.addrs.iter().filter_map(|a| {
+        if let IpAddr::V6(v) = a.addr {
+            Some((v, a.len))
+        } else {
+            None
+        }
+    })
 }
 
 pub fn is_link_local(a: Ipv6Addr) -> bool {

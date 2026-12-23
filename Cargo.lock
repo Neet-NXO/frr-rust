@@ -103,7 +103,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 name = "frr"
 version = "0.1.0"
 dependencies = [
+ "bfd-api",
  "filter",
+ "ldp-api",
  "libc",
  "mimalloc",
  "module-api",
@@ -166,6 +168,13 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "ldp-api"
+version = "0.1.0"
+dependencies = [
+ "rib-api",
+]
 
 [[package]]
 name = "libc"
@@ -278,6 +287,9 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "rib-api"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "serde"
@@ -403,6 +415,7 @@ dependencies = [
  "libc",
  "module-api",
  "rib-api",
+ "serde_json",
 ]
 
 [[package]]

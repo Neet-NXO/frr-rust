@@ -45,8 +45,15 @@ thread_local! {
     static GUARDED: Cell<bool> = const { Cell::new(false) };
 }
 
+static PROCESS: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// For the host: the name for messages of threads that belong to no module.
+pub fn set_process_name(n: &'static str) {
+    let _ = PROCESS.set(n);
+}
+
 pub(crate) fn current_name() -> &'static str {
-    CURRENT.try_with(|c| c.try_borrow().ok().and_then(|c| c.as_ref().map(|c| c.0.s.module))).ok().flatten().unwrap_or("frr")
+    CURRENT.try_with(|c| c.try_borrow().ok().and_then(|c| c.as_ref().map(|c| c.0.s.module))).ok().flatten().or(PROCESS.get().copied()).unwrap_or("frr")
 }
 
 /// Restores the previous state of the thread.
@@ -115,7 +122,7 @@ impl Context {
     }
 
     /// Connect to the RIB. See [`EventSink`] for what the sink must not do.
-    /// If the RIB restarts, so do all modules; nothing needs to be done about it.
+    /// If the RIB restarts, so do the modules, except if [`Module::survives_rib`].
     /// Dropping the last clone withdraws the routes.
     pub fn connect_rib(&self, proto: Proto, sink: EventSink) -> Result<Arc<dyn RibClient>, RibClosed> {
         let c: Arc<dyn RibClient> = Arc::from(self.services().get::<dyn RibService>().ok_or(RibClosed)?.connect(proto, sink)?);

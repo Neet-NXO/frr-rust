@@ -59,14 +59,21 @@ impl HmacAlgo {
 
 /// Compare without revealing by the time taken where the difference is.
 pub fn equal(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && std::hint::black_box(a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y))) == 0
+    a.len() == b.len()
+        && std::hint::black_box(a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y))) == 0
 }
 
 #[test]
 fn digests() {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    assert_eq!(hex(&md5(&[b"a", b"bc"])), "900150983cd24fb0d6963f7d28e17f72");
+    assert_eq!(
+        hex(&md5(&[b"a", b"bc"])),
+        "900150983cd24fb0d6963f7d28e17f72"
+    );
     // RFC 2202, test case 2.
-    assert_eq!(hex(&HmacAlgo::Md5.mac(b"Jefe", &[b"what do ya want ", b"for nothing?"])), "750c783e6ab0b503eaa86e310a5db738");
+    assert_eq!(
+        hex(&HmacAlgo::Md5.mac(b"Jefe", &[b"what do ya want ", b"for nothing?"])),
+        "750c783e6ab0b503eaa86e310a5db738"
+    );
     assert!(equal(b"ab", b"ab") && !equal(b"ab", b"ac") && !equal(b"a", b"ab"));
 }

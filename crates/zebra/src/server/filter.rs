@@ -11,6 +11,7 @@ pub struct Filters {
     thread: Option<std::thread::JoinHandle<()>>,
     /// What was asked for last.
     last: String,
+    pub on_start: super::ThreadStart,
 }
 
 /// All tables that this program may create: family and name.
@@ -36,10 +37,18 @@ fn apply(tables: &str, old: &str) -> io::Result<()> {
 }
 
 impl Filters {
+    pub fn new(on_start: super::ThreadStart) -> Filters {
+        Filters { on_start, ..Default::default() }
+    }
+
     /// To be called first: replaces the tables of a previous run.
     pub fn start(&mut self, tables: String) {
         self.last = "unknown".into();
         self.set(tables);
+    }
+
+    pub fn active(&self) -> bool {
+        !self.last.is_empty()
     }
 
     pub fn set(&mut self, tables: String) {
@@ -49,7 +58,9 @@ impl Filters {
         self.last = tables.clone();
         if self.tx.is_none() {
             let (tx, rx) = channel::<String>();
+            let start = self.on_start.clone();
             let t = std::thread::Builder::new().name("filters".into()).spawn(move || {
+                (start.0)();
                 let mut old = Command::new("nft").args(["list", "tables"]).output().map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).into_owned());
                 while let Ok(mut t) = rx.recv() {
                     while let Ok(newer) = rx.try_recv() {

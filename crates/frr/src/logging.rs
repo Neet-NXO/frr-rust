@@ -69,6 +69,23 @@ pub fn reopen() {
     }
 }
 
+static OTHERS: Mutex<Vec<String>> = Mutex::new(vec![]);
+
+/// Messages of other processes, for `all`.
+pub fn set_others(v: Vec<String>) {
+    *lock(&OTHERS) = v;
+}
+
+/// The latest messages, of other processes too.
+pub fn all() -> Vec<String> {
+    let mut v = lock(&OTHERS).clone();
+    v.extend(recent());
+    // By time, as far as all show it; the order within a process stays.
+    v.sort_by(|a, b| a.get(..19).cmp(&b.get(..19)));
+    v.drain(..v.len().saturating_sub(BUFFER));
+    v
+}
+
 pub fn recent() -> Vec<String> {
     lock(&LOG).iter().flat_map(|l| l.recent.iter().cloned()).collect()
 }
