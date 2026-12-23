@@ -1,0 +1,42 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ bgp bestpath compare-routerid
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ neighbor 10.0.0.14 remote-as 65014
+ neighbor 10.0.0.2 remote-as 65000
+ neighbor 10.0.0.3 remote-as 65000
+---
+peer 11
+peer 12
+peer 13
+peer 14
+peer 2
+peer 3
+# local pref, path length, origin, MED, eBGP over iBGP, router id
+send 2 10.1.0.0/16 lp=200 path=1,2,3
+send 11 10.1.0.0/16
+send 11 10.2.0.0/16 path=65011,1,2
+send 12 10.2.0.0/16 path=65012,1
+send 11 10.3.0.0/16 path=65011,1 origin=2
+send 12 10.3.0.0/16 path=65012,1 origin=1
+send 2 10.4.0.0/16 path=9,1 med=5
+send 3 10.4.0.0/16 path=9,1 med=4
+send 2 10.5.0.0/16 path=9
+send 13 10.5.0.0/16 path=65013
+send 13 10.6.0.0/16 path=65013,1
+send 12 10.6.0.0/16 path=65012,1
+send 14 10.6.0.0/16 path=65014,1
+send 2 10.7.0.0/16 path=9,1 orig=1.1.1.9 cluster=3.3.3.3
+send 3 10.7.0.0/16 path=9,1 orig=1.1.1.9
+send 12 10.8.0.0/16 path=65012,1 med=9
+send 13 10.8.0.0/16 path=65013,1 med=3
+dump a
+conf router bgp 65000; bgp always-compare-med; bgp bestpath as-path ignore
+dump b
+conf router bgp 65000; no bgp always-compare-med; bgp bestpath med missing-as-worst; bgp deterministic-med
+send 2 10.4.0.0/16 path=9,1
+dump c

@@ -1,0 +1,37 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ address-family ipv4 unicast
+  neighbor 10.0.0.12 route-map OUT out
+  neighbor 10.0.0.13 route-map SRC out
+bgp community alias 65011:7 seven
+bgp as-path access-list PRIV permit ^6451
+route-map OUT deny 5
+ match as-path-count 1
+route-map OUT deny 6
+ match community-limit 0
+route-map OUT permit 10
+ match alias seven
+ set as-path exclude as-path-access-list PRIV
+ set extcommunity color 01:100
+ set metric +5
+route-map OUT permit 20
+ set as-path replace any 9
+route-map SRC permit 10
+ match src-peer 10.0.0.11
+---
+# No `set extcommunity nt`: FRR sends an arbitrary value there.
+peer 11
+peer 12
+peer 13
+send 11 10.1.0.0/16 path=65011,64512,5 comm=65011:7
+send 11 10.2.0.0/16 path=65011,3,4 comm=1:1
+send 11 10.3.0.0/16 path=65011 comm=1:1
+send 11 10.4.0.0/16
+send 11 10.5.0.0/16 path=65011,8 comm=1:1 med=3
+send 12 10.6.0.0/16
+dump a
