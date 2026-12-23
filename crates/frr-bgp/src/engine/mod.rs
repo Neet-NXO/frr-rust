@@ -17,6 +17,7 @@ pub mod show;
 mod show_misc;
 mod show_path;
 mod show_peer;
+pub mod snmp;
 pub mod srv6;
 mod vpn;
 #[cfg(test)]
@@ -183,6 +184,8 @@ pub enum Event {
     Bmp(crate::bmp::BmpEvent),
     /// Received messages, for those who want a copy.
     Tap { peer: PeerId, epoch: u32, data: Vec<u8> },
+    /// SNMP asks for an object, or for the one after it.
+    Mib { oid: Vec<u32>, next: bool, reply: Sender<Option<(Vec<u32>, module_api::snmp::Value)>> },
     Stop,
 }
 
@@ -489,6 +492,7 @@ pub struct Inst {
     fib_wait: std::collections::VecDeque<(Instant, Family, Vec<Prefix>)>,
     /// By which the RIB knows packets for this VRF: IPv4 and IPv6 routes.
     vpn_label: [Option<vpn::VrfLabel>; 2],
+    pub(self) stats: snmp::VrfStats,
     /// Installed Flowspec rules, and for which VRF.
     flows: (VrfId, Vec<rib_api::FlowRule>),
 }
@@ -528,6 +532,7 @@ pub struct Engine {
     pub evpn: evpn::State,
     /// Look at the Flowspec rules again.
     flows_dirty: bool,
+    snmp: snmp::State,
 }
 
 pub struct Handle {
@@ -594,6 +599,7 @@ impl Engine {
             srv6: Default::default(),
             evpn: Default::default(),
             flows_dirty: false,
+            snmp: Default::default(),
         };
         (e, Handle { tx, ctl: ctl_rx })
     }
@@ -683,6 +689,9 @@ impl Engine {
             }
             Event::Command { line, from, reply } => {
                 let _ = reply.send(self.page(&line, from));
+            }
+            Event::Mib { oid, next, reply } => {
+                let _ = reply.send(self.mib(&oid, next));
             }
             Event::Configure { text, reply } => {
                 let _ = reply.send(self.configure(&text));
@@ -826,6 +835,7 @@ impl Engine {
                         saw_bandwidth: false,
                         fib_wait: Default::default(),
                         vpn_label: [None; 2],
+                        stats: snmp::VrfStats::new(),
                         flows: Default::default(),
                     });
                     (self.insts.len() - 1, true)
@@ -883,6 +893,7 @@ impl Engine {
         }
         self.monitor_configure();
         self.regroup(&changed);
+        self.vrf_check(None, 0);
         self.mark();
     }
 
@@ -1246,6 +1257,7 @@ impl Engine {
                 self.join_group(id, f);
             }
         }
+        self.peer_traps(id, true);
         self.mark();
     }
 
@@ -1352,6 +1364,8 @@ impl Engine {
         if let Down::Sent(n) | Down::Shutdown(n) = &why {
             s.out.send(Out::Close(n.clone()));
         }
+        self.peer_traps(id, false);
+        let p = self.peer(id);
         let inst = p.inst;
         let conf = &self.insts[inst].conf;
         let nbit = s.neg.gr_notification;
@@ -1491,6 +1505,9 @@ impl Engine {
         if let Some(a) = pre {
             self.release(a, 1);
         }
+        if matches!(f, Family::V4Unicast | Family::V6Unicast) {
+            self.insts[inst].stats.deleted += 1;
+        }
         if let Some((a, _)) = origin {
             self.release(a, 1);
         }
@@ -1595,14 +1612,19 @@ impl Engine {
                     self.fast_failover(&info);
                 }
                 self.link_changed(info.ifindex);
+                self.vrf_check(Some(info.vrf), info.ifindex);
             }
             RibEvent::InterfaceGone { ifindex, .. } => {
                 self.routers.remove(&ifindex);
                 self.advertise.remove(&ifindex);
-                if let Some(i) = self.ifaces.remove(&ifindex) {
-                    self.fast_failover(&i);
+                let gone = self.ifaces.remove(&ifindex);
+                if let Some(i) = &gone {
+                    self.fast_failover(i);
                 }
                 self.link_changed(ifindex);
+                if let Some(i) = gone {
+                    self.vrf_check(Some(i.vrf), ifindex);
+                }
             }
             ev @ (RibEvent::Vni(_) | RibEvent::VniGone { .. } | RibEvent::LocalMac(_) | RibEvent::LocalMacGone { .. } | RibEvent::Segment(_) | RibEvent::SegmentGone { .. }) => self.evpn_event(ev),
             RibEvent::RouterNeighbor { ifindex, addr, up, .. } => {
@@ -2333,6 +2355,7 @@ impl Engine {
     fn tick(&mut self) {
         self.sweep_labels();
         self.evpn_tick();
+        self.mib_tick();
         let now = Instant::now();
         let ids: Vec<PeerId> = self.live_peers().map(|p| p.id).collect();
         for id in ids {

@@ -13,7 +13,7 @@ impl Mock {
     }
 }
 
-fn give(n: &mut Net, start: u32, size: u32) {
+pub(super) fn give(n: &mut Net, start: u32, size: u32) {
     n.e.handle(Event::Rib(RibEvent::Labels { start, size }));
     n.run();
 }
@@ -104,7 +104,7 @@ router bgp 65000 vrf RED
   import vpn
 ";
 
-fn pe() -> (Net, Arc<Mock>) {
+pub(super) fn pe() -> (Net, Arc<Mock>) {
     let (mut n, m) = start(&[2], VRFS);
     vrf(&mut n, 7, "RED");
     n.up_in(11, 1, |_| {});

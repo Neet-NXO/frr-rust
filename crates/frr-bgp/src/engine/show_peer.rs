@@ -239,7 +239,7 @@ impl Engine {
         o
     }
 
-    fn local_as(&self, p: &Peer) -> u32 {
+    pub(super) fn local_as(&self, p: &Peer) -> u32 {
         p.sess.as_ref().map(|s| s.neg.local_as).filter(|a| *a != 0).unwrap_or_else(|| {
             let c = &self.insts[p.inst].conf;
             p.local_as(c).map_or(if p.kind == PeerKind::Ebgp { c.public_as() } else { c.asn }, |l| l.asn)

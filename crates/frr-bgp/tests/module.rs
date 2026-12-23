@@ -61,3 +61,15 @@ fn rpki_belongs_to_bgp_also_in_a_vrf() {
     assert!(i.running_config().starts_with("vrf red\n rpki\n  rpki cache tcp 192.0.2.1 323 preference 1\n"), "{}", i.running_config());
     i.stop(Stop::Shutdown);
 }
+
+#[test]
+fn snmp_objects_come_and_go_with_the_rib() {
+    let i = start();
+    let m = i.mib().expect("objects for SNMP");
+    assert_eq!(m.roots().len(), 3);
+    // BGP does not run.
+    assert_eq!(m.next(&m.roots()[0]), None);
+    let r = configure(&i, "no bgp snmp traps rfc4382\nbgp snmp traps bgp4-mibv2\nbgp snmp traps rfc4273\nbgp snmp traps x");
+    assert!(r[..3].iter().all(Result::is_ok) && r[3].is_err(), "{r:?}");
+    assert!(i.running_config().starts_with("no bgp snmp traps rfc4382\nbgp snmp traps bgp4-mibv2\n"), "{}", i.running_config());
+}

@@ -42,10 +42,12 @@ Working:
   files with messages, state changes and tables.
 * The `show`, `clear` and `debug` commands of FRR for all of this, with the
   same text and JSON.
+* SNMP through the main program's AgentX: BGP4-MIB, BGP4V2-MIB and
+  MPLS-L3VPN-STD-MIB with their notifications (`bgp snmp traps`). Read only.
 
 Not done yet:
 
-* SNMP, VNC, link-state routes of our own.
+* VNC, link-state routes of our own.
 * BGP sessions do not survive a restart of the RIB process yet.
 
 Different from FRR:
@@ -76,6 +78,10 @@ Different from FRR:
 * `show bgp ... version N`, `debug bgp lptest` and the event counters of update
   groups have no counterpart: routes carry no version here, and update groups
   are built in another way.
+* SNMP: absent MED and LOCAL_PREF are -1 and an atomic aggregate is 2 in the
+  BGP4-MIB, as RFC 4273 says; FRR has 0 and 1. The BGP4V2-MIB also has the AS
+  path as text. The table of routes is in the order that it had when a walk
+  through it began.
 * TCP-AO is not supported by FRR either.
 
 ## Tests
