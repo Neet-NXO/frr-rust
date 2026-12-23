@@ -6,6 +6,7 @@ use frr::child::ServiceDef;
 use frr::core;
 use module_api::*;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Run, ExitCode, Stdio};
@@ -163,8 +164,9 @@ impl Test {
             .stdout(log)
             .spawn()
             .unwrap();
+        // Not what an earlier one has left.
         eventually("start", || UnixStream::connect(dir.join("v.sock")).is_ok_and(|mut s| {
-            s.write_all(b"show version\n").is_ok() && s.set_read_timeout(Some(Duration::from_secs(5))).is_ok() && s.read(&mut [0]).is_ok_and(|n| n > 0)
+            listener(&s) == p.id() as i32 && s.write_all(b"show version\n").is_ok() && s.set_read_timeout(Some(Duration::from_secs(5))).is_ok() && s.read(&mut [0]).is_ok_and(|n| n > 0)
         }));
         p
     }
@@ -214,6 +216,14 @@ impl Test {
 fn kill(pid: i32, s: i32) {
     assert!(pid > 1);
     assert_eq!(unsafe { libc::kill(pid, s) }, 0);
+}
+/// The process that made the socket at the other end.
+fn listener(s: &UnixStream) -> i32 {
+    let mut c = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = size_of::<libc::ucred>() as u32;
+    let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut c).cast(), &mut len) };
+    assert_eq!(r, 0);
+    c.pid
 }
 fn alive(pid: i32) -> bool {
     // A zombie does not count.
@@ -332,9 +342,17 @@ fn the_management_restarts() {
 
 fn the_main_process_is_killed() {
     let mut t = Test::new("main", CONF);
-    let pids = t.pids();
+    let mut pids = t.pids();
+    let mgmt = t.pid("mgmt");
+    pids.push(mgmt);
+    // Its management is slow to end, and one can still connect to it.
+    kill(mgmt, libc::SIGSTOP);
     t.p.kill().unwrap();
     t.p.wait().unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        kill(mgmt, libc::SIGCONT);
+    });
     // The next one waits until they are gone.
     t.p = Test::launch(&t.dir);
     assert!(pids.iter().all(|p| !alive(*p)));

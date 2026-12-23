@@ -23,6 +23,7 @@ fn modules(a: &Args) -> Vec<Box<dyn Module>> {
         Box::new(ospf::Ospf6),
         Box::new(isis::Isis),
         Box::new(isis::OpenFabric),
+        Box::new(vrrp::MODULE),
     ]
 }
 
