@@ -2616,6 +2616,15 @@ impl Instance {
     pub fn public_as(&self) -> u32 {
         self.confed_id.unwrap_or(self.asn)
     }
+
+    /// What a neighbour gets of graceful restart.
+    pub fn gr_mode(&self, p: &PeerConf) -> GrMode {
+        p.graceful_restart.unwrap_or(match () {
+            _ if self.gr_disable => GrMode::Disable,
+            _ if self.gr_restart => GrMode::Restart,
+            _ => GrMode::Helper,
+        })
+    }
 }
 
 #[cfg(test)]

@@ -38,6 +38,8 @@ const COMMANDS: &[Command] = {
         Command::exec("show evpn [vni] [json]", "VNIs"),
         Command::exec("show evpn mac vni <all|(1-16777215)> [json]", "MAC addresses in VNIs"),
         Command::exec("show evpn arp-cache vni <all|(1-16777215)> [json]", "Neighbors in VNIs"),
+        Command::exec("show evpn mac vni (1-16777215) mac X:X:X:X:X:X", "One MAC address"),
+        Command::exec("show evpn arp-cache vni (1-16777215) ip <A.B.C.D|X:X::X:X>", "One neighbor"),
         Command::exec("show evpn es [json]", "Ethernet segments"),
         Command::exec("show segment-routing srv6 <locator|sid> [json]", "SRv6 locators and segments"),
         Command::exec("show pbr map [NAME] [json]", "Policy routing maps"),

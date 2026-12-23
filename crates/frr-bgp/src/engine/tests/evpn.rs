@@ -369,7 +369,11 @@ fn show_commands() {
 fn addresses_that_are_used_twice() {
     let (mut n, m) = setup("  dup-addr-detection max-moves 3 time 100\n");
     let dup = "show evpn mac vni all duplicate json";
-    let away = |n: &mut Net, seq: u32| n.evpn(2, &host(M1, None, 10, 0), Some(&format!("rt=65000:10 ecomm=06000000{seq:08x}")));
+    let away = |n: &mut Net, seq: u32| {
+        for ip in [None, Some("192.168.1.9")] {
+            n.evpn(2, &host(M1, ip, 10, 0), Some(&format!("rt=65000:10 ecomm=06000000{seq:08x}")));
+        }
+    };
     let here = |n: &mut Net, seq: u32| {
         n.rib(RibEvent::LocalMac(mac(10, M1, None, seq)));
         n.rib(RibEvent::LocalMac(mac(10, M1, Some("192.168.1.9"), seq)));
@@ -402,7 +406,10 @@ fn addresses_that_are_used_twice() {
     here(&mut n, 10);
     assert!(!n.evpn_adv(3).contains("MM:10"));
     assert!(n.e.command("clear evpn dup-addr vni 10 mac 02:00:00:00:00:02").contains("not a duplicate"));
+    let neighbors = "show evpn arp-cache vni 10 duplicate";
+    assert!(n.e.command(neighbors).contains("192.168.1.9"));
     assert_eq!(n.e.command("clear evpn dup-addr vni 10 mac 02:00:00:00:00:01"), "");
+    assert!(!n.e.command(neighbors).contains("192.168.1.9"));
     n.run();
     assert_eq!(n.evpn_adv(3).matches("MM:10").count(), 2, "{}", n.evpn_adv(3));
     n.finish();

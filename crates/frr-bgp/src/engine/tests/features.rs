@@ -615,6 +615,22 @@ fn restarting_speaker_ignores_others() {
 }
 
 #[test]
+fn only_restarting_speakers_name_families() {
+    let mut n = net(&[11, 12], " neighbor 10.0.0.12 graceful-restart-helper\n");
+    let named = |n: &Net, i: u8| {
+        let c = &n.started[&n.sims[&i].id];
+        crate::session::open_message(&c.0, &c.1).gr.map(|g| g.families.len())
+    };
+    assert_eq!((named(&n, 11), named(&n, 12)), (Some(0), Some(0)));
+    // The new mode only counts from the next session on.
+    n.cmd("configure\nrouter bgp 65000\nbgp graceful-restart");
+    assert!(n.sims[&11].closed.is_some() && n.sims[&12].closed.is_none());
+    n.up(11);
+    assert_eq!((named(&n, 11), named(&n, 12)), (Some(1), Some(0)));
+    n.finish();
+}
+
+#[test]
 fn route_refresh_both_ways() {
     let mut n = net(&[11, 12], "");
     n.send(11, P, "");

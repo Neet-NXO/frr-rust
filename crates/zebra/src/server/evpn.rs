@@ -738,6 +738,42 @@ impl Server {
                     let _ = writeln!(s, "{vni:<10}{:<19}{:<8}{:<32}{}", fmt_mac(mac), "remote", origin(&r.dest), r.seq);
                 }
             }
+            ["mac", "vni", v, "mac", m] => {
+                let (vni, mac) = (one(v)?.ok_or("one VNI expected")?, crate::config::parse_mac(m)?);
+                let (here, there) = (self.evpn.hosts.get(&(vni, mac)), self.remote_of(vni, mac));
+                let _ = writeln!(s, "MAC: {}", fmt_mac(&mac));
+                let mut ips: Vec<_> = self.evpn.neigh_set.iter().filter(|n| n.0 .0 == vni && n.1 .1 == mac).map(|n| n.0 .1).collect();
+                match (here, &there) {
+                    (Some(h), _) => {
+                        if let Some(e) = segment_of(&self.evpn.segments, h.port) {
+                            let _ = writeln!(s, " ESI: {}", fmt_esi(&e));
+                        }
+                        let _ = writeln!(s, " Intf: {}({}){}", self.net.name(h.port), h.port, if h.sticky { " Sticky Mac" } else { "" });
+                        ips = h.ips.keys().copied().collect();
+                    }
+                    (_, Some(r)) => {
+                        let _ = writeln!(s, " Remote {}: {}", if matches!(r.dest, MacDest::Vtep(_)) { "VTEP" } else { "ES" }, origin(&r.dest));
+                    }
+                    _ => return Err("this MAC address does not exist in this VNI".into()),
+                }
+                let _ = writeln!(s, " Local Seq: {} Remote Seq: {}\n Neighbors:", here.map_or(0, |h| h.seq), there.map_or(0, |r| r.seq));
+                if ips.is_empty() {
+                    s += "    No Neighbors\n";
+                }
+                ips.iter().for_each(|ip| s += &format!("    {ip}\n"));
+            }
+            ["arp-cache" | "neigh", "vni", v, "ip", a] => {
+                let (vni, ip) = (one(v)?.ok_or("one VNI expected")?, a.parse::<IpAddr>().map_err(|_| CmdError::from("invalid address"))?);
+                let here = self.evpn.hosts.range((vni, [0; 6])..=(vni, [255; 6])).find(|h| h.1.ips.contains_key(&ip));
+                let there = self.evpn.neigh_set.get(&(vni, ip)).map(|n| n.1);
+                let mac = here.map(|h| h.0 .1).or(there).ok_or("this neighbor does not exist in this VNI")?;
+                let _ = writeln!(s, "IP: {ip}\n Type: {}\n MAC: {}", if here.is_some() { "local" } else { "remote" }, fmt_mac(&mac));
+                let r = self.remote_of(vni, mac);
+                if let (None, Some(r)) = (here, &r) {
+                    let _ = writeln!(s, " Remote {}: {}", if matches!(r.dest, MacDest::Vtep(_)) { "VTEP" } else { "ES" }, origin(&r.dest));
+                }
+                let _ = writeln!(s, " Local Seq: {} Remote Seq: {}", here.map_or(0, |h| h.1.seq), r.map_or(0, |r| r.seq));
+            }
             ["arp-cache" | "neigh", "vni", v] => {
                 let only = one(v)?;
                 let _ = writeln!(s, "{:<10}{:<40}{:<8}MAC", "VNI", "IP", "Type");
@@ -761,7 +797,7 @@ impl Server {
                     let _ = writeln!(s, "{} remote {}", fmt_esi(e), v.join(" "));
                 }
             }
-            _ => return Err("expected: show evpn [vni | mac vni (N|all) | arp-cache vni (N|all) | es]".into()),
+            _ => return Err("expected: show evpn [vni | mac vni (N|all) [mac M] | arp-cache vni (N|all) [ip A] | es]".into()),
         }
         Ok(s)
     }

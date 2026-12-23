@@ -136,7 +136,7 @@ impl Engine {
             ["route", "vni", rest @ ..] => self.evpn_show_tables(rest, false, js),
             ["route", rest @ ..] => {
                 let full = rest.contains(&"rd") || rest.contains(&"detail");
-                self.evpn_show_routes(inst, rest, if full { Style::Detail } else { Style::Short }, js, cur)
+                self.evpn_show_routes(inst, rest, if full { Style::Detail } else { Style::Each }, js, cur)
             }
             ["all"] => self.evpn_show_routes(inst, &[], Style::Short, js, cur),
             [rest @ .., "tags"] => self.evpn_show_routes(inst, rest, Style::Tags, js, cur),

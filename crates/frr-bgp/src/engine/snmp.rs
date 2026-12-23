@@ -308,7 +308,7 @@ impl Engine {
             4 => int(4),
             5 => s.map_or(none, |s| ip4(s.local.ip())),
             6 => int(s.map_or(0, |s| s.local.port())),
-            7 => s.map_or(none, |s| ip4(s.remote.ip())),
+            7 => ip4(a),
             8 => int(s.map_or(0, |s| s.remote.port())),
             9 => int(p.remote_as),
             10 => load(&p.stats.rx[update]),
@@ -385,7 +385,8 @@ impl Engine {
     fn v2_peer(&self, index: &[u32], c: u32) -> Option<Value> {
         let p = self.v2_find(index)?;
         let i = &self.insts[p.inst];
-        let (local, remote) = p.sess.as_ref().map(|s| (s.local, s.remote)).unzip();
+        let (local, port_there) = p.sess.as_ref().map(|s| (s.local, s.remote)).unzip();
+        let remote = p.addr.map_or(attr::NO_NEXTHOP, bare);
         let ty = |a: Option<SocketAddr>| int(a.map_or(0, |a| kind(a.ip())));
         let addr = |a: Option<SocketAddr>| octets(a.map_or(attr::NO_NEXTHOP, |a| bare(a.ip())));
         let port = |a: Option<SocketAddr>| gauge(a.map_or(0, |a| a.port()));
@@ -393,12 +394,12 @@ impl Engine {
             1 => gauge(i.vrf.0),
             2 => ty(local),
             3 => addr(local),
-            4 => ty(remote),
-            5 => addr(remote),
+            4 => int(kind(remote)),
+            5 => octets(remote),
             6 => port(local),
             7 => gauge(self.local_as(p)),
             8 => octets(i.router_id.into()),
-            9 => port(remote),
+            9 => port(port_there),
             10 => gauge(p.remote_as),
             11 => Value::OctetString(p.remote_id.into()),
             12 => int(if p.conf.shutdown.is_some() || p.held.is_some() { 1 } else { 2 }),

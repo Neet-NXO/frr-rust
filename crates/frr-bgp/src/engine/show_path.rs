@@ -17,6 +17,8 @@ pub(super) type Want<'a> = &'a dyn Fn(KeyRef<'_>, DestId, &Path) -> bool;
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Style {
     Short,
+    /// The same with route and route distinguisher in each line.
+    Each,
     Detail,
     /// Paths that policy refused, and others as they were received.
     Received,
@@ -816,7 +818,9 @@ impl Engine {
                         continue;
                     }
                     let st = if refused { " *>".into() } else { Self::status(p, r, src.is_some_and(|s| s.kind == PeerKind::Ibgp), rpki) };
-                    let name = if n == 0 { &name[..] } else { "" };
+                    // `show bgp l2vpn evpn route` has it all in each line.
+                    let each = c.rd.filter(|_| style == Style::Each).map(|rd| format!("{name} RD {}", RouteDist(rd)));
+                    let name = each.as_deref().unwrap_or(if n == 0 { &name[..] } else { "" });
                     match style {
                         Style::Tags | Style::Overlay => self.special(&mut o, style, &st, name, a),
                         _ => self.short(&mut o, f, &st, name, a, src),

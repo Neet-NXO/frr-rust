@@ -131,10 +131,10 @@ pub struct Stats {
     pub rejects: [AtomicU32; REJECTS],
 }
 
-/// Seconds since the first call.
+/// Seconds since the first call, from 1: 0 stands for never.
 pub fn clock() -> u32 {
     static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
-    START.elapsed().as_secs() as u32
+    START.elapsed().as_secs() as u32 + 1
 }
 
 impl Stats {
@@ -235,7 +235,9 @@ pub struct SessionConf {
     pub gr_time: u16,
     pub gr_restarting: bool,
     pub gr_forwarding: bool,
+    /// Announce graceful restart, and that we do it ourselves.
     pub gr: bool,
+    pub gr_restarter: bool,
     pub llgr_time: u32,
     pub gr_notification: bool,
     /// AS of the instance, and the one to try as well with `dual-as`.
@@ -753,7 +755,7 @@ impl Engine {
     /// neighbours keep our routes until we are back.
     fn stop(&mut self) {
         self.stopping = true;
-        let ids: Vec<PeerId> = self.live_peers().filter(|p| !self.insts[p.inst].conf.gr_restart).map(|p| p.id).collect();
+        let ids: Vec<PeerId> = self.live_peers().filter(|p| self.insts[p.inst].conf.gr_mode(&p.conf) != GrMode::Restart).map(|p| p.id).collect();
         for id in ids {
             if let Some(s) = &self.peer(id).sess {
                 s.out.send(Out::Close(Notification::cease(2, "")));
@@ -986,7 +988,8 @@ impl Engine {
             gr_time: n.gr_restart_time,
             gr_restarting: inst.hold_until.is_some() && n.gr_restart,
             gr_forwarding: n.gr_preserve_fw,
-            gr: !n.gr_disable && c.graceful_restart != Some(GrMode::Disable),
+            gr: n.gr_mode(c) != GrMode::Disable,
+            gr_restarter: n.gr_mode(c) == GrMode::Restart,
             llgr_time: n.llgr_stale_time,
             gr_notification: n.gr_notification,
             asn: n.asn,
@@ -1030,8 +1033,9 @@ impl Engine {
                             self.bfd_register(id, Some(a));
                         }
                     }
+                    let differs = old.session_differs(c) || was.gr_mode(&old) != conf.gr_mode(c);
                     let told = !all && old.only_capabilities_differ(c) && self.changes_capabilities(id);
-                    if all || old.session_differs(c) && !told {
+                    if all || differs && !told {
                         self.held_clear(id);
                         self.restart_peer(id, Notification::cease(6, ""));
                         continue;
@@ -1380,8 +1384,7 @@ impl Engine {
             Down::Received(n) => nbit && (n.code, n.sub) != (6, 9),
             Down::Sent(n) => nbit && n.code == 4,
             Down::Shutdown(_) => false,
-        } && !conf.gr_disable
-            && self.peer(id).conf.graceful_restart != Some(GrMode::Disable);
+        } && conf.gr_mode(&p.conf) != GrMode::Disable;
         let time = s.neg.gr.as_ref().map_or(0, |g| g.time);
         for f in s.neg.families.iter().copied() {
             self.leave_groups(id, f);

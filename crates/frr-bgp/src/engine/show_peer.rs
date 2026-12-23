@@ -426,10 +426,7 @@ impl Engine {
             GrMode::Helper => "Helper",
             GrMode::Disable => "Disable",
         };
-        let ours = match p.conf.graceful_restart {
-            Some(m) => name(m).to_string(),
-            None => name(if c.gr_disable { GrMode::Disable } else if c.gr_restart { GrMode::Restart } else { GrMode::Helper }).to_string() + "*",
-        };
+        let ours = name(c.gr_mode(&p.conf)).to_string() + if p.conf.graceful_restart.is_none() { "*" } else { "" };
         let remote = match theirs {
             None => "NotApplicable",
             Some(o) => match &o.gr {
@@ -504,7 +501,10 @@ impl Engine {
             let _ = writeln!(o, "  Neighbor under common administration");
         }
         let _ = writeln!(o, "  BGP state = {}", self.state_line(p));
-        let ago = |at: &AtomicU32| uptime(clock().saturating_sub(at.load(Relaxed)) as u64);
+        let ago = |at: &AtomicU32| match at.load(Relaxed) {
+            0 => "never".to_string(),
+            t => uptime(clock().saturating_sub(t) as u64),
+        };
         let _ = writeln!(o, "  Last read {}, Last write {}", ago(&p.stats.last_rx), ago(&p.stats.last_tx));
         let (hold, keep) = self.timers(p);
         let _ = writeln!(o, "  Hold time is {hold} seconds, keepalive interval is {keep} seconds");
@@ -1111,7 +1111,7 @@ fn capabilities(o: &mut String, a: &Open, b: &Open) {
         for f in FAMILIES {
             let get = |x: &Open| x.addpath.iter().find(|y| y.0 == f).map_or((false, false), |y| (y.1, y.2));
             let (x, y) = (get(a), get(b));
-            for (dir, m, n) in [("TX", x.1, y.0), ("RX", x.0, y.1)] {
+            for (dir, m, n) in [("TX", x.1, y.1), ("RX", x.0, y.0)] {
                 if let Some(t) = both(m, n) {
                     let _ = writeln!(o, "      {}: {dir} {t}", title(f));
                 }
@@ -1194,7 +1194,7 @@ fn capabilities_json(a: &Open, b: &Open) -> Value {
         let get = |x: &Open| x.addpath.iter().find(|y| y.0 == f).map_or((false, false), |y| (y.1, y.2));
         let (x, y) = (get(a), get(b));
         let mut j = Map::new();
-        for (dir, m, n) in [("tx", x.1, y.0), ("rx", x.0, y.1)] {
+        for (dir, m, n) in [("tx", x.1, y.1), ("rx", x.0, y.0)] {
             if m || n {
                 j.insert(format!("{dir}AdvertisedAndReceived"), (m && n).into());
                 j.insert(format!("{dir}Advertised"), m.into());
@@ -1237,7 +1237,7 @@ fn capabilities_json(a: &Open, b: &Open) -> Value {
     m.insert("softwareVersion".into(), v.into());
     m.insert("linkLocalNextHop".into(), json!({ "advertised": a.link_local, "received": b.link_local }));
     if let Some(g) = &b.gr {
-        m.insert("gracefulRestartRemoteTimerMsecs".into(), (g.time as u64 * 1000).into());
+        m.insert("gracefulRestartRemoteTimerSec".into(), g.time.into());
         let f: Map<String, Value> = g.families.iter().map(|f| (camel(f.0).into(), if f.1 { json!({ "preserved": true }) } else { json!({}) })).collect();
         m.insert("addressFamiliesByPeer".into(), if f.is_empty() { "none".into() } else { f.into() });
     }
