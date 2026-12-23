@@ -99,7 +99,6 @@ fn u128k(k: K128) -> u128 {
 }
 
 /// Maps prefixes of both families to a `u32`.
-#[derive(Default)]
 pub struct PrefixTable {
     v4: Vec<FastMap<u32, u32>>,
     /// Lengths 0 to 64.
@@ -130,6 +129,12 @@ macro_rules! on_map {
 fn shrink<K: Eq + Hash>(m: &mut FastMap<K, u32>) {
     if m.capacity() > 1024 && m.len() < m.capacity() / 8 {
         m.shrink_to(m.len() * 2);
+    }
+}
+
+impl Default for PrefixTable {
+    fn default() -> PrefixTable {
+        PrefixTable::new()
     }
 }
 

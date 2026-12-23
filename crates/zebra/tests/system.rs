@@ -434,9 +434,10 @@ fn converges_after_chaos() {
     let mut got = vec![];
     let mut kernel = || {
         got = ["route show proto bgp", "-6 route show proto bgp"].iter().filter(|a| v6 || !a.starts_with('-')).flat_map(|a| {
-            ip(a).lines().map(|l| {
+            // Next hops can be on lines of their own.
+            ip(a).replace("\n\t", " ").lines().map(|l| {
                 let w: Vec<&str> = l.split_whitespace().collect();
-                let at = w.iter().position(|w| *w == "via").unwrap();
+                let at = w.iter().position(|w| *w == "via").unwrap_or_else(|| panic!("no gateway: {l}"));
                 (p(w[0]), format!("{} {}", w[0], w[at..at + 4].join(" ")))
             }).collect::<Vec<_>>()
         }).collect::<Vec<_>>();

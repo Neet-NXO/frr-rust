@@ -421,6 +421,7 @@ impl Core {
         RouteAttrs { group: self.groups[k.group].key.nhs.clone(), distance: k.distance, metric: k.metric, tag: k.tag }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn set(&mut self, vrf: u32, p: &Prefix, val: &mut Option<u32>, proto: Proto, sub: u32, new: Option<u32>, q: &mut Queue) {
         if val.is_none() && new.is_none() {
             return;
@@ -492,7 +493,7 @@ impl Core {
         let resolved = self.groups[g].resolved.clone();
         let fresh = resolved.iter().any(|r| {
             let k = Rnh { weight: 1, ..*r };
-            self.single_ids.get(&k).map_or(true, |id| !self.singles[*id].installed)
+            self.single_ids.get(&k).is_none_or(|id| !self.singles[*id].installed)
         });
         let want: Vec<(u32, u8)> = resolved.iter().map(|r| (self.single(*r), r.weight)).collect();
         if !fresh && self.groups[g].kernel.as_ref() == Some(&want) {
@@ -867,6 +868,14 @@ impl Rib {
     /// Withdraw all routes of `proto`.
     pub fn flush(&mut self, vrf: Option<u32>, proto: Proto) {
         let core = &mut self.core;
+        // Deleting a group makes the kernel drop its routes, which is much
+        // faster than deleting them. Possible where no other protocol uses it.
+        let mut dying: Vec<bool> = core.groups.v.iter()
+            .map(|g| g.as_ref().is_some_and(|g| g.kernel.is_some() && (vrf.is_none() || vrf == Some(g.key.vrf))))
+            .collect();
+        for (_, p) in core.paths.iter().filter(|(_, p)| p.key.proto != proto) {
+            dying[p.key.group as usize] = false;
+        }
         for v in self.vrfs.values_mut().filter(|v| vrf.is_none() || vrf == Some(v.id)) {
             let id = v.id;
             let mut q = Queue { q4: &mut v.q4, q6: &mut v.q6 };
@@ -880,6 +889,9 @@ impl Rib {
                 for s in subs {
                     *slot = core.replace(*slot, proto, s, None);
                 }
+                if before.is_some_and(|b| dying[b.group as usize]) && *slot & (QUEUED | FAILED) == 0 {
+                    *slot &= !INSTALLED;
+                }
                 let after = core.best(*slot, Group::active);
                 core.changed(id, p, slot, before, after, &mut q);
                 if *slot & (ID | QUEUED) == NONE {
@@ -888,6 +900,9 @@ impl Rib {
                     q.push(p);
                 }
             });
+        }
+        for g in (0..dying.len()).filter(|g| dying[*g]) {
+            core.drop_group(g as u32);
         }
     }
 
@@ -1250,7 +1265,7 @@ impl Rib {
             });
             let mut extra = vec![];
             have.for_each(|p, _| {
-                if v.table.get(&p).map_or(true, |s| s & (INSTALLED | QUEUED) == 0) {
+                if v.table.get(&p).is_none_or(|s| s & (INSTALLED | QUEUED) == 0) {
                     extra.push(p);
                 }
             });

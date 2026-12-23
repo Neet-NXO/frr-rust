@@ -546,6 +546,7 @@ impl Server {
                     }
                     if !self.clients.values().any(|o| o.proto == c.proto) {
                         self.rib.flush(None, c.proto);
+                        self.since_trim = usize::MAX / 2;
                         if c.proto == Proto::Static {
                             self.statics.clear();
                             self.sync_statics();
@@ -563,7 +564,10 @@ impl Server {
                     self.rib.untrack(vrf, a);
                 }
             }
-            Cmd::Flush(proto, vrf) => self.rib.flush(vrf, proto),
+            Cmd::Flush(proto, vrf) => {
+                self.rib.flush(vrf, proto);
+                self.since_trim = usize::MAX / 2;
+            }
             Cmd::Cli(line, tx) => {
                 let r = self.command(&line);
                 let _ = tx.send(r);
@@ -891,7 +895,7 @@ impl Server {
             if !rib::is_our_rtprot(r.proto) {
                 foreign.push((*vrf, r));
             } else if r.metric == rib::KERNEL_METRIC && !(sweeping && rib::id_range(r.nhid) != Some(1 - self.old_range)) {
-                ours.entry(*vrf).or_insert_with(PrefixTable::new).update(&r.prefix, |v| *v = Some(r.nhid));
+                ours.entry(*vrf).or_default().update(&r.prefix, |v| *v = Some(r.nhid));
             }
         })?;
         let n = self.rib.audit(&ours);
@@ -986,7 +990,7 @@ impl Server {
             s.gone = None;
             let kind = self.conf.ifs.get(name).and_then(|c| c.kind.as_ref());
             // If the parent is gone as well, come back together with it.
-            if kind.is_some_and(|k| k.parent().map_or(true, |p| self.net.by_name(p).is_some())) {
+            if kind.is_some_and(|k| k.parent().is_none_or(|p| self.net.by_name(p).is_some())) {
                 crate::log!("{name} was deleted on the system");
                 self.conf.ifs.remove(name);
             }
@@ -996,6 +1000,7 @@ impl Server {
             if expired(*g) {
                 crate::log!("VRF {name} was deleted on the system");
                 conf.vrfs.remove(name);
+                conf.statics.retain(|s| s.vrf != *name);
             }
             !expired(*g)
         });
@@ -1465,7 +1470,7 @@ impl Server {
                 }
             }
             ["interface"] | ["interface", _] => {
-                for l in self.net.links.values().filter(|l| w.get(1).map_or(true, |n| *n == l.name)) {
+                for l in self.net.links.values().filter(|l| w.get(1).is_none_or(|n| *n == l.name)) {
                     let conf = self.conf.ifs.get(&l.name);
                     let updown = |b| if b { "up" } else { "down" };
                     let _ = writeln!(s, "Interface {} is {}, line protocol is {}", l.name, updown(l.up()), updown(l.usable()));
