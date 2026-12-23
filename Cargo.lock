@@ -3,6 +3,19 @@
 version = 4
 
 [[package]]
+name = "bfd"
+version = "0.1.0"
+dependencies = [
+ "bfd-api",
+ "libc",
+ "module-api",
+ "proto-rt",
+ "rib-api",
+ "serde_json",
+ "testnet",
+]
+
+[[package]]
 name = "bfd-api"
 version = "0.1.0"
 dependencies = [

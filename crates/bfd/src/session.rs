@@ -1,0 +1,774 @@
+//! One session: the state machine and timing rules of RFC 5880, section 6, and
+//! the S-BFD initiator of RFC 7880, section 7.3. Knows nothing of sockets.
+
+use crate::packet::*;
+use bfd_api::{Diag, SessionState};
+use proto_rt::{Keychain, Rng};
+use std::time::{Duration, Instant};
+
+/// Interval while the session is not up (6.8.3).
+const SLOW: u32 = 1_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Two routers talking to each other.
+    Async,
+    /// S-BFD towards a reflector with this discriminator.
+    SbfdInit(u32),
+    /// Packets that the network brings back to us.
+    SbfdEcho,
+}
+
+/// Settings in effect. Times are in microseconds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Params {
+    pub mult: u8,
+    pub min_tx: u32,
+    pub min_rx: u32,
+    /// Send echo packets.
+    pub echo: bool,
+    pub echo_tx: u32,
+    /// 0: we do not return echo packets.
+    pub echo_rx: u32,
+    pub shutdown: bool,
+    pub passive: bool,
+    pub min_ttl: u8,
+    pub cpi: bool,
+    pub log: bool,
+    pub key_chain: Option<String>,
+    pub meticulous: bool,
+}
+
+impl Default for Params {
+    fn default() -> Params {
+        Params {
+            mult: 3, min_tx: 300_000, min_rx: 300_000, echo: false, echo_tx: 50_000, echo_rx: 50_000, shutdown: false,
+            passive: false, min_ttl: 254, cpi: false, log: false, key_chain: None, meticulous: false,
+        }
+    }
+}
+
+/// What the neighbor said last.
+#[derive(Clone, Copy, Debug)]
+pub struct Remote {
+    pub discr: u32,
+    pub state: SessionState,
+    pub diag: u8,
+    pub mult: u8,
+    pub min_tx: u32,
+    pub min_rx: u32,
+    pub min_echo_rx: u32,
+    pub demand: bool,
+    pub cpi: bool,
+    pub heard: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub rx: u64,
+    pub tx: u64,
+    pub rx_bad: u64,
+    pub tx_fail: u64,
+    pub echo_rx: u64,
+    pub echo_tx: u64,
+    pub ups: u64,
+    pub downs: u64,
+    pub notified: u64,
+    pub auth_fail: u64,
+    pub auth_type: u64,
+    pub auth_password: u64,
+    pub auth_digest: u64,
+    pub auth_seq: u64,
+}
+
+#[derive(Debug)]
+pub enum Out {
+    Control(Vec<u8>),
+    Echo,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct AuthSeq {
+    tx: u32,
+    /// Last accepted number, if known.
+    rx: Option<u32>,
+}
+
+pub struct Session {
+    pub discr: u32,
+    pub mode: Mode,
+    pub p: Params,
+    pub state: SessionState,
+    pub diag: Diag,
+    pub remote: Remote,
+    pub stats: Stats,
+    /// Since when the session is up, or else down.
+    pub since: Option<Instant>,
+    /// What we tell the neighbor; differs from `p` only until a poll sequence
+    /// ends.
+    used_tx: u32,
+    used_rx: u32,
+    polling: bool,
+    last_tx: Option<Instant>,
+    last_rx: Option<Instant>,
+    /// Jittered interval, measured from `last_tx`.
+    gap: Duration,
+    pub echo_active: bool,
+    echo_last_tx: Option<Instant>,
+    echo_last_rx: Option<Instant>,
+    echo_gap: Duration,
+    rtt: std::collections::VecDeque<u32>,
+    seq: AuthSeq,
+    rng: Rng,
+}
+
+const NOBODY: Remote = Remote {
+    discr: 0, state: SessionState::Down, diag: 0, mult: 0, min_tx: 0, min_rx: 1, min_echo_rx: 0, demand: false, cpi: false, heard: false,
+};
+
+fn us(v: u32) -> Duration {
+    Duration::from_micros(v as u64)
+}
+
+impl Session {
+    pub fn new(discr: u32, mode: Mode, p: Params, mut rng: Rng) -> Session {
+        let state = if p.shutdown { SessionState::AdminDown } else { SessionState::Down };
+        let (used_tx, used_rx) = (p.min_tx.max(SLOW), p.min_rx);
+        let seq = AuthSeq { tx: rng.next() as u32, rx: None };
+        let remote = if let Mode::SbfdInit(d) = mode { Remote { discr: d, ..NOBODY } } else { NOBODY };
+        Session {
+            discr, mode, p, state, diag: Diag::None, remote, stats: Stats::default(), since: None, used_tx, used_rx,
+            polling: false, last_tx: None, last_rx: None, gap: Duration::ZERO, echo_active: false, echo_last_tx: None,
+            echo_last_rx: None, echo_gap: Duration::ZERO, rtt: Default::default(), seq, rng,
+        }
+    }
+
+    pub fn configure(&mut self, p: Params, now: Instant, out: &mut Vec<Out>) {
+        if p == self.p {
+            return;
+        }
+        let old = std::mem::replace(&mut self.p, p);
+        if self.p.key_chain != old.key_chain || self.p.meticulous != old.meticulous {
+            self.seq.rx = None;
+        }
+        if self.p.shutdown != old.shutdown {
+            if self.p.shutdown {
+                self.go(SessionState::AdminDown, Diag::AdminDown, now);
+            } else {
+                self.go(SessionState::Down, Diag::None, now);
+            }
+            out.clear();
+            self.last_tx = None;
+        }
+        self.renegotiate();
+        self.adjust_echo(now);
+    }
+
+    /// Bring the intervals in use in line with the configuration, by a poll
+    /// sequence if the neighbor has to know first.
+    fn renegotiate(&mut self) {
+        let up = self.state == SessionState::Up;
+        let mut tx = if up { self.p.min_tx } else { self.p.min_tx.max(SLOW) };
+        let mut rx = self.p.min_rx;
+        if self.mode != Mode::Async {
+            // Nobody to negotiate with; an initiator sends at its rate at once.
+            (self.used_tx, self.used_rx) = (self.p.min_tx, rx);
+            return;
+        }
+        if self.echo_active {
+            // The echo function does the detection, so control packets can be slow.
+            (tx, rx) = (tx.max(SLOW), rx.max(SLOW));
+        }
+        if tx == self.used_tx && rx == self.used_rx {
+            return;
+        }
+        if up {
+            self.polling = true;
+        }
+        // Up: never slower to send nor quicker to give up before the neighbor
+        // has confirmed that it knows (6.8.3).
+        if !up || tx < self.used_tx {
+            self.used_tx = tx;
+        }
+        if !up || rx > self.used_rx {
+            self.used_rx = rx;
+        }
+        self.gap = self.gap.min(us(self.interval()));
+    }
+
+    fn target(&self) -> (u32, u32) {
+        let up = self.state == SessionState::Up;
+        let slow = !up || self.echo_active;
+        let tx = if slow { self.p.min_tx.max(SLOW) } else { self.p.min_tx };
+        (tx, if self.echo_active { self.p.min_rx.max(SLOW) } else { self.p.min_rx })
+    }
+
+    fn go(&mut self, state: SessionState, diag: Diag, now: Instant) {
+        let was = std::mem::replace(&mut self.state, state);
+        self.diag = diag;
+        if was == state {
+            return;
+        }
+        if state == SessionState::Up {
+            self.stats.ups += 1;
+            self.since = Some(now);
+        } else if was == SessionState::Up {
+            self.stats.downs += 1;
+            self.since = Some(now);
+        }
+        if state != SessionState::Up {
+            self.polling = false;
+            self.stop_echo();
+        }
+        self.renegotiate();
+        self.adjust_echo(now);
+        // Tell the neighbor soon.
+        self.gap = Duration::ZERO;
+    }
+
+    /// The interface is gone, or something else that needs no waiting.
+    pub fn path_down(&mut self, now: Instant) {
+        if self.state != SessionState::AdminDown && self.state != SessionState::Down {
+            self.go(SessionState::Down, Diag::PathDown, now);
+            self.forget();
+        }
+    }
+
+    /// How often we send, before jitter.
+    pub fn interval(&self) -> u32 {
+        if self.mode == Mode::Async { self.used_tx.max(self.remote.min_rx) } else { self.used_tx }
+    }
+
+    /// How long without packets until the session goes down (6.8.4).
+    pub fn detection_time(&self) -> Duration {
+        match self.mode {
+            Mode::Async => us(self.used_rx.max(self.remote.min_tx)) * self.remote.mult as u32,
+            _ => us(self.used_tx.max(self.p.min_rx)) * self.p.mult as u32,
+        }
+    }
+
+    pub fn echo_interval(&self) -> u32 {
+        self.p.echo_tx.max(self.remote.min_echo_rx)
+    }
+
+    fn sends(&self) -> bool {
+        match self.mode {
+            Mode::Async => {
+                (self.remote.discr != 0 || !self.p.passive)
+                    && self.remote.min_rx != 0
+                    && !(self.remote.demand && self.remote.state == SessionState::Up && self.state == SessionState::Up && !self.polling)
+            }
+            _ => self.state != SessionState::AdminDown,
+        }
+    }
+
+    /// When to call [`Session::tick`].
+    pub fn deadline(&self, now: Instant) -> Option<Instant> {
+        [
+            self.sends().then(|| self.last_tx.map_or(now, |t| t + self.gap)),
+            self.detect_at(),
+            self.echo_active.then(|| self.echo_last_tx.map_or(now, |t| t + self.echo_gap)),
+            self.echo_detect_at(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn detect_at(&self) -> Option<Instant> {
+        self.last_rx.map(|t| t + self.detection_time())
+    }
+    fn echo_detect_at(&self) -> Option<Instant> {
+        self.echo_last_rx.filter(|_| self.echo_active).map(|t| t + us(self.echo_interval()) * self.p.mult as u32)
+    }
+
+    pub fn tick(&mut self, now: Instant, keys: &Keychain, out: &mut Vec<Out>) {
+        if self.detect_at().is_some_and(|t| t <= now) {
+            if matches!(self.state, SessionState::Init | SessionState::Up) {
+                self.go(SessionState::Down, Diag::ControlExpired, now);
+            }
+            self.forget();
+        }
+        if self.echo_detect_at().is_some_and(|t| t <= now) && self.state == SessionState::Up {
+            self.go(SessionState::Down, Diag::EchoFailed, now);
+        }
+        if self.sends() && self.last_tx.is_none_or(|t| t + self.gap <= now) {
+            self.transmit(0, now, keys, out);
+        }
+        if self.echo_active && self.echo_last_tx.is_none_or(|t| t + self.echo_gap <= now) {
+            self.echo_last_tx = Some(now);
+            // Without an answer to the first one, count from its departure.
+            self.echo_last_rx.get_or_insert(now);
+            self.echo_gap = self.jitter(self.echo_interval());
+            self.stats.echo_tx += 1;
+            out.push(Out::Echo);
+        }
+    }
+
+    /// The neighbor has been silent for the detection time (6.8.1: RemoteDiscr).
+    fn forget(&mut self) {
+        self.last_rx = None;
+        self.seq.rx = None;
+        if self.mode == Mode::Async {
+            self.remote = Remote { diag: self.remote.diag, ..NOBODY };
+        }
+    }
+
+    fn jitter(&mut self, interval: u32) -> Duration {
+        // 6.8.7: reduced by up to 25 %; with a multiplier of 1 by at least 10 %.
+        self.rng.jitter(us(interval), 75, if self.p.mult == 1 { 90 } else { 100 })
+    }
+
+    fn auth_type(&self, k: &proto_rt::cli::Key) -> AuthType {
+        use proto_rt::auth::HmacAlgo;
+        use proto_rt::cli::KeyAlgo;
+        match k.algo {
+            Some(KeyAlgo::Md5 | KeyAlgo::Hmac(HmacAlgo::Md5)) => {
+                if self.p.meticulous { AuthType::MeticulousMd5 } else { AuthType::Md5 }
+            }
+            Some(KeyAlgo::Hmac(_)) => {
+                if self.p.meticulous { AuthType::MeticulousSha1 } else { AuthType::Sha1 }
+            }
+            Some(KeyAlgo::Clear) | None => AuthType::Simple,
+        }
+    }
+
+    /// Name of the algorithm in use, if authentication works.
+    pub fn auth_in_use(&self, keys: &Keychain) -> Option<&'static str> {
+        keys.sending(self.p.key_chain.as_ref()?).map(|k| self.auth_type(k).name())
+    }
+
+    fn transmit(&mut self, extra: u8, now: Instant, keys: &Keychain, out: &mut Vec<Out>) {
+        let (tx, rx) = self.target();
+        let mut p = Packet {
+            diag: self.diag as u8,
+            state: self.state,
+            flags: extra,
+            mult: self.p.mult,
+            my_discr: self.discr,
+            your_discr: self.remote.discr,
+            min_tx: tx,
+            min_rx: rx,
+            min_echo_rx: if self.p.echo_rx != 0 { self.p.echo_rx } else { 0 },
+        };
+        if self.p.cpi {
+            p.flags |= CPI;
+        }
+        match self.mode {
+            Mode::Async => {
+                // Poll and final are never set together (6.5).
+                if self.polling && extra & FINAL == 0 {
+                    p.flags |= POLL;
+                }
+            }
+            // RFC 7880, 7.3.2. The state is what we want of the reflector.
+            Mode::SbfdInit(d) => (p.flags, p.your_discr, p.state, p.min_rx, p.min_echo_rx) = (extra | DEMAND, d, SessionState::Up, 0, 0),
+            Mode::SbfdEcho => (p.your_discr, p.state) = (self.discr, SessionState::Up),
+        }
+        let bytes = match &self.p.key_chain {
+            None => p.write(),
+            Some(c) => {
+                // Without a valid key we stay silent rather than send unprotected.
+                let Some(k) = keys.sending(c) else {
+                    self.last_tx = Some(now);
+                    self.gap = Duration::from_secs(1);
+                    return;
+                };
+                self.seq.tx = self.seq.tx.wrapping_add(1);
+                p.write_signed(self.auth_type(k), k.id as u8, k.secret.as_deref().unwrap_or_default(), self.seq.tx)
+            }
+        };
+        self.stats.tx += 1;
+        if self.mode == Mode::SbfdEcho {
+            self.stats.echo_tx += 1;
+        }
+        out.push(Out::Control(bytes));
+        // A final is an answer and does not count as a periodic packet.
+        if extra & FINAL == 0 {
+            self.last_tx = Some(now);
+            let i = self.interval();
+            self.gap = self.jitter(i);
+        }
+    }
+
+    /// RFC 5880, 6.7.
+    fn authentic(&mut self, a: Option<Auth>, whole: &[u8], keys: &Keychain) -> bool {
+        let Some(chain) = self.p.key_chain.clone() else {
+            self.stats.auth_type += a.is_some() as u64;
+            return a.is_none();
+        };
+        let Some(a) = a else {
+            self.stats.auth_type += 1;
+            return false;
+        };
+        let (mut type_ok, mut seq) = (false, None);
+        for k in keys.accepting(&chain, Some(a.key_id as u32)) {
+            let ty = self.auth_type(k);
+            if ty as u8 == a.ty {
+                type_ok = true;
+                seq = a.verify(ty, whole, k.secret.as_deref().unwrap_or_default()).map(|s| (ty, s));
+            }
+        }
+        match seq {
+            None if !type_ok => self.stats.auth_type += 1,
+            None if a.ty == AuthType::Simple as u8 => self.stats.auth_password += 1,
+            None => self.stats.auth_digest += 1,
+            Some((AuthType::Simple, _)) => return true,
+            Some((ty, s)) => {
+                if let Some(last) = self.seq.rx {
+                    let ahead = s.wrapping_sub(last);
+                    let max = 3 * self.remote.mult.max(1) as u32;
+                    if ahead > max || (ty.meticulous() && ahead == 0) {
+                        self.stats.auth_seq += 1;
+                        return false;
+                    }
+                }
+                self.seq.rx = Some(s);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A control packet for this session has arrived (6.8.6).
+    pub fn receive(&mut self, p: &Packet, a: Option<Auth>, whole: &[u8], now: Instant, keys: &Keychain, out: &mut Vec<Out>) {
+        if !self.authentic(a, whole, keys) {
+            self.stats.auth_fail += 1;
+            self.stats.rx_bad += 1;
+            return;
+        }
+        self.stats.rx += 1;
+        if self.mode != Mode::Async {
+            return self.receive_sbfd(p, now);
+        }
+        self.remote = Remote {
+            discr: p.my_discr,
+            state: p.state,
+            diag: p.diag,
+            mult: p.mult,
+            min_tx: p.min_tx,
+            min_rx: p.min_rx,
+            min_echo_rx: p.min_echo_rx,
+            demand: p.flags & DEMAND != 0,
+            cpi: p.flags & CPI != 0,
+            heard: true,
+        };
+        if p.flags & FINAL != 0 && self.polling {
+            self.polling = false;
+            (self.used_tx, self.used_rx) = self.target();
+        }
+        self.last_rx = Some(now);
+        // A neighbor that now accepts packets more often gets them.
+        self.gap = self.gap.min(us(self.interval()));
+        if self.state == SessionState::AdminDown {
+            return;
+        }
+        use SessionState::*;
+        match (p.state, self.state) {
+            (AdminDown, Down) => {}
+            (AdminDown, _) => self.go(Down, Diag::NeighborDown, now),
+            (Down, Down) => self.go(Init, Diag::None, now),
+            (Init, Down | Init) | (Up, Init) => self.go(Up, Diag::None, now),
+            (Down, Up) => self.go(Down, Diag::NeighborDown, now),
+            _ => {}
+        }
+        self.adjust_echo(now);
+        if p.flags & POLL != 0 {
+            self.transmit(FINAL, now, keys, out);
+        }
+    }
+
+    fn receive_sbfd(&mut self, p: &Packet, now: Instant) {
+        self.remote.state = p.state;
+        self.remote.diag = p.diag;
+        self.remote.heard = true;
+        if self.mode == Mode::SbfdEcho {
+            self.stats.echo_rx += 1;
+        }
+        if self.state == SessionState::AdminDown {
+            return;
+        }
+        if p.state == SessionState::AdminDown {
+            self.last_rx = None;
+            if self.state == SessionState::Up {
+                self.go(SessionState::Down, Diag::NeighborDown, now);
+            }
+            return;
+        }
+        self.last_rx = Some(now);
+        if self.state != SessionState::Up {
+            self.go(SessionState::Up, Diag::None, now);
+            // The rate does not change, so there is no need to hurry.
+            self.gap = us(self.interval());
+        }
+    }
+
+    /// An echo packet of ours came back.
+    pub fn echo_returned(&mut self, rtt: Duration, now: Instant) {
+        self.stats.echo_rx += 1;
+        if self.echo_active {
+            self.echo_last_rx = Some(now);
+        }
+        if self.rtt.len() == 8 {
+            self.rtt.pop_front();
+        }
+        self.rtt.push_back(rtt.as_micros().min(u32::MAX as u128) as u32);
+    }
+    /// Minimum, average and maximum round trip of the last echos, in microseconds.
+    pub fn rtt(&self) -> Option<(u32, u32, u32)> {
+        let sum: u64 = self.rtt.iter().map(|r| *r as u64).sum();
+        Some((*self.rtt.iter().min()?, (sum / self.rtt.len() as u64) as u32, *self.rtt.iter().max()?))
+    }
+
+    fn stop_echo(&mut self) {
+        (self.echo_active, self.echo_last_tx, self.echo_last_rx) = (false, None, None);
+    }
+
+    /// Echo runs while the session is up and the neighbor is willing (6.4, 6.8.8).
+    fn adjust_echo(&mut self, _now: Instant) {
+        let want = self.mode == Mode::Async
+            && self.p.echo
+            && self.state == SessionState::Up
+            && self.remote.state == SessionState::Up
+            && self.remote.min_echo_rx != 0;
+        if want != self.echo_active {
+            self.stop_echo();
+            self.echo_active = want;
+            self.renegotiate();
+        }
+    }
+}
+
+/// The answer of an S-BFD reflector (RFC 7880, 7.2.2). It keeps no state.
+pub fn reflect(p: &Packet, up: bool) -> Vec<u8> {
+    Packet {
+        diag: 0,
+        state: if up { SessionState::Up } else { SessionState::AdminDown },
+        flags: if p.flags & POLL != 0 { FINAL } else { 0 },
+        mult: p.mult,
+        my_discr: p.your_discr,
+        your_discr: p.my_discr,
+        min_tx: p.min_tx,
+        // How much we can take: a packet per millisecond and initiator.
+        min_rx: 1000,
+        min_echo_rx: 0,
+    }
+    .write()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use SessionState::*;
+
+    /// Two sessions and a lossless or dead link of 1 ms, in simulated time.
+    struct Net {
+        now: Instant,
+        s: [Session; 2],
+        keys: Keychain,
+        wire: Vec<(Instant, usize, Vec<u8>)>,
+        cut: bool,
+        sent: [u64; 2],
+        finals: u32,
+    }
+
+    impl Net {
+        fn new(a: Params, b: Params) -> Net {
+            let s = |d, p| Session::new(d, Mode::Async, p, Rng::new(d as u64));
+            let mut keys = Keychain::default();
+            for l in module_api::config::parse("key chain k\n key 1\n  key-string s3cret\n  cryptographic-algorithm hmac-sha-1\nkey chain bad\n key 1\n  key-string x\n  cryptographic-algorithm hmac-sha-1") {
+                keys.configure(&l).unwrap();
+            }
+            Net { now: Instant::now(), s: [s(1, a), s(2, b)], keys, wire: vec![], cut: false, sent: [0; 2], finals: 0 }
+        }
+        fn put(&mut self, from: usize, out: Vec<Out>) {
+            for o in out {
+                match o {
+                    Out::Control(b) => {
+                        self.sent[from] += 1;
+                        self.finals += (b[1] & FINAL != 0) as u32;
+                        self.wire.push((self.now + Duration::from_millis(1), 1 - from, b));
+                    }
+                    Out::Echo if !self.cut => self.s[from].echo_returned(Duration::from_millis(2), self.now),
+                    Out::Echo => {}
+                }
+            }
+        }
+        /// Run for some milliseconds, or until the condition holds. Returns the time taken.
+        fn run(&mut self, ms: u64, stop: impl Fn(&Net) -> bool) -> u64 {
+            let start = self.now;
+            let end = start + Duration::from_millis(ms);
+            while !stop(self) {
+                let t = (0..2).filter_map(|i| self.s[i].deadline(self.now)).chain(self.wire.iter().map(|w| w.0)).min();
+                let Some(t) = t.filter(|t| *t <= end) else {
+                    self.now = end;
+                    break;
+                };
+                self.now = self.now.max(t);
+                for i in 0..2 {
+                    let mut out = vec![];
+                    self.s[i].tick(self.now, &self.keys, &mut out);
+                    self.put(i, out);
+                }
+                let (due, rest) = std::mem::take(&mut self.wire).into_iter().partition(|w| w.0 <= self.now);
+                self.wire = rest;
+                let due: Vec<(Instant, usize, Vec<u8>)> = due;
+                for (_, to, b) in due {
+                    if !self.cut {
+                        let mut out = vec![];
+                        let (p, a, w) = Packet::parse(&b).unwrap();
+                        self.s[to].receive(&p, a, w, self.now, &self.keys, &mut out);
+                        self.put(to, out);
+                    }
+                }
+            }
+            (self.now - start).as_millis() as u64
+        }
+        fn states(&self) -> [SessionState; 2] {
+            [self.s[0].state, self.s[1].state]
+        }
+        fn up(&mut self) {
+            let t = self.run(5000, |n| n.states() == [Up, Up]);
+            assert!(t < 3000, "{t} {:?}", self.states());
+            // Let the poll sequences finish.
+            self.run(3000, |_| false);
+        }
+    }
+
+    fn fast(ms: u32, mult: u8) -> Params {
+        Params { min_tx: ms * 1000, min_rx: ms * 1000, mult, ..Default::default() }
+    }
+
+    #[test]
+    fn up_then_cut() {
+        let mut n = Net::new(fast(10, 3), fast(50, 4));
+        n.up();
+        assert_eq!(n.s[0].detection_time(), Duration::from_millis(200));
+        assert_eq!(n.s[1].detection_time(), Duration::from_millis(150));
+        let before = n.sent;
+        n.run(10_000, |_| false);
+        for (after, before) in n.sent.iter().zip(before) {
+            // 50 ms, less 0 to 25 % of jitter.
+            assert!((200..=267).contains(&(after - before)), "{}", after - before);
+        }
+        n.cut = true;
+        assert!((130..=200).contains(&n.run(1000, |n| n.states() == [Down, Down])));
+        assert_eq!((n.s[0].diag, n.s[1].diag), (Diag::ControlExpired, Diag::ControlExpired));
+        // At most one packet a second while down.
+        n.run(1000, |_| false);
+        let before = n.sent[0];
+        n.run(10_000, |_| false);
+        assert!((10..=14).contains(&(n.sent[0] - before)));
+        n.cut = false;
+        n.up();
+    }
+
+    #[test]
+    fn one_way_failure_is_signaled() {
+        let mut n = Net::new(fast(10, 3), fast(10, 200));
+        n.up();
+        n.s[0].path_down(n.now);
+        assert!(n.run(100, |n| n.s[1].state != Up) <= 2);
+        assert_eq!(n.s[1].diag, Diag::NeighborDown);
+        n.up();
+    }
+
+    #[test]
+    fn shutdown_and_back() {
+        let mut n = Net::new(fast(10, 3), fast(10, 3));
+        n.up();
+        let mut out = vec![];
+        let t = n.now;
+        n.s[0].configure(Params { shutdown: true, ..fast(10, 3) }, t, &mut out);
+        assert!(n.run(100, |n| n.states() == [AdminDown, Down]) <= 2);
+        assert_eq!((n.s[1].diag, n.s[1].remote.state), (Diag::NeighborDown, AdminDown));
+        n.run(5000, |_| false);
+        assert_eq!(n.states(), [AdminDown, Down]);
+        let t = n.now;
+        n.s[0].configure(fast(10, 3), t, &mut out);
+        n.up();
+    }
+
+    #[test]
+    fn passive_waits() {
+        let quiet = Params { passive: true, ..fast(10, 3) };
+        let mut n = Net::new(quiet.clone(), quiet.clone());
+        n.run(10_000, |_| false);
+        assert_eq!(n.sent, [0, 0]);
+        let mut n = Net::new(quiet, fast(10, 3));
+        n.up();
+    }
+
+    #[test]
+    fn timers_change_without_flapping() {
+        let mut n = Net::new(fast(10, 3), fast(10, 3));
+        n.up();
+        for ms in [500, 20, 1000, 10] {
+            let (t, finals) = (n.now, n.finals);
+            n.s[0].configure(fast(ms, 3), t, &mut vec![]);
+            n.run(5000, |_| false);
+            assert_eq!(n.states(), [Up, Up]);
+            assert!(n.finals > finals);
+            assert_eq!(n.s[1].detection_time(), Duration::from_millis(3 * ms as u64));
+            assert_eq!(n.s[0].interval(), ms * 1000);
+        }
+        assert_eq!(n.s[0].stats.downs + n.s[1].stats.downs, 0);
+    }
+
+    #[test]
+    fn authentication() {
+        let with = |c: &str, meticulous| Params { key_chain: Some(c.into()), meticulous, ..fast(10, 3) };
+        for m in [false, true] {
+            let mut n = Net::new(with("k", m), with("k", m));
+            n.up();
+            // A replayed packet is ignored.
+            let p = Packet { diag: 0, state: Down, flags: 0, mult: 3, my_discr: 2, your_discr: 1, min_tx: 1, min_rx: 1, min_echo_rx: 0 };
+            let ty = if m { AuthType::MeticulousSha1 } else { AuthType::Sha1 };
+            let old = p.write_signed(ty, 1, "s3cret", n.s[1].seq.tx.wrapping_sub(50));
+            let (p, a, w) = Packet::parse(&old).unwrap();
+            let t = n.now;
+            n.s[0].receive(&p, a, w, t, &n.keys, &mut vec![]);
+            assert_eq!((n.s[0].state, n.s[0].stats.auth_seq), (Up, 1));
+        }
+        for (a, b) in [(with("k", false), with("bad", false)), (with("k", false), fast(10, 3)), (with("k", false), with("k", true))] {
+            let mut n = Net::new(a, b);
+            n.run(10_000, |_| false);
+            assert_eq!(n.states(), [Down, Down]);
+            assert!(n.s[0].stats.auth_fail > 5 && n.s[1].stats.auth_fail > 5);
+        }
+    }
+
+    #[test]
+    fn echo_detects_failure() {
+        let p = Params { echo: true, echo_tx: 10_000, echo_rx: 10_000, ..fast(300, 3) };
+        let mut n = Net::new(p.clone(), p);
+        n.up();
+        assert!(n.s[0].echo_active && n.s[0].rtt() == Some((2000, 2000, 2000)));
+        // Control packets have become slow.
+        assert_eq!(n.s[0].interval(), SLOW);
+        n.cut = true;
+        assert!(n.run(1000, |n| n.states() == [Down, Down]) <= 30);
+        assert_eq!(n.s[0].diag, Diag::EchoFailed);
+        assert!(!n.s[0].echo_active);
+        n.cut = false;
+        n.up();
+        assert!(n.s[0].echo_active);
+    }
+
+    #[test]
+    fn sbfd() {
+        let (keys, mut now, mut out) = (Keychain::default(), Instant::now(), vec![]);
+        let mut s = Session::new(5, Mode::SbfdInit(99), fast(100, 3), Rng::new(1));
+        s.tick(now, &keys, &mut out);
+        let Some(Out::Control(b)) = out.pop() else { panic!() };
+        let (p, _, _) = Packet::parse(&b).unwrap();
+        assert_eq!((p.your_discr, p.flags), (99, DEMAND));
+        let r = reflect(&p, true);
+        let (p, a, w) = Packet::parse(&r).unwrap();
+        s.receive(&p, a, w, now, &keys, &mut out);
+        assert_eq!(s.state, Up);
+        now += Duration::from_millis(301);
+        s.tick(now, &keys, &mut out);
+        assert_eq!((s.state, s.diag, s.remote.discr), (Down, Diag::ControlExpired, 99));
+    }
+}

@@ -9,6 +9,7 @@
 pub mod auth;
 pub mod cli;
 pub mod ifaces;
+pub mod rng;
 pub mod service;
 pub mod sock;
 pub mod timers;
@@ -16,6 +17,7 @@ pub mod wire;
 
 pub use cli::Keychain;
 pub use ifaces::Ifaces;
+pub use rng::Rng;
 pub use service::{Handle, Lazy, ProtoModule, Protocol, Watch};
 pub use sock::{Meta, SendOpt, Sock};
 pub use timers::Timers;
