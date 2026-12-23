@@ -357,13 +357,14 @@ impl Zebra {
         let handle = Handle { tx, waker: waker.clone(), next_client: Arc::new(AtomicU64::new(1)) };
         let (ready_tx, ready) = channel();
         let h = handle.clone();
-        let thread = std::thread::Builder::new().name("rib".into()).spawn(move || match { (opt.on_thread_start.0)(); Server::new(opt, h, rx, waker) } {
-            Ok(mut s) => {
-                let _ = ready_tx.send(Ok(()));
-                s.run();
-            }
-            Err(e) => {
-                let _ = ready_tx.send(Err(e));
+        let thread = std::thread::Builder::new().name("rib".into()).spawn(move || {
+            (opt.on_thread_start.0)();
+            match Server::new(opt, h, rx, waker) {
+                Ok(mut s) => {
+                    let _ = ready_tx.send(Ok(()));
+                    s.run();
+                }
+                Err(e) => drop(ready_tx.send(Err(e))),
             }
         })?;
         ready.recv().unwrap_or_else(|_| Err(io::Error::other("the RIB thread died")))?;

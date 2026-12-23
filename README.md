@@ -4,8 +4,8 @@
 
 | crate | 内容 |
 |---|---|
-| `crates/rib-api` | 路由协议与 RIB 之间的接口（零依赖） |
+| `crates/rib-api` | 路由协议与 RIB 之间的接口，以及跨进程连接 |
 | `crates/frr-bgp` | BGP 实现 |
-| `crates/zebra` | Linux 接口、IP、VRF 与内核路由 |
+| `crates/zebra` | Linux 接口、IP、VRF、内核路由、MPLS、EVPN、SRv6 与策略路由 |
 
 构建与测试：`cargo build --release`、`cargo test --workspace`。

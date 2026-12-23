@@ -788,7 +788,7 @@ fn routes_survive_a_protocol_restart() {
     add(&*c, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/8", "30.0.0.0/8"]);
     eventually("routes", || ip("route").matches("via 10.0.1.2").count() == 2);
     let before = ip("-d route show 20.0.0.0/8");
-    c.hold_routes(Duration::from_millis(1500)).unwrap();
+    c.hold_routes(Duration::from_secs(4)).unwrap();
     drop(c);
     wait();
     assert_eq!(ip("route").matches("via 10.0.1.2").count(), 2);

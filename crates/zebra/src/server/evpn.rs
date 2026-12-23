@@ -446,8 +446,8 @@ impl Server {
             self.count_move(vni, mac);
             return self.host_left(vni, mac);
         }
-        if r.is_none() && ip.is_some() {
-            self.sync_neigh(vni, ip.expect("checked"));
+        if let (None, Some(ip)) = (r, ip) {
+            self.sync_neigh(vni, ip);
         }
         self.sync_remote(vni, mac);
     }
