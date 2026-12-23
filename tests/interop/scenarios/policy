@@ -1,0 +1,93 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ neighbor 10.0.0.14 remote-as 65014
+ neighbor 10.0.0.2 remote-as 65000
+ address-family ipv4 unicast
+  neighbor 10.0.0.11 route-map IN in
+  neighbor 10.0.0.11 soft-reconfiguration inbound
+  neighbor 10.0.0.12 route-map OUT out
+  neighbor 10.0.0.12 prefix-list PL in
+  neighbor 10.0.0.13 distribute-list 7 out
+  neighbor 10.0.0.14 filter-list AP out
+  neighbor 10.0.0.12 weight 5
+exit
+ip prefix-list PL seq 5 permit 10.0.0.0/8 le 16
+ip prefix-list ONE seq 5 permit 10.1.0.0/16
+access-list 7 seq 5 permit 10.2.0.0/16
+bgp as-path access-list AP seq 5 permit _666_
+bgp community-list standard CL seq 5 permit 65011:1
+bgp community-list expanded CX seq 5 permit 65011:.*
+bgp large-community-list standard LL seq 5 permit 1:2:3
+bgp extcommunity-list standard EL seq 5 permit rt 5:5
+route-map IN permit 10
+ match community CL
+ set local-preference 250
+ set weight 9
+ set community 65000:7 additive
+exit
+route-map IN permit 20
+ match ip address prefix-list ONE
+ set metric 55
+ set ip next-hop 10.0.0.99
+exit
+route-map IN permit 30
+ match large-community LL
+ set comm-list CX delete
+ set large-community 9:9:9 additive
+ set as-path exclude 5
+exit
+route-map IN permit 40
+ match extcommunity EL
+ set extcommunity rt 6:6
+ set aggregator as 9 1.2.3.4
+ set atomic-aggregate
+ set origin egp
+exit
+route-map IN permit 45
+ match metric 77
+ call SUB
+ on-match next
+exit
+route-map IN permit 46
+ set metric +3
+exit
+route-map SUB permit 10
+ set local-preference +20
+exit
+route-map OUT permit 10
+ match as-path AP
+ set as-path prepend 65000 65000
+ set metric 12
+ set origin incomplete
+exit
+route-map OUT permit 20
+ match local-preference 250
+ set community none
+ set as-path prepend last-as 2
+exit
+---
+peer 11
+peer 12
+peer 13
+peer 14
+peer 2
+send 11 10.1.0.0/16 path=65011,666 comm=65011:1
+send 11 10.2.0.0/16 path=65011,5 comm=65011:1
+send 11 10.3.0.0/16
+send 11 10.4.0.0/16 comm=65011:3,65011:4,1:1 lcomm=1:2:3 path=65011,5,6
+send 11 10.5.0.0/16 rt=5:5
+send 11 10.6.0.0/16 med=77
+send 12 10.9.0.0/16
+send 12 10.9.1.0/24
+dump a
+send 11 10.1.0.0/16
+dump b
+conf route-map IN deny 5; match ip address prefix-list ONE
+dump denied
+conf no route-map IN deny 5; route-map OUT permit 30; set metric 1
+dump c

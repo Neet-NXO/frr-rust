@@ -1,0 +1,24 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ address-family ipv4 unicast
+  neighbor 10.0.0.12 capability orf prefix-list both
+  neighbor 10.0.0.12 prefix-list L in
+exit
+ip prefix-list L seq 5 permit 10.0.0.0/8 ge 9
+---
+peer 11
+peer 12 orf
+send 11 10.1.0.0/16
+send 11 20.0.0.0/8
+settle
+raw 12 5 000100010140000900000000050000081400
+dump orf
+close 12
+peer 12
+dump none
+refresh 12
+dump again

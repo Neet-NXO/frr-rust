@@ -1,0 +1,5 @@
+# Without a RIB there is no label space: the received label is passed on, while FRR binds a local one
+-  ipv4 labeled-unicast 10.2.0.0/16 nh=10.0.0.11 path=65011 lp=100 label=16
++  ipv4 labeled-unicast 10.2.0.0/16 nh=10.0.0.11 path=65011 lp=100 label=77
+-  ipv4 labeled-unicast 10.2.0.0/16 nh=10.0.0.11 path=65000,65011 label=16
++  ipv4 labeled-unicast 10.2.0.0/16 nh=10.0.0.11 path=65000,65011 label=77

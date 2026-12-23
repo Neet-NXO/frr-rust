@@ -1,0 +1,30 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ neighbor 10.0.0.14 remote-as 65014
+ neighbor 10.0.0.15 remote-as 65015
+ neighbor 10.0.0.2 remote-as 65000
+ neighbor 10.0.0.3 remote-as 65000
+ address-family ipv4 unicast
+  neighbor 10.0.0.12 attribute-unchanged next-hop med
+  neighbor 10.0.0.13 route-server-client
+  neighbor 10.0.0.15 route-server-client
+  neighbor 10.0.0.14 attribute-unchanged as-path
+  neighbor 10.0.0.2 next-hop-self
+---
+peer 11
+peer 12
+peer 13
+peer 14
+peer 15
+peer 2
+peer 3
+send 11 10.1.0.0/16 med=5
+send 11 10.2.0.0/16 nh=10.0.0.29 med=5 comm=1:1
+send 3 10.3.0.0/16 path=9 med=2 nh=10.0.0.27
+send 15 10.4.0.0/16 med=8 comm=65535:65281 nh=10.0.0.26
+dump a

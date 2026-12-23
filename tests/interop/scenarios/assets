@@ -1,0 +1,25 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ no bgp reject-as-sets
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.2 remote-as 65000
+ address-family ipv4 unicast
+  aggregate-address 20.0.0.0/8 as-set
+  aggregate-address 21.0.0.0/8 as-set summary-only
+exit
+---
+peer 11
+peer 12
+peer 2
+send 11 20.1.0.0/16 path=65011,5,1 comm=1:1 lcomm=1:1:1
+send 11 20.2.0.0/16 path=65011,5,2 comm=1:2 rt=5:5
+send 11 21.1.0.0/16 path=65011,7
+send 12 21.2.0.0/16 path=65012,7
+send 12 22.0.0.0/8 path=65012,{4,5}
+dump a
+withdraw 11 20.1.0.0/16
+withdraw 12 21.2.0.0/16
+dump b

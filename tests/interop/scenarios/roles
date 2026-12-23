@@ -1,0 +1,25 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ neighbor 10.0.0.14 remote-as 65014
+ neighbor 10.0.0.11 local-role customer
+ neighbor 10.0.0.12 local-role provider
+ neighbor 10.0.0.13 local-role peer
+---
+peer 11 role=provider
+peer 12 role=customer
+peer 13 role=peer
+peer 14
+send 11 10.1.0.0/16
+send 12 10.2.0.0/16
+send 12 10.3.0.0/16 otc=1
+send 13 10.4.0.0/16 otc=1
+send 13 10.5.0.0/16 otc=65013
+dump a
+close 12
+peer 12 role=peer
+dump mismatch
