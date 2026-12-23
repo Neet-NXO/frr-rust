@@ -1118,7 +1118,7 @@ impl Engine {
         let me = s.local.ip();
         let on: Vec<IpAddr> = self
             .session_iface(s)
-            .map(|i| i.addrs.iter().map(|a| a.addr).collect())
+            .map(|i| i.addrs.iter().map(|a| a.addr).filter(|a| !a.is_loopback()).collect())
             .unwrap_or_default();
         let is_ll = |a: &Ipv6Addr| a.segments()[0] & 0xffc0 == 0xfe80;
         let v6 = || -> Vec<u8> {

@@ -493,7 +493,7 @@ pub fn hello(t: Tlvs) -> Option<Hello> {
             T_THREEWAY => {
                 let state = r.u8()?;
                 let circuit = r.u32().unwrap_or(0);
-                let neighbor = r.arr().and_then(|s| Some((s, r.u32().unwrap_or(0))));
+                let neighbor = r.arr().map(|s| (s, r.u32().unwrap_or(0)));
                 h.threeway = Some(ThreeWay { state, circuit, neighbor });
             }
             _ => {}

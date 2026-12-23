@@ -420,6 +420,207 @@ fn lossy_random_networks() {
     });
 }
 
+/// Two areas: a LAN with four routers, one of which also leads to a chain, and
+/// external routes from two of them.
+fn restartable(v3: bool, helper: &str) -> Net {
+    let mut n = Net::new(v3);
+    let r = format!("{}graceful-restart;graceful-restart helper enable{helper}", if v3 { "" } else { "capability opaque;" });
+    for i in 0..6 {
+        let ifs: &[&str] = match i {
+            0 => &["lo:0", "eth:0:priority 9", "right:1:network point-to-point"],
+            1..=3 => &["lo:0", "eth:0"],
+            4 => &["lo:1", "left:1:network point-to-point", "right:1"],
+            _ => &["lo:1", "left:1"],
+        };
+        n.router(&conf(v3, &format!("{r}{}", if i % 3 == 2 { ";redistribute static" } else { "" }), ifs));
+        n.iface(i, "lo", &[&lo(v3, i + 1)]);
+        if i % 3 == 2 {
+            for k in 0..3 {
+                n.redist(i, Proto::Static, &net(v3, 100 + i * 10 + k), None);
+            }
+        }
+    }
+    let ends: Vec<String> = (0..4).map(|i| a(v3, 1, i + 1)).collect();
+    n.link(&ends.iter().enumerate().map(|(i, x)| (i, "eth", x.as_str())).collect::<Vec<_>>());
+    n.link(&[(0, "right", &a(v3, 2, 1)), (4, "left", &a(v3, 2, 5))]);
+    n.link(&[(4, "right", &a(v3, 3, 5)), (5, "left", &a(v3, 3, 6))]);
+    n.run(100_000);
+    n
+}
+
+#[test]
+fn graceful_restart_keeps_all_routes() {
+    both(|v3| {
+        let mut n = restartable(v3, "");
+        let fibs = |n: &Net| n.nodes.iter().map(|x| x.fib.clone()).collect::<Vec<_>>();
+        let before = fibs(&n);
+        for planned in [true, false] {
+            for i in 0..6 {
+                let roles = |n: &Net| n.nodes.iter().map(|x| x.e.ifs.values().map(|f| f.state).collect::<Vec<_>>()).collect::<Vec<_>>();
+                let was = roles(&n);
+                n.restart(i, planned, 3000);
+                let mut took = 0;
+                while n.nodes[i].e.restarting {
+                    n.run(500);
+                    took += 500;
+                    assert_eq!(fibs(&n), before, "r{} after {took} ms", i + 1);
+                    if took == 5000 {
+                        assert!(n.nodes.iter().any(|x| x.e.ifs.values().any(|f| f.nbrs.values().any(|y| y.helper.is_some()))));
+                    }
+                }
+                // On a LAN whoever is not the designated router waits first.
+                assert!(took < if planned { 60_000 } else { 70_000 }, "{took}");
+                for _ in 0..80 {
+                    n.run(500);
+                    assert_eq!(fibs(&n), before, "after the restart of r{}", i + 1);
+                }
+                assert!(n.nodes[i].stale.is_empty());
+                assert_eq!(n.nodes[i].fib, before[i]);
+                assert!(n.nodes.iter().all(|x| x.e.ifs.values().all(|f| f.nbrs.values().all(|y| y.helper.is_none()))));
+                n.check_sync();
+                if i == 0 {
+                    assert_eq!(roles(&n)[0], was[0], "the designated router stays");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn graceful_restart_ends_when_the_topology_changes() {
+    both(|v3| {
+        let mut n = restartable(v3, "");
+        n.restart(0, true, 3000);
+        n.run(1000);
+        let helping = |n: &Net| n.nodes.iter().flat_map(|x| x.e.ifs.values()).flat_map(|f| f.nbrs.values()).filter(|y| y.helper.is_some()).count();
+        assert_eq!(helping(&n), 4);
+        // Behind r5, in area 1.
+        n.unredist(5, Proto::Static, &net(v3, 150));
+        n.run(8000);
+        assert_eq!(helping(&n), 0);
+        assert_eq!(n.nodes[4].e.last_helped, Some("Topology Change"));
+        n.run(150_000);
+        assert!(!n.nodes[0].e.restarting);
+        n.check_sync();
+        all_reach(&n, v3);
+        assert_eq!(n.metric(0, &net(v3, 150)), None);
+        assert!(n.metric(0, &net(v3, 151)).is_some());
+
+        // Without strict checking they go on.
+        let less = if v3 { ";graceful-restart helper lsa-check-disable" } else { ";no graceful-restart helper strict-lsa-checking" };
+        let mut n = restartable(v3, less);
+        n.restart(0, true, 3000);
+        n.run(1000);
+        n.unredist(5, Proto::Static, &net(v3, 150));
+        n.run(150_000);
+        assert_eq!(n.nodes[4].e.last_helped, Some("Successful graceful restart"));
+        n.check_sync();
+        assert_eq!(n.metric(0, &net(v3, 150)), None);
+    });
+}
+
+#[test]
+fn a_router_that_does_not_come_back() {
+    both(|v3| {
+        let mut n = restartable(v3, ";graceful-restart helper supported-grace-time 30");
+        let e = &mut n.nodes[4].e;
+        e.now = n.now;
+        e.prepare_restart();
+        e.stop();
+        n.run(100);
+        assert_eq!(n.nodes[5].e.ifs.values().flat_map(|f| f.nbrs.values()).filter_map(|y| y.helper).map(|h| (h.period, h.actual)).collect::<Vec<_>>(), [(120, 30)]);
+        n.links[1].up = false;
+        n.links[2].up = false;
+        n.run(25_000);
+        assert!(n.metric(5, &lo(v3, 1)).is_some());
+        n.run(20_000);
+        assert_eq!(n.metric(5, &lo(v3, 1)), None);
+        assert_eq!(n.metric(1, &lo(v3, 6)), None);
+        assert_eq!(n.nodes[5].e.last_helped, Some("Grace timer expiry"));
+    });
+}
+
+#[test]
+fn restart_without_help() {
+    both(|v3| {
+        // Nobody helps, so that the neighbours start afresh and so must we.
+        let mut n = restartable(v3, ";no graceful-restart helper enable");
+        n.restart(4, false, 45_000);
+        n.run(100_000);
+        assert!(!n.nodes[4].e.restarting);
+        n.check_sync();
+        all_reach(&n, v3);
+    });
+}
+
+#[test]
+fn ldp_synchronization() {
+    // A triangle, so that there is a way around.
+    let ifs: &[&str] = &["lo:0", "a:0:network point-to-point", "b:0:network point-to-point"];
+    let mut n = Net::new(false);
+    for i in 0..3 {
+        n.router(&conf(false, if i == 0 { "mpls ldp-sync;mpls ldp-sync holddown 100" } else { "" }, ifs));
+        n.iface(i, "lo", &[&lo(false, i + 1)]);
+    }
+    n.link(&[(0, "a", &a(false, 1, 1)), (1, "a", &a(false, 1, 2))]);
+    n.link(&[(0, "b", &a(false, 2, 1)), (2, "a", &a(false, 2, 3))]);
+    n.link(&[(1, "b", &a(false, 3, 2)), (2, "b", &a(false, 3, 3))]);
+    n.run(60_000);
+    let ifindex = |n: &Net, name: &str| n.nodes[0].e.ifs.values().find(|f| f.name == name).unwrap().ifindex;
+    let sync = |n: &mut Net, name: &str, up| {
+        let i = ifindex(n, name);
+        n.nodes[0].e.now = n.now;
+        n.nodes[0].e.ldp_synced(i, up);
+        n.run(20_000);
+    };
+    assert_eq!(n.metric(0, &lo(false, 2)), Some(0xffff));
+    sync(&mut n, "b", true);
+    assert_eq!(n.metric(0, &lo(false, 2)), Some(2));
+    sync(&mut n, "a", true);
+    assert_eq!(n.metric(0, &lo(false, 2)), Some(1));
+    // It is lost, and does not come back.
+    sync(&mut n, "a", false);
+    assert_eq!(n.metric(0, &lo(false, 2)), Some(2));
+    n.run(90_000);
+    assert_eq!(n.metric(0, &lo(false, 2)), Some(1));
+    // Switched off for one interface.
+    sync(&mut n, "a", false);
+    let c = n.nodes[0].conf.replace("interface a\n", "interface a\n no ip ospf mpls ldp-sync\n");
+    n.configure(0, &c);
+    n.run(20_000);
+    assert_eq!(n.metric(0, &lo(false, 2)), Some(1));
+}
+
+#[test]
+fn bfd() {
+    both(|v3| {
+        let mut n = Net::new(v3);
+        for _ in 0..3 {
+            n.router(&conf(v3, "", &["lan:0:bfd"]));
+        }
+        let ends: Vec<String> = (0..3).map(|i| a(v3, 1, i + 1)).collect();
+        n.link(&ends.iter().enumerate().map(|(i, x)| (i, "lan", x.as_str())).collect::<Vec<_>>());
+        n.run(100_000);
+        let watched = |n: &Net| n.nodes[0].bfd.iter().filter(|x| *x.1).map(|x| *x.0).collect::<Vec<_>>();
+        let peers = watched(&n);
+        assert_eq!(peers.len(), 2);
+        let e = &mut n.nodes[0].e;
+        e.now = n.now;
+        e.bfd_down(1, peers[1]);
+        assert_eq!(e.ifs.values().map(|f| f.nbrs.len()).sum::<usize>(), 1);
+        n.run(1);
+        assert_eq!(watched(&n), [peers[0]]);
+        // The next hello brings it back.
+        n.run(60_000);
+        assert_eq!(watched(&n), peers);
+        let c = n.nodes[0].conf.replace(" bfd\n", " cost 7\n");
+        n.configure(0, &c);
+        n.run(100);
+        assert!(watched(&n).is_empty());
+        assert_eq!(n.state(0).len(), 2);
+    });
+}
+
 /// Compare with Floyd-Warshall over the links that are up.
 fn verify(n: &Net, v3: bool, count: usize) {
     const INF: u32 = 1 << 30;

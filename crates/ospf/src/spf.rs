@@ -427,7 +427,7 @@ impl Engine {
         }
         let asbrs: BTreeMap<u32, RouterPath> = asbrs.into_iter().filter_map(|(r, v)| Some((r, self.best_router(v)?))).collect();
         self.external(&mut table, &asbrs);
-        for ((_, p), _) in &ranges {
+        for (_, p) in ranges.keys() {
             table.entry(*p).or_insert_with(discard);
         }
         // FRR does so for IPv6 only.
@@ -685,7 +685,8 @@ impl Engine {
         let own: BTreeSet<Prefix> = self.links.values().flat_map(|l| &l.addrs).map(|a| Prefix::host(a.addr)).collect();
         let local = self.routes.table.iter().filter(|(p, r)| own.contains(p) && r.nhs.iter().all(|n| n.gw.is_none())).map(|(p, _)| *p).collect();
         let was_local = std::mem::replace(&mut self.routes.local, local);
-        let old: BTreeMap<Prefix, Route> = old.into_iter().filter(|(p, _)| !was_local.contains(p)).collect();
+        // What was found during a restart has not been handed on.
+        let old: BTreeMap<Prefix, Route> = old.into_iter().filter(|(p, _)| !force && !was_local.contains(p)).collect();
         for (p, r) in &self.routes.table {
             if self.routes.local.contains(p) {
                 continue;
@@ -702,6 +703,9 @@ impl Engine {
         }
         if !b.is_empty() {
             self.out.push(Out::Routes(b));
+        }
+        if force && self.timers.active(T::Sweep) {
+            self.timers.set(T::Sweep, self.now);
         }
         self.sr_labels();
     }

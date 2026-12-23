@@ -1022,10 +1022,7 @@ fn aggregates(e: &Engine, vrf: &str, detail: bool, o: &mut String, j: &mut Map<S
 
 fn helper(e: &Engine, detail: bool, o: &mut String, j: &mut Map<String, Value>) {
     let _ = writeln!(o, " OSPFv3 Routing Process (0) with Router-ID {}", ip4(e.rid));
-    let mut t = String::new();
-    crate::show::helper(e, detail, &mut t, j);
-    // The same but for the title.
-    o.push_str(t.split_once("\n\n").map_or("", |x| x.1));
+    crate::show::helper(e, detail, o, j);
 }
 
 fn code(p: Proto) -> char {
