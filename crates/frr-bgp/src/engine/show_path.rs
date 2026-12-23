@@ -178,9 +178,17 @@ impl Engine {
                 }
             }
         };
-        let _ = write!(o, "{status} ");
-        pad(o, name, 17, 20);
-        pad(o, &scope::bare(a.nexthop).to_string(), 16, 36);
+        if f.flowspec() {
+            let _ = write!(o, "{status} {:18}", if name.is_empty() { name.into() } else { format!(" {name:<30}") });
+        } else {
+            let _ = write!(o, "{status} ");
+            pad(o, name, 17, 20);
+        }
+        if f.flowspec() {
+            o.extend(std::iter::repeat_n(' ', if name.is_empty() { 0 } else { 17 }));
+        } else {
+            pad(o, &scope::bare(a.nexthop).to_string(), 16, 36);
+        }
         let opt = |on: bool, v: u32, w: usize| if on { format!("{v:>w$}") } else { " ".repeat(w) };
         let path = self.path_text(a);
         let _ = writeln!(
@@ -533,6 +541,13 @@ impl Engine {
         if list.is_empty() {
             return None;
         }
+        if let (Family::V4Flowspec | Family::V6Flowspec, KeyRef::Raw(raw)) = (f, k) {
+            let (mut o, mut v) = (String::new(), vec![]);
+            for (p, r) in list {
+                self.rule(&mut o, &mut v, f, raw, p, r);
+            }
+            return Some((o, v.into()));
+        }
         let known = paths.iter().filter(|p| p.flags & P_FILTERED == 0).count();
         let to = self.sent_to(tab, d);
         if js {
@@ -574,6 +589,31 @@ impl Engine {
         Some((o, Value::Null))
     }
 
+    /// One Flowspec rule.
+    fn rule(&self, o: &mut String, js: &mut Vec<Value>, f: Family, raw: &[u8], p: &Path, r: &Rank) {
+        let v6 = f == Family::V6Flowspec;
+        let a = &self.store.get(p.attr).attrs;
+        let age = super::show::uptime(self.now().saturating_sub(p.time) as u64);
+        let mut act = attr::ecomm_string(a);
+        for t in flow::ipv6_targets(a) {
+            let _ = write!(act, "{}{t}", if act.is_empty() { "" } else { " " });
+        }
+        let _ = writeln!(o, "BGP flowspec entry: (flags {:#x})", 0x400 | if r.valid { 0x10 } else { 0 } | if r.best { 8 } else { 0 });
+        for (k, v) in flow::words(raw, v6, true) {
+            let _ = writeln!(o, "\t{k} {v}");
+        }
+        js.push(flow::words(raw, v6, false).into_iter().map(|(k, v)| (k.to_string(), v.into())).collect::<Map<_, _>>().into());
+        if !act.is_empty() {
+            let _ = writeln!(o, "\t{act}");
+            js.push(json!({ "ecomlist": act }));
+            if a.has(attr::F_NEXTHOP) && a.nexthop.is_ipv6() == v6 && !a.nexthop.is_unspecified() {
+                let _ = writeln!(o, "\tNLRI NH {}", scope::bare(a.nexthop));
+            }
+        }
+        js.push(json!({ "time": age }));
+        let _ = writeln!(o, "\treceived for {age:>8}\n\t{}installed in PBR", if r.best && self.flow_installed(f, raw, a) { "" } else { "not " });
+    }
+
     /// All routes that `want` accepts, in parts.
     pub(super) fn show_table(&self, inst: usize, f: Family, style: Style, js: bool, cur: &mut Option<Cursor>, want: Want<'_>) -> String {
         let Some(tab) = self.insts[inst].tabs[f.table() as usize].as_ref() else {
@@ -582,8 +622,12 @@ impl Engine {
         };
         let i = &self.insts[inst];
         let mut o = String::new();
+        // Rules in full: their own format, without a head.
+        let rules = style == Style::Detail && matches!(f, Family::V4Flowspec | Family::V6Flowspec);
         let mut c = cur.take().unwrap_or_else(|| {
-            if !js {
+            if rules {
+                o += if js { "[" } else { "" };
+            } else if !js {
                 o = self.table_head(inst, f, tab.version, style);
             } else if f == Family::Evpn {
                 o.push('{');
@@ -622,10 +666,17 @@ impl Engine {
                     c.first = true;
                 }
                 let name = name_of(f, k);
+                let flow = match k {
+                    KeyRef::Raw(raw) if matches!(f, Family::V4Flowspec | Family::V6Flowspec) => Some(raw),
+                    _ => None,
+                };
+                let name_js = flow.map_or(name.clone(), |r| format!("{name}/{}", r.len()));
                 let sep = if std::mem::replace(&mut c.first, false) { "" } else { "," };
                 if style == Style::Detail {
                     let Some((s, v)) = self.entry(inst, f, tab, d, &ranks, &want, js) else { return };
-                    if js {
+                    if js && flow.is_some() {
+                        let _ = write!(o, "{sep}\n{v}");
+                    } else if js {
                         let _ = write!(o, "{sep}\n{}: {v}", json!(name));
                     } else {
                         o += &s;
@@ -642,7 +693,13 @@ impl Engine {
                     let rpki = self.rpki_state(inst, f, k, a);
                     c.paths += 1;
                     if js {
-                        let v = self.short_json(f, &name, p, r, a, src, rpki);
+                        let mut v = self.short_json(f, &name, p, r, a, src, rpki);
+                        if let (Some(raw), Some(m)) = (flow, v.as_object_mut()) {
+                            for k in ["nexthops", "prefix", "prefixLen", "network"] {
+                                m.remove(k);
+                            }
+                            m.extend(flow::words(raw, f == Family::V6Flowspec, false).into_iter().map(|(k, v)| (k.into(), v.into())));
+                        }
                         list.push(if f == Family::Evpn { json!([v]) } else { v });
                         continue;
                     }
@@ -657,7 +714,7 @@ impl Engine {
                     let list = Value::from(list);
                     let _ = match f {
                         Family::Evpn => write!(o, "{sep}\n{}: {}", json!(name), json!({ "prefix": name, "paths": list })),
-                        _ => write!(o, "{sep}\n{}: {list}", json!(name)),
+                        _ => write!(o, "{sep}\n{}: {list}", json!(name_js)),
                     };
                 }
                 c.shown += 1;
@@ -668,6 +725,14 @@ impl Engine {
             return o;
         }
         let (n, m, all) = (c.shown, c.paths, tab.t.path_count());
+        if rules {
+            let _ = match js {
+                true => writeln!(o, "\n]"),
+                false if m == 0 => Ok(()),
+                false => writeln!(o, "\nDisplayed {m} flowspec entries"),
+            };
+            return o;
+        }
         let _ = match (js, f) {
             (true, Family::Evpn) => writeln!(o, "{}{}\"numPrefix\": {n}, \"numPaths\": {m} }}", if c.rd.is_some() { "\n}" } else { "" }, if c.rd.is_some() { "," } else { "" }),
             (true, _) => {
@@ -694,11 +759,22 @@ impl Engine {
         let Some(tab) = self.insts[inst].tabs[f.table() as usize].as_ref() else { return none() };
         // EVPN routes: for hosts and prefixes.
         let covers = |d: DestId| match f {
+            Family::V4Flowspec | Family::V6Flowspec => None,
             Family::Evpn => tab.t.paths(d).first().and_then(|p| evpn::Nlri::parse(&self.store.get(p.attr).attrs.x().nlri)?.prefix()),
             _ => tab.t.key(d).prefix(f),
         };
+        // Rules: with this destination or source.
+        let rule = |d: DestId| match tab.t.key(d) {
+            KeyRef::Raw(raw) => flow::parse(raw, f == Family::V6Flowspec).unwrap_or_default().into_iter().any(|x| match (x, p.parse::<Prefix>(), p.parse::<IpAddr>()) {
+                (flow::Part::Prefix(_, x, _), _, Ok(a)) => x.addr == a,
+                (flow::Part::Prefix(_, x, _), Ok(q), _) => x == q,
+                _ => false,
+            }),
+            _ => false,
+        };
         let ok = |d: DestId| tab.t.paths(d).iter().any(|p| p.flags & P_FILTERED == 0);
         let found: Vec<DestId> = match (p.parse::<Prefix>(), p.parse::<IpAddr>()) {
+            (Ok(_), _) | (_, Ok(_)) if matches!(f, Family::V4Flowspec | Family::V6Flowspec) => tab.t.iter().filter(|&d| rule(d)).collect(),
             (Ok(q), _) if f.kind() == nlri::Kind::Raw => {
                 let mut v: Vec<DestId> = tab.t.iter().filter(|&d| covers(d) == Some(q)).collect();
                 v.sort_by_key(|&d| tab.t.key(d).to_key());
@@ -730,6 +806,10 @@ impl Engine {
         });
         match (js, out.len()) {
             (_, 0) => none(),
+            (true, _) if matches!(f, Family::V4Flowspec | Family::V6Flowspec) => {
+                let all: Vec<Value> = out.into_iter().flat_map(|v| if let Value::Array(v) = v { v } else { vec![] }).collect();
+                serde_json::to_string_pretty(&json!({ "paths": all })).unwrap() + "\n"
+            }
             (false, _) => o,
             (true, 1) => serde_json::to_string_pretty(&out[0]).unwrap() + "\n",
             _ => serde_json::to_string_pretty(&out).unwrap() + "\n",

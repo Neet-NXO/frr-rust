@@ -656,6 +656,8 @@ pub struct FlowRule {
     /// All must match.
     pub matches: Vec<FlowMatch>,
     pub actions: FlowActions,
+    /// Only for packets that come in there; none: anywhere in the VRF.
+    pub interfaces: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

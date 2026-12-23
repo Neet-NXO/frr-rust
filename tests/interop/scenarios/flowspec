@@ -1,0 +1,35 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp default ipv4-unicast
+ no bgp ebgp-requires-policy
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.2 remote-as 65000
+ address-family ipv4 flowspec
+  neighbor 10.0.0.11 activate
+  neighbor 10.0.0.12 activate
+  neighbor 10.0.0.2 activate
+ exit-address-family
+---
+peer 11 af=flow4
+peer 12 af=flow4
+peer 2 af=flow4
+# Drop, limit, mark, no action.
+send 11 flow4|01180a0100038106058150 ecomm=8006000000000000
+send 11 flow4|01180a010005130400d40800 ecomm=8006fde849742400
+send 11 flow4|01180a0200098102 ecomm=800900000000002e
+send 11 flow4|02180a02000c8002 ecomm=8007000000000001
+send 11 flow4|01180a03000b010a812e0a940040
+# Two sources of one rule.
+send 11 flow4|01180a0400078108088100 ecomm=8006000000000000
+send 2 flow4|01180a0400078108088100 ecomm=8009000000000008
+# To a VRF, and to routers that can and cannot be reached.
+send 11 flow4|01180a0500 ecomm=8008fde800000001
+send 11 flow4|01180a0600 ecomm=010c0a00000c0000
+send 11 flow4|01180a0700 ecomm=010ccb0071090000
+send 2 flow4|01180a0800 ecomm=0800000000000000 nh=10.0.0.2
+send 2 flow4|01180a0900 ecomm=0800000000000000 nh=203.0.113.9
+dump a
+withdraw 11 flow4|01180a0100038106058150
+withdraw 11 flow4|01180a0400078108088100
+dump b
