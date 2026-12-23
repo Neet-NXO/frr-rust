@@ -1,5 +1,6 @@
 //! Minimal rtnetlink: sockets, message building and attribute parsing.
 
+use rib_api::{Encap, Mac};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -13,11 +14,20 @@ pub const NHA_GROUP: u16 = 2;
 pub const NHA_BLACKHOLE: u16 = 4;
 pub const NHA_OIF: u16 = 5;
 pub const NHA_GATEWAY: u16 = 6;
+pub const NHA_ENCAP_TYPE: u16 = 7;
+pub const NHA_ENCAP: u16 = 8;
 pub const RTA_VIA: u16 = 18;
+pub const RTA_NEWDST: u16 = 19;
+pub const RTA_ENCAP_TYPE: u16 = 21;
+pub const RTA_ENCAP: u16 = 22;
 pub const RTA_NH_ID: u16 = 30;
 pub const RTNH_F_ONLINK: u32 = 4;
 pub const RTM_F_CLONED: u32 = 0x200;
 
+pub const AF_MPLS: u8 = 28;
+const NDA_NH_ID: u16 = 13;
+
+pub const RTNLGRP_NEIGH: u32 = 3;
 pub const RTNLGRP_LINK: u32 = 1;
 pub const RTNLGRP_IPV4_IFADDR: u32 = 5;
 pub const RTNLGRP_IPV4_ROUTE: u32 = 7;
@@ -37,6 +47,7 @@ pub const NLM_F_ACK: u16 = 4;
 pub const NLM_F_REPLACE: u16 = 0x100;
 pub const NLM_F_EXCL: u16 = 0x200;
 pub const NLM_F_CREATE: u16 = 0x400;
+pub const NLM_F_APPEND: u16 = 0x800;
 pub const NLM_F_DUMP: u16 = 0x300;
 const NLM_F_CAPPED: u16 = 0x100;
 const NLM_F_ACK_TLVS: u16 = 0x200;
@@ -101,6 +112,15 @@ impl MsgBuf {
             IpAddr::V4(a) => self.attr(ty, &a.octets()),
             IpAddr::V6(a) => self.attr(ty, &a.octets()),
         }
+    }
+    /// struct rtvia
+    pub fn via(&mut self, ty: u16, a: IpAddr) {
+        let mut b = (af(a.is_ipv6()) as u16).to_ne_bytes().to_vec();
+        match a {
+            IpAddr::V4(a) => b.extend(a.octets()),
+            IpAddr::V6(a) => b.extend(a.octets()),
+        }
+        self.attr(ty, &b);
     }
     pub fn nest(&mut self, ty: u16, f: impl FnOnce(&mut MsgBuf)) {
         let at = self.buf.len();
@@ -400,6 +420,99 @@ impl From<io::Error> for NlError {
     fn from(e: io::Error) -> NlError {
         NlError { errno: e.raw_os_error().unwrap_or(libc::EIO), text: String::new() }
     }
+}
+
+/// MPLS label stack entries; the last one carries the bottom of stack bit.
+pub fn label_bytes(l: &[u32]) -> Vec<u8> {
+    let last = l.len().wrapping_sub(1);
+    l.iter().enumerate().flat_map(|(i, l)| (l << 12 | ((i == last) as u32) << 8).to_be_bytes()).collect()
+}
+
+/// Lightweight tunnel attributes of a route or next hop.
+pub fn put_encap(m: &mut MsgBuf, type_attr: u16, attr: u16, e: &Encap) {
+    match e {
+        // VXLAN is done by the interface, not by the route.
+        Encap::None | Encap::Vxlan { .. } => {}
+        Encap::Mpls(l) => {
+            m.attr(type_attr, &1u16.to_ne_bytes());
+            m.nest(attr, |m| m.attr(1, &label_bytes(l.as_slice())));
+        }
+        Encap::Srv6(s) => {
+            let s = s.as_slice();
+            let n = s.len() as u8;
+            // int mode (1: encapsulate), then struct ipv6_sr_hdr
+            let mut b = 1i32.to_ne_bytes().to_vec();
+            b.extend([0, 2 * n, 4, n - 1, n - 1, 0, 0, 0]);
+            s.iter().rev().for_each(|a| b.extend(a.octets()));
+            m.attr(type_attr, &5u16.to_ne_bytes());
+            m.nest(attr, |m| m.attr(1, &b));
+        }
+    }
+}
+
+/// Start a route for an incoming MPLS label.
+pub fn begin_label(m: &mut MsgBuf, seq: u32, add: bool, label: u32, proto: u8) {
+    let b = [AF_MPLS, 20, 0, 0, libc::RT_TABLE_MAIN, proto, 0, if add { libc::RTN_UNICAST } else { 0 }, 0, 0, 0, 0];
+    let (ty, flags) = if add { (libc::RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE) } else { (libc::RTM_DELROUTE, 0) };
+    m.begin(ty, flags, seq, &b);
+    m.attr(libc::RTA_DST, &label_bytes(&[label]));
+}
+
+const NTF_SELF: u8 = 0x02;
+const NTF_MASTER: u8 = 0x04;
+pub const NTF_EXT_LEARNED: u8 = 0x10;
+pub const NTF_ROUTER: u8 = 0x80;
+
+/// struct ndmsg
+pub fn ndmsg(family: u8, ifindex: u32, state: u16, flags: u8) -> [u8; 12] {
+    let (i, s) = (ifindex.to_ne_bytes(), state.to_ne_bytes());
+    [family, 0, 0, 0, i[0], i[1], i[2], i[3], s[0], s[1], flags, 0]
+}
+
+/// Set or delete an IP neighbor learned from the control plane.
+pub fn put_neigh(m: &mut MsgBuf, seq: u32, add: bool, ifindex: u32, ip: IpAddr, mac: Mac, router: bool) {
+    let flags = NTF_EXT_LEARNED | if router { NTF_ROUTER } else { 0 };
+    let (ty, f) = if add { (libc::RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE) } else { (libc::RTM_DELNEIGH, 0) };
+    m.begin(ty, f, seq, &ndmsg(af(ip.is_ipv6()), ifindex, libc::NUD_NOARP, flags));
+    m.ip(libc::NDA_DST, ip);
+    if add {
+        m.attr(libc::NDA_LLADDR, &mac);
+    }
+    m.end();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FdbDest {
+    Vtep(IpAddr),
+    /// Id of a next hop group for bridges.
+    Group(u32),
+}
+
+/// Set or delete a MAC address behind the tunnel `vxlan`, for the device and for
+/// the bridge it is in.
+#[allow(clippy::too_many_arguments)]
+pub fn put_fdb(m: &mut MsgBuf, seq: u32, add: bool, vxlan: u32, mac: Mac, to: FdbDest, vlan: u16, sticky: bool) {
+    let state = libc::NUD_REACHABLE | if sticky { libc::NUD_NOARP } else { 0 };
+    let (ty, f) = if add { (libc::RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE) } else { (libc::RTM_DELNEIGH, 0) };
+    m.begin(ty, f, seq, &ndmsg(libc::AF_BRIDGE as u8, vxlan, state, NTF_SELF | NTF_MASTER | NTF_EXT_LEARNED));
+    m.attr(libc::NDA_LLADDR, &mac);
+    match to {
+        FdbDest::Vtep(a) => m.ip(libc::NDA_DST, a),
+        FdbDest::Group(id) => m.u32(NDA_NH_ID, id),
+    }
+    if vlan != 0 {
+        m.attr(libc::NDA_VLAN, &vlan.to_ne_bytes());
+    }
+    m.end();
+}
+
+/// Add or remove a tunnel endpoint for broadcast, unknown and multicast frames.
+pub fn put_flood(m: &mut MsgBuf, seq: u32, add: bool, vxlan: u32, vtep: IpAddr) {
+    let (ty, f) = if add { (libc::RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_APPEND) } else { (libc::RTM_DELNEIGH, 0) };
+    m.begin(ty, f, seq, &ndmsg(libc::AF_BRIDGE as u8, vxlan, libc::NUD_NOARP | libc::NUD_PERMANENT, NTF_SELF));
+    m.attr(libc::NDA_LLADDR, &[0; 6]);
+    m.ip(libc::NDA_DST, vtep);
+    m.end();
 }
 
 /// struct rtmsg

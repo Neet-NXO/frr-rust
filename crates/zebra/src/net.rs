@@ -15,6 +15,8 @@ const IFLA_LINK: u16 = 5;
 const IFLA_MASTER: u16 = 10;
 const IFLA_LINKINFO: u16 = 18;
 const IFLA_IFALIAS: u16 = 20;
+const IFLA_PROTO_DOWN: u16 = 39;
+const IFLA_PROTO_DOWN_REASON: u16 = 55;
 const IFLA_INFO_KIND: u16 = 1;
 const IFLA_INFO_DATA: u16 = 2;
 const IFLA_VXLAN_LOCAL: u16 = 4;
@@ -113,6 +115,7 @@ pub struct Link {
     /// Kind "vrf" only.
     pub table: u32,
     pub alias: String,
+    pub parent: u32,
 }
 
 impl Link {
@@ -192,6 +195,7 @@ pub fn parse_link(b: &[u8]) -> Option<Link> {
             IFLA_ADDRESS => l.mac = d.to_vec(),
             IFLA_IFNAME => l.name = nl::get_str(d),
             IFLA_MTU => l.mtu = nl::rd32(d, 0),
+            IFLA_LINK => l.parent = nl::rd32(d, 0),
             IFLA_MASTER => l.master = nl::rd32(d, 0),
             IFLA_IFALIAS => l.alias = nl::get_str(d),
             IFLA_LINKINFO => {
@@ -321,6 +325,30 @@ pub fn parse_nexthop(b: &[u8]) -> Option<KNexthop> {
     Some(k)
 }
 
+/// Link speed in Mbit/s, from the driver.
+pub fn speed(name: &str) -> Option<u32> {
+    // struct ethtool_cmd; the speed is split over two halves.
+    let mut cmd = [0u32; 11];
+    cmd[0] = 1; // ETHTOOL_GSET
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (d, s) in ifr.ifr_name.iter_mut().zip(name.bytes().take(15)) {
+        *d = s as libc::c_char;
+    }
+    ifr.ifr_ifru.ifru_data = cmd.as_mut_ptr() as *mut _;
+    let r = unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return None;
+        }
+        let r = libc::ioctl(fd, 0x8946, &mut ifr); // SIOCETHTOOL
+        libc::close(fd);
+        r
+    };
+    let b: Vec<u8> = cmd.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    let speed = nl::rd16(&b, 12) as u32 | (nl::rd16(&b, 28) as u32) << 16;
+    (r == 0 && speed != 0 && speed != u32::MAX && speed != 0xffff).then_some(speed)
+}
+
 // ---- requests ----
 
 type R = Result<(), NlError>;
@@ -409,6 +437,20 @@ pub fn set_mac(s: &mut NlSock, index: u32, mac: &[u8]) -> R {
 }
 pub fn set_master(s: &mut NlSock, index: u32, master: u32) -> R {
     set(s, index, |m| m.u32(IFLA_MASTER, master))
+}
+/// Reason bit 0 is ours; the interface stays down while any reason is left.
+pub fn set_protodown(s: &mut NlSock, index: u32, down: bool) -> R {
+    let on = [down as u8];
+    if down {
+        set(s, index, |m| m.attr(IFLA_PROTO_DOWN, &on))?;
+    }
+    let reason = set(s, index, |m| {
+        m.nest(IFLA_PROTO_DOWN_REASON, |m| {
+            m.u32(1, 1);
+            m.u32(2, down as u32);
+        })
+    });
+    if down { reason } else { set(s, index, |m| m.attr(IFLA_PROTO_DOWN, &on)) }
 }
 pub fn set_alias(s: &mut NlSock, index: u32, alias: &str) -> R {
     // An empty string removes it.

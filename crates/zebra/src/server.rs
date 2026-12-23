@@ -53,7 +53,7 @@ enum Cmd {
     Disconnect(u64),
     Batch(Proto, RouteBatch),
     Subscribe(u64, Subscription),
-    Track(u64, u32, IpAddr, bool),
+    Track(u64, (u32, IpAddr, u32), bool),
     Flush(Proto, Option<u32>),
     Done(Done),
     Cli(String, Sender<Reply>),
@@ -143,10 +143,10 @@ impl RibClient for Client {
         self.h.send(Cmd::Subscribe(self.id, s))
     }
     fn track_nexthop(&self, vrf: VrfId, a: IpAddr) -> Result<(), RibClosed> {
-        self.h.send(Cmd::Track(self.id, vrf.0, a, true))
+        self.h.send(Cmd::Track(self.id, (vrf.0, a, 0), true))
     }
     fn untrack_nexthop(&self, vrf: VrfId, a: IpAddr) -> Result<(), RibClosed> {
-        self.h.send(Cmd::Track(self.id, vrf.0, a, false))
+        self.h.send(Cmd::Track(self.id, (vrf.0, a, 0), false))
     }
     fn flush(&self, vrf: Option<VrfId>) -> Result<(), RibClosed> {
         self.h.send(Cmd::Flush(self.proto, vrf.map(|v| v.0)))
@@ -207,7 +207,7 @@ struct ClientState {
     proto: Proto,
     sink: EventSink,
     sub: Subscription,
-    tracked: HashSet<(u32, IpAddr)>,
+    tracked: HashSet<(u32, IpAddr, u32)>,
 }
 
 /// The settings of a link that can also be configured.
@@ -252,6 +252,7 @@ struct Server {
     conf: Config,
     ifs: HashMap<String, IfState>,
     vrf_gone: HashMap<String, Instant>,
+    speeds: HashMap<u32, Option<u32>>,
 
     rib: Rib,
     connected: HashSet<(u32, Prefix, u32)>,
@@ -320,7 +321,7 @@ impl Server {
         let mut s = Server {
             opt, rx, waker, mon, ctl, dp_pid,
             dp_tx: Some(dp_tx), dp_thread: Some(dp_thread), in_flight: 0,
-            net: Net::default(), net_dirty: true, conf: Config::default(), ifs: HashMap::new(), vrf_gone: HashMap::new(),
+            net: Net::default(), net_dirty: true, conf: Config::default(), ifs: HashMap::new(), vrf_gone: HashMap::new(), speeds: HashMap::new(),
             rib: Rib::new(range), connected: HashSet::new(), statics: BTreeMap::new(),
             foreign: HashMap::new(), foreign_nh: HashMap::new(), touched: vec![],
             clients: BTreeMap::new(), sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
@@ -420,7 +421,7 @@ impl Server {
             self.rib.reassert(vrf, p);
         }
         for s in std::mem::take(&mut self.rib.nh_events) {
-            for c in self.clients.values_mut().filter(|c| c.tracked.contains(&(s.vrf.0, s.addr))) {
+            for c in self.clients.values_mut().filter(|c| c.tracked.contains(&(s.vrf.0, s.addr, s.color))) {
                 (c.sink)(RibEvent::NextHop(s.clone()));
             }
         }
@@ -541,8 +542,8 @@ impl Server {
             }
             Cmd::Disconnect(id) => {
                 if let Some(c) = self.clients.remove(&id) {
-                    for (vrf, a) in c.tracked {
-                        self.rib.untrack(vrf, a);
+                    for (vrf, a, color) in c.tracked {
+                        self.rib.untrack(vrf, a, color);
                     }
                     if !self.clients.values().any(|o| o.proto == c.proto) {
                         self.rib.flush(None, c.proto);
@@ -556,12 +557,12 @@ impl Server {
                 }
             }
             Cmd::Subscribe(id, sub) => self.subscribe(id, sub),
-            Cmd::Track(id, vrf, a, on) => {
+            Cmd::Track(id, k, on) => {
                 let Some(c) = self.clients.get_mut(&id) else { return };
-                if on && c.tracked.insert((vrf, a)) {
-                    self.rib.track(vrf, a);
-                } else if !on && c.tracked.remove(&(vrf, a)) {
-                    self.rib.untrack(vrf, a);
+                if on && c.tracked.insert(k) {
+                    self.rib.track(k.0, k.1, k.2);
+                } else if !on && c.tracked.remove(&k) {
+                    self.rib.untrack(k.0, k.1, k.2);
                 }
             }
             Cmd::Flush(proto, vrf) => {
@@ -1108,6 +1109,13 @@ impl Server {
 
     /// Tell the clients about interfaces and VRFs.
     fn announce(&mut self, vrfs_gone: Vec<u32>) {
+        // Known once the link is up.
+        for l in self.net.links.values() {
+            if self.sent_ifs.get(&l.index).is_none_or(|i| i.oper_up != l.usable()) {
+                self.speeds.insert(l.index, net::speed(&l.name));
+            }
+        }
+        self.speeds.retain(|i, _| self.net.links.contains_key(i));
         let mut ifs = BTreeMap::new();
         let mut ids: BTreeMap<u32, (bool, Ipv4Addr)> = BTreeMap::new();
         for l in self.net.links.values() {
@@ -1125,7 +1133,9 @@ impl Server {
             }
             ifs.insert(l.index, InterfaceInfo {
                 ifindex: l.index, name: l.name.clone(), vrf: VrfId(vrf), mtu: l.mtu, mac: l.mac.clone(),
-                admin_up: l.up(), oper_up: l.usable(), loopback: l.loopback(), addrs,
+                admin_up: l.up(), oper_up: l.usable(), kind: l.kind.clone(), parent: l.parent, speed: self.speeds.get(&l.index).copied().flatten(),
+                loopback: l.loopback(), broadcast: l.flags & libc::IFF_BROADCAST as u32 != 0,
+                pointopoint: l.flags & libc::IFF_POINTOPOINT as u32 != 0, multicast: l.flags & libc::IFF_MULTICAST as u32 != 0, addrs,
             });
         }
         let mut vrfs = BTreeMap::new();
