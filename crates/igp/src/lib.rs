@@ -16,6 +16,7 @@ pub mod rt;
 pub mod sock;
 pub mod sr;
 pub mod te;
+pub mod ted;
 pub mod throttle;
 pub mod timer;
 pub mod wire;

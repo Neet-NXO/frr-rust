@@ -19,7 +19,8 @@ pub mod packet;
 pub mod spf;
 mod show;
 mod show6;
-mod te;
+pub mod te;
+mod ted;
 pub mod sr;
 mod syntax;
 

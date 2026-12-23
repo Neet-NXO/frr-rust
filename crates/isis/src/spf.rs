@@ -74,7 +74,7 @@ impl Frags<'_> {
 }
 
 impl Engine {
-    fn alive(&self, l: u8) -> Vec<Frags<'_>> {
+    pub(crate) fn alive(&self, l: u8) -> Vec<Frags<'_>> {
         let mut out: Vec<Frags> = vec![];
         for (id, x) in self.lv(l).db.iter().filter(|(_, x)| !x.dead()) {
             let n = node_of(id);
@@ -113,7 +113,8 @@ impl Engine {
         if v6 {
             a.addr6().filter(|_| !c.ll6.is_empty()).map(IpAddr::V6)
         } else {
-            a.addr4(&c.addrs4).filter(|_| !c.addrs4.is_empty()).map(IpAddr::V4)
+            let ours = self.addrs4(c);
+            a.addr4(ours).filter(|_| !ours.is_empty()).map(IpAddr::V4)
         }
     }
 
@@ -216,6 +217,7 @@ impl Engine {
         x.flex = flex;
         x.trees = trees;
         self.sr.check = true;
+        self.fabric_topology();
         self.ask_remote();
         let x = &mut self.levels[l as usize - 1];
         x.spf.ran(now);

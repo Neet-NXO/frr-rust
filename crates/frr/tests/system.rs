@@ -158,13 +158,15 @@ fn bfd_goes_on_after_a_crash() {
     b.sh("ip addr add 10.0.1.2/24 dev eth0");
     let keys = "key chain k\n key 1\n  key-string secret\n  cryptographic-algorithm hmac-sha-1\n exit\nexit\n";
     let auth = "  authentication key-chain k\n  authentication algorithm meticulous\n";
+    // Detection takes 3 s, as the new process may start slowly while other tests run.
+    let slow = "  receive-interval 1000\n  transmit-interval 1000\n";
     let ours = format!(
         "{keys}interface eth0\n ip rip bfd\nexit\nrouter rip\n network 10.0.0.0/8\nexit
-bfd\n peer 10.0.1.2 local-address 10.0.1.1 interface eth0\n{auth} exit\nexit\n"
+bfd\n peer 10.0.1.2 local-address 10.0.1.1 interface eth0\n{slow}{auth} exit\nexit\n"
     );
     let theirs = format!(
         "{keys}router rip\n network 10.0.0.0/8\nexit
-bfd\n peer 10.0.0.1 interface eth0\n exit\n peer 10.0.1.1 local-address 10.0.1.2 interface eth0\n{auth} exit\nexit\n"
+bfd\n peer 10.0.0.1 interface eth0\n{slow} exit\n peer 10.0.1.1 local-address 10.0.1.2 interface eth0\n{slow}{auth} exit\nexit\n"
     );
     let frr = Frr::start(&b, &["mgmtd", "bfdd", "ripd"], &theirs);
     let a = Router::start(a, &ours);

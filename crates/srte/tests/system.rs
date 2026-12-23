@@ -305,3 +305,54 @@ segment-routing
         assert_eq!(o, t);
     }
 }
+
+/// Segments by address, with labels from the database of a protocol that comes and goes.
+#[test]
+fn labels_from_the_database() {
+    use std::sync::Arc;
+    use ted_api::*;
+    if !available() {
+        return;
+    }
+    let a = Ns::new("a");
+    let h = Host::start(&a, MODULES, "segment-routing
+ traffic-eng
+  segment-list A
+   index 1 nai prefix 2.2.2.2/32 algorithm 0
+  exit
+  policy color 1 endpoint 2.2.2.2
+   candidate-path preference 100 name a explicit segment-list A
+");
+    let used = || h.show("show sr-te policy detail").contains("  * Preference: 100");
+    assert_eq!(h.show("show pathd ted database verbose"), "Traffic Engineering database is not enabled\n");
+    let id = |n: u8| NodeId::Isis { system: [0, 0, 0, 0, 0, n], circuit: 0 };
+    let topology = |label| {
+        let mut t = Topology::default();
+        t.nodes.insert(id(1), Node { local: true, srgb: vec![LabelRange { start: label, size: 10 }], ..Node::default() });
+        let sid = PrefixSid { algorithm: 0, sid: Sid::Index(2), no_php: false, explicit_null: false, readvertised: false };
+        t.prefixes.insert(PrefixKey { node: id(2), prefix: "2.2.2.2/32".parse().unwrap() }, Reach { sids: vec![sid], ..Reach::default() });
+        t
+    };
+    let origin = Origin { protocol: Protocol::Isis, instance: "I".into(), vrf: rib_api::VrfId::DEFAULT, area: 2 };
+    let d = Database::new(|_| ());
+    let sub = h.services.provide(Arc::new(Provider::<ISIS>(Arc::new(d.clone()))));
+    h.conf("segment-routing\ntraffic-eng\nmpls-te on\nmpls-te import ospfv2");
+    assert!(!d.is_wanted());
+    h.conf("segment-routing\ntraffic-eng\nmpls-te import isis");
+    assert!(d.is_wanted() && !used());
+    d.publish(origin.clone(), topology(16000));
+    eventually("the label", 5, used);
+    assert!(h.show("show pathd ted database verbose").contains("SRGB: [16000/16009]"));
+    assert!(h.show("show pathd ted database json").contains("\"subnet-id\": \"2.2.2.2/32\""));
+    d.withdraw(&origin);
+    eventually("the end of it", 5, || !used());
+    d.publish(origin, topology(17000));
+    eventually("another one", 5, used);
+    drop(sub);
+    eventually("the end of the protocol", 5, || !used());
+    assert!(!d.is_wanted());
+    let _sub = h.services.provide(Arc::new(Provider::<ISIS>(Arc::new(d.clone()))));
+    assert!(d.is_wanted());
+    h.conf("segment-routing\ntraffic-eng\nno mpls-te on");
+    assert!(!d.is_wanted());
+}

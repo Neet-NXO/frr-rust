@@ -28,7 +28,7 @@ const A_LABEL: u8 = 0x20 | 0x10;
 const APP_FLEX: u8 = 0x10;
 
 /// Types of the limits in [`Caps::srv6`].
-const MSD_SRV6: [u8; 4] = [41, 42, 44, 45];
+pub(crate) const MSD_SRV6: [u8; 4] = [41, 42, 44, 45];
 /// Longest list of sub-TLVs that fits together with its neighbour or prefix.
 const MAX_SUBS: usize = 240;
 

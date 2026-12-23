@@ -3,16 +3,17 @@
 use crate::config::{Config, PolicyKey};
 use crate::pcep::{self, Engine, Server};
 use crate::policy::{self, Policies};
-use crate::show;
-use module_api::{debug, warn, CmdError, Command, ConfigLine, Context, Section, Stop};
+use crate::{show, ted};
+use module_api::{debug, warn, CmdError, Command, ConfigLine, Context, Section, Services, Stop, Subscription};
 use proto_rt::ifaces::{ipv6_of, is_link_local};
-use proto_rt::{putln, Handle, Ifaces, Protocol, Rng, Sock, Watch};
+use proto_rt::{putln, Handle, Ifaces, Rng, Sock, Watch};
 use rib_api::{LabelAction, Labels, NextHop, NextHopGroup, Proto, RibClient, RibEvent, VrfId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use ted_api::{Protocol, View};
 
 /// What can be logged, and the command for it.
 const KINDS: [(&str, &str); 6] = [
@@ -46,7 +47,27 @@ pub struct Manager {
     /// The candidate paths have to be looked at again.
     changed: bool,
     dirty: Option<Instant>,
+    services: Services,
+    me: Handle<Input>,
+    ted: Option<Ted>,
+    /// When to look segments up again.
+    look: Option<Instant>,
 }
+
+/// From the database of links and nodes, with the number of the watch.
+pub struct Input(u64, Protocol, ted_api::Event);
+
+/// The database that `mpls-te import` names.
+struct Ted {
+    from: Protocol,
+    id: u64,
+    view: View,
+    _watch: Vec<Subscription>,
+}
+
+/// Changes come in groups.
+const GATHER: Duration = Duration::from_millis(100);
+
 
 const fn c(s: Section, syntax: &'static str, help: &'static str) -> Command {
     Command::config(s, syntax, help)
@@ -94,6 +115,7 @@ const COMMANDS: &[Command] = {
         x("show sr-te pcep pce [NAME]", "Servers"),
         x("show sr-te pcep pcc", "Settings of the client"),
         x("show sr-te pcep session [NAME] [json]", "Sessions"),
+        x("show pathd ted database <verbose|json>", "Database of links and nodes"),
         x("clear sr-te pcep session [NAME]", "Start sessions again"),
         x("show debugging pathd", "What is being logged"),
     ]
@@ -109,6 +131,8 @@ enum Exec<'a> {
     Client,
     Sessions(Option<&'a str>, bool),
     Clear(Option<&'a str>),
+    /// As JSON?
+    Database(bool),
 }
 
 fn parse(line: &str) -> Result<Exec<'_>, CmdError> {
@@ -130,6 +154,7 @@ fn parse(line: &str) -> Result<Exec<'_>, CmdError> {
             "session" => Exec::Sessions(name, json),
             _ => return Err(CmdError::Unknown),
         },
+        ["show", "pathd", "ted", "database", how @ ("verbose" | "json")] => Exec::Database(*how == "json"),
         ["clear", "sr-te", "pcep", "session", ..] if w.len() <= 5 => Exec::Clear(name),
         _ => return Err(CmdError::Unknown),
     })
@@ -157,8 +182,29 @@ impl Manager {
             Some((name.clone(), Server { address: s.address?, port: s.port, precedence: *precedence, msd: p.msd(), options: p.options(s) }))
         });
         self.engine.configure(servers.collect(), now);
+        self.import();
         self.changed = true;
         self.act(now);
+    }
+
+    /// Watch the database that is configured now.
+    fn import(&mut self) {
+        let from = self.conf.import.filter(|_| self.conf.database);
+        let from = from.and_then(|n| Protocol::ALL.into_iter().find(|p| p.name() == n));
+        if self.ted.as_ref().map(|t| t.from) == from {
+            return;
+        }
+        self.ted = None;
+        self.look = None;
+        self.policies.known.clear();
+        self.ted = from.map(|from| {
+            self.tokens += 1;
+            let (id, me) = (self.tokens, self.me.clone());
+            let watch = ted_api::watch(&self.services, &[from], move |p, e| {
+                me.send(Input(id, p, e));
+            });
+            Ted { from, id, view: View::default(), _watch: watch }
+        });
     }
 
     fn connect(&mut self, name: &str) -> io::Result<()> {
@@ -283,8 +329,8 @@ impl Conn {
     }
 }
 
-impl Protocol for Manager {
-    type Input = ();
+impl proto_rt::Protocol for Manager {
+    type Input = Input;
     const NAME: &'static str = "srte";
     const COMMANDS: &'static [Command] = COMMANDS;
 
@@ -304,11 +350,12 @@ impl Protocol for Manager {
             Exec::Client => format!("pcc msd {}\n", c.pcep.msd()),
             Exec::Sessions(n, json) => e.show_sessions(&c, n, json)?,
             Exec::Clear(Some(n)) => return Err(format!("PCE [{n}] does not exist.").into()),
+            Exec::Database(_) => ted::DISABLED.into(),
             Exec::Clear(None) => "Cleared [0] PCEP sessions\n".into(),
         })
     }
 
-    fn new(ctx: Context, me: Handle<()>) -> io::Result<Self> {
+    fn new(ctx: Context, me: Handle<Input>) -> io::Result<Self> {
         let rib = ctx.connect_rib(Proto::SrTe, me.rib_sink()).map_err(io::Error::other)?;
         rib.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, ..Default::default() }).map_err(io::Error::other)?;
         Ok(Manager {
@@ -323,6 +370,10 @@ impl Protocol for Manager {
             rib,
             changed: false,
             dirty: None,
+            services: ctx.services().clone(),
+            me,
+            ted: None,
+            look: None,
         })
     }
 
@@ -354,7 +405,17 @@ impl Protocol for Manager {
         }
     }
 
-    fn input(&mut self, _: (), _: Instant) {}
+    fn input(&mut self, Input(id, from, e): Input, now: Instant) {
+        let Some(t) = self.ted.as_mut().filter(|t| t.id == id) else { return };
+        if self.debug.contains("mpls-te") {
+            match &e {
+                ted_api::Event::Update { origin, changes } => debug!("sr-te: {} changes from {} {}, area {}", changes.len(), from.name(), origin.instance, origin.area),
+                e => debug!("sr-te: {}: {e:?}", from.name()),
+            }
+        }
+        t.view.handle(from, e);
+        self.look = self.look.or(Some(now + GATHER));
+    }
 
     fn watches(&self, out: &mut Vec<Watch>) {
         out.extend(self.conns.values().map(|c| Watch { fd: c.sock.fd(), token: c.token, write: c.connecting || !c.out.is_empty() }));
@@ -395,12 +456,17 @@ impl Protocol for Manager {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        self.dirty.into_iter().chain(self.engine.deadline()).min()
+        self.dirty.into_iter().chain(self.look).chain(self.engine.deadline()).min()
     }
 
     fn tick(&mut self, now: Instant) {
         if self.dirty.take().is_some() {
             self.refresh(now);
+        }
+        if self.look.is_some_and(|t| t <= now) {
+            self.look = None;
+            self.policies.known = self.ted.as_ref().map_or(vec![], |t| ted::merge(&t.view));
+            self.changed = true;
         }
         self.engine.tick(now);
         self.act(now);
@@ -437,6 +503,12 @@ impl Protocol for Manager {
             Exec::Servers(n) => show::servers(&self.conf, n)?,
             Exec::Client => format!("pcc msd {}\n", self.conf.pcep.msd()),
             Exec::Sessions(n, json) => self.engine.show_sessions(&self.conf, n, json)?,
+            Exec::Database(_) if !self.conf.database => ted::DISABLED.into(),
+            Exec::Database(json) => {
+                let nothing = View::default();
+                let view = self.ted.as_ref().map_or(&nothing, |t| &t.view);
+                if json { ted::json(view) } else { ted::show(view) }
+            }
             Exec::Clear(which) => {
                 if let Some(n) = which.filter(|n| !self.engine.peers.contains_key(*n)) {
                     return Err(self.engine.show_sessions(&self.conf, Some(n), false).unwrap_err().into());
@@ -481,6 +553,8 @@ mod tests {
         assert_eq!(ok("show sr-te pcep session P json"), Exec::Sessions(Some("P"), true));
         assert_eq!(ok("clear sr-te pcep session"), Exec::Clear(None));
         assert_eq!(ok("clear sr-te pcep session P"), Exec::Clear(Some("P")));
+        assert_eq!(ok("show pathd ted database verbose"), Exec::Database(false));
+        assert_eq!(ok("show pathd ted database json"), Exec::Database(true));
         assert_eq!(ok("show debugging pathd"), Exec::Debugging);
         for l in ["show sr-te", "show sr-te pcep", "show sr-te pcep pce a b", "show sr-te policy x", "clear sr-te pcep session a b"] {
             assert!(parse(l).is_err(), "{l}");

@@ -11,6 +11,7 @@ rib-api = { path = "../rib-api" }
 filter = { path = "../filter" }
 module-api = { path = "../module-api" }
 bfd-api = { path = "../bfd-api" }
+ted-api = { path = "../ted-api" }
 libc = "0.2"
 hmac = "0.12"
 md-5 = "0.10"

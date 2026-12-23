@@ -3,6 +3,7 @@
 mod adj;
 pub mod conf;
 pub mod engine;
+pub mod fabric;
 mod flood;
 pub mod lfa;
 mod lsptext;
@@ -14,6 +15,7 @@ pub mod spf;
 pub mod sr;
 pub mod srv6;
 mod syntax;
+mod ted;
 pub mod tlv;
 
 pub use module::{Isis, OpenFabric};

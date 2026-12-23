@@ -131,6 +131,7 @@ pub enum Proto {
     Ospf,
     Ospf6,
     Isis,
+    OpenFabric,
     Rip,
     Ripng,
     Eigrp,
@@ -145,9 +146,9 @@ pub enum Proto {
 }
 
 impl Proto {
-    pub const ALL: [Proto; 16] = [
+    pub const ALL: [Proto; 17] = [
         Proto::Kernel, Proto::Connected, Proto::Static, Proto::Bgp, Proto::Ospf, Proto::Ospf6,
-        Proto::Isis, Proto::Rip, Proto::Ripng, Proto::Eigrp, Proto::Babel,
+        Proto::Isis, Proto::OpenFabric, Proto::Rip, Proto::Ripng, Proto::Eigrp, Proto::Babel,
         Proto::Nhrp, Proto::Ldp, Proto::SrTe, Proto::Vrrp, Proto::Bfd,
     ];
     pub fn name(self) -> &'static str {
@@ -159,6 +160,7 @@ impl Proto {
             Proto::Ospf => "ospf",
             Proto::Ospf6 => "ospf6",
             Proto::Isis => "isis",
+            Proto::OpenFabric => "openfabric",
             Proto::Rip => "rip",
             Proto::Ripng => "ripng",
             Proto::Eigrp => "eigrp",

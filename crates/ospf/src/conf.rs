@@ -516,10 +516,7 @@ fn router_line(c: &mut Conf, w: &[&str]) -> R {
         let p: Prefix = s.parse()?;
         if p.is_ipv6() == c.v3 { Ok(p) } else { Err(format!("'{s}' is of the wrong address family")) }
     };
-    let proto = |s: &str| match s {
-        "openfabric" => Ok(Proto::Isis),
-        _ => parse_proto(s).ok_or_else(|| format!("unknown protocol '{s}'")),
-    };
+    let proto = |s: &str| parse_proto(s).ok_or_else(|| format!("unknown protocol '{s}'"));
     match w {
         ["ospf" | "ospf6", "router-id", a] | ["router-id", a] => {
             c.router_id = Some(a.parse::<Ipv4Addr>().map_err(|_| "expected A.B.C.D")?.into())

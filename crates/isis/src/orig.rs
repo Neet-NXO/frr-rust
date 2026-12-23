@@ -186,7 +186,7 @@ impl Engine {
             put_tlv(b, T_TE_ID6, &r.octets());
         }
         if self.conf.fabric {
-            let tier = self.conf.tier.unwrap_or(15);
+            let tier = self.tier();
             // T bit: the tier is given.
             put_tlv(b, T_SPINE, &[tier << 4, 8]);
         }
@@ -212,7 +212,7 @@ impl Engine {
                 }
             } else {
                 for a in c.ups(l) {
-                    let m = if self.conf.fabric && self.conf.tier == Some(0) { 0xffe } else { metric };
+                    let m = if self.conf.fabric && self.tier() == 0 { 0xffe } else { metric };
                     self.neighbor(&mut out, &node(&a.sys, 0), m, &c.ifindex.to_be_bytes(), &self.link_subs(c, l, Some(a)), &a.mt);
                 }
             }
@@ -366,12 +366,14 @@ impl Engine {
     pub fn redist_protos(&self) -> std::collections::BTreeSet<Proto> {
         let mut s: std::collections::BTreeSet<Proto> = self.conf.redist.keys().filter_map(|k| if let Source::Proto(p) = k.1 { Some(p) } else { None }).collect();
         if self.conf.default_info.values().any(|d| !d.always) {
-            s.extend(Proto::ALL.iter().copied().filter(|p| *p != Proto::Isis));
+            let own = self.conf.proto();
+            s.extend(Proto::ALL.iter().copied().filter(|p| *p != own));
         }
         s
     }
 
     pub(crate) fn sync_ext(&mut self) {
+        let own = self.conf.proto();
         for l in [L1, L2] {
             let mut ext = BTreeMap::new();
             for (p, m) in &self.redist {
@@ -385,7 +387,7 @@ impl Engine {
             }
             for ((v6, _), d) in self.conf.default_info.iter().filter(|(k, _)| k.1 == l) {
                 let p = if *v6 { Prefix::v6(0, 0) } else { Prefix::v4(0, 0) };
-                let have = self.redist.get(&p).and_then(|m| m.iter().find(|(x, _)| **x != Proto::Isis));
+                let have = self.redist.get(&p).and_then(|m| m.iter().find(|(x, _)| **x != own));
                 if d.always || have.is_some() {
                     let (x, a) = have.map_or((Proto::Kernel, None), |(x, a)| (*x, Some(a)));
                     ext.extend(self.external(&p, x, a, d).map(|m| (p, m)));

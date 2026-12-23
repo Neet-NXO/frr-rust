@@ -93,7 +93,11 @@ fn between_ourselves() {
     }
     shortcut_works(&net, &all);
     assert!(a.show("show ip nhrp shortcut").contains("192.168.3.0/24"));
-    assert!(a.show("show ip nhrp cache").lines().any(|l| l.contains("10.255.0.3") && l.contains(" UT ")), "{}", a.show("show ip nhrp cache"));
+    // The kernel goes back and forth on whether the neighbor is reachable.
+    eventually("the shortcut is in use", 15, || {
+        ping(&all[1], 2, "192.168.3.1");
+        a.show("show ip nhrp cache").lines().any(|l| l.contains("10.255.0.3") && l.contains(" UT "))
+    });
     assert!(a.show("clear ip nhrp shortcut").contains("1 entries cleared"));
     eventually("the shortcut is gone", 3, || all[1].ip("route get 192.168.3.1").contains("via 10.255.0.1"));
 

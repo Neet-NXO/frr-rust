@@ -78,7 +78,7 @@ impl Engine {
             let mut v = vec![DOWN];
             v.p32(c.ifindex);
             if let Some(a) = c.adjs.values().next() {
-                v[0] = a.threeway;
+                v[0] = if self.sync_elsewhere(i) { DOWN } else { a.threeway };
                 v.put(&a.sys);
                 v.p32(a.ext_circuit.unwrap_or(0));
             }
@@ -103,7 +103,7 @@ impl Engine {
             IpAddr::V6(_) => None,
         };
         // One TLV of each is all that some receivers look at.
-        put_list(&mut b, T_ADDR4, &[], c.addrs4.iter().filter_map(v4).take(63));
+        put_list(&mut b, T_ADDR4, &[], self.addrs4(c).iter().filter_map(v4).take(63));
         put_list(&mut b, T_ADDR6, &[], c.ll6.iter().map(|a| a.octets()).take(15));
         let global = |a: &rib_api::InterfaceAddr| match a.addr {
             IpAddr::V6(x) => Some(x.octets()),
@@ -155,7 +155,7 @@ impl Engine {
             return Err("our own system id");
         }
         let same_area = h.areas.iter().any(|a| self.conf.areas.contains(a));
-        let v4 = !c.addrs4.is_empty() && !h.addrs4.is_empty();
+        let v4 = !self.addrs4(c).is_empty() && !h.addrs4.is_empty();
         let v6 = !c.ll6.is_empty() && !h.addrs6.is_empty();
         if !v4 && !v6 {
             return Err("no common network protocol");
@@ -202,6 +202,17 @@ impl Engine {
         }
         for k in other {
             self.adj_down(i, k, "Neighbor replaced");
+        }
+        if self.sync_elsewhere(i) {
+            // Not yet; but it is alive.
+            if old.is_some() {
+                self.timers.set(T::Hold(i, l, who), self.now + hold as Ms * 1000);
+                return Ok(());
+            }
+            threeway = DOWN;
+        }
+        if threeway != DOWN {
+            self.sync_start(i);
         }
         let c = &self.circuits[&i];
         let up = if l == 0 { threeway == UP } else { h.macs.contains(&c.mac) };
@@ -319,6 +330,7 @@ impl Engine {
         let Some(levels) = self.circuits.get(&i).and_then(|c| c.adjs.get(&key)).map(|a| a.levels) else { return };
         self.log_adj(i, &key.1, levels, "Down", why);
         self.sync_bfd(i);
+        self.sync_lost(i);
         // Backups take over until there are new paths.
         self.rib_dirty = true;
         // The attached bit at level 1 depends on level 2.
@@ -361,12 +373,14 @@ impl Engine {
     // ---- BFD ----
 
     pub(crate) fn sync_bfd(&mut self, i: u32) {
+        let Some(c) = self.circuits.get(&i) else { return };
+        let ours = self.addrs4(c).to_vec();
         let Some(c) = self.circuits.get_mut(&i) else { return };
         let mut out = vec![];
         let mut used = vec![];
         for a in c.adjs.values_mut() {
             let six = a.addr6().zip(c.ll6.first()).filter(|_| c.conf.v6).map(|(p, l)| (IpAddr::V6(*l), IpAddr::V6(p)));
-            let four = a.addr4(&c.addrs4).zip(c.addrs4.first()).map(|(p, l)| (l.addr, IpAddr::V4(p)));
+            let four = a.addr4(&ours).zip(ours.first()).map(|(p, l)| (l.addr, IpAddr::V4(p)));
             let want = if a.up() && c.conf.bfd { six.or(four) } else { None };
             // The two levels of a LAN share a session.
             used.extend(want);
