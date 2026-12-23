@@ -6,11 +6,12 @@
 //!   peer N [as=ASN] [af=v4,vpn4,...] [addpath] [noas4] [gr] [role=NAME] [orf] [oad]
 //!   send N ITEM [attributes]      withdraw N ITEM      eor N [family]
 //!   refresh N                     close N              notify N CODE SUB
+//!   collector N PORT             accept BMP connections
 //!   conf LINE; LINE; ...          sleep SECONDS        dump [LABEL]
 //!
 //! ITEM and attributes: see `frr_bgp::testing`.
 
-use frr_bgp::testing::{attrs, item, text};
+use frr_bgp::testing::{attrs, item, text, Collector};
 use frr_bgp::wire::aspath;
 use frr_bgp::wire::attr::{EncodeCtx, ParseCtx};
 use frr_bgp::wire::nlri::{self, Family, Key, Nlri};
@@ -157,6 +158,7 @@ fn main() {
     let dut: SocketAddr = "10.0.0.1:179".parse().unwrap();
     let mut peers: BTreeMap<u8, Peer> = BTreeMap::new();
     let last: Shared = Arc::new(Mutex::new(Instant::now()));
+    let mut collectors: BTreeMap<u8, Arc<Mutex<Collector>>> = BTreeMap::new();
     let settle = || {
         // Quiet for longer than FRR's coalesce timer.
         *last.lock().unwrap() = Instant::now();
@@ -265,6 +267,24 @@ fn main() {
                 c.stdin.take().unwrap().write_all((rest.split(';').map(str::trim).collect::<Vec<_>>().join("\n") + "\n").as_bytes()).unwrap();
                 c.wait().unwrap();
             }
+            "collector" => {
+                let n: u8 = w.next().unwrap().parse().unwrap();
+                let l = std::net::TcpListener::bind((Ipv4Addr::new(10, 0, 0, n), w.next().unwrap().parse().unwrap())).unwrap();
+                let c: Arc<Mutex<Collector>> = Default::default();
+                collectors.insert(n, c.clone());
+                let last = last.clone();
+                std::thread::spawn(move || {
+                    for mut s in l.incoming().flatten() {
+                        *c.lock().unwrap() = Collector::default();
+                        let mut b = [0; 65536];
+                        while let Some(n) = s.read(&mut b).ok().filter(|n| *n > 0) {
+                            c.lock().unwrap().feed(&b[..n]);
+                            *last.lock().unwrap() = Instant::now();
+                        }
+                        c.lock().unwrap().events.push("closed".into());
+                    }
+                });
+            }
             "sleep" => std::thread::sleep(Duration::from_secs_f64(rest.parse().unwrap())),
             "settle" => settle(),
             "dump" => {
@@ -281,6 +301,15 @@ fn main() {
                     let mut v: Vec<String> = st.adj.iter().map(|(k, a)| format!("  {} {a}", k.split('#').next().unwrap())).collect();
                     v.sort();
                     v.iter().for_each(|l| println!("{l}"));
+                }
+                for (n, c) in &collectors {
+                    let mut c = c.lock().unwrap();
+                    let mut e = std::mem::take(&mut c.events);
+                    e.sort();
+                    e.dedup();
+                    println!("collector {n}:");
+                    e.iter().for_each(|e| println!("  {e}"));
+                    c.routes.iter().for_each(|(k, a)| println!("  {k} {a}"));
                 }
             }
             _ => panic!("unknown command {cmd}"),

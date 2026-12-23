@@ -1,0 +1,54 @@
+# FRR encodes received routes as if it reflected them to iBGP (its ORIGINATOR_ID and CLUSTER_ID),
+# leaves out LOCAL_PREF, and reports local routes also as Loc-RIB post-policy.
+--- /tmp/bgp-interop/bmp.frr.txt	2026-12-23 05:31:36.055556405 +0000
++++ /tmp/bgp-interop/bmp.rust.txt	2026-12-23 05:31:28.339556129 +0000
+@@ -30,11 +30,10 @@
+   10.0.0.12 post ipv4 unicast 10.1.0.0/16#0 nh=10.0.0.12 path=65012,5
+   10.0.0.12 post ipv4 unicast 10.2.0.0/16#0 nh=10.0.0.12 path=65012
+-  10.0.0.2 post ipv4 unicast 10.3.0.0/16#0 nh=10.0.0.2 path= lp=200 orig=1.2.3.4 cluster=10.0.0.1,5.6.7.8
+-  10.0.0.2 pre ipv4 unicast 10.3.0.0/16#0 nh=10.0.0.2 path= lp=200 orig=1.2.3.4 cluster=10.0.0.1,5.6.7.8
+-  loc-rib post ipv4 unicast 10.99.0.0/16#0 nh=0.0.0.1 path= med=0
+-  loc-rib rib ipv4 unicast 10.1.0.0/16#0 nh=10.0.0.11 path=65011 med=7 comm=1:2
+-  loc-rib rib ipv4 unicast 10.2.0.0/16#0 nh=10.0.0.12 path=65012
+-  loc-rib rib ipv4 unicast 10.3.0.0/16#0 nh=10.0.0.2 path= lp=200 orig=1.2.3.4 cluster=10.0.0.1,5.6.7.8
+-  loc-rib rib ipv4 unicast 10.99.0.0/16#0 nh=0.0.0.1 path= med=0
++  10.0.0.2 post ipv4 unicast 10.3.0.0/16#0 nh=10.0.0.2 path= lp=200 orig=1.2.3.4 cluster=5.6.7.8
++  10.0.0.2 pre ipv4 unicast 10.3.0.0/16#0 nh=10.0.0.2 path= lp=200 orig=1.2.3.4 cluster=5.6.7.8
++  loc-rib rib ipv4 unicast 10.1.0.0/16#0 nh=10.0.0.11 path=65011 med=7 lp=100 comm=1:2
++  loc-rib rib ipv4 unicast 10.2.0.0/16#0 nh=10.0.0.12 path=65012 lp=100
++  loc-rib rib ipv4 unicast 10.3.0.0/16#0 nh=10.0.0.2 path= lp=200 orig=1.2.3.4 cluster=5.6.7.8
++  loc-rib rib ipv4 unicast 10.99.0.0/16#0 nh=0.0.0.1 path= med=0 lp=100
+ == changes
+ peer 2: 
+@@ -55,13 +54,12 @@
+   10.0.0.11 pre ipv4 unicast 172.16.0.0/16#0 nh=10.0.0.11 path=65011 med=5
+   10.0.0.12 post ipv4 unicast 10.1.0.0/16#0 nh=10.0.0.12 path=65012,5
+-  10.0.0.2 post ipv4 unicast 10.1.0.0/16#0 nh=10.0.0.2 path= lp=300 orig=10.0.0.2 cluster=10.0.0.1
+-  10.0.0.2 post ipv4 unicast 10.3.0.0/16#0 nh=10.0.0.2 path= lp=200 orig=1.2.3.4 cluster=10.0.0.1,5.6.7.8
+-  10.0.0.2 pre ipv4 unicast 10.1.0.0/16#0 nh=10.0.0.2 path= lp=300 orig=10.0.0.2 cluster=10.0.0.1
+-  10.0.0.2 pre ipv4 unicast 10.3.0.0/16#0 nh=10.0.0.2 path= lp=200 orig=1.2.3.4 cluster=10.0.0.1,5.6.7.8
+-  loc-rib post ipv4 unicast 10.99.0.0/16#0 nh=0.0.0.1 path= med=0
+-  loc-rib rib ipv4 unicast 10.1.0.0/16#0 nh=10.0.0.2 path= lp=300 orig=10.0.0.2 cluster=10.0.0.1
+-  loc-rib rib ipv4 unicast 10.3.0.0/16#0 nh=10.0.0.2 path= lp=200 orig=1.2.3.4 cluster=10.0.0.1,5.6.7.8
+-  loc-rib rib ipv4 unicast 10.4.0.0/16#0 nh=10.0.0.11 path=65011 med=7
+-  loc-rib rib ipv4 unicast 10.99.0.0/16#0 nh=0.0.0.1 path= med=0
++  10.0.0.2 post ipv4 unicast 10.1.0.0/16#0 nh=10.0.0.2 path= lp=300
++  10.0.0.2 post ipv4 unicast 10.3.0.0/16#0 nh=10.0.0.2 path= lp=200 orig=1.2.3.4 cluster=5.6.7.8
++  10.0.0.2 pre ipv4 unicast 10.1.0.0/16#0 nh=10.0.0.2 path= lp=300
++  10.0.0.2 pre ipv4 unicast 10.3.0.0/16#0 nh=10.0.0.2 path= lp=200 orig=1.2.3.4 cluster=5.6.7.8
++  loc-rib rib ipv4 unicast 10.1.0.0/16#0 nh=10.0.0.2 path= lp=300
++  loc-rib rib ipv4 unicast 10.3.0.0/16#0 nh=10.0.0.2 path= lp=200 orig=1.2.3.4 cluster=5.6.7.8
++  loc-rib rib ipv4 unicast 10.4.0.0/16#0 nh=10.0.0.11 path=65011 med=7 lp=100
++  loc-rib rib ipv4 unicast 10.99.0.0/16#0 nh=0.0.0.1 path= med=0 lp=100
+ == sessions end
+ peer 2: closed
+@@ -81,7 +79,4 @@
+   10.0.0.11 pre ipv4 unicast 10.4.0.0/16#0 nh=10.0.0.11 path=65011
+   10.0.0.11 pre ipv4 unicast 172.16.0.0/16#0 nh=10.0.0.11 path=65011 med=5
+-  loc-rib post ipv4 unicast 10.99.0.0/16#0 nh=0.0.0.1 path= med=0
+-  loc-rib rib ipv4 unicast 10.1.0.0/16#0 nh=10.0.0.2 path= lp=300 orig=10.0.0.2 cluster=10.0.0.1
+-  loc-rib rib ipv4 unicast 10.3.0.0/16#0 nh=10.0.0.2 path= lp=200 orig=1.2.3.4 cluster=10.0.0.1,5.6.7.8
+-  loc-rib rib ipv4 unicast 10.4.0.0/16#0 nh=10.0.0.11 path=65011 med=7
+-  loc-rib rib ipv4 unicast 10.99.0.0/16#0 nh=0.0.0.1 path= med=0
++  loc-rib rib ipv4 unicast 10.4.0.0/16#0 nh=10.0.0.11 path=65011 med=7 lp=100
++  loc-rib rib ipv4 unicast 10.99.0.0/16#0 nh=0.0.0.1 path= med=0 lp=100
