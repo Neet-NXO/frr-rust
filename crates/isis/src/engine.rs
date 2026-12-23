@@ -410,7 +410,7 @@ impl Engine {
                 mtu: (l.mtu as usize).saturating_sub(3).min(16000),
                 up: l.admin_up && l.oper_up,
                 level: conf.circuit & self.conf.is_type,
-                addrs4: if conf.v4 { l.addrs.iter().filter(|a| a.addr.is_ipv4()).copied().collect() } else { vec![] },
+                addrs4: if conf.v4 { l.addrs.iter().filter(|a| a.addr.is_ipv4() && !a.addr.is_loopback()).copied().collect() } else { vec![] },
                 ll6: vec![],
                 addrs6: vec![],
                 adjs: BTreeMap::new(),
