@@ -1,0 +1,22 @@
+[package]
+name = "frr"
+description = "All of FRR in one process, and its command line"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+module-api = { path = "../module-api" }
+filter = { path = "../filter" }
+zebra = { path = "../zebra" }
+libc = "0.2"
+regex = "1"
+mimalloc = { version = "0.1", default-features = false }
+
+[[bin]]
+name = "frr"
+path = "src/bin/frr.rs"
+
+[[bin]]
+name = "vtysh"
+path = "src/bin/vtysh.rs"

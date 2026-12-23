@@ -8,12 +8,18 @@
 //! with other tools (`ip addr del`, `ip link set ... mtu`), the system wins and
 //! the configuration follows.
 
+mod evpn;
+mod filter;
+mod mpls;
+mod owned;
+
 use crate::config::*;
 use crate::dplane::{self, Batch, Done};
 use crate::net::{self, *};
 use crate::nl::{self, Msg, Msgs, NlError, NlSock};
 use crate::rib::{self, Rib, RouteView, Topology};
 use crate::table::{FastMap, PrefixTable};
+use owned::*;
 use rib_api::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -41,10 +47,54 @@ pub struct Options {
     pub graceful: Duration,
     /// Leave our routes in the kernel at exit.
     pub retain: bool,
+    /// Called first by every thread.
+    pub on_thread_start: ThreadStart,
+}
+
+#[derive(Clone)]
+pub struct ThreadStart(pub Arc<dyn Fn() + Send + Sync>);
+
+impl Default for ThreadStart {
+    fn default() -> ThreadStart {
+        ThreadStart(Arc::new(|| {}))
+    }
+}
+impl std::fmt::Debug for ThreadStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ThreadStart")
+    }
+}
+
+/// Why a command was not carried out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CmdError {
+    /// Not a command of this crate.
+    Unknown,
+    Failed(String),
+}
+
+impl std::fmt::Display for CmdError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CmdError::Unknown => f.write_str("unknown command"),
+            CmdError::Failed(e) => f.write_str(e),
+        }
+    }
+}
+impl std::error::Error for CmdError {}
+impl From<String> for CmdError {
+    fn from(e: String) -> CmdError {
+        CmdError::Failed(e)
+    }
+}
+impl From<&str> for CmdError {
+    fn from(e: &str) -> CmdError {
+        CmdError::Failed(e.into())
+    }
 }
 
 pub enum Reply {
-    Text(Result<String, String>),
+    Text(Result<String, CmdError>),
     Routes(RouteView),
 }
 
@@ -57,7 +107,48 @@ enum Cmd {
     Flush(Proto, Option<u32>),
     Done(Done),
     Cli(String, Sender<Reply>),
+    Configure(Vec<String>, Sender<Vec<Result<String, CmdError>>>),
+    Labels(u64, LabelRequest),
+    SetLabels(Proto, Vec<(u32, Option<LabelAction>)>),
+    Set(Proto, Set),
+    Hold(Proto, Duration),
+    Sweep(Proto),
     Stop,
+}
+
+enum LabelRequest {
+    Allocate(u32),
+    Reserve(u32, u32),
+    Release(u32, u32),
+}
+
+/// Settings that belong to a protocol, see [`Owned`].
+enum Set {
+    Fec(Prefix, Option<Vec<FecLabel>>),
+    Policy((u32, IpAddr), Option<NextHopGroup>),
+    Protodown(u32, Option<()>),
+    Flood((u32, IpAddr), Option<()>),
+    Mac(evpn::HostKey, Option<RemoteMac>),
+    EsVteps(Esi, Option<Vec<IpAddr>>),
+    EsDf(Esi, Option<bool>),
+}
+
+#[derive(Default)]
+struct Owners {
+    fecs: Owned<Prefix, Vec<FecLabel>>,
+    policies: Owned<(u32, IpAddr), NextHopGroup>,
+    protodown: Owned<u32, ()>,
+    flood: Owned<(u32, IpAddr), ()>,
+    macs: Owned<evpn::HostKey, RemoteMac>,
+    es_vteps: Owned<Esi, Vec<IpAddr>>,
+    es_df: Owned<Esi, bool>,
+}
+
+/// What a protocol left behind for its next connection.
+struct Hold {
+    until: Instant,
+    /// The next connection is there.
+    resumed: bool,
 }
 
 struct Waker {
@@ -109,17 +200,26 @@ impl Handle {
     /// Execute one complete command; see [`Sections`] for multi-line configuration.
     pub fn command(&self, line: &str) -> Reply {
         let (tx, rx) = channel();
-        let closed = || Reply::Text(Err(RibClosed.to_string()));
+        let closed = || Reply::Text(Err(RibClosed.to_string().into()));
         if self.send(Cmd::Cli(line.into(), tx)).is_err() {
             return closed();
         }
         rx.recv().unwrap_or_else(|_| closed())
     }
 
+    /// Execute configuration commands and apply them to the system all at once.
+    /// The answers may contain warnings about settings the kernel refused.
+    pub fn configure(&self, lines: Vec<String>) -> Vec<Result<String, CmdError>> {
+        let n = lines.len();
+        let (tx, rx) = channel();
+        let r = self.send(Cmd::Configure(lines, tx)).ok().and_then(|_| rx.recv().ok());
+        r.unwrap_or_else(|| vec![Err(RibClosed.to_string().into()); n])
+    }
+
     /// Like [`Handle::command`], for commands that answer with text.
     pub fn run(&self, line: &str) -> Result<String, String> {
         match self.command(line) {
-            Reply::Text(t) => t,
+            Reply::Text(t) => t.map_err(|e| e.to_string()),
             Reply::Routes(v) => {
                 let mut b = vec![];
                 crate::cli::write_routes(&mut b, v).map_err(|e| e.to_string())?;
@@ -151,6 +251,56 @@ impl RibClient for Client {
     fn flush(&self, vrf: Option<VrfId>) -> Result<(), RibClosed> {
         self.h.send(Cmd::Flush(self.proto, vrf.map(|v| v.0)))
     }
+    fn allocate_labels(&self, size: u32) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Labels(self.id, LabelRequest::Allocate(size)))
+    }
+    fn reserve_labels(&self, start: u32, size: u32) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Labels(self.id, LabelRequest::Reserve(start, size)))
+    }
+    fn release_labels(&self, start: u32, size: u32) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Labels(self.id, LabelRequest::Release(start, size)))
+    }
+    fn set_labels(&self, l: Vec<(u32, Option<LabelAction>)>) -> Result<(), RibClosed> {
+        self.h.send(Cmd::SetLabels(self.proto, l))
+    }
+    fn set_fec(&self, p: Prefix, l: Vec<FecLabel>) -> Result<(), RibClosed> {
+        self.set(Set::Fec(p, (!l.is_empty()).then_some(l)))
+    }
+    fn set_policy(&self, color: u32, end: IpAddr, path: Option<NextHopGroup>) -> Result<(), RibClosed> {
+        self.set(Set::Policy((color, end), path))
+    }
+    fn track_colored(&self, vrf: VrfId, a: IpAddr, color: u32) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Track(self.id, (vrf.0, a, color), true))
+    }
+    fn untrack_colored(&self, vrf: VrfId, a: IpAddr, color: u32) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Track(self.id, (vrf.0, a, color), false))
+    }
+    fn hold_routes(&self, time: Duration) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Hold(self.proto, time))
+    }
+    fn sweep(&self) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Sweep(self.proto))
+    }
+    fn set_protodown(&self, ifindex: u32, down: bool) -> Result<(), RibClosed> {
+        self.set(Set::Protodown(ifindex, down.then_some(())))
+    }
+    fn set_flood(&self, vni: u32, vtep: IpAddr, on: bool) -> Result<(), RibClosed> {
+        self.set(Set::Flood((vni, vtep), on.then_some(())))
+    }
+    fn set_remote_mac(&self, vni: u32, mac: Mac, ip: Option<IpAddr>, r: Option<RemoteMac>) -> Result<(), RibClosed> {
+        self.set(Set::Mac((vni, mac, ip), r))
+    }
+    fn set_es_vteps(&self, esi: Esi, v: Vec<IpAddr>) -> Result<(), RibClosed> {
+        self.set(Set::EsVteps(esi, (!v.is_empty()).then_some(v)))
+    }
+    fn set_es_df(&self, esi: Esi, df: bool) -> Result<(), RibClosed> {
+        self.set(Set::EsDf(esi, Some(df)))
+    }
+}
+impl Client {
+    fn set(&self, s: Set) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Set(self.proto, s))
+    }
 }
 impl Drop for Client {
     fn drop(&mut self) {
@@ -176,7 +326,7 @@ impl Zebra {
         let handle = Handle { tx, waker: waker.clone(), next_client: Arc::new(AtomicU64::new(1)) };
         let (ready_tx, ready) = channel();
         let h = handle.clone();
-        let thread = std::thread::Builder::new().name("rib".into()).spawn(move || match Server::new(opt, h, rx, waker) {
+        let thread = std::thread::Builder::new().name("rib".into()).spawn(move || match { (opt.on_thread_start.0)(); Server::new(opt, h, rx, waker) } {
             Ok(mut s) => {
                 let _ = ready_tx.send(Ok(()));
                 s.run();
@@ -232,6 +382,8 @@ struct IfState {
     gone: Option<Instant>,
     /// Changes the kernel refused. Not tried again until something changes.
     failed: BTreeMap<String, String>,
+    /// Kernel switches as last set, with the ifindex.
+    switches: HashMap<String, (u32, bool)>,
 }
 
 type StaticKey = (u32, Prefix, u8);
@@ -265,6 +417,17 @@ struct Server {
     touched: Vec<(u32, Prefix)>,
 
     clients: BTreeMap<u64, ClientState>,
+    own: Owners,
+    pool: LabelPool,
+    /// Interfaces that are shut down only because a protocol wants it.
+    held_down: HashSet<u32>,
+    /// The kernel accepts labels below this.
+    label_room: u32,
+    holds: BTreeMap<Proto, Hold>,
+    evpn: evpn::Evpn,
+    /// Packet filters have to be written again.
+    filters_dirty: bool,
+    filters: filter::Filters,
     sent_ifs: BTreeMap<u32, InterfaceInfo>,
     sent_vrfs: BTreeMap<u32, VrfInfo>,
 
@@ -312,7 +475,9 @@ impl Server {
         let dp_pid = dp.pid;
         // Must not keep the queue alive, or a lost RIB would not be noticed.
         let h = handle;
+        let start = opt.on_thread_start.clone();
         let dp_thread = std::thread::Builder::new().name("dplane".into()).spawn(move || {
+            (start.0)();
             dplane::run(dp, dp_rx, |d| {
                 let _ = h.send(Cmd::Done(d));
             })
@@ -324,7 +489,7 @@ impl Server {
             net: Net::default(), net_dirty: true, conf: Config::default(), ifs: HashMap::new(), vrf_gone: HashMap::new(), speeds: HashMap::new(),
             rib: Rib::new(range), connected: HashSet::new(), statics: BTreeMap::new(),
             foreign: HashMap::new(), foreign_nh: HashMap::new(), touched: vec![],
-            clients: BTreeMap::new(), sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
+            clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), held_down: HashSet::new(), label_room: 0, holds: BTreeMap::new(), evpn: Default::default(), filters_dirty: false, filters: Default::default(), sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
             resync_at: None, foreign_audit_at: None, retry_at: None, retry_delay: RETRY, sweep_at: None,
             old_range: 1 - range, since_trim: 0,
         };
@@ -399,6 +564,11 @@ impl Server {
             }
             self.timers();
             self.settle_rib();
+            if self.filters_dirty && self.sweep_at.is_none() {
+                self.filters_dirty = false;
+                let t = self.evpn_filters();
+                self.filters.set(t);
+            }
             self.feed();
         }
     }
@@ -406,7 +576,8 @@ impl Server {
     fn timeout(&self) -> i32 {
         let t = now();
         let soon = self.ifs.values().any(|i| !i.missing.is_empty() || i.gone.is_some()) || !self.vrf_gone.is_empty();
-        [self.resync_at, self.foreign_audit_at, self.retry_at, self.sweep_at, soon.then(|| t + GRACE / 2)]
+        let hold = self.holds.values().map(|h| h.until).min();
+        [self.resync_at, self.foreign_audit_at, self.retry_at, self.sweep_at, hold, soon.then(|| t + GRACE / 2)]
             .into_iter()
             .flatten()
             .min()
@@ -457,6 +628,8 @@ impl Server {
             self.net_dirty = true;
             self.settle_net();
         }
+        let over: Vec<Proto> = self.holds.iter().filter(|(_, h)| h.until <= t).map(|(p, _)| *p).collect();
+        over.into_iter().for_each(|p| self.end_hold(p));
         if due(self.foreign_audit_at) {
             self.foreign_audit_at = None;
             self.audit_foreign();
@@ -466,6 +639,10 @@ impl Server {
             if let Ok(all) = dump_nexthops(&mut self.ctl) {
                 self.sweep_nexthops(&all);
             }
+            self.sweep_labels(false);
+            self.sweep_evpn(false);
+            let filters = self.evpn_filters();
+            self.filters.start(filters);
             self.resync_at = Some(t);
         }
         if due(self.resync_at) && self.in_flight == 0 {
@@ -501,6 +678,12 @@ impl Server {
                 self.old_range = 1 - self.old_range;
                 self.sweep_nexthops(&all);
             }
+            self.sweep_labels(true);
+            self.sweep_evpn(true);
+            self.filters.stop();
+            for i in std::mem::take(&mut self.own.protodown).iter().map(|p| *p.0) {
+                self.apply_protodown(i);
+            }
         }
     }
 
@@ -535,23 +718,26 @@ impl Server {
                     self.resync_at = Some(now());
                 }
                 self.report_fib(&d);
+                self.report_labels();
             }
             Cmd::Connect(id, proto, sink) => {
                 let c = ClientState { proto, sink, sub: Subscription::default(), tracked: HashSet::new() };
                 self.clients.insert(id, c);
+                if self.holds.get(&proto).is_some_and(|h| !h.resumed) {
+                    self.purge(proto, false);
+                    self.rib.new_generation(proto);
+                    self.holds.get_mut(&proto).expect("just seen").resumed = true;
+                }
             }
             Cmd::Disconnect(id) => {
                 if let Some(c) = self.clients.remove(&id) {
                     for (vrf, a, color) in c.tracked {
                         self.rib.untrack(vrf, a, color);
                     }
-                    if !self.clients.values().any(|o| o.proto == c.proto) {
-                        self.rib.flush(None, c.proto);
-                        self.since_trim = usize::MAX / 2;
-                        if c.proto == Proto::Static {
-                            self.statics.clear();
-                            self.sync_statics();
-                        }
+                    let held = self.holds.get(&c.proto).is_some_and(|h| !h.resumed);
+                    if !held && !self.clients.values().any(|o| o.proto == c.proto) {
+                        self.holds.remove(&c.proto);
+                        self.purge(c.proto, true);
                     }
                     self.update_redistribution();
                 }
@@ -569,12 +755,126 @@ impl Server {
                 self.rib.flush(vrf, proto);
                 self.since_trim = usize::MAX / 2;
             }
+            Cmd::Labels(id, r) => {
+                let Some(c) = self.clients.get_mut(&id) else { return };
+                let who = (c.proto, self.rib.generation(c.proto));
+                let (start, size) = match r {
+                    LabelRequest::Allocate(n) => self.pool.allocate(who, n).map_or((0, 0), |s| (s, n)),
+                    LabelRequest::Reserve(s, n) => (s, if self.pool.reserve(who, s, n) { n } else { 0 }),
+                    LabelRequest::Release(s, n) => return self.pool.release(c.proto, s, n),
+                };
+                (c.sink)(RibEvent::Labels { start, size });
+            }
+            Cmd::SetLabels(proto, l) => self.set_labels(proto, l),
+            Cmd::Set(proto, s) => self.set(proto, s),
+            Cmd::Hold(proto, time) => {
+                self.holds.insert(proto, Hold { until: now() + time, resumed: false });
+            }
+            Cmd::Sweep(proto) => {
+                if self.holds.get(&proto).is_some_and(|h| h.resumed) {
+                    self.end_hold(proto);
+                }
+            }
+            Cmd::Configure(lines, tx) => {
+                let old = self.failures();
+                let mut r: Vec<_> = lines.iter().map(|l| self.configure(l).map(|_| String::new())).collect();
+                self.settle_net();
+                let warnings = self.new_failures(&old);
+                if let Some(Ok(t)) = r.iter_mut().rev().find(|r| r.is_ok()) {
+                    *t = warnings;
+                }
+                let _ = tx.send(r);
+            }
             Cmd::Cli(line, tx) => {
                 let r = self.command(&line);
                 let _ = tx.send(r);
             }
             Cmd::Stop => {}
         }
+    }
+
+    fn tell(&mut self, proto: Proto, e: RibEvent) {
+        self.clients.values_mut().filter(|c| c.proto == proto).for_each(|c| (c.sink)(e.clone()));
+    }
+
+    fn set(&mut self, proto: Proto, s: Set) {
+        let who = (proto, self.rib.generation(proto));
+        match s {
+            Set::Fec(p, l) => if self.own.fecs.set(who, &p, l) {
+                self.apply_fec(p);
+            },
+            Set::Policy(k, path) => if self.own.policies.set(who, &k, path) {
+                self.apply_policy(k);
+            },
+            Set::Protodown(i, on) => if self.own.protodown.set(who, &i, on) {
+                self.apply_protodown(i);
+            },
+            Set::Flood(k, on) => if self.own.flood.set(who, &k, on) {
+                self.apply_flood(k);
+            },
+            Set::Mac(k, r) => if self.own.macs.set(who, &k, r) {
+                self.apply_mac(k);
+            },
+            Set::EsVteps(e, v) => if self.own.es_vteps.set(who, &e, v) {
+                self.apply_es_vteps(e);
+            },
+            Set::EsDf(e, df) => self.filters_dirty |= self.own.es_df.set(who, &e, df),
+        }
+    }
+
+    fn apply_fec(&mut self, p: Prefix) {
+        self.rib.set_fec(p, self.own.fecs.get(&p).cloned().unwrap_or_default());
+    }
+    fn apply_policy(&mut self, k: (u32, IpAddr)) {
+        self.rib.set_policy(k.0, k.1, self.own.policies.get(&k).cloned());
+    }
+    fn apply_protodown(&mut self, i: u32) {
+        let down = self.own.protodown.get(&i).is_some();
+        let Some(l) = self.net.links.get(&i) else {
+            self.held_down.remove(&i);
+            return;
+        };
+        let name = l.name.clone();
+        let mut r = if self.held_down.contains(&i) { Ok(()) } else { net::set_protodown(&mut self.ctl, i, down) };
+        if down && r.as_ref().is_err_and(|e| e.errno == libc::EOPNOTSUPP) {
+            // Few drivers know this state. Shut the others down instead.
+            self.held_down.insert(i);
+            r = net::set_up(&mut self.ctl, i, false);
+        } else if !down && self.held_down.remove(&i) && self.conf.ifs.get(&name).is_none_or(|c| c.up != Some(false)) {
+            r = net::set_up(&mut self.ctl, i, true);
+        }
+        if let Err(e) = r {
+            crate::log!("{name}: protodown: {e}");
+        }
+    }
+
+    /// Undo what a protocol has done: everything, or only what its previous
+    /// connection did and the current one has not repeated.
+    fn purge(&mut self, proto: Proto, all: bool) {
+        self.since_trim = usize::MAX / 2;
+        let g = self.rib.generation(proto);
+        let doomed = move |o: Owner| o.0 == proto && (all || o.1 != g);
+        if all {
+            self.rib.flush(None, proto);
+            self.rib.flush_labels(proto, true);
+        } else {
+            self.rib.flush_old(proto);
+        }
+        self.pool.purge(doomed);
+        self.own.fecs.purge(doomed).into_iter().for_each(|k| self.apply_fec(k));
+        self.own.policies.purge(doomed).into_iter().for_each(|k| self.apply_policy(k));
+        self.own.protodown.purge(doomed).into_iter().for_each(|k| self.apply_protodown(k));
+        self.own.flood.purge(doomed).into_iter().for_each(|k| self.apply_flood(k));
+        self.own.macs.purge(doomed).into_iter().for_each(|k| self.apply_mac(k));
+        self.own.es_vteps.purge(doomed).into_iter().for_each(|k| self.apply_es_vteps(k));
+        self.filters_dirty |= !self.own.es_df.purge(doomed).is_empty();
+    }
+
+    /// The time to come back after a restart is over.
+    fn end_hold(&mut self, proto: Proto) {
+        self.holds.remove(&proto);
+        let connected = self.clients.values().any(|c| c.proto == proto);
+        self.purge(proto, !connected);
     }
 
     fn update_redistribution(&mut self) {
@@ -588,6 +888,7 @@ impl Server {
         let routes = self.rib.selected(&sub.redistribute);
         let Some(c) = self.clients.get_mut(&id) else { return };
         let old = std::mem::replace(&mut c.sub, sub);
+        let evpn = c.sub.evpn && !old.evpn;
         if c.sub.vrfs && !old.vrfs {
             self.sent_vrfs.values().for_each(|v| (c.sink)(RibEvent::Vrf(v.clone())));
         }
@@ -597,6 +898,9 @@ impl Server {
         let new: Vec<_> = routes.into_iter().filter(|r| !old.redistribute.contains(&r.1.proto)).collect();
         send_redistributed(c, &new);
         self.update_redistribution();
+        if evpn {
+            self.evpn_subscribe(id);
+        }
     }
 
     fn report_fib(&mut self, d: &Done) {
@@ -640,6 +944,11 @@ impl Server {
             }
             for e in ev {
                 match e {
+                    Event::Neigh(n, add) => self.on_neigh(n, add),
+                    Event::PortVlans => {
+                        self.evpn.vlans_dirty = true;
+                        self.net_dirty = true;
+                    }
                     Event::Link(l) => self.on_link(l),
                     Event::LinkGone(i) => self.on_link_gone(i),
                     Event::Addr(i, a) => self.on_addr(i, a),
@@ -872,10 +1181,11 @@ impl Server {
             v.into_iter().for_each(|a| self.on_addr(i, a));
         }
         self.sync_net();
+        self.resync_evpn();
 
         let nhs = dump_nexthops(&mut self.ctl)?;
         let ids: HashSet<u32> = nhs.iter().map(|n| n.id).collect();
-        let want: HashSet<u32> = self.rib.kernel_nexthops().into_iter().collect();
+        let want: HashSet<u32> = self.rib.kernel_nexthops().into_iter().chain(self.bridge_nexthops()).collect();
         want.iter().filter(|i| !ids.contains(i)).for_each(|i| self.rib.kernel_deleted_nexthop(*i));
         self.foreign_nh.clear();
         for n in nhs {
@@ -885,6 +1195,8 @@ impl Server {
             self.on_nexthop(n, false);
         }
         self.settle_rib();
+        self.rib.rewrite_labels();
+        self.sweep_labels(false);
 
         let mut tables: HashMap<u32, u32> = self.net.links.values().filter(|l| l.is_vrf()).map(|l| (l.table, l.index)).collect();
         tables.insert(libc::RT_TABLE_MAIN as u32, 0);
@@ -941,7 +1253,7 @@ impl Server {
             let (Some(l), Some(c)) = (net.by_name(name), self.conf.ifs.get_mut(name)) else { continue };
             let new = Seen { up: l.up(), mtu: l.mtu, mac: l.mac.clone(), alias: l.alias.clone(), master: l.master };
             if let Some(old) = s.seen.replace(new.clone()) {
-                if old.up != new.up && c.up.is_some_and(|u| u != new.up) {
+                if old.up != new.up && !self.held_down.contains(&l.index) && c.up.is_some_and(|u| u != new.up) {
                     crate::log!("{name}: set {} on the system", if new.up { "up" } else { "down" });
                     c.up = Some(new.up);
                 }
@@ -1041,7 +1353,7 @@ impl Server {
             routes.into_iter().for_each(|r| self.add_foreign(v, r));
         }
 
-        let mut topo = Topology::default();
+        let mut topo = Topology { l3vnis: self.sync_evpn(), ..Default::default() };
         let mut connected = HashSet::new();
         for l in self.net.links.values() {
             let vrf = self.net.vrf_of(l);
@@ -1080,6 +1392,9 @@ impl Server {
             let Some(v) = vrf(&s.vrf) else { continue };
             let mut n = if s.blackhole { NextHop::blackhole() } else { NextHop::interface(0) };
             n.gateway = s.gateway;
+            n.encap = s.encap;
+            n.color = s.color;
+            n.onlink = s.onlink;
             if let Some(i) = &s.ifname {
                 match self.net.by_name(i) {
                     Some(l) => n.ifindex = l.index,
@@ -1208,10 +1523,25 @@ impl Server {
             if let Some(m) = c.mtu.filter(|m| *m != l.mtu) {
                 attempt(s, name, &format!("set MTU {m}"), || set_mtu(ctl, i, m));
             }
-            if let Some(up) = c.up.filter(|u| *u != l.up()) {
+            if let Some(up) = c.up.filter(|u| *u != l.up() && !self.held_down.contains(&i)) {
                 let what = if up { "bring up" } else { "shut down" };
                 if attempt(s, name, what, || set_up(ctl, i, up)) {
                     continue;
+                }
+            }
+            for (what, path, on) in c.switches(name) {
+                if s.switches.get(what) != Some(&(i, on)) {
+                    s.switches.insert(what.into(), (i, on));
+                    attempt(s, name, what, || sysctl(&path, on));
+                }
+            }
+            if matches!(c.kind, Some(Kind::Vxlan { .. })) && self.evpn.wanted() {
+                if l.vxlan.is_some_and(|v| v.learning) {
+                    attempt(s, name, "turn off learning", || set_vxlan_learning(ctl, i, false));
+                }
+                let bridged = self.net.links.get(&l.master).is_some_and(|b| b.kind == "bridge");
+                if bridged && (l.learning || !l.suppress) {
+                    attempt(s, name, "turn off learning on the bridge port", || set_port_learning(ctl, i, false, true));
                 }
             }
             let have = self.net.addrs(i);
@@ -1242,8 +1572,7 @@ impl Server {
                 let old: Vec<(String, String)> = self.failures();
                 let r = self.configure(line).map(|_| {
                     self.settle_net();
-                    let new = self.failures();
-                    new.iter().filter(|f| !old.contains(f)).map(|(n, e)| format!("% {n}: {e}\n")).collect()
+                    self.new_failures(&old)
                 });
                 Reply::Text(r)
             }
@@ -1254,7 +1583,11 @@ impl Server {
         self.ifs.iter().flat_map(|(n, s)| s.failed.iter().map(move |(w, e)| (n.clone(), format!("cannot {w}: {e}")))).collect()
     }
 
-    fn write_config(&self) -> Result<String, String> {
+    fn new_failures(&self, old: &[(String, String)]) -> String {
+        self.failures().iter().filter(|f| !old.contains(f)).map(|(n, e)| format!("% {n}: {e}\n")).collect()
+    }
+
+    fn write_config(&self) -> Result<String, CmdError> {
         let path = self.opt.config.as_ref().ok_or("no configuration file given at start")?;
         let tmp = path.with_extension("tmp");
         path.parent().map_or(Ok(()), std::fs::create_dir_all)
@@ -1265,7 +1598,7 @@ impl Server {
     }
 
     /// Change the configuration. [`Server::settle_net`] then applies it.
-    fn configure(&mut self, line: &str) -> Result<(), String> {
+    fn configure(&mut self, line: &str) -> Result<(), CmdError> {
         let w: Vec<&str> = line.split_whitespace().collect();
         self.net_dirty = true;
         match w.as_slice() {
@@ -1284,12 +1617,25 @@ impl Server {
                 let t: u32 = t.parse().ok().filter(|t| !matches!(t, 0 | 253..=255)).ok_or("invalid table")?;
                 self.add_vrf_conf(name, Some(t))
             }
+            ["vrf", name, "vni", n, ..] => {
+                let n: u32 = n.parse().ok().filter(|n| (1..1 << 24).contains(n)).ok_or("invalid VNI")?;
+                if self.conf.l3vnis.iter().any(|(v, o)| *o == n && v != name) {
+                    return Err("this VNI belongs to another VRF".into());
+                }
+                self.conf.l3vnis.insert(check_name(name)?, n);
+                Ok(())
+            }
+            ["vrf", name, "no", "vni", ..] => {
+                self.conf.l3vnis.remove(*name);
+                Ok(())
+            }
             ["no", "vrf", name] => {
+                self.conf.l3vnis.remove(*name);
                 self.conf.vrfs.remove(*name);
                 self.conf.statics.retain(|s| s.vrf != *name);
                 self.ifs.remove(*name);
                 match self.net.by_name(name) {
-                    Some(l) if l.is_vrf() => net::delete_link(&mut self.ctl, l.index).map_err(|e| e.to_string()),
+                    Some(l) if l.is_vrf() => net::delete_link(&mut self.ctl, l.index).map_err(|e| e.to_string().into()),
                     _ => Ok(()),
                 }
             }
@@ -1309,7 +1655,7 @@ impl Server {
                 self.ifs.remove(*name);
                 let Some(l) = self.net.by_name(name) else { return Ok(()) };
                 if c.as_ref().is_some_and(|c| c.kind.is_some()) || !matches!(l.kind.as_str(), "" | "vrf") {
-                    return net::delete_link(&mut self.ctl, l.index).map_err(|e| e.to_string());
+                    return net::delete_link(&mut self.ctl, l.index).map_err(|e| e.to_string().into());
                 }
                 // Hardware stays; take back what was configured.
                 for a in c.into_iter().flat_map(|c| c.addrs) {
@@ -1335,6 +1681,21 @@ impl Server {
                 });
                 if n == self.conf.statics.len() { Err("no such route".into()) } else { Ok(()) }
             }
+            ["mpls", "lsp", rest @ ..] if !rest.is_empty() => self.configure_lsp(true, rest),
+            ["no", "mpls", "lsp", rest @ ..] if !rest.is_empty() => self.configure_lsp(false, rest),
+            ["mpls", "label", "dynamic-block", a, b] => match (a.parse(), b.parse()) {
+                (Ok(a), Ok(b)) if a < b && a >= *Labels::DYNAMIC.start() && b <= *Labels::DYNAMIC.end() => {
+                    self.pool.dynamic = (a, b);
+                    self.conf.label_block = Some((a, b));
+                    Ok(())
+                }
+                _ => Err("invalid range".into()),
+            },
+            ["no", "mpls", "label", "dynamic-block", ..] => {
+                self.pool.dynamic = DYNAMIC;
+                self.conf.label_block = None;
+                Ok(())
+            }
             ["ip", "forwarding"] | ["no", "ip", "forwarding"] => {
                 let on = w[0] != "no";
                 sysctl("net/ipv4/ip_forward", on)?;
@@ -1352,7 +1713,7 @@ impl Server {
                 self.rib.set_via_default(self.conf.via_default);
                 Ok(())
             }
-            _ => Err(format!("unknown command: {line}")),
+            _ => Err(CmdError::Unknown),
         }
     }
 
@@ -1363,18 +1724,18 @@ impl Server {
         }
     }
 
-    fn add_vrf_conf(&mut self, name: &str, table: Option<u32>) -> Result<(), String> {
+    fn add_vrf_conf(&mut self, name: &str, table: Option<u32>) -> Result<(), CmdError> {
         if name == "default" {
             return if table.is_some() { Err("the default VRF uses table 254".into()) } else { Ok(()) };
         }
         let existing = self.net.by_name(name);
         if existing.is_some_and(|l| !l.is_vrf()) {
-            return Err(format!("{name} is an interface, not a VRF"));
+            return Err(format!("{name} is an interface, not a VRF").into());
         }
         let current = existing.map(|l| l.table);
         if let (Some(t), Some(c)) = (table, current) {
             if t != c {
-                return Err(format!("VRF {name} uses table {c}; delete it first to change that"));
+                return Err(format!("VRF {name} uses table {c}; delete it first to change that").into());
             }
         }
         let used = |t: u32| {
@@ -1382,7 +1743,7 @@ impl Server {
                 || self.conf.vrfs.iter().any(|(n, o)| *o == t && n != name)
         };
         if let Some(t) = table.filter(|t| used(*t)) {
-            return Err(format!("table {t} belongs to another VRF"));
+            return Err(format!("table {t} belongs to another VRF").into());
         }
         let t = table.or(current).or(self.conf.vrfs.get(name).copied());
         let t = t.unwrap_or_else(|| (1001..).find(|t| !used(*t)).expect("a free table"));
@@ -1391,7 +1752,7 @@ impl Server {
         Ok(())
     }
 
-    fn configure_if(&mut self, name: &str, w: &[&str], line: &str) -> Result<(), String> {
+    fn configure_if(&mut self, name: &str, w: &[&str], line: &str) -> Result<(), CmdError> {
         let name = check_name(name)?;
         let index = self.net.by_name(&name).map(|l| l.index);
         let master = self.net.by_name(&name).map_or(0, |l| l.master);
@@ -1401,7 +1762,7 @@ impl Server {
         let s = self.ifs.entry(name.clone()).or_default();
         s.failed.clear();
         let text = |e: NlError| e.to_string();
-        let r = match w {
+        let r: Result<(), String> = match w {
             ["type", k @ ..] => parse_kind(k).and_then(|k| {
                 if index.is_some() && c.kind.as_ref().is_some_and(|o| *o != k) {
                     return Err(format!("delete {name} first to change its type"));
@@ -1437,6 +1798,40 @@ impl Server {
                 c.descr = None;
                 index.map_or(Ok(()), |i| net::set_alias(ctl, i, "").map_err(text))
             }
+            ["mpls", "enable"] => {
+                c.mpls = Some(true);
+                Ok(())
+            }
+            ["mpls", "disable"] | ["no", "mpls", ..] => {
+                c.mpls = Some(false);
+                Ok(())
+            }
+            ["evpn", "mh", "es-id", n] => match (evpn::parse_esi(n), n.parse::<u32>()) {
+                (Some(e), _) => {
+                    c.es_id = Some(EsId::Esi(e));
+                    Ok(())
+                }
+                (_, Ok(n)) if (1..1 << 24).contains(&n) => {
+                    c.es_id = Some(EsId::Local(n));
+                    Ok(())
+                }
+                _ => Err("invalid segment identifier".into()),
+            },
+            ["evpn", "mh", "es-sys-mac", m] => parse_mac(m).map(|m| c.es_sys_mac = Some(m)),
+            ["evpn", "mh", "es-df-pref", p] => p.parse().map(|p| c.df_pref = Some(p)).map_err(|_| "invalid preference".into()),
+            ["evpn", "mh", "uplink"] => {
+                c.uplink = true;
+                Ok(())
+            }
+            ["no", "evpn", "mh", what @ ("es-id" | "es-sys-mac" | "es-df-pref" | "uplink"), ..] => {
+                match *what {
+                    "es-id" => c.es_id = None,
+                    "es-sys-mac" => c.es_sys_mac = None,
+                    "es-df-pref" => c.df_pref = None,
+                    _ => c.uplink = false,
+                }
+                Ok(())
+            }
             ["master", m] => check_name(m).map(|m| c.master = Some(m)),
             ["no", "master" | "vrf", ..] => {
                 c.master = None;
@@ -1459,15 +1854,20 @@ impl Server {
                     _ => Ok(()),
                 }
             }),
-            _ => Err(format!("unknown command: {line}")),
+            _ => {
+                if !was_there {
+                    self.conf.ifs.remove(&name);
+                }
+                return Err(CmdError::Unknown);
+            }
         };
         if r.is_err() && !was_there {
             self.conf.ifs.remove(&name);
         }
-        r
+        r.map_err(CmdError::Failed)
     }
 
-    fn show(&self, w: &[&str]) -> Result<String, String> {
+    fn show(&self, w: &[&str]) -> Result<String, CmdError> {
         use std::fmt::Write;
         let mut s = String::new();
         match w {
@@ -1511,7 +1911,7 @@ impl Server {
                     }
                 }
                 if s.is_empty() && w.len() == 2 {
-                    return Err(format!("no interface {}", w[1]));
+                    return Err(format!("no interface {}", w[1]).into());
                 }
             }
             ["vrf"] => {
@@ -1536,6 +1936,14 @@ impl Server {
                 let _ = writeln!(s, "Waiting for the kernel {}", r.queued + self.in_flight);
                 let _ = writeln!(s, "Failed installations   {}", self.rib.failed);
             }
+            ["evpn", rest @ ..] => return self.show_evpn(rest),
+            ["mpls", "table"] => return Ok(self.show_mpls()),
+            ["label-table"] => {
+                let _ = writeln!(s, "Dynamic labels: {} to {}", self.pool.dynamic.0, self.pool.dynamic.1);
+                for (a, b, p) in self.pool.iter() {
+                    let _ = writeln!(s, "{a}-{b} {}", p.name());
+                }
+            }
             _ => return Err("expected: show interface [NAME|brief] | vrf | ip route ... | ipv6 route ... | nexthop-group | running-config | memory".into()),
         }
         Ok(s)
@@ -1543,7 +1951,7 @@ impl Server {
 
     /// `show ip route [vrf NAME] [summary | PROTOCOL | ADDRESS | PREFIX]`
     fn show_route(&self, v6: bool, mut w: &[&str]) -> Reply {
-        let err = |e: String| Reply::Text(Err(e));
+        let err = |e: String| Reply::Text(Err(e.into()));
         let mut vrf = 0;
         if let ["vrf", name, rest @ ..] = w {
             match self.sent_vrfs.values().find(|v| v.name == *name) {
@@ -1592,7 +2000,7 @@ fn sysctl(path: &str, on: bool) -> Result<(), String> {
 }
 
 /// Do something unless it failed before. True if it succeeded now.
-fn attempt(s: &mut IfState, name: &str, what: &str, f: impl FnOnce() -> Result<(), NlError>) -> bool {
+fn attempt<E: std::fmt::Display>(s: &mut IfState, name: &str, what: &str, f: impl FnOnce() -> Result<(), E>) -> bool {
     if s.failed.contains_key(what) {
         return false;
     }
@@ -1620,6 +2028,9 @@ fn send_redistributed(c: &mut ClientState, all: &[(VrfId, RedistributedRoute)]) 
 }
 
 enum Event {
+    Neigh(KNeigh, bool),
+    /// Something about a bridge port has changed.
+    PortVlans,
     Link(Link),
     LinkGone(u32),
     Addr(u32, Addr),
@@ -1635,6 +2046,8 @@ enum Event {
 fn parse_event(m: &Msg, our_pid: u32) -> Option<Event> {
     let ours = m.pid == our_pid;
     Some(match m.ty {
+        libc::RTM_NEWNEIGH | libc::RTM_DELNEIGH => Event::Neigh(parse_neigh(m.body)?, m.ty == libc::RTM_NEWNEIGH),
+        libc::RTM_NEWLINK if m.body.first() == Some(&(libc::AF_BRIDGE as u8)) => Event::PortVlans,
         libc::RTM_NEWLINK => Event::Link(parse_link(m.body)?),
         libc::RTM_DELLINK => Event::LinkGone(parse_link(m.body)?.index),
         libc::RTM_NEWADDR => parse_addr(m.body).map(|(i, a)| Event::Addr(i, a))?,

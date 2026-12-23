@@ -6,7 +6,7 @@
 #
 # KERNEL is a vmlinuz; MODULE_ROOT contains lib/modules/VERSION. For example from
 # the unpacked Ubuntu packages linux-image-*, linux-modules-* and
-# linux-modules-extra-*. Needs qemu-system-x86, busybox-static, cpio, kmod and zstd.
+# linux-modules-extra-*. Needs qemu-system-x86, busybox-static, nftables, cpio, kmod and zstd.
 set -euo pipefail
 kernel=$1 modroot=$2 prog=$(realpath "$3"); shift 3
 ver=$(ls "$modroot/lib/modules" | head -1)
@@ -14,13 +14,13 @@ dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
 root=$dir/root
 mkdir -p "$root"/{bin,proc,sys,dev,tmp,run,etc,mods}
 cp "$(command -v busybox)" "$root/bin/"
-for b in sh mount cat sleep insmod poweroff mkdir ls; do ln -s busybox "$root/bin/$b"; done
-cp "$(command -v ip)" "$prog" "$root/bin/"
-for f in "$root/bin/ip" "$root/bin/$(basename "$prog")"; do
+for b in sh mount cat sleep insmod poweroff mkdir ls ln; do ln -s busybox "$root/bin/$b"; done
+cp "$(command -v ip)" "$(command -v bridge)" "$(command -v nft)" "$prog" "$root/bin/"
+for f in "$root"/bin/{ip,bridge,nft} "$root/bin/$(basename "$prog")"; do
     ldd "$f" | grep -o '/[^ ]*' | while read -r l; do mkdir -p "$root$(dirname "$l")"; [ -e "$root$l" ] || cp -L "$l" "$root$l"; done
 done
 n=100
-for m in dummy veth vrf bonding 8021q macvlan bridge vxlan; do
+for m in dummy veth vrf bonding 8021q macvlan bridge vxlan mpls_router mpls_iptunnel nft_meta_bridge nft_reject_bridge nft_limit nft_ct nft_fib_inet; do
     for f in $(modprobe -d "$modroot" -S "$ver" --show-depends $m | awk '$1=="insmod"{print $2}'); do
         b=$(basename "$f" .zst)
         ls "$root/mods" | grep -q -- "-$b\$" && continue
@@ -32,6 +32,7 @@ cat >"$root/init" <<EOF
 #!/bin/sh
 export PATH=/bin ZEBRA_TEST_ALL=1 RUST_BACKTRACE=1 ZEBRA_TEST_SEED=${ZEBRA_TEST_SEED:-12345}
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+ln -s /proc/self/fd/0 /dev/stdin
 for m in /mods/*; do insmod \$m; done
 $(basename "$prog") $(printf '%q ' "$@") && echo VMTEST-OK
 poweroff -f
