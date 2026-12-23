@@ -731,7 +731,8 @@ impl Server {
             self.sweep_srv6(true);
             self.sweep_rules(true);
             self.filters.stop();
-            for i in std::mem::take(&mut self.own.protodown).iter().map(|p| *p.0) {
+            // Only what comes from the configuration, see `RibClient::set_protodown`.
+            for i in self.own.protodown.purge(|o| o.0 == Proto::Static) {
                 self.apply_protodown(i);
             }
         }
@@ -868,7 +869,8 @@ impl Server {
             Set::Policy(k, path) => if self.own.policies.set(who, &k, path) {
                 self.apply_policy(k);
             },
-            Set::Protodown(i, on) => if self.own.protodown.set(who, &i, on) {
+            // A protocol may release what was set before this process started.
+            Set::Protodown(i, on) => if self.own.protodown.set(who, &i, on) || on.is_none() && proto != Proto::Static {
                 self.apply_protodown(i);
             },
             Set::Flood(k, on) => if self.own.flood.set(who, &k, on) {
@@ -913,7 +915,7 @@ impl Server {
         } else if !down && self.held_down.remove(&i) && self.conf.ifs.get(&name).is_none_or(|c| c.up != Some(false)) {
             r = net::set_up(&mut self.ctl, i, true);
         }
-        if let Err(e) = r {
+        if let Err(e) = r.or_else(|e| if !down && e.errno == libc::EOPNOTSUPP { Ok(()) } else { Err(e) }) {
             crate::log!("{name}: protodown: {e}");
         }
     }
@@ -933,7 +935,6 @@ impl Server {
         self.pool.purge(doomed);
         self.own.fecs.purge(doomed).into_iter().for_each(|k| self.apply_fec(k));
         self.own.policies.purge(doomed).into_iter().for_each(|k| self.apply_policy(k));
-        self.own.protodown.purge(doomed).into_iter().for_each(|k| self.apply_protodown(k));
         self.own.flood.purge(doomed).into_iter().for_each(|k| self.apply_flood(k));
         self.own.macs.purge(doomed).into_iter().for_each(|k| self.apply_mac(k));
         self.own.es_vteps.purge(doomed).into_iter().for_each(|k| self.apply_es_vteps(k));
@@ -1091,6 +1092,8 @@ impl Server {
         self.rib.link_down(index);
         let Some(l) = self.net.links.remove(&index) else { return };
         self.net_dirty = true;
+        self.own.protodown.forget(&index);
+        self.held_down.remove(&index);
         self.foreign_audit_at.get_or_insert(now() + GRACE / 2);
         if let Some(s) = self.ifs.get_mut(&l.name) {
             *s = IfState { gone: Some(now()), ..Default::default() };
