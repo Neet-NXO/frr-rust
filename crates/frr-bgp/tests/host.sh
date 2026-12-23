@@ -60,7 +60,8 @@ exit
 X
 start() {
     mkdir -p "$dir/$1.state"
-    in_ns "$1" "$bin/frr" -f "$dir/$1.conf" -s "$dir/$1.sock" -d "$dir/$1.state" >>"$dir/$1.log" 2>&1 &
+    # Not through in_ns: $! must be the program itself.
+    ip netns exec "$1" "$bin/frr" -f "$dir/$1.conf" -s "$dir/$1.sock" -d "$dir/$1.state" >>"$dir/$1.log" 2>&1 &
     pids+=($!)
 }
 start $a; start $b
@@ -80,10 +81,12 @@ want "configuration has the route map" "set community 65001:7" sh_ $a -c "show r
 sh_ $b -c "module restart bgp"
 want "back after a restart of the module" "192.0.2.0/24.*via 10.0.0.1" ip -n $b route
 want "configuration kept" "neighbor 10.0.0.1 remote-as 65001" sh_ $b -c "show running-config"
+threads() { cat "/proc/$(pgrep -P "${pids[1]}" -x frr-bgp)"/task/*/comm; }
+want "BGP threads" "^bgp" threads
 sh_ $b -c "configure terminal" -c "no router bgp 65002" -c "end"
 gone "route gone with the instance" "192.0.2.0/24" ip -n $b route
 gone "port closed" ":179 " in_ns $b ss -ltn
-gone "no BGP threads" "^bgp" bash -c "cat /proc/$(pgrep -f "$dir/$b.sock" | head -1)/task/*/comm"
+gone "no BGP threads" "^bgp" threads
 kill "${pids[@]}"
 for p in "${pids[@]}"; do timeout 10 tail --pid="$p" -f /dev/null && ok "ends" || bad "does not end"; done
 grep -hE "panic|ERROR|error" "$dir"/*.log && fail=1

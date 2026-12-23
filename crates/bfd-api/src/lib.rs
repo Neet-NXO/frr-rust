@@ -26,6 +26,8 @@
 //!
 //! Protocols can be tested with [`mock::MockBfd`].
 
+pub mod ipc;
+
 use rib_api::VrfId;
 use std::fmt;
 use std::net::IpAddr;

@@ -106,7 +106,7 @@ impl Test {
         let dir = std::env::temp_dir().join(format!("frr-host-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let starts: Vec<_> = names.iter().map(|_| Arc::new(AtomicU32::new(0))).collect();
         let modules = names.iter().zip(&starts).map(|(n, s)| Box::new(Fake { name: n, starts: s.clone() }) as Box<dyn Module>).collect();
-        let (host, _) = Host::start(modules, Options { config: dir.join("frr.conf"), state_dir: dir.clone() }).unwrap();
+        let (host, _) = Host::start(modules, Options { config: dir.join("frr.conf"), state_dir: dir.clone() }, None).unwrap();
         Test { s: Session::new(host.clone()), host, starts, dir }
     }
     fn run(&mut self, lines: &str) -> String {
