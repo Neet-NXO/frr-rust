@@ -428,6 +428,7 @@ pub const SCHEMA: Schema = Schema {
     ],
     negative: &["passive-interface %", "graceful-restart helper strict-lsa-checking", "ip ospf capability opaque",
         "ip ospf passive", "ip ospf mpls ldp-sync"],
+    levels: &[],
 };
 
 type R = Result<(), String>;

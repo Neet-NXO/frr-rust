@@ -20,7 +20,12 @@ pub struct Schema {
     pub single: &'static [&'static str],
     /// Settings that are on by default, for which `no X` must be remembered.
     pub negative: &'static [&'static str],
+    /// Settings that can be given for one level of IS-IS, with `level-1` or
+    /// `level-2` anywhere behind this, or for both.
+    pub levels: &'static [&'static str],
 }
+
+const LEVELS: [&str; 2] = ["level-1", "level-2"];
 
 pub fn words(s: &str) -> Vec<&str> {
     s.split_whitespace().collect()
@@ -46,9 +51,12 @@ impl Schema {
     /// The part of a line that names the setting.
     fn key<'a>(&self, w: &[&'a str]) -> Vec<&'a str> {
         // An interface is known by its name alone, whatever its VRF.
-        let n = if w.len() > 1 && w[0] == "interface" { Some(2) } else { self.single.iter().filter_map(|p| matches(p, w)).max() };
+        let n = if w.len() > 1 && w[0] == "interface" { Some(2) } else { self.single.iter().chain(self.levels).filter_map(|p| matches(p, w)).max() };
         let n = n.unwrap_or(w.len());
         let mut key = w[..n].to_vec();
+        if self.levels.iter().any(|p| matches(p, w).is_some()) {
+            key.extend(w.iter().copied().find(|x| LEVELS.contains(x)));
+        }
         // `ip ospf cost 5 10.0.0.1` is for one address of the interface only.
         if let (["ip", "ospf", ..], [.., last]) = (w, &w[n..]) {
             if last.parse::<std::net::Ipv4Addr>().is_ok() && (w.len() > n + 1 || key.last() != Some(&"area")) {
@@ -56,6 +64,20 @@ impl Schema {
             }
         }
         key
+    }
+
+    /// The same line for the other level alone, if `line` is for both and
+    /// `one`, a level's key, is about the same setting.
+    fn other_level(&self, line: &str, one: &[&str]) -> Option<String> {
+        let w = words(line);
+        let i = LEVELS.iter().position(|l| one.last() == Some(l))?;
+        if self.key(&w) != one[..one.len() - 1] {
+            return None;
+        }
+        let n = one.len() - 1;
+        // Where the level belongs depends on the command.
+        let tail = one[..2] == ["isis", "csnp-interval"] || one[..2] == ["isis", "psnp-interval"] || one[..2] == ["isis", "priority"];
+        Some(if tail { format!("{line} {}", LEVELS[1 - i]) } else { format!("{} {} {}", w[..n].join(" "), LEVELS[1 - i], w[n..].join(" ")) })
     }
 
     /// Apply one line inside the sections of `path`. Returns whether the tree changed.
@@ -81,6 +103,13 @@ impl Schema {
             let rest = &w[1..];
             let old = kids.clone();
             let key = self.key(rest);
+            if self.levels.iter().any(|p| matches(p, rest).is_some()) {
+                for n in kids.iter_mut() {
+                    if let Some(l) = self.other_level(&n.line, &key) {
+                        n.line = l;
+                    }
+                }
+            }
             kids.retain(|n| {
                 let nw = words(&n.line);
                 !(self.key(&nw) == key || nw.starts_with(rest))
@@ -91,6 +120,13 @@ impl Schema {
             return *kids != old;
         }
         let key = self.key(&w);
+        if self.levels.iter().any(|p| matches(p, &w).is_some()) {
+            if kids.iter().any(|n| n.line == norm) {
+                return false;
+            }
+            // What comes later counts.
+            kids.retain(|n| !self.key(&words(&n.line)).starts_with(&key));
+        }
         if self.negative.iter().any(|p| matches(p, &w).is_some()) {
             kids.retain(|n| words(&n.line)[..] != [&["no"], &w[..]].concat()[..]);
         }
@@ -226,7 +262,24 @@ mod tests {
     const S: Schema = Schema {
         single: &["ip ospf cost", "area % range %", "key-string"],
         negative: &["capability opaque"],
+        levels: &["isis metric", "isis csnp-interval"],
     };
+
+    #[test]
+    fn levels() {
+        let mut t = Tree::default();
+        let mut go = |l: &str| {
+            S.edit(&mut t, &["interface e"], l);
+            t.0[0].kids.iter().map(|k| k.line.clone()).collect::<Vec<_>>()
+        };
+        go("isis metric 5");
+        assert_eq!(go("isis metric level-1 7"), ["isis metric 5", "isis metric level-1 7"]);
+        assert_eq!(go("isis metric 9"), ["isis metric 9"]);
+        assert_eq!(go("no isis metric level-1"), ["isis metric level-2 9"]);
+        go("isis csnp-interval 9");
+        assert_eq!(go("no isis csnp-interval level-2"), ["isis metric level-2 9", "isis csnp-interval 9 level-1"]);
+        assert_eq!(go("no isis metric 9"), ["isis csnp-interval 9 level-1"]);
+    }
 
     #[test]
     fn sample_lines() {

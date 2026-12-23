@@ -163,6 +163,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "isis"
+version = "0.1.0"
+dependencies = [
+ "bfd-api",
+ "filter",
+ "igp",
+ "libc",
+ "module-api",
+ "rib-api",
+ "serde_json",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
