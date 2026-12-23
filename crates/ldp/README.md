@@ -9,6 +9,7 @@ LDP（RFC 5036），对照 FRR 10.7.1 的 ldpd，作为 frr 的一个模块（`l
 | 标签 | 下游自主分发，自由保留，independent 与 ordered 控制，implicit/explicit null，按访问列表过滤分配、通告和接受 |
 | 伪线 | `l2vpn` 配置节，FEC 128 的信令（RFC 4447/8077）、控制字与状态协商 |
 | IGP 同步 | 经 `ldp_api::LdpSync` 提供给 OSPF、IS-IS（RFC 5443） |
+| 远端标签 | 经同一接口为 IS-IS 的远程 LFA 建立定向会话并提供标签（RFC 7490） |
 | 命令 | `mpls ldp`、`l2vpn` 配置节，`show mpls ldp ...`、`show l2vpn atom ...`（含 JSON），`clear mpls ldp neighbor` |
 
 转发表经 rib-api 下发。接口要用 `mpls enable` 打开标签转发。

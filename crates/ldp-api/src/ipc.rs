@@ -1,22 +1,30 @@
-//! LDP-IGP synchronization for IGPs in other processes, over a Unix socket.
+//! The service for IGPs in other processes, over a Unix socket.
 //!
 //! [`connect`] gives an [`LdpSync`] like the one in LDP's own process. When LDP
 //! goes away no events come any more; the state of the interfaces is to be
 //! forgotten then, since the next LDP reports all of them again.
+//!
+//! A client first says whether it wants labels; if so, it sends lists of tunnels.
 
-use crate::LdpSync;
+use crate::{Asking, LdpSync, RemoteLabels, Tunnel, TunnelSink};
 use rib_api::wire::*;
+use rib_api::wire_struct;
+use std::collections::BTreeSet;
 use std::io::{self, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::mpsc::sync_channel;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 /// Events that wait for a client before it is disconnected.
 const MAX_QUEUE: usize = 1 << 16;
+/// The same for labels, of which there can be one for each route.
+const MAX_LABELS: usize = 1 << 22;
+
+wire_struct! { RemoteLabels { label, hops } }
 
 struct Remote {
     path: PathBuf,
@@ -33,15 +41,9 @@ pub fn connect(path: &Path) -> io::Result<Arc<dyn LdpSync>> {
     }))
 }
 
-struct Watch {
-    s: Option<UnixStream>,
-    ended: Arc<AtomicBool>,
-    reader: Option<JoinHandle<()>>,
-}
-
-impl LdpSync for Remote {
-    /// Each watch has a connection of its own. If LDP has gone there are no events.
-    fn watch(&self, sink: Box<dyn Fn(u32, bool) + Send + Sync>) -> Box<dyn Send + Sync> {
+impl Remote {
+    /// Have a connection of its own, and give everything that arrives to `sink`.
+    fn open<T: Wire + 'static>(&self, labels: bool, sink: impl Fn(T) + Send + 'static) -> Watch {
         let first = lock(&self.first).take();
         let ended = Arc::new(AtomicBool::new(false));
         let mut w = Watch {
@@ -50,25 +52,54 @@ impl LdpSync for Remote {
             reader: None,
         };
         let s = first.map_or_else(|| dial(&self.path, USE), Ok);
-        if let Ok((s, input)) = s.and_then(|s| Ok((s.try_clone()?, s))) {
+        if let Ok((mut s, input)) = s.and_then(|s| Ok((s.try_clone()?, s))) {
+            let _ = send(&mut s, &labels);
             w.s = Some(s);
             let t = std::thread::Builder::new()
-                .name("ldp-sync".into())
+                .name("ldp-client".into())
                 .spawn(move || {
                     let mut input = BufReader::new(input);
                     let mut buf = vec![];
-                    while let Ok(Some((ifindex, up))) =
-                        read_message::<(u32, bool)>(&mut input, &mut buf)
-                    {
+                    while let Ok(Some(e)) = read_message::<T>(&mut input, &mut buf) {
                         if ended.load(SeqCst) {
                             break;
                         }
-                        sink(ifindex, up);
+                        sink(e);
                     }
                 });
             w.reader = t.ok();
         }
-        Box::new(w)
+        w
+    }
+}
+
+fn send(s: &mut UnixStream, v: &impl Wire) -> io::Result<()> {
+    let mut buf = vec![];
+    put_message(v, &mut buf);
+    s.write_all(&buf)
+}
+
+struct Watch {
+    s: Option<UnixStream>,
+    ended: Arc<AtomicBool>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl LdpSync for Remote {
+    /// If LDP has gone there are no events.
+    fn watch(&self, sink: Box<dyn Fn(u32, bool) + Send + Sync>) -> Box<dyn Send + Sync> {
+        Box::new(self.open(false, move |(ifindex, up)| sink(ifindex, up)))
+    }
+    fn remote_labels(&self, sink: TunnelSink) -> Box<dyn Asking> {
+        Box::new(self.open(true, move |(t, l)| sink(t, l)))
+    }
+}
+
+impl Asking for Watch {
+    fn want(&self, all: BTreeSet<Tunnel>) {
+        if let Some(mut s) = self.s.as_ref().and_then(|s| s.try_clone().ok()) {
+            let _ = send(&mut s, &all.into_iter().collect::<Vec<_>>());
+        }
     }
 }
 
@@ -102,41 +133,73 @@ pub fn serve(
     })
 }
 
-fn session(mut s: UnixStream, ldp: &dyn LdpSync, start: &ThreadStart) -> io::Result<()> {
-    let (tx, rx) = sync_channel::<(u32, bool)>(MAX_QUEUE);
+fn session(s: UnixStream, ldp: &dyn LdpSync, start: &ThreadStart) -> io::Result<()> {
+    let mut input = BufReader::new(s.try_clone()?);
+    let mut buf = vec![];
+    match read_message::<bool>(&mut input, &mut buf)? {
+        None => Ok(()),
+        Some(false) => {
+            let (out, writer) = writer(&s, MAX_QUEUE, start)?;
+            let sub = ldp.watch(Box::new(move |ifindex, up| out((ifindex, up))));
+            // The client sends nothing more; this is its end.
+            let _ = read_message::<bool>(&mut input, &mut buf);
+            drop(sub);
+            let _ = s.shutdown(Shutdown::Both);
+            let _ = writer.join();
+            Ok(())
+        }
+        Some(true) => {
+            let (out, writer) = writer(&s, MAX_LABELS, start)?;
+            let ask = ldp.remote_labels(Box::new(move |t, l| out((t, l))));
+            while let Ok(Some(all)) = read_message::<Vec<Tunnel>>(&mut input, &mut buf) {
+                ask.want(all.into_iter().collect());
+            }
+            drop(ask);
+            let _ = s.shutdown(Shutdown::Both);
+            let _ = writer.join();
+            Ok(())
+        }
+    }
+}
+
+type Sender<T> = Box<dyn Fn(T) + Send + Sync>;
+
+/// A thread that writes what the result is called with. Who does not read is
+/// disconnected.
+fn writer<T: Wire + Send + 'static>(
+    s: &UnixStream,
+    max: usize,
+    start: &ThreadStart,
+) -> io::Result<(Sender<T>, JoinHandle<()>)> {
+    let (tx, rx) = channel::<T>();
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let left = waiting.clone();
     let (mut out, begin, end) = (s.try_clone()?, start.clone(), s.try_clone()?);
-    let writer = std::thread::Builder::new()
+    let t = std::thread::Builder::new()
         .name("ldp-sync".into())
         .spawn(move || {
             begin();
-            let mut buf = vec![];
             while let Ok(e) = rx.recv() {
-                buf.clear();
-                put_message(&e, &mut buf);
-                if out.write_all(&buf).is_err() {
+                left.fetch_sub(1, SeqCst);
+                if send(&mut out, &e).is_err() {
                     break;
                 }
             }
             let _ = out.shutdown(Shutdown::Both);
         })?;
-    let sub = ldp.watch(Box::new(move |ifindex, up| {
-        if tx.try_send((ifindex, up)).is_err() {
+    let send = move |e| {
+        if waiting.fetch_add(1, SeqCst) >= max || tx.send(e).is_err() {
             let _ = end.shutdown(Shutdown::Both);
         }
-    }));
-    // The client sends nothing; this is its end.
-    let _ = io::Read::read(&mut s, &mut [0]);
-    drop(sub);
-    let _ = s.shutdown(Shutdown::Both);
-    let _ = writer.join();
-    Ok(())
+    };
+    Ok((Box::new(send), t))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::mpsc::Receiver;
     use std::time::Duration;
 
     type Sink = Box<dyn Fn(u32, bool) + Send + Sync>;
@@ -153,6 +216,23 @@ mod tests {
             let n = g.1;
             g.0.insert(n, sink);
             Box::new(Sub(n, self.0.clone()))
+        }
+        fn remote_labels(&self, sink: TunnelSink) -> Box<dyn Asking> {
+            Box::new(Echo(sink))
+        }
+    }
+    /// Knows one label, and forgets it when nobody wants it.
+    struct Echo(TunnelSink);
+    impl Asking for Echo {
+        fn want(&self, all: BTreeSet<Tunnel>) {
+            let l = RemoteLabels {
+                label: all.len() as u32,
+                hops: vec![([10, 0, 0, 1].into(), 17)],
+            };
+            match all.first() {
+                Some(t) => (self.0)(*t, Some(l)),
+                None => (self.0)(([0; 4].into(), "::/0".parse().unwrap()), None),
+            }
         }
     }
     impl Drop for Sub {
@@ -198,6 +278,19 @@ mod tests {
         for r in [&ra, &rb] {
             assert_eq!(r.recv_timeout(SOON), Ok((7, false)));
         }
+        let (tx, labels) = channel();
+        let ask = c.remote_labels(Box::new(move |t, l| drop(tx.send((t, l)))));
+        let t: Tunnel = ([9; 4].into(), "10.0.0.0/8".parse().unwrap());
+        ask.want([t].into());
+        let l = RemoteLabels {
+            label: 1,
+            hops: vec![([10, 0, 0, 1].into(), 17)],
+        };
+        assert_eq!(labels.recv_timeout(SOON), Ok((t, Some(l))));
+        ask.want(BTreeSet::new());
+        assert_eq!(labels.recv_timeout(SOON).unwrap().1, None);
+        drop(ask);
+        assert!(labels.recv_timeout(SOON).is_err());
         drop(a);
         assert!(wait(1));
         drop(server);

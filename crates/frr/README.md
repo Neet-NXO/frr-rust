@@ -57,6 +57,19 @@ OSPF、OSPFv3、IS-IS 提供 OSPF-MIB、OSPFV3-MIB、ISIS-MIB 及其通知，只
 
 RIP 提供 RIPv2-MIB，LDP 提供 MPLS-LDP-STD-MIB 和会话上下线通知，对比脚本为 `tools/interop_snmp_rip_ldp.py`；EIGRP 提供 CISCO-EIGRP-MIB 及其通知（FRR 的 eigrpd 大多返回固定值，没有对比）。细节见各 crate 的 README。
 
+## 快速重路由
+
+| 协议 | 配置 | 备份路径 |
+|---|---|---|
+| IS-IS | `isis fast-reroute lfa` | 相邻路由器（RFC 5286） |
+| IS-IS | `isis fast-reroute remote-lfa tunnel mpls-ldp` | 经 LDP 隧道到远处的路由器（RFC 7490），LDP 自动与它建立定向会话；对方需配置 `discovery targeted-hello accept` |
+| IS-IS | `isis fast-reroute ti-lfa [node-protection [link-fallback]]` | 经 SR-MPLS 段（RFC 9855） |
+| OSPFv2 | `fast-reroute ti-lfa [node-protection]` | 同上；没有节点保护路径的目的地改用链路保护 |
+
+备份下一跳预先装入 RIB，接口断开或邻居失效时立即改用，不等 SPF 计算。`show ip route` 中标为 `backup`，IS-IS 另有 `show isis route backup` 和 `show isis fast-reroute summary`。
+
+`tools/interop_lfa.py` 在与 FRR 混合的组网中断开链路并检查丢包（需要带 MPLS 的内核，见 `tools/vm.sh`）。FRR 10.7.1 自身的问题不计入结果：使用远程 LFA 时，断链后其 isisd 会崩溃；其 ospfd 在拓扑变化后丢失备份路径的标签。
+
 ## NETCONF 与 gRPC
 
 默认关闭。`frr -M netconf` 打开 NETCONF，`frr -M grpc` 在 127.0.0.1:50051 打开 gRPC（`-M grpc:端口`、`-M grpc:地址:端口` 可改），两者可同时使用。

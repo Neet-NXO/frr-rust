@@ -8,9 +8,10 @@ use crate::sr::{PrefixSid, P_NODE};
 use crate::tlv::*;
 use igp::graph::Hop;
 use igp::lfa::{alternate, Alternate, Around, Before, Dest, Repair, Seg};
+use ldp_api::{RemoteLabels, Tunnel};
 use rib_api::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 
 /// Flag of an adjacency segment: it is for IPv6.
 const A_V6: u8 = 0x80;
@@ -40,16 +41,7 @@ pub struct Protection {
     /// For the adjacencies themselves, by interface and neighbour.
     pub adjs: BTreeMap<(u32, SysId), Vec<Way>>,
     /// Labels that LDP should find out: which one a remote router has for a prefix.
-    pub remote: BTreeSet<(Ipv4Addr, Prefix)>,
-}
-
-/// What LDP says about a remote router.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RemoteLabels {
-    /// Its label for the prefix.
-    pub label: u32,
-    /// The labels that our neighbours have for the way to it.
-    pub hops: Vec<(IpAddr, u32)>,
+    pub remote: BTreeSet<Tunnel>,
 }
 
 /// Everything about one tree that does not depend on what fails.
@@ -85,7 +77,8 @@ impl Engine {
             let f = &c.conf.frr[i];
             if f.lfa {
                 w.classic(c, &mut out);
-                if f.remote {
+                // Tunnels of LDP lead over the IPv4 addresses of neighbours.
+                if f.remote && !t.v6 {
                     w.remote(c, &mut out);
                 }
                 continue;
@@ -111,8 +104,7 @@ impl Engine {
     }
 
     /// An answer from LDP: the labels, or none any more.
-    pub fn remote_labels(&mut self, pq: Ipv4Addr, p: Prefix, new: Option<RemoteLabels>) {
-        let k = (pq, p);
+    pub fn remote_labels(&mut self, k: Tunnel, new: Option<RemoteLabels>) {
         if !self.asked.contains(&k) || self.remote.get(&k) == new.as_ref() {
             return;
         }
@@ -123,13 +115,12 @@ impl Engine {
         self.spf_levels(crate::conf::L12);
     }
 
-    /// LDP has come or gone: it knows of nothing. Returns what to ask it for.
-    pub fn remote_reset(&mut self) -> BTreeSet<(Ipv4Addr, Prefix)> {
+    /// LDP has gone.
+    pub fn remote_reset(&mut self) {
         if !self.remote.is_empty() {
             self.remote.clear();
             self.spf_levels(crate::conf::L12);
         }
-        self.asked.clone()
     }
 
     /// The tree that a route is from.

@@ -6,7 +6,9 @@ use crate::config::{Config, Gtsm, NbrConf, KEEPALIVE, LINK_HOLD, TARGET_HOLD};
 use crate::mib::{self, Troubles};
 use crate::packet::{self, status, *};
 use crate::pw::Pws;
+use crate::remote::Remote;
 use filter::Filters;
+use ldp_api::{RemoteLabels, Tunnel};
 use module_api::{debug, info, warn};
 use proto_rt::ifaces::{ipv4_of, ipv6_of, is_link_local, link_local_of};
 use proto_rt::{Ifaces, Timers};
@@ -21,6 +23,8 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const BACKOFF: [u64; 4] = [15, 30, 60, 120];
 /// How long a connection may wait for a hello from its other end.
 const PENDING: Duration = Duration::from_secs(5);
+/// Labels that an IGP wants are collected for this long.
+const REMOTE_DELAY: Duration = Duration::from_millis(50);
 const INFINITE: u16 = 0xffff;
 
 pub type Conn = u64;
@@ -177,6 +181,7 @@ pub(crate) enum Timer {
     Backoff(Id),
     Pending(Conn),
     Sync(u32),
+    Remote,
 }
 
 /// Something for the owner of the sockets, or for the RIB.
@@ -225,6 +230,8 @@ pub enum Out {
         ifindex: u32,
         up: bool,
     },
+    /// What an IGP has asked for, or that it is gone.
+    Remote(Tunnel, Option<RemoteLabels>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -238,6 +245,15 @@ pub struct Target {
     /// The other side asked for it.
     pub dynamic: bool,
     pub pseudowire: bool,
+    /// An IGP wants to know its labels.
+    pub remote: bool,
+}
+
+impl Target {
+    /// Do we ask for the session?
+    fn ours(&self) -> bool {
+        self.configured || self.pseudowire || self.remote
+    }
 }
 
 /// LDP-IGP synchronization on an interface.
@@ -264,6 +280,7 @@ pub struct Ldp {
     pub syncs: BTreeMap<u32, Sync>,
     pub(crate) lib: Lib,
     pub(crate) pws: Pws,
+    pub(crate) remote: Remote,
     pub out: Vec<Out>,
     /// What to log, in the words of `debug mpls ldp ...`.
     pub debug: BTreeSet<String>,
@@ -389,6 +406,14 @@ impl Ldp {
         self.flush(now);
     }
 
+    /// The tunnels that IGPs want to know the labels of.
+    pub fn set_remote(&mut self, want: BTreeSet<Tunnel>, now: Instant) {
+        if self.remote.want(want) {
+            self.refresh(now);
+            self.flush(now);
+        }
+    }
+
     pub fn interfaces_changed(&mut self, now: Instant) {
         self.refresh(now);
         self.flush(now);
@@ -460,6 +485,11 @@ impl Ldp {
         for a in self.pw_addresses() {
             if transports[a.is_ipv6() as usize].is_some() {
                 targets.entry(a).or_default().pseudowire = true;
+            }
+        }
+        for a in self.remote.routers() {
+            if transports[0].is_some() && !self.addrs.contains(&a) {
+                targets.entry(a).or_default().remote = true;
             }
         }
         for (a, t) in &self.targets {
@@ -579,7 +609,7 @@ impl Ldp {
         let h = Hello {
             hold,
             targeted: true,
-            request: t.configured || t.pseudowire,
+            request: t.ours(),
             ..Default::default()
         };
         let data = self.hello(v6, h)?;
@@ -652,7 +682,7 @@ impl Ldp {
                 dynamic: wanted,
                 ..known.unwrap_or_default()
             };
-            if !(t.configured || t.pseudowire || t.dynamic) {
+            if !(t.ours() || t.dynamic) {
                 if known.is_some() {
                     self.targets.remove(&src);
                     self.timers.cancel(&Timer::TargetHello(src));
@@ -1167,6 +1197,11 @@ impl Ldp {
     pub(crate) fn flush(&mut self, now: Instant) {
         // Whether pseudowires work depends on almost everything.
         self.update_pws(now);
+        if std::mem::take(&mut self.remote.changed)
+            && self.timers.get(&Timer::Remote).is_none()
+        {
+            self.timers.set(Timer::Remote, now + REMOTE_DELAY);
+        }
         let ids: Vec<Id> = self
             .nbrs
             .iter()
@@ -1316,6 +1351,7 @@ impl Ldp {
                         n.addrs.insert(a);
                     }
                 }
+                self.remote.changed = true;
                 self.update_from(id, now);
             }
             (Body::Label(l), State::Operational) => self.label_message(id, m.id, l, now),
@@ -1527,13 +1563,14 @@ impl Ldp {
                         if self
                             .targets
                             .get(&a)
-                            .is_some_and(|t| !t.configured && !t.pseudowire)
+                            .is_some_and(|t| !t.ours())
                         {
                             self.targets.remove(&a);
                             self.timers.cancel(&Timer::TargetHello(a));
                         }
                     }
                 }
+                Timer::Remote => self.tell_remote(),
                 Timer::KeepaliveSend(id) => drop(self.send(id, Body::KeepAlive, now)),
                 Timer::KeepaliveExpire(id) => self.shutdown(id, status::KEEPALIVE_TIMER, now),
                 Timer::Init(id) => {
