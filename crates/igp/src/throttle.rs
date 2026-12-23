@@ -77,6 +77,18 @@ impl Ietf {
         }
         now + if now < self.first + c.learn { c.short } else { c.long }
     }
+    /// What is left of the hold-down and of the time to learn.
+    pub fn remaining(&self, now: Ms, c: &IetfConf) -> (Option<Ms>, Option<Ms>) {
+        let left = |end: Ms| end.checked_sub(now).filter(|t| *t > 0);
+        match self.last {
+            Some(l) if now < l + c.holddown => (left(l + c.holddown), left(self.first + c.learn)),
+            _ => (None, None),
+        }
+    }
+    /// The first event since it was quiet, and the last one.
+    pub fn events(&self) -> (Option<Ms>, Option<Ms>) {
+        (self.last.map(|_| self.first), self.last)
+    }
     pub fn state(&self, now: Ms, c: &IetfConf) -> &'static str {
         match self.last {
             Some(l) if now < l + c.holddown => if now < self.first + c.learn { "SHORT_WAIT" } else { "LONG_WAIT" },

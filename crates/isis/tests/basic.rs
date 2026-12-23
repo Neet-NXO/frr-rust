@@ -285,6 +285,7 @@ fn random_networks() {
             net.set_up(l, !up, silent);
             let t = net.rng.u32() as u64 % 20_000;
             net.run(t);
+            all_shows(&net);
         }
         for l in 0..edges.len() {
             net.links[l].loss = 0;
@@ -314,4 +315,50 @@ fn random_networks() {
             }
         }
     }
+}
+
+/// Every show command, over whatever state the network is in.
+fn all_shows(net: &Net) {
+    const CMDS: &[&str] = &[
+        "summary", "interface", "interface detail", "neighbor", "neighbor detail", "database", "database detail", "topology", "topology level-1", "topology level-2",
+        "route", "route level-1", "route level-2", "route prefix-sid", "hostname", "spf-delay-ietf", "mpls ldp-sync", "interface e1", "neighbor r1", "database r2",
+    ];
+    for n in &net.nodes {
+        for c in CMDS {
+            let w: Vec<&str> = c.split(' ').collect();
+            assert!(isis::show::show(&[&n.e], &w).is_some(), "show {c}");
+            let js: Vec<&str> = w.iter().copied().chain(["json"]).collect();
+            if let Some(o) = isis::show::show(&[&n.e], &js) {
+                let v: Result<serde_json::Value, _> = serde_json::from_str(&o);
+                assert!(v.is_ok() || o.starts_with("Invalid system id"), "show {c} json: {o}");
+            }
+        }
+    }
+}
+
+#[test]
+fn show_commands() {
+    let mut net = Net::new();
+    routers(&mut net, 3, &["e0", "e1"], "", P2P);
+    all_shows(&net);
+    let l = wire(&mut net, (0, "e1"), (1, "e0"));
+    wire(&mut net, (1, "e1"), (2, "e0"));
+    // While the adjacencies form.
+    for _ in 0..20 {
+        net.run(100);
+        all_shows(&net);
+    }
+    net.run(10_000);
+    all_shows(&net);
+    let show = |net: &Net, c: &str| isis::show::show(&[&net.nodes[0].e], &c.split(' ').collect::<Vec<_>>()).unwrap();
+    let up = |s: &str| s.lines().filter(|l| l.contains(" Up ")).count();
+    assert_eq!(up(&show(&net, "neighbor")), 1);
+    let far = |s: &str| s.lines().any(|l| l.contains("10.0.0.3/32") && l.contains("30"));
+    assert!(far(&show(&net, "route")), "{}", show(&net, "route"));
+    assert!(show(&net, "hostname").contains("r3"));
+    net.set_up(l, false, false);
+    net.run(5000);
+    all_shows(&net);
+    assert_eq!(up(&show(&net, "neighbor")), 0);
+    assert!(!far(&show(&net, "route")), "{}", show(&net, "route"));
 }

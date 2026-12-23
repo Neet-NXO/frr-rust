@@ -41,7 +41,7 @@ class Router:
         with open(f"{self.dir}/frr.conf", "w") as f:
             f.write(conf)
         log = open(f"{self.dir}/log", "a")
-        run = lambda c: self.procs.append(subprocess.Popen(["ip", "netns", "exec", self.name] + c.split(), stdout=log, stderr=log))
+        run = lambda c: self.procs.append(subprocess.Popen(["unshare", "-u", "sh", "-c", f"hostname r{self.name[1:]}; exec ip netns exec {self.name} {c}"], stdout=log, stderr=log))
         if self.ours:
             run(f"{BIN}/frr -f {self.dir}/frr.conf -s {self.dir}/vtysh.sock -d {self.dir}")
             self.wait(lambda: os.path.exists(f"{self.dir}/vtysh.sock"))

@@ -89,8 +89,9 @@ pub struct CircuitLevel {
     /// The first election waits until everybody had a chance to speak.
     pub elect: bool,
     pub dis_changes: u32,
-    /// LSPs to send, and when.
-    pub srm: BTreeMap<LspId, Ms>,
+    /// LSPs to send, and when; those that were sent before are waiting for
+    /// their acknowledgement.
+    pub srm: BTreeMap<LspId, (Ms, bool)>,
     /// LSPs to acknowledge or ask for.
     pub ssn: BTreeSet<LspId>,
 }
@@ -209,6 +210,10 @@ pub(crate) enum T {
 pub struct Stats {
     pub rx: [u64; 9],
     pub tx: [u64; 9],
+    /// Received, but of no use.
+    pub dropped: [u64; 9],
+    /// LSPs that nobody acknowledged in time.
+    pub resent: u64,
     pub errors: BTreeMap<&'static str, u64>,
 }
 
@@ -624,6 +629,9 @@ impl Engine {
     pub fn rx(&mut self, i: u32, src: [u8; 6], p: &[u8]) {
         if let Err(e) = self.receive(i, src, p) {
             self.error(e);
+            if let Ok((kind, _)) = check_header(p) {
+                self.stats.dropped[slot(kind)] += 1;
+            }
             if self.conf.log_drops {
                 module_api::warn!("ISIS {}: PDU from {} on interface {i} dropped: {e}", self.conf.tag, Mac6(&src));
             }
@@ -680,7 +688,7 @@ impl Engine {
     /// How long to announce the highest metric, if LDP is not ready.
     pub(crate) fn ldp_start(&mut self, i: u32) {
         let Some(c) = self.circuits.get_mut(&i) else { return };
-        let on = c.conf.ldp_sync.unwrap_or(self.conf.ldp_sync) && c.active();
+        let on = c.conf.ldp_sync.unwrap_or(self.conf.ldp_sync) && c.active() && c.kind == Kind::P2p;
         c.ldp_waiting = on.then(|| match c.conf.ldp_holddown.unwrap_or(self.conf.ldp_holddown) {
             0 => None,
             s => Some(self.now + s as Ms * 1000),

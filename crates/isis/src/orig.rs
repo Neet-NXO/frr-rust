@@ -124,7 +124,9 @@ impl Engine {
         if p.is_ipv6() {
             let mt = self.conf.v6_mt();
             let (tlv, head) = if mt == MT_STD { (T_IP6, vec![]) } else { (T_IP6_MT, mt.to_be_bytes().to_vec()) };
-            let entry = ip_entry(p, metric, external, &self.prefix_subs(p));
+            // Without the external bit, as FRR: to it, a prefix that is external in one
+            // LSP and internal in another is two, of which the farther one wins.
+            let entry = ip_entry(p, metric, false, &self.prefix_subs(p));
             out.items.push(Item { tlv, head, name, entry });
             return;
         }
@@ -185,7 +187,7 @@ impl Engine {
         if self.conf.fabric {
             let tier = self.conf.tier.unwrap_or(15);
             // T bit: the tier is given.
-            put_tlv(b, T_SPINE, &[0, 0x40 | (tier & 0xf)]);
+            put_tlv(b, T_SPINE, &[tier << 4, 8]);
         }
         let mut have: BTreeMap<Prefix, u32> = BTreeMap::new();
         for c in self.circuits.values().filter(|c| c.up) {
