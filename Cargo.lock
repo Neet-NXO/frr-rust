@@ -12,6 +12,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bfd-api"
+version = "0.1.0"
+dependencies = [
+ "rib-api",
+]
+
+[[package]]
 name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
