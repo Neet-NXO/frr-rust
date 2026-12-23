@@ -89,6 +89,13 @@ def run(kind):
         for line in c[i].splitlines():
             if "virtual-link" in line and not r[i].ours:
                 r[i].wait(lambda: "not allowed" not in r[i].cmd("configure terminal", "router ospf", line))
+    # FRR's ospf6d sometimes loses "originate always" when it is configured at
+    # start: its own database then has no default route. Say it again.
+    if V3 and not r[8].ours:
+        line = "default-information originate always metric 5"
+        time.sleep(5)
+        if not any(x.startswith("ASE") and "8.8.8.8" in x for x in r[8].cmd("show ipv6 ospf6 database as-external").splitlines()):
+            r[8].cmd("configure terminal", "router ospf6", "no default-information originate", line)
     return r
 
 
