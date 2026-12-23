@@ -1,9 +1,11 @@
 //! Policies: which candidate path is used, and what the RIB has to be told.
 
-use crate::config::{self, Config, Constraints, PolicyKey, Segment};
+use crate::config::{self, Config, Constraints, PolicyKey};
 use crate::packet::{Hop, Status};
+use crate::ted;
 use rib_api::Labels;
 use std::collections::{BTreeMap, BTreeSet};
+use ted_api::Topology;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PathKey {
@@ -74,6 +76,8 @@ pub enum Out {
 #[derive(Default)]
 pub struct Policies {
     pub list: BTreeMap<PolicyKey, Policy>,
+    /// What there is to look segments up in.
+    pub known: Vec<Topology>,
     /// Segments from servers.
     given: BTreeMap<PathKey, (Vec<Hop>, String)>,
     created: BTreeMap<PathKey, Created>,
@@ -87,15 +91,6 @@ pub struct Policies {
 fn labels(hops: &[Hop]) -> Option<Labels> {
     let l: Option<Vec<u32>> = hops.iter().map(|h| h.label).collect();
     l.filter(|l| !l.is_empty()).and_then(|l| Labels::new(&l))
-}
-
-/// The segment as a server is told, and with its label.
-fn hop(s: &Segment) -> Option<Hop> {
-    match s {
-        Segment::Label(l) => Some(Hop::label(*l)),
-        // Until there is a database of the links and nodes.
-        Segment::Prefix { .. } | Segment::Adjacency(..) => None,
-    }
 }
 
 impl Policies {
@@ -143,6 +138,7 @@ impl Policies {
 
     pub fn refresh(&mut self, conf: &Config) {
         let mut new: BTreeMap<PolicyKey, Policy> = BTreeMap::new();
+        let mut lists: BTreeMap<&str, Vec<Hop>> = BTreeMap::new();
         for (key, p) in &conf.policies {
             let candidates = p.candidates.iter().map(|(preference, c)| {
                 let candidate = Candidate { name: c.name.clone(), dynamic: false, created: None, constraints: Constraints::default(), source: Source::None, hops: vec![] };
@@ -150,8 +146,8 @@ impl Policies {
                     config::Path::Explicit(name) => match conf.lists.get(name) {
                         None => candidate,
                         Some(list) => {
-                            let hops: Option<Vec<Hop>> = list.values().map(hop).collect();
-                            Candidate { source: Source::Config(name.clone()), hops: hops.unwrap_or_default(), ..candidate }
+                            let hops = lists.entry(name).or_insert_with(|| ted::resolve(list.values(), &self.known).unwrap_or_default());
+                            Candidate { source: Source::Config(name.clone()), hops: hops.clone(), ..candidate }
                         }
                     },
                     config::Path::Dynamic(c) => {

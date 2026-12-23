@@ -27,6 +27,8 @@ pub struct ServiceDef {
     pub name: &'static str,
     /// The module that has it.
     pub owner: &'static str,
+    /// The modules that use it; none are named if any may.
+    pub users: &'static [&'static str],
     /// Offer what is behind the socket to the module in this process. `None`:
     /// it went away meanwhile.
     pub client: fn(&Services, &Path) -> Option<Subscription>,
@@ -83,7 +85,8 @@ pub fn run(module: Box<dyn Module>, env: Env, defs: &'static [ServiceDef]) -> ! 
     let c = Arc::new(Child { ctx, module: name, live: Mutex::default(), ready: false.into(), stopping: false.into() });
     let survives = module.survives_rib();
     let (tx, rib) = channel();
-    for d in defs.iter().filter(|d| d.owner != name && (d.name != RIB || module.uses_rib())) {
+    let used = |d: &&ServiceDef| d.owner != name && (d.name != RIB || module.uses_rib()) && (d.users.is_empty() || d.users.contains(&name));
+    for d in defs.iter().filter(used) {
         let (c, tx, services, path) = (c.clone(), tx.clone(), services.clone(), env.socket(d.name));
         let run = move || loop {
             let Ok(mut s) = monitor(&path) else {

@@ -31,6 +31,7 @@ systemd 单元：`tools/frr.service`。
 | zebra、bgpd、ospfd 等守护进程 | 子进程，各运行一个实现了 `module-api` 的 `Module` 的模块 |
 | watchfrr | 主进程；`show modules`、`module restart NAME` |
 | ZAPI、BFD 套接字 | `rib-api`、`bfd-api` 的 trait，经运行目录下的 `rib.sock` 等传输 |
+| ZAPI 的 link state opaque 消息 | `ted-api`：OSPF、IS-IS 发布拓扑，只有使用者（`srte`）才连接 |
 | vtysh 向各守护进程分发命令 | `frr-mgmt` 向各子进程分发，`vtysh` 只是终端 |
 | mgmtd 的候选配置与提交 | `configure private`、`commit`、`commit check`、`commit confirmed 分钟`、`discard` |
 | frr-reload.py | `configuration reload`、`configuration load replace FILE`、SIGHUP |
