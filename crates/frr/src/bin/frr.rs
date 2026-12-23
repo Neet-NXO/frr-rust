@@ -28,6 +28,7 @@ fn modules(a: &Args) -> Vec<Box<dyn Module>> {
         Box::new(frr_pim::run::PimModule::<false>),
         Box::new(frr_pim::run::PimModule::<true>),
         Box::new(nhrp::MODULE),
+        Box::new(eigrp::MODULE),
     ]
 }
 
