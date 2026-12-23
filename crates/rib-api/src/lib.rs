@@ -285,6 +285,12 @@ impl NextHop {
     pub fn interface(ifindex: u32) -> NextHop {
         NextHop { gateway: None, ifindex, vrf: None, weight: 1, onlink: false, blackhole: false, encap: Encap::None, backup: false, color: 0 }
     }
+    /// Whatever this router does with packets that arrive with the first label; the rest of
+    /// the stack stays below. For paths given by segments, in [`RibClient::set_policy`] and
+    /// [`LabelAction::Forward`].
+    pub fn labels(l: Labels) -> NextHop {
+        NextHop::interface(0).with_encap(Encap::Mpls(l))
+    }
     pub fn blackhole() -> NextHop {
         NextHop { gateway: None, ifindex: 0, vrf: None, weight: 1, onlink: false, blackhole: true, encap: Encap::None, backup: false, color: 0 }
     }
@@ -691,6 +697,9 @@ pub enum RibEvent {
     VxlanGroups(Vec<(IpAddr, IpAddr)>),
     /// Another router on a link where advertisements are enabled.
     RouterNeighbor { ifindex: u32, addr: Ipv6Addr, mac: Option<Mac>, up: bool },
+    /// Whether the path given to [`RibClient::set_policy`] can be used: first for each new
+    /// path, then when it changes.
+    Policy { color: u32, endpoint: IpAddr, up: bool },
     /// The RIB has ended or cannot be reached any more. Always the last event.
     Closed,
 }
@@ -771,7 +780,7 @@ pub trait RibClient: Send + Sync {
         Ok(())
     }
     /// The path of the segment routing policy (color, endpoint): next hops with
-    /// their label stacks or segments.
+    /// their label stacks or segments. [`RibEvent::Policy`] says if it is usable.
     fn set_policy(&self, _color: u32, _endpoint: IpAddr, _path: Option<NextHopGroup>) -> Result<(), RibClosed> {
         Ok(())
     }

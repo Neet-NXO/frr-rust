@@ -49,7 +49,7 @@ pub type Secret = (u8, [u8; 16]);
 
 /// Command and version. `None`: not a valid packet.
 pub fn header(p: &[u8]) -> Option<(u8, u8)> {
-    (p.len() >= HEADER && (p.len() - HEADER).is_multiple_of(ENTRY)).then(|| (p[0], p[1]))
+    (p.len() >= HEADER && (p.len() - HEADER) % ENTRY == 0).then(|| (p[0], p[1]))
 }
 
 fn start(command: u8, version: u8) -> Vec<u8> {
@@ -296,7 +296,7 @@ pub fn split_auth(p: &[u8]) -> Option<(&[u8], Claim<'_>)> {
             );
             let sound = (alen as usize == DIGEST || alen as usize == ENTRY)
                 && len >= HEADER + ENTRY
-                && (len - HEADER).is_multiple_of(ENTRY)
+                && (len - HEADER) % ENTRY == 0
                 && p.len() >= len + 4 + DIGEST;
             sound.then(|| (&p[HEADER + ENTRY..len], Claim::Md5(id, seq)))
         }

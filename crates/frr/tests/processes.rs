@@ -427,6 +427,157 @@ fn a_check_changes_nothing() {
     t.end();
 }
 
+/// What programs use to change the configuration.
+fn a_file_is_applied() {
+    let t = Test::new("apply", CONF);
+    let f = t.dir.join("new.conf");
+    let apply = |text: &str, opt: &str| {
+        std::fs::write(&f, text).unwrap();
+        t.run(&format!("configuration apply {} {opt}", f.display()))
+    };
+    let old = t.conf();
+    let sum = frr::session::checksum(&old);
+    let new = old.replace("aa 1", "aa 5");
+    assert_eq!(apply(&new, "since 0"), format!("% {}\n", frr::session::CHANGED));
+    assert_eq!(apply(&new, &format!("since {sum} check")), "");
+    assert!(apply(&new.replace("aa 5", "aa refuse"), "check").contains("refused"));
+    assert_eq!(t.conf(), old);
+    // All or nothing.
+    assert!(apply(&new.replace("bb 2", "bb refuse"), &format!("since {sum}")).contains("refused"));
+    assert_eq!(sorted(&t.conf()), sorted(&old));
+    let sum = frr::session::checksum(&t.conf());
+    assert_eq!(apply(&new, &format!("since {sum} confirmed 60")), "");
+    assert!(t.conf().contains("aa 5"));
+    // Back to where it was before the first of the two.
+    assert_eq!(apply(&new.replace("aa 5", "aa 6"), "confirmed 60"), "");
+    assert_eq!(t.run("commit cancel"), "");
+    assert_eq!(sorted(&t.conf()), sorted(&old));
+    assert_eq!(t.run("commit cancel"), "% nothing to take back\n");
+    assert_eq!(apply(&new, "confirmed 1"), "");
+    eventually("the time is over", || sorted(&t.conf()) == sorted(&old));
+    assert_eq!(apply(&new, "confirmed 1") + &t.run("commit"), "");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(t.conf().contains("aa 5"));
+    t.end();
+}
+
+struct Netconf(UnixStream);
+impl Netconf {
+    const END: &str = "]]>]]>";
+    fn new(t: &Test) -> Netconf {
+        let s = UnixStream::connect(t.dir.join("v.d/netconf.sock")).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut c = Netconf(s);
+        let hello = c.read(Self::END);
+        assert!(hello.contains("<session-id>") && hello.contains("module=frr-filter"), "{hello}");
+        c.0.write_all(b"<hello xmlns='urn:ietf:params:xml:ns:netconf:base:1.0'><capabilities><capability>urn:ietf:params:netconf:base:1.1</capability></capabilities></hello>]]>]]>").unwrap();
+        c
+    }
+    fn read(&mut self, end: &str) -> String {
+        let mut v = vec![];
+        let mut b = [0];
+        while !v.ends_with(end.as_bytes()) {
+            match self.0.read(&mut b) {
+                Ok(1) => v.push(b[0]),
+                _ => panic!("no end in '{}'", String::from_utf8_lossy(&v)),
+            }
+        }
+        String::from_utf8(v).unwrap()
+    }
+    fn rpc(&mut self, what: &str) -> String {
+        let m = format!("<rpc xmlns='urn:ietf:params:xml:ns:netconf:base:1.0' message-id='7'>{what}</rpc>");
+        // In two chunks.
+        let (a, b) = m.split_at(30);
+        self.0.write_all(format!("\n#{}\n{a}\n#{}\n{b}\n##\n", a.len(), b.len()).as_bytes()).unwrap();
+        let r = self.read("\n##\n");
+        assert!(r.contains("message-id=\"7\""), "{r}");
+        r
+    }
+    fn ok(&mut self, what: &str) {
+        let r = self.rpc(what);
+        assert!(r.contains("<ok/>"), "{what}: {r}");
+    }
+}
+
+fn northbound() {
+    use northbound::proto::{northbound_client::NorthboundClient, *};
+    let port = free_port();
+    let t = Test::with("northbound", CONF, &["-M", "netconf", "-M", &format!("grpc:{port}")]);
+    t.run("conf t;ip prefix-list P seq 5 permit 10.0.0.0/8");
+    let mut c = Netconf::new(&t);
+    let list = |name: &str, extra: &str, prefix: &str| {
+        format!("<lib xmlns='http://frrouting.org/yang/filter'><prefix-list {extra}><type>ipv4</type><name>{name}</name><entry><sequence>5</sequence><action>permit</action><ipv4-prefix>{prefix}</ipv4-prefix></entry></prefix-list></lib>")
+    };
+    let edit = |to: &str, x: String| format!("<edit-config><target><{to}/></target><config xmlns:n='urn:ietf:params:xml:ns:netconf:base:1.0'>{x}</config></edit-config>");
+    let get = "<get-config><source><running/></source></get-config>";
+    assert!(c.rpc(get).contains("<ipv4-prefix>10.0.0.0/8</ipv4-prefix>"));
+    c.ok(&edit("running", list("Q", "", "10.1.0.0/16")));
+    let conf = t.conf();
+    // What has no place in YANG stays.
+    assert!(conf.contains("ip prefix-list P seq 5 permit 10.0.0.0/8\n") && conf.contains("ip prefix-list Q seq 5 permit 10.1.0.0/16\n") && conf.contains(" aa 1\n"), "{conf}");
+    assert!(c.rpc(&edit("running", list("Q", "n:operation='create'", "10.1.0.0/16"))).contains("data-exists"));
+    assert!(c.rpc(&edit("running", list("Q", "", "10.1.0.0/99"))).contains("invalid-value"));
+    assert!(c.rpc("<nothing/>").contains("operation-not-supported"));
+    // The candidate, with a commit that nobody confirms since the session ends.
+    c.ok("<lock><target><candidate/></target></lock>");
+    let mut d = Netconf::new(&t);
+    assert!(d.rpc("<lock><target><candidate/></target></lock>").contains("lock-denied"));
+    c.ok(&edit("candidate", list("Q", "n:operation='delete'", "10.1.0.0/16")));
+    assert!(t.conf().contains("prefix-list Q"));
+    c.ok("<validate><source><candidate/></source></validate>");
+    c.ok("<commit><confirmed/></commit>");
+    assert!(!t.conf().contains("prefix-list Q"));
+    drop(c);
+    eventually("taken back", || t.conf().contains("prefix-list Q"));
+    eventually("unlocked", || d.rpc("<lock><target><candidate/></target></lock>").contains("<ok/>"));
+    // Through `vtysh --netconf`, as sshd does it.
+    let mut v = Run::new(env!("CARGO_BIN_EXE_vtysh")).arg("--netconf").arg("-s").arg(t.dir.join("v.sock")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    v.stdin.take().unwrap().write_all(b"<hello xmlns='urn:ietf:params:xml:ns:netconf:base:1.0'><capabilities><capability>urn:ietf:params:netconf:base:1.0</capability></capabilities></hello>]]>]]>\
+        <rpc xmlns='urn:ietf:params:xml:ns:netconf:base:1.0' message-id='1'><close-session/></rpc>]]>]]>").unwrap();
+    let o = v.wait_with_output().unwrap();
+    assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("<ok/>"), "{o:?}");
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mut g = NorthboundClient::connect(format!("http://127.0.0.1:{port}")).await.unwrap();
+        let candidate_id = g.create_candidate(CreateCandidateRequest {}).await.unwrap().into_inner().candidate_id;
+        // Others change something meanwhile.
+        t.run("conf t;no ip prefix-list P");
+        let path = "/frr-filter:lib/prefix-list[type='ipv4'][name='Q']/entry[sequence='5']/action".to_string();
+        g.edit_candidate(EditCandidateRequest { candidate_id, update: vec![PathValue { path: path.clone(), value: "deny".into() }], delete: vec![] }).await.unwrap();
+        g.update_candidate(UpdateCandidateRequest { candidate_id }).await.unwrap();
+        let commit = |phase: commit_request::Phase| CommitRequest { candidate_id, phase: phase as i32, comment: "by a test".into() };
+        assert!(g.commit(commit(commit_request::Phase::Apply)).await.is_err());
+        g.commit(commit(commit_request::Phase::Prepare)).await.unwrap();
+        let id = g.commit(commit(commit_request::Phase::Apply)).await.unwrap().into_inner().transaction_id;
+        let conf = t.conf();
+        assert!(conf.contains("ip prefix-list Q seq 5 deny 10.1.0.0/16\n") && !conf.contains("prefix-list P"), "{conf}");
+        let last = g.list_transactions(ListTransactionsRequest {}).await.unwrap().into_inner().message().await.unwrap().unwrap();
+        assert_eq!((last.id, last.client.as_str(), last.comment.as_str()), (id, "northbound", "by a test"));
+        let r = GetRequest { r#type: 1, encoding: 0, with_defaults: false, path: vec![path] };
+        let r = g.get(r).await.unwrap().into_inner().message().await.unwrap().unwrap();
+        assert!(r.data.unwrap().data.contains("\"action\":\"deny\""));
+    });
+    // It is started again, and clients come back.
+    let old = northbound_pid(&t).unwrap();
+    kill(old, libc::SIGKILL);
+    // The old one could still take a connection while it dies.
+    eventually("a restart", || northbound_pid(&t).is_some_and(|p| p != old));
+    eventually("a new process", || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() && Netconf::new(&t).rpc(get).contains("<action>deny</action>"));
+    t.end();
+}
+
+/// The management does not know about it.
+fn northbound_pid(t: &Test) -> Option<i32> {
+    let own = t.p.id().to_string();
+    let all = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok());
+    all.into_iter()
+        .find(|p| {
+            let read = |f: &str| std::fs::read_to_string(format!("/proc/{p}/{f}")).unwrap_or_default();
+            read("status").lines().any(|l| l.split_whitespace().eq(["PPid:", &own])) && read("cmdline").contains("--child\0northbound")
+        })
+}
+
 /// Answers up to what is waited for.
 struct Telnet(std::net::TcpStream);
 impl Telnet {
@@ -456,8 +607,20 @@ impl Telnet {
     }
 }
 
+/// Not one that the kernel gives to others meanwhile, which are those from 32768.
+fn free_port() -> u16 {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    loop {
+        let n = std::process::id() * 7 + N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = 20_000 + (n % 10_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            return p;
+        }
+    }
+}
+
 fn telnet() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     let t = Test::with("telnet", CONF, &["-P", &port.to_string()]);
     Telnet::new(port).until("Vty password is not set.\r\n");
     t.run("conf t;password look;enable password change;banner motd line Welcome");
@@ -593,13 +756,15 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "-f" || a == "--child") {
         return program();
     }
-    let all: [(&str, fn()); 9] = [
+    let all: [(&str, fn()); 11] = [
         ("protocols_die_alone", protocols_die_alone),
         ("configuration_goes_on_without_a_module", configuration_goes_on_without_a_module),
         ("the_rib_restarts", the_rib_restarts),
         ("the_management_restarts", the_management_restarts),
         ("the_main_process_is_killed", the_main_process_is_killed),
         ("a_check_changes_nothing", a_check_changes_nothing),
+        ("a_file_is_applied", a_file_is_applied),
+        ("northbound", northbound),
         ("telnet", telnet),
         ("snmp", snmp),
         ("signals", signals),

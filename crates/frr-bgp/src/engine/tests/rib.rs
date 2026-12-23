@@ -13,6 +13,8 @@ pub(super) struct Mock {
     tracked: Mutex<Vec<(u32, IpAddr)>>,
     pub(super) sub: Mutex<Option<Subscription>>,
     advertise: Mutex<Vec<u32>>,
+    /// Hosts, tunnel endpoints and segments of EVPN.
+    pub(super) evpn: Mutex<BTreeMap<String, String>>,
 }
 
 fn hops(g: &rib_api::NextHopGroup) -> String {
@@ -27,6 +29,9 @@ fn hops(g: &rib_api::NextHopGroup) -> String {
             }
             if let Some(v) = n.vrf {
                 s += &format!("@{}", v.0);
+            }
+            if let rib_api::Encap::Vxlan { vni, router_mac } = &n.encap {
+                s += &format!("/vni {vni} {}", nlri::octets(router_mac));
             }
             if let rib_api::Encap::Mpls(l) = &n.encap {
                 s += &format!("/{:?}", l.as_slice());
@@ -73,6 +78,30 @@ impl RibClient for Mock {
         };
         Ok(())
     }
+    fn set_flood(&self, vni: u32, vtep: IpAddr, on: bool) -> Result<(), RibClosed> {
+        self.evpn(format!("{vni} flood {vtep}"), on.then(String::new));
+        Ok(())
+    }
+    fn set_remote_mac(&self, vni: u32, mac: rib_api::Mac, ip: Option<IpAddr>, r: Option<rib_api::RemoteMac>) -> Result<(), RibClosed> {
+        let ip = ip.map_or(String::new(), |i| format!(" {i}"));
+        self.evpn(format!("{vni} {}{ip}", nlri::octets(&mac)), r.map(|r| {
+            let to = match r.dest {
+                rib_api::MacDest::Vtep(a) => a.to_string(),
+                rib_api::MacDest::Segment(e) => format!("es {}", e[9]),
+            };
+            let f = [(r.flags.sticky, " sticky"), (r.flags.gateway, " gateway"), (r.flags.router, " router")];
+            format!("{to} seq {}{}", r.seq, f.iter().filter(|x| x.0).map(|x| x.1).collect::<String>())
+        }));
+        Ok(())
+    }
+    fn set_es_vteps(&self, esi: rib_api::Esi, v: Vec<IpAddr>) -> Result<(), RibClosed> {
+        self.evpn(format!("es {}", esi[9]), (!v.is_empty()).then(|| format!("{v:?}")));
+        Ok(())
+    }
+    fn set_es_df(&self, esi: rib_api::Esi, df: bool) -> Result<(), RibClosed> {
+        self.evpn(format!("es {} df", esi[9]), Some(df.to_string()));
+        Ok(())
+    }
     fn submit(&self, b: RouteBatch) -> Result<(), RibClosed> {
         let mut f = self.fib.lock().unwrap();
         for o in b.ops() {
@@ -116,6 +145,17 @@ impl RibClient for Mock {
 }
 
 impl Mock {
+    fn evpn(&self, k: String, v: Option<String>) {
+        let mut m = self.evpn.lock().unwrap();
+        match v {
+            Some(v) => m.insert(k, v),
+            None => Some(m.remove(&k).unwrap_or_else(|| panic!("{k} was not there"))),
+        };
+    }
+    /// What it was told about EVPN: "key=value" lines.
+    pub(super) fn overlay(&self) -> String {
+        self.evpn.lock().unwrap().iter().map(|(k, v)| format!("{k}={v}\n")).collect()
+    }
     pub(super) fn get(&self, vrf: u32, p: &str) -> String {
         // The submitting thread runs behind the engine.
         std::thread::sleep(Duration::from_millis(30));

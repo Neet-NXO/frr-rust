@@ -30,6 +30,7 @@ fn modules(a: &Args) -> Vec<Box<dyn Module>> {
         Box::new(nhrp::MODULE),
         Box::new(eigrp::MODULE),
         Box::new(babel::MODULE),
+        Box::new(srte::MODULE),
     ]
 }
 

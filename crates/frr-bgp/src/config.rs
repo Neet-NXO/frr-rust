@@ -427,6 +427,120 @@ impl Default for Srv6Conf {
     }
 }
 
+/// Route targets of a VNI or, for EVPN, of a VRF. Without any the one made of
+/// AS number and VNI is used.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct EvpnTargets {
+    /// Import, export.
+    pub list: [Vec<[u8; 8]>; 2],
+    /// Also the automatic one.
+    pub auto: [bool; 2],
+    /// `*:VNI`: import from any AS.
+    pub any_as: Vec<u32>,
+}
+
+/// `vni N` in the EVPN address family.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct VniConf {
+    pub rd: Option<RouteDist>,
+    pub targets: EvpnTargets,
+    pub no_flooding: bool,
+    pub default_gw: bool,
+    pub svi_ip: bool,
+}
+
+/// `network` of the EVPN address family: a prefix route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvpnNetwork {
+    pub prefix: Prefix,
+    pub rd: RouteDist,
+    pub tag: u32,
+    pub label: u32,
+    pub esi: [u8; 10],
+    pub gateway: IpAddr,
+    pub router_mac: [u8; 6],
+    pub route_map: Option<String>,
+}
+
+/// `advertise ipv4|ipv6 unicast`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvpnAdvertise {
+    /// Keep the next hop as the gateway of the route.
+    pub gateway: bool,
+    pub route_map: Option<String>,
+}
+
+/// `dup-addr-detection`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DupDetect {
+    pub on: bool,
+    pub moves: u32,
+    /// Seconds.
+    pub time: u32,
+    /// Seconds, or 0 for ever.
+    pub freeze: Option<u32>,
+}
+
+/// `address-family l2vpn evpn`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvpnConf {
+    pub all_vni: bool,
+    pub vnis: BTreeMap<u32, VniConf>,
+    /// Automatic route targets as in RFC 8365.
+    pub autort_8365: bool,
+    pub default_gw: bool,
+    pub svi_ip: bool,
+    /// Site of origin of our MAC-VRFs.
+    pub soo: Option<[u8; 8]>,
+    pub resolve_overlay: bool,
+    /// Networks in one Ethernet A-D per segment route.
+    pub ead_fragment: usize,
+    pub ead_targets: Vec<[u8; 8]>,
+    pub ead_evi_rx: bool,
+    pub ead_evi_tx: bool,
+    pub es_l3nhg: bool,
+    pub dup: DupDetect,
+    pub no_flooding: bool,
+    /// IPv4, IPv6.
+    pub advertise: [Option<EvpnAdvertise>; 2],
+    pub default_originate: [bool; 2],
+    pub pip: bool,
+    pub pip_ip: Option<Ipv4Addr>,
+    pub pip_mac: Option<[u8; 6]>,
+    pub rd: Option<RouteDist>,
+    pub targets: EvpnTargets,
+    pub networks: Vec<EvpnNetwork>,
+}
+
+impl Default for EvpnConf {
+    fn default() -> Self {
+        EvpnConf {
+            all_vni: false,
+            vnis: BTreeMap::new(),
+            autort_8365: false,
+            default_gw: false,
+            svi_ip: false,
+            soo: None,
+            resolve_overlay: false,
+            ead_fragment: 128,
+            ead_targets: vec![],
+            ead_evi_rx: true,
+            ead_evi_tx: true,
+            es_l3nhg: true,
+            dup: DupDetect { on: true, moves: 5, time: 180, freeze: None },
+            no_flooding: false,
+            advertise: [None, None],
+            default_originate: [false; 2],
+            pip: true,
+            pip_ip: None,
+            pip_mac: None,
+            rd: None,
+            targets: Default::default(),
+            networks: vec![],
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Network {
     pub prefix: Prefix,
@@ -515,6 +629,9 @@ pub struct Instance {
     /// Templates for dynamic neighbours.
     pub groups: BTreeMap<String, PeerConf>,
     pub af: [AfConf; NFAM],
+    pub evpn: EvpnConf,
+    /// Not configured, but needed for a VRF with a VNI.
+    pub implied: bool,
     pub shutdown: bool,
     pub min_hold: u16,
     pub tos: u8,
@@ -607,6 +724,14 @@ pub struct Node {
 #[derive(Clone, Debug, Default)]
 pub struct Tree {
     pub nodes: Vec<Node>,
+    /// Hash of the start of a filter rule -> where it was put. Rules can have
+    /// moved since, but one whose hash is missing is not there.
+    rules: std::collections::HashMap<u64, u32>,
+}
+
+fn hash(s: &str) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(s)
 }
 
 type Toks<'a> = Vec<&'a str>;
@@ -620,6 +745,8 @@ fn opens_block(l: &str, depth: usize) -> bool {
     let t = toks(l);
     if depth == 0 {
         matches!(t[..], ["router", "bgp", ..] | ["route-map", ..] | ["rpki", ..] | ["vrf", _] | ["interface", ..])
+    } else if depth == 2 {
+        matches!(t[..], ["vni", _])
     } else {
         matches!(t[..], ["address-family", ..] | ["bmp", "targets", ..] | ["segment-routing", "srv6"] | ["rpki"])
     }
@@ -643,6 +770,7 @@ fn keeps_no(t: &[&str]) -> bool {
             | ["bgp", "retain", "route-target", "all"]
             | ["bmp", "stats", "send-experimental"]
             | ["srv6-only"]
+            | ["dup-addr-detection" | "advertise-pip" | "use-es-l3nhg"]
             | ["neighbor", _, "capability", "fqdn"]
             | ["neighbor", _, "capability", "link-local" | "dynamic" | "software-version", ..]
             | ["neighbor", _, "activate" | "shutdown"]
@@ -679,6 +807,7 @@ fn key_len(t: &[&str]) -> usize {
         ["bgp", "default", "local-preference", ..] => 3,
         ["bgp", "confederation", "identifier", ..] => 3,
         ["redistribute", "ospf" | "table" | "table-direct", ..] => 3,
+        ["network", _, "rd", _, "ethtag", ..] => 6,
         ["network", _, "rd", ..] => 4,
         ["network", ..] | ["redistribute", ..] => 2,
         ["mpls", "label", "global-block", ..] => 3,
@@ -689,7 +818,10 @@ fn key_len(t: &[&str]) -> usize {
         ["distance", _, p, ..] if p.contains('/') => 3,
         ["update-delay" | "advertisement-delay", ..] => 1,
         ["import", "vrf", "route-map", ..] => 3,
-        ["ip" | "ipv6", "prefix-list", _, "seq", _, ..] => 5,
+        ["ip" | "ipv6", "prefix-list" | "access-list", _, "seq", _, ..] => 5,
+        ["ip" | "ipv6", "prefix-list", _, "description", ..] | ["ip" | "ipv6", "access-list", _, "remark", ..] => 4,
+        ["access-list", _, "seq", _, ..] => 4,
+        ["access-list", _, "remark", ..] => 3,
         ["hostname", ..] => 1,
         ["set", "as-path" | "extcommunity" | "ipv6" | "ip" | "evpn" | "ipv4" | "vpnv4" | "vpnv6" | "sr-te" | "l3vpn", ..] => 3.min(t.len()),
         ["set", ..] => 2,
@@ -701,6 +833,9 @@ fn key_len(t: &[&str]) -> usize {
         ["sid", "export", ..] => 2,
         ["locator" | "encap-behavior", ..] => 1,
         ["rt" | "route-map", "vpn", ..] => 3,
+        ["rd", _] | ["flooding" | "advertise-pip", ..] => 1,
+        ["dup-addr-detection", ..] | ["mac-vrf", "soo", ..] | ["ead-es-frag", ..] => 2.min(t.len()),
+        ["advertise", "ipv4" | "ipv6", "unicast", ..] => 3,
         _ => t.len(),
     }
 }
@@ -730,7 +865,7 @@ impl Tree {
                     path.truncate(1);
                     continue;
                 }
-                "exit" => {
+                "exit" | "exit-vni" => {
                     path.pop();
                     continue;
                 }
@@ -768,6 +903,29 @@ impl Tree {
         };
         let t = toks(body);
         let depth = path.len();
+        if let (2.., ["route-target", d @ ("both" | "import" | "export"), v @ ..]) = (depth, &t[..]) {
+            // One statement for each direction and target.
+            let both = ["import", "export"];
+            let dirs = if *d == "both" { &both[..] } else { &t[1..2] };
+            if v.len() != 1 || dirs.len() != 1 {
+                if v.is_empty() && !neg {
+                    return Err("route target is missing".into());
+                }
+                let (mut done, mut last) = (v.is_empty(), Err(NOTHING.to_string()));
+                for d in dirs {
+                    for x in v {
+                        last = self.statement(path, &format!("{}route-target {d} {x}", if neg { "no " } else { "" }));
+                        done |= last.is_ok();
+                        if !neg {
+                            last.clone()?;
+                        }
+                    }
+                }
+                if !v.is_empty() {
+                    return if done { Ok(()) } else { last };
+                }
+            }
+        }
         if neg && depth == 0 && t.starts_with(&["router", "bgp"]) {
             // Without a VRF only the default instance is meant.
             let asn = t.get(2).filter(|a| !matches!(**a, "vrf" | "view" | "as-notation"));
@@ -789,7 +947,8 @@ impl Tree {
                     });
                     list.push(Node { line: format!("no {norm}"), sub: vec![] });
                 } else {
-                    let hit = |x: &Node| x.line == norm || x.line.starts_with(&format!("{norm} "));
+                    let more = format!("{norm} ");
+                    let hit = |x: &Node| x.line == norm || x.line.starts_with(&more);
                     if !list.iter().any(hit) {
                         return Err(NOTHING.into());
                     }
@@ -840,8 +999,20 @@ impl Tree {
             };
             // Repeatable neighbour statement: name first, then membership.
             let member = matches!(t[..], ["neighbor", _, "peer-group", _]);
+            // There can be very many rules.
+            let rule = (depth == 0 && matches!(t[..], ["ip" | "ipv6" | "access-list", ..])).then(|| hash(&t[..k].join(" ")));
             let node = Node { line: norm, sub: vec![] };
-            match list.iter().position(same) {
+            let at = match rule.map(|r| self.rules.get(&r)) {
+                None => self.at(path).iter().position(same),
+                Some(None) => None,
+                Some(Some(&i)) if self.nodes.get(i as usize).is_some_and(same) => Some(i as usize),
+                Some(_) => self.nodes.iter().position(same),
+            };
+            if let Some(r) = rule {
+                self.rules.insert(r, at.unwrap_or(self.nodes.len()) as u32);
+            }
+            let list = self.at(path);
+            match at {
                 // The last of these wins, so it must stay in order.
                 Some(i) if t.get(2) == Some(&"send-community") => {
                     list.remove(i);
@@ -895,6 +1066,9 @@ impl Tree {
         if global {
             return false;
         }
+        if path.len() == 3 {
+            return matches!(t, ["rd" | "flooding" | "route-target" | "advertise-default-gw" | "advertise-svi-ip" | "advertise-subnet", ..]);
+        }
         if top.starts_with("router bgp") && path.len() == 2 {
             // An address family contains only its own statements.
             return !matches!(t, ["address-family", ..] | ["bgp", "router-id" | "cluster-id", ..] | ["bmp", ..]);
@@ -909,6 +1083,9 @@ impl Tree {
                 o.push_str(&n.line);
                 o.push('\n');
                 go(o, &n.sub, d + 1);
+                if d == 2 && n.line.starts_with("vni ") {
+                    o.push_str("  exit-vni\n");
+                }
                 if d == 1 && n.line.starts_with("address-family") {
                     o.push_str(" exit-address-family\n");
                 }
@@ -1035,7 +1212,7 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
                 (None, Some(l)) => (prefix.len, l),
                 (Some(g), Some(l)) => (g, l),
             };
-            l.0.insert(seq, PrefixRule { permit: *act == "permit", prefix, ge: g, le: l2, any });
+            l.0.insert(seq, PrefixRule { permit: *act == "permit", prefix, ge: g, le: l2, any, wild: None });
         }
         ["access-list", name, rest @ ..] | ["ip" | "ipv6", "access-list", name, rest @ ..] => {
             let v6 = t[0] == "ipv6";
@@ -1044,12 +1221,43 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
                 ["seq", s, r @ ..] => (num(s)?, r),
                 r => (l.0.keys().last().map_or(5, |k| k + 5), r),
             };
-            let [act, pfx, opts @ ..] = rest else { return Err("incomplete access-list".into()) };
-            let any = *pfx == "any";
-            let prefix: Prefix = if any { "0.0.0.0/0" } else { pfx }.parse()?;
-            let max = if prefix.addr.is_ipv4() { 32 } else { 128 };
-            let le = if opts.contains(&"exact-match") { prefix.len } else { max };
-            l.0.insert(seq, PrefixRule { permit: *act == "permit", prefix, ge: prefix.len, le, any });
+            let (act, rest) = match rest {
+                ["remark", ..] => return Ok(true),
+                [act @ ("permit" | "deny"), rest @ ..] if !rest.is_empty() => (act, rest),
+                _ => return Err("incomplete access-list".into()),
+            };
+            let any = rest == ["any"];
+            let mut rule = PrefixRule { permit: *act == "permit", prefix: "0.0.0.0/0".parse()?, ge: 0, le: 128, any, wild: None };
+            match rest {
+                ["any"] => {}
+                [p, opts @ ..] if p.contains('/') => {
+                    rule.prefix = p.parse()?;
+                    rule.ge = rule.prefix.len;
+                    if opts == ["exact-match"] {
+                        rule.le = rule.prefix.len;
+                    } else if let Some(o) = opts.first() {
+                        return Err(format!("unexpected '{o}'"));
+                    }
+                }
+                [proto @ ("ip" | "ipv6"), r @ ..] => {
+                    let v6 = *proto == "ipv6" || v6;
+                    let (a, r) = Wild::parse(v6, r)?;
+                    let (m, r) = Wild::parse(v6, r)?;
+                    if let Some(o) = r.first() {
+                        return Err(format!("unexpected '{o}'"));
+                    }
+                    rule.wild = Some(Box::new((a, Some(m))));
+                }
+                r => {
+                    let host = [&["host"], r].concat();
+                    let (a, r) = Wild::parse(v6, if r.len() == 1 { &host } else { r })?;
+                    if let Some(o) = r.first() {
+                        return Err(format!("unexpected '{o}'"));
+                    }
+                    rule.wild = Some(Box::new((a, None)));
+                }
+            }
+            l.0.insert(seq, rule);
         }
         ["bgp", "as-path", "access-list", name, rest @ ..] => {
             let rest = if let ["seq", _, r @ ..] = rest { r } else { rest };
@@ -1456,6 +1664,8 @@ fn default_instance(asn: u32, vrf: Option<String>) -> Instance {
         peers: BTreeMap::new(),
         groups: BTreeMap::new(),
         af: Default::default(),
+        evpn: Default::default(),
+        implied: false,
         shutdown: false,
         min_hold: 0,
         tos: 0xc0,
@@ -1601,6 +1811,7 @@ fn compile_instance(
                     let (no, t) = if all[0] == "no" { (true, &all[1..]) } else { (false, &all[..]) };
                     if let ["neighbor", _, _, ..] = t {
                         add_nbr(Some(fam), no, t);
+                    } else if fam == Family::Evpn && compile_evpn(t, no, s, &mut i.evpn).map_err(|m| format!("'{}': {m}", s.line))? {
                     } else if let ["bgp", "retain", "route-target", "all"] = t {
                         i.af[fam as usize].drop_unwanted = no;
                     } else if !compile_af(t, fam, &mut i.af[fam as usize]).map_err(|m| format!("'{}': {m}", s.line))? {
@@ -1869,6 +2080,105 @@ pub fn unnumbered_id(interface: &str) -> IpAddr {
     // FNV-1a: the same in every process.
     let h = interface.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
     std::net::Ipv6Addr::from((0x0100u128 << 112) | h as u128).into()
+}
+
+/// An instance with default settings.
+pub fn implied_instance(asn: u32, vrf: String) -> Instance {
+    Instance { implied: true, ..default_instance(asn, Some(vrf)) }
+}
+
+fn parse_mac(s: &str) -> Result<[u8; 6], String> {
+    parse_octets(s).ok_or_else(|| format!("bad MAC address '{s}'"))
+}
+
+/// Octets in hex, separated by colons.
+pub fn parse_octets<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let v: Option<Vec<u8>> = s.split(':').map(|x| u8::from_str_radix(x, 16).ok()).collect();
+    v?.try_into().ok()
+}
+
+fn evpn_target(t: &mut EvpnTargets, dir: &str, v: &str) -> Result<(), String> {
+    let d = (dir == "export") as usize;
+    match v.strip_prefix("*:") {
+        _ if v == "auto" => t.auto[d] = true,
+        Some(n) if d == 0 => t.any_as.push(num(n)?),
+        _ => t.list[d].push(parse_ecomm(2, v).ok_or_else(|| format!("bad route target '{v}'"))?),
+    }
+    Ok(())
+}
+
+/// Statements that only the EVPN address family has.
+fn compile_evpn(t: &[&str], no: bool, n: &Node, e: &mut EvpnConf) -> Result<bool, String> {
+    let v = |f: &str| (f == "ipv6") as usize;
+    match t {
+        ["advertise-all-vni"] => e.all_vni = true,
+        ["vni", id] => {
+            let id: u32 = num(id)?;
+            if id == 0 || id > 0xff_ffff {
+                return Err("bad VNI".into());
+            }
+            let mut c = VniConf::default();
+            for s in &n.sub {
+                match toks(&s.line)[..] {
+                    ["rd", r] => c.rd = Some(r.parse()?),
+                    ["route-target", d, r] => evpn_target(&mut c.targets, d, r)?,
+                    ["flooding", x] => c.no_flooding = x == "disable",
+                    ["advertise-default-gw"] => c.default_gw = true,
+                    ["advertise-svi-ip"] => c.svi_ip = true,
+                    // Makes no difference in FRR either.
+                    ["advertise-subnet"] => {}
+                    _ => return Err(format!("unknown statement '{}'", s.line)),
+                }
+            }
+            e.vnis.insert(id, c);
+        }
+        ["autort", "rfc8365-compatible"] => e.autort_8365 = true,
+        ["advertise-default-gw"] => e.default_gw = true,
+        ["advertise-svi-ip"] => e.svi_ip = true,
+        ["mac-vrf", "soo", s] => e.soo = Some(parse_ecomm(3, s).ok_or("bad site of origin")?),
+        ["enable-resolve-overlay-index"] => e.resolve_overlay = true,
+        ["ead-es-frag", "evi-limit", n] => e.ead_fragment = num::<usize>(n)?.clamp(1, 1000),
+        ["ead-es-route-target", "export", r] => e.ead_targets.push(parse_ecomm(2, r).ok_or("bad route target")?),
+        ["use-es-l3nhg"] => e.es_l3nhg = !no,
+        ["disable-ead-evi-rx"] => e.ead_evi_rx = false,
+        ["disable-ead-evi-tx"] => e.ead_evi_tx = false,
+        ["dup-addr-detection"] => e.dup.on = !no,
+        ["dup-addr-detection", "max-moves", m, "time", s] => (e.dup.moves, e.dup.time) = (num(m)?, num(s)?),
+        ["dup-addr-detection", "freeze", "permanent"] => e.dup.freeze = Some(0),
+        ["dup-addr-detection", "freeze", s] => e.dup.freeze = Some(num(s)?),
+        ["flooding", x] => e.no_flooding = *x == "disable",
+        ["advertise", f @ ("ipv4" | "ipv6"), "unicast", o @ ..] => {
+            e.advertise[v(f)] = Some(EvpnAdvertise { gateway: o.first() == Some(&"gateway-ip"), route_map: rmap_opt(o) })
+        }
+        ["default-originate", f @ ("ipv4" | "ipv6")] => e.default_originate[v(f)] = true,
+        ["advertise-pip"] => e.pip = !no,
+        ["advertise-pip", "ip", a, o @ ..] => {
+            e.pip_ip = Some(a.parse().map_err(|_| "bad address")?);
+            if let ["mac", m] = o {
+                e.pip_mac = Some(parse_mac(m)?);
+            }
+        }
+        ["rd", r] => e.rd = Some(r.parse()?),
+        ["route-target", d, r] => evpn_target(&mut e.targets, d, r)?,
+        ["network", p, "rd", rd, "ethtag", tag, "label", l, "esi", esi, "gwip", g, "routermac", m, o @ ..] => {
+            let x = EvpnNetwork {
+                prefix: p.parse()?,
+                rd: rd.parse()?,
+                tag: num(tag)?,
+                label: num::<u32>(l).ok().filter(|l| *l <= 0xff_ffff).ok_or("bad label")?,
+                esi: if *esi == "0" { [0; 10] } else { parse_octets(esi).ok_or("bad ESI")? },
+                gateway: g.parse().map_err(|_| "bad gateway")?,
+                router_mac: parse_mac(m)?,
+                route_map: rmap_opt(o),
+            };
+            if x.prefix.addr.is_ipv6() != x.gateway.is_ipv6() {
+                return Err("prefix and gateway are of different families".into());
+            }
+            e.networks.push(x);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 fn rmap_opt(t: &[&str]) -> Option<String> {
@@ -2310,5 +2620,44 @@ route-map B permit 10
         assert_eq!(crate::wire::attr::ecomm_string(&a), "RT:65000:1");
         a.med = 6;
         assert!(!c.policies.run("A", &mut a, &mut RmCtx::default()));
+    }
+
+    #[test]
+    fn access_lists() {
+        let t = Tree::parse(
+            "access-list AL remark all kinds\naccess-list AL seq 10 permit 192.0.2.3\naccess-list AL seq 20 permit 192.0.4.0 0.0.0.255\n\
+             access-list AL seq 30 permit ip host 10.0.0.0 host 255.0.0.0\naccess-list AL seq 40 deny 10.1.0.0/16\naccess-list AL seq 50 permit 10.0.0.0/8\n\
+             ipv6 access-list A6 seq 5 permit 2001:db8::/32 exact-match\naccess-list ANY permit any\n",
+        )
+        .unwrap();
+        let (c, w) = t.compile().unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        let ok = |n: &str, p: &str| c.policies.prefix_permitted(&format!("acl:{n}"), &p.parse().unwrap());
+        for (p, want) in [
+            ("192.0.2.3/32", true), ("192.0.2.4/32", false), ("192.0.4.128/25", true), ("192.0.5.0/24", false),
+            ("10.0.0.0/8", true), ("10.1.2.0/24", false), ("10.2.0.0/16", true),
+        ] {
+            assert_eq!(ok("AL", p), want, "{p}");
+        }
+        assert!(ok("A6", "2001:db8::/32") && !ok("A6", "2001:db8::/48"));
+        assert!(ok("ANY", "192.0.2.0/24"));
+        for bad in ["permit", "permit 1.2.3.4 5", "permit 10.0.0.0/8 x", "allow any"] {
+            assert!(Tree::parse(&format!("access-list X {bad}")).unwrap().compile().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn many_filter_rules() {
+        let mut t = Tree::default();
+        let text: String = (0..30_000).map(|i| format!("ip prefix-list L{} seq {i} permit 10.{}.{}.0/24\n", i % 300, i >> 8 & 255, i & 255)).collect();
+        let start = std::time::Instant::now();
+        t.apply(&text).unwrap();
+        t.apply(&text).unwrap();
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        assert_eq!(t.to_text(), text);
+        t.apply("ip prefix-list L7 seq 7 deny any\nno ip prefix-list L3\nip prefix-list L299 seq 299 deny any").unwrap();
+        let o = t.to_text();
+        assert_eq!(o.lines().count(), 29_900);
+        assert_eq!((o.matches(" seq 299 ").count(), o.matches("L299 seq 299 deny any\n").count(), o.matches("L7 seq 7 ").count()), (1, 1, 1));
     }
 }

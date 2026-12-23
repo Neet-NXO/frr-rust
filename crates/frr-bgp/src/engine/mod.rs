@@ -6,12 +6,14 @@
 //! Because work is deferred to dirty sets, a destination that changes five
 //! times while the engine is busy is decided and advertised once.
 
+pub mod evpn;
 pub mod export;
 mod import;
 mod labels;
 mod local;
 mod monitor;
 pub mod show;
+mod show_path;
 pub mod srv6;
 mod vpn;
 #[cfg(test)]
@@ -54,6 +56,8 @@ pub const PID_EXPORT: u32 = 0x4000_0000;
 pub const PID_VPN_NETWORK: u32 = 0x40ff_ffff;
 /// Route imported from the VPN table: PID_IMPORT + destination id there.
 pub const PID_IMPORT: u32 = 0x8000_0000;
+/// Same from the EVPN table.
+pub const PID_IMPORT_EVPN: u32 = 0xc000_0000;
 
 /// Data for a session's writer. Messages may be shared between sessions.
 #[derive(Debug, Clone)]
@@ -455,6 +459,7 @@ pub struct Engine {
     stopping: bool,
     vpn: vpn::VpnState,
     srv6: srv6::State,
+    pub evpn: evpn::State,
 }
 
 pub struct Handle {
@@ -519,6 +524,7 @@ impl Engine {
             labels: Default::default(),
             vpn: Default::default(),
             srv6: Default::default(),
+            evpn: Default::default(),
         };
         (e, Handle { tx, ctl: ctl_rx })
     }
@@ -691,7 +697,8 @@ impl Engine {
         Ok(warn)
     }
 
-    fn apply(&mut self, new: Config) {
+    fn apply(&mut self, mut new: Config) {
+        self.implied(&mut new);
         let new = Arc::new(new);
         let old = std::mem::replace(&mut self.conf, new.clone());
         self.hostname = new.hostname.clone().unwrap_or_else(|| {
@@ -717,6 +724,7 @@ impl Engine {
                     self.remove_peer(id);
                 }
                 self.insts[i].conf.af = Default::default();
+                self.insts[i].conf.evpn = Default::default();
                 self.insts[i].conf.peers.clear();
                 let _ = self.ctl.send(Ctl::Listen { vrf: self.insts[i].conf.vrf.clone(), on: false });
                 self.sync_local(i);
@@ -795,6 +803,7 @@ impl Engine {
         self.sync_vrf_labels();
         self.sync_sids();
         self.sync_leaks();
+        self.evpn.stale = true;
         self.subscribe();
         self.find_neighbours();
         for v in checked {
@@ -1484,6 +1493,7 @@ impl Engine {
                 }
                 self.link_changed(ifindex);
             }
+            ev @ (RibEvent::Vni(_) | RibEvent::VniGone { .. } | RibEvent::LocalMac(_) | RibEvent::LocalMacGone { .. } | RibEvent::Segment(_) | RibEvent::SegmentGone { .. }) => self.evpn_event(ev),
             RibEvent::RouterNeighbor { ifindex, addr, up, .. } => {
                 if up {
                     self.routers.insert(ifindex, addr);
@@ -1514,6 +1524,8 @@ impl Engine {
                 self.sync_vrf_labels();
                 self.sync_sids();
                 self.sync_leaks();
+                self.evpn.stale = true;
+                self.mark();
             }
             RibEvent::VrfGone { name, .. } => {
                 self.vrfs.remove(&name);
@@ -1531,6 +1543,8 @@ impl Engine {
                 self.sync_vrf_labels();
                 self.sync_sids();
                 self.sync_leaks();
+                self.evpn.stale = true;
+                self.mark();
             }
             RibEvent::Redistribute { vrf, routes } => {
                 for i in 0..self.insts.len() {
@@ -1581,6 +1595,10 @@ impl Engine {
 
     /// An interface appeared, changed or went away.
     fn link_changed(&mut self, ifindex: u32) {
+        if self.evpn.vnis.values().any(|v| v.svi == ifindex) {
+            self.evpn.stale = true;
+            self.mark();
+        }
         let up = self.ifaces.get(&ifindex).is_some_and(|i| i.oper_up);
         for n in 0..self.nhs.list.len() {
             let e = &mut self.nhs.list[n];
@@ -1647,7 +1665,7 @@ impl Engine {
 
     /// Decide again where a next hop counts, also for routes leaked elsewhere.
     fn nh_changed(&mut self, i: usize, n: u32) {
-        self.redecide_where(i, |st, p| p.peer != LOCAL && st.get(p.attr).nh == n);
+        self.redecide_where(i, |st, p| st.get(p.attr).nh == n);
         for x in &mut self.insts {
             for tab in x.tabs.iter_mut().flatten() {
                 let hit: Vec<DestId> =
@@ -1783,9 +1801,10 @@ impl Engine {
             }
         }
         let locators = self.insts.iter().any(|i| i.conf.srv6.locator.is_some());
+        let evpn = self.conf.instances.iter().any(|i| i.evpn.all_vni);
         protos.sort_unstable();
         protos.dedup();
-        let _ = r.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, redistribute: protos, fib_results: fib, locators, ..Default::default() });
+        let _ = r.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, redistribute: protos, fib_results: fib, locators, evpn, ..Default::default() });
     }
 
     // ---- decision process ----------------------------------------------
@@ -1814,6 +1833,7 @@ impl Engine {
 
     /// Run the decision process and the update groups until nothing is pending.
     pub fn settle(&mut self, idle: bool) {
+        self.evpn_refresh();
         self.dirty_since = None;
         for _ in 0..8 {
             let mut again = false;
@@ -1836,6 +1856,37 @@ impl Engine {
         self.flush_groups(idle);
     }
 
+    /// Single-hop eBGP requires a connected next hop.
+    fn needs_connected(&self, p: PeerId) -> bool {
+        self.peers[p as usize].as_ref().is_some_and(|p| {
+            p.kind == PeerKind::Ebgp && p.conf.ebgp_multihop.is_none() && p.conf.ttl_security.is_none() && !p.conf.disable_connected_check
+                && !self.insts[p.inst].conf.no_connected_check
+        })
+    }
+
+    /// Can the path be used, and how far away is the next hop?
+    fn usable(&self, f: Family, p: &Path, nh: u32, from: PeerId, need_conn: bool) -> (bool, u32) {
+        let nhs = &self.nhs.list;
+        match nhs.get(nh as usize) {
+            _ if f.flowspec() || f == Family::LinkState => (true, 0),
+            // VPN routes are passed on whether or not we could use them.
+            n if f.vpn() && p.peer != LOCAL => (true, n.map_or(0, |n| n.metric)),
+            // Endpoints of tunnels can be anywhere.
+            Some(n) if f == Family::Evpn => (n.ok, n.metric),
+            // Through a gateway in the VRF itself.
+            _ if p.peer == LOCAL && p.path_id >= PID_IMPORT_EVPN && self.store.get(p.attr).nh != NO_NH => {
+                nhs.get(self.store.get(p.attr).nh as usize).map_or((false, 0), |n| (n.ok, n.metric))
+            }
+            Some(n) if n.ok && p.peer == LOCAL && p.path_id >= PID_IMPORT => {
+                let a = &self.store.get(p.attr).attrs;
+                let ok = a.label == 0 || attr::srv6_service(a).is_some() || self.label_path(n, from, a.has(attr::F_GRE));
+                (ok, n.metric)
+            }
+            Some(n) => (n.ok && (n.connected || !need_conn), n.metric),
+            None => (false, 0),
+        }
+    }
+
     fn decide(&mut self, i: usize, f: Family) {
         let mut tab = self.insts[i].tabs[f as usize].take().unwrap();
         let dirty = std::mem::take(&mut tab.dirty);
@@ -1844,6 +1895,8 @@ impl Engine {
         let max = (af.max_paths.unwrap_or(1), af.max_paths_ibgp.unwrap_or(1));
         let vpn_src = matches!(f, Family::V4Unicast | Family::V6Unicast) && self.exports(i, f);
         let vpn_dst = f.vpn() && conf.vrf.is_none() && self.insts.iter().any(|x| self.imports(x, f));
+        let evpn_src = self.evpn_exports(i, f);
+        let evpn_dst = f == Family::Evpn && self.evpn.inst == Some(i);
         let to_fib = self.fib_tx.is_some()
             && matches!(f, Family::V4Unicast | Family::V6Unicast)
             && self.insts[i].vrf_ready
@@ -1851,32 +1904,15 @@ impl Engine {
         let mut leaks = vec![];
         let mut multi = vec![];
         let infos: Vec<PeerInfo> = self.peers.iter().map(|p| p.as_ref().map_or(decision::LOCAL_PEER, |p| p.info())).collect();
-        // Single-hop eBGP requires a connected next hop.
-        let need_conn: Vec<bool> = self.peers.iter().map(|p| p.as_ref().is_some_and(|p| {
-            p.kind == PeerKind::Ebgp && p.conf.ebgp_multihop.is_none() && p.conf.ttl_security.is_none() && !p.conf.disable_connected_check
-                && !conf.no_connected_check
-        })).collect();
-        let nhs = &self.nhs.list;
+        let need_conn: Vec<bool> = (0..self.peers.len()).map(|p| self.needs_connected(p as PeerId)).collect();
         let peers = |p: PeerId| infos[p as usize];
-        let nexthop = |p: &Path, e: &crate::store::Entry, from: PeerId| {
-            match nhs.get(e.nh as usize) {
-                _ if f.flowspec() || f == Family::LinkState => (true, 0),
-                // VPN routes are passed on whether or not we could use them.
-                n if f.vpn() && p.peer != LOCAL => (true, n.map_or(0, |n| n.metric)),
-                Some(n) if n.ok && p.peer == LOCAL && p.path_id >= PID_IMPORT => {
-                    let a = &self.store.get(p.attr).attrs;
-                    let ok = a.label == 0 || attr::srv6_service(a).is_some() || self.label_path(n, from, a.has(attr::F_GRE));
-                    (ok, n.metric)
-                }
-                Some(n) => (n.ok && (n.connected || !need_conn[from as usize]), n.metric),
-                None => (false, 0),
-            }
-        };
+        let nexthop = |p: &Path, e: &crate::store::Entry, from: PeerId| self.usable(f, p, e.nh, from, need_conn[from as usize]);
         // Destination being decided, for the lookups below.
         let cur: std::cell::Cell<(DestId, Option<Prefix>)> = Default::default();
         let origins = std::mem::take(&mut tab.origin);
         let origin = |p: &Path| origins.get(&(cur.get().0, p.path_id)).copied();
         let distance = |p: &Path| self.distance(i, f, cur.get().1, p, origin(p).map_or(p.peer, |o| o.1));
+        let mac = |a: &Attrs| evpn::rank(a, &|e| self.evpn.segs.contains_key(e));
         let cx = decision::Ctx {
             conf,
             store: &self.store,
@@ -1885,6 +1921,7 @@ impl Engine {
             origin: &origin,
             distance: &distance,
             equal_cluster: af.equal_cluster,
+            mac: (f == Family::Evpn).then_some(&mac),
         };
         let mut changes: Vec<DestId> = Vec::with_capacity(if to_fib { dirty.len() } else { 0 });
         let mut relabel = vec![];
@@ -1913,7 +1950,7 @@ impl Engine {
             }
             let changed = touched || best != was;
             // Leaking is about all paths, not only the selected ones.
-            if vpn_src || vpn_dst {
+            if vpn_src || vpn_dst || evpn_src || evpn_dst {
                 leaks.push(d);
             }
             if changed && tab.watch & crate::bmp::LOC_RIB != 0 {
@@ -1965,6 +2002,12 @@ impl Engine {
         }
         if vpn_dst {
             self.leak_import(i, f, &leaks);
+        }
+        if evpn_src {
+            self.evpn_export(i, f, &leaks);
+        }
+        if evpn_dst {
+            self.evpn_decided(i, &leaks);
         }
         self.mark();
     }
@@ -2072,11 +2115,15 @@ impl Engine {
             };
             Some(n)
         };
-        let mut hops = vec![hop(&a)?];
-        for p in tab.t.paths(d).iter().filter(|p| p.flags & P_MULTIPATH != 0) {
-            hops.push(hop(&self.store.get(p.attr).attrs)?);
+        let mut hops = vec![];
+        let more = tab.t.paths(d).iter().filter(|p| p.flags & P_MULTIPATH != 0).map(|p| &self.store.get(p.attr).attrs);
+        for a in std::iter::once(&a).chain(more) {
+            match &a.x().overlay {
+                Some(o) => hops.extend(self.overlay_hops(i, a.nexthop, o).into_iter().filter(|h| !hops.contains(h)).collect::<Vec<_>>()),
+                None => hops.push(hop(a)?),
+            }
         }
-        if hops.len() > 1 {
+        if hops.len() > 1 && a.x().overlay.is_none() {
             self.weigh(conf.bandwidth, tab, d, b, &mut hops);
         }
         let mut r = RouteAttrs::new(NextHopGroup::new(hops, multihop), dist);
@@ -2159,6 +2206,7 @@ impl Engine {
 
     fn tick(&mut self) {
         self.sweep_labels();
+        self.evpn_tick();
         let now = Instant::now();
         let ids: Vec<PeerId> = self.live_peers().map(|p| p.id).collect();
         for id in ids {

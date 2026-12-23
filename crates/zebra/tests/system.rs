@@ -776,6 +776,54 @@ fn policies_and_backup() {
     via("via 10.0.1.2 dev a0");
 }
 
+/// A policy given by segments goes where our own label table sends the first of them.
+#[test]
+fn policy_by_labels() {
+    if !isolate() || !have_mpls() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    conf(&h, "interface a0\n mpls enable\ninterface b0\n mpls enable");
+    let end: std::net::IpAddr = "9.9.9.9".parse().unwrap();
+    let to = |a: &str, out: &[u32]| {
+        let n = NextHop::gateway(a.parse().unwrap());
+        LabelAction::Forward(NextHopGroup::new(vec![n.with_encap(Encap::Mpls(Labels::new(out).unwrap()))], false))
+    };
+    let (igp, _r) = client(&h, Proto::Isis);
+    let (te, ev) = client(&h, Proto::SrTe);
+    let (c, _e) = bgp(&h);
+    let path = |l: &[u32]| NextHopGroup::new(vec![NextHop::labels(Labels::new(l).unwrap())], false);
+    let state = |what: &str, want: bool| event(&ev, what, |e| *e == RibEvent::Policy { color: 7, endpoint: end, up: want });
+    te.set_policy(7, end, Some(path(&[16050, 16060]))).unwrap();
+    te.set_label(1111, Some(LabelAction::Forward(path(&[16050, 16060])))).unwrap();
+    state("not usable yet", false);
+    let mut b = RouteBatch::new(VrfId::DEFAULT);
+    let a = b.attrs(RouteAttrs::new(NextHopGroup::new(vec![NextHop { color: 7, ..NextHop::gateway(end) }], true), 20));
+    b.add(p("20.0.0.0/8"), a);
+    c.submit(b).unwrap();
+    igp.set_label(16050, Some(to("10.0.1.2", &[17050]))).unwrap();
+    state("usable", true);
+    let route = |what: &'static str| eventually(what, || ip("route show 20.0.0.0/8").replace("  ", " ").contains(what));
+    let label = |what: &'static str| eventually(what, || ip("-f mpls route show").lines().any(|l| l.starts_with("1111 ") && l.contains(what)));
+    route("encap mpls 17050/16060 via 10.0.1.2 dev a0");
+    label("as to 17050/16060 via inet 10.0.1.2 dev a0");
+    // Another way, where the neighbor is the one that the first label means.
+    igp.set_label(16050, Some(to("10.0.2.2", &[Labels::IMPLICIT_NULL]))).unwrap();
+    route("encap mpls 16060 via 10.0.2.2 dev b0");
+    label("as to 16060 via inet 10.0.2.2 dev b0");
+    // Another path, which leads to itself.
+    te.set_policy(7, end, Some(path(&[1111]))).unwrap();
+    state("through the binding label", true);
+    te.set_label(1111, Some(LabelAction::Forward(path(&[1111])))).unwrap();
+    state("a circle", false);
+    te.set_policy(7, end, Some(path(&[16050]))).unwrap();
+    state("one segment", true);
+    igp.set_label(16050, None).unwrap();
+    state("the segment is gone", false);
+    eventually("no route", || !ip("route").contains("20.0.0.0/8"));
+}
+
 /// A protocol that restarts keeps its routes, without the kernel noticing.
 #[test]
 fn routes_survive_a_protocol_restart() {

@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 use testnet::*;
 
 struct Router {
@@ -99,7 +100,7 @@ exit
         );
         Router::start(ns, &conf)
     };
-    let (a, _b) = (start(a, 1), start(b, 2));
+    let (a, b) = (start(a, 1), start(b, 2));
     let bfd = || {
         a.show("show bfd peers brief")
             .lines()
@@ -127,12 +128,73 @@ exit
 
     // Each comes back after it was killed, without the route ever being gone.
     for name in ["ldp", "rip", "bfd"] {
+        let events = || b.show("show bfd peers counters").lines().filter(|l| l.contains("Session ")).collect::<String>();
         let old = a.child(name).unwrap_or_else(|| panic!("no process {name}"));
+        let seen = events();
         sh(&format!("kill -9 {old}")).unwrap();
         eventually("a new process", 10, || {
             a.child(name).is_some_and(|p| p != old)
         });
-        assert!(name == "bfd" || route(), "{name}");
+        assert!(route(), "{name}");
         eventually(name, 40, || bfd() && ldp() && route());
+        if name == "bfd" {
+            // Longer than the detection time.
+            std::thread::sleep(Duration::from_secs(2));
+            assert_eq!(events(), seen, "the neighbor has noticed");
+        }
     }
+}
+
+/// The process of BFD is killed. Neither FRR on the other side nor our own
+/// protocols see a session go down, with authentication or without.
+#[test]
+fn bfd_goes_on_after_a_crash() {
+    if !available() || !has_frr() {
+        return;
+    }
+    let (a, b) = (Ns::new("a"), Ns::new("b"));
+    link((&a, "eth0", "10.0.0.1/24"), (&b, "eth0", "10.0.0.2/24"));
+    a.sh("ip addr add 10.0.1.1/24 dev eth0");
+    b.sh("ip addr add 10.0.1.2/24 dev eth0");
+    let keys = "key chain k\n key 1\n  key-string secret\n  cryptographic-algorithm hmac-sha-1\n exit\nexit\n";
+    let auth = "  authentication key-chain k\n  authentication algorithm meticulous\n";
+    let ours = format!(
+        "{keys}interface eth0\n ip rip bfd\nexit\nrouter rip\n network 10.0.0.0/8\nexit
+bfd\n peer 10.0.1.2 local-address 10.0.1.1 interface eth0\n{auth} exit\nexit\n"
+    );
+    let theirs = format!(
+        "{keys}router rip\n network 10.0.0.0/8\nexit
+bfd\n peer 10.0.0.1 interface eth0\n exit\n peer 10.0.1.1 local-address 10.0.1.2 interface eth0\n{auth} exit\nexit\n"
+    );
+    let frr = Frr::start(&b, &["mgmtd", "bfdd", "ripd"], &theirs);
+    let a = Router::start(a, &ours);
+    let up = |t: &str| t.matches("Status: up").count();
+    let ours = || a.show("show bfd peers");
+    let theirs = || frr.vtysh(&["show bfd peers"]);
+    eventually("both sessions", 40, || up(&ours()) == 2 && up(&theirs()) == 2);
+    // Until the intervals have been agreed on.
+    std::thread::sleep(Duration::from_secs(3));
+    let part = |t: &str, what: &str| {
+        let mut v: Vec<String> = t.lines().filter(|l| l.contains(what)).map(|l| l.trim().to_string()).collect();
+        v.sort();
+        v
+    };
+    let events = || part(&frr.vtysh(&["show bfd peers counters"]), "Session ");
+    let before = (part(&ours(), "ID: "), part(&theirs(), "ID: "), events());
+
+    let old = a.child("bfd").unwrap();
+    sh(&format!("kill -9 {old}")).unwrap();
+    eventually("a new process", 10, || a.child("bfd").is_some_and(|p| p != old));
+    // Also after the time in which all sessions have to be back.
+    let end = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < end {
+        assert_eq!(up(&theirs()), 2, "{}", theirs());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!((part(&ours(), "ID: "), part(&theirs(), "ID: "), events()), before);
+    assert_eq!(up(&ours()), 2);
+    let t = a.show("show bfd peers counters");
+    assert_eq!(part(&t, "Session down events: 0").len(), 2, "{t}");
+    let log = std::fs::read_to_string(a.dir.join("log")).unwrap();
+    assert!(log.contains("going on with 2 sessions"), "{log}");
 }

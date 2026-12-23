@@ -6,7 +6,8 @@
 frr（主进程：守护）
 ├─ frr-mgmt    vtysh、配置、提交与回滚
 ├─ frr-zebra   接口、地址、VRF、内核路由
-└─ frr-<协议>  每个协议一个
+├─ frr-<协议>  每个协议一个
+└─ frr-northbound  NETCONF 与 gRPC，仅在使用 -M 时启动
 ```
 
 主进程还持有所有监听套接字，因此某个子进程重启期间，发往它的连接会等待，不会被拒绝。
@@ -67,6 +68,22 @@ OSPF、OSPFv3、IS-IS 提供 OSPF-MIB、OSPFV3-MIB、ISIS-MIB 及其通知，只
 
 `tools/interop_lfa.py` 在与 FRR 混合的组网中断开链路并检查丢包（需要带 MPLS 的内核，见 `tools/vm.sh`）。FRR 10.7.1 自身的问题不计入结果：使用远程 LFA 时，断链后其 isisd 会崩溃；其 ospfd 在拓扑变化后丢失备份路径的标签。
 
+## NETCONF 与 gRPC
+
+默认关闭。`frr -M netconf` 打开 NETCONF，`frr -M grpc` 在 127.0.0.1:50051 打开 gRPC（`-M grpc:端口`、`-M grpc:地址:端口` 可改），两者可同时使用。
+
+NETCONF 经 OpenSSH 使用，在 `sshd_config` 中加入：
+
+```
+Subsystem netconf /usr/bin/vtysh --netconf
+```
+
+登录的用户需要是 root 或属于 `frrvty` 组。gRPC 与原版一样既不加密也不验证身份，不要在不可信的网络上开放。
+
+程序用文件接管整份配置时可用 `configuration apply FILE [since 校验和] [check|confirmed 秒数]`，要么全部生效，要么不变。
+
+支持范围和限制见 `crates/northbound/README.md`。
+
 ## 只检查，不生效
 
 `configure private` 里的 `commit check`、`configuration check FILE` 和 `frr -C` 另起一个进程，在独立的网络命名空间里运行全部模块并应用这份配置，因此每条语句由真正执行它的代码判断，进程结束后不留痕迹。命名空间里没有真实的接口和邻居，只在运行时才能发现的问题（例如端口被占用）查不出来。
@@ -87,7 +104,3 @@ OSPF、OSPFv3、IS-IS 提供 OSPF-MIB、OSPFV3-MIB、ISIS-MIB 及其通知，只
 `tools/frr.service` 用 `-r -g 120` 启动：整个程序重启期间内核继续转发，协议恢复后再接管路由。
 
 模块没有配置时不开套接字、不建表。
-
-## 尚未实现
-
-NETCONF/gRPC 等 YANG 接口。各协议的 MIB 见各自的 README。

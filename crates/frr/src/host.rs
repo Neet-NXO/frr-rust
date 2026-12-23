@@ -657,13 +657,24 @@ impl Host {
         }
     }
 
+    /// Go back to a configuration after some time. If that is still to come for an
+    /// earlier change, it will be the configuration from before that one.
     pub fn set_confirm(&self, c: Option<(Duration, String)>) -> bool {
-        let new = c.map(|(d, s)| (SystemTime::now() + d, s));
-        self.keep_confirm(&new);
-        let old = std::mem::replace(&mut *lock(&self.confirm), new);
+        let mut confirm = lock(&self.confirm);
+        let old = confirm.take();
+        *confirm = c.map(|(d, s)| (SystemTime::now() + d, old.as_ref().map_or(s, |o| o.1.clone())));
+        self.keep_confirm(&confirm);
+        drop(confirm);
         // To look at the time again.
         let _ = lock(&self.tx).send(Event::Wake);
         old.is_some()
+    }
+
+    /// Go back at once. None if there is nothing to go back to.
+    pub fn cancel_confirm(&self) -> Option<Vec<String>> {
+        let (_, old) = lock(&self.confirm).take()?;
+        self.keep_confirm(&None);
+        Some(self.replace(&old))
     }
 
     // ---- for the command line ----

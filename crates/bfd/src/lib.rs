@@ -10,6 +10,7 @@ mod manager;
 pub mod packet;
 pub mod session;
 mod show;
+mod store;
 
 pub use manager::Manager;
 
