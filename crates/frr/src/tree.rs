@@ -1,0 +1,288 @@
+//! A configuration as a tree: merging what the modules report, printing, and
+//! the difference between two.
+
+use module_api::config::{parse, ConfigLine, Cursor, Section};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Node {
+    pub line: String,
+    /// Set if the statement opens a section.
+    pub section: Option<Section>,
+    pub sub: Vec<Node>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tree {
+    pub top: Vec<Node>,
+}
+
+/// `interface eth0` and `interface eth0 vrf RED` are the same section.
+fn key(line: &str, s: Option<Section>) -> &str {
+    match s {
+        Some(Section::Interface) => line.split(" vrf ").next().unwrap_or(line),
+        _ => line,
+    }
+}
+
+/// Position of a top-level statement in the output. Definitions come before their use.
+fn rank(n: &Node) -> u32 {
+    use Section::*;
+    if let Some(s) = n.section {
+        return match s {
+            Vrf => 20,
+            Interface => 30,
+            Pseudowire => 31,
+            NexthopGroup => 32,
+            KeyChain => 33,
+            RouteMap => 60,
+            PbrMap => 61,
+            Rpki => 65,
+            Bfd => 66,
+            SegmentRouting => 67,
+            LineVty => 90,
+            _ => 70,
+        };
+    }
+    let w: Vec<&str> = n.line.trim_start_matches("no ").split(' ').collect();
+    match w[..] {
+        ["frr", ..] => 0,
+        ["hostname" | "domainname" | "service" | "log" | "password" | "enable" | "banner", ..] => 1,
+        ["debug", ..] => 2,
+        ["ip" | "ipv6", "forwarding" | "nht" | "router-id", ..] | ["router-id", ..] => 10,
+        ["ip" | "ipv6", "route" | "mroute", ..] => 40,
+        ["ip" | "ipv6", "prefix-list", ..] | ["access-list" | "mac", ..] | ["ipv6", "access-list", ..] => 50,
+        ["bgp", ..] => 51,
+        _ => 12,
+    }
+}
+
+impl Tree {
+    pub fn parse(text: &str) -> Tree {
+        let mut t = Tree::default();
+        t.merge(text);
+        t
+    }
+
+    /// Add a configuration. Statements that are there already are not repeated.
+    pub fn merge(&mut self, text: &str) {
+        let mut c = Cursor::default();
+        for l in text.lines() {
+            let Some(l) = c.feed(l) else { continue };
+            let opens = (c.path().len() > l.path.len()).then(|| c.section());
+            self.put(&l, opens);
+        }
+    }
+
+    pub fn add(&mut self, l: &ConfigLine) {
+        let mut c = Cursor::default();
+        l.path.iter().for_each(|p| drop(c.feed(&p.1)));
+        c.feed(&l.line);
+        let opens = (c.path().len() > l.path.len()).then(|| c.section());
+        self.put(l, opens);
+    }
+
+    fn put(&mut self, l: &ConfigLine, opens: Option<Section>) {
+        let mut list = &mut self.top;
+        for (s, head) in l.path.iter() {
+            let i = place(list, head, Some(*s));
+            list = &mut list[i].sub;
+        }
+        place(list, &l.line, opens);
+    }
+
+    pub fn render(&self) -> String {
+        let mut top: Vec<&Node> = self.top.iter().collect();
+        top.sort_by_key(|n| rank(n));
+        let mut s = String::from("!\n");
+        let mut last = None;
+        for n in top {
+            let r = rank(n);
+            if last.is_some_and(|l| l != r) {
+                s.push_str("!\n");
+            }
+            write(&mut s, n, 0);
+            if n.section.is_some() {
+                s.push_str("!\n");
+                last = None;
+            } else {
+                last = Some(r);
+            }
+        }
+        if last.is_some() {
+            s.push_str("!\n");
+        }
+        s
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.top.is_empty()
+    }
+
+    /// Statements that turn `self` into `new`: first what goes, then what comes.
+    ///
+    /// The host does not know which statements replace each other. With
+    /// `replace`, a statement that seems to be replaced (only the last word
+    /// differs) is not negated first, which spares neighbours a restart. If that
+    /// was wrong the result differs from `new`, and a second round without
+    /// `replace` sets it right.
+    pub fn diff(&self, new: &Tree, replace: bool) -> Vec<ConfigLine> {
+        let (mut gone, mut come) = (vec![], vec![]);
+        differ(&self.top, &new.top, &mut vec![], replace, &mut gone, &mut come);
+        gone.append(&mut come);
+        gone
+    }
+}
+
+fn place(list: &mut Vec<Node>, line: &str, section: Option<Section>) -> usize {
+    match list.iter().position(|n| key(&n.line, n.section) == key(line, section)) {
+        Some(i) => {
+            if line.len() > list[i].line.len() {
+                list[i].line = line.into();
+            }
+            list[i].section = list[i].section.or(section);
+            i
+        }
+        None => {
+            list.push(Node { line: line.into(), section, sub: vec![] });
+            list.len() - 1
+        }
+    }
+}
+
+fn write(s: &mut String, n: &Node, depth: usize) {
+    let indent = " ".repeat(depth);
+    s.push_str(&indent);
+    s.push_str(&n.line);
+    s.push('\n');
+    if let Some(sec) = n.section {
+        n.sub.iter().for_each(|c| write(s, c, depth + 1));
+        s.push_str(&indent);
+        s.push_str(sec.end());
+        s.push('\n');
+    }
+}
+
+fn negate(l: &str) -> String {
+    l.strip_prefix("no ").map_or_else(|| format!("no {l}"), str::to_string)
+}
+
+/// Sections that cannot be removed with `no`, or whose removal would do more
+/// than take back the configuration.
+fn emptied_only(n: &Node) -> bool {
+    match n.section {
+        Some(Section::BgpAf | Section::LdpAf | Section::LineVty) => true,
+        // `no interface` deletes virtual interfaces from the system.
+        Some(Section::Interface) => !n.sub.iter().any(|l| l.line.starts_with("type ")),
+        _ => false,
+    }
+}
+
+type Path = Vec<(Section, Arc<str>)>;
+
+fn differ(old: &[Node], new: &[Node], path: &mut Path, replace: bool, gone: &mut Vec<ConfigLine>, come: &mut Vec<ConfigLine>) {
+    let at = |path: &Path, line: String| ConfigLine { path: path.as_slice().into(), line };
+    let head = |l: &str| l.rsplit_once(' ').map(|x| x.0.to_string());
+    let find = |l: &[Node], n: &Node| l.iter().position(|m| key(&m.line, m.section) == key(&n.line, n.section));
+    for n in old {
+        let kept = find(new, n);
+        match (n.section, kept) {
+            (Some(s), k) if k.is_some() || emptied_only(n) => {
+                path.push((s, n.line.as_str().into()));
+                let sub = k.map_or(&[][..], |k| &new[k].sub);
+                differ(&n.sub, sub, path, replace, gone, come);
+                path.pop();
+            }
+            (_, Some(_)) => {}
+            (None, None) if replace && new.iter().any(|m| head(&m.line).is_some_and(|h| head(&n.line) == Some(h)) && find(old, m).is_none()) => {}
+            (_, None) => gone.push(at(path, negate(&n.line))),
+        }
+    }
+    for n in new {
+        if find(old, n).is_some_and(|i| n.section.is_none() || old[i].line == n.line) {
+            continue;
+        }
+        let known = find(old, n).is_some();
+        come.push(at(path, n.line.clone()));
+        if let (Some(s), false) = (n.section, known) {
+            path.push((s, n.line.as_str().into()));
+            differ(&[], &n.sub, path, replace, gone, come);
+            path.pop();
+        }
+    }
+}
+
+/// The statements of a text with their line numbers.
+pub fn numbered(text: &str) -> (Vec<ConfigLine>, Vec<usize>) {
+    let mut c = Cursor::default();
+    text.lines().enumerate().filter_map(|(i, l)| Some((c.feed(l)?, i + 1))).unzip()
+}
+
+pub fn lines(t: &Tree) -> Vec<ConfigLine> {
+    parse(&t.render())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "router bgp 1
+ neighbor 10.0.0.1 remote-as 2
+ address-family ipv4 unicast
+  network 1.0.0.0/8
+  network 2.0.0.0/8
+ exit-address-family
+exit
+interface eth0
+ mtu 1500
+ ip address 10.0.0.2/24
+exit
+hostname a
+";
+
+    #[test]
+    fn merges_and_sorts() {
+        let mut t = Tree::parse(A);
+        t.merge("interface eth0 vrf RED\n ip ospf cost 5\n mtu 1500\nexit\nip prefix-list P seq 5 permit any\n");
+        t.merge("ip prefix-list P seq 5 permit any\nhostname a");
+        assert_eq!(t.render(), "!
+hostname a
+!
+interface eth0 vrf RED
+ mtu 1500
+ ip address 10.0.0.2/24
+ ip ospf cost 5
+exit
+!
+ip prefix-list P seq 5 permit any
+!
+router bgp 1
+ neighbor 10.0.0.1 remote-as 2
+ address-family ipv4 unicast
+  network 1.0.0.0/8
+  network 2.0.0.0/8
+ exit-address-family
+exit
+!
+");
+        assert_eq!(Tree::parse(&t.render()).render(), t.render());
+    }
+
+    #[test]
+    fn difference() {
+        let show = |v: Vec<ConfigLine>| v.iter().map(|l| l.path.iter().map(|p| &*p.1).chain([l.line.as_str()]).collect::<Vec<_>>().join(" > ")).collect::<Vec<_>>();
+        let (a, b) = (Tree::parse(A), Tree::parse("router bgp 1\n neighbor 10.0.0.1 remote-as 3\n address-family ipv4 unicast\n  network 1.0.0.0/8\nexit\nrouter ospf\n network 0.0.0.0/0 area 0\n"));
+        assert_eq!(show(a.diff(&b, true)), [
+            "router bgp 1 > address-family ipv4 unicast > no network 2.0.0.0/8",
+            "interface eth0 > no mtu 1500",
+            "interface eth0 > no ip address 10.0.0.2/24",
+            "no hostname a",
+            "router bgp 1 > neighbor 10.0.0.1 remote-as 3",
+            "router ospf",
+            "router ospf > network 0.0.0.0/0 area 0",
+        ]);
+        assert_eq!(show(a.diff(&b, false))[0], "router bgp 1 > no neighbor 10.0.0.1 remote-as 2");
+        assert_eq!(show(Tree::parse("no ip forwarding").diff(&Tree::default(), true)), ["ip forwarding"]);
+        assert!(a.diff(&a, true).is_empty());
+    }
+}

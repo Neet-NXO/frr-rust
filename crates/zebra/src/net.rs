@@ -297,6 +297,15 @@ pub fn parse_route(b: &[u8]) -> Option<KRoute> {
     Some(r)
 }
 
+/// Label and protocol of an MPLS route.
+pub fn parse_label_route(b: &[u8]) -> Option<(u32, u8)> {
+    if b.len() < 12 || b[0] != nl::AF_MPLS {
+        return None;
+    }
+    let l = Attrs::after(b, 12).find(|a| a.0 == libc::RTA_DST)?.1;
+    Some((u32::from_be_bytes(l.try_into().ok()?) >> 12, b[5]))
+}
+
 /// A next hop object in the kernel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KNexthop {

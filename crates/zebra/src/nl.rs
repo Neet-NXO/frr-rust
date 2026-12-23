@@ -24,6 +24,9 @@ pub const RTA_NH_ID: u16 = 30;
 pub const RTNH_F_ONLINK: u32 = 4;
 pub const RTM_F_CLONED: u32 = 0x200;
 
+/// Next hop objects insist on this.
+const NLA_F_NESTED: u16 = 0x8000;
+
 pub const AF_MPLS: u8 = 28;
 const NDA_NH_ID: u16 = 13;
 
@@ -435,7 +438,7 @@ pub fn put_encap(m: &mut MsgBuf, type_attr: u16, attr: u16, e: &Encap) {
         Encap::None | Encap::Vxlan { .. } => {}
         Encap::Mpls(l) => {
             m.attr(type_attr, &1u16.to_ne_bytes());
-            m.nest(attr, |m| m.attr(1, &label_bytes(l.as_slice())));
+            m.nest(attr | NLA_F_NESTED, |m| m.attr(1, &label_bytes(l.as_slice())));
         }
         Encap::Srv6(s) => {
             let s = s.as_slice();
@@ -445,14 +448,18 @@ pub fn put_encap(m: &mut MsgBuf, type_attr: u16, attr: u16, e: &Encap) {
             b.extend([0, 2 * n, 4, n - 1, n - 1, 0, 0, 0]);
             s.iter().rev().for_each(|a| b.extend(a.octets()));
             m.attr(type_attr, &5u16.to_ne_bytes());
-            m.nest(attr, |m| m.attr(1, &b));
+            m.nest(attr | NLA_F_NESTED, |m| m.attr(1, &b));
         }
     }
 }
 
+pub fn label_msg(proto: u8) -> [u8; 12] {
+    [AF_MPLS, 20, 0, 0, libc::RT_TABLE_MAIN, proto, 0, libc::RTN_UNICAST, 0, 0, 0, 0]
+}
+
 /// Start a route for an incoming MPLS label.
 pub fn begin_label(m: &mut MsgBuf, seq: u32, add: bool, label: u32, proto: u8) {
-    let b = [AF_MPLS, 20, 0, 0, libc::RT_TABLE_MAIN, proto, 0, if add { libc::RTN_UNICAST } else { 0 }, 0, 0, 0, 0];
+    let b = label_msg(proto);
     let (ty, flags) = if add { (libc::RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE) } else { (libc::RTM_DELROUTE, 0) };
     m.begin(ty, flags, seq, &b);
     m.attr(libc::RTA_DST, &label_bytes(&[label]));
