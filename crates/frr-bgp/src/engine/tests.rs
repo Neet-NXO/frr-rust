@@ -14,6 +14,7 @@ use Family::*;
 
 mod bfd;
 mod features;
+mod labels;
 mod monitor;
 mod families;
 mod options;

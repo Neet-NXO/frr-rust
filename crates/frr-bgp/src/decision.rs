@@ -233,6 +233,8 @@ pub fn select(cx: &Ctx, paths: &[Path], current: Option<usize>, max: (u16, u16),
                     && (c.peer_type_relax || x.peer.ebgp == b.peer.ebgp)
                     && major(cx, x, &b).0 == Ordering::Equal
                     && x.e.attrs.nexthop != b.e.attrs.nexthop
+                    // Labeled and unlabeled paths do not mix.
+                    && (x.s.attrs.label == 0) == (b.s.attrs.label == 0)
                     && (c.multipath_relax || c.aspath_ignore || same_path(x.m, b.m, b.peer.ebgp))
                     && (!cx.equal_cluster || b.peer.ebgp || x.s.attrs.x().cluster.len() == b.s.attrs.x().cluster.len())
             })
