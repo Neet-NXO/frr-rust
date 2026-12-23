@@ -55,6 +55,7 @@ pub fn read(s: &Store, routes: bool) -> Node {
     bfd(&mut root, &json("show bfd peers json"), &json("show bfd peers counters json"));
     isis(&mut root, &json("show isis vrf all neighbor detail json"), &text("show isis vrf all hostname"));
     vrrp(&mut root, &json("show vrrp json"));
+    policies(&mut root, &text("show sr-te policy detail"));
     for n in &names {
         rip(&mut root, n, &text(&format!("show ip rip vrf {n}")), &text(&format!("show ip rip vrf {n} status")));
         ripng(&mut root, n, &text(&format!("show ipv6 ripng vrf {n}")), &text(&format!("show ipv6 ripng vrf {n} status")));
@@ -398,6 +399,30 @@ fn vrrp(root: &mut Node, j: &Value) {
     }
 }
 
+/// `Endpoint: A  Color: C ...` and, below it, the paths: `* Preference: P  Name: N ...`.
+fn policies(root: &mut Node, text: &str) {
+    let mut policy = None;
+    for l in text.lines() {
+        let (best, l) = l.trim().strip_prefix('*').map_or((false, l), |l| (true, l));
+        let words: Vec<(&str, &str)> = l.split("  ").filter_map(|w| w.trim().split_once(':')).map(|(k, v)| (k, v.trim())).collect();
+        let get = |k: &str| words.iter().find(|w| w.0 == k).map(|w| w.1).filter(|v| !v.is_empty());
+        if let (Some(e), Some(c)) = (get("Endpoint"), get("Color")) {
+            policy = Some((c.to_string(), e.to_string()));
+            let mut top = At::top(root).down("frr-pathd:pathd/srte");
+            top.entry("policy", &[c, e]).set("is-operational", get("Status") == Some("Active"));
+        } else if let (Some((c, e)), Some(p)) = (&policy, get("Preference")) {
+            let mut top = At::top(root).down("frr-pathd:pathd/srte");
+            let mut policy = top.entry("policy", &[c, e]);
+            let mut path = policy.entry("candidate-path", &[p]);
+            path.set("is-best-candidate-path", best);
+            // Those that a controller has made are not in the configuration.
+            if let (Some("PCEP"), Some(n), Some(t)) = (get("Protocol-Origin"), get("Name"), get("Type")) {
+                path.set("name", n).set("protocol-origin", "pcep").set("type", t);
+            }
+        }
+    }
+}
+
 /// The time of day at which something was that is so long ago: `[N day(s) ]H:M:S`.
 fn since(t: &str) -> Option<String> {
     let mut ago = 0;
@@ -519,6 +544,10 @@ mod tests {
             "vrf     : default\nLevel  System ID      Dynamic Hostname\n1      0000.0000.0002 b\n2      0000.0000.0002 b\n",
         );
         vrrp(&mut r, &j(r#"[{"vrid":5,"interface":"eth0","v4":{"interface":"","primaryAddress":"10.0.0.1","status":"Master","effectivePriority":100,"masterAdverInterval":100,"skewTime":60,"stats":{"adverTx":7,"adverRx":0,"garpTx":1,"transitions":2}},"v6":{"primaryAddress":"::","status":"Initialize","stats":{}}}]"#));
+        policies(
+            &mut r,
+            "\nEndpoint: 1.1.1.1  Color: 1  Name:   BSID: 1111  Status: Active\n  * Preference: 100  Name: a  Type: explicit  Segment-List: L  Protocol-Origin: Local\n    Preference: 50  Name: b  Type: dynamic  Segment-List: (created by PCE)  Protocol-Origin: PCEP\n\nEndpoint: 2001:db8::9  Color: 2  Name: n  BSID: -  Status: Inactive\n\n",
+        );
         rip(&mut r, "default", "     Network            Next Hop         Metric From            Tag Time\nC(i) 10.0.0.0/24        0.0.0.0               1 self              0\n", "    Gateway          BadPackets BadRoutes  Distance Last Update\n    10.0.0.2                  0         3       120    00:00:24\n  Distance: (default is 120)\n");
         ripng(
             &mut r,
@@ -544,6 +573,8 @@ mod tests {
         assert_eq!(at("//bad-routes-rcvd"), "3 2");
         assert_eq!(at("/frr-ripngd:ripngd//route/interface"), "eth0");
         assert_eq!(at("//zif-type"), "frr-zebra:zif-veth");
+        assert_eq!(at("//srte/policy/is-operational"), "true false");
+        assert_eq!(at("//policy[color='1']/candidate-path/is-best-candidate-path | //candidate-path/protocol-origin"), "false pcep true");
         assert_eq!(at("//v4/state | //v4/counter/tx/advertisement"), "Master 7");
         // With and without keys, from a tree to text and back again.
         assert_eq!(at("//lan-adjacency-sid/value"), "15000");

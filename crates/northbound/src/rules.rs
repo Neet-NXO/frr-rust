@@ -48,6 +48,10 @@ pub enum Conv {
     Prefix6,
     Prefix,
     Number,
+    /// `0x0000000f`.
+    Hex,
+    /// `10` or `1.500000` for a decimal64.
+    Decimal,
     /// Neither an address nor a prefix.
     Name,
 }
@@ -300,6 +304,8 @@ fn convert(c: &str) -> Result<Conv, String> {
         "pfx6" => Conv::Prefix6,
         "pfx" => Conv::Prefix,
         "num" => Conv::Number,
+        "hex" => Conv::Hex,
+        "dec" => Conv::Decimal,
         "name" => Conv::Name,
         _ if c.starts_with('+') => Conv::Front(c[1..].into()),
         _ if number(c, 'x').is_some() => Conv::Mul(number(c, 'x').unwrap_or(1)),

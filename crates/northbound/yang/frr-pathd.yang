@@ -1,0 +1,201 @@
+module frr-pathd {
+  yang-version 1.1;
+  namespace "http://frrouting.org/yang/pathd";
+  prefix frr-pathd;
+
+  import ietf-inet-types { prefix inet; }
+  import ietf-routing-types { prefix rt; }
+
+  description
+    "Segment lists and policies of SR-TE (RFC 9256). Written for this program: nodes have
+     the names, places and types that clients of FRR's module of this name expect.";
+
+  revision 2018-11-06 { description "The revision that FRR 10.7.1 announces."; }
+
+  typedef label-name {
+    description "What an operator calls something.";
+    type string { length "1..64"; }
+  }
+
+  typedef source-protocol {
+    description "How something came to be here (RFC 9256, 2.3).";
+    type enumeration {
+      enum pcep { value 1; }
+      enum bgp { value 2; }
+      enum local { value 3; description "By configuration."; }
+    }
+  }
+
+  typedef source-name {
+    description "Who made it: `config`, or address and port of a controller.";
+    type string { length "1..64"; }
+  }
+
+  typedef metric {
+    description "Metrics by their numbers in PCEP (RFC 5440, 7.8, and later ones).";
+    type enumeration {
+        enum igp { value 1; } enum te { value 2; } enum hc { value 3; } enum abc { value 4; }
+        enum lmll { value 5; } enum cigp { value 6; } enum cte { value 7; } enum pigp { value 8; }
+        enum pte { value 9; } enum phc { value 10; } enum msd { value 11; } enum pd { value 12; }
+        enum pdv { value 13; } enum pl { value 14; } enum ppd { value 15; } enum ppdv { value 16; }
+        enum ppl { value 17; } enum nap { value 18; } enum nlp { value 19; } enum dc { value 20; }
+        enum bnc { value 21; }
+    }
+  }
+
+  typedef function {
+    description "Objective functions by their numbers in PCEP (RFC 5541 and later ones).";
+    type enumeration {
+        enum mcp { value 1; } enum mlp { value 2; } enum mbp { value 3; } enum mbc { value 4; }
+        enum mll { value 5; } enum mcc { value 6; } enum spt { value 7; } enum mct { value 8; }
+        enum mplp { value 9; } enum mup { value 10; } enum mrup { value 11; } enum mtd { value 12; }
+        enum mbn { value 13; } enum mctd { value 14; } enum msl { value 15; } enum mss { value 16; }
+        enum msn { value 17; }
+    }
+  }
+
+  typedef amount {
+    description "A number that PCEP carries in floating point.";
+    type decimal64 { fraction-digits 6; }
+  }
+
+  grouping source {
+    description "Where an object is from.";
+    leaf protocol-origin { type source-protocol; mandatory true; }
+    leaf originator { type source-name; mandatory true; }
+  }
+
+  grouping necessity {
+    description "Whether a path that does not satisfy this is of any use.";
+    leaf required { type boolean; default true; }
+  }
+
+  container pathd {
+    description "The daemon that has the policies.";
+    container srte {
+      description "Traffic engineering by segment routing.";
+
+      list segment-list {
+        key name;
+        description "Segments that make up a path, in the order of their index.";
+        leaf name { type label-name; }
+        uses source;
+        list segment {
+          key index;
+          description "One segment: a label, or what to look up in the topology for it.";
+          leaf index { type uint32; }
+          leaf sid-value { type rt:mpls-label; description "The label."; }
+          container nai {
+            presence "The segment is told by a node or an adjacency.";
+            description "Node or adjacency (RFC 8664, 4.3.2).";
+            leaf type {
+              mandatory true;
+              description "Which of the other leaves there are.";
+              type enumeration {
+                enum ipv4_node { value 1; }
+                enum ipv6_node { value 2; }
+                enum ipv4_adjacency { value 3; }
+                enum ipv6_adjacency { value 4; }
+                enum ipv4_unnumbered_adjacency { value 5; }
+                enum ipv4_local_iface { value 7; }
+                enum ipv6_local_iface { value 8; }
+                enum ipv4_algo { value 9; }
+                enum ipv6_algo { value 10; }
+              }
+            }
+            leaf local-address { type inet:ip-address; mandatory true; }
+            leaf local-prefix-len {
+              when "contains(../type, '_local_iface') or contains(../type, '_algo')";
+              type uint8;
+              mandatory true;
+            }
+            leaf local-interface {
+              when "contains(../type, '_local_iface') or ../type = 'ipv4_unnumbered_adjacency'";
+              type uint32;
+              mandatory true;
+              description "Index of the interface.";
+            }
+            leaf remote-address {
+              when "contains(../type, '_adjacency')";
+              type inet:ip-address;
+              mandatory true;
+            }
+            leaf remote-interface {
+              when "../type = 'ipv4_unnumbered_adjacency'";
+              type uint32;
+              mandatory true;
+            }
+            leaf algorithm {
+              when "contains(../type, '_algo')";
+              type uint8;
+              mandatory true;
+              description "Algorithm of the prefix segment.";
+            }
+          }
+        }
+      }
+
+      list policy {
+        key "color endpoint";
+        unique name;
+        description "A policy and the paths it can take.";
+        leaf color { type uint32; }
+        leaf endpoint { type inet:ip-address; }
+        leaf name { type label-name; }
+        leaf binding-sid { type rt:mpls-label; description "The label that leads into the policy."; }
+        leaf is-operational { config false; type boolean; description "Packets can take it."; }
+        list candidate-path {
+          key preference;
+          unique name;
+          description "The valid one with the highest preference is taken.";
+          leaf preference { type uint32; }
+          leaf name { type label-name; mandatory true; }
+          leaf is-best-candidate-path { config false; type boolean; description "The one that is taken."; }
+          uses source;
+          leaf discriminator { config false; type uint32; description "Tells it from others of the same source."; }
+          leaf type {
+            mandatory true;
+            description "Its segments are given, or a controller computes them.";
+            type enumeration {
+              enum explicit { value 1; }
+              enum dynamic { value 2; }
+            }
+          }
+          leaf segment-list-name {
+            type leafref { path "../../../segment-list/name"; }
+            description "The segments of an explicit path.";
+          }
+          container constraints {
+            when "../type = 'dynamic'";
+            description "What the controller is asked for.";
+            container bandwidth {
+              presence "There is a wish for bandwidth.";
+              uses necessity;
+              leaf value { type amount; mandatory true; }
+            }
+            container affinity {
+              description "Bits of the administrative groups of links.";
+              leaf exclude-any { type uint32; }
+              leaf include-any { type uint32; }
+              leaf include-all { type uint32; }
+            }
+            list metrics {
+              key type;
+              description "Metrics to keep low, to stay below, or to be told.";
+              leaf type { type metric; }
+              uses necessity;
+              leaf is-bound { type boolean; description "The value is an upper limit."; }
+              leaf is-computed { type boolean; description "The controller shall tell the value."; }
+              leaf value { type amount; mandatory true; }
+            }
+            container objective-function {
+              presence "There is a wish for what to optimize.";
+              uses necessity;
+              leaf type { type function; mandatory true; }
+            }
+          }
+        }
+      }
+    }
+  }
+}
