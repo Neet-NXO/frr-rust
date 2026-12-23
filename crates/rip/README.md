@@ -16,6 +16,16 @@ RIP（RFC 1058、2453、2082）和 RIPng（RFC 2080），对照 FRR 10.7.1 的 r
 
 与 FRR 不同之处：来源不在本链路上的报文不计入邻居表；RIP 的 MD5 防重放允许序号为 0 的报文，这样没有时钟的邻居重启后不会被拒绝。
 
+## SNMP
+
+RIPv2-MIB（RFC 1724），只含默认 VRF。与 FRR 的不同：
+
+- 只列出启用了 RIP 的接口，索引是接口自己的地址（FRR 列出所有接口，索引是网段地址）。
+- 状态列为 active（1），FRR 为 2；没有认证时为 noAuthentication（1），FRR 为 0。
+- `rip2IfStatSentUpdates` 按 MIB 只数触发更新，FRR 数全部更新。
+- 邻居表索引中的 domain 按 MIB 为两个字节。
+- `rip2PeerLastUpdate` 与 FRR 一样没有。
+
 ## 测试
 
 ```

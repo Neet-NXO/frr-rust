@@ -4,7 +4,7 @@
 use filter::Filters;
 use isis::conf::{compile, SCHEMA};
 use isis::engine::{Engine, Out};
-use isis::lfa::RemoteLabels;
+use ldp_api::RemoteLabels;
 use rib_api::*;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::net::IpAddr;
@@ -171,7 +171,7 @@ impl Net {
                     for (pq, p) in want {
                         let hops = self.nodes[i].e.circuits.values().flat_map(|c| c.adjs.values()).flat_map(|a| a.says.addrs4.iter().map(|x| IpAddr::V4(*x)).chain(a.says.addrs6.iter().map(|x| IpAddr::V6(*x))));
                         let r = RemoteLabels { label: 50000 + 100 * pq.octets()[3] as u32, hops: hops.map(|a| (a, 3)).collect() };
-                        self.nodes[i].e.remote_labels(pq, p, Some(r));
+                        self.nodes[i].e.remote_labels((pq, p), Some(r));
                     }
                 }
                 Out::Trap(t) => self.nodes[i].traps.push(t),

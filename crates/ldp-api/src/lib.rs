@@ -1,4 +1,5 @@
-//! LDP-IGP synchronization (RFC 5443, RFC 6138).
+//! What IGPs need from LDP: synchronization (RFC 5443, RFC 6138) and the labels of
+//! distant routers for remote loop-free alternates (RFC 7490).
 //!
 //! An IGP with `mpls ldp-sync` advertises the highest metric for a link until LDP
 //! has exchanged labels on it, so that no labeled traffic is sent into a hole.
@@ -13,7 +14,36 @@
 //! reported, there is no synchronization: LDP is not running there. As FRR does,
 //! stop waiting after the configured hold time.
 
+//!
+//! For the labels, say which ones with [`LdpSync::remote_labels`]. LDP has a
+//! targeted session with each of these routers for as long as somebody asks.
+
 pub mod ipc;
+
+use rib_api::Prefix;
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr};
+
+/// The address of a distant router and a prefix that it has a label for.
+pub type Tunnel = (Ipv4Addr, Prefix);
+
+/// How to get a packet to a distant router, and from there to the prefix.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteLabels {
+    /// Its label for the prefix.
+    pub label: u32,
+    /// Addresses of our neighbours, and the label that each has for the way to it.
+    pub hops: Vec<(IpAddr, u32)>,
+}
+
+/// Gets what is new about a tunnel: the labels, or that they are gone.
+pub type TunnelSink = Box<dyn Fn(Tunnel, Option<RemoteLabels>) + Send + Sync>;
+
+/// Somebody who wants to know labels, until this is dropped.
+pub trait Asking: Send + Sync {
+    /// All that is wanted from now on. What is known of it already comes at once.
+    fn want(&self, all: BTreeSet<Tunnel>);
+}
 
 /// Registered by the LDP module in the services. Using it does not start LDP.
 pub trait LdpSync: Send + Sync {
@@ -21,4 +51,8 @@ pub trait LdpSync: Send + Sync {
     /// change, with the ifindex and whether it is. `sink` must not block and must
     /// not call this service. Ends when the result is dropped.
     fn watch(&self, sink: Box<dyn Fn(u32, bool) + Send + Sync>) -> Box<dyn Send + Sync>;
+
+    /// Calls `sink` for the tunnels that are wanted later, under the same
+    /// conditions.
+    fn remote_labels(&self, sink: TunnelSink) -> Box<dyn Asking>;
 }

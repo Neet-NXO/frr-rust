@@ -1,6 +1,6 @@
 [package]
 name = "ldp-api"
-description = "What IGPs learn from LDP: whether labels have been exchanged on an interface (RFC 5443)"
+description = "What IGPs learn from LDP: whether labels have been exchanged on an interface (RFC 5443), and labels of distant routers (RFC 7490)"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

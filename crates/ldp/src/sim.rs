@@ -4,6 +4,7 @@ use crate::config::Config;
 use crate::engine::*;
 use crate::packet::{self, LabelOp};
 use filter::Filters;
+use ldp_api::{RemoteLabels, Tunnel};
 use module_api::config::parse;
 use rib_api::*;
 use std::collections::{BTreeMap, VecDeque};
@@ -19,6 +20,7 @@ struct Node {
     fecs: BTreeMap<Prefix, Vec<FecLabel>>,
     cross: BTreeMap<u32, LabelAction>,
     syncs: BTreeMap<u32, bool>,
+    remote: BTreeMap<Tunnel, RemoteLabels>,
     keys: BTreeMap<IpAddr, String>,
 }
 
@@ -100,6 +102,7 @@ impl Net {
                 fecs: BTreeMap::new(),
                 cross: BTreeMap::new(),
                 syncs: BTreeMap::new(),
+                remote: BTreeMap::new(),
                 keys: BTreeMap::new(),
             });
             for (ifindex, link, there) in [(1, r - 1, r > 1), (2, r, r < n)] {
@@ -274,6 +277,8 @@ impl Net {
             Out::Fec(p, l) if l.is_empty() => drop(self.nodes[i].fecs.remove(&p)),
             Out::Fec(p, l) => drop(self.nodes[i].fecs.insert(p, l)),
             Out::Sync { ifindex, up } => drop(self.nodes[i].syncs.insert(ifindex, up)),
+            Out::Remote(t, Some(l)) => drop(self.nodes[i].remote.insert(t, l)),
+            Out::Remote(t, None) => assert!(self.nodes[i].remote.remove(&t).is_some()),
         }
     }
 
@@ -578,6 +583,45 @@ fn targeted_sessions() {
     assert!(!n.up(1, 3) && n.ldp(3).nbrs.len() == 1);
 }
 
+/// What an IGP needs for a remote loop-free alternate.
+#[test]
+fn labels_of_distant_routers() {
+    let accept = "\n address-family ipv4\n  discovery targeted-hello accept";
+    let mut n = Net::row(5, |r| basic(r) + if r == 4 { accept } else { "" });
+    n.run(12);
+    let (t, own): (Tunnel, Tunnel) = ((id(4), pfx("5.5.5.5/32")), (id(4), pfx("4.4.4.4/32")));
+    // Router 3 does not want to talk to us.
+    n.nodes[0]
+        .ldp
+        .set_remote([t, own, (id(3), t.1)].into(), n.now);
+    n.collect(0);
+    n.run(20);
+    assert!(n.up(1, 4) && !n.up(1, 3));
+    let label = |n: &Net, r: u8, p: &str| n.ldp(r).bindings()[&pfx(p)].local.unwrap();
+    // Router 2 with all its addresses.
+    let first = label(&n, 2, "4.4.4.4/32");
+    let want = RemoteLabels {
+        label: label(&n, 4, "5.5.5.5/32"),
+        hops: vec![(ip("10.0.1.2"), first), (ip("10.0.2.2"), first)],
+    };
+    assert_eq!(n.nodes[0].remote.get(&t), Some(&want));
+    assert_eq!(n.nodes[0].remote[&own].label, Labels::IMPLICIT_NULL);
+    assert_eq!(n.nodes[0].remote.len(), 2);
+    // The way to it is gone, and with it the first label.
+    n.cut.push(1);
+    n.run(60);
+    assert!(n.nodes[0].remote.is_empty());
+    n.cut.clear();
+    n.run(60);
+    assert_eq!(n.nodes[0].remote.len(), 2);
+    // Nobody needs the session any more.
+    n.nodes[0].ldp.set_remote([].into(), n.now);
+    n.collect(0);
+    assert!(!n.up(1, 4) && n.ldp(1).targets.is_empty());
+    n.run(100);
+    assert!(n.ldp(4).targets.is_empty() && n.ldp(4).nbrs.len() == 2);
+}
+
 #[test]
 fn pseudowires() {
     let pw = |peer: u8, extra: &str| {
@@ -651,4 +695,57 @@ fn garbage() {
     }
     n.run(300);
     assert!(n.up(1, 2));
+}
+
+#[test]
+fn mib() {
+    use module_api::snmp::Value::{self, *};
+    let mut n = Net::row(3, basic);
+    // We are a second old.
+    let start = n.now - Duration::from_secs(1);
+    n.run(12);
+    let walk = |n: &Net, r: u8| {
+        let mut o = proto_rt::mib::Objects::default();
+        n.ldp(r).mib(start, n.now, &mut o);
+        o.0
+    };
+    /// The columns of a row.
+    fn row(o: &BTreeMap<Vec<u32>, Value>, entry: &[u32], index: &[u32]) -> Vec<Value> {
+        let at = entry.len();
+        let here = |k: &Vec<u32>| k.starts_with(entry) && k[at + 1..] == *index;
+        o.iter().filter(|(k, _)| here(k)).map(|v| v.1.clone()).collect()
+    }
+    let o = walk(&n, 2);
+    assert_eq!(o[&vec![1, 1, 1, 0]], OctetString(vec![2, 2, 2, 2]));
+    assert_eq!(o[&vec![1, 2, 1, 0]], TimeTicks(100));
+    let us = [2, 2, 2, 2, 0, 0, 1];
+    let entity = row(&o, &[1, 2, 3, 1], &us);
+    assert_eq!(entity.len(), 23);
+    assert_eq!(entity[0], OctetString(vec![2, 2, 2, 2, 0, 0]));
+    assert_eq!((&entity[5], &entity[8], &entity[9]), (&Gauge32(646), &Gauge32(180), &Gauge32(15)));
+    assert_eq!(row(&o, &[1, 2, 4, 1], &us), vec![Counter32(0); 13]);
+    let to = |r: u32| [&us[..], &[r, r, r, r, 0, 0]].concat();
+    let peer = |r: u8| vec![OctetString(vec![r, r, r, r, 0, 0]), Integer(2), Integer(0), Integer(1), OctetString(vec![r; 4])];
+    assert_eq!([row(&o, &[1, 3, 2, 1], &to(1)), row(&o, &[1, 3, 2, 1], &to(3))], [peer(1), peer(3)]);
+    let s = [1, 3].map(|r| row(&o, &[1, 3, 3, 1], &to(r)));
+    // Operational; the one with the higher address is active.
+    assert_eq!([&s[0][1], &s[0][2], &s[1][1], &s[1][2]], [&Integer(5), &Integer(2), &Integer(5), &Integer(3)]);
+    assert!(matches!((&s[0][0], &s[0][4]), (TimeTicks(100..=1300), Integer(16000..=18000))), "{s:?}");
+    assert_eq!((&s[0][5], &s[0][6]), (&Gauge32(180), &Gauge32(4096)));
+    let adj = row(&o, &[1, 3, 5, 1, 1], &[&to(3)[..], &[1]].concat());
+    assert!(adj[0] == Gauge32(1) && matches!(adj[1], Integer(900..=1500)) && adj[2..] == [Gauge32(15), Integer(1)], "{adj:?}");
+    // A neighbor is lost.
+    n.cut = vec![2];
+    n.run(200);
+    n.configure(2, &format!("{}\n interface eth3", basic(2)));
+    let o = walk(&n, 2);
+    assert!(row(&o, &[1, 3, 3, 1], &to(3)).is_empty() && row(&o, &[1, 3, 5, 1, 1], &[&to(3)[..], &[1]].concat()).is_empty());
+    assert_eq!(o[&vec![1, 2, 1, 0]], TimeTicks(21300));
+    // Another one says goodbye.
+    n.configure(1, "no mpls ldp");
+    let o = walk(&n, 2);
+    let mut stats = vec![Counter32(0); 13];
+    stats[11] = Counter32(1);
+    assert_eq!(row(&o, &[1, 2, 4, 1], &us), stats);
+    assert_eq!(row(&o, &[1, 3, 3, 1], &to(1))[1], Integer(1), "its hello is still valid");
 }

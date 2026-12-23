@@ -18,7 +18,7 @@ pub enum Out {
     Send { ifindex: u32, dst: [u8; 6], pdu: Vec<u8> },
     Routes(RouteBatch),
     /// Find out the labels that these routers have for these prefixes.
-    Remote(BTreeSet<(Ipv4Addr, Prefix)>),
+    Remote(BTreeSet<ldp_api::Tunnel>),
     Labels(Vec<(u32, Option<LabelAction>)>),
     /// Ranges of labels, by their start and size.
     Reserve(u32, u32),
@@ -271,9 +271,9 @@ pub struct Engine {
     pub rib_dirty: bool,
     pub sr: crate::sr::Sr,
     /// Labels of remote routers, from LDP.
-    pub remote: BTreeMap<(Ipv4Addr, Prefix), crate::lfa::RemoteLabels>,
+    pub remote: BTreeMap<ldp_api::Tunnel, ldp_api::RemoteLabels>,
     /// What LDP was asked for.
-    pub(crate) asked: BTreeSet<(Ipv4Addr, Prefix)>,
+    pub(crate) asked: BTreeSet<ldp_api::Tunnel>,
     pub started: Ms,
     /// Number of the latest circuit.
     next_num: u32,
