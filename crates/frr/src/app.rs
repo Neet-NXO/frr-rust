@@ -31,9 +31,11 @@ if it dies. Command line: vtysh
   -P PORTS   offer the command line to telnet on these ports, for example
              2600,2601; `frr` stands for those of all of FRR's daemons
   -A ADDR    address for -P (default 127.0.0.1)
-  -M WHAT    offer the configuration and the state as YANG data; can be repeated:
-             `netconf`, for `vtysh --netconf`, or `grpc[:[ADDR:]PORT]` (default
-             127.0.0.1:50051), which asks nobody who they are
+  -M WHAT    offer an interface to other programs; can be repeated:
+             `netconf`, for `vtysh --netconf`, and `grpc[:[ADDR:]PORT]` (default
+             127.0.0.1:50051): configuration and state as YANG data;
+             `ospfapi[:[ADDR:]PORT]` (default 127.0.0.1:2607): the database of
+             OSPFv2, for clients of FRR's OSPF API. Only netconf asks who they are
   -l         list the modules
   -C         check the configuration file, change nothing, and exit
 
@@ -52,6 +54,8 @@ pub struct Args {
     pub telnet: Vec<SocketAddr>,
     netconf: bool,
     grpc: Option<SocketAddr>,
+    /// Where to offer the OSPF API.
+    pub ospf_api: Option<SocketAddr>,
     list: bool,
     check: bool,
     /// Try what comes on standard input.
@@ -72,6 +76,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         telnet: vec![],
         netconf: false,
         grpc: None,
+        ospf_api: None,
         list: false,
         check: false,
         check_child: false,
@@ -93,7 +98,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "-A" => addr = v()?.parse().map_err(|_| "-A needs an IP address")?,
             "-M" => match v()?.as_str() {
                 "netconf" => a.netconf = true,
-                w => a.grpc = Some(grpc(w)?),
+                w if w.starts_with("ospfapi") => a.ospf_api = Some(address(w, "ospfapi", 2607)?),
+                w => a.grpc = Some(address(w, "grpc", 50051)?),
             },
             "-l" => a.list = true,
             "-C" | "--dryrun" => a.check = true,
@@ -117,15 +123,15 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(a)
 }
 
-/// The address in `grpc[:[ADDR:]PORT]`.
-fn grpc(w: &str) -> Result<SocketAddr, String> {
+/// The address in `NAME[:[ADDR:]PORT]`.
+fn address(w: &str, name: &str, port: u16) -> Result<SocketAddr, String> {
     let local = |port| SocketAddr::from(([127, 0, 0, 1], port));
-    let at = match w.strip_prefix("grpc") {
-        Some("") => Some(local(50051)),
+    let at = match w.strip_prefix(name) {
+        Some("") => Some(local(port)),
         Some(r) => r.strip_prefix(':').and_then(|r| r.parse().map(local).or_else(|_| r.parse()).ok()),
         None => None,
     };
-    at.filter(|a| a.port() != 0).ok_or_else(|| "-M needs netconf or grpc[:[ADDR:]PORT]".into())
+    at.filter(|a| a.port() != 0).ok_or_else(|| "-M needs netconf, grpc[:[ADDR:]PORT] or ospfapi[:[ADDR:]PORT]".into())
 }
 
 /// The whole program. `modules` in the order in which they start, `core` first.
@@ -324,6 +330,10 @@ mod tests {
         assert!(t("-P frr").unwrap().contains(&"127.0.0.1:2605".parse().unwrap()));
         let m = |a: &str| parse(a.split(' ').map(str::to_string)).map(|a| (a.netconf, a.grpc.map(|a| a.to_string())));
         assert_eq!(m("-M netconf -M grpc").unwrap(), (true, Some("127.0.0.1:50051".into())));
+        let o = |a: &str| parse(a.split(' ').map(str::to_string)).map(|a| a.ospf_api.map(|a| a.to_string()));
+        assert_eq!(o("-M ospfapi").unwrap(), Some("127.0.0.1:2607".into()));
+        assert_eq!(o("-M ospfapi:10.0.0.1:99").unwrap(), Some("10.0.0.1:99".into()));
+        assert!(o("-M ospfapi:x").is_err() && o("-M ospfapix").is_err());
         assert_eq!(m("-M grpc:99").unwrap(), (false, Some("127.0.0.1:99".into())));
         assert_eq!(m("-M grpc:[::1]:99").unwrap(), (false, Some("[::1]:99".into())));
         assert!(m("-M grpc:0").is_err() && m("-M x").is_err() && m("-M grpcx").is_err());

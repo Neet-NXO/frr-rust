@@ -41,6 +41,7 @@ pub struct Node {
     pub traps: Vec<module_api::snmp::Trap>,
     /// What it lets others know, by level or area.
     pub teds: BTreeMap<u32, Option<ted_api::Topology>>,
+    pub api: ospf::api::Server,
     /// Routes from before a restart.
     pub stale: BTreeSet<Prefix>,
 }
@@ -90,7 +91,7 @@ impl Net {
         let mut e = Engine::new(self.v3, VrfId::DEFAULT, self.now, 1_700_000_000_000, 1000 + i as u64);
         e.set_auto_rid(0x01010101 * (i as u32 + 1));
         self.nodes.push(Node {
-            name: format!("r{}", i + 1), e, conf: String::new(), fib: BTreeMap::new(), links: BTreeMap::new(), groups: BTreeSet::new(), bfd: BTreeMap::new(), labels: BTreeMap::new(), traps: vec![], teds: BTreeMap::new(),
+            name: format!("r{}", i + 1), e, conf: String::new(), fib: BTreeMap::new(), links: BTreeMap::new(), groups: BTreeSet::new(), bfd: BTreeMap::new(), labels: BTreeMap::new(), traps: vec![], teds: BTreeMap::new(), api: Default::default(),
             stale: BTreeSet::new(),
         });
         self.configure(i, conf);
@@ -218,6 +219,7 @@ impl Net {
                 Out::Reserve(a, n) => self.nodes[i].e.sr_reserved(a, n),
                 Out::Release(..) => {}
                 Out::Ted(a, t) => drop(self.nodes[i].teds.insert(a, t)),
+                Out::Api(e) => self.nodes[i].api.event(e),
                 Out::Trap(t) => self.nodes[i].traps.push(t),
                 Out::Labels(v) => {
                     for (l, a) in v {
