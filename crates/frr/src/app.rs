@@ -1,7 +1,7 @@
 //! The command line options, and what each kind of process does.
 
 use crate::child::{self, ServiceDef};
-use crate::guard::{self, Env, Guard, MGMT};
+use crate::guard::{self, Env, Guard, Listen, MGMT};
 use crate::host::{notify, Options, Processes};
 use crate::{check, core, logging, server, telnet, Host};
 use module_api::{error, info, Module};
@@ -10,6 +10,9 @@ use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+/// The process that speaks NETCONF and gRPC.
+const NORTHBOUND: &str = "northbound";
 
 const USAGE: &str = "\
 Usage: frr [options]
@@ -28,6 +31,9 @@ if it dies. Command line: vtysh
   -P PORTS   offer the command line to telnet on these ports, for example
              2600,2601; `frr` stands for those of all of FRR's daemons
   -A ADDR    address for -P (default 127.0.0.1)
+  -M WHAT    offer the configuration and the state as YANG data; can be repeated:
+             `netconf`, for `vtysh --netconf`, or `grpc[:[ADDR:]PORT]` (default
+             127.0.0.1:50051), which asks nobody who they are
   -l         list the modules
   -C         check the configuration file, change nothing, and exit
 
@@ -44,6 +50,8 @@ pub struct Args {
     without: Vec<String>,
     /// Where the command line answers to telnet.
     pub telnet: Vec<SocketAddr>,
+    netconf: bool,
+    grpc: Option<SocketAddr>,
     list: bool,
     check: bool,
     /// Try what comes on standard input.
@@ -62,6 +70,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         retain: false,
         without: vec![],
         telnet: vec![],
+        netconf: false,
+        grpc: None,
         list: false,
         check: false,
         check_child: false,
@@ -81,6 +91,10 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "-x" => a.without.push(v()?),
             "-P" => ports = telnet::ports(&v()?)?,
             "-A" => addr = v()?.parse().map_err(|_| "-A needs an IP address")?,
+            "-M" => match v()?.as_str() {
+                "netconf" => a.netconf = true,
+                w => a.grpc = Some(grpc(w)?),
+            },
             "-l" => a.list = true,
             "-C" | "--dryrun" => a.check = true,
             "--check" => a.check_child = true,
@@ -101,6 +115,17 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         a.run_dir = d;
     }
     Ok(a)
+}
+
+/// The address in `grpc[:[ADDR:]PORT]`.
+fn grpc(w: &str) -> Result<SocketAddr, String> {
+    let local = |port| SocketAddr::from(([127, 0, 0, 1], port));
+    let at = match w.strip_prefix("grpc") {
+        Some("") => Some(local(50051)),
+        Some(r) => r.strip_prefix(':').and_then(|r| r.parse().map(local).or_else(|_| r.parse()).ok()),
+        None => None,
+    };
+    at.filter(|a| a.port() != 0).ok_or_else(|| "-M needs netconf or grpc[:[ADDR:]PORT]".into())
 }
 
 /// The whole program. `modules` in the order in which they start, `core` first.
@@ -140,6 +165,9 @@ pub fn main(modules: impl Fn(&Args) -> Vec<Box<dyn Module>>, services: &'static 
             if name == MGMT {
                 module_api::context::set_process_name("mgmt");
                 run_management(&a, all, env)
+            } else if name == NORTHBOUND {
+                module_api::context::set_process_name(NORTHBOUND);
+                run_northbound(&a, env)
             } else if let Some(m) = all.into_iter().find(|m| m.name() == name) {
                 module_api::context::set_process_name(m.name());
                 child::run(m, env, services)
@@ -173,10 +201,51 @@ fn title(name: &str) {
 }
 
 fn run_guard(a: &Args, all: &[Box<dyn Module>], services: &[ServiceDef]) -> Result<(), String> {
-    let modules: Vec<String> = all.iter().map(|m| m.name()).filter(|n| *n != core::NAME).map(str::to_string).collect();
+    let mut modules: Vec<String> = all.iter().map(|m| m.name()).filter(|n| *n != core::NAME).map(str::to_string).collect();
     let services = services.iter().filter(|s| modules.iter().any(|m| m == s.owner)).map(|s| (s.name.into(), s.owner.into())).collect();
+    let mut sockets = vec![];
+    for (i, t) in a.telnet.iter().enumerate() {
+        sockets.push((MGMT, telnet::socket(i), Listen::Tcp(*t)));
+    }
+    if a.netconf {
+        sockets.push((NORTHBOUND, "netconf".into(), Listen::Users));
+    }
+    if let Some(g) = a.grpc {
+        sockets.push((NORTHBOUND, "grpc".into(), Listen::Tcp(g)));
+    }
+    if a.netconf || a.grpc.is_some() {
+        modules.push(NORTHBOUND.into());
+    }
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    Guard { run_dir: a.run_dir.clone(), args, vtysh: a.socket.clone(), telnet: a.telnet.clone(), modules, services }.run()
+    Guard { run_dir: a.run_dir.clone(), args, vtysh: a.socket.clone(), sockets, modules, services }.run()
+}
+
+/// It has nothing that others depend on: it asks the management for everything, and
+/// clients connect again if it restarts.
+fn run_northbound(a: &Args, env: Env) -> Result<(), String> {
+    // Times are printed by a library that would give them in the local zone.
+    // SAFETY: only the main thread runs yet.
+    unsafe { std::env::set_var("TZ", "UTC") };
+    let e = |e: std::io::Error| e.to_string();
+    let store = std::sync::Arc::new(northbound::store::Store::new(northbound::store::Settings {
+        vtysh: a.socket.clone(),
+        state_dir: env.state_dir.clone(),
+        startup: a.config.clone(),
+        run_dir: env.run_dir.clone(),
+    }));
+    if let Some(l) = env.listener("netconf") {
+        northbound::netconf::serve(l, store.clone()).map_err(e)?;
+    }
+    if let Some(l) = env.listener("grpc") {
+        northbound::grpc::serve(l, store, env!("CARGO_PKG_VERSION")).map_err(e)?;
+    }
+    loop {
+        match guard::next_signal(None) {
+            Some(libc::SIGUSR1) => logging::reopen(),
+            Some(libc::SIGTERM) => unsafe { libc::_exit(0) },
+            _ => {}
+        }
+    }
 }
 
 fn run_management(a: &Args, all: Vec<Box<dyn Module>>, env: Env) -> Result<(), String> {
@@ -253,6 +322,11 @@ mod tests {
         let t = |a: &str| parse(a.split(' ').map(str::to_string)).map(|a| a.telnet);
         assert_eq!(t("-P 2601,2605 -A ::1").unwrap(), ["[::1]:2601".parse().unwrap(), "[::1]:2605".parse().unwrap()]);
         assert!(t("-P frr").unwrap().contains(&"127.0.0.1:2605".parse().unwrap()));
+        let m = |a: &str| parse(a.split(' ').map(str::to_string)).map(|a| (a.netconf, a.grpc.map(|a| a.to_string())));
+        assert_eq!(m("-M netconf -M grpc").unwrap(), (true, Some("127.0.0.1:50051".into())));
+        assert_eq!(m("-M grpc:99").unwrap(), (false, Some("127.0.0.1:99".into())));
+        assert_eq!(m("-M grpc:[::1]:99").unwrap(), (false, Some("[::1]:99".into())));
+        assert!(m("-M grpc:0").is_err() && m("-M x").is_err() && m("-M grpcx").is_err());
         assert!(t("-P 0").is_err() && t("-P x").is_err());
         assert!(parse(["-g".to_string()].into_iter()).is_err());
     }

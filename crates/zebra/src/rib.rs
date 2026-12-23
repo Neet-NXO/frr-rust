@@ -233,8 +233,16 @@ struct Label {
     installed: bool,
 }
 
+struct Policy {
+    group: u32,
+    /// As last reported.
+    up: Option<bool>,
+}
+
 /// VRF ids from here on are for tables of our own, such as those of policy routing.
 pub const INTERNAL: u32 = 1 << 31;
+/// Stands for a VRF where labels are being resolved.
+const LABELS: u32 = u32::MAX;
 
 /// A next hop object in the kernel.
 struct Single {
@@ -335,7 +343,9 @@ struct Core {
     generation: [bool; Proto::ALL.len()],
     fecs: FastMap<Prefix, Rc<Vec<FecLabel>>>,
     /// Segment routing policies by (color, endpoint).
-    policies: HashMap<(u32, IpAddr), u32>,
+    policies: HashMap<(u32, IpAddr), Policy>,
+    /// Some next hops are given by labels only.
+    by_label: bool,
     labels: BTreeMap<u32, Label>,
     /// Labels to write to the kernel.
     dirty_labels: BTreeSet<u32>,
@@ -356,6 +366,8 @@ pub struct Rib {
     tracked: FastMap<TrackKey, Tracked>,
     resolve_via_default: bool,
     pub nh_events: Vec<NextHopStatus>,
+    /// Policies that can or cannot be used any more.
+    pub policy_events: Vec<(u32, IpAddr, bool)>,
     /// Labels the kernel refused, with errno.
     pub label_errors: Vec<(u32, i32)>,
     failed_labels: Vec<u32>,
@@ -811,6 +823,14 @@ fn lookup_address(n: &NextHop) -> Option<IpAddr> {
     }
 }
 
+/// The labels of a next hop that is given by nothing else.
+fn by_label(n: &NextHop) -> Option<Labels> {
+    match n.encap {
+        Encap::Mpls(l) if n.gateway.is_none() && n.ifindex == 0 && !n.blackhole => Some(l),
+        _ => None,
+    }
+}
+
 /// What `n` depends on: (VRF, address).
 fn dependency(k: &GroupKey, n: &NextHop) -> Option<(u32, IpAddr)> {
     let vrf = if matches!(n.encap, Encap::Vxlan { .. }) { 0 } else { n.vrf.map_or(k.vrf, |v| v.0) };
@@ -899,9 +919,24 @@ impl Resolver<'_> {
         let Some(g) = self.core.policies.get(&(color, end)).filter(|_| color != 0 && stack.len() < 8) else { return vec![] };
         // Nothing the policy uses may depend on the policy.
         stack.push((0, end));
-        let v = self.members(&self.core.groups[*g].key, stack);
+        let v = self.members(&self.core.groups[g.group].key, stack);
         stack.pop();
         v
+    }
+
+    /// Do with a packet what we do with those that arrive with the first of these labels.
+    fn labeled(&self, l: &Labels, n: &NextHop, stack: &mut Vec<(u32, IpAddr)>) -> Vec<Rnh> {
+        let Some((first, rest)) = l.as_slice().split_first() else { return vec![] };
+        let me = (LABELS, IpAddr::V4((*first).into()));
+        let Some(Lfe::Forward(g)) = self.core.labels.get(first).and_then(|e| e.from.first()).map(|f| &f.1) else { return vec![] };
+        if stack.len() >= 8 || stack.contains(&me) {
+            return vec![];
+        }
+        stack.push(me);
+        let v = self.members(&self.core.groups[*g].key, stack);
+        stack.pop();
+        let rest = Labels::new(rest).filter(|r| !r.is_empty()).map_or(Encap::None, Encap::Mpls);
+        v.into_iter().filter_map(|r| Some(Rnh { weight: n.weight, encap: nest(rest, r.encap)?, ..r })).collect()
     }
 
     fn members_of(&self, k: &GroupKey, backup: bool, stack: &mut Vec<(u32, IpAddr)>) -> Vec<Rnh> {
@@ -915,6 +950,10 @@ impl Resolver<'_> {
                 if v.len() > before {
                     continue;
                 }
+            }
+            if let Some(l) = by_label(n) {
+                v.extend(self.labeled(&l, n, stack));
+                continue;
             }
             match n.gateway {
                 Some(vtep) if matches!(n.encap, Encap::Vxlan { .. }) => v.extend(self.overlay(vtep, k.v6, n, stack)),
@@ -1000,6 +1039,7 @@ impl Rib {
                 generation: Default::default(),
                 fecs: Default::default(),
                 policies: HashMap::new(),
+                by_label: false,
                 labels: BTreeMap::new(),
                 dirty_labels: BTreeSet::new(),
                 l3vnis: HashMap::new(),
@@ -1010,6 +1050,7 @@ impl Rib {
             tracked: Default::default(),
             resolve_via_default: true,
             nh_events: vec![],
+            policy_events: vec![],
             label_errors: vec![],
             failed_labels: vec![],
             failed: 0,
@@ -1071,6 +1112,7 @@ impl Rib {
             return *g;
         }
         let resolved = self.resolver().group(&key);
+        self.core.by_label |= key.nhs.nexthops().iter().any(|n| by_label(n).is_some());
         let key = Rc::new(key);
         let was_active = !resolved.is_empty();
         self.core.watch_group(&key, true);
@@ -1320,13 +1362,13 @@ impl Rib {
             g
         });
         let old = match new {
-            Some(g) => self.core.policies.insert((color, end), g),
+            Some(group) => self.core.policies.insert((color, end), Policy { group, up: None }),
             None => self.core.policies.remove(&(color, end)),
         };
-        if let Some(g) = old {
-            self.core.release_group(g);
+        if let Some(p) = old {
+            self.core.release_group(p.group);
         }
-        self.core.nh_dirty |= old != new;
+        self.core.nh_dirty = true;
     }
 
     pub fn set_label(&mut self, proto: Proto, label: u32, action: Option<LabelAction>) {
@@ -1349,6 +1391,7 @@ impl Rib {
             e.from.sort_by_key(|f| f.0);
         }
         self.core.dirty_labels.insert(label);
+        self.core.nh_dirty |= self.core.by_label;
         if let Some(Lfe::Forward(g)) = old {
             self.core.release_group(g);
         }
@@ -1603,6 +1646,14 @@ impl Rib {
             for g in core.groups.v.iter_mut().flatten() {
                 g.was_active = g.active();
                 g.lost = false;
+            }
+        }
+        let core = &mut self.core;
+        for ((color, end), p) in &mut core.policies {
+            let up = core.groups[p.group].active();
+            if p.up != Some(up) {
+                p.up = Some(up);
+                self.policy_events.push((*color, *end, up));
             }
         }
         for ((vrf, a, color), old) in self.tracked.iter().map(|(k, t)| (*k, t.status.clone())).collect::<Vec<_>>() {

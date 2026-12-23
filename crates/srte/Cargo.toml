@@ -1,0 +1,15 @@
+[package]
+name = "srte"
+description = "Segment routing policies (RFC 9256) and path computation clients (RFC 5440, 8231, 8281, 8664)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+module-api = { path = "../module-api" }
+proto-rt = { path = "../proto-rt" }
+rib-api = { path = "../rib-api" }
+serde_json = "1"
+
+[dev-dependencies]
+testnet = { path = "../testnet" }

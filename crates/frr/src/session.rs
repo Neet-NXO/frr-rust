@@ -20,8 +20,9 @@ pub const COMMANDS: &[Command] = {
         Command::exec("configuration load <merge|replace> FILE", "Add a file to the configuration, or make it the configuration"),
         Command::exec("configuration reload", "Make the startup configuration the running one, changing only what differs"),
         Command::exec("configuration check FILE", "Try a file out where it has no effect"),
+        Command::exec("configuration apply FILE [since WORD] [<check|confirmed (1-4294967)>]", "Make a file the configuration, all or nothing; `since`: only if the present one has this checksum; `confirmed`: take it back after that many seconds unless `commit` follows"),
         Command::exec("rollback configuration (1-4294967295)", "Go back to an archived configuration"),
-        Command::exec("commit", "Keep the configuration of the last `commit confirmed`"),
+        Command::exec("commit [cancel]", "Keep the configuration of the last `commit confirmed`, or take it back at once"),
         Command::exec("show running-config [NAME]", "Configuration in effect, of all modules or one"),
         Command::exec("show startup-config", "Saved configuration"),
         Command::exec("show configuration <running|archive>", "Configuration, or the archived ones"),
@@ -141,6 +142,15 @@ pub struct Session {
     candidate: Vec<ConfigLine>,
     pub level: Level,
     pub closed: bool,
+}
+
+/// The answer to `configuration apply` if `since` does not fit.
+pub const CHANGED: &str = "the configuration has changed meanwhile";
+
+/// Tells configurations apart, for `configuration apply FILE since CHECKSUM`.
+pub fn checksum(text: &str) -> String {
+    // FNV-1a, so that other programs can compute it.
+    format!("{:016x}", text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)))
 }
 
 type Result<T = ()> = std::result::Result<T, CmdError>;
@@ -403,6 +413,8 @@ impl Session {
                 fail(errors)?;
             }
             ["configuration", "load", "replace", f] => self.replace(&read(f)?)?,
+            ["configuration", "apply", f, ref opt @ ..] => self.apply(&read(f)?, opt)?,
+            ["commit", "cancel"] => fail(h.cancel_confirm().ok_or("nothing to take back")?)?,
             ["configuration", "check", f] => {
                 fail(check::text(f, &read(f)?)?)?;
                 writeln!(out, "No errors")?;
@@ -436,6 +448,36 @@ impl Session {
             }
             _ => return Err(CmdError::Unknown),
         }
+        Ok(())
+    }
+
+    /// Unlike `replace`, all or nothing. For programs that change the configuration.
+    fn apply(&self, text: &str, mut opt: &[&str]) -> Result {
+        let h = &self.host;
+        let old = h.running().render();
+        if let ["since", sum, rest @ ..] = opt {
+            if *sum != checksum(&old) {
+                return Err(CHANGED.into());
+            }
+            opt = rest;
+        }
+        let confirm = match opt {
+            [] => None,
+            ["check"] => {
+                let lines = Tree::parse(&old).diff(&Tree::parse(text), true);
+                return fail(check::run(&old, &lines)?.into_iter().map(|(n, e)| format!("'{}': {e}", lines[n].line)).collect());
+            }
+            ["confirmed", s] => Some(Duration::from_secs(s.parse().map_err(|_| "bad number")?)),
+            _ => return Err(CmdError::Unknown),
+        };
+        let mut errors = h.replace(text);
+        if !errors.is_empty() {
+            errors.extend(h.replace(&old).into_iter().map(|e| format!("cannot take back {e}")));
+            return fail(errors);
+        }
+        h.archive(&old);
+        h.archive(&h.running().render());
+        h.set_confirm(confirm.map(|d| (d, old)));
         Ok(())
     }
 
