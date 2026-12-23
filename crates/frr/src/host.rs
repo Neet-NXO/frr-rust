@@ -18,7 +18,7 @@ const CONFIGURE: Duration = Duration::from_secs(300);
 /// A module that ran for this long starts anew with short restart delays.
 const STABLE: Duration = Duration::from_secs(300);
 const TICK: Duration = Duration::from_secs(10);
-/// The module that all others depend on.
+/// The module that all after it depend on.
 const RIB: &str = "zebra";
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -43,6 +43,8 @@ struct State {
     retry_at: Option<Instant>,
     /// What to give the next instance.
     config: String,
+    /// Statements that nobody else knew while this module was down. They may be its own.
+    pending: Vec<ConfigLine>,
 }
 
 struct Slot {
@@ -53,6 +55,7 @@ struct Slot {
 enum Event {
     Failed(Failure),
     Restart(usize, Sender<Result<(), String>>),
+    Wake,
     Stop,
 }
 
@@ -83,7 +86,6 @@ pub struct Host {
 pub struct ModuleInfo {
     pub name: &'static str,
     pub up: Option<Duration>,
-    pub threads: usize,
     pub restarts: u32,
     pub last_failure: Option<String>,
 }
@@ -151,13 +153,13 @@ impl Host {
         let slot = &self.slots[i];
         let name = slot.module.name();
         let rib_down = |s: &Slot| s.module.name() == RIB && lock(&s.state).live.is_none();
-        if name != RIB && self.slots.iter().any(rib_down) {
+        if self.slots[..i].iter().any(rib_down) {
             return Err(format!("{RIB} is not running"));
         }
-        let (generation, config) = {
+        let (generation, config, pending) = {
             let mut st = lock(&slot.state);
             st.generation += 1;
-            (st.generation, st.config.clone())
+            (st.generation, st.config.clone(), st.pending.clone())
         };
         let tx = Mutex::new(lock(&self.tx).clone());
         let ctx = Context::new(Setup {
@@ -177,11 +179,17 @@ impl Host {
             st.live = Some(live.clone());
             st.started = Some(Instant::now());
         }
-        if !config.is_empty() {
-            let (lines, _) = tree::numbered(&config);
-            for (n, r) in self.feed(i, &live, &lines)?.into_iter().enumerate() {
-                if let Err(e) = r {
-                    warn!("{name}: '{}' after the restart: {e}", lines[n].line);
+        if !config.is_empty() || !pending.is_empty() {
+            let (mut lines, _) = tree::numbered(&config);
+            let own = lines.len();
+            lines.extend(pending);
+            // Not tried again if they are what makes it crash.
+            lock(&slot.state).pending.clear();
+            for (n, r) in self.feed(i, &live, &lines)?.into_iter().enumerate().take(lines.len()) {
+                match r {
+                    Err(CmdError::Unknown) if n >= own => {}
+                    Err(e) => warn!("{name}: '{}' after the restart: {e}", lines[n].line),
+                    Ok(()) => {}
                 }
             }
         }
@@ -269,7 +277,8 @@ impl Host {
 
     fn supervise(&self, rx: Receiver<Event>) {
         loop {
-            let next = self.slots.iter().filter_map(|s| lock(&s.state).retry_at).min();
+            let confirm = lock(&self.confirm).as_ref().map(|c| c.0);
+            let next = self.slots.iter().filter_map(|s| lock(&s.state).retry_at).chain(confirm).min();
             let wait = next.map_or(TICK, |t| t.saturating_duration_since(Instant::now()).min(TICK));
             match rx.recv_timeout(wait) {
                 Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => break,
@@ -277,7 +286,7 @@ impl Host {
                 Ok(Event::Restart(i, reply)) => {
                     let _ = reply.send(self.restart(i, Duration::ZERO));
                 }
-                Err(RecvTimeoutError::Timeout) => {}
+                Ok(Event::Wake) | Err(RecvTimeoutError::Timeout) => {}
             }
             self.retry();
             self.refresh();
@@ -308,11 +317,11 @@ impl Host {
         let _ = self.restart(i, wait);
     }
 
-    /// Restart a module; with the RIB, all of them.
+    /// Restart a module; with the RIB, all that use it.
     fn restart(&self, i: usize, wait: Duration) -> Result<(), String> {
         let _o = lock(&self.order);
         let all = self.slots[i].module.name() == RIB;
-        let set: Vec<usize> = if all { (0..self.slots.len()).collect() } else { vec![i] };
+        let set: Vec<usize> = if all { (i..self.slots.len()).collect() } else { vec![i] };
         for &i in set.iter().rev() {
             self.halt(i, Stop::Restart);
             lock(&self.slots[i].state).restarts += 1;
@@ -362,7 +371,10 @@ impl Host {
 
     pub fn set_confirm(&self, c: Option<(Duration, String)>) -> bool {
         let new = c.map(|(d, s)| (Instant::now() + d, s));
-        std::mem::replace(&mut *lock(&self.confirm), new).is_some()
+        let old = std::mem::replace(&mut *lock(&self.confirm), new);
+        // To look at the time again.
+        let _ = lock(&self.tx).send(Event::Wake);
+        old.is_some()
     }
 
     // ---- for the command line ----
@@ -392,7 +404,6 @@ impl Host {
                 ModuleInfo {
                     name: s.module.name(),
                     up: st.live.as_ref().and(st.started).map(|t| t.elapsed()),
-                    threads: st.live.as_ref().map_or(0, |l| l.ctx.threads().len()),
                     restarts: st.restarts,
                     last_failure: st.last_failure.clone(),
                 }
@@ -431,7 +442,17 @@ impl Host {
             todo = todo.into_iter().zip(known).filter(|t| !t.1).map(|t| t.0).collect();
             todo.retain_mut(|(n, l)| {
                 if l.path.is_empty() {
-                    errors.push((*n, format!("Unknown command: {}", lines[*n].line)));
+                    // Perhaps a module that is down knows it.
+                    let mut down = vec![];
+                    for s in &self.slots {
+                        let mut st = lock(&s.state);
+                        if st.live.is_none() {
+                            st.pending.push(lines[*n].clone());
+                            down.push(s.module.name());
+                        }
+                    }
+                    let hint = if down.is_empty() { String::new() } else { format!(" (kept for {}, which is not running)", down.join(", ")) };
+                    errors.push((*n, format!("Unknown command: {}{hint}", lines[*n].line)));
                     return false;
                 }
                 l.path = l.path[..l.path.len() - 1].into();
@@ -465,15 +486,18 @@ impl Host {
 
     /// The configuration of one module, or of all.
     pub fn running_of(&self, name: Option<&str>) -> Tree {
+        // Not while a module starts and has only a part of it.
+        let _o = lock(&self.order);
         let mut t = Tree::default();
         for s in self.slots.iter().filter(|s| name.is_none_or(|n| n == s.module.name())) {
-            let (live, last) = {
+            let (live, last, pending) = {
                 let st = lock(&s.state);
-                (st.live.clone(), st.config.clone())
+                (st.live.clone(), st.config.clone(), st.pending.clone())
             };
             // Of one that is down, what it will be started with.
             let c = live.and_then(|l| l.ctx.guard(|| l.instance.running_config()).ok()).unwrap_or(last);
             t.merge(&c);
+            pending.iter().filter(|l| !l.line.starts_with("no ")).for_each(|l| t.add(l));
         }
         t
     }
@@ -534,6 +558,11 @@ impl Host {
     pub fn write(&self) -> Result<String, String> {
         let p = &self.opt.config;
         let text = self.running().render();
+        // In case something was not understood when the old file was read.
+        let mut old = p.as_os_str().to_owned();
+        old.push(".sav");
+        let _ = std::fs::remove_file(&old);
+        let _ = std::fs::hard_link(p, &old);
         save(p, &text).map_err(|e| format!("{}: {e}", p.display()))?;
         self.archive(&text);
         Ok(format!("Configuration saved to {}\n", p.display()))

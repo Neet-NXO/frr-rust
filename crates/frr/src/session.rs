@@ -353,11 +353,11 @@ impl Session {
             ["module", "restart", m] => h.restart_module(m)?,
             ["show", "version"] => writeln!(out, "frr-rust {} (feature reference: FRR 10.7.1), one process", env!("CARGO_PKG_VERSION"))?,
             ["show", "modules"] => {
-                writeln!(out, "{:<12}{:<10}{:>12}{:>9}{:>10}  Last failure", "Module", "State", "Uptime", "Threads", "Restarts")?;
+                writeln!(out, "{:<12}{:<10}{:>12}{:>10}  Last failure", "Module", "State", "Uptime", "Restarts")?;
                 for m in h.modules() {
                     let up = m.up.map_or("-".into(), |d| uptime(d.as_secs()));
                     let state = if m.up.is_some() { "running" } else { "down" };
-                    writeln!(out, "{:<12}{state:<10}{up:>12}{:>9}{:>10}  {}", m.name, m.threads, m.restarts, m.last_failure.as_deref().unwrap_or("-"))?;
+                    writeln!(out, "{:<12}{state:<10}{up:>12}{:>10}  {}", m.name, m.restarts, m.last_failure.as_deref().unwrap_or("-"))?;
                 }
             }
             ["show", "memory"] => {

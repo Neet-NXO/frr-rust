@@ -104,7 +104,7 @@ fn each(s: &mut Server, lines: impl Iterator<Item = io::Result<String>>) -> io::
         let l = l?;
         match s.ask(&l, &mut io::stdout()) {
             Ok(r) => ok &= r,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && matches!(l.trim(), "exit" | "quit") => break,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !l.trim().is_empty() && ["exit", "quit"].iter().any(|w| w.starts_with(l.trim())) => break,
             Err(e) => return Err(e),
         }
     }

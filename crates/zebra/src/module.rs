@@ -2,6 +2,8 @@
 
 use crate::server::{Handle, Options, Reply, ThreadStart, Zebra};
 use crate::cli;
+use crate::config::Sections;
+use crate::server;
 use module_api::*;
 use rib_api::{EventSink, Proto, RibClient, RibClosed};
 use std::io::Write;
@@ -39,6 +41,8 @@ const COMMANDS: &[Command] = {
         Command::exec("show ipv6 route [vrf NAME] [<summary|kernel|connected|static|bgp|ospf6|isis|ripng|babel|X:X::X:X|X:X::X:X/M>]", "IPv6 routing table"),
         Command::exec("show nexthop-group rib", "Next hop groups of the RIB"),
         Command::exec("show zebra", "Size of the RIB"),
+        Command::exec("show mpls table", "MPLS forwarding table"),
+        Command::exec("show label-table", "Labels in use"),
         Command::exec("resync", "Compare everything with the kernel and repair differences"),
         Command::config(Top, "ip forwarding", "Forward IPv4 packets"),
         Command::config(Top, "ipv6 forwarding", "Forward IPv6 packets"),
@@ -86,39 +90,36 @@ impl Module for ZebraModule {
 
 /// A complete command for the server, or `None` if the place is not ours.
 fn full(l: &ConfigLine) -> Option<String> {
-    let (_, w) = l.words();
-    let Some(head) = l.parent(0) else { return Some(l.line.clone()) };
-    let name = head.split(' ').nth(1).unwrap_or("");
-    match (l.section(), &w[..]) {
-        (Section::Interface, _) => Some(format!("interface {name} {}", l.line)),
-        (Section::Vrf, ["ip" | "ipv6", "route", ..]) => Some(format!("{} vrf {name}", l.line)),
-        (Section::Vrf, _) => Some(format!("vrf {name} {}", l.line)),
-        _ => None,
+    use Section::*;
+    let ours = match l.path.first() {
+        None => !matches!(l.words().1[0], "show" | "write" | "resync"),
+        Some((s, _)) => matches!(s, Interface | Vrf | NexthopGroup | PbrMap | SegmentRouting),
+    };
+    let mut s = Sections::default();
+    for (_, head) in l.path.iter().filter(|_| ours) {
+        s.command(head);
     }
+    ours.then(|| s.command(&l.line)).flatten()
 }
 
-fn error(e: String) -> CmdError {
-    if e.starts_with("unknown command") { CmdError::Unknown } else { CmdError::Failed(e) }
+fn error(e: server::CmdError) -> CmdError {
+    match e {
+        server::CmdError::Unknown => CmdError::Unknown,
+        server::CmdError::Failed(e) => CmdError::Failed(e),
+    }
 }
 
 impl Instance for Running {
     fn configure(&self, lines: &[ConfigLine]) -> Vec<Result<(), CmdError>> {
-        lines
-            .iter()
-            .map(|l| {
-                let (_, w) = l.words();
-                if l.path.is_empty() && matches!(w[0], "show" | "write" | "resync") {
-                    return Err(CmdError::Unknown);
-                }
-                let c = full(l).ok_or(CmdError::Unknown)?;
-                match self.h.run(&c) {
-                    // Accepted, but the kernel refused; it is tried again when something changes.
-                    Ok(t) => {
-                        t.lines().for_each(|l| warn!("{}", l.trim_start_matches("% ")));
-                        Ok(())
-                    }
-                    Err(e) => Err(error(e)),
-                }
+        let full: Vec<Option<String>> = lines.iter().map(full).collect();
+        let mut results = self.h.configure(full.iter().flatten().cloned().collect()).into_iter();
+        full.iter()
+            .map(|f| match f.as_ref().and_then(|_| results.next()) {
+                None => Err(CmdError::Unknown),
+                // With text if the kernel refused, which was logged. It is tried
+                // again when something changes.
+                Some(Ok(_)) => Ok(()),
+                Some(Err(e)) => Err(error(e)),
             })
             .collect()
     }
@@ -131,6 +132,7 @@ impl Instance for Running {
         let w: Vec<&str> = line.split_whitespace().collect();
         let line = match w[..] {
             ["show", "interface" | "vrf" | "zebra", ..] | ["show", "ip" | "ipv6", "route", ..] | ["resync"] => line,
+            ["show", "mpls", "table"] | ["show", "label-table"] => line,
             ["show", "nexthop-group", "rib"] => "show nexthop-group",
             _ => return Err(CmdError::Unknown),
         };

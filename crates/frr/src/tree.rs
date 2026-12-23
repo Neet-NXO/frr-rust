@@ -70,13 +70,25 @@ impl Tree {
         for l in text.lines() {
             let Some(l) = c.feed(l) else { continue };
             let opens = (c.path().len() > l.path.len()).then(|| c.section());
-            let mut list = &mut self.top;
-            for (s, head) in l.path.iter() {
-                let i = place(list, head, Some(*s));
-                list = &mut list[i].sub;
-            }
-            place(list, &l.line, opens);
+            self.put(&l, opens);
         }
+    }
+
+    pub fn add(&mut self, l: &ConfigLine) {
+        let mut c = Cursor::default();
+        l.path.iter().for_each(|p| drop(c.feed(&p.1)));
+        c.feed(&l.line);
+        let opens = (c.path().len() > l.path.len()).then(|| c.section());
+        self.put(l, opens);
+    }
+
+    fn put(&mut self, l: &ConfigLine, opens: Option<Section>) {
+        let mut list = &mut self.top;
+        for (s, head) in l.path.iter() {
+            let i = place(list, head, Some(*s));
+            list = &mut list[i].sub;
+        }
+        place(list, &l.line, opens);
     }
 
     pub fn render(&self) -> String {

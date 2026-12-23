@@ -1,0 +1,24 @@
+[Unit]
+Description=FRR routing suite, all protocols in one process
+After=network-pre.target systemd-sysctl.service
+Before=network.target
+Wants=network.target
+
+[Service]
+Type=notify
+# Routes stay in the kernel while the process is replaced, and are taken over again.
+ExecStart=/usr/sbin/frr -f /etc/frr/frr.conf -r -g 120
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=1
+# Reading a large configuration can take a while.
+TimeoutStartSec=600
+WatchdogSec=900
+LimitNOFILE=1048576
+OOMScoreAdjust=-900
+RuntimeDirectory=frr
+RuntimeDirectoryPreserve=yes
+StateDirectory=frr
+
+[Install]
+WantedBy=multi-user.target

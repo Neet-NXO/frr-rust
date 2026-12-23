@@ -152,10 +152,30 @@ fn a_crash_restarts_one_module_with_its_configuration() {
 
 #[test]
 fn everything_restarts_with_the_rib() {
-    let mut t = Test::new(&["zebra", "bb"]);
+    let mut t = Test::new(&["aa", "zebra", "bb"]);
     t.run("conf t;bfd;bb value 2;end;zebra boom");
-    t.wait(&[2, 2]);
+    // Those that start before it do not depend on it.
+    t.wait(&[1, 2, 2]);
     assert!(t.run("show run").contains("bb value 2"));
+}
+
+#[test]
+fn configuration_of_a_module_that_is_down_is_kept() {
+    let mut t = Test::new(&["aa", "bb"]);
+    t.run("conf t;bfd;aa value 1");
+    // The third time in a row leaves a pause.
+    for n in 2..4 {
+        t.run("do aa boom");
+        t.wait(&[n, 1]);
+    }
+    t.run("do aa boom");
+    while t.host.modules()[0].up.is_some() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(t.run("aa value 2;bb value 3"), "% Unknown command: aa value 2 (kept for aa, which is not running)\n");
+    assert!(t.run("do show run").contains("aa value 2"));
+    t.wait(&[4, 1]);
+    assert_eq!(t.run("do show run"), "!\nbfd\n aa value 2\n bb value 3\nexit\n!\n");
 }
 
 #[test]

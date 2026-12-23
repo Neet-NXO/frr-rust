@@ -78,6 +78,10 @@ fn client(s: UnixStream, host: Arc<Host>) -> io::Result<()> {
         } else {
             session.execute(&line, &mut out)?
         };
+        // The end of the connection is the answer to `exit`.
+        if session.closed {
+            break;
+        }
         writeln!(out, "\0{}{}", if ok { 0 } else { 1 }, session.prompt())?;
         out.flush()?;
     }

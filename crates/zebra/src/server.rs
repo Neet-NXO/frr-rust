@@ -8,12 +8,16 @@
 //! with other tools (`ip addr del`, `ip link set ... mtu`), the system wins and
 //! the configuration follows.
 
+mod mpls;
+mod owned;
+
 use crate::config::*;
 use crate::dplane::{self, Batch, Done};
 use crate::net::{self, *};
 use crate::nl::{self, Msg, Msgs, NlError, NlSock};
 use crate::rib::{self, Rib, RouteView, Topology};
 use crate::table::{FastMap, PrefixTable};
+use owned::*;
 use rib_api::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -59,8 +63,36 @@ impl std::fmt::Debug for ThreadStart {
     }
 }
 
+/// Why a command was not carried out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CmdError {
+    /// Not a command of this crate.
+    Unknown,
+    Failed(String),
+}
+
+impl std::fmt::Display for CmdError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CmdError::Unknown => f.write_str("unknown command"),
+            CmdError::Failed(e) => f.write_str(e),
+        }
+    }
+}
+impl std::error::Error for CmdError {}
+impl From<String> for CmdError {
+    fn from(e: String) -> CmdError {
+        CmdError::Failed(e)
+    }
+}
+impl From<&str> for CmdError {
+    fn from(e: &str) -> CmdError {
+        CmdError::Failed(e.into())
+    }
+}
+
 pub enum Reply {
-    Text(Result<String, String>),
+    Text(Result<String, CmdError>),
     Routes(RouteView),
 }
 
@@ -73,7 +105,40 @@ enum Cmd {
     Flush(Proto, Option<u32>),
     Done(Done),
     Cli(String, Sender<Reply>),
+    Configure(Vec<String>, Sender<Vec<Result<String, CmdError>>>),
+    Labels(u64, LabelRequest),
+    SetLabels(Proto, Vec<(u32, Option<LabelAction>)>),
+    Set(Proto, Set),
+    Hold(Proto, Duration),
+    Sweep(Proto),
     Stop,
+}
+
+enum LabelRequest {
+    Allocate(u32),
+    Reserve(u32, u32),
+    Release(u32, u32),
+}
+
+/// Settings that belong to a protocol, see [`Owned`].
+enum Set {
+    Fec(Prefix, Option<Vec<FecLabel>>),
+    Policy((u32, IpAddr), Option<NextHopGroup>),
+    Protodown(u32, Option<()>),
+}
+
+#[derive(Default)]
+struct Owners {
+    fecs: Owned<Prefix, Vec<FecLabel>>,
+    policies: Owned<(u32, IpAddr), NextHopGroup>,
+    protodown: Owned<u32, ()>,
+}
+
+/// What a protocol left behind for its next connection.
+struct Hold {
+    until: Instant,
+    /// The next connection is there.
+    resumed: bool,
 }
 
 struct Waker {
@@ -125,17 +190,26 @@ impl Handle {
     /// Execute one complete command; see [`Sections`] for multi-line configuration.
     pub fn command(&self, line: &str) -> Reply {
         let (tx, rx) = channel();
-        let closed = || Reply::Text(Err(RibClosed.to_string()));
+        let closed = || Reply::Text(Err(RibClosed.to_string().into()));
         if self.send(Cmd::Cli(line.into(), tx)).is_err() {
             return closed();
         }
         rx.recv().unwrap_or_else(|_| closed())
     }
 
+    /// Execute configuration commands and apply them to the system all at once.
+    /// The answers may contain warnings about settings the kernel refused.
+    pub fn configure(&self, lines: Vec<String>) -> Vec<Result<String, CmdError>> {
+        let n = lines.len();
+        let (tx, rx) = channel();
+        let r = self.send(Cmd::Configure(lines, tx)).ok().and_then(|_| rx.recv().ok());
+        r.unwrap_or_else(|| vec![Err(RibClosed.to_string().into()); n])
+    }
+
     /// Like [`Handle::command`], for commands that answer with text.
     pub fn run(&self, line: &str) -> Result<String, String> {
         match self.command(line) {
-            Reply::Text(t) => t,
+            Reply::Text(t) => t.map_err(|e| e.to_string()),
             Reply::Routes(v) => {
                 let mut b = vec![];
                 crate::cli::write_routes(&mut b, v).map_err(|e| e.to_string())?;
@@ -166,6 +240,44 @@ impl RibClient for Client {
     }
     fn flush(&self, vrf: Option<VrfId>) -> Result<(), RibClosed> {
         self.h.send(Cmd::Flush(self.proto, vrf.map(|v| v.0)))
+    }
+    fn allocate_labels(&self, size: u32) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Labels(self.id, LabelRequest::Allocate(size)))
+    }
+    fn reserve_labels(&self, start: u32, size: u32) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Labels(self.id, LabelRequest::Reserve(start, size)))
+    }
+    fn release_labels(&self, start: u32, size: u32) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Labels(self.id, LabelRequest::Release(start, size)))
+    }
+    fn set_labels(&self, l: Vec<(u32, Option<LabelAction>)>) -> Result<(), RibClosed> {
+        self.h.send(Cmd::SetLabels(self.proto, l))
+    }
+    fn set_fec(&self, p: Prefix, l: Vec<FecLabel>) -> Result<(), RibClosed> {
+        self.set(Set::Fec(p, (!l.is_empty()).then_some(l)))
+    }
+    fn set_policy(&self, color: u32, end: IpAddr, path: Option<NextHopGroup>) -> Result<(), RibClosed> {
+        self.set(Set::Policy((color, end), path))
+    }
+    fn track_colored(&self, vrf: VrfId, a: IpAddr, color: u32) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Track(self.id, (vrf.0, a, color), true))
+    }
+    fn untrack_colored(&self, vrf: VrfId, a: IpAddr, color: u32) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Track(self.id, (vrf.0, a, color), false))
+    }
+    fn hold_routes(&self, time: Duration) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Hold(self.proto, time))
+    }
+    fn sweep(&self) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Sweep(self.proto))
+    }
+    fn set_protodown(&self, ifindex: u32, down: bool) -> Result<(), RibClosed> {
+        self.set(Set::Protodown(ifindex, down.then_some(())))
+    }
+}
+impl Client {
+    fn set(&self, s: Set) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Set(self.proto, s))
     }
 }
 impl Drop for Client {
@@ -248,6 +360,8 @@ struct IfState {
     gone: Option<Instant>,
     /// Changes the kernel refused. Not tried again until something changes.
     failed: BTreeMap<String, String>,
+    /// Kernel switches as last set, with the ifindex.
+    switches: HashMap<String, (u32, bool)>,
 }
 
 type StaticKey = (u32, Prefix, u8);
@@ -281,6 +395,11 @@ struct Server {
     touched: Vec<(u32, Prefix)>,
 
     clients: BTreeMap<u64, ClientState>,
+    own: Owners,
+    pool: LabelPool,
+    /// The kernel accepts labels below this.
+    label_room: u32,
+    holds: BTreeMap<Proto, Hold>,
     sent_ifs: BTreeMap<u32, InterfaceInfo>,
     sent_vrfs: BTreeMap<u32, VrfInfo>,
 
@@ -342,7 +461,7 @@ impl Server {
             net: Net::default(), net_dirty: true, conf: Config::default(), ifs: HashMap::new(), vrf_gone: HashMap::new(), speeds: HashMap::new(),
             rib: Rib::new(range), connected: HashSet::new(), statics: BTreeMap::new(),
             foreign: HashMap::new(), foreign_nh: HashMap::new(), touched: vec![],
-            clients: BTreeMap::new(), sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
+            clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), label_room: 0, holds: BTreeMap::new(), sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
             resync_at: None, foreign_audit_at: None, retry_at: None, retry_delay: RETRY, sweep_at: None,
             old_range: 1 - range, since_trim: 0,
         };
@@ -424,7 +543,8 @@ impl Server {
     fn timeout(&self) -> i32 {
         let t = now();
         let soon = self.ifs.values().any(|i| !i.missing.is_empty() || i.gone.is_some()) || !self.vrf_gone.is_empty();
-        [self.resync_at, self.foreign_audit_at, self.retry_at, self.sweep_at, soon.then(|| t + GRACE / 2)]
+        let hold = self.holds.values().map(|h| h.until).min();
+        [self.resync_at, self.foreign_audit_at, self.retry_at, self.sweep_at, hold, soon.then(|| t + GRACE / 2)]
             .into_iter()
             .flatten()
             .min()
@@ -475,6 +595,8 @@ impl Server {
             self.net_dirty = true;
             self.settle_net();
         }
+        let over: Vec<Proto> = self.holds.iter().filter(|(_, h)| h.until <= t).map(|(p, _)| *p).collect();
+        over.into_iter().for_each(|p| self.end_hold(p));
         if due(self.foreign_audit_at) {
             self.foreign_audit_at = None;
             self.audit_foreign();
@@ -484,6 +606,7 @@ impl Server {
             if let Ok(all) = dump_nexthops(&mut self.ctl) {
                 self.sweep_nexthops(&all);
             }
+            self.sweep_labels(false);
             self.resync_at = Some(t);
         }
         if due(self.resync_at) && self.in_flight == 0 {
@@ -519,6 +642,10 @@ impl Server {
                 self.old_range = 1 - self.old_range;
                 self.sweep_nexthops(&all);
             }
+            self.sweep_labels(true);
+            for i in self.own.protodown.iter().map(|p| *p.0) {
+                let _ = net::set_protodown(&mut self.ctl, i, false);
+            }
         }
     }
 
@@ -553,23 +680,26 @@ impl Server {
                     self.resync_at = Some(now());
                 }
                 self.report_fib(&d);
+                self.report_labels();
             }
             Cmd::Connect(id, proto, sink) => {
                 let c = ClientState { proto, sink, sub: Subscription::default(), tracked: HashSet::new() };
                 self.clients.insert(id, c);
+                if self.holds.get(&proto).is_some_and(|h| !h.resumed) {
+                    self.purge(proto, false);
+                    self.rib.new_generation(proto);
+                    self.holds.get_mut(&proto).expect("just seen").resumed = true;
+                }
             }
             Cmd::Disconnect(id) => {
                 if let Some(c) = self.clients.remove(&id) {
                     for (vrf, a, color) in c.tracked {
                         self.rib.untrack(vrf, a, color);
                     }
-                    if !self.clients.values().any(|o| o.proto == c.proto) {
-                        self.rib.flush(None, c.proto);
-                        self.since_trim = usize::MAX / 2;
-                        if c.proto == Proto::Static {
-                            self.statics.clear();
-                            self.sync_statics();
-                        }
+                    let held = self.holds.get(&c.proto).is_some_and(|h| !h.resumed);
+                    if !held && !self.clients.values().any(|o| o.proto == c.proto) {
+                        self.holds.remove(&c.proto);
+                        self.purge(c.proto, true);
                     }
                     self.update_redistribution();
                 }
@@ -587,12 +717,99 @@ impl Server {
                 self.rib.flush(vrf, proto);
                 self.since_trim = usize::MAX / 2;
             }
+            Cmd::Labels(id, r) => {
+                let Some(c) = self.clients.get_mut(&id) else { return };
+                let who = (c.proto, self.rib.generation(c.proto));
+                let (start, size) = match r {
+                    LabelRequest::Allocate(n) => self.pool.allocate(who, n).map_or((0, 0), |s| (s, n)),
+                    LabelRequest::Reserve(s, n) => (s, if self.pool.reserve(who, s, n) { n } else { 0 }),
+                    LabelRequest::Release(s, n) => return self.pool.release(c.proto, s, n),
+                };
+                (c.sink)(RibEvent::Labels { start, size });
+            }
+            Cmd::SetLabels(proto, l) => self.set_labels(proto, l),
+            Cmd::Set(proto, s) => self.set(proto, s),
+            Cmd::Hold(proto, time) => {
+                self.holds.insert(proto, Hold { until: now() + time, resumed: false });
+            }
+            Cmd::Sweep(proto) => {
+                if self.holds.get(&proto).is_some_and(|h| h.resumed) {
+                    self.end_hold(proto);
+                }
+            }
+            Cmd::Configure(lines, tx) => {
+                let old = self.failures();
+                let mut r: Vec<_> = lines.iter().map(|l| self.configure(l).map(|_| String::new())).collect();
+                self.settle_net();
+                let warnings = self.new_failures(&old);
+                if let Some(Ok(t)) = r.iter_mut().rev().find(|r| r.is_ok()) {
+                    *t = warnings;
+                }
+                let _ = tx.send(r);
+            }
             Cmd::Cli(line, tx) => {
                 let r = self.command(&line);
                 let _ = tx.send(r);
             }
             Cmd::Stop => {}
         }
+    }
+
+    fn tell(&mut self, proto: Proto, e: RibEvent) {
+        self.clients.values_mut().filter(|c| c.proto == proto).for_each(|c| (c.sink)(e.clone()));
+    }
+
+    fn set(&mut self, proto: Proto, s: Set) {
+        let who = (proto, self.rib.generation(proto));
+        match s {
+            Set::Fec(p, l) => if self.own.fecs.set(who, &p, l) {
+                self.apply_fec(p);
+            },
+            Set::Policy(k, path) => if self.own.policies.set(who, &k, path) {
+                self.apply_policy(k);
+            },
+            Set::Protodown(i, on) => if self.own.protodown.set(who, &i, on) {
+                self.apply_protodown(i);
+            },
+        }
+    }
+
+    fn apply_fec(&mut self, p: Prefix) {
+        self.rib.set_fec(p, self.own.fecs.get(&p).cloned().unwrap_or_default());
+    }
+    fn apply_policy(&mut self, k: (u32, IpAddr)) {
+        self.rib.set_policy(k.0, k.1, self.own.policies.get(&k).cloned());
+    }
+    fn apply_protodown(&mut self, i: u32) {
+        let down = self.own.protodown.get(&i).is_some();
+        if let (Err(e), true) = (net::set_protodown(&mut self.ctl, i, down), self.net.links.contains_key(&i)) {
+            crate::log!("{}: protodown: {e}", self.net.name(i));
+        }
+    }
+
+    /// Undo what a protocol has done: everything, or only what its previous
+    /// connection did and the current one has not repeated.
+    fn purge(&mut self, proto: Proto, all: bool) {
+        self.since_trim = usize::MAX / 2;
+        let g = self.rib.generation(proto);
+        let doomed = move |o: Owner| o.0 == proto && (all || o.1 != g);
+        if all {
+            self.rib.flush(None, proto);
+            self.rib.flush_labels(proto, true);
+        } else {
+            self.rib.flush_old(proto);
+        }
+        self.pool.purge(doomed);
+        self.own.fecs.purge(doomed).into_iter().for_each(|k| self.apply_fec(k));
+        self.own.policies.purge(doomed).into_iter().for_each(|k| self.apply_policy(k));
+        self.own.protodown.purge(doomed).into_iter().for_each(|k| self.apply_protodown(k));
+    }
+
+    /// The time to come back after a restart is over.
+    fn end_hold(&mut self, proto: Proto) {
+        self.holds.remove(&proto);
+        let connected = self.clients.values().any(|c| c.proto == proto);
+        self.purge(proto, !connected);
     }
 
     fn update_redistribution(&mut self) {
@@ -903,6 +1120,8 @@ impl Server {
             self.on_nexthop(n, false);
         }
         self.settle_rib();
+        self.rib.rewrite_labels();
+        self.sweep_labels(false);
 
         let mut tables: HashMap<u32, u32> = self.net.links.values().filter(|l| l.is_vrf()).map(|l| (l.table, l.index)).collect();
         tables.insert(libc::RT_TABLE_MAIN as u32, 0);
@@ -1098,6 +1317,9 @@ impl Server {
             let Some(v) = vrf(&s.vrf) else { continue };
             let mut n = if s.blackhole { NextHop::blackhole() } else { NextHop::interface(0) };
             n.gateway = s.gateway;
+            n.encap = s.encap;
+            n.color = s.color;
+            n.onlink = s.onlink;
             if let Some(i) = &s.ifname {
                 match self.net.by_name(i) {
                     Some(l) => n.ifindex = l.index,
@@ -1232,6 +1454,12 @@ impl Server {
                     continue;
                 }
             }
+            for (what, path, on) in c.switches(name) {
+                if s.switches.get(what) != Some(&(i, on)) {
+                    s.switches.insert(what.into(), (i, on));
+                    attempt(s, name, what, || sysctl(&path, on));
+                }
+            }
             let have = self.net.addrs(i);
             for a in &c.addrs {
                 let there = have.iter().any(|h| h.cidr == *a) || s.applied.contains(a);
@@ -1260,8 +1488,7 @@ impl Server {
                 let old: Vec<(String, String)> = self.failures();
                 let r = self.configure(line).map(|_| {
                     self.settle_net();
-                    let new = self.failures();
-                    new.iter().filter(|f| !old.contains(f)).map(|(n, e)| format!("% {n}: {e}\n")).collect()
+                    self.new_failures(&old)
                 });
                 Reply::Text(r)
             }
@@ -1272,7 +1499,11 @@ impl Server {
         self.ifs.iter().flat_map(|(n, s)| s.failed.iter().map(move |(w, e)| (n.clone(), format!("cannot {w}: {e}")))).collect()
     }
 
-    fn write_config(&self) -> Result<String, String> {
+    fn new_failures(&self, old: &[(String, String)]) -> String {
+        self.failures().iter().filter(|f| !old.contains(f)).map(|(n, e)| format!("% {n}: {e}\n")).collect()
+    }
+
+    fn write_config(&self) -> Result<String, CmdError> {
         let path = self.opt.config.as_ref().ok_or("no configuration file given at start")?;
         let tmp = path.with_extension("tmp");
         path.parent().map_or(Ok(()), std::fs::create_dir_all)
@@ -1283,7 +1514,7 @@ impl Server {
     }
 
     /// Change the configuration. [`Server::settle_net`] then applies it.
-    fn configure(&mut self, line: &str) -> Result<(), String> {
+    fn configure(&mut self, line: &str) -> Result<(), CmdError> {
         let w: Vec<&str> = line.split_whitespace().collect();
         self.net_dirty = true;
         match w.as_slice() {
@@ -1307,7 +1538,7 @@ impl Server {
                 self.conf.statics.retain(|s| s.vrf != *name);
                 self.ifs.remove(*name);
                 match self.net.by_name(name) {
-                    Some(l) if l.is_vrf() => net::delete_link(&mut self.ctl, l.index).map_err(|e| e.to_string()),
+                    Some(l) if l.is_vrf() => net::delete_link(&mut self.ctl, l.index).map_err(|e| e.to_string().into()),
                     _ => Ok(()),
                 }
             }
@@ -1327,7 +1558,7 @@ impl Server {
                 self.ifs.remove(*name);
                 let Some(l) = self.net.by_name(name) else { return Ok(()) };
                 if c.as_ref().is_some_and(|c| c.kind.is_some()) || !matches!(l.kind.as_str(), "" | "vrf") {
-                    return net::delete_link(&mut self.ctl, l.index).map_err(|e| e.to_string());
+                    return net::delete_link(&mut self.ctl, l.index).map_err(|e| e.to_string().into());
                 }
                 // Hardware stays; take back what was configured.
                 for a in c.into_iter().flat_map(|c| c.addrs) {
@@ -1353,6 +1584,21 @@ impl Server {
                 });
                 if n == self.conf.statics.len() { Err("no such route".into()) } else { Ok(()) }
             }
+            ["mpls", "lsp", rest @ ..] if !rest.is_empty() => self.configure_lsp(true, rest),
+            ["no", "mpls", "lsp", rest @ ..] if !rest.is_empty() => self.configure_lsp(false, rest),
+            ["mpls", "label", "dynamic-block", a, b] => match (a.parse(), b.parse()) {
+                (Ok(a), Ok(b)) if a < b && a >= *Labels::DYNAMIC.start() && b <= *Labels::DYNAMIC.end() => {
+                    self.pool.dynamic = (a, b);
+                    self.conf.label_block = Some((a, b));
+                    Ok(())
+                }
+                _ => Err("invalid range".into()),
+            },
+            ["no", "mpls", "label", "dynamic-block", ..] => {
+                self.pool.dynamic = DYNAMIC;
+                self.conf.label_block = None;
+                Ok(())
+            }
             ["ip", "forwarding"] | ["no", "ip", "forwarding"] => {
                 let on = w[0] != "no";
                 sysctl("net/ipv4/ip_forward", on)?;
@@ -1370,7 +1616,7 @@ impl Server {
                 self.rib.set_via_default(self.conf.via_default);
                 Ok(())
             }
-            _ => Err(format!("unknown command: {line}")),
+            _ => Err(CmdError::Unknown),
         }
     }
 
@@ -1381,18 +1627,18 @@ impl Server {
         }
     }
 
-    fn add_vrf_conf(&mut self, name: &str, table: Option<u32>) -> Result<(), String> {
+    fn add_vrf_conf(&mut self, name: &str, table: Option<u32>) -> Result<(), CmdError> {
         if name == "default" {
             return if table.is_some() { Err("the default VRF uses table 254".into()) } else { Ok(()) };
         }
         let existing = self.net.by_name(name);
         if existing.is_some_and(|l| !l.is_vrf()) {
-            return Err(format!("{name} is an interface, not a VRF"));
+            return Err(format!("{name} is an interface, not a VRF").into());
         }
         let current = existing.map(|l| l.table);
         if let (Some(t), Some(c)) = (table, current) {
             if t != c {
-                return Err(format!("VRF {name} uses table {c}; delete it first to change that"));
+                return Err(format!("VRF {name} uses table {c}; delete it first to change that").into());
             }
         }
         let used = |t: u32| {
@@ -1400,7 +1646,7 @@ impl Server {
                 || self.conf.vrfs.iter().any(|(n, o)| *o == t && n != name)
         };
         if let Some(t) = table.filter(|t| used(*t)) {
-            return Err(format!("table {t} belongs to another VRF"));
+            return Err(format!("table {t} belongs to another VRF").into());
         }
         let t = table.or(current).or(self.conf.vrfs.get(name).copied());
         let t = t.unwrap_or_else(|| (1001..).find(|t| !used(*t)).expect("a free table"));
@@ -1409,7 +1655,7 @@ impl Server {
         Ok(())
     }
 
-    fn configure_if(&mut self, name: &str, w: &[&str], line: &str) -> Result<(), String> {
+    fn configure_if(&mut self, name: &str, w: &[&str], line: &str) -> Result<(), CmdError> {
         let name = check_name(name)?;
         let index = self.net.by_name(&name).map(|l| l.index);
         let master = self.net.by_name(&name).map_or(0, |l| l.master);
@@ -1419,7 +1665,7 @@ impl Server {
         let s = self.ifs.entry(name.clone()).or_default();
         s.failed.clear();
         let text = |e: NlError| e.to_string();
-        let r = match w {
+        let r: Result<(), String> = match w {
             ["type", k @ ..] => parse_kind(k).and_then(|k| {
                 if index.is_some() && c.kind.as_ref().is_some_and(|o| *o != k) {
                     return Err(format!("delete {name} first to change its type"));
@@ -1455,6 +1701,14 @@ impl Server {
                 c.descr = None;
                 index.map_or(Ok(()), |i| net::set_alias(ctl, i, "").map_err(text))
             }
+            ["mpls", "enable"] => {
+                c.mpls = Some(true);
+                Ok(())
+            }
+            ["mpls", "disable"] | ["no", "mpls", ..] => {
+                c.mpls = Some(false);
+                Ok(())
+            }
             ["master", m] => check_name(m).map(|m| c.master = Some(m)),
             ["no", "master" | "vrf", ..] => {
                 c.master = None;
@@ -1477,15 +1731,20 @@ impl Server {
                     _ => Ok(()),
                 }
             }),
-            _ => Err(format!("unknown command: {line}")),
+            _ => {
+                if !was_there {
+                    self.conf.ifs.remove(&name);
+                }
+                return Err(CmdError::Unknown);
+            }
         };
         if r.is_err() && !was_there {
             self.conf.ifs.remove(&name);
         }
-        r
+        r.map_err(CmdError::Failed)
     }
 
-    fn show(&self, w: &[&str]) -> Result<String, String> {
+    fn show(&self, w: &[&str]) -> Result<String, CmdError> {
         use std::fmt::Write;
         let mut s = String::new();
         match w {
@@ -1529,7 +1788,7 @@ impl Server {
                     }
                 }
                 if s.is_empty() && w.len() == 2 {
-                    return Err(format!("no interface {}", w[1]));
+                    return Err(format!("no interface {}", w[1]).into());
                 }
             }
             ["vrf"] => {
@@ -1554,6 +1813,13 @@ impl Server {
                 let _ = writeln!(s, "Waiting for the kernel {}", r.queued + self.in_flight);
                 let _ = writeln!(s, "Failed installations   {}", self.rib.failed);
             }
+            ["mpls", "table"] => return Ok(self.show_mpls()),
+            ["label-table"] => {
+                let _ = writeln!(s, "Dynamic labels: {} to {}", self.pool.dynamic.0, self.pool.dynamic.1);
+                for (a, b, p) in self.pool.iter() {
+                    let _ = writeln!(s, "{a}-{b} {}", p.name());
+                }
+            }
             _ => return Err("expected: show interface [NAME|brief] | vrf | ip route ... | ipv6 route ... | nexthop-group | running-config | memory".into()),
         }
         Ok(s)
@@ -1561,7 +1827,7 @@ impl Server {
 
     /// `show ip route [vrf NAME] [summary | PROTOCOL | ADDRESS | PREFIX]`
     fn show_route(&self, v6: bool, mut w: &[&str]) -> Reply {
-        let err = |e: String| Reply::Text(Err(e));
+        let err = |e: String| Reply::Text(Err(e.into()));
         let mut vrf = 0;
         if let ["vrf", name, rest @ ..] = w {
             match self.sent_vrfs.values().find(|v| v.name == *name) {
@@ -1610,7 +1876,7 @@ fn sysctl(path: &str, on: bool) -> Result<(), String> {
 }
 
 /// Do something unless it failed before. True if it succeeded now.
-fn attempt(s: &mut IfState, name: &str, what: &str, f: impl FnOnce() -> Result<(), NlError>) -> bool {
+fn attempt<E: std::fmt::Display>(s: &mut IfState, name: &str, what: &str, f: impl FnOnce() -> Result<(), E>) -> bool {
     if s.failed.contains_key(what) {
         return false;
     }
