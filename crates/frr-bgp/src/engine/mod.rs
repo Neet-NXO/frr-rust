@@ -12,6 +12,7 @@ mod labels;
 mod local;
 mod monitor;
 pub mod show;
+pub mod srv6;
 mod vpn;
 #[cfg(test)]
 mod tests;
@@ -453,6 +454,7 @@ pub struct Engine {
     hostname: String,
     stopping: bool,
     vpn: vpn::VpnState,
+    srv6: srv6::State,
 }
 
 pub struct Handle {
@@ -516,6 +518,7 @@ impl Engine {
             stopping: false,
             labels: Default::default(),
             vpn: Default::default(),
+            srv6: Default::default(),
         };
         (e, Handle { tx, ctl: ctl_rx })
     }
@@ -781,12 +784,16 @@ impl Engine {
                 c.listen_ranges.clear();
                 c
             };
-            if !fresh && sel(&was) != sel(n) {
+            if !fresh && was.srv6.reduced != n.srv6.reduced {
+                // Routes imported from here are installed by other instances.
+                (0..self.insts.len()).for_each(|j| self.redecide(j));
+            } else if !fresh && sel(&was) != sel(n) {
                 self.redecide(i);
             }
         }
         self.configure_labels(old_srgb);
         self.sync_vrf_labels();
+        self.sync_sids();
         self.sync_leaks();
         self.subscribe();
         self.find_neighbours();
@@ -1505,6 +1512,8 @@ impl Engine {
                     }
                 }
                 self.sync_vrf_labels();
+                self.sync_sids();
+                self.sync_leaks();
             }
             RibEvent::VrfGone { name, .. } => {
                 self.vrfs.remove(&name);
@@ -1520,6 +1529,8 @@ impl Engine {
                     }
                 }
                 self.sync_vrf_labels();
+                self.sync_sids();
+                self.sync_leaks();
             }
             RibEvent::Redistribute { vrf, routes } => {
                 for i in 0..self.insts.len() {
@@ -1559,7 +1570,10 @@ impl Engine {
             }
             RibEvent::Labels { start, size } => self.labels_event(start, size),
             RibEvent::LabelFailed { label, error } => module_api::info!("label {label} was not installed: {error}"),
-            // SRv6 and EVPN do not use the RIB yet.
+            RibEvent::Locator(l) => self.locator_event(l),
+            RibEvent::LocatorGone { name } => self.locator_gone(&name),
+            RibEvent::SidFailed { sid, error } => module_api::info!("segment {sid} was not installed: {error}"),
+            // EVPN does not use the RIB yet.
             _ => {}
         }
         self.mark();
@@ -1768,9 +1782,10 @@ impl Engine {
                 protos.extend(a.redistribute.iter().filter_map(|x| rib_api::Proto::ALL.into_iter().find(|p| p.name() == x.0)));
             }
         }
+        let locators = self.insts.iter().any(|i| i.conf.srv6.locator.is_some());
         protos.sort_unstable();
         protos.dedup();
-        let _ = r.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, redistribute: protos, fib_results: fib, ..Default::default() });
+        let _ = r.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, redistribute: protos, fib_results: fib, locators, ..Default::default() });
     }
 
     // ---- decision process ----------------------------------------------
@@ -2040,12 +2055,21 @@ impl Engine {
                 n.vrf = Some(src.vrf);
                 return Some(n);
             }
+            let sid = attr::srv6_service(a).filter(|_| !a.has(attr::F_OWN_SID));
             let mut n = NextHop::gateway(scope::bare(via));
             n.ifindex = scope::of(via);
             if a.scope as usize != i {
                 n.vrf = Some(self.insts[a.scope as usize].vrf);
             }
-            n.encap = labels::encap(a.label);
+            n.encap = match sid {
+                Some(_) => {
+                    // What is tracked is the segment, and the RIB finds the way there.
+                    n.gateway = None;
+                    let s = rib_api::Segments::new(&[attr::srv6_sid(a)?])?;
+                    rib_api::Encap::Srv6(s.reduced(self.insts[a.scope as usize].conf.srv6.reduced))
+                }
+                None => labels::encap(a.label),
+            };
             Some(n)
         };
         let mut hops = vec![hop(&a)?];
@@ -2282,6 +2306,9 @@ fn default_router_id() -> Ipv4Addr {
 
 /// The address that decides whether a next hop can be used.
 fn tracked_nexthop(a: &Attrs) -> IpAddr {
+    if let Some(s) = attr::srv6_sid(a).filter(|_| !a.has(attr::F_OWN_SID)) {
+        return s.into();
+    }
     match a.x().nh_ll.map(|l| IpAddr::V6(l.into())) {
         Some(l) if scope::of(l) != 0 => l,
         _ => a.nexthop,

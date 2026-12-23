@@ -2,6 +2,7 @@
 //! BGP runs inside the main program, see `frr_bgp::daemon`.
 //!
 //!   frr-bgpd -f bgpd.conf [--socket PATH] [--port N] [--listen ADDR]...
+//!           [--locator NAME,PREFIX,BLOCK,NODE,FUNCTION[,usid]]...
 //!   frr-bgpd --socket PATH -c "show bgp summary"      send a command
 
 use frr_bgp::daemon::{self, Bgp};
@@ -25,6 +26,7 @@ fn run() -> Result<(), String> {
     let mut opt = Options::default();
     let mut cmds: Vec<String> = vec![];
     let mut listen = vec![];
+    let mut locators = vec![];
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut v = || it.next().ok_or(format!("{a} needs a value"));
@@ -33,6 +35,7 @@ fn run() -> Result<(), String> {
             "--socket" => socket = v()?,
             "--port" | "-p" => opt.port = v()?.parse().map_err(|_| "bad port")?,
             "--listen" | "-l" => listen.push(v()?.parse().map_err(|_| "bad address")?),
+            "--locator" => locators.push(locator(&v()?).ok_or("bad locator")?),
             "-c" => cmds.push(v()?),
             _ => return Err(format!("unknown option {a}")),
         }
@@ -55,7 +58,7 @@ fn run() -> Result<(), String> {
         Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?,
         None => String::new(),
     };
-    let (bgp, warn) = Bgp::start(daemon::Options { config, sessions: opt, ..Default::default() })?;
+    let (bgp, warn) = Bgp::start(daemon::Options { config, sessions: opt, locators, ..Default::default() })?;
     for w in warn {
         eprintln!("not supported, ignored: {w}");
     }
@@ -82,6 +85,20 @@ fn run() -> Result<(), String> {
     let r = bgp.wait();
     let _ = std::fs::remove_file(&socket);
     r
+}
+
+/// NAME,PREFIX, then the lengths of block, node and function, and `usid`.
+fn locator(s: &str) -> Option<rib_api::Locator> {
+    let f: Vec<&str> = s.split(',').collect();
+    let n = |i: usize| f.get(i)?.parse().ok();
+    Some(rib_api::Locator {
+        name: f.first()?.to_string(),
+        prefix: f.get(1)?.parse().ok()?,
+        block_len: n(2)?,
+        node_len: n(3)?,
+        func_len: n(4)?,
+        usid: f.get(5) == Some(&"usid"),
+    })
 }
 
 /// Run `f` once on SIGINT or SIGTERM.

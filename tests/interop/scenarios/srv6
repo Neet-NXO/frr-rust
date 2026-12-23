@@ -1,0 +1,94 @@
+!locator MAIN fc00:0:1::/48 32 16 16 usid
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp default ipv4-unicast
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ neighbor 10.0.0.14 remote-as 65014
+ neighbor 10.0.0.2 remote-as 65000
+ neighbor 10.0.0.3 remote-as 65000
+ segment-routing srv6
+  locator MAIN
+ exit
+ address-family ipv4 vpn
+  neighbor 10.0.0.12 activate
+  neighbor 10.0.0.2 activate
+  neighbor 10.0.0.2 encapsulation-srv6
+  neighbor 10.0.0.3 activate
+  neighbor 10.0.0.3 encapsulation-mpls
+ exit-address-family
+ address-family ipv4 unicast
+  neighbor 10.0.0.13 activate
+  neighbor 10.0.0.13 encapsulation-srv6
+  neighbor 10.0.0.14 activate
+  neighbor 10.0.0.14 encapsulation-srv6-relax
+  network 10.9.0.0/16
+  sid export 10 route-map SID
+ exit-address-family
+router bgp 65000 vrf S6RED
+ bgp router-id 10.0.0.1
+ no bgp network import-check
+ address-family ipv4 unicast
+  network 10.1.0.0/16
+  sid vpn export 300
+  rd vpn export 65000:1
+  rt vpn both 65000:100
+  export vpn
+  import vpn
+ exit-address-family
+ address-family ipv6 unicast
+  network 2001:db8:1::/48
+  sid vpn export explicit fc00:0:1:fe01::
+  rd vpn export 65000:1
+  rt vpn both 65000:100
+  export vpn
+  import vpn
+ exit-address-family
+router bgp 65000 vrf S6BLUE
+ bgp router-id 10.0.0.1
+ no bgp network import-check
+ sid vpn per-vrf export 301
+ address-family ipv4 unicast
+  network 10.2.0.0/16
+  rd vpn export 65000:2
+  rt vpn both 65000:200
+  export vpn
+  import vpn
+ exit-address-family
+ address-family ipv6 unicast
+  network 2001:db8:2::/48
+  rd vpn export 65000:2
+  rt vpn both 65000:200
+  export vpn
+  import vpn
+ exit-address-family
+ip prefix-list NOSID deny 10.8.0.0/16
+ip prefix-list NOSID permit any
+route-map SID permit 10
+ match ip address prefix-list NOSID
+---
+peer 12 af=vpn4
+peer 13 af=v4
+peer 14 af=v4
+peer 2 af=vpn4
+peer 3 af=vpn4
+sleep 2
+dump a
+# Without a segment
+send 12 vpn4|65009:1,10.6.0.0/16,78 rt=65000:100
+# With one: the function in the label, and complete
+send 12 vpn4|65009:1,10.7.0.0/16,917520 rt=65000:100 psid=0500220001001e00fc00000000090000000000000000000000003f00010006201010001030
+send 2 vpn4|65009:2,10.12.0.0/16,3 rt=65000:100 psid=0500220001001e00fc0000000009e001000000000000000000003f00010006201010000000
+send 14 10.11.0.0/16 psid=0500220001001e00fc0000000009e001000000000000000000003f00010006201010000000
+send 14 10.5.0.0/16
+send 14 10.8.0.0/16
+dump b
+conf router bgp 65000; segment-routing srv6; no srv6-only
+conf router bgp 65000 vrf S6RED; address-family ipv4 unicast; label vpn export 500
+dump c
+conf router bgp 65000; address-family ipv4 unicast; no sid export 10
+dump d
+conf router bgp 65000; segment-routing srv6; no locator MAIN
+dump e

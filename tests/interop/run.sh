@@ -26,14 +26,17 @@ one() { # scenario implementation
     local vrfs=(); vrfs=($(sed -n 's/^router bgp .* vrf //p' "$d/conf"))
     local ns=(); [ ${#vrfs[@]} = 0 ] || ns=(-n)
     for v in "${vrfs[@]}"; do ip netns add $v; ip -n $v link set lo up; done
-    ip netns exec $D $FRR_BUILD/zebra/zebra "${ns[@]}" -A 127.0.0.1 -z "$d/zserv" -i "$d/zebra.pid" -f /dev/null --vty_socket "$d" >"$d/log" 2>&1 & pids+=($!)
+    # "!locator NAME PREFIX BLOCK NODE FUNCTION [usid|FORMAT]" in the configuration
+    sed -nE 's/^!locator (\S+) (\S+) (\S+) (\S+) (\S+) ?(.*)/segment-routing\n srv6\n  locators\n   locator \1\n    prefix \2 block-len \3 node-len \4 func-bits \5\n    behavior \6/p' "$d/conf" | sed -E '/behavior $/d; s/ behavior (usid-.*)/ format \1/' > "$d/zebra.conf"
+    ip netns exec $D $FRR_BUILD/zebra/zebra "${ns[@]}" -A 127.0.0.1 -z "$d/zserv" -i "$d/zebra.pid" -f "$d/zebra.conf" --vty_socket "$d" >"$d/log" 2>&1 & pids+=($!)
     sleep 2
     local mod=(); grep -q "bmp targets" "$d/conf" && mod=(-M "${FRR_BMP:-$FRR_BUILD/bgpd/.libs/bgpd_bmp.so}")
     ip netns exec $D $FRR_BUILD/bgpd/bgpd "${mod[@]}" -A 127.0.0.1 -n -z "$d/zserv" -i "$d/bgpd.pid" -f "$d/conf" --vty_socket "$d" >>"$d/log" 2>&1 & pids+=($!)
     sleep 3
     local c="cat > $d/x; $FRR_BUILD/vtysh/vtysh --vty_socket $d -f $d/x >>$d/log 2>&1; sleep 2"
   else
-    ip netns exec $D "$bin/frr-bgpd" -f "$d/conf" --socket "$d/sock" >"$d/log" 2>&1 & pids+=($!)
+    local loc=(); loc=($(sed -n 's/^!locator //p' "$d/conf" | tr ' ' , | sed 's/,usid-.*/,usid/; s/^/--locator /'))
+    ip netns exec $D "$bin/frr-bgpd" "${loc[@]}" -f "$d/conf" --socket "$d/sock" >"$d/log" 2>&1 & pids+=($!)
     sleep 1
     local c="(echo configure; cat) > $d/x; $bin/frr-bgpd --socket $d/sock -c \"\$(cat $d/x)\" >>$d/log 2>&1"
   fi
