@@ -587,6 +587,8 @@ pub struct Locator {
     pub func_len: u8,
     /// Micro-segments (behavior uSID).
     pub usid: bool,
+    /// The last router but one removes the routing header (flavor PSP).
+    pub psp: bool,
 }
 
 /// What a local SRv6 segment does.

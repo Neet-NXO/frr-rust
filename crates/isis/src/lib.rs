@@ -12,6 +12,7 @@ mod orig;
 pub mod show;
 pub mod spf;
 pub mod sr;
+pub mod srv6;
 mod syntax;
 pub mod tlv;
 

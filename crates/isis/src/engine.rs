@@ -23,6 +23,8 @@ pub enum Out {
     /// Ranges of labels, by their start and size.
     Reserve(u32, u32),
     Release(u32, u32),
+    /// All our SRv6 segments.
+    Sids(BTreeMap<std::net::Ipv6Addr, SidAction>),
     Trap(module_api::snmp::Trap),
     /// Watch a neighbour, or with `None` no longer.
     Bfd { ifindex: u32, local: IpAddr, peer: IpAddr, conf: Option<Option<String>> },
@@ -270,6 +272,7 @@ pub struct Engine {
     pub installed: BTreeMap<Prefix, RouteAttrs>,
     pub rib_dirty: bool,
     pub sr: crate::sr::Sr,
+    pub srv6: crate::srv6::Srv6,
     /// Labels of remote routers, from LDP.
     pub remote: BTreeMap<ldp_api::Tunnel, ldp_api::RemoteLabels>,
     /// What LDP was asked for.
@@ -287,7 +290,7 @@ impl Engine {
         Engine {
             now, wall, vrf, conf: Conf::new(false, ""), hostname: String::new(), rid: None, links: BTreeMap::new(), circuits: BTreeMap::new(),
             levels: Default::default(), timers: Timers::default(), rng: Rng::new(seed), out: vec![], stats: Stats::default(), names: BTreeMap::new(),
-            redist: BTreeMap::new(), starting: false, installed: BTreeMap::new(), rib_dirty: false, sr: Default::default(), remote: BTreeMap::new(), asked: BTreeSet::new(), started: now,
+            redist: BTreeMap::new(), starting: false, installed: BTreeMap::new(), rib_dirty: false, sr: Default::default(), srv6: Default::default(), remote: BTreeMap::new(), asked: BTreeSet::new(), started: now,
             next_num: 0, was_overloaded: false, told: BTreeMap::new(),
         }
     }
@@ -339,6 +342,7 @@ impl Engine {
         }
         if std::mem::take(&mut self.sr.check) {
             self.sync_adj_sids();
+            self.sync_srv6();
         }
         if std::mem::take(&mut self.rib_dirty) {
             self.install();
@@ -602,6 +606,7 @@ impl Engine {
         for i in self.circuits.keys().copied().collect::<Vec<_>>() {
             self.circuit_down(i, "Process stopped");
         }
+        self.stop_srv6();
         self.circuits.clear();
     }
 
