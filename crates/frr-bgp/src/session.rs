@@ -846,13 +846,14 @@ pub fn interface_addrs() -> Vec<(String, IpAddr, u8)> {
     out
 }
 
-/// First address of an interface, for `update-source <interface>`.
+/// First address of an interface, for `update-source <interface>`. Not 127.0.0.1 or
+/// ::1: the kernel gives them to `lo`, before the router's own.
 fn interface_addr(name: &str, v6: bool) -> Option<IpAddr> {
     interface_addrs()
         .into_iter()
         .filter(|(n, a, _)| n == name && a.is_ipv6() == v6)
         .map(|x| x.1)
-        .find(|a| !matches!(a, IpAddr::V6(a) if a.segments()[0] & 0xffc0 == 0xfe80))
+        .find(|a| !a.is_loopback() && !matches!(a, IpAddr::V6(a) if a.segments()[0] & 0xffc0 == 0xfe80))
 }
 
 async fn close(mut s: TcpStream, n: Notification) {
