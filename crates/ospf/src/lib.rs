@@ -9,8 +9,13 @@ pub mod engine;
 mod flood;
 mod gr;
 pub mod lsa;
+pub mod module;
 mod nbr;
 mod orig;
 pub mod packet;
 pub mod spf;
+mod show;
 pub mod sr;
+mod syntax;
+
+pub use module::{Ospf, Ospf6};

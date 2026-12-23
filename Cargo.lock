@@ -98,6 +98,7 @@ dependencies = [
  "libc",
  "mimalloc",
  "module-api",
+ "ospf",
  "regex",
  "zebra",
 ]

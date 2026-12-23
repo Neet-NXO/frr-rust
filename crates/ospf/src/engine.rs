@@ -829,11 +829,12 @@ impl Engine {
     // ---- redistribution ----
 
     pub fn redistributed(&mut self, routes: Vec<RedistributedRoute>) {
+        let want = self.redist_protos();
         for r in routes {
             if r.prefix.is_ipv6() != self.v3 {
                 continue;
             }
-            match r.route {
+            match r.route.filter(|_| want.contains(&r.proto)) {
                 Some(a) => {
                     self.redist.entry(r.prefix).or_default().insert(r.proto, a);
                 }
@@ -858,6 +859,26 @@ impl Engine {
             s.extend(Proto::ALL.iter().copied().filter(|p| !matches!(p, Proto::Ospf | Proto::Ospf6)));
         }
         s
+    }
+
+    pub fn clear_neighbors(&mut self, ifname: Option<&str>) {
+        let all: Vec<(IfId, NbrId)> = self
+            .ifs
+            .iter()
+            .filter(|(_, f)| ifname.is_none_or(|n| f.name == n))
+            .flat_map(|(i, f)| f.nbrs.keys().map(|n| (*i, *n)))
+            .collect();
+        for (i, n) in all {
+            self.nbr_down(i, n, "cleared by command");
+        }
+    }
+
+    pub fn clear_neighbor(&mut self, rid: u32) {
+        let all: Vec<(IfId, NbrId)> =
+            self.ifs.iter().flat_map(|(i, f)| f.nbrs.iter().filter(|(_, x)| x.rid == rid).map(|(n, _)| (*i, *n))).collect();
+        for (i, n) in all {
+            self.nbr_down(i, n, "cleared by command");
+        }
     }
 
     /// Before the end: withdraw what we have said.
