@@ -112,9 +112,9 @@ impl Pce {
             }
         }
     }
-    /// All messages until there are none for some time.
+    /// All messages until there are none for some time. FRR holds reports back for 3 s.
     fn all(&mut self) -> Vec<Message> {
-        std::iter::from_fn(|| self.next(3)).collect()
+        std::iter::from_fn(|| self.next(5)).collect()
     }
 }
 
@@ -141,7 +141,7 @@ fn conversation(l: &Listener) -> (Pce, Vec<Vec<Message>>) {
     let asked = steps[1].iter().find(|m| m.kind == REQUEST).expect("no request");
     p.send(Message::new(REPLY, [Body::Request { id: number(asked) }.into(), hops(&[17001, 17002]).into()]));
     steps.push(p.all());
-    let id = lsp(steps[2].iter().rfind(|m| lsp(m).delegated).expect("not delegated")).id;
+    let id = lsp(steps[2].iter().rfind(|m| lsp(m).delegated).unwrap_or_else(|| panic!("not delegated: {steps:#?}"))).id;
     p.send(Message::new(UPDATE, [Body::Change { id: 5, remove: false }.into(), Body::Lsp(Lsp { id, delegated: true, ..Lsp::default() }).into(), hops(&[17003]).into()]));
     steps.push(p.all());
     let made = Lsp { name: Some("made".into()), delegated: true, ..Lsp::default() };
