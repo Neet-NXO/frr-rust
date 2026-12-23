@@ -1,0 +1,9 @@
+[package]
+name = "bfd-api"
+description = "Interface between routing protocols and the BFD implementation"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+rib-api = { path = "../rib-api" }
