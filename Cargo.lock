@@ -12,6 +12,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bfd"
+version = "0.1.0"
+dependencies = [
+ "bfd-api",
+ "libc",
+ "module-api",
+ "proto-rt",
+ "rib-api",
+ "serde_json",
+ "testnet",
+]
+
+[[package]]
 name = "bfd-api"
 version = "0.1.0"
 dependencies = [
@@ -103,15 +116,19 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 name = "frr"
 version = "0.1.0"
 dependencies = [
+ "bfd",
  "bfd-api",
  "filter",
  "isis",
+ "ldp",
  "ldp-api",
  "libc",
  "mimalloc",
  "module-api",
  "ospf",
  "regex",
+ "rip",
+ "testnet",
  "zebra",
 ]
 
@@ -185,6 +202,20 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "ldp"
+version = "0.1.0"
+dependencies = [
+ "filter",
+ "ldp-api",
+ "libc",
+ "module-api",
+ "proto-rt",
+ "rib-api",
+ "serde_json",
+ "testnet",
+]
 
 [[package]]
 name = "ldp-api"
@@ -263,6 +294,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "proto-rt"
+version = "0.1.0"
+dependencies = [
+ "hmac",
+ "libc",
+ "md-5",
+ "module-api",
+ "rib-api",
+ "serde_json",
+ "sha1",
+ "sha2",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -305,6 +350,19 @@ name = "rib-api"
 version = "0.1.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "rip"
+version = "0.1.0"
+dependencies = [
+ "bfd",
+ "bfd-api",
+ "filter",
+ "module-api",
+ "proto-rt",
+ "rib-api",
+ "testnet",
 ]
 
 [[package]]
@@ -394,6 +452,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "testnet"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "module-api",
+ "rib-api",
+ "zebra",
 ]
 
 [[package]]

@@ -11,11 +11,17 @@ filter = { path = "../filter" }
 bfd-api = { path = "../bfd-api" }
 ldp-api = { path = "../ldp-api" }
 zebra = { path = "../zebra" }
+bfd = { path = "../bfd" }
+ldp = { path = "../ldp" }
+rip = { path = "../rip" }
 ospf = { path = "../ospf" }
 isis = { path = "../isis" }
 libc = "0.2"
 regex = "1"
 mimalloc = { version = "0.1", default-features = false }
+
+[dev-dependencies]
+testnet = { path = "../testnet" }
 
 [[bin]]
 name = "frr"
