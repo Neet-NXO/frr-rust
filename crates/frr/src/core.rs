@@ -1,0 +1,222 @@
+//! The settings that belong to no protocol: names, logging, access.
+
+use crate::host::lock;
+use crate::logging::{self, Targets};
+use module_api::log::Level;
+use module_api::*;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+
+pub struct Core;
+
+#[derive(Default)]
+struct Running {
+    /// Section (`line vty` or none) and statement.
+    lines: Mutex<Vec<(bool, String)>>,
+}
+
+const COMMANDS: &[Command] = {
+    use Section::*;
+    const LEVELS: &str = "Log messages up to this level";
+    &[
+        Command::exec("show logging", "Where messages go, and the latest ones"),
+        Command::config(Top, "hostname NAME", "Name shown in the prompt"),
+        Command::config(Top, "domainname NAME", "Domain name"),
+        Command::config(Top, "frr version LINE...", "Version that wrote the configuration"),
+        Command::config(Top, "frr defaults <traditional|datacenter>", "Set of default settings"),
+        Command::config(Top, "log stdout [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", LEVELS),
+        Command::config(Top, "log syslog [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", LEVELS),
+        Command::config(Top, "log file FILE [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", LEVELS),
+        Command::config(Top, "log facility NAME", "Facility for syslog"),
+        Command::config(Top, "log record-priority", "Write the level of each message"),
+        Command::config(Top, "log timestamp precision (0-6)", "Digits after the second"),
+        Command::config(Top, "log commands", "Log all commands"),
+        Command::config(Top, "service integrated-vtysh-config", "One configuration file (always the case)"),
+        Command::config(Top, "service password-encryption", "Accepted for compatibility"),
+        Command::config(Top, "service advanced-vty", "Accepted for compatibility"),
+        Command::config(Top, "service terminal-length (0-512)", "Accepted for compatibility"),
+        Command::config(Top, "banner motd line LINE...", "Text shown at login"),
+        Command::config(LineVty, "exec-timeout (0-35791) [(0-2147483)]", "Accepted for compatibility"),
+    ]
+};
+
+impl Module for Core {
+    fn name(&self) -> &'static str {
+        "core"
+    }
+    fn commands(&self) -> &'static [Command] {
+        COMMANDS
+    }
+    fn start(&self, _: Context) -> Result<Arc<dyn Instance>, String> {
+        Ok(Arc::new(Running::default()))
+    }
+}
+
+/// How many words identify a setting; `None` if it is not ours.
+fn key(vty: bool, w: &[&str]) -> Option<usize> {
+    Some(match w {
+        ["exec-timeout", ..] | ["login"] | ["access-class", ..] if vty => 1,
+        ["ipv6", "access-class", ..] if vty => 2,
+        _ if vty => return None,
+        ["hostname" | "domainname" | "password", ..] => 1,
+        ["frr", "version" | "defaults", ..] | ["enable", "password", ..] => 2,
+        ["service", ..] | ["banner", "motd", ..] => 2,
+        ["log", "timestamp", "precision", ..] => 3,
+        ["log", "stdout" | "syslog" | "file" | "facility" | "record-priority" | "commands", ..] => 2,
+        ["line", "vty"] | ["allow-reserved-ranges"] => w.len(),
+        _ => return None,
+    })
+}
+
+fn level(w: Option<&&str>) -> Result<Level, String> {
+    Ok(match w {
+        None => Level::Debug,
+        Some(l) => match *l {
+            "emergencies" | "alerts" | "critical" | "errors" => Level::Error,
+            "warnings" => Level::Warn,
+            "notifications" | "informational" => Level::Info,
+            "debugging" => Level::Debug,
+            l => return Err(format!("unknown level '{l}'")),
+        },
+    })
+}
+
+fn targets(lines: &[(bool, String)]) -> Result<Targets, String> {
+    let mut t = Targets::default();
+    let mut any = false;
+    for (_, l) in lines {
+        let w: Vec<&str> = l.split(' ').collect();
+        match w[..] {
+            ["log", "stdout", ..] => {
+                t.stdout = Some(level(w.get(2))?);
+                any = true;
+                continue;
+            }
+            ["log", "syslog", ..] => t.syslog = Some(level(w.get(2))?),
+            ["log", "file", p, ..] => t.file = Some((p.into(), level(w.get(3))?)),
+            ["log", "record-priority"] => t.priority = true,
+            ["log", "timestamp", "precision", n] => t.precision = n.parse().ok().filter(|n| *n <= 6).ok_or("precision is 0 to 6")?,
+            ["log", "facility", f] => {
+                t.facility = match f {
+                    "kern" => libc::LOG_KERN,
+                    "user" => libc::LOG_USER,
+                    "daemon" => libc::LOG_DAEMON,
+                    "auth" => libc::LOG_AUTH,
+                    "syslog" => libc::LOG_SYSLOG,
+                    _ => {
+                        let n: i32 = f.strip_prefix("local").and_then(|n| n.parse().ok()).filter(|n| (0..8).contains(n)).ok_or(format!("unknown facility '{f}'"))?;
+                        libc::LOG_LOCAL0 + (n << 3)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Without `log stdout`, only if there is no other place to look.
+    if !any && (t.syslog.is_some() || t.file.is_some()) {
+        t.stdout = None;
+    }
+    Ok(t)
+}
+
+impl Running {
+    fn one(lines: &mut Vec<(bool, String)>, l: &ConfigLine) -> Result<(), CmdError> {
+        let vty = match l.section() {
+            Section::Top => false,
+            Section::LineVty => true,
+            _ => return Err(CmdError::Unknown),
+        };
+        let (no, w) = l.words();
+        let n = key(vty, &w).ok_or(CmdError::Unknown)?;
+        let same = |o: &(bool, String)| {
+            let o_w: Vec<&str> = o.1.trim_start_matches("no ").split(' ').collect();
+            o.0 == vty && o_w.len() >= n && w.len() >= n && o_w[..n] == w[..n]
+        };
+        if w.len() < n || (!no && w.len() == 1 && w[0] != "login" && w[0] != "allow-reserved-ranges") {
+            return Err("Command incomplete".into());
+        }
+        let at = lines.iter().position(same);
+        // Only this one means something when negated.
+        let keep = !no || (vty && w[0] == "login");
+        match (at, keep) {
+            (Some(i), true) => lines[i].1 = l.line.clone(),
+            (None, true) => lines.push((vty, l.line.clone())),
+            (Some(_), false) => lines.retain(|o| !same(o) && !(w[0] == "line" && o.0)),
+            (None, false) => {}
+        }
+        Ok(())
+    }
+}
+
+impl Instance for Running {
+    fn configure(&self, new: &[ConfigLine]) -> Vec<Result<(), CmdError>> {
+        let mut g = lock(&self.lines);
+        let before = targets(&g).unwrap_or_default();
+        let r = new
+            .iter()
+            .map(|l| {
+                let mut v = g.clone();
+                Running::one(&mut v, l)?;
+                let t = targets(&v)?;
+                // Open the file now, to answer for it.
+                if t.file != before.file && t.file != targets(&g).unwrap_or_default().file {
+                    logging::set(t)?;
+                }
+                *g = v;
+                Ok(())
+            })
+            .collect();
+        if let Ok(t) = targets(&g) {
+            if t != before {
+                if let Err(e) = logging::set(t) {
+                    warn!("{e}");
+                }
+            }
+        }
+        r
+    }
+
+    fn running_config(&self) -> String {
+        let g = lock(&self.lines);
+        let mut s: String = g.iter().filter(|l| !l.0 && l.1 != "line vty").map(|l| format!("{}\n", l.1)).collect();
+        if g.iter().any(|l| l.1 == "line vty") {
+            s.push_str("line vty\n");
+            s.extend(g.iter().filter(|l| l.0).map(|l| format!(" {}\n", l.1)));
+            s.push_str("exit\n");
+        }
+        s
+    }
+
+    fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
+        if line != "show logging" {
+            return Err(CmdError::Unknown);
+        }
+        let t = targets(&lock(&self.lines))?;
+        writeln!(out, "stdout: {}", t.stdout.map_or("off".into(), |l| l.to_string()))?;
+        writeln!(out, "syslog: {}", t.syslog.map_or("off".into(), |l| l.to_string()))?;
+        writeln!(out, "file: {}\n", t.file.map_or("off".into(), |(p, l)| format!("{} {l}", p.display())))?;
+        for l in logging::recent() {
+            writeln!(out, "{l}")?;
+        }
+        Ok(())
+    }
+
+    fn stop(&self, _: Stop) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings() {
+        let r = Running::default();
+        let c = |t: &str| r.configure(&module_api::config::parse(t));
+        assert!(c("hostname a\nhostname b\nlog file /nonexistent/x\nline vty\n exec-timeout 0 0\n no login\nexit\nrouter bgp 1")
+            .iter().map(|r| r.is_ok()).eq([true, true, false, true, true, true, false]));
+        assert_eq!(r.running_config(), "hostname b\nline vty\n exec-timeout 0 0\n no login\nexit\n");
+        assert_eq!(c("no hostname\nno line vty\nhostname"), [Ok(()), Ok(()), Err("Command incomplete".into())]);
+        assert_eq!(r.running_config(), "");
+        assert_eq!(c("log syslog warnings\nlog stdout loud")[1], Err("unknown level 'loud'".into()));
+    }
+}

@@ -222,7 +222,7 @@ enum Lfe {
 
 struct Label {
     /// In order of preference.
-    from: Vec<(Proto, Lfe)>,
+    from: Vec<(Proto, Lfe, bool)>,
     installed: bool,
 }
 
@@ -651,7 +651,7 @@ impl Core {
     fn relabel(&mut self, f: impl Fn(&Rnh) -> bool) {
         for (l, e) in &self.labels {
             let hit = |a: &Lfe| matches!(a, Lfe::Forward(g) if self.groups[*g].resolved.iter().any(&f));
-            if e.from.iter().any(|(_, a)| hit(a)) {
+            if e.from.iter().any(|(_, a, _)| hit(a)) {
                 self.dirty_labels.insert(*l);
             }
         }
@@ -660,7 +660,7 @@ impl Core {
     fn encode_label(&mut self, label: u32, vrfs: &FastMap<u32, VrfRib>) {
         let Some(e) = self.labels.get(&label) else { return };
         let was = e.installed;
-        let best = e.from.iter().find_map(|(p, a)| {
+        let best = e.from.iter().find_map(|(p, a, _)| {
             let to = match a {
                 Lfe::Pop(v) if vrfs.contains_key(v) => {
                     // The loopback interface stands for the default VRF.
@@ -1171,7 +1171,12 @@ impl Rib {
         Some(self.core.attrs(&k))
     }
 
-    /// From now on routes of `proto` are told apart from those it has now.
+    /// Tells apart what the current connection of `proto` has installed.
+    pub fn generation(&self, proto: Proto) -> bool {
+        self.core.generation[proto as usize]
+    }
+
+    /// From now on routes and labels of `proto` are told apart from those it has now.
     pub fn new_generation(&mut self, proto: Proto) {
         let g = &mut self.core.generation[proto as usize];
         *g = !*g;
@@ -1181,6 +1186,7 @@ impl Rib {
     pub fn flush_old(&mut self, proto: Proto) {
         let g = !self.core.generation[proto as usize];
         self.flush_where(None, |k| k.proto == proto && k.generation == g);
+        self.flush_labels(proto, false);
     }
 
     /// Withdraw all routes of `proto`.
@@ -1317,10 +1323,11 @@ impl Rib {
         if new.is_none() && !self.core.labels.contains_key(&label) {
             return;
         }
+        let generation = self.core.generation[proto as usize];
         let e = self.core.labels.entry(label).or_insert(Label { from: vec![], installed: false });
         let old = e.from.iter().position(|f| f.0 == proto).map(|i| e.from.remove(i).1);
         if let Some(n) = new {
-            e.from.push((proto, n));
+            e.from.push((proto, n, generation));
             e.from.sort_by_key(|f| f.0);
         }
         self.core.dirty_labels.insert(label);
@@ -1329,21 +1336,26 @@ impl Rib {
         }
     }
 
-    /// Remove all labels of a protocol.
-    pub fn flush_labels(&mut self, proto: Proto) {
-        let mine: Vec<u32> = self.core.labels.iter().filter(|(_, e)| e.from.iter().any(|f| f.0 == proto)).map(|(l, _)| *l).collect();
-        for l in mine {
-            self.set_label(proto, l, None);
-        }
-    }
-
     /// Write all labels again, in case the kernel lost some.
     pub fn rewrite_labels(&mut self) {
         self.core.dirty_labels.extend(self.core.labels.keys());
     }
 
-    pub fn max_label(&self) -> Option<u32> {
-        self.core.labels.keys().next_back().copied()
+    pub fn has_label(&self, label: u32) -> bool {
+        self.core.labels.contains_key(&label)
+    }
+
+    pub fn label_owners(&self, label: u32) -> Vec<Proto> {
+        self.core.labels.get(&label).map_or(vec![], |e| e.from.iter().map(|f| f.0).collect())
+    }
+
+    /// Remove labels from before `new_generation`, or all.
+    pub fn flush_labels(&mut self, proto: Proto, all: bool) {
+        let g = !self.core.generation[proto as usize];
+        let old = self.core.labels.iter().filter(|(_, e)| e.from.iter().any(|f| f.0 == proto && (all || f.2 == g)));
+        for l in old.map(|(l, _)| *l).collect::<Vec<u32>>() {
+            self.set_label(proto, l, None);
+        }
     }
 
     fn status(&self, vrf: u32, addr: IpAddr, color: u32) -> NextHopStatus {
@@ -1516,7 +1528,7 @@ impl Rib {
             }
         }
         for (l, e) in &core.labels {
-            if e.from.iter().any(|(_, a)| matches!(a, Lfe::Forward(g) if moved.contains(g))) {
+            if e.from.iter().any(|(_, a, _)| matches!(a, Lfe::Forward(g) if moved.contains(g))) {
                 core.dirty_labels.insert(*l);
             }
         }
@@ -1629,6 +1641,8 @@ impl Rib {
                     }
                 }
                 Some(Key::Nexthop(id)) => {
+                    let e = std::io::Error::from_raw_os_error(*errno);
+                    crate::log!("creating next hop {id}: {e}");
                     if let Some(Some(s)) = self.core.singles.v.get_mut(*id as usize) {
                         s.installed = false;
                     }
@@ -1827,12 +1841,13 @@ impl Rib {
                 s.push_str("\n       ");
             }
             let _ = one(&mut s, h.gateway, h.ifindex);
+            s.push_str(&fmt_encap(&h.encap));
             if h.gateway.is_some() && h.ifindex == 0 {
                 let r = NextHopGroup::new(vec![*h], g.key.nhs.recursive);
                 let r = self.resolver().group(&GroupKey { vrf: g.key.vrf, v6: g.key.v6, nhs: r, fec: g.key.fec.clone() });
                 match r.as_slice() {
                     [] => s.push_str(" inactive"),
-                    [r] if r.gw == h.gateway => {
+                    [r] if r.gw == h.gateway && r.encap == without_implicit_null(h.encap) => {
                         let _ = write!(s, ", {}", ifname(r.ifindex));
                     }
                     r => {
@@ -1840,6 +1855,7 @@ impl Rib {
                         for r in r {
                             s.push_str("\n         *");
                             let _ = one(&mut s, r.gw, r.ifindex);
+                            s.push_str(&fmt_encap(&r.encap));
                         }
                     }
                 }
@@ -1849,8 +1865,39 @@ impl Rib {
             if h.weight != 1 {
                 let _ = write!(s, ", weight {}", h.weight);
             }
+            if h.color != 0 {
+                let _ = write!(s, ", color {}", h.color);
+            }
+            if h.backup {
+                s.push_str(", backup");
+            }
         }
         (k.proto, s)
+    }
+
+    pub fn show_labels(&self, ifname: &dyn Fn(u32) -> String) -> Vec<(u32, Proto, bool, String)> {
+        let mut out = vec![];
+        for (l, e) in &self.core.labels {
+            for (i, (p, a, _)) in e.from.iter().enumerate() {
+                let to = match a {
+                    Lfe::Pop(v) => format!("pop, VRF {}", if *v == 0 { "default".into() } else { ifname(*v) }),
+                    Lfe::Forward(g) => {
+                        let r = &self.core.groups[*g].resolved;
+                        let one = |r: &Rnh| {
+                            let gw = r.gw.map_or(String::new(), |g| format!(" via {g}"));
+                            let how = match r.encap {
+                                Encap::Mpls(l) => format!("swap {}", fmt_labels(&l)),
+                                _ => "pop".into(),
+                            };
+                            format!("{how}{gw} {}", ifname(r.ifindex))
+                        };
+                        if r.is_empty() { "inactive".into() } else { r.iter().map(one).collect::<Vec<_>>().join(", ") }
+                    }
+                };
+                out.push((*l, *p, i == 0 && e.installed, to));
+            }
+        }
+        out
     }
 
     pub fn show_groups(&self, ifname: &dyn Fn(u32) -> String) -> String {
@@ -1872,6 +1919,19 @@ impl Rib {
 impl VrfRib {
     fn queue_parts(&mut self) -> (&mut PrefixTable, Queue<'_>) {
         (&mut self.table, Queue { q4: &mut self.q4, q6: &mut self.q6 })
+    }
+}
+
+pub fn fmt_labels(l: &Labels) -> String {
+    l.as_slice().iter().map(|l| l.to_string()).collect::<Vec<_>>().join("/")
+}
+
+fn fmt_encap(e: &Encap) -> String {
+    match e {
+        Encap::None => String::new(),
+        Encap::Mpls(l) => format!(", label {}", fmt_labels(l)),
+        Encap::Srv6(s) => format!(", seg6 {}", s.as_slice().iter().map(|s| s.to_string()).collect::<Vec<_>>().join(",")),
+        Encap::Vxlan { vni, router_mac } => format!(", vni {vni} router-mac {}", crate::config::fmt_mac(router_mac)),
     }
 }
 

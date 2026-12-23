@@ -747,12 +747,14 @@ pub trait RibClient: Send + Sync {
         Ok(())
     }
 
-    /// Keep this protocol's routes for that long after the client is dropped, for
-    /// a graceful restart. When the time is up, or on `sweep`, those that the next
-    /// client has not announced again are withdrawn.
+    /// The protocol is about to restart: do not withdraw what it has installed
+    /// when this client is dropped. A new client of the same protocol takes it
+    /// over; what it has not submitted again after `time` is withdrawn, as is
+    /// everything if no new client has come by then.
     fn hold_routes(&self, _time: std::time::Duration) -> Result<(), RibClosed> {
         Ok(())
     }
+    /// The restart is complete: withdraw what has not been submitted again.
     fn sweep(&self) -> Result<(), RibClosed> {
         Ok(())
     }
