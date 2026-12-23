@@ -2,6 +2,7 @@
 //! routes with a special action in the main table.
 
 use super::*;
+use crate::config::StaticSid;
 use std::fmt::Write;
 use std::net::Ipv6Addr;
 
@@ -31,6 +32,8 @@ pub(super) struct Srv6 {
     source: Option<Ipv6Addr>,
     /// What went wrong, to report it only once.
     failed: BTreeMap<Ipv6Addr, String>,
+    /// Told to clients.
+    sent_sids: BTreeMap<Ipv6Addr, rib_api::StaticSid>,
 }
 
 impl LocatorConf {
@@ -72,8 +75,35 @@ impl Server {
         }
     }
 
+    pub(super) fn static_sids_subscribe(&mut self, id: u64) {
+        if let Some(c) = self.clients.get_mut(&id) {
+            self.srv6.sent_sids.values().for_each(|s| (c.sink)(RibEvent::StaticSid(s.clone())));
+        }
+    }
+
+    /// Tell clients which segments of the configuration are installed.
+    fn tell_static_sids(&mut self) {
+        let mut new = BTreeMap::new();
+        for (p, s) in &self.conf.sids {
+            let (Some(action), IpAddr::V6(sid)) = (self.static_sid(s), p.addr()) else { continue };
+            // Protocols can have the same one, and go first.
+            if self.own.sids.get(&sid).is_none() && self.srv6.installed.get(&sid).is_some_and(|i| i.1) {
+                new.insert(sid, rib_api::StaticSid { sid, action, locator: self.locator_of(sid).cloned() });
+            }
+        }
+        let old = std::mem::replace(&mut self.srv6.sent_sids, new.clone());
+        for c in self.clients.values_mut().filter(|c| c.sub.static_sids) {
+            old.keys().filter(|s| !new.contains_key(s)).for_each(|s| (c.sink)(RibEvent::StaticSidGone { sid: *s }));
+            new.values().filter(|s| old.get(&s.sid) != Some(s)).for_each(|s| (c.sink)(RibEvent::StaticSid(s.clone())));
+        }
+    }
+
+    fn locator_of(&self, sid: Ipv6Addr) -> Option<&Locator> {
+        self.srv6.sent.values().filter(|l| l.prefix.contains(sid.into())).max_by_key(|l| l.prefix.len())
+    }
+
     fn wanted_sid(&self, sid: Ipv6Addr, a: &SidAction, dev: u32, proto: Proto) -> Result<Sid, String> {
-        let loc = self.srv6.sent.values().filter(|l| l.prefix.contains(sid.into())).max_by_key(|l| l.prefix.len());
+        let loc = self.locator_of(sid);
         let (block, node, func, usid) = loc.map_or((0, 0, 0, false), |l| (l.block_len, l.node_len, l.func_len, l.usid));
         // A micro-segment is a prefix: what follows are the next segments.
         let len = match a {
@@ -110,6 +140,11 @@ impl Server {
     /// Bring locators and segments in line with configuration and interfaces.
     pub(super) fn sync_srv6(&mut self) {
         self.tell_locators();
+        self.sync_sids();
+        self.tell_static_sids();
+    }
+
+    fn sync_sids(&mut self) {
         if self.conf.srv6_source != self.srv6.source {
             match nl::set_seg6_source(self.conf.srv6_source.unwrap_or(Ipv6Addr::UNSPECIFIED)) {
                 Ok(()) => {}

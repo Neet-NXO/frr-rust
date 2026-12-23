@@ -220,3 +220,50 @@ fn routes_of_others() {
     }
     n.finish();
 }
+
+#[test]
+fn static_segments() {
+    let v6 = |s: &str| s.parse::<std::net::Ipv6Addr>().unwrap();
+    let (mut n, m) = start(&[2], AF);
+    n.conf("router bgp 65000\n neighbor 2001:db8::3 remote-as 65003\n address-family link-state link-state\n  distribute bgp-fabric-link-state\n");
+    assert!(m.sub.lock().unwrap().as_ref().unwrap().static_sids);
+    let eth = InterfaceInfo {
+        ifindex: 7, name: "eth0".into(), vrf: VrfId::DEFAULT, mtu: 1500, mac: vec![], kind: String::new(), parent: 0, speed: None, broadcast: true, pointopoint: false,
+        multicast: true, loopback: false, admin_up: true, oper_up: true, addrs: vec![InterfaceAddr { addr: v6("2001:db8::1").into(), len: 64, peer: None }],
+    };
+    n.e.handle(Event::Rib(RibEvent::Interface(eth)));
+    n.run();
+    let id = n.e.by_addr[&(0, v6("2001:db8::3").into())];
+    n.up_on(13, id, SocketAddr::new(v6("2001:db8::1").into(), 179), SocketAddr::new(v6("2001:db8::3").into(), 30000), |o| o.asn = 65003);
+    n.run();
+    let locator = rib_api::Locator { name: "MAIN".into(), prefix: "fc00:0:1::/48".parse().unwrap(), block_len: 32, node_len: 16, func_len: 16, usid: true, psp: false };
+    let sid = |n: &mut Net, sid: &str, action| {
+        let s = rib_api::StaticSid { sid: v6(sid), action, locator: Some(locator.clone()) };
+        n.e.handle(Event::Rib(RibEvent::StaticSid(s)));
+        n.run();
+    };
+    use rib_api::SidAction::*;
+    sid(&mut n, "fc00:0:1::", End);
+    sid(&mut n, "fc00:0:1:e001::", EndX { gateway: v6("2001:db8::3").into(), ifindex: 7 });
+    sid(&mut n, "fc00:0:1:e002::", EndX { gateway: v6("fe80::3").into(), ifindex: 7 });
+    // Not to this neighbour, and not about the network.
+    sid(&mut n, "fc00:0:1:e003::", EndX { gateway: v6("2001:db8::4").into(), ifindex: 7 });
+    sid(&mut n, "fc00:0:1:e004::", EndDt6(VrfId::DEFAULT));
+
+    let end = "[S][ST][I0x0][N[q10.0.0.1]][S[sdfc00:0:1::]]";
+    let list = names(&n);
+    assert_eq!(list.iter().filter(|x| x.starts_with("[S]")).collect::<Vec<_>>(), [end]);
+    let j = attribute(&n, 2, end);
+    assert_eq!((&j["srv6EndpointBehavior"]["behavior"], &j["srv6SidStructure"]["lbLen"]), (&"0x2b".into(), &32.into()));
+    let link = list.iter().find(|x| x.starts_with("[E]") && x.contains("2001:db8::3")).expect("a link").clone();
+    let x = attribute(&n, 2, &link)["srv6EndxSids"].clone();
+    let sids: Vec<_> = x.as_array().unwrap().iter().map(|s| (s["sid"].as_str().unwrap(), s["behavior"].as_str().unwrap())).collect();
+    assert_eq!(sids, [("fc00:0:1:e001::", "0x34"), ("fc00:0:1:e002::", "0x34")]);
+
+    n.e.handle(Event::Rib(RibEvent::StaticSidGone { sid: v6("fc00:0:1::") }));
+    n.e.handle(Event::Rib(RibEvent::StaticSidGone { sid: v6("fc00:0:1:e001::") }));
+    n.run();
+    assert!(!names(&n).iter().any(|x| x == end));
+    assert_eq!(attribute(&n, 2, &link)["srv6EndxSids"].as_array().unwrap().len(), 1);
+    n.finish();
+}
