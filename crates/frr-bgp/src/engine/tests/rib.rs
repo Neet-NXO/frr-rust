@@ -58,7 +58,7 @@ impl Mock {
 }
 
 fn nh(n: &mut Net, vrf: u32, a: u8, reachable: bool, connected: bool, metric: u32) {
-    n.e.handle(Event::Rib(RibEvent::NextHop(NextHopStatus { vrf: VrfId(vrf), addr: ip(a), reachable, connected, metric, ifindexes: vec![] })));
+    n.e.handle(Event::Rib(RibEvent::NextHop(NextHopStatus { vrf: VrfId(vrf), addr: ip(a), reachable, connected, metric, ifindexes: vec![], color: 0, labels: Default::default(), nexthops: vec![], distance: 110, prefix: None })));
     n.run();
 }
 
@@ -205,6 +205,12 @@ fn iface(n: &mut Net, up: bool) {
         vrf: VrfId(0),
         mtu: 1500,
         mac: vec![],
+        kind: String::new(),
+        parent: 0,
+        speed: None,
+        broadcast: true,
+        pointopoint: false,
+        multicast: true,
         admin_up: true,
         oper_up: up,
         loopback: false,

@@ -1,0 +1,463 @@
+//! The configuration, in the style of frr.conf.
+
+use crate::net::{Cidr, Kind, BOND_MODES};
+use rib_api::{Encap, Labels, Prefix, Segments};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+use std::net::IpAddr;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IfConf {
+    /// Create the interface if it does not exist.
+    pub kind: Option<Kind>,
+    /// `None`: leave alone. The same goes for the other options.
+    pub up: Option<bool>,
+    pub mtu: Option<u32>,
+    pub mac: Option<[u8; 6]>,
+    pub descr: Option<String>,
+    /// VRF, bridge or bond.
+    pub master: Option<String>,
+    pub addrs: BTreeSet<Cidr>,
+    /// Accept labeled packets.
+    pub mpls: Option<bool>,
+}
+
+impl IfConf {
+    /// Kernel switches of the interface: description, path under /proc/sys, state.
+    pub fn switches(&self, name: &str) -> Vec<(&'static str, String, bool)> {
+        self.mpls.iter().map(|on| ("set MPLS input", format!("net/mpls/conf/{name}/input"), *on)).collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaticRoute {
+    pub vrf: String,
+    pub prefix: Prefix,
+    pub gateway: Option<IpAddr>,
+    pub ifname: Option<String>,
+    pub blackhole: bool,
+    pub distance: u8,
+    pub tag: u32,
+    /// Resolve the gateway in this VRF.
+    pub nexthop_vrf: Option<String>,
+    pub encap: Encap,
+    /// Segment routing policy to use.
+    pub color: u32,
+    pub onlink: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// Name to table.
+    pub vrfs: BTreeMap<String, u32>,
+    pub ifs: BTreeMap<String, IfConf>,
+    pub statics: Vec<StaticRoute>,
+    pub forward4: Option<bool>,
+    pub forward6: Option<bool>,
+    pub via_default: bool,
+    /// Static label switched paths: outgoing by incoming label and gateway.
+    pub lsps: BTreeMap<(u32, IpAddr), u32>,
+    pub label_block: Option<(u32, u32)>,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            vrfs: BTreeMap::new(), ifs: BTreeMap::new(), statics: vec![], forward4: None, forward6: None, via_default: true,
+            lsps: BTreeMap::new(), label_block: None,
+        }
+    }
+}
+
+impl StaticRoute {
+    /// Everything after the prefix.
+    fn target(&self) -> String {
+        let mut s = String::new();
+        if self.blackhole {
+            s.push_str(" blackhole");
+        }
+        if let Some(g) = &self.gateway {
+            let _ = write!(s, " {g}");
+        }
+        if let Some(i) = &self.ifname {
+            let _ = write!(s, " {i}");
+        }
+        if self.tag != 0 {
+            let _ = write!(s, " tag {}", self.tag);
+        }
+        if self.distance != 1 {
+            let _ = write!(s, " {}", self.distance);
+        }
+        if let Some(v) = &self.nexthop_vrf {
+            let _ = write!(s, " nexthop-vrf {v}");
+        }
+        match &self.encap {
+            Encap::Mpls(l) => {
+                let _ = write!(s, " label {}", crate::rib::fmt_labels(l));
+            }
+            Encap::Srv6(l) => {
+                let l: Vec<String> = l.as_slice().iter().map(|a| a.to_string()).collect();
+                let _ = write!(s, " segments {}", l.join("/"));
+            }
+            _ => {}
+        }
+        if self.onlink {
+            s.push_str(" onlink");
+        }
+        if self.color != 0 {
+            let _ = write!(s, " color {}", self.color);
+        }
+        s
+    }
+
+    /// `w`: the words after `ip route` or `ipv6 route`.
+    pub fn parse(v6: bool, w: &[&str]) -> Result<StaticRoute, String> {
+        let prefix: Prefix = w.first().ok_or("prefix missing")?.parse()?;
+        if prefix.is_ipv6() != v6 {
+            return Err(format!("{prefix} is of the wrong address family"));
+        }
+        let mut r = StaticRoute {
+            vrf: "default".into(), prefix, gateway: None, ifname: None, blackhole: false, distance: 1, tag: 0, nexthop_vrf: None,
+            encap: Encap::None, color: 0, onlink: false,
+        };
+        let mut i = 1;
+        while i < w.len() {
+            let arg = |what: &str| w.get(i + 1).copied().ok_or(format!("{what} missing"));
+            match w[i] {
+                "vrf" => r.vrf = arg("VRF name")?.into(),
+                "nexthop-vrf" => r.nexthop_vrf = Some(arg("VRF name")?.into()),
+                "label" => r.encap = Encap::Mpls(parse_labels(arg("label")?)?),
+                "segments" => {
+                    let l: Result<Vec<_>, _> = arg("segments")?.split('/').map(|a| a.parse()).collect();
+                    r.encap = Encap::Srv6(l.ok().and_then(|l| Segments::new(&l)).ok_or(format!("invalid segments; at most {}", Segments::MAX))?);
+                }
+                "color" => r.color = arg("color")?.parse().map_err(|_| "invalid color")?,
+                "onlink" => {
+                    r.onlink = true;
+                    i += 1;
+                    continue;
+                }
+                "tag" => r.tag = arg("tag")?.parse().map_err(|_| "invalid tag")?,
+                other => {
+                    if let Ok(a) = other.parse::<IpAddr>() {
+                        if r.gateway.replace(a).is_some() {
+                            return Err("more than one gateway".into());
+                        }
+                    } else if let Ok(d) = other.parse::<u8>() {
+                        if d == 0 {
+                            return Err("invalid distance".into());
+                        }
+                        r.distance = d;
+                    } else if matches!(other, "blackhole" | "Null0" | "null0") {
+                        r.blackhole = true;
+                    } else if r.ifname.replace(check_name(other)?).is_some() {
+                        return Err(format!("unknown word '{other}'"));
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            i += 2;
+        }
+        Ok(r)
+    }
+
+    pub fn is_complete(&self) -> Result<(), String> {
+        match (self.blackhole, self.gateway.is_some() || self.ifname.is_some()) {
+            (true, true) => Err("blackhole excludes other next hops".into()),
+            (false, false) => Err("gateway or interface missing".into()),
+            _ if self.gateway.is_some_and(|g| g.is_ipv4()) && self.prefix.is_ipv6() => Err("an IPv6 route needs an IPv6 gateway".into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Labels separated by '/', outermost first.
+pub fn parse_labels(s: &str) -> Result<Labels, String> {
+    let l: Result<Vec<u32>, _> = s.split('/').map(|l| match l {
+        "implicit-null" => Ok(Labels::IMPLICIT_NULL),
+        "explicit-null" => Ok(0),
+        l => l.parse(),
+    }).collect();
+    l.ok().and_then(|l| Labels::new(&l)).ok_or(format!("invalid labels '{s}'"))
+}
+
+pub fn check_name(s: &str) -> Result<String, String> {
+    if s.is_empty() || s.len() > 15 || matches!(s, "." | "..") || s.contains(|c: char| c == '/' || c == ':' || c.is_whitespace() || c.is_control()) {
+        return Err(format!("invalid interface name '{s}'"));
+    }
+    Ok(s.into())
+}
+
+pub fn parse_mac(s: &str) -> Result<[u8; 6], String> {
+    let v: Vec<u8> = s.split(':').map(|h| u8::from_str_radix(h, 16)).collect::<Result<_, _>>().map_err(|_| format!("invalid MAC address '{s}'"))?;
+    v.try_into().map_err(|_| format!("invalid MAC address '{s}'"))
+}
+
+pub fn fmt_mac(m: &[u8]) -> String {
+    m.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+}
+
+pub fn parse_kind(w: &[&str]) -> Result<Kind, String> {
+    let num = |s: &str, max: u32| s.parse::<u32>().ok().filter(|n| (1..=max).contains(n)).ok_or(format!("invalid number '{s}'"));
+    Ok(match w {
+        ["dummy"] => Kind::Dummy,
+        ["bridge"] => Kind::Bridge,
+        ["bond", mode] => Kind::Bond { mode: BOND_MODES.iter().position(|m| m == mode).ok_or(format!("unknown bond mode '{mode}'"))? as u8 },
+        ["vlan", id, "parent", p] => Kind::Vlan { parent: check_name(p)?, id: num(id, 4094)? as u16 },
+        ["macvlan", "parent", p] => Kind::Macvlan { parent: check_name(p)? },
+        ["veth", "peer", p] => Kind::Veth { peer: check_name(p)? },
+        ["vxlan", vni, rest @ ..] => {
+            let (mut local, mut port) = (None, 4789);
+            for c in rest.chunks(2) {
+                match c {
+                    ["local", a] => local = Some(a.parse().map_err(|_| format!("invalid address '{a}'"))?),
+                    ["port", p] => port = num(p, 65535)? as u16,
+                    _ => return Err(format!("unknown word '{}'", c[0])),
+                }
+            }
+            Kind::Vxlan { vni: num(vni, 0xff_ffff)?, local, port }
+        }
+        _ => return Err("expected: dummy | bridge | bond MODE | vlan ID parent IF | macvlan parent IF | veth peer IF | vxlan VNI [local ADDR] [port N]".into()),
+    })
+}
+
+impl Config {
+    pub fn render(&self) -> String {
+        let mut s = String::from("!\n");
+        for (on, what) in [(self.forward4, "ip forwarding"), (self.forward6, "ipv6 forwarding")] {
+            if let Some(on) = on {
+                let _ = writeln!(s, "{}{what}", if on { "" } else { "no " });
+            }
+        }
+        if !self.via_default {
+            s.push_str("no ip nht resolve-via-default\n");
+        }
+        if let Some((a, b)) = self.label_block {
+            let _ = writeln!(s, "mpls label dynamic-block {a} {b}");
+        }
+        for ((l, gw), out) in &self.lsps {
+            let out = match out {
+                0 | 2 => "explicit-null".into(),
+                3 => "implicit-null".into(),
+                o => o.to_string(),
+            };
+            let _ = writeln!(s, "mpls lsp {l} {gw} {out}");
+        }
+        for (name, table) in &self.vrfs {
+            let _ = writeln!(s, "!\nvrf {name}\n table {table}");
+            self.render_statics(&mut s, name, " ");
+            s.push_str("exit-vrf\n");
+        }
+        for (name, c) in &self.ifs {
+            let _ = writeln!(s, "!\ninterface {name}");
+            if let Some(k) = &c.kind {
+                let _ = writeln!(s, " type {k}");
+            }
+            if let Some(d) = &c.descr {
+                let _ = writeln!(s, " description {d}");
+            }
+            if let Some(m) = &c.master {
+                let _ = writeln!(s, " master {m}");
+            }
+            if let Some(m) = &c.mac {
+                let _ = writeln!(s, " mac-address {}", fmt_mac(m));
+            }
+            if let Some(m) = c.mtu {
+                let _ = writeln!(s, " mtu {m}");
+            }
+            for a in &c.addrs {
+                let _ = writeln!(s, " {} address {a}", if a.addr.is_ipv4() { "ip" } else { "ipv6" });
+            }
+            if let Some(on) = c.mpls {
+                let _ = writeln!(s, " mpls {}", if on { "enable" } else { "disable" });
+            }
+            match c.up {
+                Some(true) => s.push_str(" no shutdown\n"),
+                Some(false) => s.push_str(" shutdown\n"),
+                None => {}
+            }
+            s.push_str("exit\n");
+        }
+        s.push_str("!\n");
+        self.render_statics(&mut s, "default", "");
+        // Routes of VRFs that are not ours to create.
+        let mut other: Vec<&String> = self.statics.iter().map(|r| &r.vrf).filter(|v| *v != "default" && !self.vrfs.contains_key(*v)).collect();
+        other.sort();
+        other.dedup();
+        for r in self.statics.iter().filter(|r| other.contains(&&r.vrf)) {
+            let _ = writeln!(s, "{} route {}{} vrf {}", if r.prefix.is_ipv6() { "ipv6" } else { "ip" }, r.prefix, r.target(), r.vrf);
+        }
+        s
+    }
+
+    fn render_statics(&self, s: &mut String, vrf: &str, indent: &str) {
+        for r in self.statics.iter().filter(|r| r.vrf == vrf) {
+            let _ = writeln!(s, "{indent}{} route {}{}", if r.prefix.is_ipv6() { "ipv6" } else { "ip" }, r.prefix, r.target());
+        }
+    }
+}
+
+/// A section of the configuration that is being entered.
+#[derive(Clone, Copy, PartialEq)]
+enum Node {
+    Interface,
+    Vrf,
+    PbrMap,
+    NexthopGroup,
+    SegmentRouting,
+    Srv6,
+    Locators,
+    Locator,
+    Encapsulation,
+    StaticSids,
+}
+
+impl Node {
+    /// Does this section have such a command? `w` is without a leading `no`.
+    fn accepts(self, w: &[&str]) -> bool {
+        match (self, w) {
+            (Node::Interface, ["ip" | "ipv6", "route" | "forwarding" | "nht", ..] | ["mpls", "lsp" | "label", ..]) => false,
+            (Node::Interface, ["evpn", "mh", x, ..]) => matches!(*x, "es-id" | "es-sys-mac" | "es-df-pref" | "uplink"),
+            (Node::Interface, [x, ..]) => !matches!(*x, "pbr-map" | "nexthop-group" | "segment-routing" | "fpm" | "pbr"),
+            (Node::Vrf, [x, y, ..]) => matches!((*x, *y), ("ip" | "ipv6", "route") | ("table" | "vni", _)),
+            (Node::PbrMap, [x, ..]) => matches!(*x, "match" | "set"),
+            (Node::NexthopGroup, [x, ..]) => matches!(*x, "nexthop" | "backup-group"),
+            (Node::SegmentRouting, [x, ..]) => *x == "srv6",
+            (Node::Srv6, [x, ..]) => matches!(*x, "locators" | "encapsulation" | "static-sids"),
+            (Node::Locators, [x, ..]) => *x == "locator",
+            (Node::Locator, [x, ..]) => matches!(*x, "prefix" | "behavior" | "format"),
+            (Node::Encapsulation, [x, ..]) => *x == "source-address",
+            (Node::StaticSids, [x, ..]) => *x == "sid",
+            _ => false,
+        }
+    }
+    /// The section that `w` opens inside `parent`.
+    fn opened_by(parent: Option<Node>, w: &[&str]) -> Option<Node> {
+        Some(match (parent, w) {
+            (None, ["interface", _] | ["interface", _, "vrf", _]) => Node::Interface,
+            (None, ["vrf", _]) => Node::Vrf,
+            (None, ["pbr-map", _, "seq", _]) => Node::PbrMap,
+            (None, ["nexthop-group", _]) => Node::NexthopGroup,
+            (None, ["segment-routing"]) => Node::SegmentRouting,
+            (Some(Node::SegmentRouting), ["srv6"]) => Node::Srv6,
+            (Some(Node::Srv6), ["locators"]) => Node::Locators,
+            (Some(Node::Srv6), ["encapsulation"]) => Node::Encapsulation,
+            (Some(Node::Srv6), ["static-sids"]) => Node::StaticSids,
+            (Some(Node::Locators), ["locator", _]) => Node::Locator,
+            _ => return None,
+        })
+    }
+}
+
+/// Turns lines of a configuration, with its `interface`, `vrf` and other
+/// sections, into complete commands.
+#[derive(Default)]
+pub struct Sections {
+    open: Vec<(Node, String)>,
+}
+
+impl Sections {
+    /// `None`: nothing to execute.
+    pub fn command(&mut self, line: &str) -> Option<String> {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(['!', '#']) {
+            return None;
+        }
+        let w: Vec<&str> = line.split_whitespace().collect();
+        match w.as_slice() {
+            ["exit" | "quit" | "exit-vrf"] => {
+                self.open.pop();
+                return None;
+            }
+            ["end"] => {
+                self.open.clear();
+                return None;
+            }
+            ["configure", ..] => return None,
+            // These start a new section wherever they appear.
+            ["interface" | "vrf" | "show" | "write" | "resync", ..] | ["no", "interface", ..] | ["no", "vrf", _] => self.open.clear(),
+            _ => {}
+        }
+        let (no, rest) = match w.as_slice() {
+            ["no", rest @ ..] => ("no ", rest),
+            w => ("", w),
+        };
+        while self.open.last().is_some_and(|o| !o.0.accepts(rest)) {
+            self.open.pop();
+        }
+        let parent = self.open.last().map(|o| o.0);
+        let full = match parent {
+            Some(Node::Vrf) if rest[0] != "table" && rest[0] != "vni" => format!("{line} vrf {}", self.open[0].1),
+            // Keeps the spacing of descriptions.
+            Some(_) => {
+                let path: Vec<&str> = self.open.iter().map(|o| o.1.as_str()).collect();
+                format!("{} {line}", path.join(" "))
+            }
+            None => line.into(),
+        };
+        if let (Some(n), "") = (Node::opened_by(parent, rest), no) {
+            // `interface X vrf Y` and `vrf X`: the name alone counts later on.
+            let text = match n {
+                Node::Interface => format!("interface {}", rest[1]),
+                Node::Vrf => rest[1].into(),
+                _ => line.into(),
+            };
+            self.open.push((n, text));
+        }
+        Some(match parent {
+            Some(Node::Vrf) if !full.ends_with(&format!(" vrf {}", self.open[0].1)) => format!("vrf {full}"),
+            _ => full,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sections() {
+        let mut s = Sections::default();
+        let t = "interface eth0\n ip address 10.0.0.1/24\n!\n no shutdown\nexit\nvrf RED\n table 5\n ip route 0.0.0.0/0 10.0.0.2\nexit-vrf\nip route 1.0.0.0/8 blackhole";
+        let v: Vec<String> = t.lines().filter_map(|l| s.command(l)).collect();
+        assert_eq!(v, [
+            "interface eth0", "interface eth0 ip address 10.0.0.1/24", "interface eth0 no shutdown",
+            "vrf RED", "vrf RED table 5", "ip route 0.0.0.0/0 10.0.0.2 vrf RED", "ip route 1.0.0.0/8 blackhole",
+        ]);
+
+        let t = "interface e0\n no mpls enable\nmpls lsp 16 1.1.1.1 17\nsegment-routing\n srv6\n  encapsulation\n   source-address fc00::1\n  exit\n  \
+                 locators\n   locator A\n    prefix fc00:0:1::/48\n    behavior usid\n   exit\n   locator B\n    prefix fc00:0:2::/48\npbr-map M seq 5\n \
+                 match dst-ip 1.0.0.0/8\n no set nexthop\nvrf X\n vni 5\nexit-vrf\nnexthop-group G\n nexthop 1.1.1.1";
+        let mut s = Sections::default();
+        let v: Vec<String> = t.lines().filter_map(|l| s.command(l)).collect();
+        let l = "segment-routing srv6 locators";
+        assert_eq!(v, [
+            "interface e0", "interface e0 no mpls enable", "mpls lsp 16 1.1.1.1 17",
+            "segment-routing", "segment-routing srv6", "segment-routing srv6 encapsulation", "segment-routing srv6 encapsulation source-address fc00::1",
+            l, &format!("{l} locator A"), &format!("{l} locator A prefix fc00:0:1::/48"), &format!("{l} locator A behavior usid"),
+            &format!("{l} locator B"), &format!("{l} locator B prefix fc00:0:2::/48"),
+            "pbr-map M seq 5", "pbr-map M seq 5 match dst-ip 1.0.0.0/8", "pbr-map M seq 5 no set nexthop",
+            "vrf X", "vrf X vni 5", "nexthop-group G", "nexthop-group G nexthop 1.1.1.1",
+        ]);
+    }
+
+    #[test]
+    fn statics() {
+        let p = |s: &str| StaticRoute::parse(false, &s.split(' ').collect::<Vec<_>>());
+        let r = p("10.0.0.0/8 192.0.2.1 eth0 tag 7 250 nexthop-vrf B vrf A").unwrap();
+        assert_eq!((r.distance, r.tag, r.vrf.as_str(), r.ifname.as_deref()), (250, 7, "A", Some("eth0")));
+        assert_eq!(r.target(), " 192.0.2.1 eth0 tag 7 250 nexthop-vrf B");
+        assert!(p("10.0.0.0/8 1.1.1.1 2.2.2.2").is_err());
+        assert!(p("2001:db8::/32 ::1").is_err());
+        assert!(p("10.0.0.0/8").unwrap().is_complete().is_err());
+    }
+
+    #[test]
+    fn kinds() {
+        for s in ["dummy", "bond 802.3ad", "vlan 10 parent eth0", "vxlan 100 local 10.0.0.1 port 4789", "veth peer x"] {
+            assert_eq!(parse_kind(&s.split(' ').collect::<Vec<_>>()).unwrap().to_string(), s);
+        }
+        assert!(parse_kind(&["vlan", "4095", "parent", "eth0"]).is_err());
+    }
+}

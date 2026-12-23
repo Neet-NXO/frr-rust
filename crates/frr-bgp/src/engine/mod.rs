@@ -1176,6 +1176,8 @@ impl Engine {
                     }
                 }
             }
+            // MPLS, SRv6, EVPN and unnumbered neighbours do not use the RIB yet.
+            _ => {}
         }
         self.mark();
     }
@@ -1308,7 +1310,7 @@ impl Engine {
         }
         protos.sort_unstable();
         protos.dedup();
-        let _ = r.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, redistribute: protos, fib_results: fib });
+        let _ = r.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, redistribute: protos, fib_results: fib, ..Default::default() });
     }
 
     // ---- decision process ----------------------------------------------

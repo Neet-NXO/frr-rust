@@ -72,6 +72,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
+name = "frr"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "mimalloc",
+ "module-api",
+ "regex",
+ "zebra",
+]
+
+[[package]]
 name = "frr-bgp"
 version = "0.1.0"
 dependencies = [
@@ -139,6 +150,13 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "module-api"
+version = "0.1.0"
+dependencies = [
+ "rib-api",
 ]
 
 [[package]]
@@ -419,6 +437,15 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "zebra"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "module-api",
+ "rib-api",
+]
 
 [[package]]
 name = "zmij"
