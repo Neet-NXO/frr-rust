@@ -211,14 +211,12 @@ impl Frr {
                     &d,
                 ])
                 .args([
-                    "-N",
-                    &ns.name,
                     "--log",
                     "stdout",
                     "--log-level",
                     "debug",
                 ])
-                .args(if mgmt { vec![] } else { vec!["-f".into(), format!("{d}/frr.conf")] })
+                .args(if mgmt { vec!["-N".into(), ns.name.clone()] } else { vec!["-f".into(), format!("{d}/frr.conf")] })
                 .args(opts.split_whitespace())
                 .stdin(Stdio::null())
                 .stdout(log.try_clone().unwrap())

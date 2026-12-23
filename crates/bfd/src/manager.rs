@@ -1090,7 +1090,7 @@ impl Protocol for Manager {
     fn new(ctx: Context, me: Handle<Input>) -> io::Result<Manager> {
         // BFD has no routes; the name only identifies the connection.
         let rib = ctx
-            .connect_rib(Proto::SrTe, me.rib_sink())
+            .connect_rib(Proto::Bfd, me.rib_sink())
             .map_err(io::Error::other)?;
         rib.subscribe(rib_api::Subscription {
             interfaces: true,

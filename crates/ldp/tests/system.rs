@@ -229,8 +229,9 @@ fn interoperates_with_frr() {
         let ours = || ha.show(&format!("show mpls ldp binding {p} detail"));
         let agreed = || {
             let (t, o) = (theirs(p), ours());
-            // Without a route there is no label.
-            if p.starts_with("10.") && (local(&t) == "-" || local(&o) == "-") {
+            // Without a route there is no label, nor does FRR give any if the
+            // kernel does not support them.
+            if (p.starts_with("10.") || !has_mpls()) && (local(&t) == "-" || local(&o) == "-") {
                 return true;
             }
             local(&t) != "-"
@@ -312,6 +313,9 @@ fn interoperates_with_frr() {
     eventually("withdrawal", 5, || {
         !theirs("1.1.1.1/32").contains("3.3.3.3:0, label")
     });
+    if !has_mpls() {
+        return;
+    }
     b.sh("ip route del 3.3.3.3");
     eventually("withdrawal by FRR", 5, || {
         !ha.show("show mpls ldp binding 3.3.3.3/32")
