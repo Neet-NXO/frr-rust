@@ -16,7 +16,6 @@ pub mod sock;
 pub mod timers;
 pub mod wire;
 
-pub use cli::Keychain;
 pub use ifaces::Ifaces;
 pub use rng::Rng;
 pub use service::{Handle, Lazy, ProtoModule, Protocol, Watch};

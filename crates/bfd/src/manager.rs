@@ -8,11 +8,12 @@ use crate::store::{Record, Store};
 use bfd_api::{
     Bfd, BfdClient, BfdClosed, BfdEvent, EventSink, SessionKey, SessionParams, SessionState,
 };
+use filter::Filters;
 use module_api::{
     debug, info, warn, CmdError, Command, ConfigLine, Context, Section, Stop, Subscription,
 };
 use proto_rt::ifaces::{ipv4_of, ipv6_of, is_link_local, link_local_of};
-use proto_rt::{cli, Handle, Ifaces, Keychain, Lazy, Protocol, Rng, SendOpt, Sock, Timers, Watch};
+use proto_rt::{cli, Handle, Ifaces, Lazy, Protocol, Rng, SendOpt, Sock, Timers, Watch};
 use rib_api::{Mac, Prefix, Proto, RibClient, RibEvent, VrfId};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
@@ -144,7 +145,8 @@ enum Token {
 
 pub struct Manager {
     pub conf: Config,
-    pub keys: Keychain,
+    /// Only the key chains are used.
+    pub keys: Filters,
     pub ifaces: Ifaces,
     pub sessions: BTreeMap<u32, Entry>,
     by_peer: HashMap<IpAddr, Vec<u32>>,
@@ -282,7 +284,7 @@ impl Manager {
     fn assemble(rib: Arc<dyn RibClient>, store: Option<Store>, before: Vec<Record>) -> Manager {
         Manager {
             conf: Config::default(),
-            keys: Keychain::default(),
+            keys: Filters::default(),
             ifaces: Ifaces::default(),
             sessions: BTreeMap::new(),
             by_peer: HashMap::new(),
@@ -850,7 +852,7 @@ impl Manager {
         &mut self,
         id: u32,
         now: Instant,
-        f: impl FnOnce(&mut Session, &Keychain, &mut Vec<Out>),
+        f: impl FnOnce(&mut Session, &Filters, &mut Vec<Out>),
     ) {
         let Some(e) = self.sessions.get_mut(&id) else {
             return;
@@ -1475,9 +1477,11 @@ impl Protocol for Manager {
     }
 
     fn configure(&mut self, l: &ConfigLine, _now: Instant) -> Result<(), CmdError> {
-        match self.conf.configure(l) {
-            Err(CmdError::Unknown) => self.keys.configure(l),
-            r => r,
+        let (_, w) = l.words();
+        match l.section() {
+            Section::Top if w.starts_with(&["key", "chain"]) => self.keys.configure(l),
+            Section::KeyChain | Section::Key => self.keys.configure(l),
+            _ => self.conf.configure(l),
         }
     }
 
@@ -1486,7 +1490,7 @@ impl Protocol for Manager {
     }
 
     fn running_config(&self) -> String {
-        self.keys.config() + &self.conf.render()
+        self.conf.render()
     }
 
     fn command(&mut self, line: &str, now: Instant) -> Result<String, CmdError> {

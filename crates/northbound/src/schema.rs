@@ -14,7 +14,7 @@ const IMPLEMENTED: &[(&str, &str)] = modules!["frr-interface" "frr-vrf" "frr-rou
 /// Types and groupings.
 const IMPORTED: &[(&str, &str)] = modules!["frr-nexthop" "frr-route-types" "ietf-srv6-types" "ietf-interfaces" "ietf-netconf-acm"];
 /// As FRR enables them.
-const FEATURES: &[(&str, &[&str])] = &[("ietf-key-chain", &["independent-send-accept-lifetime"])];
+const FEATURES: &[(&str, &[&str])] = &[("ietf-key-chain", &["independent-send-accept-lifetime", "cleartext"])];
 
 fn load() -> Result<Context, String> {
     let e = |e: yang5::Error| e.to_string();

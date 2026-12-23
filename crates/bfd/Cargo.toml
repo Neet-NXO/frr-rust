@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 bfd-api = { path = "../bfd-api" }
+filter = { path = "../filter" }
 module-api = { path = "../module-api" }
 proto-rt = { path = "../proto-rt" }
 rib-api = { path = "../rib-api" }

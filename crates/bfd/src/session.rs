@@ -3,7 +3,8 @@
 
 use crate::packet::*;
 use bfd_api::{Diag, SessionState};
-use proto_rt::{Keychain, Rng};
+use filter::{unix_time, Algo, Filters, Key};
+use proto_rt::Rng;
 use std::time::{Duration, Instant};
 
 /// Interval while the session is not up (6.8.3).
@@ -111,6 +112,11 @@ pub struct Saved {
     pub since: u64,
     pub seq_tx: u32,
     pub how: Digest,
+}
+
+/// The key to send with now.
+fn sending<'a>(keys: &'a Filters, chain: &str) -> Option<&'a Key> {
+    keys.key_chains.get(chain)?.send(unix_time())
 }
 
 #[derive(Debug)]
@@ -447,7 +453,7 @@ impl Session {
             .map(|t| t + us(self.echo_interval()) * self.p.mult as u32)
     }
 
-    pub fn tick(&mut self, now: Instant, keys: &Keychain, out: &mut Vec<Out>) {
+    pub fn tick(&mut self, now: Instant, keys: &Filters, out: &mut Vec<Out>) {
         if self.detect_at().is_some_and(|t| t <= now) {
             if matches!(self.state, SessionState::Init | SessionState::Up) {
                 self.go(SessionState::Down, Diag::ControlExpired, now);
@@ -488,35 +494,32 @@ impl Session {
             .jitter(us(interval), 75, if self.p.mult == 1 { 90 } else { 100 })
     }
 
-    fn auth_type(&self, k: &proto_rt::cli::Key) -> AuthType {
-        use proto_rt::auth::HmacAlgo;
-        use proto_rt::cli::KeyAlgo;
+    fn auth_type(&self, k: &Key) -> AuthType {
         match k.algo {
-            Some(KeyAlgo::Md5 | KeyAlgo::Hmac(HmacAlgo::Md5)) => {
+            Some(Algo::Md5) => {
                 if self.p.meticulous {
                     AuthType::MeticulousMd5
                 } else {
                     AuthType::Md5
                 }
             }
-            Some(KeyAlgo::Hmac(_)) => {
+            Some(Algo::HmacSha1 | Algo::HmacSha256 | Algo::HmacSha384 | Algo::HmacSha512) => {
                 if self.p.meticulous {
                     AuthType::MeticulousSha1
                 } else {
                     AuthType::Sha1
                 }
             }
-            Some(KeyAlgo::Clear | KeyAlgo::Null) | None => AuthType::Simple,
+            Some(Algo::Clear | Algo::Null) | None => AuthType::Simple,
         }
     }
 
     /// Name of the algorithm in use, if authentication works.
-    pub fn auth_in_use(&self, keys: &Keychain) -> Option<&'static str> {
-        keys.sending(self.p.key_chain.as_ref()?)
-            .map(|k| self.auth_type(k).name())
+    pub fn auth_in_use(&self, keys: &Filters) -> Option<&'static str> {
+        sending(keys, self.p.key_chain.as_ref()?).map(|k| self.auth_type(k).name())
     }
 
-    fn transmit(&mut self, extra: u8, now: Instant, keys: &Keychain, out: &mut Vec<Out>) {
+    fn transmit(&mut self, extra: u8, now: Instant, keys: &Filters, out: &mut Vec<Out>) {
         let (tx, rx) = self.target();
         let mut p = Packet {
             diag: self.diag as u8,
@@ -550,7 +553,7 @@ impl Session {
             None => p.write(),
             Some(c) => {
                 // Without a valid key we stay silent rather than send unprotected.
-                let Some(k) = keys.sending(c) else {
+                let Some(k) = sending(keys, c) else {
                     self.last_tx = Some(now);
                     self.gap = Duration::from_secs(1);
                     return;
@@ -559,7 +562,7 @@ impl Session {
                 p.write_signed(
                     self.auth_type(k),
                     k.id as u8,
-                    k.secret.as_deref().unwrap_or_default(),
+                    &k.secret,
                     self.seq.tx,
                     self.seq.how,
                 )
@@ -579,7 +582,7 @@ impl Session {
     }
 
     /// RFC 5880, 6.7.
-    fn authentic(&mut self, a: Option<Auth>, whole: &[u8], keys: &Keychain) -> bool {
+    fn authentic(&mut self, a: Option<Auth>, whole: &[u8], keys: &Filters) -> bool {
         let Some(chain) = self.p.key_chain.clone() else {
             self.stats.auth_type += a.is_some() as u64;
             return a.is_none();
@@ -589,13 +592,12 @@ impl Session {
             return false;
         };
         let (mut type_ok, mut seq) = (false, None);
-        for k in keys.accepting(&chain, Some(a.key_id as u32)) {
+        let chain = keys.key_chains.get(&chain);
+        if let Some(k) = chain.and_then(|c| c.accept(a.key_id as u32, unix_time())) {
             let ty = self.auth_type(k);
             if ty as u8 == a.ty {
                 type_ok = true;
-                seq = a
-                    .verify(ty, whole, k.secret.as_deref().unwrap_or_default())
-                    .map(|(s, how)| (ty, s, how));
+                seq = a.verify(ty, whole, &k.secret).map(|(s, how)| (ty, s, how));
             }
         }
         match seq {
@@ -626,7 +628,7 @@ impl Session {
         a: Option<Auth>,
         whole: &[u8],
         now: Instant,
-        keys: &Keychain,
+        keys: &Filters,
         out: &mut Vec<Out>,
     ) {
         if !self.authentic(a, whole, keys) {
@@ -778,7 +780,7 @@ mod tests {
     struct Net {
         now: Instant,
         s: [Session; 2],
-        keys: Keychain,
+        keys: Filters,
         wire: Vec<(Instant, usize, Vec<u8>)>,
         cut: bool,
         sent: [u64; 2],
@@ -792,7 +794,7 @@ mod tests {
                 s.set_echo_ready(true, Instant::now());
                 s
             };
-            let mut keys = Keychain::default();
+            let mut keys = Filters::default();
             for l in module_api::config::parse("key chain k\n key 1\n  key-string s3cret\n  cryptographic-algorithm hmac-sha-1\nkey chain bad\n key 1\n  key-string x\n  cryptographic-algorithm hmac-sha-1") {
                 keys.configure(&l).unwrap();
             }
@@ -1128,7 +1130,7 @@ mod tests {
 
     #[test]
     fn sbfd() {
-        let (keys, mut now, mut out) = (Keychain::default(), Instant::now(), vec![]);
+        let (keys, mut now, mut out) = (Filters::default(), Instant::now(), vec![]);
         let mut s = Session::new(5, Mode::SbfdInit(99), fast(100, 3), Rng::new(1));
         s.tick(now, &keys, &mut out);
         let Some(Out::Control(b)) = out.pop() else {

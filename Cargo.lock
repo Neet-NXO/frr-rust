@@ -105,6 +105,7 @@ name = "bfd"
 version = "0.1.0"
 dependencies = [
  "bfd-api",
+ "filter",
  "libc",
  "module-api",
  "proto-rt",
