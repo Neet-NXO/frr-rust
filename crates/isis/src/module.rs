@@ -319,6 +319,7 @@ impl Proc {
                     let _ = self.rib.release_labels(a, n);
                 }
                 Out::Trap(t) => module_api::snmp::trap(t),
+                Out::Remote(_) => {}
                 Out::Labels(l) => {
                     let _ = self.rib.set_labels(l);
                 }

@@ -158,7 +158,7 @@ pub struct Message {
 pub fn frame(b: &[u8]) -> Parse<Option<usize>> {
     let [v, _, a, c, ..] = *b else { return Ok(None) };
     let len = u16::from_be_bytes([a, c]) as usize;
-    if v >> 5 != 1 || len < 4 || !len.is_multiple_of(4) {
+    if v >> 5 != 1 || len < 4 || len % 4 != 0 {
         return Err(Malformed);
     }
     Ok((b.len() >= len).then_some(len))
@@ -166,7 +166,7 @@ pub fn frame(b: &[u8]) -> Parse<Option<usize>> {
 
 /// Pad `b` to a multiple of four, counted from `start`.
 fn pad(b: &mut Vec<u8>, start: usize) {
-    while !(b.len() - start).is_multiple_of(4) {
+    while (b.len() - start) % 4 != 0 {
         b.push(0);
     }
 }

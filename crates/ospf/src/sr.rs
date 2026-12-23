@@ -40,6 +40,9 @@ pub struct AdjSid {
     /// Address of the interface and of the neighbour, or what names it.
     pub local: u32,
     pub remote: u32,
+    /// Its router id, or 0 for the designated router at `remote`.
+    pub rid: u32,
+    pub backup: bool,
     pub sid: u32,
 }
 
@@ -58,6 +61,7 @@ pub struct SrNode {
 /// The segment of a route, and the labels for its next hops.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Path {
+    pub sid: PrefixSid,
     pub label: Option<u32>,
     pub out: Vec<Option<u32>>,
 }
@@ -99,7 +103,8 @@ impl Engine {
     }
 
     pub fn opaque_changed(&mut self, k: &DbKey) {
-        if self.sr_on() && matches!(k.1.id >> 24, ROUTER_INFO | EXT_PREFIX) {
+        let kind = k.1.id >> 24;
+        if self.sr_on() && (matches!(kind, ROUTER_INFO | EXT_PREFIX) || kind == EXT_LINK && self.conf.ti_lfa.is_some()) {
             self.schedule_routes();
         }
     }
@@ -128,7 +133,7 @@ impl Engine {
         let mut want = vec![];
         if self.sr_on() && !self.restarting {
             for (i, f) in self.ifs.iter().filter(|(_, f)| f.vlink.is_none() && f.kind != NetType::Loopback) {
-                want.extend(f.nbrs.iter().filter(|(_, n)| n.state == NbrState::Full).map(|(k, _)| ((*i, *k), [true, self.protects_adjacency(*i, *k)])));
+                want.extend(f.nbrs.iter().filter(|(_, n)| n.state == NbrState::Full).map(|(k, _)| ((*i, *k), [true, self.routes.backups.adjs.contains_key(&(*i, *k))])));
             }
         }
         let want: BTreeMap<_, _> = want.into_iter().collect();
@@ -224,7 +229,7 @@ impl Engine {
     }
 
     /// The label that a neighbour wants on packets for the segment.
-    fn out_label(&self, s: &PrefixSid, to: u32) -> Option<u32> {
+    pub(crate) fn out_label(&self, s: &PrefixSid, to: u32) -> Option<u32> {
         let n = self.sr.db.get(&to)?;
         if let Some(s) = n.prefixes.iter().find(|x| x.prefix == s.prefix) {
             if s.flags & P_NO_PHP == 0 {
@@ -244,7 +249,7 @@ impl Engine {
     }
 
     fn path(&self, s: &PrefixSid, nhs: &[Nh]) -> Path {
-        Path { label: self.in_label(s.sid), out: nhs.iter().map(|n| self.out_label(s, n.rid)).collect() }
+        Path { sid: *s, label: self.in_label(s.sid), out: nhs.iter().map(|n| self.out_label(s, n.rid)).collect() }
     }
 
     /// Bring the segments of all routes up to date. Returns the old ones.
@@ -286,14 +291,16 @@ impl Engine {
             }
             for (p, s) in &self.sr.paths {
                 let (Some(l), Some(r)) = (s.label, self.routes.table.get(p)) else { continue };
-                let one = |(n, out): (&Nh, &Option<u32>)| {
+                let one = |n: &Nh| {
+                    let out = r.nhs.iter().position(|x| x == n).and_then(|i| s.out.get(i))?;
                     let mut h = self.via(n);
                     if out.as_ref()? != &Labels::IMPLICIT_NULL {
                         h.encap = Encap::Mpls(Labels::new(&[(*out)?])?);
                     }
                     Some(h)
                 };
-                let hops: Vec<NextHop> = r.nhs.iter().zip(&s.out).filter_map(one).take(self.conf.max_paths).collect();
+                let mut hops: Vec<NextHop> = self.usable(p, r).filter_map(one).take(self.conf.max_paths).collect();
+                hops.extend(self.backups(p, true));
                 if !hops.is_empty() {
                     want.entry(l).or_insert(LabelAction::Forward(NextHopGroup::new(hops, false)));
                 }
@@ -301,22 +308,16 @@ impl Engine {
             for ((i, k), sids) in &self.sr.adj {
                 let Some((f, n)) = self.ifs.get(i).and_then(|f| Some((f, f.nbrs.get(k)?))) else { continue };
                 let h = self.via(&Nh { iface: *i, ifindex: f.ifindex, gw: Some(n.addr), rid: n.rid });
-                want.extend(sids.iter().flatten().map(|l| (*l, LabelAction::Forward(NextHopGroup::new(vec![h], false)))));
+                let [plain, backup] = sids.map(|l| l.map(|l| (l, vec![h])));
+                let ways = self.routes.backups.adjs.get(&(*i, *k)).map_or(vec![], |w| self.next_hops(w, false));
+                let backup = backup.map(|(l, h)| (l, [h, ways].concat()));
+                want.extend([plain, backup].into_iter().flatten().map(|(l, h)| (l, LabelAction::Forward(NextHopGroup::new(h, false)))));
             }
         }
         let diff = igp::sr::replace(&mut self.sr.labels, want);
         if !diff.is_empty() {
             self.out.push(Out::Labels(diff));
         }
-    }
-
-    // ---- alternates ----
-
-    fn protects_adjacency(&self, _i: IfId, _k: NbrId) -> bool {
-        false
-    }
-    pub fn compute_backups(&self) -> BTreeMap<Prefix, Vec<NextHop>> {
-        BTreeMap::new()
     }
 }
 
@@ -346,7 +347,10 @@ impl SrNode {
                             _ => continue,
                         };
                         let Some(sid) = sid(&x[at..], x[0] & A_VALUE != 0) else { continue };
-                        self.links.push(AdjSid { local: be32(v, 8), remote: rmt.unwrap_or(be32(if t == 3 { x } else { v }, 4)), sid });
+                        let peer = be32(if t == 3 { x } else { v }, 4);
+                        // On a network the link itself is named after the designated router.
+                        let rid = if t == 2 && v[0] == 2 { 0 } else { peer };
+                        self.links.push(AdjSid { local: be32(v, 8), remote: rmt.unwrap_or(peer), rid, backup: x[0] & A_BACKUP != 0, sid });
                     }
                 }
                 _ => {}
