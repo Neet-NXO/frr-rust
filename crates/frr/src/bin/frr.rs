@@ -17,6 +17,8 @@ fn modules(a: &Args) -> Vec<Box<dyn Module>> {
         Box::new(zebra::module::ZebraModule { graceful: Duration::from_secs(a.graceful), retain: a.retain }),
         Box::new(ospf::Ospf),
         Box::new(ospf::Ospf6),
+        Box::new(isis::Isis),
+        Box::new(isis::OpenFabric),
     ]
 }
 

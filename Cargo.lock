@@ -105,6 +105,7 @@ version = "0.1.0"
 dependencies = [
  "bfd-api",
  "filter",
+ "isis",
  "ldp-api",
  "libc",
  "mimalloc",
@@ -143,6 +144,7 @@ dependencies = [
 name = "igp"
 version = "0.1.0"
 dependencies = [
+ "bfd-api",
  "filter",
  "hmac",
  "libc",
@@ -171,6 +173,7 @@ dependencies = [
  "bfd-api",
  "filter",
  "igp",
+ "ldp-api",
  "libc",
  "module-api",
  "rib-api",

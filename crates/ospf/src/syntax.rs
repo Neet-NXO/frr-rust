@@ -1,7 +1,7 @@
 //! The commands, for help and completion.
 
 use module_api::Command;
-use module_api::Section::{Interface, LinkParams, Ospf, Ospf6, Top};
+use module_api::Section::{Interface, LinkParams, Ospf, Ospf6};
 
 const fn i(syntax: &'static str, help: &'static str) -> Command {
     Command::config(Interface, syntax, help)
@@ -254,6 +254,7 @@ pub const V3: &[Command] = &[
 mod tests {
     use super::*;
     use igp::cfg::Tree;
+    use module_api::Section::Top;
 
     /// Every command in the lists is one that the configuration understands,
     /// with each alternative, and is gone after `no`.

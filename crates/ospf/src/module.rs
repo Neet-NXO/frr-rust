@@ -2,19 +2,20 @@
 
 use crate::conf::{compile, BfdConf, Conf, SCHEMA};
 use crate::engine::{Engine, Out};
-use bfd_api::{Bfd, BfdClient, BfdEvent, SessionKey, SessionParams};
+use bfd_api::{Bfd, SessionKey, SessionParams};
 use filter::Filters;
-use igp::cfg::{words, Tree};
-use igp::rt::{self, Handle, Running};
+use igp::cfg::{Schema, Tree};
+use igp::inst::{BfdSessions, Inst, Protocol};
+use igp::rt::{self, Handle};
 use igp::sock::OspfSocket;
 use igp::timer::Ms;
-use module_api::{CmdError, Command, ConfigLine, Context, Instance, Module, Section, Stop};
+use module_api::{Command, ConfigLine, Context, Instance, Module, Section};
 use rib_api::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
+use std::io;
 use std::net::IpAddr;
 use std::os::fd::RawFd;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 /// `router ospf`.
 pub struct Ospf;
@@ -29,7 +30,7 @@ impl Module for Ospf {
         crate::syntax::V2
     }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
-        Ok(Arc::new(Inst::new(false, ctx)))
+        Ok(Arc::new(Inst::new(Version { v3: false }, ctx)))
     }
 }
 
@@ -41,23 +42,13 @@ impl Module for Ospf6 {
         crate::syntax::V3
     }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
-        Ok(Arc::new(Inst::new(true, ctx)))
+        Ok(Arc::new(Inst::new(Version { v3: true }, ctx)))
     }
 }
 
-struct Inst {
+#[derive(Clone)]
+struct Version {
     v3: bool,
-    ctx: Context,
-    state: Mutex<State>,
-}
-
-#[derive(Default)]
-struct State {
-    tree: Tree,
-    filters: Arc<Filters>,
-    confs: Vec<Conf>,
-    running: Option<Running<Proc>>,
-    watch: Option<module_api::Subscription>,
 }
 
 /// Is this line, or the section it opens, for us?
@@ -83,128 +74,44 @@ fn ours(v3: bool, l: &ConfigLine) -> bool {
     }
 }
 
-impl Inst {
-    fn new(v3: bool, ctx: Context) -> Inst {
-        Inst { v3, ctx, state: Mutex::default() }
-    }
+impl Protocol for Version {
+    type Conf = Conf;
+    type Proc = Proc;
 
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn schema(&self) -> &'static Schema {
+        &SCHEMA
     }
-
-    fn handle(&self) -> Option<Handle<Proc>> {
-        self.state().running.as_ref().map(|r| r.handle().clone())
+    fn ours(&self, l: &ConfigLine) -> bool {
+        ours(self.v3, l)
     }
-
-    fn apply(&self, st: &mut State) -> Result<(), String> {
-        let confs = compile(self.v3, &st.tree, &st.filters, &mut vec![]);
-        if confs == st.confs {
-            return Ok(());
-        }
-        if confs.is_empty() {
-            st.watch = None;
-            st.running = None;
-            st.confs = confs;
-            return Ok(());
-        }
-        if st.running.is_none() {
-            let (v3, ctx) = (self.v3, self.ctx.clone());
-            let r = Running::start(&self.ctx, self.ctx.module(), move |h| Proc::new(v3, &ctx, h)).map_err(|e| e.to_string())?;
-            let h = r.handle().clone();
-            st.watch = Some(self.ctx.services().watch::<dyn Bfd>(move |b| {
-                let _ = h.post(move |p: &mut Proc, _| p.set_bfd(b));
-            }));
-            st.running = Some(r);
-        }
-        st.confs = confs.clone();
-        if let Some(r) = &st.running {
-            r.handle().post(move |p, now| p.configure(confs, now)).map_err(|e| e.to_string())?;
-        }
-        Ok(())
+    fn compile(&self, t: &Tree, filters: &Arc<Filters>, bad: &mut Vec<String>) -> Vec<Conf> {
+        compile(self.v3, t, filters, bad)
     }
-}
-
-impl Instance for Inst {
-    fn configure(&self, lines: &[ConfigLine]) -> Vec<Result<(), CmdError>> {
-        let mut st = self.state();
-        let mut changed = false;
-        let mut filters = (*st.filters).clone();
-        let mut out: Vec<Result<(), CmdError>> = lines
-            .iter()
-            .map(|l| {
-                match filters.configure(l) {
-                    Err(CmdError::Unknown) => {}
-                    r => return r,
-                }
-                if !ours(self.v3, l) {
-                    return Err(CmdError::Unknown);
-                }
-                let path: Vec<&str> = l.path.iter().map(|p| &*p.1).collect();
-                if !l.words().0 {
-                    // Alone, so that a mistake is found once and for this line.
-                    let mut t = Tree::default();
-                    SCHEMA.edit(&mut t, &path, &l.line);
-                    let mut bad = vec![];
-                    compile(self.v3, &t, &Arc::default(), &mut bad);
-                    if let Some(e) = bad.first() {
-                        if e.ends_with("unknown command") {
-                            return Err(CmdError::Unknown);
-                        }
-                        return Err(CmdError::Failed(e.rsplit(": ").next().unwrap_or(e).into()));
-                    }
-                }
-                changed |= SCHEMA.edit(&mut st.tree, &path, &l.line);
-                Ok(())
-            })
-            .collect();
-        if filters != *st.filters {
-            st.filters = Arc::new(filters);
-            changed = true;
-        }
-        if changed {
-            if let Err(e) = self.apply(&mut st) {
-                if let Some(r) = out.iter_mut().rev().find(|r| r.is_ok()) {
-                    *r = Err(CmdError::Failed(e));
-                }
-            }
-        }
-        out
+    fn make(&self, ctx: &Context, h: Handle<Proc>) -> io::Result<Proc> {
+        Proc::new(self.v3, ctx, h)
     }
-
-    fn running_config(&self) -> String {
-        let mut t = self.state().tree.clone();
-        // Interfaces without a line of ours belong to others.
-        t.0.retain(|n| !n.line.starts_with("interface ") || !n.kids.is_empty());
-        t.render()
+    fn watch(&self, ctx: &Context, h: &Handle<Proc>) -> Vec<module_api::Subscription> {
+        let h = h.clone();
+        vec![ctx.services().watch::<dyn Bfd>(move |b| {
+            let _ = h.post(move |p: &mut Proc, _| p.set_bfd(b));
+        })]
     }
-
-    fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
-        let w = words(line);
+    fn apply(p: &mut Proc, confs: Vec<Conf>, now: Ms) {
+        p.confs = confs;
+        p.sync(now);
+    }
+    fn command(&self, w: &[&str]) -> Option<Vec<String>> {
         let v3 = self.v3;
-        let rest = match w.as_slice() {
-            [v @ ("show" | "clear"), "ip", "ospf", r @ ..] if !v3 => (*v, r),
-            [v @ ("show" | "clear"), "ipv6", "ospf6", r @ ..] if v3 => (*v, r),
-            ["debug", x, ..] | ["no", "debug", x, ..] if *x == if v3 { "ospf6" } else { "ospf" } => return Ok(()),
-            _ => return Err(CmdError::Unknown),
+        let r = match w {
+            [v @ ("show" | "clear"), "ip", "ospf", r @ ..] if !v3 => [&[*v], r].concat(),
+            [v @ ("show" | "clear"), "ipv6", "ospf6", r @ ..] if v3 => [&[*v], r].concat(),
+            ["debug", x, ..] | ["no", "debug", x, ..] if *x == if v3 { "ospf6" } else { "ospf" } => vec![],
+            _ => return None,
         };
-        let verb = rest.0.to_string();
-        let args: Vec<String> = rest.1.iter().map(|s| s.to_string()).collect();
-        let Some(h) = self.handle() else { return Ok(()) };
-        let text = h.call(move |p, now| {
-            let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-            if verb == "show" { p.show(&a, now) } else { p.clear(&a, now) }
-        });
-        match text {
-            Ok(Some(t)) => Ok(out.write_all(t.as_bytes())?),
-            Ok(None) => Err(CmdError::Unknown),
-            Err(e) => Err(CmdError::Failed(e.to_string())),
-        }
+        Some(r.into_iter().map(str::to_string).collect())
     }
-
-    fn stop(&self, _why: Stop) {
-        let mut st = self.state();
-        st.watch = None;
-        st.running = None;
+    fn run(p: &mut Proc, w: &[&str], now: Ms) -> Option<String> {
+        if w[0] == "show" { p.show(&w[1..], now) } else { p.clear(&w[1..], now) }
     }
 }
 
@@ -226,8 +133,7 @@ pub struct Proc {
     confs: Vec<Conf>,
     pub members: Vec<Member>,
     subscribed: BTreeSet<Proto>,
-    bfd: Option<Box<dyn BfdClient>>,
-    sessions: BTreeMap<SessionKey, SessionParams>,
+    bfd: BfdSessions,
     buf: Vec<u8>,
 }
 
@@ -242,13 +148,8 @@ impl Proc {
         rib.subscribe(Subscription { interfaces: true, vrfs: true, ..Default::default() }).map_err(io::Error::other)?;
         Ok(Proc {
             v3, rib, handle, wall: 0, links: BTreeMap::new(), vrfs: BTreeMap::new(), confs: vec![], members: vec![],
-            subscribed: BTreeSet::new(), bfd: None, sessions: BTreeMap::new(), buf: vec![0; 65536],
+            subscribed: BTreeSet::new(), bfd: BfdSessions::default(), buf: vec![0; 65536],
         })
-    }
-
-    fn configure(&mut self, confs: Vec<Conf>, now: Ms) {
-        self.confs = confs;
-        self.sync(now);
     }
 
     /// Start, configure and stop engines.
@@ -356,43 +257,24 @@ impl Proc {
     }
 
     fn session(&mut self, vrf: VrfId, ifindex: u32, local: IpAddr, peer: IpAddr, conf: Option<BfdConf>) {
-        let key = SessionKey::single_hop(peer, ifindex, vrf).local(local);
-        match conf {
-            Some(c) => {
-                let mut p = SessionParams::default();
-                if let Some(n) = &c.profile {
-                    p = p.profile(n);
-                }
-                if let Some((m, r, t)) = c.timers {
-                    p = p.intervals(m, r, t);
-                }
-                if let Some(b) = &self.bfd {
-                    let _ = b.register(key, p.clone());
-                }
-                self.sessions.insert(key, p);
+        let params = conf.map(|c| {
+            let mut p = SessionParams::default();
+            if let Some(n) = &c.profile {
+                p = p.profile(n);
             }
-            None => {
-                self.sessions.remove(&key);
-                if let Some(b) = &self.bfd {
-                    let _ = b.deregister(&key);
-                }
+            if let Some((m, r, t)) = c.timers {
+                p = p.intervals(m, r, t);
             }
-        }
+            p
+        });
+        self.bfd.set(SessionKey::single_hop(peer, ifindex, vrf).local(local), params);
     }
 
     fn set_bfd(&mut self, b: Option<Arc<dyn Bfd>>) {
         let h = self.handle.clone();
-        let sink = move |ev: BfdEvent| {
-            if ev.failed() {
-                let _ = h.post(move |p: &mut Proc, now| p.bfd_down(ev.key, now));
-            }
-        };
-        self.bfd = b.and_then(|b| b.connect(if self.v3 { "ospf6" } else { "ospf" }, Box::new(sink)).ok());
-        if let Some(b) = &self.bfd {
-            for (k, p) in &self.sessions {
-                let _ = b.register(*k, p.clone());
-            }
-        }
+        self.bfd.service(if self.v3 { "ospf6" } else { "ospf" }, b, move |k| {
+            let _ = h.post(move |p: &mut Proc, now| p.bfd_down(k, now));
+        });
     }
 
     fn bfd_down(&mut self, k: SessionKey, now: Ms) {
