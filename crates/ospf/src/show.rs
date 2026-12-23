@@ -193,6 +193,7 @@ pub fn show(ms: &mut [Member], a: &[&str], now: Ms) -> Option<String> {
             ["database", r @ ..] => database(e, r, a.json, &mut o, &mut j)?,
             ["summary-address", ..] => aggregates(e, a.words.len() > 1, &mut o, &mut j),
             ["graceful-restart", "helper", ..] => helper(e, a.words.len() > 2, &mut o, &mut j),
+            ["mpls", "ldp-sync", r @ ..] => ldp_sync(e, r, &mut o, &mut j)?,
             ["statistics"] => {
                 let _ = writeln!(o, "{:#?}", e.stats);
             }
@@ -343,6 +344,13 @@ fn general(e: &Engine, instance: u16, o: &mut String, j: &mut Map<String, Value>
         let (t, k) = if c.log_adj_detail { ("All adjacency", "adjacencyChangesLoggedAll") } else { ("Adjacency", "adjacencyChangesLogged") };
         let _ = writeln!(o, " {t} changes are logged");
         j.insert(k.into(), json!(true));
+    }
+    if let Some(l) = c.ldp_sync {
+        let hold = l.holddown.unwrap_or(0);
+        o.push_str(" MPLS LDP-IGP Sync is enabled\n");
+        let _ = if hold == 0 { writeln!(o, " MPLS LDP-IGP Sync holddown timer is disabled") } else { writeln!(o, " MPLS LDP-IGP Sync holddown timer {hold} sec") };
+        j.insert("mplsLdpIgpSyncEnabled".into(), json!(true));
+        j.insert("mplsLdpIgpSyncHolddown".into(), json!(hold));
     }
     let mut areas = Map::new();
     for (id, a) in &e.areas {
@@ -506,7 +514,7 @@ fn interface(e: &Engine, i: IfId, f: &Iface, o: &mut String, j: &mut Map<String,
         o,
         "  Internet Address {addr}/{}, {kind} {dest}, Area {area}\n  MTU mismatch detection: {}\n  Router ID {}, Network Type {}, Cost: {}\n  \
          Transmit Delay is {} sec, State {}, Priority {}\n",
-        f.plen, yes(ignore), ip4(e.rid), net_type(f.kind), f.cost, f.delay(), if_state(f.state), f.prio()
+        f.plen, yes(ignore), ip4(e.rid), net_type(f.kind), f.metric(), f.delay(), if_state(f.state), f.prio()
     );
     let opaque = f.params.no_opaque != Some(true);
     if !opaque {
@@ -522,7 +530,7 @@ fn interface(e: &Engine, i: IfId, f: &Iface, o: &mut String, j: &mut Map<String,
         j.insert("mtuMismatchDetect".into(), json!(true));
     }
     for (k, v) in obj(json!({
-        "routerId": ip4(e.rid).to_string(), "networkType": net_type(f.kind), "cost": f.cost, "transmitDelaySecs": f.delay(),
+        "routerId": ip4(e.rid).to_string(), "networkType": net_type(f.kind), "cost": f.metric(), "transmitDelaySecs": f.delay(),
         "state": if_state(f.state), "priority": f.prio(), "opaqueCapable": opaque,
     })) {
         j.insert(k, v);
@@ -1273,4 +1281,53 @@ pub fn helper(e: &Engine, detail: bool, o: &mut String, j: &mut Map<String, Valu
         v.insert(if e.v3 { format!("{}%{}", ip4(n.rid), f.name) } else { n.addr.to_string() }, Value::Object(x));
     }
     j.insert("neighbors".into(), Value::Object(v));
+}
+
+fn ldp_sync(e: &Engine, a: &[&str], o: &mut String, j: &mut Map<String, Value>) -> Option<()> {
+    let name = match a {
+        [] | ["interface", "all"] => None,
+        ["interface", n] => Some(*n),
+        _ => return None,
+    };
+    let mut links: Vec<_> = e.links.values().filter(|l| name.is_none_or(|n| l.name == n)).collect();
+    links.sort_by_key(|l| &l.name);
+    for l in links {
+        let mut any = false;
+        for (i, f) in e.ifs.iter().filter(|(_, f)| f.ifindex == l.ifindex && f.vlink.is_none()) {
+            any = true;
+            let (on, hold) = e.ldp_conf(f);
+            if f.kind == NetType::Loopback {
+                j.insert(l.name.clone(), json!({}));
+                continue;
+            }
+            // Nothing is known of it as long as nobody asks for it.
+            if !on && e.conf.ldp_sync.is_none() && f.params.ldp_sync.is_none() {
+                continue;
+            }
+            let _ = write!(o, "{:<10}\n  LDP-IGP Synchronization enabled: {}\n  Holddown timer in seconds: {hold}\n", l.name, if on { "yes" } else { "no" });
+            let mut x = Map::new();
+            x.insert("ldpIgpSyncEnabled".into(), json!(on));
+            x.insert("holdDownTimeInSec".into(), json!(hold));
+            let state = match f.ldp {
+                LdpSync::Done => "Sync achieved",
+                LdpSync::Waiting(None) => "Sync not achieved",
+                LdpSync::Waiting(Some(_)) => {
+                    let left = e.timers.get(T::Ldp(*i)).unwrap_or(e.now).saturating_sub(e.now);
+                    let _ = writeln!(o, "  Holddown timer is running {} remaining", span(left));
+                    x.insert("ldpIgpSyncTimeRemainInMsec".into(), json!(left));
+                    "Holding down until Sync"
+                }
+                LdpSync::Off if f.kind != NetType::P2p => "Sync not required: non-p2p link",
+                LdpSync::Off => "Sync not required",
+            };
+            let _ = writeln!(o, "  State: {state}");
+            x.insert("ldpIgpSyncState".into(), json!(state));
+            j.insert(l.name.clone(), Value::Object(x));
+        }
+        let up = l.admin_up && l.oper_up;
+        if !any && (name.is_some() || !up) {
+            let _ = writeln!(o, "{}\n  {}", l.name, if up { "OSPF not enabled" } else { "Interface down" });
+        }
+    }
+    Some(())
 }

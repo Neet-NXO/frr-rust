@@ -10,6 +10,7 @@ use igp::inst::{BfdSessions, Inst, Protocol};
 use igp::rt::{self, Handle};
 use igp::sock::OspfSocket;
 use igp::timer::Ms;
+use ldp_api::LdpSync;
 use module_api::{Command, ConfigLine, Context, Instance, Module, Section};
 use rib_api::*;
 use serde_json::{json, Value};
@@ -18,7 +19,7 @@ use std::io;
 use std::net::IpAddr;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// `router ospf`.
@@ -95,10 +96,25 @@ impl Protocol for Version {
         Proc::new(self.v3, ctx, h)
     }
     fn watch(&self, ctx: &Context, h: &Handle<Proc>) -> Vec<module_api::Subscription> {
-        let h = h.clone();
-        vec![ctx.services().watch::<dyn Bfd>(move |b| {
-            let _ = h.post(move |p: &mut Proc, _| p.set_bfd(b));
-        })]
+        let (b, l) = (h.clone(), h.clone());
+        let mut out = vec![ctx.services().watch::<dyn Bfd>(move |s| {
+            let _ = b.post(move |p: &mut Proc, _| p.set_bfd(s));
+        })];
+        if !self.v3 {
+            // Ends with the next service, or with the module.
+            let watching: Mutex<Option<Box<dyn Send + Sync>>> = Mutex::new(None);
+            out.push(ctx.services().watch::<dyn LdpSync>(move |s| {
+                let _ = l.post(|p: &mut Proc, now| std::mem::take(&mut p.synced).into_iter().for_each(|i| p.ldp_sync(i, false, now)));
+                let sink = l.clone();
+                let w = s.map(|s| {
+                    s.watch(Box::new(move |i, up| {
+                        let _ = sink.post(move |p: &mut Proc, now| p.ldp_sync(i, up, now));
+                    }))
+                });
+                *watching.lock().unwrap_or_else(PoisonError::into_inner) = w;
+            }));
+        }
+        out
     }
     fn apply(p: &mut Proc, confs: Vec<Conf>, now: Ms) {
         p.confs = confs;
@@ -154,6 +170,8 @@ pub struct Proc {
     pub members: Vec<Member>,
     subscribed: BTreeSet<Proto>,
     bfd: BfdSessions,
+    /// Links on which LDP is ready.
+    synced: BTreeSet<u32>,
     buf: Vec<u8>,
     /// Where to note that we may be back soon.
     file: PathBuf,
@@ -211,7 +229,7 @@ impl Proc {
         rib.subscribe(Subscription { interfaces: true, vrfs: true, ..Default::default() }).map_err(io::Error::other)?;
         Ok(Proc {
             v3, rib, handle, wall: 0, links: BTreeMap::new(), vrfs: BTreeMap::new(), confs: vec![], members: vec![],
-            subscribed: BTreeSet::new(), bfd: BfdSessions::default(), buf: vec![0; 65536],
+            subscribed: BTreeSet::new(), bfd: BfdSessions::default(), synced: BTreeSet::new(), buf: vec![0; 65536],
             before: read_notes(&file), file, noted: BTreeMap::new(), again: ctx.restarted(), started: 0,
         })
     }
@@ -245,6 +263,7 @@ impl Proc {
                 Some(i) => i,
                 None => {
                     let mut e = Engine::new(self.v3, vrf.id, now, self.wall, unix_ms() as u64 ^ (c.instance as u64) << 40 ^ (vrf.id.0 as u64) << 20);
+                    e.ldp_ready = self.synced.clone();
                     e.set_auto_rid(vrf.router_id.map_or(0, u32::from));
                     self.resume(&name, &c, &mut e);
                     self.members.push(Member { name, e, socks: BTreeMap::new(), swept: false });
@@ -405,6 +424,14 @@ impl Proc {
         self.bfd.service(if self.v3 { "ospf6" } else { "ospf" }, b, move |k| {
             let _ = h.post(move |p: &mut Proc, now| p.bfd_down(k, now));
         });
+    }
+
+    fn ldp_sync(&mut self, ifindex: u32, up: bool, now: Ms) {
+        if up { self.synced.insert(ifindex) } else { self.synced.remove(&ifindex) };
+        for m in &mut self.members {
+            m.e.now = now;
+            m.e.ldp_synced(ifindex, up);
+        }
     }
 
     fn bfd_down(&mut self, k: SessionKey, now: Ms) {

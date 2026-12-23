@@ -553,6 +553,74 @@ fn restart_without_help() {
     });
 }
 
+#[test]
+fn ldp_synchronization() {
+    // A triangle, so that there is a way around.
+    let ifs: &[&str] = &["lo:0", "a:0:network point-to-point", "b:0:network point-to-point"];
+    let mut n = Net::new(false);
+    for i in 0..3 {
+        n.router(&conf(false, if i == 0 { "mpls ldp-sync;mpls ldp-sync holddown 100" } else { "" }, ifs));
+        n.iface(i, "lo", &[&lo(false, i + 1)]);
+    }
+    n.link(&[(0, "a", &a(false, 1, 1)), (1, "a", &a(false, 1, 2))]);
+    n.link(&[(0, "b", &a(false, 2, 1)), (2, "a", &a(false, 2, 3))]);
+    n.link(&[(1, "b", &a(false, 3, 2)), (2, "b", &a(false, 3, 3))]);
+    n.run(60_000);
+    let ifindex = |n: &Net, name: &str| n.nodes[0].e.ifs.values().find(|f| f.name == name).unwrap().ifindex;
+    let sync = |n: &mut Net, name: &str, up| {
+        let i = ifindex(n, name);
+        n.nodes[0].e.now = n.now;
+        n.nodes[0].e.ldp_synced(i, up);
+        n.run(20_000);
+    };
+    assert_eq!(n.metric(0, &lo(false, 2)), Some(0xffff));
+    sync(&mut n, "b", true);
+    assert_eq!(n.metric(0, &lo(false, 2)), Some(2));
+    sync(&mut n, "a", true);
+    assert_eq!(n.metric(0, &lo(false, 2)), Some(1));
+    // It is lost, and does not come back.
+    sync(&mut n, "a", false);
+    assert_eq!(n.metric(0, &lo(false, 2)), Some(2));
+    n.run(90_000);
+    assert_eq!(n.metric(0, &lo(false, 2)), Some(1));
+    // Switched off for one interface.
+    sync(&mut n, "a", false);
+    let c = n.nodes[0].conf.replace("interface a\n", "interface a\n no ip ospf mpls ldp-sync\n");
+    n.configure(0, &c);
+    n.run(20_000);
+    assert_eq!(n.metric(0, &lo(false, 2)), Some(1));
+}
+
+#[test]
+fn bfd() {
+    both(|v3| {
+        let mut n = Net::new(v3);
+        for _ in 0..3 {
+            n.router(&conf(v3, "", &["lan:0:bfd"]));
+        }
+        let ends: Vec<String> = (0..3).map(|i| a(v3, 1, i + 1)).collect();
+        n.link(&ends.iter().enumerate().map(|(i, x)| (i, "lan", x.as_str())).collect::<Vec<_>>());
+        n.run(100_000);
+        let watched = |n: &Net| n.nodes[0].bfd.iter().filter(|x| *x.1).map(|x| *x.0).collect::<Vec<_>>();
+        let peers = watched(&n);
+        assert_eq!(peers.len(), 2);
+        let e = &mut n.nodes[0].e;
+        e.now = n.now;
+        e.bfd_down(1, peers[1]);
+        assert_eq!(e.ifs.values().map(|f| f.nbrs.len()).sum::<usize>(), 1);
+        n.run(1);
+        assert_eq!(watched(&n), [peers[0]]);
+        // The next hello brings it back.
+        n.run(60_000);
+        assert_eq!(watched(&n), peers);
+        let c = n.nodes[0].conf.replace(" bfd\n", " cost 7\n");
+        n.configure(0, &c);
+        n.run(100);
+        assert!(watched(&n).is_empty());
+        assert_eq!(n.state(0).len(), 2);
+    });
+}
+
 /// Compare with Floyd-Warshall over the links that are up.
 fn verify(n: &Net, v3: bool, count: usize) {
     const INF: u32 = 1 << 30;

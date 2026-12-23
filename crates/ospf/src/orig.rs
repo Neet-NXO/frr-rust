@@ -92,8 +92,7 @@ impl Engine {
         }
         let mut links = vec![];
         for f in self.ifs.values().filter(|f| f.area == area && f.state != IfState::Down) {
-            let ldp = f.ldp_wait;
-            let metric = if self.stub_metric() || ldp { 0xffff } else { f.cost };
+            let metric = if self.stub_metric() { 0xffff } else { f.metric() };
             if self.v3 {
                 self.links6(f, metric, &mut links);
             } else {
