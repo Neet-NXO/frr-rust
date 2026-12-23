@@ -31,7 +31,8 @@ gone() {
 }
 ip netns add $a; ip netns add $b
 ip link add v0 netns $a type veth peer name v0 netns $b
-for n in $a $b; do ip -n $n link set lo up; ip -n $n link set v0 up; done
+ip link add v1 netns $a type veth peer name v1 netns $b
+for n in $a $b; do for i in lo v0 v1; do ip -n $n link set $i up; done; done
 cat >"$dir/$a.conf" <<X
 interface v0
  ip address 10.0.0.1/24
@@ -45,11 +46,13 @@ exit
 router bgp 65001
  bgp router-id 1.1.1.1
  neighbor 10.0.0.2 remote-as 65002
+ neighbor v1 interface remote-as external
  address-family ipv4 unicast
   network 192.0.2.0/24
   redistribute static
   neighbor 10.0.0.2 route-map OUT out
   neighbor 10.0.0.2 prefix-list ALL in
+  neighbor v1 route-map OUT out
  exit-address-family
 exit
 X
@@ -58,6 +61,14 @@ interface v0
  ip address 10.0.0.2/24
 exit
 X
+# Without IPv6 in the kernel, the neighbour is found by its /31.
+via="inet6 fe80::[^ ]*"
+if ! [ -e /proc/sys/net/ipv6 ]; then
+    echo "no IPv6 here: only neighbours with IPv4 addresses are tested"
+    via=10.1.1.0
+    printf 'interface v1\n ip address 10.1.1.0/31\nexit\n' >>"$dir/$a.conf"
+    printf 'interface v1\n ip address 10.1.1.1/31\nexit\n' >>"$dir/$b.conf"
+fi
 start() {
     mkdir -p "$dir/$1.state"
     # Not through in_ns: $! must be the program itself.
@@ -81,6 +92,8 @@ want "configuration has the route map" "set community 65001:7" sh_ $a -c "show r
 sh_ $b -c "module restart bgp"
 want "back after a restart of the module" "192.0.2.0/24.*via 10.0.0.1" ip -n $b route
 want "configuration kept" "neighbor 10.0.0.1 remote-as 65001" sh_ $b -c "show running-config"
+sh_ $b -c "configure terminal" -c "router bgp 65002" -c "no neighbor 10.0.0.1" -c "neighbor v1 interface remote-as external" -c "end" || bad "configure"
+want "neighbour by interface" "192.0.2.0/24.*via $via dev v1" ip -n $b route
 threads() { cat "/proc/$(pgrep -P "${pids[1]}" -x frr-bgp)"/task/*/comm; }
 want "BGP threads" "^bgp" threads
 sh_ $b -c "configure terminal" -c "no router bgp 65002" -c "end"

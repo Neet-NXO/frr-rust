@@ -8,6 +8,7 @@ struct Mock {
     fib: Mutex<BTreeMap<(u32, String), String>>,
     tracked: Mutex<Vec<(u32, IpAddr)>>,
     sub: Mutex<Option<Subscription>>,
+    advertise: Mutex<Vec<u32>>,
 }
 
 impl RibClient for Mock {
@@ -19,7 +20,7 @@ impl RibClient for Mock {
                 Some(a) => {
                     let a = &b.all_attrs()[a.index()];
                     let h: Vec<String> = a.group.nexthops().iter().map(|n| match n.gateway {
-                        Some(g) => format!("{g}{}", if n.weight > 1 { format!("*{}", n.weight) } else { String::new() }),
+                        Some(g) => format!("{g}{}{}", if n.ifindex > 0 { format!("%{}", n.ifindex) } else { String::new() }, if n.weight > 1 { format!("*{}", n.weight) } else { String::new() }),
                         None => "blackhole".into(),
                     }).collect();
                     f.insert(k, format!("{} [{}/{}]{}", h.join(","), a.distance, a.metric, if a.group.recursive { " recursive" } else { "" }));
@@ -41,6 +42,14 @@ impl RibClient for Mock {
         let mut t = self.tracked.lock().unwrap();
         let i = t.iter().position(|x| *x == (vrf.0, addr)).expect("was tracked");
         t.remove(i);
+        Ok(())
+    }
+    fn set_advertise(&self, i: u32, on: bool) -> Result<(), RibClosed> {
+        let mut a = self.advertise.lock().unwrap();
+        a.retain(|x| *x != i);
+        if on {
+            a.push(i);
+        }
         Ok(())
     }
     fn flush(&self, _: Option<VrfId>) -> Result<(), RibClosed> {
@@ -199,29 +208,7 @@ fn suppress_fib_pending() {
 }
 
 fn iface(n: &mut Net, up: bool) {
-    let i = InterfaceInfo {
-        ifindex: 3,
-        name: "eth0".into(),
-        vrf: VrfId(0),
-        mtu: 1500,
-        mac: vec![],
-        kind: String::new(),
-        parent: 0,
-        speed: None,
-        broadcast: true,
-        pointopoint: false,
-        multicast: true,
-        admin_up: true,
-        oper_up: up,
-        loopback: false,
-        addrs: vec![
-            InterfaceAddr { addr: ip(1), len: 24, peer: None },
-            InterfaceAddr { addr: "fd00::1".parse().unwrap(), len: 64, peer: None },
-            InterfaceAddr { addr: "fe80::1".parse().unwrap(), len: 64, peer: None },
-        ],
-    };
-    n.e.handle(Event::Rib(RibEvent::Interface(i)));
-    n.run();
+    link(n, 3, "eth0", &["10.0.0.1/24", "fd00::1/64", "fe80::1/64"], up);
 }
 
 #[test]
@@ -262,5 +249,116 @@ fn vrf_instances_follow_the_kernel() {
     n.run();
     assert!(n.started.is_empty());
     assert_eq!(n.sims[&11].closed.as_ref().unwrap().code, 6);
+    n.finish();
+}
+
+fn link(n: &mut Net, ifindex: u32, name: &str, addrs: &[&str], up: bool) {
+    let i = InterfaceInfo {
+        ifindex,
+        name: name.into(),
+        vrf: VrfId(0),
+        mtu: 1500,
+        mac: vec![],
+        kind: String::new(),
+        parent: 0,
+        speed: None,
+        broadcast: true,
+        pointopoint: false,
+        multicast: true,
+        admin_up: true,
+        oper_up: up,
+        loopback: false,
+        addrs: addrs
+            .iter()
+            .map(|a| {
+                let (a, len) = a.split_once('/').unwrap();
+                InterfaceAddr { addr: a.parse().unwrap(), len: len.parse().unwrap(), peer: None }
+            })
+            .collect(),
+    };
+    n.e.handle(Event::Rib(RibEvent::Interface(i)));
+    n.run();
+}
+
+fn router(n: &mut Net, ifindex: u32, addr: &str, up: bool) {
+    n.e.handle(Event::Rib(RibEvent::RouterNeighbor { ifindex, addr: addr.parse().unwrap(), mac: None, up }));
+    n.run();
+}
+
+#[test]
+fn unnumbered_neighbours() {
+    use std::net::SocketAddrV6;
+    let (mut n, m) = start(&[11], "
+ neighbor eth1 interface remote-as external
+ neighbor eth2 interface v6only remote-as external
+ neighbor eth3 interface remote-as external
+ address-family ipv6 unicast
+  neighbor eth1 activate
+");
+    nh(&mut n, 0, 11, true, true, 0);
+    assert_eq!(n.started.len(), 1);
+    assert!(m.advertise.lock().unwrap().is_empty());
+    // The same link-local addresses on both links.
+    link(&mut n, 5, "eth1", &["fe80::1/64"], true);
+    link(&mut n, 6, "eth2", &["10.9.0.0/31", "fe80::1/64"], true);
+    link(&mut n, 7, "eth3", &["10.9.1.2/30", "fe80::1/64"], true);
+    assert_eq!(*m.advertise.lock().unwrap(), [5, 6, 7]);
+    // Only eth3 may use its /30.
+    assert_eq!(n.started.len(), 2);
+    let by_name = |n: &Net, s: &str| n.e.by_addr[&(0, crate::config::unnumbered_id(s))];
+    let id3 = by_name(&n, "eth3");
+    assert_eq!(n.started[&id3].0.addr.to_string(), "10.9.1.1");
+    router(&mut n, 5, "fe80::2", true);
+    router(&mut n, 6, "fe80::2", true);
+    assert_eq!(n.started.len(), 4);
+    let sock = |a: &str, i| SocketAddr::V6(SocketAddrV6::new(a.parse().unwrap(), 179, 0, i));
+    for (k, name, i) in [(21, "eth1", 5), (22, "eth2", 6)] {
+        let id = by_name(&n, name);
+        assert_eq!(scope::to_socket(n.started[&id].0.addr, 179), sock("fe80::2", i));
+        n.up_on(k, id, sock("fe80::1", i), sock("fe80::2", i), |o| o.asn = 65000 + k as u32);
+    }
+    n.run();
+    // IPv4 with an IPv6 next hop, valid on this link only.
+    n.send(21, P, "nh=fe80::2");
+    n.send(22, "10.2.0.0/16", "nh=fe80::2");
+    assert_eq!(m.get(0, P), "fe80::2%5 [20/0]");
+    assert_eq!(m.get(0, "10.2.0.0/16"), "fe80::2%6 [20/0]");
+    // Ours towards others; never one of another link.
+    assert!(n.adv(11, P).starts_with("nh=10.0.0.1 "), "{}", n.adv(11, P));
+    assert!(n.adv(22, P).starts_with("nh=fe80::1 path=65000,65021"), "{}", n.adv(22, P));
+    n.send(21, "2001:db8::/32", "nh=2001:db8:1::2");
+    assert!(n.cmd("show bgp summary").contains("eth1 "));
+    assert!(n.cmd("show bgp neighbors eth1").contains("BGP neighbor is eth1"));
+    assert!(n.cmd(&format!("show bgp {P}")).contains("fe80::2 from eth1"));
+    // The link goes down, then the router disappears.
+    link(&mut n, 5, "eth1", &["fe80::1/64"], false);
+    assert_eq!(m.get(0, P), "-");
+    router(&mut n, 6, "fe80::2", false);
+    assert_eq!(m.get(0, "10.2.0.0/16"), "-");
+    assert_eq!(n.sims[&22].closed.as_ref().unwrap().code, 6);
+    assert!(!n.started.contains_key(&by_name(&n, "eth2")));
+    // Another address: another session.
+    link(&mut n, 7, "eth3", &["10.9.1.5/30"], true);
+    assert_eq!(n.started[&id3].0.addr.to_string(), "10.9.1.6");
+    n.conf("router bgp 65000\n no neighbor eth1\n no neighbor eth2\n no neighbor eth3");
+    assert!(m.advertise.lock().unwrap().is_empty());
+    n.finish();
+}
+
+#[test]
+fn link_local_neighbour_by_address() {
+    let (mut n, m) = start(&[], "
+ no bgp ipv6-auto-ra
+ neighbor fe80::9 remote-as 65019
+ neighbor fe80::9 interface eth4
+ neighbor eth5 interface remote-as internal
+");
+    assert!(n.started.is_empty());
+    link(&mut n, 8, "eth4", &["fe80::1/64"], true);
+    link(&mut n, 9, "eth5", &["fe80::1/64"], true);
+    assert_eq!(n.started.len(), 1);
+    let c = n.started.values().next().unwrap().0.clone();
+    assert_eq!((scope::of(c.addr), scope::bare(c.addr).to_string()), (8, "fe80::9".into()));
+    assert!(m.advertise.lock().unwrap().is_empty());
     n.finish();
 }

@@ -5,6 +5,7 @@
 use crate::config::PeerConf;
 use crate::engine::{Ctl, Down, Event, OrfOp, Out, Outbox, SessionConf, Stats, HIGH_WATER};
 use crate::policy::PrefixRule;
+use crate::scope;
 use crate::store::hash_of;
 use crate::wire::attr::ParseCtx;
 use crate::wire::nlri::{Family, Prefix};
@@ -148,7 +149,7 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
             },
             Some(_) = tasks.join_next() => {}
             Some(a) = acc_rx.recv() => {
-                let ip = a.from.ip();
+                let ip = scope::from_socket(a.from);
                 match peers.values().find(|e| e.addr == ip && e.vrf == a.vrf) {
                     Some(e) => { let _ = (e.peer, e.tx.send(Cmd::Incoming(a.s))); }
                     None if a.asked => {}
@@ -236,7 +237,7 @@ fn set_md5(fd: &impl AsRawFd, peer: IpAddr, key: Option<&str>) -> io::Result<()>
     if k.len() > 80 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "password longer than 80 octets"));
     }
-    let sa = SockAddr::from(SocketAddr::new(peer, 0));
+    let sa = SockAddr::from(scope::to_socket(peer, 0));
     // SAFETY: all-zero is a valid Md5Sig; the kernel reads exactly its size.
     unsafe {
         let mut m: Md5Sig = std::mem::zeroed();
@@ -343,6 +344,13 @@ pub fn open_message(c: &PeerConf, sess: &SessionConf) -> Open {
 }
 
 impl Task {
+    fn name(&self) -> String {
+        match &self.conf.interface {
+            Some(i) if self.conf.unnumbered => i.clone(),
+            _ => scope::bare(self.conf.addr).to_string(),
+        }
+    }
+
     fn state(&self, s: u32) {
         self.stats.state.store(s, Relaxed);
     }
@@ -502,7 +510,7 @@ impl Task {
         if (n.code, n.sub) == (2, 2) && self.sess.dual_as.is_some() {
             self.other_as.fetch_xor(true, Relaxed);
         }
-        module_api::info!("{}: received NOTIFICATION: {n}", self.conf.addr);
+        module_api::info!("{}: received NOTIFICATION: {n}", self.name());
     }
 
     fn tune(&self, s: &Socket) -> io::Result<()> {
@@ -537,11 +545,11 @@ impl Task {
 
     async fn dial(&self, connected: &AtomicBool) -> Result<Half, String> {
         let e = |e: io::Error| e.to_string();
-        let to = SocketAddr::new(self.conf.addr, self.conf.port);
+        let to = scope::to_socket(self.conf.addr, self.conf.port);
         let s = Socket::new(Domain::for_address(to), Type::STREAM.nonblocking().cloexec(), None).map_err(e)?;
         self.tune(&s).map_err(e)?;
         let dev = self.conf.update_source.as_ref().filter(|x| x.parse::<IpAddr>().is_err());
-        if let Some(v) = self.sess.vrf.as_ref().or(self.conf.interface.as_ref()) {
+        if let Some(v) = self.conf.interface.as_ref().or(self.sess.vrf.as_ref()) {
             s.bind_device(Some(v.as_bytes())).map_err(e)?;
         }
         if self.conf.ip_transparent {
@@ -606,7 +614,7 @@ impl Task {
         match checked {
             Ok(neg) => Ok(Half { s, neg, outgoing }),
             Err(n) => {
-                module_api::info!("{}: OPEN rejected: {n}", self.conf.addr);
+                module_api::info!("{}: OPEN rejected: {n}", self.name());
                 let t = n.to_string();
                 close(s, n).await;
                 Err(t)
@@ -669,7 +677,7 @@ impl Task {
         let neg = h.neg;
         let (restartable, dynamic) = (neg.gr.is_some(), neg.dynamic);
         self.state(5);
-        module_api::info!("{}: established", self.conf.addr);
+        module_api::info!("{}: established", self.name());
         let ctx = ParseCtx {
             as4: neg.as4,
             ebgp: self.ebgp(neg.remote_as),
@@ -762,7 +770,7 @@ impl Task {
             let _ = tokio::time::timeout(Duration::from_secs(2), &mut wr).await;
         }
         wr.abort();
-        module_api::info!("{}: down: {why:?}", self.conf.addr);
+        module_api::info!("{}: down: {why:?}", self.name());
         let _ = self.engine.send(Event::Down { peer: self.peer, epoch, why });
         end
     }

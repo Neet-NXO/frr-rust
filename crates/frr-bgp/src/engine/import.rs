@@ -21,7 +21,7 @@ impl Engine {
         let p = self.peer_mut(id);
         p.errors += b.errors as u64;
         if let Some(e) = b.last_error {
-            module_api::info!("{}: malformed UPDATE treated as withdraw: {e}", p.conf.addr);
+            module_api::info!("{}: malformed UPDATE treated as withdraw: {e}", p.name());
         }
         for r in b.runs {
             match r {
@@ -82,7 +82,7 @@ impl Engine {
             return Verdict::Reject;
         }
         if !accept_own && (a.has(attr::F_NEXTHOP) && p.sess.as_ref().is_some_and(|s| s.local.ip() == a.nexthop)
-            || self.ifaces.values().any(|i| i.vrf == inst.vrf && i.addrs.iter().any(|x| x.addr == a.nexthop)))
+            || !scope::is_link_local(a.nexthop) && self.ifaces.values().any(|i| i.vrf == inst.vrf && i.addrs.iter().any(|x| x.addr == a.nexthop)))
         {
             return Verdict::Reject; // next hop is ourselves
         }
@@ -99,6 +99,15 @@ impl Engine {
             }
         }
         a.scope = p.inst as u16;
+        // A link-local next hop means something only with its interface.
+        if let Some(n) = p.sess.as_ref().map(|s| s.ifindex).filter(|n| *n != 0) {
+            a.nexthop = scope::with(a.nexthop, n);
+            if let Some(l) = a.x().nh_ll {
+                if let IpAddr::V6(l) = scope::with(IpAddr::V6(l.into()), n) {
+                    a.edit_extra(|x| x.nh_ll = Some(l.octets()));
+                }
+            }
+        }
         if !a.has(attr::F_LOCAL_PREF) {
             a.local_pref = conf.default_local_pref;
         }
@@ -213,7 +222,7 @@ impl Engine {
                 return Verdict::Reject;
             }
             if c.nh_mode == crate::policy::NhMode::PeerAddress {
-                a.nexthop = self.peer(id).conf.addr;
+                a.nexthop = self.peer(id).ip();
             }
         }
         Verdict::Accept(a)
@@ -440,7 +449,7 @@ impl Engine {
         if n > m.max {
             if m.warning_only {
                 if !p.warned {
-                    module_api::info!("{}: {} prefixes exceed the limit of {}", p.conf.addr, n, m.max);
+                    module_api::info!("{}: {} prefixes exceed the limit of {}", p.name(), n, m.max);
                     self.peer_mut(id).warned = true;
                 }
                 return;
@@ -460,7 +469,7 @@ impl Engine {
                 let _ = self.ctl.send(Ctl::Stop { peer: id, why, remove: false });
             }
         } else if n as u64 * 100 > m.max as u64 * m.threshold as u64 && !p.warned {
-            module_api::info!("{}: {} prefixes, limit is {}", p.conf.addr, n, m.max);
+            module_api::info!("{}: {} prefixes, limit is {}", p.name(), n, m.max);
             self.peer_mut(id).warned = true;
         }
     }

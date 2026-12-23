@@ -161,6 +161,11 @@ pub struct PeerConf {
     pub disable_connected_check: bool,
     pub update_source: Option<String>,
     pub interface: Option<String>,
+    /// `neighbor IFACE interface`: the address is found out at run time, and
+    /// `addr` only identifies the neighbour until then.
+    pub unnumbered: bool,
+    /// Do not use an address derived from an IPv4 /30 or /31.
+    pub v6only: bool,
     pub port: u16,
     pub local_as: Option<LocalAs>,
     pub keepalive: u16,
@@ -221,6 +226,8 @@ impl PeerConf {
             disable_connected_check: false,
             update_source: None,
             interface: None,
+            unnumbered: false,
+            v6only: false,
             port: 179,
             local_as: None,
             keepalive: 60,
@@ -1316,7 +1323,17 @@ fn compile_instance(
     let mut first_as = true;
     let (mut cap_version, mut cap_link_local, mut cap_dynamic) = (None, false, false);
     let mut add_nbr = |fam: Option<Family>, no: bool, t: &[&str]| {
-        nbr.entry(t[1].to_string()).or_default().push((fam, no, t[2..].iter().map(|s| s.to_string()).collect()));
+        let list = nbr.entry(t[1].to_string()).or_default();
+        let mut add = |t: &[&str]| list.push((fam, no, t.iter().map(|s| s.to_string()).collect()));
+        match t {
+            [_, name, "interface", o @ ..] if name.parse::<IpAddr>().is_err() => {
+                // Several statements in one.
+                let v6only = o.first() == Some(&"v6only");
+                add(if v6only { &["unnumbered", "v6only"] } else { &["unnumbered"] });
+                o[v6only as usize..].chunks(2).for_each(add);
+            }
+            _ => add(&t[2..]),
+        }
     };
     for l in &n.sub {
         let all = toks(&l.line);
@@ -1480,6 +1497,7 @@ fn compile_instance(
         _ => None,
     });
     let is_group = |name: &str| nbr[name].iter().any(|(_, _, t)| t.len() == 1 && t[0] == "peer-group");
+    let is_unnumbered = |name: &str| nbr[name].iter().any(|(_, _, t)| t[0] == "unnumbered");
     let build = |name: &str, addr: IpAddr, warn: &mut Vec<String>| -> Result<PeerConf, String> {
         let mut p = PeerConf::new(addr);
         p.enforce_first_as = first_as;
@@ -1531,13 +1549,28 @@ fn compile_instance(
             peers.insert(a, p);
         } else if is_group(name) {
             groups.insert(name.clone(), build(name, IpAddr::V4(Ipv4Addr::UNSPECIFIED), warn)?);
+        } else if is_unnumbered(name) {
+            let a = unnumbered_id(name);
+            let mut p = build(name, a, warn)?;
+            if p.remote_as == RemoteAs::As(0) {
+                return Err(format!("neighbor {name}: remote-as is missing"));
+            }
+            p.interface = Some(name.clone());
+            peers.insert(a, p);
         } else {
-            warn.push(format!("neighbor {name}: interface neighbours need the interface manager"));
+            return Err(format!("neighbor {name}: there is no such peer group or interface neighbour"));
         }
     }
     i.peers = peers;
     i.groups = groups;
     Ok(i)
+}
+
+/// Identifies a neighbour without a known address, in the discard prefix.
+pub fn unnumbered_id(interface: &str) -> IpAddr {
+    // FNV-1a: the same in every process.
+    let h = interface.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    std::net::Ipv6Addr::from((0x0100u128 << 112) | h as u128).into()
 }
 
 fn rmap_opt(t: &[&str]) -> Option<String> {
@@ -1668,6 +1701,7 @@ fn compile_nbr(p: &mut PeerConf, fam: Option<Family>, no: bool, t: &[&str]) -> R
         ["ttl-security", "hops", v] => p.ttl_security = Some(num(v)?),
         ["disable-connected-check"] => p.disable_connected_check = true,
         ["update-source", v] => p.update_source = Some(v.to_string()),
+        ["unnumbered", o @ ..] => (p.unnumbered, p.v6only) = (true, !o.is_empty()),
         ["interface", v] => p.interface = Some(v.to_string()),
         ["port", v] => p.port = num(v)?,
         ["local-as", v, o @ ..] => {

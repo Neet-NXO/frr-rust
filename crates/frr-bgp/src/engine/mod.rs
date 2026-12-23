@@ -16,6 +16,7 @@ mod tests;
 use crate::config::{Bandwidth, Config, GrMode, LocalAs, Instance, PeerAf, PeerConf, RemoteAs, Tree};
 use crate::decision::{self, PeerInfo};
 use crate::policy::{Changes, PeerNames};
+use crate::scope;
 use crate::store::{AttrId, AttrStore, NO_NH};
 use crate::table::*;
 use crate::wire::{
@@ -29,7 +30,7 @@ use crate::wire::{
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use export::Group;
 use rib_api::{NextHop, NextHopGroup, RibClient, RibEvent, RouteAttrs, RouteBatch, VrfId};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
@@ -178,6 +179,8 @@ pub struct Session {
     pub remote: SocketAddr,
     pub out: Outbox,
     pub since: Instant,
+    /// Interface with the local address, or 0.
+    pub ifindex: u32,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -193,6 +196,9 @@ pub struct Peer {
     pub inst: usize,
     pub conf: PeerConf,
     pub names: Arc<PeerNames>,
+    /// The neighbour's address, with the interface if it is link-local.
+    /// `None` until it is known.
+    pub addr: Option<IpAddr>,
     /// Interface the session runs over.
     iface: Option<Arc<str>>,
     /// Tracked address of the neighbour (`bgp fast-convergence`).
@@ -229,7 +235,18 @@ impl Peer {
             confed: self.kind == PeerKind::Confed,
             oad: self.conf.oad,
             router_id: self.remote_id,
-            addr: self.conf.addr,
+            addr: self.ip(),
+        }
+    }
+    /// Its address, or what stands for it.
+    fn ip(&self) -> IpAddr {
+        self.addr.unwrap_or(self.conf.addr)
+    }
+    /// How users call it.
+    pub fn name(&self) -> String {
+        match &self.conf.interface {
+            Some(i) if self.conf.unnumbered => i.clone(),
+            _ => self.conf.addr.to_string(),
         }
     }
     pub fn af(&self, f: Family) -> Option<&PeerAf> {
@@ -362,6 +379,10 @@ pub struct Engine {
     fibs: FibSets,
     /// Interface index -> (name, vrf, addresses).
     ifaces: BTreeMap<u32, rib_api::InterfaceInfo>,
+    /// Routers seen on links, for neighbours without an address.
+    routers: BTreeMap<u32, Ipv6Addr>,
+    /// Interfaces where we asked for router advertisements.
+    advertise: BTreeSet<u32>,
     vrfs: HashMap<String, rib_api::VrfInfo>,
     pub vrps: crate::rpki::Vrps,
     dirty_since: Option<Instant>,
@@ -420,6 +441,8 @@ impl Engine {
             fib_tx,
             fibs: FibSets::default(),
             ifaces: BTreeMap::new(),
+            routers: BTreeMap::new(),
+            advertise: BTreeSet::new(),
             vrfs: HashMap::new(),
             vrps: Default::default(),
             dirty_since: None,
@@ -676,6 +699,7 @@ impl Engine {
         }
         self.sync_leaks();
         self.subscribe();
+        self.find_neighbours();
         self.regroup(&changed);
         self.mark();
     }
@@ -739,8 +763,8 @@ impl Engine {
         }
     }
 
-    fn names(c: &PeerConf) -> Arc<PeerNames> {
-        Arc::new(PeerNames { addr: c.addr, interface: c.interface.clone(), group: c.group.clone() })
+    fn names(c: &PeerConf, addr: Option<IpAddr>) -> Arc<PeerNames> {
+        Arc::new(PeerNames { addr: scope::bare(addr.unwrap_or(c.addr)), interface: c.interface.clone(), group: c.group.clone() })
     }
 
     fn sync_peers(&mut self, i: usize, all: bool, was: &Instance, changed: &Changes) {
@@ -765,7 +789,7 @@ impl Engine {
                     if kind != PeerKind::Ebgp || c.remote_as != RemoteAs::Auto || p.sess.is_none() {
                         p.kind = kind;
                     }
-                    p.names = Self::names(c);
+                    p.names = Self::names(c, p.addr);
                     if old.bfd != c.bfd {
                         self.bfd_release(id);
                         if let Some(a) = self.peer(id).sess.as_ref().map(|s| s.local.ip()) {
@@ -815,6 +839,7 @@ impl Engine {
             None => return None,
         } as PeerId;
         self.by_addr.insert((i, c.addr), id);
+        let addr = self.resolve(i, &c);
         self.peers[id as usize] = Some(Peer {
             id,
             inst: i,
@@ -822,7 +847,8 @@ impl Engine {
             epoch: 0,
             sess: None,
             remote_as: match c.remote_as { RemoteAs::As(a) => a, _ => 0 },
-            names: Self::names(&c),
+            names: Self::names(&c, addr),
+            addr,
             iface: None,
             reach: None,
             conf: c,
@@ -861,8 +887,61 @@ impl Engine {
             return;
         }
         let p = self.peer(id);
+        // `find_neighbours` starts the session.
+        let Some(addr) = p.addr else { return };
         let sess = Box::new(self.session_conf(p.inst, &p.conf, p.kind));
-        let _ = self.ctl.send(Ctl::Start { peer: id, conf: Box::new(p.conf.clone()), sess, stats: p.stats.clone() });
+        let _ = self.ctl.send(Ctl::Start { peer: id, conf: Box::new(PeerConf { addr, ..p.conf.clone() }), sess, stats: p.stats.clone() });
+    }
+
+    /// Address of a neighbour that is configured by interface, or whose
+    /// address is only valid on one.
+    fn resolve(&self, i: usize, c: &PeerConf) -> Option<IpAddr> {
+        let name = match &c.interface {
+            Some(n) if c.unnumbered || scope::is_link_local(c.addr) => n,
+            _ => return Some(c.addr),
+        };
+        let info = self.ifaces.values().find(|x| x.name == *name && x.vrf == self.insts[i].vrf);
+        if self.rib.is_none() && !c.unnumbered {
+            return Some(scope::with(c.addr, ifindex_by_name(name)?));
+        }
+        let info = info?;
+        if !c.unnumbered {
+            return Some(scope::with(c.addr, info.ifindex));
+        }
+        // The other end of a /30 or /31.
+        let other = info.addrs.iter().find_map(|a| match (a.addr, a.len) {
+            (IpAddr::V4(v), 31) => Some(u32::from(v) ^ 1),
+            (IpAddr::V4(v), 30) if matches!(u32::from(v) & 3, 1 | 2) => Some(u32::from(v) ^ 3),
+            _ => None,
+        });
+        match other {
+            Some(a) if !c.v6only => Some(IpAddr::V4(a.into())),
+            _ => self.routers.get(&info.ifindex).map(|a| scope::with(IpAddr::V6(*a), info.ifindex)),
+        }
+    }
+
+    /// Addresses or interfaces changed: look for neighbours that depend on them.
+    fn find_neighbours(&mut self) {
+        let mut on = BTreeSet::new();
+        for p in self.live_peers().filter(|p| p.conf.unnumbered && self.insts[p.inst].conf.ipv6_auto_ra) {
+            let vrf = self.insts[p.inst].vrf;
+            on.extend(self.ifaces.values().filter(|x| Some(&x.name) == p.conf.interface.as_ref() && x.vrf == vrf).map(|x| x.ifindex));
+        }
+        if let Some(r) = &self.rib {
+            for x in on.symmetric_difference(&self.advertise) {
+                let _ = r.set_advertise(*x, on.contains(x));
+            }
+            self.advertise = on;
+        }
+        let changed: Vec<(PeerId, Option<IpAddr>)> =
+            self.live_peers().map(|p| (p.id, self.resolve(p.inst, &p.conf))).filter(|(id, a)| self.peer(*id).addr != *a).collect();
+        for (id, a) in changed {
+            self.bfd_release(id);
+            let p = self.peer_mut(id);
+            p.addr = a;
+            p.names = Self::names(&p.conf, a);
+            self.restart_peer(id, Notification::cease(6, ""));
+        }
     }
 
     fn restart_peer(&mut self, id: PeerId, why: Notification) {
@@ -943,16 +1022,20 @@ impl Engine {
         let fams = neg.families.clone();
         let refresh = neg.refresh;
         p.orf_wait = neg.orf_rx.iter().copied().filter(|f| p.af(*f).is_some_and(|a| a.orf_recv)).collect();
-        p.sess = Some(Session { neg, local, remote, out, since: Instant::now() });
-        let iface = self.ifaces.values().find(|i| i.addrs.iter().any(|a| a.addr == local.ip())).map(|i| i.name.as_str().into());
-        self.peer_mut(id).iface = iface;
+        let ifindex = match scope::of(scope::from_socket(local)) {
+            0 => self.ifindex_of(local.ip()).unwrap_or(0),
+            i => i,
+        };
+        let p = self.peers[id as usize].as_mut().unwrap();
+        p.sess = Some(Session { neg, local, remote, out, since: Instant::now(), ifindex });
+        p.iface = self.ifaces.get(&ifindex).map(|i| i.name.as_str().into());
         if self.peer(id).conf.remote_as == RemoteAs::Auto {
             let same = remote_as == self.insts[inst].conf.asn;
             self.peer_mut(id).kind = if same { PeerKind::Ibgp } else { PeerKind::Ebgp };
         }
         self.first_session(inst);
         if self.insts[inst].conf.fast_convergence && self.peer(id).reach.is_none() {
-            let n = self.nh_get(inst as u16, remote.ip());
+            let n = self.nh_get(inst as u16, scope::from_socket(remote));
             self.nhs.list[n as usize].refs += 1;
             self.peer_mut(id).reach = Some(n);
         }
@@ -1204,7 +1287,7 @@ impl Engine {
         if e.nh != NO_NH || !e.attrs.has(attr::F_NEXTHOP) {
             return;
         }
-        let (scope, addr) = (e.attrs.scope, e.attrs.nexthop);
+        let (scope, addr) = (e.attrs.scope, tracked_nexthop(&e.attrs));
         let i = self.nh_get(scope, addr);
         self.nhs.list[i as usize].refs += 1;
         self.store.set_nh(a, i);
@@ -1217,7 +1300,12 @@ impl Engine {
             Some(&i) => i,
             None => {
                 let tracked = self.rib.is_some();
-                let n = Nh { inst: key.0, addr: key.1, refs: 0, ok: !tracked, connected: !tracked, metric: 0 };
+                // Link-local addresses are as good as their interface.
+                let up = match scope::of(addr) {
+                    0 => !tracked,
+                    i => !tracked || self.ifaces.get(&i).is_some_and(|i| i.oper_up),
+                };
+                let n = Nh { inst: key.0, addr: key.1, refs: 0, ok: up, connected: up, metric: 0 };
                 let i = match self.nhs.free.pop() {
                     Some(i) => {
                         self.nhs.list[i as usize] = n;
@@ -1229,7 +1317,7 @@ impl Engine {
                     }
                 };
                 self.nhs.map.insert(key, i);
-                if let Some(r) = &self.rib {
+                if let Some(r) = self.rib.as_ref().filter(|_| scope::of(addr) == 0) {
                     let _ = r.track_nexthop(self.insts[key.0 as usize].vrf, key.1);
                 }
                 i
@@ -1243,7 +1331,7 @@ impl Engine {
         if n.refs == 0 {
             self.nhs.map.remove(&(n.inst, n.addr));
             self.nhs.free.push(i);
-            if let Some(r) = &self.rib {
+            if let Some(r) = self.rib.as_ref().filter(|_| scope::of(n.addr) == 0) {
                 let _ = r.untrack_nexthop(self.insts[n.inst as usize].vrf, n.addr);
             }
         }
@@ -1277,11 +1365,23 @@ impl Engine {
                 if down {
                     self.fast_failover(&info);
                 }
+                self.link_changed(info.ifindex);
             }
             RibEvent::InterfaceGone { ifindex, .. } => {
+                self.routers.remove(&ifindex);
+                self.advertise.remove(&ifindex);
                 if let Some(i) = self.ifaces.remove(&ifindex) {
                     self.fast_failover(&i);
                 }
+                self.link_changed(ifindex);
+            }
+            RibEvent::RouterNeighbor { ifindex, addr, up, .. } => {
+                if up {
+                    self.routers.insert(ifindex, addr);
+                } else if self.routers.get(&ifindex) == Some(&addr) {
+                    self.routers.remove(&ifindex);
+                }
+                self.find_neighbours();
             }
             RibEvent::Vrf(v) => {
                 self.vrfs.insert(v.name.clone(), v);
@@ -1353,17 +1453,31 @@ impl Engine {
                 }
                 self.fib_ready();
             }
-            // MPLS, SRv6, EVPN and unnumbered neighbours do not use the RIB yet.
+            // MPLS, SRv6 and EVPN do not use the RIB yet.
             _ => {}
         }
         self.mark();
+    }
+
+    /// An interface appeared, changed or went away.
+    fn link_changed(&mut self, ifindex: u32) {
+        let up = self.ifaces.get(&ifindex).is_some_and(|i| i.oper_up);
+        for n in 0..self.nhs.list.len() {
+            let e = &mut self.nhs.list[n];
+            if e.refs > 0 && scope::of(e.addr) == ifindex && e.ok != up {
+                (e.ok, e.connected) = (up, up);
+                let i = e.inst as usize;
+                self.nh_changed(i, n as u32);
+            }
+        }
+        self.find_neighbours();
     }
 
     /// The VRF got a new kernel id: track next hops and install routes again.
     fn retrack(&mut self, i: usize) {
         if let Some(r) = &self.rib {
             for n in &self.nhs.list {
-                if n.refs > 0 && n.inst as usize == i {
+                if n.refs > 0 && n.inst as usize == i && scope::of(n.addr) == 0 {
                     let _ = r.track_nexthop(self.insts[i].vrf, n.addr);
                 }
             }
@@ -1393,7 +1507,7 @@ impl Engine {
                 p.kind == PeerKind::Ebgp
                     && p.conf.ebgp_multihop.is_none()
                     && self.insts[p.inst].conf.fast_external_failover
-                    && p.sess.as_ref().is_some_and(|s| info.addrs.iter().any(|a| a.addr == s.local.ip()))
+                    && p.sess.as_ref().is_some_and(|s| s.ifindex == info.ifindex)
             })
             .map(|p| p.id)
             .collect();
@@ -1456,14 +1570,19 @@ impl Engine {
         let (Some(client), Some(c)) = (&self.bfd, &p.conf.bfd) else { return };
         let vrf = self.insts[p.inst].vrf;
         // The neighbour is adjacent if it is on one of our subnets.
-        let on = local.and_then(|l| self.ifaces.values().find(|i| i.addrs.iter().any(|a| a.addr == l)));
-        let shared = on.is_some_and(|i| {
-            i.addrs.iter().any(|a| Prefix::new(a.addr, a.len).is_some_and(|n| n.contains_addr(p.conf.addr)))
-        });
+        let Some(addr) = p.addr else { return };
+        let on = match (&p.sess, local) {
+            (_, _) if scope::of(addr) != 0 => self.ifaces.get(&scope::of(addr)),
+            (Some(s), _) => self.ifaces.get(&s.ifindex),
+            (None, Some(l)) => self.ifindex_of(l).and_then(|i| self.ifaces.get(&i)),
+            _ => None,
+        };
+        let shared = scope::of(addr) != 0
+            || on.is_some_and(|i| i.addrs.iter().any(|a| Prefix::new(a.addr, a.len).is_some_and(|n| n.contains_addr(addr))));
         let multihop = p.conf.ebgp_multihop.is_some() || p.kind == PeerKind::Ibgp && !shared;
         let mut key = match (multihop, local) {
-            (true, Some(l)) => bfd_api::SessionKey::multihop(p.conf.addr, l, vrf),
-            _ => bfd_api::SessionKey::single_hop(p.conf.addr, on.map_or(0, |i| i.ifindex), vrf),
+            (true, Some(l)) => bfd_api::SessionKey::multihop(addr, l, vrf),
+            _ => bfd_api::SessionKey::single_hop(scope::bare(addr), on.map_or(0, |i| i.ifindex), vrf),
         };
         key.local = local;
         let params = bfd_api::SessionParams {
@@ -1776,24 +1895,18 @@ impl Engine {
             0 => self.distance(i, f, key.prefix(f), b, from),
             n => n,
         };
-        let hop = |a: &Attrs, p: &Path| -> NextHop {
-            let ll = a.x().nh_ll.map(Ipv6Addr::from);
-            let mut n = NextHop::gateway(ll.map_or(a.nexthop, IpAddr::V6));
-            if ll.is_some() || matches!(a.nexthop, IpAddr::V6(x) if x.segments()[0] & 0xffc0 == 0xfe80) {
-                let local = self.peers[p.peer as usize].as_ref().and_then(|p| p.sess.as_ref()).map(|s| s.local);
-                n.ifindex = local.and_then(|l| self.ifindex_of(l.ip())).unwrap_or(0);
-                if n.ifindex == 0 {
-                    n.gateway = Some(a.nexthop);
-                }
-            }
+        let hop = |a: &Attrs| -> NextHop {
+            let via = tracked_nexthop(a);
+            let mut n = NextHop::gateway(scope::bare(via));
+            n.ifindex = scope::of(via);
             if a.scope as usize != i {
                 n.vrf = Some(self.insts[a.scope as usize].vrf);
             }
             n
         };
-        let mut hops = vec![hop(&a, b)];
+        let mut hops = vec![hop(&a)];
         for p in tab.t.paths(d).iter().filter(|p| p.flags & P_MULTIPATH != 0) {
-            hops.push(hop(&self.store.get(p.attr).attrs, p));
+            hops.push(hop(&self.store.get(p.attr).attrs));
         }
         if hops.len() > 1 {
             self.weigh(conf.bandwidth, tab, d, b, &mut hops);
@@ -1846,7 +1959,7 @@ impl Engine {
         let af = &self.insts[i].conf.af[f as usize];
         let peer = self.peers[from as usize].as_ref();
         if let (Some(p), Some(q)) = (peer, q) {
-            let best = af.distances.iter().filter(|x| x.1.contains_addr(p.conf.addr)).max_by_key(|x| x.1.len);
+            let best = af.distances.iter().filter(|x| x.1.contains_addr(scope::bare(p.ip()))).max_by_key(|x| x.1.len);
             if let Some((n, _, acl)) = best {
                 if acl.as_ref().is_none_or(|l| self.conf.policies.prefix_permitted(&format!("acl:{l}"), &q)) {
                     return *n;
@@ -1863,6 +1976,11 @@ impl Engine {
             (_, Some((_, _, l))) => l,
             _ => 200,
         }
+    }
+
+    /// The interface a session runs over.
+    fn session_iface(&self, s: &Session) -> Option<&rib_api::InterfaceInfo> {
+        self.ifaces.get(&s.ifindex)
     }
 
     fn ifindex_of(&self, a: IpAddr) -> Option<u32> {
@@ -2007,4 +2125,18 @@ fn default_router_id() -> Ipv4Addr {
         Ok(SocketAddr::V4(a)) if !a.ip().is_unspecified() => *a.ip(),
         _ => Ipv4Addr::new(127, 0, 0, 1),
     }
+}
+
+/// The address that decides whether a next hop can be used.
+fn tracked_nexthop(a: &Attrs) -> IpAddr {
+    match a.x().nh_ll.map(|l| IpAddr::V6(l.into())) {
+        Some(l) if scope::of(l) != 0 => l,
+        _ => a.nexthop,
+    }
+}
+
+fn ifindex_by_name(n: &str) -> Option<u32> {
+    let n = std::ffi::CString::new(n).ok()?;
+    // SAFETY: reads a terminated string.
+    Some(unsafe { libc::if_nametoindex(n.as_ptr()) }).filter(|i| *i != 0)
 }

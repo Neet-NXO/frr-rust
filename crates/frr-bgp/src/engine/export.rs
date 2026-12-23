@@ -428,8 +428,9 @@ impl View<'_> {
                 }
             }
         }
-        // A next hop the peer cannot parse is replaced as well.
-        if fam == Family::V4Unicast && o.nexthop.is_ipv6() && !p.enhe && !own {
+        // A next hop the peer cannot parse is replaced as well, and one that
+        // is not valid beyond its link.
+        if !own && (fam == Family::V4Unicast && o.nexthop.is_ipv6() && !p.enhe || scope::is_link_local(o.nexthop)) {
             own = true;
         }
         if own {
@@ -438,8 +439,15 @@ impl View<'_> {
             if o.x().nh_ll != ll {
                 o.edit_extra(|x| x.nh_ll = ll);
             }
-        } else if o.x().nh_ll.is_some() && !third_party && !af.nh_local_unchanged {
-            o.edit_extra(|x| x.nh_ll = None);
+        } else if let Some(l) = o.x().nh_ll {
+            let keep = third_party || af.nh_local_unchanged;
+            let bare = match scope::bare(IpAddr::V6(l.into())) {
+                IpAddr::V6(l) => l.octets(),
+                _ => l,
+            };
+            if !keep || bare != l {
+                o.edit_extra(|x| x.nh_ll = keep.then_some(bare));
+            }
         }
         // AS path.
         if p.reject_as_sets && aspath::has_set(&o.as_path) {
@@ -984,7 +992,7 @@ impl Engine {
         let ebgp = p.kind == PeerKind::Ebgp;
         let enhe = s.neg.enhe.contains(&f) || f == Family::V4Unicast && s.local.is_ipv6() && s.neg.enhe.contains(&Family::V4Unicast);
         let patch = self.self_nexthop(s, f, enhe);
-        let iface = self.ifaces.values().find(|i| i.addrs.iter().any(|a| a.addr == s.local.ip()));
+        let iface = self.session_iface(s);
         let lan = iface
             .and_then(|i| i.addrs.iter().find(|a| a.addr == s.local.ip()))
             .and_then(|a| Prefix::new(a.addr, a.len))
@@ -1071,9 +1079,7 @@ impl Engine {
     fn self_nexthop(&self, s: &Session, f: Family, enhe: bool) -> Arc<[u8]> {
         let me = s.local.ip();
         let on: Vec<IpAddr> = self
-            .ifaces
-            .values()
-            .find(|i| i.addrs.iter().any(|a| a.addr == me))
+            .session_iface(s)
             .map(|i| i.addrs.iter().map(|a| a.addr).collect())
             .unwrap_or_default();
         let is_ll = |a: &Ipv6Addr| a.segments()[0] & 0xffc0 == 0xfe80;
@@ -1409,7 +1415,7 @@ impl Engine {
             }
         }
         tab.groups.push(h);
-        module_api::info!("{}: slow neighbour, moved to its own update group", self.peer(id).conf.addr);
+        module_api::info!("{}: slow neighbour, moved to its own update group", self.peer(id).name());
     }
 
     /// Interned attributes of the default route for `default-originate`.

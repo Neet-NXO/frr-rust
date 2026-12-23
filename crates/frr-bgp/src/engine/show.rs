@@ -116,7 +116,7 @@ impl Engine {
             ["summary"] => self.show_summary(inst, fam, js),
             ["neighbors"] | ["neighbor"] => self.live_peers().filter(|p| p.inst == inst).map(|p| self.show_neighbor(p)).collect(),
             ["neighbors" | "neighbor", a, rest @ ..] => {
-                let Some(p) = a.parse().ok().and_then(|a: IpAddr| self.by_addr.get(&(inst, a))) else {
+                let Some(p) = self.by_addr.get(&(inst, a.parse().unwrap_or_else(|_| crate::config::unnumbered_id(a)))) else {
                     return "% No such neighbor\n".into();
                 };
                 match rest {
@@ -205,8 +205,8 @@ impl Engine {
                 let q = p.sess.as_ref().map_or(0, |s| s.out.queued.load(Relaxed));
                 let st = if up { (c.paths - c.filtered).to_string() } else if p.sess.is_some() { "NoNeg".into() } else { Self::state_name(p).to_string() };
                 let (mi, mo) = (p.stats.msg_in.load(Relaxed), p.stats.msg_out.load(Relaxed));
-                let _ = writeln!(o, "{:<24} {:>10} {mi:>9} {mo:>9} {q:>6} {since:>10} {st:>12} {sent:>9}", p.conf.addr.to_string(), self.asn(p.remote_as));
-                m.insert(p.conf.addr.to_string(), json!({
+                let _ = writeln!(o, "{:<24} {:>10} {mi:>9} {mo:>9} {q:>6} {since:>10} {st:>12} {sent:>9}", p.name(), self.asn(p.remote_as));
+                m.insert(p.name(), json!({
                     "remoteAs": p.remote_as, "msgRcvd": mi, "msgSent": mo, "outq": q, "state": Self::state_name(p),
                     "pfxRcd": c.paths - c.filtered, "pfxFiltered": c.filtered, "pfxSnt": sent, "connectionsDropped": p.flaps,
                 }));
@@ -224,7 +224,7 @@ impl Engine {
         let mut o = String::new();
         let i = &self.insts[p.inst];
         let kind = match p.kind { PeerKind::Ebgp => "external", PeerKind::Ibgp => "internal", PeerKind::Confed => "confed-external" };
-        let _ = writeln!(o, "BGP neighbor is {}, remote AS {}, local AS {}, {kind} link", p.conf.addr, self.asn(p.remote_as), self.asn(i.conf.asn));
+        let _ = writeln!(o, "BGP neighbor is {}, remote AS {}, local AS {}, {kind} link", p.name(), self.asn(p.remote_as), self.asn(i.conf.asn));
         if !p.conf.description.is_empty() {
             let _ = writeln!(o, "  Description: {}", p.conf.description);
         }
@@ -262,7 +262,7 @@ impl Engine {
     fn line(&self, key: &str, a: &Attrs, mark: &str) -> String {
         let med = if a.has(attr::F_MED) { a.med.to_string() } else { String::new() };
         let org = ["i", "e", "?"][a.origin.min(2) as usize];
-        format!("{mark:<3}{key:<20} {:<20} {med:>10} {:>6} {:>6} {} {org}\n", a.nexthop.to_string(), a.local_pref, a.weight, self.path_text(a))
+        format!("{mark:<3}{key:<20} {:<20} {med:>10} {:>6} {:>6} {} {org}\n", scope::bare(a.nexthop).to_string(), a.local_pref, a.weight, self.path_text(a))
     }
 
     const HEAD: &'static str = "   Network              Next Hop                 Metric LocPrf Weight Path\n";
@@ -333,9 +333,9 @@ impl Engine {
             "stale": p.flags & P_STALE != 0,
             "filtered": p.flags & P_FILTERED != 0,
             "damped": p.flags & P_DAMPED != 0,
-            "peer": if p.peer == LOCAL { "local".into() } else { self.peer(p.peer).conf.addr.to_string() },
+            "peer": if p.peer == LOCAL { "local".into() } else { self.peer(p.peer).name() },
             "pathId": p.path_id,
-            "nexthop": a.nexthop.to_string(),
+            "nexthop": scope::bare(a.nexthop).to_string(),
             "origin": (["IGP", "EGP", "incomplete"][a.origin.min(2) as usize]),
             "asPath": self.path_text(a),
             "med": a.has(attr::F_MED).then_some(a.med),
@@ -371,10 +371,10 @@ impl Engine {
         let mut o = format!("BGP routing table entry for {}\nPaths: {}\n", tab.t.key(d).display(f), paths.len());
         for (i, p) in paths.iter().enumerate() {
             let a = &self.store.get(p.attr).attrs;
-            let from = if p.peer == LOCAL { "local".into() } else { self.peer(p.peer).conf.addr.to_string() };
+            let from = if p.peer == LOCAL { "local".into() } else { self.peer(p.peer).name() };
             let s = self.path_text(a);
             let _ = writeln!(o, "  {}{}", if s.is_empty() { "Local" } else { &s }, match self.mark_of(tab, d, i, p).as_bytes()[1] { b'>' => ", best", b'=' => ", multipath", _ => "" });
-            let _ = writeln!(o, "    {} from {from}, age {}", a.nexthop, uptime((self.now() - p.time) as u64));
+            let _ = writeln!(o, "    {} from {from}, age {}", scope::bare(a.nexthop), uptime((self.now() - p.time) as u64));
             let _ = write!(o, "      Origin {}, localpref {}, weight {}", ["IGP", "EGP", "incomplete"][a.origin.min(2) as usize], a.local_pref, a.weight);
             if a.has(attr::F_MED) {
                 let _ = write!(o, ", metric {}", a.med);
@@ -427,7 +427,7 @@ impl Engine {
         let mut o = String::new();
         for t in self.insts[inst].tabs.iter().flatten() {
             for (i, g) in t.groups.iter().enumerate() {
-                let m: Vec<String> = g.members.iter().map(|m| self.peer(m.id).conf.addr.to_string()).collect();
+                let m: Vec<String> = g.members.iter().map(|m| self.peer(m.id).name()).collect();
                 let _ = writeln!(o, "{} group {}: {} prefixes, members {}", t.t.family.name(), i + 1, g.advertised, m.join(" "));
             }
         }
@@ -462,7 +462,7 @@ impl Engine {
         };
         let ids: Vec<PeerId> = self
             .live_peers()
-            .filter(|p| target == "*" || p.conf.addr.to_string() == target || target == p.remote_as.to_string())
+            .filter(|p| target == "*" || p.name() == target || target == p.remote_as.to_string())
             .map(|p| p.id)
             .collect();
         if ids.is_empty() {

@@ -97,6 +97,10 @@ impl Net {
     fn up_in(&mut self, n: u8, inst: usize, f: impl FnOnce(&mut Open)) {
         self.run();
         let id = self.e.by_addr[&(inst, ip(n))];
+        self.up_on(n, id, SocketAddr::new(ip(1), 179), SocketAddr::new(ip(n), 30000), f)
+    }
+
+    fn up_on(&mut self, n: u8, id: PeerId, local: SocketAddr, remote: SocketAddr, f: impl FnOnce(&mut Open)) {
         let (c, s) = self.started.get(&id).expect("session was not started").clone();
         let mine = crate::session::open_message(&c, &s);
         let mut o = Open {
@@ -120,8 +124,8 @@ impl Net {
             peer: id,
             epoch: self.epoch,
             neg: Box::new(neg.clone()),
-            local: SocketAddr::new(ip(1), 179),
-            remote: SocketAddr::new(ip(n), 30000),
+            local,
+            remote,
             out: Outbox { tx, queued: queued.clone() },
         });
         let sim = Sim { id, neg, ebgp: s.ebgp, epoch: self.epoch, rx, queued, adj: BTreeMap::new(), eor: vec![], refresh: vec![], closed: None, log: vec![] };
