@@ -22,7 +22,11 @@ one() { # scenario implementation
     chown frr:frr "$d"
     # Route map changes apply after 5 s by default, also while starting.
     grep -q ^route-map "$d/conf" && { echo "bgp route-map delay-timer 1" >> "$d/conf"; sleep 1; }
-    ip netns exec $D $FRR_BUILD/zebra/zebra -A 127.0.0.1 -z "$d/zserv" -i "$d/zebra.pid" -f /dev/null --vty_socket "$d" >"$d/log" 2>&1 & pids+=($!)
+    # VRFs are network namespaces: the kernel may lack VRF devices.
+    local vrfs=(); vrfs=($(sed -n 's/^router bgp .* vrf //p' "$d/conf"))
+    local ns=(); [ ${#vrfs[@]} = 0 ] || ns=(-n)
+    for v in "${vrfs[@]}"; do ip netns add $v; ip -n $v link set lo up; done
+    ip netns exec $D $FRR_BUILD/zebra/zebra "${ns[@]}" -A 127.0.0.1 -z "$d/zserv" -i "$d/zebra.pid" -f /dev/null --vty_socket "$d" >"$d/log" 2>&1 & pids+=($!)
     sleep 2
     local mod=(); grep -q "bmp targets" "$d/conf" && mod=(-M "${FRR_BMP:-$FRR_BUILD/bgpd/.libs/bgpd_bmp.so}")
     ip netns exec $D $FRR_BUILD/bgpd/bgpd "${mod[@]}" -A 127.0.0.1 -n -z "$d/zserv" -i "$d/bgpd.pid" -f "$d/conf" --vty_socket "$d" >>"$d/log" 2>&1 & pids+=($!)
@@ -33,9 +37,10 @@ one() { # scenario implementation
     sleep 1
     local c="(echo configure; cat) > $d/x; $bin/frr-bgpd --socket $d/sock -c \"\$(cat $d/x)\" >>$d/log 2>&1"
   fi
-  ip netns exec $G timeout 120 "$bin/bgp-diff" "$d/script" "$c" > "$out/$s.$w.txt" 2>&1
+  ip netns exec $G timeout 120 "$bin/bgp-diff" "$d/script" "$c" 2>&1 | sed -E 's/ label=(1[6-9]|[2-4][0-9])$/ label=dynamic/' > "$out/$s.$w.txt"
   kill "${pids[@]}" 2>/dev/null; wait "${pids[@]}" 2>/dev/null
   ip netns del $D; ip netns del $G
+  [ $w = rust ] || for v in "${vrfs[@]}"; do ip netns del $v; done
 }
 cd "$here/scenarios"; list=("$@"); [ $# = 0 ] && list=(*)
 n=0

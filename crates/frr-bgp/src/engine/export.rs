@@ -38,6 +38,8 @@ pub struct Member {
 /// Everything export depends on. Equal `key` = same group.
 #[derive(Clone)]
 pub struct Params {
+    /// As negotiated; the table is that of `fam.table()`.
+    pub fam: Family,
     pub key: String,
     pub pol: Arc<Policies>,
     kind: PeerKind,
@@ -194,8 +196,10 @@ pub struct View<'a> {
     pub nhs: &'a [Nh],
     pub t: &'a Table,
     pub aggs: &'a [local::Agg],
+    pub labels: Option<&'a labels::PerPrefix>,
     pub vrps: &'a crate::rpki::Vrps,
     pub insts: &'a [Inst],
+    pub switched: &'a HashMap<(IpAddr, u32), Option<u32>>,
     pub origins: &'a HashMap<(DestId, u32), (AttrId, PeerId)>,
 }
 
@@ -220,6 +224,7 @@ impl View<'_> {
             || self.aggs.iter().any(|a| a.active && (a.conf.summary_only || a.conf.suppress_map.is_some()))
             || self.inst.conf.suppress_fib_pending
             || p.nhc.is_some()
+            || p.fam != self.fam
             || a.send_ecomm_rpki
             || a.accept_own
             || self.inst.saw_bandwidth && self.multipath()
@@ -302,6 +307,9 @@ impl View<'_> {
                 self.ebgp_path(p, &mut a, None);
             }
             a.nexthop = self_nh(p.nh_len);
+            if p.fam != fam {
+                a.label = labels::field(labels::explicit_null(fam));
+            }
             return Some(a);
         }
         if e.src != LOCAL && src.is_none() {
@@ -309,7 +317,7 @@ impl View<'_> {
         }
         // Between two route server clients nothing is changed or held back.
         let transparent = af.rs_client
-            && self.peers.get(e.src as usize).and_then(|x| x.as_ref()).and_then(|x| x.af(fam)).is_some_and(|x| x.rs_client);
+            && self.peers.get(e.src as usize).and_then(|x| x.as_ref()).and_then(|x| x.af(x.fam(fam))).is_some_and(|x| x.rs_client);
         // Well-known communities.
         let ebgp = p.kind == PeerKind::Ebgp;
         // Neighbours in our administrative domain get what stays inside an AS.
@@ -336,7 +344,7 @@ impl View<'_> {
         // iBGP split horizon and route reflection.
         let mut reflect = false;
         if src == Some(PeerKind::Ibgp) && p.kind == PeerKind::Ibgp {
-            let from_client = self.peers[e.src as usize].as_ref().and_then(|x| x.af(fam)).is_some_and(|x| x.rr_client);
+            let from_client = self.peers[e.src as usize].as_ref().and_then(|x| x.af(x.fam(fam))).is_some_and(|x| x.rr_client);
             if !from_client && !af.rr_client || from_client && af.rr_client && !p.client_to_client {
                 return None;
             }
@@ -384,6 +392,7 @@ impl View<'_> {
 
         let mut o = a.clone();
         o.weight = 0;
+        o.flags &= !(attr::F_SELF | attr::F_GRE);
         if outside {
             if o.has(attr::F_MED) && e.src != LOCAL && !transparent && !af.med_unchanged {
                 o.flags &= !attr::F_MED;
@@ -399,6 +408,7 @@ impl View<'_> {
         // Next hops of leaked routes live in another VRF.
         let foreign = matches!(fam, Family::V4Unicast | Family::V6Unicast) && a.scope as usize != self.index;
         let mut own = unspecified
+            || a.has(attr::F_SELF)
             || foreign
             || !transparent
                 && !af.nh_unchanged
@@ -544,6 +554,26 @@ impl View<'_> {
         }
         if af.no_send_lcomm {
             o.lcomm = Blob::EMPTY;
+        }
+        if p.fam != fam {
+            // Our own label, unless the next hop stays that of the source.
+            let theirs = reflect && !af.nh_self_force || af.nh_unchanged;
+            o.label = if theirs { a.label } else { self.labels?.get(self.t, self.store, d)? };
+            if o.label == 0 {
+                return None;
+            }
+        } else if fam.vpn() {
+            // Leaked only between our own VRFs.
+            if a.label == 0 {
+                return None;
+            }
+            if own && e.src != LOCAL {
+                if let Some(l) = self.switched.get(&(a.nexthop, a.label)) {
+                    o.label = labels::field((*l)?);
+                }
+            }
+        } else {
+            o.label = 0;
         }
         // Local-only values must not split otherwise equal updates.
         o.scope = 0;
@@ -708,6 +738,7 @@ fn self_nh(len: usize) -> IpAddr {
 struct Item {
     /// Index into the outgoing attribute sets; `u32::MAX` = withdraw.
     set: u32,
+    label: u32,
     to: To,
     d: DestId,
     tx: u32,
@@ -725,7 +756,13 @@ struct OutSets {
 }
 
 impl OutSets {
-    fn add(&mut self, a: Attrs) -> u32 {
+    /// Index and label: routes that differ only in the label share messages.
+    fn add(&mut self, mut a: Attrs) -> (u32, u32) {
+        let label = std::mem::take(&mut a.label);
+        (self.find(a), label)
+    }
+
+    fn find(&mut self, a: Attrs) -> u32 {
         let h = crate::store::hash_of(&a);
         if let Some(i) = self.index.find(h, |&i| self.sets[i as usize] == a) {
             return *i;
@@ -816,8 +853,8 @@ impl Group {
         work.sort_unstable_by_key(|w| ((w.0.attr as u64) << 16 | w.0.src as u64, w.2));
 
         let suppress = v.inst.conf.suppress_duplicates || prev.is_some();
-        let mut memo: (Entry, Option<u32>) = (Entry::default(), None);
-        let mut old_memo: HashMap<Entry, Option<u32>> = HashMap::new();
+        let mut memo: (Entry, Option<(u32, u32)>) = (Entry::default(), None);
+        let mut old_memo: HashMap<Entry, Option<(u32, u32)>> = HashMap::new();
         for (new, old, d, tx) in work {
             let set = if new.attr == 0 {
                 None
@@ -834,7 +871,7 @@ impl Group {
                 if had {
                     // The source never had it.
                     let to = if self.has(old.src) { To::Except(old.src) } else { To::All };
-                    items.push(Item { set: WITHDRAW, to, d, tx });
+                    items.push(Item { set: WITHDRAW, label: 0, to, d, tx });
                     drop_refs.push(old.attr);
                     self.store_entry(d, tx, Entry::default());
                 }
@@ -853,16 +890,16 @@ impl Group {
             if same {
                 if old.src != new.src {
                     if had && self.has(old.src) {
-                        items.push(Item { set, to: To::Only(old.src), d, tx });
+                        items.push(Item { set: set.0, label: set.1, to: To::Only(old.src), d, tx });
                     }
                     if new_in {
-                        items.push(Item { set: WITHDRAW, to: To::Only(new.src), d, tx });
+                        items.push(Item { set: WITHDRAW, label: 0, to: To::Only(new.src), d, tx });
                     }
                 }
             } else {
-                items.push(Item { set, to: if new_in { To::Except(new.src) } else { To::All }, d, tx });
+                items.push(Item { set: set.0, label: set.1, to: if new_in { To::Except(new.src) } else { To::All }, d, tx });
                 if new_in && had && old.src != new.src {
-                    items.push(Item { set: WITHDRAW, to: To::Only(new.src), d, tx });
+                    items.push(Item { set: WITHDRAW, label: 0, to: To::Only(new.src), d, tx });
                 }
             }
             if old != new {
@@ -877,7 +914,7 @@ impl Group {
         for id in std::mem::take(&mut self.eor) {
             if let Some(s) = v.peers[id as usize].as_ref().and_then(|p| p.sess.as_ref()) {
                 if !v.inst.conf.gr_no_eor {
-                    s.out.send(Out::Own(end_of_rib(v.fam)));
+                    s.out.send(Out::Own(end_of_rib(self.p.fam)));
                 }
             }
         }
@@ -917,14 +954,14 @@ impl Group {
             i += n;
             let tx = |x: &Item| self.p.addpath.then_some(x.tx);
             if set == WITHDRAW {
-                let w = |x: &Item, o: &mut Vec<u8>| nlri::encode(v.fam, v.t.key(x.d), tx(x), 0x800000, None, o);
-                update::build_withdraw(v.fam, self.p.max, run, w, &mut pk);
+                let w = |x: &Item, o: &mut Vec<u8>| nlri::encode(self.p.fam, v.t.key(x.d), tx(x), 0x800000, None, o);
+                update::build_withdraw(self.p.fam, self.p.max, run, w, &mut pk);
             } else {
                 let a = &sets[set as usize];
                 let raw = (!a.x().nlri.is_empty()).then(|| &a.x().nlri[..]);
                 let own = a.nexthop.is_unspecified();
-                let w = |x: &Item, o: &mut Vec<u8>| nlri::encode(v.fam, v.t.key(x.d), tx(x), a.label, raw, o);
-                update::build_announce(a, v.fam, self.p.enc, self.p.max, own, run, w, &mut pk);
+                let w = |x: &Item, o: &mut Vec<u8>| nlri::encode(self.p.fam, v.t.key(x.d), tx(x), x.label, raw, o);
+                update::build_announce(a, self.p.fam, self.p.enc, self.p.max, own, run, w, &mut pk);
             }
             let last = i == items.len() || items[i].to != to;
             if pk.data.len() >= CHUNK || last {
@@ -968,14 +1005,14 @@ impl Group {
         let p = self.prev.as_ref().unwrap_or(&self.p);
         let per_prefix = v.per_prefix(self, p);
         let mut sets = OutSets::default();
-        let mut memo: (Entry, Option<u32>) = (Entry::default(), None);
+        let mut memo: (Entry, Option<(u32, u32)>) = (Entry::default(), None);
         let mut items = Vec::with_capacity(work.len());
         for (e, d, tx) in work {
             if per_prefix || memo.0 != e {
                 memo = (e, v.export(self, p, d, e).map(|a| sets.add(a)));
             }
             if let Some(set) = memo.1 {
-                items.push(Item { set, to: To::Only(id), d, tx });
+                items.push(Item { set: set.0, label: set.1, to: To::Only(id), d, tx });
             }
         }
         self.emit(v, items, &sets.sets);
@@ -1018,7 +1055,7 @@ impl Engine {
         };
         // An AS_SET is only built for aggregates, which must not go to the
         // neighbours they were made from.
-        let sets = conf.reject_as_sets && conf.af[f as usize].aggregates.iter().any(|a| a.as_set);
+        let sets = conf.reject_as_sets && conf.af[f.table() as usize].aggregates.iter().any(|a| a.as_set);
         let needs_as = af.as_override || af.remove_private || p.conf.as_loop_detection || sets;
         let peer_match = |m: &Match| matches!(m, Match::Peer(_) | Match::PeerName(_) | Match::RouteSource(..));
         let maps = [&af.rmap_out, &af.unsuppress];
@@ -1030,6 +1067,7 @@ impl Engine {
         };
         let orf = p.orf[f as usize].clone();
         let mut q = Params {
+            fam: f,
             key: String::new(),
             pol: self.conf.policies.clone(),
             kind: p.kind,
@@ -1066,8 +1104,8 @@ impl Engine {
         q.addpath = s.neg.addpath_tx.contains(&f);
         let solo = p.conf.solo || q.orf.is_some();
         q.key = format!(
-            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
-            q.kind, q.af, q.local_as, q.also_as, q.remote_as, q.names, q.role, q.enc, q.max, q.addpath, q.nh_len, q.enhe,
+            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
+            q.fam, q.kind, q.af, q.local_as, q.also_as, q.remote_as, q.names, q.role, q.enc, q.max, q.addpath, q.nh_len, q.enhe,
             q.llgr, q.lan, q.loop_check, q.interval, q.closed,
             (q.client_to_client, q.rr_outbound_policy, q.graceful_shutdown, q.reject_as_sets, q.oad, q.aigp, q.bw_style, q.nhc, q.max_med, q.rtt, q.paths_limit),
             solo.then_some((id, &q.orf))
@@ -1125,7 +1163,8 @@ impl Engine {
         let Some((q, patch)) = self.params(id, f) else { return };
         let inst = self.peer(id).inst;
         let def = self.default_originate(id, f);
-        let mut tab = self.insts[inst].tabs[f as usize].take().expect("table exists");
+        let t = f.table() as usize;
+        let mut tab = self.insts[inst].tabs[t].take().expect("table exists");
         let m = Member { id, patch };
         match tab.groups.iter().position(|g| g.p.key == q.key && g.prev.is_none()) {
             Some(i) => {
@@ -1137,7 +1176,7 @@ impl Engine {
                     tab.groups[i].eor.push(id);
                 } else {
                     let g = &tab.groups[i];
-                    g.replay(&self.view(inst, f, &tab), id);
+                    g.replay(&self.view(inst, f.table(), &tab), id);
                     self.send_eor(id, f);
                 }
             }
@@ -1149,16 +1188,16 @@ impl Engine {
                 tab.groups.push(g);
             }
         }
-        self.insts[inst].tabs[f as usize] = Some(tab);
+        self.insts[inst].tabs[t] = Some(tab);
     }
 
     pub(super) fn view<'a>(&'a self, inst: usize, fam: Family, tab: &'a Tab) -> View<'a> {
-        View { fam, index: inst, inst: &self.insts[inst], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t: &tab.t, aggs: &tab.aggs, vrps: self.vrps(inst), insts: &self.insts, origins: &tab.origin }
+        View { fam, index: inst, inst: &self.insts[inst], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t: &tab.t, aggs: &tab.aggs, labels: tab.labels.as_ref(), vrps: self.vrps(inst), insts: &self.insts, switched: &self.vpn.switched, origins: &tab.origin }
     }
 
     pub(super) fn leave_groups(&mut self, id: PeerId, f: Family) {
         let inst = self.peer(id).inst;
-        let Some(tab) = self.insts[inst].tabs[f as usize].as_mut() else { return };
+        let Some(tab) = self.insts[inst].tabs[f.table() as usize].as_mut() else { return };
         let mut dead = vec![];
         tab.groups.retain_mut(|g| {
             g.members.retain(|m| m.id != id);
@@ -1195,12 +1234,12 @@ impl Engine {
             _ => return,
         };
         let inst = self.peer(id).inst;
-        let Some(tab) = self.insts[inst].tabs[f as usize].as_ref() else { return };
+        let Some(tab) = self.insts[inst].tabs[f.table() as usize].as_ref() else { return };
         let Some(g) = tab.groups.iter().find(|g| g.has(id)) else { return };
         if enhanced {
             self.send(id, Out::Own(wire::route_refresh(f, 1)));
         }
-        g.replay(&self.view(inst, f, tab), id);
+        g.replay(&self.view(inst, f.table(), tab), id);
         if enhanced {
             self.send(id, Out::Own(wire::route_refresh(f, 2)));
         }
@@ -1213,16 +1252,16 @@ impl Engine {
             for f in FAMILIES {
                 let Some(tab) = self.insts[i].tabs[f as usize].as_ref() else { continue };
                 // Needs the table in place, so it comes first.
-                let ids: Vec<PeerId> = tab.groups.iter().flat_map(|g| g.members.iter().map(|m| m.id)).collect();
+                let ids: Vec<(PeerId, Family)> = tab.groups.iter().flat_map(|g| g.members.iter().map(|m| (m.id, g.p.fam))).collect();
                 let mut defaults: HashMap<PeerId, AttrId> =
-                    ids.into_iter().filter_map(|id| Some((id, self.default_originate(id, f)?))).collect();
+                    ids.into_iter().filter_map(|(id, f)| Some((id, self.default_originate(id, f)?))).collect();
                 let mut tab = self.insts[i].tabs[f as usize].take().expect("table exists");
                 let mut out: Vec<Group> = vec![];
                 for mut g in std::mem::take(&mut tab.groups) {
                     // Partition the members by their new parameters.
                     let mut parts: Vec<(Params, Vec<Member>)> = vec![];
                     for m in g.members.drain(..) {
-                        let Some((q, patch)) = self.params(m.id, f) else { continue };
+                        let Some((q, patch)) = self.params(m.id, g.p.fam) else { continue };
                         let m = Member { id: m.id, patch };
                         match parts.iter_mut().find(|x| x.0.key == q.key) {
                             Some(x) => x.1.push(m),
@@ -1309,7 +1348,7 @@ impl Engine {
         {
             let mut jobs: Vec<(View, &mut Group)> = vec![];
             for (i, f, tab) in taken.iter_mut() {
-                let Tab { t, groups, aggs, origin, .. } = &mut **tab;
+                let Tab { t, groups, aggs, origin, labels, .. } = &mut **tab;
                 for g in groups.iter_mut().filter(|g| g.pending()) {
                     if g.next.is_some_and(|t| t > now) {
                         later = true;
@@ -1329,7 +1368,7 @@ impl Engine {
                     if !g.p.interval.is_zero() {
                         g.next = Some(now + g.p.interval);
                     }
-                    let v = View { fam: *f, index: *i, inst: &self.insts[*i], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t, aggs, vrps: self.vrps(*i), insts: &self.insts, origins: origin };
+                    let v = View { fam: *f, index: *i, inst: &self.insts[*i], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t, aggs, labels: labels.as_ref(), vrps: self.vrps(*i), insts: &self.insts, switched: &self.vpn.switched, origins: origin };
                     jobs.push((v, g));
                 }
             }
@@ -1422,6 +1461,7 @@ impl Engine {
     fn default_originate(&mut self, id: PeerId, f: Family) -> Option<AttrId> {
         let inst = self.peer(id).inst;
         let map = self.peer(id).af(f)?.default_originate.clone()?;
+        let f = f.table();
         let zero: Prefix = match f {
             Family::V4Unicast => "0.0.0.0/0",
             Family::V6Unicast => "::/0",
@@ -1488,7 +1528,8 @@ impl Engine {
                     // Scanning a full table is not free.
                     g.default_next = large.then(|| now + Duration::from_secs(delay));
                     let Some(id) = g.members.first().map(|m| m.id) else { continue };
-                    let new = self.default_originate(id, f);
+                    let fam = g.p.fam;
+                    let new = self.default_originate(id, fam);
                     let zero = Prefix::new(if f == Family::V4Unicast { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() }, 0);
                     let tab = self.insts[i].tabs[f as usize].as_mut().unwrap();
                     let d = zero.and_then(|z| tab.t.find(z.key().as_ref()));

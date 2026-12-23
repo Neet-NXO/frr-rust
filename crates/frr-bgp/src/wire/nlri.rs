@@ -79,6 +79,15 @@ impl Family {
     pub fn labeled(self) -> bool {
         matches!(self, V4Labeled | V6Labeled | V4Vpn | V6Vpn)
     }
+    /// The family whose table holds the routes: labeled unicast routes compete
+    /// with unlabeled ones.
+    pub fn table(self) -> Family {
+        match self {
+            V4Labeled => V4Unicast,
+            V6Labeled => V6Unicast,
+            f => f,
+        }
+    }
     pub fn vpn(self) -> bool {
         matches!(self, V4Vpn | V6Vpn)
     }

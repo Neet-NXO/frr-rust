@@ -1,0 +1,55 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp default ipv4-unicast
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ neighbor 10.0.0.2 remote-as 65000
+ neighbor 10.0.0.3 remote-as 65000
+ neighbor 10.0.0.4 remote-as 65000
+ address-family ipv4 unicast
+  network 10.9.0.0/16
+  neighbor 10.0.0.13 activate
+ exit-address-family
+ address-family ipv4 labeled-unicast
+  neighbor 10.0.0.11 activate
+  neighbor 10.0.0.12 activate
+  neighbor 10.0.0.2 activate
+  neighbor 10.0.0.2 route-reflector-client
+  neighbor 10.0.0.3 activate
+  neighbor 10.0.0.3 next-hop-self
+  neighbor 10.0.0.4 activate
+  neighbor 10.0.0.4 next-hop-self force
+ exit-address-family
+---
+peer 11 af=lab4
+peer 12 af=lab4
+peer 13 af=v4
+peer 2 af=lab4
+peer 3 af=lab4
+peer 4 af=lab4
+# Labeled and unlabeled routes share a table; every labeled one gets a label.
+send 11 lab4|10.2.0.0/16,77
+sleep 0.5
+send 12 lab4|10.3.0.0/16,78
+sleep 0.5
+send 13 10.4.0.0/16 med=3
+send 2 lab4|10.5.0.0/16,79
+dump a
+# Better path, same label of ours.
+send 12 lab4|10.2.0.0/16,90 path=65012
+send 11 lab4|10.2.0.0/16,77 path=65011,7,8
+dump b
+# The label received changes: nothing to announce.
+send 12 lab4|10.2.0.0/16,91 path=65012
+dump c
+withdraw 12 lab4|10.2.0.0/16,91
+withdraw 11 lab4|10.2.0.0/16,77
+withdraw 13 10.4.0.0/16
+dump d
+conf router bgp 65000; bgp labeled-unicast ipv4-explicit-null; address-family ipv4 unicast; network 10.8.0.0/16
+dump e
+conf router bgp 65000; address-family ipv4 labeled-unicast; neighbor 10.0.0.12 default-originate
+dump f

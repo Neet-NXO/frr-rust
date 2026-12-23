@@ -4,14 +4,63 @@ use super::*;
 use rib_api::{InterfaceAddr, InterfaceInfo, NextHopStatus, Proto, RedistributedRoute, RibClosed, Subscription, VrfInfo};
 
 #[derive(Default)]
-struct Mock {
+pub(super) struct Mock {
+    pub(super) labels: Mutex<BTreeMap<u32, String>>,
+    /// Calls to allocate, reserve and release labels.
+    pub(super) ranges: Mutex<Vec<String>>,
     fib: Mutex<BTreeMap<(u32, String), String>>,
     tracked: Mutex<Vec<(u32, IpAddr)>>,
     sub: Mutex<Option<Subscription>>,
     advertise: Mutex<Vec<u32>>,
 }
 
+fn hops(g: &rib_api::NextHopGroup) -> String {
+    let h: Vec<String> = g.nexthops().iter().map(|n| match n.gateway {
+        Some(g) => {
+            let mut s = g.to_string();
+            if n.ifindex > 0 {
+                s += &format!("%{}", n.ifindex);
+            }
+            if n.weight > 1 {
+                s += &format!("*{}", n.weight);
+            }
+            if let Some(v) = n.vrf {
+                s += &format!("@{}", v.0);
+            }
+            if let rib_api::Encap::Mpls(l) = &n.encap {
+                s += &format!("/{:?}", l.as_slice());
+            }
+            s
+        }
+        None => "blackhole".into(),
+    }).collect();
+    h.join(",")
+}
+
 impl RibClient for Mock {
+    fn allocate_labels(&self, n: u32) -> Result<(), RibClosed> {
+        self.ranges.lock().unwrap().push(format!("allocate {n}"));
+        Ok(())
+    }
+    fn reserve_labels(&self, a: u32, n: u32) -> Result<(), RibClosed> {
+        self.ranges.lock().unwrap().push(format!("reserve {a}+{n}"));
+        Ok(())
+    }
+    fn release_labels(&self, a: u32, n: u32) -> Result<(), RibClosed> {
+        self.ranges.lock().unwrap().push(format!("release {a}+{n}"));
+        Ok(())
+    }
+    fn set_labels(&self, l: Vec<(u32, Option<rib_api::LabelAction>)>) -> Result<(), RibClosed> {
+        let mut m = self.labels.lock().unwrap();
+        for (l, a) in l {
+            match a {
+                None => m.remove(&l),
+                Some(rib_api::LabelAction::PopToVrf(v)) => m.insert(l, format!("vrf {}", v.0)),
+                Some(rib_api::LabelAction::Forward(g)) => m.insert(l, hops(&g)),
+            };
+        }
+        Ok(())
+    }
     fn submit(&self, b: RouteBatch) -> Result<(), RibClosed> {
         let mut f = self.fib.lock().unwrap();
         for o in b.ops() {
@@ -19,11 +68,7 @@ impl RibClient for Mock {
             match o.attrs {
                 Some(a) => {
                     let a = &b.all_attrs()[a.index()];
-                    let h: Vec<String> = a.group.nexthops().iter().map(|n| match n.gateway {
-                        Some(g) => format!("{g}{}{}", if n.ifindex > 0 { format!("%{}", n.ifindex) } else { String::new() }, if n.weight > 1 { format!("*{}", n.weight) } else { String::new() }),
-                        None => "blackhole".into(),
-                    }).collect();
-                    f.insert(k, format!("{} [{}/{}]{}", h.join(","), a.distance, a.metric, if a.group.recursive { " recursive" } else { "" }));
+                    f.insert(k, format!("{} [{}/{}]{}", hops(&a.group), a.distance, a.metric, if a.group.recursive { " recursive" } else { "" }));
                 }
                 None => assert!(f.remove(&k).is_some(), "withdrawing a route that is not installed: {k:?}"),
             }
@@ -59,19 +104,19 @@ impl RibClient for Mock {
 }
 
 impl Mock {
-    fn get(&self, vrf: u32, p: &str) -> String {
+    pub(super) fn get(&self, vrf: u32, p: &str) -> String {
         // The submitting thread runs behind the engine.
         std::thread::sleep(Duration::from_millis(30));
         self.fib.lock().unwrap().get(&(vrf, p.into())).cloned().unwrap_or("-".into())
     }
 }
 
-fn nh(n: &mut Net, vrf: u32, a: u8, reachable: bool, connected: bool, metric: u32) {
+pub(super) fn nh(n: &mut Net, vrf: u32, a: u8, reachable: bool, connected: bool, metric: u32) {
     n.e.handle(Event::Rib(RibEvent::NextHop(NextHopStatus { vrf: VrfId(vrf), addr: ip(a), reachable, connected, metric, ifindexes: vec![], color: 0, labels: Default::default(), nexthops: vec![], distance: 110, prefix: None })));
     n.run();
 }
 
-fn start(peers: &[u8], more: &str) -> (Net, Arc<Mock>) {
+pub(super) fn start(peers: &[u8], more: &str) -> (Net, Arc<Mock>) {
     let m = Arc::new(Mock::default());
     let mut n = Net::new(Some(m.clone()), &conf(peers, more));
     for p in peers {
@@ -252,7 +297,7 @@ fn vrf_instances_follow_the_kernel() {
     n.finish();
 }
 
-fn link(n: &mut Net, ifindex: u32, name: &str, addrs: &[&str], up: bool) {
+pub(super) fn link(n: &mut Net, ifindex: u32, name: &str, addrs: &[&str], up: bool) {
     let i = InterfaceInfo {
         ifindex,
         name: name.into(),
