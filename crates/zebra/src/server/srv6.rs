@@ -293,7 +293,7 @@ impl Server {
                 match (on, rest) {
                     (true, ["prefix", p, rest @ ..]) => {
                         let p: Prefix = p.parse()?;
-                        if !p.is_ipv6() || p.len() == 0 {
+                        if !p.is_ipv6() || p.is_default() {
                             return Err("an IPv6 prefix is needed".into());
                         }
                         (c.prefix, c.block, c.node, c.func) = (Some(p), None, None, None);

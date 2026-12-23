@@ -203,7 +203,7 @@ fn changes(out: &mut BufWriter<TcpStream>, rx: &Receiver<Vec<u8>>, back: &mut Tc
                     let len = m.body.len() + 16;
                     frame(out, &rest[..len])?;
                     feed.messages.fetch_add(1, Relaxed);
-                    rest = &rest[(len + 3 & !3).min(rest.len())..];
+                    rest = &rest[((len + 3) & !3).min(rest.len())..];
                 }
             }
             Err(RecvTimeoutError::Timeout) => {

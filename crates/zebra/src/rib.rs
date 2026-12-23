@@ -631,8 +631,11 @@ impl Core {
             [i[0], i[1], i[2], i[3], w.max(&1) - 1, 0, 0, 0]
         }).collect();
         self.cur.replaces_group |= replaces;
+        // If the group should be there but has gone with a link that went down
+        // meanwhile, so have its routes. That must not go unnoticed.
+        let flags = nl::NLM_F_REPLACE | if replaces { 0 } else { nl::NLM_F_CREATE };
         self.msg(Key::Group(g), |m, seq| {
-            m.begin(nl::RTM_NEWNEXTHOP, nl::NLM_F_CREATE | nl::NLM_F_REPLACE, seq, &nl::nhmsg(0, RTPROT_ZEBRA, 0));
+            m.begin(nl::RTM_NEWNEXTHOP, flags, seq, &nl::nhmsg(0, RTPROT_ZEBRA, 0));
             m.u32(nl::NHA_ID, kid);
             m.attr(nl::NHA_GROUP, &members);
             m.end();
@@ -1673,7 +1676,12 @@ impl Rib {
                     if let Some(Some(g)) = self.core.groups.v.get_mut(*id as usize) {
                         g.lost = g.kernel.is_some();
                     }
-                    self.failed_groups = true;
+                    // Went with its link, and nothing speaks against another try.
+                    if *errno == libc::ENOENT {
+                        self.core.nh_dirty = true;
+                    } else {
+                        self.failed_groups = true;
+                    }
                 }
                 // Already gone is as good as deleted.
                 Some(Key::Label(l)) => {

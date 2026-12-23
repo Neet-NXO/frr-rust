@@ -178,7 +178,7 @@ mod tests {
             matches: vec![FlowMatch::Destination("10.0.0.0/8".parse().unwrap()), FlowMatch::Port(vec![(80, 80)]), FlowMatch::TcpFlags(vec![(2, 2)])],
             actions: FlowActions { rate_bytes: Some(0), ..Default::default() },
         };
-        let t = chains("x", 0, &[r.clone()], &BTreeMap::new());
+        let t = chains("x", 0, std::slice::from_ref(&r), &BTreeMap::new());
         assert!(t.contains("  drop\n") && t.contains("ip daddr 10.0.0.0/8 meta l4proto { 6, 17, 33, 132, 136 } th dport { 80 } meta l4proto 6 @th,104,8 { 2-3, 6-7,"), "{t}");
         assert_eq!(t.matches("jump x_0").count(), 2);
         // An impossible condition: no rule rather than one that matches everything.

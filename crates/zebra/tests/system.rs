@@ -493,8 +493,9 @@ fn converges_after_chaos() {
             // Next hops can be on lines of their own.
             ip(a).replace("\n\t", " ").lines().map(|l| {
                 let w: Vec<&str> = l.split_whitespace().collect();
-                let at = w.iter().position(|w| *w == "via").unwrap_or_else(|| panic!("no gateway: {l}"));
-                (p(w[0]), format!("{} {}", w[0], w[at..at + 4].join(" ")))
+                // Without a gateway while its group is being replaced.
+                let at = w.iter().position(|w| *w == "via").unwrap_or(w.len());
+                (p(w[0]), format!("{} {}", w[0], w[at..].iter().take(4).copied().collect::<Vec<_>>().join(" ")))
             }).collect::<Vec<_>>()
         }).collect::<Vec<_>>();
         got.sort();
@@ -685,6 +686,7 @@ fn mpls_vpn() {
     assert!(c.contains("mpls lsp 2000 10.0.1.1 implicit-null") && c.contains(" mpls enable"), "{c}");
 
     // Left over from a crash.
+    core.run(|| std::fs::write("/proc/sys/net/mpls/platform_labels", "10000").unwrap());
     core.run(|| ip("-f mpls route add 3000 via inet 10.0.1.1 dev c0 proto 186"));
     drop((_c, hc));
     let (_c, _) = core.run(self::start);

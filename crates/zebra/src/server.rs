@@ -407,6 +407,8 @@ struct IfState {
     gone: Option<Instant>,
     /// Changes the kernel refused. Not tried again until something changes.
     failed: BTreeMap<String, String>,
+    /// Something has changed: forget the refusals at the next opportunity.
+    again: bool,
     /// Kernel switches as last set, with the ifindex.
     switches: HashMap<String, (u32, bool)>,
 }
@@ -1063,7 +1065,7 @@ impl Server {
                 s.last_down = Some(now());
             }
             s.gone = None;
-            s.failed.clear();
+            s.again = true;
         }
         self.vrf_gone.remove(&l.name);
         self.net.links.insert(l.index, l);
@@ -1568,6 +1570,10 @@ impl Server {
     /// Make the system as configured. Does one round; the resulting events
     /// lead to the next.
     fn reconcile(&mut self) {
+        for s in self.ifs.values_mut().filter(|s| s.again) {
+            s.again = false;
+            s.failed.clear();
+        }
         for (name, table) in &self.conf.vrfs {
             if self.net.by_name(name).is_none() && !self.vrf_gone.contains_key(name) {
                 let s = self.ifs.entry(name.clone()).or_default();
@@ -1846,10 +1852,10 @@ impl Server {
         }
     }
 
-    /// Forget earlier refusals.
+    /// Try again what was refused earlier.
     fn retry(&mut self, name: &str) {
         if let Some(s) = self.ifs.get_mut(name) {
-            s.failed.clear();
+            s.again = true;
         }
     }
 
@@ -1889,7 +1895,7 @@ impl Server {
         let ctl = &mut self.ctl;
         let c = self.conf.ifs.entry(name.clone()).or_default();
         let s = self.ifs.entry(name.clone()).or_default();
-        s.failed.clear();
+        s.again = true;
         let text = |e: NlError| e.to_string();
         let r: Result<(), String> = match w {
             ["type", k @ ..] => parse_kind(k).and_then(|k| {
