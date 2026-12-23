@@ -1,0 +1,107 @@
+# FRR sends routes from labeled neighbours to unlabeled ones without NEXT_HOP, and keeps the old null label of 10.9.0.0/16 after explicit-null is set
+--- /tmp/bgp-interop/labeled.frr.txt	2026-12-23 06:18:35.755657245 +0000
++++ /tmp/bgp-interop/labeled.rust.txt	2026-12-23 06:18:27.187656938 +0000
+@@ -27,5 +27,8 @@
+   ipv4 labeled-unicast 10.5.0.0/16 nh=10.0.0.2 path=65000 label=dynamic
+   ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path=65000 med=0 label=3
+-peer 13: bad UPDATE: Some("missing NEXT_HOP"); bad UPDATE: Some("missing NEXT_HOP"); bad UPDATE: Some("missing NEXT_HOP"); end of rib ipv4 unicast
++peer 13: end of rib ipv4 unicast
++  ipv4 unicast 10.2.0.0/16 nh=10.0.0.11 path=65000,65011
++  ipv4 unicast 10.3.0.0/16 nh=10.0.0.12 path=65000,65012
++  ipv4 unicast 10.5.0.0/16 nh=10.0.0.2 path=65000
+   ipv4 unicast 10.9.0.0/16 nh=10.0.0.1 path=65000 med=0
+ == b
+@@ -57,5 +60,8 @@
+   ipv4 labeled-unicast 10.5.0.0/16 nh=10.0.0.2 path=65000 label=dynamic
+   ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path=65000 med=0 label=3
+-peer 13: bad UPDATE: Some("missing NEXT_HOP")
++peer 13: 
++  ipv4 unicast 10.2.0.0/16 nh=10.0.0.12 path=65000,65012
++  ipv4 unicast 10.3.0.0/16 nh=10.0.0.12 path=65000,65012
++  ipv4 unicast 10.5.0.0/16 nh=10.0.0.2 path=65000
+   ipv4 unicast 10.9.0.0/16 nh=10.0.0.1 path=65000 med=0
+ == c
+@@ -87,5 +93,8 @@
+   ipv4 labeled-unicast 10.5.0.0/16 nh=10.0.0.2 path=65000 label=dynamic
+   ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path=65000 med=0 label=3
+-peer 13: bad UPDATE: Some("missing NEXT_HOP")
++peer 13: 
++  ipv4 unicast 10.2.0.0/16 nh=10.0.0.12 path=65000,65012
++  ipv4 unicast 10.3.0.0/16 nh=10.0.0.12 path=65000,65012
++  ipv4 unicast 10.5.0.0/16 nh=10.0.0.2 path=65000
+   ipv4 unicast 10.9.0.0/16 nh=10.0.0.1 path=65000 med=0
+ == d
+@@ -109,4 +118,6 @@
+   ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path=65000 med=0 label=3
+ peer 13: 
++  ipv4 unicast 10.3.0.0/16 nh=10.0.0.12 path=65000,65012
++  ipv4 unicast 10.5.0.0/16 nh=10.0.0.2 path=65000
+   ipv4 unicast 10.9.0.0/16 nh=10.0.0.1 path=65000 med=0
+ == e
+@@ -114,25 +125,27 @@
+   ipv4 labeled-unicast 10.3.0.0/16 nh=10.0.0.12 path=65012 lp=100 label=dynamic
+   ipv4 labeled-unicast 10.8.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=0
+-  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=3
++  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=0
+ peer 3: 
+   ipv4 labeled-unicast 10.3.0.0/16 nh=10.0.0.1 path=65012 lp=100 label=dynamic
+   ipv4 labeled-unicast 10.5.0.0/16 nh=10.0.0.2 path= lp=100 orig=10.0.0.2 cluster=10.0.0.1 label=79
+   ipv4 labeled-unicast 10.8.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=0
+-  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=3
++  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=0
+ peer 4: 
+   ipv4 labeled-unicast 10.3.0.0/16 nh=10.0.0.1 path=65012 lp=100 label=dynamic
+   ipv4 labeled-unicast 10.5.0.0/16 nh=10.0.0.1 path= lp=100 orig=10.0.0.2 cluster=10.0.0.1 label=dynamic
+   ipv4 labeled-unicast 10.8.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=0
+-  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=3
++  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=0
+ peer 11: 
+   ipv4 labeled-unicast 10.3.0.0/16 nh=10.0.0.12 path=65000,65012 label=dynamic
+   ipv4 labeled-unicast 10.5.0.0/16 nh=10.0.0.2 path=65000 label=dynamic
+   ipv4 labeled-unicast 10.8.0.0/16 nh=10.0.0.1 path=65000 med=0 label=0
+-  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path=65000 med=0 label=3
++  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path=65000 med=0 label=0
+ peer 12: 
+   ipv4 labeled-unicast 10.5.0.0/16 nh=10.0.0.2 path=65000 label=dynamic
+   ipv4 labeled-unicast 10.8.0.0/16 nh=10.0.0.1 path=65000 med=0 label=0
+-  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path=65000 med=0 label=3
++  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path=65000 med=0 label=0
+ peer 13: 
++  ipv4 unicast 10.3.0.0/16 nh=10.0.0.12 path=65000,65012
++  ipv4 unicast 10.5.0.0/16 nh=10.0.0.2 path=65000
+   ipv4 unicast 10.8.0.0/16 nh=10.0.0.1 path=65000 med=0
+   ipv4 unicast 10.9.0.0/16 nh=10.0.0.1 path=65000 med=0
+@@ -141,26 +154,28 @@
+   ipv4 labeled-unicast 10.3.0.0/16 nh=10.0.0.12 path=65012 lp=100 label=dynamic
+   ipv4 labeled-unicast 10.8.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=0
+-  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=3
++  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=0
+ peer 3: 
+   ipv4 labeled-unicast 10.3.0.0/16 nh=10.0.0.1 path=65012 lp=100 label=dynamic
+   ipv4 labeled-unicast 10.5.0.0/16 nh=10.0.0.2 path= lp=100 orig=10.0.0.2 cluster=10.0.0.1 label=79
+   ipv4 labeled-unicast 10.8.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=0
+-  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=3
++  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=0
+ peer 4: 
+   ipv4 labeled-unicast 10.3.0.0/16 nh=10.0.0.1 path=65012 lp=100 label=dynamic
+   ipv4 labeled-unicast 10.5.0.0/16 nh=10.0.0.1 path= lp=100 orig=10.0.0.2 cluster=10.0.0.1 label=dynamic
+   ipv4 labeled-unicast 10.8.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=0
+-  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=3
++  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path= med=0 lp=100 label=0
+ peer 11: 
+   ipv4 labeled-unicast 10.3.0.0/16 nh=10.0.0.12 path=65000,65012 label=dynamic
+   ipv4 labeled-unicast 10.5.0.0/16 nh=10.0.0.2 path=65000 label=dynamic
+   ipv4 labeled-unicast 10.8.0.0/16 nh=10.0.0.1 path=65000 med=0 label=0
+-  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path=65000 med=0 label=3
++  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path=65000 med=0 label=0
+ peer 12: 
+   ipv4 labeled-unicast 0.0.0.0/0 nh=10.0.0.1 path=65000 med=0 label=0
+   ipv4 labeled-unicast 10.5.0.0/16 nh=10.0.0.2 path=65000 label=dynamic
+   ipv4 labeled-unicast 10.8.0.0/16 nh=10.0.0.1 path=65000 med=0 label=0
+-  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path=65000 med=0 label=3
++  ipv4 labeled-unicast 10.9.0.0/16 nh=10.0.0.1 path=65000 med=0 label=0
+ peer 13: 
++  ipv4 unicast 10.3.0.0/16 nh=10.0.0.12 path=65000,65012
++  ipv4 unicast 10.5.0.0/16 nh=10.0.0.2 path=65000
+   ipv4 unicast 10.8.0.0/16 nh=10.0.0.1 path=65000 med=0
+   ipv4 unicast 10.9.0.0/16 nh=10.0.0.1 path=65000 med=0

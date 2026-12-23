@@ -8,9 +8,11 @@
 
 pub mod export;
 mod import;
+mod labels;
 mod local;
 mod monitor;
 pub mod show;
+mod vpn;
 #[cfg(test)]
 mod tests;
 
@@ -47,6 +49,8 @@ pub const PID_REDIST: u32 = 2;
 pub const PID_AGGREGATE: u32 = 3;
 /// VPN route exported from instance n: PID_EXPORT + n.
 pub const PID_EXPORT: u32 = 0x4000_0000;
+/// `network` of a VPN family.
+pub const PID_VPN_NETWORK: u32 = 0x40ff_ffff;
 /// Route imported from the VPN table: PID_IMPORT + destination id there.
 pub const PID_IMPORT: u32 = 0x8000_0000;
 
@@ -285,6 +289,16 @@ impl Peer {
     pub fn af(&self, f: Family) -> Option<&PeerAf> {
         self.conf.af[f as usize].as_ref()
     }
+    /// The family in which routes of a table are exchanged with this
+    /// neighbour. Nobody has both unicast and labeled unicast.
+    pub fn fam(&self, table: Family) -> Family {
+        let l = match table {
+            Family::V4Unicast => Family::V4Labeled,
+            Family::V6Unicast => Family::V6Labeled,
+            f => return f,
+        };
+        if self.conf.af[l as usize].is_some() { l } else { table }
+    }
     /// `local-as`, unless the neighbour expected the real one (`dual-as`).
     fn local_as(&self, n: &Instance) -> Option<&LocalAs> {
         let real = self.sess.as_ref().is_some_and(|s| s.neg.local_as == n.public_as());
@@ -303,6 +317,11 @@ pub struct Nh {
     pub ok: bool,
     pub connected: bool,
     pub metric: u32,
+    /// Reached through a label switched path.
+    pub labeled: bool,
+    /// Outgoing interface, 0 if unknown, and number of neighbours to send to.
+    pub ifindex: u32,
+    pub hops: usize,
 }
 
 #[derive(Default)]
@@ -365,6 +384,8 @@ pub struct Tab {
     /// Attributes and neighbour of leaked paths in the table they came from.
     origin: HashMap<(DestId, u32), (AttrId, PeerId)>,
     aggs: Vec<local::Agg>,
+    /// With labeled unicast neighbours only.
+    labels: Option<labels::PerPrefix>,
     /// What monitoring wants to know of this table (`bmp::PRE` ...), and
     /// what changed.
     watch: u8,
@@ -397,6 +418,8 @@ pub struct Inst {
     saw_bandwidth: bool,
     /// Installed routes, advertised after `fib_delay`.
     fib_wait: std::collections::VecDeque<(Instant, Family, Vec<Prefix>)>,
+    /// By which the RIB knows packets for this VRF: IPv4 and IPv6 routes.
+    vpn_label: [Option<vpn::VrfLabel>; 2],
 }
 
 pub struct Engine {
@@ -414,6 +437,7 @@ pub struct Engine {
     bfd: Option<Box<dyn bfd_api::BfdClient>>,
     fib_tx: Option<Sender<RouteBatch>>,
     fibs: FibSets,
+    labels: labels::Pool,
     /// Interface index -> (name, vrf, addresses).
     ifaces: BTreeMap<u32, rib_api::InterfaceInfo>,
     /// Routers seen on links, for neighbours without an address.
@@ -428,7 +452,7 @@ pub struct Engine {
     dirty_since: Option<Instant>,
     hostname: String,
     stopping: bool,
-    leak_sig: String,
+    vpn: vpn::VpnState,
 }
 
 pub struct Handle {
@@ -490,7 +514,8 @@ impl Engine {
             dirty_since: None,
             hostname: String::new(),
             stopping: false,
-            leak_sig: String::new(),
+            labels: Default::default(),
+            vpn: Default::default(),
         };
         (e, Handle { tx, ctl: ctl_rx })
     }
@@ -626,6 +651,7 @@ impl Engine {
     }
 
     fn tab(&mut self, inst: usize, f: Family) -> &mut Tab {
+        let f = f.table();
         let conf = &self.insts[inst].conf;
         let aggs = || conf.af[f as usize].aggregates.iter().cloned().map(local::Agg::new).collect();
         if self.insts[inst].tabs[f as usize].is_none() {
@@ -640,6 +666,7 @@ impl Engine {
                 damp: HashMap::new(),
                 origin: HashMap::new(),
                 aggs,
+                labels: None,
                 watch,
                 log: vec![],
                 fib_batch: None,
@@ -692,6 +719,7 @@ impl Engine {
                 self.sync_local(i);
             }
         }
+        let old_srgb = old.srgb;
         let changed = if old.policy_text != new.policy_text {
             Changes::between(&old.policies, &new.policies)
         } else {
@@ -716,6 +744,7 @@ impl Engine {
                         started: false,
                         saw_bandwidth: false,
                         fib_wait: Default::default(),
+                        vpn_label: [None; 2],
                     });
                     (self.insts.len() - 1, true)
                 }
@@ -733,7 +762,7 @@ impl Engine {
             let global = fresh || was.asn != n.asn || was.confed_id != n.confed_id || was.confed_peers != n.confed_peers || rid_changed;
             self.sync_peers(i, global, &was, &changed);
             for f in FAMILIES {
-                if self.insts[i].tabs[f as usize].is_some() || n.af[f as usize] != Default::default() {
+                if f == f.table() && (self.insts[i].tabs[f as usize].is_some() || n.af[f as usize] != Default::default()) {
                     let aggs = &n.af[f as usize].aggregates;
                     let aggs_changed = was.af[f as usize].aggregates != *aggs
                         || aggs.iter().any(|a| changed.map(&a.route_map) || changed.map(&a.suppress_map));
@@ -756,6 +785,8 @@ impl Engine {
                 self.redecide(i);
             }
         }
+        self.configure_labels(old_srgb);
+        self.sync_vrf_labels();
         self.sync_leaks();
         self.subscribe();
         self.find_neighbours();
@@ -871,7 +902,8 @@ impl Engine {
                             || was.reject_as_sets != conf.reject_as_sets
                             || was.graceful_shutdown != conf.graceful_shutdown
                             || old.graceful_shutdown != c.graceful_shutdown
-                            || was.af[f as usize].prefer_global != conf.af[f as usize].prefer_global;
+                            || was.af[f as usize].prefer_global != conf.af[f as usize].prefer_global
+                            || was.af[f as usize].drop_unwanted != conf.af[f as usize].drop_unwanted;
                         if b.soft_reconfig && !a.soft_reconfig {
                             // What was received so far was not kept unmodified.
                             self.send_refresh(id, f);
@@ -1248,9 +1280,9 @@ impl Engine {
         // Neighbours learn from the community that these routes are stale.
         let inst = self.peer(id).inst;
         let mut marked: HashMap<AttrId, AttrId> = HashMap::new();
-        for d in 0..self.insts[inst].tabs[f as usize].as_ref().map_or(0, |t| t.t.slots()) as u32 {
-            for k in 0..self.insts[inst].tabs[f as usize].as_ref().unwrap().t.paths(d).len() {
-                let p = self.insts[inst].tabs[f as usize].as_ref().unwrap().t.paths(d)[k];
+        for d in 0..self.insts[inst].tabs[f.table() as usize].as_ref().map_or(0, |t| t.t.slots()) as u32 {
+            for k in 0..self.insts[inst].tabs[f.table() as usize].as_ref().unwrap().t.paths(d).len() {
+                let p = self.insts[inst].tabs[f.table() as usize].as_ref().unwrap().t.paths(d)[k];
                 if p.peer != id || p.flags & P_FILTERED != 0 {
                     continue;
                 }
@@ -1261,7 +1293,7 @@ impl Engine {
                 });
                 self.store.retain(new, 1);
                 self.attach_nh(new);
-                self.insts[inst].tabs[f as usize].as_mut().unwrap().t.paths_mut(d)[k].attr = new;
+                self.insts[inst].tabs[f.table() as usize].as_mut().unwrap().t.paths_mut(d)[k].attr = new;
                 self.release(p.attr, 1);
             }
         }
@@ -1275,7 +1307,7 @@ impl Engine {
     /// Set and clear flags on all paths of a peer in one family.
     fn flag_paths(&mut self, id: PeerId, f: Family, set: u16, clear: u16) {
         let inst = self.peer(id).inst;
-        let Some(tab) = self.insts[inst].tabs[f as usize].as_mut() else { return };
+        let Some(tab) = self.insts[inst].tabs[f.table() as usize].as_mut() else { return };
         for d in 0..tab.t.slots() as u32 {
             let mut hit = false;
             for p in tab.t.paths_mut(d) {
@@ -1295,7 +1327,7 @@ impl Engine {
     fn purge(&mut self, id: PeerId, fam: Option<Family>, which: impl Fn(&Path) -> bool) {
         let inst = self.peer(id).inst;
         for f in FAMILIES {
-            if fam.is_some_and(|x| x != f) || self.peer(id).count[f as usize].paths == 0 {
+            if fam.is_some_and(|x| x.table() != f) || self.peer(id).count[f as usize].paths == 0 {
                 continue;
             }
             for d in 0..self.insts[inst].tabs[f as usize].as_ref().map_or(0, |t| t.t.slots() as u32) {
@@ -1311,6 +1343,7 @@ impl Engine {
 
     /// Remove one path and everything that hangs on it.
     fn drop_path(&mut self, inst: usize, f: Family, d: DestId, i: usize) {
+        let f = f.table();
         let tab = self.insts[inst].tabs[f as usize].as_mut().unwrap();
         let was_best = tab.t.dest(d).best as usize == i;
         let p = tab.t.remove_path(d, i);
@@ -1373,7 +1406,7 @@ impl Engine {
                     0 => !tracked,
                     i => !tracked || self.ifaces.get(&i).is_some_and(|i| i.oper_up),
                 };
-                let n = Nh { inst: key.0, addr: key.1, refs: 0, ok: up, connected: up, metric: 0 };
+                let n = Nh { inst: key.0, addr: key.1, refs: 0, ok: up, connected: up, metric: 0, labeled: false, ifindex: scope::of(addr), hops: 1 };
                 let i = match self.nhs.free.pop() {
                     Some(i) => {
                         self.nhs.list[i as usize] = n;
@@ -1414,8 +1447,9 @@ impl Engine {
                     }
                     let Some(&n) = self.nhs.map.get(&(i as u16, s.addr)) else { continue };
                     let e = &mut self.nhs.list[n as usize];
-                    if (e.ok, e.connected, e.metric) != (s.reachable, s.connected, s.metric) {
-                        (e.ok, e.connected, e.metric) = (s.reachable, s.connected, s.metric);
+                    let new = (s.reachable, s.connected, s.metric, !s.labels.is_empty(), s.ifindexes.first().copied().unwrap_or(0), s.nexthops.len());
+                    if (e.ok, e.connected, e.metric, e.labeled, e.ifindex, e.hops) != new {
+                        (e.ok, e.connected, e.metric, e.labeled, e.ifindex, e.hops) = new;
                         self.nh_changed(i, n);
                         if !s.reachable {
                             // `bgp fast-convergence`: do not wait for the hold timer.
@@ -1470,6 +1504,7 @@ impl Engine {
                         }
                     }
                 }
+                self.sync_vrf_labels();
             }
             RibEvent::VrfGone { name, .. } => {
                 self.vrfs.remove(&name);
@@ -1484,6 +1519,7 @@ impl Engine {
                         }
                     }
                 }
+                self.sync_vrf_labels();
             }
             RibEvent::Redistribute { vrf, routes } => {
                 for i in 0..self.insts.len() {
@@ -1521,7 +1557,9 @@ impl Engine {
                 }
                 self.fib_ready();
             }
-            // MPLS, SRv6 and EVPN do not use the RIB yet.
+            RibEvent::Labels { start, size } => self.labels_event(start, size),
+            RibEvent::LabelFailed { label, error } => module_api::info!("label {label} was not installed: {error}"),
+            // SRv6 and EVPN do not use the RIB yet.
             _ => {}
         }
         self.mark();
@@ -1805,9 +1843,16 @@ impl Engine {
         })).collect();
         let nhs = &self.nhs.list;
         let peers = |p: PeerId| infos[p as usize];
-        let nexthop = |_: &Path, e: &crate::store::Entry, from: PeerId| {
+        let nexthop = |p: &Path, e: &crate::store::Entry, from: PeerId| {
             match nhs.get(e.nh as usize) {
                 _ if f.flowspec() || f == Family::LinkState => (true, 0),
+                // VPN routes are passed on whether or not we could use them.
+                n if f.vpn() && p.peer != LOCAL => (true, n.map_or(0, |n| n.metric)),
+                Some(n) if n.ok && p.peer == LOCAL && p.path_id >= PID_IMPORT => {
+                    let a = &self.store.get(p.attr).attrs;
+                    let ok = a.label == 0 || attr::srv6_service(a).is_some() || self.label_path(n, from, a.has(attr::F_GRE));
+                    (ok, n.metric)
+                }
                 Some(n) => (n.ok && (n.connected || !need_conn[from as usize]), n.metric),
                 None => (false, 0),
             }
@@ -1827,6 +1872,9 @@ impl Engine {
             equal_cluster: af.equal_cluster,
         };
         let mut changes: Vec<DestId> = Vec::with_capacity(if to_fib { dirty.len() } else { 0 });
+        let mut relabel = vec![];
+        // Depends on the next hop, even if that does not affect the selection.
+        let switching = f.vpn() && !self.conf.mpls_switching.is_empty();
         for d in dirty {
             let x = tab.t.dest_mut(d);
             let touched = x.flags & D_BESTMOD != 0;
@@ -1849,6 +1897,10 @@ impl Engine {
                 }
             }
             let changed = touched || best != was;
+            // Leaking is about all paths, not only the selected ones.
+            if vpn_src || vpn_dst {
+                leaks.push(d);
+            }
             if changed && tab.watch & crate::bmp::LOC_RIB != 0 {
                 tab.log.push((d, LOCAL, 0));
             }
@@ -1857,9 +1909,9 @@ impl Engine {
                 if to_fib {
                     changes.push(d);
                 }
-                if vpn_src || vpn_dst {
-                    leaks.push(d);
-                }
+            }
+            if (changed || multi_changed) && tab.labels.is_some() || switching {
+                relabel.push(d);
             }
             if !tab.aggs.is_empty() {
                 let has = best != NO_BEST && tab.t.paths(d)[best as usize].path_id != PID_AGGREGATE;
@@ -1879,6 +1931,14 @@ impl Engine {
         for d in changes {
             self.fib_update(i, f, &mut tab, d);
         }
+        for d in relabel {
+            if f.vpn() {
+                self.switch_label(f, &mut tab, d);
+            } else {
+                self.label_update(i, f, &mut tab, d);
+            }
+        }
+        self.send_labels();
         if let (Some(tx), Some((b, _))) = (&self.fib_tx, tab.fib_batch.take()) {
             if !b.is_empty() {
                 let _ = tx.send(b);
@@ -1967,18 +2027,30 @@ impl Engine {
             0 => self.distance(i, f, key.prefix(f), b, from),
             n => n,
         };
-        let hop = |a: &Attrs| -> NextHop {
+        let hop = |a: &Attrs| -> Option<NextHop> {
             let via = tracked_nexthop(a);
+            // Routes made in another VRF: look the packet up there.
+            if via.is_unspecified() {
+                let src = &self.insts[a.scope as usize];
+                let q = key.prefix(f).expect("unicast");
+                let mut n = match &src.conf.vrf {
+                    Some(v) => NextHop::interface(self.ifaces.values().find(|i| i.name == *v)?.ifindex),
+                    None => NextHop::gateway(src.rib_routes.get(&q)?.2?),
+                };
+                n.vrf = Some(src.vrf);
+                return Some(n);
+            }
             let mut n = NextHop::gateway(scope::bare(via));
             n.ifindex = scope::of(via);
             if a.scope as usize != i {
                 n.vrf = Some(self.insts[a.scope as usize].vrf);
             }
-            n
+            n.encap = labels::encap(a.label);
+            Some(n)
         };
-        let mut hops = vec![hop(&a)];
+        let mut hops = vec![hop(&a)?];
         for p in tab.t.paths(d).iter().filter(|p| p.flags & P_MULTIPATH != 0) {
-            hops.push(hop(&self.store.get(p.attr).attrs));
+            hops.push(hop(&self.store.get(p.attr).attrs)?);
         }
         if hops.len() > 1 {
             self.weigh(conf.bandwidth, tab, d, b, &mut hops);
@@ -2062,6 +2134,7 @@ impl Engine {
     // ---- timers --------------------------------------------------------
 
     fn tick(&mut self) {
+        self.sweep_labels();
         let now = Instant::now();
         let ids: Vec<PeerId> = self.live_peers().map(|p| p.id).collect();
         for id in ids {
@@ -2070,7 +2143,7 @@ impl Engine {
                 let up = p.sess.is_some();
                 self.peer_mut(id).gr_until = None;
                 for f in FAMILIES {
-                    if !up && self.llgr_time(id, f).is_some() && self.peer(id).count[f as usize].paths > 0 {
+                    if !up && self.llgr_time(id, f).is_some() && self.peer(id).count[f.table() as usize].paths > 0 {
                         self.enter_llgr(id, f);
                     } else {
                         self.purge(id, Some(f), |x| x.flags & P_STALE != 0 && x.flags & P_LLGR == 0);
