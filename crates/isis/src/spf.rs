@@ -101,7 +101,7 @@ impl Engine {
         out
     }
 
-    fn next_hop(&self, c: &Circuit, a: &Adj, v6: bool) -> Option<IpAddr> {
+    pub(crate) fn next_hop(&self, c: &Circuit, a: &Adj, v6: bool) -> Option<IpAddr> {
         if v6 {
             a.addr6().filter(|_| !c.ll6.is_empty()).map(IpAddr::V6)
         } else {

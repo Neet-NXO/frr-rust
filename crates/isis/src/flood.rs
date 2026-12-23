@@ -48,7 +48,7 @@ impl Engine {
         let at = self.now + 1;
         if let Some(c) = self.circuits.get_mut(&i) {
             let x = c.lv(l);
-            x.srm.insert(id, at);
+            x.srm.insert(id, (at, false));
             x.ssn.remove(&id);
             self.timers.set_min(T::Tx(i, l), at);
         }
@@ -334,7 +334,7 @@ impl Engine {
                 // They know now what we have; no need to wait with the rest.
                 let now = self.now;
                 if let Some(c) = self.circuits.get_mut(&i) {
-                    c.lv(l).srm.range_mut(start..=end).for_each(|(_, at)| *at = (*at).min(now + 1));
+                    c.lv(l).srm.range_mut(start..=end).for_each(|(_, x)| x.0 = x.0.min(now + 1));
                     self.timers.set_min(T::Tx(i, l), now + 1);
                 }
             }
@@ -351,11 +351,11 @@ impl Engine {
             c.lv(l).srm.clear();
             return;
         }
-        let due: Vec<LspId> = c.lv(l).srm.iter().filter(|(_, at)| **at <= now).map(|(k, _)| *k).take(BURST + 1).collect();
-        for id in due.iter().take(BURST) {
+        let due: Vec<(LspId, bool)> = c.lv(l).srm.iter().filter(|(_, x)| x.0 <= now).map(|(k, x)| (*k, x.1)).take(BURST + 1).collect();
+        for (id, again) in due.iter().take(BURST) {
             let srm = &mut self.circuits.get_mut(&i).expect("exists").lv(l).srm;
             if p2p {
-                srm.insert(*id, now + RETRY);
+                srm.insert(*id, (now + RETRY, true));
             } else {
                 srm.remove(id);
             }
@@ -371,9 +371,10 @@ impl Engine {
                 continue;
             }
             let dst = self.dest(&self.circuits[&i], l);
+            self.stats.resent += *again as u64;
             self.emit(i, dst, pdu);
         }
-        let next = self.circuits[&i].lv[l as usize - 1].srm.values().min().copied();
+        let next = self.circuits[&i].lv[l as usize - 1].srm.values().map(|x| x.0).min();
         if due.len() > BURST {
             self.timers.set(T::Tx(i, l), now + PAUSE);
         } else if let Some(at) = next {
