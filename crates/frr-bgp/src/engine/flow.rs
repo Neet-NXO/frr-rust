@@ -25,6 +25,16 @@ const EQUAL: u8 = 1;
 const NOT: u8 = 2;
 const MATCH: u8 = 1;
 
+fn front<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    let (x, rest) = b.split_at_checked(n)?;
+    *b = rest;
+    Some(x)
+}
+
+fn first<'a>(b: &mut &'a [u8]) -> Option<&'a u8> {
+    front(b, 1).map(|x| &x[0])
+}
+
 impl Part {
     fn kind(&self) -> u8 {
         match self {
@@ -34,15 +44,15 @@ impl Part {
 
     /// Takes one component off the front.
     fn take(b: &mut &[u8], v6: bool) -> Option<Part> {
-        let t = *b.split_off_first()?;
+        let t = *first(b)?;
         if t <= 2 && t != 0 {
-            let len = *b.split_off_first()?;
-            let skip = if v6 { *b.split_off_first()? } else { 0 };
+            let len = *first(b)?;
+            let skip = if v6 { *first(b)? } else { 0 };
             let max = if v6 { 128 } else { 32 };
             if len > max || skip > len {
                 return None;
             }
-            let bits = b.split_off(..(len - skip).div_ceil(8) as usize)?;
+            let bits = front(b, (len - skip).div_ceil(8) as usize)?;
             // The pattern starts after the bits to skip.
             let mut o = [0u8; 16];
             for i in 0..(len - skip) as usize {
@@ -59,8 +69,8 @@ impl Part {
         }
         let mut ops = vec![];
         loop {
-            let op = *b.split_off_first()?;
-            let v = b.split_off(..1 << (op >> 4 & 3))?;
+            let op = *first(b)?;
+            let v = front(b, 1 << (op >> 4 & 3))?;
             if op & AND != 0 && ops.is_empty() {
                 return None;
             }
