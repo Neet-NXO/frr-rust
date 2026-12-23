@@ -5,7 +5,7 @@
 //! it wait instead of being refused.
 
 use crate::host::{delay, notify};
-use crate::{server, telnet};
+use crate::server;
 use module_api::{error, info, warn};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -116,14 +116,20 @@ struct Proc {
     start_at: Option<Instant>,
 }
 
+pub enum Listen {
+    Tcp(SocketAddr),
+    /// `NAME.sock` in the run directory, for the users of the command line.
+    Users,
+}
+
 pub struct Guard {
     pub run_dir: PathBuf,
     /// Arguments for all children; `--child NAME` goes before them.
     pub args: Vec<OsString>,
     /// The command line's socket.
     pub vtysh: PathBuf,
-    /// Where the command line answers to telnet.
-    pub telnet: Vec<SocketAddr>,
+    /// More sockets: the process that gets it, its name, and what it is.
+    pub sockets: Vec<(&'static str, String, Listen)>,
     /// Modules that have a process, in the order in which they start.
     pub modules: Vec<String>,
     /// Socket name and the module that listens on it.
@@ -186,9 +192,13 @@ impl Guard {
             if name == MGMT {
                 sockets.push(("vtysh".into(), server::bind(&self.vtysh, true)?.into()));
                 sockets.push((MGMT.into(), server::bind(&self.run_dir.join("mgmt.sock"), false)?.into()));
-                for (i, a) in self.telnet.iter().enumerate() {
-                    sockets.push((telnet::socket(i), TcpListener::bind(a).map_err(|e| format!("{a}: {e}"))?.into()));
-                }
+            }
+            for (_, s, l) in self.sockets.iter().filter(|s| s.0 == name) {
+                let fd = match l {
+                    Listen::Tcp(a) => TcpListener::bind(a).map_err(|e| format!("{a}: {e}"))?.into(),
+                    Listen::Users => server::bind(&self.run_dir.join(format!("{s}.sock")), true)?.into(),
+                };
+                sockets.push((s.clone(), fd));
             }
             for (s, _) in self.services.iter().filter(|s| s.1 == *name) {
                 sockets.push((s.clone(), server::bind(&self.run_dir.join(format!("{s}.sock")), false)?.into()));

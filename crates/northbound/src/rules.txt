@@ -1,0 +1,446 @@
+# Statements and what they mean in YANG. rules.rs explains the notation.
+
+# Lists of addresses and routes
+
+@for IP T = ip ipv4 | ipv6 ipv6
+ $IP prefix-list {n} description {d...} => /frr-filter:lib/prefix-list[type='$T'][name={n}]/remark={d}
+ @at /frr-filter:lib/prefix-list[type='$T'][name={n}]/entry[sequence={s}]
+  $IP prefix-list {n} seq {s} {a:permit|deny} any => ./action={a} ; ./any=true
+  $IP prefix-list {n} seq {s} {a:permit|deny} {p:pfx}[ ge {g}][ le {l}] => ./action={a} ; ./$T-prefix={p} ; ./$T-prefix-length-greater-or-equal={g} ; ./$T-prefix-length-lesser-or-equal={l}
+
+@for PRE T X HOST NET SOURCE TO VERB = - ipv4 ipv4-exact-match host network source-any destination ip | ipv6 ipv6 ipv6-exact-match ipv6-host ipv6-network ipv6-source-any ipv6-destination ipv6
+ $PRE access-list {n} remark {d...} => /frr-filter:lib/access-list[type='$T'][name={n}]/remark={d}
+ @at /frr-filter:lib/access-list[type='$T'][name={n}]/entry[sequence={s}]
+  $PRE access-list {n} seq {s} {a:permit|deny} any => ./action={a} ; ./any=true
+  $PRE access-list {n} seq {s} {a:permit|deny} {p:pfx}[x? exact-match] => ./action={a} ; ./$T-prefix={p} ; ./$X={x}
+  @for A MEANS = any ./$SOURCE=true | host~{h:ip} ./$HOST={h} | {sa:ip}~{sm:ip} ./$NET/address={sa}~;~./$NET/mask={sm}
+   @for B THAT = any ./$TO-any=true | host~{dh:ip} ./$TO-host={dh} | {da:ip}~{dm:ip} ./$TO-network/address={da}~;~./$TO-network/mask={dm}
+    $PRE access-list {n} seq {s} {a:permit|deny} $VERB $A $B => ./action={a} ; $MEANS ; $THAT
+  $PRE access-list {n} seq {s} {a:permit|deny} {h:ip} => ./action={a} ; ./$HOST={h}
+  $PRE access-list {n} seq {s} {a:permit|deny} {sa:ip} {sm:ip} => ./action={a} ; ./$NET/address={sa} ; ./$NET/mask={sm}
+
+# Route maps
+
+route-map {n} {a:permit|deny} {s} => /frr-route-map:lib/route-map[name={n}]/entry[sequence={s}] ; /frr-route-map:lib/route-map[name={n}]/entry[sequence={s}]/action={a}
+ description {d...} => description={d}
+ call {m} => call={m}
+ on-match next => exit-policy='next'
+ on-match goto {g} => exit-policy='goto' ; goto-value={g}
+ @for WORDS C LEAF = ip~address~prefix-list ipv4-prefix-list list-name | ipv6~address~prefix-list ipv6-prefix-list list-name | ip~next-hop~prefix-list ipv4-next-hop-prefix-list list-name | ipv6~next-hop~prefix-list ipv6-next-hop-prefix-list list-name | ip~next-hop~type ipv4-next-hop-type ipv4-next-hop-type | ipv6~next-hop~type ipv6-next-hop-type ipv6-next-hop-type | ip~address ipv4-address-list list-name | ipv6~address ipv6-address-list list-name | interface interface interface | metric match-metric metric | tag match-tag tag
+  match $WORDS {v} => match-condition[condition='frr-route-map:$C']/rmap-match-condition/$LEAF={v}
+ match ip next-hop {v:name} => match-condition[condition='frr-route-map:ipv4-next-hop-list']/rmap-match-condition/list-name={v}
+ match ipv6 next-hop {v:name} => match-condition[condition='frr-route-map:ipv6-next-hop-list']/rmap-match-condition/list-name={v}
+ @for WORDS C LEAF = ip~next-hop~{v:ip4} ipv4-next-hop ipv4-address | ipv6~next-hop~local~{v:ip6} ipv6-next-hop ipv6-address | metric~{v:num} set-metric value | metric~+{v:num} set-metric add-metric | metric~-{v:num} set-metric subtract-metric | min-metric~{v} set-min-metric min-metric | max-metric~{v} set-max-metric max-metric | tag~{v} set-tag tag
+  set $WORDS => set-action[action='frr-route-map:$C']/rmap-set-action/$LEAF={v}
+
+# Keys
+
+key chain {n} => /key-chains/key-chain[name={n}]
+ key {i} => key[key-id={i}]
+  key-string {s...} => key-string/keystring={s}
+  cryptographic-algorithm {a:md5=ietf-key-chain:md5|hmac-sha-1=ietf-key-chain:hmac-sha-1|hmac-sha-256=ietf-key-chain:hmac-sha-256|hmac-sha-384=ietf-key-chain:hmac-sha-384|hmac-sha-512=ietf-key-chain:hmac-sha-512} => crypto-algorithm={a}
+  @for WHAT = accept | send
+   $WHAT-lifetime {a:time} infinite => lifetime/$WHAT-lifetime/start-date-time={a} ; lifetime/$WHAT-lifetime/no-end-time=true
+   $WHAT-lifetime {a:time} duration {d} => lifetime/$WHAT-lifetime/start-date-time={a} ; lifetime/$WHAT-lifetime/duration={d}
+   $WHAT-lifetime {a:time} {b:time} => lifetime/$WHAT-lifetime/start-date-time={a} ; lifetime/$WHAT-lifetime/end-date-time={b}
+
+# Messages
+
+@for L = emergencies=emergency|alerts=alert|critical=critical|errors=error|warnings=warning|notifications=notice|informational=info|debugging=debug
+ log stdout {l:$L} => /logging/stdout/level={l}
+ log stdout => /logging/stdout
+ log syslog {l:$L} => /logging/syslog/level={l}
+ log syslog => /logging/syslog
+ log file {f}[ {l:$L}] => /logging/file/filename={f} ; /logging/file/level={l}
+log facility {f:+ietf-syslog-types:} => /logging/facility={f}
+log record-priority => /logging/record-priority=true
+log timestamp precision {n} => /logging/timestamp-precision={n}
+
+# Interfaces, VRFs and static routes
+
+ip forwarding => /zebra/ip-forwarding=true
+no ip forwarding => /zebra/ip-forwarding=false
+ipv6 forwarding => /zebra/ipv6-forwarding=true
+no ipv6 forwarding => /zebra/ipv6-forwarding=false
+no ip nht resolve-via-default => /frr-vrf:lib/vrf[name='default']/zebra/resolve-via-default=false
+
+@at /routing/control-plane-protocols/control-plane-protocol[type='frr-staticd:staticd'][name='staticd'][vrf='default']/staticd/segment-routing/srv6/static-sids/sid[sid={s}]
+ segment-routing =>
+  srv6 =>
+   static-sids =>
+    sid {s} locator {l} behavior uN => ./behavior='uN' ; ./locator-name={l}
+    sid {s} locator {l} behavior uA interface {i}[ nexthop {h}] => ./behavior='uA' ; ./locator-name={l} ; ./paths[path-index='0']/interface={i} ; ./paths[path-index='0']/next-hop={h}
+    sid {s} locator {l} behavior {b:uDT4|uDT6|uDT46} vrf {v} => ./behavior={b} ; ./locator-name={l} ; ./vrf-name={v}
+
+@for HOP K G I = {g:ip4}~{i:name} ip4-ifindex {g} {i} | {g:ip4} ip4 {g} '' | blackhole blackhole '' '' | {i:name} ifindex '' {i}
+ @at /routing/control-plane-protocols/control-plane-protocol[type='frr-staticd:staticd'][name='staticd'][vrf='default']/staticd/route-list[prefix={p}][src-prefix='::/0'][afi-safi='frr-routing:ipv4-unicast']/path-list[table-id='0'][nh-type='$K'][vrf={nv}][gateway=$G][interface=$I]
+  ip route {p:pfx4} $HOP[ tag {t}][ {d:num}][ nexthop-vrf {nv=default}][ label {l}][ segments {s}][o? onlink][ color {c}] => ./ ; ./tag={t} ; ./distance={d} ; ./mpls-label-stack/entry[id=#]/label={l} ; ./srv6-segs-stack/entry[id=#]/seg={s} ; ./onlink={o} ; ./srte-color={c}
+@for HOP K G I = {g:ip6}~{i:name} ip6-ifindex {g} {i} | {g:ip6} ip6 {g} '' | blackhole blackhole '' '' | {i:name} ifindex '' {i}
+ @at /routing/control-plane-protocols/control-plane-protocol[type='frr-staticd:staticd'][name='staticd'][vrf='default']/staticd/route-list[prefix={p}][src-prefix='::/0'][afi-safi='frr-routing:ipv6-unicast']/path-list[table-id='0'][nh-type='$K'][vrf={nv}][gateway=$G][interface=$I]
+  ipv6 route {p:pfx6} $HOP[ tag {t}][ {d:num}][ nexthop-vrf {nv=default}][ label {l}][ segments {s}][o? onlink][ color {c}] => ./ ; ./tag={t} ; ./distance={d} ; ./mpls-label-stack/entry[id=#]/label={l} ; ./srv6-segs-stack/entry[id=#]/seg={s} ; ./onlink={o} ; ./srte-color={c}
+@for HOP K G I V = {g:ip4} ip4 {g} '' 'default' | {i:name} ifindex '' {i} 'default'
+ @at /routing/control-plane-protocols/control-plane-protocol[type='frr-staticd:staticd'][name='staticd'][vrf=$V]/staticd/route-list[prefix={p}][src-prefix='::/0'][afi-safi='frr-routing:ipv4-multicast']/path-list[table-id='0'][nh-type='$K'][vrf=$V][gateway=$G][interface=$I]
+  ip mroute {p:pfx4} $HOP[ {d:num}][ metric {m}] => ./ ; ./distance={d} ; ./metric={m}
+ip igmp watermark-warn {n} => /routing/control-plane-protocols/control-plane-protocol[type='frr-pim:pimd'][name='pim'][vrf='default']/pim/address-family[address-family='frr-routing:ipv4']/gm-watermark-limit={n}
+ipv6 mld watermark-warn {n} => /routing/control-plane-protocols/control-plane-protocol[type='frr-pim:pimd'][name='pim'][vrf='default']/pim/address-family[address-family='frr-routing:ipv6']/gm-watermark-limit={n}
+
+interface {i} => /frr-interface:lib/interface[name={i}]
+ description {d...} => description={d}
+ shutdown => zebra/enabled=false
+ no shutdown => zebra/enabled=true
+ ip address {a:ip4}/{l} => zebra/ipv4-addrs[ip={a}][prefix-length={l}]
+ ipv6 address {a:ip6}/{l} => zebra/ipv6-addrs[ip={a}][prefix-length={l}]
+ mpls enable => zebra/mpls=true
+ mpls disable => zebra/mpls=false
+ evpn mh es-id {n:num} => zebra/evpn-mh/type-3/local-discriminator={n}
+ evpn mh es-id {n} => zebra/evpn-mh/type-0/esi={n}
+ evpn mh es-sys-mac {m} => zebra/evpn-mh/type-3/system-mac={m}
+ evpn mh es-df-pref {p} => zebra/evpn-mh/df-preference={p}
+ evpn mh uplink => zebra/evpn-mh/uplink=true
+
+ no ip rip split-horizon => rip/split-horizon='disabled'
+ ip rip split-horizon poisoned-reverse => rip/split-horizon='poison-reverse'
+ no ipv6 ripng split-horizon => ripng/split-horizon='disabled'
+ ipv6 ripng split-horizon poisoned-reverse => ripng/split-horizon='poison-reverse'
+ ip rip v2-broadcast => rip/v2-broadcast=true
+ @for W = receive | send
+  ip rip $W version 1 2 => rip/version-$W='both'
+  ip rip $W version {v:1|2|none} => rip/version-$W={v}
+ ip rip authentication mode text => rip/authentication-scheme/mode='plain-text'
+ ip rip authentication mode md5 auth-length rfc => rip/authentication-scheme/mode='md5' ; rip/authentication-scheme/md5-auth-length='16'
+ ip rip authentication mode md5 => rip/authentication-scheme/mode='md5' ; rip/authentication-scheme/md5-auth-length='20'
+ ip rip authentication string {s...} => rip/authentication-password={s}
+ ip rip authentication key-chain {k} => rip/authentication-key-chain={k}
+ ip rip bfd profile {p} => rip/bfd-monitoring/profile={p}
+ ip rip bfd => rip/bfd-monitoring/enable=true
+
+ eigrp bandwidth {n} => eigrp/bandwidth={n}
+ delay {n} => eigrp/delay={n}
+ ip hello-interval eigrp {n} => eigrp/hello-interval={n}
+ ip hold-time eigrp {n} => eigrp/hold-time={n}
+ ip summary-address eigrp {a} {p} => eigrp/instance[asn={a}]/summarize-addresses={p}
+ ip authentication mode eigrp {a} {m:md5|hmac-sha-256} => eigrp/instance[asn={a}]/authentication={m}
+ ip authentication key-chain eigrp {a} {k} => eigrp/instance[asn={a}]/keychain={k}
+
+ @at vrrp/vrrp-group[virtual-router-id={r}]
+  vrrp {r} version {v} => ./version={v}
+  vrrp {r} priority {p} => ./priority={p}
+  vrrp {r} advertisement-interval {n:d10} => ./advertisement-interval={n}
+  vrrp {r} ip {a} => ./v4/virtual-address={a}
+  vrrp {r} ipv6 {a} => ./v6/virtual-address={a}
+  @for WORD LEAF = preempt preempt | checksum-with-ipv4-pseudoheader checksum-with-ipv4-pseudoheader | shutdown shutdown
+   vrrp {r} $WORD => ./$LEAF=true
+   no vrrp {r} $WORD => ./$LEAF=false
+
+ ip router isis {t} => isis/area-tag={t} ; isis/ipv4-routing=true
+ ipv6 router isis {t} => isis/area-tag={t} ; isis/ipv6-routing=true
+ isis circuit-type {l:level-1|level-1-2|level-2-only=level-2} => isis/circuit-type={l}
+ isis network point-to-point => isis/network-type='point-to-point'
+ isis passive => isis/passive=true
+ @for WORD PATH = metric metric | hello-interval hello/interval | hello-multiplier hello/multiplier
+  !isis $WORD {n} => isis/$PATH/level-1={n} ; isis/$PATH/level-2={n}
+  @for L = level-1 | level-2
+   ~isis $WORD $L {n} => isis/$PATH/$L={n}
+   ~isis $WORD {n} $L => isis/$PATH/$L={n}
+ @for WORD = csnp-interval | psnp-interval | priority
+  !isis $WORD {n} => isis/$WORD/level-1={n} ; isis/$WORD/level-2={n}
+  @for L = level-1 | level-2
+   ~isis $WORD {n} $L => isis/$WORD/$L={n}
+   ~isis $WORD $L {n} => isis/$WORD/$L={n}
+ isis password {t:clear|md5} {p} => isis/password/password-type={t} ; isis/password/password={p}
+ no isis hello padding => isis/hello/padding='disabled'
+ isis hello padding during-adjacency-formation => isis/hello/padding='during-adjacency-formation'
+ no isis three-way-handshake => isis/disable-three-way-handshake=true
+ isis bfd profile {p} => isis/bfd-monitoring/profile={p}
+ isis bfd => isis/bfd-monitoring/enabled=true
+ @for T N = ipv4-unicast standard | ipv4-mgmt ipv4-management | ipv6-unicast ipv6-unicast | ipv4-multicast ipv4-multicast | ipv6-multicast ipv6-multicast | ipv6-mgmt ipv6-management | ipv6-dstsrc ipv6-dstsrc
+  no isis topology $T => isis/multi-topology/$N=false
+ no isis mpls ldp-sync => isis/mpls/ldp-sync=false
+ isis mpls ldp-sync holddown {n} => isis/mpls/holddown={n}
+ isis mpls ldp-sync => isis/mpls/ldp-sync=true
+ @for WORDS MEANS = lfa lfa/enable=true | lfa~exclude~interface~{x} lfa/exclude-interface={x} | remote-lfa~tunnel~mpls-ldp remote-lfa/enable=true | remote-lfa~maximum-metric~{n} remote-lfa/maximum-metric={n}
+  !isis fast-reroute $WORDS => isis/fast-reroute/level-1/$MEANS ; isis/fast-reroute/level-2/$MEANS
+  @for L = level-1 | level-2
+   ~isis fast-reroute $WORDS $L => isis/fast-reroute/$L/$MEANS
+ @for L = level-1 | level-2
+  ~isis fast-reroute lfa $L exclude interface {x} => isis/fast-reroute/$L/lfa/exclude-interface={x}
+ !isis fast-reroute ti-lfa node-protection link-fallback => isis/fast-reroute/level-1/ti-lfa/enable=true ; isis/fast-reroute/level-2/ti-lfa/enable=true ; isis/fast-reroute/level-1/ti-lfa/node-protection=true ; isis/fast-reroute/level-2/ti-lfa/node-protection=true ; isis/fast-reroute/level-1/ti-lfa/link-fallback=true ; isis/fast-reroute/level-2/ti-lfa/link-fallback=true
+ @for L = level-1 | level-2
+  ~isis fast-reroute ti-lfa $L node-protection link-fallback => isis/fast-reroute/$L/ti-lfa/enable=true ; isis/fast-reroute/$L/ti-lfa/node-protection=true ; isis/fast-reroute/$L/ti-lfa/link-fallback=true
+ !isis fast-reroute ti-lfa node-protection => isis/fast-reroute/level-1/ti-lfa/enable=true ; isis/fast-reroute/level-2/ti-lfa/enable=true ; isis/fast-reroute/level-1/ti-lfa/node-protection=true ; isis/fast-reroute/level-2/ti-lfa/node-protection=true
+ @for L = level-1 | level-2
+  ~isis fast-reroute ti-lfa $L node-protection => isis/fast-reroute/$L/ti-lfa/enable=true ; isis/fast-reroute/$L/ti-lfa/node-protection=true
+ !isis fast-reroute ti-lfa => isis/fast-reroute/level-1/ti-lfa/enable=true ; isis/fast-reroute/level-2/ti-lfa/enable=true
+ @for L = level-1 | level-2
+  ~isis fast-reroute ti-lfa $L => isis/fast-reroute/$L/ti-lfa/enable=true
+
+ @for IP T GM ANY VER = ip ipv4 igmp 0.0.0.0 igmp-version | ipv6 ipv6 mld :: mld-version
+  @at pim/address-family[address-family='frr-routing:$T']
+   @for WORD MODE = ssm SSM | dm DENSE | sm-dm SPARSE_DENSE
+    !$IP pim $WORD => ./pim-enable=true ; ./pim-mode='$MODE'
+   $IP pim => ./pim-enable=true ; ./pim-mode='SPARSE'
+   $IP pim passive => ./pim-passive-enable=true
+   $IP pim drpriority {n} => ./dr-priority={n}
+   $IP pim hello {n}[ {h}] => ./hello-interval={n} ; ./hello-holdtime={h}
+   $IP pim join-prune-interval {n} => ./join-prune-interval={n}
+   $IP pim assert-interval {n} => ./assert-interval={n}
+   $IP pim assert-override-interval {n} => ./assert-override-interval={n}
+   $IP pim override-interval {n} => ./override-interval={n}
+   $IP pim allowed-neighbors prefix-list {l} => ./neighbor-filter-prefix-list={l}
+   $IP pim use-source {a} => ./use-source={a}
+   $IP pim allow-rp[ rp-list {l}] => ./allow-rp=true ; ./allow-rp-rp-list={l}
+   $IP pim active-active => ./active-active=true
+   no $IP pim bsm => ./bsm=false
+   no $IP pim unicast-bsm => ./unicast-bsm=false
+   $IP pim bfd profile {p} => ./bfd/profile={p}
+   $IP pim bfd {m} {r} {t} => ./bfd/detect_mult={m} ; ./bfd/min-rx-interval={r} ; ./bfd/min-tx-interval={t}
+   $IP pim bfd => ./bfd
+   $IP multicast boundary oil {l} => ./multicast-boundary-oil={l}
+   $IP multicast boundary {l} => ./multicast-boundary-acl={l}
+   $IP mroute {o} {g}[ {s=$ANY}] => ./mroute[source-addr={s}][group-addr={g}]/oif={o}
+  @at gmp/address-family[address-family='frr-routing:$T']
+   $IP $GM => ./enable=true
+   $IP $GM version {v} => ./$VER={v}
+   @for WORD LEAF = query-interval query-interval | query-max-response-time query-max-response-time | last-member-query-count last-member-query-count | last-member-query-interval last-member-query-interval | robustness robustness-variable | max-sources max-sources | max-groups max-groups | access-list access-list | route-map route-map
+    $IP $GM $WORD {n} => ./$LEAF={n}
+   $IP $GM immediate-leave => ./immediate-leave=true
+   $IP $GM require-router-alert => ./require-router-alert=true
+   $IP $GM proxy route-map {r} => ./proxy-route-map={r}
+   $IP $GM proxy => ./proxy=true
+   @for WORD = join-group | static-group
+    $IP $GM $WORD {g}[ {s=$ANY}] => ./$WORD[group-addr={g}][source-addr={s}]
+
+vrf {v} => /frr-vrf:lib/vrf[name={v}]
+ vni {n} => zebra/l3vni-id={n}
+ @for HOP K G I = {g:ip4}~{i:name} ip4-ifindex {g} {i} | {g:ip4} ip4 {g} '' | blackhole blackhole '' '' | {i:name} ifindex '' {i}
+  @at /routing/control-plane-protocols/control-plane-protocol[type='frr-staticd:staticd'][name='staticd'][vrf={v}]/staticd/route-list[prefix={p}][src-prefix='::/0'][afi-safi='frr-routing:ipv4-unicast']/path-list[table-id='0'][nh-type='$K'][vrf={nv}][gateway=$G][interface=$I]
+   ip route {p:pfx4} $HOP[ tag {t}][ {d:num}][ nexthop-vrf {nv=$v}][ label {l}][ segments {s}][o? onlink][ color {c}] => ./ ; ./tag={t} ; ./distance={d} ; ./mpls-label-stack/entry[id=#]/label={l} ; ./srv6-segs-stack/entry[id=#]/seg={s} ; ./onlink={o} ; ./srte-color={c}
+ @for HOP K G I = {g:ip6}~{i:name} ip6-ifindex {g} {i} | {g:ip6} ip6 {g} '' | blackhole blackhole '' '' | {i:name} ifindex '' {i}
+  @at /routing/control-plane-protocols/control-plane-protocol[type='frr-staticd:staticd'][name='staticd'][vrf={v}]/staticd/route-list[prefix={p}][src-prefix='::/0'][afi-safi='frr-routing:ipv6-unicast']/path-list[table-id='0'][nh-type='$K'][vrf={nv}][gateway=$G][interface=$I]
+   ipv6 route {p:pfx6} $HOP[ tag {t}][ {d:num}][ nexthop-vrf {nv=$v}][ label {l}][ segments {s}][o? onlink][ color {c}] => ./ ; ./tag={t} ; ./distance={d} ; ./mpls-label-stack/entry[id=#]/label={l} ; ./srv6-segs-stack/entry[id=#]/seg={s} ; ./onlink={o} ; ./srte-color={c}
+ @for HOP K G I V = {g:ip4} ip4 {g} '' {v} | {i:name} ifindex '' {i} {v}
+  @at /routing/control-plane-protocols/control-plane-protocol[type='frr-staticd:staticd'][name='staticd'][vrf=$V]/staticd/route-list[prefix={p}][src-prefix='::/0'][afi-safi='frr-routing:ipv4-multicast']/path-list[table-id='0'][nh-type='$K'][vrf=$V][gateway=$G][interface=$I]
+   ip mroute {p:pfx4} $HOP[ {d:num}][ metric {m}] => ./ ; ./distance={d} ; ./metric={m}
+ ip igmp watermark-warn {n} => /routing/control-plane-protocols/control-plane-protocol[type='frr-pim:pimd'][name='pim'][vrf={v}]/pim/address-family[address-family='frr-routing:ipv4']/gm-watermark-limit={n}
+ ipv6 mld watermark-warn {n} => /routing/control-plane-protocols/control-plane-protocol[type='frr-pim:pimd'][name='pim'][vrf={v}]/pim/address-family[address-family='frr-routing:ipv6']/gm-watermark-limit={n}
+
+# As it is written if the VRF is not one of those configured here
+@for HOP K G I = {g:ip4}~{i:name} ip4-ifindex {g} {i} | {g:ip4} ip4 {g} '' | blackhole blackhole '' '' | {i:name} ifindex '' {i}
+ @at /routing/control-plane-protocols/control-plane-protocol[type='frr-staticd:staticd'][name='staticd'][vrf={v}]/staticd/route-list[prefix={p}][src-prefix='::/0'][afi-safi='frr-routing:ipv4-unicast']/path-list[table-id='0'][nh-type='$K'][vrf={nv}][gateway=$G][interface=$I]
+  ~ip route {p:pfx4} $HOP[ tag {t}][ {d:num}][ nexthop-vrf {nv=$v}][ label {l}][ segments {s}][o? onlink][ color {c}] vrf {v} => ./ ; ./tag={t} ; ./distance={d} ; ./mpls-label-stack/entry[id=#]/label={l} ; ./srv6-segs-stack/entry[id=#]/seg={s} ; ./onlink={o} ; ./srte-color={c}
+@for HOP K G I = {g:ip6}~{i:name} ip6-ifindex {g} {i} | {g:ip6} ip6 {g} '' | blackhole blackhole '' '' | {i:name} ifindex '' {i}
+ @at /routing/control-plane-protocols/control-plane-protocol[type='frr-staticd:staticd'][name='staticd'][vrf={v}]/staticd/route-list[prefix={p}][src-prefix='::/0'][afi-safi='frr-routing:ipv6-unicast']/path-list[table-id='0'][nh-type='$K'][vrf={nv}][gateway=$G][interface=$I]
+  ~ipv6 route {p:pfx6} $HOP[ tag {t}][ {d:num}][ nexthop-vrf {nv=$v}][ label {l}][ segments {s}][o? onlink][ color {c}] vrf {v} => ./ ; ./tag={t} ; ./distance={d} ; ./mpls-label-stack/entry[id=#]/label={l} ; ./srv6-segs-stack/entry[id=#]/seg={s} ; ./onlink={o} ; ./srte-color={c}
+
+# BFD
+
+bfd => /bfdd/bfd
+ @for WHAT BASE HEAD MEANS = profile profile[name={n}] profile~{n} ./ | sbfd-echo sessions/sbfd-echo[source-addr={s}][bfd-name={n}][vrf={v}] peer~{d}~bfd-mode~sbfd-echo~bfd-name~{n}[m?~multihop]~local-address~{s}[~vrf~{v=default}]~srv6-source-ipv6~{x}~srv6-encap-data~{l...} ./~;~./dest-addr={d}~;~./bfd-mode='1'~;~./multi-hop={m}~;~./srv6-source-ipv6={x}~;~./srv6-encap-data*={l} | sbfd-init sessions/sbfd-init[source-addr={s}][dest-addr={d}][bfd-name={n}][vrf={v}] peer~{d}~bfd-mode~sbfd-init~bfd-name~{n}[m?~multihop]~local-address~{s}[~vrf~{v=default}]~remote-discr~{r} ./~;~./bfd-mode='2'~;~./multi-hop={m}~;~./remote-discr={r} | multi-hop sessions/multi-hop[source-addr={s}][dest-addr={d}][vrf={v}] peer~{d}~multihop~local-address~{s}[~vrf~{v=default}] ./ | single-hop sessions/single-hop[dest-addr={d}][interface={i}][vrf={v}] peer~{d}[~local-address~{s}][~vrf~{v=default}][~interface~{i=*}] ./~;~./source-addr={s}
+  @at $BASE
+   $HEAD => $MEANS
+    @if $WHAT in sbfd-echo sbfd-init multi-hop single-hop
+     profile {p} => profile={p}
+     authentication key-chain {k} => authentication-key-chain={k}
+     authentication algorithm meticulous => authentication-algorithm-meticulous=true
+    @if $WHAT in profile
+     authentication key-chain {k} => profile-authentication/authentication-key-chain={k}
+     authentication algorithm meticulous => profile-authentication/authentication-algorithm-meticulous=true
+    detect-multiplier {n} => detection-multiplier={n}
+    transmit-interval {n:x1000} => desired-transmission-interval={n}
+    receive-interval {n:x1000} => required-receive-interval={n}
+    @for WORD LEAF = shutdown administrative-down | passive-mode passive-mode | log-session-changes log-session-changes
+     $WORD => $LEAF=true
+     no $WORD => $LEAF=false
+    @if $WHAT in profile sbfd-echo sbfd-init multi-hop
+     minimum-ttl {n} => minimum-ttl={n}
+    @if $WHAT in profile sbfd-echo single-hop
+     echo-mode => echo-mode=true
+     no echo-mode => echo-mode=false
+     echo transmit-interval {n:x1000} => desired-echo-transmission-interval={n}
+     echo receive-interval disabled => required-echo-receive-interval='0'
+     echo receive-interval {n:x1000} => required-echo-receive-interval={n}
+
+# RIP and RIPng
+
+@for NAME TOP M IP = rip ripd pfx4 - | ripng ripngd pfx6 ipv6
+ router $NAME[ vrf {v=default}] => /$TOP/instance[vrf={v}]
+  allow-ecmp {n} => allow-ecmp={n}
+  default-information originate => default-information-originate=true
+  default-metric {n} => default-metric={n}
+  network {p:$M} => network={p}
+  network {i:name} => interface={i}
+  offset-list {a} {d:in|out} {m}[ {i=*}] => offset-list[interface={i}][direction={d}]/access-list={a} ; offset-list[interface={i}][direction={d}]/metric={m}
+  @for D = in | out
+   $IP distribute-list prefix {l} $D[ {i=}] => distribute-list[interface={i}]/$D/prefix-list={l}
+   $IP distribute-list {l} $D[ {i=}] => distribute-list[interface={i}]/$D/access-list={l}
+   route-map {r} $D {i} => if-route-maps/if-route-map[interface={i}]/$D-route-map={r}
+  redistribute {p}[ metric {m}][ route-map {r}] => redistribute[protocol={p}] ; redistribute[protocol={p}]/metric={m} ; redistribute[protocol={p}]/route-map={r}
+  route {p} => static-route={p}
+  timers basic {u} {t} {g} => timers/update-interval={u} ; timers/holddown-interval={t} ; timers/flush-interval={g}
+  @if $NAME in rip
+   log-neighbor-changes => log-neighbor-changes=true
+   distance {d} => distance/default={d}
+   distance {d} {p}[ {a}] => distance/source[prefix={p}]/distance={d} ; distance/source[prefix={p}]/access-list={a}
+   neighbor {a} => explicit-neighbor={a}
+   passive-interface default => passive-default=true
+   no passive-interface {i} => non-passive-interface={i}
+   version {n} => version/receive={n} ; version/send={n}
+   bfd default-profile {p} => default-bfd-profile={p}
+  @if $NAME in ripng
+   aggregate-address {p} => aggregate-address={p}
+  passive-interface {i} => passive-interface={i}
+
+# EIGRP
+
+router eigrp {a}[ vrf {v=default}] => /eigrpd/instance[asn={a}][vrf={v}]
+ eigrp router-id {r} => router-id={r}
+ passive-interface {i} => passive-interface={i}
+ timers active-time disabled => active-time='0'
+ timers active-time {n} => active-time={n}
+ variance {n} => variance={n}
+ maximum-paths {n} => maximum-paths={n}
+ metric weights {a} {b} {c} {d} {e} {f} => metric-weights/K1={a} ; metric-weights/K2={b} ; metric-weights/K3={c} ; metric-weights/K4={d} ; metric-weights/K5={e} ; metric-weights/K6={f}
+ network {p} => network={p}
+ neighbor {n} => neighbor={n}
+ @for D = in | out
+  distribute-list prefix {l} $D[ {i=}] => distribute-list[interface={i}]/$D/prefix-list={l}
+  distribute-list {l} $D[ {i=}] => distribute-list[interface={i}]/$D/access-list={l}
+ @at redistribute[protocol={p}]
+  redistribute {p}[ metric {b} {d} {r} {l} {m}] => ./ ; ./metrics/bandwidth={b} ; ./metrics/delay={d} ; ./metrics/reliability={r} ; ./metrics/load={l} ; ./metrics/mtu={m}
+
+# IS-IS
+
+router isis {t}[ vrf {v=default}] => /isis/instance[area-tag={t}][vrf={v}]
+ net {n} => area-address={n}
+ is-type {l:level-1|level-1-2|level-2-only=level-2} => is-type={l}
+ no hostname dynamic => dynamic-hostname=false
+ set-overload-bit on-startup {n} => overload/on-startup={n}
+ set-overload-bit => overload/enabled=true
+ no attached-bit send => attach-send=false
+ attached-bit receive ignore => attach-receive-ignore=true
+ metric-style {s} => metric-style={s}
+ @for WORDS LEAF = advertise-high-metrics advertise-high-metrics | advertise-passive-only advertise-passive-only | purge-originator purge-originator | log-adjacency-changes log-adjacency-changes | log-pdu-drops log-pdu-drops | admin-group-send-zero admin-group-send-zero | asla-legacy-flag asla-legacy-flag | distribute~link-state distribute-link-state
+  $WORDS => $LEAF=true
+ @for W = area | domain
+  $W-password {t:clear|md5} {p}[ authenticate snp {s:send-only|validate}] => $W-password/password-type={t} ; $W-password/password={p} ; $W-password/authenticate-snp={s}
+ !lsp-timers gen-interval {g} refresh-interval {r} max-lifetime {m} => lsp/timers/level-1/generation-interval={g} ; lsp/timers/level-2/generation-interval={g} ; lsp/timers/level-1/refresh-interval={r} ; lsp/timers/level-2/refresh-interval={r} ; lsp/timers/level-1/maximum-lifetime={m} ; lsp/timers/level-2/maximum-lifetime={m}
+ @for L = level-1 | level-2
+  !lsp-timers $L gen-interval {g} refresh-interval {r} max-lifetime {m} => lsp/timers/$L/generation-interval={g} ; lsp/timers/$L/refresh-interval={r} ; lsp/timers/$L/maximum-lifetime={m}
+ @for WORDS LEAF = lsp-gen-interval generation-interval | lsp-refresh-interval refresh-interval | max-lsp-lifetime maximum-lifetime
+  ~!$WORDS {n} => lsp/timers/level-1/$LEAF={n} ; lsp/timers/level-2/$LEAF={n}
+  @for L = level-1 | level-2
+   ~$WORDS $L {n} => lsp/timers/$L/$LEAF={n}
+ !spf-interval {n} => spf/minimum-interval/level-1={n} ; spf/minimum-interval/level-2={n}
+ @for L = level-1 | level-2
+  ~spf-interval $L {n} => spf/minimum-interval/$L={n}
+ lsp-mtu {n} => lsp/mtu={n}
+ spf-delay-ietf init-delay {i} short-delay {s} long-delay {l} holddown {h} time-to-learn {t} => spf/ietf-backoff-delay/init-delay={i} ; spf/ietf-backoff-delay/short-delay={s} ; spf/ietf-backoff-delay/long-delay={l} ; spf/ietf-backoff-delay/hold-down={h} ; spf/ietf-backoff-delay/time-to-learn={t}
+ @for P = critical | high | medium
+  spf prefix-priority $P {a} => spf/prefix-priorities/$P/access-list-name={a}
+ @for T N = ipv4-mgmt ipv4-management | ipv6-unicast ipv6-unicast | ipv4-multicast ipv4-multicast | ipv6-multicast ipv6-multicast | ipv6-mgmt ipv6-management | ipv6-dstsrc ipv6-dstsrc
+  topology $T[o? overload] => multi-topology/$N ; multi-topology/$N/overload={o}
+ @for F = ipv4 | ipv6
+  @at default-information-originate/$F[level={l}]
+   default-information originate $F {l}[a? always][ metric {m}][ route-map {r}] => ./ ; ./always={a} ; ./metric={m} ; ./route-map={r}
+   ~default-information originate $F {l}[a? always] route-map {r} metric {m} => ./ ; ./always={a} ; ./metric={m} ; ./route-map={r}
+  @at redistribute/$F[protocol='table'][level={l}]/table[table={t}]
+   redistribute $F table {t} {l}[ metric {m}][ route-map {r}] => ./ ; ./metric={m} ; ./route-map={r}
+   ~redistribute $F table {t} {l} route-map {r} metric {m} => ./ ; ./metric={m} ; ./route-map={r}
+  @at redistribute/$F[protocol={p}][level={l}]
+   redistribute $F {p} {l}[ metric {m}][ route-map {r}] => ./ ; ./metric={m} ; ./route-map={r}
+   ~redistribute $F {p} {l} route-map {r} metric {m} => ./ ; ./metric={m} ; ./route-map={r}
+ mpls-te on => mpls-te
+ mpls-te router-address {a:ip4} => mpls-te/router-address={a}
+ mpls-te router-address ipv6 {a:ip6} => mpls-te/router-address-v6={a}
+ mpls-te export => mpls-te/export=true
+ mpls ldp-sync holddown {n} => mpls/ldp-sync/holddown={n}
+ mpls ldp-sync => mpls/ldp-sync
+ segment-routing on => segment-routing/enabled=true
+ segment-routing global-block {a} {b} local-block {c} {d} => segment-routing/label-blocks/srlb/lower-bound={c} ; segment-routing/label-blocks/srlb/upper-bound={d} ; segment-routing/label-blocks/srgb/lower-bound={a} ; segment-routing/label-blocks/srgb/upper-bound={b}
+ segment-routing global-block {a} {b} => segment-routing/label-blocks/srgb/lower-bound={a} ; segment-routing/label-blocks/srgb/upper-bound={b}
+ segment-routing node-msd {n} => segment-routing/msd/node-msd={n}
+ @for WORDS BASE = {p} prefix-sid-map/prefix-sid[prefix={p}] | {p}~algorithm~{a} algorithm-prefix-sids/algorithm-prefix-sid[prefix={p}][algo={a}]
+  @at segment-routing/$BASE
+   segment-routing prefix $WORDS {k:absolute|index} {v}[ {h:no-php-flag=no-php|explicit-null}][f? n-flag-clear] => ./ ; ./sid-value-type={k} ; ./sid-value={v} ; ./last-hop-behavior={h} ; ./n-flag-clear={f}
+ segment-routing srv6 => segment-routing-srv6
+  locator {l} => locator={l}
+  interface {i} => interface={i}
+  node-msd => msd/node-msd
+   @for W = max-segs-left | max-end-pop | max-h-encaps | max-end-d
+    $W {n} => $W={n}
+ @for WORDS MEANS = priority-limit~{p} priority-limit={p} | load-sharing~disable load-sharing=false | lfa~tiebreaker~{t}~index~{i} tiebreaker[index={i}][type={t}]
+  !fast-reroute $WORDS => fast-reroute/level-1/lfa/$MEANS ; fast-reroute/level-2/lfa/$MEANS
+  @for L = level-1 | level-2
+   ~fast-reroute $WORDS $L => fast-reroute/$L/lfa/$MEANS
+ !fast-reroute remote-lfa prefix-list {n} => fast-reroute/level-1/remote-lfa/prefix-list={n} ; fast-reroute/level-2/remote-lfa/prefix-list={n}
+ @for L = level-1 | level-2
+  ~fast-reroute remote-lfa prefix-list {n} $L => fast-reroute/$L/remote-lfa/prefix-list={n}
+ flex-algo {a} => flex-algos/flex-algo[flex-algo={a}]
+  advertise-definition => advertise-definition=true
+  priority {n} => priority={n}
+  metric-type {t:igp|te=te-default|delay=min-uni-link-delay} => metric-type={t}
+  prefix-metric => prefix-metric=true
+  @for W = sr-mpls | srv6 | ip
+   dataplane $W => dplane-$W=true
+  affinity include-any {n...} => affinity-include-anies/affinity-include-any*={n}
+  affinity include-all {n...} => affinity-include-alls/affinity-include-all*={n}
+  affinity exclude-any {n...} => affinity-exclude-anies/affinity-exclude-any*={n}
+
+# Multicast
+
+@for NAME T M ANY = pim ipv4 pfx4 0.0.0.0 | pim6 ipv6 pfx6 ::
+ router $NAME[ vrf {v=default}] => /routing/control-plane-protocols/control-plane-protocol[type='frr-pim:pimd'][name='pim'][vrf={v}]/pim/address-family[address-family='frr-routing:$T']
+  rp keep-alive-timer {n} => rp-keep-alive-timer={n}
+  rp {a} prefix-list {l} => rp/static-rp/rp-list[rp-address={a}]/prefix-list={l}
+  rp {a} {g} => rp/static-rp/rp-list[rp-address={a}]/group-list={g}
+  keep-alive-timer {n} => keep-alive-timer={n}
+  @for LEAF = register-suppress-time | join-prune-interval | packets
+   $LEAF {n} => /frr-pim:pim/address-family[address-family='frr-routing:$T']/$LEAF={n}
+  register-accept-list {l} => register-accept-list={l}
+  ssm prefix-list {l} => ssm-prefix-list={l}
+  dm prefix-list {l} => dm-prefix-list={l}
+  join-filter route-map {r} => pim-join-route-map={r}
+  spt-switchover infinity-and-beyond[ prefix-list {l}] => spt-switchover/spt-action='PIM_SPT_INFINITY' ; spt-switchover/spt-infinity-prefix-list={l}
+  ecmp rebalance => ecmp=true ; ecmp-rebalance=true
+  ecmp => ecmp=true
+  ssmpingd[ {a=$ANY}] => ssm-pingd-source-ip={a}
+  rpf-lookup-mode {m}[ group-list {g=}][ source-list {s=}] => mcast-rpf-lookup[group-list={g}][source-list={s}]/mode={m}
+  @if $NAME in pim6
+   embedded-rp group-list {l} => rp/embedded-rp/group-list={l}
+   embedded-rp limit {n} => rp/embedded-rp/maximum-rps={n}
+   embedded-rp => rp/embedded-rp/enable=true
+  @if $NAME in pim
+   no send-v6-secondary => send-v6-secondary=false
+   no autorp discovery => rp/auto-rp/discovery-enabled=false
+   autorp announce {a:ip4} group-list {l} => rp/auto-rp/candidate-rp-list[rp-address={a}]/prefix-list={l}
+   autorp announce {a:ip4} {g:pfx4} => rp/auto-rp/candidate-rp-list[rp-address={a}]/group={g}
+   autorp announce[ interval {i}][ scope {s}][ holdtime {h}] => rp/auto-rp/announce-interval={i} ; rp/auto-rp/announce-scope={s} ; rp/auto-rp/announce-holdtime={h}
+   @at rp/auto-rp/mapping-agent
+    autorp send-rp-discovery source address {a} => ./address={a} ; ./send-rp-discovery=true
+    autorp send-rp-discovery source interface {i} => ./interface={i} ; ./send-rp-discovery=true
+    autorp send-rp-discovery source any => ./if-any=true ; ./send-rp-discovery=true
+    ~autorp send-rp-discovery source loopback => ./if-loopback=true ; ./send-rp-discovery=true
+    autorp send-rp-discovery => ./if-loopback=true ; ./send-rp-discovery=true
+    autorp send-rp-discovery[ interval {i}][ scope {s}][ holdtime {h}] => ./discovery-interval={i} ; ./discovery-scope={s} ; ./discovery-holdtime={h}
+   @at msdp-peer[peer-ip={p}]
+    msdp peer {p} source {s}[ as {n}] => ./source-ip={s} ; ./as={n}
+    msdp peer {p} password {k} => ./authentication-type='MD5' ; ./authentication-key={k}
+    msdp peer {p} sa-filter {l} in => ./sa-filter-in={l}
+    msdp peer {p} sa-filter {l} out => ./sa-filter-out={l}
+    msdp peer {p} sa-limit {n} => ./sa-limit={n}
+   msdp originator-id {a} => msdp/originator-id={a}
+   msdp timers {k} {h}[ {r=30}] => msdp/keep-alive={k} ; msdp/hold-time={h} ; msdp/connection-retry={r}
+   msdp log neighbor-events => msdp/log-neighbor-events=true
+   msdp log sa-events => msdp/log-sa-events=true
+   msdp shutdown => msdp/shutdown=true
+   msdp mesh-group {n} source {a} => msdp-mesh-groups[name={n}]/source={a}
+   msdp mesh-group {n} member {a} => msdp-mesh-groups[name={n}]/members[address={a}]
+  bsr candidate-rp group {g} => rp/candidate-rp/group-list={g}
+  @at rp/candidate-rp
+   @for WORDS LEAF = address~{a} address={a} | interface~{a} interface={a} | any if-any=true
+    bsr candidate-rp[ priority {p}][ interval {i}] source $WORDS => ./ ; ./$LEAF ; ./rp-priority={p} ; ./advertisement-interval={i}
+   bsr candidate-rp[ priority {p}][ interval {i}] => ./ ; ./if-loopback=true ; ./rp-priority={p} ; ./advertisement-interval={i}
+  @at rp/candidate-bsr
+   @for WORDS LEAF = address~{a} address={a} | interface~{a} interface={a} | any if-any=true
+    bsr candidate-bsr[ priority {p}] source $WORDS => ./ ; ./$LEAF ; ./bsr-priority={p}
+   bsr candidate-bsr[ priority {p}] => ./ ; ./if-loopback=true ; ./bsr-priority={p}
