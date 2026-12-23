@@ -11,7 +11,7 @@ use igp::mib::Mib;
 use igp::rt::{self, Handle};
 use igp::sock::IsisSocket;
 use igp::timer::Ms;
-use ldp_api::LdpSync;
+use ldp_api::{Asking, LdpSync, RemoteLabels, Tunnel};
 use module_api::{Command, ConfigLine, Context, Instance, Module, Section};
 use rib_api::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -108,6 +108,13 @@ impl Protocol for Variant {
             ctx.services().watch::<dyn LdpSync>(move |s| {
                 let _ = l.post(|p: &mut Proc, now| p.ldp_gone(now));
                 let sink = l.clone();
+                let asking = s.as_ref().map(|s| {
+                    let sink = l.clone();
+                    s.remote_labels(Box::new(move |t, x| {
+                        let _ = sink.post(move |p: &mut Proc, now| p.ldp_labels(t, x, now));
+                    }))
+                });
+                let _ = l.post(|p: &mut Proc, _| p.set_ldp(asking));
                 let w = s.map(|s| {
                     s.watch(Box::new(move |i, up| {
                         let _ = sink.post(move |p: &mut Proc, now| p.ldp_sync(i, up, now));
@@ -212,6 +219,10 @@ pub struct Proc {
     bfd: BfdSessions,
     /// Interfaces on which LDP is ready.
     synced: BTreeSet<u32>,
+    /// For labels of distant routers: LDP, what each area wants, and what is known.
+    ldp: Option<Box<dyn Asking>>,
+    wanted: BTreeMap<(String, String), BTreeSet<Tunnel>>,
+    remote: BTreeMap<Tunnel, RemoteLabels>,
     buf: Vec<u8>,
     /// After a restart: when the RIB may forget what is still missing. IS-IS itself
     /// has no graceful restart, as in FRR.
@@ -230,7 +241,7 @@ impl Proc {
         rib.subscribe(Subscription { interfaces: true, vrfs: true, ..Default::default() }).map_err(io::Error::other)?;
         Ok(Proc {
             fabric, hostname: system_name(), rib, handle, wall: 0, links: BTreeMap::new(), vrfs: BTreeMap::new(), confs: vec![], members: vec![],
-            subscribed: BTreeSet::new(), bfd: BfdSessions::default(), synced: BTreeSet::new(), buf: vec![0; 65536],
+            subscribed: BTreeSet::new(), bfd: BfdSessions::default(), synced: BTreeSet::new(), ldp: None, wanted: BTreeMap::new(), remote: BTreeMap::new(), buf: vec![0; 65536],
             again: ctx.restarted(), sweep: None,
         })
     }
@@ -254,6 +265,9 @@ impl Proc {
             m.e.installed.keys().for_each(|p| b.withdraw(*p));
             let _ = self.rib.submit(b);
             let _ = self.rib.set_labels(m.e.sr.labels.keys().map(|l| (*l, None)).collect());
+            if self.wanted.remove(&m.name).is_some() {
+                self.ask_ldp();
+            }
             for (a, n) in m.e.sr.blocks.all() {
                 let _ = self.rib.release_labels(*a, *n);
             }
@@ -319,6 +333,14 @@ impl Proc {
                     let _ = self.rib.release_labels(a, n);
                 }
                 Out::Trap(t) => module_api::snmp::trap(t),
+                // LDP runs in the default VRF only.
+                Out::Remote(want) if m.e.vrf == VrfId::DEFAULT => {
+                    for t in &want {
+                        m.e.remote_labels(*t, self.remote.get(t).cloned());
+                    }
+                    self.wanted.insert(m.name.clone(), want);
+                    self.ask_ldp();
+                }
                 Out::Remote(_) => {}
                 Out::Labels(l) => {
                     let _ = self.rib.set_labels(l);
@@ -375,7 +397,41 @@ impl Proc {
         }
     }
 
+    fn set_ldp(&mut self, l: Option<Box<dyn Asking>>) {
+        self.ldp = l;
+        self.ask_ldp();
+    }
+
+    /// Tell LDP which labels of distant routers we need.
+    fn ask_ldp(&mut self) {
+        let all: BTreeSet<Tunnel> = self.wanted.values().flatten().copied().collect();
+        self.remote.retain(|t, _| all.contains(t));
+        if let Some(l) = &self.ldp {
+            l.want(all);
+        }
+    }
+
+    fn ldp_labels(&mut self, t: Tunnel, l: Option<RemoteLabels>, now: Ms) {
+        if !self.wanted.values().any(|w| w.contains(&t)) {
+            return;
+        }
+        match &l {
+            Some(l) => drop(self.remote.insert(t, l.clone())),
+            None => drop(self.remote.remove(&t)),
+        }
+        for m in self.members.iter_mut().filter(|m| m.e.vrf == VrfId::DEFAULT) {
+            m.e.now = now;
+            m.e.remote_labels(t, l.clone());
+        }
+    }
+
     fn ldp_gone(&mut self, now: Ms) {
+        self.ldp = None;
+        self.remote.clear();
+        for m in &mut self.members {
+            m.e.now = now;
+            m.e.remote_reset();
+        }
         for i in std::mem::take(&mut self.synced) {
             self.ldp_sync(i, false, now);
         }

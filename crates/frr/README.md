@@ -54,6 +54,19 @@ telnet 不加密，不要在不可信的网络上开放。
 
 OSPF、OSPFv3、IS-IS 提供 OSPF-MIB、OSPFV3-MIB、ISIS-MIB 及其通知，只显示默认 VRF 的第一个实例，与 FRR 相同。对比脚本为 `tools/interop_snmp.py`，其中列出了有意与 FRR 不同之处。
 
+## 快速重路由
+
+| 协议 | 配置 | 备份路径 |
+|---|---|---|
+| IS-IS | `isis fast-reroute lfa` | 相邻路由器（RFC 5286） |
+| IS-IS | `isis fast-reroute remote-lfa tunnel mpls-ldp` | 经 LDP 隧道到远处的路由器（RFC 7490），LDP 自动与它建立定向会话；对方需配置 `discovery targeted-hello accept` |
+| IS-IS | `isis fast-reroute ti-lfa [node-protection [link-fallback]]` | 经 SR-MPLS 段（RFC 9855） |
+| OSPFv2 | `fast-reroute ti-lfa [node-protection]` | 同上；没有节点保护路径的目的地改用链路保护 |
+
+备份下一跳预先装入 RIB，接口断开或邻居失效时立即改用，不等 SPF 计算。`show ip route` 中标为 `backup`，IS-IS 另有 `show isis route backup` 和 `show isis fast-reroute summary`。
+
+`tools/interop_lfa.py` 在与 FRR 混合的组网中断开链路并检查丢包（需要带 MPLS 的内核，见 `tools/vm.sh`）。FRR 10.7.1 自身的问题不计入结果：使用远程 LFA 时，断链后其 isisd 会崩溃；其 ospfd 在拓扑变化后丢失备份路径的标签。
+
 ## 只检查，不生效
 
 `configure private` 里的 `commit check`、`configuration check FILE` 和 `frr -C` 另起一个进程，在独立的网络命名空间里运行全部模块并应用这份配置，因此每条语句由真正执行它的代码判断，进程结束后不留痕迹。命名空间里没有真实的接口和邻居，只在运行时才能发现的问题（例如端口被占用）查不出来。
