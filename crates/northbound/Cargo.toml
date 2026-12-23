@@ -1,0 +1,17 @@
+[package]
+name = "northbound"
+description = "The configuration and the state as YANG data, for NETCONF and gRPC"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+yang5 = { version = "0.8", features = ["bundled"] }
+roxmltree = "0.21"
+libc = "0.2"
+serde_json = "1"
+prost = "0.14"
+tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "router"] }
+tonic-prost = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "net"] }
+tokio-stream = { version = "0.1", features = ["net"] }

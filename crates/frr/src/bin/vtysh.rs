@@ -3,15 +3,19 @@
 use frr::edit::Editor;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
 Usage: vtysh [-s SOCKET] [-c COMMAND]... [-f FILE] [-b]
+       vtysh [-s SOCKET] --netconf
 
   -c COMMAND  run commands one after the other, then exit
   -f FILE     apply a file of configuration statements together, then exit
   -b          the same with the startup configuration
   -s SOCKET   default /run/frr/vtysh.sock
+  --netconf   connect standard input and output to NETCONF, for sshd_config:
+              Subsystem netconf /usr/bin/vtysh --netconf
 
 Without -c, -f or -b, commands are read from the terminal or standard input.
 Tab completes, ? shows what can follow.";
@@ -52,7 +56,7 @@ impl Server {
 
 fn main() -> ExitCode {
     let mut socket = "/run/frr/vtysh.sock".to_string();
-    let (mut commands, mut file, mut boot) = (vec![], None, false);
+    let (mut commands, mut file, mut boot, mut netconf) = (vec![], None, false, false);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let v = if matches!(a.as_str(), "-s" | "-c" | "-f") { args.next() } else { None };
@@ -62,11 +66,22 @@ fn main() -> ExitCode {
             ("-c", Some(v)) => commands.extend(v.lines().map(str::to_string)),
             ("-f", Some(v)) => file = Some(v),
             ("-b", _) => boot = true,
+            ("--netconf", _) => netconf = true,
             _ => {
                 eprintln!("{USAGE}");
                 return ExitCode::from(if a == "-h" || a == "--help" { 0 } else { 2 });
             }
         }
+    }
+    if netconf {
+        let p = netconf_socket(&socket);
+        return match bridge(&p) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("vtysh: {}: {e}; frr has to run with -M netconf", p.display());
+                ExitCode::FAILURE
+            }
+        };
     }
     let run = || -> io::Result<bool> {
         let tx = UnixStream::connect(&socket)?;
@@ -94,6 +109,33 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("vtysh: {socket}: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// In the directory that `frr` uses with the same `-s`, or next to the socket.
+fn netconf_socket(vtysh: &str) -> PathBuf {
+    let p = Path::new(vtysh);
+    let own = p.with_extension("d").join("netconf.sock");
+    if own.exists() { own } else { p.with_file_name("netconf.sock") }
+}
+
+/// Until the server ends the connection. The end of the input ends it too.
+fn bridge(p: &Path) -> io::Result<()> {
+    let s = UnixStream::connect(p)?;
+    let mut to = s.try_clone()?;
+    std::thread::spawn(move || {
+        let _ = io::copy(&mut io::stdin().lock(), &mut to);
+        let _ = to.shutdown(std::net::Shutdown::Write);
+    });
+    let mut s = &s;
+    let mut out = io::stdout().lock();
+    let mut b = vec![0; 1 << 16];
+    loop {
+        match s.read(&mut b)? {
+            0 => return Ok(()),
+            // At once, since a message does not end with a line.
+            n => out.write_all(&b[..n]).and_then(|_| out.flush())?,
         }
     }
 }

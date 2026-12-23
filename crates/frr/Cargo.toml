@@ -22,12 +22,14 @@ frr-pim = { path = "../frr-pim" }
 nhrp = { path = "../nhrp" }
 eigrp = { path = "../eigrp" }
 babel = { path = "../babel" }
+northbound = { path = "../northbound" }
 libc = "0.2"
 regex = "1"
 mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 testnet = { path = "../testnet" }
+tokio = { version = "1", features = ["rt"] }
 
 [[bin]]
 name = "frr"
