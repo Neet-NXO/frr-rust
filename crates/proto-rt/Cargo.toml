@@ -1,0 +1,16 @@
+[package]
+name = "proto-rt"
+description = "What the smaller routing protocols share: event loop, timers, sockets, key chains"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+module-api = { path = "../module-api" }
+rib-api = { path = "../rib-api" }
+libc = "0.2"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+serde_json = "1"

@@ -1,0 +1,17 @@
+[package]
+name = "rip"
+description = "RIP (RFC 1058, 2453, 2082) and RIPng (RFC 2080)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+bfd-api = { path = "../bfd-api" }
+filter = { path = "../filter" }
+module-api = { path = "../module-api" }
+proto-rt = { path = "../proto-rt" }
+rib-api = { path = "../rib-api" }
+
+[dev-dependencies]
+bfd = { path = "../bfd" }
+testnet = { path = "../testnet" }
