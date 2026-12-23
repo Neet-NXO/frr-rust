@@ -228,6 +228,14 @@ fn unmapped(a: IpAddr) -> IpAddr {
     }
 }
 
+/// Routes within a link or this host are not redistributed.
+fn concerns_others(p: &Prefix) -> bool {
+    match p.addr() {
+        IpAddr::V4(a) => !(a.is_loopback() || a.is_multicast() || a.is_link_local()),
+        IpAddr::V6(a) => !(a.is_loopback() || a.segments()[0] & 0xffc0 == 0xfe80),
+    }
+}
+
 /// What to do with an incoming label.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lfe {
@@ -524,7 +532,7 @@ impl Core {
             *slot |= QUEUED;
             q.push(p);
         }
-        if self.redist_mask != 0 && vrf < INTERNAL {
+        if self.redist_mask != 0 && vrf < INTERNAL && concerns_others(&p) {
             let wanted = |k: &PathKey| self.redist_mask & 1 << k.proto as u32 != 0;
             if let Some(b) = before.filter(|b| wanted(b) && after.map(|a| a.proto) != Some(b.proto)) {
                 self.redist.push((VrfId(vrf), RedistributedRoute { prefix: p, proto: b.proto, route: None }));
@@ -1875,7 +1883,7 @@ impl Rib {
         let mut out = vec![];
         for v in self.vrfs.values().filter(|v| v.id < INTERNAL) {
             v.table.for_each(|p, slot| {
-                if let Some(k) = self.core.best(slot, Group::active).filter(|k| protos.contains(&k.proto)) {
+                if let Some(k) = self.core.best(slot, Group::active).filter(|k| protos.contains(&k.proto) && concerns_others(&p)) {
                     let r = RedistributedRoute { prefix: p, proto: k.proto, route: Some(self.core.attrs(&k)) };
                     out.push((VrfId(v.id), r));
                 }

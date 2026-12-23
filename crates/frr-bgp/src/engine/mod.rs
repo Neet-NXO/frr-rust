@@ -2314,7 +2314,9 @@ impl Engine {
                 h.vrf = h.vrf.or(Some(self.insts[i].vrf));
             }
         }
-        let mut r = RouteAttrs::new(NextHopGroup::new(hops, multihop), dist);
+        // A segment need not be on the link, wherever the neighbour is.
+        let recursive = multihop || hops.iter().any(|h| matches!(h.encap, rib_api::Encap::Srv6(_)));
+        let mut r = RouteAttrs::new(NextHopGroup::new(hops, recursive), dist);
         r.metric = if a.has(attr::F_MED) { a.med } else { 0 };
         r.tag = a.x().tag;
         Some((r, table))
