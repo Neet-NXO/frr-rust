@@ -5,13 +5,13 @@
 //! it wait instead of being refused.
 
 use crate::host::{delay, notify};
-use crate::server;
+use crate::{server, telnet};
 use module_api::{error, info, warn};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
+use std::net::{SocketAddr, TcpListener};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::net::UnixListener;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -57,14 +57,14 @@ impl Env {
         self.run_dir.join(format!("{name}.sock"))
     }
     /// The listening socket that the main process has made. Can be taken once.
-    pub fn listener(&self, name: &str) -> Option<UnixListener> {
+    pub fn listener<T: From<OwnedFd>>(&self, name: &str) -> Option<T> {
         let v = format!("FRR_FD_{name}");
         let fd = std::env::var(&v).ok()?.parse().ok()?;
         // SAFETY: only the main thread runs yet. The descriptor was made for us.
         unsafe {
             std::env::remove_var(&v);
             libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            Some(UnixListener::from(OwnedFd::from_raw_fd(fd)))
+            Some(T::from(OwnedFd::from_raw_fd(fd)))
         }
     }
 }
@@ -108,7 +108,7 @@ pub fn next_signal(wait: Option<Duration>) -> Option<i32> {
 
 struct Proc {
     name: String,
-    sockets: Vec<(String, UnixListener)>,
+    sockets: Vec<(String, OwnedFd)>,
     pid: Option<i32>,
     started: Instant,
     failures: u32,
@@ -122,6 +122,8 @@ pub struct Guard {
     pub args: Vec<OsString>,
     /// The command line's socket.
     pub vtysh: PathBuf,
+    /// Where the command line answers to telnet.
+    pub telnet: Vec<SocketAddr>,
     /// Modules that have a process, in the order in which they start.
     pub modules: Vec<String>,
     /// Socket name and the module that listens on it.
@@ -180,13 +182,16 @@ impl Guard {
         let _ = std::fs::remove_file(self.run_dir.join(crate::host::CONFIRM));
         let mut procs = vec![];
         for name in [MGMT.to_string()].iter().chain(&self.modules) {
-            let mut sockets = vec![];
+            let mut sockets: Vec<(String, OwnedFd)> = vec![];
             if name == MGMT {
-                sockets.push(("vtysh".into(), server::bind(&self.vtysh, true)?));
-                sockets.push((MGMT.into(), server::bind(&self.run_dir.join("mgmt.sock"), false)?));
+                sockets.push(("vtysh".into(), server::bind(&self.vtysh, true)?.into()));
+                sockets.push((MGMT.into(), server::bind(&self.run_dir.join("mgmt.sock"), false)?.into()));
+                for (i, a) in self.telnet.iter().enumerate() {
+                    sockets.push((telnet::socket(i), TcpListener::bind(a).map_err(|e| format!("{a}: {e}"))?.into()));
+                }
             }
             for (s, _) in self.services.iter().filter(|s| s.1 == *name) {
-                sockets.push((s.clone(), server::bind(&self.run_dir.join(format!("{s}.sock")), false)?));
+                sockets.push((s.clone(), server::bind(&self.run_dir.join(format!("{s}.sock")), false)?.into()));
             }
             procs.push(Proc { name: name.clone(), sockets, pid: None, started: Instant::now(), failures: 0, restarted: false, start_at: Some(Instant::now()) });
         }
