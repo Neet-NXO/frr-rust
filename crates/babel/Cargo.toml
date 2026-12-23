@@ -1,0 +1,15 @@
+[package]
+name = "babel"
+description = "The Babel routing protocol (RFC 8966)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+module-api = { path = "../module-api" }
+proto-rt = { path = "../proto-rt" }
+filter = { path = "../filter" }
+rib-api = { path = "../rib-api" }
+
+[dev-dependencies]
+testnet = { path = "../testnet" }
