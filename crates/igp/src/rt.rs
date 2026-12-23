@@ -99,40 +99,33 @@ impl<E: Engine> Handle<E> {
 /// A running engine. Dropping it stops the thread and waits for it.
 pub struct Running<E: Engine> {
     handle: Handle<E>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    done: Receiver<()>,
 }
 
 impl<E: Engine> Running<E> {
     /// Two steps, because an engine's RIB client wants the handle for its events.
-    pub fn start(name: &str, make: impl FnOnce(Handle<E>) -> io::Result<E>) -> io::Result<Running<E>> {
+    pub fn start(ctx: &module_api::Context, name: &str, make: impl FnOnce(Handle<E>) -> io::Result<E>) -> io::Result<Running<E>> {
         let (tx, rx) = channel();
         let handle = Handle { tx, wake: Arc::new(Wake::new()?) };
         let engine = make(handle.clone())?;
         let wake = handle.wake.clone();
-        let label = name.to_string();
-        let thread = std::thread::Builder::new().name(name.into()).spawn(move || {
-            // A defect in one protocol must not take the others down.
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(engine, rx, &wake)));
-            if r.is_err() {
-                eprintln!("{label}: stopped by an internal error");
-            }
+        let (alive, done) = channel();
+        ctx.spawn(name, move || {
+            let _alive = alive;
+            run(engine, rx, &wake);
         })?;
-        Ok(Running { handle, thread: Some(thread) })
+        Ok(Running { handle, done })
     }
-    pub fn handle(&self) -> Handle<E> {
-        self.handle.clone()
-    }
-    pub fn is_alive(&self) -> bool {
-        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    pub fn handle(&self) -> &Handle<E> {
+        &self.handle
     }
 }
 
 impl<E: Engine> Drop for Running<E> {
     fn drop(&mut self) {
         let _ = self.handle.send(Msg::Stop);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        // Ends when the thread does, also by a panic.
+        let _ = self.done.recv_timeout(std::time::Duration::from_secs(3));
     }
 }
 

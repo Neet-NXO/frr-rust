@@ -14,8 +14,6 @@ pub struct Node {
 
 /// What an edit needs to know about the commands.
 pub struct Schema {
-    /// Lines that open a section, as leading words.
-    pub sections: &'static [&'static str],
     /// `ip ospf cost`: a second value replaces the first. `%` is any word that
     /// belongs to the name rather than to the value: `ip prefix-list % seq %`.
     /// Lines that match nothing here are their own name.
@@ -24,101 +22,53 @@ pub struct Schema {
     pub negative: &'static [&'static str],
 }
 
-fn words(s: &str) -> Vec<&str> {
+pub fn words(s: &str) -> Vec<&str> {
     s.split_whitespace().collect()
 }
 
-fn matches(pat: &str, w: &[&str]) -> Option<usize> {
+/// The number of words a pattern takes at the start of `w`, if it fits.
+pub fn matches(pat: &str, w: &[&str]) -> Option<usize> {
     let mut n = 0;
     for p in pat.split(' ') {
-        if p != "%" && w.get(n) != Some(&p) || w.len() <= n {
-            return None;
+        match w.get(n) {
+            Some(x) if p == "%" || p == *x => n += 1,
+            _ => return None,
         }
-        n += 1;
     }
     Some(n)
 }
 
-/// A configuration, or the part of it below one section.
+/// A configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tree(pub Vec<Node>);
 
-/// The sections a session has entered.
-#[derive(Clone, Debug, Default)]
-pub struct Context(Vec<String>);
-
-impl Context {
-    pub fn path(&self) -> &[String] {
-        &self.0
-    }
-}
-
 impl Schema {
-    fn is_section(&self, line: &str) -> bool {
-        let w = words(line);
-        w[0] != "no" && self.sections.iter().any(|s| matches(s, &w).is_some())
-    }
-
     /// The part of a line that names the setting.
     fn key<'a>(&self, w: &[&'a str]) -> Vec<&'a str> {
-        let n = self.single.iter().filter_map(|p| matches(p, w)).max();
         // An interface is known by its name alone, whatever its VRF.
-        let n = n.or((w[0] == "interface").then_some(2));
-        w[..n.unwrap_or(w.len()).min(w.len())].to_vec()
+        let n = if w.len() > 1 && w[0] == "interface" { Some(2) } else { self.single.iter().filter_map(|p| matches(p, w)).max() };
+        w[..n.unwrap_or(w.len())].to_vec()
     }
 
-    /// Apply one line. Returns whether the tree changed.
-    pub fn edit(&self, t: &mut Tree, cx: &mut Context, line: &str) -> bool {
-        let line = line.trim();
+    /// Apply one line inside the sections of `path`. Returns whether the tree changed.
+    pub fn edit(&self, t: &mut Tree, path: &[&str], line: &str) -> bool {
         let w = words(line);
-        if w.is_empty() || line.starts_with('!') || line.starts_with('#') {
+        if w.is_empty() {
             return false;
         }
-        match w[0] {
-            "end" => {
-                cx.0.clear();
-                return false;
-            }
-            "exit" | "quit" => {
-                cx.0.pop();
-                return false;
-            }
-            x if x.starts_with("exit-") => {
-                cx.0.pop();
-                return false;
-            }
-            _ => {}
-        }
-        let norm = w.join(" ");
-        if self.is_section(&norm) {
-            // Sections stand at the top, except for the ones inside others.
-            let nested = !cx.0.is_empty()
-                && (w[0] == "key" && w[1] != "chain" || w[0] == "address-family" || w[0] == "segment-routing"
-                    || w[0] == "srv6" || w[0] == "locator" || w[0] == "flex-algo");
-            if !nested {
-                cx.0.clear();
-            } else {
-                // A sibling of an open section of the same kind.
-                while cx.0.last().is_some_and(|l| l.split(' ').next() == Some(w[0])) {
-                    cx.0.pop();
-                }
-            }
-            let kids = Self::at(&mut t.0, &cx.0);
-            let key = self.key(&w);
-            let new = match kids.iter_mut().find(|n| self.is_section(&n.line) && self.key(&words(&n.line)) == key) {
-                Some(n) => {
-                    cx.0.push(n.line.clone());
-                    false
-                }
+        let mut kids = &mut t.0;
+        for p in path {
+            let key = self.key(&words(p));
+            let i = match kids.iter().position(|n| self.key(&words(&n.line)) == key) {
+                Some(i) => i,
                 None => {
-                    kids.push(Node { line: norm.clone(), kids: vec![] });
-                    cx.0.push(norm);
-                    true
+                    kids.push(Node { line: p.to_string(), kids: vec![] });
+                    kids.len() - 1
                 }
             };
-            return new;
+            kids = &mut kids[i].kids;
         }
-        let kids = Self::at(&mut t.0, &cx.0);
+        let norm = w.join(" ");
         if w[0] == "no" && w.len() > 1 {
             let rest = &w[1..];
             let old = kids.clone();
@@ -136,8 +86,9 @@ impl Schema {
         if self.negative.iter().any(|p| matches(p, &w).is_some()) {
             kids.retain(|n| words(&n.line)[..] != [&["no"], &w[..]].concat()[..]);
         }
-        match kids.iter_mut().find(|n| n.kids.is_empty() && self.key(&words(&n.line)) == key) {
-            Some(n) if n.line == norm => false,
+        match kids.iter_mut().find(|n| self.key(&words(&n.line)) == key) {
+            // The opening of a section that exists keeps its form.
+            Some(n) if n.line == norm || !n.kids.is_empty() || w[0] == "interface" => false,
             Some(n) => {
                 n.line = norm;
                 true
@@ -149,25 +100,11 @@ impl Schema {
         }
     }
 
-    fn at<'a>(mut kids: &'a mut Vec<Node>, path: &[String]) -> &'a mut Vec<Node> {
-        for p in path {
-            let i = match kids.iter().position(|n| n.line == *p) {
-                Some(i) => i,
-                None => {
-                    kids.push(Node { line: p.clone(), kids: vec![] });
-                    kids.len() - 1
-                }
-            };
-            kids = &mut kids[i].kids;
-        }
-        kids
-    }
-
     pub fn parse(&self, text: &str) -> Tree {
         let mut t = Tree::default();
-        let mut cx = Context::default();
-        for l in text.lines() {
-            self.edit(&mut t, &mut cx, l);
+        for l in module_api::config::parse(text) {
+            let path: Vec<&str> = l.path.iter().map(|p| &*p.1).collect();
+            self.edit(&mut t, &path, &l.line);
         }
         t
     }
@@ -217,7 +154,6 @@ pub fn dotted(s: &str) -> Result<u32, String> {
 mod tests {
     use super::*;
     const S: Schema = Schema {
-        sections: &["interface", "router ospf", "key chain", "key"],
         single: &["ip ospf cost", "area % range %", "key-string"],
         negative: &["capability opaque"],
     };
@@ -231,27 +167,21 @@ mod tests {
         assert_eq!(t.0.len(), 3);
         assert_eq!(t.0[2].kids.len(), 2);
         assert_eq!(t.0[2].kids[1].kids[0].line, "key-string y");
-        let mut cx = Context::default();
-        assert!(!S.edit(&mut t, &mut cx, "interface eth0"));
-        assert!(S.edit(&mut t, &mut cx, "ip ospf cost 7"));
+        assert!(!S.edit(&mut t, &[], "interface eth0"));
+        let i = &["interface eth0"];
+        assert!(S.edit(&mut t, i, "ip ospf cost 7"));
         assert_eq!(t.0[0].kids, [Node { line: "ip ospf cost 7".into(), kids: vec![] }]);
-        assert!(S.edit(&mut t, &mut cx, "no ip ospf cost"));
+        assert!(S.edit(&mut t, i, "no ip ospf cost"));
         assert!(t.0[0].kids.is_empty());
-        S.edit(&mut t, &mut cx, "router ospf");
-        assert!(S.edit(&mut t, &mut cx, "no area 0 range 10.0.0.0/8"));
-        assert!(S.edit(&mut t, &mut cx, "no capability opaque"));
+        let o = &["router ospf"];
+        assert!(S.edit(&mut t, o, "no area 0 range 10.0.0.0/8"));
+        assert!(S.edit(&mut t, o, "no capability opaque"));
         assert_eq!(t.0[1].kids[0].line, "no capability opaque");
-        S.edit(&mut t, &mut cx, "capability opaque");
+        S.edit(&mut t, o, "capability opaque");
         assert_eq!(t.0[1].kids[0].line, "capability opaque");
         let r = t.render();
         assert_eq!(S.parse(&r), t);
-    }
-
-    #[test]
-    fn remove_section() {
-        let mut t = S.parse("router ospf\n area 0\n");
-        let mut cx = Context::default();
-        assert!(S.edit(&mut t, &mut cx, "no router ospf"));
-        assert!(t.0.is_empty());
+        assert!(S.edit(&mut t, &[], "no router ospf"));
+        assert_eq!(t.0.len(), 2);
     }
 }

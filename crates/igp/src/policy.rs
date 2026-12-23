@@ -120,7 +120,6 @@ impl Route<'_> {
 }
 
 /// Lines that belong to this module, for the protocols' schemas.
-pub const SECTIONS: &[&str] = &["route-map", "key chain", "key"];
 pub const SINGLE: &[&str] = &[
     "ip prefix-list % seq %", "ipv6 prefix-list % seq %", "ip prefix-list % description", "access-list % seq %",
     "ipv6 access-list % seq %", "route-map % % %",
@@ -434,7 +433,7 @@ fn lifetime(w: &[&str]) -> Option<crate::auth::Lifetime> {
 mod tests {
     use super::*;
     use crate::cfg::Schema;
-    const S: Schema = Schema { sections: SECTIONS, single: SINGLE, negative: &[] };
+    const S: Schema = Schema { single: SINGLE, negative: &[] };
 
     #[test]
     fn route_map() {

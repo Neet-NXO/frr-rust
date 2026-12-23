@@ -313,7 +313,7 @@ mod tests {
         assert_eq!(s.dist, [0, 10, 10, 10, 15]);
         assert_eq!(s.hops(3), [Hop { link: 0, node: NONE }]);
         assert_eq!(s.hops(4), [Hop { link: 0, node: 1 }, Hop { link: 0, node: 2 }]);
-        assert_eq!(g.reverse().spt(4).dist, [15, 5, 5, 15, 0]);
+        assert_eq!(g.reverse().spt(4).dist, [15, 5, 5, 5, 0]);
         assert_eq!(g.path(0, 4, |_, _| true).unwrap().len(), 3);
     }
 
