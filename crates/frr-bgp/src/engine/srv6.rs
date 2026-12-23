@@ -131,7 +131,7 @@ impl Sid {
             }
     }
 
-    fn action(&self) -> SidAction {
+    pub(super) fn action(&self) -> SidAction {
         match self.dt {
             Dt::V4 => SidAction::EndDt4(self.vrf),
             Dt::V6 => SidAction::EndDt6(self.vrf),

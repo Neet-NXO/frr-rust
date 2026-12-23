@@ -92,6 +92,22 @@ want "configuration has the route map" "set community 65001:7" sh_ $a -c "show r
 sh_ $b -c "module restart bgp"
 want "back after a restart of the module" "192.0.2.0/24.*via 10.0.0.1" ip -n $b route
 want "configuration kept" "neighbor 10.0.0.1 remote-as 65001" sh_ $b -c "show running-config"
+# The process with the RIB dies on both sides: nothing happens to the session.
+zebra() { pgrep -P "${pids[$1]}" -x frr-zebra; }
+want "session after the restart" "Connections established 1; dropped 0" sh_ $b -c "show bgp neighbors 10.0.0.1"
+for i in 0 1; do
+    old=$(zebra $i)
+    if [ -n "$old" ]; then kill -9 "$old"; else bad "no zebra process"; fi
+    want "zebra is back" "^[0-9]+$" bash -c "pgrep -P ${pids[$i]} -x frr-zebra | grep -v '^$old$'"
+    want "BGP is connected to it" "$((i + 1))" bash -c "cat $dir/*.log | grep -c 'connected to the RIB again'"
+done
+sh_ $a -c "configure terminal" -c "ip route 198.51.100.0/24 blackhole" -c "end"
+want "a new route" "198.51.100.0/24.*via 10.0.0.1" ip -n $b route
+want "the old route" "192.0.2.0/24.*via 10.0.0.1" ip -n $b route
+want "the RIB has the old route" "192.0.2.0/24.*10.0.0.1" sh_ $b -c "show ip route"
+sh_ $a -c "configure terminal" -c "no ip route 198.51.100.0/24 blackhole" -c "end"
+gone "withdrawn" "198.51.100.0/24" ip -n $b route
+want "the same session" "Connections established 1; dropped 0" sh_ $b -c "show bgp neighbors 10.0.0.1"
 sh_ $b -c "configure terminal" -c "router bgp 65002" -c "no neighbor 10.0.0.1" -c "neighbor v1 interface remote-as external" -c "end" || bad "configure"
 want "neighbour by interface" "192.0.2.0/24.*via $via dev v1" ip -n $b route
 threads() { cat "/proc/$(pgrep -P "${pids[1]}" -x frr-bgp)"/task/*/comm; }
@@ -102,5 +118,6 @@ gone "port closed" ":179 " in_ns $b ss -ltn
 gone "no BGP threads" "^bgp" threads
 kill "${pids[@]}"
 for p in "${pids[@]}"; do timeout 10 tail --pid="$p" -f /dev/null && ok "ends" || bad "does not end"; done
-grep -hE "panic|ERROR|error" "$dir"/*.log && fail=1
+# Apart from the processes that were killed here.
+grep -hE "panic|ERROR|error" "$dir"/*.log | grep -vE "zebra failed: the process died|process of zebra ended .signal: 9" && fail=1
 exit $fail

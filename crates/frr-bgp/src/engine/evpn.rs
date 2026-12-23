@@ -107,6 +107,13 @@ pub struct EsState {
     since: Option<Instant>,
 }
 
+impl State {
+    /// Hosts of ours that the RIB told.
+    pub(super) fn local_macs(&self) -> impl Iterator<Item = (u32, Mac, Option<IpAddr>)> + '_ {
+        self.macs.keys().copied()
+    }
+}
+
 #[cfg(test)]
 impl EsState {
     /// Pretend that it is known for long.
@@ -1119,6 +1126,24 @@ impl Engine {
         };
         if let (Some(x), true) = (&self.rib, old != r) {
             let _ = x.set_remote_mac(vni, mac, ip, r);
+        }
+    }
+
+    /// Tell a new RIB what the old one knew.
+    pub(super) fn resend_evpn(&self, r: &dyn RibClient) {
+        for (vni, vtep) in &self.evpn.flood {
+            let _ = r.set_flood(*vni, *vtep, true);
+        }
+        for ((vni, mac, ip), x) in &self.evpn.remote {
+            let _ = r.set_remote_mac(*vni, *mac, *ip, Some(*x));
+        }
+        for (esi, s) in &self.evpn.es {
+            if !s.vteps.is_empty() {
+                let _ = r.set_es_vteps(*esi, s.vteps.clone());
+            }
+            if let Some(df) = s.df {
+                let _ = r.set_es_df(*esi, df);
+            }
         }
     }
 

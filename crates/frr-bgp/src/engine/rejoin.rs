@@ -1,0 +1,199 @@
+//! The RIB runs in a process of its own and can restart. Sessions and tables
+//! stay; the new RIB is told everything that the old one knew.
+//!
+//! What we know from the old one stays valid at first. The new one tells its
+//! state again, but some of it late: other protocols have to find their
+//! neighbours again before their routes, and the next hops behind them, are
+//! back. So for a while what is missing counts as not yet there.
+
+use super::*;
+use crate::debug::{self, dbg_log};
+use rib_api::{Esi, Mac, NextHopStatus, Proto};
+
+/// For OSPF or IS-IS to become adjacent and to compute routes.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Something that the RIB told and has not repeated yet.
+#[derive(PartialEq, Eq, Hash, Debug)]
+enum Known {
+    Interface(u32, String),
+    Vrf(VrfId, String),
+    Route(VrfId, Proto, rib_api::Prefix),
+    Locator(String),
+    Vni(u32),
+    Mac(u32, Mac, Option<IpAddr>),
+    Segment(Esi),
+}
+
+#[derive(Default)]
+pub(super) struct Rejoin {
+    /// Until then the RIB is still finding out.
+    until: Option<Instant>,
+    /// Next hops that were reachable and are not at the moment.
+    late: HashMap<(VrfId, IpAddr), NextHopStatus>,
+    unseen: HashSet<Known>,
+}
+
+/// Sends routes to the RIB. `submit` can block; the engine never does.
+pub(super) fn fib_thread(spawn: &Spawn, r: &Arc<dyn RibClient>) -> std::io::Result<Sender<RouteBatch>> {
+    let (tx, rx) = crossbeam_channel::unbounded::<RouteBatch>();
+    let r = r.clone();
+    spawn("bgp-fib", Box::new(move || while rx.recv().is_ok_and(|b| r.submit(b).is_ok()) {}))?;
+    Ok(tx)
+}
+
+impl Engine {
+    /// The RIB is back, or it is another one.
+    pub(super) fn rib_back(&mut self, r: Arc<dyn RibClient>) {
+        module_api::info!("connected to the RIB again");
+        match fib_thread(&self.spawn, &r) {
+            Ok(tx) => self.fib_tx = Some(tx),
+            // Without it no route would ever be installed again.
+            Err(e) => panic!("cannot start a thread: {e}"),
+        }
+        self.rib = Some(r.clone());
+        self.rejoin = Rejoin { until: Some(Instant::now() + PATIENCE), late: HashMap::new(), unseen: self.known() };
+        // First what the rest refers to.
+        self.subscribe();
+        for i in &self.advertise {
+            let _ = r.set_advertise(*i, true);
+        }
+        self.reclaim_labels(&*r);
+        for n in self.nhs.list.iter().filter(|n| n.refs > 0 && scope::of(n.addr) == 0) {
+            let _ = r.track_nexthop(self.insts[n.inst as usize].vrf, n.addr);
+        }
+        for a in self.srv6.sids.values() {
+            let _ = r.set_sid(a.addr, Some(a.action()));
+        }
+        self.resend_routes();
+        self.resend_evpn(&*r);
+        for x in self.insts.iter().filter(|x| !x.flows.1.is_empty()) {
+            let _ = r.set_flows(x.flows.0, x.flows.1.clone());
+        }
+        self.mark();
+    }
+
+    fn known(&self) -> HashSet<Known> {
+        let mut k: HashSet<Known> = HashSet::new();
+        k.extend(self.ifaces.values().map(|i| Known::Interface(i.ifindex, i.name.clone())));
+        k.extend(self.vrfs.values().map(|v| Known::Vrf(v.id, v.name.clone())));
+        for x in &self.insts {
+            k.extend(x.rib_routes.iter().map(|(p, r)| Known::Route(x.vrf, r.0, rib_api::Prefix::new(p.addr, p.len))));
+        }
+        k.extend(self.srv6.locators.keys().map(|l| Known::Locator(l.clone())));
+        k.extend(self.evpn.vnis.keys().map(|v| Known::Vni(*v)));
+        k.extend(self.evpn.local_macs().map(|(v, m, i)| Known::Mac(v, m, i)));
+        k.extend(self.evpn.segs.keys().map(|e| Known::Segment(*e)));
+        k
+    }
+
+    /// Our labels must be ours again, and lead where they did.
+    fn reclaim_labels(&mut self, r: &dyn RibClient) {
+        let block = self.conf.srgb.map(|(a, b)| (a, b - a + 1));
+        let fixed = self.insts.iter().flat_map(|x| x.vpn_label.iter().flatten()).filter(|l| !l.auto() && l.ordinary()).map(|l| (l.value(), 1));
+        let mut all: Vec<(u32, u32)> = self.labels.chunks.iter().copied().chain(block).chain(fixed).collect();
+        all.sort_unstable();
+        all.dedup();
+        self.labels.reserved.clear();
+        for (a, n) in all {
+            self.reserve(r, a, n);
+        }
+        self.ask_again(r);
+        self.resend_labels();
+    }
+
+    /// All routes in the order of the tables.
+    fn resend_routes(&mut self) {
+        let Some(tx) = &self.fib_tx else { return };
+        for x in &self.insts {
+            for (f, tab) in FAMILIES.into_iter().zip(&x.tabs) {
+                let Some(tab) = tab else { continue };
+                let mut all = tab.t.iter().filter(|d| tab.t.dest(*d).fib != 0).peekable();
+                while all.peek().is_some() {
+                    let mut b = RouteBatch::with_capacity(x.vrf, 8192);
+                    let mut refs = HashMap::new();
+                    for d in all.by_ref().take(8192) {
+                        let (Some(p), set) = (tab.t.key(d).prefix(f), tab.t.dest(d).fib) else { continue };
+                        let a = *refs.entry(set).or_insert_with(|| b.attrs(self.fibs.list[set as usize].0.clone().expect("in use")));
+                        b.add(rib_api::Prefix::new(p.addr, p.len), a);
+                    }
+                    let _ = tx.send(b);
+                }
+            }
+        }
+    }
+
+    /// Look at an event of a RIB that has restarted. Returns those that count now.
+    pub(super) fn rejoin_filter(&mut self, ev: RibEvent) -> Option<RibEvent> {
+        if self.rejoin.until.is_none() {
+            return Some(ev);
+        }
+        let unseen = &mut self.rejoin.unseen;
+        match &ev {
+            RibEvent::NextHop(s) => {
+                let k = (s.vrf, s.addr);
+                self.rejoin.late.remove(&k);
+                let up = |i: usize| self.nhs.map.get(&(i as u16, s.addr)).is_some_and(|n| self.nhs.list[*n as usize].ok);
+                if !s.reachable && (0..self.insts.len()).any(|i| self.insts[i].vrf == s.vrf && up(i)) {
+                    dbg_log!(debug::NHT, "nht: {} is not reachable yet after the restart of the RIB", s.addr);
+                    self.rejoin.late.insert(k, s.clone());
+                    return None;
+                }
+            }
+            RibEvent::Interface(i) => drop(unseen.remove(&Known::Interface(i.ifindex, i.name.clone()))),
+            RibEvent::Vrf(v) => drop(unseen.remove(&Known::Vrf(v.id, v.name.clone()))),
+            RibEvent::Redistribute { vrf, routes } => {
+                for r in routes {
+                    unseen.remove(&Known::Route(*vrf, r.proto, r.prefix));
+                }
+            }
+            RibEvent::Locator(l) => drop(unseen.remove(&Known::Locator(l.name.clone()))),
+            RibEvent::Vni(v) => drop(unseen.remove(&Known::Vni(v.vni))),
+            RibEvent::LocalMac(m) => drop(unseen.remove(&Known::Mac(m.vni, m.mac, m.ip))),
+            RibEvent::Segment(s) => drop(unseen.remove(&Known::Segment(s.esi))),
+            _ => {}
+        }
+        Some(ev)
+    }
+
+    pub(super) fn rejoin_tick(&mut self) {
+        if self.rejoin.until.is_some_and(|t| t <= Instant::now()) {
+            self.rejoined();
+        }
+    }
+
+    /// The RIB had enough time: what is missing is gone.
+    pub(super) fn rejoined(&mut self) {
+        let old = std::mem::take(&mut self.rejoin);
+        for s in old.late.into_values() {
+            self.rib_event(RibEvent::NextHop(s));
+        }
+        let mut unseen: Vec<Known> = old.unseen.into_iter().collect();
+        // Interfaces and VRFs last, as what is in them goes with them.
+        unseen.sort_by_key(|k| matches!(k, Known::Interface(..)) as u8 + 2 * matches!(k, Known::Vrf(..)) as u8);
+        for k in unseen {
+            self.rib_event(match k {
+                Known::Interface(ifindex, name) if self.ifaces.get(&ifindex).is_some_and(|i| i.name == name) => RibEvent::InterfaceGone { ifindex, name },
+                Known::Vrf(id, name) if self.vrfs.get(&name).is_some_and(|v| v.id == id) => RibEvent::VrfGone { id, name },
+                // Renamed, or back with another number.
+                Known::Interface(..) | Known::Vrf(..) => continue,
+                Known::Route(vrf, proto, prefix) => {
+                    // Another protocol may have the route now.
+                    let p = Prefix { addr: prefix.addr(), len: prefix.len() };
+                    if !self.insts.iter().any(|x| x.vrf == vrf && x.rib_routes.get(&p).is_some_and(|r| r.0 == proto)) {
+                        continue;
+                    }
+                    RibEvent::Redistribute { vrf, routes: vec![rib_api::RedistributedRoute { prefix, proto, route: None }] }
+                }
+                Known::Locator(name) => RibEvent::LocatorGone { name },
+                Known::Vni(vni) => RibEvent::VniGone { vni },
+                Known::Mac(vni, mac, ip) => RibEvent::LocalMacGone { vni, mac, ip },
+                Known::Segment(esi) => RibEvent::SegmentGone { esi },
+            });
+        }
+        if let Some(r) = &self.rib {
+            let _ = r.sweep();
+        }
+        self.mark();
+    }
+}

@@ -37,6 +37,8 @@ pub struct Pool {
     pub taken: usize,
     /// All ranges we got: (first, size).
     pub(super) chunks: Vec<(u32, u32)>,
+    /// Ranges that we asked for by number: first and size.
+    pub(super) reserved: HashMap<u32, u32>,
 }
 
 impl Pool {
@@ -130,6 +132,38 @@ impl Engine {
         dbg_log!(debug::LABELPOOL, "labelpool: label {label} returned, {} in use", self.labels.taken);
     }
 
+    /// Reserve this range. The answer is known by its first label.
+    pub(super) fn reserve(&mut self, r: &dyn RibClient, first: u32, size: u32) {
+        self.labels.reserved.insert(first, size);
+        let _ = r.reserve_labels(first, size);
+    }
+
+    /// The RIB forgot our request.
+    pub(super) fn ask_again(&self, r: &dyn RibClient) {
+        if self.labels.asked {
+            let _ = r.allocate_labels(self.labels.size);
+        }
+    }
+
+    /// Packets with a label for a route go where the route leads.
+    fn follow(&self, vrf: VrfId, fib: u32) -> Option<LabelAction> {
+        let a = self.fibs.list.get(fib as usize)?.0.as_ref()?;
+        let hops = a.group.nexthops().iter().map(|h| NextHop { vrf: h.vrf.or((vrf != VrfId::DEFAULT).then_some(vrf)), ..*h });
+        Some(LabelAction::Forward(NextHopGroup::new(hops.collect(), a.group.recursive)))
+    }
+
+    /// Where all our labels lead, for a new RIB.
+    pub(super) fn resend_labels(&mut self) {
+        let mut all = self.vpn_label_actions();
+        for x in &self.insts {
+            for p in x.tabs.iter().flatten().filter_map(|t| t.labels.as_ref()) {
+                all.extend(p.map.values().filter_map(|l| Some((l.label, self.follow(x.vrf, l.fib)?))));
+            }
+        }
+        self.labels.ops = all.into_iter().map(|(l, a)| (l, Some(a))).collect();
+        self.send_labels();
+    }
+
     pub(super) fn set_label(&mut self, label: u32, a: Option<LabelAction>) {
         self.labels.ops.push((label, a));
     }
@@ -143,8 +177,14 @@ impl Engine {
 
     /// The RIB answered with a range of labels.
     pub(super) fn labels_event(&mut self, start: u32, size: u32) {
-        // The answer to a reservation of the global block is no allocation.
-        if self.conf.srgb.is_some_and(|b| b.0 == start) {
+        if let Some(n) = self.labels.reserved.remove(&start) {
+            if size == 0 && self.labels.chunks.contains(&(start, n)) {
+                // Neighbours use labels that somebody else has now. Only
+                // possible if the RIB has restarted.
+                panic!("the MPLS labels {start} to {} were taken by another protocol", start + n - 1);
+            } else if size == 0 {
+                module_api::info!("the MPLS labels {start} to {} are in use by another protocol", start + n - 1);
+            }
             return;
         }
         self.labels.asked = false;
@@ -172,7 +212,8 @@ impl Engine {
                 let _ = r.release_labels(a, n);
             }
             if let Some((a, n)) = self.conf.srgb.map(block) {
-                let _ = r.reserve_labels(a, n);
+                let r = r.clone();
+                self.reserve(&*r, a, n);
             }
         }
         for i in 0..self.insts.len() {
@@ -255,10 +296,7 @@ impl Engine {
         }
         if let Some(n) = new {
             let vrf = self.insts[i].vrf;
-            let action = self.fibs.list.get(n.fib as usize).and_then(|e| e.0.as_ref()).map(|a| {
-                let hops = a.group.nexthops().iter().map(|h| NextHop { vrf: h.vrf.or((vrf != VrfId::DEFAULT).then_some(vrf)), ..*h });
-                LabelAction::Forward(NextHopGroup::new(hops.collect(), a.group.recursive))
-            });
+            let action = self.follow(vrf, n.fib);
             self.set_label(n.label, action);
         }
         let map = &mut tab.labels.as_mut().unwrap().map;

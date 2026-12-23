@@ -41,6 +41,10 @@ pub struct VrfLabel {
 }
 
 impl VrfLabel {
+    /// Not one with a special meaning.
+    pub(super) fn ordinary(&self) -> bool {
+        rib_api::Labels::DYNAMIC.contains(&self.label)
+    }
     pub(super) fn auto(&self) -> bool {
         self.auto
     }
@@ -291,12 +295,34 @@ impl Engine {
         let l = self.take_label();
         self.vpn.per_nexthop.insert((i, a), l);
         if let Some(l) = l {
-            let mut n = NextHop::gateway(scope::bare(a));
-            n.ifindex = scope::of(a);
-            n.vrf = Some(self.insts[i].vrf);
-            self.set_label(l, Some(LabelAction::Forward(NextHopGroup::new(vec![n], true))));
+            let to = self.to_nexthop(i, a);
+            self.set_label(l, Some(to));
         }
         l
+    }
+
+    /// Packets for a next hop in a VRF.
+    fn to_nexthop(&self, i: usize, a: IpAddr) -> LabelAction {
+        let mut n = NextHop::gateway(scope::bare(a));
+        n.ifindex = scope::of(a);
+        n.vrf = Some(self.insts[i].vrf);
+        LabelAction::Forward(NextHopGroup::new(vec![n], true))
+    }
+
+    /// Packets go on with another label.
+    fn exchange(nh: IpAddr, label: u32) -> LabelAction {
+        let mut h = NextHop::gateway(scope::bare(nh)).with_encap(labels::encap(label));
+        h.ifindex = scope::of(nh);
+        LabelAction::Forward(NextHopGroup::new(vec![h], true))
+    }
+
+    /// Where the labels of VPN routes lead.
+    pub(super) fn vpn_label_actions(&self) -> Vec<(u32, LabelAction)> {
+        let vrfs = self.insts.iter().flat_map(|x| x.vpn_label.iter().flatten()).filter(|l| l.installed && l.ordinary());
+        let mut all: Vec<_> = vrfs.map(|l| (l.label, LabelAction::PopToVrf(l.vrf))).collect();
+        all.extend(self.vpn.per_nexthop.iter().filter_map(|((i, a), l)| Some(((*l)?, self.to_nexthop(*i, *a)))));
+        all.extend(self.vpn.switched.iter().filter_map(|((nh, f), l)| Some(((*l)?, Self::exchange(*nh, *f)))));
+        all
     }
 
     /// Copy VPN routes with a matching route target to the importing VRFs.
@@ -437,20 +463,19 @@ impl Engine {
                 changed = true;
                 dbg_log!(debug::VPN_LABEL, "vpn: label for {} of {}: {:?}", f.name(), self.vname(i), new.map(|l| l.label));
                 self.insts[i].vpn_label[k] = new;
-                let special = |l: u32| !rib_api::Labels::DYNAMIC.contains(&l);
                 if let Some(o) = old.filter(|o| new.is_none_or(|n| n.label != o.label)) {
-                    if !special(o.label) {
+                    if o.ordinary() {
                         self.set_label(o.label, None);
                     }
                     if o.auto {
                         self.give_label(o.label);
-                    } else if let (Some(r), false) = (&self.rib, special(o.label)) {
+                    } else if let (Some(r), true) = (&self.rib, o.ordinary()) {
                         let _ = r.release_labels(o.label, 1);
                     }
                 }
-                if let Some(n) = new.filter(|n| !special(n.label)) {
-                    if let (Some(r), false) = (&self.rib, n.auto || old.is_some_and(|o| o.label == n.label)) {
-                        let _ = r.reserve_labels(n.label, 1);
+                if let Some(n) = new.filter(VrfLabel::ordinary) {
+                    if let (Some(r), false) = (self.rib.clone(), n.auto || old.is_some_and(|o| o.label == n.label)) {
+                        self.reserve(&*r, n.label, 1);
                     }
                     self.set_label(n.label, n.installed.then_some(LabelAction::PopToVrf(n.vrf)));
                 }
@@ -490,11 +515,7 @@ impl Engine {
         let new = self.take_label();
         self.vpn.switched.insert((nh, label), new);
         match new {
-            Some(l) => {
-                let mut h = NextHop::gateway(scope::bare(nh)).with_encap(labels::encap(label));
-                h.ifindex = scope::of(nh);
-                self.set_label(l, Some(LabelAction::Forward(NextHopGroup::new(vec![h], true))));
-            }
+            Some(l) => self.set_label(l, Some(Self::exchange(nh, label))),
             None => self.labels.wait(self.default_inst().unwrap_or(0), f, d),
         }
         for g in &mut tab.groups {
