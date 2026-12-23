@@ -366,9 +366,38 @@ fn multipath_marks_paths() {
     for p in [11, 12, 13] {
         n.send(p, P, &format!("path={},7", 65000 + p as u32));
     }
-    assert_eq!(n.cmd("show bgp 10.1.0.0/16").matches("multipath").count(), 1);
-    n.conf("router bgp 65000\n address-family ipv4 unicast\n maximum-paths 8");
     assert_eq!(n.cmd("show bgp 10.1.0.0/16").matches("multipath").count(), 2);
+    n.conf("router bgp 65000\n address-family ipv4 unicast\n maximum-paths 8");
+    assert_eq!(n.cmd("show bgp 10.1.0.0/16").matches("multipath").count(), 3);
+    // Up to 16 paths are used if nothing is configured.
+    n.conf("router bgp 65000\n address-family ipv4 unicast\n no maximum-paths");
+    assert_eq!(n.cmd("show bgp ipv4 unicast").matches(" *= ").count(), 2);
+    n.conf("router bgp 65000\n address-family ipv4 unicast\n maximum-paths 1");
+    assert!(!n.cmd("show bgp 10.1.0.0/16").contains("multipath"));
+    n.finish();
+}
+
+#[test]
+fn marks_of_paths() {
+    let mut n = net(&[11, 12], "
+ bgp dampening 10 800 2000 30
+ address-family ipv4 unicast
+  aggregate-address 10.0.0.0/8 summary-only
+bgp community alias 1:1 NAME
+");
+    n.send(11, P, "path=65011 comm=1:1,1:2");
+    for _ in 0..3 {
+        n.send(12, "20.0.0.0/8", "path=65012");
+        n.withdraw(12, "20.0.0.0/8");
+    }
+    n.send(12, "20.0.0.0/8", "path=65012");
+    let t = n.cmd("show bgp ipv4 unicast");
+    assert!(t.contains(" s>  10.1.0.0/16") && t.contains(" *d  20.0.0.0/8"), "{t}");
+    let t = n.cmd("show bgp 10.1.0.0/16");
+    assert!(t.contains("suppressed by an aggregate") && t.contains("65011, (suppressed)") && t.contains("Community: NAME 1:2"), "{t}");
+    assert!(n.cmd("show bgp 10.0.0.0/8").contains("aggregated (1), local"));
+    assert!(n.cmd("show bgp 20.0.0.0/8").contains("Dampinfo: penalty"));
+    assert!(n.cmd("show bgp summary").contains("Dampening enabled."));
     n.finish();
 }
 
@@ -573,6 +602,31 @@ fn restarting_speaker_waits_for_eor() {
     n.e.tick();
     n.run();
     assert_eq!((n.sims[&12].adj.len(), n.sims[&12].eor.len()), (1, 1));
+    n.finish();
+}
+
+#[test]
+fn restarting_speaker_ignores_others() {
+    // Neighbours without graceful restart are not waited for, and get everything at once.
+    let mut n = net(&[11, 12], " bgp graceful-restart\n");
+    n.send(11, P, "");
+    assert_eq!(n.sims[&12].adj.len(), 1);
+    n.finish();
+}
+
+#[test]
+fn only_restarting_speakers_name_families() {
+    let mut n = net(&[11, 12], " neighbor 10.0.0.12 graceful-restart-helper\n");
+    let named = |n: &Net, i: u8| {
+        let c = &n.started[&n.sims[&i].id];
+        crate::session::open_message(&c.0, &c.1).gr.map(|g| g.families.len())
+    };
+    assert_eq!((named(&n, 11), named(&n, 12)), (Some(0), Some(0)));
+    // The new mode only counts from the next session on.
+    n.cmd("configure\nrouter bgp 65000\nbgp graceful-restart");
+    assert!(n.sims[&11].closed.is_some() && n.sims[&12].closed.is_none());
+    n.up(11);
+    assert_eq!((named(&n, 11), named(&n, 12)), (Some(1), Some(0)));
     n.finish();
 }
 

@@ -5,6 +5,7 @@
 //! it is then left alone: not announced, and remote ones are not installed.
 
 use super::*;
+use serde_json::json;
 use crate::config::DupDetect;
 use crate::wire::nlri;
 
@@ -129,9 +130,14 @@ impl Engine {
             },
             _ => return "% Unknown command\n".into(),
         };
-        let l: Vec<_> = self.evpn.dups.iter().filter(|(k, _)| vni.is_none_or(|v| v == k.0) && one.is_none_or(|h| h == k.1)).map(|(k, d)| (*k, d.found.is_some())).collect();
+        let mut l: Vec<_> = self.evpn.dups.iter().filter(|(k, _)| vni.is_none_or(|v| v == k.0) && one.is_none_or(|h| h == k.1)).map(|(k, d)| (*k, d.found.is_some())).collect();
         if one.is_some() && !l.iter().any(|x| x.1) {
             return "% Requested address is not a duplicate\n".into();
+        }
+        // The IP addresses of a MAC address go with it.
+        if let Some(Host::Mac(m)) = one {
+            let with = |v: u32, a: IpAddr| self.evpn.macs.range((v, m, Some(a))..=(v, m, Some(a))).next().is_some();
+            l.extend(self.evpn.dups.iter().filter(|(k, _)| vni.is_none_or(|v| v == k.0) && matches!(k.1, Host::Ip(a) if with(k.0, a))).map(|(k, d)| (*k, d.found.is_some())));
         }
         self.dup_forget(l);
         String::new()
@@ -148,12 +154,19 @@ impl Engine {
             _ => ("-", String::new()),
         };
         if js {
-            let mut o = serde_json::Map::new();
+            let (count, list) = if macs { ("numMacs", "macs") } else { ("numArpNd", "neighbors") };
+            let mut all: BTreeMap<u32, serde_json::Map<_, _>> = vni.map(|v| (v, Default::default())).into_iter().collect();
             for ((v, h), d) in l {
                 let (kind, at) = place(*v, h);
-                let e = o.entry(v.to_string()).or_insert_with(|| serde_json::json!({}));
-                e[name(h)] = serde_json::json!({ "type": kind, "remoteVtep": at, "detectionCount": d.moves, "isDuplicate": true, "secondsSinceDetection": d.found.map_or(0, |t| t.elapsed().as_secs()) });
+                let mut e = json!({ "type": kind, "detectionCount": d.moves, "isDuplicate": true, "secondsSinceDetection": d.found.map_or(0, |t| t.elapsed().as_secs()) });
+                if !at.is_empty() {
+                    e["remoteVtep"] = at.into();
+                }
+                all.entry(*v).or_default().insert(name(h), e);
             }
+            // With "all" there is one more level.
+            let mut o: serde_json::Map<_, _> = all.into_iter().map(|(v, m)| (v.to_string(), json!({ count: m.len(), list: m }))).collect();
+            let o = vni.and_then(|v| o.remove(&v.to_string())).unwrap_or(o.into());
             return serde_json::to_string_pretty(&o).unwrap() + "\n";
         }
         let mut o = format!("{:<10} {:<39} {:<6} {:<39} {:>5} {}\n", "VNI", if macs { "MAC" } else { "Neighbor" }, "Type", "Remote VTEP", "Moves", "Detected");

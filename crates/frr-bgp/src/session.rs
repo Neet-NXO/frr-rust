@@ -358,9 +358,11 @@ pub fn open_message(c: &PeerConf, sess: &SessionConf) -> Open {
             restarting: sess.gr_restarting,
             notification: sess.gr_notification,
             time: sess.gr_time,
-            families: families.iter().map(|f| (*f, sess.gr_forwarding)).collect(),
+            // Who only helps names no families.
+            families: families.iter().filter(|_| sess.gr_restarter).map(|f| (*f, sess.gr_forwarding)).collect(),
         }),
-        llgr: if sess.llgr_time > 0 {
+        // Also with a time of 0: whoever announces this gets the stale routes of others.
+        llgr: if sess.gr {
             families.iter().map(|f| (*f, sess.gr_forwarding, sess.llgr_time)).collect()
         } else {
             vec![]

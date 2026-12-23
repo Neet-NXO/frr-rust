@@ -33,7 +33,6 @@ pub const P_FILTERED: u16 = 2;
 pub const P_MULTIPATH: u16 = 4;
 pub const P_LLGR: u16 = 8;
 /// Locally originated aggregate / route suppressed by one.
-pub const P_SUPPRESSED: u16 = 0x10;
 /// Damped (RFC 2439).
 pub const P_DAMPED: u16 = 0x20;
 /// RPKI state in bits 6-7: 0 = not checked, 1 valid, 2 not found, 3 invalid.

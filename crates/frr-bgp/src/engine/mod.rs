@@ -131,10 +131,10 @@ pub struct Stats {
     pub rejects: [AtomicU32; REJECTS],
 }
 
-/// Seconds since the first call.
+/// Seconds since the first call, from 1: 0 stands for never.
 pub fn clock() -> u32 {
     static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
-    START.elapsed().as_secs() as u32
+    START.elapsed().as_secs() as u32 + 1
 }
 
 impl Stats {
@@ -235,7 +235,9 @@ pub struct SessionConf {
     pub gr_time: u16,
     pub gr_restarting: bool,
     pub gr_forwarding: bool,
+    /// Announce graceful restart, and that we do it ourselves.
     pub gr: bool,
+    pub gr_restarter: bool,
     pub llgr_time: u32,
     pub gr_notification: bool,
     /// AS of the instance, and the one to try as well with `dual-as`.
@@ -562,6 +564,8 @@ pub struct Engine {
     pub evpn: evpn::State,
     /// Look at the Flowspec rules again.
     flows_dirty: bool,
+    /// The command being answered asks for wide columns.
+    wide: bool,
     pub ls: ls::State,
     snmp: snmp::State,
     rejoin: rejoin::Rejoin,
@@ -628,6 +632,7 @@ impl Engine {
             srv6: Default::default(),
             evpn: Default::default(),
             flows_dirty: false,
+            wide: false,
             ls: Default::default(),
             snmp: Default::default(),
             rejoin: Default::default(),
@@ -750,7 +755,7 @@ impl Engine {
     /// neighbours keep our routes until we are back.
     fn stop(&mut self) {
         self.stopping = true;
-        let ids: Vec<PeerId> = self.live_peers().filter(|p| !self.insts[p.inst].conf.gr_restart).map(|p| p.id).collect();
+        let ids: Vec<PeerId> = self.live_peers().filter(|p| self.insts[p.inst].conf.gr_mode(&p.conf) != GrMode::Restart).map(|p| p.id).collect();
         for id in ids {
             if let Some(s) = &self.peer(id).sess {
                 s.out.send(Out::Close(Notification::cease(2, "")));
@@ -983,7 +988,8 @@ impl Engine {
             gr_time: n.gr_restart_time,
             gr_restarting: inst.hold_until.is_some() && n.gr_restart,
             gr_forwarding: n.gr_preserve_fw,
-            gr: !n.gr_disable && c.graceful_restart != Some(GrMode::Disable),
+            gr: n.gr_mode(c) != GrMode::Disable,
+            gr_restarter: n.gr_mode(c) == GrMode::Restart,
             llgr_time: n.llgr_stale_time,
             gr_notification: n.gr_notification,
             asn: n.asn,
@@ -1027,8 +1033,9 @@ impl Engine {
                             self.bfd_register(id, Some(a));
                         }
                     }
+                    let differs = old.session_differs(c) || was.gr_mode(&old) != conf.gr_mode(c);
                     let told = !all && old.only_capabilities_differ(c) && self.changes_capabilities(id);
-                    if all || old.session_differs(c) && !told {
+                    if all || differs && !told {
                         self.held_clear(id);
                         self.restart_peer(id, Notification::cease(6, ""));
                         continue;
@@ -1377,8 +1384,7 @@ impl Engine {
             Down::Received(n) => nbit && (n.code, n.sub) != (6, 9),
             Down::Sent(n) => nbit && n.code == 4,
             Down::Shutdown(_) => false,
-        } && !conf.gr_disable
-            && self.peer(id).conf.graceful_restart != Some(GrMode::Disable);
+        } && conf.gr_mode(&p.conf) != GrMode::Disable;
         let time = s.neg.gr.as_ref().map_or(0, |g| g.time);
         for f in s.neg.families.iter().copied() {
             self.leave_groups(id, f);
@@ -2054,7 +2060,7 @@ impl Engine {
         let dirty = std::mem::take(&mut tab.dirty);
         let conf = &self.insts[i].conf;
         let af = &conf.af[f as usize];
-        let max = (af.max_paths.unwrap_or(1), af.max_paths_ibgp.unwrap_or(1));
+        let max = af.paths();
         let vpn_src = matches!(f, Family::V4Unicast | Family::V6Unicast) && self.exports(i, f);
         let vpn_dst = f.vpn() && conf.vrf.is_none() && self.insts.iter().any(|x| self.imports(x, f));
         self.flows_dirty |= f.flowspec();
@@ -2316,7 +2322,9 @@ impl Engine {
                 h.vrf = h.vrf.or(Some(self.insts[i].vrf));
             }
         }
-        let mut r = RouteAttrs::new(NextHopGroup::new(hops, multihop), dist);
+        // A segment need not be on the link, wherever the neighbour is.
+        let recursive = multihop || hops.iter().any(|h| matches!(h.encap, rib_api::Encap::Srv6(_)));
+        let mut r = RouteAttrs::new(NextHopGroup::new(hops, recursive), dist);
         r.metric = if a.has(attr::F_MED) { a.med } else { 0 };
         r.tag = a.x().tag;
         Some((r, table))
@@ -2431,7 +2439,7 @@ impl Engine {
         }
         for i in 0..self.insts.len() {
             if let Some(t) = self.insts[i].hold_until {
-                if t <= now || self.initial_sync_done(i) {
+                if t <= now || if self.insts[i].conf.gr_restart { self.helpers_done(i) } else { self.initial_sync_done(i) } {
                     self.insts[i].hold_until = None;
                     self.mark();
                 }
@@ -2459,6 +2467,28 @@ impl Engine {
         if self.dirty_since.is_none() {
             self.store.shrink();
         }
+    }
+
+    /// Is there a neighbour that kept our routes while we restarted?
+    fn helper_there(&self, i: usize) -> bool {
+        self.live_peers().any(|p| {
+            let there = p.sess.as_ref().and_then(|s| s.neg.gr.as_ref()).is_some_and(|g| !g.restarting);
+            p.inst == i && there && matches!(p.conf.graceful_restart, None | Some(GrMode::Restart))
+        })
+    }
+
+    /// Neighbours without graceful restart, or that restarted as well, are not waited for.
+    fn helpers_done(&self, i: usize) -> bool {
+        self.helper_there(i)
+            && self.live_peers().filter(|p| p.inst == i && p.conf.shutdown.is_none() && matches!(p.conf.graceful_restart, None | Some(GrMode::Restart))).all(|p| {
+                p.sess.as_ref().is_some_and(|s| s.neg.gr.as_ref().is_none_or(|g| g.restarting) || s.neg.families.iter().all(|f| p.count[*f as usize].eor))
+            })
+    }
+
+    /// Announcements wait for what the neighbours have to say.
+    fn holding(&self, i: usize) -> bool {
+        let n = &self.insts[i];
+        n.hold_until.is_some() && (!n.conf.gr_restart || self.helper_there(i))
     }
 
     /// All configured neighbours have sent End-of-RIB for all families.

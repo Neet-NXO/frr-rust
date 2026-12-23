@@ -44,6 +44,7 @@ type Shared = Arc<Mutex<Instant>>;
 fn fam(s: &str) -> Family {
     match s {
         "v4" => Family::V4Unicast,
+        "v6" => Family::V6Unicast,
         "v4m" => Family::V4Multicast,
         "lab4" => Family::V4Labeled,
         "vpn4" => Family::V4Vpn,

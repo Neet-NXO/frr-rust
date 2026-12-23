@@ -1,0 +1,18 @@
+{
+  "rss_idle_mb": 17.40234375,
+  "rx_all_accepted_s": 0.279994007,
+  "converged_s": 1.468663,
+  "rx_paths_per_s": 953247.9540915785,
+  "cpu_s": 1.34,
+  "rss_converged_mb": 241.21875,
+  "rss_peak_mb": 322.96875,
+  "rss_bytes_per_path": 180.66870857142857,
+  "tx_full_table_s": 0.35837499999999994,
+  "tx_since_connect_s": 0.563151,
+  "tx_prefixes_per_s": 1775715.5718448516,
+  "tx_cpu_s": 0.26,
+  "rss_after_tx_mb": 277.20703125,
+  "neighbour_loss_s": 0.70652,
+  "neighbour_loss_cpu_s": 0.48999999999999977,
+  "rss_after_loss_mb": 207.8984375
+}

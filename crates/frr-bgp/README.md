@@ -96,6 +96,10 @@ Different from FRR:
   BGP4-MIB, as RFC 4273 says; FRR has 0 and 1. The BGP4V2-MIB also has the AS
   path as text. The table of routes is in the order that it had when a walk
   through it began.
+* `neighbor X capability extended-nexthop` is also announced on sessions over
+  IPv4.
+* `show`: neighbours are sorted by address, a route has no version, and the
+  counters of sent messages differ as updates are packed in another way.
 * TCP-AO is not supported by FRR either.
 
 ## Tests
@@ -106,4 +110,7 @@ Different from FRR:
   Needs no IPv6 in the kernel; link-local neighbours are only tested in
   `cargo test` so far.
   `known/` lists the differences that remain, with the reason.
+* `crates/frr-bgp/tests/host.sh`: two complete routers, including a RIB process
+  that is killed. `crates/frr-bgp/tests/vpn.sh`: MPLS and SRv6 VPNs and EVPN with VRFs
+  between them; needs a kernel that has these (`tools/vmroot.sh`).
 * `bench/`: speed and memory compared with FRR.
