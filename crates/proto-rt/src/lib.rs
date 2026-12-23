@@ -21,3 +21,15 @@ pub use rng::Rng;
 pub use service::{Handle, Lazy, ProtoModule, Protocol, Watch};
 pub use sock::{Meta, SendOpt, Sock};
 pub use timers::Timers;
+
+/// `write!` to a `String`, which cannot fail.
+#[macro_export]
+macro_rules! put {
+    ($o:expr, $($t:tt)*) => {{ use std::fmt::Write as _; let _ = $o.write_fmt(format_args!($($t)*)); }};
+}
+/// `writeln!` to a `String`, which cannot fail.
+#[macro_export]
+macro_rules! putln {
+    ($o:expr) => { $o.push('\n') };
+    ($o:expr, $($t:tt)*) => {{ $crate::put!($o, $($t)*); $o.push('\n'); }};
+}

@@ -13,7 +13,7 @@ impl Rng {
         Rng::new(u64::from_ne_bytes(b))
     }
     /// splitmix64
-    pub fn next(&mut self) -> u64 {
+    pub fn u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -22,10 +22,15 @@ impl Rng {
     }
     /// From `min` to `max`, inclusive.
     pub fn range(&mut self, min: u64, max: u64) -> u64 {
-        min + self.next() % (max - min + 1)
+        min + self.u64() % (max - min + 1)
     }
     /// The given percentages of a duration.
-    pub fn jitter(&mut self, d: std::time::Duration, min_pct: u64, max_pct: u64) -> std::time::Duration {
+    pub fn jitter(
+        &mut self,
+        d: std::time::Duration,
+        min_pct: u64,
+        max_pct: u64,
+    ) -> std::time::Duration {
         let us = d.as_micros() as u64;
         std::time::Duration::from_micros(self.range(us * min_pct / 100, us * max_pct / 100))
     }

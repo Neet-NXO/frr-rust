@@ -29,11 +29,18 @@ pub struct SendOpt {
 }
 
 fn check(r: libc::c_int) -> io::Result<libc::c_int> {
-    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r) }
+    if r < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(r)
+    }
 }
 
 pub fn would_block(e: &io::Error) -> bool {
-    matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
 }
 
 fn to_c(a: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
@@ -44,7 +51,9 @@ fn to_c(a: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
             *(p as *mut libc::sockaddr_in) = libc::sockaddr_in {
                 sin_family: libc::AF_INET as _,
                 sin_port: a.port().to_be(),
-                sin_addr: libc::in_addr { s_addr: u32::from(*a.ip()).to_be() },
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from(*a.ip()).to_be(),
+                },
                 sin_zero: [0; 8],
             };
             size_of::<libc::sockaddr_in>()
@@ -54,7 +63,9 @@ fn to_c(a: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
                 sin6_family: libc::AF_INET6 as _,
                 sin6_port: a.port().to_be(),
                 sin6_flowinfo: 0,
-                sin6_addr: libc::in6_addr { s6_addr: a.ip().octets() },
+                sin6_addr: libc::in6_addr {
+                    s6_addr: a.ip().octets(),
+                },
                 sin6_scope_id: a.scope_id(),
             };
             size_of::<libc::sockaddr_in6>()
@@ -68,11 +79,25 @@ fn from_c(s: &libc::sockaddr_storage) -> Option<SocketAddr> {
     match s.ss_family as i32 {
         libc::AF_INET => {
             let a = unsafe { &*(p as *const libc::sockaddr_in) };
-            Some(SocketAddrV4::new(Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)), u16::from_be(a.sin_port)).into())
+            Some(
+                SocketAddrV4::new(
+                    Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)),
+                    u16::from_be(a.sin_port),
+                )
+                .into(),
+            )
         }
         libc::AF_INET6 => {
             let a = unsafe { &*(p as *const libc::sockaddr_in6) };
-            Some(SocketAddrV6::new(Ipv6Addr::from(a.sin6_addr.s6_addr), u16::from_be(a.sin6_port), 0, a.sin6_scope_id).into())
+            Some(
+                SocketAddrV6::new(
+                    Ipv6Addr::from(a.sin6_addr.s6_addr),
+                    u16::from_be(a.sin6_port),
+                    0,
+                    a.sin6_scope_id,
+                )
+                .into(),
+            )
         }
         _ => None,
     }
@@ -84,8 +109,13 @@ struct Control([u8; 256]);
 impl Sock {
     fn new(v6: bool, ty: i32, proto: i32) -> io::Result<Sock> {
         let family = if v6 { libc::AF_INET6 } else { libc::AF_INET };
-        let fd = check(unsafe { libc::socket(family, ty | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, proto) })?;
-        let s = Sock { fd: unsafe { OwnedFd::from_raw_fd(fd) }, v6 };
+        let fd = check(unsafe {
+            libc::socket(family, ty | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, proto)
+        })?;
+        let s = Sock {
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            v6,
+        };
         if v6 && ty != libc::SOCK_RAW {
             s.opt(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1)?;
         }
@@ -108,14 +138,76 @@ impl Sock {
     /// Whole Ethernet frames of one type, on one interface.
     pub fn packet(ethertype: u16, ifindex: u32) -> io::Result<Sock> {
         let p = ethertype.to_be();
-        let fd = check(unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) })?;
-        let s = Sock { fd: unsafe { OwnedFd::from_raw_fd(fd) }, v6: false };
-        let a = libc::sockaddr_ll {
-            sll_family: libc::AF_PACKET as _, sll_protocol: p, sll_ifindex: ifindex as i32,
-            sll_hatype: 0, sll_pkttype: 0, sll_halen: 0, sll_addr: [0; 8],
+        let fd = check(unsafe {
+            libc::socket(
+                libc::AF_PACKET,
+                libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        })?;
+        let s = Sock {
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            v6: false,
         };
-        check(unsafe { libc::bind(fd, &a as *const _ as *const _, size_of::<libc::sockaddr_ll>() as _) })?;
+        let a = libc::sockaddr_ll {
+            sll_family: libc::AF_PACKET as _,
+            sll_protocol: p,
+            sll_ifindex: ifindex as i32,
+            sll_hatype: 0,
+            sll_pkttype: 0,
+            sll_halen: 0,
+            sll_addr: [0; 8],
+        };
+        check(unsafe {
+            libc::bind(
+                fd,
+                &a as *const _ as *const _,
+                size_of::<libc::sockaddr_ll>() as _,
+            )
+        })?;
         Ok(s)
+    }
+
+    /// On a packet socket: let only unfragmented UDP packets to one of two ports
+    /// through. IPv6 packets must not have extension headers.
+    pub fn only_udp_ports(&self, v6: bool, ports: [u16; 2]) -> io::Result<()> {
+        const LDH: u16 = (libc::BPF_LD | libc::BPF_H | libc::BPF_ABS) as u16;
+        const LDB: u16 = (libc::BPF_LD | libc::BPF_B | libc::BPF_ABS) as u16;
+        const LDH_IND: u16 = (libc::BPF_LD | libc::BPF_H | libc::BPF_IND) as u16;
+        const LDX_IHL: u16 = (libc::BPF_LDX | libc::BPF_B | libc::BPF_MSH) as u16;
+        const JEQ: u16 = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
+        const JSET: u16 = (libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K) as u16;
+        const RET: u16 = (libc::BPF_RET | libc::BPF_K) as u16;
+        let i = |code, k: u32, jt, jf| libc::sock_filter { code, jt, jf, k };
+        let (a, b) = (ports[0] as u32, ports[1] as u32);
+        // Offsets count from the start of the Ethernet header.
+        let v4 = [
+            i(LDB, 23, 0, 0),
+            i(JEQ, 17, 0, 6),
+            i(LDH, 20, 0, 0),
+            i(JSET, 0x1fff, 4, 0),
+            i(LDX_IHL, 14, 0, 0),
+            i(LDH_IND, 16, 0, 0),
+            i(JEQ, a, 2, 0),
+            i(JEQ, b, 1, 0),
+            i(RET, 0, 0, 0),
+            i(RET, 0x40000, 0, 0),
+        ];
+        let v6_prog = [
+            i(LDB, 20, 0, 0),
+            i(JEQ, 17, 0, 3),
+            i(LDH, 56, 0, 0),
+            i(JEQ, a, 2, 0),
+            i(JEQ, b, 1, 0),
+            i(RET, 0, 0, 0),
+            i(RET, 0x40000, 0, 0),
+        ];
+        let prog: &[libc::sock_filter] = if v6 { &v6_prog } else { &v4 };
+        let p = libc::sock_fprog {
+            len: prog.len() as _,
+            filter: prog.as_ptr() as *mut _,
+        };
+        self.setopt(libc::SOL_SOCKET, libc::SO_ATTACH_FILTER, &p)
     }
 
     pub fn fd(&self) -> RawFd {
@@ -125,7 +217,16 @@ impl Sock {
         self.v6
     }
     fn setopt<T>(&self, level: i32, name: i32, v: &T) -> io::Result<()> {
-        check(unsafe { libc::setsockopt(self.fd(), level, name, v as *const T as *const _, size_of::<T>() as _) }).map(drop)
+        check(unsafe {
+            libc::setsockopt(
+                self.fd(),
+                level,
+                name,
+                v as *const T as *const _,
+                size_of::<T>() as _,
+            )
+        })
+        .map(drop)
     }
     fn opt(&self, level: i32, name: i32, v: i32) -> io::Result<()> {
         self.setopt(level, name, &v)
@@ -147,7 +248,15 @@ impl Sock {
     /// Restrict to an interface or VRF. An empty name lifts the restriction.
     pub fn device(self, name: &str) -> io::Result<Sock> {
         let n = name.as_bytes();
-        check(unsafe { libc::setsockopt(self.fd(), libc::SOL_SOCKET, libc::SO_BINDTODEVICE, n.as_ptr() as *const _, n.len() as _) })?;
+        check(unsafe {
+            libc::setsockopt(
+                self.fd(),
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                n.as_ptr() as *const _,
+                n.len() as _,
+            )
+        })?;
         Ok(self)
     }
     pub fn bind(self, a: SocketAddr) -> io::Result<Sock> {
@@ -157,7 +266,11 @@ impl Sock {
     }
     /// Bind to a port on all addresses.
     pub fn port(self, port: u16) -> io::Result<Sock> {
-        let any = if self.v6 { IpAddr::V6(Ipv6Addr::UNSPECIFIED) } else { IpAddr::V4(Ipv4Addr::UNSPECIFIED) };
+        let any = if self.v6 {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        };
         self.bind(SocketAddr::new(any, port))
     }
     /// TTL or hop limit of unicast and multicast packets.
@@ -225,15 +338,38 @@ impl Sock {
         match group {
             IpAddr::V4(g) => {
                 let m = libc::ip_mreqn {
-                    imr_multiaddr: libc::in_addr { s_addr: u32::from(g).to_be() },
+                    imr_multiaddr: libc::in_addr {
+                        s_addr: u32::from(g).to_be(),
+                    },
                     imr_address: libc::in_addr { s_addr: 0 },
                     imr_ifindex: ifindex as i32,
                 };
-                self.setopt(libc::IPPROTO_IP, if join { libc::IP_ADD_MEMBERSHIP } else { libc::IP_DROP_MEMBERSHIP }, &m)
+                self.setopt(
+                    libc::IPPROTO_IP,
+                    if join {
+                        libc::IP_ADD_MEMBERSHIP
+                    } else {
+                        libc::IP_DROP_MEMBERSHIP
+                    },
+                    &m,
+                )
             }
             IpAddr::V6(g) => {
-                let m = libc::ipv6_mreq { ipv6mr_multiaddr: libc::in6_addr { s6_addr: g.octets() }, ipv6mr_interface: ifindex };
-                self.setopt(libc::IPPROTO_IPV6, if join { libc::IPV6_ADD_MEMBERSHIP } else { libc::IPV6_DROP_MEMBERSHIP }, &m)
+                let m = libc::ipv6_mreq {
+                    ipv6mr_multiaddr: libc::in6_addr {
+                        s6_addr: g.octets(),
+                    },
+                    ipv6mr_interface: ifindex,
+                };
+                self.setopt(
+                    libc::IPPROTO_IPV6,
+                    if join {
+                        libc::IPV6_ADD_MEMBERSHIP
+                    } else {
+                        libc::IPV6_DROP_MEMBERSHIP
+                    },
+                    &m,
+                )
             }
         }
     }
@@ -252,7 +388,10 @@ impl Sock {
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<Option<Meta>> {
         unsafe {
             let mut from: libc::sockaddr_storage = zeroed();
-            let mut iov = libc::iovec { iov_base: buf.as_mut_ptr() as *mut _, iov_len: buf.len() };
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr() as *mut _,
+                iov_len: buf.len(),
+            };
             let mut ctl = Control([0; 256]);
             let mut m: libc::msghdr = zeroed();
             m.msg_name = &mut from as *mut _ as *mut _;
@@ -267,7 +406,13 @@ impl Sock {
                 return if would_block(&e) { Ok(None) } else { Err(e) };
             }
             let src = from_c(&from).unwrap_or(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0));
-            let mut meta = Meta { len: n as usize, src, dst: None, ifindex: 0, ttl: None };
+            let mut meta = Meta {
+                len: n as usize,
+                src,
+                dst: None,
+                ifindex: 0,
+                ttl: None,
+            };
             let mut c = libc::CMSG_FIRSTHDR(&m);
             while !c.is_null() {
                 let d = libc::CMSG_DATA(c);
@@ -282,7 +427,8 @@ impl Sock {
                         meta.ifindex = i.ipi6_ifindex as u32;
                         meta.dst = Some(Ipv6Addr::from(i.ipi6_addr.s6_addr).into());
                     }
-                    (libc::IPPROTO_IP, libc::IP_TTL) | (libc::IPPROTO_IPV6, libc::IPV6_HOPLIMIT) => {
+                    (libc::IPPROTO_IP, libc::IP_TTL)
+                    | (libc::IPPROTO_IPV6, libc::IPV6_HOPLIMIT) => {
                         meta.ttl = Some(std::ptr::read_unaligned(d as *const i32) as u8);
                     }
                     _ => {}
@@ -299,7 +445,10 @@ impl Sock {
             if self.v6 && o.ifindex != 0 {
                 (*(&mut addr as *mut _ as *mut libc::sockaddr_in6)).sin6_scope_id = o.ifindex;
             }
-            let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() };
+            let mut iov = libc::iovec {
+                iov_base: data.as_ptr() as *mut _,
+                iov_len: data.len(),
+            };
             let mut ctl = Control([0; 256]);
             let mut used = 0usize;
             let mut m: libc::msghdr = zeroed();
@@ -320,8 +469,17 @@ impl Sock {
             }
             if self.v6 {
                 if o.src.is_some() || o.ifindex != 0 {
-                    let a = if let Some(IpAddr::V6(a)) = o.src { a } else { Ipv6Addr::UNSPECIFIED };
-                    let i = libc::in6_pktinfo { ipi6_addr: libc::in6_addr { s6_addr: a.octets() }, ipi6_ifindex: o.ifindex };
+                    let a = if let Some(IpAddr::V6(a)) = o.src {
+                        a
+                    } else {
+                        Ipv6Addr::UNSPECIFIED
+                    };
+                    let i = libc::in6_pktinfo {
+                        ipi6_addr: libc::in6_addr {
+                            s6_addr: a.octets(),
+                        },
+                        ipi6_ifindex: o.ifindex,
+                    };
                     put(libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, raw(&i));
                 }
                 if let Some(t) = o.ttl {
@@ -329,10 +487,16 @@ impl Sock {
                 }
             } else {
                 if o.src.is_some() || o.ifindex != 0 {
-                    let a = if let Some(IpAddr::V4(a)) = o.src { a } else { Ipv4Addr::UNSPECIFIED };
+                    let a = if let Some(IpAddr::V4(a)) = o.src {
+                        a
+                    } else {
+                        Ipv4Addr::UNSPECIFIED
+                    };
                     let i = libc::in_pktinfo {
                         ipi_ifindex: o.ifindex as i32,
-                        ipi_spec_dst: libc::in_addr { s_addr: u32::from(a).to_be() },
+                        ipi_spec_dst: libc::in_addr {
+                            s_addr: u32::from(a).to_be(),
+                        },
                         ipi_addr: libc::in_addr { s_addr: 0 },
                     };
                     put(libc::IPPROTO_IP, libc::IP_PKTINFO, raw(&i));
@@ -345,7 +509,11 @@ impl Sock {
                 m.msg_control = ctl.0.as_mut_ptr() as *mut _;
                 m.msg_controllen = used as _;
             }
-            if libc::sendmsg(self.fd(), &m, libc::MSG_NOSIGNAL) < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+            if libc::sendmsg(self.fd(), &m, libc::MSG_NOSIGNAL) < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -356,16 +524,31 @@ impl Sock {
             return Ok(Some(n as usize));
         }
         let e = io::Error::last_os_error();
-        if would_block(&e) { Ok(None) } else { Err(e) }
+        if would_block(&e) {
+            Ok(None)
+        } else {
+            Err(e)
+        }
     }
     /// Write to a stream or a packet socket. Returns how much was taken.
     pub fn write(&self, data: &[u8]) -> io::Result<usize> {
-        let n = unsafe { libc::send(self.fd(), data.as_ptr() as *const _, data.len(), libc::MSG_NOSIGNAL) };
+        let n = unsafe {
+            libc::send(
+                self.fd(),
+                data.as_ptr() as *const _,
+                data.len(),
+                libc::MSG_NOSIGNAL,
+            )
+        };
         if n >= 0 {
             return Ok(n as usize);
         }
         let e = io::Error::last_os_error();
-        if would_block(&e) { Ok(0) } else { Err(e) }
+        if would_block(&e) {
+            Ok(0)
+        } else {
+            Err(e)
+        }
     }
 
     pub fn listen(&self) -> io::Result<()> {
@@ -375,12 +558,20 @@ impl Sock {
         unsafe {
             let mut a: libc::sockaddr_storage = zeroed();
             let mut l = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            let fd = libc::accept4(self.fd(), &mut a as *mut _ as *mut _, &mut l, libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC);
+            let fd = libc::accept4(
+                self.fd(),
+                &mut a as *mut _ as *mut _,
+                &mut l,
+                libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            );
             if fd < 0 {
                 let e = io::Error::last_os_error();
                 return if would_block(&e) { Ok(None) } else { Err(e) };
             }
-            let s = Sock { fd: OwnedFd::from_raw_fd(fd), v6: self.v6 };
+            let s = Sock {
+                fd: OwnedFd::from_raw_fd(fd),
+                v6: self.v6,
+            };
             Ok(from_c(&a).map(|a| (s, a)))
         }
     }
@@ -396,14 +587,30 @@ impl Sock {
     pub fn take_error(&self) -> io::Result<()> {
         let mut e = 0i32;
         let mut l = 4;
-        check(unsafe { libc::getsockopt(self.fd(), libc::SOL_SOCKET, libc::SO_ERROR, &mut e as *mut _ as *mut _, &mut l) })?;
-        if e == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(e)) }
+        check(unsafe {
+            libc::getsockopt(
+                self.fd(),
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut e as *mut _ as *mut _,
+                &mut l,
+            )
+        })?;
+        if e == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(e))
+        }
     }
     fn name(&self, peer: bool) -> io::Result<SocketAddr> {
         unsafe {
             let mut a: libc::sockaddr_storage = zeroed();
             let mut l = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            let f = if peer { libc::getpeername } else { libc::getsockname };
+            let f = if peer {
+                libc::getpeername
+            } else {
+                libc::getsockname
+            };
             check(f(self.fd(), &mut a as *mut _ as *mut _, &mut l))?;
             from_c(&a).ok_or_else(|| io::ErrorKind::InvalidData.into())
         }
@@ -430,9 +637,19 @@ impl Sock {
             key: [u8; 80],
         }
         if key.len() > 80 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the password is longer than 80 characters"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the password is longer than 80 characters",
+            ));
         }
-        let m = Md5Sig { addr: to_c(SocketAddr::new(peer, 0)).0, flags: 0, prefixlen: 0, keylen: key.len() as u16, ifindex: 0, key: crate::cli::fixed(key) };
+        let m = Md5Sig {
+            addr: to_c(SocketAddr::new(peer, 0)).0,
+            flags: 0,
+            prefixlen: 0,
+            keylen: key.len() as u16,
+            ifindex: 0,
+            key: crate::cli::fixed(key),
+        };
         match self.setopt(libc::IPPROTO_TCP, libc::TCP_MD5SIG, &m) {
             // There was no key to remove.
             Err(e) if key.is_empty() && e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
@@ -444,7 +661,11 @@ impl Sock {
 /// Split an IPv4 packet from a raw socket into its header and payload.
 pub fn strip_ipv4(p: &[u8]) -> Option<(&[u8], &[u8])> {
     let hl = (*p.first()? & 15) as usize * 4;
-    if hl < 20 { None } else { p.split_at_checked(hl) }
+    if hl < 20 {
+        None
+    } else {
+        p.split_at_checked(hl)
+    }
 }
 
 #[cfg(test)]
@@ -453,13 +674,28 @@ mod tests {
 
     #[test]
     fn packet_info_both_ways() {
-        let a = Sock::udp(false).unwrap().bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let a = Sock::udp(false)
+            .unwrap()
+            .bind("127.0.0.1:0".parse().unwrap())
+            .unwrap();
         let b = Sock::udp(false).unwrap().port(0).unwrap();
         let to = a.local_addr().unwrap();
-        b.send(b"hi", to, SendOpt { src: Some("127.0.0.9".parse().unwrap()), ifindex: 0, ttl: Some(7) }).unwrap();
+        b.send(
+            b"hi",
+            to,
+            SendOpt {
+                src: Some("127.0.0.9".parse().unwrap()),
+                ifindex: 0,
+                ttl: Some(7),
+            },
+        )
+        .unwrap();
         let mut buf = [0; 10];
         let m = a.recv(&mut buf).unwrap().unwrap();
-        assert_eq!((m.len, m.src.ip().to_string().as_str(), m.dst, m.ttl), (2, "127.0.0.9", Some(to.ip()), Some(7)));
+        assert_eq!(
+            (m.len, m.src.ip().to_string().as_str(), m.dst, m.ttl),
+            (2, "127.0.0.9", Some(to.ip()), Some(7))
+        );
         assert!(m.ifindex != 0);
         assert!(a.recv(&mut buf).unwrap().is_none());
     }

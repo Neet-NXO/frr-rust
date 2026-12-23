@@ -1,4 +1,4 @@
-use module_api::{CmdError, Command, ConfigLine, Context, Instance, Module, Stop};
+use module_api::{CmdError, Command, ConfigLine, Context, Instance, Module, Stop, Subscription};
 use rib_api::{EventSink, RibEvent};
 use std::io::{self, Write};
 use std::marker::PhantomData;
@@ -32,6 +32,11 @@ pub trait Protocol: Sized + 'static {
     /// The answer to operational commands while not running.
     fn idle_command(_line: &str) -> Result<String, CmdError> {
         Err(CmdError::Unknown)
+    }
+    /// Called when the module starts, before there is a thread, for example to
+    /// register a service. The result is kept until the module stops.
+    fn on_start(_ctx: &Context, _me: &Arc<Lazy<Self>>) -> Vec<Subscription> {
+        vec![]
     }
     fn new(ctx: Context, me: Handle<Self::Input>) -> io::Result<Self>;
 
@@ -91,7 +96,10 @@ pub struct Handle<I> {
 
 impl<I> Clone for Handle<I> {
     fn clone(&self) -> Self {
-        Handle { tx: self.tx.clone(), waker: self.waker.clone() }
+        Handle {
+            tx: self.tx.clone(),
+            waker: self.waker.clone(),
+        }
     }
 }
 
@@ -125,14 +133,23 @@ pub struct Lazy<P: Protocol> {
     ctx: Context,
     running: Mutex<Option<Handle<P::Input>>>,
     stopped: AtomicBool,
+    keep: Mutex<Vec<Subscription>>,
 }
 
 impl<P: Protocol> Lazy<P> {
     pub fn new(ctx: Context) -> Arc<Lazy<P>> {
-        Arc::new(Lazy { ctx, running: Mutex::new(None), stopped: AtomicBool::new(false) })
+        Arc::new(Lazy {
+            ctx,
+            running: Mutex::new(None),
+            stopped: AtomicBool::new(false),
+            keep: Mutex::default(),
+        })
     }
     pub fn running(&self) -> Option<Handle<P::Input>> {
-        self.running.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
     /// Starts the protocol if necessary.
     pub fn handle(&self) -> io::Result<Handle<P::Input>> {
@@ -147,7 +164,10 @@ impl<P: Protocol> Lazy<P> {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        let waker = Arc::new(Waker { fd: unsafe { OwnedFd::from_raw_fd(fd) }, signaled: AtomicBool::new(false) });
+        let waker = Arc::new(Waker {
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            signaled: AtomicBool::new(false),
+        });
         let (tx, rx) = channel();
         let handle = Handle { tx, waker };
         let (h, ctx) = (handle.clone(), self.ctx.clone());
@@ -162,7 +182,9 @@ impl<P: Protocol> Lazy<P> {
                 Err(e) => drop(ready_tx.send(Err(e))),
             }
         })?;
-        ready.recv().unwrap_or_else(|_| Err(io::Error::other("the thread died")))?;
+        ready
+            .recv()
+            .unwrap_or_else(|_| Err(io::Error::other("the thread died")))?;
         *r = Some(handle.clone());
         Ok(handle)
     }
@@ -176,25 +198,43 @@ impl<P: Protocol> Instance for Lazy<P> {
         let h = match self.handle() {
             Ok(h) => h,
             Err(e) => {
-                let f = |l| Err(if P::wants(l) { CmdError::Failed(e.to_string()) } else { CmdError::Unknown });
+                let f = |l| {
+                    Err(if P::wants(l) {
+                        CmdError::Failed(e.to_string())
+                    } else {
+                        CmdError::Unknown
+                    })
+                };
                 return lines.iter().map(f).collect();
             }
         };
-        h.ask(|tx| Msg::Configure(lines.to_vec(), tx)).unwrap_or_else(|| vec![Err("the protocol is not running".into()); lines.len()])
+        h.ask(|tx| Msg::Configure(lines.to_vec(), tx))
+            .unwrap_or_else(|| vec![Err("the protocol is not running".into()); lines.len()])
     }
     fn running_config(&self) -> String {
-        self.running().and_then(|h| h.ask(Msg::Config)).unwrap_or_default()
+        self.running()
+            .and_then(|h| h.ask(Msg::Config))
+            .unwrap_or_default()
     }
     fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
         let r = match self.running() {
-            Some(h) => h.ask(|tx| Msg::Command(line.into(), tx)).unwrap_or(Err("the protocol is not running".into())),
+            Some(h) => h
+                .ask(|tx| Msg::Command(line.into(), tx))
+                .unwrap_or(Err("the protocol is not running".into())),
             None => P::idle_command(line),
         };
         Ok(out.write_all(r?.as_bytes())?)
     }
     fn stop(&self, why: Stop) {
         self.stopped.store(true, Ordering::Release);
-        let h = self.running.lock().unwrap_or_else(PoisonError::into_inner).take();
+        drop(std::mem::take(
+            &mut *self.keep.lock().unwrap_or_else(PoisonError::into_inner),
+        ));
+        let h = self
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         // If the thread is dead, so is the channel, and this returns at once.
         h.and_then(|h| h.ask(|tx| Msg::Stop(why, tx)));
     }
@@ -222,7 +262,10 @@ impl<P: Protocol> Module for ProtoModule<P> {
         P::COMMANDS
     }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
-        Ok(Lazy::<P>::new(ctx))
+        let l = Lazy::<P>::new(ctx.clone());
+        let keep = P::on_start(&ctx, &l);
+        *l.keep.lock().unwrap_or_else(PoisonError::into_inner) = keep;
+        Ok(l)
     }
 }
 
@@ -233,16 +276,31 @@ fn run<P: Protocol>(p: &mut P, rx: Receiver<Msg<P::Input>>, waker: &Waker) {
         watches.clear();
         p.watches(&mut watches);
         fds.clear();
-        fds.push(libc::pollfd { fd: waker.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        fds.push(libc::pollfd {
+            fd: waker.fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
         fds.extend(watches.iter().map(|w| libc::pollfd {
             fd: w.fd,
             events: libc::POLLIN | if w.write { libc::POLLOUT } else { 0 },
             revents: 0,
         }));
-        let wait = p.deadline().map(|d| d.saturating_duration_since(Instant::now()).min(Duration::from_secs(3600)));
-        let ts = wait.map(|d| libc::timespec { tv_sec: d.as_secs() as _, tv_nsec: d.subsec_nanos() as _ });
+        let wait = p.deadline().map(|d| {
+            d.saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(3600))
+        });
+        let ts = wait.map(|d| libc::timespec {
+            tv_sec: d.as_secs() as _,
+            tv_nsec: d.subsec_nanos() as _,
+        });
         let n = unsafe {
-            libc::ppoll(fds.as_mut_ptr(), fds.len() as _, ts.as_ref().map_or(std::ptr::null(), |t| t), std::ptr::null())
+            libc::ppoll(
+                fds.as_mut_ptr(),
+                fds.len() as _,
+                ts.as_ref().map_or(std::ptr::null(), |t| t),
+                std::ptr::null(),
+            )
         };
         let now = Instant::now();
         if n > 0 {

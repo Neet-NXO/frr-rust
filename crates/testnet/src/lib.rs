@@ -21,35 +21,59 @@ pub struct Ns {
 }
 
 pub fn sh(cmd: &str) -> Result<String, String> {
-    let o = Command::new("sh").args(["-c", cmd]).output().map_err(|e| e.to_string())?;
+    let o = Command::new("sh")
+        .args(["-c", cmd])
+        .output()
+        .map_err(|e| e.to_string())?;
     if o.status.success() {
         Ok(String::from_utf8_lossy(&o.stdout).into())
     } else {
-        Err(format!("{cmd}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+        Err(format!(
+            "{cmd}: {}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        ))
     }
 }
 
 /// False, with a note, if tests in namespaces cannot run here. Panics instead
 /// if FRR_TEST_ALL is set.
 pub fn available() -> bool {
-    let ok = unsafe { libc::geteuid() } == 0 && sh("ip netns add frrt-probe-$$ && ip netns del frrt-probe-$$").is_ok();
+    let ok = unsafe { libc::geteuid() } == 0
+        && sh("ip netns add frrt-probe-$$ && ip netns del frrt-probe-$$").is_ok();
     skip_unless(ok, "network namespaces")
 }
 
 pub fn has_ipv6() -> bool {
-    skip_unless(Path::new("/proc/sys/net/ipv6").exists(), "IPv6 in the kernel")
+    skip_unless(
+        Path::new("/proc/sys/net/ipv6").exists(),
+        "IPv6 in the kernel",
+    )
 }
 
 pub fn has_mpls() -> bool {
-    skip_unless(Path::new("/proc/sys/net/mpls").exists(), "MPLS in the kernel")
+    skip_unless(
+        Path::new("/proc/sys/net/mpls").exists(),
+        "MPLS in the kernel",
+    )
 }
 
 pub fn has_frr() -> bool {
-    skip_unless(frr_prefix().join("sbin/zebra").exists(), "FRR in $FRR_PREFIX")
+    skip_unless(
+        frr_prefix().join("sbin/zebra").exists(),
+        "FRR in $FRR_PREFIX",
+    )
+}
+
+pub fn have(what: &str, ok: bool) -> bool {
+    skip_unless(ok, what)
 }
 
 fn skip_unless(ok: bool, what: &str) -> bool {
-    assert!(ok || std::env::var_os("FRR_TEST_ALL").is_none(), "no {what}");
+    assert!(
+        ok || std::env::var_os("FRR_TEST_ALL").is_none(),
+        "no {what}"
+    );
     if !ok {
         eprintln!("skipped: no {what}");
     }
@@ -62,8 +86,15 @@ fn frr_prefix() -> PathBuf {
 
 impl Ns {
     pub fn new(name: &str) -> Ns {
-        let name = format!("t{}-{}-{name}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-        sh(&format!("ip netns add {name} && ip -n {name} link set lo up")).unwrap();
+        let name = format!(
+            "t{}-{}-{name}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        sh(&format!(
+            "ip netns add {name} && ip -n {name} link set lo up"
+        ))
+        .unwrap();
         let ns = Ns { name };
         ns.sh("for f in /proc/sys/net/ipv4/conf/*/rp_filter; do echo 0 > $f; done; echo 1 > /proc/sys/net/ipv4/ip_forward; \
                [ ! -e /proc/sys/net/ipv6 ] || echo 1 > /proc/sys/net/ipv6/conf/all/forwarding");
@@ -75,7 +106,11 @@ impl Ns {
         self.try_sh(cmd).unwrap()
     }
     pub fn try_sh(&self, cmd: &str) -> Result<String, String> {
-        sh(&format!("ip netns exec {} sh -c '{}'", self.name, cmd.replace('\'', r"'\''")))
+        sh(&format!(
+            "ip netns exec {} sh -c '{}'",
+            self.name,
+            cmd.replace('\'', r"'\''")
+        ))
     }
     #[track_caller]
     pub fn ip(&self, args: &str) -> String {
@@ -93,7 +128,12 @@ impl Ns {
         t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
     }
     pub fn ifindex(&self, ifname: &str) -> u32 {
-        self.ip(&format!("-o link show dev {ifname}")).split(':').next().unwrap().parse().unwrap()
+        self.ip(&format!("-o link show dev {ifname}"))
+            .split(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
     }
 }
 
@@ -106,10 +146,17 @@ impl Drop for Ns {
 /// Join two namespaces by a link. Each end is (namespace, interface, addresses).
 #[track_caller]
 pub fn link(a: (&Ns, &str, &str), b: (&Ns, &str, &str)) {
-    sh(&format!("ip link add {} netns {} type veth peer name {} netns {}", a.1, a.0.name, b.1, b.0.name)).unwrap();
+    sh(&format!(
+        "ip link add {} netns {} type veth peer name {} netns {}",
+        a.1, a.0.name, b.1, b.0.name
+    ))
+    .unwrap();
     for (ns, i, addrs) in [a, b] {
         for x in addrs.split_whitespace() {
-            ns.ip(&format!("addr add {x} dev {i}{}", if x.contains(':') { " nodad" } else { "" }));
+            ns.ip(&format!(
+                "addr add {x} dev {i}{}",
+                if x.contains(':') { " nodad" } else { "" }
+            ));
         }
         let _ = ns.try_sh(&format!("echo 0 > /proc/sys/net/ipv6/conf/{i}/accept_dad"));
         ns.ip(&format!("link set {i} up"));
@@ -147,8 +194,24 @@ impl Frr {
             let c = Command::new("ip")
                 .args(["netns", "exec", &ns.name])
                 .arg(frr_prefix().join("sbin").join(name))
-                .args(["-A", "127.0.0.1", "-z", &format!("{d}/zserv"), "-i", &format!("{d}/{name}.pid"), "--vty_socket", &d])
-                .args(["-f", &format!("{d}/frr.conf"), "--log", "stdout", "--log-level", "debug"])
+                .args([
+                    "-A",
+                    "127.0.0.1",
+                    "-z",
+                    &format!("{d}/zserv"),
+                    "-i",
+                    &format!("{d}/{name}.pid"),
+                    "--vty_socket",
+                    &d,
+                ])
+                .args([
+                    "-f",
+                    &format!("{d}/frr.conf"),
+                    "--log",
+                    "stdout",
+                    "--log-level",
+                    "debug",
+                ])
                 .args(opts.split_whitespace())
                 .stdin(Stdio::null())
                 .stdout(log.try_clone().unwrap())
@@ -159,7 +222,11 @@ impl Frr {
             let sock = f.dir.join(format!("{name}.vty"));
             let end = Instant::now() + Duration::from_secs(20);
             while !sock.exists() {
-                assert!(Instant::now() < end, "{name} does not start: {}", f.log(name));
+                assert!(
+                    Instant::now() < end,
+                    "{name} does not start: {}",
+                    f.log(name)
+                );
                 std::thread::sleep(Duration::from_millis(50));
             }
             if n == 0 {
@@ -247,9 +314,20 @@ impl Host {
             let mods: Vec<_> = modules.iter().map(start).collect();
             (z, rib, mods)
         });
-        let h = Host { ns: ns.name.clone(), zebra: Some(zebra), mods, services, failures, _rib: rib };
+        let h = Host {
+            ns: ns.name.clone(),
+            zebra: Some(zebra),
+            mods,
+            services,
+            failures,
+            _rib: rib,
+        };
         h.conf(conf);
         h
+    }
+
+    pub fn inside<T: Send>(&self, f: impl FnOnce() -> T + Send) -> T {
+        inside(&self.ns, f)
     }
 
     /// Configure all modules. Panics unless every line is accepted by one.
@@ -260,9 +338,17 @@ impl Host {
     }
     pub fn try_conf(&self, text: &str) -> Vec<String> {
         let lines = parse(text);
-        let all: Vec<_> = inside(&self.ns, || self.mods.iter().map(|m| m.configure(&lines)).collect());
+        let all: Vec<_> = inside(&self.ns, || {
+            self.mods.iter().map(|m| m.configure(&lines)).collect()
+        });
         let verdict = |(i, l): (usize, &ConfigLine)| {
-            if let Some(e) = all.iter().find_map(|r| if let Err(CmdError::Failed(e)) = &r[i] { Some(e) } else { None }) {
+            if let Some(e) = all.iter().find_map(|r| {
+                if let Err(CmdError::Failed(e)) = &r[i] {
+                    Some(e)
+                } else {
+                    None
+                }
+            }) {
                 return Some(format!("{}: {e}", l.line));
             }
             let shared = l.path.is_empty() && l.line.starts_with("interface ");
@@ -276,7 +362,8 @@ impl Host {
     /// Run an operational command of a module or of zebra.
     #[track_caller]
     pub fn show(&self, line: &str) -> String {
-        self.try_show(line).unwrap_or_else(|e| panic!("{line}: {e}"))
+        self.try_show(line)
+            .unwrap_or_else(|e| panic!("{line}: {e}"))
     }
     pub fn try_show(&self, line: &str) -> Result<String, String> {
         for m in &self.mods {

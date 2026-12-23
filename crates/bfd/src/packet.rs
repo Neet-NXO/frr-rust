@@ -48,6 +48,16 @@ impl AuthType {
     }
 }
 
+/// How keyed digests are calculated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Digest {
+    /// HMAC over the packet with a digest of zeros. FRR does it this way.
+    #[default]
+    Hmac,
+    /// Hash over the packet with the key in place of the digest, as RFC 5880 says.
+    Rfc,
+}
+
 /// The authentication section of a received packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Auth<'a> {
@@ -65,7 +75,12 @@ impl Packet {
         let min = if sf & AUTH != 0 { 26 } else { 24 };
         let p = Packet {
             diag: vd & 31,
-            state: [SessionState::AdminDown, SessionState::Down, SessionState::Init, SessionState::Up][(sf >> 6) as usize],
+            state: [
+                SessionState::AdminDown,
+                SessionState::Down,
+                SessionState::Init,
+                SessionState::Up,
+            ][(sf >> 6) as usize],
             flags: sf & 0x3f,
             mult,
             my_discr: r.u32()?,
@@ -74,7 +89,13 @@ impl Packet {
             min_rx: r.u32()?,
             min_echo_rx: r.u32()?,
         };
-        if vd >> 5 != 1 || len < min || len > b.len() || mult == 0 || sf & MULTIPOINT != 0 || p.my_discr == 0 {
+        if vd >> 5 != 1
+            || len < min
+            || len > b.len()
+            || mult == 0
+            || sf & MULTIPOINT != 0
+            || p.my_discr == 0
+        {
             return Err(Malformed);
         }
         if p.your_discr == 0 && !matches!(p.state, SessionState::Down | SessionState::AdminDown) {
@@ -88,20 +109,38 @@ impl Packet {
             if alen != len - 24 || alen < 3 {
                 return Err(Malformed);
             }
-            a = Some(Auth { ty, key_id: r.u8()?, body: r.rest() });
+            a = Some(Auth {
+                ty,
+                key_id: r.u8()?,
+                body: r.rest(),
+            });
         }
         Ok((p, a, &b[..len]))
     }
 
     pub fn write(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(52);
-        b.p8(1 << 5 | self.diag).p8((self.state as u8) << 6 | self.flags).p8(self.mult).p8(24);
-        b.p32(self.my_discr).p32(self.your_discr).p32(self.min_tx).p32(self.min_rx).p32(self.min_echo_rx);
+        b.p8(1 << 5 | self.diag)
+            .p8((self.state as u8) << 6 | self.flags)
+            .p8(self.mult)
+            .p8(24);
+        b.p32(self.my_discr)
+            .p32(self.your_discr)
+            .p32(self.min_tx)
+            .p32(self.min_rx)
+            .p32(self.min_echo_rx);
         b
     }
 
     /// Like `write`, with an authentication section.
-    pub fn write_signed(mut self, ty: AuthType, key_id: u8, key: &str, seq: u32) -> Vec<u8> {
+    pub fn write_signed(
+        mut self,
+        ty: AuthType,
+        key_id: u8,
+        key: &str,
+        seq: u32,
+        how: Digest,
+    ) -> Vec<u8> {
         self.flags |= AUTH;
         let mut b = self.write();
         b.p8(ty as u8);
@@ -117,37 +156,62 @@ impl Packet {
                 b.p8(28).p8(key_id).p8(0).p32(seq);
             }
         }
-        b[3] = if ty == AuthType::Simple { b.len() as u8 } else { 24 + b[25] };
+        b[3] = if ty == AuthType::Simple {
+            b.len() as u8
+        } else {
+            24 + b[25]
+        };
         if ty != AuthType::Simple {
-            let d = digest(ty, &b, key);
+            let d = digest(ty, &b, key, how);
             b.bytes(&d);
         }
         b
     }
 }
 
-/// `head`: the packet up to the digest. The key takes the digest's place in the
-/// calculation.
-fn digest(ty: AuthType, head: &[u8], key: &str) -> Vec<u8> {
-    match ty {
-        AuthType::Md5 | AuthType::MeticulousMd5 => auth::md5(&[head, &proto_rt::cli::fixed::<16>(key)]).to_vec(),
-        _ => auth::sha1(&[head, &proto_rt::cli::fixed::<20>(key)]).to_vec(),
+/// `head`: the packet up to the digest.
+fn digest(ty: AuthType, head: &[u8], key: &str, how: Digest) -> Vec<u8> {
+    use proto_rt::cli::fixed;
+    match (ty, how) {
+        (AuthType::Md5 | AuthType::MeticulousMd5, Digest::Rfc) => {
+            auth::md5(&[head, &fixed::<16>(key)]).to_vec()
+        }
+        (AuthType::Md5 | AuthType::MeticulousMd5, Digest::Hmac) => {
+            auth::HmacAlgo::Md5.mac(key.as_bytes(), &[head, &[0; 16]])
+        }
+        (_, Digest::Rfc) => auth::sha1(&[head, &fixed::<20>(key)]).to_vec(),
+        (_, Digest::Hmac) => auth::HmacAlgo::Sha1.mac(key.as_bytes(), &[head, &[0; 20]]),
     }
 }
 
 impl Auth<'_> {
     /// Does it prove knowledge of the key? `packet` is the whole packet. The
-    /// sequence number is returned, 0 for simple passwords.
-    pub fn verify(&self, ty: AuthType, packet: &[u8], key: &str) -> Option<u32> {
+    /// sequence number is returned, 0 for simple passwords, and how the digest
+    /// was calculated.
+    pub fn verify(&self, ty: AuthType, packet: &[u8], key: &str) -> Option<(u32, Digest)> {
         if ty == AuthType::Simple {
-            return auth::equal(self.body, &key.as_bytes()[..key.len().min(16)]).then_some(0);
+            return auth::equal(self.body, &key.as_bytes()[..key.len().min(16)])
+                .then_some((0, Digest::Hmac));
         }
-        let n = if matches!(ty, AuthType::Md5 | AuthType::MeticulousMd5) { 16 } else { 20 };
+        let n = if matches!(ty, AuthType::Md5 | AuthType::MeticulousMd5) {
+            16
+        } else {
+            20
+        };
         if self.body.len() != 5 + n {
             return None;
         }
-        let d = digest(ty, &packet[..packet.len() - n], key);
-        auth::equal(&d, &self.body[5..]).then(|| u32::from_be_bytes(self.body[1..5].try_into().unwrap()))
+        let seq = u32::from_be_bytes(self.body[1..5].try_into().unwrap());
+        let good = |how: &Digest| {
+            auth::equal(
+                &digest(ty, &packet[..packet.len() - n], key, *how),
+                &self.body[5..],
+            )
+        };
+        [Digest::Hmac, Digest::Rfc]
+            .into_iter()
+            .find(good)
+            .map(|how| (seq, how))
     }
 }
 
@@ -156,7 +220,15 @@ mod tests {
     use super::*;
 
     const P: Packet = Packet {
-        diag: 3, state: SessionState::Up, flags: POLL, mult: 3, my_discr: 7, your_discr: 9, min_tx: 300_000, min_rx: 1, min_echo_rx: 0,
+        diag: 3,
+        state: SessionState::Up,
+        flags: POLL,
+        mult: 3,
+        my_discr: 7,
+        your_discr: 9,
+        min_tx: 300_000,
+        min_rx: 1,
+        min_echo_rx: 0,
     };
 
     #[test]
@@ -164,16 +236,27 @@ mod tests {
         let b = P.write();
         assert_eq!(b.len(), 24);
         assert_eq!(Packet::parse(&b), Ok((P, None, &b[..])));
-        for ty in [AuthType::Simple, AuthType::Md5, AuthType::MeticulousSha1] {
-            let b = P.write_signed(ty, 5, "secret", 77);
+        for (ty, how) in [
+            (AuthType::Simple, Digest::Hmac),
+            (AuthType::Md5, Digest::Rfc),
+            (AuthType::MeticulousSha1, Digest::Hmac),
+            (AuthType::Sha1, Digest::Rfc),
+        ] {
+            let b = P.write_signed(ty, 5, "secret", 77, how);
             assert_eq!(b[3] as usize, b.len());
             // Padding after the packet is not part of it.
             let mut padded = b.clone();
             padded.push(0);
             let (p, a, whole) = Packet::parse(&padded).unwrap();
             let a = a.unwrap();
-            assert_eq!((p.flags, a.ty, a.key_id, whole), (POLL | AUTH, ty as u8, 5, &b[..]));
-            assert_eq!(a.verify(ty, whole, "secret"), Some(if ty == AuthType::Simple { 0 } else { 77 }));
+            assert_eq!(
+                (p.flags, a.ty, a.key_id, whole),
+                (POLL | AUTH, ty as u8, 5, &b[..])
+            );
+            assert_eq!(
+                a.verify(ty, whole, "secret"),
+                Some((if ty == AuthType::Simple { 0 } else { 77 }, how))
+            );
             assert_eq!(a.verify(ty, whole, "other!"), None);
         }
     }
@@ -197,7 +280,7 @@ mod tests {
         // Never panics, whatever comes.
         let mut r = proto_rt::Rng::new(1);
         for _ in 0..100_000 {
-            let mut b: Vec<u8> = (0..r.range(0, 60)).map(|_| r.next() as u8).collect();
+            let mut b: Vec<u8> = (0..r.range(0, 60)).map(|_| r.u64() as u8).collect();
             if b.len() > 4 {
                 b[0] = 0x20;
                 b[3] = b.len() as u8;

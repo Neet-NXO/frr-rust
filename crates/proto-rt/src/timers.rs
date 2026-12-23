@@ -11,7 +11,10 @@ pub struct Timers<K> {
 
 impl<K> Default for Timers<K> {
     fn default() -> Timers<K> {
-        Timers { when: HashMap::new(), queue: BTreeSet::new() }
+        Timers {
+            when: HashMap::new(),
+            queue: BTreeSet::new(),
+        }
     }
 }
 
