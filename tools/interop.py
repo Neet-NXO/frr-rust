@@ -47,6 +47,8 @@ class Router:
             self.wait(lambda: os.path.exists(f"{self.dir}/vtysh.sock"))
             return
         etc = f"/etc/frr/{self.name}"
+        # Else ospfd believes that it comes back from a restart.
+        shutil.rmtree(f"/var/lib/frr/{self.name}", ignore_errors=True)
         for d in (etc, f"/var/run/frr/{self.name}"):
             shutil.rmtree(d, ignore_errors=True)
             os.makedirs(d)

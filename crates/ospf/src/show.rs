@@ -755,6 +755,14 @@ fn neighbor(e: &Engine, i: IfId, f: &Iface, x: NbrId, n: &Nbr, o: &mut String) -
             j.insert("grHelperStatus".into(), json!("None"));
         }
     }
+    if let Some(w) = n.refused {
+        let _ = writeln!(o, "      Helper rejected reason: {w}.");
+        j.insert("helperRejectReason".into(), json!(w));
+    }
+    if let Some(w) = n.helped {
+        let _ = writeln!(o, "      Last helper exit reason: {w}.");
+        j.insert("helperExitReason".into(), json!(w));
+    }
     o.push('\n');
     Value::Object(j)
 }
@@ -1201,12 +1209,14 @@ fn aggregates(e: &Engine, detail: bool, o: &mut String, j: &mut Map<String, Valu
 
 pub fn helper(e: &Engine, detail: bool, o: &mut String, j: &mut Map<String, Value>) {
     let g = &e.conf.gr;
+    let onoff = |x| if x { "enabled" } else { "disabled" };
+    if !e.v3 {
+        let _ = write!(o, "\n       OSPF Router with ID ({})\n\n", ip4(e.rid));
+    }
     let _ = write!(
         o,
-        "       OSPF Router with ID ({})\n\n Graceful restart helper support {}.\n Strict LSA check is {}.\n Helper supported for {}.\n \
-         Supported Graceful restart interval: {}(in seconds).\n",
-        ip4(e.rid), if g.helper { "enabled" } else { "disabled" }, if g.strict { "enabled" } else { "disabled" },
-        if g.planned_only { "Planned Restarts Only" } else { "Planned and Unplanned Restarts" }, g.max_grace
+        " Graceful restart helper support {}.\n Strict LSA check is {}.\n Helper supported for {}.\n Supported Graceful restart interval: {}(in seconds).\n",
+        onoff(g.helper), onoff(g.strict), if g.planned_only { "planned restarts only" } else { "Planned and Unplanned Restarts" }, g.max_grace
     );
     for (k, v) in obj(json!({
         "routerId": ip4(e.rid).to_string(), "helperSupport": if g.helper { "Enabled" } else { "Disabled" },
@@ -1216,30 +1226,51 @@ pub fn helper(e: &Engine, detail: bool, o: &mut String, j: &mut Map<String, Valu
         j.insert(k, v);
     }
     if !g.helper_only.is_empty() {
-        o.push_str("\n Enable Router list:\n   ");
+        o.push_str(" Enable Router list:\n   ");
         for r in &g.helper_only {
-            let _ = write!(o, "{}, ", ip4(*r));
+            let _ = write!(o, "{:<6},", ip4(*r).to_string());
         }
         o.push_str("\n\n");
-        j.insert("enabledRouterIds".into(), json!(g.helper_only.iter().map(|r| json!({"routerId": ip4(*r).to_string()})).collect::<Vec<_>>()));
+    }
+    if let Some(w) = e.last_helped {
+        let _ = writeln!(o, " Last Helper exit Reason :{w}");
+        j.insert("lastExitReason".into(), json!(w));
     }
     let list: Vec<(&Iface, &Nbr, &Helper)> = e.ifs.values().flat_map(|f| f.nbrs.values().filter_map(move |n| Some((f, n, n.helper.as_ref()?)))).collect();
-    if !list.is_empty() {
-        let _ = writeln!(o, "\n Number of Active neighbours in graceful restart: {}", list.len());
+    if list.is_empty() {
+        o.push('\n');
+    } else {
+        let _ = writeln!(o, " Number of Active neighbours in graceful restart: {}", list.len());
         j.insert("activeRestarterCnt".into(), json!(list.len()));
-        let mut v = vec![];
-        for (i, (f, n, h)) in list.iter().enumerate() {
-            let left = h.until.saturating_sub(e.now) / 1000;
-            if detail {
-                let _ = write!(
-                    o,
-                    " Neighbour {} :\n   Address : {}\n   Routerid : {}\n   Received Grace period : {}(in seconds).\n   Actual Grace period : {}(in seconds)\n   \
-                     Remaining GraceTime:{left}(in seconds).\n   Graceful Restart reason: {}.\n",
-                    i + 1, n.addr, ip4(n.rid), h.period, h.period, reason(h.reason)
-                );
-            }
-            v.push(json!({"nbrAddr": n.addr.to_string(), "routerId": ip4(n.rid).to_string(), "ifaceName": f.name, "graceInterval": h.period, "remainGracetime": left, "restartReason": reason(h.reason)}));
-        }
-        j.insert("neighbors".into(), json!(v));
     }
+    if !g.helper_only.is_empty() {
+        j.insert("enabledRouterIds".into(), json!(g.helper_only.iter().map(|r| json!({"routerId": ip4(*r).to_string()})).collect::<Vec<_>>()));
+    }
+    if !detail {
+        return;
+    }
+    let mut v = Map::new();
+    for (i, (f, n, h)) in list.iter().enumerate() {
+        let left = h.until.saturating_sub(e.now) / 1000;
+        let _ = write!(o, " Neighbour {} :\n", i + 1);
+        if !e.v3 {
+            let _ = writeln!(o, "   Address  : {}", n.addr);
+        }
+        let _ = write!(
+            o,
+            "   Routerid : {}\n   Received Grace period : {}(in seconds).\n   Actual Grace period : {}(in seconds)\n   \
+             Remaining GraceTime:{left}(in seconds).\n   Graceful Restart reason: {}.\n\n",
+            ip4(n.rid), h.period, h.actual, reason(h.reason)
+        );
+        let mut x = Map::new();
+        if !e.v3 {
+            x.insert("srcAddr".into(), json!(f.addr.to_string()));
+        }
+        x.extend(obj(json!({
+            "routerid": ip4(n.rid).to_string(), "recvdGraceInterval": h.period, "actualGraceInterval": h.actual, "remainGracetime": left,
+            "restartReason": reason(h.reason),
+        })));
+        v.insert(if e.v3 { format!("{}%{}", ip4(n.rid), f.name) } else { n.addr.to_string() }, Value::Object(x));
+    }
+    j.insert("neighbors".into(), Value::Object(v));
 }

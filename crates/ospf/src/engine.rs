@@ -27,6 +27,8 @@ pub enum Out {
     Bfd { ifindex: u32, local: IpAddr, peer: IpAddr, conf: Option<BfdConf> },
     /// Labels, for segment routing: the whole new state of those that changed.
     Labels(Vec<(u32, Option<rib_api::LabelAction>)>),
+    /// The RIB may forget what our predecessor had installed.
+    Sweep,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -52,6 +54,12 @@ pub enum T {
     GrEnd,
     Aggregate,
     Purge,
+    /// Announce our restart again.
+    Grace(IfId),
+    /// Our restart: do not wait for adjacencies that will not come.
+    GrCheck,
+    /// By now we have all the routes that there are.
+    Sweep,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -114,12 +122,17 @@ pub struct Nbr {
     pub conf: Option<NbrConf>,
     /// We help it restart: until then, and why.
     pub helper: Option<Helper>,
+    /// Why we last stopped helping, or did not begin.
+    pub helped: Option<&'static str>,
+    pub refused: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Helper {
     pub until: Ms,
+    /// In seconds: as asked for, and as granted.
     pub period: u32,
+    pub actual: u32,
     pub reason: u8,
 }
 
@@ -128,7 +141,7 @@ impl Nbr {
         Nbr {
             rid, addr, state: NbrState::Down, prio: 0, dr: 0, bdr: 0, options: 0, iface_id: 0, dd_seq: 0, master: false,
             last_dd: (0, 0, 0), dd_sent: vec![], summary: vec![], peer_more: true, requests: BTreeMap::new(), asked: None, rxmt: BTreeMap::new(),
-            crypt_seq: 0, changes: 0, resent: 0, regressed: None, full_since: 0, last_change: 0, bfd: false, conf: None, helper: None,
+            crypt_seq: 0, changes: 0, resent: 0, regressed: None, full_since: 0, last_change: 0, bfd: false, conf: None, helper: None, helped: None, refused: None,
         }
     }
     /// How hello packets name it as designated router.
@@ -277,6 +290,10 @@ pub struct Engine {
     pub stopping: bool,
     /// Graceful restart: do not originate until the adjacencies are back.
     pub restarting: bool,
+    pub restart: Option<crate::gr::Restart>,
+    /// The neighbors know that we are about to go away.
+    pub prepared: Option<crate::gr::Restart>,
+    pub last_helped: Option<&'static str>,
     pub stats: Stats,
     /// Numbers of version 3 LSAs, by what they describe.
     pub ids: Ids,
@@ -311,6 +328,10 @@ impl Ids {
             *next += 1;
             *next
         })
+    }
+    pub fn put(&mut self, kind: u16, area: u32, p: Prefix, id: u32) {
+        self.map.insert((kind, area, p), id);
+        self.next = self.next.max(id);
     }
 }
 
@@ -355,6 +376,9 @@ impl Engine {
             stub_router: false,
             stopping: false,
             restarting: false,
+            restart: None,
+            prepared: None,
+            last_helped: None,
             stats: Stats::default(),
             ids: Ids::default(),
             translating: BTreeSet::new(),
@@ -419,7 +443,7 @@ impl Engine {
             T::Req(i, n) => self.send_requests(i, n),
             T::Rxmt(i, n) => self.retransmit(i, n),
             T::Poll(i, n) => self.poll_timer(i, n),
-            T::Helper(i, n) => self.helper_end(i, n, "grace period over"),
+            T::Helper(i, n) => self.helper_end(i, n, crate::gr::TIMEOUT),
             T::Spf => self.run_spf(),
             T::Lsa(k) => self.lsa_timer(k),
             T::Pending(k) => {
@@ -434,6 +458,9 @@ impl Engine {
             T::GrEnd => self.restart_end("grace period over"),
             T::Aggregate => self.dirty_ext = true,
             T::Purge => self.purge(),
+            T::Grace(i) => self.grace_timer(i),
+            T::GrCheck => self.late_check(),
+            T::Sweep => self.out.push(Out::Sweep),
         }
     }
 
@@ -470,6 +497,7 @@ impl Engine {
         for i in nbma {
             self.sync_nbma(i);
         }
+        self.check_helpers();
         self.dirty = true;
         self.dirty_ext = true;
         self.schedule_spf();
@@ -766,7 +794,8 @@ impl Engine {
             let at = self.now + f.dead();
             self.timers.set(T::Wait(id), at);
         }
-        self.timers.set(T::Hello(id), self.now);
+        let hello = self.restart_iface(id);
+        self.timers.set(T::Hello(id), hello);
         self.update_groups(id);
         self.sync_nbma(id);
         self.dirty = true;
@@ -777,7 +806,7 @@ impl Engine {
         self.iface_down(id);
         let Some(f) = self.ifs.remove(&id) else { return };
         self.timers.cancel_if(|t| match t {
-            T::Hello(i) | T::Wait(i) | T::Ack(i) => *i == id,
+            T::Hello(i) | T::Wait(i) | T::Ack(i) | T::Grace(i) => *i == id,
             T::Lsa((Scope::Link(i), _)) | T::Pending((Scope::Link(i), _)) => *i == id,
             T::Poll(i, _) => *i == id,
             _ => false,
@@ -807,6 +836,7 @@ impl Engine {
         self.timers.cancel(T::Hello(id));
         self.timers.cancel(T::Wait(id));
         self.timers.cancel(T::Ack(id));
+        self.timers.cancel(T::Grace(id));
         self.update_groups(id);
         self.dirty = true;
     }
@@ -891,6 +921,11 @@ impl Engine {
     /// Before the end: withdraw what we have said.
     pub fn stop(&mut self) {
         self.stopping = true;
+        if self.is_prepared() {
+            // The neighbors go on as if we were there.
+            self.send_floods();
+            return;
+        }
         self.flush_all();
         let ids: Vec<IfId> = self.ifs.keys().copied().collect();
         self.send_floods();
