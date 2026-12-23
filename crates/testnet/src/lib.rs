@@ -4,9 +4,13 @@
 //! Needs root and `ip`. The FRR daemons are looked for in `$FRR_PREFIX`
 //! (default `/opt/frr`), installed there from the frr-10.7.1 sources.
 
+use module_api::config::{parse, ConfigLine};
+use module_api::{CmdError, Context, Failure, Instance, Module, RibService, Services, Setup, Stop};
+use rib_api::{EventSink, Proto, RibClient, RibClosed};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -186,5 +190,114 @@ impl Drop for Frr {
             let _ = p.wait();
         }
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct Rib(zebra::Handle);
+impl RibService for Rib {
+    fn connect(&self, proto: Proto, sink: EventSink) -> Result<Box<dyn RibClient>, RibClosed> {
+        self.0.connect(proto, sink)
+    }
+}
+
+/// Our own router: the zebra crate and protocol modules, in a namespace. All
+/// calls into them are made from inside it, since they may start threads.
+pub struct Host {
+    ns: String,
+    zebra: Option<zebra::Zebra>,
+    mods: Vec<Arc<dyn Instance>>,
+    pub services: Services,
+    failures: Arc<Mutex<Vec<Failure>>>,
+    _rib: module_api::Subscription,
+}
+
+fn inside<T: Send>(ns: &str, f: impl FnOnce() -> T + Send) -> T {
+    let path = format!("/run/netns/{ns}");
+    std::thread::scope(|s| {
+        let t = s.spawn(move || {
+            use std::os::fd::AsRawFd;
+            let h = std::fs::File::open(path).unwrap();
+            assert_eq!(unsafe { libc::setns(h.as_raw_fd(), libc::CLONE_NEWNET) }, 0);
+            f()
+        });
+        t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
+}
+
+impl Host {
+    #[track_caller]
+    pub fn start(ns: &Ns, modules: &[&dyn Module], conf: &str) -> Host {
+        let services = Services::default();
+        let failures = Arc::new(Mutex::new(vec![]));
+        let (zebra, rib, mods) = inside(&ns.name, || {
+            let z = zebra::Zebra::start(Default::default()).unwrap();
+            let rib = services.provide::<dyn RibService>(Arc::new(Rib(z.handle())));
+            let start = |m: &&dyn Module| {
+                let f = failures.clone();
+                let ctx = Context::new(Setup {
+                    module: m.name(),
+                    generation: 0,
+                    restarted: false,
+                    state_dir: std::env::temp_dir(),
+                    services: services.clone(),
+                    on_failure: Box::new(move |x| f.lock().unwrap().push(x)),
+                });
+                m.start(ctx).unwrap()
+            };
+            let mods: Vec<_> = modules.iter().map(start).collect();
+            (z, rib, mods)
+        });
+        let h = Host { ns: ns.name.clone(), zebra: Some(zebra), mods, services, failures, _rib: rib };
+        h.conf(conf);
+        h
+    }
+
+    /// Configure all modules. Panics unless every line is accepted by one.
+    #[track_caller]
+    pub fn conf(&self, text: &str) {
+        let e = self.try_conf(text);
+        assert!(e.is_empty(), "{e:#?}");
+    }
+    pub fn try_conf(&self, text: &str) -> Vec<String> {
+        let lines = parse(text);
+        let all: Vec<_> = inside(&self.ns, || self.mods.iter().map(|m| m.configure(&lines)).collect());
+        let verdict = |(i, l): (usize, &ConfigLine)| {
+            if let Some(e) = all.iter().find_map(|r| if let Err(CmdError::Failed(e)) = &r[i] { Some(e) } else { None }) {
+                return Some(format!("{}: {e}", l.line));
+            }
+            let shared = l.path.is_empty() && l.line.starts_with("interface ");
+            (!shared && all.iter().all(|r| r[i].is_err())).then(|| format!("{}: unknown", l.line))
+        };
+        lines.iter().enumerate().filter_map(verdict).collect()
+    }
+    pub fn config(&self) -> String {
+        self.mods.iter().map(|m| m.running_config()).collect()
+    }
+    /// Run an operational command of a module or of zebra.
+    #[track_caller]
+    pub fn show(&self, line: &str) -> String {
+        self.try_show(line).unwrap_or_else(|e| panic!("{line}: {e}"))
+    }
+    pub fn try_show(&self, line: &str) -> Result<String, String> {
+        for m in &self.mods {
+            let mut out = vec![];
+            match inside(&self.ns, || m.command(line, &mut out)) {
+                Ok(()) => return Ok(String::from_utf8(out).unwrap()),
+                Err(CmdError::Unknown) => {}
+                Err(CmdError::Failed(e)) => return Err(e),
+            }
+        }
+        self.zebra.as_ref().unwrap().handle().run(line)
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.mods.drain(..).for_each(|m| m.stop(Stop::Shutdown));
+        self.zebra.take();
+        let f = self.failures.lock().unwrap();
+        if !std::thread::panicking() {
+            assert!(f.is_empty(), "{f:?}");
+        }
     }
 }

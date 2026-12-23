@@ -1,15 +1,12 @@
-use crate::cli::{CmdError, CmdResult, Conf};
-use rib_api::{EventSink, Proto, RibClient, RibClosed, RibEvent};
-use std::io;
+use module_api::{CmdError, Command, ConfigLine, Context, Instance, Module, Stop};
+use rib_api::{EventSink, RibEvent};
+use std::io::{self, Write};
+use std::marker::PhantomData;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-
-/// Connects a protocol to the RIB; usually `zebra::Handle::connect`.
-pub type RibConnector = Arc<dyn Fn(Proto, EventSink) -> Result<Box<dyn RibClient>, RibClosed> + Send + Sync>;
 
 /// A file descriptor to wait for.
 #[derive(Clone, Copy, Debug)]
@@ -23,11 +20,20 @@ pub struct Watch {
 
 /// A protocol that runs on a thread of its own. It is created on that thread
 /// and never leaves it.
-pub trait Protocol: Sized {
+pub trait Protocol: Sized + 'static {
     /// Messages from other threads.
     type Input: Send + 'static;
-    /// Appears in logs and as the thread's name.
     const NAME: &'static str;
+    const COMMANDS: &'static [Command];
+
+    /// Is this a line of ours that requires the protocol to run? Until there is
+    /// one, no thread is started and all lines are answered with `Unknown`.
+    fn wants(line: &ConfigLine) -> bool;
+    /// The answer to operational commands while not running.
+    fn idle_command(_line: &str) -> Result<String, CmdError> {
+        Err(CmdError::Unknown)
+    }
+    fn new(ctx: Context, me: Handle<Self::Input>) -> io::Result<Self>;
 
     fn rib(&mut self, ev: RibEvent, now: Instant);
     fn input(&mut self, i: Self::Input, now: Instant);
@@ -37,20 +43,25 @@ pub trait Protocol: Sized {
     /// When to call [`Protocol::tick`] next.
     fn deadline(&self) -> Option<Instant>;
     fn tick(&mut self, now: Instant);
-    /// Execute one line in the configuration context `ctx`; see [`crate::Shell`].
-    fn command(&mut self, ctx: &[String], line: &str, now: Instant) -> CmdResult;
-    /// The running configuration.
-    fn config(&self) -> Vec<Conf>;
+
+    /// Take in one line of configuration.
+    fn configure(&mut self, line: &ConfigLine, now: Instant) -> Result<(), CmdError>;
+    /// Make the configuration effective, after one or more lines.
+    fn apply(&mut self, now: Instant);
+    fn running_config(&self) -> String;
+    /// `show`, `clear` and the like.
+    fn command(&mut self, line: &str, now: Instant) -> Result<String, CmdError>;
     /// Say goodbye to neighbors. Dropped afterwards.
-    fn stop(&mut self, _now: Instant) {}
+    fn stop(&mut self, _why: Stop, _now: Instant) {}
 }
 
 enum Msg<I> {
     Rib(RibEvent),
     Input(I),
-    Command(Vec<String>, String, Sender<CmdResult>),
-    Config(Sender<Vec<Conf>>),
-    Stop,
+    Configure(Vec<ConfigLine>, Sender<Vec<Result<(), CmdError>>>),
+    Command(String, Sender<Result<String, CmdError>>),
+    Config(Sender<String>),
+    Stop(Stop, Sender<()>),
 }
 
 struct Waker {
@@ -90,11 +101,17 @@ impl<I: Send + 'static> Handle<I> {
         self.waker.wake();
         ok
     }
+    /// Send and wait for the answer. `None` if the thread is gone.
+    fn ask<T>(&self, m: impl FnOnce(Sender<T>) -> Msg<I>) -> Option<T> {
+        let (tx, rx) = channel();
+        self.post(m(tx));
+        rx.recv().ok()
+    }
     /// False if the protocol has stopped.
     pub fn send(&self, i: I) -> bool {
         self.post(Msg::Input(i))
     }
-    /// A sink for [`RibConnector`] that feeds [`Protocol::rib`].
+    /// A sink for [`Context::connect_rib`] that feeds [`Protocol::rib`].
     pub fn rib_sink(&self) -> EventSink {
         let h = self.clone();
         Box::new(move |e| {
@@ -103,76 +120,109 @@ impl<I: Send + 'static> Handle<I> {
     }
 }
 
-/// Configures and queries a running protocol.
-pub trait Control: Send + Sync {
-    fn command(&self, ctx: &[String], line: &str) -> CmdResult;
-    fn config(&self) -> Vec<Conf>;
+/// Starts the protocol's thread when it is first needed.
+pub struct Lazy<P: Protocol> {
+    ctx: Context,
+    running: Mutex<Option<Handle<P::Input>>>,
+    stopped: AtomicBool,
 }
 
-impl<I: Send + 'static> Control for Handle<I> {
-    fn command(&self, ctx: &[String], line: &str) -> CmdResult {
-        let (tx, rx) = channel();
-        self.post(Msg::Command(ctx.to_vec(), line.into(), tx));
-        rx.recv().unwrap_or(Err(CmdError::Failed("the protocol is not running".into())))
+impl<P: Protocol> Lazy<P> {
+    pub fn new(ctx: Context) -> Arc<Lazy<P>> {
+        Arc::new(Lazy { ctx, running: Mutex::new(None), stopped: AtomicBool::new(false) })
     }
-    fn config(&self) -> Vec<Conf> {
-        let (tx, rx) = channel();
-        self.post(Msg::Config(tx));
-        rx.recv().unwrap_or_default()
+    pub fn running(&self) -> Option<Handle<P::Input>> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
-}
-
-/// A running protocol. Stops when dropped.
-pub struct Service<I: Send + 'static> {
-    handle: Handle<I>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl<I: Send + 'static> Service<I> {
-    /// Create the protocol with `make` on a new thread and run it there.
-    pub fn start<P, F>(make: F) -> io::Result<Service<I>>
-    where
-        P: Protocol<Input = I>,
-        F: FnOnce(Handle<I>) -> io::Result<P> + Send + 'static,
-    {
+    /// Starts the protocol if necessary.
+    pub fn handle(&self) -> io::Result<Handle<P::Input>> {
+        let mut r = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(h) = &*r {
+            return Ok(h.clone());
+        }
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(io::Error::other("the protocol has stopped"));
+        }
         let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
         let waker = Arc::new(Waker { fd: unsafe { OwnedFd::from_raw_fd(fd) }, signaled: AtomicBool::new(false) });
         let (tx, rx) = channel();
-        let handle = Handle { tx, waker: waker.clone() };
-        let h = handle.clone();
+        let handle = Handle { tx, waker };
+        let (h, ctx) = (handle.clone(), self.ctx.clone());
         let (ready_tx, ready) = channel();
-        let thread = std::thread::Builder::new().name(P::NAME.into()).spawn(move || {
-            let mut p = match make(h) {
-                Ok(p) => p,
-                Err(e) => return drop(ready_tx.send(Err(e))),
-            };
-            let _ = ready_tx.send(Ok(()));
-            // A bug in one protocol must not take the others down.
-            if catch_unwind(AssertUnwindSafe(|| run(&mut p, rx, &waker))).is_err() {
-                crate::log!(P::NAME, "stopped after an internal error");
+        self.ctx.spawn(P::NAME, move || {
+            let waker = h.waker.clone();
+            match P::new(ctx, h) {
+                Ok(mut p) => {
+                    let _ = ready_tx.send(Ok(()));
+                    run(&mut p, rx, &waker);
+                }
+                Err(e) => drop(ready_tx.send(Err(e))),
             }
         })?;
         ready.recv().unwrap_or_else(|_| Err(io::Error::other("the thread died")))?;
-        Ok(Service { handle, thread: Some(thread) })
-    }
-    pub fn handle(&self) -> Handle<I> {
-        self.handle.clone()
-    }
-    /// False after an internal error; start it again then.
-    pub fn is_running(&self) -> bool {
-        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+        *r = Some(handle.clone());
+        Ok(handle)
     }
 }
 
-impl<I: Send + 'static> Drop for Service<I> {
-    fn drop(&mut self) {
-        self.handle.post(Msg::Stop);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+impl<P: Protocol> Instance for Lazy<P> {
+    fn configure(&self, lines: &[ConfigLine]) -> Vec<Result<(), CmdError>> {
+        if self.running().is_none() && !lines.iter().any(P::wants) {
+            return vec![Err(CmdError::Unknown); lines.len()];
         }
+        let h = match self.handle() {
+            Ok(h) => h,
+            Err(e) => {
+                let f = |l| Err(if P::wants(l) { CmdError::Failed(e.to_string()) } else { CmdError::Unknown });
+                return lines.iter().map(f).collect();
+            }
+        };
+        h.ask(|tx| Msg::Configure(lines.to_vec(), tx)).unwrap_or_else(|| vec![Err("the protocol is not running".into()); lines.len()])
+    }
+    fn running_config(&self) -> String {
+        self.running().and_then(|h| h.ask(Msg::Config)).unwrap_or_default()
+    }
+    fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
+        let r = match self.running() {
+            Some(h) => h.ask(|tx| Msg::Command(line.into(), tx)).unwrap_or(Err("the protocol is not running".into())),
+            None => P::idle_command(line),
+        };
+        Ok(out.write_all(r?.as_bytes())?)
+    }
+    fn stop(&self, why: Stop) {
+        self.stopped.store(true, Ordering::Release);
+        let h = self.running.lock().unwrap_or_else(PoisonError::into_inner).take();
+        // If the thread is dead, so is the channel, and this returns at once.
+        h.and_then(|h| h.ask(|tx| Msg::Stop(why, tx)));
+    }
+}
+
+/// Makes a module of a protocol.
+pub struct ProtoModule<P>(PhantomData<fn() -> P>);
+
+impl<P> ProtoModule<P> {
+    pub const fn new() -> ProtoModule<P> {
+        ProtoModule(PhantomData)
+    }
+}
+impl<P> Default for ProtoModule<P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<P: Protocol> Module for ProtoModule<P> {
+    fn name(&self) -> &'static str {
+        P::NAME
+    }
+    fn commands(&self) -> &'static [Command] {
+        P::COMMANDS
+    }
+    fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
+        Ok(Lazy::<P>::new(ctx))
     }
 }
 
@@ -209,9 +259,18 @@ fn run<P: Protocol>(p: &mut P, rx: Receiver<Msg<P::Input>>, waker: &Waker) {
                     match m {
                         Msg::Rib(e) => p.rib(e, now),
                         Msg::Input(i) => p.input(i, now),
-                        Msg::Command(ctx, line, tx) => drop(tx.send(p.command(&ctx, &line, now))),
-                        Msg::Config(tx) => drop(tx.send(p.config())),
-                        Msg::Stop => return p.stop(now),
+                        Msg::Configure(lines, tx) => {
+                            let r = lines.iter().map(|l| p.configure(l, now)).collect();
+                            p.apply(now);
+                            let _ = tx.send(r);
+                        }
+                        Msg::Command(line, tx) => drop(tx.send(p.command(&line, now))),
+                        Msg::Config(tx) => drop(tx.send(p.running_config())),
+                        Msg::Stop(why, tx) => {
+                            p.stop(why, now);
+                            let _ = tx.send(());
+                            return;
+                        }
                     }
                     left -= 1;
                     if left == 0 {

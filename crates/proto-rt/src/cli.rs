@@ -1,48 +1,9 @@
-//! Commands and configuration, in the style of frr.conf.
+//! Parsing commands, and key chains.
 
 use crate::auth::{sha1, HmacAlgo};
-use crate::service::Control;
+use module_api::{CmdError, ConfigLine, Section};
 use std::collections::BTreeMap;
-use std::fmt;
-use std::sync::Arc;
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Reply {
-    /// Done; nothing to say.
-    Ok,
-    /// Done, and the following lines belong to the section this line opened.
-    Enter,
-    Text(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CmdError {
-    /// Not a command of this protocol, at least not in this context.
-    Unknown,
-    Failed(String),
-}
-
-impl fmt::Display for CmdError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CmdError::Unknown => f.write_str("unknown command"),
-            CmdError::Failed(s) => f.write_str(s),
-        }
-    }
-}
-
-impl From<String> for CmdError {
-    fn from(s: String) -> CmdError {
-        CmdError::Failed(s)
-    }
-}
-impl From<&str> for CmdError {
-    fn from(s: &str) -> CmdError {
-        CmdError::Failed(s.into())
-    }
-}
-
-pub type CmdResult = Result<Reply, CmdError>;
+use std::fmt::{self, Write};
 
 /// Parse a number within bounds.
 pub fn num<T: std::str::FromStr + PartialOrd + fmt::Display>(s: &str, min: T, max: T) -> Result<T, CmdError> {
@@ -58,8 +19,8 @@ pub fn parse<T: std::str::FromStr>(s: &str, what: &str) -> Result<T, CmdError> {
 }
 
 /// Text or JSON, depending on whether the command ended with `json`.
-pub fn show(json: bool, value: impl FnOnce() -> serde_json::Value, text: impl FnOnce() -> String) -> CmdResult {
-    Ok(Reply::Text(if json { format!("{}\n", serde_json::to_string_pretty(&value()).unwrap()) } else { text() }))
+pub fn show(json: bool, value: impl FnOnce() -> serde_json::Value, text: impl FnOnce() -> String) -> Result<String, CmdError> {
+    Ok(if json { format!("{}\n", serde_json::to_string_pretty(&value()).unwrap()) } else { text() })
 }
 
 /// Split off a final `json` or `detail`-like word.
@@ -67,125 +28,6 @@ pub fn strip<'a, 'b>(w: &'a [&'b str], word: &str) -> (&'a [&'b str], bool) {
     match w.split_last() {
         Some((l, r)) if *l == word => (r, true),
         _ => (w, false),
-    }
-}
-
-/// One line of configuration and the section it opens, if any.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Conf {
-    pub line: String,
-    pub sub: Option<Vec<Conf>>,
-}
-
-impl Conf {
-    pub fn line(s: impl Into<String>) -> Conf {
-        Conf { line: s.into(), sub: None }
-    }
-    pub fn section(s: impl Into<String>, sub: Vec<Conf>) -> Conf {
-        Conf { line: s.into(), sub: Some(sub) }
-    }
-    /// Join the configurations of several protocols: sections with the same
-    /// first line become one.
-    pub fn merge(all: impl IntoIterator<Item = Conf>) -> Vec<Conf> {
-        let mut out: Vec<Conf> = vec![];
-        for c in all {
-            match out.iter_mut().find(|o| o.line == c.line) {
-                Some(o) => {
-                    if let (Some(a), Some(b)) = (&mut o.sub, c.sub) {
-                        *a = Conf::merge(std::mem::take(a).into_iter().chain(b));
-                    }
-                }
-                None => out.push(c),
-            }
-        }
-        out
-    }
-    pub fn render(all: &[Conf]) -> String {
-        fn go(s: &mut String, all: &[Conf], depth: usize) {
-            for c in all {
-                *s += &format!("{:depth$}{}\n", "", c.line);
-                if let Some(sub) = &c.sub {
-                    go(s, sub, depth + 1);
-                    *s += &format!("{:depth$}exit\n{}", "", if depth == 0 { "!\n" } else { "" });
-                }
-            }
-        }
-        let mut s = String::new();
-        go(&mut s, all, 0);
-        s
-    }
-}
-
-/// Feeds lines to several protocols and keeps track of the section. A line that
-/// is unknown in the current section is tried in the ones around it.
-pub struct Shell {
-    protocols: Vec<Arc<dyn Control>>,
-    ctx: Vec<String>,
-}
-
-impl Shell {
-    pub fn new(protocols: Vec<Arc<dyn Control>>) -> Shell {
-        Shell { protocols, ctx: vec![] }
-    }
-
-    pub fn line(&mut self, line: &str) -> Result<String, CmdError> {
-        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
-        match line.as_str() {
-            "" => return Ok(String::new()),
-            "exit" | "quit" => {
-                self.ctx.pop();
-                return Ok(String::new());
-            }
-            "end" => {
-                self.ctx.clear();
-                return Ok(String::new());
-            }
-            "show running-config" => {
-                return Ok(Conf::render(&Conf::merge(self.protocols.iter().flat_map(|p| p.config()))));
-            }
-            l if l.starts_with(['!', '#']) => return Ok(String::new()),
-            l if l.starts_with("interface ") && l.split(' ').count() == 2 => {
-                self.ctx = vec![line];
-                return Ok(String::new());
-            }
-            _ => {}
-        }
-        for depth in (0..=self.ctx.len()).rev() {
-            let (mut known, mut enter, mut text) = (false, false, String::new());
-            for p in &self.protocols {
-                match p.command(&self.ctx[..depth], &line) {
-                    Ok(Reply::Ok) => known = true,
-                    Ok(Reply::Enter) => (known, enter) = (true, true),
-                    Ok(Reply::Text(t)) => {
-                        known = true;
-                        text += &t;
-                    }
-                    Err(CmdError::Unknown) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            if known {
-                self.ctx.truncate(depth);
-                if enter {
-                    self.ctx.push(line);
-                }
-                return Ok(text);
-            }
-        }
-        Err(CmdError::Unknown)
-    }
-
-    /// Execute a configuration file. Goes on after errors and returns them.
-    pub fn load(&mut self, text: &str) -> Vec<String> {
-        self.ctx.clear();
-        let mut errors = vec![];
-        for (n, l) in text.lines().enumerate() {
-            if let Err(e) = self.line(l) {
-                errors.push(format!("line {}: {}: {e}", n + 1, l.trim()));
-            }
-        }
-        self.ctx.clear();
-        errors
     }
 }
 
@@ -294,38 +136,36 @@ impl Keychain {
         })
     }
 
-    pub fn command(&mut self, ctx: &[String], w: &[&str]) -> CmdResult {
-        let ctx: Vec<Vec<&str>> = ctx.iter().map(|c| c.split(' ').collect()).collect();
-        let ctx: Vec<&[&str]> = ctx.iter().map(|c| &c[..]).collect();
-        match (&ctx[..], w) {
-            ([], ["key", "chain", name]) => {
-                self.chains.entry(name.to_string()).or_default();
-                Ok(Reply::Enter)
+    pub fn configure(&mut self, l: &ConfigLine) -> Result<(), CmdError> {
+        let (no, w) = l.words();
+        let name = |depth| l.parent(depth).and_then(|p: &str| p.rsplit(' ').next()).unwrap_or_default().to_string();
+        match (l.section(), &w[..]) {
+            (Section::Top, ["key", "chain", name]) => {
+                if no {
+                    self.chains.remove(*name);
+                } else {
+                    self.chains.entry(name.to_string()).or_default();
+                }
             }
-            ([], ["no", "key", "chain", name]) => {
-                self.chains.remove(*name);
-                Ok(Reply::Ok)
-            }
-            ([["key", "chain", chain]], ["key", id]) => {
+            (Section::KeyChain, ["key", id]) => {
                 let id = num(id, 0, u32::MAX)?;
-                self.chains.entry(chain.to_string()).or_default().entry(id).or_insert(Key {
-                    id, secret: None, algo: None, send: None, accept: None,
-                });
-                Ok(Reply::Enter)
+                let c = self.chains.entry(name(0)).or_default();
+                if no {
+                    c.remove(&id);
+                } else {
+                    c.entry(id).or_insert(Key { id, secret: None, algo: None, send: None, accept: None });
+                }
             }
-            ([["key", "chain", chain]], ["no", "key", id]) => {
-                self.chains.entry(chain.to_string()).or_default().remove(&num(id, 0, u32::MAX)?);
-                Ok(Reply::Ok)
-            }
-            ([["key", "chain", chain], ["key", id]], _) => {
-                let id = num(id, 0, u32::MAX)?;
-                let k = self.chains.get_mut(*chain).and_then(|c| c.get_mut(&id)).ok_or("the key is gone")?;
-                match w {
+            (Section::Key, _) => {
+                let id = num(&name(1), 0, u32::MAX)?;
+                let k = self.chains.get_mut(&name(0)).and_then(|c| c.get_mut(&id)).ok_or("the key is gone")?;
+                match w[..] {
+                    ["key-string", ..] if no => k.secret = None,
                     ["key-string", s] => k.secret = Some(s.to_string()),
-                    ["no", "key-string", ..] => k.secret = None,
+                    ["cryptographic-algorithm", ..] if no => k.algo = None,
                     ["cryptographic-algorithm", a] => {
-                        k.algo = Some(match *a {
-                            "null" | "none" | "cleartext" => KeyAlgo::Clear,
+                        k.algo = Some(match a {
+                            "null" => KeyAlgo::Clear,
                             "md5" => KeyAlgo::Md5,
                             "hmac-sha-1" => KeyAlgo::Hmac(HmacAlgo::Sha1),
                             "hmac-sha-256" => KeyAlgo::Hmac(HmacAlgo::Sha256),
@@ -334,36 +174,40 @@ impl Keychain {
                             _ => return Err(format!("unknown algorithm '{a}'").into()),
                         })
                     }
-                    ["no", "cryptographic-algorithm", ..] => k.algo = None,
-                    ["send-lifetime", t @ ..] => k.send = Some(Lifetime::parse(t)?),
-                    ["accept-lifetime", t @ ..] => k.accept = Some(Lifetime::parse(t)?),
-                    ["no", "send-lifetime", ..] => k.send = None,
-                    ["no", "accept-lifetime", ..] => k.accept = None,
+                    ["send-lifetime", ..] if no => k.send = None,
+                    ["accept-lifetime", ..] if no => k.accept = None,
+                    ["send-lifetime", ref t @ ..] => k.send = Some(Lifetime::parse(t)?),
+                    ["accept-lifetime", ref t @ ..] => k.accept = Some(Lifetime::parse(t)?),
                     _ => return Err(CmdError::Unknown),
                 }
-                Ok(Reply::Ok)
             }
-            _ => Err(CmdError::Unknown),
+            _ => return Err(CmdError::Unknown),
         }
+        Ok(())
     }
 
-    pub fn config(&self) -> Vec<Conf> {
-        let key = |k: &Key| {
-            let mut v = vec![];
-            if let Some(s) = &k.secret {
-                v.push(Conf::line(format!("key-string {s}")));
-            }
-            if let Some(a) = k.algo {
-                v.push(Conf::line(format!("cryptographic-algorithm {}", a.name())));
-            }
-            for (l, what) in [(&k.accept, "accept"), (&k.send, "send")] {
-                if let Some(l) = l {
-                    v.push(Conf::line(format!("{what}-lifetime {}", l.text)));
+    pub fn config(&self) -> String {
+        let mut o = String::new();
+        for (n, c) in &self.chains {
+            let _ = writeln!(o, "key chain {n}");
+            for k in c.values() {
+                let _ = writeln!(o, " key {}", k.id);
+                if let Some(s) = &k.secret {
+                    let _ = writeln!(o, "  key-string {s}");
                 }
+                if let Some(a) = k.algo {
+                    let _ = writeln!(o, "  cryptographic-algorithm {}", a.name());
+                }
+                for (l, what) in [(&k.accept, "accept"), (&k.send, "send")] {
+                    if let Some(l) = l {
+                        let _ = writeln!(o, "  {what}-lifetime {}", l.text);
+                    }
+                }
+                o += " exit\n";
             }
-            Conf::section(format!("key {}", k.id), v)
-        };
-        self.chains.iter().map(|(n, c)| Conf::section(format!("key chain {n}"), c.values().map(key).collect())).collect()
+            o += "exit\n!\n";
+        }
+        o
     }
 }
 
@@ -384,47 +228,22 @@ pub fn stable_id(name: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    struct Fake(&'static str, Mutex<Vec<String>>);
-    impl Control for Fake {
-        fn command(&self, ctx: &[String], line: &str) -> CmdResult {
-            self.1.lock().unwrap().push(format!("{}|{line}", ctx.join("/")));
-            match (ctx.len(), line) {
-                (0, l) if l == self.0 => Ok(Reply::Enter),
-                (1, "set") if ctx[0] == self.0 => Ok(Reply::Ok),
-                (0, "bad") => Err("no".into()),
-                _ => Err(CmdError::Unknown),
-            }
-        }
-        fn config(&self) -> Vec<Conf> {
-            vec![Conf::section("interface a", vec![Conf::line(self.0)])]
-        }
-    }
-
-    #[test]
-    fn sections_nest_and_unwind() {
-        let a = Arc::new(Fake("router a", Mutex::default()));
-        let b = Arc::new(Fake("router b", Mutex::default()));
-        let mut s = Shell::new(vec![a, b]);
-        assert_eq!(s.load("router a\n set\nrouter b\n set\nexit\n! x\nbad\nset"), ["line 7: bad: no", "line 8: set: unknown command"]);
-        assert_eq!(s.line("show running-config").unwrap(), "interface a\n router a\n router b\nexit\n!\n");
-    }
 
     #[test]
     fn keychain() {
         let mut k = Keychain::default();
-        let c = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let two = c(&["key chain x", "key 1"]);
-        assert_eq!(k.command(&[], &["key", "chain", "x"]), Ok(Reply::Enter));
-        assert_eq!(k.command(&two[..1], &["key", "1"]), Ok(Reply::Enter));
-        k.command(&two, &["key-string", "s"]).unwrap();
+        let mut load = |t: &str| module_api::config::parse(t).iter().for_each(|l| k.configure(l).unwrap());
+        load("key chain x\n key 1\n  key-string s");
         assert_eq!(k.sending("x").unwrap().id, 1);
-        k.command(&two, &"send-lifetime 00:00:00 1 Jan 2000 duration 5".split(' ').collect::<Vec<_>>()).unwrap();
+        let mut load = |t: &str| module_api::config::parse(t).iter().for_each(|l| k.configure(l).unwrap());
+        load("key chain x\n key 1\n  send-lifetime 00:00:00 1 Jan 2000 duration 5");
         let l = k.chains["x"][&1].send.clone().unwrap();
         assert_eq!((l.start, l.end), (Some(946684800), Some(946684805)));
         assert!(k.sending("x").is_none());
         assert_eq!(k.accepting("x", Some(1)).count(), 1);
         assert_eq!(parse_time(&["12:30:00", "29", "Feb", "2024"]), Ok(1709209800));
+        let mut again = Keychain::default();
+        module_api::config::parse(&k.config()).iter().for_each(|l| again.configure(l).unwrap());
+        assert_eq!(again.chains, k.chains);
     }
 }
