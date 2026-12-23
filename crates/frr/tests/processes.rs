@@ -557,15 +557,18 @@ fn northbound() {
         let r = GetRequest { r#type: 1, encoding: 0, with_defaults: false, path: vec![path] };
         let r = g.get(r).await.unwrap().into_inner().message().await.unwrap().unwrap();
         assert!(r.data.unwrap().data.contains("\"action\":\"deny\""));
-        // It is started again, and clients come back.
-        kill(northbound_pid(&t), libc::SIGKILL);
     });
+    // It is started again, and clients come back.
+    let old = northbound_pid(&t).unwrap();
+    kill(old, libc::SIGKILL);
+    // The old one could still take a connection while it dies.
+    eventually("a restart", || northbound_pid(&t).is_some_and(|p| p != old));
     eventually("a new process", || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() && Netconf::new(&t).rpc(get).contains("<action>deny</action>"));
     t.end();
 }
 
 /// The management does not know about it.
-fn northbound_pid(t: &Test) -> i32 {
+fn northbound_pid(t: &Test) -> Option<i32> {
     let own = t.p.id().to_string();
     let all = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok());
     all.into_iter()
@@ -573,7 +576,6 @@ fn northbound_pid(t: &Test) -> i32 {
             let read = |f: &str| std::fs::read_to_string(format!("/proc/{p}/{f}")).unwrap_or_default();
             read("status").lines().any(|l| l.split_whitespace().eq(["PPid:", &own])) && read("cmdline").contains("--child\0northbound")
         })
-        .unwrap()
 }
 
 /// Answers up to what is waited for.
