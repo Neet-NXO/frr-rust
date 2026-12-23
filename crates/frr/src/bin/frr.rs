@@ -24,6 +24,7 @@ fn modules(a: &Args) -> Vec<Box<dyn Module>> {
         Box::new(isis::Isis),
         Box::new(isis::OpenFabric),
         Box::new(vrrp::MODULE),
+        Box::new(nhrp::MODULE),
     ]
 }
 

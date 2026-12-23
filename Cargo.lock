@@ -125,6 +125,7 @@ dependencies = [
  "libc",
  "mimalloc",
  "module-api",
+ "nhrp",
  "ospf",
  "regex",
  "rip",
@@ -270,6 +271,18 @@ name = "module-api"
 version = "0.1.0"
 dependencies = [
  "rib-api",
+]
+
+[[package]]
+name = "nhrp"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "module-api",
+ "proto-rt",
+ "rib-api",
+ "serde_json",
+ "testnet",
 ]
 
 [[package]]
