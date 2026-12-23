@@ -450,6 +450,9 @@ impl Engine {
                 } else {
                     tab.touch(d, false);
                     tab.note(d, &p);
+                    if t < 2 {
+                        self.insts[inst].stats.added += 1;
+                    }
                     if p.peer != LOCAL {
                         let c = &mut self.peers[p.peer as usize].as_mut().expect("live peer").count[t];
                         c.paths += 1;

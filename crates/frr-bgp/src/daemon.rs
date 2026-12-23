@@ -134,6 +134,11 @@ impl Bgp {
         self.tx.send(Event::Apply(Box::new(c))).map_err(|_| GONE.into())
     }
 
+    /// What BGP shows to SNMP. Has nothing after BGP has ended.
+    pub fn mib(&self) -> Mib {
+        Mib(self.tx.clone())
+    }
+
     /// Use this BFD service from now on.
     pub fn bfd_setter(&self) -> impl Fn(Option<Arc<dyn bfd_api::Bfd>>) + Send + Sync + 'static {
         let tx = self.tx.clone();
@@ -172,6 +177,18 @@ impl Bgp {
 }
 
 const GONE: &str = "BGP is not running";
+
+/// Answers requests of SNMP.
+#[derive(Clone)]
+pub struct Mib(Sender<Event>);
+
+impl Mib {
+    pub fn ask(&self, oid: &[u32], next: bool) -> Option<(Vec<u32>, module_api::snmp::Value)> {
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        self.0.send(Event::Mib { oid: oid.into(), next, reply }).ok()?;
+        rx.recv().ok()?
+    }
+}
 
 #[derive(Clone)]
 pub struct Commander(Sender<Event>);

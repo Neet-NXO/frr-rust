@@ -22,6 +22,7 @@ mod families;
 mod flow;
 mod options;
 mod rib;
+mod snmp;
 
 /// One simulated neighbour, 10.0.0.<n>.
 struct Sim {
