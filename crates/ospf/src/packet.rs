@@ -152,8 +152,11 @@ impl Engine {
                 }
             }
         }
-        self.stats.tx[kind as usize - 1] += 1;
         self.out.push(Out::Send { ifindex: f.ifindex, src: Some(f.addr), dst, pkt: p });
+        self.stats.tx[kind as usize - 1] += 1;
+        if let Some(f) = self.ifs.get_mut(&i) {
+            f.tx[kind as usize - 1] += 1;
+        }
     }
 
     fn error(&mut self, what: &'static str) {
@@ -311,16 +314,21 @@ impl Engine {
         if !(1..=5).contains(&kind) {
             return Err("unknown packet type");
         }
+        let state = known.filter(|x| x.rid == rid).map(|x| x.state);
+        let reset = (f.params.reset_any == Some(true)).then(|| f.dead());
         self.stats.rx[kind as usize - 1] += 1;
+        if let Some(f) = self.ifs.get_mut(&i) {
+            f.rx[kind as usize - 1] += 1;
+        }
         if kind == HELLO {
             self.rx_hello(i, n, rid, src, body)?;
         } else {
-            let Some(x) = known.filter(|x| x.rid == rid && x.state >= NbrState::Init) else { return Err("not a neighbor") };
-            if kind != DD && x.state < NbrState::Exchange {
+            let Some(state) = state.filter(|s| *s >= NbrState::Init) else { return Err("not a neighbor") };
+            if kind != DD && state < NbrState::Exchange {
                 return Err("neighbor state too low");
             }
-            if f.params.reset_any == Some(true) {
-                self.timers.set(T::Inactive(i, n), self.now + f.dead());
+            if let Some(t) = reset {
+                self.timers.set(T::Inactive(i, n), self.now + t);
             }
             match kind {
                 DD => self.rx_dd(i, n, body)?,

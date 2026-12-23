@@ -151,6 +151,7 @@ impl Engine {
         }
         if let Some(x) = self.ifs.get_mut(&i).and_then(|f| f.nbrs.get_mut(&n)) {
             gone.iter().for_each(|k| drop(x.rxmt.remove(k)));
+            x.resent += !list.is_empty() as u32;
         }
         self.send_update(i, list, to);
         self.timers.set(T::Rxmt(i, n), self.now + every);

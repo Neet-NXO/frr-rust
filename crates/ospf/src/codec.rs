@@ -123,7 +123,7 @@ pub fn take_prefix(r: &mut Rd) -> Option<(Prefix, u8, u16)> {
     Some((take_addr(r, len)?, opt, third))
 }
 
-fn mask_len(m: u32) -> Option<u8> {
+pub fn mask_len(m: u32) -> Option<u8> {
     (m.leading_ones() == m.count_ones()).then_some(m.count_ones() as u8)
 }
 

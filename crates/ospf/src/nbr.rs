@@ -163,6 +163,9 @@ impl Engine {
         x.state = s;
         x.changes += 1;
         x.last_change = self.now;
+        if s < old {
+            x.regressed = Some((why.into(), self.now));
+        }
         if s == NbrState::Full {
             x.full_since = self.now;
         }

@@ -12,3 +12,4 @@ bfd-api = { path = "../bfd-api" }
 filter = { path = "../filter" }
 module-api = { path = "../module-api" }
 libc = "0.2"
+serde_json = { version = "1", features = ["preserve_order"] }

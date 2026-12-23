@@ -135,6 +135,68 @@ impl Tree {
     }
 }
 
+/// Example lines for a command in the notation of FRR's help: `[x]`, `<a|b>`,
+/// `{a|b}`, `(1-10)`, `A.B.C.D`, `NAME`. Every alternative is in one of them.
+pub fn samples(syntax: &str) -> Vec<String> {
+    /// Alternatives up to the closing bracket, each a list of ways.
+    fn group(s: &mut &str, close: Option<char>) -> Vec<String> {
+        let mut all = vec![];
+        let mut now = vec![String::new()];
+        let join = |a: Vec<String>, b: &[String]| -> Vec<String> {
+            // Not every combination: the first of one side with all of the other.
+            let mut v: Vec<String> = b.iter().map(|y| format!("{} {y}", a[0])).collect();
+            v.extend(a[1..].iter().map(|x| format!("{x} {}", b[0])));
+            v
+        };
+        while let Some(c) = s.chars().next() {
+            *s = &s[1..];
+            match c {
+                c if Some(c) == close => break,
+                '|' => all.append(&mut std::mem::replace(&mut now, vec![String::new()])),
+                ' ' => {}
+                '[' => {
+                    let mut g = group(s, Some(']'));
+                    g.push(String::new());
+                    now = join(now, &g);
+                }
+                '<' => {
+                    let g = group(s, Some('>'));
+                    now = join(now, &g);
+                }
+                '{' => {
+                    let mut g = group(s, Some('}'));
+                    if g.len() > 1 {
+                        g.push(g.join(" "));
+                    }
+                    now = join(now, &g);
+                }
+                c => {
+                    let end = s.find([' ', '|', ']', '>', '}']).unwrap_or(s.len());
+                    let w = format!("{c}{}", &s[..end]);
+                    *s = &s[end..];
+                    let v = match &w[..] {
+                        "A.B.C.D" => "10.1.2.3".into(),
+                        "A.B.C.D/M" => "10.1.0.0/16".into(),
+                        "X:X::X:X" => "2001:db8::1".into(),
+                        "X:X::X:X/M" => "2001:db8::/32".into(),
+                        "BANDWIDTH" | "PERCENTAGE" => "12.5".into(),
+                        "BITPATTERN" => "0x5".into(),
+                        w if w.starts_with('(') => w[1..].split('-').next().unwrap_or("1").to_string(),
+                        w => w.to_string(),
+                    };
+                    now = join(now, &[v]);
+                }
+            }
+        }
+        all.append(&mut now);
+        all
+    }
+    let mut v: Vec<String> = group(&mut &*syntax, None).iter().map(|l| words(l).join(" ")).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// A number between `lo` and `hi`.
 pub fn num<T: std::str::FromStr + PartialOrd>(s: Option<&&str>, lo: T, hi: T) -> Result<T, String> {
     let s = s.ok_or("incomplete command")?;
@@ -165,6 +227,12 @@ mod tests {
         single: &["ip ospf cost", "area % range %", "key-string"],
         negative: &["capability opaque"],
     };
+
+    #[test]
+    fn sample_lines() {
+        assert_eq!(samples("a <b|c (1-5)> [d]"), ["a b", "a b d", "a c 1 d"]);
+        assert_eq!(samples("x {a (2-3)|b}"), ["x a 2", "x a 2 b", "x b"]);
+    }
 
     #[test]
     fn edit() {

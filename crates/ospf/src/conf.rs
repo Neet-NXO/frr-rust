@@ -409,7 +409,7 @@ pub const SCHEMA: Schema = Schema {
         "redistribute", "redistribute %", "default-information originate", "distribute-list % out %", "default-metric",
         "distance ospf", "distance ospf6", "graceful-restart grace-period", "graceful-restart",
         "graceful-restart helper supported-grace-time", "graceful-restart helper enable", "graceful-restart helper enable %",
-        "graceful-restart helper strict-lsa-checking", "graceful-restart helper planned-only",
+        "graceful-restart helper strict-lsa-checking", "graceful-restart helper lsa-check-disable", "graceful-restart helper planned-only",
         "mpls-te router-address", "mpls-te inter-as", "router-info", "pce address", "pce scope", "pce flag",
         "segment-routing global-block", "segment-routing node-msd", "segment-routing prefix %",
         "summary-address %", "aggregation timer", "fast-reroute ti-lfa", "mpls ldp-sync holddown",
@@ -633,6 +633,8 @@ fn router_line(c: &mut Conf, w: &[&str]) -> R {
         }
         ["graceful-restart", "helper", "strict-lsa-checking"] => c.gr.strict = true,
         ["no", "graceful-restart", "helper", "strict-lsa-checking"] => c.gr.strict = false,
+        ["graceful-restart", "helper", "lsa-check-disable"] => c.gr.strict = false,
+        ["no", "graceful-restart", "helper", "lsa-check-disable"] => c.gr.strict = true,
         ["graceful-restart", "helper", "supported-grace-time", n] => c.gr.max_grace = num(Some(n), 10, 1800)?,
         ["graceful-restart", "helper", "planned-only"] => c.gr.planned_only = true,
         ["ospf", "opaque-lsa"] | ["capability", "opaque"] => c.opaque = true,

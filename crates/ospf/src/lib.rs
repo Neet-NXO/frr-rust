@@ -15,6 +15,8 @@ mod orig;
 pub mod packet;
 pub mod spf;
 mod show;
+mod show6;
+mod te;
 pub mod sr;
 mod syntax;
 

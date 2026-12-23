@@ -16,11 +16,11 @@ type Wanted = BTreeMap<DbKey, (u8, Vec<u8>)>;
 
 /// An external route we announce.
 #[derive(Clone, Debug, PartialEq)]
-struct Ext {
-    metric: u32,
-    type2: bool,
-    tag: u32,
-    fwd: Option<IpAddr>,
+pub struct Ext {
+    pub metric: u32,
+    pub type2: bool,
+    pub tag: u32,
+    pub fwd: Option<IpAddr>,
 }
 
 impl Engine {
@@ -171,7 +171,9 @@ impl Engine {
         let areas: Vec<u32> = self.areas.keys().copied().collect();
         for area in areas {
             let scope = Scope::Area(area);
-            let opt = self.lsa_options(area);
+            // Within an NSSA these say so, as in FRR; summaries do not.
+            let nssa = self.areas.get(&area).is_some_and(|a| a.conf.kind == AreaKind::Nssa);
+            let opt = if nssa { v2::O_NP as u8 } else { self.lsa_options(area) };
             let key = |kind, id| (scope, LsaKey { kind, id, adv: self.rid });
             let body = self.router_body(area);
             if self.v3 {
@@ -276,7 +278,7 @@ impl Engine {
         let transit = a.transit;
         let mut out: BTreeMap<Prefix, u32> = BTreeMap::new();
         let default: Prefix = if self.v3 { Prefix::v6(0, 0) } else { Prefix::v4(0, 0) };
-        if conf.kind == AreaKind::Stub || conf.kind == AreaKind::Nssa && conf.no_summary {
+        if conf.kind == AreaKind::Stub || conf.kind == AreaKind::Nssa && (conf.no_summary || !self.v3) {
             out.insert(default, conf.default_cost.unwrap_or(1));
         }
         let pol = &self.conf;
@@ -316,7 +318,8 @@ impl Engine {
                 .asbrs
                 .iter()
                 .filter(|(_, r)| r.area != area && (r.kind == Kind::Intra || r.area == 0) && r.cost < LS_INFINITY && elsewhere(&r.nhs))
-                // Those that only translate from an NSSA are ours to hide.
+                // What those in an NSSA announce comes out as ours.
+                .filter(|(_, r)| self.areas.get(&r.area).is_none_or(|a| a.conf.kind != AreaKind::Nssa))
                 .map(|(rid, r)| (*rid, r.cost))
                 .collect()
         } else {
@@ -371,7 +374,7 @@ impl Engine {
     }
 
     /// Routes to announce as external, after policy and aggregation.
-    fn externals(&self) -> BTreeMap<Prefix, Ext> {
+    pub fn externals(&self) -> BTreeMap<Prefix, Ext> {
         let mut out = BTreeMap::new();
         let mut agg: BTreeMap<Prefix, Ext> = BTreeMap::new();
         for (p, protos) in &self.redist {

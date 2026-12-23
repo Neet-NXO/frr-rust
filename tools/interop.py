@@ -4,7 +4,7 @@ A router is a namespace with either the `frr` binary of this repository or
 FRR's zebra and protocol daemons (from FRR_PREFIX, by default /opt/frr).
 Needs root.
 """
-import atexit, json, os, shutil, subprocess, time
+import atexit, json, os, shutil, subprocess, threading, time
 
 PREFIX = os.environ.get("FRR_PREFIX", "/opt/frr")
 BIN = os.environ.get("BIN", os.path.join(os.path.dirname(os.path.abspath(__file__)), "../target/debug"))
@@ -54,8 +54,9 @@ class Router:
         shutil.copy(f"{self.dir}/frr.conf", f"{etc}/frr.conf")
         for d in ["zebra", "mgmtd", "staticd"] + self.daemons:
             run(f"{PREFIX}/sbin/{d} -A 127.0.0.1 -i {self.dir}/{d}.pid --log stdout --log-level info -u root -g root -N {self.name}")
-            time.sleep(0.4)
-        time.sleep(1)
+            self.wait(lambda: os.path.exists(f"/var/run/frr/{self.name}/{d}.vty"), what=d)
+        # Both have to know mgmtd, or static routes are lost.
+        self.wait(lambda: open(f"{self.dir}/log").read().count("registers with mgmtd") >= 2, what="mgmtd's clients")
         out = sh(f"ip netns exec {self.name} {PREFIX}/bin/vtysh -N {self.name} -b 2>&1", check=False)
         if out.strip():
             print(self.name, out)
@@ -101,6 +102,13 @@ class Router:
             except subprocess.TimeoutExpired:
                 p.kill()
         self.procs = []
+
+
+def start(*pairs):
+    """Start several routers, each with its configuration, at the same time."""
+    ts = [threading.Thread(target=r.start, args=(c,)) for r, c in pairs]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
 
 
 def link(a, ia, b, ib):

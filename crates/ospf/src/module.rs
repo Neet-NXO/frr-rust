@@ -411,7 +411,7 @@ impl Proc {
     }
 
     fn show(&mut self, a: &[&str], now: Ms) -> Option<String> {
-        crate::show::show(self.v3, &mut self.members, a, now)
+        if self.v3 { crate::show6::show(&mut self.members, a, now) } else { crate::show::show(&mut self.members, a, now) }
     }
 
     fn clear(&mut self, a: &[&str], now: Ms) -> Option<String> {

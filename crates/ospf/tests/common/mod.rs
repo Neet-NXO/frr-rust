@@ -69,7 +69,7 @@ pub fn info(ifindex: u32, name: &str, addrs: &[&str]) -> InterfaceInfo {
         .collect();
     InterfaceInfo {
         ifindex, name: name.into(), vrf: VrfId::DEFAULT, mtu: 1500, mac: vec![2, 0, 0, 0, 0, ifindex as u8], admin_up: true,
-        oper_up: true, kind: String::new(), parent: 0, speed: None, loopback: name == "lo", broadcast: true, pointopoint: false,
+        oper_up: true, kind: String::new(), parent: 0, speed: Some(100_000), loopback: name == "lo", broadcast: true, pointopoint: false,
         multicast: true, addrs,
     }
 }

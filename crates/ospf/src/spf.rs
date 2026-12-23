@@ -43,6 +43,17 @@ pub struct Route {
     pub nhs: Nhs,
     /// Whose LSA it comes from.
     pub adv: u32,
+    pub since: Since,
+}
+
+/// When a route changed last; does not count when comparing routes.
+#[derive(Clone, Copy, Debug, Default, Eq)]
+pub struct Since(pub igp::timer::Ms);
+
+impl PartialEq for Since {
+    fn eq(&self, _: &Since) -> bool {
+        true
+    }
 }
 
 /// The way to a border router.
@@ -275,7 +286,7 @@ impl Engine {
         let s = &a.spf;
         let mut add = |p: Prefix, cost: u32, node: u32, adv: u32| {
             let nhs = if node == s.root { self.local(&p) } else { s.nhs(node) };
-            Engine::put(table, p, Route { kind: Kind::Intra, area, cost, cost2: 0, tag: 0, nhs, adv });
+            Engine::put(table, p, Route { kind: Kind::Intra, area, cost, cost2: 0, tag: 0, nhs, adv, since: Since(0) });
         };
         if self.v3 {
             for (k, l) in a.db.of(v3::INTRA_PREFIX) {
@@ -462,7 +473,7 @@ impl Engine {
                 continue;
             }
             let cost = br.cost.saturating_add(m);
-            let r = Route { kind: Kind::Inter, area, cost, cost2: 0, tag: 0, nhs: br.nhs.clone(), adv: k.adv };
+            let r = Route { kind: Kind::Inter, area, cost, cost2: 0, tag: 0, nhs: br.nhs.clone(), adv: k.adv, since: Since(0) };
             if transit {
                 // Shortcut for a path through the backbone, RFC 2328, 16.3.
                 if let Some(o) = table.get_mut(&p).filter(|o| o.area == 0 && matches!(o.kind, Kind::Intra | Kind::Inter)) {
@@ -548,6 +559,7 @@ impl Engine {
                     tag: x.tag,
                     nhs,
                     adv: k.adv,
+                    since: Since(0),
                 };
                 if r.nhs.is_empty() {
                     continue;
@@ -660,6 +672,9 @@ impl Engine {
             self.routes.force = true;
             return;
         }
+        for (p, r) in &mut self.routes.table {
+            r.since = old.get(p).filter(|o| *o == r).map_or(Since(self.now), |o| o.since);
+        }
         let mut b = RouteBatch::new(self.vrf);
         let mut attrs = HashMap::new();
         for (p, r) in &self.routes.table {
@@ -680,6 +695,6 @@ impl Engine {
     }
 }
 
-fn discard() -> Route {
-    Route { kind: Kind::Discard, area: 0, cost: 0, cost2: 0, tag: 0, nhs: Arc::from([]), adv: 0 }
+pub fn discard() -> Route {
+    Route { kind: Kind::Discard, area: 0, cost: 0, cost2: 0, tag: 0, nhs: Arc::from([]), adv: 0, since: Since(0) }
 }

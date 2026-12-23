@@ -103,6 +103,10 @@ pub struct Nbr {
     pub rxmt: BTreeMap<DbKey, Arc<[u8]>>,
     pub crypt_seq: u64,
     pub changes: u32,
+    /// Update packets sent again.
+    pub resent: u32,
+    /// Why and when it last lost state.
+    pub regressed: Option<(String, Ms)>,
     pub full_since: Ms,
     pub last_change: Ms,
     pub bfd: bool,
@@ -124,7 +128,7 @@ impl Nbr {
         Nbr {
             rid, addr, state: NbrState::Down, prio: 0, dr: 0, bdr: 0, options: 0, iface_id: 0, dd_seq: 0, master: false,
             last_dd: (0, 0, 0), dd_sent: vec![], summary: vec![], peer_more: true, requests: BTreeMap::new(), asked: None, rxmt: BTreeMap::new(),
-            crypt_seq: 0, changes: 0, full_since: 0, last_change: 0, bfd: false, conf: None, helper: None,
+            crypt_seq: 0, changes: 0, resent: 0, regressed: None, full_since: 0, last_change: 0, bfd: false, conf: None, helper: None,
         }
     }
     /// How hello packets name it as designated router.
@@ -163,6 +167,9 @@ pub struct Iface {
     /// Transit area and router id of the other end.
     pub vlink: Option<(u32, u32)>,
     pub changes: u32,
+    /// Packets received and sent, by type.
+    pub rx: [u64; 5],
+    pub tx: [u64; 5],
     /// Has joined AllSPFRouters, AllDRouters.
     pub groups: (bool, bool),
     pub ldp_wait: bool,
@@ -633,7 +640,7 @@ impl Engine {
         Iface {
             ifindex: l.ifindex, name: l.name.clone(), area, kind, state: IfState::Down, addr, plen, peer, prefixes,
             mtu: p.ifmtu.unwrap_or(l.mtu).min(l.mtu.max(1)), cost, params: p, passive, dr: 0, bdr: 0, nbrs: BTreeMap::new(),
-            db: Db::default(), acks: vec![], flood: BTreeSet::new(), vlink: None, changes: 0, groups: (false, false), ldp_wait: false,
+            db: Db::default(), acks: vec![], flood: BTreeSet::new(), vlink: None, changes: 0, rx: [0; 5], tx: [0; 5], groups: (false, false), ldp_wait: false,
         }
     }
 
@@ -716,7 +723,7 @@ impl Engine {
                 ifindex: 0, name: format!("VLINK{}", id - 1), area: 0, kind: NetType::Virtual, state: IfState::Down,
                 addr: Ipv4Addr::UNSPECIFIED.into(), plen: 32, peer: None, prefixes: vec![], mtu: 1500, cost: 0, params: p,
                 passive: false, dr: 0, bdr: 0, nbrs: BTreeMap::new(), db: Db::default(), acks: vec![], flood: BTreeSet::new(),
-                vlink: Some(v), changes: 0, groups: (true, false), ldp_wait: false,
+                vlink: Some(v), changes: 0, rx: [0; 5], tx: [0; 5], groups: (true, false), ldp_wait: false,
             };
             // It comes up when the shortest path tree reaches the other end.
             self.ifs.insert(id, f);

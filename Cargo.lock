@@ -225,6 +225,7 @@ dependencies = [
  "libc",
  "module-api",
  "rib-api",
+ "serde_json",
 ]
 
 [[package]]
