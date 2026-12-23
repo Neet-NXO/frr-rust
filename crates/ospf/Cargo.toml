@@ -1,0 +1,13 @@
+[package]
+name = "ospf"
+description = "OSPFv2 and OSPFv3"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+igp = { path = "../igp" }
+rib-api = { path = "../rib-api" }
+bfd-api = { path = "../bfd-api" }
+module-api = { path = "../module-api" }
+libc = "0.2"

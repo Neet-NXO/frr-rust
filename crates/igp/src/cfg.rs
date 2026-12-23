@@ -47,7 +47,15 @@ impl Schema {
     fn key<'a>(&self, w: &[&'a str]) -> Vec<&'a str> {
         // An interface is known by its name alone, whatever its VRF.
         let n = if w.len() > 1 && w[0] == "interface" { Some(2) } else { self.single.iter().filter_map(|p| matches(p, w)).max() };
-        w[..n.unwrap_or(w.len())].to_vec()
+        let n = n.unwrap_or(w.len());
+        let mut key = w[..n].to_vec();
+        // `ip ospf cost 5 10.0.0.1` is for one address of the interface only.
+        if let (["ip", "ospf", ..], [.., last]) = (w, &w[n..]) {
+            if last.parse::<std::net::Ipv4Addr>().is_ok() && (w.len() > n + 1 || key.last() != Some(&"area")) {
+                key.push(last);
+            }
+        }
+        key
     }
 
     /// Apply one line inside the sections of `path`. Returns whether the tree changed.

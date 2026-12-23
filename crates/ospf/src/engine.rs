@@ -1,0 +1,887 @@
+//! One OSPF instance: its state, its timers and its interfaces.
+
+use crate::conf::*;
+use crate::lsa::*;
+use crate::spf::Routes;
+use igp::throttle::Throttle;
+use igp::timer::{Ms, Rng, Timers};
+use igp::wire::ip4;
+use rib_api::{InterfaceInfo, Prefix, Proto, RedistributedRoute, RouteAttrs, RouteBatch, VrfId};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+
+/// An interface of the engine. OSPFv2 has one for each subnet of a link.
+pub type IfId = u32;
+/// A neighbor on an interface: by router id, or by address where version 2 says so.
+pub type NbrId = u32;
+
+/// What the engine wants done.
+#[derive(Clone, Debug)]
+pub enum Out {
+    Send { ifindex: u32, src: Option<IpAddr>, dst: IpAddr, pkt: Vec<u8> },
+    /// Receive packets for this multicast group.
+    Member { ifindex: u32, group: IpAddr, on: bool },
+    Routes(RouteBatch),
+    /// Watch this neighbor with BFD, or no longer.
+    Bfd { ifindex: u32, local: IpAddr, peer: IpAddr, conf: Option<BfdConf> },
+    /// Labels, for segment routing: the whole new state of those that changed.
+    Labels(Vec<(u32, Option<rib_api::LabelAction>)>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum T {
+    Hello(IfId),
+    Wait(IfId),
+    Ack(IfId),
+    Inactive(IfId, NbrId),
+    Dd(IfId, NbrId),
+    Req(IfId, NbrId),
+    Rxmt(IfId, NbrId),
+    Poll(IfId, NbrId),
+    /// The other side restarts gracefully.
+    Helper(IfId, NbrId),
+    Spf,
+    /// Refresh our own LSA, or flush one that reached its maximum age.
+    Lsa(DbKey),
+    /// Originate what was held back by the minimum interval.
+    Pending(DbKey),
+    /// Max-metric, on startup.
+    StubEnd,
+    /// Our own graceful restart.
+    GrEnd,
+    Aggregate,
+    Purge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IfState {
+    Down,
+    Loopback,
+    Waiting,
+    P2p,
+    DrOther,
+    Backup,
+    Dr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NbrState {
+    Down,
+    Attempt,
+    Init,
+    TwoWay,
+    ExStart,
+    Exchange,
+    Loading,
+    Full,
+}
+
+pub struct Nbr {
+    pub rid: u32,
+    pub addr: IpAddr,
+    pub state: NbrState,
+    pub prio: u8,
+    pub dr: u32,
+    pub bdr: u32,
+    pub options: u32,
+    /// Version 3.
+    pub iface_id: u32,
+    pub dd_seq: u32,
+    /// We are the master of the exchange.
+    pub master: bool,
+    pub last_dd: (u8, u32, u32),
+    /// Last description packet, for retransmission.
+    pub dd_sent: Vec<u8>,
+    /// What is still to be described, in reverse.
+    pub summary: Vec<DbKey>,
+    pub peer_more: bool,
+    pub requests: BTreeMap<LsaKey, (i32, u16, u16)>,
+    /// The last of those in the latest request packet.
+    pub asked: Option<LsaKey>,
+    /// Sent and not yet acknowledged.
+    pub rxmt: BTreeMap<DbKey, Arc<[u8]>>,
+    pub crypt_seq: u64,
+    pub changes: u32,
+    pub full_since: Ms,
+    pub last_change: Ms,
+    pub bfd: bool,
+    /// Configured (NBMA).
+    pub conf: Option<NbrConf>,
+    /// We help it restart: until then, and why.
+    pub helper: Option<Helper>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Helper {
+    pub until: Ms,
+    pub period: u32,
+    pub reason: u8,
+}
+
+impl Nbr {
+    pub fn new(rid: u32, addr: IpAddr) -> Nbr {
+        Nbr {
+            rid, addr, state: NbrState::Down, prio: 0, dr: 0, bdr: 0, options: 0, iface_id: 0, dd_seq: 0, master: false,
+            last_dd: (0, 0, 0), dd_sent: vec![], summary: vec![], peer_more: true, requests: BTreeMap::new(), asked: None, rxmt: BTreeMap::new(),
+            crypt_seq: 0, changes: 0, full_since: 0, last_change: 0, bfd: false, conf: None, helper: None,
+        }
+    }
+    /// How hello packets name it as designated router.
+    pub fn ident(&self, v3: bool) -> u32 {
+        match self.addr {
+            IpAddr::V4(a) if !v3 => a.into(),
+            _ => self.rid,
+        }
+    }
+}
+
+pub struct Iface {
+    pub ifindex: u32,
+    pub name: String,
+    pub area: u32,
+    pub kind: NetType,
+    pub state: IfState,
+    /// Version 3: link-local.
+    pub addr: IpAddr,
+    pub plen: u8,
+    pub peer: Option<Ipv4Addr>,
+    /// Version 3: global prefixes.
+    pub prefixes: Vec<Prefix>,
+    pub mtu: u32,
+    pub cost: u32,
+    pub params: IfParams,
+    pub passive: bool,
+    pub dr: u32,
+    pub bdr: u32,
+    pub nbrs: BTreeMap<NbrId, Nbr>,
+    /// Link scope.
+    pub db: Db,
+    pub acks: Vec<[u8; HDR]>,
+    /// To send when the current events are dealt with.
+    pub flood: BTreeSet<DbKey>,
+    /// Transit area and router id of the other end.
+    pub vlink: Option<(u32, u32)>,
+    pub changes: u32,
+    /// Has joined AllSPFRouters, AllDRouters.
+    pub groups: (bool, bool),
+    pub ldp_wait: bool,
+}
+
+impl Iface {
+    pub fn hello(&self) -> Ms {
+        match self.params.hello_multiplier {
+            Some(m) => 1000 / m as Ms,
+            None => self.params.hello.unwrap_or(10) as Ms * 1000,
+        }
+    }
+    pub fn dead(&self) -> Ms {
+        self.params.dead.map_or_else(|| self.params.hello.map_or(40_000, |h| h as Ms * 4000), |d| d as Ms)
+    }
+    pub fn retransmit(&self) -> Ms {
+        self.params.retransmit.unwrap_or(5) as Ms * 1000
+    }
+    pub fn delay(&self) -> u16 {
+        self.params.transmit_delay.unwrap_or(1)
+    }
+    pub fn prio(&self) -> u8 {
+        self.params.priority.unwrap_or(1)
+    }
+    /// How we are named as designated router.
+    pub fn ident(&self, v3: bool, rid: u32) -> u32 {
+        match self.addr {
+            IpAddr::V4(a) if !v3 => a.into(),
+            _ => rid,
+        }
+    }
+    /// Elects a designated router.
+    pub fn multi_access(&self) -> bool {
+        matches!(self.kind, NetType::Broadcast | NetType::Nbma)
+    }
+    pub fn full(&self) -> impl Iterator<Item = &Nbr> {
+        self.nbrs.values().filter(|n| n.state == NbrState::Full || n.helper.is_some())
+    }
+    /// The subnet, version 2.
+    pub fn subnet(&self) -> Prefix {
+        Prefix::new(self.addr, self.plen)
+    }
+    /// The network counts as transit: it has a designated router with a full adjacency.
+    pub fn transit(&self, v3: bool, rid: u32) -> bool {
+        if !self.multi_access() || self.dr == 0 {
+            return false;
+        }
+        if self.state == IfState::Dr {
+            self.full().next().is_some()
+        } else {
+            self.state >= IfState::DrOther && self.dr != self.ident(v3, rid) && self.full().any(|n| n.ident(v3) == self.dr)
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Area {
+    pub conf: AreaConf,
+    pub db: Db,
+    /// Virtual links pass through it.
+    pub transit: bool,
+    pub spf_runs: u32,
+    /// Router or network LSAs have changed since the last calculation.
+    pub topology: bool,
+    pub spf: crate::spf::AreaSpf,
+}
+
+pub struct Engine {
+    pub v3: bool,
+    pub conf: Conf,
+    pub vrf: VrfId,
+    /// 0 until one is known.
+    pub rid: u32,
+    /// From the RIB, if none is configured.
+    pub auto_rid: u32,
+    pub now: Ms,
+    /// Unix time in milliseconds at `now == 0`.
+    pub wall: i64,
+    pub links: BTreeMap<u32, InterfaceInfo>,
+    pub ifs: BTreeMap<IfId, Iface>,
+    next_if: IfId,
+    pub areas: BTreeMap<u32, Area>,
+    pub as_db: Db,
+    pub timers: Timers<T>,
+    pub rng: Rng,
+    pub out: Vec<Out>,
+    pub throttle: Throttle,
+    /// Router, network and similar LSAs must be computed again.
+    pub dirty: bool,
+    /// The same for external ones.
+    pub dirty_ext: bool,
+    pub abr: bool,
+    pub asbr: bool,
+    /// Held back by the minimum interval.
+    pub pending: HashMap<DbKey, (u8, Vec<u8>)>,
+    /// LSAs at their maximum age, to be removed when all neighbors know.
+    pub aged: BTreeSet<DbKey>,
+    pub routes: Routes,
+    /// Routes of other protocols.
+    pub redist: BTreeMap<Prefix, BTreeMap<Proto, RouteAttrs>>,
+    pub crypt_seq: u64,
+    pub started: Ms,
+    /// Advertise ourselves as no way through.
+    pub stub_router: bool,
+    pub stopping: bool,
+    /// Graceful restart: do not originate until the adjacencies are back.
+    pub restarting: bool,
+    pub stats: Stats,
+    /// Numbers of version 3 LSAs, by what they describe.
+    pub ids: Ids,
+    /// NSSA translation: areas where another router does it.
+    pub translating: BTreeSet<u32>,
+    pub sr: crate::sr::Sr,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub spf_runs: u32,
+    pub spf_last: Ms,
+    pub spf_us: u64,
+    pub originated: u32,
+    pub received: u32,
+    pub rx: [u64; 5],
+    pub tx: [u64; 5],
+    pub errors: BTreeMap<&'static str, u64>,
+}
+
+/// Stable numbers for LSAs that have no natural identifier.
+#[derive(Default)]
+pub struct Ids {
+    map: HashMap<(u16, u32, Prefix), u32>,
+    next: u32,
+}
+
+impl Ids {
+    pub fn get(&mut self, kind: u16, area: u32, p: Prefix) -> u32 {
+        let next = &mut self.next;
+        *self.map.entry((kind, area, p)).or_insert_with(|| {
+            *next += 1;
+            *next
+        })
+    }
+}
+
+pub fn all_spf(v3: bool) -> IpAddr {
+    if v3 { Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 5).into() } else { Ipv4Addr::new(224, 0, 0, 5).into() }
+}
+pub fn all_dr(v3: bool) -> IpAddr {
+    if v3 { Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 6).into() } else { Ipv4Addr::new(224, 0, 0, 6).into() }
+}
+
+impl Engine {
+    /// `wall` is the Unix time in milliseconds that corresponds to time 0.
+    pub fn new(v3: bool, vrf: VrfId, now: Ms, wall: i64, seed: u64) -> Engine {
+        Engine {
+            v3,
+            conf: Conf::new(v3),
+            vrf,
+            rid: 0,
+            auto_rid: 0,
+            now,
+            wall,
+            links: BTreeMap::new(),
+            ifs: BTreeMap::new(),
+            next_if: 1,
+            areas: BTreeMap::new(),
+            as_db: Db::default(),
+            timers: Timers::default(),
+            rng: Rng::new(seed),
+            out: vec![],
+            throttle: Throttle::new(),
+            dirty: false,
+            dirty_ext: false,
+            abr: false,
+            asbr: false,
+            pending: HashMap::new(),
+            aged: BTreeSet::new(),
+            routes: Routes::default(),
+            redist: BTreeMap::new(),
+            // Greater than whatever was used before a restart.
+            crypt_seq: ((wall + now as i64) / 1000) as u64,
+            started: now,
+            stub_router: false,
+            stopping: false,
+            restarting: false,
+            stats: Stats::default(),
+            ids: Ids::default(),
+            translating: BTreeSet::new(),
+            sr: Default::default(),
+        }
+    }
+
+    pub fn unix(&self) -> i64 {
+        (self.wall + self.now as i64) / 1000
+    }
+
+    pub fn db(&self, s: Scope) -> Option<&Db> {
+        match s {
+            Scope::As => Some(&self.as_db),
+            Scope::Area(a) => self.areas.get(&a).map(|a| &a.db),
+            Scope::Link(i) => self.ifs.get(&i).map(|i| &i.db),
+        }
+    }
+    pub fn db_mut(&mut self, s: Scope) -> Option<&mut Db> {
+        match s {
+            Scope::As => Some(&mut self.as_db),
+            Scope::Area(a) => self.areas.get_mut(&a).map(|a| &mut a.db),
+            Scope::Link(i) => self.ifs.get_mut(&i).map(|i| &mut i.db),
+        }
+    }
+    pub fn lsa(&self, k: &DbKey) -> Option<&Lsa> {
+        self.db(k.0)?.get(&k.1)
+    }
+
+    pub fn deadline(&self) -> Option<Ms> {
+        if self.dirty || self.dirty_ext || !self.out.is_empty() { Some(self.now) } else { self.timers.next() }
+    }
+
+    /// Advance the time, run what is due, and gather what is to be sent.
+    pub fn tick(&mut self, now: Ms) {
+        self.now = self.now.max(now);
+        while let Some(t) = self.timers.pop(self.now) {
+            self.timer(t);
+        }
+        if self.dirty {
+            self.dirty = false;
+            self.originate();
+        }
+        if self.dirty_ext {
+            self.dirty_ext = false;
+            self.originate_external();
+        }
+        self.send_floods();
+    }
+
+    fn timer(&mut self, t: T) {
+        match t {
+            T::Hello(i) => self.hello_timer(i),
+            T::Wait(i) => {
+                if self.ifs.get(&i).is_some_and(|f| f.state == IfState::Waiting) {
+                    self.elect(i);
+                }
+            }
+            T::Ack(i) => self.send_acks(i),
+            T::Inactive(i, n) => self.nbr_down(i, n, "inactivity timer"),
+            T::Dd(i, n) => self.dd_timer(i, n),
+            T::Req(i, n) => self.send_requests(i, n),
+            T::Rxmt(i, n) => self.retransmit(i, n),
+            T::Poll(i, n) => self.poll_timer(i, n),
+            T::Helper(i, n) => self.helper_end(i, n, "grace period over"),
+            T::Spf => self.run_spf(),
+            T::Lsa(k) => self.lsa_timer(k),
+            T::Pending(k) => {
+                if let Some((opt, body)) = self.pending.remove(&k) {
+                    self.put_own(k, opt, body);
+                }
+            }
+            T::StubEnd => {
+                self.stub_router = false;
+                self.dirty = true;
+            }
+            T::GrEnd => self.restart_end("grace period over"),
+            T::Aggregate => self.dirty_ext = true,
+            T::Purge => self.purge(),
+        }
+    }
+
+    /// Interfaces or neighbors have changed: calculate everything again.
+    pub fn schedule_spf(&mut self) {
+        self.areas.values_mut().for_each(|a| a.topology = true);
+        self.schedule_routes();
+    }
+
+    /// As above, but the shortest path trees are still good.
+    pub fn schedule_routes(&mut self) {
+        if !self.timers.active(T::Spf) {
+            let at = self.throttle.schedule(self.now, &self.conf.spf);
+            self.timers.set(T::Spf, at);
+        }
+    }
+
+    // ---- configuration and interfaces ----
+
+    pub fn configure(&mut self, conf: Conf) {
+        if conf == self.conf {
+            return;
+        }
+        let old = std::mem::replace(&mut self.conf, conf);
+        self.update_rid();
+        if self.conf.max_metric_startup.is_some() && old.max_metric_startup.is_none() && self.now < self.started + 1000 {
+            self.stub_router = true;
+            let s = self.conf.max_metric_startup.unwrap_or(0) as Ms;
+            self.timers.set(T::StubEnd, self.now + s * 1000);
+        }
+        self.sync_areas();
+        self.sync_ifaces();
+        let nbma: Vec<IfId> = self.ifs.iter().filter(|(_, f)| f.kind == NetType::Nbma).map(|(i, _)| *i).collect();
+        for i in nbma {
+            self.sync_nbma(i);
+        }
+        self.dirty = true;
+        self.dirty_ext = true;
+        self.schedule_spf();
+    }
+
+    fn update_rid(&mut self) {
+        let want = self.conf.router_id.unwrap_or_else(|| {
+            // Keep what we have: a change resets all adjacencies.
+            if self.rid != 0 && old_rid_still_valid(self) { self.rid } else { self.auto_rid }
+        });
+        if want == self.rid {
+            return;
+        }
+        if self.rid != 0 {
+            self.reset();
+        }
+        self.rid = want;
+    }
+
+    pub fn set_auto_rid(&mut self, rid: u32) {
+        self.auto_rid = rid;
+        if self.rid == 0 && self.conf.router_id.is_none() {
+            self.rid = rid;
+            self.sync_ifaces();
+            self.dirty = true;
+            self.dirty_ext = true;
+        }
+    }
+
+    /// Forget all adjacencies and the database, as `clear ip ospf process` does.
+    pub fn reset(&mut self) {
+        self.flush_all();
+        let ids: Vec<IfId> = self.ifs.keys().copied().collect();
+        for i in ids {
+            self.remove_iface(i);
+        }
+        for a in self.areas.values_mut() {
+            a.db.0.clear();
+        }
+        self.as_db.0.clear();
+        self.pending.clear();
+        self.timers.cancel_if(|t| matches!(t, T::Lsa(_) | T::Pending(_)));
+        self.sync_ifaces();
+        self.dirty = true;
+        self.dirty_ext = true;
+        self.schedule_spf();
+    }
+
+    fn sync_areas(&mut self) {
+        let mut changed = vec![];
+        for (id, a) in &mut self.areas {
+            let c = self.conf.area(*id);
+            if c.kind != a.conf.kind {
+                changed.push(*id);
+            }
+            a.conf = c;
+        }
+        // Another kind of area has other options in its hellos.
+        for id in changed {
+            let ids: Vec<IfId> = self.ifs.iter().filter(|(_, f)| f.area == id).map(|(i, _)| *i).collect();
+            for i in ids {
+                self.remove_iface(i);
+            }
+            if let Some(a) = self.areas.get_mut(&id) {
+                a.db.0.clear();
+            }
+            self.timers.cancel_if(|t| matches!(t, T::Lsa((Scope::Area(a), _)) | T::Pending((Scope::Area(a), _)) if *a == id));
+            self.pending.retain(|k, _| k.0 != Scope::Area(id));
+        }
+    }
+
+    pub fn set_link(&mut self, info: InterfaceInfo) {
+        if info.vrf != self.vrf {
+            return self.del_link(info.ifindex);
+        }
+        self.links.insert(info.ifindex, info);
+        self.sync_ifaces();
+    }
+
+    pub fn del_link(&mut self, ifindex: u32) {
+        if self.links.remove(&ifindex).is_some() {
+            self.sync_ifaces();
+        }
+    }
+
+    pub fn auto_cost(&self, l: &InterfaceInfo) -> u32 {
+        if l.loopback {
+            return 0;
+        }
+        // Without a known speed FRR assumes 10 Gbit/s.
+        let bw = l.speed.filter(|s| *s > 0).unwrap_or(10_000) as u64;
+        ((self.conf.ref_bw as u64 * 2 + bw) / (bw * 2)).clamp(1, 65535) as u32
+    }
+
+    /// The interfaces that should be running, by what tells them apart.
+    fn wanted(&self) -> BTreeMap<(u32, IpAddr), Iface> {
+        let mut out = BTreeMap::new();
+        if self.rid == 0 {
+            return out;
+        }
+        for l in self.links.values() {
+            if !l.admin_up || !l.oper_up {
+                continue;
+            }
+            if self.v3 {
+                let p = self.conf.if_params(&l.name, None);
+                let Some(area) = p.area else { continue };
+                let ll = l.addrs.iter().find_map(|a| match a.addr {
+                    IpAddr::V6(x) if x.is_unicast_link_local() => Some(a.addr),
+                    _ => None,
+                });
+                let Some(addr) = ll.or(l.loopback.then_some(Ipv6Addr::LOCALHOST.into())) else { continue };
+                let mut prefixes: Vec<Prefix> = l
+                    .addrs
+                    .iter()
+                    .filter_map(|a| match a.addr {
+                        IpAddr::V6(x) if !x.is_unicast_link_local() && !x.is_loopback() => Some(if l.loopback { Prefix::host(a.addr) } else { Prefix::new(a.addr, a.len) }),
+                        _ => None,
+                    })
+                    .filter(|p2| p.advertise_list.as_ref().is_none_or(|n| self.conf.policy.prefix_list(n, p2)))
+                    .collect();
+                prefixes.sort_unstable();
+                prefixes.dedup();
+                out.insert((l.ifindex, addr), self.new_iface(l, addr, 64, None, area, p, prefixes));
+                continue;
+            }
+            let mut seen: Vec<Prefix> = vec![];
+            for a in &l.addrs {
+                let IpAddr::V4(ip) = a.addr else { continue };
+                if ip.is_loopback() {
+                    continue;
+                }
+                let net = Prefix::new(a.addr, a.len);
+                // Secondary addresses.
+                if seen.contains(&net) {
+                    continue;
+                }
+                let p = self.conf.if_params(&l.name, Some(ip));
+                let by_net = || {
+                    let of = |x: IpAddr| self.conf.networks.iter().filter(|(n, _)| n.contains(x)).max_by_key(|(n, _)| n.len()).map(|(_, a)| *a);
+                    of(a.peer.unwrap_or(a.addr))
+                };
+                let Some(area) = p.area.or_else(by_net) else { continue };
+                seen.push(net);
+                let peer = match a.peer {
+                    Some(IpAddr::V4(p)) => Some(p),
+                    _ => None,
+                };
+                out.insert((l.ifindex, a.addr), self.new_iface(l, a.addr, a.len, peer, area, p, vec![]));
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_iface(&self, l: &InterfaceInfo, addr: IpAddr, plen: u8, peer: Option<Ipv4Addr>, area: u32, p: IfParams, prefixes: Vec<Prefix>) -> Iface {
+        let kind = if l.loopback {
+            NetType::Loopback
+        } else {
+            p.kind.unwrap_or(if l.pointopoint { NetType::P2p } else { NetType::Broadcast })
+        };
+        let v4 = match addr {
+            IpAddr::V4(a) => Some(a),
+            _ => None,
+        };
+        let cost = p.cost.unwrap_or_else(|| self.auto_cost(l));
+        let passive = self.conf.is_passive(&l.name, v4) && kind != NetType::Loopback;
+        Iface {
+            ifindex: l.ifindex, name: l.name.clone(), area, kind, state: IfState::Down, addr, plen, peer, prefixes,
+            mtu: p.ifmtu.unwrap_or(l.mtu).min(l.mtu.max(1)), cost, params: p, passive, dr: 0, bdr: 0, nbrs: BTreeMap::new(),
+            db: Db::default(), acks: vec![], flood: BTreeSet::new(), vlink: None, changes: 0, groups: (false, false), ldp_wait: false,
+        }
+    }
+
+    /// Bring the running interfaces in line with links and configuration.
+    pub fn sync_ifaces(&mut self) {
+        let mut want = self.wanted();
+        let have: Vec<IfId> = self.ifs.iter().filter(|(_, f)| f.vlink.is_none()).map(|(i, _)| *i).collect();
+        for i in have {
+            let f = &self.ifs[&i];
+            // Version 3 follows a changed link-local address.
+            let key = match self.v3 {
+                false => Some((f.ifindex, f.addr)),
+                true => want.keys().find(|k| k.0 == f.ifindex).copied(),
+            };
+            match key.and_then(|k| want.remove(&k)) {
+                Some(n) if n.area == f.area && n.kind == f.kind && n.plen == f.plen && n.passive == f.passive && n.name == f.name && n.addr == f.addr
+                    && n.params.instance_id == f.params.instance_id =>
+                {
+                    let Some(f) = self.ifs.get_mut(&i) else { continue };
+                    let timers = f.hello() != n.hello();
+                    let prio = f.prio() != n.prio();
+                    let bfd = f.params.bfd != n.params.bfd;
+                    f.params = n.params;
+                    f.mtu = n.mtu;
+                    f.cost = n.cost;
+                    f.peer = n.peer;
+                    f.prefixes = n.prefixes;
+                    if timers && self.timers.active(T::Hello(i)) {
+                        self.timers.set(T::Hello(i), self.now);
+                    }
+                    if prio && f.multi_access() && f.state > IfState::Waiting {
+                        self.elect(i);
+                    }
+                    if bfd {
+                        self.update_bfd(i);
+                    }
+                }
+                Some(n) => {
+                    self.remove_iface(i);
+                    self.add_iface(n);
+                }
+                None => self.remove_iface(i),
+            }
+        }
+        for n in want.into_values() {
+            self.add_iface(n);
+        }
+        self.sync_vlinks();
+        self.dirty = true;
+        self.dirty_ext = true;
+    }
+
+    fn sync_vlinks(&mut self) {
+        let want: BTreeMap<(u32, u32), IfParams> = self
+            .conf
+            .areas
+            .iter()
+            .flat_map(|(a, c)| c.vlinks.iter().map(|(r, p)| ((*a, *r), p.clone())))
+            .filter(|(k, _)| k.0 != 0)
+            .collect();
+        let have: Vec<(IfId, (u32, u32))> = self.ifs.iter().filter_map(|(i, f)| f.vlink.map(|v| (*i, v))).collect();
+        for (i, v) in &have {
+            match want.get(v) {
+                Some(p) => {
+                    if let Some(f) = self.ifs.get_mut(i) {
+                        f.params = p.clone();
+                    }
+                }
+                None => self.remove_iface(*i),
+            }
+        }
+        for (v, p) in want {
+            if have.iter().any(|h| h.1 == v) || self.rid == 0 {
+                continue;
+            }
+            let id = self.next_if;
+            self.next_if += 1;
+            self.areas.entry(0).or_insert_with(|| Area { conf: self.conf.area(0), ..Default::default() });
+            let f = Iface {
+                ifindex: 0, name: format!("VLINK{}", id - 1), area: 0, kind: NetType::Virtual, state: IfState::Down,
+                addr: Ipv4Addr::UNSPECIFIED.into(), plen: 32, peer: None, prefixes: vec![], mtu: 1500, cost: 0, params: p,
+                passive: false, dr: 0, bdr: 0, nbrs: BTreeMap::new(), db: Db::default(), acks: vec![], flood: BTreeSet::new(),
+                vlink: Some(v), changes: 0, groups: (true, false), ldp_wait: false,
+            };
+            // It comes up when the shortest path tree reaches the other end.
+            self.ifs.insert(id, f);
+            self.schedule_spf();
+        }
+    }
+
+    fn add_iface(&mut self, f: Iface) {
+        let id = self.next_if;
+        self.next_if += 1;
+        if !self.areas.contains_key(&f.area) {
+            self.areas.insert(f.area, Area { conf: self.conf.area(f.area), ..Default::default() });
+            self.schedule_spf();
+        }
+        self.ifs.insert(id, f);
+        self.iface_up(id);
+    }
+
+    pub fn iface_up(&mut self, id: IfId) {
+        let Some(f) = self.ifs.get_mut(&id) else { return };
+        let state = match f.kind {
+            NetType::Loopback => IfState::Loopback,
+            NetType::P2p | NetType::P2mp | NetType::Virtual => IfState::P2p,
+            _ if f.prio() == 0 => IfState::DrOther,
+            _ => IfState::Waiting,
+        };
+        f.changes += 1;
+        f.state = state;
+        if state == IfState::Loopback || f.passive {
+            if state == IfState::Waiting {
+                // Alone on the network.
+                let me = f.ident(self.v3, self.rid);
+                f.state = IfState::Dr;
+                f.dr = me;
+            }
+            self.dirty = true;
+            return;
+        }
+        if state == IfState::Waiting {
+            let at = self.now + f.dead();
+            self.timers.set(T::Wait(id), at);
+        }
+        self.timers.set(T::Hello(id), self.now);
+        self.update_groups(id);
+        self.sync_nbma(id);
+        self.dirty = true;
+    }
+
+    /// Stop the interface and forget it.
+    pub fn remove_iface(&mut self, id: IfId) {
+        self.iface_down(id);
+        let Some(f) = self.ifs.remove(&id) else { return };
+        self.timers.cancel_if(|t| match t {
+            T::Hello(i) | T::Wait(i) | T::Ack(i) => *i == id,
+            T::Lsa((Scope::Link(i), _)) | T::Pending((Scope::Link(i), _)) => *i == id,
+            T::Poll(i, _) => *i == id,
+            _ => false,
+        });
+        self.pending.retain(|k, _| k.0 != Scope::Link(id));
+        if !self.ifs.values().any(|x| x.area == f.area) {
+            self.areas.remove(&f.area);
+            self.timers.cancel_if(|t| matches!(t, T::Lsa((Scope::Area(a), _)) | T::Pending((Scope::Area(a), _)) if *a == f.area));
+            self.pending.retain(|k, _| k.0 != Scope::Area(f.area));
+        }
+        self.dirty = true;
+        self.dirty_ext = true;
+        self.schedule_spf();
+    }
+
+    pub fn iface_down(&mut self, id: IfId) {
+        let Some(f) = self.ifs.get(&id) else { return };
+        for n in f.nbrs.keys().copied().collect::<Vec<_>>() {
+            self.nbr_kill(id, n, "interface down");
+        }
+        let Some(f) = self.ifs.get_mut(&id) else { return };
+        f.nbrs.clear();
+        f.state = IfState::Down;
+        (f.dr, f.bdr) = (0, 0);
+        f.acks.clear();
+        f.flood.clear();
+        self.timers.cancel(T::Hello(id));
+        self.timers.cancel(T::Wait(id));
+        self.timers.cancel(T::Ack(id));
+        self.update_groups(id);
+        self.dirty = true;
+    }
+
+    /// Join the groups that the interface's state calls for.
+    pub fn update_groups(&mut self, id: IfId) {
+        let v3 = self.v3;
+        let Some(ifindex) = self.ifs.get(&id).filter(|f| f.vlink.is_none()).map(|f| f.ifindex) else { return };
+        // Several subnets can share a link, and the memberships with it.
+        let before = self.link_groups(ifindex);
+        if let Some(f) = self.ifs.get_mut(&id) {
+            f.groups = (f.state > IfState::Loopback && !f.passive, matches!(f.state, IfState::Dr | IfState::Backup) && !f.passive);
+        }
+        let after = self.link_groups(ifindex);
+        if before.0 != after.0 {
+            self.out.push(Out::Member { ifindex, group: all_spf(v3), on: after.0 });
+        }
+        if before.1 != after.1 {
+            self.out.push(Out::Member { ifindex, group: all_dr(v3), on: after.1 });
+        }
+    }
+
+    fn link_groups(&self, ifindex: u32) -> (bool, bool) {
+        self.ifs.values().filter(|f| f.ifindex == ifindex && f.vlink.is_none()).fold((false, false), |g, f| (g.0 | f.groups.0, g.1 | f.groups.1))
+    }
+
+    // ---- redistribution ----
+
+    pub fn redistributed(&mut self, routes: Vec<RedistributedRoute>) {
+        for r in routes {
+            if r.prefix.is_ipv6() != self.v3 {
+                continue;
+            }
+            match r.route {
+                Some(a) => {
+                    self.redist.entry(r.prefix).or_default().insert(r.proto, a);
+                }
+                None => {
+                    if let Some(m) = self.redist.get_mut(&r.prefix) {
+                        m.remove(&r.proto);
+                        if m.is_empty() {
+                            self.redist.remove(&r.prefix);
+                        }
+                    }
+                }
+            }
+        }
+        self.dirty_ext = true;
+    }
+
+    /// Protocols whose routes are needed.
+    pub fn redist_protos(&self) -> BTreeSet<Proto> {
+        let mut s: BTreeSet<Proto> = self.conf.redist.keys().copied().collect();
+        if self.conf.default_info.as_ref().is_some_and(|d| !d.always) {
+            // Any default route but our own.
+            s.extend(Proto::ALL.iter().copied().filter(|p| !matches!(p, Proto::Ospf | Proto::Ospf6)));
+        }
+        s
+    }
+
+    /// Before the end: withdraw what we have said.
+    pub fn stop(&mut self) {
+        self.stopping = true;
+        self.flush_all();
+        let ids: Vec<IfId> = self.ifs.keys().copied().collect();
+        self.send_floods();
+        for i in ids {
+            self.iface_down(i);
+        }
+    }
+
+    pub fn log_nbr(&self, i: IfId, n: NbrId, old: NbrState, new: NbrState, why: &str) {
+        let detail = self.conf.log_adj_detail;
+        if !(detail || self.conf.log_adj && (old == NbrState::Full || new == NbrState::Full || new < old)) {
+            return;
+        }
+        if let Some((f, x)) = self.ifs.get(&i).and_then(|f| Some((f, f.nbrs.get(&n)?))) {
+            module_api::info!("adjacency to {} on {} from {old:?} to {new:?}: {why}", ip4(x.rid), f.name);
+        }
+    }
+}
+
+fn old_rid_still_valid(e: &Engine) -> bool {
+    e.auto_rid == e.rid || e.ifs.values().any(|f| f.state > IfState::Down)
+}

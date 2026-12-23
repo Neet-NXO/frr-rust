@@ -1,0 +1,291 @@
+//! A network of routers in virtual time.
+#![allow(dead_code)]
+
+use ospf::conf::{compile, SCHEMA};
+use ospf::engine::{all_dr, all_spf, Engine, NbrState, Out};
+use rib_api::*;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::net::IpAddr;
+
+#[derive(PartialEq, Eq)]
+struct Flight {
+    at: u64,
+    n: u64,
+    link: usize,
+    from: (usize, u32),
+    src: IpAddr,
+    dst: IpAddr,
+    pkt: Vec<u8>,
+}
+impl Ord for Flight {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        (o.at, o.n).cmp(&(self.at, self.n))
+    }
+}
+impl PartialOrd for Flight {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+pub struct Node {
+    pub name: String,
+    pub e: Engine,
+    pub conf: String,
+    pub fib: BTreeMap<Prefix, RouteAttrs>,
+    pub links: BTreeMap<u32, InterfaceInfo>,
+    pub groups: BTreeSet<(u32, IpAddr)>,
+    pub bfd: BTreeMap<IpAddr, bool>,
+}
+
+#[derive(Default)]
+pub struct Link {
+    pub ends: Vec<(usize, u32)>,
+    pub up: bool,
+    /// Per mille.
+    pub loss: u32,
+}
+
+pub struct Net {
+    pub v3: bool,
+    pub now: u64,
+    pub nodes: Vec<Node>,
+    pub links: Vec<Link>,
+    flights: BinaryHeap<Flight>,
+    n: u64,
+    rng: igp::timer::Rng,
+    pub sent: u64,
+}
+
+pub fn info(ifindex: u32, name: &str, addrs: &[&str]) -> InterfaceInfo {
+    let addrs = addrs
+        .iter()
+        .map(|a| {
+            let (x, l) = a.split_once('/').unwrap();
+            let (addr, peer) = x.split_once('>').map_or((x, None), |(a, p)| (a, Some(p.parse().unwrap())));
+            InterfaceAddr { addr: addr.parse().unwrap(), len: l.parse().unwrap(), peer }
+        })
+        .collect();
+    InterfaceInfo {
+        ifindex, name: name.into(), vrf: VrfId::DEFAULT, mtu: 1500, mac: vec![2, 0, 0, 0, 0, ifindex as u8], admin_up: true,
+        oper_up: true, kind: String::new(), parent: 0, speed: None, loopback: name == "lo", broadcast: true, pointopoint: false,
+        multicast: true, addrs,
+    }
+}
+
+impl Net {
+    pub fn new(v3: bool) -> Net {
+        Net { v3, now: 100_000_000, nodes: vec![], links: vec![], flights: BinaryHeap::new(), n: 0, rng: igp::timer::Rng::new(99), sent: 0 }
+    }
+
+    pub fn router(&mut self, conf: &str) -> usize {
+        let i = self.nodes.len();
+        let mut e = Engine::new(self.v3, VrfId::DEFAULT, self.now, 1_700_000_000_000, 1000 + i as u64);
+        e.set_auto_rid(0x01010101 * (i as u32 + 1));
+        self.nodes.push(Node {
+            name: format!("r{}", i + 1), e, conf: String::new(), fib: BTreeMap::new(), links: BTreeMap::new(), groups: BTreeSet::new(), bfd: BTreeMap::new(),
+        });
+        self.configure(i, conf);
+        i
+    }
+
+    pub fn configure(&mut self, i: usize, conf: &str) {
+        let mut bad = vec![];
+        let c = compile(self.v3, &SCHEMA.parse(conf), &mut bad);
+        assert!(bad.is_empty(), "{bad:?}");
+        self.nodes[i].conf = conf.into();
+        self.nodes[i].e.now = self.now;
+        self.nodes[i].e.configure(c.into_iter().next().expect("an instance"));
+    }
+
+    pub fn iface(&mut self, i: usize, name: &str, addrs: &[&str]) -> u32 {
+        let ifindex = self.nodes[i].links.len() as u32 + 1;
+        let ll = format!("fe80::{}:{ifindex}/64", i + 1);
+        let mut a = addrs.to_vec();
+        if self.v3 {
+            a.push(&ll);
+        }
+        self.set_info(i, info(ifindex, name, &a));
+        ifindex
+    }
+
+    pub fn set_info(&mut self, i: usize, x: InterfaceInfo) {
+        let n = &mut self.nodes[i];
+        n.links.insert(x.ifindex, x.clone());
+        n.e.now = self.now;
+        n.e.set_link(x);
+    }
+
+    /// Connect interfaces, given as (router, name, address).
+    pub fn link(&mut self, ends: &[(usize, &str, &str)]) -> usize {
+        let e = ends.iter().map(|(i, n, a)| (*i, self.iface(*i, n, &[*a]))).collect();
+        self.links.push(Link { ends: e, up: true, loss: 0 });
+        self.links.len() - 1
+    }
+
+    /// Carrier for all ends, or, with `silent`, just no packets.
+    pub fn set_up(&mut self, l: usize, up: bool, silent: bool) {
+        self.links[l].up = up;
+        if !silent {
+            for (i, x) in self.links[l].ends.clone() {
+                let mut info = self.nodes[i].links[&x].clone();
+                info.oper_up = up;
+                self.set_info(i, info);
+            }
+        }
+    }
+
+    pub fn redist(&mut self, i: usize, proto: Proto, p: &str, nh: Option<&str>) {
+        let g = nh.map_or(NextHopGroup::new(vec![NextHop::blackhole()], false), |n| NextHopGroup::gateway(n.parse().unwrap()));
+        let r = RedistributedRoute { prefix: p.parse().unwrap(), proto, route: Some(RouteAttrs::new(g, 1)) };
+        self.nodes[i].e.redistributed(vec![r]);
+    }
+    pub fn unredist(&mut self, i: usize, proto: Proto, p: &str) {
+        self.nodes[i].e.redistributed(vec![RedistributedRoute { prefix: p.parse().unwrap(), proto, route: None }]);
+    }
+
+    fn collect(&mut self, i: usize) {
+        for o in std::mem::take(&mut self.nodes[i].e.out) {
+            match o {
+                Out::Send { ifindex, src, dst, pkt } => {
+                    self.sent += 1;
+                    let Some(l) = self.links.iter().position(|l| l.ends.contains(&(i, ifindex))) else { continue };
+                    if !self.links[l].up || self.rng.u32() % 1000 < self.links[l].loss {
+                        continue;
+                    }
+                    self.n += 1;
+                    self.flights.push(Flight { at: self.now + 1, n: self.n, link: l, from: (i, ifindex), src: src.unwrap(), dst, pkt });
+                }
+                Out::Member { ifindex, group, on } => {
+                    if on {
+                        self.nodes[i].groups.insert((ifindex, group));
+                    } else {
+                        self.nodes[i].groups.remove(&(ifindex, group));
+                    }
+                }
+                Out::Routes(b) => {
+                    for op in b.ops() {
+                        match op.attrs {
+                            Some(a) => drop(self.nodes[i].fib.insert(op.prefix, b.all_attrs()[a.index()].clone())),
+                            None => assert!(self.nodes[i].fib.remove(&op.prefix).is_some(), "withdrawn twice: {}", op.prefix),
+                        }
+                    }
+                }
+                Out::Bfd { peer, conf, .. } => drop(self.nodes[i].bfd.insert(peer, conf.is_some())),
+                Out::Labels(_) => {}
+            }
+        }
+    }
+
+    pub fn run(&mut self, ms: u64) {
+        let end = self.now + ms;
+        loop {
+            for i in 0..self.nodes.len() {
+                if self.nodes[i].e.deadline().is_some_and(|d| d <= self.now) {
+                    self.nodes[i].e.tick(self.now);
+                }
+                self.collect(i);
+            }
+            let t = self.flights.peek().map(|f| f.at).into_iter().chain(self.nodes.iter().filter_map(|n| n.e.deadline())).min().unwrap_or(end);
+            if t > end {
+                self.now = end;
+                return;
+            }
+            self.now = self.now.max(t);
+            while self.flights.peek().is_some_and(|f| f.at <= self.now) {
+                let f = self.flights.pop().unwrap();
+                if self.links[f.link].up {
+                    self.deliver(f);
+                }
+            }
+        }
+    }
+
+    fn deliver(&mut self, f: Flight) {
+        let multicast = f.dst == all_spf(self.v3) || f.dst == all_dr(self.v3);
+        for (i, x) in self.links[f.link].ends.clone() {
+            if (i, x) == f.from {
+                continue;
+            }
+            let n = &mut self.nodes[i];
+            let mine = n.links[&x].addrs.iter().any(|a| a.addr == f.dst);
+            if if multicast { n.groups.contains(&(x, f.dst)) } else { mine } {
+                n.e.now = self.now;
+                n.e.rx(x, f.src, f.dst, &f.pkt);
+                self.collect(i);
+            } else if !multicast {
+                // Routed onwards, as packets of virtual links are.
+                self.forward(i, &f);
+            }
+        }
+    }
+
+    fn forward(&mut self, i: usize, f: &Flight) {
+        if self.links[f.link].ends.len() > 2 && !self.links[f.link].ends.iter().all(|e| !self.nodes[e.0].links[&e.1].addrs.iter().any(|a| a.addr == f.dst)) {
+            return;
+        }
+        let Some((_, a)) = lookup(&self.nodes[i].fib, f.dst) else { return };
+        let ifindex = a.group.nexthops()[0].ifindex;
+        let Some(l) = self.links.iter().position(|l| l.ends.contains(&(i, ifindex))) else { return };
+        if l != f.link {
+            self.n += 1;
+            self.flights.push(Flight { at: self.now + 1, n: self.n, link: l, from: (i, ifindex), src: f.src, dst: f.dst, pkt: f.pkt.clone() });
+        }
+    }
+
+    pub fn state(&self, i: usize) -> Vec<(u32, NbrState)> {
+        self.nodes[i].e.ifs.values().flat_map(|f| f.nbrs.values().map(|n| (n.rid, n.state))).collect()
+    }
+
+    /// Follow all next hops from router `i` to an address. Returns the routers
+    /// that deliver it; panics on loops and black holes.
+    pub fn deliver_to(&self, i: usize, dst: &str) -> BTreeSet<usize> {
+        let dst: IpAddr = dst.parse().unwrap();
+        let mut out = BTreeSet::new();
+        self.trace(i, dst, &mut vec![], &mut out);
+        out
+    }
+
+    fn trace(&self, i: usize, dst: IpAddr, seen: &mut Vec<usize>, out: &mut BTreeSet<usize>) {
+        assert!(!seen.contains(&i), "loop to {dst} at r{}: {seen:?}", i + 1);
+        let n = &self.nodes[i];
+        if n.links.values().any(|l| l.oper_up && l.addrs.iter().any(|a| a.addr == dst)) {
+            out.insert(i);
+            return;
+        }
+        let Some((p, a)) = lookup(&n.fib, dst) else { panic!("no route to {dst} at r{} via {seen:?}: {:?}", i + 1, n.fib.keys().map(|p| p.to_string()).collect::<Vec<_>>()) };
+        seen.push(i);
+        for h in a.group.nexthops().iter().filter(|h| !h.backup) {
+            let l = self.links.iter().find(|l| l.ends.contains(&(i, h.ifindex))).unwrap_or_else(|| panic!("{p} at r{} has no link: {h:?}", i + 1));
+            let to = h.gateway.unwrap_or(dst);
+            let next = l.ends.iter().find(|e| self.nodes[e.0].links[&e.1].addrs.iter().any(|a| a.addr == to));
+            let next = next.unwrap_or_else(|| panic!("r{}: gateway {to} for {p} is not on the link", i + 1));
+            self.trace(next.0, dst, seen, out);
+        }
+        seen.pop();
+    }
+
+    pub fn metric(&self, i: usize, p: &str) -> Option<u32> {
+        self.nodes[i].fib.get(&p.parse().unwrap()).map(|a| a.metric)
+    }
+
+    /// All routers of an area must have the same database.
+    pub fn check_sync(&self) {
+        let mut seen: BTreeMap<u32, (usize, Vec<_>)> = BTreeMap::new();
+        for (i, n) in self.nodes.iter().enumerate() {
+            for (id, a) in &n.e.areas {
+                let mut v: Vec<_> = a.db.0.iter().filter(|(_, l)| !l.max_aged(self.now)).map(|(k, l)| (*k, l.hdr().seq(), l.hdr().cksum())).collect();
+                v.sort_unstable();
+                match seen.get(id) {
+                    Some((j, w)) => assert!(*w == v, "area {id}: r{} and r{} differ\n{w:x?}\n{v:x?}", j + 1, i + 1),
+                    None => drop(seen.insert(*id, (i, v))),
+                }
+            }
+        }
+    }
+}
+
+pub fn lookup(t: &BTreeMap<Prefix, RouteAttrs>, a: IpAddr) -> Option<(Prefix, &RouteAttrs)> {
+    let max = if a.is_ipv4() { 32 } else { 128 };
+    (0..=max).rev().find_map(|n| t.get_key_value(&Prefix::new(a, n))).map(|(p, a)| (*p, a))
+}
