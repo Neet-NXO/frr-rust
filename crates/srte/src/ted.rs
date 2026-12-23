@@ -269,7 +269,7 @@ fn prefix(o: &mut String, k: &PrefixKey, r: &Reach) {
         };
         putln!(o, "    SID: {sid}, algorithm {}", s.algorithm);
     }
-    if let Some(l) = r.locator {
+    if let Some(l) = &r.locator {
         putln!(o, "    SRv6 locator, algorithm {}, metric {}", l.algorithm, l.metric);
     }
 }
@@ -365,7 +365,7 @@ fn json_prefix(k: &PrefixKey, r: &Reach) -> Value {
         "external": r.external,
         "inter-area": r.inter_area,
         "segment-routing": r.sids.iter().map(sid).collect::<Vec<_>>(),
-        "locator": r.locator.map(|l| json!({ "algorithm": l.algorithm, "metric": l.metric })),
+        "locator": r.locator.as_ref().map(|l| json!({ "algorithm": l.algorithm, "metric": l.metric })),
     }))
 }
 

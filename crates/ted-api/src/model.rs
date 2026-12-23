@@ -76,6 +76,11 @@ pub struct Node {
     pub router_v6: Option<Ipv6Addr>,
     /// No transit traffic, please.
     pub overload: bool,
+    /// Has a way to other areas (IS-IS, level 1).
+    pub attached: bool,
+    /// Borders of areas and of the whole system (OSPF).
+    pub abr: bool,
+    pub asbr: bool,
     /// Area addresses of IS-IS.
     pub areas: Vec<Vec<u8>>,
     /// Labels for segments with an index, in the order in which they are counted.
@@ -84,6 +89,10 @@ pub struct Node {
     pub algorithms: Vec<u8>,
     /// Type (RFC 8491) and number.
     pub msd: Vec<(u8, u8)>,
+    /// Flags of its capabilities for SRv6, if it has any.
+    pub srv6: Option<u16>,
+    /// Multi topology routing: all that it takes part in.
+    pub topologies: Vec<u16>,
 }
 
 impl Node {
@@ -161,6 +170,24 @@ pub struct AdjSid {
     pub to: Option<NodeId>,
 }
 
+/// How many bits of an SRv6 segment are for what.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Structure {
+    pub block: u8,
+    pub node: u8,
+    pub function: u8,
+    pub argument: u8,
+}
+
+/// An SRv6 segment for a router.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct End {
+    pub sid: Ipv6Addr,
+    /// RFC 8986.
+    pub behavior: u16,
+    pub structure: Option<Structure>,
+}
+
 /// An SRv6 segment for a link.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndX {
@@ -168,10 +195,12 @@ pub struct EndX {
     /// RFC 8986.
     pub behavior: u16,
     pub algorithm: u8,
+    pub weight: u8,
     pub backup: bool,
     pub set: bool,
     pub persistent: bool,
     pub to: Option<NodeId>,
+    pub structure: Option<Structure>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -203,6 +232,8 @@ pub struct Link {
     pub msd: Vec<(u8, u8)>,
     pub adj_sids: Vec<AdjSid>,
     pub end_x: Vec<EndX>,
+    /// Multi topology routing: where it is used; empty for the standard one alone.
+    pub topologies: Vec<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -230,10 +261,11 @@ pub struct PrefixSid {
 }
 
 /// An SRv6 locator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Locator {
     pub algorithm: u8,
     pub metric: u32,
+    pub ends: Vec<End>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -241,6 +273,10 @@ pub struct Reach {
     pub metric: u32,
     /// From another protocol.
     pub external: bool,
+    /// OSPF: external of type 2, from an NSSA, and the address to send packets to.
+    pub type2: bool,
+    pub nssa: bool,
+    pub forward: Option<IpAddr>,
     /// From another area or level.
     pub inter_area: bool,
     /// An address of this node alone (N flag).
@@ -248,6 +284,8 @@ pub struct Reach {
     pub tag: Option<u32>,
     pub sids: Vec<PrefixSid>,
     pub locator: Option<Locator>,
+    /// 0 for the standard one.
+    pub topology: u16,
 }
 
 // They do not live long.
@@ -340,17 +378,19 @@ wire_enum! {
 wire_struct! {
     Origin { protocol, instance, vrf, area }
     LabelRange { start, size }
-    Node { local, name, router_v4, router_v6, overload, areas, srgb, srlb, algorithms, msd }
+    Node { local, name, router_v4, router_v6, overload, attached, abr, asbr, areas, srgb, srlb, algorithms, msd, srv6, topologies }
     LinkKey { from, to, local_id, remote_id, local, remote }
     Delay { average, range }
     AdjSid { label, weight, v6, backup, set, persistent, to }
-    EndX { sid, behavior, algorithm, backup, set, persistent, to }
+    Structure { block, node, function, argument }
+    End { sid, behavior, structure }
+    EndX { sid, behavior, algorithm, weight, backup, set, persistent, to, structure }
     Link {
         metric, name, remote_as, local, remote, te_metric, admin_group, ext_admin_group, max_bandwidth, reservable, unreserved, delay,
-        delay_variation, loss, residual, available, used, srlg, msd, adj_sids, end_x,
+        delay_variation, loss, residual, available, used, srlg, msd, adj_sids, end_x, topologies,
     }
     PrefixKey { node, prefix }
     PrefixSid { algorithm, sid, no_php, explicit_null, readvertised }
-    Locator { algorithm, metric }
-    Reach { metric, external, inter_area, node, tag, sids, locator }
+    Locator { algorithm, metric, ends }
+    Reach { metric, external, type2, nssa, forward, inter_area, node, tag, sids, locator, topology }
 }

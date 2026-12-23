@@ -12,6 +12,7 @@ pub mod export;
 mod import;
 mod labels;
 mod local;
+pub mod ls;
 mod monitor;
 mod rejoin;
 pub mod show;
@@ -56,6 +57,8 @@ pub const LOCAL: PeerId = 0;
 pub const PID_NETWORK: u32 = 1;
 pub const PID_REDIST: u32 = 2;
 pub const PID_AGGREGATE: u32 = 3;
+/// In BGP-LS: what BGP itself knows, then what other protocols do.
+pub const PID_LS: u32 = 0x0100_0000;
 /// VPN route exported from instance n: PID_EXPORT + n.
 pub const PID_EXPORT: u32 = 0x4000_0000;
 /// `network` of a VPN family.
@@ -185,6 +188,7 @@ pub enum Event {
     Apply(Box<Config>),
     Rpki(crate::rpki::Update),
     Bmp(crate::bmp::BmpEvent),
+    Ted(ls::TedEvent),
     /// Received messages, for those who want a copy.
     Tap { peer: PeerId, epoch: u32, data: Vec<u8> },
     /// SNMP asks for an object, or for the one after it.
@@ -535,6 +539,7 @@ pub struct Engine {
     pub evpn: evpn::State,
     /// Look at the Flowspec rules again.
     flows_dirty: bool,
+    pub ls: ls::State,
     snmp: snmp::State,
     rejoin: rejoin::Rejoin,
     spawn: Spawn,
@@ -599,6 +604,7 @@ impl Engine {
             srv6: Default::default(),
             evpn: Default::default(),
             flows_dirty: false,
+            ls: Default::default(),
             snmp: Default::default(),
             rejoin: Default::default(),
             spawn: spawn.clone(),
@@ -705,6 +711,7 @@ impl Engine {
             Event::Bfd(ev) => self.bfd_event(ev),
             Event::Rpki(u) => self.rpki_update(u),
             Event::Bmp(e) => self.bmp_event(e),
+            Event::Ted(e) => self.ted_event(e),
             Event::Tap { peer, epoch, data } => {
                 if self.peers[peer as usize].as_ref().is_some_and(|p| p.epoch == epoch && p.sess.is_some()) {
                     self.tap(peer, &data);
@@ -889,6 +896,7 @@ impl Engine {
         self.sync_leaks();
         self.evpn.stale = true;
         self.flows_dirty = true;
+        self.ls_configure();
         self.subscribe();
         self.find_neighbours();
         for v in checked {
@@ -925,6 +933,7 @@ impl Engine {
             .or_else(|| (!inst.router_id.is_unspecified()).then_some(inst.router_id))
             .unwrap_or_else(default_router_id);
         let changed = id != inst.router_id;
+        self.ls.stale |= changed;
         self.insts[i].router_id = id;
         changed
     }
@@ -1234,6 +1243,7 @@ impl Engine {
             let same = remote_as == self.insts[inst].conf.asn;
             self.peer_mut(id).kind = if same { PeerKind::Ibgp } else { PeerKind::Ebgp };
         }
+        self.ls.stale = true;
         self.monitor_up(id);
         self.first_session(inst);
         if self.insts[inst].conf.fast_convergence && self.peer(id).reach.is_none() {
@@ -1344,6 +1354,8 @@ impl Engine {
         dbg_peer!(debug::EVENTS, self.peer(id).name(), "{} session ends: {why:?}", self.peer(id).name());
         let p = self.peer_mut(id);
         let Some(s) = p.sess.take() else { return };
+        self.ls.stale = true;
+        let p = self.peer_mut(id);
         if let Some(n) = p.reach.take() {
             self.nh_release(n);
         }
@@ -1942,7 +1954,7 @@ impl Engine {
                 protos.extend(a.redistribute.iter().filter_map(|x| rib_api::Proto::ALL.into_iter().find(|p| p.name() == x.0)));
             }
         }
-        let locators = self.insts.iter().any(|i| i.conf.srv6.locator.is_some());
+        let locators = self.ls.fabric.is_some() || self.insts.iter().any(|i| i.conf.srv6.locator.is_some());
         let evpn = self.conf.instances.iter().any(|i| i.evpn.all_vni);
         protos.sort_unstable();
         protos.dedup();
@@ -1976,6 +1988,7 @@ impl Engine {
     /// Run the decision process and the update groups until nothing is pending.
     pub fn settle(&mut self, idle: bool) {
         self.evpn_refresh();
+        self.ls_refresh();
         self.dirty_since = None;
         for _ in 0..8 {
             let mut again = false;
@@ -2041,6 +2054,7 @@ impl Engine {
         self.flows_dirty |= f.flowspec();
         let evpn_src = self.evpn_exports(i, f);
         let evpn_dst = f == Family::Evpn && self.evpn.inst == Some(i);
+        let ls_src = self.ls.fabric.is_some() && conf.vrf.is_none() && matches!(f, Family::V4Unicast | Family::V6Unicast);
         let to_fib = self.fib_tx.is_some()
             && matches!(f, Family::V4Unicast | Family::V6Unicast)
             && self.insts[i].vrf_ready
@@ -2098,7 +2112,7 @@ impl Engine {
                 module_api::debug!("{p}({}): {n} paths, best path from {}, {} multipaths{}", self.vname(i), name(best), multi.len(), if changed { ", changed" } else { "" });
             }
             // Leaking is about all paths, not only the selected ones.
-            if vpn_src || vpn_dst || evpn_src || evpn_dst {
+            if vpn_src || vpn_dst || evpn_src || evpn_dst || ls_src {
                 leaks.push(d);
             }
             if changed && tab.watch & crate::bmp::LOC_RIB != 0 {
@@ -2153,6 +2167,9 @@ impl Engine {
         }
         if evpn_src {
             self.evpn_export(i, f, &leaks);
+        }
+        if ls_src {
+            self.ls_prefixes(i, f, &leaks);
         }
         if evpn_dst {
             self.evpn_decided(i, &leaks);

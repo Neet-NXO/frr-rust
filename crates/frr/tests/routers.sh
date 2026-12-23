@@ -102,10 +102,14 @@ exit
 router ospf
  ospf router-id $1.$1.$1.$1
  mpls ldp-sync
+ mpls-te on
+ mpls-te export
 exit
 router isis CORE
  net 49.0001.0000.0000.000$1.00
  is-type level-2-only
+ mpls-te on
+ mpls-te export
 exit
 mpls ldp
  router-id $1.$1.$1.$1
@@ -142,6 +146,9 @@ X
     echo " address-family ipv4 unicast"
     for p in $2; do echo "  neighbor $p.$p.$p.$p next-hop-self"; done
     printf "$3"; echo " exit-address-family"
+    printf ' address-family link-state link-state\n  distribute bgp-fabric-link-state\n'
+    for p in $2; do echo "  neighbor $p.$p.$p.$p activate"; done
+    echo " exit-address-family"
     v6 <<X
  address-family ipv6 unicast
   neighbor 2001:db8::$2 activate
@@ -234,6 +241,10 @@ up() { # after each change
     want "$1: BFD" "10.0.12.2.* up" vt 1 -c "show bfd peers brief"
     want "$1: LDP" "2.2.2.2 .*OPERATIONAL" vt 1 -c "show mpls ldp neighbor"
     want "$1: route to r4 by OSPF and BGP" "^10.4.0.0/24 .*10.0.12.2" ip -n $r1 route
+    # Its own database of OSPF, that of IS-IS from r3, and BGP itself.
+    want "$1: BGP-LS: OSPF" "\[E\]\[O\].*\[N\[r2.2.2.2\]\]\[R\[r3.3.3.3\]\]" vt 1 -c "show bgp link-state link-state"
+    want "$1: BGP-LS: IS-IS" "\[E\]\[L2\].*\[N\[s0000.0000.0002.00\]\]\[R\[s0000.0000.0001.00\]\]" vt 3 -c "show bgp link-state link-state"
+    want "$1: BGP-LS: BGP" "\[E\]\[B\].*\[N\[c65000\]\[q1.1.1.1\]\]\[R\[c65000\]\[q3.3.3.3\]\]" vt 3 -c "show bgp link-state link-state"
     if has mpls; then
         want "$1: BGP on LDP's label" "10.4.0.0/24 .*encap mpls +[0-9]+ .*10.0.12.2" ip -n $r1 route
         want ! "$1: r2 without BGP" "10.4.0.0" ip -n $r2 route

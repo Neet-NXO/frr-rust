@@ -424,6 +424,7 @@ impl KeyRef<'_> {
             },
             KeyRef::Raw(b) if fam == Evpn => evpn_display(b),
             KeyRef::Raw(b) if matches!(fam, V4Flowspec | V6Flowspec) => crate::engine::flow::text(b, fam == V6Flowspec),
+            KeyRef::Raw(b) if fam == LinkState => super::ls::name(b),
             KeyRef::Raw(b) => {
                 let mut s = String::from("0x");
                 for x in b {

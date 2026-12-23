@@ -20,8 +20,8 @@ pub const SERVICES: &[ServiceDef] = &[
     ServiceDef { name: "ted-isis", owner: "isis", users: TED_USERS, client: ted_client::<{ ted_api::ISIS }>, server: ted_server::<{ ted_api::ISIS }> },
     ServiceDef { name: "ted-openfabric", owner: "openfabric", users: TED_USERS, client: ted_client::<{ ted_api::FABRIC }>, server: ted_server::<{ ted_api::FABRIC }> },
 ];
-/// Who asks for the databases of link state protocols. `bgp` will, for BGP-LS.
-const TED_USERS: &[&str] = &["srte"];
+/// Who asks for the databases of link state protocols: BGP for BGP-LS, the other one for paths.
+const TED_USERS: &[&str] = &["bgp", "srte"];
 
 struct Rib(PathBuf);
 impl RibService for Rib {
