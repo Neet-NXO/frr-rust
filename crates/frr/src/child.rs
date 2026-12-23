@@ -1,6 +1,6 @@
 //! A process that runs one module.
 
-use crate::core;
+use crate::{agentx, core};
 use crate::guard::{Env, FAILED, RESTART};
 use crate::host::{lock, HOLD};
 use crate::logging;
@@ -224,6 +224,10 @@ impl Child {
                 if let Err(e) = core::set_log(&String::from_utf8_lossy(&body)) {
                     warn!("{e}");
                 }
+            }
+            Op::Snmp => {
+                let to = String::from_utf8_lossy(&body).into_owned();
+                agentx::set(self.module, (!to.is_empty()).then_some(to), || self.ctx.guard(|| live.mib()).unwrap_or(None));
             }
             Op::Recent => logging::recent().iter().for_each(|l| remote::put(&mut answer, l)),
             Op::Ready => self.ready.store(true, Ordering::Release),

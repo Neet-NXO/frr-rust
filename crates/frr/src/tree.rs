@@ -83,7 +83,7 @@ fn rank(n: &Node) -> u32 {
     let w: Vec<&str> = n.line.trim_start_matches("no ").split(' ').collect();
     match w[..] {
         ["frr", ..] => 0,
-        ["hostname" | "domainname" | "service" | "log" | "password" | "enable" | "banner", ..] => 1,
+        ["hostname" | "domainname" | "service" | "log" | "password" | "agentx" | "enable" | "banner", ..] => 1,
         ["debug", ..] => 2,
         ["ip" | "ipv6", "forwarding" | "nht" | "router-id", ..] | ["router-id", ..] => 10,
         ["ip" | "ipv6", "route" | "mroute", ..] => 40,

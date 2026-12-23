@@ -37,6 +37,7 @@ const COMMANDS: &[Command] = {
         Command::config(Top, "log facility NAME", "Facility for syslog"),
         Command::config(Top, "log record-priority", "Write the level of each message"),
         Command::config(Top, "log timestamp precision (0-6)", "Digits after the second"),
+        Command::config(Top, "agentx [SOCKET]", "Show the protocols to SNMP, through the agent at a socket (default /var/agentx/master) or at tcp:ADDRESS:PORT"),
         Command::config(Top, "log commands", "Log all commands"),
         Command::config(Top, "service integrated-vtysh-config", "One configuration file (always the case)"),
         Command::config(Top, "service password-encryption", "Do not keep passwords of the command line readable"),
@@ -60,6 +61,14 @@ pub fn set_log(text: &str) -> Result<(), String> {
     logging::set(targets(&l)?)
 }
 
+/// The SNMP agent that a statement names.
+pub fn agent(l: &str) -> Option<&str> {
+    match l.strip_prefix("agentx")? {
+        "" => Some(crate::agentx::SOCKET),
+        a => a.strip_prefix(' '),
+    }
+}
+
 impl Module for Core {
     fn uses_rib(&self) -> bool {
         false
@@ -81,7 +90,7 @@ fn key(vty: bool, w: &[&str]) -> Option<usize> {
         ["exec-timeout", ..] | ["login"] | ["access-class", ..] if vty => 1,
         ["ipv6", "access-class", ..] if vty => 2,
         _ if vty => return None,
-        ["hostname" | "domainname" | "password", ..] => 1,
+        ["hostname" | "domainname" | "password" | "agentx", ..] => 1,
         ["frr", "version" | "defaults", ..] | ["enable", "password", ..] => 2,
         ["service", ..] | ["banner", "motd", ..] => 2,
         ["log", "timestamp", "precision", ..] => 3,
@@ -155,7 +164,7 @@ impl Running {
             let o_w: Vec<&str> = o.1.trim_start_matches("no ").split(' ').collect();
             o.0 == vty && o_w.len() >= n && w.len() >= n && o_w[..n] == w[..n]
         };
-        if w.len() < n || (!no && w.len() == 1 && w[0] != "login" && w[0] != "allow-reserved-ranges") {
+        if w.len() < n || (!no && w.len() == 1 && w[0] != "login" && w[0] != "agentx" && w[0] != "allow-reserved-ranges") {
             return Err("Command incomplete".into());
         }
         let at = lines.iter().position(same);
