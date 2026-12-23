@@ -598,9 +598,11 @@ fn labels_of_distant_routers() {
     n.run(20);
     assert!(n.up(1, 4) && !n.up(1, 3));
     let label = |n: &Net, r: u8, p: &str| n.ldp(r).bindings()[&pfx(p)].local.unwrap();
+    // Router 2 with all its addresses.
+    let first = label(&n, 2, "4.4.4.4/32");
     let want = RemoteLabels {
         label: label(&n, 4, "5.5.5.5/32"),
-        hops: vec![(ip("10.0.1.2"), label(&n, 2, "4.4.4.4/32"))],
+        hops: vec![(ip("10.0.1.2"), first), (ip("10.0.2.2"), first)],
     };
     assert_eq!(n.nodes[0].remote.get(&t), Some(&want));
     assert_eq!(n.nodes[0].remote[&own].label, Labels::IMPLICIT_NULL);
@@ -615,7 +617,9 @@ fn labels_of_distant_routers() {
     // Nobody needs the session any more.
     n.nodes[0].ldp.set_remote([].into(), n.now);
     n.collect(0);
-    assert!(!n.up(1, 4) && n.ldp(1).targets.is_empty() && n.ldp(4).nbrs.len() == 2);
+    assert!(!n.up(1, 4) && n.ldp(1).targets.is_empty());
+    n.run(100);
+    assert!(n.ldp(4).targets.is_empty() && n.ldp(4).nbrs.len() == 2);
 }
 
 #[test]
