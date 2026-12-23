@@ -1,0 +1,469 @@
+//! What the kernel has: links, addresses and foreign routes, and the requests
+//! that change them.
+
+use crate::nl::{self, Attrs, MsgBuf, NlError, NlSock};
+use rib_api::{NextHop, Prefix};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::IpAddr;
+use std::str::FromStr;
+
+const IFLA_ADDRESS: u16 = 1;
+const IFLA_IFNAME: u16 = 3;
+const IFLA_MTU: u16 = 4;
+const IFLA_LINK: u16 = 5;
+const IFLA_MASTER: u16 = 10;
+const IFLA_LINKINFO: u16 = 18;
+const IFLA_IFALIAS: u16 = 20;
+const IFLA_INFO_KIND: u16 = 1;
+const IFLA_INFO_DATA: u16 = 2;
+const IFLA_VXLAN_LOCAL: u16 = 4;
+const IFLA_VXLAN_PORT: u16 = 15;
+const IFLA_VXLAN_LOCAL6: u16 = 17;
+const IFA_F_DADFAILED: u32 = 0x08;
+const IFA_F_NOPREFIXROUTE: u32 = 0x200;
+const IFA_F_PERMANENT: u32 = 0x80;
+
+/// The metric of the route that ends lookups in a VRF, as the kernel's VRF
+/// documentation recommends it.
+const VRF_UNREACHABLE_METRIC: u32 = 4278198272;
+
+/// An address with its prefix length, host bits kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Cidr {
+    pub addr: IpAddr,
+    pub len: u8,
+}
+
+impl Cidr {
+    pub fn prefix(&self) -> Prefix {
+        Prefix::new(self.addr, self.len)
+    }
+    pub fn is_link_local6(&self) -> bool {
+        matches!(self.addr, IpAddr::V6(a) if a.segments()[0] & 0xffc0 == 0xfe80)
+    }
+}
+impl fmt::Display for Cidr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.addr, self.len)
+    }
+}
+impl FromStr for Cidr {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Cidr, String> {
+        let p: Prefix = s.parse()?;
+        let addr = s.split('/').next().unwrap_or("").parse().map_err(|_| format!("invalid address '{s}'"))?;
+        Ok(Cidr { addr, len: p.len() })
+    }
+}
+
+/// A kind of interface that can be created.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Dummy,
+    Bridge,
+    Bond { mode: u8 },
+    Vlan { parent: String, id: u16 },
+    Macvlan { parent: String },
+    Vxlan { vni: u32, local: Option<IpAddr>, port: u16 },
+    Veth { peer: String },
+}
+
+impl Kind {
+    pub fn parent(&self) -> Option<&str> {
+        match self {
+            Kind::Vlan { parent, .. } | Kind::Macvlan { parent } => Some(parent),
+            _ => None,
+        }
+    }
+}
+
+pub const BOND_MODES: [&str; 7] = ["balance-rr", "active-backup", "balance-xor", "broadcast", "802.3ad", "balance-tlb", "balance-alb"];
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Kind::Dummy => write!(f, "dummy"),
+            Kind::Bridge => write!(f, "bridge"),
+            Kind::Bond { mode } => write!(f, "bond {}", BOND_MODES[*mode as usize]),
+            Kind::Vlan { parent, id } => write!(f, "vlan {id} parent {parent}"),
+            Kind::Macvlan { parent } => write!(f, "macvlan parent {parent}"),
+            Kind::Vxlan { vni, local, port } => {
+                write!(f, "vxlan {vni}")?;
+                if let Some(l) = local {
+                    write!(f, " local {l}")?;
+                }
+                write!(f, " port {port}")
+            }
+            Kind::Veth { peer } => write!(f, "veth peer {peer}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Link {
+    pub index: u32,
+    pub name: String,
+    pub flags: u32,
+    pub mtu: u32,
+    pub mac: Vec<u8>,
+    /// 0: none.
+    pub master: u32,
+    pub kind: String,
+    /// Kind "vrf" only.
+    pub table: u32,
+    pub alias: String,
+}
+
+impl Link {
+    pub fn up(&self) -> bool {
+        self.flags & libc::IFF_UP as u32 != 0
+    }
+    /// Up with carrier: the kernel accepts next hops on it.
+    pub fn usable(&self) -> bool {
+        self.up() && self.flags & libc::IFF_LOWER_UP as u32 != 0
+    }
+    pub fn is_vrf(&self) -> bool {
+        self.kind == "vrf"
+    }
+    pub fn loopback(&self) -> bool {
+        self.flags & libc::IFF_LOOPBACK as u32 != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Addr {
+    pub cidr: Cidr,
+    pub peer: Option<IpAddr>,
+    pub flags: u32,
+}
+
+impl Addr {
+    /// The subnet reachable through this address.
+    pub fn connected(&self) -> Option<Prefix> {
+        let host = self.cidr.len == if self.cidr.addr.is_ipv4() { 32 } else { 128 };
+        if self.flags & IFA_F_DADFAILED != 0 || self.flags & IFA_F_NOPREFIXROUTE != 0 && !host {
+            return None;
+        }
+        Some(Prefix::new(self.peer.unwrap_or(self.cidr.addr), self.cidr.len))
+    }
+    /// Has a lifetime, so it comes from DHCP or router advertisements.
+    pub fn dynamic(&self) -> bool {
+        self.flags & IFA_F_PERMANENT == 0
+    }
+}
+
+#[derive(Default)]
+pub struct Net {
+    pub links: BTreeMap<u32, Link>,
+    pub addrs: BTreeMap<u32, Vec<Addr>>,
+}
+
+impl Net {
+    pub fn by_name(&self, name: &str) -> Option<&Link> {
+        self.links.values().find(|l| l.name == name)
+    }
+    pub fn name(&self, index: u32) -> String {
+        self.links.get(&index).map_or_else(|| format!("if{index}"), |l| l.name.clone())
+    }
+    /// The VRF an interface is in. A VRF device is in its own VRF.
+    pub fn vrf_of(&self, l: &Link) -> u32 {
+        if l.is_vrf() {
+            return l.index;
+        }
+        self.links.get(&l.master).filter(|m| m.is_vrf()).map_or(0, |m| m.index)
+    }
+    pub fn vrf_name(&self, id: u32) -> String {
+        if id == 0 { "default".into() } else { self.name(id) }
+    }
+    pub fn addrs(&self, index: u32) -> &[Addr] {
+        self.addrs.get(&index).map_or(&[], |v| v)
+    }
+}
+
+/// RTM_NEWLINK, RTM_DELLINK. `None` for messages about something else, such as bridge ports.
+pub fn parse_link(b: &[u8]) -> Option<Link> {
+    if b.len() < 16 || b[0] != libc::AF_UNSPEC as u8 {
+        return None;
+    }
+    let mut l = Link { index: nl::rd32(b, 4), flags: nl::rd32(b, 8), ..Default::default() };
+    for (t, d) in Attrs::after(b, 16) {
+        match t {
+            IFLA_ADDRESS => l.mac = d.to_vec(),
+            IFLA_IFNAME => l.name = nl::get_str(d),
+            IFLA_MTU => l.mtu = nl::rd32(d, 0),
+            IFLA_MASTER => l.master = nl::rd32(d, 0),
+            IFLA_IFALIAS => l.alias = nl::get_str(d),
+            IFLA_LINKINFO => {
+                l.kind = Attrs::new(d).find(|a| a.0 == IFLA_INFO_KIND).map_or(String::new(), |a| nl::get_str(a.1));
+                if l.kind == "vrf" {
+                    let data = Attrs::new(d).find(|a| a.0 == IFLA_INFO_DATA).map_or(&[][..], |a| a.1);
+                    l.table = Attrs::new(data).find(|a| a.0 == 1).map_or(0, |a| nl::rd32(a.1, 0));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(l)
+}
+
+/// RTM_NEWADDR, RTM_DELADDR
+pub fn parse_addr(b: &[u8]) -> Option<(u32, Addr)> {
+    if b.len() < 8 {
+        return None;
+    }
+    let (mut local, mut address, mut flags) = (None, None, b[2] as u32);
+    for (t, d) in Attrs::after(b, 8) {
+        match t {
+            libc::IFA_LOCAL => local = nl::get_ip(d),
+            libc::IFA_ADDRESS => address = nl::get_ip(d),
+            libc::IFA_FLAGS => flags = nl::rd32(d, 0),
+            _ => {}
+        }
+    }
+    let addr = local.or(address)?;
+    let a = Addr { cidr: Cidr { addr, len: b[1] }, peer: address.filter(|a| *a != addr), flags };
+    Some((nl::rd32(b, 4), a))
+}
+
+/// A route in the kernel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KRoute {
+    pub table: u32,
+    pub prefix: Prefix,
+    pub proto: u8,
+    pub ty: u8,
+    pub metric: u32,
+    pub nhid: u32,
+    pub nhs: Vec<NextHop>,
+}
+
+/// RTM_NEWROUTE, RTM_DELROUTE
+pub fn parse_route(b: &[u8]) -> Option<KRoute> {
+    if b.len() < 12 || !matches!(b[0] as i32, libc::AF_INET | libc::AF_INET6) {
+        return None;
+    }
+    let (src_len, flags) = (b[2], nl::rd32(b, 8));
+    if src_len != 0 || flags & nl::RTM_F_CLONED != 0 {
+        return None;
+    }
+    let any = if b[0] == libc::AF_INET as u8 { IpAddr::from([0; 4]) } else { IpAddr::from([0; 16]) };
+    let mut r = KRoute { table: b[4] as u32, prefix: Prefix::new(any, 0), proto: b[5], ty: b[7], metric: 0, nhid: 0, nhs: vec![] };
+    let (mut gw, mut oif) = (None, 0);
+    let via = |d: &[u8]| nl::get_ip(d.get(2..).unwrap_or(&[]));
+    for (t, d) in Attrs::after(b, 12) {
+        match t {
+            libc::RTA_DST => r.prefix = Prefix::new(nl::get_ip(d)?, b[1]),
+            libc::RTA_GATEWAY => gw = nl::get_ip(d),
+            nl::RTA_VIA => gw = via(d),
+            libc::RTA_OIF => oif = nl::rd32(d, 0),
+            libc::RTA_PRIORITY => r.metric = nl::rd32(d, 0),
+            libc::RTA_TABLE => r.table = nl::rd32(d, 0),
+            nl::RTA_NH_ID => r.nhid = nl::rd32(d, 0),
+            libc::RTA_MULTIPATH => {
+                // struct rtnexthop { u16 len; u8 flags; u8 hops; int ifindex }
+                let mut d = d;
+                while d.len() >= 8 {
+                    let len = nl::rd16(d, 0) as usize;
+                    if len < 8 || len > d.len() {
+                        break;
+                    }
+                    let mut n = NextHop::interface(nl::rd32(d, 4));
+                    n.weight = d[3].saturating_add(1);
+                    n.onlink = d[2] as u32 & nl::RTNH_F_ONLINK != 0;
+                    for (t, v) in Attrs::new(&d[8..len]) {
+                        match t {
+                            libc::RTA_GATEWAY => n.gateway = nl::get_ip(v),
+                            nl::RTA_VIA => n.gateway = via(v),
+                            _ => {}
+                        }
+                    }
+                    r.nhs.push(n);
+                    d = &d[((len + 3) & !3).min(d.len())..];
+                }
+            }
+            _ => {}
+        }
+    }
+    if r.ty != libc::RTN_UNICAST {
+        r.nhs = vec![NextHop::blackhole()];
+    } else if r.nhs.is_empty() && oif != 0 {
+        r.nhs = vec![NextHop { gateway: gw, onlink: flags & nl::RTNH_F_ONLINK != 0, ..NextHop::interface(oif) }];
+    }
+    Some(r)
+}
+
+/// A next hop object in the kernel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KNexthop {
+    pub id: u32,
+    pub proto: u8,
+    /// (id, weight)
+    pub group: Vec<(u32, u8)>,
+    pub nh: NextHop,
+}
+
+pub fn parse_nexthop(b: &[u8]) -> Option<KNexthop> {
+    if b.len() < 8 {
+        return None;
+    }
+    let mut k = KNexthop { id: 0, proto: b[2], group: vec![], nh: NextHop::interface(0) };
+    for (t, d) in Attrs::after(b, 8) {
+        match t {
+            nl::NHA_ID => k.id = nl::rd32(d, 0),
+            nl::NHA_GROUP => k.group = d.chunks_exact(8).map(|c| (nl::rd32(c, 0), c[4].saturating_add(1))).collect(),
+            nl::NHA_OIF => k.nh.ifindex = nl::rd32(d, 0),
+            nl::NHA_GATEWAY => k.nh.gateway = nl::get_ip(d),
+            nl::NHA_BLACKHOLE => k.nh.blackhole = true,
+            _ => {}
+        }
+    }
+    Some(k)
+}
+
+// ---- requests ----
+
+type R = Result<(), NlError>;
+
+fn create(s: &mut NlSock, name: &str, link: u32, kind: &str, data: impl FnOnce(&mut MsgBuf)) -> R {
+    let flags = nl::NLM_F_CREATE | nl::NLM_F_EXCL;
+    s.request(libc::RTM_NEWLINK, flags, &nl::ifinfomsg(0, 0, 0), |m| {
+        m.str(IFLA_IFNAME, name);
+        if link != 0 {
+            m.u32(IFLA_LINK, link);
+        }
+        m.nest(IFLA_LINKINFO, |m| {
+            m.str(IFLA_INFO_KIND, kind);
+            m.nest(IFLA_INFO_DATA, data);
+        });
+    })
+}
+
+fn up_by_name(s: &mut NlSock, name: &str) -> R {
+    let up = libc::IFF_UP as u32;
+    s.request(libc::RTM_NEWLINK, 0, &nl::ifinfomsg(0, up, up), |m| m.str(IFLA_IFNAME, name))
+}
+
+/// The interface is down at first. `parent`: ifindex of [`Kind::parent`].
+pub fn create_link(s: &mut NlSock, name: &str, k: &Kind, parent: u32) -> R {
+    match k {
+        Kind::Dummy => create(s, name, 0, "dummy", |_| {}),
+        Kind::Bridge => create(s, name, 0, "bridge", |_| {}),
+        Kind::Bond { mode } => create(s, name, 0, "bond", |m| m.attr(1, &[*mode])),
+        Kind::Vlan { id, .. } => create(s, name, parent, "vlan", |m| m.attr(1, &id.to_ne_bytes())),
+        Kind::Macvlan { .. } => create(s, name, parent, "macvlan", |m| m.u32(1, 4)), // bridge mode
+        Kind::Vxlan { vni, local, port } => create(s, name, 0, "vxlan", |m| {
+            m.u32(1, *vni);
+            if let Some(l) = local {
+                m.ip(if l.is_ipv4() { IFLA_VXLAN_LOCAL } else { IFLA_VXLAN_LOCAL6 }, *l);
+            }
+            m.attr(IFLA_VXLAN_PORT, &port.to_be_bytes());
+        }),
+        Kind::Veth { peer } => create(s, name, 0, "veth", |m| {
+            m.nest(1, |m| {
+                m.buf.extend_from_slice(&nl::ifinfomsg(0, 0, 0));
+                m.str(IFLA_IFNAME, peer);
+            })
+        })
+        .and_then(|_| up_by_name(s, peer)),
+    }
+}
+
+pub fn create_vrf(s: &mut NlSock, name: &str, table: u32) -> R {
+    create(s, name, 0, "vrf", |m| m.u32(1, table))?;
+    up_by_name(s, name)?;
+    // Without this, a lookup that finds nothing in the VRF goes on to the main table.
+    for v6 in [false, true] {
+        let b = nl::rtmsg(v6, 0, table, crate::rib::RTPROT_ZEBRA, 0, libc::RTN_UNREACHABLE, 0);
+        let r = s.request(libc::RTM_NEWROUTE, nl::NLM_F_CREATE | nl::NLM_F_REPLACE, &b, |m| {
+            m.u32(libc::RTA_TABLE, table);
+            m.u32(libc::RTA_PRIORITY, VRF_UNREACHABLE_METRIC);
+        });
+        if let Err(e) = r {
+            crate::log!("VRF {name}: adding the unreachable default route: {e}");
+        }
+    }
+    Ok(())
+}
+
+pub fn is_vrf_guard(r: &KRoute) -> bool {
+    r.metric == VRF_UNREACHABLE_METRIC && r.prefix.is_default()
+}
+
+pub fn delete_link(s: &mut NlSock, index: u32) -> R {
+    s.request(libc::RTM_DELLINK, 0, &nl::ifinfomsg(index, 0, 0), |_| {})
+}
+
+fn set(s: &mut NlSock, index: u32, f: impl FnOnce(&mut MsgBuf)) -> R {
+    s.request(libc::RTM_NEWLINK, 0, &nl::ifinfomsg(index, 0, 0), f)
+}
+pub fn set_up(s: &mut NlSock, index: u32, up: bool) -> R {
+    let f = libc::IFF_UP as u32;
+    s.request(libc::RTM_NEWLINK, 0, &nl::ifinfomsg(index, if up { f } else { 0 }, f), |_| {})
+}
+pub fn set_mtu(s: &mut NlSock, index: u32, mtu: u32) -> R {
+    set(s, index, |m| m.u32(IFLA_MTU, mtu))
+}
+pub fn set_mac(s: &mut NlSock, index: u32, mac: &[u8]) -> R {
+    set(s, index, |m| m.attr(IFLA_ADDRESS, mac))
+}
+pub fn set_master(s: &mut NlSock, index: u32, master: u32) -> R {
+    set(s, index, |m| m.u32(IFLA_MASTER, master))
+}
+pub fn set_alias(s: &mut NlSock, index: u32, alias: &str) -> R {
+    // An empty string removes it.
+    set(s, index, |m| m.attr(IFLA_IFALIAS, alias.as_bytes()))
+}
+
+pub fn add_addr(s: &mut NlSock, index: u32, c: Cidr) -> R {
+    let b = nl::ifaddrmsg(c.addr.is_ipv6(), c.len, index);
+    s.request(libc::RTM_NEWADDR, nl::NLM_F_CREATE | nl::NLM_F_REPLACE, &b, |m| {
+        m.ip(libc::IFA_LOCAL, c.addr);
+        m.ip(libc::IFA_ADDRESS, c.addr);
+        if let (IpAddr::V4(a), true) = (c.addr, c.len < 31) {
+            m.ip(libc::IFA_BROADCAST, IpAddr::V4((u32::from(a) | u32::MAX >> c.len).into()));
+        }
+    })
+}
+pub fn del_addr(s: &mut NlSock, index: u32, c: Cidr) -> R {
+    let b = nl::ifaddrmsg(c.addr.is_ipv6(), c.len, index);
+    s.request(libc::RTM_DELADDR, 0, &b, |m| m.ip(libc::IFA_LOCAL, c.addr))
+}
+
+pub fn dump_links(s: &mut NlSock) -> std::io::Result<BTreeMap<u32, Link>> {
+    let mut v = BTreeMap::new();
+    // A change during the dump is also announced, so an inconsistent dump is fine.
+    s.dump(libc::RTM_GETLINK, &nl::ifinfomsg(0, 0, 0), |_| {}, |m| {
+        if let Some(l) = parse_link(m.body) {
+            v.insert(l.index, l);
+        }
+    })?;
+    Ok(v)
+}
+pub fn dump_addrs(s: &mut NlSock) -> std::io::Result<BTreeMap<u32, Vec<Addr>>> {
+    let mut v: BTreeMap<u32, Vec<Addr>> = BTreeMap::new();
+    s.dump(libc::RTM_GETADDR, &nl::ifaddrmsg(false, 0, 0).map(|_| 0), |_| {}, |m| {
+        if let Some((i, a)) = parse_addr(m.body) {
+            v.entry(i).or_default().push(a);
+        }
+    })?;
+    Ok(v)
+}
+pub fn dump_nexthops(s: &mut NlSock) -> std::io::Result<Vec<KNexthop>> {
+    let mut v = vec![];
+    s.dump(nl::RTM_GETNEXTHOP, &nl::nhmsg(0, 0, 0), |_| {}, |m| v.extend(parse_nexthop(m.body)))?;
+    Ok(v)
+}
+/// `proto` 0: all.
+pub fn dump_routes(s: &mut NlSock, proto: u8, mut each: impl FnMut(KRoute)) -> std::io::Result<bool> {
+    let mut ok = true;
+    for v6 in [false, true] {
+        let b = nl::rtmsg(v6, 0, 0, proto, 0, 0, 0);
+        ok &= s.dump(libc::RTM_GETROUTE, &b, |_| {}, |m| {
+            if m.ty == libc::RTM_NEWROUTE {
+                parse_route(m.body).into_iter().for_each(&mut each);
+            }
+        })?;
+    }
+    Ok(ok)
+}

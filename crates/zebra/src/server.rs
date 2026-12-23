@@ -1,0 +1,1632 @@
+//! The thread that owns all state. It alone reads kernel events, changes
+//! interfaces and runs the RIB; everything else talks to it through a queue.
+//!
+//! Two-way synchronization works like this. Configuration says how the system
+//! should be, and [`Server::reconcile`] makes it so whenever something is
+//! missing: an interface appears, or an IPv6 address was lost because the link
+//! went down or moved to a VRF. But when somebody changes a configured setting
+//! with other tools (`ip addr del`, `ip link set ... mtu`), the system wins and
+//! the configuration follows.
+
+use crate::config::*;
+use crate::dplane::{self, Batch, Done};
+use crate::net::{self, *};
+use crate::nl::{self, Msg, Msgs, NlError, NlSock};
+use crate::rib::{self, Rib, RouteView, Topology};
+use crate::table::{FastMap, PrefixTable};
+use rib_api::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How long to wait for an explanation (link down, parent deleted) before taking
+/// the disappearance of an address or interface for the administrator's wish.
+const GRACE: Duration = Duration::from_millis(200);
+/// First delay before trying a refused route again; doubles each time.
+const RETRY: Duration = Duration::from_secs(1);
+/// Batches handed to the kernel thread at a time. Few, so that routes that
+/// change again while waiting are written only once.
+const IN_FLIGHT: usize = 4;
+
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// Read at start, written by `write`.
+    pub config: Option<PathBuf>,
+    /// Keep the routes of a previous run for this long, to be replaced one by one.
+    pub graceful: Duration,
+    /// Leave our routes in the kernel at exit.
+    pub retain: bool,
+}
+
+pub enum Reply {
+    Text(Result<String, String>),
+    Routes(RouteView),
+}
+
+enum Cmd {
+    Connect(u64, Proto, EventSink),
+    Disconnect(u64),
+    Batch(Proto, RouteBatch),
+    Subscribe(u64, Subscription),
+    Track(u64, u32, IpAddr, bool),
+    Flush(Proto, Option<u32>),
+    Done(Done),
+    Cli(String, Sender<Reply>),
+    Stop,
+}
+
+struct Waker {
+    fd: i32,
+    signaled: AtomicBool,
+}
+
+impl Waker {
+    fn wake(&self) {
+        if !self.signaled.swap(true, Ordering::AcqRel) {
+            let one = 1u64;
+            unsafe { libc::write(self.fd, &one as *const _ as *const _, 8) };
+        }
+    }
+    fn clear(&self) {
+        let mut v = 0u64;
+        unsafe { libc::read(self.fd, &mut v as *mut _ as *mut _, 8) };
+        self.signaled.store(false, Ordering::Release);
+    }
+}
+impl Drop for Waker {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.fd) };
+    }
+}
+
+/// Reaches the RIB thread from anywhere.
+#[derive(Clone)]
+pub struct Handle {
+    tx: SyncSender<Cmd>,
+    waker: Arc<Waker>,
+    next_client: Arc<AtomicU64>,
+}
+
+impl Handle {
+    fn send(&self, c: Cmd) -> Result<(), RibClosed> {
+        self.tx.send(c).map_err(|_| RibClosed)?;
+        self.waker.wake();
+        Ok(())
+    }
+
+    /// Connect a protocol. See [`EventSink`] for what the sink must not do.
+    pub fn connect(&self, proto: Proto, sink: EventSink) -> Result<Box<dyn RibClient>, RibClosed> {
+        let id = self.next_client.fetch_add(1, Ordering::Relaxed);
+        self.send(Cmd::Connect(id, proto, sink))?;
+        Ok(Box::new(Client { h: self.clone(), id, proto }))
+    }
+
+    /// Execute one complete command; see [`Sections`] for multi-line configuration.
+    pub fn command(&self, line: &str) -> Reply {
+        let (tx, rx) = channel();
+        let closed = || Reply::Text(Err(RibClosed.to_string()));
+        if self.send(Cmd::Cli(line.into(), tx)).is_err() {
+            return closed();
+        }
+        rx.recv().unwrap_or_else(|_| closed())
+    }
+
+    /// Like [`Handle::command`], for commands that answer with text.
+    pub fn run(&self, line: &str) -> Result<String, String> {
+        match self.command(line) {
+            Reply::Text(t) => t,
+            Reply::Routes(v) => {
+                let mut b = vec![];
+                crate::cli::write_routes(&mut b, v).map_err(|e| e.to_string())?;
+                String::from_utf8(b).map_err(|e| e.to_string())
+            }
+        }
+    }
+}
+
+struct Client {
+    h: Handle,
+    id: u64,
+    proto: Proto,
+}
+
+impl RibClient for Client {
+    fn submit(&self, b: RouteBatch) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Batch(self.proto, b))
+    }
+    fn subscribe(&self, s: Subscription) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Subscribe(self.id, s))
+    }
+    fn track_nexthop(&self, vrf: VrfId, a: IpAddr) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Track(self.id, vrf.0, a, true))
+    }
+    fn untrack_nexthop(&self, vrf: VrfId, a: IpAddr) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Track(self.id, vrf.0, a, false))
+    }
+    fn flush(&self, vrf: Option<VrfId>) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Flush(self.proto, vrf.map(|v| v.0)))
+    }
+}
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.h.send(Cmd::Disconnect(self.id));
+    }
+}
+
+/// The running service. Works in the network namespace of the thread that
+/// starts it. Stops when dropped.
+pub struct Zebra {
+    handle: Handle,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Zebra {
+    pub fn start(opt: Options) -> io::Result<Zebra> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let (tx, rx) = sync_channel(256);
+        let waker = Arc::new(Waker { fd, signaled: AtomicBool::new(false) });
+        let handle = Handle { tx, waker: waker.clone(), next_client: Arc::new(AtomicU64::new(1)) };
+        let (ready_tx, ready) = channel();
+        let h = handle.clone();
+        let thread = std::thread::Builder::new().name("rib".into()).spawn(move || match Server::new(opt, h, rx, waker) {
+            Ok(mut s) => {
+                let _ = ready_tx.send(Ok(()));
+                s.run();
+            }
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+            }
+        })?;
+        ready.recv().unwrap_or_else(|_| Err(io::Error::other("the RIB thread died")))?;
+        Ok(Zebra { handle, thread: Some(thread) })
+    }
+
+    pub fn handle(&self) -> Handle {
+        self.handle.clone()
+    }
+}
+
+impl Drop for Zebra {
+    fn drop(&mut self) {
+        let _ = self.handle.send(Cmd::Stop);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+struct ClientState {
+    proto: Proto,
+    sink: EventSink,
+    sub: Subscription,
+    tracked: HashSet<(u32, IpAddr)>,
+}
+
+/// The settings of a link that can also be configured.
+#[derive(Clone, PartialEq)]
+struct Seen {
+    up: bool,
+    mtu: u32,
+    mac: Vec<u8>,
+    alias: String,
+    master: u32,
+}
+
+/// What we remember about a configured interface.
+#[derive(Default)]
+struct IfState {
+    seen: Option<Seen>,
+    /// Configured addresses that were on the interface.
+    applied: BTreeSet<Cidr>,
+    /// Those that have disappeared, and when.
+    missing: Vec<(Cidr, Instant)>,
+    last_down: Option<Instant>,
+    gone: Option<Instant>,
+    /// Changes the kernel refused. Not tried again until something changes.
+    failed: BTreeMap<String, String>,
+}
+
+type StaticKey = (u32, Prefix, u8);
+
+struct Server {
+    opt: Options,
+    rx: Receiver<Cmd>,
+    waker: Arc<Waker>,
+    mon: NlSock,
+    ctl: NlSock,
+    dp_pid: u32,
+    dp_tx: Option<Sender<Batch>>,
+    dp_thread: Option<std::thread::JoinHandle<()>>,
+    in_flight: usize,
+
+    net: Net,
+    net_dirty: bool,
+    conf: Config,
+    ifs: HashMap<String, IfState>,
+    vrf_gone: HashMap<String, Instant>,
+
+    rib: Rib,
+    connected: HashSet<(u32, Prefix, u32)>,
+    statics: BTreeMap<StaticKey, RouteAttrs>,
+    /// Routes of others by (VRF, prefix, metric), with their protocol number.
+    foreign: HashMap<(u32, Prefix, u32), u8>,
+    /// Next hop objects of others.
+    foreign_nh: HashMap<u32, KNexthop>,
+    /// Our routes that somebody touched.
+    touched: Vec<(u32, Prefix)>,
+
+    clients: BTreeMap<u64, ClientState>,
+    sent_ifs: BTreeMap<u32, InterfaceInfo>,
+    sent_vrfs: BTreeMap<u32, VrfInfo>,
+
+    resync_at: Option<Instant>,
+    foreign_audit_at: Option<Instant>,
+    retry_at: Option<Instant>,
+    retry_delay: Duration,
+    /// When to remove what is left of the previous run.
+    sweep_at: Option<Instant>,
+    old_range: u32,
+    since_trim: usize,
+}
+
+fn now() -> Instant {
+    Instant::now()
+}
+
+fn trim_heap() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+impl Server {
+    fn new(opt: Options, handle: Handle, rx: Receiver<Cmd>, waker: Arc<Waker>) -> io::Result<Server> {
+        let groups = [
+            nl::RTNLGRP_LINK, nl::RTNLGRP_IPV4_IFADDR, nl::RTNLGRP_IPV6_IFADDR,
+            nl::RTNLGRP_IPV4_ROUTE, nl::RTNLGRP_IPV6_ROUTE, nl::RTNLGRP_NEXTHOP,
+        ];
+        let dp = NlSock::open(&[], 4 << 20)?;
+        let mut ctl = NlSock::open(&[], 1 << 20)?;
+        ctl.ext_ack();
+        // Listen first, then dump, so that no change is missed.
+        let mon = NlSock::open(&groups, 32 << 20)?;
+        mon.ignore_routes_of(dp.pid)?;
+
+        let old = dump_nexthops(&mut ctl).map_err(|e| {
+            io::Error::new(e.kind(), format!("next hop objects are not available (Linux 5.3 or later is needed): {e}"))
+        })?;
+        let used = |r| old.iter().any(|n| n.proto == rib::RTPROT_ZEBRA && rib::id_range(n.id) == Some(r));
+        let range = if used(0) { 1 } else { 0 };
+
+        let (dp_tx, dp_rx) = channel();
+        let dp_pid = dp.pid;
+        // Must not keep the queue alive, or a lost RIB would not be noticed.
+        let h = handle;
+        let dp_thread = std::thread::Builder::new().name("dplane".into()).spawn(move || {
+            dplane::run(dp, dp_rx, |d| {
+                let _ = h.send(Cmd::Done(d));
+            })
+        })?;
+        let t = now();
+        let mut s = Server {
+            opt, rx, waker, mon, ctl, dp_pid,
+            dp_tx: Some(dp_tx), dp_thread: Some(dp_thread), in_flight: 0,
+            net: Net::default(), net_dirty: true, conf: Config::default(), ifs: HashMap::new(), vrf_gone: HashMap::new(),
+            rib: Rib::new(range), connected: HashSet::new(), statics: BTreeMap::new(),
+            foreign: HashMap::new(), foreign_nh: HashMap::new(), touched: vec![],
+            clients: BTreeMap::new(), sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
+            resync_at: None, foreign_audit_at: None, retry_at: None, retry_delay: RETRY, sweep_at: None,
+            old_range: 1 - range, since_trim: 0,
+        };
+        s.sweep_at = Some(t + s.opt.graceful);
+        s.rib.add_vrf(0, libc::RT_TABLE_MAIN as u32);
+        if s.opt.graceful.is_zero() {
+            // Deleting the next hops takes the routes along, whatever their number.
+            s.sweep_nexthops(&old);
+        }
+        s.net.links = dump_links(&mut s.ctl)?;
+        s.net.addrs = dump_addrs(&mut s.ctl)?;
+        for n in old {
+            s.on_nexthop(n, false);
+        }
+        s.sync_net();
+        s.dump_foreign()?;
+        s.load_config()?;
+        Ok(s)
+    }
+
+    fn load_config(&mut self) -> io::Result<()> {
+        let Some(path) = self.opt.config.clone() else { return Ok(()) };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                crate::log!("{} does not exist; starting without configuration", path.display());
+                return Ok(());
+            }
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+        };
+        let mut sections = Sections::default();
+        for (n, line) in text.lines().enumerate() {
+            if let Some(c) = sections.command(line) {
+                if let Err(e) = self.configure(&c) {
+                    crate::log!("{} line {}: {e}", path.display(), n + 1);
+                }
+            }
+        }
+        self.settle_net();
+        Ok(())
+    }
+
+    // ---- main loop ----
+
+    fn run(&mut self) {
+        let mut more = true;
+        loop {
+            let timeout = if more { 0 } else { self.timeout() };
+            let mut fds = [
+                libc::pollfd { fd: self.mon.raw(), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: self.waker.fd, events: libc::POLLIN, revents: 0 },
+            ];
+            unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+            if fds[0].revents != 0 || self.net_dirty {
+                self.settle_net();
+            }
+            if fds[1].revents != 0 {
+                self.waker.clear();
+                more = true;
+            }
+            if more {
+                more = false;
+                for n in 0..64 {
+                    match self.rx.try_recv() {
+                        Ok(Cmd::Stop) => return self.stop(),
+                        Ok(c) => self.handle(c),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => return self.stop(),
+                    }
+                    more = n == 63;
+                }
+            }
+            self.timers();
+            self.settle_rib();
+            self.feed();
+        }
+    }
+
+    fn timeout(&self) -> i32 {
+        let t = now();
+        let soon = self.ifs.values().any(|i| !i.missing.is_empty() || i.gone.is_some()) || !self.vrf_gone.is_empty();
+        [self.resync_at, self.foreign_audit_at, self.retry_at, self.sweep_at, soon.then(|| t + GRACE / 2)]
+            .into_iter()
+            .flatten()
+            .min()
+            // Rounded up, or the last millisecond would be spent spinning.
+            .map_or(-1, |d| d.saturating_duration_since(t).as_millis().min(3_600_000) as i32 + 1)
+    }
+
+    fn settle_rib(&mut self) {
+        self.rib.settle();
+        // After settling: routes that went away with their next hop are not our problem.
+        for (vrf, p) in std::mem::take(&mut self.touched) {
+            self.rib.reassert(vrf, p);
+        }
+        for s in std::mem::take(&mut self.rib.nh_events) {
+            for c in self.clients.values_mut().filter(|c| c.tracked.contains(&(s.vrf.0, s.addr))) {
+                (c.sink)(RibEvent::NextHop(s.clone()));
+            }
+        }
+        let routes = self.rib.take_redistributed();
+        if !routes.is_empty() {
+            for c in self.clients.values_mut() {
+                send_redistributed(c, &routes);
+            }
+        }
+    }
+
+    fn feed(&mut self) {
+        // Let the kernel come to rest before comparing with it.
+        if self.resync_at.is_some_and(|t| t <= now()) {
+            return;
+        }
+        while self.in_flight < IN_FLIGHT {
+            let Some(b) = self.rib.next_batch() else { break };
+            if self.dp_tx.as_ref().is_some_and(|tx| tx.send(b).is_ok()) {
+                self.in_flight += 1;
+            }
+        }
+        if self.in_flight == 0 && self.since_trim > 100_000 && self.rib.is_idle() {
+            self.since_trim = 0;
+            trim_heap();
+        }
+    }
+
+    fn timers(&mut self) {
+        let t = now();
+        let due = |d: Option<Instant>| d.is_some_and(|d| d <= t);
+        if self.ifs.values().any(|i| !i.missing.is_empty() || i.gone.is_some()) || !self.vrf_gone.is_empty() {
+            self.net_dirty = true;
+            self.settle_net();
+        }
+        if due(self.foreign_audit_at) {
+            self.foreign_audit_at = None;
+            self.audit_foreign();
+        }
+        if due(self.sweep_at) && !due(self.resync_at) {
+            self.sweep_at = None;
+            if let Ok(all) = dump_nexthops(&mut self.ctl) {
+                self.sweep_nexthops(&all);
+            }
+            self.resync_at = Some(t);
+        }
+        if due(self.resync_at) && self.in_flight == 0 {
+            self.resync_at = None;
+            if let Err(e) = self.resync() {
+                crate::log!("synchronizing with the kernel: {e}");
+                self.resync_at = Some(t + Duration::from_secs(1));
+            }
+        }
+        if due(self.retry_at) {
+            self.retry_at = None;
+            self.rib.retry();
+        } else if self.retry_at.is_none() && self.rib.has_failures() {
+            self.retry_at = Some(t + self.retry_delay);
+            self.retry_delay = (self.retry_delay * 2).min(Duration::from_secs(60));
+        } else if self.retry_at.is_none() && self.in_flight == 0 {
+            self.retry_delay = RETRY;
+        }
+    }
+
+    fn stop(&mut self) {
+        self.dp_tx = None;
+        // The kernel thread may be waiting for room in our queue.
+        while self.dp_thread.as_ref().is_some_and(|t| !t.is_finished()) {
+            let _ = self.rx.recv_timeout(Duration::from_millis(10));
+        }
+        if let Some(t) = self.dp_thread.take() {
+            let _ = t.join();
+        }
+        if !self.opt.retain {
+            if let Ok(all) = dump_nexthops(&mut self.ctl) {
+                self.sweep_nexthops(&all);
+                self.old_range = 1 - self.old_range;
+                self.sweep_nexthops(&all);
+            }
+        }
+    }
+
+    /// Delete the next hop objects of the previous run, and so its routes.
+    fn sweep_nexthops(&mut self, all: &[KNexthop]) {
+        // Groups first; that is what routes refer to.
+        let (g, s): (Vec<_>, Vec<_>) = all
+            .iter()
+            .filter(|n| n.proto == rib::RTPROT_ZEBRA && rib::id_range(n.id) == Some(self.old_range))
+            .partition(|n| !n.group.is_empty());
+        for n in g.into_iter().chain(s) {
+            let r = self.ctl.request(nl::RTM_DELNEXTHOP, 0, &nl::nhmsg(0, 0, 0), |m| m.u32(nl::NHA_ID, n.id));
+            if let Err(e) = r.map_err(|e| e.errno).or_else(|e| if e == libc::ENOENT { Ok(()) } else { Err(e) }) {
+                crate::log!("deleting old next hop {}: {}", n.id, io::Error::from_raw_os_error(e));
+            }
+        }
+    }
+
+    // ---- clients ----
+
+    fn handle(&mut self, c: Cmd) {
+        match c {
+            Cmd::Batch(proto, b) => {
+                self.since_trim += b.len();
+                // Unknown VRF: it was deleted; the client hears of it separately.
+                self.rib.apply(proto, &b);
+            }
+            Cmd::Done(d) => {
+                self.in_flight -= 1;
+                self.rib.done(&d);
+                if d.lost {
+                    self.resync_at = Some(now());
+                }
+                self.report_fib(&d);
+            }
+            Cmd::Connect(id, proto, sink) => {
+                let c = ClientState { proto, sink, sub: Subscription::default(), tracked: HashSet::new() };
+                self.clients.insert(id, c);
+            }
+            Cmd::Disconnect(id) => {
+                if let Some(c) = self.clients.remove(&id) {
+                    for (vrf, a) in c.tracked {
+                        self.rib.untrack(vrf, a);
+                    }
+                    if !self.clients.values().any(|o| o.proto == c.proto) {
+                        self.rib.flush(None, c.proto);
+                        if c.proto == Proto::Static {
+                            self.statics.clear();
+                            self.sync_statics();
+                        }
+                    }
+                    self.update_redistribution();
+                }
+            }
+            Cmd::Subscribe(id, sub) => self.subscribe(id, sub),
+            Cmd::Track(id, vrf, a, on) => {
+                let Some(c) = self.clients.get_mut(&id) else { return };
+                if on && c.tracked.insert((vrf, a)) {
+                    self.rib.track(vrf, a);
+                } else if !on && c.tracked.remove(&(vrf, a)) {
+                    self.rib.untrack(vrf, a);
+                }
+            }
+            Cmd::Flush(proto, vrf) => self.rib.flush(vrf, proto),
+            Cmd::Cli(line, tx) => {
+                let r = self.command(&line);
+                let _ = tx.send(r);
+            }
+            Cmd::Stop => {}
+        }
+    }
+
+    fn update_redistribution(&mut self) {
+        let protos: Vec<Proto> = self.clients.values().flat_map(|c| c.sub.redistribute.iter().copied()).collect();
+        self.rib.set_redistribution(protos.into_iter());
+    }
+
+    fn subscribe(&mut self, id: u64, sub: Subscription) {
+        // Changes so far go to the old subscriptions.
+        self.settle_rib();
+        let routes = self.rib.selected(&sub.redistribute);
+        let Some(c) = self.clients.get_mut(&id) else { return };
+        let old = std::mem::replace(&mut c.sub, sub);
+        if c.sub.vrfs && !old.vrfs {
+            self.sent_vrfs.values().for_each(|v| (c.sink)(RibEvent::Vrf(v.clone())));
+        }
+        if c.sub.interfaces && !old.interfaces {
+            self.sent_ifs.values().for_each(|i| (c.sink)(RibEvent::Interface(i.clone())));
+        }
+        let new: Vec<_> = routes.into_iter().filter(|r| !old.redistribute.contains(&r.1.proto)).collect();
+        send_redistributed(c, &new);
+        self.update_redistribution();
+    }
+
+    fn report_fib(&mut self, d: &Done) {
+        for c in self.clients.values_mut().filter(|c| c.sub.fib_results) {
+            let mut by_vrf: BTreeMap<u32, (Vec<Prefix>, Vec<Prefix>)> = BTreeMap::new();
+            let mut failed = d.errors.iter().map(|e| e.0).peekable();
+            for (i, k) in d.keys.iter().enumerate() {
+                let bad = failed.next_if_eq(&(i as u32)).is_some();
+                if let dplane::Key::Route { vrf, prefix, installed: Some(p) } = k {
+                    if *p == c.proto {
+                        let e = by_vrf.entry(*vrf).or_default();
+                        if bad { &mut e.1 } else { &mut e.0 }.push(*prefix);
+                    }
+                }
+            }
+            for (vrf, (installed, failed)) in by_vrf {
+                (c.sink)(RibEvent::FibResult { vrf: VrfId(vrf), installed, failed });
+            }
+        }
+    }
+
+    // ---- kernel events ----
+
+    /// Read all pending events.
+    fn drain(&mut self) {
+        let pid = self.dp_pid;
+        loop {
+            // Borrowed separately so that events can be handled while parsing.
+            let mut ev = vec![];
+            match self.mon.recv(false) {
+                Ok(None) => return,
+                Ok(Some(b)) => Msgs(b).for_each(|m| ev.extend(parse_event(&m, pid))),
+                Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
+                    crate::log!("kernel events were lost; comparing everything");
+                    self.resync_at = Some(now());
+                }
+                Err(e) => {
+                    crate::log!("reading kernel events: {e}");
+                    return;
+                }
+            }
+            for e in ev {
+                match e {
+                    Event::Link(l) => self.on_link(l),
+                    Event::LinkGone(i) => self.on_link_gone(i),
+                    Event::Addr(i, a) => self.on_addr(i, a),
+                    Event::AddrGone(i, a) => self.on_addr_gone(i, a),
+                    Event::Route(r, replaced) => self.on_route(r, replaced),
+                    Event::RouteGone(r) => self.on_route_gone(r),
+                    Event::Nexthop(n, ours) => self.on_nexthop(n, ours),
+                    Event::NexthopGone(id, ours) => {
+                        self.foreign_nh.remove(&id);
+                        if !ours {
+                            self.rib.kernel_deleted_nexthop(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_link(&mut self, l: Link) {
+        self.net_dirty = true;
+        if let Some(old) = self.net.links.get(&l.index) {
+            if old.name != l.name {
+                crate::log!("interface {} renamed to {}", old.name, l.name);
+                let old = old.name.clone();
+                if let Some(c) = self.conf.ifs.remove(&old) {
+                    self.conf.ifs.insert(l.name.clone(), c);
+                }
+                if let Some(c) = self.conf.vrfs.remove(&old) {
+                    self.conf.vrfs.insert(l.name.clone(), c);
+                    self.conf.statics.iter_mut().filter(|s| s.vrf == old).for_each(|s| s.vrf = l.name.clone());
+                }
+                for c in self.conf.ifs.values_mut().filter(|c| c.master.as_ref() == Some(&old)) {
+                    c.master = Some(l.name.clone());
+                }
+                if let Some(s) = self.ifs.remove(&old) {
+                    self.ifs.insert(l.name.clone(), s);
+                }
+            } else if old.usable() && !l.usable() {
+                // IPv4 routes vanish with the link without notice.
+                self.foreign_audit_at = Some(now());
+            }
+        }
+        if !l.usable() {
+            self.rib.link_down(l.index);
+        }
+        if let Some(s) = self.ifs.get_mut(&l.name) {
+            if !l.up() {
+                s.last_down = Some(now());
+            }
+            s.gone = None;
+            s.failed.clear();
+        }
+        self.vrf_gone.remove(&l.name);
+        self.net.links.insert(l.index, l);
+    }
+
+    fn on_link_gone(&mut self, index: u32) {
+        self.net.addrs.remove(&index);
+        self.rib.link_down(index);
+        let Some(l) = self.net.links.remove(&index) else { return };
+        self.net_dirty = true;
+        self.foreign_audit_at.get_or_insert(now() + GRACE / 2);
+        if let Some(s) = self.ifs.get_mut(&l.name) {
+            *s = IfState { gone: Some(now()), ..Default::default() };
+        }
+        if self.conf.vrfs.contains_key(&l.name) {
+            self.vrf_gone.insert(l.name, now());
+        }
+    }
+
+    fn on_addr(&mut self, index: u32, a: Addr) {
+        self.net_dirty = true;
+        let v = self.net.addrs.entry(index).or_default();
+        match v.iter_mut().find(|o| (o.cidr, o.peer) == (a.cidr, a.peer)) {
+            Some(o) => *o = a,
+            None => v.push(a),
+        }
+    }
+
+    fn on_addr_gone(&mut self, index: u32, a: Addr) {
+        self.net_dirty = true;
+        // Takes routes with it that use it as their source, without notice.
+        self.foreign_audit_at.get_or_insert(now() + GRACE / 2);
+        if let Some(v) = self.net.addrs.get_mut(&index) {
+            v.retain(|o| (o.cidr, o.peer) != (a.cidr, a.peer));
+        }
+        let Some(name) = self.net.links.get(&index).map(|l| &l.name) else { return };
+        let configured = self.conf.ifs.get(name).is_some_and(|c| c.addrs.contains(&a.cidr));
+        if let (true, Some(s)) = (configured, self.ifs.get_mut(name)) {
+            if s.applied.contains(&a.cidr) {
+                s.missing.push((a.cidr, now()));
+            }
+        }
+    }
+
+    fn vrf_of_table(&self, table: u32) -> Option<u32> {
+        if table == libc::RT_TABLE_MAIN as u32 {
+            return Some(0);
+        }
+        self.net.links.values().find(|l| l.is_vrf() && l.table == table).map(|l| l.index)
+    }
+
+    fn on_route(&mut self, r: KRoute, replaced: bool) {
+        let Some(vrf) = self.vrf_of_table(r.table) else { return };
+        let same_slot = r.metric == rib::KERNEL_METRIC;
+        let overwritten = replaced && same_slot && !self.foreign.contains_key(&(vrf, r.prefix, r.metric)) && self.rib.owns(vrf, &r.prefix);
+        if rib::is_our_rtprot(r.proto) || overwritten {
+            if same_slot {
+                self.touched.push((vrf, r.prefix));
+            }
+            return;
+        }
+        self.add_foreign(vrf, r);
+    }
+
+    fn add_foreign(&mut self, vrf: u32, r: KRoute) {
+        // The kernel's own routes follow from the addresses.
+        if matches!(r.proto, 0..=2) || r.prefix.addr().is_multicast() || !matches!(r.ty, libc::RTN_UNICAST | libc::RTN_BLACKHOLE | libc::RTN_UNREACHABLE | libc::RTN_PROHIBIT) {
+            return;
+        }
+        let nhs = match self.foreign_nh.get(&r.nhid) {
+            Some(n) if n.group.is_empty() => vec![n.nh],
+            Some(n) => {
+                let of = |(id, w): &(u32, u8)| self.foreign_nh.get(id).map(|n| NextHop { weight: *w, ..n.nh });
+                n.group.iter().filter_map(of).collect()
+            }
+            None => r.nhs,
+        };
+        self.foreign.insert((vrf, r.prefix, r.metric), r.proto);
+        let a = RouteAttrs::new(NextHopGroup::new(nhs, false), 0).metric(r.metric);
+        self.rib.set(vrf, r.prefix, Proto::Kernel, Ok(&a));
+    }
+
+    fn on_route_gone(&mut self, r: KRoute) {
+        let Some(vrf) = self.vrf_of_table(r.table) else { return };
+        if rib::is_our_rtprot(r.proto) {
+            if r.metric == rib::KERNEL_METRIC {
+                self.touched.push((vrf, r.prefix));
+            }
+            return;
+        }
+        if !self.foreign.contains_key(&(vrf, r.prefix, r.metric)) {
+            return;
+        }
+        // IPv6 next hops can be deleted one at a time.
+        if r.prefix.is_ipv6() && r.nhid == 0 {
+            if let Some(a) = self.rib.attrs_of(vrf, &r.prefix, Proto::Kernel, r.metric) {
+                let same = |a: &NextHop, b: &NextHop| (a.gateway, a.ifindex) == (b.gateway, b.ifindex);
+                let left: Vec<NextHop> = a.group.nexthops().iter().filter(|n| !r.nhs.iter().any(|d| same(n, d))).copied().collect();
+                if !left.is_empty() && left.len() < a.group.nexthops().len() {
+                    let a = RouteAttrs { group: NextHopGroup::new(left, false), ..a };
+                    return self.rib.set(vrf, r.prefix, Proto::Kernel, Ok(&a));
+                }
+            }
+        }
+        self.del_foreign((vrf, r.prefix, r.metric));
+    }
+
+    fn del_foreign(&mut self, k: (u32, Prefix, u32)) {
+        self.foreign.remove(&k);
+        self.rib.set(k.0, k.1, Proto::Kernel, Err(k.2));
+    }
+
+    fn on_nexthop(&mut self, n: KNexthop, ours: bool) {
+        if n.proto != rib::RTPROT_ZEBRA {
+            self.foreign_nh.insert(n.id, n);
+        } else if !ours && !n.group.is_empty() {
+            self.rib.kernel_changed_group(n.id, &n.group);
+        }
+    }
+
+    /// All routes of others, at start.
+    fn dump_foreign(&mut self) -> io::Result<()> {
+        let mut v = vec![];
+        dump_routes(&mut self.ctl, 0, |r| {
+            if !rib::is_our_rtprot(r.proto) {
+                v.push(r);
+            }
+        })?;
+        for r in v {
+            if let Some(vrf) = self.vrf_of_table(r.table) {
+                self.add_foreign(vrf, r);
+            }
+        }
+        Ok(())
+    }
+
+    /// The kernel does not announce all routes that go away with a link or an
+    /// address. Look which routes of others are still there.
+    fn audit_foreign(&mut self) {
+        let protos: BTreeSet<u8> = self.foreign.values().copied().collect();
+        let mut seen = HashSet::new();
+        for p in &protos {
+            match dump_routes(&mut self.ctl, *p, |r| {
+                seen.insert((r.table, r.prefix, r.metric));
+            }) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.foreign_audit_at = Some(now() + GRACE);
+                    return;
+                }
+                Err(e) => return crate::log!("reading routes: {e}"),
+            }
+        }
+        let table = |vrf: u32| if vrf == 0 { libc::RT_TABLE_MAIN as u32 } else { self.net.links.get(&vrf).map_or(0, |l| l.table) };
+        let gone: Vec<_> = self.foreign.keys().filter(|k| !seen.contains(&(table(k.0), k.1, k.2))).copied().collect();
+        for k in gone {
+            self.del_foreign(k);
+        }
+    }
+
+    /// Compare everything with the kernel and fix the differences.
+    fn resync(&mut self) -> io::Result<()> {
+        let links = dump_links(&mut self.ctl)?;
+        let addrs = dump_addrs(&mut self.ctl)?;
+        let gone: Vec<u32> = self.net.links.keys().filter(|i| !links.contains_key(i)).copied().collect();
+        gone.into_iter().for_each(|i| self.on_link_gone(i));
+        for l in links.into_values() {
+            if self.net.links.get(&l.index) != Some(&l) {
+                self.on_link(l);
+            }
+        }
+        let have: Vec<(u32, Addr)> = self.net.addrs.iter().flat_map(|(i, v)| v.iter().map(|a| (*i, *a))).collect();
+        for (i, a) in have {
+            if !addrs.get(&i).is_some_and(|v| v.iter().any(|o| (o.cidr, o.peer) == (a.cidr, a.peer))) {
+                self.on_addr_gone(i, a);
+            }
+        }
+        for (i, v) in addrs {
+            v.into_iter().for_each(|a| self.on_addr(i, a));
+        }
+        self.sync_net();
+
+        let nhs = dump_nexthops(&mut self.ctl)?;
+        let ids: HashSet<u32> = nhs.iter().map(|n| n.id).collect();
+        let want: HashSet<u32> = self.rib.kernel_nexthops().into_iter().collect();
+        want.iter().filter(|i| !ids.contains(i)).for_each(|i| self.rib.kernel_deleted_nexthop(*i));
+        self.foreign_nh.clear();
+        for n in nhs {
+            if n.proto == rib::RTPROT_ZEBRA && rib::id_range(n.id) == Some(1 - self.old_range) && !want.contains(&n.id) {
+                self.rib.delete_kernel_nexthop(n.id);
+            }
+            self.on_nexthop(n, false);
+        }
+        self.settle_rib();
+
+        let mut tables: HashMap<u32, u32> = self.net.links.values().filter(|l| l.is_vrf()).map(|l| (l.table, l.index)).collect();
+        tables.insert(libc::RT_TABLE_MAIN as u32, 0);
+        let mut ours: FastMap<u32, PrefixTable> = Default::default();
+        let mut foreign = vec![];
+        let sweeping = self.sweep_at.is_some();
+        let complete = dump_routes(&mut self.ctl, 0, |r| {
+            let Some(vrf) = tables.get(&r.table) else { return };
+            if !rib::is_our_rtprot(r.proto) {
+                foreign.push((*vrf, r));
+            } else if r.metric == rib::KERNEL_METRIC && !(sweeping && rib::id_range(r.nhid) != Some(1 - self.old_range)) {
+                ours.entry(*vrf).or_insert_with(PrefixTable::new).update(&r.prefix, |v| *v = Some(r.nhid));
+            }
+        })?;
+        let n = self.rib.audit(&ours);
+        if n > 0 {
+            crate::log!("{n} routes differed from the kernel's and are being corrected");
+        }
+        let seen: HashSet<_> = foreign.iter().map(|(v, r)| (*v, r.prefix, r.metric)).collect();
+        for (vrf, r) in foreign {
+            self.add_foreign(vrf, r);
+        }
+        if complete {
+            let gone: Vec<_> = self.foreign.keys().filter(|k| !seen.contains(k)).copied().collect();
+            gone.into_iter().for_each(|k| self.del_foreign(k));
+        } else {
+            self.foreign_audit_at = Some(now() + GRACE);
+        }
+        drop(ours);
+        trim_heap();
+        Ok(())
+    }
+
+    // ---- interfaces ----
+
+    /// Handle events and their consequences until nothing changes any more.
+    fn settle_net(&mut self) {
+        for _ in 0..20 {
+            self.drain();
+            if !std::mem::take(&mut self.net_dirty) {
+                return;
+            }
+            self.adopt();
+            self.sync_net();
+            self.reconcile();
+        }
+    }
+
+    /// Let the configuration follow what was changed on the system.
+    fn adopt(&mut self) {
+        let t = now();
+        let net = &self.net;
+        for (name, s) in &mut self.ifs {
+            let (Some(l), Some(c)) = (net.by_name(name), self.conf.ifs.get_mut(name)) else { continue };
+            let new = Seen { up: l.up(), mtu: l.mtu, mac: l.mac.clone(), alias: l.alias.clone(), master: l.master };
+            if let Some(old) = s.seen.replace(new.clone()) {
+                if old.up != new.up && c.up.is_some_and(|u| u != new.up) {
+                    crate::log!("{name}: set {} on the system", if new.up { "up" } else { "down" });
+                    c.up = Some(new.up);
+                }
+                if old.mtu != new.mtu && c.mtu.is_some_and(|m| m != new.mtu) {
+                    crate::log!("{name}: MTU set to {} on the system", new.mtu);
+                    c.mtu = Some(new.mtu);
+                }
+                if old.mac != new.mac && c.mac.is_some_and(|m| m[..] != new.mac) {
+                    c.mac = new.mac.clone().try_into().ok();
+                }
+                if old.alias != new.alias && c.descr.as_ref().is_some_and(|d| *d != new.alias) {
+                    c.descr = Some(new.alias).filter(|a| !a.is_empty());
+                }
+                let master = (new.master != 0).then(|| net.name(new.master));
+                if old.master != new.master && c.master.is_some() && c.master != master {
+                    crate::log!("{name}: master changed to {} on the system", master.as_deref().unwrap_or("none"));
+                    c.master = master;
+                }
+            }
+            let have = net.addrs(l.index);
+            let on = |a: &Cidr| have.iter().any(|h| h.cidr == *a);
+            for (a, since) in std::mem::take(&mut s.missing) {
+                if on(&a) || !s.applied.contains(&a) {
+                    continue;
+                }
+                // The address goes first, then the link is reported down.
+                let flapped = s.last_down.is_some_and(|d| d >= since);
+                if !l.up() || flapped {
+                    // Lost with the link. To be added again.
+                    s.applied.remove(&a);
+                } else if t < since + GRACE {
+                    s.missing.push((a, since));
+                } else {
+                    crate::log!("{name}: address {a} was removed on the system");
+                    s.applied.remove(&a);
+                    c.addrs.remove(&a);
+                }
+            }
+            s.applied.extend(c.addrs.iter().filter(|a| on(a)));
+        }
+        // Interfaces and VRFs of ours that were deleted.
+        let expired = |g: Instant| t >= g + GRACE;
+        for (name, s) in &mut self.ifs {
+            if !s.gone.is_some_and(expired) {
+                continue;
+            }
+            s.gone = None;
+            let kind = self.conf.ifs.get(name).and_then(|c| c.kind.as_ref());
+            // If the parent is gone as well, come back together with it.
+            if kind.is_some_and(|k| k.parent().map_or(true, |p| self.net.by_name(p).is_some())) {
+                crate::log!("{name} was deleted on the system");
+                self.conf.ifs.remove(name);
+            }
+        }
+        let conf = &mut self.conf;
+        self.vrf_gone.retain(|name, g| {
+            if expired(*g) {
+                crate::log!("VRF {name} was deleted on the system");
+                conf.vrfs.remove(name);
+            }
+            !expired(*g)
+        });
+        self.ifs.retain(|name, _| conf.ifs.contains_key(name) || conf.vrfs.contains_key(name));
+        for (name, table) in &mut conf.vrfs {
+            if let Some(l) = self.net.by_name(name).filter(|l| l.is_vrf() && l.table != *table) {
+                crate::log!("VRF {name} exists with table {}, not {table}", l.table);
+                *table = l.table;
+            }
+        }
+    }
+
+    /// Derive VRFs, connected routes and next hop reachability from the links.
+    fn sync_net(&mut self) {
+        let vrfs: BTreeMap<u32, u32> = self.net.links.values().filter(|l| l.is_vrf()).map(|l| (l.index, l.table)).collect();
+        let gone: Vec<u32> = self.sent_vrfs.keys().filter(|v| **v != 0 && !vrfs.contains_key(v)).copied().collect();
+        for v in &gone {
+            self.rib.remove_vrf(*v);
+            self.connected.retain(|c| c.0 != *v);
+            self.foreign.retain(|k, _| k.0 != *v);
+            self.statics.retain(|k, _| k.0 != *v);
+        }
+        for (v, table) in vrfs {
+            if self.rib.has_vrf(v) {
+                continue;
+            }
+            self.rib.add_vrf(v, table);
+            let mut routes = vec![];
+            for v6 in [false, true] {
+                let r = self.ctl.dump(libc::RTM_GETROUTE, &nl::rtmsg(v6, 0, 0, 0, 0, 0, 0), |m| m.u32(libc::RTA_TABLE, table), |m| {
+                    routes.extend(parse_route(m.body).filter(|r| r.table == table && !rib::is_our_rtprot(r.proto)));
+                });
+                if let Err(e) = r.or_else(|e| if e.raw_os_error() == Some(libc::ENOENT) { Ok(true) } else { Err(e) }) {
+                    crate::log!("reading routes of table {table}: {e}");
+                }
+            }
+            routes.into_iter().for_each(|r| self.add_foreign(v, r));
+        }
+
+        let mut topo = Topology::default();
+        let mut connected = HashSet::new();
+        for l in self.net.links.values() {
+            let vrf = self.net.vrf_of(l);
+            if l.usable() {
+                topo.usable.insert(l.index);
+            }
+            for a in self.net.addrs(l.index) {
+                topo.local.insert((vrf, a.cidr.addr));
+                if let Some(p) = a.connected() {
+                    topo.subnets.push((l.index, p));
+                    if !(l.loopback() && a.cidr.addr.is_loopback()) {
+                        connected.insert((vrf, p, l.index));
+                    }
+                }
+            }
+        }
+        self.rib.set_topology(topo);
+        for (v, p, i) in self.connected.difference(&connected) {
+            self.rib.del_connected(*v, *p, *i);
+        }
+        for (v, p, i) in connected.difference(&self.connected) {
+            self.rib.add_connected(*v, *p, *i);
+        }
+        self.connected = connected;
+        self.sync_statics();
+        self.announce(gone);
+    }
+
+    fn sync_statics(&mut self) {
+        let vrf = |n: &str| match n {
+            "default" => Some(0),
+            n => self.net.by_name(n).filter(|l| l.is_vrf()).map(|l| l.index),
+        };
+        let mut nhs: BTreeMap<StaticKey, (Vec<NextHop>, u32)> = BTreeMap::new();
+        for s in &self.conf.statics {
+            let Some(v) = vrf(&s.vrf) else { continue };
+            let mut n = if s.blackhole { NextHop::blackhole() } else { NextHop::interface(0) };
+            n.gateway = s.gateway;
+            if let Some(i) = &s.ifname {
+                match self.net.by_name(i) {
+                    Some(l) => n.ifindex = l.index,
+                    None => continue,
+                }
+            }
+            if let Some(name) = &s.nexthop_vrf {
+                match vrf(name) {
+                    Some(v) => n.vrf = Some(VrfId(v)),
+                    None => continue,
+                }
+            }
+            let e = nhs.entry((v, s.prefix, s.distance)).or_insert((vec![], s.tag));
+            e.0.push(n);
+        }
+        let new: BTreeMap<StaticKey, RouteAttrs> = nhs.into_iter().map(|(k, (n, tag))| {
+            (k, RouteAttrs { tag, ..RouteAttrs::new(NextHopGroup::new(n, true), k.2) })
+        }).collect();
+        for k in self.statics.keys().filter(|k| !new.contains_key(k)) {
+            self.rib.set(k.0, k.1, Proto::Static, Err(k.2 as u32));
+        }
+        for (k, a) in new.iter().filter(|(k, a)| self.statics.get(k) != Some(a)) {
+            self.rib.set(k.0, k.1, Proto::Static, Ok(a));
+        }
+        self.statics = new;
+    }
+
+    /// Tell the clients about interfaces and VRFs.
+    fn announce(&mut self, vrfs_gone: Vec<u32>) {
+        let mut ifs = BTreeMap::new();
+        let mut ids: BTreeMap<u32, (bool, Ipv4Addr)> = BTreeMap::new();
+        for l in self.net.links.values() {
+            let vrf = self.net.vrf_of(l);
+            let addrs: Vec<InterfaceAddr> = self.net.addrs(l.index).iter()
+                .map(|a| InterfaceAddr { addr: a.cidr.addr, len: a.cidr.len, peer: a.peer })
+                .collect();
+            for a in &addrs {
+                if let IpAddr::V4(a) = a.addr {
+                    if !a.is_loopback() && !a.is_link_local() {
+                        let e = ids.entry(vrf).or_insert((false, a));
+                        *e = (*e).max((l.loopback() || l.is_vrf(), a));
+                    }
+                }
+            }
+            ifs.insert(l.index, InterfaceInfo {
+                ifindex: l.index, name: l.name.clone(), vrf: VrfId(vrf), mtu: l.mtu, mac: l.mac.clone(),
+                admin_up: l.up(), oper_up: l.usable(), loopback: l.loopback(), addrs,
+            });
+        }
+        let mut vrfs = BTreeMap::new();
+        let default = (0, "default".to_string(), libc::RT_TABLE_MAIN as u32);
+        let others = self.net.links.values().filter(|l| l.is_vrf()).map(|l| (l.index, l.name.clone(), l.table));
+        for (i, name, table) in std::iter::once(default).chain(others) {
+            vrfs.insert(i, VrfInfo { id: VrfId(i), name, table, router_id: ids.get(&i).map(|r| r.1) });
+        }
+
+        let (mut vrf_ev, mut if_ev) = (vec![], vec![]);
+        vrf_ev.extend(vrfs.iter().filter(|(i, v)| self.sent_vrfs.get(i) != Some(v)).map(|(_, v)| RibEvent::Vrf(v.clone())));
+        if_ev.extend(self.sent_ifs.iter().filter(|(i, _)| !ifs.contains_key(i))
+            .map(|(i, f)| RibEvent::InterfaceGone { ifindex: *i, name: f.name.clone() }));
+        if_ev.extend(ifs.iter().filter(|(i, f)| self.sent_ifs.get(i) != Some(f)).map(|(_, f)| RibEvent::Interface(f.clone())));
+        let gone_ev: Vec<RibEvent> = vrfs_gone.iter().filter_map(|i| self.sent_vrfs.get(i))
+            .map(|v| RibEvent::VrfGone { id: v.id, name: v.name.clone() }).collect();
+        for c in self.clients.values_mut() {
+            if c.sub.vrfs {
+                vrf_ev.iter().for_each(|e| (c.sink)(e.clone()));
+            }
+            if c.sub.interfaces {
+                if_ev.iter().for_each(|e| (c.sink)(e.clone()));
+            }
+            if c.sub.vrfs {
+                gone_ev.iter().for_each(|e| (c.sink)(e.clone()));
+            }
+        }
+        self.sent_ifs = ifs;
+        self.sent_vrfs = vrfs;
+    }
+
+    /// Make the system as configured. Does one round; the resulting events
+    /// lead to the next.
+    fn reconcile(&mut self) {
+        for (name, table) in &self.conf.vrfs {
+            if self.net.by_name(name).is_none() && !self.vrf_gone.contains_key(name) {
+                let s = self.ifs.entry(name.clone()).or_default();
+                attempt(s, name, &format!("create VRF with table {table}"), || create_vrf(&mut self.ctl, name, *table));
+            }
+        }
+        for (name, c) in &self.conf.ifs {
+            let s = self.ifs.entry(name.clone()).or_default();
+            let Some(l) = self.net.by_name(name) else {
+                if let (Some(k), None) = (&c.kind, s.gone) {
+                    let parent = match k.parent() {
+                        None => 0,
+                        Some(p) => match self.net.by_name(p) {
+                            Some(l) => l.index,
+                            None => continue,
+                        },
+                    };
+                    attempt(s, name, &format!("create {k}"), || create_link(&mut self.ctl, name, k, parent));
+                }
+                continue;
+            };
+            let (i, ctl) = (l.index, &mut self.ctl);
+            if let Some(d) = c.descr.as_ref().filter(|d| **d != l.alias) {
+                attempt(s, name, "set description", || set_alias(ctl, i, d));
+            }
+            if let Some(m) = c.master.as_ref().and_then(|m| self.net.by_name(m)).filter(|m| m.index != l.master) {
+                // The kernel takes the link down and up to do this, which
+                // costs it its IPv6 addresses; the next round restores them.
+                if attempt(s, name, &format!("join {}", m.name), || set_master(ctl, i, m.index)) {
+                    continue;
+                }
+            }
+            if let Some(m) = c.mac.filter(|m| m[..] != l.mac) {
+                attempt(s, name, &format!("set MAC address {}", fmt_mac(&m)), || set_mac(ctl, i, &m));
+            }
+            if let Some(m) = c.mtu.filter(|m| *m != l.mtu) {
+                attempt(s, name, &format!("set MTU {m}"), || set_mtu(ctl, i, m));
+            }
+            if let Some(up) = c.up.filter(|u| *u != l.up()) {
+                let what = if up { "bring up" } else { "shut down" };
+                if attempt(s, name, what, || set_up(ctl, i, up)) {
+                    continue;
+                }
+            }
+            let have = self.net.addrs(i);
+            for a in &c.addrs {
+                let there = have.iter().any(|h| h.cidr == *a) || s.applied.contains(a);
+                // An IPv6 address does not survive on a link that is down.
+                if !there && (a.addr.is_ipv4() || l.up()) {
+                    attempt(s, name, &format!("add address {a}"), || add_addr(ctl, i, *a));
+                }
+            }
+        }
+    }
+
+    // ---- commands ----
+
+    fn command(&mut self, line: &str) -> Reply {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        match w.as_slice() {
+            ["show", "ip", "route", rest @ ..] => self.show_route(false, rest),
+            ["show", "ipv6", "route", rest @ ..] => self.show_route(true, rest),
+            ["show", rest @ ..] => Reply::Text(self.show(rest)),
+            ["write", ..] => Reply::Text(self.write_config()),
+            ["resync"] => {
+                self.resync_at = Some(now());
+                Reply::Text(Ok(String::new()))
+            }
+            _ => {
+                let old: Vec<(String, String)> = self.failures();
+                let r = self.configure(line).map(|_| {
+                    self.settle_net();
+                    let new = self.failures();
+                    new.iter().filter(|f| !old.contains(f)).map(|(n, e)| format!("% {n}: {e}\n")).collect()
+                });
+                Reply::Text(r)
+            }
+        }
+    }
+
+    fn failures(&self) -> Vec<(String, String)> {
+        self.ifs.iter().flat_map(|(n, s)| s.failed.iter().map(move |(w, e)| (n.clone(), format!("cannot {w}: {e}")))).collect()
+    }
+
+    fn write_config(&self) -> Result<String, String> {
+        let path = self.opt.config.as_ref().ok_or("no configuration file given at start")?;
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, self.conf.render())
+            .and_then(|_| std::fs::rename(&tmp, path))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(format!("Configuration saved to {}\n", path.display()))
+    }
+
+    /// Change the configuration. [`Server::settle_net`] then applies it.
+    fn configure(&mut self, line: &str) -> Result<(), String> {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        self.net_dirty = true;
+        match w.as_slice() {
+            // Opens a section. Creating the VRF takes a table, but one that the
+            // system has can be taken over like this.
+            ["vrf", name] => {
+                check_name(name)?;
+                if self.net.by_name(name).is_some() { self.add_vrf_conf(name, None) } else { Ok(()) }
+            }
+            ["vrf", name, "table", "auto"] => {
+                check_name(name)?;
+                self.add_vrf_conf(name, None)
+            }
+            ["vrf", name, "table", t] => {
+                check_name(name)?;
+                let t: u32 = t.parse().ok().filter(|t| !matches!(t, 0 | 253..=255)).ok_or("invalid table")?;
+                self.add_vrf_conf(name, Some(t))
+            }
+            ["no", "vrf", name] => {
+                self.conf.vrfs.remove(*name);
+                self.conf.statics.retain(|s| s.vrf != *name);
+                self.ifs.remove(*name);
+                match self.net.by_name(name) {
+                    Some(l) if l.is_vrf() => net::delete_link(&mut self.ctl, l.index).map_err(|e| e.to_string()),
+                    _ => Ok(()),
+                }
+            }
+            ["interface", name] => {
+                self.conf.ifs.entry(check_name(name)?).or_default();
+                Ok(())
+            }
+            ["interface", name, "vrf", v] => {
+                let m = check_name(v)?;
+                self.conf.ifs.entry(check_name(name)?).or_default().master = Some(m);
+                self.retry(name);
+                Ok(())
+            }
+            ["interface", name, rest @ ..] => self.configure_if(name, rest, line),
+            ["no", "interface", name] => {
+                let c = self.conf.ifs.remove(*name);
+                self.ifs.remove(*name);
+                let Some(l) = self.net.by_name(name) else { return Ok(()) };
+                if c.as_ref().is_some_and(|c| c.kind.is_some()) || !matches!(l.kind.as_str(), "" | "vrf") {
+                    return net::delete_link(&mut self.ctl, l.index).map_err(|e| e.to_string());
+                }
+                // Hardware stays; take back what was configured.
+                for a in c.into_iter().flat_map(|c| c.addrs) {
+                    let _ = net::del_addr(&mut self.ctl, l.index, a);
+                }
+                Ok(())
+            }
+            ["ip", "route", rest @ ..] | ["ipv6", "route", rest @ ..] => {
+                let r = StaticRoute::parse(w[0] == "ipv6", rest)?;
+                r.is_complete()?;
+                let same = |o: &StaticRoute| (&o.vrf, o.prefix, o.gateway, &o.ifname, o.blackhole) == (&r.vrf, r.prefix, r.gateway, &r.ifname, r.blackhole);
+                self.conf.statics.retain(|o| !same(o));
+                self.conf.statics.push(r);
+                Ok(())
+            }
+            ["no", "ip", "route", rest @ ..] | ["no", "ipv6", "route", rest @ ..] => {
+                let r = StaticRoute::parse(w[1] == "ipv6", rest)?;
+                let any = r.is_complete().is_err();
+                let n = self.conf.statics.len();
+                self.conf.statics.retain(|o| {
+                    let hit = (&o.vrf, o.prefix) == (&r.vrf, r.prefix) && (any || (o.gateway, &o.ifname, o.blackhole) == (r.gateway, &r.ifname, r.blackhole));
+                    !hit
+                });
+                if n == self.conf.statics.len() { Err("no such route".into()) } else { Ok(()) }
+            }
+            ["ip", "forwarding"] | ["no", "ip", "forwarding"] => {
+                let on = w[0] != "no";
+                sysctl("net/ipv4/ip_forward", on)?;
+                self.conf.forward4 = Some(on);
+                Ok(())
+            }
+            ["ipv6", "forwarding"] | ["no", "ipv6", "forwarding"] => {
+                let on = w[0] != "no";
+                sysctl("net/ipv6/conf/all/forwarding", on)?;
+                self.conf.forward6 = Some(on);
+                Ok(())
+            }
+            ["ip", "nht", "resolve-via-default"] | ["no", "ip", "nht", "resolve-via-default"] => {
+                self.conf.via_default = w[0] != "no";
+                self.rib.set_via_default(self.conf.via_default);
+                Ok(())
+            }
+            _ => Err(format!("unknown command: {line}")),
+        }
+    }
+
+    /// Forget earlier refusals.
+    fn retry(&mut self, name: &str) {
+        if let Some(s) = self.ifs.get_mut(name) {
+            s.failed.clear();
+        }
+    }
+
+    fn add_vrf_conf(&mut self, name: &str, table: Option<u32>) -> Result<(), String> {
+        if name == "default" {
+            return if table.is_some() { Err("the default VRF uses table 254".into()) } else { Ok(()) };
+        }
+        let existing = self.net.by_name(name);
+        if existing.is_some_and(|l| !l.is_vrf()) {
+            return Err(format!("{name} is an interface, not a VRF"));
+        }
+        let current = existing.map(|l| l.table);
+        if let (Some(t), Some(c)) = (table, current) {
+            if t != c {
+                return Err(format!("VRF {name} uses table {c}; delete it first to change that"));
+            }
+        }
+        let used = |t: u32| {
+            self.net.links.values().any(|l| l.is_vrf() && l.table == t && l.name != name)
+                || self.conf.vrfs.iter().any(|(n, o)| *o == t && n != name)
+        };
+        if let Some(t) = table.filter(|t| used(*t)) {
+            return Err(format!("table {t} belongs to another VRF"));
+        }
+        let t = table.or(current).or(self.conf.vrfs.get(name).copied());
+        let t = t.unwrap_or_else(|| (1001..).find(|t| !used(*t)).expect("a free table"));
+        self.conf.vrfs.insert(name.into(), t);
+        self.retry(name);
+        Ok(())
+    }
+
+    fn configure_if(&mut self, name: &str, w: &[&str], line: &str) -> Result<(), String> {
+        let name = check_name(name)?;
+        let index = self.net.by_name(&name).map(|l| l.index);
+        let master = self.net.by_name(&name).map_or(0, |l| l.master);
+        let was_there = self.conf.ifs.contains_key(&name);
+        let ctl = &mut self.ctl;
+        let c = self.conf.ifs.entry(name.clone()).or_default();
+        let s = self.ifs.entry(name.clone()).or_default();
+        s.failed.clear();
+        let text = |e: NlError| e.to_string();
+        let r = match w {
+            ["type", k @ ..] => parse_kind(k).and_then(|k| {
+                if index.is_some() && c.kind.as_ref().is_some_and(|o| *o != k) {
+                    return Err(format!("delete {name} first to change its type"));
+                }
+                c.kind = Some(k);
+                c.up = c.up.or(Some(true));
+                Ok(())
+            }),
+            ["shutdown"] => {
+                c.up = Some(false);
+                Ok(())
+            }
+            ["no", "shutdown"] => {
+                c.up = Some(true);
+                Ok(())
+            }
+            ["mtu", m] => m.parse().map(|m| c.mtu = Some(m)).map_err(|_| "invalid MTU".into()),
+            ["no", "mtu", ..] => {
+                c.mtu = None;
+                Ok(())
+            }
+            ["mac-address", m] => parse_mac(m).map(|m| c.mac = Some(m)),
+            ["no", "mac-address", ..] => {
+                c.mac = None;
+                Ok(())
+            }
+            ["description", ..] => {
+                let at = line.find(" description ").map_or(line.len(), |i| i + 13);
+                c.descr = Some(line[at..].trim().into());
+                Ok(())
+            }
+            ["no", "description", ..] => {
+                c.descr = None;
+                index.map_or(Ok(()), |i| net::set_alias(ctl, i, "").map_err(text))
+            }
+            ["master", m] => check_name(m).map(|m| c.master = Some(m)),
+            ["no", "master" | "vrf", ..] => {
+                c.master = None;
+                index.filter(|_| master != 0).map_or(Ok(()), |i| net::set_master(ctl, i, 0).map_err(text))
+            }
+            ["ip" | "ipv6", "address", a] => a.parse::<Cidr>().and_then(|a| {
+                if a.addr.is_ipv6() != (w[0] == "ipv6") {
+                    return Err(format!("{a} is of the wrong address family"));
+                }
+                c.addrs.insert(a);
+                Ok(())
+            }),
+            ["no", "ip" | "ipv6", "address", a] => a.parse::<Cidr>().and_then(|a| {
+                let known = c.addrs.remove(&a);
+                s.applied.remove(&a);
+                // Also deletes addresses that were not configured here.
+                match index.map(|i| net::del_addr(ctl, i, a)) {
+                    Some(Err(e)) if !known || e.errno != libc::EADDRNOTAVAIL => Err(e.to_string()),
+                    None if !known => Err("no such address".into()),
+                    _ => Ok(()),
+                }
+            }),
+            _ => Err(format!("unknown command: {line}")),
+        };
+        if r.is_err() && !was_there {
+            self.conf.ifs.remove(&name);
+        }
+        r
+    }
+
+    fn show(&self, w: &[&str]) -> Result<String, String> {
+        use std::fmt::Write;
+        let mut s = String::new();
+        match w {
+            ["running-config"] => return Ok(self.conf.render()),
+            ["interface", "brief"] => {
+                let _ = writeln!(s, "{:<16}{:<8}{:<16}Addresses", "Interface", "Status", "VRF");
+                for l in self.net.links.values() {
+                    let a: Vec<String> = self.net.addrs(l.index).iter().filter(|a| !a.cidr.is_link_local6()).map(|a| a.cidr.to_string()).collect();
+                    let st = if l.usable() { "up" } else { "down" };
+                    let _ = writeln!(s, "{:<16}{:<8}{:<16}{}", l.name, st, self.net.vrf_name(self.net.vrf_of(l)), a.join(" "));
+                }
+            }
+            ["interface"] | ["interface", _] => {
+                for l in self.net.links.values().filter(|l| w.get(1).map_or(true, |n| *n == l.name)) {
+                    let conf = self.conf.ifs.get(&l.name);
+                    let updown = |b| if b { "up" } else { "down" };
+                    let _ = writeln!(s, "Interface {} is {}, line protocol is {}", l.name, updown(l.up()), updown(l.usable()));
+                    if !l.alias.is_empty() {
+                        let _ = writeln!(s, "  Description: {}", l.alias);
+                    }
+                    let _ = writeln!(s, "  vrf: {}", self.net.vrf_name(self.net.vrf_of(l)));
+                    let _ = write!(s, "  index {} mtu {}", l.index, l.mtu);
+                    if !l.kind.is_empty() {
+                        let _ = write!(s, " type {}", l.kind);
+                    }
+                    if l.master != 0 {
+                        let _ = write!(s, " master {}", self.net.name(l.master));
+                    }
+                    let _ = writeln!(s, "\n  HWaddr: {}", fmt_mac(&l.mac));
+                    for a in self.net.addrs(l.index) {
+                        let origin = match conf {
+                            Some(c) if c.addrs.contains(&a.cidr) => "configured",
+                            _ if a.dynamic() => "dynamic",
+                            _ => "system",
+                        };
+                        let peer = a.peer.map_or(String::new(), |p| format!(" peer {p}"));
+                        let _ = writeln!(s, "  {} {}{peer} ({origin})", if a.cidr.addr.is_ipv4() { "inet" } else { "inet6" }, a.cidr);
+                    }
+                    for (what, e) in self.ifs.get(&l.name).iter().flat_map(|i| &i.failed) {
+                        let _ = writeln!(s, "  Failed to {what}: {e}");
+                    }
+                }
+                if s.is_empty() && w.len() == 2 {
+                    return Err(format!("no interface {}", w[1]));
+                }
+            }
+            ["vrf"] => {
+                for v in self.sent_vrfs.values() {
+                    let members: Vec<&str> = self.net.links.values().filter(|l| !l.is_vrf() && v.id.0 != 0 && l.master == v.id.0).map(|l| l.name.as_str()).collect();
+                    let origin = if v.id.0 == 0 || self.conf.vrfs.contains_key(&v.name) { "" } else { " (system)" };
+                    let _ = writeln!(s, "vrf {} id {} table {}{origin} {}", v.name, v.id.0, v.table, members.join(" "));
+                }
+                for (n, t) in self.conf.vrfs.iter().filter(|(n, _)| self.net.by_name(n).is_none()) {
+                    let _ = writeln!(s, "vrf {n} table {t} inactive");
+                }
+            }
+            ["nexthop-group", ..] => return Ok(self.rib.show_groups(&|i| self.net.vrf_name(i))),
+            ["memory"] | ["zebra"] => {
+                let r = self.rib.stats();
+                let _ = writeln!(s, "IPv4 prefixes          {}", r.routes4);
+                let _ = writeln!(s, "IPv6 prefixes          {}", r.routes6);
+                let _ = writeln!(s, "Prefix tables          {:.1} MiB", r.table_bytes as f64 / 1048576.0);
+                let _ = writeln!(s, "Distinct paths         {}", r.paths);
+                let _ = writeln!(s, "Next hop groups        {}", r.groups);
+                let _ = writeln!(s, "Kernel next hops       {}", r.nexthops);
+                let _ = writeln!(s, "Waiting for the kernel {}", r.queued + self.in_flight);
+                let _ = writeln!(s, "Failed installations   {}", self.rib.failed);
+            }
+            _ => return Err("expected: show interface [NAME|brief] | vrf | ip route ... | ipv6 route ... | nexthop-group | running-config | memory".into()),
+        }
+        Ok(s)
+    }
+
+    /// `show ip route [vrf NAME] [summary | PROTOCOL | ADDRESS | PREFIX]`
+    fn show_route(&self, v6: bool, mut w: &[&str]) -> Reply {
+        let err = |e: String| Reply::Text(Err(e));
+        let mut vrf = 0;
+        if let ["vrf", name, rest @ ..] = w {
+            match self.sent_vrfs.values().find(|v| v.name == *name) {
+                Some(v) => vrf = v.id.0,
+                None => return err(format!("no VRF {name}")),
+            }
+            w = rest;
+        }
+        let name = |i: u32| self.net.name(i);
+        let view = |want: &dyn Fn(&Prefix, Proto) -> bool| self.rib.view(vrf, |p, r| p.is_ipv6() == v6 && want(p, r), &name);
+        Reply::Routes(match w {
+            [] => view(&|_, _| true),
+            ["summary"] => {
+                let v = view(&|_, _| true);
+                let mut n: BTreeMap<Proto, (usize, usize)> = BTreeMap::new();
+                for r in &v.rows {
+                    let e = n.entry(v.paths[&r.path].0).or_default();
+                    e.0 += 1;
+                    e.1 += (r.mark == '*') as usize;
+                }
+                let mut s = format!("{:<12}{:>10}{:>10}\n", "Source", "Routes", "FIB");
+                for (p, (a, b)) in n {
+                    s += &format!("{:<12}{a:>10}{b:>10}\n", p.name());
+                }
+                return Reply::Text(Ok(s));
+            }
+            [x] => {
+                if let Some(proto) = Proto::ALL.iter().find(|p| p.name() == *x) {
+                    view(&|_, r| r == *proto)
+                } else if let Ok(p) = x.parse::<Prefix>() {
+                    view(&|q, _| *q == p)
+                } else if let Ok(a) = x.parse::<IpAddr>() {
+                    let p = self.rib.covering(vrf, a);
+                    view(&|q, _| Some(*q) == p)
+                } else {
+                    return err(format!("unknown word '{x}'"));
+                }
+            }
+            _ => return err("too many words".into()),
+        })
+    }
+}
+
+fn sysctl(path: &str, on: bool) -> Result<(), String> {
+    std::fs::write(format!("/proc/sys/{path}"), if on { "1" } else { "0" }).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Do something unless it failed before. True if it succeeded now.
+fn attempt(s: &mut IfState, name: &str, what: &str, f: impl FnOnce() -> Result<(), NlError>) -> bool {
+    if s.failed.contains_key(what) {
+        return false;
+    }
+    match f() {
+        Ok(()) => true,
+        Err(e) => {
+            crate::log!("{name}: cannot {what}: {e}");
+            s.failed.insert(what.into(), e.to_string());
+            false
+        }
+    }
+}
+
+fn send_redistributed(c: &mut ClientState, all: &[(VrfId, RedistributedRoute)]) {
+    let mut i = 0;
+    while i < all.len() {
+        let vrf = all[i].0;
+        let n = all[i..].iter().take(4096).take_while(|r| r.0 == vrf).count();
+        let routes: Vec<_> = all[i..i + n].iter().filter(|r| c.sub.redistribute.contains(&r.1.proto)).map(|r| r.1.clone()).collect();
+        if !routes.is_empty() {
+            (c.sink)(RibEvent::Redistribute { vrf, routes });
+        }
+        i += n;
+    }
+}
+
+enum Event {
+    Link(Link),
+    LinkGone(u32),
+    Addr(u32, Addr),
+    AddrGone(u32, Addr),
+    /// `true`: replaced another route.
+    Route(KRoute, bool),
+    RouteGone(KRoute),
+    /// `true`: caused by ourselves.
+    Nexthop(KNexthop, bool),
+    NexthopGone(u32, bool),
+}
+
+fn parse_event(m: &Msg, our_pid: u32) -> Option<Event> {
+    let ours = m.pid == our_pid;
+    Some(match m.ty {
+        libc::RTM_NEWLINK => Event::Link(parse_link(m.body)?),
+        libc::RTM_DELLINK => Event::LinkGone(parse_link(m.body)?.index),
+        libc::RTM_NEWADDR => parse_addr(m.body).map(|(i, a)| Event::Addr(i, a))?,
+        libc::RTM_DELADDR => parse_addr(m.body).map(|(i, a)| Event::AddrGone(i, a))?,
+        libc::RTM_NEWROUTE => Event::Route(parse_route(m.body)?, m.flags & nl::NLM_F_REPLACE != 0),
+        libc::RTM_DELROUTE => Event::RouteGone(parse_route(m.body)?),
+        nl::RTM_NEWNEXTHOP => Event::Nexthop(parse_nexthop(m.body)?, ours),
+        nl::RTM_DELNEXTHOP => Event::NexthopGone(parse_nexthop(m.body)?.id, ours),
+        _ => return None,
+    })
+}

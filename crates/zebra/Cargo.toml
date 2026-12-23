@@ -1,0 +1,22 @@
+[package]
+name = "zebra"
+description = "Linux interface, address, VRF and route manager (the zebra part of FRR)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+rib-api = { path = "../rib-api" }
+libc = "0.2"
+
+[[bin]]
+name = "zebrad"
+path = "src/bin/zebrad.rs"
+
+[[bin]]
+name = "zctl"
+path = "src/bin/zctl.rs"
+
+[[bin]]
+name = "ribbench"
+path = "src/bin/ribbench.rs"

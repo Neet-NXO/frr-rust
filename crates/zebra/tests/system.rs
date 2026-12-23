@@ -1,0 +1,461 @@
+//! Tests against the real kernel, each in a network namespace of its own.
+//!
+//! They need root and `ip`, and are skipped without. Parts that need IPv6 or VRF
+//! support are skipped if the kernel lacks it, unless ZEBRA_TEST_ALL is set.
+
+use rib_api::*;
+use std::process::Command;
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
+use zebra::{Handle, Options, Zebra};
+
+/// Run `ip` with the words of `args`. Panics if it fails.
+fn ip(args: &str) -> String {
+    let o = Command::new("ip").args(args.split_whitespace()).output().expect("running ip");
+    assert!(o.status.success(), "ip {args}: {}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8(o.stdout).unwrap()
+}
+
+fn ip_ok(args: &str) -> bool {
+    Command::new("ip").args(args.split_whitespace()).output().is_ok_and(|o| o.status.success())
+}
+
+/// Move this thread to a new network namespace. False: skip the test.
+fn isolate() -> bool {
+    if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+        assert!(std::env::var_os("ZEBRA_TEST_ALL").is_none(), "cannot create a network namespace");
+        eprintln!("skipped: needs root");
+        return false;
+    }
+    ip("link set lo up");
+    true
+}
+
+fn have(what: &str, probe: bool) -> bool {
+    assert!(probe || std::env::var_os("ZEBRA_TEST_ALL").is_none(), "the kernel lacks {what}");
+    if !probe {
+        eprintln!("skipped: the kernel lacks {what}");
+    }
+    probe
+}
+
+fn have_vrf() -> bool {
+    let ok = ip_ok("link add probe type vrf table 99");
+    if ok {
+        ip("link del probe");
+    }
+    have("VRF", ok)
+}
+
+fn have_v6() -> bool {
+    have("IPv6", std::path::Path::new("/proc/sys/net/ipv6").exists())
+}
+
+#[track_caller]
+fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !f() {
+        assert!(Instant::now() < end, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Long enough for a wrong reaction to happen.
+fn wait() {
+    std::thread::sleep(Duration::from_millis(600));
+}
+
+fn start() -> (Zebra, Handle) {
+    let z = Zebra::start(Options::default()).unwrap();
+    let h = z.handle();
+    (z, h)
+}
+
+#[track_caller]
+fn conf(h: &Handle, lines: &str) {
+    let mut s = zebra::config::Sections::default();
+    for c in lines.lines().filter_map(|l| s.command(l)) {
+        assert_eq!(h.run(&c), Ok(String::new()), "{c}");
+    }
+}
+
+fn bgp(h: &Handle) -> (Box<dyn RibClient>, Receiver<RibEvent>) {
+    let (tx, rx) = channel();
+    let c = h.connect(Proto::Bgp, Box::new(move |e| drop(tx.send(e)))).unwrap();
+    (c, rx)
+}
+
+fn p(s: &str) -> Prefix {
+    s.parse().unwrap()
+}
+
+fn add(c: &dyn RibClient, vrf: VrfId, nhs: &[&str], prefixes: &[&str]) {
+    let mut b = RouteBatch::new(vrf);
+    let nhs = nhs.iter().map(|n| NextHop::gateway(n.parse().unwrap())).collect();
+    let a = b.attrs(RouteAttrs::new(NextHopGroup::new(nhs, true), 20));
+    prefixes.iter().for_each(|x| b.add(p(x), a));
+    c.submit(b).unwrap();
+}
+
+const TWO_LINKS: &str = "interface a0\n type veth peer a1\n ip address 10.0.1.1/24\ninterface b0\n type veth peer b1\n ip address 10.0.2.1/24";
+
+#[test]
+fn addresses_follow_the_system() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, "interface a0\n type veth peer a1\n ip address 10.0.0.1/24\n mtu 1400\n description to b");
+    assert!(ip("addr show a0").contains("10.0.0.1/24 brd 10.0.0.255"));
+    assert!(ip("link show a0").contains("mtu 1400"));
+    assert!(ip("link show a0").contains("to b"));
+
+    // Added outside: visible, but not made part of the configuration.
+    ip("addr add 10.0.5.1/24 dev a0");
+    eventually("system address", || h.run("show interface a0").unwrap().contains("10.0.5.1/24 (system)"));
+    assert!(h.run("show ip route").unwrap().contains("C>* 10.0.5.0/24"));
+    assert!(!h.run("show running-config").unwrap().contains("10.0.5.1"));
+
+    // Changed outside: the configuration follows and does not fight back.
+    ip("link set a0 mtu 1300");
+    ip("addr del 10.0.0.1/24 dev a0");
+    wait();
+    let c = h.run("show running-config").unwrap();
+    assert!(c.contains("mtu 1300") && !c.contains("10.0.0.1"), "{c}");
+    assert!(!ip("addr show a0").contains("10.0.0.1"));
+    ip("link set a0 down");
+    eventually("shutdown", || h.run("show running-config").unwrap().contains("a0\n type veth peer a1\n description to b\n mtu 1300\n shutdown"));
+
+    ip("link set a0 name c0");
+    eventually("rename", || h.run("show running-config").unwrap().contains("interface c0"));
+
+    // Deleted outside.
+    ip("link del c0");
+    eventually("deletion", || !h.run("show running-config").unwrap().contains("interface c0"));
+    assert!(!ip("link").contains("c0"));
+}
+
+#[test]
+fn refused_settings_are_reported() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, "interface a0\n type veth peer a1");
+    let r = h.run("interface a0 mtu 10").unwrap();
+    assert!(r.contains("cannot set MTU 10"), "{r}");
+    assert!(h.run("interface a0 ip address 1.2.3.4/33").is_err());
+    assert!(h.run("nonsense").is_err());
+    assert!(h.run("show interface a0").unwrap().contains("Failed to set MTU 10"));
+}
+
+#[test]
+fn ipv6_addresses_survive_a_link_flap() {
+    if !isolate() || !have_v6() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, "interface a0\n type veth peer a1\n ipv6 address 2001:db8::1/64\nipv6 route 2001:db9::/32 2001:db8::2");
+    let installed = || ip("-6 route").contains("2001:db9::/32 nhid");
+    eventually("route", installed);
+    ip("link set a0 down");
+    eventually("down", || !installed() && !ip("-6 addr show a0").contains("2001:db8::1"));
+    ip("link set a0 up");
+    eventually("back", || installed() && ip("-6 addr show a0").contains("2001:db8::1"));
+    // In one go, faster than anyone can look.
+    ip("link set a0 down up");
+    ip("link set a0 down");
+    ip("link set a0 up");
+    eventually("back again", || installed() && ip("-6 addr show a0").contains("2001:db8::1"));
+    ip("-6 addr del 2001:db8::1/64 dev a0");
+    wait();
+    assert!(!h.run("show running-config").unwrap().contains("2001:db8::1/64"));
+}
+
+#[test]
+fn vrfs_are_real() {
+    if !isolate() || !have_vrf() || !have_v6() {
+        return;
+    }
+    let (_z, h) = start();
+    let (c, rx) = bgp(&h);
+    c.subscribe(Subscription { vrfs: true, interfaces: true, ..Default::default() }).unwrap();
+    conf(&h, "vrf RED\n table 100\nexit-vrf\ninterface a0 vrf RED\n type veth peer a1\n ip address 10.0.0.1/24\n ipv6 address 2001:db8::1/64");
+    conf(&h, "vrf RED\n ip route 0.0.0.0/0 10.0.0.2");
+    assert!(ip("link show master RED").contains("a0"));
+    eventually("addresses after joining", || {
+        let a = ip("addr show a0");
+        a.contains("10.0.0.1/24") && a.contains("2001:db8::1/64")
+    });
+    eventually("VRF default", || ip("route show table 100").contains("default nhid"));
+    assert!(ip("route show table 100").contains("unreachable default"));
+    assert!(!ip("route").contains("10.0.0"));
+
+    let red = loop {
+        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            RibEvent::Vrf(v) if v.name == "RED" => break v,
+            _ => {}
+        }
+    };
+    assert_eq!(red.table, 100);
+    // Same gateway and prefix in two VRFs.
+    conf(&h, "interface b0\n type veth peer b1\n ip address 10.0.0.1/24");
+    add(&*c, red.id, &["10.0.0.7"], &["20.0.0.0/8"]);
+    add(&*c, VrfId::DEFAULT, &["10.0.0.7"], &["20.0.0.0/8"]);
+    eventually("both", || ip("route show table 100").contains("via 10.0.0.7 dev a0") && ip("route").contains("via 10.0.0.7 dev b0"));
+    assert!(ip("route get 20.1.1.1 vrf RED").contains("dev a0"));
+
+    // A VRF made by hand works as well.
+    ip("link add BLUE type vrf table 200");
+    ip("link set BLUE up");
+    ip("route add 30.0.0.0/8 dev BLUE table 200");
+    ip("link set b0 master BLUE");
+    eventually("BLUE", || h.run("show vrf").unwrap().contains("table 200 (system) b0"));
+    eventually("moved", || !ip("route").contains("20.0.0.0/8"));
+    assert!(h.run("show ip route vrf BLUE").unwrap().contains("K>* 30.0.0.0/8"));
+
+    // Leak: a BLUE route through RED.
+    let blue = h.run("show vrf").unwrap().lines().find(|l| l.contains("BLUE")).unwrap().split(' ').nth(3).unwrap().parse().unwrap();
+    let mut b = RouteBatch::new(VrfId(blue));
+    let nh = NextHop { vrf: Some(red.id), ..NextHop::gateway("10.0.0.7".parse().unwrap()) };
+    let a = b.attrs(RouteAttrs::new(NextHopGroup::new(vec![nh], true), 200));
+    b.add(p("40.0.0.0/8"), a);
+    c.submit(b).unwrap();
+    eventually("leak", || ip("route show table 200").contains("via 10.0.0.7 dev a0"));
+
+    ip("link del RED");
+    eventually("RED gone", || !h.run("show running-config").unwrap().contains("vrf RED") && !h.run("show vrf").unwrap().contains("RED"));
+    eventually("a0 released", || ip("route").contains("10.0.0.0/24 dev a0"));
+    assert!(!ip_ok("route show table 100") || !ip("route show table 100").contains("nhid"));
+    assert!(!h.run("show running-config").unwrap().contains("master RED"));
+    assert!(rx.try_iter().any(|e| matches!(e, RibEvent::VrfGone { name, .. } if name == "RED")));
+    conf(&h, "no vrf BLUE");
+    assert!(!ip("link").contains("BLUE"));
+}
+
+#[test]
+fn next_hops_are_resolved_and_follow_the_network() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    let (c, rx) = bgp(&h);
+    c.track_nexthop(VrfId::DEFAULT, "192.0.2.1".parse().unwrap()).unwrap();
+    let status = || loop {
+        if let RibEvent::NextHop(s) = rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            return s;
+        }
+    };
+    assert!(!status().reachable);
+    add(&*c, VrfId::DEFAULT, &["192.0.2.1"], &["20.0.0.0/8", "21.0.0.0/8"]);
+    wait();
+    assert!(!ip("route").contains("20.0.0.0/8"));
+
+    conf(&h, "ip route 192.0.2.0/24 10.0.1.2\nip route 192.0.2.0/24 10.0.2.2 250");
+    assert!(status().reachable);
+    eventually("via a0", || ip("route show 21.0.0.0/8").contains("via 10.0.1.2 dev a0 proto bgp metric 20"));
+
+    // The backup takes over.
+    ip("link set a0 down");
+    eventually("via b0", || ip("route show 20.0.0.0/8").contains("via 10.0.2.2 dev b0"));
+    ip("link set a0 up");
+    eventually("back to a0", || ip("route show 20.0.0.0/8").contains("via 10.0.1.2 dev a0"));
+
+    // ECMP through the same prefix, and in-place replacement of the group.
+    let nhid = |s: &str| s.split("nhid ").nth(1).unwrap().split(' ').next().unwrap().to_string();
+    let before = nhid(&ip("route show 20.0.0.0/8"));
+    conf(&h, "ip route 192.0.2.0/24 10.0.2.2 1");
+    eventually("ECMP", || {
+        let r = ip("route show 20.0.0.0/8");
+        r.contains("via 10.0.1.2 dev a0") && r.contains("via 10.0.2.2 dev b0")
+    });
+    assert_eq!(nhid(&ip("route show 20.0.0.0/8")), before);
+
+    // A route does not resolve through itself.
+    add(&*c, VrfId::DEFAULT, &["192.0.2.1"], &["192.0.2.0/25"]);
+    wait();
+    assert!(ip("route show 20.0.0.0/8").contains("via 10.0.1.2 dev a0"));
+
+    conf(&h, "no ip route 192.0.2.0/24");
+    eventually("gone", || !ip("route").contains("proto bgp"));
+    assert!(!rx.try_iter().filter_map(|e| if let RibEvent::NextHop(s) = e { Some(s) } else { None }).last().unwrap().reachable);
+    drop(c);
+    eventually("all withdrawn", || h.run("show ip route bgp").unwrap().is_empty());
+}
+
+#[test]
+fn routes_of_others() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    let (c, rx) = bgp(&h);
+    c.subscribe(Subscription { redistribute: vec![Proto::Kernel, Proto::Connected], ..Default::default() }).unwrap();
+    add(&*c, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/8", "30.0.0.0/8"]);
+    let route = |x: &str| ip(&format!("route show {x}"));
+    eventually("installed", || route("20.0.0.0/8").contains("bgp") && route("30.0.0.0/8").contains("bgp"));
+
+    // Ours come back.
+    ip("route del 20.0.0.0/8");
+    eventually("reasserted", || route("20.0.0.0/8").contains("bgp"));
+    ip("route del 30.0.0.0/8");
+    ip("route replace 20.0.0.0/8 via 10.0.2.9 metric 20 proto static");
+    eventually("reasserted", || route("20.0.0.0/8").contains("bgp") && route("30.0.0.0/8").contains("bgp"));
+    for x in ip("nexthop").lines().filter(|l| l.contains("group")) {
+        ip(&format!("nexthop del id {}", x.split(' ').nth(1).unwrap()));
+    }
+    eventually("objects are back", || route("20.0.0.0/8").contains("bgp") && route("30.0.0.0/8").contains("bgp"));
+
+    // The administrator's take precedence, and vanish silently with the link.
+    ip("route add 20.0.0.0/8 via 10.0.2.9");
+    eventually("kernel route wins", || !route("20.0.0.0/8").contains("bgp"));
+    assert!(h.run("show ip route 20.0.0.0/8").unwrap().contains("K>* 20.0.0.0/8 [0/0] via 10.0.2.9, b0"));
+    ip("link set b0 down");
+    eventually("BGP again", || route("20.0.0.0/8").contains("bgp"));
+    ip("link set b0 up");
+    wait();
+    assert_eq!(h.run("show ip route kernel").unwrap(), "");
+    let ev: Vec<RedistributedRoute> = rx.try_iter().flat_map(|e| if let RibEvent::Redistribute { routes, .. } = e { routes } else { vec![] }).collect();
+    let of = |x: &str| ev.iter().filter(|r| r.prefix == p(x)).map(|r| (r.proto, r.route.is_some())).collect::<Vec<_>>();
+    assert_eq!(of("20.0.0.0/8"), [(Proto::Kernel, true), (Proto::Kernel, false)]);
+    assert_eq!(of("10.0.1.0/24"), [(Proto::Connected, true)]);
+}
+
+#[test]
+fn kernel_verdicts_are_reported() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    let (c, rx) = bgp(&h);
+    c.subscribe(Subscription { fib_results: true, ..Default::default() }).unwrap();
+    add(&*c, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/8"]);
+    let e = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(e, RibEvent::FibResult { vrf: VrfId::DEFAULT, installed: vec![p("20.0.0.0/8")], failed: vec![] });
+}
+
+#[test]
+fn graceful_restart() {
+    if !isolate() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zebra-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let opt = Options { config: Some(dir.join("zebra.conf")), retain: true, ..Default::default() };
+    let z = Zebra::start(opt.clone()).unwrap();
+    conf(&z.handle(), TWO_LINKS);
+    let (c, _rx) = bgp(&z.handle());
+    add(&*c, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/8", "30.0.0.0/8"]);
+    let route = |x: &str| ip(&format!("route show {x}"));
+    eventually("installed", || route("30.0.0.0/8").contains("bgp"));
+    z.handle().run("write").unwrap();
+    let conf_before = z.handle().run("show running-config").unwrap();
+    // The client outlives the service, so that nothing is withdrawn.
+    drop(z);
+    assert!(c.flush(None).is_err());
+    assert!(route("20.0.0.0/8").contains("bgp"));
+
+    let z = Zebra::start(Options { graceful: Duration::from_secs(2), ..opt }).unwrap();
+    assert_eq!(z.handle().run("show running-config").unwrap(), conf_before);
+    assert!(route("20.0.0.0/8").contains("nhid 15"));
+    let (c, _rx) = bgp(&z.handle());
+    add(&*c, VrfId::DEFAULT, &["10.0.2.2"], &["20.0.0.0/8"]);
+    eventually("replaced", || route("20.0.0.0/8").contains("nhid 25") && route("20.0.0.0/8").contains("via 10.0.2.2 dev b0"));
+    assert!(route("30.0.0.0/8").contains("nhid 15"));
+    eventually("stale route swept", || route("30.0.0.0/8").is_empty());
+    assert!(route("20.0.0.0/8").contains("nhid 25"));
+    drop(z);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Random routes, link flaps and vandalism; then kernel and RIB must agree with
+/// what was asked for.
+#[test]
+fn converges_after_chaos() {
+    if !isolate() {
+        return;
+    }
+    let v6 = std::path::Path::new("/proc/sys/net/ipv6").exists();
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    if v6 {
+        conf(&h, "interface a0\n ipv6 address 2001:db8:1::1/64\ninterface b0\n ipv6 address 2001:db8:2::1/64");
+    }
+    conf(&h, "ip route 192.0.2.0/24 10.0.1.2\nip route 192.0.2.0/24 10.0.2.2 9");
+    let (c, _rx) = bgp(&h);
+    let mut seed = std::env::var("ZEBRA_TEST_SEED").map_or(12345u64, |s| s.parse().unwrap());
+    let mut rnd = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let gw4 = ["10.0.1.2", "10.0.2.2", "192.0.2.1", "192.0.2.2", "203.0.113.1"];
+    let gw6 = ["2001:db8:1::2", "2001:db8:2::2"];
+    let mut want = std::collections::BTreeMap::new();
+    for round in 0..150 {
+        let mut b = RouteBatch::new(VrfId::DEFAULT);
+        for _ in 0..200 {
+            let six = v6 && rnd(3) == 0;
+            let x = if six { Prefix::v6((0x2a00 << 112) | (rnd(1000) as u128) << 80, 48) } else { Prefix::v4((40 << 24) | (rnd(2000) as u32) << 8, 24) };
+            if rnd(4) == 0 {
+                b.withdraw(x);
+                want.remove(&x);
+                continue;
+            }
+            let g = if six { gw6[rnd(2) as usize] } else { gw4[rnd(5) as usize] };
+            let a = b.attrs(RouteAttrs::new(NextHopGroup::gateway(g.parse().unwrap()), 20).metric(rnd(3) as u32));
+            b.add(x, a);
+            want.insert(x, g);
+        }
+        c.submit(b).unwrap();
+        match (round % 10, rnd(4)) {
+            (0, 0) => drop(ip("link set a0 down")),
+            (0, 1) => drop(ip("link set a1 down")),
+            (0, 2) => {
+                // `ip route flush` cannot delete routes with next hop objects.
+                for l in ip("route show proto bgp").lines().take(20) {
+                    ip_ok(&format!("route del {}", l.split(' ').next().unwrap()));
+                }
+            }
+            (0, _) => conf(&h, "no ip route 192.0.2.0/24 10.0.1.2"),
+            (5, _) => {
+                ip("link set a0 up");
+                ip("link set a1 up");
+                conf(&h, "ip route 192.0.2.0/24 10.0.1.2");
+            }
+            _ => {}
+        }
+    }
+    let expect: Vec<String> = want.iter().filter(|(_, g)| **g != "203.0.113.1").map(|(x, g)| {
+        format!("{x} via {} dev {}", if g.starts_with("192") { "10.0.1.2" } else { g }, if g.contains(".2.2") && !g.starts_with("192") || g.contains(":2::") { "b0" } else { "a0" })
+    }).collect();
+    let mut got = vec![];
+    let mut kernel = || {
+        got = ["route show proto bgp", "-6 route show proto bgp"].iter().filter(|a| v6 || !a.starts_with('-')).flat_map(|a| {
+            ip(a).lines().map(|l| {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                let at = w.iter().position(|w| *w == "via").unwrap();
+                (p(w[0]), format!("{} {}", w[0], w[at..at + 4].join(" ")))
+            }).collect::<Vec<_>>()
+        }).collect::<Vec<_>>();
+        got.sort();
+        got.iter().map(|g| g.1.clone()).collect::<Vec<_>>()
+    };
+    let end = Instant::now() + Duration::from_secs(10);
+    while kernel() != expect {
+        if Instant::now() > end {
+            let (k, e): (std::collections::BTreeSet<_>, std::collections::BTreeSet<_>) = (kernel().into_iter().collect(), expect.into_iter().collect());
+            let first = |s: &str| s.split(' ').next().unwrap_or("").to_string();
+            for x in k.symmetric_difference(&e).take(3) {
+                eprintln!("{x}\nwanted {:?}\nRIB: {}", want.get(&p(&first(x))), h.run(&format!("show ip route {}", first(x))).unwrap());
+            }
+            panic!("only in the kernel: {:?}\nmissing: {:?}", k.difference(&e).take(5).collect::<Vec<_>>(), e.difference(&k).take(5).collect::<Vec<_>>());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // One group per gateway, and nothing left behind.
+    drop(c);
+    eventually("clean", || !ip("nexthop").contains("group") || ip("nexthop").matches("group").count() == 2);
+}
