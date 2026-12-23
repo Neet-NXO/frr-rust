@@ -9,7 +9,7 @@ use crate::server;
 use module_api::{error, info, warn};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -139,9 +139,13 @@ fn claim(dir: &Path) -> Result<std::fs::File, String> {
     let mut told = false;
     loop {
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            // For the check below.
+            f.set_len(0).and_then(|_| (&f).write_all(std::process::id().to_string().as_bytes())).map_err(e)?;
             return Ok(f);
         }
-        if Instant::now() > end {
+        // If its main process still lives, waiting is of no use.
+        let main = std::fs::read_to_string(&p).ok().and_then(|t| t.parse::<i32>().ok());
+        if Instant::now() > end || main.is_some_and(|m| unsafe { libc::kill(m, 0) } == 0) {
             return Err(format!("{}: another instance is running", p.display()));
         }
         if !told {
@@ -164,10 +168,6 @@ const ALLOCATOR: [(&str, &str); 2] = [("MIMALLOC_PURGE_DELAY", "0"), ("MIMALLOC_
 impl Guard {
     /// Returns when all processes have ended after SIGTERM.
     pub fn run(self) -> Result<(), String> {
-        // An instance that works answers here, so that there is no need to wait.
-        if std::os::unix::net::UnixStream::connect(&self.vtysh).is_ok() {
-            return Err(format!("another instance answers on {}", self.vtysh.display()));
-        }
         let lock = claim(&self.run_dir)?;
         // From an earlier run, not from an earlier management process of this one.
         let _ = std::fs::remove_file(self.run_dir.join(crate::host::SNAPSHOT));

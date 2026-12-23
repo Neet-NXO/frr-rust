@@ -122,9 +122,10 @@ fn server(s: &Services, l: UnixListener) -> Subscription {
     std::thread::spawn(move || {
         for c in l.incoming() {
             let mut c = c.unwrap();
-            c.read_exact(&mut [0]).unwrap();
-            c.write_all(&[1]).unwrap();
-            std::mem::forget(c);
+            // The other side can have died while it was waiting.
+            if c.read_exact(&mut [0]).is_ok() && c.write_all(&[1]).is_ok() {
+                std::mem::forget(c);
+            }
         }
     });
     s.watch::<dyn Num>(|_| {})
@@ -151,29 +152,33 @@ impl Test {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("frr.conf"), config).unwrap();
-        Test { p: Test::launch(&dir), dir }
+        Test { p: Test::launch(&dir), dir }.started()
     }
     fn launch(dir: &Path) -> Child {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("out")).unwrap();
         let d = |n: &str| dir.join(n).display().to_string();
-        let p = Run::new(std::env::current_exe().unwrap())
+        Run::new(std::env::current_exe().unwrap())
             .args(["-f", &d("frr.conf"), "-s", &d("v.sock"), "-d", &d("state")])
             .stdin(Stdio::null())
             .stderr(log.try_clone().unwrap())
             .stdout(log)
             .spawn()
-            .unwrap();
-        eventually("start", || UnixStream::connect(dir.join("v.sock")).is_ok_and(|mut s| {
-            s.write_all(b"show version\n").is_ok() && s.set_read_timeout(Some(Duration::from_secs(5))).is_ok() && s.read(&mut [0]).is_ok_and(|n| n > 0)
-        }));
-        p
+            .unwrap()
+    }
+    /// This one, not a process that is left of the one before.
+    fn started(self) -> Test {
+        eventually("start", || self.dir.join("v.sock").exists() && UnixStream::connect(self.dir.join("v.sock")).is_ok() && self.pid("main") == self.p.id() as i32);
+        self
     }
     /// Commands separated by `;` in one session. Ends early if the other side goes away.
     fn run(&self, lines: &str) -> String {
-        let mut s = UnixStream::connect(self.dir.join("v.sock")).unwrap();
+        let Ok(mut s) = UnixStream::connect(self.dir.join("v.sock")) else { return "connection lost".into() };
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         let mut o = vec![];
         for l in lines.split(';') {
-            s.write_all(format!("{l}\n").as_bytes()).unwrap();
+            if s.write_all(format!("{l}\n").as_bytes()).is_err() {
+                return "connection lost".into();
+            }
             let mut b = [0; 4096];
             let mut answer = vec![];
             while !(answer.ends_with(b"\n") && answer.contains(&0)) {
@@ -189,6 +194,10 @@ impl Test {
     fn pid(&self, name: &str) -> i32 {
         let t = self.run("show memory");
         t.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|w| w[0] == name).map_or(0, |w| w[1].parse().unwrap())
+    }
+    fn is_new(&self, name: &str, old: i32) -> bool {
+        let p = self.pid(name);
+        p > 0 && p != old
     }
     fn pids(&self) -> Vec<i32> {
         ["zebra", "aa", "bb", "cc"].iter().map(|n| self.pid(n)).collect()
@@ -243,7 +252,7 @@ fn protocols_die_alone() {
     let mut before = t.pids();
     for (n, how) in ["boom", "abort", "overflow"].into_iter().enumerate() {
         assert_eq!(t.run(&format!("aa {how}")), "% the process died\n");
-        eventually(how, || t.all_up() && t.pid("aa") != before[1]);
+        eventually(how, || t.is_new("aa", before[1]) && t.all_up());
         let now = t.pids();
         assert_eq!((now[0], now[2], now[3]), (before[0], before[2], before[3]));
         assert_eq!(sorted(&t.conf()), sorted(SHOWN));
@@ -283,7 +292,7 @@ fn the_rib_restarts() {
     let t = Test::new("rib", CONF);
     let old = t.pids();
     kill(old[0], libc::SIGKILL);
-    eventually("restart", || t.all_up() && t.pid("zebra") != old[0] && t.pid("bb") != old[2]);
+    eventually("restart", || t.is_new("zebra", old[0]) && t.is_new("bb", old[2]) && t.all_up());
     let new = t.pids();
     // One does not use it, and one can do without for a while.
     assert_eq!((new[1], new[3]), (old[1], old[3]));
@@ -337,6 +346,7 @@ fn the_main_process_is_killed() {
     t.p.wait().unwrap();
     // The next one waits until they are gone.
     t.p = Test::launch(&t.dir);
+    let t = t.started();
     assert!(pids.iter().all(|p| !alive(*p)));
     eventually("start", || t.all_up());
     assert_eq!(sorted(&t.conf()), sorted(SHOWN));

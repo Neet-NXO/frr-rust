@@ -196,7 +196,7 @@ fn run_management(a: &Args, all: Vec<Box<dyn Module>>, env: Env) -> Result<(), S
     match rx.try_recv() {
         Ok(Err(e)) => Err(e),
         // Not by returning: threads that hang must not keep the process.
-        _ => std::process::exit(0),
+        _ => unsafe { libc::_exit(0) },
     }
 }
 
