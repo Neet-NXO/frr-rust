@@ -57,6 +57,12 @@ impl Notification {
 
 impl std::fmt::Display for Notification {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // RFC 8538: the reason is inside.
+        if let (6, 9, [code, sub, rest @ ..]) = (self.code, self.sub, &self.data[..]) {
+            if (*code, *sub) != (6, 9) {
+                return write!(f, "{} (Hard Reset)", Notification { code: *code, sub: *sub, data: rest.to_vec() });
+            }
+        }
         let c = match self.code {
             1 => "Message Header Error",
             2 => "OPEN Message Error",
