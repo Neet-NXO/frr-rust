@@ -285,7 +285,7 @@ impl Client {
         let end = Instant::now() + ANSWER;
         loop {
             self.s.wait(ANSWER)?;
-            let p = read_pdu(&mut *self.s)?;
+            let p = read_pdu(&mut self.s)?;
             if p.kind == RESPONSE && p.packet == self.packet {
                 if kind == OPEN {
                     self.session = p.session;

@@ -17,6 +17,8 @@ pub const ALL_IS: [u8; 6] = [0x09, 0x00, 0x2b, 0x00, 0x00, 0x05];
 pub enum Out {
     Send { ifindex: u32, dst: [u8; 6], pdu: Vec<u8> },
     Routes(RouteBatch),
+    /// Find out the labels that these routers have for these prefixes.
+    Remote(BTreeSet<(Ipv4Addr, Prefix)>),
     Labels(Vec<(u32, Option<LabelAction>)>),
     /// Ranges of labels, by their start and size.
     Reserve(u32, u32),
@@ -268,6 +270,10 @@ pub struct Engine {
     pub installed: BTreeMap<Prefix, RouteAttrs>,
     pub rib_dirty: bool,
     pub sr: crate::sr::Sr,
+    /// Labels of remote routers, from LDP.
+    pub remote: BTreeMap<(Ipv4Addr, Prefix), crate::lfa::RemoteLabels>,
+    /// What LDP was asked for.
+    pub(crate) asked: BTreeSet<(Ipv4Addr, Prefix)>,
     pub started: Ms,
     /// Number of the latest circuit.
     next_num: u32,
@@ -281,7 +287,7 @@ impl Engine {
         Engine {
             now, wall, vrf, conf: Conf::new(false, ""), hostname: String::new(), rid: None, links: BTreeMap::new(), circuits: BTreeMap::new(),
             levels: Default::default(), timers: Timers::default(), rng: Rng::new(seed), out: vec![], stats: Stats::default(), names: BTreeMap::new(),
-            redist: BTreeMap::new(), starting: false, installed: BTreeMap::new(), rib_dirty: false, sr: Default::default(), started: now,
+            redist: BTreeMap::new(), starting: false, installed: BTreeMap::new(), rib_dirty: false, sr: Default::default(), remote: BTreeMap::new(), asked: BTreeSet::new(), started: now,
             next_num: 0, was_overloaded: false, told: BTreeMap::new(),
         }
     }

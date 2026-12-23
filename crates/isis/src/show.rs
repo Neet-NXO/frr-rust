@@ -68,6 +68,12 @@ pub fn show(es: &[&Engine], w: &[&str]) -> Option<String> {
             [n] => Some(flex_algos(es, Some(n.parse().ok()?))),
             _ => None,
         },
+        ["fast-reroute", "summary", ref r @ ..] if !js => match *r {
+            [] => Some(protected(es, L12)),
+            ["level-1"] => Some(protected(es, L1)),
+            ["level-2"] => Some(protected(es, L2)),
+            _ => None,
+        },
         ["topology", ref r @ ..] => paths(es, r, false, js),
         ["route", ref r @ ..] => paths(es, r, true, js),
         _ => None,
@@ -788,7 +794,7 @@ fn vertices(e: &Engine, l: u8, t: &Tree) -> Vec<Vertex> {
 
 fn paths(es: &[&Engine], w: &[&str], routes: bool, js: bool) -> Option<String> {
     let mut levels = L12;
-    let (mut sids, mut algos) = (false, vec![0]);
+    let (mut sids, mut backup, mut algos) = (false, false, vec![0]);
     let mut w = w;
     while let [x, r @ ..] = w {
         w = r;
@@ -796,6 +802,7 @@ fn paths(es: &[&Engine], w: &[&str], routes: bool, js: bool) -> Option<String> {
             "level-1" => levels = L1,
             "level-2" => levels = L2,
             "prefix-sid" if routes => sids = true,
+            "backup" if routes => backup = true,
             "algorithm" => {
                 algos = (128..=255).collect();
                 if let [n, r @ ..] = r {
@@ -826,7 +833,7 @@ fn paths(es: &[&Engine], w: &[&str], routes: bool, js: bool) -> Option<String> {
                 }
                 if routes {
                     let _ = writeln!(o, "IS-IS {} IPv{} routing table:\n", level_name(l), if t.v6 { 6 } else { 4 });
-                    let rows = route_rows(e, l, t, &vs, sids, js);
+                    let rows = if backup { backup_rows(e, l, t, sids, js) } else { route_rows(e, l, t, &vs, sids, js) };
                     if rows.len() > 1 {
                         let _ = writeln!(o, "{}", table(&rows));
                     }
@@ -896,8 +903,61 @@ fn path_rows(e: &Engine, vs: &[Vertex]) -> Vec<Vec<String>> {
     rows
 }
 
+fn route_head(sids: bool) -> Vec<String> {
+    let mut v = row(["Prefix", "Metric", "Interface", "Nexthop"]);
+    v.extend(if sids { row(["SID", "Label Op.", "Algo"]) } else { row(["Label(s)"]) });
+    v
+}
+
+fn backup_rows(e: &Engine, l: u8, t: &Tree, sids: bool, js: bool) -> Vec<Vec<String>> {
+    let mut rows = vec![route_head(sids)];
+    let routes = if t.algo == 0 { Some(&e.lv(l).routes) } else { e.lv(l).flex.get(&t.algo).map(|f| &f.routes) };
+    for (p, b) in &t.backup.routes {
+        let sid = routes.and_then(|r| r.get(p)?.sid).filter(|_| e.sr_on());
+        for (i, w) in b.ways.iter().enumerate() {
+            let head = if i == 0 || js { [p.to_string(), b.cost.to_string()] } else { Default::default() };
+            let labels = if sids {
+                vec![sid.map_or("-".into(), |s| s.value.to_string()), sid.map_or("-".into(), |s| operation(e.in_label(&s, false), w.inner)), t.algo.to_string()]
+            } else {
+                let all: Vec<String> = w.stack(false).iter().flat_map(|s| s.as_slice()).map(|l| label(*l)).collect();
+                vec![if !all.is_empty() { all.join("/") } else { w.inner.map_or("-".into(), label) }]
+            };
+            rows.push(head.into_iter().chain([interface(e, w.nh.ifindex).into(), w.nh.gw.to_string()]).chain(labels).collect());
+        }
+    }
+    rows
+}
+
+fn protected(es: &[&Engine], levels: u8) -> String {
+    let mut o = String::new();
+    for e in es {
+        put!(o, "Area {}:", e.conf.tag);
+        for (l, v6) in [L1, L2].into_iter().filter(|l| levels & l != 0).flat_map(|l| [(l, false), (l, true)]) {
+            if !families(e)[v6 as usize] || e.conf.is_type & l == 0 {
+                continue;
+            }
+            put!(o, " IS-IS {} IPv{} Fast ReRoute summary:\n", level_name(l), if v6 { 6 } else { 4 });
+            let n = crate::lfa::numbers(e, l, v6);
+            let mut rows = vec![row(["Protection \\ Priority", "Critical", "High    ", "Medium  ", "Low     ", "Total"])];
+            let mut add = |what: &str, v: [u32; 4]| {
+                rows.push([what.to_string()].into_iter().chain(v.iter().chain([&v.iter().sum()]).map(|x| x.to_string())).collect());
+            };
+            for (what, v) in ["Classic LFA", "Remote LFA", "Topology Independent LFA", "ECMP"].into_iter().zip(n) {
+                add(what, v);
+            }
+            let open: [u32; 4] = std::array::from_fn(|i| n[4][i].saturating_sub(n[..4].iter().map(|v| v[i]).sum()));
+            add("Unprotected", open);
+            let share = |open: u32, all: u32| if all == 0 { 0.0 } else { (all - open) as f64 * 100.0 / all as f64 };
+            let cells = (0..4).map(|i| share(open[i], n[4][i])).chain([share(open.iter().sum(), n[4].iter().sum())]).map(|x| format!("{x:.2}%"));
+            rows.push(["Protection coverage".to_string()].into_iter().chain(cells).collect());
+            put!(o, "{}", table(&rows));
+        }
+    }
+    o
+}
+
 fn route_rows(e: &Engine, l: u8, t: &Tree, vs: &[Vertex], sids: bool, js: bool) -> Vec<Vec<String>> {
-    let mut rows = vec![if sids { row(["Prefix", "Metric", "Interface", "Nexthop", "SID", "Label Op.", "Algo"]) } else { row(["Prefix", "Metric", "Interface", "Nexthop", "Label(s)"]) }];
+    let mut rows = vec![route_head(sids)];
     let mut table: BTreeMap<Prefix, &Vertex> = BTreeMap::new();
     let wide: BTreeSet<Prefix> = vs.iter().filter(|v| v.class == WIDE).filter_map(|v| if let Goal::Net(p) = v.goal { Some(p) } else { None }).collect();
     for v in vs {

@@ -9,7 +9,7 @@ use igp::te;
 use igp::wire::{be32, Rd, Wr};
 use rib_api::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 /// Flags of a prefix segment.
 pub const P_READVERTISED: u8 = 0x80;
@@ -108,13 +108,20 @@ fn be(words: &[u32]) -> Vec<u8> {
 }
 
 /// What a router says it can do.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Caps {
+    pub router: Ipv4Addr,
     pub srgb: Option<Block>,
     pub srlb: Option<Block>,
     pub algos: BTreeSet<u8>,
     pub msd: u8,
     pub fads: Vec<Fad>,
+}
+
+impl Default for Caps {
+    fn default() -> Caps {
+        Caps { router: Ipv4Addr::UNSPECIFIED, srgb: None, srlb: None, algos: BTreeSet::new(), msd: 0, fads: vec![] }
+    }
 }
 
 fn block(v: &[u8]) -> Option<Block> {
@@ -133,6 +140,9 @@ impl Caps {
     pub fn parse<'a>(tlvs: impl Iterator<Item = &'a [u8]>) -> Caps {
         let mut c = Caps::default();
         for v in tlvs.filter(|v| v.len() >= 5) {
+            if c.router.is_unspecified() {
+                c.router = be32(v, 0).into();
+            }
             for (t, v) in Tlvs(&v[5..]) {
                 match t {
                     2 if c.srgb.is_none() => c.srgb = block(v),
@@ -253,7 +263,7 @@ impl Engine {
             Some(gw @ IpAddr::V4(_)) => c.addrs4.iter().any(|o| Prefix::new(o.addr, o.len).contains(gw)),
             gw => gw.is_some(),
         };
-        known && (!backup || self.protects_adjacency(c, a))
+        known && (!backup || !self.adjacency_backup(c, a, v6).is_empty())
     }
 
     /// The configured segments of a prefix.
@@ -534,9 +544,13 @@ impl Engine {
         }
         for c in self.circuits.values() {
             for a in c.adjs.values() {
-                for ((v6, _), sid) in SLOTS.into_iter().zip(a.sids) {
+                for ((v6, backup), sid) in SLOTS.into_iter().zip(a.sids) {
                     if let (Some(sid), Some(gw)) = (sid, self.next_hop(c, a, v6)) {
-                        want.insert(sid, LabelAction::Forward(NextHopGroup::new(vec![self.via(c.ifindex, gw)], false)));
+                        let mut hops = vec![self.via(c.ifindex, gw)];
+                        if backup {
+                            hops.extend(self.next_hops(self.adjacency_backup(c, a, v6), false));
+                        }
+                        want.insert(sid, LabelAction::Forward(NextHopGroup::new(hops, false)));
                     }
                 }
             }
@@ -559,7 +573,12 @@ impl Engine {
             }
             Some(h)
         };
-        let hops: Vec<NextHop> = r.nhs.iter().filter_map(one).collect();
+        let backups = self.backups(l, s.algo, p, true);
+        let mut hops: Vec<NextHop> = r.nhs.iter().filter(|n| self.alive_nh(n)).filter_map(one).collect();
+        if hops.is_empty() && backups.is_empty() {
+            hops = r.nhs.iter().filter_map(one).collect();
+        }
+        hops.extend(backups);
         (!hops.is_empty()).then(|| (label, LabelAction::Forward(NextHopGroup::new(hops, false))))
     }
 
@@ -570,15 +589,6 @@ impl Engine {
         if !diff.is_empty() {
             self.out.push(Out::Labels(diff));
         }
-    }
-
-    // ---- alternates ----
-
-    pub fn protects_adjacency(&self, _c: &Circuit, _a: &Adj) -> bool {
-        false
-    }
-    pub fn backups(&self, _l: u8, _p: &Prefix) -> Vec<NextHop> {
-        vec![]
     }
 }
 

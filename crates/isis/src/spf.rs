@@ -24,6 +24,7 @@ pub struct Tree {
     pub index: HashMap<NodeId, u32>,
     pub graph: Graph,
     pub spt: Spt,
+    pub backup: crate::lfa::Protection,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -55,9 +56,9 @@ impl PartialEq for Route {
 }
 
 /// The fragments of one node's LSPs.
-struct Frags<'a> {
-    id: NodeId,
-    list: Vec<LspView<'a>>,
+pub(crate) struct Frags<'a> {
+    pub id: NodeId,
+    pub list: Vec<LspView<'a>>,
 }
 
 impl Frags<'_> {
@@ -188,16 +189,22 @@ impl Engine {
         let mut table: BTreeMap<Prefix, Route> = BTreeMap::new();
         let frags = self.alive(l);
         let families = [(false, self.circuits.values().any(|c| c.conf.v4)), (true, self.circuits.values().any(|c| c.conf.v6))];
-        let trees: Vec<Tree> = families.into_iter().filter(|f| f.1).map(|f| self.tree(l, f.0, None, &frags)).collect();
+        let mut trees: Vec<Tree> = families.into_iter().filter(|f| f.1).map(|f| self.tree(l, f.0, None, &frags)).collect();
         for t in &trees {
             self.collect(l, t, &frags, &mut table);
         }
+        for t in &mut trees {
+            t.backup = self.protect(l, t, &frags, &table);
+        }
         let mut flex = BTreeMap::new();
         for (a, (_, fad)) in self.lv(l).fads.iter().filter(|f| f.1 .1.supported() && self.sr_on()) {
-            let trees: Vec<Tree> = families.into_iter().filter(|f| f.1).map(|f| self.tree(l, f.0, Some(fad), &frags)).collect();
+            let mut trees: Vec<Tree> = families.into_iter().filter(|f| f.1).map(|f| self.tree(l, f.0, Some(fad), &frags)).collect();
             let mut routes = BTreeMap::new();
             for t in &trees {
                 self.collect(l, t, &frags, &mut routes);
+            }
+            for t in &mut trees {
+                t.backup = self.protect(l, t, &frags, &routes);
             }
             flex.insert(*a, Flex { fad: fad.clone(), trees, routes });
         }
@@ -208,23 +215,51 @@ impl Engine {
         x.routes = table;
         x.flex = flex;
         x.trees = trees;
+        self.sr.check = true;
+        self.ask_remote();
+        let x = &mut self.levels[l as usize - 1];
         x.spf.ran(now);
         x.spf_runs += 1;
         x.spf_last = now;
         x.spf_us = t0.elapsed().as_micros() as u64;
     }
 
+    /// Can the node have prefixes in the tree?
+    pub(crate) fn counts(&self, l: u8, t: &Tree, n: u32, f: &Frags) -> bool {
+        (n == t.spt.root || speaks(f, t.v6, t.mt)) && (t.algo == 0 || own_or_takes_part(self, l, t, &f.id))
+    }
+
+    /// The prefixes of a node, with a default route to level 2 if it leads there.
+    pub(crate) fn announced<'a>(&self, l: u8, t: &Tree, f: &Frags<'a>) -> BTreeMap<Prefix, IpReach<'a>> {
+        let mut wide: BTreeMap<Prefix, IpReach> = BTreeMap::new();
+        let mut narrow: BTreeMap<Prefix, IpReach> = BTreeMap::new();
+        for (k, v) in f.list.iter().flat_map(|x| x.tlvs()) {
+            let _ = ip_reach(k, v, |r| {
+                if r.mt == t.mt && r.prefix.is_ipv6() == t.v6 && r.metric <= MAX_WIDE {
+                    let m = if r.narrow { &mut narrow } else { &mut wide };
+                    m.entry(r.prefix).and_modify(|o| if r.metric < o.metric { *o = r }).or_insert(r);
+                }
+            });
+        }
+        for (p, r) in narrow {
+            wide.entry(p).or_insert(r);
+        }
+        let any = if t.v6 { Prefix::v6(0, 0) } else { Prefix::v4(0, 0) };
+        let to_l2 = t.algo == 0 && l == L1 && f.id != node(&self.conf.sys, 0) && !self.conf.att_ignore && !self.l2_up();
+        if to_l2 && f.list[0].flags() & F_ATT != 0 {
+            let r = IpReach { mt: t.mt, prefix: any, metric: 0, down: false, external: false, subs: &[], narrow: false };
+            wide.entry(any).or_insert(r);
+        }
+        wide
+    }
+
     fn collect(&self, l: u8, t: &Tree, frags: &[Frags], table: &mut BTreeMap<Prefix, Route>) {
         let mut sets: HashMap<u32, Arc<[Nh]>> = HashMap::new();
         // The first one to use an index keeps it.
         let mut taken: HashMap<(u32, bool), Prefix> = HashMap::new();
-        let to_l2 = t.algo == 0 && l == L1 && !self.conf.att_ignore && !self.l2_up();
         for n in &t.spt.order {
             let f = &frags[*n as usize];
-            if f.id[6] != 0 || (*n != t.spt.root && !speaks(f, t.v6, t.mt)) {
-                continue;
-            }
-            if t.algo != 0 && !own_or_takes_part(self, l, t, &f.id) {
+            if f.id[6] != 0 || !self.counts(l, t, *n, f) {
                 continue;
             }
             let dist = t.spt.dist[*n as usize];
@@ -234,25 +269,7 @@ impl Engine {
                 continue;
             }
             let who = sys(&f.id);
-            let mut wide: BTreeMap<Prefix, IpReach> = BTreeMap::new();
-            let mut narrow: BTreeMap<Prefix, IpReach> = BTreeMap::new();
-            for (k, v) in f.list.iter().flat_map(|x| x.tlvs()) {
-                let _ = ip_reach(k, v, |r| {
-                    if r.mt == t.mt && r.prefix.is_ipv6() == t.v6 && r.metric <= MAX_WIDE {
-                        let m = if r.narrow { &mut narrow } else { &mut wide };
-                        m.entry(r.prefix).and_modify(|o| if r.metric < o.metric { *o = r }).or_insert(r);
-                    }
-                });
-            }
-            for (p, r) in narrow {
-                wide.entry(p).or_insert(r);
-            }
-            let any = if t.v6 { Prefix::v6(0, 0) } else { Prefix::v4(0, 0) };
-            if to_l2 && !own && f.list[0].flags() & F_ATT != 0 {
-                let r = IpReach { mt: t.mt, prefix: any, metric: 0, down: false, external: false, subs: &[], narrow: false };
-                wide.entry(any).or_insert(r);
-            }
-            for (p, r) in wide {
+            for (p, r) in self.announced(l, t, f) {
                 let mut sid = if self.sr_on() { prefix_sid(r.subs, t.algo) } else { None };
                 if let Some(s) = sid {
                     let first = *taken.entry((s.value, s.flags & P_VALUE != 0)).or_insert(p);
@@ -289,6 +306,11 @@ impl Engine {
         }
     }
 
+    /// Is the neighbour still there?
+    pub(crate) fn alive_nh(&self, n: &Nh) -> bool {
+        self.circuits.get(&n.ifindex).is_some_and(|c| c.adjs.values().any(|a| a.sys == n.sys && a.up()))
+    }
+
     /// The best route of the two levels for each prefix.
     pub fn best(&self) -> BTreeMap<Prefix, (u8, &Route)> {
         best_of(self.levels.each_ref().map(|l| &l.routes))
@@ -310,8 +332,13 @@ impl Engine {
             self.sr_encap(l, p, r, n, &mut h);
             h
         };
-        let mut hops: Vec<NextHop> = r.nhs.iter().map(one).collect();
-        hops.extend(self.backups(l, p));
+        let backups = self.backups(l, 0, p, false);
+        // Do not wait for new paths when a neighbour is lost.
+        let mut hops: Vec<NextHop> = r.nhs.iter().filter(|n| self.alive_nh(n)).map(one).collect();
+        if hops.is_empty() && backups.is_empty() {
+            hops = r.nhs.iter().map(one).collect();
+        }
+        hops.extend(backups);
         RouteAttrs::new(NextHopGroup::new(hops, false), DISTANCE).metric(r.cost)
     }
 
