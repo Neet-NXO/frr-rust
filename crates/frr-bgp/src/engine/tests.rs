@@ -132,7 +132,7 @@ impl Net {
             neg: Box::new(neg.clone()),
             local,
             remote,
-            out: Outbox { tx, queued: queued.clone() },
+            out: Outbox { tx, queued: queued.clone(), families: Default::default() },
         });
         let sim = Sim { id, neg, ebgp: s.ebgp, epoch: self.epoch, rx, queued, adj: BTreeMap::new(), eor: vec![], refresh: vec![], closed: None, log: vec![] };
         self.sims.insert(n, sim);
@@ -213,6 +213,9 @@ impl Net {
             match c {
                 Ctl::Start { peer, conf, sess, .. } => {
                     self.started.insert(peer, (*conf, *sess));
+                }
+                Ctl::Update { peer, conf } => {
+                    self.started.insert(peer, *conf);
                 }
                 Ctl::Listen { .. } | Ctl::Rpki { .. } | Ctl::Bmp { .. } => {}
                 Ctl::Stop { peer, .. } => {

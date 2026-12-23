@@ -22,7 +22,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -34,6 +34,8 @@ pub const STATES: [&str; 6] = ["Idle", "Connect", "Active", "OpenSent", "OpenCon
 static EPOCH: AtomicU32 = AtomicU32::new(1);
 
 enum Cmd {
+    /// For the next session.
+    Conf(Box<(PeerConf, SessionConf)>),
     Incoming(TcpStream),
     Stop(Notification),
 }
@@ -122,7 +124,7 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                     }
                     let (tx, rx) = mpsc::unbounded_channel();
                     peers.insert(peer, Entry { peer, vrf: sess.vrf.clone(), addr: conf.addr, password: conf.password.clone(), tx });
-                    let p = Task { peer, conf: *conf, sess: *sess, stats, engine: engine.clone(), other_as: AtomicBool::new(false) };
+                    let p = Task { peer, conf: *conf, sess: *sess, stats, engine: engine.clone(), other_as: AtomicBool::new(false), next: Default::default() };
                     tasks.spawn(p.run(rx));
                 }
                 Some(Ctl::Listen { vrf, on }) => {
@@ -158,6 +160,11 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                         let mut set = tokio::task::JoinSet::new();
                         set.spawn(crate::bmp::run(run, t, status, engine.clone()));
                         bmp.insert(run, set);
+                    }
+                }
+                Some(Ctl::Update { peer, conf }) => {
+                    if let Some(e) = peers.get(&peer) {
+                        let _ = e.tx.send(Cmd::Conf(conf));
                     }
                 }
                 Some(Ctl::Stop { peer, why, .. }) => {
@@ -294,6 +301,8 @@ struct Task {
     engine: Sender<Event>,
     /// `local-as ... dual-as`: use the other AS number for the next OPEN.
     other_as: AtomicBool,
+    /// Changed configuration for the next session.
+    next: Mutex<Option<Box<(PeerConf, SessionConf)>>>,
 }
 
 /// A connection whose OPENs have been exchanged.
@@ -386,11 +395,22 @@ impl Task {
         }
     }
 
-    async fn run(self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
+    fn set_next(&self, c: Box<(PeerConf, SessionConf)>) {
+        *self.next.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
+    }
+
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
         let mut pending: Option<Half> = None;
         let mut first = true;
         loop {
-            let Some(h) = self.establish(&mut rx, pending.take(), first).await else { break };
+            if let Some(c) = self.next.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+                (self.conf, self.sess) = *c;
+            }
+            let h = match self.establish(&mut rx, pending.take(), first).await {
+                Some(h) => h,
+                None if self.next.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() => continue,
+                None => break,
+            };
             first = false;
             match self.established(h, &mut rx).await {
                 End::Stopped => break,
@@ -431,6 +451,11 @@ impl Task {
                 c = rx.recv() => match c {
                     None => return None,
                     Some(Cmd::Stop(_)) => return None,
+                    // Begin again with it.
+                    Some(Cmd::Conf(c)) => {
+                        self.set_next(c);
+                        return None;
+                    }
                     Some(Cmd::Incoming(s)) => {
                         inc = Some(Box::pin(self.handshake(s, false)));
                         continue;
@@ -513,6 +538,11 @@ impl Task {
                 m = tokio::time::timeout(limit, read_msg(&mut h.s, wire::MAX_MSG)) => break m,
                 c = rx.recv() => match c {
                     Some(Cmd::Incoming(s)) => drop(s),
+                    Some(Cmd::Conf(c)) => {
+                        self.set_next(c);
+                        close(h.s, Notification::cease(6, "")).await;
+                        return Err(true);
+                    }
                     Some(Cmd::Stop(n)) => {
                         close(h.s, n).await;
                         return Err(true);
@@ -749,14 +779,14 @@ impl Task {
             withdraw: self.conf.withdraw_attrs.clone(),
         };
         let max = if neg.ext_msg { wire::MAX_EXT_MSG } else { wire::MAX_MSG };
-        let (families, addpath) = (neg.families.clone(), neg.addpath_rx.clone());
+        let (families, addpath) = (Arc::new(Mutex::new(neg.families.clone())), neg.addpath_rx.clone());
         let ev = Event::Established {
             peer: self.peer,
             epoch,
             neg: Box::new(neg),
             local,
             remote,
-            out: Outbox { tx, queued: queued.clone() },
+            out: Outbox { tx, queued: queued.clone(), families: families.clone() },
         };
         if self.engine.send(ev).is_err() {
             return End::Stopped;
@@ -805,6 +835,7 @@ impl Task {
                 c = rx.recv() => match c {
                     Some(Cmd::Stop(n)) => break (Down::Sent(n.clone()), Some(n), End::Stopped),
                     None => break (Down::Lost("shut down"), None, End::Stopped),
+                    Some(Cmd::Conf(c)) => self.set_next(c),
                     // RFC 4724 4.2: a restarting peer opens a new connection.
                     // It counts once a valid OPEN has arrived on it.
                     Some(Cmd::Incoming(s)) if restartable => again = Some(Box::pin(self.takeover(s))),
@@ -845,7 +876,7 @@ async fn wait_stop(rx: &mut mpsc::UnboundedReceiver<Cmd>) -> End {
     loop {
         match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
             Ok(Some(Cmd::Stop(_))) | Ok(None) => return End::Stopped,
-            Ok(Some(Cmd::Incoming(_))) => {}
+            Ok(Some(Cmd::Incoming(_) | Cmd::Conf(_))) => {}
             Err(_) => return End::Down,
         }
     }
@@ -944,7 +975,8 @@ struct Reader {
     peer: u16,
     epoch: u32,
     ctx: ParseCtx,
-    families: Vec<Family>,
+    /// The engine changes them if capabilities do.
+    families: Arc<Mutex<Vec<Family>>>,
     addpath: Vec<Family>,
     max: usize,
     stats: Arc<Stats>,
@@ -967,17 +999,23 @@ impl Reader {
         let mut buf = vec![0u8; 4096.max(self.max.min(8192))];
         let mut n = 0;
         let mut slow = 0u32;
+        // Messages may be left in the buffer.
+        let mut left = false;
         loop {
-            match r.read(&mut buf[n..]).await {
-                Ok(0) => return Down::Lost("connection closed by peer"),
-                Ok(k) => n += k,
-                Err(_) => return Down::Lost("connection failed"),
+            if !std::mem::take(&mut left) {
+                match r.read(&mut buf[n..]).await {
+                    Ok(0) => return Down::Lost("connection closed by peer"),
+                    Ok(k) => n += k,
+                    Err(_) => return Down::Lost("connection failed"),
+                }
             }
+            let families = self.families.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut caps = None;
             self.alive.touch();
             let mut b = Batch::default();
             let mut o = 0;
             let mut fail = None;
-            while fail.is_none() && n - o >= HEADER_LEN {
+            while fail.is_none() && caps.is_none() && n - o >= HEADER_LEN {
                 let (len, typ) = match wire::parse_header(&buf[o..o + HEADER_LEN], self.max) {
                     Ok(x) => x,
                     Err(e) => {
@@ -996,7 +1034,7 @@ impl Reader {
                 self.stats.received(typ);
                 match typ {
                     wire::MSG_UPDATE => {
-                        if let Err(e) = update::parse(m, &self.ctx, &self.families, &self.addpath, hash_of, &mut b) {
+                        if let Err(e) = update::parse(m, &self.ctx, &families, &self.addpath, hash_of, &mut b) {
                             fail = Some(Down::Sent(e));
                         }
                     }
@@ -1016,15 +1054,15 @@ impl Reader {
                         }
                     }
                     wire::MSG_CAPABILITY if self.dynamic => {
-                        let caps = parse_capabilities(&m[19..]);
-                        let _ = self.engine.send(Event::Capability { peer: self.peer, epoch: self.epoch, caps });
+                        // What follows may depend on it.
+                        caps = Some(parse_capabilities(&m[19..]));
                     }
                     wire::MSG_NOTIFICATION => {
                         fail = Some(Down::Received(Notification { code: m[19], sub: m[20], data: m[21..].to_vec() }));
                     }
                     wire::MSG_ROUTE_REFRESH => {
                         let f = Family::from_afi_safi(u16::from_be_bytes([m[19], m[20]]), m[22]);
-                        if let Some(f) = f.filter(|f| self.families.contains(f)) {
+                        if let Some(f) = f.filter(|f| families.contains(f)) {
                             if len > 23 {
                                 let entries = parse_orf(f, &m[23..]);
                                 let _ = self.engine.send(Event::Orf { peer: self.peer, epoch: self.epoch, family: f, entries });
@@ -1060,6 +1098,15 @@ impl Reader {
             }
             if let Some(f) = fail {
                 return f;
+            }
+            if let Some(caps) = caps {
+                let (done, wait) = oneshot::channel();
+                let _ = self.engine.send(Event::Capability { peer: self.peer, epoch: self.epoch, caps, done });
+                self.alive.busy.store(true, Relaxed);
+                let _ = wait.await;
+                self.alive.touch();
+                self.alive.busy.store(false, Relaxed);
+                left = true;
             }
         }
     }

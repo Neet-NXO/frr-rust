@@ -183,9 +183,9 @@ fn hard_reset_and_capability_changes() {
         o.dynamic = true;
     });
     let (peer, epoch) = (n.sims[&11].id, n.sims[&11].epoch);
-    n.e.handle(Event::Capability { peer, epoch, caps: vec![(true, 73, b"\x02r9\0".to_vec())] });
+    n.e.handle(Event::Capability { peer, epoch, caps: vec![(true, 73, b"\x02r9\0".to_vec())], done: tokio::sync::oneshot::channel().0 });
     assert!(n.cmd("show bgp neighbors 10.0.0.11").contains("Hostname: r9"));
-    n.e.handle(Event::Capability { peer, epoch, caps: vec![(false, 1, vec![0, 1, 0, 1])] });
+    n.e.handle(Event::Capability { peer, epoch, caps: vec![(false, 1, vec![0, 1, 0, 1])], done: tokio::sync::oneshot::channel().0 });
     n.run();
     assert_eq!(n.sims[&11].closed.as_ref().unwrap().sub, 6);
     n.sims.remove(&11);

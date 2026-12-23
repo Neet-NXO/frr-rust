@@ -13,6 +13,7 @@ mod import;
 mod labels;
 mod local;
 mod monitor;
+mod capabilities;
 mod rejoin;
 pub mod show;
 mod show_misc;
@@ -79,6 +80,8 @@ pub struct Outbox {
     pub tx: tokio::sync::mpsc::UnboundedSender<Out>,
     /// Bytes queued and not yet handed to the kernel.
     pub queued: Arc<AtomicUsize>,
+    /// The families to accept routes for.
+    pub families: Arc<std::sync::Mutex<Vec<Family>>>,
 }
 
 impl Outbox {
@@ -168,7 +171,8 @@ pub enum Event {
     /// ORF received: (family, defer, entries).
     Orf { peer: PeerId, epoch: u32, family: Family, entries: Vec<OrfOp> },
     /// CAPABILITY message: (set, code, value).
-    Capability { peer: PeerId, epoch: u32, caps: Vec<(bool, u8, Vec<u8>)> },
+    /// `done` is dropped when the change is in effect.
+    Capability { peer: PeerId, epoch: u32, caps: Vec<(bool, u8, Vec<u8>)>, done: tokio::sync::oneshot::Sender<()> },
     /// A paused session has room again.
     Drained,
     /// Connection from an address inside a listen range.
@@ -203,6 +207,8 @@ pub enum OrfOp {
 pub enum Ctl {
     Start { peer: PeerId, conf: Box<PeerConf>, sess: Box<SessionConf>, stats: Arc<Stats> },
     Stop { peer: PeerId, why: Notification, remove: bool },
+    /// For the next session with this neighbour.
+    Update { peer: PeerId, conf: Box<(PeerConf, SessionConf)> },
     /// Accept connections in a VRF, or stop doing so.
     Listen { vrf: Option<String>, on: bool },
     /// Use these RPKI cache servers in a VRF from now on. `run` is part of
@@ -276,6 +282,8 @@ pub struct Peer {
     pub id: PeerId,
     pub inst: usize,
     pub conf: PeerConf,
+    /// What its session was started with.
+    given: Option<Box<(PeerConf, SessionConf)>>,
     pub names: Arc<PeerNames>,
     /// The neighbour's address, with the interface if it is link-local.
     /// `None` until it is known.
@@ -680,7 +688,7 @@ impl Engine {
                     self.orf(peer, family, entries);
                 }
             }
-            Event::Capability { peer, epoch, caps } => {
+            Event::Capability { peer, epoch, caps, done: _done } => {
                 if self.peers[peer as usize].as_ref().is_some_and(|p| p.epoch == epoch && p.sess.is_some()) {
                     self.capabilities(peer, caps);
                 }
@@ -895,6 +903,7 @@ impl Engine {
             self.revalidate(&v);
         }
         self.monitor_configure();
+        self.update_sessions();
         self.regroup(&changed);
         self.vrf_check(None, 0);
         self.mark();
@@ -992,7 +1001,8 @@ impl Engine {
                             self.bfd_register(id, Some(a));
                         }
                     }
-                    if all || old.session_differs(c) {
+                    let told = !all && old.only_capabilities_differ(c) && self.changes_capabilities(id);
+                    if all || old.session_differs(c) && !told {
                         self.held_clear(id);
                         self.restart_peer(id, Notification::cease(6, ""));
                         continue;
@@ -1049,6 +1059,7 @@ impl Engine {
             iface: None,
             reach: None,
             conf: c,
+            given: None,
             remote_id: [0; 4],
             count: Default::default(),
             stats: Arc::default(),
@@ -1089,8 +1100,9 @@ impl Engine {
         let p = self.peer(id);
         // `find_neighbours` starts the session.
         let Some(addr) = p.addr else { return };
-        let sess = Box::new(self.session_conf(p.inst, &p.conf, p.kind));
-        let _ = self.ctl.send(Ctl::Start { peer: id, conf: Box::new(PeerConf { addr, ..p.conf.clone() }), sess, stats: p.stats.clone() });
+        let conf = Box::new((PeerConf { addr, ..p.conf.clone() }, self.session_conf(p.inst, &p.conf, p.kind)));
+        let _ = self.ctl.send(Ctl::Start { peer: id, conf: Box::new(conf.0.clone()), sess: Box::new(conf.1.clone()), stats: p.stats.clone() });
+        self.peer_mut(id).given = Some(conf);
     }
 
     /// Address of a neighbour that is configured by interface, or whose
@@ -1157,6 +1169,7 @@ impl Engine {
             None => why,
         };
         let _ = self.ctl.send(Ctl::Stop { peer: id, why, remove: false });
+        self.peer_mut(id).given = None;
         self.start_peer(id);
     }
 
@@ -1276,49 +1289,6 @@ impl Engine {
         }
         if let Some((s, _)) = x.conf.max_med_startup {
             x.max_med_until = after(s);
-        }
-    }
-
-    /// A neighbour changed its capabilities during the session. What only
-    /// concerns display is taken over; the rest needs a new negotiation.
-    fn capabilities(&mut self, id: PeerId, caps: Vec<(bool, u8, Vec<u8>)>) {
-        use crate::wire::open::{Open, CAP_FQDN, CAP_VERSION};
-        for (set, code, v) in caps {
-            let mut o = Open::default();
-            if set && o.capability(code, &v).is_none() {
-                continue;
-            }
-            let Some(s) = self.peer_mut(id).sess.as_mut() else { return };
-            match code {
-                CAP_FQDN => s.neg.hostname = o.hostname,
-                CAP_VERSION => s.neg.version = o.version.map(|v| v.0),
-                _ => return self.restart_peer(id, Notification::cease(6, "")),
-            }
-        }
-    }
-
-    /// Tell a neighbour our name and version again (`clear bgp ... capabilities`).
-    fn send_capabilities(&self, id: PeerId) {
-        use crate::wire::open::{Open, CAP_FQDN, CAP_VERSION};
-        let Some(s) = &self.peer(id).sess else { return };
-        let (Ok(ours), Ok(theirs)) = (Open::decode(&s.neg.opens.0), Open::decode(&s.neg.opens.1)) else { return };
-        if !ours.dynamic || !theirs.dynamic {
-            return;
-        }
-        let mut m = wire::begin(wire::MSG_CAPABILITY);
-        if let Some(h) = &ours.hostname {
-            m.extend_from_slice(&[0, CAP_FQDN, h.len() as u8 + 2, h.len() as u8]);
-            m.extend_from_slice(h.as_bytes());
-            m.push(0);
-        }
-        if let Some((v, old)) = &ours.version {
-            m.extend_from_slice(&[0, CAP_VERSION, v.len() as u8 + *old as u8]);
-            m.extend((*old).then_some(v.len() as u8));
-            m.extend_from_slice(v.as_bytes());
-        }
-        if m.len() > wire::HEADER_LEN {
-            wire::finish(&mut m, 0);
-            s.out.send(Out::Own(m));
         }
     }
 

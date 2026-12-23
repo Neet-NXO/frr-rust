@@ -283,6 +283,23 @@ impl PeerConf {
     pub fn families(&self) -> Vec<Family> {
         FAMILIES.iter().copied().filter(|f| self.af[*f as usize].is_some()).collect()
     }
+    /// Can the difference be told with a CAPABILITY message?
+    pub fn only_capabilities_differ(&self, n: &PeerConf) -> bool {
+        let mut a = n.clone();
+        a.af = Default::default();
+        for f in FAMILIES {
+            let (x, y) = (&self.af[f as usize], &n.af[f as usize]);
+            a.af[f as usize] = match (x, y) {
+                // Path ids are part of the messages.
+                (Some(x), Some(y)) if (x.addpath_tx, x.no_addpath_rx, x.rr_client) != (y.addpath_tx, y.no_addpath_rx, y.rr_client) => return false,
+                (None, Some(y)) if y.addpath_tx != Default::default() => return false,
+                (x, _) => x.clone(),
+            };
+        }
+        (a.graceful_restart, a.role) = (self.graceful_restart, self.role);
+        (a.ext_nexthop, a.no_fqdn, a.cap_version, a.cap_link_local) = (self.ext_nexthop, self.no_fqdn, self.cap_version, self.cap_link_local);
+        !self.session_differs(&a)
+    }
     /// Would applying `n` need a new session?
     pub fn session_differs(&self, n: &PeerConf) -> bool {
         let strip = |c: &PeerConf| {

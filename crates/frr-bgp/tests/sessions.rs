@@ -311,3 +311,44 @@ fn full_table_through_two_daemons() {
     drop(m);
     b.wait("show memory", "0 prefixes, 0 paths\nRouting");
 }
+
+#[test]
+fn capabilities_change_during_a_session() {
+    let dynamic = |o: u8| format!(" neighbor 127.0.0.{o} capability dynamic\n");
+    let (a, b) = pair(
+        31,
+        32,
+        &format!("{} address-family ipv4 unicast\n network 10.1.0.0/16\n exit-address-family\n address-family ipv6 unicast\n network 2001:db8:1::/48\n", dynamic(32)),
+        &format!("{} address-family ipv4 unicast\n exit-address-family\n address-family ipv6 unicast\n network 2001:db8:2::/48\n neighbor 127.0.0.31 activate\n", dynamic(31)),
+    );
+    b.wait("show bgp", "10.1.0.0/16");
+    assert!(!b.cmd("show bgp ipv6").contains("2001:db8:1::"));
+    // Another family, on one side only so far.
+    a.conf("router bgp 65001\n address-family ipv6 unicast\n neighbor 127.0.0.32 activate");
+    b.wait("show bgp ipv6", "2001:db8:1::/48");
+    a.wait("show bgp ipv6", "2001:db8:2::/48");
+    // Things that decide about messages and about a restart.
+    a.conf("router bgp 65001\n bgp graceful-restart restart-time 77\n bgp long-lived-graceful-restart stale-time 99\n neighbor 127.0.0.32 local-role provider\n address-family ipv4 unicast\n neighbor 127.0.0.32 capability orf prefix-list both");
+    b.conf("router bgp 65002\n neighbor 127.0.0.31 local-role customer");
+    let o = b.wait("show bgp neighbors", "timer is 77");
+    assert!(o.contains("Role: advertised and received") && o.contains("Remote Role: provider"), "{o}");
+    b.wait("show bgp neighbors", "Outbound Route Filter (ORF) type (64) Prefix-list:");
+    // And without the family again.
+    a.conf("router bgp 65001\n address-family ipv6 unicast\n no neighbor 127.0.0.32 activate");
+    let t = Instant::now();
+    while b.cmd("show bgp ipv6").contains("2001:db8:1::") || a.cmd("show bgp ipv6").contains("2001:db8:2::") {
+        assert!(t.elapsed() < Duration::from_secs(10), "routes stay");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for d in [&a, &b] {
+        let o = d.cmd("show bgp neighbors");
+        assert!(o.contains("Connections established 1; dropped 0"), "{o}");
+    }
+    // It is there from the start next time.
+    a.conf("router bgp 65001\n address-family ipv6 unicast\n neighbor 127.0.0.32 activate");
+    b.wait("show bgp ipv6", "2001:db8:1::/48");
+    b.cmd("clear bgp *");
+    b.wait("show bgp neighbors", "dropped 1");
+    b.wait("show bgp ipv6", "2001:db8:1::/48");
+    b.wait("show bgp neighbors", "timer is 77");
+}

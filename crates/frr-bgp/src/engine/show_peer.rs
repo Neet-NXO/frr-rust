@@ -289,7 +289,7 @@ impl Engine {
     }
 
     /// The OPEN messages of the session: ours and theirs.
-    fn opens(p: &Peer) -> Option<(Open, Open)> {
+    pub(super) fn opens(p: &Peer) -> Option<(Open, Open)> {
         let o = &p.sess.as_ref()?.neg.opens;
         Some((Open::decode(&o.0).ok()?, Open::decode(&o.1).ok()?))
     }
@@ -482,6 +482,13 @@ impl Engine {
         self.nhs.map.get(&(p.inst as u16, p.ip())).map_or(p.kind != PeerKind::Ibgp, |&n| self.nhs.list[n as usize].connected)
     }
 
+    /// Capability to send and to receive route filters: advertised, received.
+    fn orf_modes(p: &Peer, f: Family) -> [(&'static str, bool, bool); 2] {
+        let (a, b) = Self::opens(p).unwrap_or_default();
+        let has = |o: &Open, send: bool| o.orf.iter().any(|x| x.0 == f && if send { x.2 } else { x.1 });
+        [("Send", has(&a, true), has(&b, true)), ("Receive", has(&a, false), has(&b, false))]
+    }
+
     fn family_text(&self, o: &mut String, p: &Peer, f: Family) {
         let Some(a) = p.af(f) else { return };
         let _ = writeln!(o, " For address family: {}", title(f));
@@ -498,6 +505,12 @@ impl Engine {
                 let _ = writeln!(o, "  {s}");
             }
         };
+        let modes: Vec<_> = Self::orf_modes(p, f).into_iter().filter(|m| m.1 || m.2).collect();
+        line(!modes.is_empty(), "AF-dependant capabilities:");
+        line(!modes.is_empty(), "  Outbound Route Filter (ORF) type (64) Prefix-list:");
+        for (name, adv, rcv) in modes {
+            line(true, &format!("    {name}-mode: {}{}{}", if adv { "advertised" } else { "" }, if adv && rcv { ", " } else { "" }, if rcv { "received" } else { "" }));
+        }
         if let Some(l) = &p.orf[f as usize] {
             line(true, &format!("Outbound Route Filter (ORF): received ({} entries)", l.0.len()));
         }
@@ -752,6 +765,16 @@ impl Engine {
             put("updateGroupId", (*n).into());
             put("subGroupId", (*n).into());
             put("packetQueueLength", 0.into());
+        }
+        let modes = Self::orf_modes(p, f);
+        if modes.iter().any(|m| m.1 || m.2) {
+            let text = |a: bool, r: bool| match (a, r) {
+                (true, true) => "advertisedAndReceived",
+                (true, _) => "advertised",
+                _ => "received",
+            };
+            let l: Map<String, Value> = modes.iter().zip(["sendMode", "recvMode"]).filter(|(m, _)| m.1 || m.2).map(|(m, k)| (k.into(), text(m.1, m.2).into())).collect();
+            put("afDependentCap", json!({ "orfType": 64, "orfPrefixList": l }));
         }
         if let Some(l) = &p.orf[f as usize] {
             put("orfRecvdCounter", l.0.len().into());

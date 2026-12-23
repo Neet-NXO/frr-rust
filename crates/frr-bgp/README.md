@@ -62,13 +62,14 @@ Different from FRR:
   bits are passed on, but not installed. As in FRR, the rules of a neighbour are
   not compared with its unicast routes (RFC 8955, section 6); accept them only
   from neighbours that may filter traffic.
-* EVPN: `advertise-pip` makes no difference, because `rib-api` does not tell the
-  anycast MAC address. Duplicate addresses are not detected. A prefix route
-  with the VNI of a VRF that is not known here (downstream VNI) is not used.
+* EVPN: duplicate addresses are found here, not in zebra. `show evpn <mac|
+  arp-cache> vni <all|N> duplicate` lists them; a host that is frozen is
+  withdrawn. A prefix route with the VNI of a VRF that is not known here
+  (downstream VNI) is not used.
 * `set table` is accepted, but `rib-api` has no table for a single route.
 * Conditional advertisement reacts at once; its timer is accepted and unused.
-* A capability change on a running session, other than of the hostname or
-  software version, restarts the session.
+* With `capability dynamic`, address families can also be added and removed
+  without a new session. Add-path still needs one.
 * After a change of `bgp labeled-unicast explicit-null`, routes of our own are
   announced again with the new label.
 * BMP: routes of an iBGP neighbour are reported as received, without our
