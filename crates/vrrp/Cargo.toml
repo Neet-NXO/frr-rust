@@ -3,6 +3,7 @@ name = "vrrp"
 description = "Virtual Router Redundancy Protocol (RFC 3768, 5798)"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

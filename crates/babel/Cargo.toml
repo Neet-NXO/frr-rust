@@ -3,6 +3,7 @@ name = "babel"
 description = "The Babel routing protocol (RFC 8966)"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

@@ -3,6 +3,7 @@ name = "nhrp"
 description = "Next Hop Resolution Protocol (RFC 2332) for DMVPN"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

@@ -3,6 +3,7 @@ name = "bfd-api"
 description = "Interface between routing protocols and the BFD implementation"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

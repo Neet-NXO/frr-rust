@@ -3,6 +3,7 @@ name = "filter"
 description = "Prefix lists, access lists, route maps and key chains, shared by the protocols"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

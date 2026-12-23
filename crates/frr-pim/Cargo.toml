@@ -3,6 +3,7 @@ name = "frr-pim"
 description = "PIM-SM/SSM/DM, IGMP, MLD, BSR, Auto-RP and MSDP (the pimd and pim6d parts of FRR)"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

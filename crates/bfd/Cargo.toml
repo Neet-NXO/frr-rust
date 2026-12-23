@@ -3,6 +3,7 @@ name = "bfd"
 description = "Bidirectional Forwarding Detection (RFC 5880, 5881, 5883) and Seamless BFD (RFC 7880, 7881)"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

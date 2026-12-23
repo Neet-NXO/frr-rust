@@ -1,7 +1,8 @@
 #!/usr/bin/make -f
 export DH_VERBOSE = 1
-# debhelper gives every step an empty home. The crates are downloaded, or taken
-# from here if they already are.
+# debhelper gives every step an empty home. Rust and the crates are downloaded, or
+# taken from here if they already are.
+export RUSTUP_HOME ?= $(HOME)/.rustup
 export CARGO_HOME ?= $(HOME)/.cargo
 export CARGO_TARGET_DIR ?= $(CURDIR)/target
 
