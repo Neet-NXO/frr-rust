@@ -141,7 +141,8 @@ impl Protocol for Variant {
         };
         let mut chosen: Vec<&mut Member> = p.members.iter_mut().filter(|m| vrf == "all" || m.name.1 == vrf).collect();
         if w[0] == "show" {
-            return crate::show::show(&chosen, &w[1..]);
+            let engines: Vec<&Engine> = chosen.iter().map(|m| &m.e).collect();
+            return crate::show::show(&engines, &w[1..]);
         }
         let who: Option<&str> = match w[1..] {
             ["neighbor"] => None,
