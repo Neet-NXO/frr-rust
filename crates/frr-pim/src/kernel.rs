@@ -2,10 +2,11 @@
 //! and the packets it asks about.
 
 use crate::engine::{vifs, Counters, VifSet, REG_VIF};
+use proto_rt::Sock;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::RawFd;
 
 // Both families use the same numbers (linux/mroute.h, linux/mroute6.h).
 const MRT_INIT: i32 = 200;
@@ -100,27 +101,149 @@ fn v6(a: IpAddr) -> libc::sockaddr_in6 {
     s
 }
 
+/// About a packet from [`recv`].
+#[derive(Clone, Copy, Debug)]
+pub struct Meta {
+    pub len: usize,
+    pub src: IpAddr,
+    pub ifindex: u32,
+    pub dst: Option<IpAddr>,
+    /// The packet has a Router Alert option. Known for IPv6 only.
+    pub router_alert: bool,
+}
+
+fn set<T>(fd: RawFd, level: i32, name: i32, v: &T) -> io::Result<()> {
+    let r = unsafe { libc::setsockopt(fd, level, name, v as *const T as *const _, size_of::<T>() as _) };
+    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Is there a Router Alert (RFC 2711) among these hop-by-hop options?
+fn has_router_alert(o: &[u8]) -> bool {
+    let mut at = 2;
+    while at < o.len() {
+        match o[at] {
+            0 => at += 1,
+            5 => return true,
+            _ => at += 2 + o.get(at + 1).map_or(o.len(), |n| *n as usize),
+        }
+    }
+    false
+}
+
+/// Receive a packet with what the kernel knows about it. `None`: nothing there.
+pub fn recv(fd: RawFd, buf: &mut [u8]) -> io::Result<Option<Meta>> {
+    unsafe {
+        let mut from: libc::sockaddr_storage = zeroed();
+        let mut iov = libc::iovec { iov_base: buf.as_mut_ptr() as *mut _, iov_len: buf.len() };
+        let mut ctl = [0u64; 64];
+        let mut m: libc::msghdr = zeroed();
+        m.msg_name = &mut from as *mut _ as *mut _;
+        m.msg_namelen = size_of::<libc::sockaddr_storage>() as _;
+        m.msg_iov = &mut iov;
+        m.msg_iovlen = 1;
+        m.msg_control = ctl.as_mut_ptr() as *mut _;
+        m.msg_controllen = size_of_val(&ctl) as _;
+        let n = libc::recvmsg(fd, &mut m, 0);
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            return if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) { Ok(None) } else { Err(e) };
+        }
+        let src = if from.ss_family as i32 == libc::AF_INET6 {
+            IpAddr::from(Ipv6Addr::from((*(&from as *const _ as *const libc::sockaddr_in6)).sin6_addr.s6_addr))
+        } else {
+            IpAddr::from(Ipv4Addr::from(u32::from_be((*(&from as *const _ as *const libc::sockaddr_in)).sin_addr.s_addr)))
+        };
+        let mut r = Meta { len: n as usize, src, ifindex: 0, dst: None, router_alert: false };
+        let mut c = libc::CMSG_FIRSTHDR(&m);
+        while !c.is_null() {
+            let d = libc::CMSG_DATA(c);
+            match ((*c).cmsg_level, (*c).cmsg_type) {
+                (libc::IPPROTO_IP, libc::IP_PKTINFO) => {
+                    let i = std::ptr::read_unaligned(d as *const libc::in_pktinfo);
+                    r.ifindex = i.ipi_ifindex as u32;
+                    r.dst = Some(Ipv4Addr::from(u32::from_be(i.ipi_addr.s_addr)).into());
+                }
+                (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
+                    let i = std::ptr::read_unaligned(d as *const libc::in6_pktinfo);
+                    r.ifindex = i.ipi6_ifindex as u32;
+                    r.dst = Some(Ipv6Addr::from(i.ipi6_addr.s6_addr).into());
+                }
+                (libc::IPPROTO_IPV6, libc::IPV6_HOPOPTS) => {
+                    let len = (*c).cmsg_len as usize - (d as usize - c as usize);
+                    r.router_alert = has_router_alert(std::slice::from_raw_parts(d, len));
+                }
+                _ => {}
+            }
+            c = libc::CMSG_NXTHDR(&m, c);
+        }
+        Ok(Some(r))
+    }
+}
+
+/// Make a raw ICMPv6 socket one for MLD: only its messages, and with Router Alert.
+pub fn prepare_mld(fd: RawFd) -> io::Result<()> {
+    let mut block = [u32::MAX; 8];
+    for t in [130, 131, 132, 143] {
+        block[t / 32] &= !(1 << (t % 32));
+    }
+    set(fd, libc::IPPROTO_ICMPV6, ICMP6_FILTER, &block)?;
+    set(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVHOPOPTS, &1i32)?;
+    // Router Alert with value 0, MLD, and padding.
+    set(fd, libc::IPPROTO_IPV6, libc::IPV6_HOPOPTS, &[0u8, 0, 5, 2, 0, 0, 1, 0])
+}
+
+/// Join a group, from one source or from all, for as long as the socket is open.
+pub fn join(fd: RawFd, ifindex: u32, group: IpAddr, source: Option<IpAddr>) -> io::Result<()> {
+    const MCAST_JOIN_GROUP: i32 = 42;
+    const MCAST_JOIN_SOURCE_GROUP: i32 = 46;
+    #[repr(C)]
+    struct Req {
+        ifindex: u32,
+        group: libc::sockaddr_storage,
+        source: libc::sockaddr_storage,
+    }
+    let to = |a: IpAddr| unsafe {
+        let mut s: libc::sockaddr_storage = zeroed();
+        match a {
+            IpAddr::V4(_) => {
+                let p = &mut s as *mut _ as *mut libc::sockaddr_in;
+                (*p).sin_family = libc::AF_INET as _;
+                (*p).sin_addr.s_addr = v4(a);
+            }
+            IpAddr::V6(_) => *(&mut s as *mut _ as *mut libc::sockaddr_in6) = v6(a),
+        }
+        s
+    };
+    let level = if group.is_ipv6() { libc::IPPROTO_IPV6 } else { libc::IPPROTO_IP };
+    let r = Req { ifindex, group: to(group), source: to(source.unwrap_or(group)) };
+    let (name, len) = match source {
+        Some(_) => (MCAST_JOIN_SOURCE_GROUP, size_of::<Req>()),
+        None => (MCAST_JOIN_GROUP, size_of::<Req>() - size_of::<libc::sockaddr_storage>()),
+    };
+    let e = unsafe { libc::setsockopt(fd, level, name, &r as *const _ as *const _, len as _) };
+    if e < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
 /// The routing socket of one VRF and address family. The kernel gives it to one
 /// program only and forgets everything when it is closed.
 pub struct MRoute {
-    fd: OwnedFd,
+    sock: Sock,
     v6: bool,
 }
 
 impl MRoute {
     /// `vrf`: name and routing table, unless it is the default VRF.
     pub fn open(is_v6: bool, vrf: Option<(&str, u32)>) -> io::Result<MRoute> {
-        let (family, proto) = if is_v6 { (libc::AF_INET6, libc::IPPROTO_ICMPV6) } else { (libc::AF_INET, libc::IPPROTO_IGMP) };
-        let fd = unsafe { libc::socket(family, libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, proto) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
+        let mut sock = Sock::raw(is_v6, if is_v6 { libc::IPPROTO_ICMPV6 } else { libc::IPPROTO_IGMP } as u8)?;
+        if let Some((name, table)) = vrf {
+            set(sock.fd(), if is_v6 { libc::IPPROTO_IPV6 } else { libc::IPPROTO_IP }, MRT_TABLE, &table)?;
+            sock = sock.device(name)?;
         }
-        let s = MRoute { fd: unsafe { OwnedFd::from_raw_fd(fd) }, v6: is_v6 };
+        let s = MRoute { sock, v6: is_v6 };
         if is_v6 {
             // MLD has a socket of its own. What the kernel tells us passes regardless.
             s.setopt(libc::IPPROTO_ICMPV6, ICMP6_FILTER, &[u32::MAX; 8])?;
         } else {
-            s.setopt(libc::IPPROTO_IP, libc::IP_PKTINFO, &1i32)?;
             // Router Alert, as in all IGMP messages that we send.
             s.setopt(libc::IPPROTO_IP, libc::IP_OPTIONS, &[0x94u8, 4, 0, 0])?;
             s.setopt(libc::IPPROTO_IP, libc::IP_TOS, &0xc0i32)?;
@@ -132,14 +255,6 @@ impl MRoute {
         if s.setopt(libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, &size).is_err() {
             let _ = s.setopt(libc::SOL_SOCKET, libc::SO_RCVBUF, &size);
         }
-        if let Some((name, table)) = vrf {
-            s.ctl(MRT_TABLE, &table)?;
-            let n = name.as_bytes();
-            let r = unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, n.as_ptr() as *const _, n.len() as _) };
-            if r < 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
         s.ctl(MRT_INIT, &1i32).map_err(|e| match e.raw_os_error() {
             Some(libc::EADDRINUSE) => io::Error::new(e.kind(), "another multicast routing program is running"),
             Some(libc::ENOPROTOOPT) => io::Error::new(e.kind(), "the kernel has no multicast routing"),
@@ -150,11 +265,14 @@ impl MRoute {
     }
 
     pub fn fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
+        self.sock.fd()
+    }
+    /// IPv4: for IGMP messages. They get a Router Alert option.
+    pub fn sock(&self) -> &Sock {
+        &self.sock
     }
     fn setopt<T>(&self, level: i32, name: i32, v: &T) -> io::Result<()> {
-        let r = unsafe { libc::setsockopt(self.fd(), level, name, v as *const T as *const _, size_of::<T>() as _) };
-        if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+        set(self.fd(), level, name, v)
     }
     fn ctl<T>(&self, name: i32, v: &T) -> io::Result<()> {
         self.setopt(if self.v6 { libc::IPPROTO_IPV6 } else { libc::IPPROTO_IP }, name, v)
@@ -255,6 +373,12 @@ mod tests {
     #[test]
     fn layouts() {
         assert_eq!((size_of::<VifCtl>(), size_of::<MifCtl>(), size_of::<MfcCtl>(), size_of::<Mf6cCtl>()), (16, 12, 60, 92));
+    }
+
+    #[test]
+    fn router_alert() {
+        assert!(has_router_alert(&[58, 0, 5, 2, 0, 0, 1, 0]) && has_router_alert(&[58, 0, 0, 0, 5, 2, 0, 0]));
+        assert!(!has_router_alert(&[58, 0, 1, 4, 0, 0, 0, 0]) && !has_router_alert(&[58, 0, 1]));
     }
 
     #[test]

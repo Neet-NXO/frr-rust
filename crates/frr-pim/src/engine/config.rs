@@ -130,6 +130,24 @@ pub struct EmbeddedConfig {
     pub limit: Option<u32>,
 }
 
+/// In which table to look for the way to a source or RP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RpfMode {
+    UnicastOnly,
+    MulticastOnly,
+    #[default]
+    MulticastFirst,
+    LowerDistance,
+    LongerPrefix,
+}
+
+/// Next hop of an `ip mroute`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MribHop {
+    Gateway(IpAddr),
+    Interface(String),
+}
+
 /// `router pim` and `router pim6`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -158,6 +176,12 @@ pub struct Config {
     pub autorp: AutoRpConfig,
     pub embedded: EmbeddedConfig,
     pub msdp: MsdpConfig,
+    /// By group and source prefix list; empty for none.
+    pub rpf_modes: BTreeMap<(String, String), RpfMode>,
+    /// Static routes that are used only here, with distance and metric.
+    pub mrib: BTreeMap<Prefix, BTreeMap<MribHop, (u8, u32)>>,
+    /// Addresses on which to answer ssmping.
+    pub ssmpingd: BTreeSet<IpAddr>,
 }
 
 impl Default for Config {
@@ -185,6 +209,9 @@ impl Default for Config {
             autorp: AutoRpConfig::default(),
             embedded: EmbeddedConfig::default(),
             msdp: MsdpConfig::default(),
+            rpf_modes: BTreeMap::new(),
+            mrib: BTreeMap::new(),
+            ssmpingd: BTreeSet::new(),
         }
     }
 }
@@ -286,6 +313,8 @@ pub struct IfConfig {
     pub boundary_oil: Option<String>,
     pub boundary: Option<String>,
     pub active_active: bool,
+    /// Static forwarding of what comes in here: output interface, group, source.
+    pub mroutes: BTreeSet<(String, IpAddr, Option<IpAddr>)>,
     pub igmp: GmConfig,
 }
 
@@ -313,6 +342,7 @@ impl IfConfig {
             boundary_oil: None,
             boundary: None,
             active_active: false,
+            mroutes: BTreeSet::new(),
             igmp: GmConfig::default(),
         }
     }

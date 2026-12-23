@@ -8,7 +8,12 @@ license.workspace = true
 [dependencies]
 rib-api = { path = "../rib-api" }
 bfd-api = { path = "../bfd-api" }
+module-api = { path = "../module-api" }
+proto-rt = { path = "../proto-rt" }
+filter = { path = "../filter" }
+serde_json = { version = "1", features = ["preserve_order"] }
 libc = "0.2"
 
 [dev-dependencies]
 zebra = { path = "../zebra" }
+testnet = { path = "../testnet" }

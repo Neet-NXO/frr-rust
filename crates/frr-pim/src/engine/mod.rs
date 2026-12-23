@@ -419,6 +419,41 @@ impl Engine {
         idx.into_iter().for_each(|i| self.sync_vif(i));
     }
 
+    /// Replace the configuration that belongs to no interface.
+    pub fn configure(&mut self, new: Config) {
+        let old = std::mem::replace(&mut self.conf, new);
+        let c = &self.conf;
+        let candidates = (&c.cand_bsr, &c.cand_rp, &c.cand_rp_groups) != (&old.cand_bsr, &old.cand_rp, &old.cand_rp_groups);
+        let (autorp, msdp) = (c.autorp != old.autorp, c.msdp != old.msdp);
+        self.rps_changed = true;
+        self.all_changed = true;
+        if candidates {
+            self.candidates_changed();
+        }
+        if autorp {
+            self.autorp_changed();
+        }
+        if msdp {
+            self.msdp_changed();
+        }
+        self.settle();
+    }
+
+    /// Prefix lists, access lists or route maps are others now.
+    pub fn filters_changed(&mut self) {
+        self.rps_changed = true;
+        self.all_changed = true;
+        for v in vifs(self.active().fold(0, |s, v| s | bit(v.vif))) {
+            let Some(x) = self.vif(v) else { continue };
+            if let Some(l) = &x.conf.allowed_neighbors {
+                let gone: Vec<IpAddr> = x.neighbors.keys().copied().filter(|n| !self.permits(l, *n)).collect();
+                gone.into_iter().for_each(|n| self.neighbor_gone(v, n));
+            }
+            self.gm_recheck(v);
+        }
+        self.settle();
+    }
+
     /// The address to speak from on an interface.
     fn pick_addr(&self, l: &Link, c: &IfConfig) -> Option<IpAddr> {
         let mut a = l.addrs.iter().map(|a| a.0).filter(|a| a.is_ipv6() == self.v6);
@@ -459,6 +494,11 @@ impl Engine {
                         self.bfd_all(v);
                     }
                     self.gm_configured(v);
+                    if let Some(l) = self.vif(v).and_then(|x| x.conf.allowed_neighbors.clone()) {
+                        let x = self.vif(v).expect("exists");
+                        let gone: Vec<IpAddr> = x.neighbors.keys().copied().filter(|n| !self.permits(&l, *n)).collect();
+                        gone.into_iter().for_each(|n| self.neighbor_gone(v, n));
+                    }
                     self.all_changed = true;
                     self.rps_changed = true;
                     self.settle();
@@ -504,6 +544,13 @@ impl Engine {
         self.all_changed = true;
         self.rps_changed = true;
         self.settle();
+    }
+
+    /// Say goodbye to all neighbors.
+    pub fn shutdown(&mut self) {
+        for v in vifs(self.active().fold(0, |s, v| s | bit(v.vif))) {
+            self.vif_down(v);
+        }
     }
 
     fn set_mode(&mut self, v: u8) {

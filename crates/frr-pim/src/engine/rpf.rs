@@ -115,7 +115,7 @@ impl Engine {
         if let (Some(u), false) = (used, self.conf.ecmp_rebalance) {
             return *u;
         }
-        let i = if self.conf.ecmp { ecmp_hash(a, group) as usize % good.len() } else { 0 };
+        let i = if self.conf.ecmp || self.conf.ecmp_rebalance { ecmp_hash(a, group) as usize % good.len() } else { 0 };
         good[i]
     }
 
