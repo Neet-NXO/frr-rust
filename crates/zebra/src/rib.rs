@@ -241,6 +241,7 @@ struct Policy {
 }
 
 /// VRF ids from here on are for tables of our own, such as those of policy routing.
+/// Same as [`rib_api::VrfId::table`].
 pub const INTERNAL: u32 = 1 << 31;
 /// Stands for a VRF where labels are being resolved.
 const LABELS: u32 = u32::MAX;
@@ -1072,6 +1073,11 @@ impl Rib {
             q6: VecDeque::new(),
         });
         self.core.nh_dirty = true;
+    }
+
+    /// Tables that belong to no VRF.
+    pub fn extra_tables(&self) -> impl Iterator<Item = u32> + '_ {
+        self.vrfs.values().filter(|v| v.id >= INTERNAL).map(|v| v.table_id)
     }
 
     pub fn has_vrf(&self, id: u32) -> bool {

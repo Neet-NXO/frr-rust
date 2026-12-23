@@ -768,8 +768,14 @@ impl Server {
 
     fn handle(&mut self, c: Cmd) {
         match c {
-            Cmd::Batch(proto, b) => {
+            Cmd::Batch(proto, mut b) => {
                 self.since_trim += b.len();
+                if let Some(t) = b.vrf.as_table() {
+                    b.vrf = VrfId(self.vrf_of_table(t).unwrap_or(b.vrf.0));
+                    if b.vrf.as_table().is_some() && !self.rib.has_vrf(b.vrf.0) {
+                        self.rib.add_vrf(b.vrf.0, t);
+                    }
+                }
                 // Unknown VRF: it was deleted; the client hears of it separately.
                 self.rib.apply(proto, &b);
             }
@@ -1143,7 +1149,7 @@ impl Server {
             return Some(0);
         }
         let vrf = self.net.links.values().find(|l| l.is_vrf() && l.table == table).map(|l| l.index);
-        vrf.or_else(|| self.pbr.tables().find(|t| t.0 == table).map(|t| t.1))
+        vrf.or_else(|| Some(rib::INTERNAL | table).filter(|v| self.rib.has_vrf(*v)))
     }
 
     fn on_route(&mut self, r: KRoute, replaced: bool) {
@@ -1300,7 +1306,7 @@ impl Server {
 
         let mut tables: HashMap<u32, u32> = self.net.links.values().filter(|l| l.is_vrf()).map(|l| (l.table, l.index)).collect();
         tables.insert(libc::RT_TABLE_MAIN as u32, 0);
-        tables.extend(self.pbr.tables());
+        tables.extend(self.rib.extra_tables().map(|t| (t, rib::INTERNAL | t)));
         let mut ours: FastMap<u32, PrefixTable> = Default::default();
         let mut foreign = vec![];
         let sweeping = self.sweep_at.is_some();
@@ -2170,6 +2176,12 @@ impl Server {
             match self.sent_vrfs.values().find(|v| v.name == *name) {
                 Some(v) => vrf = v.id.0,
                 None => return err(format!("no VRF {name}")),
+            }
+            w = rest;
+        } else if let ["table", t, rest @ ..] = w {
+            match t.parse().ok().and_then(|t| self.vrf_of_table(t)) {
+                Some(v) => vrf = v,
+                None => return err(format!("no routes in table {t}")),
             }
             w = rest;
         }

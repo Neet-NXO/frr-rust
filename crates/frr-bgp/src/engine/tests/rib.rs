@@ -5,6 +5,8 @@ use rib_api::{InterfaceAddr, InterfaceInfo, NextHopStatus, Proto, RedistributedR
 
 #[derive(Default)]
 pub(super) struct Mock {
+    /// Routes there were at each sweep.
+    swept: Mutex<Vec<usize>>,
     pub(super) labels: Mutex<BTreeMap<u32, String>>,
     pub(super) sids: Mutex<BTreeMap<std::net::Ipv6Addr, String>>,
     /// Calls to allocate, reserve and release labels.
@@ -119,6 +121,10 @@ impl RibClient for Mock {
                 None => assert!(f.remove(&k).is_some(), "withdrawing a route that is not installed: {k:?}"),
             }
         }
+        Ok(())
+    }
+    fn sweep(&self) -> Result<(), RibClosed> {
+        self.swept.lock().unwrap().push(self.fib.lock().unwrap().len());
         Ok(())
     }
     fn subscribe(&self, s: Subscription) -> Result<(), RibClosed> {
@@ -398,8 +404,8 @@ pub(super) fn link(n: &mut Net, ifindex: u32, name: &str, addrs: &[&str], up: bo
     link_in(n, 0, ifindex, name, addrs, up);
 }
 
-pub(super) fn link_in(n: &mut Net, vrf: u32, ifindex: u32, name: &str, addrs: &[&str], up: bool) {
-    let i = InterfaceInfo {
+pub(super) fn link_info(vrf: u32, ifindex: u32, name: &str, addrs: &[&str], up: bool) -> InterfaceInfo {
+    InterfaceInfo {
         ifindex,
         name: name.into(),
         vrf: VrfId(vrf),
@@ -421,8 +427,11 @@ pub(super) fn link_in(n: &mut Net, vrf: u32, ifindex: u32, name: &str, addrs: &[
                 InterfaceAddr { addr: a.parse().unwrap(), len: len.parse().unwrap(), peer: None }
             })
             .collect(),
-    };
-    n.e.handle(Event::Rib(RibEvent::Interface(i)));
+    }
+}
+
+pub(super) fn link_in(n: &mut Net, vrf: u32, ifindex: u32, name: &str, addrs: &[&str], up: bool) {
+    n.e.handle(Event::Rib(RibEvent::Interface(link_info(vrf, ifindex, name, addrs, up))));
     n.run();
 }
 
@@ -506,6 +515,52 @@ fn link_local_neighbour_by_address() {
     let c = n.started.values().next().unwrap().0.clone();
     assert_eq!((scope::of(c.addr), scope::bare(c.addr).to_string()), (8, "fe80::9".into()));
     assert!(m.advertise.lock().unwrap().is_empty());
+    n.finish();
+}
+
+#[test]
+fn routes_of_an_earlier_process_go_when_all_is_there() {
+    let swept = |n: &mut Net, m: &Mock| {
+        for _ in 0..3 {
+            n.e.tick();
+            n.run();
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        m.swept.lock().unwrap().clone()
+    };
+    for restart in ["", " bgp graceful-restart\n"] {
+        let (mut n, m) = start(&[11, 12], restart);
+        n.send(11, P, "path=65011");
+        nh(&mut n, 0, 11, true, true, 0);
+        n.eor(11, V4Unicast);
+        assert_eq!(swept(&mut n, &m), [0; 0], "one neighbour is not done");
+        n.eor(12, V4Unicast);
+        assert_eq!(swept(&mut n, &m), [1], "after the route");
+        assert_eq!(swept(&mut n, &m), [1], "once");
+        n.finish();
+    }
+    let (mut n, m) = start(&[11, 12], " bgp graceful-restart rib-stale-time 1\n");
+    assert_eq!(swept(&mut n, &m), [0; 0]);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(swept(&mut n, &m), [0], "time is up");
+    n.finish();
+}
+
+/// `set table` in a route map.
+#[test]
+fn routes_in_another_table() {
+    let map = |t: &str| format!("route-map T permit 5\n match tag 7\nexit\nroute-map T permit 10\n{t}exit\n");
+    let conf = " address-family ipv4 unicast\n  neighbor 10.0.0.11 route-map T in\n  neighbor 10.0.0.11 soft-reconfiguration inbound\n";
+    let (mut n, m) = start(&[11, 12], conf);
+    n.conf(&map(" set table 77\n"));
+    n.send(11, P, "path=65011");
+    nh(&mut n, 0, 11, true, true, 0);
+    let t = VrfId::table(77).0;
+    assert_eq!((m.get(t, P), m.get(0, P)), ("10.0.0.11@0 [20/0]".into(), "-".into()));
+    n.conf(&map(" no set table 77\n"));
+    assert_eq!((m.get(t, P), m.get(0, P)), ("-".into(), "10.0.0.11 [20/0]".into()));
+    n.conf(&map(" set table 78\n"));
+    assert_eq!((m.get(VrfId::table(78).0, P), m.get(0, P)), ("10.0.0.11@0 [20/0]".into(), "-".into()));
     n.finish();
 }
 

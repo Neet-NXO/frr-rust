@@ -112,23 +112,24 @@ fn push_fam(v: &mut Vec<u8>, f: Family) {
 }
 
 impl Open {
-    pub fn encode(&self) -> Vec<u8> {
+    /// Codes and values of the capabilities, in the order of the message.
+    pub fn capabilities(&self) -> Vec<(u8, Vec<u8>)> {
         let mut c = Vec::new();
         for f in &self.families {
             let (a, s) = f.afi_safi();
-            cap(&mut c, CAP_MP, &[(a >> 8) as u8, a as u8, 0, s]);
+            c.push((CAP_MP, vec![(a >> 8) as u8, a as u8, 0, s]));
         }
         if self.refresh {
-            cap(&mut c, CAP_REFRESH, &[]);
+            c.push((CAP_REFRESH, vec![]));
         }
         if self.enhanced_refresh {
-            cap(&mut c, CAP_ENHANCED_RR, &[]);
+            c.push((CAP_ENHANCED_RR, vec![]));
         }
         if self.as4 {
-            cap(&mut c, CAP_AS4, &self.asn.to_be_bytes());
+            c.push((CAP_AS4, self.asn.to_be_bytes().to_vec()));
         }
         if self.ext_msg {
-            cap(&mut c, CAP_EXT_MSG, &[]);
+            c.push((CAP_EXT_MSG, vec![]));
         }
         if !self.addpath.is_empty() {
             let mut v = vec![];
@@ -136,7 +137,7 @@ impl Open {
                 push_fam(&mut v, *f);
                 v.push(*r as u8 | (*s as u8) << 1);
             }
-            cap(&mut c, CAP_ADDPATH, &v);
+            c.push((CAP_ADDPATH, v));
         }
         if !self.enhe.is_empty() {
             let mut v = vec![];
@@ -146,14 +147,14 @@ impl Open {
                     v.extend_from_slice(&x.to_be_bytes());
                 }
             }
-            cap(&mut c, CAP_ENHE, &v);
+            c.push((CAP_ENHE, v));
         }
         for (f, r, s) in &self.orf {
             let (a, sa) = f.afi_safi();
-            cap(&mut c, CAP_ORF, &[(a >> 8) as u8, a as u8, 0, sa, 1, 64, *r as u8 | (*s as u8) << 1]);
+            c.push((CAP_ORF, vec![(a >> 8) as u8, a as u8, 0, sa, 1, 64, *r as u8 | (*s as u8) << 1]));
         }
         if let Some(r) = self.role {
-            cap(&mut c, CAP_ROLE, &[r as u8]);
+            c.push((CAP_ROLE, vec![r as u8]));
         }
         if let Some(g) = &self.gr {
             let w = (g.restarting as u16) << 15 | (g.notification as u16) << 14 | g.time & 0xfff;
@@ -162,7 +163,7 @@ impl Open {
                 push_fam(&mut v, *f);
                 v.push((*fw as u8) << 7);
             }
-            cap(&mut c, CAP_GR, &v);
+            c.push((CAP_GR, v));
         }
         if !self.llgr.is_empty() {
             let mut v = vec![];
@@ -171,25 +172,25 @@ impl Open {
                 v.push((*fw as u8) << 7);
                 v.extend_from_slice(&t.to_be_bytes()[1..]);
             }
-            cap(&mut c, CAP_LLGR, &v);
+            c.push((CAP_LLGR, v));
         }
         if let Some(h) = &self.hostname {
             let h = &h.as_bytes()[..h.len().min(64)];
             let mut v = vec![h.len() as u8];
             v.extend_from_slice(h);
             v.push(0);
-            cap(&mut c, CAP_FQDN, &v);
+            c.push((CAP_FQDN, v));
         }
         if self.link_local {
-            cap(&mut c, CAP_LINK_LOCAL, &[]);
+            c.push((CAP_LINK_LOCAL, vec![]));
         }
         if self.dynamic {
-            cap(&mut c, CAP_DYNAMIC, &[]);
+            c.push((CAP_DYNAMIC, vec![]));
         }
         if let Some((s, old)) = &self.version {
             let s = &s.as_bytes()[..s.len().min(64)];
             let v = if *old { [&[s.len() as u8], s].concat() } else { s.to_vec() };
-            cap(&mut c, CAP_VERSION, &v);
+            c.push((CAP_VERSION, v));
         }
         if !self.paths_limit.is_empty() {
             let mut v = vec![];
@@ -197,7 +198,15 @@ impl Open {
                 push_fam(&mut v, *f);
                 v.extend_from_slice(&n.to_be_bytes());
             }
-            cap(&mut c, CAP_PATHS_LIMIT, &v);
+            c.push((CAP_PATHS_LIMIT, v));
+        }
+        c
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut c = Vec::new();
+        for (code, v) in self.capabilities() {
+            cap(&mut c, code, &v);
         }
         if self.bare {
             c.clear();
@@ -271,6 +280,39 @@ impl Open {
             return Err(Notification::new(2, 2));
         }
         Ok(o)
+    }
+
+    /// A neighbour changed a capability during the session: what it sets
+    /// replaces what was there, for some of them by address family.
+    /// `false`: this one cannot change.
+    pub fn change(&mut self, set: bool, code: u8, v: &[u8]) -> bool {
+        let mut n = Open::default();
+        if n.capability(code, v).is_none() && set {
+            return true;
+        }
+        match code {
+            CAP_MP => {
+                self.families.retain(|f| !n.families.contains(f));
+                self.families.extend(n.families.iter().filter(|_| set));
+            }
+            CAP_ORF => {
+                self.orf.retain(|x| !n.orf.iter().any(|y| y.0 == x.0));
+                self.orf.extend(n.orf.iter().filter(|_| set));
+            }
+            CAP_PATHS_LIMIT => {
+                self.paths_limit.retain(|x| set && !n.paths_limit.iter().any(|y| y.0 == x.0));
+                self.paths_limit.extend(n.paths_limit.iter().filter(|_| set));
+            }
+            CAP_ENHE => self.enhe = if set { n.enhe } else { vec![] },
+            CAP_GR => self.gr = n.gr.filter(|_| set),
+            CAP_LLGR => self.llgr = if set { n.llgr } else { vec![] },
+            CAP_ROLE => self.role = n.role.filter(|_| set),
+            CAP_FQDN => self.hostname = n.hostname.filter(|_| set),
+            CAP_VERSION => self.version = n.version.filter(|_| set),
+            CAP_LINK_LOCAL => self.link_local = set,
+            _ => return false,
+        }
+        true
     }
 
     pub fn capability(&mut self, code: u8, v: &[u8]) -> Option<()> {

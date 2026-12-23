@@ -8,19 +8,19 @@ use std::fmt::Write;
 /// Before connection tracking puts fragments together.
 const PRIORITY: i32 = -450;
 
-fn set(r: &Ranges) -> String {
+fn set<T: PartialEq + std::fmt::Display>(r: &[(T, T)]) -> String {
     let v: Vec<String> = r.iter().map(|(a, b)| if a == b { a.to_string() } else { format!("{a}-{b}") }).collect();
     format!("{{ {} }}", v.join(", "))
 }
 
 /// Ranges sorted and merged; nft does not accept overlapping ones. Values above `max` go.
-fn tidy(r: &Ranges, max: u16) -> Ranges {
-    let mut v: Vec<(u16, u16)> = r.iter().filter(|(a, b)| a <= b && *a <= max).map(|(a, b)| (*a, *b.min(&max))).collect();
+fn tidy<T: Copy + Into<u32>>(r: &[(T, T)], max: u32) -> Vec<(u32, u32)> {
+    let mut v: Vec<(u32, u32)> = r.iter().map(|(a, b)| ((*a).into(), (*b).into())).filter(|(a, b)| a <= b && *a <= max).map(|(a, b)| (a, b.min(max))).collect();
     v.sort_unstable();
-    let mut out: Ranges = vec![];
+    let mut out: Vec<(u32, u32)> = vec![];
     for (a, b) in v {
         match out.last_mut() {
-            Some(l) if a as u32 <= l.1 as u32 + 1 => l.1 = l.1.max(b),
+            Some(l) if a <= l.1 + 1 => l.1 = l.1.max(b),
             _ => out.push((a, b)),
         }
     }
@@ -32,10 +32,11 @@ fn tidy(r: &Ranges, max: u16) -> Ranges {
 fn alternatives(m: &FlowMatch, v6: bool) -> Vec<String> {
     let ip = if v6 { "ip6" } else { "ip" };
     const PORTS: &str = "meta l4proto { 6, 17, 33, 132, 136 }";
-    let one = |field: &str, r: &Ranges, max: u16| {
+    let one = |field: &str, r: &Ranges, max: u32| {
         let r = tidy(r, max);
         if r.is_empty() { vec![] } else { vec![format!("{field} {}", set(&r))] }
     };
+    let bits = |what: &str, mask: &Ipv6Addr, value: &Ipv6Addr| if v6 { vec![format!("ip6 {what} & {mask} == {value}")] } else { vec![] };
     let prefix = |what: &str, p: &Prefix| match p {
         p if p.is_ipv6() != v6 => vec![],
         p if p.is_default() => vec![String::new()],
@@ -44,11 +45,17 @@ fn alternatives(m: &FlowMatch, v6: bool) -> Vec<String> {
     match m {
         FlowMatch::Destination(p) => prefix("daddr", p),
         FlowMatch::Source(p) => prefix("saddr", p),
+        FlowMatch::DestinationBits { mask, value } => bits("daddr", mask, value),
+        FlowMatch::SourceBits { mask, value } => bits("saddr", mask, value),
+        FlowMatch::FlowLabel(r) => match tidy(r, 0xfffff) {
+            r if r.is_empty() || !v6 => vec![],
+            r => vec![format!("ip6 flowlabel {}", set(&r))],
+        },
         FlowMatch::Protocol(r) => one("meta l4proto", r, 255),
-        FlowMatch::DestinationPort(r) => one(&format!("{PORTS} th dport"), r, u16::MAX),
-        FlowMatch::SourcePort(r) => one(&format!("{PORTS} th sport"), r, u16::MAX),
+        FlowMatch::DestinationPort(r) => one(&format!("{PORTS} th dport"), r, u16::MAX as u32),
+        FlowMatch::SourcePort(r) => one(&format!("{PORTS} th sport"), r, u16::MAX as u32),
         FlowMatch::Port(r) => {
-            let r = tidy(r, u16::MAX);
+            let r = tidy(r, u16::MAX as u32);
             if r.is_empty() {
                 return vec![];
             }
@@ -62,7 +69,7 @@ fn alternatives(m: &FlowMatch, v6: bool) -> Vec<String> {
             // As a number at its place in the header, for want of ranges of flags.
             one("meta l4proto 6 @th,104,8", &all, 255)
         }
-        FlowMatch::Length(r) => one("meta length", r, u16::MAX),
+        FlowMatch::Length(r) => one("meta length", r, u16::MAX as u32),
         FlowMatch::Dscp(r) => one(&format!("{ip} dscp"), r, 63),
         FlowMatch::Fragment(k) => {
             let one = |k: &FragmentKind| Some(match (v6, k) {
@@ -176,8 +183,8 @@ mod tests {
 
     #[test]
     fn ranges() {
-        assert_eq!(tidy(&vec![(10, 20), (5, 9), (15, 30), (40, 40), (300, 400)], 255), [(5, 30), (40, 40)]);
-        assert!(tidy(&vec![(9, 5)], 255).is_empty());
+        assert_eq!(tidy::<u16>(&[(10, 20), (5, 9), (15, 30), (40, 40), (300, 400)], 255), [(5, 30), (40, 40)]);
+        assert!(tidy::<u16>(&[(9, 5)], 255).is_empty());
     }
 
     #[test]
@@ -191,6 +198,8 @@ mod tests {
         let t = chains("x", 0, std::slice::from_ref(&r), &BTreeMap::new());
         assert!(t.contains("  drop\n") && t.contains("iifname { \"eth0\" } ip daddr") && t.contains("ip daddr 10.0.0.0/8 meta l4proto { 6, 17, 33, 132, 136 } th dport { 80 } meta l4proto 6 @th,104,8 { 2-3, 6-7,"), "{t}");
         assert_eq!(t.matches("jump x_0").count(), 2);
+        let r6 = FlowRule { ipv6: true, matches: vec![FlowMatch::DestinationBits { mask: "0:ff::".parse().unwrap(), value: "0:12::".parse().unwrap() }, FlowMatch::FlowLabel(vec![(3, 5), (6, 0xffffff)])], ..r.clone() };
+        assert!(chains("x", 0, &[r6], &BTreeMap::new()).contains("ip6 daddr & 0:ff:: == 0:12:: ip6 flowlabel { 3-1048575 }"));
         // An impossible condition: no rule rather than one that matches everything.
         let r = FlowRule { matches: vec![FlowMatch::Length(vec![])], ..r };
         assert!(!chains("x", 0, &[r], &BTreeMap::new()).contains("jump"));

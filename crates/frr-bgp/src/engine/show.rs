@@ -133,6 +133,8 @@ impl Engine {
                 let r = if t[1] == "ip" { r.get(1..).unwrap_or(&[]) } else { r };
                 self.clear(r)
             }
+            ["clear", "evpn", "dup-addr", ref r @ ..] => self.dup_clear(r),
+            ["show", "evpn", w @ ("mac" | "arp-cache"), ref r @ .., "duplicate"] => self.dup_show(w == "mac", r, js),
             _ => "% Unknown command\n".into(),
         }
     }

@@ -333,7 +333,7 @@ impl Engine {
                     self.detail(o, j, F, tab, *d, p, &r);
                 } else {
                     let internal = p.peer != LOCAL && self.peer(p.peer).kind == PeerKind::Ibgp;
-                    self.short(o, F, &Self::status(p, &r, internal, 0), if i == 0 { &name } else { "" }, &self.store.get(p.attr).attrs);
+                    self.short(o, F, &Self::status(p, &r, internal, 0), if i == 0 { &name } else { "" }, &self.store.get(p.attr).attrs, self.peers.get(p.peer as usize).and_then(Option::as_ref));
                 }
             }
             if let Some(m) = m.as_deref_mut() {
@@ -425,7 +425,11 @@ impl Engine {
             for (k, v) in [("advertiseGatewayMacip", "n/a".into()), ("advertiseSviMacIp", "n/a".into()), ("advertisePip", on(pip).to_string())] {
                 put(k, v.into());
             }
-            put("sysMac", nlri::octets(&mac).into());
+            let c = self.evpn_l3(vni).map(|(x, _)| &self.insts[x].conf.evpn);
+            let svi = self.evpn.vnis.get(&vni).and_then(|v| v.router_mac);
+            let sys = c.map(|c| self.system_address(self.evpn.inst.unwrap_or(0), c, svi));
+            put("sysIP", sys.map(|s| s.0.to_string()).into());
+            put("sysMac", sys.map(|s| nlri::octets(&s.1)).into());
             put("rmac", nlri::octets(&mac).into());
         } else {
             let c = self.evpn.inst.map(|j| &self.insts[j].conf.evpn);
@@ -457,7 +461,7 @@ impl Engine {
         }
         let _ = writeln!(o, "  MAC-VRF Site-of-Origin: {}\n  Advertise-gw-macip : {}\n  Advertise-svi-macip : {}", i.soo, s("advertiseGatewayMacip"), s("advertiseSviMacIp"));
         let _ = if i.l3 {
-            writeln!(o, "  Advertise-pip: {}\n  System-IP: {}\n  System-MAC: {}\n  Router-MAC: {}", if s("advertisePip") == "Enabled" { "Yes" } else { "No" }, s("originatorIp"), s("sysMac"), s("rmac"))
+            writeln!(o, "  Advertise-pip: {}\n  System-IP: {}\n  System-MAC: {}\n  Router-MAC: {}", if s("advertisePip") == "Enabled" { "Yes" } else { "No" }, s("sysIP"), s("sysMac"), s("rmac"))
         } else {
             writeln!(o, "  SVI interface : {}", s("sviInterface"))
         };

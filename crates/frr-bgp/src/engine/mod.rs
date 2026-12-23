@@ -14,6 +14,7 @@ mod labels;
 mod local;
 pub mod ls;
 mod monitor;
+mod capabilities;
 mod rejoin;
 pub mod show;
 mod show_misc;
@@ -82,6 +83,8 @@ pub struct Outbox {
     pub tx: tokio::sync::mpsc::UnboundedSender<Out>,
     /// Bytes queued and not yet handed to the kernel.
     pub queued: Arc<AtomicUsize>,
+    /// The families to accept routes for.
+    pub families: Arc<std::sync::Mutex<Vec<Family>>>,
 }
 
 impl Outbox {
@@ -171,7 +174,8 @@ pub enum Event {
     /// ORF received: (family, defer, entries).
     Orf { peer: PeerId, epoch: u32, family: Family, entries: Vec<OrfOp> },
     /// CAPABILITY message: (set, code, value).
-    Capability { peer: PeerId, epoch: u32, caps: Vec<(bool, u8, Vec<u8>)> },
+    /// `done` is dropped when the change is in effect.
+    Capability { peer: PeerId, epoch: u32, caps: Vec<(bool, u8, Vec<u8>)>, done: tokio::sync::oneshot::Sender<()> },
     /// A paused session has room again.
     Drained,
     /// Connection from an address inside a listen range.
@@ -207,6 +211,8 @@ pub enum OrfOp {
 pub enum Ctl {
     Start { peer: PeerId, conf: Box<PeerConf>, sess: Box<SessionConf>, stats: Arc<Stats> },
     Stop { peer: PeerId, why: Notification, remove: bool },
+    /// For the next session with this neighbour.
+    Update { peer: PeerId, conf: Box<(PeerConf, SessionConf)> },
     /// Accept connections in a VRF, or stop doing so.
     Listen { vrf: Option<String>, on: bool },
     /// Use these RPKI cache servers in a VRF from now on. `run` is part of
@@ -280,6 +286,8 @@ pub struct Peer {
     pub id: PeerId,
     pub inst: usize,
     pub conf: PeerConf,
+    /// What its session was started with.
+    given: Option<Box<(PeerConf, SessionConf)>>,
     pub names: Arc<PeerNames>,
     /// The neighbour's address, with the interface if it is link-local.
     /// `None` until it is known.
@@ -327,6 +335,10 @@ impl Peer {
             router_id: self.remote_id,
             addr: self.ip(),
         }
+    }
+    /// What it calls itself.
+    fn hostname(&self) -> Option<&str> {
+        self.sess.as_ref()?.neg.hostname.as_deref()
     }
     /// Its address, or what stands for it.
     fn ip(&self) -> IpAddr {
@@ -410,16 +422,26 @@ pub struct Nexthops {
     map: HashMap<(u16, IpAddr), u32>,
 }
 
+/// What the RIB gets for a route, and the table if it is not that of the VRF (`set table`).
+type Fib = (RouteAttrs, u32);
+
 /// Next hop sets given to the RIB, shared and numbered (0 = none).
 #[derive(Default)]
 struct FibSets {
-    list: Vec<(Option<RouteAttrs>, u32)>,
-    map: HashMap<RouteAttrs, u32>,
+    list: Vec<(Option<Fib>, u32)>,
+    map: HashMap<Fib, u32>,
     free: Vec<u32>,
 }
 
 impl FibSets {
-    fn get(&mut self, a: RouteAttrs) -> u32 {
+    /// Where a route with this set goes.
+    fn target(&self, i: u32, vrf: VrfId) -> VrfId {
+        match self.list[i as usize].0 {
+            Some((_, t)) if t != 0 => VrfId::table(t),
+            _ => vrf,
+        }
+    }
+    fn get(&mut self, a: Fib) -> u32 {
         if let Some(&i) = self.map.get(&a) {
             return i;
         }
@@ -469,7 +491,8 @@ pub struct Tab {
     /// what changed.
     watch: u8,
     log: Vec<monitor::Change>,
-    fib_batch: Option<(RouteBatch, HashMap<u32, rib_api::AttrsRef>)>,
+    /// To be sent, by [`RouteBatch::vrf`]. Almost always one.
+    fib_batch: Vec<(RouteBatch, HashMap<u32, rib_api::AttrsRef>)>,
     pub version: u64,
 }
 
@@ -496,7 +519,7 @@ pub struct Inst {
     /// Some route had a link bandwidth.
     saw_bandwidth: bool,
     /// Installed routes, advertised after `fib_delay`.
-    fib_wait: std::collections::VecDeque<(Instant, Family, Vec<Prefix>)>,
+    fib_wait: std::collections::VecDeque<(Instant, Family, VrfId, Vec<Prefix>)>,
     /// By which the RIB knows packets for this VRF: IPv4 and IPv6 routes.
     vpn_label: [Option<vpn::VrfLabel>; 2],
     pub(self) stats: snmp::VrfStats,
@@ -517,7 +540,7 @@ pub struct Engine {
     by_addr: HashMap<(usize, IpAddr), PeerId>,
     rib: Option<Arc<dyn RibClient>>,
     bfd: Option<Box<dyn bfd_api::BfdClient>>,
-    fib_tx: Option<Sender<RouteBatch>>,
+    fib_tx: Option<Sender<rejoin::Fib>>,
     fibs: FibSets,
     labels: labels::Pool,
     /// Interface index -> (name, vrf, addresses).
@@ -542,6 +565,7 @@ pub struct Engine {
     pub ls: ls::State,
     snmp: snmp::State,
     rejoin: rejoin::Rejoin,
+    left: rejoin::Left,
     spawn: Spawn,
 }
 
@@ -607,6 +631,7 @@ impl Engine {
             ls: Default::default(),
             snmp: Default::default(),
             rejoin: Default::default(),
+            left: Default::default(),
             spawn: spawn.clone(),
         };
         (e, Handle { tx, ctl: ctl_rx })
@@ -686,7 +711,7 @@ impl Engine {
                     self.orf(peer, family, entries);
                 }
             }
-            Event::Capability { peer, epoch, caps } => {
+            Event::Capability { peer, epoch, caps, done: _done } => {
                 if self.peers[peer as usize].as_ref().is_some_and(|p| p.epoch == epoch && p.sess.is_some()) {
                     self.capabilities(peer, caps);
                 }
@@ -766,7 +791,7 @@ impl Engine {
                 labels: None,
                 watch,
                 log: vec![],
-                fib_batch: None,
+                fib_batch: vec![],
                 version: 0,
             }));
         }
@@ -903,6 +928,7 @@ impl Engine {
             self.revalidate(&v);
         }
         self.monitor_configure();
+        self.update_sessions();
         self.regroup(&changed);
         self.vrf_check(None, 0);
         self.mark();
@@ -1001,7 +1027,8 @@ impl Engine {
                             self.bfd_register(id, Some(a));
                         }
                     }
-                    if all || old.session_differs(c) {
+                    let told = !all && old.only_capabilities_differ(c) && self.changes_capabilities(id);
+                    if all || old.session_differs(c) && !told {
                         self.held_clear(id);
                         self.restart_peer(id, Notification::cease(6, ""));
                         continue;
@@ -1058,6 +1085,7 @@ impl Engine {
             iface: None,
             reach: None,
             conf: c,
+            given: None,
             remote_id: [0; 4],
             count: Default::default(),
             stats: Arc::default(),
@@ -1098,8 +1126,9 @@ impl Engine {
         let p = self.peer(id);
         // `find_neighbours` starts the session.
         let Some(addr) = p.addr else { return };
-        let sess = Box::new(self.session_conf(p.inst, &p.conf, p.kind));
-        let _ = self.ctl.send(Ctl::Start { peer: id, conf: Box::new(PeerConf { addr, ..p.conf.clone() }), sess, stats: p.stats.clone() });
+        let conf = Box::new((PeerConf { addr, ..p.conf.clone() }, self.session_conf(p.inst, &p.conf, p.kind)));
+        let _ = self.ctl.send(Ctl::Start { peer: id, conf: Box::new(conf.0.clone()), sess: Box::new(conf.1.clone()), stats: p.stats.clone() });
+        self.peer_mut(id).given = Some(conf);
     }
 
     /// Address of a neighbour that is configured by interface, or whose
@@ -1166,6 +1195,7 @@ impl Engine {
             None => why,
         };
         let _ = self.ctl.send(Ctl::Stop { peer: id, why, remove: false });
+        self.peer_mut(id).given = None;
         self.start_peer(id);
     }
 
@@ -1286,49 +1316,6 @@ impl Engine {
         }
         if let Some((s, _)) = x.conf.max_med_startup {
             x.max_med_until = after(s);
-        }
-    }
-
-    /// A neighbour changed its capabilities during the session. What only
-    /// concerns display is taken over; the rest needs a new negotiation.
-    fn capabilities(&mut self, id: PeerId, caps: Vec<(bool, u8, Vec<u8>)>) {
-        use crate::wire::open::{Open, CAP_FQDN, CAP_VERSION};
-        for (set, code, v) in caps {
-            let mut o = Open::default();
-            if set && o.capability(code, &v).is_none() {
-                continue;
-            }
-            let Some(s) = self.peer_mut(id).sess.as_mut() else { return };
-            match code {
-                CAP_FQDN => s.neg.hostname = o.hostname,
-                CAP_VERSION => s.neg.version = o.version.map(|v| v.0),
-                _ => return self.restart_peer(id, Notification::cease(6, "")),
-            }
-        }
-    }
-
-    /// Tell a neighbour our name and version again (`clear bgp ... capabilities`).
-    fn send_capabilities(&self, id: PeerId) {
-        use crate::wire::open::{Open, CAP_FQDN, CAP_VERSION};
-        let Some(s) = &self.peer(id).sess else { return };
-        let (Ok(ours), Ok(theirs)) = (Open::decode(&s.neg.opens.0), Open::decode(&s.neg.opens.1)) else { return };
-        if !ours.dynamic || !theirs.dynamic {
-            return;
-        }
-        let mut m = wire::begin(wire::MSG_CAPABILITY);
-        if let Some(h) = &ours.hostname {
-            m.extend_from_slice(&[0, CAP_FQDN, h.len() as u8 + 2, h.len() as u8]);
-            m.extend_from_slice(h.as_bytes());
-            m.push(0);
-        }
-        if let Some((v, old)) = &ours.version {
-            m.extend_from_slice(&[0, CAP_VERSION, v.len() as u8 + *old as u8]);
-            m.extend((*old).then_some(v.len() as u8));
-            m.extend_from_slice(v.as_bytes());
-        }
-        if m.len() > wire::HEADER_LEN {
-            wire::finish(&mut m, 0);
-            s.out.send(Out::Own(m));
         }
     }
 
@@ -1719,7 +1706,7 @@ impl Engine {
             }
             RibEvent::FibResult { vrf, installed, .. } => {
                 for i in 0..self.insts.len() {
-                    if self.insts[i].vrf != vrf || !self.insts[i].conf.suppress_fib_pending {
+                    if self.insts[i].vrf != vrf && vrf.as_table().is_none() || !self.insts[i].conf.suppress_fib_pending {
                         continue;
                     }
                     let due = Instant::now() + Duration::from_millis(self.insts[i].conf.fib_delay as u64);
@@ -1727,7 +1714,7 @@ impl Engine {
                         let list: Vec<Prefix> =
                             installed.iter().filter(|p| p.is_ipv6() == v6).filter_map(|p| Prefix::new(p.addr(), p.len())).collect();
                         if !list.is_empty() {
-                            self.insts[i].fib_wait.push_back((due, f, list));
+                            self.insts[i].fib_wait.push_back((due, f, vrf, list));
                         }
                     }
                 }
@@ -1748,7 +1735,9 @@ impl Engine {
 
     /// An interface appeared, changed or went away.
     fn link_changed(&mut self, ifindex: u32) {
-        if self.evpn.vnis.values().any(|v| v.svi == ifindex) {
+        // Or one on top of it.
+        let on_top = self.ifaces.get(&ifindex).is_none_or(|i| i.kind == "macvlan");
+        if self.evpn.vnis.values().any(|v| v.svi == ifindex || on_top) {
             self.evpn.stale = true;
             self.mark();
         }
@@ -1779,14 +1768,29 @@ impl Engine {
 
     /// The RIB dropped all routes of this VRF.
     fn forget_fib(&mut self, i: usize) {
-        for tab in self.insts[i].tabs.iter_mut().flatten() {
+        let vrf = self.insts[i].vrf;
+        // Those that are in a table of their own are still there.
+        let mut left: Vec<RouteBatch> = vec![];
+        for (f, tab) in FAMILIES.into_iter().zip(&mut self.insts[i].tabs) {
+            let Some(tab) = tab else { continue };
             for d in 0..tab.t.slots() as u32 {
                 let x = tab.t.dest_mut(d);
                 if x.fib != 0 {
+                    let t = self.fibs.target(x.fib, vrf);
                     self.fibs.release(x.fib);
                     x.fib = 0;
+                    if let (Some(_), Some(p)) = (t.as_table(), tab.t.key(d).prefix(f)) {
+                        let n = left.iter().position(|b| b.vrf == t).unwrap_or_else(|| {
+                            left.push(RouteBatch::new(t));
+                            left.len() - 1
+                        });
+                        left[n].withdraw(rib_api::Prefix::new(p.addr, p.len));
+                    }
                 }
             }
+        }
+        for b in left {
+            self.submit(b);
         }
     }
 
@@ -1838,12 +1842,12 @@ impl Engine {
         let mut hit = false;
         for x in &mut self.insts {
             while x.fib_wait.front().is_some_and(|w| w.0 <= now) {
-                let (_, f, list) = x.fib_wait.pop_front().unwrap();
+                let (_, f, vrf, list) = x.fib_wait.pop_front().unwrap();
                 let Some(tab) = x.tabs[f as usize].as_mut() else { continue };
                 for q in list {
                     let Some(d) = tab.t.find_prefix(&q) else { continue };
                     let e = tab.t.dest_mut(d);
-                    if e.flags & D_INSTALLED == 0 && e.fib != 0 {
+                    if e.flags & D_INSTALLED == 0 && e.fib != 0 && self.fibs.target(e.fib, x.vrf) == vrf {
                         e.flags |= D_INSTALLED;
                         tab.advertise(d);
                         hit = true;
@@ -2155,10 +2159,8 @@ impl Engine {
             }
         }
         self.send_labels();
-        if let (Some(tx), Some((b, _))) = (&self.fib_tx, tab.fib_batch.take()) {
-            if !b.is_empty() {
-                let _ = tx.send(b);
-            }
+        for (b, _) in tab.fib_batch.drain(..) {
+            self.submit(b);
         }
         self.insts[i].tabs[f as usize] = Some(tab);
         if vpn_src {
@@ -2191,6 +2193,8 @@ impl Engine {
         if new == old {
             return;
         }
+        let vrf = inst.vrf;
+        let (from, to) = (self.fibs.target(old, vrf), self.fibs.target(new, vrf));
         if new != 0 {
             self.fibs.retain(new);
         }
@@ -2204,35 +2208,44 @@ impl Engine {
         }
         let Some(p) = tab.t.key(d).prefix(f) else { return };
         let q = rib_api::Prefix::new(p.addr, p.len);
-        let vrf = inst.vrf;
         if debug::on(debug::ZEBRA) && debug::prefix(debug::ZEBRA, &p) {
-            let what = if new == 0 { "withdraw".into() } else { format!("install, attributes {:?}", self.fibs.list[new as usize].0) };
+            let what = if new == 0 { "withdraw".into() } else { format!("install, attributes {:?}", self.fibs.list[new as usize].0.as_ref().map(|a| &a.0)) };
             module_api::debug!("zebra: {p} VRF {}: {what}", vrf.0);
         }
-        let (b, refs) = tab.fib_batch.get_or_insert_with(|| (RouteBatch::with_capacity(vrf, 4096), HashMap::new()));
-        if new == 0 {
-            b.withdraw(q);
-        } else {
-            let list = &self.fibs.list;
-            let r = *refs.entry(new).or_insert_with(|| b.attrs(list[new as usize].0.clone().unwrap()));
-            b.add(q, r);
-        }
-        if b.len() >= 8192 {
-            let (b, _) = tab.fib_batch.take().unwrap();
-            if let Some(tx) = &self.fib_tx {
-                let _ = tx.send(b);
+        for t in [Some(from).filter(|t| old != 0 && (new == 0 || *t != to)), Some(to).filter(|_| new != 0)].into_iter().flatten() {
+            let n = tab.fib_batch.iter().position(|b| b.0.vrf == t).unwrap_or_else(|| {
+                tab.fib_batch.push((RouteBatch::with_capacity(t, 4096), HashMap::new()));
+                tab.fib_batch.len() - 1
+            });
+            let (b, refs) = &mut tab.fib_batch[n];
+            if new == 0 || t != to {
+                b.withdraw(q);
+            } else {
+                let list = &self.fibs.list;
+                let r = *refs.entry(new).or_insert_with(|| b.attrs(list[new as usize].0.clone().expect("in use").0));
+                b.add(q, r);
+            }
+            if b.len() >= 8192 {
+                let (b, _) = tab.fib_batch.swap_remove(n);
+                self.submit(b);
             }
         }
     }
 
-    fn route_attrs(&self, i: usize, f: Family, tab: &Tab, d: DestId, b: &Path) -> Option<RouteAttrs> {
+    fn submit(&self, b: RouteBatch) {
+        if let Some(tx) = self.fib_tx.as_ref().filter(|_| !b.is_empty()) {
+            let _ = tx.send(rejoin::Fib::Routes(b));
+        }
+    }
+
+    fn route_attrs(&self, i: usize, f: Family, tab: &Tab, d: DestId, b: &Path) -> Option<Fib> {
         let conf = &self.insts[i].conf;
         let af = &conf.af[f as usize];
         let e = self.store.get(b.attr);
         if b.peer == LOCAL {
             // Networks and redistributed routes are in the RIB already.
             if b.path_id == PID_AGGREGATE {
-                return Some(RouteAttrs::new(NextHopGroup::new(vec![NextHop::blackhole()], false), af.distance.map_or(200, |x| x.2)));
+                return Some((RouteAttrs::new(NextHopGroup::new(vec![NextHop::blackhole()], false), af.distance.map_or(200, |x| x.2)), 0));
             }
             if b.path_id < PID_IMPORT {
                 return None;
@@ -2297,10 +2310,16 @@ impl Engine {
         if hops.len() > 1 && a.x().overlay.is_none() {
             self.weigh(conf.bandwidth, tab, d, b, &mut hops);
         }
+        let table = a.x().table;
+        if table != 0 {
+            for h in &mut hops {
+                h.vrf = h.vrf.or(Some(self.insts[i].vrf));
+            }
+        }
         let mut r = RouteAttrs::new(NextHopGroup::new(hops, multihop), dist);
         r.metric = if a.has(attr::F_MED) { a.med } else { 0 };
         r.tag = a.x().tag;
-        Some(r)
+        Some((r, table))
     }
 
     /// Weighted ECMP by link bandwidth, or by the number of nodes behind each
@@ -2428,6 +2447,7 @@ impl Engine {
                 self.regroup(&Changes::default());
             }
         }
+        self.left_tick();
         self.damp_tick();
         self.monitor_tick();
         self.conditional_tick();

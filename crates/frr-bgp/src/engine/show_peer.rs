@@ -160,7 +160,7 @@ impl Engine {
                 let size = peers.len() * std::mem::size_of::<Peer>();
                 let _ = writeln!(o, "BGP table version {ver}\nRIB entries {n}, using {} of memory\nPeers {}, using {} of memory", bytes(mem), peers.len(), bytes(size));
             }
-            let width = peers.iter().map(|p| p.name().len()).max().unwrap_or(0).max(15);
+            let width = peers.iter().map(|p| self.shown(p).len()).max().unwrap_or(0).max(15);
             let failed = k.up == Some(false);
             let _ = if failed {
                 writeln!(o, "\n{:<width$} EstdCnt DropCnt ResetTime Reason", "Neighbor")
@@ -208,10 +208,10 @@ impl Engine {
                     m.insert(p.name(), j);
                 } else if failed {
                     let at = p.reset_at.map_or("never".into(), |t| uptime(t.elapsed().as_secs()));
-                    let _ = writeln!(o, "{:<width$} {:>7} {:>7} {at:>9} {}", p.name(), p.ups, p.flaps, self.reset_reason(p));
+                    let _ = writeln!(o, "{:<width$} {:>7} {:>7} {at:>9} {}", self.shown(p), p.ups, p.flaps, self.reset_reason(p));
                 } else {
                     let las = if k.wide { format!(" {:>10}", self.asn(self.local_as(p))) } else { String::new() };
-                    let name = format!("{}{}", if p.conf.dynamic { "*" } else { "" }, p.name());
+                    let name = format!("{}{}", if p.conf.dynamic { "*" } else { "" }, self.shown(p));
                     let _ = writeln!(o, "{name:<width$} 4 {:>10}{las} {mi:>9} {mo:>9} {v:>8} {:>4} {q:>4} {since:>8} {st:>12} {sent:>8} {desc}", self.asn(p.remote_as), 0);
                 }
             }
@@ -289,7 +289,7 @@ impl Engine {
     }
 
     /// The OPEN messages of the session: ours and theirs.
-    fn opens(p: &Peer) -> Option<(Open, Open)> {
+    pub(super) fn opens(p: &Peer) -> Option<(Open, Open)> {
         let o = &p.sess.as_ref()?.neg.opens;
         Some((Open::decode(&o.0).ok()?, Open::decode(&o.1).ok()?))
     }
@@ -482,6 +482,13 @@ impl Engine {
         self.nhs.map.get(&(p.inst as u16, p.ip())).map_or(p.kind != PeerKind::Ibgp, |&n| self.nhs.list[n as usize].connected)
     }
 
+    /// Capability to send and to receive route filters: advertised, received.
+    fn orf_modes(p: &Peer, f: Family) -> [(&'static str, bool, bool); 2] {
+        let (a, b) = Self::opens(p).unwrap_or_default();
+        let has = |o: &Open, send: bool| o.orf.iter().any(|x| x.0 == f && if send { x.2 } else { x.1 });
+        [("Send", has(&a, true), has(&b, true)), ("Receive", has(&a, false), has(&b, false))]
+    }
+
     fn family_text(&self, o: &mut String, p: &Peer, f: Family) {
         let Some(a) = p.af(f) else { return };
         let _ = writeln!(o, " For address family: {}", title(f));
@@ -498,6 +505,12 @@ impl Engine {
                 let _ = writeln!(o, "  {s}");
             }
         };
+        let modes: Vec<_> = Self::orf_modes(p, f).into_iter().filter(|m| m.1 || m.2).collect();
+        line(!modes.is_empty(), "AF-dependant capabilities:");
+        line(!modes.is_empty(), "  Outbound Route Filter (ORF) type (64) Prefix-list:");
+        for (name, adv, rcv) in modes {
+            line(true, &format!("    {name}-mode: {}{}{}", if adv { "advertised" } else { "" }, if adv && rcv { ", " } else { "" }, if rcv { "received" } else { "" }));
+        }
         if let Some(l) = &p.orf[f as usize] {
             line(true, &format!("Outbound Route Filter (ORF): received ({} entries)", l.0.len()));
         }
@@ -752,6 +765,16 @@ impl Engine {
             put("updateGroupId", (*n).into());
             put("subGroupId", (*n).into());
             put("packetQueueLength", 0.into());
+        }
+        let modes = Self::orf_modes(p, f);
+        if modes.iter().any(|m| m.1 || m.2) {
+            let text = |a: bool, r: bool| match (a, r) {
+                (true, true) => "advertisedAndReceived",
+                (true, _) => "advertised",
+                _ => "received",
+            };
+            let l: Map<String, Value> = modes.iter().zip(["sendMode", "recvMode"]).filter(|(m, _)| m.1 || m.2).map(|(m, k)| (k.into(), text(m.1, m.2).into())).collect();
+            put("afDependentCap", json!({ "orfType": 64, "orfPrefixList": l }));
         }
         if let Some(l) = &p.orf[f as usize] {
             put("orfRecvdCounter", l.0.len().into());

@@ -1320,6 +1320,15 @@ fn flowspec() {
         FlowRule { ipv6: false, matches: vec![FlowMatch::TcpFlags(vec![(0x12, 0x02)])], actions: FlowActions::default(), interfaces: vec![] },
         FlowRule { ipv6: false, matches: vec![FlowMatch::Fragment(vec![FragmentKind::DontFragment, FragmentKind::IsFragment, FragmentKind::First, FragmentKind::Last])], actions: FlowActions { continue_: true, ..Default::default() }, interfaces: vec![] },
         FlowRule { ipv6: true, matches: vec![FlowMatch::IcmpType(vec![(128, 129)]), FlowMatch::Fragment(vec![FragmentKind::IsFragment, FragmentKind::First, FragmentKind::Last])], actions: FlowActions::default(), interfaces: vec![] },
+        FlowRule {
+            ipv6: true,
+            matches: vec![
+                FlowMatch::DestinationBits { mask: "0:ff::".parse().unwrap(), value: "0:12::".parse().unwrap() }, FlowMatch::SourceBits { mask: "::7f".parse().unwrap(), value: "::5".parse().unwrap() },
+                FlowMatch::FlowLabel(vec![(5, 9), (0xffff0, 0xfffff)]),
+            ],
+            actions: FlowActions::default(),
+            interfaces: vec![],
+        },
     ]).unwrap();
     reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5002");
     reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5000");
@@ -1608,6 +1617,47 @@ fn protodown_outlives_its_owner() {
     let (c, _e) = client(&h, Proto::Vrrp);
     c.set_protodown(i, false).unwrap();
     eventually("up", || !down());
+}
+
+/// As with `set table` in a route map of BGP.
+#[test]
+fn routes_in_other_tables() {
+    if !isolate() {
+        return;
+    }
+    let (z, h) = start();
+    conf(&h, TWO_LINKS);
+    let (c, _e) = client(&h, Proto::Bgp);
+    let set = |table: u32, on: bool| {
+        let mut b = RouteBatch::new(VrfId::table(table));
+        if on {
+            let n = NextHop { vrf: Some(VrfId::DEFAULT), ..NextHop::gateway("10.0.1.2".parse().unwrap()) };
+            let a = b.attrs(RouteAttrs::new(NextHopGroup::new(vec![n], true), 20));
+            b.add(p("20.0.0.0/8"), a);
+        } else {
+            b.withdraw(p("20.0.0.0/8"));
+        }
+        c.submit(b).unwrap();
+    };
+    let shown = |t: u32| ip(&format!("route show table {t} 20.0.0.0/8"));
+    set(77, true);
+    set(254, true);
+    eventually("in table 77", || shown(77).contains("via 10.0.1.2 dev a0"));
+    eventually("in the main table", || shown(254).contains("via 10.0.1.2 dev a0"));
+    assert!(h.run("show ip route table 77").unwrap().contains("20.0.0.0/8"));
+    assert!(h.run("show ip route table 78").is_err());
+    set(254, false);
+    eventually("only in table 77", || shown(254).is_empty() && !shown(77).is_empty());
+    // Someone else deletes it.
+    ip("route del table 77 20.0.0.0/8");
+    eventually("put back", || shown(77).contains("via"));
+    conf(&h, "interface a0\n shutdown");
+    eventually("without its next hop", || shown(77).is_empty());
+    conf(&h, "interface a0\n no shutdown");
+    eventually("again", || shown(77).contains("via"));
+    drop(c);
+    eventually("gone with the client", || shown(77).is_empty());
+    drop(z);
 }
 
 #[test]

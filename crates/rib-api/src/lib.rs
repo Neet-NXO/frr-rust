@@ -36,6 +36,17 @@ pub struct VrfId(pub u32);
 
 impl VrfId {
     pub const DEFAULT: VrfId = VrfId(0);
+    const TABLE: u32 = 1 << 31;
+
+    /// For [`RibClient::submit`]: the kernel's routing table `t`, whether or not
+    /// it belongs to a VRF. Next hops there must name the VRF they are in.
+    pub fn table(t: u32) -> VrfId {
+        VrfId(Self::TABLE | t)
+    }
+    /// The number that [`VrfId::table`] was given.
+    pub fn as_table(self) -> Option<u32> {
+        (self.0 & Self::TABLE != 0).then_some(self.0 & !Self::TABLE)
+    }
 }
 
 /// An IP prefix. Host bits are always zero.
@@ -636,6 +647,11 @@ pub enum FlowMatch {
     Length(Ranges),
     Dscp(Ranges),
     Fragment(Vec<FragmentKind>),
+    /// IPv6: the address and `mask` must be `value`.
+    DestinationBits { mask: Ipv6Addr, value: Ipv6Addr },
+    SourceBits { mask: Ipv6Addr, value: Ipv6Addr },
+    /// Of IPv6.
+    FlowLabel(Vec<(u32, u32)>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

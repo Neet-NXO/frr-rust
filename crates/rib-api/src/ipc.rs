@@ -159,6 +159,7 @@ wire_enum! {
     FlowMatch {
         0 => Destination(p), 1 => Source(p), 2 => Protocol(r), 3 => Port(r), 4 => DestinationPort(r), 5 => SourcePort(r),
         6 => IcmpType(r), 7 => IcmpCode(r), 8 => TcpFlags(f), 9 => Length(r), 10 => Dscp(r), 11 => Fragment(f),
+        12 => DestinationBits { mask, value }, 13 => SourceBits { mask, value }, 14 => FlowLabel(l),
     }
     FragmentKind { 0 => DontFragment, 1 => IsFragment, 2 => First, 3 => Last, 4 => NotFragment }
     RibEvent {
@@ -537,6 +538,7 @@ mod tests {
             matches: vec![
                 FlowMatch::Destination("fc00::/7".parse().unwrap()), FlowMatch::Protocol(vec![(6, 6), (17, 20)]), FlowMatch::TcpFlags(vec![(2, 2)]),
                 FlowMatch::Fragment(vec![FragmentKind::First, FragmentKind::NotFragment]),
+                FlowMatch::SourceBits { mask: "0:ff::".parse().unwrap(), value: "0:12::".parse().unwrap() }, FlowMatch::FlowLabel(vec![(1, 0xfffff)]),
             ],
             actions: FlowActions { rate_bytes: Some(u64::MAX), set_dscp: Some(46), continue_: true, ..Default::default() },
             interfaces: vec!["eth0".into()],

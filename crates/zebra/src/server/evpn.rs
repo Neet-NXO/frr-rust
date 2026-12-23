@@ -12,9 +12,6 @@ use std::fmt::Write;
 
 /// Neighbor states with a usable MAC address.
 const VALID: u16 = libc::NUD_REACHABLE | libc::NUD_STALE | libc::NUD_DELAY | libc::NUD_PROBE | libc::NUD_PERMANENT | libc::NUD_NOARP;
-/// So many moves within the time are suspicious: an address in use twice, or a loop.
-const MOVES: u32 = 5;
-const MOVE_TIME: Duration = Duration::from_secs(180);
 
 /// VNI, MAC address, and IP address if it is about that as well.
 pub(super) type HostKey = (u32, Mac, Option<IpAddr>);
@@ -67,7 +64,6 @@ pub(super) struct Evpn {
     pub(super) vxlan_groups: Vec<(IpAddr, IpAddr)>,
     /// (VNI, IP, MAC) of remote entries.
     remote_ips: BTreeSet<(u32, IpAddr, Mac)>,
-    moves: HashMap<(u32, Mac), (Instant, u32)>,
 
     port_vlans: BTreeMap<u32, Vec<(u16, bool)>>,
     pub vlans_dirty: bool,
@@ -332,9 +328,6 @@ impl Server {
             h.ips.insert(ip, self.evpn.neigh[&(svi, ip)].1);
         }
         self.evpn.hosts.insert((vni, mac), h);
-        if remote.is_some() {
-            self.count_move(vni, mac);
-        }
         // Its remote entries are out of date: let the kernel find out itself. One on
         // the port itself is what the kernel has just told us about.
         if self.evpn.fdb_set.get(&(vni, mac)).is_some_and(|e| e.to == FdbDest::Local && e.port == port) {
@@ -411,21 +404,6 @@ impl Server {
         }
     }
 
-    fn count_move(&mut self, vni: u32, mac: Mac) {
-        let t = now();
-        let e = self.evpn.moves.entry((vni, mac)).or_insert((t, 0));
-        if t - e.0 > MOVE_TIME {
-            *e = (t, 0);
-        }
-        e.1 += 1;
-        if e.1 == MOVES {
-            crate::log!("VNI {vni}: {} has moved {MOVES} times in {} s; is it in use twice?", fmt_mac(&mac), MOVE_TIME.as_secs());
-        }
-        if self.evpn.moves.len() > 10_000 {
-            self.evpn.moves.retain(|_, m| t - m.0 <= MOVE_TIME);
-        }
-    }
-
     // ---- remote hosts ----
 
     fn remote_of(&self, vni: u32, mac: Mac) -> Option<RemoteMac> {
@@ -457,7 +435,6 @@ impl Server {
             if let Some(v) = self.evpn.vnis.get(&vni) {
                 self.evpn.fdb.remove(&(v.bridge, v.vlan, mac));
             }
-            self.count_move(vni, mac);
             return self.host_left(vni, mac);
         }
         if let (None, Some(ip)) = (r, ip) {

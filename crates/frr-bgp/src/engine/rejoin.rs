@@ -35,12 +35,37 @@ pub(super) struct Rejoin {
     unseen: HashSet<Known>,
 }
 
+/// What goes to the RIB in order.
+pub(super) enum Fib {
+    Routes(RouteBatch),
+    /// All routes have been sent: drop those of the process before this one.
+    Sweep,
+}
+
 /// Sends routes to the RIB. `submit` can block; the engine never does.
-pub(super) fn fib_thread(spawn: &Spawn, r: &Arc<dyn RibClient>) -> std::io::Result<Sender<RouteBatch>> {
-    let (tx, rx) = crossbeam_channel::unbounded::<RouteBatch>();
+pub(super) fn fib_thread(spawn: &Spawn, r: &Arc<dyn RibClient>) -> std::io::Result<Sender<Fib>> {
+    let (tx, rx) = crossbeam_channel::unbounded::<Fib>();
     let r = r.clone();
-    spawn("bgp-fib", Box::new(move || while rx.recv().is_ok_and(|b| r.submit(b).is_ok()) {}))?;
+    let send = move |x| match x {
+        Fib::Routes(b) => r.submit(b),
+        Fib::Sweep => r.sweep(),
+    };
+    spawn("bgp-fib", Box::new(move || while rx.recv().is_ok_and(|x| send(x).is_ok()) {}))?;
     Ok(tx)
+}
+
+/// Routes that an earlier process left in the RIB.
+pub(super) struct Left {
+    since: Instant,
+    /// The neighbours have sent everything. Next hops may still be looked up.
+    synced: bool,
+    gone: bool,
+}
+
+impl Default for Left {
+    fn default() -> Self {
+        Self { since: Instant::now(), synced: false, gone: false }
+    }
 }
 
 impl Engine {
@@ -112,14 +137,23 @@ impl Engine {
                 let Some(tab) = tab else { continue };
                 let mut all = tab.t.iter().filter(|d| tab.t.dest(*d).fib != 0).peekable();
                 while all.peek().is_some() {
-                    let mut b = RouteBatch::with_capacity(x.vrf, 8192);
+                    let mut to: Vec<RouteBatch> = vec![RouteBatch::with_capacity(x.vrf, 8192)];
                     let mut refs = HashMap::new();
                     for d in all.by_ref().take(8192) {
                         let (Some(p), set) = (tab.t.key(d).prefix(f), tab.t.dest(d).fib) else { continue };
-                        let a = *refs.entry(set).or_insert_with(|| b.attrs(self.fibs.list[set as usize].0.clone().expect("in use")));
-                        b.add(rib_api::Prefix::new(p.addr, p.len), a);
+                        let (n, a) = *refs.entry(set).or_insert_with(|| {
+                            let t = self.fibs.target(set, x.vrf);
+                            let n = to.iter().position(|b| b.vrf == t).unwrap_or_else(|| {
+                                to.push(RouteBatch::new(t));
+                                to.len() - 1
+                            });
+                            (n, to[n].attrs(self.fibs.list[set as usize].0.clone().expect("in use").0))
+                        });
+                        to[n].add(rib_api::Prefix::new(p.addr, p.len), a);
                     }
-                    let _ = tx.send(b);
+                    for b in to {
+                        let _ = tx.send(Fib::Routes(b));
+                    }
                 }
             }
         }
@@ -195,9 +229,33 @@ impl Engine {
                 Known::Segment(esi) => RibEvent::SegmentGone { esi },
             });
         }
-        if let Some(r) = &self.rib {
-            let _ = r.sweep();
-        }
+        self.sweep_routes();
         self.mark();
+    }
+
+    fn sweep_routes(&self) {
+        if let Some(tx) = &self.fib_tx {
+            let _ = tx.send(Fib::Sweep);
+        }
+    }
+
+    /// Drop the routes of the process before this one, once all neighbours have
+    /// sent theirs or after `bgp graceful-restart rib-stale-time`.
+    pub(super) fn left_tick(&mut self) {
+        if self.left.gone || self.insts.is_empty() {
+            return;
+        }
+        let stale = self.insts.iter().map(|x| x.conf.gr_rib_stale).max().unwrap_or(0);
+        if self.left.since.elapsed().as_secs() < stale as u64 {
+            let quiet = |i: usize| !self.live_peers().any(|p| p.inst == i && p.conf.shutdown.is_none());
+            let done = |i: usize| self.insts[i].hold_until.is_none() && (quiet(i) || self.initial_sync_done(i));
+            let all = 0..self.insts.len();
+            let synced = self.dirty_since.is_none() && all.clone().all(done) && !all.clone().all(quiet);
+            if !std::mem::replace(&mut self.left.synced, synced) || !synced {
+                return;
+            }
+        }
+        self.left.gone = true;
+        self.sweep_routes();
     }
 }

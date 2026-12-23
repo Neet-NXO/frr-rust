@@ -63,9 +63,14 @@ fn rules_are_installed_in_order() {
     let v6 = m.flows.lock().unwrap()[&0][4].clone();
     assert!(v6.ipv6 && v6.matches == [FlowMatch::Destination("2001:db8::/32".parse().unwrap())]);
     assert!(n.cmd("show bgp ipv6 flowspec").contains("to 2001:db8::/32/off 0"));
-    // A condition that cannot be checked: the flow label.
-    n.rule(2, V6Flowspec, &[13, 0x81, 5], Some("ecomm=8006000000000000"));
-    assert_eq!(m.flows.lock().unwrap()[&0].len(), 5);
+    // Bits in the middle of an address, and the flow label.
+    n.rule(2, V6Flowspec, &[2, 40, 24, 0xab, 0xcd, 13, 0x01, 5, 0xa2, 0, 0xf, 0xff, 0xf0], Some("ecomm=8006000000000000"));
+    let v6 = m.flows.lock().unwrap()[&0][5].matches.clone();
+    let bits = FlowMatch::SourceBits { mask: "0:ff:ff00::".parse().unwrap(), value: "0:ab:cd00::".parse().unwrap() };
+    assert_eq!(v6, [bits, FlowMatch::FlowLabel(vec![(5, 5), (0xffff1, 0xfffff)])]);
+    // A condition that cannot be checked: this TCP flag.
+    n.rule(2, V6Flowspec, &[9, 0x91, 1, 0], Some("ecomm=8006000000000000"));
+    assert_eq!(m.flows.lock().unwrap()[&0].len(), 6);
     assert!(n.cmd("show bgp ipv6 flowspec detail").contains("\tnot installed in PBR\n"));
     n.finish();
 }

@@ -183,9 +183,9 @@ fn hard_reset_and_capability_changes() {
         o.dynamic = true;
     });
     let (peer, epoch) = (n.sims[&11].id, n.sims[&11].epoch);
-    n.e.handle(Event::Capability { peer, epoch, caps: vec![(true, 73, b"\x02r9\0".to_vec())] });
+    n.e.handle(Event::Capability { peer, epoch, caps: vec![(true, 73, b"\x02r9\0".to_vec())], done: tokio::sync::oneshot::channel().0 });
     assert!(n.cmd("show bgp neighbors 10.0.0.11").contains("Hostname: r9"));
-    n.e.handle(Event::Capability { peer, epoch, caps: vec![(false, 1, vec![0, 1, 0, 1])] });
+    n.e.handle(Event::Capability { peer, epoch, caps: vec![(false, 1, vec![0, 1, 0, 1])], done: tokio::sync::oneshot::channel().0 });
     n.run();
     assert_eq!(n.sims[&11].closed.as_ref().unwrap().sub, 6);
     n.sims.remove(&11);
@@ -340,5 +340,25 @@ fn aggregate_survives_other_changes() {
     assert!(n.adv(11, "10.20.0.0/16").contains("med=1000"), "{}", n.adv(11, "10.20.0.0/16"));
     n.conf("router bgp 65000\n no neighbor 10.0.0.11 graceful-shutdown\n no bgp max-med administrative");
     assert_ne!(n.adv(11, "10.20.0.0/16"), "-");
+    n.finish();
+}
+
+#[test]
+fn names_of_neighbours_hosts() {
+    let mut n = net(&[], " no bgp ebgp-requires-policy\n bgp default show-hostname\n bgp default show-nexthop-hostname\n neighbor 10.0.0.11 remote-as 65011\n neighbor 10.0.0.12 remote-as 65012\n");
+    n.up_with(11, |o| o.hostname = Some("spine".into()));
+    n.up_with(12, |o| o.hostname = Some("leaf".into()));
+    n.send(11, "10.1.0.0/16", "");
+    let has = |n: &mut Net, c: &str, w: &str| {
+        let o = n.cmd(c);
+        assert!(o.contains(w), "{c}: {o}");
+    };
+    has(&mut n, "show bgp ipv4 unicast", "10.0.0.11(spine)\n");
+    has(&mut n, "show bgp ipv4 unicast 10.1.0.0/16", "    10.0.0.11(spine) from spine(10.0.0.11) (");
+    has(&mut n, "show bgp ipv4 unicast 10.1.0.0/16", " leaf(10.0.0.12)");
+    has(&mut n, "show bgp ipv4 unicast 10.1.0.0/16 json", "\"hostname\": \"leaf\"");
+    has(&mut n, "show bgp summary", "\nspine(10.0.0.11) 4 ");
+    n.conf("router bgp 65000\n no bgp default show-hostname\n no bgp default show-nexthop-hostname\n");
+    has(&mut n, "show bgp ipv4 unicast 10.1.0.0/16", "    10.0.0.11 from 10.0.0.11 (");
     n.finish();
 }
