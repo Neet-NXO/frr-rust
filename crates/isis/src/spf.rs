@@ -267,7 +267,7 @@ impl Engine {
         };
         let mut hops: Vec<NextHop> = r.nhs.iter().map(one).collect();
         hops.extend(self.backups(l, p));
-        RouteAttrs { group: NextHopGroup::new(hops, false), distance: DISTANCE, metric: r.cost, tag: 0, src: None }
+        RouteAttrs::new(NextHopGroup::new(hops, false), DISTANCE).metric(r.cost)
     }
 
     /// Tell the RIB what is different now.
