@@ -28,13 +28,16 @@ Working:
   max-med, `network`, `redistribute`, default-originate, maximum-prefix.
 * MD5, TTL security, BFD, RPKI, VRFs and route leaking between them.
 * RFC 7606 error handling, send hold timer.
+* RPKI caches over TCP and SSH, by VRF and with preferences.
+* BMP: routes before and after policy, Loc-RIB, mirroring, statistics. MRT
+  files with messages, state changes and tables.
 
 Not done yet:
 
 * EVPN: routes are passed on, but this router does not originate or use them.
 * MPLS VPN and SRv6: labels and segments are carried, not allocated or installed.
 * Flowspec: rules are passed on, not installed.
-* BMP, MRT dumps, SNMP, VNC, some `show` commands.
+* SNMP, VNC, some `show` commands.
 * BGP sessions do not survive a restart of the RIB process yet.
 
 Different from FRR:
@@ -43,6 +46,13 @@ Different from FRR:
 * Conditional advertisement reacts at once; its timer is accepted and unused.
 * A capability change on a running session, other than of the hostname or
   software version, restarts the session.
+* BMP: routes of an iBGP neighbour are reported as received, without our
+  cluster id; LOCAL_PREF is reported for all selected routes; add-path ids are
+  included; a route whose next hop is not reachable is still reported as
+  after policy. As in FRR, routes before policy need
+  `soft-reconfiguration inbound`. A collector that is too slow skips
+  intermediate states. Changing listeners or destinations of a target
+  reconnects all its collectors.
 * TCP-AO is not supported by FRR either.
 
 ## Tests

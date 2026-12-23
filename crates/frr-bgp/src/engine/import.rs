@@ -12,8 +12,8 @@ use crate::wire::update::Run;
 /// Outcome of import policy.
 enum Verdict {
     Accept(Attrs),
-    /// Not usable; kept only with soft-reconfiguration.
-    Reject,
+    /// Not usable; kept only with soft-reconfiguration. Contains the reason.
+    Reject(usize),
 }
 
 impl Engine {
@@ -60,37 +60,40 @@ impl Engine {
         let p = self.peer(id);
         let inst = &self.insts[p.inst];
         let conf = &inst.conf;
-        let Some(af) = p.af(f) else { return Verdict::Reject };
+        let Some(af) = p.af(f) else { return Verdict::Reject(FILTERED) };
         let ebgp = p.kind == PeerKind::Ebgp;
         let accept_own = af.accept_own && a.has_community(attr::C_ACCEPT_OWN);
         if ebgp && conf.ebgp_requires_policy && !af.has_in_policy() && f != Family::Evpn {
-            return Verdict::Reject;
+            return Verdict::Reject(FILTERED);
         }
         if conf.reject_as_sets && aspath::has_set(&a.as_path) {
-            return Verdict::Reject;
+            return Verdict::Reject(FILTERED);
         }
         if p.kind != PeerKind::Ibgp && p.conf.enforce_first_as && aspath::first_as(&a.as_path) != Some(p.remote_as) {
-            return Verdict::Reject;
+            return Verdict::Reject(FILTERED);
         }
         // With a map, `allowas-in` depends on the prefix; see `import_prefix`.
         if af.allowas_map.is_none() && self.own_as(id, f, &a, true) {
-            return Verdict::Reject;
+            return Verdict::Reject(AS_LOOP);
         }
         let x = a.x();
         let rid = inst.router_id.octets();
-        if !accept_own && x.originator == Some(rid) || x.cluster.chunks_exact(4).any(|c| c == conf.cluster_id.unwrap_or(rid)) {
-            return Verdict::Reject;
+        if !accept_own && x.originator == Some(rid) {
+            return Verdict::Reject(ORIGINATOR_LOOP);
+        }
+        if x.cluster.chunks_exact(4).any(|c| c == conf.cluster_id.unwrap_or(rid)) {
+            return Verdict::Reject(CLUSTER_LOOP);
         }
         if !accept_own && (a.has(attr::F_NEXTHOP) && p.sess.as_ref().is_some_and(|s| s.local.ip() == a.nexthop)
             || !scope::is_link_local(a.nexthop) && self.ifaces.values().any(|i| i.vrf == inst.vrf && i.addrs.iter().any(|x| x.addr == a.nexthop)))
         {
-            return Verdict::Reject; // next hop is ourselves
+            return Verdict::Reject(OWN_NEXTHOP);
         }
         // RFC 9234 ingress rules. The configured role is the local one.
         if let (Some(role), true) = (p.conf.role, ebgp && matches!(f, Family::V4Unicast | Family::V6Unicast)) {
             match (role, x.otc) {
-                (Role::Provider | Role::RsServer, Some(_)) => return Verdict::Reject,
-                (Role::Peer, Some(o)) if o != p.remote_as => return Verdict::Reject,
+                (Role::Provider | Role::RsServer, Some(_)) => return Verdict::Reject(FILTERED),
+                (Role::Peer, Some(o)) if o != p.remote_as => return Verdict::Reject(FILTERED),
                 (Role::Customer | Role::Peer | Role::RsClient, None) => {
                     let asn = p.remote_as;
                     a.edit_extra(|x| x.otc = Some(asn));
@@ -121,7 +124,7 @@ impl Engine {
         }
         if let Some(l) = &af.flist_in {
             if !self.conf.policies.as_path_permitted(l, &a) {
-                return Verdict::Reject;
+                return Verdict::Reject(FILTERED);
             }
         }
         Verdict::Accept(a)
@@ -205,13 +208,13 @@ impl Engine {
         if let Some(m) = &af.allowas_map {
             let allow = pol.run(m, &mut a.clone(), &mut self.rm_ctx(id, f, k, a));
             if self.own_as(id, f, a, allow) {
-                return Verdict::Reject;
+                return Verdict::Reject(AS_LOOP);
             }
         }
         if let Some(p) = k.prefix(f) {
             for l in [&af.plist_in, &af.dlist_in].into_iter().flatten() {
                 if !pol.prefix_permitted(l, &p) {
-                    return Verdict::Reject;
+                    return Verdict::Reject(FILTERED);
                 }
             }
         }
@@ -219,7 +222,7 @@ impl Engine {
         if let Some(m) = &af.rmap_in {
             let mut c = self.rm_ctx(id, f, k, &a);
             if !pol.run(m, &mut a, &mut c) {
-                return Verdict::Reject;
+                return Verdict::Reject(FILTERED);
             }
             if c.nh_mode == crate::policy::NhMode::PeerAddress {
                 a.nexthop = self.peer(id).ip();
@@ -258,15 +261,15 @@ impl Engine {
         if !per_nlri_attrs && !per_prefix {
             let v = match common {
                 Verdict::Accept(mut a) => {
-                    let mut ok = true;
+                    let mut ok = Ok(());
                     if has_rmap {
                         let k = nlri[0].key.as_ref();
                         match self.import_prefix(id, f, k, &a) {
                             Verdict::Accept(b) => a = b,
-                            Verdict::Reject => ok = false,
+                            Verdict::Reject(w) => ok = Err(w),
                         }
                     }
-                    if ok { Verdict::Accept(a) } else { Verdict::Reject }
+                    ok.map_or_else(Verdict::Reject, |()| Verdict::Accept(a))
                 }
                 r => r,
             };
@@ -277,7 +280,10 @@ impl Engine {
             };
             let acc = match v {
                 Verdict::Accept(a) => Some(self.keep(id, f, a)),
-                Verdict::Reject => None,
+                Verdict::Reject(w) => {
+                    self.count(id, w, nlri.len());
+                    None
+                }
             };
             for n in nlri {
                 self.place(id, f, n.key.as_ref(), n.path_id, acc, raw_id);
@@ -309,7 +315,7 @@ impl Engine {
                     }
                     self.import_prefix(id, f, key, &a)
                 }
-                Verdict::Reject => Verdict::Reject,
+                Verdict::Reject(w) => Verdict::Reject(*w),
             };
             let raw_id = match (&v, soft) {
                 (Verdict::Accept(a), true) if *a == one && self.unchanged(id, f, a) => None,
@@ -321,13 +327,20 @@ impl Engine {
             };
             let acc = match v {
                 Verdict::Accept(a) => Some(self.keep(id, f, a)),
-                Verdict::Reject => None,
+                Verdict::Reject(w) => {
+                    self.count(id, w, 1);
+                    None
+                }
             };
             self.place(id, f, key, n.path_id, acc, raw_id);
             for i in [acc, raw_id].into_iter().flatten() {
                 self.release(i, 1);
             }
         }
+    }
+
+    fn count(&self, id: PeerId, why: usize, n: usize) {
+        self.peer(id).stats.rejects[why].fetch_add(n as u32, Relaxed);
     }
 
     /// Store the result of import for one NLRI. `raw` is set when received
@@ -379,6 +392,9 @@ impl Engine {
                     p.time = old.time;
                 }
                 tab.t.paths_mut(d)[i] = p;
+                if !same || pre != old_pre {
+                    tab.note(d, &p);
+                }
                 if !same {
                     damp_event = old.attr != p.attr;
                     // Only staleness went away: no new advertisement needed.
@@ -395,6 +411,7 @@ impl Engine {
                     self.release(p.attr, 1);
                 } else {
                     tab.touch(d, false);
+                    tab.note(d, &p);
                     if p.peer != LOCAL {
                         let c = &mut self.peers[p.peer as usize].as_mut().expect("live peer").count[f as usize];
                         c.paths += 1;
@@ -425,7 +442,9 @@ impl Engine {
             }
             (k, _) => k.as_ref(),
         };
-        let Some(d) = self.insts[inst].tabs[f as usize].as_ref().and_then(|t| t.t.find(k)) else { return };
+        let Some(d) = self.insts[inst].tabs[f as usize].as_ref().and_then(|t| t.t.find(k)) else {
+            return self.count(id, UNKNOWN_WITHDRAW, 1);
+        };
         self.remove_from(id, f, d, n.path_id);
     }
 

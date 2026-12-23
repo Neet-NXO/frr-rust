@@ -324,6 +324,16 @@ pub struct Aggregate {
     pub suppress_map: Option<String>,
 }
 
+/// `dump bgp KIND PATH [INTERVAL]`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dump {
+    pub path: String,
+    /// Records with microseconds.
+    pub et: bool,
+    /// Seconds between files, 0 = only one.
+    pub interval: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct VpnConf {
     pub rd: Option<RouteDist>,
@@ -454,6 +464,9 @@ pub struct Instance {
     pub no_rib: bool,
     pub show_hostname: bool,
     pub show_nh_hostname: bool,
+    pub bmp: Vec<crate::bmp::Targets>,
+    /// Most octets of mirrored messages that wait for a collector.
+    pub bmp_mirror_limit: Option<usize>,
 }
 
 /// How AS numbers are printed.
@@ -484,7 +497,8 @@ pub struct Config {
     /// Text form of the policies, to detect changes.
     pub policy_text: String,
     pub rpki: Vec<crate::rpki::Rpki>,
-    pub bmp: Vec<(String, u16)>,
+    /// `dump bgp`: everything, updates, routes.
+    pub dumps: [Option<Dump>; 3],
     pub notation: AsNotation,
 }
 
@@ -537,6 +551,7 @@ fn keeps_no(t: &[&str]) -> bool {
             | ["bgp", "graceful-restart", "notification"]
             | ["bgp", "ipv6-auto-ra"]
             | ["bgp", "retain", "route-target", "all"]
+            | ["bmp", "stats", "send-experimental"]
             | ["neighbor", _, "capability", "fqdn"]
             | ["neighbor", _, "capability", "link-local" | "dynamic" | "software-version", ..]
             | ["neighbor", _, "activate" | "shutdown"]
@@ -557,6 +572,11 @@ fn key_len(t: &[&str]) -> usize {
         ["neighbor", _, "peer-group"] => 3,
         ["rpki", "cache", ..] => t.iter().rposition(|x| *x == "source" || *x == "preference").map_or(t.len(), |i| i.min(5).max(4)),
         ["rpki", ..] => 2,
+        ["dump", "bgp", _, ..] => 3,
+        ["bmp", "connect", _, "port", _, ..] => 5,
+        ["bmp", "stats", "send-experimental"] | ["bmp", "mirror", "buffer-limit", ..] => 3,
+        ["bmp", "stats", ..] => 2,
+        ["ip" | "ipv6", "access-list", _] => 2,
         ["neighbor", ..] => 3,
         ["bgp", "router-id" | "cluster-id" | "coalesce-time" | "update-delay", ..] => 2,
         ["bgp", "graceful-restart", "restart-time" | "stalepath-time" | "select-defer-time" | "rib-stale-time", ..] => 3,
@@ -762,6 +782,7 @@ impl Tree {
             ["router", ..]
                 | ["ip" | "ipv6", "prefix-list" | "route" | "access-list", ..]
                 | ["mac", "access-list", ..]
+                | ["dump", "bgp", ..]
                 | ["bgp", "as-path" | "community" | "community-list" | "large-community-list" | "extcommunity-list", ..]
                 | ["access-list", ..]
                 | ["hostname", ..]
@@ -817,9 +838,19 @@ impl Tree {
                         _ => c.notation,
                     };
                     let asn = parse_as(asn).ok_or_else(|| e("bad AS number"))?;
-                    c.instances.push(compile_instance(n, asn, vrf, &mut warn, &mut c.bmp)?);
+                    c.instances.push(compile_instance(n, asn, vrf, &mut warn)?);
                 }
                 ["rpki"] => c.rpki.push(compile_rpki(None, n)?),
+                ["dump", "bgp", kind, path, ref i @ ..] if i.len() < 2 => {
+                    let slot = match kind {
+                        "all" | "all-et" => 0,
+                        "updates" | "updates-et" => 1,
+                        "routes-mrt" => 2,
+                        _ => return Err(e("unknown kind of dump")),
+                    };
+                    let interval = i.first().map_or(Some(0), |i| interval(i)).ok_or_else(|| e("bad interval"))?;
+                    c.dumps[slot] = Some(Dump { path: path.into(), et: kind.ends_with("-et"), interval });
+                }
                 ["vrf", v] => {
                     for r in n.sub.iter().filter(|x| x.line == "rpki") {
                         c.rpki.push(compile_rpki(Some(v.to_string()), r)?);
@@ -1335,7 +1366,69 @@ fn default_instance(asn: u32, vrf: Option<String>) -> Instance {
         no_rib: false,
         show_hostname: false,
         show_nh_hostname: false,
+        bmp: vec![],
+        bmp_mirror_limit: None,
     }
+}
+
+fn compile_bmp(name: &str, n: &Node) -> Result<crate::bmp::Targets, String> {
+    use crate::bmp::*;
+    let mut b = Targets::new(name);
+    for l in &n.sub {
+        let e = |m: String| format!("'{}': {m}", l.line);
+        let t = toks(&l.line);
+        match t[..] {
+            ["bmp", "listener", a, "port", p] => {
+                let a: IpAddr = a.parse().map_err(|_| e("bad address".into()))?;
+                b.listen.push((a, num(p).map_err(e)?).into());
+            }
+            ["bmp", "connect", host, "port", p, ref o @ ..] => {
+                let mut c = Connect { host: host.into(), port: num(p).map_err(e)?, min_retry: 30_000, max_retry: 720_000, source: None };
+                for x in o.chunks(2) {
+                    match x {
+                        ["min-retry", v] => c.min_retry = num(v).map_err(e)?,
+                        ["max-retry", v] => c.max_retry = num(v).map_err(e)?,
+                        ["source-interface", v] => c.source = Some(v.to_string()),
+                        _ => return Err(e("unknown option".into())),
+                    }
+                }
+                b.connect.push(c);
+            }
+            ["bmp", "stats"] => b.stats = Some(60_000),
+            ["bmp", "stats", "interval", v] => b.stats = Some(num::<u32>(v).map_err(e)?.max(100)),
+            ["bmp", "stats", "send-experimental"] => b.experimental = true,
+            ["no", "bmp", "stats", "send-experimental"] => b.experimental = false,
+            ["bmp", "mirror"] => b.mirror = true,
+            ["bmp", "import-vrf-view", v] => b.import.push(Some(v.to_string()).filter(|v| v != "default")),
+            ["bmp", "monitor", ref f @ .., what] => {
+                let f = parse_family(f).ok_or_else(|| e("unknown address family".into()))?;
+                b.monitor[f as usize] |= match what {
+                    "pre-policy" => PRE,
+                    "post-policy" => POST,
+                    "loc-rib" => LOC_RIB,
+                    _ => return Err(e("unknown option".into())),
+                };
+            }
+            ["ip", "access-list", a] => b.acl[0] = Some(format!("acl:{a}")),
+            ["ipv6", "access-list", a] => b.acl[1] = Some(format!("acl:{a}")),
+            _ => return Err(e("unknown statement".into())),
+        }
+    }
+    Ok(b)
+}
+
+/// Seconds, or a time like `1h30m`.
+fn interval(s: &str) -> Option<u32> {
+    let (mut total, mut n) = (0u32, 0u32);
+    for c in s.chars() {
+        match c {
+            '0'..='9' => n = n.checked_mul(10)?.checked_add(c as u32 - 48)?,
+            'h' | 'H' => total = total.checked_add(std::mem::take(&mut n).checked_mul(3600)?)?,
+            'm' | 'M' => total = total.checked_add(std::mem::take(&mut n).checked_mul(60)?)?,
+            _ => return None,
+        }
+    }
+    total.checked_add(n).filter(|t| *t > 0)
 }
 
 fn damp(v: &[&str]) -> Result<Damp, String> {
@@ -1356,7 +1449,6 @@ fn compile_instance(
     asn: u32,
     vrf: Option<String>,
     warn: &mut Vec<String>,
-    bmp: &mut Vec<(String, u16)>,
 ) -> Result<Instance, String> {
     let mut i = default_instance(asn, vrf);
     // Neighbour statements are collected first, because a peer group can be
@@ -1395,13 +1487,8 @@ fn compile_instance(
                     }
                 }
             }
-            ["bmp", "targets", ..] => {
-                for s in &l.sub {
-                    if let ["bmp", "connect", h, "port", p, ..] = toks(&s.line)[..] {
-                        bmp.push((h.into(), num(p).map_err(&e)?));
-                    }
-                }
-            }
+            ["bmp", "targets", name] => i.bmp.push(compile_bmp(name, l)?),
+            ["bmp", "mirror", "buffer-limit", v] => i.bmp_mirror_limit = Some(num(v).map_err(&e)?),
             ["bgp", rest @ ..] => {
                 let on = !no;
                 match rest {
