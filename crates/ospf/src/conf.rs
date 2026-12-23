@@ -65,7 +65,6 @@ pub struct IfParams {
     pub exclude_connected: Option<bool>,
     pub reset_any: Option<bool>,
     pub ldp_sync: Option<LdpSyncConf>,
-    pub ti_lfa: Option<bool>,
     /// Version 3 point-to-multipoint: address, cost, poll interval.
     pub neighbors: BTreeMap<Ipv6Addr, NbrConf>,
     pub link: Option<LinkParams>,
@@ -375,7 +374,7 @@ impl IfParams {
         pick!(area, cost, priority, hello, dead, hello_multiplier, retransmit, transmit_delay, kind, no_multicast,
             delay_reflood, mtu_ignore, ifmtu, passive, prefix_suppression, auth, auth_key, manual_key, bfd,
             neighbor_filter, advertise_list, no_opaque, hello_delay, only_configured, exclude_connected,
-            reset_any, ldp_sync, ti_lfa, instance_id)
+            reset_any, ldp_sync, instance_id)
     }
 }
 
