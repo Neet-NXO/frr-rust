@@ -19,6 +19,7 @@ fn modules(a: &Args) -> Vec<Box<dyn Module>> {
         Box::new(ldp::MODULE),
         Box::new(rip::RIP),
         Box::new(rip::RIPNG),
+        Box::new(vrrp::MODULE),
     ]
 }
 
