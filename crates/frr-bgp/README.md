@@ -48,10 +48,13 @@ Working:
 Not done yet:
 
 * VNC, link-state routes of our own.
-* BGP sessions do not survive a restart of the RIB process yet.
 
 Different from FRR:
 
+* When the process with the RIB (zebra) restarts, sessions, tables and labels
+  stay and the new process gets all routes again. Next hops, interfaces and
+  redistributed routes that it does not have yet count as before for up to 60
+  seconds, as other protocols need time to find them again.
 * Flowspec: rules become filters of nftables, in the order of RFC 8955. More of
   them can be installed than in FRR: any set of values, only ports, limits of
   the rate, marking, redirection to IPv6 routers. A rule without an action lets

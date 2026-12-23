@@ -73,3 +73,55 @@ fn snmp_objects_come_and_go_with_the_rib() {
     assert!(r[..3].iter().all(Result::is_ok) && r[3].is_err(), "{r:?}");
     assert!(i.running_config().starts_with("no bgp snmp traps rfc4382\nbgp snmp traps bgp4-mibv2\n"), "{}", i.running_config());
 }
+
+/// A RIB that knows only who has connected.
+#[derive(Default)]
+struct Rib(Arc<std::sync::atomic::AtomicU32>);
+struct Client;
+
+impl rib_api::RibService for Rib {
+    fn connect(&self, _: rib_api::Proto, _: rib_api::EventSink) -> Result<Box<dyn rib_api::RibClient>, rib_api::RibClosed> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Box::new(Client))
+    }
+}
+
+impl rib_api::RibClient for Client {
+    fn submit(&self, _: rib_api::RouteBatch) -> Result<(), rib_api::RibClosed> {
+        Ok(())
+    }
+    fn subscribe(&self, _: rib_api::Subscription) -> Result<(), rib_api::RibClosed> {
+        Ok(())
+    }
+    fn track_nexthop(&self, _: rib_api::VrfId, _: std::net::IpAddr) -> Result<(), rib_api::RibClosed> {
+        Ok(())
+    }
+    fn untrack_nexthop(&self, _: rib_api::VrfId, _: std::net::IpAddr) -> Result<(), rib_api::RibClosed> {
+        Ok(())
+    }
+    fn flush(&self, _: Option<rib_api::VrfId>) -> Result<(), rib_api::RibClosed> {
+        Ok(())
+    }
+}
+
+#[test]
+fn bgp_waits_for_the_rib_and_connects_again() {
+    let ctx = Context::for_test("bgp");
+    let i = BgpModule.start(ctx.clone()).unwrap();
+    assert!(configure(&i, "router bgp 65001\n bgp router-id 1.1.1.1\n neighbor 192.0.2.1 remote-as 65002")[0].is_err());
+    let shown = || i.command("show bgp summary", &mut vec![]).is_ok();
+    let until = |what: &dyn Fn() -> bool| (0..500).any(|_| what() || { std::thread::sleep(std::time::Duration::from_millis(10)); false });
+    let connected = |r: &Rib, n: u32| r.0.load(std::sync::atomic::Ordering::SeqCst) == n;
+    let (one, two) = (Rib::default(), Rib::default());
+    let provide = |r: &Rib| ctx.services().provide::<dyn RibService>(Arc::new(Rib(r.0.clone())));
+    let p = provide(&one);
+    assert!(until(&shown));
+    drop(p);
+    // BGP goes on alone, and then with the new one.
+    assert!(shown());
+    let _p = provide(&two);
+    assert!(until(&|| connected(&two, 1)));
+    assert!(shown() && connected(&one, 1));
+    i.stop(Stop::Shutdown);
+    assert!(!shown());
+}
