@@ -6,7 +6,7 @@ members = ["crates/*"]
 edition = "2021"
 license = "MIT"
 version = "0.1.0"
-rust-version = "1.85" # what Debian 13 has
+rust-version = "1.100"
 
 [profile.release]
 opt-level = 3

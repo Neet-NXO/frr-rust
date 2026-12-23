@@ -3,6 +3,7 @@ name = "ospf"
 description = "OSPFv2 and OSPFv3"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

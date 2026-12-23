@@ -3,6 +3,7 @@ name = "srte"
 description = "Segment routing policies (RFC 9256) and path computation clients (RFC 5440, 8231, 8281, 8664)"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

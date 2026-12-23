@@ -3,6 +3,7 @@ name = "proto-rt"
 description = "What the smaller routing protocols share: event loop, timers, sockets, key chains"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

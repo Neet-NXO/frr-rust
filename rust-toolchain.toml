@@ -1,0 +1,5 @@
+# The newest stable Rust of rust-lang.org. `rustup update` gets it.
+[toolchain]
+channel = "stable"
+profile = "minimal"
+components = ["clippy"]

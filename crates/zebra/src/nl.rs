@@ -629,16 +629,32 @@ pub struct Fdb {
     pub to: FdbDest,
 }
 
-/// Set or delete a MAC address for a bridge port and, for tunnels, in the
-/// device itself. `tunnel_only`: leave the bridge alone.
-pub fn put_fdb(m: &mut MsgBuf, seq: u32, add: bool, e: &Fdb, tunnel_only: bool) {
+/// Where a MAC address is set or deleted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FdbIn {
+    /// In the bridge and, for tunnels, in the device itself.
+    Both,
+    Bridge,
+    Tunnel,
+}
+
+/// Set or delete a MAC address for a bridge port. One that is behind a group has to be
+/// set in the bridge and in the tunnel separately: newer kernels (7.0) want the latter to be
+/// static, while a static one in the bridge would stay when the host has moved here.
+pub fn put_fdb(m: &mut MsgBuf, seq: u32, add: bool, e: &Fdb, place: FdbIn) {
     let local = e.to == FdbDest::Local;
-    let state = libc::NUD_REACHABLE | if e.sticky || local { libc::NUD_NOARP } else { 0 };
+    let group = matches!(e.to, FdbDest::Group(_));
+    debug_assert!(!(add && group && place == FdbIn::Both));
+    let state = libc::NUD_REACHABLE | if e.sticky || local || group && place == FdbIn::Tunnel { libc::NUD_NOARP } else { 0 };
     let (ty, f) = if add { (libc::RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE) } else { (libc::RTM_DELNEIGH, 0) };
     // The kernel only reports activity for entries that are not marked as learned
     // elsewhere.
-    let mut flags = if local { 0 } else { NTF_EXT_LEARNED | NTF_SELF };
-    if !tunnel_only {
+    let mut flags = match place {
+        _ if local => 0,
+        FdbIn::Bridge => NTF_EXT_LEARNED,
+        _ => NTF_EXT_LEARNED | NTF_SELF,
+    };
+    if place != FdbIn::Tunnel {
         flags |= NTF_MASTER;
     }
     if e.sticky {
@@ -647,6 +663,7 @@ pub fn put_fdb(m: &mut MsgBuf, seq: u32, add: bool, e: &Fdb, tunnel_only: bool) 
     m.begin(ty, f, seq, &ndmsg(libc::AF_BRIDGE as u8, e.port, state, flags));
     m.attr(libc::NDA_LLADDR, &e.mac);
     match e.to {
+        _ if place == FdbIn::Bridge && !local => {}
         FdbDest::Vtep(a) => m.ip(libc::NDA_DST, a),
         FdbDest::Group(id) => m.u32(NDA_NH_ID, id),
         FdbDest::Local if add => m.nest(NDA_FDB_EXT_ATTRS | NLA_F_NESTED, |m| m.attr(NFEA_ACTIVITY_NOTIFY, &[3])),

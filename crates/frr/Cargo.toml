@@ -3,6 +3,7 @@ name = "frr"
 description = "The FRR program: guards the processes of the protocols, and has the command line"
 edition.workspace = true
 version.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
