@@ -6,7 +6,7 @@
 #   vm.sh KERNEL MODULE_ROOT COMMAND [ARGS...]
 #
 # KERNEL and MODULE_ROOT as for vmtest.sh. Needs qemu-system-x86, busybox-static,
-# cpio, kmod and zstd. No KVM needed.
+# cpio, kmod and zstd or xz. No KVM needed.
 set -euo pipefail
 kernel=$1 modroot=$(realpath "$2"); shift 2
 ver=$(ls "$modroot/lib/modules" | head -1)
@@ -16,13 +16,15 @@ root=$dir/root
 mkdir -p "$root"/{bin,proc,sys,dev,mods,host,rw,new} "$share"
 cp "$(command -v busybox)" "$root/bin/"
 for b in sh mount insmod mkdir switch_root; do ln -s busybox "$root/bin/$b"; done
+# A module without its compression: Ubuntu has .ko.zst, Debian .ko.xz.
+ko() { case $1 in *.zst) zstd -qdc "$1" ;; *.xz) xz -dc "$1" ;; *) cat "$1" ;; esac; }
 n=100
 for m in 9pnet_virtio 9p overlay; do
     for f in $(modprobe -d "$modroot" -S "$ver" --show-depends $m | awk '$1=="insmod"{print $2}'); do
-        b=$(basename "$f" .zst)
+        b=$(basename "$f"); b=${b%.ko*}.ko
         ls "$root/mods" | grep -q -- "-$b\$" && continue
         n=$((n + 1))
-        zstd -qdc "$f" >"$root/mods/$n-$b"
+        ko "$f" >"$root/mods/$n-$b"
     done
 done
 cat >"$root/init" <<'EOF'

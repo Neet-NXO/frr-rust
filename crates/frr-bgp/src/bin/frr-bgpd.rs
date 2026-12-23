@@ -102,6 +102,7 @@ fn locator(s: &str) -> Option<RibEvent> {
         node_len: n(3)?,
         func_len: n(4)?,
         usid: f.get(5) == Some(&"usid"),
+        psp: false,
     }))
 }
 

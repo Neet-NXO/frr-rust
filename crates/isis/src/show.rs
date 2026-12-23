@@ -63,6 +63,7 @@ pub fn show(es: &[&Engine], w: &[&str]) -> Option<String> {
             ["algorithm", n] => Some(sr_nodes(es, &[n.parse().ok().filter(|n| *n >= 128)?])),
             _ => None,
         },
+        ["segment-routing", "srv6", "node"] if !js => Some(srv6_nodes(es)),
         ["flex-algo", ref r @ ..] if !js => match *r {
             [] => Some(flex_algos(es, None)),
             [n] => Some(flex_algos(es, Some(n.parse().ok()?))),
@@ -1043,6 +1044,29 @@ fn sr_nodes(es: &[&Engine], algos: &[u8]) -> String {
             }
             if rows.len() > 1 {
                 let _ = writeln!(o, " IS-IS {} SR-Nodes:\n\n{}", level_name(l), table(&rows));
+            }
+        }
+    }
+    o
+}
+
+fn srv6_nodes(es: &[&Engine]) -> String {
+    let mut o = String::new();
+    for e in es {
+        let _ = writeln!(o, "Area {}:", e.conf.tag);
+        if e.conf.srv6.is_none() {
+            o.push_str(" SRv6 is disabled\n");
+            continue;
+        }
+        for l in [L1, L2] {
+            let mut rows = vec![row(["System ID", "Algorithm", "SRH Max SL", "SRH Max End Pop", "SRH Max H.encaps", "SRH Max End D"])];
+            for (s, c) in &e.lv(l).caps {
+                let algo = if c.algos.first() == Some(&1) { "S-SPF" } else { "SPF" };
+                rows.push(row([&Id(s).to_string(), algo, &c.srv6[0].to_string(), &c.srv6[1].to_string(), &c.srv6[2].to_string(), &c.srv6[3].to_string()]));
+            }
+            let _ = writeln!(o, " IS-IS {} SRv6-Nodes:\n", level_name(l));
+            if rows.len() > 1 {
+                let _ = writeln!(o, "{}", table(&rows));
             }
         }
     }

@@ -16,7 +16,7 @@
 | `crates/frr` | 主程序 `frr`（守护进程加各协议子进程）与命令行 `vtysh` |
 | `crates/northbound` | YANG 模块、配置与 YANG 数据的互相转换、NETCONF 与 gRPC |
 
-构建与测试：`cargo build --release`、`cargo test --workspace`。需要官网最新的稳定版 Rust：`rustup update stable`。
+构建与测试：`cargo build --release`、`cargo test --workspace`。需要官网最新的稳定版 Rust（`rustup update stable`）、C 编译器、CMake 和 PCRE2 的开发文件。
 
 每个 PR 和 `main` 的每次更新都由 `.github/workflows/ci.yml` 检查。与原版 FRR 对比的测试不在其中。
 
@@ -24,3 +24,26 @@
 
 - 使用最新的稳定版 Rust，不为旧版本改写代码。
 - 已有合适的 crate 就用它，不自己写，除非它的性能太差。
+
+## Debian 13
+
+Debian 13 自带的 Rust 太旧，用它的 `rustup` 软件包安装官网的最新版；其余都是 Debian 自带的软件包。
+
+在 Debian 13 上编译并安装 deb 包：
+
+```
+apt install build-essential cmake debhelper libpcre2-dev rustup    # 会取代 cargo 和 rustc 软件包
+rustup update stable
+dpkg-buildpackage -b -us -uc
+apt install ../frr-rust_*.deb
+```
+
+或者用 Docker 编译，只取出 deb 包：`docker build --target deb --output . .`。直接在容器里运行见 `Dockerfile` 开头。
+
+- 安装后 `frr` 服务会启动并设为开机自启，配置文件为 `/etc/frr/frr.conf`，没有时以空配置启动。
+- 该包取代 Debian 的 `frr` 包，两者不能同时安装。安装时会卸载原来的包，但保留并沿用 `/etc/frr/frr.conf`；`/etc/frr/daemons` 不再使用。`frr -C -f /etc/frr/frr.conf` 列出配置中不被接受的语句。
+- `frrvty` 组的用户可以使用 `vtysh`：`adduser 用户名 frrvty`。
+- systemd-networkd 默认会删除其他程序添加的路由、策略规则和 nexthop。包里的 `/usr/lib/systemd/networkd.conf.d/50-frr.conf` 关闭了这一行为，在 networkd 重启或系统重启后生效。
+- 重启、升级和卸载时，内核里的路由都会保留。卸载后不再需要的路由要自己删除，或者重启系统。
+
+IPv6、VRF、MPLS 等测试需要完整的内核。`tools/vmroot.sh` 可以用 Debian 的内核运行它们：装好 `linux-image-amd64` 后设 `KERNEL_ROOT=/`。

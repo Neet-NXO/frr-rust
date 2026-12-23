@@ -6,8 +6,9 @@
 #   vmroot.sh COMMAND...
 #
 # KERNEL_ROOT (default ~/vm/root) holds the unpacked Ubuntu packages linux-image-*,
-# linux-modules-* and linux-modules-extra-*. Needs qemu-system-x86, busybox-static,
-# cpio, kmod and zstd. VM_TIMEOUT: seconds (default 600).
+# linux-modules-* and linux-modules-extra-*, or Debian's linux-image-*; it is / where
+# that is installed. Needs qemu-system-x86, busybox-static,
+# cpio, kmod and zstd or xz. VM_TIMEOUT: seconds (default 600).
 set -euo pipefail
 kr=$(realpath "${KERNEL_ROOT:-$HOME/vm/root}")
 ver=$(ls "$kr/lib/modules" | head -1)
@@ -17,11 +18,13 @@ mkdir -p "$root"/{bin,proc,sys,dev,mods,lower,rw,new}
 cp "$(command -v busybox)" "$root/bin/"
 for b in sh mount cat insmod poweroff mkdir chroot; do ln -s busybox "$root/bin/$b"; done
 [ -e "$kr/lib/modules/$ver/modules.dep.bin" ] || depmod -b "$kr" "$ver"
+# A module without its compression: Ubuntu has .ko.zst, Debian .ko.xz.
+ko() { case $1 in *.zst) zstd -qdc "$1" ;; *.xz) xz -dc "$1" ;; *) cat "$1" ;; esac; }
 n=100
 for m in 9pnet_virtio 9p overlay; do
     for f in $(modprobe -d "$kr" -S "$ver" --show-depends $m | awk '$1=="insmod"{print $2}'); do
-        n=$((n + 1))
-        zstd -qdc "$f" >"$root/mods/$n-$(basename "$f" .zst)"
+        n=$((n + 1)) b=$(basename "$f")
+        ko "$f" >"$root/mods/$n-${b%.ko*}.ko"
     done
 done
 cat >"$root/init" <<EOF
@@ -37,10 +40,12 @@ mkdir -p /new/dev/pts /new/dev/shm; mount -t devpts pts /new/dev/pts; mount -t t
 mount -t tmpfs tmpfs /new/tmp; mount -t tmpfs tmpfs /new/run
 cat >/new/tmp/run.sh <<'RUN'
 export HOME=$HOME PATH=$PATH:/usr/sbin:/sbin FRR_TEST_ALL=1 RUST_BACKTRACE=0
-for m in dummy veth vrf bonding 8021q macvlan bridge vxlan ip_gre ip6_gre mpls_router mpls_iptunnel mpls_gso nft_compat nft_log xt_NFLOG nfnetlink_log xt_hashlimit; do
+for m in dummy veth vrf bonding 8021q macvlan bridge vxlan ip_gre ip6_gre mpls_router mpls_iptunnel mpls_gso nft_compat nft_log xt_NFLOG nfnetlink_log xt_hashlimit \
+    nft_meta_bridge nft_reject_bridge nft_limit nft_ct nft_fib_inet; do
     modprobe -d $kr -S $ver \$m
 done
 ip link set lo up
+echo vm >/proc/sys/kernel/hostname
 echo 0 >/proc/sys/kernel/printk
 cd $PWD
 $(printf '%q ' "$@")

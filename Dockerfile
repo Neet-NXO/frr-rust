@@ -1,0 +1,29 @@
+# FRR in Debian 13, built with the newest stable Rust and otherwise Debian's own packages.
+#
+#   docker build -t frr-rust .
+#   docker run -d --name r1 --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_ADMIN \
+#       -v ./r1:/etc/frr frr-rust          # r1/frr.conf; `write memory` replaces it
+#   docker exec -it r1 vtysh
+#
+# Only the package, for a Debian 13 machine:
+#   docker build --target deb --output . .
+
+FROM debian:trixie AS build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates cmake debhelper libpcre2-dev rustup
+COPY . /src/frr-rust
+WORKDIR /src/frr-rust
+RUN dpkg-buildpackage -b -us -uc
+
+FROM scratch AS deb
+COPY --from=build /src/frr-rust_*.deb /
+
+FROM debian:trixie-slim
+COPY --from=deb / /tmp/deb/
+# systemd-standalone-sysusers is enough for the package: no systemd in here.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        iproute2 iputils-ping systemd-standalone-sysusers /tmp/deb/*.deb \
+    && rm -rf /tmp/deb /var/lib/apt/lists/*
+# As in tools/frr.service.
+ENV MIMALLOC_PURGE_DELAY=0 MIMALLOC_ALLOW_THP=0
+CMD ["frr", "-f", "/etc/frr/frr.conf"]

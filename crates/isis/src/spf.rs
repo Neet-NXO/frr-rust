@@ -244,6 +244,16 @@ impl Engine {
         for (p, r) in narrow {
             wide.entry(p).or_insert(r);
         }
+        if t.v6 && t.algo == 0 {
+            // A locator is usually there as a prefix as well, which then counts.
+            for (_, v) in f.list.iter().flat_map(|x| x.tlvs()).filter(|x| x.0 == T_SRV6) {
+                let _ = crate::srv6::locators(v, |mt, prefix, metric, down| {
+                    if mt == t.mt && metric <= MAX_WIDE {
+                        wide.entry(prefix).or_insert(IpReach { mt, prefix, metric, down, external: false, subs: &[], narrow: false });
+                    }
+                });
+            }
+        }
         let any = if t.v6 { Prefix::v6(0, 0) } else { Prefix::v4(0, 0) };
         let to_l2 = t.algo == 0 && l == L1 && f.id != node(&self.conf.sys, 0) && !self.conf.att_ignore && !self.l2_up();
         if to_l2 && f.list[0].flags() & F_ATT != 0 {

@@ -1,8 +1,7 @@
 //! Routers talking to each other in virtual time.
 mod common;
-use rib_api::Encap;
 use common::*;
-use rib_api::Proto;
+use rib_api::{Encap, Locator, Prefix, Proto, SidAction};
 
 /// Configuration of router `n` with IPv4 and IPv6 on these interfaces.
 fn conf(n: usize, area: &str, ifs: &[&str], more: &str, each: &str) -> String {
@@ -493,4 +492,62 @@ fn show_commands() {
     all_shows(&net);
     assert_eq!(up(&show(&net, "neighbor")), 0);
     assert!(!far(&show(&net, "route")), "{}", show(&net, "route"));
+}
+
+#[test]
+fn srv6() {
+    let loc = |i: usize, usid: bool| {
+        let prefix: Prefix = format!("fc00:0:{i}::/48").parse().unwrap();
+        Locator { name: "L".into(), prefix, block_len: 32, node_len: 16, func_len: 16, usid, psp: i == 3 }
+    };
+    let sr = " segment-routing srv6\n  locator L\n  node-msd\n   max-end-d 9\n  exit\n exit\n";
+    let mut net = Net::new();
+    for i in 1..=3 {
+        net.router(&conf(i, "49.0001", &["eth0", "eth1"], &format!(" is-type level-1\n topology ipv6-unicast\n{sr}"), if i == 3 { P2P } else { "" }));
+        net.nodes[i - 1].e.set_locator("L", Some(loc(i, i != 1)));
+    }
+    let two = |lan: &str| conf(2, "49.0001", &["eth0"], &format!(" is-type level-1\n topology ipv6-unicast\n{sr}"), "") + &format!("interface eth1\n ipv6 router isis 1\n{lan}exit\n");
+    wire(&mut net, (0, "eth0"), (1, "eth0"));
+    let last = wire(&mut net, (1, "eth1"), (2, "eth0"));
+    net.configure(1, &two(" isis network point-to-point\n"));
+    net.run(30_000);
+    // The locator is the router's own segment, and a prefix that others can reach.
+    let fib = |net: &Net, i: usize, p: &str| net.nodes[i].fib.get(&p.parse().unwrap()).map(|a| a.group.nexthops()[0].gateway.unwrap().to_string());
+    assert_eq!(fib(&net, 0, "fc00:0:3::/48"), Some("fe80::2:1".into()));
+    assert_eq!(fib(&net, 2, "fc00:0:1::/48"), Some("fe80::2:2".into()));
+    let sids = |net: &Net, i: usize| net.nodes[i].sids.iter().map(|(s, a)| (s.to_string(), *a)).collect::<Vec<_>>();
+    let x = |g: &str, ifindex| SidAction::EndX { gateway: g.parse().unwrap(), ifindex };
+    assert_eq!(sids(&net, 0), [("fc00:0:1::".into(), SidAction::End), ("fc00:0:1:feff::".into(), x("fe80::2:1", 1))]);
+    assert_eq!(sids(&net, 1), [("fc00:0:2::".into(), SidAction::End), ("fc00:0:2:fdfe::".into(), x("fe80::3:1", 2)), ("fc00:0:2:fdff::".into(), x("fe80::1:1", 1))]);
+    let show = |net: &Net, w: &str| isis::show::show(&[&net.nodes[0].e], &w.split(' ').collect::<Vec<_>>()).unwrap();
+    let db = show(&net, "database detail");
+    for w in [
+        "SRv6 Locator: fc00:0:2::/48 (Metric: 0) ipv6-unicast", "SRv6 End SID Endpoint Behavior: uN, SID value: fc00:0:2::",
+        "SRv6 End SID Endpoint Behavior: End, SID value: fc00:0:1::", "Behavior: uN PSP, SID value: fc00:0:3::",
+        "SRv6 Lan End.X SID: fc00:0:2:fdff::, Algorithm: SPF, Weight: 0, Endpoint Behavior: uA, Flags: B:0, S:0, P:0 Neighbor-ID: 0000.0000.0001",
+        "SRv6 End.X SID: fc00:0:2:fdfe::, Algorithm: SPF, Weight: 0, Endpoint Behavior: uA, Flags: B:0, S:0, P:0\n",
+        "Locator Block length: 32, Locator Node length: 16, Function length: 16, Argument length: 0",
+    ] {
+        assert!(db.contains(w), "{w}: {db}");
+    }
+    let nodes = show(&net, "segment-routing srv6 node");
+    assert!(nodes.contains(" 0000.0000.0003  SPF        3           3                2                 9              \n"), "{nodes}");
+    // A neighbour that is gone takes its segment along; a new one gets one.
+    net.set_up(last, false, false);
+    net.run(10_000);
+    assert_eq!((sids(&net, 1).len(), fib(&net, 0, "fc00:0:3::/48")), (2, None));
+    net.set_up(last, true, false);
+    net.run(20_000);
+    assert_eq!((sids(&net, 1).len(), fib(&net, 0, "fc00:0:3::/48").is_some()), (3, true));
+    // Another locator, then none.
+    let mut l = loc(7, true);
+    l.name = "L".into();
+    net.nodes[1].e.set_locator("L", Some(l));
+    net.run(10_000);
+    assert_eq!(sids(&net, 1)[1].0, "fc00:0:7:fdfe::");
+    assert_eq!((fib(&net, 0, "fc00:0:2::/48"), fib(&net, 0, "fc00:0:7::/48").is_some()), (None, true));
+    net.nodes[1].e.set_locator("L", None);
+    net.run(10_000);
+    assert_eq!((sids(&net, 1).len(), fib(&net, 0, "fc00:0:7::/48")), (0, None));
+    assert!(!show(&net, "database detail").contains("fc00:0:7:"));
 }

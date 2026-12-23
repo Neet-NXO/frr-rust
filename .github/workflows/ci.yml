@@ -48,3 +48,20 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
           ZEBRA_TEST_ALL: 1
+
+  # With Debian 13, as the Dockerfile says.
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker build -t frr-rust .
+      - name: Does it start?
+        run: |
+          docker run -d --name r1 --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_ADMIN frr-rust
+          for i in $(seq 20); do
+            docker exec r1 vtysh -c 'show modules' && docker exec r1 vtysh -c 'show ip route' && exit
+            sleep 1
+          done
+          docker logs r1
+          exit 1

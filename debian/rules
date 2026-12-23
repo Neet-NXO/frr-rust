@@ -1,0 +1,28 @@
+#!/usr/bin/make -f
+export DH_VERBOSE = 1
+# debhelper gives every step an empty home. Rust and the crates are downloaded, or
+# taken from here if they already are.
+export RUSTUP_HOME ?= $(HOME)/.rustup
+export CARGO_HOME ?= $(HOME)/.cargo
+export CARGO_TARGET_DIR ?= $(CURDIR)/target
+
+%:
+	dh $@
+
+# Not CMake's: that is only for libyang, which cargo builds.
+override_dh_auto_configure:
+
+override_dh_auto_build:
+	cargo build --release --locked -p frr
+
+# The tests need root and network namespaces: cargo test --workspace.
+override_dh_auto_test:
+
+override_dh_auto_install:
+	install -D -m 755 $(CARGO_TARGET_DIR)/release/frr debian/frr-rust/usr/sbin/frr
+	install -D -m 755 $(CARGO_TARGET_DIR)/release/vtysh debian/frr-rust/usr/bin/vtysh
+	install -D -m 644 tools/frr.service debian/frr-rust/usr/lib/systemd/system/frr.service
+	install -D -m 644 debian/networkd.conf debian/frr-rust/usr/lib/systemd/networkd.conf.d/50-frr.conf
+
+# What cargo has built is kept: it takes minutes.
+override_dh_auto_clean:

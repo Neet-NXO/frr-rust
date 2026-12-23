@@ -2,6 +2,7 @@
 
 use crate::conf::{compile, Conf, SCHEMA};
 use crate::engine::{Engine, Kind, Out, ALL_IS, ALL_L1, ALL_L2};
+use crate::srv6::Pool;
 use crate::tlv::SysId;
 use bfd_api::{Bfd, SessionKey, SessionParams};
 use filter::Filters;
@@ -16,6 +17,7 @@ use module_api::{Command, ConfigLine, Context, Instance, Module, Section};
 use rib_api::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::net::Ipv6Addr;
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -223,6 +225,11 @@ pub struct Proc {
     ldp: Option<Box<dyn Asking>>,
     wanted: BTreeMap<(String, String), BTreeSet<Tunnel>>,
     remote: BTreeMap<Tunnel, RemoteLabels>,
+    /// For SRv6: the locators, functions in use, and segments of each area and of all.
+    locators: BTreeMap<String, Locator>,
+    pool: Arc<Mutex<Pool>>,
+    segments: BTreeMap<(String, String), BTreeMap<Ipv6Addr, SidAction>>,
+    sids: BTreeMap<Ipv6Addr, SidAction>,
     buf: Vec<u8>,
     /// After a restart: when the RIB may forget what is still missing. IS-IS itself
     /// has no graceful restart, as in FRR.
@@ -238,10 +245,10 @@ impl Proc {
     fn new(fabric: bool, ctx: &Context, handle: Handle<Proc>) -> io::Result<Proc> {
         let h = handle.clone();
         let rib = ctx.connect_rib(Proto::Isis, Box::new(move |ev| h.rib_event(ev))).map_err(io::Error::other)?;
-        rib.subscribe(Subscription { interfaces: true, vrfs: true, ..Default::default() }).map_err(io::Error::other)?;
+        rib.subscribe(Subscription { interfaces: true, vrfs: true, locators: !fabric, ..Default::default() }).map_err(io::Error::other)?;
         Ok(Proc {
             fabric, hostname: system_name(), rib, handle, wall: 0, links: BTreeMap::new(), vrfs: BTreeMap::new(), confs: vec![], members: vec![],
-            subscribed: BTreeSet::new(), bfd: BfdSessions::default(), synced: BTreeSet::new(), ldp: None, wanted: BTreeMap::new(), remote: BTreeMap::new(), buf: vec![0; 65536],
+            subscribed: BTreeSet::new(), bfd: BfdSessions::default(), synced: BTreeSet::new(), ldp: None, segments: BTreeMap::new(), sids: BTreeMap::new(), pool: Default::default(), locators: BTreeMap::new(), wanted: BTreeMap::new(), remote: BTreeMap::new(), buf: vec![0; 65536],
             again: ctx.restarted(), sweep: None,
         })
     }
@@ -265,6 +272,9 @@ impl Proc {
             m.e.installed.keys().for_each(|p| b.withdraw(*p));
             let _ = self.rib.submit(b);
             let _ = self.rib.set_labels(m.e.sr.labels.keys().map(|l| (*l, None)).collect());
+            if self.segments.remove(&m.name).is_some() {
+                self.set_sids();
+            }
             if self.wanted.remove(&m.name).is_some() {
                 self.ask_ldp();
             }
@@ -283,6 +293,8 @@ impl Proc {
                     let mut e = Engine::new(vrf.id, now, self.wall, seed);
                     e.set_hostname(&self.hostname);
                     e.set_router_id(vrf.router_id);
+                    e.srv6.pool = self.pool.clone();
+                    e.srv6.locators = self.locators.clone();
                     self.members.push(Member { name, e, socks: BTreeMap::new() });
                     fresh = true;
                     self.members.len() - 1
@@ -308,8 +320,31 @@ impl Proc {
         let want: BTreeSet<Proto> = self.members.iter().flat_map(|m| m.e.redist_protos()).collect();
         if want != self.subscribed || again && !want.is_empty() {
             self.subscribed = want.clone();
-            let s = Subscription { interfaces: true, vrfs: true, redistribute: want.into_iter().collect(), ..Default::default() };
+            let s = Subscription { interfaces: true, vrfs: true, locators: !self.fabric, redistribute: want.into_iter().collect(), ..Default::default() };
             let _ = self.rib.subscribe(s);
+        }
+    }
+
+    /// Tell the RIB about segments that are new, changed or in no instance any more.
+    fn set_sids(&mut self) {
+        let want: BTreeMap<Ipv6Addr, SidAction> = self.segments.values().flatten().map(|(s, a)| (*s, *a)).collect();
+        for s in self.sids.keys().filter(|s| !want.contains_key(s)) {
+            let _ = self.rib.set_sid(*s, None);
+        }
+        for (s, a) in want.iter().filter(|(s, a)| self.sids.get(s) != Some(a)) {
+            let _ = self.rib.set_sid(*s, Some(*a));
+        }
+        self.sids = want;
+    }
+
+    fn locator(&mut self, name: &str, l: Option<Locator>, now: Ms) {
+        for m in &mut self.members {
+            m.e.now = now;
+            m.e.set_locator(name, l.clone());
+        }
+        match l {
+            Some(l) => drop(self.locators.insert(name.into(), l)),
+            None => drop(self.locators.remove(name)),
         }
     }
 
@@ -331,6 +366,10 @@ impl Proc {
                 }
                 Out::Release(a, n) => {
                     let _ = self.rib.release_labels(a, n);
+                }
+                Out::Sids(s) => {
+                    self.segments.insert(m.name.clone(), s);
+                    self.set_sids();
                 }
                 Out::Trap(t) => module_api::snmp::trap(t),
                 // LDP runs in the default VRF only.
@@ -495,6 +534,9 @@ impl rt::Engine for Proc {
                     m.e.sr_reserved(start, size);
                 }
             }
+            RibEvent::Locator(l) => self.locator(&l.name.clone(), Some(l), now),
+            RibEvent::LocatorGone { name } => self.locator(&name, None, now),
+            RibEvent::SidFailed { sid, error } => module_api::warn!("segment {sid}: {error}"),
             RibEvent::LabelFailed { label, error } => module_api::warn!("label {label}: {error}"),
             RibEvent::Redistribute { vrf, routes } => {
                 for m in self.members.iter_mut().filter(|m| m.e.vrf == vrf) {
