@@ -266,7 +266,7 @@ impl Host {
 
     /// Pass on where to log to.
     fn log_settings(&self) {
-        let conf = self.slots.iter().find(|s| s.module.name() == crate::core::NAME).map(|s| lock(&s.state).config.clone()).unwrap_or_default();
+        let conf = self.core_config();
         let text: String = conf.lines().filter(|l| l.starts_with("log ")).flat_map(|l| [l, "\n"]).collect();
         let mut g = lock(&self.log);
         if *g != text {
@@ -668,9 +668,13 @@ impl Host {
         rx.recv().unwrap_or_else(|_| Err("shutting down".into()))
     }
 
+    /// Settings of the command line, lists and maps, as in the configuration.
+    pub fn core_config(&self) -> String {
+        self.slots.iter().find(|s| s.module.name() == crate::core::NAME).map(|s| lock(&s.state).config.clone()).unwrap_or_default()
+    }
+
     pub fn hostname(&self) -> String {
-        let i = self.slots.iter().position(|s| s.module.name() == crate::core::NAME);
-        let conf = i.and_then(|i| lock(&self.slots[i].state).config.lines().find_map(|l| l.strip_prefix("hostname ").map(str::to_string)));
+        let conf = self.core_config().lines().find_map(|l| l.strip_prefix("hostname ").map(str::to_string));
         conf.or_else(|| Some(std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?.trim().to_string())).unwrap_or_else(|| "frr".into())
     }
 
@@ -762,10 +766,11 @@ impl Host {
 
     /// Make this the configuration. Returns what could not be done.
     pub fn replace(&self, text: &str) -> Vec<String> {
-        let new = Tree::parse(text);
+        // Again each time: the new configuration can be what turns encryption on.
+        let new = || Tree::parse(&crate::password::keep_encrypted(text, &self.core_config()));
         let mut problems = vec![];
         for round in 0..3 {
-            let lines = self.running().diff(&new, round == 0);
+            let lines = self.running().diff(&new(), round == 0);
             if lines.is_empty() {
                 return vec![];
             }
@@ -773,7 +778,7 @@ impl Host {
             // In the last round there is no further chance to get it right.
             problems = r.errors.into_iter().map(|(n, e)| format!("'{}': {e}", lines[n].line)).collect();
         }
-        let left = self.running().diff(&new, false);
+        let left = self.running().diff(&new(), false);
         if left.is_empty() {
             return vec![];
         }

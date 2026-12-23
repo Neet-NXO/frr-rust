@@ -6,14 +6,17 @@ pub mod app;
 pub mod check;
 pub mod child;
 pub mod core;
+pub mod edit;
 pub mod grammar;
 pub mod guard;
 pub mod host;
 pub mod logging;
+pub mod password;
 pub mod remote;
 pub mod server;
 pub mod services;
 pub mod session;
+pub mod telnet;
 pub mod tree;
 
 pub use host::Host;

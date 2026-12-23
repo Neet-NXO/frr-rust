@@ -3,9 +3,11 @@
 use crate::child::{self, ServiceDef};
 use crate::guard::{self, Env, Guard, MGMT};
 use crate::host::{notify, Options, Processes};
-use crate::{check, core, logging, server, Host};
+use crate::{check, core, logging, server, telnet, Host};
 use module_api::{error, info, Module};
 use std::ffi::OsString;
+use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -23,6 +25,9 @@ if it dies. Command line: vtysh
              start; those not announced again by then are removed (default 0)
   -r         leave the routes in the kernel at exit
   -x NAME    do not start this module; can be repeated
+  -P PORTS   offer the command line to telnet on these ports, for example
+             2600,2601; `frr` stands for those of all of FRR's daemons
+  -A ADDR    address for -P (default 127.0.0.1)
   -l         list the modules
   -C         check the configuration file, change nothing, and exit
 
@@ -37,6 +42,8 @@ pub struct Args {
     pub graceful: u64,
     pub retain: bool,
     without: Vec<String>,
+    /// Where the command line answers to telnet.
+    pub telnet: Vec<SocketAddr>,
     list: bool,
     check: bool,
     /// Try what comes on standard input.
@@ -54,12 +61,14 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         graceful: 0,
         retain: false,
         without: vec![],
+        telnet: vec![],
         list: false,
         check: false,
         check_child: false,
         child: None,
     };
     let (mut socket, mut run_dir) = (None, None);
+    let (mut ports, mut addr) = (vec![], IpAddr::from([127, 0, 0, 1]));
     while let Some(o) = it.next() {
         let mut v = || it.next().ok_or(format!("{o} needs a value"));
         match o.as_str() {
@@ -70,6 +79,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "-g" => a.graceful = v()?.parse().map_err(|_| "-g needs a number of seconds")?,
             "-r" => a.retain = true,
             "-x" => a.without.push(v()?),
+            "-P" => ports = telnet::ports(&v()?)?,
+            "-A" => addr = v()?.parse().map_err(|_| "-A needs an IP address")?,
             "-l" => a.list = true,
             "-C" | "--dryrun" => a.check = true,
             "--check" => a.check_child = true,
@@ -78,6 +89,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             _ => return Err(format!("unknown option {o}")),
         }
     }
+    a.telnet = ports.into_iter().map(|p| SocketAddr::new(addr, p)).collect();
     if let Some(s) = &socket {
         a.run_dir = s.with_extension("d");
         a.socket = s.clone();
@@ -164,11 +176,12 @@ fn run_guard(a: &Args, all: &[Box<dyn Module>], services: &[ServiceDef]) -> Resu
     let modules: Vec<String> = all.iter().map(|m| m.name()).filter(|n| *n != core::NAME).map(str::to_string).collect();
     let services = services.iter().filter(|s| modules.iter().any(|m| m == s.owner)).map(|s| (s.name.into(), s.owner.into())).collect();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    Guard { run_dir: a.run_dir.clone(), args, vtysh: a.socket.clone(), modules, services }.run()
+    Guard { run_dir: a.run_dir.clone(), args, vtysh: a.socket.clone(), telnet: a.telnet.clone(), modules, services }.run()
 }
 
 fn run_management(a: &Args, all: Vec<Box<dyn Module>>, env: Env) -> Result<(), String> {
-    let vtysh = env.listener("vtysh").ok_or("not started by the main process")?;
+    let vtysh: UnixListener = env.listener("vtysh").ok_or("not started by the main process")?;
+    let telnet: Vec<TcpListener> = (0..a.telnet.len()).filter_map(|i| env.listener(&telnet::socket(i))).collect();
     let listener = env.listener(MGMT).ok_or("not started by the main process")?;
     let processes = Processes { listener, run_dir: env.run_dir, local: vec![core::NAME], resume: env.restarted };
     let opt = Options { config: a.config.clone(), state_dir: a.state_dir.clone() };
@@ -179,6 +192,7 @@ fn run_management(a: &Args, all: Vec<Box<dyn Module>>, env: Env) -> Result<(), S
         .spawn(move || {
             let r = Host::start(all, opt, Some(processes)).and_then(|(host, _)| {
                 server::serve(vtysh, host.clone()).map_err(|e| e.to_string())?;
+                telnet.into_iter().try_for_each(|l| telnet::serve(l, host.clone())).map_err(|e| e.to_string())?;
                 Ok(host)
             });
             if r.is_ok() {
@@ -236,6 +250,10 @@ mod tests {
         assert_eq!(p("-s /tmp/a.sock"), ("/tmp/a.sock".into(), "/tmp/a.d".into()));
         assert_eq!(p("-R /x"), ("/x/vtysh.sock".into(), "/x".into()));
         assert_eq!(p("-R /x -s /y"), ("/y".into(), "/x".into()));
+        let t = |a: &str| parse(a.split(' ').map(str::to_string)).map(|a| a.telnet);
+        assert_eq!(t("-P 2601,2605 -A ::1").unwrap(), ["[::1]:2601".parse().unwrap(), "[::1]:2605".parse().unwrap()]);
+        assert!(t("-P frr").unwrap().contains(&"127.0.0.1:2605".parse().unwrap()));
+        assert!(t("-P 0").is_err() && t("-P x").is_err());
         assert!(parse(["-g".to_string()].into_iter()).is_err());
     }
 }
