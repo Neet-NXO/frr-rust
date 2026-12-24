@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 yang5 = { version = "0.8", features = ["bundled"] }
 roxmltree = "0.21"
 libc = "0.2"

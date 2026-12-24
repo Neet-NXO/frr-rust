@@ -3,7 +3,6 @@
 use crate::host::lock;
 use module_api::warn;
 use std::ffi::{c_char, CStr, CString};
-use std::io::Read;
 use std::sync::Mutex;
 
 type Crypt = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char;
@@ -35,14 +34,14 @@ fn crypt(password: &str, salt: &str) -> Option<String> {
 fn hash(password: &str) -> Option<String> {
     const LETTERS: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let mut b = [0; 16];
-    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).ok()?;
+    getrandom::fill(&mut b).ok()?;
     let salt: String = b.iter().map(|b| LETTERS[*b as usize % 64] as char).collect();
     crypt(password, &format!("$6${salt}$"))
 }
 
 /// In time that does not depend on where they differ.
 fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (a, b)| d | (a ^ b)) == 0
+    constant_time_eq::constant_time_eq(a.as_bytes(), b.as_bytes())
 }
 
 /// The part before the password, whether it is encrypted, and the password.

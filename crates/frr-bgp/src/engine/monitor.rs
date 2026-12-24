@@ -13,6 +13,8 @@ use crate::wire::attr::EncodeCtx;
 use crate::wire::nlri::{self, Key};
 use crate::wire::open::Open;
 use crate::wire::update;
+use jiff::fmt::strtime;
+use jiff::ZonedDateTime;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -1023,25 +1025,12 @@ fn ends(o: &mut Vec<u8>, p: &Peer, as4: bool) {
     put_ip(o, local.unwrap_or(if remote.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() }));
 }
 
-fn local_time() -> libc::tm {
-    // SAFETY: both functions only write to their valid arguments.
-    unsafe {
-        let t = libc::time(std::ptr::null_mut());
-        let mut tm = std::mem::zeroed();
-        libc::localtime_r(&t, &mut tm);
-        tm
-    }
-}
-
 /// Open the file of a dump; its name may contain date and time (strftime).
 fn open(d: &Dump) -> Option<File> {
-    use std::os::unix::ffi::OsStrExt;
-    let tm = local_time();
-    let mut b = [0u8; 4096];
-    let c = std::ffi::CString::new(d.path.as_str()).ok()?;
-    // SAFETY: a C string, and a buffer with its size.
-    let n = unsafe { libc::strftime(b.as_mut_ptr() as *mut libc::c_char, b.len(), c.as_ptr(), &tm) };
-    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(&b[..n]));
+    // What it does not know stays as it is.
+    let c = strtime::Config::new().lenient(true);
+    let path = strtime::BrokenDownTime::from(&ZonedDateTime::now()).to_string_with_config(&c, &d.path).ok()?;
+    let path = std::path::Path::new(&path);
     match File::create(path) {
         Ok(f) => Some(f),
         Err(e) => {
@@ -1058,8 +1047,8 @@ fn after(d: &Dump) -> Option<Instant> {
         return None;
     }
     if i < 86400 && 86400 % i == 0 {
-        let tm = local_time();
-        let day = (tm.tm_sec + 60 * tm.tm_min + 3600 * tm.tm_hour) as u32;
+        let t = ZonedDateTime::now();
+        let day = t.second() as u32 + 60 * t.minute() as u32 + 3600 * t.hour() as u32;
         i -= day % i;
     }
     Some(Instant::now() + Duration::from_secs(i as u64))

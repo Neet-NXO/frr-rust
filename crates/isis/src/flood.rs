@@ -66,7 +66,7 @@ impl Engine {
         let Some(c) = self.circuits.get_mut(&i) else { return };
         c.lv(l).ssn.insert(id);
         let wait = if soon { 50 } else { c.conf.psnp.at(l) as Ms * 1000 };
-        let at = self.now + self.rng.jitter(wait, 10);
+        let at = self.now + self.rng.reduce(wait, 10);
         self.timers.set_min(T::Psnp(i, l), at);
     }
 
@@ -278,7 +278,7 @@ impl Engine {
         if self.conf.fabric || c.kind == Kind::Lan && c.lv[l as usize - 1].is_dis {
             self.send_csnp(i, l);
         }
-        let at = self.now + self.rng.jitter(every, 10);
+        let at = self.now + self.rng.reduce(every, 10);
         self.timers.set(T::Csnp(i, l), at);
     }
 

@@ -316,7 +316,7 @@ impl Engine {
         }
         if changed || !self.timers.active(T::Refresh(l, pn)) {
             let every = (self.conf.refresh.at(l) as Ms).min(lifetime as Ms - 300) * 1000;
-            let at = now + self.rng.jitter(every.max(1000), 5);
+            let at = now + self.rng.reduce(every.max(1000), 5);
             self.timers.set_min(T::Refresh(l, pn), at);
         }
     }

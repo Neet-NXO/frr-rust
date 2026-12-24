@@ -124,7 +124,7 @@ impl Engine {
         b[17..19].copy_from_slice(&n.to_be_bytes());
         c.conf.password.seal(&mut b, at);
         let dst = self.dest(c, l);
-        let next = self.now + self.rng.jitter(interval, 10);
+        let next = self.now + self.rng.reduce(interval, 10);
         self.timers.set(T::Hello(i, l), next);
         self.emit(i, dst, b);
     }

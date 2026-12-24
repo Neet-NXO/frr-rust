@@ -1,7 +1,11 @@
 //! Packets that must be built by hand: echo packets, which are addressed to
 //! ourselves but sent to the neighbor, and S-BFD packets in an SRv6 tunnel.
 
-use proto_rt::wire::{checksum, pseudo4, pseudo6, Rd, Wr};
+use etherparse::{
+    IpDscp, IpHeaders, IpNumber, Ipv4Header, Ipv6Header, Ipv6RawExtHeader, LinkSlice, NetSlice, PacketBuilder,
+    SlicedPacket, TransportSlice,
+};
+use proto_rt::wire::{Rd, Wr};
 use rib_api::Mac;
 use std::net::{IpAddr, Ipv6Addr};
 
@@ -38,51 +42,46 @@ pub fn parse_echo(b: &[u8]) -> Option<(u32, u64)> {
     ))
 }
 
-/// An IP packet with a UDP datagram, TTL 255, marked as network control.
-fn ip_udp(src: IpAddr, dst: IpAddr, sport: u16, dport: u16, data: &[u8]) -> Vec<u8> {
-    let ulen = 8 + data.len() as u16;
-    let mut udp = Vec::with_capacity(ulen as usize);
-    udp.p16(sport).p16(dport).p16(ulen).p16(0).bytes(data);
-    let mut b = Vec::with_capacity(40 + udp.len());
-    let sum = match (src, dst) {
+/// Headers with TTL 255, marked as network control (CS6).
+fn headers(src: IpAddr, dst: IpAddr) -> IpHeaders {
+    match (src, dst) {
         (IpAddr::V4(s), IpAddr::V4(d)) => {
-            b.p8(0x45)
-                .p8(0xc0)
-                .p16(20 + ulen)
-                .p32(0)
-                .p8(255)
-                .p8(17)
-                .p16(0)
-                .addr(src)
-                .addr(dst);
-            let c = checksum(&[&b]);
-            b.set16(10, c);
-            checksum(&[&pseudo4(s, d, ulen, 17), &udp])
+            let h = Ipv4Header {
+                dscp: IpDscp::CS6,
+                dont_fragment: false,
+                time_to_live: 255,
+                source: s.octets(),
+                destination: d.octets(),
+                ..Default::default()
+            };
+            IpHeaders::Ipv4(h, Default::default())
         }
-        (IpAddr::V6(s), IpAddr::V6(d)) => {
-            b.p32(6 << 28 | 0xc0 << 20)
-                .p16(ulen)
-                .p8(17)
-                .p8(255)
-                .addr(src)
-                .addr(dst);
-            checksum(&[&pseudo6(s, d, ulen as u32, 17), &udp])
-        }
+        (IpAddr::V6(s), IpAddr::V6(d)) => IpHeaders::Ipv6(ipv6(s, d), Default::default()),
         _ => unreachable!("addresses of different families"),
-    };
-    udp.set16(6, if sum == 0 { 0xffff } else { sum });
-    b.bytes(&udp);
-    b
+    }
 }
+
+fn ipv6(src: Ipv6Addr, dst: Ipv6Addr) -> Ipv6Header {
+    Ipv6Header {
+        traffic_class: 0xc0,
+        hop_limit: 255,
+        source: src.octets(),
+        destination: dst.octets(),
+        ..Default::default()
+    }
+}
+
+const FITS: &str = "small, and written to memory";
 
 /// From and to our own address, but sent to the neighbor's MAC address: its
 /// forwarding plane returns it.
-pub fn echo_frame(ours: &[u8], neighbor: Mac, local: IpAddr, payload: &[u8]) -> Vec<u8> {
+pub fn echo_frame(ours: Mac, neighbor: Mac, local: IpAddr, payload: &[u8]) -> Vec<u8> {
     let mut b = Vec::with_capacity(110);
-    b.bytes(&neighbor)
-        .bytes(ours)
-        .p16(if local.is_ipv4() { 0x0800 } else { 0x86dd });
-    b.bytes(&ip_udp(local, local, ECHO_PORT, ECHO_PORT, payload));
+    PacketBuilder::ethernet2(ours, neighbor)
+        .ip(headers(local, local))
+        .udp(ECHO_PORT, ECHO_PORT)
+        .write(&mut b, payload)
+        .expect(FITS);
     b
 }
 
@@ -95,27 +94,23 @@ pub struct Frame<'a> {
 
 /// Take apart what a packet socket with `only_udp_ports` delivers.
 pub fn parse_frame(b: &[u8]) -> Option<Frame<'_>> {
-    let mut r = Rd(b);
-    r.take(6).ok()?;
-    let src_mac = r.array().ok()?;
-    let src: IpAddr = match r.u16().ok()? {
-        0x0800 => {
-            let (h, rest) = proto_rt::sock::strip_ipv4(r.0)?;
-            r = Rd(rest);
-            <[u8; 4]>::try_from(&h[12..16]).ok()?.into()
-        }
-        0x86dd => <[u8; 16]>::try_from(&r.take(40).ok()?[8..24]).ok()?.into(),
+    let p = SlicedPacket::from_ethernet(b).ok()?;
+    let Some(LinkSlice::Ethernet2(eth)) = p.link else {
+        return None;
+    };
+    let src = match p.net? {
+        NetSlice::Ipv4(ip) => ip.header().source_addr().into(),
+        NetSlice::Ipv6(ip) => ip.header().source_addr().into(),
         _ => return None,
     };
-    r.u16().ok()?;
-    let dst_port = r.u16().ok()?;
-    let len = r.u16().ok()?.checked_sub(8)? as usize;
-    r.u16().ok()?;
+    let Some(TransportSlice::Udp(udp)) = p.transport else {
+        return None;
+    };
     Some(Frame {
-        src_mac,
+        src_mac: eth.source(),
         src,
-        dst_port,
-        data: r.take(len).ok()?,
+        dst_port: udp.destination_port(),
+        data: udp.payload(),
     })
 }
 
@@ -130,33 +125,29 @@ pub fn srv6_packet(
     dport: u16,
     data: &[u8],
 ) -> (Ipv6Addr, Vec<u8>) {
-    let inner = ip_udp(src.into(), dst.into(), sport, dport, data);
+    let mut inner = vec![];
+    PacketBuilder::ip(headers(src.into(), dst.into()))
+        .udp(sport, dport)
+        .write(&mut inner, data)
+        .expect(FITS);
     let more = &segs[1..];
-    let srh = if more.is_empty() {
-        0
-    } else {
-        8 + 16 * more.len()
-    };
-    let mut b = Vec::with_capacity(40 + srh + inner.len());
-    b.p32(6 << 28 | 0xc0 << 20)
-        .p16((srh + inner.len()) as u16)
-        .p8(if srh > 0 { 43 } else { 41 })
-        .p8(255);
-    b.addr(outer.into()).addr(segs[0].into());
-    if srh > 0 {
-        // Type 4. The first segment is only in the destination address.
-        b.p8(41)
-            .p8(2 * more.len() as u8)
-            .p8(4)
-            .p8(more.len() as u8)
-            .p8(more.len() as u8 - 1)
-            .p8(0)
-            .p16(0);
-        for s in more.iter().rev() {
-            b.addr((*s).into());
-        }
+    let mut b = vec![];
+    let mut h = ipv6(outer, segs[0]);
+    h.next_header = IpNumber::IPV6;
+    let mut srh = vec![];
+    if !more.is_empty() {
+        // Type 4, segments left, last entry, flags, tag. The first segment is only in
+        // the destination address.
+        srh.p8(4).p8(more.len() as u8).p8(more.len() as u8 - 1).p8(0).p16(0);
+        more.iter().rev().for_each(|s| srh.extend(s.octets()));
+        let r = Ipv6RawExtHeader::new_raw(IpNumber::IPV6, &srh).expect("a multiple of eight, less two");
+        h.next_header = IpNumber::IPV6_ROUTE_HEADER;
+        srh = r.to_bytes().to_vec();
     }
-    b.bytes(&inner);
+    h.payload_length = (srh.len() + inner.len()) as u16;
+    b.extend(h.to_bytes());
+    b.extend(srh);
+    b.extend(inner);
     (segs[0], b)
 }
 
@@ -168,12 +159,12 @@ mod tests {
     fn echo() {
         for a in ["192.0.2.1", "2001:db8::1"] {
             let a: IpAddr = a.parse().unwrap();
-            let f = echo_frame(&[1; 6], [2; 6], a, &echo_payload(77, 5_000_001));
+            let f = echo_frame([1; 6], [2; 6], a, &echo_payload(77, 5_000_001));
             let p = parse_frame(&f).unwrap();
             assert_eq!((p.src_mac, p.src, p.dst_port), ([1; 6], a, ECHO_PORT));
             assert_eq!(parse_echo(p.data), Some((77, 5_000_001)));
             if a.is_ipv4() {
-                assert_eq!(checksum(&[&f[14..34]]), 0);
+                assert_eq!(proto_rt::wire::checksum(&[&f[14..34]]), 0);
             }
             (0..f.len()).for_each(|n| assert!(parse_frame(&f[..n]).is_none()));
         }

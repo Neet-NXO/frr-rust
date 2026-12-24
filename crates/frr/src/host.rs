@@ -5,8 +5,9 @@
 //! in one of its own, which the main process starts and which then connects.
 
 use crate::grammar::Grammar;
-use crate::remote::{Conn, End, Op, Parser, Remote};
+use crate::remote::{Conn, End, Op, Remote};
 use crate::tree::{self, Tree};
+use module_api::rib_api::wire;
 use module_api::*;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -291,8 +292,7 @@ impl Host {
         for s in &self.slots {
             let remote = lock(&s.state).live.as_ref().and_then(|l| l.remote.clone());
             if let Some(b) = remote.and_then(|r| r.ask(Op::Recent, &[])) {
-                let mut p = Parser(&b);
-                v.extend(std::iter::from_fn(|| p.str().map(str::to_string)));
+                v.extend(wire::get::<Vec<String>>(&b).unwrap_or_default());
             }
         }
         crate::logging::set_others(v);

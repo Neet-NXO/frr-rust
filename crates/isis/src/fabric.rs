@@ -250,7 +250,7 @@ impl Engine {
         }
         for i in self.circuits.keys().copied().collect::<Vec<_>>() {
             if self.timers.active(T::Csnp(i, L2)) {
-                let at = self.now + self.rng.jitter(delay as Ms, 10);
+                let at = self.now + self.rng.reduce(delay as Ms, 10);
                 self.timers.set(T::Csnp(i, L2), at);
             }
         }

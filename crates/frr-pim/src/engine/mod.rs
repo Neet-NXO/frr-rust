@@ -286,7 +286,7 @@ pub struct Engine {
     heap: BinaryHeap<Reverse<(Ms, Key)>>,
     /// Tidy the queue up when it has grown to this.
     heap_limit: usize,
-    rng: u64,
+    rng: proto_rt::Rng,
 
     dirty: Vec<Dirty>,
     routes: HashMap<IpAddr, rpf::Tracked>,
@@ -334,7 +334,7 @@ impl Engine {
             dense_set: 0,
             heap: BinaryHeap::new(),
             heap_limit: HEAP_MIN,
-            rng: seed | 1,
+            rng: proto_rt::Rng::new(seed),
             dirty: vec![],
             routes: HashMap::new(),
             routes_changed: HashSet::new(),
@@ -362,10 +362,7 @@ impl Engine {
 
     /// A number below `n`.
     fn random(&mut self, n: u64) -> u64 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        (self.rng >> 11) % n.max(1)
+        self.rng.range(0, n.max(1) - 1)
     }
 
     pub fn vif(&self, v: u8) -> Option<&Vif> {
