@@ -212,6 +212,7 @@ fn same_displays() {
 fn in_a_vrf() {
     if !available()
         || sh("ip link add frrtprobe type vrf table 77 && ip link del frrtprobe").is_err()
+        || !can(module_api::kernel::Feature::VrfGroups)
     {
         return;
     }

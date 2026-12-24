@@ -32,7 +32,7 @@ const fn rule(needs: &'static [Feature], sections: &'static [Section], words: &'
 }
 
 const RULES: &[Rule] = {
-    use Feature::{Evpn, EvpnMh, Filters, Mlag, Mpls, Resilient, RulePorts, SegmentsV4, Sources, Srv6, Usid, ViaV6, Vrf, VrfMulticast, VrfMulticast6};
+    use Feature::{Evpn, EvpnMh, Filters, Mlag, Mpls, Resilient, RulePorts, SegmentsV4, Sources, Srv6, Usid, ViaV6, Vrf, VrfGroups, VrfMulticast, VrfMulticast6};
     use Section::*;
     &[
         // `vrf default` is always there, see `hits`.
@@ -41,6 +41,15 @@ const RULES: &[Rule] = {
         rule(&[Vrf], &[RouteMap], "match source-vrf"),
         rule(&[Vrf], &[Exec, Top], "debug vrf"),
 
+        rule(&[VrfGroups], &[Top], "router ospf .. vrf"),
+        rule(&[VrfGroups], &[Top], "router rip vrf"),
+        rule(&[VrfGroups], &[Top], "router eigrp .. vrf"),
+        rule(&[VrfGroups], &[Exec], "show ip ospf .. vrf"),
+        rule(&[VrfGroups], &[Exec], "clear ip ospf .. vrf"),
+        rule(&[VrfGroups], &[Exec], "show ip rip .. vrf"),
+        rule(&[VrfGroups], &[Exec], "clear ip rip .. vrf"),
+        rule(&[VrfGroups], &[Exec], "show ip eigrp .. vrf"),
+        rule(&[VrfGroups], &[Exec], "clear ip eigrp .. vrf"),
         rule(&[VrfMulticast], &[Top], "router pim vrf"),
         rule(&[VrfMulticast], &[Section::Vrf], "ip mroute"),
         rule(&[VrfMulticast], &[Section::Vrf], "ip igmp"),

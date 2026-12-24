@@ -14,6 +14,7 @@ use crate::wire::open::{negotiate, GrCap, Negotiated, Open};
 use crate::wire::update::{self, Batch, Run};
 use crate::wire::{self, Notification, Rd, HEADER_LEN};
 use crossbeam_channel::Sender;
+use module_api::kernel::vrfs_are_new;
 use socket2::{Domain, Socket, Type};
 use sys::{setopt, Addr};
 use zerocopy::{Immutable, IntoBytes};
@@ -86,6 +87,7 @@ impl Drop for Listener {
     }
 }
 
+#[derive(Clone)]
 pub struct Options {
     /// Port for incoming connections; 0 = do not listen.
     pub port: u16,
@@ -109,6 +111,7 @@ pub fn listening() -> Vec<(Option<String>, i32, SocketAddr)> {
 pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Event>, opt: Options) {
     let mut peers: HashMap<u16, Entry> = HashMap::new();
     let mut listeners: HashMap<Option<String>, Listener> = HashMap::new();
+    let mut default = false;
     let mut rpki: HashMap<Option<String>, tokio::task::JoinSet<()>> = HashMap::new();
     let mut bmp: HashMap<u32, tokio::task::JoinSet<()>> = HashMap::new();
     let mut tasks = tokio::task::JoinSet::new();
@@ -121,8 +124,10 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                 Some(Ctl::Start { peer, conf, sess, stats }) => {
                     // Incoming SYNs are checked against the listener's keys.
                     let old = peers.get(&peer).is_some_and(|e| e.password.is_some());
-                    if let Some(l) = listeners.get(&sess.vrf).filter(|_| conf.password.is_some() || old) {
-                        l.set_key(conf.addr, conf.password.as_deref());
+                    for v in [&sess.vrf, &None].into_iter().take(if beside(&sess.vrf, conf.addr) { 2 } else { 1 }) {
+                        if let Some(l) = listeners.get(v).filter(|_| conf.password.is_some() || old) {
+                            l.set_key(conf.addr, conf.password.as_deref());
+                        }
                     }
                     let (tx, rx) = mpsc::unbounded_channel();
                     peers.insert(peer, Entry { peer, vrf: sess.vrf.clone(), addr: conf.addr, password: conf.password.clone(), tx });
@@ -130,6 +135,12 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                     tasks.spawn(p.run(rx));
                 }
                 Some(Ctl::Listen { vrf, on }) => {
+                    if vrf.is_none() {
+                        if on && !default {
+                            listeners.remove(&None);
+                        }
+                        default = on;
+                    }
                     // A VRF device can come back under a new index.
                     if !on || vrf.is_some() {
                         listeners.remove(&vrf);
@@ -137,12 +148,27 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                     if on && opt.port != 0 && !listeners.contains_key(&vrf) {
                         match listen(&vrf, &opt, &acc_tx) {
                             Ok(l) => {
-                                for e in peers.values().filter(|e| e.vrf == vrf && e.password.is_some()) {
+                                for e in peers.values().filter(|e| (e.vrf == vrf || vrf.is_none() && beside(&e.vrf, e.addr)) && e.password.is_some()) {
                                     l.set_key(e.addr, e.password.as_deref());
                                 }
                                 listeners.insert(vrf, l);
                             }
                             Err(e) => module_api::error!("cannot listen on port {}: {e}", opt.port),
+                        }
+                    }
+                    if vrfs_are_new() {
+                        // See `beside`.
+                        let vrfs = listeners.keys().any(Option::is_some);
+                        if !default && !vrfs {
+                            listeners.remove(&None);
+                        } else if let (false, std::collections::hash_map::Entry::Vacant(v)) = (default, listeners.entry(None)) {
+                            let six = Options { listen: opt.listen.iter().copied().filter(IpAddr::is_ipv6).collect(), ..opt.clone() };
+                            if let (false, Ok(l)) = (six.listen.is_empty() || opt.port == 0, listen(&None, &six, &acc_tx)) {
+                                for e in peers.values().filter(|e| beside(&e.vrf, e.addr) && e.password.is_some()) {
+                                    l.set_key(e.addr, e.password.as_deref());
+                                }
+                                v.insert(l);
+                            }
                         }
                     }
                 }
@@ -181,7 +207,8 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
             Some(_) = tasks.join_next() => {}
             Some(a) = acc_rx.recv() => {
                 let ip = scope::from_socket(a.from);
-                match peers.values().find(|e| e.addr == ip && e.vrf == a.vrf) {
+                let also = |e: &&Entry| e.addr == ip && beside(&e.vrf, ip);
+                match peers.values().find(|e| e.addr == ip && e.vrf == a.vrf).or_else(|| peers.values().find(also)) {
                     Some(e) => { let _ = (e.peer, e.tx.send(Cmd::Incoming(a.s))); }
                     None if a.asked => {}
                     None => {
@@ -207,6 +234,13 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
     let _ = tokio::time::timeout(Duration::from_secs(3), async { while tasks.join_next().await.is_some() {} }).await;
 }
 
+/// Older kernels do not see that a link-local address belongs to a VRF: what comes for this
+/// neighbor arrives at a socket for no VRF. The address comes with its interface, so that
+/// there is only one.
+fn beside(vrf: &Option<String>, addr: IpAddr) -> bool {
+    vrf.is_some() && scope::is_link_local(addr) && vrfs_are_new()
+}
+
 fn listen(vrf: &Option<String>, opt: &Options, tx: &mpsc::UnboundedSender<Accepted>) -> io::Result<Listener> {
     let mut l = Listener { fds: vec![], tasks: vec![] };
     let mut err = None;
@@ -223,7 +257,11 @@ fn listen(vrf: &Option<String>, opt: &Options, tx: &mpsc::UnboundedSender<Accept
             let _ = if a.is_ipv6() { s.set_tclass_v6(0xc0) } else { s.set_tos_v4(0xc0) };
             // SYN-ACKs must pass the neighbour's TTL security check.
             let _ = if a.is_ipv6() { s.set_unicast_hops_v6(255) } else { s.set_ttl_v4(255) };
-            s.bind(&SocketAddr::new(*a, opt.port).into())?;
+            if vrfs_are_new() {
+                sys::bind_beside(&s, &SocketAddr::new(*a, opt.port).into())?;
+            } else {
+                s.bind(&SocketAddr::new(*a, opt.port).into())?;
+            }
             s.listen(128)?;
             TcpListener::from_std(s.into())
         })();

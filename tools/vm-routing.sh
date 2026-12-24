@@ -104,9 +104,19 @@ route-map V6 permit 10
  set ipv6 next-hop global 2001:db8:255::$o
 exit
 router bgp 65000 vrf RED
+ bgp router-id 10.66.0.$i
+ neighbor c$i interface remote-as 65000
+ neighbor c$i bfd
  address-family ipv4 unicast
   redistribute connected
  exit-address-family
+ address-family ipv6 unicast
+  neighbor c$i activate
+ exit-address-family
+exit
+interface c$i vrf RED
+ ipv6 nd ra-interval 3
+ no ipv6 nd suppress-ra
 exit
 EOF
     ip netns exec r$i frr -f /tmp/r$i/frr.conf -s /tmp/r$i/v.sock -d /tmp/r$i/state >/tmp/r$i/log 2>&1 &
@@ -122,9 +132,11 @@ ip netns exec r1 ip route show 172.16.2.0/24
 ip netns exec r1 ip -6 route show 2001:db8:255::2
 ip netns exec r1 ping -c 3 -W 2 10.255.0.2 >/dev/null || fail ping
 if [ -n "$vrf" ]; then
-    until_ok "OSPF in a VRF" has 1 "10.66.2.0/24 .*dev c1" ip route show table 100
+    says 1 "show version" "in VRFs (Linux 4.10)" || until_ok "OSPF in a VRF" has 1 "10.66.2.0/24 .*dev c1" ip route show table 100
     until_ok "OSPFv3 in a VRF" has 1 "2001:db8:66:2::/64 .*dev c1" ip -6 route show table 100
-    ip netns exec r1 ping -c 3 -W 2 -I RED 10.66.2.1 >/dev/null || fail "ping in a VRF"
+    until_ok "BGP over link-local addresses in a VRF" says 1 "show bgp vrf RED neighbors" "BGP state = Established"
+    until_ok "BFD over link-local addresses in a VRF" says 1 "show bfd vrf RED peers" "Status: up"
+    ip netns exec r1 ping -c 3 -W 2 -I RED $(has 1 "10.66.2.0/24" ip route show table 100 && echo 10.66.2.1 || echo 10.0.3.2) >/dev/null || fail "ping in a VRF"
 fi
 hasnt 1 "10.66.2.0" ip route || fail "a route left its VRF"
 ip netns exec r1 ip link set a1 down

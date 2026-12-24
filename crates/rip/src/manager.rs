@@ -209,7 +209,8 @@ impl<const V6: bool> Manager<V6> {
             s.unicast_ttl(64)?;
             s = s.broadcast()?;
         }
-        if vrf != "default" {
+        // Not bound, it gets what comes in other VRFs as well. The engine ignores that.
+        if vrf != "default" && !(V6 && module_api::kernel::vrfs_are_new()) {
             s = s.device(vrf)?;
         }
         s.port(port(V6))

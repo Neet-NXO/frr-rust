@@ -800,6 +800,11 @@ impl Manager {
                 .values()
                 .map(|a| (VrfId::DEFAULT, Port::Sbfd, a.is_ipv6())),
         );
+        if module_api::kernel::vrfs_are_new() {
+            // For neighbors with link-local addresses in VRFs.
+            let more: Vec<_> = want.iter().filter(|w| w.2 && matches!(w.1, Port::Single | Port::Echo)).map(|w| (VrfId::DEFAULT, w.1, true)).collect();
+            want.extend(more);
+        }
         let old: Vec<_> = self
             .shared
             .keys()
@@ -1395,6 +1400,7 @@ impl Protocol for Manager {
                         return;
                     };
                     let d = &buf[..m.len];
+                    let vrf = self.ifaces.get(m.ifindex).map_or(vrf, |i| i.vrf);
                     match port {
                         Port::Single => self.control(vrf, false, &m, d, now),
                         Port::Multi => self.control(vrf, true, &m, d, now),

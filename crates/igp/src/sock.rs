@@ -1,7 +1,8 @@
 //! Raw sockets, one for each interface. Being bound to the interface also puts
 //! them into its VRF, if the kernel is not too old for that.
 
-use proto_rt::sock::{setopt, strip_ipv4, vrfs_hide_interfaces};
+use module_api::kernel::vrfs_hide_interfaces;
+use proto_rt::sock::{setopt, strip_ipv4};
 use proto_rt::{SendOpt, Sock};
 use socket2::{Domain, Protocol, SockFilter, Socket, Type};
 use std::io::{self, IoSlice};

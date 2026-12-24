@@ -2,10 +2,11 @@
 
 use crate::config::{Config, Group};
 use crate::packet::{announcement, seconds, virtual_mac, Advert, TTL};
-use module_api::{debug, info};
+use module_api::kernel::{lacks, Feature};
+use module_api::{debug, info, warn};
 use proto_rt::ifaces::{ipv4_of, link_local_of};
 use proto_rt::{Ifaces, Timers};
-use rib_api::InterfaceInfo;
+use rib_api::{InterfaceInfo, VrfId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
@@ -96,6 +97,8 @@ pub struct Engine {
     pub groups: BTreeMap<GroupKey, Virtual>,
     ifaces: Ifaces,
     joined: BTreeSet<(u32, bool)>,
+    /// Interfaces in VRFs where it is not possible, as already told.
+    lost: BTreeSet<String>,
     timers: Timers<Timer>,
     pub debug: Arc<BTreeSet<String>>,
     pub out: Vec<Out>,
@@ -198,12 +201,17 @@ impl Engine {
             let new = shared.as_ref().map(|i| (i.ifindex, i.name.clone()));
             let src = match (&base, &shared) {
                 (Some(b), _) if !v6 => ipv4_of(b).next().map(|a| a.0.into()),
-                (_, Some(s)) if v6 => link_local_of(s).map(IpAddr::V6),
+                (_, Some(s)) if v6 => own_link_local(s).map(IpAddr::V6),
                 _ => None,
             };
             let addrs: Vec<IpAddr> = conf.addrs.iter().filter(|a| a.is_ipv6() == v6).copied().collect();
             // Without a link-local address it can start, but not send.
-            let runs = !conf.shutdown && new.is_some() && !addrs.is_empty() && if v6 { conf.version == 3 } else { src.is_some() };
+            // Nor in a VRF where the kernel loses the packets: all would be masters.
+            let lost = !v6 && lacks(Feature::VrfGroups) && base.as_ref().is_some_and(|b| b.vrf != VrfId::DEFAULT);
+            if lost && self.lost.insert(k.0.clone()) {
+                warn!("{}: this kernel does not support {}", k.0, Feature::VrfGroups.title());
+            }
+            let runs = !lost && !conf.shutdown && new.is_some() && !addrs.is_empty() && if v6 { conf.version == 3 } else { src.is_some() };
             let replaced = self.router(&key).is_some_and(|r| r.shared != new && r.shared.is_some());
             if other || replaced || !runs {
                 self.shut(&key, now);

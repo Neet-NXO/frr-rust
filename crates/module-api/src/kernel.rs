@@ -12,6 +12,8 @@ use std::sync::OnceLock;
 pub enum Feature {
     /// VRF devices, with the rule that makes lookups use their tables.
     Vrf,
+    /// IPv4 packets to multicast groups that leave from a VRF, where there are any.
+    VrfGroups,
     /// Multicast routing in VRFs, where there are any.
     VrfMulticast,
     VrfMulticast6,
@@ -42,12 +44,13 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 15] =
-        [Feature::Vrf, Feature::VrfMulticast, Feature::VrfMulticast6, Feature::Mpls, Feature::Srv6, Feature::Usid, Feature::SegmentsV4, Feature::Evpn, Feature::EvpnMh, Feature::Mlag, Feature::ViaV6, Feature::RulePorts, Feature::Sources, Feature::Resilient, Feature::Filters];
+    pub const ALL: [Feature; 16] =
+        [Feature::Vrf, Feature::VrfGroups, Feature::VrfMulticast, Feature::VrfMulticast6, Feature::Mpls, Feature::Srv6, Feature::Usid, Feature::SegmentsV4, Feature::Evpn, Feature::EvpnMh, Feature::Mlag, Feature::ViaV6, Feature::RulePorts, Feature::Sources, Feature::Resilient, Feature::Filters];
 
     pub fn name(self) -> &'static str {
         match self {
             Feature::Vrf => "vrf",
+            Feature::VrfGroups => "vrf-groups",
             Feature::VrfMulticast => "vrf-multicast",
             Feature::VrfMulticast6 => "vrf-multicast6",
             Feature::Mpls => "mpls",
@@ -69,6 +72,7 @@ impl Feature {
     pub fn title(self) -> &'static str {
         match self {
             Feature::Vrf => "VRFs (Linux 4.8)",
+            Feature::VrfGroups => "OSPF, RIP, EIGRP and VRRP for IPv4 in VRFs (Linux 4.10)",
             Feature::VrfMulticast => "multicast routing in VRFs (Linux 4.12)",
             Feature::VrfMulticast6 => "IPv6 multicast routing in VRFs (Linux 4.20)",
             Feature::Mpls => "MPLS (Linux 4.3, modules mpls_router and mpls_iptunnel)",
@@ -85,6 +89,36 @@ impl Feature {
             Feature::Filters => "changing packets with nftables (Linux 4.5)",
         }
     }
+}
+
+fn version() -> (u32, u32) {
+    static V: OnceLock<(u32, u32)> = OnceLock::new();
+    *V.get_or_init(|| {
+        let v = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let mut n = v.split(['.', '-']).map(|n| n.parse().unwrap_or(0));
+        (n.next().unwrap_or(0), n.next().unwrap_or(0))
+    })
+}
+
+fn has_vrfs() -> bool {
+    std::path::Path::new("/proc/sys/net/ipv4/tcp_l3mdev_accept").exists()
+}
+
+// What sockets in VRFs get has changed several times. The ways for older kernels work with
+// all of them, only with a little more effort, so here a version number does no harm.
+
+/// Up to Linux 4.13, an IPv4 packet that arrives in a VRF belongs to the VRF's device only.
+/// A socket that is bound to the interface gets nothing, and groups have to be joined on the
+/// device as well. Then it has to take what comes, and look where that came from.
+pub fn vrfs_hide_interfaces() -> bool {
+    version() < (4, 14) && has_vrfs()
+}
+
+/// Up to Linux 4.20, an IPv6 packet for a link-local address or a group belongs to the
+/// interface only. A socket that is bound to the VRF does not get it, one that is not bound
+/// does. Also, only one can listen on a port, bound or not.
+pub fn vrfs_are_new() -> bool {
+    version() < (5, 0) && has_vrfs()
 }
 
 /// Passes the names of missing features to child processes, separated by commas.

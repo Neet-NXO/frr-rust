@@ -49,6 +49,23 @@ fn vrf_multicast(s: &mut NlSock) -> Option<(bool, bool)> {
     Some((v4, v6))
 }
 
+/// Linux 4.8 and 4.9 lose IPv4 packets to groups that leave through an interface in a VRF:
+/// most routing protocols cannot work without.
+fn vrf_groups(s: &mut NlSock, dev: u32) -> Option<bool> {
+    let vrf = index(s, "probe")?;
+    net::set_master(s, dev, vrf).ok()?;
+    net::add_addr(s, dev, "192.0.2.1/24".parse().ok()?, &Default::default()).ok()?;
+    let r = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).and_then(|u| {
+        // Otherwise it would not be said.
+        sys::setopt(&u, libc::IPPROTO_IP, libc::IP_RECVERR, &1i32)?;
+        // struct ip_mreqn: the interface comes last.
+        sys::setopt(&u, libc::IPPROTO_IP, libc::IP_MULTICAST_IF, &[0, 0, dev])?;
+        u.send_to(&[0], &std::net::SocketAddr::from(([224, 0, 0, 9], 9)).into())
+    });
+    let _ = net::set_master(s, dev, 0);
+    Some(!matches!(r, Err(e) if e.raw_os_error() == Some(libc::ENOBUFS)))
+}
+
 /// VRF devices came some versions before the rule for all of them.
 fn vrf(s: &mut NlSock) -> bool {
     net::create_vrf(s, "probe", 4242).is_ok() && rules_have(s, FRA_L3MDEV)
@@ -77,6 +94,7 @@ fn device(s: &mut NlSock) -> Option<u32> {
     if !made(Kind::Veth { peer: "probe1".into() }) && !made(Kind::Dummy) {
         return None;
     }
+    let _ = net::up_by_name(s, "probe1");
     let _ = net::up_by_name(s, "probe0");
     index(s, "probe0")
 }
@@ -204,10 +222,13 @@ fn try_all() -> io::Result<Vec<Feature>> {
     let multicast = if vrf { vrf_multicast(&mut s) } else { None }.unwrap_or((true, true));
     let evpn = learned_elsewhere(&mut s);
     // Not where it would be of no use.
-    let dev = if caps.encap || evpn { device(&mut s) } else { None }.unwrap_or_default();
+    let dev = if caps.encap || evpn || vrf { device(&mut s) } else { None }.unwrap_or_default();
+    // It has been tried with VRFs as far as they can be created here.
+    let groups = vrf_groups(&mut s, dev).unwrap_or(true);
     let segments = caps.encap && dev != 0 && srv6(&mut s, dev, nl::Seg6Action::End, false).is_ok();
     let has = [
         (Feature::Vrf, vrf),
+        (Feature::VrfGroups, groups),
         (Feature::VrfMulticast, multicast.0),
         // Without IPv6 at all, nobody can use it.
         (Feature::VrfMulticast6, multicast.1 || !std::path::Path::new("/proc/sys/net/ipv6").exists()),

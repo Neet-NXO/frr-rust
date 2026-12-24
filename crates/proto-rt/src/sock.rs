@@ -1,6 +1,7 @@
 //! Sockets with the options routing protocols need. All are non-blocking.
 
 use socket2::{Domain, InterfaceIndexOrAddress, Protocol, SockFilter, Socket, Type};
+use module_api::kernel::{vrfs_are_new, vrfs_hide_interfaces};
 use std::io::{self, IoSlice, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
@@ -39,21 +40,6 @@ pub fn would_block(e: &io::Error) -> bool {
         e.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
     )
-}
-
-/// Up to Linux 4.13, an IPv4 packet that arrives in a VRF belongs to the VRF's device only.
-/// A socket that is bound to the interface gets nothing, and groups have to be joined on the
-/// device as well. Then it has to take what comes, and look at [`Meta::ifindex`]. That works
-/// with all versions, so nothing depends on this number but how many packets are looked at
-/// in vain.
-pub fn vrfs_hide_interfaces() -> bool {
-    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OLD.get_or_init(|| {
-        let v = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-        let mut n = v.split(['.', '-']).map(|n| n.parse::<u32>().unwrap_or(0));
-        let v = (n.next().unwrap_or(0), n.next().unwrap_or(0));
-        v < (4, 14) && std::path::Path::new("/proc/sys/net/ipv4/tcp_l3mdev_accept").exists()
-    })
 }
 
 /// Receive a packet with what the kernel tells about it. `None`: nothing there.
@@ -230,6 +216,17 @@ impl Sock {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
         };
         self.bind(SocketAddr::new(any, port))
+    }
+    /// Listen on a port on all addresses.
+    pub fn listener(self, port: u16) -> io::Result<Sock> {
+        let any = if self.v6 { IpAddr::from(Ipv6Addr::UNSPECIFIED) } else { Ipv4Addr::UNSPECIFIED.into() };
+        if vrfs_are_new() {
+            sys::bind_beside(&self.s, &SocketAddr::new(any, port).into())?;
+        } else {
+            self.s.bind(&SocketAddr::new(any, port).into())?;
+        }
+        self.listen()?;
+        Ok(self)
     }
     /// TTL or hop limit of unicast and multicast packets.
     pub fn ttl(self, ttl: u8) -> io::Result<Sock> {

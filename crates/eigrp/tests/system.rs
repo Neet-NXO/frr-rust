@@ -185,6 +185,9 @@ fn in_a_vrf() {
     if !available() || !have("VRF", sh("ip link add frrtprobe type vrf table 77 && ip link del frrtprobe").is_ok()) {
         return;
     }
+    if !can(module_api::kernel::Feature::VrfGroups) {
+        return;
+    }
     let [a, b, c] = row();
     let vrf = || {
         b.ip("link add RED type vrf table 10");
