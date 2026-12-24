@@ -28,6 +28,8 @@ const AUTHORIZE_ONLINE: Duration = s(60);
 /// How long an unanswered shortcut stays.
 const PURGE: u64 = 30;
 const SOFT_PURGE: Duration = s(3);
+/// How often to ask whether a shortcut that is about to end is in use.
+const ASK_USE: Duration = s(1);
 
 /// Interface and address inside the tunnel.
 pub type Key = (u32, IpAddr);
@@ -978,6 +980,7 @@ impl Engine {
         // answer keep what we have for a moment rather than send traffic back and forth.
         x.expiring = true;
         self.timers.set(T::Purge(p), now + SOFT_PURGE);
+        self.timers.set(T::Expiring(p), now);
         self.check_use(p, now);
     }
 
@@ -1441,10 +1444,13 @@ impl Engine {
                 T::NoIpsec(p) => self.no_ipsec(p, now),
                 T::Expiring(p) => {
                     if let Some(x) = self.shortcuts.get_mut(&p) {
-                        x.expiring = true;
-                        let left = s(x.hold) / 3;
-                        let k = x.cache;
-                        self.timers.set(T::Purge(p), now + left);
+                        let (left, k) = (s(x.hold) / 3, x.cache);
+                        if !std::mem::replace(&mut x.expiring, true) {
+                            self.timers.set(T::Purge(p), now + left);
+                        }
+                        // More than once: after a neighbor was reachable, the kernel gives
+                        // the time of a use long ago until there is another packet.
+                        self.timers.set(T::Expiring(p), now + ASK_USE);
                         self.out.extend(k.map(Out::Usage));
                     }
                 }

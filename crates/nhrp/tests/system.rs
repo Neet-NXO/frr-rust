@@ -60,6 +60,7 @@ fn shortcut_works(net: &Ns, [_, a, b]: &[Ns; 3]) {
     assert!(a.ip("neigh show dev dm0").contains("10.255.0.3 lladdr 192.0.2.3"), "{}", a.ip("neigh show dev dm0"));
     // Traffic keeps it alive for longer than the hold time.
     for i in 0..25 {
+        assert!(direct(a, 3) && direct(b, 2), "after {i} s:\n{}{}", a.ip("route"), b.ip("route"));
         assert!(ping(a, 2, "192.168.3.1") && ping(b, 3, "192.168.2.1"), "after {i} s");
         std::thread::sleep(std::time::Duration::from_secs(1));
     }

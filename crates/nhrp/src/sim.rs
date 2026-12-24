@@ -46,6 +46,8 @@ struct Node {
     events: Vec<String>,
     multicast: usize,
     prepared: usize,
+    /// When the kernel says that neighbors were used, if not by their state.
+    sent: Option<Instant>,
 }
 
 struct Net {
@@ -108,7 +110,7 @@ impl Net {
             e.redistributed(&routes, n.now);
             let gre = [(GRE, Gre { link: ETH, local: Some(format!("192.0.2.{r}").parse().unwrap()) })].into();
             let (neighbors, routes) = Default::default();
-            n.nodes.push(Node { e, ifaces, conf: Config::default(), gre, neighbors, routes, nat: None, ipsec: vec![], events: vec![], multicast: 0, prepared: 0 });
+            n.nodes.push(Node { e, ifaces, conf: Config::default(), gre, neighbors, routes, nat: None, ipsec: vec![], events: vec![], multicast: 0, prepared: 0, sent: None });
             n.conf(i, c);
         }
         n
@@ -168,7 +170,8 @@ impl Net {
                     },
                     Out::Usage(k) => {
                         let used = self.nodes[i].e.cache[&k].used;
-                        self.nodes[i].e.idle(&k, Duration::from_secs(if used { 1 } else { 50 }), self.now);
+                        let idle = self.nodes[i].sent.map_or(Duration::from_secs(if used { 1 } else { 50 }), |t| self.now - t);
+                        self.nodes[i].e.idle(&k, idle, self.now);
                     }
                     Out::Route { prefix, to } => {
                         let was = self.nodes[i].routes.contains_key(&prefix);
@@ -425,6 +428,33 @@ fn changed_routes() {
     assert_eq!(n.kind(0, tun(2)), Kind::Dynamic);
     n.at(1, |e, _| e.stop());
     assert!(n.nodes[1].neighbors.is_empty());
+}
+
+/// The kernel does not notice the use of a neighbor while it is reachable, and tells an
+/// old time after that until the next packet.
+#[test]
+fn use_noticed_late() {
+    for changed in [false, true] {
+        let mut n = Net::new(&[HUB, SPOKE, SPOKE]);
+        n.run(1000);
+        n.redirect(2, host(3));
+        n.run(100);
+        n.nodes[1].sent = Some(n.now);
+        n.run(30_000);
+        if changed {
+            n.at(1, |e, now| e.purge(lan(3), false, now));
+        }
+        n.run(if changed { 500 } else { 12_500 });
+        assert_eq!(n.route(1, lan(3)), via(3));
+        n.nodes[1].sent = Some(n.now);
+        n.log.clear();
+        n.run(20_000);
+        assert_eq!(n.route(1, lan(3)), via(3), "{changed}");
+        assert!(n.count(Pk::ResolutionRequest) > 0);
+        // No more packets.
+        n.run(130_000);
+        assert_eq!(n.route(1, lan(3)), None);
+    }
 }
 
 #[test]
