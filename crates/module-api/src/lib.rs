@@ -27,6 +27,8 @@
 //! * No process-wide side effects: no signal handlers, no `exit`, no
 //!   `#[global_allocator]`, no panic hook, no `chdir`, no `panic = "abort"`.
 //!   In tests, several modules share a process.
+//! * To check a configuration, `frr` gives it to modules in a process with an empty network.
+//!   Files are still those of the machine: see [`context::is_dry_run`].
 //! * Log with [`error!`], [`warn!`], [`info!`] and [`debug!`].
 
 pub mod config;

@@ -187,7 +187,7 @@ fn put_hops(m: &mut MsgBuf, hops: &[Rnh]) {
         }
         nl::put_encap(m, nl::RTA_ENCAP_TYPE, nl::RTA_ENCAP, &r.encap);
     };
-    if let [r] = hops {
+    if let [r @ Rnh { onlink: false, .. }] = hops {
         m.u32(libc::RTA_OIF, r.ifindex);
         return one(m, r);
     }

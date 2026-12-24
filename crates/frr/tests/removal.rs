@@ -223,3 +223,19 @@ fn nothing_disappears_silently() {
     assert!(!c.contains("10.0.0.1 ") && !c.contains("10.0.0.3") && !c.contains("10.0.0.9"), "{c}");
     assert!(c.contains("10.0.0.2 remote-as 4") && c.contains("10.0.0.2 weight 5") && c.contains("10.0.0.2 timers 5 15"), "{c}");
 }
+
+/// `frr -C`, `commit check` and `show | compare` must not touch files of what runs.
+#[test]
+fn a_check_leaves_files_alone() {
+    let dir = std::env::temp_dir().join(format!("frr-dry-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |n: &str| dir.join(n).display().to_string();
+    let (old, new, conf) = (file("dump"), file("new"), file("frr.conf"));
+    std::fs::write(&old, "in use").unwrap();
+    std::fs::write(&conf, format!("dump bgp all {old}\ndump bgp updates {new}\nlog file {new}\nrouter bgp 65000\ninterface lo\n ip pim active-active\n")).unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_frr")).args(["-C", "-f", &conf]).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "in use");
+    assert!(!std::path::Path::new(&new).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

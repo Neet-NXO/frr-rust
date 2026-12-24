@@ -81,6 +81,9 @@ pub struct BfdConf {
     pub profile: Option<String>,
     /// Detection multiplier, receive and transmit interval.
     pub timers: Option<(u8, u32, u32)>,
+    /// Keep the session of a neighbor that is gone, and greet it at once when BFD sees
+    /// it again.
+    pub quick: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -854,14 +857,19 @@ fn if_line(v3: bool, inst: u16, m: &mut BTreeMap<Option<Ipv4Addr>, IfParams>, no
         ["graceful-restart", "hello-delay", n] => p.hello_delay = Some(num(Some(n), 1, 1800)?),
         ["mpls", "ldp-sync"] => p.ldp_sync.get_or_insert_default().enable = Some(!no),
         ["mpls", "ldp-sync", "holddown", n] => p.ldp_sync.get_or_insert_default().holddown = Some(num(Some(n), 0, 10000)?),
-        ["bfd", r @ ..] => bfd(p, r)?,
+        ["bfd", r @ ..] => bfd(p, r, true)?,
         _ => return Err(UNKNOWN.into()),
     }
     Ok(())
 }
 
-fn bfd(p: &mut IfParams, w: &[&str]) -> R {
+fn bfd(p: &mut IfParams, w: &[&str], v2: bool) -> R {
     let b = p.bfd.get_or_insert_default();
+    // Only FRR's ospfd has it.
+    if let ([w @ .., "quick"], true) = (w, v2) {
+        b.quick = true;
+        return if w.first() == Some(&"profile") { Err(UNKNOWN.into()) } else { bfd(p, w, v2) };
+    }
     match w {
         [] => {}
         ["profile", n] => b.profile = Some(n.to_string()),
@@ -911,7 +919,7 @@ fn if6_line(p: &mut IfParams, w: &[&str]) -> R {
             }
         }
         ["graceful-restart", "hello-delay", n] => p.hello_delay = Some(num(Some(n), 1, 1800)?),
-        ["bfd", r @ ..] => bfd(p, r)?,
+        ["bfd", r @ ..] => bfd(p, r, false)?,
         _ => return Err(UNKNOWN.into()),
     }
     Ok(())

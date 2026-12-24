@@ -34,6 +34,9 @@ struct Kernel {
     /// Our address towards each MSDP peer.
     locals: BTreeMap<IpAddr, IpAddr>,
     joined: HashSet<(u32, IpAddr, Option<IpAddr>)>,
+    /// For the other router of an MLAG pair.
+    mlag: Vec<(IpAddr, IpAddr, Option<u32>)>,
+    paths: BTreeMap<Path, Option<String>>,
 }
 
 /// What happens to MSDP connections.
@@ -92,6 +95,13 @@ impl Io for Hands {
         assert!(if on { j.insert((ifindex, g, s)) } else { j.remove(&(ifindex, g, s)) });
         Ok(())
     }
+    fn mlag(&mut self, s: IpAddr, g: IpAddr, entry: Option<(u32, bool)>) {
+        self.0.borrow_mut().mlag.push((s, g, entry.map(|e| e.0)));
+    }
+    fn bfd_path(&mut self, p: &Path, profile: Option<&str>, on: bool) {
+        let l = &mut self.0.borrow_mut().paths;
+        if on { drop(l.insert(*p, profile.map(String::from))) } else { l.remove(p).unwrap(); }
+    }
     fn track(&mut self, a: IpAddr, on: bool) {
         let mut k = self.0.borrow_mut();
         if on {
@@ -119,6 +129,8 @@ pub struct Net {
     /// Packets seen on each link, sent there by routers.
     seen: BTreeMap<(usize, IpAddr, IpAddr), u32>,
     pub messages: u32,
+    /// Routers 0 and 1 are an MLAG pair.
+    pair: bool,
 }
 
 const LO: u32 = 1000;
@@ -130,7 +142,7 @@ impl Net {
 
     /// `at[r]`: the links router `r` is on.
     pub fn new(at: &[&[u32]], conf: impl Fn(&mut Engine)) -> Net {
-        let mut n = Net { now: 1000, r: vec![], links: 0, down: HashSet::new(), seen: BTreeMap::new(), messages: 0 };
+        let mut n = Net { now: 1000, r: vec![], links: 0, down: HashSet::new(), seen: BTreeMap::new(), messages: 0, pair: false };
         for (r, links) in at.iter().enumerate() {
             let k = Rc::new(RefCell::new(Kernel::default()));
             let mut e = Engine::new(false, 77 + r as u64 * 1_000_003, Box::new(Hands(k.clone())), Box::new(NoFilters));
@@ -236,6 +248,11 @@ impl Net {
                         }
                         Wire::Close(_) => self.r[x].e.msdp_closed(me, "closed"),
                     }
+                }
+                let mlag = std::mem::take(&mut self.r[r].k.borrow_mut().mlag);
+                for (s, g, cost) in mlag.into_iter().filter(|_| self.pair) {
+                    idle = false;
+                    self.r[1 - r].e.mlag_peer(s, g, cost);
                 }
                 let sent = std::mem::take(&mut self.r[r].k.borrow_mut().sent);
                 for (to, data) in sent {
@@ -1179,7 +1196,7 @@ fn routes_for_multicast_only() {
     let used = |n: &Net| n.r[1].e.find(s, g).and_then(|x| x.rpf.vif).map(|v| n.r[1].e.vif_name(v).to_string());
     let uni = used(&n).unwrap();
     let other = if uni == "eth2" { "eth3" } else { "eth2" };
-    let hop = |d: u8| BTreeMap::from([(MribHop::Interface(other.into()), (d, 0))]);
+    let hop = |d: u8| BTreeMap::from([(MribHop::Interface(other.into()), MribVia { distance: d, ..MribVia::default() })]);
     let set = |n: &mut Net, f: &dyn Fn(&mut Config)| {
         let mut c = n.r[1].e.conf.clone();
         f(&mut c);
@@ -1215,7 +1232,7 @@ fn routes_for_multicast_only() {
     };
     import(&mut n, other, 8, 15);
     assert_eq!(used(&n).as_deref(), Some(other));
-    let uni_hop = |d: u8| BTreeMap::from([(MribHop::Interface(uni.clone()), (d, 0))]);
+    let uni_hop = |d: u8| BTreeMap::from([(MribHop::Interface(uni.clone()), MribVia { distance: d, ..MribVia::default() })]);
     set(&mut n, &|c| drop(c.mrib.insert("10.0.0.0/16".parse().unwrap(), uni_hop(100))));
     assert_eq!(used(&n), Some(uni.clone()));
     import(&mut n, other, 16, 15);
@@ -1305,7 +1322,8 @@ fn vxlan_tunnels() {
     let v = n.r[0].k.borrow().vifs.iter().find(|v| *v.1 == LO).map(|v| *v.0).unwrap();
     n.seen.clear();
     n.forward(0, v, vtep(0), g, 16);
-    assert_eq!(n.seen.keys().map(|k| k.0).collect::<Vec<_>>(), [2, 3, 500]);
+    // The sender does not get its own packets back.
+    assert_eq!(n.seen.iter().map(|k| (k.0 .0, *k.1)).collect::<Vec<_>>(), [(2, 1), (3, 1), (500, 1)]);
     for r in [0, 2] {
         n.r[r].e.vxlan_groups(&BTreeSet::new());
     }
@@ -1330,6 +1348,184 @@ fn clear_commands() {
     n.r[1].e.reinstall();
     expect(&n.data(1, s, g), &[2, 3, 4]);
     assert!(n.r[1].e.keep_alive_reset(s, g) && !n.r[1].e.keep_alive_reset(g, g));
+}
+
+/// Hosts on link 1 are attached to R0 and R1, an MLAG pair. R2 is the RP, and has the source.
+#[test]
+fn mlag_pair() {
+    let mut n = Net::new(&[&[1, 2], &[1, 3], &[2, 3, 4]], rp(2));
+    let told = |r: Role, peer, peer_frr| Some(Pair { role: r, peer, peer_frr, ..Pair::default() });
+    let set = |n: &mut Net, a, b| {
+        n.r[0].e.mlag_pair(a);
+        n.r[1].e.mlag_pair(b);
+        n.run(100);
+    };
+    for r in [0, 1] {
+        n.r[r].e.configure_if("eth1", |c| c.active_active = true);
+    }
+    n.pair = true;
+    n.run(10_000);
+    let (s, g) = (ip("10.0.4.100"), ip("239.1.1.1"));
+    n.members(1, g, Member::Include);
+    n.run(100);
+    let on = |n: &mut Net| {
+        // Everybody has the packets, hosts get each only once, from this one.
+        let got = n.stream(4, s, g, 8);
+        got[3..].iter().for_each(|x| assert_eq!(x.get(&1), Some(&1), "{got:?}"));
+        let v = |r: usize| n.r[r].e.vif_by_index(1).unwrap().vif;
+        let df: Vec<usize> = (0..2).filter(|r| n.r[*r].k.borrow().mfc.get(&(s, g)).is_some_and(|m| m.oifs & bit(v(*r)) != 0)).collect();
+        assert_eq!(df.len(), 1, "{df:?}");
+        df[0]
+    };
+    // Nobody knows about the pair: the designated router.
+    assert_eq!(on(&mut n), 1);
+    assert!(n.r.iter().all(|r| r.e.mlag.told.is_empty()));
+    // At the same cost it is the first one.
+    set(&mut n, told(Role::Primary, true, true), told(Role::Secondary, true, true));
+    assert_eq!(on(&mut n), 0);
+    set(&mut n, told(Role::Secondary, true, true), told(Role::Primary, true, true));
+    assert_eq!(on(&mut n), 1);
+    // The other is ready to take over: it gets the packets as well.
+    assert!(n.r.iter().take(2).all(|r| r.e.find_star(g).unwrap().e.joined && r.e.find(s, g).unwrap().e.joined));
+    assert_eq!(n.r[0].e.mlag_entries(), [(ip("0.0.0.0"), g, Some(1), Some(1), false), (s, g, Some(1), Some(1), false)]);
+    // The shorter way wins over the role.
+    let far = |n: &mut Net, metric| {
+        for a in [s, Net::addr(LO, 2)] {
+            let r = n.route(1, a);
+            n.r[1].e.route(a, Route { metric, ..r });
+        }
+        n.r[1].e.settle();
+        n.run(100);
+    };
+    far(&mut n, 50);
+    assert_eq!(on(&mut n), 0);
+    far(&mut n, 1);
+    assert_eq!(on(&mut n), 1);
+    // Without its routing software the other router forwards nothing.
+    set(&mut n, told(Role::Secondary, true, false), told(Role::Primary, true, true));
+    assert_ne!(n.r[0].e.find(s, g).unwrap().mute, n.r[0].e.mlag.shared);
+    // The other router is gone: the first one, whatever it costs.
+    far(&mut n, 50);
+    set(&mut n, told(Role::Secondary, false, false), told(Role::Primary, false, false));
+    assert_eq!(on(&mut n), 1);
+    far(&mut n, 1);
+    // No daemon any more, or no such link.
+    set(&mut n, told(Role::Primary, true, true), told(Role::Secondary, true, true));
+    assert_eq!(on(&mut n), 0);
+    set(&mut n, None, None);
+    assert_eq!(on(&mut n), 1);
+    assert!(n.r.iter().all(|r| r.e.mlag.told.is_empty() && r.e.mlag.peers.is_empty()));
+    set(&mut n, told(Role::Primary, true, true), told(Role::Secondary, true, true));
+    assert_eq!(on(&mut n), 0);
+    n.members(1, g, Member::None);
+    n.run(1_000_000);
+    assert!(n.r.iter().all(|r| r.e.mlag.told.is_empty() && r.e.mlag.peers.is_empty()));
+    assert!(n.empty(), "{:?}", n.r.iter().map(|r| &r.e.groups).collect::<Vec<_>>());
+}
+
+/// The two routers of a pair have the same VXLAN endpoint.
+#[test]
+fn mlag_shared_vxlan_endpoint() {
+    let mut n = Net::new(LINE, rp(2));
+    n.run(10_000);
+    let (g, vtep) = (ip("239.1.1.1"), Net::addr(LO, 0));
+    let l = Link { ifindex: 500, name: "ipmr-lo".into(), up: true, mtu: 1500, multicast: true, addrs: vec![(ip("192.0.2.1"), 32, None)], ..Link::default() };
+    n.r[0].e.link(l.clone());
+    n.r[0].ifs.push(l);
+    n.r[0].e.vxlan_groups(&[(vtep, g)].into());
+    n.run(1000);
+    let e = &n.r[0].e;
+    let vif = |i: u32| e.vif_by_index(i).unwrap().vif;
+    let (lo, link, term) = (vif(LO), vif(1), vif(500));
+    let mfc = |n: &Net, s: IpAddr| n.r[0].k.borrow().mfc.get(&(s, g)).map(|m| (m.iif, m.oifs));
+    assert_eq!(mfc(&n, vtep).unwrap().0, lo);
+    // Without a daemon, by configuration: a copy to the other router, whose copies come
+    // the same way; Registers from an address of our own.
+    let conf = |n: &mut Net, addr: Option<&str>| {
+        let mut c = n.r[0].e.conf.clone();
+        c.mlag = addr.map(|a| MlagConfig { peerlink: "eth1".into(), role: Role::Primary, up: true, addr: ip(a) });
+        n.r[0].e.configure(c);
+        n.r[0].k.borrow_mut().sent.clear();
+        n.r[0].e.at(n.now, Key::Vxlan);
+        n.r[0].e.vxlan.values_mut().for_each(|t| t.at = n.now);
+        n.r[0].e.find_mut(vtep, g).unwrap().reg = Reg::Join;
+        n.r[0].e.advance(n.now);
+        let k = n.r[0].k.borrow();
+        k.sent.iter().filter(|x| x.0.proto == pim::PROTO && x.1[0] & 15 == pim::REGISTER).map(|x| x.0.src).collect::<Vec<_>>()
+    };
+    assert_eq!(conf(&mut n, Some("10.0.2.1")), [ip("10.0.2.1")]);
+    assert_eq!(mfc(&n, vtep).map(|(i, o)| (i, o & (bit(link) | bit(REG_VIF) | bit(term)))), Some((link, bit(link))));
+    assert!(conf(&mut n, Some("0.0.0.0")).is_empty());
+    // What the daemon says counts more. Only one of the two takes packets off the tunnel.
+    let pair = |role| Some(Pair { role, peer: true, peer_frr: true, peerlink: "eth1".into(), local: Some(ip("10.0.1.1")) });
+    n.r[0].e.mlag_pair(pair(Role::Secondary));
+    n.r[0].e.mlag_peer(ip("0.0.0.0"), g, Some(2));
+    n.r[0].e.settle();
+    let star = |n: &Net| mfc(n, ip("0.0.0.0")).unwrap().1 & bit(term) != 0;
+    assert_eq!((n.r[0].e.mlag.told[&(ip("0.0.0.0"), g)], star(&n)), ((2, false), false));
+    n.r[0].e.mlag_pair(pair(Role::Primary));
+    assert!(star(&n));
+    n.r[0].e.mlag_pair(None);
+    assert_eq!(conf(&mut n, None).len(), 1);
+    assert_eq!(mfc(&n, vtep).unwrap().0, lo);
+}
+
+/// `ip mroute PREFIX GATEWAY bfd`
+#[test]
+fn static_routes_with_bfd() {
+    // R1 reaches R0 over 2 and 3; unicast uses 2 or 3, whatever; static routes say which.
+    let mut n = Net::new(&[&[1, 2, 3], &[2, 3, 4], &[4, 5]], |_| ());
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("232.1.1.1"));
+    n.member(1, 4, Some(s), g, Member::Include);
+    let used = |n: &Net| n.r[1].e.find(s, g).and_then(|x| x.rpf.vif).map(|v| n.r[1].e.vif_name(v).to_string());
+    let via = |distance, bfd: Option<PathBfd>| MribVia { distance, bfd, ..MribVia::default() };
+    let set = |n: &mut Net, l: Vec<(&str, MribVia)>| {
+        let mut c = n.r[1].e.conf.clone();
+        c.mrib = [("10.0.1.0/24".parse().unwrap(), l.into_iter().map(|(a, v)| (MribHop::Gateway(ip(a)), v)).collect())].into();
+        n.r[1].e.configure(c);
+        n.exchange();
+    };
+    set(&mut n, vec![("10.0.2.1", via(5, None)), ("10.0.3.1", via(1, Some(PathBfd { profile: Some("fast".into()), ..PathBfd::default() })))]);
+    let p = Path { gateway: ip("10.0.3.1"), local: ip("10.0.3.2"), ifindex: 3 };
+    assert_eq!(n.r[1].k.borrow().paths, [(p, Some("fast".to_string()))].into());
+    // Not before the gateway has answered.
+    assert_eq!(used(&n).as_deref(), Some("eth2"));
+    let ev = |n: &mut Net, up, on_again| {
+        n.r[1].e.path_event(&p, up, on_again);
+        n.exchange();
+        used(n).unwrap()
+    };
+    assert_eq!(ev(&mut n, Some(false), false), "eth2");
+    assert_eq!(ev(&mut n, Some(true), false), "eth3");
+    assert_eq!(ev(&mut n, Some(false), false), "eth2");
+    assert_eq!(ev(&mut n, Some(true), false), "eth3");
+    // Switched off by somebody: that says nothing. On again, it gets time to come up.
+    assert_eq!(ev(&mut n, None, false), "eth3");
+    assert_eq!(ev(&mut n, Some(false), true), "eth3");
+    n.run(3000);
+    assert_eq!(ev(&mut n, Some(true), false), "eth3");
+    n.run(10_000);
+    assert_eq!(used(&n).as_deref(), Some("eth3"));
+    // The same when BFD itself starts again; but not for ever.
+    n.r[1].e.paths_restart();
+    assert_eq!(ev(&mut n, Some(false), false), "eth3");
+    n.run(6000);
+    assert_eq!(used(&n).as_deref(), Some("eth2"));
+    // A gateway that is routers away: the way to it, and BFD over all of them.
+    let far = Net::addr(LO, 0);
+    let many = PathBfd { multihop: true, source: Some(ip("10.0.4.2")), profile: None };
+    set(&mut n, vec![("1.1.1.1", via(1, Some(many)))]);
+    let q = Path { gateway: far, local: ip("10.0.4.2"), ifindex: 0 };
+    assert_eq!(n.r[1].k.borrow().paths, [(q, None)].into());
+    assert!(n.r[1].e.mrib_route(s).is_empty());
+    n.r[1].e.path_event(&q, Some(true), false);
+    assert_eq!(n.r[1].e.mrib_route(s), n.route(1, far).nexthops);
+    set(&mut n, vec![]);
+    assert!(n.r[1].k.borrow().paths.is_empty() && n.r[1].e.paths.is_empty());
+    n.member(1, 4, Some(s), g, Member::None);
+    n.run(500_000);
+    assert!(n.empty());
 }
 
 /// RFC 3618, 10.1.3: from whom announcements of an RP are accepted.

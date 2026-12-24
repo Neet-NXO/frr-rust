@@ -25,6 +25,8 @@ pub struct Targets {
     /// Digits of the fraction of a second.
     pub precision: usize,
     pub priority: bool,
+    /// Which message it is, whatever is filled in.
+    pub unique_id: bool,
     pub facility: Facility,
 }
 
@@ -41,7 +43,7 @@ pub struct Target {
 
 impl Default for Targets {
     fn default() -> Targets {
-        Targets { stdout: Some(Level::Info), syslog: None, files: vec![], filters: vec![], precision: 0, priority: false, facility: Facility::LOG_DAEMON }
+        Targets { stdout: Some(Level::Info), syslog: None, files: vec![], filters: vec![], precision: 0, priority: false, unique_id: false, facility: Facility::LOG_DAEMON }
     }
 }
 
@@ -124,7 +126,7 @@ pub fn local_time(t: SystemTime) -> String {
     t.strftime("%Y/%m/%d %H:%M:%S").to_string()
 }
 
-fn write(l: Level, module: &str, a: Arguments<'_>) {
+fn write(l: Level, module: &str, id: u64, a: Arguments<'_>) {
     // Formatted before the lock is taken: formatting can log, or panic.
     let msg = a.to_string();
     let now = SystemTime::now();
@@ -136,7 +138,8 @@ fn write(l: Level, module: &str, a: Arguments<'_>) {
         s.push('.');
         s.push_str(&format!("{us:06}")[..log.to.precision.min(6)]);
     }
-    s.push_str(&format!(" {}: ", module.to_uppercase()));
+    let id = if log.to.unique_id { format!("[{}] ", log::id_text(id)) } else { String::new() };
+    s.push_str(&format!(" {}: {id}", module.to_uppercase()));
     if log.to.priority || l <= Level::Warn {
         s.push_str(&format!("{l}: "));
     }
@@ -157,7 +160,7 @@ fn write(l: Level, module: &str, a: Arguments<'_>) {
             Level::Info => Severity::LOG_INFO,
             Level::Debug => Severity::LOG_DEBUG,
         };
-        let m = format!("{}: {msg}", module.to_uppercase()).replace('\0', " ");
+        let m = format!("{}: {id}{msg}", module.to_uppercase()).replace('\0', " ");
         let _ = syslog(Priority::new(p, log.to.facility), m.as_str());
     }
     if l <= Level::Info {

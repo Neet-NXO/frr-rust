@@ -228,11 +228,11 @@ impl BfdSessions {
         }
     }
 
-    /// The service has come or gone. `down` gets the sessions that fail.
-    pub fn service(&mut self, name: &str, b: Option<Arc<dyn Bfd>>, down: impl Fn(SessionKey) + Send + Sync + 'static) {
+    /// The service has come or gone. `tell` gets the sessions that fail (`false`) or come up.
+    pub fn service(&mut self, name: &str, b: Option<Arc<dyn Bfd>>, tell: impl Fn(SessionKey, bool) + Send + Sync + 'static) {
         let sink = move |ev: BfdEvent| {
-            if ev.failed() {
-                down(ev.key);
+            if ev.failed() || ev.state == bfd_api::SessionState::Up && ev.previous != ev.state {
+                tell(ev.key, !ev.failed());
             }
         };
         self.client = b.and_then(|b| b.connect(name, Box::new(sink)).ok());

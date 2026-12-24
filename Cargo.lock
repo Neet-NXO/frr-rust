@@ -462,6 +462,7 @@ dependencies = [
  "libc",
  "module-api",
  "nix",
+ "prost",
  "proto-rt",
  "rib-api",
  "serde_json",

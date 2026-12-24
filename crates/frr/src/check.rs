@@ -81,6 +81,7 @@ fn isolate() -> Result<(), String> {
 fn attempt(modules: Vec<Box<dyn Module>>, base: &str, lines: &[ConfigLine]) -> Result<Outcome, String> {
     isolate()?;
     logging::dry_run();
+    module_api::context::set_dry_run();
     let dir = state_dir(std::process::id());
     std::fs::create_dir(&dir).map_err(|e| format!("cannot check: {}: {e}", dir.display()))?;
     // The configuration comes from us.

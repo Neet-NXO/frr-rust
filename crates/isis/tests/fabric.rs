@@ -7,6 +7,9 @@ const LEAVES: usize = 4;
 
 /// Leaf `i` has interfaces `s0` and `s1`, spine `i` has `l0` to `l3`.
 fn fabric(tiers: bool) -> Net {
+    fabric_with(tiers, "")
+}
+fn fabric_with(tiers: bool, more: &str) -> Net {
     let mut net = Net::new();
     for i in 0..SPINES + LEAVES {
         let leaf = i >= SPINES;
@@ -15,7 +18,7 @@ fn fabric(tiers: bool) -> Net {
             s += &format!("interface {}{k}\n ip router openfabric 1\n ipv6 router openfabric 1\nexit\n", if leaf { 's' } else { 'l' });
         }
         let tier = if leaf && tiers { " fabric-tier 0\n" } else { "" };
-        s += &format!("router openfabric 1\n net 49.0001.0000.0000.{:04}.00\n{tier}exit\n", i + 1);
+        s += &format!("router openfabric 1\n net 49.0001.0000.0000.{:04}.00\n{tier}{more}exit\n", i + 1);
         let r = net.router(&s);
         net.iface(r, "lo", &[&format!("10.0.0.{}/32", i + 1), &format!("2001:db8::{}/128", i + 1)]);
     }
@@ -86,4 +89,15 @@ fn no_tiers() {
     assert!(net.nodes.iter().all(|n| n.e.tier() == isis::fabric::NO_TIER));
     assert!(show(&net, 0, "summary").contains("  Tier: undefined\n"));
     net.assert_synced(2, &[0, 1, 2, 3, 4, 5]);
+}
+
+/// `topology ipv6-unicast`: IPv6 has paths of its own, as with IS-IS.
+#[test]
+fn another_topology() {
+    let mut net = fabric_with(true, " topology ipv6-unicast\n");
+    net.run(400_000);
+    let db = show(&net, 2, "database detail");
+    assert!(db.contains("ipv6-unicast") && db.contains("MT Reachability"), "{db}");
+    let to = |a: &str| net.nodes[2].fib.keys().any(|p| p.to_string() == a);
+    assert!(to("10.0.0.6/32") && to("2001:db8::6/128"));
 }

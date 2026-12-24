@@ -148,6 +148,21 @@ pub enum MribHop {
     Interface(String),
 }
 
+/// What belongs to a next hop of a static route for multicast.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MribVia {
+    pub distance: u8,
+    pub metric: u32,
+    /// Use it only while BFD reaches the gateway.
+    pub bfd: Option<super::PathBfd>,
+}
+
+impl Default for MribVia {
+    fn default() -> MribVia {
+        MribVia { distance: 1, metric: 0, bfd: None }
+    }
+}
+
 /// `router pim` and `router pim6`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -179,7 +194,9 @@ pub struct Config {
     /// By group and source prefix list; empty for none.
     pub rpf_modes: BTreeMap<(String, String), RpfMode>,
     /// Static routes that are used only here, with distance and metric.
-    pub mrib: BTreeMap<Prefix, BTreeMap<MribHop, (u8, u32)>>,
+    pub mrib: BTreeMap<Prefix, BTreeMap<MribHop, MribVia>>,
+    /// The other router of a VXLAN endpoint with a shared address.
+    pub mlag: Option<super::MlagConfig>,
     /// Addresses on which to answer ssmping.
     pub ssmpingd: BTreeSet<IpAddr>,
 }
@@ -211,6 +228,7 @@ impl Default for Config {
             msdp: MsdpConfig::default(),
             rpf_modes: BTreeMap::new(),
             mrib: BTreeMap::new(),
+            mlag: None,
             ssmpingd: BTreeSet::new(),
         }
     }

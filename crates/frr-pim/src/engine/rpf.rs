@@ -152,24 +152,14 @@ impl Engine {
         }
     }
 
-    fn static_lookup(&self, a: IpAddr) -> Option<Route> {
-        for len in (0..=if self.v6 { 128 } else { 32 }).rev() {
-            let Some(hops) = self.conf.mrib.get(&rib_api::Prefix::new(a, len)) else { continue };
-            let l: Vec<(NextHop, u8, u32)> = hops.iter().filter_map(|(h, (distance, metric))| {
-                let l = self.links.values().filter(|l| l.up).find(|l| match h {
-                    MribHop::Interface(n) => l.name == *n,
-                    MribHop::Gateway(g) => l.addrs.iter().any(|(x, len, _)| x != g && rib_api::Prefix::new(*x, *len).contains(*g)),
-                })?;
-                let gateway = if let MribHop::Gateway(g) = h { Some(*g) } else { None };
-                Some((NextHop { gateway, ifindex: l.ifindex }, *distance, *metric))
-            }).collect();
-            if let Some(distance) = l.iter().map(|x| x.1).min() {
-                let l: Vec<_> = l.into_iter().filter(|x| x.1 == distance).collect();
-                return Some(Route { metric: l[0].2, nexthops: l.into_iter().map(|x| x.0).collect(), connected: false, distance, prefix_len: len, ..Route::default() });
-            }
+    /// Where packets of an entry should come from.
+    pub(super) fn way(&self, s: IpAddr, g: IpAddr, old: &Rpf) -> Rpf {
+        match self.mlag_origin(s, g) {
+            Some(v) => Rpf { vif: Some(v), connected: true, ..Rpf::default() },
+            None => self.rpf(s, g, old),
         }
-        None
     }
+
     /// Next hops of routes for multicast only to an address.
     pub fn mrib_route(&self, a: IpAddr) -> Vec<NextHop> {
         self.mrib_lookup(a).map_or(vec![], |r| r.nexthops)
@@ -207,12 +197,14 @@ impl Engine {
 
     /// After routes, neighbors or interfaces changed: mark the entries concerned.
     pub(super) fn scan_rpf(&mut self) {
-        let all = std::mem::take(&mut self.all_changed);
         let changed = std::mem::take(&mut self.routes_changed);
+        let all = std::mem::take(&mut self.all_changed) | changed.iter().any(|a| self.mrib_gateways.contains(a));
         if !all && changed.is_empty() {
             return;
         }
         if all {
+            self.paths_sync();
+            self.mlag_vifs();
             self.vxlan_sync();
             self.statics_sync();
         }
