@@ -47,6 +47,12 @@ fn is(s: &str, state: &str) -> bool {
     s.lines().filter(|l| l.starts_with(" Status (v") && l.trim_end().ends_with(state)).count() == n
 }
 
+/// Kernels before 4.1, and many drivers, do not know `protodown`; there it is shut down.
+fn held_down(n: &Ns) -> bool {
+    let l = n.ip("link show sh4");
+    l.contains("protodown on") || !l.contains(",UP")
+}
+
 /// The shared address answers.
 fn answers(hub: &Ns) -> bool {
     hub.try_sh("ping -c1 -W1 10.0.0.100").is_ok() && (!has_ipv6() || hub.try_sh("ping -c1 -W1 2001:db8::100").is_ok())
@@ -66,7 +72,7 @@ fn between_ourselves() {
     eventually("answers", 5, || answers(&h));
     assert!(h.sh("ip neigh show 10.0.0.100").contains("00:00:5e:00:01:05"));
     // The backup keeps its interface down.
-    assert!(b.ip("link show sh4").contains("protodown on"), "{}", b.ip("link show sh4"));
+    assert!(held_down(&b), "{}", b.ip("link show sh4"));
     // Its port fails.
     h.ip("link set port1 down");
     eventually("the other one takes over", 5, || is(&show(&hb), "Master"));
@@ -76,7 +82,7 @@ fn between_ourselves() {
     // It says goodbye.
     drop(ha);
     eventually("the other one takes over", 2, || is(&show(&hb), "Master"));
-    assert!(a.ip("link show sh4").contains("protodown on"));
+    assert!(held_down(&a));
     eventually("answers", 5, || answers(&h));
     // By itself, from what the system has.
     hb.conf("interface eth0\n no vrrp 5\nexit\nvrrp autoconfigure");
