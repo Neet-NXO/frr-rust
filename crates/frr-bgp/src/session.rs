@@ -218,9 +218,9 @@ fn listen(vrf: &Option<String>, opt: &Options, tx: &mpsc::UnboundedSender<Accept
             if let Some(v) = vrf {
                 s.bind_device(Some(v.as_bytes()))?;
             }
-            let _ = if a.is_ipv6() { s.set_tclass_v6(0xc0) } else { s.set_tos(0xc0) };
+            let _ = if a.is_ipv6() { s.set_tclass_v6(0xc0) } else { s.set_tos_v4(0xc0) };
             // SYN-ACKs must pass the neighbour's TTL security check.
-            let _ = if a.is_ipv6() { s.set_unicast_hops_v6(255) } else { s.set_ttl(255) };
+            let _ = if a.is_ipv6() { s.set_unicast_hops_v6(255) } else { s.set_ttl_v4(255) };
             s.bind(&SocketAddr::new(*a, opt.port).into())?;
             s.listen(128)?;
             TcpListener::from_std(s.into())
@@ -601,7 +601,7 @@ impl Task {
     fn tune(&self, s: &Socket) -> io::Result<()> {
         let v6 = self.conf.addr.is_ipv6();
         let tos = self.sess.tos as u32;
-        let _ = if v6 { s.set_tclass_v6(tos) } else { s.set_tos(tos) };
+        let _ = if v6 { s.set_tclass_v6(tos) } else { s.set_tos_v4(tos) };
         if let Some((idle, every, probes)) = self.sess.tcp_keepalive {
             let k = socket2::TcpKeepalive::new()
                 .with_time(Duration::from_secs(idle.max(1) as u64))
@@ -609,21 +609,21 @@ impl Task {
                 .with_retries(probes.max(1) as u32);
             s.set_tcp_keepalive(&k)?;
         }
-        s.set_nodelay(true)?;
+        s.set_tcp_nodelay(true)?;
         let ttl = match (self.conf.ttl_security, self.conf.ebgp_multihop, self.sess.ebgp) {
             (Some(_), ..) => 255,
             (None, Some(n), _) => n as u32,
             (None, None, true) => 1,
             _ => 64,
         };
-        if v6 { s.set_unicast_hops_v6(ttl)? } else { s.set_ttl(ttl)? }
+        if v6 { s.set_unicast_hops_v6(ttl)? } else { s.set_ttl_v4(ttl)? }
         if let Some(h) = self.conf.ttl_security {
             let min = 256 - h as i32;
             let (l, n) = if v6 { (libc::IPPROTO_IPV6, 73 /* IPV6_MINHOPCOUNT */) } else { (libc::IPPROTO_IP, libc::IP_MINTTL) };
             set_int(s, l, n, min)?;
         }
         if let Some(m) = self.conf.tcp_mss {
-            s.set_mss(m as u32)?;
+            s.set_tcp_mss(m as u32)?;
         }
         Ok(())
     }
