@@ -32,13 +32,14 @@ pub struct MlagBond {
     pub name: String,
     /// The same number on both routers.
     pub id: u16,
-    /// Keep the members down, so that the other end notices.
+    /// Keep the members down, so that the other end notices. They come up only when the
+    /// filters are in effect.
     pub hold: bool,
     /// The other router serves this one as well, so what comes from there must not go out
     /// here.
     pub shared: bool,
-    /// Only the other router sends flooded frames for now: it has not yet confirmed that it
-    /// no longer sends what comes from here.
+    /// Do not send flooded frames there for now: the other router has not yet confirmed that
+    /// it no longer sends what comes from here.
     pub quiet: bool,
     /// Whoever is behind it, it is not the same as at the other router: a port like others.
     pub alone: bool,

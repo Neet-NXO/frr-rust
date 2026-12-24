@@ -157,7 +157,7 @@ impl Pair {
             v.iter().for_each(|v| putln!(o, " {k} {v}"));
         }
         self.peer_address.iter().for_each(|a| putln!(o, " peer-address {a}"));
-        for b in &self.backup {
+        if let Some(b) = &self.backup {
             let vrf = if b.vrf.is_empty() { String::new() } else { format!(" vrf {}", b.vrf) };
             putln!(o, " backup-address {}{vrf}{}", b.addr, b.source.map_or(String::new(), |s| format!(" source {s}")));
         }

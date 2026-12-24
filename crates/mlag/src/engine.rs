@@ -101,7 +101,6 @@ pub struct Family {
 pub struct Stats {
     pub sessions: u32,
     pub losses: u32,
-    pub sent: u64,
     pub received: u64,
     pub unknown: u64,
     pub backup_sent: u64,
@@ -154,6 +153,8 @@ pub struct Engine {
     /// To be confirmed when this setup is in effect.
     owed: Vec<(u64, u16, u32)>,
     setup: Option<MlagSetup>,
+    /// Setups of this process have higher numbers, those of previous ones lower.
+    first: u64,
     applied: u64,
     pub filter_error: Option<String>,
     told_state: Option<State>,
@@ -187,13 +188,13 @@ pub fn elect(a: &Hello, b: &Hello) -> bool {
 
 impl Engine {
     /// `restarted`: the process follows one that has crashed or was restarted.
-    pub fn new(instance: u64, restarted: bool, own: BTreeMap<String, IpAddr>, now: Instant) -> Engine {
+    pub fn new(instance: u64, first: u64, restarted: bool, own: BTreeMap<String, IpAddr>, now: Instant) -> Engine {
         Engine {
             conf: Config::default(), me: None, instance, started: now, restarted, ports: None, ports_at: now, session: None, lost_at: now, lost_why: String::new(),
             farewell: None, backup: None, refused: None, verdict: Verdict::Unknown, role: Role::None, serving: false, rejoin: false, bonds: BTreeMap::new(),
-            peer_state: None, peer_bonds: None, owed: vec![], setup: None, applied: 0, filter_error: None, told_state: None, told_bonds: None,
+            peer_state: None, peer_bonds: None, owed: vec![], setup: None, first, applied: 0, filter_error: None, told_state: None, told_bonds: None,
             hosts: BTreeMap::new(), peer_hosts: BTreeMap::new(), peer_old: BTreeSet::new(), neighbors: BTreeMap::new(), pending_hosts: BTreeMap::new(),
-            pending_neighbors: BTreeMap::new(), forgotten: true, pim: Default::default(), own, stats: Stats::default(), out: vec![], conflicts_logged: vec![],
+            pending_neighbors: BTreeMap::new(), forgotten: true, pim: [0, 1].map(|_| Family { gone_at: Some(now), ..Family::default() }), own, stats: Stats::default(), out: vec![], conflicts_logged: vec![],
         }
     }
 
@@ -225,11 +226,6 @@ impl Engine {
         if c == self.conf {
             return;
         }
-        let names = |c: &Config| (c.pair.as_ref().and_then(|p| p.peer_link.clone()), c.pair.as_ref().map(|p| p.system_mac), c.bonds.clone());
-        if names(&c) != names(&self.conf) && !self.serving && self.setup.as_ref().is_none_or(|s| s.ask) {
-            // Ask again; what is known is about others.
-            self.ports = None;
-        }
         self.conf = c;
         self.settle(now);
     }
@@ -247,7 +243,7 @@ impl Engine {
 
     pub fn ports(&mut self, p: MlagPorts, now: Instant) {
         if self.ports.is_none() {
-            self.ports_at = now - Duration::from_secs(p.age).min(now.saturating_duration_since(self.started) + Duration::from_secs(p.age)).min(Duration::from_secs(p.age));
+            self.ports_at = now.checked_sub(Duration::from_secs(p.age)).unwrap_or(now);
             // Bonds that were in service when the previous process ended still are.
             let ours = self.conf.pair.as_ref().and_then(|c| c.system_mac);
             let bonds = p.bonds.iter().filter_map(|b| b.bond.filter(|b| b.enabled));
@@ -334,13 +330,12 @@ impl Engine {
 
     /// A session has begun. `ours`: what we have said for it.
     pub fn opened(&mut self, ours: &Hello, theirs: Hello, now: Instant) {
-        info!("session with {} ({})", show_mac(&theirs.id), if theirs.instance == self.session.as_ref().map_or(0, |s| s.hello.instance) { "again" } else { "new" });
+        info!("session with {}", show_mac(&theirs.id));
         self.stats.sessions += 1;
         self.session = Some(Session { hello: theirs, since: now, heard: now, sent: now, synced: false, told: false });
         (self.farewell, self.refused, self.forgotten) = (None, None, false);
         (self.told_state, self.told_bonds) = (None, None);
         self.owed.clear();
-        self.bonds.values_mut().for_each(|b| b.acked = None);
         self.set_role(if elect(ours, &theirs) { Role::Primary } else { Role::Secondary });
         self.out.push(Out::Peer(MlagPeer::Begin));
         self.peer_old = self.peer_hosts.keys().copied().collect();
@@ -450,12 +445,16 @@ impl Engine {
                 }
             }
             Message::Bye(l) => {
-                if l != Leaving::Back {
+                if l == Leaving::Elect {
+                    self.set_role(Role::None);
+                }
+                if matches!(l, Leaving::Down | Leaving::Removed) {
                     self.peer_bonds.iter_mut().flatten().for_each(|b| b.1.up = false);
                 }
                 self.farewell = Some(l);
                 self.out.push(Out::Close(match l {
                     Leaving::Back => "the other router starts again",
+                    Leaving::Elect => "roles are elected anew",
                     Leaving::Down => "the other router ends",
                     Leaving::Removed => "the other router is no longer one of a pair",
                 }.into()));
@@ -529,7 +528,7 @@ impl Engine {
             return (if sure { Verdict::Apart } else { self.verdict }, Some(next.min(at + hold)));
         }
         match self.farewell {
-            Some(Leaving::Back) if now < since + BACK => return (self.verdict, Some(since + BACK)),
+            Some(Leaving::Back | Leaving::Elect) if now < since + BACK => return (self.verdict, Some(since + BACK)),
             Some(Leaving::Down | Leaving::Removed) => return (Verdict::Alone, None),
             _ => {}
         }
@@ -714,16 +713,17 @@ impl Engine {
             self.out.push(Out::Peer(MlagPeer::Lost));
             self.peer_hosts.clear();
             self.peer_old.clear();
-            if self.session.is_none() {
-                for v6 in [false, true] {
-                    let f = &mut self.pim[v6 as usize];
-                    (f.their_up, f.their_old) = (false, BTreeSet::new());
-                    self.out.extend(std::mem::take(&mut f.theirs).into_keys().map(|k| Out::Entry(v6, k, None)));
-                }
-            }
         } else if v == Verdict::Together && self.forgotten && self.session.is_some() {
             // The link is back while the session has gone on.
+            self.session.iter_mut().for_each(|s| s.synced = false);
             self.out.push(Out::Close("the peer link is back".into()));
+        }
+        if matches!(v, Verdict::Alone | Verdict::Apart) && self.session.is_none() {
+            for v6 in [false, true] {
+                let f = &mut self.pim[v6 as usize];
+                (f.their_up, f.their_old) = (false, BTreeSet::new());
+                self.out.extend(std::mem::take(&mut f.theirs).into_keys().map(|k| Out::Entry(v6, k, None)));
+            }
         }
         let synced = v == Verdict::Together && self.session.as_ref().is_some_and(|s| s.synced);
         if v == Verdict::Apart && self.role == Role::Secondary {
@@ -784,15 +784,15 @@ impl Engine {
         let together = self.verdict == Verdict::Together;
         let bonds = bonds.into_iter().map(|(name, id)| {
             let alone = self.strangers(id);
-            // Without news we take care not to send anything twice.
-            let there = self.peer_bonds.as_ref().map_or(self.verdict != Verdict::Alone, |b| b.get(&id).is_some_and(|b| b.up));
+            // Unless we have been told, we take care not to send anything twice.
+            let there = self.peer_bonds.as_ref().is_none_or(|b| b.get(&id).is_some_and(|b| b.up));
             let b = self.bonds[&id];
             let shared = there && !alone;
-            MlagBond { name, id, hold: held.is_some(), shared, quiet: shared && together && self.session.is_some() && !(b.up && b.acked == Some(b.seq)), alone }
+            MlagBond { name, id, hold: held.is_some(), shared, quiet: together && !alone && !(b.up && b.acked == Some(b.seq)), alone }
         }).collect();
         let tunnels = self.serving && !p.shutdown && !(second && (self.verdict == Verdict::Apart || together && self.fatal()));
         let mut s = MlagSetup {
-            generation: self.setup.as_ref().map_or(0, |s| s.generation), ask: false, peer_link, system: p.system_mac.map(|m| (m, p.system_priority)), bonds,
+            generation: self.setup.as_ref().map_or(self.first, |s| s.generation.max(self.first)), ask: false, peer_link, system: p.system_mac.map(|m| (m, p.system_priority)), bonds,
             anycast: p.anycast.filter(|_| tunnels), own: self.own.iter().map(|(n, a)| (n.clone(), *a)).collect(), first: self.role == Role::Primary,
         };
         if self.setup.as_ref() != Some(&s) {
@@ -896,14 +896,16 @@ impl Engine {
             }
             v.push(Message::Hosts(l));
         }
-        if v.len() < 8 && !std::mem::replace(&mut s.told, true) {
+        // What the RIB knows comes before it says that the first setup is in effect.
+        if v.len() < 8 && self.applied > self.first && !std::mem::replace(&mut s.told, true) {
             v.push(Message::Complete);
         }
         for v6 in [false, true] {
             let f = &mut self.pim[v6 as usize];
             while v.len() < 16 && !f.pending.is_empty() {
                 let mut l = vec![];
-                while let Some(k) = f.pending.pop_first().filter(|_| l.len() < BATCH) {
+                while l.len() < BATCH {
+                    let Some(k) = f.pending.pop_first() else { break };
                     let e = f.ours.get(&k).copied();
                     l.push((k, e));
                 }
@@ -950,13 +952,6 @@ impl Engine {
         s.into_iter().chain(self.judge(now).1).chain(pim).chain(delay).chain(refused).min()
     }
 
-    /// PIM has not come after the start. To be called once, some time after it.
-    pub fn no_pim_yet(&mut self, now: Instant) {
-        for f in self.pim.iter_mut().filter(|f| !f.here && f.gone_at.is_none()) {
-            f.gone_at = Some(now);
-        }
-    }
-
     /// The end of this process. `back`: another one follows, or the kernel goes on without.
     pub fn stop(&mut self, back: bool, now: Instant) {
         self.out.clear();
@@ -981,14 +976,11 @@ impl Engine {
     pub fn reelect(&mut self) {
         self.set_role(Role::None);
         if self.session.is_some() {
-            self.out.push(Out::Send(Message::Bye(Leaving::Back)));
+            self.out.push(Out::Send(Message::Bye(Leaving::Elect)));
             self.out.push(Out::Close("roles are elected anew".into()));
         }
     }
 
-    pub fn deciding(&self) -> bool {
-        self.session.is_none() && self.verdict != Verdict::Alone
-    }
 }
 
 pub fn ranges(v: &[(u16, u16)]) -> String {

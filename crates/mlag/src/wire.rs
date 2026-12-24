@@ -21,8 +21,10 @@ use rib_api::{Mac, MlagNews};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
-/// TCP and UDP.
+/// TCP for sessions, and UDP to find each other.
 pub const PORT: u16 = 5347;
+/// UDP over the backup address.
+pub const BACKUP_PORT: u16 = 5348;
 /// Of the transient, link-local groups: the letters MLAG.
 pub const GROUP6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xff12, 0, 0, 0, 0, 0, 0x4d4c, 0x4147);
 /// All hosts on the link.
@@ -172,6 +174,8 @@ pub struct Bond {
 pub enum Leaving {
     /// The process starts again, or the kernel goes on alone: nothing changes for hosts.
     Back,
+    /// Only the session ends, to elect the primary by priority alone.
+    Elect,
     /// Its bonds are down.
     Down,
     /// Its bonds are ordinary ones from now on.
@@ -213,7 +217,7 @@ impl Message {
     }
     fn body(&self) -> Vec<u8> {
         let mut o = vec![];
-        let put = rib_api::wire::put;
+        use rib_api::wire::put;
         match self {
             Message::Alive | Message::Complete => {}
             Message::State(s) => put(s, &mut o),

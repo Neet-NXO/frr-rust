@@ -890,6 +890,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "mlag"
+version = "0.1.0"
+dependencies = [
+ "frr-pim",
+ "mlag-api",
+ "module-api",
+ "proto-rt",
+ "rib-api",
+ "rustix",
+ "serde",
+ "serde_json",
+ "testnet",
+]
+
+[[package]]
+name = "mlag-api"
+version = "0.1.0"
+dependencies = [
+ "rib-api",
+ "serde",
+]
+
+[[package]]
 name = "module-api"
 version = "0.1.0"
 dependencies = [

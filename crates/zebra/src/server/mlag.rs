@@ -493,7 +493,6 @@ impl Server {
         let bonds = common;
         let changed: Vec<u16> = old.keys().chain(bonds.keys()).filter(|i| old.get(i) != bonds.get(i)).copied().collect::<BTreeSet<_>>().into_iter().collect();
         self.mlag_lacp(&s);
-        self.mlag.hold = s.bonds.iter().filter(|b| b.hold).filter_map(|b| self.mlag.bonds.get(&b.id)).map(|b| b.0).collect();
         self.mlag_tunnels(&s, bridge);
         self.mlag_svis(bridge);
         if bridge != 0 {
@@ -540,6 +539,11 @@ impl Server {
         }
         self.mlag_tell_ports(&s, bridge);
         self.mlag_filter(&s);
+        // Those that may come up wait until nothing can go out there twice.
+        let ready = self.mlag.written.as_ref().is_some_and(|w| w.0 == self.mlag.want);
+        let m = &self.mlag;
+        let hold = s.bonds.iter().filter_map(|b| Some((b.hold, m.bonds.get(&b.id)?.0))).filter(|(h, i)| *h || !ready && m.hold.contains(i)).map(|b| b.1).collect();
+        self.mlag.hold = hold;
     }
 
     /// Bonds call themselves the same on both routers.
@@ -749,10 +753,13 @@ impl Server {
         let there: Vec<&MlagBond> = s.bonds.iter().filter(|b| self.net.by_name(&b.name).is_some()).collect();
         let tunnels = self.net.links.values().filter(|l| l.master == bridge && bridge != 0 && l.vxlan.is_some()).map(|l| &l.name);
         let closed = quoted(there.iter().filter(|b| b.shared).map(|b| &b.name).chain(tunnels).collect());
-        let quiet = quoted(there.iter().filter(|b| b.quiet && b.shared).map(|b| &b.name).collect());
+        let quiet = quoted(there.iter().filter(|b| b.quiet).map(|b| &b.name).collect());
         let mut t = String::new();
-        if !closed.is_empty() {
-            let _ = write!(t, "table {TABLE} {{\n chain out {{\n  type filter hook forward priority 0;\n  iifname \"{}\" oifname {{ {closed} }} drop\n", s.peer_link);
+        if !closed.is_empty() || !quiet.is_empty() {
+            let _ = write!(t, "table {TABLE} {{\n chain out {{\n  type filter hook forward priority 0;\n");
+            if !closed.is_empty() {
+                let _ = writeln!(t, "  iifname \"{}\" oifname {{ {closed} }} drop", s.peer_link);
+            }
             let rule = format!("  oifname {{ {quiet} }} ether daddr & 01:00:00:00:00:00 == 01:00:00:00:00:00 drop\n");
             if quiet.is_empty() {
                 t += " }\n}\n";
@@ -769,6 +776,8 @@ impl Server {
     pub(super) fn mlag_filtered(&mut self, text: String, error: Option<String>) {
         self.mlag.written = Some((text, error));
         self.mlag_applied();
+        // Bonds may have waited for it.
+        self.net_dirty = true;
     }
 
     fn mlag_applied(&mut self) {
@@ -776,6 +785,8 @@ impl Server {
         let Some(g) = m.setup.as_ref().map(|s| s.generation).filter(|g| *g != m.applied) else { return };
         let Some((_, error)) = m.written.clone().filter(|w| w.0 == m.want) else { return };
         m.applied = g;
+        // Hosts first: with this, all have been told.
+        self.mlag_flush();
         self.mlag_event(RibEvent::MlagApplied { generation: g, error });
     }
 
@@ -813,6 +824,11 @@ impl Server {
     fn mlag_undo(&mut self, release: bool) {
         if self.mlag.setup.is_none() {
             return;
+        }
+        if !release {
+            // As last asked for.
+            let held: Vec<&str> = self.mlag.setup.iter().flat_map(|s| &s.bonds).filter(|b| b.hold).map(|b| &b.name[..]).collect();
+            self.mlag.hold = held.iter().filter_map(|n| self.net.by_name(n)).map(|l| l.index).collect();
         }
         let gone = MlagSetup::default();
         let bridge = self.mlag.bridge;
