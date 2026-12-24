@@ -95,7 +95,8 @@ pub struct Family {
     pub theirs: BTreeMap<EntryKey, Entry>,
     /// Not repeated in this session.
     their_old: BTreeSet<EntryKey>,
-    pub their_up: bool,
+    /// Whether PIM runs there, if that has been told.
+    pub their_up: Option<bool>,
     sent: Option<Option<Pair>>,
 }
 
@@ -175,6 +176,8 @@ pub struct Engine {
     pub pim: [Family; 2],
     /// Tunnels and the address that they have by themselves.
     pub own: BTreeMap<String, IpAddr>,
+    /// Of this router.
+    addresses: Vec<IpAddr>,
     pub stats: Stats,
     pub out: Vec<Out>,
     conflicts_logged: Vec<Conflict>,
@@ -198,7 +201,7 @@ impl Engine {
             farewell: None, backup: None, refused: None, verdict: Verdict::Unknown, role: Role::None, serving: false, rejoin: false, bonds: BTreeMap::new(),
             peer_state: None, peer_bonds: None, owed: vec![], setup: None, first, applied: 0, filter_error: None, told_state: None, told_bonds: None,
             hosts: BTreeMap::new(), peer_hosts: BTreeMap::new(), peer_old: BTreeSet::new(), neighbors: BTreeMap::new(), pending_hosts: BTreeMap::new(),
-            pending_neighbors: BTreeMap::new(), forgotten: true, pim: [0, 1].map(|_| Family { gone_at: Some(now), ..Family::default() }), own, stats: Stats::default(), out: vec![], conflicts_logged: vec![],
+            pending_neighbors: BTreeMap::new(), forgotten: true, pim: [0, 1].map(|_| Family { gone_at: Some(now), ..Family::default() }), own, addresses: vec![], stats: Stats::default(), out: vec![], conflicts_logged: vec![],
         }
     }
 
@@ -241,6 +244,14 @@ impl Engine {
             if self.session.is_some() {
                 self.out.push(Out::Close("our own address has changed".into()));
             }
+            self.settle(now);
+        }
+    }
+
+    /// All that this router has, except those that every one has.
+    pub fn addresses(&mut self, a: Vec<IpAddr>, now: Instant) {
+        if self.addresses != a {
+            self.addresses = a;
             self.settle(now);
         }
     }
@@ -445,7 +456,7 @@ impl Engine {
             }
             Message::Pim(v6, up) => {
                 let f = &mut self.pim[v6 as usize];
-                f.their_up = up;
+                f.their_up = Some(up);
                 let gone = if up { std::mem::take(&mut f.their_old) } else { f.theirs.keys().cloned().collect() };
                 for k in gone {
                     f.theirs.remove(&k);
@@ -731,7 +742,7 @@ impl Engine {
         if matches!(v, Verdict::Alone | Verdict::Apart) && self.session.is_none() {
             for v6 in [false, true] {
                 let f = &mut self.pim[v6 as usize];
-                (f.their_up, f.their_old) = (false, BTreeSet::new());
+                (f.their_up, f.their_old) = (None, BTreeSet::new());
                 self.out.extend(std::mem::take(&mut f.theirs).into_keys().map(|k| Out::Entry(v6, k, None)));
             }
         }
@@ -827,6 +838,7 @@ impl Engine {
         let s = State {
             system: p.system_mac, system_priority: p.system_priority, anycast: p.anycast, filtering: bridge.filtering, vlans: ports.peer_link.map_or(vec![], |l| l.vlans),
             vnis: bridge.vnis, tunnels: !bridge.tunnels.is_empty(), no_filter: self.filter_error.is_some(), serving: self.serving, interval: p.keepalive.as_millis() as u32,
+            addresses: self.addresses.clone(),
         };
         if self.told_state.as_ref() != Some(&s) {
             self.told_state = Some(s.clone());
@@ -867,10 +879,16 @@ impl Engine {
             let p = self.conf.pair.as_ref().and_then(|p| {
                 let anycast = p.anycast;
                 let local = self.ports.as_ref().and_then(|p| p.bridge.as_ref()).and_then(|b| b.tunnels.iter().map(|t| t.1).find(|a| a.is_ipv6() == v6 && Some(*a) != anycast));
-                let ready = self.verdict == Verdict::Together && self.pim[v6 as usize].their_up;
+                let ready = self.verdict == Verdict::Together && self.pim[v6 as usize].their_up == Some(true);
                 let peerlink = p.peer_interface.clone().or(p.peer_link.clone()).unwrap_or_default();
-                let peer = matches!(self.verdict, Verdict::Together | Verdict::Apart);
-                (self.verdict != Verdict::Unknown).then_some(Pair { role: self.role, peer, ready, peerlink, local, anycast: anycast.filter(|a| a.is_ipv6() == v6) })
+                // As long as nothing has been agreed upon, the primary alone forwards. Without the
+                // link both do, each to its own hosts.
+                let peer = match self.verdict {
+                    Verdict::Together => self.pim[v6 as usize].their_up.is_some(),
+                    Verdict::Apart => !self.link_up(),
+                    _ => false,
+                };
+                (self.verdict != Verdict::Unknown).then_some(Pair { role: self.role, peer, ready, peerlink, local, anycast: anycast.filter(|a| a.is_ipv6() == v6), addresses: self.peer_state.as_ref().map_or(vec![], |s| s.addresses.iter().filter(|a| a.is_ipv6() == v6).copied().collect()) })
             });
             let f = &mut self.pim[v6 as usize];
             if f.sent.as_ref() != Some(&p) {

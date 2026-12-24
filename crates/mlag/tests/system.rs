@@ -265,7 +265,7 @@ fn gateway(vlan: bool) {
             n.r[i].sh("ip neigh flush all");
             wait(200);
             // The answer to the ping itself may go to the other one, which is no use to anybody.
-            let _ = n.r[i].try_sh(&format!("ping -c5 -W1 {a}"));
+            let _ = n.r[i].try_sh(&format!("ping -c8 -W1 {a}"));
             let known = |x: &Ns| x.ip("neigh").lines().any(|l| l.starts_with(&format!("{a} ")) && l.contains("lladdr"));
             assert!(known(&n.r[i]), "{a}\n{}{}", n.r[0].ip("neigh"), n.r[1].ip("neigh"));
             eventually("the other one has heard of it", 5, || known(&n.r[1 - i]));
@@ -408,16 +408,26 @@ fn multicast() {
             eventually("one port", 10, || n.ports() == 1);
             steady("one bond");
             n.host.ip(&format!("link set dev {port} up"));
-            eventually("two ports", 10, || n.ports() == 2);
+            eventually("two ports", 10, || n.ports() == 2 && (0..2).all(|i| n.closed(i) && !n.quiet(i)));
         }
         steady("both again");
         // Without the peer link the primary goes on.
         n.r[0].ip("link set peer0 down");
         eventually("one serves", 20, || n.ports() == 1);
         steady("no peer link");
+        let (a, x) = (sent.got(), count.got());
         n.r[0].ip("link set peer0 up");
         together(&n, &h);
-        eventually("one forwards", 60, &decided);
+        for _ in 0..600 {
+            if decided() {
+                break;
+            }
+            wait(100);
+        }
+        assert!(decided(), "{}{}{}{}{}", upstream(&h[0]), upstream(&h[1]), summary(&h[0]), summary(&h[1]), h[0].show(&format!("show {ip} mroute")) + &h[1].show(&format!("show {ip} mroute")));
+        let (a, x) = (sent.got() - a, count.got() - x);
+        eprintln!("while the link comes back: sent {a}, received {x}");
+        assert!(x <= a + 2, "sent {a}, received {x}");
         steady("the peer link is back");
     }
 }

@@ -52,7 +52,7 @@ impl Link {
     /// What the engines need to know. None if there is no pair.
     pub fn pair(&self) -> Option<Pair> {
         let p = self.pair.as_ref()?;
-        Some(Pair { role: self.role(), peer: p.peer, peer_frr: p.ready, peerlink: p.peerlink.clone(), shared: p.anycast.is_some(), local: p.local })
+        Some(Pair { role: self.role(), peer: p.peer, peer_frr: p.ready, peerlink: p.peerlink.clone(), shared: p.anycast.is_some(), local: p.local, others: p.addresses.clone() })
     }
     pub fn role(&self) -> Role {
         match self.pair.as_ref().map(|p| p.role) {

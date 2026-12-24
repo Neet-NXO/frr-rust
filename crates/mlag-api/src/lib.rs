@@ -30,15 +30,18 @@ pub enum Role {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pair {
     pub role: Role,
-    /// The other router is there.
+    /// The other router is there. If not, or if nothing is agreed yet, the primary forwards.
     pub peer: bool,
-    /// It can be asked: its program of the same kind runs, and we have its entries.
+    /// It can be asked: its program of the same kind runs, and we have its entries. If not,
+    /// both forward, because no packets get from one to the other.
     pub ready: bool,
     /// Interface to it, for packets.
     pub peerlink: String,
     /// The address of the VXLAN tunnels that only we have, and the one that both have.
     pub local: Option<IpAddr>,
     pub anycast: Option<IpAddr>,
+    /// All that the other router has, to recognize what it sends.
+    pub addresses: Vec<IpAddr>,
 }
 
 /// VRF, source (unspecified for all) and group.

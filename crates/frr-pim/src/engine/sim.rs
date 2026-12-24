@@ -1457,7 +1457,7 @@ fn mlag_shared_vxlan_endpoint() {
     assert_eq!(mfc(&n, vtep).map(|(i, o)| (i, o & (bit(link) | bit(REG_VIF) | bit(term)))), Some((link, bit(link))));
     assert!(conf(&mut n, Some("0.0.0.0")).is_empty());
     // What MLAG says counts more. Only one of the two takes packets off the tunnel.
-    let pair = |role| Some(Pair { role, peer: true, peer_frr: true, peerlink: "eth1".into(), shared: true, local: Some(ip("10.0.1.1")) });
+    let pair = |role| Some(Pair { role, peer: true, peer_frr: true, peerlink: "eth1".into(), shared: true, local: Some(ip("10.0.1.1")), others: vec![] });
     n.r[0].e.mlag_pair(pair(Role::Secondary));
     n.r[0].e.mlag_peer(ip("0.0.0.0"), g, Some(2));
     n.r[0].e.settle();

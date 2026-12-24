@@ -45,6 +45,8 @@ pub struct Pair {
     pub shared: bool,
     /// The address of the VXLAN endpoint that only we have.
     pub local: Option<IpAddr>,
+    /// The addresses of the other router.
+    pub others: Vec<IpAddr>,
 }
 
 /// `mlag INTERFACE role ... state ... addr ...`: the part about VXLAN, without MLAG.

@@ -89,6 +89,8 @@ pub(super) struct Mlag {
     leaving: BTreeMap<Key, (Instant, u32)>,
     /// With MAC address, router flag, and whether it has just answered.
     neigh: BTreeMap<(u32, IpAddr), (Mac, bool, bool)>,
+    /// Asked for only because the other router has had no answer.
+    sought: BTreeSet<(u32, IpAddr)>,
     /// Bonds whose members are to be down.
     pub hold: BTreeSet<u32>,
     /// Those that were in service since this process has started.
@@ -113,7 +115,7 @@ impl Mlag {
         Mlag {
             since: now(), leftover_at: Some(now() + LEFTOVER), setup: None, bridge: 0, peer: 0, bonds: BTreeMap::new(), common: BTreeMap::new(), ready: BTreeSet::new(), waiting: BTreeMap::new(), look_at: None, svis: BTreeMap::new(),
             lacp: BTreeMap::new(), poll_at: None, undo: Undo::default(), own: BTreeSet::new(), own_set: BTreeSet::new(), heard: BTreeMap::new(),
-            theirs: BTreeMap::new(), set: BTreeMap::new(), leaving: BTreeMap::new(), neigh: BTreeMap::new(), hold: BTreeSet::new(), served: BTreeSet::new(), news: vec![], told: None,
+            theirs: BTreeMap::new(), set: BTreeMap::new(), leaving: BTreeMap::new(), neigh: BTreeMap::new(), sought: BTreeSet::new(), hold: BTreeSet::new(), served: BTreeSet::new(), news: vec![], told: None,
             filters, want: String::new(), written: None, applied: 0, failed: BTreeSet::new(), last: false,
         }
     }
@@ -235,7 +237,14 @@ impl Server {
                     Some((_, (mac, router, true))) => m.news.push(MlagNews::Neighbor { vlan, ip, mac, router, fresh: true }),
                     // Ask it as well.
                     Some((svi, (mac, ..))) => self.mlag_send(true, |m, seq| nl::hand_over_neigh(m, seq, svi, ip, mac, true)),
-                    None => {}
+                    // All answers may come to us.
+                    None => {
+                        let on = |s: &u32, net: &Net| net.links.get(s).is_some_and(|l| l.usable()) && net.addrs(*s).iter().any(|a| a.cidr.prefix().contains(ip));
+                        if let Some(svi) = self.mlag.svis.iter().filter(|s| *s.1 == vlan).map(|s| *s.0).find(|s| on(s, &self.net)) {
+                            self.mlag.sought.insert((svi, ip));
+                            self.mlag_send(true, |m, seq| nl::seek_neigh(m, seq, svi, ip));
+                        }
+                    }
                 }
             }
             MlagNews::Host { .. } | MlagNews::Neighbor { .. } => {}
@@ -409,7 +418,8 @@ impl Server {
         let m = &mut self.mlag;
         let Some(vlan) = m.svis.get(&n.ifindex).copied() else { return };
         let k = (n.ifindex, ip);
-        if add && n.state & libc::NUD_FAILED != 0 && !ip.is_multicast() {
+        // Not if it is only the other one that wants to know.
+        if add && n.state & libc::NUD_FAILED != 0 && !m.sought.remove(&k) && !ip.is_multicast() {
             // The answer may have gone to the other router.
             m.news.push(MlagNews::Ask { vlan, ip });
         }
@@ -417,6 +427,7 @@ impl Server {
             m.neigh.remove(&k);
             return;
         };
+        m.sought.remove(&k);
         let (router, fresh) = (n.flags & nl::NTF_ROUTER != 0, n.state & libc::NUD_REACHABLE != 0);
         let old = m.neigh.insert(k, (mac, router, fresh));
         if n.ours {
@@ -872,6 +883,7 @@ impl Server {
         all.into_iter().for_each(|k| self.mlag_sync(k));
         self.mlag.theirs = theirs;
         self.mlag.neigh.clear();
+        self.mlag.sought.clear();
         let bridge = self.mlag.bridge;
         for k in std::mem::take(&mut self.mlag.own_set) {
             if self.net.links.contains_key(&bridge) {

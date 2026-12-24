@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 const ROOM: usize = 1 << 18;
 /// Connections that have not said who they are.
 const STRANGERS: usize = 4;
+/// So many of its addresses a router tells the other one.
+const MAX_ADDRESSES: usize = 10_000;
 /// Backup messages to one that asks are not sent more often.
 const ANSWER: Duration = Duration::from_millis(50);
 const DEBUGS: [&str; 3] = ["session", "state", "hosts"];
@@ -654,6 +656,11 @@ impl Protocol for Manager {
         self.ifaces.update(&ev);
         match ev {
             RibEvent::Interface(_) | RibEvent::InterfaceGone { .. } | RibEvent::Vrf(_) | RibEvent::VrfGone { .. } => {
+                let mut all: Vec<IpAddr> = self.ifaces.ifs.values().flat_map(|i| &i.addrs).map(|a| a.addr).filter(|a| !a.is_loopback()).collect();
+                all.sort_unstable();
+                all.dedup();
+                all.truncate(MAX_ADDRESSES);
+                self.engine.addresses(all, now);
                 self.sync(now);
                 // It may be possible to talk now.
                 if self.session.is_none() {

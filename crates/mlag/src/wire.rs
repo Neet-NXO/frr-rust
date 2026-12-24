@@ -154,6 +154,8 @@ pub struct State {
     pub serving: bool,
     /// Milliseconds between signs of life.
     pub interval: u32,
+    /// All that it has.
+    pub addresses: Vec<IpAddr>,
 }
 
 /// A common bond at one of the routers.

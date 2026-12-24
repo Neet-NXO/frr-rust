@@ -619,6 +619,14 @@ pub fn put_neigh(m: &mut MsgBuf, seq: u32, add: bool, ifindex: u32, ip: IpAddr, 
     m.end();
 }
 
+/// Have the kernel ask for a neighbor that it does not know, as if there were a packet for it.
+pub fn seek_neigh(m: &mut MsgBuf, seq: u32, ifindex: u32, ip: IpAddr) {
+    const NTF_USE: u8 = 0x01;
+    m.begin(libc::RTM_NEWNEIGH, NLM_F_CREATE, seq, &ndmsg(af(ip.is_ipv6()), ifindex, 0, NTF_USE));
+    m.ip(libc::NDA_DST, ip);
+    m.end();
+}
+
 /// A neighbor that the kernel looks after like one it has found itself. One that is not
 /// `fresh` is only added if there is none yet.
 pub fn put_ordinary_neigh(m: &mut MsgBuf, seq: u32, ifindex: u32, ip: IpAddr, mac: Mac, router: bool, fresh: bool) {
