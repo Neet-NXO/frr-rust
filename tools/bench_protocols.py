@@ -7,7 +7,7 @@ Build with --release and set BIN=target/release. FRR is in FRR_PREFIX. Prints on
 per run: memory is the proportional set size of all processes of the router, CPU time
 is that of all of them.
 
-  idle   every protocol that FRR was built with here runs and has nothing to do
+  idle   nothing is configured; FRR has all its daemons, ours starts them when needed
   rip    10000 routes from a neighbor, which is the same (ours) for both
   eigrp  the same with networks of the neighbor's, as FRR does not take external routes
   bfd    300 sessions with the default 300 ms, with ours at the other end
