@@ -7,8 +7,9 @@
 //! interfaces, routes and neighbours is gone with the process.
 
 use crate::host::{Host, Options, RESTARTS};
-use crate::remote::{decode_lines, encode_lines, put, Parser};
+use crate::remote::{pack, unpack, Packed};
 use crate::{logging, tree};
+use module_api::rib_api::wire;
 use module_api::{ConfigLine, Module};
 use std::io::{self, Read, Write};
 use std::os::fd::FromRawFd;
@@ -39,8 +40,7 @@ pub fn run(base: &str, lines: &[ConfigLine]) -> Result<Problems, String> {
     }
     let mut p = c.spawn().map_err(failed)?;
     let mut request = vec![];
-    put(&mut request, base);
-    encode_lines(&mut request, lines);
+    wire::put(&(base, pack(lines)), &mut request);
     let (mut to, mut from) = (p.stdin.take().expect("piped"), p.stdout.take().expect("piped"));
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = std::thread::Builder::new().name("check".into()).spawn(move || {
@@ -60,22 +60,7 @@ pub fn run(base: &str, lines: &[ConfigLine]) -> Result<Problems, String> {
     // It may not have come to that.
     let _ = std::fs::remove_dir_all(state_dir(p.id()));
     let answer = answer?.map_err(failed)?;
-    decode(&answer).ok_or_else(|| format!("this configuration ends the process that tries it ({status})"))?
-}
-
-fn decode(b: &[u8]) -> Option<Result<Problems, String>> {
-    let mut p = Parser(b);
-    if p.u8()? == b'!' {
-        return Some(Err(p.str()?.into()));
-    }
-    let mut v = vec![];
-    loop {
-        match p.str()? {
-            // Complete answers end like this.
-            "" => return Some(Ok(v)),
-            n => v.push((n.parse().ok()?, p.str()?.into())),
-        }
-    }
+    wire::get(&answer).ok_or_else(|| format!("this configuration ends the process that tries it ({status})"))?
 }
 
 fn state_dir(pid: u32) -> std::path::PathBuf {
@@ -121,25 +106,11 @@ pub fn child(modules: Vec<Box<dyn Module>>) -> ! {
     };
     let mut b = vec![];
     let r = io::stdin().read_to_end(&mut b).map_err(|e| e.to_string()).and_then(|_| {
-        let mut p = Parser(&b);
-        let base = p.str().ok_or("bad request")?;
-        attempt(modules, base, &decode_lines(p).ok_or("bad request")?)
+        let (base, lines): (String, Packed) = wire::get(&b).ok_or("bad request")?;
+        attempt(modules, &base, &unpack(lines).ok_or("bad request")?)
     });
     let mut a = vec![];
-    match r {
-        Ok(v) => {
-            a.push(b'.');
-            for (n, e) in v {
-                put(&mut a, &n.to_string());
-                put(&mut a, &e);
-            }
-            put(&mut a, "");
-        }
-        Err(e) => {
-            a.push(b'!');
-            put(&mut a, &e);
-        }
-    }
+    wire::put(&r, &mut a);
     let _ = out.write_all(&a);
     // Nothing that the modules do at the end matters.
     unsafe { libc::_exit(0) }

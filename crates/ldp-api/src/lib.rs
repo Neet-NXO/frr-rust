@@ -20,6 +20,7 @@
 
 pub mod ipc;
 
+use serde::{Deserialize, Serialize};
 use rib_api::Prefix;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
@@ -28,7 +29,7 @@ use std::net::{IpAddr, Ipv4Addr};
 pub type Tunnel = (Ipv4Addr, Prefix);
 
 /// How to get a packet to a distant router, and from there to the prefix.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RemoteLabels {
     /// Its label for the prefix.
     pub label: u32,

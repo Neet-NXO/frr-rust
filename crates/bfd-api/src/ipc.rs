@@ -8,9 +8,9 @@
 //! Every event is written at once. A client that does not read never delays BFD:
 //! its events are queued, and it is disconnected if it stays behind.
 
+use serde::{Deserialize, Serialize};
 use crate::*;
 use rib_api::wire::*;
-use rib_api::{wire_enum, wire_struct};
 use std::collections::HashMap;
 use std::io::{self, BufReader, Write};
 use std::net::Shutdown;
@@ -25,37 +25,17 @@ const MAX_QUEUE: usize = 1 << 16;
 
 /// The number tells registrations of the same session apart, so that events of
 /// one that has ended can be recognized.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 enum Request {
     Hello(String),
     Register(SessionKey, SessionParams, u64),
     Deregister(SessionKey),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 struct Notice {
     event: BfdEvent,
     registration: u64,
-}
-
-wire_enum! {
-    Request { 0 => Hello(a), 1 => Register(a, b, c), 2 => Deregister(a) }
-    SessionState { 0 => AdminDown, 1 => Down, 2 => Init, 3 => Up }
-}
-wire_struct! {
-    SessionKey { peer, local, ifindex, vrf, multihop }
-    SessionParams { profile, min_tx_ms, min_rx_ms, detect_mult, min_ttl, control_plane_independent }
-    BfdEvent { key, state, previous, diag, remote_control_plane_independent }
-    Notice { event, registration }
-}
-
-impl Wire for Diag {
-    fn put(&self, out: &mut Vec<u8>) {
-        out.push(*self as u8)
-    }
-    fn get(r: &mut Reader) -> Option<Diag> {
-        r.byte().map(Diag::from_wire)
-    }
 }
 
 // ---- client ----
@@ -325,12 +305,10 @@ mod tests {
             Request::Deregister(key(1)),
         ] {
             let mut b = vec![];
-            r.put(&mut b);
-            let mut rd = Reader(&b);
-            assert_eq!(Request::get(&mut rd), Some(r));
-            assert!(rd.0.is_empty());
+            put(&r, &mut b);
+            assert_eq!(get::<Request>(&b).as_ref(), Some(&r));
             for n in 0..b.len() {
-                assert_eq!(Request::get(&mut Reader(&b[..n])), None);
+                assert_eq!(get::<Request>(&b[..n]), None);
             }
         }
         let event = BfdEvent {
@@ -341,18 +319,12 @@ mod tests {
             remote_control_plane_independent: true,
         };
         let mut b = vec![];
-        Notice {
+        let n = Notice {
             event,
             registration: 5,
-        }
-        .put(&mut b);
-        assert_eq!(
-            Notice::get(&mut Reader(&b)),
-            Some(Notice {
-                event,
-                registration: 5
-            })
-        );
+        };
+        put(&n, &mut b);
+        assert_eq!(get::<Notice>(&b), Some(n));
     }
 
     #[test]

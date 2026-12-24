@@ -119,7 +119,7 @@ pub enum Stop {
     Restart,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CmdError {
     /// Not a command of this module.
     Unknown,
