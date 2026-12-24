@@ -408,22 +408,22 @@ impl Server {
         Ok(match w {
             ["locator", ..] if !w.contains(&"sid") => {
                 let all = self.conf.locators.iter().map(|(n, c)| {
-                    let mut j = obj! { "name" => n.as_str(), "statusUp" => self.srv6.sent.contains_key(n) };
+                    let mut j = json!({ "name": n.as_str(), "statusUp": self.srv6.sent.contains_key(n) });
                     if let Some(p) = c.prefix {
-                        j.put("prefix", text(&p));
+                        j["prefix"] = json!(p.to_string());
                     }
                     if let Some(l) = self.srv6.sent.get(n) {
-                        j.put("blockBitsLength", l.block_len);
-                        j.put("nodeBitsLength", l.node_len);
-                        j.put("functionBitsLength", l.func_len);
-                        j.put("usid", l.usid);
+                        j["blockBitsLength"] = json!(l.block_len);
+                        j["nodeBitsLength"] = json!(l.node_len);
+                        j["functionBitsLength"] = json!(l.func_len);
+                        j["usid"] = json!(l.usid);
                     }
                     j
                 }).collect::<Vec<_>>();
-                obj! { "locators" => all }
+                json!({ "locators": all })
             }
-            ["sid", ..] | ["locator", _, "sid", ..] => Json::map(self.srv6.installed.values().map(|(sid, ok)| {
-                (sid.dst.to_string(), obj! { "behavior" => text(&sid.action), "interface" => self.net.name(sid.dev), "installed" => *ok })
+            ["sid", ..] | ["locator", _, "sid", ..] => Json::from_iter(self.srv6.installed.values().map(|(sid, ok)| {
+                (sid.dst.to_string(), json!({ "behavior": sid.action.to_string(), "interface": self.net.name(sid.dev), "installed": *ok }))
             })),
             _ => return Err("expected: show segment-routing srv6 (locator | sid) json".into()),
         })

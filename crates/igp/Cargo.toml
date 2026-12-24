@@ -12,7 +12,9 @@ filter = { path = "../filter" }
 module-api = { path = "../module-api" }
 bfd-api = { path = "../bfd-api" }
 ted-api = { path = "../ted-api" }
+proto-rt = { path = "../proto-rt" }
 libc = "0.2"
+socket2 = { version = "0.6", features = ["all"] }
 hmac = "0.12"
 md-5 = "0.10"
 sha1 = "0.10"

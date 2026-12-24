@@ -22,14 +22,13 @@ pub use srv6::SID_METRIC;
 use crate::config::*;
 use crate::dplane::{self, Batch, Done};
 use crate::fpm::{self, Export, Tap};
-use crate::json::{text, Json};
-use crate::obj;
 use crate::net::{self, *};
 use crate::nl::{self, Msg, Msgs, NlError, NlSock};
 use crate::rib::{self, Rib, RouteView, Topology};
 use crate::table::{FastMap, PrefixTable};
 use owned::*;
 use rib_api::*;
+use serde_json::{json, Value as Json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -2066,11 +2065,11 @@ impl Server {
     }
 
     fn json_fpm(&self) -> Json {
-        let Some(e) = &self.export else { return obj! { "configured" => false } };
-        obj! {
-            "configured" => true, "address" => text(&e.to.ip()), "port" => e.to.port() as u32, "connected" => e.feed.connected(),
-            "connections" => e.feed.connects.load(Ordering::Relaxed), "messagesSent" => e.feed.messages.load(Ordering::Relaxed),
-        }
+        let Some(e) = &self.export else { return json!({ "configured": false }) };
+        json!({
+            "configured": true, "address": e.to.ip().to_string(), "port": e.to.port() as u32, "connected": e.feed.connected(),
+            "connections": e.feed.connects.load(Ordering::Relaxed), "messagesSent": e.feed.messages.load(Ordering::Relaxed),
+        })
     }
 
     fn show(&self, w: &[&str]) -> Result<String, CmdError> {
@@ -2205,9 +2204,9 @@ impl Server {
                     e.1 += (r.mark == '*') as usize;
                 }
                 if json {
-                    let one = |(p, (a, b)): (&Proto, &(usize, usize))| obj! { "type" => p.name(), "rib" => *a, "fib" => *b };
+                    let one = |(p, (a, b)): (&Proto, &(usize, usize))| json!({ "type": p.name(), "rib": *a, "fib": *b });
                     let sum = |f: fn(&(usize, usize)) -> usize| n.values().map(f).sum::<usize>();
-                    let j = obj! { "routes" => n.iter().map(one).collect::<Vec<_>>(), "routesTotal" => sum(|x| x.0), "routesTotalFib" => sum(|x| x.1) };
+                    let j = json!({ "routes": n.iter().map(one).collect::<Vec<_>>(), "routesTotal": sum(|x| x.0), "routesTotalFib": sum(|x| x.1) });
                     return Reply::Text(Ok(format!("{j}\n")));
                 }
                 let mut s = format!("{:<12}{:>10}{:>10}\n", "Source", "Routes", "FIB");
