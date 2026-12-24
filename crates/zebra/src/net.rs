@@ -490,47 +490,64 @@ const FRA_DSCP: u16 = 25;
 
 /// Add or delete a policy routing rule.
 pub fn rule(s: &mut NlSock, add: bool, r: &Rule) -> R {
-    let mut put = |new_dscp: bool| {
-        let len = |p: &Option<Prefix>| p.map_or(0, |p| p.len());
-        let tos = r.dscp.filter(|_| !new_dscp).map_or(0, |d| d << 2);
-        let t = if r.table < 256 { r.table as u8 } else { libc::RT_TABLE_COMPAT };
-        // struct fib_rule_hdr, with action FR_ACT_TO_TBL
-        let b = [nl::af(r.v6), len(&r.dst), len(&r.src), tos, t, 0, 0, 1, 0, 0, 0, 0];
-        let (ty, flags) = if add { (libc::RTM_NEWRULE, nl::NLM_F_CREATE | nl::NLM_F_EXCL) } else { (libc::RTM_DELRULE, 0) };
-        s.request(ty, flags, &b, |m| {
-            m.u32(FRA_PRIORITY, r.priority);
-            m.u32(FRA_TABLE, r.table);
-            m.attr(FRA_PROTOCOL, &[crate::rib::RTPROT_ZEBRA]);
-            for (t, p) in [(FRA_DST, r.dst), (FRA_SRC, r.src)] {
-                if let Some(p) = p.filter(|p| !p.is_default()) {
-                    m.ip(t, p.addr());
-                }
-            }
-            if !r.iif.is_empty() {
-                m.str(FRA_IIFNAME, &r.iif);
-            }
-            if r.proto != 0 {
-                m.attr(FRA_IP_PROTO, &[r.proto]);
-            }
-            for (t, p) in [(FRA_SPORT_RANGE, r.sport), (FRA_DPORT_RANGE, r.dport)] {
-                if let Some((a, b)) = p {
-                    m.attr(t, &[a.to_ne_bytes(), b.to_ne_bytes()].concat());
-                }
-            }
-            if let Some((v, mask)) = r.mark {
-                m.u32(FRA_FWMARK, v);
-                m.u32(FRA_FWMASK, mask);
-            }
-            if let (Some(d), true) = (r.dscp, new_dscp) {
-                m.attr(FRA_DSCP, &[d]);
-            }
-        })
-    };
-    // Older kernels only know the old type of service field, without the upper bits.
-    match put(true) {
-        Err(_) if r.dscp.is_some_and(|d| d < 8 || r.v6) => put(false),
-        x => x,
+    let new = put_rule(s, add, r, true);
+    let Some(d) = r.dscp.filter(|_| add && new.is_ok()) else { return new };
+    // Kernels before 6.14 ignore the DSCP without a word, and the rule would catch all
+    // packets. They only know the old type of service field, for IPv4 without its upper bits.
+    if dump_rules(s).contains(r) {
+        return new;
     }
+    put_rule(s, false, r, true)?;
+    if d >= 8 && !r.v6 {
+        return Err(NlError { errno: libc::EOPNOTSUPP, text: "this kernel cannot match a DSCP above 7 (Linux 6.14 can)".into() });
+    }
+    put_rule(s, true, r, false)
+}
+
+fn put_rule(s: &mut NlSock, add: bool, r: &Rule, new_dscp: bool) -> R {
+    let len = |p: &Option<Prefix>| p.map_or(0, |p| p.len());
+    let tos = r.dscp.filter(|_| !new_dscp).map_or(0, |d| d << 2);
+    let t = if r.table < 256 { r.table as u8 } else { libc::RT_TABLE_COMPAT };
+    // struct fib_rule_hdr, with action FR_ACT_TO_TBL
+    let b = [nl::af(r.v6), len(&r.dst), len(&r.src), tos, t, 0, 0, 1, 0, 0, 0, 0];
+    let (ty, flags) = if add { (libc::RTM_NEWRULE, nl::NLM_F_CREATE | nl::NLM_F_EXCL) } else { (libc::RTM_DELRULE, 0) };
+    s.request(ty, flags, &b, |m| {
+        m.u32(FRA_PRIORITY, r.priority);
+        m.u32(FRA_TABLE, r.table);
+        m.attr(FRA_PROTOCOL, &[crate::rib::RTPROT_ZEBRA]);
+        for (t, p) in [(FRA_DST, r.dst), (FRA_SRC, r.src)] {
+            if let Some(p) = p.filter(|p| !p.is_default()) {
+                m.ip(t, p.addr());
+            }
+        }
+        if !r.iif.is_empty() {
+            m.str(FRA_IIFNAME, &r.iif);
+        }
+        if r.proto != 0 {
+            m.attr(FRA_IP_PROTO, &[r.proto]);
+        }
+        for (t, p) in [(FRA_SPORT_RANGE, r.sport), (FRA_DPORT_RANGE, r.dport)] {
+            if let Some((a, b)) = p {
+                m.attr(t, &[a.to_ne_bytes(), b.to_ne_bytes()].concat());
+            }
+        }
+        if let Some((v, mask)) = r.mark {
+            m.u32(FRA_FWMARK, v);
+            m.u32(FRA_FWMASK, mask);
+        }
+        if let (Some(d), true) = (r.dscp, new_dscp) {
+            m.attr(FRA_DSCP, &[d]);
+        }
+    })
+}
+
+/// All policy routing rules of ours.
+pub fn dump_rules(s: &mut NlSock) -> Vec<Rule> {
+    let mut v = vec![];
+    for f in [libc::AF_INET, libc::AF_INET6] {
+        let _ = s.dump(libc::RTM_GETRULE, &[f as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], |_| {}, |m| v.extend(parse_rule(m.body)));
+    }
+    v
 }
 
 /// A rule of ours.

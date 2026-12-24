@@ -476,6 +476,8 @@ struct Server {
     pool: LabelPool,
     /// Interfaces that are shut down only because a protocol wants it.
     held_down: HashSet<u32>,
+    /// Static label switched paths as last set.
+    lsps: BTreeMap<u32, Vec<NextHop>>,
     /// The kernel accepts labels below this.
     label_room: u32,
     holds: BTreeMap<Proto, Hold>,
@@ -559,7 +561,7 @@ impl Server {
             net: Net::default(), net_dirty: true, conf: Config::default(), ifs: HashMap::new(), vrf_gone: HashMap::new(), speeds: HashMap::new(),
             rib: Rib::new(range), connected: HashSet::new(), statics: Default::default(), routing: Default::default(),
             foreign: HashMap::new(), foreign_nh: HashMap::new(), touched: vec![],
-            clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), held_down: HashSet::new(), label_room: 0, holds: BTreeMap::new(), evpn: Default::default(), srv6: Default::default(), pbr: Default::default(), ra: Default::default(), no_mpls: false, handle: h2, tap, export: None, filters_dirty: false, filters, sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
+            clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), held_down: HashSet::new(), lsps: BTreeMap::new(), label_room: 0, holds: BTreeMap::new(), evpn: Default::default(), srv6: Default::default(), pbr: Default::default(), ra: Default::default(), no_mpls: false, handle: h2, tap, export: None, filters_dirty: false, filters, sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
             resync_at: None, foreign_audit_at: None, retry_at: None, retry_delay: RETRY, sweep_at: None,
             old_range: 1 - range, since_trim: 0,
         };
@@ -1527,6 +1529,7 @@ impl Server {
         self.connected = connected;
         self.sync_maps();
         self.sync_statics();
+        self.sync_lsps();
         self.sync_srv6();
         self.sync_pbr();
         self.sync_ra();

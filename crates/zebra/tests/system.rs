@@ -699,6 +699,13 @@ fn mpls_vpn() {
     ldp.set_fec(p("10.0.2.1/32"), vec![]).unwrap();
     eventually("outer label gone", || h.run("show ip route vrf RED").unwrap().contains("via 10.0.1.2, a0, label 50"));
 
+    // Another way to the neighbor of a static label would lead to somebody else.
+    core.run(|| ip("route add 10.0.0.0/8 via 10.0.1.1"));
+    core.run(|| ip("link set c1 down"));
+    eventually("no link, no label", || !core.run(|| ip("-f mpls route")).contains("1000"));
+    core.run(|| ip("link set c1 up"));
+    eventually("label again", || core.run(|| ip("-f mpls route")).contains("1000 via inet 10.0.2.1 dev c1"));
+
     // Everything goes with the client.
     drop(cf);
     eventually("label removed", || !far.run(|| ip("-f mpls route")).contains("50 dev RED"));
@@ -1411,6 +1418,11 @@ fn policy_routing() {
         assert!(c.contains(x), "{x} in {c}");
     }
     conf(&h, "no pbr-map M seq 5");
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5001");
+    // Old kernels cannot do this. The rule must not catch other packets then.
+    conf(&h, "pbr-map M seq 7\n match dscp cs3\n set nexthop 10.3.0.2");
+    let new = rules().contains("307:");
+    assert!(new || h.run("show pbr map").unwrap().contains(" refused: "), "{}", rules());
     reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5001");
     assert!(h.run("pbr-map M seq 6 match dst-port 0").is_err());
     drop(z);
