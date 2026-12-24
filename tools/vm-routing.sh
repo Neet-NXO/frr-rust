@@ -4,7 +4,7 @@
 #
 #   VMTEST_PARTIAL=1 VMTEST_EXTRA="/bin/bash target/debug/frr target/debug/vtysh" \
 #       tools/vmtest.sh KERNEL MODULE_ROOT tools/vm-routing.sh
-fail() { echo "FAILED: $*"; for i in 1 2; do sh1 $i "show ip route" "show bgp summary"; ip netns exec r$i ip route; cat /tmp/r$i/log; done; exit 1; }
+fail() { echo "FAILED: $*"; for i in 1 2; do sh1 $i "show ip route" "show bgp summary"; ip netns exec r$i ip route; [ -z "$vrf" ] || { ip netns exec r$i ip route show table 100; ip netns exec r$i ip -6 route show table 100; sh1 $i "show ipv6 ospf6 vrf RED neighbor" "show ipv6 route vrf RED"; }; cat /tmp/r$i/log; done; exit 1; }
 sh1() { local n=$1 a=() c; shift; for c; do a+=(-c "$c"); done; vtysh -s /tmp/r$n/v.sock "${a[@]}"; }
 until_ok() { what=$1; shift; i=0; while ! "$@" >/dev/null 2>&1; do i=$((i + 1)); [ $i -lt 90 ] || fail "$what"; sleep 1; done; echo "ok: $what"; }
 has() { n=$1 p=$2; shift 2; ip netns exec r$n "$@" | grep -q -- "$p"; }
@@ -133,7 +133,7 @@ ip netns exec r1 ip -6 route show 2001:db8:255::2
 ip netns exec r1 ping -c 3 -W 2 10.255.0.2 >/dev/null || fail ping
 if [ -n "$vrf" ]; then
     says 1 "show version" "in VRFs (Linux 4.10)" || until_ok "OSPF in a VRF" has 1 "10.66.2.0/24 .*dev c1" ip route show table 100
-    until_ok "OSPFv3 in a VRF" has 1 "2001:db8:66:2::/64 .*dev c1" ip -6 route show table 100
+    until_ok "OSPFv3 in a VRF" has 1 "2001:db8:66:2::/64 .*proto ospf" ip -6 route show table 100
     until_ok "BGP over link-local addresses in a VRF" says 1 "show bgp vrf RED neighbors" "BGP state = Established"
     until_ok "BFD over link-local addresses in a VRF" says 1 "show bfd vrf RED peers" "Status: up"
     ip netns exec r1 ping -c 3 -W 2 -I RED $(has 1 "10.66.2.0/24" ip route show table 100 && echo 10.66.2.1 || echo 10.0.3.2) >/dev/null || fail "ping in a VRF"
