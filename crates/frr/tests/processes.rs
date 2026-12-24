@@ -671,7 +671,8 @@ fn telnet() {
     c.0.write_all(b"q").unwrap();
     c.until("r# \x1b[K");
     c.say("disable", "r> \x1b[K");
-    // The connection waits for a new management process.
+    // The connection waits for a new management process, which starts from the copy.
+    eventually("copy", || std::fs::read_to_string(t.dir.join("v.d/running.conf")).is_ok_and(|c| c == conf));
     kill(t.pid("mgmt"), libc::SIGKILL);
     assert!(c.is_over());
     let mut c = Telnet::new(port);
