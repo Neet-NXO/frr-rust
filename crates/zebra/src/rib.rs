@@ -8,9 +8,10 @@
 //!
 //! In the kernel, routes refer to a next hop *group object*. When a gateway moves
 //! to another interface or disappears, one message for the group changes all
-//! routes that use it.
+//! routes that use it. Older kernels have no such objects; see [`crate::inline`].
 
 use crate::dplane::{Batch, Done, Key};
+use crate::inline::{self, Caps, Hop, Placed};
 use crate::nl::{self, MsgBuf};
 use crate::table::{FastMap, PrefixTable};
 use filter::Filters;
@@ -418,6 +419,11 @@ struct Core {
     /// Labels to write to the kernel.
     dirty_labels: BTreeSet<u32>,
     l3vnis: HashMap<u32, L3Vni>,
+    caps: Caps,
+    /// What it cannot do and has been asked for; said once.
+    refused: std::cell::RefCell<BTreeSet<&'static str>>,
+    /// IPv6 routes in a kernel without next hop objects.
+    placed: Placed,
 }
 
 /// Does the label distribution protocol label routes of `p`? BGP has labels of its own.
@@ -640,6 +646,9 @@ impl Core {
             if let Some(o) = self.singles[id].overlay {
                 self.overlay(o, true);
             }
+            if !self.caps.objects {
+                return id;
+            }
             let kid = self.id_base + id;
             let direct = self.singles[id].overlay.filter(|o| o.l3.vxlan == 0);
             let flags = if key.onlink { nl::RTNH_F_ONLINK } else { 0 };
@@ -672,7 +681,9 @@ impl Core {
             if s.refs == 0 {
                 let s = self.singles.remove(id);
                 self.single_ids.remove(&s.key);
-                self.delete_nexthop(self.id_base + id);
+                if self.caps.objects {
+                    self.delete_nexthop(self.id_base + id);
+                }
                 if let Some(o) = s.overlay {
                     self.overlay(o, false);
                 }
@@ -717,6 +728,12 @@ impl Core {
         for (id, _) in &want {
             self.singles[*id].refs += 1;
         }
+        if !self.caps.objects {
+            if let Some(old) = self.groups[g].kernel.replace(want) {
+                self.release_singles(old);
+            }
+            return;
+        }
         let kid = self.id_base + GROUP_OFFSET + g;
         let replaces = self.groups[g].kernel.is_some();
         // struct nexthop_grp { u32 id; u8 weight - 1; u8 weight_high; u16 }
@@ -742,7 +759,9 @@ impl Core {
     /// Remove the group object; the kernel drops all routes that use it.
     fn drop_group(&mut self, g: u32) {
         if let Some(old) = self.groups[g].kernel.take() {
-            self.delete_nexthop(self.id_base + GROUP_OFFSET + g);
+            if self.caps.objects {
+                self.delete_nexthop(self.id_base + GROUP_OFFSET + g);
+            }
             self.release_singles(old);
         }
     }
@@ -819,6 +838,90 @@ impl Core {
         }
     }
 
+    /// The next hops of a group as a route has them that carries them itself.
+    fn hops(&self, g: u32) -> Vec<Hop> {
+        self.groups[g].resolved.iter().map(|r| {
+            let overlay = self.single_ids.get(&Rnh { weight: 1, ..*r }).and_then(|i| self.singles[*i].overlay);
+            let direct = overlay.filter(|o| o.l3.vxlan == 0).map(|o| (o.l3.vni, unmapped(o.vtep)));
+            Hop { gw: r.gw, ifindex: r.ifindex, onlink: r.onlink, weight: r.weight, encap: r.encap, direct }
+        }).collect()
+    }
+
+    /// Like [`Core::encode`], for a kernel without next hop objects.
+    fn encode_inline(&mut self, v: &mut VrfRib, p: Prefix) {
+        let (vrf, table, v6) = (v.id, v.table_id, p.is_ipv6());
+        v.table.update(&p, |val| {
+            let Some(slot) = *val else { return };
+            let mut slot = slot & !(QUEUED | FAILED);
+            let want = self.best(slot, Group::active).and_then(|k| k.kernel());
+            if want.is_none() && slot & INSTALLED == 0 {
+                *val = (slot & (ID | INSTALLED) != NONE).then_some(slot);
+                return;
+            }
+            let (to, before, after) = if v6 { self.placed.plan(table, &p) } else { Default::default() };
+            for l in before {
+                self.msg(Key::Delete, |m, seq| inline::put_delete6(m, seq, table, &p, l));
+            }
+            let common = |m: &mut MsgBuf| {
+                if !p.is_default() {
+                    m.ip(libc::RTA_DST, p.addr());
+                }
+                m.u32(libc::RTA_TABLE, table);
+                m.u32(libc::RTA_PRIORITY, inline::metric(to));
+            };
+            let mut legs = vec![];
+            if let Some((g, proto, src)) = want {
+                if self.groups[g].kernel.is_none() {
+                    self.sync_group(g);
+                }
+                slot |= INSTALLED;
+                let hops = self.hops(g);
+                let nowhere = hops[0].ifindex == 0;
+                let ty = match () {
+                    _ if self.groups[g].rejects() => libc::RTN_UNREACHABLE,
+                    _ if nowhere => libc::RTN_BLACKHOLE,
+                    _ => libc::RTN_UNICAST,
+                };
+                let mtu = self.groups[g].key.mtu;
+                let flags = nl::NLM_F_CREATE | if v6 { 0 } else { nl::NLM_F_REPLACE };
+                self.msg(Key::Route { vrf, prefix: p, installed: Some(proto) }, |m, seq| {
+                    let b = nl::rtmsg(v6, p.len(), table, rtprot(proto), 0, ty, inline::flags(&hops));
+                    m.begin(libc::RTM_NEWROUTE, flags, seq, &b);
+                    common(m);
+                    if let Some(a) = src {
+                        m.ip(libc::RTA_PREFSRC, a);
+                    }
+                    if let Some(mtu) = mtu {
+                        m.nest(libc::RTA_METRICS, |m| m.u32(nl::RTAX_MTU, mtu));
+                    }
+                    if !nowhere {
+                        inline::put_hops(m, v6, &hops);
+                    }
+                    m.end();
+                });
+                legs.extend(hops.iter().map(|h| (to, h.gw, h.ifindex)));
+            } else {
+                slot &= !INSTALLED;
+                if !v6 {
+                    self.msg(Key::Route { vrf, prefix: p, installed: None }, |m, seq| {
+                        m.begin(libc::RTM_DELROUTE, 0, seq, &nl::rtmsg(false, p.len(), table, 0, 0, 0, 0));
+                        common(m);
+                        m.end();
+                    });
+                }
+            }
+            // Of a route that goes for good, one message says so.
+            let mut gone = want.is_none().then_some(Key::Route { vrf, prefix: p, installed: None });
+            for l in after {
+                self.msg(gone.take().unwrap_or(Key::Delete), |m, seq| inline::put_delete6(m, seq, table, &p, l));
+            }
+            if v6 {
+                self.placed.set(table, &p, legs);
+            }
+            *val = (slot & (ID | INSTALLED) != NONE).then_some(slot);
+        });
+    }
+
     fn watch(&mut self, vrf: u32, a: IpAddr, on: bool) {
         for l in 0..=if a.is_ipv4() { 32 } else { 128 } {
             let k = (vrf, Prefix::new(a, l));
@@ -844,6 +947,9 @@ impl Core {
 
     /// Write what the kernel should have for `p`.
     fn encode(&mut self, v: &mut VrfRib, p: Prefix) {
+        if !self.caps.objects {
+            return self.encode_inline(v, p);
+        }
         let (vrf, table) = (v.id, v.table_id);
         v.table.update(&p, |val| {
             let Some(slot) = *val else { return };
@@ -954,6 +1060,14 @@ impl Resolver<'_> {
             return vec![Rnh { v6: k.v6, gw: None, ifindex: 0, onlink: false, weight: 1, encap: Encap::None, reject: n.reject }];
         }
         let mut v = self.members(k, &mut vec![]);
+        // Better no route than one that means something else.
+        v.retain(|r| {
+            let why = self.core.caps.refuses(k.v6, r.gw, &r.encap);
+            if let Some(w) = why.filter(|w| self.core.refused.borrow_mut().insert(w)) {
+                crate::log!("this kernel does not support {w}; such routes are not installed");
+            }
+            why.is_none()
+        });
         // The same next hop found in two ways gets both shares.
         v.sort_unstable();
         v.dedup_by(|b, a| {
@@ -1131,6 +1245,9 @@ impl Rib {
                 labels: BTreeMap::new(),
                 dirty_labels: BTreeSet::new(),
                 l3vnis: HashMap::new(),
+                caps: Caps::ALL,
+                refused: Default::default(),
+                placed: Placed::default(),
             },
             vrfs: Default::default(),
             dying: vec![],
@@ -1146,6 +1263,19 @@ impl Rib {
             failed_groups: false,
             failed_routes: false,
         }
+    }
+
+    /// To be called before there are routes.
+    pub fn set_caps(&mut self, c: Caps) {
+        self.core.caps = c;
+    }
+    pub fn caps(&self) -> Caps {
+        self.core.caps
+    }
+
+    /// What the kernel really has of IPv6 routes of ours, if it has no next hop objects.
+    pub fn read_placed(&mut self, routes: &[crate::net::KRoute]) {
+        self.core.placed.read(routes);
     }
 
     // ---- VRFs ----
@@ -1436,7 +1566,7 @@ impl Rib {
         // Deleting a group makes the kernel drop its routes, which is much
         // faster than deleting them. Possible where no other protocol uses it.
         let mut dying: Vec<bool> = core.groups.v.iter()
-            .map(|g| g.as_ref().is_some_and(|g| g.kernel.is_some() && (vrf.is_none() || vrf == Some(g.key.vrf))))
+            .map(|g| g.as_ref().is_some_and(|g| core.caps.objects && g.kernel.is_some() && (vrf.is_none() || vrf == Some(g.key.vrf))))
             .collect();
         for (_, p) in core.paths.iter().filter(|(_, p)| !doomed(&p.key)) {
             dying[p.key.group as usize] = false;
@@ -1695,6 +1825,13 @@ impl Rib {
         for g in 0..core.groups.v.len() as u32 {
             let Some(Some(group)) = core.groups.v.get(g as usize) else { continue };
             let Some(k) = &group.kernel else { continue };
+            if !core.caps.objects {
+                // The kernel has removed routes, or next hops from them.
+                if group.resolved.iter().any(|r| r.ifindex == ifindex) {
+                    core.groups[g].lost = true;
+                }
+                continue;
+            }
             let gone = |id: u32| matches!(core.singles.v.get(id as usize), Some(Some(s)) if !s.installed);
             let (dead, left): (Vec<_>, Vec<_>) = k.iter().copied().partition(|m| gone(m.0));
             if dead.is_empty() {
@@ -1806,6 +1943,8 @@ impl Rib {
         for (i, resolved) in new {
             let g = &mut core.groups[i];
             g.was_active = g.active();
+            // Routes with the next hops in them have to be written again.
+            g.lost |= !core.caps.objects && g.kernel.is_some() && g.was_active && g.resolved != resolved;
             g.resolved = resolved;
             let (active, had) = (g.active(), g.kernel.is_some());
             scan |= g.lost || active != g.was_active;
@@ -1849,7 +1988,13 @@ impl Rib {
                         b.kernel().is_some() && (g.lost || !g.active())
                     });
                     // A refused route may have left an older one, with another group.
-                    if gone && *slot & (QUEUED | FAILED) == 0 {
+                    if !core.caps.objects {
+                        // The routes are all still there.
+                        if gone && before == after && *slot & QUEUED == 0 {
+                            *slot |= QUEUED;
+                            q.push(p);
+                        }
+                    } else if gone && *slot & (QUEUED | FAILED) == 0 {
                         *slot &= !INSTALLED;
                         if before == after {
                             *slot |= QUEUED;
@@ -2011,7 +2156,7 @@ impl Rib {
     }
 
     /// Compare with the routes of ours that the kernel really has, given per VRF
-    /// as prefix -> kernel next hop id. Returns the number of differences, which
+    /// as prefix -> kernel next hop id, or -> [`inline::digest`]. Returns the number of differences, which
     /// are queued to be fixed.
     pub fn audit(&mut self, kernel: &FastMap<u32, PrefixTable>) -> usize {
         let empty = PrefixTable::new();
@@ -2024,8 +2169,21 @@ impl Rib {
                 if *slot & (INSTALLED | QUEUED) != INSTALLED {
                     return;
                 }
-                let want = core.best(*slot, Group::active).and_then(|k| k.kernel())
-                    .map(|k| if core.groups[k.0].rejects() { 0 } else { core.id_base + GROUP_OFFSET + k.0 });
+                let want = core.best(*slot, Group::active).and_then(|k| k.kernel());
+                if !core.caps.objects {
+                    let want = want.map(|k| {
+                        let h = &core.groups[k.0].resolved;
+                        let w = |r: &Rnh| if h.len() == 1 { 1 } else { r.weight };
+                        inline::digest(p.is_ipv6(), h[0].ifindex == 0, h.iter().map(|r| (r.gw, r.ifindex, w(r))))
+                    });
+                    if have.get(&p) != want {
+                        *slot |= QUEUED;
+                        q.push(p);
+                        n += 1;
+                    }
+                    return;
+                }
+                let want = want.map(|k| if core.groups[k.0].rejects() { 0 } else { core.id_base + GROUP_OFFSET + k.0 });
                 if have.get(&p) != want {
                     *slot |= QUEUED;
                     q.push(p);

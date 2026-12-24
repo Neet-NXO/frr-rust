@@ -40,6 +40,7 @@ pub fn run(base: &str, lines: &[ConfigLine]) -> Result<Outcome, String> {
     // The same modules as here; the options that say who we are do not matter.
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     c.arg0("frr-check").args(&args).arg("--check");
+    c.env(module_api::kernel::LACKS, module_api::kernel::for_child());
     c.env_remove("NOTIFY_SOCKET").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     c.env(guard::PARENT, std::process::id().to_string());
     let mut p = c.spawn().map_err(failed)?;

@@ -7,6 +7,7 @@
 //! its sequence number is lower.
 
 use super::*;
+use module_api::kernel::{lacks, Feature};
 use crate::nl::{Fdb, FdbDest, FdbIn};
 use std::fmt::Write;
 
@@ -110,6 +111,9 @@ impl Server {
 
     /// A client wants to know about VNIs and hosts from now on.
     pub(super) fn evpn_subscribe(&mut self, id: u64) {
+        if lacks(Feature::Evpn) {
+            return crate::log!("EVPN: this kernel cannot take over hosts that others have announced; local hosts are not announced either");
+        }
         if !self.evpn.on {
             self.evpn.on = true;
             if let Err(e) = self.mon.join(nl::RTNLGRP_NEIGH) {
@@ -469,6 +473,8 @@ impl Server {
                 MacDest::Vtep(a) => (vxlan, FdbDest::Vtep(a)),
                 MacDest::Segment(e) => match self.evpn.segments.get(&e).filter(|s| s.up) {
                     Some(s) => (s.ifindex, FdbDest::Local),
+                    // Older kernels cannot balance; one of the routers will do.
+                    None if !self.rib.caps().bridge_groups => (vxlan, FdbDest::Vtep(*self.own.es_vteps.get(&e)?.iter().min()?)),
                     None => (vxlan, FdbDest::Group(self.evpn.groups.get(&e)?.id)),
                 },
             };
@@ -608,6 +614,9 @@ impl Server {
         want.sort_unstable();
         want.dedup();
         self.filters_dirty = true;
+        if !self.rib.caps().bridge_groups {
+            return self.sync_segment_macs(e);
+        }
         let old = self.evpn.groups.get(&e).map(|g| (g.id, g.members.clone()));
         if want.is_empty() {
             if let Some((id, members)) = old {

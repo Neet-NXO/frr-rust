@@ -30,7 +30,8 @@ impl Server {
             }
         }
         self.no_mpls = !there();
-        !self.no_mpls
+        // Linux 4.1 and 4.2 forward by label, but routes cannot add any.
+        !self.no_mpls && self.rib.caps().encap
     }
 
     pub(super) fn set_labels(&mut self, proto: Proto, labels: Vec<(u32, Option<LabelAction>)>) {

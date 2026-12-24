@@ -31,6 +31,7 @@
 
 pub mod config;
 pub mod context;
+pub mod kernel;
 pub mod log;
 mod service;
 pub mod snmp;

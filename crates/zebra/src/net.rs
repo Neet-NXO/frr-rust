@@ -491,13 +491,18 @@ const FRA_DSCP: u16 = 25;
 /// Add or delete a policy routing rule.
 pub fn rule(s: &mut NlSock, add: bool, r: &Rule) -> R {
     let new = put_rule(s, add, r, true);
-    let Some(d) = r.dscp.filter(|_| add && new.is_ok()) else { return new };
-    // Kernels before 6.14 ignore the DSCP without a word, and the rule would catch all
-    // packets. They only know the old type of service field, for IPv4 without its upper bits.
-    if dump_rules(s).contains(r) {
+    let ports = r.proto != 0 || r.sport.is_some() || r.dport.is_some();
+    if !add || new.is_err() || !ports && r.dscp.is_none() || dump_rules(s).contains(r) {
         return new;
     }
+    // Kernels ignore what they do not know without a word, and the rule would catch all
+    // packets.
     put_rule(s, false, r, true)?;
+    let Some(d) = r.dscp.filter(|_| !ports) else {
+        let text = if r.dscp.is_none() { "protocols and ports (Linux 4.17 can)" } else { "all of this" };
+        return Err(NlError { errno: libc::EOPNOTSUPP, text: format!("this kernel cannot match {text}") });
+    };
+    // Before 6.14 they only know the old type of service field, for IPv4 without its upper bits.
     if d >= 8 && !r.v6 {
         return Err(NlError { errno: libc::EOPNOTSUPP, text: "this kernel cannot match a DSCP above 7 (Linux 6.14 can)".into() });
     }
@@ -556,7 +561,7 @@ pub fn parse_rule(b: &[u8]) -> Option<Rule> {
         return None;
     }
     let mut r = Rule { v6: b[0] == libc::AF_INET6 as u8, table: b[4] as u32, dscp: (b[3] != 0).then_some(b[3] >> 2), ..Default::default() };
-    let (mut proto, mut mark, mut mask) = (0, None, u32::MAX);
+    let (mut proto, mut mark, mut mask) = (None, None, u32::MAX);
     let range = |d: &[u8]| Some((nl::rd16(d, 0), nl::rd16(d, 2)));
     for (t, d) in Attrs::after(b, 12) {
         match t {
@@ -567,7 +572,7 @@ pub fn parse_rule(b: &[u8]) -> Option<Rule> {
             FRA_FWMARK => mark = Some(nl::rd32(d, 0)),
             FRA_FWMASK => mask = nl::rd32(d, 0),
             FRA_TABLE => r.table = nl::rd32(d, 0),
-            FRA_PROTOCOL => proto = *d.first()?,
+            FRA_PROTOCOL => proto = d.first().copied(),
             FRA_IP_PROTO => r.proto = *d.first()?,
             FRA_SPORT_RANGE => r.sport = range(d),
             FRA_DPORT_RANGE => r.dport = range(d),
@@ -576,7 +581,9 @@ pub fn parse_rule(b: &[u8]) -> Option<Rule> {
         }
     }
     r.mark = mark.filter(|m| *m != 0).map(|m| (m, mask));
-    (proto == crate::rib::RTPROT_ZEBRA).then_some(r)
+    // Before Linux 4.17 they do not say whose they are. The priorities are FRR's.
+    let looks_so = || r.priority == 200 && r.mark.is_some() || (301..=1000).contains(&r.priority) && !r.iif.is_empty();
+    proto.map_or_else(looks_so, |p| p == crate::rib::RTPROT_ZEBRA).then_some(r)
 }
 
 /// Label and protocol of an MPLS route.
@@ -723,6 +730,14 @@ pub fn set_protodown(s: &mut NlSock, index: u32, down: bool, bit: u8) -> R {
     let on = [down as u8];
     if down {
         set(s, index, |m| m.attr(IFLA_PROTO_DOWN, &on))?;
+        // Before Linux 4.1 the kernel ignores it.
+        let mut known = false;
+        s.dump(libc::RTM_GETLINK, &nl::ifinfomsg(0, 0, 0), |_| {}, |m| {
+            known |= nl::rd32(m.body, 4) == index && Attrs::after(m.body, 16).any(|a| a.0 == IFLA_PROTO_DOWN);
+        })?;
+        if !known {
+            return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP).into());
+        }
     }
     let reason = set(s, index, |m| {
         m.nest(IFLA_PROTO_DOWN_REASON, |m| {

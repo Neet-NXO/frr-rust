@@ -4,6 +4,9 @@
 #
 #   vmtest.sh KERNEL MODULE_ROOT PROGRAM [ARGS...]
 #
+# VMTEST_PARTIAL=1: for older kernels; tests that need what they lack are skipped.
+# FRR_TEST_LACKS is passed on.
+#
 # KERNEL is a vmlinuz; MODULE_ROOT contains lib/modules/VERSION. For example from
 # the unpacked Ubuntu packages linux-image-*, linux-modules-* and
 # linux-modules-extra-*. Needs qemu-system-x86, busybox-static, nftables, cpio, kmod and zstd or xz.
@@ -32,7 +35,7 @@ for m in dummy veth vrf bonding 8021q macvlan bridge vxlan mpls_router mpls_iptu
 done
 cat >"$root/init" <<EOF
 #!/bin/sh
-export PATH=/bin ZEBRA_TEST_ALL=1 RUST_BACKTRACE=1 ZEBRA_TEST_SEED=${ZEBRA_TEST_SEED:-12345} ${ZEBRA_TEST_IPC:+ZEBRA_TEST_IPC=1}
+export PATH=/bin $([ -n "${VMTEST_PARTIAL:-}" ] || echo ZEBRA_TEST_ALL=1) FRR_TEST_LACKS=${FRR_TEST_LACKS:-} RUST_BACKTRACE=1 ZEBRA_TEST_SEED=${ZEBRA_TEST_SEED:-12345} ${ZEBRA_TEST_IPC:+ZEBRA_TEST_IPC=1}
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
 ln -s /proc/self/fd/0 /dev/stdin
 for m in /mods/*; do insmod \$m; done

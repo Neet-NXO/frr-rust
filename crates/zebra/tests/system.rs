@@ -20,6 +20,20 @@ fn ip_ok(args: &str) -> bool {
     Command::new("ip").args(args.split_whitespace()).output().is_ok_and(|o| o.status.success())
 }
 
+/// Older kernels refuse while the interface is up.
+fn rename(old: &str, new: &str) {
+    if !ip_ok(&format!("link set {old} name {new}")) {
+        ip(&format!("link set {old} down"));
+        ip(&format!("link set {old} name {new}"));
+        ip(&format!("link set {new} up"));
+    }
+}
+
+fn can(f: module_api::kernel::Feature) -> bool {
+    static MISSING: std::sync::OnceLock<Vec<module_api::kernel::Feature>> = std::sync::OnceLock::new();
+    have(f.title(), !MISSING.get_or_init(zebra::probe::missing).contains(&f))
+}
+
 /// Move this thread to a new network namespace. False: skip the test.
 fn isolate() -> bool {
     if nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).is_err() {
@@ -45,15 +59,16 @@ fn have(what: &str, probe: bool) -> bool {
 }
 
 fn have_vrf() -> bool {
-    let ok = ip_ok("link add probe type vrf table 99");
-    if ok {
-        ip("link del probe");
-    }
-    have("VRF", ok)
+    can(module_api::kernel::Feature::Vrf)
 }
 
 fn have_v6() -> bool {
     have("IPv6", std::path::Path::new("/proc/sys/net/ipv6").exists())
+}
+
+/// Has the kernel next hop objects, and are they used?
+fn have_objects() -> bool {
+    !std::env::var("FRR_TEST_LACKS").is_ok_and(|v| v.contains("nexthop-objects")) && ip_ok("nexthop")
 }
 
 #[track_caller]
@@ -160,7 +175,7 @@ fn addresses_follow_the_system() {
     ip("link set a0 down");
     eventually("shutdown", || h.run("show running-config").unwrap().contains("a0\n type veth peer a1\n description to b\n mtu 1300\n shutdown"));
 
-    ip("link set a0 name c0");
+    rename("a0", "c0");
     eventually("rename", || h.run("show running-config").unwrap().contains("interface c0"));
 
     // Deleted outside.
@@ -190,7 +205,7 @@ fn ipv6_addresses_survive_a_link_flap() {
     }
     let (_z, h) = start();
     conf(&h, "interface a0\n type veth peer a1\n ipv6 address 2001:db8::1/64\nipv6 route 2001:db9::/32 2001:db8::2");
-    let installed = || ip("-6 route").contains("2001:db9::/32 nhid");
+    let installed = || ip("-6 route").contains("2001:db9::/32 ");
     eventually("route", installed);
     ip("link set a0 down");
     eventually("down", || !installed() && !ip("-6 addr show a0").contains("2001:db8::1"));
@@ -221,7 +236,7 @@ fn vrfs_are_real() {
         let a = ip("addr show a0");
         a.contains("10.0.0.1/24") && a.contains("2001:db8::1/64")
     });
-    eventually("VRF default", || ip("route show table 100").contains("default nhid"));
+    eventually("VRF default", || ip("route show table 100").lines().any(|l| l.starts_with("default ") && l.contains("proto static")));
     assert!(ip("route show table 100").contains("unreachable default"));
     assert!(!ip("route").contains("10.0.0"));
 
@@ -265,7 +280,7 @@ fn vrfs_are_real() {
     ip("link del RED");
     eventually("RED gone", || !h.run("show running-config").unwrap().contains("vrf RED") && !h.run("show vrf").unwrap().contains("RED"));
     eventually("a0 released", || ip("route").contains("10.0.0.0/24 dev a0"));
-    assert!(!ip_ok("route show table 100") || !ip("route show table 100").contains("nhid"));
+    assert!(!ip_ok("route show table 100") || !ip("route show table 100").contains("proto static"));
     assert!(!h.run("show running-config").unwrap().contains("master RED"));
     assert!(rx.try_iter().any(|e| matches!(e, RibEvent::VrfGone { name, .. } if name == "RED")));
     conf(&h, "no vrf BLUE");
@@ -302,7 +317,7 @@ fn next_hops_are_resolved_and_follow_the_network() {
     eventually("back to a0", || ip("route show 20.0.0.0/8").contains("via 10.0.1.2 dev a0"));
 
     // ECMP through the same prefix, and in-place replacement of the group.
-    let nhid = |s: &str| s.split("nhid ").nth(1).unwrap().split(' ').next().unwrap().to_string();
+    let nhid = |s: &str| s.split("nhid ").nth(1).map_or(String::new(), |s| s.split(' ').next().unwrap().to_string());
     let before = nhid(&ip("route show 20.0.0.0/8"));
     conf(&h, "ip route 192.0.2.0/24 10.0.2.2 1");
     eventually("ECMP", || {
@@ -342,7 +357,8 @@ fn routes_of_others() {
     ip("route del 30.0.0.0/8");
     ip("route replace 20.0.0.0/8 via 10.0.2.9 metric 20 proto static");
     eventually("reasserted", || route("20.0.0.0/8").contains("bgp") && route("30.0.0.0/8").contains("bgp"));
-    for x in ip("nexthop").lines().filter(|l| l.contains("group")) {
+    let all = if have_objects() { ip("nexthop") } else { String::new() };
+    for x in all.lines().filter(|l| l.contains("group")) {
         ip(&format!("nexthop del id {}", x.split(' ').nth(1).unwrap()));
     }
     eventually("objects are back", || route("20.0.0.0/8").contains("bgp") && route("30.0.0.0/8").contains("bgp"));
@@ -397,15 +413,17 @@ fn graceful_restart() {
     eventually("the end is known", || c.flush(None).is_err());
     assert!(route("20.0.0.0/8").contains("bgp"));
 
-    let z = Zebra::start(Options { graceful: Duration::from_secs(2), ..opt }).unwrap();
+    let z = Zebra::start(Options { graceful: Duration::from_secs(4), ..opt }).unwrap();
     assert_eq!(z.handle().run("show running-config").unwrap(), conf_before);
-    assert!(route("20.0.0.0/8").contains("nhid 15"));
+    // Which run a route is from shows in the number of its next hops.
+    let nhid = |x: &str, n: &str| !have_objects() || route(x).contains(&format!("nhid {n}"));
+    assert!(nhid("20.0.0.0/8", "15") && route("20.0.0.0/8").contains("via 10.0.1.2 dev a0"));
     let (c, _rx) = bgp(&z.handle());
     add(&*c, VrfId::DEFAULT, &["10.0.2.2"], &["20.0.0.0/8"]);
-    eventually("replaced", || route("20.0.0.0/8").contains("nhid 25") && route("20.0.0.0/8").contains("via 10.0.2.2 dev b0"));
-    assert!(route("30.0.0.0/8").contains("nhid 15"));
+    eventually("replaced", || nhid("20.0.0.0/8", "25") && route("20.0.0.0/8").contains("via 10.0.2.2 dev b0"));
+    assert!(nhid("30.0.0.0/8", "15") && route("30.0.0.0/8").contains("via 10.0.1.2 dev a0"));
     eventually("stale route swept", || route("30.0.0.0/8").is_empty());
-    assert!(route("20.0.0.0/8").contains("nhid 25"));
+    assert!(nhid("20.0.0.0/8", "25") && route("20.0.0.0/8").contains("via 10.0.2.2 dev b0"));
     drop(z);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -554,7 +572,7 @@ fn converges_after_chaos() {
     }
     // One group per gateway, and nothing left behind.
     drop(c);
-    eventually("clean", || !ip("nexthop").contains("group") || ip("nexthop").matches("group").count() == 2);
+    eventually("clean", || !have_objects() || !ip("nexthop").contains("group") || ip("nexthop").matches("group").count() == 2);
 }
 
 /// Another network namespace, with a thread that works in it.
@@ -620,7 +638,7 @@ fn reaches(vrf: Option<&'static str>, src: &str, to: &Ns, to_vrf: Option<&'stati
 }
 
 fn have_mpls() -> bool {
-    have("MPLS", std::path::Path::new("/proc/sys/net/mpls").exists())
+    can(module_api::kernel::Feature::Mpls) && have("MPLS", std::path::Path::new("/proc/sys/net/mpls").exists())
 }
 
 fn label(l: u32) -> Encap {
@@ -874,7 +892,7 @@ fn routes_survive_a_protocol_restart() {
 fn have_vxlan() -> bool {
     let ok = ip_ok("link add probe type bridge") && ip_ok("link add probe2 type vxlan id 1 dstport 4789");
     let _ = (ip_ok("link del probe"), ip_ok("link del probe2"));
-    have("VXLAN", ok)
+    have("VXLAN", ok) && can(module_api::kernel::Feature::Evpn)
 }
 
 /// Stands in for BGP: tells each side about the hosts of the other.
@@ -1204,18 +1222,21 @@ fn evpn_multihoming() {
 
     // A host behind a segment that is not here: balanced over its routers.
     let far = [3, 9, 9, 9, 9, 9, 9, 0, 0, 1];
+    // Older kernels cannot do that, and get one of the endpoints.
+    let groups = have_objects() && ip_ok("nexthop add id 777 via 10.0.0.9 fdb") && ip_ok("nexthop del id 777");
+    let endpoints = |n: usize| !groups || ip("nexthop").matches("scope link proto zebra fdb").count() == n;
+    let to_far = |n: u32, first: &str| fdb("vx100").contains(&format!("02:00:00:00:00:0{n} {}", if groups { "nhid".into() } else { format!("dst {first}") }));
     c.set_remote_mac(100, [2, 0, 0, 0, 0, 1], None, to(MacDest::Segment(far))).unwrap();
     c.set_es_vteps(far, vec![v("10.0.0.2"), v("10.0.0.3")]).unwrap();
-    eventually("balanced", || fdb("vx100").contains("02:00:00:00:00:01 nhid"));
+    eventually("balanced", || to_far(1, "10.0.0.2"));
     // In the bridge as well, but not static there: it has to age if the host moves here.
     let bridge = || fdb("vx100").lines().find(|l| l.starts_with("02:00:00:00:00:01") && l.contains("master br10")).map(String::from);
     eventually("in the bridge", || bridge().is_some_and(|l| l.contains("extern_learn") && !l.contains("static")));
-    eventually("two endpoints", || ip("nexthop").matches("scope link proto zebra fdb").count() == 2);
+    eventually("two endpoints", || endpoints(2));
     c.set_es_vteps(far, vec![v("10.0.0.3")]).unwrap();
-    eventually("one endpoint", || ip("nexthop").matches("scope link proto zebra fdb").count() == 1);
-    assert!(fdb("vx100").contains("02:00:00:00:00:01 nhid"));
+    eventually("one endpoint", || endpoints(1) && to_far(1, "10.0.0.3"));
     c.set_es_vteps(far, vec![]).unwrap();
-    eventually("none", || !fdb("vx100").contains("02:00:00:00:00:01") && !ip("nexthop").contains("fdb"));
+    eventually("none", || !fdb("vx100").contains("02:00:00:00:00:01") && endpoints(0));
 
     // One that another router has seen behind the segment that we share.
     c.set_remote_mac(100, [2, 0, 0, 0, 0, 2], None, to(MacDest::Segment(esi))).unwrap();
@@ -1232,7 +1253,7 @@ fn evpn_multihoming() {
     c.set_remote_mac(100, [2, 0, 0, 0, 0, 3], None, to(MacDest::Segment(esi))).unwrap();
     eventually("on the bond", || fdb("bond1").contains("02:00:00:00:00:03"));
     ip("link set m1 down");
-    eventually("through the tunnel", || fdb("vx100").contains("02:00:00:00:00:03 nhid"));
+    eventually("through the tunnel", || to_far(3, "10.0.0.2"));
     ip("link set m1 up");
     eventually("on the bond again", || fdb("bond1").contains("02:00:00:00:00:03") && !fdb("vx100").contains("02:00:00:00:00:03"));
 
@@ -1377,7 +1398,7 @@ fn blocked(to: &Ns, dst: &'static str) {
 
 #[test]
 fn policy_routing() {
-    if !isolate() {
+    if !isolate() || !can(module_api::kernel::Feature::RulePorts) {
         return;
     }
     let (r, g1, g2, z, h) = two_ways();
@@ -1491,7 +1512,7 @@ fn flowspec() {
 /// host configures itself.
 #[test]
 fn router_advertisements() {
-    if !isolate() || !have_v6() {
+    if !isolate() || !have_v6() || !can(module_api::kernel::Feature::ViaV6) {
         return;
     }
     let (b, host) = (Ns::new(), Ns::new());
@@ -1589,7 +1610,7 @@ fn forwarding_plane_export() {
     eventually("all routes", || routes(&got.lock().unwrap(), libc::RTM_NEWROUTE) == both);
     let first = got.lock().unwrap().iter().map(|m| m.0).collect::<Vec<_>>();
     // Two next hops and their group, before any route.
-    assert_eq!(first[..3], [104, 104, 104]);
+    assert_eq!(first[..3], if have_objects() { [104; 3] } else { [libc::RTM_NEWROUTE; 3] });
 
     // Changes.
     add(&*c, VrfId::DEFAULT, &["10.0.0.3"], &["20.0.2.0/24"]);
@@ -1729,7 +1750,11 @@ fn protodown_outlives_its_owner() {
     ip("link set probe0 up");
     ip("link set probe2 up");
     let i = net_index("probe2");
-    let down = || ip("-d link show probe2").contains("protodown on");
+    // Older kernels do not know this state, and the interface is shut down instead.
+    let down = || {
+        let l = ip("-d link show probe2");
+        l.contains("protodown on") || !l.contains("protodown") && !l.contains(",UP") && !l.contains("<UP")
+    };
     let (z, h) = start();
     let (c, _e) = client(&h, Proto::Vrrp);
     let (b, _eb) = client(&h, Proto::Bfd);
@@ -1971,7 +1996,7 @@ fn route_maps_to_the_kernel() {
     add(&*c, VrfId::DEFAULT, &["10.0.2.2"], &["31.0.0.0/8"]);
     wait();
     assert!(route("20.0.0.0/8").contains("src 10.9.9.9") && route("31.0.0.0/8").is_empty());
-    ip("link set b0 name c0");
+    rename("b0", "c0");
     eventually("the interface has another name", || route("20.0.0.0/8").is_empty());
     conf(&h, "no ip protocol bgp route-map M");
     eventually("no map", || !route("20.0.0.0/8").is_empty() && !route("31.0.0.0/8").is_empty() && !route("20.0.0.0/8").contains("src"));
@@ -2093,4 +2118,24 @@ fn others_may_replace_our_routes() {
     wait();
     conf(&h, "no allow-external-route-update");
     eventually("ours again", || route().contains("10.0.1.2"));
+}
+
+/// Trying out leaves nothing behind, and says which kernel this is.
+#[test]
+fn what_the_kernel_lacks() {
+    if !isolate() {
+        return;
+    }
+    let before = ip("link");
+    let missing = zebra::probe::missing();
+    eprintln!("this kernel lacks: {missing:?}");
+    assert_eq!(ip("link"), before);
+    if std::env::var_os("ZEBRA_TEST_ALL").is_some() {
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+    let v: Vec<u32> = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap().split(['.', '-']).take(2).map(|n| n.parse().unwrap()).collect();
+    if v < vec![4, 3] {
+        use module_api::kernel::Feature::*;
+        assert!([Vrf, Mpls, Srv6, Evpn, ViaV6, RulePorts].iter().all(|f| missing.contains(f)), "{missing:?}");
+    }
 }

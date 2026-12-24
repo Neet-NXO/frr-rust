@@ -250,6 +250,7 @@ impl Guard {
         if p.restarted {
             c.env("FRR_RESTARTED", "1");
         }
+        c.env(module_api::kernel::LACKS, module_api::kernel::for_child());
         if p.name != MGMT {
             c.env_remove("NOTIFY_SOCKET");
         }

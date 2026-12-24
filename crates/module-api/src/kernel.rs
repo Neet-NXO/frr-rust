@@ -1,0 +1,86 @@
+//! What the running kernel cannot do.
+//!
+//! The main process finds out once at start, by trying, and tells its children. Commands
+//! that need something that is missing are hidden (`frr::capabilities` has the list), so
+//! most modules need not care. Those that would use a feature without a command for it
+//! ask [`lacks`].
+
+use std::collections::BTreeSet;
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Feature {
+    /// VRF devices, with the rule that makes lookups use their tables.
+    Vrf,
+    /// Forwarding by label, and routes that add labels.
+    Mpls,
+    /// Routes that add segment lists, and local segments.
+    Srv6,
+    /// Bridges and neighbor tables that take over what the control plane has learned.
+    Evpn,
+    /// IPv4 routes through IPv6 neighbors.
+    ViaV6,
+    /// Policy routing rules that match protocols and ports.
+    RulePorts,
+}
+
+impl Feature {
+    pub const ALL: [Feature; 6] = [Feature::Vrf, Feature::Mpls, Feature::Srv6, Feature::Evpn, Feature::ViaV6, Feature::RulePorts];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Feature::Vrf => "vrf",
+            Feature::Mpls => "mpls",
+            Feature::Srv6 => "srv6",
+            Feature::Evpn => "evpn",
+            Feature::ViaV6 => "via6",
+            Feature::RulePorts => "rule-ports",
+        }
+    }
+
+    /// For people, with the version of Linux that has it.
+    pub fn title(self) -> &'static str {
+        match self {
+            Feature::Vrf => "VRFs (Linux 4.8)",
+            Feature::Mpls => "MPLS (Linux 4.3, modules mpls_router and mpls_iptunnel)",
+            Feature::Srv6 => "SRv6 (Linux 4.14)",
+            Feature::Evpn => "EVPN with VXLAN (Linux 4.18)",
+            Feature::ViaV6 => "IPv4 routes through IPv6 neighbors (Linux 5.2)",
+            Feature::RulePorts => "policy routing by protocol and port (Linux 4.17)",
+        }
+    }
+}
+
+/// Passes the names of missing features to child processes, separated by commas.
+pub const LACKS: &str = "FRR_LACKS";
+/// For tests: features to be taken for missing.
+pub const TEST_LACKS: &str = "FRR_TEST_LACKS";
+
+static MISSING: OnceLock<BTreeSet<Feature>> = OnceLock::new();
+
+fn parse(s: &str) -> BTreeSet<Feature> {
+    Feature::ALL.into_iter().filter(|f| s.split(',').any(|n| n == f.name())).collect()
+}
+
+fn from_environment() -> BTreeSet<Feature> {
+    [LACKS, TEST_LACKS].iter().filter_map(|v| std::env::var(v).ok()).flat_map(|v| parse(&v)).collect()
+}
+
+/// To be called before anybody asks, by the process that has found out.
+pub fn declare(missing: impl IntoIterator<Item = Feature>) {
+    let _ = MISSING.set(missing.into_iter().chain(from_environment()).collect());
+}
+
+/// Everything that is missing. Nothing if nobody has looked.
+pub fn missing() -> &'static BTreeSet<Feature> {
+    MISSING.get_or_init(from_environment)
+}
+
+pub fn lacks(f: Feature) -> bool {
+    missing().contains(&f)
+}
+
+/// The value of [`LACKS`] for a child.
+pub fn for_child() -> String {
+    missing().iter().map(|f| f.name()).collect::<Vec<_>>().join(",")
+}

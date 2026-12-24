@@ -260,10 +260,15 @@ impl NlSock {
                 s.opt(libc::SOL_SOCKET, plain, buf as i32)?;
             }
         }
-        s.opt(SOL_NETLINK, NETLINK_CAP_ACK, 1)?;
+        // Since Linux 4.3 and 4.20.
+        let _ = s.opt(SOL_NETLINK, NETLINK_CAP_ACK, 1);
         let _ = s.opt(SOL_NETLINK, NETLINK_GET_STRICT_CHK, 1);
         for g in groups {
-            s.opt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, *g as i32)?;
+            match s.join(*g) {
+                // Such a kernel has no next hop objects.
+                Err(_) if *g == RTNLGRP_NEXTHOP => {}
+                r => r?,
+            }
         }
         Ok(s)
     }
