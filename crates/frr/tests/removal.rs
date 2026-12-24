@@ -141,6 +141,10 @@ fn a_removed_section_stays_removed() {
     let r = run("router bgp 65000\n no neighbor 192.0.2.4 remote-as 4\n no neighbor G peer-group\n no neighbor 192.0.2.4 bfd\n address-family ipv4 unicast\n  no neighbor 192.0.2.3 allowas-in 2\n  no neighbor 192.0.2.3 activate\n");
     assert!(r.errors.is_empty(), "{r:?}");
     assert_eq!(t.lines().iter().filter(|l| l.contains("bgp") && !l.ends_with("unicast")).collect::<Vec<_>>(), ["router bgp 65000", "router bgp 65000 / no bgp ebgp-requires-policy"]);
+    // Also if nothing else is left of it than what is in an address family.
+    run("router bgp 65000\n neighbor 192.0.2.5 remote-as 5\n address-family ipv4 unicast\n  neighbor 192.0.2.5 weight 7\n");
+    let r = run("router bgp 65000\n no neighbor 192.0.2.5 remote-as 5\n");
+    assert!(r.errors.is_empty() && t.lines().iter().all(|l| !l.contains("192.0.2.5")), "{r:?}");
     // One that gets an AS of its own in the same step keeps the rest.
     run("router bgp 65000\n neighbor G peer-group\n neighbor G remote-as 2\n neighbor 192.0.2.3 peer-group G\n neighbor 192.0.2.3 description kept\n");
     let r = run("router bgp 65000\n no neighbor 192.0.2.3 peer-group G\n neighbor 192.0.2.3 remote-as 3\n");
