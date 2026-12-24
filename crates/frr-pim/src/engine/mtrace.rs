@@ -51,7 +51,7 @@ fn seal(b: &mut [u8]) {
 impl Engine {
     pub(super) fn mtrace_packet(&mut self, v: u8, src: IpAddr, dst: IpAddr, b: &[u8]) {
         if b[0] == IGMP_MTRACE_RESPONSE {
-            // The kernel forwards those that are for others.
+            // Not for us: we ask nothing. Those for others were passed on already.
             return;
         }
         let Some(h) = header(b).filter(|_| checksum(b) == 0 && (b.len() - HEADER) % BLOCK == 0) else { return };

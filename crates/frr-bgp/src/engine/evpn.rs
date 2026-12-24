@@ -14,7 +14,6 @@ use crate::debug::{self, dbg_log};
 use crate::blob::Blob;
 use crate::config::{implied_instance, EvpnTargets};
 use crate::decision::MacRank;
-use crate::policy::RmCtx;
 use crate::wire::aspath;
 use crate::wire::nlri::{evpn_key, RouteDist};
 use rib_api::{Esi, LocalMac, Mac, MacDest, MacFlags, RemoteMac, SegmentInfo, VniInfo};
@@ -96,6 +95,8 @@ pub struct L3 {
     pub rd: RouteDist,
     pub import: Vec<Rt>,
     pub export: Vec<Rt>,
+    /// Routes for hosts do not lead here (`vni N prefix-routes-only`).
+    pub prefixes_only: bool,
 }
 
 /// What is known about a segment, ours or not.
@@ -113,6 +114,10 @@ pub struct EsState {
 }
 
 impl State {
+    /// Is this router attached to a segment, and tells the others so?
+    pub(super) fn attached(&self, e: &Esi) -> bool {
+        self.segs.get(e).is_some_and(|s| !s.bypass)
+    }
     /// Hosts of ours that the RIB told.
     pub(super) fn local_macs(&self) -> impl Iterator<Item = (u32, Mac, Option<IpAddr>)> + '_ {
         self.macs.keys().copied()
@@ -331,6 +336,7 @@ fn mac_flags(a: &Attrs) -> MacFlags {
         sticky: mobility(a).0,
         gateway: a.ecomm.chunks_exact(8).any(|c| c[..2] == [3, 0x0d]),
         router: evpn_community(a, 8).is_some_and(|c| c[2] & 1 != 0),
+        proxy: evpn_community(a, 8).is_some_and(|c| c[2] & 4 != 0),
     }
 }
 
@@ -538,7 +544,7 @@ impl Engine {
             let vtep = v.local_vtep.unwrap();
             let anycast = self.anycast(v.svi).map(|a| a.1);
             let pip = anycast.filter(|_| c.pip && vtep.is_ipv4()).map(|_| self.system_address(j, &c, v.router_mac));
-            l3.insert(i, L3 { vni: v.vni, vtep, mac: anycast.or(v.router_mac).unwrap_or_default(), pip, rd, import, export });
+            l3.insert(i, L3 { vni: v.vni, vtep, mac: anycast.or(v.router_mac).unwrap_or_default(), pip, rd, import, export, prefixes_only: v.prefixes_only });
         }
         let mut l2 = BTreeMap::new();
         for v in vnis.iter().filter(|v| !v.l3) {
@@ -559,7 +565,7 @@ impl Engine {
                 flooding: !(c.no_flooding || e.no_flooding),
                 soo: e.soo,
                 tenant,
-                l3: tenant.and_then(|t| l3.get(&t)).filter(|x: &&L3| x.mac != [0; 6]).map(|x| (x.vni, x.mac, x.export.clone())),
+                l3: tenant.and_then(|t| l3.get(&t)).filter(|x: &&L3| x.mac != [0; 6] && !x.prefixes_only).map(|x| (x.vni, x.mac, x.export.clone())),
                 own: own.into_iter().flatten().collect(),
                 pip: tenant.and_then(|t| l3.get(&t)).and_then(|x| x.pip),
             });
@@ -749,8 +755,9 @@ impl Engine {
         if h.flags.gateway {
             v.push([3, 0x0d, 0, 0, 0, 0, 0, 0]);
         }
-        if h.flags.router {
-            v.push([EVPN, 8, 1, 0, 0, 0, 0, 0]);
+        let nd = h.flags.router as u8 | (h.flags.proxy as u8) << 2;
+        if nd != 0 {
+            v.push([EVPN, 8, nd, 0, 0, 0, 0, 0]);
         }
         add_communities(&mut a, &[&v]);
         let kind = Kind::Host { mac, ip, vni, l3: l3.map_or(0, |x| x.0) };
@@ -774,7 +781,9 @@ impl Engine {
                 self.evpn_put(*v, What::EadEvi(s.esi), &Nlri { rd: l.rd, esi: s.esi, tag: 0, kind: Kind::Ead { label: *v } }, a);
                 evis.get_mut(v).unwrap().insert(What::EadEvi(s.esi));
             }
-            if !s.up {
+            // Hosts of a port in bypass can only be reached here, so the others must not
+            // take this router for one of the segment.
+            if !s.up || s.bypass {
                 continue;
             }
             let rd = self.auto_rd(Owner::Es(s.esi, 0));
@@ -807,7 +816,7 @@ impl Engine {
         }
         self.evpn_withdraw(j, PID_VPN_NETWORK);
         for n in self.insts[j].conf.evpn.networks.clone() {
-            let Some(mut a) = self.local_attrs(j, Family::Evpn, n.prefix, 0, Some(0), &n.route_map, "static") else { continue };
+            let Some(mut a) = self.local_attrs(j, Family::Evpn, n.prefix, Attrs { origin: 0, ..Default::default() }, &n.route_map, "system") else { continue };
             let m = n.router_mac;
             add_communities(&mut a, &[&[ENCAP_VXLAN, [EVPN, 3, m[0], m[1], m[2], m[3], m[4], m[5]]]]);
             let kind = Kind::Prefix { prefix: n.prefix, gateway: Some(n.gateway).filter(|g| !g.is_unspecified()), vni: n.label };
@@ -916,7 +925,7 @@ impl Engine {
                 }
                 a.edit_extra(|x| x.nlri = Blob::new(&base));
                 if let Some(m) = &conf.route_map {
-                    let mut c = RmCtx { prefix: Some(p), family: Some(f), asn: self.insts[i].conf.asn, ..Default::default() };
+                    let mut c = self.copy_ctx(f, p.key().as_ref(), b.peer, &a, self.insts[i].conf.asn);
                     if !self.conf.policies.run(m, &mut a, &mut c) {
                         continue;
                     }
@@ -1032,7 +1041,7 @@ impl Engine {
         let conf = &self.insts[j].conf;
         let peers = |p: PeerId| self.peers[p as usize].as_ref().map_or(decision::LOCAL_PEER, |p| p.info());
         let nexthop = |_: &Path, e: &crate::store::Entry, _: PeerId| self.nhs.list.get(e.nh as usize).map_or((false, 0), |n| (n.ok, n.metric));
-        let local = |e: &Esi| self.evpn.segs.contains_key(e);
+        let local = |e: &Esi| self.evpn.attached(e);
         let mac = |a: &Attrs| rank(a, &local);
         let cx = decision::Ctx {
             conf,
@@ -1098,7 +1107,7 @@ impl Engine {
         let hidden = best.is_some_and(|b| b.peer != LOCAL);
         let on_ours = |p: &Path| {
             let raw = &self.store.get(p.attr).attrs.x().nlri;
-            raw.get(10..20).is_some_and(|e| self.evpn.segs.contains_key(e))
+            raw.get(10..20).is_some_and(|e| e.try_into().is_ok_and(|e| self.evpn.attached(e)))
         };
         // Hosts on a segment of ours are heard here and there.
         if let Some(p) = best.filter(|p| !on_ours(p)) {
@@ -1131,11 +1140,25 @@ impl Engine {
                 }
             }
         }
-        let new = best.filter(|_| hidden).and_then(|p| {
+        // On a segment that we share, our own route is always the best. The RIB still has to
+        // know who else has the host: it stays reachable if only the other one hears it.
+        let other = || {
+            let of = |p: &Path| match Nlri::parse(&self.store.get(p.attr).attrs.x().nlri) {
+                Some(Nlri { esi, kind: Kind::Host { mac, .. }, .. }) => Some((esi, mac)),
+                _ => None,
+            };
+            let me = best.filter(|_| !hidden).and_then(|p| of(&p)).filter(|m| self.evpn.attached(&m.0))?;
+            let rank = |p: &Path| {
+                let a = &self.store.get(p.attr).attrs;
+                (mac_flags(a).proxy, std::cmp::Reverse(mobility(a).1))
+            };
+            v.iter().map(|x| x.1).filter(|p| p.peer != LOCAL && self.evpn_reachable(p) && of(p) == Some(me)).min_by_key(rank)
+        };
+        let new = best.filter(|_| hidden).or_else(other).and_then(|p| {
             let a = &self.store.get(p.attr).attrs;
             let n = Nlri::parse(&a.x().nlri)?;
             let Kind::Host { mac, .. } = n.kind else { return None };
-            let known = self.evpn.segs.contains_key(&n.esi) || self.evpn.es.get(&n.esi).is_some_and(|s| !s.vteps.is_empty());
+            let known = self.evpn.attached(&n.esi) || self.evpn.es.get(&n.esi).is_some_and(|s| !s.vteps.is_empty());
             let dest = if n.esi != NO_ESI && known { MacDest::Segment(n.esi) } else { MacDest::Vtep(a.nexthop) };
             Some((mac, n.esi, RemoteMac { dest, flags: mac_flags(a), seq: mobility(a).1 }))
         });
@@ -1231,7 +1254,8 @@ impl Engine {
             let late = s.since.is_none_or(|t| t.elapsed() >= DF_DELAY);
             let mine = me.map(|a| (o.df_preference, std::cmp::Reverse(a)));
             // Without a common algorithm nobody can be sure.
-            o.up && late && mine.is_some_and(|m| rivals.iter().all(|r| r.1 == DF_PREFERENCE && (r.2, std::cmp::Reverse(r.0)) < m))
+            // As an ordinary port, it gets everything.
+            o.bypass || o.up && late && mine.is_some_and(|m| rivals.iter().all(|r| r.1 == DF_PREFERENCE && (r.2, std::cmp::Reverse(r.0)) < m))
         });
         let s = self.evpn.es.get_mut(&esi).unwrap();
         s.rivals = rivals;

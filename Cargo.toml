@@ -8,6 +8,10 @@ license = "MIT"
 version = "0.1.0"
 rust-version = "1.100"
 
+# Only `crates/sys` has unsafe code, and does not inherit this.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

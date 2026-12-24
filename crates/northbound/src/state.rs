@@ -17,17 +17,7 @@ pub fn now() -> i64 {
 
 /// Seconds since 1970 as YANG writes them.
 pub fn date(t: i64) -> String {
-    let (days, s) = (t.div_euclid(86_400), t.rem_euclid(86_400));
-    // Years begin in March, so that the leap day is the last.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let d = z.rem_euclid(146_097);
-    let y = (d - d / 1460 + d / 36_524 - d / 146_096) / 365;
-    let n = d - (365 * y + y / 4 - y / 100);
-    let m = (5 * n + 2) / 153;
-    let (day, month) = (n - (153 * m + 2) / 5 + 1, if m < 10 { m + 3 } else { m - 9 });
-    let year = y + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}+00:00", s / 3600, s / 60 % 60, s % 60)
+    jiff::Timestamp::from_second(t).unwrap_or_default().strftime("%Y-%m-%dT%H:%M:%S+00:00").to_string()
 }
 
 /// Whether text about what is wanted can mean the routes.

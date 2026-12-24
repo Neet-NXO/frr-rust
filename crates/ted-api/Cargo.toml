@@ -6,6 +6,10 @@ version.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
+serde = { version = "1", features = ["derive"] }
 module-api = { path = "../module-api" }
 rib-api = { path = "../rib-api" }

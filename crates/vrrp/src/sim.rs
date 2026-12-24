@@ -391,3 +391,36 @@ fn displays() {
     assert_eq!((&j[0]["v4"]["status"], &j[0]["v6"]["stats"]["neighborAdverTx"]), (&"Master".into(), &1.into()));
     assert!(e.show_summary(None, None).contains("eth0"));
 }
+
+/// Priority 255: the addresses belong to this router.
+#[test]
+fn owner() {
+    let mut n = Net::new(&[&with("priority 255"), &with("priority 254")]);
+    // It does not wait, and nobody ever takes over from it.
+    assert_eq!(n.masters(), [vec![0], vec![0]]);
+    assert_eq!((n.stats(0, false).sent, n.stats(0, false).announced), (1, 1));
+    n.run(20_000);
+    assert_eq!(n.masters(), [vec![0], vec![0]]);
+    n.conf(0, &with("shutdown"));
+    n.run(1000);
+    assert_eq!(n.masters(), [vec![1], vec![1]]);
+    // It returns, and does not care for `preempt` of the others.
+    n.conf(1, &format!("{} no vrrp 5 preempt\n", with("priority 254")));
+    n.conf(0, &with("priority 255"));
+    n.run(10);
+    assert_eq!(n.masters(), [vec![0], vec![0]]);
+    // It sends from an address that the others have in reserve.
+    n.change(0, BASE, |i| i.addrs[0].addr = ip("10.0.0.100"));
+    let had = n.stats(1, false).received;
+    n.run(20_000);
+    assert_eq!((n.masters(), n.stats(1, false).received), ([vec![0], vec![0]], had + 20));
+    // Also while it is only a backup so far.
+    n.conf(1, &with("priority 254"));
+    n.conf(0, &with("priority 50"));
+    n.run(20_000);
+    assert_eq!(n.masters()[1], [1]);
+    n.conf(0, &with("priority 255"));
+    n.run(10);
+    assert_eq!(n.masters(), [vec![0], vec![0]]);
+    assert!(n.nodes[0].conf.config().contains(" vrrp 5 priority 255\n"));
+}

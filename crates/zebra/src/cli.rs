@@ -2,7 +2,7 @@
 //! followed by '0' (success) or '1' and a newline.
 
 use crate::config::Sections;
-use crate::rib::{RouteView, FIB_WRITTEN};
+use crate::rib::{RouteRow, RouteView, FIB_WRITTEN};
 use crate::server::{Handle, Reply};
 use rib_api::Proto;
 use serde_json::Value as Json;
@@ -81,7 +81,7 @@ pub fn write_routes(out: &mut impl Write, all: Vec<RouteView>) -> io::Result<()>
         writeln!(out, "       > selected, * installed, q queued, r refused by the kernel\n")?;
     }
     for (n, mut v) in all.into_iter().enumerate() {
-        v.rows.sort_by_key(|r| (r.prefix, !r.selected));
+        v.rows.sort_by_key(|r| (r.prefix, r.from, !r.selected));
         let (id, name, table) = &v.vrf;
         if json {
             let vrf = Json::from(name.as_str());
@@ -96,13 +96,21 @@ pub fn write_routes(out: &mut impl Write, all: Vec<RouteView>) -> io::Result<()>
         }
         for r in &v.rows {
             let (proto, text) = &v.paths[&r.path];
-            writeln!(out, "{}{}{} {}{text}", code(*proto), if r.selected { '>' } else { ' ' }, r.mark, r.prefix)?;
+            writeln!(out, "{}{}{} {}{text}", code(*proto), if r.selected { '>' } else { ' ' }, r.mark, dest(r))?;
+        }
+        if v.hidden > 0 {
+            writeln!(out, "\nNot shown: {} made by others (`kernel` instead of a protocol shows them)", v.hidden)?;
         }
     }
     if json && titled {
         writeln!(out, "}}")?;
     }
     Ok(())
+}
+
+/// Destination, and source if it matters.
+fn dest(r: &RouteRow) -> String {
+    r.from.map_or(r.prefix.to_string(), |s| format!("{} from {s}", r.prefix))
 }
 
 /// An object of prefixes, each with an array of its routes.
@@ -113,14 +121,14 @@ fn write_json(out: &mut impl Write, v: &RouteView, vrf: &str) -> io::Result<()> 
     write!(out, "{{")?;
     let mut last = None;
     for r in &v.rows {
-        if last == Some(r.prefix) {
+        if last == Some((r.prefix, r.from)) {
             write!(out, ",")?;
         } else {
-            write!(out, "{}\n\"{}\":[", if last.is_some() { "]," } else { "" }, r.prefix)?;
+            write!(out, "{}\n\"{}\":[", if last.is_some() { "]," } else { "" }, dest(r))?;
         }
-        last = Some(r.prefix);
+        last = Some((r.prefix, r.from));
         let (on, off) = &paths[&r.path];
-        write!(out, "{{\"prefix\":\"{}\",\"prefixLen\":{},{vrf},", r.prefix, r.prefix.len())?;
+        write!(out, "{{\"prefix\":\"{}\",\"prefixLen\":{},{vrf},", dest(r), r.prefix.len())?;
         let state = match r.mark {
             '*' => ",\"installed\":true",
             'q' => ",\"queued\":true",

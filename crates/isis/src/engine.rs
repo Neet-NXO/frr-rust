@@ -460,7 +460,9 @@ impl Engine {
                 ifindex: i,
                 name: l.name.clone(),
                 kind,
-                passive: conf.passive || kind == Kind::Loopback,
+                // RFC 9346, 4: no hellos to another AS.
+                passive: conf.passive || kind == Kind::Loopback
+                    || self.conf.te && self.conf.te_inter_as.is_some() && conf.link.as_ref().is_some_and(|l| l.neighbor.is_some()),
                 id: 0,
                 mac: l.mac.get(..6).and_then(|m| m.try_into().ok()).unwrap_or_default(),
                 mtu: (l.mtu as usize).saturating_sub(3).min(16000),
@@ -560,7 +562,7 @@ impl Engine {
             if kind == Kind::Lan {
                 self.timers.set(T::Elect(i, l), self.now + 2000 * hello.at(l) as Ms);
             }
-            let at = self.now + self.rng.jitter(1000 * csnp.at(l) as Ms, 10);
+            let at = self.now + self.rng.reduce(1000 * csnp.at(l) as Ms, 10);
             self.timers.set(T::Csnp(i, l), at);
         }
     }

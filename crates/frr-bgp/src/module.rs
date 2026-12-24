@@ -74,6 +74,12 @@ impl Module for BgpModule {
     fn survives_rib(&self) -> bool {
         true
     }
+    fn demand(&self) -> Option<Demand> {
+        Some(Demand { need, word: None })
+    }
+    fn idle_command(&self, line: &str) -> Result<String, CmdError> {
+        if answers(line) && !line.starts_with("show debugging") { Err("BGP is not configured".into()) } else { Err(CmdError::Unknown) }
+    }
 }
 
 /// Is this a statement for BGP, or one that BGP shares with others?
@@ -83,7 +89,10 @@ fn ours(l: &ConfigLine) -> bool {
         Top => matches!(
             l.words().1[..],
             ["router", "bgp", ..]
+                | ["hostname" | "domainname", _]
+                | ["frr", "defaults", _]
                 | ["rpki"]
+                | ["debug", "bgp" | "rpki", ..]
                 | ["dump", "bgp", ..]
                 | ["bgp", ..]
                 | ["route-map", ..]
@@ -99,10 +108,28 @@ fn ours(l: &ConfigLine) -> bool {
     }
 }
 
+/// Only `router bgp` makes BGP run. Others know lists, and most of route maps; what they
+/// do not is for BGP to judge, like what else begins with `bgp`.
+fn need(l: &ConfigLine) -> Need {
+    let w = l.words().1;
+    match l.section() {
+        _ if l.top().starts_with(&["router", "bgp"]) => Need::Run,
+        _ if !ours(l) || l.path.is_empty() && (w[0] == "route-map" || shared(&w.join(" "))) => Need::No,
+        Section::RouteMap => Need::Shared,
+        _ => Need::Judge,
+    }
+}
+
+/// Whether an operational command can be for BGP.
+fn answers(line: &str) -> bool {
+    let w: Vec<&str> = line.split_whitespace().collect();
+    matches!(w[..], ["show" | "clear" | "debug", "bgp", ..] | ["show" | "clear", "ip", "bgp", ..] | ["show", "ip", "as-path-access-list", ..] | ["show", "debugging", ..] | ["show" | "clear", "evpn", ..] | ["no", "debug", ..] | ["debug", "rpki"] | ["show", "rpki", ..] | ["show", "bmp"] | ["rpki", ..])
+}
+
 /// Statements that the host keeps itself.
 fn shared(line: &str) -> bool {
     let l = line.strip_prefix("no ").unwrap_or(line);
-    ["ip prefix-list ", "ipv6 prefix-list ", "access-list ", "ip access-list ", "ipv6 access-list "].iter().any(|p| l.starts_with(p))
+    ["hostname ", "domainname ", "frr defaults ", "ip prefix-list ", "ipv6 prefix-list ", "access-list ", "ip access-list ", "ipv6 access-list "].iter().any(|p| l.starts_with(p))
 }
 
 fn set(t: &mut Tree, l: &ConfigLine) -> Result<(), String> {
@@ -130,7 +157,12 @@ fn apply(t: &mut Tree, lines: &[(usize, &ConfigLine)], out: &mut [Result<(), Cmd
         }
     }
     if bad.is_none() {
+        let gone = new.settle();
+        // Something new must not disappear without a word, as what lacks a neighbour. One by
+        // one it shows whether it is wrong, or was only removed again later on.
+        let about = |l: &ConfigLine| l.line.strip_prefix("neighbor ").and_then(|l| l.split(' ').next()).is_some_and(|n| gone.iter().any(|g| g == n));
         match new.compile() {
+            _ if lines.len() > 1 && lines.iter().any(|l| about(l.1)) => bad = Some(CmdError::Unknown),
             Ok((_, w)) if w.is_empty() => {
                 *t = new;
                 return;
@@ -155,7 +187,7 @@ fn nothing(t: &Tree, l: &ConfigLine) -> CmdError {
     match set(&mut new, &positive).map(|()| new.compile()) {
         Ok(Ok((_, w))) if !w.is_empty() => CmdError::Unknown,
         Ok(Err(e)) if e.contains(UNKNOWN_CLAUSE) => CmdError::Unknown,
-        _ => CmdError::Failed("there is no such configuration".into()),
+        _ => module_api::absent("there is no such configuration"),
     }
 }
 
@@ -249,8 +281,7 @@ impl Instance for Running {
     }
 
     fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
-        let w: Vec<&str> = line.split_whitespace().collect();
-        if !matches!(w[..], ["show" | "clear" | "debug", "bgp", ..] | ["show" | "clear", "ip", "bgp", ..] | ["show", "ip", "as-path-access-list", ..] | ["show", "debugging", ..] | ["show" | "clear", "evpn", ..] | ["no", "debug", ..] | ["debug", "rpki"] | ["show", "rpki", ..] | ["show", "bmp"] | ["rpki", ..]) {
+        if !answers(line) {
             return Err(CmdError::Unknown);
         }
         // Not while the output is written.

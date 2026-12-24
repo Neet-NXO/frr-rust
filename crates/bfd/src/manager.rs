@@ -190,11 +190,7 @@ fn hash(p: &PeerKey) -> u64 {
 
 /// The system's monotonic clock in nanoseconds, the same for all processes.
 fn clock() -> u64 {
-    let mut t = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
@@ -871,7 +867,7 @@ impl Manager {
                         ..
                     }) => {
                         let t = (now - self.start).as_micros() as u64;
-                        sock.write(&echo_frame(ours, *n, *local, &echo_payload(id, t)))
+                        sock.write(&echo_frame(ours[..].try_into().unwrap_or_default(), *n, *local, &echo_payload(id, t)))
                             .map(drop)
                     }
                     _ => Err(io::ErrorKind::NotConnected.into()),
@@ -1289,6 +1285,12 @@ impl Protocol for Manager {
         l.parent(0) == Some("bfd")
             || l.path.is_empty() && (l.line == "bfd" || l.line.starts_with("debug bfd "))
     }
+    fn runs(l: &ConfigLine) -> bool {
+        // Not profiles alone.
+        let peer = |s: &str| s.starts_with("peer ") || s.starts_with("sbfd ");
+        l.parent(0) == Some("bfd") && peer(l.parent(1).unwrap_or(&l.words().1.join(" ")))
+    }
+    const WORD: Option<&'static str> = Some("bfd");
 
     fn idle_command(line: &str) -> Result<String, CmdError> {
         let (l, json) = match line.strip_suffix(" json") {

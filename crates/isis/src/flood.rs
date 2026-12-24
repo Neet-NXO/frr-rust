@@ -1,6 +1,6 @@
 //! The database and its exchange with the neighbours.
 
-use crate::conf::SnpAuth;
+use crate::conf::{SnpAuth, L12};
 use crate::engine::*;
 use crate::tlv::*;
 use igp::cksum::fletcher_ok;
@@ -9,6 +9,8 @@ use igp::wire::Wr;
 
 /// How long a dead LSP is kept, so that everybody hears of its death.
 const ZERO_AGE: Ms = 60_000;
+/// So many LSPs are acknowledged at once, not after the interval (RFC 9681, LPP).
+const ACKS: usize = 15;
 /// Until an LSP that was not acknowledged is sent again.
 pub(crate) const RETRY: Ms = 5000;
 /// LSPs sent in one go, and the pause after them.
@@ -65,8 +67,9 @@ impl Engine {
     fn want_psnp(&mut self, i: u32, l: u8, id: LspId, soon: bool) {
         let Some(c) = self.circuits.get_mut(&i) else { return };
         c.lv(l).ssn.insert(id);
-        let wait = if soon { 50 } else { c.conf.psnp.at(l) as Ms * 1000 };
-        let at = self.now + self.rng.jitter(wait, 10);
+        // Many at once: the sender may wait for them before it goes on.
+        let wait = if soon || c.lv(l).ssn.len() >= ACKS { 50 } else { c.conf.psnp.at(l) as Ms * 1000 };
+        let at = self.now + self.rng.reduce(wait, 10);
         self.timers.set_min(T::Psnp(i, l), at);
     }
 
@@ -83,6 +86,8 @@ impl Engine {
         let dead = lifetime == 0;
         let old = self.lv(l).db.get(&id);
         let relevant = old.is_none_or(|o| o.dead() != dead || o.pdu[26] != pdu[26] || o.pdu[LSP_HDR..] != pdu[LSP_HDR..]);
+        let links_out = |p: &[u8]| LspView(p).tlvs().any(|t| t.0 == T_INTER_AS);
+        let leak = relevant && !own && self.conf.is_type == L12 && (links_out(&pdu) || old.is_some_and(|o| links_out(&o.pdu)));
         if id[6] == 0 && id[7] == 0 && !own {
             let name = v.tlvs().of(T_HOST).next().filter(|_| !dead).map(|n| String::from_utf8_lossy(n).into_owned());
             match name {
@@ -109,6 +114,9 @@ impl Engine {
         if relevant {
             self.spf_soon(l);
             self.ted_soon(l);
+        }
+        if leak {
+            self.gen_soon(L12 & !l, 0);
         }
     }
 
@@ -278,7 +286,7 @@ impl Engine {
         if self.conf.fabric || c.kind == Kind::Lan && c.lv[l as usize - 1].is_dis {
             self.send_csnp(i, l);
         }
-        let at = self.now + self.rng.jitter(every, 10);
+        let at = self.now + self.rng.reduce(every, 10);
         self.timers.set(T::Csnp(i, l), at);
     }
 

@@ -23,8 +23,5 @@ macro_rules! log {
 /// heap: what one allocates, another frees, and memory that is free in the heaps of
 /// single threads is not returned to the system.
 pub fn use_one_heap() {
-    #[cfg(target_env = "gnu")]
-    unsafe {
-        libc::mallopt(libc::M_ARENA_MAX, 1);
-    }
+    sys::one_heap();
 }

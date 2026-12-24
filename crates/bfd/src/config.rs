@@ -342,7 +342,7 @@ impl Config {
             (Section::Bfd, ["peer", rest @ ..]) => {
                 let k = PeerKey::parse(rest)?;
                 if no {
-                    self.peers.remove(&k).ok_or("no such peer")?;
+                    self.peers.remove(&k).ok_or_else(|| module_api::absent("no such peer"))?;
                 } else {
                     if k.name.is_some() && self.peers.keys().any(|p| p.name == k.name && *p != k) {
                         return Err("the bfd-name is already used".into());
@@ -397,7 +397,7 @@ impl Config {
                 let k = PeerKey::parse(&line)?;
                 self.peers
                     .get_mut(&k)
-                    .ok_or("no such peer")?
+                    .ok_or_else(|| module_api::absent("no such peer"))?
                     .set(no, &w, Some(&k))?;
             }
             (Section::BfdProfile, _) => {
@@ -407,7 +407,7 @@ impl Config {
                     .unwrap_or_default();
                 self.profiles
                     .get_mut(name)
-                    .ok_or("no such profile")?
+                    .ok_or_else(|| module_api::absent("no such profile"))?
                     .set(no, &w, None)?;
             }
             _ => return Err(CmdError::Unknown),

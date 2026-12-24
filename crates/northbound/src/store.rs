@@ -2,13 +2,13 @@
 //! one is in the process with the command line; this asks for it and replaces it by
 //! way of the socket that `vtysh` uses.
 
+use crate::line::CommandLine;
 use crate::config::Config;
 use crate::data::Node;
 use crate::edit::Refusal;
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -25,6 +25,17 @@ pub enum Datastore {
 
 /// Whom a session is known by.
 pub type Session = u32;
+
+/// What a change means for a commit that is still to be confirmed, and for itself.
+#[derive(Clone, Copy)]
+pub enum Confirm {
+    /// Nothing: if that is taken back, the change is as well.
+    Leave,
+    /// This confirms it.
+    Now,
+    /// To be taken back with it after this time.
+    Within(Duration),
+}
 
 /// A commit that is taken back unless it is confirmed.
 #[derive(Clone)]
@@ -66,6 +77,7 @@ pub struct Store {
     inner: Mutex<Inner>,
     /// One change at a time.
     order: Mutex<()>,
+    line: CommandLine,
 }
 
 type Result<T = ()> = std::result::Result<T, Refusal>;
@@ -81,7 +93,7 @@ fn checksum(text: &str) -> String {
 
 impl Store {
     pub fn new(settings: Settings) -> Store {
-        Store { settings, inner: Mutex::default(), order: Mutex::default() }
+        Store { line: CommandLine::new(settings.vtysh.clone()), settings, inner: Mutex::default(), order: Mutex::default() }
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner> {
@@ -90,18 +102,7 @@ impl Store {
 
     /// Execute a command and return what it prints.
     pub fn ask(&self, line: &str) -> std::result::Result<String, String> {
-        let io = |e: std::io::Error| format!("{}: {e}", self.settings.vtysh.display());
-        let mut s = UnixStream::connect(&self.settings.vtysh).map_err(io)?;
-        s.write_all(format!("{line}\n").as_bytes()).map_err(io)?;
-        let mut r = BufReader::with_capacity(1 << 16, s);
-        let mut b = vec![];
-        r.read_until(0, &mut b).map_err(io)?;
-        let mut status = [0];
-        if b.pop() != Some(0) || r.read_exact(&mut status).is_err() {
-            return Err("the command line does not answer".into());
-        }
-        let text = String::from_utf8_lossy(&b).into_owned();
-        if status[0] == b'0' { Ok(text) } else { Err(text.trim().trim_start_matches("% ").into()) }
+        self.line.ask(line)
     }
 
     pub fn new_session(&self) -> Session {
@@ -113,9 +114,11 @@ impl Store {
     /// Give back what a session has.
     pub fn end_session(&self, s: Session) {
         let mut i = self.inner();
+        let mut locked = false;
         for d in [Datastore::Running, Datastore::Candidate, Datastore::Startup] {
             if i.locks.get(&d) == Some(&s) {
                 i.locks.remove(&d);
+                locked |= d == Datastore::Running;
                 if d == Datastore::Candidate {
                     i.candidate = None;
                 }
@@ -124,7 +127,10 @@ impl Store {
         let back = i.pending.take_if(|p| p.by == s && p.persist.is_none()).is_some_and(|p| p.until > Instant::now());
         drop(i);
         if back {
-            let _ = self.ask("commit cancel");
+            let _ = self.line.change("commit cancel");
+        }
+        if locked {
+            self.line.unlock();
         }
     }
 
@@ -170,6 +176,11 @@ impl Store {
         if let Some(p) = i.pending.as_ref().filter(|p| d == Datastore::Running && p.by != s && p.until > Instant::now()) {
             return Err((p.by, "a commit is to be confirmed".into()));
         }
+        if d == Datastore::Running {
+            // Users of the command line have no number.
+            let own = i.pending.as_ref().is_some_and(|p| p.until > Instant::now());
+            self.line.lock(&format!("northbound-session-{s}"), own).map_err(|e| (0, e))?;
+        }
         i.locks.insert(d, s);
         Ok(())
     }
@@ -182,6 +193,9 @@ impl Store {
         i.locks.remove(&d);
         if d == Datastore::Candidate {
             i.candidate = None;
+        }
+        if d == Datastore::Running {
+            self.line.unlock();
         }
         Ok(())
     }
@@ -197,7 +211,7 @@ impl Store {
                 self.inner().candidate = Some(n);
                 Ok(())
             }
-            Datastore::Running => self.change(&f, None, ""),
+            Datastore::Running => self.change(&f, Confirm::Leave, ""),
             Datastore::Startup => Err(Refusal::new("operation-not-supported", "", "change the running configuration and copy it")),
         }
     }
@@ -239,14 +253,14 @@ impl Store {
         drop(i);
         match (candidate, &confirmed) {
             // Only a confirmation.
-            (None, None) if pending => drop(self.ask("commit").map_err(failed)?),
+            (None, None) if pending => drop(self.line.change("commit").map_err(failed)?),
             (None, None) => {}
             (c, _) => {
                 let c = match c {
                     Some(c) => c,
                     None => self.get(Datastore::Running)?,
                 };
-                self.replace(&c, confirmed.as_ref().map(|c| c.0), "")?;
+                self.replace(&c, confirmed.as_ref().map_or(Confirm::Now, |c| Confirm::Within(c.0)), "")?;
             }
         }
         let mut i = self.inner();
@@ -263,11 +277,11 @@ impl Store {
         }
         i.pending = None;
         drop(i);
-        self.ask("commit cancel").map(drop).map_err(failed)
+        self.line.change("commit cancel").map(drop).map_err(failed)
     }
 
     /// Make data the running configuration. Returns after all is done.
-    pub fn replace(&self, n: &Node, confirm: Option<Duration>, comment: &str) -> Result {
+    pub fn replace(&self, n: &Node, confirm: Confirm, comment: &str) -> Result {
         self.change(&|to| {
             to.clone_from(n);
             Ok(())
@@ -280,7 +294,7 @@ impl Store {
             (Some(a), b) if a == b => Err(Refusal::new("invalid-value", "", "source and target are the same")),
             (Some(Datastore::Running), Datastore::Startup) => self.ask("write memory").map(drop).map_err(failed),
             (_, Datastore::Startup) => Err(Refusal::new("operation-not-supported", "", "only the running configuration can become the one at start")),
-            (Some(Datastore::Startup), Datastore::Running) => self.ask("configuration reload").map(drop).map_err(failed),
+            (Some(Datastore::Startup), Datastore::Running) => self.line.change("configuration reload").map(drop).map_err(failed),
             (from, to) => {
                 let n = match (from, inline) {
                     (Some(d), _) => self.get(d)?,
@@ -288,7 +302,7 @@ impl Store {
                     (None, None) => return Err(Refusal::new("missing-element", "", "no source")),
                 };
                 if to == Datastore::Running {
-                    return self.replace(&n, None, "");
+                    return self.replace(&n, Confirm::Leave, "");
                 }
                 self.inner().candidate = Some(n);
                 Ok(())
@@ -307,7 +321,7 @@ impl Store {
         Ok(p)
     }
 
-    fn change(&self, f: &dyn Fn(&mut Node) -> Result, confirm: Option<Duration>, comment: &str) -> Result {
+    fn change(&self, f: &dyn Fn(&mut Node) -> Result, confirm: Confirm, comment: &str) -> Result {
         let _one = self.order.lock();
         for _ in 0..5 {
             let (text, c) = self.running()?;
@@ -316,8 +330,12 @@ impl Store {
             let new = c.with(&check_form(&n)?.write().0).map_err(refused)?;
             let last = self.archived().last().map(|a| a.0);
             let p = self.file(&new)?;
-            let confirm = confirm.map_or(String::new(), |d| format!(" confirmed {}", d.as_secs()));
-            let r = self.ask(&format!("configuration apply {} since {}{confirm}", p.display(), checksum(&text)));
+            let confirm = match confirm {
+                Confirm::Leave => String::new(),
+                Confirm::Now => " confirm".into(),
+                Confirm::Within(d) => format!(" confirmed {}", d.as_secs()),
+            };
+            let r = self.line.change(&format!("configuration apply {} since {}{confirm}", p.display(), checksum(&text)));
             let _ = std::fs::remove_file(&p);
             match r {
                 Ok(_) => {
@@ -325,6 +343,8 @@ impl Store {
                     return Ok(());
                 }
                 Err(e) if e.contains(CHANGED) => {}
+                // By a user of the command line or another program.
+                Err(e) if e.starts_with("the configuration is locked by") => return Err(Refusal::new("in-use", "", e)),
                 Err(e) => return Err(failed(e)),
             }
         }

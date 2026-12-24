@@ -126,7 +126,7 @@ fn vrf_label() {
     send(&mut n, 2, V4Vpn, k.clone(), 55, Some("rt=65000:100"));
     n.e.handle(Event::Rib(RibEvent::NextHop(rib_api::NextHopStatus {
         vrf: VrfId::DEFAULT, addr: ip(2), reachable: true, connected: false, metric: 10, ifindexes: vec![3], color: 0,
-        labels: rib_api::Labels::new(&[900]).unwrap(), nexthops: vec![], distance: 110, prefix: None,
+        labels: rib_api::Labels::new(&[900]).unwrap(), nexthops: vec![], distance: 110, prefix: None, gateways: vec![], learned: None,
     })));
     n.run();
     assert_eq!(m.get(7, "10.9.0.0/16"), "10.0.0.2@0/[55] [200/0] recursive");
@@ -162,14 +162,14 @@ fn vpn_label_is_swapped_between_domains() {
     link(&mut n, 3, "eth0", &[], true);
     n.e.handle(Event::Rib(RibEvent::NextHop(rib_api::NextHopStatus {
         vrf: VrfId::DEFAULT, addr: ip(11), reachable: true, connected: true, metric: 0, ifindexes: vec![3], color: 0,
-        labels: Default::default(), nexthops: vec![], distance: 0, prefix: None,
+        labels: Default::default(), nexthops: vec![], distance: 0, prefix: None, gateways: vec![], learned: None,
     })));
     give(&mut n, 300, 64);
     let k = vpn_key("65009:1".parse().unwrap(), &"10.9.0.0/16".parse().unwrap());
     send(&mut n, 11, V4Vpn, k, 55, Some("rt=65000:100"));
     n.e.handle(Event::Rib(RibEvent::NextHop(rib_api::NextHopStatus {
         vrf: VrfId::DEFAULT, addr: ip(11), reachable: true, connected: true, metric: 0, ifindexes: vec![3], color: 0,
-        labels: Default::default(), nexthops: vec![], distance: 0, prefix: None,
+        labels: Default::default(), nexthops: vec![], distance: 0, prefix: None, gateways: vec![], learned: None,
     })));
     n.run();
     assert_eq!(m.label(300), "10.0.0.11/[55]");
@@ -187,6 +187,36 @@ fn suppressed_routes_are_not_exported() {
     assert_eq!(n.sims[&2].adj.len(), 1);
     n.conf("router bgp 65000 vrf RED\n address-family ipv4 unicast\n no aggregate-address 10.0.0.0/8 summary-only");
     assert!(n.sims[&2].adj.keys().all(|k| k.contains("10.1.0.0/16")) && n.sims[&2].adj.len() == 1, "{:?}", n.sims[&2].adj);
+    n.finish();
+}
+
+/// `mpls label bind`
+#[test]
+fn labels_from_the_configuration() {
+    let (mut n, m) = start(&[11, 12], &labeled(&[11, 12]));
+    let p: Prefix = P.parse().unwrap();
+    let bind = |n: &mut Net, l: &[u32]| {
+        let all = l.iter().map(|l| (P.parse().unwrap(), *l)).collect();
+        n.e.handle(Event::Rib(RibEvent::LabelBindings(all)));
+        n.run();
+    };
+    bind(&mut n, &[100]);
+    send(&mut n, 11, V4Labeled, p.key(), 77, Some(""));
+    nh(&mut n, 0, 11, true, true, 0);
+    // Without asking for labels.
+    assert!(m.ranges.lock().unwrap().is_empty());
+    assert_eq!((m.label(100).as_str(), only(&n, 12).as_str()), ("10.0.0.11/[77]", "nh=10.0.0.1 path=65000,65011 label=100"));
+    bind(&mut n, &[101]);
+    assert_eq!((m.label(100).as_str(), m.label(101).as_str(), only(&n, 12).as_str()), ("-", "10.0.0.11/[77]", "nh=10.0.0.1 path=65000,65011 label=101"));
+    // A null label has no entry in the label table.
+    bind(&mut n, &[3]);
+    assert_eq!((m.label(101).as_str(), m.label(3).as_str(), only(&n, 12).as_str()), ("-", "-", "nh=10.0.0.1 path=65000,65011 label=3"));
+    // No longer: one from the pool.
+    bind(&mut n, &[]);
+    give(&mut n, 5000, 64);
+    assert_eq!((m.label(5000).as_str(), only(&n, 12).as_str()), ("10.0.0.11/[77]", "nh=10.0.0.1 path=65000,65011 label=5000"));
+    bind(&mut n, &[100]);
+    assert_eq!((m.label(5000).as_str(), m.label(100).as_str()), ("-", "10.0.0.11/[77]"));
     n.finish();
 }
 
@@ -280,7 +310,7 @@ fn srv6_import_encapsulates() {
     let reach = |n: &mut Net, reachable| {
         n.e.handle(Event::Rib(RibEvent::NextHop(rib_api::NextHopStatus {
             vrf: VrfId::DEFAULT, addr: sid, reachable, connected: false, metric: 10, ifindexes: vec![3], color: 0,
-            labels: Default::default(), nexthops: vec![], distance: 110, prefix: None,
+            labels: Default::default(), nexthops: vec![], distance: 110, prefix: None, gateways: vec![], learned: None,
         })));
         n.run();
     };

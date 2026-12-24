@@ -188,6 +188,16 @@ impl Engine {
         v.into_iter().map(|x| x.1).collect()
     }
 
+    /// What a route map for a copied route sees: it is still that of its neighbour.
+    /// `asn` is that of the instance to which the map belongs.
+    pub(super) fn copy_ctx(&self, f: Family, k: KeyRef<'_>, src: PeerId, a: &Attrs, asn: u32) -> RmCtx {
+        let known = src != LOCAL && self.peers[src as usize].is_some();
+        let mut c = if known { self.rm_ctx(src, f, k, a) } else { RmCtx { local_as: asn, ..Default::default() } };
+        c.asn = asn;
+        c.set_key(f, k);
+        c
+    }
+
     /// Copy routes of a VRF table to the VPN table.
     pub(super) fn leak_export(&mut self, i: usize, f: Family, dests: &[DestId]) {
         let Some(j) = self.default_inst() else { return };
@@ -219,25 +229,27 @@ impl Engine {
                 let mut a = self.store.get(b.attr).attrs.clone();
                 a.ecomm = attr::canon_list(&[&a.ecomm[..], &l.export.concat()].concat(), 8);
                 a.weight = 0;
+                if let Some(m) = &v.rmap_export {
+                    let mut c = self.copy_ctx(f, p.key().as_ref(), b.peer, &a, self.insts[i].conf.asn);
+                    c.source_vrf = self.vrf_name(a.scope);
+                    if b.peer == LOCAL && b.path_id == PID_REDIST {
+                        c.proto = Some(local::proto_name(&self.insts[i], Some(p)));
+                    }
+                    let nh = a.nexthop;
+                    let ok = self.conf.policies.run(m, &mut a, &mut c);
+                    dbg_log!(debug::VPN_MAP, "vpn: route-map {m} for {p}: {}", if ok { "permit" } else { "deny" });
+                    if !ok {
+                        continue;
+                    }
+                    // Not decided here but by `nexthop vpn export`, as in FRR.
+                    a.nexthop = nh;
+                }
                 if a.has_community(attr::C_ACCEPT_OWN) {
                     a.set_communities(a.communities().filter(|c| *c != attr::C_ACCEPT_OWN).collect());
                 }
-                a.flags |= attr::F_SELF;
-                if let Some(n) = v.nexthop {
-                    a.nexthop = n;
-                    a.flags &= !attr::F_SELF;
-                }
-                if let Some(m) = &v.rmap_export {
-                    let mut c = RmCtx { prefix: Some(p), family: Some(f), asn: self.insts[0].conf.asn, source_vrf: self.vrf_name(a.scope), ..Default::default() };
-                    let nh = a.nexthop;
-                    let ok = self.conf.policies.run(m, &mut a, &mut c);
-            dbg_log!(debug::VPN_MAP, "vpn: route-map {m} for {p}: {}", if ok { "permit" } else { "deny" });
-            if !ok {
-                        continue;
-                    }
-                    if a.nexthop != nh {
-                        a.flags &= !attr::F_SELF;
-                    }
+                match v.nexthop {
+                    Some(n) => (a.nexthop, a.flags) = (n, a.flags & !attr::F_SELF),
+                    None => a.flags |= attr::F_SELF,
                 }
                 let from = Some((b.attr, b.peer));
                 // A label that only this VRF understands does not go further.
@@ -371,6 +383,8 @@ impl Engine {
             return None;
         }
         let me = &self.insts[x].conf;
+        // The VRF's AS where it differs, which helps to find loops.
+        let mut asn_before = None;
         if b.peer == LOCAL {
             // Hairpin through this router: no label, original next hop.
             if let Some((o, _)) = from {
@@ -385,9 +399,7 @@ impl Engine {
             let base = b.path_id & !(0x3f << NTH);
             if src.contains(&base) {
                 let asn = self.insts[(base - PID_EXPORT) as usize].conf.asn;
-                if asn != me.asn {
-                    a.as_path = Blob::new(&aspath::prepend(&a.as_path, asn, 1, aspath::SEQ));
-                }
+                asn_before = (asn != me.asn).then_some(asn);
             }
         } else if a.has_community(attr::C_ACCEPT_OWN) {
             // A route of ours that a reflector sent back with other targets.
@@ -416,15 +428,22 @@ impl Engine {
         }
         a.weight = 0;
         if let Some(m) = map {
-            let mut c = RmCtx { prefix: Some(p), family: Some(f), asn: self.insts[0].conf.asn, source_vrf: self.vrf_name(a.scope), ..Default::default() };
+            let mut c = self.copy_ctx(f, p.key().as_ref(), from.map_or(LOCAL, |o| o.1), &a, me.asn);
+            c.source_vrf = self.vrf_name(a.scope);
             let ok = self.conf.policies.run(m, &mut a, &mut c);
             dbg_log!(debug::VPN_MAP, "vpn: route-map {m} for {p}: {}", if ok { "permit" } else { "deny" });
             if !ok {
                 return None;
             }
+            if c.nh_mode == crate::policy::NhMode::Explicit {
+                a.edit_extra(|x| x.chosen_nh = true);
+            }
             if c.accept_gre {
                 a.flags |= attr::F_GRE;
             }
+        }
+        if let Some(asn) = asn_before {
+            a.as_path = Blob::new(&aspath::prepend(&a.as_path, asn, 1, aspath::SEQ));
         }
         Some(a)
     }
@@ -627,7 +646,7 @@ impl Engine {
     /// `network P rd RD label N` of the VPN families.
     fn vpn_networks(&mut self, j: usize, f: Family) {
         for n in self.insts[j].conf.af[f as usize].vpn_networks.clone() {
-            let Some(mut a) = self.local_attrs(j, f, n.prefix, 0, Some(0), &n.route_map, "static") else { continue };
+            let Some(mut a) = self.local_attrs(j, f, n.prefix, Attrs { origin: 0, ..Default::default() }, &n.route_map, "system") else { continue };
             a.label = labels::field(n.label);
             a.scope = j as u16;
             self.place_copies(j, f, vpn_key(n.rd, &n.prefix).as_ref(), PID_VPN_NETWORK, vec![Copied { attrs: a, from: None }]);

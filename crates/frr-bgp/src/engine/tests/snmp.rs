@@ -119,3 +119,12 @@ fn l3vpn_mib() {
     assert_eq!(t[0].oid, [VPN, &[0, 1]].concat());
     assert_eq!(t[0].objects[0].0, [VPN, &[1, 2, 1, 1, 5, 82, 69, 68, 0, 0, 0, 5]].concat());
 }
+
+/// Numbers with 32 bits do not fit into the BGP4-MIB.
+#[test]
+fn long_as_numbers() {
+    let mut n = Net::new(None, "router bgp 4200000000\n bgp router-id 10.0.0.1\n neighbor 10.0.0.11 remote-as 65011\n neighbor 10.0.0.13 remote-as 4200000013\n");
+    n.run();
+    let w = walk(&n, BGP4);
+    assert_eq!([&w["2.0"], &w["3.1.9.10.0.0.11"], &w["3.1.9.10.0.0.13"]], [23456, 65011, 23456].map(Value::Integer).each_ref());
+}

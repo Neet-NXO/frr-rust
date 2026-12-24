@@ -6,8 +6,8 @@ use crate::debug::Debug;
 use crate::engine::*;
 use crate::io::{IoRef, Kern, Shared, Source};
 use crate::kernel::{MRoute, Upcall};
-use bfd_api::{Bfd, BfdEvent};
-use module_api::{debug, warn, CmdError, Command, ConfigLine, Context, Instance, Module, Stop};
+use bfd_api::{Bfd, BfdEvent, SessionState};
+use module_api::{debug, warn, CmdError, Command, ConfigLine, Context, Demand, Instance, Module, Stop};
 use proto_rt::sock::strip_ipv4;
 use proto_rt::{Handle, Ifaces, Lazy, Protocol, Watch};
 use rib_api::{InterfaceInfo, NextHopStatus, Prefix, Proto, RibEvent, VrfId};
@@ -85,7 +85,7 @@ pub struct Pim<const V6: bool> {
     pub started: Instant,
     /// Of the tunnels, which are in the default VRF.
     vxlan: BTreeSet<(IpAddr, IpAddr)>,
-    seed: u64,
+    seeds: proto_rt::Rng,
     buf: Vec<u8>,
     me: Handle<Input>,
     _bfd: module_api::Subscription,
@@ -112,11 +112,16 @@ impl<const V6: bool> Pim<V6> {
             let Some(id) = id else { return };
             let table = if id == VrfId::DEFAULT { None } else { table };
             let kern = Rc::new(RefCell::new(Kern::new(self.shared.clone(), id, name.into(), table)));
-            self.seed = self.seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
             let lists = Lists { v6: V6, f: self.filters.clone() };
-            let mut e = Engine::new(V6, self.seed, Box::new(IoRef(kern.clone())), Box::new(lists));
+            let mut e = Engine::new(V6, self.seeds.u64(), Box::new(IoRef(kern.clone())), Box::new(lists));
             e.now = self.ms(Instant::now());
             e.configure(self.conf.effective(name));
+            let (pair, peers) = {
+                let m = self.shared.mlag.borrow();
+                (m.pair(), m.peers.iter().filter(|x| x.0 .0 == name).map(|(k, c)| (k.1, k.2, *c)).collect::<Vec<_>>())
+            };
+            e.mlag_pair(pair);
+            peers.into_iter().for_each(|(s, g, c)| e.mlag_peer(s, g, Some(c)));
             self.vrfs.insert(name.into(), Vrf { e, kern, id, cleared: Default::default() });
             let ifs: Vec<u32> = self.ifaces.ifs.values().filter(|i| i.vrf == id).map(|i| i.ifindex).collect();
             ifs.into_iter().for_each(|i| self.sync_link(i));
@@ -132,6 +137,37 @@ impl<const V6: bool> Pim<V6> {
             v.e.vxlan_groups(&l);
         }
         self.vxlan = l;
+    }
+
+    /// Connect to the daemon that looks after an MLAG pair while there is a use for it.
+    fn sync_mlag(&mut self, now: Instant) {
+        if V6 {
+            return;
+        }
+        let want = !self.vxlan.is_empty() || self.conf.ifs.values().any(|c| c.active_active && c.pim);
+        let s = self.shared.clone();
+        let changed = s.mlag.borrow_mut().want(want, || s.token(), now);
+        if changed {
+            self.mlag_news(None);
+        }
+    }
+
+    /// Pass on what the daemon has said. `lost`: why there is no daemon any more.
+    fn mlag_news(&mut self, lost: Option<String>) {
+        let (pair, news, connected) = {
+            let mut m = self.shared.mlag.borrow_mut();
+            (m.pair(), m.news(), m.connected())
+        };
+        if self.shared.debug.get().has(Debug::MLAG) {
+            debug!("MLAG daemon: {}{}, {} changed entries of the other router", if connected { format!("{pair:?}") } else { "none".into() }, lost.map_or(String::new(), |e| format!(" ({e})")), news.len());
+        }
+        self.vrfs.values_mut().for_each(|v| v.e.mlag_pair(pair.clone()));
+        for ((vrf, s, g), cost) in news {
+            if let Some(v) = self.vrfs.get_mut(&vrf) {
+                v.e.mlag_peer(s, g, cost);
+            }
+        }
+        self.vrfs.values_mut().for_each(Self::after);
     }
 
     /// Tell the engine of an interface's VRF about it, and all others that it is gone.
@@ -201,7 +237,15 @@ impl<const V6: bool> Pim<V6> {
                         Some(Upcall::NoCache { vif, source, group }) => v.e.no_cache(vif, source, group),
                         Some(Upcall::WrongVif { vif, source, group }) => v.e.wrong_vif(vif, source, group),
                         Some(Upcall::Whole(p)) => v.e.whole_packet(p),
-                        Some(Upcall::Packet) => gm(v, router_alert(header)),
+                        Some(Upcall::Packet) => {
+                            let alert = router_alert(header);
+                            if let (IpAddr::V4(d), true) = (dst, alert) {
+                                if v.kern.borrow().forward(p, d) {
+                                    continue;
+                                }
+                            }
+                            gm(v, alert);
+                        }
                         None => {}
                     }
                 }
@@ -282,6 +326,8 @@ fn route_of(n: &NextHopStatus) -> Route {
         distance: n.distance,
         metric: n.metric,
         prefix_len: n.prefix.map_or(0, |p| p.len()),
+        gateways: n.gateways.clone(),
+        learned: n.learned.map(|l| (l.from, l.asn)),
     }
 }
 
@@ -293,16 +339,17 @@ impl<const V6: bool> Protocol for Pim<V6> {
     fn wants(line: &ConfigLine) -> bool {
         cli::wants(V6, line)
     }
+    fn runs(line: &ConfigLine) -> bool {
+        cli::runs(V6, line)
+    }
 
     fn new(ctx: Context, me: Handle<Input>) -> io::Result<Self> {
         let rib = ctx.connect_rib(Proto::SrTe, me.rib_sink()).map_err(io::Error::other)?;
-        rib.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, vxlan_groups: !V6, ..Default::default() }).map_err(io::Error::other)?;
+        rib.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, vxlan_groups: !V6, multicast_table: true, ..Default::default() }).map_err(io::Error::other)?;
         let h = me.clone();
         let bfd = ctx.services().watch::<dyn Bfd>(move |b| {
             h.send(Input::Bfd(b));
         });
-        let mut seed = [0u8; 8];
-        unsafe { libc::getrandom(seed.as_mut_ptr() as *mut _, 8, 0) };
         let now = Instant::now();
         Ok(Pim {
             shared: Rc::new(Shared::new(V6, rib)),
@@ -316,7 +363,7 @@ impl<const V6: bool> Protocol for Pim<V6> {
             epoch: now,
             started: now,
             vxlan: BTreeSet::new(),
-            seed: u64::from_ne_bytes(seed),
+            seeds: proto_rt::Rng::from_system(),
             buf: vec![0; 1 << 16],
             me,
             _bfd: bfd,
@@ -351,6 +398,30 @@ impl<const V6: bool> Protocol for Pim<V6> {
                     v.e.advance(t);
                 }
                 self.sync_vxlan();
+                self.sync_mlag(now);
+            }
+            RibEvent::MulticastTable(on) => {
+                let on = on[V6 as usize];
+                if self.shared.multicast.replace(on) == on {
+                    return;
+                }
+                let shared = self.shared.clone();
+                if let Some(v) = self.vrf_by_id(VrfId::DEFAULT) {
+                    v.e.tracked().filter(|t| !crate::engine::is_link_local(t.0)).for_each(|t| shared.follow_multicast(*t.0, on));
+                    if !on {
+                        v.e.advance(t);
+                        v.e.no_multicast_routes();
+                        v.e.settle();
+                    }
+                }
+            }
+            RibEvent::NextHop(n) if n.vrf == VrfId::MULTICAST => {
+                let on = self.shared.multicast.get();
+                if let Some(v) = self.vrf_by_id(VrfId::DEFAULT).filter(|_| on) {
+                    v.e.advance(t);
+                    v.e.multicast_route(n.addr, route_of(&n));
+                    v.e.settle();
+                }
             }
             RibEvent::NextHop(n) => {
                 if let Some(v) = self.vrf_by_id(n.vrf) {
@@ -371,26 +442,49 @@ impl<const V6: bool> Protocol for Pim<V6> {
                 let c = b.and_then(|b| b.connect(Self::NAME, Box::new(move |e| {
                     me.send(Input::Session(e));
                 })).ok());
+                let t = self.ms(now);
+                let on = c.is_some();
+                // Before the new sessions say that they are down.
+                for v in self.vrfs.values_mut().filter(|_| on) {
+                    v.e.advance(t);
+                    v.e.paths_restart();
+                }
                 self.shared.bfd.borrow_mut().connect(c);
             }
-            Input::Session(e) if e.failed() => {
+            Input::Session(e) => {
                 let t = self.ms(now);
-                if let Some(v) = self.vrf_by_id(e.key.vrf) {
+                let k = e.key;
+                if let Some(v) = self.vrf_by_id(k.vrf) {
                     v.e.advance(t);
-                    v.e.bfd_down(e.key.ifindex, e.key.peer);
+                    if e.failed() && !k.multihop {
+                        v.e.bfd_down(k.ifindex, k.peer);
+                    }
+                    if let Some(local) = k.local {
+                        let up = match e.state {
+                            SessionState::Up => Some(true),
+                            SessionState::AdminDown => None,
+                            _ => Some(false),
+                        };
+                        v.e.path_event(&Path { gateway: k.peer, local, ifindex: k.ifindex }, up, e.previous == SessionState::AdminDown);
+                    }
                     Self::after(v);
                 }
             }
-            Input::Session(_) => {}
         }
     }
 
     fn watches(&self, out: &mut Vec<Watch>) {
         self.vrfs.values().for_each(|v| v.kern.borrow().watches(out));
+        out.extend(self.shared.mlag.borrow().watch().map(|(fd, token, write)| Watch { fd, token, write }));
     }
 
     fn ready(&mut self, token: u64, now: Instant) {
         let t = self.ms(now);
+        if self.shared.mlag.borrow().watch().is_some_and(|w| w.1 == token) {
+            self.vrfs.values_mut().for_each(|v| v.e.advance(t));
+            let r = self.shared.mlag.borrow_mut().ready(now);
+            return self.mlag_news(r.err());
+        }
         for v in self.vrfs.values_mut() {
             let Some(s) = v.kern.borrow().source(token) else { continue };
             v.e.advance(t);
@@ -414,14 +508,20 @@ impl<const V6: bool> Protocol for Pim<V6> {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        let t = self.vrfs.values().filter_map(|v| v.e.deadline()).min()?;
-        Some(self.epoch + Duration::from_millis(t.saturating_sub(1)))
+        let t = self.vrfs.values().filter_map(|v| v.e.deadline()).min();
+        let t = t.map(|t| self.epoch + Duration::from_millis(t.saturating_sub(1)));
+        t.into_iter().chain(self.shared.mlag.borrow().deadline()).min()
     }
     fn tick(&mut self, now: Instant) {
         let t = self.ms(now);
         for v in self.vrfs.values_mut().filter(|v| v.e.deadline().is_some_and(|d| d <= t)) {
             v.e.advance(t);
             Self::after(v);
+        }
+        let s = self.shared.clone();
+        let connected = s.mlag.borrow_mut().tick(|| s.token(), now);
+        if connected {
+            self.mlag_news(None);
         }
     }
 
@@ -471,6 +571,7 @@ impl<const V6: bool> Protocol for Pim<V6> {
                 self.sync_vrf(&vrf);
             }
         }
+        self.sync_mlag(now);
         if std::mem::take(&mut self.filters_changed) {
             self.vrfs.values_mut().for_each(|v| v.e.filters_changed());
         }
@@ -510,6 +611,12 @@ impl<const V6: bool> Module for PimModule<V6> {
     }
     fn commands(&self) -> &'static [Command] {
         Pim::<V6>::COMMANDS
+    }
+    fn demand(&self) -> Option<Demand> {
+        Some(proto_rt::demand::<Pim<V6>>())
+    }
+    fn idle_command(&self, line: &str) -> Result<String, CmdError> {
+        Pim::<V6>::idle_command(line)
     }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
         Ok(Arc::new(Waiting::<V6> { lazy: Lazy::new(ctx), filters: Mutex::default() }))

@@ -340,7 +340,7 @@ impl Config {
                 let preference: u32 = parse(last.get(2).ok_or(CmdError::Unknown)?, "preference")?;
                 match p.candidates.get_mut(&preference) {
                     Some(Candidate { path: Path::Dynamic(c), .. }) => constrain(c, no, &w),
-                    _ => Err("this candidate path does not exist any more".to_string().into()),
+                    _ => Err(module_api::absent("this candidate path does not exist any more")),
                 }
             }
             Section::Pcep => self.pcep(no, &w),

@@ -13,12 +13,10 @@
 //!   socket between. Events never block the RIB: they are queued for a slow
 //!   client, and one that is hopelessly behind is disconnected.
 
-use crate::wire::{dial, get_number, lock, put_message, put_number, read_message, wrong_data, Acceptor, Reader, ThreadStart, Wire, USE};
+use crate::wire::{dial, lock, put_message, read_message, wrong_data, Acceptor, ThreadStart, USE};
 use crate::*;
-use crate::{wire_enum, wire_struct};
 use std::io::{self, BufReader, Write};
 use std::net::Shutdown;
-use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -31,156 +29,9 @@ pub const CRASH_HOLD: Duration = Duration::from_secs(300);
 /// So many events, or routes in them, may wait for a client.
 const MAX_WAITING: usize = 20_000_000;
 
-// ---- encoding ----
+// ---- messages ----
 
-impl Wire for Proto {
-    fn put(&self, out: &mut Vec<u8>) {
-        out.push(*self as u8)
-    }
-    fn get(r: &mut Reader) -> Option<Proto> {
-        let n = r.byte()?;
-        Proto::ALL.into_iter().find(|p| *p as u8 == n)
-    }
-}
-
-impl Wire for VrfId {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.0.put(out)
-    }
-    fn get(r: &mut Reader) -> Option<VrfId> {
-        u32::get(r).map(VrfId)
-    }
-}
-
-impl Wire for Labels {
-    fn put(&self, out: &mut Vec<u8>) {
-        out.push(self.len);
-        self.as_slice().iter().for_each(|l| l.put(out));
-    }
-    fn get(r: &mut Reader) -> Option<Labels> {
-        Vec::get(r).and_then(|v: Vec<u32>| Labels::new(&v))
-    }
-}
-
-impl Wire for Segments {
-    fn put(&self, out: &mut Vec<u8>) {
-        out.push(self.reduced as u8);
-        out.push(self.len);
-        self.as_slice().iter().for_each(|s| s.put(out));
-    }
-    fn get(r: &mut Reader) -> Option<Segments> {
-        let reduced = u8::get(r)? != 0;
-        Vec::get(r).and_then(|v: Vec<Ipv6Addr>| Segments::new(&v)).map(|s| s.reduced(reduced))
-    }
-}
-
-/// Routes are what there is most of, so they take few bytes:
-/// flags, prefix length, the significant bytes of the prefix, and the number of
-/// the attributes unless they are those of the route before.
-const V6: u8 = 1;
-const WITHDRAW: u8 = 2;
-const SAME: u8 = 4;
-
-impl Wire for RouteBatch {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.vrf.put(out);
-        self.attrs.put(out);
-        put_number(self.ops.len() as u64, out);
-        out.reserve(self.ops.len() * 6);
-        let mut last = None;
-        for o in &self.ops {
-            let how = match o.attrs {
-                None => WITHDRAW,
-                Some(a) if last == Some(a) => SAME,
-                Some(_) => 0,
-            };
-            out.extend_from_slice(&[how | if o.prefix.is_ipv6() { V6 } else { 0 }, o.prefix.len()]);
-            wire::put_address(&o.prefix, out);
-            if let (Some(a), 0) = (o.attrs, how) {
-                a.0.put(out);
-                last = o.attrs;
-            }
-        }
-    }
-    fn get(r: &mut Reader) -> Option<RouteBatch> {
-        let vrf = Wire::get(r)?;
-        let attrs: Vec<RouteAttrs> = Wire::get(r)?;
-        let n = get_number(r)? as usize;
-        // At least two bytes each.
-        let mut ops = Vec::with_capacity(n.min(r.0.len() / 2));
-        let mut last = None;
-        for _ in 0..n {
-            let how = r.byte()?;
-            let len = r.byte()?;
-            let prefix = wire::get_address(how & V6 != 0, len, r)?;
-            let a = match how & !V6 {
-                WITHDRAW => None,
-                SAME => Some(last?),
-                0 => {
-                    let a = AttrsRef(u32::get(r)?);
-                    last = Some(a).filter(|a| a.index() < attrs.len());
-                    Some(last?)
-                }
-                _ => return None,
-            };
-            ops.push(RouteOp { prefix, attrs: a });
-        }
-        Some(RouteBatch { vrf, attrs, ops })
-    }
-}
-
-wire_struct! {
-    NextHop { gateway, ifindex, vrf, weight, onlink, blackhole, reject, encap, backup, color }
-    NextHopGroup { nexthops, recursive }
-    RouteAttrs { group, distance, metric, tag, src, mtu }
-    InterfaceInfo { ifindex, name, vrf, mtu, mac, admin_up, oper_up, kind, parent, speed, loopback, broadcast, pointopoint, multicast, addrs }
-    InterfaceAddr { addr, len, peer }
-    VrfInfo { id, name, table, router_id }
-    NextHopStatus { vrf, addr, color, reachable, connected, metric, ifindexes, labels, nexthops, distance, prefix }
-    FecLabel { gateway, ifindex, label }
-    VniInfo { vni, l3, up, vrf, local_vtep, svi, router_mac }
-    MacFlags { sticky, gateway, router }
-    LocalMac { vni, mac, ip, flags, seq, esi }
-    RemoteMac { dest, flags, seq }
-    SegmentInfo { esi, ifindex, up, df_preference, vnis }
-    Locator { name, prefix, block_len, node_len, func_len, usid, psp }
-    FlowActions { rate_bytes, rate_packets, redirect_vrf, redirect_to, set_dscp, continue_ }
-    FlowRule { ipv6, matches, actions, interfaces }
-    RedistributedRoute { prefix, proto, route }
-    StaticSid { sid, action, locator }
-    Subscription { interfaces, vrfs, redistribute, fib_results, evpn, locators, static_sids, vxlan_groups }
-}
-
-wire_enum! {
-    Encap { 0 => None, 1 => Mpls(l), 2 => Srv6(s), 3 => Vxlan { vni, router_mac } }
-    LabelAction { 0 => PopToVrf(v), 1 => Forward(g) }
-    MacDest { 0 => Vtep(a), 1 => Segment(e) }
-    SidAction { 0 => End, 1 => EndX { gateway, ifindex }, 2 => EndDt4(v), 3 => EndDt6(v), 4 => EndDt46(v) }
-    FlowMatch {
-        0 => Destination(p), 1 => Source(p), 2 => Protocol(r), 3 => Port(r), 4 => DestinationPort(r), 5 => SourcePort(r),
-        6 => IcmpType(r), 7 => IcmpCode(r), 8 => TcpFlags(f), 9 => Length(r), 10 => Dscp(r), 11 => Fragment(f),
-        12 => DestinationBits { mask, value }, 13 => SourceBits { mask, value }, 14 => FlowLabel(l),
-    }
-    FragmentKind { 0 => DontFragment, 1 => IsFragment, 2 => First, 3 => Last, 4 => NotFragment }
-    RibEvent {
-        0 => Interface(i), 1 => InterfaceGone { ifindex, name }, 2 => Vrf(v), 3 => VrfGone { id, name }, 4 => NextHop(n),
-        5 => Redistribute { vrf, routes }, 6 => FibResult { vrf, installed, failed }, 7 => Labels { start, size },
-        8 => LabelFailed { label, error }, 9 => SidFailed { sid, error }, 10 => Vni(v), 11 => VniGone { vni },
-        12 => LocalMac(m), 13 => LocalMacGone { vni, mac, ip }, 14 => Segment(s), 15 => SegmentGone { esi },
-        16 => Locator(l), 17 => LocatorGone { name }, 18 => RouterNeighbor { ifindex, addr, mac, up }, 19 => Closed,
-        20 => VxlanGroups(l), 21 => Policy { color, endpoint, up },
-        22 => StaticSid(s), 23 => StaticSidGone { sid },
-    }
-    Request {
-        0 => Bye, 1 => Hello(p), 2 => Submit(b), 3 => Subscribe(s), 4 => Track(v, a, c), 5 => Untrack(v, a, c), 6 => Flush(v),
-        7 => AllocateLabels(n), 8 => ReserveLabels(s, n), 9 => ReleaseLabels(s, n), 10 => SetLabels(l), 11 => SetFec(p, l),
-        12 => SetPolicy(c, e, p), 13 => HoldRoutes(t), 14 => Sweep, 15 => SetProtodown(i, d), 16 => SetFlood(n, a, o),
-        17 => SetRemoteMac(n, m, i, r), 18 => SetEsVteps(e, v), 19 => SetEsDf(e, d), 20 => SetSid(s, a), 21 => SetFlows(v, r),
-        22 => SetAdvertise(i, o),
-    }
-}
-
-#[derive(Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
 enum Request {
     /// The client was dropped, rather than lost.
     Bye,
@@ -372,8 +223,8 @@ impl Known {
 }
 
 fn hung_up(s: &UnixStream) -> bool {
-    let mut p = libc::pollfd { fd: s.as_raw_fd(), events: 0, revents: 0 };
-    unsafe { libc::poll(&mut p, 1, 0) > 0 && p.revents & libc::POLLHUP != 0 }
+    let mut p = [sys::pollfd { events: 0, ..sys::watch(s, false) }];
+    sys::poll(&mut p, Some(std::time::Duration::ZERO)) > 0 && p[0].revents & libc::POLLHUP != 0
 }
 
 /// Serve the RIB on `listener` until the result is dropped.
@@ -509,6 +360,7 @@ fn write_events(mut out: &UnixStream, rx: &Receiver<RibEvent>, waiting: &AtomicU
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::de::DeserializeOwned;
     use std::sync::mpsc::RecvTimeoutError;
 
     fn a(s: &str) -> IpAddr {
@@ -573,36 +425,36 @@ mod tests {
             RibEvent::NextHop(NextHopStatus {
                 vrf: VrfId(0), addr: a("1.1.1.1"), color: 1, reachable: true, connected: false, metric: 20, ifindexes: vec![1, 2], labels: Labels::new(&[3]).unwrap(),
                 nexthops: vec![NextHop::gateway(a("10.0.0.2"))], distance: 110, prefix: Some(p),
+                gateways: vec![a("10.0.0.3")], learned: Some(Learned { from: a("::3"), asn: u32::MAX }),
             }),
             RibEvent::Redistribute { vrf: VrfId(0), routes: vec![RedistributedRoute { prefix: p, proto: Proto::Kernel, route: None }] },
             RibEvent::FibResult { vrf: VrfId(0), installed: vec![p, "::/0".parse().unwrap()], failed: vec![] },
             RibEvent::Labels { start: 24000, size: 100 }, RibEvent::LabelFailed { label: 1, error: "no".into() },
             RibEvent::SidFailed { sid: "::1".parse().unwrap(), error: "no".into() },
-            RibEvent::Vni(VniInfo { vni: 100, l3: true, up: true, vrf: VrfId(2), local_vtep: None, svi: 7, router_mac: Some([1; 6]) }), RibEvent::VniGone { vni: 1 },
+            RibEvent::Vni(VniInfo { vni: 100, l3: true, up: true, vrf: VrfId(2), local_vtep: None, svi: 7, router_mac: Some([1; 6]), prefixes_only: true }), RibEvent::VniGone { vni: 1 },
             RibEvent::LocalMac(LocalMac { vni: 1, mac: [1; 6], ip: None, flags: MacFlags::default(), seq: 0, esi: Some([3; 10]) }),
             RibEvent::LocalMacGone { vni: 1, mac: [1; 6], ip: Some(a("::1")) },
-            RibEvent::Segment(SegmentInfo { esi: [1; 10], ifindex: 1, up: true, df_preference: 32767, vnis: vec![1, 2] }), RibEvent::SegmentGone { esi: [1; 10] },
+            RibEvent::Segment(SegmentInfo { esi: [1; 10], ifindex: 1, up: true, df_preference: 32767, vnis: vec![1, 2], bypass: true }), RibEvent::SegmentGone { esi: [1; 10] },
             RibEvent::Locator(Locator { name: "L".into(), prefix: "fc00:1::/32".parse().unwrap(), block_len: 24, node_len: 8, func_len: 16, usid: true, psp: true }),
             RibEvent::StaticSid(StaticSid { sid: "fc00::1".parse().unwrap(), action: SidAction::End, locator: None }), RibEvent::StaticSidGone { sid: "fc00::1".parse().unwrap() },
             RibEvent::LocatorGone { name: "L".into() }, RibEvent::RouterNeighbor { ifindex: 1, addr: "fe80::1".parse().unwrap(), mac: None, up: true }, RibEvent::Closed,
             RibEvent::Policy { color: 7, endpoint: a("::1"), up: true },
-            RibEvent::VxlanGroups(vec![(a("10.0.0.1"), a("239.1.1.1"))]),
+            RibEvent::VxlanGroups(vec![(a("10.0.0.1"), a("239.1.1.1"))]), RibEvent::MulticastTable([true, false]),
+            RibEvent::LabelBindings(vec![("10.0.0.0/8".parse().unwrap(), 100)]),
         ]
     }
 
     /// Everything survives, and nothing that is cut or changed leads to a panic.
-    fn check<T: Wire + PartialEq + std::fmt::Debug>(v: &T) {
+    fn check<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(v: &T) {
         let mut b = vec![];
-        v.put(&mut b);
-        let mut r = Reader(&b);
-        assert_eq!(T::get(&mut r).as_ref(), Some(v));
-        assert!(r.0.is_empty());
+        wire::put(v, &mut b);
+        assert_eq!(wire::get::<T>(&b).as_ref(), Some(v));
         for n in 0..b.len() {
-            assert_eq!(T::get(&mut Reader(&b[..n])), None, "{v:?} cut to {n} bytes");
+            assert_eq!(wire::get::<T>(&b[..n]), None, "{v:?} cut to {n} bytes");
             for x in [0, 1, 0x7f, 0xff] {
                 let mut c = b.clone();
                 c[n] = x;
-                T::get(&mut Reader(&c));
+                wire::get::<T>(&c);
             }
         }
     }
@@ -615,8 +467,8 @@ mod tests {
         let k = b.attrs(RouteAttrs::new(NextHopGroup::gateway(a("1.1.1.1")), 20));
         (0..1000).for_each(|i| b.add(Prefix::v4(i << 8, 24), k));
         let mut out = vec![];
-        b.put(&mut out);
-        assert!(out.len() < 5100, "{}", out.len());
+        wire::put(&b, &mut out);
+        assert!(out.len() < 8100, "{}", out.len());
     }
 
     /// Notes what it is asked to do, and answers each nexthop request.

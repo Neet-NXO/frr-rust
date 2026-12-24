@@ -38,7 +38,7 @@ pub fn sh(cmd: &str) -> Result<String, String> {
 /// False, with a note, if tests in namespaces cannot run here. Panics instead
 /// if FRR_TEST_ALL is set.
 pub fn available() -> bool {
-    let ok = unsafe { libc::geteuid() } == 0
+    let ok = rustix::process::geteuid().is_root()
         && sh("ip netns add frrt-probe-$$ && ip netns del frrt-probe-$$").is_ok();
     skip_unless(ok, "network namespaces")
 }
@@ -62,6 +62,12 @@ pub fn has_frr() -> bool {
         frr_prefix().join("sbin/zebra").exists(),
         "FRR in $FRR_PREFIX",
     )
+}
+
+/// In a machine without hardware support, which can take ten times as long as a real one
+/// (tools/vmroot.sh sets this). What has to be quick may then be slower.
+pub fn slow() -> bool {
+    std::env::var_os("FRR_TEST_SLOW").is_some_and(|v| !v.is_empty())
 }
 
 pub fn have(what: &str, ok: bool) -> bool {
@@ -119,9 +125,9 @@ impl Ns {
     pub fn run<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> T {
         let path = format!("/run/netns/{}", self.name);
         let t = std::thread::spawn(move || {
-            use std::os::fd::AsRawFd;
+            use std::os::fd::AsFd;
             let h = std::fs::File::open(path).unwrap();
-            assert_eq!(unsafe { libc::setns(h.as_raw_fd(), libc::CLONE_NEWNET) }, 0);
+            rustix::thread::move_into_link_name_space(h.as_fd(), Some(rustix::thread::LinkNameSpaceType::Network)).unwrap();
             f()
         });
         t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
@@ -302,9 +308,9 @@ fn inside<T: Send>(ns: &str, f: impl FnOnce() -> T + Send) -> T {
     let path = format!("/run/netns/{ns}");
     std::thread::scope(|s| {
         let t = s.spawn(move || {
-            use std::os::fd::AsRawFd;
+            use std::os::fd::AsFd;
             let h = std::fs::File::open(path).unwrap();
-            assert_eq!(unsafe { libc::setns(h.as_raw_fd(), libc::CLONE_NEWNET) }, 0);
+            rustix::thread::move_into_link_name_space(h.as_fd(), Some(rustix::thread::LinkNameSpaceType::Network)).unwrap();
             f()
         });
         t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
@@ -396,7 +402,7 @@ impl Host {
             match inside(&self.ns, || m.command(line, &mut out)) {
                 Ok(()) => return Ok(String::from_utf8(out).unwrap()),
                 Err(CmdError::Unknown) => {}
-                Err(CmdError::Failed(e)) => return Err(e),
+                Err(CmdError::Failed(e) | CmdError::Absent(e)) => return Err(e),
             }
         }
         Err("Unknown command".into())

@@ -18,6 +18,10 @@ pub trait Protocol: Clone + Send + Sync + 'static {
     fn schema(&self) -> &'static Schema;
     /// Is this line, or the section it opens, for us?
     fn ours(&self, l: &ConfigLine) -> bool;
+    /// A statement as it is written today, if this is an old form.
+    fn modern(&self, _: &ConfigLine) -> Option<String> {
+        None
+    }
     /// What is wrong goes to `bad`, as "where: what".
     fn compile(&self, t: &Tree, filters: &Arc<Filters>, bad: &mut Vec<String>) -> Vec<Self::Conf>;
     fn make(&self, ctx: &Context, h: Handle<Self::Proc>) -> io::Result<Self::Proc>;
@@ -116,6 +120,8 @@ impl<P: Protocol> Instance for Inst<P> {
         let mut out: Vec<Result<(), CmdError>> = lines
             .iter()
             .map(|l| {
+                let new = self.p.modern(l).map(|line| ConfigLine { line, ..l.clone() });
+                let l = new.as_ref().unwrap_or(l);
                 match filters.configure(l) {
                     Err(CmdError::Unknown) => {}
                     r => return r,
@@ -222,11 +228,11 @@ impl BfdSessions {
         }
     }
 
-    /// The service has come or gone. `down` gets the sessions that fail.
-    pub fn service(&mut self, name: &str, b: Option<Arc<dyn Bfd>>, down: impl Fn(SessionKey) + Send + Sync + 'static) {
+    /// The service has come or gone. `tell` gets the sessions that fail (`false`) or come up.
+    pub fn service(&mut self, name: &str, b: Option<Arc<dyn Bfd>>, tell: impl Fn(SessionKey, bool) + Send + Sync + 'static) {
         let sink = move |ev: BfdEvent| {
-            if ev.failed() {
-                down(ev.key);
+            if ev.failed() || ev.state == bfd_api::SessionState::Up && ev.previous != ev.state {
+                tell(ev.key, !ev.failed());
             }
         };
         self.client = b.and_then(|b| b.connect(name, Box::new(sink)).ok());

@@ -241,9 +241,7 @@ impl Commander {
 fn local_interfaces() -> Vec<rib_api::InterfaceInfo> {
     let mut out: std::collections::BTreeMap<u32, rib_api::InterfaceInfo> = Default::default();
     for (name, addr, len) in session::interface_addrs() {
-        let Ok(c) = std::ffi::CString::new(name.clone()) else { continue };
-        // SAFETY: a valid C string.
-        let ifindex = unsafe { libc::if_nametoindex(c.as_ptr()) };
+        let ifindex = nix::net::if_::if_nametoindex(&*name).unwrap_or(0);
         let i = out.entry(ifindex).or_insert_with(|| rib_api::InterfaceInfo {
             ifindex,
             loopback: name == "lo",

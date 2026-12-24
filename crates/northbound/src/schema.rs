@@ -83,11 +83,6 @@ pub struct Schema {
     pub root: Node,
 }
 
-// SAFETY: the context is not changed after loading, and libyang allows any number of
-// threads to read it.
-unsafe impl Send for Schema {}
-unsafe impl Sync for Schema {}
-
 impl Schema {
     pub fn module_by_namespace(&self, ns: &str) -> Option<SchemaModule<'static>> {
         self.context.get_module_implemented_ns(ns)

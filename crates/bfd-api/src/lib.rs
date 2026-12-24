@@ -28,12 +28,13 @@
 
 pub mod ipc;
 
+use serde::{Deserialize, Serialize};
 use rib_api::VrfId;
 use std::fmt;
 use std::net::IpAddr;
 
 /// Identifies a session. Equal keys mean the same session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SessionKey {
     pub peer: IpAddr,
     /// Source address of our packets. `None`: the kernel chooses. Required for
@@ -97,7 +98,7 @@ impl fmt::Display for SessionKey {
 ///
 /// If the operator configured the same session under `bfd`, that wins. If
 /// several protocols disagree, the fastest intervals and the lowest TTL are used.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionParams {
     /// Name of a profile in the `bfd` configuration. It need not exist yet.
     pub profile: Option<String>,
@@ -128,7 +129,7 @@ impl SessionParams {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum SessionState {
     /// Disabled by the administrator, here or at the neighbor.
@@ -150,7 +151,7 @@ impl fmt::Display for SessionState {
 }
 
 /// Why a session last went down (RFC 5880, 4.1).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Diag {
     #[default]
@@ -205,7 +206,7 @@ impl fmt::Display for Diag {
 
 /// Sent once after `register` with the current state, then at every change
 /// between `Up`, `Down` and `AdminDown`. `Init` is reported as `Down`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BfdEvent {
     pub key: SessionKey,
     pub state: SessionState,

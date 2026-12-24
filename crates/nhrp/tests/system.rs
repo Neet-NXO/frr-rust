@@ -45,8 +45,9 @@ fn ping(n: &Ns, from: u8, to: &str) -> bool {
     n.try_sh(&format!("ping -c1 -W1 -I 192.168.{from}.1 {to}")).is_ok()
 }
 
-/// Between the LANs, first by the hub, then without it.
-fn shortcut_works(net: &Ns, [_, a, b]: &[Ns; 3]) {
+/// Between the LANs, first by the hub, then without it. `frr`: which spokes are FRR,
+/// which loses its shortcuts for a moment from time to time.
+fn shortcut_works(net: &Ns, [_, a, b]: &[Ns; 3], frr: [bool; 2]) {
     eventually("ping by the hub", 20, || ping(a, 2, "192.168.3.1"));
     // FRR also has a route to the very address, without a gateway.
     let direct = |n: &Ns, r: u8| {
@@ -60,13 +61,21 @@ fn shortcut_works(net: &Ns, [_, a, b]: &[Ns; 3]) {
     assert!(a.ip("neigh show dev dm0").contains("10.255.0.3 lladdr 192.0.2.3"), "{}", a.ip("neigh show dev dm0"));
     // Traffic keeps it alive for longer than the hold time.
     for i in 0..25 {
+        assert!((frr[0] || direct(a, 3)) && (frr[1] || direct(b, 2)), "after {i} s:\n{}{}", a.ip("route"), b.ip("route"));
         assert!(ping(a, 2, "192.168.3.1") && ping(b, 3, "192.168.2.1"), "after {i} s");
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
-    assert!(direct(a, 3) && direct(b, 2));
-    net.ip("link set port1 down");
-    assert!(ping(a, 2, "192.168.3.1") && ping(b, 3, "192.168.2.1"));
-    net.ip("link set port1 up");
+    assert!((frr[0] || direct(a, 3)) && (frr[1] || direct(b, 2)));
+    let without_hub = || {
+        net.ip("link set port1 down");
+        let ok = ping(a, 2, "192.168.3.1") && ping(b, 3, "192.168.2.1");
+        net.ip("link set port1 up");
+        ok
+    };
+    if frr == [false; 2] {
+        return assert!(without_hub());
+    }
+    eventually("ping without the hub", 30, || ping(a, 2, "192.168.3.1") && ping(b, 3, "192.168.2.1") && direct(a, 3) && direct(b, 2) && without_hub());
 }
 
 #[test]
@@ -91,7 +100,7 @@ fn between_ourselves() {
         let t = n.sh("iptables -t mangle -nvxL PREROUTING");
         assert!(t.lines().any(|l| l.contains("224.0.0.5") && l.split_whitespace().next() == Some("3")), "{t}");
     }
-    shortcut_works(&net, &all);
+    shortcut_works(&net, &all, [false; 2]);
     assert!(a.show("show ip nhrp shortcut").contains("192.168.3.0/24"));
     // The kernel goes back and forth on whether the neighbor is reachable.
     eventually("the shortcut is in use", 15, || {
@@ -124,7 +133,7 @@ fn hub_of_frr() {
         let t = f.vtysh(&["show ip nhrp cache"]);
         t.contains("10.255.0.2") && t.contains("10.255.0.3")
     });
-    shortcut_works(&net, &all);
+    shortcut_works(&net, &all, [false; 2]);
 }
 
 #[test]
@@ -141,7 +150,7 @@ fn spokes_of_frr() {
         t.contains("10.255.0.2") && t.contains("10.255.0.3")
     });
     // One spoke is FRR, the other one is ours.
-    shortcut_works(&net, &all);
+    shortcut_works(&net, &all, [true, false]);
     drop(b);
     let c = Frr::start(&all[2], &["nhrpd"], SPOKE);
     eventually("both are FRR", 20, || ping(&all[1], 2, "192.168.3.1"));
@@ -183,8 +192,8 @@ fn ipsec_and_events() {
     let dir = std::env::temp_dir().join(format!("nhrp-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (vici, events) = (dir.join("vici").display().to_string(), dir.join("events").display().to_string());
-    // SAFETY: no other test reads the environment for this.
-    unsafe { std::env::set_var("FRR_VICI_SOCKET", &vici) };
+    // No other test needs it.
+    nhrp::manager::VICI_SOCKET.set(vici.clone()).unwrap();
     let (mut v, mut e) = (Server::new(&vici), Server::new(&events));
     let _h = Host::start(&all[0], MODULES, HUB);
     let conf = SPOKE.replace(" tunnel source", " tunnel protection vici profile dmvpn\n tunnel source");

@@ -53,6 +53,8 @@ pub const T_GLOBAL6: u8 = 233;
 pub const T_IP_MT: u8 = 235;
 pub const T_IP6: u8 = 236;
 pub const T_IP6_MT: u8 = 237;
+/// Links to other systems (RFC 9346).
+pub const T_INTER_AS: u8 = 141;
 pub const T_THREEWAY: u8 = 240;
 pub const T_CAP: u8 = 242;
 
@@ -278,6 +280,44 @@ pub fn is_reach<'a>(t: u8, v: &'a [u8], mut f: impl FnMut(IsReach<'a>)) -> Optio
         _ => {}
     }
     Some(())
+}
+
+/// An entry about a link to another system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InterAs<'a> {
+    /// Of the router here.
+    pub router: Ipv4Addr,
+    pub metric: u32,
+    /// For the whole domain, not only for the area.
+    pub domain: bool,
+    /// Comes from level 2.
+    pub down: bool,
+    pub subs: &'a [u8],
+}
+
+/// Those in the TLVs of one LSP, or of several.
+pub fn inter_as<'a>(tlvs: impl Iterator<Item = (u8, &'a [u8])>, mut f: impl FnMut(InterAs<'a>)) {
+    for (_, v) in tlvs.filter(|t| t.0 == T_INTER_AS) {
+        let mut r = Rd(v);
+        while let (Some(router), Some(metric), Some(flags)) = (r.u32(), r.u24(), r.u8()) {
+            let Some(subs) = r.u8().and_then(|n| r.take(n as usize)) else { break };
+            // RFC 9346, 3.4.4
+            if router != 0 || Tlvs(subs).of(45).next().is_some() {
+                f(InterAs { router: router.into(), metric, domain: flags & 0x80 != 0, down: flags & 0x40 != 0, subs });
+            }
+        }
+    }
+}
+
+impl InterAs<'_> {
+    pub fn entry(&self) -> Vec<u8> {
+        let mut b = self.router.octets().to_vec();
+        b.p24(self.metric);
+        b.p8((self.domain as u8) << 7 | (self.down as u8) << 6);
+        b.p8(self.subs.len() as u8);
+        b.put(self.subs);
+        b
+    }
 }
 
 pub fn ip_reach<'a>(t: u8, v: &'a [u8], mut f: impl FnMut(IpReach<'a>)) -> Option<()> {
@@ -556,7 +596,7 @@ impl Password {
     /// Fills in the digest over the finished PDU.
     pub fn seal(&self, b: &mut [u8], at: usize) {
         if let Password::Md5(k) = self {
-            let d = igp::auth::hmac(igp::auth::Algo::Md5, k.as_bytes(), &[b]);
+            let d = igp::auth::Algo::Md5.mac(k.as_bytes(), &[b]);
             b[at..at + 16].copy_from_slice(&d);
         }
     }
@@ -584,7 +624,7 @@ impl Password {
                     c[10..12].fill(0);
                     c[24..26].fill(0);
                 }
-                let want = igp::auth::hmac(igp::auth::Algo::Md5, k.as_bytes(), &[&c]);
+                let want = igp::auth::Algo::Md5.mac(k.as_bytes(), &[&c]);
                 if want.iter().zip(d).fold(0, |a, (x, y)| a | (x ^ y)) == 0 { Ok(()) } else { Err(E_DIGEST) }
             }
             (Password::Clear(_), [1, ..]) => Err(E_PASSWORD),

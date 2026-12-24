@@ -12,7 +12,6 @@ use crate::store::{Datastore, Session, Store};
 use roxmltree::{Document, Node as Xml};
 use std::collections::BTreeMap;
 use std::io::{self, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -33,7 +32,6 @@ const CAPABILITIES: &[&str] = &[
     "urn:ietf:params:netconf:capability:rollback-on-error:1.0",
     "urn:ietf:params:netconf:capability:validate:1.0",
     "urn:ietf:params:netconf:capability:validate:1.1",
-    "urn:ietf:params:netconf:capability:startup:1.0",
     "urn:ietf:params:netconf:capability:xpath:1.0",
     "urn:ietf:params:netconf:capability:with-defaults:1.0?basic-mode=explicit&also-supported=report-all,trim",
     MONITORING,
@@ -69,13 +67,7 @@ pub fn serve(l: UnixListener, store: Arc<Store>) -> io::Result<()> {
 
 /// Who is on the other side: with SSH, whoever has logged in.
 fn user(s: &UnixStream) -> String {
-    // SAFETY: the kernel writes a plain structure of the given size.
-    let uid = unsafe {
-        let mut c: libc::ucred = std::mem::zeroed();
-        let mut n = size_of::<libc::ucred>() as libc::socklen_t;
-        libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut c).cast(), &mut n);
-        c.uid.to_string()
-    };
+    let uid = rustix::net::sockopt::socket_peercred(s).map_or("?".into(), |c| c.uid.as_raw().to_string());
     let all = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
     let name = all.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|w| w.get(2) == Some(&&*uid)).map(|w| w[0].to_string());
     name.unwrap_or(uid)
@@ -382,7 +374,7 @@ impl Server {
             caps.put(&name("capability"), c).value = Some(c.to_string());
         }
         let stores = n.put(&name("datastores"), "");
-        for d in ["running", "candidate", "startup"] {
+        for d in ["running", "candidate"] {
             stores.put(&name("datastore"), d).put(&name("name"), "").value = Some(d.into());
         }
         let list = s.find("schemas").and_then(|s| s.find("schema"));

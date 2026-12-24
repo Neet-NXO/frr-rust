@@ -25,13 +25,14 @@
 pub mod ipc;
 pub mod wire;
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 /// A VRF. The value is the ifindex of the kernel VRF device, 0 for the default VRF.
 /// A VRF that is deleted and created again gets a new id.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct VrfId(pub u32);
 
 impl VrfId {
@@ -43,6 +44,9 @@ impl VrfId {
     pub fn table(t: u32) -> VrfId {
         VrfId(Self::TABLE | t)
     }
+    /// For [`RibClient::track_nexthop`]: the routes that only serve to find where multicast
+    /// packets come from, see [`RibEvent::MulticastTable`]. Belongs to the default VRF.
+    pub const MULTICAST: VrfId = VrfId(u32::MAX - 1);
     /// The number that [`VrfId::table`] was given.
     pub fn as_table(self) -> Option<u32> {
         (self.0 & Self::TABLE != 0).then_some(self.0 & !Self::TABLE)
@@ -50,7 +54,8 @@ impl VrfId {
 }
 
 /// An IP prefix. Host bits are always zero.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(try_from = "(IpAddr, u8)")]
 pub struct Prefix {
     addr: IpAddr,
     len: u8,
@@ -110,6 +115,48 @@ impl Prefix {
     }
 }
 
+// What comes from another process is checked.
+
+impl TryFrom<(IpAddr, u8)> for Prefix {
+    type Error = &'static str;
+    fn try_from((addr, len): (IpAddr, u8)) -> Result<Prefix, &'static str> {
+        let p = Prefix::new(addr, len);
+        if p.len == len && p.addr == addr { Ok(p) } else { Err("not a prefix") }
+    }
+}
+
+impl TryFrom<Vec<u32>> for Labels {
+    type Error = &'static str;
+    fn try_from(l: Vec<u32>) -> Result<Labels, &'static str> {
+        Labels::new(&l).ok_or("not a label stack")
+    }
+}
+impl From<Labels> for Vec<u32> {
+    fn from(l: Labels) -> Vec<u32> {
+        l.as_slice().into()
+    }
+}
+
+impl TryFrom<(bool, Vec<Ipv6Addr>)> for Segments {
+    type Error = &'static str;
+    fn try_from((reduced, s): (bool, Vec<Ipv6Addr>)) -> Result<Segments, &'static str> {
+        Segments::new(&s).map(|s| s.reduced(reduced)).ok_or("not a segment list")
+    }
+}
+impl From<Segments> for (bool, Vec<Ipv6Addr>) {
+    fn from(s: Segments) -> (bool, Vec<Ipv6Addr>) {
+        (s.reduced, s.as_slice().into())
+    }
+}
+
+impl TryFrom<(VrfId, Vec<RouteAttrs>, Vec<RouteOp>)> for RouteBatch {
+    type Error = &'static str;
+    fn try_from((vrf, attrs, ops): (VrfId, Vec<RouteAttrs>, Vec<RouteOp>)) -> Result<RouteBatch, &'static str> {
+        let known = |o: &RouteOp| o.attrs.is_none_or(|a| a.index() < attrs.len());
+        if ops.iter().all(known) { Ok(RouteBatch { vrf, attrs, ops }) } else { Err("a route with unknown attributes") }
+    }
+}
+
 impl fmt::Display for Prefix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}/{}", self.addr, self.len)
@@ -131,7 +178,7 @@ impl FromStr for Prefix {
 }
 
 /// Who a route comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Proto {
     /// Put in the kernel by something else (`ip route add`, DHCP client, ...).
@@ -189,7 +236,8 @@ impl Proto {
 }
 
 /// An MPLS label stack, outermost label first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[serde(into = "Vec<u32>", try_from = "Vec<u32>")]
 pub struct Labels {
     len: u8,
     v: [u32; Labels::MAX],
@@ -224,7 +272,8 @@ impl Labels {
 }
 
 /// An SRv6 segment list in travel order, the first segment first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(into = "(bool, Vec<Ipv6Addr>)", try_from = "(bool, Vec<Ipv6Addr>)")]
 pub struct Segments {
     len: u8,
     reduced: bool,
@@ -258,7 +307,7 @@ impl Segments {
 pub type Mac = [u8; 6];
 
 /// What to wrap a packet in before sending it to a next hop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum Encap {
     #[default]
     None,
@@ -273,7 +322,7 @@ pub enum Encap {
 }
 
 /// One next hop as a protocol knows it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NextHop {
     /// `None`: directly attached to `ifindex`.
     pub gateway: Option<IpAddr>,
@@ -323,19 +372,22 @@ impl NextHop {
 
 /// A set of next hops used together. Groups with the same content are shared by
 /// the RIB, in memory and in the kernel.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NextHopGroup {
     nexthops: Vec<NextHop>,
     /// May the gateway be reached through a non-connected route? True for iBGP
     /// and multihop eBGP, false for single-hop eBGP.
     pub recursive: bool,
+    /// Where a gateway is resolved to several next hops, use the weights of those instead
+    /// of that of the gateway.
+    pub underlay_weights: bool,
 }
 
 impl NextHopGroup {
     pub fn new(mut nexthops: Vec<NextHop>, recursive: bool) -> NextHopGroup {
         nexthops.sort_unstable();
         nexthops.dedup();
-        NextHopGroup { nexthops, recursive }
+        NextHopGroup { nexthops, recursive, underlay_weights: false }
     }
     /// A single, recursively resolved gateway.
     pub fn gateway(a: IpAddr) -> NextHopGroup {
@@ -347,7 +399,7 @@ impl NextHopGroup {
 }
 
 /// Everything about a route but its prefix.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RouteAttrs {
     pub group: NextHopGroup,
     /// Administrative distance: eBGP 20, iBGP 200, OSPF 110, static 1.
@@ -358,11 +410,21 @@ pub struct RouteAttrs {
     pub src: Option<IpAddr>,
     /// Largest packet to send over the route, if not that of the interface.
     pub mtu: Option<u32>,
+    /// Who announced it, if BGP did.
+    pub learned: Option<Learned>,
+}
+
+/// Where a route of BGP is from.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Learned {
+    pub from: IpAddr,
+    /// The closest AS on the way, 0 if it is ours.
+    pub asn: u32,
 }
 
 impl RouteAttrs {
     pub fn new(group: NextHopGroup, distance: u8) -> RouteAttrs {
-        RouteAttrs { group, distance, metric: 0, tag: 0, src: None, mtu: None }
+        RouteAttrs { group, distance, metric: 0, tag: 0, src: None, mtu: None, learned: None }
     }
     pub fn metric(mut self, m: u32) -> RouteAttrs {
         self.metric = m;
@@ -375,11 +437,11 @@ impl RouteAttrs {
 }
 
 /// Handle of a [`RouteAttrs`] inside one [`RouteBatch`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttrsRef(u32);
 
 /// `attrs == None` withdraws the prefix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RouteOp {
     pub prefix: Prefix,
     pub attrs: Option<AttrsRef>,
@@ -387,7 +449,8 @@ pub struct RouteOp {
 
 /// A self-contained list of route changes in one VRF, applied in order.
 /// 1 000 to 10 000 changes per batch is a good size.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(try_from = "(VrfId, Vec<RouteAttrs>, Vec<RouteOp>)")]
 pub struct RouteBatch {
     pub vrf: VrfId,
     attrs: Vec<RouteAttrs>,
@@ -440,7 +503,7 @@ impl AttrsRef {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct InterfaceInfo {
     pub ifindex: u32,
     pub name: String,
@@ -464,7 +527,7 @@ pub struct InterfaceInfo {
     pub addrs: Vec<InterfaceAddr>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InterfaceAddr {
     /// With host bits.
     pub addr: IpAddr,
@@ -473,7 +536,7 @@ pub struct InterfaceAddr {
     pub peer: Option<IpAddr>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct VrfInfo {
     pub id: VrfId,
     /// Use with SO_BINDTODEVICE to open a socket in this VRF. "default" for the default VRF.
@@ -483,7 +546,7 @@ pub struct VrfInfo {
     pub router_id: Option<Ipv4Addr>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct NextHopStatus {
     pub vrf: VrfId,
     pub addr: IpAddr,
@@ -505,10 +568,14 @@ pub struct NextHopStatus {
     pub distance: u8,
     /// The resolving route: the longest match that is usable.
     pub prefix: Option<Prefix>,
+    /// Its gateways as they were given to the RIB, not resolved.
+    pub gateways: Vec<IpAddr>,
+    /// Who announced it, if BGP did.
+    pub learned: Option<Learned>,
 }
 
 /// What to do with a packet that arrives with a label of ours on top.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum LabelAction {
     /// Remove the label and look the packet up in this VRF.
     PopToVrf(VrfId),
@@ -518,7 +585,7 @@ pub enum LabelAction {
 }
 
 /// The label a neighbor wants on packets for some prefix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FecLabel {
     pub gateway: IpAddr,
     /// 0: any.
@@ -527,7 +594,7 @@ pub struct FecLabel {
 }
 
 /// A VXLAN network on this host.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct VniInfo {
     pub vni: u32,
     /// Connects a VRF rather than a broadcast domain. Set by configuration
@@ -542,12 +609,14 @@ pub struct VniInfo {
     pub svi: u32,
     /// Of the SVI. For L3 VNIs, to be sent with routes.
     pub router_mac: Option<Mac>,
+    /// An L3 VNI for routes to prefixes only, not to hosts (`vni N prefix-routes-only`).
+    pub prefixes_only: bool,
 }
 
 /// EVPN Ethernet segment identifier.
 pub type Esi = [u8; 10];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MacFlags {
     /// Must not move (statically configured).
     pub sticky: bool,
@@ -555,10 +624,13 @@ pub struct MacFlags {
     pub gateway: bool,
     /// The IPv6 neighbor is a router.
     pub router: bool,
+    /// Not heard by the router that announces it, but by another one on the same Ethernet
+    /// segment, or so it was not long ago.
+    pub proxy: bool,
 }
 
 /// A host on a local port. The MAC alone and each MAC/IP pair are separate entries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LocalMac {
     pub vni: u32,
     pub mac: Mac,
@@ -570,14 +642,14 @@ pub struct LocalMac {
     pub esi: Option<Esi>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MacDest {
     Vtep(IpAddr),
     /// Balanced over the segment's VTEPs, see [`RibClient::set_es_vteps`].
     Segment(Esi),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RemoteMac {
     pub dest: MacDest,
     pub flags: MacFlags,
@@ -585,7 +657,7 @@ pub struct RemoteMac {
 }
 
 /// An Ethernet segment (multihomed bond) on this host.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SegmentInfo {
     pub esi: Esi,
     pub ifindex: u32,
@@ -593,10 +665,13 @@ pub struct SegmentInfo {
     pub df_preference: u16,
     /// Networks that the bond carries.
     pub vnis: Vec<u32>,
+    /// For now an ordinary port, with hosts that no other router can reach. The others are
+    /// not told that this router is attached to the segment.
+    pub bypass: bool,
 }
 
 /// An SRv6 locator from the configuration.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Locator {
     pub name: String,
     pub prefix: Prefix,
@@ -610,7 +685,7 @@ pub struct Locator {
 }
 
 /// What a local SRv6 segment does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SidAction {
     End,
     /// Forward to this neighbor.
@@ -622,7 +697,7 @@ pub enum SidAction {
 }
 
 /// An SRv6 segment from the configuration, as it is in the kernel.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct StaticSid {
     pub sid: Ipv6Addr,
     pub action: SidAction,
@@ -634,7 +709,7 @@ pub struct StaticSid {
 pub type Ranges = Vec<(u16, u16)>;
 
 /// One condition of a Flowspec rule.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum FlowMatch {
     Destination(Prefix),
     Source(Prefix),
@@ -659,7 +734,7 @@ pub enum FlowMatch {
     FlowLabel(Vec<(u32, u32)>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FragmentKind {
     DontFragment,
     /// Any but the first.
@@ -669,7 +744,7 @@ pub enum FragmentKind {
     NotFragment,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct FlowActions {
     /// Bytes per second; 0 drops everything.
     pub rate_bytes: Option<u64>,
@@ -682,7 +757,7 @@ pub struct FlowActions {
     pub continue_: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct FlowRule {
     pub ipv6: bool,
     /// All must match.
@@ -692,7 +767,7 @@ pub struct FlowRule {
     pub interfaces: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct RedistributedRoute {
     pub prefix: Prefix,
     pub proto: Proto,
@@ -702,7 +777,7 @@ pub struct RedistributedRoute {
 
 /// Sent to a client. After `subscribe` or `track_nexthop` the current state
 /// comes first, then the changes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum RibEvent {
     /// New, or anything about it (state, addresses, VRF) changed.
     Interface(InterfaceInfo),
@@ -733,6 +808,12 @@ pub enum RibEvent {
     /// Multicast groups that carry the broadcast traffic of VXLAN devices: the local
     /// tunnel endpoint and the group. Always all of them.
     VxlanGroups(Vec<(IpAddr, IpAddr)>),
+    /// Whether there are routes in [`VrfId::MULTICAST`] (`ip import-table N mrib`), for IPv4
+    /// and IPv6.
+    MulticastTable([bool; 2]),
+    /// The labels that the configuration gives to prefixes (`mpls label bind`). Always all
+    /// of them.
+    LabelBindings(Vec<(Prefix, u32)>),
     /// Another router on a link where advertisements are enabled.
     RouterNeighbor { ifindex: u32, addr: Ipv6Addr, mac: Option<Mac>, up: bool },
     /// Whether the path given to [`RibClient::set_policy`] can be used: first for each new
@@ -742,7 +823,7 @@ pub enum RibEvent {
     Closed,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Subscription {
     pub interfaces: bool,
     pub vrfs: bool,
@@ -758,6 +839,10 @@ pub struct Subscription {
     pub static_sids: bool,
     /// [`RibEvent::VxlanGroups`].
     pub vxlan_groups: bool,
+    /// [`RibEvent::MulticastTable`].
+    pub multicast_table: bool,
+    /// [`RibEvent::LabelBindings`].
+    pub label_bindings: bool,
 }
 
 /// Runs on the RIB thread: it must hand the event over and return at once, and

@@ -11,12 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
-use testnet::{available, eventually, has_ipv6, link, Frr, Host, Ns};
+use testnet::{available, eventually, has_ipv6, have, link, Frr, Host, Ns};
 
 fn ready() -> bool {
-    let ok = available() && Path::new("/proc/net/ip_mr_vif").exists() && has_ipv6();
-    assert!(ok || std::env::var_os("FRR_TEST_ALL").is_none(), "no multicast routing");
-    ok
+    available() && have("multicast routing", Path::new("/proc/net/ip_mr_vif").exists()) && has_ipv6()
 }
 
 /// A router: ours, or the original.
@@ -37,7 +35,7 @@ impl Router {
         match kind {
             O => Router::Ours(Host::start(ns, &[&frr_pim::PIM, &frr_pim::PIM6], conf)),
             F => {
-                let v6 = conf.contains("pim6") || conf.contains("ipv6");
+                let v6 = conf.contains("pim6") || conf.contains("ipv6 pim");
                 let conf = format!("{conf}debug pim{0} packets\n{1}", if v6 { "v6" } else { "" }, if conf.contains("autorp") { "debug pim autorp\n" } else { "" });
                 Router::Frr(Frr::start(ns, &[if v6 { "pim6d" } else { "pimd" }], &conf))
             }
@@ -111,13 +109,13 @@ fn sender(ns: &Ns, ifname: &str, src: &str, group: &str) -> Task {
     let c2 = cell.clone();
     let setup = move || {
         let s = UdpSocket::bind((src, 0)).unwrap();
-        let set = |l, n, v: i32| assert_eq!(unsafe { libc::setsockopt(s.as_raw_fd(), l, n, &v as *const _ as *const _, 4) }, 0);
+        let set = |l, n, v: i32| sys::setopt(&s, l, n, &v).unwrap();
         if src.is_ipv6() {
             set(libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_IF, i as i32);
             set(libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_HOPS, 16);
         } else {
-            let m = libc::ip_mreqn { imr_multiaddr: libc::in_addr { s_addr: 0 }, imr_address: libc::in_addr { s_addr: 0 }, imr_ifindex: i as i32 };
-            assert_eq!(unsafe { libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_IP, libc::IP_MULTICAST_IF, &m as *const _ as *const _, 12) }, 0);
+            // struct ip_mreqn: the interface comes last.
+            sys::setopt(&s, libc::IPPROTO_IP, libc::IP_MULTICAST_IF, &[0, 0, i]).unwrap();
             set(libc::IPPROTO_IP, libc::IP_MULTICAST_TTL, 16);
         }
         s
@@ -408,6 +406,24 @@ fn small_things() {
     assert!(!s.contains("STATIC"), "{s}");
 }
 
+/// `ip import-table N mrib`: the way to an RP is another one for multicast.
+#[test]
+fn multicast_routes_from_a_table() {
+    if !ready() {
+        return;
+    }
+    let l = line();
+    let r = Router::start(O, &l.ns[1], &format!("{}router pim\n rp 10.255.0.1\nexit\n", if_conf(false, "")));
+    let way = |table: &str| r.show("show ip pim nexthop").lines().find(|l| l.contains(table)).map_or(String::new(), String::from);
+    eventually("followed", 20, || way("URIB").contains("10.0.12.1"));
+    l.ns[1].sh("ip route add 10.255.0.0/24 via 10.0.23.3 table 100");
+    r.conf("ip import-table 100 mrib\n");
+    eventually("for multicast", 20, || way("MRIB").contains("10.0.23.3"));
+    assert!(way("URIB").contains("10.0.12.1"));
+    l.ns[1].sh("ip route del 10.255.0.0/24 table 100");
+    eventually("no longer", 20, || way("MRIB").is_empty());
+}
+
 /// A neighbor is gone when BFD says so, and only what the filters permit can be joined.
 #[test]
 fn bfd_and_filters() {
@@ -444,6 +460,303 @@ fn bfd_and_filters() {
     r3.conf("interface e1\n no ip igmp route-map M\n ip igmp access-list A\n");
     r3.show("clear ip igmp interfaces");
     eventually("the access-list permits another", 40, || groups() == [3]);
+}
+
+/// `ip mroute PREFIX GATEWAY bfd`: only while the gateway answers.
+#[test]
+fn static_route_with_bfd() {
+    if !ready() {
+        return;
+    }
+    let l = line();
+    // Unicast leads to R1.
+    let r = Router::start(O, &l.ns[1], &format!("{}interface e0\n ip igmp static-group 232.1.1.1 10.0.1.2\nexit\nip mroute 10.0.1.0/24 10.0.23.3 bfd profile fast\n", if_conf(false, "")));
+    let Router::Ours(h) = &r else { unreachable!() };
+    let bfd = MockBfd::new();
+    let _provided = h.services.provide::<dyn Bfd>(Arc::new(bfd.clone()));
+    let gw: IpAddr = "10.0.23.3".parse().unwrap();
+    eventually("there is a session", 20, || bfd.sessions().iter().any(|(k, p)| k.peer == gw && k.ifindex != 0 && k.local == Some("10.0.23.2".parse().unwrap()) && p.profile.as_deref() == Some("fast")));
+    let used = || r.show("show ip pim nexthop-lookup 10.0.1.2 232.1.1.1");
+    eventually("the unicast route is in use", 10, || used().contains("10.0.12.1"));
+    bfd.set(gw, SessionState::Up);
+    eventually("the static route is in use", 5, || used().contains("10.0.23.3"));
+    bfd.set(gw, SessionState::Down);
+    eventually("it no longer is", 5, || used().contains("10.0.12.1"));
+    bfd.set(gw, SessionState::Up);
+    eventually("it is again", 5, || used().contains("10.0.23.3"));
+    r.conf("no ip mroute 10.0.1.0/24 10.0.23.3 bfd profile fast\n");
+    eventually("the session is gone", 5, || bfd.sessions().is_empty());
+    assert!(!r.show("show running-config").contains("mroute") && used().contains("10.0.12.1"));
+}
+
+/// The daemon of an MLAG pair, for both routers at once: it passes on what one has for the
+/// other. Ends when dropped.
+struct Clagd {
+    stop: Arc<AtomicBool>,
+    t: Option<JoinHandle<()>>,
+}
+impl Clagd {
+    fn start() -> Clagd {
+        use frr_pim::mlag::*;
+        use prost::Message;
+        use std::io::{Read, Write};
+        let _ = std::fs::remove_file(SOCKET);
+        let l = std::os::unix::net::UnixListener::bind(SOCKET).unwrap();
+        l.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let end = stop.clone();
+        let t = std::thread::spawn(move || {
+            let mut conns: [Option<(std::os::unix::net::UnixStream, Vec<u8>)>; 2] = [None, None];
+            // Early messages wait for the second router.
+            let mut kept: Vec<(usize, Vec<u8>)> = vec![];
+            while !end.load(Ordering::Relaxed) {
+                // One that comes back takes its old place.
+                let free = conns.iter().position(Option::is_none);
+                if let Some((i, (mut s, _))) = free.and_then(|i| Some((i, l.accept().ok()?))) {
+                    s.set_nonblocking(true).unwrap();
+                    let role = i as i32 + 1;
+                    s.write_all(&frame(Kind::PeerFrr, PeerFrr { state: 2 }.encode_to_vec())).unwrap();
+                    s.write_all(&frame(Kind::Status, Status { peerlink: "peerlink".into(), role, peer: 1 }.encode_to_vec())).unwrap();
+                    conns[i] = Some((s, vec![]));
+                }
+                for (i, c) in conns.iter_mut().enumerate() {
+                    let Some((s, input)) = c else { continue };
+                    let mut b = [0; 4096];
+                    let n = s.read(&mut b);
+                    if matches!(n, Ok(0)) {
+                        *c = None;
+                        continue;
+                    }
+                    input.extend_from_slice(&b[..n.unwrap_or(0)]);
+                    while let Some(h) = unframe(input).unwrap() {
+                        if matches!(h.kind(), Kind::MrouteAdd | Kind::MrouteDel) {
+                            kept.push((1 - i, frame(h.kind(), h.data)));
+                        }
+                    }
+                }
+                if let [Some((a, _)), Some((b, _))] = &mut conns {
+                    kept.drain(..).for_each(|(to, m)| drop(if to == 0 { a.write_all(&m) } else { b.write_all(&m) }));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = std::fs::remove_file(SOCKET);
+        });
+        Clagd { stop, t: Some(t) }
+    }
+}
+impl Drop for Clagd {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.t.take().unwrap().join();
+    }
+}
+
+/// Two routers with the same links to hosts and to the source.
+#[test]
+fn mlag_pair() {
+    if !ready() {
+        return;
+    }
+    let (s, h, a, b) = (Ns::new("s"), Ns::new("h"), Ns::new("a"), Ns::new("b"));
+    let _up = switch("w1", &[(&s, "eth0", "10.0.1.9/24"), (&a, "e0", "10.0.1.1/24"), (&b, "e0", "10.0.1.2/24")]);
+    let _down = switch("w2", &[(&h, "eth0", "10.0.3.9/24"), (&a, "e1", "10.0.3.1/24"), (&b, "e1", "10.0.3.2/24")]);
+    let daemon = Clagd::start();
+    let conf = format!("{}interface e1\n ip pim active-active\nexit\n", if_conf(false, "").replace(" ip pim \n", " ip pim\n"));
+    let start = |n: &Ns| Router::start(O, n, &conf);
+    let ra = start(&a);
+    eventually("the first is connected", 20, || ra.show("show ip pim mlag summary").contains("MLAG role: PRIMARY"));
+    let rb = start(&b);
+    eventually("the second is connected", 20, || rb.show("show ip pim mlag summary").contains("MLAG role: SECONDARY"));
+    let snd = sender(&s, "eth0", "10.0.1.9", "232.1.1.1");
+    let rcv = receiver(&h, "eth0", "232.1.1.1", Some("10.0.1.9"));
+    let all = [&ra, &rb];
+    flows("MLAG", &rcv, &all, false);
+    let once = |what: &str| {
+        std::thread::sleep(Duration::from_secs(2));
+        let (x, y) = (snd.count(), rcv.count());
+        std::thread::sleep(Duration::from_secs(4));
+        let (sent, got) = (snd.count() - x, rcv.count() - y);
+        assert!(sent.abs_diff(got) <= 2, "{what}: sent {sent}, received {got}\n{}{}", ra.show("show ip pim mlag upstream"), rb.show("show ip pim mlag upstream"));
+    };
+    once("with the daemon");
+    // Both have it, only the first one forwards: the kernel of the other drops the packets.
+    let df = |r: &Router| r.show("show ip pim mlag upstream json");
+    assert!(df(&ra).contains("\"df\":true") && df(&ra).contains("\"peer\"") && df(&rb).contains("\"df\":false"), "{}{}", df(&ra), df(&rb));
+    // Without a daemon the designated router forwards.
+    drop(daemon);
+    eventually("the daemon is gone", 20, || [&ra, &rb].iter().all(|r| r.show("show ip pim mlag summary").contains("daemon connection: down")));
+    once("without the daemon");
+    assert!(!df(&ra).contains("232.1.1.1") && ra.show("show ip pim mlag summary").contains("mlagd: 1"));
+}
+
+/// A switch: `ports` are (namespace, interface, addresses), connected to p0, p1 and so on.
+fn switch(name: &str, ports: &[(&Ns, &str, &str)]) -> Ns {
+    let sw = Ns::new(name);
+    sw.sh("ip link add br0 type bridge mcast_snooping 0; ip link set br0 up");
+    for (i, p) in ports.iter().enumerate() {
+        link((&sw, &format!("p{i}"), ""), *p);
+        sw.sh(&format!("ip link set p{i} master br0"));
+    }
+    sw
+}
+
+/// Real sessions of BFD: without them the neighbors would stay for more than a minute.
+/// pim6d has no command for it, so that for IPv6 both are ours.
+#[test]
+fn bfd_with_frr() {
+    if !ready() || !testnet::has_frr() {
+        return;
+    }
+    for v6 in [false, true] {
+        let (a, f) = (Ns::new("a"), Ns::new("f"));
+        let sw = switch("sw", &[(&a, "e0", "10.0.0.1/24 2001:db8::1/64"), (&f, "e0", "10.0.0.2/24 2001:db8::2/64")]);
+        let ip = if v6 { "ipv6" } else { "ip" };
+        let conf = format!("interface e0\n {ip} pim\n {ip} pim hello 20 100\n {ip} pim bfd\nexit\n");
+        let start = |n: &Ns| Host::start(n, &[&bfd::MODULE, &frr_pim::PIM, &frr_pim::PIM6], &conf);
+        let ours = Router::Ours(start(&a));
+        let other = if v6 { Router::Ours(start(&f)) } else { Router::Frr(Frr::start(&f, &["bfdd", "pimd"], &conf)) };
+        let up = |s: String| s.contains("Status: up");
+        eventually("the session is up on both sides", 60, || {
+            let (a, b) = (ours.show("show bfd peers"), other.show("show bfd peers"));
+            up(a) && up(b)
+        });
+        let c = format!("show {ip} pim neighbor");
+        let (us, them) = if v6 { ("fe80::", "fe80::") } else { ("10.0.0.1", "10.0.0.2") };
+        assert!(ours.show(&c).contains(them) && other.show(&c).contains(us));
+        // Both keep their links, only nothing arrives.
+        sw.sh("ip link set p0 nomaster; ip link set p1 nomaster");
+        eventually("neither has the neighbor", 8, || !ours.show(&c).contains(them) && !other.show(&c).contains(us));
+        sw.sh("ip link set p0 master br0; ip link set p1 master br0");
+        eventually("they find each other again", 60, || ours.show(&c).contains(them) && other.show(&c).contains(us) && up(ours.show("show bfd peers")));
+    }
+}
+
+/// The last router joins as a host what its members want.
+#[test]
+fn proxy_with_frr() {
+    if !ready() || !testnet::has_frr() {
+        return;
+    }
+    let mut shown = vec![];
+    for (querier, proxy) in [(F, O), (O, F)] {
+        let l = line();
+        let q = Router::start(querier, &l.ns[1], "interface e1\n ip pim\n ip igmp\nexit\n");
+        let p = Router::start(proxy, &l.ns[2], "interface e0\n ip pim\n ip igmp\n ip igmp proxy\nexit\ninterface e1\n ip pim\n ip igmp\nexit\n");
+        let any = receiver(&l.h, "eth0", "239.1.1.1", None);
+        let one = receiver(&l.h, "eth0", "232.1.1.1", Some("10.0.1.2"));
+        let groups = || q.show("show ip igmp sources");
+        eventually("both are joined", 40, || {
+            let s = groups();
+            s.contains("239.1.1.1") && s.lines().any(|l| l.contains("232.1.1.1") && l.contains("10.0.1.2"))
+        });
+        let mut s: Vec<String> = p.show("show ip igmp proxy").lines().filter(|l| !l.contains("224.0.1.40")).map(|l| l.split_whitespace().take(4).collect::<Vec<_>>().join(" ")).collect();
+        s.sort();
+        shown.push(s);
+        drop((any, one));
+        eventually("both are left", 40, || !groups().contains("239.1.1.1") && !groups().contains("232.1.1.1"));
+    }
+    assert_eq!(shown[0], shown[1]);
+}
+
+/// Only router 2 knows from its configuration that it is the RP; the others see it in the group address.
+#[test]
+fn embedded_rp_with_frr() {
+    if !ready() || !testnet::has_frr() {
+        return;
+    }
+    for kinds in MIXED {
+        let l = line();
+        let r: Vec<Router> = (0..3).map(|i| {
+            let rp = if i == 1 { " rp 2001:db8:ff::2 ff7e:240:2001:db8:ff::/96\n" } else { "" };
+            Router::start(kinds[i], &l.ns[i], &format!("{}router pim6\n{rp} embedded-rp\n join-prune-interval 5\nexit\n", if_conf(true, "")))
+        }).collect();
+        let all: Vec<&Router> = r.iter().collect();
+        let g = "ff7e:240:2001:db8:ff::1234";
+        let rcv = receiver(&l.h, "eth0", g, None);
+        std::thread::sleep(Duration::from_secs(3));
+        let _snd = sender(&l.s, "eth0", "2001:db8:1::2", g);
+        flows(&format!("embedded RP {kinds:?}"), &rcv, &all, true);
+    }
+}
+
+/// The answer to a traceroute passes the routers on the way back. All are ours:
+/// those of FRR 10.7.1 answer only to addresses on their own links, even among themselves.
+#[test]
+fn traceroute() {
+    end_to_end("traceroute", false, [O; 3], |_| sm_conf(false), |l, _| {
+        let (s, h): (IpAddr, IpAddr) = ("10.0.1.2".parse().unwrap(), "10.0.3.2".parse().unwrap());
+        let hops = l.h.run(move || {
+            let sock = proto_rt::Sock::raw(false, 2).unwrap();
+            let end = std::time::Instant::now() + Duration::from_secs(20);
+            let mut id = 0;
+            while std::time::Instant::now() < end {
+                id += 1;
+                let mut q = vec![0x1f, 32, 0, 0];
+                for a in ["239.1.1.1".parse().unwrap(), s, h, h] {
+                    frr_pim::wire::put_ip(&mut q, a);
+                }
+                q.extend([64, 0, 0, id]);
+                let c = frr_pim::wire::checksum(&q);
+                q[2..4].copy_from_slice(&c.to_be_bytes());
+                sock.send(&q, "10.0.3.1:0".parse().unwrap(), Default::default()).unwrap();
+                std::thread::sleep(Duration::from_secs(1));
+                let mut b = [0; 2000];
+                while let Ok(Some(m)) = sock.recv(&mut b) {
+                    let Some((_, p)) = proto_rt::sock::strip_ipv4(&b[..m.len]) else { continue };
+                    if p[0] == 0x1e {
+                        // The outgoing address of each router.
+                        return p[24..].chunks(32).map(|c| IpAddr::from([c[8], c[9], c[10], c[11]]).to_string()).collect();
+                    }
+                }
+            }
+            vec![]
+        });
+        assert_eq!(hops, ["10.0.3.1", "10.0.23.2", "10.0.12.1"]);
+    });
+}
+
+/// Two routers side by side between two networks: every packet arrives once.
+fn side_by_side(what: &str, v6: bool, conf: &str) {
+    if !ready() || !testnet::has_frr() {
+        return;
+    }
+    for kinds in [[O, F], [F, O]] {
+        let (s, h, ns) = (Ns::new("s"), Ns::new("h"), [Ns::new("r1"), Ns::new("r2")]);
+        let _a = switch("a", &[(&s, "eth0", "10.0.1.9/24 2001:db8:1::9/64"), (&ns[0], "e0", "10.0.1.1/24 2001:db8:1::1/64"), (&ns[1], "e0", "10.0.1.2/24 2001:db8:1::2/64")]);
+        let _b = switch("b", &[(&h, "eth0", "10.0.2.9/24 2001:db8:2::9/64"), (&ns[0], "e1", "10.0.2.1/24 2001:db8:2::1/64"), (&ns[1], "e1", "10.0.2.2/24 2001:db8:2::2/64")]);
+        h.sh("ip route add 10.0.1.0/24 via 10.0.2.1; ip route add 2001:db8:1::/64 via 2001:db8:2::1");
+        ns[0].sh("ip addr add 10.255.0.1/32 dev lo; ip addr add 2001:db8:ff::1/128 dev lo nodad");
+        ns[1].sh("ip route add 10.255.0.1/32 via 10.0.1.1; ip route add 2001:db8:ff::1/128 via 2001:db8:1::1");
+        let r: Vec<Router> = (0..2).map(|i| Router::start(kinds[i], &ns[i], conf)).collect();
+        let all: Vec<&Router> = r.iter().collect();
+        let (src, g) = if v6 { ("2001:db8:1::9", "ff0e::1234") } else { ("10.0.1.9", "239.1.1.1") };
+        let rcv = receiver(&h, "eth0", g, None);
+        std::thread::sleep(Duration::from_secs(5));
+        let snd = sender(&s, "eth0", src, g);
+        flows(&format!("{what} {kinds:?}"), &rcv, &all, v6);
+        std::thread::sleep(Duration::from_secs(5));
+        let (a, b) = (snd.count(), rcv.count());
+        std::thread::sleep(Duration::from_secs(10));
+        let (sent, got) = (snd.count() - a, rcv.count() - b);
+        let ip = if v6 { "ipv6" } else { "ip" };
+        let state = || r.iter().flat_map(|r| ["pim assert", "mroute", "pim interface"].map(|c| r.show(&format!("show {ip} {c}")))).collect::<String>();
+        assert!(sent.abs_diff(got) <= 2, "{what} {kinds:?}: sent {sent}, received {got}\n{}", state());
+        // One goes away, the other takes over.
+        let mut r = r;
+        drop(r.pop());
+        flows(&format!("{what} {kinds:?}, one left"), &rcv, &[&r[0]], v6);
+    }
+}
+#[test]
+fn dense_assert_with_frr() {
+    side_by_side("dense mode", false, &if_conf(false, "dm"));
+}
+#[test]
+fn shared_lan_with_frr() {
+    for v6 in [false, true] {
+        let (r, rp) = if v6 { ("pim6", "2001:db8:ff::1") } else { ("pim", "10.255.0.1") };
+        side_by_side("shared LAN", v6, &format!("{}router {r}\n rp {rp}\n join-prune-interval 5\nexit\n", if_conf(v6, "")));
+    }
 }
 
 /// Commands print what they print in the original, apart from times and numbers.

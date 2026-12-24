@@ -25,18 +25,7 @@ configuration and `show` commands. It runs in the default VRF, like FRR's.
 
 ## Differences from FRR
 
-- The router ID is new at each start, as RFC 8966 recommends. FRR derives it from a MAC
-  address and keeps its sequence number in a file. If that is lost, for example in a crash,
-  others can find its routes infeasible for some time. We need no file.
-- Filters may be changed while Babel runs. Routes that are allowed again are asked for at
-  once.
-- `show babel parameters` has our settings instead of paths and the vty port.
-
-## Seen in FRR 10.7.1
-
-- It ignores a retraction of an IPv4 route unless the packet also has an IPv4 next hop, which
-  RFC 8966 does not demand. For an IPv6 one without a router ID it stores a source that nobody sent. So
-  we always send both.
+See [docs/frr-differences.md](../../docs/frr-differences.md).
 
 ## Not implemented
 

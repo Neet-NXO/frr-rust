@@ -3,6 +3,8 @@
 use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 
+pub use proto_rt::Rng;
+
 pub type Ms = u64;
 
 /// At most one deadline for each key.
@@ -58,27 +60,6 @@ impl<K: Copy + Ord + Hash> Timers<K> {
         self.queue.pop_first();
         self.at.remove(&k);
         Some(k)
-    }
-}
-
-/// Small deterministic generator for jitter and initial sequence numbers.
-#[derive(Clone)]
-pub struct Rng(u64);
-
-impl Rng {
-    pub fn new(seed: u64) -> Rng {
-        Rng(seed | 1)
-    }
-    pub fn u32(&mut self) -> u32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
-    }
-    /// `v` reduced by up to `percent` percent.
-    pub fn jitter(&mut self, v: Ms, percent: u64) -> Ms {
-        let span = v * percent / 100;
-        if span == 0 { v } else { v - self.u32() as u64 % (span + 1) }
     }
 }
 

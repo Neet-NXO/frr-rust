@@ -147,7 +147,7 @@ impl Config {
             }
             Section::Eigrp => {
                 let head: Vec<&str> = l.parent(0).unwrap_or("").split(' ').collect();
-                self.instances.get_mut(&id(&head)?).ok_or("the instance is gone")?.configure(no, &w)
+                self.instances.get_mut(&id(&head)?).ok_or_else(|| module_api::absent("the instance is gone"))?.configure(no, &w)
             }
             Section::Interface if Config::wants(l) => {
                 let head = l.parent(0).unwrap_or("").to_string();

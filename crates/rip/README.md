@@ -14,7 +14,7 @@ RIP（RFC 1058、2453、2082）和 RIPng（RFC 2080），对照 FRR 10.7.1 的 r
 
 `show` 的输出与 FRR 逐行对照测试。
 
-与 FRR 不同之处：来源不在本链路上的报文不计入邻居表；RIP 的 MD5 防重放允许序号为 0 的报文，这样没有时钟的邻居重启后不会被拒绝。
+与 FRR 的差别见 [docs/frr-differences.md](../../docs/frr-differences.md)。
 
 ## SNMP
 

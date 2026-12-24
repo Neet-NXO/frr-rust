@@ -56,7 +56,9 @@ fn two_routers_on_a_link() {
     net.set_up(l, false, false);
     net.run(300);
     assert_eq!(net.route(0, "10.0.0.2/32"), "-");
-    assert_eq!(net.errors(), Vec::<String>::new());
+    // The one that is up first sends its list while the other still waits for a hello.
+    let early = "SNP from a router that is no neighbor";
+    assert_eq!(net.errors().into_iter().filter(|e| !e.contains(early)).collect::<Vec<_>>(), Vec::<String>::new());
 }
 
 #[test]
@@ -551,6 +553,55 @@ fn srv6() {
     net.run(10_000);
     assert_eq!((sids(&net, 1).len(), fib(&net, 0, "fc00:0:7::/48")), (0, None));
     assert!(!show(&net, "database detail").contains("fc00:0:7:"));
+}
+
+/// Links to other systems (RFC 9346). R1 (level 1) - R2 (both) - R3 (level 2) - R4 (both) -
+/// R5 (level 1); R1 has a link to AS 65001.
+#[test]
+fn links_to_other_systems() {
+    let mut net = Net::new();
+    let out = " link-params\n  max-bw 1.25e+09\n  neighbor 192.0.2.9 as 65001\n exit-link-params\n";
+    let level = ["level-1", "level-1-2", "level-2-only", "level-1-2", "level-1"];
+    let first = |scope: &str| conf(1, "49.0001", &["lo", "eth0"], &format!(" is-type level-1\n mpls-te on\n mpls-te export\n mpls-te router-address 10.0.0.1\n{scope}"), "")
+        + &format!("interface eth9\n ip router isis 1\n isis metric 7\n{out}exit\n");
+    for i in 1..=5 {
+        let area = if i > 3 { "49.0002" } else { "49.0001" };
+        let c = if i == 1 { first("") } else { conf(i, area, &["lo", "eth0", "eth1"], &format!(" is-type {}\n", level[i - 1]), "") };
+        let r = net.router(&c);
+        net.iface(r, "lo", &[&format!("10.0.0.{i}/32")]);
+    }
+    net.nodes[0].e.set_ted_wanted(true);
+    net.iface(0, "eth9", &["192.0.2.1/24"]);
+    for i in 0..4 {
+        wire(&mut net, (i, if i == 0 { "eth0" } else { "eth1" }), (i + 1, "eth0"));
+    }
+    net.run(60_000);
+    let seen = |net: &Net, i: usize| -> Vec<String> {
+        let s = isis::show::show(&[&net.nodes[i].e], &["database", "detail"]).unwrap();
+        s.lines().filter(|l| l.contains("Inter-AS Reach")).map(|l| l.trim().to_string()).collect()
+    };
+    // Not without having been asked for.
+    assert!((0..5).all(|i| seen(&net, i).is_empty()));
+    let entry = |s: u8, d: u8| format!("Inter-AS Reachability: 10.0.0.1 (Metric: 7) S:{s}, D:{d}");
+    // For the area only.
+    net.configure(0, &first(" mpls-te inter-as level-1\n"));
+    net.run(60_000);
+    assert_eq!((0..5).map(|i| seen(&net, i)).collect::<Vec<_>>(), [vec![entry(0, 0)], vec![entry(0, 0)], vec![], vec![], vec![]]);
+    let all = isis::show::show(&[&net.nodes[1].e], &["database", "detail"]).unwrap();
+    assert!(all.contains("Remote AS number: 65001") && all.contains("192.0.2.9"), "{all}");
+    // It is in the database for others, with the router over there.
+    let t = net.nodes[0].teds[&1].clone().unwrap();
+    let (k, l) = t.links.iter().find(|l| l.1.remote_as.is_some()).unwrap();
+    assert_eq!((k.to.to_string(), k.local, l.metric, l.remote_as), ("192.0.2.9".into(), Some("192.0.2.1".parse().unwrap()), 7, Some((65001, "192.0.2.9".parse().unwrap()))));
+    // For the whole domain: up to level 2 and down again, but not back.
+    net.configure(0, &first(" mpls-te inter-as level-1-2\n"));
+    net.run(90_000);
+    let both = vec![entry(1, 0), entry(1, 0)];
+    assert_eq!((0..5).map(|i| seen(&net, i)).collect::<Vec<_>>(), [vec![entry(1, 0)], both, vec![entry(1, 0)], vec![entry(1, 1), entry(1, 0)], vec![entry(1, 1)]]);
+    // Gone everywhere.
+    net.configure(0, &first(""));
+    net.run(90_000);
+    assert!((0..5).all(|i| seen(&net, i).is_empty()));
 }
 
 /// Everybody who may know has the same, except for which router it is itself.

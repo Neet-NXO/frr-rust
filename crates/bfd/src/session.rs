@@ -1,6 +1,7 @@
 //! One session: the state machine and timing rules of RFC 5880, section 6, and
 //! the S-BFD initiator of RFC 7880, section 7.3. Knows nothing of sockets.
 
+use serde::{Deserialize, Serialize};
 use crate::packet::*;
 use bfd_api::{Diag, SessionState};
 use filter::{unix_time, Algo, Filters, Key};
@@ -94,7 +95,7 @@ pub struct Stats {
 }
 
 /// What a new process needs to go on with a session that is up.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Saved {
     pub discr: u32,
     pub remote_discr: u32,
@@ -568,6 +569,11 @@ impl Session {
                 )
             }
         };
+        // How the peer calculates digests shows in its packets. Before the first one, both
+        // ways take turns, as FRR waits for its own if it is passive.
+        if self.seq.rx.is_none() {
+            self.seq.how = self.seq.how.other();
+        }
         self.stats.tx += 1;
         if self.mode == Mode::SbfdEcho {
             self.stats.echo_tx += 1;
@@ -1103,6 +1109,38 @@ mod tests {
             n.run(10_000, |_| false);
             assert_eq!(n.states(), [Down, Down]);
             assert!(n.s[0].stats.auth_fail > 5 && n.s[1].stats.auth_fail > 5);
+        }
+    }
+
+    /// A peer that waits for our first packet may calculate digests like FRR.
+    #[test]
+    fn both_kinds_of_digests() {
+        let (keys, mut now, mut kinds) = (Net::new(fast(10, 3), fast(10, 3)).keys, Instant::now(), vec![]);
+        let p = Params { key_chain: Some("k".into()), ..fast(10, 3) };
+        let mut s = Session::new(5, Mode::Async, p, Rng::new(1));
+        let mut last = |s: &mut Session, now: Instant| {
+            let mut out = vec![];
+            s.tick(now, &keys, &mut out);
+            for o in out {
+                let Out::Control(b) = o else { continue };
+                let (_, a, w) = Packet::parse(&b).unwrap();
+                kinds.push(a.unwrap().verify(AuthType::Sha1, w, "s3cret").unwrap().1);
+            }
+            std::mem::take(&mut kinds)
+        };
+        let mut seen = vec![];
+        for _ in 0..40 {
+            seen.extend(last(&mut s, now));
+            now += Duration::from_millis(100);
+        }
+        assert!(seen.len() > 2 && seen[0] == Digest::Rfc && seen.windows(2).all(|w| w[0] != w[1]), "{seen:?}");
+        for how in [Digest::Hmac, Digest::Rfc] {
+            let p = Packet { diag: 0, state: Down, flags: 0, mult: 3, my_discr: 2, your_discr: 5, min_tx: 1_000_000, min_rx: 1, min_echo_rx: 0 };
+            let b = p.write_signed(AuthType::Sha1, 1, "s3cret", s.seq.rx.unwrap_or(7) + 1, how);
+            let (p, a, w) = Packet::parse(&b).unwrap();
+            s.receive(&p, a, w, now, &keys, &mut vec![]);
+            now += Duration::from_millis(1100);
+            assert!(last(&mut s, now).iter().all(|k| *k == how));
         }
     }
 

@@ -1,10 +1,13 @@
 //! Sockets with the options routing protocols need. All are non-blocking.
 
-use socket2::{Domain, InterfaceIndexOrAddress, MsgHdr, Protocol, SockAddr, SockFilter, Socket, Type};
+use socket2::{Domain, InterfaceIndexOrAddress, Protocol, SockFilter, Socket, Type};
 use std::io::{self, IoSlice, Read};
-use std::mem::{size_of, zeroed};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
+pub use sys::setopt;
+use sys::message::{self, Control};
+use sys::{Addr, Link};
+use zerocopy::{Immutable, IntoBytes};
 
 pub struct Sock {
     s: Socket,
@@ -29,46 +32,11 @@ pub struct SendOpt {
     pub ttl: Option<u8>,
 }
 
-fn check(r: libc::c_int) -> io::Result<libc::c_int> {
-    if r < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(r)
-    }
-}
-
 pub fn would_block(e: &io::Error) -> bool {
     matches!(
         e.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
     )
-}
-
-/// Set an option that `socket2` does not have.
-pub fn setopt<T>(fd: RawFd, level: i32, name: i32, v: &T) -> io::Result<()> {
-    check(unsafe {
-        libc::setsockopt(
-            fd,
-            level,
-            name,
-            v as *const T as *const _,
-            size_of::<T>() as _,
-        )
-    })
-    .map(drop)
-}
-
-/// An address of the link layer, for packet sockets.
-pub fn link_addr(a: libc::sockaddr_ll) -> SockAddr {
-    // SAFETY: the storage has room for every kind of address.
-    let r = unsafe {
-        SockAddr::try_init(|to, len| {
-            *to.cast() = a;
-            *len = size_of::<libc::sockaddr_ll>() as _;
-            Ok(())
-        })
-    };
-    r.expect("nothing that can fail").1
 }
 
 /// Receive a packet with what the kernel tells about it. `None`: nothing there.
@@ -78,77 +46,47 @@ pub fn receive(
     buf: &mut [u8],
     mut other: impl FnMut(i32, i32, &[u8]),
 ) -> io::Result<Option<Meta>> {
-    /// SAFETY: `T` has to be valid for all bytes.
-    unsafe fn get<T>(d: &[u8]) -> Option<T> {
-        (d.len() >= size_of::<T>()).then(|| std::ptr::read_unaligned(d.as_ptr().cast()))
+    fn at<const N: usize>(d: &[u8], at: usize) -> Option<[u8; N]> {
+        d.get(at..at + N)?.try_into().ok()
     }
-    let mut ctl = [0u64; 64];
-    let mut iov = libc::iovec {
-        iov_base: buf.as_mut_ptr().cast(),
-        iov_len: buf.len(),
+    let mut ctl = Control::<64>::default();
+    let (len, from) = match message::receive(&fd, buf, &mut ctl) {
+        Err(e) if would_block(&e) => return Ok(None),
+        r => r?,
     };
-    // SAFETY: all pointers are valid for the call, and the kernel fills in the lengths.
-    unsafe {
-        let mut m: libc::msghdr = zeroed();
-        let r = SockAddr::try_init(|from, len| {
-            m.msg_name = from.cast();
-            m.msg_namelen = *len;
-            m.msg_iov = &mut iov;
-            m.msg_iovlen = 1;
-            m.msg_control = ctl.as_mut_ptr().cast();
-            m.msg_controllen = size_of_val(&ctl) as _;
-            let n = libc::recvmsg(fd, &mut m, 0);
-            *len = m.msg_namelen;
-            if n < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(n as usize)
+    let mut meta = Meta {
+        len,
+        src: from
+            .to_socket()
+            .unwrap_or(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0)),
+        dst: None,
+        ifindex: 0,
+        ttl: None,
+    };
+    for (level, ty, d) in ctl.iter() {
+        match (level, ty) {
+            // struct in_pktinfo: interface, our address, the destination
+            (libc::IPPROTO_IP, libc::IP_PKTINFO) => {
+                if let (Some(i), Some(a)) = (at(d, 0), at::<4>(d, 8)) {
+                    meta.ifindex = u32::from_ne_bytes(i);
+                    meta.dst = Some(a.into());
+                }
             }
-        });
-        let (len, from) = match r {
-            Err(e) if would_block(&e) => return Ok(None),
-            r => r?,
-        };
-        let mut meta = Meta {
-            len,
-            src: from
-                .as_socket()
-                .unwrap_or(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0)),
-            dst: None,
-            ifindex: 0,
-            ttl: None,
-        };
-        let mut c = libc::CMSG_FIRSTHDR(&m);
-        while !c.is_null() {
-            let p = libc::CMSG_DATA(c);
-            let len = (*c).cmsg_len as usize - (p as usize - c as usize);
-            let d = std::slice::from_raw_parts(p, len);
-            match ((*c).cmsg_level, (*c).cmsg_type) {
-                (libc::IPPROTO_IP, libc::IP_PKTINFO) => {
-                    if let Some(i) = get::<libc::in_pktinfo>(d) {
-                        meta.ifindex = i.ipi_ifindex as u32;
-                        meta.dst = Some(Ipv4Addr::from(u32::from_be(i.ipi_addr.s_addr)).into());
-                    }
+            // struct in6_pktinfo: the destination, interface
+            (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
+                if let (Some(a), Some(i)) = (at::<16>(d, 0), at(d, 16)) {
+                    meta.ifindex = u32::from_ne_bytes(i);
+                    meta.dst = Some(a.into());
                 }
-                (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
-                    if let Some(i) = get::<libc::in6_pktinfo>(d) {
-                        meta.ifindex = i.ipi6_ifindex;
-                        meta.dst = Some(Ipv6Addr::from(i.ipi6_addr.s6_addr).into());
-                    }
-                }
-                (libc::IPPROTO_IP, libc::IP_TTL) | (libc::IPPROTO_IPV6, libc::IPV6_HOPLIMIT) => {
-                    meta.ttl = get::<i32>(d).map(|t| t as u8);
-                }
-                (level, ty) => other(level, ty, d),
             }
-            c = libc::CMSG_NXTHDR(&m, c);
+            (libc::IPPROTO_IP, libc::IP_TTL) | (libc::IPPROTO_IPV6, libc::IPV6_HOPLIMIT) => {
+                meta.ttl = at(d, 0).map(|t| i32::from_ne_bytes(t) as u8);
+            }
+            (level, ty) => other(level, ty, d),
         }
-        Ok(Some(meta))
     }
+    Ok(Some(meta))
 }
-
-#[repr(align(8))]
-struct Control([u8; 256]);
 
 impl Sock {
     fn new(v6: bool, ty: Type, proto: Option<Protocol>) -> io::Result<Sock> {
@@ -180,15 +118,12 @@ impl Sock {
             Type::RAW.nonblocking().cloexec(),
             Some(Protocol::from(0)),
         )?;
-        s.bind(&link_addr(libc::sockaddr_ll {
-            sll_family: libc::AF_PACKET as _,
-            sll_protocol: ethertype.to_be(),
-            sll_ifindex: ifindex as i32,
-            sll_hatype: 0,
-            sll_pkttype: 0,
-            sll_halen: 0,
-            sll_addr: [0; 8],
-        }))?;
+        let a = Link {
+            protocol: ethertype,
+            ifindex,
+            ..Link::default()
+        };
+        sys::bind(&s, &a.into())?;
         Ok(Sock { s, v6: false })
     }
 
@@ -240,7 +175,7 @@ impl Sock {
         self.v6
     }
     fn opt(&self, level: i32, name: i32, v: i32) -> io::Result<()> {
-        setopt(self.fd(), level, name, &v)
+        setopt(&self.s, level, name, &v)
     }
     fn packet_info(&self) -> io::Result<()> {
         if self.v6 {
@@ -374,65 +309,47 @@ impl Sock {
                 a.set_scope_id(o.ifindex);
             }
         }
-        unsafe {
-            let mut ctl = Control([0; 256]);
-            let mut used = 0usize;
-            let mut put = |level: i32, ty: i32, d: &[u8]| {
-                let h = ctl.0.as_mut_ptr().add(used) as *mut libc::cmsghdr;
-                (*h).cmsg_level = level;
-                (*h).cmsg_type = ty;
-                (*h).cmsg_len = libc::CMSG_LEN(d.len() as _) as _;
-                std::ptr::copy_nonoverlapping(d.as_ptr(), libc::CMSG_DATA(h), d.len());
-                used += libc::CMSG_SPACE(d.len() as _) as usize;
-            };
-            fn raw<T>(v: &T) -> &[u8] {
-                unsafe { std::slice::from_raw_parts(v as *const T as *const u8, size_of::<T>()) }
+        let mut ctl = Control::<16>::default();
+        if self.v6 {
+            if o.src.is_some() || o.ifindex != 0 {
+                let a = if let Some(IpAddr::V6(a)) = o.src {
+                    a
+                } else {
+                    Ipv6Addr::UNSPECIFIED
+                };
+                let mut i = [0; 20];
+                i[..16].copy_from_slice(&a.octets());
+                i[16..].copy_from_slice(&o.ifindex.to_ne_bytes());
+                ctl.push(libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, &i)?;
             }
-            if self.v6 {
-                if o.src.is_some() || o.ifindex != 0 {
-                    let a = if let Some(IpAddr::V6(a)) = o.src {
-                        a
-                    } else {
-                        Ipv6Addr::UNSPECIFIED
-                    };
-                    let i = libc::in6_pktinfo {
-                        ipi6_addr: libc::in6_addr {
-                            s6_addr: a.octets(),
-                        },
-                        ipi6_ifindex: o.ifindex,
-                    };
-                    put(libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, raw(&i));
-                }
-                if let Some(t) = o.ttl {
-                    put(libc::IPPROTO_IPV6, libc::IPV6_HOPLIMIT, raw(&(t as i32)));
-                }
-            } else {
-                if o.src.is_some() || o.ifindex != 0 {
-                    let a = if let Some(IpAddr::V4(a)) = o.src {
-                        a
-                    } else {
-                        Ipv4Addr::UNSPECIFIED
-                    };
-                    let i = libc::in_pktinfo {
-                        ipi_ifindex: o.ifindex as i32,
-                        ipi_spec_dst: libc::in_addr {
-                            s_addr: u32::from(a).to_be(),
-                        },
-                        ipi_addr: libc::in_addr { s_addr: 0 },
-                    };
-                    put(libc::IPPROTO_IP, libc::IP_PKTINFO, raw(&i));
-                }
-                if let Some(t) = o.ttl {
-                    put(libc::IPPROTO_IP, libc::IP_TTL, raw(&(t as i32)));
-                }
+            if let Some(t) = o.ttl {
+                ctl.push(
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_HOPLIMIT,
+                    &(t as i32).to_ne_bytes(),
+                )?;
             }
-            let (to, data) = (to.into(), [IoSlice::new(data)]);
-            let mut m = MsgHdr::new().with_addr(&to).with_buffers(&data);
-            if used > 0 {
-                m = m.with_control(&ctl.0[..used]);
+        } else {
+            if o.src.is_some() || o.ifindex != 0 {
+                let a = if let Some(IpAddr::V4(a)) = o.src {
+                    a
+                } else {
+                    Ipv4Addr::UNSPECIFIED
+                };
+                let mut i = [0; 12];
+                i[..4].copy_from_slice(&o.ifindex.to_ne_bytes());
+                i[4..8].copy_from_slice(&a.octets());
+                ctl.push(libc::IPPROTO_IP, libc::IP_PKTINFO, &i)?;
             }
-            self.s.sendmsg(&m, libc::MSG_NOSIGNAL).map(drop)
+            if let Some(t) = o.ttl {
+                ctl.push(
+                    libc::IPPROTO_IP,
+                    libc::IP_TTL,
+                    &(t as i32).to_ne_bytes(),
+                )?;
+            }
         }
+        message::send(&self.s, &to.into(), &[IoSlice::new(data)], &ctl).map(drop)
     }
 
     /// Read from a stream or a packet socket. `None`: nothing there now; `Some(0)`: closed.
@@ -485,9 +402,10 @@ impl Sock {
     /// Sign and verify TCP segments to and from `peer` (RFC 2385). An empty key
     /// turns it off.
     pub fn tcp_md5(&self, peer: IpAddr, key: &str) -> io::Result<()> {
+        #[derive(IntoBytes, Immutable)]
         #[repr(C)]
         struct Md5Sig {
-            addr: libc::sockaddr_storage,
+            addr: [u8; 128],
             flags: u8,
             prefixlen: u8,
             keylen: u16,
@@ -500,17 +418,15 @@ impl Sock {
                 "the password is longer than 80 characters",
             ));
         }
-        let addr = SockAddr::from(SocketAddr::new(peer, 0));
         let m = Md5Sig {
-            // SAFETY: a `SockAddr` always has the size of the storage.
-            addr: unsafe { *addr.as_ptr().cast() },
+            addr: Addr::from(peer).storage(),
             flags: 0,
             prefixlen: 0,
             keylen: key.len() as u16,
             ifindex: 0,
             key: crate::cli::fixed(key),
         };
-        match setopt(self.fd(), libc::IPPROTO_TCP, libc::TCP_MD5SIG, &m) {
+        match setopt(&self.s, libc::IPPROTO_TCP, libc::TCP_MD5SIG, &m) {
             // There was no key to remove.
             Err(e) if key.is_empty() && e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
             r => r,

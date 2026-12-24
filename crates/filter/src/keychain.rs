@@ -70,10 +70,9 @@ fn time(w: &[&str]) -> Result<i64> {
         if !(1..=31).contains(&day) || !(1970..=9999).contains(&year) {
             return None;
         }
-        // Years begin in March, so that the leap day is the last.
-        let (y, m2) = if month < 2 { (year - 1, month as i64 + 10) } else { (year, month as i64 - 2) };
-        let days = y * 365 + y / 4 - y / 100 + y / 400 + (153 * m2 + 2) / 5 + day - 1 - 719_468;
-        Some(days * 86_400 + h * 3600 + m * 60 + s)
+        // The 31st of a shorter month is a day of the next one.
+        let first = jiff::civil::Date::new(year as i16, month as i8 + 1, 1).ok()?.at(h as i8, m as i8, 0, 0).to_zoned_datetime(jiff::tz::TimeZone::UTC).ok()?;
+        Some(first.timestamp().as_second() + (day - 1) * 86_400 + s)
     };
     parse().ok_or_else(|| format!("invalid time '{}'", w.join(" ")).into())
 }
@@ -125,7 +124,7 @@ impl KeyChain {
             return Ok(());
         };
         let id = num(key.trim_start_matches("key "), 0, u32::MAX)?;
-        let k = self.keys.get_mut(&id).ok_or("the key is gone")?;
+        let k = self.keys.get_mut(&id).ok_or_else(|| module_api::absent("the key is gone"))?;
         match w {
             [_] if !no && matches!(w[0], "key-string" | "cryptographic-algorithm") => return Err("Command incomplete".into()),
             ["key-string", s @ ..] => k.secret = if no { String::new() } else { s.join(" ") },

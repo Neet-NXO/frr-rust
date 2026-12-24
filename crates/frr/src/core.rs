@@ -2,18 +2,23 @@
 //! definitions of lists, route maps and keys. Protocols keep copies of these.
 
 use crate::host::lock;
-use crate::logging::{self, Targets};
+use crate::logging::{self, Target, Targets};
+use nix::syslog::Facility;
 use filter::Filters;
 use module_api::log::Level;
 use module_api::*;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-pub struct Core;
+pub struct Core {
+    /// `hostname` names the machine too.
+    pub names_machine: bool,
+}
 pub const NAME: &str = "core";
 
 #[derive(Default)]
 struct Running {
+    names_machine: bool,
     /// Section (`line vty` or none) and statement.
     lines: Mutex<Vec<(bool, String)>>,
     filters: Mutex<Filters>,
@@ -27,21 +32,28 @@ const COMMANDS: &[Command] = {
         Command::exec("show <ip|ipv6> prefix-list [NAME]", "Prefix lists"),
         Command::exec("show <ip|ipv6> access-list [NAME]", "Access lists"),
         Command::exec("show route-map [NAME]", "Route maps"),
-        Command::config(Top, "hostname NAME", "Name shown in the prompt"),
-        Command::config(Top, "domainname NAME", "Domain name"),
+        Command::config(Top, "hostname NAME", "Name of this machine, also in the prompt and for neighbours"),
+        Command::config(Top, "domainname NAME", "Domain name for neighbours (BGP)"),
         Command::config(Top, "frr version LINE...", "Version that wrote the configuration"),
         Command::config(Top, "frr defaults <traditional|datacenter>", "Set of default settings"),
         Command::config(Top, "log stdout [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", LEVELS),
         Command::config(Top, "log syslog [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", LEVELS),
         Command::config(Top, "log file FILE [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", LEVELS),
+        Command::config(Top, "log daemon NAME file FILE [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", "File for the messages of one protocol, by the name of FRR's daemon"),
+        Command::config(Top, "log filtered-file FILE [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", "File for messages that contain one of the texts of `log filter-text`"),
+        Command::config(Top, "log filter-text LINE...", "Text of messages for the filtered file; can be repeated"),
+        Command::config(Top, "log immediate-mode", "Write each message at once (always the case)"),
+        Command::config(Top, "log record-severity", "Write the level of each message"),
         Command::config(Top, "log facility NAME", "Facility for syslog"),
         Command::config(Top, "log record-priority", "Write the level of each message"),
         Command::config(Top, "log timestamp precision (0-6)", "Digits after the second"),
         Command::config(Top, "agentx [SOCKET]", "Show the protocols to SNMP, through the agent at a socket (default /var/agentx/master) or at tcp:ADDRESS:PORT"),
         Command::config(Top, "log commands", "Log all commands"),
+        Command::config(Top, "log unique-id", "Write a number that tells which message it is, whatever is filled in"),
+        Command::config(Top, "log monitor [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", "Messages for users with `terminal monitor`, up to this level (debugging)"),
         Command::config(Top, "service integrated-vtysh-config", "One configuration file (always the case)"),
         Command::config(Top, "service password-encryption", "Do not keep passwords of the command line readable"),
-        Command::config(Top, "service advanced-vty", "Accepted for compatibility"),
+        Command::config(Top, "service advanced-vty", "Telnet users may do everything at once, unless there is an `enable password`"),
         Command::config(Top, "service terminal-length (0-512)", "Lines of the screens of telnet users, 0 for no pauses"),
         Command::config(Top, "banner motd line LINE...", "Text shown to telnet users"),
         Command::config(Top, "banner motd file FILE", "Text shown to telnet users"),
@@ -54,6 +66,23 @@ const COMMANDS: &[Command] = {
         Command::config(LineVty, "ipv6 access-class NAME", "Access list for the IPv6 addresses of telnet users"),
     ]
 };
+
+/// FRR's daemons and the modules here.
+const DAEMONS: &[(&str, &str)] = &[
+    ("zebra", "zebra"), ("mgmtd", "mgmt"), ("staticd", "zebra"), ("pbrd", "zebra"), ("bgpd", "bgp"), ("ripd", "rip"), ("ripngd", "ripng"),
+    ("ospfd", "ospf"), ("ospf6d", "ospf6"), ("isisd", "isis"), ("fabricd", "openfabric"), ("nhrpd", "nhrp"), ("ldpd", "ldp"), ("babeld", "babel"),
+    ("eigrpd", "eigrp"), ("pimd", "pim"), ("pim6d", "pim6"), ("bfdd", "bfd"), ("vrrpd", "vrrp"), ("pathd", "srte"),
+];
+
+/// `log monitor`
+pub fn monitor_level(conf: &str) -> Level {
+    conf.lines().find_map(|l| l.strip_prefix("log monitor")).and_then(|l| level(l.split_whitespace().next().as_ref()).ok()).unwrap_or(Level::Debug)
+}
+
+/// What FRR's daemon is here.
+pub fn module_of(daemon: &str) -> Option<&'static str> {
+    DAEMONS.iter().find(|x| x.0 == daemon).map(|x| x.1)
+}
 
 /// Apply `log ...` statements in another process.
 pub fn set_log(text: &str) -> Result<(), String> {
@@ -80,7 +109,7 @@ impl Module for Core {
         COMMANDS
     }
     fn start(&self, _: Context) -> Result<Arc<dyn Instance>, String> {
-        Ok(Arc::new(Running::default()))
+        Ok(Arc::new(Running { names_machine: self.names_machine, ..Default::default() }))
     }
 }
 
@@ -94,7 +123,9 @@ fn key(vty: bool, w: &[&str]) -> Option<usize> {
         ["frr", "version" | "defaults", ..] | ["enable", "password", ..] => 2,
         ["service", ..] | ["banner", "motd", ..] => 2,
         ["log", "timestamp", "precision", ..] => 3,
-        ["log", "stdout" | "syslog" | "file" | "facility" | "record-priority" | "commands", ..] => 2,
+        ["log", "stdout" | "syslog" | "file" | "facility" | "record-priority" | "record-severity" | "immediate-mode" | "filtered-file" | "commands" | "unique-id" | "monitor", ..] => 2,
+        ["log", "daemon", _, "file", ..] => 4,
+        ["log", "filter-text", _, ..] => w.len(),
         ["line", "vty"] | ["allow-reserved-ranges"] => w.len(),
         _ => return None,
     })
@@ -125,19 +156,28 @@ fn targets(lines: &[(bool, String)]) -> Result<Targets, String> {
                 continue;
             }
             ["log", "syslog", ..] => t.syslog = Some(level(w.get(2))?),
-            ["log", "file", p, ..] => t.file = Some((p.into(), level(w.get(3))?)),
-            ["log", "record-priority"] => t.priority = true,
+            ["log", "file", p, ..] => t.files.push(Target { path: p.into(), level: level(w.get(3))?, module: None, filtered: false }),
+            ["log", "filtered-file", p, ..] => t.files.push(Target { path: p.into(), level: level(w.get(3))?, module: None, filtered: true }),
+            ["log", "daemon", d, "file", p, ..] => {
+                let module = DAEMONS.iter().find(|x| x.0 == d).ok_or(format!("there is no daemon {d}"))?.1;
+                t.files.push(Target { path: p.into(), level: level(w.get(5))?, module: Some(module.into()), filtered: false });
+            }
+            ["log", "filter-text", ..] => t.filters.push(l.split_once("filter-text ").map_or("", |x| x.1).into()),
+            ["log", "record-priority" | "record-severity"] => t.priority = true,
+            ["log", "unique-id"] => t.unique_id = true,
             ["log", "timestamp", "precision", n] => t.precision = n.parse().ok().filter(|n| *n <= 6).ok_or("precision is 0 to 6")?,
             ["log", "facility", f] => {
                 t.facility = match f {
-                    "kern" => libc::LOG_KERN,
-                    "user" => libc::LOG_USER,
-                    "daemon" => libc::LOG_DAEMON,
-                    "auth" => libc::LOG_AUTH,
-                    "syslog" => libc::LOG_SYSLOG,
+                    "kern" => Facility::LOG_KERN,
+                    "user" => Facility::LOG_USER,
+                    "daemon" => Facility::LOG_DAEMON,
+                    "auth" => Facility::LOG_AUTH,
+                    "syslog" => Facility::LOG_SYSLOG,
                     _ => {
-                        let n: i32 = f.strip_prefix("local").and_then(|n| n.parse().ok()).filter(|n| (0..8).contains(n)).ok_or(format!("unknown facility '{f}'"))?;
-                        libc::LOG_LOCAL0 + (n << 3)
+                        use Facility::*;
+                        let local = [LOG_LOCAL0, LOG_LOCAL1, LOG_LOCAL2, LOG_LOCAL3, LOG_LOCAL4, LOG_LOCAL5, LOG_LOCAL6, LOG_LOCAL7];
+                        let n: Option<usize> = f.strip_prefix("local").and_then(|n| n.parse().ok());
+                        *n.and_then(|n| local.get(n)).ok_or(format!("unknown facility '{f}'"))?
                     }
                 }
             }
@@ -145,7 +185,7 @@ fn targets(lines: &[(bool, String)]) -> Result<Targets, String> {
         }
     }
     // Without `log stdout`, only if there is no other place to look.
-    if !any && (t.syslog.is_some() || t.file.is_some()) {
+    if !any && (t.syslog.is_some() || !t.files.is_empty()) {
         t.stdout = None;
     }
     Ok(t)
@@ -167,6 +207,14 @@ impl Running {
         if w.len() < n || (!no && w.len() == 1 && w[0] != "login" && w[0] != "agentx" && w[0] != "allow-reserved-ranges") {
             return Err("Command incomplete".into());
         }
+        if let (false, ["hostname", n]) = (no, &w[..]) {
+            if !crate::hostname::valid(n) {
+                return Err("a host name has letters, digits, '-', '_' and '.', and at most 64 of them".into());
+            }
+        }
+        if let ["log", "monitor", l @ ..] = &w[..] {
+            level(l.first())?;
+        }
         let at = lines.iter().position(same);
         // Only this one means something when negated.
         let keep = !no || (vty && w[0] == "login");
@@ -185,6 +233,8 @@ impl Instance for Running {
         let mut g = lock(&self.lines);
         let mut filters = lock(&self.filters);
         let before = targets(&g).unwrap_or_default();
+        let name = |g: &[(bool, String)]| g.iter().find_map(|l| l.1.strip_prefix("hostname ").map(String::from));
+        let old = name(&g);
         let r = new
             .iter()
             .map(|l| {
@@ -195,13 +245,17 @@ impl Instance for Running {
                 }
                 let t = targets(&v)?;
                 // Open the file now, to answer for it.
-                if t.file != before.file && t.file != targets(&g).unwrap_or_default().file {
+                if t.files != before.files && t.files != targets(&g).unwrap_or_default().files {
                     logging::set(t)?;
                 }
                 *g = v;
                 Ok(())
             })
             .collect();
+        // Without the statement it keeps the name that it has.
+        if let Some(n) = name(&g).filter(|n| self.names_machine && old.as_ref() != Some(n)) {
+            crate::hostname::set(&n);
+        }
         if g.iter().any(|l| l.1 == "service password-encryption") {
             for l in g.iter_mut().filter(|l| !l.0) {
                 l.1 = crate::password::encrypted(&l.1);
@@ -252,7 +306,17 @@ impl Instance for Running {
         let t = targets(&lock(&self.lines))?;
         writeln!(out, "stdout: {}", t.stdout.map_or("off".into(), |l| l.to_string()))?;
         writeln!(out, "syslog: {}", t.syslog.map_or("off".into(), |l| l.to_string()))?;
-        writeln!(out, "file: {}\n", t.file.map_or("off".into(), |(p, l)| format!("{} {l}", p.display())))?;
+        if t.files.is_empty() {
+            writeln!(out, "file: off")?;
+        }
+        for f in &t.files {
+            let only = f.module.as_ref().map_or(String::new(), |m| format!(", only {m}")) + if f.filtered { ", filtered" } else { "" };
+            writeln!(out, "file: {} {}{only}", f.path.display(), f.level)?;
+        }
+        for x in &t.filters {
+            writeln!(out, "filter: {x}")?;
+        }
+        writeln!(out)?;
         for l in logging::all() {
             writeln!(out, "{l}")?;
         }
@@ -284,6 +348,27 @@ mod tests {
         assert_eq!(show("show ip prefix-list P").unwrap(), "ip prefix-list P seq 5 permit any\n");
         assert_eq!(show("show ipv6 prefix-list").unwrap(), "");
         assert_eq!(show("show route-map M").unwrap(), "route-map M permit 1\n set tag 5\nexit\n");
+        assert!(c("log monitor\nlog monitor errors\nno log unique-id\nno log monitor").iter().all(|r| r.is_ok()));
+        assert!(matches!(c("log monitor loud")[0], Err(CmdError::Failed(_))));
+        assert!(!r.running_config().contains("log "));
+        assert!(c("log unique-id")[0].is_ok() && r.running_config().starts_with("log unique-id\n"));
+        assert!(targets(&[(false, "log unique-id".into())]).unwrap().unique_id);
+        c("no log unique-id");
         assert_eq!(c("log syslog warnings\nlog stdout loud")[1], Err("unknown level 'loud'".into()));
+    }
+
+    #[test]
+    fn log_files() {
+        let l = |t: &str| t.lines().map(|l| (false, l.to_string())).collect::<Vec<_>>();
+        let t = targets(&l("log file /a\nlog daemon bgpd file /b warnings\nlog filtered-file /c\nlog filter-text one two\nlog filter-text x")).unwrap();
+        let files: Vec<_> = t.files.iter().map(|f| (f.path.to_str().unwrap(), f.level, f.module.as_deref(), f.filtered)).collect();
+        assert_eq!(files, [("/a", Level::Debug, None, false), ("/b", Level::Warn, Some("bgp"), false), ("/c", Level::Debug, None, true)]);
+        assert_eq!((t.filters, t.stdout), (vec!["one two".to_string(), "x".into()], None));
+        assert!(targets(&l("log daemon nobody file /b")).is_err());
+        // Each daemon has a statement of its own.
+        let r = Running::default();
+        let c = module_api::config::parse("log daemon bgpd file /dev/null\nlog daemon zebra file /dev/null\nlog daemon bgpd file /dev/null debugging\nlog filter-text a b\nlog filter-text c\nno log filter-text a b");
+        assert!(r.configure(&c).iter().all(|r| r.is_ok()));
+        assert_eq!(r.running_config(), "log daemon bgpd file /dev/null debugging\nlog daemon zebra file /dev/null\nlog filter-text c\n");
     }
 }

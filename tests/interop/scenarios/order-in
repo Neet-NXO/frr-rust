@@ -1,0 +1,129 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ neighbor 10.0.0.2 remote-as 65000
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ neighbor 10.0.0.14 remote-as 65014
+ neighbor 10.0.0.15 remote-as 65015
+ neighbor 10.0.0.16 remote-as 65016
+ address-family ipv4 unicast
+  neighbor 10.0.0.11 soft-reconfiguration inbound
+  neighbor 10.0.0.11 route-map CHAIN in
+  neighbor 10.0.0.12 soft-reconfiguration inbound
+  neighbor 10.0.0.12 route-map CALLS in
+  neighbor 10.0.0.13 soft-reconfiguration inbound
+  neighbor 10.0.0.13 route-map HOP in
+  neighbor 10.0.0.14 soft-reconfiguration inbound
+  neighbor 10.0.0.14 route-map ABSENT in
+  neighbor 10.0.0.15 prefix-list WORDS in
+  neighbor 10.0.0.16 prefix-list NONE in
+exit
+ip prefix-list WORDS description no rules at all
+ip prefix-list ONE seq 5 permit 10.1.0.0/16
+ip prefix-list TWO seq 5 permit 10.2.0.0/16
+ip prefix-list ORDER seq 20 permit 10.0.0.0/8 le 24
+ip prefix-list ORDER seq 10 deny 10.3.0.0/16 ge 20
+bgp community-list standard C1 seq 5 permit 65011:1
+bgp as-path access-list LONG seq 5 permit _7_
+route-map CHAIN permit 10
+ match ip address prefix-list ORDER
+ set metric 10
+ on-match next
+exit
+route-map CHAIN permit 20
+ match community C1
+ set metric +5
+ on-match goto 40
+exit
+route-map CHAIN deny 30
+ match ip address prefix-list ONE
+exit
+route-map CHAIN permit 40
+ match metric 15
+ set community 65000:40 additive
+exit
+route-map CALLS permit 10
+ match ip address prefix-list ONE
+ set metric 1
+ call MISSING
+exit
+route-map CALLS permit 20
+ match ip address prefix-list TWO
+ set metric 2
+ call INNER
+ on-match next
+exit
+route-map CALLS permit 30
+ match metric 7
+ set local-preference 130
+exit
+route-map INNER deny 5
+ match as-path LONG
+exit
+route-map INNER permit 10
+ set metric 7
+exit
+route-map HOP permit 10
+ match ip address prefix-list ONE
+ set ip next-hop 10.0.0.13
+exit
+route-map HOP permit 20
+ match ip address prefix-list TWO
+ set ip next-hop 10.0.0.1
+exit
+route-map HOP permit 30
+exit
+route-map ABSENT permit 10
+ match local-preference 100
+ set community 65000:100
+exit
+route-map ABSENT permit 20
+ match local-preference 0
+ match metric 0
+ set community 65000:200
+exit
+route-map ABSENT permit 30
+ set community 65000:300
+exit
+---
+peer 2
+peer 11
+peer 12
+peer 13
+peer 14
+peer 15
+peer 16
+# Conditions of a chain: all, the first only, not the first, none.
+send 11 10.1.0.0/16 comm=65011:1
+send 11 10.2.0.0/16
+send 11 10.3.1.0/24 comm=65011:1
+send 11 10.3.0.0/16 comm=65011:1
+send 11 172.16.0.0/16 med=10 comm=65011:1
+send 11 192.168.0.0/16 med=10
+# A map that is not there, and one that denies.
+send 12 10.1.0.0/16
+send 12 10.2.0.0/16 path=65012,8
+send 12 10.2.0.0/16 path=65012,7
+send 12 10.4.0.0/16 med=7
+# Our own address as next hop, before and after the map.
+send 13 10.1.0.0/16 nh=10.0.0.1
+send 13 10.2.0.0/16
+send 13 10.5.0.0/16 nh=10.0.0.1
+send 13 10.6.0.0/16
+# Attributes that are not there.
+send 14 10.41.0.0/16
+send 14 10.42.0.0/16 med=5
+# Lists without rules, and without anything.
+send 15 10.51.0.0/16
+send 16 10.61.0.0/16
+# Our own address, and who a route is for.
+send 15 10.0.0.1/32
+send 15 10.0.0.77/32
+send 15 10.52.0.0/16 ecomm=01090a0000010000
+send 15 10.53.0.0/16 ecomm=01090a0000090000
+dump a
+conf route-map CALLS permit 20; no call; exit; route-map CHAIN permit 10; no on-match next
+dump b

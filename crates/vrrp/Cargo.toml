@@ -6,7 +6,11 @@ version.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
+etherparse = "0.21"
 module-api = { path = "../module-api" }
 proto-rt = { path = "../proto-rt" }
 rib-api = { path = "../rib-api" }

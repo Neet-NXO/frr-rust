@@ -195,7 +195,7 @@ impl Config {
                 let v6 = name(1).last() == Some(&"ipv6");
                 let ifname = name(2).last().unwrap_or(&"").to_string();
                 let i = self.af[v6 as usize].ifs.get_mut(&ifname);
-                let i = i.ok_or("the interface is gone")?;
+                let i = i.ok_or_else(|| module_api::absent("the interface is gone"))?;
                 match w {
                     ["discovery", "hello", w @ ..] => times(&mut i.times, no, w),
                     ["disable-establish-hello"] => {
@@ -207,12 +207,12 @@ impl Config {
             }
             (Section::L2vpn | Section::L2vpnPw, w) => {
                 let n = name(0)[1].to_string();
-                let v = self.l2vpns.get_mut(&n).ok_or("the L2VPN is gone")?;
+                let v = self.l2vpns.get_mut(&n).ok_or_else(|| module_api::absent("the L2VPN is gone"))?;
                 if l.section() == Section::L2vpn {
                     v.configure(no, w)
                 } else {
                     let n = name(1).last().unwrap_or(&"").to_string();
-                    pw(v.pws.get_mut(&n).ok_or("the pseudowire is gone")?, no, w)
+                    pw(v.pws.get_mut(&n).ok_or_else(|| module_api::absent("the pseudowire is gone"))?, no, w)
                 }
             }
             _ => Err(CmdError::Unknown),

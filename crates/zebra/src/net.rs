@@ -29,6 +29,8 @@ const IFLA_EXT_MASK: u16 = 29;
 const IFLA_BR_VLAN_FILTERING: u16 = 7;
 const IFLA_BRPORT_LEARNING: u16 = 8;
 const IFLA_BRPORT_NEIGH_SUPPRESS: u16 = 32;
+const IFLA_BRPORT_BACKUP_PORT: u16 = 34;
+const IFLA_BRPORT_BACKUP_NHID: u16 = 44;
 const IFLA_VXLAN_LEARNING: u16 = 7;
 const IFLA_VXLAN_GROUP: u16 = 2;
 const IFLA_VXLAN_GROUP6: u16 = 16;
@@ -139,6 +141,8 @@ pub struct Link {
     /// neighbor discovery are answered on behalf of hosts behind it.
     pub learning: bool,
     pub suppress: bool,
+    /// Held down for some reason, of ours or of others.
+    pub protodown: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,6 +237,7 @@ pub fn parse_link(b: &[u8]) -> Option<Link> {
             IFLA_LINK => l.parent = nl::rd32(d, 0),
             IFLA_MASTER => l.master = nl::rd32(d, 0),
             IFLA_IFALIAS => l.alias = nl::get_str(d),
+            IFLA_PROTO_DOWN => l.protodown = d.first() == Some(&1),
             IFLA_LINKINFO => {
                 let get = |t: u16| Attrs::new(d).find(|a| a.0 == t).map(|a| a.1);
                 l.kind = get(IFLA_INFO_KIND).map_or(String::new(), nl::get_str);
@@ -349,6 +354,19 @@ pub fn parse_route(b: &[u8]) -> Option<KRoute> {
         r.nhs = vec![NextHop { gateway: gw, onlink: flags & nl::RTNH_F_ONLINK != 0, ..NextHop::interface(oif) }];
     }
     Some(r)
+}
+
+/// A route of ours that is for packets from certain sources: table, source, destination.
+pub fn parse_source_route(b: &[u8]) -> Option<crate::rib::SourceRoute> {
+    // Copies of a route for single hosts have a source as well.
+    if b.len() < 12 || b[0] != libc::AF_INET6 as u8 || b[2] == 0 || nl::rd32(b, 8) & nl::RTM_F_CLONED != 0 || !crate::rib::is_our_rtprot(b[5]) {
+        return None;
+    }
+    let of = |what: u16| Attrs::after(b, 12).find(|a| a.0 == what).map(|a| a.1);
+    let table = of(libc::RTA_TABLE).map_or(b[4] as u32, |d| nl::rd32(d, 0));
+    let dst = of(libc::RTA_DST).map_or(Some(IpAddr::from([0; 16])), nl::get_ip)?;
+    let ours = of(libc::RTA_PRIORITY).is_some_and(|d| nl::rd32(d, 0) == crate::rib::KERNEL_METRIC);
+    ours.then_some((table, Prefix::new(nl::get_ip(of(libc::RTA_SRC)?)?, b[2]), Prefix::new(dst, b[1])))
 }
 
 /// A MAC address of a bridge port, or an IP neighbor.
@@ -471,6 +489,19 @@ pub fn set_port_learning(s: &mut NlSock, index: u32, learning: bool, suppress: b
         m.nest(IFLA_PROTINFO | nl::NLA_F_NESTED, |m| {
             m.attr(IFLA_BRPORT_LEARNING, &[learning as u8]);
             m.attr(IFLA_BRPORT_NEIGH_SUPPRESS, &[suppress as u8]);
+        })
+    })
+}
+
+/// While a bridge port has no carrier, send its frames through a tunnel device to a group
+/// of next hops. (0, 0): no longer.
+pub fn set_backup(s: &mut NlSock, index: u32, tunnel: u32, group: u32) -> R {
+    let mut b = nl::ifinfomsg(index, 0, 0);
+    b[0] = libc::AF_BRIDGE as u8;
+    s.request(libc::RTM_SETLINK, 0, &b, |m| {
+        m.nest(IFLA_PROTINFO | nl::NLA_F_NESTED, |m| {
+            m.u32(IFLA_BRPORT_BACKUP_PORT, tunnel);
+            m.u32(IFLA_BRPORT_BACKUP_NHID, group);
         })
     })
 }
@@ -618,26 +649,8 @@ pub fn parse_nexthop(b: &[u8]) -> Option<KNexthop> {
 
 /// Link speed in Mbit/s, from the driver.
 pub fn speed(name: &str) -> Option<u32> {
-    // struct ethtool_cmd; the speed is split over two halves.
-    let mut cmd = [0u32; 11];
-    cmd[0] = 1; // ETHTOOL_GSET
-    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
-    for (d, s) in ifr.ifr_name.iter_mut().zip(name.bytes().take(15)) {
-        *d = s as libc::c_char;
-    }
-    ifr.ifr_ifru.ifru_data = cmd.as_mut_ptr() as *mut _;
-    let r = unsafe {
-        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
-        if fd < 0 {
-            return None;
-        }
-        let r = libc::ioctl(fd, 0x8946, &mut ifr); // SIOCETHTOOL
-        libc::close(fd);
-        r
-    };
-    let b: Vec<u8> = cmd.iter().flat_map(|w| w.to_ne_bytes()).collect();
-    let speed = nl::rd16(&b, 12) as u32 | (nl::rd16(&b, 28) as u32) << 16;
-    (r == 0 && speed != 0 && speed != u32::MAX && speed != 0xffff).then_some(speed)
+    let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).ok()?;
+    sys::link_speed(&s, name)
 }
 
 // ---- requests ----
@@ -792,6 +805,11 @@ pub fn dump_addrs(s: &mut NlSock) -> std::io::Result<BTreeMap<u32, Vec<Addr>>> {
     })?;
     Ok(v)
 }
+/// Does the kernel have resilient next hop groups? If so, their buckets can be listed.
+pub fn has_resilient_groups(s: &mut NlSock) -> bool {
+    s.dump(nl::RTM_GETNEXTHOPBUCKET, &nl::nhmsg(0, 0, 0), |_| {}, |_| {}).is_ok()
+}
+
 pub fn dump_nexthops(s: &mut NlSock) -> std::io::Result<Vec<KNexthop>> {
     let mut v = vec![];
     s.dump(nl::RTM_GETNEXTHOP, &nl::nhmsg(0, 0, 0), |_| {}, |m| v.extend(parse_nexthop(m.body)))?;

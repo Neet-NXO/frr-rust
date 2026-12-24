@@ -621,6 +621,64 @@ fn bfd() {
     });
 }
 
+/// `ip ospf bfd quick`: sessions stay when the neighbor goes, and as soon as BFD hears it
+/// again the adjacency comes back, without waiting for hellos.
+#[test]
+fn bfd_quick() {
+    for kind in ["", ";network point-to-point"] {
+        let mut n = Net::new(false);
+        for _ in 0..2 {
+            n.router(&conf(false, "", &[&format!("lan:0:bfd 3 100 100 quick;hello-interval 30{kind}")]));
+        }
+        let l = n.link(&[(0, "lan", "10.0.1.1/24"), (1, "lan", "10.0.1.2/24")]);
+        n.run(200_000);
+        let (me, peer): (std::net::IpAddr, std::net::IpAddr) = ("10.0.1.1".parse().unwrap(), "10.0.1.2".parse().unwrap());
+        let full = |n: &Net, i: usize| n.state(i).iter().map(|x| x.1).collect::<Vec<_>>() == [Full];
+        assert!(full(&n, 0) && full(&n, 1));
+        let event = |n: &mut Net, up: bool| {
+            for (i, a) in [(0, peer), (1, me)] {
+                let e = &mut n.nodes[i].e;
+                e.now = n.now;
+                if up { e.bfd_up(1, a) } else { e.bfd_down(1, a) }
+            }
+        };
+        event(&mut n, true);
+        // The path fails and comes back.
+        n.set_up(l, false, true);
+        event(&mut n, false);
+        n.run(5000);
+        assert!(n.state(0).is_empty() && n.nodes[0].bfd[&peer], "the session is kept");
+        n.set_up(l, true, true);
+        event(&mut n, true);
+        n.run(500);
+        assert!(full(&n, 0) && full(&n, 1), "{:?} {:?}", n.state(0), n.state(1));
+        // The interfaces go down as well: no wait before the election.
+        n.set_up(l, false, false);
+        event(&mut n, false);
+        n.run(5000);
+        assert!(n.nodes[0].e.ifs.is_empty() && n.nodes[0].bfd[&peer]);
+        n.set_up(l, true, false);
+        event(&mut n, true);
+        n.run(500);
+        assert!(full(&n, 0) && full(&n, 1), "{:?} {:?}", n.state(0), n.state(1));
+        // BFD can also be earlier than the interface.
+        n.set_up(l, false, false);
+        event(&mut n, false);
+        n.run(1000);
+        event(&mut n, true);
+        n.set_up(l, true, false);
+        n.run(500);
+        assert!(full(&n, 0) && full(&n, 1), "{:?} {:?}", n.state(0), n.state(1));
+        // No longer quick: without a neighbor there is no session.
+        let c = n.nodes[0].conf.replace(" quick\n", "\n");
+        n.configure(0, &c);
+        assert!(n.nodes[0].e.quick.is_empty() && n.nodes[0].bfd[&peer]);
+        event(&mut n, false);
+        n.run(1);
+        assert!(!n.nodes[0].bfd[&peer]);
+    }
+}
+
 /// Compare with Floyd-Warshall over the links that are up.
 fn verify(n: &Net, v3: bool, count: usize) {
     const INF: u32 = 1 << 30;
@@ -653,4 +711,63 @@ fn verify(n: &Net, v3: bool, count: usize) {
             }
         }
     }
+}
+
+/// Lists between areas are about the networks. A range is announced if one of its
+/// networks passes, and with the cost of those that do. FRR filters OSPFv3 ranges less.
+#[test]
+fn filters_come_before_ranges() {
+    both(|v3| {
+        let (range, one, ip) = if v3 { ("2001:db8:ffff::/48", "2001:db8:ffff::1/128", "ipv6") } else { ("1.0.0.0/8", "1.1.1.1/32", "ip") };
+        let metric = |lists: &str| {
+            let mut n = chain(v3, &[
+                ("", &["lo:1", "right:1"]),
+                (&format!("area 1 range {range};area 1 filter-list prefix L out;exit;{lists}"), &["left:1", "lo:0", "right:0"]),
+                ("", &["left:0", "lo:0"]),
+            ]);
+            n.run(100_000);
+            n.check_sync();
+            n.metric(2, range)
+        };
+        // The range itself is not in the list.
+        assert!(metric(&format!("{ip} prefix-list L permit {one}")).is_some());
+        // All its networks are denied, although the list permits the range.
+        assert_eq!(metric(&format!("{ip} prefix-list L deny {one};{ip} prefix-list L permit any")), None);
+    });
+}
+
+/// Packets for the missing parts of an aggregate end where it was made.
+#[test]
+fn aggregates_do_not_loop() {
+    both(|v3| {
+        let (all, one) = if v3 { ("2001:db8:a000::/36", "2001:db8:a001::/48") } else { ("172.16.0.0/12", "172.16.1.0/24") };
+        let mut n = chain(v3, &[(&format!("redistribute static;summary-address {all}"), &["lo:0", "right:0"]), ("", &["lo:0", "left:0"])]);
+        n.run(100_000);
+        assert_eq!((n.metric(0, all), n.metric(1, all)), (None, None));
+        n.redist(0, Proto::Static, one, None);
+        n.run(20_000);
+        assert!(n.metric(1, all).is_some() && n.metric(1, one).is_none());
+        let own = n.nodes[0].fib[&all.parse().unwrap()].group.clone();
+        assert!(own.nexthops().iter().all(|h| h.blackhole), "{own:?}");
+        n.unredist(0, Proto::Static, one);
+        n.run(20_000);
+        assert_eq!((n.metric(0, all), n.metric(1, all)), (None, None));
+    });
+}
+
+/// `shutdown` ends the instance but not its configuration, and old forms of statements.
+#[test]
+fn shut_down() {
+    let mut n = chain(false, &[("", &["lo:0", "right:0"]), ("", &["lo:0", "left:0"])]);
+    n.run(100_000);
+    assert!(n.metric(0, "2.2.2.2/32").is_some());
+    let filters = Default::default();
+    let conf = |t: &str| {
+        let mut bad = vec![];
+        let c = ospf::conf::compile(false, &ospf::conf::SCHEMA.parse(t), &filters, &mut bad);
+        assert_eq!(bad, [""; 0]);
+        c.len()
+    };
+    assert_eq!((conf("router ospf\n shutdown\n"), conf("router ospf\n network 10.0.0.0/8 area 0\n")), (0, 1));
+    assert_eq!(conf("router ospf\n area 1 virtual-link 2.2.2.2 hello-interval 3 retransmit-interval 4 retransmit-window 50 transmit-delay 1 dead-interval 12\n"), 1);
 }

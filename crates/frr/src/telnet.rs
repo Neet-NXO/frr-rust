@@ -1,8 +1,10 @@
 //! The command line for telnet (`frr -P`), as FRR's daemons have it: with a
 //! password, two levels of rights, and pauses in long output.
 
-use crate::edit::Editor;
+use crate::edit::{Editor, Key};
+use crate::notices::Notices;
 use crate::host::Host;
+use crate::pager::{self, Pager};
 use crate::password;
 use crate::session::{Level, Session};
 use filter::Filters;
@@ -12,7 +14,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// zebra to mgmtd. All give the same command line here.
 const DAEMONS: std::ops::RangeInclusive<u16> = 2601..=2623;
@@ -80,6 +82,8 @@ struct Settings {
     login: bool,
     timeout: Option<Duration>,
     length: Option<usize>,
+    /// `service advanced-vty`
+    advanced: bool,
     access: [Option<String>; 2],
     banner: String,
 }
@@ -92,6 +96,7 @@ impl Settings {
             login: true,
             timeout: Some(Duration::from_secs(600)),
             length: None,
+            advanced: false,
             access: [None, None],
             banner: format!("\nHello, this is frr-rust {}.\n\n", env!("CARGO_PKG_VERSION")),
         };
@@ -106,6 +111,7 @@ impl Settings {
                     s.timeout = (t > 0).then(|| Duration::from_secs(t));
                 }
                 ["service", "terminal-length", n] => s.length = n.parse().ok(),
+                ["service", "advanced-vty"] => s.advanced = true,
                 ["access-class", n] => s.access[0] = Some(n.into()),
                 ["ipv6", "access-class", n] => s.access[1] = Some(n.into()),
                 ["no", "banner", "motd"] => s.banner.clear(),
@@ -131,9 +137,29 @@ struct Input {
     s: BufReader<TcpStream>,
     height: Option<usize>,
     cr: bool,
+    /// How long to wait for the user.
+    timeout: Option<Duration>,
 }
 
 impl Input {
+    /// The next byte, or a notice if one comes first.
+    fn key(&mut self, notices: &Notices, enabled: bool) -> io::Result<Option<Key>> {
+        let end = self.timeout.map(|t| Instant::now() + t);
+        while self.s.buffer().is_empty() {
+            let mut fds = [sys::watch(self.s.get_ref(), false), sys::watch(&notices.wake, false)];
+            if sys::poll(&mut fds, end.map(|e| e.saturating_duration_since(Instant::now()))) == 0 && end.is_some_and(|e| e <= Instant::now()) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            if let Some(n) = notices.pop().filter(|_| enabled) {
+                return Ok(Some(Key::Notice(n)));
+            }
+            if fds[0].revents != 0 {
+                break;
+            }
+        }
+        Ok(self.byte()?.map(Key::Byte))
+    }
+
     fn raw(&mut self) -> io::Result<Option<u8>> {
         let mut b = [0];
         Ok((self.s.read(&mut b)? == 1).then_some(b[0]))
@@ -213,55 +239,6 @@ impl Write for Output {
     }
 }
 
-/// Stops after each screen.
-struct Pager<'a> {
-    out: &'a mut Output,
-    input: &'a RefCell<Input>,
-    /// Lines of the screen, 0 for no pauses.
-    height: usize,
-    left: usize,
-    /// The user has seen enough.
-    quit: bool,
-}
-
-impl Pager<'_> {
-    fn pause(&mut self) -> io::Result<()> {
-        self.out.write_all(b" --More-- ")?;
-        self.out.flush()?;
-        let b = self.input.borrow_mut().byte()?;
-        self.out.write_all(b"\r          \r")?;
-        match b {
-            None => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Some(b'q' | b'Q' | 3) => self.quit = true,
-            Some(b'\r' | b'\n') => self.left = 1,
-            Some(b'c' | b'G') => self.height = 0,
-            Some(_) => self.left = self.height - 1,
-        }
-        Ok(())
-    }
-}
-
-impl Write for Pager<'_> {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        for l in b.split_inclusive(|c| *c == b'\n') {
-            if self.height > 1 && self.left == 0 && !self.quit {
-                self.pause()?;
-            }
-            if self.quit {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            }
-            self.out.write_all(l)?;
-            if l.ends_with(b"\n") {
-                self.left = self.left.saturating_sub(1);
-            }
-        }
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.out.flush()
-    }
-}
-
 /// Without echo. `None` at the end of input.
 fn ask_password(input: &RefCell<Input>, out: &mut Output) -> io::Result<Option<String>> {
     out.write_all(b"Password: ")?;
@@ -307,7 +284,7 @@ fn client(s: TcpStream, host: Arc<Host>) -> io::Result<()> {
     s.set_read_timeout(Some(LOGIN))?;
     let mut out = Output(BufWriter::with_capacity(1 << 14, s.try_clone()?));
     out.0.write_all(&HELLO)?;
-    let input = RefCell::new(Input { s: BufReader::new(s.try_clone()?), height: None, cr: false });
+    let input = RefCell::new(Input { s: BufReader::new(s.try_clone()?), height: None, cr: false, timeout: set.timeout });
     if set.login {
         let Some(p) = &set.password else {
             // The other side has something to say too; without reading it, closing would lose this.
@@ -330,7 +307,7 @@ fn client(s: TcpStream, host: Arc<Host>) -> io::Result<()> {
     }
     info!("telnet: {from} logged in");
     s.set_read_timeout(set.timeout)?;
-    let r = converse(&input, &mut out, host);
+    let r = converse(&input, &mut out, host, from);
     if r.as_ref().is_err_and(|e| matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)) {
         out.write_all(b"\nVty connection is timed out.\n")?;
         out.flush()?;
@@ -339,14 +316,19 @@ fn client(s: TcpStream, host: Arc<Host>) -> io::Result<()> {
     r
 }
 
-fn converse(input: &RefCell<Input>, out: &mut Output, host: Arc<Host>) -> io::Result<()> {
+fn converse(input: &RefCell<Input>, out: &mut Output, host: Arc<Host>, from: IpAddr) -> io::Result<()> {
     let session = RefCell::new(Session::new(host.clone()));
-    session.borrow_mut().level = Level::View;
+    let notices = session.borrow_mut().listen()?;
+    session.borrow_mut().interactive = true;
+    session.borrow_mut().name = format!("{from} (telnet)");
+    let set = Settings::read(&host.core_config());
+    session.borrow_mut().level = if set.advanced && set.enable.is_none() { Level::Enabled } else { Level::View };
     let mut length: Option<usize> = None;
     let mut editor = Editor::default();
     while !session.borrow().closed {
         let prompt = session.borrow().prompt();
-        let line = editor.read(&prompt, &mut || input.borrow_mut().byte(), out, &mut |b| Ok(session.borrow_mut().complete(b)))?;
+        let enabled = session.borrow().level == Level::Enabled;
+        let line = editor.read(&prompt, &mut || input.borrow_mut().key(&notices, enabled), out, &mut |b| Ok(session.borrow_mut().complete(b)))?;
         let Some(line) = line else { break };
         let set = Settings::read(&host.core_config());
         let mut session = session.borrow_mut();
@@ -375,12 +357,18 @@ fn converse(input: &RefCell<Input>, out: &mut Output, host: Arc<Host>) -> io::Re
         }
         // Somebody who sends the next line already is a script or does not want to wait.
         let typed = input.borrow().waiting();
-        let height = length.or(set.length).or(input.borrow().height).filter(|_| !typed).unwrap_or(0);
-        let mut p = Pager { out, input, height, left: height.saturating_sub(1), quit: false };
+        let window = input.borrow().height;
+        let mut usual = length.or(set.length).or(window).map_or(pager::LINES, pager::rows);
+        let height = if typed { 0 } else { pager::length(&line, &mut usual) };
+        let mut key = || input.borrow_mut().byte();
+        let mut p = Pager::new(out, &mut key, height);
         let r = session.execute(&line, &mut p);
         let quit = p.quit;
         if !quit {
             r?;
+        }
+        if let Some(r) = session.reminder(&line) {
+            writeln!(out, "{r}")?;
         }
         out.flush()?;
     }

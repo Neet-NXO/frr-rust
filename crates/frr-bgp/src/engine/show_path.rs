@@ -42,14 +42,8 @@ pub(super) struct Rank {
 
 /// `Wed Dec 23 11:03:06 2026`
 pub(super) fn date(epoch: i64) -> String {
-    let mut b = [0u8; 64];
-    // SAFETY: localtime_r fills `tm`, and strftime writes at most `b.len()` octets.
-    let n = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&epoch, &mut tm);
-        libc::strftime(b.as_mut_ptr().cast(), b.len(), c"%a %b %e %H:%M:%S %Y".as_ptr(), &tm)
-    };
-    String::from_utf8_lossy(&b[..n]).into_owned()
+    let t = jiff::Timestamp::from_second(epoch).unwrap_or_default().to_zoned_datetime(jiff::tz::TimeZone::system());
+    t.strftime("%a %b %e %H:%M:%S %Y").to_string()
 }
 
 /// Time of something `ago` seconds in the past, as FRR shows it in JSON.
@@ -89,7 +83,7 @@ impl Engine {
         let cur: Cell<(DestId, Option<Prefix>)> = Default::default();
         let origin = |p: &Path| tab.origin.get(&(cur.get().0, p.path_id)).copied();
         let nexthop = |p: &Path, e: &crate::store::Entry, from: PeerId| self.usable(f, p, e.nh, from, need[from as usize]);
-        let mac = |a: &Attrs| evpn::rank(a, &|e| self.evpn.segs.contains_key(e));
+        let mac = |a: &Attrs| evpn::rank(a, &|e| self.evpn.attached(e));
         let cx = Ctx {
             conf: &self.insts[i].conf,
             store: &self.store,
@@ -365,6 +359,7 @@ impl Engine {
             (af.is_some_and(|a| a.rr_client), "Received from a RR-client"),
             (af.is_some_and(|a| a.rs_client), "Received from a RS-client"),
             (p.flags & P_DAMPED != 0, "suppressed due to dampening"),
+            (p.flags & P_INFEASIBLE != 0, "refused by flowspec-validation"),
             (p.flags & P_LLGR != 0, "long-lived stale"),
             (p.flags & P_STALE != 0, "stale"),
             (r.suppressed, "suppressed"),
@@ -726,6 +721,9 @@ impl Engine {
         }
         js.push(json!({ "time": age }));
         let _ = writeln!(o, "\treceived for {age:>8}\n\t{}installed in PBR", if r.best && self.flow_installed(f, raw, a) { "" } else { "not " });
+        if p.flags & P_INFEASIBLE != 0 {
+            o.push_str("\trefused by flowspec-validation\n");
+        }
     }
 
     /// All routes that `want` accepts, in parts.

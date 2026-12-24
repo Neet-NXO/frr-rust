@@ -43,7 +43,10 @@ Working:
   IS-IS tell them only with `mpls-te on` and `mpls-te export`. With `distribute
   bgp-fabric-link-state` also this router, its BGP sessions, its prefixes and the static
   SRv6 segments of the RIB
-  (RFC 9086).
+  (RFC 9086). All databases have the identifier 0; only those of the default VRF count.
+* Flowspec rules become filters of nftables. Rules from outside must be about addresses that
+  the neighbour has the best route to (RFC 8955, section 6, and RFC 9117), unless `no neighbor X
+  flowspec-validation` is set.
 * RPKI caches over TCP and SSH, by VRF and with preferences.
 * BMP: routes before and after policy, Loc-RIB, mirroring, statistics. MRT
   files with messages, state changes and tables.
@@ -57,50 +60,19 @@ Not done:
 * BGP-LS: what neighbours announce is not used for path computation.
 * VNC (RFAPI) is left out on purpose.
 
-Different from FRR:
+Filters, route maps and checks apply in the order of FRR 10.7.1
+(`bgp_update`, `subgroup_announce_check`). Inbound: loops, local addresses,
+distribute-list, prefix-list, filter-list, weight, route-map, next hop, site of
+origin. Outbound: communities, ORF, distribute-list, prefix-list, filter-list, AS
+loop, reflection, conditional advertisement, unsuppress-map or route-map, site of
+origin, remove-private-AS, as-override, graceful shutdown. A reflector uses a
+route map only to filter, unless `bgp route-reflector allow-outbound-policy` is
+set. While its condition holds, what an advertise map permits is sent as that map
+leaves it, without the outbound route map.
 
-* BGP-LS: networks with several routers (pseudonodes) and OSPFv3 are announced
-  too; links have the segments and all other attributes that the protocols know.
-  All databases have the identifier 0: if two of the same kind name the same
-  thing, the decision process picks one. Only those of the default VRF count.
-* When the process with the RIB (zebra) restarts, sessions, tables and labels
-  stay and the new process gets all routes again. Next hops, interfaces and
-  redistributed routes that it does not have yet count as before for up to 60
-  seconds, as other protocols need time to find them again.
-* Flowspec: rules become filters of nftables, in the order of RFC 8955. More of
-  them can be installed than in FRR: any set of values, only ports, limits of
-  the rate, marking, redirection to IPv6 routers. A rule without an action lets
-  packets through. As in FRR, the rules of a neighbour are
-  not compared with its unicast routes (RFC 8955, section 6); accept them only
-  from neighbours that may filter traffic.
-* EVPN: duplicate addresses are found here, not in zebra. `show evpn <mac|
-  arp-cache> vni <all|N> duplicate` lists them; a host that is frozen is
-  withdrawn. As in FRR, a prefix route with a VNI that is not used here
-  (downstream VNI) needs a single VXLAN device (`external`).
-* Conditional advertisement reacts at once; its timer is accepted and unused.
-* With `capability dynamic`, address families can also be added and removed
-  without a new session. Add-path still needs one.
-* After a change of `bgp labeled-unicast explicit-null`, routes of our own are
-  announced again with the new label.
-* BMP: routes of an iBGP neighbour are reported as received, without our
-  cluster id; LOCAL_PREF is reported for all selected routes; add-path ids are
-  included; a route whose next hop is not reachable is still reported as
-  after policy. As in FRR, routes before policy need
-  `soft-reconfiguration inbound`. A collector that is too slow skips
-  intermediate states. Changing listeners or destinations of a target
-  reconnects all its collectors.
-* `show bgp ... version N`, `debug bgp lptest` and the event counters of update
-  groups have no counterpart: routes carry no version here, and update groups
-  are built in another way.
-* SNMP: absent MED and LOCAL_PREF are -1 and an atomic aggregate is 2 in the
-  BGP4-MIB, as RFC 4273 says; FRR has 0 and 1. The BGP4V2-MIB also has the AS
-  path as text. The table of routes is in the order that it had when a walk
-  through it began.
-* `neighbor X capability extended-nexthop` is also announced on sessions over
-  IPv4.
-* `show`: neighbours are sorted by address, a route has no version, and the
-  counters of sent messages differ as updates are packed in another way.
-* TCP-AO is not supported by FRR either.
+## Differences from FRR
+
+See [docs/frr-differences.md](../../docs/frr-differences.md).
 
 ## Tests
 

@@ -22,11 +22,15 @@
 //! * Threads are started with [`Context::spawn`]. Threads of an async runtime
 //!   call [`Context::enter`] first (tokio: `on_thread_start`). That is how a
 //!   panic is noticed: it ends the process, which then starts again.
-//! * Every module is always started. Until there is configuration for it, it
-//!   opens no sockets, and starts no threads and allocates no tables it can do without.
+//! * A module that has a [`Demand`] is started when the configuration needs it, and
+//!   stopped when it no longer does. Others always run. Either way, a module without
+//!   configuration opens no sockets, and starts no threads and allocates no tables it
+//!   can do without: to try a configuration out, all are started.
 //! * No process-wide side effects: no signal handlers, no `exit`, no
 //!   `#[global_allocator]`, no panic hook, no `chdir`, no `panic = "abort"`.
 //!   In tests, several modules share a process.
+//! * To check a configuration, `frr` gives it to modules in a process with an empty network.
+//!   Files are still those of the machine: see [`context::is_dry_run`].
 //! * Log with [`error!`], [`warn!`], [`info!`] and [`debug!`].
 
 pub mod config;
@@ -73,8 +77,42 @@ pub trait Module: Send + Sync {
         false
     }
 
+    /// When its process is needed. `None`: always.
+    fn demand(&self) -> Option<Demand> {
+        None
+    }
+
+    /// The answer to an operational command while there is no process: that of a module
+    /// without configuration. [`CmdError::Unknown`]: the host finds words for it.
+    fn idle_command(&self, _line: &str) -> Result<String, CmdError> {
+        Err(CmdError::Unknown)
+    }
+
     /// Start without configuration. It follows with [`Instance::configure`].
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String>;
+}
+
+/// When a module's process is needed.
+#[derive(Clone, Copy)]
+pub struct Demand {
+    /// What a statement, also one with `no`, means for it.
+    pub need: fn(&ConfigLine) -> Need,
+    /// A word in the statements of other modules that need what this one provides.
+    pub word: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Need {
+    /// It is not for this module, or others keep it.
+    No,
+    /// For this module, but others may know it as well. If none does, this one is to
+    /// judge and to keep it.
+    Shared,
+    /// Only this module knows what to say to it. Nothing runs because of it, so the
+    /// process can end again; the host keeps the statement.
+    Judge,
+    /// There is something to do.
+    Run,
 }
 
 /// A running protocol. Methods are called from any thread, also concurrently.
@@ -119,19 +157,27 @@ pub enum Stop {
     Restart,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CmdError {
     /// Not a command of this module.
     Unknown,
     /// This module's command, but it cannot be done. Without leading `%`.
     Failed(String),
+    /// What the command is about does not exist. For a `no` that is no failure: things
+    /// may go in any order, and some take others with them.
+    Absent(String),
+}
+
+/// For `ok_or`.
+pub fn absent(what: &str) -> CmdError {
+    CmdError::Absent(what.into())
 }
 
 impl fmt::Display for CmdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CmdError::Unknown => f.write_str("Unknown command"),
-            CmdError::Failed(s) => f.write_str(s),
+            CmdError::Failed(s) | CmdError::Absent(s) => f.write_str(s),
         }
     }
 }

@@ -3,7 +3,7 @@
 use crate::conf::*;
 use crate::engine::*;
 use crate::lsa::*;
-use igp::auth::{apad, hash, hmac, same, Algo};
+use igp::auth::{apad, same, Algo};
 use igp::cksum::inet;
 use igp::wire::{be16, be32, ip4, Rd, Wr};
 use std::net::IpAddr;
@@ -464,6 +464,7 @@ impl Engine {
         }
         let ident = x.ident(v3);
         self.timers.set(T::Inactive(i, n), self.now + dead);
+        self.quick_seen(i, n);
         if first {
             self.set_state(i, n, NbrState::Init, "hello received");
             // Answer at once instead of at the next interval.
@@ -528,9 +529,9 @@ fn digest2(pkt: &[u8], a: Algo, key: &str) -> Vec<u8> {
         let mut k = [0; 16];
         let n = key.len().min(16);
         k[..n].copy_from_slice(&key.as_bytes()[..n]);
-        hash(a, &[pkt, &k])
+        a.hash(&[pkt, &k])
     } else {
-        hmac(a, key.as_bytes(), &[pkt, &apad(a.len())])
+        a.mac(key.as_bytes(), &[pkt, &apad(a.len())])
     }
 }
 
@@ -552,12 +553,12 @@ fn digest3(pkt: &[u8], trailer: &[u8], src: IpAddr, a: Algo, key: &str) -> Vec<u
     // Protocol id of OSPFv3.
     ks.p16(1);
     if ks.len() > a.len() {
-        ks = hash(a, &[&ks]);
+        ks = a.hash(&[&ks]);
     }
     let mut pad = match src {
         IpAddr::V6(s) => s.octets().to_vec(),
         IpAddr::V4(_) => vec![0; 16],
     };
     pad.extend(apad(a.len() - 16));
-    hmac(a, &ks, &[pkt, trailer, &pad])
+    a.mac(&ks, &[pkt, trailer, &pad])
 }

@@ -212,8 +212,11 @@ fn summary_json(e: &Engine, net: impl Fn(&[u8]) -> String) -> Value {
     if c.fabric {
         j["tier"] = json!(tier(e));
     }
-    // More than one overwrite each other in FRR.
     c.areas.iter().for_each(|a| j["net"] = json!(net(a)));
+    // In FRR more than one overwrite each other.
+    if c.areas.len() > 1 {
+        j["nets"] = c.areas.iter().map(|a| net(a)).collect();
+    }
     let counters = |v: &[u64; 10]| PDUS.iter().filter(|n| v[n.2] != 0).map(|n| (n.1.to_string(), json!(v[n.2]))).collect::<Map<_, _>>();
     let mut tx = counters(&e.stats.tx);
     tx.insert("lsp-rxmt".into(), json!(e.stats.resent));
@@ -251,18 +254,8 @@ fn hostnames(es: &[&Engine]) -> String {
 /// Local time with the name of its zone.
 fn wall_clock(e: &Engine, at: Option<Ms>) -> String {
     let Some(at) = at else { return "(never)".into() };
-    let ms = e.wall + at as i64;
-    let secs = ms.div_euclid(1000) as libc::time_t;
-    let mut b = [0u8; 64];
-    // SAFETY: both functions write only into the buffers given to them.
-    let n = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&secs, &mut tm).is_null() {
-            return "???".into();
-        }
-        libc::strftime(b.as_mut_ptr().cast(), b.len(), c"%Z %a %Y-%m-%d %H:%M:%S".as_ptr(), &tm)
-    };
-    format!("{}.{:03}", String::from_utf8_lossy(&b[..n]), ms.rem_euclid(1000))
+    let t = jiff::Timestamp::from_millisecond(e.wall + at as i64).unwrap_or_default();
+    t.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%Z %a %Y-%m-%d %H:%M:%S%.3f").to_string()
 }
 
 fn spf_delay(es: &[&Engine]) -> String {

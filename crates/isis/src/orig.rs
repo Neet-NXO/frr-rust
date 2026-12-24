@@ -145,6 +145,47 @@ impl Engine {
         }
     }
 
+    /// Links to other systems (RFC 9346): ours, and those that are meant for the whole
+    /// domain and that we know from the other level.
+    fn inter_as(&self, l: u8) -> Vec<Vec<u8>> {
+        let mut out = vec![];
+        let levels = match self.conf.te_inter_as.filter(|_| self.conf.te) {
+            Some(0) => if self.conf.is_type & L2 != 0 { L2 } else { L1 },
+            x => x.unwrap_or(0),
+        };
+        let router = self.conf.te_router.or(self.rid);
+        for c in self.circuits.values().filter(|c| c.up && levels & l != 0) {
+            let (Some(router), Some(_)) = (router, c.conf.link.as_ref().and_then(|l| l.neighbor)) else { continue };
+            let subs = self.link_subs(c, l, None);
+            out.push(InterAs { router, metric: self.out_metric(c, l), domain: levels == L12, down: false, subs: &subs }.entry());
+        }
+        if self.conf.is_type != L12 || self.conf.fabric {
+            return out;
+        }
+        let me = sys(&node(&self.conf.sys, 0));
+        // What those who announce a link say themselves at this level needs no copy.
+        let mut here: Vec<(SysId, Vec<u8>)> = vec![];
+        for x in self.alive(l) {
+            let from = sys(&x.id);
+            inter_as(x.list.iter().flat_map(|v| v.tlvs()), |a| if !a.down { here.push((from, InterAs { down: l == L1, ..a }.entry())) });
+        }
+        for x in self.alive(L12 & !l).iter().filter(|x| sys(&x.id) != me) {
+            let from = sys(&x.id);
+            inter_as(x.list.iter().flat_map(|v| v.tlvs()), |a| {
+                // Never back to where it came from.
+                if !a.domain || a.down {
+                    return;
+                }
+                let e = InterAs { down: l == L1, ..a }.entry();
+                let known = here.iter().any(|h| h.1 == e && (l == L1 || h.0 == from));
+                if !known && !out.contains(&e) {
+                    out.push(e);
+                }
+            });
+        }
+        out
+    }
+
     fn content(&self, l: u8, pn: u8) -> Content {
         let mut out = Content { flags: self.flags(l, pn), ..Default::default() };
         let me = node(&self.conf.sys, 0);
@@ -216,6 +257,9 @@ impl Engine {
                     self.neighbor(&mut out, &node(&a.sys, 0), m, &c.ifindex.to_be_bytes(), &self.link_subs(c, l, Some(a)), &a.mt);
                 }
             }
+        }
+        for entry in self.inter_as(l) {
+            out.items.push(Item { tlv: T_INTER_AS, head: vec![], name: entry.clone(), entry });
         }
         if let Some((tlv, head, entry)) = self.locator_tlv() {
             out.items.push(Item { tlv, head, name: vec![], entry });
@@ -316,7 +360,7 @@ impl Engine {
         }
         if changed || !self.timers.active(T::Refresh(l, pn)) {
             let every = (self.conf.refresh.at(l) as Ms).min(lifetime as Ms - 300) * 1000;
-            let at = now + self.rng.jitter(every.max(1000), 5);
+            let at = now + self.rng.reduce(every.max(1000), 5);
             self.timers.set_min(T::Refresh(l, pn), at);
         }
     }

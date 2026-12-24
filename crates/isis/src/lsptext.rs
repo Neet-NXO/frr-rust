@@ -546,6 +546,17 @@ pub fn tlvs(all: Tlvs) -> (String, Map<String, Value>) {
             o.push("extReach", j);
         });
     }
+    inter_as(all, |a| {
+        line!(o, 0, "Inter-AS Reachability: {} (Metric: {}) S:{}, D:{}", a.router, a.metric, u8::from(a.domain), u8::from(a.down));
+        let j = o.inner(|o| {
+            o.set("routerId", a.router.to_string());
+            o.set("metric", a.metric);
+            o.set("flagS", a.domain);
+            o.set("flagD", a.down);
+            link_subs(o, 2, a.subs, MT_STD);
+        });
+        o.push("interAsReach", j);
+    });
     for (t, v) in plain(T_IP_INT).chain(plain(T_IP_EXT)) {
         let _ = ip_reach(t, v, |r| {
             line!(o, 0, "IP Reachability: {} (Metric: {})", r.prefix, r.metric);

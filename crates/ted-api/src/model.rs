@@ -1,11 +1,11 @@
 //! What there is to know.
 
-use rib_api::wire::{Reader, Wire};
-use rib_api::{wire_enum, wire_struct, Prefix, VrfId};
+use serde::{Deserialize, Serialize};
+use rib_api::{Prefix, VrfId};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Protocol {
     Ospf = 0,
     Ospf6 = 1,
@@ -21,7 +21,7 @@ impl Protocol {
 }
 
 /// Where records are from: one link state database.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Origin {
     pub protocol: Protocol,
     /// Number or name of the instance; empty if it has none.
@@ -32,7 +32,7 @@ pub struct Origin {
 }
 
 /// A router, or a network with several routers (pseudonode).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NodeId {
     /// `circuit` is 0 for routers.
     Isis { system: [u8; 6], circuit: u8 },
@@ -60,13 +60,13 @@ impl std::fmt::Display for NodeId {
 }
 
 /// `size` labels from `start` on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LabelRange {
     pub start: u32,
     pub size: u32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Node {
     /// This is the router we are on.
     pub local: bool,
@@ -120,7 +120,7 @@ impl Node {
 }
 
 /// One direction of a link. A network with several routers has links to and from each.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LinkKey {
     pub from: NodeId,
     pub to: NodeId,
@@ -133,7 +133,7 @@ pub struct LinkKey {
 }
 
 /// Bytes per second, as the bits of an IEEE float. This is what protocols send.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Bandwidth(pub u32);
 
 impl Bandwidth {
@@ -143,17 +143,17 @@ impl Bandwidth {
 }
 
 /// What is not yet reserved, for the priorities 0 to 7.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Unreserved(pub [Bandwidth; 8]);
 
 /// Microseconds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Delay {
     pub average: u32,
     pub range: Option<(u32, u32)>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AdjSid {
     pub label: u32,
     /// For load balancing.
@@ -171,7 +171,7 @@ pub struct AdjSid {
 }
 
 /// How many bits of an SRv6 segment are for what.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Structure {
     pub block: u8,
     pub node: u8,
@@ -180,7 +180,7 @@ pub struct Structure {
 }
 
 /// An SRv6 segment for a router.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct End {
     pub sid: Ipv6Addr,
     /// RFC 8986.
@@ -189,7 +189,7 @@ pub struct End {
 }
 
 /// An SRv6 segment for a link.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EndX {
     pub sid: Ipv6Addr,
     /// RFC 8986.
@@ -203,7 +203,7 @@ pub struct EndX {
     pub structure: Option<Structure>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Link {
     pub metric: u32,
     pub name: Option<String>,
@@ -236,20 +236,20 @@ pub struct Link {
     pub topologies: Vec<u16>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrefixKey {
     pub node: NodeId,
     pub prefix: Prefix,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sid {
     /// To be looked up in the SRGB of the router that sees the label.
     Index(u32),
     Label(u32),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PrefixSid {
     pub algorithm: u8,
     pub sid: Sid,
@@ -261,14 +261,14 @@ pub struct PrefixSid {
 }
 
 /// An SRv6 locator.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Locator {
     pub algorithm: u8,
     pub metric: u32,
     pub ends: Vec<End>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reach {
     pub metric: u32,
     /// From another protocol.
@@ -290,7 +290,7 @@ pub struct Reach {
 
 // They do not live long.
 #[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum Change {
     Node(NodeId, Option<Node>),
     Link(LinkKey, Option<Link>),
@@ -348,49 +348,3 @@ impl Topology {
     }
 }
 
-impl Wire for Bandwidth {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.0.to_le_bytes().put(out)
-    }
-    fn get(r: &mut Reader) -> Option<Bandwidth> {
-        <[u8; 4]>::get(r).map(|b| Bandwidth(u32::from_le_bytes(b)))
-    }
-}
-impl Wire for Unreserved {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.0.iter().for_each(|b| b.put(out))
-    }
-    fn get(r: &mut Reader) -> Option<Unreserved> {
-        let mut b = Unreserved::default();
-        for x in &mut b.0 {
-            *x = Wire::get(r)?;
-        }
-        Some(b)
-    }
-}
-
-wire_enum! {
-    Protocol { 0 => Ospf, 1 => Ospf6, 2 => Isis, 3 => Fabric }
-    NodeId { 0 => Isis { system, circuit }, 1 => Ospf { router, network }, 2 => Ospf6 { router, network } }
-    Sid { 0 => Index(n), 1 => Label(n) }
-    Change { 0 => Node(k, v), 1 => Link(k, v), 2 => Prefix(k, v) }
-}
-wire_struct! {
-    Origin { protocol, instance, vrf, area }
-    LabelRange { start, size }
-    Node { local, name, router_v4, router_v6, overload, attached, abr, asbr, areas, srgb, srlb, algorithms, msd, srv6, topologies }
-    LinkKey { from, to, local_id, remote_id, local, remote }
-    Delay { average, range }
-    AdjSid { label, weight, v6, backup, set, persistent, to }
-    Structure { block, node, function, argument }
-    End { sid, behavior, structure }
-    EndX { sid, behavior, algorithm, weight, backup, set, persistent, to, structure }
-    Link {
-        metric, name, remote_as, local, remote, te_metric, admin_group, ext_admin_group, max_bandwidth, reservable, unreserved, delay,
-        delay_variation, loss, residual, available, used, srlg, msd, adj_sids, end_x, topologies,
-    }
-    PrefixKey { node, prefix }
-    PrefixSid { algorithm, sid, no_php, explicit_null, readvertised }
-    Locator { algorithm, metric, ends }
-    Reach { metric, external, type2, nssa, forward, inter_area, node, tag, sids, locator, topology }
-}

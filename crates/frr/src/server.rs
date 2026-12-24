@@ -4,6 +4,7 @@
 //! `1`, the new prompt and a newline. A request that begins with a tab asks for
 //! completions of what follows it.
 
+use crate::notices::Notices;
 use crate::session::Session;
 use crate::Host;
 use module_api::warn;
@@ -25,20 +26,24 @@ pub fn bind(path: &Path, users: bool) -> Result<UnixListener, String> {
         std::fs::create_dir_all(d).map_err(e)?;
     }
     // Nobody else may connect in the moment before the mode is set.
-    let old = unsafe { libc::umask(0o177) };
+    let old = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o177));
     let l = UnixListener::bind(path);
-    unsafe { libc::umask(old) };
+    rustix::process::umask(old);
     let l = l.map_err(e)?;
     // Whoever may connect may do everything, as with FRR's group `frrvty`.
-    let group = unsafe { libc::getgrnam(c"frrvty".as_ptr()) };
-    if users && !group.is_null() {
-        let gid = unsafe { (*group).gr_gid };
-        if std::os::unix::fs::chown(path, None, Some(gid)).is_ok() {
+    let group = nix::unistd::Group::from_name("frrvty").ok().flatten();
+    if let Some(g) = group.filter(|_| users) {
+        if std::os::unix::fs::chown(path, None, Some(g.gid.as_raw())).is_ok() {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)).map_err(e)?;
         }
     }
     Ok(l)
 }
+
+/// Sent by a client that has a terminal, instead of a command.
+pub const TERMINAL: &str = "\x01";
+/// Before a line that is not part of an answer. Comes only between answers.
+pub const NOTICE: u8 = 2;
 
 /// Accept connections in the background.
 pub fn serve(l: UnixListener, host: Arc<Host>) -> io::Result<()> {
@@ -61,19 +66,44 @@ fn client(s: UnixStream, host: Arc<Host>) -> io::Result<()> {
     let mut out = BufWriter::with_capacity(1 << 16, s.try_clone()?);
     let mut input = BufReader::new(s);
     let mut session = Session::new(host);
+    if let Ok(c) = rustix::net::sockopt::socket_peercred(input.get_ref()) {
+        let uid = c.uid.as_raw();
+        session.name = nix::unistd::User::from_uid(uid.into()).ok().flatten().map_or_else(|| format!("user {uid}"), |u| u.name);
+    }
     let mut line = String::new();
+    // Only for those who sit at a terminal and have said so.
+    let mut notices: Option<Arc<Notices>> = None;
     while !session.closed {
+        while let (Some(n), true) = (&notices, input.buffer().is_empty()) {
+            let mut fds = [sys::watch(input.get_ref(), false), sys::watch(&n.wake, false)];
+            sys::poll(&mut fds, None);
+            while let Some(t) = n.pop() {
+                writeln!(out, "{}{}", NOTICE as char, t.replace('\n', " "))?;
+            }
+            out.flush()?;
+            if fds[0].revents != 0 {
+                break;
+            }
+        }
         line.clear();
         if io::Read::take(&mut input, LINE).read_line(&mut line)? == 0 {
             break;
         }
-        let ok = if let Some(l) = line.strip_prefix('\t') {
+        let ok = if line.trim_end() == TERMINAL {
+            session.interactive = true;
+            notices = session.listen().ok();
+            true
+        } else if let Some(l) = line.strip_prefix('\t') {
             for c in session.complete(l.trim_end_matches('\n')) {
                 writeln!(out, "{c}")?;
             }
             true
         } else {
-            session.execute(&line, &mut out)?
+            let ok = session.execute(&line, &mut out)?;
+            if let Some(r) = session.reminder(&line) {
+                writeln!(out, "{r}")?;
+            }
+            ok
         };
         // The end of the connection is the answer to `exit`.
         if session.closed {

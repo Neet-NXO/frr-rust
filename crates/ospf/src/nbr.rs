@@ -106,7 +106,7 @@ impl Engine {
         } else {
             self.send(i, HELLO, &body, To::AllSpf);
         }
-        let at = self.now + self.rng.jitter(every, 5);
+        let at = self.now + self.rng.reduce(every, 5);
         self.timers.set(T::Hello(i), at);
     }
 
@@ -234,7 +234,7 @@ impl Engine {
         self.set_state(i, n, NbrState::Down, why);
         if let Some(f) = self.ifs.get_mut(&i) {
             if let Some(x) = f.nbrs.remove(&n) {
-                if x.bfd {
+                if x.bfd && !self.quick.contains_key(&(f.ifindex, x.addr)) {
                     self.out.push(Out::Bfd { ifindex: f.ifindex, local: f.addr, peer: x.addr, conf: None });
                 }
             }
@@ -251,7 +251,7 @@ impl Engine {
     pub fn two_way(&mut self, i: IfId, n: NbrId) {
         self.set_state(i, n, NbrState::TwoWay, "two-way communication");
         let f = &self.ifs[&i];
-        if f.multi_access() && f.state > IfState::Waiting {
+        if f.multi_access() && (f.state > IfState::Waiting || f.state == IfState::Waiting && self.quick_complete(i)) {
             self.elect(i);
         }
         let f = &self.ifs[&i];
@@ -558,7 +558,7 @@ impl Engine {
     pub fn update_bfd(&mut self, i: IfId) {
         let Some(f) = self.ifs.get_mut(&i) else { return };
         for x in f.nbrs.values_mut() {
-            let want = f.params.bfd.clone().filter(|_| x.state >= NbrState::TwoWay);
+            let want = f.params.bfd.clone().filter(|b| b.quick || x.state >= NbrState::TwoWay);
             // Announced again after a change of the settings too.
             if want.is_some() || x.bfd {
                 x.bfd = want.is_some();
@@ -567,8 +567,92 @@ impl Engine {
         }
     }
 
+    // ---- BFD that goes on without a neighbor ----
+
+    /// A neighbor has said hello: remember it.
+    pub fn quick_seen(&mut self, i: IfId, n: NbrId) {
+        let Some(f) = self.ifs.get(&i).filter(|f| f.vlink.is_none() && f.params.bfd.as_ref().is_some_and(|b| b.quick)) else { return };
+        let Some(x) = f.nbrs.get(&n) else { return };
+        let mut q = Quick::new(f, n, x);
+        let k = (f.ifindex, x.addr);
+        let old = self.quick.get(&k);
+        q.up = old.is_some_and(|o| o.up && o.local == q.local);
+        if old == Some(&q) {
+            return;
+        }
+        let start = old.is_none_or(|o| o.local != q.local);
+        self.quick.insert(k, q);
+        if start {
+            self.update_bfd(i);
+        }
+    }
+
+    /// Stop looking for neighbors where that is no longer wanted.
+    pub fn quick_sync(&mut self) {
+        if self.quick.is_empty() {
+            return;
+        }
+        let wanted = |k: &(u32, IpAddr), q: &Quick| {
+            let IpAddr::V4(local) = q.local else { return false };
+            let on = self.conf.if_params(&q.name, Some(local)).bfd.is_some_and(|b| b.quick);
+            // An interface can come back, but not with another address.
+            on && self.links.get(&k.0).is_some_and(|l| l.addrs.iter().any(|a| a.addr == q.local))
+        };
+        let gone: Vec<(u32, IpAddr)> = self.quick.iter().filter(|(k, q)| !wanted(k, q)).map(|(k, _)| *k).collect();
+        for k in gone {
+            let Some(q) = self.quick.remove(&k) else { continue };
+            // A neighbor that is there has its session in the usual way.
+            let kept = self.ifs.values().any(|f| f.ifindex == k.0 && f.addr == q.local && f.nbrs.values().any(|n| n.addr == k.1 && n.bfd));
+            if !kept {
+                self.out.push(Out::Bfd { ifindex: k.0, local: q.local, peer: k.1, conf: None });
+            }
+        }
+    }
+
+    /// BFD hears a neighbor again.
+    pub fn bfd_up(&mut self, ifindex: u32, peer: IpAddr) {
+        let Some(q) = self.quick.get_mut(&(ifindex, peer)) else { return };
+        q.up = true;
+        let i = self.ifs.iter().find(|(_, f)| f.ifindex == ifindex && f.addr == q.local).map(|(i, _)| *i);
+        i.into_iter().for_each(|i| self.quick_all(i));
+    }
+
+    /// Greet the neighbors on this interface that BFD hears and that we have not heard yet:
+    /// they are known from before. In our hello they find themselves, so that one round
+    /// trip is enough, whatever the hello interval.
+    pub fn quick_all(&mut self, i: IfId) {
+        let Some(f) = self.ifs.get(&i).filter(|f| !f.passive && f.state > IfState::Loopback) else { return };
+        let new: Vec<(IpAddr, Quick)> = self.quick.iter().filter(|(k, q)| k.0 == f.ifindex && q.up && q.local == f.addr && !f.nbrs.contains_key(&q.id)).map(|(k, q)| (k.1, q.clone())).collect();
+        let dead = f.dead();
+        // On such a link a new neighbor replaces the old one.
+        if f.kind == NetType::P2p && !f.nbrs.is_empty() {
+            return;
+        }
+        for (addr, q) in new {
+            let Some(f) = self.ifs.get_mut(&i) else { return };
+            let mut x = Nbr::new(q.rid, addr);
+            x.prio = q.prio;
+            x.bfd = true;
+            f.nbrs.insert(q.id, x);
+            self.timers.set(T::Inactive(i, q.id), self.now + dead);
+            self.set_state(i, q.id, NbrState::Init, "BFD session up");
+            self.timers.set_min(T::Hello(i), self.now);
+        }
+    }
+
+    /// All neighbors that are to be expected have been heard: no need to wait for others
+    /// before the election.
+    fn quick_complete(&self, i: IfId) -> bool {
+        let Some(f) = self.ifs.get(&i) else { return false };
+        let mut known = self.quick.iter().filter(|(k, q)| k.0 == f.ifindex && q.local == f.addr).peekable();
+        known.peek().is_some() && known.all(|(_, q)| !q.up || f.nbrs.get(&q.id).is_some_and(|n| n.state >= NbrState::TwoWay))
+    }
+
     /// BFD says that the path to this neighbor is broken.
     pub fn bfd_down(&mut self, ifindex: u32, peer: IpAddr) {
+        if let Some(q) = self.quick.get_mut(&(ifindex, peer)) {
+            q.up = false;
+        }
         let hit: Vec<(IfId, NbrId)> = self
             .ifs
             .iter()
