@@ -297,6 +297,7 @@ fn router(c: &mut Config, v6: bool, no: bool, w: &[&str]) -> Result {
             };
             c.mlag = Some(MlagConfig { peerlink: peerlink.to_string(), role, up: *state == "up", addr: addr(false, a)? });
         }
+        ["mlag", ..] if !v6 => return Err("expected: mlag INTERFACE role <primary|secondary> state <up|down> addr A.B.C.D".into()),
         ["rpf-lookup-mode", w @ ..] => {
             let (mode, w) = match w {
                 ["urib-only", w @ ..] => (Some(RpfMode::UnicastOnly), w),
