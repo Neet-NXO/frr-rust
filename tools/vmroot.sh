@@ -8,7 +8,8 @@
 # KERNEL_ROOT (default ~/vm/root) holds the unpacked Ubuntu packages linux-image-*,
 # linux-modules-* and linux-modules-extra-*, or Debian's linux-image-*; it is / where
 # that is installed. Needs qemu-system-x86, busybox-static,
-# cpio, kmod and zstd or xz. VM_TIMEOUT: seconds (default 600).
+# cpio, kmod and zstd or xz. VM_TIMEOUT: seconds (default 600). VM_PARTIAL=1: for older
+# kernels; tests that need what they lack are skipped. FRR_TEST_LACKS is passed on.
 set -euo pipefail
 kr=$(realpath "${KERNEL_ROOT:-$HOME/vm/root}")
 ver=$(ls "$kr/lib/modules" | head -1)
@@ -21,7 +22,8 @@ for b in sh mount cat insmod poweroff mkdir chroot; do ln -s busybox "$root/bin/
 # A module without its compression: Ubuntu has .ko.zst, Debian .ko.xz.
 ko() { case $1 in *.zst) zstd -qdc "$1" ;; *.xz) xz -dc "$1" ;; *) cat "$1" ;; esac; }
 n=100
-for m in 9pnet_virtio 9p overlay; do
+# Debian has all of this as modules.
+for m in virtio_pci 9pnet_virtio 9p overlay; do
     for f in $(modprobe -d "$kr" -S "$ver" --show-depends $m | awk '$1=="insmod"{print $2}'); do
         n=$((n + 1)) b=$(basename "$f")
         ko "$f" >"$root/mods/$n-${b%.ko*}.ko"
@@ -40,7 +42,7 @@ ln -s /proc/self/fd /new/dev/fd; ln -s fd/0 /new/dev/stdin; ln -s fd/1 /new/dev/
 mkdir -p /new/dev/pts /new/dev/shm; mount -t devpts pts /new/dev/pts; mount -t tmpfs shm /new/dev/shm
 mount -t tmpfs tmpfs /new/tmp; mount -t tmpfs tmpfs /new/run
 cat >/new/tmp/run.sh <<'RUN'
-export HOME=$HOME PATH=$PATH:/usr/sbin:/sbin FRR_TEST_ALL=1 FRR_TEST_SLOW=$([ -w /dev/kvm ] || echo 1) RUST_BACKTRACE=0
+export HOME=$HOME PATH=$PATH:/usr/sbin:/sbin $([ -n "${VM_PARTIAL:-}" ] || echo FRR_TEST_ALL=1) FRR_TEST_LACKS=${FRR_TEST_LACKS:-} FRR_TEST_SLOW=$([ -w /dev/kvm ] || echo 1) RUST_BACKTRACE=0
 for m in dummy veth vrf bonding 8021q macvlan bridge vxlan ip_gre ip6_gre mpls_router mpls_iptunnel mpls_gso nft_compat nft_log xt_NFLOG nfnetlink_log xt_hashlimit \
     nft_meta_bridge nft_reject_bridge nft_limit nft_ct nft_fib_inet; do
     modprobe -d $kr -S $ver \$m
@@ -55,7 +57,10 @@ RUN
 chroot /new /bin/bash /tmp/run.sh
 poweroff -f
 EOF
-chmod +x "$root/init"
+# For what the kernel loads itself.
+mkdir "$root/sbin"
+printf '#!/bin/busybox sh\nexec /bin/chroot /new /sbin/modprobe -d %q -S %q "$@"\n' "$kr" "$ver" >"$root/sbin/modprobe"
+chmod +x "$root/init" "$root/sbin/modprobe"
 (cd "$root" && find . | cpio -o -H newc --quiet | gzip -1) >"$dir/initrd"
 timeout "${VM_TIMEOUT:-600}" qemu-system-x86_64 -accel kvm -accel tcg,thread=multi -cpu max -smp 4 -m "${VM_MEM:-3072}" \
     -kernel "$kr/boot/vmlinuz-$ver" -initrd "$dir/initrd" -append "console=ttyS0 quiet panic=-1" \

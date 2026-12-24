@@ -22,8 +22,8 @@ impl Module for Taker {
         static ALL: std::sync::OnceLock<Vec<Command>> = std::sync::OnceLock::new();
         ALL.get_or_init(|| {
             let z = zebra::module::ZebraModule { graceful: Default::default(), retain: false };
-            let all: Vec<Box<dyn Module>> = vec![Box::new(z), Box::new(frr_bgp::module::BgpModule), Box::new(isis::Isis), Box::new(ldp::MODULE), Box::new(srte::MODULE)];
-            all.iter().flat_map(|m| m.commands()).copied().collect()
+            let all: Vec<Box<dyn Module>> = vec![Box::new(z), Box::new(frr_bgp::module::BgpModule), Box::new(isis::Isis), Box::new(ldp::MODULE), Box::new(srte::MODULE), Box::new(mlag::MODULE)];
+            all.iter().flat_map(|m| m.commands()).chain(frr_pim::PIM.commands()).copied().collect()
         })
     }
     fn start(&self, _: Context) -> Result<Arc<dyn Instance>, String> {
@@ -64,6 +64,15 @@ interface eth0
  ip address 10.0.0.1/24 label mpls
  mpls enable
  evpn mh uplink
+ ip pim
+ ip pim active-active
+exit
+mlag
+ peer-link peer0
+ system-mac 44:38:39:ff:00:01
+exit
+interface bond1
+ mlag id 1
 exit
 interface eth1 vrf RED
  ip address 10.1.0.1/24
@@ -152,6 +161,10 @@ const LEFT: &str = "\
 !
 interface eth0
  ip address 10.0.0.1/24 label mpls
+ ip pim
+exit
+!
+interface bond1
 exit
 !
 nexthop-group G
@@ -271,7 +284,7 @@ fn saved_by_itself() {
 fn commands() {
     let mut t = Test::new("commands");
     let has = |t: &mut Test, line: &str, w: &str| t.s.complete(line).iter().any(|c| c.split('\t').next().unwrap().trim() == w);
-    for (line, w) in [("show ", "vrf"), ("show ", "evpn"), ("show ", "mpls"), ("show ip route ", "vrf"), ("show segment-routing ", "srv6"), ("show ", "segment-routing")] {
+    for (line, w) in [("show ", "vrf"), ("show ", "evpn"), ("show ", "mpls"), ("show ", "mlag"), ("clear ", "mlag"), ("debug ", "mlag"), ("show ip route ", "vrf"), ("show segment-routing ", "srv6"), ("show ", "segment-routing")] {
         assert!(!has(&mut t, line, w), "{line}{w}");
     }
     for (line, w) in [("show ", "ip"), ("show ip route ", "summary"), ("show bgp ", "l2vpn"), ("show ip route ", "<cr>")] {
@@ -280,6 +293,7 @@ fn commands() {
     let why = "(this kernel does not support VRFs (Linux 4.8))\n";
     assert_eq!(t.run("show ip route vrf RED"), format!("% Unknown command: show ip route vrf RED {why}"));
     assert_eq!(t.run("show vrf"), format!("% Unknown command: show vrf {why}"));
+    assert!(t.run("show mlag hosts").contains("does not support MLAG"));
     assert_eq!(t.run("show ip route"), "done: show ip route\n");
     // Nothing else than without it.
     assert_eq!(t.run("show ip route vrf default"), "done: show ip route vrf default\n");
@@ -288,7 +302,7 @@ fn commands() {
 
     for mode in ["conf t", "configure transaction"] {
         t.run(mode);
-        for w in ["vrf", "mpls", "segment-routing", "vni", "evpn"] {
+        for w in ["vrf", "mpls", "segment-routing", "vni", "evpn", "mlag"] {
             assert!(!has(&mut t, "", w), "{mode}: {w}");
         }
         for w in ["interface", "route-map", "router"] {
@@ -298,7 +312,7 @@ fn commands() {
         // The section is still the same one.
         assert_eq!(t.run("interface eth0;interface eth1 vrf RED"), format!("% Unknown command: interface eth1 vrf RED {why}"));
         assert!(t.s.prompt().ends_with("(config-if)# "));
-        assert!(!has(&mut t, "", "evpn") && !has(&mut t, "", "mpls") && has(&mut t, "", "ip"));
+        assert!(!has(&mut t, "", "evpn") && !has(&mut t, "", "mlag") && !has(&mut t, "ip pim ", "active-active") && has(&mut t, "ip pim ", "hello") && !has(&mut t, "", "mpls") && has(&mut t, "", "ip"));
         assert!(t.run("mpls enable").contains("does not support MPLS"));
         assert!(t.run("end;conf tr;router bgp 65000;address-family l2vpn evpn;vni 100").contains("does not support EVPN"));
         assert!(!has(&mut t, "", "advertise-all-vni") && has(&mut t, "", "neighbor"));

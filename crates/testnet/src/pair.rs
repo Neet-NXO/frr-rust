@@ -16,7 +16,8 @@ pub const TYPE: u16 = 0x88b5;
 
 pub fn supported() -> bool {
     let probe = "ip link add br9 type bridge && ip link add bond9 type bond mode 802.3ad && ip link add ve8 type veth peer name ve9 && nft add table bridge x";
-    available() && have("bridge, bonding and nftables", Ns::new("probe").try_sh(probe).is_ok())
+    let can = || !zebra::probe::missing().contains(&module_api::kernel::Feature::Mlag);
+    available() && have("bridge, bonding and nftables", Ns::new("probe").try_sh(probe).is_ok()) && have("MLAG in the kernel", can())
 }
 
 /// ```text
