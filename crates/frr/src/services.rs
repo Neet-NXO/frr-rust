@@ -5,6 +5,7 @@ use crate::child::{ServiceDef, RIB};
 use crate::host::lock;
 use module_api::rib_api::{ipc, wire, EventSink, Proto, RibClient, RibClosed};
 use ldp_api::LdpSync;
+use mlag_api::Mlag;
 use module_api::*;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ pub const SERVICES: &[ServiceDef] = &[
     ServiceDef { name: RIB, owner: "zebra", users: &[], client: rib_client, server: rib_server },
     ServiceDef { name: "bfd", owner: "bfd", users: &[], client: bfd_client, server: bfd_server },
     ServiceDef { name: "ldp", owner: "ldp", users: &[], client: ldp_client, server: ldp_server },
+    ServiceDef { name: "mlag", owner: "mlag", users: &["pim", "pim6"], client: mlag_client, server: mlag_server },
     ServiceDef { name: "ted-ospf", owner: "ospf", users: TED_USERS, client: ted_client::<{ ted_api::OSPF }>, server: ted_server::<{ ted_api::OSPF }> },
     ServiceDef { name: "ted-ospf6", owner: "ospf6", users: TED_USERS, client: ted_client::<{ ted_api::OSPF6 }>, server: ted_server::<{ ted_api::OSPF6 }> },
     ServiceDef { name: "ted-isis", owner: "isis", users: TED_USERS, client: ted_client::<{ ted_api::ISIS }>, server: ted_server::<{ ted_api::ISIS }> },
@@ -69,6 +71,24 @@ fn ldp_client(s: &Services, path: &Path) -> Option<Subscription> {
 
 fn ldp_server(s: &Services, l: UnixListener) -> Subscription {
     serve_while_provided::<dyn LdpSync>(s, l, |l, p| ldp_api::ipc::serve(l, p, Arc::new(|| {})))
+}
+
+struct RemoteMlag(PathBuf);
+impl Mlag for RemoteMlag {
+    fn connect(&self, ipv6: bool, sink: mlag_api::EventSink) -> Result<Box<dyn mlag_api::Client>, mlag_api::Closed> {
+        mlag_api::ipc::connect(&self.0, ipv6, sink).map_err(|e| {
+            warn!("{}: {e}", self.0.display());
+            mlag_api::Closed
+        })
+    }
+}
+
+fn mlag_client(s: &Services, path: &Path) -> Option<Subscription> {
+    Some(s.provide::<dyn Mlag>(Arc::new(RemoteMlag(path.into()))))
+}
+
+fn mlag_server(s: &Services, l: UnixListener) -> Subscription {
+    serve_while_provided::<dyn Mlag>(s, l, |l, m| mlag_api::ipc::serve(l, m, Arc::new(|| {})))
 }
 
 fn ted_client<const P: usize>(s: &Services, path: &Path) -> Option<Subscription> {

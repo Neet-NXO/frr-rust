@@ -409,6 +409,8 @@ dependencies = [
  "lexopt",
  "libc",
  "mimalloc",
+ "mlag",
+ "mlag-api",
  "module-api",
  "nhrp",
  "nix",

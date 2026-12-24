@@ -134,7 +134,6 @@ const fn c(s: Section, syntax: &'static str, help: &'static str) -> Command {
 const COMMANDS: &[Command] = {
     use Section::{Interface, Mlag, Top};
     &[
-        c(Top, "mlag", "Serve hosts with one bond to this router and another one (MLAG)"),
         c(Top, "debug mlag [{session|state|hosts}]", "Log MLAG activity"),
         c(Mlag, "peer-link INTERFACE", "Port of the bridge that leads to the other router"),
         c(Mlag, "peer-interface INTERFACE", "Interface to talk to the other router; by default the VLAN interface on the peer link"),
