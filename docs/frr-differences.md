@@ -192,7 +192,7 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 
 ### FRR 有而这里没有
 
-`tools/commands.py` 从编译好的 FRR 源码中取出全部命令逐条试验。2119 种配置语句中有 60 条不认识，执行时报错，不会假装接受：
+`tools/commands.py` 从编译好的 FRR 源码中取出全部命令逐条试验。2119 种配置语句中有 50 条不认识，执行时报错，不会假装接受：
 
 - **内部接口**：VNC（`vnc ...`、`rfp ...`）、`mgmt ...`。配置与提交在这里用 `configure transaction`、NETCONF 或 gRPC。
 - **内部队列的参数**：`zebra work-queue`、`zapi-packets`、`dplane limit`、`kernel netlink batch-tx-buf`、`nexthop proto only`（只对 FRR 的测试守护进程有意义）、`nexthop kernel enable`。这里没有对应的机制。
