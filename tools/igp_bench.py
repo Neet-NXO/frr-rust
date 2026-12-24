@@ -6,6 +6,18 @@
 A single neighbour, played by this script, floods a grid of SIDE x SIDE routers
 with one more prefix each, and PREFIXES external ones. Then a link in the grid
 changes 20 times, once a second. Needs root; see interop.py for FRR_PREFIX and BIN.
+
+Results of 2026-12-24, two runs each, the process of the protocol alone:
+
+                               ospfd 10.7.1  OSPF        isisd 10.7.1  IS-IS
+    CPU to take it in (s)      0.17-0.18     0.05-0.06   1.8-2.5       0.07-0.09
+    CPU per change (ms)        91-100        31-32       263-344       54-58
+    memory (MB)                41            14          560           28
+    peak memory (MB)           64            29          576           52
+    until the routes are there  *            0.3 s       12.3-12.9 s   0.9 s
+
+* Not comparable: with this neighbour ospfd waits 5 s before it repeats a request.
+isisd acknowledges LSPs every 2 s only, and the neighbour has 200 on the way at most.
 """
 import ctypes, multiprocessing, os, re, select, socket, struct, sys, time
 from interop import *
