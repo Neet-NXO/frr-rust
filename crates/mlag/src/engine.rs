@@ -65,6 +65,8 @@ pub struct Session {
     /// It has told all its hosts, and we ours.
     pub synced: bool,
     pub told: bool,
+    /// It has not told its bonds yet.
+    new: bool,
 }
 
 /// One of our bonds.
@@ -337,7 +339,7 @@ impl Engine {
     pub fn opened(&mut self, ours: &Hello, theirs: Hello, now: Instant) {
         info!("session with {}", show_mac(&theirs.id));
         self.stats.sessions += 1;
-        self.session = Some(Session { hello: theirs, since: now, heard: now, sent: now, synced: false, told: false });
+        self.session = Some(Session { hello: theirs, since: now, heard: now, sent: now, synced: false, told: false, new: true });
         (self.farewell, self.refused, self.forgotten) = (None, None, false);
         (self.told_state, self.told_bonds) = (None, None);
         self.owed.clear();
@@ -387,7 +389,8 @@ impl Engine {
             Message::State(s) => self.peer_state = Some(s),
             Message::Bonds(b) => {
                 let b: BTreeMap<u16, Bond> = b.into_iter().map(|b| (b.id, b)).collect();
-                let old = self.peer_bonds.replace(b);
+                // Another process counts anew.
+                let old = self.peer_bonds.replace(b).filter(|_| !std::mem::replace(&mut s.new, false));
                 let new: Vec<(u16, u32)> = self.peer_bonds.iter().flatten().filter(|(i, b)| b.up && old.as_ref().and_then(|o| o.get(i)).is_none_or(|o| (o.up, o.seq) != (b.up, b.seq))).map(|(i, b)| (*i, b.seq)).collect();
                 self.settle(now);
                 // Confirmed as soon as our filter is closed for them.

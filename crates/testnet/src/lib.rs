@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod pair;
+
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
 /// A network namespace, deleted when dropped.

@@ -3,70 +3,14 @@
 //!
 //!   tools/vmtest-crates.sh mlag
 
-use proto_rt::Sock;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::Duration;
+use testnet::pair::*;
 use testnet::*;
 
 const MODULES: &[&dyn module_api::Module] = &[&mlag::MODULE, &frr_pim::PIM, &frr_pim::PIM6];
-const SYSTEM: &str = "44:38:39:ff:00:01";
-const BROADCAST: [u8; 6] = [0xff; 6];
-/// Local experimental.
-const TYPE: u16 = 0x88b5;
-
-fn supported() -> bool {
-    let probe = "ip link add br9 type bridge && ip link add bond9 type bond mode 802.3ad && ip link add ve8 type veth peer name ve9 && nft add table bridge x";
-    available() && have("bridge, bonding and nftables", Ns::new("probe").try_sh(probe).is_ok())
-}
-
-/// ```text
-///         host (bond0: la, lb)
-///         /                 \
-///  e1 (bond1)           e1 (bond1)
-///     a peer0 ------- peer0 b       peer0.4094: the two talk there
-///   one0 bk0 --------- bk0 one0     bk0: the backup
-///     |                     |
-///    oa                    ob       hosts with one port
-/// ```
-struct Net {
-    host: Ns,
-    r: [Ns; 2],
-    o: [Ns; 2],
-}
-
-fn net(vlan: bool) -> Net {
-    let host = Ns::new("host");
-    let r = [Ns::new("a"), Ns::new("b")];
-    let o = [Ns::new("oa"), Ns::new("ob")];
-    link((&r[0], "peer0", ""), (&r[1], "peer0", ""));
-    link((&r[0], "bk0", "192.0.2.1/24"), (&r[1], "bk0", "192.0.2.2/24"));
-    host.sh("ip link add bond0 type bond mode 802.3ad miimon 50 lacp_rate fast xmit_hash_policy layer3+4");
-    for (i, n) in r.iter().enumerate() {
-        let port = ["la", "lb"][i];
-        link((n, "e1", ""), (&host, port, ""));
-        link((n, "one0", ""), (&o[i], "eth0", &format!("10.0.0.1{i}/24")));
-        host.sh(&format!("ip link set {port} down; ip link set {port} master bond0; ip link set {port} up"));
-        n.sh(&format!("ip link add br0 type bridge vlan_filtering {} vlan_default_pvid {}; ip link set br0 up", vlan as u8, if vlan { 10 } else { 1 }));
-        n.sh("ip link add bond1 type bond mode 802.3ad miimon 50 lacp_rate fast; ip link set e1 down; ip link set e1 master bond1; ip link set bond1 master br0; ip link set bond1 up; ip link set e1 up");
-        n.sh("ip link set peer0 master br0; ip link set one0 master br0; ip link add link peer0 name peer0.4094 type vlan id 4094; ip link set peer0.4094 up");
-        if vlan {
-            n.sh("bridge vlan add dev br0 vid 20 self; bridge vlan add dev peer0 vid 20; bridge vlan add dev bond1 vid 20; ip link add link br0 name br0.10 type vlan id 10; ip link set br0.10 up");
-        }
-        let svi = if vlan { "br0.10" } else { "br0" };
-        n.sh(&format!("ip addr add 10.0.0.{}/24 dev {svi}; ip addr add 169.254.9.{}/30 dev peer0.4094", i + 1, i + 1));
-        if has_ipv6() {
-            n.sh(&format!("ip addr add 2001:db8::{}/64 dev {svi} nodad", i + 1));
-        }
-    }
-    host.sh("ip link set bond0 up; ip addr add 10.0.0.9/24 dev bond0");
-    if has_ipv6() {
-        host.sh("ip addr add 2001:db8::9/64 dev bond0 nodad");
-    }
-    Net { host, r, o }
-}
 
 fn conf(i: usize, extra: &str) -> String {
     let extra: String = extra.lines().map(|l| format!(" {}\n", l.trim())).collect();
@@ -81,136 +25,11 @@ fn show(h: &Host) -> String {
     h.show("show mlag")
 }
 
-impl Net {
-    /// Ports of the host's bond that are in use.
-    fn ports(&self) -> usize {
-        // Those whose other end belongs to the active aggregator, and is ready.
-        let t = self.host.sh("cat /proc/net/bonding/bond0");
-        let n = t.lines().find_map(|l| l.trim().strip_prefix("Number of ports: ")).map_or(0, |n| n.parse().unwrap());
-        let up = t.lines().skip_while(|l| !l.starts_with("Slave Interface")).filter(|l| *l == "MII Status: up").count();
-        if t.contains(&format!("Partner Mac Address: {SYSTEM}")) { up.min(n) } else { 0 }
-    }
-    /// The bond of a router can be used.
-    fn up(&self, i: usize) -> bool {
-        self.r[i].ip("link show bond1").contains("LOWER_UP")
-    }
-    fn together(&self, h: &[Host; 2]) {
-        eventually("together", 30, || h.iter().all(|h| show(h).contains("MLAG: together")));
-        eventually("in service", 30, || h.iter().all(|h| show(h).contains("Bonds: in service")) && self.ports() == 2);
-        eventually("filters", 10, || (0..2).all(|i| self.closed(i) && !self.quiet(i)));
-    }
-    fn nft(&self, i: usize) -> String {
-        self.r[i].sh("nft list ruleset")
-    }
-    /// Frames from the other router do not go out through the bond.
-    fn closed(&self, i: usize) -> bool {
-        self.nft(i).lines().any(|l| l.contains("iifname \"peer0\"") && l.contains("bond1") && l.contains("drop"))
-    }
-    /// Nor flooded ones of this one, for a moment.
-    fn quiet(&self, i: usize) -> bool {
-        self.nft(i).contains("ether daddr")
-    }
-    fn fdb(&self, i: usize, mac: &str) -> String {
-        self.r[i].sh("bridge fdb show br br0").lines().filter(|l| l.starts_with(mac)).map(|l| format!("{l}\n")).collect()
-    }
+fn together(n: &Net, h: &[Host; 2]) {
+    eventually("together", 30, || h.iter().all(|h| show(h).contains("MLAG: together")));
+    eventually("in service", 30, || h.iter().all(|h| show(h).contains("Bonds: in service")) && n.ports() == 2);
+    eventually("filters", 10, || (0..2).all(|i| n.closed(i) && !n.quiet(i)));
 }
-
-/// Sends numbered frames until dropped.
-struct Sender {
-    n: Arc<AtomicU32>,
-    stop: Arc<AtomicBool>,
-    t: Option<JoinHandle<()>>,
-}
-/// Counts them by number.
-struct Receiver {
-    got: Arc<Mutex<BTreeMap<u32, u32>>>,
-    stop: Arc<AtomicBool>,
-    t: Option<JoinHandle<()>>,
-}
-
-fn sock(ns: &Ns, ifname: &str) -> Sock {
-    let i = ns.ifindex(ifname);
-    ns.run(move || Sock::packet(TYPE, i).unwrap())
-}
-
-/// `every`: milliseconds. `kind` tells streams apart.
-fn send(ns: &Ns, ifname: &str, kind: u8, src: [u8; 6], dst: [u8; 6], every: u64) -> Sender {
-    let s = sock(ns, ifname);
-    let (n, stop) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(false)));
-    let (count, end) = (n.clone(), stop.clone());
-    let t = std::thread::spawn(move || {
-        while !end.load(Ordering::Relaxed) {
-            let x = count.fetch_add(1, Ordering::Relaxed);
-            let f = [&dst[..], &src, &TYPE.to_be_bytes(), &[kind], &x.to_be_bytes(), &[0; 45]].concat();
-            let _ = s.write(&f);
-            std::thread::sleep(Duration::from_millis(every));
-        }
-    });
-    Sender { n, stop, t: Some(t) }
-}
-
-fn receive(ns: &Ns, ifname: &str, kind: u8) -> Receiver {
-    let s = sock(ns, ifname);
-    let (got, stop) = (Arc::new(Mutex::new(BTreeMap::new())), Arc::new(AtomicBool::new(false)));
-    let (all, end) = (got.clone(), stop.clone());
-    let t = std::thread::spawn(move || {
-        let mut b = [0; 2000];
-        while !end.load(Ordering::Relaxed) {
-            match s.read(&mut b) {
-                Ok(Some(n)) if n >= 19 && b[14] == kind => *all.lock().unwrap().entry(u32::from_be_bytes(b[15..19].try_into().unwrap())).or_insert(0) += 1,
-                Ok(Some(_)) => {}
-                _ => std::thread::sleep(Duration::from_millis(1)),
-            }
-        }
-    });
-    Receiver { got, stop, t: Some(t) }
-}
-
-impl Drop for Sender {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = self.t.take().unwrap().join();
-    }
-}
-impl Drop for Receiver {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = self.t.take().unwrap().join();
-    }
-}
-
-impl Receiver {
-    /// Numbers that came more than once.
-    fn twice(&self) -> usize {
-        self.got.lock().unwrap().values().filter(|n| **n > 1).count()
-    }
-    fn count(&self) -> usize {
-        self.got.lock().unwrap().len()
-    }
-}
-
-/// While `f` runs, all frames of the sender arrive exactly once; `lost`: except for so many.
-#[track_caller]
-fn once(what: &str, s: &Sender, r: &Receiver, lost: usize, f: impl FnOnce()) {
-    let (n, got, twice) = (s.n.load(Ordering::Relaxed) as usize, r.count(), r.twice());
-    f();
-    let sent = s.n.load(Ordering::Relaxed) as usize - n;
-    std::thread::sleep(Duration::from_millis(300));
-    let got = r.count() - got;
-    assert_eq!(r.twice(), twice, "{what}: some came twice");
-    assert!(got + lost + 2 >= sent, "{what}: {} of {sent} got lost", sent - got);
-    eprintln!("{what}: {} of {sent} lost", sent.saturating_sub(got));
-}
-
-fn wait(ms: u64) {
-    std::thread::sleep(Duration::from_millis(ms));
-}
-
-/// Frames, one every 5 ms, that may get lost while something changes. On an emulated machine
-/// `nft` alone takes a fraction of a second.
-const SLOW: usize = 400;
-const HOST: [u8; 6] = [2, 9, 9, 9, 9, 9];
-const HOST_MAC: &str = "02:09:09:09:09:09";
 
 /// Both serve the host, and nobody gets anything twice, whatever happens to the bonds.
 #[test]
@@ -222,7 +41,7 @@ fn both_serve() {
         let n = net(vlan);
         n.host.ip("link set bond0 address 02:09:09:09:09:09");
         let h = start(&n, "");
-        n.together(&h);
+        together(&n, &h);
         eprintln!("{}{}{}", show(&h[0]), h[0].show("show mlag interfaces"), n.nft(0));
         assert!(h.iter().all(|h| show(h).contains("Conflicts: none")), "{}", show(&h[0]));
         // From a host behind either router to all, and back.
@@ -281,7 +100,7 @@ fn peer_link_fails() {
     }
     let n = net(false);
     let h = start(&n, "");
-    n.together(&h);
+    together(&n, &h);
     let first = if show(&h[0]).contains("This router: primary") { 0 } else { 1 };
     n.r[0].ip("link set peer0 down");
     eventually("only one serves", 20, || n.ports() == 1 && n.up(first) && !n.up(1 - first));
@@ -292,7 +111,7 @@ fn peer_link_fails() {
     assert!(n.r[1 - first].ip("link show e1").contains("state DOWN") && n.r[1 - first].ip("link show bond1").contains(",UP"));
     n.o[first].sh("ping -c2 -W2 10.0.0.9");
     n.r[0].ip("link set peer0 up");
-    n.together(&h);
+    together(&n, &h);
     [0, 1].iter().for_each(|i| drop(n.o[*i].sh("ping -c2 -W2 10.0.0.9")));
 
     // The one that goes on dies while the link is down: the other one takes over.
@@ -307,14 +126,14 @@ fn peer_link_fails() {
     let n = net(false);
     let h = start(&n, "");
     h.iter().for_each(|h| h.conf("mlag\n no backup-address\nexit"));
-    n.together(&h);
+    together(&n, &h);
     assert!(show(&h[0]).contains("no backup-address"));
     n.r[0].ip("link set peer0 down");
     eventually("both alone", 20, || h.iter().all(|h| show(h).contains("MLAG: alone")));
     wait(2000);
     assert!(n.up(0) && n.up(1) && n.ports() == 2);
     n.r[0].ip("link set peer0 up");
-    n.together(&h);
+    together(&n, &h);
     let roles = h.iter().filter(|h| show(h).contains("This router: primary")).count();
     assert_eq!(roles, 1);
 }
@@ -380,7 +199,7 @@ fn hosts_move() {
     }
     let n = net(false);
     let h = start(&n, "");
-    n.together(&h);
+    together(&n, &h);
     let mac = [2, 5, 0, 0, 0, 1];
     let text = "02:05:00:00:00:01";
     let speak = |ns: &Ns, i: &str| {
@@ -430,7 +249,7 @@ fn common_gateway() {
         }
     }
     let h = start(&n, "");
-    n.together(&h);
+    together(&n, &h);
     for a in ["10.0.0.9", "2001:db8::9", "10.0.0.10", "10.0.0.11"] {
         if a.contains(':') && !has_ipv6() {
             continue;
@@ -464,13 +283,13 @@ fn conflicts() {
     }
     let n = net(true);
     let h = start(&n, "");
-    n.together(&h);
+    together(&n, &h);
     let second = if show(&h[0]).contains("This router: secondary") { 0 } else { 1 };
     let text = |t: &str| h.iter().all(|h| show(h).contains(t));
     h[0].conf("mlag\n system-mac 44:38:39:ff:00:02\nexit");
     eventually("another system MAC", 20, || text("[serious] system-mac differs") && show(&h[second]).contains("held down (conflict)") && !n.up(second));
     h[0].conf(&format!("mlag\n system-mac {SYSTEM}\nexit"));
-    n.together(&h);
+    together(&n, &h);
     // VLANs.
     n.r[0].sh("bridge vlan add dev bond1 vid 30; bridge vlan add dev peer0 vid 30");
     eventually("other VLANs", 20, || text("bond 1 has other VLANs") && text("the peer link has other VLANs"));
@@ -481,12 +300,12 @@ fn conflicts() {
     h[1].conf("interface bond1\n no mlag id\n mlag id 2\nexit");
     eventually("other numbers", 20, || text("the other router has no bond with number") && text("only the other router has a bond"));
     h[1].conf("interface bond1\n mlag id 1\nexit");
-    n.together(&h);
+    together(&n, &h);
     // Passwords.
     h[0].conf("mlag\n password one\nexit");
     eventually("only one has a password", 20, || text("another password") && n.ports() == 1);
     h[1].conf("mlag\n password one\nexit");
-    n.together(&h);
+    together(&n, &h);
     // Everything is undone.
     h[0].conf("no mlag");
     eventually("no filter", 20, || !n.nft(0).contains("frr_mlag") && !n.closed(1));
@@ -520,7 +339,7 @@ fn multicast() {
         families.push(("ipv6", "mld", "ff3e::1", "2001:db8:1::9"));
     }
     let h = start(&n, "");
-    n.together(&h);
+    together(&n, &h);
     for h in &h {
         for (ip, gm, ..) in &families {
             h.conf(&format!("interface net0\n {ip} pim\nexit\ninterface br0\n {ip} pim\n {ip} pim active-active\n {ip} {gm}\nexit\n"));
@@ -558,7 +377,7 @@ fn multicast() {
         eventually("one serves", 20, || n.ports() == 1);
         steady("no peer link");
         n.r[0].ip("link set peer0 up");
-        n.together(&h);
+        together(&n, &h);
         eventually("one forwards", 60, &decided);
         steady("the peer link is back");
     }
@@ -668,7 +487,7 @@ fn vxlan() {
     let has = |i: usize| n.r[i].ip("addr show dev lo").contains(&format!("{ANY}/32"));
     towards(0);
     let h = start(&n, &format!("vxlan anycast-address {ANY}"));
-    n.together(&h);
+    together(&n, &h);
     eventually("the common address", 10, || (0..2).all(|i| local(i) == ANY && has(i)));
     assert!(show(&h[0]).contains("shared address 10.255.0.9; own: vx100 10.255.0.1"), "{}", show(&h[0]));
 
@@ -749,7 +568,7 @@ fn vxlan() {
     eventually("the secondary has its own", 20, || local(1 - first) == own(1 - first) && !has(1 - first));
     assert!(local(first) == ANY && has(first));
     n.r[0].ip("link set peer0 up");
-    n.together(&h);
+    together(&n, &h);
     eventually("the common address again", 10, || (0..2).all(|i| local(i) == ANY && has(i)));
     h[0].conf("mlag\n no vxlan anycast-address\nexit");
     eventually("its own", 20, || local(0) == own(0) && !has(0) && show(&h[1]).contains("anycast-address differs"));

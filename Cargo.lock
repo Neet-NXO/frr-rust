@@ -1464,6 +1464,7 @@ name = "testnet"
 version = "0.1.0"
 dependencies = [
  "module-api",
+ "proto-rt",
  "rib-api",
  "rustix",
  "zebra",
