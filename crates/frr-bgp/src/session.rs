@@ -369,6 +369,7 @@ pub fn open_message(c: &PeerConf, sess: &SessionConf) -> Open {
         },
         role: c.role.filter(|_| sess.ebgp),
         hostname: Some(sess.hostname.clone()).filter(|h| !h.is_empty() && !c.no_fqdn),
+        domainname: sess.domainname.clone(),
         orf,
         link_local: c.cap_link_local,
         dynamic: c.cap_dynamic,

@@ -1907,13 +1907,13 @@ impl Server {
             },
             ["ip", "forwarding"] | ["no", "ip", "forwarding"] => {
                 let on = w[0] != "no";
-                sysctl("net/ipv4/ip_forward", on)?;
+                forwarding(false, on)?;
                 self.conf.forward4 = Some(on);
                 Ok(())
             }
             ["ipv6", "forwarding"] | ["no", "ipv6", "forwarding"] => {
                 let on = w[0] != "no";
-                sysctl("net/ipv6/conf/all/forwarding", on)?;
+                forwarding(true, on)?;
                 self.conf.forward6 = Some(on);
                 Ok(())
             }
@@ -1926,6 +1926,15 @@ impl Server {
                     let lost: Vec<_> = self.foreign.keys().filter(|k| k.2 == rib::KERNEL_METRIC && self.rib.gave_up(k.0, &k.1)).copied().collect();
                     lost.into_iter().for_each(|k| self.del_foreign(k));
                 }
+                Ok(())
+            }
+            // Of what it changes, only the resolution of next hops is our business.
+            ["frr", "defaults", p] => {
+                self.conf.datacenter = *p == "datacenter";
+                Ok(())
+            }
+            ["no", "frr", "defaults", ..] => {
+                self.conf.datacenter = false;
                 Ok(())
             }
             ["zebra", "protodown", "reason-bit", b] => {
@@ -2279,6 +2288,9 @@ impl Server {
         let mut vrfs = vec![0];
         let mut want: Vec<Box<dyn Fn(&Prefix, Proto, u32) -> bool>> = vec![];
         let mut address = None;
+        // Routes of the system take part in the selection, but are not ours to list.
+        // They are shown to those who ask for them, or for something certain.
+        let mut system = false;
         let mut i = 0;
         while i < w.len() {
             let arg = || w.get(i + 1).copied().ok_or(format!("'{}' needs a value", w[i]));
@@ -2301,6 +2313,7 @@ impl Server {
                     if t == "all" {
                         (all, vrfs) = (true, self.rib.table_sizes().iter().map(|t| t.0).collect());
                     } else {
+                        system = true;
                         vrfs = vec![t.parse().ok().and_then(|t| self.vrf_of_table(t)).ok_or(format!("no routes in table {t}"))?];
                     }
                 }
@@ -2320,8 +2333,10 @@ impl Server {
                 })),
                 x => {
                     if let Some(proto) = ::filter::parse_proto(x) {
+                        system |= proto == Proto::Kernel;
                         want.push(Box::new(move |_, r, _| r == proto));
                     } else if let Ok(p) = x.parse::<Prefix>().map_err(|_| ()).and_then(|p| if x.contains('/') { Ok(p) } else { Err(()) }) {
+                        system = true;
                         if w.get(i + 1) == Some(&"longer-prefixes") {
                             words = 2;
                             want.push(Box::new(move |q, _, _| q.len() >= p.len() && p.contains(q.addr())));
@@ -2329,7 +2344,7 @@ impl Server {
                             want.push(Box::new(move |q, _, _| *q == p));
                         }
                     } else if let Ok(a) = x.parse::<IpAddr>() {
-                        address = Some(a);
+                        (address, system) = (Some(a), true);
                     } else {
                         return Err(format!("unknown word '{x}'"));
                     }
@@ -2340,8 +2355,15 @@ impl Server {
         let name = |i: u32| self.net.name(i);
         let views: Vec<RouteView> = vrfs.iter().map(|vrf| {
             let hit = address.map(|a| self.rib.covering(*vrf, a));
-            let fits = |p: &Prefix, r: Proto, tag: u32| p.is_ipv6() == v6 && hit.is_none_or(|h| h == Some(*p)) && want.iter().all(|f| f(p, r, tag));
+            let hidden = std::cell::Cell::new(0);
+            let fits = |p: &Prefix, r: Proto, tag: u32| {
+                let fits = p.is_ipv6() == v6 && hit.is_none_or(|h| h == Some(*p)) && want.iter().all(|f| f(p, r, tag));
+                let hide = fits && r == Proto::Kernel && !system;
+                hidden.set(hidden.get() + hide as usize);
+                fits && !hide
+            };
             let mut v = self.rib.view(*vrf, fits, &name, json);
+            v.hidden = hidden.get();
             if fib {
                 v.rows.retain(|r| r.mark == '*');
             }
@@ -2384,6 +2406,29 @@ impl Server {
             None => s,
         })))
     }
+}
+
+fn sysctl_is(path: &str) -> Option<bool> {
+    std::fs::read_to_string(format!("/proc/sys/{path}")).ok().map(|v| v.trim() != "0")
+}
+
+/// Forwarding on all interfaces. The kernel passes the switch for all on to each interface
+/// only when it changes; one that somebody has set differently before keeps its state.
+fn forwarding(v6: bool, on: bool) -> Result<(), String> {
+    let (all, each) = if v6 { ("net/ipv6/conf/all/forwarding", "net/ipv6/conf") } else { ("net/ipv4/ip_forward", "net/ipv4/conf") };
+    // In a container this can be right already but not to be written.
+    if sysctl_is(all) != Some(on) {
+        sysctl(all, on)?;
+    }
+    let names = std::fs::read_dir(format!("/proc/sys/{each}")).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+    for path in names.map(|n| format!("{each}/{n}/forwarding")) {
+        if sysctl_is(&path) == Some(!on) {
+            if let Err(e) = sysctl(&path, on) {
+                crate::log!("cannot switch forwarding: {e}");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn sysctl(path: &str, on: bool) -> Result<(), String> {

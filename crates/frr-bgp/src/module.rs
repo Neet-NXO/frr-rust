@@ -83,6 +83,8 @@ fn ours(l: &ConfigLine) -> bool {
         Top => matches!(
             l.words().1[..],
             ["router", "bgp", ..]
+                | ["hostname" | "domainname", _]
+                | ["frr", "defaults", _]
                 | ["rpki"]
                 | ["dump", "bgp", ..]
                 | ["bgp", ..]
@@ -102,7 +104,7 @@ fn ours(l: &ConfigLine) -> bool {
 /// Statements that the host keeps itself.
 fn shared(line: &str) -> bool {
     let l = line.strip_prefix("no ").unwrap_or(line);
-    ["ip prefix-list ", "ipv6 prefix-list ", "access-list ", "ip access-list ", "ipv6 access-list "].iter().any(|p| l.starts_with(p))
+    ["hostname ", "domainname ", "frr defaults ", "ip prefix-list ", "ipv6 prefix-list ", "access-list ", "ip access-list ", "ipv6 access-list "].iter().any(|p| l.starts_with(p))
 }
 
 fn set(t: &mut Tree, l: &ConfigLine) -> Result<(), String> {

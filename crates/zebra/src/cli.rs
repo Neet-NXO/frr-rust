@@ -98,6 +98,9 @@ pub fn write_routes(out: &mut impl Write, all: Vec<RouteView>) -> io::Result<()>
             let (proto, text) = &v.paths[&r.path];
             writeln!(out, "{}{}{} {}{text}", code(*proto), if r.selected { '>' } else { ' ' }, r.mark, r.prefix)?;
         }
+        if v.hidden > 0 {
+            writeln!(out, "\nNot shown: {} made by others (`kernel` instead of a protocol shows them)", v.hidden)?;
+        }
     }
     if json && titled {
         writeln!(out, "}}")?;

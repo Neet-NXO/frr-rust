@@ -1,6 +1,7 @@
 //! Command line client. All knowledge about commands is in the server.
 
 use frr::edit::Editor;
+use frr::pager::{self, Pager};
 use lexopt::prelude::*;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -19,7 +20,9 @@ Usage: vtysh [-s SOCKET] [-c COMMAND]... [-f FILE] [-b]
               Subsystem netconf /usr/bin/vtysh --netconf
 
 Without -c, -f or -b, commands are read from the terminal or standard input.
-Tab completes, ? shows what can follow.";
+Tab completes, ? shows what can follow. On a terminal long output stops after 50
+lines: space goes on, q ends it. `terminal length N` changes that, 0 is for no
+pauses, and `| no-more` after a command as well.";
 
 struct Server {
     tx: UnixStream,
@@ -45,6 +48,51 @@ impl Server {
                 break;
             }
         }
+        self.status(out)
+    }
+
+    /// The same a screen at a time. The answer is read meanwhile, whether the user goes on
+    /// or not: what writes it must not have to wait.
+    fn ask_paged(&mut self, line: &str, height: usize) -> io::Result<bool> {
+        if height == 0 {
+            return self.ask(line, &mut io::stdout());
+        }
+        self.tx.write_all(format!("{}\n", line.replace('\n', " ")).as_bytes())?;
+        let rx = &mut self.rx;
+        std::thread::scope(|s| {
+            let (tx, chunks) = std::sync::mpsc::channel::<Vec<u8>>();
+            let reader = s.spawn(move || -> io::Result<()> {
+                loop {
+                    let b = rx.fill_buf()?;
+                    if b.is_empty() {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                    let end = b.iter().position(|c| *c == 0);
+                    let n = end.unwrap_or(b.len());
+                    // Nobody listens any more after `quit`.
+                    let _ = tx.send(b[..n].to_vec());
+                    rx.consume(n);
+                    if end.is_some() {
+                        return Ok(());
+                    }
+                }
+            });
+            let mut out = io::stdout();
+            let mut key = || Raw::new().and_then(|_raw| byte());
+            let mut p = Pager::new(&mut out, &mut key, height);
+            for c in chunks {
+                match p.write_all(&c) {
+                    Err(_) if p.quit => break,
+                    r => r?,
+                }
+            }
+            reader.join().unwrap_or_else(|_| Err(io::ErrorKind::Other.into()))
+        })?;
+        self.status(&mut io::stdout())
+    }
+
+    /// What follows the text of an answer.
+    fn status(&mut self, out: &mut dyn Write) -> io::Result<bool> {
         let mut status = [0; 2];
         self.rx.read_exact(&mut status)?;
         self.prompt.clear();
@@ -209,6 +257,7 @@ fn byte() -> io::Result<Option<u8>> {
 fn interactive(s: &mut Server) -> io::Result<()> {
     s.ask("", &mut io::sink())?;
     let mut editor = Editor::default();
+    let mut lines = pager::LINES;
     loop {
         let line = {
             let _raw = Raw::new()?;
@@ -221,7 +270,7 @@ fn interactive(s: &mut Server) -> io::Result<()> {
             editor.read(&prompt, &mut byte, &mut io::stdout(), &mut complete)?
         };
         let Some(l) = line else { return Ok(()) };
-        match s.ask(&l, &mut io::stdout()) {
+        match s.ask_paged(&l, pager::length(&l, &mut lines)) {
             Ok(_) => {}
             // `exit`, whether abbreviated or not.
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),

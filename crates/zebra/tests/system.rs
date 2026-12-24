@@ -246,7 +246,12 @@ fn vrfs_are_real() {
     ip("link set b0 master BLUE");
     eventually("BLUE", || h.run("show vrf").unwrap().contains("table 200 (system) b0"));
     eventually("moved", || !ip("route").contains("20.0.0.0/8"));
-    assert!(h.run("show ip route vrf BLUE").unwrap().contains("K>* 30.0.0.0/8"));
+    // Not ours: only for those who ask for it.
+    let all = h.run("show ip route vrf BLUE").unwrap();
+    assert!(!all.contains("30.0.0.0/8") && all.contains("Not shown: 1 "), "{all}");
+    assert!(h.run("show ip route vrf BLUE kernel").unwrap().contains("K>* 30.0.0.0/8"));
+    assert!(h.run("show ip route vrf BLUE 30.1.1.1").unwrap().contains("K>* 30.0.0.0/8"));
+    assert!(!h.run("show ip route vrf BLUE summary").unwrap().contains("kernel"));
 
     // Leak: a BLUE route through RED.
     let blue = h.run("show vrf").unwrap().lines().find(|l| l.contains("BLUE")).unwrap().split(' ').nth(3).unwrap().parse().unwrap();

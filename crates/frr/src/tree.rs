@@ -273,6 +273,83 @@ fn differ(old: &List, new: &List, path: &mut Path, replace: bool, gone: &mut Vec
     }
 }
 
+/// Words that begin those of a statement, as in `ip prefix` for `ip prefix-list P ...`.
+/// Returns how many of them it takes, and whether they are the same.
+fn fits(line: &str, w: &[&str]) -> Option<(usize, bool)> {
+    let of = |line: &str| {
+        let l: Vec<&str> = line.split(' ').collect();
+        let n = w.len().min(l.len());
+        (0..n).all(|i| l[i].starts_with(w[i])).then(|| (n, l[..n] == w[..n]))
+    };
+    of(line).or_else(|| of(line.strip_prefix("no ")?))
+}
+
+fn select(list: &List, w: &[&str]) -> List {
+    let mut out = List::default();
+    let found: Vec<(&Node, Option<(usize, bool)>)> = list.iter().map(|n| (n, fits(&n.line, w))).collect();
+    // `neighbor 10.0.0.1` is not about 10.0.0.11 if there is such a neighbor.
+    let exact = found.iter().any(|(_, f)| *f == Some((w.len(), true)));
+    for (n, f) in found {
+        match f {
+            Some((k, same)) if k == w.len() => {
+                if same || !exact {
+                    let i = out.place(&n.line, n.section);
+                    out.nodes[i].sub = n.sub.clone();
+                }
+            }
+            // The rest is about what is in it. Or else all of it may be.
+            f if n.section.is_some() => {
+                let sub = select(&n.sub, &w[f.map_or(0, |f| f.0)..]);
+                if !sub.is_empty() {
+                    let i = out.place(&n.line, n.section);
+                    out.nodes[i].sub = sub;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+impl Tree {
+    /// The section that these statements open, with the sections around it.
+    pub fn section(&self, path: &[&str]) -> Tree {
+        fn go(list: &List, path: &[&str]) -> List {
+            let mut out = List::default();
+            let Some((head, rest)) = path.split_first() else { return list.clone() };
+            // `router bgp` can stand for `router bgp 65000`.
+            let longer = |n: &&Node| n.line.strip_prefix(head).is_some_and(|r| r.starts_with(' ') && !r.contains(" vrf "));
+            let sections = || list.iter().filter(|n| n.section.is_some());
+            let found = sections().find(|n| key(&n.line, n.section) == key(head, n.section)).or_else(|| sections().find(longer));
+            if let Some(n) = found {
+                let i = out.place(&n.line, n.section);
+                out.nodes[i].sub = go(&n.sub, rest);
+            }
+            out
+        }
+        Tree { top: go(&self.top, path) }
+    }
+
+    /// Statements below the section at `path` that begin like this, wherever they are.
+    pub fn about(&self, path: &[&str], words: &[&str]) -> Tree {
+        fn go(list: &List, depth: usize, w: &[&str]) -> List {
+            if depth == 0 {
+                return select(list, w);
+            }
+            let mut out = List::default();
+            for n in list.iter() {
+                let sub = go(&n.sub, depth - 1, w);
+                if !sub.is_empty() {
+                    let i = out.place(&n.line, n.section);
+                    out.nodes[i].sub = sub;
+                }
+            }
+            out
+        }
+        Tree { top: go(&self.section(path).top, path.len(), words) }
+    }
+}
+
 /// The statements of a text with their line numbers.
 pub fn numbered(text: &str) -> (Vec<ConfigLine>, Vec<usize>) {
     let mut c = Cursor::default();

@@ -173,7 +173,7 @@ fn server(s: &Services, l: UnixListener) -> Subscription {
 fn program() -> ExitCode {
     let f = |name, rib, survives| Box::new(Fake { name, rib, survives }) as Box<dyn Module>;
     app::main(
-        |_| vec![Box::new(core::Core), f("zebra", false, false), f("aa", false, false), f("bb", true, false), f("cc", true, true)],
+        |_| vec![Box::new(core::Core { names_machine: false }), f("zebra", false, false), f("aa", false, false), f("bb", true, false), f("cc", true, true)],
         &[ServiceDef { name: "rib", owner: "zebra", users: &[], client, server }],
     )
 }
@@ -663,7 +663,7 @@ fn telnet() {
     assert!(conf.contains("\npassword 8 $6$") && conf.contains("\nenable password 8 $6$"), "{conf}");
     // Pauses.
     c.say("terminal length 5", "r# \x1b[K");
-    c.say("aa lots", "line 3\r\n --More-- ");
+    c.say("aa lots", "line 3\r\n --More-- (space: next, enter: one line, a: all, q: quit) ");
     c.0.write_all(b"\r").unwrap();
     assert!(c.until("--More-- ").contains("line 4\r\n"));
     c.0.write_all(b" ").unwrap();
