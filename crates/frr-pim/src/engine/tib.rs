@@ -50,7 +50,7 @@ pub struct Entry {
     pub since: Ms,
     /// As installed in the kernel: incoming interface and outgoing ones.
     pub mfc: Option<(u8, VifSet)>,
-    queued: Ms,
+    pub(super) queued: Ms,
     dirty: bool,
 }
 

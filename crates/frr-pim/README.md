@@ -30,6 +30,8 @@
 - Auto-RP 的宣告和发现以 RP 和 mapping agent 的地址为源，从每个 PIM 接口发出。FRR 的发现只从 agent 地址所在的接口发出。
 - 仅在链路内有效的 MLD 组（如 `ff02::1:ff00:1`）不转发，也不在 `show ipv6 mld` 中列出。
 - 计数器、虚接口编号和引用计数与 FRR 不同；直连源的表项带 T 标志。
+- mtrace：回应报文能经过本实现的路由器返回；FRR 10.7.1 只能回应直连网段上的查询者。
+- IPv6 PIM 支持 BFD（`ipv6 pim bfd`），FRR 没有这个命令。
 - 没有 YANG 接口，与其他模块相同。
 
 ## 测试
@@ -45,18 +47,34 @@ tools/vmtest-crates.sh frr-pim        # 真实报文，在完整内核里运行�
 
 ```
 cargo build --release -p frr; cargo build --release -p frr-pim --example pimload
-tools/pim-bench.sh target/release/examples/pimload 5000 frr target/release/frr
-tools/pim-bench.sh target/release/examples/pimload 5000 original /opt/frr
+tools/pim-bench.sh target/release/examples/pimload 5000 frr target/release/frr [4|6] [CYCLES]
+tools/pim-bench.sh target/release/examples/pimload 5000 original /opt/frr [4|6]
 ```
 
 在没有硬件虚拟化的 QEMU 里（4 核，内核 6.8），时间只宜互相比较。FRR 以 `-O2` 编译。“耗时”从发出第一个报文到内核表项齐全。
 
+IPv4：
+
 | 步骤 | 耗时 | FRR | 处理器 | FRR | 之后的内存 | FRR |
 |---|---|---|---|---|---|---|
-| 启动后 | | | | | 7.1 MiB | 11.1 MiB |
-| PIM Join 5000 个 (S,G) | 1.17 s | 48.93 s | 1.17 s | 21.47 s | 12.5 MiB | 19.6 MiB |
-| 全部刷新 5 次 | | | 0.34 s | 0.66 s | | |
-| IGMPv3 再加 5000 个 (S,G) | 0.47 s | 68.36 s | 0.39 s | 35.07 s | 21.3 MiB | 29.6 MiB |
-| 静置 10 s | | | 0.09 s | 1.90 s | | |
-| 剪除全部 Join | 0.24 s | 20.93 s | 0.23 s | 14.19 s | 16.7 MiB | 29.6 MiB |
-| 成员全部离开 | 2.38 s | 12.64 s | 1.13 s | 10.88 s | 9.3 MiB | 29.6 MiB |
+| 启动后 | | | | | 9.3 MiB | 11.1 MiB |
+| PIM Join 5000 个 (S,G) | 1.10 s | 48.93 s | 1.10 s | 21.47 s | 14.7 MiB | 19.6 MiB |
+| 全部刷新 5 次 | | | 0.37 s | 0.66 s | | |
+| IGMPv3 再加 5000 个 (S,G) | 0.48 s | 68.36 s | 0.47 s | 35.07 s | 23.5 MiB | 29.6 MiB |
+| 静置 10 s | | | 0.02 s | 1.90 s | | |
+| 剪除全部 Join | 0.33 s | 20.93 s | 0.28 s | 14.19 s | 19.0 MiB | 29.6 MiB |
+| 成员全部离开 | 2.37 s | 12.64 s | 1.29 s | 10.88 s | 11.6 MiB | 29.6 MiB |
+
+IPv6：
+
+| 步骤 | 耗时 | FRR | 处理器 | FRR | 之后的内存 | FRR |
+|---|---|---|---|---|---|---|
+| 启动后 | | | | | 9.5 MiB | 10.5 MiB |
+| PIM Join 5000 个 (S,G) | 0.74 s | 41.04 s | 0.68 s | 20.44 s | 15.0 MiB | 32.6 MiB |
+| 全部刷新 5 次 | | | 0.67 s | 0.70 s | | |
+| MLDv2 再加 5000 个 (S,G) | 0.83 s | 116.48 s | 0.67 s | 54.29 s | 23.7 MiB | 55.1 MiB |
+| 静置 10 s | | | 0.01 s | 0.84 s | | |
+| 剪除全部 Join | 0.54 s | 20.01 s | 0.47 s | 14.66 s | 19.1 MiB | 55.1 MiB |
+| 成员全部离开 | 3.36 s | 19.42 s | 1.98 s | 12.07 s | 12.0 MiB | 55.1 MiB |
+
+FRR 在 MLDv2 和“成员全部离开”两步里丢失报文，由测试程序重发，耗时包含重发前的等待。全部增删再重复 5 轮，本实现的内存每轮都回到 11.4–12.2 MiB。
