@@ -71,6 +71,11 @@ fn have_objects() -> bool {
     !std::env::var("FRR_TEST_LACKS").is_ok_and(|v| v.contains("nexthop-objects")) && ip_ok("nexthop")
 }
 
+/// What there is of them; older kernels do not even know the question.
+fn next_hops() -> String {
+    if have_objects() { ip("nexthop show") } else { String::new() }
+}
+
 #[track_caller]
 fn eventually(what: &str, mut f: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(10);
@@ -2634,7 +2639,7 @@ fn groups_with_backup_and_resilience() {
     let c = h.run("show running-config").unwrap();
     assert!(c.contains("nexthop-group G\n resilient buckets ") && c.contains(" backup-group B\n nexthop 10.0.1.2\n"), "{c}");
     conf(&h, "nexthop-group G\n no resilient\n no backup-group");
-    eventually("ordinary", || !ip("nexthop show").contains("resilient") && way().contains("10.0.1.2"));
+    eventually("ordinary", || !next_hops().contains("resilient") && way().contains("10.0.1.2"));
     assert!(h.run("nexthop-group G resilient buckets 300 idle-timer 1 unbalanced-timer 1").is_err());
 }
 
@@ -2655,7 +2660,7 @@ fn delays() {
     eventually("after some time", route);
     assert!(t.elapsed() >= Duration::from_millis(1900), "{:?}", t.elapsed());
     // Groups stay for a while, and are used again if there is need.
-    let groups = || ip("nexthop show").lines().filter(|l| l.contains(" group ")).map(|l| l.split(' ').nth(1).unwrap().to_string()).collect::<Vec<_>>();
+    let groups = || next_hops().lines().filter(|l| l.contains(" group ")).map(|l| l.split(' ').nth(1).unwrap().to_string()).collect::<Vec<_>>();
     let g = groups();
     assert_eq!(g.len(), usize::from(have_objects()));
     conf(&h, "no ip route 20.0.0.0/8 10.0.1.2");

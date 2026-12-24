@@ -347,6 +347,9 @@ fn msdp_with_frr() {
 /// The router in the middle has its interfaces in a VRF.
 #[test]
 fn vrf() {
+    if !testnet::have("VRFs", testnet::sh("ip link add frrtprobe type vrf table 77 && ip link del frrtprobe").is_ok()) {
+        return;
+    }
     for v6 in [false, true] {
         if !ready() {
             return;
@@ -597,7 +600,8 @@ fn pair_of_routers(v6: bool) {
 /// A switch: `ports` are (namespace, interface, addresses), connected to p0, p1 and so on.
 fn switch(name: &str, ports: &[(&Ns, &str, &str)]) -> Ns {
     let sw = Ns::new(name);
-    sw.sh("ip link add br0 type bridge mcast_snooping 0; ip link set br0 up");
+    // Kernels before 4.4 know the setting only by its file.
+    sw.sh("ip link add br0 type bridge; echo 0 > /sys/class/net/br0/bridge/multicast_snooping; ip link set br0 up");
     for (i, p) in ports.iter().enumerate() {
         link((&sw, &format!("p{i}"), ""), *p);
         sw.sh(&format!("ip link set p{i} master br0"));

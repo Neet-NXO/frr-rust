@@ -29,7 +29,7 @@ fn router(net: &Ns, name: &str, r: u8) -> Ns {
 
 fn network() -> (Ns, [Ns; 3]) {
     let net = Ns::new("net");
-    net.sh("ip link add br0 type bridge mcast_snooping 0; ip link set br0 up");
+    net.sh("ip link add br0 type bridge; echo 0 > /sys/class/net/br0/bridge/multicast_snooping; ip link set br0 up");
     let all = [("hub", 1), ("s2", 2), ("s3", 3)].map(|(n, r)| router(&net, n, r));
     (net, all)
 }

@@ -25,7 +25,7 @@ fn router(hub: &Ns, name: &str, r: u8) -> Ns {
 
 fn hub() -> Ns {
     let h = Ns::new("hub");
-    h.sh("ip link add br0 type bridge mcast_snooping 0; ip addr add 10.0.0.50/24 dev br0; ip link set br0 up");
+    h.sh("ip link add br0 type bridge; echo 0 > /sys/class/net/br0/bridge/multicast_snooping; ip addr add 10.0.0.50/24 dev br0; ip link set br0 up");
     if has_ipv6() {
         h.ip("addr add 2001:db8::50/64 dev br0 nodad");
     }

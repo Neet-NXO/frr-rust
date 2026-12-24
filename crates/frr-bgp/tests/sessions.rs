@@ -36,12 +36,14 @@ impl Daemon {
     #[track_caller]
     fn wait(&self, c: &str, want: &str) -> String {
         let t = Instant::now();
+        // In a machine without hardware support everything takes longer, see tools/vmroot.sh.
+        let limit = Duration::from_secs(if std::env::var_os("FRR_TEST_SLOW").is_some_and(|v| !v.is_empty()) { 150 } else { 15 });
         loop {
             let o = self.cmd(c);
             if o.contains(want) {
                 return o;
             }
-            assert!(t.elapsed() < Duration::from_secs(15), "no '{want}' in '{c}':\n{o}");
+            assert!(t.elapsed() < limit, "no '{want}' in '{c}':\n{o}");
             std::thread::sleep(Duration::from_millis(20));
         }
     }

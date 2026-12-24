@@ -17,7 +17,7 @@ dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
 root=$dir/root
 mkdir -p "$root"/{bin,proc,sys,dev,tmp,run,etc,mods}
 cp "$(command -v busybox)" "$root/bin/"
-for b in sh rm cp mv tr touch cut wc timeout mount cat sleep insmod poweroff mkdir ls ln grep ping kill sed head uname; do ln -s busybox "$root/bin/$b"; done
+for b in sh rm cp mv tr touch cut wc timeout mount cat sleep insmod poweroff mkdir ls ln grep ping kill sed head uname sysctl tail sort uniq awk pgrep ps xargs env id test expr find; do ln -s busybox "$root/bin/$b"; done
 cp "$(command -v ip)" "$(command -v bridge)" "$(command -v nft)" "$prog" ${VMTEST_EXTRA:-} "$root/bin/"
 for f in "$root"/bin/{ip,bridge,nft} "$root/bin/$(basename "$prog")" $(for x in ${VMTEST_EXTRA:-}; do echo "$root/bin/$(basename "$x")"; done); do
     (ldd "$f" || true) 2>/dev/null | (grep -o '/[^ ]*' || true) | while read -r l; do mkdir -p "$root$(dirname "$l")"; [ -e "$root$l" ] || cp -L "$l" "$root$l"; done
