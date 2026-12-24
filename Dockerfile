@@ -2,7 +2,7 @@
 #
 #   docker build -t frr-rust .
 #   docker run -d --name r1 --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_ADMIN \
-#       -v ./r1:/etc/frr frr-rust          # r1/frr.conf; `write memory` replaces it
+#       -v ./r1:/etc/frr frr-rust          # r1/frr.conf; changes are saved to it
 #   docker exec -it r1 vtysh
 #
 # Only the package, for a Debian 13 machine:

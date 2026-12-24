@@ -10,6 +10,7 @@ use crate::guard::WANTED;
 use crate::grammar::{Grammar, Match};
 use crate::monitor::Monitors;
 use crate::remote::{Conn, End, Op, Remote};
+use crate::saving::{Change, Saver};
 use crate::tree::{self, Tree};
 use module_api::rib_api::wire;
 use module_api::*;
@@ -82,6 +83,10 @@ struct State {
     idle: bool,
     /// Has a process, but does not need it any more.
     unused_since: Option<Instant>,
+    /// `config` is not known yet: another management process was there before.
+    unasked: bool,
+    /// Since when it has been seen not to run.
+    down_since: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -172,8 +177,9 @@ pub struct Host {
     order: Mutex<()>,
     tx: Mutex<Sender<Event>>,
     confirm: Mutex<Option<Confirm>>,
-    /// Held during a commit, so that going back comes before or after it as a whole.
-    committing: Mutex<()>,
+    /// Held during each change as a whole, see [`crate::saving`].
+    pub(crate) change: Mutex<()>,
+    pub(crate) saver: Saver,
     /// Terminals.
     listeners: Mutex<Vec<Weak<Notices>>>,
     /// Those that show log messages.
@@ -219,8 +225,11 @@ impl Host {
         }
         let (tx, rx) = channel();
         let remote = |n: &str| processes.as_ref().is_some_and(|p| !p.local.contains(&n));
+        let saver = Saver::new(opt.config.clone(), processes.as_ref().map(|p| p.run_dir.clone()));
         let host = Arc::new(Host {
             opt,
+            change: Mutex::default(),
+            saver,
             slots: modules.into_iter().map(|module| {
                 let remote = remote(module.name());
                 let demand = module.demand().filter(|_| remote);
@@ -231,7 +240,6 @@ impl Host {
             order: Mutex::default(),
             tx: Mutex::new(tx),
             confirm: Mutex::default(),
-            committing: Mutex::default(),
             listeners: Mutex::default(),
             monitors: Arc::default(),
             gone: Mutex::default(),
@@ -280,8 +288,9 @@ impl Host {
                 }
             }
         }
+        let mut read_now = None;
         match old {
-            None => host.load_startup()?,
+            None => read_now = Some(host.load_startup()?),
             // The process that knew these has ended long ago.
             Some(old) => {
                 let now = host.running();
@@ -291,6 +300,7 @@ impl Host {
                 }
             }
         }
+        host.begin_saving(read_now).map_err(|e| format!("cannot save the configuration: {e}"))?;
         let h = host.clone();
         let t = std::thread::Builder::new().name("supervisor".into()).spawn(move || h.supervise(rx)).map_err(|e| e.to_string())?;
         Ok((host, t))
@@ -337,7 +347,9 @@ impl Host {
         // Those that have their configuration still will not be given this.
         let (lines, _) = tree::numbered(&text);
         for s in &self.slots {
-            lock(&s.state).pending = lines.iter().map(|l| Pending { line: l.clone(), known: true }).collect();
+            let mut st = lock(&s.state);
+            st.pending = lines.iter().map(|l| Pending { line: l.clone(), known: true }).collect();
+            st.unasked = true;
         }
         if let Ok(t) = std::fs::read_to_string(d.join(CONFIRM)) {
             if let Some((at, old)) = t.split_once('\n').and_then(|(a, t)| Some((a.parse().ok()?, t))) {
@@ -633,6 +645,7 @@ impl Host {
         {
             let mut st = lock(&slot.state);
             st.live = Some(live.clone());
+            st.down_since = None;
             st.started = Some(Instant::now());
         }
         if ready {
@@ -757,7 +770,8 @@ impl Host {
                 if r.len() != lines.len() {
                     warn!("{name}: {} results for {} statements", r.len(), lines.len());
                 }
-                lock(&self.slots[i].state).config = config;
+                let mut st = lock(&self.slots[i].state);
+                (st.config, st.unasked) = (config, false);
                 Ok(r)
             }
             Err(e) => {
@@ -926,7 +940,7 @@ impl Host {
 
     fn unconfirmed(&self) {
         // The commit that is under way can be the confirmation.
-        let Ok(_c) = self.committing.try_lock() else { return };
+        let Some(_c) = self.try_committing() else { return };
         let mut confirm = lock(&self.confirm);
         let Some(c) = &mut *confirm else { return };
         let left = c.left();
@@ -998,8 +1012,7 @@ impl Host {
     }
 
     /// Go back at once. None if there is nothing to go back to.
-    pub fn cancel_confirm(&self) -> Option<Vec<String>> {
-        let _c = self.committing();
+    pub fn cancel_confirm(&self, _: &Change) -> Option<Vec<String>> {
         let c = lock(&self.confirm).take()?;
         self.keep_confirm(&None);
         let errors = self.go_back(&c.old);
@@ -1011,11 +1024,6 @@ impl Host {
     fn go_back(&self, old: &str) -> Vec<String> {
         self.archive(&self.running().render());
         self.replace(old)
-    }
-
-    /// Until the result is dropped the time for `commit` does not run out.
-    pub fn committing(&self) -> MutexGuard<'_, ()> {
-        lock(&self.committing)
     }
 
     // ---- for the command line ----
@@ -1041,6 +1049,7 @@ impl Host {
     }
 
     pub fn stop(&self) {
+        self.finish();
         let _ = lock(&self.tx).send(Event::Stop);
     }
 
@@ -1066,7 +1075,12 @@ impl Host {
     ///
     /// Sections can be removed before what is in them. That is gone too then: another
     /// `no` for it has nothing left to do, and must not bring the section back.
+    ///
+    /// The caller holds [`Change`].
     pub fn configure(&self, lines: &[ConfigLine]) -> Report {
+        if !lines.is_empty() {
+            self.saver.touch();
+        }
         // Not known to the lock: `running` takes it.
         let idle = gone::idle(lines, || self.running());
         let _o = lock(&self.order);
@@ -1266,6 +1280,22 @@ impl Host {
         self.running_of(None)
     }
 
+    /// The same with those that could not be asked for their part, and whether that is
+    /// missing here. The others are down for less than `wait`; what they had is there.
+    pub(crate) fn running_whole(&self, wait: Duration) -> (Tree, Vec<(&'static str, bool)>) {
+        let t = self.running();
+        let absent = self.slots.iter().filter_map(|s| {
+            let mut st = lock(&s.state);
+            let up = st.live.as_ref().is_some_and(|l| l.remote.as_ref().is_none_or(|r| !r.has_ended()));
+            if st.idle || up && !st.unasked {
+                return None;
+            }
+            let long = !up && st.down_since.get_or_insert_with(Instant::now).elapsed() >= wait;
+            (st.unasked || !long).then_some((s.module.name(), st.unasked))
+        }).collect();
+        (t, absent)
+    }
+
     /// Execute an operational command in the modules that know it; `owners` are
     /// asked first, all if they are none or do not know it after all.
     pub fn command(&self, line: &str, owners: &[usize], out: &mut dyn Write) -> Result<(), CmdError> {
@@ -1315,12 +1345,12 @@ impl Host {
     // ---- files ----
 
     /// Load the configuration at start.
-    fn load_startup(&self) -> Result<(), String> {
+    fn load_startup(&self) -> Result<(Option<String>, usize), String> {
         let p = &self.opt.config;
         let text = match std::fs::read_to_string(p) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 warn!("{} does not exist; starting without configuration", p.display());
-                return Ok(());
+                return Ok((None, 0));
             }
             r => r.map_err(|e| format!("{}: {e}", p.display()))?,
         };
@@ -1332,25 +1362,7 @@ impl Host {
         if errors.len() > 100 {
             error!("{}: {} more errors", p.display(), errors.len() - 100);
         }
-        Ok(())
-    }
-
-    /// Save the running configuration.
-    pub fn write(&self) -> Result<String, String> {
-        // The next start would bring back what is about to be taken back.
-        if let Some(d) = self.to_confirm() {
-            return Err(format!("not saved: the last commit is not confirmed yet ({} left); enter `commit` or `commit cancel` first", notices::span(d)));
-        }
-        let p = &self.opt.config;
-        let text = self.running().render();
-        // In case something was not understood when the old file was read.
-        let mut old = p.as_os_str().to_owned();
-        old.push(".sav");
-        let _ = std::fs::remove_file(&old);
-        let _ = std::fs::hard_link(p, &old);
-        save(p, &text).map_err(|e| format!("{}: {e}", p.display()))?;
-        self.archive(&text);
-        Ok(format!("Configuration saved to {}\n", p.display()))
+        Ok((Some(text), errors.len()))
     }
 
     fn history(&self) -> PathBuf {
@@ -1373,18 +1385,25 @@ impl Host {
     }
     /// Keep a configuration for `rollback`. The same one twice in a row is kept once.
     pub fn archive(&self, text: &str) {
+        self.archive_as(text, None);
+    }
+    /// `go_on`: an entry that this one replaces, if it is still the last. Returns its number.
+    pub(crate) fn archive_as(&self, text: &str, go_on: Option<u64>) -> Option<u64> {
         let old = self.archived();
         let last = old.last().map_or(0, |l| l.0);
         if last > 0 && self.archived_text(last).is_ok_and(|t| t == text) {
-            return;
+            return Some(last);
         }
-        let r = std::fs::create_dir_all(self.history()).and_then(|_| save(&self.history().join(format!("{}.conf", last + 1)), text));
+        let n = go_on.filter(|n| *n == last).unwrap_or(last + 1);
+        let r = std::fs::create_dir_all(self.history()).and_then(|_| save(&self.history().join(format!("{n}.conf")), text));
         if let Err(e) = r {
             warn!("cannot archive the configuration: {e}");
+            return None;
         }
         for (n, _) in old.iter().rev().skip(19) {
             let _ = std::fs::remove_file(self.history().join(format!("{n}.conf")));
         }
+        Some(n)
     }
 }
 
@@ -1411,7 +1430,7 @@ pub fn delay(failures: u32) -> Duration {
 
 /// Replace a file so that at any time the old or the new one is complete.
 /// Readable by root only: there are passwords in it.
-fn save(p: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn save(p: &Path, text: &str) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
