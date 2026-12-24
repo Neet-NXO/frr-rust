@@ -292,7 +292,8 @@ impl Host {
     /// that were not accepted; nothing if another management process was there before.
     pub(crate) fn begin_saving(self: &Arc<Host>, read_now: Option<(Option<String>, usize)>) -> io::Result<()> {
         let k = &self.saver;
-        if module_api::context::is_dry_run() {
+        // `-f /dev/null` is for those who do not want a file.
+        if module_api::context::is_dry_run() || std::fs::metadata(&k.path).is_ok_and(|m| !m.is_file()) {
             return Ok(());
         }
         let mut s = lock(&k.s);
@@ -437,6 +438,9 @@ impl Host {
         if let Some(d) = self.to_confirm() {
             return Err(format!("not saved: the last commit is not confirmed yet ({} left); enter `commit` or `commit cancel` first", span(d)));
         }
+        if !self.saver.on.load(Ordering::Relaxed) {
+            return Err(format!("not saved: {} is not to be written", self.saver.path.display()));
+        }
         match self.save_as(&c, true, false) {
             None => Ok(format!("Configuration saved to {}\n", self.saver.path.display())),
             Some(e) => Err(e),
@@ -508,6 +512,7 @@ impl Host {
             (s.saved, s.trouble.as_ref().map(|t| self.saver.explain(t)), s.changed)
         };
         match (trouble, changed) {
+            _ if !self.saver.on.load(Ordering::Relaxed) => writeln!(out, "The configuration is not saved: {} is not to be written", self.saver.path.display())?,
             (Some(t), Some(c)) => writeln!(out, "The configuration is {t} (changed {} ago)", span(c.0.elapsed()))?,
             (None, Some(_)) => writeln!(out, "The configuration is about to be saved to {}", self.saver.path.display())?,
             (_, None) => writeln!(out, "The configuration is saved in {}{}", self.saver.path.display(), saved.map_or(String::new(), |t| format!(", last changed {}", crate::logging::local_time(t))))?,
