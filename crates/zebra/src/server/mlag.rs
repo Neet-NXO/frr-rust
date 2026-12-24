@@ -12,6 +12,7 @@
 //! * An entry on a bond is one that the kernel watches: it says when the host is heard here as
 //!   well, and when it has been silent for long. If only the other router has heard the host
 //!   and its bond fails, the entry becomes an ordinary one, which ages.
+//!   Kernels before 5.9 say neither; there such entries are looked at every few seconds.
 //! * IP neighbors are only hints: ordinary entries, which the kernel checks itself. An answer
 //!   to one router may arrive at the other, if both have the same address.
 
@@ -87,6 +88,9 @@ pub(super) struct Mlag {
     /// Entries of ours in the bridge, with their port.
     set: BTreeMap<Key, u32>,
     leaving: BTreeMap<Key, (Instant, u32)>,
+    /// Entries for which the kernel does not say whether the host is heard, although we have
+    /// asked it to. If it is after this, it is heard here.
+    mute: BTreeMap<Key, Instant>,
     /// With MAC address, router flag, and whether it has just answered.
     neigh: BTreeMap<(u32, IpAddr), (Mac, bool, bool)>,
     /// Asked for only because the other router has had no answer.
@@ -110,12 +114,17 @@ pub(super) struct Mlag {
 /// Neighbor states of entries that the kernel looks after.
 const ORDINARY: u16 = libc::NUD_REACHABLE | libc::NUD_STALE | libc::NUD_DELAY | libc::NUD_PROBE;
 
+/// An entry that does not age, and that the kernel does not watch.
+fn is_static(n: &KNeigh) -> bool {
+    n.bridge && n.state & (libc::NUD_NOARP | libc::NUD_PERMANENT) == libc::NUD_NOARP && !n.notify && n.flags & nl::NTF_EXT_LEARNED == 0
+}
+
 impl Mlag {
     pub fn new(filters: filter::Filters) -> Mlag {
         Mlag {
             since: now(), leftover_at: Some(now() + LEFTOVER), setup: None, bridge: 0, peer: 0, bonds: BTreeMap::new(), common: BTreeMap::new(), ready: BTreeSet::new(), waiting: BTreeMap::new(), look_at: None, svis: BTreeMap::new(),
             lacp: BTreeMap::new(), poll_at: None, undo: Undo::default(), own: BTreeSet::new(), own_set: BTreeSet::new(), heard: BTreeMap::new(),
-            theirs: BTreeMap::new(), set: BTreeMap::new(), leaving: BTreeMap::new(), neigh: BTreeMap::new(), sought: BTreeSet::new(), hold: BTreeSet::new(), served: BTreeSet::new(), news: vec![], told: None,
+            theirs: BTreeMap::new(), set: BTreeMap::new(), leaving: BTreeMap::new(), mute: BTreeMap::new(), neigh: BTreeMap::new(), sought: BTreeSet::new(), hold: BTreeSet::new(), served: BTreeSet::new(), news: vec![], told: None,
             filters, want: String::new(), written: None, applied: 0, failed: BTreeSet::new(), last: false,
         }
     }
@@ -133,6 +142,10 @@ impl Mlag {
     pub fn vouches(&self, bridge: u32, vlan: u16, mac: Mac, port: u32) -> Option<bool> {
         let ours = bridge == self.bridge && self.set.get(&(vlan, mac)) == Some(&port);
         ours.then(|| self.theirs.get(&(vlan, mac)).is_some_and(|t| t.place != MlagPlace::Router))
+    }
+    /// Is an entry static because of us?
+    pub fn has_set(&self, bridge: u32, vlan: u16, mac: Mac) -> bool {
+        bridge == self.bridge && self.mute.contains_key(&(vlan, mac))
     }
 }
 
@@ -330,7 +343,9 @@ impl Server {
         }
         let Some(mac) = n.mac.filter(|m| m[0] & 1 == 0) else { return };
         let filtering = self.net.links.get(&self.mlag.bridge).is_some_and(|b| b.vlan_filtering);
-        if add && !filtering && n.vlan != 0 && n.master == self.mlag.bridge && (n.notify || n.flags & nl::NTF_EXT_LEARNED != 0) {
+        // By us, and the kernel does not know that it should report activity.
+        let silent = |vlan| is_static(n) && self.mlag.set.get(&(vlan, mac)) == Some(&n.ifindex);
+        if add && !filtering && n.vlan != 0 && n.master == self.mlag.bridge && (n.notify || silent(0) || n.flags & nl::NTF_EXT_LEARNED != 0) {
             // The kernel makes a copy of our entries for each VLAN of the port, although the
             // bridge does not look at VLANs. Nobody would ever remove them.
             if n.ifindex == self.mlag.peer || self.mlag.bonds.values().any(|b| b.0 == n.ifindex) {
@@ -343,6 +358,14 @@ impl Server {
             return;
         }
         let (k, port) = ((n.vlan, mac), n.ifindex);
+        if add && silent(k.0) {
+            self.mlag.mute.insert(k, now());
+            if !self.mlag.heard.contains_key(&k) {
+                return;
+            }
+        } else if !add || !n.notify && !is_static(n) {
+            self.mlag.mute.remove(&k);
+        }
         let tunnel = self.net.links.get(&port).is_some_and(|l| l.vxlan.is_some());
         let m = &mut self.mlag;
         if tunnel {
@@ -450,8 +473,10 @@ impl Server {
             self.mlag_tell_gone(k, failed);
         }
         if self.mlag.poll_at.is_some_and(|p| p <= t) {
-            self.mlag.poll_at = Some(t + POLL);
             self.mlag_read_bonds();
+            self.mlag_listen();
+            // Reading a large table takes time.
+            self.mlag.poll_at = Some(now() + POLL.max(30 * now().saturating_duration_since(t)));
         }
         if self.mlag.look_at.is_some_and(|p| p <= t) {
             self.mlag.look_at = None;
@@ -460,6 +485,34 @@ impl Server {
         if self.mlag.leftover_at.is_some_and(|p| p <= t) {
             self.mlag.leftover_at = None;
             self.mlag.filters.start(String::new());
+        }
+    }
+
+    /// Find out what newer kernels say themselves: which hosts are heard, and which have been
+    /// silent for long.
+    fn mlag_listen(&mut self) {
+        if self.mlag.mute.is_empty() {
+            return;
+        }
+        let (bridge, peer, t) = (self.mlag.bridge, self.mlag.peer, now());
+        let limit = self.net.links.get(&bridge).map_or(30_000, |b| b.ageing);
+        let mut all = vec![];
+        if let Err(e) = net::dump_neighbors(&mut self.ctl, true, |n| if n.master == bridge && n.ifindex != peer && is_static(&n) { all.push(n) }) {
+            return crate::log!("reading the bridge: {e}");
+        }
+        for n in all {
+            let Some(k) = n.mac.map(|m| (n.vlan, m)) else { continue };
+            let Some(since) = self.mlag.mute.get(&k) else { continue };
+            let heard = self.mlag.heard.get(&k).is_some_and(|h| h.port == n.ifindex);
+            // The kernel rounds down.
+            let lately = Duration::from_millis(10 * n.idle as u64 + 20) < t.saturating_duration_since(*since);
+            let inactive = n.idle >= limit;
+            if inactive && heard || !inactive && !heard && lately {
+                self.on_neigh(KNeigh { notify: true, inactive, ..n }, true);
+                if inactive && self.mlag.set.contains_key(&k) {
+                    self.mlag.mute.insert(k, t);
+                }
+            }
         }
     }
 
@@ -558,6 +611,14 @@ impl Server {
                 if let Some(mac) = n.mac.filter(|_| n.ifindex == peer && n.master == bridge && n.state & (libc::NUD_PERMANENT | libc::NUD_NOARP) == 0) {
                     let e = Fdb { port: peer, mac, vlan: n.vlan, vni: 0, sticky: false, to: FdbDest::Local };
                     self.mlag_send(false, |m, seq| nl::put_fdb(m, seq, false, &e, FdbIn::Both));
+                }
+                // Probably of a previous process, on a kernel that does not report activity.
+                let left = is_static(&n) && n.master == bridge && self.mlag.bonds.values().any(|b| b.0 == n.ifindex);
+                if let Some(mac) = n.mac.filter(|_| left) {
+                    let limit = self.net.links.get(&bridge).map_or(0, |b| b.ageing);
+                    self.mlag.mute.insert((n.vlan, mac), now());
+                    self.mlag_neigh(&KNeigh { notify: true, inactive: n.idle >= limit, ..n }, true);
+                    continue;
                 }
                 self.mlag_neigh(&n, true);
             }
@@ -882,6 +943,7 @@ impl Server {
         let theirs = std::mem::take(&mut self.mlag.theirs);
         all.into_iter().for_each(|k| self.mlag_sync(k));
         self.mlag.theirs = theirs;
+        self.mlag.mute.clear();
         self.mlag.neigh.clear();
         self.mlag.sought.clear();
         let bridge = self.mlag.bridge;

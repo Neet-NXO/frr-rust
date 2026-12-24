@@ -116,15 +116,22 @@ ip link add link peerlink name peerlink.4094 type vlan id 4094    # 两台在这
 
 ### 内核功能
 
-在 6.8、7.0 和 5.10 上测试过。
+TESTED
+
+启动时逐项试用。缺少下面任何一项时，`mlag` 的命令不存在，配置文件里的也不读取（见 [内核版本](../../docs/kernels.md)），因为勉强运行会让主机收到重复的帧或失去连接：
+
+- nftables 的 bridge 族（内核模块）
+- 网桥接受外部学到的地址（Linux 4.18）
+- 用 netlink 设置 bond 的 LACP 系统标识和端口 key
+
+`nft` 命令没有安装，或者运行中内核拒绝了某条规则时，报告 `[serious] no packet filter`，从路由器关闭 bond，只剩一台服务。
+
+以下功能没有也能工作：
 
 | 功能 | 没有时 |
 |---|---|
-| nftables 的 bridge 族（`nft` 命令和内核模块） | 不能防止重复：报告 `[serious] no packet filter`，从路由器关闭 bond，只剩一台服务 |
-| 用 netlink 设置 bond 的 LACP 系统标识 | 记入日志；主机把两台看成不同的对端，只用一条链路 |
 | bond 成员的 LACP 对端状态 | 不等主机准备好，bond 恢复时可能丢失约 2 秒单播 |
-| 网桥表项的活动通知（Linux 5.10） | 主机从哪台听到的判断会变慢，主机离开后表项清理较晚 |
-| 更改 VXLAN 设备的本地地址 | 记入日志，隧道仍使用自己的地址 |
+| 网桥表项的活动通知（Linux 5.9） | 主机从哪台听到的判断会变慢，主机离开后表项清理较晚 |
 | `accept_untracked_na`（Linux 5.19） | 使用相同网关地址时，IPv6 邻居的首次解析可能慢约 3 秒 |
 
 ## 测试

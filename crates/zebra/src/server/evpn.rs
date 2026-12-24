@@ -338,7 +338,7 @@ impl Server {
         let vouched = self.mlag.vouches(n.master, n.vlan, mac, n.ifindex);
         let local = add && !tunnel && n.state & libc::NUD_PERMANENT == 0 && vouched.unwrap_or(!n.inactive);
         if local {
-            let sticky = n.state & libc::NUD_NOARP != 0 && !n.notify;
+            let sticky = n.state & libc::NUD_NOARP != 0 && !n.notify && !self.mlag.has_set(n.master, n.vlan, mac);
             self.evpn.fdb.insert(key, (n.ifindex, sticky));
             if let Some(v) = vni {
                 self.host_heard(v, mac, n.ifindex, sticky);

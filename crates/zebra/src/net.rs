@@ -28,6 +28,7 @@ const IFLA_AF_SPEC: u16 = 26;
 const IFLA_EXT_MASK: u16 = 29;
 const IFLA_BR_VLAN_FILTERING: u16 = 7;
 const IFLA_BR_MCAST_SNOOPING: u16 = 23;
+const IFLA_BR_AGEING_TIME: u16 = 4;
 const IFLA_BRPORT_LEARNING: u16 = 8;
 const IFLA_BRPORT_NEIGH_SUPPRESS: u16 = 32;
 const IFLA_BRPORT_BACKUP_PORT: u16 = 34;
@@ -148,6 +149,8 @@ pub struct Link {
     pub vlan_filtering: bool,
     /// Bridge that sends multicast only to where somebody has asked for it.
     pub snooping: bool,
+    /// How long a bridge remembers a silent host, in hundredths of a second.
+    pub ageing: u32,
     /// For a bridge port: addresses are learned from its traffic; ARP and
     /// neighbor discovery are answered on behalf of hosts behind it.
     pub learning: bool,
@@ -260,6 +263,7 @@ pub fn parse_link(b: &[u8]) -> Option<Link> {
                     "bridge" => {
                         let on = |t: u16| value(t).is_some_and(|a| a.first() == Some(&1));
                         (l.vlan_filtering, l.snooping) = (on(IFLA_BR_VLAN_FILTERING), on(IFLA_BR_MCAST_SNOOPING));
+                        l.ageing = value(IFLA_BR_AGEING_TIME).map_or(30_000, |a| nl::rd32(a, 0));
                     }
                     "vxlan" => {
                         l.vxlan = Some(Vxlan {
@@ -402,6 +406,8 @@ pub struct KNeigh {
     pub notify: bool,
     /// There has been none.
     pub inactive: bool,
+    /// Since something was heard or set, in hundredths of a second.
+    pub idle: u32,
     /// Written by our own thread for the kernel.
     pub ours: bool,
 }
@@ -415,13 +421,15 @@ pub fn parse_neigh(b: &[u8]) -> Option<KNeigh> {
     if !bridge && !matches!(b[0] as i32, libc::AF_INET | libc::AF_INET6) {
         return None;
     }
-    let mut n = KNeigh { ifindex: nl::rd32(b, 4), state: nl::rd16(b, 8), flags: b[10], mac: None, ip: None, bridge, master: 0, vlan: 0, vni: 0, notify: false, inactive: false, ours: false };
+    let mut n = KNeigh { ifindex: nl::rd32(b, 4), state: nl::rd16(b, 8), flags: b[10], mac: None, ip: None, bridge, master: 0, vlan: 0, vni: 0, notify: false, inactive: false, idle: 0, ours: false };
     for (t, d) in Attrs::after(b, 12) {
         match t {
             libc::NDA_LLADDR => n.mac = d.try_into().ok(),
             libc::NDA_DST if !bridge => n.ip = nl::get_ip(d),
             libc::NDA_MASTER => n.master = nl::rd32(d, 0),
             libc::NDA_VLAN => n.vlan = nl::rd16(d, 0),
+            // struct nda_cacheinfo { u32 confirmed, used, updated, refcnt }
+            libc::NDA_CACHEINFO => n.idle = nl::rd32(d, 8),
             nl::NDA_SRC_VNI => n.vni = nl::rd32(d, 0),
             nl::NDA_FDB_EXT_ATTRS => {
                 let f = Attrs::new(d).find(|a| a.0 == nl::NFEA_ACTIVITY_NOTIFY).map_or(0, |a| a.1.first().copied().unwrap_or(0));
