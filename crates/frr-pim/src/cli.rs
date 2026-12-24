@@ -54,6 +54,11 @@ pub fn wants(v6: bool, l: &ConfigLine) -> bool {
     ours(v6, l).is_some_and(|o| !o.0)
 }
 
+/// Whether there is something to do because of it.
+pub fn runs(v6: bool, l: &ConfigLine) -> bool {
+    ours(v6, l).is_some_and(|(_, _, w)| !matches!(w[..], ["debug", ..] | ["igmp" | "mld", "watermark-warn", ..]))
+}
+
 fn addr(v6: bool, s: &str) -> std::result::Result<IpAddr, CmdError> {
     let a: IpAddr = parse(s, "address")?;
     if a.is_ipv6() == v6 { Ok(a) } else { Err(format!("'{s}' belongs to the other address family").into()) }

@@ -6,14 +6,14 @@
 frr（主进程：守护）
 ├─ frr-mgmt    vtysh、配置、提交与回滚
 ├─ frr-zebra   接口、地址、VRF、内核路由
-├─ frr-<协议>  每个协议一个
+├─ frr-<协议>  每个协议一个，只在配置用到时存在
 └─ frr-northbound  NETCONF 与 gRPC，仅在使用 -M 时启动
 ```
 
 主进程还持有所有监听套接字，因此某个子进程重启期间，发往它的连接会等待，不会被拒绝。
 
 ```
-frr -f /etc/frr/frr.conf        # 启动全部；-g 秒数：平滑重启；-r：退出时保留路由；-x 名称：不启动某模块
+frr -f /etc/frr/frr.conf        # 启动；-g 秒数：平滑重启；-r：退出时保留路由；-x 名称：不启动某模块
 vtysh                           # 交互式命令行，Tab 补全，? 帮助，支持缩写
 vtysh -c 'show ip route'
 vtysh -c 'show running-config | include bgp'
@@ -23,6 +23,27 @@ kill -HUP <pid>                 # 重新加载配置文件，只改动有差异�
 ```
 
 systemd 单元：`tools/frr.service`。
+
+## 按需启动协议进程
+
+没有 `/etc/frr/daemons`，不需要声明启用哪些协议：主进程、`frr-mgmt` 和 `frr-zebra` 一直运行，其余协议由配置决定。
+
+| 进程 | 配置里有这些语句时运行 |
+|---|---|
+| bgp、ospf、ospf6、isis、openfabric、rip、ripng、eigrp、babel | 对应的 `router ...` |
+| pim、pim6 | `router pim`、`router pim6`，或接口的 `ip pim`、`ip igmp`、`ipv6 pim`、`ipv6 mld`，以及组播静态路由、组播边界 |
+| ldp | `mpls ldp`、`l2vpn` |
+| vrrp | 接口的 `vrrp N ...`、`vrrp autoconfigure` |
+| nhrp | 接口的 `ip nhrp`、`ipv6 nhrp` |
+| srte | `segment-routing` 下的 `traffic-eng` |
+| bfd | `bfd` 下的 `peer`、`sbfd`；或正在运行的协议、静态路由的语句里用到 `bfd` |
+
+- 输入第一条相关语句时启动进程，语句返回时协议已经可用。最后一条删除 5 秒后进程有序退出；这段时间内重新配置，进程不会中断。
+- 单独出现时不起作用的语句不算用到，例如没有 `router ospf` 时接口的 `ip ospf cost`、`debug`、只有 BGP 使用的 community-list。它们仍由协议自己检查对错（因此会短暂启动进程），之后保留在配置里，协议启用时生效。
+- `show modules` 把没有用到的协议显示为 `not in use`，与故障的 `down` 不同。对它们执行 `show` 得到的回答与没有配置该协议时相同，不会启动进程。
+- 效果（同一台机器，各测 3 次）：空配置从 19 个进程、51 MB 降到 3 个进程、18 MB；只配置 BGP 时从 60 MB 降到 26 MB（各进程 PSS 之和）。空闲时输入 `router ospf`，连同启动进程约 10 毫秒。
+- `-M ospfapi` 使 ospf 一直运行，因为客户端随时可能连接。`-x 名称` 完全去掉一个模块，它的语句会报错。
+- 管理进程把需要的模块写入运行目录的 `modules` 文件并通知主进程；管理进程重启时，正在运行的协议不变。
 
 ## 对应关系
 
@@ -229,4 +250,4 @@ Subsystem netconf /usr/bin/vtysh --netconf
 
 `tools/frr.service` 用 `-r -g 120` 启动：整个程序重启期间内核继续转发，协议恢复后再接管路由。
 
-模块没有配置时不开套接字、不建表。
+启动和停止由配置决定，见[按需启动协议进程](#按需启动协议进程)。模块通过 `Module::demand` 说明哪些语句需要它；没有实现它的模块一直运行。

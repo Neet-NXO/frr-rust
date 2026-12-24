@@ -74,6 +74,12 @@ impl Module for BgpModule {
     fn survives_rib(&self) -> bool {
         true
     }
+    fn demand(&self) -> Option<Demand> {
+        Some(Demand { need, word: None })
+    }
+    fn idle_command(&self, line: &str) -> Result<String, CmdError> {
+        if answers(line) && !line.starts_with("show debugging") { Err("BGP is not configured".into()) } else { Err(CmdError::Unknown) }
+    }
 }
 
 /// Is this a statement for BGP, or one that BGP shares with others?
@@ -86,6 +92,7 @@ fn ours(l: &ConfigLine) -> bool {
                 | ["hostname" | "domainname", _]
                 | ["frr", "defaults", _]
                 | ["rpki"]
+                | ["debug", "bgp" | "rpki", ..]
                 | ["dump", "bgp", ..]
                 | ["bgp", ..]
                 | ["route-map", ..]
@@ -99,6 +106,24 @@ fn ours(l: &ConfigLine) -> bool {
         Vrf => l.words().1[..] == ["rpki"],
         _ => false,
     }
+}
+
+/// Only `router bgp` makes BGP run. Others know lists, and most of route maps; what they
+/// do not is for BGP to judge, like what else begins with `bgp`.
+fn need(l: &ConfigLine) -> Need {
+    let w = l.words().1;
+    match l.section() {
+        _ if l.top().starts_with(&["router", "bgp"]) => Need::Run,
+        _ if !ours(l) || l.path.is_empty() && (w[0] == "route-map" || shared(&w.join(" "))) => Need::No,
+        Section::RouteMap => Need::Shared,
+        _ => Need::Judge,
+    }
+}
+
+/// Whether an operational command can be for BGP.
+fn answers(line: &str) -> bool {
+    let w: Vec<&str> = line.split_whitespace().collect();
+    matches!(w[..], ["show" | "clear" | "debug", "bgp", ..] | ["show" | "clear", "ip", "bgp", ..] | ["show", "ip", "as-path-access-list", ..] | ["show", "debugging", ..] | ["show" | "clear", "evpn", ..] | ["no", "debug", ..] | ["debug", "rpki"] | ["show", "rpki", ..] | ["show", "bmp"] | ["rpki", ..])
 }
 
 /// Statements that the host keeps itself.
@@ -256,8 +281,7 @@ impl Instance for Running {
     }
 
     fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
-        let w: Vec<&str> = line.split_whitespace().collect();
-        if !matches!(w[..], ["show" | "clear" | "debug", "bgp", ..] | ["show" | "clear", "ip", "bgp", ..] | ["show", "ip", "as-path-access-list", ..] | ["show", "debugging", ..] | ["show" | "clear", "evpn", ..] | ["no", "debug", ..] | ["debug", "rpki"] | ["show", "rpki", ..] | ["show", "bmp"] | ["rpki", ..]) {
+        if !answers(line) {
             return Err(CmdError::Unknown);
         }
         // Not while the output is written.

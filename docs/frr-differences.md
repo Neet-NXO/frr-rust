@@ -125,7 +125,7 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 
 ### 整体
 
-- 一个程序 `frr` 取代各守护进程，外加守护它们的主进程，不需要 watchfrr 和 `/etc/frr/daemons`。协议崩溃只影响自己。对应关系见 [`crates/frr`](../crates/frr/README.md#对应关系)。
+- 一个程序 `frr` 取代各守护进程，外加守护它们的主进程，不需要 watchfrr 和 `/etc/frr/daemons`：配置用到哪个协议，就启动哪个协议的进程，不再用到时退出，见[按需启动协议进程](../crates/frr/README.md#按需启动协议进程)。协议崩溃只影响自己。对应关系见 [`crates/frr`](../crates/frr/README.md#对应关系)。
 - 没有 ZAPI，原版的守护进程不能接入。
 - `hostname` 同时修改系统的主机名和 `/etc/hostname`。
 - `show ip route` 不列出系统或管理员自己的路由，只在末尾提示数量；它们仍参与选路、下一跳解析和 `redistribute kernel`。用 `show ip route kernel` 或指定地址、前缀查看。

@@ -7,7 +7,7 @@ use crate::engine::*;
 use crate::io::{IoRef, Kern, Shared, Source};
 use crate::kernel::{MRoute, Upcall};
 use bfd_api::{Bfd, BfdEvent};
-use module_api::{debug, warn, CmdError, Command, ConfigLine, Context, Instance, Module, Stop};
+use module_api::{debug, warn, CmdError, Command, ConfigLine, Context, Demand, Instance, Module, Stop};
 use proto_rt::sock::strip_ipv4;
 use proto_rt::{Handle, Ifaces, Lazy, Protocol, Watch};
 use rib_api::{InterfaceInfo, NextHopStatus, Prefix, Proto, RibEvent, VrfId};
@@ -302,6 +302,9 @@ impl<const V6: bool> Protocol for Pim<V6> {
     fn wants(line: &ConfigLine) -> bool {
         cli::wants(V6, line)
     }
+    fn runs(line: &ConfigLine) -> bool {
+        cli::runs(V6, line)
+    }
 
     fn new(ctx: Context, me: Handle<Input>) -> io::Result<Self> {
         let rib = ctx.connect_rib(Proto::SrTe, me.rib_sink()).map_err(io::Error::other)?;
@@ -517,6 +520,12 @@ impl<const V6: bool> Module for PimModule<V6> {
     }
     fn commands(&self) -> &'static [Command] {
         Pim::<V6>::COMMANDS
+    }
+    fn demand(&self) -> Option<Demand> {
+        Some(proto_rt::demand::<Pim<V6>>())
+    }
+    fn idle_command(&self, line: &str) -> Result<String, CmdError> {
+        Pim::<V6>::idle_command(line)
     }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
         Ok(Arc::new(Waiting::<V6> { lazy: Lazy::new(ctx), filters: Mutex::default() }))

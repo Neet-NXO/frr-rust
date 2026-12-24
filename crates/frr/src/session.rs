@@ -584,12 +584,13 @@ impl Session {
             ["module", "restart", m] => h.restart_module(m)?,
             ["show", "version"] => writeln!(out, "frr-rust {} (feature reference: FRR 10.7.1), one process", env!("CARGO_PKG_VERSION"))?,
             ["show", "modules"] => {
-                writeln!(out, "{:<12}{:<10}{:>8}{:>12}{:>10}  Last failure", "Module", "State", "Process", "Uptime", "Restarts")?;
+                writeln!(out, "{:<12}{:<12}{:>8}{:>12}{:>10}  Last failure", "Module", "State", "Process", "Uptime", "Restarts")?;
                 let own = std::process::id() as i32;
                 for m in h.modules() {
                     let up = m.up.map_or("-".into(), |d| uptime(d.as_secs()));
-                    let state = if m.up.is_some() { "running" } else { "down" };
-                    writeln!(out, "{:<12}{state:<10}{:>8}{up:>12}{:>10}  {}", m.name, m.pid.unwrap_or(own), m.restarts, m.last_failure.as_deref().unwrap_or("-"))?;
+                    let state = if m.up.is_some() { "running" } else if m.idle { "not in use" } else { "down" };
+                    let pid = if m.idle { "-".into() } else { m.pid.unwrap_or(own).to_string() };
+                    writeln!(out, "{:<12}{state:<12}{pid:>8}{up:>12}{:>10}  {}", m.name, m.restarts, m.last_failure.as_deref().unwrap_or("-"))?;
                 }
             }
             ["show", "memory"] => {

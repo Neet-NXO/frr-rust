@@ -50,6 +50,25 @@ impl Module for Fake {
     fn survives_rib(&self) -> bool {
         self.survives
     }
+    /// `dd` runs with `dd run`, and `ee` while others mention it.
+    fn demand(&self) -> Option<Demand> {
+        fn need(l: &ConfigLine) -> Need {
+            match l.words().1[..] {
+                ["dd", "run"] => Need::Run,
+                ["dd", ..] => Need::Judge,
+                _ => Need::No,
+            }
+        }
+        match self.name {
+            "dd" => Some(Demand { need, word: None }),
+            "ee" => Some(Demand { need: |_| Need::No, word: Some("ee") }),
+            _ => None,
+        }
+    }
+    fn commands(&self) -> &'static [Command] {
+        const DD: &[Command] = &[Command::exec("dd lists", ""), Command::exec("dd boom", ""), Command::exec("dd state [json]", "")];
+        if self.name == "dd" { DD } else { &[] }
+    }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
         let seen = Arc::new(Mutex::new(0));
         let s = seen.clone();
@@ -109,6 +128,7 @@ impl Instance for Live {
                 std::thread::sleep(Duration::from_secs(5));
             }
             "abort" => std::process::abort(),
+            "state" => writeln!(out, "up")?,
             "overflow" => drop(writeln!(out, "{}", overflow(0))),
             "trap" => snmp::trap(snmp::Trap { oid: oid("9"), objects: vec![(oid("1.0"), "x".into())] }),
             "panic" => panic!("in a command"),
@@ -172,7 +192,7 @@ fn server(s: &Services, l: UnixListener) -> Subscription {
 fn program() -> ExitCode {
     let f = |name, rib, survives| Box::new(Fake { name, rib, survives }) as Box<dyn Module>;
     app::main(
-        |_| vec![Box::new(core::Core { names_machine: false }), f("zebra", false, false), f("aa", false, false), f("bb", true, false), f("cc", true, true)],
+        |_| vec![Box::new(core::Core { names_machine: false }), f("zebra", false, false), f("aa", false, false), f("bb", true, false), f("cc", true, true), f("dd", true, false), f("ee", false, false)],
         &[ServiceDef { name: "rib", owner: "zebra", users: &[], client, server }],
     )
 }
@@ -411,6 +431,93 @@ fn the_main_process_is_killed() {
     let d = |n: &str| t.dir.join(n).display().to_string();
     let o = Run::new(std::env::current_exe().unwrap()).args(["-f", &d("frr.conf"), "-s", &d("v.sock"), "-d", &d("state")]).output().unwrap();
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stdout).contains("another instance"));
+    t.end();
+}
+
+/// Processes come and go with their configuration.
+fn processes_on_demand() {
+    let t = Test::new("demand", CONF);
+    let state = |n: &str| t.run(&format!("show modules | include ^{n}"));
+    let up = |n: &str| t.pid(n) > 0;
+    let ends = |n: &str| eventually("the end of a process", || state(n).contains("not in use"));
+    assert!(state("dd").contains("not in use") && !up("dd") && t.log().contains("ready"));
+    assert_eq!(t.run("module restart dd;dd state json;dd state"), "% dd is not in use: nothing is configured for it\n{}\n% dd is not configured\n");
+    // It learns what was there before it, and is there when the statement is done.
+    assert_eq!(t.run("conf t;ip prefix-list P seq 5 permit any;bfd;dd run"), "");
+    let dd = t.pid("dd");
+    assert!(dd > 0 && state("dd").contains("running"));
+    assert_eq!(t.run("dd lists"), "ip prefix-list P seq 5 permit any\n");
+    // What comes back soon does not lose its process.
+    assert_eq!(t.run("conf t;bfd;no dd run"), "");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(t.run("conf t;bfd;dd run"), "");
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(t.pid("dd"), dd);
+    // A crash is a crash, also of this one.
+    t.run("dd boom");
+    eventually("restart", || t.is_new("dd", dd));
+    assert!(t.conf().contains(" dd run\n") && state("dd").contains("boom"));
+    // The management starts anew: nobody else notices.
+    let (dd, old) = (t.pid("dd"), t.conf());
+    eventually("copy", || std::fs::read_to_string(t.dir.join("v.d/running.conf")).is_ok_and(|c| c == old));
+    kill(t.pid("mgmt"), libc::SIGKILL);
+    std::thread::sleep(Duration::from_millis(100));
+    eventually("restart", || t.run("show version") != "connection lost");
+    assert_eq!((t.pid("dd"), t.conf(), up("ee")), (dd, old, false));
+    // Without `dd run` the rest is only kept. A mistake is noticed all the same.
+    assert_eq!(t.run("conf t;bfd;dd keep;no dd run"), "");
+    ends("dd");
+    assert!(!alive(dd) && t.conf().contains(" dd keep\n"));
+    assert!(!t.log().contains("the process of dd ended (signal: 15"), "{}", t.log());
+    assert_eq!(t.run("conf t;bfd;dd refuse"), "% refused\n");
+    assert!(up("dd"));
+    ends("dd");
+    // The management has to remember that, too.
+    let old = t.conf();
+    eventually("copy", || std::fs::read_to_string(t.dir.join("v.d/running.conf")).is_ok_and(|c| c == old));
+    kill(t.pid("mgmt"), libc::SIGKILL);
+    std::thread::sleep(Duration::from_millis(100));
+    eventually("restart", || t.run("show version") != "connection lost");
+    assert_eq!(sorted(&t.conf()), sorted(&old));
+    ends("dd");
+    assert_eq!(sorted(&t.conf()), sorted(&old));
+    assert_eq!(t.run("conf t;bfd;no dd keep"), "");
+    assert!(!t.conf().contains("dd"));
+    ends("dd");
+    // One that others need.
+    assert_eq!(t.run("conf t;bfd;aa ee"), "");
+    assert!(up("ee"));
+    assert_eq!(t.run("conf t;bfd;no aa ee"), "");
+    ends("ee");
+    // A transaction that fails has started it for nothing.
+    let old = t.conf();
+    assert_eq!(t.run("conf tr;bfd;dd run;aa refuse;commit;discard"), "% not committed: 'aa refuse': refused\n");
+    assert_eq!(t.conf(), old);
+    ends("dd");
+    // Going back ends it, or starts it again.
+    let file = t.dir.join("new.conf");
+    let apply = |text: &str, how: &str| {
+        std::fs::write(&file, text).unwrap();
+        t.run(&format!("configuration apply {} {how}", file.display()))
+    };
+    let with = old.replace(" aa 1\n", " aa 1\n dd run\n");
+    assert_eq!(apply(&with, "check"), "");
+    assert!(!up("dd"));
+    assert_eq!(apply(&with, "confirmed 1"), "");
+    assert!(up("dd"));
+    eventually("the time is over", || !t.conf().contains("dd run"));
+    ends("dd");
+    assert_eq!(apply(&with, ""), "");
+    assert_eq!(apply(&old, "confirmed 7"), "");
+    ends("dd");
+    eventually("the time is over", || t.conf().contains("dd run") && up("dd"));
+    // At the start it comes together with the others.
+    t.run("write");
+    let mut t = t;
+    kill(t.p.id() as i32, libc::SIGTERM);
+    assert!(t.p.wait().unwrap().success());
+    t.p = Test::launch(&t.dir, &[]);
+    assert!(t.pid("dd") > 0 && t.pid("ee") == 0 && t.conf().contains(" dd run\n"));
     t.end();
 }
 
@@ -779,7 +886,8 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "-f" || a == "--child") {
         return program();
     }
-    let all: [(&str, fn()); 11] = [
+    let all: [(&str, fn()); 12] = [
+        ("processes_on_demand", processes_on_demand),
         ("protocols_die_alone", protocols_die_alone),
         ("configuration_goes_on_without_a_module", configuration_goes_on_without_a_module),
         ("the_rib_restarts", the_rib_restarts),

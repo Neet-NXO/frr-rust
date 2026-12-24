@@ -136,7 +136,7 @@ r1# write
 
 1. **检查配置。** `frr -C -f /etc/frr/frr.conf` 列出每一条不被接受的语句，不产生任何影响。
 2. **看会改变行为的地方。** 不认识的语句会报错，但有[几处默认行为](docs/frr-differences.md#升级前请注意)不同，不会报错，其中最重要的是 eBGP 邻居的 Flowspec 规则默认要校验来源。
-3. **安装。** 软件包取代 Debian 的 `frr`，沿用 `/etc/frr/frr.conf`，不再使用 `/etc/frr/daemons`。
+3. **安装。** 软件包取代 Debian 的 `frr`，沿用 `/etc/frr/frr.conf`，不再使用 `/etc/frr/daemons`：配置里有哪个协议，就启动哪个协议的进程。
 4. **回退。** `apt install frr` 换回原版，配置文件保留。先备份 `frr.conf`：执行过 `write` 之后，里面可能有原版不认识的语句。
 
 还需要知道：
@@ -166,7 +166,7 @@ r1# write
 frr（主进程：只负责守护）
 ├─ frr-mgmt        vtysh、配置、提交与回滚
 ├─ frr-zebra       接口、地址、VRF、内核路由
-├─ frr-bgp、frr-ospf、…   每个协议一个进程
+├─ frr-bgp、frr-ospf、…   每个协议一个进程，配置用到时才启动
 └─ frr-northbound  NETCONF 与 gRPC，按需启动
 ```
 

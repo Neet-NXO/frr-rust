@@ -14,7 +14,7 @@ use igp::sock::IsisSocket;
 use igp::ted::Publisher;
 use igp::timer::Ms;
 use ldp_api::{Asking, LdpSync, RemoteLabels, Tunnel};
-use module_api::{Command, ConfigLine, Context, Instance, Module, Section};
+use module_api::{Command, ConfigLine, Context, Demand, Instance, Module, Need, Section};
 use rib_api::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -34,6 +34,9 @@ impl Module for Isis {
     fn commands(&self) -> &'static [Command] {
         crate::syntax::ISIS
     }
+    fn demand(&self) -> Option<Demand> {
+        Some(Demand { need: |l| need(false, l), word: None })
+    }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
         Ok(Arc::new(Inst::new(Variant { fabric: false }, ctx)))
     }
@@ -45,6 +48,9 @@ impl Module for OpenFabric {
     }
     fn commands(&self) -> &'static [Command] {
         crate::syntax::FABRIC
+    }
+    fn demand(&self) -> Option<Demand> {
+        Some(Demand { need: |l| need(true, l), word: None })
     }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
         Ok(Arc::new(Inst::new(Variant { fabric: true }, ctx)))
@@ -59,6 +65,20 @@ struct Variant {
 impl Variant {
     fn name(&self) -> &'static str {
         if self.fabric { "openfabric" } else { "isis" }
+    }
+}
+
+/// Interfaces have settings for IS-IS without IS-IS.
+fn need(fabric: bool, l: &ConfigLine) -> Need {
+    let v = Variant { fabric };
+    let w = l.words().1;
+    match l.section() {
+        _ if l.top().starts_with(&["router", v.name()]) => Need::Run,
+        _ if !v.ours(l) || w[0] == "interface" => Need::No,
+        // OSPF has them too.
+        Section::Top | Section::LinkParams => Need::Shared,
+        Section::Interface if w[0] == "link-params" => Need::Shared,
+        _ => Need::Judge,
     }
 }
 
