@@ -17,8 +17,38 @@ pub struct Filters {
 /// All tables that this program may create: family and name.
 const TABLES: [&str; 3] = ["inet frr_evpn", "bridge frr_evpn", "inet frr_flowspec"];
 
-/// `old`: what is there now, as far as known.
+/// The rule that an error message is about: its line in the text, from 0.
+fn culprit(text: &str, error: &str) -> Option<usize> {
+    let n: usize = error.split_once("stdin:")?.1.split(':').next()?.parse().ok()?;
+    // Not the beginning or end of a chain.
+    let whole = |l: &str| !l.trim().is_empty() && l.matches('{').count() == l.matches('}').count() && !l.contains("type filter") && !l.contains("table ");
+    text.lines().nth(n.checked_sub(1)?).filter(|l| whole(l)).map(|_| n - 1)
+}
+
+/// `old`: what is there now, as far as known. Older kernels cannot do all that rules can
+/// say. One that they refuse must not take the others along.
 fn apply(tables: &str, old: &str) -> io::Result<()> {
+    let mut left = tables.to_string();
+    for _ in 0..100 {
+        let (text, Err(e)) = write(&left, old) else { return Ok(()) };
+        let error = e.to_string();
+        let Some(n) = culprit(&text, &error) else { return Err(e) };
+        let bad = text.lines().nth(n).unwrap_or("");
+        crate::log!("packet filters: the kernel refuses a rule, which has no effect: {} ({error})", bad.trim());
+        // Before the tables there are lines for the old ones.
+        let before = text.lines().count() - left.lines().count();
+        left = left.lines().enumerate().filter(|(i, _)| i + before != n).flat_map(|(_, l)| [l, "\n"]).collect();
+    }
+    Err(io::Error::other("too many rules that the kernel does not know"))
+}
+
+fn write(tables: &str, old: &str) -> (String, io::Result<()>) {
+    let text = replacement(tables, old);
+    let r = run(&text);
+    (text, r)
+}
+
+fn replacement(tables: &str, old: &str) -> String {
     // Declaring a table first makes it safe to delete it. All of this is one
     // transaction.
     let mut text = String::new();
@@ -26,7 +56,10 @@ fn apply(tables: &str, old: &str) -> io::Result<()> {
     for t in TABLES.iter().filter(|t| tables.contains(*t) || old.contains(*t)) {
         text += &format!("table {t}\ndelete table {t}\n");
     }
-    text += tables;
+    text + tables
+}
+
+fn run(text: &str) -> io::Result<()> {
     let mut c = Command::new("nft").args(["-f", "-"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()
         .map_err(|e| io::Error::new(e.kind(), format!("cannot run nft: {e}")))?;
     let mut err = String::new();
@@ -93,5 +126,18 @@ impl Filters {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rule_at_fault() {
+        let t = "table inet t {\n chain c {\n  type filter hook prerouting priority -150;\n  ip saddr 10.0.0.1 drop\n  meta l4proto { 6, 17 } drop\n }\n}\n";
+        let at = |n: u32| culprit(t, &format!("/dev/stdin:{n}:3-9: Error: Could not process rule: Operation not supported"));
+        assert_eq!([at(1), at(3), at(4), at(5), at(6), at(9)], [None, None, Some(3), Some(4), None, None]);
+        assert_eq!(culprit(t, "nft failed"), None);
     }
 }
