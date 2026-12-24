@@ -1005,7 +1005,7 @@ impl Server {
             // Few drivers know this state. Shut the others down instead. A previous process
             // can have done that.
             if !self.held_down.contains_key(&i) {
-                let lost = self.net.addrs(i).iter().filter(|a| matches!(a.cidr.addr, IpAddr::V6(x) if x.segments()[0] & 0xffc0 != 0xfe80) && !a.dynamic());
+                let lost = self.net.addrs(i).iter().filter(|a| matches!(a.cidr.addr, IpAddr::V6(x) if x.segments()[0] & 0xffc0 != 0xfe80 || !l.makes(x)) && !a.dynamic());
                 self.held_down.insert(i, lost.copied().collect());
             }
             r = net::set_up(&mut self.ctl, i, false);

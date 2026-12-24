@@ -23,6 +23,8 @@ ip link set vrrp4 up
 sysctl -w net.ipv4.conf.all.arp_ignore=1 net.ipv4.conf.all.arp_announce=2
 ```
 
+Linux 4.5 以前没有 `random`：改为给每台路由器的 macvlan 另加一个不同的链路本地地址，例如 `ip addr add fe80::1/64 dev vrrp6`，本模块会优先使用它。
+
 没有最后一行时，Linux 也会用 eth0 自己的 MAC 应答虚拟地址。
 
 删除配置或停止 VRRP 后，macvlan 保持关闭，以免和接管的路由器地址冲突。不再使用 VRRP 时用 `ip link set vrrp4 protodown off` 打开。

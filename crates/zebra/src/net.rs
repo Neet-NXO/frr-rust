@@ -7,7 +7,7 @@ use crate::config::AddrOptions;
 use rib_api::{Mac, NextHop, Prefix};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::str::FromStr;
 
 const IFLA_ADDRESS: u16 = 1;
@@ -157,6 +157,8 @@ pub struct Link {
     pub suppress: bool,
     /// Held down for some reason, of ours or of others.
     pub protodown: bool,
+    /// The kernel gives it a link-local address that nobody can guess, whenever it comes up.
+    pub random: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +174,11 @@ pub struct Vxlan {
 }
 
 impl Link {
+    /// Would the kernel make this link-local address itself?
+    pub fn makes(&self, a: Ipv6Addr) -> bool {
+        let [x, b, c, d, e, f] = self.mac[..] else { return self.random };
+        self.random || a.octets()[8..] == [x ^ 2, b, c, 0xff, 0xfe, d, e, f]
+    }
     pub fn up(&self) -> bool {
         self.flags & libc::IFF_UP as u32 != 0
     }
@@ -251,6 +258,11 @@ pub fn parse_link(b: &[u8]) -> Option<Link> {
             IFLA_LINK => l.parent = nl::rd32(d, 0),
             IFLA_MASTER => l.master = nl::rd32(d, 0),
             IFLA_IFALIAS => l.alias = nl::get_str(d),
+            // struct: AF_INET6 { IFLA_INET6_ADDR_GEN_MODE }: 2 and 3 are not derived from the MAC address.
+            IFLA_AF_SPEC => {
+                let v6 = Attrs::new(d).find(|a| a.0 == libc::AF_INET6 as u16).map_or(&[][..], |a| a.1);
+                l.random = Attrs::new(v6).any(|a| a.0 == 8 && matches!(a.1, [2 | 3]));
+            }
             IFLA_PROTO_DOWN => l.protodown = d.first() == Some(&1),
             IFLA_LINKINFO => {
                 let get = |t: u16| Attrs::new(d).find(|a| a.0 == t).map(|a| a.1);

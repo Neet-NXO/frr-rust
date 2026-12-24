@@ -7,7 +7,7 @@ use proto_rt::ifaces::{ipv4_of, link_local_of};
 use proto_rt::{Ifaces, Timers};
 use rib_api::InterfaceInfo;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -114,6 +114,14 @@ impl Virtual {
         let skew = (256 - c.priority as u32) * unit / 256;
         (skew, 3 * i + skew)
     }
+}
+
+/// The one that the kernel derives from the virtual MAC address is the same on all routers.
+/// Kernels before 4.5 cannot be told not to make it.
+fn own_link_local(i: &InterfaceInfo) -> Option<Ipv6Addr> {
+    let virt = |a: &Ipv6Addr| matches!(a.octets()[8..], [2, 0, 0x5e, 0xff, 0xfe, 0, 2, _]);
+    let all = i.addrs.iter().filter_map(|a| if let IpAddr::V6(a) = a.addr { Some(a) } else { None });
+    all.filter(|a| a.is_unicast_link_local()).find(|a| !virt(a)).or_else(|| link_local_of(i))
 }
 
 impl Engine {
@@ -257,7 +265,7 @@ impl Engine {
         r.src = None;
         info!("{} {} {}: {} -> {}", k.0, k.1, if k.2 { "IPv6" } else { "IPv4" }, from.name(), to.name());
         if to == State::Master {
-            let src = if k.2 { self.ifaces.get(ifindex).and_then(link_local_of).map(IpAddr::V6) } else { v4_src };
+            let src = if k.2 { self.ifaces.get(ifindex).and_then(own_link_local).map(IpAddr::V6) } else { v4_src };
             self.router(k).unwrap().src = src;
         }
         if to == State::Initialize {
