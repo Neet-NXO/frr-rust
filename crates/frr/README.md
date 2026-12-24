@@ -112,6 +112,10 @@ systemd 单元：`tools/frr.service`。
 
 终端上每输出 50 行暂停：空格下一屏，回车下一行，`a` 全部输出，`q` 结束。`terminal length N` 改变行数，0 为不暂停；单条命令可加 `| more` 或 `| no-more`。`vtysh -c`、管道和脚本不暂停。telnet 用户的默认行数为窗口高度。
 
+## 在终端上看日志
+
+`terminal monitor` 把各进程的日志实时显示在当前终端，`terminal monitor ospf` 只看一个协议（也可用 FRR 的名字，如 `ospfd`），`terminal no monitor` 停止。显示到哪个级别由配置 `log monitor 级别` 决定，默认全部；`debug ...` 的输出也在其中。没有人看时没有开销；终端来不及显示时丢弃多余的并注明条数，协议不会等待。
+
 ## 对本机的作用
 
 - `hostname NAME` 同时修改本机的主机名和 `/etc/hostname`，配置中没有这一句时不改动。在单独的网络命名空间里运行时只影响自己（提示符、BGP、IS-IS）。

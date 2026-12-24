@@ -318,7 +318,7 @@ fn client(s: TcpStream, host: Arc<Host>) -> io::Result<()> {
 
 fn converse(input: &RefCell<Input>, out: &mut Output, host: Arc<Host>) -> io::Result<()> {
     let session = RefCell::new(Session::new(host.clone()));
-    let notices = host.listen()?;
+    let notices = session.borrow_mut().listen()?;
     session.borrow_mut().interactive = true;
     let set = Settings::read(&host.core_config());
     session.borrow_mut().level = if set.advanced && set.enable.is_none() { Level::Enabled } else { Level::View };

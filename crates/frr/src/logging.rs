@@ -9,7 +9,8 @@ use std::fmt::Arguments;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -52,6 +53,16 @@ struct Log {
     /// Those of `to.files`.
     files: Vec<File>,
     recent: VecDeque<String>,
+    followers: Vec<Follower>,
+}
+
+/// Somebody who gets the messages as they come, with the module.
+struct Follower {
+    id: u64,
+    level: Level,
+    tx: SyncSender<(String, String)>,
+    /// Messages that had no place in the queue.
+    lost: usize,
 }
 
 static LOG: Mutex<Option<Log>> = Mutex::new(None);
@@ -82,11 +93,42 @@ pub fn set(to: Targets) -> Result<(), String> {
     }
     let mut g = lock(&LOG);
     let files = to.files.iter().map(|f| open(&f.path).map_err(|e| format!("{}: {e}", f.path.display()))).collect::<Result<_, _>>()?;
-    let max = [to.stdout, to.syslog].into_iter().flatten().chain(to.files.iter().map(|f| f.level)).max().unwrap_or(Level::Info);
-    log::set_max_level(max.max(Level::Info));
-    let recent = g.take().map(|l| l.recent).unwrap_or_default();
-    *g = Some(Log { to, files, recent });
+    let (recent, followers) = g.take().map(|l| (l.recent, l.followers)).unwrap_or_default();
+    let l = g.insert(Log { to, files, recent, followers });
+    l.set_level();
     Ok(())
+}
+
+impl Log {
+    fn set_level(&self) {
+        let to = &self.to;
+        let all = [to.stdout, to.syslog].into_iter().flatten().chain(to.files.iter().map(|f| f.level)).chain(self.followers.iter().map(|f| f.level));
+        log::set_max_level(all.max().unwrap_or(Level::Info).max(Level::Info));
+    }
+}
+
+/// Get messages from now on, until [`unfollow`] with the number. `all`: first those that
+/// there have been, as in `show logging`.
+pub fn follow(level: Level, all: bool) -> (u64, Receiver<(String, String)>) {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = sync_channel(BUFFER);
+    if let Some(l) = &mut *lock(&LOG) {
+        // These no longer have a level.
+        for m in l.recent.iter().filter(|_| all && level >= Level::Info) {
+            let _ = tx.try_send((String::new(), m.clone()));
+        }
+        l.followers.push(Follower { id, level, tx, lost: 0 });
+        l.set_level();
+    }
+    (id, rx)
+}
+
+pub fn unfollow(id: u64) {
+    if let Some(l) = &mut *lock(&LOG) {
+        l.followers.retain(|f| f.id != id);
+        l.set_level();
+    }
 }
 
 /// Open the file again after it was rotated.
@@ -162,6 +204,13 @@ fn write(l: Level, module: &str, id: u64, a: Arguments<'_>) {
         };
         let m = format!("{}: {id}{msg}", module.to_uppercase()).replace('\0', " ");
         let _ = syslog(Priority::new(p, log.to.facility), m.as_str());
+    }
+    for f in log.followers.iter_mut().filter(|f| l <= f.level) {
+        if f.lost > 0 && f.tx.try_send((module.into(), crate::notices::lost(f.lost))).is_ok() {
+            f.lost = 0;
+        }
+        // Never wait: this can be any thread of a protocol.
+        f.lost += usize::from(f.tx.try_send((module.into(), s.clone())).is_err());
     }
     if l <= Level::Info {
         if log.recent.len() == BUFFER {

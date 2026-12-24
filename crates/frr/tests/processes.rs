@@ -5,7 +5,7 @@ use frr::app;
 use frr::child::ServiceDef;
 use frr::core;
 use module_api::*;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Run, ExitCode, Stdio};
@@ -129,6 +129,9 @@ impl Instance for Live {
             }
             "abort" => std::process::abort(),
             "state" => writeln!(out, "up")?,
+            "says warn" => warn!("something is odd"),
+            "says debug" => debug!("a detail"),
+            "says lots" => (0..5000).for_each(|n| debug!("detail {n}")),
             "overflow" => drop(writeln!(out, "{}", overflow(0))),
             "trap" => snmp::trap(snmp::Trap { oid: oid("9"), objects: vec![(oid("1.0"), "x".into())] }),
             "panic" => panic!("in a command"),
@@ -748,6 +751,79 @@ fn free_port() -> u16 {
     }
 }
 
+/// Somebody at a terminal, who also gets what is not an answer.
+struct Terminal(BufReader<UnixStream>);
+impl Terminal {
+    fn new(t: &Test) -> Terminal {
+        let s = UnixStream::connect(t.dir.join("v.sock")).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut t = Terminal(BufReader::new(s));
+        t.say("\x01");
+        t
+    }
+    fn say(&mut self, l: &str) -> String {
+        self.0.get_mut().write_all(format!("{l}\n").as_bytes()).unwrap();
+        let mut a = String::new();
+        while !a.contains('\0') {
+            let mut l = String::new();
+            assert!(self.0.read_line(&mut l).unwrap() > 0, "connection lost");
+            if !l.starts_with('\x02') {
+                a += &l;
+            }
+        }
+        a.split('\0').next().unwrap().into()
+    }
+    /// Messages up to one with this.
+    fn until(&mut self, what: &str) -> Vec<String> {
+        let mut v = vec![];
+        while !v.last().is_some_and(|l: &String| l.contains(what)) {
+            let mut l = String::new();
+            self.0.read_line(&mut l).unwrap_or_else(|e| panic!("no {what}: {e} {v:?}"));
+            v.push(l.trim_start_matches('\x02').trim_end().into());
+        }
+        v
+    }
+}
+
+fn terminal_monitor() {
+    let t = Test::new("monitor", CONF);
+    assert_eq!(t.run("terminal monitor"), "% only somebody at a terminal can watch\n");
+    let mut m = Terminal::new(&t);
+    assert_eq!(m.say("terminal monitor nobody"), "% no module nobody\n");
+    assert_eq!(m.say("terminal monitor aa"), "");
+    t.run("aa says warn;bb says warn;aa says debug");
+    let l = m.until("a detail");
+    assert!(l.len() == 2 && l[0].ends_with(" AA: warning: something is odd") && l[1].ends_with(" AA: a detail"), "{l:?}");
+    // A second one, for all.
+    let mut all = Terminal::new(&t);
+    all.say("terminal monitor");
+    t.run("bb says debug;aa says debug");
+    assert_eq!(m.until("a detail").len(), 1);
+    // In whatever order they come.
+    all.until("BB: a detail");
+    // Processes that start later.
+    kill(t.pid("bb"), libc::SIGKILL);
+    all.until("BB: started, again: true");
+    eventually("bb", || t.run("bb state") == "up\n");
+    // Not more than was asked for, whoever watches already.
+    t.run("conf t;log monitor errors;end;aa says warn;conf t;log monitor warnings;end;aa says debug;aa says warn");
+    let l = m.until("something is odd");
+    assert_eq!(l.len(), 1, "{l:?}");
+    assert!(t.conf().contains("\nlog monitor warnings\n"));
+    t.run("conf t;no log monitor");
+    // Too many at once: the protocol does not wait, and something is said about it.
+    t.run("aa says lots;aa says debug");
+    let l = m.until("a detail");
+    assert!(l.len() < 5000 && l.iter().any(|l| l.contains("messages left out")), "{}", l.len());
+    // Enough of it.
+    m.say("terminal no monitor");
+    all.say("no terminal monitor");
+    t.run("aa says warn");
+    m.0.get_mut().set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    assert!(m.0.read_line(&mut String::new()).is_err());
+    t.end();
+}
+
 fn telnet() {
     let port = free_port();
     let t = Test::with("telnet", CONF, &["-P", &port.to_string()]);
@@ -886,7 +962,7 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "-f" || a == "--child") {
         return program();
     }
-    let all: [(&str, fn()); 12] = [
+    let all: [(&str, fn()); 13] = [
         ("processes_on_demand", processes_on_demand),
         ("protocols_die_alone", protocols_die_alone),
         ("configuration_goes_on_without_a_module", configuration_goes_on_without_a_module),
@@ -897,6 +973,7 @@ fn main() -> ExitCode {
         ("a_file_is_applied", a_file_is_applied),
         ("northbound", northbound),
         ("telnet", telnet),
+        ("terminal_monitor", terminal_monitor),
         ("snmp", snmp),
         ("signals", signals),
     ];

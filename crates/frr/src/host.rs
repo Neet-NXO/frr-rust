@@ -8,6 +8,7 @@ use crate::notices::{self, Notices};
 use crate::gone::{self, Gone};
 use crate::guard::WANTED;
 use crate::grammar::{Grammar, Match};
+use crate::monitor::Monitors;
 use crate::remote::{Conn, End, Op, Remote};
 use crate::tree::{self, Tree};
 use module_api::rib_api::wire;
@@ -175,6 +176,8 @@ pub struct Host {
     committing: Mutex<()>,
     /// Terminals.
     listeners: Mutex<Vec<Weak<Notices>>>,
+    /// Those that show log messages.
+    monitors: Arc<Monitors>,
     run_dir: Option<PathBuf>,
     /// Signals a change of `Slot::conn`.
     arrived: Condvar,
@@ -230,6 +233,7 @@ impl Host {
             confirm: Mutex::default(),
             committing: Mutex::default(),
             listeners: Mutex::default(),
+            monitors: Arc::default(),
             gone: Mutex::default(),
             run_dir: processes.as_ref().map(|p| p.run_dir.clone()),
             arrived: Condvar::new(),
@@ -529,6 +533,26 @@ impl Host {
                 *g = new;
             }
         }
+        self.sync_monitors(&conf);
+    }
+
+    fn sync_monitors(&self, conf: &str) {
+        self.monitors.sync(crate::core::monitor_level(conf), || {
+            let of = |s: &Slot| Some((s.module.name(), lock(&s.state).live.as_ref()?.remote.clone()?));
+            self.slots.iter().filter_map(of).collect()
+        });
+    }
+
+    /// Show log messages at a terminal, or no longer.
+    pub fn monitor(&self, n: &Arc<Notices>, module: Option<&str>, on: bool) {
+        self.monitors.choose(n, module, on);
+        self.sync_monitors(&self.core_config());
+    }
+
+    /// By its name, or that of FRR's daemon.
+    pub fn module_named(&self, name: &str) -> Option<&'static str> {
+        let known = self.slots.iter().map(|s| s.module.name()).find(|n| *n == name);
+        known.or_else(|| crate::core::module_of(name)).or((name == crate::guard::MGMT).then_some(crate::guard::MGMT))
     }
 
     /// The latest log messages of all processes.
@@ -602,6 +626,7 @@ impl Host {
                 });
                 let r = Arc::new(r.map_err(|e| e.to_string())?);
                 let _ = r.ask(Op::Log, lock(&self.log).as_bytes());
+                self.monitors.attach(name, &r, !ready);
                 Live { ctx, instance: r.clone(), remote: Some(r) }
             }
         };

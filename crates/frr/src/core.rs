@@ -51,7 +51,7 @@ const COMMANDS: &[Command] = {
         Command::config(Top, "log commands", "Log all commands"),
         Command::config(Top, "log unique-id", "Write a number that tells which message it is, whatever is filled in"),
         Command::config(Top, "log error-category", "Only `no log error-category`: there are no categories here"),
-        Command::config(Top, "log monitor [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", "Does nothing, as in FRR; see `show logging` and `log file`"),
+        Command::config(Top, "log monitor [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", "Messages for users with `terminal monitor`, up to this level (debugging)"),
         Command::config(Top, "service integrated-vtysh-config", "One configuration file (always the case)"),
         Command::config(Top, "service password-encryption", "Do not keep passwords of the command line readable"),
         Command::config(Top, "service advanced-vty", "Telnet users may do everything at once, unless there is an `enable password`"),
@@ -74,6 +74,16 @@ const DAEMONS: &[(&str, &str)] = &[
     ("ospfd", "ospf"), ("ospf6d", "ospf6"), ("isisd", "isis"), ("fabricd", "openfabric"), ("nhrpd", "nhrp"), ("ldpd", "ldp"), ("babeld", "babel"),
     ("eigrpd", "eigrp"), ("pimd", "pim"), ("pim6d", "pim6"), ("bfdd", "bfd"), ("vrrpd", "vrrp"), ("pathd", "srte"),
 ];
+
+/// `log monitor`
+pub fn monitor_level(conf: &str) -> Level {
+    conf.lines().find_map(|l| l.strip_prefix("log monitor")).and_then(|l| level(l.split_whitespace().next().as_ref()).ok()).unwrap_or(Level::Debug)
+}
+
+/// What FRR's daemon is here.
+pub fn module_of(daemon: &str) -> Option<&'static str> {
+    DAEMONS.iter().find(|x| x.0 == daemon).map(|x| x.1)
+}
 
 /// Apply `log ...` statements in another process.
 pub fn set_log(text: &str) -> Result<(), String> {
@@ -205,12 +215,7 @@ impl Running {
         }
         match w[..] {
             ["log", "error-category"] if !no => return Err("messages have no category here; see `log unique-id`".into()),
-            // Old configurations have it. FRR takes it without an effect, too.
-            ["log", "monitor", ..] if !no => {
-                level(w.get(2))?;
-                warn!("`log monitor` does nothing; see `show logging` and `log file`");
-                return Ok(());
-            }
+            ["log", "monitor", ref l @ ..] => drop(level(l.first())?),
             _ => {}
         }
         let at = lines.iter().position(same);

@@ -4,7 +4,8 @@ use sys::signal::Kind as Signal;
 use crate::{agentx, core};
 use crate::guard::{Env, FAILED, RESTART};
 use crate::host::{lock, HOLD};
-use crate::logging;
+use crate::{logging, monitor};
+use module_api::log::Level;
 use crate::remote::{self, Conn, Op, Pieces};
 use module_api::rib_api::wire;
 use module_api::*;
@@ -232,6 +233,11 @@ impl Child {
             Op::Snmp => {
                 let to = String::from_utf8_lossy(&body).into_owned();
                 agentx::set(self.module, (!to.is_empty()).then_some(to), || self.ctx.guard(|| live.mib()).unwrap_or(None));
+            }
+            Op::Monitor => {
+                let level = Level::ALL.into_iter().find(|l| body.first() == Some(&(*l as u8))).unwrap_or(Level::Debug);
+                monitor::feed(s, level, body.get(1) == Some(&1));
+                return Ok(());
             }
             Op::Recent => wire::put(&logging::recent(), &mut answer),
             Op::Ready => self.ready.store(true, Ordering::Release),
