@@ -377,14 +377,14 @@ pub fn ssmpingd(v: &View, _: &[&str], o: &mut Out) {
     }
 }
 
-/// What the daemon says about the other router of a pair, see `crate::mlag`.
+/// What is known about the other router of a pair, see `crate::mlag`. The names are FRR's.
 pub fn mlag_summary(v: &View, _: &[&str], o: &mut Out) {
-    let none = crate::mlag::Daemon::new(Default::default());
+    let none = crate::mlag::Link::default();
     let k = v.kern.as_ref().map(|k| k.borrow().shared.clone());
     let link = k.as_ref().map(|s| s.mlag.borrow());
     let m = link.as_deref().unwrap_or(&none);
     let p = m.pair().unwrap_or_default();
-    let (role, local, anycast) = (p.role.name(), p.local.unwrap_or(v.e.any()), m.anycast());
+    let (role, local, anycast) = (p.role.name(), p.local.unwrap_or(v.e.any()), m.anycast().unwrap_or(v.e.any()));
     let s = &m.stats;
     if let Some(j) = &mut o.json {
         *j = obj(json!({
@@ -393,7 +393,7 @@ pub fn mlag_summary(v: &View, _: &[&str], o: &mut Out) {
             "connStats": {
                 "mlagConnFlaps": s.conn_downs, "mlagPeerConnFlaps": s.peer_downs, "mlagPeerZebraFlaps": s.peer_frr_downs,
                 "mrouteAddRx": s.add_rx, "mrouteAddTx": s.add_tx, "mrouteDelRx": s.del_rx, "mrouteDelTx": s.del_tx,
-                "mlagStatusUpdates": s.status, "peerZebraStatusUpdates": s.peer_frr, "pimStatusUpdates": 0, "vxlanUpdates": s.vxlan,
+                "mlagStatusUpdates": s.status, "peerZebraStatusUpdates": s.status, "pimStatusUpdates": 0, "vxlanUpdates": s.status,
             },
         }));
         return;
@@ -402,6 +402,6 @@ pub fn mlag_summary(v: &View, _: &[&str], o: &mut Out) {
     out!(o, "MLAG daemon connection: {}\nMLAG peer state: {}\nZebra peer state: {}", up(m.connected()), up(p.peer), up(p.peer_frr));
     out!(o, "MLAG role: {role}\nLocal VTEP IP: {local}\nAnycast VTEP IP: {anycast}\nPeerlink: {}", p.peerlink);
     out!(o, "Session flaps: mlagd: {} mlag-peer: {} zebra-peer: {}\nMessage Statistics:", s.conn_downs, s.peer_downs, s.peer_frr_downs);
-    out!(o, "  mroute adds: rx: {}, tx: {}\n  mroute dels: rx: {}, tx: {}\n  peer zebra status updates: {}", s.add_rx, s.add_tx, s.del_rx, s.del_tx, s.peer_frr);
-    out!(o, "  PIM status updates: 0\n  VxLAN updates: {}", s.vxlan);
+    out!(o, "  mroute adds: rx: {}, tx: {}\n  mroute dels: rx: {}, tx: {}\n  peer zebra status updates: {}", s.add_rx, s.add_tx, s.del_rx, s.del_tx, s.status);
+    out!(o, "  PIM status updates: 0\n  VxLAN updates: {}", s.status);
 }
