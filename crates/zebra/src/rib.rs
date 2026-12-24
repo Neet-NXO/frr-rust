@@ -1701,7 +1701,8 @@ impl Rib {
             r = Some(Reach {
                 nhs: policy,
                 metric: base.as_ref().map_or(0, |b| b.metric),
-                connected: false,
+                // About the address, not about the way there.
+                connected: base.as_ref().is_some_and(|b| b.connected),
                 distance: base.as_ref().map_or(0, |b| b.distance),
                 prefix: base.map_or(Prefix::host(addr), |b| b.prefix),
                 group: None,

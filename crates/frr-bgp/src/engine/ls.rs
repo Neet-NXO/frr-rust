@@ -161,8 +161,9 @@ fn node_attrs(o: &Origin, id: &NodeId, n: &ted_api::Node) -> Vec<u8> {
         p.put(LOCAL_ID6, a.octets());
     }
     let isis = matches!(o.protocol, Protocol::Isis | Protocol::Fabric);
-    // Forwards packets with labels for IPv4 (IS-IS).
-    for (t, l, flags) in [(SR_CAPABILITIES, &n.srgb, flag(isis, 0x80)), (SR_LOCAL_BLOCK, &n.srlb, 0)] {
+    // Forwards packets with labels for IPv4 and IPv6 (IS-IS). The database does not
+    // tell the flags; FRR sets both, here and in its LSPs.
+    for (t, l, flags) in [(SR_CAPABILITIES, &n.srgb, if isis { 0xc0 } else { 0 }), (SR_LOCAL_BLOCK, &n.srlb, 0)] {
         let mut v = vec![flags, 0];
         for r in l {
             v.extend(u24(r.size));
@@ -315,22 +316,35 @@ fn routes(o: &Origin, c: Change) -> (Key, Vec<RouteOf>) {
                     // Not in this area.
                     to = Node { asn: Some(asn), igp: Some(id.octets().to_vec()), ..Default::default() };
                 }
-                let v4 = |a: Option<IpAddr>| match a {
-                    Some(IpAddr::V4(a)) => Some(a),
-                    _ => None,
+                // The one in the key is the first; both families if there are (RFC 9552, 5.2.2).
+                fn all(key: Option<IpAddr>, more: &[IpAddr]) -> impl Iterator<Item = IpAddr> + '_ {
+                    key.into_iter().chain(more.iter().copied())
+                }
+                let v4 = |key, more| {
+                    all(key, more).find_map(|a| match a {
+                        IpAddr::V4(a) => Some(a),
+                        _ => None,
+                    })
                 };
-                let v6 = |a: Option<IpAddr>| match a {
-                    Some(IpAddr::V6(a)) if !a.is_unicast_link_local() => Some(a),
-                    _ => None,
+                let v6 = |key, more| {
+                    all(key, more).find_map(|a| match a {
+                        IpAddr::V6(a) if !a.is_unicast_link_local() => Some(a),
+                        _ => None,
+                    })
                 };
-                let base = Link {
+                let mut base = Link {
                     ids: (k.local_id != 0 || k.remote_id != 0).then_some((k.local_id, k.remote_id)),
-                    local4: v4(k.local),
-                    remote4: v4(k.remote),
-                    local6: v6(k.local),
-                    remote6: v6(k.remote),
+                    local4: v4(k.local, &l.local),
+                    remote4: v4(k.remote, &l.remote),
+                    local6: v6(k.local, &l.local),
+                    remote6: v6(k.remote, &l.remote),
                     ..Default::default()
                 };
+                if base == Link::default() {
+                    // From a pseudonode. Without any descriptor neighbours such as FRR
+                    // reject the route and end the session.
+                    base.ids = Some((0, 0));
+                }
                 let all: &[u16] = if l.topologies.is_empty() { &[0] } else { &l.topologies };
                 for t in all {
                     let link = Link { topology: topology(*t), ..base.clone() };

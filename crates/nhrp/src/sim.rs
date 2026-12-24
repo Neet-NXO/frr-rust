@@ -46,6 +46,8 @@ struct Node {
     events: Vec<String>,
     multicast: usize,
     prepared: usize,
+    /// There is traffic to the neighbors, but so many times the kernel does not see it.
+    busy: Option<usize>,
 }
 
 struct Net {
@@ -108,7 +110,7 @@ impl Net {
             e.redistributed(&routes, n.now);
             let gre = [(GRE, Gre { link: ETH, local: Some(format!("192.0.2.{r}").parse().unwrap()) })].into();
             let (neighbors, routes) = Default::default();
-            n.nodes.push(Node { e, ifaces, conf: Config::default(), gre, neighbors, routes, nat: None, ipsec: vec![], events: vec![], multicast: 0, prepared: 0 });
+            n.nodes.push(Node { e, ifaces, conf: Config::default(), gre, neighbors, routes, nat: None, ipsec: vec![], events: vec![], multicast: 0, prepared: 0, busy: None });
             n.conf(i, c);
         }
         n
@@ -167,7 +169,14 @@ impl Net {
                         None => drop(self.nodes[i].neighbors.remove(&addr)),
                     },
                     Out::Usage(k) => {
-                        let used = self.nodes[i].e.cache[&k].used;
+                        let used = match &mut self.nodes[i].busy {
+                            Some(0) => true,
+                            Some(n) => {
+                                *n -= 1;
+                                false
+                            }
+                            None => self.nodes[i].e.cache[&k].used,
+                        };
                         self.nodes[i].e.idle(&k, Duration::from_secs(if used { 1 } else { 50 }), self.now);
                     }
                     Out::Route { prefix, to } => {
@@ -362,6 +371,13 @@ fn shortcuts() {
     assert!(n.nodes[1].neighbors.is_empty());
     n.at(1, |e, _| e.neighbor_at(&(GRE, tun(3)), ip("0.0.0.0")));
     assert_eq!(n.nodes[1].neighbors[&tun(3)], nbma(3));
+    // Now and then the kernel does not know better than that it has not been used for long.
+    for _ in 0..5 {
+        n.nodes[1].busy = Some(2);
+        n.run(60_000);
+        assert_eq!((n.route(1, lan(3)), n.nodes[1].busy), (via(3), Some(0)));
+    }
+    n.nodes[1].busy = None;
     // Without, it ends.
     n.at(1, |e, now| e.neighbor_state(&(GRE, tun(3)), false, false, now));
     n.run(130_000);
@@ -425,6 +441,21 @@ fn changed_routes() {
     assert_eq!(n.kind(0, tun(2)), Kind::Dynamic);
     n.at(1, |e, _| e.stop());
     assert!(n.nodes[1].neighbors.is_empty());
+}
+
+/// Also after a change, which may lead elsewhere, traffic is noticed in time.
+#[test]
+fn use_noticed_after_a_change() {
+    for busy in [None, Some(2)] {
+        let mut n = Net::new(&[HUB, SPOKE, SPOKE]);
+        n.run(1000);
+        n.redirect(2, host(3));
+        n.run(100);
+        n.nodes[1].busy = busy;
+        n.at(1, |e, now| e.purge(lan(3), false, now));
+        n.run(5000);
+        assert_eq!(n.route(1, lan(3)), busy.and(via(3)));
+    }
 }
 
 #[test]

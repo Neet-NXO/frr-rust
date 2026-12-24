@@ -925,11 +925,11 @@ pub trait RibClient: Send + Sync {
         Ok(())
     }
     /// Like `track_nexthop`, but through the policy for `color` if there is one.
-    fn track_colored(&self, _vrf: VrfId, _addr: IpAddr, _color: u32) -> Result<(), RibClosed> {
-        Ok(())
+    fn track_colored(&self, vrf: VrfId, addr: IpAddr, _color: u32) -> Result<(), RibClosed> {
+        self.track_nexthop(vrf, addr)
     }
-    fn untrack_colored(&self, _vrf: VrfId, _addr: IpAddr, _color: u32) -> Result<(), RibClosed> {
-        Ok(())
+    fn untrack_colored(&self, vrf: VrfId, addr: IpAddr, _color: u32) -> Result<(), RibClosed> {
+        self.untrack_nexthop(vrf, addr)
     }
 
     /// The protocol is about to restart: do not withdraw what it has installed

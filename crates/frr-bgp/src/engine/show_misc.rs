@@ -81,7 +81,7 @@ impl Engine {
             .enumerate()
             .filter(|(_, n)| n.refs > 0 && n.inst as usize == inst && v6.is_none_or(|v| n.addr.is_ipv6() == v) && only.is_none_or(|a| scope::bare(n.addr) == a))
             .collect();
-        list.sort_by_key(|n| n.1.addr);
+        list.sort_by_key(|n| (n.1.addr, n.1.color));
         // Paths by next hop.
         let mut paths: HashMap<u32, (usize, Vec<(usize, Family, String, u32)>)> = HashMap::new();
         for (i, f, t) in self.tables() {
@@ -115,8 +115,12 @@ impl Engine {
             let ifname = self.ifaces.get(&h.ifindex).map(|i| i.name.as_str());
             let from = peer.as_ref().map_or(String::new(), |p| format!(", peer {p}"));
             let mut v = json!({ "valid": h.ok, "complete": h.ok });
+            let color = if h.color == 0 { String::new() } else { format!(" SR-TE color {} -", h.color) };
+            if h.color != 0 {
+                v["srteColor"] = h.color.into();
+            }
             if h.ok {
-                let _ = writeln!(o, " {addr} valid [IGP metric {}], #paths {count}{from}", h.metric);
+                let _ = writeln!(o, " {addr}{color} valid [IGP metric {}], #paths {count}{from}", h.metric);
                 v["igpMetric"] = h.metric.into();
                 if let Some(p) = &h.resolved {
                     let _ = writeln!(o, "  Resolved prefix {p}");

@@ -12,7 +12,7 @@ pub(super) struct Mock {
     /// Calls to allocate, reserve and release labels.
     pub(super) ranges: Mutex<Vec<String>>,
     fib: Mutex<BTreeMap<(u32, String), String>>,
-    tracked: Mutex<Vec<(u32, IpAddr)>>,
+    tracked: Mutex<Vec<(u32, IpAddr, u32)>>,
     pub(super) sub: Mutex<Option<Subscription>>,
     advertise: Mutex<Vec<u32>>,
     /// Hosts, tunnel endpoints and segments of EVPN.
@@ -32,6 +32,9 @@ fn hops(g: &rib_api::NextHopGroup) -> String {
             }
             if let Some(v) = n.vrf {
                 s += &format!("@{}", v.0);
+            }
+            if n.color > 0 {
+                s += &format!(" color {}", n.color);
             }
             if let rib_api::Encap::Vxlan { vni, router_mac } = &n.encap {
                 s += &format!("/vni {vni} {}", nlri::octets(router_mac));
@@ -132,12 +135,18 @@ impl RibClient for Mock {
         Ok(())
     }
     fn track_nexthop(&self, vrf: VrfId, addr: IpAddr) -> Result<(), RibClosed> {
-        self.tracked.lock().unwrap().push((vrf.0, addr));
-        Ok(())
+        self.track_colored(vrf, addr, 0)
     }
     fn untrack_nexthop(&self, vrf: VrfId, addr: IpAddr) -> Result<(), RibClosed> {
+        self.untrack_colored(vrf, addr, 0)
+    }
+    fn track_colored(&self, vrf: VrfId, addr: IpAddr, color: u32) -> Result<(), RibClosed> {
+        self.tracked.lock().unwrap().push((vrf.0, addr, color));
+        Ok(())
+    }
+    fn untrack_colored(&self, vrf: VrfId, addr: IpAddr, color: u32) -> Result<(), RibClosed> {
         let mut t = self.tracked.lock().unwrap();
-        let i = t.iter().position(|x| *x == (vrf.0, addr)).expect("was tracked");
+        let i = t.iter().position(|x| *x == (vrf.0, addr, color)).expect("was tracked");
         t.remove(i);
         Ok(())
     }
@@ -555,6 +564,30 @@ fn routes_of_an_earlier_process_go_when_all_is_there() {
 }
 
 /// `set table` in a route map.
+#[test]
+fn routes_over_a_policy() {
+    let conf = " address-family ipv4 unicast\n  neighbor 10.0.0.11 route-map C in\n";
+    let (mut n, m) = start(&[11], conf);
+    n.conf("route-map C permit 10\n set sr-te color 7\nexit\n");
+    n.send(11, P, "path=65011");
+    // The address alone is reachable, with the color it is not known yet.
+    nh(&mut n, 0, 11, true, true, 0);
+    assert_eq!(m.get(0, P), "-");
+    let colored = |n: &mut Net, reachable| {
+        n.e.handle(Event::Rib(RibEvent::NextHop(NextHopStatus { vrf: VrfId::DEFAULT, addr: ip(11), reachable, connected: true, metric: 0, ifindexes: vec![], color: 7, labels: Default::default(), nexthops: vec![], distance: 0, prefix: None, gateways: vec![], learned: None })));
+        n.run();
+    };
+    colored(&mut n, true);
+    assert_eq!(m.get(0, P), "10.0.0.11 color 7 [20/0]");
+    // The other way around: only the policy leads there.
+    nh(&mut n, 0, 11, false, false, 0);
+    assert_eq!(m.get(0, P), "10.0.0.11 color 7 [20/0]");
+    assert!(n.cmd("show bgp nexthop").contains("10.0.0.11 SR-TE color 7 - valid"));
+    colored(&mut n, false);
+    assert_eq!(m.get(0, P), "-");
+    n.finish();
+}
+
 #[test]
 fn routes_in_another_table() {
     let map = |t: &str| format!("route-map T permit 5\n match tag 7\nexit\nroute-map T permit 10\n{t}exit\n");

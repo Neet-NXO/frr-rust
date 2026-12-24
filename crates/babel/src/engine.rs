@@ -9,7 +9,7 @@ use crate::packet::{self, seqno_diff, Msg, RouterId, Update, Writer, CHANNELS, I
 use filter::Filters;
 use module_api::{debug, info};
 use proto_rt::ifaces::{ipv4_of, link_local_of};
-use proto_rt::{Ifaces, Rng, Timers};
+use proto_rt::{Ifaces, Rng, SmallMap, Timers};
 use rib_api::{InterfaceInfo, NextHop, NextHopGroup, Prefix, Proto, RouteAttrs, RouteBatch, VrfId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -159,12 +159,12 @@ pub struct Route {
 
 #[derive(Clone, Debug, Default)]
 pub struct Dest {
-    pub routes: BTreeMap<Nbr, Route>,
+    pub routes: SmallMap<Nbr, Route>,
     pub selected: Option<Nbr>,
     /// Routes of our own, with their metric.
     pub local: Option<u16>,
     /// Interfaces where neighbors believe that we have a route: its source and number.
-    told: BTreeMap<u32, (RouterId, u16)>,
+    told: SmallMap<u32, (RouterId, u16)>,
     /// What we have last announced.
     last: Option<(RouterId, u16)>,
 }
@@ -986,7 +986,7 @@ impl Engine {
         let m = self.compose(p, i, false, now);
         if matches!(m, Some(Msg::Update(Update { metric: INFINITY, .. }))) {
             if let Some(d) = self.table.get_mut(&p).filter(|_| told.is_some()) {
-                d.told.extend(told.map(|t| (i, t)));
+                told.map(|t| d.told.insert(i, t));
             }
             return None;
         }
@@ -1026,7 +1026,7 @@ impl Engine {
         self.settle(p, k, now);
         let hold = Duration::from_millis(u.interval.max(1) as u64 * 35);
         let d = self.table.entry(p).or_default();
-        let r = d.routes.entry(k).or_insert(Route { id, seqno: 0, refmetric: INFINITY, nexthop, channels: u.channels, time: now, hold, stage: Stage::Fresh, smooth: (UNPROVEN, now) });
+        let r = d.routes.get_or_insert(k, Route { id, seqno: 0, refmetric: INFINITY, nexthop, channels: u.channels, time: now, hold, stage: Stage::Fresh, smooth: (UNPROVEN, now) });
         *r = Route { id, seqno: u.seqno, refmetric: u.metric, nexthop, channels: u.channels, time: now, hold, stage: Stage::Fresh, smooth: r.smooth };
         self.timers.set(Timer::Route(p, k), now + hold * 7 / 8);
         self.select(p, now);
