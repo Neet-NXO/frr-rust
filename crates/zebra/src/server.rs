@@ -950,13 +950,14 @@ impl Server {
             self.held_down.remove(&i);
             return;
         };
-        let name = l.name.clone();
+        let (name, up) = (l.name.clone(), l.up());
         let mut r = if self.held_down.contains(&i) { Ok(()) } else { net::set_protodown(&mut self.ctl, i, down, self.conf.protodown_bit.unwrap_or(PROTODOWN_BIT)) };
         if down && r.as_ref().is_err_and(|e| e.errno == libc::EOPNOTSUPP) {
-            // Few drivers know this state. Shut the others down instead.
+            // Few drivers know this state. Shut the others down instead. A previous process
+            // can have done that.
             self.held_down.insert(i);
             r = net::set_up(&mut self.ctl, i, false);
-        } else if !down && self.held_down.remove(&i) && self.conf.ifs.get(&name).is_none_or(|c| c.up != Some(false)) {
+        } else if !down && (self.held_down.remove(&i) || !up && r.as_ref().is_err_and(|e| e.errno == libc::EOPNOTSUPP)) && self.conf.ifs.get(&name).is_none_or(|c| c.up != Some(false)) {
             r = net::set_up(&mut self.ctl, i, true);
         }
         if let Err(e) = r.or_else(|e| if !down && e.errno == libc::EOPNOTSUPP { Ok(()) } else { Err(e) }) {

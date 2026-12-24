@@ -5,7 +5,7 @@
 #   vmtest.sh KERNEL MODULE_ROOT PROGRAM [ARGS...]
 #
 # VMTEST_PARTIAL=1: for older kernels; tests that need what they lack are skipped.
-# FRR_TEST_LACKS is passed on.
+# FRR_TEST_LACKS is passed on. VMTEST_EXTRA: more programs to take along.
 #
 # KERNEL is a vmlinuz; MODULE_ROOT contains lib/modules/VERSION. For example from
 # the unpacked Ubuntu packages linux-image-*, linux-modules-* and
@@ -17,10 +17,10 @@ dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
 root=$dir/root
 mkdir -p "$root"/{bin,proc,sys,dev,tmp,run,etc,mods}
 cp "$(command -v busybox)" "$root/bin/"
-for b in sh mount cat sleep insmod poweroff mkdir ls ln; do ln -s busybox "$root/bin/$b"; done
-cp "$(command -v ip)" "$(command -v bridge)" "$(command -v nft)" "$prog" "$root/bin/"
-for f in "$root"/bin/{ip,bridge,nft} "$root/bin/$(basename "$prog")"; do
-    ldd "$f" | grep -o '/[^ ]*' | while read -r l; do mkdir -p "$root$(dirname "$l")"; [ -e "$root$l" ] || cp -L "$l" "$root$l"; done
+for b in sh mount cat sleep insmod poweroff mkdir ls ln grep ping kill sed head uname; do ln -s busybox "$root/bin/$b"; done
+cp "$(command -v ip)" "$(command -v bridge)" "$(command -v nft)" "$prog" ${VMTEST_EXTRA:-} "$root/bin/"
+for f in "$root"/bin/{ip,bridge,nft} "$root/bin/$(basename "$prog")" $(for x in ${VMTEST_EXTRA:-}; do echo "$root/bin/$(basename "$x")"; done); do
+    (ldd "$f" || true) 2>/dev/null | (grep -o '/[^ ]*' || true) | while read -r l; do mkdir -p "$root$(dirname "$l")"; [ -e "$root$l" ] || cp -L "$l" "$root$l"; done
 done
 # A module without its compression: Ubuntu has .ko.zst, Debian .ko.xz.
 ko() { case $1 in *.zst) zstd -qdc "$1" ;; *.xz) xz -dc "$1" ;; *) cat "$1" ;; esac; }

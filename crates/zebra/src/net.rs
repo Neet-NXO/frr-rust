@@ -748,14 +748,14 @@ pub fn set_protodown(s: &mut NlSock, index: u32, down: bool, bit: u8) -> R {
     let on = [down as u8];
     if down {
         set(s, index, |m| m.attr(IFLA_PROTO_DOWN, &on))?;
-        // Before Linux 4.1 the kernel ignores it.
-        let mut known = false;
-        s.dump(libc::RTM_GETLINK, &nl::ifinfomsg(0, 0, 0), |_| {}, |m| {
-            known |= nl::rd32(m.body, 4) == index && Attrs::after(m.body, 16).any(|a| a.0 == IFLA_PROTO_DOWN);
-        })?;
-        if !known {
-            return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP).into());
-        }
+    }
+    // Before Linux 4.1 the kernel ignores it.
+    let mut known = false;
+    s.dump(libc::RTM_GETLINK, &nl::ifinfomsg(0, 0, 0), |_| {}, |m| {
+        known |= nl::rd32(m.body, 4) == index && Attrs::after(m.body, 16).any(|a| a.0 == IFLA_PROTO_DOWN);
+    })?;
+    if !known {
+        return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP).into());
     }
     let reason = set(s, index, |m| {
         m.nest(IFLA_PROTO_DOWN_REASON, |m| {
