@@ -42,14 +42,8 @@ pub(super) struct Rank {
 
 /// `Wed Dec 23 11:03:06 2026`
 pub(super) fn date(epoch: i64) -> String {
-    let mut b = [0u8; 64];
-    // SAFETY: localtime_r fills `tm`, and strftime writes at most `b.len()` octets.
-    let n = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&epoch, &mut tm);
-        libc::strftime(b.as_mut_ptr().cast(), b.len(), c"%a %b %e %H:%M:%S %Y".as_ptr(), &tm)
-    };
-    String::from_utf8_lossy(&b[..n]).into_owned()
+    let t = jiff::Timestamp::from_second(epoch).unwrap_or_default().to_zoned_datetime(jiff::tz::TimeZone::system());
+    t.strftime("%a %b %e %H:%M:%S %Y").to_string()
 }
 
 /// Time of something `ago` seconds in the past, as FRR shows it in JSON.

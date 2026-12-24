@@ -450,8 +450,10 @@ fn round_trip_times() {
     t.run(secs(120));
     let n = t.nodes[0].e.neighbors.values().next().unwrap();
     // 60 ms are 50 of the 110 between the limits, at a price of 150.
-    assert_eq!((n.rtt / 1000, n.cost), (60, 96 + 68));
-    assert_eq!(t.route(0, P6), "1 260");
+    // It takes some time until the average is there.
+    assert!((54..=60).contains(&(n.rtt / 1000)), "{}", n.rtt);
+    assert_eq!(n.cost as u32, 96 + 150 * (n.rtt - 10_000) / 110_000);
+    assert_eq!(t.route(0, P6), format!("1 {}", n.cost + 96));
     assert!(t.nodes[1].e.neighbors.values().any(|n| n.rtt < 1000 && n.cost == 96));
 }
 

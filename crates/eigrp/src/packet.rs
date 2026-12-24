@@ -1,6 +1,6 @@
 //! Packets of RFC 7868, with the "classic" route entries for IPv4.
 
-use proto_rt::auth::{equal, md5, HmacAlgo};
+use proto_rt::auth::{equal, md5, Algo};
 use proto_rt::wire::{checksum, Malformed, Parse, Rd, Wr};
 use rib_api::Prefix;
 use std::net::Ipv4Addr;
@@ -363,7 +363,7 @@ pub fn auth_of(b: &[u8]) -> (AuthMode, u32) {
 fn digest(s: Signer, b: &[u8]) -> Vec<u8> {
     if s.mode == AuthMode::Sha256 {
         let key = format!("\n{}{}", s.secret, s.source);
-        return HmacAlgo::Sha256.mac(key.as_bytes(), &[b]);
+        return Algo::Sha256.mac(key.as_bytes(), &[b]);
     }
     // Cisco's way: the start of the packet, the padded password, and then the routes.
     // What else hellos have is not included.

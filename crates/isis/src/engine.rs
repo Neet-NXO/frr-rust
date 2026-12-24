@@ -560,7 +560,7 @@ impl Engine {
             if kind == Kind::Lan {
                 self.timers.set(T::Elect(i, l), self.now + 2000 * hello.at(l) as Ms);
             }
-            let at = self.now + self.rng.jitter(1000 * csnp.at(l) as Ms, 10);
+            let at = self.now + self.rng.reduce(1000 * csnp.at(l) as Ms, 10);
             self.timers.set(T::Csnp(i, l), at);
         }
     }

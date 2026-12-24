@@ -6,7 +6,7 @@ use crate::pcep::{Engine, Peer, State};
 use crate::policy::{Policies, Source};
 use proto_rt::{put, putln};
 use serde_json::{json, Map, Value};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 /// Names of messages, by kind.
 const MESSAGES: [(&str, &str); 14] = [
@@ -139,17 +139,7 @@ fn capabilities(c: &Capabilities) -> String {
 
 /// Date and time of day.
 fn utc(t: SystemTime) -> String {
-    let s = t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let (days, s) = (s / 86400, s % 86400);
-    // Years begin in March, so that the leap day is the last one.
-    let d = days + 719_468;
-    let (era, d) = (d / 146_097, d % 146_097);
-    let y = (d - d / 1460 + d / 36_524 - d / 146_096) / 365;
-    let d = d - (365 * y + y / 4 - y / 100);
-    let m = (5 * d + 2) / 153;
-    let (day, month) = (d - (153 * m + 2) / 5 + 1, if m < 10 { m + 3 } else { m - 9 });
-    let year = y + era * 400 + (month <= 2) as u64;
-    format!("{year}-{month:02}-{day:02} {:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    jiff::Timestamp::try_from(t).unwrap_or_default().strftime("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 fn status(p: &Peer) -> &'static str {
@@ -302,6 +292,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
 
     #[test]
     fn dates() {

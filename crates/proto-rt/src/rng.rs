@@ -1,37 +1,35 @@
+use std::time::Duration;
+
 /// Random numbers for jitter and identifiers. Not for secrets.
 #[derive(Clone, Debug)]
-pub struct Rng(u64);
+pub struct Rng(fastrand::Rng);
 
 impl Rng {
     /// The same seed gives the same numbers.
     pub fn new(seed: u64) -> Rng {
-        Rng(seed ^ 0x9e37_79b9_7f4a_7c15)
+        Rng(fastrand::Rng::with_seed(seed))
     }
     pub fn from_system() -> Rng {
-        let mut b = [0u8; 8];
-        unsafe { libc::getrandom(b.as_mut_ptr() as *mut _, 8, 0) };
-        Rng::new(u64::from_ne_bytes(b))
+        // Without the kernel's there are still time and thread.
+        Rng(getrandom::u64().map_or_else(|_| fastrand::Rng::new(), fastrand::Rng::with_seed))
     }
-    /// splitmix64
+    pub fn u32(&mut self) -> u32 {
+        self.0.u32(..)
+    }
     pub fn u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        self.0.u64(..)
     }
     /// From `min` to `max`, inclusive.
     pub fn range(&mut self, min: u64, max: u64) -> u64 {
-        min + self.u64() % (max - min + 1)
+        self.0.u64(min..=max)
     }
     /// The given percentages of a duration.
-    pub fn jitter(
-        &mut self,
-        d: std::time::Duration,
-        min_pct: u64,
-        max_pct: u64,
-    ) -> std::time::Duration {
+    pub fn jitter(&mut self, d: Duration, min_pct: u64, max_pct: u64) -> Duration {
         let us = d.as_micros() as u64;
-        std::time::Duration::from_micros(self.range(us * min_pct / 100, us * max_pct / 100))
+        Duration::from_micros(self.range(us * min_pct / 100, us * max_pct / 100))
+    }
+    /// `v` reduced by up to `percent` percent.
+    pub fn reduce(&mut self, v: u64, percent: u64) -> u64 {
+        v - self.range(0, v * percent / 100)
     }
 }
