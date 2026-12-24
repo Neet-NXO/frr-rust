@@ -165,6 +165,7 @@ pub const FABRIC: &[Command] = &[
     i("openfabric bfd", "Watch the neighbors with BFD"),
     f("net NET", "Network entity title: area and system id"),
     f("hostname dynamic", "Announce the router's name"),
+    f("topology <ipv4-mgmt|ipv6-unicast|ipv4-multicast|ipv6-multicast|ipv6-mgmt|ipv6-dstsrc> [overload]", "Take part in another topology"),
     f("fabric-tier (0-14)", "Tier in the fabric, 0 for the leaves"),
     f("triggered-csnp-delay (100-10000) [always]", "Milliseconds until databases are compared after a change"),
     f("set-overload-bit", "Tell others not to send traffic through this router"),

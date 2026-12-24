@@ -581,7 +581,7 @@ fn router_line(c: &mut Conf, n: &Node) -> R {
             c.auth[(*k == "domain-password") as usize] = LevelAuth { password: password(t, p)?, snp };
         }
         ["purge-originator"] => c.purge_originator = true,
-        ["topology", t, r @ ..] if !c.fabric => {
+        ["topology", t, r @ ..] => {
             let mt = mt_id(t).ok_or(UNKNOWN)?;
             if mt == MT_STD {
                 return Err("the standard topology cannot be configured".into());
