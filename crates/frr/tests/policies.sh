@@ -166,6 +166,7 @@ up() { # WHAT PATH LABELS: r1 uses this path
     want "$1: EIGRP between r3 and r5" "10.0.35.3 .*e3" vt 5 -c "show ip eigrp neighbor"
     want "$1: path $2" "\* Preference: [0-9]+ +Name: $2 " policy
     want "$1: the policy is active" "Color: 7 .*Status: Active" policy
+    want "$1: the binding SID" "^1111 .*via inet 10.0.14.4" ip -n "$r1" -f mpls route
     want "$1: BGP over the policy" "^10.5.0.0/24 .*encap mpls +$3 .*via 10.0.14.4" ip -n "$r1" route
     want "$1: ping r1-r5" " 0% packet loss" on 1 ping -c1 -W1 -I 10.1.0.1 10.5.0.1
     want "$1: NHRP" "10.255.0.5 .*10.5.0.1" vt 1 -c "show ip nhrp cache"
@@ -175,7 +176,6 @@ up start links "[0-9]+"
 if [ "$(vt 1 -c "show sr-te policy detail" | grep -c Preference)" != 2 ]; then echo "FAILED: two paths"; fail=1; fi
 # Only by r4: r2 would not know the way.
 want "the longer way" "10.0.14.4" ip -n "$r1" route get 10.5.0.1 from 10.1.0.1
-want "the binding SID" "^1111 .*via inet 10.0.14.4" ip -n "$r1" -f mpls route
 
 # The link that a segment stands for is gone. r4 sends the rest by r1 and r2. 21003 is
 # r3 in the block of r4.
