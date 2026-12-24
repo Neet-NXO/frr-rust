@@ -639,3 +639,120 @@ fn join_source(s: &socket2::Socket, ifindex: u32, g: std::net::IpAddr, src: std:
     // MCAST_JOIN_SOURCE_GROUP
     sys::setopt(s, if g.is_ipv6() { 41 } else { 0 }, 46, &r[..]).unwrap();
 }
+
+const ANY: &str = "10.255.0.9";
+
+/// Both have VXLAN tunnels that start at the same address.
+#[test]
+fn vxlan() {
+    use rib_api::*;
+    if !supported() {
+        return;
+    }
+    let n = net(false);
+    let far = Ns::new("far");
+    let guest = Ns::new("guest");
+    far.sh("ip addr add 10.255.0.3/32 dev lo; ip link add br0 type bridge; ip link set br0 up");
+    link((&far, "h0", ""), (&guest, "eth0", "10.0.0.33/24"));
+    far.sh("ip link set h0 master br0; ip link add vx100 type vxlan id 100 dstport 4789 local 10.255.0.3 remote 10.255.0.9 learning; ip link set vx100 master br0; ip link set vx100 up");
+    for (i, r) in n.r.iter().enumerate() {
+        let (net, own) = (i + 1, format!("10.255.0.{}", i + 1));
+        link((&far, &format!("up{i}"), &format!("10.2.{net}.3/24")), (r, "net0", &format!("10.2.{net}.1/24")));
+        r.sh(&format!("ip addr add {own}/32 dev lo; ip route add 10.255.0.3/32 via 10.2.{net}.3; ip link add vx100 type vxlan id 100 dstport 4789 local {own} remote 10.255.0.3; ip link set vx100 master br0; ip link set vx100 up"));
+    }
+    let towards = |i: usize| drop(far.sh(&format!("ip route replace {ANY}/32 via 10.2.{}.1", i + 1)));
+    let local = |i: usize| {
+        let t = n.r[i].ip("-d link show vx100");
+        t.split(" local ").nth(1).unwrap().split(' ').next().unwrap().to_string()
+    };
+    let has = |i: usize| n.r[i].ip("addr show dev lo").contains(&format!("{ANY}/32"));
+    towards(0);
+    let h = start(&n, &format!("vxlan anycast-address {ANY}"));
+    n.together(&h);
+    eventually("the common address", 10, || (0..2).all(|i| local(i) == ANY && has(i)));
+    assert!(show(&h[0]).contains("shared address 10.255.0.9; own: vx100 10.255.0.1"), "{}", show(&h[0]));
+
+    let closed = |i: usize| n.nft(i).lines().any(|l| l.contains("iifname \"peer0\"") && l.contains("vx100") && l.contains("bond1"));
+    eventually("tunnels are closed for the other router", 10, || closed(0) && closed(1));
+    // Everybody gets everything once, whichever router the tunnel ends at.
+    for i in [0, 1] {
+        towards(i);
+        let s = send(&guest, "eth0", 1, [2, 7, 0, 0, 0, 1], BROADCAST, 5);
+        let r = [receive(&n.host, "bond0", 1), receive(&n.o[0], "eth0", 1), receive(&n.o[1], "eth0", 1)];
+        let back = receive(&guest, "eth0", 1);
+        wait(200);
+        r.iter().for_each(|r| once("from the tunnel", &s, r, 0, || wait(500)));
+        assert_eq!(back.count(), 0, "it came back through the tunnel");
+        drop((s, back));
+        for (what, ns, dev) in [("the common host", &n.host, "bond0"), ("a host with one port", &n.o[i], "eth0")] {
+            let s = send(ns, dev, 2, [2, 7, 0, 0, 0, 2 + i as u8], BROADCAST, 5);
+            let r = receive(&guest, "eth0", 2);
+            wait(200);
+            once(what, &s, &r, 0, || wait(500));
+        }
+    }
+
+    // What EVPN gets to know, and what it says.
+    let clients: Vec<_> = h.iter().map(|h| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = h.services.get::<dyn RibService>().unwrap().connect(Proto::Bgp, Box::new(move |e| drop(tx.send(e)))).unwrap();
+        c.subscribe(Subscription { evpn: true, ..Default::default() }).unwrap();
+        (c, rx)
+    }).collect();
+    let hosts: [std::cell::RefCell<BTreeMap<Mac, u32>>; 2] = Default::default();
+    let vtep: [std::cell::Cell<Option<std::net::IpAddr>>; 2] = Default::default();
+    let hear = || for i in 0..2 {
+        for e in clients[i].1.try_iter() {
+            match e {
+                RibEvent::LocalMac(m) if m.ip.is_none() => drop(hosts[i].borrow_mut().insert(m.mac, m.seq)),
+                RibEvent::LocalMacGone { mac, ip: None, .. } => drop(hosts[i].borrow_mut().remove(&mac)),
+                RibEvent::Vni(v) => vtep[i].set(v.local_vtep),
+                _ => {}
+            }
+        }
+    };
+    let (common, single) = ([2, 8, 0, 0, 0, 1], [2, 8, 0, 0, 0, 2]);
+    let speak = |ns: &Ns, i: &str, mac: [u8; 6]| {
+        sock(ns, i).write(&[&BROADCAST[..], &mac, &TYPE.to_be_bytes(), &[9; 50]].concat()).unwrap();
+    };
+    speak(&n.host, "bond0", common);
+    speak(&n.o[0], "eth0", single);
+    eventually("both announce all hosts", 10, || {
+        hear();
+        hosts.iter().all(|h| h.borrow().contains_key(&common) && h.borrow().contains_key(&single)) && vtep.iter().all(|v| v.get() == ANY.parse().ok())
+    });
+    // But not each other's own address.
+    for i in [0, 1] {
+        let own: Vec<u8> = n.r[1 - i].ip("-o link show br0").split("link/ether ").nth(1).unwrap()[..17].split(':').map(|b| u8::from_str_radix(b, 16).unwrap()).collect();
+        assert!(!hosts[i].borrow().contains_key(&own[..]), "{own:?} {:?}", hosts[i]);
+    }
+    // It moves away.
+    let to = RemoteMac { dest: MacDest::Vtep("10.255.0.3".parse().unwrap()), flags: MacFlags::default(), seq: 5 };
+    clients.iter().for_each(|c| c.0.set_remote_mac(100, common, None, Some(to)).unwrap());
+    let on = |i: usize, dev: &str| n.fdb(i, "02:08:00:00:00:01").lines().any(|l| l.contains(&format!("dev {dev} ")) && !l.contains("vlan 1 "));
+    eventually("behind the tunnel", 10, || (0..2).all(|i| on(i, "vx100")));
+    wait(2000);
+    hear();
+    assert!((0..2).all(|i| on(i, "vx100") && !hosts[i].borrow().contains_key(&common)), "{}{}", n.fdb(0, "02:08:00:00:00:01"), n.fdb(1, "02:08:00:00:00:01"));
+    // And comes back, to one of the two.
+    speak(&n.o[1], "eth0", common);
+    eventually("it is ours again", 10, || {
+        hear();
+        on(1, "one0") && on(0, "peer0") && hosts.iter().all(|h| h.borrow().get(&common).is_some_and(|s| *s >= 6))
+    });
+    drop(clients);
+
+    // Without the peer link only the primary has the common address.
+    let first = if show(&h[0]).contains("This router: primary") { 0 } else { 1 };
+    n.r[0].ip("link set peer0 down");
+    let own = |i: usize| format!("10.255.0.{}", i + 1);
+    eventually("the secondary has its own", 20, || local(1 - first) == own(1 - first) && !has(1 - first));
+    assert!(local(first) == ANY && has(first));
+    n.r[0].ip("link set peer0 up");
+    n.together(&h);
+    eventually("the common address again", 10, || (0..2).all(|i| local(i) == ANY && has(i)));
+    h[0].conf("mlag\n no vxlan anycast-address\nexit");
+    eventually("its own", 20, || local(0) == own(0) && !has(0) && show(&h[1]).contains("anycast-address differs"));
+    drop(h);
+    assert!((0..2).all(|i| local(i) == own(i) && !has(i)));
+}
