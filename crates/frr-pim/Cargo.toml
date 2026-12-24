@@ -17,6 +17,7 @@ bfd-api = { path = "../bfd-api" }
 module-api = { path = "../module-api" }
 proto-rt = { path = "../proto-rt" }
 filter = { path = "../filter" }
+prost = "0.14"
 serde_json = { version = "1", features = ["preserve_order"] }
 libc = "0.2"
 

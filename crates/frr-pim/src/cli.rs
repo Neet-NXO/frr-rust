@@ -201,7 +201,8 @@ fn gm(c: &mut IfConfig, v6: bool, no: bool, w: &[&str]) -> Result {
             m.version = (n != max).then_some(n);
         }
         ["query-interval", w @ ..] => return value(&mut m.query_interval, 125, no, w, 1, 65535),
-        ["query-max-response-time", w @ ..] => return value(&mut m.max_response, 100, no, w, 1, 65535),
+        // The other name is FRR's, too; both count tenths of seconds.
+        ["query-max-response-time" | "query-max-response-time-dsec", w @ ..] => return value(&mut m.max_response, 100, no, w, 1, 65535),
         ["last-member-query-interval", w @ ..] => return value(&mut m.last_member_interval, 10, no, w, 1, 65535),
         ["last-member-query-count", w @ ..] => return optional(&mut m.last_member_count, no, w, 1, 255),
         ["robustness", w @ ..] => return value(&mut m.robustness, 2, no, w, 1, 255),
@@ -286,6 +287,15 @@ fn router(c: &mut Config, v6: bool, no: bool, w: &[&str]) -> Result {
         ["ssmpingd", w @ ..] => {
             let a = source(v6, w)?.unwrap_or(if v6 { IpAddr::from([0u16; 8]) } else { IpAddr::from([0u8; 4]) });
             return member(&mut c.ssmpingd, no, a);
+        }
+        ["mlag", ..] if no && !v6 => c.mlag = None,
+        ["mlag", peerlink, "role", role, "state", state @ ("up" | "down"), "addr", a] if !v6 => {
+            let role = match *role {
+                "primary" => Role::Primary,
+                "secondary" => Role::Secondary,
+                _ => return Err("the role is primary or secondary".into()),
+            };
+            c.mlag = Some(MlagConfig { peerlink: peerlink.to_string(), role, up: *state == "up", addr: addr(false, a)? });
         }
         ["rpf-lookup-mode", w @ ..] => {
             let (mode, w) = match w {
@@ -491,13 +501,39 @@ fn vrf_line(c: &mut Config, no: bool, w: &[&str]) -> Result {
         ["mroute", p, hop, rest @ ..] => {
             let p = prefix(false, p)?;
             let hop = hop.parse().map_or_else(|_| MribHop::Interface(hop.to_string()), MribHop::Gateway);
-            let (mut distance, mut metric) = (1, 0);
-            match rest {
-                [] => {}
-                [d] => distance = num(d, 1, 255)?,
-                ["metric", m] => metric = num(m, 0, u32::MAX)?,
-                [d, "metric", m] | ["metric", m, d] => (distance, metric) = (num(d, 1, 255)?, num(m, 0, u32::MAX)?),
-                _ => return Err(CmdError::Unknown),
+            let mut via = MribVia::default();
+            let mut rest = rest;
+            while !rest.is_empty() {
+                rest = match (rest, &mut via.bfd) {
+                    (["metric", m, r @ ..], _) => {
+                        via.metric = num(m, 0, u32::MAX)?;
+                        r
+                    }
+                    (["bfd", r @ ..], b) => {
+                        b.get_or_insert_default();
+                        r
+                    }
+                    (["multi-hop", r @ ..], Some(b)) => {
+                        b.multihop = true;
+                        r
+                    }
+                    (["source", a, r @ ..], Some(b)) => {
+                        b.source = Some(addr(false, a)?);
+                        r
+                    }
+                    (["profile", p, r @ ..], Some(b)) => {
+                        b.profile = Some(p.to_string());
+                        r
+                    }
+                    ([d, r @ ..], _) if d.bytes().all(|c| c.is_ascii_digit()) => {
+                        via.distance = num(d, 1, 255)?;
+                        r
+                    }
+                    _ => return Err(CmdError::Unknown),
+                };
+            }
+            if via.bfd.is_some() && matches!(hop, MribHop::Interface(_)) {
+                return Err("BFD needs a gateway".into());
             }
             if no {
                 if let Some(e) = c.mrib.get_mut(&p) {
@@ -507,7 +543,7 @@ fn vrf_line(c: &mut Config, no: bool, w: &[&str]) -> Result {
                     }
                 }
             } else {
-                c.mrib.entry(p).or_default().insert(hop, (distance, metric));
+                c.mrib.entry(p).or_default().insert(hop, via);
             }
             Ok(())
         }
@@ -556,6 +592,9 @@ impl Conf {
             _ if is_global(&w) => router(self.vrfs.entry("default".into()).or_default(), v6, no, &w).map(|_| Changed::AllVrfs),
             _ => {
                 let v = vrf_of(l);
+                if w[0] == "mlag" && v != "default" {
+                    return Err("VXLAN tunnels end in the default VRF only".into());
+                }
                 router(self.vrfs.entry(v.into()).or_default(), v6, no, &w).map(|_| Changed::Vrf(v.into()))
             }
         }
@@ -579,17 +618,26 @@ impl Conf {
                 let _ = writeln!(t, "{ind}{} watermark-warn {w}", if v6 { "ipv6 mld" } else { "ip igmp" });
             }
             for (p, hops) in &c.mrib {
-                for (h, (distance, metric)) in hops {
+                for (h, via) in hops {
                     let h = match h {
                         MribHop::Gateway(a) => a.to_string(),
                         MribHop::Interface(i) => i.clone(),
                     };
                     let _ = write!(t, "{ind}ip mroute {p} {h}");
-                    if *distance != 1 {
-                        let _ = write!(t, " {distance}");
+                    if via.distance != 1 {
+                        let _ = write!(t, " {}", via.distance);
                     }
-                    if *metric != 0 {
-                        let _ = write!(t, " metric {metric}");
+                    if via.metric != 0 {
+                        let _ = write!(t, " metric {}", via.metric);
+                    }
+                    if let Some(b) = &via.bfd {
+                        t.push_str(if b.multihop { " bfd multi-hop" } else { " bfd" });
+                        if let Some(a) = b.source {
+                            let _ = write!(t, " source {a}");
+                        }
+                        if let Some(p) = &b.profile {
+                            let _ = write!(t, " profile {p}");
+                        }
                     }
                     t.push('\n');
                 }
@@ -742,6 +790,9 @@ fn interface_text(c: &IfConfig, v6: bool) -> String {
 fn router_text(c: &Config, v6: bool) -> String {
     let mut s = String::new();
     macro_rules! line { ($($t:tt)*) => {{ let _ = writeln!(s, " {}", format_args!($($t)*)); }}; }
+    if let Some(m) = &c.mlag {
+        line!("mlag {} role {} state {} addr {}", m.peerlink, m.role.name().to_lowercase(), if m.up { "up" } else { "down" }, m.addr);
+    }
     let m = &c.msdp;
     for (a, p) in &m.peers {
         if let Some(l) = p.source {
@@ -920,11 +971,12 @@ debug igmp packets
 debug pim nht detail
 ip igmp watermark-warn 60
 ip mroute 10.0.0.0/8 192.0.2.1
+ip mroute 10.0.0.0/8 192.0.2.3 5 metric 7 bfd multi-hop source 10.0.0.1 profile fast
 ip mroute 10.0.0.0/8 eth3 5 metric 7
 !
 vrf red
  ip igmp watermark-warn 70
- ip mroute 11.0.0.0/8 192.0.2.2 20
+ ip mroute 11.0.0.0/8 192.0.2.2 20 bfd
 exit-vrf
 !
 interface eth0
@@ -974,6 +1026,7 @@ interface eth1
 exit
 !
 router pim
+ mlag eth1 role primary state up addr 10.0.0.1
  msdp peer 10.0.0.9 source 10.0.0.1 as 65000
  msdp peer 10.0.0.9 password secret
  msdp peer 10.0.0.9 sa-filter IN in
@@ -1095,6 +1148,17 @@ interface x
             "ip igmp version 1: '1' is not a number from 2 to 3",
             "ip igmp join-group 10.0.0.1: 10.0.0.1 is not a multicast group",
             "ipv6 pim: Unknown command",
+        ]);
+    }
+
+    #[test]
+    fn mistakes_with_bfd_and_mlag() {
+        let (_, e) = load(false, "ip mroute 10.0.0.0/8 eth0 bfd\nip mroute 10.0.0.0/8 192.0.2.1 source 10.0.0.1\nip pim mlag eth0 role first state up addr 1.1.1.1\nrouter pim vrf red\n mlag eth0 role primary state up addr 1.1.1.1\n");
+        assert_eq!(e, [
+            "ip mroute 10.0.0.0/8 eth0 bfd: BFD needs a gateway",
+            "ip mroute 10.0.0.0/8 192.0.2.1 source 10.0.0.1: Unknown command",
+            "ip pim mlag eth0 role first state up addr 1.1.1.1: the role is primary or secondary",
+            "mlag eth0 role primary state up addr 1.1.1.1: VXLAN tunnels end in the default VRF only",
         ]);
     }
 

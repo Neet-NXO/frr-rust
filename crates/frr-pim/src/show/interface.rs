@@ -332,7 +332,7 @@ pub fn multicast(v: &View, _: &[&str], o: &mut Out) {
     let k = v.kern.as_ref().map(|k| k.borrow());
     let (m, p) = k.as_ref().map_or((-1, -1), |k| k.descriptors());
     let since = v.e.active().map(|x| x.since).min();
-    out!(o, "Router MLAG Role: {}", "NONE");
+    out!(o, "Router MLAG Role: {}", k.as_ref().map_or(Role::None, |k| k.shared.mlag.borrow().role()).name());
     out!(o, "Mroute socket descriptor: {m}({})\nPIM Register socket descriptor: {p}({})", v.name, v.name);
     out!(o, "Mroute socket uptime: {}\n", since.map_or("--:--:--".into(), |t| v.ago(t)));
     out!(o, "Maximum highest VifIndex: {}\n", MAX_VIFS - 1);
@@ -377,24 +377,31 @@ pub fn ssmpingd(v: &View, _: &[&str], o: &mut Out) {
     }
 }
 
-/// FRR hears about the other switch of a pair from a separate daemon (mlagd) that
-/// is not part of it. There is none here, which is what FRR shows without it, too.
-pub fn mlag_summary(_: &View, _: &[&str], o: &mut Out) {
+/// What the daemon says about the other router of a pair, see `crate::mlag`.
+pub fn mlag_summary(v: &View, _: &[&str], o: &mut Out) {
+    let none = crate::mlag::Daemon::new(Default::default());
+    let k = v.kern.as_ref().map(|k| k.borrow().shared.clone());
+    let link = k.as_ref().map(|s| s.mlag.borrow());
+    let m = link.as_deref().unwrap_or(&none);
+    let p = m.pair().unwrap_or_default();
+    let (role, local, anycast) = (p.role.name(), p.local.unwrap_or(v.e.any()), m.anycast());
+    let s = &m.stats;
     if let Some(j) = &mut o.json {
         *j = obj(json!({
-            "mlagConnUp": false, "mlagPeerConnUp": false, "mlagPeerZebraUp": false, "mlagRole": "NONE",
-            "localVtepIp": "0.0.0.0", "anycastVtepIp": "0.0.0.0", "peerlinkRif": "",
+            "mlagConnUp": m.connected(), "mlagPeerConnUp": p.peer, "mlagPeerZebraUp": p.peer_frr, "mlagRole": role,
+            "localVtepIp": local, "anycastVtepIp": anycast, "peerlinkRif": p.peerlink,
             "connStats": {
-                "mlagConnFlaps": 0, "mlagPeerConnFlaps": 0, "mlagPeerZebraFlaps": 0,
-                "mrouteAddRx": 0, "mrouteAddTx": 0, "mrouteDelRx": 0, "mrouteDelTx": 0,
-                "mlagStatusUpdates": 0, "peerZebraStatusUpdates": 0, "pimStatusUpdates": 0, "vxlanUpdates": 0,
+                "mlagConnFlaps": s.conn_downs, "mlagPeerConnFlaps": s.peer_downs, "mlagPeerZebraFlaps": s.peer_frr_downs,
+                "mrouteAddRx": s.add_rx, "mrouteAddTx": s.add_tx, "mrouteDelRx": s.del_rx, "mrouteDelTx": s.del_tx,
+                "mlagStatusUpdates": s.status, "peerZebraStatusUpdates": s.peer_frr, "pimStatusUpdates": 0, "vxlanUpdates": s.vxlan,
             },
         }));
         return;
     }
-    out!(o, "MLAG daemon connection: down\nMLAG peer state: down\nZebra peer state: down");
-    out!(o, "MLAG role: NONE\nLocal VTEP IP: 0.0.0.0\nAnycast VTEP IP: 0.0.0.0\nPeerlink: ");
-    out!(o, "Session flaps: mlagd: 0 mlag-peer: 0 zebra-peer: 0\nMessage Statistics:");
-    out!(o, "  mroute adds: rx: 0, tx: 0\n  mroute dels: rx: 0, tx: 0\n  peer zebra status updates: 0");
-    out!(o, "  PIM status updates: 0\n  VxLAN updates: 0");
+    let up = |b| if b { "up" } else { "down" };
+    out!(o, "MLAG daemon connection: {}\nMLAG peer state: {}\nZebra peer state: {}", up(m.connected()), up(p.peer), up(p.peer_frr));
+    out!(o, "MLAG role: {role}\nLocal VTEP IP: {local}\nAnycast VTEP IP: {anycast}\nPeerlink: {}", p.peerlink);
+    out!(o, "Session flaps: mlagd: {} mlag-peer: {} zebra-peer: {}\nMessage Statistics:", s.conn_downs, s.peer_downs, s.peer_frr_downs);
+    out!(o, "  mroute adds: rx: {}, tx: {}\n  mroute dels: rx: {}, tx: {}\n  peer zebra status updates: {}", s.add_rx, s.add_tx, s.del_rx, s.del_tx, s.peer_frr);
+    out!(o, "  PIM status updates: 0\n  VxLAN updates: {}", s.vxlan);
 }

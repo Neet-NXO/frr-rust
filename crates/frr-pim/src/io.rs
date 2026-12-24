@@ -2,7 +2,7 @@
 //! BFD that all VRFs share.
 
 use crate::debug::Debug;
-use crate::engine::{vifs, BfdConfig, Counters, Io, SendTo, VifSet, REG_VIF};
+use crate::engine::{vifs, BfdConfig, Counters, Io, Path, SendTo, VifSet, REG_VIF};
 use crate::kernel::{self, MRoute};
 use crate::wire::{gm, pim};
 use bfd_api::{BfdClient, SessionKey, SessionParams};
@@ -28,15 +28,16 @@ pub struct Shared {
     pub v6: bool,
     pub rib: Arc<dyn RibClient>,
     pub bfd: RefCell<BfdLink>,
+    pub mlag: RefCell<crate::mlag::Daemon>,
     pub debug: Cell<Debug>,
     next: Cell<u64>,
 }
 
 impl Shared {
     pub fn new(v6: bool, rib: Arc<dyn RibClient>) -> Shared {
-        Shared { v6, rib, bfd: RefCell::default(), debug: Cell::default(), next: Cell::new(1) }
+        Shared { v6, rib, bfd: RefCell::default(), mlag: RefCell::new(crate::mlag::Daemon::new(crate::mlag::SOCKET.into())), debug: Cell::default(), next: Cell::new(1) }
     }
-    fn token(&self) -> u64 {
+    pub fn token(&self) -> u64 {
         self.next.replace(self.next.get() + 1)
     }
 }
@@ -46,33 +47,36 @@ impl Shared {
 pub struct BfdLink {
     client: Option<Box<dyn BfdClient>>,
     sessions: HashMap<SessionKey, SessionParams>,
+    /// Those for gateways of static routes. A gateway can be a neighbor, too, for which
+    /// there can be other parameters: they win.
+    paths: HashMap<SessionKey, SessionParams>,
 }
 
 impl BfdLink {
     pub fn connect(&mut self, c: Option<Box<dyn BfdClient>>) {
         self.client = c;
         if let Some(c) = &self.client {
-            for (k, p) in &self.sessions {
+            for (k, p) in self.paths.iter().chain(&self.sessions) {
                 let _ = c.register(*k, p.clone());
             }
         }
     }
-    fn set(&mut self, k: SessionKey, p: Option<SessionParams>) {
+    fn set(&mut self, path: bool, k: SessionKey, p: Option<SessionParams>) {
+        let wanted = |l: &BfdLink| l.sessions.get(&k).or(l.paths.get(&k)).cloned();
+        let old = wanted(self);
+        let list = if path { &mut self.paths } else { &mut self.sessions };
         match p {
-            Some(p) => {
-                if let Some(c) = &self.client {
-                    let _ = c.register(k, p.clone());
-                }
-                self.sessions.insert(k, p);
-            }
-            None => {
-                if self.sessions.remove(&k).is_some() {
-                    if let Some(c) = &self.client {
-                        let _ = c.deregister(&k);
-                    }
-                }
-            }
+            Some(p) => drop(list.insert(k, p)),
+            None => drop(list.remove(&k)),
         }
+        let new = wanted(self);
+        let Some(c) = &self.client else { return };
+        let _ = match new {
+            // A second user wants to hear the state, although nothing else is new.
+            Some(p) => c.register(k, p),
+            None if old.is_some() => c.deregister(&k),
+            None => Ok(()),
+        };
     }
 }
 
@@ -622,7 +626,23 @@ impl Io for IoRef {
             }
             p
         });
-        k.shared.bfd.borrow_mut().set(key, params);
+        k.shared.bfd.borrow_mut().set(false, key, params);
+    }
+
+    fn bfd_path(&mut self, p: &Path, profile: Option<&str>, on: bool) {
+        let k = self.0.borrow();
+        let multihop = p.ifindex == 0;
+        let key = if multihop { SessionKey::multihop(p.gateway, p.local, k.vrf) } else { SessionKey::single_hop(p.gateway, p.ifindex, k.vrf).local(p.local) };
+        let params = on.then(|| SessionParams { profile: profile.map(String::from), min_ttl: multihop.then_some(1), ..Default::default() });
+        k.shared.bfd.borrow_mut().set(true, key, params);
+    }
+
+    fn mlag(&mut self, source: IpAddr, group: IpAddr, entry: Option<(u32, bool)>) {
+        let k = self.0.borrow();
+        if k.debug(Debug::MLAG) {
+            debug!("MLAG entry ({source},{group}): {}", entry.map_or("gone".into(), |(c, df)| format!("cost {c}, {}", if df { "forwarder" } else { "not forwarder" })));
+        }
+        k.shared.mlag.borrow_mut().send(&k.vrf_name, k.vrf.0, source, group, entry);
     }
 }
 

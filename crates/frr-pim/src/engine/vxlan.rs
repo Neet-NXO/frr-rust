@@ -5,7 +5,7 @@
 use super::*;
 
 /// The device where packets for the tunnels are taken off.
-const DEVICE: &str = "ipmr-lo";
+pub(super) const DEVICE: &str = "ipmr-lo";
 /// Null-Registers sent at the shorter interval, so that the RP learns at once.
 const BURST: u8 = 10;
 const SHORT: Ms = 1_000;
@@ -18,7 +18,7 @@ pub struct Tunnel {
     pub iif: Option<u8>,
     pub oif: Option<u8>,
     burst: u8,
-    at: Ms,
+    pub(super) at: Ms,
 }
 
 impl Engine {
@@ -76,7 +76,7 @@ impl Engine {
                     }
                 }
             } else {
-                let iif = self.active().find(|v| v.is_mine(s)).map(|v| v.vif);
+                let iif = self.mlag_origin(s, g).or_else(|| self.active().find(|v| v.is_mine(s)).map(|v| v.vif));
                 self.vxlan.get_mut(&(s, g)).expect("listed").iif = iif;
             }
         }
