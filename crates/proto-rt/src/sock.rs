@@ -198,7 +198,7 @@ impl Sock {
     pub fn device(mut self, name: &str) -> io::Result<Sock> {
         self.s
             .bind_device(Some(name.as_bytes()).filter(|n| !n.is_empty()))?;
-        if !name.is_empty() && !self.v6 {
+        if !name.is_empty() {
             self.device = rustix::net::netdevice::name_to_index(&self.s, name)?;
         }
         Ok(self)
@@ -303,7 +303,8 @@ impl Sock {
     pub fn join_in(&self, group: IpAddr, ifindex: u32, vrf: u32) -> io::Result<()> {
         self.join_on(group, ifindex)?;
         // It stays there until the socket is closed.
-        if vrf != 0 && vrf != ifindex && group.is_ipv4() && vrfs_hide_interfaces() { self.join_on(group, vrf) } else { Ok(()) }
+        let hidden = if self.v6 { vrfs_are_new() } else { vrfs_hide_interfaces() };
+        if hidden && vrf != 0 && vrf != ifindex { self.join_on(group, vrf) } else { Ok(()) }
     }
     fn join_on(&self, group: IpAddr, ifindex: u32) -> io::Result<()> {
         let r = match group {

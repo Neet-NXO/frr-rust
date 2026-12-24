@@ -1,7 +1,7 @@
 //! Raw sockets, one for each interface. Being bound to the interface also puts
 //! them into its VRF, if the kernel is not too old for that.
 
-use module_api::kernel::vrfs_hide_interfaces;
+use module_api::kernel::{vrfs_are_new, vrfs_hide_interfaces};
 use proto_rt::sock::{setopt, strip_ipv4};
 use proto_rt::{SendOpt, Sock};
 use socket2::{Domain, Protocol, SockFilter, Socket, Type};
@@ -42,7 +42,8 @@ impl OspfSocket {
     /// `vrf`: the device of the VRF that the interface is in, 0 for the default.
     pub fn open(v6: bool, name: &str, ifindex: u32, vrf: u32) -> io::Result<OspfSocket> {
         // Then it gets the packets of other interfaces as well, see `recv`.
-        let bind = v6 || vrf == 0 || !vrfs_hide_interfaces();
+        let hidden = if v6 { vrfs_are_new() } else { vrfs_hide_interfaces() };
+        let bind = vrf == 0 || !hidden;
         let sock = Sock::raw(v6, OSPF)?.control_traffic()?;
         let sock = if bind { sock.device(name)? } else { sock };
         let s = sock.socket();

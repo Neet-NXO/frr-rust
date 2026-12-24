@@ -116,7 +116,8 @@ pub fn vrfs_hide_interfaces() -> bool {
 
 /// Up to Linux 4.20, an IPv6 packet for a link-local address or a group belongs to the
 /// interface only. A socket that is bound to the VRF does not get it, one that is not bound
-/// does. Also, only one can listen on a port, bound or not.
+/// does. The kernel of CentOS 8 is in between: there the group has to be joined on the VRF's
+/// device as well. Also, only one can listen on a port, bound or not.
 pub fn vrfs_are_new() -> bool {
     version() < (5, 0) && has_vrfs()
 }

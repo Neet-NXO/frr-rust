@@ -235,6 +235,9 @@ fn in_a_vrf() {
     assert!(b.ip("route show table 10").contains("10.9.3.0/24") && !has(&b, "10.9.3.0/24"));
     assert_eq!(h.show("show ip rip"), "% RIP instance not found\n");
     assert!(h.show("show ip rip vrf RED").contains("10.9.3.0/24"));
+    // Without having been asked for it.
+    c.ip("addr add 2001:db8:4::1/64 dev stub nodad");
+    eventually("a new network", 15, || b.ip("-6 route show table 10").contains("2001:db8:4::/64"));
     // The VRF goes and returns.
     b.ip("link del RED");
     eventually("disabled", 3, || {
