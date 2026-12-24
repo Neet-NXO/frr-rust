@@ -19,7 +19,10 @@
 | VRF（VRF 设备和 l3mdev 规则） | 4.8 | `vrf NAME`、所有语句和 `show`、`clear` 里的 `vrf NAME`、`nexthop-vrf`、`import vrf`、`match source-vrf`。`vrf default` 仍可用 |
 | MPLS（模块 `mpls_router`、`mpls_iptunnel`） | 4.3 | `mpls ...`（含 LDP）、静态路由的 `label`、OSPF 和 IS-IS 的 `segment-routing`、TI-LFA、SR policy、BGP 的 labeled-unicast 地址族、`label vpn`、`nexthop vpn`；SRv6 也没有时还有 `import vpn`、`export vpn`、`rd vpn`、`rt vpn`。`address-family ipv4 vpn` 保留，路由反射器不需要内核支持 |
 | SRv6（seg6 封装与 seg6local） | 4.14 | `segment-routing srv6`、`sid ...`、静态路由的 `segments` |
+| SRv6 微段（uSID） | 6.1 | locator 的 `behavior usid`、`format usid-*` |
+| SRv6 段解封 IPv4（End.DT4、End.DT46） | 5.11、5.14 | `uDT4`、`uDT46`、`sid vpn per-vrf export`、`behavior dt46` |
 | EVPN VXLAN（邻居表和网桥接受外部学到的地址） | 4.18 | `evpn ...`、`vni`、`advertise-all-vni` 等、`show evpn`。`address-family l2vpn evpn` 保留，可作路由反射器 |
+| EVPN 多归属（网桥的下一跳组、FDB 活动通知） | 5.9 | `evpn mh ...`、`show evpn es`、`es-evi`、`l2-nh`。其他路由器的多归属主机仍可到达，固定走其中一个 VTEP |
 | IPv4 路由使用 IPv6 下一跳 | 5.2 | `neighbor X capability extended-nexthop`；BGP 也不再向接口邻居通告这一能力，因此只能交换 IPv6 路由，IPv4 需要有地址的邻居 |
 | 策略路由按协议和端口匹配 | 4.17 | `pbr-map` 的 `match ip-protocol`、`src-port`、`dst-port` |
 
@@ -30,8 +33,8 @@
 | 功能 | 主线内核 | 没有时 |
 |---|---|---|
 | 下一跳对象（nexthop object） | 5.3 | 每条路由自带下一跳。IPv4 用原子替换。IPv6 不用 `NLM_F_REPLACE`：旧内核替换多下一跳路由时，有的只换掉其中一个，有的会损坏链表；改为用 20、21 两个度量值轮换，先加新路由再逐个删除旧的下一跳，任何时刻内核里至少有一条。下一跳变化时要重写所有使用它的路由，路由多时比新内核慢 |
-| 网桥的下一跳组 | 5.8 | EVPN 多归属的远端主机固定走其中一个 VTEP，不做负载均衡 |
-| 接口 protodown | 4.1，且要驱动支持 | 直接关闭接口 |
+| 端口的备用下一跳（`backup_nhid`） | 6.6 | 与 `evpn mh redirect-off` 相同：端口断开后逐个主机改走隧道 |
+| 接口 protodown | 4.1，且要驱动支持 | 直接关闭接口；重新启用时补回随之消失的 IPv6 地址 |
 | IPv6 路由的下一跳权重 | 4.16 | 内核忽略权重，平均分担 |
 | IPv6 路由的 `onlink` | 4.16 | 网关不在直连网段时内核拒绝，路由标为 `r`，日志有原因 |
 | 策略路由匹配 DSCP | 6.14 | IPv4 用 TOS 匹配 0–7，其余报错；规则写入后会读回核对，核对不上就删除，不会匹配到其他报文 |
@@ -47,7 +50,7 @@
 
 ## 怎样测试
 
-`FRR_TEST_LACKS` 让程序把一些功能当作没有，只用于测试，用逗号分隔：`vrf`、`mpls`、`srv6`、`evpn`、`via6`、`rule-ports`、`nexthop-objects`、`encap`、`namespaces`。
+`FRR_TEST_LACKS` 让程序把一些功能当作没有，只用于测试，用逗号分隔：`vrf`、`mpls`、`srv6`、`evpn`、`via6`、`rule-ports`、`nexthop-objects`、`encap`、`namespaces`，以及 `usid`、`segments-v4`、`evpn-mh`。`nothing` 表示不检测，全部当作具备，例如 `tools/commands.py` 统计命令覆盖率时。
 
 ```sh
 FRR_TEST_LACKS=nexthop-objects cargo test -p zebra --test system

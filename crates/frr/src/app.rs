@@ -168,7 +168,8 @@ pub fn main(modules: impl Fn(&Args) -> Vec<Box<dyn Module>>, services: &'static 
     }
     // The others are told.
     if a.child.is_none() {
-        module_api::kernel::declare(zebra::probe::missing());
+        let all = std::env::var(module_api::kernel::TEST_LACKS).is_ok_and(|v| v == "nothing");
+        module_api::kernel::declare(if all { vec![] } else { zebra::probe::missing() });
     }
     if a.check {
         return check_file(&a.config);

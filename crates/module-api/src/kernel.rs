@@ -66,7 +66,7 @@ impl Feature {
 
 /// Passes the names of missing features to child processes, separated by commas.
 pub const LACKS: &str = "FRR_LACKS";
-/// For tests: features to be taken for missing.
+/// For tests: features to be taken for missing; `nothing`: none is, whatever the kernel says.
 pub const TEST_LACKS: &str = "FRR_TEST_LACKS";
 
 static MISSING: OnceLock<BTreeSet<Feature>> = OnceLock::new();
