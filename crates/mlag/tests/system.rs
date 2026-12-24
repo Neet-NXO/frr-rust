@@ -241,11 +241,18 @@ fn common_gateway() {
     if !supported() {
         return;
     }
-    let n = net(false);
+    gateway(false);
+    gateway(true);
+}
+
+fn gateway(vlan: bool) {
+    let n = net(vlan);
+    let svi = if vlan { "br0.10" } else { "br0" };
     for r in &n.r {
-        r.sh("ip link set br0 down; ip link set br0 address 02:00:5e:00:00:fe; ip link set br0 up; ip addr flush dev br0; ip addr add 10.0.0.254/24 dev br0");
+        r.sh("ip link set br0 down; ip link set br0 address 02:00:5e:00:00:fe; ip link set br0 up");
+        r.sh(&format!("ip link set {svi} address 02:00:5e:00:00:fe; ip link set {svi} up; ip addr flush dev {svi}; ip addr add 10.0.0.254/24 dev {svi}"));
         if has_ipv6() {
-            r.sh("ip addr add 2001:db8::fe/64 dev br0 nodad");
+            r.sh(&format!("ip addr add 2001:db8::fe/64 dev {svi} nodad"));
         }
     }
     let h = start(&n, "");
@@ -271,7 +278,7 @@ fn common_gateway() {
     // It stays known, although both ask, and answers go to one of them only.
     for _ in 0..8 {
         wait(2000);
-        assert!(n.r.iter().all(|r| !r.ip("neigh show dev br0").contains("FAILED")), "{}{}", n.r[0].ip("neigh"), n.r[1].ip("neigh"));
+        assert!(n.r.iter().all(|r| !r.ip(&format!("neigh show dev {svi}")).contains("FAILED")), "{}{}", n.r[0].ip("neigh"), n.r[1].ip("neigh"));
     }
 }
 
