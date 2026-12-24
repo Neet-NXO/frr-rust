@@ -557,6 +557,7 @@ impl Engine {
             let null = || "(null)".to_string();
             let (rd, origin) = (rd.map_or_else(null, |r| r.to_string()), origin.map_or_else(null, |a| a.to_string()));
             let hosts = s.hosts.len();
+            let bypass = ours.is_some_and(|o| o.bypass);
             if js {
                 let vteps: Vec<Value> = ends.iter().map(|(a, x)| {
                     let mut flags = vec![];
@@ -574,6 +575,9 @@ impl Engine {
                     v
                 }).collect();
                 let mut kind = vec![];
+                if bypass {
+                    kind.push("bypass");
+                }
                 if ours.is_some() {
                     kind.push("local");
                 }
@@ -587,7 +591,7 @@ impl Engine {
                 }));
                 continue;
             }
-            let flags = format!("{}{}", if ours.is_some() { "L" } else { "" }, if remote { "R" } else { "" });
+            let flags = format!("{}{}{}", if bypass { "B" } else { "" }, if ours.is_some() { "L" } else { "" }, if remote { "R" } else { "" });
             if !detail {
                 let l: Vec<String> = ends.iter().map(|(a, x)| format!("{a}({})", mark(x))).collect();
                 let _ = writeln!(o, "{:<30} {flags:<5} {rd:<21} {:<8} {}", nlri::octets(&e), vnis.len(), l.join(","));
@@ -597,6 +601,9 @@ impl Engine {
             let _ = writeln!(o, "ESI: {}\n Type: {kind}\n RD: {rd}\n Originator-IP: {origin}", nlri::octets(&e));
             if let Some(x) = ours {
                 let _ = writeln!(o, " Local ES DF preference: {}\n Operational: {}\n DF status: {}", x.df_preference, if x.up { "up" } else { "down" }, if s.df == Some(true) { "df" } else { "non-df" });
+                if bypass {
+                    o += " Bypass: on\n";
+                }
             }
             let _ = writeln!(o, " VNI Count: {}\n Remote VNI Count: {}\n VRF Count: {vrfs}\n MACIP Path Count: {hosts}\n VTEPs:", vnis.len(), evis.len());
             for (a, x) in &ends {
@@ -733,8 +740,8 @@ struct Info {
     mac: Option<Mac>,
 }
 
-fn rd_at(raw: &[u8]) -> Option<RouteDist> {
-    Some(RouteDist(raw.get(2..10)?.try_into().ok()?))
+fn rd_at(key: &[u8]) -> Option<RouteDist> {
+    Some(RouteDist(key.get(1..9)?.try_into().ok()?))
 }
 
 fn import_targets(m: BTreeMap<&Rt, Vec<Value>>, key: &str, what: &str, js: bool) -> String {

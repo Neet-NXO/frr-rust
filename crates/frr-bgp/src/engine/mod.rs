@@ -2098,7 +2098,7 @@ impl Engine {
         let origins = std::mem::take(&mut tab.origin);
         let origin = |p: &Path| origins.get(&(cur.get().0, p.path_id)).copied();
         let distance = |p: &Path| self.distance(i, f, cur.get().1, p, origin(p).map_or(p.peer, |o| o.1));
-        let mac = |a: &Attrs| evpn::rank(a, &|e| self.evpn.segs.contains_key(e));
+        let mac = |a: &Attrs| evpn::rank(a, &|e| self.evpn.attached(e));
         let cx = decision::Ctx {
             conf,
             store: &self.store,
@@ -2343,7 +2343,9 @@ impl Engine {
         }
         // A segment need not be on the link, wherever the neighbour is.
         let recursive = multihop || hops.iter().any(|h| matches!(h.encap, rib_api::Encap::Srv6(_)));
-        let mut r = RouteAttrs::new(NextHopGroup::new(hops, recursive), dist);
+        let mut group = NextHopGroup::new(hops, recursive);
+        group.underlay_weights = conf.underlay_weights && group.nexthops().iter().all(|h| h.weight == 1);
+        let mut r = RouteAttrs::new(group, dist);
         r.metric = if a.has(attr::F_MED) { a.med } else { 0 };
         r.tag = a.x().tag;
         r.learned = self.peers[from as usize].as_ref().map(|p| rib_api::Learned { from: p.ip(), asn: crate::wire::aspath::neighbor_as(&a.as_path) });

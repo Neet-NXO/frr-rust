@@ -375,13 +375,16 @@ pub struct NextHopGroup {
     /// May the gateway be reached through a non-connected route? True for iBGP
     /// and multihop eBGP, false for single-hop eBGP.
     pub recursive: bool,
+    /// Where a gateway is resolved to several next hops, use the weights of those instead
+    /// of that of the gateway.
+    pub underlay_weights: bool,
 }
 
 impl NextHopGroup {
     pub fn new(mut nexthops: Vec<NextHop>, recursive: bool) -> NextHopGroup {
         nexthops.sort_unstable();
         nexthops.dedup();
-        NextHopGroup { nexthops, recursive }
+        NextHopGroup { nexthops, recursive, underlay_weights: false }
     }
     /// A single, recursively resolved gateway.
     pub fn gateway(a: IpAddr) -> NextHopGroup {
@@ -603,6 +606,8 @@ pub struct VniInfo {
     pub svi: u32,
     /// Of the SVI. For L3 VNIs, to be sent with routes.
     pub router_mac: Option<Mac>,
+    /// An L3 VNI for routes to prefixes only, not to hosts (`vni N prefix-routes-only`).
+    pub prefixes_only: bool,
 }
 
 /// EVPN Ethernet segment identifier.
@@ -616,6 +621,9 @@ pub struct MacFlags {
     pub gateway: bool,
     /// The IPv6 neighbor is a router.
     pub router: bool,
+    /// Not heard by the router that announces it, but by another one on the same Ethernet
+    /// segment, or so it was not long ago.
+    pub proxy: bool,
 }
 
 /// A host on a local port. The MAC alone and each MAC/IP pair are separate entries.
@@ -654,6 +662,9 @@ pub struct SegmentInfo {
     pub df_preference: u16,
     /// Networks that the bond carries.
     pub vnis: Vec<u32>,
+    /// For now an ordinary port, with hosts that no other router can reach. The others are
+    /// not told that this router is attached to the segment.
+    pub bypass: bool,
 }
 
 /// An SRv6 locator from the configuration.
