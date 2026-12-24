@@ -12,6 +12,8 @@ use zerocopy::{Immutable, IntoBytes};
 pub struct Sock {
     s: Socket,
     v6: bool,
+    /// The device that it is bound to.
+    device: u32,
 }
 
 /// About a received packet.
@@ -39,11 +41,11 @@ pub fn would_block(e: &io::Error) -> bool {
     )
 }
 
-/// Linux 4.14 taught sockets that an IPv4 packet which arrives in a VRF belongs to an
-/// interface as well. Before that, one that is bound to the interface, or has joined a group
-/// there and wants no others, gets nothing. Then it has to take what comes, and look at
-/// [`Meta::ifindex`]. That works with all versions, so nothing depends on this number but
-/// how many packets are looked at in vain.
+/// Up to Linux 4.13, an IPv4 packet that arrives in a VRF belongs to the VRF's device only.
+/// A socket that is bound to the interface gets nothing, and groups have to be joined on the
+/// device as well. Then it has to take what comes, and look at [`Meta::ifindex`]. That works
+/// with all versions, so nothing depends on this number but how many packets are looked at
+/// in vain.
 pub fn vrfs_hide_interfaces() -> bool {
     static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OLD.get_or_init(|| {
@@ -110,7 +112,7 @@ impl Sock {
         if v6 && ty != Type::RAW {
             s.set_only_v6(true)?;
         }
-        Ok(Sock { s, v6 })
+        Ok(Sock { s, v6, device: 0 })
     }
     pub fn udp(v6: bool) -> io::Result<Sock> {
         let s = Sock::new(v6, Type::DGRAM, None)?;
@@ -139,7 +141,7 @@ impl Sock {
             ..Link::default()
         };
         sys::bind(&s, &a.into())?;
-        Ok(Sock { s, v6: false })
+        Ok(Sock { s, v6: false, device: 0 })
     }
 
     /// On a packet socket: let only unfragmented UDP packets to one of two ports
@@ -207,11 +209,15 @@ impl Sock {
         Ok(self)
     }
     /// Restrict to an interface or VRF. An empty name lifts the restriction.
-    pub fn device(self, name: &str) -> io::Result<Sock> {
+    pub fn device(mut self, name: &str) -> io::Result<Sock> {
         self.s
             .bind_device(Some(name.as_bytes()).filter(|n| !n.is_empty()))?;
+        if !name.is_empty() && !self.v6 {
+            self.device = rustix::net::netdevice::name_to_index(&self.s, name)?;
+        }
         Ok(self)
     }
+
     pub fn bind(self, a: SocketAddr) -> io::Result<Sock> {
         self.s.bind(&a.into())?;
         Ok(self)
@@ -270,7 +276,7 @@ impl Sock {
         } else {
             self.s.set_multicast_loop_v4(on)?;
             // Otherwise groups joined by others on this host are received too.
-            self.s.set_multicast_all_v4(vrfs_hide_interfaces())?;
+            self.s.set_multicast_all_v4(false)?;
         }
         Ok(self)
     }
@@ -293,6 +299,16 @@ impl Sock {
 
     /// Joining twice is no error.
     pub fn join(&self, group: IpAddr, ifindex: u32) -> io::Result<()> {
+        self.join_in(group, ifindex, self.device)
+    }
+    /// The same for an interface in the VRF with this device (0: the default one), if the
+    /// socket is not bound to that.
+    pub fn join_in(&self, group: IpAddr, ifindex: u32, vrf: u32) -> io::Result<()> {
+        self.join_on(group, ifindex)?;
+        // It stays there until the socket is closed.
+        if vrf != 0 && vrf != ifindex && group.is_ipv4() && vrfs_hide_interfaces() { self.join_on(group, vrf) } else { Ok(()) }
+    }
+    fn join_on(&self, group: IpAddr, ifindex: u32) -> io::Result<()> {
         let r = match group {
             IpAddr::V4(g) => self
                 .s
@@ -389,7 +405,7 @@ impl Sock {
         match self.s.accept4(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) {
             Err(e) if would_block(&e) => Ok(None),
             Err(e) => Err(e),
-            Ok((s, a)) => Ok(a.as_socket().map(|a| (Sock { s, v6: self.v6 }, a))),
+            Ok((s, a)) => Ok(a.as_socket().map(|a| (Sock { s, v6: self.v6, device: 0 }, a))),
         }
     }
     /// Start connecting. The socket becomes writable when the outcome is known;

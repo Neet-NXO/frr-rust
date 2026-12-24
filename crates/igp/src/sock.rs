@@ -33,15 +33,17 @@ const OSPF: u8 = 89;
 pub struct OspfSocket {
     sock: Sock,
     ifindex: u32,
+    vrf: u32,
     bound: bool,
 }
 
 impl OspfSocket {
-    /// `vrf`: the interface is in one, other than the default.
-    pub fn open(v6: bool, name: &str, ifindex: u32, vrf: bool) -> io::Result<OspfSocket> {
+    /// `vrf`: the device of the VRF that the interface is in, 0 for the default.
+    pub fn open(v6: bool, name: &str, ifindex: u32, vrf: u32) -> io::Result<OspfSocket> {
         // Then it gets the packets of other interfaces as well, see `recv`.
-        let bind = v6 || !vrf || !vrfs_hide_interfaces();
-        let sock = Sock::raw(v6, OSPF)?.device(if bind { name } else { "" })?.control_traffic()?;
+        let bind = v6 || vrf == 0 || !vrfs_hide_interfaces();
+        let sock = Sock::raw(v6, OSPF)?.control_traffic()?;
+        let sock = if bind { sock.device(name)? } else { sock };
         let s = sock.socket();
         prefer(s, true);
         if v6 {
@@ -53,7 +55,7 @@ impl OspfSocket {
             s.set_multicast_loop_v4(false)?;
             setopt(s, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, &libc::IP_PMTUDISC_DONT)?;
         }
-        Ok(OspfSocket { sock, ifindex, bound: bind })
+        Ok(OspfSocket { sock, ifindex, vrf, bound: bind })
     }
 
     pub fn fd(&self) -> RawFd {
@@ -63,7 +65,7 @@ impl OspfSocket {
     /// Join or leave a multicast group.
     pub fn member(&self, group: IpAddr, on: bool) -> io::Result<()> {
         if on {
-            return self.sock.join(group, self.ifindex);
+            return self.sock.join_in(group, self.ifindex, self.vrf);
         }
         match self.sock.leave(group, self.ifindex) {
             Err(e) if e.raw_os_error() == Some(libc::EADDRNOTAVAIL) => Ok(()),

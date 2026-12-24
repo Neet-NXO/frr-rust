@@ -18,6 +18,7 @@ module-api = { path = "../module-api" }
 rib-api = { path = "../rib-api" }
 filter = { path = "../filter" }
 libc = "0.2"
+rustix = { version = "1", features = ["net"] }
 socket2 = { version = "0.6", features = ["all"] }
 etherparse = "0.21"
 md-5 = "0.11"
