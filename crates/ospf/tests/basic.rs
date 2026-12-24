@@ -621,6 +621,64 @@ fn bfd() {
     });
 }
 
+/// `ip ospf bfd quick`: sessions stay when the neighbor goes, and as soon as BFD hears it
+/// again the adjacency comes back, without waiting for hellos.
+#[test]
+fn bfd_quick() {
+    for kind in ["", ";network point-to-point"] {
+        let mut n = Net::new(false);
+        for _ in 0..2 {
+            n.router(&conf(false, "", &[&format!("lan:0:bfd 3 100 100 quick;hello-interval 30{kind}")]));
+        }
+        let l = n.link(&[(0, "lan", "10.0.1.1/24"), (1, "lan", "10.0.1.2/24")]);
+        n.run(200_000);
+        let (me, peer): (std::net::IpAddr, std::net::IpAddr) = ("10.0.1.1".parse().unwrap(), "10.0.1.2".parse().unwrap());
+        let full = |n: &Net, i: usize| n.state(i).iter().map(|x| x.1).collect::<Vec<_>>() == [Full];
+        assert!(full(&n, 0) && full(&n, 1));
+        let event = |n: &mut Net, up: bool| {
+            for (i, a) in [(0, peer), (1, me)] {
+                let e = &mut n.nodes[i].e;
+                e.now = n.now;
+                if up { e.bfd_up(1, a) } else { e.bfd_down(1, a) }
+            }
+        };
+        event(&mut n, true);
+        // The path fails and comes back.
+        n.set_up(l, false, true);
+        event(&mut n, false);
+        n.run(5000);
+        assert!(n.state(0).is_empty() && n.nodes[0].bfd[&peer], "the session is kept");
+        n.set_up(l, true, true);
+        event(&mut n, true);
+        n.run(500);
+        assert!(full(&n, 0) && full(&n, 1), "{:?} {:?}", n.state(0), n.state(1));
+        // The interfaces go down as well: no wait before the election.
+        n.set_up(l, false, false);
+        event(&mut n, false);
+        n.run(5000);
+        assert!(n.nodes[0].e.ifs.is_empty() && n.nodes[0].bfd[&peer]);
+        n.set_up(l, true, false);
+        event(&mut n, true);
+        n.run(500);
+        assert!(full(&n, 0) && full(&n, 1), "{:?} {:?}", n.state(0), n.state(1));
+        // BFD can also be earlier than the interface.
+        n.set_up(l, false, false);
+        event(&mut n, false);
+        n.run(1000);
+        event(&mut n, true);
+        n.set_up(l, true, false);
+        n.run(500);
+        assert!(full(&n, 0) && full(&n, 1), "{:?} {:?}", n.state(0), n.state(1));
+        // No longer quick: without a neighbor there is no session.
+        let c = n.nodes[0].conf.replace(" quick\n", "\n");
+        n.configure(0, &c);
+        assert!(n.nodes[0].e.quick.is_empty() && n.nodes[0].bfd[&peer]);
+        event(&mut n, false);
+        n.run(1);
+        assert!(!n.nodes[0].bfd[&peer]);
+    }
+}
+
 /// Compare with Floyd-Warshall over the links that are up.
 fn verify(n: &Net, v3: bool, count: usize) {
     const INF: u32 = 1 << 30;

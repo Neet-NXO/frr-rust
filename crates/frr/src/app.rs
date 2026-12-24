@@ -18,8 +18,8 @@ pub(crate) const NORTHBOUND: &str = "northbound";
 
 const USAGE: &str = "\
 Usage: frr [options]
-Runs all routing protocols, each in a process of its own that is started again
-if it dies. Command line: vtysh
+Runs the routing protocols that are configured, each in a process of its own that
+is started again if it dies. Command line: vtysh
 
   -f FILE    configuration (default /etc/frr/frr.conf)
   -s PATH    socket for vtysh (default /run/frr/vtysh.sock)
@@ -239,8 +239,9 @@ fn run_guard(a: &Args, all: &[Box<dyn Module>], services: &[ServiceDef]) -> Resu
     if a.netconf || a.grpc.is_some() {
         modules.push(NORTHBOUND.into());
     }
+    let optional = all.iter().filter(|m| m.demand().is_some()).map(|m| m.name().to_string()).collect();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    Guard { run_dir: a.run_dir.clone(), args, vtysh: a.socket.clone(), sockets, modules, services }.run()
+    Guard { run_dir: a.run_dir.clone(), args, vtysh: a.socket.clone(), sockets, modules, optional, services }.run()
 }
 
 /// It has nothing that others depend on: it asks the management for everything, and

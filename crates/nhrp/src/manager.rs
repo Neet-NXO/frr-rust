@@ -360,6 +360,9 @@ impl Protocol for Manager {
     fn wants(l: &ConfigLine) -> bool {
         Config::wants(l) || l.line.starts_with("debug nhrp ")
     }
+    fn runs(l: &ConfigLine) -> bool {
+        matches!((l.section(), &l.words().1[..]), (Section::Interface, ["ip" | "ipv6", "nhrp", ..]))
+    }
 
     fn idle_command(line: &str) -> Result<String, CmdError> {
         answer(&mut Engine::default(), &BTreeSet::new(), line, Instant::now())

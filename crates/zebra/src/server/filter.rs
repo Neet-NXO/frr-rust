@@ -15,7 +15,7 @@ pub struct Filters {
 }
 
 /// All tables that this program may create: family and name.
-const TABLES: [&str; 3] = ["inet frr_evpn", "bridge frr_evpn", "inet frr_flowspec"];
+const TABLES: [&str; 4] = ["inet frr_evpn", "bridge frr_evpn", "inet frr_flowspec", "inet frr_pbr"];
 
 /// `old`: what is there now, as far as known.
 fn apply(tables: &str, old: &str) -> io::Result<()> {

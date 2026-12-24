@@ -5,6 +5,7 @@
 //! * [`engine`]: the protocols, for one VRF and address family. It has no
 //!   sockets and no clock, so whole networks can be simulated in a test.
 //! * [`kernel`] and [`io`]: sockets and the kernel's forwarding cache.
+//! * [`mlag`]: the daemon that knows the other router of an MLAG pair.
 //! * [`run`]: the modules `pim` and `pim6` for the host.
 
 pub mod cli;
@@ -13,6 +14,7 @@ pub mod debug;
 pub mod engine;
 pub mod io;
 pub mod kernel;
+pub mod mlag;
 pub mod run;
 mod show;
 pub mod wire;

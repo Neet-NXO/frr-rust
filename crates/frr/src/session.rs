@@ -3,7 +3,7 @@
 use crate::grammar::Match;
 use crate::host::Host;
 use crate::logging::local_time;
-use crate::notices::{span, taken_back};
+use crate::notices::{span, taken_back, Notices};
 use crate::check;
 use crate::password;
 use crate::tree::{self, Tree};
@@ -38,6 +38,9 @@ pub const COMMANDS: &[Command] = {
         Command::exec("quit", "Leave"),
         Command::exec("enable", "Allow everything; for users of telnet, who can have to enter a password"),
         Command::exec("disable", "Allow only to look, as before `enable`; for users of telnet"),
+        Command::exec("terminal monitor [NAME]", "Show log messages here as they come, of all modules or one; `log monitor` says which"),
+        Command::exec("terminal no monitor [NAME]", "Show no log messages here"),
+        Command::exec("no terminal monitor [NAME]", "Show no log messages here"),
         Command::exec("terminal length (0-512)", "Lines after which long output stops, 0 for no pauses"),
         Command::config(Top, "commit [<confirmed [(1-65535)]|check|cancel>]", "Apply the collected changes; with `confirmed`, take them back after that many minutes (10) unless `commit` follows; with `check`, only try them out where they have no effect; `cancel`: take back at once what is not confirmed"),
         Command::config(Top, "discard", "Forget the collected changes"),
@@ -123,6 +126,7 @@ pub enum Level {
 fn harmless(w: &[&str]) -> bool {
     match w {
         ["show", what, ..] => !matches!(*what, "running-config" | "startup-config" | "configuration" | "logging"),
+        ["terminal", "monitor", ..] | ["terminal", "no", "monitor", ..] => false,
         ["exit" | "quit" | "enable" | "show"] | ["terminal", ..] => true,
         _ => false,
     }
@@ -150,6 +154,8 @@ pub struct Session {
     pub closed: bool,
     /// Somebody sits at a terminal.
     pub interactive: bool,
+    /// News for them.
+    notices: Option<Arc<Notices>>,
 }
 
 /// How long `commit confirmed` waits, in minutes.
@@ -176,11 +182,19 @@ pub fn checksum(text: &str) -> String {
     format!("{:016x}", text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)))
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(n) = &self.notices {
+            self.host.monitor(n, None, false);
+        }
+    }
+}
+
 type Result<T = ()> = std::result::Result<T, CmdError>;
 
 impl Session {
     pub fn new(host: Arc<Host>) -> Session {
-        Session { host, mode: Mode::Exec, cursor: Cursor::default(), candidate: vec![], level: Level::Enabled, closed: false, interactive: false }
+        Session { host, mode: Mode::Exec, cursor: Cursor::default(), candidate: vec![], level: Level::Enabled, closed: false, interactive: false, notices: None }
     }
 
     fn section(&self) -> Section {
@@ -197,8 +211,21 @@ impl Session {
     }
 
     /// News for whoever sits at this terminal.
-    pub fn listen(&self) -> io::Result<Arc<crate::notices::Notices>> {
-        self.host.listen()
+    pub fn listen(&mut self) -> io::Result<Arc<Notices>> {
+        let n = self.host.listen()?;
+        self.notices = Some(n.clone());
+        Ok(n)
+    }
+
+    /// `terminal monitor`
+    fn monitor(&self, module: &[&str], on: bool) -> Result {
+        let n = self.notices.as_ref().ok_or("only somebody at a terminal can watch")?;
+        let module = match module {
+            [m] => Some(self.host.module_named(m).ok_or(format!("no module {m}"))?),
+            _ => None,
+        };
+        self.host.monitor(n, module, on);
+        Ok(())
     }
 
     /// While the configuration is changed: that the last commit is still to be confirmed.
@@ -542,6 +569,8 @@ impl Session {
                 }
             }
             ["exit" | "quit"] => self.closed = true,
+            ["terminal", "monitor", ref m @ ..] => self.monitor(m, true)?,
+            ["terminal", "no", "monitor", ref m @ ..] | ["no", "terminal", "monitor", ref m @ ..] => self.monitor(m, false)?,
             ["enable" | "disable"] | ["terminal", ..] => {}
             ["show", "running-config"] | ["show", "configuration", "running"] | ["write", "terminal"] => out.write_all(h.running().render().as_bytes())?,
             ["show", "running-config", m] => {
@@ -582,14 +611,15 @@ impl Session {
             ["configuration", "reload"] => self.replace(&read(&h.opt.config.to_string_lossy())?)?,
             ["rollback", "configuration", n] => self.replace(&h.archived_text(n.parse().map_err(|_| "bad number")?)?)?,
             ["module", "restart", m] => h.restart_module(m)?,
-            ["show", "version"] => writeln!(out, "frr-rust {} (feature reference: FRR 10.7.1), one process", env!("CARGO_PKG_VERSION"))?,
+            ["show", "version"] => writeln!(out, "frr-rust {} (feature reference: FRR 10.7.1)", env!("CARGO_PKG_VERSION"))?,
             ["show", "modules"] => {
-                writeln!(out, "{:<12}{:<10}{:>8}{:>12}{:>10}  Last failure", "Module", "State", "Process", "Uptime", "Restarts")?;
+                writeln!(out, "{:<12}{:<12}{:>8}{:>12}{:>10}  Last failure", "Module", "State", "Process", "Uptime", "Restarts")?;
                 let own = std::process::id() as i32;
                 for m in h.modules() {
                     let up = m.up.map_or("-".into(), |d| uptime(d.as_secs()));
-                    let state = if m.up.is_some() { "running" } else { "down" };
-                    writeln!(out, "{:<12}{state:<10}{:>8}{up:>12}{:>10}  {}", m.name, m.pid.unwrap_or(own), m.restarts, m.last_failure.as_deref().unwrap_or("-"))?;
+                    let state = if m.up.is_some() { "running" } else if m.idle { "not in use" } else { "down" };
+                    let pid = if m.idle { "-".into() } else { m.pid.unwrap_or(own).to_string() };
+                    writeln!(out, "{:<12}{state:<12}{pid:>8}{up:>12}{:>10}  {}", m.name, m.restarts, m.last_failure.as_deref().unwrap_or("-"))?;
                 }
             }
             ["show", "memory"] => {

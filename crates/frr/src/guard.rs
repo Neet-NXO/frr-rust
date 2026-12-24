@@ -21,6 +21,9 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use sys::signal::{Kind as Signal, Signals};
 
+/// In the run directory: the optional modules that are to run, one in a line. It stays
+/// when the management restarts.
+pub const WANTED: &str = "modules";
 /// Exit status: start again at once, this is not a failure.
 pub const RESTART: i32 = 75;
 /// Exit status after a panic.
@@ -70,7 +73,7 @@ static SIGNALS: OnceLock<Signals> = OnceLock::new();
 
 /// To be called before threads start, so that all inherit it.
 pub fn block_signals() -> io::Result<()> {
-    let s = Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP, Signal::SIGUSR1, Signal::SIGCHLD])?;
+    let s = Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP, Signal::SIGUSR1, Signal::SIGUSR2, Signal::SIGCHLD])?;
     let _ = SIGNALS.set(s);
     Ok(())
 }
@@ -99,6 +102,9 @@ pub fn end_with_parent(s: rustix::process::Signal) -> bool {
 
 struct Proc {
     name: String,
+    /// It is to run. Once it is not, it is ended by the time in `end_by`.
+    wanted: bool,
+    end_by: Option<Instant>,
     sockets: Vec<(String, OwnedFd)>,
     pid: Option<i32>,
     started: Instant,
@@ -123,6 +129,9 @@ pub struct Guard {
     pub sockets: Vec<(&'static str, String, Listen)>,
     /// Modules that have a process, in the order in which they start.
     pub modules: Vec<String>,
+    /// Of these, those that only run while the management wants them to: as long as they
+    /// are named in the file [`WANTED`]. It sends SIGUSR2 after a change.
+    pub optional: Vec<String>,
     /// Socket name and the module that listens on it.
     pub services: Vec<(String, String)>,
 }
@@ -173,6 +182,7 @@ impl Guard {
         // From an earlier run, not from an earlier management process of this one.
         let _ = std::fs::remove_file(self.run_dir.join(crate::host::SNAPSHOT));
         let _ = std::fs::remove_file(self.run_dir.join(crate::host::CONFIRM));
+        let _ = std::fs::remove_file(self.run_dir.join(WANTED));
         let mut procs = vec![];
         for name in [MGMT.to_string()].iter().chain(&self.modules) {
             let mut sockets: Vec<(String, OwnedFd)> = vec![];
@@ -190,7 +200,9 @@ impl Guard {
             for (s, _) in self.services.iter().filter(|s| s.1 == *name) {
                 sockets.push((s.clone(), server::bind(&self.run_dir.join(format!("{s}.sock")), false)?.into()));
             }
-            procs.push(Proc { name: name.clone(), sockets, pid: None, started: Instant::now(), failures: 0, restarted: false, start_at: Some(Instant::now()) });
+            let wanted = !self.optional.contains(name);
+            let start_at = wanted.then(Instant::now);
+            procs.push(Proc { name: name.clone(), wanted, end_by: None, sockets, pid: None, started: Instant::now(), failures: 0, restarted: false, start_at });
         }
         self.supervise(&mut procs, &lock);
         info!("stopping");
@@ -218,7 +230,12 @@ impl Guard {
                 }
             }
             notify("WATCHDOG=1");
-            let next = procs.iter().filter_map(|p| p.start_at).min();
+            for p in procs.iter_mut().filter(|p| p.end_by.is_some_and(|t| t <= Instant::now())) {
+                warn!("{} does not end; killing it", p.name);
+                p.pid.into_iter().for_each(|p| kill(p, Signal::SIGKILL));
+                p.end_by = Some(Instant::now() + STOP);
+            }
+            let next = procs.iter().flat_map(|p| [p.start_at, p.end_by]).flatten().min();
             let wait = next.map_or(TICK, |t| t.saturating_duration_since(Instant::now()).min(TICK));
             let tell = |s: Signal, only: Option<&str>| {
                 for p in procs.iter().filter(|p| only.is_none_or(|n| n == p.name)) {
@@ -231,12 +248,36 @@ impl Guard {
                 Some(Signal::SIGTERM) => return,
                 Some(Signal::SIGHUP) => tell(Signal::SIGHUP, Some(MGMT)),
                 Some(Signal::SIGUSR1) => tell(Signal::SIGUSR1, None),
+                Some(Signal::SIGUSR2) => self.choose(procs),
                 _ => {}
             }
             // Signals of the same kind are merged, so look at all.
             for (pid, st) in reap() {
                 if let Some(p) = procs.iter_mut().find(|p| p.pid == Some(pid)) {
                     ended(p, st);
+                }
+            }
+        }
+    }
+
+    /// Start and end processes as the management wants it.
+    fn choose(&self, procs: &mut [Proc]) {
+        let Ok(t) = std::fs::read_to_string(self.run_dir.join(WANTED)) else { return };
+        for p in procs.iter_mut().filter(|p| self.optional.contains(&p.name)) {
+            let wanted = t.lines().any(|l| l == p.name);
+            if wanted == std::mem::replace(&mut p.wanted, wanted) {
+                continue;
+            }
+            // One that is about to end is started again after that.
+            match p.pid {
+                Some(pid) if !wanted => {
+                    kill(pid, Signal::SIGTERM);
+                    p.end_by = Some(Instant::now() + STOP);
+                }
+                Some(_) => {}
+                None => {
+                    p.failures = 0;
+                    p.start_at = wanted.then(Instant::now);
                 }
             }
         }
@@ -320,6 +361,12 @@ fn reap() -> Vec<(i32, ExitStatus)> {
 
 fn ended(p: &mut Proc, st: ExitStatus) {
     p.pid = None;
+    if p.end_by.take().is_some() {
+        // As asked. The next one has nothing to go on with.
+        (p.restarted, p.failures) = (false, 0);
+        p.start_at = p.wanted.then(Instant::now);
+        return;
+    }
     p.restarted = true;
     if st.code() == Some(RESTART) {
         p.start_at = Some(Instant::now());

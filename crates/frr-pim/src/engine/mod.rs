@@ -18,8 +18,10 @@ mod dense;
 mod gm;
 mod hello;
 mod jp;
+mod mlag;
 mod msdp;
 mod mtrace;
+mod paths;
 mod register;
 mod rp;
 mod rpf;
@@ -36,7 +38,9 @@ pub use config::*;
 pub use dense::{Dense, DenseState};
 pub use gm::*;
 pub use hello::Neighbor;
+pub use mlag::{Mlag, MlagConfig, Pair, Role};
 pub use msdp::{MsdpState, Peer, PeerState, Sa};
+pub use paths::{Path, PathBfd, PathState};
 pub use rp::{RpEntry, RpSource};
 pub use rpf::{NextHop, Rpf, Route};
 pub use statics::Fixed;
@@ -122,6 +126,12 @@ pub trait Io {
     fn log(&mut self, _message: &str) {}
     /// Follow a neighbor with BFD, or stop; [`Engine::bfd_down`] tells of a failure.
     fn bfd(&mut self, _ifindex: u32, _local: IpAddr, _peer: IpAddr, _on: Option<&BfdConfig>) {}
+    /// Follow the gateway of a static route with BFD, or stop; [`Engine::path_event`]
+    /// tells what it finds.
+    fn bfd_path(&mut self, _p: &Path, _profile: Option<&str>, _on: bool) {}
+    /// Tell the other router of an MLAG pair what an entry costs us and whether we are the
+    /// forwarder, or that it is gone.
+    fn mlag(&mut self, _source: IpAddr, _group: IpAddr, _entry: Option<(u32, bool)>) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,6 +271,7 @@ enum Key {
     AutoRp,
     Msdp,
     Vxlan,
+    Paths,
 }
 
 pub struct Engine {
@@ -290,6 +301,8 @@ pub struct Engine {
 
     dirty: Vec<Dirty>,
     routes: HashMap<IpAddr, rpf::Tracked>,
+    /// From the RIB's table for multicast, to the same addresses. Only those that there are.
+    imported: HashMap<IpAddr, rpf::Route>,
     routes_changed: HashSet<IpAddr>,
     /// Neighbors or interfaces changed: look at the RPF of everything.
     all_changed: bool,
@@ -303,6 +316,11 @@ pub struct Engine {
     fixed: BTreeMap<(IpAddr, IpAddr), Fixed>,
     /// By source and group; the source is unspecified for the receiving side.
     pub vxlan: BTreeMap<(IpAddr, IpAddr), Tunnel>,
+    pub mlag: Mlag,
+    /// Gateways of static routes that BFD follows.
+    pub paths: BTreeMap<Path, PathState>,
+    /// Gateways of static routes, for which we follow the unicast route.
+    mrib_gateways: BTreeSet<IpAddr>,
     /// The last traceroute query.
     mtrace_last: Option<(IpAddr, u32)>,
 }
@@ -337,6 +355,7 @@ impl Engine {
             rng: proto_rt::Rng::new(seed),
             dirty: vec![],
             routes: HashMap::new(),
+            imported: HashMap::new(),
             routes_changed: HashSet::new(),
             all_changed: false,
             rps_changed: false,
@@ -348,6 +367,9 @@ impl Engine {
             msdp: Default::default(),
             fixed: BTreeMap::new(),
             vxlan: BTreeMap::new(),
+            mlag: Mlag::default(),
+            paths: BTreeMap::new(),
+            mrib_gateways: BTreeSet::new(),
             mtrace_last: None,
         }
     }
@@ -458,6 +480,7 @@ impl Engine {
                 Key::AutoRp => self.autorp_timer(),
                 Key::Msdp => self.msdp_timer(),
                 Key::Vxlan => self.vxlan_timer(),
+                Key::Paths => self.path_timer(),
             }
         }
         self.settle();
@@ -497,6 +520,7 @@ impl Engine {
         let (autorp, msdp) = (c.autorp != old.autorp, c.msdp != old.msdp);
         self.rps_changed = true;
         self.all_changed = true;
+        self.mrib_configured();
         if candidates {
             self.candidates_changed();
         }
