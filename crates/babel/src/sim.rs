@@ -25,11 +25,13 @@ type Packet = (usize, usize, Ipv6Addr, Option<Ipv6Addr>, Vec<u8>);
 struct Net {
     now: Instant,
     rng: Rng,
+    /// For the random numbers of the routers.
+    seed: u64,
     nodes: Vec<Node>,
     dead: BTreeSet<usize>,
     /// Percentage of packets that get lost.
     loss: u64,
-    /// How long packets take, by link.
+    /// How long packets take, by link. To be set before `add`, which already sends some.
     delay: BTreeMap<usize, Duration>,
     /// Sorted by the time of arrival.
     queue: BTreeMap<(Instant, u64), Packet>,
@@ -74,11 +76,11 @@ const WIRED: &str = "interface eth1\n babel wired\ninterface eth2\n babel wired\
 
 impl Net {
     fn new() -> Net {
-        Net { now: Instant::now(), rng: Rng::new(5), nodes: vec![], dead: BTreeSet::new(), loss: 0, delay: BTreeMap::new(), queue: BTreeMap::new(), count: 0, log: vec![] }
+        Net { now: Instant::now(), rng: Rng::new(5), seed: 0, nodes: vec![], dead: BTreeSet::new(), loss: 0, delay: BTreeMap::new(), queue: BTreeMap::new(), count: 0, log: vec![] }
     }
     fn add(&mut self, links: &[usize], conf: &str) -> usize {
         let n = self.nodes.len();
-        let mut node = Node { e: Engine::new(VrfId::DEFAULT, Rng::new(n as u64), self.now), ifaces: Ifaces::default(), links: BTreeMap::new(), fib: BTreeMap::new(), joined: BTreeSet::new() };
+        let mut node = Node { e: Engine::new(VrfId::DEFAULT, Rng::new(self.seed << 8 | n as u64), self.now), ifaces: Ifaces::default(), links: BTreeMap::new(), fib: BTreeMap::new(), joined: BTreeSet::new() };
         for (i, l) in links.iter().enumerate() {
             let i = i as u32 + 1;
             node.ifaces.update(&RibEvent::Interface(iface(n, i, *l)));
@@ -212,7 +214,9 @@ const P6: &str = "2001:db8::/32";
 
 /// 0 -1- 1 -2- 2, and two routes from the last one.
 fn line(conf: &str) -> Net {
-    let mut t = Net::new();
+    line_in(Net::new(), conf)
+}
+fn line_in(mut t: Net, conf: &str) -> Net {
     t.add(&[1], conf);
     t.add(&[1, 2], conf);
     t.add(&[2], conf);
@@ -445,14 +449,22 @@ fn filters() {
 #[test]
 fn round_trip_times() {
     let conf = WIRED.replace(" babel wired\n", " babel wired\n babel enable-timestamps\n");
-    let mut t = line(&conf);
-    t.delay.insert(1, Duration::from_millis(30));
-    t.run(secs(120));
-    let n = t.nodes[0].e.neighbors.values().next().unwrap();
-    // 60 ms are 50 of the 110 between the limits, at a price of 150.
-    assert_eq!((n.rtt / 1000, n.cost), (60, 96 + 68));
-    assert_eq!(t.route(0, P6), "1 260");
-    assert!(t.nodes[1].e.neighbors.values().any(|n| n.rtt < 1000 && n.cost == 96));
+    for seed in 0..50 {
+        let mut t = Net::new();
+        t.seed = seed;
+        t.delay.insert(1, Duration::from_millis(30));
+        let mut t = line_in(t, &conf);
+        // 0 to 1, 1 to 0, and 1 to 2.
+        let all = |t: &Net| [(0, 1, 1), (1, 1, 0), (1, 2, 2)].map(|(n, i, to)| t.nodes[n].e.neighbors[&(i, ll(to, 1))].clone());
+        // Right from the first sample on.
+        for wait in [1, 119] {
+            t.run(secs(wait));
+            assert_eq!(all(&t).map(|n| n.rtt), [60_000, 60_000, 200], "seed {seed}");
+        }
+        // 60 ms are 50 of the 110 between the limits, at a price of 150.
+        assert_eq!(all(&t).map(|n| n.cost), [96 + 68, 96 + 68, 96], "seed {seed}");
+        assert_eq!(t.route(0, P6), "1 260", "seed {seed}");
+    }
 }
 
 #[test]
