@@ -61,6 +61,15 @@ systemd 单元：`tools/frr.service`。
 - `frr defaults datacenter` 改变 BGP 的默认值（计时器 3/9/10、不要求 eBGP 策略、`deterministic-med`、动态能力等）和 `ip nht resolve-via-default`。
 - `show ip route` 只列本程序的路由和直连路由。系统或管理员自己的路由仍参与选路和下一跳解析，也可以 `redistribute kernel`，用 `show ip route kernel` 或指定地址、前缀查看；`ip route` 语句只增删本程序的静态路由。
 
+## 尚不支持的 FRR 命令
+
+`tools/commands.py` 从编译好的 FRR 源码取出全部命令逐条试验，列出这里不认识的。目前 2100 多种配置语句中有 83 条不认识：
+
+- VNC（`vnc ...`、`rfp ...`）、`mgmt ...`：FRR 自身的内部接口，配置与提交在这里用 `configure private`、NETCONF 或 gRPC。
+- `zebra work-queue`、`zapi-packets`、`dplane limit`、`route-map delay-timer`、`kernel netlink batch-tx-buf`、`nexthop kernel enable`、`nexthop proto only`、`nexthop-group keep`，`fpm use-*`：FRR 内部队列与写入方式的参数，这里没有对应的机制，因此报错而不是假装接受。
+- 待补：默认 VRF 的 `vni`；`evpn mh` 的 `mac-holdtime`、`neigh-holdtime`、`startup-delay`、`redirect-off`、`bypass`；`nexthop-group` 的 `resilient` 与 `backup-group`；`mpls fec nexthop-resolution`、`mpls label bind`；`ip import-table ... mrib`、`ip mroute ... bfd`；PIM 的 MLAG；按源地址选路的 `ipv6 route ... from`；IS-IS 的 `mpls-te inter-as`；OSPF 的 `bfd ... quick`；`log monitor`、`log unique-id`。
+- 策略路由中 `match ecn|pcp|vlan`、`set ...` 等需要转发硬件，Linux 的策略路由规则没有对应的功能。
+
 ## 删除配置
 
 `no` 语句可以按任何顺序执行：
