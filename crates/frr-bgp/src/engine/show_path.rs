@@ -83,7 +83,7 @@ impl Engine {
         let cur: Cell<(DestId, Option<Prefix>)> = Default::default();
         let origin = |p: &Path| tab.origin.get(&(cur.get().0, p.path_id)).copied();
         let nexthop = |p: &Path, e: &crate::store::Entry, from: PeerId| self.usable(f, p, e.nh, from, need[from as usize]);
-        let mac = |a: &Attrs| evpn::rank(a, &|e| self.evpn.segs.contains_key(e));
+        let mac = |a: &Attrs| evpn::rank(a, &|e| self.evpn.attached(e));
         let cx = Ctx {
             conf: &self.insts[i].conf,
             store: &self.store,

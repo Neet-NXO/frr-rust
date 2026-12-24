@@ -202,6 +202,9 @@ impl Protocol for Manager {
     fn wants(l: &ConfigLine) -> bool {
         Config::wants(l) || (l.path.is_empty() && l.words().1.starts_with(&["debug", "babel"]))
     }
+    fn runs(l: &ConfigLine) -> bool {
+        l.top().starts_with(&["router", "babel"])
+    }
 
     fn idle_command(line: &str) -> Result<String, CmdError> {
         match parse(line)? {

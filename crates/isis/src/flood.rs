@@ -1,6 +1,6 @@
 //! The database and its exchange with the neighbours.
 
-use crate::conf::SnpAuth;
+use crate::conf::{SnpAuth, L12};
 use crate::engine::*;
 use crate::tlv::*;
 use igp::cksum::fletcher_ok;
@@ -83,6 +83,8 @@ impl Engine {
         let dead = lifetime == 0;
         let old = self.lv(l).db.get(&id);
         let relevant = old.is_none_or(|o| o.dead() != dead || o.pdu[26] != pdu[26] || o.pdu[LSP_HDR..] != pdu[LSP_HDR..]);
+        let links_out = |p: &[u8]| LspView(p).tlvs().any(|t| t.0 == T_INTER_AS);
+        let leak = relevant && !own && self.conf.is_type == L12 && (links_out(&pdu) || old.is_some_and(|o| links_out(&o.pdu)));
         if id[6] == 0 && id[7] == 0 && !own {
             let name = v.tlvs().of(T_HOST).next().filter(|_| !dead).map(|n| String::from_utf8_lossy(n).into_owned());
             match name {
@@ -109,6 +111,9 @@ impl Engine {
         if relevant {
             self.spf_soon(l);
             self.ted_soon(l);
+        }
+        if leak {
+            self.gen_soon(L12 & !l, 0);
         }
     }
 

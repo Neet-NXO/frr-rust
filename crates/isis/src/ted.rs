@@ -234,6 +234,15 @@ impl Engine {
                     }
                 });
             }
+            inter_as(all(), |a| {
+                let (mut k, mut x) = link(&f.id, &IsReach { mt: MT_STD, node: f.id, metric: a.metric, subs: a.subs, narrow: false });
+                // The router over there has no place in our area; it is known by its address.
+                if let Some((_, peer)) = x.remote_as.filter(|_| !a.down) {
+                    k.to = ted_api::NodeId::Ospf { router: peer, network: None };
+                    x.topologies = vec![];
+                    t.links.insert(k, x);
+                }
+            });
             for v in of(T_SRV6).filter(|v| v.len() > 2 && matches!(be16(v, 0) & 0xfff, MT_STD | MT_V6)) {
                 let _ = locators(v, |mt, prefix: Prefix, metric, down, subs| {
                     let r = t.prefixes.entry(PrefixKey { node: me, prefix }).or_insert(Reach { metric, inter_area: down, topology: mt, ..Default::default() });

@@ -1,5 +1,5 @@
 use crate::mib::{Objects, Snapshot};
-use module_api::{CmdError, Command, ConfigLine, Context, Instance, Module, Stop, Subscription};
+use module_api::{CmdError, Command, ConfigLine, Context, Demand, Instance, Module, Need, Stop, Subscription};
 use rib_api::{EventSink, RibEvent};
 use std::io::{self, Write};
 use std::marker::PhantomData;
@@ -31,6 +31,11 @@ pub trait Protocol: Sized + 'static {
     /// Is this a line of ours that requires the protocol to run? Until there is
     /// one, no thread is started and all lines are answered with `Unknown`.
     fn wants(line: &ConfigLine) -> bool;
+    /// Of those, is it one because of which there is something to do? With others alone,
+    /// like settings of an interface, the process can end.
+    fn runs(line: &ConfigLine) -> bool;
+    /// See [`module_api::Demand::word`].
+    const WORD: Option<&'static str> = None;
     /// The answer to operational commands while not running.
     fn idle_command(_line: &str) -> Result<String, CmdError> {
         Err(CmdError::Unknown)
@@ -250,12 +255,34 @@ impl<P> Default for ProtoModule<P> {
     }
 }
 
+/// For [`Module::demand`].
+pub fn demand<P: Protocol>() -> Demand {
+    Demand { need: need::<P>, word: P::WORD }
+}
+
+fn need<P: Protocol>(l: &ConfigLine) -> Need {
+    let positive = || ConfigLine { path: l.path.clone(), line: l.words().1.join(" ") };
+    if P::runs(l) {
+        Need::Run
+    } else if P::wants(l) || P::wants(&positive()) {
+        Need::Judge
+    } else {
+        Need::No
+    }
+}
+
 impl<P: Protocol> Module for ProtoModule<P> {
     fn name(&self) -> &'static str {
         P::NAME
     }
     fn commands(&self) -> &'static [Command] {
         P::COMMANDS
+    }
+    fn demand(&self) -> Option<Demand> {
+        Some(demand::<P>())
+    }
+    fn idle_command(&self, line: &str) -> Result<String, CmdError> {
+        P::idle_command(line)
     }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
         let l = Lazy::<P>::new(ctx.clone());

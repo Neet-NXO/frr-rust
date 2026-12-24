@@ -195,6 +195,11 @@ impl ConfigLine {
     pub fn parent(&self, depth: usize) -> Option<&str> {
         self.path.get(depth).map(|p| &*p.1)
     }
+    /// The words of the outermost statement: of the section that it is in, or else its own
+    /// without `no`.
+    pub fn top(&self) -> Vec<&str> {
+        self.parent(0).map_or_else(|| self.words().1, |p| p.split(' ').collect())
+    }
     /// The words after an optional `no`, and whether there was one.
     pub fn words(&self) -> (bool, Vec<&str>) {
         let mut w: Vec<&str> = self.line.split(' ').collect();

@@ -33,7 +33,7 @@ Not shown: 1 made by others (`kernel` instead of a protocol shows them)
 暂时不适合：
 
 - 需要接入第三方 ZAPI 程序，或必须与原版守护进程混用在同一台机器上
-- 依赖[尚未实现的 FRR 命令](docs/frr-differences.md#尚未实现)，例如弹性下一跳组、按源地址选路、PIM 的 MLAG
+- 依赖[尚未实现的 FRR 命令](docs/frr-differences.md#尚未实现)，例如弹性下一跳组、按源地址选路
 - Linux 以外的系统；内核需要 5.3 以上
 
 ## 从 C 换成 Rust 解决了什么
@@ -70,7 +70,7 @@ Not shown: 1 made by others (`kernel` instead of a protocol shows them)
 | 系统 | 接口、地址、VRF、静态路由、策略路由、MPLS、EVPN、SRv6、FPM |
 | 管理 | `vtysh`、telnet、NETCONF、gRPC、SNMP（只读） |
 
-命令覆盖率：FRR 源码里的 2119 种配置语句中，认识 2036 种。剩下的约三分之一是 FRR 的内部参数，[清单](docs/frr-differences.md#frr-有而这里没有)由 `tools/commands.py` 自动得出。
+命令覆盖率：FRR 源码里的 2119 种配置语句中，认识 2069 种。其余 50 种多数是 FRR 的内部接口和参数，其他是工具生成的不完整语句，[清单](docs/frr-differences.md#frr-有而这里没有)由 `tools/commands.py` 自动得出。
 
 ## 安装
 
@@ -122,13 +122,12 @@ r1(config-router-af)# neighbor 192.0.2.2 prefix-list OWN out
 r1(config-router-af)# neighbor 192.0.2.2 prefix-list ANY in
 r1(config-router-af)# show | compare                   # 当前这一层改了什么；全部用 do show | compare
 r1(config-router-af)# commit confirmed 5               # 生效；5 分钟内不确认就自动回滚
-r1(config-router-af)# commit                           # 确认保留
+r1(config-router-af)# commit                           # 确认保留，并写入 frr.conf
 r1(config-router-af)# end
 r1# show ip bgp summary
-r1# write
 ```
 
-`configure`（`conf t`）仍与 FRR 一样，每条语句立即生效；`configure transaction` 才需要 `commit`。
+`configure`（`conf t`）仍与 FRR 一样，每条语句立即生效；`configure transaction` 才需要 `commit`。两种方式都会自动保存，不需要 `write`。因此重启不能撤销改错的配置：没有把握时用 `commit confirmed`，事后用 `rollback configuration N`。
 
 提交与回滚、`show`、分页、SNMP、NETCONF 等用法见 [`crates/frr`](crates/frr/README.md)。
 
@@ -136,8 +135,8 @@ r1# write
 
 1. **检查配置。** `frr -C -f /etc/frr/frr.conf` 列出每一条不被接受的语句，不产生任何影响。
 2. **看会改变行为的地方。** 不认识的语句会报错，但有[几处默认行为](docs/frr-differences.md#升级前请注意)不同，不会报错，其中最重要的是 eBGP 邻居的 Flowspec 规则默认要校验来源。
-3. **安装。** 软件包取代 Debian 的 `frr`，沿用 `/etc/frr/frr.conf`，不再使用 `/etc/frr/daemons`。
-4. **回退。** `apt install frr` 换回原版，配置文件保留。先备份 `frr.conf`：执行过 `write` 之后，里面可能有原版不认识的语句。
+3. **安装。** 软件包取代 Debian 的 `frr`，沿用 `/etc/frr/frr.conf`，不再使用 `/etc/frr/daemons`：配置里有哪个协议，就启动哪个协议的进程。
+4. **回退。** `apt install frr` 换回原版，配置文件保留。先备份 `frr.conf`：改过配置之后，里面可能有原版不认识的语句。首次修改前的文件保留为 `frr.conf.orig`。
 
 还需要知道：
 
@@ -166,7 +165,7 @@ r1# write
 frr（主进程：只负责守护）
 ├─ frr-mgmt        vtysh、配置、提交与回滚
 ├─ frr-zebra       接口、地址、VRF、内核路由
-├─ frr-bgp、frr-ospf、…   每个协议一个进程
+├─ frr-bgp、frr-ospf、…   每个协议一个进程，配置用到时才启动
 └─ frr-northbound  NETCONF 与 gRPC，按需启动
 ```
 

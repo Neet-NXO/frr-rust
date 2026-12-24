@@ -1031,6 +1031,10 @@ fn open(d: &Dump) -> Option<File> {
     let c = strtime::Config::new().lenient(true);
     let path = strtime::BrokenDownTime::from(&ZonedDateTime::now()).to_string_with_config(&c, &d.path).ok()?;
     let path = std::path::Path::new(&path);
+    // The file is that of the process whose configuration is being tried.
+    if module_api::context::is_dry_run() {
+        return None;
+    }
     match File::create(path) {
         Ok(f) => Some(f),
         Err(e) => {

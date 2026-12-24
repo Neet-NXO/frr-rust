@@ -165,6 +165,25 @@ impl Nbr {
     }
 }
 
+/// What is known about a neighbor that BFD looks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Quick {
+    pub local: IpAddr,
+    pub id: NbrId,
+    pub rid: u32,
+    pub prio: u8,
+    /// BFD hears it.
+    pub up: bool,
+    /// Name of the interface.
+    pub name: String,
+}
+
+impl Quick {
+    pub fn new(f: &Iface, id: NbrId, n: &Nbr) -> Quick {
+        Quick { local: f.addr, id, rid: n.rid, prio: n.prio, up: false, name: f.name.clone() }
+    }
+}
+
 /// Whether labels for the neighbor are awaited (RFC 5443).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LdpSync {
@@ -319,6 +338,9 @@ pub struct Engine {
     /// The neighbors know that we are about to go away.
     pub prepared: Option<crate::gr::Restart>,
     pub last_helped: Option<&'static str>,
+    /// Neighbors that are looked for with BFD, whether there or not (`ip ospf bfd quick`), by
+    /// interface and address.
+    pub quick: BTreeMap<(u32, IpAddr), Quick>,
     /// Links on which LDP is ready.
     pub ldp_ready: BTreeSet<u32>,
     pub stats: Stats,
@@ -412,7 +434,7 @@ impl Engine {
             restart: None,
             prepared: None,
             last_helped: None,
-            ldp_ready: BTreeSet::new(),
+            ldp_ready: BTreeSet::new(), quick: BTreeMap::new(),
             stats: Stats::default(),
             ids: Ids::default(),
             translating: BTreeSet::new(),
@@ -761,6 +783,7 @@ impl Engine {
             self.add_iface(n);
         }
         self.sync_vlinks();
+        self.quick_sync();
         self.dirty = true;
         self.dirty_ext = true;
     }
@@ -848,6 +871,7 @@ impl Engine {
         self.timers.set(T::Hello(id), hello);
         self.update_groups(id);
         self.sync_nbma(id);
+        self.quick_all(id);
         self.dirty = true;
     }
 

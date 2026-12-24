@@ -141,6 +141,10 @@ fn a_removed_section_stays_removed() {
     let r = run("router bgp 65000\n no neighbor 192.0.2.4 remote-as 4\n no neighbor G peer-group\n no neighbor 192.0.2.4 bfd\n address-family ipv4 unicast\n  no neighbor 192.0.2.3 allowas-in 2\n  no neighbor 192.0.2.3 activate\n");
     assert!(r.errors.is_empty(), "{r:?}");
     assert_eq!(t.lines().iter().filter(|l| l.contains("bgp") && !l.ends_with("unicast")).collect::<Vec<_>>(), ["router bgp 65000", "router bgp 65000 / no bgp ebgp-requires-policy"]);
+    // Also if nothing else is left of it than what is in an address family.
+    run("router bgp 65000\n neighbor 192.0.2.5 remote-as 5\n address-family ipv4 unicast\n  neighbor 192.0.2.5 weight 7\n");
+    let r = run("router bgp 65000\n no neighbor 192.0.2.5 remote-as 5\n");
+    assert!(r.errors.is_empty() && t.lines().iter().all(|l| !l.contains("192.0.2.5")), "{r:?}");
     // One that gets an AS of its own in the same step keeps the rest.
     run("router bgp 65000\n neighbor G peer-group\n neighbor G remote-as 2\n neighbor 192.0.2.3 peer-group G\n neighbor 192.0.2.3 description kept\n");
     let r = run("router bgp 65000\n no neighbor 192.0.2.3 peer-group G\n neighbor 192.0.2.3 remote-as 3\n");
@@ -218,4 +222,20 @@ fn nothing_disappears_silently() {
     let c = t.0.running().render();
     assert!(!c.contains("10.0.0.1 ") && !c.contains("10.0.0.3") && !c.contains("10.0.0.9"), "{c}");
     assert!(c.contains("10.0.0.2 remote-as 4") && c.contains("10.0.0.2 weight 5") && c.contains("10.0.0.2 timers 5 15"), "{c}");
+}
+
+/// `frr -C`, `commit check` and `show | compare` must not touch files of what runs.
+#[test]
+fn a_check_leaves_files_alone() {
+    let dir = std::env::temp_dir().join(format!("frr-dry-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |n: &str| dir.join(n).display().to_string();
+    let (old, new, conf) = (file("dump"), file("new"), file("frr.conf"));
+    std::fs::write(&old, "in use").unwrap();
+    std::fs::write(&conf, format!("dump bgp all {old}\ndump bgp updates {new}\nlog file {new}\nrouter bgp 65000\ninterface lo\n ip pim active-active\n")).unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_frr")).args(["-C", "-f", &conf]).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "in use");
+    assert!(!std::path::Path::new(&new).exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

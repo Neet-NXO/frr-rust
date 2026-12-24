@@ -15,7 +15,7 @@ use igp::rt::{self, Handle};
 use igp::sock::OspfSocket;
 use igp::timer::Ms;
 use ldp_api::LdpSync;
-use module_api::{Command, ConfigLine, Context, Instance, Module, Section};
+use module_api::{Command, ConfigLine, Context, Demand, Instance, Module, Need, Section};
 use rib_api::*;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,6 +41,10 @@ impl Module for Ospf {
     fn commands(&self) -> &'static [Command] {
         crate::syntax::V2
     }
+    fn demand(&self) -> Option<Demand> {
+        // Clients of the API can come at any time.
+        self.api.is_none().then_some(Demand { need: |l| need(false, l), word: None })
+    }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
         Ok(Arc::new(Inst::new(Version { v3: false, api: self.api }, ctx)))
     }
@@ -52,6 +56,9 @@ impl Module for Ospf6 {
     }
     fn commands(&self) -> &'static [Command] {
         crate::syntax::V3
+    }
+    fn demand(&self) -> Option<Demand> {
+        Some(Demand { need: |l| need(true, l), word: None })
     }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
         Ok(Arc::new(Inst::new(Version { v3: true, api: None }, ctx)))
@@ -85,6 +92,20 @@ fn ours(v3: bool, l: &ConfigLine) -> bool {
         },
         Section::LinkParams => !v3,
         _ => false,
+    }
+}
+
+/// Interfaces have settings for OSPF without OSPF.
+fn need(v3: bool, l: &ConfigLine) -> Need {
+    let w = l.words().1;
+    match l.section() {
+        _ if l.top().starts_with(&["router", if v3 { "ospf6" } else { "ospf" }]) => Need::Run,
+        Section::Interface if !v3 && w[0] == "ospf" => Need::Judge,
+        _ if !ours(v3, l) || w[0] == "interface" => Need::No,
+        // IS-IS has them too.
+        Section::Top | Section::LinkParams => Need::Shared,
+        Section::Interface if w[0] == "link-params" => Need::Shared,
+        _ => Need::Judge,
     }
 }
 
@@ -559,8 +580,8 @@ impl Proc {
 
     fn set_bfd(&mut self, b: Option<Arc<dyn Bfd>>) {
         let h = self.handle.clone();
-        self.bfd.service(if self.v3 { "ospf6" } else { "ospf" }, b, move |k| {
-            let _ = h.post(move |p: &mut Proc, now| p.bfd_down(k, now));
+        self.bfd.service(if self.v3 { "ospf6" } else { "ospf" }, b, move |k, up| {
+            let _ = h.post(move |p: &mut Proc, now| p.bfd_event(k, up, now));
         });
     }
 
@@ -572,10 +593,10 @@ impl Proc {
         }
     }
 
-    fn bfd_down(&mut self, k: SessionKey, now: Ms) {
+    fn bfd_event(&mut self, k: SessionKey, up: bool, now: Ms) {
         for m in self.members.iter_mut().filter(|m| m.e.vrf == k.vrf) {
             m.e.now = now;
-            m.e.bfd_down(k.ifindex, k.peer);
+            if up { m.e.bfd_up(k.ifindex, k.peer) } else { m.e.bfd_down(k.ifindex, k.peer) }
         }
     }
 

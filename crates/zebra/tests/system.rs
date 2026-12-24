@@ -1190,7 +1190,7 @@ fn evpn_multihoming() {
     }
     ip("link del bond9");
     let (_z, h) = start();
-    conf(&h, "interface u0\n type veth peer u1\n ip address 10.0.0.1/24\ninterface br10\n type bridge\ninterface vx100\n type vxlan 100 local 10.0.0.1\n master br10\n\
+    conf(&h, "evpn mh startup-delay 0\ninterface u0\n type veth peer u1\n ip address 10.0.0.1/24\ninterface br10\n type bridge\ninterface vx100\n type vxlan 100 local 10.0.0.1\n master br10\n\
         interface m0\n type veth peer m1\n shutdown\ninterface bond1\n type bond active-backup\n master br10\n evpn mh es-id 7\n evpn mh es-sys-mac 00:11:22:33:44:55\n evpn mh es-df-pref 100");
     conf(&h, "interface m0\n master bond1\n no shutdown");
     let (c, ev) = bgp(&h);
@@ -1257,6 +1257,300 @@ fn evpn_multihoming() {
     ip("link set u1 up");
     eventually("bond released", || ip("link show bond1").contains(",UP"));
     assert_eq!(net_index("bond1"), bond);
+}
+
+/// What is announced and kept for hosts that other routers of a segment have heard.
+#[test]
+fn evpn_shared_segment() {
+    if !isolate() || !have_vxlan() {
+        return;
+    }
+    let far = Ns::new();
+    far.cable("p0", "e0");
+    let (_z, h) = start();
+    conf(&h, "evpn mh startup-delay 3\nevpn mh mac-holdtime 3\nevpn mh neigh-holdtime 6\ninterface u0\n type veth peer u1\n ip address 10.0.0.1/24\n\
+        interface br10\n type bridge\n ip address 10.10.0.1/24\ninterface vx100\n type vxlan 100 local 10.0.0.1\n master br10\n\
+        interface p0\n master br10\n evpn mh es-id 7\n evpn mh es-sys-mac 00:11:22:33:44:55");
+    let (c, ev) = bgp(&h);
+    c.subscribe(Subscription { evpn: true, ..Default::default() }).unwrap();
+    let esi = [3, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0, 0, 7];
+
+    // Down at first, until the network has had time to find its way here.
+    event(&ev, "held down", |e| matches!(e, RibEvent::Segment(s) if s.esi == esi && !s.up && s.vnis == [100]));
+    let mh = h.run("show evpn").unwrap();
+    assert!(mh.contains("startup-delay: 3s, start-delay-timer: 00:00:0") && mh.contains("protodown reasons: startup-delay"), "{mh}");
+    event(&ev, "released", |e| matches!(e, RibEvent::Segment(s) if s.up));
+    let mh = h.run("show evpn").unwrap();
+    assert!(mh.starts_with("L2 VNIs: 1\nL3 VNIs: 0\nEVPN MH:\n  mac-holdtime: 3s, neigh-holdtime: 6s\n") && mh.contains("timer: --:--:--") && !mh.contains("reasons"), "{mh}");
+
+    // Heard by another router: on the port here too, and announced for it.
+    let fdb = || String::from_utf8(Command::new("bridge").args(["fdb", "show", "dev", "p0"]).output().unwrap().stdout).unwrap();
+    let text = |m: Mac| m.map(|b| format!("{b:02x}")).join(":");
+    let there = |proxy| Some(RemoteMac { dest: MacDest::Segment(esi), flags: MacFlags { proxy, ..Default::default() }, seq: 4 });
+    let announced = |what: &str, m: Mac, ip: Option<std::net::IpAddr>, proxy: bool| {
+        event(&ev, what, |e| matches!(e, RibEvent::LocalMac(l) if (l.mac, l.ip, l.flags.proxy) == (m, ip, proxy) && l.seq == 4 && l.esi == Some(esi)));
+    };
+    let gone = |what: &str, m: Mac, ip: Option<std::net::IpAddr>| drop(event(&ev, what, |e| matches!(e, RibEvent::LocalMacGone { mac, ip: i, .. } if (*mac, *i) == (m, ip))));
+    let (m1, m2) = ([2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2]);
+    c.set_remote_mac(100, m1, None, there(false)).unwrap();
+    announced("for the other one", m1, None, true);
+    eventually("on the port", || fdb().contains(&text(m1)));
+    // No longer heard there: kept for a while. That it is repeated does not make it last.
+    let since = Instant::now();
+    c.set_remote_mac(100, m1, None, there(true)).unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    c.set_remote_mac(100, m1, None, None).unwrap();
+    wait();
+    let show = h.run(&format!("show evpn mac vni 100 mac {}", text(m1))).unwrap();
+    assert!(show.contains(" Sync-info: local-inactive peer-active (ht: 00:00:0"), "{show}");
+    assert!(fdb().contains(&text(m1)));
+    gone("in the end", m1, None);
+    assert!((2500..4500).contains(&since.elapsed().as_millis()), "{:?}", since.elapsed());
+    eventually("off the port", || !fdb().contains(&text(m1)));
+
+    // A host that is heard here takes over, without having moved.
+    c.set_remote_mac(100, m2, None, there(false)).unwrap();
+    announced("for the other one", m2, None, true);
+    // The kernel does not count what arrives in the very tick in which the entry is made.
+    eventually("on the port", || fdb().contains(&text(m2)));
+    wait();
+    far.run(move || raw_frame("e0", &[&[0xff; 6][..], &m2, &[0x88, 0xb5], &[0; 46]].concat()));
+    announced("heard here", m2, None, false);
+    c.set_remote_mac(100, m2, None, None).unwrap();
+    wait();
+    assert!(ev.try_iter().all(|e| !matches!(e, RibEvent::LocalMacGone { .. })));
+
+    // Of one that only the other router knows by its address, the kernel asks when it is
+    // gone there. One that does not answer is kept for the time that is set.
+    let (a3, a4) = ("10.10.0.3".parse().unwrap(), "10.10.0.4".parse().unwrap());
+    let (m3, m4) = ([2, 0, 0, 0, 0, 3], [2, 0, 0, 0, 0, 4]);
+    far.run(move || {
+        ip("link set e0 address 02:00:00:00:00:03 up");
+        ip("addr add 10.10.0.3/24 dev e0")
+    });
+    for (m, a) in [(m3, a3), (m4, a4)] {
+        c.set_remote_mac(100, m, Some(a), there(false)).unwrap();
+        announced("neighbor", m, Some(a), true);
+    }
+    let neigh = || ip("neigh show dev br10");
+    eventually("neighbors", || neigh().contains("10.10.0.3 lladdr 02:00:00:00:00:03 extern_learn") && neigh().contains("10.10.0.4 lladdr 02:00:00:00:00:04 extern_learn"));
+    for (m, a) in [(m3, a3), (m4, a4)] {
+        c.set_remote_mac(100, m, Some(a), None).unwrap();
+    }
+    announced("it has answered", m3, Some(a3), false);
+    eventually("no answer", || neigh().contains("10.10.0.4 lladdr 02:00:00:00:00:04 extern_learn"));
+    let show = h.run("show evpn arp-cache vni 100 ip 10.10.0.4 json").unwrap();
+    assert!(show.contains("\"peerActive\":true") && show.contains("\"peerActiveHold\":\"00:00:0"), "{show}");
+    gone("no longer kept", m4, Some(a4));
+    eventually("no neighbor", || !neigh().contains("10.10.0.4 "));
+    assert!(neigh().contains("10.10.0.3 "));
+
+    // In bypass it is a port like others, and hosts of the segment are elsewhere.
+    c.set_es_vteps(esi, vec!["10.0.0.2".parse().unwrap()]).unwrap();
+    c.set_remote_mac(100, m1, None, there(false)).unwrap();
+    announced("for the other one", m1, None, true);
+    conf(&h, "interface p0\n evpn mh bypass");
+    event(&ev, "bypass", |e| matches!(e, RibEvent::Segment(s) if s.bypass));
+    eventually("through the tunnel", || !fdb().contains(&text(m1)) && ip("nexthop").contains("fdb"));
+    gone("not here", m1, None);
+    event(&ev, "without a segment", |e| matches!(e, RibEvent::LocalMac(l) if l.mac == m3 && l.esi.is_none()));
+    conf(&h, "interface p0\n no evpn mh bypass");
+    announced("again", m1, None, true);
+
+    // An older sequence number.
+    let seq = |seq| Some(RemoteMac { dest: MacDest::Vtep(if seq == 9 { "10.0.0.2" } else { "10.0.0.3" }.parse().unwrap()), flags: MacFlags::default(), seq });
+    let m5 = [2, 0, 0, 0, 0, 5];
+    let at = |vtep: &str| h.run("show evpn mac vni 100").unwrap().contains(&format!("{}  remote  {vtep} ", text(m5)));
+    conf(&h, "no evpn accept-bgp-seq");
+    c.set_remote_mac(100, m5, None, seq(9)).unwrap();
+    c.set_remote_mac(100, m5, None, seq(8)).unwrap();
+    eventually("the newer one", || at("10.0.0.2"));
+    wait();
+    assert!(at("10.0.0.2"));
+    conf(&h, "evpn accept-bgp-seq");
+    c.set_remote_mac(100, m5, None, seq(7)).unwrap();
+    eventually("what BGP says", || at("10.0.0.3"));
+
+    // One that has fallen silent is forgotten, in the kernel as well. The one that others
+    // hear stays.
+    ip("link set br10 type bridge ageing_time 100");
+    gone("silent", m2, None);
+    eventually("no entry", || !fdb().contains(&text(m2)));
+    assert!(fdb().contains(&text(m1)));
+
+    // Without BGP nobody waits for anybody.
+    drop(c);
+    eventually("nothing left", || !fdb().contains(&text(m1)) && !h.run("show evpn mac vni 100").unwrap().contains("  remote  "));
+    let r = h.run("show running-config").unwrap();
+    assert!(r.contains("evpn mh mac-holdtime 3\nevpn mh neigh-holdtime 6\nevpn mh startup-delay 3\n"), "{r}");
+    conf(&h, "no evpn mh mac-holdtime\nno evpn mh neigh-holdtime 6\nno evpn mh startup-delay\nevpn mh redirect-off");
+    let r = h.run("show running-config").unwrap();
+    assert!(!r.contains("holdtime") && !r.contains("startup") && r.contains("\nevpn mh redirect-off\n"), "{r}");
+    assert!(h.run("evpn mh startup-delay 3601").is_err());
+}
+
+/// When segments are held down, and that a new process takes over without it.
+#[test]
+fn evpn_startup_delay() {
+    if !isolate() || !have_vxlan() {
+        return;
+    }
+    ip("link add u0 type veth peer name u1");
+    ip("link set u0 up");
+    ip("link set u1 up");
+    ip("link add m0 link u1 type macvlan mode private");
+    ip("link set m0 up");
+    let down = || ip("link show m0").contains("protodown on");
+    // Left behind by a process that has died.
+    ip("link set m0 protodown_reason 7 on");
+    ip("link set m0 protodown on");
+    assert!(down());
+    let text = "evpn mh startup-delay 60\ninterface m0\n evpn mh es-id 00:01:02:03:04:05:06:07:08:09";
+    let timer = |h: &Handle| !h.run("show evpn").unwrap().contains("start-delay-timer: --:--:--");
+    let on = |z: &Zebra| {
+        let (c, ev) = bgp(&z.handle());
+        c.subscribe(Subscription { evpn: true, ..Default::default() }).unwrap();
+        (c, ev)
+    };
+    let z = Zebra::start(Options { graceful: Duration::from_secs(1), ..Default::default() }).unwrap();
+    let _c = on(&z);
+    conf(&z.handle(), text);
+    eventually("released", || !down());
+    assert!(!timer(&z.handle()));
+    // Without a way into the network, and for a while after that.
+    conf(&z.handle(), "interface u0\n evpn mh uplink");
+    wait();
+    assert!(!down());
+    ip("link set u0 down");
+    eventually("isolated", || down() && z.handle().run("show evpn").unwrap().contains("uplink-active-cnt: 0\n  protodown reasons: uplinks-down\n"));
+    ip("link set u0 up");
+    eventually("back", || timer(&z.handle()));
+    assert!(down());
+    conf(&z.handle(), "evpn mh startup-delay 1");
+    eventually("over", || !down() && !timer(&z.handle()));
+    // No longer a segment: nothing holds it.
+    conf(&z.handle(), "evpn mh startup-delay 60");
+    ip("link set u0 down");
+    eventually("isolated", down);
+    conf(&z.handle(), "interface m0\n no evpn mh es-id");
+    eventually("released", || !down());
+    drop((_c, z));
+
+    let z = Zebra::start(Options::default()).unwrap();
+    let _c = on(&z);
+    conf(&z.handle(), text);
+    eventually("a new start", || down() && timer(&z.handle()));
+    drop((_c, z));
+    assert!(!down());
+}
+
+/// The kernel gets a way out for a port that fails, if it can use one.
+#[test]
+fn evpn_backup_of_a_port() {
+    if !isolate() || !have_vxlan() || !have("VLANs in bridges", ip_ok("link add probe type bridge vlan_filtering 1") && ip_ok("link del probe")) {
+        return;
+    }
+    shared_tunnel("10.0.0.1", &[(10, 1010)]);
+    ip("link add p0 type veth peer name p1");
+    ip("link set p1 up");
+    ip("link set p0 up master br0");
+    assert!(Command::new("bridge").args(["vlan", "add", "dev", "p0", "vid", "10", "pvid", "untagged"]).status().unwrap().success());
+    let (z, h) = start();
+    conf(&h, "evpn mh startup-delay 0\ninterface lo\n ip address 10.0.0.1/32\ninterface p0\n evpn mh es-id 00:01:02:03:04:05:06:07:08:09");
+    let (c, ev) = bgp(&h);
+    c.subscribe(Subscription { evpn: true, ..Default::default() }).unwrap();
+    event(&ev, "segment", |e| matches!(e, RibEvent::Segment(s) if s.up && s.vnis == [1010]));
+    let esi = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let backup = || String::from_utf8(Command::new("bridge").args(["-d", "link", "show", "dev", "p0"]).output().unwrap().stdout).unwrap().contains("backup_port vx0");
+    assert!(!backup());
+    c.set_es_vteps(esi, vec!["10.0.0.2".parse().unwrap()]).unwrap();
+    eventually("backup", backup);
+    conf(&h, "evpn mh redirect-off");
+    eventually("none by configuration", || !backup());
+    conf(&h, "no evpn mh redirect-off");
+    eventually("again", backup);
+    c.set_es_vteps(esi, vec![]).unwrap();
+    eventually("nobody else", || !backup());
+    c.set_es_vteps(esi, vec!["10.0.0.2".parse().unwrap()]).unwrap();
+    eventually("once more", backup);
+    drop(z);
+    assert!(!backup());
+}
+
+/// Routing through an L3 VNI of the default VRF.
+#[test]
+fn evpn_routing_without_a_vrf() {
+    if !isolate() || !have_vxlan() {
+        return;
+    }
+    let b = Ns::new();
+    b.cable("u0", "u0");
+    let (_za, a) = start();
+    conf(&a, "ip forwarding\nvni 500\ninterface lo\n ip address 192.168.1.1/32\ninterface u0\n ip address 10.0.0.1/24\ninterface br500\n type bridge\ninterface vx500\n type vxlan 500 local 10.0.0.1\n master br500");
+    let (_zb, hb) = run_there(&b, "ip forwarding\nvni 500\ninterface lo\n ip address 192.168.2.1/32\ninterface u0\n ip address 10.0.0.2/24\ninterface br500\n type bridge\ninterface vx500\n type vxlan 500 local 10.0.0.2\n master br500");
+    let (ca, ea) = bgp(&a);
+    let (cb, eb) = bgp(&hb);
+    let up = |c: &dyn RibClient, ev: &Receiver<RibEvent>, only: bool| {
+        c.subscribe(Subscription { evpn: true, ..Default::default() }).unwrap();
+        match event(ev, "L3 VNI", |e| matches!(e, RibEvent::Vni(v) if v.up && v.l3 && v.vrf == VrfId::DEFAULT && v.prefixes_only == only)) {
+            RibEvent::Vni(v) => v.router_mac.unwrap(),
+            _ => unreachable!(),
+        }
+    };
+    let (ma, mb) = (up(&*ca, &ea, false), up(&*cb, &eb, false));
+    let route = |c: &dyn RibClient, vtep: &str, router_mac: Mac, prefix: &str| {
+        let mut b = RouteBatch::new(VrfId::DEFAULT);
+        let n = NextHop::gateway(vtep.parse().unwrap()).with_encap(Encap::Vxlan { vni: 500, router_mac });
+        let a = b.attrs(RouteAttrs::new(NextHopGroup::new(vec![n], true), 20));
+        b.add(p(prefix), a);
+        c.submit(b).unwrap();
+    };
+    route(&*ca, "10.0.0.2", mb, "192.168.2.1/32");
+    route(&*cb, "10.0.0.1", ma, "192.168.1.1/32");
+    reaches(None, "192.168.1.1:0", &b, None, "192.168.2.1:5000");
+    assert!(ip("route show 192.168.2.1").contains("dev br500"), "{}", ip("route"));
+    let hop = a.run("show evpn next-hops vni 500 ip 10.0.0.2").unwrap();
+    assert!(hop.starts_with("Ip: 10.0.0.2\n  RMAC: ") && hop.ends_with("  Refcount: 1\n  Prefixes:\n    192.168.2.1/32 (paths: 1)\n"), "{hop}");
+    let mac = mb.map(|b| format!("{b:02x}")).join(":");
+    assert!(a.run(&format!("show evpn rmac vni 500 mac {mac} json")).unwrap().contains("\"vtepIp\":\"10.0.0.2\""));
+    assert!(a.run("show evpn next-hops vni 500 ip 10.0.0.9").is_err());
+    assert_eq!(a.run("show evpn next-hops svd").unwrap().lines().count(), 2);
+
+    assert!(a.run("vrf RED vni 500").is_err());
+    conf(&a, "vni 500 prefix-routes-only");
+    event(&ea, "prefixes only", |e| matches!(e, RibEvent::Vni(v) if v.prefixes_only));
+    assert!(a.run("show running-config").unwrap().contains("\nvni 500 prefix-routes-only\n"));
+    conf(&a, "no vni 500");
+    event(&ea, "an ordinary network", |e| matches!(e, RibEvent::Vni(v) if !v.l3 && !v.prefixes_only));
+    assert!(!a.run("show running-config").unwrap().contains("vni 500"));
+}
+
+/// The shares of the paths to a next hop, or that of the next hop itself.
+#[test]
+fn weights_of_the_underlay() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    conf(&h, "ip route 192.0.2.1/32 10.0.1.2 weight 3\nip route 192.0.2.1/32 10.0.2.2 weight 5");
+    let (c, _ev) = bgp(&h);
+    let route = |weight: u8, underlay_weights: bool| {
+        let mut b = RouteBatch::new(VrfId::DEFAULT);
+        let mut g = NextHopGroup::new(vec![NextHop { weight, ..NextHop::gateway("192.0.2.1".parse().unwrap()) }], true);
+        g.underlay_weights = underlay_weights;
+        let a = b.attrs(RouteAttrs::new(g, 200));
+        b.add(p("20.0.0.0/8"), a);
+        c.submit(b).unwrap();
+    };
+    let has = |x: u8, y: u8| {
+        let r = ip("route show 20.0.0.0/8");
+        r.contains(&format!("via 10.0.1.2 dev a0 weight {x}")) && r.contains(&format!("via 10.0.2.2 dev b0 weight {y}"))
+    };
+    route(1, false);
+    eventually("its own", || has(1, 1));
+    route(1, true);
+    eventually("those of the underlay", || has(3, 5));
 }
 
 fn raw_frame(dev: &str, f: &[u8]) {
@@ -1417,7 +1711,7 @@ fn policy_routing() {
 
 #[test]
 fn flowspec() {
-    if !isolate() || !have("nftables", Command::new("nft").args(["add", "table", "inet", "probe"]).output().is_ok_and(|s| s.status.success())) {
+    if !isolate() || !have_nft() {
         return;
     }
     let (r, g1, g2, z, h) = two_ways();
@@ -2068,6 +2362,285 @@ fn routes_from_other_tables() {
     conf(&h, "no ip import-table 100");
     eventually("over", || main("23.0.0.0/8").is_empty());
     assert!(ip("route show table 100").contains("23.0.0.0/8"));
+}
+
+/// Routes that only serve to find where multicast packets come from.
+#[test]
+fn multicast_routes_from_other_tables() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    ip("route add 20.0.0.0/8 via 10.0.1.2 table 100");
+    let (c, rx) = bgp(&h);
+    c.subscribe(Subscription { multicast_table: true, ..Default::default() }).unwrap();
+    event(&rx, "nothing there", |e| matches!(e, RibEvent::MulticastTable([false, false])));
+    c.track_nexthop(VrfId::MULTICAST, "20.0.0.1".parse().unwrap()).unwrap();
+    let hop = |what: &str, f: &dyn Fn(&NextHopStatus) -> bool| {
+        event(&rx, what, |e| matches!(e, RibEvent::NextHop(s) if s.vrf == VrfId::MULTICAST && f(s)));
+    };
+    hop("no route", &|s| !s.reachable);
+    conf(&h, "ip import-table 100 mrib distance 30");
+    event(&rx, "routes", |e| matches!(e, RibEvent::MulticastTable([true, false])));
+    let b0 = net_index("b0");
+    hop("a route", &|s| s.reachable && s.distance == 30 && s.prefix == Some(p("20.0.0.0/8")) && s.ifindexes != [b0]);
+    // Not for other packets, whatever changes.
+    wait();
+    assert_eq!(ip("route show 20.0.0.0/8"), "");
+    let t = h.run("show ip route mrib").unwrap();
+    assert!(t.contains("t>* 20.0.0.0/8 [30/0] via 10.0.1.2, a0"), "{t}");
+    // Both at once.
+    conf(&h, "ip import-table 100");
+    eventually("for all packets", || ip("route show 20.0.0.0/8").contains("10.0.1.2"));
+    let c = h.run("show running-config").unwrap();
+    assert!(c.contains("ip import-table 100\nip import-table 100 mrib distance 30\n"), "{c}");
+    ip("route replace 20.0.0.0/8 via 10.0.2.2 table 100");
+    hop("another way", &|s| s.ifindexes == [b0]);
+    conf(&h, "no ip import-table 100 mrib");
+    event(&rx, "gone", |e| matches!(e, RibEvent::MulticastTable([false, false])));
+    eventually("the other one stays", || ip("route show 20.0.0.0/8").contains("10.0.2.2"));
+}
+
+#[test]
+fn routes_by_source_address() {
+    if !isolate() || !have_v6() {
+        return;
+    }
+    let subtrees = ip_ok("-6 route add 2001:db8:f::/48 from 2001:db8:e::/48 dev lo");
+    if !have("IPv6 routes by source address", subtrees) {
+        return;
+    }
+    ip("-6 route del 2001:db8:f::/48 from 2001:db8:e::/48 dev lo");
+    let (z, h) = start();
+    conf(&h, "interface a0\n type veth peer a1\n ipv6 address 2001:db8:1::1/64\ninterface b0\n type veth peer b1\n ipv6 address 2001:db8:2::1/64\ninterface a1\n no shutdown\ninterface b1\n no shutdown");
+    let table = || ip("-6 route show table all");
+    conf(&h, "ipv6 route 2001:db8:9::/48 2001:db8:1::2\nipv6 route 2001:db8:9::/48 from 2001:db8:a::/48 2001:db8:2::2\n\
+              ipv6 route ::/0 from 2001:db8:b::/48 2001:db8:1::2\nipv6 route ::/0 from 2001:db8:b::/48 2001:db8:2::2\nipv6 route 2001:db8:8::/48 from 2001:db8:a::/48 blackhole");
+    // An error while there is none.
+    let way = |from: &str, to: &str| String::from_utf8(Command::new("ip").args(["-6", "route", "get", to, "from", from, "iif", "lo"]).output().unwrap().stdout).unwrap();
+    eventually("routes", || table().matches(" from 2001:").count() >= 3);
+    eventually("by source", || way("2001:db8:a::1", "2001:db8:9::1").contains("dev b0") && way("2001:db8:c::1", "2001:db8:9::1").contains("dev a0"));
+    let t = h.run("show ipv6 route").unwrap();
+    assert!(t.contains("S>* 2001:db8:9::/48 [1/0]") && t.contains("S>* 2001:db8:9::/48 from 2001:db8:a::/48 [1/0] via 2001:db8:2::2, b0"), "{t}");
+    let j: serde_json::Value = serde_json::from_str(&h.run("show ipv6 route json").unwrap()).unwrap();
+    assert_eq!(j["2001:db8:9::/48 from 2001:db8:a::/48"][0]["installed"], true, "{j}");
+    assert!(h.run("show static routes").unwrap().contains("::/0 from 2001:db8:b::/48\n"));
+    // The kernel needs copies of the ordinary route; they follow it.
+    conf(&h, "ipv6 route 2001:db8:9::/48 2001:db8:2::9\nno ipv6 route 2001:db8:9::/48 2001:db8:1::2");
+    eventually("another ordinary one", || way("2001:db8:c::1", "2001:db8:9::1").contains("2001:db8:2::9"));
+    conf(&h, "ipv6 route 2001:db8:9::/48 2001:db8:1::2\nno ipv6 route 2001:db8:9::/48 2001:db8:2::9");
+    eventually("the first again", || way("2001:db8:c::1", "2001:db8:9::1").contains("dev a0"));
+    assert!(!h.run("show ipv6 route").unwrap().contains("::/1"));
+    // Put back if somebody removes it, also after a comparison of everything.
+    ip("-6 route del 2001:db8:9::/48 from 2001:db8:a::/48");
+    eventually("put back", || way("2001:db8:a::1", "2001:db8:9::1").contains("dev b0"));
+    // They follow their next hops.
+    ip("link set b1 down");
+    eventually("the general one", || way("2001:db8:a::1", "2001:db8:9::1").contains("dev a0"));
+    ip("link set b1 up");
+    eventually("back", || way("2001:db8:a::1", "2001:db8:9::1").contains("dev b0"));
+    h.run("resync").unwrap();
+    wait();
+    assert!(way("2001:db8:a::1", "2001:db8:9::1").contains("dev b0"));
+    assert!(h.run("show running-config").unwrap().contains("ipv6 route 2001:db8:9::/48 from 2001:db8:a::/48 2001:db8:2::2\n"));
+    conf(&h, "no ipv6 route 2001:db8:9::/48 from 2001:db8:a::/48 2001:db8:2::2");
+    eventually("only that one is gone", || way("2001:db8:a::1", "2001:db8:9::1").contains("dev a0"));
+    eventually("nor copies", || !table().contains("2001:db8:9::/48 from "));
+    drop(z);
+    assert!(!table().contains(" from "), "{}", table());
+}
+
+fn have_nft() -> bool {
+    have("nftables", Command::new("nft").args(["add", "table", "inet", "probe"]).output().is_ok_and(|s| s.status.success()))
+}
+
+/// Rules that change packets, and one that looks at the ECN bits.
+#[test]
+fn policy_routing_that_changes_packets() {
+    if !isolate() || !have_nft() {
+        return;
+    }
+    let (r, g1, g2, z, h) = two_ways();
+    g2.run(|| ip("addr add 99.0.0.77/32 dev lo"));
+    // The first one is in the way of the second for its own packets only.
+    conf(&h, "pbr-map M seq 4\n match dst-port 5009\n match ip-protocol udp\n set nexthop 10.2.0.2\n\
+        pbr-map M seq 5\n match dst-ip 99.0.0.0/24\n match ecn 1\n set nexthop 10.3.0.2\n set dst-ip 99.0.0.77\n set dst-port 6000\n set dscp ef\n set ecn 0\n\
+        pbr-map M seq 6\n match dst-port 5002\n match ip-protocol udp\n set nexthop 10.3.0.2\n set src-ip 10.1.0.99\ninterface p1\n pbr-policy M");
+    let send = |port: u16, tos: u32| {
+        use std::os::fd::AsFd;
+        let s = udp("10.1.0.2:0", None);
+        nix::sys::socket::setsockopt(&s.as_fd(), nix::sys::socket::sockopt::Ipv4Tos, &(tos as i32)).unwrap();
+        s.send_to(b"hello", ("99.0.0.1", port)).unwrap();
+    };
+    let listen = |n: &Ns, at: &'static str| {
+        let s = n.run(move || udp(at, None));
+        s.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        s
+    };
+    let get = |s: &std::net::UdpSocket| s.recv_from(&mut [0; 16]).ok().map(|r| r.1.ip().to_string());
+    let (there, here, other) = (listen(&g2, "99.0.0.77:6000"), listen(&g1, "99.0.0.1:5001"), listen(&g1, "99.0.0.1:5009"));
+    eventually("changed and sent there", || {
+        send(5001, 1);
+        get(&there).is_some()
+    });
+    while get(&here).is_some() {}
+    send(5001, 0);
+    assert_eq!(get(&here).as_deref(), Some("10.1.0.2"), "without ECN");
+    send(5009, 1);
+    assert_eq!(get(&other).as_deref(), Some("10.1.0.2"), "the first rule");
+    assert_eq!(get(&there), None);
+    let source = listen(&g2, "99.0.0.1:5002");
+    send(5002, 0);
+    assert_eq!(get(&source).as_deref(), Some("10.1.0.99"));
+    // Without a next hop neither way nor change.
+    r.run(|| ip("link set p3 down"));
+    eventually("unchanged", || {
+        send(5001, 1);
+        get(&here).as_deref() == Some("10.1.0.2")
+    });
+    let c = h.run("show running-config").unwrap();
+    assert!(c.contains(" match ecn 1\n set nexthop 10.3.0.2\n set dst-ip 99.0.0.77\n set dst-port 6000\n set dscp 46\n set ecn 0\n"), "{c}");
+    for (w, e) in [("match vlan 5", "the interface of the VLAN"), ("match pcp 1", "the interface of the VLAN"), ("set vlan 5", "hardware"), ("strip vlan", "hardware")] {
+        assert!(h.run(&format!("pbr-map M seq 5 {w}")).unwrap_err().contains(e), "{w}");
+    }
+    assert!(h.run("pbr-map M seq 5 set src-ip 2001:db8::1").is_err());
+    let tables = || r.run(|| String::from_utf8(Command::new("nft").args(["list", "tables"]).output().unwrap().stdout).unwrap());
+    assert!(tables().contains("inet frr_pbr"));
+    conf(&h, "interface p1\n no pbr-policy");
+    eventually("no filters", || !tables().contains("inet frr_pbr"));
+    drop(z);
+}
+
+#[test]
+fn groups_with_backup_and_resilience() {
+    if !isolate() {
+        return;
+    }
+    let probe = ["nexthop add id 1 via 127.0.0.2 dev lo", "nexthop add id 2 group 1 type resilient buckets 4"];
+    let resilient = have("resilient next hop groups", probe.iter().all(|c| ip_ok(c)));
+    ip("nexthop flush");
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    conf(&h, "nexthop-group B\n nexthop 10.0.2.2\nnexthop-group G\n backup-group B\n nexthop 10.0.1.2\n nexthop 10.0.1.3\npbr-map M seq 5\n match dst-ip 99.0.0.0/8\n set nexthop-group G\ninterface a0\n pbr-policy M");
+    // An error as long as the table is empty.
+    let way = || String::from_utf8(Command::new("ip").args(["route", "show", "table", "10000"]).output().unwrap().stdout).unwrap();
+    eventually("first the group", || way().contains("10.0.1.2") && way().contains("10.0.1.3") && !way().contains("10.0.2.2"));
+    ip("link set a0 down");
+    eventually("then the backup", || way().contains("10.0.2.2"));
+    ip("link set a0 up");
+    eventually("the group again", || way().contains("10.0.1.2") && !way().contains("10.0.2.2"));
+    conf(&h, "nexthop-group G\n resilient buckets 32 idle-timer 60 unbalanced-timer 300");
+    if resilient {
+        let group = || ip("nexthop show").lines().find(|l| l.contains("resilient")).unwrap_or("").to_string();
+        eventually("resilient", || group().contains("buckets 32 idle_timer 60 unbalanced_timer 300"));
+        eventually("in use", || way().contains(group().split(' ').nth(1).unwrap_or("?")) && way().contains("10.0.1.2"));
+        // Another number of buckets needs another group.
+        conf(&h, "nexthop-group G\n resilient buckets 16 idle-timer 60 unbalanced-timer 300");
+        eventually("changed", || group().contains("buckets 16 "));
+        conf(&h, "nexthop-group G\n nexthop 10.0.1.4");
+        eventually("one more", || way().contains("10.0.1.4") && way().contains("10.0.1.2"));
+    }
+    let c = h.run("show running-config").unwrap();
+    assert!(c.contains("nexthop-group G\n resilient buckets ") && c.contains(" backup-group B\n nexthop 10.0.1.2\n"), "{c}");
+    conf(&h, "nexthop-group G\n no resilient\n no backup-group");
+    eventually("ordinary", || !ip("nexthop show").contains("resilient") && way().contains("10.0.1.2"));
+    assert!(h.run("nexthop-group G resilient buckets 300 idle-timer 1 unbalanced-timer 1").is_err());
+}
+
+/// Statements about when things happen.
+#[test]
+fn delays() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    conf(&h, "ip route 20.0.0.0/8 10.0.1.2\nip protocol static route-map M\nzebra route-map delay-timer 2\nzebra nexthop-group keep 2");
+    let route = || !ip("route show 20.0.0.0/8").is_empty();
+    wait();
+    assert!(!route(), "the map does not exist");
+    let t = Instant::now();
+    h.set_filters(filters("route-map M permit 10"));
+    eventually("after some time", route);
+    assert!(t.elapsed() >= Duration::from_millis(1900), "{:?}", t.elapsed());
+    // Groups stay for a while, and are used again if there is need.
+    let groups = || ip("nexthop show").lines().filter(|l| l.contains(" group ")).map(|l| l.split(' ').nth(1).unwrap().to_string()).collect::<Vec<_>>();
+    let g = groups();
+    assert_eq!(g.len(), 1);
+    conf(&h, "no ip route 20.0.0.0/8 10.0.1.2");
+    eventually("no route", || !route());
+    assert_eq!(groups(), g);
+    conf(&h, "ip route 20.0.0.0/8 10.0.1.2");
+    eventually("route", route);
+    assert_eq!(groups(), g);
+    conf(&h, "no ip route 20.0.0.0/8 10.0.1.2");
+    let t = Instant::now();
+    eventually("gone in the end", || groups().is_empty());
+    assert!(t.elapsed() >= Duration::from_millis(1800), "{:?}", t.elapsed());
+    // What waits takes effect at once if nothing is to wait any more.
+    conf(&h, "no zebra nexthop-group keep\nip route 20.0.0.0/8 10.0.1.2");
+    eventually("route", route);
+    h.set_filters(filters("route-map M deny 10"));
+    conf(&h, "mpls fec nexthop-resolution\nzebra nexthop resolve-via-backup\nip table range 500 600\nno fpm use-next-hop-groups");
+    assert!(route());
+    let c = h.run("show running-config").unwrap();
+    for l in ["zebra route-map delay-timer 2", "mpls fec nexthop-resolution", "zebra nexthop resolve-via-backup", "ip table range 500 600", "no fpm use-next-hop-groups"] {
+        assert!(c.lines().any(|x| x == l), "{l}\n{c}");
+    }
+    conf(&h, "no zebra route-map delay-timer");
+    eventually("denied", || !route());
+}
+
+#[test]
+fn labels_for_prefixes() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    let (c, rx) = bgp(&h);
+    c.subscribe(Subscription { label_bindings: true, ..Default::default() }).unwrap();
+    let is = |l: &[(&str, u32)]| {
+        let l: Vec<(Prefix, u32)> = l.iter().map(|(x, l)| (p(x), *l)).collect();
+        event(&rx, "bindings", move |e| matches!(e, RibEvent::LabelBindings(b) if *b == l));
+    };
+    is(&[]);
+    conf(&h, "mpls label bind 10.0.0.0/8 100\nmpls label bind 11.0.0.0/8 implicit-null");
+    is(&[("10.0.0.0/8", 100), ("11.0.0.0/8", 3)]);
+    assert!(h.run("mpls label bind 12.0.0.0/8 100").unwrap_err().contains("in use"));
+    assert!(h.run("mpls lsp 100 10.0.1.2 200").unwrap_err().contains("in use"));
+    conf(&h, "mpls label bind 10.0.0.0/8 101\nmpls lsp 100 10.0.1.2 200");
+    is(&[("10.0.0.0/8", 101), ("11.0.0.0/8", 3)]);
+    assert!(h.run("show mpls fec").unwrap().contains("10.0.0.0/8\n  Label: 101, Configured\n"));
+    assert!(h.run("show running-config").unwrap().contains("mpls label bind 11.0.0.0/8 implicit-null\n"));
+    conf(&h, "no mpls label bind 10.0.0.0/8 101");
+    is(&[("11.0.0.0/8", 3)]);
+}
+
+/// The export for a receiver that knows neither next hop groups nor replacement.
+#[test]
+fn plain_export() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, "interface d0\n type veth peer d1\n ip address 10.0.0.1/24\ninterface d1");
+    eventually("link", || ip("addr show d0").contains("10.0.0.1/24"));
+    let (c, _e) = bgp(&h);
+    add(&*c, VrfId::DEFAULT, &["10.0.0.2", "10.0.0.3"], &["20.0.0.0/24"]);
+    eventually("route", || ip("route").contains("20.0.0.0/24"));
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    conf(&h, &format!("no fpm use-next-hop-groups\nno fpm use-route-replace\nfpm address 127.0.0.1 port {}", l.local_addr().unwrap().port()));
+    let (_s, got) = receiver(&l);
+    // The number of next hops of each message about a route; 0: a removal.
+    let seen = || got.lock().unwrap().iter().map(|(ty, b)| {
+        let hops = [[10, 0, 0, 2], [10, 0, 0, 3]].iter().filter(|a| b.windows(4).any(|w| w == **a)).count();
+        assert!(matches!(*ty, libc::RTM_NEWROUTE | libc::RTM_DELROUTE), "type {ty}");
+        if *ty == libc::RTM_NEWROUTE { hops } else { 0 }
+    }).collect::<Vec<_>>();
+    eventually("the route", || seen() == [0, 2]);
+    add(&*c, VrfId::DEFAULT, &["10.0.0.3"], &["20.0.0.0/24"]);
+    eventually("changed", || seen() == [0, 2, 0, 1]);
 }
 
 #[test]

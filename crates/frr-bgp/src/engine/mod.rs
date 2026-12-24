@@ -1741,7 +1741,8 @@ impl Engine {
             RibEvent::LocatorGone { name } => self.locator_gone(&name),
             RibEvent::SidFailed { sid, error } => module_api::info!("segment {sid} was not installed: {error}"),
             RibEvent::Closed => module_api::info!("the RIB has ended; sessions and routes stay until it is back"),
-            RibEvent::VxlanGroups(_) | RibEvent::Policy { .. } => {}
+            RibEvent::LabelBindings(l) => self.label_bindings(l),
+            RibEvent::VxlanGroups(_) | RibEvent::MulticastTable(_) | RibEvent::Policy { .. } => {}
         }
         self.mark();
     }
@@ -1977,7 +1978,7 @@ impl Engine {
         let evpn = self.conf.instances.iter().any(|i| i.evpn.all_vni);
         protos.sort_unstable();
         protos.dedup();
-        let _ = r.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, redistribute: protos, fib_results: fib, locators, static_sids: self.ls.fabric.is_some(), evpn, ..Default::default() });
+        let _ = r.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, redistribute: protos, fib_results: fib, locators, static_sids: self.ls.fabric.is_some(), evpn, label_bindings: true, ..Default::default() });
     }
 
     // ---- decision process ----------------------------------------------
@@ -2098,7 +2099,7 @@ impl Engine {
         let origins = std::mem::take(&mut tab.origin);
         let origin = |p: &Path| origins.get(&(cur.get().0, p.path_id)).copied();
         let distance = |p: &Path| self.distance(i, f, cur.get().1, p, origin(p).map_or(p.peer, |o| o.1));
-        let mac = |a: &Attrs| evpn::rank(a, &|e| self.evpn.segs.contains_key(e));
+        let mac = |a: &Attrs| evpn::rank(a, &|e| self.evpn.attached(e));
         let cx = decision::Ctx {
             conf,
             store: &self.store,
@@ -2343,7 +2344,9 @@ impl Engine {
         }
         // A segment need not be on the link, wherever the neighbour is.
         let recursive = multihop || hops.iter().any(|h| matches!(h.encap, rib_api::Encap::Srv6(_)));
-        let mut r = RouteAttrs::new(NextHopGroup::new(hops, recursive), dist);
+        let mut group = NextHopGroup::new(hops, recursive);
+        group.underlay_weights = conf.underlay_weights && group.nexthops().iter().all(|h| h.weight == 1);
+        let mut r = RouteAttrs::new(group, dist);
         r.metric = if a.has(attr::F_MED) { a.med } else { 0 };
         r.tag = a.x().tag;
         r.learned = self.peers[from as usize].as_ref().map(|p| rib_api::Learned { from: p.ip(), asn: crate::wire::aspath::neighbor_as(&a.as_path) });

@@ -11,10 +11,14 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 pub const RTM_NEWNEXTHOP: u16 = 104;
 pub const RTM_DELNEXTHOP: u16 = 105;
 pub const RTM_GETNEXTHOP: u16 = 106;
+pub const RTM_GETNEXTHOPBUCKET: u16 = 118;
 pub const NHA_ID: u16 = 1;
 /// In `RTA_METRICS`.
 pub const RTAX_MTU: u16 = 2;
 pub const NHA_GROUP: u16 = 2;
+/// What spreads packets over a group: 0 a hash, 1 resilient.
+const NHA_GROUP_TYPE: u16 = 3;
+const NHA_RES_GROUP: u16 = 12;
 pub const NHA_BLACKHOLE: u16 = 4;
 pub const NHA_OIF: u16 = 5;
 pub const NHA_GATEWAY: u16 = 6;
@@ -596,9 +600,10 @@ pub fn put_neigh(m: &mut MsgBuf, seq: u32, add: bool, ifindex: u32, ip: IpAddr, 
     m.end();
 }
 
-/// Hand a neighbor back to the kernel, which checks it at its next use.
-pub fn put_stale_neigh(m: &mut MsgBuf, seq: u32, ifindex: u32, ip: IpAddr, mac: Mac) {
-    m.begin(libc::RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE, seq, &ndmsg(af(ip.is_ipv6()), ifindex, libc::NUD_STALE, 0));
+/// Hand a neighbor back to the kernel, which checks it at its next use, or right now.
+pub fn hand_over_neigh(m: &mut MsgBuf, seq: u32, ifindex: u32, ip: IpAddr, mac: Mac, now: bool) {
+    let state = if now { libc::NUD_PROBE } else { libc::NUD_STALE };
+    m.begin(libc::RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE, seq, &ndmsg(af(ip.is_ipv6()), ifindex, state, 0));
     m.ip(libc::NDA_DST, ip);
     m.attr(libc::NDA_LLADDR, &mac);
     m.end();
@@ -673,6 +678,16 @@ pub fn put_fdb(m: &mut MsgBuf, seq: u32, add: bool, e: &Fdb, place: FdbIn) {
         m.u32(NDA_SRC_VNI, e.vni);
     }
     m.end();
+}
+
+/// Make a next hop group resilient. The times are in seconds here and in hundredths there.
+pub fn put_resilience(m: &mut MsgBuf, buckets: u16, idle: u32, unbalanced: u32) {
+    m.attr(NHA_GROUP_TYPE, &1u16.to_ne_bytes());
+    m.nest(NHA_RES_GROUP | NLA_F_NESTED, |m| {
+        m.attr(1, &buckets.to_ne_bytes());
+        m.u32(2, idle.saturating_mul(100));
+        m.u32(3, unbalanced.saturating_mul(100));
+    });
 }
 
 /// Add or remove a tunnel endpoint for broadcast, unknown and multicast frames.

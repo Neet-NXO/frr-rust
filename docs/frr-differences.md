@@ -18,6 +18,7 @@
 2. **OSPFv3 的 `area X range`** 在成员网段全部被 filter-list、export-list 或 import-list 拒绝后不再发布汇总路由。
 3. **OSPFv2 的 `summary-address`** 生效时，本机会装入一条同前缀的黑洞路由。
 4. **`hostname`** 会修改系统的主机名；`show ip route` 不列出系统自己的路由（见[有意不同](#有意不同)）。
+5. **配置自动保存**：改动不需要 `write` 就写入 `frr.conf`，重启不再能撤销改错的配置。用 `commit confirmed` 或 `rollback configuration N`，见[自动保存](../crates/frr/README.md#自动保存)。由其他程序生成的 `frr.conf` 不会被覆盖。
 
 ## 修复的 FRR 问题
 
@@ -36,6 +37,7 @@
 | `no sid export` 之后仍通告已释放的 SRv6 SID；`no locator` 之后不再导出使用自己标签的路由 | 撤回该 SID；路由照常导出 | `srv6` |
 | 一批 UPDATE 的最后约 1000 个可能留在接收缓冲区，直到有新数据到达 | 全部读完 | `bgp-bench` |
 | BGP4-MIB：没有 MED、LOCAL_PREF 时为 0，原子聚合为 1；大于 2³¹ 的 AS 号变成负数 | 按 RFC 4273 为 −1 和 2；超过 16 位的 AS 号为 AS_TRANS（23456） | 源码 |
+| `no use-underlays-nexthop-weight` 清除的是另一个标志，该功能打开后只能重启关闭 | 能关闭 | 源码 |
 
 ### OSPF
 
@@ -59,6 +61,7 @@
 | 邻居的 SRv6 微段（uA）装入内核时少移一段，之后的转发找不到路 | 长度正确 | 混合组网 |
 | JSON 输出把同名的键写多次，只剩最后一个邻居、最后一个 NET | 邻居用数组；有多个 NET 时另有 `nets` | 源码 |
 | ISIS-MIB：主机名表索引、SPF 间隔、电路类型等有误（清单见 `tools/interop_snmp.py`） | 按 MIB 定义 | 混合组网 |
+| `mpls-te inter-as` 可以输入，但只回答“尚不支持” | 按 RFC 9346 发布到其他自治系统的链路（`link-params` 里有 `neighbor A.B.C.D as N` 的接口）：可限于本区域、level 2 或整个路由域，双 level 路由器负责传递；这类接口不发 Hello | 源码；模拟网络 |
 
 ### BFD、VRRP
 
@@ -100,6 +103,8 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 | 若干 `show` 命令（如 `show ip pim interface detail`）使 pimd 崩溃 | 正常输出 | 混合组网 |
 | `show running-config` 写出的 `msdp timers` 两个参数颠倒，重新载入后数值互换 | 顺序正确 | 源码 |
 | `show ip pim interface` 的源数量总是 0；若干命令的 `json` 选项没有效果 | 正确 | 源码 |
+| MLAG：连不上守护进程时，`active-active` 接口上两台路由器都转发，主机收到两份 | 由指定路由器（DR）转发 | 源码；系统测试 |
+| MLAG：对端断开后，主路由器仍不把继承自 (*,G) 的共享接口放进 (S,G)；(S,G) 与 (*,G) 的选举结果不同时两台都不转发 | 只看该表项自己的选举结果 | 源码；模拟网络 |
 
 ### NHRP、Babel、SR policy
 
@@ -118,18 +123,21 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 | FRR 10.7.1 的问题 | 这里 | 依据 |
 |---|---|---|
 | `no mpls enable` 之后内核仍然接收带标签的报文 | 一并关闭 | 源码 |
+| `ipv6 route P from S`：内核里 P 一旦有了限定来源的路由，其他来源的报文就看不到 P 的普通路由，会走更短的前缀或不可达 | 自动把普通路由补给其余来源（内核中显示为 `from ::/1` 和 `from 8000::/1`） | 系统测试 |
+| 策略路由：Linux 上忽略 `match ecn`，规则因此匹配了更多报文；忽略 `set src-ip`、`dst-ip`、`src-port`、`dst-port`、`dscp`、`ecn` | 用 nftables 实现 | 源码、系统测试 |
+| `nexthop-group` 的 `backup-group`、`resilient` 只有测试用的 sharpd 使用，策略路由忽略；弹性组的两个计时器在内核中是配置值的 10 倍 | 用于策略路由，时间正确 | 源码、系统测试 |
 | 外层配置删除后，再删内层会报错或把外层重新建出来 | 任何顺序都可以，见 [删除配置](../crates/frr/README.md#删除配置) | `crates/frr/tests/removal.rs` |
 
 ## 有意不同
 
 ### 整体
 
-- 一个程序 `frr` 取代各守护进程，外加守护它们的主进程，不需要 watchfrr 和 `/etc/frr/daemons`。协议崩溃只影响自己。对应关系见 [`crates/frr`](../crates/frr/README.md#对应关系)。
+- 一个程序 `frr` 取代各守护进程，外加守护它们的主进程，不需要 watchfrr 和 `/etc/frr/daemons`：配置用到哪个协议，就启动哪个协议的进程，不再用到时退出，见[按需启动协议进程](../crates/frr/README.md#按需启动协议进程)。协议崩溃只影响自己。对应关系见 [`crates/frr`](../crates/frr/README.md#对应关系)。
 - 没有 ZAPI，原版的守护进程不能接入。
 - `hostname` 同时修改系统的主机名和 `/etc/hostname`。
 - `show ip route` 不列出系统或管理员自己的路由，只在末尾提示数量；它们仍参与选路、下一跳解析和 `redistribute kernel`。用 `show ip route kernel` 或指定地址、前缀查看。
 - SNMP 只能读取。
-- 除了 FRR 的 `configure terminal`，还有事务模式：`configure transaction` 收集改动，`commit` 后生效。见 [修改配置](../crates/frr/README.md#修改配置)。
+- 除了 FRR 的 `configure terminal`，还有事务模式：`configure transaction` 收集改动，`commit` 后生效并保存；`configure exclusive` 独占配置。见 [修改配置](../crates/frr/README.md#修改配置)。
 - 命令行默认分页，配置模式的 `show` 可以按层级查看，见 [frr 的说明](../crates/frr/README.md#查看配置与分页)。
 
 ### BGP
@@ -141,6 +149,7 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 - 启用 `capability dynamic` 时，增删地址族不需要重建会话（add-path 仍需要）。
 - `neighbor X capability extended-nexthop` 在 IPv4 会话上也会通告。
 - zebra 进程重启时会话、路由表和标签都保留，新进程重新得到全部路由；它还不知道的下一跳、接口和重分发路由在 60 秒内按原状态对待。
+- EVPN 多归属：`evpn mh startup-delay` 只在整个程序启动、以及上行口全部中断又恢复时让接入口暂不启用；zebra 进程自己重启时不会，流量不中断。故障时把主机切换到同段的其他路由器总是由本程序完成；内核 6.6 以上并使用 `external` 的 VXLAN 设备时，内核还会先自行切换，`evpn mh redirect-off` 只关闭后者。同段其他路由器不再通告某个主机的 IP 时，立即让内核询问它，有应答就作为本机学到的主机通告，不必等到 `neigh-holdtime` 结束。
 - EVPN 的重复地址检测在 BGP 而不是 zebra 里，`show evpn <mac|arp-cache> vni <all|N> duplicate` 列出；被冻结的主机会撤回。
 - BGP-LS 还发布伪节点和 OSPFv3，链路带有协议知道的全部属性。所有数据库的标识符都是 0，只包含默认 VRF。
 - BMP：包含 add-path 标识；下一跳不可达的路由仍作为策略之后的路由上报；收集器太慢时跳过中间状态；改变某个 target 的监听或目的地会重连它的所有收集器。
@@ -149,12 +158,15 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 
 ### 其他协议
 
-- **PIM**：Auto-RP 的宣告和发现从每个 PIM 接口发出。只在链路内有效的 MLD 组不转发也不显示。IPv6 PIM 支持 BFD（`ipv6 pim bfd`），FRR 没有。计数器和虚接口编号不同，直连源的表项带 T 标志。没有 mlagd，MLAG 命令只保存配置。
+- **日志**：`log unique-id` 默认关闭（FRR 默认打开），编号也与 FRR 的不同。没有错误类别，因此没有 `log error-category` 这条命令。`log monitor 级别` 决定 `terminal monitor` 显示哪些消息；FRR 接受这条语句但不起作用，总是全部显示。
+- **PIM**：Auto-RP 的宣告和发现从每个 PIM 接口发出。只在链路内有效的 MLD 组不转发也不显示。IPv6 PIM 支持 BFD（`ipv6 pim bfd`），FRR 没有。计数器和虚接口编号不同，直连源的表项带 T 标志。MLAG 与 FRR 一样依赖外部守护进程（Cumulus 的 `clagd`，套接字 `/var/run/clag-zebra.socket`），接口和消息相同；`show ip pim mlag` 里没有守护进程时为空。
 - **NHRP**：绑定的 MTU 作为内核路由的 metric；只装入前缀的路由，不像 FRR 那样再装一条到所查询地址的路由。
 - **Babel**：运行中可以修改过滤器，重新允许的路由会立即请求；`show babel parameters` 显示这里的设置。
 - **SR policy**：`pce-config`、`pce` 的修改立即作用于已有会话；本地端口任意，本地地址取自接口（FRR 用端口 4189 和路由器 ID）；不为等待 IPv6 地址而推迟连接；服务器找不到的路径以“无路由”状态委托出去；`pce-config default` 这个名字保留给默认值；`show pathd ted database` 的排版不同。
 - **流量工程数据库**：广播网络用伪节点表示；OSPF 还列出掩码不是 /32 的末梢网段。
-- **FPM**：路由总是引用 nexthop group，相当于 FRR 默认的 `fpm use-next-hop-groups`。
+- **下一跳**：标签路径总会经递归下一跳解析，下一跳总能使用沿途路由的备份，相当于一直启用 `mpls fec nexthop-resolution` 和 `zebra nexthop resolve-via-backup`；这两条语句可以写，但没有区别。
+- **route-map 与内核中的 nexthop group**：默认立即生效、立即删除，FRR 分别等待 5 秒和 180 秒。要等待时配置 `zebra route-map delay-timer`、`zebra nexthop-group keep`。
+- **`ip table range`** 只用于 Flowspec 重定向的路由表；策略路由用 `pbr table range`。
 
 ## 为互通保留的 FRR 做法
 
@@ -181,17 +193,13 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 
 ### FRR 有而这里没有
 
-`tools/commands.py` 从编译好的 FRR 源码中取出全部命令逐条试验。2119 种配置语句中有 83 条不认识，执行时报错，不会假装接受：
+`tools/commands.py` 从编译好的 FRR 源码中取出全部命令逐条试验。2119 种配置语句中有 50 条不认识，执行时报错，不会假装接受：
 
 - **内部接口**：VNC（`vnc ...`、`rfp ...`）、`mgmt ...`。配置与提交在这里用 `configure transaction`、NETCONF 或 gRPC。
-- **内部队列的参数**：`zebra work-queue`、`zapi-packets`、`dplane limit`、`route-map delay-timer`、`kernel netlink batch-tx-buf`、`nexthop kernel enable`、`nexthop proto only`、`nexthop-group keep`、`fpm use-*`。这里没有对应的机制。
-- **待补**：
-  - EVPN：默认 VRF 的 `vni`；`evpn mh` 的 `mac-holdtime`、`neigh-holdtime`、`startup-delay`、`redirect-off`、`bypass`
-  - 路由：`nexthop-group` 的 `resilient` 与 `backup-group`；`ipv6 route ... from`；`ip import-table ... mrib`；`ip mroute ... bfd`
-  - MPLS：`mpls fec nexthop-resolution`、`mpls label bind`
-  - 协议：PIM 的 MLAG、IS-IS 的 `mpls-te inter-as`、OSPF 的 `bfd ... quick`
-  - 日志：`log monitor`、`log unique-id`
-- **需要转发硬件**：策略路由的 `match ecn|pcp|vlan` 和改写报文的 `set ...`，Linux 的策略路由规则没有对应的功能。
+- **内部队列的参数**：`zebra work-queue`、`zapi-packets`、`dplane limit`、`kernel netlink batch-tx-buf`、`nexthop proto only`（只对 FRR 的测试守护进程有意义）、`nexthop kernel enable`。这里没有对应的机制。
+- **FRR 的测试命令**：`bgp local-mac vni N mac X seq N`，向 BGP 伪造一个本机的主机。
+- **不是完整的语句**：工具按语法生成的最短形式有时缺少必需的值，如 `timers lsa min-arrival`、`match vpn dataplane`，FRR 同样拒绝或当作 `no`。约 10 条。
+- **需要转发硬件**：策略路由的 `match vlan|pcp`、`set vlan|pcp|queue-id`、`strip vlan`（Linux 在路由之前已去掉 VLAN 标签，应把策略用在 VLAN 接口上），以及 DPDK 用的 `pbr nexthop-resolve`。FRR 在 Linux 上接受这些语句，但不起作用。
 
 ## 如何得出与维护
 

@@ -33,6 +33,8 @@ pub(super) struct Rejoin {
     /// Next hops that were reachable and are not at the moment.
     late: HashMap<(VrfId, IpAddr), NextHopStatus>,
     unseen: HashSet<Known>,
+    /// What it said last about them; it may still be reading its configuration.
+    bindings: Vec<(rib_api::Prefix, u32)>,
 }
 
 /// What goes to the RIB in order.
@@ -78,7 +80,7 @@ impl Engine {
             Err(e) => panic!("cannot start a thread: {e}"),
         }
         self.rib = Some(r.clone());
-        self.rejoin = Rejoin { until: Some(Instant::now() + PATIENCE), late: HashMap::new(), unseen: self.known() };
+        self.rejoin = Rejoin { until: Some(Instant::now() + PATIENCE), late: HashMap::new(), unseen: self.known(), bindings: vec![] };
         // First what the rest refers to.
         self.subscribe();
         for i in &self.advertise {
@@ -188,6 +190,10 @@ impl Engine {
             RibEvent::Vni(v) => drop(unseen.remove(&Known::Vni(v.vni))),
             RibEvent::LocalMac(m) => drop(unseen.remove(&Known::Mac(m.vni, m.mac, m.ip))),
             RibEvent::Segment(s) => drop(unseen.remove(&Known::Segment(s.esi))),
+            RibEvent::LabelBindings(l) => {
+                self.rejoin.bindings.clone_from(l);
+                return None;
+            }
             _ => {}
         }
         Some(ev)
@@ -205,6 +211,7 @@ impl Engine {
         for s in old.late.into_values() {
             self.rib_event(RibEvent::NextHop(s));
         }
+        self.rib_event(RibEvent::LabelBindings(old.bindings));
         let mut unseen: Vec<Known> = old.unseen.into_iter().collect();
         // Interfaces and VRFs last, as what is in them goes with them.
         unseen.sort_by_key(|k| matches!(k, Known::Interface(..)) as u8 + 2 * matches!(k, Known::Vrf(..)) as u8);

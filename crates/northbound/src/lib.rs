@@ -4,6 +4,7 @@ pub mod config;
 pub mod data;
 pub mod edit;
 pub mod grpc;
+mod line;
 pub mod map;
 pub mod netconf;
 #[allow(clippy::all)]

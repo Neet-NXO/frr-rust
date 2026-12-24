@@ -9,8 +9,21 @@ use sys::Wake;
 
 /// For one terminal. Whoever serves it waits for `wake`.
 pub struct Notices {
-    queue: Mutex<VecDeque<String>>,
+    queue: Mutex<Queue>,
     pub wake: Wake,
+}
+
+#[derive(Default)]
+struct Queue {
+    lines: VecDeque<String>,
+    /// Lines that had no place.
+    lost: usize,
+}
+
+const ROOM: usize = 1000;
+
+pub fn lost(n: usize) -> String {
+    format!("({n} messages left out: too many at once)")
 }
 
 impl Notices {
@@ -21,15 +34,20 @@ impl Notices {
     pub fn push(&self, text: &str) {
         let mut q = lock(&self.queue);
         // Of somebody who has been away only the latest matters.
-        if q.len() == 16 {
-            q.pop_front();
+        if q.lines.len() == ROOM {
+            q.lines.pop_front();
+            q.lost += 1;
         }
-        q.push_back(text.into());
+        q.lines.push_back(text.into());
         self.wake.wake();
     }
     pub fn pop(&self) -> Option<String> {
         self.wake.clear();
-        lock(&self.queue).pop_front()
+        let mut q = lock(&self.queue);
+        match std::mem::take(&mut q.lost) {
+            0 => q.lines.pop_front(),
+            n => Some(lost(n)),
+        }
     }
 }
 
@@ -71,7 +89,8 @@ mod tests {
     #[test]
     fn queue() {
         let n = Notices::new().unwrap();
-        (0..20).for_each(|i| n.push(&i.to_string()));
-        assert_eq!(std::iter::from_fn(|| n.pop()).collect::<Vec<_>>().len(), 16);
+        (0..ROOM + 5).for_each(|i| n.push(&i.to_string()));
+        let all: Vec<_> = std::iter::from_fn(|| n.pop()).collect();
+        assert_eq!((all.len(), &*all[0], &*all[1]), (ROOM + 1, &*lost(5), "5"));
     }
 }

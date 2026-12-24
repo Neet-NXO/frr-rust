@@ -34,6 +34,11 @@ pub fn watch(fd: &impl AsRawFd, write: bool) -> pollfd {
     pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN | if write { libc::POLLOUT } else { 0 }, revents: 0 }
 }
 
+/// After [`poll`]: whether the other side has closed the connection, in both directions.
+pub fn hung_up(fd: &pollfd) -> bool {
+    fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+}
+
 /// Wait until something happens. Returns how many descriptors have something; also 0 if a
 /// signal came.
 pub fn poll(fds: &mut [pollfd], wait: Option<Duration>) -> usize {

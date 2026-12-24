@@ -6,12 +6,15 @@
 
 use crate::notices::{self, Notices};
 use crate::gone::{self, Gone};
+use crate::guard::WANTED;
 use crate::grammar::{Grammar, Match};
+use crate::monitor::Monitors;
 use crate::remote::{Conn, End, Op, Remote};
+use crate::saving::{Change, Saver};
 use crate::tree::{self, Tree};
 use module_api::rib_api::wire;
 use module_api::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -40,6 +43,12 @@ pub const SNAPSHOT: &str = "running.conf";
 /// Time and configuration to go back to, if a commit is not confirmed.
 pub const CONFIRM: &str = "confirm.conf";
 const TICK: Duration = Duration::from_secs(10);
+/// A process that nothing is configured for any more ends after this time: often the
+/// next statements bring its protocol back.
+const LINGER: Duration = Duration::from_secs(5);
+/// Statements of which there can be very many, and that no protocol needs to see before
+/// it runs.
+const PLAIN: [&str; 6] = ["ip prefix-list ", "ipv6 prefix-list ", "access-list ", "ipv6 access-list ", "ip route ", "ipv6 route "];
 /// The module that all after it depend on.
 const RIB: &str = "zebra";
 
@@ -69,6 +78,15 @@ struct State {
     config: String,
     /// Statements from the time when this module was down.
     pending: Vec<Pending>,
+    /// It has no process because it needs none. `config` is what it said last that nobody
+    /// else keeps, such as settings of interfaces.
+    idle: bool,
+    /// Has a process, but does not need it any more.
+    unused_since: Option<Instant>,
+    /// `config` is not known yet: another management process was there before.
+    unasked: bool,
+    /// Since when it has been seen not to run.
+    down_since: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -82,6 +100,8 @@ struct Slot {
     module: Box<dyn Module>,
     state: Mutex<State>,
     remote: bool,
+    /// `None`: always runs.
+    demand: Option<Demand>,
     /// A process that waits for its module's configuration.
     conn: Mutex<Option<Conn>>,
 }
@@ -157,10 +177,13 @@ pub struct Host {
     order: Mutex<()>,
     tx: Mutex<Sender<Event>>,
     confirm: Mutex<Option<Confirm>>,
-    /// Held during a commit, so that going back comes before or after it as a whole.
-    committing: Mutex<()>,
+    /// Held during each change as a whole, see [`crate::saving`].
+    pub(crate) change: Mutex<()>,
+    pub(crate) saver: Saver,
     /// Terminals.
     listeners: Mutex<Vec<Weak<Notices>>>,
+    /// Those that show log messages.
+    monitors: Arc<Monitors>,
     run_dir: Option<PathBuf>,
     /// Signals a change of `Slot::conn`.
     arrived: Condvar,
@@ -177,6 +200,8 @@ pub struct Host {
 pub struct ModuleInfo {
     pub name: &'static str,
     pub up: Option<Duration>,
+    /// Nothing is configured for it.
+    pub idle: bool,
     pub restarts: u32,
     pub last_failure: Option<String>,
     /// Its process, if it is not this one.
@@ -200,16 +225,23 @@ impl Host {
         }
         let (tx, rx) = channel();
         let remote = |n: &str| processes.as_ref().is_some_and(|p| !p.local.contains(&n));
+        let saver = Saver::new(opt.config.clone(), processes.as_ref().map(|p| p.run_dir.clone()));
         let host = Arc::new(Host {
             opt,
-            slots: modules.into_iter().map(|module| Slot { remote: remote(module.name()), module, state: Mutex::default(), conn: Mutex::default() }).collect(),
+            change: Mutex::default(),
+            saver,
+            slots: modules.into_iter().map(|module| {
+                let remote = remote(module.name());
+                let demand = module.demand().filter(|_| remote);
+                Slot { remote, state: Mutex::new(State { idle: demand.is_some(), ..Default::default() }), demand, module, conn: Mutex::default() }
+            }).collect(),
             services: Services::default(),
             grammar,
             order: Mutex::default(),
             tx: Mutex::new(tx),
             confirm: Mutex::default(),
-            committing: Mutex::default(),
             listeners: Mutex::default(),
+            monitors: Arc::default(),
             gone: Mutex::default(),
             run_dir: processes.as_ref().map(|p| p.run_dir.clone()),
             arrived: Condvar::new(),
@@ -218,13 +250,29 @@ impl Host {
             log: Mutex::default(),
             snmp: Mutex::default(),
         });
-        let mut resume = false;
+        let mut old = None;
         if let Some(p) = processes {
-            resume = p.resume && host.resume();
+            old = if p.resume { host.resume() } else { None };
+            // To start what the configuration needs together with the rest.
+            let mut needed = if old.is_some() { BTreeSet::new() } else {
+                host.needed(&tree::numbered(&std::fs::read_to_string(&host.opt.config).unwrap_or_default()).0)
+            };
+            if p.resume {
+                let names = std::fs::read_to_string(p.run_dir.join(WANTED)).unwrap_or_default();
+                needed.extend(host.slots.iter().enumerate().filter(|s| s.1.demand.is_some() && names.lines().any(|n| n == s.1.module.name())).map(|s| s.0));
+            }
+            for (i, s) in host.slots.iter().enumerate() {
+                let mut st = lock(&s.state);
+                st.idle &= !needed.contains(&i);
+                if st.idle {
+                    st.pending.clear();
+                }
+            }
+            host.choose();
             let h = host.clone();
             std::thread::Builder::new().name("arrivals".into()).spawn(move || h.arrivals(p.listener)).map_err(|e| e.to_string())?;
             let end = Instant::now() + ARRIVE;
-            for s in &host.slots {
+            for s in host.slots.iter().filter(|s| !lock(&s.state).idle) {
                 if !host.wait_for(s, end) {
                     error!("{} does not start; going on without it", s.module.name());
                 }
@@ -232,7 +280,7 @@ impl Host {
         }
         {
             let _o = lock(&host.order);
-            for i in 0..host.slots.len() {
+            for i in (0..host.slots.len()).filter(|i| !host.idle(*i)) {
                 if let Err(e) = host.launch(i, false) {
                     if host.slots[i].module.name() == RIB && !host.slots[i].remote {
                         return Err(format!("{RIB}: {e}"));
@@ -240,9 +288,19 @@ impl Host {
                 }
             }
         }
-        if !resume {
-            host.load_startup()?;
+        let mut read_now = None;
+        match old {
+            None => read_now = Some(host.load_startup()?),
+            // The process that knew these has ended long ago.
+            Some(old) => {
+                let now = host.running();
+                let kept: Vec<ConfigLine> = old.into_iter().filter(|l| host.for_idle(l, Need::Shared).is_some() && !now.contains(l)).collect();
+                if !kept.is_empty() {
+                    host.configure(&kept);
+                }
+            }
         }
+        host.begin_saving(read_now).map_err(|e| format!("cannot save the configuration: {e}"))?;
         let h = host.clone();
         let t = std::thread::Builder::new().name("supervisor".into()).spawn(move || h.supervise(rx)).map_err(|e| e.to_string())?;
         Ok((host, t))
@@ -281,22 +339,180 @@ impl Host {
         g.is_some()
     }
 
-    /// Take over what the previous management process left. False: nothing.
-    fn resume(&self) -> bool {
-        let Some(d) = &self.run_dir else { return false };
-        let Ok(text) = std::fs::read_to_string(d.join(SNAPSHOT)) else { return false };
+    /// Take over what the previous management process left, if there is anything.
+    fn resume(&self) -> Option<Vec<ConfigLine>> {
+        let d = self.run_dir.as_ref()?;
+        let text = std::fs::read_to_string(d.join(SNAPSHOT)).ok()?;
         info!("taking over from the previous management process");
         // Those that have their configuration still will not be given this.
         let (lines, _) = tree::numbered(&text);
         for s in &self.slots {
-            lock(&s.state).pending = lines.iter().map(|l| Pending { line: l.clone(), known: true }).collect();
+            let mut st = lock(&s.state);
+            st.pending = lines.iter().map(|l| Pending { line: l.clone(), known: true }).collect();
+            st.unasked = true;
         }
         if let Ok(t) = std::fs::read_to_string(d.join(CONFIRM)) {
             if let Some((at, old)) = t.split_once('\n').and_then(|(a, t)| Some((a.parse().ok()?, t))) {
                 *lock(&self.confirm) = Some(Confirm::new(Duration::from_secs(at), old.into()));
             }
         }
-        true
+        Some(lines)
+    }
+
+    // ---- processes that only run when needed; `order` is held ----
+
+    fn idle(&self, i: usize) -> bool {
+        lock(&self.slots[i].state).idle
+    }
+
+    /// Tell the main process which ones are to run.
+    fn choose(&self) {
+        let Some(d) = &self.run_dir else { return };
+        let names: String = self.slots.iter().filter(|s| s.demand.is_some() && !lock(&s.state).idle).flat_map(|s| [s.module.name(), "\n"]).collect();
+        if let Err(e) = save(&d.join(WANTED), &names) {
+            error!("{}: {e}", d.join(WANTED).display());
+        }
+        if let Some(p) = rustix::process::getppid() {
+            crate::guard::kill(p.as_raw_nonzero().get(), sys::signal::Kind::SIGUSR2);
+        }
+    }
+
+    /// The first module without a process that needs this statement at least so much.
+    fn for_idle(&self, l: &ConfigLine, least: Need) -> Option<usize> {
+        self.slots.iter().position(|s| s.demand.is_some_and(|d| (d.need)(l) >= least) && lock(&s.state).idle)
+    }
+
+    /// Modules without a process that has to judge these statements.
+    fn needed(&self, lines: &[ConfigLine]) -> BTreeSet<usize> {
+        let mut set = BTreeSet::new();
+        for (i, s) in self.slots.iter().enumerate() {
+            let Some(d) = s.demand else { continue };
+            let kept = {
+                let st = lock(&s.state);
+                if !st.idle {
+                    continue;
+                }
+                tree::numbered(&st.config).0
+            };
+            let mut last: Option<&ConfigLine> = None;
+            for l in lines {
+                if d.word.is_some_and(|w| mentions(l, w)) {
+                    set.insert(i);
+                    break;
+                }
+                // All in one `router` section need the same.
+                let same = last.replace(l).is_some_and(|o| Arc::ptr_eq(&o.path, &l.path)) && l.parent(0).is_some_and(|p| p.starts_with("router "));
+                if same || l.path.is_empty() && kept.is_empty() && PLAIN.iter().any(|p| l.line.starts_with(p)) {
+                    continue;
+                }
+                let (no, w) = l.words();
+                let judge = (d.need)(l) >= Need::Judge;
+                // To remove what is not there takes no process.
+                let whole = l.path.is_empty() && (w[0] == "debug" || Section::Top.opens(&w).is_some());
+                if judge && !(no && whole) || no && kept.iter().any(|k| goes_with(k, l, &w)) {
+                    set.insert(i);
+                    break;
+                }
+            }
+        }
+        set
+    }
+
+    /// Start these processes and tell them all that is configured.
+    fn start_needed(&self, set: &BTreeSet<usize>) {
+        if set.is_empty() {
+            return;
+        }
+        let texts: Vec<String> = (0..self.slots.len()).map(|i| self.config_of(i)).collect();
+        for &i in set {
+            let mut others = Tree::default();
+            for (_, t) in texts.iter().enumerate().filter(|(n, _)| *n != i && self.slots[*n].module.name() != crate::core::NAME) {
+                others.merge(t);
+            }
+            let mut st = lock(&self.slots[i].state);
+            info!("starting the process of {}, which the configuration needs", self.slots[i].module.name());
+            (st.idle, st.unused_since, st.failures) = (false, None, 0);
+            st.pending = tree::lines(&others).into_iter().map(|line| Pending { line, known: true }).collect();
+        }
+        self.choose();
+        let end = Instant::now() + RETURN;
+        for &i in set {
+            if self.wait_for(&self.slots[i], end) {
+                let _ = self.launch(i, false);
+            } else {
+                error!("{} does not start; going on without it", self.slots[i].module.name());
+            }
+        }
+    }
+
+    /// Whether a module has something to do. `others`: for those that work for them.
+    fn in_use(&self, i: usize, others: bool) -> bool {
+        let s = &self.slots[i];
+        let Some(d) = s.demand else { return true };
+        {
+            let st = lock(&s.state);
+            let runs = |l: &ConfigLine| !l.line.starts_with("no ") && (d.need)(l) == Need::Run;
+            let mut c = module_api::Cursor::default();
+            if st.config.lines().filter_map(|l| c.feed(l)).any(|l| runs(&l)) || st.pending.iter().any(|p| !p.known && runs(&p.line)) {
+                return true;
+            }
+        }
+        let Some(word) = d.word.filter(|_| others) else { return false };
+        (0..self.slots.len()).filter(|j| *j != i && !self.idle(*j) && self.in_use(*j, false)).any(|j| {
+            let t = lock(&self.slots[j].state).config.clone();
+            t.contains(word) && tree::numbered(&t).0.iter().any(|l| mentions(l, word))
+        })
+    }
+
+    /// End processes that have had nothing to do for a while, and start those that
+    /// others need.
+    fn review(&self) {
+        // Somebody is configuring: next time.
+        let Ok(_o) = self.order.try_lock() else { return };
+        let mut start = BTreeSet::new();
+        for (i, s) in self.slots.iter().enumerate().filter(|s| s.1.demand.is_some()) {
+            let used = self.in_use(i, true);
+            let mut st = lock(&s.state);
+            if st.idle {
+                if used {
+                    start.insert(i);
+                }
+            } else if used {
+                st.unused_since = None;
+            } else if st.unused_since.get_or_insert_with(Instant::now).elapsed() >= LINGER {
+                drop(st);
+                self.retire(i);
+            }
+        }
+        self.start_needed(&start);
+    }
+
+    fn retire(&self, i: usize) {
+        let slot = &self.slots[i];
+        let name = slot.module.name();
+        // What others show is theirs to keep: they can change it.
+        let mut others = Tree::default();
+        (0..self.slots.len()).filter(|n| *n != i).for_each(|n| others.merge(&self.config_of(n)));
+        let mut kept = Tree::default();
+        tree::numbered(&self.config_of(i)).0.iter().filter(|l| !others.contains(l)).for_each(|l| kept.add(l));
+        let live = {
+            let mut st = lock(&slot.state);
+            // Its end is no failure.
+            st.generation += 1;
+            (st.idle, st.unused_since, st.retry_at, st.config) = (true, None, None, kept.render());
+            st.pending.clear();
+            st.live.take()
+        };
+        info!("ending the process of {name}, which nothing needs any more");
+        self.choose();
+        // The next one must not meet it.
+        let end = Instant::now() + STOP;
+        if let Some(r) = live.as_ref().and_then(|l| l.remote.as_ref()) {
+            while !r.has_ended() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        lock(&slot.conn).take();
     }
 
     /// Keep a copy of the running configuration.
@@ -329,6 +545,26 @@ impl Host {
                 *g = new;
             }
         }
+        self.sync_monitors(&conf);
+    }
+
+    fn sync_monitors(&self, conf: &str) {
+        self.monitors.sync(crate::core::monitor_level(conf), || {
+            let of = |s: &Slot| Some((s.module.name(), lock(&s.state).live.as_ref()?.remote.clone()?));
+            self.slots.iter().filter_map(of).collect()
+        });
+    }
+
+    /// Show log messages at a terminal, or no longer.
+    pub fn monitor(&self, n: &Arc<Notices>, module: Option<&str>, on: bool) {
+        self.monitors.choose(n, module, on);
+        self.sync_monitors(&self.core_config());
+    }
+
+    /// By its name, or that of FRR's daemon.
+    pub fn module_named(&self, name: &str) -> Option<&'static str> {
+        let known = self.slots.iter().map(|s| s.module.name()).find(|n| *n == name);
+        known.or_else(|| crate::core::module_of(name)).or((name == crate::guard::MGMT).then_some(crate::guard::MGMT))
     }
 
     /// The latest log messages of all processes.
@@ -402,12 +638,14 @@ impl Host {
                 });
                 let r = Arc::new(r.map_err(|e| e.to_string())?);
                 let _ = r.ask(Op::Log, lock(&self.log).as_bytes());
+                self.monitors.attach(name, &r, !ready);
                 Live { ctx, instance: r.clone(), remote: Some(r) }
             }
         };
         {
             let mut st = lock(&slot.state);
             st.live = Some(live.clone());
+            st.down_since = None;
             st.started = Some(Instant::now());
         }
         if ready {
@@ -440,15 +678,15 @@ impl Host {
         Ok(())
     }
 
-    /// Prefix lists, access lists, route maps and key chains, for a module that starts.
-    /// `core` has them; what the others give as their configuration refers to them.
+    /// Prefix lists, access lists, route maps, key chains and the name, for a module that
+    /// starts. `core` has them; what the others give as their configuration refers to them.
     fn shared_lists(&self, name: &str) -> Vec<ConfigLine> {
         if name == crate::core::NAME {
             return vec![];
         }
         let mut f = filter::Filters::default();
         let (mut lines, _) = tree::numbered(&self.core_config());
-        lines.retain(|l| f.configure(l) != Err(CmdError::Unknown));
+        lines.retain(|l| ["hostname ", "domainname ", "frr defaults "].iter().any(|p| l.line.starts_with(p)) || f.configure(l) != Err(CmdError::Unknown));
         lines
     }
 
@@ -532,7 +770,8 @@ impl Host {
                 if r.len() != lines.len() {
                     warn!("{name}: {} results for {} statements", r.len(), lines.len());
                 }
-                lock(&self.slots[i].state).config = config;
+                let mut st = lock(&self.slots[i].state);
+                (st.config, st.unasked) = (config, false);
                 Ok(r)
             }
             Err(e) => {
@@ -550,7 +789,8 @@ impl Host {
             let confirm = lock(&self.confirm).as_ref().map(|c| Instant::now() + c.left().saturating_sub(c.remind.unwrap_or_default()));
             // Time is up, but a commit is under way: not again at once.
             let confirm = confirm.map(|t| t.max(Instant::now() + Duration::from_millis(5)));
-            let next = self.slots.iter().filter_map(|s| lock(&s.state).retry_at).chain(confirm).chain(copy_at).min();
+            let unused = self.slots.iter().filter_map(|s| lock(&s.state).unused_since).map(|t| t + LINGER).collect::<Vec<_>>();
+            let next = self.slots.iter().filter_map(|s| lock(&s.state).retry_at).chain(unused).chain(confirm).chain(copy_at).min();
             let wait = next.map_or(TICK, |t| t.saturating_duration_since(Instant::now()).min(TICK));
             let e = rx.recv_timeout(wait);
             if copy_at.is_none() {
@@ -568,6 +808,7 @@ impl Host {
             }
             self.retry();
             self.refresh();
+            self.review();
             self.unconfirmed();
             if copy_at.is_some_and(|t| t <= Instant::now()) {
                 copy_at = None;
@@ -620,8 +861,8 @@ impl Host {
     fn arrival(&self, i: usize) {
         let _o = lock(&self.order);
         let s = &self.slots[i];
-        // It can have been taken care of already.
-        if lock(&s.conn).is_none() {
+        // It can have been taken care of already, or be about to end.
+        if lock(&s.conn).is_none() || self.idle(i) {
             return;
         }
         let old = lock(&s.state).live.as_ref().and_then(|l| l.remote.clone());
@@ -649,6 +890,7 @@ impl Host {
         let _o = lock(&self.order);
         let all = self.slots[i].module.name() == RIB;
         let mut set: Vec<usize> = if all { (i..self.slots.len()).collect() } else { vec![i] };
+        set.retain(|n| !self.idle(*n));
         set.retain(|n| *n == i || !self.slots[*n].remote || (self.slots[*n].module.uses_rib() && !self.slots[*n].module.survives_rib()));
         // Processes that need the RIB end after it: a new one could otherwise find
         // the old RIB, and would have to start once more.
@@ -698,7 +940,7 @@ impl Host {
 
     fn unconfirmed(&self) {
         // The commit that is under way can be the confirmation.
-        let Ok(_c) = self.committing.try_lock() else { return };
+        let Some(_c) = self.try_committing() else { return };
         let mut confirm = lock(&self.confirm);
         let Some(c) = &mut *confirm else { return };
         let left = c.left();
@@ -770,8 +1012,7 @@ impl Host {
     }
 
     /// Go back at once. None if there is nothing to go back to.
-    pub fn cancel_confirm(&self) -> Option<Vec<String>> {
-        let _c = self.committing();
+    pub fn cancel_confirm(&self, _: &Change) -> Option<Vec<String>> {
         let c = lock(&self.confirm).take()?;
         self.keep_confirm(&None);
         let errors = self.go_back(&c.old);
@@ -785,15 +1026,13 @@ impl Host {
         self.replace(old)
     }
 
-    /// Until the result is dropped the time for `commit` does not run out.
-    pub fn committing(&self) -> MutexGuard<'_, ()> {
-        lock(&self.committing)
-    }
-
     // ---- for the command line ----
 
     pub fn restart_module(&self, name: &str) -> Result<(), String> {
         let i = self.slots.iter().position(|s| s.module.name() == name).ok_or(format!("no module {name}"))?;
+        if self.idle(i) {
+            return Err(format!("{name} is not in use: nothing is configured for it"));
+        }
         let (tx, rx) = channel();
         lock(&self.tx).send(Event::Restart(i, tx)).map_err(|_| "shutting down")?;
         rx.recv().unwrap_or_else(|_| Err("shutting down".into()))
@@ -810,6 +1049,7 @@ impl Host {
     }
 
     pub fn stop(&self) {
+        self.finish();
         let _ = lock(&self.tx).send(Event::Stop);
     }
 
@@ -821,6 +1061,7 @@ impl Host {
                 ModuleInfo {
                     name: s.module.name(),
                     up: st.live.as_ref().and(st.started).map(|t| t.elapsed()),
+                    idle: st.idle,
                     restarts: st.restarts,
                     last_failure: st.last_failure.clone(),
                     pid: st.live.as_ref().and_then(|l| Some(l.remote.as_ref()?.pid)),
@@ -834,7 +1075,12 @@ impl Host {
     ///
     /// Sections can be removed before what is in them. That is gone too then: another
     /// `no` for it has nothing left to do, and must not bring the section back.
+    ///
+    /// The caller holds [`Change`].
     pub fn configure(&self, lines: &[ConfigLine]) -> Report {
+        if !lines.is_empty() {
+            self.saver.touch();
+        }
         // Not known to the lock: `running` takes it.
         let idle = gone::idle(lines, || self.running());
         let _o = lock(&self.order);
@@ -863,35 +1109,58 @@ impl Host {
             todo.push((n, l));
         }
         let begun: Vec<usize> = todo.iter().map(|t| t.0).collect();
+        let mine: Vec<ConfigLine> = todo.iter().map(|t| t.1.clone()).collect();
+        self.start_needed(&self.needed(&mine));
+        drop(mine);
         let mut unknown = vec![];
         // Including those whose end has been seen but not dealt with.
-        let down: Vec<bool> = self.slots.iter().map(|s| lock(&s.state).live.as_ref().is_none_or(|l| l.remote.as_ref().is_some_and(|r| r.has_ended()))).collect();
+        let is_down = |s: &Slot| {
+            let st = lock(&s.state);
+            !st.idle && st.live.as_ref().is_none_or(|l| l.remote.as_ref().is_some_and(|r| r.has_ended()))
+        };
+        let mut down: Vec<bool> = self.slots.iter().map(is_down).collect();
         while !todo.is_empty() {
             let batch: Vec<ConfigLine> = todo.iter().map(|t| t.1.clone()).collect();
             let mut known = vec![false; batch.len()];
             let mut done = vec![false; batch.len()];
             let mut nothing: Vec<Option<String>> = vec![None; batch.len()];
-            for (i, s) in self.slots.iter().enumerate() {
-                let live = lock(&s.state).live.clone();
-                let Some(live) = live.filter(|_| !down[i]) else { continue };
-                match self.feed(i, &live, &batch) {
-                    Ok(r) => {
-                        for (n, r) in r.into_iter().enumerate().take(batch.len()) {
-                            known[n] |= r != Err(CmdError::Unknown);
-                            match r {
-                                Ok(()) => done[n] = true,
-                                Err(CmdError::Absent(e)) if batch[n].words().0 => nothing[n] = Some(e),
-                                Err(CmdError::Failed(e) | CmdError::Absent(e)) => errors.push((todo[n].0, e)),
-                                Err(CmdError::Unknown) => {}
+            let mut ask: BTreeSet<usize> = (0..self.slots.len()).collect();
+            while !ask.is_empty() {
+                for (i, s) in self.slots.iter().enumerate().filter(|s| ask.contains(&s.0)) {
+                    let live = lock(&s.state).live.clone();
+                    let Some(live) = live.filter(|_| !down[i]) else { continue };
+                    match self.feed(i, &live, &batch) {
+                        Ok(r) => {
+                            for (n, r) in r.into_iter().enumerate().take(batch.len()) {
+                                known[n] |= r != Err(CmdError::Unknown);
+                                match r {
+                                    Ok(()) => done[n] = true,
+                                    Err(CmdError::Absent(e)) if batch[n].words().0 => nothing[n] = Some(e),
+                                    Err(CmdError::Failed(e) | CmdError::Absent(e)) => errors.push((todo[n].0, e)),
+                                    Err(CmdError::Unknown) => {}
+                                }
                             }
                         }
-                    }
-                    Err(e) => {
-                        // Which statements it knew cannot be told any more.
-                        known.fill(true);
-                        errors.push((todo[0].0, format!("{}: {e}{RESTARTS}", s.module.name())));
+                        Err(e) => {
+                            // Which statements it knew cannot be told any more.
+                            known.fill(true);
+                            errors.push((todo[0].0, format!("{}: {e}{RESTARTS}", s.module.name())));
+                        }
                     }
                 }
+                // What nobody knows can still be for one that has no process.
+                ask.clear();
+                for n in (0..batch.len()).filter(|n| !known[*n]).collect::<Vec<_>>() {
+                    let Some(i) = self.for_idle(&batch[n], Need::Shared) else { continue };
+                    if batch[n].words().0 {
+                        known[n] = true;
+                        nothing[n] = Some("there is no such configuration".into());
+                    } else {
+                        ask.insert(i);
+                    }
+                }
+                self.start_needed(&ask);
+                ask.iter().for_each(|i| down[*i] = is_down(&self.slots[*i]));
             }
             // One of several modules may have had it.
             absent.extend(nothing.into_iter().enumerate().filter(|(n, _)| !done[*n]).filter_map(|(n, e)| Some((todo[n].0, e?))));
@@ -980,30 +1249,51 @@ impl Host {
         problems
     }
 
+    /// As one module has it now. `order` is held.
+    fn config_of(&self, i: usize) -> String {
+        let (live, last) = {
+            let st = lock(&self.slots[i].state);
+            (st.live.clone(), st.config.clone())
+        };
+        // Of one that is down, what it will be started with.
+        let now = live.and_then(|l| match &l.remote {
+            // Ending without an answer is no empty configuration.
+            Some(r) => r.config(),
+            None => l.ctx.guard(|| l.instance.running_config()).ok(),
+        });
+        now.unwrap_or(last)
+    }
+
     /// The configuration of one module, or of all.
     pub fn running_of(&self, name: Option<&str>) -> Tree {
         // Not while a module starts and has only a part of it.
         let _o = lock(&self.order);
         let mut t = Tree::default();
-        for s in self.slots.iter().filter(|s| name.is_none_or(|n| n == s.module.name())) {
-            let (live, last, pending) = {
-                let st = lock(&s.state);
-                (st.live.clone(), st.config.clone(), st.pending.clone())
-            };
-            // Of one that is down, what it will be started with.
-            let now = live.and_then(|l| match &l.remote {
-                // Ending without an answer is no empty configuration.
-                Some(r) => r.config(),
-                None => l.ctx.guard(|| l.instance.running_config()).ok(),
-            });
-            let c = now.unwrap_or(last);
-            t.merge(&c);
+        for (i, s) in self.slots.iter().enumerate().filter(|s| name.is_none_or(|n| n == s.1.module.name())) {
+            t.merge(&self.config_of(i));
+            let pending = lock(&s.state).pending.clone();
             pending.iter().filter(|p| !p.known).for_each(|p| t.add(&p.line));
         }
         t
     }
     pub fn running(&self) -> Tree {
         self.running_of(None)
+    }
+
+    /// The same with those that could not be asked for their part, and whether that is
+    /// missing here. The others are down for less than `wait`; what they had is there.
+    pub(crate) fn running_whole(&self, wait: Duration) -> (Tree, Vec<(&'static str, bool)>) {
+        let t = self.running();
+        let absent = self.slots.iter().filter_map(|s| {
+            let mut st = lock(&s.state);
+            let up = st.live.as_ref().is_some_and(|l| l.remote.as_ref().is_none_or(|r| !r.has_ended()));
+            if st.idle || up && !st.unasked {
+                return None;
+            }
+            let long = !up && st.down_since.get_or_insert_with(Instant::now).elapsed() >= wait;
+            (st.unasked || !long).then_some((s.module.name(), st.unasked))
+        }).collect();
+        (t, absent)
     }
 
     /// Execute an operational command in the modules that know it; `owners` are
@@ -1013,6 +1303,8 @@ impl Host {
             self.collect_log();
         }
         let mut result = Err(CmdError::Unknown);
+        // Of the owners, one that has no process and no words of its own for it.
+        let mut without = None;
         for round in 0..2 {
             for (i, s) in self.slots.iter().enumerate() {
                 if owners.contains(&i) != (round == 0) {
@@ -1020,7 +1312,13 @@ impl Host {
                 }
                 let live = lock(&s.state).live.clone();
                 let Some(l) = live else {
-                    if round == 0 {
+                    if self.idle(i) {
+                        match s.module.idle_command(line) {
+                            Err(CmdError::Unknown) => without = without.or((round == 0).then(|| s.module.name())),
+                            _ if result == Ok(()) => {}
+                            r => result = r.and_then(|t| Ok(out.write_all(t.as_bytes())?)),
+                        }
+                    } else if round == 0 {
                         result = Err(CmdError::Failed(format!("{} is not running", s.module.name())));
                     }
                     continue;
@@ -1036,18 +1334,23 @@ impl Host {
                 break;
             }
         }
-        result
+        match without {
+            // For programs, as FRR's daemons have it.
+            Some(_) if result == Err(CmdError::Unknown) && line.ends_with(" json") => Ok(out.write_all(b"{}\n")?),
+            Some(name) if result == Err(CmdError::Unknown) => Err(CmdError::Failed(format!("{name} is not configured"))),
+            _ => result,
+        }
     }
 
     // ---- files ----
 
     /// Load the configuration at start.
-    fn load_startup(&self) -> Result<(), String> {
+    fn load_startup(&self) -> Result<(Option<String>, usize), String> {
         let p = &self.opt.config;
         let text = match std::fs::read_to_string(p) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 warn!("{} does not exist; starting without configuration", p.display());
-                return Ok(());
+                return Ok((None, 0));
             }
             r => r.map_err(|e| format!("{}: {e}", p.display()))?,
         };
@@ -1059,25 +1362,7 @@ impl Host {
         if errors.len() > 100 {
             error!("{}: {} more errors", p.display(), errors.len() - 100);
         }
-        Ok(())
-    }
-
-    /// Save the running configuration.
-    pub fn write(&self) -> Result<String, String> {
-        // The next start would bring back what is about to be taken back.
-        if let Some(d) = self.to_confirm() {
-            return Err(format!("not saved: the last commit is not confirmed yet ({} left); enter `commit` or `commit cancel` first", notices::span(d)));
-        }
-        let p = &self.opt.config;
-        let text = self.running().render();
-        // In case something was not understood when the old file was read.
-        let mut old = p.as_os_str().to_owned();
-        old.push(".sav");
-        let _ = std::fs::remove_file(&old);
-        let _ = std::fs::hard_link(p, &old);
-        save(p, &text).map_err(|e| format!("{}: {e}", p.display()))?;
-        self.archive(&text);
-        Ok(format!("Configuration saved to {}\n", p.display()))
+        Ok((Some(text), errors.len()))
     }
 
     fn history(&self) -> PathBuf {
@@ -1100,19 +1385,40 @@ impl Host {
     }
     /// Keep a configuration for `rollback`. The same one twice in a row is kept once.
     pub fn archive(&self, text: &str) {
+        self.archive_as(text, None);
+    }
+    /// `go_on`: an entry that this one replaces, if it is still the last. Returns its number.
+    pub(crate) fn archive_as(&self, text: &str, go_on: Option<u64>) -> Option<u64> {
         let old = self.archived();
         let last = old.last().map_or(0, |l| l.0);
         if last > 0 && self.archived_text(last).is_ok_and(|t| t == text) {
-            return;
+            return Some(last);
         }
-        let r = std::fs::create_dir_all(self.history()).and_then(|_| save(&self.history().join(format!("{}.conf", last + 1)), text));
+        let n = go_on.filter(|n| *n == last).unwrap_or(last + 1);
+        let r = std::fs::create_dir_all(self.history()).and_then(|_| save(&self.history().join(format!("{n}.conf")), text));
         if let Err(e) = r {
             warn!("cannot archive the configuration: {e}");
+            return None;
         }
         for (n, _) in old.iter().rev().skip(19) {
             let _ = std::fs::remove_file(self.history().join(format!("{n}.conf")));
         }
+        Some(n)
     }
+}
+
+/// Whether this is a statement about something else that needs a module, by a word in it.
+fn mentions(l: &ConfigLine, word: &str) -> bool {
+    // By itself it is what opens the section of the module.
+    let first = usize::from(l.path.is_empty());
+    l.line.contains(word) && !l.line.starts_with("no ") && !l.line.starts_with("debug ") && l.line.split(' ').skip(first).any(|w| w == word)
+}
+
+/// Whether `no W` in the place of `l` takes a statement along, as itself or as part of a section.
+fn goes_with(kept: &ConfigLine, l: &ConfigLine, w: &[&str]) -> bool {
+    let d = l.path.len();
+    let at = kept.path.get(d).map_or(&*kept.line, |p| &*p.1);
+    kept.path.len() >= d && kept.path[..d] == l.path[..] && at.split(' ').zip(w).filter(|(a, b)| a == *b).count() == w.len()
 }
 
 pub fn delay(failures: u32) -> Duration {
@@ -1124,7 +1430,7 @@ pub fn delay(failures: u32) -> Duration {
 
 /// Replace a file so that at any time the old or the new one is complete.
 /// Readable by root only: there are passwords in it.
-fn save(p: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn save(p: &Path, text: &str) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
