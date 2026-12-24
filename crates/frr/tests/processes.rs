@@ -276,6 +276,11 @@ impl Test {
     fn log(&self) -> String {
         std::fs::read_to_string(self.dir.join("out")).unwrap()
     }
+    /// After it was told to.
+    fn end_quietly(mut self) {
+        assert!(self.p.wait().unwrap().success(), "{}", self.log());
+        std::fs::remove_dir_all(&self.dir).unwrap();
+    }
     fn end(mut self) {
         kill(self.p.id() as i32, libc::SIGTERM);
         assert!(self.p.wait().unwrap().success(), "{}", self.log());
@@ -957,12 +962,137 @@ fn signals() {
     t.end();
 }
 
+/// The management is killed at some moment between a change and the end of saving. Each run
+/// only a few times: it waits longer and longer before it starts again.
+fn killed_while_saving() {
+    std::thread::scope(|s| (0..4u64).for_each(|k| drop(s.spawn(move || {
+        let t = Test::new(&format!("killed-{k}"), CONF);
+        let file = || std::fs::read_to_string(t.dir.join("frr.conf")).unwrap();
+        for i in 0..2 {
+            let pid = t.pid("mgmt");
+            t.run(&format!("conf t;ip prefix-list K{i} seq 5 permit any;bfd;aa k{i}"));
+            // Single statements are saved after a second.
+            std::thread::sleep(Duration::from_millis(if i == 0 { k * 200 } else { 960 + k * 15 }));
+            kill(pid, libc::SIGKILL);
+            eventually("restart", || t.is_new("mgmt", pid));
+            eventually("saved", || file().contains(&format!(" aa k{i}\n")) && file().contains(&format!("prefix-list K{i} ")));
+            assert_eq!(sorted(&file()), sorted(&t.conf()));
+        }
+        // While it writes: commits one after the other.
+        for i in 0..2 {
+            let pid = t.pid("mgmt");
+            let last = std::thread::scope(|s| {
+                let w = s.spawn(|| (0..500).find(|n| t.run(&format!("conf tr;bfd;aa w{i}-{n};commit;end")) == "connection lost"));
+                std::thread::sleep(Duration::from_millis(60 + k * 23 + i * 7));
+                kill(pid, libc::SIGKILL);
+                w.join().unwrap().unwrap()
+            });
+            // What was answered was in the file by then.
+            assert!(last == 0 || file().contains(&format!(" aa w{i}-{}\n", last - 1)), "{last} {}", file());
+            eventually("restart", || t.is_new("mgmt", pid));
+            eventually("saved", || sorted(&file()) == sorted(&t.conf()));
+        }
+        assert!(!t.log().contains("another program"), "{}", t.log());
+        t.end();
+    }))));
+}
+
+/// The file is right whatever ends.
+fn saving() {
+    let t = Test::new("saving", CONF);
+    let file = || std::fs::read_to_string(t.dir.join("frr.conf")).unwrap();
+    t.run("conf t;bfd;aa k0;end");
+    // Nothing is missing if a protocol is.
+    t.run("aa abort");
+    t.run("aa abort");
+    t.run("conf t;bfd;bb 77;end");
+    assert!(!file().contains("bb 77") || file().contains("aa k0"));
+    eventually("saved", || file().contains("bb 77"));
+    assert!(file().contains("aa k0"));
+    // An edit wins against what is just about to be saved, which is not lost either.
+    let edited = CONF.replace("aa 1", "aa 8");
+    std::fs::write(t.dir.join("frr.conf"), &edited).unwrap();
+    t.run("conf t;bfd;cc 88");
+    kill(t.p.id() as i32, libc::SIGHUP);
+    eventually("reload", || t.conf().contains(" aa 8\n") && !t.conf().contains("aa k0"));
+    assert_eq!(file(), edited);
+    eventually("message", || t.log().contains("what had not been saved is in the archive"));
+    let n = t.run("show configuration archive").lines().last().unwrap().split_whitespace().next().unwrap().to_string();
+    assert_eq!(t.run(&format!("rollback configuration {n}")), "");
+    assert!(file().contains("cc 88") && file().contains("aa k0"));
+    // The last word before the end.
+    t.run("conf t;bfd;cc 99");
+    let f = t.dir.join("frr.conf");
+    kill(t.p.id() as i32, libc::SIGTERM);
+    eventually("the end", || !t.dir.join("v.sock").exists());
+    assert!(std::fs::read_to_string(f).unwrap().contains(" cc 99\n"));
+    t.end_quietly();
+}
+
+/// NETCONF, the command line and other programs keep out of each other's way.
+fn locks() {
+    let t = Test::with("locks", CONF, &["-M", "netconf"]);
+    let mut c = Netconf::new(&t);
+    let mut a = Terminal::new(&t);
+    c.ok("<lock><target><running/></target></lock>");
+    // RFC 6241, section 7.5: also others than sessions of NETCONF.
+    assert!(t.run("conf t;bfd;aa 5").starts_with("% the configuration is locked by northbound-session-"));
+    assert!(a.say("configure exclusive").contains("is locked by northbound"));
+    a.say("configure transaction");
+    a.say("bfd");
+    a.say("aa 5");
+    assert!(a.say("commit").contains("is locked by northbound"));
+    let list = |n: &str| format!("<edit-config><target><running/></target><config><lib xmlns='http://frrouting.org/yang/filter'><prefix-list><type>ipv4</type><name>{n}</name><entry><sequence>5</sequence><action>permit</action><ipv4-prefix>10.0.0.0/8</ipv4-prefix></entry></prefix-list></lib></config></edit-config>");
+    c.ok(&list("A"));
+    // A new management process learns of it with the next change.
+    let pid = t.pid("mgmt");
+    kill(pid, libc::SIGKILL);
+    eventually("restart", || t.is_new("mgmt", pid));
+    c.ok(&list("B"));
+    assert!(t.run("conf t;bfd;aa 5").contains("is locked by northbound"));
+    c.ok("<unlock><target><running/></target></unlock>");
+    assert_eq!(t.run("conf t;bfd;aa 5"), "");
+    // The other way round.
+    let mut a = Terminal::new(&t);
+    assert_eq!(a.say("configure exclusive").lines().count(), 1);
+    let r = c.rpc("<lock><target><running/></target></lock>");
+    assert!(r.contains("lock-denied") && r.contains("<session-id>0</session-id>") && r.contains("is locked by"), "{r}");
+    assert!(c.rpc(&list("C")).contains("in-use"));
+    drop(a);
+    eventually("released", || c.rpc(&list("C")).contains("<ok/>"));
+    // With the end of the session. A commit of others that waits is no time for a lock.
+    c.ok("<lock><target><running/></target></lock>");
+    drop(c);
+    eventually("released", || t.run("conf t;bfd;aa 6").is_empty());
+    t.run("conf tr;bfd;aa 7;commit confirmed 1");
+    let mut c = Netconf::new(&t);
+    assert!(c.rpc("<lock><target><running/></target></lock>").contains("a commit is to be confirmed"));
+    t.run("commit");
+    // Two transactions: what one would undo is found by trying it out.
+    let (mut a, mut b) = (Terminal::new(&t), Terminal::new(&t));
+    a.say("configure transaction");
+    a.say("bfd");
+    a.say("no aa 9");
+    a.say("aa 10");
+    b.say("configure terminal");
+    b.say("bfd");
+    b.say("aa 9");
+    b.say("bb 9");
+    b.say("end");
+    let r = a.say("commit");
+    assert!(r.starts_with("% not committed: since you began") && r.contains("+ bfd / aa 9\n") && !r.contains("bb 9"), "{r}");
+    assert_eq!(a.say("commit"), "");
+    let conf = t.conf();
+    assert!(!conf.contains(" aa 9\n") && conf.contains(" aa 10\n") && conf.contains(" bb 9\n"));
+    t.end();
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-f" || a == "--child") {
         return program();
     }
-    let all: [(&str, fn()); 13] = [
+    let all: [(&str, fn()); 16] = [
         ("processes_on_demand", processes_on_demand),
         ("protocols_die_alone", protocols_die_alone),
         ("configuration_goes_on_without_a_module", configuration_goes_on_without_a_module),
@@ -976,6 +1106,9 @@ fn main() -> ExitCode {
         ("terminal_monitor", terminal_monitor),
         ("snmp", snmp),
         ("signals", signals),
+        ("saving", saving),
+        ("killed_while_saving", killed_while_saving),
+        ("locks", locks),
     ];
     let want: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
     let run: Vec<_> = all.into_iter().filter(|t| want.is_empty() || want.iter().any(|w| t.0.contains(w.as_str()))).map(|(n, f)| (n, std::thread::Builder::new().name(n.into()).spawn(f).unwrap())).collect();
