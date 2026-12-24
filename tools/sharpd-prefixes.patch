@@ -1,0 +1,50 @@
+--- a/sharpd/sharp_zebra.c
++++ b/sharpd/sharp_zebra.c
+@@ -232,6 +232,29 @@
+  * This function returns true when the route was buffered
+  * by the underlying stream system
+  */
++/* With $SHARP_PREFIXES, a file: 20.0.0.0 + n stands for its line n. */
++static const struct prefix *from_file(const struct prefix *p)
++{
++	static struct prefix *all;
++	static size_t len;
++	const char *path = getenv("SHARP_PREFIXES");
++	char line[80];
++	FILE *f;
++
++	if (!path || p->family != AF_INET)
++		return p;
++	if (!all) {
++		all = calloc(1 << 24, sizeof(*all));
++		f = fopen(path, "r");
++		while (f && fgets(line, sizeof(line), f)) {
++			line[strcspn(line, "\n")] = 0;
++			if (!str2prefix(line, &all[len++]))
++				abort();
++		}
++	}
++	return &all[ntohl(p->u.prefix4.s_addr) & 0xffffff];
++}
++
+ static bool route_add(const struct prefix *p, vrf_id_t vrf_id, uint8_t instance, uint32_t nhgid,
+ 		      const struct nexthop_group *nhg, const struct nexthop_group *backup_nhg,
+ 		      uint32_t flags, char *opaque, uint32_t tableid, bool tableid_set)
+@@ -246,7 +269,7 @@
+ 	api.type = ZEBRA_ROUTE_SHARP;
+ 	api.instance = instance;
+ 	api.safi = SAFI_UNICAST;
+-	memcpy(&api.prefix, p, sizeof(*p));
++	memcpy(&api.prefix, from_file(p), sizeof(*p));
+ 
+ 	api.flags = flags;
+ 
+@@ -324,7 +347,7 @@
+ 	api.type = ZEBRA_ROUTE_SHARP;
+ 	api.safi = SAFI_UNICAST;
+ 	api.instance = instance;
+-	memcpy(&api.prefix, p, sizeof(*p));
++	memcpy(&api.prefix, from_file(p), sizeof(*p));
+ 
+ 	if (tableid_set) {
+ 		api.tableid = tableid;

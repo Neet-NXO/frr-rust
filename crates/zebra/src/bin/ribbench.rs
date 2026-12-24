@@ -5,13 +5,16 @@
 //!
 //!   ribbench [IPV4-ROUTES] [IPV6-ROUTES] [distinct attribute sets]
 //!   ribbench host [ROUTES]
+//!   ribbench report [IPV4-ROUTES] [IPV6-ROUTES]
 //!   ribbench ipc ...
+//!   ribbench prefixes [IPV4-ROUTES] [IPV6-ROUTES]
 //!
 //! With `ipc`, the protocol is a process of its own and uses a socket.
 //!
 //! `host` uses the routes of FRR's `sharp install routes`, consecutive /32s, and
 //! reports the kernel's verdict on each route as zebra does to sharpd, to
-//! compare the two; see tools/frr-zebra-bench.sh.
+//! compare the two; see tools/frr-zebra-bench.sh. `report` does so with the usual
+//! prefixes, those that `prefixes` prints for that script.
 
 use rib_api::*;
 use std::io::{BufRead, BufReader, Lines, Write};
@@ -184,11 +187,18 @@ fn main() {
     zebra::use_one_heap();
     let mut args = std::env::args().skip(1).peekable();
     let ipc = args.next_if(|a| a == "ipc").is_some();
-    let host = args.next_if(|a| a == "host").is_some();
+    let print = args.next_if(|a| a == "prefixes").is_some();
+    let report = args.next_if(|a| a == "report").is_some();
+    let consecutive = args.next_if(|a| a == "host").is_some();
+    let host = consecutive || report;
     let a: Vec<usize> = args.map(|a| a.parse().expect("a number")).collect();
     let (v4, v6) = (a.first().copied().unwrap_or(1_500_000), a.get(1).copied().unwrap_or(0));
     let sets = a.get(2).copied().unwrap_or(NEIGHBORS);
-    let all: Vec<Prefix> = if host { (0..v4 as u32).map(|i| Prefix::v4((20 << 24) + i, 32)).collect() } else { prefixes(v4, v6) };
+    let all: Vec<Prefix> = if consecutive { (0..v4 as u32).map(|i| Prefix::v4((20 << 24) + i, 32)).collect() } else { prefixes(v4, v6) };
+    if print {
+        let mut o = std::io::BufWriter::new(std::io::stdout());
+        return all.iter().for_each(|p| writeln!(o, "{p}").unwrap());
+    }
     if let Some(path) = std::env::var_os("RIBBENCH_SOCKET") {
         return child(Protocol::new(all, host, sets, |sink| ipc::connect(path.as_ref(), Proto::Bgp, sink).unwrap()));
     }
