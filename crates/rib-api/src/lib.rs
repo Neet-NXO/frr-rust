@@ -154,13 +154,15 @@ pub enum Proto {
     /// These two have no routes.
     Vrrp,
     Bfd,
+    /// Taken over from another table of the kernel (`ip import-table`).
+    Table,
 }
 
 impl Proto {
-    pub const ALL: [Proto; 17] = [
+    pub const ALL: [Proto; 18] = [
         Proto::Kernel, Proto::Connected, Proto::Static, Proto::Bgp, Proto::Ospf, Proto::Ospf6,
         Proto::Isis, Proto::OpenFabric, Proto::Rip, Proto::Ripng, Proto::Eigrp, Proto::Babel,
-        Proto::Nhrp, Proto::Ldp, Proto::SrTe, Proto::Vrrp, Proto::Bfd,
+        Proto::Nhrp, Proto::Ldp, Proto::SrTe, Proto::Vrrp, Proto::Bfd, Proto::Table,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -181,6 +183,7 @@ impl Proto {
             Proto::SrTe => "srte",
             Proto::Vrrp => "vrrp",
             Proto::Bfd => "bfd",
+            Proto::Table => "table",
         }
     }
 }
@@ -283,6 +286,8 @@ pub struct NextHop {
     /// Do not check that the gateway is on a connected subnet.
     pub onlink: bool,
     pub blackhole: bool,
+    /// With `blackhole`: tell the sender, with an ICMP message.
+    pub reject: bool,
     pub encap: Encap,
     /// Used only while no next hop without this flag works. The RIB switches as
     /// soon as it learns that an interface is down.
@@ -293,10 +298,10 @@ pub struct NextHop {
 
 impl NextHop {
     pub fn gateway(a: IpAddr) -> NextHop {
-        NextHop { gateway: Some(a), ifindex: 0, vrf: None, weight: 1, onlink: false, blackhole: false, encap: Encap::None, backup: false, color: 0 }
+        NextHop { gateway: Some(a), ifindex: 0, vrf: None, weight: 1, onlink: false, blackhole: false, reject: false, encap: Encap::None, backup: false, color: 0 }
     }
     pub fn interface(ifindex: u32) -> NextHop {
-        NextHop { gateway: None, ifindex, vrf: None, weight: 1, onlink: false, blackhole: false, encap: Encap::None, backup: false, color: 0 }
+        NextHop { gateway: None, ifindex, vrf: None, weight: 1, onlink: false, blackhole: false, reject: false, encap: Encap::None, backup: false, color: 0 }
     }
     /// Whatever this router does with packets that arrive with the first label; the rest of
     /// the stack stays below. For paths given by segments, in [`RibClient::set_policy`] and
@@ -305,7 +310,7 @@ impl NextHop {
         NextHop::interface(0).with_encap(Encap::Mpls(l))
     }
     pub fn blackhole() -> NextHop {
-        NextHop { gateway: None, ifindex: 0, vrf: None, weight: 1, onlink: false, blackhole: true, encap: Encap::None, backup: false, color: 0 }
+        NextHop { gateway: None, ifindex: 0, vrf: None, weight: 1, onlink: false, blackhole: true, reject: false, encap: Encap::None, backup: false, color: 0 }
     }
 }
 

@@ -9,6 +9,8 @@ license.workspace = true
 [dependencies]
 rib-api = { path = "../rib-api" }
 module-api = { path = "../module-api" }
+filter = { path = "../filter" }
+bfd-api = { path = "../bfd-api" }
 proto-rt = { path = "../proto-rt" }
 libc = "0.2"
 serde_json = { version = "1", features = ["preserve_order"] }

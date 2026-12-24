@@ -111,13 +111,34 @@ impl Server {
                 return Err("no such LSP".into());
             }
         }
-        let paths: Vec<NextHop> = self.conf.lsps.range((input, IpAddr::from([0; 4]))..).take_while(|(k, _)| k.0 == input)
-            .map(|((_, gw), out)| NextHop::gateway(*gw).with_encap(Encap::Mpls(Labels::new(&[*out]).expect("checked")))).collect();
-        if paths.is_empty() {
+        if !self.conf.lsps.keys().any(|k| k.0 == input) {
             self.pool.release(Proto::Static, input, 1);
         }
-        self.set_labels(Proto::Static, vec![(input, (!paths.is_empty()).then(|| LabelAction::Forward(NextHopGroup::new(paths, true))))]);
+        self.net_dirty = true;
         Ok(())
+    }
+
+    /// Static labels are an agreement with a neighbor. Without its link there is no other
+    /// way to it: whoever is there would not know the label.
+    pub(super) fn sync_lsps(&mut self) {
+        let mut new: BTreeMap<u32, Vec<NextHop>> = BTreeMap::new();
+        for ((input, gw), out) in &self.conf.lsps {
+            let near = self.net.links.values().filter(|l| l.usable() && self.net.vrf_of(l) == 0)
+                .find(|l| self.net.addrs(l.index).iter().any(|a| a.connected().is_some_and(|p| p.contains(*gw))));
+            let paths = new.entry(*input).or_default();
+            if let Some(l) = near {
+                let n = NextHop { ifindex: l.index, ..NextHop::gateway(*gw) };
+                paths.push(n.with_encap(Encap::Mpls(Labels::new(&[*out]).expect("checked"))));
+            }
+        }
+        let mut changes: Vec<(u32, Option<LabelAction>)> = self.lsps.keys().filter(|l| !new.contains_key(l)).map(|l| (*l, None)).collect();
+        for (l, paths) in new.iter().filter(|(l, p)| self.lsps.get(l) != Some(p)) {
+            changes.push((*l, (!paths.is_empty()).then(|| LabelAction::Forward(NextHopGroup::new(paths.clone(), true)))));
+        }
+        self.lsps = new;
+        if !changes.is_empty() {
+            self.set_labels(Proto::Static, changes);
+        }
     }
 
     pub(super) fn show_mpls(&self) -> String {

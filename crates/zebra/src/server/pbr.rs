@@ -149,7 +149,7 @@ impl Server {
         // Rules.
         let rules = self.wanted_rules();
         if std::mem::take(&mut self.pbr.check) {
-            self.pbr.rules = self.kernel_rules().into_iter().collect();
+            self.pbr.rules = net::dump_rules(&mut self.ctl).into_iter().collect();
         }
         let old: Vec<Rule> = self.pbr.rules.iter().filter(|r| !rules.contains(r)).cloned().collect();
         for r in old {
@@ -161,6 +161,7 @@ impl Server {
             if self.pbr.rules.contains(&r) || self.pbr.failed.contains_key(&r) {
                 continue;
             }
+            self.debug("pbr", || format!("new rule {} from {} to table {}", r.priority, r.iif, r.table));
             match net::rule(&mut self.ctl, true, &r) {
                 Err(e) if e.errno != libc::EEXIST => {
                     crate::log!("policy routing rule {}: {e}", r.priority);
@@ -208,17 +209,9 @@ impl Server {
         rules
     }
 
-    fn kernel_rules(&mut self) -> Vec<Rule> {
-        let mut v = vec![];
-        for f in [libc::AF_INET, libc::AF_INET6] {
-            let _ = self.ctl.dump(libc::RTM_GETRULE, &[f as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], |_| {}, |m| v.extend(net::parse_rule(m.body)));
-        }
-        v
-    }
-
     /// Remove rules of a previous run (`all`: ours as well).
     pub(super) fn sweep_rules(&mut self, all: bool) {
-        for r in self.kernel_rules() {
+        for r in net::dump_rules(&mut self.ctl) {
             if all || !self.pbr.rules.contains(&r) {
                 let _ = net::rule(&mut self.ctl, false, &r);
             }
@@ -263,6 +256,11 @@ impl Server {
                 return Err("this needs forwarding hardware; the Linux kernel's rules do not have it".into())
             }
             _ => return Err(CmdError::Unknown),
+        }
+        if let (Some(a), Some(b)) = (m.src, m.dst) {
+            if a.is_ipv6() != b.is_ipv6() {
+                return Err("source and destination are of different address families".into());
+            }
         }
         self.conf.pbr_maps.insert(key, m);
         self.pbr.failed.clear();

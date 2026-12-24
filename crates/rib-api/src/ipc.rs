@@ -130,7 +130,7 @@ impl Wire for RouteBatch {
 }
 
 wire_struct! {
-    NextHop { gateway, ifindex, vrf, weight, onlink, blackhole, encap, backup, color }
+    NextHop { gateway, ifindex, vrf, weight, onlink, blackhole, reject, encap, backup, color }
     NextHopGroup { nexthops, recursive }
     RouteAttrs { group, distance, metric, tag, src, mtu }
     InterfaceInfo { ifindex, name, vrf, mtu, mac, admin_up, oper_up, kind, parent, speed, loopback, broadcast, pointopoint, multicast, addrs }
