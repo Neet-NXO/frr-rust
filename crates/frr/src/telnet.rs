@@ -3,6 +3,7 @@
 
 use crate::edit::Editor;
 use crate::host::Host;
+use crate::pager::{self, Pager};
 use crate::password;
 use crate::session::{Level, Session};
 use filter::Filters;
@@ -80,6 +81,8 @@ struct Settings {
     login: bool,
     timeout: Option<Duration>,
     length: Option<usize>,
+    /// `service advanced-vty`
+    advanced: bool,
     access: [Option<String>; 2],
     banner: String,
 }
@@ -92,6 +95,7 @@ impl Settings {
             login: true,
             timeout: Some(Duration::from_secs(600)),
             length: None,
+            advanced: false,
             access: [None, None],
             banner: format!("\nHello, this is frr-rust {}.\n\n", env!("CARGO_PKG_VERSION")),
         };
@@ -106,6 +110,7 @@ impl Settings {
                     s.timeout = (t > 0).then(|| Duration::from_secs(t));
                 }
                 ["service", "terminal-length", n] => s.length = n.parse().ok(),
+                ["service", "advanced-vty"] => s.advanced = true,
                 ["access-class", n] => s.access[0] = Some(n.into()),
                 ["ipv6", "access-class", n] => s.access[1] = Some(n.into()),
                 ["no", "banner", "motd"] => s.banner.clear(),
@@ -213,55 +218,6 @@ impl Write for Output {
     }
 }
 
-/// Stops after each screen.
-struct Pager<'a> {
-    out: &'a mut Output,
-    input: &'a RefCell<Input>,
-    /// Lines of the screen, 0 for no pauses.
-    height: usize,
-    left: usize,
-    /// The user has seen enough.
-    quit: bool,
-}
-
-impl Pager<'_> {
-    fn pause(&mut self) -> io::Result<()> {
-        self.out.write_all(b" --More-- ")?;
-        self.out.flush()?;
-        let b = self.input.borrow_mut().byte()?;
-        self.out.write_all(b"\r          \r")?;
-        match b {
-            None => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Some(b'q' | b'Q' | 3) => self.quit = true,
-            Some(b'\r' | b'\n') => self.left = 1,
-            Some(b'c' | b'G') => self.height = 0,
-            Some(_) => self.left = self.height - 1,
-        }
-        Ok(())
-    }
-}
-
-impl Write for Pager<'_> {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        for l in b.split_inclusive(|c| *c == b'\n') {
-            if self.height > 1 && self.left == 0 && !self.quit {
-                self.pause()?;
-            }
-            if self.quit {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            }
-            self.out.write_all(l)?;
-            if l.ends_with(b"\n") {
-                self.left = self.left.saturating_sub(1);
-            }
-        }
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.out.flush()
-    }
-}
-
 /// Without echo. `None` at the end of input.
 fn ask_password(input: &RefCell<Input>, out: &mut Output) -> io::Result<Option<String>> {
     out.write_all(b"Password: ")?;
@@ -341,7 +297,8 @@ fn client(s: TcpStream, host: Arc<Host>) -> io::Result<()> {
 
 fn converse(input: &RefCell<Input>, out: &mut Output, host: Arc<Host>) -> io::Result<()> {
     let session = RefCell::new(Session::new(host.clone()));
-    session.borrow_mut().level = Level::View;
+    let set = Settings::read(&host.core_config());
+    session.borrow_mut().level = if set.advanced && set.enable.is_none() { Level::Enabled } else { Level::View };
     let mut length: Option<usize> = None;
     let mut editor = Editor::default();
     while !session.borrow().closed {
@@ -375,8 +332,11 @@ fn converse(input: &RefCell<Input>, out: &mut Output, host: Arc<Host>) -> io::Re
         }
         // Somebody who sends the next line already is a script or does not want to wait.
         let typed = input.borrow().waiting();
-        let height = length.or(set.length).or(input.borrow().height).filter(|_| !typed).unwrap_or(0);
-        let mut p = Pager { out, input, height, left: height.saturating_sub(1), quit: false };
+        let window = input.borrow().height;
+        let mut usual = length.or(set.length).or(window).map_or(pager::LINES, pager::rows);
+        let height = if typed { 0 } else { pager::length(&line, &mut usual) };
+        let mut key = || input.borrow_mut().byte();
+        let mut p = Pager::new(out, &mut key, height);
         let r = session.execute(&line, &mut p);
         let quit = p.quit;
         if !quit {

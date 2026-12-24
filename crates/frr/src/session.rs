@@ -37,7 +37,7 @@ pub const COMMANDS: &[Command] = {
         Command::exec("quit", "Leave"),
         Command::exec("enable", "Allow everything; for users of telnet, who can have to enter a password"),
         Command::exec("disable", "Allow only to look, as before `enable`; for users of telnet"),
-        Command::exec("terminal length (0-512)", "Lines of the screen, 0 for no pauses; for users of telnet"),
+        Command::exec("terminal length (0-512)", "Lines after which long output stops, 0 for no pauses"),
         Command::config(Top, "commit [<confirmed (1-60)|check>]", "Apply the collected changes; with `confirmed`, take them back after that many minutes unless `commit` follows; with `check`, only try them out where they have no effect"),
         Command::config(Top, "discard", "Forget the collected changes"),
         Command::config(Top, "show configuration candidate", "Collected changes"),
@@ -127,6 +127,11 @@ fn harmless(w: &[&str]) -> bool {
     }
 }
 
+/// `sh` could be `shutdown`.
+fn is_show(w: &str) -> bool {
+    w.len() > 2 && "show".starts_with(w)
+}
+
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Mode {
     Exec,
@@ -192,7 +197,9 @@ impl Session {
         if self.host.core_config().lines().any(|l| l == "log commands") {
             info!("command: {}", password::hide(line));
         }
-        let config = self.mode != Mode::Exec && !line.starts_with("do ") && !line.starts_with("show ");
+        let config = self.mode != Mode::Exec && !line.starts_with("do ") && !is_show(line.split(' ').next().unwrap_or(""));
+        // Pages are the business of whoever has the terminal.
+        let line = line.strip_suffix("| more").or(line.strip_suffix("| no-more")).filter(|_| !config).map_or(line, str::trim_end);
         // `|` is a filter only for output; in the configuration it can be part of a regular expression.
         let r = match line.split_once(" | ") {
             Some((l, f)) if !config => match Filter::new(f, out) {
@@ -223,13 +230,48 @@ impl Session {
                 }
                 Ok(())
             }
-            ["show", ..] => self.exec(&w, out),
+            [s, ref rest @ ..] if is_show(s) => self.show(rest, out),
             ["commit", "check"] => self.check(out),
             ["commit", ..] | ["discard"] => self.commit(&w),
             ["end"] => self.leave(),
             ["exit" | "quit"] if self.cursor.section() == Section::Top => self.leave(),
             _ => self.statement(&w, out),
         }
+    }
+
+    /// `show` while the configuration is changed: this section of it, or what begins with
+    /// the words, here or else further out. Words that are no statement anywhere are a
+    /// command, which `do show` always is.
+    fn show(&mut self, w: &[&str], out: &mut dyn Write) -> Result {
+        let path = self.cursor.path();
+        let heads: Vec<&str> = path.iter().map(|p| &*p.1).collect();
+        let command = [&["show"], w].concat();
+        let depth = (0..=path.len()).rev().find(|d| {
+            let s = if *d == 0 { Section::Top } else { path[d - 1].0 };
+            // What opens a section can go on with words of the statements in it.
+            let opens = || (1..w.len()).any(|n| s.opens(&w[..n]).is_some());
+            w.is_empty() || !matches!(self.host.grammar.resolve(s, w, true), Match::Unknown(_)) || opens()
+        });
+        let Some(depth) = depth else { return self.exec(&command, out) };
+        let heads = &heads[..depth];
+        let t = self.host.running();
+        let t = if w.is_empty() { t.section(heads) } else { t.about(heads, w) };
+        let text = t.render();
+        if !t.is_empty() {
+            out.write_all(text.as_bytes())?;
+        }
+        // Not committed yet, so not in effect.
+        let mut new = Tree::default();
+        self.candidate.iter().for_each(|l| new.add(l));
+        let new = if w.is_empty() { new.section(heads) } else { new.about(heads, w) };
+        if !new.is_empty() {
+            writeln!(out, "To be committed:")?;
+            out.write_all(new.render().as_bytes())?;
+        } else if t.is_empty() {
+            let known = !matches!(self.host.grammar.resolve(Section::Exec, &command, false), Match::Unknown(_) | Match::Incomplete);
+            writeln!(out, "Nothing is configured here.{}", if known && !w.is_empty() { format!(" For the state: do {}", command.join(" ")) } else { String::new() })?;
+        }
+        Ok(())
     }
 
     fn leave(&mut self) -> Result {
@@ -496,9 +538,21 @@ impl Session {
         let mut w: Vec<&str> = line[..line.len() - part.len()].split_whitespace().collect();
         let mut sections = vec![self.section()];
         if self.mode != Mode::Exec {
-            if w.first() == Some(&"do") || w.first() == Some(&"show") {
+            if w.first().is_some_and(|x| is_show(x)) {
+                // Statements of this section and those around it, and commands.
+                let path = self.cursor.path();
+                let mut all = vec![];
+                for s in path.iter().rev().map(|p| p.0).chain([Section::Top]) {
+                    all.extend(self.host.grammar.complete(s, &w[1..], part));
+                }
+                all.extend(self.host.grammar.complete(Section::Exec, &w, part));
+                let mut seen = std::collections::HashSet::new();
+                all.retain(|c| seen.insert(c.0.clone()));
+                return all.into_iter().map(|(t, key, h)| format!("{}{t}\t{h}", if key { "" } else { " " })).collect();
+            }
+            if w.first() == Some(&"do") {
                 sections = vec![Section::Exec];
-                w.retain(|x| *x != "do");
+                w.remove(0);
             } else {
                 let path = self.cursor.path();
                 sections = path.iter().rev().map(|p| p.0).chain([Section::Top]).collect();

@@ -25,7 +25,8 @@ impl Server {
             m.ifnames = self.net.links.values().map(|l| (l.index, l.name.clone())).collect();
         }
         self.rib.set_maps(m);
-        let none = self.conf.no_default.iter().filter_map(|(n, v6)| Some((self.vrf_named(n)?, *v6))).collect();
+        let vrfs = self.net.links.values().filter(|l| l.is_vrf()).map(|l| (l.index, l.name.clone())).chain([(0, "default".to_string())]);
+        let none = vrfs.flat_map(|(i, n)| [false, true].map(|v6| (i, n.clone(), v6))).filter(|(_, n, v6)| !self.conf.resolves_via_default(n, *v6)).map(|(i, _, v6)| (i, v6)).collect();
         self.rib.set_no_default(none);
     }
 
@@ -72,7 +73,10 @@ impl Server {
                 }
             }
             ["ip" | "ipv6", "nht", "resolve-via-default"] => {
-                if on { self.conf.no_default.remove(&key) } else { self.conf.no_default.insert(key) };
+                let (yes, no) = (&mut self.conf.via_default, &mut self.conf.no_default);
+                let (put, take) = if on { (yes, no) } else { (no, yes) };
+                take.remove(&key);
+                put.insert(key);
                 self.sync_maps();
             }
             ["ip" | "ipv6", what @ ("protocol" | "nht"), p, rest @ ..] => {

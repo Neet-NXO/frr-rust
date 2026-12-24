@@ -9,11 +9,15 @@ use module_api::*;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-pub struct Core;
+pub struct Core {
+    /// `hostname` names the machine too.
+    pub names_machine: bool,
+}
 pub const NAME: &str = "core";
 
 #[derive(Default)]
 struct Running {
+    names_machine: bool,
     /// Section (`line vty` or none) and statement.
     lines: Mutex<Vec<(bool, String)>>,
     filters: Mutex<Filters>,
@@ -27,8 +31,8 @@ const COMMANDS: &[Command] = {
         Command::exec("show <ip|ipv6> prefix-list [NAME]", "Prefix lists"),
         Command::exec("show <ip|ipv6> access-list [NAME]", "Access lists"),
         Command::exec("show route-map [NAME]", "Route maps"),
-        Command::config(Top, "hostname NAME", "Name shown in the prompt"),
-        Command::config(Top, "domainname NAME", "Domain name"),
+        Command::config(Top, "hostname NAME", "Name of this machine, also in the prompt and for neighbours"),
+        Command::config(Top, "domainname NAME", "Domain name for neighbours (BGP)"),
         Command::config(Top, "frr version LINE...", "Version that wrote the configuration"),
         Command::config(Top, "frr defaults <traditional|datacenter>", "Set of default settings"),
         Command::config(Top, "log stdout [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", LEVELS),
@@ -41,7 +45,7 @@ const COMMANDS: &[Command] = {
         Command::config(Top, "log commands", "Log all commands"),
         Command::config(Top, "service integrated-vtysh-config", "One configuration file (always the case)"),
         Command::config(Top, "service password-encryption", "Do not keep passwords of the command line readable"),
-        Command::config(Top, "service advanced-vty", "Accepted for compatibility"),
+        Command::config(Top, "service advanced-vty", "Telnet users may do everything at once, unless there is an `enable password`"),
         Command::config(Top, "service terminal-length (0-512)", "Lines of the screens of telnet users, 0 for no pauses"),
         Command::config(Top, "banner motd line LINE...", "Text shown to telnet users"),
         Command::config(Top, "banner motd file FILE", "Text shown to telnet users"),
@@ -80,7 +84,7 @@ impl Module for Core {
         COMMANDS
     }
     fn start(&self, _: Context) -> Result<Arc<dyn Instance>, String> {
-        Ok(Arc::new(Running::default()))
+        Ok(Arc::new(Running { names_machine: self.names_machine, ..Default::default() }))
     }
 }
 
@@ -167,6 +171,11 @@ impl Running {
         if w.len() < n || (!no && w.len() == 1 && w[0] != "login" && w[0] != "agentx" && w[0] != "allow-reserved-ranges") {
             return Err("Command incomplete".into());
         }
+        if let (false, ["hostname", n]) = (no, &w[..]) {
+            if !crate::hostname::valid(n) {
+                return Err("a host name has letters, digits, '-', '_' and '.', and at most 64 of them".into());
+            }
+        }
         let at = lines.iter().position(same);
         // Only this one means something when negated.
         let keep = !no || (vty && w[0] == "login");
@@ -185,6 +194,8 @@ impl Instance for Running {
         let mut g = lock(&self.lines);
         let mut filters = lock(&self.filters);
         let before = targets(&g).unwrap_or_default();
+        let name = |g: &[(bool, String)]| g.iter().find_map(|l| l.1.strip_prefix("hostname ").map(String::from));
+        let old = name(&g);
         let r = new
             .iter()
             .map(|l| {
@@ -202,6 +213,10 @@ impl Instance for Running {
                 Ok(())
             })
             .collect();
+        // Without the statement it keeps the name that it has.
+        if let Some(n) = name(&g).filter(|n| self.names_machine && old.as_ref() != Some(n)) {
+            crate::hostname::set(&n);
+        }
         if g.iter().any(|l| l.1 == "service password-encryption") {
             for l in g.iter_mut().filter(|l| !l.0) {
                 l.1 = crate::password::encrypted(&l.1);

@@ -37,6 +37,30 @@ systemd 单元：`tools/frr.service`。
 | frr-reload.py | `configuration reload`、`configuration load replace FILE`、SIGHUP |
 | 配置历史 | `show configuration archive`、`rollback configuration N`（保留 20 份） |
 
+## 查看配置与分页
+
+配置模式里的 `show` 查看配置，`do show ...` 执行运行状态命令：
+
+```
+(config-router)# show                       # 当前所在块的配置；在最外层就是全部配置
+(config-router)# show neighbor 192.0.2.1    # 当前块里以这些词开头的语句，包括各地址族里的；词可以缩写
+(config-router)# show ip prefix             # 当前块没有这类语句时，到外层去找：所有 prefix-list
+(config)# show router bgp 65000 network     # 逐层深入
+(config)# show bgp summary                  # 不是配置语句的，仍作为状态命令执行
+(config)# do show ip route                  # 总是状态命令
+```
+
+`configure private` 中尚未提交的语句另列在 `To be committed:` 之后。
+
+终端上每输出 50 行暂停：空格下一屏，回车下一行，`a` 全部输出，`q` 结束。`terminal length N` 改变行数，0 为不暂停；单条命令可加 `| more` 或 `| no-more`。`vtysh -c`、管道和脚本不暂停。telnet 用户的默认行数为窗口高度。
+
+## 对本机的作用
+
+- `hostname NAME` 同时修改本机的主机名和 `/etc/hostname`，配置中没有这一句时不改动。在单独的网络命名空间里运行时只影响自己（提示符、BGP、IS-IS）。
+- `ip forwarding`、`ipv6 forwarding` 写入内核，包括此前被单独关闭转发的接口。
+- `frr defaults datacenter` 改变 BGP 的默认值（计时器 3/9/10、不要求 eBGP 策略、`deterministic-med`、动态能力等）和 `ip nht resolve-via-default`。
+- `show ip route` 只列本程序的路由和直连路由。系统或管理员自己的路由仍参与选路和下一跳解析，也可以 `redistribute kernel`，用 `show ip route kernel` 或指定地址、前缀查看；`ip route` 语句只增删本程序的静态路由。
+
 ## 删除配置
 
 `no` 语句可以按任何顺序执行：

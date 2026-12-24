@@ -742,6 +742,7 @@ impl AsNotation {
 #[derive(Clone, Debug, Default)]
 pub struct Config {
     pub hostname: Option<String>,
+    pub domainname: Option<String>,
     pub instances: Vec<Instance>,
     pub policies: std::sync::Arc<Policies>,
     /// Text form of the policies, to detect changes.
@@ -853,6 +854,14 @@ fn keeps_no(t: &[&str]) -> bool {
     )
 }
 
+/// The profile with other defaults than `traditional`.
+const DATACENTER: &str = "frr defaults datacenter";
+
+/// What `DATACENTER` turns on. Only then is a `no` for it to be stored.
+fn on_in_datacenter(t: &[&str]) -> bool {
+    matches!(t, ["bgp", "deterministic-med"] | ["bgp", "default", "show-hostname" | "dynamic-capability" | "software-version-capability"])
+}
+
 /// Number of leading tokens that identify a single-valued statement. A new
 /// statement replaces the one with the same key.
 fn key_len(t: &[&str]) -> usize {
@@ -896,7 +905,8 @@ fn key_len(t: &[&str]) -> usize {
         ["ip" | "ipv6", "prefix-list", _, "description", ..] | ["ip" | "ipv6", "access-list", _, "remark", ..] => 4,
         ["access-list", _, "seq", _, ..] => 4,
         ["access-list", _, "remark", ..] => 3,
-        ["hostname", ..] => 1,
+        ["hostname" | "domainname", ..] => 1,
+        ["frr", "defaults", ..] => 2,
         ["set", "as-path" | "extcommunity" | "ipv6" | "ip" | "evpn" | "ipv4" | "vpnv4" | "vpnv6" | "sr-te" | "l3vpn", ..] => 3.min(t.len()),
         ["set", ..] => 2,
         ["on-match", ..] | ["call", ..] => 1,
@@ -1060,11 +1070,12 @@ impl Tree {
                 return Err(NOTHING.into());
             }
         }
+        let profile = on_in_datacenter(&t) && self.nodes.iter().any(|n| n.line == DATACENTER);
         {
             let list = self.at(path);
             let norm = t.join(" ");
             if neg {
-                if keeps_no(&t) {
+                if keeps_no(&t) || profile && !list.iter().any(|x| x.line == norm) {
                     let more = format!("{norm} ");
                     list.retain(|x| {
                         x.line != norm && x.line != format!("no {norm}") && (!x.line.starts_with(&more) || x.line[more.len()..].starts_with("rtt "))
@@ -1184,7 +1195,7 @@ impl Tree {
                 | ["dump", "bgp", ..]
                 | ["bgp", "snmp" | "as-path" | "community" | "community-list" | "large-community-list" | "extcommunity-list", ..]
                 | ["access-list", ..]
-                | ["hostname", ..]
+                | ["hostname" | "domainname" | "frr", ..]
                 | ["interface", ..]
                 | ["mpls", "label", ..]
                 | ["log", ..]
@@ -1233,11 +1244,13 @@ impl Tree {
         let mut p = Policies::default();
         let mut warn = vec![];
         let mut text = String::new();
+        let datacenter = self.nodes.iter().any(|n| n.line == DATACENTER);
         for n in &self.nodes {
             let t = toks(&n.line);
             let e = |m: &str| format!("'{}': {m}", n.line);
             match t[..] {
                 ["hostname", h] => c.hostname = Some(h.into()),
+                ["domainname", h] => c.domainname = Some(h.into()),
                 ["router", "bgp", asn, ..] => {
                     let vrf = scope(&t);
                     c.notation = match t.iter().position(|x| *x == "as-notation").and_then(|p| t.get(p + 1)) {
@@ -1246,7 +1259,7 @@ impl Tree {
                         _ => c.notation,
                     };
                     let asn = parse_as(asn).ok_or_else(|| e("bad AS number"))?;
-                    c.instances.push(compile_instance(n, asn, vrf, &mut warn)?);
+                    c.instances.push(compile_instance(n, asn, vrf, datacenter, &mut warn)?);
                 }
                 ["debug", "bgp", ref w @ ..] => {
                     let w = w.join(" ");
@@ -1923,14 +1936,18 @@ fn compile_instance(
     n: &Node,
     asn: u32,
     vrf: Option<String>,
+    datacenter: bool,
     warn: &mut Vec<String>,
 ) -> Result<Instance, String> {
     let mut i = default_instance(asn, vrf);
+    if datacenter {
+        (i.ebgp_requires_policy, i.deterministic_med, i.show_hostname) = (false, true, true);
+    }
     // Neighbour statements are collected first, because a peer group can be
     // configured after its members.
     let mut nbr: NbrLines = BTreeMap::new();
     let mut first_as = true;
-    let (mut cap_version, mut cap_link_local, mut cap_dynamic) = (None, false, false);
+    let (mut cap_version, mut cap_link_local, mut cap_dynamic) = (datacenter.then_some(true), false, datacenter);
     let mut add_nbr = |fam: Option<Family>, no: bool, t: &[&str]| {
         let list = nbr.entry(t[1].to_string()).or_default();
         let mut add = |t: &[&str]| list.push((fam, no, t.iter().map(|s| s.to_string()).collect()));
@@ -1992,7 +2009,7 @@ fn compile_instance(
                     ["confederation", "identifier", a] => i.confed_id = parse_as(a),
                     ["confederation", "peers", v @ ..] => i.confed_peers.extend(v.iter().filter_map(|x| parse_as(x))),
                     ["always-compare-med"] => i.always_compare_med = true,
-                    ["deterministic-med"] => i.deterministic_med = true,
+                    ["deterministic-med"] => i.deterministic_med = on,
                     ["bestpath", "as-path", "ignore"] => i.aspath_ignore = true,
                     ["bestpath", "as-path", "confed"] => i.aspath_confed = true,
                     ["bestpath", "as-path", "multipath-relax", o @ ..] => {
@@ -2009,11 +2026,11 @@ fn compile_instance(
                     ["default", "local-preference", v] => i.default_local_pref = num(v).map_err(&e)?,
                     ["default", "ipv4-unicast"] => i.default_ipv4_unicast = on,
                     ["default", "shutdown"] => i.default_shutdown = true,
-                    ["default", "show-hostname"] => i.show_hostname = true,
+                    ["default", "show-hostname"] => i.show_hostname = on,
                     ["default", "show-nexthop-hostname"] => i.show_nh_hostname = true,
-                    ["default", "software-version-capability", o @ ..] => cap_version = Some(o.is_empty()),
+                    ["default", "software-version-capability", o @ ..] => cap_version = on.then_some(o.is_empty()),
                     ["default", "link-local-capability"] => cap_link_local = true,
-                    ["default", "dynamic-capability"] => cap_dynamic = true,
+                    ["default", "dynamic-capability"] => cap_dynamic = on,
                     // Update groups have no queue of their own.
                     ["default", "subgroup-pkt-queue-max", v] => {
                         num::<u8>(v).map_err(&e)?;
@@ -2124,6 +2141,9 @@ fn compile_instance(
     let build = |name: &str, addr: IpAddr, warn: &mut Vec<String>| -> Result<PeerConf, String> {
         let mut p = PeerConf::new(addr);
         p.enforce_first_as = first_as;
+        if datacenter {
+            (p.keepalive, p.hold, p.connect_retry) = (3, 9, 10);
+        }
         if let Some((k, h)) = timers {
             p.keepalive = k;
             p.hold = h;

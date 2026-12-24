@@ -2433,4 +2433,6 @@ pub struct RouteView {
     pub json: bool,
     /// One of several: say of which VRF.
     pub titled: bool,
+    /// Routes that others have made and that were not asked for.
+    pub hidden: usize,
 }

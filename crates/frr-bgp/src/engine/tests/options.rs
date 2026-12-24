@@ -362,3 +362,21 @@ fn names_of_neighbours_hosts() {
     has(&mut n, "show bgp ipv4 unicast 10.1.0.0/16", "    10.0.0.11 from 10.0.0.11 (");
     n.finish();
 }
+
+/// `frr defaults datacenter` before or after the instance, and each of its settings the other way.
+#[test]
+fn the_other_profile() {
+    let conf = |t: &str| {
+        let i = crate::config::Tree::parse(t).unwrap().compile().unwrap().0.instances.remove(0);
+        let p = i.peers.values().next().unwrap().clone();
+        (i.ebgp_requires_policy, i.deterministic_med, i.show_hostname, p.cap_dynamic, (p.keepalive, p.hold, p.connect_retry))
+    };
+    let bgp = "router bgp 1\n neighbor 10.0.0.2 remote-as 2\n";
+    assert_eq!(conf(bgp), (true, false, false, false, (60, 180, 30)));
+    let other = (false, true, true, true, (3, 9, 10));
+    assert_eq!(conf(&format!("frr defaults datacenter\n{bgp}")), other);
+    assert_eq!(conf(&format!("{bgp}exit\nfrr defaults datacenter\n")), other);
+    assert_eq!(conf(&format!("{bgp}exit\nfrr defaults traditional\n")), conf(bgp));
+    let back = " bgp ebgp-requires-policy\n no bgp deterministic-med\n no bgp default show-hostname\n no bgp default dynamic-capability\n timers bgp 60 180\n neighbor 10.0.0.2 timers connect 30\n";
+    assert_eq!(conf(&format!("frr defaults datacenter\n{bgp}{back}")), conf(bgp));
+}

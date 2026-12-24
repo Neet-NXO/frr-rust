@@ -152,7 +152,7 @@ impl Server {
         let mut all = vec![];
         let mut s = String::new();
         for v in self.vrfs(vrf)? {
-            let by_default = !self.conf.no_default.contains(&(v.name.clone(), v6));
+            let by_default = self.conf.resolves_via_default(&v.name, v6);
             let mut hops: Vec<&NextHopStatus> = self.rib.all_tracked()
                 .filter(|h| h.vrf == v.id && h.addr.is_ipv6() == v6 && only.is_none_or(|o| o == h.addr)).collect();
             hops.sort_by_key(|h| (h.addr, h.color));

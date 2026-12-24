@@ -17,7 +17,7 @@ impl Test {
         // SAFETY: only a system call. It concerns this thread, and those that it starts.
         assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0, "needs root");
         let modules: Vec<Box<dyn Module>> = vec![
-            Box::new(frr::core::Core),
+            Box::new(frr::core::Core { names_machine: false }),
             Box::new(zebra::module::ZebraModule { graceful: Default::default(), retain: false }),
             Box::new(bfd::MODULE),
             Box::new(frr_bgp::module::BgpModule),
@@ -164,4 +164,38 @@ fn any_order() {
             s.spawn(move || check(&format!("any{seed}"), |v| shuffle(v, seed)));
         }
     });
+}
+
+/// `show` while the configuration is changed: where one is, or what the words begin.
+#[test]
+fn show_a_part() {
+    let t = Test::new("show");
+    let mut s = frr::session::Session::new(t.0.clone());
+    let mut run = |l: &str| {
+        let mut o = vec![];
+        l.split(';').for_each(|l| drop(s.execute(l, &mut o).unwrap()));
+        String::from_utf8(o).unwrap().lines().filter(|l| *l != "!").map(|l| l.to_string() + "\n").collect::<String>()
+    };
+    run("configure;ip prefix-list P1 seq 5 permit any;ip prefix-list P2 seq 5 permit any;ip route 10.0.0.0/8 blackhole");
+    run("interface eth1; description one;interface eth10; description ten");
+    run("router bgp 65000;neighbor 10.0.0.1 remote-as 1;neighbor 10.0.0.11 remote-as 2;no bgp ebgp-requires-policy;address-family ipv4 unicast;neighbor 10.0.0.1 weight 5;network 10.0.0.0/8;end;configure");
+    assert_eq!(run("show ip prefix"), "ip prefix-list P1 seq 5 permit any\nip prefix-list P2 seq 5 permit any\n");
+    assert_eq!(run("show ip prefix-list P2"), "ip prefix-list P2 seq 5 permit any\n");
+    assert_eq!(run("show ip route"), "ip route 10.0.0.0/8 blackhole\n");
+    assert_eq!(run("show interface eth1"), "interface eth1\n description one\nexit\n");
+    assert_eq!(run("show interface eth10 desc"), "interface eth10\n description ten\nexit\n");
+    // The section that one is in, and what is around it.
+    assert_eq!(run("interface eth10;show"), "interface eth10\n description ten\nexit\n");
+    let neighbor = "router bgp 65000\n neighbor 10.0.0.1 remote-as 1\n address-family ipv4 unicast\n  neighbor 10.0.0.1 weight 5\n exit-address-family\nexit\n";
+    assert_eq!(run("router bgp 65000;show neighbor 10.0.0.1"), neighbor);
+    assert_eq!(run("show bgp ebgp"), "router bgp 65000\n no bgp ebgp-requires-policy\nexit\n");
+    assert_eq!(run("address-family ipv4 unicast;show net"), "router bgp 65000\n address-family ipv4 unicast\n  network 10.0.0.0/8\n exit-address-family\nexit\n");
+    assert_eq!(run("show ip prefix-list P1"), "ip prefix-list P1 seq 5 permit any\n");
+    assert!(run("show | include weight").contains("weight 5") && !run("show | include weight").contains("network"));
+    // Commands, and nothing at all.
+    assert!(run("show modules").contains("running") && run("do show ip route 10.0.0.0/8").contains("S>"));
+    assert_eq!(run("show route-map"), "Nothing is configured here. For the state: do show route-map\n");
+    // What waits for `commit` is told apart.
+    let r = run("end;configure private;router bgp 65000;neighbor 10.0.0.12 remote-as 3;show neighbor 10.0.0.12;end;discard;end");
+    assert!(r.starts_with("To be committed:\nrouter bgp 65000\n neighbor 10.0.0.12 remote-as 3\n"), "{r}");
 }

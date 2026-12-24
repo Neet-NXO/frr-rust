@@ -348,6 +348,10 @@ pub struct Config {
     pub forward6: Option<bool>,
     /// Where a default route does not serve to reach next hops.
     pub no_default: BTreeSet<(String, bool)>,
+    /// Where they do although `frr defaults datacenter` says no.
+    pub via_default: BTreeSet<(String, bool)>,
+    /// `frr defaults datacenter`. The host keeps the statement.
+    pub datacenter: bool,
     pub router_ids: ByVrf<IpAddr>,
     /// Route maps between protocols and kernel. `None`: any protocol.
     pub proto_maps: ByVrf<BTreeMap<Option<Proto>, String>>,
@@ -863,7 +867,7 @@ impl Config {
         }
         // VRFs that are not ours to create.
         let named = [&self.router_ids.keys().map(|k| &k.0).collect::<BTreeSet<_>>(), &self.proto_maps.keys().map(|k| &k.0).collect(),
-            &self.nht_maps.keys().map(|k| &k.0).collect(), &self.no_default.iter().map(|k| &k.0).collect(), &self.l3vnis.keys().collect()];
+            &self.nht_maps.keys().map(|k| &k.0).collect(), &self.no_default.iter().chain(&self.via_default).map(|k| &k.0).collect(), &self.l3vnis.keys().collect()];
         let named: BTreeSet<&String> = named.into_iter().flatten().copied().filter(|v| *v != "default" && !self.vrfs.contains_key(*v)).collect();
         for vrf in named {
             let _ = writeln!(s, "vrf {vrf}");
@@ -936,6 +940,12 @@ impl Config {
         s.push_str(" exit\nexit\n!\n");
     }
 
+    /// May next hops in a VRF be reached through the default route?
+    pub fn resolves_via_default(&self, vrf: &str, v6: bool) -> bool {
+        let k = (vrf.to_string(), v6);
+        !self.no_default.contains(&k) && (!self.datacenter || self.via_default.contains(&k))
+    }
+
     /// What there can be once per VRF.
     fn render_vrf(&self, s: &mut String, vrf: &str, indent: &str) {
         for v6 in [false, true] {
@@ -945,6 +955,9 @@ impl Config {
             }
             if self.no_default.contains(&k) {
                 let _ = writeln!(s, "{indent}no {ip} nht resolve-via-default");
+            }
+            if self.via_default.contains(&k) && self.datacenter {
+                let _ = writeln!(s, "{indent}{ip} nht resolve-via-default");
             }
             for (what, maps) in [("protocol", &self.proto_maps), ("nht", &self.nht_maps)] {
                 for (p, m) in maps.get(&k).into_iter().flatten() {
