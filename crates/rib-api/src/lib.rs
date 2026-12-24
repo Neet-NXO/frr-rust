@@ -44,6 +44,9 @@ impl VrfId {
     pub fn table(t: u32) -> VrfId {
         VrfId(Self::TABLE | t)
     }
+    /// For [`RibClient::track_nexthop`]: the routes that only serve to find where multicast
+    /// packets come from, see [`RibEvent::MulticastTable`]. Belongs to the default VRF.
+    pub const MULTICAST: VrfId = VrfId(u32::MAX - 1);
     /// The number that [`VrfId::table`] was given.
     pub fn as_table(self) -> Option<u32> {
         (self.0 & Self::TABLE != 0).then_some(self.0 & !Self::TABLE)
@@ -805,6 +808,12 @@ pub enum RibEvent {
     /// Multicast groups that carry the broadcast traffic of VXLAN devices: the local
     /// tunnel endpoint and the group. Always all of them.
     VxlanGroups(Vec<(IpAddr, IpAddr)>),
+    /// Whether there are routes in [`VrfId::MULTICAST`] (`ip import-table N mrib`), for IPv4
+    /// and IPv6.
+    MulticastTable([bool; 2]),
+    /// The labels that the configuration gives to prefixes (`mpls label bind`). Always all
+    /// of them.
+    LabelBindings(Vec<(Prefix, u32)>),
     /// Another router on a link where advertisements are enabled.
     RouterNeighbor { ifindex: u32, addr: Ipv6Addr, mac: Option<Mac>, up: bool },
     /// Whether the path given to [`RibClient::set_policy`] can be used: first for each new
@@ -830,6 +839,10 @@ pub struct Subscription {
     pub static_sids: bool,
     /// [`RibEvent::VxlanGroups`].
     pub vxlan_groups: bool,
+    /// [`RibEvent::MulticastTable`].
+    pub multicast_table: bool,
+    /// [`RibEvent::LabelBindings`].
+    pub label_bindings: bool,
 }
 
 /// Runs on the RIB thread: it must hand the event over and return at once, and

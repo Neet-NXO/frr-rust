@@ -1741,7 +1741,8 @@ impl Engine {
             RibEvent::LocatorGone { name } => self.locator_gone(&name),
             RibEvent::SidFailed { sid, error } => module_api::info!("segment {sid} was not installed: {error}"),
             RibEvent::Closed => module_api::info!("the RIB has ended; sessions and routes stay until it is back"),
-            RibEvent::VxlanGroups(_) | RibEvent::Policy { .. } => {}
+            RibEvent::LabelBindings(l) => self.label_bindings(l),
+            RibEvent::VxlanGroups(_) | RibEvent::MulticastTable(_) | RibEvent::Policy { .. } => {}
         }
         self.mark();
     }
@@ -1977,7 +1978,7 @@ impl Engine {
         let evpn = self.conf.instances.iter().any(|i| i.evpn.all_vni);
         protos.sort_unstable();
         protos.dedup();
-        let _ = r.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, redistribute: protos, fib_results: fib, locators, static_sids: self.ls.fabric.is_some(), evpn, ..Default::default() });
+        let _ = r.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, redistribute: protos, fib_results: fib, locators, static_sids: self.ls.fabric.is_some(), evpn, label_bindings: true, ..Default::default() });
     }
 
     // ---- decision process ----------------------------------------------

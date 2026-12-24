@@ -275,7 +275,7 @@ impl Net {
                 }
                 self.collect(i);
             }
-            let t = self.flights.peek().map(|f| f.at).into_iter().chain(self.nodes.iter().filter_map(|n| n.e.deadline())).min().unwrap_or(end);
+            let t = self.flights.peek().map(|f| f.at).into_iter().chain(self.nodes.iter().filter_map(|n| n.e.deadline())).min().unwrap_or(end + 1);
             if t > end {
                 self.now = end;
                 return;

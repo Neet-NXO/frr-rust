@@ -17,10 +17,10 @@ BGP、OSPF、LDP 等在原版的 northbound 里也没有模块。`frr-pathd` 不
 
 ## NETCONF
 
-RFC 6241 的全部操作，1.0 与 1.1 分帧。能力：writable-running、candidate、confirmed-commit、rollback-on-error、validate、startup、xpath、with-defaults，以及用 `get-schema` 下载模块。
+RFC 6241 的全部操作，1.0 与 1.1 分帧。能力：writable-running、candidate、confirmed-commit、rollback-on-error、validate、xpath、with-defaults，以及用 `get-schema` 下载模块。
 
-- `startup` 只能从 `running` 复制，不能删除。
-- 锁只在 NETCONF 与 gRPC 客户端之间有效，不阻止 vtysh。vtysh 同时改了配置时，修改会基于新的配置重做。
+- 运行配置会自动保存，所以不声明 `:startup` 能力。从 `running` 复制到 `startup` 仍然接受，相当于 `write`。
+- 对 running 的锁同样阻止 vtysh、gRPC 和其他程序；反过来，`configure exclusive` 也阻止 NETCONF（RFC 6241 第 7.5 节）。没有加锁时，如果 vtysh 同时改了配置，修改会基于新的配置重做。
 - 不支持通知（RFC 5277）。
 
 ## gRPC

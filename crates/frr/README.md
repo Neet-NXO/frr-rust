@@ -6,14 +6,14 @@
 frr（主进程：守护）
 ├─ frr-mgmt    vtysh、配置、提交与回滚
 ├─ frr-zebra   接口、地址、VRF、内核路由
-├─ frr-<协议>  每个协议一个
+├─ frr-<协议>  每个协议一个，只在配置用到时存在
 └─ frr-northbound  NETCONF 与 gRPC，仅在使用 -M 时启动
 ```
 
 主进程还持有所有监听套接字，因此某个子进程重启期间，发往它的连接会等待，不会被拒绝。
 
 ```
-frr -f /etc/frr/frr.conf        # 启动全部；-g 秒数：平滑重启；-r：退出时保留路由；-x 名称：不启动某模块
+frr -f /etc/frr/frr.conf        # 启动；-g 秒数：平滑重启；-r：退出时保留路由；-x 名称：不启动某模块
 vtysh                           # 交互式命令行，Tab 补全，? 帮助，支持缩写
 vtysh -c 'show ip route'
 vtysh -c 'show running-config | include bgp'
@@ -23,6 +23,27 @@ kill -HUP <pid>                 # 重新加载配置文件，只改动有差异�
 ```
 
 systemd 单元：`tools/frr.service`。
+
+## 按需启动协议进程
+
+没有 `/etc/frr/daemons`，不需要声明启用哪些协议：主进程、`frr-mgmt` 和 `frr-zebra` 一直运行，其余协议由配置决定。
+
+| 进程 | 配置里有这些语句时运行 |
+|---|---|
+| bgp、ospf、ospf6、isis、openfabric、rip、ripng、eigrp、babel | 对应的 `router ...` |
+| pim、pim6 | `router pim`、`router pim6`，或接口的 `ip pim`、`ip igmp`、`ipv6 pim`、`ipv6 mld`，以及组播静态路由、组播边界 |
+| ldp | `mpls ldp`、`l2vpn` |
+| vrrp | 接口的 `vrrp N ...`、`vrrp autoconfigure` |
+| nhrp | 接口的 `ip nhrp`、`ipv6 nhrp` |
+| srte | `segment-routing` 下的 `traffic-eng` |
+| bfd | `bfd` 下的 `peer`、`sbfd`；或正在运行的协议、静态路由的语句里用到 `bfd` |
+
+- 输入第一条相关语句时启动进程，语句返回时协议已经可用。最后一条删除 5 秒后进程有序退出；这段时间内重新配置，进程不会中断。
+- 单独出现时不起作用的语句不算用到，例如没有 `router ospf` 时接口的 `ip ospf cost`、`debug`、只有 BGP 使用的 community-list。它们仍由协议自己检查对错（因此会短暂启动进程），之后保留在配置里，协议启用时生效。
+- `show modules` 把没有用到的协议显示为 `not in use`，与故障的 `down` 不同。对它们执行 `show` 得到的回答与没有配置该协议时相同，不会启动进程。
+- 效果（同一台机器，各测 3 次）：空配置从 19 个进程、51 MB 降到 3 个进程、18 MB；只配置 BGP 时从 60 MB 降到 26 MB（各进程 PSS 之和）。空闲时输入 `router ospf`，连同启动进程约 10 毫秒。
+- `-M ospfapi` 使 ospf 一直运行，因为客户端随时可能连接。`-x 名称` 完全去掉一个模块，它的语句会报错。
+- 管理进程把需要的模块写入运行目录的 `modules` 文件并通知主进程；管理进程重启时，正在运行的协议不变。
 
 ## 对应关系
 
@@ -41,8 +62,9 @@ systemd 单元：`tools/frr.service`。
 
 | 命令 | 模式 |
 |---|---|
-| `configure`、`configure terminal`（`conf t`）、`configure immediately` | 即时（默认，与 FRR 相同）：每条语句立即生效，不需要 `commit` |
-| `configure transaction` | 事务：改动先收集起来，`commit` 后一起生效，有一条失败就全部不生效。各用户的改动互不可见 |
+| `configure`、`configure terminal`（`conf t`）、`configure immediately` | 即时（默认，与 FRR 相同）：每条语句立即生效并自动保存，不需要 `commit` 和 `write` |
+| `configure transaction` | 事务：改动先收集起来，`commit` 后一起生效并保存，有一条失败就全部不生效。各用户的改动互不可见 |
+| 以上任一种加 `exclusive`，如 `configure exclusive`、`configure transaction exclusive` | 独占：退出配置模式或断开之前，其他人（包括 NETCONF 等）不能修改配置 |
 
 事务模式的命令：
 
@@ -51,8 +73,8 @@ systemd 单元：`tools/frr.service`。
 (config)# do show | compare       # 全部差异
 (config)# show interface | compare    # 只看以这些词开头的语句
 (config)# commit check            # 只试运行，报告错误，不生效
-(config)# commit                  # 生效
-(config)# commit confirmed 5      # 生效，但 5 分钟内没有再次 commit 就自动回滚；不写数字为 10 分钟
+(config)# commit                  # 生效并保存
+(config)# commit confirmed 5      # 生效但不保存，5 分钟内没有再次 commit 就自动回滚；不写数字为 10 分钟
 (config)# commit cancel           # 立即回滚尚未确认的提交
 (config)# discard                 # 放弃收集的改动
 ```
@@ -61,18 +83,38 @@ systemd 单元：`tools/frr.service`。
 
 | 操作 | 结果 |
 |---|---|
-| `commit`，没有新改动 | 确认，全部保留。任何模式、任何用户都可以 |
+| `commit`，没有新改动 | 确认，全部保留并保存。任何模式、任何用户都可以 |
 | 改动后 `commit` | 新改动生效，并一起确认 |
 | 改动后 `commit confirmed N` | 新改动生效，重新计时 N 分钟；到期回到**第一次** `commit confirmed` 之前，不是上一次 |
 | `commit confirmed N`，没有新改动 | 只重新计时 |
 | 改动后提交失败 | 新改动不生效，原来的倒计时继续 |
 | `commit cancel` 或到期 | 回到第一次 `commit confirmed` 之前。期间用即时模式或 NETCONF 等改的配置也一起撤销；撤销前的完整配置在 `show configuration archive` 里，可用 `rollback configuration N` 找回 |
-| `write` | 拒绝，否则重启后会重新载入未确认的配置 |
+| 重启、断电 | 启动时载入的是第一次 `commit confirmed` 之前的配置：未确认的改动不写入文件，期间其他人的改动也一样。`write` 会被拒绝 |
 
 - `show | compare` 和 `commit check` 在隔离的进程里试运行，因此显示的是提交后的真实结果：例如 `no neighbor X` 会列出随它一起消失的全部语句。在即时模式或 `configure` 之外，`show | compare` 比较的是运行配置与保存的文件。
 - `commit confirmed` 等待期间，还剩 10、5、2、1 分钟和 30、10 秒时，会在所有已登录的终端上提醒，即使对方停在提示符前；回滚之后也会通知。管理进程或整个会话断开都不影响到期回滚，因此可以放心修改可能让自己断线的配置。
 - 有未提交的改动时，`end`、`exit` 不会离开配置模式。
-- `commit` 不写入启动配置，仍需执行 `write`。每次提交前后的配置都会归档，见 `show configuration archive`、`rollback configuration N`。
+
+### 自动保存
+
+`/etc/frr/frr.conf` 始终是最后一份**已确认**的运行配置，不需要 `write`。因此重启不再是撤销错误配置的办法：没有把握时用 `commit confirmed`，事后用 `rollback configuration N`。
+
+- `commit`、`rollback`、`configuration load/apply` 写完文件（包括落盘）才返回。即时模式的语句合并保存：停止输入 1 秒后，持续输入时最多 5 秒一次；`end` 退出配置模式、重启模块、重新加载和停止服务之前立即保存。突然断电最多丢失这几秒的即时改动；管理进程崩溃不会丢失。
+- 没有人改过配置就不会写文件。系统变化引起的配置更新随下一次改动保存。
+- **手写的文件**：第一次自动保存会去掉注释和未被接受的语句，原文件保留为 `frr.conf.orig`，并写入日志。
+- **文件被其他程序改过**（编辑器、Ansible）：不会被覆盖。所有终端上会提醒一次，之后改动只在内存中生效，直到 `configuration reload` 或 SIGHUP 采用文件里的内容（内存中未保存的配置进入归档），或者 `write` 用运行配置覆盖它（对方的版本保留为 `.orig`）。
+- 无法保存时（磁盘满、只读），改动仍然生效，提交者和所有终端会收到提醒，每 30 秒重试。`show configuration status` 显示当前状态。
+- 归档保留 20 份：每次提交前后各一份，10 分钟内的即时改动合为一份。见 `show configuration archive`。
+- `write`、`copy running-config startup-config` 仍可使用，立即保存。`-f /dev/null` 表示不保存。
+
+### 多人同时修改
+
+所有修改（vtysh、telnet、NETCONF、gRPC、`configuration apply`、SIGHUP、到期回滚、保存）共用一把锁，每次修改从读取现状到最后一条语句都持有它，所以：
+
+- 一次提交或替换不会与别人的语句交错，也不会撤销中途进来的语句。读取到的总是某次修改之前或之后的完整配置，写入文件的也是，旧版本不会盖住新版本。
+- 两个事务各改各的，直接合并。如果提交会撤销别人在你开始之后所做的改动，第一次 `commit` 会拒绝并列出这些改动，再次 `commit` 才执行。这是在隔离的进程里试运行得出的；系统不允许时改为比较语句。
+- 需要独占时用 `configure exclusive`。它与 NETCONF 对 running 的 `<lock>`、gRPC 的锁是同一把，互相有效，会话结束时释放；`show configuration status` 显示持有者，`clear configuration lock` 可强制解除。有待确认的提交时不能加锁。锁不影响未确认提交的到期回滚。
+- 即时模式下两人改同一条语句，后一条生效，与 FRR 相同。
 
 ## 查看配置与分页
 
@@ -90,6 +132,10 @@ systemd 单元：`tools/frr.service`。
 事务模式中尚未提交的语句另列在 `To be committed:` 之后。
 
 终端上每输出 50 行暂停：空格下一屏，回车下一行，`a` 全部输出，`q` 结束。`terminal length N` 改变行数，0 为不暂停；单条命令可加 `| more` 或 `| no-more`。`vtysh -c`、管道和脚本不暂停。telnet 用户的默认行数为窗口高度。
+
+## 在终端上看日志
+
+`terminal monitor` 把各进程的日志实时显示在当前终端，`terminal monitor ospf` 只看一个协议（也可用 FRR 的名字，如 `ospfd`），`terminal no monitor` 停止。显示到哪个级别由配置 `log monitor 级别` 决定，默认全部；`debug ...` 的输出也在其中。没有人看时没有开销；终端来不及显示时丢弃多余的并注明条数，协议不会等待。
 
 ## 对本机的作用
 
@@ -229,4 +275,4 @@ Subsystem netconf /usr/bin/vtysh --netconf
 
 `tools/frr.service` 用 `-r -g 120` 启动：整个程序重启期间内核继续转发，协议恢复后再接管路由。
 
-模块没有配置时不开套接字、不建表。
+启动和停止由配置决定，见[按需启动协议进程](#按需启动协议进程)。模块通过 `Module::demand` 说明哪些语句需要它；没有实现它的模块一直运行。

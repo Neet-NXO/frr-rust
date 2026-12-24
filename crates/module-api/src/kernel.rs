@@ -28,11 +28,17 @@ pub enum Feature {
     ViaV6,
     /// Policy routing rules that match protocols and ports.
     RulePorts,
+    /// IPv6 routes for packets from certain sources.
+    Sources,
+    /// Next hop groups that keep flows where they are.
+    Resilient,
+    /// Packet filters that change packets.
+    Filters,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 9] =
-        [Feature::Vrf, Feature::Mpls, Feature::Srv6, Feature::Usid, Feature::SegmentsV4, Feature::Evpn, Feature::EvpnMh, Feature::ViaV6, Feature::RulePorts];
+    pub const ALL: [Feature; 12] =
+        [Feature::Vrf, Feature::Mpls, Feature::Srv6, Feature::Usid, Feature::SegmentsV4, Feature::Evpn, Feature::EvpnMh, Feature::ViaV6, Feature::RulePorts, Feature::Sources, Feature::Resilient, Feature::Filters];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -45,6 +51,9 @@ impl Feature {
             Feature::EvpnMh => "evpn-mh",
             Feature::ViaV6 => "via6",
             Feature::RulePorts => "rule-ports",
+            Feature::Sources => "sources",
+            Feature::Resilient => "resilient",
+            Feature::Filters => "filters",
         }
     }
 
@@ -60,6 +69,9 @@ impl Feature {
             Feature::Evpn => "EVPN with VXLAN (Linux 4.18)",
             Feature::ViaV6 => "IPv4 routes through IPv6 neighbors (Linux 5.2)",
             Feature::RulePorts => "policy routing by protocol and port (Linux 4.17)",
+            Feature::Sources => "IPv6 routes by source (CONFIG_IPV6_SUBTREES)",
+            Feature::Resilient => "resilient next hop groups (Linux 5.13)",
+            Feature::Filters => "changing packets with nftables (Linux 3.14)",
         }
     }
 }

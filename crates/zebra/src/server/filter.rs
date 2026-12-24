@@ -15,7 +15,7 @@ pub struct Filters {
 }
 
 /// All tables that this program may create: family and name.
-const TABLES: [&str; 3] = ["inet frr_evpn", "bridge frr_evpn", "inet frr_flowspec"];
+const TABLES: [&str; 4] = ["inet frr_evpn", "bridge frr_evpn", "inet frr_flowspec", "inet frr_pbr"];
 
 /// The rule that an error message is about: its line in the text, from 0.
 fn culprit(text: &str, error: &str) -> Option<usize> {

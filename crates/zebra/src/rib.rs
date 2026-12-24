@@ -21,6 +21,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+mod source;
+pub use source::{SourceRoute, SOURCES};
 
 /// The metric of our routes in the kernel. As in FRR, so that a route added by
 /// the administrator without a metric wins.
@@ -173,11 +177,22 @@ struct GroupKey {
     mtu: Option<u32>,
     /// Next hops that a route map has denied, by position.
     skip: u64,
+    resilient: Option<Resilient>,
+}
+
+/// A group whose flows stay with their next hops when others come or go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Resilient {
+    pub buckets: u16,
+    /// Seconds without packets after which a bucket may move.
+    pub idle: u32,
+    /// Seconds after which it moves anyway; 0: never.
+    pub unbalanced: u32,
 }
 
 impl GroupKey {
     fn new(vrf: u32, v6: bool, nhs: NextHopGroup) -> GroupKey {
-        GroupKey { vrf, v6, nhs, fec: None, mtu: None, skip: 0 }
+        GroupKey { vrf, v6, nhs, fec: None, mtu: None, skip: 0, resilient: None }
     }
     fn denied(&self, i: usize) -> bool {
         i < 64 && self.skip & 1 << i != 0
@@ -195,6 +210,8 @@ pub struct Maps {
     /// Name by VRF, address family (true: IPv6) and protocol. `None`: any other protocol.
     pub by: HashMap<(u32, bool, Option<Proto>), String>,
     pub ifnames: HashMap<u32, String>,
+    /// Pseudo VRFs that have the maps of another one.
+    alias: BTreeMap<u32, u32>,
 }
 
 impl Maps {
@@ -203,6 +220,7 @@ impl Maps {
         if self.by.is_empty() || proto == Proto::Connected {
             return None;
         }
+        let vrf = self.alias.get(&vrf).copied().unwrap_or(vrf);
         self.by.get(&(vrf, v6, Some(proto))).or_else(|| self.by.get(&(vrf, v6, None))).map(|s| s.as_str())
     }
 }
@@ -216,6 +234,8 @@ struct Group {
     kernel: Option<Vec<(u32, u8)>>,
     /// The kernel lost the object, and with it the routes.
     lost: bool,
+    /// Not in use any more: kept until then, in case it is needed again.
+    dies: Option<Instant>,
 }
 
 impl Group {
@@ -307,6 +327,8 @@ struct Policy {
 /// VRF ids from here on are for tables of our own, such as those of policy routing.
 /// Same as [`rib_api::VrfId::table`].
 pub const INTERNAL: u32 = 1 << 31;
+/// The table for multicast ([`rib_api::VrfId::MULTICAST`]), which the kernel does not have.
+pub const MULTICAST: u32 = VrfId::MULTICAST.0;
 /// Stands for a VRF where labels are being resolved.
 const LABELS: u32 = u32::MAX;
 
@@ -324,9 +346,14 @@ pub struct VrfRib {
     pub table: PrefixTable,
     q4: VecDeque<(u32, u8)>,
     q6: VecDeque<Prefix>,
+    /// Only for packets from here, and the VRF that it belongs to.
+    source: Option<(u32, Prefix)>,
 }
 
 impl VrfRib {
+    fn new(id: u32, table_id: u32) -> VrfRib {
+        VrfRib { id, table_id, table: PrefixTable::new(), q4: VecDeque::new(), q6: VecDeque::new(), source: None }
+    }
     fn pop(&mut self) -> Option<Prefix> {
         if let Some((a, l)) = self.q4.pop_front() {
             return Some(Prefix::v4(a, l));
@@ -399,6 +426,11 @@ struct Core {
     singles: Slab<Single>,
     single_ids: FastMap<Rnh, u32>,
     dead_groups: Vec<u32>,
+    /// How long groups stay that nothing uses.
+    keep: Duration,
+    /// Destinations that have a route for some sources, and whether something about them changed.
+    covered: HashSet<(u32, Prefix)>,
+    cover_dirty: bool,
     /// Prefixes that cover an address some next hop depends on, with use counts.
     watch: FastMap<(u32, Prefix), u32>,
     nh_dirty: bool,
@@ -450,6 +482,8 @@ pub struct Rib {
     pub failed: u64,
     failed_groups: bool,
     failed_routes: bool,
+    /// VRFs whose next hop groups are to be resilient.
+    resilient: HashMap<u32, Resilient>,
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -530,6 +564,7 @@ impl Core {
         let g = &mut self.groups[id];
         g.refs -= 1;
         if g.refs == 0 {
+            g.dies = (!self.keep.is_zero()).then(|| Instant::now() + self.keep);
             self.dead_groups.push(id);
         }
     }
@@ -598,6 +633,7 @@ impl Core {
                 self.redist.push((VrfId(vrf), r));
             }
         }
+        self.cover_dirty |= (SOURCES..MULTICAST).contains(&vrf) || !self.covered.is_empty() && self.covered.contains(&(vrf, p));
         if !self.nh_dirty && self.watch.contains_key(&(vrf, p)) {
             self.nh_dirty = true;
         }
@@ -735,6 +771,7 @@ impl Core {
             return;
         }
         let kid = self.id_base + GROUP_OFFSET + g;
+        let resilient = self.groups[g].key.resilient;
         let replaces = self.groups[g].kernel.is_some();
         // struct nexthop_grp { u32 id; u8 weight - 1; u8 weight_high; u16 }
         let members: Vec<u8> = want.iter().flat_map(|(id, w)| {
@@ -749,6 +786,9 @@ impl Core {
             m.begin(nl::RTM_NEWNEXTHOP, flags, seq, &nl::nhmsg(0, RTPROT_ZEBRA, 0));
             m.u32(nl::NHA_ID, kid);
             m.attr(nl::NHA_GROUP, &members);
+            if let Some(r) = resilient {
+                nl::put_resilience(m, r.buckets, r.idle, r.unbalanced);
+            }
             m.end();
         });
         if let Some(old) = self.groups[g].kernel.replace(want) {
@@ -850,6 +890,8 @@ impl Core {
     /// Like [`Core::encode`], for a kernel without next hop objects.
     fn encode_inline(&mut self, v: &mut VrfRib, p: Prefix) {
         let (vrf, table, v6) = (v.id, v.table_id, p.is_ipv6());
+        let source = v.source.map(|s| s.1);
+        let place = if source.is_some() { vrf } else { table };
         v.table.update(&p, |val| {
             let Some(slot) = *val else { return };
             let mut slot = slot & !(QUEUED | FAILED);
@@ -858,13 +900,16 @@ impl Core {
                 *val = (slot & (ID | INSTALLED) != NONE).then_some(slot);
                 return;
             }
-            let (to, before, after) = if v6 { self.placed.plan(table, &p) } else { Default::default() };
+            let (to, before, after) = if v6 { self.placed.plan(place, &p) } else { Default::default() };
             for l in before {
-                self.msg(Key::Delete, |m, seq| inline::put_delete6(m, seq, table, &p, l));
+                self.msg(Key::Delete, |m, seq| inline::put_delete6(m, seq, table, source.as_ref(), &p, l));
             }
             let common = |m: &mut MsgBuf| {
                 if !p.is_default() {
                     m.ip(libc::RTA_DST, p.addr());
+                }
+                if let Some(s) = source {
+                    m.ip(libc::RTA_SRC, s.addr());
                 }
                 m.u32(libc::RTA_TABLE, table);
                 m.u32(libc::RTA_PRIORITY, inline::metric(to));
@@ -885,7 +930,8 @@ impl Core {
                 let mtu = self.groups[g].key.mtu;
                 let flags = nl::NLM_F_CREATE | if v6 { 0 } else { nl::NLM_F_REPLACE };
                 self.msg(Key::Route { vrf, prefix: p, installed: Some(proto) }, |m, seq| {
-                    let b = nl::rtmsg(v6, p.len(), table, rtprot(proto), 0, ty, inline::flags(&hops));
+                    let mut b = nl::rtmsg(v6, p.len(), table, rtprot(proto), 0, ty, inline::flags(&hops));
+                    b[2] = source.map_or(0, |s| s.len());
                     m.begin(libc::RTM_NEWROUTE, flags, seq, &b);
                     common(m);
                     if let Some(a) = src {
@@ -913,10 +959,10 @@ impl Core {
             // Of a route that goes for good, one message says so.
             let mut gone = want.is_none().then_some(Key::Route { vrf, prefix: p, installed: None });
             for l in after {
-                self.msg(gone.take().unwrap_or(Key::Delete), |m, seq| inline::put_delete6(m, seq, table, &p, l));
+                self.msg(gone.take().unwrap_or(Key::Delete), |m, seq| inline::put_delete6(m, seq, table, source.as_ref(), &p, l));
             }
             if v6 {
-                self.placed.set(table, &p, legs);
+                self.placed.set(place, &p, legs);
             }
             *val = (slot & (ID | INSTALLED) != NONE).then_some(slot);
         });
@@ -947,10 +993,16 @@ impl Core {
 
     /// Write what the kernel should have for `p`.
     fn encode(&mut self, v: &mut VrfRib, p: Prefix) {
+        let (vrf, table) = (v.id, v.table_id);
+        if vrf == MULTICAST {
+            return v.table.update(&p, |val| *val = val.map(|s| s & !QUEUED).filter(|s| s & ID != NONE));
+        }
         if !self.caps.objects {
             return self.encode_inline(v, p);
         }
-        let (vrf, table) = (v.id, v.table_id);
+        if let Some((_, s)) = v.source {
+            return self.encode_source(v, s, p);
+        }
         v.table.update(&p, |val| {
             let Some(slot) = *val else { return };
             let mut slot = slot & !(QUEUED | FAILED);
@@ -1232,6 +1284,9 @@ impl Rib {
                 singles: Slab::new(),
                 single_ids: Default::default(),
                 dead_groups: vec![],
+                keep: Duration::ZERO,
+                covered: HashSet::new(),
+                cover_dirty: false,
                 watch: Default::default(),
                 nh_dirty: false,
                 id_base: LOW * (range + 1),
@@ -1263,6 +1318,7 @@ impl Rib {
             failed: 0,
             failed_groups: false,
             failed_routes: false,
+            resilient: HashMap::new(),
         }
     }
 
@@ -1283,19 +1339,13 @@ impl Rib {
 
     pub fn add_vrf(&mut self, id: u32, table_id: u32) {
         self.redo_pops(id);
-        self.vrfs.entry(id).or_insert_with(|| VrfRib {
-            id,
-            table_id,
-            table: PrefixTable::new(),
-            q4: VecDeque::new(),
-            q6: VecDeque::new(),
-        });
+        self.vrfs.entry(id).or_insert_with(|| VrfRib::new(id, table_id));
         self.core.nh_dirty = true;
     }
 
     /// Tables that belong to no VRF.
     pub fn extra_tables(&self) -> impl Iterator<Item = u32> + '_ {
-        self.vrfs.values().filter(|v| v.id >= INTERNAL).map(|v| v.table_id)
+        self.vrfs.values().filter(|v| (INTERNAL..SOURCES).contains(&v.id)).map(|v| v.table_id)
     }
 
     pub fn has_vrf(&self, id: u32) -> bool {
@@ -1309,6 +1359,9 @@ impl Rib {
     }
 
     pub fn remove_vrf(&mut self, id: u32) {
+        self.sources(id).into_iter().for_each(|s| self.remove_vrf(s.0));
+        self.maps.alias.remove(&id);
+        self.resilient.remove(&id);
         self.redo_pops(id);
         let Some(mut v) = self.vrfs.remove(&id) else { return };
         let core = &mut self.core;
@@ -1330,6 +1383,30 @@ impl Rib {
         self.dying.push(v);
     }
 
+    /// Groups that routes in a VRF use are to be resilient, from the next route on.
+    pub fn set_resilient(&mut self, vrf: u32, r: Option<Resilient>) {
+        match r {
+            Some(r) => self.resilient.insert(vrf, r),
+            None => self.resilient.remove(&vrf),
+        };
+    }
+
+    /// Keep groups in the kernel for this long after the last route that uses them.
+    pub fn set_keep(&mut self, d: Duration) {
+        self.core.keep = d;
+        let t = Instant::now() + d;
+        for g in self.core.dead_groups.clone() {
+            if let Some(Some(g)) = self.core.groups.v.get_mut(g as usize) {
+                g.dies = g.dies.filter(|_| !d.is_zero()).map(|o| o.min(t));
+            }
+        }
+    }
+
+    /// When a group that nothing uses has been kept for long enough.
+    pub fn next_death(&self) -> Option<Instant> {
+        self.core.dead_groups.iter().filter_map(|g| self.core.groups.v.get(*g as usize)?.as_ref()?.dies).min()
+    }
+
     // ---- routes ----
 
     fn intern_group(&mut self, key: GroupKey) -> u32 {
@@ -1341,7 +1418,7 @@ impl Rib {
         let key = Rc::new(key);
         let was_active = !resolved.is_empty();
         self.core.watch_group(&key, true);
-        let g = Group { key: key.clone(), refs: 0, resolved, was_active, kernel: None, lost: false };
+        let g = Group { key: key.clone(), refs: 0, resolved, was_active, kernel: None, lost: false, dies: None };
         let id = self.core.groups.insert(g);
         self.core.group_ids.insert(key, id);
         id
@@ -1349,7 +1426,7 @@ impl Rib {
 
     /// The caller must add a reference.
     fn intern(&mut self, vrf: u32, v6: bool, proto: Proto, generation: bool, a: &RouteAttrs, fec: Option<Rc<Vec<FecLabel>>>, (skip, map_src): (u64, Option<IpAddr>)) -> u32 {
-        let group = self.intern_group(GroupKey { vrf, v6, nhs: a.group.clone(), fec, mtu: a.mtu, skip });
+        let group = self.intern_group(GroupKey { vrf, v6, nhs: a.group.clone(), fec, mtu: a.mtu, skip, resilient: self.resilient.get(&vrf).copied() });
         let key = PathKey { group, metric: a.metric, tag: a.tag, proto, distance: a.distance, src: a.src, map_src, generation, learned: a.learned };
         let core = &mut self.core;
         *core.path_ids.entry(key).or_insert_with(|| {
@@ -1367,6 +1444,9 @@ impl Rib {
 
     /// What the route map for `proto` makes of a route: denied next hops, and a source address.
     fn mapped(&self, vrf: u32, p: &Prefix, proto: Proto, a: &RouteAttrs) -> (u64, Option<IpAddr>) {
+        if proto == Proto::Table && vrf >= SOURCES {
+            return (0, None); // The original has been through them.
+        }
         let Some(name) = self.maps.get(vrf, p.is_ipv6(), proto) else { return (0, None) };
         let (mut skip, mut src) = (0, None);
         for (i, n) in a.group.nexthops().iter().enumerate().take(64) {
@@ -1392,7 +1472,8 @@ impl Rib {
     }
 
     /// Change the route maps, and pass the routes through them again that they concern.
-    pub fn set_maps(&mut self, m: Maps) {
+    pub fn set_maps(&mut self, mut m: Maps) {
+        m.alias.clone_from(&self.maps.alias);
         if m == self.maps {
             return;
         }
@@ -1525,7 +1606,7 @@ impl Rib {
         self.set(vrf, p, Proto::Connected, Ok(&Self::connected_attrs(ifindex)));
     }
     pub fn del_connected(&mut self, vrf: u32, p: Prefix, ifindex: u32) {
-        let key = GroupKey { vrf, v6: p.is_ipv6(), nhs: Self::connected_attrs(ifindex).group, fec: None, mtu: None, skip: 0 };
+        let key = GroupKey::new(vrf, p.is_ipv6(), Self::connected_attrs(ifindex).group);
         if let Some(g) = self.core.group_ids.get(&key).copied() {
             self.set(vrf, p, Proto::Connected, Err(g));
         }
@@ -1814,6 +1895,10 @@ impl Rib {
     pub fn link_down(&mut self, ifindex: u32) {
         let core = &mut self.core;
         core.relabel(|r| r.ifindex == ifindex);
+        if !self.maps.alias.is_empty() {
+            self.rewrite_sources(|_, g| g.resolved.iter().any(|r| r.ifindex == ifindex));
+        }
+        let core = &mut self.core;
         let mut hit = false;
         for s in core.singles.v.iter_mut().flatten().filter(|s| s.installed && (s.key.ifindex == ifindex || s.overlay.is_some_and(|o| o.l3.vxlan == ifindex))) {
             s.installed = false;
@@ -1923,6 +2008,11 @@ impl Rib {
     pub fn settle(&mut self) {
         // Routes that become usable can make further next hops resolvable.
         for _ in 0..16 {
+            if std::mem::take(&mut self.core.cover_dirty) {
+                self.cover_sources();
+                // Which has marked them once more.
+                self.core.cover_dirty = false;
+            }
             if !std::mem::take(&mut self.core.nh_dirty) {
                 return;
             }
@@ -1936,7 +2026,7 @@ impl Rib {
         let new: Vec<(u32, Vec<Rnh>)> = self.core.groups.iter().map(|(i, g)| (i, r.group(&g.key))).collect();
         let core = &mut self.core;
         let mut scan = false;
-        let moved: HashSet<u32> = if core.labels.is_empty() {
+        let moved: HashSet<u32> = if core.labels.is_empty() && self.maps.alias.is_empty() {
             HashSet::new()
         } else {
             new.iter().filter(|(i, r)| core.groups[*i].resolved != *r).map(|(i, _)| *i).collect()
@@ -1995,7 +2085,7 @@ impl Rib {
                             *slot |= QUEUED;
                             q.push(p);
                         }
-                    } else if gone && *slot & (QUEUED | FAILED) == 0 {
+                    } else if gone && v.source.is_none() && *slot & (QUEUED | FAILED) == 0 {
                         *slot &= !INSTALLED;
                         if before == after {
                             *slot |= QUEUED;
@@ -2009,6 +2099,9 @@ impl Rib {
                 g.was_active = g.active();
                 g.lost = false;
             }
+        }
+        if self.has_sources() {
+            self.rewrite_sources(|i, _| moved.contains(&i));
         }
         let core = &mut self.core;
         for ((color, end), p) in &mut core.policies {
@@ -2048,7 +2141,13 @@ impl Rib {
         self.dying.retain(|v| v.queued() > 0);
         if core.sealed.is_empty() {
             // No queued route can need these any more.
+            let t = (!core.keep.is_zero()).then(Instant::now);
             for g in std::mem::take(&mut core.dead_groups) {
+                let used = |g: &Group| g.refs != 0;
+                if t.is_some_and(|t| core.groups.v[g as usize].as_ref().is_some_and(|g| !used(g) && g.dies.is_some_and(|d| d > t))) {
+                    core.dead_groups.push(g);
+                    continue;
+                }
                 if core.groups.v[g as usize].as_ref().is_some_and(|g| g.refs == 0) {
                     core.drop_group(g);
                     let g = core.groups.remove(g);
@@ -2070,7 +2169,8 @@ impl Rib {
                     self.failed_routes = true;
                     if self.failed <= 10 || self.failed % 10_000 == 0 {
                         let e = std::io::Error::from_raw_os_error(*errno);
-                        crate::log!("installing {prefix}: {e} ({} failures so far)", self.failed);
+                        let hint = if (SOURCES..MULTICAST).contains(vrf) { source::refusal(*errno) } else { "" };
+                        crate::log!("installing {prefix}: {e}{hint} ({} failures so far)", self.failed);
                     }
                     let core = &self.core;
                     if let Some(v) = self.vrfs.get_mut(vrf) {
@@ -2163,7 +2263,7 @@ impl Rib {
         let empty = PrefixTable::new();
         let mut n = 0;
         let core = &self.core;
-        for v in self.vrfs.values_mut() {
+        for v in self.vrfs.values_mut().filter(|v| v.source.is_none()) {
             let have = kernel.get(&v.id).unwrap_or(&empty);
             let mut q = Queue { q4: &mut v.q4, q6: &mut v.q6 };
             v.table.for_each_mut(|p, slot| {
@@ -2253,7 +2353,7 @@ impl Rib {
         !self.core.nh_dirty
             && self.core.sealed.is_empty()
             && self.core.cur.keys.is_empty()
-            && self.core.dead_groups.is_empty()
+            && self.core.dead_groups.iter().all(|g| self.core.groups.v[*g as usize].as_ref().is_some_and(|g| g.dies.is_some()))
             && self.core.dirty_labels.is_empty()
             && self.dying.is_empty()
             && self.vrfs.values().all(|v| v.queued() == 0)
@@ -2280,7 +2380,7 @@ impl Rib {
                     _ if slot & QUEUED != 0 => 'q',
                     _ => '*',
                 };
-                out.rows.push(RouteRow { prefix: p, path: c, selected, mark });
+                out.rows.push(RouteRow { prefix: p, from: v.source.map(|s| s.1), path: c, selected, mark });
                 out.paths.entry(c).or_insert_with(|| if json { self.describe_json(&k, ifname) } else { self.describe(&k, ifname) });
             }
         });
@@ -2299,7 +2399,7 @@ impl Rib {
 
     /// VRF, table, and the number of IPv4 and IPv6 prefixes.
     pub fn table_sizes(&self) -> Vec<(u32, u32, (usize, usize))> {
-        let mut v: Vec<_> = self.vrfs.values().map(|v| (v.id, v.table_id, v.table.len())).collect();
+        let mut v: Vec<_> = self.vrfs.values().filter(|v| v.id < SOURCES).map(|v| (v.id, v.table_id, v.table.len())).collect();
         v.sort();
         v
     }
@@ -2309,7 +2409,8 @@ impl Rib {
         let mut n: BTreeMap<Proto, (usize, usize)> = BTreeMap::new();
         for v in self.vrfs.values() {
             v.table.for_each(|p, slot| {
-                for c in self.core.candidates(slot) {
+                let copy = |p: Proto| v.source.is_some() && p == Proto::Table;
+                for c in self.core.candidates(slot).into_iter().filter(|c| !copy(self.core.paths[*c].key.proto)) {
                     let e = n.entry(self.core.paths[c].key.proto).or_default();
                     if p.is_ipv6() { e.1 += 1 } else { e.0 += 1 }
                 }
@@ -2377,7 +2478,7 @@ impl Rib {
             }
             if h.gateway.is_some() && h.ifindex == 0 {
                 let r = NextHopGroup::new(vec![*h], g.key.nhs.recursive);
-                let r = self.resolver().group(&GroupKey { vrf: g.key.vrf, v6: g.key.v6, nhs: r, fec: g.key.fec.clone(), mtu: None, skip: 0 });
+                let r = self.resolver().group(&GroupKey { fec: g.key.fec.clone(), ..GroupKey::new(g.key.vrf, g.key.v6, r) });
                 match r.as_slice() {
                     [] => s.push_str(" inactive"),
                     [r] if r.gw == h.gateway && r.encap == without_implicit_null(h.encap) => {
@@ -2455,7 +2556,7 @@ impl Rib {
             }
             if h.gateway.is_some() && h.ifindex == 0 {
                 let nhs = NextHopGroup::new(vec![*h], g.key.nhs.recursive);
-                let r = self.resolver().group(&GroupKey { vrf: g.key.vrf, v6: g.key.v6, nhs, fec: g.key.fec.clone(), mtu: None, skip: 0 });
+                let r = self.resolver().group(&GroupKey { fec: g.key.fec.clone(), ..GroupKey::new(g.key.vrf, g.key.v6, nhs) });
                 let r = r.as_slice();
                 j["recursive"] = json!(r.first().is_some_and(|f| r.len() > 1 || f.gw != h.gateway));
                 if !r.is_empty() {
@@ -2601,6 +2702,8 @@ pub const FIB_WRITTEN: &str = ",\"\\u0001fib\":true";
 #[derive(Clone, Debug)]
 pub struct RouteRow {
     pub prefix: Prefix,
+    /// Only for packets from here.
+    pub from: Option<Prefix>,
     pub path: u32,
     pub selected: bool,
     /// '*' installed, 'q' queued, 'r' refused by the kernel, ' ' not selected

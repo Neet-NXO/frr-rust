@@ -439,7 +439,8 @@ mod tests {
             RibEvent::StaticSid(StaticSid { sid: "fc00::1".parse().unwrap(), action: SidAction::End, locator: None }), RibEvent::StaticSidGone { sid: "fc00::1".parse().unwrap() },
             RibEvent::LocatorGone { name: "L".into() }, RibEvent::RouterNeighbor { ifindex: 1, addr: "fe80::1".parse().unwrap(), mac: None, up: true }, RibEvent::Closed,
             RibEvent::Policy { color: 7, endpoint: a("::1"), up: true },
-            RibEvent::VxlanGroups(vec![(a("10.0.0.1"), a("239.1.1.1"))]),
+            RibEvent::VxlanGroups(vec![(a("10.0.0.1"), a("239.1.1.1"))]), RibEvent::MulticastTable([true, false]),
+            RibEvent::LabelBindings(vec![("10.0.0.0/8".parse().unwrap(), 100)]),
         ]
     }
 

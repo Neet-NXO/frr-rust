@@ -357,6 +357,19 @@ pub fn parse_route(b: &[u8]) -> Option<KRoute> {
     Some(r)
 }
 
+/// A route of ours that is for packets from certain sources: table, source, destination.
+pub fn parse_source_route(b: &[u8]) -> Option<crate::rib::SourceRoute> {
+    // Copies of a route for single hosts have a source as well.
+    if b.len() < 12 || b[0] != libc::AF_INET6 as u8 || b[2] == 0 || nl::rd32(b, 8) & nl::RTM_F_CLONED != 0 || !crate::rib::is_our_rtprot(b[5]) {
+        return None;
+    }
+    let of = |what: u16| Attrs::after(b, 12).find(|a| a.0 == what).map(|a| a.1);
+    let table = of(libc::RTA_TABLE).map_or(b[4] as u32, |d| nl::rd32(d, 0));
+    let dst = of(libc::RTA_DST).map_or(Some(IpAddr::from([0; 16])), nl::get_ip)?;
+    let ours = of(libc::RTA_PRIORITY).is_some_and(|d| crate::inline::either(nl::rd32(d, 0)));
+    ours.then_some((table, Prefix::new(nl::get_ip(of(libc::RTA_SRC)?)?, b[2]), Prefix::new(dst, b[1])))
+}
+
 /// A MAC address of a bridge port, or an IP neighbor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KNeigh {
@@ -819,6 +832,11 @@ pub fn dump_addrs(s: &mut NlSock) -> std::io::Result<BTreeMap<u32, Vec<Addr>>> {
     })?;
     Ok(v)
 }
+/// Does the kernel have resilient next hop groups? If so, their buckets can be listed.
+pub fn has_resilient_groups(s: &mut NlSock) -> bool {
+    s.dump(nl::RTM_GETNEXTHOPBUCKET, &nl::nhmsg(0, 0, 0), |_| {}, |_| {}).is_ok()
+}
+
 pub fn dump_nexthops(s: &mut NlSock) -> std::io::Result<Vec<KNexthop>> {
     let mut v = vec![];
     s.dump(nl::RTM_GETNEXTHOP, &nl::nhmsg(0, 0, 0), |_| {}, |m| v.extend(parse_nexthop(m.body)))?;

@@ -49,6 +49,8 @@ const COMMANDS: &[Command] = {
         Command::config(Top, "log timestamp precision (0-6)", "Digits after the second"),
         Command::config(Top, "agentx [SOCKET]", "Show the protocols to SNMP, through the agent at a socket (default /var/agentx/master) or at tcp:ADDRESS:PORT"),
         Command::config(Top, "log commands", "Log all commands"),
+        Command::config(Top, "log unique-id", "Write a number that tells which message it is, whatever is filled in"),
+        Command::config(Top, "log monitor [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", "Messages for users with `terminal monitor`, up to this level (debugging)"),
         Command::config(Top, "service integrated-vtysh-config", "One configuration file (always the case)"),
         Command::config(Top, "service password-encryption", "Do not keep passwords of the command line readable"),
         Command::config(Top, "service advanced-vty", "Telnet users may do everything at once, unless there is an `enable password`"),
@@ -71,6 +73,16 @@ const DAEMONS: &[(&str, &str)] = &[
     ("ospfd", "ospf"), ("ospf6d", "ospf6"), ("isisd", "isis"), ("fabricd", "openfabric"), ("nhrpd", "nhrp"), ("ldpd", "ldp"), ("babeld", "babel"),
     ("eigrpd", "eigrp"), ("pimd", "pim"), ("pim6d", "pim6"), ("bfdd", "bfd"), ("vrrpd", "vrrp"), ("pathd", "srte"),
 ];
+
+/// `log monitor`
+pub fn monitor_level(conf: &str) -> Level {
+    conf.lines().find_map(|l| l.strip_prefix("log monitor")).and_then(|l| level(l.split_whitespace().next().as_ref()).ok()).unwrap_or(Level::Debug)
+}
+
+/// What FRR's daemon is here.
+pub fn module_of(daemon: &str) -> Option<&'static str> {
+    DAEMONS.iter().find(|x| x.0 == daemon).map(|x| x.1)
+}
 
 /// Apply `log ...` statements in another process.
 pub fn set_log(text: &str) -> Result<(), String> {
@@ -111,7 +123,7 @@ fn key(vty: bool, w: &[&str]) -> Option<usize> {
         ["frr", "version" | "defaults", ..] | ["enable", "password", ..] => 2,
         ["service", ..] | ["banner", "motd", ..] => 2,
         ["log", "timestamp", "precision", ..] => 3,
-        ["log", "stdout" | "syslog" | "file" | "facility" | "record-priority" | "record-severity" | "immediate-mode" | "filtered-file" | "commands", ..] => 2,
+        ["log", "stdout" | "syslog" | "file" | "facility" | "record-priority" | "record-severity" | "immediate-mode" | "filtered-file" | "commands" | "unique-id" | "monitor", ..] => 2,
         ["log", "daemon", _, "file", ..] => 4,
         ["log", "filter-text", _, ..] => w.len(),
         ["line", "vty"] | ["allow-reserved-ranges"] => w.len(),
@@ -152,6 +164,7 @@ fn targets(lines: &[(bool, String)]) -> Result<Targets, String> {
             }
             ["log", "filter-text", ..] => t.filters.push(l.split_once("filter-text ").map_or("", |x| x.1).into()),
             ["log", "record-priority" | "record-severity"] => t.priority = true,
+            ["log", "unique-id"] => t.unique_id = true,
             ["log", "timestamp", "precision", n] => t.precision = n.parse().ok().filter(|n| *n <= 6).ok_or("precision is 0 to 6")?,
             ["log", "facility", f] => {
                 t.facility = match f {
@@ -198,6 +211,9 @@ impl Running {
             if !crate::hostname::valid(n) {
                 return Err("a host name has letters, digits, '-', '_' and '.', and at most 64 of them".into());
             }
+        }
+        if let ["log", "monitor", l @ ..] = &w[..] {
+            level(l.first())?;
         }
         let at = lines.iter().position(same);
         // Only this one means something when negated.
@@ -332,6 +348,12 @@ mod tests {
         assert_eq!(show("show ip prefix-list P").unwrap(), "ip prefix-list P seq 5 permit any\n");
         assert_eq!(show("show ipv6 prefix-list").unwrap(), "");
         assert_eq!(show("show route-map M").unwrap(), "route-map M permit 1\n set tag 5\nexit\n");
+        assert!(c("log monitor\nlog monitor errors\nno log unique-id\nno log monitor").iter().all(|r| r.is_ok()));
+        assert!(matches!(c("log monitor loud")[0], Err(CmdError::Failed(_))));
+        assert!(!r.running_config().contains("log "));
+        assert!(c("log unique-id")[0].is_ok() && r.running_config().starts_with("log unique-id\n"));
+        assert!(targets(&[(false, "log unique-id".into())]).unwrap().unique_id);
+        c("no log unique-id");
         assert_eq!(c("log syslog warnings\nlog stdout loud")[1], Err("unknown level 'loud'".into()));
     }
 

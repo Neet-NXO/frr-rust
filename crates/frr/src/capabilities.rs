@@ -32,7 +32,7 @@ const fn rule(needs: &'static [Feature], sections: &'static [Section], words: &'
 }
 
 const RULES: &[Rule] = {
-    use Feature::{Evpn, EvpnMh, Mpls, RulePorts, SegmentsV4, Srv6, Usid, ViaV6, Vrf};
+    use Feature::{Evpn, EvpnMh, Filters, Mpls, Resilient, RulePorts, SegmentsV4, Sources, Srv6, Usid, ViaV6, Vrf};
     use Section::*;
     &[
         // `vrf default` is always there, see `hits`.
@@ -115,6 +115,16 @@ const RULES: &[Rule] = {
         rule(&[RulePorts], &[PbrMap], "match ip-protocol"),
         rule(&[RulePorts], &[PbrMap], "match src-port"),
         rule(&[RulePorts], &[PbrMap], "match dst-port"),
+        rule(&[Filters], &[PbrMap], "match ecn"),
+        rule(&[Filters], &[PbrMap], "set src-ip"),
+        rule(&[Filters], &[PbrMap], "set dst-ip"),
+        rule(&[Filters], &[PbrMap], "set src-port"),
+        rule(&[Filters], &[PbrMap], "set dst-port"),
+        rule(&[Filters], &[PbrMap], "set dscp"),
+        rule(&[Filters], &[PbrMap], "set ecn"),
+
+        rule(&[Sources], &[Top, Section::Vrf], "ipv6 route .. from"),
+        rule(&[Resilient], &[NexthopGroup], "resilient"),
     ]
 };
 
@@ -236,11 +246,14 @@ impl Skipped {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+    pub fn count(&self) -> usize {
+        self.0.values().sum()
+    }
 }
 
 impl std::fmt::Display for Skipped {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let n: usize = self.0.values().sum();
+        let n = self.count();
         write!(f, "{n} statement{} not read, as this kernel does not support ", if n == 1 { "" } else { "s" })?;
         for (i, (x, n)) in self.0.iter().enumerate() {
             write!(f, "{}{}: {n}", if i > 0 { "; " } else { "" }, x.title())?;
@@ -310,21 +323,36 @@ pub fn screened(g: &Grammar, text: &str) -> (tree::Tree, Skipped) {
     (t, skipped)
 }
 
-/// Before a file is overwritten: keep it if it has statements that will not be in the new
-/// one, only because this kernel cannot do them. Returns what to say.
-pub fn keep(g: &Grammar, file: &Path) -> Result<Option<String>, String> {
-    let Ok(text) = std::fs::read_to_string(file) else { return Ok(None) };
-    let skipped = numbered(g, &text).2;
-    if skipped.is_empty() {
-        return Ok(None);
-    }
+fn full(file: &Path) -> PathBuf {
     let mut to = file.as_os_str().to_owned();
     to.push(".full");
-    let to = PathBuf::from(to);
-    let e = |e: std::io::Error| format!("not saved: {}: {e}", to.display());
+    to.into()
+}
+
+/// Before a file is overwritten: keep it if it has statements that will not be in the new
+/// one, only because this kernel cannot do them. Returns what to say. Unlike other copies
+/// it is only replaced by one that has such statements as well.
+pub fn keep(g: &Grammar, file: &Path) -> Option<String> {
+    let skipped = numbered(g, &std::fs::read_to_string(file).ok()?).2;
+    if skipped.is_empty() {
+        return None;
+    }
+    let to = full(file);
     let _ = std::fs::remove_file(&to);
-    std::fs::hard_link(file, &to).or_else(|_| std::fs::copy(file, &to).map(drop)).map_err(e)?;
-    Ok(Some(format!("{skipped}. They are not in the new file; the previous one is kept as {}\n", to.display())))
+    match std::fs::hard_link(file, &to).or_else(|_| std::fs::copy(file, &to).map(drop)) {
+        Ok(()) => Some(format!("{skipped}. They are not in {} any more, but in {}", file.display(), to.display())),
+        Err(e) => Some(format!("{skipped}. They could not be kept in {}: {e}", to.display())),
+    }
+}
+
+/// Is there a file with statements that another kernel could not do, and this one can?
+pub fn returned(g: &Grammar, file: &Path) -> Option<String> {
+    let to = full(file);
+    let skipped = numbered(g, &std::fs::read_to_string(&to).ok()?).2;
+    skipped.is_empty().then(|| {
+        let to = to.display();
+        format!("{to} has statements that an earlier kernel did not support, and this one does: `configuration load merge {to}` brings them back; delete the file if they are not wanted")
+    })
 }
 
 /// For `show version`; empty if nothing is missing.

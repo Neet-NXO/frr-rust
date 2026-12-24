@@ -92,7 +92,7 @@ fn rank(n: &Node) -> u32 {
 }
 
 /// The same for a statement or its `no` somewhere in it.
-fn place(l: &ConfigLine) -> u32 {
+fn position(l: &ConfigLine) -> u32 {
     match l.path.first() {
         Some((s, head)) => order(Some(*s), head),
         None => {
@@ -250,9 +250,9 @@ impl Tree {
     pub fn diff(&self, new: &Tree, replace: bool) -> Vec<ConfigLine> {
         let (mut gone, mut come) = (vec![], vec![]);
         differ(&self.top, &new.top, &mut vec![], replace, &mut gone, &mut come);
-        gone.sort_by_cached_key(place);
+        gone.sort_by_cached_key(position);
         gone.reverse();
-        come.sort_by_cached_key(place);
+        come.sort_by_cached_key(position);
         gone.append(&mut come);
         gone
     }
@@ -404,6 +404,17 @@ impl Tree {
 pub fn numbered(text: &str) -> (Vec<ConfigLine>, Vec<usize>) {
     let mut c = Cursor::default();
     text.lines().enumerate().filter_map(|(i, l)| Some((c.feed(l)?, i + 1))).unzip()
+}
+
+/// Statements of `a` that `b` does not have, except those that only open a section which
+/// is there.
+pub fn missing(a: &Tree, b: &Tree) -> Vec<ConfigLine> {
+    lines(a).into_iter().filter(|l| !b.contains(l)).collect()
+}
+
+/// A statement with the sections that it is in.
+pub fn place(l: &ConfigLine) -> String {
+    l.path.iter().map(|p| &*p.1).chain([l.line.as_str()]).collect::<Vec<_>>().join(" / ")
 }
 
 pub fn lines(t: &Tree) -> Vec<ConfigLine> {

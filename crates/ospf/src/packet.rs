@@ -464,6 +464,7 @@ impl Engine {
         }
         let ident = x.ident(v3);
         self.timers.set(T::Inactive(i, n), self.now + dead);
+        self.quick_seen(i, n);
         if first {
             self.set_state(i, n, NbrState::Init, "hello received");
             // Answer at once instead of at the next interval.

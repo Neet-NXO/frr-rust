@@ -73,6 +73,11 @@ ip route 10.2.0.0/16 10.0.0.2
 ip route 10.3.0.0/16 10.0.0.2 vrf RED
 ip route 10.4.0.0/16 10.0.0.2 label 100
 ip prefix-list vrf seq 5 permit any
+ipv6 route 2001:db8::/32 from 2001:db8:1::/48 eth0
+nexthop-group G
+ resilient buckets 64 idle-timer 10 unbalanced-timer 20
+ nexthop 10.0.0.9
+exit
 route-map vrf permit 10
  match ip address prefix-list vrf
 exit
@@ -90,6 +95,10 @@ pbr-map P seq 5
 exit
 pbr-map P seq 6
  match dst-ip 10.0.0.0/8
+ set nexthop 10.0.0.4
+exit
+pbr-map P seq 7
+ set dscp 8
  set nexthop 10.0.0.4
 exit
 router bgp 65000
@@ -143,6 +152,10 @@ const LEFT: &str = "\
 !
 interface eth0
  ip address 10.0.0.1/24 label mpls
+exit
+!
+nexthop-group G
+ nexthop 10.0.0.9
 exit
 !
 ip route 10.2.0.0/16 10.0.0.2
@@ -214,13 +227,15 @@ impl Drop for Test {
 fn files() {
     let mut t = Test::new("files");
     assert_eq!(t.run("show running-config"), LEFT);
-    // The original is not lost, also not with the next `write`.
+    // The original is not lost, whoever saves and however often.
     let full = t.dir.join("frr.conf.full");
+    let dir = t.dir.clone();
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
     let r = t.run("write");
-    assert!(r.contains(" statements not read, as this kernel does not support ") && r.contains(&format!("kept as {}", full.display())), "{r}");
-    assert_eq!((std::fs::read_to_string(&full).unwrap(), std::fs::read_to_string(t.dir.join("frr.conf")).unwrap()), (FILE.to_string(), LEFT.to_string()));
-    assert!(!t.run("write").contains("kept as"));
-    assert_eq!(std::fs::read_to_string(&full).unwrap(), FILE);
+    assert!(r.contains(" statements not read, as this kernel does not support ") && r.contains(&format!("kept in {}", full.display())), "{r}");
+    assert_eq!((read("frr.conf.full"), read("frr.conf")), (FILE.to_string(), LEFT.to_string()));
+    assert!(!t.run("write").contains("kept in"));
+    assert_eq!(read("frr.conf.full"), FILE);
 
     let f = full.display();
     t.run("conf t;no router isis A;end");
@@ -234,6 +249,22 @@ fn files() {
     assert!(r.starts_with("% ") && r.contains("not supported") | r.contains("does not support"), "{r}");
     assert!(!t.run(&format!("configuration apply {f}")).contains('%'));
     assert_eq!(t.run("show running-config"), LEFT);
+}
+
+/// Nobody has to enter `write`.
+#[test]
+fn saved_by_itself() {
+    let mut t = Test::new("itself");
+    t.run("conf t;ip prefix-list NEW seq 5 permit any;end");
+    let conf = t.dir.join("frr.conf");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !std::fs::read_to_string(&conf).unwrap().contains("NEW") {
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    for f in ["frr.conf.full", "frr.conf.orig"] {
+        assert_eq!(std::fs::read_to_string(t.dir.join(f)).unwrap(), FILE, "{f}");
+    }
 }
 
 #[test]

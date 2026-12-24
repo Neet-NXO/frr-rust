@@ -10,7 +10,7 @@ const FIRST_RULE: u32 = 300;
 const MARK_RULE: u32 = 200;
 /// The part of the packet mark that says where a filter has redirected to.
 pub const MARK_MASK: u32 = 0x00ff_ffff;
-const FIRST_MARK: u32 = 0x5f_0000;
+pub const FIRST_MARK: u32 = 0x5f_0000;
 pub const FIRST_TABLE: u32 = 10_000;
 
 /// A rule as it is in the kernel.
@@ -50,10 +50,13 @@ enum Use {
 #[derive(Default)]
 pub(super) struct Pbr {
     /// Pseudo VRF, table, and what is routed there.
-    tables: BTreeMap<Use, (u32, u32, NextHopGroup)>,
+    tables: BTreeMap<Use, (u32, u32, NextHopGroup, Option<rib::Resilient>)>,
     rules: BTreeSet<Rule>,
     failed: BTreeMap<Rule, String>,
     pub marks: BTreeMap<Redirect, u32>,
+    /// For rules that need a filter, by map and sequence number.
+    pub sequence_marks: BTreeMap<(String, u32), u32>,
+    logged: bool,
     /// Somebody touched the rules.
     pub check: bool,
     watching: bool,
@@ -64,7 +67,7 @@ fn have_ipv6() -> bool {
 }
 
 impl Server {
-    fn hops(&self, v: &[Hop]) -> NextHopGroup {
+    fn hops(&self, v: &[Hop], backup: &[Hop]) -> NextHopGroup {
         let vrf = |n: &str| if n == "default" { Some(0) } else { self.net.by_name(n).filter(|l| l.is_vrf()).map(|l| l.index) };
         let one = |h: &Hop| {
             let ifindex = match &h.ifname {
@@ -76,7 +79,30 @@ impl Server {
                 encap: h.encap, onlink: h.onlink, blackhole: h.blackhole, ..NextHop::interface(0)
             })
         };
-        NextHopGroup::new(v.iter().filter_map(one).collect(), true)
+        let backup = backup.iter().filter_map(one).map(|n| NextHop { backup: true, ..n });
+        NextHopGroup::new(v.iter().filter_map(one).chain(backup).collect(), true)
+    }
+
+    /// Has the rule a way for packets of this family?
+    pub(super) fn pbr_usable(&self, k: &(String, u32), m: &PbrRule, v6: bool) -> bool {
+        let of = |u: Use| self.pbr.tables.get(&u).is_some_and(|t| self.rib.owns(t.0, &any(v6)));
+        match &m.set {
+            Some(PbrSet::Nexthop(_)) => of(Use::Sequence(k.0.clone(), k.1)),
+            Some(PbrSet::Group(g)) => of(Use::Group(g.clone())),
+            // What is in the tables of VRFs cannot be told in general.
+            Some(PbrSet::Vrf(_) | PbrSet::Unchanged) => true,
+            None => false,
+        }
+    }
+
+    /// Resilient groups, if the kernel has them.
+    fn resilience(&mut self, g: Option<rib::Resilient>) -> Option<rib::Resilient> {
+        let g = g?;
+        let there = net::has_resilient_groups(&mut self.ctl);
+        if !there && !std::mem::replace(&mut self.pbr.logged, true) {
+            crate::log!("nexthop-group: resilient groups need Linux 5.13 or later; flows can move to other next hops when a group changes");
+        }
+        there.then_some(g)
     }
 
     /// Bring rules and tables in line with configuration, interfaces and filters.
@@ -93,18 +119,27 @@ impl Server {
         }
         self.pbr.marks.retain(|r, _| redirects.contains(r));
         for r in &redirects {
-            let free = (FIRST_MARK..).find(|m| !self.pbr.marks.values().any(|o| o == m)).expect("a free mark");
+            let free = (FIRST_MARK..).find(|m| !self.pbr.marks.values().chain(self.pbr.sequence_marks.values()).any(|o| o == m)).expect("a free mark");
             self.pbr.marks.entry(*r).or_insert(free);
         }
+        let maps = &self.conf.pbr_maps;
+        self.pbr.sequence_marks.retain(|k, _| maps.get(k).is_some_and(|m| m.needs_filter()));
+        for (k, _) in maps.iter().filter(|m| m.1.needs_filter()) {
+            let free = (FIRST_MARK..).find(|m| !self.pbr.marks.values().chain(self.pbr.sequence_marks.values()).any(|o| o == m)).expect("a free mark");
+            self.pbr.sequence_marks.entry(k.clone()).or_insert(free);
+        }
+        self.filters_dirty |= !self.pbr.sequence_marks.is_empty() || !self.pbr.tables.is_empty();
 
         // Tables.
         let mut want: BTreeMap<Use, NextHopGroup> = BTreeMap::new();
         for ((map, seq), m) in &self.conf.pbr_maps {
             match &m.set {
-                Some(PbrSet::Nexthop(h)) => drop(want.insert(Use::Sequence(map.clone(), *seq), self.hops(std::slice::from_ref(h)))),
+                Some(PbrSet::Nexthop(h)) => drop(want.insert(Use::Sequence(map.clone(), *seq), self.hops(std::slice::from_ref(h), &[]))),
                 Some(PbrSet::Group(g)) => {
-                    let hops = self.conf.nexthop_groups.get(g).map_or(&[][..], |v| v);
-                    want.insert(Use::Group(g.clone()), self.hops(hops));
+                    let of = |g: &String| self.conf.nexthop_groups.get(g);
+                    let backup = of(g).and_then(|v| of(v.backup.as_ref()?));
+                    let hops = |g: Option<&HopGroup>| g.map_or(vec![], |g| g.hops.clone());
+                    want.insert(Use::Group(g.clone()), self.hops(&hops(of(g)), &hops(backup)));
                 }
                 _ => {}
             }
@@ -126,16 +161,24 @@ impl Server {
         }
         for (k, nhs) in want {
             let old = self.pbr.tables.get(&k).cloned();
-            if old.as_ref().is_some_and(|o| o.2 == nhs) {
+            let resilient = if let Use::Group(g) = &k { self.conf.nexthop_groups.get(g).and_then(|g| g.resilient) } else { None };
+            if old.as_ref().is_some_and(|o| o.2 == nhs && o.3 == resilient) {
                 continue;
             }
+            let range = self.conf.table_range.filter(|_| matches!(k, Use::Redirect(_)));
+            let first = range.map(|r| r.0).or(self.conf.pbr_table).unwrap_or(FIRST_TABLE);
             let (vrf, table) = old.map_or_else(|| {
                 let used: HashSet<u32> = self.pbr.tables.values().map(|t| t.1).chain(self.net.links.values().filter(|l| l.is_vrf()).map(|l| l.table)).chain(self.rib.extra_tables()).collect();
-                let table = (self.conf.pbr_table.unwrap_or(FIRST_TABLE)..).find(|t| !used.contains(t)).expect("a free table");
+                let table = (first..).find(|t| !used.contains(t)).expect("a free table");
+                if range.is_some_and(|r| table > r.1) {
+                    crate::log!("ip table range: all tables are in use; continuing with {table}");
+                }
                 let vrf = rib::INTERNAL | table;
                 self.rib.add_vrf(vrf, table);
                 (vrf, table)
             }, |o| (o.0, o.1));
+            let r = self.resilience(resilient);
+            self.rib.set_resilient(vrf, r);
             for v6 in [false, true] {
                 // A gateway of the other family would need rules that nobody has asked for.
                 let fits: Vec<NextHop> = nhs.nexthops().iter().filter(|n| n.gateway.is_none_or(|g| g.is_ipv6() == v6)).copied().collect();
@@ -143,7 +186,7 @@ impl Server {
                 let there = !a.group.nexthops().is_empty() && (!v6 || have_ipv6());
                 self.rib.set(vrf, any(v6), Proto::Static, if there { Ok(&a) } else { Err(1) });
             }
-            self.pbr.tables.insert(k, (vrf, table, nhs));
+            self.pbr.tables.insert(k, (vrf, table, nhs, resilient));
         }
 
         // Rules.
@@ -188,7 +231,14 @@ impl Server {
                     None => None,
                 };
                 let Some(table) = table else { continue };
-                for v6 in families.iter().filter(|v6| m.src.iter().chain(&m.dst).all(|p| p.is_ipv6() == **v6)) {
+                if let Some(mark) = self.pbr.sequence_marks.get(&(map.clone(), *seq)) {
+                    // The filter has looked at all the rest.
+                    for v6 in families.iter().filter(|v6| m.fits(**v6)) {
+                        rules.insert(Rule { v6: *v6, priority: FIRST_RULE + seq, iif: ifname.clone(), mark: Some((*mark, MARK_MASK)), table, ..Default::default() });
+                    }
+                    continue;
+                }
+                for v6 in families.iter().filter(|v6| m.fits(**v6)) {
                     rules.insert(Rule {
                         v6: *v6, priority: FIRST_RULE + seq, iif: ifname.clone(), src: m.src, dst: m.dst, proto: m.proto.unwrap_or(0),
                         sport: m.sport.map(|p| (p, p)), dport: m.dport.map(|p| (p, p)), dscp: m.dscp, mark: m.mark.map(|m| (m, u32::MAX)), table,
@@ -227,6 +277,8 @@ impl Server {
             return Ok(());
         }
         let mut m = self.conf.pbr_maps.get(&key).cloned().unwrap_or_default();
+        let ecn = |e: &str| e.parse::<u8>().ok().filter(|e| *e < 4).ok_or(format!("invalid ECN '{e}'"));
+        let address = |a: &str| a.parse::<IpAddr>().map_err(|_| format!("invalid address '{a}'"));
         let port = |p: &str| p.parse::<u16>().ok().filter(|p| *p != 0).ok_or(format!("invalid port '{p}'"));
         match (on, w) {
             (true, []) => {}
@@ -237,6 +289,21 @@ impl Server {
             (true, ["match", "dst-port", p]) => m.dport = Some(port(p)?),
             (true, ["match", "mark", x]) => m.mark = Some(x.parse().map_err(|_| "invalid mark")?),
             (true, ["match", "dscp", d]) => m.dscp = Some(parse_dscp(d)?),
+            (true, ["match", "ecn", e]) => m.ecn = Some(ecn(e)?),
+            (true, ["set", "src-ip", a]) => m.rewrite.src = Some(address(a)?),
+            (true, ["set", "dst-ip", a]) => m.rewrite.dst = Some(address(a)?),
+            (true, ["set", "src-port", p]) => m.rewrite.sport = Some(port(p)?),
+            (true, ["set", "dst-port", p]) => m.rewrite.dport = Some(port(p)?),
+            (true, ["set", "dscp", d]) => m.rewrite.dscp = Some(parse_dscp(d)?),
+            (true, ["set", "ecn", e]) => m.rewrite.ecn = Some(ecn(e)?),
+            (false, ["set", what @ ("src-ip" | "dst-ip" | "src-port" | "dst-port" | "dscp" | "ecn"), ..]) => match *what {
+                "src-ip" => m.rewrite.src = None,
+                "dst-ip" => m.rewrite.dst = None,
+                "src-port" => m.rewrite.sport = None,
+                "dst-port" => m.rewrite.dport = None,
+                "dscp" => m.rewrite.dscp = None,
+                _ => m.rewrite.ecn = None,
+            },
             (false, ["match", what, ..]) => match *what {
                 "src-ip" => m.src = None,
                 "dst-ip" => m.dst = None,
@@ -245,6 +312,7 @@ impl Server {
                 "dst-port" => m.dport = None,
                 "mark" => m.mark = None,
                 "dscp" => m.dscp = None,
+                "ecn" => m.ecn = None,
                 _ => return Err(CmdError::Unknown),
             },
             (true, ["set", "nexthop-group", g]) => m.set = Some(PbrSet::Group(g.to_string())),
@@ -252,15 +320,16 @@ impl Server {
             (true, ["set", "vrf", "unchanged"]) => m.set = Some(PbrSet::Unchanged),
             (true, ["set", "vrf", v]) => m.set = Some(PbrSet::Vrf(check_name(v)?)),
             (false, ["set", "nexthop-group" | "nexthop" | "vrf", ..]) => m.set = None,
-            (true, ["set" | "match", "ecn" | "pcp" | "vlan" | "queue-id" | "src-ip" | "dst-ip" | "src-port" | "dst-port" | "dscp", _] | ["strip", "vlan"]) => {
-                return Err("this needs forwarding hardware; the Linux kernel's rules do not have it".into())
+            (true, ["match", "vlan" | "pcp", _]) => {
+                return Err("Linux takes the VLAN tag off before it routes; give the policy to the interface of the VLAN instead".into())
+            }
+            (true, ["set", "vlan" | "pcp" | "queue-id", _] | ["strip", "vlan"]) => {
+                return Err("this needs forwarding hardware; in Linux the outgoing interface decides about the VLAN tag".into())
             }
             _ => return Err(CmdError::Unknown),
         }
-        if let (Some(a), Some(b)) = (m.src, m.dst) {
-            if a.is_ipv6() != b.is_ipv6() {
-                return Err("source and destination are of different address families".into());
-            }
+        if !m.fits(false) && !m.fits(true) {
+            return Err("source and destination are of different address families".into());
         }
         self.conf.pbr_maps.insert(key, m);
         self.pbr.failed.clear();
@@ -273,9 +342,20 @@ impl Server {
             (false, []) => {
                 self.conf.nexthop_groups.remove(name).ok_or(CmdError::Absent("no such group"))?;
             }
+            (true, ["backup-group", b]) => self.conf.nexthop_groups.entry(name.into()).or_default().backup = Some(b.to_string()),
+            (true, ["resilient", "buckets", b, "idle-timer", i, "unbalanced-timer", u]) => {
+                let timer = |t: &str| t.parse::<u32>().ok().filter(|t| *t != 0).ok_or(format!("invalid time '{t}'"));
+                let buckets = b.parse::<u16>().ok().filter(|b| (1..=256).contains(b)).ok_or("the number of buckets must be 1 to 256")?;
+                let r = rib::Resilient { buckets, idle: timer(i)?, unbalanced: timer(u)? };
+                self.conf.nexthop_groups.entry(name.into()).or_default().resilient = Some(r);
+            }
+            (false, [what @ ("backup-group" | "resilient"), ..]) => {
+                let g = self.conf.nexthop_groups.get_mut(name).ok_or(CmdError::Absent("no such group"))?;
+                if *what == "resilient" { g.resilient = None } else { g.backup = None }
+            }
             (_, ["nexthop", h @ ..]) => {
                 let h = Hop::parse(h)?;
-                let g = self.conf.nexthop_groups.entry(name.into()).or_default();
+                let g = &mut self.conf.nexthop_groups.entry(name.into()).or_default().hops;
                 let same = |o: &Hop| (o.gateway, &o.ifname, &o.vrf, o.blackhole) == (h.gateway, &h.ifname, &h.vrf, h.blackhole);
                 let n = g.len();
                 g.retain(|o| !same(o));
@@ -312,7 +392,7 @@ impl Server {
                 }
             }
             ["nexthop-groups", ..] => {
-                for (u, (vrf, table, _)) in &self.pbr.tables {
+                for (u, (vrf, table, ..)) in &self.pbr.tables {
                     let name = match u {
                         Use::Group(g) => g.clone(),
                         Use::Sequence(m, q) => format!("{m}{q}"),
@@ -347,7 +427,7 @@ impl Server {
                 let p = policy(n)?;
                 Some(json!({ "name": n.as_str(), "policy": p.as_str(), "valid": self.conf.pbr_maps.keys().any(|k| k.0 == *p) }))
             }).collect()),
-            ["nexthop-groups", ..] => Json::Array(self.pbr.tables.iter().filter_map(|(u, (vrf, table, _))| {
+            ["nexthop-groups", ..] => Json::Array(self.pbr.tables.iter().filter_map(|(u, (vrf, table, ..))| {
                 let name = match u {
                     Use::Group(g) => g.clone(),
                     Use::Sequence(m, q) => format!("{m}{q}"),

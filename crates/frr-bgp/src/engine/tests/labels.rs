@@ -190,6 +190,36 @@ fn suppressed_routes_are_not_exported() {
     n.finish();
 }
 
+/// `mpls label bind`
+#[test]
+fn labels_from_the_configuration() {
+    let (mut n, m) = start(&[11, 12], &labeled(&[11, 12]));
+    let p: Prefix = P.parse().unwrap();
+    let bind = |n: &mut Net, l: &[u32]| {
+        let all = l.iter().map(|l| (P.parse().unwrap(), *l)).collect();
+        n.e.handle(Event::Rib(RibEvent::LabelBindings(all)));
+        n.run();
+    };
+    bind(&mut n, &[100]);
+    send(&mut n, 11, V4Labeled, p.key(), 77, Some(""));
+    nh(&mut n, 0, 11, true, true, 0);
+    // Without asking for labels.
+    assert!(m.ranges.lock().unwrap().is_empty());
+    assert_eq!((m.label(100).as_str(), only(&n, 12).as_str()), ("10.0.0.11/[77]", "nh=10.0.0.1 path=65000,65011 label=100"));
+    bind(&mut n, &[101]);
+    assert_eq!((m.label(100).as_str(), m.label(101).as_str(), only(&n, 12).as_str()), ("-", "10.0.0.11/[77]", "nh=10.0.0.1 path=65000,65011 label=101"));
+    // A null label has no entry in the label table.
+    bind(&mut n, &[3]);
+    assert_eq!((m.label(101).as_str(), m.label(3).as_str(), only(&n, 12).as_str()), ("-", "-", "nh=10.0.0.1 path=65000,65011 label=3"));
+    // No longer: one from the pool.
+    bind(&mut n, &[]);
+    give(&mut n, 5000, 64);
+    assert_eq!((m.label(5000).as_str(), only(&n, 12).as_str()), ("10.0.0.11/[77]", "nh=10.0.0.1 path=65000,65011 label=5000"));
+    bind(&mut n, &[100]);
+    assert_eq!((m.label(5000).as_str(), m.label(100).as_str()), ("-", "10.0.0.11/[77]"));
+    n.finish();
+}
+
 #[test]
 fn statements_in_the_labeled_family() {
     let mut n = net(&[], " no bgp default ipv4-unicast\n neighbor 10.0.0.11 remote-as 65011\n address-family ipv4 labeled-unicast\n neighbor 10.0.0.11 activate\n network 10.5.0.0/16\n");

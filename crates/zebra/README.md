@@ -34,6 +34,8 @@ interface vlan10
 
 ```
 mpls lsp 100 10.0.0.2 200                      # 静态标签；接口下用 mpls enable 接收带标签的报文
+mpls label bind 10.5.0.0/16 101                # 指定 BGP labeled-unicast 给这个前缀的本地标签
+ipv6 route 2001:db8:9::/48 from 2001:db8:a::/48 2001:db8:2::2   # 只用于来自该网段的报文
 ip route 10.9.0.0/16 10.0.0.2 label 100/200    # 也可用 segments fc00::1/fc00::2、color N、onlink、nexthop-vrf V
 
 vrf RED
@@ -52,9 +54,13 @@ segment-routing
 
 nexthop-group G
  nexthop 10.0.0.2
+ nexthop 10.0.0.3
+ backup-group B                                # 以上都不可用时改用 B 的下一跳
+ resilient buckets 64 idle-timer 60 unbalanced-timer 300   # 增减下一跳时已有的流不换路；需要 Linux 5.13
 pbr-map M seq 10
  match src-ip 10.1.0.0/16
  set nexthop-group G                           # 或 set nexthop ... / set vrf ...
+ set dscp ef                                   # 改写报文：src-ip、dst-ip、src-port、dst-port、dscp、ecn（用 nftables）
 interface eth1
  pbr-policy M
 
@@ -63,6 +69,8 @@ interface eth2                                 # IPv6 路由通告，选项与 F
  ipv6 nd rdnss 2001:db8::53
 
 fpm address 192.0.2.10 port 2620               # 以 FPM（netlink 格式）导出转发表
+no fpm use-next-hop-groups                     # 接收方不认识 nexthop group 时：每条路由自带下一跳
+no fpm use-route-replace                       # 先删后加，不用替换
 ```
 
 静态路由的其他写法与选项：`A.B.C.D MASK`、`reject`（回应 ICMP 不可达；`blackhole` 则静默丢弃）、`metric N`、`weight N`、`table N`、
@@ -74,6 +82,9 @@ ip nht bgp route-map N                         # 决定协议可以使用哪些�
 no ip nht resolve-via-default                  # 下一跳不经默认路由解析；IPv6 与各 VRF 分别设置
 router-id 1.1.1.1                              # 未设置时自动选取；每个 VRF 可单独设置
 ip import-table 100 distance 30 route-map M    # 把其他程序写在表 100 里的路由用于默认 VRF
+ip import-table 101 mrib                       # 只用于组播的 RPF 检查，见 show ip route mrib
+zebra route-map delay-timer 5                  # route-map 改变后等待的秒数；默认立即生效
+zebra nexthop-group keep 180                   # 没有路由使用的 nexthop group 在内核中保留的秒数；默认立即删除
 allow-external-route-update                    # 允许其他程序覆盖本程序写入内核的路由
 zebra protodown reason-bit 7
 debug zebra events                             # 另有 kernel、rib、nht；debug static、debug pbr
@@ -137,7 +148,6 @@ EVPN 多归属的其他设置：
 
 - 没有 ZAPI，原版 FRR 的守护进程不能接入。
 - EVPN：每个 VNI 一个 VXLAN 设备，或者用一个 `external` 设备加网桥 VLAN 的 tunnel_info 承载多个 VNI（设备由系统工具创建）；后一种方式可以把路由发往本机没有的 VNI。地址重复检测在 BGP 里。
-- 策略路由：不支持匹配 ECN、PCP、VLAN，也不支持改写报文字段。
-- FPM：路由总是引用 nexthop group。
-- 不支持按源地址选择的 IPv6 路由（`ipv6 route ... from`）和伪线。
-- 未支持 `mpls label bind`，以及自定义 SRv6 SID 格式的本地编号范围。
+- 策略路由：不支持匹配和改写 VLAN 标签。改写报文是无状态的，不会自动改回应答；端口只改 TCP 和 UDP。
+- `ipv6 route ... from` 需要内核启用 CONFIG_IPV6_SUBTREES（Debian、Ubuntu 已启用）；这类路由不参与下一跳解析，也不重分发，与 FRR 相同。
+- 不支持伪线，以及自定义 SRv6 SID 格式的本地编号范围。

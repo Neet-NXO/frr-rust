@@ -63,6 +63,8 @@ pub struct Star {
     pub lost: VifSet,
     /// immediate_olist(*,G)
     pub olist: VifSet,
+    /// Links that the other router of an MLAG pair serves.
+    pub mute: VifSet,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -109,10 +111,13 @@ pub struct Sg {
     pub dm: Option<Box<Dense>>,
     /// Known from MSDP.
     pub msdp: bool,
+    /// The other router of an MLAG pair has it.
+    pub(super) peer: bool,
     // Computed.
     /// inherited_olist(S,G,rpt) and inherited_olist(S,G)
     pub olist_rpt: VifSet,
     pub olist: VifSet,
+    pub mute: VifSet,
 }
 
 #[derive(Debug, Default)]
@@ -216,7 +221,7 @@ impl Sg {
         (self.kat, self.idle, self.registered, self.native, self.spt) = (0, 0, 0, false, false);
     }
     pub(super) fn is_empty(&self) -> bool {
-        self.e.is_empty() && self.exclude == 0 && self.rpt.is_empty() && self.kat == 0 && self.idle == 0 && !self.msdp
+        self.e.is_empty() && self.exclude == 0 && self.rpt.is_empty() && self.kat == 0 && self.idle == 0 && !self.msdp && !self.peer
     }
 }
 
@@ -472,6 +477,7 @@ impl Engine {
     }
 
     fn recompute_star(&mut self, g: IpAddr) {
+        let (shared, term) = (self.mlag.shared, self.mlag.term);
         let Some(e) = self.groups.get(&g) else { return };
         let old_up = e.upstream();
         let rpf = match e.rp {
@@ -491,15 +497,22 @@ impl Engine {
         changed |= up != old_up;
         if let Some(s) = &mut e.star {
             s.e.dirty = false;
-            let old = (s.joins, s.include, s.lost, s.olist, s.e.joined);
+            let old = (s.joins, s.include, s.lost, s.olist, s.mute, s.e.joined);
             s.joins = s.e.join_set() & !blocked;
-            s.include = s.e.include & s.e.responsible(self.dr_set) & !blocked;
+            s.include = s.e.include & (s.e.responsible(self.dr_set) | shared) & !blocked;
             s.lost = s.e.losers() & !rpf.set();
             s.olist = (s.joins | s.include) & !s.lost;
             let olist = s.olist;
             let desired = olist != 0 && rp.is_some() && kind == Kind::Asm;
-            let new = (s.joins, s.include, s.lost, s.olist, desired);
             let gone = s.e.is_empty();
+            // Only groups of tunnels have members at the end of tunnels.
+            let pair = !gone && olist & (shared | term) != 0;
+            let cost = if pair { Some(self.mlag_cost(&rpf, me)) } else { None };
+            let df = self.mlag_elect(None, g, cost);
+            let s = self.find_star_mut(g).expect("exists");
+            s.mute = if df { 0 } else { shared | term };
+            let mute = s.mute;
+            let new = (s.joins, s.include, s.lost, s.olist, mute, desired);
             // Sources of which only the last hop router sees packets.
             let lhr = s.include & !s.lost != 0;
             changed |= old != new;
@@ -510,7 +523,7 @@ impl Engine {
             let iif = if me { Some(REG_VIF) } else { rpf.vif };
             let reg = if lhr && !me && self.spt_desired(g) { bit(REG_VIF) } else { 0 };
             // The kernel uses a (*,G) entry only for packets from interfaces in it.
-            self.install(None, g, iif.filter(|_| desired).map(|i| (i, olist | bit(i) | reg)));
+            self.install(None, g, iif.filter(|_| desired).map(|i| (i, olist & !mute | bit(i) | reg)));
             if gone {
                 self.msdp.groups.insert(g);
                 self.groups.get_mut(&g).expect("exists").star = None;
@@ -539,9 +552,9 @@ impl Engine {
 
     fn recompute_sg(&mut self, s: IpAddr, g: IpAddr) {
         let Some(x) = self.find(s, g) else { return };
-        let rpf = self.rpf(s, g, &x.rpf);
+        let rpf = self.way(s, g, &x.rpf);
         self.ops.lookups += 1;
-        let dr = self.dr_set;
+        let (dr, shared, term, origin) = (self.dr_set, self.mlag.shared, self.mlag.term, self.mlag_origin(s, g));
         let x = self.find_mut(s, g).expect("exists");
         if x.rpf.vif != rpf.vif {
             x.spt = false;
@@ -566,7 +579,7 @@ impl Engine {
         }
 
         let losers = x.e.losers();
-        let ours = x.e.responsible(dr);
+        let ours = x.e.responsible(dr) | shared;
         let sg_set = (x.e.join_set() | x.e.include & ours) & !blocked & !(losers & !rpf.set());
         let from_star = star.joins & !x.rpt_set() | star.include & !(x.exclude & ours);
         let inherited = |spt: bool| {
@@ -588,7 +601,7 @@ impl Engine {
         x.olist = x.olist_rpt | sg_set;
 
         // Registering is for the DR of the source's subnet.
-        let could = kind == Kind::Asm && rp.is_some() && !me && kat && rpf.connected && rpf.set() & dr != 0;
+        let could = kind == Kind::Asm && rp.is_some() && !me && kat && rpf.connected && (rpf.set() & dr != 0 || origin.is_some());
         match (could, x.reg) {
             (false, _) => (x.reg, x.reg_at) = (Reg::NoInfo, 0),
             (true, Reg::NoInfo) => x.reg = Reg::Join,
@@ -601,8 +614,12 @@ impl Engine {
         if let Some(i) = iif {
             oifs &= !bit(i);
         }
-        if x.reg == Reg::Join {
-            oifs |= bit(REG_VIF);
+        match origin {
+            // The other router of an MLAG pair gets a copy, and accepts ours. Both sending
+            // Registers with data would give the RP two copies.
+            Some(v) => oifs |= bit(v),
+            None if x.reg == Reg::Join => oifs |= bit(REG_VIF),
+            None => {}
         }
 
         // PruneDesired(S,G,rpt)
@@ -614,6 +631,7 @@ impl Engine {
             Some((v, x.e.assert_winner(Some(v)).or(star_up.map(|u| u.1))?))
         });
         x.rpt_at = 0;
+        let (all, star_mute) = (x.olist | x.olist_rpt, star.mute);
         let gone = x.is_empty();
         if gone {
             // Nothing is left to be desired.
@@ -626,6 +644,18 @@ impl Engine {
         if !self.msdp.peers.is_empty() && !self.conf.msdp.shutdown {
             self.msdp_local(s, g, announce);
         }
+        // What a source has on the shared links it has mostly from (*,G), but it is
+        // decided for the source, which can have another way.
+        let own = !gone && kind != Kind::Dense && all & shared != 0;
+        let cost = if own { Some(self.mlag_cost(&rpf, false)) } else { None };
+        let df = self.mlag_elect(Some(s), g, cost);
+        let mut mute = star_mute & term | if own { if df { 0 } else { shared } } else { star_mute & shared };
+        if self.vxlan.contains_key(&(s, g)) {
+            // Our own packets are not for us.
+            mute |= term;
+        }
+        self.find_mut(s, g).expect("exists").mute = mute;
+        oifs &= !mute;
         self.upstream(Some(s), g, desired, up);
         if let Some(Some(to)) = tell {
             self.send_rpt(to, s, g, !prune);
@@ -840,7 +870,7 @@ impl Engine {
     fn data(&mut self, v: u8, s: IpAddr, g: IpAddr) {
         let life = self.conf.keep_alive as Ms * 1000;
         let old = self.find(s, g).map(|x| x.rpf).unwrap_or_default();
-        let rpf = self.rpf(s, g, &old);
+        let rpf = self.way(s, g, &old);
         if rpf.vif == Some(v) {
             if let Some(x) = self.find_mut(s, g) {
                 if !x.native {

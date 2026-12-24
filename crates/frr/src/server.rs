@@ -66,6 +66,10 @@ fn client(s: UnixStream, host: Arc<Host>) -> io::Result<()> {
     let mut out = BufWriter::with_capacity(1 << 16, s.try_clone()?);
     let mut input = BufReader::new(s);
     let mut session = Session::new(host);
+    if let Ok(c) = rustix::net::sockopt::socket_peercred(input.get_ref()) {
+        let uid = c.uid.as_raw();
+        session.name = nix::unistd::User::from_uid(uid.into()).ok().flatten().map_or_else(|| format!("user {uid}"), |u| u.name);
+    }
     let mut line = String::new();
     // Only for those who sit at a terminal and have said so.
     let mut notices: Option<Arc<Notices>> = None;

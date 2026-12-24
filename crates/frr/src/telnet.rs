@@ -307,7 +307,7 @@ fn client(s: TcpStream, host: Arc<Host>) -> io::Result<()> {
     }
     info!("telnet: {from} logged in");
     s.set_read_timeout(set.timeout)?;
-    let r = converse(&input, &mut out, host);
+    let r = converse(&input, &mut out, host, from);
     if r.as_ref().is_err_and(|e| matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)) {
         out.write_all(b"\nVty connection is timed out.\n")?;
         out.flush()?;
@@ -316,10 +316,11 @@ fn client(s: TcpStream, host: Arc<Host>) -> io::Result<()> {
     r
 }
 
-fn converse(input: &RefCell<Input>, out: &mut Output, host: Arc<Host>) -> io::Result<()> {
+fn converse(input: &RefCell<Input>, out: &mut Output, host: Arc<Host>, from: IpAddr) -> io::Result<()> {
     let session = RefCell::new(Session::new(host.clone()));
-    let notices = host.listen()?;
+    let notices = session.borrow_mut().listen()?;
     session.borrow_mut().interactive = true;
+    session.borrow_mut().name = format!("{from} (telnet)");
     let set = Settings::read(&host.core_config());
     session.borrow_mut().level = if set.advanced && set.enable.is_none() { Level::Enabled } else { Level::View };
     let mut length: Option<usize> = None;

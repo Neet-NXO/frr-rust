@@ -1285,6 +1285,12 @@ impl Protocol for Manager {
         l.parent(0) == Some("bfd")
             || l.path.is_empty() && (l.line == "bfd" || l.line.starts_with("debug bfd "))
     }
+    fn runs(l: &ConfigLine) -> bool {
+        // Not profiles alone.
+        let peer = |s: &str| s.starts_with("peer ") || s.starts_with("sbfd ");
+        l.parent(0) == Some("bfd") && peer(l.parent(1).unwrap_or(&l.words().1.join(" ")))
+    }
+    const WORD: Option<&'static str> = Some("bfd");
 
     fn idle_command(line: &str) -> Result<String, CmdError> {
         let (l, json) = match line.strip_suffix(" json") {

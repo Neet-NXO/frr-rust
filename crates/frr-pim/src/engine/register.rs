@@ -17,7 +17,9 @@ impl Engine {
     fn register(&mut self, s: IpAddr, g: IpAddr, flags: u32, packet: &[u8]) {
         let Some(rp) = self.groups.get(&g).and_then(|e| e.rp) else { return };
         let v = self.find(s, g).and_then(|x| x.rpf.vif);
-        let Some(src) = self.unicast_src(v) else { return };
+        // Not from an address that another router has, too.
+        let own = if self.mlag_origin(s, g).is_some() { self.anycast().and_then(|a| a.1) } else { self.unicast_src(v) };
+        let Some(src) = own else { return };
         let m = pim::message(pim::REGISTER, 0, src, rp, |b| {
             wire::put32(b, flags);
             b.extend_from_slice(packet);

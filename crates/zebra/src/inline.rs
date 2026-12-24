@@ -138,6 +138,10 @@ pub fn metric(other: bool) -> u32 {
     KERNEL_METRIC + u32::from(other)
 }
 
+pub fn either(m: u32) -> bool {
+    m == metric(false) || m == metric(true)
+}
+
 /// Could we have installed it?
 pub fn is_ours(r: &KRoute) -> bool {
     is_our_rtprot(r.proto) && (r.metric == metric(false) || r.prefix.is_ipv6() && r.metric == metric(true))
@@ -148,7 +152,8 @@ fn legs(r: &KRoute) -> impl Iterator<Item = Leg> + '_ {
     r.nhs.iter().map(move |n| (r.metric == metric(true), if reject { None } else { n.gateway }, if reject { 0 } else { n.ifindex }))
 }
 
-/// The IPv6 routes of ours in the kernel, by table. The value in the table is the
+/// The IPv6 routes of ours in the kernel, by table. Those for some sources only are under
+/// the id of their pseudo VRF, see [`crate::rib::SOURCES`]. The value in the table is the
 /// position of the list of next hops, which routes share.
 #[derive(Default)]
 pub struct Placed {
@@ -193,7 +198,12 @@ impl Placed {
 
     /// What the kernel really has.
     pub fn read(&mut self, routes: &[KRoute]) {
-        *self = Placed::default();
+        let old: Vec<(u32, Prefix)> = self.tables.iter().filter(|(t, _)| **t < crate::rib::SOURCES).flat_map(|(t, l)| {
+            let mut v = vec![];
+            l.for_each(|p, _| v.push((*t, p)));
+            v
+        }).collect();
+        old.into_iter().for_each(|(t, p)| self.set(t, &p, vec![]));
         let mut all: HashMap<(u32, Prefix), Vec<Leg>> = HashMap::new();
         for r in routes.iter().filter(|r| r.prefix.is_ipv6() && is_ours(r)) {
             all.entry((r.table, r.prefix)).or_default().extend(legs(r));
@@ -257,8 +267,14 @@ pub fn merge(all: Vec<KRoute>) -> Vec<KRoute> {
     out
 }
 
-pub fn put_delete6(m: &mut MsgBuf, seq: u32, table: u32, p: &Prefix, (other, gw, ifindex): Leg) {
-    m.begin(libc::RTM_DELROUTE, 0, seq, &nl::rtmsg(true, p.len(), table, 0, 0, 0, 0));
+/// `source`: for packets from there only.
+pub fn put_delete6(m: &mut MsgBuf, seq: u32, table: u32, source: Option<&Prefix>, p: &Prefix, (other, gw, ifindex): Leg) {
+    let mut b = nl::rtmsg(true, p.len(), table, 0, 0, 0, 0);
+    b[2] = source.map_or(0, Prefix::len);
+    m.begin(libc::RTM_DELROUTE, 0, seq, &b);
+    if let Some(s) = source {
+        m.ip(libc::RTA_SRC, s.addr());
+    }
     if !p.is_default() {
         m.ip(libc::RTA_DST, p.addr());
     }
@@ -352,7 +368,7 @@ pub fn sweep(s: &mut NlSock) {
         let mut m = MsgBuf::new();
         for r in part {
             if r.prefix.is_ipv6() {
-                legs(r).for_each(|l| put_delete6(&mut m, 0, r.table, &r.prefix, l));
+                legs(r).for_each(|l| put_delete6(&mut m, 0, r.table, None, &r.prefix, l));
                 continue;
             }
             m.begin(libc::RTM_DELROUTE, 0, 0, &nl::rtmsg(false, r.prefix.len(), r.table, 0, 0, 0, 0));

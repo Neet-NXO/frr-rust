@@ -60,6 +60,32 @@ fn srv6(s: &mut NlSock, a: nl::Seg6Action, micro: bool) -> Result<(), i32> {
     }).map_err(|e| e.errno)
 }
 
+/// Without it the kernel has no field for the source in its table.
+fn sources(s: &mut NlSock) -> bool {
+    let mut b = nl::rtmsg(true, 128, libc::RT_TABLE_MAIN as u32, crate::rib::RTPROT_ZEBRA, 0, libc::RTN_UNICAST, 0);
+    b[2] = 48;
+    let r = s.request(libc::RTM_NEWROUTE, nl::NLM_F_CREATE, &b, |m| {
+        m.ip(libc::RTA_DST, Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2).into());
+        m.ip(libc::RTA_SRC, Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0).into());
+        m.u32(libc::RTA_OIF, 1);
+    });
+    !matches!(r, Err(e) if e.errno == libc::EINVAL)
+}
+
+/// Kernels that have next hop objects can do it, if they have the module. In others it is
+/// tried, if the program is there; if not, that is no matter of the kernel.
+fn filters(c: &Caps) -> bool {
+    if c.objects && module("nf_tables") {
+        return true;
+    }
+    let mut p = std::process::Command::new("nft");
+    p.args(["add table inet probe; add chain inet probe c { type filter hook prerouting priority -150 ; }; add rule inet probe c meta nfproto ipv4 ip dscp set 1 meta mark set 1"]);
+    match p.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).stdout(std::process::Stdio::null()).status() {
+        Ok(s) => s.success(),
+        Err(_) => true,
+    }
+}
+
 /// Is an entry still marked as learned elsewhere after the kernel has it?
 fn learned_elsewhere(s: &mut NlSock) -> bool {
     let mut m = nl::MsgBuf::new();
@@ -97,6 +123,9 @@ fn try_all() -> io::Result<Vec<Feature>> {
         (Feature::EvpnMh, evpn && caps.bridge_groups),
         (Feature::ViaV6, caps.via6),
         (Feature::RulePorts, rule_ports(&mut s)),
+        (Feature::Sources, sources(&mut s)),
+        (Feature::Resilient, caps.objects && net::has_resilient_groups(&mut s)),
+        (Feature::Filters, filters(&caps)),
     ];
     Ok(has.into_iter().filter(|h| !h.1).map(|h| h.0).collect())
 }
