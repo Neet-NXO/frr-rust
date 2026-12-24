@@ -245,6 +245,8 @@ impl Vif {
     }
 }
 
+const HEAP_MIN: usize = 1024;
+
 /// What the timer queue points to. The time in the queue is only a time to look:
 /// the entry itself knows what is due.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -282,6 +284,8 @@ pub struct Engine {
     /// Interfaces that allow dense mode.
     dense_set: VifSet,
     heap: BinaryHeap<Reverse<(Ms, Key)>>,
+    /// Tidy the queue up when it has grown to this.
+    heap_limit: usize,
     rng: proto_rt::Rng,
 
     dirty: Vec<Dirty>,
@@ -329,6 +333,7 @@ impl Engine {
             pim_set: 0,
             dense_set: 0,
             heap: BinaryHeap::new(),
+            heap_limit: HEAP_MIN,
             rng: proto_rt::Rng::new(seed),
             dirty: vec![],
             routes: HashMap::new(),
@@ -407,6 +412,26 @@ impl Engine {
 
     fn at(&mut self, when: Ms, k: Key) {
         self.heap.push(Reverse((when, k)));
+        if self.heap.len() >= self.heap_limit {
+            self.tidy_heap();
+        }
+    }
+    /// What is removed or due earlier leaves its old place in the queue behind.
+    /// With holdtimes of minutes and members that come and go this adds up.
+    fn tidy_heap(&mut self) {
+        let mut h = std::mem::take(&mut self.heap);
+        h.retain(|Reverse((t, k))| {
+            let queued = match k {
+                Key::Star(g) => self.groups.get(g).and_then(|e| e.star.as_ref()).map(|x| x.e.queued),
+                Key::Sg(s, g) => self.groups.get(g).and_then(|e| e.sources.get(s)).map(|x| x.e.queued),
+                Key::Gm(v, g) => self.vif(*v).and_then(|x| x.gm.as_ref()).and_then(|m| m.groups.get(g)).map(|e| e.queued),
+                _ => return true,
+            };
+            queued == Some(*t)
+        });
+        self.heap_limit = (2 * h.len()).max(HEAP_MIN);
+        h.shrink_to(self.heap_limit);
+        self.heap = h;
     }
 
     /// When [`Engine::advance`] has to be called next.

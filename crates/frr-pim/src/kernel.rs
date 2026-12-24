@@ -115,6 +115,14 @@ pub struct Meta {
     pub router_alert: bool,
 }
 
+/// Room for bursts of new sources, and of Joins or reports. Used only while there is one.
+pub fn receive_buffer(fd: RawFd) {
+    let size = 8 << 20;
+    if set(fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, &size).is_err() {
+        let _ = set(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &size);
+    }
+}
+
 /// Is there a Router Alert (RFC 2711) among these hop-by-hop options?
 fn has_router_alert(o: &[u8]) -> bool {
     let mut at = 2;
@@ -207,11 +215,7 @@ impl MRoute {
             s.setopt(libc::IPPROTO_IP, libc::IP_MULTICAST_TTL, &1i32)?;
             s.setopt(libc::IPPROTO_IP, libc::IP_MULTICAST_LOOP, &0i32)?;
         }
-        // Bursts of new sources.
-        let size = 8 << 20;
-        if s.setopt(libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, &size).is_err() {
-            let _ = s.setopt(libc::SOL_SOCKET, libc::SO_RCVBUF, &size);
-        }
+        receive_buffer(s.fd());
         s.ctl(MRT_INIT, &1i32).map_err(|e| match e.raw_os_error() {
             Some(libc::EADDRINUSE) => io::Error::new(e.kind(), "another multicast routing program is running"),
             Some(libc::ENOPROTOOPT) => io::Error::new(e.kind(), "the kernel has no multicast routing"),

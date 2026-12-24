@@ -86,7 +86,8 @@ fn client_session_follows_the_link() {
     eventually("session removed", 5, || {
         !ha.show("show bfd peers").contains("10.0.0.2")
     });
-    assert!(!a.sh("cat /proc/net/udp").contains(":0EC8"));
+    // Not at once: a program just started by another test holds a copy until its exec.
+    eventually("no socket", 5, || !a.sh("cat /proc/net/udp").contains(":0EC8"));
 }
 
 #[test]

@@ -200,7 +200,15 @@ impl<const V6: bool> Pim<V6> {
                         Some(Upcall::NoCache { vif, source, group }) => v.e.no_cache(vif, source, group),
                         Some(Upcall::WrongVif { vif, source, group }) => v.e.wrong_vif(vif, source, group),
                         Some(Upcall::Whole(p)) => v.e.whole_packet(p),
-                        Some(Upcall::Packet) => gm(v, router_alert(header)),
+                        Some(Upcall::Packet) => {
+                            let alert = router_alert(header);
+                            if let (IpAddr::V4(d), true) = (dst, alert) {
+                                if v.kern.borrow().forward(p, d) {
+                                    continue;
+                                }
+                            }
+                            gm(v, alert);
+                        }
                         None => {}
                     }
                 }

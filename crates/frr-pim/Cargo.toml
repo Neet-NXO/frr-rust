@@ -18,3 +18,4 @@ libc = "0.2"
 [dev-dependencies]
 zebra = { path = "../zebra" }
 testnet = { path = "../testnet" }
+bfd = { path = "../bfd" }

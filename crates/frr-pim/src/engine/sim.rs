@@ -642,6 +642,25 @@ fn many_joins_share_packets() {
     assert_eq!(n.r[0].k.borrow().mfc.len(), 2000);
 }
 
+/// Members that come and go leave nothing behind, not even in the timer queue.
+#[test]
+fn churn() {
+    let mut n = Net::new(LINE, |_| ());
+    n.run(10_000);
+    let s = ip("10.0.1.100");
+    for round in 0..20 {
+        let ty = if round % 2 == 0 { RecordType::Allow } else { RecordType::Block };
+        for i in 0..500u32 {
+            n.report(4, 100, ty, Ipv4Addr::from(0xe8000100 + i).into(), &[s]);
+        }
+        n.run(3000);
+        assert_eq!(n.r[0].k.borrow().mfc.len(), if round % 2 == 0 { 500 } else { 0 });
+    }
+    for r in &n.r {
+        assert!(r.e.heap.len() <= 2048, "{}", r.e.heap.len());
+    }
+}
+
 #[test]
 fn exclude_a_source() {
     let mut n = Net::new(LINE, rp(1));

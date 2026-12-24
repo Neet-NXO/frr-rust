@@ -431,6 +431,7 @@ dependencies = [
 name = "frr-pim"
 version = "0.1.0"
 dependencies = [
+ "bfd",
  "bfd-api",
  "filter",
  "libc",

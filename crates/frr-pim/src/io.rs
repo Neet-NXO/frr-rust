@@ -178,11 +178,12 @@ impl Kern {
         let v6 = self.shared.v6;
         let m = MRoute::open(v6, self.table.map(|t| (self.vrf_name.as_str(), t)))?;
         m.add_vif(REG_VIF, 0)?;
-        let mut p = self.device(Sock::raw(v6, pim::PROTO)?)?.control_traffic()?;
-        p = p.buffers(1 << 20)?;
+        let p = self.device(Sock::raw(v6, pim::PROTO)?)?.control_traffic()?;
+        kernel::receive_buffer(p.fd());
         if v6 {
             let s = self.device(Sock::raw(true, gm::ICMPV6)?)?.control_traffic()?;
             kernel::prepare_mld(s.fd())?;
+            kernel::receive_buffer(s.fd());
             self.mld = Some((self.shared.token(), s));
         }
         self.mroute = Some((self.shared.token(), m));
@@ -296,6 +297,28 @@ impl Kern {
     }
 
     /// Answer from these addresses.
+    /// The kernel gives our IGMP socket every packet with Router Alert, also those
+    /// for others, and does not forward them. Pass such a one on; true if it was one.
+    pub fn forward(&self, packet: &[u8], dst: Ipv4Addr) -> bool {
+        let local = |a: Ipv4Addr| Sock::udp(false).and_then(|s| self.device(s)).and_then(|s| s.bind((a, 0).into())).is_ok();
+        if dst.is_multicast() || local(dst) {
+            return false;
+        }
+        const TTL: usize = 8;
+        if packet[TTL] > 1 {
+            let mut b = packet.to_vec();
+            b[TTL] -= 1;
+            // The kernel fills in the checksum of the header.
+            let r = Sock::raw(false, libc::IPPROTO_RAW as u8)
+                .and_then(|s| self.device(s))
+                .and_then(|s| s.header_included())
+                .and_then(|s| s.send(&b, (dst, 0).into(), SendOpt::default()));
+            if let Err(e) = r {
+                debug!("cannot forward to {dst}: {e}");
+            }
+        }
+        true
+    }
     pub fn listen_ssmping(&mut self, want: &BTreeSet<IpAddr>) {
         self.pings.retain(|a, _| want.contains(a));
         for a in want {
