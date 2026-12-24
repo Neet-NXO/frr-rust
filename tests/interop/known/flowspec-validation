@@ -1,0 +1,7 @@
+# FRR does not check who may send a rule (RFC 8955, section 6): it takes those about networks of others, and those without a destination
+-  ipv4 flowspec proto = 6  dstp = 80  nh=0.0.0.0 path=65011 lp=100 ecomm=FS:rate,0.000000
+-  ipv4 flowspec to 10.2.0.0/24 proto = 6  nh=0.0.0.0 path=65011 lp=100 ecomm=FS:rate,0.000000
+-  ipv4 flowspec to 10.3.0.0/24 proto = 6  nh=0.0.0.0 path=65011 lp=100 ecomm=FS:rate,0.000000
+-  ipv4 flowspec proto = 6  dstp = 80  nh=0.0.0.0 path=65000,65011 ecomm=FS:rate,0.000000
+-  ipv4 flowspec to 10.2.0.0/24 proto = 6  nh=0.0.0.0 path=65000,65011 ecomm=FS:rate,0.000000
+-  ipv4 flowspec to 10.3.0.0/24 proto = 6  nh=0.0.0.0 path=65000,65011 ecomm=FS:rate,0.000000

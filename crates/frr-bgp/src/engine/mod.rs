@@ -528,6 +528,8 @@ pub struct Inst {
     pub(self) stats: snmp::VrfStats,
     /// Installed Flowspec rules, and for which VRF.
     flows: (VrfId, Vec<rib_api::FlowRule>),
+    /// Unicast routes that changed since the rules were last compared with them.
+    flow_moved: BTreeSet<Prefix>,
 }
 
 pub struct Engine {
@@ -878,6 +880,7 @@ impl Engine {
                         vpn_label: [None; 2],
                         stats: snmp::VrfStats::new(),
                         flows: Default::default(),
+                        flow_moved: Default::default(),
                     });
                     (self.insts.len() - 1, true)
                 }
@@ -928,6 +931,7 @@ impl Engine {
         self.sync_leaks();
         self.evpn.stale = true;
         self.flows_dirty = true;
+        self.flow_recheck_all();
         self.ls_configure();
         self.subscribe();
         self.find_neighbours();
@@ -2009,6 +2013,10 @@ impl Engine {
             let mut again = false;
             for i in 0..self.insts.len() {
                 for f in FAMILIES {
+                    // After the unicast routes, which decide who may send which rule.
+                    if f == Family::V4Flowspec {
+                        self.flow_recheck(i);
+                    }
                     if self.insts[i].tabs[f as usize].as_ref().is_some_and(|t| !t.dirty.is_empty()) {
                         self.decide(i, f);
                         again = true;
@@ -2039,7 +2047,7 @@ impl Engine {
     fn usable(&self, f: Family, p: &Path, nh: u32, from: PeerId, need_conn: bool) -> (bool, u32) {
         let nhs = &self.nhs.list;
         match nhs.get(nh as usize) {
-            _ if f.flowspec() || f == Family::LinkState => (true, 0),
+            _ if f.flowspec() || f == Family::LinkState => (p.flags & P_INFEASIBLE == 0, 0),
             // VPN routes are passed on whether or not we could use them.
             n if f.vpn() && p.peer != LOCAL => (true, n.map_or(0, |n| n.metric)),
             // Endpoints of tunnels can be anywhere.
@@ -2061,6 +2069,11 @@ impl Engine {
     fn decide(&mut self, i: usize, f: Family) {
         let mut tab = self.insts[i].tabs[f as usize].take().unwrap();
         let dirty = std::mem::take(&mut tab.dirty);
+        self.flow_verify(i, f, &mut tab, &dirty);
+        let flows = [(Family::V4Unicast, Family::V4Flowspec), (Family::V6Unicast, Family::V6Flowspec)]
+            .iter()
+            .any(|(u, t)| *u == f && self.insts[i].tabs[*t as usize].as_ref().is_some_and(|t| !t.t.is_empty()));
+        let mut moved = vec![];
         let conf = &self.insts[i].conf;
         let af = &conf.af[f as usize];
         let max = af.paths();
@@ -2122,6 +2135,9 @@ impl Engine {
                 }
             }
             let changed = touched || best != was;
+            if flows && changed {
+                moved.extend(cur.get().1);
+            }
             if let Some(p) = cur.get().1.filter(|_| debug::on(debug::BESTPATH)).filter(|p| debug::prefix(debug::BESTPATH, p)) {
                 let name = |b: u16| tab.t.paths(d).get(b as usize).map_or("none".into(), |x| self.peers[x.peer as usize].as_ref().map_or("self".into(), |p| p.name()));
                 module_api::debug!("{p}({}): {n} paths, best path from {}, {} multipaths{}", self.vname(i), name(best), multi.len(), if changed { ", changed" } else { "" });
@@ -2172,6 +2188,7 @@ impl Engine {
             self.submit(b);
         }
         self.insts[i].tabs[f as usize] = Some(tab);
+        self.insts[i].flow_moved.extend(moved);
         if vpn_src {
             self.leak_export(i, f, &leaks);
         }

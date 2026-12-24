@@ -61,14 +61,9 @@ systemd 单元：`tools/frr.service`。
 - `frr defaults datacenter` 改变 BGP 的默认值（计时器 3/9/10、不要求 eBGP 策略、`deterministic-med`、动态能力等）和 `ip nht resolve-via-default`。
 - `show ip route` 只列本程序的路由和直连路由。系统或管理员自己的路由仍参与选路和下一跳解析，也可以 `redistribute kernel`，用 `show ip route kernel` 或指定地址、前缀查看；`ip route` 语句只增删本程序的静态路由。
 
-## 尚不支持的 FRR 命令
+## 与 FRR 的差别
 
-`tools/commands.py` 从编译好的 FRR 源码取出全部命令逐条试验，列出这里不认识的。目前 2100 多种配置语句中有 83 条不认识：
-
-- VNC（`vnc ...`、`rfp ...`）、`mgmt ...`：FRR 自身的内部接口，配置与提交在这里用 `configure private`、NETCONF 或 gRPC。
-- `zebra work-queue`、`zapi-packets`、`dplane limit`、`route-map delay-timer`、`kernel netlink batch-tx-buf`、`nexthop kernel enable`、`nexthop proto only`、`nexthop-group keep`，`fpm use-*`：FRR 内部队列与写入方式的参数，这里没有对应的机制，因此报错而不是假装接受。
-- 待补：默认 VRF 的 `vni`；`evpn mh` 的 `mac-holdtime`、`neigh-holdtime`、`startup-delay`、`redirect-off`、`bypass`；`nexthop-group` 的 `resilient` 与 `backup-group`；`mpls fec nexthop-resolution`、`mpls label bind`；`ip import-table ... mrib`、`ip mroute ... bfd`；PIM 的 MLAG；按源地址选路的 `ipv6 route ... from`；IS-IS 的 `mpls-te inter-as`；OSPF 的 `bfd ... quick`；`log monitor`、`log unique-id`。
-- 策略路由中 `match ecn|pcp|vlan`、`set ...` 等需要转发硬件，Linux 的策略路由规则没有对应的功能。
+见 [docs/frr-differences.md](../../docs/frr-differences.md)，其中也列出尚不支持的 FRR 命令。
 
 ## 删除配置
 
@@ -190,7 +185,7 @@ Subsystem netconf /usr/bin/vtysh --netconf
 | 一条配置使协议崩溃 | 同上，并回到这条配置之前 |
 | `show` 命令 panic | 只有这条命令失败 |
 | zebra 退出 | zebra 重启；依赖它的协议也重启，`Module::survives_rib` 为真的除外。内核中的路由保留 |
-| mgmt 退出 | 重启后接回正在运行的协议，协议不受影响。最后一秒内改动的主机名、日志和列表定义可能丢失 |
+| mgmt 退出 | 重启后接回正在运行的协议，协议不受影响 |
 | 连续崩溃 | 重启间隔逐次加倍，最长 60 秒；其他协议照常运行 |
 | 内存耗尽 | 内核优先结束子进程，而不是主进程 |
 | 主进程被杀 | 子进程有序退出；systemd 重新启动 `frr`，它等旧的子进程都退出后才开始 |

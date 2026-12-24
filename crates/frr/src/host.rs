@@ -134,6 +134,9 @@ pub struct Host {
     run_dir: Option<PathBuf>,
     /// Signals a change of `Slot::conn`.
     arrived: Condvar,
+    /// What `snapshot` has written, and what of it nobody but us knows.
+    copy: Mutex<String>,
+    core: Mutex<String>,
     /// Settings that the processes have.
     log: Mutex<String>,
     snmp: Mutex<String>,
@@ -178,6 +181,8 @@ impl Host {
             gone: Mutex::default(),
             run_dir: processes.as_ref().map(|p| p.run_dir.clone()),
             arrived: Condvar::new(),
+            copy: Mutex::default(),
+            core: Mutex::default(),
             log: Mutex::default(),
             snmp: Mutex::default(),
         });
@@ -263,8 +268,9 @@ impl Host {
     }
 
     /// Keep a copy of the running configuration.
-    fn snapshot(&self, last: &mut String) {
+    fn snapshot(&self) {
         let Some(d) = &self.run_dir else { return };
+        let mut last = lock(&self.copy);
         let text = self.running().render();
         if text != *last {
             match save(&d.join(SNAPSHOT), &text) {
@@ -507,7 +513,6 @@ impl Host {
     // ---- supervision ----
 
     fn supervise(&self, rx: Receiver<Event>) {
-        let mut copy = String::new();
         let mut copy_at = Some(Instant::now());
         loop {
             let confirm = lock(&self.confirm).as_ref().map(|c| Instant::now() + c.0.duration_since(SystemTime::now()).unwrap_or_default());
@@ -532,7 +537,7 @@ impl Host {
             self.unconfirmed();
             if copy_at.is_some_and(|t| t <= Instant::now()) {
                 copy_at = None;
-                self.snapshot(&mut copy);
+                self.snapshot();
             }
         }
         // Processes are up to the main process.
@@ -842,6 +847,14 @@ impl Host {
         }
         drop(_o);
         self.settings();
+        // The processes keep what is theirs. The rest, like passwords, would be lost
+        // together with this process.
+        if self.run_dir.is_some() {
+            let new = self.core_config();
+            if std::mem::replace(&mut *lock(&self.core), new.clone()) != new {
+                self.snapshot();
+            }
+        }
         let _ = lock(&self.tx).send(Event::Wake);
         // Several modules can have the same complaint.
         errors.sort();

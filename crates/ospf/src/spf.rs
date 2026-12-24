@@ -434,8 +434,9 @@ impl Engine {
         for (_, p) in ranges.keys() {
             table.entry(*p).or_insert_with(discard);
         }
-        // FRR does so for IPv6 only.
-        if self.asbr && self.v3 {
+        // Else what is missing in an aggregate goes back to where it came from. FRR does
+        // so for IPv6 only.
+        if self.asbr {
             for (p, _) in self.conf.aggregates.iter().filter(|(p, a)| !a.no_advertise && self.aggregate_active(p)) {
                 table.entry(*p).or_insert_with(discard);
             }
@@ -598,8 +599,8 @@ impl Engine {
     }
 
     /// Configured ranges that contain something, with the cost to advertise. What the lists
-    /// of the areas do not let pass to `to`, or else to any area, does not count. For
-    /// OSPFv3 it does, as in FRR.
+    /// of the areas do not let pass to `to`, or else to any area, does not count. FRR's
+    /// OSPFv3 announces those too.
     pub(crate) fn active_ranges(&self, table: &BTreeMap<Prefix, Route>, to: Option<u32>) -> BTreeMap<(u32, Prefix), u32> {
         let mut out: BTreeMap<(u32, Prefix), u32> = BTreeMap::new();
         if !self.abr || self.areas.values().all(|a| a.conf.ranges.is_empty()) {
@@ -608,7 +609,7 @@ impl Engine {
         for (p, r) in table.iter().filter(|(_, r)| r.kind == Kind::Intra) {
             let Some(rp) = self.range_of(r.area, p) else { continue };
             let passes = |t: u32| t != r.area && self.crosses(r.kind, r.area, t, p);
-            if !self.v3 && !to.map_or_else(|| self.areas.keys().any(|t| passes(*t)), passes) {
+            if !to.map_or_else(|| self.areas.keys().any(|t| passes(*t)), passes) {
                 continue;
             }
             let c = out.entry((r.area, rp)).or_insert(r.cost);

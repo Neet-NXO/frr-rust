@@ -70,10 +70,16 @@ one() { # scenario implementation
   ip netns del $D; ip netns del $G
   [ $w = rust ] || for v in "${vrfs[@]}"; do ip netns del $v; done
 }
+if [ "${1:-}" = --one ]; then
+  # With names of its own for network namespaces: scenarios have VRFs of the same name.
+  mount -t tmpfs none /run/netns
+  one "$2" "$3"; exit
+fi
+mkdir -p /run/netns
 cd "$here/scenarios"; list=("$@"); [ $# = 0 ] && list=(*)
 n=0
 for s in "${list[@]}"; do for w in frr rust; do
-  one $s $w & n=$((n+1)); [ $((n % ${JOBS:-12})) = 0 ] && wait
+  unshare -m "$here/run.sh" --one $s $w & n=$((n+1)); [ $((n % ${JOBS:-12})) = 0 ] && wait
 done; done; wait
 bad=0
 for s in "${list[@]}"; do

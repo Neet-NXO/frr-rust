@@ -1,0 +1,25 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.2 remote-as 65000
+ address-family ipv4 flowspec
+  neighbor 10.0.0.11 activate
+  neighbor 10.0.0.12 activate
+  neighbor 10.0.0.2 activate
+ exit-address-family
+---
+peer 11 af=v4,flow4
+peer 12 af=v4,flow4
+peer 2 af=v4,flow4
+send 11 10.1.0.0/16
+send 12 10.2.0.0/16
+# About its own network, that of another neighbour, one that nobody has, and none.
+send 11 flow4|01180a0100038106 ecomm=8006000000000000
+send 11 flow4|01180a0200038106 ecomm=8006000000000000
+send 11 flow4|01180a0300038106 ecomm=8006000000000000
+send 11 flow4|038106058150 ecomm=8006000000000000
+# From our own domain.
+send 2 flow4|01180a0300038111 ecomm=8006000000000000
+dump a

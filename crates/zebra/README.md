@@ -125,6 +125,6 @@ interface eth1
 - 没有 ZAPI，原版 FRR 的守护进程不能接入。
 - EVPN：每个 VNI 一个 VXLAN 设备，或者用一个 `external` 设备加网桥 VLAN 的 tunnel_info 承载多个 VNI（设备由系统工具创建）；后一种方式可以把路由发往本机没有的 VNI。地址重复检测在 BGP 里。
 - 策略路由：不支持匹配 ECN、PCP、VLAN，也不支持改写报文字段。
-- FPM：路由总是引用 nexthop group（相当于 FRR 默认的 `fpm use-next-hop-groups`）。
+- FPM：路由总是引用 nexthop group。
 - 不支持按源地址选择的 IPv6 路由（`ipv6 route ... from`）和伪线。
 - 未支持 `mpls label bind`，以及自定义 SRv6 SID 格式的本地编号范围。

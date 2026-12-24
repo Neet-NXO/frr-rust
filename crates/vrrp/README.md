@@ -27,10 +27,15 @@ sysctl -w net.ipv4.conf.all.arp_ignore=1 net.ipv4.conf.all.arp_announce=2
 
 删除配置或停止 VRRP 后，macvlan 保持关闭，以免和接管的路由器地址冲突。不再使用 VRRP 时用 `ip link set vrrp4 protodown off` 打开。
 
-## 与 FRR 相同的限制
+## 地址拥有者
 
-- 不支持以优先级 255 作为地址拥有者。
-- 不支持版本 2 的认证。
+`vrrp N priority 255` 表示虚拟地址就是这台路由器自己的地址：它启动后立即成为主路由器，对方不能抢占。地址仍然只配在 macvlan 上，下层接口另有自己的地址，否则 Linux 会用下层接口的 MAC 应答。
+
+不支持版本 2 的认证，RFC 3768 已经取消它。
+
+## 与 FRR 的差别
+
+见 [docs/frr-differences.md](../../docs/frr-differences.md)。
 
 ## 测试
 

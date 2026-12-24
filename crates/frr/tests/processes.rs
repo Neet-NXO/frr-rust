@@ -671,11 +671,12 @@ fn telnet() {
     c.0.write_all(b"q").unwrap();
     c.until("r# \x1b[K");
     c.say("disable", "r> \x1b[K");
-    // The connection waits for a new management process.
+    // The connection waits for a new management process, which knows even the latest.
+    assert_eq!(t.run("conf t;banner motd line Again"), "");
     kill(t.pid("mgmt"), libc::SIGKILL);
     assert!(c.is_over());
     let mut c = Telnet::new(port);
-    c.until("Password: ");
+    assert!(c.until("Password: ").contains("Again\r\n"));
     c.say("look", "r> \x1b[K");
     c.0.write_all(b"exit\r\n").unwrap();
     assert!(c.is_over());

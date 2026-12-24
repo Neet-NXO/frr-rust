@@ -9,6 +9,8 @@ router bgp 65000
  neighbor 10.0.0.15 remote-as 65015
  address-family ipv4 flowspec
   neighbor 10.0.0.11 activate
+  ! FRR has no such check.
+  no neighbor 10.0.0.11 flowspec-validation
   neighbor 10.0.0.12 activate
   neighbor 10.0.0.12 prefix-list ANY out
   neighbor 10.0.0.13 activate
