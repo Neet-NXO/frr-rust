@@ -574,7 +574,7 @@ fn routes_over_a_policy() {
     nh(&mut n, 0, 11, true, true, 0);
     assert_eq!(m.get(0, P), "-");
     let colored = |n: &mut Net, reachable| {
-        n.e.handle(Event::Rib(RibEvent::NextHop(NextHopStatus { vrf: VrfId::DEFAULT, addr: ip(11), reachable, connected: true, metric: 0, ifindexes: vec![], color: 7, labels: Default::default(), nexthops: vec![], distance: 0, prefix: None })));
+        n.e.handle(Event::Rib(RibEvent::NextHop(NextHopStatus { vrf: VrfId::DEFAULT, addr: ip(11), reachable, connected: true, metric: 0, ifindexes: vec![], color: 7, labels: Default::default(), nexthops: vec![], distance: 0, prefix: None, gateways: vec![], learned: None })));
         n.run();
     };
     colored(&mut n, true);
