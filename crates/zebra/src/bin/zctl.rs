@@ -1,3 +1,4 @@
+use lexopt::prelude::*;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
@@ -13,16 +14,20 @@ in a configuration file:
 fn main() -> ExitCode {
     let mut socket = "/run/zebra-rs.sock".to_string();
     let mut commands = vec![];
-    let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
-        match (a.as_str(), args.next()) {
-            ("-s", Some(v)) => socket = v,
-            ("-c", Some(v)) => commands.push(v),
-            _ => {
-                eprintln!("{USAGE}");
-                return ExitCode::from(2);
+    let mut p = lexopt::Parser::from_env();
+    let mut parse = || -> Result<(), lexopt::Error> {
+        while let Some(o) = p.next()? {
+            match o {
+                Short('s') => socket = p.value()?.string()?,
+                Short('c') => commands.push(p.value()?.string()?),
+                o => return Err(o.unexpected()),
             }
         }
+        Ok(())
+    };
+    if let Err(e) = parse() {
+        eprintln!("zctl: {e}\n\n{USAGE}");
+        return ExitCode::from(2);
     }
     match run(&socket, commands) {
         Ok(true) => ExitCode::SUCCESS,

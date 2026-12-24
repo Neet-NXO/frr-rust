@@ -556,7 +556,7 @@ impl Password {
     /// Fills in the digest over the finished PDU.
     pub fn seal(&self, b: &mut [u8], at: usize) {
         if let Password::Md5(k) = self {
-            let d = igp::auth::hmac(igp::auth::Algo::Md5, k.as_bytes(), &[b]);
+            let d = igp::auth::Algo::Md5.mac(k.as_bytes(), &[b]);
             b[at..at + 16].copy_from_slice(&d);
         }
     }
@@ -584,7 +584,7 @@ impl Password {
                     c[10..12].fill(0);
                     c[24..26].fill(0);
                 }
-                let want = igp::auth::hmac(igp::auth::Algo::Md5, k.as_bytes(), &[&c]);
+                let want = igp::auth::Algo::Md5.mac(k.as_bytes(), &[&c]);
                 if want.iter().zip(d).fold(0, |a, (x, y)| a | (x ^ y)) == 0 { Ok(()) } else { Err(E_DIGEST) }
             }
             (Password::Clear(_), [1, ..]) => Err(E_PASSWORD),

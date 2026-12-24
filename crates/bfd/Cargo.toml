@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+etherparse = "0.21"
 bfd-api = { path = "../bfd-api" }
 filter = { path = "../filter" }
 module-api = { path = "../module-api" }

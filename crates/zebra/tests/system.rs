@@ -1795,7 +1795,11 @@ fn routes_in_other_tables() {
         }
         c.submit(b).unwrap();
     };
-    let shown = |t: u32| ip(&format!("route show table {t} 20.0.0.0/8"));
+    // Without a route there may be no such table, which is an error.
+    let shown = |t: u32| {
+        let o = Command::new("ip").args(["route", "show", "table", &t.to_string(), "20.0.0.0/8"]).output().unwrap();
+        String::from_utf8(o.stdout).unwrap()
+    };
     set(77, true);
     set(254, true);
     eventually("in table 77", || shown(77).contains("via 10.0.1.2 dev a0"));

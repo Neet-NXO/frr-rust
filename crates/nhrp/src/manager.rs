@@ -419,7 +419,7 @@ impl Protocol for Manager {
     }
 
     fn ready(&mut self, token: u64, now: Instant) {
-        let port = self.netlink.port();
+        let port = self.netlink.port;
         for _ in 0..BURST {
             let r = match token {
                 0 => {

@@ -1,6 +1,7 @@
 //! Where log messages go: `log file|syslog|stdout`, and a buffer for `show logging`.
 
 use crate::host::lock;
+use jiff::{tz::TimeZone, Timestamp};
 use module_api::log::{self, Level};
 use std::collections::VecDeque;
 use std::ffi::CString;
@@ -107,14 +108,8 @@ pub fn recent() -> Vec<String> {
 }
 
 pub fn local_time(t: SystemTime) -> String {
-    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let secs = d.as_secs() as libc::time_t;
-    let tm = unsafe {
-        let mut tm = std::mem::zeroed();
-        libc::localtime_r(&secs, &mut tm);
-        tm
-    };
-    format!("{:04}/{:02}/{:02} {:02}:{:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
+    let t = Timestamp::try_from(t).unwrap_or_default().to_zoned_datetime(TimeZone::system());
+    t.strftime("%Y/%m/%d %H:%M:%S").to_string()
 }
 
 fn write(l: Level, module: &str, a: Arguments<'_>) {

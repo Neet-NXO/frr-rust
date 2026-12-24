@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 igp = { path = "../igp" }
 rib-api = { path = "../rib-api" }
 bfd-api = { path = "../bfd-api" }

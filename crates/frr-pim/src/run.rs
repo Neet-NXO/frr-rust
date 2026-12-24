@@ -85,7 +85,7 @@ pub struct Pim<const V6: bool> {
     pub started: Instant,
     /// Of the tunnels, which are in the default VRF.
     vxlan: BTreeSet<(IpAddr, IpAddr)>,
-    seed: u64,
+    seeds: proto_rt::Rng,
     buf: Vec<u8>,
     me: Handle<Input>,
     _bfd: module_api::Subscription,
@@ -112,9 +112,8 @@ impl<const V6: bool> Pim<V6> {
             let Some(id) = id else { return };
             let table = if id == VrfId::DEFAULT { None } else { table };
             let kern = Rc::new(RefCell::new(Kern::new(self.shared.clone(), id, name.into(), table)));
-            self.seed = self.seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
             let lists = Lists { v6: V6, f: self.filters.clone() };
-            let mut e = Engine::new(V6, self.seed, Box::new(IoRef(kern.clone())), Box::new(lists));
+            let mut e = Engine::new(V6, self.seeds.u64(), Box::new(IoRef(kern.clone())), Box::new(lists));
             e.now = self.ms(Instant::now());
             e.configure(self.conf.effective(name));
             self.vrfs.insert(name.into(), Vrf { e, kern, id, cleared: Default::default() });
@@ -301,8 +300,6 @@ impl<const V6: bool> Protocol for Pim<V6> {
         let bfd = ctx.services().watch::<dyn Bfd>(move |b| {
             h.send(Input::Bfd(b));
         });
-        let mut seed = [0u8; 8];
-        unsafe { libc::getrandom(seed.as_mut_ptr() as *mut _, 8, 0) };
         let now = Instant::now();
         Ok(Pim {
             shared: Rc::new(Shared::new(V6, rib)),
@@ -316,7 +313,7 @@ impl<const V6: bool> Protocol for Pim<V6> {
             epoch: now,
             started: now,
             vxlan: BTreeSet::new(),
-            seed: u64::from_ne_bytes(seed),
+            seeds: proto_rt::Rng::from_system(),
             buf: vec![0; 1 << 16],
             me,
             _bfd: bfd,

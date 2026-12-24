@@ -177,10 +177,10 @@ fn digest(ty: AuthType, head: &[u8], key: &str, how: Digest) -> Vec<u8> {
             auth::md5(&[head, &fixed::<16>(key)]).to_vec()
         }
         (AuthType::Md5 | AuthType::MeticulousMd5, Digest::Hmac) => {
-            auth::HmacAlgo::Md5.mac(key.as_bytes(), &[head, &[0; 16]])
+            auth::Algo::Md5.mac(key.as_bytes(), &[head, &[0; 16]])
         }
         (_, Digest::Rfc) => auth::sha1(&[head, &fixed::<20>(key)]).to_vec(),
-        (_, Digest::Hmac) => auth::HmacAlgo::Sha1.mac(key.as_bytes(), &[head, &[0; 20]]),
+        (_, Digest::Hmac) => auth::Algo::Sha1.mac(key.as_bytes(), &[head, &[0; 20]]),
     }
 }
 

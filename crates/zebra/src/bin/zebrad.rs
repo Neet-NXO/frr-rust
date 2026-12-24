@@ -1,3 +1,4 @@
+use lexopt::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -13,22 +14,30 @@ Manages interfaces, addresses, VRFs and routes of the current network namespace.
             start; those not announced again by then are removed (default 0)
   -r        leave our routes in the kernel at exit";
 
+/// `Err(None)`: only help is wanted.
+fn parse(opt: &mut Options, socket: &mut PathBuf) -> Result<(), Option<lexopt::Error>> {
+    let mut p = lexopt::Parser::from_env();
+    while let Some(o) = p.next()? {
+        match o {
+            Short('f') => opt.config = Some(p.value()?.into()),
+            Short('s') => *socket = p.value()?.into(),
+            Short('g') => opt.graceful = Duration::from_secs(p.value()?.parse()?),
+            Short('r') => opt.retain = true,
+            Short('h') | Long("help") => return Err(None),
+            o => return Err(Some(o.unexpected())),
+        }
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     zebra::use_one_heap();
     let mut opt = Options { config: Some("/etc/frr-rust/zebra.conf".into()), ..Default::default() };
     let mut socket = PathBuf::from("/run/zebra-rs.sock");
-    let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
-        match (a.as_str(), if matches!(a.as_str(), "-f" | "-s" | "-g") { args.next() } else { None }) {
-            ("-f", Some(v)) => opt.config = Some(v.into()),
-            ("-s", Some(v)) => socket = v.into(),
-            ("-g", Some(v)) if v.parse::<u64>().is_ok() => opt.graceful = Duration::from_secs(v.parse().unwrap_or(0)),
-            ("-r", _) => opt.retain = true,
-            _ => {
-                eprintln!("{USAGE}");
-                return ExitCode::from(if a == "-h" || a == "--help" { 0 } else { 2 });
-            }
-        }
+    if let Err(e) = parse(&mut opt, &mut socket) {
+        let help = e.is_none();
+        eprintln!("{}{USAGE}", e.map_or(String::new(), |e| format!("zebrad: {e}\n\n")));
+        return ExitCode::from(if help { 0 } else { 2 });
     }
     match run(opt, &socket) {
         Ok(()) => ExitCode::SUCCESS,
