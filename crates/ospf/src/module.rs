@@ -559,8 +559,8 @@ impl Proc {
 
     fn set_bfd(&mut self, b: Option<Arc<dyn Bfd>>) {
         let h = self.handle.clone();
-        self.bfd.service(if self.v3 { "ospf6" } else { "ospf" }, b, move |k| {
-            let _ = h.post(move |p: &mut Proc, now| p.bfd_down(k, now));
+        self.bfd.service(if self.v3 { "ospf6" } else { "ospf" }, b, move |k, up| {
+            let _ = h.post(move |p: &mut Proc, now| p.bfd_event(k, up, now));
         });
     }
 
@@ -572,10 +572,10 @@ impl Proc {
         }
     }
 
-    fn bfd_down(&mut self, k: SessionKey, now: Ms) {
+    fn bfd_event(&mut self, k: SessionKey, up: bool, now: Ms) {
         for m in self.members.iter_mut().filter(|m| m.e.vrf == k.vrf) {
             m.e.now = now;
-            m.e.bfd_down(k.ifindex, k.peer);
+            if up { m.e.bfd_up(k.ifindex, k.peer) } else { m.e.bfd_down(k.ifindex, k.peer) }
         }
     }
 
