@@ -6,7 +6,7 @@
 # TARGET-unknown-linux-gnu needs glibc 2.17 (CentOS 7) or later at run time, and
 # TARGET-unknown-linux-musl nothing at all (Alpine). Other architectures are cross-compiled.
 #
-# Needs: rustup, cmake, pkg-config, curl, and `pip install cargo-zigbuild ziglang`. Zig is
+# Needs: rustup, cmake, pkg-config, curl, and `pip install -r packaging/requirements.txt`. Zig is
 # the C compiler and linker that knows all versions of glibc.
 set -euo pipefail
 cd "$(dirname "$0")/.."

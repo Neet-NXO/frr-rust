@@ -37,6 +37,8 @@ pub const NLA_F_NESTED: u16 = 0x8000;
 
 pub const AF_MPLS: u8 = 28;
 pub const NDA_SRC_VNI: u16 = 11;
+/// Not in `libc` for musl.
+pub const NDA_MASTER: u16 = 9;
 const NDA_NH_ID: u16 = 13;
 pub const NDA_FDB_EXT_ATTRS: u16 = 14;
 pub const NFEA_ACTIVITY_NOTIFY: u16 = 1;

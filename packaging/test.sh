@@ -1,8 +1,8 @@
 #!/bin/sh
 # Install, use, upgrade and remove a package, for real. As root in a container of the
-# distribution, which is not the same afterwards:
+# distribution, which is not the same afterwards. test-all.sh calls it:
 #
-#   docker run --rm --privileged -v $PWD:/src:ro IMAGE sh /src/packaging/test.sh /src/dist [/src/dist2]
+#   test.sh /dist [/dist2 [tar]]
 #
 # The second directory has the packages to upgrade to: RELEASE=2 DIST=dist2 package.sh.
 # With `tar` as the third argument the archive is tested instead of the package. The
