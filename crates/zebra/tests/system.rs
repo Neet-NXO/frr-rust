@@ -1671,6 +1671,53 @@ fn srv6_vpn() {
     assert!(!sids().contains("seg6local") && !ip("link").contains("sr0"));
 }
 
+/// What kernels can do that know neither micro-segments nor IPv4 in segments of VRFs: a
+/// host here reaches one behind another router, both in VRFs.
+#[test]
+fn srv6_for_ipv6_only() {
+    if !isolate() || !have_v6() || !have_vrf() || !can(module_api::kernel::Feature::Srv6) {
+        return;
+    }
+    let (far, host) = (Ns::new(), Ns::new());
+    far.cable("a0", "b0");
+    let tid = host.tid;
+    far.run(move || {
+        ip(&format!("link add h0 type veth peer name e0 netns {tid}"));
+        ip("link set h0 up");
+    });
+    host.run(|| {
+        ip("link set e0 up");
+        ip("addr add 2001:db8:2::2/64 dev e0 nodad");
+        ip("route add default via 2001:db8:2::1");
+    });
+    let srv6 = |prefix: &str| format!("segment-routing\n srv6\n  locators\n   locator MAIN\n    prefix {prefix} block-len 40 node-len 24\n    flavor psp");
+    let (_z, h) = start();
+    conf(&h, "ipv6 forwarding\nvrf RED\n table 10\ninterface r0\n type dummy\n ipv6 address 2001:db8:1::1/64\n master RED\ninterface a0\n ipv6 address 2001:db8::1/64\nipv6 route fc00:0:2::/48 2001:db8::2");
+    conf(&h, &srv6("fc00:0:1::/64"));
+    let (_f, hf) = run_there(&far, "ipv6 forwarding\nvrf RED\n table 10\ninterface h0\n ipv6 address 2001:db8:2::1/64\n master RED\ninterface b0\n ipv6 address 2001:db8::2/64\nipv6 route fc00:0:1::/48 2001:db8::1");
+    let far_conf = srv6("fc00:0:2::/64");
+    let hf2 = hf.clone();
+    far.run(move || conf(&hf2, &far_conf));
+    let ((c, _ev), (cf, _evf)) = (bgp(&h), bgp(&hf));
+    let (vrf, vrf_far) = (VrfId(net_index("RED")), VrfId(far.run(|| net_index("RED"))));
+    let v6 = |a: &str| a.parse::<std::net::Ipv6Addr>().unwrap();
+    cf.set_sid(v6("fc00:0:2::1"), Some(SidAction::End)).unwrap();
+    cf.set_sid(v6("fc00:0:2::66"), Some(SidAction::EndDt6(vrf_far))).unwrap();
+    eventually("segments", || far.run(|| ip("-6 route show table main")).matches("seg6local").count() == 2);
+    let mut b = RouteBatch::new(vrf);
+    let s = Segments::new(&[v6("fc00:0:2::1"), v6("fc00:0:2::66")]).unwrap();
+    let a = b.attrs(RouteAttrs::new(NextHopGroup::new(vec![NextHop { vrf: Some(VrfId::DEFAULT), ..NextHop::interface(0) }.with_encap(Encap::Srv6(s))], true), 200));
+    b.add(p("2001:db8:2::/64"), a);
+    c.submit(b).unwrap();
+    reaches(Some("RED"), "[2001:db8:1::1]:0", &host, None, "[2001:db8:2::2]:5000");
+    // Written once, not again and again.
+    let show = || far.run(|| ip("-6 route show table main"));
+    let before = show();
+    hf.run("resync").unwrap();
+    wait();
+    assert_eq!(show(), before);
+}
+
 /// A router with a host (this namespace) on one side and two others that both
 /// answer for 99.0.0.1.
 fn two_ways() -> (Ns, Ns, Ns, Zebra, Handle) {

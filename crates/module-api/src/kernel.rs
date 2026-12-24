@@ -24,6 +24,8 @@ pub enum Feature {
     Evpn,
     /// Bonds that several routers of an EVPN share.
     EvpnMh,
+    /// Bonds and a bridge that two routers share, without the help of EVPN.
+    Mlag,
     /// IPv4 routes through IPv6 neighbors.
     ViaV6,
     /// Policy routing rules that match protocols and ports.
@@ -37,8 +39,8 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 12] =
-        [Feature::Vrf, Feature::Mpls, Feature::Srv6, Feature::Usid, Feature::SegmentsV4, Feature::Evpn, Feature::EvpnMh, Feature::ViaV6, Feature::RulePorts, Feature::Sources, Feature::Resilient, Feature::Filters];
+    pub const ALL: [Feature; 13] =
+        [Feature::Vrf, Feature::Mpls, Feature::Srv6, Feature::Usid, Feature::SegmentsV4, Feature::Evpn, Feature::EvpnMh, Feature::Mlag, Feature::ViaV6, Feature::RulePorts, Feature::Sources, Feature::Resilient, Feature::Filters];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -49,6 +51,7 @@ impl Feature {
             Feature::SegmentsV4 => "segments-v4",
             Feature::Evpn => "evpn",
             Feature::EvpnMh => "evpn-mh",
+            Feature::Mlag => "mlag",
             Feature::ViaV6 => "via6",
             Feature::RulePorts => "rule-ports",
             Feature::Sources => "sources",
@@ -67,6 +70,7 @@ impl Feature {
             Feature::SegmentsV4 => "SRv6 segments for IPv4 in VRFs (Linux 5.14)",
             Feature::EvpnMh => "EVPN multihoming (Linux 5.9)",
             Feature::Evpn => "EVPN with VXLAN (Linux 4.18)",
+            Feature::Mlag => "MLAG (Linux 4.18, with nftables for bridges)",
             Feature::ViaV6 => "IPv4 routes through IPv6 neighbors (Linux 5.2)",
             Feature::RulePorts => "policy routing by protocol and port (Linux 4.17)",
             Feature::Sources => "IPv6 routes by source (CONFIG_IPV6_SUBTREES)",

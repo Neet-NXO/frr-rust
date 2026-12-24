@@ -3,11 +3,12 @@
 //! kernels and leave others out.
 
 use crate::inline::Caps;
-use crate::net;
+use crate::net::{self, Kind};
 use crate::nl::{self, NlSock};
 use module_api::kernel::Feature;
 use std::io;
 use std::net::Ipv6Addr;
+use std::process::{Command, Stdio};
 
 const FRA_L3MDEV: u16 = 19;
 const FRA_IP_PROTO: u16 = 22;
@@ -49,15 +50,50 @@ fn mpls(c: &Caps) -> bool {
     there()
 }
 
-/// A local segment on the loopback interface, which has to be there for encapsulation
-/// to be of use.
-fn srv6(s: &mut NlSock, a: nl::Seg6Action, micro: bool) -> Result<(), i32> {
+fn index(s: &mut NlSock, name: &str) -> Option<u32> {
+    net::dump_links(s).ok()?.values().find(|l| l.name == name).map(|l| l.index)
+}
+
+/// Some interface that is not the loopback one, for which the kernel would not look at what
+/// routes are to do.
+fn device(s: &mut NlSock) -> Option<u32> {
+    let mut made = |k: Kind| net::create_link(s, "probe0", &k, 0).is_ok();
+    if !made(Kind::Veth { peer: "probe1".into() }) && !made(Kind::Dummy) {
+        return None;
+    }
+    let _ = net::up_by_name(s, "probe0");
+    index(s, "probe0")
+}
+
+/// A local segment. Older kernels overlook what they do not know: this gives the numbers of
+/// the attributes that are still there when the route is read back.
+fn srv6(s: &mut NlSock, dev: u32, a: nl::Seg6Action, micro: bool) -> Result<Vec<u16>, i32> {
     let b = nl::rtmsg(true, 128, libc::RT_TABLE_MAIN as u32, crate::rib::RTPROT_ZEBRA, 0, libc::RTN_UNICAST, 0);
+    let dst = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
     s.request(libc::RTM_NEWROUTE, nl::NLM_F_CREATE | nl::NLM_F_REPLACE, &b, |m| {
-        m.ip(libc::RTA_DST, Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into());
-        m.u32(libc::RTA_OIF, 1);
+        m.ip(libc::RTA_DST, dst.into());
+        m.u32(libc::RTA_OIF, dev);
         nl::put_seg6_local(m, &a, micro.then_some((32, 16)), false);
-    }).map_err(|e| e.errno)
+    }).map_err(|e| e.errno)?;
+    let mut kept = vec![];
+    let _ = s.dump(libc::RTM_GETROUTE, &nl::rtmsg(true, 0, 0, 0, 0, 0, 0), |_| {}, |m| {
+        let get = |t: u16| nl::Attrs::after(m.body, 12).find(|a| a.0 == t).map(|a| a.1);
+        if get(libc::RTA_DST) == Some(&dst.octets()) {
+            kept.extend(nl::Attrs::new(get(nl::RTA_ENCAP).unwrap_or(&[])).map(|a| a.0));
+        }
+    });
+    Ok(kept)
+}
+
+/// Does the kernel know the segments for IPv4 in VRFs? Others are possible that it only
+/// refuses for lack of the VRF, or of the guarantee that there is one for a table.
+fn segments_v4(s: &mut NlSock, dev: u32, vrf: bool) -> bool {
+    match srv6(s, dev, nl::Seg6Action::EndDt46(4242), false) {
+        Ok(_) => true,
+        // As well if the module for VRFs is not loaded yet.
+        Err(libc::EOPNOTSUPP) => vrf,
+        Err(e) => e != libc::EINVAL,
+    }
 }
 
 /// Without it the kernel has no field for the source in its table.
@@ -72,18 +108,57 @@ fn sources(s: &mut NlSock) -> bool {
     !matches!(r, Err(e) if e.errno == libc::EINVAL)
 }
 
+/// Does the kernel take this? If the program is not there, that is no matter of the kernel.
+fn nft(text: &str) -> bool {
+    let mut p = Command::new("nft");
+    p.arg(text).stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::null());
+    p.status().map_or(true, |s| s.success())
+}
+
 /// Kernels that have next hop objects can do it, if they have the module. In others it is
-/// tried, if the program is there; if not, that is no matter of the kernel.
+/// tried.
 fn filters(c: &Caps) -> bool {
-    if c.objects && module("nf_tables") {
+    c.objects && module("nf_tables")
+        || nft("add table inet probe; add chain inet probe c { type filter hook prerouting priority -150 ; }; add rule inet probe c meta nfproto ipv4 ip dscp set 1 meta mark set 1")
+}
+
+/// What two routers need that share a bridge, see `server::mlag`. Without one of these a host
+/// would get frames twice, be looked for at the wrong port, or see two different routers.
+fn mlag(s: &mut NlSock, dev: u32) -> bool {
+    if net::create_link(s, "probebr", &Kind::Bridge, 0).is_err() {
+        return false;
+    }
+    let Some(bridge) = index(s, "probebr") else { return false };
+    if net::set_master(s, dev, bridge).is_err() {
+        return false;
+    }
+    let mac = [2, 0, 0, 0, 0, 1];
+    let mut m = nl::MsgBuf::new();
+    let e = nl::Fdb { port: dev, mac, vlan: 0, vni: 0, sticky: false, to: nl::FdbDest::Vtep([0; 4].into()) };
+    nl::put_fdb(&mut m, 0, true, &e, nl::FdbIn::Bridge);
+    s.send_and_forget(&m.buf);
+    let mut found = false;
+    let _ = net::dump_neighbors(s, true, |n| found |= n.mac == Some(mac) && n.flags & nl::NTF_EXT_LEARNED != 0);
+    found && net::set_port_learning(s, dev, false, false).is_ok() && nft(MLAG_FILTER) && lacp_system(s)
+}
+
+const MLAG_FILTER: &str = "add table bridge probe; add chain bridge probe c { type filter hook forward priority 0 ; }; \
+    add rule bridge probe c iifname \"probe0\" oifname { \"probe1\", \"probe2\" } drop; \
+    add rule bridge probe c iifname != \"probe0\" oifname { \"probe1\" } ether daddr & 01:00:00:00:00:00 == 01:00:00:00:00:00 drop";
+
+/// Can a bond be told how to call itself? Loading the module would create a bond, so then it
+/// is taken to work.
+fn lacp_system(s: &mut NlSock) -> bool {
+    if !std::path::Path::new("/sys/module/bonding").exists() && module("bonding") {
         return true;
     }
-    let mut p = std::process::Command::new("nft");
-    p.args(["add table inet probe; add chain inet probe c { type filter hook prerouting priority -150 ; }; add rule inet probe c meta nfproto ipv4 ip dscp set 1 meta mark set 1"]);
-    match p.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).stdout(std::process::Stdio::null()).status() {
-        Ok(s) => s.success(),
-        Err(_) => true,
+    if net::create_link(s, "probebond", &Kind::Bond { mode: 4 }, 0).is_err() {
+        return false;
     }
+    let Some(i) = index(s, "probebond") else { return false };
+    let want = net::Bond { lacp: true, system: Some([2, 0, 0, 0, 0, 2]), priority: 7, key: 9, partner: None };
+    let _ = net::set_bond(s, i, &want, true);
+    net::bond_of(s, i).is_some_and(|b| b.system == want.system && b.key == want.key)
 }
 
 /// Is an entry still marked as learned elsewhere after the kernel has it?
@@ -109,18 +184,21 @@ fn try_all() -> io::Result<Vec<Feature>> {
     let mut s = NlSock::open(&[], 1 << 16)?;
     net::set_up(&mut s, 1, true).map_err(|e| io::Error::from_raw_os_error(e.errno))?;
     let caps = Caps::find(&mut s);
-    let segments = caps.encap && srv6(&mut s, nl::Seg6Action::End, false).is_ok();
+    let vrf = module("vrf") && rules_can(&mut s) || vrf(&mut s);
     let evpn = learned_elsewhere(&mut s);
+    // Not where it would be of no use.
+    let dev = if caps.encap || evpn { device(&mut s) } else { None }.unwrap_or_default();
+    let segments = caps.encap && dev != 0 && srv6(&mut s, dev, nl::Seg6Action::End, false).is_ok();
     let has = [
-        (Feature::Vrf, module("vrf") && rules_can(&mut s) || vrf(&mut s)),
+        (Feature::Vrf, vrf),
         (Feature::Mpls, mpls(&caps)),
         (Feature::Srv6, segments),
-        (Feature::Usid, segments && srv6(&mut s, nl::Seg6Action::End, true).is_ok()),
-        // Known, if it only misses the VRF or the guarantee that there is one for a table.
-        (Feature::SegmentsV4, segments && !matches!(srv6(&mut s, nl::Seg6Action::EndDt46(4242), false), Err(libc::EINVAL | libc::EOPNOTSUPP))),
+        (Feature::Usid, segments && srv6(&mut s, dev, nl::Seg6Action::End, true).is_ok_and(|a| a.contains(&nl::SEG6_LOCAL_FLAVORS))),
+        (Feature::SegmentsV4, segments && segments_v4(&mut s, dev, vrf)),
         (Feature::Evpn, evpn),
         // What is needed besides came one version after these.
         (Feature::EvpnMh, evpn && caps.bridge_groups),
+        (Feature::Mlag, evpn && dev != 0 && mlag(&mut s, dev)),
         (Feature::ViaV6, caps.via6),
         (Feature::RulePorts, rule_ports(&mut s)),
         (Feature::Sources, sources(&mut s)),

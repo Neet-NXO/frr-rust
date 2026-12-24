@@ -216,10 +216,17 @@ impl Server {
                 let _ = sysctl("net/vrf/strict_mode", true);
             }
             let mut r = self.write_sid(&new);
-            if let (Err(_), nl::Seg6Action::EndX(g, i)) = (&r, new.action) {
-                // Older kernels cannot be told the interface.
-                if i != 0 {
-                    r = self.write_sid(&Sid { action: nl::Seg6Action::EndX(g, 0), ..new });
+            if r.is_err() {
+                // Older kernels cannot be told the interface (before 4.20), find the VRF by its
+                // table (5.11), and leave taking the segment list off to the last router (6.3).
+                let action = match new.action {
+                    nl::Seg6Action::EndX(g, _) => nl::Seg6Action::EndX(g, 0),
+                    nl::Seg6Action::EndDt6(t, _) => nl::Seg6Action::EndDt6(t, false),
+                    a => a,
+                };
+                let simple = Sid { action, psp: false, ..new };
+                if simple != new && self.write_sid(&simple).is_ok() {
+                    r = Ok(());
                 }
             }
             self.srv6.installed.insert(sid, (new, r.is_ok()));

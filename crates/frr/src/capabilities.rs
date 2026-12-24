@@ -32,7 +32,7 @@ const fn rule(needs: &'static [Feature], sections: &'static [Section], words: &'
 }
 
 const RULES: &[Rule] = {
-    use Feature::{Evpn, EvpnMh, Filters, Mpls, Resilient, RulePorts, SegmentsV4, Sources, Srv6, Usid, ViaV6, Vrf};
+    use Feature::{Evpn, EvpnMh, Filters, Mlag, Mpls, Resilient, RulePorts, SegmentsV4, Sources, Srv6, Usid, ViaV6, Vrf};
     use Section::*;
     &[
         // `vrf default` is always there, see `hits`.
@@ -109,6 +109,14 @@ const RULES: &[Rule] = {
         rule(&[Evpn], &[Exec], "show bgp l2vpn evpn es"),
         rule(&[Evpn], &[Exec], "show bgp l2vpn evpn es-evi"),
         rule(&[Evpn], &[Exec], "show bgp l2vpn evpn es-vrf"),
+
+        rule(&[Mlag], &[Top, Interface], "mlag"),
+        rule(&[Mlag], &[Interface], "ip pim active-active"),
+        rule(&[Mlag], &[Interface], "ipv6 pim active-active"),
+        rule(&[Mlag], &[Exec], "show mlag"),
+        rule(&[Mlag], &[Exec], "show debugging mlag"),
+        rule(&[Mlag], &[Exec], "clear mlag"),
+        rule(&[Mlag], &[Exec, Top], "debug mlag"),
 
         rule(&[ViaV6], &[Bgp], "neighbor * capability extended-nexthop"),
 
