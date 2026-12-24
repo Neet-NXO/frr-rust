@@ -4,6 +4,7 @@
 //! A module is either in this process (`core`, and modules made for tests) or
 //! in one of its own, which the main process starts and which then connects.
 
+use crate::notices::{self, Notices};
 use crate::gone::{self, Gone};
 use crate::grammar::{Grammar, Match};
 use crate::remote::{Conn, End, Op, Remote};
@@ -15,7 +16,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::os::unix::net::UnixListener;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long the RIB keeps the routes of a module that restarts.
@@ -95,6 +96,26 @@ enum Event {
     Stop,
 }
 
+/// `commit confirmed`
+struct Confirm {
+    /// When to go back, and to what.
+    at: SystemTime,
+    old: String,
+    /// The next reminder comes when so much is left.
+    remind: Option<Duration>,
+}
+
+impl Confirm {
+    fn new(at: SystemTime, old: String) -> Confirm {
+        let mut c = Confirm { at, old, remind: None };
+        c.remind = notices::next(c.left());
+        c
+    }
+    fn left(&self) -> Duration {
+        self.at.duration_since(SystemTime::now()).unwrap_or_default()
+    }
+}
+
 pub struct Options {
     pub config: PathBuf,
     pub state_dir: PathBuf,
@@ -129,8 +150,9 @@ pub struct Host {
     /// Held while the configuration changes and while modules start and stop.
     order: Mutex<()>,
     tx: Mutex<Sender<Event>>,
-    /// `commit confirmed`: when to go back, and to what.
-    confirm: Mutex<Option<(SystemTime, String)>>,
+    confirm: Mutex<Option<Confirm>>,
+    /// Terminals.
+    listeners: Mutex<Vec<Weak<Notices>>>,
     run_dir: Option<PathBuf>,
     /// Signals a change of `Slot::conn`.
     arrived: Condvar,
@@ -178,6 +200,7 @@ impl Host {
             order: Mutex::default(),
             tx: Mutex::new(tx),
             confirm: Mutex::default(),
+            listeners: Mutex::default(),
             gone: Mutex::default(),
             run_dir: processes.as_ref().map(|p| p.run_dir.clone()),
             arrived: Condvar::new(),
@@ -261,7 +284,7 @@ impl Host {
         }
         if let Ok(t) = std::fs::read_to_string(d.join(CONFIRM)) {
             if let Some((at, old)) = t.split_once('\n').and_then(|(a, t)| Some((a.parse().ok()?, t))) {
-                *lock(&self.confirm) = Some((UNIX_EPOCH + Duration::from_secs(at), old.into()));
+                *lock(&self.confirm) = Some(Confirm::new(UNIX_EPOCH + Duration::from_secs(at), old.into()));
             }
         }
         true
@@ -515,7 +538,7 @@ impl Host {
     fn supervise(&self, rx: Receiver<Event>) {
         let mut copy_at = Some(Instant::now());
         loop {
-            let confirm = lock(&self.confirm).as_ref().map(|c| Instant::now() + c.0.duration_since(SystemTime::now()).unwrap_or_default());
+            let confirm = lock(&self.confirm).as_ref().map(|c| Instant::now() + c.left().saturating_sub(c.remind.unwrap_or_default()));
             let next = self.slots.iter().filter_map(|s| lock(&s.state).retry_at).chain(confirm).chain(copy_at).min();
             let wait = next.map_or(TICK, |t| t.saturating_duration_since(Instant::now()).min(TICK));
             let e = rx.recv_timeout(wait);
@@ -663,21 +686,50 @@ impl Host {
     }
 
     fn unconfirmed(&self) {
-        let due = lock(&self.confirm).take_if(|c| c.0 <= SystemTime::now());
-        if let Some((_, old)) = due {
-            self.keep_confirm(&None);
-            warn!("the last commit was not confirmed; going back");
-            for e in self.replace(&old) {
-                warn!("{e}");
+        let mut confirm = lock(&self.confirm);
+        let Some(c) = &mut *confirm else { return };
+        let left = c.left();
+        if !left.is_zero() {
+            if c.remind.is_some_and(|r| left <= r) {
+                c.remind = notices::next(left);
+                drop(confirm);
+                self.announce(&format!("the last commit is taken back in {} unless you enter `commit`", notices::span(left)));
             }
+            return;
         }
+        let old = confirm.take().map(|c| c.old).unwrap_or_default();
+        drop(confirm);
+        self.keep_confirm(&None);
+        warn!("the last commit was not confirmed; going back");
+        let errors = self.replace(&old);
+        errors.iter().for_each(|e| warn!("{e}"));
+        let all = if errors.is_empty() { String::new() } else { format!(", except for {} statements, see `show logging`", errors.len()) };
+        self.announce(&format!("the last commit was not confirmed and has been taken back{all}"));
+    }
+
+    /// Tell everybody who sits at a terminal.
+    pub fn announce(&self, text: &str) {
+        info!("to all terminals: {text}");
+        lock(&self.listeners).retain(|l| l.upgrade().inspect(|l| l.push(text)).is_some());
+    }
+
+    /// Until the result is dropped.
+    pub fn listen(&self) -> std::io::Result<Arc<Notices>> {
+        let n = Arc::new(Notices::new()?);
+        lock(&self.listeners).push(Arc::downgrade(&n));
+        Ok(n)
+    }
+
+    /// Time that is left to confirm the last commit.
+    pub fn to_confirm(&self) -> Option<Duration> {
+        lock(&self.confirm).as_ref().map(Confirm::left)
     }
 
     /// Not to be forgotten if this process dies.
-    fn keep_confirm(&self, c: &Option<(SystemTime, String)>) {
+    fn keep_confirm(&self, c: &Option<Confirm>) {
         let Some(p) = self.run_dir.as_ref().map(|d| d.join(CONFIRM)) else { return };
         let r = match c {
-            Some((t, s)) => save(&p, &format!("{}\n{s}", t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs())),
+            Some(c) => save(&p, &format!("{}\n{}", c.at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(), c.old)),
             None => Ok(drop(std::fs::remove_file(&p))),
         };
         if let Err(e) = r {
@@ -690,7 +742,7 @@ impl Host {
     pub fn set_confirm(&self, c: Option<(Duration, String)>) -> bool {
         let mut confirm = lock(&self.confirm);
         let old = confirm.take();
-        *confirm = c.map(|(d, s)| (SystemTime::now() + d, old.as_ref().map_or(s, |o| o.1.clone())));
+        *confirm = c.map(|(d, s)| Confirm::new(SystemTime::now() + d, old.as_ref().map_or(s, |o| o.old.clone())));
         self.keep_confirm(&confirm);
         drop(confirm);
         // To look at the time again.
@@ -700,9 +752,9 @@ impl Host {
 
     /// Go back at once. None if there is nothing to go back to.
     pub fn cancel_confirm(&self) -> Option<Vec<String>> {
-        let (_, old) = lock(&self.confirm).take()?;
+        let c = lock(&self.confirm).take()?;
         self.keep_confirm(&None);
-        Some(self.replace(&old))
+        Some(self.replace(&c.old))
     }
 
     // ---- for the command line ----

@@ -3,6 +3,7 @@
 use crate::grammar::Match;
 use crate::host::Host;
 use crate::logging::local_time;
+use crate::notices::span;
 use crate::check;
 use crate::password;
 use crate::tree::{self, Tree};
@@ -15,8 +16,9 @@ use std::time::Duration;
 pub const COMMANDS: &[Command] = {
     use Section::*;
     &[
-        Command::exec("configure [terminal]", "Change the configuration; each statement takes effect at once"),
-        Command::exec("configure private", "Collect changes that take effect together with `commit`"),
+        Command::exec("configure transaction", "Collect changes that take effect together with `commit`"),
+        Command::exec("configure immediately", "Change the configuration; each statement takes effect at once, without `commit`"),
+        Command::exec("configure terminal", "As `configure immediately`: the name that FRR has for it"),
         Command::exec("configuration load <merge|replace> FILE", "Add a file to the configuration, or make it the configuration"),
         Command::exec("configuration reload", "Make the startup configuration the running one, changing only what differs"),
         Command::exec("configuration check FILE", "Try a file out where it has no effect"),
@@ -38,7 +40,7 @@ pub const COMMANDS: &[Command] = {
         Command::exec("enable", "Allow everything; for users of telnet, who can have to enter a password"),
         Command::exec("disable", "Allow only to look, as before `enable`; for users of telnet"),
         Command::exec("terminal length (0-512)", "Lines after which long output stops, 0 for no pauses"),
-        Command::config(Top, "commit [<confirmed (1-60)|check>]", "Apply the collected changes; with `confirmed`, take them back after that many minutes unless `commit` follows; with `check`, only try them out where they have no effect"),
+        Command::config(Top, "commit [<confirmed [(1-65535)]|check>]", "Apply the collected changes; with `confirmed`, take them back after that many minutes (10) unless `commit` follows; with `check`, only try them out where they have no effect"),
         Command::config(Top, "discard", "Forget the collected changes"),
         Command::config(Top, "show configuration candidate", "Collected changes"),
     ]
@@ -137,7 +139,7 @@ enum Mode {
     Exec,
     Config,
     /// Statements are collected.
-    Private,
+    Transaction,
 }
 
 pub struct Session {
@@ -147,7 +149,14 @@ pub struct Session {
     candidate: Vec<ConfigLine>,
     pub level: Level,
     pub closed: bool,
+    /// Somebody sits at a terminal.
+    pub interactive: bool,
 }
+
+/// How long `commit confirmed` waits, in minutes.
+const CONFIRM: u64 = 10;
+
+const CONFIRMED: &str = "Confirmed: the last commit stays";
 
 /// The answer to `configuration apply` if `since` does not fit.
 pub const CHANGED: &str = "the configuration has changed meanwhile";
@@ -162,7 +171,7 @@ type Result<T = ()> = std::result::Result<T, CmdError>;
 
 impl Session {
     pub fn new(host: Arc<Host>) -> Session {
-        Session { host, mode: Mode::Exec, cursor: Cursor::default(), candidate: vec![], level: Level::Enabled, closed: false }
+        Session { host, mode: Mode::Exec, cursor: Cursor::default(), candidate: vec![], level: Level::Enabled, closed: false, interactive: false }
     }
 
     fn section(&self) -> Section {
@@ -176,6 +185,19 @@ impl Session {
             "" => format!("{name}# "),
             p => format!("{name}({p})# "),
         }
+    }
+
+    /// News for whoever sits at this terminal.
+    pub fn listen(&self) -> io::Result<Arc<crate::notices::Notices>> {
+        self.host.listen()
+    }
+
+    /// While the configuration is changed: that the last commit is still to be confirmed.
+    pub fn reminder(&self, line: &str) -> Option<String> {
+        if !self.interactive || self.mode == Mode::Exec || line.trim_start().starts_with("comm") {
+            return None;
+        }
+        Some(format!("# the last commit is taken back in {} unless you enter `commit`", span(self.host.to_confirm()?)))
     }
 
     /// An operational command with its words in full; empty if this is none.
@@ -202,6 +224,7 @@ impl Session {
         let line = line.strip_suffix("| more").or(line.strip_suffix("| no-more")).filter(|_| !config).map_or(line, str::trim_end);
         // `|` is a filter only for output; in the configuration it can be part of a regular expression.
         let r = match line.split_once(" | ") {
+            Some((l, f)) if !config && f.trim().len() > 2 && "compare".starts_with(f.trim()) => self.compare(l, out),
             Some((l, f)) if !config => match Filter::new(f, out) {
                 Ok(mut f) => self.run(l, &mut f).and_then(|_| Ok(f.finish()?)),
                 Err(e) => Err(CmdError::Failed(e)),
@@ -232,7 +255,7 @@ impl Session {
             }
             [s, ref rest @ ..] if is_show(s) => self.show(rest, out),
             ["commit", "check"] => self.check(out),
-            ["commit", ..] | ["discard"] => self.commit(&w),
+            ["commit", ..] | ["discard"] => self.commit(&w, out),
             ["end"] => self.leave(),
             ["exit" | "quit"] if self.cursor.section() == Section::Top => self.leave(),
             _ => self.statement(&w, out),
@@ -275,7 +298,7 @@ impl Session {
     }
 
     fn leave(&mut self) -> Result {
-        if self.mode == Mode::Private && !self.candidate.is_empty() {
+        if self.mode == Mode::Transaction && !self.candidate.is_empty() {
             self.cursor.truncate(0);
             return Err("there are changes: `commit` or `discard` them first".into());
         }
@@ -306,7 +329,7 @@ impl Session {
         let line = self.expand(w)?;
         let before = self.cursor.clone();
         let Some(l) = self.cursor.feed(&line) else { return Ok(()) };
-        if self.mode == Mode::Private {
+        if self.mode == Mode::Transaction {
             self.candidate.push(l);
             return Ok(());
         }
@@ -340,34 +363,85 @@ impl Session {
         }
     }
 
+    /// `show | compare`: what the collected changes do to this section, or with `do` to
+    /// everything. Words after `show` choose statements. Without collected changes: what
+    /// has not been saved.
+    fn compare(&mut self, line: &str, out: &mut dyn Write) -> Result {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        let (all, w) = match &w[..] {
+            ["do", w @ ..] => (true, w),
+            w => (self.mode == Mode::Exec, w),
+        };
+        let [s, w @ ..] = w else { return Err("expected: show | compare".into()) };
+        if !is_show(s) {
+            return Err("expected: show | compare".into());
+        }
+        if self.level == Level::View {
+            return Err("not allowed before `enable`".into());
+        }
+        let now = self.host.running();
+        let (old, new, problems) = if self.mode != Mode::Transaction {
+            let saved = std::fs::read_to_string(&self.host.opt.config).unwrap_or_default();
+            (Tree::parse(&saved), now, vec![])
+        } else if self.candidate.is_empty() {
+            (now.clone(), now, vec![])
+        } else {
+            // Only the modules know what a statement replaces or takes with it.
+            let r = check::run(&now.render(), &self.candidate)?;
+            (Tree::parse(&r.before), Tree::parse(&r.after), r.problems)
+        };
+        let path = self.cursor.path();
+        let heads: Vec<&str> = path.iter().map(|p| &*p.1).filter(|_| !all).collect();
+        let part = |t: &Tree| if w.is_empty() { t.section(&heads) } else { t.about(&heads, w) };
+        let d = part(&old).compare(&part(&new));
+        if self.mode != Mode::Transaction {
+            writeln!(out, "{}", if d.is_empty() { "Everything is saved" } else { "Not saved yet:" })?;
+        } else if d.is_empty() {
+            writeln!(out, "No differences{}", if all || self.candidate.is_empty() { "" } else { " here. All: do show | compare" })?;
+        }
+        out.write_all(d.as_bytes())?;
+        for (n, e) in problems {
+            writeln!(out, "% '{}': {e}", self.candidate[n].line)?;
+        }
+        Ok(())
+    }
+
     fn check(&self, out: &mut dyn Write) -> Result {
-        if self.mode != Mode::Private {
-            return Err("nothing to check; see `configure private`".into());
+        if self.mode != Mode::Transaction {
+            return Err("nothing to check; see `configure transaction`".into());
         }
         if self.candidate.is_empty() {
             return Err("no changes".into());
         }
-        let r = check::run(&self.host.running().render(), &self.candidate)?;
+        let r = check::run(&self.host.running().render(), &self.candidate)?.problems;
         fail(r.into_iter().map(|(n, e)| format!("'{}': {e}", self.candidate[n].line)).collect())?;
         Ok(writeln!(out, "No errors")?)
     }
 
-    fn commit(&mut self, w: &[&str]) -> Result {
-        if self.mode != Mode::Private {
-            return if self.host.set_confirm(None) { Ok(()) } else { Err("nothing to commit; see `configure private`".into()) };
+    fn commit(&mut self, w: &[&str], out: &mut dyn Write) -> Result {
+        if self.mode != Mode::Transaction {
+            if w[1..].is_empty() && w[0] == "commit" && self.host.set_confirm(None) {
+                return Ok(writeln!(out, "{CONFIRMED}")?);
+            }
+            return Err("nothing to commit; see `configure transaction`".into());
         }
+        // Before anything is given up.
+        let minutes: Option<u64> = match w[1..] {
+            [] => None,
+            ["confirmed"] => Some(CONFIRM),
+            ["confirmed", m] => Some(m.parse().ok().filter(|m| (1..=65535).contains(m)).ok_or("expected: commit confirmed [(1-65535)]")?),
+            _ => return Err("expected: commit [confirmed [(1-65535)] | check]".into()),
+        };
         let lines = std::mem::take(&mut self.candidate);
         self.cursor.truncate(0);
         if w[0] == "discard" {
             return Ok(());
         }
-        let minutes: Option<u64> = match w[1..] {
-            [] => None,
-            ["confirmed", m] => Some(m.parse().ok().filter(|m| (1..=60).contains(m)).ok_or("expected: commit confirmed (1-60)")?),
-            _ => return Err("expected: commit [confirmed (1-60) | check]".into()),
-        };
         if lines.is_empty() {
-            return if self.host.set_confirm(None) { Ok(()) } else { Err("no changes".into()) };
+            if minutes.is_none() && self.host.set_confirm(None) {
+                return Ok(writeln!(out, "{CONFIRMED}")?);
+            }
+            return Err("no changes".into());
         }
         let old = self.host.running().render();
         let r = self.host.configure(&lines);
@@ -382,11 +456,25 @@ impl Session {
         }
         self.host.archive(&old);
         self.host.archive(&self.host.running().render());
-        self.host.set_confirm(minutes.map(|m| (Duration::from_secs(m * 60), old)));
+        let before = self.host.set_confirm(minutes.map(|m| (Duration::from_secs(m * 60), old)));
+        match minutes {
+            Some(m) => writeln!(out, "In effect. It is taken back in {} unless you enter `commit`", span(Duration::from_secs(m * 60)))?,
+            None if before => writeln!(out, "{CONFIRMED}")?,
+            None => {}
+        }
         Ok(())
     }
 
     fn exec(&mut self, w: &[&str], out: &mut dyn Write) -> Result {
+        // Everybody knows `conf t` from FRR, so it is not ambiguous.
+        let w = match w {
+            [c, "t"] if "configure".starts_with(c) => &[c, "terminal"],
+            w => w,
+        };
+        // Nobody should change something at once who meant to collect changes, or the other way round.
+        if matches!(w, [c] if c.len() > 3 && "configure".starts_with(c)) && self.level == Level::Enabled {
+            return Err("choose how: `configure transaction` collects changes for `commit`, `configure immediately` puts each statement into effect at once".into());
+        }
         let (line, owners) = match self.host.grammar.resolve(Section::Exec, w, false) {
             Match::Complete(l, o) => (l, o),
             m => {
@@ -420,8 +508,13 @@ impl Session {
         let w: Vec<&str> = line.split(' ').collect();
         let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
         match w[..] {
-            ["configure", "private"] => self.mode = Mode::Private,
-            ["configure", ..] => self.mode = Mode::Config,
+            ["configure", how] => {
+                let collect = how == "transaction";
+                self.mode = if collect { Mode::Transaction } else { Mode::Config };
+                if self.interactive {
+                    out.write_all(if collect { b"Changes take effect with `commit`; `show | compare` shows them\n" } else { b"Each statement takes effect at once\n" })?;
+                }
+            }
             ["exit" | "quit"] => self.closed = true,
             ["enable" | "disable"] | ["terminal", ..] => {}
             ["show", "running-config"] | ["show", "configuration", "running"] | ["write", "terminal"] => out.write_all(h.running().render().as_bytes())?,
@@ -437,6 +530,7 @@ impl Session {
                 if !h.set_confirm(None) {
                     return Err("nothing to confirm".into());
                 }
+                writeln!(out, "{CONFIRMED}")?;
             }
             ["show", "configuration", "archive"] => {
                 for (n, t) in h.archived() {
@@ -510,7 +604,7 @@ impl Session {
             [] => None,
             ["check"] => {
                 let lines = Tree::parse(&old).diff(&Tree::parse(text), true);
-                return fail(check::run(&old, &lines)?.into_iter().map(|(n, e)| format!("'{}': {e}", lines[n].line)).collect());
+                return fail(check::run(&old, &lines)?.problems.into_iter().map(|(n, e)| format!("'{}': {e}", lines[n].line)).collect());
             }
             ["confirmed", s] => Some(Duration::from_secs(s.parse().map_err(|_| "bad number")?)),
             _ => return Err(CmdError::Unknown),

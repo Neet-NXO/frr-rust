@@ -121,12 +121,12 @@ impl Listener {
     pub fn read(&mut self, fd: RawFd) -> Option<(u32, Vec<Did>)> {
         let (id, c) = self.conns.iter_mut().find(|(_, c)| c.sock.as_raw_fd() == fd)?;
         let mut b = [0; 16384];
-        // SAFETY: the buffer is as long as said.
-        let n = unsafe { libc::recv(fd, b.as_mut_ptr().cast(), b.len(), libc::MSG_DONTWAIT) };
-        if n < 0 && matches!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) {
-            return Some((*id, vec![]));
-        }
-        c.buf.extend_from_slice(&b[..n.max(0) as usize]);
+        let n = match rustix::net::recv(&c.sock, &mut b[..], rustix::net::RecvFlags::DONTWAIT) {
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => return Some((*id, vec![])),
+            Err(_) => 0,
+            Ok((n, _)) => n,
+        };
+        c.buf.extend_from_slice(&b[..n]);
         let (mut out, mut at) = (vec![], 0);
         loop {
             match split(&c.buf[at..]) {
@@ -143,7 +143,7 @@ impl Listener {
             }
         }
         c.buf.drain(..at);
-        if n <= 0 {
+        if n == 0 {
             out.push(Did::Close);
         }
         Some((*id, out))
@@ -277,9 +277,7 @@ impl Client {
                 }
                 Err(e) => return Err(e),
             };
-            let mut p = libc::pollfd { fd: l.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            // SAFETY: one descriptor, as said.
-            if unsafe { libc::poll(&mut p, 1, 10_000) } != 1 {
+            if sys::poll(&mut [sys::watch(&l, false)], Some(std::time::Duration::from_secs(10))) != 1 {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             let (news, _) = l.accept()?;

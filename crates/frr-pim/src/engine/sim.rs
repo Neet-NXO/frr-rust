@@ -196,7 +196,7 @@ impl Net {
                 }
             }
         }
-        Route { nexthops: n, connected: false, distance: 110, metric: best(from).min(999), prefix_len: 32 }
+        Route { nexthops: n, connected: false, distance: 110, metric: best(from).min(999), prefix_len: 32, ..Route::default() }
     }
 
     fn exchange(&mut self) {
@@ -1311,4 +1311,42 @@ fn clear_commands() {
     n.r[1].e.reinstall();
     expect(&n.data(1, s, g), &[2, 3, 4]);
     assert!(n.r[1].e.keep_alive_reset(s, g) && !n.r[1].e.keep_alive_reset(g, g));
+}
+
+/// RFC 3618, 10.1.3: from whom announcements of an RP are accepted.
+#[test]
+fn msdp_rpf_rules() {
+    let mut n = Net::new(LINE, |_| ());
+    let e = &mut n.r[1].e;
+    let peers = [("192.0.2.1", 65001), ("192.0.2.9", 65001), ("192.0.2.5", 65001), ("192.0.2.20", 65002), ("192.0.2.30", 0)];
+    e.conf.msdp.peers = peers.iter().map(|(a, n)| (ip(a), MsdpPeer { source: Some(ip("192.0.2.100")), asn: Some(*n).filter(|n| *n > 0), ..Default::default() })).collect();
+    e.msdp_changed();
+    e.msdp.peers.values_mut().for_each(|p| p.state = PeerState::Established);
+    let rp = ip("198.51.100.1");
+    let mut to = |gateways: &[&str], learned: Option<(&str, u32)>| {
+        // The link has nothing to say here.
+        let nexthops = vec![NextHop { gateway: Some(ip("192.0.2.30")), ifindex: 1 }];
+        let r = Route { nexthops, gateways: gateways.iter().map(|a| ip(a)).collect(), learned: learned.map(|(a, n)| (ip(a), n)), ..Route::default() };
+        let _ = e.msdp_rpf(rp);
+        e.route(rp, r);
+        e.msdp_rpf(rp).unwrap().map(|a| a.to_string())
+    };
+    let who = |a: &str| Some(a.to_string());
+    // An IGP: the next hop.
+    assert_eq!(to(&[], None), who("192.0.2.30"));
+    // BGP: its own next hop, not the router on the way there.
+    assert_eq!(to(&["192.0.2.20"], Some(("192.0.2.5", 65001))), who("192.0.2.20"));
+    // The neighbor that announced the route.
+    assert_eq!(to(&["203.0.113.1"], Some(("192.0.2.5", 65001))), who("192.0.2.5"));
+    // The highest address in the closest AS.
+    assert_eq!(to(&["203.0.113.1"], Some(("203.0.113.1", 65001))), who("192.0.2.9"));
+    assert_eq!(to(&["203.0.113.1"], Some(("203.0.113.1", 65002))), who("192.0.2.20"));
+    assert_eq!(to(&["203.0.113.1"], Some(("203.0.113.1", 65003))), None);
+    assert_eq!(to(&["203.0.113.1"], Some(("203.0.113.1", 0))), None);
+    // One that is down does not count, and the RP itself comes first.
+    let e = &mut n.r[1].e;
+    e.msdp.peers.get_mut(&ip("192.0.2.9")).unwrap().state = PeerState::Connecting;
+    e.route(rp, Route { learned: Some((ip("203.0.113.1"), 65001)), ..Route::default() });
+    assert_eq!(e.msdp_rpf(rp), Ok(Some(ip("192.0.2.5"))));
+    assert_eq!(e.msdp_rpf(ip("192.0.2.1")), Ok(Some(ip("192.0.2.1"))));
 }

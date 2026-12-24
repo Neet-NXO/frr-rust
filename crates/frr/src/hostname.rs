@@ -27,11 +27,9 @@ pub fn set(name: &str) {
         Err(e) => return warn!("cannot tell whether this is a network namespace, so the machine is not named {name}: {e}"),
     }
     if std::fs::read_to_string("/proc/sys/kernel/hostname").is_ok_and(|n| n.trim() != name) {
-        // SAFETY: a pointer to that many bytes.
-        if unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) } == 0 {
-            info!("the name of this machine is now {name}");
-        } else {
-            warn!("cannot name this machine {name}: {}", io::Error::last_os_error());
+        match rustix::system::sethostname(name.as_bytes()) {
+            Ok(()) => info!("the name of this machine is now {name}"),
+            Err(e) => warn!("cannot name this machine {name}: {e}"),
         }
     }
     if std::fs::read_to_string(FILE).unwrap_or_default().trim() != name {

@@ -36,7 +36,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use sys::Wake;
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -177,35 +178,11 @@ struct Hold {
     resumed: bool,
 }
 
-struct Waker {
-    fd: i32,
-    signaled: AtomicBool,
-}
-
-impl Waker {
-    fn wake(&self) {
-        if !self.signaled.swap(true, Ordering::AcqRel) {
-            let one = 1u64;
-            unsafe { libc::write(self.fd, &one as *const _ as *const _, 8) };
-        }
-    }
-    fn clear(&self) {
-        let mut v = 0u64;
-        unsafe { libc::read(self.fd, &mut v as *mut _ as *mut _, 8) };
-        self.signaled.store(false, Ordering::Release);
-    }
-}
-impl Drop for Waker {
-    fn drop(&mut self) {
-        unsafe { libc::close(self.fd) };
-    }
-}
-
 /// Reaches the RIB thread from anywhere.
 #[derive(Clone)]
 pub struct Handle {
     tx: SyncSender<Cmd>,
-    waker: Arc<Waker>,
+    waker: Arc<Wake>,
     next_client: Arc<AtomicU64>,
 }
 
@@ -375,12 +352,8 @@ pub struct Zebra {
 
 impl Zebra {
     pub fn start(opt: Options) -> io::Result<Zebra> {
-        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
         let (tx, rx) = sync_channel(256);
-        let waker = Arc::new(Waker { fd, signaled: AtomicBool::new(false) });
+        let waker = Arc::new(Wake::new()?);
         let handle = Handle { tx, waker: waker.clone(), next_client: Arc::new(AtomicU64::new(1)) };
         let (ready_tx, ready) = channel();
         let h = handle.clone();
@@ -453,7 +426,7 @@ struct IfState {
 struct Server {
     opt: Options,
     rx: Receiver<Cmd>,
-    waker: Arc<Waker>,
+    waker: Arc<Wake>,
     mon: NlSock,
     ctl: NlSock,
     dp_pid: u32,
@@ -524,15 +497,8 @@ fn now() -> Instant {
     Instant::now()
 }
 
-fn trim_heap() {
-    #[cfg(target_env = "gnu")]
-    unsafe {
-        libc::malloc_trim(0);
-    }
-}
-
 impl Server {
-    fn new(opt: Options, handle: Handle, rx: Receiver<Cmd>, waker: Arc<Waker>) -> io::Result<Server> {
+    fn new(opt: Options, handle: Handle, rx: Receiver<Cmd>, waker: Arc<Wake>) -> io::Result<Server> {
         let groups = [
             nl::RTNLGRP_LINK, nl::RTNLGRP_IPV4_IFADDR, nl::RTNLGRP_IPV6_IFADDR,
             nl::RTNLGRP_IPV4_ROUTE, nl::RTNLGRP_IPV6_ROUTE, nl::RTNLGRP_NEXTHOP,
@@ -621,11 +587,8 @@ impl Server {
         let mut more = true;
         loop {
             let timeout = if more || self.net_dirty { 0 } else { self.timeout() };
-            let mut fds = [
-                libc::pollfd { fd: self.mon.raw(), events: libc::POLLIN, revents: 0 },
-                libc::pollfd { fd: self.waker.fd, events: libc::POLLIN, revents: 0 },
-            ];
-            unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+            let mut fds = [sys::watch(&self.mon.raw(), false), sys::watch(&*self.waker, false)];
+            sys::poll(&mut fds, u64::try_from(timeout).ok().map(Duration::from_millis));
             if fds[0].revents != 0 || self.net_dirty {
                 self.settle_net();
             }
@@ -709,7 +672,7 @@ impl Server {
         }
         if self.in_flight == 0 && self.since_trim > 100_000 && self.rib.is_idle() {
             self.since_trim = 0;
-            trim_heap();
+            sys::trim_heap();
         }
     }
 
@@ -1395,7 +1358,7 @@ impl Server {
             self.foreign_audit_at = Some(now() + GRACE);
         }
         drop(ours);
-        trim_heap();
+        sys::trim_heap();
         Ok(())
     }
 

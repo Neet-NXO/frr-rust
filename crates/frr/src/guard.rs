@@ -11,12 +11,15 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use rustix::io::FdFlags;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+use sys::signal::{Kind as Signal, Signals};
 
 /// Exit status: start again at once, this is not a failure.
 pub const RESTART: i32 = 75;
@@ -58,52 +61,40 @@ impl Env {
     }
     /// The listening socket that the main process has made. Can be taken once.
     pub fn listener<T: From<OwnedFd>>(&self, name: &str) -> Option<T> {
-        let v = format!("FRR_FD_{name}");
-        let fd = std::env::var(&v).ok()?.parse().ok()?;
-        // SAFETY: only the main thread runs yet. The descriptor was made for us.
-        unsafe {
-            std::env::remove_var(&v);
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            Some(T::from(OwnedFd::from_raw_fd(fd)))
-        }
+        let fd = std::env::var(format!("FRR_FD_{name}")).ok()?.parse().ok()?;
+        sys::inherited(fd).ok().map(T::from)
     }
 }
 
-const SIGNALS: [i32; 5] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGUSR1, libc::SIGCHLD];
-
-fn signals() -> libc::sigset_t {
-    unsafe {
-        let mut set = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        for s in SIGNALS {
-            libc::sigaddset(&mut set, s);
-        }
-        set
-    }
-}
+static SIGNALS: OnceLock<Signals> = OnceLock::new();
 
 /// To be called before threads start, so that all inherit it.
-pub fn block_signals() {
-    unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &signals(), std::ptr::null_mut()) };
+pub fn block_signals() -> io::Result<()> {
+    let s = Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP, Signal::SIGUSR1, Signal::SIGCHLD])?;
+    let _ = SIGNALS.set(s);
+    Ok(())
 }
 
 /// Wait for a signal; SIGINT counts as SIGTERM.
-pub fn next_signal(wait: Option<Duration>) -> Option<i32> {
-    let set = signals();
-    let s = unsafe {
-        match wait {
-            Some(w) => {
-                let t = libc::timespec { tv_sec: w.as_secs() as _, tv_nsec: w.subsec_nanos() as _ };
-                libc::sigtimedwait(&set, std::ptr::null_mut(), &t)
-            }
-            None => libc::sigwaitinfo(&set, std::ptr::null_mut()),
-        }
-    };
-    match s {
-        libc::SIGINT => Some(libc::SIGTERM),
-        s if s > 0 => Some(s),
-        _ => None,
+pub fn next_signal(wait: Option<Duration>) -> Option<Signal> {
+    match SIGNALS.get()?.next(wait)? {
+        Signal::SIGINT => Some(Signal::SIGTERM),
+        s => Some(s),
     }
+}
+
+pub fn kill(pid: i32, s: Signal) {
+    let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), s);
+}
+
+/// The number of the process that starts another one.
+pub const PARENT: &str = "FRR_PARENT";
+
+/// Get this signal if the process that has started us ends. False if it has already.
+pub fn end_with_parent(s: rustix::process::Signal) -> bool {
+    let Some(p) = std::env::var(PARENT).ok().and_then(|p| p.parse().ok()) else { return true };
+    let _ = rustix::process::set_parent_process_death_signal(Some(s));
+    rustix::process::getppid().map(|p| p.as_raw_nonzero().get()) == Some(p)
 }
 
 struct Proc {
@@ -152,7 +143,7 @@ fn claim_one(p: &Path, wait: Duration, tell: bool) -> Result<std::fs::File, Stri
     let end = Instant::now() + wait;
     let mut told = !tell;
     loop {
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        if f.try_lock().is_ok() {
             return Ok(f);
         }
         if Instant::now() > end {
@@ -164,10 +155,6 @@ fn claim_one(p: &Path, wait: Duration, tell: bool) -> Result<std::fs::File, Stri
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-}
-
-fn inherit(fd: i32) -> io::Result<()> {
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
 /// The allocator gives memory back at once and takes no huge pages. With several
@@ -233,17 +220,17 @@ impl Guard {
             notify("WATCHDOG=1");
             let next = procs.iter().filter_map(|p| p.start_at).min();
             let wait = next.map_or(TICK, |t| t.saturating_duration_since(Instant::now()).min(TICK));
-            let tell = |s: i32, only: Option<&str>| {
+            let tell = |s: Signal, only: Option<&str>| {
                 for p in procs.iter().filter(|p| only.is_none_or(|n| n == p.name)) {
                     if let Some(pid) = p.pid {
-                        unsafe { libc::kill(pid, s) };
+                        kill(pid, s);
                     }
                 }
             };
             match next_signal(Some(wait)) {
-                Some(libc::SIGTERM) => return,
-                Some(libc::SIGHUP) => tell(libc::SIGHUP, Some(MGMT)),
-                Some(libc::SIGUSR1) => tell(libc::SIGUSR1, None),
+                Some(Signal::SIGTERM) => return,
+                Some(Signal::SIGHUP) => tell(Signal::SIGHUP, Some(MGMT)),
+                Some(Signal::SIGUSR1) => tell(Signal::SIGUSR1, None),
                 _ => {}
             }
             // Signals of the same kind are merged, so look at all.
@@ -266,26 +253,23 @@ impl Guard {
         if p.name != MGMT {
             c.env_remove("NOTIFY_SOCKET");
         }
-        let mut fds = vec![lock.as_raw_fd()];
+        if p.name == crate::app::NORTHBOUND {
+            // Times are printed by a library that would give them in the local zone.
+            c.env("TZ", "UTC");
+        }
+        let mut fds = vec![lock.as_fd()];
         for (n, l) in &p.sockets {
             c.env(format!("FRR_FD_{n}"), l.as_raw_fd().to_string());
-            fds.push(l.as_raw_fd());
+            fds.push(l.as_fd());
         }
-        let parent = std::process::id() as i32;
-        // SAFETY: only system calls.
-        unsafe {
-            c.pre_exec(move || {
-                fds.iter().try_for_each(|f| inherit(*f))?;
-                // If the main process is killed, end in good order.
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                if libc::getppid() != parent {
-                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
-                }
-                Ok(())
-            });
-        }
+        c.env(PARENT, std::process::id().to_string());
+        // Nothing else starts programs in this process, so only this one gets them.
+        let leave_open = |on: bool| fds.iter().try_for_each(|f| rustix::io::fcntl_setfd(f, if on { FdFlags::empty() } else { FdFlags::CLOEXEC }));
+        leave_open(true)?;
+        let child = c.spawn();
+        leave_open(false)?;
         // Reaped with all the others.
-        Ok(c.spawn()?.id() as i32)
+        Ok(child?.id() as i32)
     }
 
     /// The management first, so that it restarts nothing; the RIB last, so that
@@ -296,7 +280,7 @@ impl Guard {
         for phase in phases {
             let set: BTreeMap<i32, String> = procs.iter().filter(|p| phase(&p.name)).filter_map(|p| Some((p.pid?, p.name.clone()))).collect();
             for p in set.keys() {
-                unsafe { libc::kill(*p, libc::SIGTERM) };
+                kill(*p, Signal::SIGTERM);
             }
             let mut end = Instant::now() + STOP;
             let mut killed = false;
@@ -313,7 +297,7 @@ impl Guard {
                     }
                     for p in procs.iter().filter(|p| p.pid.is_some_and(|p| set.contains_key(&p))) {
                         warn!("{} does not end; killing it", p.name);
-                        unsafe { libc::kill(p.pid.unwrap_or(0), libc::SIGKILL) };
+                        p.pid.into_iter().for_each(|p| kill(p, Signal::SIGKILL));
                     }
                     killed = true;
                     end = Instant::now() + STOP;
@@ -327,9 +311,8 @@ impl Guard {
 fn reap() -> Vec<(i32, ExitStatus)> {
     let mut v = vec![];
     loop {
-        let mut st = 0;
-        match unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) } {
-            p if p > 0 => v.push((p, ExitStatus::from_raw(st))),
+        match rustix::process::wait(rustix::process::WaitOptions::NOHANG) {
+            Ok(Some((p, st))) => v.push((p.as_raw_nonzero().get(), ExitStatus::from_raw(st.as_raw()))),
             _ => return v,
         }
     }

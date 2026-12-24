@@ -1,0 +1,25 @@
+#!/bin/sh
+set -e
+
+#DEBHELPER#
+
+# Whoever installs the package may use vtysh, without any further step. Only at the first
+# installation: who has been taken out of the group since stays out.
+if [ "$1" = configure ] && [ -z "$2" ]; then
+	user=${SUDO_USER:-}
+	if [ -z "$user" ] && [ -n "${PKEXEC_UID:-}" ]; then
+		user=$(getent passwd "$PKEXEC_UID" | cut -d: -f1)
+	fi
+	if [ -z "$user" ]; then
+		# With `su`: who has logged in.
+		user=$(logname 2>/dev/null || true)
+	fi
+	# root needs no group.
+	if [ -n "$user" ] && [ "$user" != root ] && getent passwd "$user" >/dev/null && getent group frrvty >/dev/null; then
+		if usermod -a -G frrvty "$user"; then
+			echo "frr-rust: $user may use vtysh now."
+		else
+			echo "frr-rust: cannot add $user to the group frrvty; vtysh is for root only." >&2
+		fi
+	fi
+fi

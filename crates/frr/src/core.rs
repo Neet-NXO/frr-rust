@@ -3,6 +3,7 @@
 
 use crate::host::lock;
 use crate::logging::{self, Target, Targets};
+use nix::syslog::Facility;
 use filter::Filters;
 use module_api::log::Level;
 use module_api::*;
@@ -154,14 +155,16 @@ fn targets(lines: &[(bool, String)]) -> Result<Targets, String> {
             ["log", "timestamp", "precision", n] => t.precision = n.parse().ok().filter(|n| *n <= 6).ok_or("precision is 0 to 6")?,
             ["log", "facility", f] => {
                 t.facility = match f {
-                    "kern" => libc::LOG_KERN,
-                    "user" => libc::LOG_USER,
-                    "daemon" => libc::LOG_DAEMON,
-                    "auth" => libc::LOG_AUTH,
-                    "syslog" => libc::LOG_SYSLOG,
+                    "kern" => Facility::LOG_KERN,
+                    "user" => Facility::LOG_USER,
+                    "daemon" => Facility::LOG_DAEMON,
+                    "auth" => Facility::LOG_AUTH,
+                    "syslog" => Facility::LOG_SYSLOG,
                     _ => {
-                        let n: i32 = f.strip_prefix("local").and_then(|n| n.parse().ok()).filter(|n| (0..8).contains(n)).ok_or(format!("unknown facility '{f}'"))?;
-                        libc::LOG_LOCAL0 + (n << 3)
+                        use Facility::*;
+                        let local = [LOG_LOCAL0, LOG_LOCAL1, LOG_LOCAL2, LOG_LOCAL3, LOG_LOCAL4, LOG_LOCAL5, LOG_LOCAL6, LOG_LOCAL7];
+                        let n: Option<usize> = f.strip_prefix("local").and_then(|n| n.parse().ok());
+                        *n.and_then(|n| local.get(n)).ok_or(format!("unknown facility '{f}'"))?
                     }
                 }
             }

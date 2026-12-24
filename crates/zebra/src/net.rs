@@ -618,26 +618,8 @@ pub fn parse_nexthop(b: &[u8]) -> Option<KNexthop> {
 
 /// Link speed in Mbit/s, from the driver.
 pub fn speed(name: &str) -> Option<u32> {
-    // struct ethtool_cmd; the speed is split over two halves.
-    let mut cmd = [0u32; 11];
-    cmd[0] = 1; // ETHTOOL_GSET
-    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
-    for (d, s) in ifr.ifr_name.iter_mut().zip(name.bytes().take(15)) {
-        *d = s as libc::c_char;
-    }
-    ifr.ifr_ifru.ifru_data = cmd.as_mut_ptr() as *mut _;
-    let r = unsafe {
-        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
-        if fd < 0 {
-            return None;
-        }
-        let r = libc::ioctl(fd, 0x8946, &mut ifr); // SIOCETHTOOL
-        libc::close(fd);
-        r
-    };
-    let b: Vec<u8> = cmd.iter().flat_map(|w| w.to_ne_bytes()).collect();
-    let speed = nl::rd16(&b, 12) as u32 | (nl::rd16(&b, 28) as u32) << 16;
-    (r == 0 && speed != 0 && speed != u32::MAX && speed != 0xffff).then_some(speed)
+    let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).ok()?;
+    sys::link_speed(&s, name)
 }
 
 // ---- requests ----

@@ -272,7 +272,7 @@ impl Instance for Remote {
             if Instant::now() > end {
                 warn!("process {} does not stop; killing it", self.pid);
                 // It has the connection open, so the number is still its own.
-                unsafe { libc::kill(self.pid, libc::SIGKILL) };
+                crate::guard::kill(self.pid, sys::signal::Kind::SIGKILL);
                 return;
             }
             std::thread::sleep(Duration::from_millis(2));

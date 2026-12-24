@@ -61,6 +61,31 @@ fn key(line: &str, s: Option<Section>) -> &str {
     }
 }
 
+fn differences(old: &[Node], new: &[Node], depth: usize, o: &mut String) {
+    fn all(sign: char, n: &Node, depth: usize, o: &mut String) {
+        *o += &format!("{sign}{:depth$}{}\n", "", n.line);
+        n.sub.iter().for_each(|n| all(sign, n, depth + 1, o));
+    }
+    let keys = |l: &[Node]| l.iter().map(|n| key(&n.line, n.section).to_string()).collect::<Vec<_>>();
+    for op in similar::capture_diff_slices(similar::Algorithm::Myers, &keys(old), &keys(new)) {
+        let (_, a, b) = op.as_tag_tuple();
+        if let similar::DiffOp::Equal { .. } = op {
+            for (a, b) in old[a].iter().zip(&new[b]) {
+                let mut inside = String::new();
+                differences(&a.sub, &b.sub, depth + 1, &mut inside);
+                if a.line != b.line {
+                    *o += &format!("-{:depth$}{}\n+{:depth$}{}\n{inside}", "", a.line, "", b.line);
+                } else if !inside.is_empty() {
+                    *o += &format!(" {:depth$}{}\n{inside}", "", a.line);
+                }
+            }
+        } else {
+            old[a].iter().for_each(|n| all('-', n, depth, o));
+            new[b].iter().for_each(|n| all('+', n, depth, o));
+        }
+    }
+}
+
 /// Position of a top-level statement in the output. Definitions come before their use.
 fn rank(n: &Node) -> u32 {
     order(n.section, &n.line)
@@ -168,6 +193,19 @@ impl Tree {
 
     pub fn is_empty(&self) -> bool {
         self.top.is_empty()
+    }
+
+    /// What is different in `new`: `-` before lines that are gone, `+` before those that
+    /// are new, with the sections that they are in. Empty if nothing is.
+    pub fn compare(&self, new: &Tree) -> String {
+        let sorted = |t: &Tree| {
+            let mut v: Vec<Node> = t.top.iter().cloned().collect();
+            v.sort_by_key(rank);
+            v
+        };
+        let mut o = String::new();
+        differences(&sorted(self), &sorted(new), 0, &mut o);
+        o
     }
 
     pub fn contains(&self, l: &ConfigLine) -> bool {

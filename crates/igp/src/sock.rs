@@ -1,20 +1,21 @@
 //! Raw sockets, one for each interface. Being bound to the interface also puts
 //! them into its VRF.
 
-use proto_rt::sock::{link_addr, setopt, strip_ipv4};
+use proto_rt::sock::{setopt, strip_ipv4};
 use proto_rt::{SendOpt, Sock};
 use socket2::{Domain, Protocol, SockFilter, Socket, Type};
 use std::io::{self, IoSlice};
-use std::mem::{zeroed, MaybeUninit};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
+use sys::message::{receive, send, Control};
+use sys::Link;
+use zerocopy::{Immutable, IntoBytes};
 
 /// Room for a burst of updates, and before other traffic. Without privilege the defaults stay.
 fn prefer(s: &Socket, send: bool) {
-    let fd = s.as_raw_fd();
-    let _ = setopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, &(8 << 20));
+    let _ = setopt(s, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, &(8 << 20));
     if send {
-        let _ = setopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUFFORCE, &(4 << 20));
+        let _ = setopt(s, libc::SOL_SOCKET, libc::SO_SNDBUFFORCE, &(4 << 20));
     }
     let _ = s.set_priority(6);
 }
@@ -46,7 +47,7 @@ impl OspfSocket {
         } else {
             s.set_multicast_ttl_v4(1)?;
             s.set_multicast_loop_v4(false)?;
-            setopt(sock.fd(), libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, &libc::IP_PMTUDISC_DONT)?;
+            setopt(s, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, &libc::IP_PMTUDISC_DONT)?;
         }
         Ok(OspfSocket { sock, ifindex })
     }
@@ -90,13 +91,14 @@ pub struct IsisSocket {
 
 const LLC: [u8; 3] = [0xfe, 0xfe, 0x03];
 
-fn to_link(ifindex: u32, protocol: u16) -> libc::sockaddr_ll {
-    // SAFETY: made of integers.
-    let mut a: libc::sockaddr_ll = unsafe { zeroed() };
-    a.sll_family = libc::AF_PACKET as u16;
-    a.sll_protocol = protocol.to_be();
-    a.sll_ifindex = ifindex as i32;
-    a
+/// `struct packet_mreq`
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct Member {
+    ifindex: u32,
+    kind: u16,
+    len: u16,
+    address: [u8; 8],
 }
 
 impl IsisSocket {
@@ -113,16 +115,11 @@ impl IsisSocket {
             ins(0x06, 0, 0, 0),
         ])?;
         prefer(&s, false);
-        s.bind(&link_addr(to_link(ifindex, libc::ETH_P_ALL as u16)))?;
+        sys::bind(&s, &Link { protocol: libc::ETH_P_ALL as u16, ifindex, ..Link::default() }.into())?;
         for g in groups {
-            let mut m = libc::packet_mreq {
-                mr_ifindex: ifindex as i32,
-                mr_type: libc::PACKET_MR_MULTICAST as u16,
-                mr_alen: 6,
-                mr_address: [0; 8],
-            };
-            m.mr_address[..6].copy_from_slice(g);
-            setopt(s.as_raw_fd(), libc::SOL_PACKET, libc::PACKET_ADD_MEMBERSHIP, &m)?;
+            let mut m = Member { ifindex, kind: libc::PACKET_MR_MULTICAST as u16, len: 6, address: [0; 8] };
+            m.address[..6].copy_from_slice(g);
+            setopt(&s, libc::SOL_PACKET, libc::PACKET_ADD_MEMBERSHIP, &m)?;
         }
         Ok(IsisSocket { s, ifindex })
     }
@@ -134,21 +131,17 @@ impl IsisSocket {
     pub fn send(&self, dst: [u8; 6], pdu: &[u8]) -> io::Result<()> {
         // 802.3 has the length here; frames too long for that use a type instead.
         let len = pdu.len() + LLC.len();
-        let mut a = to_link(self.ifindex, if len <= 1500 { len as u16 } else { 0x8870 });
-        a.sll_halen = 6;
-        a.sll_addr[..6].copy_from_slice(&dst);
-        self.s.send_to_vectored(&[IoSlice::new(&LLC), IoSlice::new(pdu)], &link_addr(a)).map(drop)
+        let mut a = Link { protocol: if len <= 1500 { len as u16 } else { 0x8870 }, ifindex: self.ifindex, len: 6, addr: [0; 8] };
+        a.addr[..6].copy_from_slice(&dst);
+        send(&self.s, &a.into(), &[IoSlice::new(&LLC), IoSlice::new(pdu)], &Control::<0>::default()).map(drop)
     }
 
     /// The next PDU, perhaps followed by padding, and the sender's address.
     pub fn recv<'a>(&self, buf: &'a mut [u8]) -> io::Result<([u8; 6], &'a [u8])> {
-        // SAFETY: the same layout, and only bytes that are initialized are written to it.
-        let raw = unsafe { &mut *(buf as *mut [u8] as *mut [MaybeUninit<u8>]) };
-        let (n, from) = self.s.recv_from(raw)?;
-        // SAFETY: a packet socket gives addresses of this kind, and there is room for one in any case.
-        let a: libc::sockaddr_ll = unsafe { *from.as_ptr().cast() };
+        let (n, from) = receive(&self.s, buf, &mut Control::<0>::default())?;
+        let from = from.to_link().unwrap_or_default().addr;
         match buf[..n].strip_prefix(&LLC) {
-            Some(p) => Ok((a.sll_addr[..6].try_into().unwrap_or_default(), p)),
+            Some(p) => Ok((from[..6].try_into().unwrap_or_default(), p)),
             None => Err(io::ErrorKind::InvalidData.into()),
         }
     }

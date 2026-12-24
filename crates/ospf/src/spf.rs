@@ -668,6 +668,7 @@ impl Engine {
             tag: r.tag,
             src: None,
             mtu: None,
+            learned: None,
         }
     }
 

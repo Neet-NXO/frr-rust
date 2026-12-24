@@ -33,9 +33,36 @@ systemd 单元：`tools/frr.service`。
 | ZAPI、BFD 套接字 | `rib-api`、`bfd-api` 的 trait，经运行目录下的 `rib.sock` 等传输 |
 | ZAPI 的 link state opaque 消息 | `ted-api`：OSPF、IS-IS 发布拓扑，只有使用者（`srte`）才连接 |
 | vtysh 向各守护进程分发命令 | `frr-mgmt` 向各子进程分发，`vtysh` 只是终端 |
-| mgmtd 的候选配置与提交 | `configure private`、`commit`、`commit check`、`commit confirmed 分钟`、`discard` |
+| mgmtd 的候选配置与提交 | `configure transaction`、`show \| compare`、`commit`、`commit check`、`commit confirmed 分钟`、`discard` |
 | frr-reload.py | `configuration reload`、`configuration load replace FILE`、SIGHUP |
 | 配置历史 | `show configuration archive`、`rollback configuration N`（保留 20 份） |
+
+## 修改配置
+
+`configure` 必须带上模式：
+
+| 命令 | 模式 |
+|---|---|
+| `configure transaction` | 事务：改动先收集起来，`commit` 后一起生效，有一条失败就全部不生效。各用户的改动互不可见 |
+| `configure immediately` | 即时：每条语句立即生效，不需要 `commit` |
+| `configure terminal`、`conf t` | 与 `configure immediately` 相同，是 FRR 原有的写法 |
+
+事务模式的命令：
+
+```
+(config)# show | compare          # 当前所在块修改前后的差异；- 为删除，+ 为新增
+(config)# do show | compare       # 全部差异
+(config)# show interface | compare    # 只看以这些词开头的语句
+(config)# commit check            # 只试运行，报告错误，不生效
+(config)# commit                  # 生效
+(config)# commit confirmed 5      # 生效，但 5 分钟内没有再次 commit 就自动回滚；不写数字为 10 分钟
+(config)# discard                 # 放弃收集的改动
+```
+
+- `show | compare` 和 `commit check` 在隔离的进程里试运行，因此显示的是提交后的真实结果：例如 `no neighbor X` 会列出随它一起消失的全部语句。在即时模式或 `configure` 之外，`show | compare` 比较的是运行配置与保存的文件。
+- `commit confirmed` 等待期间，还剩 10、5、2、1 分钟和 30、10 秒时，会在所有已登录的终端上提醒，即使对方停在提示符前；回滚之后也会通知。`commit` 确认，`commit cancel` 立即回滚。管理进程或整个会话断开都不影响到期回滚，因此可以放心修改可能让自己断线的配置。
+- 有未提交的改动时，`end`、`exit` 不会离开配置模式。
+- `commit` 不写入启动配置，仍需执行 `write`。每次提交前后的配置都会归档，见 `show configuration archive`、`rollback configuration N`。
 
 ## 查看配置与分页
 
@@ -50,7 +77,7 @@ systemd 单元：`tools/frr.service`。
 (config)# do show ip route                  # 总是状态命令
 ```
 
-`configure private` 中尚未提交的语句另列在 `To be committed:` 之后。
+事务模式中尚未提交的语句另列在 `To be committed:` 之后。
 
 终端上每输出 50 行暂停：空格下一屏，回车下一行，`a` 全部输出，`q` 结束。`terminal length N` 改变行数，0 为不暂停；单条命令可加 `| more` 或 `| no-more`。`vtysh -c`、管道和脚本不暂停。telnet 用户的默认行数为窗口高度。
 
@@ -175,7 +202,7 @@ Subsystem netconf /usr/bin/vtysh --netconf
 
 ## 只检查，不生效
 
-`configure private` 里的 `commit check`、`configuration check FILE` 和 `frr -C` 另起一个进程，在独立的网络命名空间里运行全部模块并应用这份配置，因此每条语句由真正执行它的代码判断，进程结束后不留痕迹。命名空间里没有真实的接口和邻居，只在运行时才能发现的问题（例如端口被占用）查不出来。
+事务模式里的 `commit check`、`configuration check FILE` 和 `frr -C` 另起一个进程，在独立的网络命名空间里运行全部模块并应用这份配置，因此每条语句由真正执行它的代码判断，进程结束后不留痕迹。命名空间里没有真实的接口和邻居，只在运行时才能发现的问题（例如端口被占用）查不出来。
 
 ## 隔离
 

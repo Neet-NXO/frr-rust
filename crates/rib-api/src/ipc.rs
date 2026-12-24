@@ -17,7 +17,6 @@ use crate::wire::{dial, lock, put_message, read_message, wrong_data, Acceptor, T
 use crate::*;
 use std::io::{self, BufReader, Write};
 use std::net::Shutdown;
-use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -224,8 +223,8 @@ impl Known {
 }
 
 fn hung_up(s: &UnixStream) -> bool {
-    let mut p = libc::pollfd { fd: s.as_raw_fd(), events: 0, revents: 0 };
-    unsafe { libc::poll(&mut p, 1, 0) > 0 && p.revents & libc::POLLHUP != 0 }
+    let mut p = [sys::pollfd { events: 0, ..sys::watch(s, false) }];
+    sys::poll(&mut p, Some(std::time::Duration::ZERO)) > 0 && p[0].revents & libc::POLLHUP != 0
 }
 
 /// Serve the RIB on `listener` until the result is dropped.
@@ -426,6 +425,7 @@ mod tests {
             RibEvent::NextHop(NextHopStatus {
                 vrf: VrfId(0), addr: a("1.1.1.1"), color: 1, reachable: true, connected: false, metric: 20, ifindexes: vec![1, 2], labels: Labels::new(&[3]).unwrap(),
                 nexthops: vec![NextHop::gateway(a("10.0.0.2"))], distance: 110, prefix: Some(p),
+                gateways: vec![a("10.0.0.3")], learned: Some(Learned { from: a("::3"), asn: u32::MAX }),
             }),
             RibEvent::Redistribute { vrf: VrfId(0), routes: vec![RedistributedRoute { prefix: p, proto: Proto::Kernel, route: None }] },
             RibEvent::FibResult { vrf: VrfId(0), installed: vec![p, "::/0".parse().unwrap()], failed: vec![] },

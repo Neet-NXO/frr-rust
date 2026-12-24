@@ -183,8 +183,8 @@ fn ipsec_and_events() {
     let dir = std::env::temp_dir().join(format!("nhrp-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (vici, events) = (dir.join("vici").display().to_string(), dir.join("events").display().to_string());
-    // SAFETY: no other test reads the environment for this.
-    unsafe { std::env::set_var("FRR_VICI_SOCKET", &vici) };
+    // No other test needs it.
+    nhrp::manager::VICI_SOCKET.set(vici.clone()).unwrap();
     let (mut v, mut e) = (Server::new(&vici), Server::new(&events));
     let _h = Host::start(&all[0], MODULES, HUB);
     let conf = SPOKE.replace(" tunnel source", " tunnel protection vici profile dmvpn\n tunnel source");

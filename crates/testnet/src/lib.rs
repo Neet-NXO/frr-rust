@@ -38,7 +38,7 @@ pub fn sh(cmd: &str) -> Result<String, String> {
 /// False, with a note, if tests in namespaces cannot run here. Panics instead
 /// if FRR_TEST_ALL is set.
 pub fn available() -> bool {
-    let ok = unsafe { libc::geteuid() } == 0
+    let ok = rustix::process::geteuid().is_root()
         && sh("ip netns add frrt-probe-$$ && ip netns del frrt-probe-$$").is_ok();
     skip_unless(ok, "network namespaces")
 }
@@ -119,9 +119,9 @@ impl Ns {
     pub fn run<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> T {
         let path = format!("/run/netns/{}", self.name);
         let t = std::thread::spawn(move || {
-            use std::os::fd::AsRawFd;
+            use std::os::fd::AsFd;
             let h = std::fs::File::open(path).unwrap();
-            assert_eq!(unsafe { libc::setns(h.as_raw_fd(), libc::CLONE_NEWNET) }, 0);
+            rustix::thread::move_into_link_name_space(h.as_fd(), Some(rustix::thread::LinkNameSpaceType::Network)).unwrap();
             f()
         });
         t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
@@ -302,9 +302,9 @@ fn inside<T: Send>(ns: &str, f: impl FnOnce() -> T + Send) -> T {
     let path = format!("/run/netns/{ns}");
     std::thread::scope(|s| {
         let t = s.spawn(move || {
-            use std::os::fd::AsRawFd;
+            use std::os::fd::AsFd;
             let h = std::fs::File::open(path).unwrap();
-            assert_eq!(unsafe { libc::setns(h.as_raw_fd(), libc::CLONE_NEWNET) }, 0);
+            rustix::thread::move_into_link_name_space(h.as_fd(), Some(rustix::thread::LinkNameSpaceType::Network)).unwrap();
             f()
         });
         t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))

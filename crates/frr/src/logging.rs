@@ -4,7 +4,7 @@ use crate::host::lock;
 use jiff::{tz::TimeZone, Timestamp};
 use module_api::log::{self, Level};
 use std::collections::VecDeque;
-use std::ffi::CString;
+use nix::syslog::{syslog, Facility, Priority, Severity};
 use std::fmt::Arguments;
 use std::fs::File;
 use std::io::Write;
@@ -25,7 +25,7 @@ pub struct Targets {
     /// Digits of the fraction of a second.
     pub precision: usize,
     pub priority: bool,
-    pub facility: i32,
+    pub facility: Facility,
 }
 
 /// A file, perhaps only for some messages.
@@ -41,7 +41,7 @@ pub struct Target {
 
 impl Default for Targets {
     fn default() -> Targets {
-        Targets { stdout: Some(Level::Info), syslog: None, files: vec![], filters: vec![], precision: 0, priority: false, facility: libc::LOG_DAEMON }
+        Targets { stdout: Some(Level::Info), syslog: None, files: vec![], filters: vec![], precision: 0, priority: false, facility: Facility::LOG_DAEMON }
     }
 }
 
@@ -152,14 +152,13 @@ fn write(l: Level, module: &str, a: Arguments<'_>) {
     }
     if log.to.syslog.is_some_and(|m| l <= m) {
         let p = match l {
-            Level::Error => libc::LOG_ERR,
-            Level::Warn => libc::LOG_WARNING,
-            Level::Info => libc::LOG_INFO,
-            Level::Debug => libc::LOG_DEBUG,
+            Level::Error => Severity::LOG_ERR,
+            Level::Warn => Severity::LOG_WARNING,
+            Level::Info => Severity::LOG_INFO,
+            Level::Debug => Severity::LOG_DEBUG,
         };
-        if let Ok(m) = CString::new(format!("{}: {msg}", module.to_uppercase()).replace('\0', " ")) {
-            unsafe { libc::syslog(p | log.to.facility, c"%s".as_ptr(), m.as_ptr()) };
-        }
+        let m = format!("{}: {msg}", module.to_uppercase()).replace('\0', " ");
+        let _ = syslog(Priority::new(p, log.to.facility), m.as_str());
     }
     if l <= Level::Info {
         if log.recent.len() == BUFFER {

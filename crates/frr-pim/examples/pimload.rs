@@ -10,7 +10,8 @@
 
 use frr_pim::wire::pim::{self, Hello, JoinPrune, JpGroup, JpSource};
 use frr_pim::wire::{checksum, put_ip};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use socket2::{Domain, Socket, Type};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::time::{Duration, Instant};
 
 /// The addresses of one family.
@@ -49,19 +50,17 @@ impl Net {
 }
 
 struct Raw {
-    fd: i32,
+    s: Socket,
     index: u32,
 }
 impl Raw {
     fn open(v6: bool, proto: i32, device: &str, options: &[u8]) -> Raw {
-        let fd = unsafe { libc::socket(if v6 { libc::AF_INET6 } else { libc::AF_INET }, libc::SOCK_RAW, proto) };
-        assert!(fd >= 0, "raw socket: {}", std::io::Error::last_os_error());
+        let s = Socket::new(if v6 { Domain::IPV6 } else { Domain::IPV4 }, Type::RAW, Some(proto.into())).expect("raw socket");
         let set = |level, name, v: &[u8]| {
-            let r = unsafe { libc::setsockopt(fd, level, name, v.as_ptr().cast(), v.len() as u32) };
-            assert_eq!(r, 0, "option {name}: {}", std::io::Error::last_os_error());
+            sys::setopt(&s, level, name, v).unwrap_or_else(|e| panic!("option {name}: {e}"));
         };
         set(libc::SOL_SOCKET, libc::SO_BINDTODEVICE, device.as_bytes());
-        let index = unsafe { libc::if_nametoindex(std::ffi::CString::new(device).unwrap().as_ptr()) };
+        let index = nix::net::if_::if_nametoindex(device).unwrap();
         if v6 {
             set(libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_HOPS, &1i32.to_ne_bytes());
             set(libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_LOOP, &0i32.to_ne_bytes());
@@ -77,20 +76,14 @@ impl Raw {
                 set(libc::IPPROTO_IP, libc::IP_OPTIONS, options);
             }
         }
-        Raw { fd, index }
+        Raw { s, index }
     }
     fn send(&self, to: IpAddr, b: &[u8]) {
-        let n = match to {
-            IpAddr::V4(to) => {
-                let a = libc::sockaddr_in { sin_family: libc::AF_INET as u16, sin_port: 0, sin_addr: libc::in_addr { s_addr: u32::from(to).to_be() }, sin_zero: [0; 8] };
-                unsafe { libc::sendto(self.fd, b.as_ptr().cast(), b.len(), 0, (&raw const a).cast(), size_of_val(&a) as u32) }
-            }
-            IpAddr::V6(to) => {
-                let a = libc::sockaddr_in6 { sin6_family: libc::AF_INET6 as u16, sin6_port: 0, sin6_flowinfo: 0, sin6_addr: libc::in6_addr { s6_addr: to.octets() }, sin6_scope_id: self.index };
-                unsafe { libc::sendto(self.fd, b.as_ptr().cast(), b.len(), 0, (&raw const a).cast(), size_of_val(&a) as u32) }
-            }
+        let to = match to {
+            IpAddr::V4(_) => SocketAddr::new(to, 0),
+            IpAddr::V6(to) => SocketAddrV6::new(to, 0, 0, self.index).into(),
         };
-        assert_eq!(n, b.len() as isize, "send: {}", std::io::Error::last_os_error());
+        assert_eq!(self.s.send_to(b, &to.into()).expect("send"), b.len());
     }
 }
 

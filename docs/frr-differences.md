@@ -94,6 +94,7 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 
 | FRR 10.7.1 的问题 | 这里 | 依据 |
 |---|---|---|
+| MSDP 的 RPF 检查：最近的 AS 中有多个对端时选地址最低的；不看路由由哪个邻居通告 | 按 RFC 3618 第 10.1.3 节的规则 (i) 至 (iv)：选地址最高的；通告该路由的 BGP 邻居也算 | 源码、单元测试 |
 | mtrace 只能应答直连网段上的查询者 | 应答能经过多跳返回 | 系统测试 |
 | MLDv2 报告较多，或大量成员同时离开时丢失报文 | 不丢失 | `crates/frr-pim/README.md` 的性能测试 |
 | 若干 `show` 命令（如 `show ip pim interface detail`）使 pimd 崩溃 | 正常输出 | 混合组网 |
@@ -128,6 +129,7 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 - `hostname` 同时修改系统的主机名和 `/etc/hostname`。
 - `show ip route` 不列出系统或管理员自己的路由，只在末尾提示数量；它们仍参与选路、下一跳解析和 `redistribute kernel`。用 `show ip route kernel` 或指定地址、前缀查看。
 - SNMP 只能读取。
+- `configure` 必须带上模式，单独输入会被拒绝。`configure terminal`（`conf t`）与 FRR 相同，每条语句立即生效；`configure transaction` 收集改动，`commit` 后生效。见 [修改配置](../crates/frr/README.md#修改配置)。
 - 命令行默认分页，配置模式的 `show` 可以按层级查看，见 [frr 的说明](../crates/frr/README.md#查看配置与分页)。
 
 ### BGP
@@ -147,7 +149,7 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 
 ### 其他协议
 
-- **PIM**：MSDP 的 RPF 检查使用去往 RP 的路由的网关，FRR 使用 BGP 未解析的下一跳。Auto-RP 的宣告和发现从每个 PIM 接口发出。只在链路内有效的 MLD 组不转发也不显示。IPv6 PIM 支持 BFD（`ipv6 pim bfd`），FRR 没有。计数器和虚接口编号不同，直连源的表项带 T 标志。没有 mlagd，MLAG 命令只保存配置。
+- **PIM**：Auto-RP 的宣告和发现从每个 PIM 接口发出。只在链路内有效的 MLD 组不转发也不显示。IPv6 PIM 支持 BFD（`ipv6 pim bfd`），FRR 没有。计数器和虚接口编号不同，直连源的表项带 T 标志。没有 mlagd，MLAG 命令只保存配置。
 - **NHRP**：绑定的 MTU 作为内核路由的 metric；只装入前缀的路由，不像 FRR 那样再装一条到所查询地址的路由。
 - **Babel**：运行中可以修改过滤器，重新允许的路由会立即请求；`show babel parameters` 显示这里的设置。
 - **SR policy**：`pce-config`、`pce` 的修改立即作用于已有会话；本地端口任意，本地地址取自接口（FRR 用端口 4189 和路由器 ID）；不为等待 IPv6 地址而推迟连接；服务器找不到的路径以“无路由”状态委托出去；`pce-config default` 这个名字保留给默认值；`show pathd ted database` 的排版不同。
@@ -181,13 +183,13 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 
 `tools/commands.py` 从编译好的 FRR 源码中取出全部命令逐条试验。2119 种配置语句中有 83 条不认识，执行时报错，不会假装接受：
 
-- **内部接口**：VNC（`vnc ...`、`rfp ...`）、`mgmt ...`。配置与提交在这里用 `configure private`、NETCONF 或 gRPC。
+- **内部接口**：VNC（`vnc ...`、`rfp ...`）、`mgmt ...`。配置与提交在这里用 `configure transaction`、NETCONF 或 gRPC。
 - **内部队列的参数**：`zebra work-queue`、`zapi-packets`、`dplane limit`、`route-map delay-timer`、`kernel netlink batch-tx-buf`、`nexthop kernel enable`、`nexthop proto only`、`nexthop-group keep`、`fpm use-*`。这里没有对应的机制。
 - **待补**：
   - EVPN：默认 VRF 的 `vni`；`evpn mh` 的 `mac-holdtime`、`neigh-holdtime`、`startup-delay`、`redirect-off`、`bypass`
   - 路由：`nexthop-group` 的 `resilient` 与 `backup-group`；`ipv6 route ... from`；`ip import-table ... mrib`；`ip mroute ... bfd`
   - MPLS：`mpls fec nexthop-resolution`、`mpls label bind`
-  - 协议：PIM 的 MLAG、MSDP 的 RPF 规则 (iv)（RFC 3618）、IS-IS 的 `mpls-te inter-as`、OSPF 的 `bfd ... quick`
+  - 协议：PIM 的 MLAG、IS-IS 的 `mpls-te inter-as`、OSPF 的 `bfd ... quick`
   - 日志：`log monitor`、`log unique-id`
 - **需要转发硬件**：策略路由的 `match ecn|pcp|vlan` 和改写报文的 `set ...`，Linux 的策略路由规则没有对应的功能。
 

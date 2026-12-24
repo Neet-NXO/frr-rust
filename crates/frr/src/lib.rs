@@ -14,6 +14,7 @@ pub mod guard;
 pub mod host;
 pub mod hostname;
 pub mod logging;
+pub mod notices;
 pub mod pager;
 pub mod password;
 pub mod remote;

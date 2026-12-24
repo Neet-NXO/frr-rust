@@ -1,7 +1,8 @@
 //! The command line for telnet (`frr -P`), as FRR's daemons have it: with a
 //! password, two levels of rights, and pauses in long output.
 
-use crate::edit::Editor;
+use crate::edit::{Editor, Key};
+use crate::notices::Notices;
 use crate::host::Host;
 use crate::pager::{self, Pager};
 use crate::password;
@@ -13,7 +14,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// zebra to mgmtd. All give the same command line here.
 const DAEMONS: std::ops::RangeInclusive<u16> = 2601..=2623;
@@ -136,9 +137,29 @@ struct Input {
     s: BufReader<TcpStream>,
     height: Option<usize>,
     cr: bool,
+    /// How long to wait for the user.
+    timeout: Option<Duration>,
 }
 
 impl Input {
+    /// The next byte, or a notice if one comes first.
+    fn key(&mut self, notices: &Notices, enabled: bool) -> io::Result<Option<Key>> {
+        let end = self.timeout.map(|t| Instant::now() + t);
+        while self.s.buffer().is_empty() {
+            let mut fds = [sys::watch(self.s.get_ref(), false), sys::watch(&notices.wake, false)];
+            if sys::poll(&mut fds, end.map(|e| e.saturating_duration_since(Instant::now()))) == 0 && end.is_some_and(|e| e <= Instant::now()) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            if let Some(n) = notices.pop().filter(|_| enabled) {
+                return Ok(Some(Key::Notice(n)));
+            }
+            if fds[0].revents != 0 {
+                break;
+            }
+        }
+        Ok(self.byte()?.map(Key::Byte))
+    }
+
     fn raw(&mut self) -> io::Result<Option<u8>> {
         let mut b = [0];
         Ok((self.s.read(&mut b)? == 1).then_some(b[0]))
@@ -263,7 +284,7 @@ fn client(s: TcpStream, host: Arc<Host>) -> io::Result<()> {
     s.set_read_timeout(Some(LOGIN))?;
     let mut out = Output(BufWriter::with_capacity(1 << 14, s.try_clone()?));
     out.0.write_all(&HELLO)?;
-    let input = RefCell::new(Input { s: BufReader::new(s.try_clone()?), height: None, cr: false });
+    let input = RefCell::new(Input { s: BufReader::new(s.try_clone()?), height: None, cr: false, timeout: set.timeout });
     if set.login {
         let Some(p) = &set.password else {
             // The other side has something to say too; without reading it, closing would lose this.
@@ -297,13 +318,16 @@ fn client(s: TcpStream, host: Arc<Host>) -> io::Result<()> {
 
 fn converse(input: &RefCell<Input>, out: &mut Output, host: Arc<Host>) -> io::Result<()> {
     let session = RefCell::new(Session::new(host.clone()));
+    let notices = host.listen()?;
+    session.borrow_mut().interactive = true;
     let set = Settings::read(&host.core_config());
     session.borrow_mut().level = if set.advanced && set.enable.is_none() { Level::Enabled } else { Level::View };
     let mut length: Option<usize> = None;
     let mut editor = Editor::default();
     while !session.borrow().closed {
         let prompt = session.borrow().prompt();
-        let line = editor.read(&prompt, &mut || input.borrow_mut().byte(), out, &mut |b| Ok(session.borrow_mut().complete(b)))?;
+        let enabled = session.borrow().level == Level::Enabled;
+        let line = editor.read(&prompt, &mut || input.borrow_mut().key(&notices, enabled), out, &mut |b| Ok(session.borrow_mut().complete(b)))?;
         let Some(line) = line else { break };
         let set = Settings::read(&host.core_config());
         let mut session = session.borrow_mut();
@@ -341,6 +365,9 @@ fn converse(input: &RefCell<Input>, out: &mut Output, host: Arc<Host>) -> io::Re
         let quit = p.quit;
         if !quit {
             r?;
+        }
+        if let Some(r) = session.reminder(&line) {
+            writeln!(out, "{r}")?;
         }
         out.flush()?;
     }

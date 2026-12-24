@@ -22,7 +22,7 @@ fn ip_ok(args: &str) -> bool {
 
 /// Move this thread to a new network namespace. False: skip the test.
 fn isolate() -> bool {
-    if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+    if nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).is_err() {
         assert!(std::env::var_os("ZEBRA_TEST_ALL").is_none(), "cannot create a network namespace");
         eprintln!("skipped: needs root");
         return false;
@@ -570,7 +570,7 @@ impl Ns {
         let mut ns = Ns { tx, tid: 0 };
         ns.tid = ns.run(|| {
             assert!(isolate());
-            unsafe { libc::gettid() }
+            nix::unistd::gettid().as_raw()
         });
         ns
     }
@@ -590,40 +590,17 @@ impl Ns {
 }
 
 fn udp(bind: &str, vrf: Option<&str>) -> std::net::UdpSocket {
-    use std::os::fd::AsRawFd;
     // Bound to a device first, or the address may not be found.
     let v6 = bind.starts_with('[');
     let s = std::net::UdpSocket::bind(if v6 { "[::]:0" } else { "0.0.0.0:0" }).unwrap();
     let _ = &s;
     if let Some(v) = vrf {
-        let s2 = unsafe {
-            use std::os::fd::FromRawFd;
-            let fd = libc::socket(if v6 { libc::AF_INET6 } else { libc::AF_INET }, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
-            std::net::UdpSocket::from_raw_fd(fd)
-        };
-        let r = unsafe { libc::setsockopt(s2.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BINDTODEVICE, v.as_ptr() as *const _, v.len() as u32) };
-        assert_eq!(r, 0, "bind to {v}");
+        use socket2::{Domain, Socket, Type};
+        let s2 = Socket::new(if v6 { Domain::IPV6 } else { Domain::IPV4 }, Type::DGRAM, None).unwrap();
+        s2.bind_device(Some(v.as_bytes())).unwrap_or_else(|e| panic!("bind to {v}: {e}"));
         let a: std::net::SocketAddr = bind.parse().unwrap();
-        let r = unsafe {
-            match a {
-                std::net::SocketAddr::V4(a) => {
-                    let sa = libc::sockaddr_in {
-                        sin_family: libc::AF_INET as u16, sin_port: a.port().to_be(),
-                        sin_addr: libc::in_addr { s_addr: u32::from(*a.ip()).to_be() }, sin_zero: [0; 8],
-                    };
-                    libc::bind(s2.as_raw_fd(), &sa as *const _ as *const _, 16)
-                }
-                std::net::SocketAddr::V6(a) => {
-                    let mut sa: libc::sockaddr_in6 = std::mem::zeroed();
-                    sa.sin6_family = libc::AF_INET6 as u16;
-                    sa.sin6_port = a.port().to_be();
-                    sa.sin6_addr.s6_addr = a.ip().octets();
-                    libc::bind(s2.as_raw_fd(), &sa as *const _ as *const _, 28)
-                }
-            }
-        };
-        assert_eq!(r, 0, "bind to {bind}: {}", std::io::Error::last_os_error());
-        return s2;
+        s2.bind(&a.into()).unwrap_or_else(|e| panic!("bind to {bind}: {e}"));
+        return s2.into();
     }
     drop(s);
     std::net::UdpSocket::bind(bind).unwrap()
@@ -740,8 +717,7 @@ fn mpls_vpn() {
 }
 
 fn net_index(name: &str) -> u32 {
-    let n = std::ffi::CString::new(name).unwrap();
-    unsafe { libc::if_nametoindex(n.as_ptr()) }
+    nix::net::if_::if_nametoindex(name).unwrap_or(0)
 }
 
 fn client(h: &Handle, proto: Proto) -> (Box<dyn RibClient>, Receiver<RibEvent>) {
@@ -1284,16 +1260,10 @@ fn evpn_multihoming() {
 }
 
 fn raw_frame(dev: &str, f: &[u8]) {
-    unsafe {
-        let fd = libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0);
-        let mut a: libc::sockaddr_ll = std::mem::zeroed();
-        a.sll_family = libc::AF_PACKET as u16;
-        a.sll_ifindex = net_index(dev) as i32;
-        a.sll_halen = 6;
-        let n = libc::sendto(fd, f.as_ptr() as *const _, f.len(), 0, &a as *const _ as *const _, std::mem::size_of_val(&a) as u32);
-        assert_eq!(n, f.len() as isize);
-        libc::close(fd);
-    }
+    use sys::message::{send, Control};
+    let s = socket2::Socket::new(socket2::Domain::PACKET, socket2::Type::RAW, None).unwrap();
+    let to = sys::Link { ifindex: net_index(dev), len: 6, ..Default::default() };
+    assert_eq!(send(&s, &to.into(), &[std::io::IoSlice::new(f)], &Control::<0>::default()).unwrap(), f.len());
 }
 
 /// An L3VPN over SRv6, with micro-segments on one side and a transit segment.
