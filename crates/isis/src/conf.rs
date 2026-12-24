@@ -227,6 +227,8 @@ pub struct Conf {
     pub te_router: Option<Ipv4Addr>,
     pub te_router6: Option<Ipv6Addr>,
     pub te_export: bool,
+    /// Announce links to other systems at these levels. 0: at the highest one we have.
+    pub te_inter_as: Option<u8>,
     /// `distribute link-state`
     pub te_give: bool,
     pub sr: SrConf,
@@ -258,7 +260,7 @@ impl Conf {
             gen_interval: PerLevel::both(None), refresh: PerLevel::both(900), lifetime: PerLevel::both(1200), spf_interval: PerLevel::both(1),
             ietf: None, auth: Default::default(), passive_only: false, purge_originator: false, zero_groups: false, asla_legacy: false,
             log_adj: false, log_drops: false, redist: BTreeMap::new(), default_info: BTreeMap::new(), topologies: BTreeMap::new(), te: false,
-            te_router: None, te_router6: None, te_export: false, te_give: false,
+            te_router: None, te_router6: None, te_export: false, te_inter_as: None, te_give: false,
             sr: SrConf { srgb: (16000, 23999), srlb: (15000, 15999), ..Default::default() },
             srv6: None, flex: BTreeMap::new(), lfa: Default::default(), spf_priority: Default::default(), ldp_sync: false, ldp_holddown: 0,
             tier: None, csnp_delay: None, ifs: BTreeMap::new(), filters: Arc::default(), affinity: BTreeMap::new(),
@@ -277,7 +279,7 @@ pub static SCHEMA: Schema = Schema {
     single: &[
         "ip router isis", "ipv6 router isis", "ip router openfabric", "ipv6 router openfabric", "is-type", "metric-style", "lsp-mtu",
         "area-password", "domain-password", "lsp-gen-interval", "lsp-refresh-interval", "max-lsp-lifetime", "lsp-timers", "spf-interval",
-        "spf-delay-ietf", "spf prefix-priority %", "set-overload-bit on-startup", "mpls-te router-address", "mpls-te router-address ipv6",
+        "spf-delay-ietf", "spf prefix-priority %", "set-overload-bit on-startup", "mpls-te router-address", "mpls-te router-address ipv6", "mpls-te inter-as",
         "mpls ldp-sync holddown", "segment-routing global-block", "segment-routing node-msd", "segment-routing prefix %",
         "segment-routing prefix % algorithm %", "fast-reroute priority-limit", "fast-reroute lfa tiebreaker % index %",
         "fast-reroute remote-lfa prefix-list", "topology %", "fabric-tier", "triggered-csnp-delay", "locator", "interface",
@@ -606,7 +608,15 @@ fn router_line(c: &mut Conf, n: &Node) -> R {
         ["mpls-te", "export"] => c.te_export = true,
         ["mpls-te", "router-address", a] => c.te_router = Some(a.parse().map_err(|_| "expected A.B.C.D")?),
         ["mpls-te", "router-address", "ipv6", a] => c.te_router6 = Some(a.parse().map_err(|_| "expected X:X::X:X")?),
-        ["mpls-te", "inter-as", ..] => return Err("not supported".into()),
+        ["mpls-te", "inter-as", r @ ..] => {
+            c.te_inter_as = Some(match r {
+                [] => 0,
+                ["level-1"] => L1,
+                ["level-1-2"] => L12,
+                ["level-2-only"] => L2,
+                _ => return Err(UNKNOWN.into()),
+            });
+        }
         ["mpls", "ldp-sync"] => c.ldp_sync = true,
         ["mpls", "ldp-sync", "holddown", n] => c.ldp_holddown = num(Some(n), 0, 10000)?,
         ["segment-routing", "on"] => c.sr.on = true,

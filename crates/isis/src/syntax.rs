@@ -100,6 +100,7 @@ pub const ISIS: &[Command] = &[
     r("mpls-te on", "Traffic engineering"),
     r("mpls-te router-address A.B.C.D", "Address of this router"),
     r("mpls-te router-address ipv6 X:X::X:X", "IPv6 address of this router"),
+    r("mpls-te inter-as [<level-1|level-1-2|level-2-only>]", "Announce links to routers in another AS (`neighbor` in `link-params`) in the area, the whole domain, or level 2"),
     r("mpls-te export", "Offer the database to other protocols"),
     r("mpls ldp-sync", "Avoid interfaces until LDP is ready"),
     r("mpls ldp-sync holddown (0-10000)", "Seconds to wait for LDP"),
