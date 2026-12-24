@@ -408,6 +408,24 @@ fn small_things() {
     assert!(!s.contains("STATIC"), "{s}");
 }
 
+/// `ip import-table N mrib`: the way to an RP is another one for multicast.
+#[test]
+fn multicast_routes_from_a_table() {
+    if !ready() {
+        return;
+    }
+    let l = line();
+    let r = Router::start(O, &l.ns[1], &format!("{}router pim\n rp 10.255.0.1\nexit\n", if_conf(false, "")));
+    let way = |table: &str| r.show("show ip pim nexthop").lines().find(|l| l.contains(table)).map_or(String::new(), String::from);
+    eventually("followed", 20, || way("URIB").contains("10.0.12.1"));
+    l.ns[1].sh("ip route add 10.255.0.0/24 via 10.0.23.3 table 100");
+    r.conf("ip import-table 100 mrib\n");
+    eventually("for multicast", 20, || way("MRIB").contains("10.0.23.3"));
+    assert!(way("URIB").contains("10.0.12.1"));
+    l.ns[1].sh("ip route del 10.255.0.0/24 table 100");
+    eventually("no longer", 20, || way("MRIB").is_empty());
+}
+
 /// A neighbor is gone when BFD says so, and only what the filters permit can be joined.
 #[test]
 fn bfd_and_filters() {

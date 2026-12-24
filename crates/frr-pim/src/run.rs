@@ -305,7 +305,7 @@ impl<const V6: bool> Protocol for Pim<V6> {
 
     fn new(ctx: Context, me: Handle<Input>) -> io::Result<Self> {
         let rib = ctx.connect_rib(Proto::SrTe, me.rib_sink()).map_err(io::Error::other)?;
-        rib.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, vxlan_groups: !V6, ..Default::default() }).map_err(io::Error::other)?;
+        rib.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, vxlan_groups: !V6, multicast_table: true, ..Default::default() }).map_err(io::Error::other)?;
         let h = me.clone();
         let bfd = ctx.services().watch::<dyn Bfd>(move |b| {
             h.send(Input::Bfd(b));
@@ -358,6 +358,29 @@ impl<const V6: bool> Protocol for Pim<V6> {
                     v.e.advance(t);
                 }
                 self.sync_vxlan();
+            }
+            RibEvent::MulticastTable(on) => {
+                let on = on[V6 as usize];
+                if self.shared.multicast.replace(on) == on {
+                    return;
+                }
+                let shared = self.shared.clone();
+                if let Some(v) = self.vrf_by_id(VrfId::DEFAULT) {
+                    v.e.tracked().filter(|t| !crate::engine::is_link_local(t.0)).for_each(|t| shared.follow_multicast(*t.0, on));
+                    if !on {
+                        v.e.advance(t);
+                        v.e.no_multicast_routes();
+                        v.e.settle();
+                    }
+                }
+            }
+            RibEvent::NextHop(n) if n.vrf == VrfId::MULTICAST => {
+                let on = self.shared.multicast.get();
+                if let Some(v) = self.vrf_by_id(VrfId::DEFAULT).filter(|_| on) {
+                    v.e.advance(t);
+                    v.e.multicast_route(n.addr, route_of(&n));
+                    v.e.settle();
+                }
             }
             RibEvent::NextHop(n) => {
                 if let Some(v) = self.vrf_by_id(n.vrf) {

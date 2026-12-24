@@ -100,7 +100,7 @@ impl Server {
                 "explicit-null" => if gw.is_ipv4() { 0 } else { 2 },
                 l => label(l)?,
             };
-            if !self.pool.reserve(STATIC, input, 1) {
+            if self.conf.bindings.values().any(|b| *b == input) || !self.pool.reserve(STATIC, input, 1) {
                 return Err(format!("label {input} is in use").into());
             }
             self.conf.lsps.insert((input, gw), out);

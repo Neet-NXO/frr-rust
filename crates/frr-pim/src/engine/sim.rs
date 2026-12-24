@@ -1204,6 +1204,25 @@ fn routes_for_multicast_only() {
     set(&mut n, &|c| c.mrib.clear());
     assert_eq!(used(&n), None);
     set(&mut n, &|c| c.rpf_modes.clear());
+    assert_eq!(used(&n), Some(uni.clone()));
+    // From a table of the RIB; the longer prefix wins, then the lower distance.
+    let ifindex = |n: &Net, name: &str| n.r[1].e.links.values().find(|l| l.name == name).unwrap().ifindex;
+    let import = |n: &mut Net, by: &str, prefix_len, distance| {
+        let r = Route { nexthops: vec![NextHop { gateway: None, ifindex: ifindex(n, by) }], prefix_len, distance, ..Route::default() };
+        n.r[1].e.multicast_route(s, r);
+        n.r[1].e.settle();
+        n.exchange();
+    };
+    import(&mut n, other, 8, 15);
+    assert_eq!(used(&n).as_deref(), Some(other));
+    let uni_hop = |d: u8| BTreeMap::from([(MribHop::Interface(uni.clone()), (d, 0))]);
+    set(&mut n, &|c| drop(c.mrib.insert("10.0.0.0/16".parse().unwrap(), uni_hop(100))));
+    assert_eq!(used(&n), Some(uni.clone()));
+    import(&mut n, other, 16, 15);
+    assert_eq!(used(&n).as_deref(), Some(other));
+    n.r[1].e.no_multicast_routes();
+    n.r[1].e.settle();
+    n.exchange();
     assert_eq!(used(&n), Some(uni));
 }
 
