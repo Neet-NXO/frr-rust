@@ -34,6 +34,7 @@ systemd 单元：`tools/frr.service`。
 | pim、pim6 | `router pim`、`router pim6`，或接口的 `ip pim`、`ip igmp`、`ipv6 pim`、`ipv6 mld`，以及组播静态路由、组播边界 |
 | ldp | `mpls ldp`、`l2vpn` |
 | vrrp | 接口的 `vrrp N ...`、`vrrp autoconfigure` |
+| mlag | `mlag`；只有接口的 `mlag id N` 时不运行 |
 | nhrp | 接口的 `ip nhrp`、`ipv6 nhrp` |
 | srte | `segment-routing` 下的 `traffic-eng` |
 | bfd | `bfd` 下的 `peer`、`sbfd`；或正在运行的协议、静态路由的语句里用到 `bfd` |

@@ -103,7 +103,7 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 | 若干 `show` 命令（如 `show ip pim interface detail`）使 pimd 崩溃 | 正常输出 | 混合组网 |
 | `show running-config` 写出的 `msdp timers` 两个参数颠倒，重新载入后数值互换 | 顺序正确 | 源码 |
 | `show ip pim interface` 的源数量总是 0；若干命令的 `json` 选项没有效果 | 正确 | 源码 |
-| MLAG：连不上守护进程时，`active-active` 接口上两台路由器都转发，主机收到两份 | 由指定路由器（DR）转发 | 源码；系统测试 |
+| MLAG：没有 clagd 时，`active-active` 接口上两台路由器都转发，主机收到两份 | 由指定路由器（DR）转发 | 源码；系统测试 |
 | MLAG：对端断开后，主路由器仍不把继承自 (*,G) 的共享接口放进 (S,G)；(S,G) 与 (*,G) 的选举结果不同时两台都不转发 | 只看该表项自己的选举结果 | 源码；模拟网络 |
 
 ### NHRP、Babel、SR policy
@@ -159,7 +159,8 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 ### 其他协议
 
 - **日志**：`log unique-id` 默认关闭（FRR 默认打开），编号也与 FRR 的不同。没有错误类别，因此没有 `log error-category` 这条命令。`log monitor 级别` 决定 `terminal monitor` 显示哪些消息；FRR 接受这条语句但不起作用，总是全部显示。
-- **PIM**：Auto-RP 的宣告和发现从每个 PIM 接口发出。只在链路内有效的 MLD 组不转发也不显示。IPv6 PIM 支持 BFD（`ipv6 pim bfd`），FRR 没有。计数器和虚接口编号不同，直连源的表项带 T 标志。MLAG 与 FRR 一样依赖外部守护进程（Cumulus 的 `clagd`，套接字 `/var/run/clag-zebra.socket`），接口和消息相同；`show ip pim mlag` 里没有守护进程时为空。
+- **PIM**：Auto-RP 的宣告和发现从每个 PIM 接口发出。只在链路内有效的 MLD 组不转发也不显示。IPv6 PIM 支持 BFD（`ipv6 pim bfd`），FRR 没有。计数器和虚接口编号不同，直连源的表项带 T 标志。
+- **MLAG**：由本程序的 `mlag` 进程实现（[说明](../crates/mlag/README.md)），配置写在 `mlag` 和接口的 `mlag id N` 里，两台路由器之间用自己的协议。FRR 本身没有这部分，只能连接 Cumulus 的外部程序 `clagd`，而且消息里只有 IPv4；这里不连接 `clagd`，也不能与它配对。`ipv6 pim active-active` 有效，另有 `show ipv6 pim mlag ...`。
 - **NHRP**：绑定的 MTU 作为内核路由的 metric；只装入前缀的路由，不像 FRR 那样再装一条到所查询地址的路由。
 - **Babel**：运行中可以修改过滤器，重新允许的路由会立即请求；`show babel parameters` 显示这里的设置。
 - **SR policy**：`pce-config`、`pce` 的修改立即作用于已有会话；本地端口任意，本地地址取自接口（FRR 用端口 4189 和路由器 ID）；不为等待 IPv6 地址而推迟连接；服务器找不到的路径以“无路由”状态委托出去；`pce-config default` 这个名字保留给默认值；`show pathd ted database` 的排版不同。
