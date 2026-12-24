@@ -1,5 +1,6 @@
 //! Advertisements, and what tells the hosts of a new master.
 
+use etherparse::{ArpHardwareId, ArpOperation, ArpPacket, EtherType, PacketBuilder};
 use proto_rt::wire::{checksum, pseudo4, pseudo6, Rd, Wr};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -99,32 +100,20 @@ impl Advert {
 /// ARP request or an unsolicited neighbor advertisement.
 pub fn announcement(mac: Mac, a: IpAddr) -> Vec<u8> {
     let mut o = vec![];
-    match a {
+    let r = match a {
         IpAddr::V4(a) => {
-            o.extend([0xff; 6]);
-            o.extend(mac);
-            o.p16(0x0806).p16(1).p16(0x0800).p8(6).p8(4).p16(1);
-            o.extend(mac);
-            o.extend(a.octets());
-            o.extend([0xff; 6]);
-            o.extend(a.octets());
+            let (all, ip) = ([0xff; 6], a.octets());
+            let arp = ArpPacket::new(ArpHardwareId::ETHERNET, EtherType::IPV4, ArpOperation::REQUEST, &mac, &ip, &all, &ip);
+            PacketBuilder::ethernet2(mac, all).arp(arp.expect("lengths that fit")).write(&mut o)
         }
         IpAddr::V6(a) => {
-            // From a router, overriding what is known.
-            let mut na = vec![136, 0, 0, 0, 0xa0, 0, 0, 0];
-            na.extend(a.octets());
-            na.extend([2, 1]);
-            na.extend(mac);
-            let c = checksum(&[&pseudo6(a, ALL_NODES, na.len() as u32, 58), &na]);
-            na[2..4].copy_from_slice(&c.to_be_bytes());
-            o.extend([0x33, 0x33, 0, 0, 0, 1]);
-            o.extend(mac);
-            o.p16(0x86dd).p32(6 << 28).p16(na.len() as u16).p8(58).p8(255);
-            o.extend(a.octets());
-            o.extend(ALL_NODES.octets());
-            o.extend(na);
+            // From a router, overriding what is known. The option: its link-layer address.
+            let body = [&a.octets()[..], &[2, 1], &mac].concat();
+            let p = PacketBuilder::ethernet2(mac, [0x33, 0x33, 0, 0, 0, 1]).ipv6(a.octets(), ALL_NODES.octets(), 255);
+            p.icmpv6_raw(136, 0, [0xa0, 0, 0, 0]).write(&mut o, &body)
         }
-    }
+    };
+    r.expect("small, and written to memory");
     o
 }
 

@@ -9,6 +9,7 @@ use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
+use lexopt::prelude::*;
 use std::process::ExitCode;
 
 /// The process that speaks NETCONF and gRPC.
@@ -64,7 +65,15 @@ pub struct Args {
     child: Option<String>,
 }
 
-fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
+fn text(e: lexopt::Error) -> String {
+    e.to_string()
+}
+
+fn value(p: &mut lexopt::Parser) -> Result<String, String> {
+    p.value().and_then(|v| v.string()).map_err(text)
+}
+
+fn parse(args: Vec<String>) -> Result<Args, String> {
     let mut a = Args {
         config: "/etc/frr/frr.conf".into(),
         state_dir: "/var/lib/frr".into(),
@@ -84,29 +93,29 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     };
     let (mut socket, mut run_dir) = (None, None);
     let (mut ports, mut addr) = (vec![], IpAddr::from([127, 0, 0, 1]));
-    while let Some(o) = it.next() {
-        let mut v = || it.next().ok_or(format!("{o} needs a value"));
-        match o.as_str() {
-            "-f" => a.config = v()?.into(),
-            "-s" => socket = Some(PathBuf::from(v()?)),
-            "-R" => run_dir = Some(PathBuf::from(v()?)),
-            "-d" => a.state_dir = v()?.into(),
-            "-g" => a.graceful = v()?.parse().map_err(|_| "-g needs a number of seconds")?,
-            "-r" => a.retain = true,
-            "-x" => a.without.push(v()?),
-            "-P" => ports = telnet::ports(&v()?)?,
-            "-A" => addr = v()?.parse().map_err(|_| "-A needs an IP address")?,
-            "-M" => match v()?.as_str() {
+    let mut p = lexopt::Parser::from_args(args);
+    while let Some(o) = p.next().map_err(text)? {
+        match o {
+            Short('f') => a.config = value(&mut p)?.into(),
+            Short('s') => socket = Some(PathBuf::from(value(&mut p)?)),
+            Short('R') => run_dir = Some(PathBuf::from(value(&mut p)?)),
+            Short('d') => a.state_dir = value(&mut p)?.into(),
+            Short('g') => a.graceful = value(&mut p)?.parse().map_err(|_| "-g needs a number of seconds")?,
+            Short('r') => a.retain = true,
+            Short('x') => a.without.push(value(&mut p)?),
+            Short('P') => ports = telnet::ports(&value(&mut p)?)?,
+            Short('A') => addr = value(&mut p)?.parse().map_err(|_| "-A needs an IP address")?,
+            Short('M') => match value(&mut p)?.as_str() {
                 "netconf" => a.netconf = true,
                 w if w.starts_with("ospfapi") => a.ospf_api = Some(address(w, "ospfapi", 2607)?),
                 w => a.grpc = Some(address(w, "grpc", 50051)?),
             },
-            "-l" => a.list = true,
-            "-C" | "--dryrun" => a.check = true,
-            "--check" => a.check_child = true,
-            "--child" => a.child = Some(v()?),
-            "-h" | "--help" => return Err(String::new()),
-            _ => return Err(format!("unknown option {o}")),
+            Short('l') => a.list = true,
+            Short('C') | Long("dryrun") => a.check = true,
+            Long("check") => a.check_child = true,
+            Long("child") => a.child = Some(value(&mut p)?),
+            Short('h') | Long("help") => return Err(String::new()),
+            o => return Err(text(o.unexpected())),
         }
     }
     a.telnet = ports.into_iter().map(|p| SocketAddr::new(addr, p)).collect();
@@ -136,7 +145,7 @@ fn address(w: &str, name: &str, port: u16) -> Result<SocketAddr, String> {
 
 /// The whole program. `modules` in the order in which they start, `core` first.
 pub fn main(modules: impl Fn(&Args) -> Vec<Box<dyn Module>>, services: &'static [ServiceDef]) -> ExitCode {
-    let a = match parse(std::env::args().skip(1)) {
+    let a = match parse(std::env::args().skip(1).collect()) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{}{USAGE}", if e.is_empty() { e.clone() } else { format!("frr: {e}\n\n") });
@@ -318,19 +327,19 @@ mod tests {
     #[test]
     fn directories() {
         let p = |a: &str| {
-            let a = parse(a.split_whitespace().map(str::to_string)).unwrap();
+            let a = parse(a.split_whitespace().map(str::to_string).collect()).unwrap();
             (a.socket.display().to_string(), a.run_dir.display().to_string())
         };
         assert_eq!(p(""), ("/run/frr/vtysh.sock".into(), "/run/frr".into()));
         assert_eq!(p("-s /tmp/a.sock"), ("/tmp/a.sock".into(), "/tmp/a.d".into()));
         assert_eq!(p("-R /x"), ("/x/vtysh.sock".into(), "/x".into()));
         assert_eq!(p("-R /x -s /y"), ("/y".into(), "/x".into()));
-        let t = |a: &str| parse(a.split(' ').map(str::to_string)).map(|a| a.telnet);
+        let t = |a: &str| parse(a.split(' ').map(str::to_string).collect()).map(|a| a.telnet);
         assert_eq!(t("-P 2601,2605 -A ::1").unwrap(), ["[::1]:2601".parse().unwrap(), "[::1]:2605".parse().unwrap()]);
         assert!(t("-P frr").unwrap().contains(&"127.0.0.1:2605".parse().unwrap()));
-        let m = |a: &str| parse(a.split(' ').map(str::to_string)).map(|a| (a.netconf, a.grpc.map(|a| a.to_string())));
+        let m = |a: &str| parse(a.split(' ').map(str::to_string).collect()).map(|a| (a.netconf, a.grpc.map(|a| a.to_string())));
         assert_eq!(m("-M netconf -M grpc").unwrap(), (true, Some("127.0.0.1:50051".into())));
-        let o = |a: &str| parse(a.split(' ').map(str::to_string)).map(|a| a.ospf_api.map(|a| a.to_string()));
+        let o = |a: &str| parse(a.split(' ').map(str::to_string).collect()).map(|a| a.ospf_api.map(|a| a.to_string()));
         assert_eq!(o("-M ospfapi").unwrap(), Some("127.0.0.1:2607".into()));
         assert_eq!(o("-M ospfapi:10.0.0.1:99").unwrap(), Some("10.0.0.1:99".into()));
         assert!(o("-M ospfapi:x").is_err() && o("-M ospfapix").is_err());
@@ -338,6 +347,6 @@ mod tests {
         assert_eq!(m("-M grpc:[::1]:99").unwrap(), (false, Some("[::1]:99".into())));
         assert!(m("-M grpc:0").is_err() && m("-M x").is_err() && m("-M grpcx").is_err());
         assert!(t("-P 0").is_err() && t("-P x").is_err());
-        assert!(parse(["-g".to_string()].into_iter()).is_err());
+        assert!(parse(vec!["-g".to_string()]).is_err());
     }
 }

@@ -1,6 +1,7 @@
 //! Command line client. All knowledge about commands is in the server.
 
 use frr::edit::Editor;
+use lexopt::prelude::*;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -54,25 +55,47 @@ impl Server {
     }
 }
 
-fn main() -> ExitCode {
-    let mut socket = "/run/frr/vtysh.sock".to_string();
-    let (mut commands, mut file, mut boot, mut netconf) = (vec![], None, false, false);
-    let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
-        let v = if matches!(a.as_str(), "-s" | "-c" | "-f") { args.next() } else { None };
-        match (a.as_str(), v) {
-            ("-s", Some(v)) => socket = v,
+#[derive(Default)]
+struct Args {
+    socket: Option<String>,
+    commands: Vec<String>,
+    file: Option<String>,
+    boot: bool,
+    netconf: bool,
+    help: bool,
+}
+
+fn parse() -> Result<Args, lexopt::Error> {
+    let mut a = Args::default();
+    let mut p = lexopt::Parser::from_env();
+    while let Some(o) = p.next()? {
+        match o {
+            Short('s') => a.socket = Some(p.value()?.string()?),
             // As in FRR, one -c can hold several lines.
-            ("-c", Some(v)) => commands.extend(v.lines().map(str::to_string)),
-            ("-f", Some(v)) => file = Some(v),
-            ("-b", _) => boot = true,
-            ("--netconf", _) => netconf = true,
-            _ => {
-                eprintln!("{USAGE}");
-                return ExitCode::from(if a == "-h" || a == "--help" { 0 } else { 2 });
-            }
+            Short('c') => a.commands.extend(p.value()?.string()?.lines().map(str::to_string)),
+            Short('f') => a.file = Some(p.value()?.string()?),
+            Short('b') => a.boot = true,
+            Long("netconf") => a.netconf = true,
+            Short('h') | Long("help") => a.help = true,
+            o => return Err(o.unexpected()),
         }
     }
+    Ok(a)
+}
+
+fn main() -> ExitCode {
+    let Args { socket, commands, file, boot, netconf, .. } = match parse() {
+        Ok(Args { help: true, .. }) => {
+            eprintln!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("vtysh: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let socket = socket.unwrap_or_else(|| "/run/frr/vtysh.sock".into());
     if netconf {
         let p = netconf_socket(&socket);
         return match bridge(&p) {

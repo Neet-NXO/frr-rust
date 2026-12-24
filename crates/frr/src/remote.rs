@@ -7,8 +7,11 @@
 
 use crate::host::lock;
 use module_api::*;
-use std::io::{self, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use rustix::io::retry_on_intr;
+use rustix::net::{recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+use std::io::{self, BufReader, IoSlice, IoSliceMut, Read, Write};
+use std::mem::MaybeUninit;
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -115,68 +118,26 @@ fn get_result(p: &mut Parser) -> Option<Result<(), CmdError>> {
 
 // ---- passing sockets ----
 
-#[repr(align(8))]
-struct Control([u8; 64]);
-
-fn message(iov: &mut libc::iovec, c: &mut Control) -> libc::msghdr {
-    let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
-    m.msg_iov = iov;
-    m.msg_iovlen = 1;
-    m.msg_control = c.0.as_mut_ptr().cast();
-    m.msg_controllen = unsafe { libc::CMSG_SPACE(4) } as _;
-    m
-}
-
-fn send_fd(s: &UnixStream, fd: &impl AsRawFd) -> io::Result<()> {
-    let mut byte = 0u8;
-    let mut iov = libc::iovec { iov_base: (&raw mut byte).cast(), iov_len: 1 };
-    let mut c = Control([0; 64]);
-    let m = message(&mut iov, &mut c);
-    // SAFETY: the control buffer is aligned and has room for one header and one descriptor.
-    unsafe {
-        let h = libc::CMSG_FIRSTHDR(&m);
-        (*h).cmsg_level = libc::SOL_SOCKET;
-        (*h).cmsg_type = libc::SCM_RIGHTS;
-        (*h).cmsg_len = libc::CMSG_LEN(4) as _;
-        libc::CMSG_DATA(h).cast::<i32>().write_unaligned(fd.as_raw_fd());
-        loop {
-            if libc::sendmsg(s.as_raw_fd(), &m, libc::MSG_NOSIGNAL) == 1 {
-                return Ok(());
-            }
-            let e = io::Error::last_os_error();
-            if e.kind() != io::ErrorKind::Interrupted {
-                return Err(e);
-            }
-        }
-    }
+fn send_fd(s: &UnixStream, fd: &impl AsFd) -> io::Result<()> {
+    let fds = [fd.as_fd()];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut c = SendAncillaryBuffer::new(&mut space);
+    c.push(SendAncillaryMessage::ScmRights(&fds));
+    retry_on_intr(|| sendmsg(s, &[IoSlice::new(&[0])], &mut c, SendFlags::NOSIGNAL))?;
+    Ok(())
 }
 
 /// The next request. `None` at the end of the connection.
 pub fn recv_fd(s: &UnixStream) -> io::Result<Option<UnixStream>> {
-    let mut byte = 0u8;
-    let mut iov = libc::iovec { iov_base: (&raw mut byte).cast(), iov_len: 1 };
-    let mut c = Control([0; 64]);
-    let mut m = message(&mut iov, &mut c);
-    // SAFETY: as above; the kernel wrote a valid descriptor that nobody else owns.
-    unsafe {
-        loop {
-            match libc::recvmsg(s.as_raw_fd(), &mut m, libc::MSG_CMSG_CLOEXEC) {
-                0 => return Ok(None),
-                n if n > 0 => break,
-                _ => {
-                    let e = io::Error::last_os_error();
-                    if e.kind() != io::ErrorKind::Interrupted {
-                        return Err(e);
-                    }
-                }
-            }
-        }
-        let h = libc::CMSG_FIRSTHDR(&m);
-        if h.is_null() || (*h).cmsg_type != libc::SCM_RIGHTS {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(Some(UnixStream::from(OwnedFd::from_raw_fd(libc::CMSG_DATA(h).cast::<i32>().read_unaligned()))))
+    let mut byte = [0];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut c = RecvAncillaryBuffer::new(&mut space);
+    let r = retry_on_intr(|| recvmsg(s, &mut [IoSliceMut::new(&mut byte)], &mut c, RecvFlags::CMSG_CLOEXEC))?;
+    if r.bytes == 0 {
+        return Ok(None);
     }
+    let fd = c.drain().find_map(|m| if let RecvAncillaryMessage::ScmRights(mut f) = m { f.next() } else { None });
+    fd.map(|f| Some(f.into())).ok_or(io::ErrorKind::InvalidData.into())
 }
 
 /// The other side of a request.
