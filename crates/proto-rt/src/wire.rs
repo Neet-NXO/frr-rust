@@ -1,5 +1,6 @@
 //! Reading and writing packets.
 
+use etherparse::checksum::Sum16BitWords;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// A packet ended early or holds something impossible.
@@ -105,21 +106,9 @@ impl Wr for Vec<u8> {
 /// The Internet checksum (RFC 1071) over several pieces; all but the last must
 /// have an even length. Zero for data that contains a correct checksum.
 pub fn checksum(parts: &[&[u8]]) -> u16 {
-    let mut s: u64 = 0;
-    for p in parts {
-        let mut c = p.chunks_exact(2);
-        s += c
-            .by_ref()
-            .map(|w| u16::from_be_bytes([w[0], w[1]]) as u64)
-            .sum::<u64>();
-        if let [b] = c.remainder() {
-            s += (*b as u64) << 8;
-        }
-    }
-    while s >> 16 != 0 {
-        s = (s & 0xffff) + (s >> 16);
-    }
-    !(s as u16)
+    let sum = parts.iter().fold(Sum16BitWords::new(), |s, p| s.add_slice(p));
+    // It computes in the order of the machine.
+    sum.ones_complement().to_be()
 }
 
 /// The IPv6 pseudo-header for a checksum.
@@ -162,4 +151,10 @@ fn fields() {
         checksum(&[&[0, 1, 0xf2, 3, 0xf4, 0xf5, 0xf6, 0xf7]]),
         !0xddf2
     );
+    // Carries out of any width that is added at once.
+    let mut b = [0xff; 64];
+    b[16..32].fill(0);
+    b[16] = 1;
+    assert_eq!(checksum(&[&b]), !0x0100);
+    assert_eq!(checksum(&[&b[..16], &b[16..], &[1]]), !0x0200);
 }
