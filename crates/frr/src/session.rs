@@ -6,9 +6,11 @@ use crate::logging::local_time;
 use crate::notices::{span, taken_back, Notices};
 use crate::check;
 use crate::password;
+use crate::saving::Change;
 use crate::tree::{self, Tree};
 use module_api::*;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,8 +18,12 @@ use std::time::Duration;
 pub const COMMANDS: &[Command] = {
     use Section::*;
     &[
-        Command::exec("configure transaction", "Collect changes that take effect together with `commit`"),
-        Command::exec("configure [<immediately|terminal>]", "Change the configuration; each statement takes effect at once, without `commit`"),
+        Command::exec("configure transaction [exclusive]", "Collect changes that take effect together with `commit`, which saves them; `exclusive`: nobody else can change anything meanwhile"),
+        Command::exec("configure [<immediately|terminal>] [exclusive]", "Change the configuration; each statement takes effect at once and is saved; `exclusive`: nobody else can change anything meanwhile"),
+        Command::exec("configuration lock [NAME [confirming]]", "Keep others from changing the configuration until `configuration unlock` or the end of the session; for programs"),
+        Command::exec("configuration unlock", "Let others change the configuration again"),
+        Command::exec("clear configuration lock", "End the lock of somebody else on the configuration"),
+        Command::exec("show configuration status", "Whether the configuration is saved, and who has a lock on it"),
         Command::exec("configuration load <merge|replace> FILE", "Add a file to the configuration, or make it the configuration"),
         Command::exec("configuration reload", "Make the startup configuration the running one, changing only what differs"),
         Command::exec("configuration check FILE", "Try a file out where it has no effect"),
@@ -32,8 +38,8 @@ pub const COMMANDS: &[Command] = {
         Command::exec("show version", "Version"),
         Command::exec("show memory", "Memory of the processes and of the protocols"),
         Command::exec("module restart NAME", "Restart one protocol"),
-        Command::exec("write [<memory|file|terminal>]", "Save the configuration"),
-        Command::exec("copy running-config startup-config", "Save the configuration"),
+        Command::exec("write [<memory|file|terminal>]", "Save the configuration now, also if another program has changed the file; not necessary otherwise"),
+        Command::exec("copy running-config startup-config", "The same as write"),
         Command::exec("exit", "Leave"),
         Command::exec("quit", "Leave"),
         Command::exec("enable", "Allow everything; for users of telnet, who can have to enter a password"),
@@ -150,6 +156,12 @@ pub struct Session {
     mode: Mode,
     cursor: Cursor,
     candidate: Vec<ConfigLine>,
+    /// What was in effect when the first statement was collected.
+    began: Option<Tree>,
+    /// For the lock on the configuration.
+    id: u64,
+    /// Who it is, for others.
+    pub name: String,
     pub level: Level,
     pub closed: bool,
     /// Somebody sits at a terminal.
@@ -184,6 +196,7 @@ pub fn checksum(text: &str) -> String {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.host.release(Some(self.id));
         if let Some(n) = &self.notices {
             self.host.monitor(n, None, false);
         }
@@ -192,9 +205,12 @@ impl Drop for Session {
 
 type Result<T = ()> = std::result::Result<T, CmdError>;
 
+/// 0 is nobody.
+static SESSIONS: AtomicU64 = AtomicU64::new(1);
+
 impl Session {
     pub fn new(host: Arc<Host>) -> Session {
-        Session { host, mode: Mode::Exec, cursor: Cursor::default(), candidate: vec![], level: Level::Enabled, closed: false, interactive: false, notices: None }
+        Session { host, mode: Mode::Exec, cursor: Cursor::default(), candidate: vec![], began: None, id: SESSIONS.fetch_add(1, Ordering::Relaxed), name: "somebody".into(), level: Level::Enabled, closed: false, interactive: false, notices: None }
     }
 
     fn section(&self) -> Section {
@@ -290,8 +306,8 @@ impl Session {
                 Ok(())
             }
             [s, ref rest @ ..] if is_show(s) => self.show(rest, out),
-            ["end"] => self.leave(),
-            ["exit" | "quit"] if self.cursor.section() == Section::Top => self.leave(),
+            ["end"] => self.leave(out),
+            ["exit" | "quit"] if self.cursor.section() == Section::Top => self.leave(out),
             _ => self.statement(&w, out),
         }
     }
@@ -331,13 +347,23 @@ impl Session {
         Ok(())
     }
 
-    fn leave(&mut self) -> Result {
+    fn leave(&mut self, out: &mut dyn Write) -> Result {
         if self.mode == Mode::Transaction && !self.candidate.is_empty() {
             self.cursor.truncate(0);
             return Err("there are changes: `commit` or `discard` them first".into());
         }
-        self.mode = Mode::Exec;
+        let immediate = std::mem::replace(&mut self.mode, Mode::Exec) == Mode::Config;
         self.cursor.truncate(0);
+        self.host.release(Some(self.id));
+        // Whoever goes on to switch off the machine can do so.
+        if immediate {
+            let c = self.host.committing();
+            if self.host.to_confirm().is_none() {
+                if let Some(e) = self.host.save(&c) {
+                    writeln!(out, "Attention: in effect, but {e}")?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -363,10 +389,11 @@ impl Session {
         let line = self.expand(w)?;
         match line.split(' ').collect::<Vec<_>>()[..] {
             ["commit", "check"] => return self.check(out),
-            ["commit", "cancel"] => return self.cancel(),
+            ["commit", "cancel"] => return self.cancel(out),
             ["commit", ref how @ ..] => return self.commit(how, out),
             ["discard"] if self.mode == Mode::Transaction => {
                 self.candidate.clear();
+                self.began = None;
                 self.cursor.truncate(0);
                 return Ok(());
             }
@@ -376,12 +403,18 @@ impl Session {
         let before = self.cursor.clone();
         let Some(l) = self.cursor.feed(&line) else { return Ok(()) };
         if self.mode == Mode::Transaction {
+            if self.candidate.is_empty() {
+                self.began = Some(self.host.settled());
+            }
             self.candidate.push(l);
             return Ok(());
         }
         let depth = l.path.len();
         let opened = self.cursor.path().len() > depth;
-        let r = self.host.configure(&[l]);
+        let r = {
+            let _c = self.host.change(self.id)?;
+            self.host.configure(&[l])
+        };
         for (_, e) in &r.absent {
             writeln!(out, "Nothing to remove: {e}")?;
         }
@@ -425,10 +458,9 @@ impl Session {
         if self.level == Level::View {
             return Err("not allowed before `enable`".into());
         }
-        let now = self.host.running();
+        let now = self.host.settled();
         let (old, new, problems) = if self.mode != Mode::Transaction {
-            let saved = std::fs::read_to_string(&self.host.opt.config).unwrap_or_default();
-            (Tree::parse(&saved), now, vec![])
+            (self.host.saved_tree().0, now, vec![])
         } else if self.candidate.is_empty() {
             (now.clone(), now, vec![])
         } else {
@@ -464,15 +496,29 @@ impl Session {
         Ok(writeln!(out, "No errors")?)
     }
 
-    fn cancel(&self) -> Result {
-        fail(self.host.cancel_confirm().ok_or("nothing to take back")?)
+    fn cancel(&self, out: &mut dyn Write) -> Result {
+        let c = self.host.change(self.id)?;
+        let errors = self.host.cancel_confirm(&c).ok_or("nothing to take back")?;
+        self.save(&c, out)?;
+        fail(errors)
+    }
+
+    /// Save after something that is complete, and say if that does not work.
+    fn save(&self, c: &Change, out: &mut dyn Write) -> Result {
+        if let Some(e) = self.host.save_commit(c) {
+            writeln!(out, "Attention: in effect, but {e}")?;
+        }
+        Ok(())
     }
 
     /// `commit` without changes: about the one before.
     fn confirm(&self, minutes: Option<u64>, none: &str, out: &mut dyn Write) -> Result {
-        let _c = self.host.committing();
+        let c = self.host.change(self.id)?;
         match minutes {
-            None if self.host.set_confirm(None) => writeln!(out, "{CONFIRMED}")?,
+            None if self.host.set_confirm(None) => {
+                writeln!(out, "{CONFIRMED}")?;
+                self.save(&c, out)?;
+            }
             Some(m) if self.host.extend_confirm(Duration::from_secs(m * 60)) => {
                 writeln!(out, "No new changes. What is not confirmed is taken back in {} unless you enter `commit`", span(Duration::from_secs(m * 60)))?;
             }
@@ -492,9 +538,17 @@ impl Session {
             return self.confirm(minutes, "no changes", out);
         }
         let host = self.host.clone();
-        let _c = host.committing();
+        let c = host.change(self.id)?;
+        let old = host.running();
+        if let Some(e) = self.overtaken(&old) {
+            // Once: they know it now.
+            self.began = Some(old);
+            return Err(e.into());
+        }
+        // Until this is confirmed nothing is saved, so what came before must be.
+        host.save(&c);
+        let old = old.render();
         let lines = std::mem::take(&mut self.candidate);
-        let old = host.running().render();
         let r = host.configure(&lines);
         if let Some((n, e)) = r.errors.first() {
             // All or nothing.
@@ -514,12 +568,45 @@ impl Session {
         match minutes {
             Some(m) => {
                 let what = if before { "It is taken back, with the changes before that are not confirmed," } else { "It is taken back" };
-                writeln!(out, "In effect. {what} in {} unless you enter `commit`", span(Duration::from_secs(m * 60)))?;
+                writeln!(out, "In effect, but not saved. {what} in {} unless you enter `commit`", span(Duration::from_secs(m * 60)))?;
+                return Ok(());
             }
             None if before => writeln!(out, "{CONFIRMED}")?,
             None => {}
         }
-        Ok(())
+        self.save(&c, out)
+    }
+
+    /// Whether these statements would undo what others have changed since the first of them
+    /// was collected. Only the modules know what a statement replaces or takes with it, so
+    /// that is tried out, but only if others have changed anything at all.
+    fn overtaken(&self, now: &Tree) -> Option<String> {
+        let began = self.began.as_ref()?;
+        if began.diff(now, false).is_empty() {
+            return None;
+        }
+        let (came, gone) = (tree::missing(now, began), tree::missing(began, now));
+        let lost: Vec<String> = match check::run(&now.render(), &self.candidate) {
+            Ok(r) => {
+                let (before, after) = (Tree::parse(&r.before), Tree::parse(&r.after));
+                let undone = |l: &&ConfigLine| before.contains(l) && !after.contains(l);
+                let back = |l: &&ConfigLine| !before.contains(l) && after.contains(l);
+                came.iter().filter(undone).map(|l| format!("+ {}", tree::place(l))).chain(gone.iter().filter(back).map(|l| format!("- {}", tree::place(l)))).collect()
+            }
+            // Without that, whatever looks like the same.
+            Err(_) => {
+                let head = |l: &ConfigLine| l.line.trim_start_matches("no ").rsplit_once(' ').map_or(String::new(), |h| h.0.to_string());
+                let replaced = |l: &ConfigLine| [&came, &gone].iter().all(|v| v.iter().any(|o| o.path == l.path && head(o) == head(l)));
+                let bare = |l: &ConfigLine| l.line.trim_start_matches("no ").to_string();
+                let same = |l: &&ConfigLine| self.candidate.iter().any(|c| c.path == l.path && (bare(c) == bare(l) && c.line != l.line || head(c) == head(l) && replaced(l)));
+                came.iter().filter(same).map(|l| format!("+ {}", tree::place(l))).chain(gone.iter().filter(same).map(|l| format!("- {}", tree::place(l)))).collect()
+            }
+        };
+        if lost.is_empty() {
+            return None;
+        }
+        let more = if lost.len() > 20 { format!("\n... and {} more", lost.len() - 20) } else { String::new() };
+        Some(format!("not committed: since you began, others have changed what this would undo:\n{}{more}\n`show | compare` shows what it does now; a second `commit` goes ahead", lost[..lost.len().min(20)].join("\n")))
     }
 
     fn exec(&mut self, w: &[&str], out: &mut dyn Write) -> Result {
@@ -562,17 +649,41 @@ impl Session {
         let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
         match w[..] {
             ["configure", ref how @ ..] => {
-                let collect = how == ["transaction"];
+                let collect = how.first() == Some(&"transaction");
+                if how.last() == Some(&"exclusive") {
+                    h.reserve(self.id, &self.name, false)?;
+                }
                 self.mode = if collect { Mode::Transaction } else { Mode::Config };
                 if self.interactive {
-                    out.write_all(if collect { b"Changes take effect with `commit`; `show | compare` shows them\n" } else { b"Each statement takes effect at once; `configure transaction` collects them for `commit`\n" })?;
+                    out.write_all(if collect { b"Changes take effect and are saved with `commit`; `show | compare` shows them\n" } else { b"Each statement takes effect at once and is saved; `configure transaction` collects them for `commit`\n" })?;
+                    if let Err(e) = h.may_change(self.id) {
+                        writeln!(out, "Attention: {e}")?;
+                    }
+                    if let Some(t) = h.save_trouble() {
+                        writeln!(out, "Attention: the configuration is {t}")?;
+                    }
                 }
             }
             ["exit" | "quit"] => self.closed = true,
             ["terminal", "monitor", ref m @ ..] => self.monitor(m, true)?,
             ["terminal", "no", "monitor", ref m @ ..] | ["no", "terminal", "monitor", ref m @ ..] => self.monitor(m, false)?,
             ["enable" | "disable"] | ["terminal", ..] => {}
-            ["show", "running-config"] | ["show", "configuration", "running"] | ["write", "terminal"] => out.write_all(h.running().render().as_bytes())?,
+            ["show", "running-config"] | ["show", "configuration", "running"] | ["write", "terminal"] => out.write_all(h.settled().render().as_bytes())?,
+            ["show", "configuration", "status"] => h.save_status(out)?,
+            ["configuration", "lock", ref o @ ..] => {
+                let name = o.first().map_or(self.name.clone(), |n| n.to_string());
+                h.reserve(self.id, &name, o.get(1) == Some(&"confirming"))?;
+            }
+            ["configuration", "unlock"] => {
+                if !h.release(Some(self.id)) {
+                    return Err("this session has no lock on the configuration".into());
+                }
+            }
+            ["clear", "configuration", "lock"] => {
+                let by = h.holder().ok_or("the configuration is not locked")?;
+                h.release(None);
+                h.announce(&format!("the lock on the configuration has been cleared by {}: {by}", self.name));
+            }
             ["show", "running-config", m] => {
                 if !h.modules().iter().any(|i| i.name == m) {
                     return Err(format!("no module {m}").into());
@@ -581,7 +692,7 @@ impl Session {
             }
             ["show", "startup-config"] => out.write_all(read(&h.opt.config.to_string_lossy())?.as_bytes())?,
             ["write", ..] | ["copy", ..] => out.write_all(h.write()?.as_bytes())?,
-            ["commit", "cancel"] => self.cancel()?,
+            ["commit", "cancel"] => self.cancel(out)?,
             ["commit", ref how @ ..] => self.confirm(minutes(how)?, "nothing to confirm", out)?,
             ["show", "configuration", "archive"] => {
                 for (n, t) in h.archived() {
@@ -597,20 +708,28 @@ impl Session {
             }
             ["configuration", "load", "merge", f] => {
                 let (lines, at) = tree::numbered(&read(f)?);
+                let c = h.change(self.id)?;
                 let old = h.running().render();
                 let errors: Vec<String> = h.configure(&lines).errors.iter().map(|(n, e)| format!("{f} line {}: {e}", at[*n])).collect();
                 h.archive(&old);
+                self.save_unless_unconfirmed(&c, out)?;
                 fail(errors)?;
             }
-            ["configuration", "load", "replace", f] => self.replace(&read(f)?)?,
-            ["configuration", "apply", f, ref opt @ ..] => self.apply(&read(f)?, opt)?,
+            ["configuration", "load", "replace", f] => self.replace(&read(f)?, out)?,
+            ["configuration", "apply", f, ref opt @ ..] => self.apply(&read(f)?, opt, out)?,
             ["configuration", "check", f] => {
                 fail(check::text(f, &read(f)?)?)?;
                 writeln!(out, "No errors")?;
             }
-            ["configuration", "reload"] => self.replace(&read(&h.opt.config.to_string_lossy())?)?,
-            ["rollback", "configuration", n] => self.replace(&h.archived_text(n.parse().map_err(|_| "bad number")?)?)?,
-            ["module", "restart", m] => h.restart_module(m)?,
+            ["configuration", "reload"] => fail(h.reload(self.id)?)?,
+            ["rollback", "configuration", n] => self.replace(&h.archived_text(n.parse().map_err(|_| "bad number")?)?, out)?,
+            ["module", "restart", m] => {
+                // Without the lock: the supervisor does it.
+                let c = h.committing();
+                h.save(&c);
+                drop(c);
+                h.restart_module(m)?;
+            }
             ["show", "version"] => writeln!(out, "frr-rust {} (feature reference: FRR 10.7.1)", env!("CARGO_PKG_VERSION"))?,
             ["show", "modules"] => {
                 writeln!(out, "{:<12}{:<12}{:>8}{:>12}{:>10}  Last failure", "Module", "State", "Process", "Uptime", "Restarts")?;
@@ -642,9 +761,9 @@ impl Session {
     }
 
     /// Unlike `replace`, all or nothing. For programs that change the configuration.
-    fn apply(&self, text: &str, mut opt: &[&str]) -> Result {
+    fn apply(&self, text: &str, mut opt: &[&str], out: &mut dyn Write) -> Result {
         let h = &self.host;
-        let _c = h.committing();
+        let c = h.change(self.id)?;
         let old = h.running().render();
         if let ["since", sum, rest @ ..] = opt {
             if *sum != checksum(&old) {
@@ -655,12 +774,14 @@ impl Session {
         let confirm = match opt {
             [] | ["confirm"] => None,
             ["check"] => {
+                drop(c);
                 let lines = Tree::parse(&old).diff(&Tree::parse(text), true);
                 return fail(check::run(&old, &lines)?.problems.into_iter().map(|(n, e)| format!("'{}': {e}", lines[n].line)).collect());
             }
             ["confirmed", s] => Some(Duration::from_secs(s.parse().map_err(|_| "bad number")?)),
             _ => return Err(CmdError::Unknown),
         };
+        h.save(&c);
         let mut errors = h.replace(text);
         if !errors.is_empty() {
             errors.extend(h.replace(&old).into_iter().map(|e| format!("cannot take back {e}")));
@@ -672,12 +793,20 @@ impl Session {
         if !opt.is_empty() {
             h.set_confirm(confirm.map(|d| (d, old)));
         }
-        Ok(())
+        if h.to_confirm().is_some() { Ok(()) } else { self.save(&c, out) }
     }
 
-    fn replace(&self, text: &str) -> Result {
-        self.host.archive(&self.host.running().render());
-        fail(self.host.replace(text))
+    fn replace(&self, text: &str, out: &mut dyn Write) -> Result {
+        let h = &self.host;
+        let c = h.change(self.id)?;
+        h.archive(&h.running().render());
+        let errors = h.replace(text);
+        self.save_unless_unconfirmed(&c, out)?;
+        fail(errors)
+    }
+
+    fn save_unless_unconfirmed(&self, c: &Change, out: &mut dyn Write) -> Result {
+        if self.host.to_confirm().is_some() { Ok(()) } else { self.save(c, out) }
     }
 
     /// What can follow at the end of `line`: `word<TAB>help` for each possibility,

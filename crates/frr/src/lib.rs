@@ -19,6 +19,7 @@ pub mod notices;
 pub mod pager;
 pub mod password;
 pub mod remote;
+pub mod saving;
 pub mod server;
 pub mod services;
 pub mod session;
