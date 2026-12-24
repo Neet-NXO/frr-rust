@@ -246,7 +246,9 @@ impl Host {
             old = if p.resume { host.resume() } else { None };
             // To start what the configuration needs together with the rest.
             let mut needed = if old.is_some() { BTreeSet::new() } else {
-                host.needed(&tree::numbered(&std::fs::read_to_string(&host.opt.config).unwrap_or_default()).0)
+                // Not for what will not be read.
+                let all = tree::numbered(&std::fs::read_to_string(&host.opt.config).unwrap_or_default()).0;
+                host.needed(&capabilities::screen_lines(&host.grammar, all).0)
             };
             if p.resume {
                 let names = std::fs::read_to_string(p.run_dir.join(WANTED)).unwrap_or_default();
