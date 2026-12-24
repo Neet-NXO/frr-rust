@@ -29,12 +29,19 @@ pub struct Shared {
     pub rib: Arc<dyn RibClient>,
     pub bfd: RefCell<BfdLink>,
     pub debug: Cell<Debug>,
+    /// There are routes for multicast only in the RIB.
+    pub multicast: Cell<bool>,
     next: Cell<u64>,
 }
 
 impl Shared {
     pub fn new(v6: bool, rib: Arc<dyn RibClient>) -> Shared {
-        Shared { v6, rib, bfd: RefCell::default(), debug: Cell::default(), next: Cell::new(1) }
+        Shared { v6, rib, bfd: RefCell::default(), debug: Cell::default(), multicast: Cell::default(), next: Cell::new(1) }
+    }
+    /// Follow a route in the RIB's table for multicast, or do so no longer.
+    pub fn follow_multicast(&self, a: IpAddr, on: bool) {
+        // That the RIB has gone is noticed elsewhere.
+        let _ = if on { self.rib.track_nexthop(VrfId::MULTICAST, a) } else { self.rib.untrack_nexthop(VrfId::MULTICAST, a) };
     }
     fn token(&self) -> u64 {
         self.next.replace(self.next.get() + 1)
@@ -529,6 +536,9 @@ impl Io for IoRef {
             debug!("{} the route to {addr}", if on { "follow" } else { "forget" });
         }
         let r = if on { k.shared.rib.track_nexthop(k.vrf, addr) } else { k.shared.rib.untrack_nexthop(k.vrf, addr) };
+        if k.vrf == VrfId::DEFAULT && k.shared.multicast.get() {
+            k.shared.follow_multicast(addr, on);
+        }
         if r.is_err() {
             warn!("the RIB has shut down");
         }

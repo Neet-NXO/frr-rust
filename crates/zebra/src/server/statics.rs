@@ -34,8 +34,10 @@ impl Watched {
 pub(super) struct Statics {
     pub routes: BTreeMap<StaticKey, RouteAttrs>,
     pub bfd: Watched,
-    /// Routes from other tables, by prefix.
-    imported: BTreeMap<Prefix, RouteAttrs>,
+    /// Routes from other tables, by prefix, and whether they are for multicast only.
+    imported: BTreeMap<(bool, Prefix), RouteAttrs>,
+    /// Are there such for multicast, for IPv4 and IPv6?
+    pub multicast: [bool; 2],
     pub import: bool,
 }
 
@@ -93,6 +95,13 @@ impl Server {
                 sessions.insert(k, p);
                 if !self.statics.bfd.sessions.get(&k).is_some_and(|s| s.usable) {
                     continue;
+                }
+            }
+            if let Some(src) = s.from {
+                n.vrf = n.vrf.or(Some(VrfId(v)));
+                match self.rib.source_table(v, src) {
+                    Some(id) => v = id,
+                    None => continue,
                 }
             }
             let e = legs.entry((v, s.prefix, rib::static_sub(s.distance, s.metric))).or_insert_with(|| (vec![], s));
@@ -224,8 +233,8 @@ impl Server {
         if self.conf.imports.is_empty() && self.statics.imported.is_empty() {
             return;
         }
-        let mut new: BTreeMap<Prefix, RouteAttrs> = BTreeMap::new();
-        for ((v6, table), i) in self.conf.imports.clone() {
+        let mut new: BTreeMap<(bool, Prefix), RouteAttrs> = BTreeMap::new();
+        for ((v6, table, multicast), i) in self.conf.imports.clone() {
             let known = self.vrf_of_table(table).is_some();
             let vrf = self.table(table);
             if !known {
@@ -250,18 +259,50 @@ impl Server {
                     }
                     (a.metric, a.src) = (r.metric.unwrap_or(a.metric), r.src.or(a.src));
                 }
-                if new.get(&p).is_none_or(|o| (o.distance, o.tag) > (a.distance, a.tag)) {
-                    new.insert(p, a);
+                if multicast {
+                    // Its next hops are not in a VRF of their own.
+                    let hops = a.group.nexthops().iter().map(|n| NextHop { vrf: n.vrf.or(Some(VrfId::DEFAULT)), ..*n }).collect();
+                    a.group = NextHopGroup::new(hops, a.group.recursive);
+                }
+                if new.get(&(multicast, p)).is_none_or(|o| (o.distance, o.tag) > (a.distance, a.tag)) {
+                    new.insert((multicast, p), a);
                 }
             }
         }
-        for p in self.statics.imported.keys().filter(|p| !new.contains_key(p)) {
-            self.rib.set(0, *p, Proto::Table, Err(0));
+        let into = |multicast: bool| if multicast { rib::MULTICAST } else { 0 };
+        for (m, p) in self.statics.imported.keys().filter(|p| !new.contains_key(p)) {
+            self.rib.set(into(*m), *p, Proto::Table, Err(0));
         }
-        for (p, a) in new.iter().filter(|(p, a)| self.statics.imported.get(p) != Some(a)) {
-            self.rib.set(0, *p, Proto::Table, Ok(a));
+        for ((m, p), a) in new.iter().filter(|(p, a)| self.statics.imported.get(p) != Some(a)) {
+            self.rib.set(into(*m), *p, Proto::Table, Ok(a));
         }
         self.statics.imported = new;
+        let there = [false, true].map(|v6| self.statics.imported.keys().any(|k| k.0 && k.1.is_ipv6() == v6));
+        if std::mem::replace(&mut self.statics.multicast, there) != there {
+            self.clients.values_mut().filter(|c| c.sub.multicast_table).for_each(|c| (c.sink)(RibEvent::MulticastTable(there)));
+        }
+    }
+
+    /// Bring routes that depend on the source address in line with the kernel; `all`: take
+    /// them out of it.
+    pub(super) fn sweep_sources(&mut self, all: bool) {
+        let mut have = HashSet::new();
+        let r = self.ctl.dump(libc::RTM_GETROUTE, &nl::rtmsg(true, 0, 0, 0, 0, 0, 0), |_| {}, |m| have.extend(net::parse_source_route(m.body)));
+        if !matches!(r, Ok(true)) {
+            // A kernel without IPv6, or a dump that changes disturbed.
+            return;
+        }
+        let extra = if all { have.into_iter().collect() } else { self.rib.audit_sources(&have) };
+        for (table, src, p) in extra {
+            let mut b = nl::rtmsg(true, p.len(), table, 0, 0, 0, 0);
+            b[2] = src.len();
+            let _ = self.ctl.request(libc::RTM_DELROUTE, 0, &b, |m| {
+                m.ip(libc::RTA_DST, p.addr());
+                m.ip(libc::RTA_SRC, src.addr());
+                m.u32(libc::RTA_TABLE, table);
+                m.u32(libc::RTA_PRIORITY, rib::KERNEL_METRIC);
+            });
+        }
     }
 
     /// What others have in a table that we have just begun to follow.

@@ -290,6 +290,8 @@ pub struct Engine {
 
     dirty: Vec<Dirty>,
     routes: HashMap<IpAddr, rpf::Tracked>,
+    /// From the RIB's table for multicast, to the same addresses. Only those that there are.
+    imported: HashMap<IpAddr, rpf::Route>,
     routes_changed: HashSet<IpAddr>,
     /// Neighbors or interfaces changed: look at the RPF of everything.
     all_changed: bool,
@@ -337,6 +339,7 @@ impl Engine {
             rng: proto_rt::Rng::new(seed),
             dirty: vec![],
             routes: HashMap::new(),
+            imported: HashMap::new(),
             routes_changed: HashSet::new(),
             all_changed: false,
             rps_changed: false,

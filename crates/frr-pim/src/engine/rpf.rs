@@ -63,6 +63,7 @@ impl Engine {
             t.users -= 1;
             if t.users == 0 {
                 self.routes.remove(&a);
+                self.imported.remove(&a);
                 self.io.track(a, false);
             }
         }
@@ -77,6 +78,23 @@ impl Engine {
                 self.routes_changed.insert(a);
             }
         }
+    }
+    /// The same for the RIB's table for multicast.
+    pub fn multicast_route(&mut self, a: IpAddr, r: Route) {
+        if self.routes.contains_key(&a) {
+            let r = Some(r).filter(|r| !r.nexthops.is_empty());
+            let old = match r.clone() {
+                Some(r) => self.imported.insert(a, r),
+                None => self.imported.remove(&a),
+            };
+            if old != r {
+                self.routes_changed.insert(a);
+            }
+        }
+    }
+    /// That table is empty now.
+    pub fn no_multicast_routes(&mut self) {
+        self.routes_changed.extend(self.imported.drain().map(|r| r.0));
     }
     pub fn tracked(&self) -> impl Iterator<Item = (&IpAddr, u32, Option<&Route>)> {
         self.routes.iter().map(|(a, t)| (a, t.users, t.route.as_ref()))
@@ -123,8 +141,18 @@ impl Engine {
         good[i]
     }
 
-    /// The best static route for multicast (`ip mroute PREFIX NEXTHOP`) that works.
+    /// The best route for multicast: static (`ip mroute PREFIX NEXTHOP`), or from another
+    /// table (`ip import-table N mrib`).
     fn mrib_lookup(&self, a: IpAddr) -> Option<Route> {
+        let imported = self.imported.get(&a);
+        let rank = |r: &Route| (std::cmp::Reverse(r.prefix_len), r.distance);
+        match self.static_lookup(a) {
+            Some(s) if imported.is_none_or(|i| rank(&s) <= rank(i)) => Some(s),
+            _ => imported.cloned(),
+        }
+    }
+
+    fn static_lookup(&self, a: IpAddr) -> Option<Route> {
         for len in (0..=if self.v6 { 128 } else { 32 }).rev() {
             let Some(hops) = self.conf.mrib.get(&rib_api::Prefix::new(a, len)) else { continue };
             let l: Vec<(NextHop, u8, u32)> = hops.iter().filter_map(|(h, (distance, metric))| {
@@ -142,7 +170,7 @@ impl Engine {
         }
         None
     }
-    /// Next hops of static multicast routes to an address.
+    /// Next hops of routes for multicast only to an address.
     pub fn mrib_route(&self, a: IpAddr) -> Vec<NextHop> {
         self.mrib_lookup(a).map_or(vec![], |r| r.nexthops)
     }
@@ -158,7 +186,7 @@ impl Engine {
     fn best_route(&self, a: IpAddr, group: IpAddr) -> Option<std::borrow::Cow<'_, Route>> {
         use std::borrow::Cow::*;
         let uni = self.routes.get(&a).and_then(|t| t.route.as_ref());
-        if self.conf.mrib.is_empty() && self.conf.rpf_modes.is_empty() {
+        if self.conf.mrib.is_empty() && self.imported.is_empty() && self.conf.rpf_modes.is_empty() {
             return uni.map(Borrowed);
         }
         let mut multi = self.mrib_lookup(a);
