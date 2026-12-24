@@ -1,17 +1,4 @@
-/// The Internet checksum. Over data that contains its own checksum the result is 0.
-pub fn inet(parts: &[&[u8]]) -> u16 {
-    let mut s = 0u32;
-    for p in parts {
-        for c in p.chunks(2) {
-            s += u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]) as u32;
-        }
-        s = (s & 0xffff) + (s >> 16);
-    }
-    while s >> 16 != 0 {
-        s = (s & 0xffff) + (s >> 16);
-    }
-    !(s as u16)
-}
+pub use proto_rt::wire::checksum as inet;
 
 fn sums(data: &[u8]) -> (i64, i64) {
     let (mut c0, mut c1) = (0u32, 0u32);

@@ -68,7 +68,7 @@ impl Server {
             ["mpls", "table", l] => self.show_label(l, json),
             ["mpls", "status"] => {
                 let up = std::path::Path::new("/proc/sys/net/mpls").exists();
-                Ok(if json { Answer::Json(obj! { "supportEnabled" => up }) } else { Answer::Text(format!("MPLS support enabled: {}\n", if up { "yes" } else { "no (mpls kernel extensions not detected)" })) })
+                Ok(if json { Answer::Json(json!({ "supportEnabled": up })) } else { Answer::Text(format!("MPLS support enabled: {}\n", if up { "yes" } else { "no (mpls kernel extensions not detected)" })) })
             }
             ["mpls", "fec", ref r @ ..] => self.show_fecs(r.first().copied(), json),
             ["static", "routes"] => self.show_statics(vrf, json),
@@ -97,7 +97,7 @@ impl Server {
         let l = self.links_in(vrf)?;
         let st = |b| if b { "up" } else { "down" };
         if json {
-            return Ok(Answer::Json(Json::map(l.iter().map(|l| (l.name.clone(), obj! { "status" => st(l.up()), "protocol" => st(l.usable()), "description" => l.alias.as_str() })))));
+            return Ok(Answer::Json(Json::from_iter(l.iter().map(|l| (l.name.clone(), json!({ "status": st(l.up()), "protocol": st(l.usable()), "description": l.alias.as_str() }))))));
         }
         let mut s = format!("{:<16}{:<8}{:<10}Description\n", "Interface", "Status", "Protocol");
         l.iter().for_each(|l| {
@@ -112,7 +112,7 @@ impl Server {
         let only = w.first().filter(|_| !brief);
         let links: Vec<&str> = self.links_in(vrf)?.into_iter().map(|l| l.name.as_str()).filter(|n| only.is_none_or(|o| o == n)).collect();
         if json {
-            return Ok(Answer::Json(Json::map(links.iter().filter_map(|n| Some((n.to_string(), self.json_interface(self.net.by_name(n)?)))))));
+            return Ok(Answer::Json(Json::from_iter(links.iter().filter_map(|n| Some((n.to_string(), self.json_interface(self.net.by_name(n)?)))))));
         }
         if brief {
             let t = self.show(&["interface", "brief"])?;
@@ -131,11 +131,11 @@ impl Server {
         }
         if json {
             let one = |(id, gw): &(u32, Option<IpAddr>)| {
-                let mut j = obj! { "id" => *id };
-                gw.iter().for_each(|g| j.put("ip", text(g)));
+                let mut j = json!({ "id": *id });
+                gw.iter().for_each(|g| j["ip"] = json!(g.to_string()));
                 j
             };
-            return Answer::Json(Json::map(by.iter().map(|(i, v)| (self.net.name(*i), Json::Array(v.iter().map(one).collect())))));
+            return Answer::Json(Json::from_iter(by.iter().map(|(i, v)| (self.net.name(*i), Json::Array(v.iter().map(one).collect())))));
         }
         let mut s = String::new();
         for (i, v) in by {
@@ -164,23 +164,23 @@ impl Server {
                 let one = |h: &&NextHopStatus| {
                     let by = h.prefix.and_then(|p| self.rib.best_proto(h.vrf.0, &p));
                     let via = h.nexthops.iter().map(|n| {
-                        let mut j = obj! { "interfaceName" => self.net.name(n.ifindex), "interfaceIndex" => n.ifindex, "active" => true };
-                        n.gateway.iter().for_each(|g| j.put("ip", text(g)));
+                        let mut j = json!({ "interfaceName": self.net.name(n.ifindex), "interfaceIndex": n.ifindex, "active": true });
+                        n.gateway.iter().for_each(|g| j["ip"] = json!(g.to_string()));
                         j
                     }).collect::<Vec<_>>();
-                    let who = clients(h).into_iter().map(|(p, f)| obj! { "protocol" => p.name(), "filtered" => f }).collect::<Vec<_>>();
-                    let mut j = obj! { "nhtConnected" => h.connected, "clientList" => who, "nexthops" => via };
+                    let who = clients(h).into_iter().map(|(p, f)| json!({ "protocol": p.name(), "filtered": f })).collect::<Vec<_>>();
+                    let mut j = json!({ "nhtConnected": h.connected, "clientList": who, "nexthops": via });
                     if let (true, Some(p), Some(b)) = (h.reachable, h.prefix, by) {
-                        j.put("resolvedProtocol", b.name());
-                        j.put("prefix", text(&p));
-                        j.put("metric", h.metric);
+                        j["resolvedProtocol"] = json!(b.name());
+                        j["prefix"] = json!(p.to_string());
+                        j["metric"] = json!(h.metric);
                     } else {
-                        j.put("unresolved", true);
+                        j["unresolved"] = json!(true);
                     }
                     let name = if h.color == 0 { h.addr.to_string() } else { format!("{} color {}", h.addr, h.color) };
-                    (name, obj! { "resolutions" => vec![j] })
+                    (name, json!({ "resolutions": vec![j] }))
                 };
-                all.push((v.name.clone(), obj! { if v6 { "ipv6" } else { "ipv4" } => Json::map(hops.iter().map(one)) }));
+                all.push((v.name.clone(), json!({ (if v6 { "ipv6" } else { "ipv4" }): Json::from_iter(hops.iter().map(one)) })));
                 continue;
             }
             let _ = writeln!(s, "VRF {}:\n Resolve via default: {}", v.name, on(by_default));
@@ -203,7 +203,7 @@ impl Server {
                 let _ = writeln!(s, " Client list: {}", who.join(" "));
             }
         }
-        Ok(if json { Answer::Json(Json::Object(all)) } else { Answer::Text(s) })
+        Ok(if json { Answer::Json(Json::from_iter(all)) } else { Answer::Text(s) })
     }
 
     fn show_maps(&self, v6: bool, vrf: Option<&str>, nht: bool, json: bool) -> Result<Answer, CmdError> {
@@ -212,7 +212,7 @@ impl Server {
         for v in self.vrfs(vrf)? {
             let maps = all.get(&(v.name.clone(), v6)).into_iter().flatten().map(|(p, m)| (p.map_or("any", |p| p.name()), m));
             if json {
-                j.push((v.name.clone(), Json::map(maps.map(|(p, m)| (p.to_string(), m.as_str().into())))));
+                j.push((v.name.clone(), Json::from_iter(maps.map(|(p, m)| (p.to_string(), m.as_str())))));
                 continue;
             }
             let _ = writeln!(s, "VRF: {}\n{:<26}: route-map\n{}", v.name, "Protocol", "-".repeat(40));
@@ -220,7 +220,7 @@ impl Server {
                 let _ = writeln!(s, "{p:<26}: {m}{}", if self.routing.route_maps.contains_key(m) { "" } else { " (does not exist)" });
             });
         }
-        Ok(if json { Answer::Json(Json::Object(j)) } else { Answer::Text(s) })
+        Ok(if json { Answer::Json(Json::from_iter(j)) } else { Answer::Text(s) })
     }
 
     fn show_router_id(&self, v6: bool, vrf: Option<&str>, json: bool) -> Result<Answer, CmdError> {
@@ -230,16 +230,16 @@ impl Server {
             let auto = if v6 { None } else { v.router_id.map(IpAddr::V4) };
             let id = set.or(auto).map_or("none".into(), |a| a.to_string());
             let _ = writeln!(s, "router-id {id} vrf {} ({})", v.name, if set.is_some() { "configured" } else { "automatic" });
-            all.push((v.name, obj! { "routerId" => id, "configured" => set.is_some() }));
+            all.push((v.name, json!({ "routerId": id, "configured": set.is_some() })));
         }
-        Ok(if json { Answer::Json(Json::Object(all)) } else { Answer::Text(s) })
+        Ok(if json { Answer::Json(Json::from_iter(all)) } else { Answer::Text(s) })
     }
 
     fn show_forwarding(&self, v6: bool, json: bool) -> Answer {
         let path = if v6 { "/proc/sys/net/ipv6/conf/all/forwarding" } else { "/proc/sys/net/ipv4/ip_forward" };
         let up = std::fs::read_to_string(path).is_ok_and(|t| t.trim() != "0");
         if json {
-            return Answer::Json(obj! { if v6 { "ipv6Forwarding" } else { "ipForwarding" } => up });
+            return Answer::Json(json!({ (if v6 { "ipv6Forwarding" } else { "ipForwarding" }): up }));
         }
         Answer::Text(format!("{} forwarding is {}\n", family(v6).to_uppercase(), on(up)))
     }
@@ -254,8 +254,8 @@ impl Server {
         let state = |n: &KNeigh| STATES.get(n.state.trailing_zeros() as usize).copied().unwrap_or("NONE");
         let mac = |n: &KNeigh| n.mac.map_or("-".into(), |m| fmt_mac(&m));
         if json {
-            let one = |n: &KNeigh| Some(obj! { "interface" => self.net.name(n.ifindex), "neighbor" => text(&n.ip?), "mac" => mac(n), "state" => state(n) });
-            return Ok(Answer::Json(obj! { "neighbors" => all.iter().filter_map(one).collect::<Vec<_>>() }));
+            let one = |n: &KNeigh| Some(json!({ "interface": self.net.name(n.ifindex), "neighbor": n.ip?.to_string(), "mac": mac(n), "state": state(n) }));
+            return Ok(Answer::Json(json!({ "neighbors": all.iter().filter_map(one).collect::<Vec<_>>() })));
         }
         let mut s = format!("{:<20} {:<40} {:<18} State\n", "Interface", "Neighbor", "MAC");
         for n in &all {
@@ -273,9 +273,9 @@ impl Server {
             let state = if i.as_ref().is_some_and(|i| i.up) { "Up" } else { "Down" };
             let mac = i.and_then(|i| i.router_mac).map_or("None".into(), |m| fmt_mac(&m));
             let _ = writeln!(s, "{vrf:<37} {vni:<10} {vxlan:<20} {svi:<20} {state:<5} {mac}");
-            all.push(obj! { "vrf" => vrf.as_str(), "vni" => *vni, "vxlanIntf" => vxlan, "sviIntf" => svi, "state" => state, "routerMac" => mac });
+            all.push(json!({ "vrf": vrf.as_str(), "vni": *vni, "vxlanIntf": vxlan, "sviIntf": svi, "state": state, "routerMac": mac }));
         }
-        if json { Answer::Json(obj! { "vrfs" => all }) } else { Answer::Text(s) }
+        if json { Answer::Json(json!({ "vrfs": all })) } else { Answer::Text(s) }
     }
 
     fn show_clients(&self, summary: bool, json: bool) -> Answer {
@@ -286,13 +286,13 @@ impl Server {
             let mut by: BTreeMap<&str, Vec<Json>> = BTreeMap::new();
             for (id, c) in &self.clients {
                 let (v4, v6) = count(c.proto);
-                by.entry(c.proto.name()).or_default().push(obj! {
-                    "sessionId" => *id, "connectedSeconds" => ago(c), "nexthopsTracked" => c.tracked.len(), "nexthopRegistered" => !c.tracked.is_empty(),
-                    "ipv4Routes" => obj! { "current" => v4, }, "ipv6Routes" => obj! { "current" => v6 }, "changes" => c.changes, "routeOwnerNotification" => c.sub.fib_results,
-                    "redistribute" => c.sub.redistribute.iter().map(|p| p.name().into()).collect::<Vec<Json>>(),
-                });
+                by.entry(c.proto.name()).or_default().push(json!({
+                    "sessionId": *id, "connectedSeconds": ago(c), "nexthopsTracked": c.tracked.len(), "nexthopRegistered": !c.tracked.is_empty(),
+                    "ipv4Routes": json!({ "current": v4, }), "ipv6Routes": json!({ "current": v6 }), "changes": c.changes, "routeOwnerNotification": c.sub.fib_results,
+                    "redistribute": c.sub.redistribute.iter().map(|p| p.name().into()).collect::<Vec<Json>>(),
+                }));
             }
-            return Answer::Json(Json::map(by.into_iter().map(|(n, v)| (n.to_string(), Json::Array(v)))));
+            return Answer::Json(Json::from_iter(by.into_iter().map(|(n, v)| (n.to_string(), Json::Array(v)))));
         }
         let mut s = String::new();
         if summary {
@@ -316,7 +316,7 @@ impl Server {
         let (batches, changes, refused) = self.written;
         let waiting = self.rib.stats().queued;
         if json {
-            return Answer::Json(obj! { "batches" => batches, "changes" => changes, "refused" => refused, "queued" => waiting, "batchesInFlight" => self.in_flight });
+            return Answer::Json(json!({ "batches": batches, "changes": changes, "refused": refused, "queued": waiting, "batchesInFlight": self.in_flight }));
         }
         Answer::Text(format!("Zebra dataplane:\nChanges written: {:>20}\nRefused:         {refused:>20}\nBatches:         {batches:>20}\nWaiting:         {waiting:>20}\nBatches on the way: {:>17}\nExport (FPM):    {:>20}\n",
             changes - refused, self.in_flight, if self.export.is_some() { "on" } else { "off" }))
@@ -329,7 +329,7 @@ impl Server {
             let (name, id) = if vrf & rib::INTERNAL != 0 { ("-".into(), 0) } else { (self.net.vrf_name(vrf), vrf) };
             for (afi, n) in [("IPv4", n.0), ("IPv6", n.1)] {
                 let _ = writeln!(s, "{name:<16}{id:<8}{afi:<8}{table:<12}{n}");
-                all.push(obj! { "vrf" => name.as_str(), "vrfId" => id, "afi" => afi, "table" => table, "count" => n });
+                all.push(json!({ "vrf": name.as_str(), "vrfId": id, "afi": afi, "table": table, "count": n }));
             }
         }
         if json { Answer::Json(Json::Array(all)) } else { Answer::Text(s) }
@@ -337,7 +337,7 @@ impl Server {
 
     fn show_queue(&self, json: bool) -> Answer {
         let n = self.rib.stats().queued;
-        if json { Answer::Json(obj! { "currentSize" => n, "batchesInFlight" => self.in_flight }) } else { Answer::Text(format!("Prefixes that wait for the kernel: {n}\nBatches on the way: {}\n", self.in_flight)) }
+        if json { Answer::Json(json!({ "currentSize": n, "batchesInFlight": self.in_flight })) } else { Answer::Text(format!("Prefixes that wait for the kernel: {n}\nBatches on the way: {}\n", self.in_flight)) }
     }
 
     /// `[singleton] [ip|ipv6] [kernel] [ID]`
@@ -369,9 +369,9 @@ impl Server {
             v.retain(|n| only.is_none_or(|o| self.net.links.get(&n.1).is_some_and(|l| self.net.vrf_of(l) == o)));
             v.sort();
             if json {
-                return Ok(Answer::Json(Json::map(v.iter().map(|(i, dev, gw)| {
-                    let mut j = obj! { "interfaceName" => self.net.name(*dev), "type" => if kernel { "kernel" } else { "zebra" } };
-                    gw.iter().for_each(|g| j.put("ip", text(g)));
+                return Ok(Answer::Json(Json::from_iter(v.iter().map(|(i, dev, gw)| {
+                    let mut j = json!({ "interfaceName": self.net.name(*dev), "type": if kernel { "kernel" } else { "zebra" } });
+                    gw.iter().for_each(|g| j["ip"] = json!(g.to_string()));
                     (i.to_string(), j)
                 }))));
             }
@@ -385,7 +385,7 @@ impl Server {
         let of_vrf = only.map(|o| if o == 0 { "default".to_string() } else { self.net.name(o) });
         if json {
             let Json::Object(all) = self.rib.json_groups(&name) else { return Err("no groups".into()) };
-            let fits = |j: &Json| of_vrf.as_ref().is_none_or(|v| matches!(j, Json::Object(o) if o.iter().any(|m| m.0 == "vrf" && m.1 == Json::from(v.as_str()))));
+            let fits = |j: &Json| of_vrf.as_ref().is_none_or(|v| j["vrf"] == v.as_str());
             return Ok(Answer::Json(Json::Object(all.into_iter().filter(|(i, j)| id.is_none_or(|id| *i == id.to_string()) && fits(j)).collect())));
         }
         let mut take = false;
@@ -409,7 +409,7 @@ impl Server {
         let name = |i: u32| self.net.name(i);
         if json {
             let Json::Object(all) = self.rib.json_labels(&name) else { return Err("no labels".into()) };
-            return Ok(Answer::Json(all.into_iter().find(|j| j.0 == n.to_string()).map_or(obj! {}, |j| j.1)));
+            return Ok(Answer::Json(all.into_iter().find(|j| j.0 == n.to_string()).map_or(json!({}), |j| j.1)));
         }
         let mut s = String::new();
         for (_, p, up, to) in self.rib.show_labels(&name).into_iter().filter(|r| r.0 == n) {
@@ -422,8 +422,8 @@ impl Server {
         let only = only.map(|p| p.parse::<Prefix>()).transpose()?;
         let all = self.own.fecs.iter().filter(|f| only.is_none_or(|o| o == *f.0));
         if json {
-            let one = |l: &FecLabel| obj! { "nexthop" => text(&l.gateway), "label" => l.label };
-            return Ok(Answer::Json(Json::map(all.map(|(p, l)| (p.to_string(), Json::Array(l.iter().map(one).collect()))))));
+            let one = |l: &FecLabel| json!({ "nexthop": l.gateway.to_string(), "label": l.label });
+            return Ok(Answer::Json(Json::from_iter(all.map(|(p, l)| (p.to_string(), Json::Array(l.iter().map(one).collect()))))));
         }
         let mut s = String::new();
         for (p, l) in all {
@@ -462,19 +462,19 @@ impl Server {
                     let up = self.in_use(r);
                     let bfd = self.bfd_state(r).map(|b| b.1);
                     let _ = writeln!(s, "   {} ({}{})", r.target(), if up { "active" } else { "inactive" }, bfd.map_or(String::new(), |b| format!(", BFD {b}")));
-                    let mut hop = obj! { "active" => up, "blackhole" => r.blackhole, "bfdMonitored" => r.bfd.is_some() };
-                    r.gateway.iter().for_each(|g| hop.put("gateway", text(g)));
-                    r.ifname.iter().for_each(|i| hop.put("interface", i.as_str()));
+                    let mut hop = json!({ "active": up, "blackhole": r.blackhole, "bfdMonitored": r.bfd.is_some() });
+                    r.gateway.iter().for_each(|g| hop["gateway"] = json!(g.to_string()));
+                    r.ifname.iter().for_each(|i| hop["interface"] = json!(i.as_str()));
                     if let Some(b) = bfd {
-                        hop.put("bfdState", text(&b));
+                        hop["bfdState"] = json!(b.to_string());
                     }
-                    paths.push(obj! { "distance" => r.distance, "tag" => r.tag, "metric" => r.metric, "tableId" => r.table.unwrap_or(0), "nexthops" => vec![hop] });
+                    paths.push(json!({ "distance": r.distance, "tag": r.tag, "metric": r.metric, "tableId": r.table.unwrap_or(0), "nexthops": vec![hop] }));
                 }
-                routes.push(obj! { "prefix" => text(&p), "vrf" => n, "afi" => if p.is_ipv6() { "ipv6" } else { "ipv4" }, "paths" => paths });
+                routes.push(json!({ "prefix": p.to_string(), "vrf": n, "afi": if p.is_ipv6() { "ipv6" } else { "ipv4" }, "paths": paths }));
             }
-            all.push((n.to_string(), obj! { "routes" => routes }));
+            all.push((n.to_string(), json!({ "routes": routes })));
         }
-        Ok(if json { Answer::Json(Json::Object(all)) } else { Answer::Text(s) })
+        Ok(if json { Answer::Json(Json::from_iter(all)) } else { Answer::Text(s) })
     }
 
     fn show_static_bfd(&self, json: bool) -> Answer {
@@ -485,8 +485,8 @@ impl Server {
             let state = b.map_or("no session".into(), |b| b.1.to_string());
             let peer = r.gateway.map_or(String::new(), |g| g.to_string());
             let _ = writeln!(s, "  {} vrf {} peer {peer} (status: {state}){}", r.prefix, r.vrf, if self.in_use(r) { "" } else { " route not in use" });
-            all.push(obj! { "prefix" => text(&r.prefix), "vrf" => r.vrf.as_str(), "peer" => peer, "status" => state, "installed" => self.in_use(r) });
+            all.push(json!({ "prefix": r.prefix.to_string(), "vrf": r.vrf.as_str(), "peer": peer, "status": state, "installed": self.in_use(r) }));
         }
-        if json { Answer::Json(obj! { "path-list" => all }) } else { Answer::Text(s) }
+        if json { Answer::Json(json!({ "path-list": all })) } else { Answer::Text(s) }
     }
 }

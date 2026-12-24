@@ -337,15 +337,15 @@ impl Server {
                 let at = FIRST_RULE + seq;
                 let users: BTreeSet<&str> = self.pbr.rules.iter().filter(|r| r.priority == at && policy(&r.iif) == Some(n)).map(|r| r.iif.as_str()).collect();
                 let rules: Vec<Json> = m.render().lines().map(|l| l.trim().into()).collect();
-                let refused: Vec<Json> = self.pbr.failed.iter().filter(|r| r.0.priority == at).map(|r| text(r.1)).collect();
-                obj! {
-                    "name" => n.as_str(), "sequenceNumber" => *seq, "ruleNumber" => at, "rules" => rules, "installed" => !users.is_empty(),
-                    "interfaces" => users.into_iter().map(Json::from).collect::<Vec<_>>(), "refused" => refused,
-                }
+                let refused: Vec<Json> = self.pbr.failed.iter().filter(|r| r.0.priority == at).map(|r| r.1.to_string().into()).collect();
+                json!({
+                    "name": n.as_str(), "sequenceNumber": *seq, "ruleNumber": at, "rules": rules, "installed": !users.is_empty(),
+                    "interfaces": users, "refused": refused,
+                })
             }).collect()),
             ["interface", ..] => Json::Array(self.conf.ifs.keys().filter_map(|n| {
                 let p = policy(n)?;
-                Some(obj! { "name" => n.as_str(), "policy" => p.as_str(), "valid" => self.conf.pbr_maps.keys().any(|k| k.0 == *p) })
+                Some(json!({ "name": n.as_str(), "policy": p.as_str(), "valid": self.conf.pbr_maps.keys().any(|k| k.0 == *p) }))
             }).collect()),
             ["nexthop-groups", ..] => Json::Array(self.pbr.tables.iter().filter_map(|(u, (vrf, table, _))| {
                 let name = match u {
@@ -355,7 +355,7 @@ impl Server {
                     Use::Redirect(Redirect::Vrf(_)) => return None,
                 };
                 let ok = [false, true].iter().any(|v6| self.rib.owns(*vrf, &any(*v6)));
-                Some(obj! { "name" => name, "table" => *table, "installed" => ok })
+                Some(json!({ "name": name, "table": *table, "installed": ok }))
             }).collect()),
             _ => return Err("expected: show pbr (map [NAME] | interface | nexthop-groups) json".into()),
         })

@@ -4,7 +4,6 @@ pub mod cli;
 pub mod config;
 pub mod dplane;
 pub mod fpm;
-pub mod json;
 pub mod module;
 pub mod net;
 pub mod nl;

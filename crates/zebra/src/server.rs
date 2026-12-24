@@ -25,14 +25,13 @@ pub use srv6::SID_METRIC;
 use crate::config::*;
 use crate::dplane::{self, Batch, Done};
 use crate::fpm::{self, Export, Tap};
-use crate::json::{text, Json};
-use crate::obj;
 use crate::net::{self, *};
 use crate::nl::{self, Msg, Msgs, NlError, NlSock};
 use crate::rib::{self, Rib, RouteView, Topology};
 use crate::table::{FastMap, PrefixTable};
 use owned::*;
 use rib_api::*;
+use serde_json::{json, Value as Json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -2142,11 +2141,11 @@ impl Server {
     }
 
     fn json_fpm(&self) -> Json {
-        let Some(e) = &self.export else { return obj! { "configured" => false } };
-        obj! {
-            "configured" => true, "address" => text(&e.to.ip()), "port" => e.to.port() as u32, "connected" => e.feed.connected(),
-            "connections" => e.feed.connects.load(Ordering::Relaxed), "messagesSent" => e.feed.messages.load(Ordering::Relaxed),
-        }
+        let Some(e) = &self.export else { return json!({ "configured": false }) };
+        json!({
+            "configured": true, "address": e.to.ip().to_string(), "port": e.to.port() as u32, "connected": e.feed.connected(),
+            "connections": e.feed.connects.load(Ordering::Relaxed), "messagesSent": e.feed.messages.load(Ordering::Relaxed),
+        })
     }
 
     fn show(&self, w: &[&str]) -> Result<String, CmdError> {
@@ -2340,8 +2339,8 @@ impl Server {
             let sum = |f: fn(&(usize, usize)) -> usize| n.values().map(f).sum::<usize>();
             let (rib, fib) = (sum(|x| x.0), sum(|x| x.1));
             if json {
-                let one = |(p, (a, b)): (&Proto, &(usize, usize))| obj! { "type" => p.name(), "rib" => *a, "fib" => *b };
-                j.push((v.vrf.1.clone(), obj! { "routes" => n.iter().map(one).collect::<Vec<_>>(), "routesTotal" => rib, "routesTotalFib" => fib }));
+                let one = |(p, (a, b)): (&Proto, &(usize, usize))| json!({ "type": p.name(), "rib": *a, "fib": *b });
+                j.push((v.vrf.1.clone(), json!({ "routes": n.iter().map(one).collect::<Vec<_>>(), "routesTotal": rib, "routesTotalFib": fib })));
                 continue;
             }
             s += &format!("{:<12}{:>10}{:>10}  (vrf {})\n", "Source", "Routes", "FIB", v.vrf.1);
@@ -2354,7 +2353,7 @@ impl Server {
             Some(last) if !all => format!("{}\n", last.1),
             Some(last) => {
                 j.push(last);
-                format!("{}\n", Json::Object(j))
+                format!("{}\n", Json::from_iter(j))
             }
             None => s,
         })))

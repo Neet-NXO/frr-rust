@@ -5,6 +5,7 @@ pub mod gm;
 pub mod msdp;
 pub mod pim;
 
+use proto_rt::wire::pseudo6;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// A cursor over received bytes.
@@ -56,30 +57,18 @@ pub fn put_ip(b: &mut Vec<u8>, a: IpAddr) {
     }
 }
 
-fn sum(mut acc: u32, b: &[u8]) -> u32 {
-    for c in b.chunks(2) {
-        acc += (c[0] as u32) << 8 | c.get(1).copied().unwrap_or(0) as u32;
-        acc = (acc & 0xffff) + (acc >> 16);
-    }
-    acc
-}
-
 /// The Internet checksum. Over data that includes a correct one, the result is 0.
 pub fn checksum(b: &[u8]) -> u16 {
-    !(sum(0, b) as u16)
+    proto_rt::wire::checksum(&[b])
 }
 
 /// The same with the IPv6 pseudo header. For IPv4 addresses it is left out,
 /// which is what both PIM and IGMP want.
 pub fn checksum_ph(src: IpAddr, dst: IpAddr, proto: u8, len: usize, b: &[u8]) -> u16 {
-    let acc = match (src, dst) {
-        (IpAddr::V6(s), IpAddr::V6(d)) => {
-            let a = sum(sum(0, &s.octets()), &d.octets());
-            sum(sum(a, &(len as u32).to_be_bytes()), &[0, 0, 0, proto])
-        }
-        _ => 0,
-    };
-    !(sum(acc, b) as u16)
+    match (src, dst) {
+        (IpAddr::V6(s), IpAddr::V6(d)) => proto_rt::wire::checksum(&[&pseudo6(s, d, len as u32, proto), b]),
+        _ => checksum(b),
+    }
 }
 
 #[cfg(test)]
