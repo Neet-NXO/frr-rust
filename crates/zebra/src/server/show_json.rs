@@ -43,7 +43,7 @@ impl Server {
         Ok(format!("{j}\n"))
     }
 
-    fn json_interface(&self, l: &Link) -> Json {
+    pub(super) fn json_interface(&self, l: &Link) -> Json {
         let updown = |b| if b { "up" } else { "down" };
         let conf = self.conf.ifs.get(&l.name);
         let addrs = self.net.addrs(l.index).iter().map(|a| {
