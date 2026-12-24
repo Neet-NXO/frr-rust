@@ -203,7 +203,7 @@ fn main() {
         return child(Protocol::new(all, host, sets, |sink| ipc::connect(path.as_ref(), Proto::Bgp, sink).unwrap()));
     }
     let count = all.len();
-    assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0, "needs root");
+    nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).expect("needs root");
     Command::new("ip").args(["link", "set", "lo", "up"]).status().expect("ip");
 
     let z = Zebra::start(Options::default()).expect("start");

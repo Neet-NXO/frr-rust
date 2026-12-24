@@ -7,6 +7,7 @@ use std::os::fd::RawFd;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
+use sys::Wake;
 
 pub trait Engine: Send + 'static {
     /// Do what is due, then send what has accumulated.
@@ -26,29 +27,6 @@ enum Msg<E> {
     Rib(RibEvent),
     Job(Job<E>),
     Stop,
-}
-
-struct Wake(RawFd);
-
-impl Wake {
-    fn new() -> io::Result<Wake> {
-        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(Wake(fd)) }
-    }
-    fn wake(&self) {
-        let one = 1u64.to_ne_bytes();
-        unsafe { libc::write(self.0, one.as_ptr().cast(), 8) };
-    }
-    fn clear(&self) {
-        let mut b = [0u8; 8];
-        unsafe { libc::read(self.0, b.as_mut_ptr().cast(), 8) };
-    }
-}
-
-impl Drop for Wake {
-    fn drop(&mut self) {
-        unsafe { libc::close(self.0) };
-    }
 }
 
 /// Talks to an engine on its thread.
@@ -140,11 +118,10 @@ fn run<E: Engine>(mut e: E, rx: Receiver<Msg<E>>, wake: &Wake) {
         raw.clear();
         e.fds(&mut raw);
         fds.clear();
-        fds.push(libc::pollfd { fd: wake.0, events: libc::POLLIN, revents: 0 });
-        fds.extend(raw.iter().map(|fd| libc::pollfd { fd: *fd, events: libc::POLLIN, revents: 0 }));
-        let wait = e.deadline().map_or(60_000, |d| d.saturating_sub(now()).min(60_000)) as i32;
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
-        if n <= 0 {
+        fds.push(sys::watch(wake, false));
+        fds.extend(raw.iter().map(|fd| sys::watch(fd, false)));
+        let wait = e.deadline().map_or(60_000, |d| d.saturating_sub(now()).min(60_000));
+        if sys::poll(&mut fds, Some(std::time::Duration::from_millis(wait))) == 0 {
             continue;
         }
         if fds[0].revents != 0 {

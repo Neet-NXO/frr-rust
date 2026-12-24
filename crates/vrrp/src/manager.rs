@@ -44,7 +44,7 @@ const COMMANDS: &[Command] = {
         c(Interface, "vrrp (1-255) ipv6 X:X::X:X", "Shared IPv6 address"),
         c(Interface, "vrrp (1-255) preempt", "Take over from routers with a lower priority"),
         c(Interface, "vrrp (1-255) checksum-with-ipv4-pseudoheader", "How to compute checksums in version 3"),
-        c(Interface, "vrrp (1-255) priority (1-254)", "The highest becomes the master"),
+        c(Interface, "vrrp (1-255) priority (1-255)", "The highest becomes the master; 255 for the router that has the addresses"),
         c(Interface, "vrrp (1-255) shutdown", "Do not take part"),
         Command::exec("show vrrp [interface INTERFACE] [(1-255)] [json]", "State of the virtual routers"),
         Command::exec("show vrrp [interface INTERFACE] [(1-255)] summary", "One line for each virtual router"),
@@ -131,6 +131,10 @@ impl Protocol for Manager {
 
     fn wants(l: &ConfigLine) -> bool {
         Config::wants(l) || l.line.starts_with("debug vrrp") || l.line.starts_with("no vrrp default ")
+    }
+    fn runs(l: &ConfigLine) -> bool {
+        // Not the defaults for others.
+        matches!((l.section(), &l.words().1[..]), (Section::Interface, ["vrrp", ..]) | (Section::Top, ["vrrp", "autoconfigure", ..]))
     }
 
     fn idle_command(line: &str) -> Result<String, CmdError> {

@@ -5,8 +5,8 @@ use super::*;
 use ::filter::Filters;
 
 impl Server {
-    /// Prefix lists and route maps have changed.
-    pub(super) fn set_routing_filters(&mut self, f: Filters) {
+    /// Prefix lists and route maps are different from now on.
+    pub(super) fn use_routing_filters(&mut self, f: Filters) {
         self.routing = f;
         self.statics.import = true;
         self.sync_maps();
@@ -25,7 +25,8 @@ impl Server {
             m.ifnames = self.net.links.values().map(|l| (l.index, l.name.clone())).collect();
         }
         self.rib.set_maps(m);
-        let none = self.conf.no_default.iter().filter_map(|(n, v6)| Some((self.vrf_named(n)?, *v6))).collect();
+        let vrfs = self.net.links.values().filter(|l| l.is_vrf()).map(|l| (l.index, l.name.clone())).chain([(0, "default".to_string())]);
+        let none = vrfs.flat_map(|(i, n)| [false, true].map(|v6| (i, n.clone(), v6))).filter(|(_, n, v6)| !self.conf.resolves_via_default(n, *v6)).map(|(i, _, v6)| (i, v6)).collect();
         self.rib.set_no_default(none);
     }
 
@@ -72,7 +73,10 @@ impl Server {
                 }
             }
             ["ip" | "ipv6", "nht", "resolve-via-default"] => {
-                if on { self.conf.no_default.remove(&key) } else { self.conf.no_default.insert(key) };
+                let (yes, no) = (&mut self.conf.via_default, &mut self.conf.no_default);
+                let (put, take) = if on { (yes, no) } else { (no, yes) };
+                take.remove(&key);
+                put.insert(key);
                 self.sync_maps();
             }
             ["ip" | "ipv6", what @ ("protocol" | "nht"), p, rest @ ..] => {
@@ -101,12 +105,14 @@ impl Server {
         Ok(())
     }
 
-    /// `ip import-table N [distance D] [route-map NAME]`
+    /// `ip import-table N [mrib] [distance D] [route-map NAME]`
     pub(super) fn configure_import(&mut self, on: bool, v6: bool, w: &[&str]) -> Result<(), CmdError> {
         let table = w[0].parse::<u32>().ok().filter(|t| (1..253).contains(t)).ok_or("the table must be from 1 to 252")?;
         self.statics.import = true;
+        let multicast = w.get(1) == Some(&"mrib");
+        let w = &w[multicast as usize..];
         if !on {
-            return self.conf.imports.remove(&(v6, table)).map(|_| ()).ok_or("this table is not imported".into());
+            return self.conf.imports.remove(&(v6, table, multicast)).map(|_| ()).ok_or("this table is not imported".into());
         }
         let mut i = Import { distance: DISTANCE_IMPORT, map: None };
         for o in w[1..].chunks(2) {
@@ -116,7 +122,7 @@ impl Server {
                 _ => return Err(CmdError::Unknown),
             }
         }
-        self.conf.imports.insert((v6, table), i);
+        self.conf.imports.insert((v6, table, multicast), i);
         Ok(())
     }
 

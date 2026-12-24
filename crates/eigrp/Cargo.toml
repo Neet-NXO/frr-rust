@@ -6,6 +6,9 @@ version.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 module-api = { path = "../module-api" }
 proto-rt = { path = "../proto-rt" }

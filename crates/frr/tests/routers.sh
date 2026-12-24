@@ -275,6 +275,8 @@ up "OSPF again"
 for r in 1 2 3 4; do grep "conf line" "$dir/$r.log" && fail=1; done
 
 for p in ospf isis bfd ldp bgp pim mgmt zebra; do
+    # Without multicast routing in the kernel it is not configured, so there is no process.
+    [ $p = pim ] && [ -z "$(echo x | mcast)" ] && continue
     old=$(vt 1 -c "show memory" | awk -v p=$p '$1 == p { print $2 }')
     [ -n "$old" ] && kill -9 "$old" || { echo "FAILED: no process $p"; fail=1; continue; }
     want "$p was killed: a new process" "^$p +[0-9]+" sh -c "'$bin/vtysh' -s '$dir/1.sock' -c 'show memory' | grep -v ' $old '"

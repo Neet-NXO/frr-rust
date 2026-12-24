@@ -212,8 +212,11 @@ fn summary_json(e: &Engine, net: impl Fn(&[u8]) -> String) -> Value {
     if c.fabric {
         j["tier"] = json!(tier(e));
     }
-    // More than one overwrite each other in FRR.
     c.areas.iter().for_each(|a| j["net"] = json!(net(a)));
+    // In FRR more than one overwrite each other.
+    if c.areas.len() > 1 {
+        j["nets"] = c.areas.iter().map(|a| net(a)).collect();
+    }
     let counters = |v: &[u64; 10]| PDUS.iter().filter(|n| v[n.2] != 0).map(|n| (n.1.to_string(), json!(v[n.2]))).collect::<Map<_, _>>();
     let mut tx = counters(&e.stats.tx);
     tx.insert("lsp-rxmt".into(), json!(e.stats.resent));

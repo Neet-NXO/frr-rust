@@ -320,8 +320,10 @@ impl Server {
             (false, ["encapsulation"] | ["encapsulation", "source-address", ..]) => self.conf.srv6_source = None,
             (true, ["locators", "locator", n]) => drop(self.conf.locators.entry(n.to_string()).or_default()),
             (false, ["locators", "locator", n]) => {
-                self.conf.locators.remove(*n).ok_or("no such locator")?;
+                self.conf.locators.remove(*n).ok_or(CmdError::Absent("no such locator"))?;
             }
+            (false, ["locators"]) => self.conf.locators.clear(),
+            (false, ["locators", "locator", n, ..]) if !self.conf.locators.contains_key(*n) => return Err(CmdError::Absent("no such locator")),
             (_, ["locators", "locator", n, rest @ ..]) => {
                 let mut c = self.conf.locators.get(*n).cloned().unwrap_or_default();
                 match (on, rest) {
@@ -369,7 +371,7 @@ impl Server {
             }
             (false, ["static-sids"]) => self.conf.sids.clear(),
             (false, ["static-sids", "sid", p, ..]) => {
-                self.conf.sids.remove(&p.parse::<Prefix>()?).ok_or("no such segment")?;
+                self.conf.sids.remove(&p.parse::<Prefix>()?).ok_or(CmdError::Absent("no such segment"))?;
             }
             _ => return Err(CmdError::Unknown),
         }

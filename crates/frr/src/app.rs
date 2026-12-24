@@ -1,5 +1,6 @@
 //! The command line options, and what each kind of process does.
 
+use sys::signal::Kind as Signal;
 use crate::child::{self, ServiceDef};
 use crate::guard::{self, Env, Guard, Listen, MGMT};
 use crate::host::{notify, Options, Processes};
@@ -13,12 +14,12 @@ use lexopt::prelude::*;
 use std::process::ExitCode;
 
 /// The process that speaks NETCONF and gRPC.
-const NORTHBOUND: &str = "northbound";
+pub(crate) const NORTHBOUND: &str = "northbound";
 
 const USAGE: &str = "\
 Usage: frr [options]
-Runs all routing protocols, each in a process of its own that is started again
-if it dies. Command line: vtysh
+Runs the routing protocols that are configured, each in a process of its own that
+is started again if it dies. Command line: vtysh
 
   -f FILE    configuration (default /etc/frr/frr.conf)
   -s PATH    socket for vtysh (default /run/frr/vtysh.sock)
@@ -168,12 +169,19 @@ pub fn main(modules: impl Fn(&Args) -> Vec<Box<dyn Module>>, services: &'static 
     if a.check {
         return check_file(&a.config);
     }
-    guard::block_signals();
+    if let Err(e) = guard::block_signals() {
+        error!("signals: {e}");
+        return ExitCode::FAILURE;
+    }
     guard::set_retain(a.retain);
     logging::init();
     let r = match a.child.clone() {
         None => run_guard(&a, &all, services),
         Some(name) => {
+            // If the main process is killed, end in good order.
+            if !guard::end_with_parent(rustix::process::Signal::TERM) {
+                return ExitCode::FAILURE;
+            }
             guard::offer_to_oom_killer();
             let env = Env { run_dir: a.run_dir.clone(), state_dir: a.state_dir.clone(), restarted: std::env::var_os("FRR_RESTARTED").is_some() };
             title(&name);
@@ -211,7 +219,7 @@ fn check_file(p: &std::path::Path) -> ExitCode {
 /// As `ps` and `top` show it.
 fn title(name: &str) {
     if let Ok(n) = std::ffi::CString::new(format!("frr-{name}")) {
-        unsafe { libc::prctl(libc::PR_SET_NAME, n.as_ptr()) };
+        let _ = rustix::thread::set_name(&n);
     }
 }
 
@@ -231,16 +239,14 @@ fn run_guard(a: &Args, all: &[Box<dyn Module>], services: &[ServiceDef]) -> Resu
     if a.netconf || a.grpc.is_some() {
         modules.push(NORTHBOUND.into());
     }
+    let optional = all.iter().filter(|m| m.demand().is_some()).map(|m| m.name().to_string()).collect();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    Guard { run_dir: a.run_dir.clone(), args, vtysh: a.socket.clone(), sockets, modules, services }.run()
+    Guard { run_dir: a.run_dir.clone(), args, vtysh: a.socket.clone(), sockets, modules, optional, services }.run()
 }
 
 /// It has nothing that others depend on: it asks the management for everything, and
 /// clients connect again if it restarts.
 fn run_northbound(a: &Args, env: Env) -> Result<(), String> {
-    // Times are printed by a library that would give them in the local zone.
-    // SAFETY: only the main thread runs yet.
-    unsafe { std::env::set_var("TZ", "UTC") };
     let e = |e: std::io::Error| e.to_string();
     let store = std::sync::Arc::new(northbound::store::Store::new(northbound::store::Settings {
         vtysh: a.socket.clone(),
@@ -256,8 +262,8 @@ fn run_northbound(a: &Args, env: Env) -> Result<(), String> {
     }
     loop {
         match guard::next_signal(None) {
-            Some(libc::SIGUSR1) => logging::reopen(),
-            Some(libc::SIGTERM) => unsafe { libc::_exit(0) },
+            Some(Signal::SIGUSR1) => logging::reopen(),
+            Some(Signal::SIGTERM) => sys::exit_now(0),
             _ => {}
         }
     }
@@ -286,14 +292,14 @@ fn run_management(a: &Args, all: Vec<Box<dyn Module>>, env: Env) -> Result<(), S
             let failed = r.is_err();
             let _ = tx.send(r);
             if failed {
-                unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+                guard::kill(std::process::id() as i32, Signal::SIGTERM);
             }
         })
         .map_err(|e| e.to_string())?;
     let mut host: Option<std::sync::Arc<Host>> = None;
     loop {
         match guard::next_signal(None) {
-            Some(libc::SIGHUP) => {
+            Some(Signal::SIGHUP) => {
                 if host.is_none() {
                     host = rx.try_recv().ok().and_then(Result::ok);
                 }
@@ -308,15 +314,15 @@ fn run_management(a: &Args, all: Vec<Box<dyn Module>>, env: Env) -> Result<(), S
                     Err(e) => error!("{}: {e}", h.opt.config.display()),
                 }
             }
-            Some(libc::SIGUSR1) => logging::reopen(),
-            Some(libc::SIGTERM) => break,
+            Some(Signal::SIGUSR1) => logging::reopen(),
+            Some(Signal::SIGTERM) => break,
             _ => {}
         }
     }
     match rx.try_recv() {
         Ok(Err(e)) => Err(e),
         // Not by returning: threads that hang must not keep the process.
-        _ => unsafe { libc::_exit(0) },
+        _ => sys::exit_now(0),
     }
 }
 

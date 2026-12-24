@@ -1,0 +1,91 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ neighbor 10.0.0.2 remote-as 65000
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ address-family ipv4 unicast
+  network 10.99.0.0/16
+  rd vpn export 65000:9
+  rt vpn both 65000:100
+  route-map vpn import FROM
+  route-map vpn export TO
+  label vpn export 900
+  import vpn
+  export vpn
+ exit-address-family
+ address-family ipv4 vpn
+  neighbor 10.0.0.2 activate
+ exit-address-family
+router bgp 65001 vrf OVRED
+ bgp router-id 10.0.0.1
+ no bgp network import-check
+ address-family ipv4 unicast
+  network 10.1.0.0/16
+  network 10.2.0.0/16
+  network 10.3.0.0/16
+  rd vpn export 65000:1
+  rt vpn export 65000:100
+  route-map vpn export OUT
+  label vpn export 1001
+  export vpn
+ exit-address-family
+router bgp 65000 vrf OVBLUE
+ bgp router-id 10.0.0.1
+ no bgp network import-check
+ address-family ipv4 unicast
+  network 10.4.0.0/16
+  rd vpn export 65000:2
+  rt vpn export 65000:100
+  route-map vpn export OUT
+  nexthop vpn export 192.0.2.2
+  label vpn export 1002
+  export vpn
+ exit-address-family
+exit
+ip prefix-list ONE seq 5 permit 10.1.0.0/16
+ip prefix-list TWO seq 5 permit 10.2.0.0/16
+bgp as-path access-list EMPTY seq 5 permit ^$
+bgp extcommunity-list standard HUNDRED seq 5 permit rt 65000:100
+route-map OUT deny 5
+ match ip address prefix-list TWO
+exit
+route-map OUT permit 10
+ match extcommunity HUNDRED
+ match source-protocol bgp
+ set ip next-hop 192.0.2.77
+ set community 65000:10
+exit
+route-map OUT permit 20
+ set community 65000:20
+exit
+route-map FROM permit 10
+ match ip address prefix-list ONE
+ match as-path EMPTY
+ set as-path prepend 65432
+ set metric 77
+ set ip next-hop 192.0.2.50
+exit
+route-map FROM permit 20
+ set metric 78
+ set ip next-hop 192.0.2.51
+exit
+route-map TO permit 10
+ match src-peer 10.0.0.11
+ set community 65000:11 additive
+exit
+route-map TO permit 20
+ match peer local
+ set community 65000:12
+exit
+route-map TO permit 30
+ set community 65000:13
+exit
+---
+peer 2 af=v4,vpn4
+peer 11
+peer 12
+send 11 10.5.0.0/16 comm=65011:1
+send 12 10.6.0.0/16
+dump a

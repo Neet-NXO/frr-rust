@@ -81,6 +81,8 @@ pub struct Open {
     pub llgr: Vec<(Family, bool, u32)>,
     pub role: Option<Role>,
     pub hostname: Option<String>,
+    /// Sent along with `hostname`.
+    pub domainname: String,
     /// (family, can receive ORF, can send ORF), prefix ORF type 64.
     pub orf: Vec<(Family, bool, bool)>,
     /// A link-local address alone is a complete next hop.
@@ -178,7 +180,9 @@ impl Open {
             let h = &h.as_bytes()[..h.len().min(64)];
             let mut v = vec![h.len() as u8];
             v.extend_from_slice(h);
-            v.push(0);
+            let d = &self.domainname.as_bytes()[..self.domainname.len().min(64)];
+            v.push(d.len() as u8);
+            v.extend_from_slice(d);
             c.push((CAP_FQDN, v));
         }
         if self.link_local {
@@ -390,6 +394,8 @@ impl Open {
             CAP_FQDN => {
                 let n = r.u8()? as usize;
                 self.hostname = Some(String::from_utf8_lossy(r.take(n)?).into_owned());
+                let d = r.u8().map_or(0, usize::from);
+                self.domainname = r.take(d).map_or(String::new(), |d| String::from_utf8_lossy(d).into_owned());
             }
             CAP_DYNAMIC => self.dynamic = true,
             CAP_LINK_LOCAL => self.link_local = true,
@@ -501,6 +507,7 @@ mod tests {
             llgr: vec![(Family::V4Unicast, false, 3600)],
             role: Some(Role::Customer),
             hostname: Some("r1".into()),
+            domainname: "example.net".into(),
             orf: vec![(Family::V4Unicast, true, true)],
             link_local: true,
             dynamic: true,

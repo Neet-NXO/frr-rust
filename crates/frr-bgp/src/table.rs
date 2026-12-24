@@ -35,6 +35,8 @@ pub const P_LLGR: u16 = 8;
 /// Locally originated aggregate / route suppressed by one.
 /// Damped (RFC 2439).
 pub const P_DAMPED: u16 = 0x20;
+/// A Flowspec rule about addresses that belong to somebody else (RFC 8955, section 6).
+pub const P_INFEASIBLE: u16 = 0x100;
 /// RPKI state in bits 6-7: 0 = not checked, 1 valid, 2 not found, 3 invalid.
 pub const P_RPKI_SHIFT: u16 = 6;
 

@@ -184,8 +184,8 @@ fn connections() {
     loop {
         let mut fds = vec![];
         l.fds(&mut fds);
-        let mut p: Vec<_> = fds.iter().map(|fd| libc::pollfd { fd: *fd, events: libc::POLLIN, revents: 0 }).collect();
-        unsafe { libc::poll(p.as_mut_ptr(), p.len() as _, 20) };
+        let mut p: Vec<_> = fds.iter().map(|fd| sys::watch(fd, false)).collect();
+        sys::poll(&mut p, Some(std::time::Duration::from_millis(20)));
         let e = &mut net.nodes[0].e;
         if let Ok(c) = rx.try_recv() {
             l.open(c).unwrap();

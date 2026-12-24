@@ -1,0 +1,47 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ bgp conditional-advertisement timer 5
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ address-family ipv4 unicast
+  neighbor 10.0.0.12 advertise-map ADV exist-map WHEN
+  neighbor 10.0.0.12 route-map OUT out
+  neighbor 10.0.0.12 prefix-list L out
+  neighbor 10.0.0.13 advertise-map ADV non-exist-map WHEN
+exit
+ip prefix-list L seq 5 deny 10.3.0.0/16
+ip prefix-list L seq 10 permit any
+ip prefix-list SOME seq 5 permit 10.1.0.0/16
+ip prefix-list SOME seq 10 permit 10.3.0.0/16
+ip prefix-list COND seq 5 permit 10.9.0.0/16
+route-map ADV permit 10
+ match ip address prefix-list SOME
+ set community 65000:1
+exit
+route-map WHEN permit 10
+ match ip address prefix-list COND
+exit
+route-map OUT deny 10
+ match ip address prefix-list SOME
+exit
+route-map OUT permit 20
+ set community 65000:2
+exit
+---
+peer 11
+peer 12
+peer 13
+send 11 10.1.0.0/16
+send 11 10.2.0.0/16
+send 11 10.3.0.0/16
+sleep 12
+dump without
+send 11 10.9.0.0/16
+sleep 12
+dump with
+withdraw 11 10.9.0.0/16
+sleep 12
+dump without again

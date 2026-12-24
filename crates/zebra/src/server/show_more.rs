@@ -152,7 +152,7 @@ impl Server {
         let mut all = vec![];
         let mut s = String::new();
         for v in self.vrfs(vrf)? {
-            let by_default = !self.conf.no_default.contains(&(v.name.clone(), v6));
+            let by_default = self.conf.resolves_via_default(&v.name, v6);
             let mut hops: Vec<&NextHopStatus> = self.rib.all_tracked()
                 .filter(|h| h.vrf == v.id && h.addr.is_ipv6() == v6 && only.is_none_or(|o| o == h.addr)).collect();
             hops.sort_by_key(|h| (h.addr, h.color));
@@ -423,9 +423,16 @@ impl Server {
         let all = self.own.fecs.iter().filter(|f| only.is_none_or(|o| o == *f.0));
         if json {
             let one = |l: &FecLabel| json!({ "nexthop": l.gateway.to_string(), "label": l.label });
-            return Ok(Answer::Json(Json::from_iter(all.map(|(p, l)| (p.to_string(), Json::Array(l.iter().map(one).collect()))))));
+            let mut j: BTreeMap<String, Vec<Json>> = all.map(|(p, l)| (p.to_string(), l.iter().map(one).collect())).collect();
+            for (p, l) in self.conf.bindings.iter().filter(|f| only.is_none_or(|o| o == *f.0)) {
+                j.entry(p.to_string()).or_default().push(json!({ "label": *l, "configured": true }));
+            }
+            return Ok(Answer::Json(Json::from_iter(j)));
         }
         let mut s = String::new();
+        for (p, l) in self.conf.bindings.iter().filter(|f| only.is_none_or(|o| o == *f.0)) {
+            let _ = writeln!(s, "{p}\n  Label: {}, Configured", fmt_label(*l));
+        }
         for (p, l) in all {
             let _ = writeln!(s, "{p}");
             l.iter().for_each(|l| {
@@ -439,6 +446,7 @@ impl Server {
     fn in_use(&self, r: &StaticRoute) -> bool {
         let table = r.table.and_then(|t| self.vrf_of_table(t));
         let Some(vrf) = (if r.table.is_some() { table } else { self.vrf_named(&r.vrf) }) else { return false };
+        let Some(vrf) = r.from.map_or(Some(vrf), |s| self.rib.find_source(vrf, &s)) else { return false };
         let dev = r.ifname.as_ref().map(|i| self.net.by_name(i).map_or(u32::MAX, |l| l.index));
         self.statics.routes.get(&(vrf, r.prefix, rib::static_sub(r.distance, r.metric)))
             .is_some_and(|a| a.group.nexthops().iter().any(|n| n.gateway == r.gateway && n.ifindex == dev.unwrap_or(0) && n.blackhole == r.blackhole))
@@ -451,12 +459,13 @@ impl Server {
         };
         let (mut s, mut all) = (String::new(), vec![]);
         for n in names {
-            let mut of: BTreeMap<Prefix, Vec<&StaticRoute>> = BTreeMap::new();
-            self.conf.statics.iter().filter(|s| s.vrf == n).for_each(|s| of.entry(s.prefix).or_default().push(s));
+            let mut of: BTreeMap<(Prefix, Option<Prefix>), Vec<&StaticRoute>> = BTreeMap::new();
+            self.conf.statics.iter().filter(|s| s.vrf == n).for_each(|s| of.entry((s.prefix, s.from)).or_default().push(s));
             let _ = writeln!(s, "VRF {n}:");
             let mut routes = vec![];
-            for (p, v) in of {
-                let _ = writeln!(s, "  {p}");
+            for ((p, _), v) in of {
+                let dest = v[0].dest();
+                let _ = writeln!(s, "  {dest}");
                 let mut paths = vec![];
                 for r in v {
                     let up = self.in_use(r);
@@ -470,7 +479,7 @@ impl Server {
                     }
                     paths.push(json!({ "distance": r.distance, "tag": r.tag, "metric": r.metric, "tableId": r.table.unwrap_or(0), "nexthops": vec![hop] }));
                 }
-                routes.push(json!({ "prefix": p.to_string(), "vrf": n, "afi": if p.is_ipv6() { "ipv6" } else { "ipv4" }, "paths": paths }));
+                routes.push(json!({ "prefix": dest, "vrf": n, "afi": if p.is_ipv6() { "ipv6" } else { "ipv4" }, "paths": paths }));
             }
             all.push((n.to_string(), json!({ "routes": routes })));
         }

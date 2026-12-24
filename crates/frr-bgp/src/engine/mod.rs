@@ -232,6 +232,7 @@ pub struct SessionConf {
     pub ebgp: bool,
     pub martian: bool,
     pub hostname: String,
+    pub domainname: String,
     pub gr_time: u16,
     pub gr_restarting: bool,
     pub gr_forwarding: bool,
@@ -527,6 +528,8 @@ pub struct Inst {
     pub(self) stats: snmp::VrfStats,
     /// Installed Flowspec rules, and for which VRF.
     flows: (VrfId, Vec<rib_api::FlowRule>),
+    /// Unicast routes that changed since the rules were last compared with them.
+    flow_moved: BTreeSet<Prefix>,
 }
 
 pub struct Engine {
@@ -877,6 +880,7 @@ impl Engine {
                         vpn_label: [None; 2],
                         stats: snmp::VrfStats::new(),
                         flows: Default::default(),
+                        flow_moved: Default::default(),
                     });
                     (self.insts.len() - 1, true)
                 }
@@ -897,7 +901,8 @@ impl Engine {
                 if f == f.table() && (self.insts[i].tabs[f as usize].is_some() || n.af[f as usize] != Default::default()) {
                     let aggs = &n.af[f as usize].aggregates;
                     let aggs_changed = was.af[f as usize].aggregates != *aggs
-                        || aggs.iter().any(|a| changed.map(&a.route_map) || changed.map(&a.suppress_map));
+                        || aggs.iter().any(|a| changed.map(&a.route_map) || changed.map(&a.suppress_map))
+                        || was.graceful_shutdown != n.graceful_shutdown;
                     self.tab(i, f);
                     if aggs_changed || fresh {
                         self.reset_aggregates(i, f);
@@ -926,6 +931,7 @@ impl Engine {
         self.sync_leaks();
         self.evpn.stale = true;
         self.flows_dirty = true;
+        self.flow_recheck_all();
         self.ls_configure();
         self.subscribe();
         self.find_neighbours();
@@ -985,6 +991,7 @@ impl Engine {
             ebgp: kind == PeerKind::Ebgp,
             martian: n.martian,
             hostname: self.hostname.clone(),
+            domainname: self.conf.domainname.clone().unwrap_or_default(),
             gr_time: n.gr_restart_time,
             gr_restarting: inst.hold_until.is_some() && n.gr_restart,
             gr_forwarding: n.gr_preserve_fw,
@@ -1734,7 +1741,8 @@ impl Engine {
             RibEvent::LocatorGone { name } => self.locator_gone(&name),
             RibEvent::SidFailed { sid, error } => module_api::info!("segment {sid} was not installed: {error}"),
             RibEvent::Closed => module_api::info!("the RIB has ended; sessions and routes stay until it is back"),
-            RibEvent::VxlanGroups(_) | RibEvent::Policy { .. } => {}
+            RibEvent::LabelBindings(l) => self.label_bindings(l),
+            RibEvent::VxlanGroups(_) | RibEvent::MulticastTable(_) | RibEvent::Policy { .. } => {}
         }
         self.mark();
     }
@@ -1970,7 +1978,7 @@ impl Engine {
         let evpn = self.conf.instances.iter().any(|i| i.evpn.all_vni);
         protos.sort_unstable();
         protos.dedup();
-        let _ = r.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, redistribute: protos, fib_results: fib, locators, static_sids: self.ls.fabric.is_some(), evpn, ..Default::default() });
+        let _ = r.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, redistribute: protos, fib_results: fib, locators, static_sids: self.ls.fabric.is_some(), evpn, label_bindings: true, ..Default::default() });
     }
 
     // ---- decision process ----------------------------------------------
@@ -2006,6 +2014,10 @@ impl Engine {
             let mut again = false;
             for i in 0..self.insts.len() {
                 for f in FAMILIES {
+                    // After the unicast routes, which decide who may send which rule.
+                    if f == Family::V4Flowspec {
+                        self.flow_recheck(i);
+                    }
                     if self.insts[i].tabs[f as usize].as_ref().is_some_and(|t| !t.dirty.is_empty()) {
                         self.decide(i, f);
                         again = true;
@@ -2036,7 +2048,7 @@ impl Engine {
     fn usable(&self, f: Family, p: &Path, nh: u32, from: PeerId, need_conn: bool) -> (bool, u32) {
         let nhs = &self.nhs.list;
         match nhs.get(nh as usize) {
-            _ if f.flowspec() || f == Family::LinkState => (true, 0),
+            _ if f.flowspec() || f == Family::LinkState => (p.flags & P_INFEASIBLE == 0, 0),
             // VPN routes are passed on whether or not we could use them.
             n if f.vpn() && p.peer != LOCAL => (true, n.map_or(0, |n| n.metric)),
             // Endpoints of tunnels can be anywhere.
@@ -2058,6 +2070,11 @@ impl Engine {
     fn decide(&mut self, i: usize, f: Family) {
         let mut tab = self.insts[i].tabs[f as usize].take().unwrap();
         let dirty = std::mem::take(&mut tab.dirty);
+        self.flow_verify(i, f, &mut tab, &dirty);
+        let flows = [(Family::V4Unicast, Family::V4Flowspec), (Family::V6Unicast, Family::V6Flowspec)]
+            .iter()
+            .any(|(u, t)| *u == f && self.insts[i].tabs[*t as usize].as_ref().is_some_and(|t| !t.t.is_empty()));
+        let mut moved = vec![];
         let conf = &self.insts[i].conf;
         let af = &conf.af[f as usize];
         let max = af.paths();
@@ -2082,7 +2099,7 @@ impl Engine {
         let origins = std::mem::take(&mut tab.origin);
         let origin = |p: &Path| origins.get(&(cur.get().0, p.path_id)).copied();
         let distance = |p: &Path| self.distance(i, f, cur.get().1, p, origin(p).map_or(p.peer, |o| o.1));
-        let mac = |a: &Attrs| evpn::rank(a, &|e| self.evpn.segs.contains_key(e));
+        let mac = |a: &Attrs| evpn::rank(a, &|e| self.evpn.attached(e));
         let cx = decision::Ctx {
             conf,
             store: &self.store,
@@ -2119,6 +2136,9 @@ impl Engine {
                 }
             }
             let changed = touched || best != was;
+            if flows && changed {
+                moved.extend(cur.get().1);
+            }
             if let Some(p) = cur.get().1.filter(|_| debug::on(debug::BESTPATH)).filter(|p| debug::prefix(debug::BESTPATH, p)) {
                 let name = |b: u16| tab.t.paths(d).get(b as usize).map_or("none".into(), |x| self.peers[x.peer as usize].as_ref().map_or("self".into(), |p| p.name()));
                 module_api::debug!("{p}({}): {n} paths, best path from {}, {} multipaths{}", self.vname(i), name(best), multi.len(), if changed { ", changed" } else { "" });
@@ -2169,6 +2189,7 @@ impl Engine {
             self.submit(b);
         }
         self.insts[i].tabs[f as usize] = Some(tab);
+        self.insts[i].flow_moved.extend(moved);
         if vpn_src {
             self.leak_export(i, f, &leaks);
         }
@@ -2265,8 +2286,7 @@ impl Engine {
         let key = tab.t.key(d);
         let mut a = e.attrs.clone();
         if let Some(m) = &af.table_map {
-            let mut c = crate::policy::RmCtx::default();
-            c.set_key(f, key);
+            let mut c = self.copy_ctx(f, key, from, &a, conf.asn);
             if !self.conf.policies.run(m, &mut a, &mut c) {
                 return None;
             }
@@ -2324,9 +2344,12 @@ impl Engine {
         }
         // A segment need not be on the link, wherever the neighbour is.
         let recursive = multihop || hops.iter().any(|h| matches!(h.encap, rib_api::Encap::Srv6(_)));
-        let mut r = RouteAttrs::new(NextHopGroup::new(hops, recursive), dist);
+        let mut group = NextHopGroup::new(hops, recursive);
+        group.underlay_weights = conf.underlay_weights && group.nexthops().iter().all(|h| h.weight == 1);
+        let mut r = RouteAttrs::new(group, dist);
         r.metric = if a.has(attr::F_MED) { a.med } else { 0 };
         r.tag = a.x().tag;
+        r.learned = self.peers[from as usize].as_ref().map(|p| rib_api::Learned { from: p.ip(), asn: crate::wire::aspath::neighbor_as(&a.as_path) });
         Some((r, table))
     }
 
@@ -2587,7 +2610,5 @@ fn tracked_nexthop(a: &Attrs) -> IpAddr {
 }
 
 fn ifindex_by_name(n: &str) -> Option<u32> {
-    let n = std::ffi::CString::new(n).ok()?;
-    // SAFETY: reads a terminated string.
-    Some(unsafe { libc::if_nametoindex(n.as_ptr()) }).filter(|i| *i != 0)
+    nix::net::if_::if_nametoindex(n).ok()
 }

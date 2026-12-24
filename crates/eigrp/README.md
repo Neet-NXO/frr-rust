@@ -33,19 +33,7 @@ the engine, one for each `router eigrp`.
 
 ## Differences from FRR
 
-FRR 10.7.1's `eigrpd` is unfinished in many places. What we do and it does not:
-
-- **It ignores all news of longer or lost ways** (`eigrp_topology_update_distance` returns
-  before it stores a greater distance). Behind an FRR router, a lost network therefore stays
-  in the tables of all others until the neighbor goes down. We cannot help this from outside.
-- It does not answer queries for networks that it does not know. Such a computation ends when
-  the neighbor is reset, after `timers active-time`.
-- MD5 authentication does not work, not even between two FRRs: the receiver includes the IP
-  header in what it checks. We follow Cisco's format, and accept the hellos of FRR.
-- `redistribute` and `ip summary-address` are accepted there, and external routes received, but
-  all that has no effect.
-- `show ip eigrp neighbors` has real values for uptime, SRTT and RTO; `topology A.B.C.D/M` also
-  shows the parts of the metric.
+See [docs/frr-differences.md](../../docs/frr-differences.md).
 
 ## Limits
 

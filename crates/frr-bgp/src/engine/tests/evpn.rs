@@ -15,7 +15,7 @@ fn vtep(n: u8) -> IpAddr {
 
 fn vni(v: u32, l3: bool, vrf: u32) -> RibEvent {
     let router_mac = Some(if l3 { [2, 0, 0, 0, 1, v as u8] } else { [2, 0, 0, 0, 2, v as u8] });
-    RibEvent::Vni(VniInfo { vni: v, l3, up: true, vrf: VrfId(vrf), local_vtep: Some(vtep(1)), svi: 100 + v, router_mac })
+    RibEvent::Vni(VniInfo { vni: v, l3, up: true, vrf: VrfId(vrf), local_vtep: Some(vtep(1)), svi: 100 + v, router_mac, prefixes_only: false })
 }
 
 fn mac(v: u32, mac: rib_api::Mac, ip: Option<&str>, seq: u32) -> LocalMac {
@@ -188,7 +188,7 @@ fn routes_between_vrfs() {
     // Through a gateway in the VRF.
     n.evpn(2, &p(Some("192.168.1.9")), Some("rt=65000:50"));
     assert_eq!(m.get(7, "10.9.0.0/16"), "-");
-    let there = || RibEvent::NextHop(rib_api::NextHopStatus { vrf: VrfId(7), addr: "192.168.1.9".parse().unwrap(), reachable: true, connected: true, metric: 0, ifindexes: vec![], color: 0, labels: Default::default(), nexthops: vec![], distance: 0, prefix: None });
+    let there = || RibEvent::NextHop(rib_api::NextHopStatus { vrf: VrfId(7), addr: "192.168.1.9".parse().unwrap(), reachable: true, connected: true, metric: 0, ifindexes: vec![], color: 0, labels: Default::default(), nexthops: vec![], distance: 0, prefix: None, gateways: vec![], learned: None });
     n.rib(there());
     assert!(m.get(7, "10.9.0.0/16").starts_with("192.168.1.9 [200/0]"), "{}", m.get(7, "10.9.0.0/16"));
     n.conf("router bgp 65000\n address-family l2vpn evpn\n enable-resolve-overlay-index");
@@ -223,7 +223,7 @@ fn a_vrf_needs_no_configuration() {
 #[test]
 fn segments() {
     let (mut n, m) = setup("");
-    n.rib(RibEvent::Segment(SegmentInfo { esi: ES, ifindex: 9, up: true, df_preference: 100, vnis: vec![10, 20] }));
+    n.rib(RibEvent::Segment(SegmentInfo { esi: ES, ifindex: 9, up: true, df_preference: 100, vnis: vec![10, 20], bypass: false }));
     let a = n.evpn_adv(2);
     let one = |s: &str| a.lines().filter(|l| l.contains(s)).collect::<Vec<_>>();
     let es = one(":[4]:");
@@ -250,11 +250,88 @@ fn segments() {
     // A host behind it.
     n.evpn(2, &Route { esi: ES, ..host(M1, None, 10, 0) }, Some("rt=65000:10"));
     assert!(m.overlay().contains("10 02:00:00:00:00:01=es 7 seq 0"), "{}", m.overlay());
-    n.rib(RibEvent::Segment(SegmentInfo { esi: ES, ifindex: 9, up: false, df_preference: 100, vnis: vec![10, 20] }));
+    n.rib(RibEvent::Segment(SegmentInfo { esi: ES, ifindex: 9, up: false, df_preference: 100, vnis: vec![10, 20], bypass: false }));
     assert_eq!((n.evpn_adv(3).matches(":[4]:[00").count(), n.evpn_adv(3).matches(":[1]:[4294967295]").count()), (0, 0), "{}", n.evpn_adv(3));
     n.rib(RibEvent::SegmentGone { esi: ES });
     n.lost(2);
     assert!(!m.overlay().contains("es 7=["), "{}", m.overlay());
+    n.finish();
+}
+
+/// Of a host on a shared segment the RIB hears from the others too, whatever it has itself.
+#[test]
+fn hosts_on_a_shared_segment() {
+    let (mut n, m) = setup("");
+    n.rib(RibEvent::Segment(SegmentInfo { esi: ES, ifindex: 9, up: true, df_preference: 100, vnis: vec![10], bypass: false }));
+    let there = |p: u8, ip| Route { esi: ES, rd: format!("10.0.0.{p}:5").parse().unwrap(), ..host(M1, ip, 10, 0) };
+    let told = |m: &Mock, s: &str| assert_eq!(m.overlay().lines().filter(|l| l.contains(&nlri::octets(&M1))).collect::<Vec<_>>().join(";"), s);
+    n.evpn(2, &there(2, None), Some("rt=65000:10"));
+    told(&m, "10 02:00:00:00:00:01=es 7 seq 0");
+    // Announced on behalf of the other one, which keeps what it is told.
+    let proxy = LocalMac { esi: Some(ES), flags: MacFlags { proxy: true, ..Default::default() }, ..mac(10, M1, None, 0) };
+    n.rib(RibEvent::LocalMac(proxy));
+    let mine = |n: &Net| n.evpn_adv(3).lines().filter(|l| l.contains(":[2]:") && l.contains("nh=10.0.0.1 ")).collect::<Vec<_>>().join(";");
+    assert!(mine(&n).contains("ND:") || mine(&n).contains("Proxy") || mine(&n).contains("0608"), "{}", mine(&n));
+    told(&m, "10 02:00:00:00:00:01=es 7 seq 0");
+    // The one that has heard it itself counts more than one that repeats it.
+    n.evpn(2, &there(2, None), Some("rt=65000:10 ecomm=0608040000000000"));
+    told(&m, "10 02:00:00:00:00:01=es 7 seq 0 proxy");
+    n.evpn(3, &there(3, None), Some("rt=65000:10"));
+    told(&m, "10 02:00:00:00:00:01=es 7 seq 0");
+    n.rib(RibEvent::LocalMac(LocalMac { flags: MacFlags::default(), ..proxy }));
+    told(&m, "10 02:00:00:00:00:01=es 7 seq 0");
+    n.evpn(3, &there(3, None), None);
+    n.evpn(2, &there(2, None), None);
+    told(&m, "");
+    assert!(mine(&n).contains("[02:00:00:00:00:01]"));
+    n.finish();
+}
+
+/// A segment in bypass is one of others: nobody gets to its hosts through this router.
+#[test]
+fn segment_in_bypass() {
+    let (mut n, m) = setup("");
+    let s = SegmentInfo { esi: ES, ifindex: 9, up: true, df_preference: 100, vnis: vec![10], bypass: false };
+    let seg = |k: Kind, tag: u32, rd: &str| Route { rd: rd.parse().unwrap(), esi: ES, tag, kind: k };
+    n.rib(RibEvent::Segment(s.clone()));
+    n.evpn(2, &Route { esi: ES, ..host(M1, None, 10, 0) }, Some("rt=65000:10"));
+    let count = |n: &Net| [":[4]:", ":[1]:[4294967295]:", ":[1]:[0]:"].map(|s| n.evpn_adv(3).lines().filter(|l| l.contains(s) && l.contains("nh=10.0.0.1 ")).count());
+    assert_eq!(count(&n), [1, 1, 1]);
+    assert!(m.overlay().contains("10 02:00:00:00:00:01=es 7 seq 0"), "{}", m.overlay());
+    n.rib(RibEvent::Segment(SegmentInfo { bypass: true, ..s.clone() }));
+    assert_eq!(count(&n), [0, 0, 1]);
+    // Gets everything that is flooded, and the host is over there.
+    assert!(m.overlay().contains("es 7 df=true") && m.overlay().contains("10 02:00:00:00:00:01=10.0.0.2 seq 0"), "{}", m.overlay());
+    n.evpn(2, &seg(Kind::Ead { label: 0 }, u32::MAX, "10.0.0.2:1"), Some("rt=65000:10"));
+    n.evpn(2, &seg(Kind::Ead { label: 10 }, 0, "10.0.0.2:5"), Some("rt=65000:10"));
+    assert!(m.overlay().contains("10 02:00:00:00:00:01=es 7 seq 0"), "{}", m.overlay());
+    let es = n.cmd("show bgp l2vpn evpn es detail");
+    assert!(es.contains(" Bypass: on\n"), "{es}");
+    n.rib(RibEvent::Segment(s));
+    assert_eq!(count(&n), [1, 1, 1]);
+    let es = n.cmd("show bgp l2vpn evpn es detail");
+    assert!(es.contains(" RD: 10.0.0.1:") && !es.contains("Bypass"), "{es}");
+    n.finish();
+}
+
+/// The default VRF can have a network between routers as well, and that one can be left
+/// out of routes for hosts.
+#[test]
+fn network_of_the_default_vrf() {
+    let (mut n, m) = setup("  advertise ipv4 unicast\n");
+    let RibEvent::Vni(v) = vni(60, true, 0) else { unreachable!() };
+    n.conf("router bgp 65000\n no bgp network import-check\n address-family ipv4 unicast\n  network 172.16.0.0/16");
+    n.rib(RibEvent::Vni(v.clone()));
+    let a = n.evpn_adv(3);
+    assert!(a.contains("[5]:[0]:[16]:[172.16.0.0] nh=10.0.0.1") && a.contains("RT:65000:60"), "{a}");
+    n.evpn(2, &route(Kind::Prefix { prefix: "10.9.0.0/16".parse().unwrap(), gateway: None, vni: 60 }), Some("rt=65000:60 ecomm=0603020000000022"));
+    assert!(m.get(0, "10.9.0.0/16").starts_with("10.0.0.2/vni 60"), "{}", m.get(0, "10.9.0.0/16"));
+    n.rib(RibEvent::LocalMac(mac(20, M1, Some("192.168.2.5"), 0)));
+    let host = |n: &Net| n.evpn_adv(3).lines().find(|l| l.contains("[192.168.2.5]")).unwrap().to_string();
+    assert!(host(&n).contains("RT:65000:60") && host(&n).contains("Rmac:"), "{}", host(&n));
+    n.rib(RibEvent::Vni(VniInfo { prefixes_only: true, ..v }));
+    assert!(!host(&n).contains("RT:65000:60") && !host(&n).contains("Rmac:"), "{}", host(&n));
+    assert!(n.evpn_adv(3).contains("[172.16.0.0]"));
     n.finish();
 }
 
@@ -321,6 +398,7 @@ fn show_commands() {
         ("l2vpn evpn vni 10", "Import Route Target:\n    65000:10\n"),
         ("l2vpn evpn vni 50", "Tenant VRF: red"),
         ("l2vpn evpn es", "10.0.0.3(A)"),
+        ("l2vpn evpn update-groups subgroup-id 3", "Update-group 3:"),
         ("l2vpn evpn es detail", "Remote VNI Count: 1"),
         ("l2vpn evpn es-evi", "10.0.0.3(EV)"),
         ("l2vpn evpn es-evi vni 10 detail", "VNI: 10 ESI: "),

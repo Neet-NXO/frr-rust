@@ -282,6 +282,18 @@ impl Engine {
         out
     }
 
+    /// Do the lists of two areas let a network pass from one to the other? They are about
+    /// the networks themselves: a range is not filtered, but what it is made of is.
+    pub(crate) fn crosses(&self, kind: Kind, from: u32, to: u32, p: &Prefix) -> bool {
+        let pol = &self.conf;
+        let src = self.areas.get(&from).filter(|_| kind == Kind::Intra || self.v3).map(|a| &a.conf);
+        let dst = self.areas.get(&to).map(|a| &a.conf);
+        src.and_then(|s| s.export_list.as_ref()).is_none_or(|l| pol.access_list(l, p))
+            && src.and_then(|s| s.filter_out.as_ref()).is_none_or(|l| pol.prefix_list(l, p))
+            && dst.and_then(|s| s.import_list.as_ref()).is_none_or(|l| pol.access_list(l, p))
+            && dst.and_then(|s| s.filter_in.as_ref()).is_none_or(|l| pol.prefix_list(l, p))
+    }
+
     fn summaries(&mut self, area: u32, want: &mut Wanted) {
         let Some(a) = self.areas.get(&area) else { return };
         let conf = a.conf.clone();
@@ -291,14 +303,6 @@ impl Engine {
         if conf.kind == AreaKind::Stub || conf.kind == AreaKind::Nssa && (conf.no_summary || !self.v3) {
             out.insert(default, conf.default_cost.unwrap_or(1));
         }
-        let pol = &self.conf;
-        let allowed = |from: u32, p: &Prefix| {
-            let src = self.areas.get(&from).map(|a| &a.conf);
-            conf.import_list.as_ref().is_none_or(|l| pol.access_list(l, p))
-                && conf.filter_in.as_ref().is_none_or(|l| pol.prefix_list(l, p))
-                && src.and_then(|s| s.export_list.as_ref()).is_none_or(|l| pol.access_list(l, p))
-                && src.and_then(|s| s.filter_out.as_ref()).is_none_or(|l| pol.prefix_list(l, p))
-        };
         let elsewhere = |nhs: &[crate::spf::Nh]| nhs.iter().any(|n| self.ifs.get(&n.iface).is_none_or(|f| f.area != area));
         if !(conf.no_summary && conf.kind != AreaKind::Normal) {
             for (p, r) in &self.routes.table {
@@ -307,7 +311,7 @@ impl Engine {
                     Kind::Inter => r.area == 0 && area != 0,
                     _ => false,
                 };
-                if !ok || r.cost >= LS_INFINITY || !elsewhere(&r.nhs) || !allowed(r.area, p) || p.is_default() && conf.kind != AreaKind::Normal {
+                if !ok || r.cost >= LS_INFINITY || !elsewhere(&r.nhs) || !self.crosses(r.kind, r.area, area, p) || p.is_default() && conf.kind != AreaKind::Normal {
                     continue;
                 }
                 // Backbone networks are not condensed into transit areas.
@@ -316,10 +320,10 @@ impl Engine {
                     out.insert(*p, r.cost);
                 }
             }
-            for ((from, p), cost) in &self.routes.ranges {
-                let r = &self.areas[from].conf.ranges[p];
-                if *from != area && !r.not_advertise && !(transit && *from == 0) && allowed(*from, p) {
-                    out.insert(r.substitute.unwrap_or(*p), *cost);
+            for ((from, p), cost) in self.active_ranges(&self.routes.table, Some(area)) {
+                let r = &self.areas[&from].conf.ranges[&p];
+                if from != area && !r.not_advertise && !(transit && from == 0) {
+                    out.insert(r.substitute.unwrap_or(p), cost);
                 }
             }
         }
@@ -447,11 +451,10 @@ impl Engine {
         let mut metric = c.metric.unwrap_or(base);
         let mut type2 = !c.type1;
         if let Some(m) = &c.map {
-            let before = r.metric;
             if self.conf.filters.route_map(m, &mut r) != Some(true) {
                 return None;
             }
-            if r.metric != before {
+            if r.metric_set {
                 metric = r.metric.unwrap_or(metric);
             }
             match r.metric_type {

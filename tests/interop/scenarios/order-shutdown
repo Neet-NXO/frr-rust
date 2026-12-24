@@ -1,0 +1,31 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ bgp graceful-shutdown
+ neighbor 10.0.0.2 remote-as 65000
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ address-family ipv4 unicast
+  network 10.99.0.0/16
+  network 10.98.0.0/16 route-map OWN
+  aggregate-address 10.20.0.0/16 as-set
+  neighbor 10.0.0.12 default-originate
+exit
+route-map OWN permit 10
+ match source-protocol static
+ set metric 1
+exit
+route-map OWN permit 20
+ match peer local
+ set community none
+ set local-preference 200
+exit
+---
+peer 2
+peer 11
+peer 12
+send 11 10.1.0.0/16 lp=200
+send 11 10.20.1.0/24 comm=graceful-shutdown,65011:1
+send 2 10.2.0.0/16 lp=200
+dump a

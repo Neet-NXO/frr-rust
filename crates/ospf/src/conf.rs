@@ -81,6 +81,9 @@ pub struct BfdConf {
     pub profile: Option<String>,
     /// Detection multiplier, receive and transmit interval.
     pub timers: Option<(u8, u32, u32)>,
+    /// Keep the session of a neighbor that is gone, and greet it at once when BFD sees
+    /// it again.
+    pub quick: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -382,7 +385,8 @@ pub const SCHEMA: Schema = Schema {
     single: &[
         "ospf router-id", "ospf6 router-id", "router-id", "ospf abr-type", "timers throttle spf", "timers throttle lsa all", "timers lsa min-arrival",
         "refresh timer", "max-metric router-lsa on-startup", "max-metric router-lsa on-shutdown",
-        "auto-cost reference-bandwidth", "neighbor %", "network % area", "maximum-paths", "write-multiplier",
+        "auto-cost reference-bandwidth", "neighbor %", "network % area", "maximum-paths", "write-multiplier", "ospf write-multiplier", "shutdown",
+        "area % virtual-link % retransmit-window",
         "area % range %", "area % nssa range %", "area % nssa", "area % stub", "area % default-cost",
         "area % export-list", "area % import-list", "area % filter-list prefix % in", "area % filter-list prefix % out",
         "area % authentication", "area % shortcut",
@@ -455,6 +459,10 @@ pub fn compile(v3: bool, t: &Tree, filters: &Arc<Filters>, bad: &mut Vec<String>
             if let Err(e) = router_line(&mut c, &k.line.split(' ').collect::<Vec<_>>()) {
                 bad.push(format!("{}: {}: {e}", n.line, k.line));
             }
+        }
+        // As if it were not there.
+        if n.kids.iter().any(|k| k.line == "shutdown") {
+            continue;
         }
         c.filters = filters.clone();
         c.affinity = affinity.clone();
@@ -570,9 +578,11 @@ fn router_line(c: &mut Conf, w: &[&str]) -> R {
         }
         ["maximum-paths", n] => c.max_paths = num(Some(n), 1, 256)?,
         // How FRR reads its sockets; there is nothing to set here.
-        ["write-multiplier", _] | ["socket", "buffer", ..] | ["socket-per-interface"] | ["no", "socket-per-interface"]
+        ["write-multiplier", _] | ["ospf", "write-multiplier", _] | ["socket", "buffer", ..] | ["socket-per-interface"] | ["no", "socket-per-interface"]
         | ["proactive-arp"] | ["ospf6" | "ospf", "send-extra-data", "zebra"] => {}
         ["forwarding-address-self"] => c.fa_self = true,
+        // Looked at in `compile`.
+        ["shutdown"] if !c.v3 => {}
         ["area", a, r @ ..] => {
             let v3 = c.v3;
             area_line(v3, c.areas.entry(dotted(a)?).or_default(), r)?
@@ -740,6 +750,8 @@ fn area_line(v3: bool, a: &mut AreaConf, w: &[&str]) -> R {
                     "hello-interval" => v.hello = Some(num(n, 1, 65535)?),
                     "dead-interval" => v.dead = Some(num::<u32>(n, 1, 65535)? * 1000),
                     "retransmit-interval" => v.retransmit = Some(num(n, 1, 65535)?),
+                    // Lost packets are sent again one by one.
+                    "retransmit-window" => drop(num::<u32>(n, 20, 10000)?),
                     "transmit-delay" => v.transmit_delay = Some(num(n, 1, 65535)?),
                     "authentication-key" => v.auth_key = Some(n.ok_or(INCOMPLETE)?.to_string()),
                     "message-digest-key" => {
@@ -845,14 +857,19 @@ fn if_line(v3: bool, inst: u16, m: &mut BTreeMap<Option<Ipv4Addr>, IfParams>, no
         ["graceful-restart", "hello-delay", n] => p.hello_delay = Some(num(Some(n), 1, 1800)?),
         ["mpls", "ldp-sync"] => p.ldp_sync.get_or_insert_default().enable = Some(!no),
         ["mpls", "ldp-sync", "holddown", n] => p.ldp_sync.get_or_insert_default().holddown = Some(num(Some(n), 0, 10000)?),
-        ["bfd", r @ ..] => bfd(p, r)?,
+        ["bfd", r @ ..] => bfd(p, r, true)?,
         _ => return Err(UNKNOWN.into()),
     }
     Ok(())
 }
 
-fn bfd(p: &mut IfParams, w: &[&str]) -> R {
+fn bfd(p: &mut IfParams, w: &[&str], v2: bool) -> R {
     let b = p.bfd.get_or_insert_default();
+    // Only FRR's ospfd has it.
+    if let ([w @ .., "quick"], true) = (w, v2) {
+        b.quick = true;
+        return if w.first() == Some(&"profile") { Err(UNKNOWN.into()) } else { bfd(p, w, v2) };
+    }
     match w {
         [] => {}
         ["profile", n] => b.profile = Some(n.to_string()),
@@ -902,7 +919,7 @@ fn if6_line(p: &mut IfParams, w: &[&str]) -> R {
             }
         }
         ["graceful-restart", "hello-delay", n] => p.hello_delay = Some(num(Some(n), 1, 1800)?),
-        ["bfd", r @ ..] => bfd(p, r)?,
+        ["bfd", r @ ..] => bfd(p, r, false)?,
         _ => return Err(UNKNOWN.into()),
     }
     Ok(())

@@ -1,12 +1,13 @@
 //! Flowspec rules on their way to the packet filters.
 
-use super::rib::{start, Mock};
+use super::rib::{nh, start, Mock};
 use super::*;
 use rib_api::{FlowActions, FlowMatch, VrfInfo};
 
 const AF: &str = " address-family ipv4 flowspec
   neighbor 10.0.0.2 activate
   neighbor 10.0.0.11 activate
+  no neighbor 10.0.0.11 flowspec-validation
  address-family ipv6 flowspec
   neighbor 10.0.0.2 activate
 ";
@@ -97,5 +98,77 @@ fn interfaces() {
     assert_eq!(m.flows.lock().unwrap()[&0][0].interfaces, ["eth0", "eth1"]);
     n.rule(11, V4Flowspec, &port(80), None);
     assert_eq!(installed(&m, 0), []);
+    n.finish();
+}
+
+/// RFC 8955, section 6, and RFC 9117.
+#[test]
+fn only_about_own_addresses() {
+    let conf = " address-family ipv4 flowspec
+  neighbor 10.0.0.2 activate
+  neighbor 10.0.0.3 activate
+  neighbor 10.0.0.11 activate
+  neighbor 10.0.0.12 activate
+";
+    let (mut n, m) = start(&[2, 3, 11, 12], conf);
+    for p in [2, 3, 11, 12] {
+        // Keeps the next hop in use.
+        n.send(p, &format!("192.168.{p}.0/24"), "");
+        nh(&mut n, 0, p, true, true, 0);
+    }
+    let flows = |m: &Mock| m.flows.lock().unwrap().get(&0).map_or(0, |f| f.len());
+    // To 10.1.0.0/16, port 80.
+    let rule = [1, 16, 10, 1, 5, 0x81, 80];
+    let drop = Some("ecomm=8006000000000000");
+    n.rule(11, V4Flowspec, &rule, drop);
+    assert_eq!((flows(&m), n.sims[&12].adj.len(), n.sims[&2].adj.len()), (0, 3, 2));
+    assert!(n.cmd("show bgp ipv4 flowspec detail").contains("refused by flowspec-validation"));
+    // It has the best route, longer or not, or somebody else has.
+    n.send(11, "10.0.0.0/8", "");
+    assert_eq!((flows(&m), n.sims[&2].adj.len()), (1, 4));
+    n.send(12, "10.1.0.0/16", "");
+    assert_eq!(flows(&m), 0);
+    n.send(11, "10.1.0.0/16", "path=65011");
+    n.send(12, "10.1.0.0/16", "path=65012,1,2");
+    assert_eq!(flows(&m), 1);
+    n.withdraw(11, "10.1.0.0/16");
+    assert_eq!(flows(&m), 0);
+    n.withdraw(12, "10.1.0.0/16");
+    assert_eq!(flows(&m), 1);
+    // Within the destination there is a network of somebody else, or one of its own.
+    n.send(12, "10.1.7.0/24", "");
+    assert_eq!(flows(&m), 0);
+    n.withdraw(12, "10.1.7.0/24");
+    n.send(11, "10.1.8.0/24", "");
+    assert_eq!(flows(&m), 1);
+    n.withdraw(11, "10.0.0.0/8");
+    assert_eq!(flows(&m), 0);
+    // Without a destination nobody can tell.
+    n.rule(11, V4Flowspec, &port(80), drop);
+    assert_eq!(flows(&m), 0);
+
+    // Our own domain may do everything, but only for itself.
+    n.rule(2, V4Flowspec, &port(81), drop);
+    assert_eq!(flows(&m), 1);
+    n.rule(2, V4Flowspec, &rule, Some("ecomm=8006000000000000 path=65020"));
+    assert_eq!(flows(&m), 1);
+    n.send(2, "10.1.0.0/16", "path=65020");
+    assert_eq!(flows(&m), 1);
+    n.withdraw(11, "10.1.8.0/24");
+    assert_eq!(flows(&m), 2);
+    // From a reflector: who announced it first counts.
+    n.rule(3, V4Flowspec, &rule, Some("ecomm=8006000000000000 path=65020 orig=9.9.9.9"));
+    n.rule(2, V4Flowspec, &rule, None);
+    assert_eq!(flows(&m), 1);
+
+    // Without the check.
+    let mut text = super::conf(&[2, 3, 11, 12], conf);
+    text += "  no neighbor 10.0.0.11 flowspec-validation\n";
+    n.conf(&text);
+    assert_eq!(flows(&m), 3);
+    assert!(n.cmd("show running-config").contains("  no neighbor 10.0.0.11 flowspec-validation\n"));
+    n.conf(&text.replace("  no neighbor", "  neighbor"));
+    assert_eq!(flows(&m), 1);
+    assert!(!n.cmd("show running-config").contains("no neighbor 10.0.0.11 flowspec-validation"));
     n.finish();
 }

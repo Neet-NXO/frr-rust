@@ -6,6 +6,7 @@
 
 use super::*;
 use proto_rt::sock::setopt;
+use sys::Wake;
 use proto_rt::{SendOpt, Sock};
 use std::fmt::Write;
 use std::net::{IpAddr, Ipv6Addr, SocketAddrV6};
@@ -41,7 +42,7 @@ pub(super) struct Heard {
 
 #[derive(Default)]
 pub(super) struct Ra {
-    tx: Option<(Sender<Order>, Arc<Waker>)>,
+    tx: Option<(Sender<Order>, Arc<Wake>)>,
     thread: Option<std::thread::JoinHandle<()>>,
     sent: Vec<Advert>,
     pub routers: BTreeMap<(u32, Ipv6Addr), Option<Mac>>,
@@ -176,11 +177,7 @@ impl Server {
     }
 
     fn start_ra(&mut self) -> io::Result<()> {
-        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let waker = Arc::new(Waker { fd, signaled: AtomicBool::new(false) });
+        let waker = Arc::new(Wake::new()?);
         let (tx, rx) = channel();
         let (w, h) = (waker.clone(), self.handle.clone());
         let start = self.opt.on_thread_start.clone();
@@ -265,7 +262,7 @@ fn open(a: &Advert) -> io::Result<Sock> {
     for t in [133usize, 134] {
         filter[t / 32] &= !(1 << (t % 32));
     }
-    setopt(sock.fd(), libc::IPPROTO_ICMPV6, 1, &filter)?;
+    setopt(sock.socket(), libc::IPPROTO_ICMPV6, 1, &filter)?;
     // All routers. Solicitations go there.
     sock.join(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2).into(), a.ifindex)?;
     Ok(sock)
@@ -344,16 +341,17 @@ fn parse_mac_option(mut o: &[u8]) -> Option<Mac> {
 }
 
 /// Until told to stop, or `found` returns false.
-fn run(rx: Receiver<Order>, waker: Arc<Waker>, found: impl Fn(Heard) -> bool) {
+fn run(rx: Receiver<Order>, waker: Arc<Wake>, found: impl Fn(Heard) -> bool) {
     let mut ports: Vec<Port> = vec![];
     let mut buf = vec![0u8; 2048];
     loop {
-        let mut fds = vec![libc::pollfd { fd: waker.fd, events: libc::POLLIN, revents: 0 }];
-        fds.extend(ports.iter().map(|p| libc::pollfd { fd: p.sock.fd(), events: libc::POLLIN, revents: 0 }));
+        let mut fds = vec![sys::watch(&*waker, false)];
+        fds.extend(ports.iter().map(|p| sys::watch(p.sock.socket(), false)));
         let t = now();
         let wake = ports.iter().flat_map(|p| p.routers.values().filter_map(|r| r.1).chain([p.next])).min();
-        let ms = wake.map_or(-1, |w| w.saturating_duration_since(t).as_millis().min(3_600_000) as i32 + 1);
-        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, ms) };
+        // A little later rather than a little too early.
+        let wait = wake.map(|w| w.saturating_duration_since(t).min(Duration::from_secs(3600)) + Duration::from_millis(1));
+        sys::poll(&mut fds, wait);
         let mut news = vec![];
         for (p, f) in ports.iter_mut().zip(&fds[1..]) {
             if f.revents != 0 {

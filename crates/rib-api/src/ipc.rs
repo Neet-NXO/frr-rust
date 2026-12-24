@@ -17,7 +17,6 @@ use crate::wire::{dial, lock, put_message, read_message, wrong_data, Acceptor, T
 use crate::*;
 use std::io::{self, BufReader, Write};
 use std::net::Shutdown;
-use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -224,8 +223,8 @@ impl Known {
 }
 
 fn hung_up(s: &UnixStream) -> bool {
-    let mut p = libc::pollfd { fd: s.as_raw_fd(), events: 0, revents: 0 };
-    unsafe { libc::poll(&mut p, 1, 0) > 0 && p.revents & libc::POLLHUP != 0 }
+    let mut p = [sys::pollfd { events: 0, ..sys::watch(s, false) }];
+    sys::poll(&mut p, Some(std::time::Duration::ZERO)) > 0 && p[0].revents & libc::POLLHUP != 0
 }
 
 /// Serve the RIB on `listener` until the result is dropped.
@@ -426,20 +425,22 @@ mod tests {
             RibEvent::NextHop(NextHopStatus {
                 vrf: VrfId(0), addr: a("1.1.1.1"), color: 1, reachable: true, connected: false, metric: 20, ifindexes: vec![1, 2], labels: Labels::new(&[3]).unwrap(),
                 nexthops: vec![NextHop::gateway(a("10.0.0.2"))], distance: 110, prefix: Some(p),
+                gateways: vec![a("10.0.0.3")], learned: Some(Learned { from: a("::3"), asn: u32::MAX }),
             }),
             RibEvent::Redistribute { vrf: VrfId(0), routes: vec![RedistributedRoute { prefix: p, proto: Proto::Kernel, route: None }] },
             RibEvent::FibResult { vrf: VrfId(0), installed: vec![p, "::/0".parse().unwrap()], failed: vec![] },
             RibEvent::Labels { start: 24000, size: 100 }, RibEvent::LabelFailed { label: 1, error: "no".into() },
             RibEvent::SidFailed { sid: "::1".parse().unwrap(), error: "no".into() },
-            RibEvent::Vni(VniInfo { vni: 100, l3: true, up: true, vrf: VrfId(2), local_vtep: None, svi: 7, router_mac: Some([1; 6]) }), RibEvent::VniGone { vni: 1 },
+            RibEvent::Vni(VniInfo { vni: 100, l3: true, up: true, vrf: VrfId(2), local_vtep: None, svi: 7, router_mac: Some([1; 6]), prefixes_only: true }), RibEvent::VniGone { vni: 1 },
             RibEvent::LocalMac(LocalMac { vni: 1, mac: [1; 6], ip: None, flags: MacFlags::default(), seq: 0, esi: Some([3; 10]) }),
             RibEvent::LocalMacGone { vni: 1, mac: [1; 6], ip: Some(a("::1")) },
-            RibEvent::Segment(SegmentInfo { esi: [1; 10], ifindex: 1, up: true, df_preference: 32767, vnis: vec![1, 2] }), RibEvent::SegmentGone { esi: [1; 10] },
+            RibEvent::Segment(SegmentInfo { esi: [1; 10], ifindex: 1, up: true, df_preference: 32767, vnis: vec![1, 2], bypass: true }), RibEvent::SegmentGone { esi: [1; 10] },
             RibEvent::Locator(Locator { name: "L".into(), prefix: "fc00:1::/32".parse().unwrap(), block_len: 24, node_len: 8, func_len: 16, usid: true, psp: true }),
             RibEvent::StaticSid(StaticSid { sid: "fc00::1".parse().unwrap(), action: SidAction::End, locator: None }), RibEvent::StaticSidGone { sid: "fc00::1".parse().unwrap() },
             RibEvent::LocatorGone { name: "L".into() }, RibEvent::RouterNeighbor { ifindex: 1, addr: "fe80::1".parse().unwrap(), mac: None, up: true }, RibEvent::Closed,
             RibEvent::Policy { color: 7, endpoint: a("::1"), up: true },
-            RibEvent::VxlanGroups(vec![(a("10.0.0.1"), a("239.1.1.1"))]),
+            RibEvent::VxlanGroups(vec![(a("10.0.0.1"), a("239.1.1.1"))]), RibEvent::MulticastTable([true, false]),
+            RibEvent::LabelBindings(vec![("10.0.0.0/8".parse().unwrap(), 100)]),
         ]
     }
 

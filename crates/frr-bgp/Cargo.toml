@@ -6,7 +6,14 @@ edition.workspace = true
 license.workspace = true
 description = "High-performance, low-memory BGP implementation (Rust re-implementation of FRR bgpd)"
 
+[lints]
+workspace = true
+
 [dependencies]
+sys = { path = "../sys" }
+nix = { version = "0.32", features = ["net", "socket"] }
+triomphe = "0.1"
+zerocopy = { version = "0.8", features = ["derive"] }
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 rib-api = { path = "../rib-api" }
 bfd-api = { path = "../bfd-api" }

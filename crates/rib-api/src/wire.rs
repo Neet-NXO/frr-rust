@@ -9,7 +9,6 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -112,8 +111,8 @@ impl Acceptor {
             let open: Arc<Mutex<HashMap<u64, UnixStream>>> = Default::default();
             let mut threads: Vec<JoinHandle<()>> = vec![];
             for id in 0.. {
-                let mut fds = [&listener.as_raw_fd(), &woken.as_raw_fd()].map(|fd| libc::pollfd { fd: *fd, events: libc::POLLIN, revents: 0 });
-                unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                let mut fds = [sys::watch(&listener, false), sys::watch(&woken, false)];
+                sys::poll(&mut fds, None);
                 if fds[1].revents != 0 {
                     break;
                 }

@@ -1,4 +1,5 @@
 use lexopt::prelude::*;
+use sys::signal::Kind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -50,19 +51,11 @@ fn main() -> ExitCode {
 
 fn run(opt: Options, socket: &Path) -> std::io::Result<()> {
     // Blocked before threads start, so that all inherit it.
-    let set = unsafe {
-        let mut set = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGTERM);
-        libc::sigaddset(&mut set, libc::SIGINT);
-        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
-        set
-    };
+    let signals = sys::signal::Signals::new(&[Kind::SIGTERM, Kind::SIGINT])?;
     let zebra = Zebra::start(opt)?;
     cli::listen(socket, zebra.handle())?;
     zebra::log!("ready");
-    let mut sig = 0;
-    unsafe { libc::sigwait(&set, &mut sig) };
+    while signals.next(None).is_none() {}
     let _ = std::fs::remove_file(socket);
     drop(zebra);
     Ok(())

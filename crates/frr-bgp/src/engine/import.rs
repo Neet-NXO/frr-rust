@@ -10,6 +10,10 @@ use crate::wire::nlri::{evpn_key, Key, Nlri};
 use crate::wire::open::Role;
 use crate::wire::update::Run;
 
+fn unicast_like(f: Family) -> bool {
+    matches!(f, Family::V4Unicast | Family::V6Unicast | Family::V4Labeled | Family::V6Labeled)
+}
+
 /// Outcome of import policy.
 enum Verdict {
     Accept(Attrs),
@@ -65,13 +69,16 @@ impl Engine {
         let Some(af) = p.af(f) else { return Verdict::Reject(FILTERED) };
         let ebgp = p.kind == PeerKind::Ebgp;
         let accept_own = af.accept_own && a.has_community(attr::C_ACCEPT_OWN);
-        if ebgp && conf.ebgp_requires_policy && !af.has_in_policy() && f != Family::Evpn {
+        if ebgp && !p.conf.oad && conf.ebgp_requires_policy && !af.has_in_policy() {
             return Verdict::Reject(FILTERED);
         }
         if f.vpn() && !af.encap_allows(attr::srv6_service(&a).is_some()) {
             return Verdict::Reject(FILTERED);
         }
         if self.unwanted(p.inst, f, &a) {
+            return Verdict::Reject(FILTERED);
+        }
+        if !attr::node_target_ok(&a, inst.router_id.octets()) {
             return Verdict::Reject(FILTERED);
         }
         if conf.reject_as_sets && aspath::has_set(&a.as_path) {
@@ -91,11 +98,6 @@ impl Engine {
         }
         if x.cluster.chunks_exact(4).any(|c| c == conf.cluster_id.unwrap_or(rid)) {
             return Verdict::Reject(CLUSTER_LOOP);
-        }
-        if !accept_own && (a.has(attr::F_NEXTHOP) && p.sess.as_ref().is_some_and(|s| s.local.ip() == a.nexthop)
-            || !scope::is_link_local(a.nexthop) && self.ifaces.values().any(|i| i.vrf == inst.vrf && i.addrs.iter().any(|x| x.addr == a.nexthop)))
-        {
-            return Verdict::Reject(OWN_NEXTHOP);
         }
         // RFC 9234 ingress rules. The configured role is the local one.
         if let (Some(role), true) = (p.conf.role, ebgp && matches!(f, Family::V4Unicast | Family::V6Unicast)) {
@@ -157,6 +159,25 @@ impl Engine {
             || p.kind == PeerKind::Ebgp && p.conf.local_as.as_ref().is_some_and(|l| own(l.asn))
     }
 
+    /// Is this an address of ours, in the VRF of a neighbour?
+    fn own_address(&self, id: PeerId, a: IpAddr) -> bool {
+        let vrf = self.insts[self.peer(id).inst].vrf;
+        !scope::is_link_local(a) && self.ifaces.values().any(|i| i.vrf == vrf && i.addrs.iter().any(|x| x.addr == a))
+    }
+
+    /// The next hop is checked after the route map, which can replace it.
+    fn bad_nexthop(&self, id: PeerId, f: Family, a: &Attrs, chosen: bool) -> bool {
+        let p = self.peer(id);
+        if p.af(f).is_some_and(|x| x.accept_own) && a.has_community(attr::C_ACCEPT_OWN) {
+            return false;
+        }
+        let n = scope::bare(a.nexthop);
+        let ours = a.has(attr::F_NEXTHOP) && p.sess.as_ref().is_some_and(|s| s.local.ip() == n);
+        // Received ones have been checked while parsing.
+        let special = chosen && !self.insts[p.inst].conf.martian && (n.is_unspecified() || n.is_multicast() || n.is_loopback());
+        ours || special || self.own_address(id, n)
+    }
+
     /// What applies to received routes after policy.
     fn finish_import(&self, id: PeerId, f: Family, a: &mut Attrs) {
         let p = self.peer(id);
@@ -187,8 +208,9 @@ impl Engine {
         let mut c = RmCtx {
             peer: Some(p.names.clone()),
             ebgp: p.kind == PeerKind::Ebgp,
+            no_default_pref: true,
             asn: conf.asn,
-            local_as: conf.asn,
+            local_as: self.local_as(p),
             rtt: p.stats.rtt.load(Relaxed),
             multipath: (attr::bandwidth(a, p.conf.no_ieee_bw).unwrap_or(0), 1),
             reference_bw: conf.reference_bw,
@@ -219,14 +241,12 @@ impl Engine {
                 return Verdict::Reject(AS_LOOP);
             }
         }
-        if let Some(p) = k.prefix(f) {
-            for l in [&af.plist_in, &af.dlist_in].into_iter().flatten() {
-                if !pol.prefix_permitted(l, &p) {
-                    return Verdict::Reject(FILTERED);
-                }
-            }
+        let prefix = k.prefix(f);
+        if prefix.is_some_and(|p| self.own_host(id, f, &p)) || !pol.key_permitted([&af.dlist_in, &af.plist_in], prefix) {
+            return Verdict::Reject(FILTERED);
         }
         let mut a = a.clone();
+        let mut chosen = false;
         if let Some(m) = &af.rmap_in {
             let mut c = self.rm_ctx(id, f, k, &a);
             if !pol.run(m, &mut a, &mut c) {
@@ -235,8 +255,17 @@ impl Engine {
             if c.nh_mode == crate::policy::NhMode::PeerAddress {
                 a.nexthop = self.peer(id).ip();
             }
+            chosen = c.nh_mode == crate::policy::NhMode::Explicit;
+        }
+        if self.bad_nexthop(id, f, &a, chosen) {
+            return Verdict::Reject(OWN_NEXTHOP);
         }
         Verdict::Accept(a)
+    }
+
+    /// A route to the very address of one of our interfaces.
+    fn own_host(&self, id: PeerId, f: Family, p: &Prefix) -> bool {
+        unicast_like(f) && p.len == f.max_plen() && self.own_address(id, p.addr)
     }
 
     /// Would `finish_import` leave the attributes alone?
@@ -281,22 +310,14 @@ impl Engine {
         let soft = af.soft_reconfig;
         let has_rmap = af.rmap_in.is_some();
         let per_nlri_attrs = f.labeled() || f == Family::Evpn;
-        let per_prefix = self.import_per_prefix(id, f);
+        let own = |n: &Nlri| n.key.as_ref().prefix(f).is_some_and(|p| self.own_host(id, f, &p));
+        let per_prefix = self.import_per_prefix(id, f) || unicast_like(f) && nlri.iter().any(own);
         let common = self.import_common(id, f, raw.clone());
         // Fast path: one evaluation and one interned set for the whole run.
         if !per_nlri_attrs && !per_prefix {
             let v = match common {
-                Verdict::Accept(mut a) => {
-                    let mut ok = Ok(());
-                    if has_rmap {
-                        let k = nlri[0].key.as_ref();
-                        match self.import_prefix(id, f, k, &a) {
-                            Verdict::Accept(b) => a = b,
-                            Verdict::Reject(w) => ok = Err(w),
-                        }
-                    }
-                    ok.map_or_else(Verdict::Reject, |()| Verdict::Accept(a))
-                }
+                Verdict::Accept(a) if has_rmap => self.import_prefix(id, f, nlri[0].key.as_ref(), &a),
+                Verdict::Accept(a) if self.bad_nexthop(id, f, &a, false) => Verdict::Reject(OWN_NEXTHOP),
                 r => r,
             };
             let raw_id = match (&v, soft) {
@@ -423,8 +444,8 @@ impl Engine {
             Some(i) => {
                 let best = tab.t.dest(d).best as usize == i;
                 let old = tab.t.paths(d)[i];
-                let keep = old.flags & P_DAMPED;
-                let same = old.attr == p.attr && old.flags & !(P_MULTIPATH | P_DAMPED) == p.flags;
+                let keep = old.flags & (P_DAMPED | P_INFEASIBLE);
+                let same = old.attr == p.attr && old.flags & !(P_MULTIPATH | P_DAMPED | P_INFEASIBLE) == p.flags;
                 p.flags |= keep | old.flags & P_MULTIPATH;
                 if same {
                     p.time = old.time;

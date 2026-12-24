@@ -337,6 +337,9 @@ impl proto_rt::Protocol for Manager {
     fn wants(l: &ConfigLine) -> bool {
         Config::wants(l) || (l.path.is_empty() && l.words().1.starts_with(&["debug", "pathd"]))
     }
+    fn runs(l: &ConfigLine) -> bool {
+        Config::wants(l)
+    }
 
     fn idle_command(line: &str) -> Result<String, CmdError> {
         let c = Config::default();

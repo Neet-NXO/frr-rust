@@ -120,7 +120,7 @@ impl Config {
                 self.instance = if no { None } else { Some(self.instance.take().unwrap_or_default()) };
                 Ok(())
             }
-            Section::Babel => self.instance.as_mut().ok_or("the instance is gone")?.configure(no, &w),
+            Section::Babel => self.instance.as_mut().ok_or_else(|| module_api::absent("the instance is gone"))?.configure(no, &w),
             Section::Interface if Config::wants(l) => {
                 let head = l.parent(0).unwrap_or("").to_string();
                 let name = head.split(' ').nth(1).map(String::from).ok_or(CmdError::Unknown)?;

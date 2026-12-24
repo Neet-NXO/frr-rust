@@ -3,7 +3,7 @@
 
 use crate::config::{Dir, IfConf, Instance, SplitHorizon, DISTANCE};
 use crate::packet::{self, AuthMode, Claim, Rte, Secret, HEADER, INFINITY, REQUEST, RESPONSE};
-use filter::{unix_time, Action, Filters, Route};
+use filter::{unix_time, Filters, Route};
 use module_api::{debug, info};
 use proto_rt::ifaces::{ipv4_of, is_link_local, link_local_of, Ifaces};
 use proto_rt::{Rng, Timers};
@@ -720,18 +720,7 @@ impl Engine {
 
     /// Run a route map. `None`: denied. Otherwise whether it has set the metric.
     fn map(&self, name: &str, r: &mut Route) -> Option<bool> {
-        let before = r.metric;
-        if !self.filters.route_map(name, r)? {
-            return None;
-        }
-        use Action::*;
-        let sets = |a: &Action| {
-            matches!(
-                a,
-                Metric(_) | AddMetric(_) | SubMetric(_) | MinMetric(_) | MaxMetric(_)
-            )
-        };
-        Some(r.metric != before || self.filters.route_maps[name].actions().any(sets))
+        self.filters.route_map(name, r)?.then_some(r.metric_set)
     }
 
     // ---- receiving ----

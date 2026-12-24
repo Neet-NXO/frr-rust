@@ -44,6 +44,9 @@ impl VrfId {
     pub fn table(t: u32) -> VrfId {
         VrfId(Self::TABLE | t)
     }
+    /// For [`RibClient::track_nexthop`]: the routes that only serve to find where multicast
+    /// packets come from, see [`RibEvent::MulticastTable`]. Belongs to the default VRF.
+    pub const MULTICAST: VrfId = VrfId(u32::MAX - 1);
     /// The number that [`VrfId::table`] was given.
     pub fn as_table(self) -> Option<u32> {
         (self.0 & Self::TABLE != 0).then_some(self.0 & !Self::TABLE)
@@ -375,13 +378,16 @@ pub struct NextHopGroup {
     /// May the gateway be reached through a non-connected route? True for iBGP
     /// and multihop eBGP, false for single-hop eBGP.
     pub recursive: bool,
+    /// Where a gateway is resolved to several next hops, use the weights of those instead
+    /// of that of the gateway.
+    pub underlay_weights: bool,
 }
 
 impl NextHopGroup {
     pub fn new(mut nexthops: Vec<NextHop>, recursive: bool) -> NextHopGroup {
         nexthops.sort_unstable();
         nexthops.dedup();
-        NextHopGroup { nexthops, recursive }
+        NextHopGroup { nexthops, recursive, underlay_weights: false }
     }
     /// A single, recursively resolved gateway.
     pub fn gateway(a: IpAddr) -> NextHopGroup {
@@ -404,11 +410,21 @@ pub struct RouteAttrs {
     pub src: Option<IpAddr>,
     /// Largest packet to send over the route, if not that of the interface.
     pub mtu: Option<u32>,
+    /// Who announced it, if BGP did.
+    pub learned: Option<Learned>,
+}
+
+/// Where a route of BGP is from.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Learned {
+    pub from: IpAddr,
+    /// The closest AS on the way, 0 if it is ours.
+    pub asn: u32,
 }
 
 impl RouteAttrs {
     pub fn new(group: NextHopGroup, distance: u8) -> RouteAttrs {
-        RouteAttrs { group, distance, metric: 0, tag: 0, src: None, mtu: None }
+        RouteAttrs { group, distance, metric: 0, tag: 0, src: None, mtu: None, learned: None }
     }
     pub fn metric(mut self, m: u32) -> RouteAttrs {
         self.metric = m;
@@ -552,6 +568,10 @@ pub struct NextHopStatus {
     pub distance: u8,
     /// The resolving route: the longest match that is usable.
     pub prefix: Option<Prefix>,
+    /// Its gateways as they were given to the RIB, not resolved.
+    pub gateways: Vec<IpAddr>,
+    /// Who announced it, if BGP did.
+    pub learned: Option<Learned>,
 }
 
 /// What to do with a packet that arrives with a label of ours on top.
@@ -589,6 +609,8 @@ pub struct VniInfo {
     pub svi: u32,
     /// Of the SVI. For L3 VNIs, to be sent with routes.
     pub router_mac: Option<Mac>,
+    /// An L3 VNI for routes to prefixes only, not to hosts (`vni N prefix-routes-only`).
+    pub prefixes_only: bool,
 }
 
 /// EVPN Ethernet segment identifier.
@@ -602,6 +624,9 @@ pub struct MacFlags {
     pub gateway: bool,
     /// The IPv6 neighbor is a router.
     pub router: bool,
+    /// Not heard by the router that announces it, but by another one on the same Ethernet
+    /// segment, or so it was not long ago.
+    pub proxy: bool,
 }
 
 /// A host on a local port. The MAC alone and each MAC/IP pair are separate entries.
@@ -640,6 +665,9 @@ pub struct SegmentInfo {
     pub df_preference: u16,
     /// Networks that the bond carries.
     pub vnis: Vec<u32>,
+    /// For now an ordinary port, with hosts that no other router can reach. The others are
+    /// not told that this router is attached to the segment.
+    pub bypass: bool,
 }
 
 /// An SRv6 locator from the configuration.
@@ -780,6 +808,12 @@ pub enum RibEvent {
     /// Multicast groups that carry the broadcast traffic of VXLAN devices: the local
     /// tunnel endpoint and the group. Always all of them.
     VxlanGroups(Vec<(IpAddr, IpAddr)>),
+    /// Whether there are routes in [`VrfId::MULTICAST`] (`ip import-table N mrib`), for IPv4
+    /// and IPv6.
+    MulticastTable([bool; 2]),
+    /// The labels that the configuration gives to prefixes (`mpls label bind`). Always all
+    /// of them.
+    LabelBindings(Vec<(Prefix, u32)>),
     /// Another router on a link where advertisements are enabled.
     RouterNeighbor { ifindex: u32, addr: Ipv6Addr, mac: Option<Mac>, up: bool },
     /// Whether the path given to [`RibClient::set_policy`] can be used: first for each new
@@ -805,6 +839,10 @@ pub struct Subscription {
     pub static_sids: bool,
     /// [`RibEvent::VxlanGroups`].
     pub vxlan_groups: bool,
+    /// [`RibEvent::MulticastTable`].
+    pub multicast_table: bool,
+    /// [`RibEvent::LabelBindings`].
+    pub label_bindings: bool,
 }
 
 /// Runs on the RIB thread: it must hand the event over and return at once, and

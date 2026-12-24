@@ -575,6 +575,9 @@ impl Protocol for Manager {
     fn wants(l: &ConfigLine) -> bool {
         Config::wants(l) || l.line.starts_with("debug mpls ldp ")
     }
+    fn runs(l: &ConfigLine) -> bool {
+        matches!(l.top()[..], ["mpls", "ldp"] | ["l2vpn", ..])
+    }
 
     fn idle_command(line: &str) -> Result<String, CmdError> {
         // The same as with an empty configuration.

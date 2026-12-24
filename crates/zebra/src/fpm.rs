@@ -15,7 +15,18 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod inline;
+use inline::Translator;
+
 pub const PORT: u16 = 2620;
+
+/// What the receiver does not know.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Without {
+    pub groups: bool,
+    /// Of routes; next hop groups are always replaced.
+    pub replace: bool,
+}
 /// Give up on a receiver that is this far behind, and start over.
 const MAX_WAITING: usize = 256 << 20;
 const RETRY: Duration = Duration::from_secs(3);
@@ -75,19 +86,20 @@ impl Feed {
 /// Exports until dropped.
 pub struct Export {
     pub to: SocketAddr,
+    pub without: Without,
     pub feed: Arc<Feed>,
     tap: Tap,
 }
 
 impl Export {
-    pub fn start(to: SocketAddr, tap: Tap, on_start: ThreadStart) -> io::Result<Export> {
+    pub fn start(to: SocketAddr, without: Without, tap: Tap, on_start: ThreadStart) -> io::Result<Export> {
         let feed = Arc::new(Feed::default());
         let f = feed.clone();
         std::thread::Builder::new().name("fpm".into()).spawn(move || {
             (on_start.0)();
             let mut last = String::new();
             while !f.stop.load(Relaxed) {
-                let e = session(to, &f).err().map_or(String::new(), |e| e.to_string());
+                let e = session(to, without, &f).err().map_or(String::new(), |e| e.to_string());
                 *f.link() = None;
                 if !e.is_empty() && e != last && !f.stop.load(Relaxed) {
                     crate::log!("FPM {to}: {e}");
@@ -97,7 +109,7 @@ impl Export {
             }
         })?;
         tap.set(Some(feed.clone()));
-        Ok(Export { to, feed, tap })
+        Ok(Export { to, without, feed, tap })
     }
 }
 
@@ -119,7 +131,7 @@ fn frame(out: &mut impl Write, m: &[u8]) -> io::Result<()> {
     out.write_all(m)
 }
 
-fn session(to: SocketAddr, feed: &Feed) -> io::Result<()> {
+fn session(to: SocketAddr, without: Without, feed: &Feed) -> io::Result<()> {
     let s = TcpStream::connect_timeout(&to, Duration::from_secs(2))?;
     s.set_write_timeout(Some(Duration::from_secs(10)))?;
     s.set_nodelay(true)?;
@@ -138,22 +150,25 @@ fn session(to: SocketAddr, feed: &Feed) -> io::Result<()> {
     feed.connects.fetch_add(1, Relaxed);
     crate::log!("FPM: connected to {to}");
     let mut out = BufWriter::with_capacity(1 << 16, s);
-    dump(&mut out, feed)?;
+    let mut form = Translator::new(without);
+    dump(&mut out, &mut form, feed)?;
     out.flush()?;
-    changes(&mut out, &rx, &mut back, feed)
+    changes(&mut out, &mut form, &rx, &mut back, feed)
 }
 
 /// Everything of ours that the kernel has.
-fn dump(out: &mut impl Write, feed: &Feed) -> io::Result<()> {
+fn dump(out: &mut impl Write, form: &mut Translator, feed: &Feed) -> io::Result<()> {
     let mut nl = NlSock::open(&[], 1 << 20)?;
     let mut result = Ok(());
     let mut send = |ty: u16, body: &[u8]| {
         let mut m = MsgBuf::new();
         m.begin(ty, nl::NLM_F_CREATE | nl::NLM_F_REPLACE, 0, body);
         m.end();
-        if result.is_ok() {
-            result = frame(out, &m.buf);
-            feed.messages.fetch_add(1, Relaxed);
+        for m in form.translate(ty, body, &m.buf) {
+            if result.is_ok() {
+                result = frame(out, &m);
+                feed.messages.fetch_add(1, Relaxed);
+            }
         }
     };
     // Single next hops have to come before the groups they are in.
@@ -170,7 +185,8 @@ fn dump(out: &mut impl Write, feed: &Feed) -> io::Result<()> {
         b[0] = f;
         let r = nl.dump(libc::RTM_GETROUTE, &b, |_| {}, |m| {
             let metric = nl::Attrs::after(m.body, 12).find(|a| a.0 == libc::RTA_PRIORITY).map_or(0, |a| nl::rd32(a.1, 0));
-            if m.body.len() >= 12 && is_our_rtprot(m.body[5]) && (f == nl::AF_MPLS || metric == KERNEL_METRIC || metric == SID_METRIC) {
+            // Without IPv6 or MPLS the kernel gives IPv4 routes once more.
+            if m.body.len() >= 12 && m.body[0] == f && is_our_rtprot(m.body[5]) && (f == nl::AF_MPLS || metric == KERNEL_METRIC || metric == SID_METRIC) {
                 send(libc::RTM_NEWROUTE, m.body);
             }
         });
@@ -192,7 +208,7 @@ fn dump(out: &mut impl Write, feed: &Feed) -> io::Result<()> {
     result
 }
 
-fn changes(out: &mut BufWriter<TcpStream>, rx: &Receiver<Vec<u8>>, back: &mut TcpStream, feed: &Feed) -> io::Result<()> {
+fn changes(out: &mut BufWriter<TcpStream>, form: &mut Translator, rx: &Receiver<Vec<u8>>, back: &mut TcpStream, feed: &Feed) -> io::Result<()> {
     let mut buf = [0; 4096];
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
@@ -201,8 +217,10 @@ fn changes(out: &mut BufWriter<TcpStream>, rx: &Receiver<Vec<u8>>, back: &mut Tc
                 let mut rest = b.as_slice();
                 while let Some(m) = Msgs(rest).next() {
                     let len = m.body.len() + 16;
-                    frame(out, &rest[..len])?;
-                    feed.messages.fetch_add(1, Relaxed);
+                    for m in form.translate(m.ty, m.body, &rest[..len]) {
+                        frame(out, &m)?;
+                        feed.messages.fetch_add(1, Relaxed);
+                    }
                     rest = &rest[((len + 3) & !3).min(rest.len())..];
                 }
             }

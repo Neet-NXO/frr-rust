@@ -7,6 +7,7 @@
 
 use crate::host::lock;
 use module_api::rib_api::wire;
+use module_api::log::Level;
 use module_api::*;
 use rustix::io::retry_on_intr;
 use rustix::net::{recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
@@ -37,12 +38,15 @@ pub enum Op {
     Ready,
     /// End the process, to be started again.
     Restart,
+    /// Log messages as they come, up to a level, until the other side hangs up; perhaps
+    /// first those that there have been.
+    Monitor,
 }
 
 impl Op {
     fn from(b: u8) -> Option<Op> {
         use Op::*;
-        [Configure, Config, Command, Log, Snmp, Recent, Ready, Restart].into_iter().find(|o| *o as u8 == b)
+        [Configure, Config, Command, Log, Snmp, Recent, Ready, Restart, Monitor].into_iter().find(|o| *o as u8 == b)
     }
 }
 
@@ -218,6 +222,10 @@ impl Remote {
         (v.pop() == Some(b'.')).then_some(v)
     }
 
+    pub fn monitor(&self, l: Level, all: bool) -> io::Result<UnixStream> {
+        self.request(Op::Monitor, &[l as u8, all as u8])
+    }
+
     /// `None` if the process died.
     pub fn config(&self) -> Option<String> {
         String::from_utf8(self.ask(Op::Config, &[])?).ok()
@@ -272,7 +280,7 @@ impl Instance for Remote {
             if Instant::now() > end {
                 warn!("process {} does not stop; killing it", self.pid);
                 // It has the connection open, so the number is still its own.
-                unsafe { libc::kill(self.pid, libc::SIGKILL) };
+                crate::guard::kill(self.pid, sys::signal::Kind::SIGKILL);
                 return;
             }
             std::thread::sleep(Duration::from_millis(2));

@@ -13,7 +13,7 @@ Rules-Requires-Root: no
 
 Package: frr-rust
 Architecture: linux-any
-Depends: ${shlibs:Depends}, ${misc:Depends}, kmod, nftables
+Depends: ${shlibs:Depends}, ${misc:Depends}, kmod, login, nftables, passwd
 Suggests: openssh-client, openssh-server, snmpd
 Conflicts: frr, quagga-core
 Replaces: frr
