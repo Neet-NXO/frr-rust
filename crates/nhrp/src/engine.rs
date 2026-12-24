@@ -978,6 +978,7 @@ impl Engine {
         // answer keep what we have for a moment rather than send traffic back and forth.
         x.expiring = true;
         self.timers.set(T::Purge(p), now + SOFT_PURGE);
+        self.timers.set(T::Expiring(p), now + SOFT_PURGE / 4);
         self.check_use(p, now);
     }
 
@@ -1441,10 +1442,15 @@ impl Engine {
                 T::NoIpsec(p) => self.no_ipsec(p, now),
                 T::Expiring(p) => {
                     if let Some(x) = self.shortcuts.get_mut(&p) {
-                        x.expiring = true;
                         let left = s(x.hold) / 3;
-                        let k = x.cache;
-                        self.timers.set(T::Purge(p), now + left);
+                        if !std::mem::replace(&mut x.expiring, true) {
+                            self.timers.set(T::Purge(p), now + left);
+                        }
+                        // More than once: the kernel does not note the use of a neighbor
+                        // that is reachable, so when that has just ended, one with traffic
+                        // looks as if it had not been used for long.
+                        self.timers.set(T::Expiring(p), now + (left / 4).max(Duration::from_millis(500)));
+                        let k = x.cache.filter(|_| x.request.is_none());
                         self.out.extend(k.map(Out::Usage));
                     }
                 }
