@@ -183,7 +183,9 @@ impl Guard {
         // From an earlier run, not from an earlier management process of this one.
         let _ = std::fs::remove_file(self.run_dir.join(crate::host::SNAPSHOT));
         let _ = std::fs::remove_file(self.run_dir.join(crate::host::CONFIRM));
-        let _ = std::fs::remove_file(self.run_dir.join(WANTED));
+        for f in [WANTED, crate::saving::RECORD, crate::saving::MARK] {
+            let _ = std::fs::remove_file(self.run_dir.join(f));
+        }
         let mut procs = vec![];
         for name in [MGMT.to_string()].iter().chain(&self.modules) {
             let mut sockets: Vec<(String, OwnedFd)> = vec![];
