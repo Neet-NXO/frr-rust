@@ -10,12 +10,11 @@
 //! to another interface or disappears, one message for the group changes all
 //! routes that use it.
 
-use crate::json::{text, Json};
-use crate::obj;
 use crate::dplane::{Batch, Done, Key};
 use crate::nl::{self, MsgBuf};
 use crate::table::{FastMap, PrefixTable};
 use rib_api::*;
+use serde_json::{json, Value as Json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::net::IpAddr;
@@ -2011,67 +2010,67 @@ impl Rib {
         let g = &self.core.groups[k.group];
         let mut all = vec![];
         let one = |gw: Option<IpAddr>, i: u32, encap: &Encap| {
-            let mut j = obj! {};
+            let mut j = json!({});
             if let Some(a) = gw {
-                j.put("ip", text(&a));
-                j.put("afi", if a.is_ipv4() { "ipv4" } else { "ipv6" });
+                j["ip"] = json!(a.to_string());
+                j["afi"] = json!(if a.is_ipv4() { "ipv4" } else { "ipv6" });
             }
             if i != 0 {
-                j.put("directlyConnected", gw.is_none());
-                j.put("interfaceIndex", i);
-                j.put("interfaceName", ifname(i));
+                j["directlyConnected"] = json!(gw.is_none());
+                j["interfaceIndex"] = json!(i);
+                j["interfaceName"] = json!(ifname(i));
             }
             match encap {
                 Encap::None => {}
-                Encap::Mpls(l) => j.put("labels", l.as_slice().iter().map(|l| Json::from(*l)).collect::<Vec<_>>()),
-                Encap::Srv6(l) => j.put("seg6", l.as_slice().iter().map(text).collect::<Vec<_>>()),
+                Encap::Mpls(l) => j["labels"] = json!(l.as_slice()),
+                Encap::Srv6(l) => j["seg6"] = json!(l.as_slice().iter().map(ToString::to_string).collect::<Vec<_>>()),
                 Encap::Vxlan { vni, router_mac } => {
-                    j.put("vni", *vni);
-                    j.put("rmac", crate::config::fmt_mac(router_mac));
+                    j["vni"] = json!(*vni);
+                    j["rmac"] = json!(crate::config::fmt_mac(router_mac));
                 }
             }
             j
         };
         for h in g.key.nhs.nexthops() {
             let mut j = one(h.gateway, h.ifindex, &h.encap);
-            j.put("weight", h.weight as u32);
+            j["weight"] = json!(h.weight as u32);
             if h.backup {
-                j.put("backup", true);
+                j["backup"] = json!(true);
             }
             if h.color != 0 {
-                j.put("srteColor", h.color);
+                j["srteColor"] = json!(h.color);
             }
             if h.blackhole {
-                j.put("unreachable", true);
-                j.put("blackhole", true);
+                j["unreachable"] = json!(true);
+                j["blackhole"] = json!(true);
             }
             if h.gateway.is_some() && h.ifindex == 0 {
                 let nhs = NextHopGroup::new(vec![*h], g.key.nhs.recursive);
                 let r = self.resolver().group(&GroupKey { vrf: g.key.vrf, v6: g.key.v6, nhs, fec: g.key.fec.clone(), mtu: None });
                 let r = r.as_slice();
-                j.put("recursive", r.first().is_some_and(|f| r.len() > 1 || f.gw != h.gateway));
+                j["recursive"] = json!(r.first().is_some_and(|f| r.len() > 1 || f.gw != h.gateway));
                 if !r.is_empty() {
-                    j.put("active", true);
+                    j["active"] = json!(true);
                 }
                 all.push(j);
                 all.extend(r.iter().map(|r| {
                     let mut j = one(r.gw, r.ifindex, &r.encap);
-                    j.put("resolver", true);
-                    j.put("active", true);
-                    j.put(FIB, true);
+                    j["resolver"] = json!(true);
+                    j["active"] = json!(true);
+                    j[FIB] = json!(true);
                     j
                 }));
                 continue;
             }
             if h.blackhole || self.topo.usable.contains(&h.ifindex) {
-                j.put("active", true);
-                j.put(FIB, true);
+                j["active"] = json!(true);
+                j[FIB] = json!(true);
             }
             all.push(j);
         }
-        let mut j = obj! { "protocol" => k.proto.name(), "distance" => k.distance, "metric" => k.metric, "nexthops" => all };
+        let mut j = json!({ "protocol": k.proto.name(), "distance": k.distance, "metric": k.metric, "nexthops": all });
         if let Some(m) = g.key.mtu {
-            j.put("mtu", m);
+            j["mtu"] = json!(m);
         }
         let j = j.to_string();
         // Without the braces.
@@ -2079,49 +2078,49 @@ impl Rib {
     }
 
     pub fn json_labels(&self, ifname: &dyn Fn(u32) -> String) -> Json {
-        Json::map(self.core.labels.iter().map(|(l, e)| {
+        Json::from_iter(self.core.labels.iter().map(|(l, e)| {
             let mut all = vec![];
             for (i, (p, a, _)) in e.from.iter().enumerate() {
-                let base = || obj! { "type" => p.name(), "installed" => i == 0 && e.installed };
+                let base = || json!({ "type": p.name(), "installed": i == 0 && e.installed });
                 match a {
                     Lfe::Pop(v) => {
                         let mut j = base();
-                        j.put("vrf", if *v == 0 { "default".into() } else { ifname(*v) });
+                        j["vrf"] = json!(if *v == 0 { "default".into() } else { ifname(*v) });
                         all.push(j);
                     }
                     Lfe::Forward(g) => all.extend(self.core.groups[*g].resolved.iter().map(|r| {
                         let mut j = base();
                         let labels = if let Encap::Mpls(l) = &r.encap { l.as_slice() } else { &[] };
-                        j.put("outLabelStack", labels.iter().map(|l| Json::from(*l)).collect::<Vec<_>>());
+                        j["outLabelStack"] = json!(labels);
                         if let Some(a) = r.gw {
-                            j.put("nexthop", text(&a));
+                            j["nexthop"] = json!(a.to_string());
                         }
-                        j.put("interface", ifname(r.ifindex));
+                        j["interface"] = json!(ifname(r.ifindex));
                         j
                     })),
                 }
             }
-            (l.to_string(), obj! { "inLabel" => *l, "installed" => e.installed, "nexthops" => all })
+            (l.to_string(), json!({ "inLabel": *l, "installed": e.installed, "nexthops": all }))
         }))
     }
 
     pub fn json_groups(&self, ifname: &dyn Fn(u32) -> String) -> Json {
         let ids = self.core.groups.iter().filter_map(|(i, g)| Some((i, g, g.kernel.as_ref()?)));
-        Json::map(ids.map(|(i, g, k)| {
+        Json::from_iter(ids.map(|(i, g, k)| {
             let hops = k.iter().filter_map(|(id, w)| {
                 let n = self.core.singles.v.get(*id as usize)?.as_ref()?;
-                let mut j = obj! { "id" => self.core.id_base + id, "weight" => *w as u32 };
+                let mut j = json!({ "id": self.core.id_base + id, "weight": *w as u32 });
                 match n.key.ifindex {
-                    0 => j.put("blackhole", true),
-                    i => j.put("interfaceName", ifname(i)),
+                    0 => j["blackhole"] = json!(true),
+                    i => j["interfaceName"] = json!(ifname(i)),
                 }
                 if let Some(a) = n.key.gw {
-                    j.put("ip", text(&a));
+                    j["ip"] = json!(a.to_string());
                 }
                 Some(j)
             }).collect::<Vec<_>>();
             let id = self.core.id_base + GROUP_OFFSET + i;
-            (id.to_string(), obj! { "vrf" => if g.key.vrf == 0 { "default".into() } else { ifname(g.key.vrf) }, "refCount" => g.refs, "installed" => true, "nexthops" => hops })
+            (id.to_string(), json!({ "vrf": if g.key.vrf == 0 { "default".into() } else { ifname(g.key.vrf) }, "refCount": g.refs, "installed": true, "nexthops": hops }))
         }))
     }
 
