@@ -89,9 +89,20 @@ fn connect(h: &Handle, proto: Proto, sink: EventSink) -> Box<dyn RibClient> {
     if std::env::var_os("ZEBRA_TEST_IPC").is_none() {
         return h.connect(proto, sink).unwrap();
     }
-    // The socket lives as long as the RIB: the service ends with the process.
-    let (path, server) = serve(h);
-    std::mem::forget(server);
+    // One socket per RIB, as in reality: it puts a client that comes back after its
+    // predecessor. The service ends with the process.
+    static SOCKETS: std::sync::Mutex<Vec<(Handle, std::path::PathBuf)>> = std::sync::Mutex::new(vec![]);
+    let mut all = SOCKETS.lock().unwrap();
+    let path = match all.iter().find(|s| s.0 == *h) {
+        Some(s) => s.1.clone(),
+        None => {
+            let (path, server) = serve(h);
+            std::mem::forget(server);
+            all.push((h.clone(), path.clone()));
+            path
+        }
+    };
+    drop(all);
     ipc::connect(&path, proto, sink).unwrap()
 }
 

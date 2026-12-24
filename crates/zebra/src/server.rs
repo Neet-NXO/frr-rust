@@ -204,6 +204,13 @@ pub struct Handle {
     next_client: Arc<AtomicU64>,
 }
 
+/// Equal if they reach the same RIB.
+impl PartialEq for Handle {
+    fn eq(&self, o: &Handle) -> bool {
+        Arc::ptr_eq(&self.waker, &o.waker)
+    }
+}
+
 impl Handle {
     fn send(&self, c: Cmd) -> Result<(), RibClosed> {
         self.tx.send(c).map_err(|_| RibClosed)?;
