@@ -62,8 +62,9 @@ systemd 单元：`tools/frr.service`。
 
 | 命令 | 模式 |
 |---|---|
-| `configure`、`configure terminal`（`conf t`）、`configure immediately` | 即时（默认，与 FRR 相同）：每条语句立即生效，不需要 `commit` |
-| `configure transaction` | 事务：改动先收集起来，`commit` 后一起生效，有一条失败就全部不生效。各用户的改动互不可见 |
+| `configure`、`configure terminal`（`conf t`）、`configure immediately` | 即时（默认，与 FRR 相同）：每条语句立即生效并自动保存，不需要 `commit` 和 `write` |
+| `configure transaction` | 事务：改动先收集起来，`commit` 后一起生效并保存，有一条失败就全部不生效。各用户的改动互不可见 |
+| 以上任一种加 `exclusive`，如 `configure exclusive`、`configure transaction exclusive` | 独占：退出配置模式或断开之前，其他人（包括 NETCONF 等）不能修改配置 |
 
 事务模式的命令：
 
@@ -72,8 +73,8 @@ systemd 单元：`tools/frr.service`。
 (config)# do show | compare       # 全部差异
 (config)# show interface | compare    # 只看以这些词开头的语句
 (config)# commit check            # 只试运行，报告错误，不生效
-(config)# commit                  # 生效
-(config)# commit confirmed 5      # 生效，但 5 分钟内没有再次 commit 就自动回滚；不写数字为 10 分钟
+(config)# commit                  # 生效并保存
+(config)# commit confirmed 5      # 生效但不保存，5 分钟内没有再次 commit 就自动回滚；不写数字为 10 分钟
 (config)# commit cancel           # 立即回滚尚未确认的提交
 (config)# discard                 # 放弃收集的改动
 ```
@@ -82,18 +83,38 @@ systemd 单元：`tools/frr.service`。
 
 | 操作 | 结果 |
 |---|---|
-| `commit`，没有新改动 | 确认，全部保留。任何模式、任何用户都可以 |
+| `commit`，没有新改动 | 确认，全部保留并保存。任何模式、任何用户都可以 |
 | 改动后 `commit` | 新改动生效，并一起确认 |
 | 改动后 `commit confirmed N` | 新改动生效，重新计时 N 分钟；到期回到**第一次** `commit confirmed` 之前，不是上一次 |
 | `commit confirmed N`，没有新改动 | 只重新计时 |
 | 改动后提交失败 | 新改动不生效，原来的倒计时继续 |
 | `commit cancel` 或到期 | 回到第一次 `commit confirmed` 之前。期间用即时模式或 NETCONF 等改的配置也一起撤销；撤销前的完整配置在 `show configuration archive` 里，可用 `rollback configuration N` 找回 |
-| `write` | 拒绝，否则重启后会重新载入未确认的配置 |
+| 重启、断电 | 启动时载入的是第一次 `commit confirmed` 之前的配置：未确认的改动不写入文件，期间其他人的改动也一样。`write` 会被拒绝 |
 
 - `show | compare` 和 `commit check` 在隔离的进程里试运行，因此显示的是提交后的真实结果：例如 `no neighbor X` 会列出随它一起消失的全部语句。在即时模式或 `configure` 之外，`show | compare` 比较的是运行配置与保存的文件。
 - `commit confirmed` 等待期间，还剩 10、5、2、1 分钟和 30、10 秒时，会在所有已登录的终端上提醒，即使对方停在提示符前；回滚之后也会通知。管理进程或整个会话断开都不影响到期回滚，因此可以放心修改可能让自己断线的配置。
 - 有未提交的改动时，`end`、`exit` 不会离开配置模式。
-- `commit` 不写入启动配置，仍需执行 `write`。每次提交前后的配置都会归档，见 `show configuration archive`、`rollback configuration N`。
+
+### 自动保存
+
+`/etc/frr/frr.conf` 始终是最后一份**已确认**的运行配置，不需要 `write`。因此重启不再是撤销错误配置的办法：没有把握时用 `commit confirmed`，事后用 `rollback configuration N`。
+
+- `commit`、`rollback`、`configuration load/apply` 写完文件（包括落盘）才返回。即时模式的语句合并保存：停止输入 1 秒后，持续输入时最多 5 秒一次；`end` 退出配置模式、重启模块、重新加载和停止服务之前立即保存。突然断电最多丢失这几秒的即时改动；管理进程崩溃不会丢失。
+- 没有人改过配置就不会写文件。系统变化引起的配置更新随下一次改动保存。
+- **手写的文件**：第一次自动保存会去掉注释和未被接受的语句，原文件保留为 `frr.conf.orig`，并写入日志。
+- **文件被其他程序改过**（编辑器、Ansible）：不会被覆盖。所有终端上会提醒一次，之后改动只在内存中生效，直到 `configuration reload` 或 SIGHUP 采用文件里的内容（内存中未保存的配置进入归档），或者 `write` 用运行配置覆盖它（对方的版本保留为 `.orig`）。
+- 无法保存时（磁盘满、只读），改动仍然生效，提交者和所有终端会收到提醒，每 30 秒重试。`show configuration status` 显示当前状态。
+- 归档保留 20 份：每次提交前后各一份，10 分钟内的即时改动合为一份。见 `show configuration archive`。
+- `write`、`copy running-config startup-config` 仍可使用，立即保存。`-f /dev/null` 表示不保存。
+
+### 多人同时修改
+
+所有修改（vtysh、telnet、NETCONF、gRPC、`configuration apply`、SIGHUP、到期回滚、保存）共用一把锁，每次修改从读取现状到最后一条语句都持有它，所以：
+
+- 一次提交或替换不会与别人的语句交错，也不会撤销中途进来的语句。读取到的总是某次修改之前或之后的完整配置，写入文件的也是，旧版本不会盖住新版本。
+- 两个事务各改各的，直接合并。如果提交会撤销别人在你开始之后所做的改动，第一次 `commit` 会拒绝并列出这些改动，再次 `commit` 才执行。这是在隔离的进程里试运行得出的；系统不允许时改为比较语句。
+- 需要独占时用 `configure exclusive`。它与 NETCONF 对 running 的 `<lock>`、gRPC 的锁是同一把，互相有效，会话结束时释放；`show configuration status` 显示持有者，`clear configuration lock` 可强制解除。有待确认的提交时不能加锁。锁不影响未确认提交的到期回滚。
+- 即时模式下两人改同一条语句，后一条生效，与 FRR 相同。
 
 ## 查看配置与分页
 

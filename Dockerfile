@@ -2,7 +2,7 @@
 #
 #   docker build -t frr-rust .
 #   docker run -d --name r1 --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_ADMIN \
-#       -v ./r1:/etc/frr frr-rust          # r1/frr.conf; `write memory` replaces it
+#       -v ./r1:/etc/frr frr-rust          # r1/frr.conf; changes are saved to it
 #   docker exec -it r1 vtysh
 #
 # Only the package, for a Debian 13 machine:
@@ -13,7 +13,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential ca-certificates cmake debhelper libpcre2-dev rustup
 COPY . /src/frr-rust
 WORKDIR /src/frr-rust
-RUN dpkg-buildpackage -b -us -uc
+# QUICK=1 is for trying the package out: built faster, but the programs are much slower.
+ARG QUICK=
+RUN if [ -n "$QUICK" ]; then \
+        export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256 \
+            CARGO_PROFILE_RELEASE_OPT_LEVEL=0 CARGO_PROFILE_RELEASE_DEBUG=0 DEB_BUILD_OPTIONS=noautodbgsym; \
+    fi; \
+    dpkg-buildpackage -b -us -uc
 
 FROM scratch AS deb
 COPY --from=build /src/frr-rust_*.deb /

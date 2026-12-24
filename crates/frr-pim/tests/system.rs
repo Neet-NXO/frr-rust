@@ -11,12 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
-use testnet::{available, eventually, has_ipv6, link, Frr, Host, Ns};
+use testnet::{available, eventually, has_ipv6, have, link, Frr, Host, Ns};
 
 fn ready() -> bool {
-    let ok = available() && Path::new("/proc/net/ip_mr_vif").exists() && has_ipv6();
-    assert!(ok || std::env::var_os("FRR_TEST_ALL").is_none(), "no multicast routing");
-    ok
+    available() && have("multicast routing", Path::new("/proc/net/ip_mr_vif").exists()) && has_ipv6()
 }
 
 /// A router: ours, or the original.

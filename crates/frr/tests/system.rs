@@ -79,9 +79,17 @@ fn rip_ldp_and_bfd() {
     let start = |ns: Ns, r: u8| {
         ns.sh(&format!("ip addr add {r}.{r}.{r}.{r}/32 dev lo"));
         let mpls = if has_mpls() { " mpls enable\n" } else { "" };
+        // The new process has to be there before the neighbor misses the old one.
+        let times = if slow() { 20 } else { 3 };
         let conf = format!(
-            "interface eth0
+            "bfd
+ profile P
+  detect-multiplier {times}
+ exit
+exit
+interface eth0
 {mpls} ip rip bfd
+ ip rip bfd profile P
 exit
 router rip
  network 10.0.0.0/8
@@ -139,7 +147,7 @@ exit
         eventually(name, 40, || bfd() && ldp() && route());
         if name == "bfd" {
             // Longer than the detection time.
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_secs(if slow() { 8 } else { 2 }));
             assert_eq!(events(), seen, "the neighbor has noticed");
         }
     }
