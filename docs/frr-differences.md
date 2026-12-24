@@ -157,7 +157,7 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 
 ### 其他协议
 
-- **日志**：`log unique-id` 默认关闭（FRR 默认打开），编号也与 FRR 的不同；没有错误类别，因此只接受 `no log error-category`。`log monitor 级别` 决定 `terminal monitor` 显示哪些消息；FRR 接受这条语句但不起作用，总是全部显示。
+- **日志**：`log unique-id` 默认关闭（FRR 默认打开），编号也与 FRR 的不同。没有错误类别，因此没有 `log error-category` 这条命令。`log monitor 级别` 决定 `terminal monitor` 显示哪些消息；FRR 接受这条语句但不起作用，总是全部显示。
 - **PIM**：Auto-RP 的宣告和发现从每个 PIM 接口发出。只在链路内有效的 MLD 组不转发也不显示。IPv6 PIM 支持 BFD（`ipv6 pim bfd`），FRR 没有。计数器和虚接口编号不同，直连源的表项带 T 标志。MLAG 与 FRR 一样依赖外部守护进程（Cumulus 的 `clagd`，套接字 `/var/run/clag-zebra.socket`），接口和消息相同；`show ip pim mlag` 里没有守护进程时为空。
 - **NHRP**：绑定的 MTU 作为内核路由的 metric；只装入前缀的路由，不像 FRR 那样再装一条到所查询地址的路由。
 - **Babel**：运行中可以修改过滤器，重新允许的路由会立即请求；`show babel parameters` 显示这里的设置。

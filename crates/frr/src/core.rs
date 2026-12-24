@@ -50,7 +50,6 @@ const COMMANDS: &[Command] = {
         Command::config(Top, "agentx [SOCKET]", "Show the protocols to SNMP, through the agent at a socket (default /var/agentx/master) or at tcp:ADDRESS:PORT"),
         Command::config(Top, "log commands", "Log all commands"),
         Command::config(Top, "log unique-id", "Write a number that tells which message it is, whatever is filled in"),
-        Command::config(Top, "log error-category", "Only `no log error-category`: there are no categories here"),
         Command::config(Top, "log monitor [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", "Messages for users with `terminal monitor`, up to this level (debugging)"),
         Command::config(Top, "service integrated-vtysh-config", "One configuration file (always the case)"),
         Command::config(Top, "service password-encryption", "Do not keep passwords of the command line readable"),
@@ -124,7 +123,7 @@ fn key(vty: bool, w: &[&str]) -> Option<usize> {
         ["frr", "version" | "defaults", ..] | ["enable", "password", ..] => 2,
         ["service", ..] | ["banner", "motd", ..] => 2,
         ["log", "timestamp", "precision", ..] => 3,
-        ["log", "stdout" | "syslog" | "file" | "facility" | "record-priority" | "record-severity" | "immediate-mode" | "filtered-file" | "commands" | "unique-id" | "error-category" | "monitor", ..] => 2,
+        ["log", "stdout" | "syslog" | "file" | "facility" | "record-priority" | "record-severity" | "immediate-mode" | "filtered-file" | "commands" | "unique-id" | "monitor", ..] => 2,
         ["log", "daemon", _, "file", ..] => 4,
         ["log", "filter-text", _, ..] => w.len(),
         ["line", "vty"] | ["allow-reserved-ranges"] => w.len(),
@@ -213,10 +212,8 @@ impl Running {
                 return Err("a host name has letters, digits, '-', '_' and '.', and at most 64 of them".into());
             }
         }
-        match w[..] {
-            ["log", "error-category"] if !no => return Err("messages have no category here; see `log unique-id`".into()),
-            ["log", "monitor", ref l @ ..] => drop(level(l.first())?),
-            _ => {}
+        if let ["log", "monitor", l @ ..] = &w[..] {
+            level(l.first())?;
         }
         let at = lines.iter().position(same);
         // Only this one means something when negated.
@@ -351,8 +348,8 @@ mod tests {
         assert_eq!(show("show ip prefix-list P").unwrap(), "ip prefix-list P seq 5 permit any\n");
         assert_eq!(show("show ipv6 prefix-list").unwrap(), "");
         assert_eq!(show("show route-map M").unwrap(), "route-map M permit 1\n set tag 5\nexit\n");
-        assert!(c("log monitor\nlog monitor errors\nno log error-category\nno log unique-id\nno log monitor").iter().all(|r| r.is_ok()));
-        assert!(c("log monitor loud\nlog error-category").iter().all(|r| matches!(r, Err(CmdError::Failed(_)))));
+        assert!(c("log monitor\nlog monitor errors\nno log unique-id\nno log monitor").iter().all(|r| r.is_ok()));
+        assert!(matches!(c("log monitor loud")[0], Err(CmdError::Failed(_))));
         assert!(!r.running_config().contains("log "));
         assert!(c("log unique-id")[0].is_ok() && r.running_config().starts_with("log unique-id\n"));
         assert!(targets(&[(false, "log unique-id".into())]).unwrap().unique_id);

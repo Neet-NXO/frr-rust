@@ -508,30 +508,36 @@ impl Clagd {
         let stop = Arc::new(AtomicBool::new(false));
         let end = stop.clone();
         let t = std::thread::spawn(move || {
-            let mut conns: Vec<(std::os::unix::net::UnixStream, Vec<u8>)> = vec![];
+            let mut conns: [Option<(std::os::unix::net::UnixStream, Vec<u8>)>; 2] = [None, None];
             // Early messages wait for the second router.
             let mut kept: Vec<(usize, Vec<u8>)> = vec![];
             while !end.load(Ordering::Relaxed) {
-                if let Ok((mut s, _)) = l.accept() {
+                // One that comes back takes its old place.
+                let free = conns.iter().position(Option::is_none);
+                if let Some((i, (mut s, _))) = free.and_then(|i| Some((i, l.accept().ok()?))) {
                     s.set_nonblocking(true).unwrap();
-                    let role = conns.len() as i32 + 1;
+                    let role = i as i32 + 1;
                     s.write_all(&frame(Kind::PeerFrr, PeerFrr { state: 2 }.encode_to_vec())).unwrap();
                     s.write_all(&frame(Kind::Status, Status { peerlink: "peerlink".into(), role, peer: 1 }.encode_to_vec())).unwrap();
-                    conns.push((s, vec![]));
+                    conns[i] = Some((s, vec![]));
                 }
-                for (i, (s, input)) in conns.iter_mut().enumerate() {
+                for (i, c) in conns.iter_mut().enumerate() {
+                    let Some((s, input)) = c else { continue };
                     let mut b = [0; 4096];
-                    if let Ok(n) = s.read(&mut b) {
-                        input.extend_from_slice(&b[..n]);
+                    let n = s.read(&mut b);
+                    if matches!(n, Ok(0)) {
+                        *c = None;
+                        continue;
                     }
+                    input.extend_from_slice(&b[..n.unwrap_or(0)]);
                     while let Some(h) = unframe(input).unwrap() {
                         if matches!(h.kind(), Kind::MrouteAdd | Kind::MrouteDel) {
                             kept.push((1 - i, frame(h.kind(), h.data)));
                         }
                     }
                 }
-                if conns.len() == 2 {
-                    kept.drain(..).for_each(|(to, m)| drop(conns[to].0.write_all(&m)));
+                if let [Some((a, _)), Some((b, _))] = &mut conns {
+                    kept.drain(..).for_each(|(to, m)| drop(if to == 0 { a.write_all(&m) } else { b.write_all(&m) }));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
