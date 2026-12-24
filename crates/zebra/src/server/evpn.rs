@@ -9,7 +9,11 @@
 use super::*;
 use module_api::kernel::{lacks, Feature};
 use crate::nl::{Fdb, FdbDest, FdbIn};
+use segments::{segment_of, Shared};
 use std::fmt::Write;
+
+mod segments;
+mod show;
 
 /// Neighbor states with a usable MAC address.
 const VALID: u16 = libc::NUD_REACHABLE | libc::NUD_STALE | libc::NUD_DELAY | libc::NUD_PROBE | libc::NUD_PERMANENT | libc::NUD_NOARP;
@@ -82,6 +86,7 @@ pub(super) struct Evpn {
     groups: HashMap<Esi, EsGroup>,
     vtep_ids: HashMap<IpAddr, (u32, u32)>,
     next_id: u32,
+    shared: Shared,
 }
 
 impl Evpn {
@@ -131,6 +136,7 @@ impl Server {
             let esi = segment_of(&ev.segments, h.port);
             announce(&mut c.sink, *vni, *mac, h, esi, None);
         }
+        ev.shared.proxies.values().for_each(|m| (c.sink)(RibEvent::LocalMac(*m)));
     }
 
     fn read_neighbors(&mut self) {
@@ -178,13 +184,14 @@ impl Server {
                     b => b,
                 };
                 let conf = self.conf.l3vnis.iter().find(|c| *c.1 == vni).map(|c| c.0);
-                let l3_vrf = conf.and_then(|n| self.net.by_name(n)).map(|l| l.index);
+                let l3_vrf = conf.and_then(|n| if n == "default" { Some(0) } else { self.net.by_name(n).map(|l| l.index) });
                 let vrf = conf.map_or(svi.map_or(0, |s| self.net.vrf_of(s)), |_| l3_vrf.unwrap_or(0));
                 let up = l.usable() && bridge.is_some_and(|b| b.usable())
                     && (conf.is_none() || l3_vrf.is_some() && svi.is_some_and(|s| s.usable() && self.net.vrf_of(s) == vrf));
                 let info = VniInfo {
                     vni, l3: conf.is_some(), up, vrf: VrfId(vrf), local_vtep: x.local, svi: svi.map_or(0, |s| s.index),
                     router_mac: svi.and_then(|s| s.mac.clone().try_into().ok()),
+                    prefixes_only: conf.is_some_and(|n| self.conf.prefixes_only.contains(n)),
                 };
                 v.insert(vni, Vni { info, vxlan: l.index, bridge: l.master, vlan, shared: x.shared });
             }
@@ -294,9 +301,14 @@ impl Server {
     }
 
     pub(super) fn on_neigh(&mut self, n: KNeigh, add: bool) {
-        let Some(mac) = n.mac.or_else(|| self.evpn.neigh.get(&(n.ifindex, n.ip?)).map(|o| o.0)) else { return };
+        // A neighbor that has not answered comes without one.
+        let known = |ip| {
+            let ours = || self.evpn.neigh_set.get(&(*self.evpn.by_svi.get(&n.ifindex)?, ip)).map(|n| n.1);
+            self.evpn.neigh.get(&(n.ifindex, ip)).map(|o| o.0).or_else(ours)
+        };
+        let Some(mac) = n.mac.or_else(|| known(n.ip?)) else { return };
         if !n.bridge {
-            let Some(ip) = n.ip else { return };
+            let Some(ip) = n.ip.filter(|ip| !add || !self.is_probe(&n, *ip, mac)) else { return };
             return self.on_ip_neigh(n.ifindex, ip, mac, n.flags & nl::NTF_ROUTER != 0, add && n.state & VALID != 0, n.flags & nl::NTF_EXT_LEARNED != 0);
         }
         let tunnel = self.net.links.get(&n.ifindex).is_some_and(|l| l.vxlan.is_some());
@@ -326,13 +338,19 @@ impl Server {
         } else if self.evpn.fdb.get(&key).is_some_and(|p| add || p.0 == n.ifindex) {
             self.evpn.fdb.remove(&key);
             if let Some(v) = vni {
+                if add && n.notify && n.inactive {
+                    // Once set up by us, so it does not go away by itself.
+                    self.evpn.fdb_set.insert((v, mac), Fdb { port: n.ifindex, mac, vlan: n.vlan, vni: 0, sticky: false, to: FdbDest::Local });
+                }
                 self.host_left(v, mac);
             }
         }
     }
 
     fn host_heard(&mut self, vni: u32, mac: Mac, port: u32, sticky: bool) {
-        let remote = self.remote_seq(vni, mac);
+        // Whoever shares the segment has not lost the host.
+        let here = segment_of(&self.evpn.segments, port).map(MacDest::Segment);
+        let remote = self.remote_of(vni, mac).map(|r| r.seq + (Some(r.dest) != here) as u32);
         if let Some(h) = self.evpn.hosts.get_mut(&(vni, mac)) {
             if (h.port, h.sticky) != (port, sticky) {
                 (h.port, h.sticky) = (port, sticky);
@@ -342,7 +360,7 @@ impl Server {
         }
         let svi = self.evpn.svi(vni);
         let ips: Vec<IpAddr> = self.evpn.neigh_by_mac.range((svi, mac, IpAddr::from([0; 4]))..).take_while(|n| (n.0, n.1) == (svi, mac)).map(|n| n.2).collect();
-        let mut h = Host { port, sticky, seq: remote.map_or(0, |s| s + 1), ips: BTreeMap::new() };
+        let mut h = Host { port, sticky, seq: remote.unwrap_or(0), ips: BTreeMap::new() };
         for ip in ips {
             h.seq = h.seq.max(self.ip_seq(vni, mac, ip));
             h.ips.insert(ip, self.evpn.neigh[&(svi, ip)].1);
@@ -354,11 +372,11 @@ impl Server {
             self.evpn.fdb_set.remove(&(vni, mac));
         }
         self.write_fdb(vni, mac, None);
-        let stale: Vec<IpAddr> = self.own.macs.range((vni, mac, None)..).take_while(|r| (r.0 .0, r.0 .1) == (vni, mac)).filter_map(|r| r.0 .2).collect();
+        let stale: Vec<IpAddr> = self.own.macs.range((vni, mac, None)..).take_while(|r| (r.0 .0, r.0 .1) == (vni, mac)).filter(|r| Some(r.1.dest) != here).filter_map(|r| r.0 .2).collect();
         for ip in stale {
             if let Some((svi, m, _)) = self.evpn.neigh_set.get(&(vni, ip)).copied().filter(|n| n.1 == mac) {
                 self.evpn.neigh_set.remove(&(vni, ip));
-                self.rib.send(true, |b, seq| nl::put_stale_neigh(b, seq, svi, ip, m));
+                self.rib.send(true, |b, seq| nl::hand_over_neigh(b, seq, svi, ip, m, false));
             }
         }
         self.announce_host(vni, mac, None);
@@ -366,10 +384,7 @@ impl Server {
 
     fn host_left(&mut self, vni: u32, mac: Mac) {
         let Some(h) = self.evpn.hosts.remove(&(vni, mac)) else { return };
-        for ip in h.ips.keys() {
-            self.evpn_tell(RibEvent::LocalMacGone { vni, mac, ip: Some(*ip) });
-        }
-        self.evpn_tell(RibEvent::LocalMacGone { vni, mac, ip: None });
+        h.ips.into_keys().map(Some).chain([None]).for_each(|ip| self.unheard((vni, mac, ip)));
         self.sync_remote(vni, mac);
     }
 
@@ -395,7 +410,7 @@ impl Server {
             self.evpn.neigh_by_mac.remove(&(svi, m, ip));
             if let Some(v) = vni.filter(|_| !local || m != mac) {
                 if self.evpn.hosts.get_mut(&(v, m)).is_some_and(|h| h.ips.remove(&ip).is_some()) {
-                    self.evpn_tell(RibEvent::LocalMacGone { vni: v, mac: m, ip: Some(ip) });
+                    self.unheard((v, m, Some(ip)));
                 }
             }
         }
@@ -403,6 +418,8 @@ impl Server {
             self.evpn.neigh.insert((svi, ip), (mac, router));
             self.evpn.neigh_by_mac.insert((svi, mac, ip));
             let Some(v) = vni else { return };
+            // The entry is the kernel's now.
+            self.evpn.neigh_set.remove(&(v, ip));
             let seq = self.ip_seq(v, mac, ip);
             if let Some(h) = self.evpn.hosts.get_mut(&(v, mac)) {
                 h.ips.insert(ip, router);
@@ -422,16 +439,17 @@ impl Server {
         for c in self.clients.values_mut().filter(|c| c.sub.evpn) {
             announce(&mut c.sink, vni, mac, h, esi, only);
         }
+        // From now on for ourselves.
+        let ips: Vec<IpAddr> = h.ips.keys().filter(|i| only.is_none_or(|o| o == **i)).copied().collect();
+        for ip in ips.into_iter().map(Some).chain([None]) {
+            self.evpn.shared.proxies.remove(&(vni, mac, ip));
+        }
     }
 
     // ---- remote hosts ----
 
     fn remote_of(&self, vni: u32, mac: Mac) -> Option<RemoteMac> {
         self.own.macs.range((vni, mac, None)..).take_while(|r| (r.0 .0, r.0 .1) == (vni, mac)).map(|r| *r.1).reduce(|a, b| if b.seq > a.seq { b } else { a })
-    }
-
-    fn remote_seq(&self, vni: u32, mac: Mac) -> Option<u32> {
-        self.remote_of(vni, mac).map(|r| r.seq)
     }
 
     /// The sequence number `mac` needs if it has taken `ip` over from another host.
@@ -442,20 +460,29 @@ impl Server {
 
     pub(super) fn apply_mac(&mut self, k: HostKey) {
         let (vni, mac, ip) = k;
+        self.track(k);
         let r = self.own.macs.get(&k).copied();
         if let Some(ip) = ip {
             if r.is_some() { self.evpn.remote_ips.insert((vni, ip, mac)) } else { self.evpn.remote_ips.remove(&(vni, ip, mac)) };
         }
-        if let (Some(r), Some(h)) = (r, self.evpn.hosts.get(&(vni, mac))) {
+        self.sync_proxy(k);
+        if let (Some(r), Some(h)) = (r, self.evpn.hosts.get_mut(&(vni, mac))) {
             let same_segment = matches!(r.dest, MacDest::Segment(e) if Some(e) == segment_of(&self.evpn.segments, h.port));
-            if r.seq < h.seq || h.sticky || same_segment {
-                return;
+            if same_segment && !h.sticky && r.seq > h.seq {
+                h.seq = r.seq;
+                self.announce_host(vni, mac, None);
+            } else if r.seq >= h.seq && !h.sticky && !same_segment {
+                // It has moved away. Expect no more of it from the kernel.
+                if let Some(v) = self.evpn.vnis.get(&vni) {
+                    self.evpn.fdb.remove(&(v.bridge, v.vlan, mac));
+                }
+                return self.host_left(vni, mac);
             }
-            // It has moved away. Expect no more of it from the kernel.
-            if let Some(v) = self.evpn.vnis.get(&vni) {
-                self.evpn.fdb.remove(&(v.bridge, v.vlan, mac));
+            // The address may only be known elsewhere on the segment.
+            if let Some(ip) = ip.filter(|_| same_segment) {
+                self.sync_neigh(vni, ip);
             }
-            return self.host_left(vni, mac);
+            return;
         }
         if let (None, Some(ip)) = (r, ip) {
             self.sync_neigh(vni, ip);
@@ -471,7 +498,7 @@ impl Server {
         let want = self.remote_of(vni, mac).filter(|_| !local).and_then(|r| {
             let (port, to) = match r.dest {
                 MacDest::Vtep(a) => (vxlan, FdbDest::Vtep(a)),
-                MacDest::Segment(e) => match self.evpn.segments.get(&e).filter(|s| s.up) {
+                MacDest::Segment(e) => match self.evpn.segments.get(&e).filter(|s| s.up && !s.bypass) {
                     Some(s) => (s.ifindex, FdbDest::Local),
                     // Older kernels cannot balance; one of the routers will do.
                     None if !self.rib.caps().bridge_groups => (vxlan, FdbDest::Vtep(*self.own.es_vteps.get(&e)?.iter().min()?)),
@@ -514,8 +541,10 @@ impl Server {
     fn sync_neigh(&mut self, vni: u32, ip: IpAddr) {
         let svi = self.evpn.svi(vni);
         let owners = self.evpn.remote_ips.range((vni, ip, [0; 6])..=(vni, ip, [255; 6]));
-        let best = owners.filter(|o| !self.evpn.hosts.contains_key(&(vni, o.2)))
-            .filter_map(|o| self.own.macs.get(&(vni, o.2, Some(ip))).map(|r| (r.seq, o.2, r.flags.router))).max();
+        // A host that is heard here has addresses of its own, unless it is on a segment
+        // where others may know more of them.
+        let elsewhere = |mac: Mac, r: &RemoteMac| self.evpn.hosts.get(&(vni, mac)).is_none_or(|h| segment_of(&self.evpn.segments, h.port).map(MacDest::Segment) == Some(r.dest));
+        let best = owners.filter_map(|o| self.own.macs.get(&(vni, o.2, Some(ip))).filter(|r| elsewhere(o.2, r)).map(|r| (r.seq, o.2, r.flags.router))).max();
         let here = self.evpn.neigh.get(&(svi, ip)).is_some_and(|n| self.evpn.hosts.contains_key(&(vni, n.0)));
         let usable = self.net.links.get(&svi).is_some_and(|l| l.usable());
         self.write_neigh(vni, ip, best.filter(|_| usable && !here).map(|b| (svi, b.1, b.2)));
@@ -564,6 +593,7 @@ impl Server {
             self.ctl.send_and_forget(&m.buf);
         }
         if all {
+            self.drop_backups();
             for (_, vtep, dev, tag) in std::mem::take(&mut self.evpn.flood_set) {
                 let mut m = nl::MsgBuf::new();
                 nl::put_flood(&mut m, 0, false, dev, tag, vtep);
@@ -573,36 +603,6 @@ impl Server {
     }
 
     // ---- Ethernet segments ----
-
-    fn sync_segments(&mut self) {
-        let mut new = BTreeMap::new();
-        for (name, c) in &self.conf.ifs {
-            let (Some(esi), Some(l)) = (c.esi(), self.net.by_name(name)) else { continue };
-            let carried = |v: &&Vni| v.bridge == l.master && l.master != 0 && !v.info.l3
-                && (v.vlan == 0 || self.evpn.port_vlans.get(&l.index).is_some_and(|p| p.vlans.iter().any(|p| p.0 == v.vlan)));
-            let vnis = self.evpn.vnis.values().filter(carried).map(|v| v.info.vni).collect();
-            new.insert(esi, SegmentInfo { esi, ifindex: l.index, up: l.usable(), df_preference: c.df_pref.unwrap_or(32767), vnis });
-        }
-        let old = std::mem::replace(&mut self.evpn.segments, new.clone());
-        self.track_uplinks();
-        if old == new {
-            return;
-        }
-        for esi in old.keys().filter(|e| !new.contains_key(*e)) {
-            self.evpn_tell(RibEvent::SegmentGone { esi: *esi });
-        }
-        for (_, s) in new.iter().filter(|(e, s)| old.get(*e) != Some(s)) {
-            self.evpn_tell(RibEvent::Segment(s.clone()));
-        }
-        // Hosts behind a segment are reached through it while it is up.
-        let place = |m: &BTreeMap<Esi, SegmentInfo>, e: &Esi| m.get(e).map(|s| (s.ifindex, s.up));
-        let moved: BTreeSet<Esi> = old.keys().chain(new.keys()).filter(|e| place(&old, e) != place(&new, e)).copied().collect();
-        moved.iter().for_each(|e| self.sync_segment_macs(*e));
-        let ports: HashSet<u32> = old.values().chain(new.values()).filter(|s| moved.contains(&s.esi)).map(|s| s.ifindex).collect();
-        let hosts: Vec<(u32, Mac)> = self.evpn.hosts.iter().filter(|(_, h)| ports.contains(&h.port)).map(|h| *h.0).collect();
-        hosts.into_iter().for_each(|(v, m)| self.announce_host(v, m, None));
-        self.filters_dirty = true;
-    }
 
     fn sync_segment_macs(&mut self, e: Esi) {
         let macs: BTreeSet<(u32, Mac)> = self.own.macs.iter().filter(|(_, r)| r.dest == MacDest::Segment(e)).map(|(k, _)| (k.0, k.1)).collect();
@@ -623,6 +623,7 @@ impl Server {
                 self.evpn.groups.remove(&e);
                 // Entries that point there first.
                 self.sync_segment_macs(e);
+                self.sync_backups();
                 self.rib.delete_kernel_nexthop(id);
                 self.release_vteps(members);
             }
@@ -634,7 +635,10 @@ impl Server {
         self.evpn.groups.insert(e, EsGroup { id, members: want });
         match old {
             Some((_, members)) => self.release_vteps(members),
-            None => self.sync_segment_macs(e),
+            None => {
+                self.sync_segment_macs(e);
+                self.sync_backups();
+            }
         }
     }
 
@@ -670,23 +674,12 @@ impl Server {
         self.evpn.groups.values().map(|g| g.id).chain(self.evpn.vtep_ids.values().map(|v| v.0)).collect()
     }
 
-    /// Without a way into the network, hosts are better off with the other
-    /// routers of their segment.
-    fn track_uplinks(&mut self) {
-        let up: Vec<bool> = self.conf.ifs.iter().filter(|c| c.1.uplink).map(|c| self.net.by_name(c.0).is_some_and(|l| l.usable())).collect();
-        let isolated = !up.is_empty() && !up.contains(&true);
-        let bonds: Vec<u32> = self.evpn.segments.values().map(|s| s.ifindex).collect();
-        for i in bonds {
-            self.set(Proto::Static, Set::Protodown(i, isolated.then_some(())));
-        }
-    }
-
     /// Filters for multihoming: the bond of a segment gets flooded frames from the
     /// overlay only if this host is its designated forwarder and they do not
     /// come from another router of the segment.
     pub(super) fn evpn_filters(&self) -> String {
         let (mut marks, mut drops) = (String::new(), String::new());
-        for (n, s) in self.evpn.segments.values().enumerate() {
+        for (n, s) in self.evpn.segments.values().filter(|s| !s.bypass).enumerate() {
             let bond = self.net.name(s.ifindex);
             let tunnels: Vec<String> = s.vnis.iter().filter_map(|v| self.evpn.vnis.get(v)).map(|v| format!("\"{}\"", self.net.name(v.vxlan))).collect();
             if self.own.es_df.get(&s.esi) == Some(&false) && !tunnels.is_empty() {
@@ -713,318 +706,11 @@ impl Server {
         }
         t
     }
-
-    // ---- show ----
-
-    /// The device of a network, and what there is to know about it.
-    pub(super) fn vni(&self, vni: u32) -> Option<(u32, VniInfo)> {
-        self.evpn.vnis.get(&vni).map(|v| (v.vxlan, v.info.clone()))
-    }
-
-    /// For each network: its segments. For each router: the segments that it has.
-    fn segments_seen(&self) -> (BTreeSet<(u32, Esi, char)>, BTreeMap<IpAddr, usize>) {
-        let mut evi = BTreeSet::new();
-        let mut peers: BTreeMap<IpAddr, usize> = BTreeMap::new();
-        for s in self.evpn.segments.values() {
-            evi.extend(s.vnis.iter().map(|v| (*v, s.esi, 'L')));
-        }
-        for v in self.own.es_vteps.iter().flat_map(|e| e.1) {
-            *peers.entry(*v).or_default() += 1;
-        }
-        for (k, r) in self.own.macs.iter() {
-            if let MacDest::Segment(e) = r.dest {
-                evi.insert((k.0, e, 'R'));
-            }
-        }
-        (evi, peers)
-    }
-
-    /// Bridge, VLAN, VNI, device and SVI of each network, and the number of local ports.
-    fn vlans_seen(&self) -> Vec<(String, u16, u32, String, String, usize)> {
-        self.evpn.vnis.iter().map(|(n, v)| {
-            let ports = self.net.links.values().filter(|l| l.master == v.bridge && v.bridge != 0 && l.index != v.vxlan)
-                .filter(|l| v.vlan == 0 || self.evpn.port_vlans.get(&l.index).is_some_and(|p| p.vlans.iter().any(|x| x.0 == v.vlan))).count();
-            let svi = if v.info.svi == 0 { "-".into() } else { self.net.name(v.info.svi) };
-            (self.net.name(v.bridge), v.vlan, *n, self.net.name(v.vxlan), svi, ports)
-        }).collect()
-    }
-
-    pub(super) fn show_evpn(&self, w: &[&str]) -> Result<String, CmdError> {
-        let mut s = String::new();
-        let one = |v: &str| if v == "all" { Ok(None) } else { v.parse::<u32>().map(Some).map_err(|_| CmdError::from("invalid VNI")) };
-        let origin = |d: &MacDest| match d {
-            MacDest::Vtep(a) => a.to_string(),
-            MacDest::Segment(e) => fmt_esi(e),
-        };
-        match w {
-            [] | ["vni"] => {
-                let _ = writeln!(s, "{:<10}{:<5}{:<16}{:<16}{:<8}{:<8}{:<8}{:<16}State", "VNI", "Type", "VXLAN", "SVI", "Hosts", "Remote", "VTEPs", "Tenant VRF");
-                for (n, v) in &self.evpn.vnis {
-                    let i = &v.info;
-                    let hosts = self.evpn.hosts.range((*n, [0; 6])..=(*n, [255; 6])).count();
-                    let remote = self.evpn.fdb_set.range((*n, [0; 6])..=(*n, [255; 6])).count();
-                    let vteps = self.own.flood.range((*n, IpAddr::from([0; 4]))..).take_while(|f| f.0 .0 == *n).count();
-                    let svi = if i.svi == 0 { "-".into() } else { self.net.name(i.svi) };
-                    let _ = writeln!(s, "{n:<10}{:<5}{:<16}{svi:<16}{hosts:<8}{remote:<8}{vteps:<8}{:<16}{}", if i.l3 { "L3" } else { "L2" },
-                        self.net.name(v.vxlan), self.net.vrf_name(i.vrf.0), if i.up { "up" } else { "down" });
-                }
-            }
-            ["mac", "vni", v] => {
-                let only = one(v)?;
-                let _ = writeln!(s, "{:<10}{:<19}{:<8}{:<32}Seq", "VNI", "MAC", "Type", "Port / remote VTEP");
-                for ((vni, mac), h) in self.evpn.hosts.iter().filter(|h| only.is_none_or(|o| o == h.0 .0)) {
-                    let _ = writeln!(s, "{vni:<10}{:<19}{:<8}{:<32}{}", fmt_mac(mac), "local", self.net.name(h.port), h.seq);
-                }
-                for (vni, mac) in self.evpn.fdb_set.keys().filter(|h| only.is_none_or(|o| o == h.0)) {
-                    let Some(r) = self.remote_of(*vni, *mac) else { continue };
-                    let _ = writeln!(s, "{vni:<10}{:<19}{:<8}{:<32}{}", fmt_mac(mac), "remote", origin(&r.dest), r.seq);
-                }
-            }
-            ["mac", "vni", v, "mac", m] => {
-                let (vni, mac) = (one(v)?.ok_or("one VNI expected")?, crate::config::parse_mac(m)?);
-                let (here, there) = (self.evpn.hosts.get(&(vni, mac)), self.remote_of(vni, mac));
-                let _ = writeln!(s, "MAC: {}", fmt_mac(&mac));
-                let mut ips: Vec<_> = self.evpn.neigh_set.iter().filter(|n| n.0 .0 == vni && n.1 .1 == mac).map(|n| n.0 .1).collect();
-                match (here, &there) {
-                    (Some(h), _) => {
-                        if let Some(e) = segment_of(&self.evpn.segments, h.port) {
-                            let _ = writeln!(s, " ESI: {}", fmt_esi(&e));
-                        }
-                        let _ = writeln!(s, " Intf: {}({}){}", self.net.name(h.port), h.port, if h.sticky { " Sticky Mac" } else { "" });
-                        ips = h.ips.keys().copied().collect();
-                    }
-                    (_, Some(r)) => {
-                        let _ = writeln!(s, " Remote {}: {}", if matches!(r.dest, MacDest::Vtep(_)) { "VTEP" } else { "ES" }, origin(&r.dest));
-                    }
-                    _ => return Err("this MAC address does not exist in this VNI".into()),
-                }
-                let _ = writeln!(s, " Local Seq: {} Remote Seq: {}\n Neighbors:", here.map_or(0, |h| h.seq), there.map_or(0, |r| r.seq));
-                if ips.is_empty() {
-                    s += "    No Neighbors\n";
-                }
-                ips.iter().for_each(|ip| s += &format!("    {ip}\n"));
-            }
-            ["arp-cache" | "neigh", "vni", v, "ip", a] => {
-                let (vni, ip) = (one(v)?.ok_or("one VNI expected")?, a.parse::<IpAddr>().map_err(|_| CmdError::from("invalid address"))?);
-                let here = self.evpn.hosts.range((vni, [0; 6])..=(vni, [255; 6])).find(|h| h.1.ips.contains_key(&ip));
-                let there = self.evpn.neigh_set.get(&(vni, ip)).map(|n| n.1);
-                let mac = here.map(|h| h.0 .1).or(there).ok_or("this neighbor does not exist in this VNI")?;
-                let _ = writeln!(s, "IP: {ip}\n Type: {}\n MAC: {}", if here.is_some() { "local" } else { "remote" }, fmt_mac(&mac));
-                let r = self.remote_of(vni, mac);
-                if let (None, Some(r)) = (here, &r) {
-                    let _ = writeln!(s, " Remote {}: {}", if matches!(r.dest, MacDest::Vtep(_)) { "VTEP" } else { "ES" }, origin(&r.dest));
-                }
-                let _ = writeln!(s, " Local Seq: {} Remote Seq: {}", here.map_or(0, |h| h.1.seq), r.map_or(0, |r| r.seq));
-            }
-            ["arp-cache" | "neigh", "vni", v] => {
-                let only = one(v)?;
-                let _ = writeln!(s, "{:<10}{:<40}{:<8}MAC", "VNI", "IP", "Type");
-                for ((vni, mac), h) in self.evpn.hosts.iter().filter(|h| only.is_none_or(|o| o == h.0 .0)) {
-                    for ip in h.ips.keys() {
-                        let _ = writeln!(s, "{vni:<10}{:<40}{:<8}{}", ip.to_string(), "local", fmt_mac(mac));
-                    }
-                }
-                for ((vni, ip), (_, mac, _)) in self.evpn.neigh_set.iter().filter(|h| only.is_none_or(|o| o == h.0 .0)) {
-                    let _ = writeln!(s, "{vni:<10}{:<40}{:<8}{}", ip.to_string(), "remote", fmt_mac(mac));
-                }
-            }
-            ["es", ..] => {
-                for g in self.evpn.segments.values() {
-                    let df = self.own.es_df.get(&g.esi).is_none_or(|d| *d);
-                    let _ = writeln!(s, "{} local {} {} preference {}{}", fmt_esi(&g.esi), self.net.name(g.ifindex), if g.up { "up" } else { "down" },
-                        g.df_preference, if df { "" } else { " non-DF" });
-                }
-                for (e, v) in self.own.es_vteps.iter() {
-                    let v: Vec<String> = v.iter().map(|a| a.to_string()).collect();
-                    let _ = writeln!(s, "{} remote {}", fmt_esi(e), v.join(" "));
-                }
-            }
-            ["vni", "detail"] => {
-                for n in self.evpn.vnis.keys() {
-                    s += &self.show_evpn(&["vni", &n.to_string()])?;
-                }
-            }
-            ["vni", n] => {
-                let n = one(n)?.ok_or("one VNI expected")?;
-                let v = self.evpn.vnis.get(&n).ok_or(format!("VNI {n} does not exist"))?;
-                let i = &v.info;
-                let _ = writeln!(s, "VNI: {n}\n Type: {}\n Vlan: {}\n Bridge: {}\n Tenant VRF: {}", if i.l3 { "L3" } else { "L2" }, v.vlan,
-                    if v.bridge == 0 { "-".into() } else { self.net.name(v.bridge) }, self.net.vrf_name(i.vrf.0));
-                let _ = writeln!(s, " State: {}\n VxLAN interface: {}\n SVI interface: {}\n Local VTEP IP: {}", if i.up { "Up" } else { "Down" }, self.net.name(v.vxlan),
-                    if i.svi == 0 { "-".into() } else { self.net.name(i.svi) }, i.local_vtep.map_or("-".into(), |a| a.to_string()));
-                if let Some(m) = i.router_mac.filter(|_| i.l3) {
-                    let _ = writeln!(s, " Router MAC: {}", fmt_mac(&m));
-                }
-                let vteps: Vec<String> = self.own.flood.iter().filter(|f| f.0 .0 == n).map(|f| f.0 .1.to_string()).collect();
-                let _ = writeln!(s, " Remote VTEPs for this VNI: {}", if vteps.is_empty() { "none".into() } else { vteps.join(" ") });
-                let macs = self.evpn.hosts.keys().filter(|h| h.0 == n).count() + self.evpn.fdb_set.keys().filter(|h| h.0 == n).count();
-                let ips = self.evpn.hosts.iter().filter(|h| h.0 .0 == n).map(|h| h.1.ips.len()).sum::<usize>() + self.evpn.neigh_set.keys().filter(|h| h.0 == n).count();
-                let _ = writeln!(s, " Number of MACs (local and remote) known for this VNI: {macs}\n Number of ARPs (IPv4 and IPv6, local and remote) known for this VNI: {ips}");
-            }
-            ["mac", "vni", v, "detail"] => {
-                let only = one(v)?;
-                let all: BTreeSet<(u32, Mac)> = self.evpn.hosts.keys().chain(self.evpn.fdb_set.keys()).filter(|h| only.is_none_or(|o| o == h.0)).copied().collect();
-                for (vni, mac) in all {
-                    let _ = writeln!(s, "VNI: {vni}");
-                    s += &self.show_evpn(&["mac", "vni", &vni.to_string(), "mac", &fmt_mac(&mac)])?;
-                }
-            }
-            [what @ ("mac" | "arp-cache" | "neigh"), "vni", v, "vtep", a] => {
-                let only = one(v)?;
-                let a: IpAddr = a.parse().map_err(|_| CmdError::from("invalid address"))?;
-                let there = |vni: u32, mac: Mac| self.remote_of(vni, mac).filter(|r| r.dest == MacDest::Vtep(a) && only.is_none_or(|o| o == vni));
-                if *what == "mac" {
-                    let _ = writeln!(s, "{:<10}{:<19}Seq", "VNI", "MAC");
-                    for (vni, mac) in self.evpn.fdb_set.keys() {
-                        there(*vni, *mac).iter().for_each(|r| {
-                let _ = writeln!(s, "{vni:<10}{:<19}{}", fmt_mac(mac), r.seq);
-            });
-                    }
-                } else {
-                    let _ = writeln!(s, "{:<10}{:<40}MAC", "VNI", "IP");
-                    for ((vni, ip), (_, mac, _)) in self.evpn.neigh_set.iter().filter(|n| there(n.0 .0, n.1 .1).is_some()) {
-                        let _ = writeln!(s, "{vni:<10}{:<40}{}", ip.to_string(), fmt_mac(mac));
-                    }
-                }
-            }
-            ["rmac" | "next-hops", "vni", v] => {
-                let only = one(v)?;
-                let macs = w[0] == "rmac";
-                let _ = writeln!(s, "{}", if macs { format!("{:<10}{:<20}Remote VTEP", "VNI", "MAC") } else { format!("{:<10}{:<40}RMAC", "VNI", "IP") });
-                for (vni, a, m) in self.rib.vxlan_hops().iter().filter(|h| only.is_none_or(|o| o == h.0)) {
-                    let _ = if macs { writeln!(s, "{vni:<10}{:<20}{a}", fmt_mac(m)) } else { writeln!(s, "{vni:<10}{:<40}{}", a.to_string(), fmt_mac(m)) };
-                }
-            }
-            ["es-evi", ..] => {
-                let _ = writeln!(s, "Type: L local, R remote\n{:<10}{:<32}Type", "VNI", "ESI");
-                self.segments_seen().0.iter().for_each(|(v, e, t)| {
-                let _ = writeln!(s, "{v:<10}{:<32}{t}", fmt_esi(e));
-            });
-            }
-            ["es-peer"] => {
-                let _ = writeln!(s, "{:<40}#ES", "VTEP");
-                self.segments_seen().1.iter().for_each(|(a, n)| {
-                let _ = writeln!(s, "{:<40}{n}", a.to_string());
-            });
-            }
-            ["l2-nh"] => {
-                let _ = writeln!(s, "{:<40}{:<12}#ES", "VTEP", "NH id");
-                self.evpn.vtep_ids.iter().for_each(|(a, (id, n))| {
-                let _ = writeln!(s, "{:<40}{id:<12}{n}", a.to_string());
-            });
-            }
-            ["access-vlan", ..] => {
-                let _ = writeln!(s, "{:<22}{:<16}{:<9}{:<16}# Members", "VLAN", "SVI", "L2-VNI", "VXLAN-IF");
-                for (bridge, vlan, vni, dev, svi, n) in self.vlans_seen() {
-                    let _ = writeln!(s, "{:<22}{svi:<16}{vni:<9}{dev:<16}{n}", format!("{bridge}.{vlan}"));
-                }
-            }
-            _ => return Err(CmdError::Unknown),
-        }
-        Ok(s)
-    }
-}
-
-impl Server {
-    pub(super) fn json_evpn(&self, w: &[&str]) -> Result<Json, CmdError> {
-        let vni = |v: &str| if v == "all" { Ok(None) } else { v.parse::<u32>().map(Some).map_err(|_| CmdError::from("invalid VNI")) };
-        // With "all" there is one more level.
-        let by_vni = |only: Option<u32>, all: BTreeMap<u32, serde_json::Map<String, Json>>, count: &str, name: &str| {
-            let one = |v: serde_json::Map<String, Json>| json!({ (count): v.len(), (name): v });
-            match only {
-                Some(n) => one(all.into_iter().find(|a| a.0 == n).map(|a| a.1).unwrap_or_default()),
-                None => Json::from_iter(all.into_iter().map(|(n, v)| (n.to_string(), one(v)))),
-            }
-        };
-        let mut all: BTreeMap<u32, serde_json::Map<String, Json>> = BTreeMap::new();
-        Ok(match w {
-            [] | ["vni"] => Json::from_iter(self.evpn.vnis.iter().map(|(n, v)| {
-                let i = &v.info;
-                let mut j = json!({
-                    "vni": *n, "type": if i.l3 { "L3" } else { "L2" }, "vxlanIf": self.net.name(v.vxlan),
-                    "numMacs": self.evpn.hosts.keys().filter(|h| h.0 == *n).count() + self.evpn.fdb_set.keys().filter(|h| h.0 == *n).count(),
-                    "numArpNd": self.evpn.hosts.iter().filter(|h| h.0 .0 == *n).map(|h| h.1.ips.len()).sum::<usize>() + self.evpn.neigh_set.keys().filter(|h| h.0 == *n).count(),
-                    "numRemoteVteps": self.own.flood.iter().filter(|f| f.0 .0 == *n).count(),
-                    "tenantVrf": self.net.vrf_name(i.vrf.0), "state": if i.up { "Up" } else { "Down" },
-                });
-                if i.svi != 0 {
-                    j["sviIf"] = json!(self.net.name(i.svi));
-                }
-                (n.to_string(), j)
-            })),
-            ["mac", "vni", v] => {
-                for ((vni, mac), h) in &self.evpn.hosts {
-                    let j = json!({ "type": "local", "intf": self.net.name(h.port), "sticky": h.sticky, "localSequence": h.seq });
-                    all.entry(*vni).or_default().insert(fmt_mac(mac), j);
-                }
-                for (vni, mac) in self.evpn.fdb_set.keys() {
-                    let Some(r) = self.remote_of(*vni, *mac) else { continue };
-                    let mut j = json!({ "type": "remote", "remoteSequence": r.seq });
-                    match &r.dest {
-                        MacDest::Vtep(a) => j["remoteVtep"] = json!(a.to_string()),
-                        MacDest::Segment(e) => j["remoteEs"] = json!(fmt_esi(e)),
-                    }
-                    all.entry(*vni).or_default().insert(fmt_mac(mac), j);
-                }
-                by_vni(vni(v)?, all, "numMacs", "macs")
-            }
-            ["arp-cache" | "neigh", "vni", v] => {
-                for ((vni, mac), h) in &self.evpn.hosts {
-                    all.entry(*vni).or_default().extend(h.ips.keys().map(|ip| (ip.to_string(), json!({ "type": "local", "mac": fmt_mac(mac) }))));
-                }
-                for ((vni, ip), (_, mac, _)) in &self.evpn.neigh_set {
-                    all.entry(*vni).or_default().insert(ip.to_string(), json!({ "type": "remote", "mac": fmt_mac(mac) }));
-                }
-                by_vni(vni(v)?, all, "numArpNd", "neighbors")
-            }
-            ["es", ..] => {
-                let mut v: BTreeMap<Esi, Json> = BTreeMap::new();
-                for g in self.evpn.segments.values() {
-                    let df = self.own.es_df.get(&g.esi).is_none_or(|d| *d);
-                    v.insert(g.esi, json!({
-                        "esi": fmt_esi(&g.esi), "accessPort": self.net.name(g.ifindex), "up": g.up, "dfPreference": g.df_preference as u32, "designatedForwarder": df,
-                    }));
-                }
-                for (e, a) in self.own.es_vteps.iter() {
-                    let vteps = a.iter().map(ToString::to_string).collect::<Vec<_>>();
-                    v.entry(*e).or_insert_with(|| json!({ "esi": fmt_esi(e) }))["vteps"] = json!(vteps);
-                }
-                Json::Array(v.into_values().collect())
-            }
-            ["vni", "detail"] | ["vni", _] => {
-                let Json::Object(all) = self.json_evpn(&["vni"])? else { return Err(CmdError::Unknown) };
-                if w[1] == "detail" { Json::Object(all) } else { all.into_iter().find(|v| v.0 == w[1]).map_or(json!({}), |v| v.1) }
-            }
-            ["rmac" | "next-hops", "vni", v] => {
-                let macs = w[0] == "rmac";
-                for (n, a, m) in self.rib.vxlan_hops() {
-                    let e = if macs {
-                        (fmt_mac(&m), json!({ "routerMac": fmt_mac(&m), "vtepIp": a.to_string() }))
-                    } else {
-                        (a.to_string(), json!({ "nexthopIp": a.to_string(), "routerMac": fmt_mac(&m) }))
-                    };
-                    all.entry(n).or_default().extend([e]);
-                }
-                by_vni(vni(v)?, all, if macs { "numRmacs" } else { "numNextHops" }, if macs { "rmacs" } else { "nextHops" })
-            }
-            ["es-evi", ..] => Json::Array(self.segments_seen().0.iter().map(|(v, e, t)| json!({ "vni": *v, "esi": fmt_esi(e), "type": if *t == 'L' { "local" } else { "remote" } })).collect()),
-            ["es-peer"] => Json::Array(self.segments_seen().1.iter().map(|(a, n)| json!({ "vtep": a.to_string(), "esCount": *n })).collect()),
-            ["l2-nh"] => Json::Array(self.evpn.vtep_ids.iter().map(|(a, (id, n))| json!({ "vtep": a.to_string(), "nhId": *id, "esCount": *n })).collect()),
-            ["access-vlan", ..] => Json::Array(self.vlans_seen().into_iter().map(|(b, vlan, vni, dev, svi, n)| {
-                json!({ "bridge": b, "vlan": vlan as u32, "vni": vni, "vxlanIf": dev, "sviIf": svi, "memberCount": n })
-            }).collect()),
-            _ => return Err(CmdError::Unknown),
-        })
-    }
-}
-
-fn segment_of(s: &BTreeMap<Esi, SegmentInfo>, port: u32) -> Option<Esi> {
-    s.values().find(|s| s.ifindex == port).map(|s| s.esi)
 }
 
 /// `only`: just the entry for this IP address.
 fn announce(sink: &mut EventSink, vni: u32, mac: Mac, h: &Host, esi: Option<Esi>, only: Option<IpAddr>) {
-    let e = |ip, router| LocalMac { vni, mac, ip, flags: MacFlags { sticky: h.sticky, gateway: false, router }, seq: h.seq, esi };
+    let e = |ip, router| LocalMac { vni, mac, ip, flags: MacFlags { sticky: h.sticky, gateway: false, router, proxy: false }, seq: h.seq, esi };
     if only.is_none() {
         sink(RibEvent::LocalMac(e(None, false)));
     }

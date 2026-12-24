@@ -548,6 +548,10 @@ impl Server {
         };
         s.rib.set_caps(caps);
         s.sweep_at = Some(t + s.opt.graceful);
+        // After a restart of this process alone the network is as it was.
+        if s.opt.graceful.is_zero() {
+            s.delay_segments();
+        }
         s.rib.add_vrf(0, libc::RT_TABLE_MAIN as u32);
         if s.opt.graceful.is_zero() {
             // Deleting the next hops takes the routes along, whatever their number.
@@ -631,7 +635,7 @@ impl Server {
         let t = now();
         let soon = self.ifs.values().any(|i| !i.missing.is_empty() || i.gone.is_some()) || !self.vrf_gone.is_empty();
         let hold = self.holds.values().map(|h| h.until).min();
-        [self.resync_at, self.foreign_audit_at, self.retry_at, self.sweep_at, self.statics.bfd.next(), hold, soon.then(|| t + GRACE / 2)]
+        [self.resync_at, self.foreign_audit_at, self.retry_at, self.sweep_at, self.statics.bfd.next(), self.evpn_next(), hold, soon.then(|| t + GRACE / 2)]
             .into_iter()
             .flatten()
             .min()
@@ -694,6 +698,7 @@ impl Server {
         let over: Vec<Proto> = self.holds.iter().filter(|(_, h)| h.until <= t).map(|(p, _)| *p).collect();
         over.into_iter().for_each(|p| self.end_hold(p));
         self.bfd_timer(t);
+        self.evpn_timers(t);
         if due(self.foreign_audit_at) {
             self.foreign_audit_at = None;
             self.audit_foreign();
@@ -912,9 +917,12 @@ impl Server {
             Set::Flood(k, on) => if self.own.flood.set(who, &k, on) {
                 self.apply_flood(k);
             },
-            Set::Mac(k, r) => if self.own.macs.set(who, &k, r) {
-                self.apply_mac(k);
-            },
+            Set::Mac(k, r) => {
+                let newer = self.own.macs.get(&k).copied().filter(|o| self.conf.keep_newer_macs && r.is_some_and(|r| r.seq < o.seq));
+                if self.own.macs.set(who, &k, newer.or(r)) {
+                    self.apply_mac(k);
+                }
+            }
             Set::EsVteps(e, v) => if self.own.es_vteps.set(who, &e, v) {
                 self.apply_es_vteps(e);
             },
@@ -972,6 +980,9 @@ impl Server {
         self.own.fecs.purge(doomed).into_iter().for_each(|k| self.apply_fec(k));
         self.own.policies.purge(doomed).into_iter().for_each(|k| self.apply_policy(k));
         self.own.flood.purge(doomed).into_iter().for_each(|k| self.apply_flood(k));
+        if all && proto == Proto::Bgp {
+            self.forget_segment_hosts();
+        }
         self.own.macs.purge(doomed).into_iter().for_each(|k| self.apply_mac(k));
         self.own.es_vteps.purge(doomed).into_iter().for_each(|k| self.apply_es_vteps(k));
         self.net_dirty |= !self.own.sids.purge(doomed).is_empty();
@@ -1811,20 +1822,12 @@ impl Server {
                 self.conf.vrfs.remove(*name);
                 Ok(())
             }
-            ["vrf", name, "vni", n, ..] => {
-                let n: u32 = n.parse().ok().filter(|n| (1..1 << 24).contains(n)).ok_or("invalid VNI")?;
-                if self.conf.l3vnis.iter().any(|(v, o)| *o == n && v != name) {
-                    return Err("this VNI belongs to another VRF".into());
-                }
-                self.conf.l3vnis.insert(check_name(name)?, n);
-                Ok(())
-            }
-            ["vrf", name, "no", "vni", ..] => {
-                self.conf.l3vnis.remove(*name);
-                Ok(())
-            }
+            ["vrf", name, "vni", n, o @ ..] => self.set_vni(name, n, o),
+            ["vni", n, o @ ..] => self.set_vni("default", n, o),
+            ["vrf", name, "no", "vni", ..] => self.no_vni(name),
+            ["no", "vni", ..] => self.no_vni("default"),
             ["no", "vrf", name] => {
-                self.conf.l3vnis.remove(*name);
+                self.no_vni(name)?;
                 self.conf.vrfs.remove(*name);
                 self.conf.statics.retain(|s| s.vrf != *name);
                 self.ifs.remove(*name);
@@ -1968,6 +1971,16 @@ impl Server {
                 self.conf.datacenter = false;
                 Ok(())
             }
+            ["evpn", "mh", rest @ ..] => self.configure_multihoming(true, rest),
+            ["no", "evpn", "mh", rest @ ..] => self.configure_multihoming(false, rest),
+            ["evpn", "accept-bgp-seq"] => {
+                self.conf.keep_newer_macs = false;
+                Ok(())
+            }
+            ["no", "evpn", "accept-bgp-seq"] => {
+                self.conf.keep_newer_macs = true;
+                Ok(())
+            }
             ["zebra", "protodown", "reason-bit", b] => {
                 self.conf.protodown_bit = Some(b.parse().ok().filter(|b| *b < 32).ok_or("invalid bit")?);
                 Ok(())
@@ -2102,11 +2115,16 @@ impl Server {
                 c.uplink = true;
                 Ok(())
             }
-            ["no", "evpn", "mh", what @ ("es-id" | "es-sys-mac" | "es-df-pref" | "uplink"), ..] => {
+            ["evpn", "mh", "bypass"] => {
+                c.es_bypass = true;
+                Ok(())
+            }
+            ["no", "evpn", "mh", what @ ("es-id" | "es-sys-mac" | "es-df-pref" | "uplink" | "bypass"), ..] => {
                 match *what {
                     "es-id" => c.es_id = None,
                     "es-sys-mac" => c.es_sys_mac = None,
                     "es-df-pref" => c.df_pref = None,
+                    "bypass" => c.es_bypass = false,
                     _ => c.uplink = false,
                 }
                 Ok(())

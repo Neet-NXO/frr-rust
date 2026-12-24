@@ -29,6 +29,8 @@ const IFLA_EXT_MASK: u16 = 29;
 const IFLA_BR_VLAN_FILTERING: u16 = 7;
 const IFLA_BRPORT_LEARNING: u16 = 8;
 const IFLA_BRPORT_NEIGH_SUPPRESS: u16 = 32;
+const IFLA_BRPORT_BACKUP_PORT: u16 = 34;
+const IFLA_BRPORT_BACKUP_NHID: u16 = 44;
 const IFLA_VXLAN_LEARNING: u16 = 7;
 const IFLA_VXLAN_GROUP: u16 = 2;
 const IFLA_VXLAN_GROUP6: u16 = 16;
@@ -139,6 +141,8 @@ pub struct Link {
     /// neighbor discovery are answered on behalf of hosts behind it.
     pub learning: bool,
     pub suppress: bool,
+    /// Held down for some reason, of ours or of others.
+    pub protodown: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,6 +237,7 @@ pub fn parse_link(b: &[u8]) -> Option<Link> {
             IFLA_LINK => l.parent = nl::rd32(d, 0),
             IFLA_MASTER => l.master = nl::rd32(d, 0),
             IFLA_IFALIAS => l.alias = nl::get_str(d),
+            IFLA_PROTO_DOWN => l.protodown = d.first() == Some(&1),
             IFLA_LINKINFO => {
                 let get = |t: u16| Attrs::new(d).find(|a| a.0 == t).map(|a| a.1);
                 l.kind = get(IFLA_INFO_KIND).map_or(String::new(), nl::get_str);
@@ -471,6 +476,19 @@ pub fn set_port_learning(s: &mut NlSock, index: u32, learning: bool, suppress: b
         m.nest(IFLA_PROTINFO | nl::NLA_F_NESTED, |m| {
             m.attr(IFLA_BRPORT_LEARNING, &[learning as u8]);
             m.attr(IFLA_BRPORT_NEIGH_SUPPRESS, &[suppress as u8]);
+        })
+    })
+}
+
+/// While a bridge port has no carrier, send its frames through a tunnel device to a group
+/// of next hops. (0, 0): no longer.
+pub fn set_backup(s: &mut NlSock, index: u32, tunnel: u32, group: u32) -> R {
+    let mut b = nl::ifinfomsg(index, 0, 0);
+    b[0] = libc::AF_BRIDGE as u8;
+    s.request(libc::RTM_SETLINK, 0, &b, |m| {
+        m.nest(IFLA_PROTINFO | nl::NLA_F_NESTED, |m| {
+            m.u32(IFLA_BRPORT_BACKUP_PORT, tunnel);
+            m.u32(IFLA_BRPORT_BACKUP_NHID, group);
         })
     })
 }

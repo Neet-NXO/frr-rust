@@ -36,6 +36,7 @@
 | `no sid export` 之后仍通告已释放的 SRv6 SID；`no locator` 之后不再导出使用自己标签的路由 | 撤回该 SID；路由照常导出 | `srv6` |
 | 一批 UPDATE 的最后约 1000 个可能留在接收缓冲区，直到有新数据到达 | 全部读完 | `bgp-bench` |
 | BGP4-MIB：没有 MED、LOCAL_PREF 时为 0，原子聚合为 1；大于 2³¹ 的 AS 号变成负数 | 按 RFC 4273 为 −1 和 2；超过 16 位的 AS 号为 AS_TRANS（23456） | 源码 |
+| `no use-underlays-nexthop-weight` 清除的是另一个标志，该功能打开后只能重启关闭 | 能关闭 | 源码 |
 
 ### OSPF
 
@@ -141,6 +142,7 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 - 启用 `capability dynamic` 时，增删地址族不需要重建会话（add-path 仍需要）。
 - `neighbor X capability extended-nexthop` 在 IPv4 会话上也会通告。
 - zebra 进程重启时会话、路由表和标签都保留，新进程重新得到全部路由；它还不知道的下一跳、接口和重分发路由在 60 秒内按原状态对待。
+- EVPN 多归属：`evpn mh startup-delay` 只在整个程序启动、以及上行口全部中断又恢复时让接入口暂不启用；zebra 进程自己重启时不会，流量不中断。故障时把主机切换到同段的其他路由器总是由本程序完成；内核 6.6 以上并使用 `external` 的 VXLAN 设备时，内核还会先自行切换，`evpn mh redirect-off` 只关闭后者。同段其他路由器不再通告某个主机的 IP 时，立即让内核询问它，有应答就作为本机学到的主机通告，不必等到 `neigh-holdtime` 结束。
 - EVPN 的重复地址检测在 BGP 而不是 zebra 里，`show evpn <mac|arp-cache> vni <all|N> duplicate` 列出；被冻结的主机会撤回。
 - BGP-LS 还发布伪节点和 OSPFv3，链路带有协议知道的全部属性。所有数据库的标识符都是 0，只包含默认 VRF。
 - BMP：包含 add-path 标识；下一跳不可达的路由仍作为策略之后的路由上报；收集器太慢时跳过中间状态；改变某个 target 的监听或目的地会重连它的所有收集器。
@@ -181,12 +183,12 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 
 ### FRR 有而这里没有
 
-`tools/commands.py` 从编译好的 FRR 源码中取出全部命令逐条试验。2119 种配置语句中有 83 条不认识，执行时报错，不会假装接受：
+`tools/commands.py` 从编译好的 FRR 源码中取出全部命令逐条试验。2119 种配置语句中有 75 条不认识，执行时报错，不会假装接受：
 
 - **内部接口**：VNC（`vnc ...`、`rfp ...`）、`mgmt ...`。配置与提交在这里用 `configure transaction`、NETCONF 或 gRPC。
 - **内部队列的参数**：`zebra work-queue`、`zapi-packets`、`dplane limit`、`route-map delay-timer`、`kernel netlink batch-tx-buf`、`nexthop kernel enable`、`nexthop proto only`、`nexthop-group keep`、`fpm use-*`。这里没有对应的机制。
+- **FRR 的测试命令**：`bgp local-mac vni N mac X seq N`，向 BGP 伪造一个本机的主机。
 - **待补**：
-  - EVPN：默认 VRF 的 `vni`；`evpn mh` 的 `mac-holdtime`、`neigh-holdtime`、`startup-delay`、`redirect-off`、`bypass`
   - 路由：`nexthop-group` 的 `resilient` 与 `backup-group`；`ipv6 route ... from`；`ip import-table ... mrib`；`ip mroute ... bfd`
   - MPLS：`mpls fec nexthop-resolution`、`mpls label bind`
   - 协议：PIM 的 MLAG、IS-IS 的 `mpls-te inter-as`、OSPF 的 `bfd ... quick`

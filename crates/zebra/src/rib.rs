@@ -1163,7 +1163,8 @@ impl Resolver<'_> {
                     (Some(a), _) => {
                         if let Some(r) = self.gateway(n.vrf.map_or(k.vrf, |v| v.0), a, k.nhs.recursive, stack) {
                             let own = without_implicit_null(n.encap);
-                            v.extend(r.nhs.iter().filter_map(|r| Some(Rnh { weight: n.weight, encap: nest(own, r.encap)?, ..*r })));
+                            let weight = |r: &Rnh| if k.nhs.underlay_weights { r.weight } else { n.weight };
+                            v.extend(r.nhs.iter().filter_map(|r| Some(Rnh { weight: weight(r), encap: nest(own, r.encap)?, ..*r })));
                         }
                     }
                     (None, gw) => v.extend(self.direct(gw, n.ifindex, k.v6, n)),
@@ -2324,6 +2325,22 @@ impl Rib {
             _ => None,
         };
         self.core.groups.iter().flat_map(|(_, g)| g.resolved.iter().filter_map(of)).collect()
+    }
+
+    /// Prefixes with a router behind a VXLAN as a next hop, and with how many paths.
+    pub fn vxlan_prefixes(&self, vni: u32, a: IpAddr) -> BTreeMap<Prefix, usize> {
+        let to = |r: &Rnh| r.gw == Some(a) && matches!(r.encap, Encap::Vxlan { vni: v, .. } if v == vni);
+        let groups: HashSet<u32> = self.core.groups.iter().filter(|(_, g)| g.resolved.iter().any(to)).map(|g| g.0).collect();
+        let mut v = BTreeMap::new();
+        for t in self.vrfs.values().filter(|_| !groups.is_empty()) {
+            t.table.for_each(|p, slot| {
+                let n = self.core.candidates(slot).into_iter().filter(|c| groups.contains(&self.core.paths[*c].key.group)).count();
+                if n > 0 {
+                    *v.entry(p).or_default() += n;
+                }
+            });
+        }
+        v
     }
 
     /// Prefixes that contain `a`, longest first.

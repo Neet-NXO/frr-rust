@@ -601,9 +601,10 @@ pub fn put_neigh(m: &mut MsgBuf, seq: u32, add: bool, ifindex: u32, ip: IpAddr, 
     m.end();
 }
 
-/// Hand a neighbor back to the kernel, which checks it at its next use.
-pub fn put_stale_neigh(m: &mut MsgBuf, seq: u32, ifindex: u32, ip: IpAddr, mac: Mac) {
-    m.begin(libc::RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE, seq, &ndmsg(af(ip.is_ipv6()), ifindex, libc::NUD_STALE, 0));
+/// Hand a neighbor back to the kernel, which checks it at its next use, or right now.
+pub fn hand_over_neigh(m: &mut MsgBuf, seq: u32, ifindex: u32, ip: IpAddr, mac: Mac, now: bool) {
+    let state = if now { libc::NUD_PROBE } else { libc::NUD_STALE };
+    m.begin(libc::RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE, seq, &ndmsg(af(ip.is_ipv6()), ifindex, state, 0));
     m.ip(libc::NDA_DST, ip);
     m.attr(libc::NDA_LLADDR, &mac);
     m.end();
