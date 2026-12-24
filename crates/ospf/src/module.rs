@@ -553,7 +553,7 @@ impl Proc {
     fn socket<'a>(&self, m: &'a mut Member, ifindex: u32) -> Option<&'a OspfSocket> {
         if let std::collections::btree_map::Entry::Vacant(v) = m.socks.entry(ifindex) {
             let l = self.links.get(&ifindex)?;
-            match OspfSocket::open(self.v3, &l.name, ifindex) {
+            match OspfSocket::open(self.v3, &l.name, ifindex, m.e.vrf != VrfId::DEFAULT) {
                 Ok(s) => drop(v.insert(s)),
                 Err(e) => {
                     module_api::error!("cannot open a socket on {}: {e}", l.name);

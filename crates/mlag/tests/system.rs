@@ -362,7 +362,9 @@ fn conflicts() {
     h[0].conf("no mlag");
     eventually("no filter", 20, || !n.nft(0).contains("frr_mlag") && !n.closed(1));
     let link = n.r[0].ip("-d link show bond1");
-    assert!(link.contains("ad_actor_system 00:00:00:00:00:00") && link.contains("ad_user_port_key 0 "), "{link}");
+    // Or its own address, where the kernel does not allow none.
+    let own = link.split("link/ether ").nth(1).unwrap()[..17].to_string();
+    assert!(["00:00:00:00:00:00", &own].iter().any(|a| link.contains(&format!("ad_actor_system {a}"))) && link.contains("ad_user_port_key 0 "), "{link}");
     assert!(n.r[0].sh("bridge -d link show dev peer0").contains("learning on") && n.r[0].ip("-d link show br0").contains("mcast_snooping 1"));
     eventually("alone", 20, || show(&h[1]).contains("MLAG: alone"));
     assert_eq!(h[0].config(), "interface bond1\n mlag id 1\nexit\n!\n");

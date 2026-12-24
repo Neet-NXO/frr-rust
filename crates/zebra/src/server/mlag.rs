@@ -671,7 +671,10 @@ impl Server {
         }
         let since = *self.mlag.waiting.entry(i).or_insert_with(now);
         let members: Vec<u32> = self.net.links.values().filter(|l| l.master == i).map(|l| l.index).collect();
-        let told: Vec<bool> = members.into_iter().filter_map(|m| net::member_collecting(&mut self.ctl, m)).collect();
+        let mut told: Vec<bool> = members.into_iter().filter_map(|m| net::member_collecting(&mut self.ctl, m)).collect();
+        if told.is_empty() {
+            told = net::members_collecting(&self.net.name(i));
+        }
         if !told.is_empty() && !told.contains(&true) && now() < since + WITHOUT_LACP {
             self.mlag.look_at = Some(now() + LOOK);
             return false;
@@ -703,11 +706,16 @@ impl Server {
     fn mlag_set_bond(&mut self, i: u32, name: &str, have: Bond, want: Bond) {
         // The key can only be changed while the bond is down.
         let flap = have.key != want.key && self.net.links.get(&i).is_some_and(|l| l.up());
+        let mac = self.net.links.get(&i).and_then(|l| Mac::try_from(&l.mac[..]).ok());
         self.mlag_attempt(format!("set the LACP system of {name}"), |c| {
             if flap {
                 net::set_up(c, i, false)?;
             }
-            let r = net::set_bond(c, i, &want, have.key != want.key);
+            let mut r = net::set_bond(c, i, &want, have.key != want.key);
+            if let (Err(_), None, Some(mac)) = (&r, want.system, mac) {
+                // Before 5.16 there is no way back to none; its own address has the same effect.
+                r = net::set_bond(c, i, &Bond { system: Some(mac), ..want }, have.key != want.key);
+            }
             if flap {
                 net::set_up(c, i, true)?;
             }

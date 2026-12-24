@@ -1,7 +1,7 @@
 //! Raw sockets, one for each interface. Being bound to the interface also puts
-//! them into its VRF.
+//! them into its VRF, if the kernel is not too old for that.
 
-use proto_rt::sock::{setopt, strip_ipv4};
+use proto_rt::sock::{setopt, strip_ipv4, vrfs_hide_interfaces};
 use proto_rt::{SendOpt, Sock};
 use socket2::{Domain, Protocol, SockFilter, Socket, Type};
 use std::io::{self, IoSlice};
@@ -33,11 +33,15 @@ const OSPF: u8 = 89;
 pub struct OspfSocket {
     sock: Sock,
     ifindex: u32,
+    bound: bool,
 }
 
 impl OspfSocket {
-    pub fn open(v6: bool, name: &str, ifindex: u32) -> io::Result<OspfSocket> {
-        let sock = Sock::raw(v6, OSPF)?.device(name)?.control_traffic()?;
+    /// `vrf`: the interface is in one, other than the default.
+    pub fn open(v6: bool, name: &str, ifindex: u32, vrf: bool) -> io::Result<OspfSocket> {
+        // Then it gets the packets of other interfaces as well, see `recv`.
+        let bind = v6 || !vrf || !vrfs_hide_interfaces();
+        let sock = Sock::raw(v6, OSPF)?.device(if bind { name } else { "" })?.control_traffic()?;
         let s = sock.socket();
         prefer(s, true);
         if v6 {
@@ -49,7 +53,7 @@ impl OspfSocket {
             s.set_multicast_loop_v4(false)?;
             setopt(s, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, &libc::IP_PMTUDISC_DONT)?;
         }
-        Ok(OspfSocket { sock, ifindex })
+        Ok(OspfSocket { sock, ifindex, bound: bind })
     }
 
     pub fn fd(&self) -> RawFd {
@@ -73,7 +77,12 @@ impl OspfSocket {
 
     /// The next packet's OSPF part, copied into `buf`.
     pub fn recv<'a>(&self, buf: &'a mut [u8]) -> io::Result<(Meta, &'a [u8])> {
-        let m = self.sock.recv(buf)?.ok_or(io::ErrorKind::WouldBlock)?;
+        let m = loop {
+            let m = self.sock.recv(buf)?.ok_or(io::ErrorKind::WouldBlock)?;
+            if m.ifindex == self.ifindex || self.bound {
+                break m;
+            }
+        };
         let dst = m.dst.ok_or(io::ErrorKind::InvalidData)?;
         let mut pkt = &buf[..m.len];
         if !self.sock.is_ipv6() {

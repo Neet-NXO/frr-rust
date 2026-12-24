@@ -26,11 +26,27 @@ fn module(name: &str) -> bool {
 }
 
 fn rules_have(s: &mut NlSock, attr: u16) -> bool {
+    rules_of_have(s, libc::AF_INET as u8, attr)
+}
+
+fn rules_of_have(s: &mut NlSock, family: u8, attr: u16) -> bool {
     let mut found = false;
-    let _ = s.dump(libc::RTM_GETRULE, &[libc::AF_INET as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], |_| {}, |m| {
-        found |= nl::Attrs::after(m.body, 12).any(|a| a.0 == attr);
+    let _ = s.dump(libc::RTM_GETRULE, &[family, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], |_| {}, |m| {
+        // Others come if there are none of this family.
+        found |= m.body.first() == Some(&family) && nl::Attrs::after(m.body, 12).any(|a| a.0 == attr);
     });
     found
+}
+
+/// Which families have the rule for all VRFs that comes with the first one? `None`: there
+/// cannot be one now.
+fn vrf_multicast(s: &mut NlSock) -> Option<(bool, bool)> {
+    const FAMILIES: [u8; 2] = [128, 129]; // RTNL_FAMILY_IPMR, RTNL_FAMILY_IP6MR
+    if index(s, "probe").is_none() {
+        net::create_vrf(s, "probe", 4242).ok()?;
+    }
+    let [v4, v6] = FAMILIES.map(|f| rules_of_have(s, f, FRA_L3MDEV));
+    Some((v4, v6))
 }
 
 /// VRF devices came some versions before the rule for all of them.
@@ -185,12 +201,16 @@ fn try_all() -> io::Result<Vec<Feature>> {
     net::set_up(&mut s, 1, true).map_err(|e| io::Error::from_raw_os_error(e.errno))?;
     let caps = Caps::find(&mut s);
     let vrf = module("vrf") && rules_can(&mut s) || vrf(&mut s);
+    let multicast = if vrf { vrf_multicast(&mut s) } else { None }.unwrap_or((true, true));
     let evpn = learned_elsewhere(&mut s);
     // Not where it would be of no use.
     let dev = if caps.encap || evpn { device(&mut s) } else { None }.unwrap_or_default();
     let segments = caps.encap && dev != 0 && srv6(&mut s, dev, nl::Seg6Action::End, false).is_ok();
     let has = [
         (Feature::Vrf, vrf),
+        (Feature::VrfMulticast, multicast.0),
+        // Without IPv6 at all, nobody can use it.
+        (Feature::VrfMulticast6, multicast.1 || !std::path::Path::new("/proc/sys/net/ipv6").exists()),
         (Feature::Mpls, mpls(&caps)),
         (Feature::Srv6, segments),
         (Feature::Usid, segments && srv6(&mut s, dev, nl::Seg6Action::End, true).is_ok_and(|a| a.contains(&nl::SEG6_LOCAL_FLAVORS))),

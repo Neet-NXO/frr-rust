@@ -12,6 +12,9 @@ use std::sync::OnceLock;
 pub enum Feature {
     /// VRF devices, with the rule that makes lookups use their tables.
     Vrf,
+    /// Multicast routing in VRFs, where there are any.
+    VrfMulticast,
+    VrfMulticast6,
     /// Forwarding by label, and routes that add labels.
     Mpls,
     /// Routes that add segment lists, and local segments.
@@ -39,12 +42,14 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 13] =
-        [Feature::Vrf, Feature::Mpls, Feature::Srv6, Feature::Usid, Feature::SegmentsV4, Feature::Evpn, Feature::EvpnMh, Feature::Mlag, Feature::ViaV6, Feature::RulePorts, Feature::Sources, Feature::Resilient, Feature::Filters];
+    pub const ALL: [Feature; 15] =
+        [Feature::Vrf, Feature::VrfMulticast, Feature::VrfMulticast6, Feature::Mpls, Feature::Srv6, Feature::Usid, Feature::SegmentsV4, Feature::Evpn, Feature::EvpnMh, Feature::Mlag, Feature::ViaV6, Feature::RulePorts, Feature::Sources, Feature::Resilient, Feature::Filters];
 
     pub fn name(self) -> &'static str {
         match self {
             Feature::Vrf => "vrf",
+            Feature::VrfMulticast => "vrf-multicast",
+            Feature::VrfMulticast6 => "vrf-multicast6",
             Feature::Mpls => "mpls",
             Feature::Srv6 => "srv6",
             Feature::Usid => "usid",
@@ -64,6 +69,8 @@ impl Feature {
     pub fn title(self) -> &'static str {
         match self {
             Feature::Vrf => "VRFs (Linux 4.8)",
+            Feature::VrfMulticast => "multicast routing in VRFs (Linux 4.12)",
+            Feature::VrfMulticast6 => "IPv6 multicast routing in VRFs (Linux 4.20)",
             Feature::Mpls => "MPLS (Linux 4.3, modules mpls_router and mpls_iptunnel)",
             Feature::Srv6 => "SRv6 (Linux 4.14)",
             Feature::Usid => "SRv6 micro-segments (Linux 6.1)",

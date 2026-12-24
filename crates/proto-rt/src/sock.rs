@@ -39,6 +39,21 @@ pub fn would_block(e: &io::Error) -> bool {
     )
 }
 
+/// Linux 4.14 taught sockets that an IPv4 packet which arrives in a VRF belongs to an
+/// interface as well. Before that, one that is bound to the interface, or has joined a group
+/// there and wants no others, gets nothing. Then it has to take what comes, and look at
+/// [`Meta::ifindex`]. That works with all versions, so nothing depends on this number but
+/// how many packets are looked at in vain.
+pub fn vrfs_hide_interfaces() -> bool {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OLD.get_or_init(|| {
+        let v = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let mut n = v.split(['.', '-']).map(|n| n.parse::<u32>().unwrap_or(0));
+        let v = (n.next().unwrap_or(0), n.next().unwrap_or(0));
+        v < (4, 14) && std::path::Path::new("/proc/sys/net/ipv4/tcp_l3mdev_accept").exists()
+    })
+}
+
 /// Receive a packet with what the kernel tells about it. `None`: nothing there.
 /// `other` gets the control messages that have no place in [`Meta`]: level, type and data.
 pub fn receive(
@@ -255,7 +270,7 @@ impl Sock {
         } else {
             self.s.set_multicast_loop_v4(on)?;
             // Otherwise groups joined by others on this host are received too.
-            self.s.set_multicast_all_v4(false)?;
+            self.s.set_multicast_all_v4(vrfs_hide_interfaces())?;
         }
         Ok(self)
     }

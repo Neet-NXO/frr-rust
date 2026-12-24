@@ -16,7 +16,8 @@ fn router(hub: &Ns, name: &str, r: u8) -> Ns {
         all.push(("sh6", "02", "2001:db8::100/64"));
     }
     for (i, f, a) in all {
-        let random = if has_ipv6() { format!("ip link set {i} addrgenmode random") } else { "true".into() };
+        // Kernels before 4.5 cannot do this; there both routers may have the same address.
+        let random = if has_ipv6() { format!("ip link set {i} addrgenmode random || echo 0 > /proc/sys/net/ipv6/conf/{i}/accept_dad") } else { "true".into() };
         n.sh(&format!("ip link add {i} link eth0 type macvlan mode bridge; {random}"));
         n.sh(&format!("ip link set {i} address 00:00:5e:00:{f}:05; ip addr add {a} dev {i} $(echo {a} | grep -q : && echo nodad); ip link set {i} up"));
     }

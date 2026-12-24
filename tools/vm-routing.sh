@@ -1,6 +1,6 @@
 #!/bin/bash
 # The whole program on another kernel: two routers with OSPF, OSPFv3 and BGP, each in a
-# network namespace of its own. See vmtest.sh:
+# network namespace of its own; OSPF and OSPFv3 in a VRF as well, if there are any. See vmtest.sh:
 #
 #   VMTEST_PARTIAL=1 VMTEST_EXTRA="/bin/bash target/debug/frr target/debug/vtysh" \
 #       tools/vmtest.sh KERNEL MODULE_ROOT tools/vm-routing.sh
@@ -15,9 +15,14 @@ uname -r
 mkdir -p /var/run/netns /run/netns /etc; echo root:x:0:0::/:/bin/sh >/etc/passwd; echo root:x:0: >/etc/group
 ip netns add r1 && ip netns add r2 || fail "network namespaces"
 ip link add a1 type veth peer name a2; ip link add b1 type veth peer name b2
+ip link add c1 type veth peer name c2
 for i in 1 2; do
     ip link set a$i netns r$i; ip link set b$i netns r$i
     for l in lo a$i b$i; do ip netns exec r$i ip link set $l up; done
+    ip link set c$i netns r$i
+    ip netns exec r$i sh -c "ip link add d$i type veth peer name e$i; ip link set c$i up; ip link set d$i up; ip link set e$i up"
+    vrf=
+    if ip netns exec r$i sh -c "ip link add RED type vrf table 100 && ip link set RED up && ip link set c$i master RED && ip link set d$i master RED"; then vrf=1; fi
     mkdir -p /tmp/r$i
     o=$((3 - i))
     cat >/tmp/r$i/frr.conf <<EOF
@@ -50,9 +55,31 @@ interface b$i
  ipv6 ospf6 hello-interval 1
  ipv6 ospf6 dead-interval 3
 exit
+interface c$i vrf RED
+ ip address 10.0.3.$i/24
+ ipv6 address 2001:db8:3::$i/64
+ ip ospf area 0
+ ip ospf hello-interval 1
+ ip ospf dead-interval 3
+ ipv6 ospf6 area 0
+ ipv6 ospf6 hello-interval 1
+ ipv6 ospf6 dead-interval 3
+exit
+interface d$i vrf RED
+ ip address 10.66.$i.1/24
+ ipv6 address 2001:db8:66:$i::1/64
+ ip ospf area 0
+ ipv6 ospf6 area 0
+exit
 vrf RED
  ip route 10.77.0.0/16 blackhole
 exit-vrf
+router ospf vrf RED
+ ospf router-id 10.66.0.$i
+exit
+router ospf6 vrf RED
+ ospf6 router-id 10.66.0.$i
+exit
 ip route 172.16.$i.0/24 blackhole
 ipv6 route 2001:db8:f$i::/48 blackhole
 router ospf
@@ -94,6 +121,12 @@ until_ok "IPv6 with two next hops" has 1 "dev b1" ip -6 route show 2001:db8:255:
 ip netns exec r1 ip route show 172.16.2.0/24
 ip netns exec r1 ip -6 route show 2001:db8:255::2
 ip netns exec r1 ping -c 3 -W 2 10.255.0.2 >/dev/null || fail ping
+if [ -n "$vrf" ]; then
+    until_ok "OSPF in a VRF" has 1 "10.66.2.0/24 .*dev c1" ip route show table 100
+    until_ok "OSPFv3 in a VRF" has 1 "2001:db8:66:2::/64 .*dev c1" ip -6 route show table 100
+    ip netns exec r1 ping -c 3 -W 2 -I RED 10.66.2.1 >/dev/null || fail "ping in a VRF"
+fi
+hasnt 1 "10.66.2.0" ip route || fail "a route left its VRF"
 ip netns exec r1 ip link set a1 down
 until_ok "one link left" hasnt 1 "dev a1" ip route show 172.16.2.0/24
 until_ok "one link left, IPv6" hasnt 1 "dev a1" ip -6 route show 2001:db8:255::2

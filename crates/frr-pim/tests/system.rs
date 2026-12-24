@@ -350,9 +350,13 @@ fn vrf() {
     if !testnet::have("VRFs", testnet::sh("ip link add frrtprobe type vrf table 77 && ip link del frrtprobe").is_ok()) {
         return;
     }
+    use module_api::kernel::Feature::{VrfMulticast, VrfMulticast6};
     for v6 in [false, true] {
         if !ready() {
             return;
+        }
+        if !testnet::can(if v6 { VrfMulticast6 } else { VrfMulticast }) {
+            continue;
         }
         let l = line();
         l.ns[1].sh("ip link add red type vrf table 10; ip link set red up; sysctl -qw net.ipv6.conf.all.keep_addr_on_down=1; ip addr add 10.255.0.2/32 dev red; ip addr add 2001:db8:ff::2/128 dev red nodad; ip addr del 10.255.0.2/32 dev lo; ip addr del 2001:db8:ff::2/128 dev lo; ip link set e0 master red; ip link set e1 master red");

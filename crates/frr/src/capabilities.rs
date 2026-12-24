@@ -32,7 +32,7 @@ const fn rule(needs: &'static [Feature], sections: &'static [Section], words: &'
 }
 
 const RULES: &[Rule] = {
-    use Feature::{Evpn, EvpnMh, Filters, Mlag, Mpls, Resilient, RulePorts, SegmentsV4, Sources, Srv6, Usid, ViaV6, Vrf};
+    use Feature::{Evpn, EvpnMh, Filters, Mlag, Mpls, Resilient, RulePorts, SegmentsV4, Sources, Srv6, Usid, ViaV6, Vrf, VrfMulticast, VrfMulticast6};
     use Section::*;
     &[
         // `vrf default` is always there, see `hits`.
@@ -40,6 +40,29 @@ const RULES: &[Rule] = {
         rule(&[Vrf], &[], ".. nexthop-vrf"),
         rule(&[Vrf], &[RouteMap], "match source-vrf"),
         rule(&[Vrf], &[Exec, Top], "debug vrf"),
+
+        rule(&[VrfMulticast], &[Top], "router pim vrf"),
+        rule(&[VrfMulticast], &[Section::Vrf], "ip mroute"),
+        rule(&[VrfMulticast], &[Section::Vrf], "ip igmp"),
+        rule(&[VrfMulticast], &[Exec], "show ip igmp .. vrf"),
+        rule(&[VrfMulticast], &[Exec], "show ip mroute .. vrf"),
+        rule(&[VrfMulticast], &[Exec], "show ip multicast .. vrf"),
+        rule(&[VrfMulticast], &[Exec], "show ip msdp .. vrf"),
+        rule(&[VrfMulticast], &[Exec], "show ip pim .. vrf"),
+        rule(&[VrfMulticast], &[Exec], "show ip ssmpingd .. vrf"),
+        rule(&[VrfMulticast], &[Exec], "clear ip igmp .. vrf"),
+        rule(&[VrfMulticast], &[Exec], "clear ip mroute .. vrf"),
+        rule(&[VrfMulticast], &[Exec], "clear ip msdp .. vrf"),
+        rule(&[VrfMulticast], &[Exec], "clear ip pim .. vrf"),
+        rule(&[VrfMulticast6], &[Top], "router pim6 vrf"),
+        rule(&[VrfMulticast6], &[Section::Vrf], "ipv6 mld"),
+        rule(&[VrfMulticast6], &[Exec], "show ipv6 mld .. vrf"),
+        rule(&[VrfMulticast6], &[Exec], "show ipv6 mroute .. vrf"),
+        rule(&[VrfMulticast6], &[Exec], "show ipv6 multicast .. vrf"),
+        rule(&[VrfMulticast6], &[Exec], "show ipv6 pim .. vrf"),
+        rule(&[VrfMulticast6], &[Exec], "clear ipv6 mld .. vrf"),
+        rule(&[VrfMulticast6], &[Exec], "clear ipv6 mroute .. vrf"),
+        rule(&[VrfMulticast6], &[Exec], "clear ipv6 pim .. vrf"),
 
         rule(&[Mpls], &[Top, Interface, Ospf, Ospf6, Isis, OpenFabric], "mpls"),
         rule(&[Mpls], &[Exec, Top], "debug mpls"),
@@ -162,9 +185,9 @@ pub fn hits(rules: &[&'static Rule], s: Section, w: &[Word], typed: bool) -> Opt
             return false;
         }
         let pattern: Vec<&str> = r.words.split(' ').collect();
-        if r.needs == [Feature::Vrf] && pattern.last() == Some(&"vrf") {
+        if pattern.last() == Some(&"vrf") {
             let there = |i: usize| typed && w.get(i + 1).is_some_and(|n| matches!(n.0, "default" | "all" | "unchanged"));
-            return w.iter().enumerate().any(|(i, x)| *x == ("vrf", true) && !there(i));
+            return w.iter().enumerate().any(|(i, x)| *x == ("vrf", true) && !there(i) && fits(&pattern, &w[..=i]));
         }
         fits(&pattern, w)
     };
@@ -413,5 +436,23 @@ mod tests {
         assert_eq!((t, s.is_empty()), (tree::Tree::parse(text), true));
         assert_eq!(numbered(&g, text).0, tree::numbered(text).0);
         assert_eq!(overview(), "");
+    }
+
+    #[test]
+    fn vrfs_of_some_commands_only() {
+        let rules: Vec<&'static Rule> = RULES.iter().filter(|r| r.needs == [Feature::VrfMulticast]).collect();
+        let hit = |s: Section, line: &str, typed: bool| {
+            let w: Vec<Word> = line.split(' ').map(|w| (w, w != "RED")).collect();
+            hits(&rules, s, &w, typed).is_some()
+        };
+        for l in ["show ip pim vrf RED neighbor", "show ip pim bsr vrf RED", "show ip mroute vrf RED", "clear ip igmp vrf RED interfaces"] {
+            assert!(hit(Section::Exec, l, true), "{l}");
+        }
+        for l in ["show ip pim neighbor", "show ip pim vrf default neighbor", "show ip route vrf RED", "show ipv6 pim vrf RED neighbor"] {
+            assert!(!hit(Section::Exec, l, true), "{l}");
+        }
+        assert!(hit(Section::Top, "router pim vrf RED", true) && !hit(Section::Top, "router pim", true) && !hit(Section::Top, "router bgp 1 vrf RED", true));
+        // Not offered at all.
+        assert!(hit(Section::Exec, "show ip pim vrf", false));
     }
 }

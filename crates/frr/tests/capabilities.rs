@@ -298,7 +298,7 @@ fn commands() {
     // Nothing else than without it.
     assert_eq!(t.run("show ip route vrf default"), "done: show ip route vrf default\n");
     let v = t.run("show version");
-    assert!(v.contains("This kernel does not support: VRFs (Linux 4.8); MPLS") && v.contains("are hidden"), "{v}");
+    assert!(v.contains("This kernel does not support: VRFs (Linux 4.8); ") && v.contains("; MPLS (") && v.contains("are hidden"), "{v}");
 
     for mode in ["conf t", "configure transaction"] {
         t.run(mode);

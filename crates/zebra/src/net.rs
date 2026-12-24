@@ -563,11 +563,30 @@ pub fn bond_of(s: &mut NlSock, index: u32) -> Option<Bond> {
     found
 }
 
+/// The other end of a member of a bond takes frames: synchronized and collecting. The latter
+/// alone may be left from before the link was down.
+const READY: u16 = 0x18;
+
+/// The same as [`member_collecting`] for all members, for kernels before 5.5, which tell it
+/// to people only.
+pub fn members_collecting(bond: &str) -> Vec<bool> {
+    collecting(&std::fs::read_to_string(format!("/proc/thread-self/net/bonding/{bond}")).unwrap_or_default())
+}
+
+fn collecting(text: &str) -> Vec<bool> {
+    let mut partner = false;
+    text.lines().map(str::trim).filter_map(|l| {
+        if l.starts_with("details ") {
+            partner = l.starts_with("details partner");
+        }
+        let n: u16 = l.strip_prefix("port state: ").filter(|_| partner)?.parse().ok()?;
+        Some(n & READY == READY)
+    }).collect()
+}
+
 /// Whether the other end of a member says with LACP that it takes frames. `None`: it cannot be
 /// told.
 pub fn member_collecting(s: &mut NlSock, index: u32) -> Option<bool> {
-    // Synchronized and collecting. The latter alone may be left from before the link was down.
-    const READY: u16 = 0x18;
     let mut found = None;
     s.get(libc::RTM_GETLINK, &nl::ifinfomsg(index, 0, 0), |m| {
         let info = Attrs::after(m.body, 16).find(|a| a.0 == IFLA_LINKINFO).map_or(&[][..], |a| a.1);
@@ -965,4 +984,15 @@ pub fn dump_routes(s: &mut NlSock, proto: u8, mut each: impl FnMut(KRoute)) -> s
         })?;
     }
     Ok(ok)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn what_partners_say() {
+        let member = |actor: u16, partner: u16| format!("Slave Interface: e1\nMII Status: up\ndetails actor lacp pdu:\n    port key: 9\n    port state: {actor}\ndetails partner lacp pdu:\n    system priority: 65535\n    port state: {partner}\n\n");
+        let bond = format!("Ethernet Channel Bonding Driver: v3.7.1\n\n{}{}", member(61, 61), member(61, 5));
+        assert_eq!(super::collecting(&bond), [true, false]);
+        assert!(super::collecting("").is_empty());
+    }
 }
