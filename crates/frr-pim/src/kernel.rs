@@ -2,6 +2,7 @@
 //! and the packets it asks about.
 
 use crate::engine::{vifs, Counters, VifSet, REG_VIF};
+use proto_rt::sock::{receive, setopt as set};
 use proto_rt::Sock;
 use std::io;
 use std::mem::{size_of, zeroed};
@@ -114,11 +115,6 @@ pub struct Meta {
     pub router_alert: bool,
 }
 
-fn set<T>(fd: RawFd, level: i32, name: i32, v: &T) -> io::Result<()> {
-    let r = unsafe { libc::setsockopt(fd, level, name, v as *const T as *const _, size_of::<T>() as _) };
-    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
-}
-
 /// Is there a Router Alert (RFC 2711) among these hop-by-hop options?
 fn has_router_alert(o: &[u8]) -> bool {
     let mut at = 2;
@@ -134,52 +130,11 @@ fn has_router_alert(o: &[u8]) -> bool {
 
 /// Receive a packet with what the kernel knows about it. `None`: nothing there.
 pub fn recv(fd: RawFd, buf: &mut [u8]) -> io::Result<Option<Meta>> {
-    unsafe {
-        let mut from: libc::sockaddr_storage = zeroed();
-        let mut iov = libc::iovec { iov_base: buf.as_mut_ptr() as *mut _, iov_len: buf.len() };
-        let mut ctl = [0u64; 64];
-        let mut m: libc::msghdr = zeroed();
-        m.msg_name = &mut from as *mut _ as *mut _;
-        m.msg_namelen = size_of::<libc::sockaddr_storage>() as _;
-        m.msg_iov = &mut iov;
-        m.msg_iovlen = 1;
-        m.msg_control = ctl.as_mut_ptr() as *mut _;
-        m.msg_controllen = size_of_val(&ctl) as _;
-        let n = libc::recvmsg(fd, &mut m, 0);
-        if n < 0 {
-            let e = io::Error::last_os_error();
-            return if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) { Ok(None) } else { Err(e) };
-        }
-        let src = if from.ss_family as i32 == libc::AF_INET6 {
-            IpAddr::from(Ipv6Addr::from((*(&from as *const _ as *const libc::sockaddr_in6)).sin6_addr.s6_addr))
-        } else {
-            IpAddr::from(Ipv4Addr::from(u32::from_be((*(&from as *const _ as *const libc::sockaddr_in)).sin_addr.s_addr)))
-        };
-        let mut r = Meta { len: n as usize, src, ifindex: 0, dst: None, router_alert: false };
-        let mut c = libc::CMSG_FIRSTHDR(&m);
-        while !c.is_null() {
-            let d = libc::CMSG_DATA(c);
-            match ((*c).cmsg_level, (*c).cmsg_type) {
-                (libc::IPPROTO_IP, libc::IP_PKTINFO) => {
-                    let i = std::ptr::read_unaligned(d as *const libc::in_pktinfo);
-                    r.ifindex = i.ipi_ifindex as u32;
-                    r.dst = Some(Ipv4Addr::from(u32::from_be(i.ipi_addr.s_addr)).into());
-                }
-                (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
-                    let i = std::ptr::read_unaligned(d as *const libc::in6_pktinfo);
-                    r.ifindex = i.ipi6_ifindex as u32;
-                    r.dst = Some(Ipv6Addr::from(i.ipi6_addr.s6_addr).into());
-                }
-                (libc::IPPROTO_IPV6, libc::IPV6_HOPOPTS) => {
-                    let len = (*c).cmsg_len as usize - (d as usize - c as usize);
-                    r.router_alert = has_router_alert(std::slice::from_raw_parts(d, len));
-                }
-                _ => {}
-            }
-            c = libc::CMSG_NXTHDR(&m, c);
-        }
-        Ok(Some(r))
-    }
+    let mut router_alert = false;
+    let m = receive(fd, buf, |level, ty, d| {
+        router_alert |= (level, ty) == (libc::IPPROTO_IPV6, libc::IPV6_HOPOPTS) && has_router_alert(d);
+    })?;
+    Ok(m.map(|m| Meta { len: m.len, src: m.src.ip(), ifindex: m.ifindex, dst: m.dst, router_alert }))
 }
 
 /// Make a raw ICMPv6 socket one for MLD: only its messages, and with Router Alert.
