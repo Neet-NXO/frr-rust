@@ -110,6 +110,12 @@ segment-routing
   exit
  exit
 exit
+ip prefix-list FAR permit 10.9.0.0/24
+route-map COLOR permit 5
+ match ip address prefix-list FAR
+ set ip next-hop 9.9.9.9
+ set sr-te color 8
+exit
 route-map COLOR permit 10
  set sr-te color 7
 exit
@@ -129,8 +135,10 @@ router eigrp 1
  redistribute $igp $metric
  redistribute bgp $metric
 exit
+ip route 10.9.0.0/24 blackhole
 X
     bgp 1.1.1.1 "  neighbor 1.1.1.1 next-hop-self
+  network 10.9.0.0/24
   redistribute eigrp"
 } >"$dir/3.conf"
 core 4 1 3 >"$dir/4.conf"
@@ -191,6 +199,14 @@ for p in "1 srte" "1 $igp" "4 $igp" "1 zebra" "1 mgmt" "3 eigrp" "5 eigrp" "1 nh
     want "r$1's $2 was killed: a new process" "^$2 +[0-9]+" sh -c "'$bin/vtysh' -s '$dir/$1.sock' -c 'show memory' | grep -v ' $old '"
     up "r$1's $2 was killed" links "[0-9]+"
 done
+# Only a policy leads to 9.9.9.9.
+want "a next hop without a route" "10.9.0.0/24.*9.9.9.9|9.9.9.9 .*inaccessible" vt 1 -c "show bgp ipv4 unicast 10.9.0.0/24"
+want "and no route over it" "^$" ip -n "$r1" route show 10.9.0.0/24
+vt 1 -c "configure terminal" -c "segment-routing" -c "traffic-eng" -c "policy color 8 endpoint 9.9.9.9" -c "candidate-path preference 100 name links explicit segment-list LINKS"
+want "a next hop that a policy leads to" "^10.9.0.0/24 .*encap mpls .*via 10.0.14.4" ip -n "$r1" route
+vt 1 -c "configure terminal" -c "segment-routing" -c "traffic-eng" -c "no policy color 8 endpoint 9.9.9.9"
+want "without the policy" "^$" ip -n "$r1" route show 10.9.0.0/24
+
 vt 1 -c "configure terminal" -c "segment-routing" -c "traffic-eng" -c "no policy color 7 endpoint 3.3.3.3"
 want "without the policy: the shorter way" "^10.5.0.0/24 .*via 10.0.12.2" ip -n "$r1" route
 want "without the policy: ping" " 0% packet loss" on 1 ping -c1 -W1 -I 10.1.0.1 10.5.0.1

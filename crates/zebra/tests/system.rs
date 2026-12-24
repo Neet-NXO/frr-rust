@@ -770,6 +770,14 @@ fn policies_and_backup() {
     event(&ev, "policy", |e| matches!(e, RibEvent::NextHop(s) if s.color == 7 && s.ifindexes == [b0]));
     te.set_policy(7, end, None).unwrap();
     via("via 10.0.1.2 dev a0");
+    // A policy makes an address reachable that has no route.
+    let far: std::net::IpAddr = "9.9.9.8".parse().unwrap();
+    c.track_colored(VrfId::DEFAULT, far, 7).unwrap();
+    event(&ev, "no route", |e| matches!(e, RibEvent::NextHop(s) if s.addr == far && s.color == 7 && !s.reachable));
+    te.set_policy(7, far, Some(NextHopGroup::new(vec![gw("10.0.2.2", b0)], false))).unwrap();
+    event(&ev, "reachable", |e| matches!(e, RibEvent::NextHop(s) if s.addr == far && s.color == 7 && s.reachable && !s.connected));
+    te.set_policy(7, far, None).unwrap();
+    event(&ev, "gone", |e| matches!(e, RibEvent::NextHop(s) if s.addr == far && s.color == 7 && !s.reachable));
 
     // Fast reroute.
     let backup = NextHop { backup: true, ..gw("10.0.2.2", b0) };

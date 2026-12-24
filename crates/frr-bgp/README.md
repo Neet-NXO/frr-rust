@@ -55,10 +55,10 @@ Working:
 * SNMP through the main program's AgentX: BGP4-MIB, BGP4V2-MIB and
   MPLS-L3VPN-STD-MIB with their notifications (`bgp snmp traps`). Read only.
 
-Not done yet:
+Not done:
 
 * BGP-LS: what neighbours announce is not used for path computation.
-* VNC.
+* VNC (RFAPI) is left out on purpose.
 
 Filters, route maps and checks apply in the order of FRR 10.7.1
 (`bgp_update`, `subgroup_announce_check`). Inbound: loops, local addresses,

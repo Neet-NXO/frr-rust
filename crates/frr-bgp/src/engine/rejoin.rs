@@ -31,7 +31,7 @@ pub(super) struct Rejoin {
     /// Until then the RIB is still finding out.
     until: Option<Instant>,
     /// Next hops that were reachable and are not at the moment.
-    late: HashMap<(VrfId, IpAddr), NextHopStatus>,
+    late: HashMap<(VrfId, IpAddr, u32), NextHopStatus>,
     unseen: HashSet<Known>,
     /// What it said last about them; it may still be reading its configuration.
     bindings: Vec<(rib_api::Prefix, u32)>,
@@ -88,7 +88,7 @@ impl Engine {
         }
         self.reclaim_labels(&*r);
         for n in self.nhs.list.iter().filter(|n| n.refs > 0 && scope::of(n.addr) == 0) {
-            let _ = r.track_nexthop(self.insts[n.inst as usize].vrf, n.addr);
+            let _ = r.track_colored(self.insts[n.inst as usize].vrf, n.addr, n.color);
         }
         for a in self.srv6.sids.values() {
             let _ = r.set_sid(a.addr, Some(a.action()));
@@ -169,9 +169,9 @@ impl Engine {
         let unseen = &mut self.rejoin.unseen;
         match &ev {
             RibEvent::NextHop(s) => {
-                let k = (s.vrf, s.addr);
+                let k = (s.vrf, s.addr, s.color);
                 self.rejoin.late.remove(&k);
-                let up = |i: usize| self.nhs.map.get(&(i as u16, s.addr)).is_some_and(|n| self.nhs.list[*n as usize].ok);
+                let up = |i: usize| self.nhs.map.get(&(i as u16, s.addr, s.color)).is_some_and(|n| self.nhs.list[*n as usize].ok);
                 if !s.reachable && (0..self.insts.len()).any(|i| self.insts[i].vrf == s.vrf && up(i)) {
                     dbg_log!(debug::NHT, "nht: {} is not reachable yet after the restart of the RIB", s.addr);
                     self.rejoin.late.insert(k, s.clone());
