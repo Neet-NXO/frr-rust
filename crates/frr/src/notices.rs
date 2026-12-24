@@ -48,6 +48,11 @@ pub fn span(d: Duration) -> String {
     if s < 120 && s != 60 { n(s, "second") } else { n(s.div_ceil(60), "minute") }
 }
 
+/// A reminder.
+pub fn taken_back(left: Duration) -> String {
+    format!("the last commit, with all changes since, is taken back in {} unless you enter `commit`", span(left))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

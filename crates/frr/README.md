@@ -53,11 +53,24 @@ systemd 单元：`tools/frr.service`。
 (config)# commit check            # 只试运行，报告错误，不生效
 (config)# commit                  # 生效
 (config)# commit confirmed 5      # 生效，但 5 分钟内没有再次 commit 就自动回滚；不写数字为 10 分钟
+(config)# commit cancel           # 立即回滚尚未确认的提交
 (config)# discard                 # 放弃收集的改动
 ```
 
+`commit confirmed` 之后、确认之前，各命令的作用（规则取自 RFC 6241 的 confirmed commit）：
+
+| 操作 | 结果 |
+|---|---|
+| `commit`，没有新改动 | 确认，全部保留。任何模式、任何用户都可以 |
+| 改动后 `commit` | 新改动生效，并一起确认 |
+| 改动后 `commit confirmed N` | 新改动生效，重新计时 N 分钟；到期回到**第一次** `commit confirmed` 之前，不是上一次 |
+| `commit confirmed N`，没有新改动 | 只重新计时 |
+| 改动后提交失败 | 新改动不生效，原来的倒计时继续 |
+| `commit cancel` 或到期 | 回到第一次 `commit confirmed` 之前。期间用即时模式或 NETCONF 等改的配置也一起撤销；撤销前的完整配置在 `show configuration archive` 里，可用 `rollback configuration N` 找回 |
+| `write` | 拒绝，否则重启后会重新载入未确认的配置 |
+
 - `show | compare` 和 `commit check` 在隔离的进程里试运行，因此显示的是提交后的真实结果：例如 `no neighbor X` 会列出随它一起消失的全部语句。在即时模式或 `configure` 之外，`show | compare` 比较的是运行配置与保存的文件。
-- `commit confirmed` 等待期间，还剩 10、5、2、1 分钟和 30、10 秒时，会在所有已登录的终端上提醒，即使对方停在提示符前；回滚之后也会通知。`commit` 确认，`commit cancel` 立即回滚。管理进程或整个会话断开都不影响到期回滚，因此可以放心修改可能让自己断线的配置。
+- `commit confirmed` 等待期间，还剩 10、5、2、1 分钟和 30、10 秒时，会在所有已登录的终端上提醒，即使对方停在提示符前；回滚之后也会通知。管理进程或整个会话断开都不影响到期回滚，因此可以放心修改可能让自己断线的配置。
 - 有未提交的改动时，`end`、`exit` 不会离开配置模式。
 - `commit` 不写入启动配置，仍需执行 `write`。每次提交前后的配置都会归档，见 `show configuration archive`、`rollback configuration N`。
 
@@ -193,7 +206,7 @@ Subsystem netconf /usr/bin/vtysh --netconf
 
 登录的用户需要是 root 或属于 `frrvty` 组。gRPC 与原版一样既不加密也不验证身份，不要在不可信的网络上开放。
 
-程序用文件接管整份配置时可用 `configuration apply FILE [since 校验和] [check|confirmed 秒数]`，要么全部生效，要么不变。
+程序用文件接管整份配置时可用 `configuration apply FILE [since 校验和] [check|confirmed 秒数|confirm]`，要么全部生效，要么不变。`confirmed` 之后用 `confirm` 或 `commit` 确认；两者都不写时，不影响正在等待确认的提交。
 
 支持范围和限制见 `crates/northbound/README.md`。
 

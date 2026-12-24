@@ -471,7 +471,11 @@ fn a_file_is_applied() {
     assert_eq!(t.run("commit cancel"), "% nothing to take back\n");
     assert_eq!(apply(&new, "confirmed 1"), "");
     eventually("the time is over", || sorted(&t.conf()) == sorted(&old));
-    assert_eq!(apply(&new, "confirmed 1") + &t.run("commit"), "Confirmed: the last commit stays\n");
+    // Another program does not confirm it by accident.
+    assert_eq!(apply(&new, "confirmed 1") + &apply(&new.replace("bb 2", "bb 3"), ""), "");
+    eventually("the time is over", || sorted(&t.conf()) == sorted(&old));
+    assert_eq!(apply(&new, "confirmed 1") + &apply(&new, "confirm") + &t.run("commit"), "% nothing to confirm\n");
+    assert_eq!(apply(&old, "") + &apply(&new, "confirmed 1") + &t.run("commit"), "Confirmed: the last commit stays\n");
     std::thread::sleep(Duration::from_millis(1500));
     assert!(t.conf().contains("aa 5"));
     t.end();

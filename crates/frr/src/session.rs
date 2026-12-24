@@ -3,7 +3,7 @@
 use crate::grammar::Match;
 use crate::host::Host;
 use crate::logging::local_time;
-use crate::notices::span;
+use crate::notices::{span, taken_back};
 use crate::check;
 use crate::password;
 use crate::tree::{self, Tree};
@@ -21,9 +21,9 @@ pub const COMMANDS: &[Command] = {
         Command::exec("configuration load <merge|replace> FILE", "Add a file to the configuration, or make it the configuration"),
         Command::exec("configuration reload", "Make the startup configuration the running one, changing only what differs"),
         Command::exec("configuration check FILE", "Try a file out where it has no effect"),
-        Command::exec("configuration apply FILE [since WORD] [<check|confirmed (1-4294967)>]", "Make a file the configuration, all or nothing; `since`: only if the present one has this checksum; `confirmed`: take it back after that many seconds unless `commit` follows"),
+        Command::exec("configuration apply FILE [since WORD] [<check|confirm|confirmed (1-4294967)>]", "Make a file the configuration, all or nothing; `since`: only if the present one has this checksum; `confirmed`: take it back after that many seconds unless `commit` follows; `confirm`: this is what follows"),
         Command::exec("rollback configuration (1-4294967295)", "Go back to an archived configuration"),
-        Command::exec("commit [cancel]", "Keep the configuration of the last `commit confirmed`, or take it back at once"),
+        Command::exec("commit [<cancel|confirmed [(1-65535)]>]", "Keep the configuration of the last `commit confirmed`, take it back at once, or wait that many minutes from now"),
         Command::exec("show running-config [NAME]", "Configuration in effect, of all modules or one"),
         Command::exec("show startup-config", "Saved configuration"),
         Command::exec("show configuration <running|archive>", "Configuration, or the archived ones"),
@@ -39,7 +39,7 @@ pub const COMMANDS: &[Command] = {
         Command::exec("enable", "Allow everything; for users of telnet, who can have to enter a password"),
         Command::exec("disable", "Allow only to look, as before `enable`; for users of telnet"),
         Command::exec("terminal length (0-512)", "Lines after which long output stops, 0 for no pauses"),
-        Command::config(Top, "commit [<confirmed [(1-65535)]|check>]", "Apply the collected changes; with `confirmed`, take them back after that many minutes (10) unless `commit` follows; with `check`, only try them out where they have no effect"),
+        Command::config(Top, "commit [<confirmed [(1-65535)]|check|cancel>]", "Apply the collected changes; with `confirmed`, take them back after that many minutes (10) unless `commit` follows; with `check`, only try them out where they have no effect; `cancel`: take back at once what is not confirmed"),
         Command::config(Top, "discard", "Forget the collected changes"),
         Command::config(Top, "show configuration candidate", "Collected changes"),
     ]
@@ -157,6 +157,16 @@ const CONFIRM: u64 = 10;
 
 const CONFIRMED: &str = "Confirmed: the last commit stays";
 
+/// What follows `commit`, unless it is `check` or `cancel`.
+fn minutes(how: &[&str]) -> Result<Option<u64>> {
+    match how {
+        [] => Ok(None),
+        ["confirmed"] => Ok(Some(CONFIRM)),
+        ["confirmed", m] => Ok(Some(m.parse().ok().filter(|m| (1..=65535).contains(m)).ok_or("expected: commit confirmed [(1-65535)]")?)),
+        _ => Err("expected: commit [confirmed [(1-65535)] | check | cancel]".into()),
+    }
+}
+
 /// The answer to `configuration apply` if `since` does not fit.
 pub const CHANGED: &str = "the configuration has changed meanwhile";
 
@@ -196,7 +206,7 @@ impl Session {
         if !self.interactive || self.mode == Mode::Exec || line.trim_start().starts_with("comm") {
             return None;
         }
-        Some(format!("# the last commit is taken back in {} unless you enter `commit`", span(self.host.to_confirm()?)))
+        Some(format!("# {}", taken_back(self.host.to_confirm()?)))
     }
 
     /// An operational command with its words in full; empty if this is none.
@@ -253,8 +263,6 @@ impl Session {
                 Ok(())
             }
             [s, ref rest @ ..] if is_show(s) => self.show(rest, out),
-            ["commit", "check"] => self.check(out),
-            ["commit", ..] | ["discard"] => self.commit(&w, out),
             ["end"] => self.leave(),
             ["exit" | "quit"] if self.cursor.section() == Section::Top => self.leave(),
             _ => self.statement(&w, out),
@@ -326,6 +334,18 @@ impl Session {
 
     fn statement(&mut self, w: &[&str], out: &mut dyn Write) -> Result {
         let line = self.expand(w)?;
+        match line.split(' ').collect::<Vec<_>>()[..] {
+            ["commit", "check"] => return self.check(out),
+            ["commit", "cancel"] => return self.cancel(),
+            ["commit", ref how @ ..] => return self.commit(how, out),
+            ["discard"] if self.mode == Mode::Transaction => {
+                self.candidate.clear();
+                self.cursor.truncate(0);
+                return Ok(());
+            }
+            ["discard"] => return Err("nothing to discard; see `configure transaction`".into()),
+            _ => {}
+        }
         let before = self.cursor.clone();
         let Some(l) = self.cursor.feed(&line) else { return Ok(()) };
         if self.mode == Mode::Transaction {
@@ -417,47 +437,58 @@ impl Session {
         Ok(writeln!(out, "No errors")?)
     }
 
-    fn commit(&mut self, w: &[&str], out: &mut dyn Write) -> Result {
-        if self.mode != Mode::Transaction {
-            if w[1..].is_empty() && w[0] == "commit" && self.host.set_confirm(None) {
-                return Ok(writeln!(out, "{CONFIRMED}")?);
+    fn cancel(&self) -> Result {
+        fail(self.host.cancel_confirm().ok_or("nothing to take back")?)
+    }
+
+    /// `commit` without changes: about the one before.
+    fn confirm(&self, minutes: Option<u64>, none: &str, out: &mut dyn Write) -> Result {
+        let _c = self.host.committing();
+        match minutes {
+            None if self.host.set_confirm(None) => writeln!(out, "{CONFIRMED}")?,
+            Some(m) if self.host.extend_confirm(Duration::from_secs(m * 60)) => {
+                writeln!(out, "No new changes. What is not confirmed is taken back in {} unless you enter `commit`", span(Duration::from_secs(m * 60)))?;
             }
-            return Err("nothing to commit; see `configure transaction`".into());
+            _ => return Err(none.into()),
         }
+        Ok(())
+    }
+
+    fn commit(&mut self, how: &[&str], out: &mut dyn Write) -> Result {
         // Before anything is given up.
-        let minutes: Option<u64> = match w[1..] {
-            [] => None,
-            ["confirmed"] => Some(CONFIRM),
-            ["confirmed", m] => Some(m.parse().ok().filter(|m| (1..=65535).contains(m)).ok_or("expected: commit confirmed [(1-65535)]")?),
-            _ => return Err("expected: commit [confirmed [(1-65535)] | check]".into()),
-        };
-        let lines = std::mem::take(&mut self.candidate);
+        let minutes = minutes(how)?;
+        if self.mode != Mode::Transaction {
+            return self.confirm(minutes, "nothing to commit; see `configure transaction`", out);
+        }
         self.cursor.truncate(0);
-        if w[0] == "discard" {
-            return Ok(());
+        if self.candidate.is_empty() {
+            return self.confirm(minutes, "no changes", out);
         }
-        if lines.is_empty() {
-            if minutes.is_none() && self.host.set_confirm(None) {
-                return Ok(writeln!(out, "{CONFIRMED}")?);
-            }
-            return Err("no changes".into());
-        }
-        let old = self.host.running().render();
-        let r = self.host.configure(&lines);
+        let host = self.host.clone();
+        let _c = host.committing();
+        let lines = std::mem::take(&mut self.candidate);
+        let old = host.running().render();
+        let r = host.configure(&lines);
         if let Some((n, e)) = r.errors.first() {
             // All or nothing.
             let mut msg = format!("not committed: '{}': {e}", lines[*n].line);
-            for p in self.host.replace(&old) {
+            for p in host.replace(&old) {
                 msg += &format!("\n% cannot take back {p}");
+            }
+            if let Some(d) = host.to_confirm() {
+                msg += &format!("\n% {}", taken_back(d));
             }
             self.candidate = lines;
             return Err(msg.into());
         }
-        self.host.archive(&old);
-        self.host.archive(&self.host.running().render());
-        let before = self.host.set_confirm(minutes.map(|m| (Duration::from_secs(m * 60), old)));
+        host.archive(&old);
+        host.archive(&host.running().render());
+        let before = host.set_confirm(minutes.map(|m| (Duration::from_secs(m * 60), old)));
         match minutes {
-            Some(m) => writeln!(out, "In effect. It is taken back in {} unless you enter `commit`", span(Duration::from_secs(m * 60)))?,
+            Some(m) => {
+                let what = if before { "It is taken back, with the changes before that are not confirmed," } else { "It is taken back" };
+                writeln!(out, "In effect. {what} in {} unless you enter `commit`", span(Duration::from_secs(m * 60)))?;
+            }
             None if before => writeln!(out, "{CONFIRMED}")?,
             None => {}
         }
@@ -521,12 +552,8 @@ impl Session {
             }
             ["show", "startup-config"] => out.write_all(read(&h.opt.config.to_string_lossy())?.as_bytes())?,
             ["write", ..] | ["copy", ..] => out.write_all(h.write()?.as_bytes())?,
-            ["commit"] => {
-                if !h.set_confirm(None) {
-                    return Err("nothing to confirm".into());
-                }
-                writeln!(out, "{CONFIRMED}")?;
-            }
+            ["commit", "cancel"] => self.cancel()?,
+            ["commit", ref how @ ..] => self.confirm(minutes(how)?, "nothing to confirm", out)?,
             ["show", "configuration", "archive"] => {
                 for (n, t) in h.archived() {
                     writeln!(out, "{n:>6}  {}", local_time(t))?;
@@ -548,7 +575,6 @@ impl Session {
             }
             ["configuration", "load", "replace", f] => self.replace(&read(f)?)?,
             ["configuration", "apply", f, ref opt @ ..] => self.apply(&read(f)?, opt)?,
-            ["commit", "cancel"] => fail(h.cancel_confirm().ok_or("nothing to take back")?)?,
             ["configuration", "check", f] => {
                 fail(check::text(f, &read(f)?)?)?;
                 writeln!(out, "No errors")?;
@@ -588,6 +614,7 @@ impl Session {
     /// Unlike `replace`, all or nothing. For programs that change the configuration.
     fn apply(&self, text: &str, mut opt: &[&str]) -> Result {
         let h = &self.host;
+        let _c = h.committing();
         let old = h.running().render();
         if let ["since", sum, rest @ ..] = opt {
             if *sum != checksum(&old) {
@@ -596,7 +623,7 @@ impl Session {
             opt = rest;
         }
         let confirm = match opt {
-            [] => None,
+            [] | ["confirm"] => None,
             ["check"] => {
                 let lines = Tree::parse(&old).diff(&Tree::parse(text), true);
                 return fail(check::run(&old, &lines)?.problems.into_iter().map(|(n, e)| format!("'{}': {e}", lines[n].line)).collect());
@@ -611,7 +638,10 @@ impl Session {
         }
         h.archive(&old);
         h.archive(&h.running().render());
-        h.set_confirm(confirm.map(|d| (d, old)));
+        // Without a word about it, an earlier commit is still to be confirmed.
+        if !opt.is_empty() {
+            h.set_confirm(confirm.map(|d| (d, old)));
+        }
         Ok(())
     }
 
