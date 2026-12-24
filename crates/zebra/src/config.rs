@@ -1,10 +1,10 @@
 //! The configuration, in the style of frr.conf.
 
 use crate::net::{Cidr, Kind, BOND_MODES};
-use rib_api::{Encap, Esi, Labels, Mac, Prefix, Segments};
+use rib_api::{Encap, Esi, Labels, Mac, Prefix, Proto, Segments};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IfConf {
@@ -18,6 +18,10 @@ pub struct IfConf {
     /// VRF, bridge or bond.
     pub master: Option<String>,
     pub addrs: BTreeSet<Cidr>,
+    pub addr_options: BTreeMap<Cidr, AddrOptions>,
+    /// In Mbit/s, told to the protocols instead of what the driver says.
+    pub bandwidth: Option<u32>,
+    pub multicast: Option<bool>,
     /// Accept labeled packets.
     pub mpls: Option<bool>,
     /// EVPN multihoming: the segment, either complete or as a number that
@@ -30,6 +34,14 @@ pub struct IfConf {
     pub nd: RaConf,
     /// Policy routing map for packets that arrive here.
     pub pbr_policy: Option<String>,
+}
+
+/// What goes with an IPv4 address.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AddrOptions {
+    /// Other end of the link; the prefix length belongs to it.
+    pub peer: Option<Ipv4Addr>,
+    pub label: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,9 +307,38 @@ pub struct StaticRoute {
     /// Segment routing policy to use.
     pub color: u32,
     pub onlink: bool,
+    /// With `blackhole`: tell the sender.
+    pub reject: bool,
+    pub metric: u32,
+    /// Put it in this table instead of that of the VRF.
+    pub table: Option<u32>,
+    /// 0: as all others.
+    pub weight: u16,
+    /// Use the route only while BFD reaches the gateway.
+    pub bfd: Option<StaticBfd>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StaticBfd {
+    pub multihop: bool,
+    pub source: Option<IpAddr>,
+    pub profile: Option<String>,
+}
+
+/// `ip import-table`
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Import {
+    pub distance: u8,
+    pub map: Option<String>,
+}
+
+/// What can be followed in the log.
+pub const DEBUG: &[&str] = &["events", "kernel", "rib", "nht", "pbr", "static"];
+
+/// Family (true: IPv6) after the name of the VRF.
+type ByVrf<T> = BTreeMap<(String, bool), T>;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     /// Name to table.
     pub vrfs: BTreeMap<String, u32>,
@@ -305,7 +346,19 @@ pub struct Config {
     pub statics: Vec<StaticRoute>,
     pub forward4: Option<bool>,
     pub forward6: Option<bool>,
-    pub via_default: bool,
+    /// Where a default route does not serve to reach next hops.
+    pub no_default: BTreeSet<(String, bool)>,
+    pub router_ids: ByVrf<IpAddr>,
+    /// Route maps between protocols and kernel. `None`: any protocol.
+    pub proto_maps: ByVrf<BTreeMap<Option<Proto>, String>>,
+    /// Route maps for the next hops that protocols follow.
+    pub nht_maps: ByVrf<BTreeMap<Option<Proto>, String>>,
+    /// Routes of other programs in these tables count for the default VRF.
+    pub imports: BTreeMap<(bool, u32), Import>,
+    /// Let others replace our routes in the kernel.
+    pub external_updates: bool,
+    pub protodown_bit: Option<u8>,
+    pub debug: BTreeSet<String>,
     /// Static label switched paths: outgoing by incoming label and gateway.
     pub lsps: BTreeMap<(u32, IpAddr), u32>,
     pub label_block: Option<(u32, u32)>,
@@ -476,23 +529,12 @@ pub enum StaticSid {
     Dt46(String),
 }
 
-impl Default for Config {
-    fn default() -> Config {
-        Config {
-            vrfs: BTreeMap::new(), ifs: BTreeMap::new(), statics: vec![], forward4: None, forward6: None, via_default: true,
-            lsps: BTreeMap::new(), label_block: None, fpm: None, l3vnis: BTreeMap::new(),
-            locators: BTreeMap::new(), srv6_source: None, sids: BTreeMap::new(), sid_locators: BTreeMap::new(),
-            pbr_maps: BTreeMap::new(), nexthop_groups: BTreeMap::new(), pbr_table: None,
-        }
-    }
-}
-
 impl StaticRoute {
     /// Everything after the prefix.
-    fn target(&self) -> String {
+    pub fn target(&self) -> String {
         let mut s = String::new();
         if self.blackhole {
-            s.push_str(" blackhole");
+            s.push_str(if self.reject { " reject" } else { " blackhole" });
         }
         if let Some(g) = &self.gateway {
             let _ = write!(s, " {g}");
@@ -506,6 +548,15 @@ impl StaticRoute {
         if self.distance != 1 {
             let _ = write!(s, " {}", self.distance);
         }
+        if self.metric != 0 {
+            let _ = write!(s, " metric {}", self.metric);
+        }
+        if self.weight != 0 {
+            let _ = write!(s, " weight {}", self.weight);
+        }
+        if let Some(t) = self.table {
+            let _ = write!(s, " table {t}");
+        }
         if let Some(v) = &self.nexthop_vrf {
             let _ = write!(s, " nexthop-vrf {v}");
         }
@@ -513,9 +564,12 @@ impl StaticRoute {
             Encap::Mpls(l) => {
                 let _ = write!(s, " label {}", crate::rib::fmt_labels(l));
             }
-            Encap::Srv6(l) => {
-                let l: Vec<String> = l.as_slice().iter().map(|a| a.to_string()).collect();
+            Encap::Srv6(segments) => {
+                let l: Vec<String> = segments.as_slice().iter().map(|a| a.to_string()).collect();
                 let _ = write!(s, " segments {}", l.join("/"));
+                if segments.is_reduced() {
+                    s.push_str(" encap-behavior H_Encaps_Red");
+                }
             }
             _ => {}
         }
@@ -525,20 +579,36 @@ impl StaticRoute {
         if self.color != 0 {
             let _ = write!(s, " color {}", self.color);
         }
+        if let Some(b) = &self.bfd {
+            s.push_str(if b.multihop { " bfd multi-hop" } else { " bfd" });
+            for (what, v) in [("source", b.source.map(|a| a.to_string())), ("profile", b.profile.clone())] {
+                if let Some(v) = v {
+                    let _ = write!(s, " {what} {v}");
+                }
+            }
+        }
         s
     }
 
     /// `w`: the words after `ip route` or `ipv6 route`.
     pub fn parse(v6: bool, w: &[&str]) -> Result<StaticRoute, String> {
-        let prefix: Prefix = w.first().ok_or("prefix missing")?.parse()?;
+        let first = *w.first().ok_or("prefix missing")?;
+        let mask = |m: &str| m.parse::<Ipv4Addr>().ok().map(u32::from).filter(|m| m.leading_ones() == m.count_ones()).map(|m| m.leading_ones());
+        // An address with a mask, as routers have always understood it.
+        let long = match (v6 || first.contains('/'), w.get(1).and_then(|m| mask(m))) {
+            (false, Some(n)) => Some(format!("{first}/{n}")),
+            _ => None,
+        };
+        let prefix: Prefix = long.as_deref().unwrap_or(first).parse()?;
         if prefix.is_ipv6() != v6 {
             return Err(format!("{prefix} is of the wrong address family"));
         }
         let mut r = StaticRoute {
             vrf: "default".into(), prefix, gateway: None, ifname: None, blackhole: false, distance: 1, tag: 0, nexthop_vrf: None,
-            encap: Encap::None, color: 0, onlink: false,
+            encap: Encap::None, color: 0, onlink: false, reject: false, metric: 0, table: None, weight: 0, bfd: None,
         };
-        let mut i = 1;
+        let mut reduced = None;
+        let mut i = 1 + long.is_some() as usize;
         while i < w.len() {
             let arg = |what: &str| w.get(i + 1).copied().ok_or(format!("{what} missing"));
             match w[i] {
@@ -548,6 +618,27 @@ impl StaticRoute {
                 "segments" => {
                     let l: Result<Vec<_>, _> = arg("segments")?.split('/').map(|a| a.parse()).collect();
                     r.encap = Encap::Srv6(l.ok().and_then(|l| Segments::new(&l)).ok_or(format!("invalid segments; at most {}", Segments::MAX))?);
+                }
+                "encap-behavior" => reduced = Some(match arg("behavior")? {
+                    "H_Encaps" => false,
+                    "H_Encaps_Red" => true,
+                    b => return Err(format!("unknown behavior '{b}'")),
+                }),
+                "metric" => r.metric = arg("metric")?.parse().map_err(|_| "invalid metric")?,
+                "weight" => r.weight = arg("weight")?.parse().ok().filter(|w| *w != 0).ok_or("invalid weight")?,
+                "table" => r.table = Some(arg("table")?.parse().ok().filter(|t| !matches!(t, 0 | 255)).ok_or("invalid table")?),
+                "from" => return Err("routes that depend on the source address are not supported".into()),
+                "bfd" | "multi-hop" | "source" | "profile" if w[i] == "bfd" || r.bfd.is_some() => {
+                    let b = r.bfd.get_or_insert_default();
+                    match w[i] {
+                        "source" => b.source = Some(arg("address")?.parse().map_err(|_| "invalid source address")?),
+                        "profile" => b.profile = Some(arg("profile")?.into()),
+                        what => {
+                            b.multihop |= what == "multi-hop";
+                            i += 1;
+                            continue;
+                        }
+                    }
                 }
                 "color" => r.color = arg("color")?.parse().map_err(|_| "invalid color")?,
                 "onlink" => {
@@ -566,8 +657,8 @@ impl StaticRoute {
                             return Err("invalid distance".into());
                         }
                         r.distance = d;
-                    } else if matches!(other, "blackhole" | "Null0" | "null0") {
-                        r.blackhole = true;
+                    } else if matches!(other, "blackhole" | "Null0" | "null0" | "reject") {
+                        (r.blackhole, r.reject) = (true, other == "reject");
                     } else if r.ifname.replace(check_name(other)?).is_some() {
                         return Err(format!("unknown word '{other}'"));
                     }
@@ -576,6 +667,17 @@ impl StaticRoute {
                 }
             }
             i += 2;
+        }
+        match (reduced, &mut r.encap) {
+            (None, _) => {}
+            (Some(on), Encap::Srv6(s)) => *s = s.reduced(on),
+            _ => return Err("encap-behavior needs segments".into()),
+        }
+        if r.table.is_some() && r.vrf != "default" {
+            return Err("a table is possible only in the default VRF".into());
+        }
+        if r.bfd.is_some() && r.gateway.is_none() {
+            return Err("BFD needs a gateway".into());
         }
         Ok(r)
     }
@@ -648,9 +750,21 @@ impl Config {
                 let _ = writeln!(s, "{}{what}", if on { "" } else { "no " });
             }
         }
-        if !self.via_default {
-            s.push_str("no ip nht resolve-via-default\n");
+        for d in &self.debug {
+            let _ = writeln!(s, "debug {}", if matches!(d.as_str(), "pbr" | "static") { d.clone() } else { format!("zebra {d}") });
         }
+        if self.external_updates {
+            s.push_str("allow-external-route-update\n");
+        }
+        if let Some(b) = self.protodown_bit {
+            let _ = writeln!(s, "zebra protodown reason-bit {b}");
+        }
+        for ((v6, table), i) in &self.imports {
+            let distance = if i.distance == DISTANCE_IMPORT { String::new() } else { format!(" distance {}", i.distance) };
+            let map = i.map.as_ref().map_or(String::new(), |m| format!(" route-map {m}"));
+            let _ = writeln!(s, "{} import-table {table}{distance}{map}", ip(*v6));
+        }
+        self.render_vrf(&mut s, "default", "");
         if let Some(a) = self.fpm {
             let port = if a.port() == crate::fpm::PORT { String::new() } else { format!(" port {}", a.port()) };
             let _ = writeln!(s, "fpm address {}{port}", a.ip());
@@ -671,6 +785,7 @@ impl Config {
             if let Some(v) = self.l3vnis.get(name) {
                 let _ = writeln!(s, " vni {v}");
             }
+            self.render_vrf(&mut s, name, " ");
             self.render_statics(&mut s, name, " ");
             s.push_str("exit-vrf\n");
         }
@@ -692,7 +807,16 @@ impl Config {
                 let _ = writeln!(s, " mtu {m}");
             }
             for a in &c.addrs {
-                let _ = writeln!(s, " {} address {a}", if a.addr.is_ipv4() { "ip" } else { "ipv6" });
+                let o = c.addr_options.get(a).cloned().unwrap_or_default();
+                let label = o.label.map_or(String::new(), |l| format!(" label {l}"));
+                let a = o.peer.map_or(a.to_string(), |p| format!("{} peer {p}/{}", a.addr, a.len));
+                let _ = writeln!(s, " {} address {a}{label}", ip(a.contains(':')));
+            }
+            if let Some(b) = c.bandwidth {
+                let _ = writeln!(s, " bandwidth {b}");
+            }
+            if let Some(on) = c.multicast {
+                let _ = writeln!(s, " multicast {}", if on { "enable" } else { "disable" });
             }
             if let Some(on) = c.mpls {
                 let _ = writeln!(s, " mpls {}", if on { "enable" } else { "disable" });
@@ -737,8 +861,17 @@ impl Config {
         for ((name, seq), r) in &self.pbr_maps {
             let _ = writeln!(s, "pbr-map {name} seq {seq}\n{}exit\n!", r.render());
         }
-        for (vrf, vni) in self.l3vnis.iter().filter(|v| !self.vrfs.contains_key(v.0)) {
-            let _ = writeln!(s, "vrf {vrf}\n vni {vni}\nexit-vrf\n!");
+        // VRFs that are not ours to create.
+        let named = [&self.router_ids.keys().map(|k| &k.0).collect::<BTreeSet<_>>(), &self.proto_maps.keys().map(|k| &k.0).collect(),
+            &self.nht_maps.keys().map(|k| &k.0).collect(), &self.no_default.iter().map(|k| &k.0).collect(), &self.l3vnis.keys().collect()];
+        let named: BTreeSet<&String> = named.into_iter().flatten().copied().filter(|v| *v != "default" && !self.vrfs.contains_key(*v)).collect();
+        for vrf in named {
+            let _ = writeln!(s, "vrf {vrf}");
+            if let Some(vni) = self.l3vnis.get(vrf) {
+                let _ = writeln!(s, " vni {vni}");
+            }
+            self.render_vrf(&mut s, vrf, " ");
+            s.push_str("exit-vrf\n!\n");
         }
         self.render_statics(&mut s, "default", "");
         // Routes of VRFs that are not ours to create.
@@ -803,11 +936,35 @@ impl Config {
         s.push_str(" exit\nexit\n!\n");
     }
 
+    /// What there can be once per VRF.
+    fn render_vrf(&self, s: &mut String, vrf: &str, indent: &str) {
+        for v6 in [false, true] {
+            let (k, ip) = ((vrf.to_string(), v6), ip(v6));
+            if let Some(a) = self.router_ids.get(&k) {
+                let _ = writeln!(s, "{indent}{ip} router-id {a}");
+            }
+            if self.no_default.contains(&k) {
+                let _ = writeln!(s, "{indent}no {ip} nht resolve-via-default");
+            }
+            for (what, maps) in [("protocol", &self.proto_maps), ("nht", &self.nht_maps)] {
+                for (p, m) in maps.get(&k).into_iter().flatten() {
+                    let _ = writeln!(s, "{indent}{ip} {what} {} route-map {m}", p.map_or("any", |p| p.name()));
+                }
+            }
+        }
+    }
+
     fn render_statics(&self, s: &mut String, vrf: &str, indent: &str) {
         for r in self.statics.iter().filter(|r| r.vrf == vrf) {
             let _ = writeln!(s, "{indent}{} route {}{}", if r.prefix.is_ipv6() { "ipv6" } else { "ip" }, r.prefix, r.target());
         }
     }
+}
+
+pub const DISTANCE_IMPORT: u8 = 15;
+
+fn ip(v6: bool) -> &'static str {
+    if v6 { "ipv6" } else { "ip" }
 }
 
 /// A section of the configuration that is being entered.
@@ -829,10 +986,10 @@ impl Node {
     /// Does this section have such a command? `w` is without a leading `no`.
     fn accepts(self, w: &[&str]) -> bool {
         match (self, w) {
-            (Node::Interface, ["ip" | "ipv6", "route" | "forwarding" | "nht", ..] | ["mpls", "lsp" | "label", ..]) => false,
+            (Node::Interface, ["ip" | "ipv6", "route" | "forwarding" | "nht" | "protocol" | "router-id" | "import-table" | "table", ..] | ["mpls", "lsp" | "label", ..]) => false,
             (Node::Interface, ["evpn", "mh", x, ..]) => matches!(*x, "es-id" | "es-sys-mac" | "es-df-pref" | "uplink"),
-            (Node::Interface, [x, ..]) => !matches!(*x, "pbr-map" | "nexthop-group" | "segment-routing" | "fpm" | "pbr"),
-            (Node::Vrf, [x, y, ..]) => matches!((*x, *y), ("ip" | "ipv6", "route") | ("table" | "vni", _)),
+            (Node::Interface, [x, ..]) => !matches!(*x, "pbr-map" | "nexthop-group" | "segment-routing" | "fpm" | "pbr" | "zebra" | "debug" | "router-id"),
+            (Node::Vrf, [x, y, ..]) => matches!((*x, *y), ("ip" | "ipv6", "route" | "router-id" | "protocol" | "nht") | ("table" | "vni" | "router-id", _)),
             (Node::PbrMap, [x, ..]) => matches!(*x, "match" | "set"),
             (Node::NexthopGroup, [x, ..]) => matches!(*x, "nexthop" | "backup-group"),
             (Node::SegmentRouting, [x, ..]) => *x == "srv6",
@@ -960,6 +1117,15 @@ mod tests {
         let r = p("10.0.0.0/8 192.0.2.1 eth0 tag 7 250 nexthop-vrf B vrf A").unwrap();
         assert_eq!((r.distance, r.tag, r.vrf.as_str(), r.ifname.as_deref()), (250, 7, "A", Some("eth0")));
         assert_eq!(r.target(), " 192.0.2.1 eth0 tag 7 250 nexthop-vrf B");
+        for t in [
+            " reject", " 1.1.1.1 metric 50 weight 5", " 1.1.1.1 table 77", " e1 segments fc00::1/fc00::2 encap-behavior H_Encaps_Red",
+            " 1.1.1.1 bfd multi-hop source 1.1.1.2 profile fast", " 1.1.1.1 e1 bfd",
+        ] {
+            assert_eq!(p(&format!("10.0.0.0/8{t}")).unwrap().target(), t);
+        }
+        assert_eq!(p("10.0.0.0 255.128.0.0 1.1.1.1").unwrap().prefix.to_string(), "10.0.0.0/9");
+        assert!(p("10.0.0.0/8 e1 bfd").is_err());
+        assert!(p("10.0.0.0/8 1.1.1.1 vrf RED table 5").is_err());
         assert!(p("10.0.0.0/8 1.1.1.1 2.2.2.2").is_err());
         assert!(p("2001:db8::/32 ::1").is_err());
         assert!(p("10.0.0.0/8").unwrap().is_complete().is_err());

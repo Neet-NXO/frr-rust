@@ -149,7 +149,7 @@ impl Server {
         // Rules.
         let rules = self.wanted_rules();
         if std::mem::take(&mut self.pbr.check) {
-            self.pbr.rules = self.kernel_rules().into_iter().collect();
+            self.pbr.rules = net::dump_rules(&mut self.ctl).into_iter().collect();
         }
         let old: Vec<Rule> = self.pbr.rules.iter().filter(|r| !rules.contains(r)).cloned().collect();
         for r in old {
@@ -161,6 +161,7 @@ impl Server {
             if self.pbr.rules.contains(&r) || self.pbr.failed.contains_key(&r) {
                 continue;
             }
+            self.debug("pbr", || format!("new rule {} from {} to table {}", r.priority, r.iif, r.table));
             match net::rule(&mut self.ctl, true, &r) {
                 Err(e) if e.errno != libc::EEXIST => {
                     crate::log!("policy routing rule {}: {e}", r.priority);
@@ -208,17 +209,9 @@ impl Server {
         rules
     }
 
-    fn kernel_rules(&mut self) -> Vec<Rule> {
-        let mut v = vec![];
-        for f in [libc::AF_INET, libc::AF_INET6] {
-            let _ = self.ctl.dump(libc::RTM_GETRULE, &[f as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], |_| {}, |m| v.extend(net::parse_rule(m.body)));
-        }
-        v
-    }
-
     /// Remove rules of a previous run (`all`: ours as well).
     pub(super) fn sweep_rules(&mut self, all: bool) {
-        for r in self.kernel_rules() {
+        for r in net::dump_rules(&mut self.ctl) {
             if all || !self.pbr.rules.contains(&r) {
                 let _ = net::rule(&mut self.ctl, false, &r);
             }
@@ -263,6 +256,11 @@ impl Server {
                 return Err("this needs forwarding hardware; the Linux kernel's rules do not have it".into())
             }
             _ => return Err(CmdError::Unknown),
+        }
+        if let (Some(a), Some(b)) = (m.src, m.dst) {
+            if a.is_ipv6() != b.is_ipv6() {
+                return Err("source and destination are of different address families".into());
+            }
         }
         self.conf.pbr_maps.insert(key, m);
         self.pbr.failed.clear();
@@ -339,15 +337,15 @@ impl Server {
                 let at = FIRST_RULE + seq;
                 let users: BTreeSet<&str> = self.pbr.rules.iter().filter(|r| r.priority == at && policy(&r.iif) == Some(n)).map(|r| r.iif.as_str()).collect();
                 let rules: Vec<Json> = m.render().lines().map(|l| l.trim().into()).collect();
-                let refused: Vec<Json> = self.pbr.failed.iter().filter(|r| r.0.priority == at).map(|r| text(r.1)).collect();
-                obj! {
-                    "name" => n.as_str(), "sequenceNumber" => *seq, "ruleNumber" => at, "rules" => rules, "installed" => !users.is_empty(),
-                    "interfaces" => users.into_iter().map(Json::from).collect::<Vec<_>>(), "refused" => refused,
-                }
+                let refused: Vec<Json> = self.pbr.failed.iter().filter(|r| r.0.priority == at).map(|r| r.1.to_string().into()).collect();
+                json!({
+                    "name": n.as_str(), "sequenceNumber": *seq, "ruleNumber": at, "rules": rules, "installed": !users.is_empty(),
+                    "interfaces": users, "refused": refused,
+                })
             }).collect()),
             ["interface", ..] => Json::Array(self.conf.ifs.keys().filter_map(|n| {
                 let p = policy(n)?;
-                Some(obj! { "name" => n.as_str(), "policy" => p.as_str(), "valid" => self.conf.pbr_maps.keys().any(|k| k.0 == *p) })
+                Some(json!({ "name": n.as_str(), "policy": p.as_str(), "valid": self.conf.pbr_maps.keys().any(|k| k.0 == *p) }))
             }).collect()),
             ["nexthop-groups", ..] => Json::Array(self.pbr.tables.iter().filter_map(|(u, (vrf, table, _))| {
                 let name = match u {
@@ -357,7 +355,7 @@ impl Server {
                     Use::Redirect(Redirect::Vrf(_)) => return None,
                 };
                 let ok = [false, true].iter().any(|v6| self.rib.owns(*vrf, &any(*v6)));
-                Some(obj! { "name" => name, "table" => *table, "installed" => ok })
+                Some(json!({ "name": name, "table": *table, "installed": ok }))
             }).collect()),
             _ => return Err("expected: show pbr (map [NAME] | interface | nexthop-groups) json".into()),
         })

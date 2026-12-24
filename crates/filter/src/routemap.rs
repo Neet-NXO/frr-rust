@@ -23,6 +23,8 @@ pub struct Route<'a> {
     pub metric: Option<u32>,
     pub tag: u32,
     pub proto: Option<Proto>,
+    /// Tells apart several instances of `proto`; for tables, their number.
+    pub instance: u32,
     pub nexthop: Option<IpAddr>,
     pub blackhole: bool,
     pub ifname: &'a str,
@@ -40,7 +42,7 @@ pub struct Route<'a> {
 impl Route<'_> {
     pub fn new(prefix: Prefix) -> Route<'static> {
         Route {
-            prefix, metric: None, tag: 0, proto: None, nexthop: None, blackhole: false, ifname: "",
+            prefix, metric: None, tag: 0, proto: None, instance: 0, nexthop: None, blackhole: false, ifname: "",
             metric_type: None, forward: None, src: None, sg: None, source_ifname: "",
         }
     }
@@ -56,6 +58,9 @@ enum Match {
     PrefixList(bool, String),
     AccessList(bool, String),
     PrefixLen(bool, u8),
+    /// Of the route that leads there. Here a next hop is an address, so it has all bits.
+    NextHopPrefixLen(bool, u8),
+    Instance(u32),
     NextHopPrefixList(bool, String),
     NextHopAccessList(bool, String),
     NextHop(IpAddr),
@@ -105,6 +110,7 @@ const HEADS: &[&[&str]] = &[
     &["match", "ipv6", "address", "prefix-len"],
     &["match", "ip", "next-hop", "prefix-list"],
     &["match", "ipv6", "next-hop", "prefix-list"],
+    &["match", "ip", "next-hop", "prefix-len"],
     &["match", "ip", "next-hop", "address"],
     &["match", "ipv6", "next-hop", "address"],
     &["match", "ip", "next-hop", "type"],
@@ -127,6 +133,7 @@ const HEADS: &[&[&str]] = &[
     &["match", "metric"],
     &["match", "tag"],
     &["match", "source-protocol"],
+    &["match", "source-instance"],
     &["set", "ip", "next-hop"],
     &["set", "ipv6", "next-hop", "local"],
     &["set", "metric"],
@@ -180,6 +187,7 @@ fn clause(head: usize, w: &[&str]) -> Result<Clause> {
         ("match", &"address", "prefix-len") => m(Match::PrefixLen(v6, num(v, 0, if v6 { 128 } else { 32 })?)),
         ("match", &"address", _) => m(Match::AccessList(v6, v.into())),
         ("match", &"next-hop", "prefix-list") => m(Match::NextHopPrefixList(v6, v.into())),
+        ("match", &"next-hop", "prefix-len") => m(Match::NextHopPrefixLen(v6, num(v, 0, 32)?)),
         ("match", &"next-hop", "address") => m(Match::NextHop(same_family(addr()?)?)),
         ("match", &"next-hop", "type") if v == "blackhole" => m(Match::Blackhole),
         ("match", &"next-hop", "type") => Err(format!("unknown type '{v}'").into()),
@@ -192,6 +200,7 @@ fn clause(head: usize, w: &[&str]) -> Result<Clause> {
         ("match", _, "interface") => m(Match::Interface(v.into())),
         ("match", _, "metric") => m(Match::Metric(number(v)?)),
         ("match", _, "tag") => m(Match::Tag(tag()?)),
+        ("match", _, "source-instance") => m(Match::Instance(num(v, 0, 255)?)),
         ("match", _, "source-protocol") => m(Match::Proto(parse_proto(v).ok_or_else(|| format!("unknown protocol '{v}'"))?)),
         ("set", &"next-hop", _) => s(Action::NextHop(same_family(addr()?)?)),
         ("set", _, "metric") => match v.as_bytes() {
@@ -271,6 +280,20 @@ impl RouteMap {
 }
 
 impl Filters {
+    /// Does the result of this map depend on interfaces? Those of next hops can change
+    /// without the routes.
+    pub fn uses_interfaces(&self, name: &str) -> bool {
+        self.interfaces_within(name, 0)
+    }
+
+    fn interfaces_within(&self, name: &str, depth: u32) -> bool {
+        depth <= 10 && self.route_maps.get(name).is_some_and(|m| m.entries.values().flat_map(|e| &e.clauses).any(|c| match &c.2 {
+            Clause::Match(Match::Interface(_)) => true,
+            Clause::Call(n) => self.interfaces_within(n, depth + 1),
+            _ => false,
+        }))
+    }
+
     pub(crate) fn run(&self, name: &str, r: &mut Route, depth: u32) -> bool {
         // FRR's limit.
         if depth > 10 {
@@ -321,6 +344,8 @@ impl Filters {
             Match::PrefixList(f, n) => *f == v6 && self.prefix_list(n, &r.prefix) == Some(true),
             Match::AccessList(f, n) => *f == v6 && self.access_list(n, &r.prefix) == Some(true),
             Match::PrefixLen(f, n) => *f == v6 && r.prefix.len() == *n,
+            Match::NextHopPrefixLen(f, n) => *n == 32 && r.nexthop.is_some_and(|a| a.is_ipv6() == *f),
+            Match::Instance(n) => r.instance == *n,
             Match::NextHopPrefixList(f, n) => host(*f).is_some_and(|p| self.prefix_list(n, &p) == Some(true)),
             Match::NextHopAccessList(f, n) => host(*f).is_some_and(|p| self.access_list(n, &p) == Some(true)),
             Match::NextHop(a) => r.nexthop == Some(*a),

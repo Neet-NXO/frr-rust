@@ -3,6 +3,7 @@
 
 use crate::nl::{self, Attrs, MsgBuf, NlError, NlSock};
 use crate::server::pbr::Rule;
+use crate::config::AddrOptions;
 use rib_api::{Mac, NextHop, Prefix};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -489,47 +490,64 @@ const FRA_DSCP: u16 = 25;
 
 /// Add or delete a policy routing rule.
 pub fn rule(s: &mut NlSock, add: bool, r: &Rule) -> R {
-    let mut put = |new_dscp: bool| {
-        let len = |p: &Option<Prefix>| p.map_or(0, |p| p.len());
-        let tos = r.dscp.filter(|_| !new_dscp).map_or(0, |d| d << 2);
-        let t = if r.table < 256 { r.table as u8 } else { libc::RT_TABLE_COMPAT };
-        // struct fib_rule_hdr, with action FR_ACT_TO_TBL
-        let b = [nl::af(r.v6), len(&r.dst), len(&r.src), tos, t, 0, 0, 1, 0, 0, 0, 0];
-        let (ty, flags) = if add { (libc::RTM_NEWRULE, nl::NLM_F_CREATE | nl::NLM_F_EXCL) } else { (libc::RTM_DELRULE, 0) };
-        s.request(ty, flags, &b, |m| {
-            m.u32(FRA_PRIORITY, r.priority);
-            m.u32(FRA_TABLE, r.table);
-            m.attr(FRA_PROTOCOL, &[crate::rib::RTPROT_ZEBRA]);
-            for (t, p) in [(FRA_DST, r.dst), (FRA_SRC, r.src)] {
-                if let Some(p) = p.filter(|p| !p.is_default()) {
-                    m.ip(t, p.addr());
-                }
-            }
-            if !r.iif.is_empty() {
-                m.str(FRA_IIFNAME, &r.iif);
-            }
-            if r.proto != 0 {
-                m.attr(FRA_IP_PROTO, &[r.proto]);
-            }
-            for (t, p) in [(FRA_SPORT_RANGE, r.sport), (FRA_DPORT_RANGE, r.dport)] {
-                if let Some((a, b)) = p {
-                    m.attr(t, &[a.to_ne_bytes(), b.to_ne_bytes()].concat());
-                }
-            }
-            if let Some((v, mask)) = r.mark {
-                m.u32(FRA_FWMARK, v);
-                m.u32(FRA_FWMASK, mask);
-            }
-            if let (Some(d), true) = (r.dscp, new_dscp) {
-                m.attr(FRA_DSCP, &[d]);
-            }
-        })
-    };
-    // Older kernels only know the old type of service field, without the upper bits.
-    match put(true) {
-        Err(_) if r.dscp.is_some_and(|d| d < 8 || r.v6) => put(false),
-        x => x,
+    let new = put_rule(s, add, r, true);
+    let Some(d) = r.dscp.filter(|_| add && new.is_ok()) else { return new };
+    // Kernels before 6.14 ignore the DSCP without a word, and the rule would catch all
+    // packets. They only know the old type of service field, for IPv4 without its upper bits.
+    if dump_rules(s).contains(r) {
+        return new;
     }
+    put_rule(s, false, r, true)?;
+    if d >= 8 && !r.v6 {
+        return Err(NlError { errno: libc::EOPNOTSUPP, text: "this kernel cannot match a DSCP above 7 (Linux 6.14 can)".into() });
+    }
+    put_rule(s, true, r, false)
+}
+
+fn put_rule(s: &mut NlSock, add: bool, r: &Rule, new_dscp: bool) -> R {
+    let len = |p: &Option<Prefix>| p.map_or(0, |p| p.len());
+    let tos = r.dscp.filter(|_| !new_dscp).map_or(0, |d| d << 2);
+    let t = if r.table < 256 { r.table as u8 } else { libc::RT_TABLE_COMPAT };
+    // struct fib_rule_hdr, with action FR_ACT_TO_TBL
+    let b = [nl::af(r.v6), len(&r.dst), len(&r.src), tos, t, 0, 0, 1, 0, 0, 0, 0];
+    let (ty, flags) = if add { (libc::RTM_NEWRULE, nl::NLM_F_CREATE | nl::NLM_F_EXCL) } else { (libc::RTM_DELRULE, 0) };
+    s.request(ty, flags, &b, |m| {
+        m.u32(FRA_PRIORITY, r.priority);
+        m.u32(FRA_TABLE, r.table);
+        m.attr(FRA_PROTOCOL, &[crate::rib::RTPROT_ZEBRA]);
+        for (t, p) in [(FRA_DST, r.dst), (FRA_SRC, r.src)] {
+            if let Some(p) = p.filter(|p| !p.is_default()) {
+                m.ip(t, p.addr());
+            }
+        }
+        if !r.iif.is_empty() {
+            m.str(FRA_IIFNAME, &r.iif);
+        }
+        if r.proto != 0 {
+            m.attr(FRA_IP_PROTO, &[r.proto]);
+        }
+        for (t, p) in [(FRA_SPORT_RANGE, r.sport), (FRA_DPORT_RANGE, r.dport)] {
+            if let Some((a, b)) = p {
+                m.attr(t, &[a.to_ne_bytes(), b.to_ne_bytes()].concat());
+            }
+        }
+        if let Some((v, mask)) = r.mark {
+            m.u32(FRA_FWMARK, v);
+            m.u32(FRA_FWMASK, mask);
+        }
+        if let (Some(d), true) = (r.dscp, new_dscp) {
+            m.attr(FRA_DSCP, &[d]);
+        }
+    })
+}
+
+/// All policy routing rules of ours.
+pub fn dump_rules(s: &mut NlSock) -> Vec<Rule> {
+    let mut v = vec![];
+    for f in [libc::AF_INET, libc::AF_INET6] {
+        let _ = s.dump(libc::RTM_GETRULE, &[f as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], |_| {}, |m| v.extend(parse_rule(m.body)));
+    }
+    v
 }
 
 /// A rule of ours.
@@ -703,8 +721,10 @@ fn set(s: &mut NlSock, index: u32, f: impl FnOnce(&mut MsgBuf)) -> R {
     s.request(libc::RTM_NEWLINK, 0, &nl::ifinfomsg(index, 0, 0), f)
 }
 pub fn set_up(s: &mut NlSock, index: u32, up: bool) -> R {
-    let f = libc::IFF_UP as u32;
-    s.request(libc::RTM_NEWLINK, 0, &nl::ifinfomsg(index, if up { f } else { 0 }, f), |_| {})
+    set_flag(s, index, libc::IFF_UP as u32, up)
+}
+pub fn set_flag(s: &mut NlSock, index: u32, f: u32, on: bool) -> R {
+    s.request(libc::RTM_NEWLINK, 0, &nl::ifinfomsg(index, if on { f } else { 0 }, f), |_| {})
 }
 pub fn set_mtu(s: &mut NlSock, index: u32, mtu: u32) -> R {
     set(s, index, |m| m.u32(IFLA_MTU, mtu))
@@ -716,15 +736,16 @@ pub fn set_master(s: &mut NlSock, index: u32, master: u32) -> R {
     set(s, index, |m| m.u32(IFLA_MASTER, master))
 }
 /// Reason bit 0 is ours; the interface stays down while any reason is left.
-pub fn set_protodown(s: &mut NlSock, index: u32, down: bool) -> R {
+/// `bit`: which of the reasons is ours.
+pub fn set_protodown(s: &mut NlSock, index: u32, down: bool, bit: u8) -> R {
     let on = [down as u8];
     if down {
         set(s, index, |m| m.attr(IFLA_PROTO_DOWN, &on))?;
     }
     let reason = set(s, index, |m| {
         m.nest(IFLA_PROTO_DOWN_REASON, |m| {
-            m.u32(1, 1);
-            m.u32(2, down as u32);
+            m.u32(1, 1 << bit);
+            m.u32(2, (down as u32) << bit);
         })
     });
     if down { reason } else { set(s, index, |m| m.attr(IFLA_PROTO_DOWN, &on)) }
@@ -734,12 +755,15 @@ pub fn set_alias(s: &mut NlSock, index: u32, alias: &str) -> R {
     set(s, index, |m| m.attr(IFLA_IFALIAS, alias.as_bytes()))
 }
 
-pub fn add_addr(s: &mut NlSock, index: u32, c: Cidr) -> R {
+pub fn add_addr(s: &mut NlSock, index: u32, c: Cidr, o: &AddrOptions) -> R {
     let b = nl::ifaddrmsg(c.addr.is_ipv6(), c.len, index);
     s.request(libc::RTM_NEWADDR, nl::NLM_F_CREATE | nl::NLM_F_REPLACE, &b, |m| {
         m.ip(libc::IFA_LOCAL, c.addr);
-        m.ip(libc::IFA_ADDRESS, c.addr);
-        if let (IpAddr::V4(a), true) = (c.addr, c.len < 31) {
+        m.ip(libc::IFA_ADDRESS, o.peer.map_or(c.addr, IpAddr::V4));
+        if let Some(l) = &o.label {
+            m.attr(libc::IFA_LABEL, &[l.as_bytes(), &[0]].concat());
+        }
+        if let (IpAddr::V4(a), true, None) = (c.addr, c.len < 31, o.peer) {
             m.ip(libc::IFA_BROADCAST, IpAddr::V4((u32::from(a) | u32::MAX >> c.len).into()));
         }
     })

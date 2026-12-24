@@ -1040,6 +1040,6 @@ fn code(p: Proto) -> char {
         Proto::Nhrp => 'N',
         Proto::Ldp => 'L',
         Proto::SrTe => 'T',
-        Proto::Vrrp | Proto::Bfd => '-',
+        Proto::Table | Proto::Vrrp | Proto::Bfd => '-',
     }
 }

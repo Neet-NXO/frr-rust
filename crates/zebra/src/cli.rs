@@ -2,10 +2,10 @@
 //! followed by '0' (success) or '1' and a newline.
 
 use crate::config::Sections;
-use crate::json::Json;
 use crate::rib::{RouteView, FIB_WRITTEN};
 use crate::server::{Handle, Reply};
 use rib_api::Proto;
+use serde_json::Value as Json;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -65,23 +65,42 @@ fn code(p: Proto) -> char {
         Proto::Nhrp => 'N',
         Proto::Ldp => 'L',
         Proto::SrTe => 'T',
+        Proto::Table => 't',
         Proto::Vrrp | Proto::Bfd => '-',
     }
 }
 
-pub fn write_routes(out: &mut impl Write, mut v: RouteView) -> io::Result<()> {
-    v.rows.sort_by_key(|r| (r.prefix, !r.selected));
-    if let Some((id, name, table)) = &v.vrf {
-        return write_json(out, &v, &format!("\"vrfId\":{id},\"vrfName\":{},\"table\":{table}", Json::from(name.as_str())));
+pub fn write_routes(out: &mut impl Write, all: Vec<RouteView>) -> io::Result<()> {
+    let json = all.first().is_some_and(|v| v.json);
+    let titled = all.first().is_some_and(|v| v.titled);
+    if json && titled {
+        write!(out, "{{")?;
     }
-    if v.rows.is_empty() {
-        return Ok(());
+    if !json && all.iter().any(|v| !v.rows.is_empty()) {
+        writeln!(out, "Codes: K kernel, C connected, S static, B BGP, O OSPF, I IS-IS, F OpenFabric, R RIP, E EIGRP, A Babel, N NHRP, T SR policy, t another table")?;
+        writeln!(out, "       > selected, * installed, q queued, r refused by the kernel\n")?;
     }
-    writeln!(out, "Codes: K kernel, C connected, S static, B BGP, O OSPF, I IS-IS, F OpenFabric, R RIP, E EIGRP, A Babel, N NHRP, T SR policy")?;
-    writeln!(out, "       > selected, * installed, q queued, r refused by the kernel\n")?;
-    for r in &v.rows {
-        let (proto, text) = &v.paths[&r.path];
-        writeln!(out, "{}{}{} {}{text}", code(*proto), if r.selected { '>' } else { ' ' }, r.mark, r.prefix)?;
+    for (n, mut v) in all.into_iter().enumerate() {
+        v.rows.sort_by_key(|r| (r.prefix, !r.selected));
+        let (id, name, table) = &v.vrf;
+        if json {
+            let vrf = Json::from(name.as_str());
+            if titled {
+                write!(out, "{}{vrf}:", if n > 0 { "," } else { "" })?;
+            }
+            write_json(out, &v, &format!("\"vrfId\":{id},\"vrfName\":{vrf},\"table\":{table}"))?;
+            continue;
+        }
+        if titled && !v.rows.is_empty() {
+            writeln!(out, "VRF {name} (table {table}):")?;
+        }
+        for r in &v.rows {
+            let (proto, text) = &v.paths[&r.path];
+            writeln!(out, "{}{}{} {}{text}", code(*proto), if r.selected { '>' } else { ' ' }, r.mark, r.prefix)?;
+        }
+    }
+    if json && titled {
+        writeln!(out, "}}")?;
     }
     Ok(())
 }
