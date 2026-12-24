@@ -19,5 +19,6 @@ serde_json = "1"
 
 [dev-dependencies]
 frr-pim = { path = "../frr-pim" }
-rustix = { version = "1", features = ["net"] }
+socket2 = { version = "0.6", features = ["all"] }
+sys = { path = "../sys" }
 testnet = { path = "../testnet" }

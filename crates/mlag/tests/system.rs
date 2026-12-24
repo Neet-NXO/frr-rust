@@ -496,3 +496,146 @@ fn conflicts() {
     eventually("alone", 20, || show(&h[1]).contains("MLAG: alone"));
     assert_eq!(h[0].config(), "interface bond1\n mlag id 1\nexit\n!\n");
 }
+
+/// Multicast from the network to the common host: exactly one of the two forwards it.
+#[test]
+fn multicast() {
+    if !supported() || !have("multicast routing", std::path::Path::new("/proc/net/ip_mr_vif").exists()) {
+        return;
+    }
+    let n = net(false);
+    // The source is behind a network that both routers are attached to.
+    let src = Ns::new("src");
+    src.sh("ip link add sw0 type bridge mcast_snooping 0; ip link set sw0 up; ip addr add 10.1.0.9/24 dev sw0");
+    for (i, r) in n.r.iter().enumerate() {
+        link((&src, &format!("up{i}"), ""), (r, "net0", &format!("10.1.0.{}/24", i + 1)));
+        src.ip(&format!("link set up{i} master sw0"));
+        if has_ipv6() {
+            r.ip(&format!("addr add 2001:db8:1::{}/64 dev net0 nodad", i + 1));
+        }
+    }
+    let mut families = vec![("ip", "igmp", "232.1.1.1", "10.1.0.9")];
+    if has_ipv6() {
+        src.ip("addr add 2001:db8:1::9/64 dev sw0 nodad");
+        families.push(("ipv6", "mld", "ff3e::1", "2001:db8:1::9"));
+    }
+    let h = start(&n, "");
+    n.together(&h);
+    for h in &h {
+        for (ip, gm, ..) in &families {
+            h.conf(&format!("interface net0\n {ip} pim\nexit\ninterface br0\n {ip} pim\n {ip} pim active-active\n {ip} {gm}\nexit\n"));
+        }
+    }
+    for (ip, _, g, s) in &families {
+        let summary = |h: &Host| h.show(&format!("show {ip} pim mlag summary"));
+        eventually("PIM knows", 30, || h.iter().all(|h| summary(h).contains("MLAG peer state: up") && summary(h).contains("Zebra peer state: up")));
+        let count = Datagrams::join(&n.host, "bond0", g, s);
+        let sent = Datagrams::send(&src, "sw0", g, s);
+        eventually("it arrives", 40, || count.got() > 0);
+        let upstream = |h: &Host| h.show(&format!("show {ip} pim mlag upstream json"));
+        let decided = || h.iter().filter(|h| upstream(h).contains("\"df\":true")).count() == 1 && h.iter().filter(|h| upstream(h).contains("\"df\":false")).count() == 1;
+        eventually("one forwards", 20, &decided);
+        let steady = |what: &str| {
+            wait(1500);
+            let (a, x) = (sent.got(), count.got());
+            wait(3000);
+            let (a, x) = (sent.got() - a, count.got() - x);
+            assert!(a.abs_diff(x) <= 3 && x > 10, "{what} {ip}: sent {a}, received {x}\n{}{}", upstream(&h[0]), upstream(&h[1]));
+            eprintln!("{what} {ip}: sent {a}, received {x}");
+        };
+        steady("both");
+        // The host hangs on one of them only, then on the other.
+        for port in ["la", "lb"] {
+            n.host.ip(&format!("link set dev {port} down"));
+            eventually("one port", 10, || n.ports() == 1);
+            steady("one bond");
+            n.host.ip(&format!("link set dev {port} up"));
+            eventually("two ports", 10, || n.ports() == 2);
+        }
+        steady("both again");
+        // Without the peer link the primary goes on.
+        n.r[0].ip("link set peer0 down");
+        eventually("one serves", 20, || n.ports() == 1);
+        steady("no peer link");
+        n.r[0].ip("link set peer0 up");
+        n.together(&h);
+        eventually("one forwards", 60, &decided);
+        steady("the peer link is back");
+    }
+}
+
+/// Counts datagrams that it sends or receives.
+struct Datagrams(Receiver);
+impl Datagrams {
+    fn got(&self) -> usize {
+        self.0.count()
+    }
+    fn start(ns: &Ns, ifname: &str, setup: impl FnOnce(u32) -> std::net::UdpSocket + Send + 'static, mut each: impl FnMut(&std::net::UdpSocket, u32) -> bool + Send + 'static) -> Datagrams {
+        let i = ns.ifindex(ifname);
+        let s = ns.run(move || setup(i));
+        let (got, stop) = (Arc::new(Mutex::new(BTreeMap::new())), Arc::new(AtomicBool::new(false)));
+        let (all, end) = (got.clone(), stop.clone());
+        let t = std::thread::spawn(move || {
+            let mut x = 0;
+            while !end.load(Ordering::Relaxed) {
+                if each(&s, x) {
+                    all.lock().unwrap().insert(x, 1);
+                    x += 1;
+                }
+            }
+        });
+        Datagrams(Receiver { got, stop, t: Some(t) })
+    }
+    fn join(ns: &Ns, ifname: &str, g: &str, src: &str) -> Datagrams {
+        use socket2::{Domain, Socket, Type};
+        let (g, src): (std::net::IpAddr, std::net::IpAddr) = (g.parse().unwrap(), src.parse().unwrap());
+        let setup = move |i| {
+            let s = Socket::new(if g.is_ipv6() { Domain::IPV6 } else { Domain::IPV4 }, Type::DGRAM, None).unwrap();
+            s.bind(&std::net::SocketAddr::new(g, 5000).into()).unwrap();
+            // struct group_source_req: interface, and two times struct sockaddr_storage.
+            join_source(&s, i, g, src);
+            s.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            s.into()
+        };
+        Datagrams::start(ns, ifname, setup, |s, _| s.recv(&mut [0; 100]).is_ok())
+    }
+    fn send(ns: &Ns, ifname: &str, g: &str, src: &str) -> Datagrams {
+        let (g, src): (std::net::IpAddr, std::net::IpAddr) = (g.parse().unwrap(), src.parse().unwrap());
+        let setup = move |i| {
+            let s = std::net::UdpSocket::bind((src, 0)).unwrap();
+            let r = socket2::SockRef::from(&s);
+            if g.is_ipv6() {
+                r.set_multicast_if_v6(i).unwrap();
+                r.set_multicast_hops_v6(16).unwrap();
+            } else if let std::net::IpAddr::V4(a) = src {
+                r.set_multicast_if_v4(&a).unwrap();
+                r.set_multicast_ttl_v4(16).unwrap();
+            }
+            s
+        };
+        Datagrams::start(ns, ifname, setup, move |s, x| {
+            wait(50);
+            s.send_to(&x.to_be_bytes(), (g, 5000)).is_ok()
+        })
+    }
+}
+
+fn join_source(s: &socket2::Socket, ifindex: u32, g: std::net::IpAddr, src: std::net::IpAddr) {
+    let sockaddr = |a: std::net::IpAddr| {
+        let mut b = [0u8; 128];
+        match a {
+            std::net::IpAddr::V4(a) => {
+                b[..2].copy_from_slice(&2u16.to_ne_bytes());
+                b[4..8].copy_from_slice(&a.octets());
+            }
+            std::net::IpAddr::V6(a) => {
+                b[..2].copy_from_slice(&10u16.to_ne_bytes());
+                b[8..24].copy_from_slice(&a.octets());
+            }
+        }
+        b
+    };
+    let r = [&ifindex.to_ne_bytes()[..], &[0; 4], &sockaddr(g), &sockaddr(src)].concat();
+    // MCAST_JOIN_SOURCE_GROUP
+    sys::setopt(s, if g.is_ipv6() { 41 } else { 0 }, 46, &r[..]).unwrap();
+}

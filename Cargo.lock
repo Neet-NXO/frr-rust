@@ -900,9 +900,10 @@ dependencies = [
  "module-api",
  "proto-rt",
  "rib-api",
- "rustix",
  "serde",
  "serde_json",
+ "socket2",
+ "sys",
  "testnet",
 ]
 
