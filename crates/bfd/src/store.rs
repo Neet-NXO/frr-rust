@@ -8,11 +8,10 @@
 //! next process has to know. It is not synced: it must survive the process, not
 //! the system.
 
-use crate::packet::Digest;
+use serde::{Deserialize, Serialize};
 use crate::session::Saved;
 use bfd_api::SessionKey;
-use rib_api::wire::{Reader, Wire};
-use rib_api::{wire_enum, wire_struct};
+use rib_api::wire;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -22,7 +21,7 @@ use std::path::Path;
 /// Size of a place. The first byte is the length of what follows, 0 for none.
 const PLACE: usize = 128;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Record {
     pub key: SessionKey,
     /// Hash of the configured peer.
@@ -30,18 +29,6 @@ pub struct Record {
     /// Source port.
     pub port: u16,
     pub s: Saved,
-}
-
-wire_struct! {
-    Record { key, conf, port, s }
-    Saved {
-        discr, remote_discr, remote_diag, remote_mult, remote_min_tx, remote_min_rx,
-        remote_min_echo_rx, remote_demand, remote_cpi, used_tx, used_rx, polling, since,
-        seq_tx, how,
-    }
-}
-wire_enum! {
-    Digest { 0 => Hmac, 1 => Rfc }
 }
 
 pub struct Store {
@@ -81,7 +68,7 @@ impl Store {
             let mut b = [0; PLACE];
             s.file.read_exact_at(&mut b, n * PLACE as u64)?;
             let data = &b[1..=(b[0] as usize).min(PLACE - 1)];
-            match Record::get(&mut Reader(data)) {
+            match wire::get::<Record>(data) {
                 Some(r) if r.s.discr != 0 && !s.used.contains_key(&r.s.discr) => {
                     s.used.insert(r.s.discr, (n, data.to_vec()));
                     found.push(r);
@@ -101,7 +88,7 @@ impl Store {
 
     pub fn put(&mut self, r: &Record) -> io::Result<()> {
         let mut data = vec![];
-        r.put(&mut data);
+        wire::put(r, &mut data);
         debug_assert!(data.len() < PLACE);
         let place = match self.used.get(&r.s.discr) {
             Some((_, old)) if *old == data => return Ok(()),
@@ -128,6 +115,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::packet::Digest;
     use rib_api::VrfId;
 
     fn record(discr: u32) -> Record {

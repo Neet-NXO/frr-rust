@@ -1,6 +1,7 @@
 //! One session: the state machine and timing rules of RFC 5880, section 6, and
 //! the S-BFD initiator of RFC 7880, section 7.3. Knows nothing of sockets.
 
+use serde::{Deserialize, Serialize};
 use crate::packet::*;
 use bfd_api::{Diag, SessionState};
 use filter::{unix_time, Algo, Filters, Key};
@@ -94,7 +95,7 @@ pub struct Stats {
 }
 
 /// What a new process needs to go on with a session that is up.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Saved {
     pub discr: u32,
     pub remote_discr: u32,

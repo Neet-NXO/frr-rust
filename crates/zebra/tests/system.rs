@@ -166,7 +166,7 @@ fn addresses_follow_the_system() {
     // Deleted outside.
     ip("link del c0");
     eventually("deletion", || !h.run("show running-config").unwrap().contains("interface c0"));
-    assert!(!ip("link").contains("c0"));
+    assert!(!ip_ok("link show c0"));
 }
 
 #[test]

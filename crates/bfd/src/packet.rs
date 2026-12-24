@@ -1,5 +1,6 @@
 //! The control packet (RFC 5880, 4.1) and its authentication section (4.2 - 4.4).
 
+use serde::{Deserialize, Serialize};
 use bfd_api::SessionState;
 use proto_rt::auth;
 use proto_rt::wire::{Malformed, Parse, Rd, Wr};
@@ -49,7 +50,7 @@ impl AuthType {
 }
 
 /// How keyed digests are calculated.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Digest {
     /// HMAC over the packet with a digest of zeros. FRR does it this way.
     #[default]
