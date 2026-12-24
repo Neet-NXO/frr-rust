@@ -91,6 +91,8 @@ pub(super) struct Mlag {
     neigh: BTreeMap<(u32, IpAddr), (Mac, bool, bool)>,
     /// Bonds whose members are to be down.
     pub hold: BTreeSet<u32>,
+    /// Those that were in service since this process has started.
+    served: BTreeSet<u32>,
     news: Vec<MlagNews>,
     told: Option<MlagPorts>,
     filters: filter::Filters,
@@ -111,7 +113,7 @@ impl Mlag {
         Mlag {
             since: now(), leftover_at: Some(now() + LEFTOVER), setup: None, bridge: 0, peer: 0, bonds: BTreeMap::new(), common: BTreeMap::new(), ready: BTreeSet::new(), waiting: BTreeMap::new(), look_at: None, svis: BTreeMap::new(),
             lacp: BTreeMap::new(), poll_at: None, undo: Undo::default(), own: BTreeSet::new(), own_set: BTreeSet::new(), heard: BTreeMap::new(),
-            theirs: BTreeMap::new(), set: BTreeMap::new(), leaving: BTreeMap::new(), neigh: BTreeMap::new(), hold: BTreeSet::new(), news: vec![], told: None,
+            theirs: BTreeMap::new(), set: BTreeMap::new(), leaving: BTreeMap::new(), neigh: BTreeMap::new(), hold: BTreeSet::new(), served: BTreeSet::new(), news: vec![], told: None,
             filters, want: String::new(), written: None, applied: 0, failed: BTreeSet::new(), last: false,
         }
     }
@@ -229,8 +231,12 @@ impl Server {
             MlagNews::Ask { vlan, ip } => {
                 let m = &mut self.mlag;
                 let svis = m.svis.iter().filter(|s| *s.1 == vlan).map(|s| *s.0);
-                let found = svis.filter_map(|s| m.neigh.get(&(s, ip))).find(|n| n.2).copied();
-                m.news.extend(found.map(|(mac, router, fresh)| MlagNews::Neighbor { vlan, ip, mac, router, fresh }));
+                match svis.filter_map(|s| Some((s, *m.neigh.get(&(s, ip))?))).max_by_key(|n| n.1 .2) {
+                    Some((_, (mac, router, true))) => m.news.push(MlagNews::Neighbor { vlan, ip, mac, router, fresh: true }),
+                    // Ask it as well.
+                    Some((svi, (mac, ..))) => self.mlag_send(true, |m, seq| nl::hand_over_neigh(m, seq, svi, ip, mac, true)),
+                    None => {}
+                }
             }
             MlagNews::Host { .. } | MlagNews::Neighbor { .. } => {}
         }
@@ -315,6 +321,15 @@ impl Server {
         }
         let Some(mac) = n.mac.filter(|m| m[0] & 1 == 0) else { return };
         let filtering = self.net.links.get(&self.mlag.bridge).is_some_and(|b| b.vlan_filtering);
+        if add && !filtering && n.vlan != 0 && n.master == self.mlag.bridge && (n.notify || n.flags & nl::NTF_EXT_LEARNED != 0) {
+            // The kernel makes a copy of our entries for each VLAN of the port, although the
+            // bridge does not look at VLANs. Nobody would ever remove them.
+            if n.ifindex == self.mlag.peer || self.mlag.bonds.values().any(|b| b.0 == n.ifindex) {
+                let e = Fdb { port: n.ifindex, mac, vlan: n.vlan, vni: 0, sticky: false, to: FdbDest::Local };
+                self.mlag_send(false, |m, seq| nl::put_fdb(m, seq, false, &e, FdbIn::Both));
+            }
+            return;
+        }
         if !n.bridge || n.master != self.mlag.bridge || filtering != (n.vlan != 0) || n.state & libc::NUD_PERMANENT != 0 {
             return;
         }
@@ -394,6 +409,10 @@ impl Server {
         let m = &mut self.mlag;
         let Some(vlan) = m.svis.get(&n.ifindex).copied() else { return };
         let k = (n.ifindex, ip);
+        if add && n.state & libc::NUD_FAILED != 0 && !ip.is_multicast() {
+            // The answer may have gone to the other router.
+            m.news.push(MlagNews::Ask { vlan, ip });
+        }
         let Some(mac) = n.mac.filter(|_| add && n.state & ORDINARY != 0 && n.flags & nl::NTF_EXT_LEARNED == 0 && !ip.is_multicast()) else {
             m.neigh.remove(&k);
             return;
@@ -562,6 +581,8 @@ impl Server {
         let m = &self.mlag;
         let hold = s.bonds.iter().filter_map(|b| Some((b.hold, m.bonds.get(&b.id)?.0))).filter(|(h, i)| *h || !ready && m.hold.contains(i)).map(|b| b.1).collect();
         self.mlag.hold = hold;
+        let m = &mut self.mlag;
+        m.served.extend(m.bonds.values().map(|b| b.0).filter(|i| !m.hold.contains(i)));
     }
 
     /// A bond has a carrier as soon as one of its members has. The host may need a while longer
@@ -804,11 +825,12 @@ impl Server {
             if !closed.is_empty() {
                 let _ = writeln!(t, "  iifname \"{}\" oifname {{ {closed} }} drop", s.peer_link);
             }
-            let rule = format!("  oifname {{ {quiet} }} ether daddr & 01:00:00:00:00:00 == 01:00:00:00:00:00 drop\n");
+            let rule = format!("oifname {{ {quiet} }} ether daddr & 01:00:00:00:00:00 == 01:00:00:00:00:00 drop\n");
             if quiet.is_empty() {
                 t += " }\n}\n";
             } else {
-                let _ = write!(t, "{rule} }}\n chain own {{\n  type filter hook output priority 0;\n{rule} }}\n}}\n");
+                // What the other router sends has not gone out there.
+                let _ = write!(t, "  iifname != \"{}\" {rule} }}\n chain own {{\n  type filter hook output priority 0;\n  {rule} }}\n}}\n", s.peer_link);
             }
         }
         self.mlag.want = t.clone();
@@ -918,7 +940,12 @@ impl Server {
             self.hold_down(*i, false);
         }
         for i in want.difference(&old) {
-            self.hold_down(*i, true);
+            // One that somebody else has shut down is not ours to bring up again. At first it
+            // may have been a previous process.
+            let l = &self.net.links[i];
+            if l.up() || !self.mlag.served.contains(&l.master) {
+                self.hold_down(*i, true);
+            }
         }
     }
 }

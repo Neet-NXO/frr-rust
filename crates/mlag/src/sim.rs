@@ -325,6 +325,20 @@ fn peer_link_fails() {
     n.run(1000);
     assert_eq!((n.serve(), n.twice), ([true; 2], 0));
 
+    // Everything fails at once, and is repaired at once: nobody has to let hosts down.
+    let mut n = Net::new(BACKUP, BACKUP);
+    n.loss = 95;
+    n.run(5000);
+    (n.link, n.backup) = (false, false);
+    n.run(3000);
+    assert_eq!((n.verdicts(), n.serve()), ([Alone; 2], [true; 2]));
+    (n.link, n.backup) = (true, true);
+    for _ in 0..200 {
+        n.step();
+        assert_eq!(n.serve(), [true; 2]);
+    }
+    assert_eq!((n.verdicts(), n.twice), ([Together; 2], 0));
+
     // Without, both do. When the link is back, one is the primary again.
     let mut n = Net::new("", "");
     n.backups = false;

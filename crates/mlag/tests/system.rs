@@ -331,6 +331,7 @@ fn a_router_goes_and_comes_back() {
     let both = |h: &[Option<Host>; 2]| {
         let all = |t: &str| h.iter().all(|h| h.as_ref().is_some_and(|h| show(h).contains(t)));
         eventually("together", 30, || all("MLAG: together") && all("Bonds: in service") && n.ports() == 2);
+        eventually("filters", 10, || (0..2).all(|i| n.closed(i) && !n.quiet(i)));
     };
     both(&h);
     for i in [1, 0] {
@@ -353,13 +354,18 @@ fn a_router_goes_and_comes_back() {
         assert!(show(h[other].as_ref().unwrap()).contains("This router: primary"), "the one that was there stays the primary");
         once("both again", &s, &r, 0, || wait(500));
         // Without a word: all its cables go dead at once.
+        let cables = |state: &str| {
+            n.r[other].sh(&format!("ip link set bk0 {state}; ip link set peer0 {state}"));
+            n.host.ip(&format!("link set dev {} {state}", ["la", "lb"][i]));
+            n.o[i].ip(&format!("link set eth0 {state}"));
+        };
         once("a router dies", &s, &r, SLOW, || {
-            n.r[i].sh("ip link set bk0 down; ip link set peer0 down; ip link set e1 down; ip link set one0 down");
+            cables("down");
             eventually("alone", 20, || show(h[other].as_ref().unwrap()).contains("MLAG: alone"));
         });
-        assert!(n.up(other) && n.ports() == 1);
+        eventually("only the other one serves", 10, || n.up(other) && n.ports() == 1);
         once("it is there again", &s, &r, SLOW, || {
-            n.r[i].sh("ip link set bk0 up; ip link set peer0 up; ip link set e1 up; ip link set one0 up");
+            cables("up");
             both(&h);
         });
         once("both again", &s, &r, 0, || wait(500));
@@ -404,7 +410,9 @@ fn hosts_move() {
     for x in &n.r {
         x.sh("ip link set br0 type bridge ageing_time 300");
     }
-    eventually("forgotten", 60, || n.fdb(0, text).is_empty() && n.fdb(1, text).is_empty());
+    wait(20_000);
+    let left = n.fdb(0, text) + &n.fdb(1, text);
+    assert!(left.is_empty(), "{left}");
     assert!(!h[0].show("show mlag hosts").contains(text) && !h[1].show("show mlag hosts").contains(text));
 }
 
@@ -430,9 +438,21 @@ fn common_gateway() {
         for i in [0, 1] {
             n.r[i].sh("ip neigh flush all");
             wait(200);
-            n.r[i].try_sh(&format!("ping -c3 -W2 {a}")).unwrap_or_else(|e| panic!("{e}\n{}{}", n.r[0].ip("neigh"), n.r[1].ip("neigh")));
-            eventually("the other one has heard of it", 5, || n.r[1 - i].ip("neigh").lines().any(|l| l.starts_with(&format!("{a} ")) && l.contains("lladdr")));
+            // The answer to the ping itself may go to the other one, which is no use to anybody.
+            let _ = n.r[i].try_sh(&format!("ping -c5 -W1 {a}"));
+            let known = |x: &Ns| x.ip("neigh").lines().any(|l| l.starts_with(&format!("{a} ")) && l.contains("lladdr"));
+            assert!(known(&n.r[i]), "{a}\n{}{}", n.r[0].ip("neigh"), n.r[1].ip("neigh"));
+            eventually("the other one has heard of it", 5, || known(&n.r[1 - i]));
         }
+    }
+    // Each host reaches the gateway, through whichever router.
+    for x in [&n.host, &n.o[0], &n.o[1]] {
+        x.sh("ping -c3 -W2 10.0.0.254");
+    }
+    // It stays known, although both ask, and answers go to one of them only.
+    for _ in 0..8 {
+        wait(2000);
+        assert!(n.r.iter().all(|r| !r.ip("neigh show dev br0").contains("FAILED")), "{}{}", n.r[0].ip("neigh"), n.r[1].ip("neigh"));
     }
 }
 

@@ -112,7 +112,7 @@ pub enum MlagNews {
     Host { vlan: u16, mac: Mac, at: Option<(MlagPlace, u32)>, failed: bool },
     /// An IP neighbor. `fresh`: it has just answered.
     Neighbor { vlan: u16, ip: IpAddr, mac: Mac, router: bool, fresh: bool },
-    /// We are asking a neighbor whether it is still there. Has it answered you?
+    /// A neighbor is asked whether it is still there, or has not answered. Has it answered you?
     Ask { vlan: u16, ip: IpAddr },
 }
 
