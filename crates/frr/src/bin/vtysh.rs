@@ -26,7 +26,7 @@ Usage: vtysh [-s SOCKET] [-c COMMAND]... [-f FILE] [-b]
               Subsystem netconf /usr/bin/vtysh --netconf
 
 Without -c, -f or -b, commands are read from the terminal or standard input.
-`configure terminal` puts each statement into effect at once; `configure
+`configure` puts each statement into effect at once; `configure
 transaction` collects them for `commit`, and `show | compare` shows what is different.
 
 Tab completes, ? shows what can follow. On a terminal long output stops after 50

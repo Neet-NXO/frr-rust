@@ -129,7 +129,7 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 - `hostname` 同时修改系统的主机名和 `/etc/hostname`。
 - `show ip route` 不列出系统或管理员自己的路由，只在末尾提示数量；它们仍参与选路、下一跳解析和 `redistribute kernel`。用 `show ip route kernel` 或指定地址、前缀查看。
 - SNMP 只能读取。
-- `configure` 必须带上模式，单独输入会被拒绝。`configure terminal`（`conf t`）与 FRR 相同，每条语句立即生效；`configure transaction` 收集改动，`commit` 后生效。见 [修改配置](../crates/frr/README.md#修改配置)。
+- 除了 FRR 的 `configure terminal`，还有事务模式：`configure transaction` 收集改动，`commit` 后生效。见 [修改配置](../crates/frr/README.md#修改配置)。
 - 命令行默认分页，配置模式的 `show` 可以按层级查看，见 [frr 的说明](../crates/frr/README.md#查看配置与分页)。
 
 ### BGP

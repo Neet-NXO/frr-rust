@@ -17,8 +17,7 @@ pub const COMMANDS: &[Command] = {
     use Section::*;
     &[
         Command::exec("configure transaction", "Collect changes that take effect together with `commit`"),
-        Command::exec("configure immediately", "Change the configuration; each statement takes effect at once, without `commit`"),
-        Command::exec("configure terminal", "As `configure immediately`: the name that FRR has for it"),
+        Command::exec("configure [<immediately|terminal>]", "Change the configuration; each statement takes effect at once, without `commit`"),
         Command::exec("configuration load <merge|replace> FILE", "Add a file to the configuration, or make it the configuration"),
         Command::exec("configuration reload", "Make the startup configuration the running one, changing only what differs"),
         Command::exec("configuration check FILE", "Try a file out where it has no effect"),
@@ -471,10 +470,6 @@ impl Session {
             [c, "t"] if "configure".starts_with(c) => &[c, "terminal"],
             w => w,
         };
-        // Nobody should change something at once who meant to collect changes, or the other way round.
-        if matches!(w, [c] if c.len() > 3 && "configure".starts_with(c)) && self.level == Level::Enabled {
-            return Err("choose how: `configure transaction` collects changes for `commit`, `configure immediately` puts each statement into effect at once".into());
-        }
         let (line, owners) = match self.host.grammar.resolve(Section::Exec, w, false) {
             Match::Complete(l, o) => (l, o),
             m => {
@@ -508,11 +503,11 @@ impl Session {
         let w: Vec<&str> = line.split(' ').collect();
         let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
         match w[..] {
-            ["configure", how] => {
-                let collect = how == "transaction";
+            ["configure", ref how @ ..] => {
+                let collect = how == ["transaction"];
                 self.mode = if collect { Mode::Transaction } else { Mode::Config };
                 if self.interactive {
-                    out.write_all(if collect { b"Changes take effect with `commit`; `show | compare` shows them\n" } else { b"Each statement takes effect at once\n" })?;
+                    out.write_all(if collect { b"Changes take effect with `commit`; `show | compare` shows them\n" } else { b"Each statement takes effect at once; `configure transaction` collects them for `commit`\n" })?;
                 }
             }
             ["exit" | "quit"] => self.closed = true,

@@ -39,13 +39,10 @@ systemd 单元：`tools/frr.service`。
 
 ## 修改配置
 
-`configure` 必须带上模式：
-
 | 命令 | 模式 |
 |---|---|
+| `configure`、`configure terminal`（`conf t`）、`configure immediately` | 即时（默认，与 FRR 相同）：每条语句立即生效，不需要 `commit` |
 | `configure transaction` | 事务：改动先收集起来，`commit` 后一起生效，有一条失败就全部不生效。各用户的改动互不可见 |
-| `configure immediately` | 即时：每条语句立即生效，不需要 `commit` |
-| `configure terminal`、`conf t` | 与 `configure immediately` 相同，是 FRR 原有的写法 |
 
 事务模式的命令：
 

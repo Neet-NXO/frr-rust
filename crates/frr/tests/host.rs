@@ -296,12 +296,12 @@ fn reminders_before_going_back() {
 #[test]
 fn modes_of_configuration() {
     let mut t = Test::new(&["aa"]);
-    for c in ["configure", "conf", "config"] {
-        assert!(t.run(c).starts_with("% choose how: `configure transaction`"), "{c}");
-    }
-    assert!(!t.s.prompt().contains("config"));
     assert_eq!(t.run("configure private"), "% Unknown command: configure private\n");
-    assert_eq!(t.run("conf imm;bfd;aa value 1;do show run | i value;end"), " aa value 1\n");
+    // As in FRR, at once unless one asks for something else.
+    for c in ["configure", "conf t", "configure terminal", "conf imm"] {
+        assert_eq!(t.run(&format!("{c};bfd;aa value 1;do show run | i value;no aa value 1;end;show run | i value")), " aa value 1\n", "{c}");
+    }
+    t.run("configure;bfd;aa value 1;end");
     assert_eq!(t.run("conf tr;bfd;aa value 2;do show run | i value"), " aa value 1\n");
     // What is wrong with `commit` does not cost the changes.
     assert_eq!(t.run("commit confirmed 0;commit confirmed x;commit now").matches("% expected: commit").count(), 3);
@@ -311,7 +311,7 @@ fn modes_of_configuration() {
     assert_eq!(t.run("bfd;aa value 3;commit;commit;end"), "Confirmed: the last commit stays\n% no changes\n");
     // At a terminal it says which one it is, and repeats that something is to be confirmed.
     t.s.interactive = true;
-    assert_eq!(t.run("conf t;end"), "Each statement takes effect at once\n");
+    assert_eq!(t.run("conf t;end"), "Each statement takes effect at once; `configure transaction` collects them for `commit`\n");
     assert_eq!(t.run("conf tr;end"), "Changes take effect with `commit`; `show | compare` shows them\n");
     assert_eq!(t.s.reminder("bfd"), None);
     t.run("conf tr;bfd;aa value 4;commit confirmed 5");

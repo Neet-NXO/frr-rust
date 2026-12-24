@@ -128,7 +128,7 @@ r1# show ip bgp summary
 r1# write
 ```
 
-习惯 FRR 的写法也可以：`configure terminal`（`conf t`）与原来一样，每条语句立即生效。
+`configure`（`conf t`）仍与 FRR 一样，每条语句立即生效；`configure transaction` 才需要 `commit`。
 
 提交与回滚、`show`、分页、SNMP、NETCONF 等用法见 [`crates/frr`](crates/frr/README.md)。
 
