@@ -15,4 +15,5 @@ ldp-api = { path = "../ldp-api" }
 filter = { path = "../filter" }
 module-api = { path = "../module-api" }
 libc = "0.2"
+socket2 = "0.6"
 serde_json = { version = "1", features = ["preserve_order"] }

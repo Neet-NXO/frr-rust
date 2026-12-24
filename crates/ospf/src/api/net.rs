@@ -2,10 +2,11 @@
 //! client for other programs.
 
 use super::*;
+use socket2::{Domain, Socket, Type};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::time::Duration;
@@ -255,23 +256,11 @@ fn read_message(s: &mut TcpStream) -> io::Result<(u8, u32, Vec<u8>)> {
 
 /// Connect from a given port.
 fn connect_from(port: u16, to: SocketAddrV4) -> io::Result<TcpStream> {
-    let addr = |a: SocketAddrV4| libc::sockaddr_in {
-        sin_family: libc::AF_INET as _,
-        sin_port: a.port().to_be(),
-        sin_addr: libc::in_addr { s_addr: u32::from(*a.ip()).to_be() },
-        sin_zero: [0; 8],
-    };
-    let check = |r: i32| if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r) };
-    let size = size_of::<libc::sockaddr_in>() as u32;
-    // SAFETY: plain system calls, with addresses that outlive them; the descriptor is new.
-    unsafe {
-        let s = OwnedFd::from_raw_fd(check(libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0))?);
-        let on = 1i32;
-        check(libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, (&raw const on).cast(), 4))?;
-        check(libc::bind(s.as_raw_fd(), (&raw const *&addr(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))).cast(), size))?;
-        check(libc::connect(s.as_raw_fd(), (&raw const *&addr(to)).cast(), size))?;
-        Ok(s.into())
-    }
+    let s = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    s.set_reuse_address(true)?;
+    s.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())?;
+    s.connect(&to.into())?;
+    Ok(s.into())
 }
 
 impl Client {

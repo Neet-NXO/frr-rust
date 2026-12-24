@@ -5,9 +5,10 @@
 //! and listens.
 
 use super::*;
+use proto_rt::sock::setopt;
+use proto_rt::{SendOpt, Sock};
 use std::fmt::Write;
-use std::net::Ipv6Addr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::net::{IpAddr, Ipv6Addr, SocketAddrV6};
 
 /// If enabled by a protocol and not set by configuration.
 const FAST_INTERVAL: u32 = 10_000;
@@ -247,7 +248,7 @@ impl Server {
 /// An interface on which we advertise.
 struct Port {
     a: Advert,
-    sock: OwnedFd,
+    sock: Sock,
     count: u32,
     next: Instant,
     last: Option<Instant>,
@@ -255,40 +256,26 @@ struct Port {
     routers: HashMap<Ipv6Addr, (Option<Mac>, Option<Instant>)>,
 }
 
-fn open(a: &Advert) -> io::Result<OwnedFd> {
-    let check = |r: i32| if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r) };
-    unsafe {
-        let fd = OwnedFd::from_raw_fd(check(libc::socket(libc::AF_INET6, libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, libc::IPPROTO_ICMPV6))?);
-        let raw = fd.as_raw_fd();
-        let set = |level, name, v: *const libc::c_void, len: usize| check(libc::setsockopt(raw, level, name, v, len as u32));
-        let int = |name, v: i32| set(libc::IPPROTO_IPV6, name, &v as *const _ as *const _, 4);
-        set(libc::SOL_SOCKET, libc::SO_BINDTODEVICE, a.name.as_ptr() as *const _, a.name.len())?;
-        int(libc::IPV6_MULTICAST_HOPS, 255)?;
-        int(libc::IPV6_MULTICAST_LOOP, 0)?;
-        int(libc::IPV6_RECVHOPLIMIT, 1)?;
-        int(libc::IPV6_MULTICAST_IF, a.ifindex as i32)?;
-        // Let only solicitations and advertisements through; a set bit blocks.
-        let mut filter = [u32::MAX; 8];
-        for t in [133usize, 134] {
-            filter[t / 32] &= !(1 << (t % 32));
-        }
-        set(libc::IPPROTO_ICMPV6, 1, filter.as_ptr() as *const _, 32)?;
-        // All routers. Solicitations go there.
-        let m = libc::ipv6_mreq { ipv6mr_multiaddr: libc::in6_addr { s6_addr: Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2).octets() }, ipv6mr_interface: a.ifindex };
-        set(libc::IPPROTO_IPV6, libc::IPV6_ADD_MEMBERSHIP, &m as *const _ as *const _, std::mem::size_of_val(&m))?;
-        Ok(fd)
+fn open(a: &Advert) -> io::Result<Sock> {
+    let sock = Sock::raw(true, libc::IPPROTO_ICMPV6 as u8)?.device(&a.name)?.multicast_loop(false)?;
+    sock.socket().set_multicast_hops_v6(255)?;
+    sock.socket().set_multicast_if_v6(a.ifindex)?;
+    // Let only solicitations and advertisements through; a set bit blocks.
+    let mut filter = [u32::MAX; 8];
+    for t in [133usize, 134] {
+        filter[t / 32] &= !(1 << (t % 32));
     }
+    setopt(sock.fd(), libc::IPPROTO_ICMPV6, 1, &filter)?;
+    // All routers. Solicitations go there.
+    sock.join(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2).into(), a.ifindex)?;
+    Ok(sock)
 }
 
 impl Port {
     fn send(&mut self, packet: &[u8]) {
         let t = now();
-        let mut to: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-        to.sin6_family = libc::AF_INET6 as u16;
-        to.sin6_addr.s6_addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1).octets();
-        to.sin6_scope_id = self.a.ifindex;
-        let r = unsafe { libc::sendto(self.sock.as_raw_fd(), packet.as_ptr() as *const _, packet.len(), 0, &to as *const _ as *const _, 28) };
-        if r < 0 {
+        let to = SocketAddrV6::new(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1), 0, 0, self.a.ifindex);
+        if self.sock.send(packet, to.into(), SendOpt::default()).is_err() {
             // The address may still be tentative.
             self.next = t + INITIAL_DELAY;
             return;
@@ -310,32 +297,10 @@ impl Port {
     /// One packet. `None`: no more; `Some(None)`: not a valid one.
     #[allow(clippy::type_complexity)]
     fn receive(&self, buf: &mut [u8]) -> Option<Option<(Ipv6Addr, usize)>> {
-        unsafe {
-            let mut from: libc::sockaddr_in6 = std::mem::zeroed();
-            let mut iov = libc::iovec { iov_base: buf.as_mut_ptr() as *mut _, iov_len: buf.len() };
-            let mut control = [0u64; 16];
-            let mut m: libc::msghdr = std::mem::zeroed();
-            m.msg_name = &mut from as *mut _ as *mut _;
-            m.msg_namelen = 28;
-            m.msg_iov = &mut iov;
-            m.msg_iovlen = 1;
-            m.msg_control = control.as_mut_ptr() as *mut _;
-            m.msg_controllen = std::mem::size_of_val(&control) as _;
-            let n = libc::recvmsg(self.sock.as_raw_fd(), &mut m, 0);
-            if n < 0 {
-                return None;
-            }
-            let mut hops = 0;
-            let mut c = libc::CMSG_FIRSTHDR(&m);
-            while !c.is_null() {
-                if ((*c).cmsg_level, (*c).cmsg_type) == (libc::IPPROTO_IPV6, libc::IPV6_HOPLIMIT) {
-                    hops = std::ptr::read_unaligned(libc::CMSG_DATA(c) as *const i32);
-                }
-                c = libc::CMSG_NXTHDR(&m, c);
-            }
-            // Anything else has come through a router.
-            Some((hops == 255 && n >= 8 && buf[1] == 0).then(|| (Ipv6Addr::from(from.sin6_addr.s6_addr), n as usize)))
-        }
+        let m = self.sock.recv(buf).ok()??;
+        let IpAddr::V6(from) = m.src.ip() else { return Some(None) };
+        // Anything else has come through a router.
+        Some((m.ttl == Some(255) && m.len >= 8 && buf[1] == 0).then_some((from, m.len)))
     }
 
     fn read(&mut self, buf: &mut [u8], found: &mut Vec<Heard>) {
@@ -384,7 +349,7 @@ fn run(rx: Receiver<Order>, waker: Arc<Waker>, found: impl Fn(Heard) -> bool) {
     let mut buf = vec![0u8; 2048];
     loop {
         let mut fds = vec![libc::pollfd { fd: waker.fd, events: libc::POLLIN, revents: 0 }];
-        fds.extend(ports.iter().map(|p| libc::pollfd { fd: p.sock.as_raw_fd(), events: libc::POLLIN, revents: 0 }));
+        fds.extend(ports.iter().map(|p| libc::pollfd { fd: p.sock.fd(), events: libc::POLLIN, revents: 0 }));
         let t = now();
         let wake = ports.iter().flat_map(|p| p.routers.values().filter_map(|r| r.1).chain([p.next])).min();
         let ms = wake.map_or(-1, |w| w.saturating_duration_since(t).as_millis().min(3_600_000) as i32 + 1);
