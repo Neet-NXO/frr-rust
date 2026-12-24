@@ -107,6 +107,7 @@ exit
             .any(|l| l.contains("10.0.0.2") && l.contains(" up"))
     };
     // Without labels in the kernel there is no LDP either.
+    eventually("the command line", 20, || a.show("show version").contains("frr-rust"));
     let labels = !a.show("show version").contains("MPLS (");
     let ldp = || !labels || a.show("show mpls ldp neighbor").contains("OPERATIONAL");
     let route = || a.ns.sh("ip route show 2.2.2.2").contains("eth0");
