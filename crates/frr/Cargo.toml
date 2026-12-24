@@ -30,6 +30,8 @@ rip = { path = "../rip" }
 ospf = { path = "../ospf" }
 isis = { path = "../isis" }
 vrrp = { path = "../vrrp" }
+mlag = { path = "../mlag" }
+mlag-api = { path = "../mlag-api" }
 frr-pim = { path = "../frr-pim" }
 nhrp = { path = "../nhrp" }
 eigrp = { path = "../eigrp" }

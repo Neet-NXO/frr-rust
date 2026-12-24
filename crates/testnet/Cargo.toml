@@ -14,3 +14,4 @@ rustix = { version = "1", features = ["process", "thread"] }
 module-api = { path = "../module-api" }
 rib-api = { path = "../rib-api" }
 zebra = { path = "../zebra" }
+proto-rt = { path = "../proto-rt" }

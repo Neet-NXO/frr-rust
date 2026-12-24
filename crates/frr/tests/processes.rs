@@ -448,7 +448,9 @@ fn processes_on_demand() {
     let state = |n: &str| t.run(&format!("show modules | include ^{n}"));
     let up = |n: &str| t.pid(n) > 0;
     let ends = |n: &str| eventually("the end of a process", || state(n).contains("not in use"));
-    assert!(state("dd").contains("not in use") && !up("dd") && t.log().contains("ready"));
+    // It answers a moment before it says so.
+    eventually("ready", || t.log().contains("ready"));
+    assert!(state("dd").contains("not in use") && !up("dd"));
     assert_eq!(t.run("module restart dd;dd state json;dd state"), "% dd is not in use: nothing is configured for it\n{}\n% dd is not configured\n");
     // It learns what was there before it, and is there when the statement is done.
     assert_eq!(t.run("conf t;ip prefix-list P seq 5 permit any;bfd;dd run"), "");
@@ -475,7 +477,9 @@ fn processes_on_demand() {
     // Without `dd run` the rest is only kept. A mistake is noticed all the same.
     assert_eq!(t.run("conf t;bfd;dd keep;no dd run"), "");
     ends("dd");
-    assert!(!alive(dd) && t.conf().contains(" dd keep\n"));
+    // It is told to end after it has been taken for ended.
+    eventually("its process has gone", || !alive(dd));
+    assert!(t.conf().contains(" dd keep\n"), "{}", t.conf());
     assert!(!t.log().contains("the process of dd ended (signal: 15"), "{}", t.log());
     assert_eq!(t.run("conf t;bfd;dd refuse"), "% refused\n");
     assert!(up("dd"));

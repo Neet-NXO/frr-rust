@@ -13,6 +13,7 @@ mod filter;
 mod mpls;
 mod flow;
 mod maps;
+mod mlag;
 mod owned;
 pub mod pbr;
 mod ra;
@@ -135,6 +136,8 @@ enum Cmd {
     Hold(Proto, Duration),
     Sweep(Proto),
     Router(ra::Heard),
+    MlagPeer(MlagPeer),
+    MlagFiltered(String, Option<String>),
     Filters(Box<::filter::Filters>),
     Bfd(Option<Arc<dyn bfd_api::Bfd>>),
     BfdEvent(bfd_api::BfdEvent),
@@ -159,6 +162,7 @@ enum Set {
     Sid(Ipv6Addr, Option<SidAction>),
     Flows(u32, Option<Vec<FlowRule>>),
     Advertise(u32, Option<()>),
+    Mlag(Option<Box<MlagSetup>>),
 }
 
 #[derive(Default)]
@@ -173,6 +177,7 @@ struct Owners {
     sids: Owned<Ipv6Addr, (Proto, SidAction)>,
     flows: Owned<u32, Vec<FlowRule>>,
     adv: Owned<u32, ()>,
+    mlag: Owned<(), MlagSetup>,
 }
 
 /// What a protocol left behind for its next connection.
@@ -335,6 +340,12 @@ impl RibClient for Client {
     fn set_advertise(&self, ifindex: u32, on: bool) -> Result<(), RibClosed> {
         self.set(Set::Advertise(ifindex, on.then_some(())))
     }
+    fn set_mlag(&self, s: Option<MlagSetup>) -> Result<(), RibClosed> {
+        self.set(Set::Mlag(s.map(Box::new)))
+    }
+    fn mlag_peer(&self, p: MlagPeer) -> Result<(), RibClosed> {
+        self.h.send(Cmd::MlagPeer(p))
+    }
 }
 impl Client {
     fn set(&self, s: Set) -> Result<(), RibClosed> {
@@ -465,6 +476,9 @@ struct Server {
     /// Interfaces that are shut down only because a protocol wants it.
     /// With their IPv6 addresses, which the kernel deletes then.
     held_down: BTreeMap<u32, Vec<Addr>>,
+    /// Members of bonds that are to be down.
+    held_members: BTreeSet<u32>,
+    mlag: mlag::Mlag,
     /// Static label switched paths as last set.
     lsps: BTreeMap<u32, Vec<NextHop>>,
     /// The kernel accepts labels below this.
@@ -529,7 +543,11 @@ impl Server {
         // Must not keep the queue alive, or a lost RIB would not be noticed.
         let (h, h2) = (handle.clone(), handle);
         let start = opt.on_thread_start.clone();
-        let filters = filter::Filters::new(start.clone());
+        let filters = filter::Filters::new(&filter::TABLES, start.clone(), None);
+        let h3 = h2.clone();
+        let mlag = mlag::Mlag::new(filter::Filters::new(&[mlag::TABLE], start.clone(), Some(Box::new(move |text, error| {
+            let _ = h3.send(Cmd::MlagFiltered(text, error));
+        }))));
         let tap = Tap::default();
         ctl.tap = Some(tap.clone());
         let t = tap.clone();
@@ -546,7 +564,7 @@ impl Server {
             net: Net::default(), net_dirty: true, conf: Config::default(), ifs: HashMap::new(), vrf_gone: HashMap::new(), speeds: HashMap::new(),
             rib: Rib::new(range), connected: HashSet::new(), statics: Default::default(), routing: Default::default(),
             foreign: HashMap::new(), foreign_nh: HashMap::new(), touched: vec![],
-            clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), held_down: BTreeMap::new(), lsps: BTreeMap::new(), label_room: 0, holds: BTreeMap::new(), evpn: Default::default(), srv6: Default::default(), tuning: Default::default(), pbr: Default::default(), ra: Default::default(), no_mpls: false, handle: h2, tap, export: None, filters_dirty: false, filters, sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
+            clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), held_down: BTreeMap::new(), held_members: BTreeSet::new(), mlag, lsps: BTreeMap::new(), label_room: 0, holds: BTreeMap::new(), evpn: Default::default(), srv6: Default::default(), tuning: Default::default(), pbr: Default::default(), ra: Default::default(), no_mpls: false, handle: h2, tap, export: None, filters_dirty: false, filters, sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
             resync_at: None, foreign_audit_at: None, retry_at: None, retry_delay: RETRY, sweep_at: None,
             old_range: 1 - range, since_trim: 0,
         };
@@ -632,6 +650,7 @@ impl Server {
                 let t = self.evpn_filters() + &self.flow_filters() + &self.pbr_filters();
                 self.filters.set(t);
             }
+            self.mlag_flush();
             self.feed();
         }
     }
@@ -640,7 +659,7 @@ impl Server {
         let t = now();
         let soon = self.ifs.values().any(|i| !i.missing.is_empty() || i.gone.is_some()) || !self.vrf_gone.is_empty();
         let hold = self.holds.values().map(|h| h.until).min();
-        [self.resync_at, self.foreign_audit_at, self.retry_at, self.sweep_at, self.statics.bfd.next(), self.evpn_next(), self.tuning.next(), self.rib.next_death(), hold, soon.then(|| t + GRACE / 2)]
+        [self.resync_at, self.foreign_audit_at, self.retry_at, self.sweep_at, self.statics.bfd.next(), self.evpn_next(), self.mlag.next(), self.tuning.next(), self.rib.next_death(), hold, soon.then(|| t + GRACE / 2)]
             .into_iter()
             .flatten()
             .min()
@@ -704,6 +723,7 @@ impl Server {
         over.into_iter().for_each(|p| self.end_hold(p));
         self.bfd_timer(t);
         self.evpn_timers(t);
+        self.mlag_timers(t);
         self.tuning_timer(t);
         if due(self.foreign_audit_at) {
             self.foreign_audit_at = None;
@@ -765,6 +785,7 @@ impl Server {
             self.sweep_srv6(true);
             self.sweep_rules(true);
             self.filters.stop();
+            self.mlag_stop();
             // Only what comes from the configuration, see `RibClient::set_protodown`.
             for i in self.own.protodown.purge(|o| o.0 == Proto::Static) {
                 self.apply_protodown(i);
@@ -875,6 +896,8 @@ impl Server {
                 (c.sink)(RibEvent::Labels { start, size });
             }
             Cmd::Router(r) => self.on_router(r),
+            Cmd::MlagPeer(p) => self.mlag_peer(p),
+            Cmd::MlagFiltered(text, error) => self.mlag_filtered(text, error),
             Cmd::Filters(f) => self.set_routing_filters(*f),
             Cmd::Bfd(b) => self.set_bfd(b),
             Cmd::BfdEvent(e) => self.on_bfd(e),
@@ -919,9 +942,13 @@ impl Server {
             } else if self.own.fecs.set(who, &p, l) {
                 self.apply_fec(p);
             },
-            Set::Policy(k, path) => if self.own.policies.set(who, &k, path) {
-                self.apply_policy(k);
-            },
+            // Also the same one again: a process that has restarted waits to hear whether it can be used.
+            Set::Policy(k, path) => {
+                let again = path.is_some();
+                if self.own.policies.set(who, &k, path) || again {
+                    self.apply_policy(k);
+                }
+            }
             // A protocol may release what was set before this process started.
             Set::Protodown(i, on) => if self.own.protodown.set(who, &i, on) || on.is_none() && proto != Proto::Static {
                 self.apply_protodown(i);
@@ -946,6 +973,9 @@ impl Server {
             }
             Set::Flows(vrf, r) => self.net_dirty |= self.own.flows.set(who, &vrf, r),
             Set::Sid(s, a) => self.net_dirty |= self.own.sids.set(who, &s, a.map(|a| (proto, a))),
+            Set::Mlag(m) => if self.own.mlag.set(who, &(), m.as_deref().cloned()) || m.is_none() {
+                self.mlag_setup(m.map(|m| *m), true);
+            },
             Set::EsDf(e, df) => self.filters_dirty |= self.own.es_df.set(who, &e, df),
         }
     }
@@ -957,7 +987,13 @@ impl Server {
         self.rib.set_policy(k.0, k.1, self.own.policies.get(&k).cloned());
     }
     fn apply_protodown(&mut self, i: u32) {
-        let down = self.own.protodown.get(&i).is_some();
+        if self.net.links.get(&i).is_some_and(|l| l.kind == "bond") {
+            return self.sync_held_bonds();
+        }
+        self.hold_down(i, self.own.protodown.get(&i).is_some());
+    }
+
+    fn hold_down(&mut self, i: u32, down: bool) {
         let Some(l) = self.net.links.get(&i) else {
             self.held_down.remove(&i);
             return;
@@ -1013,6 +1049,9 @@ impl Server {
         self.net_dirty |= !self.own.flows.purge(doomed).is_empty();
         self.net_dirty |= !self.own.adv.purge(doomed).is_empty();
         self.filters_dirty |= !self.own.es_df.purge(doomed).is_empty();
+        if !self.own.mlag.purge(doomed).is_empty() {
+            self.mlag_setup(None, false);
+        }
     }
 
     /// The time to come back after a restart is over.
@@ -1036,6 +1075,7 @@ impl Server {
         let locators = c.sub.locators && !old.locators;
         let static_sids = c.sub.static_sids && !old.static_sids;
         let evpn = c.sub.evpn && !old.evpn;
+        let mlag = c.sub.mlag && !old.mlag;
         if c.sub.multicast_table && !old.multicast_table {
             (c.sink)(RibEvent::MulticastTable(self.statics.multicast));
         }
@@ -1056,6 +1096,9 @@ impl Server {
         self.update_redistribution();
         if evpn {
             self.evpn_subscribe(id);
+        }
+        if mlag {
+            self.mlag_subscribe();
         }
         if locators {
             self.locators_subscribe(id);
@@ -1594,7 +1637,10 @@ impl Server {
             self.read_table(v, table);
         }
 
-        let mut topo = Topology { l3vnis: self.sync_evpn(), ..Default::default() };
+        let l3vnis = self.sync_evpn();
+        self.sync_mlag();
+        self.sync_held_bonds();
+        let mut topo = Topology { l3vnis, ..Default::default() };
         let mut connected = HashSet::new();
         for l in self.net.links.values() {
             let vrf = self.net.vrf_of(l);
@@ -2598,7 +2644,7 @@ enum Event {
 fn parse_event(m: &Msg, our_pid: u32) -> Option<Event> {
     let ours = m.pid == our_pid;
     Some(match m.ty {
-        libc::RTM_NEWNEIGH | libc::RTM_DELNEIGH => Event::Neigh(parse_neigh(m.body)?, m.ty == libc::RTM_NEWNEIGH),
+        libc::RTM_NEWNEIGH | libc::RTM_DELNEIGH => Event::Neigh(KNeigh { ours, ..parse_neigh(m.body)? }, m.ty == libc::RTM_NEWNEIGH),
         libc::RTM_DELRULE => parse_rule(m.body).map(|_| Event::Rule)?,
         libc::RTM_NEWLINK if m.body.first() == Some(&(libc::AF_BRIDGE as u8)) => Event::PortVlans,
         libc::RTM_NEWLINK => Event::Link(parse_link(m.body)?),

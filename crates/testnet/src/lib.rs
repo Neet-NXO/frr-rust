@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod pair;
+
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
 /// A network namespace, deleted when dropped.
@@ -62,6 +64,12 @@ pub fn has_frr() -> bool {
         frr_prefix().join("sbin/zebra").exists(),
         "FRR in $FRR_PREFIX",
     )
+}
+
+/// In a machine without hardware support, which can take ten times as long as a real one
+/// (tools/vmroot.sh sets this). What has to be quick may then be slower.
+pub fn slow() -> bool {
+    std::env::var_os("FRR_TEST_SLOW").is_some_and(|v| !v.is_empty())
 }
 
 pub fn have(what: &str, ok: bool) -> bool {

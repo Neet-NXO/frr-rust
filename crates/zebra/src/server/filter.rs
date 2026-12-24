@@ -5,8 +5,13 @@ use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Sender};
 
-#[derive(Default)]
+type Done = Box<dyn Fn(String, Option<String>) + Send>;
+
 pub struct Filters {
+    /// All tables that this one may create: family and name.
+    names: &'static [&'static str],
+    /// Called with what has been written, and why it, or a rule of it, could not be.
+    done: Option<Done>,
     tx: Option<Sender<String>>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// What was asked for last.
@@ -14,8 +19,8 @@ pub struct Filters {
     pub on_start: super::ThreadStart,
 }
 
-/// All tables that this program may create: family and name.
-const TABLES: [&str; 4] = ["inet frr_evpn", "bridge frr_evpn", "inet frr_flowspec", "inet frr_pbr"];
+/// Those that follow from the state of the server.
+pub const TABLES: [&str; 4] = ["inet frr_evpn", "bridge frr_evpn", "inet frr_flowspec", "inet frr_pbr"];
 
 /// The rule that an error message is about: its line in the text, from 0.
 fn culprit(text: &str, error: &str) -> Option<usize> {
@@ -26,15 +31,18 @@ fn culprit(text: &str, error: &str) -> Option<usize> {
 }
 
 /// `old`: what is there now, as far as known. Older kernels cannot do all that rules can
-/// say. One that they refuse must not take the others along.
-fn apply(tables: &str, old: &str) -> io::Result<()> {
+/// say. One that they refuse must not take the others along; it is what this returns.
+fn apply(names: &[&str], tables: &str, old: &str) -> io::Result<Option<String>> {
     let mut left = tables.to_string();
+    let mut refused = None;
     for _ in 0..100 {
-        let (text, Err(e)) = write(&left, old) else { return Ok(()) };
+        let text = replacement(names, &left, old);
+        let Err(e) = run(&text) else { return Ok(refused) };
         let error = e.to_string();
         let Some(n) = culprit(&text, &error) else { return Err(e) };
-        let bad = text.lines().nth(n).unwrap_or("");
-        crate::log!("packet filters: the kernel refuses a rule, which has no effect: {} ({error})", bad.trim());
+        let bad = text.lines().nth(n).unwrap_or("").trim();
+        crate::log!("packet filters: the kernel refuses a rule, which has no effect: {bad} ({error})");
+        refused.get_or_insert(format!("the kernel refuses a rule: {error}"));
         // Before the tables there are lines for the old ones.
         let before = text.lines().count() - left.lines().count();
         left = left.lines().enumerate().filter(|(i, _)| i + before != n).flat_map(|(_, l)| [l, "\n"]).collect();
@@ -42,18 +50,12 @@ fn apply(tables: &str, old: &str) -> io::Result<()> {
     Err(io::Error::other("too many rules that the kernel does not know"))
 }
 
-fn write(tables: &str, old: &str) -> (String, io::Result<()>) {
-    let text = replacement(tables, old);
-    let r = run(&text);
-    (text, r)
-}
-
-fn replacement(tables: &str, old: &str) -> String {
+fn replacement(names: &[&str], tables: &str, old: &str) -> String {
     // Declaring a table first makes it safe to delete it. All of this is one
     // transaction.
     let mut text = String::new();
     // Not all kernels know all families, so leave the others alone.
-    for t in TABLES.iter().filter(|t| tables.contains(*t) || old.contains(*t)) {
+    for t in names.iter().filter(|t| tables.contains(*t) || old.contains(*t)) {
         text += &format!("table {t}\ndelete table {t}\n");
     }
     text + tables
@@ -70,8 +72,8 @@ fn run(text: &str) -> io::Result<()> {
 }
 
 impl Filters {
-    pub fn new(on_start: super::ThreadStart) -> Filters {
-        Filters { on_start, ..Default::default() }
+    pub fn new(names: &'static [&'static str], on_start: super::ThreadStart, done: Option<Done>) -> Filters {
+        Filters { names, done, tx: None, thread: None, last: String::new(), on_start }
     }
 
     /// To be called first: replaces the tables of a previous run.
@@ -91,7 +93,7 @@ impl Filters {
         self.last = tables.clone();
         if self.tx.is_none() {
             let (tx, rx) = channel::<String>();
-            let start = self.on_start.clone();
+            let (start, names, done) = (self.on_start.clone(), self.names, self.done.take());
             let t = std::thread::Builder::new().name("filters".into()).spawn(move || {
                 (start.0)();
                 let mut old = Command::new("nft").args(["list", "tables"]).output().map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).into_owned());
@@ -99,11 +101,21 @@ impl Filters {
                     while let Ok(newer) = rx.try_recv() {
                         t = newer;
                     }
-                    if TABLES.iter().any(|n| t.contains(n) || old.contains(n)) {
-                        match apply(&t, &old) {
-                            Ok(()) => old = t,
-                            Err(e) => crate::log!("packet filters: {e}"),
+                    let mut error = None;
+                    if names.iter().any(|n| t.contains(n) || old.contains(n)) {
+                        match apply(names, &t, &old) {
+                            Ok(refused) => {
+                                old = t.clone();
+                                error = refused;
+                            }
+                            Err(e) => {
+                                crate::log!("packet filters: {e}");
+                                error = Some(e.to_string());
+                            }
                         }
+                    }
+                    if let Some(f) = &done {
+                        f(t, error);
                     }
                 }
             });

@@ -380,6 +380,25 @@ impl NlSock {
         }
     }
 
+    /// Ask for one object.
+    pub fn get(&mut self, ty: u16, body: &[u8], mut each: impl FnMut(Msg)) -> io::Result<()> {
+        let seq = self.next_seq();
+        let mut m = MsgBuf::new();
+        m.begin(ty, NLM_F_ACK, seq, body);
+        m.end();
+        self.send(&m.buf)?;
+        loop {
+            let b = self.recv(true)?.unwrap_or(&[]);
+            for r in Msgs(b).filter(|r| r.seq == seq) {
+                match (r.ty, error_of(&r)) {
+                    (NLMSG_ERROR, 0) => return Ok(()),
+                    (NLMSG_ERROR, e) => return Err(io::Error::from_raw_os_error(e)),
+                    _ => each(r),
+                }
+            }
+        }
+    }
+
     /// Run a dump, calling `each` for every object. If the kernel's tables
     /// changed underneath, some objects may be missing: `Ok(false)`.
     pub fn dump(&mut self, ty: u16, body: &[u8], attrs: impl FnOnce(&mut MsgBuf), mut each: impl FnMut(Msg)) -> io::Result<bool> {
@@ -605,6 +624,24 @@ pub fn put_neigh(m: &mut MsgBuf, seq: u32, add: bool, ifindex: u32, ip: IpAddr, 
     m.end();
 }
 
+/// Have the kernel ask for a neighbor that it does not know, as if there were a packet for it.
+pub fn seek_neigh(m: &mut MsgBuf, seq: u32, ifindex: u32, ip: IpAddr) {
+    const NTF_USE: u8 = 0x01;
+    m.begin(libc::RTM_NEWNEIGH, NLM_F_CREATE, seq, &ndmsg(af(ip.is_ipv6()), ifindex, 0, NTF_USE));
+    m.ip(libc::NDA_DST, ip);
+    m.end();
+}
+
+/// A neighbor that the kernel looks after like one it has found itself. One that is not
+/// `fresh` is only added if there is none yet.
+pub fn put_ordinary_neigh(m: &mut MsgBuf, seq: u32, ifindex: u32, ip: IpAddr, mac: Mac, router: bool, fresh: bool) {
+    let (state, f) = if fresh { (libc::NUD_REACHABLE, NLM_F_REPLACE) } else { (libc::NUD_STALE, NLM_F_EXCL) };
+    m.begin(libc::RTM_NEWNEIGH, NLM_F_CREATE | f, seq, &ndmsg(af(ip.is_ipv6()), ifindex, state, if router { NTF_ROUTER } else { 0 }));
+    m.ip(libc::NDA_DST, ip);
+    m.attr(libc::NDA_LLADDR, &mac);
+    m.end();
+}
+
 /// Hand a neighbor back to the kernel, which checks it at its next use, or right now.
 pub fn hand_over_neigh(m: &mut MsgBuf, seq: u32, ifindex: u32, ip: IpAddr, mac: Mac, now: bool) {
     let state = if now { libc::NUD_PROBE } else { libc::NUD_STALE };
@@ -681,6 +718,29 @@ pub fn put_fdb(m: &mut MsgBuf, seq: u32, add: bool, e: &Fdb, place: FdbIn) {
     }
     if e.vni != 0 && place != FdbIn::Bridge {
         m.u32(NDA_SRC_VNI, e.vni);
+    }
+    m.end();
+}
+
+/// A MAC address that ages like one that the bridge has learned, also if it was another kind
+/// of entry before.
+pub fn put_ordinary_fdb(m: &mut MsgBuf, seq: u32, port: u32, mac: Mac, vlan: u16) {
+    m.begin(libc::RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE, seq, &ndmsg(libc::AF_BRIDGE as u8, port, libc::NUD_REACHABLE, NTF_MASTER));
+    m.attr(libc::NDA_LLADDR, &mac);
+    m.nest(NDA_FDB_EXT_ATTRS | NLA_F_NESTED, |m| m.attr(NFEA_ACTIVITY_NOTIFY, &[0]));
+    if vlan != 0 {
+        m.attr(libc::NDA_VLAN, &vlan.to_ne_bytes());
+    }
+    m.end();
+}
+
+/// A MAC address of this host itself, besides that of the bridge.
+pub fn put_own_fdb(m: &mut MsgBuf, seq: u32, add: bool, bridge: u32, mac: Mac, vlan: u16) {
+    let (ty, f) = if add { (libc::RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE) } else { (libc::RTM_DELNEIGH, 0) };
+    m.begin(ty, f, seq, &ndmsg(libc::AF_BRIDGE as u8, bridge, libc::NUD_PERMANENT, NTF_SELF));
+    m.attr(libc::NDA_LLADDR, &mac);
+    if vlan != 0 {
+        m.attr(libc::NDA_VLAN, &vlan.to_ne_bytes());
     }
     m.end();
 }

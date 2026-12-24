@@ -85,6 +85,7 @@ pub const SECTIONS: &[Command] = {
         c(Top, "l2vpn NAME type vpls", "Layer 2 VPN"),
         c(Top, "rpki", "RPKI"),
         c(Top, "bfd", "BFD"),
+        c(Top, "mlag", "Serve hosts with one bond to this router and another one (MLAG)"),
         c(Top, "segment-routing", "Segment routing"),
         c(Interface, "link-params", "Traffic engineering parameters"),
         c(Vrf, "rpki", "RPKI in this VRF"),

@@ -1409,7 +1409,7 @@ fn mlag_pair() {
     set(&mut n, told(Role::Secondary, false, false), told(Role::Primary, false, false));
     assert_eq!(on(&mut n), 1);
     far(&mut n, 1);
-    // No daemon any more, or no such link.
+    // No pair any more, or no such link.
     set(&mut n, told(Role::Primary, true, true), told(Role::Secondary, true, true));
     assert_eq!(on(&mut n), 0);
     set(&mut n, None, None);
@@ -1439,7 +1439,7 @@ fn mlag_shared_vxlan_endpoint() {
     let (lo, link, term) = (vif(LO), vif(1), vif(500));
     let mfc = |n: &Net, s: IpAddr| n.r[0].k.borrow().mfc.get(&(s, g)).map(|m| (m.iif, m.oifs));
     assert_eq!(mfc(&n, vtep).unwrap().0, lo);
-    // Without a daemon, by configuration: a copy to the other router, whose copies come
+    // Without MLAG, by configuration: a copy to the other router, whose copies come
     // the same way; Registers from an address of our own.
     let conf = |n: &mut Net, addr: Option<&str>| {
         let mut c = n.r[0].e.conf.clone();
@@ -1456,8 +1456,8 @@ fn mlag_shared_vxlan_endpoint() {
     assert_eq!(conf(&mut n, Some("10.0.2.1")), [ip("10.0.2.1")]);
     assert_eq!(mfc(&n, vtep).map(|(i, o)| (i, o & (bit(link) | bit(REG_VIF) | bit(term)))), Some((link, bit(link))));
     assert!(conf(&mut n, Some("0.0.0.0")).is_empty());
-    // What the daemon says counts more. Only one of the two takes packets off the tunnel.
-    let pair = |role| Some(Pair { role, peer: true, peer_frr: true, peerlink: "eth1".into(), local: Some(ip("10.0.1.1")) });
+    // What MLAG says counts more. Only one of the two takes packets off the tunnel.
+    let pair = |role| Some(Pair { role, peer: true, peer_frr: true, peerlink: "eth1".into(), shared: true, local: Some(ip("10.0.1.1")), others: vec![] });
     n.r[0].e.mlag_pair(pair(Role::Secondary));
     n.r[0].e.mlag_peer(ip("0.0.0.0"), g, Some(2));
     n.r[0].e.settle();

@@ -79,9 +79,17 @@ fn rip_ldp_and_bfd() {
     let start = |ns: Ns, r: u8| {
         ns.sh(&format!("ip addr add {r}.{r}.{r}.{r}/32 dev lo"));
         let mpls = if has_mpls() { " mpls enable\n" } else { "" };
+        // The new process has to be there before the neighbor misses the old one.
+        let times = if slow() { 20 } else { 3 };
         let conf = format!(
-            "interface eth0
+            "bfd
+ profile P
+  detect-multiplier {times}
+ exit
+exit
+interface eth0
 {mpls} ip rip bfd
+ ip rip bfd profile P
 exit
 router rip
  network 10.0.0.0/8
@@ -142,7 +150,7 @@ exit
         eventually(name, 40, || bfd() && ldp() && route());
         if name == "bfd" {
             // Longer than the detection time.
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_secs(if slow() { 8 } else { 2 }));
             assert_eq!(events(), seen, "the neighbor has noticed");
         }
     }
@@ -202,4 +210,78 @@ bfd\n peer 10.0.0.1 interface eth0\n{slow} exit\n peer 10.0.1.1 local-address 10
     assert_eq!(part(&t, "Session down events: 0").len(), 2, "{t}");
     let log = std::fs::read_to_string(a.dir.join("log")).unwrap();
     assert!(log.contains("going on with 2 sessions"), "{log}");
+}
+
+/// The same with IPv6, in a VRF, over several hops, with echo packets and without a
+/// session on the other side (SBFD). The VRF has the same addresses as the rest.
+#[test]
+fn every_kind_of_bfd_session_goes_on() {
+    if !available() || !has_ipv6() || !have("VRFs", sh("ip link add frrtprobe type vrf table 77 && ip link del frrtprobe").is_ok()) {
+        return;
+    }
+    let ns = [Ns::new("a"), Ns::new("b")];
+    link((&ns[0], "eth0", "10.0.0.1/24"), (&ns[1], "eth0", "10.0.0.2/24"));
+    for n in &ns {
+        n.sh("ip link add RED type vrf table 10; ip link set RED up");
+    }
+    link((&ns[0], "red0", "10.0.0.1/24"), (&ns[1], "red0", "10.0.0.2/24"));
+    for (n, r) in ns.iter().zip([1, 2]) {
+        // An interface loses its IPv6 addresses when it moves to a VRF.
+        n.sh(&format!("ip link set red0 master RED; for i in eth0 red0; do ip addr add 2001:db8::{r}/64 dev $i nodad; done"));
+        n.sh(&format!("ip addr add 2001:db8:ff::{r}/128 dev lo nodad; ip route add 2001:db8:ff::{}/128 via 2001:db8::{}", 3 - r, 3 - r));
+    }
+    let slow = "  receive-interval 1000\n  transmit-interval 1000\n exit\n";
+    let conf = |r: u8| {
+        let o = 3 - r;
+        let sbfd = if r == 1 {
+            format!(" peer 2001:db8:ff::2 bfd-mode sbfd-init bfd-name there multihop local-address 2001:db8:ff::1 remote-discr 456\n{slow}")
+        } else {
+            " sbfd reflector source-address 2001:db8:ff::2 discriminator 456\n".into()
+        };
+        format!(
+            "bfd
+ peer 10.0.0.{o} interface eth0\n  echo-mode\n  echo transmit-interval 1000\n  echo receive-interval 1000\n{slow} peer 10.0.0.{o} vrf RED interface red0\n{slow} peer 2001:db8::{o} local-address 2001:db8::{r} interface eth0
+{slow} peer 2001:db8::{o} local-address 2001:db8::{r} vrf RED interface red0\n{slow} peer 2001:db8:ff::{o} multihop local-address 2001:db8:ff::{r}\n{slow}{sbfd}exit\n"
+        )
+    };
+    let [a, b] = ns;
+    let (a, b) = (Router::start(a, &conf(1)), Router::start(b, &conf(2)));
+    // Those of all VRFs.
+    let part = |r: &Router, line: &str, what: &str| {
+        let mut v: Vec<String> = r.show(line).lines().filter(|l| l.contains(what)).map(|l| l.trim().to_string()).collect();
+        v.sort();
+        v
+    };
+    // What must not change.
+    let state = |r: &Router| (part(r, "show bfd peers", "ID: "), part(r, "show bfd peers counters", "Session "));
+    let up = |r: &Router| part(r, "show bfd peers", "Status: up").len();
+    let end = Instant::now() + Duration::from_secs(40);
+    while (up(&a), up(&b)) != (6, 5) {
+        assert!(Instant::now() < end, "{}{}", a.show("show bfd peers"), b.show("show bfd peers"));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::sleep(Duration::from_secs(4));
+    let theirs = state(&b);
+    let ids = state(&a).0;
+    // First the one that asks, then the one with the reflector.
+    for (r, n) in [(&a, 6), (&b, 5)] {
+        let old = r.child("bfd").unwrap();
+        sh(&format!("kill -9 {old}")).unwrap();
+        eventually("a new process", 10, || r.child("bfd").is_some_and(|p| p != old));
+        let end = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < end {
+            let (o, m) = if n == 6 { (&b, 5) } else { (&a, 6) };
+            assert_eq!(up(o), m, "{}", o.show("show bfd peers"));
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        assert_eq!(up(r), n);
+        let log = std::fs::read_to_string(r.dir.join("log")).unwrap();
+        assert!(log.contains(&format!("going on with {n} sessions")), "{log}");
+        assert_eq!(state(&a).0, ids);
+        if n == 6 {
+            assert_eq!(state(&b), theirs);
+        }
+    }
+    let t = part(&a, "show bfd peers counters", "Session down events: ");
+    assert!(t.len() == 6 && t.iter().all(|l| l.ends_with(": 0")), "{t:?}");
 }

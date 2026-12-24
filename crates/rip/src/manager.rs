@@ -9,7 +9,7 @@ use module_api::{
 };
 use proto_rt::{Handle, Ifaces, Protocol, Rng, SendOpt, Sock, Timers, Watch};
 use rib_api::{Proto, RibClient, RibEvent};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
@@ -18,6 +18,12 @@ use std::time::{Duration, Instant};
 /// Packets read before others get a turn.
 const BURST: usize = 256;
 const RETRY: Duration = Duration::from_secs(10);
+/// An interface gets so many packets in this time, 40000 routes in a second. All at once,
+/// a large table would not fit into the receivers' socket buffers, and what is lost comes
+/// again only with the next periodic update, where it is lost again.
+const PACE: (usize, Duration) = (16, Duration::from_millis(10));
+/// How long to go on like this at the end.
+const FAREWELL: Duration = Duration::from_secs(1);
 
 const fn group(v6: bool) -> IpAddr {
     if v6 {
@@ -33,6 +39,39 @@ struct Running {
     sock: Option<Sock>,
     token: u64,
     joined: BTreeSet<u32>,
+    /// By interface.
+    lines: BTreeMap<u32, Line>,
+}
+
+struct Packet {
+    src: Option<IpAddr>,
+    to: SocketAddr,
+    data: Vec<u8>,
+}
+
+/// What waits to be sent on an interface.
+struct Line {
+    queue: VecDeque<Packet>,
+    since: Instant,
+    /// Since then.
+    sent: usize,
+}
+
+impl Line {
+    fn next(&mut self, now: Instant) -> Option<Packet> {
+        if now >= self.since + PACE.1 {
+            (self.since, self.sent) = (now, 0);
+        }
+        if self.sent >= PACE.0 {
+            return None;
+        }
+        let p = self.queue.pop_front()?;
+        self.sent += 1;
+        Some(p)
+    }
+    fn deadline(&self) -> Option<Instant> {
+        (!self.queue.is_empty()).then(|| self.since + PACE.1)
+    }
 }
 
 pub enum Input {
@@ -196,6 +235,7 @@ impl<const V6: bool> Manager<V6> {
                 r.engine.stop(now);
                 let out = std::mem::take(&mut r.engine.out);
                 self.carry_out(&mut r, out, now);
+                self.drain(&mut r);
                 let _ = self.rib.flush(Some(r.engine.vrf));
             }
         }
@@ -209,6 +249,7 @@ impl<const V6: bool> Manager<V6> {
                     sock: None,
                     token: self.next_token,
                     joined: BTreeSet::new(),
+                    lines: BTreeMap::new(),
                 }
             });
             if r.sock.is_none() {
@@ -266,7 +307,7 @@ impl<const V6: bool> Manager<V6> {
         self.running.insert(vrf.into(), r);
     }
 
-    fn carry_out(&self, r: &mut Running, out: Vec<Out>, _now: Instant) {
+    fn carry_out(&self, r: &mut Running, out: Vec<Out>, now: Instant) {
         let vrf = r.engine.vrf;
         let session = |peer, ifindex| SessionKey::single_hop(peer, ifindex, vrf);
         for o in out {
@@ -293,7 +334,6 @@ impl<const V6: bool> Manager<V6> {
                     to,
                     data,
                 } => {
-                    let Some(s) = &r.sock else { continue };
                     let to = to.unwrap_or(SocketAddr::new(group(V6), port(V6)));
                     let to = match to {
                         SocketAddr::V6(a) => {
@@ -301,21 +341,12 @@ impl<const V6: bool> Manager<V6> {
                         }
                         a => a,
                     };
-                    if let Err(e) = s.send(
-                        &data,
-                        to,
-                        SendOpt {
-                            src,
-                            ifindex,
-                            ttl: None,
-                        },
-                    ) {
-                        debug!(
-                            "{}: sending to {to} on {}: {e}",
-                            Self::NAME,
-                            self.ifaces.name(ifindex)
-                        );
-                    }
+                    let line = r.lines.entry(ifindex).or_insert_with(|| Line {
+                        queue: VecDeque::new(),
+                        since: now,
+                        sent: 0,
+                    });
+                    line.queue.push_back(Packet { src, to, data });
                 }
                 Out::Watch {
                     peer,
@@ -338,6 +369,42 @@ impl<const V6: bool> Manager<V6> {
                     }
                 }
             }
+        }
+        self.transmit(r, now);
+    }
+
+    /// Send what may be sent now.
+    fn transmit(&self, r: &mut Running, now: Instant) {
+        for (&ifindex, line) in &mut r.lines {
+            while let Some(p) = line.next(now) {
+                let Some(s) = &r.sock else { continue };
+                let opt = SendOpt {
+                    src: p.src,
+                    ifindex,
+                    ttl: None,
+                };
+                if let Err(e) = s.send(&p.data, p.to, opt) {
+                    debug!(
+                        "{}: sending to {} on {}: {e}",
+                        Self::NAME,
+                        p.to,
+                        self.ifaces.name(ifindex)
+                    );
+                }
+            }
+        }
+    }
+
+    /// Send all that is left before an instance ends.
+    fn drain(&self, r: &mut Running) {
+        let end = Instant::now() + FAREWELL;
+        while let Some(t) = r.lines.values().filter_map(Line::deadline).min() {
+            if t < end {
+                std::thread::sleep(t.saturating_duration_since(Instant::now()));
+            } else {
+                r.lines.values_mut().for_each(|l| l.sent = 0);
+            }
+            self.transmit(r, Instant::now());
         }
     }
 
@@ -522,6 +589,7 @@ impl<const V6: bool> Protocol for Manager<V6> {
         self.running
             .values()
             .filter_map(|r| r.engine.deadline())
+            .chain(self.running.values().flat_map(|r| r.lines.values().filter_map(Line::deadline)))
             .chain(self.dirty)
             .chain(self.retry.next())
             .min()
@@ -649,6 +717,9 @@ impl<const V6: bool> Protocol for Manager<V6> {
                 r.engine.stop(now);
             }
             self.act(&v, now);
+            if let Some(mut r) = self.running.remove(&v) {
+                self.drain(&mut r);
+            }
         }
     }
 }

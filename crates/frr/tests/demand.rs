@@ -5,7 +5,7 @@ use module_api::*;
 fn modules() -> Vec<Box<dyn Module>> {
     vec![
         Box::new(bfd::MODULE), Box::new(frr_bgp::module::BgpModule), Box::new(ldp::MODULE), Box::new(rip::RIP), Box::new(rip::RIPNG),
-        Box::new(ospf::Ospf { api: None }), Box::new(ospf::Ospf6), Box::new(isis::Isis), Box::new(isis::OpenFabric), Box::new(vrrp::MODULE),
+        Box::new(ospf::Ospf { api: None }), Box::new(ospf::Ospf6), Box::new(isis::Isis), Box::new(isis::OpenFabric), Box::new(vrrp::MODULE), Box::new(mlag::MODULE),
         Box::new(frr_pim::run::PimModule::<false>), Box::new(frr_pim::run::PimModule::<true>), Box::new(nhrp::MODULE), Box::new(eigrp::MODULE),
         Box::new(babel::MODULE), Box::new(srte::MODULE),
     ]
@@ -87,6 +87,8 @@ fn what_makes_protocols_run() {
         ("l2vpn A type vpls", "ldp"),
         ("interface eth0\n vrrp 5", "vrrp"),
         ("vrrp autoconfigure", "vrrp"),
+        ("mlag", "mlag"),
+        ("mlag\n peer-link peerlink", "mlag"),
         ("interface gre1\n ip nhrp network-id 1", "nhrp"),
         ("bfd\n peer 192.0.2.1", "bfd"),
         ("bfd\n profile A\n  detect-multiplier 5\n peer 192.0.2.1\n  profile A", "bfd"),
@@ -95,6 +97,7 @@ fn what_makes_protocols_run() {
         ("bfd\n profile A\n  detect-multiplier 5", ""),
         ("segment-routing\n srv6\n  locators", ""),
         ("vrrp default priority 5", ""),
+        ("interface bond1\n mlag id 1", ""),
         ("interface eth0\n ip ospf area 0\n isis passive\n ip router isis A\n ip address 192.0.2.1/24\n link-params\n  metric 5", ""),
         ("bgp community-list standard A permit 1:1\nroute-map R permit 10\n set community 1:1\nrpki\n rpki polling_period 5", ""),
         ("debug bgp updates\ndebug ospf nsm\nip route 10.0.0.0/8 192.0.2.1\nkey chain K\n key 1", ""),

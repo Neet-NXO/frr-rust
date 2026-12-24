@@ -44,6 +44,7 @@ const TICK: Duration = Duration::from_secs(30);
 static RETAIN: AtomicBool = AtomicBool::new(false);
 pub fn set_retain(on: bool) {
     RETAIN.store(on, Ordering::Relaxed);
+    module_api::context::set_retain(on);
 }
 /// Leave the routes in the kernel at the end.
 pub fn retain() -> bool {

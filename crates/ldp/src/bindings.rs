@@ -8,6 +8,7 @@ use crate::config::Allocate;
 use crate::engine::{Id, Ldp, Out};
 use crate::packet::{status, *};
 use module_api::warn;
+use proto_rt::SmallMap;
 use rib_api::{
     Encap, FecLabel, LabelAction, Labels, NextHop, NextHopGroup, Prefix, Proto, RouteAttrs,
 };
@@ -31,10 +32,10 @@ pub struct Binding {
     own: Option<u32>,
     /// What we want neighbors to use: `own` or a null label.
     pub local: Option<u32>,
-    pub received: BTreeMap<Id, u32>,
-    pub sent: BTreeMap<Id, u32>,
+    pub received: SmallMap<Id, u32>,
+    pub sent: SmallMap<Id, u32>,
     /// Withdrawn, but not released yet.
-    withdrawn: BTreeMap<Id, u32>,
+    withdrawn: SmallMap<Id, u32>,
     /// What the RIB has been told.
     fec: Vec<FecLabel>,
     cross: Option<(u32, NextHopGroup)>,

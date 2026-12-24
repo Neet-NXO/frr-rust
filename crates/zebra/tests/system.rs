@@ -768,7 +768,7 @@ fn policies_and_backup() {
     conf(&h, TWO_LINKS);
     let (a0, b0) = (net_index("a0"), net_index("b0"));
     let gw = |a: &str, i| NextHop { ifindex: i, ..NextHop::gateway(a.parse().unwrap()) };
-    let (te, _r) = client(&h, Proto::SrTe);
+    let (te, r) = client(&h, Proto::SrTe);
     let (c, ev) = bgp(&h);
     let end: std::net::IpAddr = "9.9.9.9".parse().unwrap();
     add(&*te, VrfId::DEFAULT, &["10.0.1.2"], &["9.9.9.9/32"]);
@@ -779,11 +779,23 @@ fn policies_and_backup() {
     c.track_colored(VrfId::DEFAULT, end, 7).unwrap();
     let via = |what: &'static str| eventually(what, || ip("route show 20.0.0.0/8").contains(what));
     via("via 10.0.1.2 dev a0");
-    te.set_policy(7, end, Some(NextHopGroup::new(vec![gw("10.0.2.2", b0)], false))).unwrap();
-    via("via 10.0.2.2 dev b0");
+    // Again is what a process does that has restarted. It has to hear about it too.
+    for what in ["usable", "again"] {
+        te.set_policy(7, end, Some(NextHopGroup::new(vec![gw("10.0.2.2", b0)], false))).unwrap();
+        event(&r, what, |e| *e == RibEvent::Policy { color: 7, endpoint: end, up: true });
+        via("via 10.0.2.2 dev b0");
+    }
     event(&ev, "policy", |e| matches!(e, RibEvent::NextHop(s) if s.color == 7 && s.ifindexes == [b0]));
     te.set_policy(7, end, None).unwrap();
     via("via 10.0.1.2 dev a0");
+    // A policy makes an address reachable that has no route.
+    let far: std::net::IpAddr = "9.9.9.8".parse().unwrap();
+    c.track_colored(VrfId::DEFAULT, far, 7).unwrap();
+    event(&ev, "no route", |e| matches!(e, RibEvent::NextHop(s) if s.addr == far && s.color == 7 && !s.reachable));
+    te.set_policy(7, far, Some(NextHopGroup::new(vec![gw("10.0.2.2", b0)], false))).unwrap();
+    event(&ev, "reachable", |e| matches!(e, RibEvent::NextHop(s) if s.addr == far && s.color == 7 && s.reachable && !s.connected));
+    te.set_policy(7, far, None).unwrap();
+    event(&ev, "gone", |e| matches!(e, RibEvent::NextHop(s) if s.addr == far && s.color == 7 && !s.reachable));
 
     // Fast reroute.
     let backup = NextHop { backup: true, ..gw("10.0.2.2", b0) };
@@ -1272,11 +1284,12 @@ fn evpn_multihoming() {
     // Cut off from the network.
     conf(&h, "interface u0\n evpn mh uplink");
     ip("link set u1 down");
-    eventually("bond held down", || !ip("link show bond1").contains("UP"));
+    // By its members, or the other end would go on sending.
+    eventually("bond held down", || !ip("link show m0").contains("UP") && ip("link show bond1").contains("NO-CARRIER"));
     wait();
     assert!(h.run("show running-config").unwrap().contains("es-df-pref 100\n no shutdown"));
     ip("link set u1 up");
-    eventually("bond released", || ip("link show bond1").contains(",UP"));
+    eventually("bond released", || ip("link show m0").contains(",UP") && ip("link show bond1").contains("LOWER_UP"));
     assert_eq!(net_index("bond1"), bond);
 }
 

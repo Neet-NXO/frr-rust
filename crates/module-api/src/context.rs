@@ -65,6 +65,18 @@ pub fn is_dry_run() -> bool {
     DRY_RUN.load(Ordering::Acquire)
 }
 
+static RETAIN: AtomicBool = AtomicBool::new(false);
+
+/// For the host: see [`retains`].
+pub fn set_retain(on: bool) {
+    RETAIN.store(on, Ordering::Release);
+}
+
+/// The kernel goes on with what it has when the whole program ends (`frr -r`).
+pub fn retains() -> bool {
+    RETAIN.load(Ordering::Acquire)
+}
+
 pub(crate) fn current_name() -> &'static str {
     CURRENT.try_with(|c| c.try_borrow().ok().and_then(|c| c.as_ref().map(|c| c.0.s.module))).ok().flatten().or(PROCESS.get().copied()).unwrap_or("frr")
 }

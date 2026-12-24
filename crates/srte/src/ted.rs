@@ -76,7 +76,7 @@ impl Way<'_> {
                 (label, Nai::Node(prefix.addr()), (!sid.readvertised && !r.inter_area).then_some(n))
             }
             Segment::Adjacency(a, b) => {
-                let (n, label, to) = self.t.links.iter().filter(|(_, l)| l.local.contains(a)).find_map(|(k, l)| {
+                let (n, label, to) = self.t.links.iter().find_map(|(k, l)| {
                     let (label, to) = self.to_address(k, l, *a, *b)?;
                     Some((k.from, label, to))
                 })?;
@@ -108,15 +108,20 @@ impl Way<'_> {
 
     fn to_address(&self, k: &LinkKey, l: &Link, a: IpAddr, b: IpAddr) -> Option<(u32, Option<NodeId>)> {
         let v6 = a.is_ipv6();
+        // If an address is not told, the other direction has it. IS-IS leaves the own ones out
+        // unless the interface has link parameters.
+        let untold = |v: &[IpAddr]| v.iter().all(|a| a.is_ipv6() != v6);
+        let back = |f: &dyn Fn(&Link) -> bool| self.t.links_from(k.to).any(|(o, x)| o.to == k.from && f(x));
+        if !(l.local.contains(&a) || (untold(&l.local) && !k.to.is_network() && back(&|x| x.remote.contains(&a)))) {
+            return None;
+        }
         if k.to.is_network() {
             // The link of the other router to the same network.
             let mut others = self.t.links.iter().filter(|(o, x)| o.to == k.to && o.from != k.from && x.local.contains(&b));
             return others.find_map(|(o, _)| self.adjacency(k, l, v6, Some(o.from)));
         }
-        // If the address is not told, the other direction has it.
-        let untold = |v: &[IpAddr]| v.iter().all(|a| a.is_ipv6() != v6);
-        let back = |x: &Link| x.local.contains(&b) && (x.remote.contains(&a) || untold(&x.remote));
-        if l.remote.contains(&b) || (untold(&l.remote) && self.t.links_from(k.to).any(|(o, x)| o.to == k.from && back(x))) { self.adjacency(k, l, v6, None) } else { None }
+        let there = |x: &Link| x.local.contains(&b) && (x.remote.contains(&a) || untold(&x.remote));
+        if l.remote.contains(&b) || (untold(&l.remote) && back(&there)) { self.adjacency(k, l, v6, None) } else { None }
     }
 
     /// Where the router that we are at sends packets with this label.
@@ -456,7 +461,18 @@ pub mod tests {
         }
         assert_eq!(labels(&[], &["nai prefix 2.2.2.2/32 algorithm 0"]), None);
         assert_eq!(labels(&[Topology::default(), network()], &["nai prefix 2.2.2.2/32 algorithm 0"]), Some(vec![16002]));
+        // IS-IS without link parameters tells only the addresses of the neighbors.
+        let mut t = network();
+        t.links.clear();
+        for (n, label) in [(1, 111), (2, 112)] {
+            connect(&mut t, id(1), id(2), &[], &[&format!("10.0.{n}.2")], n, vec![adj(label, false, false, None)]);
+            connect(&mut t, id(2), id(1), &[], &[&format!("10.0.{n}.1")], n, vec![adj(label + 100, false, false, None)]);
+        }
+        let t = [t];
+        assert_eq!(labels(&t, &["nai adjacency 10.0.2.1 10.0.2.2", "nai adjacency 10.0.1.2 10.0.1.1"]), Some(vec![112, 211]));
+        assert_eq!(labels(&t, &["nai adjacency 10.0.9.1 10.0.2.2"]), None);
         // What a server is told.
+        let t = [network()];
         let nai: Vec<Nai> = resolve(list(&["nai prefix 2.2.2.2/32 algorithm 0", "nai adjacency 10.0.3.2 10.0.3.4", "mpls label 99"]).iter(), &t).unwrap().iter().map(|h| h.nai).collect();
         assert_eq!(nai, [Nai::Node(ip("2.2.2.2")), Nai::Adjacency(ip("10.0.3.2"), ip("10.0.3.4")), Nai::None]);
     }

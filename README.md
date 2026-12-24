@@ -67,6 +67,7 @@ Not shown: 1 made by others (`kernel` instead of a protocol shows them)
 | 距离向量 | RIP、RIPng、EIGRP、Babel |
 | 组播 | PIM-SM/SSM/DM（IPv4、IPv6）、IGMP、MLD、BSR、Auto-RP、MSDP |
 | 其他协议 | LDP、BFD 与 S-BFD、VRRP、NHRP（DMVPN）、SR policy 与 PCEP |
+| 双机 | MLAG（CLAG、vPC）：主机用一个 bond 接两台路由器，IPv4 与 IPv6，配合 VXLAN 和组播 |
 | 系统 | 接口、地址、VRF、静态路由、策略路由、MPLS、EVPN、SRv6、FPM |
 | 管理 | `vtysh`、telnet、NETCONF、gRPC、SNMP（只读） |
 
@@ -177,10 +178,10 @@ frr（主进程：只负责守护）
 | `ospf`、`isis`、`igp` | OSPFv2/v3、IS-IS 与 OpenFabric，以及它们共用的部分 |
 | [`frr-pim`](crates/frr-pim/README.md) | PIM、IGMP、MLD、MSDP |
 | [`rip`](crates/rip/README.md)、[`eigrp`](crates/eigrp/README.md)、[`babel`](crates/babel/README.md) | 距离向量协议 |
-| [`ldp`](crates/ldp/README.md)、[`bfd`](crates/bfd/README.md)、[`vrrp`](crates/vrrp/README.md)、[`nhrp`](crates/nhrp/README.md)、[`srte`](crates/srte/README.md) | 其他协议 |
+| [`ldp`](crates/ldp/README.md)、[`bfd`](crates/bfd/README.md)、[`vrrp`](crates/vrrp/README.md)、[`mlag`](crates/mlag/README.md)、[`nhrp`](crates/nhrp/README.md)、[`srte`](crates/srte/README.md) | 其他协议 |
 | [`northbound`](crates/northbound/README.md) | YANG、NETCONF、gRPC |
 | `filter` | 各协议共用的 prefix-list、access-list、route-map、key chain |
-| `module-api`、`rib-api`、`bfd-api`、`ldp-api`、`ted-api` | 模块之间的接口，进程内外都能用 |
+| `module-api`、`rib-api`、`bfd-api`、`ldp-api`、`mlag-api`、`ted-api` | 模块之间的接口，进程内外都能用 |
 | `proto-rt`、`sys`、`testnet` | 事件循环与套接字；全部 `unsafe` 系统调用；测试用的网络 |
 
 `unsafe` 只在 `crates/sys` 里，用于 Rust 生态里没有安全封装的系统调用（例如内核组播路由和带控制信息的收发）。它对外的函数只接受切片和没有填充字节的类型，因此无论怎样调用都不会越界。其余 crate 设置了 `unsafe_code = "forbid"`。依赖的第三方库里仍有 `unsafe`，其中 libyang 是 C 库，只在 `frr-northbound` 进程中使用。
@@ -189,10 +190,12 @@ frr（主进程：只负责守护）
 
 ```sh
 cargo build --release
-cargo test --workspace        # 以 root 运行时，还会在网络命名空间里测试真实的报文和内核路由
+tools/test.sh                 # 编译并运行全部测试，多个测试程序同时跑；需要 root，在网络命名空间里测试真实的报文和内核路由
+tools/test.sh -p zebra        # 只测一个 crate
+tools/ci.sh                   # 推送之前运行：clippy、全部测试，以及改动过的 crate 在完整内核上的测试
 ```
 
-IPv6、VRF、MPLS 的测试需要完整的内核；没有时会跳过，可用 `tools/vmroot.sh` 在虚拟机里运行（装好 `linux-image-amd64` 后设 `KERNEL_ROOT=/`）。
+`tools/ci.sh` 与 GitHub 上的 CI 用同样的步骤，本地通过后再推送。IPv6、VRF、MPLS、GRE 等测试需要完整的内核；本机没有时，`tools/test.sh` 会标出没有实际执行的部分，`tools/ci.sh` 在虚拟机里补跑它们（内核的准备见 `tools/vmroot.sh`）。`tools/ci.sh all` 对所有 crate 这样做，并构建软件包。偶尔失败的测试也当作失败处理，不要重跑了事：到目前为止，多数都查出了程序的缺陷。
 
 ### 如何验证
 

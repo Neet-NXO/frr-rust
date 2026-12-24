@@ -102,7 +102,7 @@ EVPN 多归属的其他设置：
 
 | 语句 | 作用 |
 |---|---|
-| `evpn mh startup-delay 秒` | 程序启动后，以及上行口全部中断又恢复后，接入口先保持关闭这么久，等网络收敛。默认 180，0 为不等待。zebra 进程单独重启时不会关闭 |
+| `evpn mh startup-delay 秒` | 程序启动后，以及上行口全部中断又恢复后，接入口先保持关闭这么久，等网络收敛。接入口是 bond 时关闭它的成员口，否则对端的 LACP 看不出来。默认 180，0 为不等待。zebra 进程单独重启时不会关闭 |
 | `evpn mh mac-holdtime 秒`、`neigh-holdtime 秒` | 同段的其他路由器不再通告某个主机后，本机继续保留并代为通告这么久。默认 1080 |
 | `evpn mh redirect-off` | 接入口故障时，不让内核自行把流量转给同段的其他路由器（只对 `external` 的 VXLAN 设备有效，需要 Linux 6.6）。本程序总会切换，只是稍慢 |
 | 接口下 `evpn mh bypass` | 暂时当作普通端口：不再告诉其他路由器本机连接了该网段，主机不带段标识通告，不做转发者选举和水平分割 |
@@ -118,6 +118,7 @@ EVPN 多归属的其他设置：
 - 过滤与静态路由：`show ip|ipv6 protocol`、`show ip nht route-map`、`show static routes`、`show bfd static route`
 - 标签：`show mpls table [N]|fec|status`、`show label-table`
 - EVPN：`show evpn`、`show evpn vni [N|detail]`、`show evpn mac|arp-cache vni N|all [detail|vtep A|mac X|ip A]`、`rmac|next-hops vni N|all [mac X|ip A]`、`next-hops svd [ip A]`、`es`、`es-evi`、`es-peer`、`l2-nh`、`access-vlan`
+- 双机（MLAG）：本 crate 执行网桥、bond、过滤和 VXLAN 地址的改动，配置和查看见 [`mlag`](../mlag/README.md)
 - 其他：`show segment-routing srv6 locator|sid`、`show pbr map|interface|nexthop-groups`、`show ipv6 nd ra-interfaces`、`show fpm status`
 - 运行状态：`show zebra`、`show zebra client [summary]`、`show zebra dplane|metaq`、`show zebra router table summary`
 

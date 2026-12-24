@@ -23,7 +23,10 @@
 //! changes: BGP must not re-submit routes because an IGP path moved.
 
 pub mod ipc;
+mod mlag;
 pub mod wire;
+
+pub use mlag::*;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -203,13 +206,16 @@ pub enum Proto {
     Bfd,
     /// Taken over from another table of the kernel (`ip import-table`).
     Table,
+    /// Has no routes either.
+    Mlag,
 }
 
 impl Proto {
-    pub const ALL: [Proto; 18] = [
+    pub const ALL: [Proto; 19] = [
         Proto::Kernel, Proto::Connected, Proto::Static, Proto::Bgp, Proto::Ospf, Proto::Ospf6,
         Proto::Isis, Proto::OpenFabric, Proto::Rip, Proto::Ripng, Proto::Eigrp, Proto::Babel,
         Proto::Nhrp, Proto::Ldp, Proto::SrTe, Proto::Vrrp, Proto::Bfd, Proto::Table,
+        Proto::Mlag,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -231,6 +237,7 @@ impl Proto {
             Proto::Vrrp => "vrrp",
             Proto::Bfd => "bfd",
             Proto::Table => "table",
+            Proto::Mlag => "mlag",
         }
     }
 }
@@ -819,6 +826,12 @@ pub enum RibEvent {
     /// Whether the path given to [`RibClient::set_policy`] can be used: first for each new
     /// path, then when it changes.
     Policy { color: u32, endpoint: IpAddr, up: bool },
+    /// The ports of [`RibClient::set_mlag`].
+    MlagPorts(MlagPorts),
+    /// This setup is in effect; the text says what of it is not.
+    MlagApplied { generation: u64, error: Option<String> },
+    /// About hosts here, for the other router of the pair.
+    MlagNews(Vec<MlagNews>),
     /// The RIB has ended or cannot be reached any more. Always the last event.
     Closed,
 }
@@ -843,6 +856,8 @@ pub struct Subscription {
     pub multicast_table: bool,
     /// [`RibEvent::LabelBindings`].
     pub label_bindings: bool,
+    /// [`RibEvent::MlagPorts`], [`RibEvent::MlagApplied`] and [`RibEvent::MlagNews`].
+    pub mlag: bool,
 }
 
 /// Runs on the RIB thread: it must hand the event over and return at once, and
@@ -910,11 +925,11 @@ pub trait RibClient: Send + Sync {
         Ok(())
     }
     /// Like `track_nexthop`, but through the policy for `color` if there is one.
-    fn track_colored(&self, _vrf: VrfId, _addr: IpAddr, _color: u32) -> Result<(), RibClosed> {
-        Ok(())
+    fn track_colored(&self, vrf: VrfId, addr: IpAddr, _color: u32) -> Result<(), RibClosed> {
+        self.track_nexthop(vrf, addr)
     }
-    fn untrack_colored(&self, _vrf: VrfId, _addr: IpAddr, _color: u32) -> Result<(), RibClosed> {
-        Ok(())
+    fn untrack_colored(&self, vrf: VrfId, addr: IpAddr, _color: u32) -> Result<(), RibClosed> {
+        self.untrack_nexthop(vrf, addr)
     }
 
     /// The protocol is about to restart: do not withdraw what it has installed
@@ -972,6 +987,17 @@ pub trait RibClient: Send + Sync {
     /// Send router advertisements on an interface and report the routers on it,
     /// for sessions with unnumbered neighbors.
     fn set_advertise(&self, _ifindex: u32, _on: bool) -> Result<(), RibClosed> {
+        Ok(())
+    }
+
+    /// Share the hosts of a bridge with another router. `None` undoes it. When the client is
+    /// dropped it is undone as well, but members that are held down stay so, as with
+    /// [`RibClient::set_protodown`].
+    fn set_mlag(&self, _s: Option<MlagSetup>) -> Result<(), RibClosed> {
+        Ok(())
+    }
+    /// What the other router says about its hosts.
+    fn mlag_peer(&self, _p: MlagPeer) -> Result<(), RibClosed> {
         Ok(())
     }
 }

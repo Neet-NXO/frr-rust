@@ -70,7 +70,7 @@ impl Ldp {
             let Some(id) = self.router_at(a) else { continue };
             let labels = self.lib.map.get(&Prefix::host(a)).map(|b| &b.received);
             let mut hops = vec![];
-            for (n, l) in labels.into_iter().flatten().filter(|x| linked.contains(x.0)) {
+            for (n, l) in labels.into_iter().flat_map(|l| l.iter()).filter(|x| linked.contains(x.0)) {
                 hops.extend(self.nbrs[n].addrs.iter().map(|a| (*a, *l)));
             }
             routers.insert(a, (id, hops));

@@ -402,9 +402,9 @@ fn find<'a, 'b>(v6: bool, gm: &str, w: &'a [&'b str]) -> Option<(Show, &'a [&'b 
             "mesh-group" => msdp::mesh,
             _ => return None,
         }),
-        ["pim", "mlag", "summary"] if !v6 => Some((interface::mlag_summary, &[], Global)),
-        ["pim", "mlag", "interface", a @ ..] if !v6 => Some((interface::mlag_interfaces, a, Usual)),
-        ["pim", "mlag", "upstream", a @ ..] if !v6 => Some((tree::mlag_upstream, a, Usual)),
+        ["pim", "mlag", "summary"] => Some((interface::mlag_summary, &[], Global)),
+        ["pim", "mlag", "interface", a @ ..] => Some((interface::mlag_interfaces, a, Usual)),
+        ["pim", "mlag", "upstream", a @ ..] => Some((tree::mlag_upstream, a, Usual)),
         ["pim", "bsr", what] => usual(match *what {
             "candidate-bsr" => rp::candidate_bsr,
             "candidate-rp" => rp::candidate_rp,

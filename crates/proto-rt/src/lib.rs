@@ -12,6 +12,7 @@ pub mod ifaces;
 pub mod mib;
 pub mod rng;
 pub mod service;
+pub mod small;
 pub mod sock;
 pub mod timers;
 pub mod wire;
@@ -19,6 +20,7 @@ pub mod wire;
 pub use ifaces::Ifaces;
 pub use rng::Rng;
 pub use service::{demand, Handle, Lazy, ProtoModule, Protocol, Watch};
+pub use small::SmallMap;
 pub use sock::{Meta, SendOpt, Sock};
 pub use timers::Timers;
 

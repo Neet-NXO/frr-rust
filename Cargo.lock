@@ -409,6 +409,8 @@ dependencies = [
  "lexopt",
  "libc",
  "mimalloc",
+ "mlag",
+ "mlag-api",
  "module-api",
  "nhrp",
  "nix",
@@ -460,9 +462,9 @@ dependencies = [
  "bfd-api",
  "filter",
  "libc",
+ "mlag-api",
  "module-api",
  "nix",
- "prost",
  "proto-rt",
  "rib-api",
  "serde_json",
@@ -887,6 +889,30 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys",
+]
+
+[[package]]
+name = "mlag"
+version = "0.1.0"
+dependencies = [
+ "frr-pim",
+ "mlag-api",
+ "module-api",
+ "proto-rt",
+ "rib-api",
+ "serde",
+ "serde_json",
+ "socket2",
+ "sys",
+ "testnet",
+]
+
+[[package]]
+name = "mlag-api"
+version = "0.1.0"
+dependencies = [
+ "rib-api",
+ "serde",
 ]
 
 [[package]]
@@ -1437,6 +1463,7 @@ name = "testnet"
 version = "0.1.0"
 dependencies = [
  "module-api",
+ "proto-rt",
  "rib-api",
  "rustix",
  "zebra",

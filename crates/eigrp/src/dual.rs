@@ -6,6 +6,7 @@
 //! changes until they have answered.
 
 use crate::packet::{External, Metric, Route, Weights, INFINITY};
+use proto_rt::SmallMap;
 use rib_api::Proto;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -83,7 +84,7 @@ pub struct Active {
 
 #[derive(Clone, Debug)]
 pub struct Dest {
-    pub paths: BTreeMap<From, Path>,
+    pub paths: SmallMap<From, Path>,
     /// The lowest distance since the last time that it was active.
     pub feasible: u32,
     pub distance: u32,
@@ -98,7 +99,7 @@ pub struct Dest {
 
 impl Default for Dest {
     fn default() -> Dest {
-        Dest { paths: BTreeMap::new(), feasible: INFINITY, distance: INFINITY, successors: vec![], active: None, advert: NOTHING, sent: NOTHING, serial: 0 }
+        Dest { paths: SmallMap::new(), feasible: INFINITY, distance: INFINITY, successors: vec![], active: None, advert: NOTHING, sent: NOTHING, serial: 0 }
     }
 }
 

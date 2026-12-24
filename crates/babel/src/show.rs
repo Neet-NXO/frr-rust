@@ -70,7 +70,7 @@ impl Engine {
             if let Some(m) = d.local {
                 putln!(o, "{p} metric {m} (exported)");
             }
-            for (k, r) in &d.routes {
+            for (k, r) in d.routes.iter() {
                 self.show_route(&mut o, p, d, k, r, now);
             }
         }
