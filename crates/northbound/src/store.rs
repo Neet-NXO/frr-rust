@@ -225,7 +225,7 @@ impl Store {
         let text = self.running()?.1.with(&n.write().0).map_err(refused)?;
         if deep {
             let p = self.file(&text)?;
-            let r = self.ask(&format!("configuration apply {} check", p.display()));
+            let r = self.ask(&format!("configuration apply {} strict check", p.display()));
             let _ = std::fs::remove_file(&p);
             r.map_err(|e| Refusal::new("operation-failed", "", e))?;
         }
@@ -332,7 +332,7 @@ impl Store {
                 Confirm::Now => " confirm".into(),
                 Confirm::Within(d) => format!(" confirmed {}", d.as_secs()),
             };
-            let r = self.ask(&format!("configuration apply {} since {}{confirm}", p.display(), checksum(&text)));
+            let r = self.ask(&format!("configuration apply {} since {} strict{confirm}", p.display(), checksum(&text)));
             let _ = std::fs::remove_file(&p);
             match r {
                 Ok(_) => {

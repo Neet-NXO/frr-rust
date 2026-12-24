@@ -1,12 +1,13 @@
 //! One user of the command line, or one script.
 
+use crate::capabilities;
 use crate::grammar::Match;
 use crate::host::Host;
 use crate::logging::local_time;
 use crate::notices::{span, taken_back};
 use crate::check;
 use crate::password;
-use crate::tree::{self, Tree};
+use crate::tree::Tree;
 use module_api::*;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -21,7 +22,7 @@ pub const COMMANDS: &[Command] = {
         Command::exec("configuration load <merge|replace> FILE", "Add a file to the configuration, or make it the configuration"),
         Command::exec("configuration reload", "Make the startup configuration the running one, changing only what differs"),
         Command::exec("configuration check FILE", "Try a file out where it has no effect"),
-        Command::exec("configuration apply FILE [since WORD] [<check|confirm|confirmed (1-4294967)>]", "Make a file the configuration, all or nothing; `since`: only if the present one has this checksum; `confirmed`: take it back after that many seconds unless `commit` follows; `confirm`: this is what follows"),
+        Command::exec("configuration apply FILE [since WORD] [strict] [<check|confirm|confirmed (1-4294967)>]", "Make a file the configuration, all or nothing; `since`: only if the present one has this checksum; `strict`: nothing may be left out because the kernel cannot do it; `confirmed`: take it back after that many seconds unless `commit` follows; `confirm`: this is what follows"),
         Command::exec("rollback configuration (1-4294967295)", "Go back to an archived configuration"),
         Command::exec("commit [<cancel|confirmed [(1-65535)]>]", "Keep the configuration of the last `commit confirmed`, take it back at once, or wait that many minutes from now"),
         Command::exec("show running-config [NAME]", "Configuration in effect, of all modules or one"),
@@ -348,6 +349,10 @@ impl Session {
         }
         let before = self.cursor.clone();
         let Some(l) = self.cursor.feed(&line) else { return Ok(()) };
+        if let Some(f) = capabilities::lacking(&self.host.grammar, &l) {
+            self.cursor = before;
+            return Err(capabilities::unknown(&line, f).into());
+        }
         if self.mode == Mode::Transaction {
             self.candidate.push(l);
             return Ok(());
@@ -504,6 +509,9 @@ impl Session {
         let (line, owners) = match self.host.grammar.resolve(Section::Exec, w, false) {
             Match::Complete(l, o) => (l, o),
             m => {
+                if let Some(f) = capabilities::lacking_command(&self.host.grammar, w) {
+                    return Err(capabilities::unknown(&w.join(" "), f).into());
+                }
                 // Not in the grammar, but a module may know it.
                 let line = w.join(" ");
                 if self.level == Level::View && !harmless(w) {
@@ -567,22 +575,29 @@ impl Session {
                 }
             }
             ["configuration", "load", "merge", f] => {
-                let (lines, at) = tree::numbered(&read(f)?);
+                let (lines, at, skipped) = capabilities::numbered(&h.grammar, &read(f)?);
+                if !skipped.is_empty() {
+                    writeln!(out, "{skipped}")?;
+                }
                 let old = h.running().render();
                 let errors: Vec<String> = h.configure(&lines).errors.iter().map(|(n, e)| format!("{f} line {}: {e}", at[*n])).collect();
                 h.archive(&old);
                 fail(errors)?;
             }
-            ["configuration", "load", "replace", f] => self.replace(&read(f)?)?,
-            ["configuration", "apply", f, ref opt @ ..] => self.apply(&read(f)?, opt)?,
+            ["configuration", "load", "replace", f] => self.replace(&read(f)?, out)?,
+            ["configuration", "apply", f, ref opt @ ..] => self.apply(&read(f)?, opt, out)?,
             ["configuration", "check", f] => {
-                fail(check::text(f, &read(f)?)?)?;
+                let (errors, skipped) = check::text(f, &read(f)?)?;
+                if !skipped.is_empty() {
+                    writeln!(out, "{skipped}")?;
+                }
+                fail(errors)?;
                 writeln!(out, "No errors")?;
             }
-            ["configuration", "reload"] => self.replace(&read(&h.opt.config.to_string_lossy())?)?,
-            ["rollback", "configuration", n] => self.replace(&h.archived_text(n.parse().map_err(|_| "bad number")?)?)?,
+            ["configuration", "reload"] => self.replace(&read(&h.opt.config.to_string_lossy())?, out)?,
+            ["rollback", "configuration", n] => self.replace(&h.archived_text(n.parse().map_err(|_| "bad number")?)?, out)?,
             ["module", "restart", m] => h.restart_module(m)?,
-            ["show", "version"] => writeln!(out, "frr-rust {} (feature reference: FRR 10.7.1), one process", env!("CARGO_PKG_VERSION"))?,
+            ["show", "version"] => writeln!(out, "frr-rust {} (feature reference: FRR 10.7.1), one process\n{}", env!("CARGO_PKG_VERSION"), capabilities::overview())?,
             ["show", "modules"] => {
                 writeln!(out, "{:<12}{:<10}{:>8}{:>12}{:>10}  Last failure", "Module", "State", "Process", "Uptime", "Restarts")?;
                 let own = std::process::id() as i32;
@@ -611,8 +626,20 @@ impl Session {
         Ok(())
     }
 
+    /// Say what this kernel cannot do and is left out, or refuse it.
+    fn skipped(&self, text: &str, strict: bool, out: &mut dyn Write) -> Result {
+        let s = capabilities::screened(&self.host.grammar, text).1;
+        if strict && !s.is_empty() {
+            return Err(s.to_string().into());
+        }
+        if !s.is_empty() {
+            writeln!(out, "{s}")?;
+        }
+        Ok(())
+    }
+
     /// Unlike `replace`, all or nothing. For programs that change the configuration.
-    fn apply(&self, text: &str, mut opt: &[&str]) -> Result {
+    fn apply(&self, text: &str, mut opt: &[&str], out: &mut dyn Write) -> Result {
         let h = &self.host;
         let _c = h.committing();
         let old = h.running().render();
@@ -622,10 +649,13 @@ impl Session {
             }
             opt = rest;
         }
+        let strict = opt.first() == Some(&"strict");
+        self.skipped(text, strict, out)?;
+        opt = &opt[strict as usize..];
         let confirm = match opt {
             [] | ["confirm"] => None,
             ["check"] => {
-                let lines = Tree::parse(&old).diff(&Tree::parse(text), true);
+                let lines = Tree::parse(&old).diff(&capabilities::screened(&h.grammar, text).0, true);
                 return fail(check::run(&old, &lines)?.problems.into_iter().map(|(n, e)| format!("'{}': {e}", lines[n].line)).collect());
             }
             ["confirmed", s] => Some(Duration::from_secs(s.parse().map_err(|_| "bad number")?)),
@@ -645,7 +675,8 @@ impl Session {
         Ok(())
     }
 
-    fn replace(&self, text: &str) -> Result {
+    fn replace(&self, text: &str, out: &mut dyn Write) -> Result {
+        self.skipped(text, false, out)?;
         self.host.archive(&self.host.running().render());
         fail(self.host.replace(text))
     }

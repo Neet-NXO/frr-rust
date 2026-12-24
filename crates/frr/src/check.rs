@@ -10,7 +10,7 @@ use crate::guard;
 use nix::sched::{unshare, CloneFlags};
 use crate::host::{Host, Options, RESTARTS};
 use crate::remote::{pack, unpack, Packed};
-use crate::{logging, tree};
+use crate::{capabilities, logging, tree};
 use module_api::rib_api::wire;
 use module_api::{ConfigLine, Module};
 use std::io::{self, Read, Write};
@@ -31,10 +31,17 @@ pub struct Outcome {
     /// The configuration before and after them, as the modules report it there.
     pub before: String,
     pub after: String,
+    /// What this kernel cannot do, if that is no error.
+    pub skipped: String,
 }
 
 /// Try statements on top of a configuration. `Err` if that could not be done.
 pub fn run(base: &str, lines: &[ConfigLine]) -> Result<Outcome, String> {
+    ask(base, lines, false)
+}
+
+/// `file`: leave out what this kernel cannot do.
+fn ask(base: &str, lines: &[ConfigLine], file: bool) -> Result<Outcome, String> {
     let failed = |e: io::Error| format!("cannot check: {e}");
     let mut c = Command::new("/proc/self/exe");
     // The same modules as here; the options that say who we are do not matter.
@@ -45,7 +52,7 @@ pub fn run(base: &str, lines: &[ConfigLine]) -> Result<Outcome, String> {
     c.env(guard::PARENT, std::process::id().to_string());
     let mut p = c.spawn().map_err(failed)?;
     let mut request = vec![];
-    wire::put(&(base, pack(lines)), &mut request);
+    wire::put(&(base, pack(lines), file), &mut request);
     let (mut to, mut from) = (p.stdin.take().expect("piped"), p.stdout.take().expect("piped"));
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = std::thread::Builder::new().name("check".into()).spawn(move || {
@@ -79,7 +86,7 @@ fn isolate() -> Result<(), String> {
 }
 
 /// Give the statements to the modules, all in this process.
-fn attempt(modules: Vec<Box<dyn Module>>, base: &str, lines: &[ConfigLine]) -> Result<Outcome, String> {
+fn attempt(modules: Vec<Box<dyn Module>>, base: &str, lines: Vec<ConfigLine>, file: bool) -> Result<Outcome, String> {
     isolate()?;
     logging::dry_run();
     let dir = state_dir(std::process::id());
@@ -89,9 +96,12 @@ fn attempt(modules: Vec<Box<dyn Module>>, base: &str, lines: &[ConfigLine]) -> R
     let r = Host::start(modules, opt, None).map(|(host, _)| {
         host.configure(&tree::numbered(base).0);
         let before = host.running().render();
-        let mut problems = host.configure(lines).errors;
-        problems.iter_mut().for_each(|e| e.1 = e.1.replace(RESTARTS, ""));
-        Outcome { problems, before, after: host.running().render() }
+        let n = lines.len();
+        let (lines, at, skipped) = if file { capabilities::screen_lines(&host.grammar, lines) } else { (lines, (0..n).collect(), Default::default()) };
+        let mut problems = host.configure(&lines).errors;
+        problems.iter_mut().for_each(|e| *e = (at[e.0], e.1.replace(RESTARTS, "")));
+        let skipped = if skipped.is_empty() { String::new() } else { skipped.to_string() };
+        Outcome { problems, skipped, before, after: host.running().render() }
     });
     let _ = std::fs::remove_dir_all(&dir);
     r
@@ -108,8 +118,8 @@ pub fn child(modules: Vec<Box<dyn Module>>) -> ! {
     let mut out = std::fs::File::from(own);
     let mut b = vec![];
     let r = io::stdin().read_to_end(&mut b).map_err(|e| e.to_string()).and_then(|_| {
-        let (base, lines): (String, Packed) = wire::get(&b).ok_or("bad request")?;
-        attempt(modules, &base, &unpack(lines).ok_or("bad request")?)
+        let (base, lines, file): (String, Packed, bool) = wire::get(&b).ok_or("bad request")?;
+        attempt(modules, &base, unpack(lines).ok_or("bad request")?, file)
     });
     let mut a = vec![];
     wire::put(&r, &mut a);
@@ -118,11 +128,12 @@ pub fn child(modules: Vec<Box<dyn Module>>) -> ! {
     sys::exit_now(0)
 }
 
-/// `text` as a complete configuration: what is wrong, with line numbers.
-pub fn text(name: &str, text: &str) -> Result<Vec<String>, String> {
+/// `text` as a complete configuration: what is wrong, with line numbers, and a remark on
+/// what this kernel cannot do.
+pub fn text(name: &str, text: &str) -> Result<(Vec<String>, String), String> {
     let (lines, at) = tree::numbered(text);
     let start = Instant::now();
-    let r = run("", &lines)?.problems;
+    let r = ask("", &lines, true)?;
     module_api::debug!("{name} checked in {} ms", start.elapsed().as_millis());
-    Ok(r.into_iter().map(|(n, e)| format!("{name} line {}: {e}", at[n])).collect())
+    Ok((r.problems.into_iter().map(|(n, e)| format!("{name} line {}: {e}", at[n])).collect(), r.skipped))
 }

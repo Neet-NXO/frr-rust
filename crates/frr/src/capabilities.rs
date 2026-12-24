@@ -201,6 +201,12 @@ pub fn lacking(g: &Grammar, l: &ConfigLine) -> Option<Feature> {
     Gate::new(g)?.line(l)
 }
 
+/// Statements that do not exist here, by their index.
+pub fn refused(g: &Grammar, lines: &[ConfigLine]) -> Vec<(usize, String)> {
+    let Some(mut gate) = Gate::new(g) else { return vec![] };
+    lines.iter().enumerate().filter_map(|(n, l)| Some((n, unknown(&l.line, gate.line(l)?)))).collect()
+}
+
 /// Why this operational command does not exist here.
 pub fn lacking_command(g: &Grammar, w: &[&str]) -> Option<Feature> {
     Gate::new(g)?.statement(Section::Exec, &w.join(" "))
@@ -237,7 +243,7 @@ fn is_entry(s: Section) -> bool {
 }
 
 /// Take out what this kernel cannot do. The numbers are those of the lines that stay.
-fn screen_lines(g: &Grammar, lines: Vec<ConfigLine>) -> (Vec<ConfigLine>, Vec<usize>, Skipped) {
+pub fn screen_lines(g: &Grammar, lines: Vec<ConfigLine>) -> (Vec<ConfigLine>, Vec<usize>, Skipped) {
     let mut skipped = Skipped::default();
     let Some(mut gate) = Gate::new(g) else {
         let n = (0..lines.len()).collect();
