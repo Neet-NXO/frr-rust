@@ -120,6 +120,19 @@ fn peer_link_fails() {
     n.r[first].sh("ip link set bk0 down; ip link set e1 down");
     eventually("the other one does", 20, || n.up(1 - first) && show(&h[1 - first]).contains("MLAG: alone"));
     n.o[1 - first].sh("ping -c2 -W2 10.0.0.9");
+
+    // All at once, as if it had lost its power: the host always keeps its link to the other one.
+    n.r[first].sh("ip link set bk0 up; ip link set e1 up");
+    n.r[0].ip("link set peer0 up");
+    together(&n, &h);
+    let first = if show(&h[0]).contains("This router: primary") { 0 } else { 1 };
+    n.r[first].sh("ip link set bk0 down; ip link set peer0 down; ip link set e1 down");
+    eventually("it goes on alone", 20, || {
+        let s = show(&h[1 - first]);
+        assert!(n.up(1 - first) && s.contains("Bonds: in service"), "{s}");
+        s.contains("MLAG: alone")
+    });
+    n.o[1 - first].sh("ping -c2 -W2 10.0.0.9");
     drop(h);
 
     // Without a backup both go on.

@@ -665,6 +665,8 @@ impl Host {
             for (n, r) in r.into_iter().enumerate().take(lines.len()).skip(shared) {
                 match r {
                     Err(CmdError::Unknown) if n >= own => {}
+                    // It only knows what is in the section, not the line that begins it.
+                    Err(CmdError::Unknown) if lines.get(n + 1).is_some_and(|l| l.path.last().is_some_and(|p| *p.1 == *lines[n].line)) => {}
                     Err(e) => warn!("{name}: '{}' after the restart: {e}", lines[n].line),
                     Ok(()) => {}
                 }

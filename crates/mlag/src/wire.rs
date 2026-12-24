@@ -192,6 +192,8 @@ pub enum Message {
     Bonds(Vec<Bond>),
     /// Frames for these bonds, as they were with this `seq`, are no longer sent here.
     Closed(Vec<(u16, u32)>),
+    /// At the beginning of a session: frames for these bonds are not sent here already.
+    Shut(Vec<u16>),
     Hosts(Vec<MlagNews>),
     /// All hosts have been told.
     Complete,
@@ -215,6 +217,7 @@ impl Message {
             Message::Entries(..) => 7,
             Message::Pim(..) => 8,
             Message::Bye(_) => 9,
+            Message::Shut(_) => 10,
         }
     }
     fn body(&self) -> Vec<u8> {
@@ -225,6 +228,7 @@ impl Message {
             Message::State(s) => put(s, &mut o),
             Message::Bonds(b) => put(b, &mut o),
             Message::Closed(b) => put(b, &mut o),
+            Message::Shut(b) => put(b, &mut o),
             Message::Hosts(h) => put(h, &mut o),
             Message::Entries(v6, e) => put(&(v6, e), &mut o),
             Message::Pim(v6, up) => put(&(v6, up), &mut o),
@@ -245,6 +249,7 @@ impl Message {
             7 => get(b).map(|(v6, e)| Message::Entries(v6, e)),
             8 => get(b).map(|(v6, up)| Message::Pim(v6, up)),
             9 => get(b).map(Message::Bye),
+            10 => get(b).map(Message::Shut),
             _ => return Ok(None),
         };
         m.map(Some).ok_or(Malformed)
@@ -320,6 +325,7 @@ mod tests {
             Message::State(State { system: Some([2; 6]), anycast: Some("10.0.0.1".parse().unwrap()), vlans: vec![(1, 4094)], vnis: vec![(10, 100)], ..State::default() }),
             Message::Bonds(vec![Bond { id: 1, name: "bond1".into(), up: true, seq: 3, partner: Some([3; 6]), ..Bond::default() }]),
             Message::Closed(vec![(1, 3)]),
+            Message::Shut(vec![1, 1023]),
             Message::Hosts(vec![MlagNews::Host { vlan: 10, mac: [6; 6], at: Some((MlagPlace::Bond(1), 1)), failed: false }]),
             Message::Complete,
             Message::Entries(true, vec![(k, Some(Entry { cost: 5, forwarder: true }))]),

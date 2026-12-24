@@ -18,6 +18,8 @@ struct Router {
     /// The kernel: what is in effect, what is about to be, and the end of the bond.
     setup: Option<MlagSetup>,
     next: Option<MlagSetup>,
+    /// It was to send nothing to its hosts itself, be it for a moment.
+    hushed: bool,
     cable: bool,
     partner: Mac,
     up: bool,
@@ -57,7 +59,7 @@ fn router(n: u8, restarted: bool, c: Config, now: Instant, instance: u64) -> Rou
     let mut e = Engine::new(instance, 1000 * instance, restarted, BTreeMap::new(), now);
     e.identity(Some([2, 0, 0, 0, 0, n]), now);
     e.configure(c, now);
-    Router { e, n, alive: true, setup: None, next: None, cable: true, partner: [4; 6], up: false, age: 0, line: VecDeque::new(), hosts: BTreeMap::new(), old: BTreeSet::new(), pim: [None, None], entries: BTreeMap::new() }
+    Router { e, n, alive: true, setup: None, next: None, hushed: false, cable: true, partner: [4; 6], up: false, age: 0, line: VecDeque::new(), hosts: BTreeMap::new(), old: BTreeSet::new(), pim: [None, None], entries: BTreeMap::new() }
 }
 
 impl Router {
@@ -97,7 +99,10 @@ impl Net {
                     Out::Close(why) => {
                         r.e.closed(&why, now);
                     }
-                    Out::Setup(s) => r.next = s.or(Some(MlagSetup::default())),
+                    Out::Setup(s) => {
+                        r.hushed |= s.iter().flat_map(|s| &s.bonds).any(|b| b.quiet);
+                        r.next = s.or(Some(MlagSetup::default()));
+                    }
                     Out::Peer(MlagPeer::News(l)) => {
                         for n in l {
                             if let MlagNews::Host { vlan, mac, at, .. } = n {
@@ -325,6 +330,20 @@ fn peer_link_fails() {
     n.run(1000);
     assert_eq!((n.serve(), n.twice), ([true; 2], 0));
 
+    // The link goes down because the other router has lost its power, be it the primary or not:
+    // hosts keep the link that is left all the time. So they do without a way to tell.
+    for (extra, i) in [(BACKUP, 0), (BACKUP, 1), ("", 0), ("", 1)] {
+        let mut n = Net::new(extra, extra);
+        n.backups = !extra.is_empty();
+        n.run(3000);
+        (n.link, n.r[i].alive, n.r[i].up) = (false, false, false);
+        for _ in 0..300 {
+            n.step();
+            assert!(n.serve()[1 - i], "{:?}", n.verdicts());
+        }
+        assert_eq!((n.verdicts()[1 - i], n.roles()[1 - i]), (Alone, Primary));
+    }
+
     // Everything fails at once, and is repaired at once: nobody has to let hosts down.
     let mut n = Net::new(BACKUP, BACKUP);
     n.loss = 95;
@@ -344,7 +363,10 @@ fn peer_link_fails() {
     n.backups = false;
     n.run(3000);
     n.link = false;
-    n.run(1000);
+    for _ in 0..100 {
+        n.step();
+        assert_eq!(n.serve(), [true; 2]);
+    }
     assert_eq!((n.verdicts(), n.roles(), n.serve()), ([Alone; 2], [Primary; 2], [true; 2]));
     n.link = true;
     n.run(1000);
@@ -382,6 +404,7 @@ fn a_process_starts_again() {
             always &= n.serve() == [true; 2];
         }
         assert!(always, "hosts did not notice");
+        assert!(!n.r[i].hushed, "the filter of the other one was closed all the time");
         assert_eq!((n.verdicts(), n.roles()), ([Together; 2], roles));
         assert_eq!(n.twice, 0);
     }

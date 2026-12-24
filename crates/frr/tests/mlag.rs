@@ -143,6 +143,10 @@ fn processes_die() {
         p[1].start();
         together(&p);
     });
+    for p in &p {
+        let log = std::fs::read_to_string(p.dir.join("log")).unwrap();
+        assert!(!log.contains("Unknown command"), "a new process does not take its configuration: {log}");
+    }
     // Its process is only there while it is configured.
     p[1].vtysh("configure terminal\nno mlag").unwrap();
     eventually("the process ends", 30, || p[1].pid("frr-mlag").is_none());

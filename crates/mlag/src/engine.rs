@@ -67,6 +67,8 @@ pub struct Session {
     pub told: bool,
     /// It has not told its bonds yet.
     new: bool,
+    /// Our bonds that were up when it began, and since when.
+    bonds: BTreeMap<u16, u32>,
 }
 
 /// One of our bonds.
@@ -164,6 +166,8 @@ pub struct Engine {
     pub filter_error: Option<String>,
     told_state: Option<State>,
     told_bonds: Option<Vec<Bond>>,
+    /// Bonds for which our filter is closed now.
+    shut: BTreeSet<u16>,
     pub hosts: BTreeMap<HostKey, (MlagPlace, u32)>,
     pub peer_hosts: BTreeMap<HostKey, (MlagPlace, u32)>,
     peer_old: BTreeSet<HostKey>,
@@ -199,7 +203,7 @@ impl Engine {
         Engine {
             conf: Config::default(), me: None, instance, started: now, restarted, ports: None, ports_at: now, session: None, lost_at: now, link_at: now, lost_why: String::new(),
             farewell: None, backup: None, refused: None, verdict: Verdict::Unknown, role: Role::None, serving: false, rejoin: false, bonds: BTreeMap::new(),
-            peer_state: None, peer_bonds: None, owed: vec![], setup: None, first, applied: 0, filter_error: None, told_state: None, told_bonds: None,
+            peer_state: None, peer_bonds: None, owed: vec![], setup: None, first, applied: 0, filter_error: None, told_state: None, told_bonds: None, shut: BTreeSet::new(),
             hosts: BTreeMap::new(), peer_hosts: BTreeMap::new(), peer_old: BTreeSet::new(), neighbors: BTreeMap::new(), pending_hosts: BTreeMap::new(),
             pending_neighbors: BTreeMap::new(), forgotten: true, pim: [0, 1].map(|_| Family { gone_at: Some(now), ..Family::default() }), own, addresses: vec![], stats: Stats::default(), out: vec![], conflicts_logged: vec![],
         }
@@ -281,7 +285,11 @@ impl Engine {
             self.link_at = now;
         }
         if was && !self.link_up() && self.session.is_some() {
-            self.out.push(Out::Probe);
+            // Also the case if the other router has lost its power. It must not cost hosts both
+            // their links, so this waits for an answer over the backup address.
+            let why = "the peer link is down";
+            self.out.push(Out::Close(why.into()));
+            self.closed(why, now);
         }
         self.settle(now);
     }
@@ -293,6 +301,9 @@ impl Engine {
                 warn!("frames from the other router cannot be kept from bonds that it serves itself: {e}");
             }
             self.filter_error = error;
+        }
+        if let Some(s) = self.setup.as_ref().filter(|s| s.generation <= generation) {
+            self.shut = s.bonds.iter().filter(|b| b.shared && self.filter_error.is_none()).map(|b| b.id).collect();
         }
         self.settle(now);
     }
@@ -350,7 +361,8 @@ impl Engine {
     pub fn opened(&mut self, ours: &Hello, theirs: Hello, now: Instant) {
         info!("session with {}", show_mac(&theirs.id));
         self.stats.sessions += 1;
-        self.session = Some(Session { hello: theirs, since: now, heard: now, sent: now, synced: false, told: false, new: true });
+        let bonds = self.bonds.iter().filter(|b| b.1.up).map(|(i, b)| (*i, b.seq)).collect();
+        self.session = Some(Session { hello: theirs, since: now, heard: now, sent: now, synced: false, told: false, new: true, bonds });
         (self.farewell, self.refused, self.forgotten) = (None, None, false);
         (self.told_state, self.told_bonds) = (None, None);
         self.owed.clear();
@@ -412,6 +424,14 @@ impl Engine {
                 for (i, seq) in l {
                     if let Some(b) = self.bonds.get_mut(&i).filter(|b| b.seq == seq) {
                         b.acked = Some(seq);
+                    }
+                }
+            }
+            Message::Shut(l) => {
+                // It has said so before it could hear that one is down.
+                for i in l {
+                    if let Some(b) = self.bonds.get_mut(&i).filter(|b| s.bonds.get(&i) == Some(&b.seq)) {
+                        b.acked = Some(b.seq);
                     }
                 }
             }
@@ -803,19 +823,23 @@ impl Engine {
         let held = self.held(now);
         let second = self.role == Role::Secondary;
         let together = self.verdict == Verdict::Together;
+        // The other router may have a closed filter all the time, but has not said so yet.
+        let new = self.session.as_ref().is_some_and(|s| s.new);
+        let quiet: BTreeSet<u16> = self.setup.iter().flat_map(|s| &s.bonds).filter(|b| b.quiet).map(|b| b.id).collect();
         let bonds = bonds.into_iter().map(|(name, id)| {
             let alone = self.strangers(id);
             // Unless we have been told, we take care not to send anything twice.
             let there = self.peer_bonds.as_ref().is_none_or(|b| b.get(&id).is_some_and(|b| b.up));
             let b = self.bonds[&id];
             let shared = there && !alone;
-            MlagBond { name, id, hold: held.is_some(), shared, quiet: together && !alone && !(b.up && b.acked == Some(b.seq)), alone }
+            MlagBond { name, id, hold: held.is_some(), shared, quiet: together && !alone && !(b.up && b.acked == Some(b.seq)) && (!new || !b.up || quiet.contains(&id)), alone }
         }).collect();
         let tunnels = self.serving && !p.shutdown && !(second && (self.verdict == Verdict::Apart || together && self.fatal()));
         let mut s = MlagSetup {
             generation: self.setup.as_ref().map_or(self.first, |s| s.generation.max(self.first)), ask: false, peer_link, system: p.system_mac.map(|m| (m, p.system_priority)), bonds,
             anycast: p.anycast.filter(|_| tunnels), own: self.own.iter().map(|(n, a)| (n.clone(), *a)).collect(), first: self.role == Role::Primary,
         };
+        self.shut.retain(|i| s.bonds.iter().any(|b| b.id == *i && b.shared));
         if self.setup.as_ref() != Some(&s) {
             s.generation += 1;
             self.setup = Some(s.clone());
@@ -849,6 +873,9 @@ impl Engine {
             let lacp = port.bond.unwrap_or_default();
             Bond { id: *id, name: port.name, up: b.up, seq: b.seq, lacp: lacp.lacp, partner: lacp.partner, mtu: port.mtu, vlans: port.vlans }
         }).collect();
+        if self.told_bonds.is_none() {
+            self.out.push(Out::Send(Message::Shut(self.shut.iter().copied().collect())));
+        }
         if self.told_bonds.as_ref() != Some(&bonds) {
             self.told_bonds = Some(bonds.clone());
             self.out.push(Out::Send(Message::Bonds(bonds)));
