@@ -9,6 +9,8 @@ license.workspace = true
 [dependencies]
 rib-api = { path = "../rib-api" }
 module-api = { path = "../module-api" }
+filter = { path = "../filter" }
+bfd-api = { path = "../bfd-api" }
 libc = "0.2"
 
 [dev-dependencies]

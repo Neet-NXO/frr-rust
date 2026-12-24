@@ -3,6 +3,7 @@
 
 use crate::nl::{self, Attrs, MsgBuf, NlError, NlSock};
 use crate::server::pbr::Rule;
+use crate::config::AddrOptions;
 use rib_api::{Mac, NextHop, Prefix};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -703,8 +704,10 @@ fn set(s: &mut NlSock, index: u32, f: impl FnOnce(&mut MsgBuf)) -> R {
     s.request(libc::RTM_NEWLINK, 0, &nl::ifinfomsg(index, 0, 0), f)
 }
 pub fn set_up(s: &mut NlSock, index: u32, up: bool) -> R {
-    let f = libc::IFF_UP as u32;
-    s.request(libc::RTM_NEWLINK, 0, &nl::ifinfomsg(index, if up { f } else { 0 }, f), |_| {})
+    set_flag(s, index, libc::IFF_UP as u32, up)
+}
+pub fn set_flag(s: &mut NlSock, index: u32, f: u32, on: bool) -> R {
+    s.request(libc::RTM_NEWLINK, 0, &nl::ifinfomsg(index, if on { f } else { 0 }, f), |_| {})
 }
 pub fn set_mtu(s: &mut NlSock, index: u32, mtu: u32) -> R {
     set(s, index, |m| m.u32(IFLA_MTU, mtu))
@@ -716,15 +719,16 @@ pub fn set_master(s: &mut NlSock, index: u32, master: u32) -> R {
     set(s, index, |m| m.u32(IFLA_MASTER, master))
 }
 /// Reason bit 0 is ours; the interface stays down while any reason is left.
-pub fn set_protodown(s: &mut NlSock, index: u32, down: bool) -> R {
+/// `bit`: which of the reasons is ours.
+pub fn set_protodown(s: &mut NlSock, index: u32, down: bool, bit: u8) -> R {
     let on = [down as u8];
     if down {
         set(s, index, |m| m.attr(IFLA_PROTO_DOWN, &on))?;
     }
     let reason = set(s, index, |m| {
         m.nest(IFLA_PROTO_DOWN_REASON, |m| {
-            m.u32(1, 1);
-            m.u32(2, down as u32);
+            m.u32(1, 1 << bit);
+            m.u32(2, (down as u32) << bit);
         })
     });
     if down { reason } else { set(s, index, |m| m.attr(IFLA_PROTO_DOWN, &on)) }
@@ -734,12 +738,15 @@ pub fn set_alias(s: &mut NlSock, index: u32, alias: &str) -> R {
     set(s, index, |m| m.attr(IFLA_IFALIAS, alias.as_bytes()))
 }
 
-pub fn add_addr(s: &mut NlSock, index: u32, c: Cidr) -> R {
+pub fn add_addr(s: &mut NlSock, index: u32, c: Cidr, o: &AddrOptions) -> R {
     let b = nl::ifaddrmsg(c.addr.is_ipv6(), c.len, index);
     s.request(libc::RTM_NEWADDR, nl::NLM_F_CREATE | nl::NLM_F_REPLACE, &b, |m| {
         m.ip(libc::IFA_LOCAL, c.addr);
-        m.ip(libc::IFA_ADDRESS, c.addr);
-        if let (IpAddr::V4(a), true) = (c.addr, c.len < 31) {
+        m.ip(libc::IFA_ADDRESS, o.peer.map_or(c.addr, IpAddr::V4));
+        if let Some(l) = &o.label {
+            m.attr(libc::IFA_LABEL, &[l.as_bytes(), &[0]].concat());
+        }
+        if let (IpAddr::V4(a), true, None) = (c.addr, c.len < 31, o.peer) {
             m.ip(libc::IFA_BROADCAST, IpAddr::V4((u32::from(a) | u32::MAX >> c.len).into()));
         }
     })

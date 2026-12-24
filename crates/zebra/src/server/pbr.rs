@@ -161,6 +161,7 @@ impl Server {
             if self.pbr.rules.contains(&r) || self.pbr.failed.contains_key(&r) {
                 continue;
             }
+            self.debug("pbr", || format!("new rule {} from {} to table {}", r.priority, r.iif, r.table));
             match net::rule(&mut self.ctl, true, &r) {
                 Err(e) if e.errno != libc::EEXIST => {
                     crate::log!("policy routing rule {}: {e}", r.priority);
@@ -263,6 +264,11 @@ impl Server {
                 return Err("this needs forwarding hardware; the Linux kernel's rules do not have it".into())
             }
             _ => return Err(CmdError::Unknown),
+        }
+        if let (Some(a), Some(b)) = (m.src, m.dst) {
+            if a.is_ipv6() != b.is_ipv6() {
+                return Err("source and destination are of different address families".into());
+            }
         }
         self.conf.pbr_maps.insert(key, m);
         self.pbr.failed.clear();

@@ -15,6 +15,7 @@ use crate::obj;
 use crate::dplane::{Batch, Done, Key};
 use crate::nl::{self, MsgBuf};
 use crate::table::{FastMap, PrefixTable};
+use filter::Filters;
 use rib_api::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -54,7 +55,7 @@ pub fn rtprot(p: Proto) -> u8 {
         Proto::Ldp => 193,
         Proto::SrTe => 198,
         // Without routes.
-        Proto::Vrrp | Proto::Bfd => RTPROT_ZEBRA,
+        Proto::Table | Proto::Vrrp | Proto::Bfd => RTPROT_ZEBRA,
     }
 }
 /// Next hop objects and helper routes of our own.
@@ -119,6 +120,8 @@ struct PathKey {
     proto: Proto,
     distance: u8,
     src: Option<IpAddr>,
+    /// Source address from a route map, used instead.
+    map_src: Option<IpAddr>,
     /// Which connection of the protocol it is from, see `Rib::new_generation`.
     generation: bool,
 }
@@ -128,7 +131,7 @@ impl PathKey {
     fn sub(&self) -> u32 {
         match self.proto {
             Proto::Kernel => self.metric,
-            Proto::Static => self.distance as u32,
+            Proto::Static => static_sub(self.distance, self.metric),
             Proto::Connected => self.group,
             _ => 0,
         }
@@ -140,9 +143,14 @@ impl PathKey {
     fn kernel(&self) -> Option<(u32, Proto, Option<IpAddr>)> {
         match self.proto {
             Proto::Kernel | Proto::Connected => None,
-            p => Some((self.group, p, self.src)),
+            p => Some((self.group, p, self.map_src.or(self.src))),
         }
     }
+}
+
+/// Tells apart static routes for the same prefix.
+pub fn static_sub(distance: u8, metric: u32) -> u32 {
+    metric.wrapping_mul(256) ^ metric >> 24 ^ distance as u32
 }
 
 struct Path {
@@ -162,6 +170,40 @@ struct GroupKey {
     /// Of the routes. Each MTU needs a group of its own: given a route without
     /// one, the kernel takes over that of any other route with the same group.
     mtu: Option<u32>,
+    /// Next hops that a route map has denied, by position.
+    skip: u64,
+}
+
+impl GroupKey {
+    fn new(vrf: u32, v6: bool, nhs: NextHopGroup) -> GroupKey {
+        GroupKey { vrf, v6, nhs, fec: None, mtu: None, skip: 0 }
+    }
+    fn denied(&self, i: usize) -> bool {
+        i < 64 && self.skip & 1 << i != 0
+    }
+    /// Those that may be used.
+    fn hops(&self) -> impl Iterator<Item = &NextHop> {
+        self.nhs.nexthops().iter().enumerate().filter(|(i, _)| !self.denied(*i)).map(|(_, n)| n)
+    }
+}
+
+/// Route maps between the protocols and the kernel (`ip protocol NAME route-map`).
+#[derive(Default, PartialEq)]
+pub struct Maps {
+    pub filters: Filters,
+    /// Name by VRF, address family (true: IPv6) and protocol. `None`: any other protocol.
+    pub by: HashMap<(u32, bool, Option<Proto>), String>,
+    pub ifnames: HashMap<u32, String>,
+}
+
+impl Maps {
+    pub fn get(&self, vrf: u32, v6: bool, proto: Proto) -> Option<&str> {
+        // Connected routes are the kernel's business alone.
+        if self.by.is_empty() || proto == Proto::Connected {
+            return None;
+        }
+        self.by.get(&(vrf, v6, Some(proto))).or_else(|| self.by.get(&(vrf, v6, None))).map(|s| s.as_str())
+    }
 }
 
 struct Group {
@@ -179,6 +221,10 @@ impl Group {
     fn active(&self) -> bool {
         !self.resolved.is_empty()
     }
+    /// Such routes have no next hop object.
+    fn rejects(&self) -> bool {
+        self.resolved.first().is_some_and(|r| r.reject)
+    }
 }
 
 /// A resolved next hop, as the kernel wants it.
@@ -190,6 +236,8 @@ struct Rnh {
     onlink: bool,
     weight: u8,
     encap: Encap,
+    /// Without interface: answer with an ICMP message.
+    reject: bool,
 }
 
 /// Put what an outer route wants around what an inner one wants.
@@ -384,7 +432,9 @@ pub struct Rib {
     dying: Vec<VrfRib>,
     topo: Topology,
     tracked: FastMap<TrackKey, Tracked>,
-    resolve_via_default: bool,
+    /// Where a default route does not serve to reach next hops: (VRF, IPv6).
+    no_default: HashSet<(u32, bool)>,
+    maps: Maps,
     pub nh_events: Vec<NextHopStatus>,
     /// Policies that can or cannot be used any more.
     pub policy_events: Vec<(u32, IpAddr, bool)>,
@@ -716,7 +766,7 @@ impl Core {
             let to = match a {
                 Lfe::Pop(v) if vrfs.contains_key(v) => {
                     // The loopback interface stands for the default VRF.
-                    vec![Rnh { v6: false, gw: None, ifindex: if *v == 0 { 1 } else { *v }, onlink: false, weight: 1, encap: Encap::None }]
+                    vec![Rnh { v6: false, gw: None, ifindex: if *v == 0 { 1 } else { *v }, onlink: false, weight: 1, encap: Encap::None, reject: false }]
                 }
                 Lfe::Pop(_) => vec![],
                 Lfe::Forward(g) => {
@@ -785,7 +835,7 @@ impl Core {
     }
 
     fn watch_group(&mut self, key: &GroupKey, on: bool) {
-        for n in key.nhs.nexthops() {
+        for n in key.hops() {
             if let Some((vrf, a)) = dependency(key, n) {
                 self.watch(vrf, a, on);
             }
@@ -799,7 +849,9 @@ impl Core {
             let Some(slot) = *val else { return };
             let mut slot = slot & !(QUEUED | FAILED);
             let want = self.best(slot, Group::active).and_then(|k| k.kernel());
-            let body = |proto| nl::rtmsg(p.is_ipv6(), p.len(), table, proto, 0, if proto == 0 { 0 } else { libc::RTN_UNICAST }, 0);
+            let reject = want.is_some_and(|w| self.groups[w.0].rejects());
+            let ty = if reject { libc::RTN_UNREACHABLE } else { libc::RTN_UNICAST };
+            let body = |proto| nl::rtmsg(p.is_ipv6(), p.len(), table, proto, 0, if proto == 0 { 0 } else { ty }, 0);
             let common = |m: &mut MsgBuf| {
                 if !p.is_default() {
                     m.ip(libc::RTA_DST, p.addr());
@@ -808,7 +860,7 @@ impl Core {
                 m.u32(libc::RTA_PRIORITY, KERNEL_METRIC);
             };
             if let Some((g, proto, src)) = want {
-                if self.groups[g].kernel.is_none() {
+                if !reject && self.groups[g].kernel.is_none() {
                     self.sync_group(g);
                 }
                 slot |= INSTALLED;
@@ -823,7 +875,9 @@ impl Core {
                     if let Some(mtu) = mtu {
                         m.nest(libc::RTA_METRICS, |m| m.u32(nl::RTAX_MTU, mtu));
                     }
-                    m.u32(nl::RTA_NH_ID, kid);
+                    if !reject {
+                        m.u32(nl::RTA_NH_ID, kid);
+                    }
                     m.end();
                 });
             } else if slot & INSTALLED != 0 {
@@ -877,7 +931,7 @@ struct Resolver<'a> {
     core: &'a Core,
     vrfs: &'a FastMap<u32, VrfRib>,
     topo: &'a Topology,
-    via_default: bool,
+    no_default: &'a HashSet<(u32, bool)>,
 }
 
 impl Resolver<'_> {
@@ -889,12 +943,12 @@ impl Resolver<'_> {
             let ll = matches!(a, IpAddr::V6(a) if a.segments()[0] & 0xffc0 == 0xfe80);
             !ll && (n.onlink || !self.topo.subnets.iter().any(|(i, p)| *i == ifindex && p.contains(a)))
         });
-        Some(Rnh { v6: gw.map_or(v6, |a| a.is_ipv6()), gw, ifindex, onlink, weight: n.weight, encap: without_implicit_null(n.encap) })
+        Some(Rnh { v6: gw.map_or(v6, |a| a.is_ipv6()), gw, ifindex, onlink, weight: n.weight, encap: without_implicit_null(n.encap), reject: false })
     }
 
     fn group(&self, k: &GroupKey) -> Vec<Rnh> {
-        if k.nhs.nexthops().iter().any(|n| n.blackhole) {
-            return vec![Rnh { v6: k.v6, gw: None, ifindex: 0, onlink: false, weight: 1, encap: Encap::None }];
+        if let Some(n) = k.hops().find(|n| n.blackhole) {
+            return vec![Rnh { v6: k.v6, gw: None, ifindex: 0, onlink: false, weight: 1, encap: Encap::None, reject: n.reject }];
         }
         let mut v = self.members(k, &mut vec![]);
         // The same next hop found in two ways gets both shares.
@@ -927,7 +981,7 @@ impl Resolver<'_> {
             a => a,
         };
         let usable = self.topo.usable.contains(&dev);
-        usable.then_some(Rnh { v6: gw.is_ipv6(), gw: Some(gw), ifindex: dev, onlink: true, weight: n.weight, encap: n.encap })
+        usable.then_some(Rnh { v6: gw.is_ipv6(), gw: Some(gw), ifindex: dev, onlink: true, weight: n.weight, encap: n.encap, reject: false })
     }
 
     fn members(&self, k: &GroupKey, stack: &mut Vec<(u32, IpAddr)>) -> Vec<Rnh> {
@@ -972,7 +1026,7 @@ impl Resolver<'_> {
 
     fn members_of(&self, k: &GroupKey, backup: bool, stack: &mut Vec<(u32, IpAddr)>) -> Vec<Rnh> {
         let mut v = vec![];
-        for n in k.nhs.nexthops().iter().filter(|n| n.backup == backup) {
+        for n in k.hops().filter(|n| n.backup == backup) {
             if let (true, Some(a)) = (n.color != 0, n.gateway) {
                 let own = without_implicit_null(n.encap);
                 let via = self.policy(n.color, a, stack);
@@ -1011,7 +1065,7 @@ impl Resolver<'_> {
         stack.push((vrf, a));
         let r = self.vrfs.get(&vrf).and_then(|v| {
             v.table.lookup(a, |p, slot| {
-                if p.is_default() && !self.via_default {
+                if p.is_default() && self.no_default.contains(&(vrf, p.is_ipv6())) {
                     return None;
                 }
                 let c = self.core.candidates(slot);
@@ -1025,12 +1079,12 @@ impl Resolver<'_> {
     /// Reach `a` using a route. `None`: try the next one. `Some(None)`: unreachable.
     fn through(&self, prefix: Prefix, path: &PathKey, a: IpAddr, recursive: bool, stack: &mut Vec<(u32, IpAddr)>) -> Option<Option<Reach>> {
         let k = &self.core.groups[path.group].key;
-        let nhs = k.nhs.nexthops();
+        let nhs: Vec<&NextHop> = k.hops().collect();
         if nhs.iter().any(|n| n.blackhole) {
             return Some(None);
         }
         let attached = nhs.iter().all(|n| n.gateway.is_none() && n.ifindex != 0);
-        let depends = |n: &NextHop| dependency(k, n).is_some_and(|d| stack.contains(&d));
+        let depends = |n: &&NextHop| dependency(k, n).is_some_and(|d| stack.contains(&d));
         if !recursive && !attached || nhs.iter().any(depends) {
             return None;
         }
@@ -1079,7 +1133,8 @@ impl Rib {
             dying: vec![],
             topo: Topology::default(),
             tracked: Default::default(),
-            resolve_via_default: true,
+            no_default: HashSet::new(),
+            maps: Maps::default(),
             nh_events: vec![],
             policy_events: vec![],
             label_errors: vec![],
@@ -1159,9 +1214,9 @@ impl Rib {
     }
 
     /// The caller must add a reference.
-    fn intern(&mut self, vrf: u32, v6: bool, proto: Proto, generation: bool, a: &RouteAttrs, fec: Option<Rc<Vec<FecLabel>>>) -> u32 {
-        let group = self.intern_group(GroupKey { vrf, v6, nhs: a.group.clone(), fec, mtu: a.mtu });
-        let key = PathKey { group, metric: a.metric, tag: a.tag, proto, distance: a.distance, src: a.src, generation };
+    fn intern(&mut self, vrf: u32, v6: bool, proto: Proto, generation: bool, a: &RouteAttrs, fec: Option<Rc<Vec<FecLabel>>>, (skip, map_src): (u64, Option<IpAddr>)) -> u32 {
+        let group = self.intern_group(GroupKey { vrf, v6, nhs: a.group.clone(), fec, mtu: a.mtu, skip });
+        let key = PathKey { group, metric: a.metric, tag: a.tag, proto, distance: a.distance, src: a.src, map_src, generation };
         let core = &mut self.core;
         *core.path_ids.entry(key).or_insert_with(|| {
             core.groups[group].refs += 1;
@@ -1174,6 +1229,87 @@ impl Rib {
             return None;
         }
         self.core.fecs.get(p).cloned()
+    }
+
+    /// What the route map for `proto` makes of a route: denied next hops, and a source address.
+    fn mapped(&self, vrf: u32, p: &Prefix, proto: Proto, a: &RouteAttrs) -> (u64, Option<IpAddr>) {
+        let Some(name) = self.maps.get(vrf, p.is_ipv6(), proto) else { return (0, None) };
+        let (mut skip, mut src) = (0, None);
+        for (i, n) in a.group.nexthops().iter().enumerate().take(64) {
+            let ifindex = match n.gateway {
+                Some(g) if n.ifindex == 0 => {
+                    let r = self.resolver().gateway(n.vrf.map_or(vrf, |v| v.0), g, false, &mut vec![]);
+                    r.and_then(|r| r.nhs.first().map(|n| n.ifindex)).unwrap_or(0)
+                }
+                _ => n.ifindex,
+            };
+            let mut r = filter::Route {
+                metric: Some(a.metric), tag: a.tag, proto: Some(proto), nexthop: n.gateway, blackhole: n.blackhole,
+                instance: if proto == Proto::Table { a.tag } else { 0 },
+                ifname: self.maps.ifnames.get(&ifindex).map_or("", |n| n), ..filter::Route::new(*p)
+            };
+            if self.maps.filters.route_map(name, &mut r) == Some(true) {
+                src = r.src.filter(|s| s.is_ipv6() == p.is_ipv6()).or(src);
+            } else {
+                skip |= 1 << i;
+            }
+        }
+        (skip, src)
+    }
+
+    /// Change the route maps, and pass the routes through them again that they concern.
+    pub fn set_maps(&mut self, m: Maps) {
+        if m == self.maps {
+            return;
+        }
+        let old = std::mem::replace(&mut self.maps, m);
+        let changed = |vrf, v6, proto| match (old.get(vrf, v6, proto), self.maps.get(vrf, v6, proto)) {
+            (None, None) => false,
+            (Some(a), Some(b)) if a == b => old.filters != self.maps.filters || old.ifnames != self.maps.ifnames && self.maps.filters.uses_interfaces(a),
+            _ => true,
+        };
+        let mut hit = HashSet::new();
+        for (v, v6, p) in self.families() {
+            if changed(v, v6, p) {
+                hit.insert((v, v6, p));
+            }
+        }
+        self.map_again(&hit);
+    }
+
+    fn families(&self) -> impl Iterator<Item = (u32, bool, Proto)> + '_ {
+        self.vrfs.keys().flat_map(|v| [(*v, false), (*v, true)]).flat_map(|(v, f)| Proto::ALL.map(|p| (v, f, p)))
+    }
+
+    fn map_again(&mut self, wanted: &HashSet<(u32, bool, Proto)>) {
+        if wanted.is_empty() {
+            return;
+        }
+        let mut todo = vec![];
+        for v in self.vrfs.values() {
+            // By family and protocol.
+            let hit: Vec<[bool; 2]> = Proto::ALL.iter().map(|p| [false, true].map(|v6| wanted.contains(&(v.id, v6, *p)))).collect();
+            if !hit.iter().flatten().any(|h| *h) {
+                continue;
+            }
+            v.table.for_each(|p, slot| {
+                for c in self.core.candidates(slot) {
+                    if hit[self.core.paths[c].key.proto as usize][p.is_ipv6() as usize] {
+                        todo.push((v.id, p, c));
+                    }
+                }
+            });
+        }
+        // The paths must not go away while the list refers to them.
+        todo.iter().for_each(|t| self.core.paths[t.2].refs += 1);
+        for (vrf, p, c) in todo {
+            let k = self.core.paths[c].key;
+            let a = self.core.attrs(&k);
+            if self.mapped(vrf, &p, k.proto, &a) != (self.core.groups[k.group].key.skip, k.map_src) {
+                self.set_generation(vrf, p, k.proto, k.generation, Ok(&a));
+            }
+            self.core.release_path(c);
+        }
     }
 
     pub fn apply(&mut self, proto: Proto, b: &RouteBatch) -> bool {
@@ -1189,14 +1325,16 @@ impl Rib {
         for (i, op) in b.ops().iter().enumerate() {
             if let Some(a) = op.attrs {
                 let f = op.prefix.is_ipv6() as usize;
-                if let Some(fec) = self.fec(vrf, &op.prefix, proto) {
-                    let id = self.intern(vrf, f == 1, proto, generation, &b.all_attrs()[a.index()], Some(fec));
+                let fec = self.fec(vrf, &op.prefix, proto);
+                if fec.is_some() || self.maps.get(vrf, f == 1, proto).is_some() {
+                    let a = &b.all_attrs()[a.index()];
+                    let id = self.intern(vrf, f == 1, proto, generation, a, fec, self.mapped(vrf, &op.prefix, proto, a));
                     self.core.paths[id].refs += 1;
                     labeled.push((i, id));
                     continue;
                 }
                 if ids[a.index()][f].is_none() {
-                    let id = self.intern(vrf, f == 1, proto, generation, &b.all_attrs()[a.index()], None);
+                    let id = self.intern(vrf, f == 1, proto, generation, &b.all_attrs()[a.index()], None, (0, None));
                     self.core.paths[id].refs += 1;
                     ids[a.index()][f] = Some(id);
                 }
@@ -1235,7 +1373,7 @@ impl Rib {
         let (id, sub) = match new {
             Ok(a) => {
                 let fec = self.fec(vrf, &p, proto);
-                let id = self.intern(vrf, p.is_ipv6(), proto, generation, a, fec);
+                let id = self.intern(vrf, p.is_ipv6(), proto, generation, a, fec, self.mapped(vrf, &p, proto, a));
                 self.core.paths[id].refs += 1;
                 (Some(id), self.core.paths[id].key.sub())
             }
@@ -1253,7 +1391,7 @@ impl Rib {
         self.set(vrf, p, Proto::Connected, Ok(&Self::connected_attrs(ifindex)));
     }
     pub fn del_connected(&mut self, vrf: u32, p: Prefix, ifindex: u32) {
-        let key = GroupKey { vrf, v6: p.is_ipv6(), nhs: Self::connected_attrs(ifindex).group, fec: None, mtu: None };
+        let key = GroupKey { vrf, v6: p.is_ipv6(), nhs: Self::connected_attrs(ifindex).group, fec: None, mtu: None, skip: 0 };
         if let Some(g) = self.core.group_ids.get(&key).copied() {
             self.set(vrf, p, Proto::Connected, Err(g));
         }
@@ -1333,7 +1471,7 @@ impl Rib {
     // ---- next hops ----
 
     fn resolver(&self) -> Resolver<'_> {
-        Resolver { core: &self.core, vrfs: &self.vrfs, topo: &self.topo, via_default: self.resolve_via_default }
+        Resolver { core: &self.core, vrfs: &self.vrfs, topo: &self.topo, no_default: &self.no_default }
     }
 
     pub fn set_topology(&mut self, t: Topology) {
@@ -1341,12 +1479,33 @@ impl Rib {
             self.core.l3vnis = t.l3vnis.clone();
             self.topo = t;
             self.core.nh_dirty = true;
+            let by_link = |n: &str| self.maps.filters.uses_interfaces(n);
+            if !self.maps.by.is_empty() {
+                let hit = self.families().filter(|(v, f, p)| self.maps.get(*v, *f, *p).is_some_and(by_link)).collect();
+                self.map_again(&hit);
+            }
         }
     }
 
-    pub fn set_via_default(&mut self, on: bool) {
-        self.resolve_via_default = on;
-        self.core.nh_dirty = true;
+    /// `v`: where a default route does not serve to reach next hops, by VRF and family (true: IPv6).
+    pub fn set_no_default(&mut self, v: HashSet<(u32, bool)>) {
+        self.core.nh_dirty |= v != self.no_default;
+        self.no_default = v;
+    }
+
+    /// Report all tracked next hops, or those of one VRF, again.
+    pub fn report_all(&mut self) {
+        self.nh_events.extend(self.tracked.values().filter_map(|t| t.status.clone()));
+    }
+
+    /// Everything that clients track.
+    pub fn all_tracked(&self) -> impl Iterator<Item = &NextHopStatus> {
+        self.tracked.values().filter_map(|t| t.status.as_ref())
+    }
+
+    /// Protocol of the route that is used for `p`.
+    pub fn best_proto(&self, vrf: u32, p: &Prefix) -> Option<Proto> {
+        self.core.best(self.vrfs.get(&vrf)?.table.get(p)?, Group::active).map(|k| k.proto)
     }
 
     pub fn track(&mut self, vrf: u32, a: IpAddr, color: u32) {
@@ -1393,7 +1552,7 @@ impl Rib {
 
     pub fn set_policy(&mut self, color: u32, end: IpAddr, path: Option<NextHopGroup>) {
         let new = path.map(|nhs| {
-            let g = self.intern_group(GroupKey { vrf: 0, v6: end.is_ipv6(), nhs, fec: None, mtu: None });
+            let g = self.intern_group(GroupKey::new(0, end.is_ipv6(), nhs));
             self.core.groups[g].refs += 1;
             g
         });
@@ -1411,7 +1570,7 @@ impl Rib {
         let new = action.map(|a| match a {
             LabelAction::PopToVrf(v) => Lfe::Pop(v.0),
             LabelAction::Forward(nhs) => {
-                let g = self.intern_group(GroupKey { vrf: 0, v6: false, nhs, fec: None, mtu: None });
+                let g = self.intern_group(GroupKey::new(0, false, nhs));
                 self.core.groups[g].refs += 1;
                 Lfe::Forward(g)
             }
@@ -1546,6 +1705,19 @@ impl Rib {
     /// Is there a route of ours for `p` in the kernel?
     pub fn owns(&self, vrf: u32, p: &Prefix) -> bool {
         self.vrfs.get(&vrf).and_then(|v| v.table.get(p)).is_some_and(|s| s & INSTALLED != 0)
+    }
+
+    /// The route for `p` in the kernel is no longer ours.
+    pub fn disown(&mut self, vrf: u32, p: Prefix) {
+        if let Some(v) = self.vrfs.get_mut(&vrf) {
+            v.table.update(&p, |s| s.iter_mut().for_each(|s| *s &= !INSTALLED));
+        }
+    }
+
+    /// Is there a route of ours for `p` that is not in the kernel?
+    pub fn gave_up(&self, vrf: u32, p: &Prefix) -> bool {
+        let slot = self.vrfs.get(&vrf).and_then(|v| v.table.get(p)).filter(|s| s & INSTALLED == 0);
+        slot.is_some_and(|s| self.core.candidates(s).into_iter().any(|c| self.core.paths[c].key.kernel().is_some()))
     }
 
     /// The kernel, or someone else, changed the members of a group of ours.
@@ -1845,7 +2017,8 @@ impl Rib {
                 if *slot & (INSTALLED | QUEUED) != INSTALLED {
                     return;
                 }
-                let want = core.best(*slot, Group::active).and_then(|k| k.kernel()).map(|k| core.id_base + GROUP_OFFSET + k.0);
+                let want = core.best(*slot, Group::active).and_then(|k| k.kernel())
+                    .map(|k| if core.groups[k.0].rejects() { 0 } else { core.id_base + GROUP_OFFSET + k.0 });
                 if have.get(&p) != want {
                     *slot |= QUEUED;
                     q.push(p);
@@ -1923,14 +2096,14 @@ impl Rib {
     // ---- show ----
 
     /// Rows for `show ip route`; formatting and sorting are left to the caller's thread.
-    pub fn view(&self, vrf: u32, want: impl Fn(&Prefix, Proto) -> bool, ifname: &dyn Fn(u32) -> String, json: bool) -> RouteView {
+    pub fn view(&self, vrf: u32, want: impl Fn(&Prefix, Proto, u32) -> bool, ifname: &dyn Fn(u32) -> String, json: bool) -> RouteView {
         let mut out = RouteView::default();
         let Some(v) = self.vrfs.get(&vrf) else { return out };
         v.table.for_each(|p, slot| {
             let best = self.core.best(slot, Group::active);
             for c in self.core.candidates(slot) {
                 let k = self.core.paths[c].key;
-                if !want(&p, k.proto) {
+                if !want(&p, k.proto, k.tag) {
                     continue;
                 }
                 let selected = best == Some(k);
@@ -1946,6 +2119,46 @@ impl Rib {
             }
         });
         out
+    }
+
+    /// Neighbors to send to for `a`; empty if it cannot be reached.
+    pub fn reach(&self, vrf: u32, a: IpAddr) -> Vec<NextHop> {
+        self.status(vrf, a, 0).nexthops
+    }
+
+    /// Single next hops in the kernel: id, interface, gateway.
+    pub fn singles(&self) -> Vec<(u32, u32, Option<IpAddr>)> {
+        self.core.singles.iter().map(|(i, s)| (self.core.id_base + i, s.key.ifindex, s.key.gw)).collect()
+    }
+
+    /// VRF, table, and the number of IPv4 and IPv6 prefixes.
+    pub fn table_sizes(&self) -> Vec<(u32, u32, (usize, usize))> {
+        let mut v: Vec<_> = self.vrfs.values().map(|v| (v.id, v.table_id, v.table.len())).collect();
+        v.sort();
+        v
+    }
+
+    /// Number of IPv4 and IPv6 routes.
+    pub fn routes_by_proto(&self) -> BTreeMap<Proto, (usize, usize)> {
+        let mut n: BTreeMap<Proto, (usize, usize)> = BTreeMap::new();
+        for v in self.vrfs.values() {
+            v.table.for_each(|p, slot| {
+                for c in self.core.candidates(slot) {
+                    let e = n.entry(self.core.paths[c].key.proto).or_default();
+                    if p.is_ipv6() { e.1 += 1 } else { e.0 += 1 }
+                }
+            });
+        }
+        n
+    }
+
+    /// Routers behind VXLANs that routes lead to: VNI, address, MAC address.
+    pub fn vxlan_hops(&self) -> BTreeSet<(u32, IpAddr, Mac)> {
+        let of = |r: &Rnh| match r.encap {
+            Encap::Vxlan { vni, router_mac } => Some((vni, r.gw?, router_mac)),
+            _ => None,
+        };
+        self.core.groups.iter().flat_map(|(_, g)| g.resolved.iter().filter_map(of)).collect()
     }
 
     /// Prefixes that contain `a`, longest first.
@@ -1970,11 +2183,19 @@ impl Rib {
             if n > 0 {
                 s.push_str("\n       ");
             }
+            if h.reject {
+                s.push_str(" unreachable (ICMP unreachable)");
+                continue;
+            }
             let _ = one(&mut s, h.gateway, h.ifindex);
             s.push_str(&fmt_encap(&h.encap));
+            if g.key.denied(n) {
+                s.push_str(" inactive (denied by route map)");
+                continue;
+            }
             if h.gateway.is_some() && h.ifindex == 0 {
                 let r = NextHopGroup::new(vec![*h], g.key.nhs.recursive);
-                let r = self.resolver().group(&GroupKey { vrf: g.key.vrf, v6: g.key.v6, nhs: r, fec: g.key.fec.clone(), mtu: None });
+                let r = self.resolver().group(&GroupKey { vrf: g.key.vrf, v6: g.key.v6, nhs: r, fec: g.key.fec.clone(), mtu: None, skip: 0 });
                 match r.as_slice() {
                     [] => s.push_str(" inactive"),
                     [r] if r.gw == h.gateway && r.encap == without_implicit_null(h.encap) => {
@@ -2032,7 +2253,7 @@ impl Rib {
             }
             j
         };
-        for h in g.key.nhs.nexthops() {
+        for (i, h) in g.key.nhs.nexthops().iter().enumerate() {
             let mut j = one(h.gateway, h.ifindex, &h.encap);
             j.put("weight", h.weight as u32);
             if h.backup {
@@ -2043,11 +2264,16 @@ impl Rib {
             }
             if h.blackhole {
                 j.put("unreachable", true);
-                j.put("blackhole", true);
+                j.put(if h.reject { "reject" } else { "blackhole" }, true);
+            }
+            if g.key.denied(i) {
+                j.put("deniedByRouteMap", true);
+                all.push(j);
+                continue;
             }
             if h.gateway.is_some() && h.ifindex == 0 {
                 let nhs = NextHopGroup::new(vec![*h], g.key.nhs.recursive);
-                let r = self.resolver().group(&GroupKey { vrf: g.key.vrf, v6: g.key.v6, nhs, fec: g.key.fec.clone(), mtu: None });
+                let r = self.resolver().group(&GroupKey { vrf: g.key.vrf, v6: g.key.v6, nhs, fec: g.key.fec.clone(), mtu: None, skip: 0 });
                 let r = r.as_slice();
                 j.put("recursive", r.first().is_some_and(|f| r.len() > 1 || f.gw != h.gateway));
                 if !r.is_empty() {
@@ -2203,6 +2429,9 @@ pub struct RouteRow {
 pub struct RouteView {
     pub rows: Vec<RouteRow>,
     pub paths: FastMap<u32, (Proto, String)>,
-    /// For JSON: id, name and table of the VRF.
-    pub vrf: Option<(u32, String, u32)>,
+    /// Id, name and table of the VRF.
+    pub vrf: (u32, String, u32),
+    pub json: bool,
+    /// One of several: say of which VRF.
+    pub titled: bool,
 }

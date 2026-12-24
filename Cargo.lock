@@ -1401,6 +1401,8 @@ dependencies = [
 name = "zebra"
 version = "0.1.0"
 dependencies = [
+ "bfd-api",
+ "filter",
  "libc",
  "module-api",
  "rib-api",

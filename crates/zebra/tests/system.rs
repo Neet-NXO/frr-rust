@@ -1847,3 +1847,248 @@ fn labels_without_kernel_support() {
     wait();
     assert!(ip("route").contains("3.3.3.3"));
 }
+
+#[test]
+fn static_route_options() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    let route = |x: &str| ip(&format!("route show {x}"));
+    conf(&h, "ip route 20.0.0.0 255.0.0.0 10.0.1.2\nip route 21.0.0.0/8 reject\nip route 22.0.0.0/8 blackhole\n\
+              ip route 23.0.0.0/8 10.0.1.2 table 77\nip route 24.0.0.0/8 10.0.1.2 weight 3000\nip route 24.0.0.0/8 10.0.2.2 weight 1000\n\
+              ip route 25.0.0.0/8 10.0.1.2 metric 50\nip route 25.0.0.0/8 10.0.2.2 metric 20");
+    eventually("mask", || route("20.0.0.0/8").contains("via 10.0.1.2 dev a0"));
+    eventually("reject", || route("21.0.0.0/8").starts_with("unreachable"));
+    eventually("blackhole", || route("22.0.0.0/8").starts_with("blackhole"));
+    eventually("table", || ip("route show table 77").contains("23.0.0.0/8") && route("23.0.0.0/8").is_empty());
+    eventually("weights", || route("24.0.0.0/8").contains("weight 255") && route("24.0.0.0/8").contains("weight 85"));
+    eventually("lower metric", || route("25.0.0.0/8").contains("via 10.0.2.2"));
+    ip("link set b0 down");
+    eventually("higher metric", || route("25.0.0.0/8").contains("via 10.0.1.2"));
+    // Nothing has been changed by the comparison with the kernel.
+    h.run("resync").unwrap();
+    wait();
+    assert!(route("21.0.0.0/8").starts_with("unreachable"));
+    ip("route del 21.0.0.0/8");
+    eventually("put back", || route("21.0.0.0/8").starts_with("unreachable"));
+    let c = h.run("show running-config").unwrap();
+    for l in ["ip route 21.0.0.0/8 reject", "ip route 23.0.0.0/8 10.0.1.2 table 77", "ip route 24.0.0.0/8 10.0.1.2 weight 3000", "ip route 25.0.0.0/8 10.0.1.2 metric 50"] {
+        assert!(c.lines().any(|x| x == l), "{l}\n{c}");
+    }
+    let s = h.run("show static routes").unwrap();
+    assert!(s.contains("10.0.2.2 metric 20 (inactive)") || s.contains("10.0.2.2 metric 20 (active)"), "{s}");
+    conf(&h, "no ip route 23.0.0.0/8 10.0.1.2 table 77\nno ip route 21.0.0.0/8 reject\nno ip route 25.0.0.0/8 10.0.1.2");
+    eventually("removed", || ip("route show table 77").is_empty() && route("21.0.0.0/8").is_empty() && route("25.0.0.0/8").is_empty());
+    assert!(h.run("ip route 1.0.0.0/8 10.0.1.2 nonsense more").is_err());
+}
+
+#[test]
+fn static_routes_with_bfd() {
+    use bfd_api::{mock::MockBfd, SessionState::*};
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    let bfd = MockBfd::new();
+    h.set_bfd(Some(std::sync::Arc::new(bfd.clone())));
+    conf(&h, TWO_LINKS);
+    conf(&h, "ip route 20.0.0.0/8 10.0.1.2 bfd profile fast\nip route 20.0.0.0/8 10.0.2.2 200\n\
+              ip route 9.9.9.9/32 10.0.2.2\nip route 21.0.0.0/8 9.9.9.9 bfd multi-hop source 10.0.2.1");
+    let route = |x: &str| ip(&format!("route show {x}"));
+    let via = |x: &str, gw: &str| route(x).contains(&format!("via {gw} "));
+    eventually("backup until BFD is up", || via("20.0.0.0/8", "10.0.2.2"));
+    eventually("sessions", || bfd.sessions().len() == 2);
+    let s = bfd.sessions();
+    let one = s.iter().find(|s| !s.0.multihop).unwrap();
+    assert_eq!((one.0.peer, one.1.profile.as_deref()), ("10.0.1.2".parse().unwrap(), Some("fast")));
+    let far = s.iter().find(|s| s.0.multihop).unwrap();
+    assert_eq!((far.0.peer, far.0.local), ("9.9.9.9".parse().unwrap(), Some("10.0.2.1".parse().unwrap())));
+    let (a, b) = (one.0.peer, far.0.peer);
+    bfd.set(a, Up);
+    bfd.set(b, Up);
+    eventually("up", || via("20.0.0.0/8", "10.0.1.2") && !route("21.0.0.0/8").is_empty());
+    // Switching the session off says nothing about the path.
+    bfd.set(a, AdminDown);
+    wait();
+    assert!(via("20.0.0.0/8", "10.0.1.2"));
+    bfd.set(a, Up);
+    bfd.set(a, Down);
+    eventually("down", || via("20.0.0.0/8", "10.0.2.2"));
+    assert!(h.run("show bfd static route").unwrap().contains("peer 10.0.1.2 (status: down) route not in use"));
+    bfd.set(a, Up);
+    eventually("up again", || via("20.0.0.0/8", "10.0.1.2"));
+
+    // BFD crashes and comes back: routes stay for as long as sessions may need.
+    h.set_bfd(None);
+    wait();
+    assert!(via("20.0.0.0/8", "10.0.1.2") && !route("21.0.0.0/8").is_empty());
+    let new = MockBfd::new();
+    h.set_bfd(Some(std::sync::Arc::new(new.clone())));
+    eventually("sessions again", || new.sessions().len() == 2);
+    new.set(a, Up);
+    wait();
+    assert!(via("20.0.0.0/8", "10.0.1.2") && !route("21.0.0.0/8").is_empty());
+    eventually("the other one has not come up", || route("21.0.0.0/8").is_empty());
+    assert!(via("20.0.0.0/8", "10.0.1.2"));
+    conf(&h, "no ip route 20.0.0.0/8 10.0.1.2");
+    eventually("deregistered", || new.sessions().len() == 1);
+}
+
+fn filters(text: &str) -> filter::Filters {
+    let (f, r) = filter::Filters::parse(&module_api::config::parse(text));
+    assert!(r.iter().all(|r| r.is_ok()), "{r:?}");
+    f
+}
+
+#[test]
+fn route_maps_to_the_kernel() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    ip("addr add 10.9.9.9/32 dev lo");
+    let (c, rx) = bgp(&h);
+    c.track_nexthop(VrfId::DEFAULT, "9.9.9.9".parse().unwrap()).unwrap();
+    add(&*c, VrfId::DEFAULT, &["10.0.1.2", "10.0.2.2"], &["20.0.0.0/8", "30.0.0.0/8"]);
+    let route = |x: &str| ip(&format!("route show {x}"));
+    let both = |x: &str| route(x).contains("dev a0") && route(x).contains("dev b0");
+    eventually("without maps", || both("20.0.0.0/8") && both("30.0.0.0/8"));
+
+    // A map that does not exist denies.
+    conf(&h, "ip protocol bgp route-map M");
+    eventually("denied", || route("20.0.0.0/8").is_empty() && route("30.0.0.0/8").is_empty());
+    assert!(h.run("show ip route 20.0.0.0/8").unwrap().contains("denied by route map"));
+    h.set_filters(filters("ip prefix-list L seq 5 permit 20.0.0.0/8\nroute-map M permit 10\n match ip address prefix-list L\n match interface b0\n set src 10.9.9.9"));
+    eventually("one next hop, with a source", || route("20.0.0.0/8").contains("dev b0") && !both("20.0.0.0/8") && route("20.0.0.0/8").contains("src 10.9.9.9"));
+    assert!(route("30.0.0.0/8").is_empty());
+    // New routes as well.
+    add(&*c, VrfId::DEFAULT, &["10.0.2.2"], &["20.0.0.0/8"]);
+    add(&*c, VrfId::DEFAULT, &["10.0.2.2"], &["31.0.0.0/8"]);
+    wait();
+    assert!(route("20.0.0.0/8").contains("src 10.9.9.9") && route("31.0.0.0/8").is_empty());
+    ip("link set b0 name c0");
+    eventually("the interface has another name", || route("20.0.0.0/8").is_empty());
+    conf(&h, "no ip protocol bgp route-map M");
+    eventually("no map", || !route("20.0.0.0/8").is_empty() && !route("31.0.0.0/8").is_empty() && !route("20.0.0.0/8").contains("src"));
+
+    // Next hops that the protocol follows.
+    let reachable = |want: bool| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while let Ok(e) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            if matches!(&e, RibEvent::NextHop(s) if s.reachable == want) {
+                return;
+            }
+        }
+        panic!("not {want}");
+    };
+    conf(&h, "ip route 9.0.0.0/8 10.0.1.2");
+    reachable(true);
+    conf(&h, "ip nht bgp route-map N");
+    reachable(false);
+    assert!(h.run("show ip nht").unwrap().contains("bgp(filtered)"));
+    h.set_filters(filters("route-map N permit 10\n match source-protocol static"));
+    reachable(true);
+    conf(&h, "no ip route 9.0.0.0/8\nip route 0.0.0.0/0 10.0.1.2");
+    wait();
+    while rx.try_recv().is_ok() {}
+    conf(&h, "no ip nht resolve-via-default");
+    reachable(false);
+    conf(&h, "ip nht resolve-via-default");
+    reachable(true);
+    assert!(h.run("show running-config").unwrap().contains("\nip nht bgp route-map N\n"));
+}
+
+#[test]
+fn router_ids_and_interfaces() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    let (c, rx) = bgp(&h);
+    c.subscribe(Subscription { vrfs: true, interfaces: true, ..Default::default() }).unwrap();
+    conf(&h, TWO_LINKS);
+    let id = |want: &str| {
+        event(&rx, want, |e| matches!(e, RibEvent::Vrf(v) if v.id == VrfId::DEFAULT && v.router_id == Some(want.parse().unwrap())));
+    };
+    id("10.0.2.1");
+    conf(&h, "router-id 1.1.1.1");
+    id("1.1.1.1");
+    assert_eq!(h.run("show router-id").unwrap(), "router-id 1.1.1.1 vrf default (configured)\n");
+    conf(&h, "no router-id");
+    id("10.0.2.1");
+    conf(&h, "interface a0\n bandwidth 400\n multicast disable\n ip address 10.7.0.1 peer 10.7.0.2/32 label a0:x");
+    event(&rx, "speed", |e| matches!(e, RibEvent::Interface(i) if i.name == "a0" && i.speed == Some(400) && !i.multicast));
+    let a = ip("-o addr show dev a0");
+    assert!(a.contains("inet 10.7.0.1 peer 10.7.0.2/32") && a.contains("a0:x"), "{a}");
+    assert!(!ip("link show a0").contains("MULTICAST"));
+    let r = h.run("show running-config").unwrap();
+    assert!(r.contains(" ip address 10.7.0.1 peer 10.7.0.2/32 label a0:x\n bandwidth 400\n multicast disable\n"), "{r}");
+    conf(&h, "interface a0\n no ip address 10.7.0.1 peer 10.7.0.2/32\n multicast enable");
+    eventually("undone", || !ip("addr show dev a0").contains("10.7.0.1") && ip("link show a0").contains("MULTICAST"));
+    if have_vrf() {
+        conf(&h, "vrf RED\n table 5\n router-id 2.2.2.2");
+        event(&rx, "VRF", |e| matches!(e, RibEvent::Vrf(v) if v.name == "RED" && v.router_id == Some([2, 2, 2, 2].into())));
+        assert!(h.run("show running-config").unwrap().contains("vrf RED\n table 5\n ip router-id 2.2.2.2\n"));
+        assert!(h.run("show interface vrf RED brief").unwrap().contains("RED"));
+    }
+}
+
+#[test]
+fn routes_from_other_tables() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    ip("route add 20.0.0.0/8 via 10.0.1.2 table 100");
+    ip("route add 21.0.0.0/8 via 10.0.1.2 table 100");
+    let main = |x: &str| ip(&format!("route show {x}"));
+    conf(&h, "ip import-table 100");
+    eventually("imported", || main("20.0.0.0/8").contains("via 10.0.1.2") && !main("21.0.0.0/8").is_empty());
+    assert!(h.run("show ip route table").unwrap_err().contains("value"));
+    assert!(h.run("show ip route 20.0.0.0/8").unwrap().contains("t>* 20.0.0.0/8 [15/0]"));
+    ip("route add 22.0.0.0/8 via 10.0.2.2 table 100");
+    ip("route del 21.0.0.0/8 table 100");
+    eventually("follows", || !main("22.0.0.0/8").is_empty() && main("21.0.0.0/8").is_empty());
+    // The kernel removes them without notice.
+    ip("link set b0 down");
+    eventually("gone with the link", || main("22.0.0.0/8").is_empty());
+    wait();
+    assert!(!main("20.0.0.0/8").is_empty());
+    h.set_filters(filters("ip prefix-list L seq 5 permit 23.0.0.0/8\nroute-map M permit 10\n match ip address prefix-list L"));
+    conf(&h, "ip import-table 100 distance 30 route-map M");
+    eventually("filtered", || main("20.0.0.0/8").is_empty());
+    ip("route add 23.0.0.0/8 via 10.0.1.2 table 100");
+    eventually("permitted", || !main("23.0.0.0/8").is_empty());
+    conf(&h, "no ip import-table 100");
+    eventually("over", || main("23.0.0.0/8").is_empty());
+    assert!(ip("route show table 100").contains("23.0.0.0/8"));
+}
+
+#[test]
+fn others_may_replace_our_routes() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    conf(&h, "ip route 20.0.0.0/8 10.0.1.2\nallow-external-route-update");
+    let route = || ip("route show 20.0.0.0/8");
+    eventually("ours", || route().contains("10.0.1.2"));
+    ip("route replace 20.0.0.0/8 via 10.0.2.9 metric 20 proto static");
+    wait();
+    assert!(route().contains("10.0.2.9"));
+    assert!(h.run("show ip route 20.0.0.0/8").unwrap().contains("K>* 20.0.0.0/8 [0/20] via 10.0.2.9"));
+    h.run("resync").unwrap();
+    wait();
+    assert!(route().contains("10.0.2.9"));
+    ip("route del 20.0.0.0/8");
+    eventually("ours when it is gone", || route().contains("10.0.1.2"));
+    ip("route replace 20.0.0.0/8 via 10.0.2.9 metric 20 proto static");
+    wait();
+    conf(&h, "no allow-external-route-update");
+    eventually("ours again", || route().contains("10.0.1.2"));
+}

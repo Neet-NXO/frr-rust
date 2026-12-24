@@ -64,12 +64,40 @@ interface eth2                                 # IPv6 路由通告，选项与 F
 fpm address 192.0.2.10 port 2620               # 以 FPM（netlink 格式）导出转发表
 ```
 
+静态路由的其他写法与选项：`A.B.C.D MASK`、`reject`（回应 ICMP 不可达；`blackhole` 则静默丢弃）、`metric N`、`weight N`、`table N`、
+`encap-behavior H_Encaps_Red`，以及 `bfd [multi-hop] [source 地址] [profile 名称]`（BFD 会话不通时撤下该下一跳；会话被管理性关闭时保持不变）。
+
+```
+ip protocol bgp route-map M                    # 决定协议的哪些路由、哪些下一跳写入内核，也可 set src；不存在的 route-map 视为拒绝
+ip nht bgp route-map N                         # 决定协议可以使用哪些下一跳
+no ip nht resolve-via-default                  # 下一跳不经默认路由解析；IPv6 与各 VRF 分别设置
+router-id 1.1.1.1                              # 未设置时自动选取；每个 VRF 可单独设置
+ip import-table 100 distance 30 route-map M    # 把其他程序写在表 100 里的路由用于默认 VRF
+allow-external-route-update                    # 允许其他程序覆盖本程序写入内核的路由
+zebra protodown reason-bit 7
+debug zebra events                             # 另有 kernel、rib、nht；debug static、debug pbr
+interface eth1
+ ip address 10.0.0.1 peer 10.0.0.2/32 label eth1:x
+ bandwidth 1000                                # Mbit/s，供协议计算开销
+ multicast disable
+```
+
+以上前五项都有对应的 IPv6 写法。`ip protocol ... route-map` 不影响直连路由。
+
 内核没有 MPLS 时，LDP 给已有路由加的标签会被忽略，路由照常下发。
 
 ### 查看
 
-`show interface [NAME|brief]`、`show vrf`、`show ip|ipv6 route [vrf NAME] [summary|协议|地址|前缀]`、`show nexthop-group`、`show mpls table`、`show label-table`、
-`show evpn [vni | mac vni N | arp-cache vni N | es]`、`show segment-routing srv6 locator|sid`、`show pbr map|interface|nexthop-groups`、`show ipv6 nd ra-interfaces`、`show fpm status`、`show memory`，末尾都可加 `json`，字段名沿用 FRR；另有 `show running-config`。
+- 接口与 VRF：`show interface [NAME|brief|description] [vrf NAME|all]`、`show vrf [vni]`、`show ip neighbor`、`show router-id`、`show ip forwarding`
+- 路由：`show ip|ipv6 route [vrf NAME|all] [table N|all] [summary|协议|地址|前缀 [longer-prefixes]|tag N|supernets-only]`，`show ip|ipv6 fib` 只列内核里已有的
+- 下一跳：`show nexthop-group rib [ID|singleton|kernel]`、`show interface nexthop-group`、`show ip|ipv6 nht`（协议跟踪的下一跳及解析结果）
+- 过滤与静态路由：`show ip|ipv6 protocol`、`show ip nht route-map`、`show static routes`、`show bfd static route`
+- 标签：`show mpls table [N]|fec|status`、`show label-table`
+- EVPN：`show evpn [vni [N|detail]]`、`show evpn mac|arp-cache vni N|all`、`rmac|next-hops vni N|all`、`es`、`es-evi`、`es-peer`、`l2-nh`、`access-vlan`
+- 其他：`show segment-routing srv6 locator|sid`、`show pbr map|interface|nexthop-groups`、`show ipv6 nd ra-interfaces`、`show fpm status`
+- 运行状态：`show zebra`、`show zebra client [summary]`、`show zebra dplane|metaq`、`show zebra router table summary`
+
+大部分命令末尾可加 `json`，字段名沿用 FRR。
 `resync` 会与内核全量比对并修复差异。
 
 ## 与系统的同步规则
@@ -77,7 +105,7 @@ fpm address 192.0.2.10 port 2620               # 以 FPM（netlink 格式）导�
 - **本程序到系统**：配置会立即写入内核。接口后来才出现、链路中断或加入 VRF 导致 IPv6 地址丢失时，自动补回。
 - **系统到本程序**：用 `ip` 等工具修改已配置的项目（删地址、改 MTU、启停、改名、移出 VRF、删除接口或 VRF）时，以系统为准，配置随之更新。执行 `write` 后才写入文件。
 - 系统自行添加的地址、接口、VRF、路由会实时显示并参与选路，但不写进配置（避免把 DHCP 地址固化）。
-- 本程序下发的路由（BGP、静态等）被别人删除或覆盖时会重新写入。管理员添加的路由优先于它们。
+- 本程序下发的路由（BGP、静态等）被别人删除或覆盖时会重新写入（可用 `allow-external-route-update` 允许覆盖）。管理员添加的路由优先于它们。
 - 内核事件丢失时自动全量比对。
 
 ## 内存与性能设计
@@ -98,4 +126,5 @@ fpm address 192.0.2.10 port 2620               # 以 FPM（netlink 格式）导�
 - EVPN：每个 VNI 一个 VXLAN 设备，或者用一个 `external` 设备加网桥 VLAN 的 tunnel_info 承载多个 VNI（设备由系统工具创建）；后一种方式可以把路由发往本机没有的 VNI。地址重复检测在 BGP 里。
 - 策略路由：不支持匹配 ECN、PCP、VLAN，也不支持改写报文字段。
 - FPM：路由总是引用 nexthop group（相当于 FRR 默认的 `fpm use-next-hop-groups`）。
+- 不支持按源地址选择的 IPv6 路由（`ipv6 route ... from`）和伪线。
 - 未支持 `mpls label bind`，以及自定义 SRv6 SID 格式的本地编号范围。
