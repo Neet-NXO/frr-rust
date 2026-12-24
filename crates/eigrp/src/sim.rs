@@ -698,9 +698,15 @@ fn nonsense() {
     t.nodes[0].e.out.clear();
 }
 
+thread_local! {
+    /// They are sent from the thread of the test.
+    static TRAPS: std::cell::RefCell<Vec<module_api::snmp::Trap>> = const { std::cell::RefCell::new(vec![]) };
+}
+
 #[test]
 fn mib() {
     use module_api::snmp::Value::{self, *};
+    module_api::snmp::set_trap_sink(Box::new(|t| TRAPS.with_borrow_mut(|v| v.push(t))));
     let mut t = line();
     let walk = |t: &Net, n: usize| {
         let mut o = proto_rt::mib::Objects::default();
@@ -779,4 +785,21 @@ fn mib() {
     let o = walk(&t, 1);
     let r = row(&o, 5, &[0, 1, 1]);
     assert_eq!((&r[&3], &r[&22], &r[&23]), (&Gauge32(0), &Integer(2), &text("K")));
+    // The three notifications.
+    let traps = TRAPS.take();
+    let root = "1.3.6.1.4.1.9.9.449";
+    let object = |t: &str, index: &str, v: Value| (format!("{root}.1.{t}.{index}").split('.').map(|n| n.parse().unwrap()).collect::<Vec<u32>>(), v);
+    for (number, addr, more) in [
+        (1, [10, 0, 1, 1], None),
+        // By the router that asks: ours does not answer it without the key.
+        (2, [10, 0, 1, 2], Some(object("3.1.1.6", "0.1.1.4.10.0.200.0.24", Integer(1)))),
+        (3, [10, 0, 2, 3], None),
+    ] {
+        let t = traps.iter().find(|t| {
+            t.oid.ends_with(&[449, 0, number]) && t.objects.len() == 2 + more.is_some() as usize && t.objects[1].1 == bytes(&addr) && more.as_ref().is_none_or(|m| t.objects[2] == *m)
+        });
+        let t = t.unwrap_or_else(|| panic!("no notification {number}: {:?}", traps.iter().map(|t| (&t.oid, &t.objects)).collect::<Vec<_>>()));
+        assert_eq!(t.objects[0].1, Integer(1));
+        assert!(t.objects[0].0.starts_with(&object("4.1.1.2", "0.1", Integer(0)).0));
+    }
 }

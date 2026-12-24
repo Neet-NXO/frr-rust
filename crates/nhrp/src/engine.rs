@@ -1442,10 +1442,11 @@ impl Engine {
                 T::NoIpsec(p) => self.no_ipsec(p, now),
                 T::Expiring(p) => {
                     if let Some(x) = self.shortcuts.get_mut(&p) {
-                        let left = s(x.hold) / 3;
                         if !std::mem::replace(&mut x.expiring, true) {
-                            self.timers.set(T::Purge(p), now + left);
+                            self.timers.set(T::Purge(p), now + s(x.hold) / 3);
                         }
+                        // After a change there is less time.
+                        let left = self.timers.get(&T::Purge(p)).map_or(SOFT_PURGE, |t| t.saturating_duration_since(now));
                         // More than once: the kernel does not note the use of a neighbor
                         // that is reachable, so when that has just ended, one with traffic
                         // looks as if it had not been used for long.

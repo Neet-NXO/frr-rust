@@ -443,6 +443,21 @@ fn changed_routes() {
     assert!(n.nodes[1].neighbors.is_empty());
 }
 
+/// Also after a change, which may lead elsewhere, traffic is noticed in time.
+#[test]
+fn use_noticed_after_a_change() {
+    for busy in [None, Some(2)] {
+        let mut n = Net::new(&[HUB, SPOKE, SPOKE]);
+        n.run(1000);
+        n.redirect(2, host(3));
+        n.run(100);
+        n.nodes[1].busy = busy;
+        n.at(1, |e, now| e.purge(lan(3), false, now));
+        n.run(5000);
+        assert_eq!(n.route(1, lan(3)), busy.and(via(3)));
+    }
+}
+
 #[test]
 fn purge() {
     let mut n = Net::new(&[HUB, SPOKE, SPOKE]);

@@ -33,6 +33,9 @@ fn hops(g: &rib_api::NextHopGroup) -> String {
             if let Some(v) = n.vrf {
                 s += &format!("@{}", v.0);
             }
+            if n.color > 0 {
+                s += &format!(" color {}", n.color);
+            }
             if let rib_api::Encap::Vxlan { vni, router_mac } = &n.encap {
                 s += &format!("/vni {vni} {}", nlri::octets(router_mac));
             }
@@ -555,6 +558,17 @@ fn routes_of_an_earlier_process_go_when_all_is_there() {
 }
 
 /// `set table` in a route map.
+#[test]
+fn routes_over_a_policy() {
+    let conf = " address-family ipv4 unicast\n  neighbor 10.0.0.11 route-map C in\n";
+    let (mut n, m) = start(&[11], conf);
+    n.conf("route-map C permit 10\n set sr-te color 7\nexit\n");
+    n.send(11, P, "path=65011");
+    nh(&mut n, 0, 11, true, true, 0);
+    assert_eq!(m.get(0, P), "10.0.0.11 color 7 [20/0]");
+    n.finish();
+}
+
 #[test]
 fn routes_in_another_table() {
     let map = |t: &str| format!("route-map T permit 5\n match tag 7\nexit\nroute-map T permit 10\n{t}exit\n");

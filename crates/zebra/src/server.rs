@@ -907,9 +907,13 @@ impl Server {
             } else if self.own.fecs.set(who, &p, l) {
                 self.apply_fec(p);
             },
-            Set::Policy(k, path) => if self.own.policies.set(who, &k, path) {
-                self.apply_policy(k);
-            },
+            // Also the same one again: a process that has restarted waits to hear whether it can be used.
+            Set::Policy(k, path) => {
+                let again = path.is_some();
+                if self.own.policies.set(who, &k, path) || again {
+                    self.apply_policy(k);
+                }
+            }
             // A protocol may release what was set before this process started.
             Set::Protodown(i, on) => if self.own.protodown.set(who, &i, on) || on.is_none() && proto != Proto::Static {
                 self.apply_protodown(i);

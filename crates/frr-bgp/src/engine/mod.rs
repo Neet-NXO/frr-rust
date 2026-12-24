@@ -2311,6 +2311,7 @@ impl Engine {
             let sid = attr::srv6_service(a).filter(|_| !a.has(attr::F_OWN_SID));
             let mut n = NextHop::gateway(scope::bare(via));
             n.ifindex = scope::of(via);
+            n.color = a.x().color;
             if a.scope as usize != i {
                 n.vrf = Some(self.insts[a.scope as usize].vrf);
             }

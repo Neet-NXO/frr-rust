@@ -750,7 +750,7 @@ fn policies_and_backup() {
     conf(&h, TWO_LINKS);
     let (a0, b0) = (net_index("a0"), net_index("b0"));
     let gw = |a: &str, i| NextHop { ifindex: i, ..NextHop::gateway(a.parse().unwrap()) };
-    let (te, _r) = client(&h, Proto::SrTe);
+    let (te, r) = client(&h, Proto::SrTe);
     let (c, ev) = bgp(&h);
     let end: std::net::IpAddr = "9.9.9.9".parse().unwrap();
     add(&*te, VrfId::DEFAULT, &["10.0.1.2"], &["9.9.9.9/32"]);
@@ -761,8 +761,12 @@ fn policies_and_backup() {
     c.track_colored(VrfId::DEFAULT, end, 7).unwrap();
     let via = |what: &'static str| eventually(what, || ip("route show 20.0.0.0/8").contains(what));
     via("via 10.0.1.2 dev a0");
-    te.set_policy(7, end, Some(NextHopGroup::new(vec![gw("10.0.2.2", b0)], false))).unwrap();
-    via("via 10.0.2.2 dev b0");
+    // Again is what a process does that has restarted. It has to hear about it too.
+    for what in ["usable", "again"] {
+        te.set_policy(7, end, Some(NextHopGroup::new(vec![gw("10.0.2.2", b0)], false))).unwrap();
+        event(&r, what, |e| *e == RibEvent::Policy { color: 7, endpoint: end, up: true });
+        via("via 10.0.2.2 dev b0");
+    }
     event(&ev, "policy", |e| matches!(e, RibEvent::NextHop(s) if s.color == 7 && s.ifindexes == [b0]));
     te.set_policy(7, end, None).unwrap();
     via("via 10.0.1.2 dev a0");

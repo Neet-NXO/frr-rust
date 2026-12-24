@@ -36,9 +36,12 @@ Segment routing policies and the path computation client, in place of FRR's
 
 See [docs/frr-differences.md](../../docs/frr-differences.md).
 
+On a LAN, IS-IS tells the addresses of `nai adjacency` only with `link-params` on the interface.
+
+`crates/frr/tests/policies.sh` tests this with a running IS-IS or OSPF.
+
 ## Not there yet
 
-- Labels for `nai` from the database of a running OSPF or IS-IS have not been tested end to end.
 - A server's segments without a label are refused (10/15). FRR also tells the server that it cannot resolve them.
 - Paths have at most 8 labels (`rib_api::Labels::MAX`), and an msd above that is accepted but not usable.
 - SRv6 segments, which FRR does not have either.
