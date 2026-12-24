@@ -122,13 +122,12 @@ r1(config-router-af)# neighbor 192.0.2.2 prefix-list OWN out
 r1(config-router-af)# neighbor 192.0.2.2 prefix-list ANY in
 r1(config-router-af)# show | compare                   # 当前这一层改了什么；全部用 do show | compare
 r1(config-router-af)# commit confirmed 5               # 生效；5 分钟内不确认就自动回滚
-r1(config-router-af)# commit                           # 确认保留
+r1(config-router-af)# commit                           # 确认保留，并写入 frr.conf
 r1(config-router-af)# end
 r1# show ip bgp summary
-r1# write
 ```
 
-`configure`（`conf t`）仍与 FRR 一样，每条语句立即生效；`configure transaction` 才需要 `commit`。
+`configure`（`conf t`）仍与 FRR 一样，每条语句立即生效；`configure transaction` 才需要 `commit`。两种方式都会自动保存，不需要 `write`。因此重启不能撤销改错的配置：没有把握时用 `commit confirmed`，事后用 `rollback configuration N`。
 
 提交与回滚、`show`、分页、SNMP、NETCONF 等用法见 [`crates/frr`](crates/frr/README.md)。
 
@@ -137,7 +136,7 @@ r1# write
 1. **检查配置。** `frr -C -f /etc/frr/frr.conf` 列出每一条不被接受的语句，不产生任何影响。
 2. **看会改变行为的地方。** 不认识的语句会报错，但有[几处默认行为](docs/frr-differences.md#升级前请注意)不同，不会报错，其中最重要的是 eBGP 邻居的 Flowspec 规则默认要校验来源。
 3. **安装。** 软件包取代 Debian 的 `frr`，沿用 `/etc/frr/frr.conf`，不再使用 `/etc/frr/daemons`：配置里有哪个协议，就启动哪个协议的进程。
-4. **回退。** `apt install frr` 换回原版，配置文件保留。先备份 `frr.conf`：执行过 `write` 之后，里面可能有原版不认识的语句。
+4. **回退。** `apt install frr` 换回原版，配置文件保留。先备份 `frr.conf`：改过配置之后，里面可能有原版不认识的语句。首次修改前的文件保留为 `frr.conf.orig`。
 
 还需要知道：
 

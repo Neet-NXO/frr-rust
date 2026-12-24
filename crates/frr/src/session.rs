@@ -327,7 +327,7 @@ impl Session {
         });
         let Some(depth) = depth else { return self.exec(&command, out) };
         let heads = &heads[..depth];
-        let t = self.host.running();
+        let t = self.host.settled();
         let t = if w.is_empty() { t.section(heads) } else { t.about(heads, w) };
         let text = t.render();
         if !t.is_empty() {
@@ -491,7 +491,7 @@ impl Session {
         if self.candidate.is_empty() {
             return Err("no changes".into());
         }
-        let r = check::run(&self.host.running().render(), &self.candidate)?.problems;
+        let r = check::run(&self.host.settled().render(), &self.candidate)?.problems;
         fail(r.into_iter().map(|(n, e)| format!("'{}': {e}", self.candidate[n].line)).collect())?;
         Ok(writeln!(out, "No errors")?)
     }
