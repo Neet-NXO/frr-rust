@@ -106,7 +106,7 @@ impl Engine {
         } else {
             self.send(i, HELLO, &body, To::AllSpf);
         }
-        let at = self.now + self.rng.jitter(every, 5);
+        let at = self.now + self.rng.reduce(every, 5);
         self.timers.set(T::Hello(i), at);
     }
 

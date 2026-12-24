@@ -21,12 +21,13 @@ pub mod ipc;
 mod model;
 
 pub use model::*;
+use serde::{Deserialize, Serialize};
 use module_api::{Services, Subscription};
 use rib_api::wire::lock;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum Event {
     /// The first one for an origin has everything there is, even if that is nothing.
     /// Afterwards the state is complete again.
@@ -80,8 +81,6 @@ fn follow<const P: usize>(services: &Services, sink: Arc<dyn Fn(Protocol, Event)
         *now = p.map(|p| p.0.watch(Box::new(move |e| sink(protocol, e))));
     })
 }
-
-rib_api::wire_enum! { Event { 0 => Update { origin, changes }, 1 => Gone(origin), 2 => Closed } }
 
 // ---- the side that has the data ----
 

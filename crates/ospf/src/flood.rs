@@ -310,7 +310,7 @@ impl Engine {
         } else {
             let left = (MAX_AGE - age.min(MAX_AGE)) as Ms * 1000;
             let refresh = self.conf.refresh.saturating_sub(age as Ms * 1000);
-            let at = if own { self.rng.jitter(refresh, 10) } else { left };
+            let at = if own { self.rng.reduce(refresh, 10) } else { left };
             if aged {
                 self.timers.cancel(T::Lsa(k));
             } else {

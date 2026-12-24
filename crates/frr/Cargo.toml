@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+rustix = { version = "1", features = ["net"] }
+getrandom = "0.4"
+constant_time_eq = "0.6"
+lexopt = "0.3"
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 module-api = { path = "../module-api" }
 filter = { path = "../filter" }
 bfd-api = { path = "../bfd-api" }

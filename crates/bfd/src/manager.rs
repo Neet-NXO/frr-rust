@@ -871,7 +871,7 @@ impl Manager {
                         ..
                     }) => {
                         let t = (now - self.start).as_micros() as u64;
-                        sock.write(&echo_frame(ours, *n, *local, &echo_payload(id, t)))
+                        sock.write(&echo_frame(ours[..].try_into().unwrap_or_default(), *n, *local, &echo_payload(id, t)))
                             .map(drop)
                     }
                     _ => Err(io::ErrorKind::NotConnected.into()),

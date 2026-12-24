@@ -166,7 +166,7 @@ fn addresses_follow_the_system() {
     // Deleted outside.
     ip("link del c0");
     eventually("deletion", || !h.run("show running-config").unwrap().contains("interface c0"));
-    assert!(!ip("link").contains("c0"));
+    assert!(!ip_ok("link show c0"));
 }
 
 #[test]
@@ -1795,9 +1795,9 @@ fn routes_in_other_tables() {
         }
         c.submit(b).unwrap();
     };
-    // Not by `ip`, which fails as long as the kernel does not have the table.
+    // Without a route there may be no such table, which is an error.
     let shown = |t: u32| {
-        let o = Command::new("ip").args(["route", "show", "table", &t.to_string(), "20.0.0.0/8"]).output().expect("running ip");
+        let o = Command::new("ip").args(["route", "show", "table", &t.to_string(), "20.0.0.0/8"]).output().unwrap();
         String::from_utf8(o.stdout).unwrap()
     };
     set(77, true);

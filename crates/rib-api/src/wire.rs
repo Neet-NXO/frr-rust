@@ -1,298 +1,40 @@
-//! A compact binary encoding, and connections between our processes that use it.
+//! Messages between our processes, encoded by postcard, and their connections.
 //!
-//! Everything read is checked: wrong data gives `None`, never a panic. Both ends
-//! are the same program, so there is no versioning beyond what the services do
-//! in their first message.
+//! Wrong data gives `None` or an error, never a panic. Both ends are the same
+//! program, so there is no versioning beyond what the services do in their first
+//! message.
 
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown};
+use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
-use crate::Prefix;
-
-/// What is left to decode.
-pub struct Reader<'a>(pub &'a [u8]);
-
-impl<'a> Reader<'a> {
-    #[inline]
-    pub fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
-        let (a, b) = self.0.split_at_checked(n)?;
-        self.0 = b;
-        Some(a)
-    }
-    #[inline]
-    pub fn byte(&mut self) -> Option<u8> {
-        let (a, b) = self.0.split_first()?;
-        self.0 = b;
-        Some(*a)
-    }
-}
-
-pub trait Wire: Sized {
-    fn put(&self, out: &mut Vec<u8>);
-    fn get(r: &mut Reader) -> Option<Self>;
-}
-
-/// Seven bits per byte, the lowest first.
-#[inline]
-pub fn put_number(mut v: u64, out: &mut Vec<u8>) {
-    while v >= 0x80 {
-        out.push(v as u8 | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
-#[inline]
-pub fn get_number(r: &mut Reader) -> Option<u64> {
-    let mut v = 0u64;
-    for shift in (0..64).step_by(7) {
-        let b = r.byte()?;
-        v |= ((b & 0x7f) as u64) << shift;
-        if b & 0x80 == 0 {
-            return Some(v);
-        }
-    }
-    None
-}
-
-macro_rules! numbers {
-    ($($t:ty)*) => { $(impl Wire for $t {
-        #[inline]
-        fn put(&self, out: &mut Vec<u8>) {
-            put_number(*self as u64, out)
-        }
-        #[inline]
-        fn get(r: &mut Reader) -> Option<$t> {
-            get_number(r)?.try_into().ok()
-        }
-    })* };
-}
-numbers! { u16 u32 u64 usize }
-
-impl Wire for u8 {
-    #[inline]
-    fn put(&self, out: &mut Vec<u8>) {
-        out.push(*self)
-    }
-    #[inline]
-    fn get(r: &mut Reader) -> Option<u8> {
-        r.byte()
-    }
-}
-
-impl Wire for i32 {
-    fn put(&self, out: &mut Vec<u8>) {
-        out.extend(self.to_le_bytes())
-    }
-    fn get(r: &mut Reader) -> Option<i32> {
-        r.bytes(4)?.try_into().ok().map(i32::from_le_bytes)
-    }
-}
-
-impl Wire for bool {
-    fn put(&self, out: &mut Vec<u8>) {
-        out.push(*self as u8)
-    }
-    fn get(r: &mut Reader) -> Option<bool> {
-        match r.byte()? {
-            0 => Some(false),
-            1 => Some(true),
-            _ => None,
-        }
-    }
-}
-
-impl Wire for String {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.len().put(out);
-        out.extend_from_slice(self.as_bytes());
-    }
-    fn get(r: &mut Reader) -> Option<String> {
-        let n = usize::get(r)?;
-        String::from_utf8(r.bytes(n)?.to_vec()).ok()
-    }
-}
-
-impl<T: Wire> Wire for Option<T> {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.is_some().put(out);
-        if let Some(v) = self {
-            v.put(out);
-        }
-    }
-    fn get(r: &mut Reader) -> Option<Option<T>> {
-        Some(if bool::get(r)? { Some(T::get(r)?) } else { None })
-    }
-}
-
-impl<T: Wire> Wire for Vec<T> {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.len().put(out);
-        self.iter().for_each(|v| v.put(out));
-    }
-    fn get(r: &mut Reader) -> Option<Vec<T>> {
-        let n = usize::get(r)?;
-        // Each takes a byte at least, so do not reserve more for wrong data.
-        let mut v = Vec::with_capacity(n.min(r.0.len()));
-        for _ in 0..n {
-            v.push(T::get(r)?);
-        }
-        Some(v)
-    }
-}
-
-impl<A: Wire, B: Wire> Wire for (A, B) {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.0.put(out);
-        self.1.put(out);
-    }
-    fn get(r: &mut Reader) -> Option<(A, B)> {
-        Some((A::get(r)?, B::get(r)?))
-    }
-}
-
-/// MAC addresses and the like.
-impl<const N: usize> Wire for [u8; N] {
-    fn put(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(self)
-    }
-    fn get(r: &mut Reader) -> Option<[u8; N]> {
-        r.bytes(N)?.try_into().ok()
-    }
-}
-
-impl Wire for Ipv4Addr {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.octets().put(out)
-    }
-    fn get(r: &mut Reader) -> Option<Ipv4Addr> {
-        <[u8; 4]>::get(r).map(Ipv4Addr::from)
-    }
-}
-
-impl Wire for Ipv6Addr {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.octets().put(out)
-    }
-    fn get(r: &mut Reader) -> Option<Ipv6Addr> {
-        <[u8; 16]>::get(r).map(Ipv6Addr::from)
-    }
-}
-
-impl Wire for IpAddr {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.is_ipv6().put(out);
-        match self {
-            IpAddr::V4(a) => a.put(out),
-            IpAddr::V6(a) => a.put(out),
-        }
-    }
-    fn get(r: &mut Reader) -> Option<IpAddr> {
-        Some(if bool::get(r)? { IpAddr::V6(Wire::get(r)?) } else { IpAddr::V4(Wire::get(r)?) })
-    }
-}
-
-impl Wire for std::time::Duration {
-    fn put(&self, out: &mut Vec<u8>) {
-        (self.as_micros().min(u64::MAX as u128) as u64).put(out)
-    }
-    fn get(r: &mut Reader) -> Option<std::time::Duration> {
-        u64::get(r).map(std::time::Duration::from_micros)
-    }
-}
-
-/// The significant bytes of an address.
-#[inline]
-pub(crate) fn put_address(p: &Prefix, out: &mut Vec<u8>) {
-    let n = p.len().div_ceil(8) as usize;
-    match p.addr() {
-        IpAddr::V4(a) => out.extend_from_slice(&a.octets()[..n]),
-        IpAddr::V6(a) => out.extend_from_slice(&a.octets()[..n]),
-    }
-}
-
-#[inline]
-pub(crate) fn get_address(v6: bool, len: u8, r: &mut Reader) -> Option<Prefix> {
-    if len > if v6 { 128 } else { 32 } {
-        return None;
-    }
-    let b = r.bytes(len.div_ceil(8) as usize)?;
-    if v6 {
-        let mut a = [0; 16];
-        a[..b.len()].copy_from_slice(b);
-        Some(Prefix::v6(u128::from_be_bytes(a), len))
-    } else {
-        let mut a = [0; 4];
-        a[..b.len()].copy_from_slice(b);
-        Some(Prefix::v4(u32::from_be_bytes(a), len))
-    }
-}
-
-impl Wire for Prefix {
-    fn put(&self, out: &mut Vec<u8>) {
-        self.is_ipv6().put(out);
-        self.len().put(out);
-        put_address(self, out);
-    }
-    fn get(r: &mut Reader) -> Option<Prefix> {
-        let v6 = bool::get(r)?;
-        let len = r.byte()?;
-        get_address(v6, len, r)
-    }
-}
-
-/// Implement [`Wire`] for a struct: `wire_struct! { Name { all, its, fields } }`
-#[macro_export]
-macro_rules! wire_struct {
-    ($($t:ident { $($f:ident),* $(,)? })*) => { $(impl $crate::wire::Wire for $t {
-        fn put(&self, out: &mut Vec<u8>) {
-            $($crate::wire::Wire::put(&self.$f, out);)*
-        }
-        fn get(r: &mut $crate::wire::Reader) -> Option<$t> {
-            Some($t { $($f: $crate::wire::Wire::get(r)?),* })
-        }
-    })* };
-}
-
-/// Implement [`Wire`] for an enum, with a number and any names for the fields of
-/// each variant: `wire_enum! { Name { 0 => Unit, 1 => Tuple(a, b), 2 => Struct { x, y } } }`
-#[macro_export]
-macro_rules! wire_enum {
-    ($($t:ident { $($n:literal => $v:ident $(($($x:ident),*))? $({ $($y:ident),* $(,)? })?),* $(,)? })*) => { $(impl $crate::wire::Wire for $t {
-        fn put(&self, out: &mut Vec<u8>) {
-            match self {
-                $($t::$v $(($($x),*))? $({ $($y),* })? => {
-                    out.push($n);
-                    $($($crate::wire::Wire::put($x, out);)*)?
-                    $($($crate::wire::Wire::put($y, out);)*)?
-                })*
-            }
-        }
-        fn get(r: &mut $crate::wire::Reader) -> Option<$t> {
-            Some(match r.byte()? {
-                $($n => $t::$v $(($({ let $x = $crate::wire::Wire::get(r)?; $x }),*))? $({ $($y: $crate::wire::Wire::get(r)?),* })?,)*
-                _ => return None,
-            })
-        }
-    })* };
-}
-
 // ---- messages ----
 
 /// No message is longer.
 const MAX_MESSAGE: usize = 1 << 28;
 
+/// Append the encoded value.
+pub fn put(v: &impl Serialize, out: &mut Vec<u8>) {
+    *out = postcard::to_extend(v, std::mem::take(out)).expect("our types can be encoded");
+}
+
+/// `None` if it is not exactly one value.
+pub fn get<T: DeserializeOwned>(b: &[u8]) -> Option<T> {
+    postcard::take_from_bytes(b).ok().filter(|r| r.1.is_empty()).map(|r| r.0)
+}
+
 /// Append a message: its length in four bytes, and the encoded value.
-pub fn put_message(v: &impl Wire, out: &mut Vec<u8>) {
+pub fn put_message(v: &impl Serialize, out: &mut Vec<u8>) {
     let at = out.len();
     out.extend([0; 4]);
-    v.put(out);
+    put(v, out);
     let n = (out.len() - at - 4) as u32;
     out[at..at + 4].copy_from_slice(&n.to_le_bytes());
 }
@@ -303,7 +45,7 @@ pub fn wrong_data() -> io::Error {
 
 /// The next message. `None`: the other end has closed the connection. `buf` is
 /// scratch space, to be used again.
-pub fn read_message<T: Wire>(r: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<Option<T>> {
+pub fn read_message<T: DeserializeOwned>(r: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<Option<T>> {
     let mut n = [0; 4];
     match r.read_exact(&mut n) {
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
@@ -317,8 +59,7 @@ pub fn read_message<T: Wire>(r: &mut impl Read, buf: &mut Vec<u8>) -> io::Result
     if r.take(n as u64).read_to_end(buf)? < n {
         return Ok(None);
     }
-    let mut r = Reader(buf);
-    let v = T::get(&mut r).filter(|_| r.0.is_empty());
+    let v = get(buf);
     // One long message should not cost memory for ever.
     if buf.capacity() > 1 << 20 {
         *buf = Vec::new();
