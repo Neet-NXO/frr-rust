@@ -63,7 +63,7 @@ const NAMES: [(Debug, &str, bool); 30] = [
     (Debug::PIM_TRACE, "% trace", true),
     (Debug::PIM_TRACE_DETAIL, "% trace detail", true),
     (Debug::ZEBRA, "% zebra", true),
-    (Debug::MLAG, "pim mlag", false),
+    (Debug::MLAG, "% mlag", true),
     (Debug::BSM, "% bsm", true),
     (Debug::VXLAN, "pim vxlan", false),
     (Debug::SSMPINGD, "ssmpingd", true),

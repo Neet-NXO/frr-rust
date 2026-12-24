@@ -67,6 +67,7 @@ Not shown: 1 made by others (`kernel` instead of a protocol shows them)
 | 距离向量 | RIP、RIPng、EIGRP、Babel |
 | 组播 | PIM-SM/SSM/DM（IPv4、IPv6）、IGMP、MLD、BSR、Auto-RP、MSDP |
 | 其他协议 | LDP、BFD 与 S-BFD、VRRP、NHRP（DMVPN）、SR policy 与 PCEP |
+| 双机 | MLAG（CLAG、vPC）：主机用一个 bond 接两台路由器，IPv4 与 IPv6，配合 VXLAN 和组播 |
 | 系统 | 接口、地址、VRF、静态路由、策略路由、MPLS、EVPN、SRv6、FPM |
 | 管理 | `vtysh`、telnet、NETCONF、gRPC、SNMP（只读） |
 
@@ -177,10 +178,10 @@ frr（主进程：只负责守护）
 | `ospf`、`isis`、`igp` | OSPFv2/v3、IS-IS 与 OpenFabric，以及它们共用的部分 |
 | [`frr-pim`](crates/frr-pim/README.md) | PIM、IGMP、MLD、MSDP |
 | [`rip`](crates/rip/README.md)、[`eigrp`](crates/eigrp/README.md)、[`babel`](crates/babel/README.md) | 距离向量协议 |
-| [`ldp`](crates/ldp/README.md)、[`bfd`](crates/bfd/README.md)、[`vrrp`](crates/vrrp/README.md)、[`nhrp`](crates/nhrp/README.md)、[`srte`](crates/srte/README.md) | 其他协议 |
+| [`ldp`](crates/ldp/README.md)、[`bfd`](crates/bfd/README.md)、[`vrrp`](crates/vrrp/README.md)、[`mlag`](crates/mlag/README.md)、[`nhrp`](crates/nhrp/README.md)、[`srte`](crates/srte/README.md) | 其他协议 |
 | [`northbound`](crates/northbound/README.md) | YANG、NETCONF、gRPC |
 | `filter` | 各协议共用的 prefix-list、access-list、route-map、key chain |
-| `module-api`、`rib-api`、`bfd-api`、`ldp-api`、`ted-api` | 模块之间的接口，进程内外都能用 |
+| `module-api`、`rib-api`、`bfd-api`、`ldp-api`、`mlag-api`、`ted-api` | 模块之间的接口，进程内外都能用 |
 | `proto-rt`、`sys`、`testnet` | 事件循环与套接字；全部 `unsafe` 系统调用；测试用的网络 |
 
 `unsafe` 只在 `crates/sys` 里，用于 Rust 生态里没有安全封装的系统调用（例如内核组播路由和带控制信息的收发）。它对外的函数只接受切片和没有填充字节的类型，因此无论怎样调用都不会越界。其余 crate 设置了 `unsafe_code = "forbid"`。依赖的第三方库里仍有 `unsafe`，其中 libyang 是 C 库，只在 `frr-northbound` 进程中使用。

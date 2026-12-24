@@ -8,7 +8,8 @@ use std::net::{IpAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use testnet::{available, eventually, has_ipv6, have, link, Frr, Host, Ns};
@@ -86,7 +87,7 @@ impl Drop for Task {
     }
 }
 
-fn task(ns: &Ns, mut f: impl FnMut(&AtomicU64) + Send + 'static, setup: impl FnOnce() -> UdpSocket + Send + 'static, cell: Arc<std::sync::Mutex<Option<UdpSocket>>>) -> Task {
+fn task(ns: &Ns, mut f: impl FnMut(&AtomicU64) + Send + 'static, setup: impl FnOnce() -> UdpSocket + Send + 'static, cell: Arc<Mutex<Option<UdpSocket>>>) -> Task {
     // Sockets belong to the namespace in which they are opened.
     *cell.lock().unwrap() = Some(ns.run(setup));
     let (stop, count) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
@@ -105,7 +106,7 @@ const PORT: u16 = 5000;
 fn sender(ns: &Ns, ifname: &str, src: &str, group: &str) -> Task {
     let i = ns.ifindex(ifname);
     let (src, group): (IpAddr, IpAddr) = (src.parse().unwrap(), group.parse().unwrap());
-    let cell = Arc::new(std::sync::Mutex::new(None::<UdpSocket>));
+    let cell = Arc::new(Mutex::new(None::<UdpSocket>));
     let c2 = cell.clone();
     let setup = move || {
         let s = UdpSocket::bind((src, 0)).unwrap();
@@ -134,7 +135,7 @@ fn receiver(ns: &Ns, ifname: &str, group: &str, source: Option<&str>) -> Task {
     let i = ns.ifindex(ifname);
     let group: IpAddr = group.parse().unwrap();
     let source: Option<IpAddr> = source.map(|s| s.parse().unwrap());
-    let cell = Arc::new(std::sync::Mutex::new(None::<UdpSocket>));
+    let cell = Arc::new(Mutex::new(None::<UdpSocket>));
     let c2 = cell.clone();
     let setup = move || {
         let s = UdpSocket::bind((group, PORT)).unwrap();
@@ -489,104 +490,108 @@ fn static_route_with_bfd() {
     assert!(!r.show("show running-config").contains("mroute") && used().contains("10.0.12.1"));
 }
 
-/// The daemon of an MLAG pair, for both routers at once: it passes on what one has for the
-/// other. Ends when dropped.
-struct Clagd {
-    stop: Arc<AtomicBool>,
-    t: Option<JoinHandle<()>>,
+/// What two routers of an MLAG pair know about each other, without the module that finds
+/// out: whatever one says the other hears.
+#[derive(Default)]
+struct Between {
+    clients: [Option<mlag_api::EventSink>; 2],
+    said: [BTreeMap<mlag_api::EntryKey, mlag_api::Entry>; 2],
 }
-impl Clagd {
-    fn start() -> Clagd {
-        use frr_pim::mlag::*;
-        use prost::Message;
-        use std::io::{Read, Write};
-        let _ = std::fs::remove_file(SOCKET);
-        let l = std::os::unix::net::UnixListener::bind(SOCKET).unwrap();
-        l.set_nonblocking(true).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let end = stop.clone();
-        let t = std::thread::spawn(move || {
-            let mut conns: [Option<(std::os::unix::net::UnixStream, Vec<u8>)>; 2] = [None, None];
-            // Early messages wait for the second router.
-            let mut kept: Vec<(usize, Vec<u8>)> = vec![];
-            while !end.load(Ordering::Relaxed) {
-                // One that comes back takes its old place.
-                let free = conns.iter().position(Option::is_none);
-                if let Some((i, (mut s, _))) = free.and_then(|i| Some((i, l.accept().ok()?))) {
-                    s.set_nonblocking(true).unwrap();
-                    let role = i as i32 + 1;
-                    s.write_all(&frame(Kind::PeerFrr, PeerFrr { state: 2 }.encode_to_vec())).unwrap();
-                    s.write_all(&frame(Kind::Status, Status { peerlink: "peerlink".into(), role, peer: 1 }.encode_to_vec())).unwrap();
-                    conns[i] = Some((s, vec![]));
-                }
-                for (i, c) in conns.iter_mut().enumerate() {
-                    let Some((s, input)) = c else { continue };
-                    let mut b = [0; 4096];
-                    let n = s.read(&mut b);
-                    if matches!(n, Ok(0)) {
-                        *c = None;
-                        continue;
-                    }
-                    input.extend_from_slice(&b[..n.unwrap_or(0)]);
-                    while let Some(h) = unframe(input).unwrap() {
-                        if matches!(h.kind(), Kind::MrouteAdd | Kind::MrouteDel) {
-                            kept.push((1 - i, frame(h.kind(), h.data)));
-                        }
-                    }
-                }
-                if let [Some((a, _)), Some((b, _))] = &mut conns {
-                    kept.drain(..).for_each(|(to, m)| drop(if to == 0 { a.write_all(&m) } else { b.write_all(&m) }));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            let _ = std::fs::remove_file(SOCKET);
-        });
-        Clagd { stop, t: Some(t) }
+#[derive(Clone)]
+struct Side(Arc<Mutex<Between>>, usize);
+
+impl mlag_api::Mlag for Side {
+    fn connect(&self, _: bool, mut sink: mlag_api::EventSink) -> Result<Box<dyn mlag_api::Client>, mlag_api::Closed> {
+        let mut b = self.0.lock().unwrap();
+        b.said[1 - self.1].iter().for_each(|(k, e)| sink(mlag_api::Event::Entry(k.clone(), Some(*e))));
+        b.clients[self.1] = Some(sink);
+        Ok(Box::new(self.clone()))
     }
 }
-impl Drop for Clagd {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = self.t.take().unwrap().join();
+impl mlag_api::Client for Side {
+    fn set_entry(&self, k: mlag_api::EntryKey, e: Option<mlag_api::Entry>) -> Result<(), mlag_api::Closed> {
+        let mut b = self.0.lock().unwrap();
+        match e {
+            Some(e) => b.said[self.1].insert(k.clone(), e),
+            None => b.said[self.1].remove(&k),
+        };
+        if let Some(c) = &mut b.clients[1 - self.1] {
+            c(mlag_api::Event::Entry(k, e));
+        }
+        Ok(())
+    }
+    fn complete(&self) -> Result<(), mlag_api::Closed> {
+        let mut b = self.0.lock().unwrap();
+        let ready = b.clients.iter().all(Option::is_some);
+        for (i, c) in b.clients.iter_mut().enumerate() {
+            let role = [mlag_api::Role::Primary, mlag_api::Role::Secondary][i];
+            if let Some(c) = c {
+                c(mlag_api::Event::Pair(Some(mlag_api::Pair { role, peer: true, ready, peerlink: "peerlink".into(), ..Default::default() })));
+            }
+        }
+        Ok(())
     }
 }
 
 /// Two routers with the same links to hosts and to the source.
 #[test]
 fn mlag_pair() {
+    pair_of_routers(false);
+}
+#[test]
+fn mlag_pair_ipv6() {
+    pair_of_routers(true);
+}
+
+fn pair_of_routers(v6: bool) {
     if !ready() {
         return;
     }
+    let net = |l: u8, h: u8| if v6 { format!("2001:db8:{l}::{h}") } else { format!("10.0.{l}.{h}") };
+    let len = if v6 { 64 } else { 24 };
+    let on = |l, h| format!("{}/{len}", net(l, h));
     let (s, h, a, b) = (Ns::new("s"), Ns::new("h"), Ns::new("a"), Ns::new("b"));
-    let _up = switch("w1", &[(&s, "eth0", "10.0.1.9/24"), (&a, "e0", "10.0.1.1/24"), (&b, "e0", "10.0.1.2/24")]);
-    let _down = switch("w2", &[(&h, "eth0", "10.0.3.9/24"), (&a, "e1", "10.0.3.1/24"), (&b, "e1", "10.0.3.2/24")]);
-    let daemon = Clagd::start();
-    let conf = format!("{}interface e1\n ip pim active-active\nexit\n", if_conf(false, "").replace(" ip pim \n", " ip pim\n"));
-    let start = |n: &Ns| Router::start(O, n, &conf);
-    let ra = start(&a);
-    eventually("the first is connected", 20, || ra.show("show ip pim mlag summary").contains("MLAG role: PRIMARY"));
-    let rb = start(&b);
-    eventually("the second is connected", 20, || rb.show("show ip pim mlag summary").contains("MLAG role: SECONDARY"));
-    let snd = sender(&s, "eth0", "10.0.1.9", "232.1.1.1");
-    let rcv = receiver(&h, "eth0", "232.1.1.1", Some("10.0.1.9"));
+    let _up = switch("w1", &[(&s, "eth0", &on(1, 9)), (&a, "e0", &on(1, 1)), (&b, "e0", &on(1, 2))]);
+    let _down = switch("w2", &[(&h, "eth0", &on(3, 9)), (&a, "e1", &on(3, 1)), (&b, "e1", &on(3, 2))]);
+    let (ip, g) = if v6 { ("ipv6", "ff3e::1") } else { ("ip", "232.1.1.1") };
+    let conf = format!("{}interface e1\n {ip} pim active-active\nexit\n", if_conf(v6, "").replace(&format!(" {ip} pim \n"), &format!(" {ip} pim\n")));
+    let between = Arc::new(Mutex::new(Between::default()));
+    let start = |n: &Ns, i| {
+        let r = Host::start(n, &[&frr_pim::PIM, &frr_pim::PIM6], "");
+        let keep = r.services.provide::<dyn mlag_api::Mlag>(Arc::new(Side(between.clone(), i)));
+        r.conf(&conf);
+        (Router::Ours(r), keep)
+    };
+    let ((ra, ka), (rb, kb)) = (start(&a, 0), start(&b, 1));
+    let summary = |r: &Router| r.show(&format!("show {ip} pim mlag summary"));
+    eventually("the first knows", 20, || summary(&ra).contains("MLAG role: PRIMARY"));
+    eventually("the second knows", 20, || summary(&rb).contains("MLAG role: SECONDARY"));
+    let src = net(1, 9);
+    let snd = sender(&s, "eth0", &src, g);
+    let rcv = receiver(&h, "eth0", g, Some(&src));
     let all = [&ra, &rb];
-    flows("MLAG", &rcv, &all, false);
+    flows("MLAG", &rcv, &all, v6);
+    let upstream = |r: &Router| r.show(&format!("show {ip} pim mlag upstream json"));
     let once = |what: &str| {
         std::thread::sleep(Duration::from_secs(2));
         let (x, y) = (snd.count(), rcv.count());
         std::thread::sleep(Duration::from_secs(4));
         let (sent, got) = (snd.count() - x, rcv.count() - y);
-        assert!(sent.abs_diff(got) <= 2, "{what}: sent {sent}, received {got}\n{}{}", ra.show("show ip pim mlag upstream"), rb.show("show ip pim mlag upstream"));
+        assert!(sent.abs_diff(got) <= 2, "{what}: sent {sent}, received {got}\n{}{}", upstream(&ra), upstream(&rb));
     };
-    once("with the daemon");
+    once("as a pair");
     // Both have it, only the first one forwards: the kernel of the other drops the packets.
-    let df = |r: &Router| r.show("show ip pim mlag upstream json");
-    assert!(df(&ra).contains("\"df\":true") && df(&ra).contains("\"peer\"") && df(&rb).contains("\"df\":false"), "{}{}", df(&ra), df(&rb));
-    // Without a daemon the designated router forwards.
-    drop(daemon);
-    eventually("the daemon is gone", 20, || [&ra, &rb].iter().all(|r| r.show("show ip pim mlag summary").contains("daemon connection: down")));
-    once("without the daemon");
-    assert!(!df(&ra).contains("232.1.1.1") && ra.show("show ip pim mlag summary").contains("mlagd: 1"));
+    let decided = || upstream(&ra).contains("\"df\":true") && upstream(&ra).contains("\"peer\"") && upstream(&rb).contains("\"df\":false");
+    assert!(decided(), "{}{}", upstream(&ra), upstream(&rb));
+    // The service ends. For a while nothing changes, then the designated router forwards.
+    drop((ka, kb));
+    eventually("no connection", 10, || [&ra, &rb].iter().all(|r| summary(r).contains("daemon connection: down")));
+    assert!(decided());
+    once("for some time after");
+    assert!(decided());
+    eventually("the pair is forgotten", 60, || [&ra, &rb].iter().all(|r| summary(r).contains("MLAG role: NONE")));
+    once("without a pair");
+    assert!(!upstream(&ra).contains(g) && summary(&ra).contains("mlagd: 1"));
 }
 
 /// A switch: `ports` are (namespace, interface, addresses), connected to p0, p1 and so on.

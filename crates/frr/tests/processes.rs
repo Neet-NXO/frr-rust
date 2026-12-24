@@ -477,7 +477,9 @@ fn processes_on_demand() {
     // Without `dd run` the rest is only kept. A mistake is noticed all the same.
     assert_eq!(t.run("conf t;bfd;dd keep;no dd run"), "");
     ends("dd");
-    assert!(!alive(dd) && t.conf().contains(" dd keep\n"));
+    // It is told to end after it has been taken for ended.
+    eventually("its process has gone", || !alive(dd));
+    assert!(t.conf().contains(" dd keep\n"), "{}", t.conf());
     assert!(!t.log().contains("the process of dd ended (signal: 15"), "{}", t.log());
     assert_eq!(t.run("conf t;bfd;dd refuse"), "% refused\n");
     assert!(up("dd"));

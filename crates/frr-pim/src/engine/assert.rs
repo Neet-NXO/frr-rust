@@ -152,6 +152,11 @@ impl Engine {
 
     pub(super) fn assert_received(&mut self, v: u8, from: IpAddr, m: Message) {
         self.vif_mut(v).expect("exists").stats.assert_rx += 1;
+        // For a moment both may forward, for example when the link between them is repaired.
+        // Who goes on is not decided here.
+        if self.mlag.shared & bit(v) != 0 && self.mlag.pair.as_ref().is_some_and(|p| p.others.contains(&from)) {
+            return;
+        }
         let s = Some(m.source).filter(|s| !s.is_unspecified());
         let kind = self.kind_of(m.group);
         if let Some(s) = s {

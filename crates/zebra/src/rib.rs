@@ -58,7 +58,7 @@ pub fn rtprot(p: Proto) -> u8 {
         Proto::Ldp => 193,
         Proto::SrTe => 198,
         // Without routes.
-        Proto::Table | Proto::Vrrp | Proto::Bfd => RTPROT_ZEBRA,
+        Proto::Table | Proto::Vrrp | Proto::Bfd | Proto::Mlag => RTPROT_ZEBRA,
     }
 }
 /// Next hop objects and helper routes of our own.

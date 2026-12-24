@@ -5,8 +5,13 @@ use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Sender};
 
-#[derive(Default)]
+type Done = Box<dyn Fn(String, Option<String>) + Send>;
+
 pub struct Filters {
+    /// All tables that this one may create: family and name.
+    names: &'static [&'static str],
+    /// Called with what has been written, and why it could not be.
+    done: Option<Done>,
     tx: Option<Sender<String>>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// What was asked for last.
@@ -14,16 +19,16 @@ pub struct Filters {
     pub on_start: super::ThreadStart,
 }
 
-/// All tables that this program may create: family and name.
-const TABLES: [&str; 4] = ["inet frr_evpn", "bridge frr_evpn", "inet frr_flowspec", "inet frr_pbr"];
+/// Those that follow from the state of the server.
+pub const TABLES: [&str; 4] = ["inet frr_evpn", "bridge frr_evpn", "inet frr_flowspec", "inet frr_pbr"];
 
 /// `old`: what is there now, as far as known.
-fn apply(tables: &str, old: &str) -> io::Result<()> {
+fn apply(names: &[&str], tables: &str, old: &str) -> io::Result<()> {
     // Declaring a table first makes it safe to delete it. All of this is one
     // transaction.
     let mut text = String::new();
     // Not all kernels know all families, so leave the others alone.
-    for t in TABLES.iter().filter(|t| tables.contains(*t) || old.contains(*t)) {
+    for t in names.iter().filter(|t| tables.contains(*t) || old.contains(*t)) {
         text += &format!("table {t}\ndelete table {t}\n");
     }
     text += tables;
@@ -37,8 +42,8 @@ fn apply(tables: &str, old: &str) -> io::Result<()> {
 }
 
 impl Filters {
-    pub fn new(on_start: super::ThreadStart) -> Filters {
-        Filters { on_start, ..Default::default() }
+    pub fn new(names: &'static [&'static str], on_start: super::ThreadStart, done: Option<Done>) -> Filters {
+        Filters { names, done, tx: None, thread: None, last: String::new(), on_start }
     }
 
     /// To be called first: replaces the tables of a previous run.
@@ -58,7 +63,7 @@ impl Filters {
         self.last = tables.clone();
         if self.tx.is_none() {
             let (tx, rx) = channel::<String>();
-            let start = self.on_start.clone();
+            let (start, names, done) = (self.on_start.clone(), self.names, self.done.take());
             let t = std::thread::Builder::new().name("filters".into()).spawn(move || {
                 (start.0)();
                 let mut old = Command::new("nft").args(["list", "tables"]).output().map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).into_owned());
@@ -66,11 +71,18 @@ impl Filters {
                     while let Ok(newer) = rx.try_recv() {
                         t = newer;
                     }
-                    if TABLES.iter().any(|n| t.contains(n) || old.contains(n)) {
-                        match apply(&t, &old) {
-                            Ok(()) => old = t,
-                            Err(e) => crate::log!("packet filters: {e}"),
+                    let mut error = None;
+                    if names.iter().any(|n| t.contains(n) || old.contains(n)) {
+                        match apply(names, &t, &old) {
+                            Ok(()) => old = t.clone(),
+                            Err(e) => {
+                                crate::log!("packet filters: {e}");
+                                error = Some(e.to_string());
+                            }
                         }
+                    }
+                    if let Some(f) = &done {
+                        f(t, error);
                     }
                 }
             });

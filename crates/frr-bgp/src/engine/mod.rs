@@ -1746,6 +1746,7 @@ impl Engine {
             RibEvent::Closed => module_api::info!("the RIB has ended; sessions and routes stay until it is back"),
             RibEvent::LabelBindings(l) => self.label_bindings(l),
             RibEvent::VxlanGroups(_) | RibEvent::MulticastTable(_) | RibEvent::Policy { .. } => {}
+            RibEvent::MlagPorts(_) | RibEvent::MlagApplied { .. } | RibEvent::MlagNews(_) => {}
         }
         self.mark();
     }

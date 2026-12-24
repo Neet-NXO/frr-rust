@@ -27,10 +27,18 @@ const IFLA_PROTINFO: u16 = 12;
 const IFLA_AF_SPEC: u16 = 26;
 const IFLA_EXT_MASK: u16 = 29;
 const IFLA_BR_VLAN_FILTERING: u16 = 7;
+const IFLA_BR_MCAST_SNOOPING: u16 = 23;
 const IFLA_BRPORT_LEARNING: u16 = 8;
 const IFLA_BRPORT_NEIGH_SUPPRESS: u16 = 32;
 const IFLA_BRPORT_BACKUP_PORT: u16 = 34;
 const IFLA_BRPORT_BACKUP_NHID: u16 = 44;
+const IFLA_BOND_MODE: u16 = 1;
+const IFLA_BOND_AD_INFO: u16 = 23;
+const IFLA_BOND_AD_INFO_PARTNER_MAC: u16 = 5;
+const IFLA_BOND_AD_ACTOR_SYS_PRIO: u16 = 24;
+const IFLA_BOND_AD_USER_PORT_KEY: u16 = 25;
+const IFLA_BOND_AD_ACTOR_SYSTEM: u16 = 26;
+const IFLA_BOND_SLAVE_AD_PARTNER_OPER_PORT_STATE: u16 = 8;
 const IFLA_VXLAN_LEARNING: u16 = 7;
 const IFLA_VXLAN_GROUP: u16 = 2;
 const IFLA_VXLAN_GROUP6: u16 = 16;
@@ -137,6 +145,8 @@ pub struct Link {
     pub vlan: u16,
     /// Bridge that treats VLANs separately.
     pub vlan_filtering: bool,
+    /// Bridge that sends multicast only to where somebody has asked for it.
+    pub snooping: bool,
     /// For a bridge port: addresses are learned from its traffic; ARP and
     /// neighbor discovery are answered on behalf of hosts behind it.
     pub learning: bool,
@@ -246,7 +256,10 @@ pub fn parse_link(b: &[u8]) -> Option<Link> {
                 match l.kind.as_str() {
                     "vrf" => l.table = value(1).map_or(0, |a| nl::rd32(a, 0)),
                     "vlan" => l.vlan = value(1).map_or(0, |a| nl::rd16(a, 0)),
-                    "bridge" => l.vlan_filtering = value(IFLA_BR_VLAN_FILTERING).is_some_and(|a| a.first() == Some(&1)),
+                    "bridge" => {
+                        let on = |t: u16| value(t).is_some_and(|a| a.first() == Some(&1));
+                        (l.vlan_filtering, l.snooping) = (on(IFLA_BR_VLAN_FILTERING), on(IFLA_BR_MCAST_SNOOPING));
+                    }
                     "vxlan" => {
                         l.vxlan = Some(Vxlan {
                             vni: value(1).map_or(0, |a| nl::rd32(a, 0)),
@@ -388,6 +401,8 @@ pub struct KNeigh {
     pub notify: bool,
     /// There has been none.
     pub inactive: bool,
+    /// Written by our own thread for the kernel.
+    pub ours: bool,
 }
 
 /// RTM_NEWNEIGH, RTM_DELNEIGH
@@ -399,7 +414,7 @@ pub fn parse_neigh(b: &[u8]) -> Option<KNeigh> {
     if !bridge && !matches!(b[0] as i32, libc::AF_INET | libc::AF_INET6) {
         return None;
     }
-    let mut n = KNeigh { ifindex: nl::rd32(b, 4), state: nl::rd16(b, 8), flags: b[10], mac: None, ip: None, bridge, master: 0, vlan: 0, vni: 0, notify: false, inactive: false };
+    let mut n = KNeigh { ifindex: nl::rd32(b, 4), state: nl::rd16(b, 8), flags: b[10], mac: None, ip: None, bridge, master: 0, vlan: 0, vni: 0, notify: false, inactive: false, ours: false };
     for (t, d) in Attrs::after(b, 12) {
         match t {
             libc::NDA_LLADDR => n.mac = d.try_into().ok(),
@@ -482,6 +497,93 @@ pub fn set_vxlan_learning(s: &mut NlSock, index: u32, on: bool) -> R {
         })
     })
 }
+/// Tunnels of the device start at this address.
+pub fn set_vxlan_local(s: &mut NlSock, index: u32, local: IpAddr) -> R {
+    set(s, index, |m| {
+        m.nest(IFLA_LINKINFO, |m| {
+            m.str(IFLA_INFO_KIND, "vxlan");
+            m.nest(IFLA_INFO_DATA, |m| m.ip(if local.is_ipv4() { IFLA_VXLAN_LOCAL } else { IFLA_VXLAN_LOCAL6 }, local));
+        })
+    })
+}
+pub fn set_snooping(s: &mut NlSock, index: u32, on: bool) -> R {
+    set(s, index, |m| {
+        m.nest(IFLA_LINKINFO, |m| {
+            m.str(IFLA_INFO_KIND, "bridge");
+            m.nest(IFLA_INFO_DATA, |m| m.attr(IFLA_BR_MCAST_SNOOPING, &[on as u8]));
+        })
+    })
+}
+
+/// What a bond says about itself with LACP.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bond {
+    /// Mode 802.3ad.
+    pub lacp: bool,
+    /// Instead of its own address.
+    pub system: Option<Mac>,
+    pub priority: u16,
+    pub key: u16,
+    /// At the other end.
+    pub partner: Option<Mac>,
+}
+
+pub fn bond_of(s: &mut NlSock, index: u32) -> Option<Bond> {
+    let mut found = None;
+    let mac = |d: &[u8]| Mac::try_from(d).ok().filter(|m| *m != [0; 6]);
+    s.get(libc::RTM_GETLINK, &nl::ifinfomsg(index, 0, 0), |m| {
+        let info = Attrs::after(m.body, 16).find(|a| a.0 == IFLA_LINKINFO).map_or(&[][..], |a| a.1);
+        let get = |t: u16| Attrs::new(info).find(|a| a.0 == t).map(|a| a.1);
+        let data = get(IFLA_INFO_DATA).unwrap_or(&[]);
+        if get(IFLA_INFO_KIND).map(nl::get_str).as_deref() != Some("bond") {
+            return;
+        }
+        let mut b = Bond::default();
+        for (t, d) in Attrs::new(data) {
+            match t {
+                IFLA_BOND_MODE => b.lacp = d.first() == Some(&4),
+                IFLA_BOND_AD_INFO => b.partner = Attrs::new(d).find(|a| a.0 == IFLA_BOND_AD_INFO_PARTNER_MAC).and_then(|a| mac(a.1)),
+                IFLA_BOND_AD_ACTOR_SYS_PRIO => b.priority = nl::rd16(d, 0),
+                IFLA_BOND_AD_USER_PORT_KEY => b.key = nl::rd16(d, 0),
+                IFLA_BOND_AD_ACTOR_SYSTEM => b.system = mac(d),
+                _ => {}
+            }
+        }
+        found = Some(b);
+    }).ok()?;
+    found
+}
+
+/// Whether the other end of a member says with LACP that it takes frames. `None`: it cannot be
+/// told.
+pub fn member_collecting(s: &mut NlSock, index: u32) -> Option<bool> {
+    // Synchronized and collecting. The latter alone may be left from before the link was down.
+    const READY: u16 = 0x18;
+    let mut found = None;
+    s.get(libc::RTM_GETLINK, &nl::ifinfomsg(index, 0, 0), |m| {
+        let info = Attrs::after(m.body, 16).find(|a| a.0 == IFLA_LINKINFO).map_or(&[][..], |a| a.1);
+        let data = Attrs::new(info).find(|a| a.0 == IFLA_INFO_SLAVE_DATA).map_or(&[][..], |a| a.1);
+        found = Attrs::new(data).find(|a| a.0 == IFLA_BOND_SLAVE_AD_PARTNER_OPER_PORT_STATE).map(|a| nl::rd16(a.1, 0) & READY == READY);
+    }).ok()?;
+    found
+}
+
+/// `key`: change the key as well, for which the bond has to be down.
+pub fn set_bond(s: &mut NlSock, index: u32, b: &Bond, key: bool) -> R {
+    set(s, index, |m| {
+        m.nest(IFLA_LINKINFO, |m| {
+            m.str(IFLA_INFO_KIND, "bond");
+            m.nest(IFLA_INFO_DATA, |m| {
+                m.attr(IFLA_BOND_AD_ACTOR_SYS_PRIO, &b.priority.to_ne_bytes());
+                m.attr(IFLA_BOND_AD_ACTOR_SYSTEM, &b.system.unwrap_or_default());
+                if key {
+                    m.attr(IFLA_BOND_AD_USER_PORT_KEY, &b.key.to_ne_bytes());
+                }
+            });
+        })
+    })
+}
+
 pub fn set_port_learning(s: &mut NlSock, index: u32, learning: bool, suppress: bool) -> R {
     let mut b = nl::ifinfomsg(index, 0, 0);
     b[0] = libc::AF_BRIDGE as u8;

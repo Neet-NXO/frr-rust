@@ -28,7 +28,7 @@ pub struct Shared {
     pub v6: bool,
     pub rib: Arc<dyn RibClient>,
     pub bfd: RefCell<BfdLink>,
-    pub mlag: RefCell<crate::mlag::Daemon>,
+    pub mlag: RefCell<crate::mlag::Link>,
     pub debug: Cell<Debug>,
     /// There are routes for multicast only in the RIB.
     pub multicast: Cell<bool>,
@@ -37,7 +37,7 @@ pub struct Shared {
 
 impl Shared {
     pub fn new(v6: bool, rib: Arc<dyn RibClient>) -> Shared {
-        Shared { v6, rib, bfd: RefCell::default(), mlag: RefCell::new(crate::mlag::Daemon::new(crate::mlag::SOCKET.into())), debug: Cell::default(), multicast: Cell::default(), next: Cell::new(1) }
+        Shared { v6, rib, bfd: RefCell::default(), mlag: RefCell::default(), debug: Cell::default(), multicast: Cell::default(), next: Cell::new(1) }
     }
     /// Follow a route in the RIB's table for multicast, or do so no longer.
     pub fn follow_multicast(&self, a: IpAddr, on: bool) {
@@ -652,7 +652,7 @@ impl Io for IoRef {
         if k.debug(Debug::MLAG) {
             debug!("MLAG entry ({source},{group}): {}", entry.map_or("gone".into(), |(c, df)| format!("cost {c}, {}", if df { "forwarder" } else { "not forwarder" })));
         }
-        k.shared.mlag.borrow_mut().send(&k.vrf_name, k.vrf.0, source, group, entry);
+        k.shared.mlag.borrow_mut().send(&k.vrf_name, source, group, entry);
     }
 }
 

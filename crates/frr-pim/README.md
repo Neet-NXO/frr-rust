@@ -9,7 +9,7 @@
 | RP | 静态（组或 prefix-list）、BSR（RFC 5059，候选 BSR 和候选 RP）、Auto-RP（发现、宣告、mapping agent）、嵌入式 RP（RFC 3956） |
 | IGMP、MLD | IGMPv1/2/3，MLDv1/2，静态加入、代理、数量限制、route-map 过滤 |
 | MSDP | RFC 3618：对等体、mesh group、SA 过滤和数量限制、MD5、按组加入、Anycast RP |
-| MLAG | 两台路由器共用到主机的链路（`ip pim active-active`）时，逐表项选出一台转发；共用的 VXLAN 端点地址（`mlag INTERFACE role … state … addr …`） |
+| MLAG | 两台路由器共用到主机的链路（`ip pim active-active`）时，逐表项选出一台转发，IPv4 和 IPv6；共用的 VXLAN 端点地址（`mlag INTERFACE role … state … addr …`） |
 | 其他 | `ip mroute` 静态转发表项和 MRIB（可用 BFD 检测网关）、`rpf-lookup-mode`、边界过滤、mtrace、ssmpingd、VXLAN BUM 组播 |
 | 命令 | 配置、`show`（含 JSON）、`clear`、`debug`，语法与 FRR 相同 |
 
@@ -31,19 +31,30 @@
 
 ## MLAG
 
-两台路由器之间的消息由外部守护进程传递，FRR 也是如此：Cumulus 的 `clagd`，监听 `/var/run/clag-zebra.socket`，协议是 FRR 的 `mlag.proto`（`mlag` 模块）。Linux 发行版不带这个程序。
+两台路由器共用到主机的链路时，由 [`mlag`](../mlag/README.md) 进程在两台之间传递消息（经 `mlag-api`），不需要外部程序，IPv4 和 IPv6 相同。
+
+```
+interface br0.10
+ ip pim
+ ip pim active-active                # 两台都写；IPv6 为 ipv6 pim active-active
+ ip igmp
+```
 
 | 情况 | 行为 |
 |---|---|
-| 有 `active-active` 接口或 VXLAN BUM 组播 | 连接守护进程，断开后每 10 秒重试 |
-| 守护进程在线 | 两台交换各自的表项和到源或 RP 的开销，开销小的转发，相同则主路由器转发；另一台照常加入组播树，随时可以接替 |
-| 没有守护进程 | 普通的 PIM：指定路由器转发 |
-| `mlag IFNAME role … state … addr …`（`router pim` 下，或 `ip pim mlag …`） | 没有守护进程也有效：本机 VXLAN 端点发出的 BUM 流量同时发给对端，注册报文用 `addr` 作源地址。`role` 和 `state` 与 FRR 一样不参与选举 |
+| 两台协同工作 | 交换各自的表项和到源或 RP 的开销，开销小的转发，相同则主路由器转发；另一台照常加入组播树，随时可以接替 |
+| 对端链路断开，对方还在 | 两台各自转发给自己的主机，互不重复，因为此时共用的 bond 只有主路由器在用 |
+| 对方已死机 | 本机转发 |
+| `mlag` 进程重启 | 20 秒内（`mlag_api::HOLD`）保持原来的结果，新进程接上后继续 |
+| 没有配置 `mlag` | 普通的 PIM：指定路由器转发 |
+| `mlag IFNAME role … state … addr …`（`router pim` 下，或 `ip pim mlag …`） | 不依赖 `mlag` 进程：本机 VXLAN 端点发出的 BUM 流量同时发给对端，注册报文用 `addr` 作源地址。`role` 和 `state` 与 FRR 一样不参与选举。配置了 `vxlan anycast-address` 时以 `mlag` 进程的信息为准 |
+
+`show ip|ipv6 pim mlag summary|upstream|interface` 的格式和字段名沿用 FRR。
 
 限制：
 
-- 共用端点时，发往对端链路的副本要求转发面不会把从该链路收到的包再发回去。Cumulus 的硬件有这种水平分割，Linux 内核没有；纯 Linux 上请让 VXLAN 外层 TTL 尽量小，否则副本会在两台之间往返到 TTL 用尽。
-- 守护进程的消息只有 IPv4；`ipv6 pim active-active` 只保存。
+- 用组播承载 VXLAN 广播流量时，发往对端链路的副本要求转发面不会把从该链路收到的包再发回去。Cumulus 的硬件有这种水平分割，Linux 的组播路由没有；请让 VXLAN 外层 TTL 尽量小，否则副本会在两台之间往返到 TTL 用尽。改用头端复制（EVPN 的默认方式）没有这个问题。
+- VXLAN 的 BUM 组播只有 IPv4，与 FRR 相同。
 
 ## 测试
 

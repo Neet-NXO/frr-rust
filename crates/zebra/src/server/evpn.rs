@@ -79,7 +79,7 @@ pub(super) struct Evpn {
     /// (VNI, IP, MAC) of remote entries.
     remote_ips: BTreeSet<(u32, IpAddr, Mac)>,
 
-    port_vlans: BTreeMap<u32, net::PortVlans>,
+    pub port_vlans: BTreeMap<u32, net::PortVlans>,
     pub vlans_dirty: bool,
     segments: BTreeMap<Esi, SegmentInfo>,
     groups: HashMap<Esi, EsGroup>,
@@ -92,6 +92,12 @@ impl Evpn {
     /// Is the control plane in charge of VXLAN devices?
     pub fn wanted(&self) -> bool {
         self.on
+    }
+    /// VLANs of a bridge and their networks.
+    pub fn vnis_of(&self, bridge: u32) -> Vec<(u16, u32)> {
+        let mut v: Vec<(u16, u32)> = self.vnis.values().filter(|v| v.bridge == bridge).map(|v| (v.vlan, v.info.vni)).collect();
+        v.sort_unstable();
+        v
     }
     fn svi(&self, vni: u32) -> u32 {
         self.vnis.get(&vni).map_or(0, |v| v.info.svi)
@@ -297,6 +303,7 @@ impl Server {
     }
 
     pub(super) fn on_neigh(&mut self, n: KNeigh, add: bool) {
+        self.mlag_neigh(&n, add);
         // A neighbor that has not answered comes without one.
         let known = |ip| {
             let ours = || self.evpn.neigh_set.get(&(*self.evpn.by_svi.get(&n.ifindex)?, ip)).map(|n| n.1);
@@ -323,8 +330,9 @@ impl Server {
             return;
         }
         // The bridge's own addresses and those set up by us are not hosts here,
-        // until heard.
-        let local = add && !tunnel && n.state & libc::NUD_PERMANENT == 0 && !n.inactive;
+        // until heard. But those of the other router of an MLAG pair are ours as well.
+        let vouched = self.mlag.vouches(n.master, n.vlan, mac, n.ifindex);
+        let local = add && !tunnel && n.state & libc::NUD_PERMANENT == 0 && vouched.unwrap_or(!n.inactive);
         if local {
             let sticky = n.state & libc::NUD_NOARP != 0 && !n.notify;
             self.evpn.fdb.insert(key, (n.ifindex, sticky));

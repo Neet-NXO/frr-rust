@@ -2,9 +2,8 @@
 //! entry they agree on one of them, the designated forwarder (DF), that sends to these
 //! links. The other does everything else, so that it can take over at once.
 //!
-//! A daemon outside of this program knows about the pair and carries the messages, see
-//! [`crate::mlag`]. The rules for the election are FRR's, as both routers have to come
-//! to the same result.
+//! Another module knows about the pair and carries the messages, see [`crate::mlag`]. The
+//! rules for the election are FRR's. Both routers come to the same result.
 //!
 //! The pair can also share the address of a VXLAN endpoint. What comes from there then
 //! has to be sent to the other router over the link between them (`peerlink`).
@@ -32,21 +31,25 @@ impl Role {
     }
 }
 
-/// What the daemon says about the pair.
+/// What is known about the pair.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pair {
     pub role: Role,
     /// The other router is there.
     pub peer: bool,
-    /// Its routing software runs.
+    /// Its PIM runs and has told its entries. Without the peer link it cannot.
     pub peer_frr: bool,
     /// Interface to the other router.
     pub peerlink: String,
+    /// Both have the same VXLAN endpoint.
+    pub shared: bool,
     /// The address of the VXLAN endpoint that only we have.
     pub local: Option<IpAddr>,
+    /// The addresses of the other router.
+    pub others: Vec<IpAddr>,
 }
 
-/// `mlag INTERFACE role ... state ... addr ...`: the part about VXLAN, without a daemon.
+/// `mlag INTERFACE role ... state ... addr ...`: the part about VXLAN, without MLAG.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MlagConfig {
     pub peerlink: String,
@@ -57,7 +60,7 @@ pub struct MlagConfig {
 
 #[derive(Default)]
 pub struct Mlag {
-    /// None: no daemon, or it has not told anything yet.
+    /// None: there is no pair, or nothing is known yet.
     pub pair: Option<Pair>,
     /// Entries of the other router, with its cost.
     pub peers: BTreeMap<(IpAddr, IpAddr), u32>,
@@ -68,10 +71,12 @@ pub struct Mlag {
     /// Where packets for VXLAN tunnels are taken off.
     pub(super) term: VifSet,
     peerlink: Option<u8>,
+    /// It takes copies of what our VXLAN endpoint sends.
+    copies: bool,
 }
 
 impl Engine {
-    /// The daemon has news, or is gone.
+    /// There is news about the pair, or it is none any more.
     pub fn mlag_pair(&mut self, p: Option<Pair>) {
         if self.mlag.pair == p {
             return;
@@ -82,7 +87,7 @@ impl Engine {
             }
         }
         if p.is_none() || self.mlag.pair.is_none() {
-            // Another daemon knows nothing.
+            // Nobody knows them.
             self.mlag.told.clear();
         }
         self.mlag.pair = p;
@@ -125,24 +130,25 @@ impl Engine {
         let of = |f: &dyn Fn(&Vif) -> bool| self.active().filter(|x| f(x)).fold(0, |s, x| s | bit(x.vif));
         let shared = if self.mlag.pair.is_some() { of(&|x| x.conf.active_active) } else { 0 };
         let term = of(&|x| x.link.name == super::vxlan::DEVICE);
-        let name = self.anycast().map(|a| a.0.to_string());
+        let copies = self.anycast().is_some();
+        let name = self.anycast().map(|a| a.0.to_string()).or(self.mlag.pair.as_ref().map(|p| p.peerlink.clone()));
         let peerlink = name.and_then(|n| self.active().find(|x| x.link.name == n).map(|x| x.vif));
-        (self.mlag.shared, self.mlag.term, self.mlag.peerlink) = (shared, term, peerlink);
+        (self.mlag.shared, self.mlag.term, self.mlag.peerlink, self.mlag.copies) = (shared, term, peerlink, copies);
     }
 
     /// If the pair shares a VXLAN endpoint: the interface to the other router, and the
     /// address to register sources from.
     pub(super) fn anycast(&self) -> Option<(&str, Option<IpAddr>)> {
         match (&self.mlag.pair, &self.conf.mlag) {
-            (Some(p), _) => Some((&p.peerlink, p.local)),
-            (None, Some(c)) => Some((&c.peerlink, Some(c.addr).filter(|a| !a.is_unspecified()))),
+            (Some(p), _) if p.shared => Some((&p.peerlink, p.local)),
+            (_, Some(c)) => Some((&c.peerlink, Some(c.addr).filter(|a| !a.is_unspecified()))),
             _ => None,
         }
     }
 
     /// The other router's link, for packets that a VXLAN endpoint of ours sends.
     pub(super) fn mlag_origin(&self, s: IpAddr, g: IpAddr) -> Option<u8> {
-        self.mlag.peerlink.filter(|_| self.vxlan.contains_key(&(s, g)))
+        self.mlag.peerlink.filter(|_| self.mlag.copies && self.vxlan.contains_key(&(s, g)))
     }
 
     /// What a way costs us, for the comparison.
