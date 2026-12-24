@@ -1,0 +1,65 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp default ipv4-unicast
+ no bgp ebgp-requires-policy
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ neighbor 10.0.0.14 remote-as 65014
+ neighbor 10.0.0.15 remote-as 65015
+ address-family ipv4 flowspec
+  neighbor 10.0.0.11 activate
+  neighbor 10.0.0.12 activate
+  neighbor 10.0.0.12 prefix-list ANY out
+  neighbor 10.0.0.13 activate
+  neighbor 10.0.0.13 route-map LIST out
+ exit-address-family
+ address-family l2vpn evpn
+  neighbor 10.0.0.11 activate
+  neighbor 10.0.0.12 activate
+  neighbor 10.0.0.12 route-map HOP out
+  neighbor 10.0.0.13 activate
+  neighbor 10.0.0.13 route-map LIST out
+  neighbor 10.0.0.14 activate
+  neighbor 10.0.0.14 route-map VNI out
+  neighbor 10.0.0.15 activate
+  neighbor 10.0.0.15 route-map VNIS out
+ exit-address-family
+exit
+ip prefix-list ANY seq 5 permit any
+ip prefix-list NET seq 5 permit 10.1.0.0/16 le 32
+ip prefix-list ELEVEN seq 5 permit 10.0.0.11/32
+route-map LIST permit 10
+ match ip address prefix-list NET
+exit
+route-map HOP permit 10
+ match ip next-hop prefix-list ELEVEN
+exit
+route-map VNI permit 10
+ match evpn vni 100
+exit
+route-map VNIS permit 10
+ match evpn vni 100
+ match metric 5
+exit
+route-map VNIS deny 20
+ match evpn vni 200
+exit
+---
+peer 11 af=flow4,evpn
+peer 12 af=flow4,evpn
+peer 13 af=flow4,evpn
+peer 14 af=evpn
+peer 15 af=evpn
+send 11 flow4|01180a0101038106 ecomm=8006000000000000
+send 11 flow4|01180a0201038106 ecomm=8006000000000000
+send 11 flow4|02180a0103038106 ecomm=8006000000000000
+send 11 flow4|038111 ecomm=8006000000000000
+send 11 evpn|mac,65011:1,02:00:00:00:00:01,10.1.0.1,100 rt=65000:100 ecomm=030c000000000008
+send 11 evpn|mac,65011:1,02:00:00:00:00:02,10.2.0.1,200 rt=65000:100 ecomm=030c000000000008
+send 11 evpn|mac,65011:1,02:00:00:00:00:03,-,100 rt=65000:100 ecomm=030c000000000008
+send 11 evpn|flood,65011:1,10.0.0.11 rt=65000:100 ecomm=030c000000000008
+send 11 evpn|flood,65011:2,10.0.0.11 rt=65000:100 ecomm=030c000000000008 med=5
+send 11 evpn|prefix,65011:1,10.1.7.0/24,-,100 rt=65000:100 ecomm=030c0000000000080603020000000011
+send 11 evpn|prefix,65011:1,10.3.7.0/24,-,300 rt=65000:100
+dump a

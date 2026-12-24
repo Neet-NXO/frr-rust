@@ -396,7 +396,7 @@ impl Host {
             match inside(&self.ns, || m.command(line, &mut out)) {
                 Ok(()) => return Ok(String::from_utf8(out).unwrap()),
                 Err(CmdError::Unknown) => {}
-                Err(CmdError::Failed(e)) => return Err(e),
+                Err(CmdError::Failed(e) | CmdError::Absent(e)) => return Err(e),
             }
         }
         Err("Unknown command".into())

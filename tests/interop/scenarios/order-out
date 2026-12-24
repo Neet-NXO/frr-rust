@@ -1,0 +1,117 @@
+router bgp 65000
+ bgp router-id 10.0.0.1
+ no bgp network import-check
+ neighbor 10.0.0.2 remote-as 65000
+ neighbor 10.0.0.3 remote-as 65000
+ neighbor 10.0.0.4 remote-as 65000
+ neighbor 10.0.0.11 remote-as 65011
+ neighbor 10.0.0.12 remote-as 65012
+ neighbor 10.0.0.13 remote-as 65013
+ neighbor 10.0.0.14 remote-as 65014
+ neighbor 10.0.0.15 remote-as 65015
+ neighbor 10.0.0.16 remote-as 65016
+ address-family ipv4 unicast
+  network 10.99.0.0/16
+  aggregate-address 10.20.0.0/16 summary-only
+  neighbor 10.0.0.2 route-reflector-client
+  neighbor 10.0.0.3 route-reflector-client
+  neighbor 10.0.0.3 route-map REFLECT out
+  neighbor 10.0.0.4 route-map REFLECT out
+  neighbor 10.0.0.11 soft-reconfiguration inbound
+  neighbor 10.0.0.11 route-map ALL in
+  neighbor 10.0.0.11 route-map ALL out
+  neighbor 10.0.0.12 unsuppress-map SHOW
+  neighbor 10.0.0.13 soo 65000:5
+  neighbor 10.0.0.13 route-map TAG out
+  neighbor 10.0.0.14 default-originate
+  neighbor 10.0.0.15 route-map WHOSE out
+  neighbor 10.0.0.15 distribute-list 9 out
+  neighbor 10.0.0.16 prefix-list L out
+  neighbor 10.0.0.16 filter-list F out
+  neighbor 10.0.0.16 route-map LAST out
+exit
+ip prefix-list ONE seq 5 permit 10.1.0.0/16
+ip prefix-list SOME seq 5 permit 10.20.1.0/24
+ip prefix-list L seq 5 deny 10.2.0.0/16
+ip prefix-list L seq 10 permit any
+access-list 9 seq 5 deny 10.3.0.0/16
+access-list 9 seq 10 permit any
+bgp as-path access-list F seq 5 deny _666_
+bgp as-path access-list F seq 10 permit .*
+bgp community-list standard NEW seq 5 permit 65000:1
+route-map ALL permit 10
+exit
+route-map REFLECT deny 5
+ match ip address prefix-list ONE
+exit
+route-map REFLECT permit 10
+ set local-preference 333
+ set community 65000:1
+ set metric 9
+ set as-path prepend 1 2
+ set ip next-hop 10.0.0.77
+exit
+route-map SHOW permit 10
+ match ip address prefix-list SOME
+ set metric 20
+exit
+route-map TAG permit 10
+ match ip address prefix-list ONE
+ set extcommunity soo 65000:5
+exit
+route-map TAG permit 20
+exit
+route-map WHOSE permit 10
+ match peer local
+ set metric 1
+exit
+route-map WHOSE permit 20
+ match source-protocol static
+ set metric 2
+exit
+route-map WHOSE permit 30
+ match source-protocol bgp
+ match src-peer 10.0.0.11
+ set metric 3
+exit
+route-map WHOSE permit 40
+ match local-preference 100
+ set metric 4
+exit
+route-map WHOSE permit 50
+ set metric 5
+exit
+route-map LAST permit 10
+ set as-path prepend 666
+ set community 65000:1
+ on-match next
+exit
+route-map LAST permit 20
+ match community NEW
+ set metric 7
+exit
+---
+peer 2
+peer 3
+peer 4
+peer 11
+peer 12
+peer 13
+peer 14
+peer 15
+peer 16
+send 11 10.1.0.0/16
+send 11 10.2.0.0/16 path=65011,5
+send 11 10.3.0.0/16
+send 11 10.4.0.0/16 path=65011,666
+send 11 10.5.0.0/16 med=3
+send 11 10.20.1.0/24
+send 11 10.20.2.0/24
+send 2 10.1.0.0/16 lp=50
+send 2 10.6.0.0/16 lp=200 med=3 comm=1:1
+send 4 10.7.0.0/16
+dump a
+conf router bgp 65000; bgp route-reflector allow-outbound-policy
+dump reflected routes changed
+conf router bgp 65000; no bgp route-reflector allow-outbound-policy
+dump and not changed again

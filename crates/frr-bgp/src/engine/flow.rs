@@ -92,6 +92,13 @@ pub fn parse(mut b: &[u8], v6: bool) -> Option<Vec<Part>> {
     Some(v).filter(|v| !v.is_empty())
 }
 
+/// The destination, or else the source, that a rule is about.
+pub fn subject(raw: &[u8], v6: bool) -> Option<Prefix> {
+    let parts = parse(raw, v6)?;
+    let of = |t: u8| parts.iter().find_map(|p| if let Part::Prefix(k, q, _) = p { (*k == t).then_some(*q) } else { None });
+    of(1).or_else(|| of(2))
+}
+
 /// The rule that comes first in this order is applied first (RFC 8955, 5.1).
 pub fn precedence(mut a: &[u8], mut b: &[u8], v6: bool) -> Ordering {
     loop {

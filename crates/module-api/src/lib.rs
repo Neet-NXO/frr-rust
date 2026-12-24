@@ -125,13 +125,21 @@ pub enum CmdError {
     Unknown,
     /// This module's command, but it cannot be done. Without leading `%`.
     Failed(String),
+    /// What the command is about does not exist. For a `no` that is no failure: things
+    /// may go in any order, and some take others with them.
+    Absent(String),
+}
+
+/// For `ok_or`.
+pub fn absent(what: &str) -> CmdError {
+    CmdError::Absent(what.into())
 }
 
 impl fmt::Display for CmdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CmdError::Unknown => f.write_str("Unknown command"),
-            CmdError::Failed(s) => f.write_str(s),
+            CmdError::Failed(s) | CmdError::Absent(s) => f.write_str(s),
         }
     }
 }

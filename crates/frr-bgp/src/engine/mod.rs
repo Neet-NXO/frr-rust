@@ -897,7 +897,8 @@ impl Engine {
                 if f == f.table() && (self.insts[i].tabs[f as usize].is_some() || n.af[f as usize] != Default::default()) {
                     let aggs = &n.af[f as usize].aggregates;
                     let aggs_changed = was.af[f as usize].aggregates != *aggs
-                        || aggs.iter().any(|a| changed.map(&a.route_map) || changed.map(&a.suppress_map));
+                        || aggs.iter().any(|a| changed.map(&a.route_map) || changed.map(&a.suppress_map))
+                        || was.graceful_shutdown != n.graceful_shutdown;
                     self.tab(i, f);
                     if aggs_changed || fresh {
                         self.reset_aggregates(i, f);
@@ -2265,8 +2266,7 @@ impl Engine {
         let key = tab.t.key(d);
         let mut a = e.attrs.clone();
         if let Some(m) = &af.table_map {
-            let mut c = crate::policy::RmCtx::default();
-            c.set_key(f, key);
+            let mut c = self.copy_ctx(f, key, from, &a, conf.asn);
             if !self.conf.policies.run(m, &mut a, &mut c) {
                 return None;
             }

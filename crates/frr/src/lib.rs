@@ -8,6 +8,7 @@ pub mod check;
 pub mod child;
 pub mod core;
 pub mod edit;
+pub mod gone;
 pub mod grammar;
 pub mod guard;
 pub mod host;

@@ -208,6 +208,7 @@ fn error(e: server::CmdError) -> CmdError {
     match e {
         server::CmdError::Unknown => CmdError::Unknown,
         server::CmdError::Failed(e) => CmdError::Failed(e),
+        server::CmdError::Absent(e) => module_api::absent(e),
     }
 }
 

@@ -21,7 +21,7 @@ pub enum Section {
 
 impl Section {
     /// The section that a statement opens here.
-    fn opens(self, w: &[&str]) -> Option<Section> {
+    pub fn opens(self, w: &[&str]) -> Option<Section> {
         use Section::*;
         Some(match (self, w) {
             (Top, ["interface", _] | ["interface", _, "vrf", _]) => Interface,
@@ -165,7 +165,7 @@ impl Section {
 }
 
 /// One configuration statement with its place.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ConfigLine {
     /// The statements that opened the enclosing sections, outermost first:
     /// `["router bgp 65000", "address-family ipv4 unicast"]`.

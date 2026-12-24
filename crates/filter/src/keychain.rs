@@ -124,7 +124,7 @@ impl KeyChain {
             return Ok(());
         };
         let id = num(key.trim_start_matches("key "), 0, u32::MAX)?;
-        let k = self.keys.get_mut(&id).ok_or("the key is gone")?;
+        let k = self.keys.get_mut(&id).ok_or_else(|| module_api::absent("the key is gone"))?;
         match w {
             [_] if !no && matches!(w[0], "key-string" | "cryptographic-algorithm") => return Err("Command incomplete".into()),
             ["key-string", s @ ..] => k.secret = if no { String::new() } else { s.join(" ") },

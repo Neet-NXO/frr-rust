@@ -77,6 +77,9 @@ pub struct Extra {
     pub aigp: Option<u64>,
     /// Route tag (local, never sent).
     pub tag: u32,
+    /// The import policy of a VRF has chosen the next hop (local, never sent): it is
+    /// not to be replaced by ours.
+    pub chosen_nh: bool,
     /// Kernel table and SR policy color set by policy (local, never sent).
     pub table: u32,
     pub color: u32,
@@ -140,6 +143,7 @@ static NO_EXTRA: Extra = Extra {
     otc: None,
     aigp: None,
     tag: 0,
+    chosen_nh: false,
     table: 0,
     color: 0,
     distance: 0,
@@ -854,20 +858,21 @@ pub fn tunnel_type(a: &Attrs) -> crate::policy::Dataplane {
     }
 }
 
-/// VNI in the first label of an EVPN MAC/IP or prefix route as received.
+/// Node targets say which routers a route is for (draft-ietf-idr-node-target-ext-comm).
+pub fn node_target_ok(a: &Attrs, id: [u8; 4]) -> bool {
+    let mut t = a.ecomm.chunks_exact(8).filter(|c| c[..2] == [1, 9]).peekable();
+    t.peek().is_none() || t.any(|c| c[2..6] == id)
+}
+
+/// VNI in the first label of an EVPN discovery, MAC/IP or prefix route as received.
 pub fn evpn_vni(raw: &[u8]) -> Option<u32> {
     let at = match raw.first()? {
+        1 => 2 + 22,
         2 => 2 + 30 + *raw.get(31)? as usize / 8,
         5 => raw.len().checked_sub(3)?,
         _ => return None,
     };
     let b = raw.get(at..at + 3)?;
-    Some(u32::from_be_bytes([0, b[0], b[1], b[2]]))
-}
-
-/// VNI in the provider tunnel attribute.
-pub fn pmsi_vni(a: &Attrs) -> Option<u32> {
-    let b = a.other(PMSI_TUNNEL)?.get(2..5)?;
     Some(u32::from_be_bytes([0, b[0], b[1], b[2]]))
 }
 

@@ -57,6 +57,16 @@ Not done yet:
 * BGP-LS: what neighbours announce is not used for path computation.
 * VNC.
 
+Filters, route maps and checks apply in the order of FRR 10.7.1
+(`bgp_update`, `subgroup_announce_check`). Inbound: loops, local addresses,
+distribute-list, prefix-list, filter-list, weight, route-map, next hop, site of
+origin. Outbound: communities, ORF, distribute-list, prefix-list, filter-list, AS
+loop, reflection, conditional advertisement, unsuppress-map or route-map, site of
+origin, remove-private-AS, as-override, graceful shutdown. A reflector uses a
+route map only to filter, unless `bgp route-reflector allow-outbound-policy` is
+set. While its condition holds, what an advertise map permits is sent as that map
+leaves it, without the outbound route map.
+
 Different from FRR:
 
 * BGP-LS: networks with several routers (pseudonodes) and OSPFv3 are announced

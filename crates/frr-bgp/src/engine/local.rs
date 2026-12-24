@@ -33,7 +33,7 @@ impl Agg {
             && (self.conf.summary_only
                 || self.conf.suppress_map.as_ref().is_some_and(|m| {
                     let mut a = a.clone();
-                    pol.run(m, &mut a, &mut RmCtx { prefix: Some(*q), ..Default::default() })
+                    pol.run(m, &mut a, &mut RmCtx { prefix: Some(*q), local_route: true, ..Default::default() })
                 }))
     }
 }
@@ -94,14 +94,13 @@ impl Engine {
         }
     }
 
-    pub(super) fn local_attrs(&self, i: usize, f: Family, p: Prefix, origin: u8, med: Option<u32>, map: &Option<String>, proto: &'static str) -> Option<Attrs> {
+    /// `base`: what the route map gets to see.
+    pub(super) fn local_attrs(&self, i: usize, f: Family, p: Prefix, base: Attrs, map: &Option<String>, proto: &'static str) -> Option<Attrs> {
         let mut a = Attrs {
-            origin,
             weight: 32768,
             local_pref: self.insts[i].conf.default_local_pref,
-            med: med.unwrap_or(0),
-            flags: if med.is_some() { attr::F_MED } else { 0 },
-            ..Default::default()
+            flags: attr::F_MED | base.flags,
+            ..base
         };
         if let Some(m) = map {
             let mut c = RmCtx { prefix: Some(p), family: Some(f), proto: Some(proto), local_route: true, asn: self.insts[i].conf.asn, local_as: self.insts[i].conf.asn, ..Default::default() };
@@ -109,7 +108,26 @@ impl Engine {
                 return None;
             }
         }
+        self.shut_down(i, &mut a);
         Some(a)
+    }
+
+    /// `bgp graceful-shutdown` marks our own routes too (RFC 8326).
+    fn shut_down(&self, i: usize, a: &mut Attrs) {
+        if self.insts[i].conf.graceful_shutdown {
+            a.set_communities(a.communities().chain([attr::C_GSHUT]).collect());
+            a.local_pref = 0;
+        }
+    }
+
+    /// Attributes of a `network` before its route map.
+    fn network_attrs(&self, i: usize, f: Family, n: &Network) -> Option<Attrs> {
+        let mut a = Attrs { origin: 0, med: self.insts[i].rib_routes.get(&n.prefix).map_or(0, |r| r.1), ..Default::default() };
+        if let Some(x) = n.label_index {
+            attr::set_label_index(&mut a, x);
+        }
+        // It has no source protocol for `match source-protocol`.
+        self.local_attrs(i, f, n.prefix, a, &n.route_map, "system")
     }
 
     /// Bring `network` and `redistribute` routes in line with the configuration.
@@ -119,16 +137,12 @@ impl Engine {
         for f in FAMILIES {
             let c = &inst.conf.af[f as usize];
             for n in c.networks.iter().filter(|n| !n.backdoor) {
-                let (p, map) = (&n.prefix, &n.route_map);
+                let p = &n.prefix;
                 let known = inst.rib_routes.contains_key(p);
                 if inst.conf.import_check && self.rib.is_some() && !known {
                     continue;
                 }
-                let med = inst.rib_routes.get(p).map_or(0, |r| r.1);
-                if let Some(mut a) = self.local_attrs(i, f, *p, 0, Some(med), map, "static") {
-                    if let Some(x) = n.label_index {
-                        attr::set_label_index(&mut a, x);
-                    }
+                if let Some(a) = self.network_attrs(i, f, n) {
                     want.insert((f, *p, PID_NETWORK), a);
                 }
             }
@@ -152,7 +166,7 @@ impl Engine {
         let f = UNICAST[p.addr.is_ipv6() as usize];
         let (proto, metric, _, dist) = inst.rib_routes.get(&p)?;
         let (_, m, map) = inst.conf.af[f as usize].redistribute.iter().find(|x| x.0 == proto.name())?;
-        let mut a = self.local_attrs(i, f, p, 2, Some(m.unwrap_or(*metric)), map, proto.name())?;
+        let mut a = self.local_attrs(i, f, p, Attrs { origin: 2, med: m.unwrap_or(*metric), ..Default::default() }, map, proto.name())?;
         if a.x().distance == 0 {
             a.edit_extra(|x| x.distance = *dist);
         }
@@ -168,15 +182,10 @@ impl Engine {
         }
         if self.insts[i].conf.import_check {
             let net = self.insts[i].conf.af[f as usize].networks.iter().find(|n| n.prefix == p && !n.backdoor).cloned();
-            if let Some(Network { route_map: map, label_index, .. }) = net {
-                let a = self.insts[i].rib_routes.get(&p).map(|r| self.local_attrs(i, f, p, 0, Some(r.1), &map, "static"));
-                match a.flatten() {
-                    Some(mut a) => {
-                        if let Some(x) = label_index {
-                            attr::set_label_index(&mut a, x);
-                        }
-                        self.put_local(i, f, p, PID_NETWORK, a)
-                    }
+            if let Some(n) = net {
+                let known = self.insts[i].rib_routes.contains_key(&p);
+                match self.network_attrs(i, f, &n).filter(|_| known) {
+                    Some(a) => self.put_local(i, f, p, PID_NETWORK, a),
                     None => self.drop_local(i, f, p, PID_NETWORK),
                 }
             }
@@ -306,6 +315,9 @@ impl Engine {
             flags: attr::F_MED,
             ..Default::default()
         };
+        if !inst.conf.graceful_shutdown {
+            comm.retain(|c| *c != attr::C_GSHUT);
+        }
         if c.as_set {
             let head = head.unwrap_or_default();
             let mut rest: Vec<u32> = seen
@@ -330,11 +342,14 @@ impl Engine {
         }
         let who = (inst.conf.public_as(), inst.router_id.octets());
         a.edit_extra(|x| x.aggregator = Some(who));
+        self.shut_down(i, &mut a);
         if let Some(m) = &c.route_map {
-            let mut x = RmCtx { prefix: Some(c.prefix), family: Some(f), ..Default::default() };
+            let asn = inst.conf.asn;
+            let mut x = RmCtx { prefix: Some(c.prefix), family: Some(f), local_route: true, no_default_pref: true, asn, local_as: asn, ..Default::default() };
             if !self.conf.policies.run(m, &mut a, &mut x) {
                 return None;
             }
+            self.shut_down(i, &mut a);
         }
         Some(a)
     }

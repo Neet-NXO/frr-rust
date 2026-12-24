@@ -131,7 +131,7 @@ impl Config {
                 let vrid = num(vrid, 1, 255)?;
                 let known = self.ifs.get(&name).is_some_and(|i| i.1.contains_key(&vrid));
                 if no && !known {
-                    return Err("no such virtual router".into());
+                    return Err(module_api::absent("no such virtual router"));
                 }
                 let (_, groups) = self.ifs.entry(name.clone()).or_insert_with(|| (head.into(), BTreeMap::new()));
                 if no && matches!(w, [] | ["version", _]) {

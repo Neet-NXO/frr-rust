@@ -654,3 +654,23 @@ fn verify(n: &Net, v3: bool, count: usize) {
         }
     }
 }
+
+/// Lists between areas are about the networks. A range is announced if one of its
+/// networks passes, and with the cost of those that do. FRR filters OSPFv3 ranges less.
+#[test]
+fn filters_come_before_ranges() {
+    let metric = |lists: &str| {
+        let mut n = chain(false, &[
+            ("", &["lo:1", "right:1"]),
+            (&format!("area 1 range 1.0.0.0/8;area 1 filter-list prefix L out;exit;{lists}"), &["left:1", "lo:0", "right:0"]),
+            ("", &["left:0", "lo:0"]),
+        ]);
+        n.run(100_000);
+        n.check_sync();
+        n.metric(2, "1.0.0.0/8")
+    };
+    // The range itself is not in the list.
+    assert!(metric("ip prefix-list L permit 1.1.1.1/32").is_some());
+    // All its networks are denied, although the list permits the range.
+    assert_eq!(metric("ip prefix-list L deny 1.1.1.1/32;ip prefix-list L permit any"), None);
+}

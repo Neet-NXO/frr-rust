@@ -223,7 +223,7 @@ impl Server {
         let seq: u32 = seq.parse().ok().filter(|s| (1..=700).contains(s)).ok_or("the sequence number must be 1 to 700")?;
         let key = (name.to_string(), seq);
         if !on && w.is_empty() {
-            self.conf.pbr_maps.remove(&key).ok_or("no such rule")?;
+            self.conf.pbr_maps.remove(&key).ok_or(CmdError::Absent("no such rule"))?;
             return Ok(());
         }
         let mut m = self.conf.pbr_maps.get(&key).cloned().unwrap_or_default();
@@ -271,7 +271,7 @@ impl Server {
         match (on, w) {
             (true, []) => drop(self.conf.nexthop_groups.entry(name.into()).or_default()),
             (false, []) => {
-                self.conf.nexthop_groups.remove(name).ok_or("no such group")?;
+                self.conf.nexthop_groups.remove(name).ok_or(CmdError::Absent("no such group"))?;
             }
             (_, ["nexthop", h @ ..]) => {
                 let h = Hop::parse(h)?;
@@ -282,7 +282,7 @@ impl Server {
                 if on {
                     g.push(h);
                 } else if g.len() == n {
-                    return Err("no such next hop".into());
+                    return Err(CmdError::Absent("no such next hop"));
                 }
             }
             _ => return Err(CmdError::Unknown),
