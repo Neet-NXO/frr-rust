@@ -70,7 +70,7 @@ Not shown: 1 made by others (`kernel` instead of a protocol shows them)
 | 系统 | 接口、地址、VRF、静态路由、策略路由、MPLS、EVPN、SRv6、FPM |
 | 管理 | `vtysh`、telnet、NETCONF、gRPC、SNMP（只读） |
 
-命令覆盖率：FRR 源码里的 2119 种配置语句中，认识 2036 种。剩下的约三分之一是 FRR 的内部参数，[清单](docs/frr-differences.md#frr-有而这里没有)由 `tools/commands.py` 自动得出。
+命令覆盖率：FRR 源码里的 2119 种配置语句中，认识 2044 种。剩下的约三分之一是 FRR 的内部参数，[清单](docs/frr-differences.md#frr-有而这里没有)由 `tools/commands.py` 自动得出。
 
 ## 安装
 

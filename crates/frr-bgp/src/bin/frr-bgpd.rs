@@ -120,7 +120,7 @@ fn vni(s: &str, events: &mut Vec<RibEvent>) -> Option<()> {
         });
     }
     let (l3, local_vtep) = (f.get(3) == Some(&"l3"), Some(f.get(1)?.parse().ok()?));
-    events.push(RibEvent::Vni(rib_api::VniInfo { vni, l3, up: true, vrf, local_vtep, svi: 0, router_mac: Some([2, 0, 0, 0, 2, vni as u8]) }));
+    events.push(RibEvent::Vni(rib_api::VniInfo { vni, l3, up: true, vrf, local_vtep, svi: 0, router_mac: Some([2, 0, 0, 0, 2, vni as u8]), prefixes_only: false }));
     Some(())
 }
 

@@ -38,6 +38,7 @@ ip route 10.9.0.0/16 10.0.0.2 label 100/200    # 也可用 segments fc00::1/fc00
 
 vrf RED
  vni 5000                                      # EVPN 三层 VNI；二层 VNI 由 VXLAN 接口得出
+vni 5001                                       # 同上，用于默认 VRF；加 prefix-routes-only 则主机路由不使用它
 interface bond0
  evpn mh es-id 1                               # 多归属：另有 es-sys-mac、es-df-pref，上行口用 evpn mh uplink
 
@@ -86,6 +87,18 @@ interface eth1
 
 内核没有 MPLS 时，LDP 给已有路由加的标签会被忽略，路由照常下发。
 
+EVPN 多归属的其他设置：
+
+| 语句 | 作用 |
+|---|---|
+| `evpn mh startup-delay 秒` | 程序启动后，以及上行口全部中断又恢复后，接入口先保持关闭这么久，等网络收敛。默认 180，0 为不等待。zebra 进程单独重启时不会关闭 |
+| `evpn mh mac-holdtime 秒`、`neigh-holdtime 秒` | 同段的其他路由器不再通告某个主机后，本机继续保留并代为通告这么久。默认 1080 |
+| `evpn mh redirect-off` | 接入口故障时，不让内核自行把流量转给同段的其他路由器（只对 `external` 的 VXLAN 设备有效，需要 Linux 6.6）。本程序总会切换，只是稍慢 |
+| 接口下 `evpn mh bypass` | 暂时当作普通端口：不再告诉其他路由器本机连接了该网段，主机不带段标识通告，不做转发者选举和水平分割 |
+| `no evpn accept-bgp-seq` | BGP 给出的主机移动序号比已知的小时忽略。默认接受 |
+
+`show evpn` 显示这些设置、剩余的启动等待时间和接入口被关闭的原因；`show evpn mac vni N mac X` 的 `Sync-info` 显示同段路由器是否听到该主机，以及剩余的保留时间。
+
 ### 查看
 
 - 接口与 VRF：`show interface [NAME|brief|description] [vrf NAME|all]`、`show vrf [vni]`、`show ip neighbor`、`show router-id`、`show ip forwarding`
@@ -93,7 +106,7 @@ interface eth1
 - 下一跳：`show nexthop-group rib [ID|singleton|kernel]`、`show interface nexthop-group`、`show ip|ipv6 nht`（协议跟踪的下一跳及解析结果）
 - 过滤与静态路由：`show ip|ipv6 protocol`、`show ip nht route-map`、`show static routes`、`show bfd static route`
 - 标签：`show mpls table [N]|fec|status`、`show label-table`
-- EVPN：`show evpn [vni [N|detail]]`、`show evpn mac|arp-cache vni N|all`、`rmac|next-hops vni N|all`、`es`、`es-evi`、`es-peer`、`l2-nh`、`access-vlan`
+- EVPN：`show evpn`、`show evpn vni [N|detail]`、`show evpn mac|arp-cache vni N|all [detail|vtep A|mac X|ip A]`、`rmac|next-hops vni N|all [mac X|ip A]`、`next-hops svd [ip A]`、`es`、`es-evi`、`es-peer`、`l2-nh`、`access-vlan`
 - 其他：`show segment-routing srv6 locator|sid`、`show pbr map|interface|nexthop-groups`、`show ipv6 nd ra-interfaces`、`show fpm status`
 - 运行状态：`show zebra`、`show zebra client [summary]`、`show zebra dplane|metaq`、`show zebra router table summary`
 

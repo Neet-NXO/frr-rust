@@ -31,6 +31,8 @@ pub struct IfConf {
     pub df_pref: Option<u16>,
     /// Leads to the other VTEPs.
     pub uplink: bool,
+    /// Treat the segment as if there was none.
+    pub es_bypass: bool,
     pub nd: RaConf,
     /// Policy routing map for packets that arrive here.
     pub pbr_policy: Option<String>,
@@ -268,6 +270,37 @@ impl RaConf {
     }
 }
 
+/// Settings for EVPN multihoming, times in seconds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Multihoming {
+    /// How long a host stays that no other router of the segment announces any more.
+    pub mac_hold: u32,
+    pub neigh_hold: u32,
+    /// How long segments stay down after the start, and after all uplinks were down.
+    pub startup_delay: u32,
+    /// Do not let the kernel switch to the other routers when a port fails.
+    pub redirect_off: bool,
+}
+
+impl Default for Multihoming {
+    fn default() -> Self {
+        Multihoming { mac_hold: 1080, neigh_hold: 1080, startup_delay: 180, redirect_off: false }
+    }
+}
+
+impl Multihoming {
+    fn render(&self, s: &mut String) {
+        let d = Multihoming::default();
+        let times = [("mac-holdtime", self.mac_hold, d.mac_hold), ("neigh-holdtime", self.neigh_hold, d.neigh_hold), ("startup-delay", self.startup_delay, d.startup_delay)];
+        for (what, v, _) in times.iter().filter(|t| t.1 != t.2) {
+            let _ = writeln!(s, "evpn mh {what} {v}");
+        }
+        if self.redirect_off {
+            s.push_str("evpn mh redirect-off\n");
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EsId {
     Esi(Esi),
@@ -370,6 +403,11 @@ pub struct Config {
     pub fpm: Option<std::net::SocketAddr>,
     /// VNI by VRF, for routing between EVPN subnets.
     pub l3vnis: BTreeMap<String, u32>,
+    /// VRFs whose VNI is not for routes to hosts.
+    pub prefixes_only: BTreeSet<String>,
+    pub multihoming: Multihoming,
+    /// `no evpn accept-bgp-seq`
+    pub keep_newer_macs: bool,
     pub locators: BTreeMap<String, LocatorConf>,
     /// Source address of packets with a segment list.
     pub srv6_source: Option<Ipv6Addr>,
@@ -768,6 +806,11 @@ impl Config {
             let map = i.map.as_ref().map_or(String::new(), |m| format!(" route-map {m}"));
             let _ = writeln!(s, "{} import-table {table}{distance}{map}", ip(*v6));
         }
+        self.multihoming.render(&mut s);
+        if self.keep_newer_macs {
+            s.push_str("no evpn accept-bgp-seq\n");
+        }
+        self.render_vni(&mut s, "default", "");
         self.render_vrf(&mut s, "default", "");
         if let Some(a) = self.fpm {
             let port = if a.port() == crate::fpm::PORT { String::new() } else { format!(" port {}", a.port()) };
@@ -786,9 +829,7 @@ impl Config {
         }
         for (name, table) in &self.vrfs {
             let _ = writeln!(s, "!\nvrf {name}\n table {table}");
-            if let Some(v) = self.l3vnis.get(name) {
-                let _ = writeln!(s, " vni {v}");
-            }
+            self.render_vni(&mut s, name, " ");
             self.render_vrf(&mut s, name, " ");
             self.render_statics(&mut s, name, " ");
             s.push_str("exit-vrf\n");
@@ -843,6 +884,9 @@ impl Config {
             if c.uplink {
                 s.push_str(" evpn mh uplink\n");
             }
+            if c.es_bypass {
+                s.push_str(" evpn mh bypass\n");
+            }
             match c.up {
                 Some(true) => s.push_str(" no shutdown\n"),
                 Some(false) => s.push_str(" shutdown\n"),
@@ -871,9 +915,7 @@ impl Config {
         let named: BTreeSet<&String> = named.into_iter().flatten().copied().filter(|v| *v != "default" && !self.vrfs.contains_key(*v)).collect();
         for vrf in named {
             let _ = writeln!(s, "vrf {vrf}");
-            if let Some(vni) = self.l3vnis.get(vrf) {
-                let _ = writeln!(s, " vni {vni}");
-            }
+            self.render_vni(&mut s, vrf, " ");
             self.render_vrf(&mut s, vrf, " ");
             s.push_str("exit-vrf\n!\n");
         }
@@ -967,6 +1009,12 @@ impl Config {
         }
     }
 
+    fn render_vni(&self, s: &mut String, vrf: &str, indent: &str) {
+        if let Some(v) = self.l3vnis.get(vrf) {
+            let _ = writeln!(s, "{indent}vni {v}{}", if self.prefixes_only.contains(vrf) { " prefix-routes-only" } else { "" });
+        }
+    }
+
     fn render_statics(&self, s: &mut String, vrf: &str, indent: &str) {
         for r in self.statics.iter().filter(|r| r.vrf == vrf) {
             let _ = writeln!(s, "{indent}{} route {}{}", if r.prefix.is_ipv6() { "ipv6" } else { "ip" }, r.prefix, r.target());
@@ -1000,7 +1048,7 @@ impl Node {
     fn accepts(self, w: &[&str]) -> bool {
         match (self, w) {
             (Node::Interface, ["ip" | "ipv6", "route" | "forwarding" | "nht" | "protocol" | "router-id" | "import-table" | "table", ..] | ["mpls", "lsp" | "label", ..]) => false,
-            (Node::Interface, ["evpn", "mh", x, ..]) => matches!(*x, "es-id" | "es-sys-mac" | "es-df-pref" | "uplink"),
+            (Node::Interface, ["evpn", "mh", x, ..]) => matches!(*x, "es-id" | "es-sys-mac" | "es-df-pref" | "uplink" | "bypass"),
             (Node::Interface, [x, ..]) => !matches!(*x, "pbr-map" | "nexthop-group" | "segment-routing" | "fpm" | "pbr" | "zebra" | "debug" | "router-id"),
             (Node::Vrf, [x, y, ..]) => matches!((*x, *y), ("ip" | "ipv6", "route" | "router-id" | "protocol" | "nht") | ("table" | "vni" | "router-id", _)),
             (Node::PbrMap, [x, ..]) => matches!(*x, "match" | "set"),
