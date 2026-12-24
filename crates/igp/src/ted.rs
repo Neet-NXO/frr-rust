@@ -196,7 +196,7 @@ impl<'a> All<'a> {
         let Some((origin, k, n)) = self.nodes.get(&id) else { return Value::Null };
         let (name, rid) = self.name(k);
         let mut j = json!({"vertex-id": id, "status": "Sync", "origin": origin});
-        if !name.is_empty() {
+        if !name.is_empty() && name != rid {
             j["name"] = json!(name);
         }
         if rid != "0.0.0.0" {
@@ -285,7 +285,7 @@ impl<'a> All<'a> {
         for a in attributes(k, l) {
             match a {
                 Attr::Plain("Admin Group", key, ..) => drop(t.insert(key.into(), json!(l.admin_group))),
-                Attr::Plain("Link Loss", key, ..) => drop(t.insert(key.into(), json!(loss(l.loss.unwrap_or(0)) as f64))),
+                Attr::Plain("Link Loss", key, ..) => drop(t.insert(key.into(), json!(l.loss.unwrap_or(0) as f64 * 0.000003))),
                 Attr::Plain(_, key, v, _) => drop(t.insert(key.into(), v)),
                 Attr::Bandwidth(_, key, b) => drop(t.insert(key.into(), json!(b.bytes() as f64))),
                 Attr::Delays(a, b) => {

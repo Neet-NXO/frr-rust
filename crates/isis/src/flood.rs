@@ -9,6 +9,8 @@ use igp::wire::Wr;
 
 /// How long a dead LSP is kept, so that everybody hears of its death.
 const ZERO_AGE: Ms = 60_000;
+/// So many LSPs are acknowledged at once, not after the interval (RFC 9681, LPP).
+const ACKS: usize = 15;
 /// Until an LSP that was not acknowledged is sent again.
 pub(crate) const RETRY: Ms = 5000;
 /// LSPs sent in one go, and the pause after them.
@@ -65,7 +67,8 @@ impl Engine {
     fn want_psnp(&mut self, i: u32, l: u8, id: LspId, soon: bool) {
         let Some(c) = self.circuits.get_mut(&i) else { return };
         c.lv(l).ssn.insert(id);
-        let wait = if soon { 50 } else { c.conf.psnp.at(l) as Ms * 1000 };
+        // Many at once: the sender may wait for them before it goes on.
+        let wait = if soon || c.lv(l).ssn.len() >= ACKS { 50 } else { c.conf.psnp.at(l) as Ms * 1000 };
         let at = self.now + self.rng.reduce(wait, 10);
         self.timers.set_min(T::Psnp(i, l), at);
     }
