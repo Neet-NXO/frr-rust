@@ -380,3 +380,15 @@ fn the_other_profile() {
     let back = " bgp ebgp-requires-policy\n no bgp deterministic-med\n no bgp default show-hostname\n no bgp default dynamic-capability\n timers bgp 60 180\n neighbor 10.0.0.2 timers connect 30\n";
     assert_eq!(conf(&format!("frr defaults datacenter\n{bgp}{back}")), conf(bgp));
 }
+
+#[test]
+fn statements_for_all_instances() {
+    let conf = |t: &str| crate::config::Tree::parse(t).unwrap().compile().map(|c| c.0.instances);
+    let two = "router bgp 1\n bgp router-id 1.1.1.1\nexit\nrouter bgp 1 vrf RED\n bgp session-dscp 10\nexit\n";
+    let i = conf(&format!("bgp graceful-shutdown\nbgp session-dscp 8\nbgp suppress-fib-pending\n{two}no bgp ipv6-auto-ra\n")).unwrap();
+    assert!(i.iter().all(|i| i.graceful_shutdown && i.suppress_fib_pending && !i.ipv6_auto_ra));
+    let i = conf(two).unwrap();
+    assert!(i.iter().all(|i| !i.graceful_shutdown && !i.suppress_fib_pending && i.ipv6_auto_ra));
+    // Mistakes are found without an instance.
+    assert!(conf("bgp session-dscp 99999").is_err());
+}

@@ -98,6 +98,11 @@ impl Protocol for Version {
     fn ours(&self, l: &ConfigLine) -> bool {
         ours(self.v3, l)
     }
+    fn modern(&self, l: &ConfigLine) -> Option<String> {
+        let (no, w) = l.words();
+        // `ospf cost 5` on an interface.
+        (!self.v3 && l.section() == Section::Interface && w[0] == "ospf").then(|| format!("{}ip {}", if no { "no " } else { "" }, w.join(" ")))
+    }
     fn compile(&self, t: &Tree, filters: &Arc<Filters>, bad: &mut Vec<String>) -> Vec<Conf> {
         compile(self.v3, t, filters, bad)
     }

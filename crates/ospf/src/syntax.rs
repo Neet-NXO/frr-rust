@@ -68,6 +68,7 @@ pub const V2: &[Command] = &[
     i("ip ospf mpls ldp-sync", "Avoid the interface until LDP is ready"),
     i("ip ospf mpls ldp-sync holddown (0-10000)", "Longest time to wait for LDP"),
     o("ospf router-id A.B.C.D", "Our identity"),
+    o("shutdown", "Stop this instance and keep its configuration"),
     o("ospf abr-type <cisco|ibm|shortcut|standard>", "When to act as area border router"),
     o("ospf rfc1583compatibility", "Choose external routes as in RFC 1583"),
     o("network A.B.C.D/M area <A.B.C.D|(0-4294967295)>", "Run OSPF on interfaces with addresses in this prefix"),
@@ -92,7 +93,7 @@ pub const V2: &[Command] = &[
     o("area <A.B.C.D|(0-4294967295)> authentication [message-digest]", "Kind of authentication within the area"),
     o("area <A.B.C.D|(0-4294967295)> flood-reduction", "LSAs that need no refresh"),
     o(
-        "area <A.B.C.D|(0-4294967295)> virtual-link A.B.C.D [{hello-interval (1-65535)|retransmit-interval (1-65535)|transmit-delay (1-65535)|dead-interval (1-65535)}]",
+        "area <A.B.C.D|(0-4294967295)> virtual-link A.B.C.D [{hello-interval (1-65535)|retransmit-interval (1-65535)|retransmit-window (20-10000)|transmit-delay (1-65535)|dead-interval (1-65535)}]",
         "Extend the backbone through the area",
     ),
     o(

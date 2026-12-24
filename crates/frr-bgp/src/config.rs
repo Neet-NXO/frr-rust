@@ -854,6 +854,17 @@ fn keeps_no(t: &[&str]) -> bool {
     )
 }
 
+/// Statements that count for every instance when they are outside of one.
+fn for_all_instances(t: &[&str]) -> bool {
+    matches!(
+        t,
+        ["bgp", "advertisement-delay" | "graceful-restart" | "graceful-restart-disable" | "graceful-shutdown" | "input-queue-limit" | "output-queue-limit", ..]
+            | ["bgp", "no-rib" | "session-dscp" | "update-delay" | "suppress-fib-pending" | "ipv6-auto-ra", ..]
+            | ["bgp", "route-map", "delay-timer", ..]
+            | ["bgp", "send-extra-data", "zebra"]
+    )
+}
+
 /// The profile with other defaults than `traditional`.
 const DATACENTER: &str = "frr defaults datacenter";
 
@@ -1245,10 +1256,17 @@ impl Tree {
         let mut warn = vec![];
         let mut text = String::new();
         let datacenter = self.nodes.iter().any(|n| n.line == DATACENTER);
+        let common: Vec<&Node> = self.nodes.iter().filter(|n| for_all_instances(&toks(n.line.strip_prefix("no ").unwrap_or(&n.line)))).collect();
+        // They are also judged when there is no instance yet.
+        if !common.is_empty() {
+            let n = Node { line: "router bgp 1".into(), sub: common.iter().copied().cloned().collect() };
+            compile_instance(&n, 1, None, datacenter, &mut warn)?;
+        }
         for n in &self.nodes {
             let t = toks(&n.line);
             let e = |m: &str| format!("'{}': {m}", n.line);
             match t[..] {
+                _ if for_all_instances(t.strip_prefix(&["no"]).unwrap_or(&t)) => {}
                 ["hostname", h] => c.hostname = Some(h.into()),
                 ["domainname", h] => c.domainname = Some(h.into()),
                 ["router", "bgp", asn, ..] => {
@@ -1259,7 +1277,10 @@ impl Tree {
                         _ => c.notation,
                     };
                     let asn = parse_as(asn).ok_or_else(|| e("bad AS number"))?;
-                    c.instances.push(compile_instance(n, asn, vrf, datacenter, &mut warn)?);
+                    // An instance can have the same for itself.
+                    let sub = common.iter().copied().chain(&n.sub).cloned().collect();
+                    let n = Node { line: n.line.clone(), sub };
+                    c.instances.push(compile_instance(&n, asn, vrf, datacenter, &mut warn)?);
                 }
                 ["debug", "bgp", ref w @ ..] => {
                     let w = w.join(" ");

@@ -674,3 +674,20 @@ fn filters_come_before_ranges() {
     // All its networks are denied, although the list permits the range.
     assert_eq!(metric("ip prefix-list L deny 1.1.1.1/32;ip prefix-list L permit any"), None);
 }
+
+/// `shutdown` ends the instance but not its configuration, and old forms of statements.
+#[test]
+fn shut_down() {
+    let mut n = chain(false, &[("", &["lo:0", "right:0"]), ("", &["lo:0", "left:0"])]);
+    n.run(100_000);
+    assert!(n.metric(0, "2.2.2.2/32").is_some());
+    let filters = Default::default();
+    let conf = |t: &str| {
+        let mut bad = vec![];
+        let c = ospf::conf::compile(false, &ospf::conf::SCHEMA.parse(t), &filters, &mut bad);
+        assert_eq!(bad, [""; 0]);
+        c.len()
+    };
+    assert_eq!((conf("router ospf\n shutdown\n"), conf("router ospf\n network 10.0.0.0/8 area 0\n")), (0, 1));
+    assert_eq!(conf("router ospf\n area 1 virtual-link 2.2.2.2 hello-interval 3 retransmit-interval 4 retransmit-window 50 transmit-delay 1 dead-interval 12\n"), 1);
+}

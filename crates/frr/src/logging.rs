@@ -19,22 +19,36 @@ const BUFFER: usize = 1000;
 pub struct Targets {
     pub stdout: Option<Level>,
     pub syslog: Option<Level>,
-    pub file: Option<(PathBuf, Level)>,
+    pub files: Vec<Target>,
+    /// Messages for filtered files have to contain one of these.
+    pub filters: Vec<String>,
     /// Digits of the fraction of a second.
     pub precision: usize,
     pub priority: bool,
     pub facility: i32,
 }
 
+/// A file, perhaps only for some messages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub path: PathBuf,
+    pub level: Level,
+    /// `log daemon`: of this module alone.
+    pub module: Option<String>,
+    /// `log filtered-file`
+    pub filtered: bool,
+}
+
 impl Default for Targets {
     fn default() -> Targets {
-        Targets { stdout: Some(Level::Info), syslog: None, file: None, precision: 0, priority: false, facility: libc::LOG_DAEMON }
+        Targets { stdout: Some(Level::Info), syslog: None, files: vec![], filters: vec![], precision: 0, priority: false, facility: libc::LOG_DAEMON }
     }
 }
 
 struct Log {
     to: Targets,
-    file: Option<File>,
+    /// Those of `to.files`.
+    files: Vec<File>,
     recent: VecDeque<String>,
 }
 
@@ -60,28 +74,26 @@ pub fn dry_run() {
 pub fn set(to: Targets) -> Result<(), String> {
     if DRY.load(Ordering::Acquire) {
         // Whether the file could be written, without making it.
-        return match to.file.as_ref().map(|f| (&f.0, f.0.parent())) {
-            Some((p, d)) if p.is_dir() || !d.is_some_and(|d| d == Path::new("") || d.is_dir()) => Err(format!("{}: no such file or directory", p.display())),
-            _ => Ok(()),
-        };
+        let fits = |p: &Path| !p.is_dir() && p.parent().is_some_and(|d| d == Path::new("") || d.is_dir());
+        let bad = to.files.iter().find(|f| !fits(&f.path));
+        return bad.map_or(Ok(()), |f| Err(format!("{}: no such file or directory", f.path.display())));
     }
     let mut g = lock(&LOG);
-    let file = match &to.file {
-        Some((p, _)) => Some(open(p).map_err(|e| format!("{}: {e}", p.display()))?),
-        None => None,
-    };
-    let max = [to.stdout, to.syslog, to.file.as_ref().map(|f| f.1)].into_iter().flatten().max().unwrap_or(Level::Info);
+    let files = to.files.iter().map(|f| open(&f.path).map_err(|e| format!("{}: {e}", f.path.display()))).collect::<Result<_, _>>()?;
+    let max = [to.stdout, to.syslog].into_iter().flatten().chain(to.files.iter().map(|f| f.level)).max().unwrap_or(Level::Info);
     log::set_max_level(max.max(Level::Info));
     let recent = g.take().map(|l| l.recent).unwrap_or_default();
-    *g = Some(Log { to, file, recent });
+    *g = Some(Log { to, files, recent });
     Ok(())
 }
 
 /// Open the file again after it was rotated.
 pub fn reopen() {
     if let Some(l) = &mut *lock(&LOG) {
-        if let Some((p, _)) = &l.to.file {
-            l.file = open(p).ok().or(l.file.take());
+        for (f, t) in l.files.iter_mut().zip(&l.to.files) {
+            if let Ok(new) = open(&t.path) {
+                *f = new;
+            }
         }
     }
 }
@@ -132,8 +144,9 @@ fn write(l: Level, module: &str, a: Arguments<'_>) {
     if log.to.stdout.is_some_and(|m| l <= m) {
         let _ = writeln!(std::io::stdout(), "{s}");
     }
-    if let (Some(f), Some((_, m))) = (&mut log.file, &log.to.file) {
-        if l <= *m {
+    for (f, t) in log.files.iter_mut().zip(&log.to.files) {
+        let wanted = l <= t.level && t.module.as_deref().is_none_or(|m| m == module) && (!t.filtered || log.to.filters.iter().any(|x| s.contains(x.as_str())));
+        if wanted {
             let _ = f.write_all(format!("{s}\n").as_bytes());
         }
     }

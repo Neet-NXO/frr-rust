@@ -173,7 +173,7 @@ fn show_a_part() {
     let mut s = frr::session::Session::new(t.0.clone());
     let mut run = |l: &str| {
         let mut o = vec![];
-        l.split(';').for_each(|l| drop(s.execute(l, &mut o).unwrap()));
+        l.split(';').for_each(|l| assert!(s.execute(l, &mut o).is_ok()));
         String::from_utf8(o).unwrap().lines().filter(|l| *l != "!").map(|l| l.to_string() + "\n").collect::<String>()
     };
     run("configure;ip prefix-list P1 seq 5 permit any;ip prefix-list P2 seq 5 permit any;ip route 10.0.0.0/8 blackhole");
