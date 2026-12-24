@@ -83,7 +83,7 @@ impl Engine {
         let cur: Cell<(DestId, Option<Prefix>)> = Default::default();
         let origin = |p: &Path| tab.origin.get(&(cur.get().0, p.path_id)).copied();
         let nexthop = |p: &Path, e: &crate::store::Entry, from: PeerId| self.usable(f, p, e.nh, from, need[from as usize]);
-        let mac = |a: &Attrs| evpn::rank(a, &|e| self.evpn.segs.contains_key(e));
+        let mac = |a: &Attrs| evpn::rank(a, &|e| self.evpn.attached(e));
         let cx = Ctx {
             conf: &self.insts[i].conf,
             store: &self.store,
@@ -359,6 +359,7 @@ impl Engine {
             (af.is_some_and(|a| a.rr_client), "Received from a RR-client"),
             (af.is_some_and(|a| a.rs_client), "Received from a RS-client"),
             (p.flags & P_DAMPED != 0, "suppressed due to dampening"),
+            (p.flags & P_INFEASIBLE != 0, "refused by flowspec-validation"),
             (p.flags & P_LLGR != 0, "long-lived stale"),
             (p.flags & P_STALE != 0, "stale"),
             (r.suppressed, "suppressed"),
@@ -720,6 +721,9 @@ impl Engine {
         }
         js.push(json!({ "time": age }));
         let _ = writeln!(o, "\treceived for {age:>8}\n\t{}installed in PBR", if r.best && self.flow_installed(f, raw, a) { "" } else { "not " });
+        if p.flags & P_INFEASIBLE != 0 {
+            o.push_str("\trefused by flowspec-validation\n");
+        }
     }
 
     /// All routes that `want` accepts, in parts.

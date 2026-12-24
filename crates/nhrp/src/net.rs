@@ -12,29 +12,22 @@ use netlink_packet_route::link::{InfoData, InfoGre, InfoKind, LinkAttribute, Lin
 use netlink_packet_route::neighbour::{NeighbourAddress, NeighbourAttribute, NeighbourMessage, NeighbourState};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::protocols::{NETLINK_NETFILTER, NETLINK_ROUTE};
-use proto_rt::sock::{link_addr, would_block};
+use proto_rt::sock::would_block;
 use socket2::{Domain, Protocol, Socket, Type};
-use std::io;
-use std::mem::{zeroed, MaybeUninit};
+use std::io::{self, IoSlice};
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsRawFd, RawFd};
 use std::time::Duration;
+use sys::message::{receive, send, Control};
+use sys::Link;
 
 /// Packets with the outer address in place of a MAC address.
 pub struct Tunnels(Socket);
 
-fn outer(protocol: u16) -> libc::sockaddr_ll {
-    // SAFETY: made of integers.
-    let mut a: libc::sockaddr_ll = unsafe { zeroed() };
-    a.sll_family = libc::AF_PACKET as u16;
-    a.sll_protocol = protocol.to_be();
-    a
-}
-
 impl Tunnels {
     pub fn new() -> io::Result<Tunnels> {
         let s = Socket::new_raw(Domain::PACKET, Type::DGRAM.nonblocking().cloexec(), Some(Protocol::from(0)))?;
-        s.bind(&link_addr(outer(crate::packet::ETHERTYPE)))?;
+        sys::bind(&s, &Link { protocol: crate::packet::ETHERTYPE, ..Link::default() }.into())?;
         Ok(Tunnels(s))
     }
     pub fn fd(&self) -> RawFd {
@@ -42,25 +35,20 @@ impl Tunnels {
     }
     pub fn send(&self, ifindex: u32, to: IpAddr, ethertype: u16, data: &[u8]) -> io::Result<()> {
         let IpAddr::V4(to) = to else { return Err(io::ErrorKind::Unsupported.into()) };
-        let mut a = outer(ethertype);
-        a.sll_ifindex = ifindex as i32;
-        a.sll_halen = 4;
-        a.sll_addr[..4].copy_from_slice(&to.octets());
-        self.0.send_to(data, &link_addr(a)).map(drop)
+        let mut a = Link { protocol: ethertype, ifindex, len: 4, addr: [0; 8] };
+        a.addr[..4].copy_from_slice(&to.octets());
+        send(&self.0, &a.into(), &[IoSlice::new(data)], &Control::<0>::default()).map(drop)
     }
     /// Length, interface and outer source of a packet.
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<Option<(usize, u32, Option<IpAddr>)>> {
-        // SAFETY: the same layout, and only bytes that are initialized are written to it.
-        let raw = unsafe { &mut *(buf as *mut [u8] as *mut [MaybeUninit<u8>]) };
-        let (n, a) = match self.0.recv_from(raw) {
+        let (n, a) = match receive(&self.0, buf, &mut Control::<0>::default()) {
             Err(e) if would_block(&e) => return Ok(None),
             r => r?,
         };
-        // SAFETY: a packet socket gives addresses of this kind, and there is room for one in any case.
-        let a: libc::sockaddr_ll = unsafe { *a.as_ptr().cast() };
-        let from: [u8; 4] = a.sll_addr[..4].try_into().unwrap_or_default();
-        let from = (a.sll_halen == 4 && from != [0; 4]).then(|| Ipv4Addr::from(from).into());
-        Ok(Some((n, a.sll_ifindex as u32, from)))
+        let a = a.to_link().unwrap_or_default();
+        let from: [u8; 4] = a.addr[..4].try_into().unwrap_or_default();
+        let from = (a.len == 4 && from != [0; 4]).then(|| Ipv4Addr::from(from).into());
+        Ok(Some((n, a.ifindex, from)))
     }
 }
 

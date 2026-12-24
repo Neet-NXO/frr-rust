@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 /// When something could not be sent.
 const RETRY: Duration = Duration::from_millis(200);
 
+/// Priority of the router that the addresses belong to: always the master while it is there.
+const OWNER: u8 = 255;
+
 /// Interface and number of a virtual router.
 pub type GroupKey = (String, u8);
 /// The third part is true for IPv6.
@@ -214,9 +217,14 @@ impl Engine {
                 State::Initialize => {
                     // Wait for a master, even if we have the highest priority.
                     r.master_interval = conf.interval;
-                    self.change(&key, State::Backup);
-                    self.wait_for_master(&key, now);
+                    if conf.priority == OWNER {
+                        self.lead(&key, now);
+                    } else {
+                        self.change(&key, State::Backup);
+                        self.wait_for_master(&key, now);
+                    }
                 }
+                State::Backup if conf.priority == OWNER => self.lead(&key, now),
                 State::Backup => {}
                 State::Master => {
                     if r.src != src {
@@ -326,6 +334,16 @@ impl Engine {
         self.out.push(Out::Frame { key: k.clone(), ifindex, data: announcement(virtual_mac(k.2, k.1), a) });
     }
 
+    /// Become the master.
+    fn lead(&mut self, k: &Key, now: Instant) {
+        self.timers.cancel(&Timer::MasterDown(k.clone()));
+        self.change(k, State::Master);
+        self.schedule(k, now);
+        if self.up(k) {
+            self.take_over(k, now);
+        }
+    }
+
     /// Tell everybody that we are the master now.
     fn take_over(&mut self, k: &Key, now: Instant) {
         let Some(r) = self.router(k) else { return };
@@ -369,13 +387,7 @@ impl Engine {
                         self.advertise(&k, None, now);
                     }
                 }
-                Timer::MasterDown(k) => {
-                    self.change(&k, State::Master);
-                    self.schedule(&k, now);
-                    if self.up(&k) {
-                        self.take_over(&k, now);
-                    }
-                }
+                Timer::MasterDown(k) => self.lead(&k, now),
             }
         }
     }
@@ -386,7 +398,10 @@ impl Engine {
         let k = (name, *vrid, v6);
         let Some(g) = self.groups.get(&(k.0.clone(), k.1)) else { return };
         let r = &g.routers[v6 as usize];
-        if r.state == State::Initialize || self.ifaces.ifs.values().any(|i| i.addrs.iter().any(|a| a.addr == src)) {
+        // The owner of the addresses may send from one that we have too, in reserve.
+        let shared = r.addrs.contains(&src) && r.src != Some(src);
+        let own = !shared && self.ifaces.ifs.values().any(|i| i.addrs.iter().any(|a| a.addr == src));
+        if r.state == State::Initialize || own {
             return;
         }
         let bad = |why: &str| {

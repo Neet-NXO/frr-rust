@@ -4,7 +4,7 @@ use crate::blob::Blob;
 use crate::config::PeerAf;
 use crate::wire::attr::{self, Attrs};
 use crate::wire::aspath;
-use crate::wire::nlri::{Family, KeyRef, Prefix, RouteDist};
+use crate::wire::nlri::{self, Family, KeyRef, Prefix, RouteDist};
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
@@ -67,11 +67,12 @@ impl PrefixRule {
 pub struct PrefixList(pub BTreeMap<u32, PrefixRule>);
 
 impl PrefixList {
+    /// A list without rules, which has only a description, permits everything.
     pub fn permits(&self, p: &Prefix) -> bool {
-        self.0
-            .values()
-            .find(|r| r.matches(p))
-            .is_some_and(|r| r.permit)
+        self.0.is_empty() || self.first(p)
+    }
+    fn first(&self, p: &Prefix) -> bool {
+        self.0.values().find(|r| r.matches(p)).is_some_and(|r| r.permit)
     }
 }
 
@@ -441,6 +442,13 @@ pub struct RmCtx {
     pub prefix: Option<Prefix>,
     pub evpn_type: u8,
     pub peer: Option<Arc<PeerNames>>,
+    /// The prefix that `match ip address prefix-list` looks at when the route has none of
+    /// its own: the host or prefix in an EVPN route, the destination or else the source of
+    /// a Flowspec rule.
+    pub inner: Option<Prefix>,
+    /// A missing LOCAL_PREF is 0 and not our default: so it is for routes of neighbours
+    /// and for aggregates, but not for others of ours.
+    pub no_default_pref: bool,
     /// Neighbour the route was learned from, when it is sent.
     pub src_peer: Option<Arc<PeerNames>>,
     pub ebgp: bool,
@@ -465,19 +473,38 @@ pub struct RmCtx {
     pub nh_mode: NhMode,
     /// Match against these attributes instead of the ones being changed.
     pub view: Option<Attrs>,
-    /// Sequence number of the first entry that matched.
+    /// Sequence number of the last entry that matched.
     pub seq: Option<u32>,
+}
+
+/// The next hop, and the link-local one if there are two.
+fn next_hops(a: &Attrs) -> impl Iterator<Item = IpAddr> {
+    let ll = a.x().nh_ll.map(|l| IpAddr::V6(l.into()));
+    [Some(a.nexthop), ll].into_iter().flatten().map(crate::scope::bare)
 }
 
 impl RmCtx {
     pub fn set_key(&mut self, fam: Family, k: KeyRef<'_>) {
         self.family = Some(fam);
         self.prefix = k.prefix(fam);
+        self.inner = None;
         self.evpn_type = 0;
+        if let (Family::V4Flowspec | Family::V6Flowspec, KeyRef::Raw(b)) = (fam, k) {
+            self.inner = crate::engine::flow::subject(b, fam == Family::V6Flowspec);
+        }
         if let (Family::Evpn, KeyRef::Raw(b)) = (fam, k) {
             self.evpn_type = b.first().copied().unwrap_or(0);
             self.evpn_key = b.into();
+            self.inner = nlri::evpn_prefix(b);
         }
+    }
+    fn source(&self) -> Option<&Arc<PeerNames>> {
+        self.src_peer.as_ref().or(self.peer.as_ref())
+    }
+    /// Does the route have a VNI in the place of a label? VXLAN is the default.
+    fn has_vni(&self, a: &Attrs) -> bool {
+        let tunnel = a.ecomm.chunks_exact(8).find(|c| c[..2] == [3, 0x0c]);
+        matches!(self.evpn_type, 1 | 2 | 5) && !a.ecomm.is_empty() && tunnel.is_none_or(|c| c[6..] == [0, 8])
     }
 }
 
@@ -530,7 +557,15 @@ impl Policies {
         v
     }
     pub fn prefix_permitted(&self, list: &str, p: &Prefix) -> bool {
-        self.prefix_lists.get(&(p.addr.is_ipv6(), list.to_string())).is_some_and(|l| l.permits(p))
+        let l = self.prefix_lists.get(&(p.addr.is_ipv6(), list.to_string()));
+        // An access list without rules denies, unlike a prefix list.
+        l.is_some_and(|l| if list.starts_with("acl:") { l.first(p) } else { l.permits(p) })
+    }
+
+    /// `prefix-list` and `distribute-list` of a neighbour. Routes that have no prefix,
+    /// such as those of EVPN and Flowspec, do not get through any list.
+    pub fn key_permitted(&self, lists: [&Option<String>; 2], p: Option<Prefix>) -> bool {
+        lists.into_iter().flatten().all(|l| p.is_some_and(|p| self.prefix_permitted(l, &p)))
     }
 
     pub fn as_path_permitted(&self, list: &str, a: &Attrs) -> bool {
@@ -544,39 +579,66 @@ impl Policies {
     }
 
     fn run_depth(&self, map: &str, a: &mut Attrs, c: &mut RmCtx, depth: u32) -> bool {
-        let Some(m) = self.route_maps.get(map) else { return false };
-        if depth > 16 {
+        // FRR's limit.
+        if depth > 10 {
             return false;
         }
+        let Some(m) = self.route_maps.get(map).filter(|m| !m.is_empty()) else { return false };
+        // What holds at the end of the map. An entry that does not match denies, also
+        // after one that did and has `on-match`; one that does not apply to such routes
+        // at all changes nothing.
+        let mut result = true;
         let mut from = 0;
-        let mut permitted = false;
         for (seq, e) in m {
             if *seq < from {
                 continue;
             }
-            if !e.matches.iter().all(|x| self.matches(x, a, c)) {
-                continue;
+            match self.entry(e, a, c) {
+                None => continue,
+                Some(false) => {
+                    result = false;
+                    continue;
+                }
+                Some(true) => {}
             }
-            c.seq.get_or_insert(*seq);
+            if depth == 0 {
+                c.seq = Some(*seq);
+            }
             if !e.permit {
                 return false;
             }
             for s in &e.sets {
                 self.set(s, a, c);
             }
-            if let Some(call) = &e.call {
-                if !self.run_depth(call, a, c, depth + 1) {
-                    return false;
-                }
+            // A missing map changes nothing.
+            if e.call.as_ref().is_some_and(|n| self.route_maps.contains_key(n) && !self.run_depth(n, a, c, depth + 1)) {
+                return false;
             }
-            permitted = true;
+            result = true;
             match e.flow {
                 Flow::Exit => return true,
                 Flow::Next => {}
                 Flow::Goto(n) => from = n,
             }
         }
-        permitted
+        result
+    }
+
+    /// Do all conditions hold? `None`: none of them is about this kind of route.
+    fn entry(&self, e: &RmEntry, a: &Attrs, c: &RmCtx) -> Option<bool> {
+        let mut applies = e.matches.is_empty();
+        for m in &e.matches {
+            if let Match::EvpnVni(_) = m {
+                if !c.has_vni(c.view.as_ref().unwrap_or(a)) {
+                    continue;
+                }
+            }
+            if !self.matches(m, a, c) {
+                return Some(false);
+            }
+            applies = true;
+        }
+        applies.then_some(true)
     }
 
     fn mac_permitted(&self, list: &str, mac: &[u8]) -> bool {
@@ -587,13 +649,15 @@ impl Policies {
 
     fn matches(&self, m: &Match, a: &Attrs, c: &RmCtx) -> bool {
         let a = c.view.as_ref().unwrap_or(a);
+        let route_v6 = c.prefix.map(|p| p.addr.is_ipv6());
         match m {
-            Match::PrefixList(v6, n) => c.prefix.is_some_and(|p| p.addr.is_ipv6() == *v6 && self.prefix_permitted(n, &p)),
-            Match::PrefixLen(v6, l) => c.prefix.is_some_and(|p| p.addr.is_ipv6() == *v6 && p.len == *l),
-            Match::NextHopList(v6, n) => {
-                a.nexthop.is_ipv6() == *v6 && self.prefix_permitted(n, &Prefix::host(a.nexthop))
+            Match::PrefixList(v6, n) => {
+                let inner = c.inner.filter(|_| !n.starts_with("acl:"));
+                c.prefix.or(inner).is_some_and(|p| p.addr.is_ipv6() == *v6 && self.prefix_permitted(n, &p))
             }
-            Match::NextHop(x) => a.nexthop == *x,
+            Match::PrefixLen(v6, l) => c.prefix.is_some_and(|p| p.addr.is_ipv6() == *v6 && p.len == *l),
+            Match::NextHopList(v6, n) => route_v6 == Some(*v6) && next_hops(a).any(|h| h.is_ipv6() == *v6 && self.prefix_permitted(n, &Prefix::host(h))),
+            Match::NextHop(x) => next_hops(a).any(|h| h == *x),
             Match::AsPath(n) => self.as_path_permitted(n, a),
             Match::Community(n, exact, any) => {
                 self.comm_lists.get(n).is_some_and(|l| l.permits(&a.comm, || attr::comm_string(a), *exact, *any))
@@ -604,8 +668,9 @@ impl Policies {
             Match::ExtCommunity(n, exact, any) => {
                 self.ecomm_lists.get(n).is_some_and(|l| l.permits(&a.ecomm, || attr::ecomm_string(a), *exact, *any))
             }
-            Match::Metric(v) => a.has(attr::F_MED) && a.med == *v,
-            Match::LocalPref(v) => a.local_pref == *v,
+            // Without the attribute it is 0.
+            Match::Metric(v) => *v == if a.has(attr::F_MED) { a.med } else { 0 },
+            Match::LocalPref(v) => *v == if c.no_default_pref && !a.has(attr::F_LOCAL_PREF) { 0 } else { a.local_pref },
             Match::Origin(v) => a.origin == *v,
             Match::Peer(p) => c.peer.as_ref().is_some_and(|x| x.addr == *p),
             Match::PeerLocal => c.local_route,
@@ -637,18 +702,18 @@ impl Policies {
             Match::EvpnDefault => c.evpn_type == 5 && c.evpn_key.get(13) == Some(&0),
             Match::EvpnRd(rd) => c.evpn_key.get(1..9) == Some(&rd.0[..]),
             Match::EvpnVni(v) => match c.evpn_type {
-                2 | 5 => attr::evpn_vni(&a.x().nlri) == Some(*v),
-                3 => attr::pmsi_vni(a) == Some(*v),
+                1 | 2 | 5 => attr::evpn_vni(&a.x().nlri) == Some(*v),
                 _ => false,
             },
             Match::RouteSource(v6, n) => c
                 .peer
                 .as_ref()
+                .filter(|_| route_v6 == Some(*v6))
                 .is_some_and(|p| p.addr.is_ipv6() == *v6 && self.prefix_permitted(n, &Prefix::host(p.addr))),
             Match::Mac(n) => c.evpn_type == 2 && c.evpn_key.get(14..20).is_some_and(|m| self.mac_permitted(n, m)),
             Match::PeerName(n) => c.peer.as_ref().is_some_and(|p| p.named(n)),
-            Match::SrcPeer(p) => c.src_peer.as_ref().is_some_and(|x| x.addr == *p),
-            Match::SrcPeerName(n) => c.src_peer.as_ref().is_some_and(|x| x.named(n)),
+            Match::SrcPeer(p) => c.source().is_some_and(|x| x.addr == *p),
+            Match::SrcPeerName(n) => c.source().is_some_and(|x| x.named(n)),
             Match::SourceVrf(n) => c.source_vrf.as_deref() == Some(n),
             Match::Blackhole(v6) => {
                 c.prefix.is_some_and(|p| p.addr.is_ipv6() == *v6) && a.nexthop.is_unspecified() && c.interface.is_none()

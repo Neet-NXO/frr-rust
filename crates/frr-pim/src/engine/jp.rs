@@ -379,7 +379,7 @@ impl Engine {
             if let Some(e) = self.entry_mut(s, g) {
                 e.join_at = e.join_at.min(at);
             }
-            self.at(at, s.map_or(Key::Star(g), |s| Key::Sg(s, g)));
+            self.arm(s, g);
         }
         self.assert_winner_gone(v, a);
     }

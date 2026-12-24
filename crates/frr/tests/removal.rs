@@ -1,0 +1,241 @@
+//! Taking a configuration away, whatever the order: what belongs to something that is
+//! gone already is gone too, and saying so again is no error.
+
+use frr::host::{Host, Options};
+use frr::tree::{self, Tree};
+use module_api::{ConfigLine, Module};
+use std::sync::Arc;
+
+/// Statements of all protocols, with everything that refers to something else.
+const CONFIG: &str = include_str!("removal.conf");
+
+struct Test(Arc<Host>, std::path::PathBuf);
+
+impl Test {
+    /// All modules in this process, in a network of their own.
+    fn new(name: &str) -> Test {
+        // SAFETY: only a system call. It concerns this thread, and those that it starts.
+        nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).expect("needs root");
+        let modules: Vec<Box<dyn Module>> = vec![
+            Box::new(frr::core::Core { names_machine: false }),
+            Box::new(zebra::module::ZebraModule { graceful: Default::default(), retain: false }),
+            Box::new(bfd::MODULE),
+            Box::new(frr_bgp::module::BgpModule),
+            Box::new(ldp::MODULE),
+            Box::new(rip::RIP),
+            Box::new(rip::RIPNG),
+            Box::new(ospf::Ospf { api: None }),
+            Box::new(ospf::Ospf6),
+            Box::new(isis::Isis),
+            Box::new(isis::OpenFabric),
+            Box::new(vrrp::MODULE),
+            Box::new(frr_pim::run::PimModule::<false>),
+            Box::new(frr_pim::run::PimModule::<true>),
+            Box::new(nhrp::MODULE),
+            Box::new(eigrp::MODULE),
+            Box::new(babel::MODULE),
+            Box::new(srte::MODULE),
+        ];
+        let dir = std::env::temp_dir().join(format!("frr-removal-{name}-{}", std::process::id()));
+        let opt = Options { config: "/dev/null".into(), state_dir: dir.clone() };
+        Test(Host::start(modules, opt, None).unwrap().0, dir)
+    }
+
+    /// Sorted: the order of what comes back later can differ.
+    fn lines(&self) -> Vec<String> {
+        let mut v: Vec<String> = tree::lines(&self.0.running()).iter().map(show).collect();
+        v.sort();
+        v
+    }
+}
+
+impl Drop for Test {
+    fn drop(&mut self) {
+        self.0.stop();
+        let _ = std::fs::remove_dir_all(&self.1);
+    }
+}
+
+fn show(l: &ConfigLine) -> String {
+    l.path.iter().map(|p| &*p.1).chain([l.line.as_str()]).collect::<Vec<_>>().join(" / ")
+}
+
+/// What takes each statement back. Not for the statements that are a `no` themselves:
+/// those are settings of something that has to be there.
+fn removals(t: &Tree) -> Vec<ConfigLine> {
+    let all = tree::lines(t).into_iter().filter(|l| !l.line.starts_with("no "));
+    all.map(|l| ConfigLine { line: format!("no {}", l.line), ..l }).collect()
+}
+
+/// Shuffled, always in the same way.
+fn shuffle<T>(v: &mut [T], mut seed: u64) {
+    for i in (1..v.len()).rev() {
+        seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+        v.swap(i, (seed >> 33) as usize % (i + 1));
+    }
+}
+
+fn check(name: &str, order: impl Fn(&mut Vec<ConfigLine>)) {
+    let t = Test::new(name);
+    let empty = t.lines();
+    let (lines, _) = tree::numbered(CONFIG);
+    let bad: Vec<String> = t.0.configure(&lines).errors.into_iter().map(|(n, e)| format!("{}: {e}", show(&lines[n]))).collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+    let (full, text) = (t.lines(), t.0.running().render());
+    let mut gone = removals(&t.0.running());
+    order(&mut gone);
+    let mut bad = vec![];
+    for l in &gone {
+        for (_, e) in t.0.configure(std::slice::from_ref(l)).errors {
+            bad.push(format!("{}: {e}", show(l)));
+        }
+    }
+    // Interfaces are there anyway, and a `no` can be a setting.
+    let setting = |l: &str| l.split(" / ").last().is_some_and(|l| l.starts_with("no ") || l.starts_with("interface "));
+    let left: Vec<String> = t.lines().into_iter().filter(|l| !empty.contains(l) && !setting(l)).collect();
+    assert!(bad.is_empty() && left.is_empty(), "{} errors: {bad:#?}\nleft over: {left:#?}", bad.len());
+    let bad = t.0.replace(&text);
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert_eq!(t.lines(), full);
+    // All at once, in the order that the host finds.
+    let bad = t.0.replace("");
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Parts of the configuration go and come back, as with `configuration replace`.
+#[test]
+fn parts() {
+    let t = Test::new("parts");
+    t.0.configure(&tree::numbered(CONFIG).0);
+    let (full, text) = (t.lines(), t.0.running().render());
+    // Without a section or a statement at the top each time.
+    let heads: Vec<String> = Tree::parse(&text).top.iter().map(|n| n.line.clone()).collect();
+    for h in heads {
+        let mut less = Tree::default();
+        tree::lines(&Tree::parse(&text)).iter().filter(|l| l.path.first().map_or(l.line.as_str(), |p| &*p.1) != h).for_each(|l| less.add(l));
+        let bad = t.0.replace(&less.render());
+        assert!(bad.is_empty(), "without {h}: {bad:#?}");
+        let bad = t.0.replace(&text);
+        assert!(bad.is_empty(), "{h} again: {bad:#?}");
+        assert_eq!(t.lines(), full, "after {h}");
+    }
+}
+
+/// Opened again only to take back what is gone already.
+#[test]
+fn a_removed_section_stays_removed() {
+    let t = Test::new("again");
+    let run = |s: &str| t.0.configure(&tree::numbered(s).0);
+    let two = "router bgp 65000\n neighbor 192.0.2.1 remote-as 1\n neighbor 192.0.2.1 description x\n address-family ipv4 unicast\n  network 10.0.0.0/8\n";
+    assert!(run(two).errors.is_empty());
+    let r = run("no router bgp 65000\nrouter bgp 65000\n no neighbor 192.0.2.1 description x\n address-family ipv4 unicast\n  no network 10.0.0.0/8\n");
+    assert!(r.errors.is_empty() && t.lines().iter().all(|l| !l.contains("bgp")), "{r:?} {:#?}", t.lines());
+    // To go on inside is a mistake, and says so.
+    let (mut inside, _) = tree::numbered("router bgp 65000\n neighbor 192.0.2.2 remote-as 1\n no neighbor 192.0.2.1\n ip prefix-list P seq 5 permit any\n");
+    inside.remove(0);
+    let r = t.0.configure(&inside);
+    assert_eq!(r.errors, [(0, "'router bgp 65000' has been removed".to_string())]);
+    assert_eq!(t.lines().iter().filter(|l| l.contains("bgp") || l.contains("prefix-list")).collect::<Vec<_>>(), ["ip prefix-list P seq 5 permit any"]);
+    // A neighbour goes with everything that names it, and its peer group with the members.
+    run("router bgp 65000\n no bgp ebgp-requires-policy\n neighbor G peer-group\n neighbor G remote-as 2\n neighbor 192.0.2.3 peer-group G\n bgp listen range 10.0.0.0/8 peer-group G\n neighbor 192.0.2.4 remote-as 4\n neighbor 192.0.2.4 bfd\n address-family ipv4 unicast\n  neighbor 192.0.2.3 allowas-in 2\n");
+    let r = run("router bgp 65000\n no neighbor 192.0.2.4 remote-as 4\n no neighbor G peer-group\n no neighbor 192.0.2.4 bfd\n address-family ipv4 unicast\n  no neighbor 192.0.2.3 allowas-in 2\n  no neighbor 192.0.2.3 activate\n");
+    assert!(r.errors.is_empty(), "{r:?}");
+    assert_eq!(t.lines().iter().filter(|l| l.contains("bgp") && !l.ends_with("unicast")).collect::<Vec<_>>(), ["router bgp 65000", "router bgp 65000 / no bgp ebgp-requires-policy"]);
+    // Also if nothing else is left of it than what is in an address family.
+    run("router bgp 65000\n neighbor 192.0.2.5 remote-as 5\n address-family ipv4 unicast\n  neighbor 192.0.2.5 weight 7\n");
+    let r = run("router bgp 65000\n no neighbor 192.0.2.5 remote-as 5\n");
+    assert!(r.errors.is_empty() && t.lines().iter().all(|l| !l.contains("192.0.2.5")), "{r:?}");
+    // One that gets an AS of its own in the same step keeps the rest.
+    run("router bgp 65000\n neighbor G peer-group\n neighbor G remote-as 2\n neighbor 192.0.2.3 peer-group G\n neighbor 192.0.2.3 description kept\n");
+    let r = run("router bgp 65000\n no neighbor 192.0.2.3 peer-group G\n neighbor 192.0.2.3 remote-as 3\n");
+    assert!(r.errors.is_empty() && t.lines().iter().any(|l| l.contains("description kept")), "{r:?}");
+}
+
+#[test]
+fn outer_statements_first() {
+    check("outer", |_| {});
+}
+
+#[test]
+fn inner_statements_first() {
+    check("inner", |v| v.reverse());
+}
+
+#[test]
+fn any_order() {
+    std::thread::scope(|s| {
+        for seed in 1..=4 {
+            s.spawn(move || check(&format!("any{seed}"), |v| shuffle(v, seed)));
+        }
+    });
+}
+
+/// `show` while the configuration is changed: where one is, or what the words begin.
+#[test]
+fn show_a_part() {
+    let t = Test::new("show");
+    let mut s = frr::session::Session::new(t.0.clone());
+    let mut run = |l: &str| {
+        let mut o = vec![];
+        l.split(';').for_each(|l| assert!(s.execute(l, &mut o).is_ok()));
+        String::from_utf8(o).unwrap().lines().filter(|l| *l != "!").map(|l| l.to_string() + "\n").collect::<String>()
+    };
+    run("conf t;ip prefix-list P1 seq 5 permit any;ip prefix-list P2 seq 5 permit any;ip route 10.0.0.0/8 blackhole");
+    run("interface eth1; description one;interface eth10; description ten");
+    run("router bgp 65000;neighbor 10.0.0.1 remote-as 1;neighbor 10.0.0.11 remote-as 2;no bgp ebgp-requires-policy;address-family ipv4 unicast;neighbor 10.0.0.1 weight 5;network 10.0.0.0/8;end;conf t");
+    assert_eq!(run("show ip prefix"), "ip prefix-list P1 seq 5 permit any\nip prefix-list P2 seq 5 permit any\n");
+    assert_eq!(run("show ip prefix-list P2"), "ip prefix-list P2 seq 5 permit any\n");
+    assert_eq!(run("show ip route"), "ip route 10.0.0.0/8 blackhole\n");
+    assert_eq!(run("show interface eth1"), "interface eth1\n description one\nexit\n");
+    assert_eq!(run("show interface eth10 desc"), "interface eth10\n description ten\nexit\n");
+    // The section that one is in, and what is around it.
+    assert_eq!(run("interface eth10;show"), "interface eth10\n description ten\nexit\n");
+    let neighbor = "router bgp 65000\n neighbor 10.0.0.1 remote-as 1\n address-family ipv4 unicast\n  neighbor 10.0.0.1 weight 5\n exit-address-family\nexit\n";
+    assert_eq!(run("router bgp 65000;show neighbor 10.0.0.1"), neighbor);
+    assert_eq!(run("show bgp ebgp"), "router bgp 65000\n no bgp ebgp-requires-policy\nexit\n");
+    assert_eq!(run("address-family ipv4 unicast;show net"), "router bgp 65000\n address-family ipv4 unicast\n  network 10.0.0.0/8\n exit-address-family\nexit\n");
+    assert_eq!(run("show ip prefix-list P1"), "ip prefix-list P1 seq 5 permit any\n");
+    assert!(run("show | include weight").contains("weight 5") && !run("show | include weight").contains("network"));
+    // Commands, and nothing at all.
+    assert!(run("show modules").contains("running") && run("do show ip route 10.0.0.0/8").contains("S>"));
+    assert_eq!(run("show route-map"), "Nothing is configured here. For the state: do show route-map\n");
+    // What waits for `commit` is told apart.
+    let r = run("end;configure transaction;router bgp 65000;neighbor 10.0.0.12 remote-as 3;show neighbor 10.0.0.12;end;discard;end");
+    assert!(r.starts_with("To be committed:\nrouter bgp 65000\n neighbor 10.0.0.12 remote-as 3\n"), "{r}");
+}
+
+/// A wrong statement is reported, also when another neighbour is removed together with it.
+#[test]
+fn nothing_disappears_silently() {
+    let t = Test::new("orphans");
+    let lines = |l: &str| module_api::config::parse(l);
+    let base = "router bgp 65000\n neighbor 10.0.0.1 remote-as 1\n neighbor 10.0.0.2 remote-as 2\n neighbor 10.0.0.2 weight 5\nexit\n";
+    assert!(t.0.configure(&lines(base)).errors.is_empty());
+    let r = t.0.configure(&lines("router bgp 65000\n no neighbor 10.0.0.1\n neighbor 10.0.0.9 weight 7\n neighbor 10.0.0.2 timers 5 15\n"));
+    assert_eq!(r.errors, [(2, "neighbor 10.0.0.9: remote-as is missing".to_string())]);
+    // Removed again later on: that is no mistake.
+    let r = t.0.configure(&lines("router bgp 65000\n neighbor 10.0.0.3 remote-as 3\n neighbor 10.0.0.3 weight 7\n no neighbor 10.0.0.3 remote-as 3\n"));
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    // Another in its place keeps the rest.
+    let r = t.0.configure(&lines("router bgp 65000\n no neighbor 10.0.0.2 remote-as 2\n neighbor 10.0.0.2 remote-as 4\n"));
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    let c = t.0.running().render();
+    assert!(!c.contains("10.0.0.1 ") && !c.contains("10.0.0.3") && !c.contains("10.0.0.9"), "{c}");
+    assert!(c.contains("10.0.0.2 remote-as 4") && c.contains("10.0.0.2 weight 5") && c.contains("10.0.0.2 timers 5 15"), "{c}");
+}
+
+/// `frr -C`, `commit check` and `show | compare` must not touch files of what runs.
+#[test]
+fn a_check_leaves_files_alone() {
+    let dir = std::env::temp_dir().join(format!("frr-dry-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |n: &str| dir.join(n).display().to_string();
+    let (old, new, conf) = (file("dump"), file("new"), file("frr.conf"));
+    std::fs::write(&old, "in use").unwrap();
+    std::fs::write(&conf, format!("dump bgp all {old}\ndump bgp updates {new}\nlog file {new}\nrouter bgp 65000\ninterface lo\n ip pim active-active\n")).unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_frr")).args(["-C", "-f", &conf]).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "in use");
+    assert!(!std::path::Path::new(&new).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -95,7 +95,7 @@ impl RibClient for Mock {
                 rib_api::MacDest::Vtep(a) => a.to_string(),
                 rib_api::MacDest::Segment(e) => format!("es {}", e[9]),
             };
-            let f = [(r.flags.sticky, " sticky"), (r.flags.gateway, " gateway"), (r.flags.router, " router")];
+            let f = [(r.flags.sticky, " sticky"), (r.flags.gateway, " gateway"), (r.flags.router, " router"), (r.flags.proxy, " proxy")];
             format!("{to} seq {}{}", r.seq, f.iter().filter(|x| x.0).map(|x| x.1).collect::<String>())
         }));
         Ok(())
@@ -119,7 +119,7 @@ impl RibClient for Mock {
             match o.attrs {
                 Some(a) => {
                     let a = &b.all_attrs()[a.index()];
-                    f.insert(k, format!("{} [{}/{}]{}", hops(&a.group), a.distance, a.metric, if a.group.recursive { " recursive" } else { "" }));
+                    f.insert(k, format!("{} [{}/{}]{}", hops(&a.group), a.distance, a.metric, if a.group.underlay_weights { " weights" } else if a.group.recursive { " recursive" } else { "" }));
                 }
                 None => assert!(f.remove(&k).is_some(), "withdrawing a route that is not installed: {k:?}"),
             }
@@ -183,7 +183,7 @@ impl Mock {
 }
 
 pub(super) fn nh(n: &mut Net, vrf: u32, a: u8, reachable: bool, connected: bool, metric: u32) {
-    n.e.handle(Event::Rib(RibEvent::NextHop(NextHopStatus { vrf: VrfId(vrf), addr: ip(a), reachable, connected, metric, ifindexes: vec![], color: 0, labels: Default::default(), nexthops: vec![], distance: 110, prefix: None })));
+    n.e.handle(Event::Rib(RibEvent::NextHop(NextHopStatus { vrf: VrfId(vrf), addr: ip(a), reachable, connected, metric, ifindexes: vec![], color: 0, labels: Default::default(), nexthops: vec![], distance: 110, prefix: None, gateways: vec![], learned: None })));
     n.run();
 }
 
@@ -286,11 +286,19 @@ fn igp_metric_and_ecmp() {
     assert_eq!(m.get(0, P).matches("10.0.0.").count(), 3);
     n.withdraw(3, P);
     assert_eq!(m.get(0, P).matches("10.0.0.").count(), 2);
+    // Those of the routes to the next hops count, but not in addition to own ones.
+    n.conf("router bgp 65000\n use-underlays-nexthop-weight");
+    assert!(m.get(0, P).ends_with(" weights"), "{}", m.get(0, P));
     // Link bandwidth (1:2) gives weights.
     n.send(2, P, "path=9 ecomm=4004000049742400");
     n.send(4, P, "path=9 ecomm=4004000049f42400");
     let r = m.get(0, P);
-    assert!(r.contains("10.0.0.2*50") && r.contains("10.0.0.4*100"), "{r}");
+    assert!(r.contains("10.0.0.2*50") && r.contains("10.0.0.4*100") && !r.contains("weights"), "{r}");
+    n.send(2, P, "path=9");
+    n.send(4, P, "path=9");
+    assert!(m.get(0, P).ends_with(" weights"), "{}", m.get(0, P));
+    n.conf("router bgp 65000\n no use-underlays-nexthop-weight");
+    assert!(m.get(0, P).ends_with(" recursive"), "{}", m.get(0, P));
     n.finish();
 }
 

@@ -1,10 +1,13 @@
 //! A process that runs one module.
 
+use sys::signal::Kind as Signal;
 use crate::{agentx, core};
 use crate::guard::{Env, FAILED, RESTART};
 use crate::host::{lock, HOLD};
-use crate::logging;
-use crate::remote::{self, Conn, Op, Parser, Pieces};
+use crate::{logging, monitor};
+use module_api::log::Level;
+use crate::remote::{self, Conn, Op, Pieces};
+use module_api::rib_api::wire;
 use module_api::*;
 use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -49,7 +52,7 @@ fn leave(kind: char, why: &str, code: i32) -> ! {
     }
     let _ = io::stdout().flush();
     // Nothing else is to run any more: other threads may be anywhere.
-    unsafe { libc::_exit(code) }
+    sys::exit_now(code)
 }
 
 struct Child {
@@ -122,15 +125,15 @@ pub fn run(module: Box<dyn Module>, env: Env, defs: &'static [ServiceDef]) -> ! 
     .expect("thread");
     loop {
         match crate::guard::next_signal(None) {
-            Some(libc::SIGUSR1) => logging::reopen(),
-            Some(libc::SIGTERM) => break,
+            Some(Signal::SIGUSR1) => logging::reopen(),
+            Some(Signal::SIGTERM) => break,
             _ => {}
         }
     }
     c.stopping.store(true, Ordering::Release);
     c.stop(Stop::Shutdown);
     let _ = io::stdout().flush();
-    unsafe { libc::_exit(0) }
+    sys::exit_now(0)
 }
 
 /// A connection that lasts for as long as the service.
@@ -187,15 +190,14 @@ impl Child {
         let mut answer = vec![];
         match op {
             Op::Configure => {
-                let lines = remote::decode_lines(Parser(&body)).ok_or(io::ErrorKind::InvalidData)?;
+                let lines = wire::get(&body).and_then(remote::unpack).ok_or(io::ErrorKind::InvalidData)?;
                 match self.ctx.guard(|| (live.configure(&lines), live.running_config())) {
                     Ok((mut r, config)) => {
                         if r.len() != lines.len() {
                             warn!("{}: {} results for {} statements", self.module, r.len(), lines.len());
                             r.resize(lines.len(), Err(CmdError::Unknown));
                         }
-                        r.iter().for_each(|r| remote::put_result(&mut answer, r));
-                        remote::put(&mut answer, &config);
+                        wire::put(&(r, config), &mut answer);
                     }
                     Err(e) => {
                         self.ctx.fail(format!("panic: {e}"));
@@ -220,7 +222,7 @@ impl Child {
                     r.unwrap_or_else(|e| Err(CmdError::Failed(format!("{}: internal error: {e}", self.module))))
                 };
                 answer.extend([0; 4]);
-                remote::put_result(&mut answer, &r);
+                wire::put(&r, &mut answer);
                 return s.write_all(&answer);
             }
             Op::Log => {
@@ -232,7 +234,12 @@ impl Child {
                 let to = String::from_utf8_lossy(&body).into_owned();
                 agentx::set(self.module, (!to.is_empty()).then_some(to), || self.ctx.guard(|| live.mib()).unwrap_or(None));
             }
-            Op::Recent => logging::recent().iter().for_each(|l| remote::put(&mut answer, l)),
+            Op::Monitor => {
+                let level = Level::ALL.into_iter().find(|l| body.first() == Some(&(*l as u8))).unwrap_or(Level::Debug);
+                monitor::feed(s, level, body.get(1) == Some(&1));
+                return Ok(());
+            }
+            Op::Recent => wire::put(&logging::recent(), &mut answer),
             Op::Ready => self.ready.store(true, Ordering::Release),
             Op::Restart => self.restart("as asked"),
         }

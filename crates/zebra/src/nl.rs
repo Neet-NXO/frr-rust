@@ -3,16 +3,22 @@
 use rib_api::{Encap, Mac};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use rustix::net::{self as sock, netlink::SocketAddrNetlink, AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
+use socket2::{SockFilter, SockRef};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
 // Not (all) in the libc crate.
 pub const RTM_NEWNEXTHOP: u16 = 104;
 pub const RTM_DELNEXTHOP: u16 = 105;
 pub const RTM_GETNEXTHOP: u16 = 106;
+pub const RTM_GETNEXTHOPBUCKET: u16 = 118;
 pub const NHA_ID: u16 = 1;
 /// In `RTA_METRICS`.
 pub const RTAX_MTU: u16 = 2;
 pub const NHA_GROUP: u16 = 2;
+/// What spreads packets over a group: 0 a hash, 1 resilient.
+const NHA_GROUP_TYPE: u16 = 3;
+const NHA_RES_GROUP: u16 = 12;
 pub const NHA_BLACKHOLE: u16 = 4;
 pub const NHA_OIF: u16 = 5;
 pub const NHA_GATEWAY: u16 = 6;
@@ -242,45 +248,32 @@ pub struct NlSock {
     pub tap: Option<crate::fpm::Tap>,
 }
 
-fn check(r: isize) -> io::Result<usize> {
-    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r as usize) }
-}
-
 impl NlSock {
     /// `buf`: socket buffer size in both directions.
     pub fn open(groups: &[u32], buf: usize) -> io::Result<NlSock> {
-        NlSock::open_protocol(libc::NETLINK_ROUTE, groups, buf)
+        NlSock::open_protocol(None, groups, buf)
     }
 
-    fn open_protocol(protocol: i32, groups: &[u32], buf: usize) -> io::Result<NlSock> {
-        unsafe {
-            let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, protocol);
-            check(fd as isize)?;
-            let fd = OwnedFd::from_raw_fd(fd);
-            let raw = fd.as_raw_fd();
-            let mut sa: libc::sockaddr_nl = std::mem::zeroed();
-            sa.nl_family = libc::AF_NETLINK as u16;
-            let mut len = std::mem::size_of_val(&sa) as u32;
-            check(libc::bind(raw, &sa as *const _ as *const _, len) as isize)?;
-            check(libc::getsockname(raw, &mut sa as *mut _ as *mut _, &mut len) as isize)?;
-            let s = NlSock { fd, pid: sa.nl_pid, seq: 0, rbuf: vec![0; 64 * 1024], tap: None };
-            for (force, plain) in [(libc::SO_RCVBUFFORCE, libc::SO_RCVBUF), (libc::SO_SNDBUFFORCE, libc::SO_SNDBUF)] {
-                if s.opt(libc::SOL_SOCKET, force, buf as i32).is_err() {
-                    s.opt(libc::SOL_SOCKET, plain, buf as i32)?;
-                }
+    fn open_protocol(protocol: Option<sock::Protocol>, groups: &[u32], buf: usize) -> io::Result<NlSock> {
+        let fd = sock::socket_with(AddressFamily::NETLINK, SocketType::RAW, SocketFlags::CLOEXEC, protocol)?;
+        sock::bind(&fd, &SocketAddrNetlink::new(0, 0))?;
+        let pid = SocketAddrNetlink::try_from(sock::getsockname(&fd)?)?.pid();
+        let s = NlSock { fd, pid, seq: 0, rbuf: vec![0; 64 * 1024], tap: None };
+        for (force, plain) in [(libc::SO_RCVBUFFORCE, libc::SO_RCVBUF), (libc::SO_SNDBUFFORCE, libc::SO_SNDBUF)] {
+            if s.opt(libc::SOL_SOCKET, force, buf as i32).is_err() {
+                s.opt(libc::SOL_SOCKET, plain, buf as i32)?;
             }
-            s.opt(SOL_NETLINK, NETLINK_CAP_ACK, 1)?;
-            let _ = s.opt(SOL_NETLINK, NETLINK_GET_STRICT_CHK, 1);
-            for g in groups {
-                s.opt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, *g as i32)?;
-            }
-            Ok(s)
         }
+        s.opt(SOL_NETLINK, NETLINK_CAP_ACK, 1)?;
+        let _ = s.opt(SOL_NETLINK, NETLINK_GET_STRICT_CHK, 1);
+        for g in groups {
+            s.opt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, *g as i32)?;
+        }
+        Ok(s)
     }
 
     fn opt(&self, level: i32, name: i32, v: i32) -> io::Result<()> {
-        let r = unsafe { libc::setsockopt(self.fd.as_raw_fd(), level, name, &v as *const _ as *const _, 4) };
-        check(r as isize).map(drop)
+        sys::setopt(&self.fd, level, name, &v)
     }
 
     pub fn join(&self, group: u32) -> io::Result<()> {
@@ -295,7 +288,7 @@ impl NlSock {
     /// Have the kernel drop route messages caused by socket `pid`, so that our
     /// own bulk downloads do not come back to us.
     pub fn ignore_routes_of(&self, pid: u32) -> io::Result<()> {
-        let op = |code: u32, jt: u8, jf: u8, k: u32| libc::sock_filter { code: code as u16, jt, jf, k };
+        let op = |code: u32, jt: u8, jf: u8, k: u32| SockFilter::new(code as u16, jt, jf, k);
         let ld = libc::BPF_LD | libc::BPF_ABS;
         let jeq = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
         // Loads are big-endian, netlink headers are in host order.
@@ -308,12 +301,7 @@ impl NlSock {
             op(libc::BPF_RET | libc::BPF_K, 0, 0, 0),
             op(libc::BPF_RET | libc::BPF_K, 0, 0, u32::MAX),
         ];
-        let f = libc::sock_fprog { len: prog.len() as u16, filter: prog.as_ptr() as *mut _ };
-        let r = unsafe {
-            libc::setsockopt(self.fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ATTACH_FILTER,
-                &f as *const _ as *const _, std::mem::size_of_val(&f) as u32)
-        };
-        check(r as isize).map(drop)
+        SockRef::from(&self.fd).attach_filter(&prog)
     }
 
     pub fn raw(&self) -> RawFd {
@@ -323,10 +311,10 @@ impl NlSock {
     /// The kernel handles all messages before this returns.
     pub fn send(&self, b: &[u8]) -> io::Result<()> {
         loop {
-            match check(unsafe { libc::send(self.raw(), b.as_ptr() as *const _, b.len(), 0) }) {
+            match sock::send(&self.fd, b, SendFlags::empty()) {
                 Ok(_) => return Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
             }
         }
     }
@@ -338,19 +326,19 @@ impl NlSock {
 
     /// `Ok(None)`: nothing to read (only if `!wait`).
     pub fn recv(&mut self, wait: bool) -> io::Result<Option<&[u8]>> {
-        let flags = libc::MSG_TRUNC | if wait { 0 } else { libc::MSG_DONTWAIT };
+        let flags = RecvFlags::TRUNC | if wait { RecvFlags::empty() } else { RecvFlags::DONTWAIT };
         loop {
-            let r = check(unsafe { libc::recv(self.raw(), self.rbuf.as_mut_ptr() as *mut _, self.rbuf.len(), flags) });
-            match r {
-                Ok(n) if n > self.rbuf.len() => {
+            // With `TRUNC` the second number is the whole length.
+            match sock::recv(&self.fd, &mut self.rbuf[..], flags) {
+                Ok((_, n)) if n > self.rbuf.len() => {
                     // Too big for us: the message is lost, which the caller handles like an overrun.
                     self.rbuf.resize(n, 0);
                     return Err(io::Error::from_raw_os_error(libc::ENOBUFS));
                 }
-                Ok(n) => return Ok(Some(&self.rbuf[..n])),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-                Err(e) => return Err(e),
+                Ok((_, n)) => return Ok(Some(&self.rbuf[..n])),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(rustix::io::Errno::AGAIN) => return Ok(None),
+                Err(e) => return Err(e.into()),
             }
         }
     }
@@ -562,7 +550,7 @@ pub fn put_seg6_local(m: &mut MsgBuf, a: &Seg6Action, next_csid: Option<(u8, u8)
 
 /// Set the source address of packets that get a segment list.
 pub fn set_seg6_source(a: Ipv6Addr) -> Result<(), NlError> {
-    let mut s = NlSock::open_protocol(libc::NETLINK_GENERIC, &[], 1 << 16)?;
+    let mut s = NlSock::open_protocol(Some(sock::netlink::GENERIC), &[], 1 << 16)?;
     // struct genlmsghdr { u8 cmd; u8 version; u16 }. First ask for the number of
     // the family: CTRL_CMD_GETFAMILY.
     let mut m = MsgBuf::new();
@@ -612,9 +600,10 @@ pub fn put_neigh(m: &mut MsgBuf, seq: u32, add: bool, ifindex: u32, ip: IpAddr, 
     m.end();
 }
 
-/// Hand a neighbor back to the kernel, which checks it at its next use.
-pub fn put_stale_neigh(m: &mut MsgBuf, seq: u32, ifindex: u32, ip: IpAddr, mac: Mac) {
-    m.begin(libc::RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE, seq, &ndmsg(af(ip.is_ipv6()), ifindex, libc::NUD_STALE, 0));
+/// Hand a neighbor back to the kernel, which checks it at its next use, or right now.
+pub fn hand_over_neigh(m: &mut MsgBuf, seq: u32, ifindex: u32, ip: IpAddr, mac: Mac, now: bool) {
+    let state = if now { libc::NUD_PROBE } else { libc::NUD_STALE };
+    m.begin(libc::RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE, seq, &ndmsg(af(ip.is_ipv6()), ifindex, state, 0));
     m.ip(libc::NDA_DST, ip);
     m.attr(libc::NDA_LLADDR, &mac);
     m.end();
@@ -689,6 +678,16 @@ pub fn put_fdb(m: &mut MsgBuf, seq: u32, add: bool, e: &Fdb, place: FdbIn) {
         m.u32(NDA_SRC_VNI, e.vni);
     }
     m.end();
+}
+
+/// Make a next hop group resilient. The times are in seconds here and in hundredths there.
+pub fn put_resilience(m: &mut MsgBuf, buckets: u16, idle: u32, unbalanced: u32) {
+    m.attr(NHA_GROUP_TYPE, &1u16.to_ne_bytes());
+    m.nest(NHA_RES_GROUP | NLA_F_NESTED, |m| {
+        m.attr(1, &buckets.to_ne_bytes());
+        m.u32(2, idle.saturating_mul(100));
+        m.u32(3, unbalanced.saturating_mul(100));
+    });
 }
 
 /// Add or remove a tunnel endpoint for broadcast, unknown and multicast frames.

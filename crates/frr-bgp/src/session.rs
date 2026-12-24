@@ -14,7 +14,9 @@ use crate::wire::open::{negotiate, GrCap, Negotiated, Open};
 use crate::wire::update::{self, Batch, Run};
 use crate::wire::{self, Notification, Rd, HEADER_LEN};
 use crossbeam_channel::Sender;
-use socket2::{Domain, SockAddr, Socket, Type};
+use socket2::{Domain, Socket, Type};
+use sys::{setopt, Addr};
+use zerocopy::{Immutable, IntoBytes};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -254,9 +256,10 @@ fn listen(vrf: &Option<String>, opt: &Options, tx: &mpsc::UnboundedSender<Accept
 }
 
 /// `struct tcp_md5sig` from linux/tcp.h.
+#[derive(IntoBytes, Immutable)]
 #[repr(C)]
 struct Md5Sig {
-    addr: libc::sockaddr_storage,
+    addr: [u8; 128],
     flags: u8,
     prefixlen: u8,
     keylen: u16,
@@ -266,31 +269,12 @@ struct Md5Sig {
 
 fn set_md5(fd: &impl AsRawFd, peer: IpAddr, key: Option<&str>) -> io::Result<()> {
     let k = key.unwrap_or("").as_bytes();
-    if k.len() > 80 {
+    let mut m = Md5Sig { addr: Addr::from(scope::to_socket(peer, 0)).storage(), flags: 0, prefixlen: 0, keylen: k.len() as u16, ifindex: 0, key: [0; 80] };
+    let Some(room) = m.key.get_mut(..k.len()) else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "password longer than 80 octets"));
-    }
-    let sa = SockAddr::from(scope::to_socket(peer, 0));
-    // SAFETY: all-zero is a valid Md5Sig; the kernel reads exactly its size.
-    unsafe {
-        let mut m: Md5Sig = std::mem::zeroed();
-        std::ptr::copy_nonoverlapping(sa.as_ptr() as *const u8, &mut m.addr as *mut _ as *mut u8, sa.len() as usize);
-        m.keylen = k.len() as u16;
-        m.key[..k.len()].copy_from_slice(k);
-        let r = libc::setsockopt(
-            fd.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            libc::TCP_MD5SIG,
-            &m as *const _ as *const libc::c_void,
-            std::mem::size_of::<Md5Sig>() as libc::socklen_t,
-        );
-        if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
-    }
-}
-
-fn set_int(fd: &impl AsRawFd, level: i32, name: i32, v: i32) -> io::Result<()> {
-    // SAFETY: passes a valid pointer to an int of the stated size.
-    let r = unsafe { libc::setsockopt(fd.as_raw_fd(), level, name, &v as *const _ as *const libc::c_void, 4) };
-    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    };
+    room.copy_from_slice(k);
+    setopt(fd, libc::IPPROTO_TCP, libc::TCP_MD5SIG, &m)
 }
 
 struct Task {
@@ -369,6 +353,7 @@ pub fn open_message(c: &PeerConf, sess: &SessionConf) -> Open {
         },
         role: c.role.filter(|_| sess.ebgp),
         hostname: Some(sess.hostname.clone()).filter(|h| !h.is_empty() && !c.no_fqdn),
+        domainname: sess.domainname.clone(),
         orf,
         link_local: c.cap_link_local,
         dynamic: c.cap_dynamic,
@@ -620,7 +605,7 @@ impl Task {
         if let Some(h) = self.conf.ttl_security {
             let min = 256 - h as i32;
             let (l, n) = if v6 { (libc::IPPROTO_IPV6, 73 /* IPV6_MINHOPCOUNT */) } else { (libc::IPPROTO_IP, libc::IP_MINTTL) };
-            set_int(s, l, n, min)?;
+            setopt(s, l, n, &min)?;
         }
         if let Some(m) = self.conf.tcp_mss {
             s.set_tcp_mss(m as u32)?;
@@ -639,7 +624,7 @@ impl Task {
         }
         if self.conf.ip_transparent {
             let (l, n) = if to.is_ipv6() { (libc::IPPROTO_IPV6, libc::IPV6_TRANSPARENT) } else { (libc::IPPROTO_IP, libc::IP_TRANSPARENT) };
-            set_int(&s, l, n, 1).map_err(e)?;
+            setopt(&s, l, n, &1i32).map_err(e)?;
         }
         if let Some(a) = self.conf.update_source.as_ref().and_then(|x| x.parse::<IpAddr>().ok()) {
             s.set_reuse_address(true).map_err(e)?;
@@ -886,38 +871,16 @@ async fn wait_stop(rx: &mut mpsc::UnboundedReceiver<Cmd>) -> End {
 
 /// (interface, address, prefix length) of everything configured.
 pub fn interface_addrs() -> Vec<(String, IpAddr, u8)> {
-    let ip = |sa: *const libc::sockaddr| -> Option<IpAddr> {
-        // SAFETY: a socket address from getifaddrs, null or valid.
-        unsafe {
-            match sa.as_ref()?.sa_family as i32 {
-                libc::AF_INET => Some(IpAddr::V4(u32::from_be((*(sa as *const libc::sockaddr_in)).sin_addr.s_addr).into())),
-                libc::AF_INET6 => Some(IpAddr::V6((*(sa as *const libc::sockaddr_in6)).sin6_addr.s6_addr.into())),
-                _ => None,
-            }
-        }
+    let ip = |a: Option<nix::sys::socket::SockaddrStorage>| -> Option<IpAddr> {
+        let a = a?;
+        a.as_sockaddr_in().map(|a| a.ip().into()).or(a.as_sockaddr_in6().map(|a| a.ip().into()))
     };
     let ones = |m: IpAddr| match m {
         IpAddr::V4(m) => u32::from(m).leading_ones(),
         IpAddr::V6(m) => u128::from(m).leading_ones(),
     } as u8;
-    let mut out = vec![];
-    // SAFETY: walks the list returned by getifaddrs and frees it once.
-    unsafe {
-        let mut head = std::ptr::null_mut();
-        if libc::getifaddrs(&mut head) != 0 {
-            return out;
-        }
-        let mut p = head;
-        while let Some(i) = p.as_ref() {
-            p = i.ifa_next;
-            if let Some(a) = ip(i.ifa_addr) {
-                let name = std::ffi::CStr::from_ptr(i.ifa_name).to_string_lossy().into_owned();
-                out.push((name, a, ip(i.ifa_netmask).map_or(0, ones)));
-            }
-        }
-        libc::freeifaddrs(head);
-    }
-    out
+    let all = nix::ifaddrs::getifaddrs().into_iter().flatten();
+    all.filter_map(|i| Some((i.interface_name, ip(i.address)?, ip(i.netmask).map_or(0, ones)))).collect()
 }
 
 /// First address of an interface, for `update-source <interface>`. Not 127.0.0.1 or
@@ -1127,13 +1090,7 @@ fn parse_capabilities(d: &[u8]) -> Vec<(bool, u8, Vec<u8>)> {
 
 /// Smoothed round trip time in milliseconds.
 fn tcp_rtt(s: &TcpStream) -> u32 {
-    // SAFETY: all-zero is a valid tcp_info; the kernel writes at most `len` bytes.
-    unsafe {
-        let mut i: libc::tcp_info = std::mem::zeroed();
-        let mut len = std::mem::size_of_val(&i) as libc::socklen_t;
-        libc::getsockopt(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_INFO, &mut i as *mut _ as *mut libc::c_void, &mut len);
-        i.tcpi_rtt / 1000
-    }
+    sys::tcp_rtt(s).map_or(0, |us| us / 1000)
 }
 
 /// Address-prefix ORF entries (RFC 5292).

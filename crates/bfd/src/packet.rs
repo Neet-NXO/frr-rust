@@ -1,5 +1,6 @@
 //! The control packet (RFC 5880, 4.1) and its authentication section (4.2 - 4.4).
 
+use serde::{Deserialize, Serialize};
 use bfd_api::SessionState;
 use proto_rt::auth;
 use proto_rt::wire::{Malformed, Parse, Rd, Wr};
@@ -49,12 +50,12 @@ impl AuthType {
 }
 
 /// How keyed digests are calculated.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Digest {
     /// HMAC over the packet with a digest of zeros. FRR does it this way.
-    #[default]
     Hmac,
     /// Hash over the packet with the key in place of the digest, as RFC 5880 says.
+    #[default]
     Rfc,
 }
 
@@ -65,6 +66,15 @@ pub struct Auth<'a> {
     pub key_id: u8,
     /// Everything after the key id.
     body: &'a [u8],
+}
+
+impl Digest {
+    pub fn other(self) -> Digest {
+        match self {
+            Digest::Hmac => Digest::Rfc,
+            Digest::Rfc => Digest::Hmac,
+        }
+    }
 }
 
 impl Packet {
@@ -173,11 +183,9 @@ impl Packet {
 fn digest(ty: AuthType, head: &[u8], key: &str, how: Digest) -> Vec<u8> {
     use proto_rt::cli::fixed;
     match (ty, how) {
-        (AuthType::Md5 | AuthType::MeticulousMd5, Digest::Rfc) => {
+        // FRR does not have this kind at all.
+        (AuthType::Md5 | AuthType::MeticulousMd5, _) => {
             auth::md5(&[head, &fixed::<16>(key)]).to_vec()
-        }
-        (AuthType::Md5 | AuthType::MeticulousMd5, Digest::Hmac) => {
-            auth::Algo::Md5.mac(key.as_bytes(), &[head, &[0; 16]])
         }
         (_, Digest::Rfc) => auth::sha1(&[head, &fixed::<20>(key)]).to_vec(),
         (_, Digest::Hmac) => auth::Algo::Sha1.mac(key.as_bytes(), &[head, &[0; 20]]),
@@ -208,7 +216,7 @@ impl Auth<'_> {
                 &self.body[5..],
             )
         };
-        [Digest::Hmac, Digest::Rfc]
+        [Digest::Rfc, Digest::Hmac]
             .into_iter()
             .find(good)
             .map(|how| (seq, how))

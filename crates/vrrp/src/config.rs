@@ -65,6 +65,11 @@ impl Group {
         let a: IpAddr = match w {
             ["ip", a] => parse::<Ipv4Addr>(a, "IPv4 address")?.into(),
             ["ipv6", a] => parse::<Ipv6Addr>(a, "IPv6 address")?.into(),
+            // The addresses are ours, which cannot be so for all groups.
+            ["priority", p] if !no => {
+                self.priority = num(p, 1, 255)?;
+                return Ok(());
+            }
             _ => return self.set(no, w, &Group::default()).unwrap_or(Err(CmdError::Unknown)),
         };
         if a.is_ipv6() && self.version == 2 && !no {
@@ -131,7 +136,7 @@ impl Config {
                 let vrid = num(vrid, 1, 255)?;
                 let known = self.ifs.get(&name).is_some_and(|i| i.1.contains_key(&vrid));
                 if no && !known {
-                    return Err("no such virtual router".into());
+                    return Err(module_api::absent("no such virtual router"));
                 }
                 let (_, groups) = self.ifs.entry(name.clone()).or_insert_with(|| (head.into(), BTreeMap::new()));
                 if no && matches!(w, [] | ["version", _]) {
@@ -268,7 +273,7 @@ exit
 
     #[test]
     fn mistakes() {
-        let (c, e) = load("vrrp default ip 10.0.0.1\nvrrp autoconfigure version 4\nvrrp\ninterface eth0\n vrrp 0\n vrrp 256\n vrrp 1 priority 255\n vrrp 1 advertisement-interval 15\n vrrp 1 advertisement-interval 9\n vrrp 1 ip 2001:db8::1\n vrrp 1 foo\n vrrp 2 version 2\n vrrp 2 ipv6 2001:db8::1\n vrrp 3 ipv6 2001:db8::1\n vrrp 3 version 2\n ip address 10.0.0.1/8\n");
+        let (c, e) = load("vrrp default ip 10.0.0.1\nvrrp autoconfigure version 4\nvrrp\ninterface eth0\n vrrp 0\n vrrp 256\n vrrp 1 priority 256\n vrrp 1 advertisement-interval 15\n vrrp 1 advertisement-interval 9\n vrrp 1 ip 2001:db8::1\n vrrp 1 foo\n vrrp 2 version 2\n vrrp 2 ipv6 2001:db8::1\n vrrp 3 ipv6 2001:db8::1\n vrrp 3 version 2\n ip address 10.0.0.1/8\n");
         assert_eq!(e.len(), 13, "{e:#?}");
         assert_eq!(c.ifs["eth0"].1.keys().collect::<Vec<_>>(), [&2, &3]);
     }

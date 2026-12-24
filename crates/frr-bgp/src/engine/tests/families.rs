@@ -109,7 +109,7 @@ fn evpn_routes_keep_their_payload() {
 fn flowspec_routes() {
     // Destination 10.0.1.0/24, protocol 6 (components 1 and 3).
     let raw = vec![1, 24, 10, 0, 1, 3, 0x81, 6];
-    let mut n = net(&[11, 12, 2], &af("ipv4 flowspec", &[11, 12, 2]));
+    let mut n = net(&[11, 12, 2], &af("ipv4 flowspec", &[11, 12, 2]).replacen("  neighbor", "  no neighbor 10.0.0.11 flowspec-validation\n  neighbor", 1));
     let mut a = attrs(11, true, "ecomm=8006000000000000");
     a.flags &= !attr::F_NEXTHOP;
     a.nexthop = attr::NO_NEXTHOP;

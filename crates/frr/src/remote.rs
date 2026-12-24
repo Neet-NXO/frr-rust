@@ -6,6 +6,8 @@
 //! end of the process. Both sides are always the same executable.
 
 use crate::host::lock;
+use module_api::rib_api::wire;
+use module_api::log::Level;
 use module_api::*;
 use rustix::io::retry_on_intr;
 use rustix::net::{recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
@@ -36,84 +38,43 @@ pub enum Op {
     Ready,
     /// End the process, to be started again.
     Restart,
+    /// Log messages as they come, up to a level, until the other side hangs up; perhaps
+    /// first those that there have been.
+    Monitor,
 }
 
 impl Op {
     fn from(b: u8) -> Option<Op> {
         use Op::*;
-        [Configure, Config, Command, Log, Snmp, Recent, Ready, Restart].into_iter().find(|o| *o as u8 == b)
+        [Configure, Config, Command, Log, Snmp, Recent, Ready, Restart, Monitor].into_iter().find(|o| *o as u8 == b)
     }
 }
 
 // ---- encoding ----
 
-pub fn put(b: &mut Vec<u8>, s: &str) {
-    b.extend((s.len() as u32).to_le_bytes());
-    b.extend(s.as_bytes());
-}
-
-pub struct Parser<'a>(pub &'a [u8]);
-impl<'a> Parser<'a> {
-    pub fn u8(&mut self) -> Option<u8> {
-        let (a, rest) = self.0.split_first()?;
-        self.0 = rest;
-        Some(*a)
-    }
-    pub fn str(&mut self) -> Option<&'a str> {
-        let (n, rest) = self.0.split_first_chunk::<4>()?;
-        let (s, rest) = rest.split_at_checked(u32::from_le_bytes(*n) as usize)?;
-        self.0 = rest;
-        std::str::from_utf8(s).ok()
-    }
-}
-
-pub fn encode_lines(b: &mut Vec<u8>, lines: &[ConfigLine]) {
+/// Statements for [`wire`]: the path of each, if it is not that of the one before, and
+/// the text.
+pub fn pack(lines: &[ConfigLine]) -> Vec<(Option<Vec<&str>>, &str)> {
     let mut last: Option<&ConfigLine> = None;
+    let mut all = vec![];
     for l in lines {
-        if last.is_some_and(|o| Arc::ptr_eq(&o.path, &l.path) || o.path == l.path) {
-            b.push(u8::MAX);
-        } else {
-            b.push(l.path.len() as u8);
-            l.path.iter().for_each(|p| put(b, &p.1));
-        }
-        put(b, &l.line);
-        last = Some(l);
+        let same = last.replace(l).is_some_and(|o| Arc::ptr_eq(&o.path, &l.path) || o.path == l.path);
+        all.push(((!same).then(|| l.path.iter().map(|p| &*p.1).collect()), &*l.line));
     }
+    all
 }
 
-pub fn decode_lines(mut p: Parser) -> Option<Vec<ConfigLine>> {
-    let mut v = vec![];
+pub type Packed = Vec<(Option<Vec<String>>, String)>;
+
+pub fn unpack(v: Packed) -> Option<Vec<ConfigLine>> {
     let mut path: Arc<[_]> = [].into();
-    while !p.0.is_empty() {
-        match p.u8()? {
-            u8::MAX => {}
-            n => {
-                let open: Vec<&str> = (0..n).map(|_| p.str()).collect::<Option<_>>()?;
-                path = config::path(open)?;
-            }
+    let mut one = |(new, line): (Option<Vec<String>>, String)| {
+        if let Some(n) = new {
+            path = config::path(n.iter().map(String::as_str))?;
         }
-        v.push(ConfigLine { path: path.clone(), line: p.str()?.into() });
-    }
-    Some(v)
-}
-
-pub fn put_result(b: &mut Vec<u8>, r: &Result<(), CmdError>) {
-    match r {
-        Ok(()) => b.push(0),
-        Err(CmdError::Unknown) => b.push(1),
-        Err(CmdError::Failed(e)) => {
-            b.push(2);
-            put(b, e);
-        }
-    }
-}
-
-fn get_result(p: &mut Parser) -> Option<Result<(), CmdError>> {
-    Some(match p.u8()? {
-        0 => Ok(()),
-        1 => Err(CmdError::Unknown),
-        _ => Err(CmdError::Failed(p.str()?.into())),
-    })
+        Some(ConfigLine { path: path.clone(), line: line.into() })
+    };
+    v.into_iter().map(&mut one).collect()
 }
 
 // ---- passing sockets ----
@@ -261,6 +222,10 @@ impl Remote {
         (v.pop() == Some(b'.')).then_some(v)
     }
 
+    pub fn monitor(&self, l: Level, all: bool) -> io::Result<UnixStream> {
+        self.request(Op::Monitor, &[l as u8, all as u8])
+    }
+
     /// `None` if the process died.
     pub fn config(&self) -> Option<String> {
         String::from_utf8(self.ask(Op::Config, &[])?).ok()
@@ -268,11 +233,8 @@ impl Remote {
 
     pub fn configure_all(&self, lines: &[ConfigLine]) -> Option<(Vec<Result<(), CmdError>>, String)> {
         let mut b = vec![];
-        encode_lines(&mut b, lines);
-        let a = self.ask(Op::Configure, &b)?;
-        let mut p = Parser(&a);
-        let r = lines.iter().map(|_| get_result(&mut p)).collect::<Option<_>>()?;
-        Some((r, p.str()?.into()))
+        wire::put(&pack(lines), &mut b);
+        wire::get(&self.ask(Op::Configure, &b)?)
     }
 }
 
@@ -302,7 +264,7 @@ impl Instance for Remote {
             if n == 0 {
                 let mut b = vec![];
                 s.read_to_end(&mut b)?;
-                return get_result(&mut Parser(&b)).unwrap_or_else(|| Err(died(io::ErrorKind::UnexpectedEof.into())));
+                return wire::get(&b).unwrap_or_else(|| Err(died(io::ErrorKind::UnexpectedEof.into())));
             }
             if io::copy(&mut (&mut s).take(n), out)? != n {
                 return Err(died(io::ErrorKind::UnexpectedEof.into()));
@@ -318,7 +280,7 @@ impl Instance for Remote {
             if Instant::now() > end {
                 warn!("process {} does not stop; killing it", self.pid);
                 // It has the connection open, so the number is still its own.
-                unsafe { libc::kill(self.pid, libc::SIGKILL) };
+                crate::guard::kill(self.pid, sys::signal::Kind::SIGKILL);
                 return;
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -334,9 +296,9 @@ mod tests {
     fn lines() {
         let l = config::parse("hostname a\nrouter bgp 1\n neighbor 1.1.1.1 remote-as 2\n address-family ipv4 unicast\n  network 1.0.0.0/8\n exit\n x\nsegment-routing\n srv6\n  locators\n   locator L\n    prefix 2001:db8::/48\n");
         let mut b = vec![];
-        encode_lines(&mut b, &l);
-        assert_eq!(decode_lines(Parser(&b)).unwrap(), l);
-        assert!(decode_lines(Parser(&b[..b.len() - 1])).is_none());
+        wire::put(&pack(&l), &mut b);
+        assert_eq!(unpack(wire::get(&b).unwrap()).unwrap(), l);
+        assert!(wire::get::<Packed>(&b[..b.len() - 1]).is_none());
     }
 
     #[test]

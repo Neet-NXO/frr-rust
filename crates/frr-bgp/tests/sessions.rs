@@ -123,13 +123,13 @@ fn md5_and_ttl_security() {
     let (a, b) = pair(15, 16, &extra(16), &extra(15));
     // Not every kernel has TCP MD5; then no session must come up without it.
     let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-    let has_md5 = unsafe {
+    let has_md5 = {
         let mut buf = [0u8; 216];
         buf[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
         buf[4..8].copy_from_slice(&[127, 0, 0, 1]);
         buf[130..132].copy_from_slice(&1u16.to_ne_bytes());
         buf[136] = b'x';
-        libc::setsockopt(std::os::fd::AsRawFd::as_raw_fd(&s), libc::IPPROTO_TCP, libc::TCP_MD5SIG, buf.as_ptr() as _, 216) == 0
+        sys::setopt(&s, libc::IPPROTO_TCP, libc::TCP_MD5SIG, &buf).is_ok()
     };
     if !has_md5 {
         eprintln!("kernel without TCP MD5: only checking that the session stays down");

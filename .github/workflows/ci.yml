@@ -60,8 +60,17 @@ jobs:
         run: |
           docker run -d --name r1 --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_ADMIN frr-rust
           for i in $(seq 20); do
-            docker exec r1 vtysh -c 'show modules' && docker exec r1 vtysh -c 'show ip route' && exit
+            docker exec r1 vtysh -c 'show modules' && docker exec r1 vtysh -c 'show ip route' && exit 0
             sleep 1
           done
           docker logs r1
           exit 1
+      - name: Does who installs it need nothing else?
+        run: |
+          docker exec r1 sh -ec '
+            useradd -m admin
+            SUDO_USER=admin sh /var/lib/dpkg/info/frr-rust.postinst configure ""
+            # A session from before has the old groups.
+            setpriv --reuid admin --regid admin --clear-groups vtysh -c "show version"
+            useradd -m guest
+            ! setpriv --reuid guest --regid guest --clear-groups vtysh -c "show version"'

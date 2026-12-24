@@ -61,10 +61,50 @@ fn key(line: &str, s: Option<Section>) -> &str {
     }
 }
 
+fn differences(old: &[Node], new: &[Node], depth: usize, o: &mut String) {
+    fn all(sign: char, n: &Node, depth: usize, o: &mut String) {
+        *o += &format!("{sign}{:depth$}{}\n", "", n.line);
+        n.sub.iter().for_each(|n| all(sign, n, depth + 1, o));
+    }
+    let keys = |l: &[Node]| l.iter().map(|n| key(&n.line, n.section).to_string()).collect::<Vec<_>>();
+    for op in similar::capture_diff_slices(similar::Algorithm::Myers, &keys(old), &keys(new)) {
+        let (_, a, b) = op.as_tag_tuple();
+        if let similar::DiffOp::Equal { .. } = op {
+            for (a, b) in old[a].iter().zip(&new[b]) {
+                let mut inside = String::new();
+                differences(&a.sub, &b.sub, depth + 1, &mut inside);
+                if a.line != b.line {
+                    *o += &format!("-{:depth$}{}\n+{:depth$}{}\n{inside}", "", a.line, "", b.line);
+                } else if !inside.is_empty() {
+                    *o += &format!(" {:depth$}{}\n{inside}", "", a.line);
+                }
+            }
+        } else {
+            old[a].iter().for_each(|n| all('-', n, depth, o));
+            new[b].iter().for_each(|n| all('+', n, depth, o));
+        }
+    }
+}
+
 /// Position of a top-level statement in the output. Definitions come before their use.
 fn rank(n: &Node) -> u32 {
+    order(n.section, &n.line)
+}
+
+/// The same for a statement or its `no` somewhere in it.
+fn place(l: &ConfigLine) -> u32 {
+    match l.path.first() {
+        Some((s, head)) => order(Some(*s), head),
+        None => {
+            let w = l.words().1;
+            order(Section::Top.opens(&w), &w.join(" "))
+        }
+    }
+}
+
+fn order(section: Option<Section>, line: &str) -> u32 {
     use Section::*;
-    if let Some(s) = n.section {
+    if let Some(s) = section {
         return match s {
             Vrf => 20,
             Interface => 30,
@@ -80,7 +120,7 @@ fn rank(n: &Node) -> u32 {
             _ => 70,
         };
     }
-    let w: Vec<&str> = n.line.trim_start_matches("no ").split(' ').collect();
+    let w: Vec<&str> = line.trim_start_matches("no ").split(' ').collect();
     match w[..] {
         ["frr", ..] => 0,
         ["hostname" | "domainname" | "service" | "log" | "password" | "agentx" | "enable" | "banner", ..] => 1,
@@ -155,7 +195,40 @@ impl Tree {
         self.top.is_empty()
     }
 
-    /// Statements that turn `self` into `new`: first what goes, then what comes.
+    /// What is different in `new`: `-` before lines that are gone, `+` before those that
+    /// are new, with the sections that they are in. Empty if nothing is.
+    pub fn compare(&self, new: &Tree) -> String {
+        let sorted = |t: &Tree| {
+            let mut v: Vec<Node> = t.top.iter().cloned().collect();
+            v.sort_by_key(rank);
+            v
+        };
+        let mut o = String::new();
+        differences(&sorted(self), &sorted(new), 0, &mut o);
+        o
+    }
+
+    pub fn contains(&self, l: &ConfigLine) -> bool {
+        let mut list = &self.top;
+        for (s, head) in l.path.iter() {
+            let Some(i) = list.find(head, Some(*s)) else { return false };
+            list = &list.nodes[i].sub;
+        }
+        list.iter().any(|n| n.line == l.line)
+    }
+
+    /// Is there, within these sections, a statement that is or begins with this one?
+    pub fn has(&self, path: &[String], line: &str) -> bool {
+        let mut list = &self.top;
+        for p in path {
+            let Some(n) = list.iter().find(|n| n.section.is_some() && n.line == *p) else { return false };
+            list = &n.sub;
+        }
+        list.iter().any(|n| n.line.strip_prefix(line).is_some_and(|r| r.is_empty() || r.starts_with(' ')))
+    }
+
+    /// Statements that turn `self` into `new`: first what goes, then what comes. What
+    /// refers to something goes before it and comes after it.
     ///
     /// The host does not know which statements replace each other. With
     /// `replace`, a statement that seems to be replaced (only the last word
@@ -165,6 +238,9 @@ impl Tree {
     pub fn diff(&self, new: &Tree, replace: bool) -> Vec<ConfigLine> {
         let (mut gone, mut come) = (vec![], vec![]);
         differ(&self.top, &new.top, &mut vec![], replace, &mut gone, &mut come);
+        gone.sort_by_cached_key(place);
+        gone.reverse();
+        come.sort_by_cached_key(place);
         gone.append(&mut come);
         gone
     }
@@ -183,7 +259,7 @@ fn write(s: &mut String, n: &Node, depth: usize) {
     }
 }
 
-fn negate(l: &str) -> String {
+pub fn negate(l: &str) -> String {
     l.strip_prefix("no ").map_or_else(|| format!("no {l}"), str::to_string)
 }
 
@@ -232,6 +308,83 @@ fn differ(old: &List, new: &List, path: &mut Path, replace: bool, gone: &mut Vec
             differ(&none, &n.sub, path, replace, gone, come);
             path.pop();
         }
+    }
+}
+
+/// Words that begin those of a statement, as in `ip prefix` for `ip prefix-list P ...`.
+/// Returns how many of them it takes, and whether they are the same.
+fn fits(line: &str, w: &[&str]) -> Option<(usize, bool)> {
+    let of = |line: &str| {
+        let l: Vec<&str> = line.split(' ').collect();
+        let n = w.len().min(l.len());
+        (0..n).all(|i| l[i].starts_with(w[i])).then(|| (n, l[..n] == w[..n]))
+    };
+    of(line).or_else(|| of(line.strip_prefix("no ")?))
+}
+
+fn select(list: &List, w: &[&str]) -> List {
+    let mut out = List::default();
+    let found: Vec<(&Node, Option<(usize, bool)>)> = list.iter().map(|n| (n, fits(&n.line, w))).collect();
+    // `neighbor 10.0.0.1` is not about 10.0.0.11 if there is such a neighbor.
+    let exact = found.iter().any(|(_, f)| *f == Some((w.len(), true)));
+    for (n, f) in found {
+        match f {
+            Some((k, same)) if k == w.len() => {
+                if same || !exact {
+                    let i = out.place(&n.line, n.section);
+                    out.nodes[i].sub = n.sub.clone();
+                }
+            }
+            // The rest is about what is in it. Or else all of it may be.
+            f if n.section.is_some() => {
+                let sub = select(&n.sub, &w[f.map_or(0, |f| f.0)..]);
+                if !sub.is_empty() {
+                    let i = out.place(&n.line, n.section);
+                    out.nodes[i].sub = sub;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+impl Tree {
+    /// The section that these statements open, with the sections around it.
+    pub fn section(&self, path: &[&str]) -> Tree {
+        fn go(list: &List, path: &[&str]) -> List {
+            let mut out = List::default();
+            let Some((head, rest)) = path.split_first() else { return list.clone() };
+            // `router bgp` can stand for `router bgp 65000`.
+            let longer = |n: &&Node| n.line.strip_prefix(head).is_some_and(|r| r.starts_with(' ') && !r.contains(" vrf "));
+            let sections = || list.iter().filter(|n| n.section.is_some());
+            let found = sections().find(|n| key(&n.line, n.section) == key(head, n.section)).or_else(|| sections().find(longer));
+            if let Some(n) = found {
+                let i = out.place(&n.line, n.section);
+                out.nodes[i].sub = go(&n.sub, rest);
+            }
+            out
+        }
+        Tree { top: go(&self.top, path) }
+    }
+
+    /// Statements below the section at `path` that begin like this, wherever they are.
+    pub fn about(&self, path: &[&str], words: &[&str]) -> Tree {
+        fn go(list: &List, depth: usize, w: &[&str]) -> List {
+            if depth == 0 {
+                return select(list, w);
+            }
+            let mut out = List::default();
+            for n in list.iter() {
+                let sub = go(&n.sub, depth - 1, w);
+                if !sub.is_empty() {
+                    let i = out.place(&n.line, n.section);
+                    out.nodes[i].sub = sub;
+                }
+            }
+            out
+        }
+        Tree { top: go(&self.section(path).top, path.len(), words) }
     }
 }
 
@@ -306,14 +459,14 @@ exit
         let (a, b) = (Tree::parse(A), Tree::parse("router bgp 1\n neighbor 10.0.0.1 remote-as 3\n address-family ipv4 unicast\n  network 1.0.0.0/8\nexit\nrouter ospf\n network 0.0.0.0/0 area 0\n"));
         assert_eq!(show(a.diff(&b, true)), [
             "router bgp 1 > address-family ipv4 unicast > no network 2.0.0.0/8",
-            "interface eth0 > no mtu 1500",
             "interface eth0 > no ip address 10.0.0.2/24",
+            "interface eth0 > no mtu 1500",
             "no hostname a",
             "router bgp 1 > neighbor 10.0.0.1 remote-as 3",
             "router ospf",
             "router ospf > network 0.0.0.0/0 area 0",
         ]);
-        assert_eq!(show(a.diff(&b, false))[0], "router bgp 1 > no neighbor 10.0.0.1 remote-as 2");
+        assert_eq!(show(a.diff(&b, false))[1], "router bgp 1 > no neighbor 10.0.0.1 remote-as 2");
         assert_eq!(show(Tree::parse("no ip forwarding").diff(&Tree::default(), true)), ["ip forwarding"]);
         assert!(a.diff(&a, true).is_empty());
     }

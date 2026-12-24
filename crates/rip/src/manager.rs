@@ -435,6 +435,9 @@ impl<const V6: bool> Protocol for Manager<V6> {
             || l.line
                 .starts_with(if V6 { "debug ripng " } else { "debug rip " })
     }
+    fn runs(l: &ConfigLine) -> bool {
+        l.top().starts_with(&["router", if V6 { "ripng" } else { "rip" }])
+    }
 
     fn idle_command(line: &str) -> Result<String, CmdError> {
         match parse::<V6>(line)? {

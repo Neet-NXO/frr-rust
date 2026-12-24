@@ -30,7 +30,7 @@ pub struct GmGroup {
     pub query_at: Ms,
     pub last_reporter: Option<IpAddr>,
     told: bool,
-    queued: Ms,
+    pub(super) queued: Ms,
 }
 
 impl GmGroup {

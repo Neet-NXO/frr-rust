@@ -101,6 +101,8 @@ pub struct PeerAf {
     /// Site of origin: added to received routes, never sent back there.
     pub soo: Option<[u8; 8]>,
     pub accept_own: bool,
+    /// `no flowspec-validation`: accept rules about any address.
+    pub any_flow: bool,
     pub nh_local_unchanged: bool,
     /// Announce the RPKI state (RFC 8097).
     pub send_ecomm_rpki: bool,
@@ -119,11 +121,12 @@ impl PeerAf {
     pub fn encap_allows(&self, srv6: bool) -> bool {
         self.encap_srv6 == self.encap_mpls || self.encap_srv6 == srv6
     }
+    /// Is there an import or export policy for the purposes of RFC 8212?
     pub fn has_in_policy(&self) -> bool {
         self.rmap_in.is_some() || self.plist_in.is_some() || self.flist_in.is_some() || self.dlist_in.is_some()
     }
     pub fn has_out_policy(&self) -> bool {
-        self.rmap_out.is_some() || self.plist_out.is_some() || self.flist_out.is_some() || self.dlist_out.is_some()
+        self.rmap_out.is_some() || self.plist_out.is_some() || self.flist_out.is_some() || self.dlist_out.is_some() || self.unsuppress.is_some()
     }
     fn in_view(&self) -> PeerAf {
         // Everything that decides how received routes are accepted.
@@ -707,6 +710,8 @@ pub struct Instance {
     pub cond_timer: u32,
     pub default_timer: u32,
     pub bandwidth: Bandwidth,
+    /// Use the weights of the routes that lead to the next hops, unless there are own ones.
+    pub underlay_weights: bool,
     pub reference_bw: u64,
     pub use_imported: bool,
     pub ipv6_auto_ra: bool,
@@ -741,6 +746,7 @@ impl AsNotation {
 #[derive(Clone, Debug, Default)]
 pub struct Config {
     pub hostname: Option<String>,
+    pub domainname: Option<String>,
     pub instances: Vec<Instance>,
     pub policies: std::sync::Arc<Policies>,
     /// Text form of the policies, to detect changes.
@@ -796,6 +802,8 @@ pub struct Tree {
     /// Hash of the start of a filter rule -> where it was put. Rules can have
     /// moved since, but one whose hash is missing is not there.
     rules: std::collections::HashMap<u64, u32>,
+    /// What says who a neighbour is has been removed; see `settle`.
+    lost: bool,
 }
 
 fn hash(s: &str) -> u64 {
@@ -845,9 +853,29 @@ fn keeps_no(t: &[&str]) -> bool {
             | ["neighbor", _, "capability", "link-local" | "dynamic" | "software-version", ..]
             | ["neighbor", _, "activate" | "shutdown"]
             | ["neighbor", _, "send-community", ..]
+            | ["neighbor", _, "flowspec-validation"]
             | ["neighbor", _, "enforce-first-as"]
             | ["neighbor", _, "capability", "extended-message"]
     )
+}
+
+/// Statements that count for every instance when they are outside of one.
+fn for_all_instances(t: &[&str]) -> bool {
+    matches!(
+        t,
+        ["bgp", "advertisement-delay" | "graceful-restart" | "graceful-restart-disable" | "graceful-shutdown" | "input-queue-limit" | "output-queue-limit", ..]
+            | ["bgp", "no-rib" | "session-dscp" | "update-delay" | "suppress-fib-pending" | "ipv6-auto-ra", ..]
+            | ["bgp", "route-map", "delay-timer", ..]
+            | ["bgp", "send-extra-data", "zebra"]
+    )
+}
+
+/// The profile with other defaults than `traditional`.
+const DATACENTER: &str = "frr defaults datacenter";
+
+/// What `DATACENTER` turns on. Only then is a `no` for it to be stored.
+fn on_in_datacenter(t: &[&str]) -> bool {
+    matches!(t, ["bgp", "deterministic-med"] | ["bgp", "default", "show-hostname" | "dynamic-capability" | "software-version-capability"])
 }
 
 /// Number of leading tokens that identify a single-valued statement. A new
@@ -893,7 +921,8 @@ fn key_len(t: &[&str]) -> usize {
         ["ip" | "ipv6", "prefix-list", _, "description", ..] | ["ip" | "ipv6", "access-list", _, "remark", ..] => 4,
         ["access-list", _, "seq", _, ..] => 4,
         ["access-list", _, "remark", ..] => 3,
-        ["hostname", ..] => 1,
+        ["hostname" | "domainname", ..] => 1,
+        ["frr", "defaults", ..] => 2,
         ["set", "as-path" | "extcommunity" | "ipv6" | "ip" | "evpn" | "ipv4" | "vpnv4" | "vpnv6" | "sr-te" | "l3vpn", ..] => 3.min(t.len()),
         ["set", ..] => 2,
         ["on-match", ..] | ["call", ..] => 1,
@@ -916,6 +945,41 @@ fn key_len(t: &[&str]) -> usize {
 pub const UNKNOWN_CLAUSE: &str = "unknown route-map statement";
 /// Error of a `no` statement that matches nothing.
 pub const NOTHING: &str = "nothing to remove";
+
+/// Neighbours whose AS is not known any more go with all their statements, and so do the
+/// members and listen ranges of a peer group that is gone. As in FRR.
+fn prune(router: &mut Vec<Node>, gone_too: &mut Vec<String>) {
+    loop {
+        let words: Vec<Vec<&str>> = router.iter().map(|n| toks(&n.line)).collect();
+        let has = |name: &str, what: &str| words.iter().any(|w| w.len() > 3 && w[..3] == ["neighbor", name, what]);
+        let exists = |g: &str| words.iter().any(|w| w[..] == ["neighbor", g, "peer-group"]);
+        let known = |name: &str| {
+            let group = words.iter().find_map(|w| match w[..] {
+                ["neighbor", n, "peer-group", g] | ["neighbor", n, "interface", .., "peer-group", g] if n == name => Some(g),
+                _ => None,
+            });
+            match group {
+                Some(g) => exists(g) && (has(name, "remote-as") || has(name, "interface") || has(g, "remote-as")),
+                None if name.parse::<IpAddr>().is_ok() => has(name, "remote-as"),
+                None => exists(name) || has(name, "interface") || words.iter().any(|w| w[..] == ["neighbor", name, "interface"]),
+            }
+        };
+        // Also those that only have statements in address families.
+        let all = router.iter().flat_map(|n| std::iter::once(n).chain(&n.sub)).filter_map(|n| n.line.strip_prefix("no ").unwrap_or(&n.line).strip_prefix("neighbor ")?.split(' ').next());
+        let lost: BTreeSet<String> = all.filter(|n| !known(n)).map(String::from).collect();
+        let ranges: Vec<String> = router.iter().filter(|n| matches!(toks(&n.line)[..], ["bgp", "listen", "range", _, "peer-group", g] if !exists(g))).map(|n| n.line.clone()).collect();
+        if lost.is_empty() && ranges.is_empty() {
+            return;
+        }
+        let gone = |n: &Node| {
+            let l = n.line.strip_prefix("no ").unwrap_or(&n.line);
+            ranges.contains(&n.line) || l.strip_prefix("neighbor ").and_then(|r| r.split(' ').next()).is_some_and(|x| lost.iter().any(|y| y == x))
+        };
+        router.retain(|n| !gone(n));
+        router.iter_mut().for_each(|n| n.sub.retain(|y| !gone(y)));
+        gone_too.extend(lost);
+    }
+}
 
 impl Tree {
     pub fn parse(text: &str) -> Result<Tree, String> {
@@ -954,7 +1018,19 @@ impl Tree {
             }
             self.statement(&mut path, l).map_err(|e| format!("line {}: {e} for '{l}'", n + 1))?;
         }
+        self.settle();
         Ok(())
+    }
+
+    /// To be called after a series of statements: what depended on something that is gone
+    /// goes too. Not sooner, because the next statement can put another in its place.
+    /// Returns the names of neighbours whose statements were removed.
+    pub fn settle(&mut self) -> Vec<String> {
+        let mut gone = vec![];
+        if std::mem::take(&mut self.lost) {
+            self.nodes.iter_mut().filter(|n| n.line.starts_with("router bgp")).for_each(|n| prune(&mut n.sub, &mut gone));
+        }
+        gone
     }
 
     /// Apply one statement inside the given sections. The sections are opened
@@ -1008,11 +1084,20 @@ impl Tree {
             });
             return if self.nodes.len() == before { Err(NOTHING.into()) } else { Ok(()) };
         }
+        let router = path.first().copied().filter(|r| self.nodes[*r].line.starts_with("router bgp"));
+        if let (true, Some(r), ["neighbor", name, ..]) = (neg, router, &t[..]) {
+            // A setting of a neighbour that is not there. It must not be kept.
+            let about = format!("neighbor {name} ");
+            if !self.nodes[r].sub.iter().any(|x| x.line.starts_with(&about)) {
+                return Err(NOTHING.into());
+            }
+        }
+        let profile = on_in_datacenter(&t) && self.nodes.iter().any(|n| n.line == DATACENTER);
         {
             let list = self.at(path);
             let norm = t.join(" ");
             if neg {
-                if keeps_no(&t) {
+                if keeps_no(&t) || profile && !list.iter().any(|x| x.line == norm) {
                     let more = format!("{norm} ");
                     list.retain(|x| {
                         x.line != norm && x.line != format!("no {norm}") && (!x.line.starts_with(&more) || x.line[more.len()..].starts_with("rtt "))
@@ -1030,6 +1115,9 @@ impl Tree {
                         let gone = |x: &Node| hit(x) || x.line.starts_with(&format!("no {norm} "));
                         list.retain(|x| !gone(x));
                         list.iter_mut().for_each(|x| x.sub.retain(|y| !gone(y)));
+                    }
+                    if router.is_some() && matches!(t[..], ["neighbor", _] | ["neighbor", _, "remote-as" | "peer-group" | "interface", ..]) {
+                        self.lost = true;
                     }
                 }
                 return Ok(());
@@ -1129,7 +1217,7 @@ impl Tree {
                 | ["dump", "bgp", ..]
                 | ["bgp", "snmp" | "as-path" | "community" | "community-list" | "large-community-list" | "extcommunity-list", ..]
                 | ["access-list", ..]
-                | ["hostname", ..]
+                | ["hostname" | "domainname" | "frr", ..]
                 | ["interface", ..]
                 | ["mpls", "label", ..]
                 | ["log", ..]
@@ -1178,11 +1266,20 @@ impl Tree {
         let mut p = Policies::default();
         let mut warn = vec![];
         let mut text = String::new();
+        let datacenter = self.nodes.iter().any(|n| n.line == DATACENTER);
+        let common: Vec<&Node> = self.nodes.iter().filter(|n| for_all_instances(&toks(n.line.strip_prefix("no ").unwrap_or(&n.line)))).collect();
+        // They are also judged when there is no instance yet.
+        if !common.is_empty() {
+            let n = Node { line: "router bgp 1".into(), sub: common.iter().copied().cloned().collect() };
+            compile_instance(&n, 1, None, datacenter, &mut warn)?;
+        }
         for n in &self.nodes {
             let t = toks(&n.line);
             let e = |m: &str| format!("'{}': {m}", n.line);
             match t[..] {
+                _ if for_all_instances(t.strip_prefix(&["no"]).unwrap_or(&t)) => {}
                 ["hostname", h] => c.hostname = Some(h.into()),
+                ["domainname", h] => c.domainname = Some(h.into()),
                 ["router", "bgp", asn, ..] => {
                     let vrf = scope(&t);
                     c.notation = match t.iter().position(|x| *x == "as-notation").and_then(|p| t.get(p + 1)) {
@@ -1191,7 +1288,10 @@ impl Tree {
                         _ => c.notation,
                     };
                     let asn = parse_as(asn).ok_or_else(|| e("bad AS number"))?;
-                    c.instances.push(compile_instance(n, asn, vrf, &mut warn)?);
+                    // An instance can have the same for itself.
+                    let sub = common.iter().copied().chain(&n.sub).cloned().collect();
+                    let n = Node { line: n.line.clone(), sub };
+                    c.instances.push(compile_instance(&n, asn, vrf, datacenter, &mut warn)?);
                 }
                 ["debug", "bgp", ref w @ ..] => {
                     let w = w.join(" ");
@@ -1771,6 +1871,7 @@ fn default_instance(asn: u32, vrf: Option<String>) -> Instance {
         default_shutdown: false,
         default_families: vec![],
         fast_convergence: false,
+        underlay_weights: false,
         no_connected_check: false,
         explicit_null: None,
         srv6: Srv6Conf::default(),
@@ -1868,14 +1969,18 @@ fn compile_instance(
     n: &Node,
     asn: u32,
     vrf: Option<String>,
+    datacenter: bool,
     warn: &mut Vec<String>,
 ) -> Result<Instance, String> {
     let mut i = default_instance(asn, vrf);
+    if datacenter {
+        (i.ebgp_requires_policy, i.deterministic_med, i.show_hostname) = (false, true, true);
+    }
     // Neighbour statements are collected first, because a peer group can be
     // configured after its members.
     let mut nbr: NbrLines = BTreeMap::new();
     let mut first_as = true;
-    let (mut cap_version, mut cap_link_local, mut cap_dynamic) = (None, false, false);
+    let (mut cap_version, mut cap_link_local, mut cap_dynamic) = (datacenter.then_some(true), false, datacenter);
     let mut add_nbr = |fam: Option<Family>, no: bool, t: &[&str]| {
         let list = nbr.entry(t[1].to_string()).or_default();
         let mut add = |t: &[&str]| list.push((fam, no, t.iter().map(|s| s.to_string()).collect()));
@@ -1937,7 +2042,7 @@ fn compile_instance(
                     ["confederation", "identifier", a] => i.confed_id = parse_as(a),
                     ["confederation", "peers", v @ ..] => i.confed_peers.extend(v.iter().filter_map(|x| parse_as(x))),
                     ["always-compare-med"] => i.always_compare_med = true,
-                    ["deterministic-med"] => i.deterministic_med = true,
+                    ["deterministic-med"] => i.deterministic_med = on,
                     ["bestpath", "as-path", "ignore"] => i.aspath_ignore = true,
                     ["bestpath", "as-path", "confed"] => i.aspath_confed = true,
                     ["bestpath", "as-path", "multipath-relax", o @ ..] => {
@@ -1954,11 +2059,11 @@ fn compile_instance(
                     ["default", "local-preference", v] => i.default_local_pref = num(v).map_err(&e)?,
                     ["default", "ipv4-unicast"] => i.default_ipv4_unicast = on,
                     ["default", "shutdown"] => i.default_shutdown = true,
-                    ["default", "show-hostname"] => i.show_hostname = true,
+                    ["default", "show-hostname"] => i.show_hostname = on,
                     ["default", "show-nexthop-hostname"] => i.show_nh_hostname = true,
-                    ["default", "software-version-capability", o @ ..] => cap_version = Some(o.is_empty()),
+                    ["default", "software-version-capability", o @ ..] => cap_version = on.then_some(o.is_empty()),
                     ["default", "link-local-capability"] => cap_link_local = true,
-                    ["default", "dynamic-capability"] => cap_dynamic = true,
+                    ["default", "dynamic-capability"] => cap_dynamic = on,
                     // Update groups have no queue of their own.
                     ["default", "subgroup-pkt-queue-max", v] => {
                         num::<u8>(v).map_err(&e)?;
@@ -2042,6 +2147,7 @@ fn compile_instance(
                     }
                 }
             }
+            ["use-underlays-nexthop-weight"] => i.underlay_weights = true,
             ["coalesce-time", v] => i.coalesce_ms = num(v).map_err(&e)?,
             ["advertisement-delay", v] => i.adv_delay = num(v).map_err(&e)?,
             ["update-delay", v, w @ ..] => {
@@ -2069,6 +2175,9 @@ fn compile_instance(
     let build = |name: &str, addr: IpAddr, warn: &mut Vec<String>| -> Result<PeerConf, String> {
         let mut p = PeerConf::new(addr);
         p.enforce_first_as = first_as;
+        if datacenter {
+            (p.keepalive, p.hold, p.connect_retry) = (3, 9, 10);
+        }
         if let Some((k, h)) = timers {
             p.keepalive = k;
             p.hold = h;
@@ -2561,6 +2670,7 @@ fn compile_nbr(p: &mut PeerConf, fam: Option<Family>, no: bool, t: &[&str]) -> R
                 }
                 ["soo", v] => a.soo = Some(parse_ecomm(3, v).ok_or("bad site of origin")?),
                 ["accept-own"] => a.accept_own = true,
+                ["flowspec-validation"] => a.any_flow = no,
                 ["encapsulation-srv6"] => a.encap_srv6 = true,
                 ["encapsulation-srv6-relax"] => a.encap_srv6_relax = true,
                 ["encapsulation-mpls"] => a.encap_mpls = true,

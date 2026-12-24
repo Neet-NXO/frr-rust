@@ -150,7 +150,7 @@ pub fn channel(v: &View, _: &[&str], o: &mut Out) {
         let (name, s, g) = (&c.vif.link.name, source(c.i.s), c.i.g);
         let (lost, joins, inc, jd) = (c.lost(), c.join.is_some() && !c.rpt, c.included(dr), c.i.e.joined);
         if let Some(j) = &mut o.json {
-            let mut r = upstream_flags(&c.i);
+            let mut r = upstream_flags(v, &c.i);
             r.extend(obj(json!({"interface": name, "source": s, "group": g})));
             for (k, on) in [("lostAssert", lost), ("joins", joins), ("pimInclude", inc), ("evaluateJoinDesired", jd)] {
                 if on {
@@ -167,7 +167,7 @@ pub fn channel(v: &View, _: &[&str], o: &mut Out) {
     }
 }
 
-fn upstream_flags(i: &Item) -> Obj {
+fn upstream_flags(v: &View, i: &Item) -> Obj {
     let x = i.sg;
     let last_hop = i.e.include != 0;
     let star = i.group.star.as_ref().is_some_and(|s| s.e.include != 0);
@@ -188,8 +188,8 @@ fn upstream_flags(i: &Item) -> Obj {
         "forcePimRegistration": false,
         "sourceVxlanOrigination": false,
         "sourceVxlanTermination": false,
-        "mlagVxlan": false,
-        "mlagNonDesignatedForwarder": false,
+        "mlagVxlan": x.is_none() && v.e.vxlan.contains_key(&(v.e.any(), i.g)),
+        "mlagNonDesignatedForwarder": v.e.mlag.pair.is_some() && x.map_or_else(|| i.group.star.as_ref().map_or(0, |s| s.mute), |x| x.mute) != 0,
     }))
 }
 
@@ -209,7 +209,7 @@ pub fn upstream(v: &View, args: &[&str], o: &mut Out) {
         let rs = v.left(i.sg.map_or(0, |x| x.reg_at));
         let ka = v.left(i.sg.map_or(0, |x| x.kat));
         if let Some(j) = &mut o.json {
-            let mut r = upstream_flags(i);
+            let mut r = upstream_flags(v, i);
             let to = i.s.filter(|_| !i.sg.is_some_and(is_first_hop)).or(i.group.rp).unwrap_or(v.e.any());
             r.extend(obj(json!({
                 "inboundInterface": iif, "rpfAddress": to, "source": s, "group": i.g, "state": state,
@@ -238,7 +238,7 @@ pub fn join_desired(v: &View, _: &[&str], o: &mut Out) {
     for i in &items(v) {
         let s = source(i.s);
         if let Some(j) = &mut o.json {
-            let mut r = upstream_flags(i);
+            let mut r = upstream_flags(v, i);
             r.extend(obj(json!({"source": s, "group": i.g})));
             if i.e.joined {
                 r.insert("evaluateJoinDesired".into(), true.into());
@@ -268,7 +268,7 @@ pub fn upstream_rpf(v: &View, _: &[&str], o: &mut Out) {
     for i in &items(v) {
         let (s, (iface, hop, to)) = (source(i.s), path(v, i));
         if let Some(j) = &mut o.json {
-            let mut r = upstream_flags(i);
+            let mut r = upstream_flags(v, i);
             r.extend(obj(json!({"source": s, "group": i.g, "rpfInterface": iface, "ribNexthop": star(hop), "rpfAddress": to})));
             at(j, &i.g.to_string()).insert(s, r.into());
         } else {
@@ -678,10 +678,25 @@ pub fn vxlan_groups(v: &View, args: &[&str], o: &mut Out) {
     }
 }
 
-/// Without a peer there are no entries to share with it.
-pub fn mlag_upstream(_: &View, _: &[&str], o: &mut Out) {
+/// Entries that the routers of an MLAG pair compare.
+pub fn mlag_upstream(v: &View, args: &[&str], o: &mut Out) {
     if o.json.is_none() {
         out!(o, "Owner codes:\nL: EVPN-MLAG Entry, I:PIM-MLAG Entry, P: Peer Entry");
         out!(o, "Source          Group           Owner  Local-cost  Peer-cost  DF");
+    }
+    let shared = |s: IpAddr, g: IpAddr| {
+        let e = if s.is_unspecified() { v.e.find_star(g).map(|x| x.olist) } else { v.e.find(s, g).map(|x| x.olist | x.olist_rpt) };
+        v.e.active().any(|x| x.conf.active_active && e.is_some_and(|e| e & bit(x.vif) != 0))
+    };
+    for (s, g, local, peer, df) in v.e.mlag_entries().into_iter().filter(|e| wanted(args, Some(e.0), e.1)) {
+        let (link, src) = (shared(s, g), star(s));
+        let (lc, pc) = (local.unwrap_or(u32::MAX), peer.unwrap_or(u32::MAX));
+        if let Some(j) = &mut o.json {
+            let owners: Vec<&str> = [(local.is_some(), "local"), (peer.is_some(), "peer"), (link, "Interface")].into_iter().filter(|x| x.0).map(|x| x.1).collect();
+            at(j, &g.to_string()).insert(src.clone(), json!({"vrf": v.name, "source": src, "group": g, "owners": owners, "localCost": lc, "peerCost": pc, "df": df}));
+        } else {
+            let own: String = [(local.is_some(), 'L'), (peer.is_some(), 'P'), (link, 'I')].into_iter().filter(|x| x.0).map(|x| x.1).collect();
+            out!(o, "{src:<15} {:<15} {own:<6} {lc:<11} {pc:<10} {:>2}", g.to_string(), if df { "y" } else { "n" });
+        }
     }
 }

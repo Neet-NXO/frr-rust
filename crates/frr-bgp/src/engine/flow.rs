@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::debug::{self, dbg_log};
+use crate::wire::aspath;
 use rib_api::{FlowActions, FlowMatch, FlowRule, FragmentKind, Ranges};
 use std::cmp::Ordering;
 
@@ -90,6 +91,18 @@ pub fn parse(mut b: &[u8], v6: bool) -> Option<Vec<Part>> {
         v.push(Part::take(&mut b, v6)?);
     }
     Some(v).filter(|v| !v.is_empty())
+}
+
+/// The destination, or else the source, that a rule is about.
+pub fn subject(raw: &[u8], v6: bool) -> Option<Prefix> {
+    let parts = parse(raw, v6)?;
+    let of = |t: u8| parts.iter().find_map(|p| if let Part::Prefix(k, q, _) = p { (*k == t).then_some(*q) } else { None });
+    of(1).or_else(|| of(2))
+}
+
+/// The destination, if the rule has one with all its leading bits.
+fn destination(raw: &[u8], v6: bool) -> Option<Prefix> {
+    parse(raw, v6)?.into_iter().find_map(|p| if let Part::Prefix(1, q, 0) = p { Some(q) } else { None })
 }
 
 /// The rule that comes first in this order is applied first (RFC 8955, 5.1).
@@ -363,6 +376,110 @@ impl Engine {
     /// Is this route in the packet filters?
     pub(super) fn flow_installed(&self, f: Family, raw: &[u8], a: &Attrs) -> bool {
         matches!(f, Family::V4Flowspec | Family::V6Flowspec) && self.rib.is_some() && self.flow_rule(f, raw, a).is_some()
+    }
+
+    /// Who announced a route: ORIGINATOR_ID, or else the address of the neighbour.
+    fn originator(&self, from: PeerId, a: &Attrs) -> Option<IpAddr> {
+        let p = self.peers[from as usize].as_ref()?;
+        let id = a.x().originator.filter(|_| p.kind == PeerKind::Ibgp);
+        Some(id.map_or_else(|| p.ip(), IpAddr::from))
+    }
+
+    /// Which rules are feasible (RFC 8955, section 6, and RFC 9117): those from our own
+    /// domain, and those of a neighbour that has the best route to the destination, as long
+    /// as nobody else has routes within it. FRR accepts all.
+    ///
+    /// Rules of VPNs are only passed on, and not checked.
+    pub(super) fn flow_verify(&self, i: usize, f: Family, tab: &mut Tab, dirty: &[DestId]) {
+        let (v6, unicast) = match f {
+            Family::V4Flowspec => (false, Family::V4Unicast),
+            Family::V6Flowspec => (true, Family::V6Unicast),
+            _ => return,
+        };
+        let routes = self.insts[i].tabs[unicast as usize].as_ref();
+        let best = |q: Prefix| {
+            let t = routes?;
+            let d = t.t.find(q.key().as_ref())?;
+            let p = t.t.best(d)?;
+            // Leaked routes are those of the neighbour in the other VRF.
+            let from = t.origin.get(&(d, p.path_id)).filter(|_| p.peer == LOCAL).map_or(p.peer, |o| o.1);
+            Some((from, &self.store.get(p.attr).attrs))
+        };
+        // Those that are feasible if nobody else has a route within the destination.
+        let mut within: HashMap<Prefix, Vec<(DestId, usize, u32)>> = HashMap::new();
+        for &d in dirty {
+            let KeyRef::Raw(raw) = tab.t.key(d) else { continue };
+            let to = destination(raw, v6);
+            let route = to.and_then(|to| (0..=to.len).rev().find_map(|l| best(Prefix::new(to.addr, l)?)));
+            for n in 0..tab.t.paths(d).len() {
+                let p = tab.t.paths(d)[n];
+                let peer = self.peers[p.peer as usize].as_ref();
+                let a = &self.store.get(p.attr).attrs;
+                let ours = |p: &Peer| p.kind != PeerKind::Ebgp && aspath::strip_confed(&a.as_path).is_empty();
+                let ok = peer.is_none_or(|p| p.af(f).is_some_and(|x| x.any_flow) || ours(p)) || {
+                    // From outside, also the last AS must be that of the route (RFC 9117, 5).
+                    let same = |(from, r): (PeerId, &Attrs)| {
+                        let (x, y) = (aspath::first_as(&a.as_path), aspath::first_as(&r.as_path));
+                        let near = peer.is_some_and(|q| q.kind != PeerKind::Ebgp || x == y || x == Some(q.remote_as));
+                        near && self.originator(from, r) == self.originator(p.peer, a)
+                    };
+                    let fits = route.filter(|r| same(*r));
+                    if let (Some((_, r)), Some(to)) = (fits, to) {
+                        within.entry(to).or_default().push((d, n, aspath::neighbor_as(&r.as_path)));
+                    }
+                    fits.is_some()
+                };
+                let x = &mut tab.t.paths_mut(d)[n];
+                x.flags = x.flags & !P_INFEASIBLE | if ok { 0 } else { P_INFEASIBLE };
+            }
+        }
+        let Some(routes) = routes.filter(|_| !within.is_empty()) else { return };
+        let lens: BTreeSet<u8> = within.keys().map(|q| q.len).collect();
+        for r in routes.t.iter() {
+            let (Some(q), Some(p)) = (routes.t.key(r).prefix(unicast), routes.t.best(r)) else { continue };
+            for l in lens.range(..q.len) {
+                let Some(v) = Prefix::new(q.addr, *l).and_then(|to| within.get(&to)) else { continue };
+                let from = aspath::neighbor_as(&self.store.get(p.attr).attrs.as_path);
+                for (d, n, _) in v.iter().filter(|x| x.2 != from) {
+                    tab.t.paths_mut(*d)[*n].flags |= P_INFEASIBLE;
+                }
+            }
+        }
+    }
+
+    /// Unicast routes have changed: look again at the rules for these addresses.
+    pub(super) fn flow_recheck(&mut self, i: usize) {
+        let moved = std::mem::take(&mut self.insts[i].flow_moved);
+        if moved.is_empty() {
+            return;
+        }
+        for f in [Family::V4Flowspec, Family::V6Flowspec] {
+            let v6 = f == Family::V6Flowspec;
+            let Some(tab) = self.insts[i].tabs[f as usize].as_mut() else { continue };
+            let affected = |to: Prefix| {
+                // Around it, and within.
+                (0..to.len).any(|l| Prefix::new(to.addr, l).is_some_and(|q| moved.contains(&q)))
+                    || moved.range(to..).take_while(|q| to.contains_addr(q.addr)).any(|q| to.contains(q))
+            };
+            let all: Vec<DestId> = tab.t.iter().collect();
+            for d in all {
+                let KeyRef::Raw(raw) = tab.t.key(d) else { continue };
+                if destination(raw, v6).is_some_and(affected) {
+                    tab.touch(d, false);
+                }
+            }
+        }
+    }
+
+    /// Look again at all rules, as the settings of a neighbour may have changed.
+    pub(super) fn flow_recheck_all(&mut self) {
+        for x in &mut self.insts {
+            for f in [Family::V4Flowspec, Family::V6Flowspec] {
+                let Some(tab) = x.tabs[f as usize].as_mut() else { continue };
+                let all: Vec<DestId> = tab.t.iter().collect();
+                all.into_iter().for_each(|d| tab.touch(d, false));
+            }
+        }
     }
 
     /// Bring the packet filters in line with the selected routes.

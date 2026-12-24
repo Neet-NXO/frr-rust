@@ -26,6 +26,17 @@ pub enum Datastore {
 /// Whom a session is known by.
 pub type Session = u32;
 
+/// What a change means for a commit that is still to be confirmed, and for itself.
+#[derive(Clone, Copy)]
+pub enum Confirm {
+    /// Nothing: if that is taken back, the change is as well.
+    Leave,
+    /// This confirms it.
+    Now,
+    /// To be taken back with it after this time.
+    Within(Duration),
+}
+
 /// A commit that is taken back unless it is confirmed.
 #[derive(Clone)]
 struct Pending {
@@ -197,7 +208,7 @@ impl Store {
                 self.inner().candidate = Some(n);
                 Ok(())
             }
-            Datastore::Running => self.change(&f, None, ""),
+            Datastore::Running => self.change(&f, Confirm::Leave, ""),
             Datastore::Startup => Err(Refusal::new("operation-not-supported", "", "change the running configuration and copy it")),
         }
     }
@@ -246,7 +257,7 @@ impl Store {
                     Some(c) => c,
                     None => self.get(Datastore::Running)?,
                 };
-                self.replace(&c, confirmed.as_ref().map(|c| c.0), "")?;
+                self.replace(&c, confirmed.as_ref().map_or(Confirm::Now, |c| Confirm::Within(c.0)), "")?;
             }
         }
         let mut i = self.inner();
@@ -267,7 +278,7 @@ impl Store {
     }
 
     /// Make data the running configuration. Returns after all is done.
-    pub fn replace(&self, n: &Node, confirm: Option<Duration>, comment: &str) -> Result {
+    pub fn replace(&self, n: &Node, confirm: Confirm, comment: &str) -> Result {
         self.change(&|to| {
             to.clone_from(n);
             Ok(())
@@ -288,7 +299,7 @@ impl Store {
                     (None, None) => return Err(Refusal::new("missing-element", "", "no source")),
                 };
                 if to == Datastore::Running {
-                    return self.replace(&n, None, "");
+                    return self.replace(&n, Confirm::Leave, "");
                 }
                 self.inner().candidate = Some(n);
                 Ok(())
@@ -307,7 +318,7 @@ impl Store {
         Ok(p)
     }
 
-    fn change(&self, f: &dyn Fn(&mut Node) -> Result, confirm: Option<Duration>, comment: &str) -> Result {
+    fn change(&self, f: &dyn Fn(&mut Node) -> Result, confirm: Confirm, comment: &str) -> Result {
         let _one = self.order.lock();
         for _ in 0..5 {
             let (text, c) = self.running()?;
@@ -316,7 +327,11 @@ impl Store {
             let new = c.with(&check_form(&n)?.write().0).map_err(refused)?;
             let last = self.archived().last().map(|a| a.0);
             let p = self.file(&new)?;
-            let confirm = confirm.map_or(String::new(), |d| format!(" confirmed {}", d.as_secs()));
+            let confirm = match confirm {
+                Confirm::Leave => String::new(),
+                Confirm::Now => " confirm".into(),
+                Confirm::Within(d) => format!(" confirmed {}", d.as_secs()),
+            };
             let r = self.ask(&format!("configuration apply {} since {}{confirm}", p.display(), checksum(&text)));
             let _ = std::fs::remove_file(&p);
             match r {

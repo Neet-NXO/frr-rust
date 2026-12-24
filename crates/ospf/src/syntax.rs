@@ -63,11 +63,13 @@ pub const V2: &[Command] = &[
     i("ip ospf neighbor-filter NAME [A.B.C.D]", "Prefix list of permitted neighbors"),
     i("ip ospf dead-timer-reset any-control", "Any packet shows that the neighbor is alive"),
     i("ip ospf graceful-restart hello-delay (1-1800)", "Seconds to wait before the first hello after a restart"),
-    i("ip ospf bfd", "Watch neighbors with BFD"),
+    i("ip ospf bfd [quick]", "Watch neighbors with BFD; `quick`: go on when a neighbor is lost, and greet it at once when it answers again"),
+    i("ip ospf bfd (2-255) (50-60000) (50-60000) [quick]", "The same with detection multiplier, receive and transmit interval"),
     i("ip ospf bfd profile NAME", "BFD parameters"),
     i("ip ospf mpls ldp-sync", "Avoid the interface until LDP is ready"),
     i("ip ospf mpls ldp-sync holddown (0-10000)", "Longest time to wait for LDP"),
     o("ospf router-id A.B.C.D", "Our identity"),
+    o("shutdown", "Stop this instance and keep its configuration"),
     o("ospf abr-type <cisco|ibm|shortcut|standard>", "When to act as area border router"),
     o("ospf rfc1583compatibility", "Choose external routes as in RFC 1583"),
     o("network A.B.C.D/M area <A.B.C.D|(0-4294967295)>", "Run OSPF on interfaces with addresses in this prefix"),
@@ -92,7 +94,7 @@ pub const V2: &[Command] = &[
     o("area <A.B.C.D|(0-4294967295)> authentication [message-digest]", "Kind of authentication within the area"),
     o("area <A.B.C.D|(0-4294967295)> flood-reduction", "LSAs that need no refresh"),
     o(
-        "area <A.B.C.D|(0-4294967295)> virtual-link A.B.C.D [{hello-interval (1-65535)|retransmit-interval (1-65535)|transmit-delay (1-65535)|dead-interval (1-65535)}]",
+        "area <A.B.C.D|(0-4294967295)> virtual-link A.B.C.D [{hello-interval (1-65535)|retransmit-interval (1-65535)|retransmit-window (20-10000)|transmit-delay (1-65535)|dead-interval (1-65535)}]",
         "Extend the backbone through the area",
     ),
     o(

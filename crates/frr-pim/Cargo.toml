@@ -6,15 +6,24 @@ version.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
+sys = { path = "../sys" }
+zerocopy = { version = "0.8", features = ["derive"] }
 rib-api = { path = "../rib-api" }
 bfd-api = { path = "../bfd-api" }
 module-api = { path = "../module-api" }
 proto-rt = { path = "../proto-rt" }
 filter = { path = "../filter" }
+prost = "0.14"
 serde_json = { version = "1", features = ["preserve_order"] }
 libc = "0.2"
 
 [dev-dependencies]
+nix = { version = "0.32", features = ["net"] }
+socket2 = { version = "0.6", features = ["all"] }
 zebra = { path = "../zebra" }
 testnet = { path = "../testnet" }
+bfd = { path = "../bfd" }

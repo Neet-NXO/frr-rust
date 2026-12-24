@@ -227,7 +227,7 @@ impl Config {
             s if s == ours => {
                 let head: Vec<&str> = l.parent(0).unwrap_or("").split(' ').collect();
                 let vrf = head.get(3).copied().unwrap_or("default");
-                let i = self.instances.get_mut(vrf).ok_or("the instance is gone")?;
+                let i = self.instances.get_mut(vrf).ok_or_else(|| module_api::absent("the instance is gone"))?;
                 if self.v6 {
                     i.configure_v6(no, &w)
                 } else {

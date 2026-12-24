@@ -19,7 +19,7 @@ pub mod wire;
 
 pub use ifaces::Ifaces;
 pub use rng::Rng;
-pub use service::{Handle, Lazy, ProtoModule, Protocol, Watch};
+pub use service::{demand, Handle, Lazy, ProtoModule, Protocol, Watch};
 pub use small::SmallMap;
 pub use sock::{Meta, SendOpt, Sock};
 pub use timers::Timers;

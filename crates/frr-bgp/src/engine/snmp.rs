@@ -104,8 +104,12 @@ pub fn roots() -> Vec<Vec<u32>> {
     vec![L3VPN.into(), BGP4.into(), BGP4V2.into()]
 }
 
+/// The BGP4-MIB has 16 bits for the number of an AS. Longer ones are AS_TRANS (RFC 6793);
+/// FRR makes negative numbers of some.
+fn short_as(n: u32) -> Value {
+    int(u16::try_from(n).unwrap_or(23456))
+}
 fn int(n: impl TryInto<i64>) -> Value {
-    // INTEGER has 32 bits; AS numbers beyond become negative, as in FRR.
     Value::Integer(n.try_into().unwrap_or(0) as i32)
 }
 fn counter(n: u64) -> Value {
@@ -266,7 +270,7 @@ impl Engine {
         let i = self.mib_inst();
         match (index, c) {
             ([0], 1) => Some(Value::OctetString(vec![0x10])),
-            ([0], 2) => Some(int(self.insts[i?].conf.asn)),
+            ([0], 2) => Some(short_as(self.insts[i?].conf.asn)),
             ([0], 4) => Some(self.insts[i?].router_id.into()),
             _ => None,
         }
@@ -310,7 +314,7 @@ impl Engine {
             6 => int(s.map_or(0, |s| s.local.port())),
             7 => ip4(a),
             8 => int(s.map_or(0, |s| s.remote.port())),
-            9 => int(p.remote_as),
+            9 => short_as(p.remote_as),
             10 => load(&p.stats.rx[update]),
             11 => load(&p.stats.tx[update]),
             12 => counter(Stats::total(&p.stats.rx)),
@@ -353,7 +357,7 @@ impl Engine {
             7 => int(if a.has(attr::F_MED) { a.med as i64 } else { -1 }),
             8 => int(if a.has(attr::F_LOCAL_PREF) { a.local_pref as i64 } else { -1 }),
             9 => int(if a.has(attr::F_ATOMIC) { 2 } else { 1 }),
-            10 => int(a.x().aggregator.map_or(0, |x| x.0)),
+            10 => short_as(a.x().aggregator.map_or(0, |x| x.0)),
             11 => Value::IpAddress(a.x().aggregator.map_or([0; 4], |x| x.1)),
             12 => int(-1),
             13 => int(if tab.t.dest(d).best as usize == n { 2 } else { 1 }),

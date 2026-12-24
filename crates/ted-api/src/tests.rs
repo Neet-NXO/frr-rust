@@ -1,5 +1,5 @@
 use super::*;
-use rib_api::wire::{Reader, Wire};
+use rib_api::wire;
 use rib_api::VrfId;
 use std::net::IpAddr;
 use std::os::unix::net::UnixListener;
@@ -99,12 +99,10 @@ fn coding() {
     let all = [Event::Update { origin: origin(2), changes }, Event::Gone(origin(1)), Event::Closed];
     for e in all {
         let mut b = vec![];
-        e.put(&mut b);
-        let mut r = Reader(&b);
-        assert_eq!(Event::get(&mut r), Some(e));
-        assert!(r.0.is_empty());
+        wire::put(&e, &mut b);
+        assert_eq!(wire::get::<Event>(&b), Some(e));
         for n in 0..b.len() {
-            assert_eq!(Event::get(&mut Reader(&b[..n])), None, "{n}");
+            assert_eq!(wire::get::<Event>(&b[..n]), None, "{n}");
         }
     }
 }

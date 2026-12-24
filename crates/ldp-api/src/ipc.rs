@@ -6,9 +6,10 @@
 //!
 //! A client first says whether it wants labels; if so, it sends lists of tunnels.
 
-use crate::{Asking, LdpSync, RemoteLabels, Tunnel, TunnelSink};
+use crate::{Asking, LdpSync, Tunnel, TunnelSink};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 use rib_api::wire::*;
-use rib_api::wire_struct;
 use std::collections::BTreeSet;
 use std::io::{self, BufReader, Write};
 use std::net::Shutdown;
@@ -23,8 +24,6 @@ use std::thread::JoinHandle;
 const MAX_QUEUE: usize = 1 << 16;
 /// The same for labels, of which there can be one for each route.
 const MAX_LABELS: usize = 1 << 22;
-
-wire_struct! { RemoteLabels { label, hops } }
 
 struct Remote {
     path: PathBuf,
@@ -43,7 +42,7 @@ pub fn connect(path: &Path) -> io::Result<Arc<dyn LdpSync>> {
 
 impl Remote {
     /// Have a connection of its own, and give everything that arrives to `sink`.
-    fn open<T: Wire + 'static>(&self, labels: bool, sink: impl Fn(T) + Send + 'static) -> Watch {
+    fn open<T: DeserializeOwned + 'static>(&self, labels: bool, sink: impl Fn(T) + Send + 'static) -> Watch {
         let first = lock(&self.first).take();
         let ended = Arc::new(AtomicBool::new(false));
         let mut w = Watch {
@@ -73,7 +72,7 @@ impl Remote {
     }
 }
 
-fn send(s: &mut UnixStream, v: &impl Wire) -> io::Result<()> {
+fn send(s: &mut UnixStream, v: &impl Serialize) -> io::Result<()> {
     let mut buf = vec![];
     put_message(v, &mut buf);
     s.write_all(&buf)
@@ -166,7 +165,7 @@ type Sender<T> = Box<dyn Fn(T) + Send + Sync>;
 
 /// A thread that writes what the result is called with. Who does not read is
 /// disconnected.
-fn writer<T: Wire + Send + 'static>(
+fn writer<T: Serialize + Send + 'static>(
     s: &UnixStream,
     max: usize,
     start: &ThreadStart,
@@ -198,6 +197,7 @@ fn writer<T: Wire + Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RemoteLabels;
     use std::collections::BTreeMap;
     use std::sync::mpsc::Receiver;
     use std::time::Duration;

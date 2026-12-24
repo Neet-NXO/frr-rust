@@ -13,7 +13,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// Every protocol, in the order in which they start.
 fn modules(a: &Args) -> Vec<Box<dyn Module>> {
     vec![
-        Box::new(core::Core),
+        Box::new(core::Core { names_machine: true }),
         Box::new(zebra::module::ZebraModule { graceful: Duration::from_secs(a.graceful), retain: a.retain }),
         Box::new(bfd::MODULE),
         Box::new(frr_bgp::module::BgpModule),

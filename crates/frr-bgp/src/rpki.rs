@@ -229,7 +229,15 @@ struct Link {
 
 async fn connect(conf: &Rpki, c: &Cache) -> std::io::Result<Link> {
     if let Some(ssh) = &c.ssh {
-        let mut cmd = tokio::process::Command::new("ssh");
+        let mut cmd = match &conf.vrf {
+            None => tokio::process::Command::new("ssh"),
+            // It cannot bind to a device. So a shell enters the VRF's control group first.
+            Some(v) => {
+                let mut c = tokio::process::Command::new("sh");
+                c.args(["-c", "echo 0 > \"$0\" && exec ssh \"$@\""]).arg(vrf_group(v));
+                c
+            }
+        };
         cmd.args(["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=20"]);
         cmd.args(["-i", &ssh.key, "-p", &c.port.to_string(), "-l", &ssh.user]);
         if let Some(k) = &ssh.known_hosts {
@@ -240,11 +248,6 @@ async fn connect(conf: &Rpki, c: &Cache) -> std::io::Result<Link> {
         }
         cmd.args(["-s", "--", &c.host, "rpki-rtr"]);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
-        if let Some(v) = &conf.vrf {
-            let v = v.clone();
-            // SAFETY: only system calls between fork and exec.
-            unsafe { cmd.pre_exec(move || enter_vrf(&v)) };
-        }
         let mut child = cmd.spawn()?;
         let (i, o) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
         return Ok(Link { s: Box::new(tokio::io::join(o, i)), _ssh: Some(child) });
@@ -272,11 +275,11 @@ async fn connect(conf: &Rpki, c: &Cache) -> std::io::Result<Link> {
     Err(last)
 }
 
-/// `ssh` cannot bind to a device, so it gets the VRF's control group.
-fn enter_vrf(vrf: &str) -> std::io::Result<()> {
+/// Who writes his number into this file, or 0, is in the VRF from then on.
+fn vrf_group(vrf: &str) -> std::path::PathBuf {
     let base = std::path::Path::new("/sys/fs/cgroup");
     let root = if base.join("unified").is_dir() { base.join("unified") } else { base.to_path_buf() };
-    std::fs::write(root.join("vrf").join(vrf).join("cgroup.procs"), "0")
+    root.join("vrf").join(vrf).join("cgroup.procs")
 }
 
 /// Runs until an error. `expire`: when the data received so far runs out.

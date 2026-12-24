@@ -6,6 +6,9 @@ version.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 igp = { path = "../igp" }
@@ -15,5 +18,4 @@ ldp-api = { path = "../ldp-api" }
 ted-api = { path = "../ted-api" }
 filter = { path = "../filter" }
 module-api = { path = "../module-api" }
-libc = "0.2"
 serde_json = { version = "1", features = ["preserve_order"] }
