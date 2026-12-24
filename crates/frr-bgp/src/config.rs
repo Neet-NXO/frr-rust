@@ -710,6 +710,8 @@ pub struct Instance {
     pub cond_timer: u32,
     pub default_timer: u32,
     pub bandwidth: Bandwidth,
+    /// Use the weights of the routes that lead to the next hops, unless there are own ones.
+    pub underlay_weights: bool,
     pub reference_bw: u64,
     pub use_imported: bool,
     pub ipv6_auto_ra: bool,
@@ -962,7 +964,9 @@ fn prune(router: &mut Vec<Node>, gone_too: &mut Vec<String>) {
                 None => exists(name) || has(name, "interface") || words.iter().any(|w| w[..] == ["neighbor", name, "interface"]),
             }
         };
-        let lost: Vec<String> = words.iter().filter_map(|w| Some(*w.get(1).filter(|n| w[0] == "neighbor" && !known(n))?)).map(String::from).collect();
+        // Also those that only have statements in address families.
+        let all = router.iter().flat_map(|n| std::iter::once(n).chain(&n.sub)).filter_map(|n| n.line.strip_prefix("no ").unwrap_or(&n.line).strip_prefix("neighbor ")?.split(' ').next());
+        let lost: BTreeSet<String> = all.filter(|n| !known(n)).map(String::from).collect();
         let ranges: Vec<String> = router.iter().filter(|n| matches!(toks(&n.line)[..], ["bgp", "listen", "range", _, "peer-group", g] if !exists(g))).map(|n| n.line.clone()).collect();
         if lost.is_empty() && ranges.is_empty() {
             return;
@@ -1867,6 +1871,7 @@ fn default_instance(asn: u32, vrf: Option<String>) -> Instance {
         default_shutdown: false,
         default_families: vec![],
         fast_convergence: false,
+        underlay_weights: false,
         no_connected_check: false,
         explicit_null: None,
         srv6: Srv6Conf::default(),
@@ -2142,6 +2147,7 @@ fn compile_instance(
                     }
                 }
             }
+            ["use-underlays-nexthop-weight"] => i.underlay_weights = true,
             ["coalesce-time", v] => i.coalesce_ms = num(v).map_err(&e)?,
             ["advertisement-delay", v] => i.adv_delay = num(v).map_err(&e)?,
             ["update-delay", v, w @ ..] => {

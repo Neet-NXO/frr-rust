@@ -9,7 +9,7 @@ sections it belongs to. For each one, the shortest form and the one with all opt
 are made with arbitrary values, and `frr -C` judges them. Statements that are refused
 for their values do not count. Needs the rights that `frr -C` needs.
 """
-import collections, glob, re, subprocess, sys, tempfile
+import collections, glob, os, re, subprocess, sys, tempfile
 
 if len(sys.argv) not in (3, 4):
     sys.exit(__doc__)
@@ -43,7 +43,7 @@ HEAD={'ENABLE_NODE':[],'CONFIG_NODE':[],'BABEL_NODE':['router babel'],'BFD_NODE'
 'SR_CANDIDATE_DYN_NODE':['segment-routing','traffic-eng','policy color 1 endpoint 192.0.2.9','candidate-path preference 100 name foo dynamic'],'PCEP_NODE':['segment-routing','traffic-eng','pcep'],'PCEP_PCC_NODE':['segment-routing','traffic-eng','pcep','pcc'],
 'PCEP_PCE_NODE':['segment-routing','traffic-eng','pcep','pce foo'],'PCEP_PCE_CONFIG_NODE':['segment-routing','traffic-eng','pcep','pce-config foo'],'VRF_NODE':['vrf RED'],'VTY_NODE':['line vty']}
 # One instance of a syntax: the first way through it, and one that uses every option.
-def tokens(s): return re.findall(r'\$\w+|\.\.\.|[\[\]<>|{}!]|\([^)]*\)|[^\s\[\]<>|{}$!]+',re.sub(r'<((?:\([^)]*\))\$?)',r'<\1',s))
+def tokens(s): return re.findall(r'\$\w+|\.\.\.|[\[\]<>|{}!]|\([^)]*\)|[^\s\[\]<>|{}$!(]+',re.sub(r'<((?:\([^)]*\))\$?)',r'<\1',s))
 VAL={'A.B.C.D':'192.0.2.9','A.B.C.D/M':'10.0.0.0/8','X:X::X:X':'2001:db8::9','X:X::X:X/M':'2001:db8::/32','X:X:X:X:X:X':'02:00:00:00:00:01','X:X:X:X:X:X/M':'02:00:00:00:00:01/48','M:A:C':'02:00:00:00:00:01','ASNUM':'65001','HH:MM:SS':'10:00:00','MONTH':'jan','ASN:NN_OR_IP-ADDRESS:NN':'65000:1','NAME':'foo','IFNAME':'eth0','INTERFACE':'eth0'}
 def parse(t,i,every,stop):
     # alternatives separated by | until a token in stop
@@ -89,9 +89,10 @@ if SHOW:
 text=[]; at={}
 for i,(n,h,l,c) in enumerate(out):
     text += [x.lstrip('@') for x in h]+[l]; at[len(text)]=i; text.append('end')
-with tempfile.NamedTemporaryFile('w',suffix='.conf') as f:
-    f.write('\n'.join(text)+'\n'); f.flush()
-    r=subprocess.run([FRR,'-C','-f',f.name],capture_output=True,text=True)
+# In a place of its own: some statements name files, which are created.
+with tempfile.TemporaryDirectory() as d:
+    with open(d+'/frr.conf','w') as f: f.write('\n'.join(text)+'\n')
+    r=subprocess.run([os.path.abspath(FRR),'-C','-f',d+'/frr.conf'],capture_output=True,text=True,cwd=d)
 unknown=collections.OrderedDict()
 for l in (r.stdout+r.stderr).splitlines():
     m=re.match(r'.*line (\d+): (.*)',l)

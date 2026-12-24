@@ -373,6 +373,11 @@ impl Engine {
     // ---- update groups ----------------------------------------------------
 
     pub(super) fn show_groups(&self, inst: usize, fam: Option<Family>, r: &[&str], js: bool, cur: &mut Option<Cursor>) -> String {
+        // Each group has just one part.
+        let r = match r {
+            ["subgroup-id", r @ ..] if !r.is_empty() => r,
+            r => r,
+        };
         let (only, what) = match r {
             [] => (None, ""),
             [w @ ("advertise-queue" | "advertised-routes" | "packet-queue" | "statistics")] => (None, *w),
