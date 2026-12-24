@@ -95,6 +95,16 @@ fn processes_die() {
         once(what, &a, &ra, lost, || once(what, &b, &rb, lost, || once(what, &c, &rc[0], lost, || once(what, &c, &rc[1], lost, f))));
     };
     all("nothing happens", 0, &mut || wait(1000));
+    // Nobody is busy with nothing.
+    let ticks = |name: &str| {
+        let t = std::fs::read_to_string(format!("/proc/{}/stat", p[0].pid(name).unwrap())).unwrap();
+        t.rsplit(") ").next().unwrap().split(' ').skip(11).take(2).map(|n| n.parse::<u64>().unwrap()).sum::<u64>()
+    };
+    let used = ["frr-zebra", "frr-mlag"].map(ticks);
+    wait(5000);
+    let used = [ticks("frr-zebra") - used[0], ticks("frr-mlag") - used[1]];
+    eprintln!("hundredths of a second in 5 s: {used:?}");
+    assert!(used.iter().all(|u| *u < 50), "{used:?}");
     let roles = || p.iter().map(|p| p.show("show mlag").contains("This router: primary")).collect::<Vec<_>>();
     let before = roles();
     for i in [0, 1] {
@@ -127,7 +137,7 @@ fn processes_die() {
     // In good order, as when the package is updated.
     all("the program is restarted", 0, &mut || {
         let main = p[1].main.as_mut().unwrap();
-        sh(&format!("pkill -TERM -P {0} || kill -TERM {0}", main.id())).unwrap();
+        sh(&format!("kill -TERM {0}", main.id())).unwrap();
         let _ = main.wait();
         wait(500);
         p[1].start();
