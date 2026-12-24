@@ -380,6 +380,8 @@ impl Peer {
 pub struct Nh {
     inst: u16,
     addr: IpAddr,
+    /// Through the segment routing policy with this color, 0: none.
+    color: u32,
     refs: u32,
     pub ok: bool,
     pub connected: bool,
@@ -421,7 +423,8 @@ impl Flap {
 pub struct Nexthops {
     list: Vec<Nh>,
     free: Vec<u32>,
-    map: HashMap<(u16, IpAddr), u32>,
+    /// By instance, address and color.
+    map: HashMap<(u16, IpAddr, u32), u32>,
 }
 
 /// What the RIB gets for a route, and the table if it is not that of the VRF (`set table`).
@@ -1284,7 +1287,7 @@ impl Engine {
         self.monitor_up(id);
         self.first_session(inst);
         if self.insts[inst].conf.fast_convergence && self.peer(id).reach.is_none() {
-            let n = self.nh_get(inst as u16, scope::from_socket(remote));
+            let n = self.nh_get(inst as u16, scope::from_socket(remote), 0);
             self.nhs.list[n as usize].refs += 1;
             self.peer_mut(id).reach = Some(n);
         }
@@ -1537,15 +1540,15 @@ impl Engine {
         if e.nh != NO_NH || !e.attrs.has(attr::F_NEXTHOP) {
             return;
         }
-        let (scope, addr) = (e.attrs.scope, tracked_nexthop(&e.attrs));
-        let i = self.nh_get(scope, addr);
+        let (scope, addr, color) = (e.attrs.scope, tracked_nexthop(&e.attrs), e.attrs.x().color);
+        let i = self.nh_get(scope, addr, color);
         self.nhs.list[i as usize].refs += 1;
         self.store.set_nh(a, i);
     }
 
     /// Tracking entry of a next hop, without a reference.
-    fn nh_get(&mut self, scope: u16, addr: IpAddr) -> u32 {
-        let key = (scope, addr);
+    fn nh_get(&mut self, scope: u16, addr: IpAddr, color: u32) -> u32 {
+        let key = (scope, addr, color);
         match self.nhs.map.get(&key) {
             Some(&i) => i,
             None => {
@@ -1555,7 +1558,7 @@ impl Engine {
                     0 => !tracked,
                     i => !tracked || self.ifaces.get(&i).is_some_and(|i| i.oper_up),
                 };
-                let n = Nh { inst: key.0, addr: key.1, refs: 0, ok: up, connected: up, metric: 0, labeled: false, ifindex: scope::of(addr), hops: 1, resolved: None, gates: vec![], at: Instant::now() };
+                let n = Nh { inst: scope, addr, color, refs: 0, ok: up, connected: up, metric: 0, labeled: false, ifindex: scope::of(addr), hops: 1, resolved: None, gates: vec![], at: Instant::now() };
                 let i = match self.nhs.free.pop() {
                     Some(i) => {
                         self.nhs.list[i as usize] = n;
@@ -1568,7 +1571,7 @@ impl Engine {
                 };
                 self.nhs.map.insert(key, i);
                 if let Some(r) = self.rib.as_ref().filter(|_| scope::of(addr) == 0) {
-                    let _ = r.track_nexthop(self.insts[key.0 as usize].vrf, key.1);
+                    let _ = r.track_colored(self.insts[scope as usize].vrf, addr, color);
                 }
                 i
             }
@@ -1579,10 +1582,10 @@ impl Engine {
         let n = &mut self.nhs.list[i as usize];
         n.refs -= 1;
         if n.refs == 0 {
-            self.nhs.map.remove(&(n.inst, n.addr));
+            self.nhs.map.remove(&(n.inst, n.addr, n.color));
             self.nhs.free.push(i);
             if let Some(r) = self.rib.as_ref().filter(|_| scope::of(n.addr) == 0) {
-                let _ = r.untrack_nexthop(self.insts[n.inst as usize].vrf, n.addr);
+                let _ = r.untrack_colored(self.insts[n.inst as usize].vrf, n.addr, n.color);
             }
         }
     }
@@ -1595,7 +1598,7 @@ impl Engine {
                     if self.insts[i].vrf != s.vrf {
                         continue;
                     }
-                    let Some(&n) = self.nhs.map.get(&(i as u16, s.addr)) else { continue };
+                    let Some(&n) = self.nhs.map.get(&(i as u16, s.addr, s.color)) else { continue };
                     let e = &mut self.nhs.list[n as usize];
                     e.resolved = s.prefix;
                     e.gates = s.nexthops.iter().map(|n| (n.gateway, n.ifindex)).collect();
@@ -1764,7 +1767,7 @@ impl Engine {
         if let Some(r) = &self.rib {
             for n in &self.nhs.list {
                 if n.refs > 0 && n.inst as usize == i && scope::of(n.addr) == 0 {
-                    let _ = r.track_nexthop(self.insts[i].vrf, n.addr);
+                    let _ = r.track_colored(self.insts[i].vrf, n.addr, n.color);
                 }
             }
         }

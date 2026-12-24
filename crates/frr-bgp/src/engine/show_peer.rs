@@ -603,7 +603,7 @@ impl Engine {
     }
 
     fn direct(&self, p: &Peer) -> bool {
-        self.nhs.map.get(&(p.inst as u16, p.ip())).map_or(p.kind != PeerKind::Ibgp, |&n| self.nhs.list[n as usize].connected)
+        self.nhs.map.get(&(p.inst as u16, p.ip(), 0)).map_or(p.kind != PeerKind::Ibgp, |&n| self.nhs.list[n as usize].connected)
     }
 
     /// Capability to send and to receive route filters: advertised, received.
