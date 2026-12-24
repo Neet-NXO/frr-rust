@@ -12,7 +12,7 @@ bfd-api = { path = "../bfd-api" }
 module-api = { path = "../module-api" }
 ted-api = { path = "../ted-api" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal", "process"] }
-socket2 = { version = "0.5", features = ["all"] }
+socket2 = { version = "0.6", features = ["all"] }
 hashbrown = { version = "0.15", default-features = false, features = ["inline-more"] }
 foldhash = "0.1"
 crossbeam-channel = "0.5"
