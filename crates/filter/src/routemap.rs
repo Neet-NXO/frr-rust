@@ -21,6 +21,8 @@ pub enum MetricType {
 pub struct Route<'a> {
     pub prefix: Prefix,
     pub metric: Option<u32>,
+    /// A `set` statement has given `metric` its value, even if that is the old one.
+    pub metric_set: bool,
     pub tag: u32,
     pub proto: Option<Proto>,
     /// Tells apart several instances of `proto`; for tables, their number.
@@ -42,7 +44,7 @@ pub struct Route<'a> {
 impl Route<'_> {
     pub fn new(prefix: Prefix) -> Route<'static> {
         Route {
-            prefix, metric: None, tag: 0, proto: None, instance: 0, nexthop: None, blackhole: false, ifname: "",
+            prefix, metric: None, metric_set: false, tag: 0, proto: None, instance: 0, nexthop: None, blackhole: false, ifname: "",
             metric_type: None, forward: None, src: None, sg: None, source_ifname: "",
         }
     }
@@ -251,7 +253,7 @@ impl RouteMap {
 
     pub(crate) fn clause(&mut self, seq: u32, no: bool, w: &[&str]) -> Result {
         let head = HEADS.iter().position(|h| w.starts_with(h)).ok_or(CmdError::Unknown)?;
-        let e = self.entries.get_mut(&seq).ok_or("the entry is gone")?;
+        let e = self.entries.get_mut(&seq).ok_or_else(|| module_api::absent("the entry is gone"))?;
         if no {
             // With a value, it must be one that could be ours.
             if w.len() > HEADS[head].len() {
@@ -368,6 +370,8 @@ impl Filters {
 impl Action {
     pub fn apply(&self, r: &mut Route) {
         let old = r.metric.unwrap_or(0);
+        use Action::{AddMetric, MaxMetric, Metric, MinMetric, SubMetric};
+        r.metric_set |= matches!(self, Metric(_) | AddMetric(_) | SubMetric(_) | MinMetric(_) | MaxMetric(_));
         match self {
             Action::Metric(v) => r.metric = Some(*v),
             Action::AddMetric(v) => r.metric = Some(old.saturating_add(*v)),

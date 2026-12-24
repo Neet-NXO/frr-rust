@@ -37,6 +37,15 @@ systemd 单元：`tools/frr.service`。
 | frr-reload.py | `configuration reload`、`configuration load replace FILE`、SIGHUP |
 | 配置历史 | `show configuration archive`、`rollback configuration N`（保留 20 份） |
 
+## 删除配置
+
+`no` 语句可以按任何顺序执行：
+
+- 外层（如 `router bgp 65000`、`route-map RM`、`key chain KC`）删除后，再删它里面的语句不报错，也不会把外层重新建出来。要继续在里面添加语句，须先重新打开它，否则提示 `'router bgp 65000' has been removed`。
+- 要删的东西本来就不存在时，提示 `Nothing to remove: ...`，但不算失败，`commit` 等整批操作不会因此撤销。
+- BGP 邻居的 `remote-as` 删除后，如果它也没有从 peer-group 得到 AS，它的其余语句（包括各地址族里的）一并删除；删除 peer-group 时，成员和引用它的 `bgp listen range` 一并删除。与 FRR 相同。
+- `configuration load replace`、`configuration apply`、`rollback` 和 SIGHUP 先删引用者，再删被引用者；添加时相反。
+
 ## telnet
 
 默认关闭。`frr -P 2600` 在 127.0.0.1 的 2600 端口提供命令行，`-A 地址` 改监听地址，`-P frr` 打开原版各守护进程的全部端口（2601–2623）。每个端口都是同一个完整的命令行，不按协议区分。

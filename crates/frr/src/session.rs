@@ -228,7 +228,7 @@ impl Session {
             ["commit", ..] | ["discard"] => self.commit(&w),
             ["end"] => self.leave(),
             ["exit" | "quit"] if self.cursor.section() == Section::Top => self.leave(),
-            _ => self.statement(&w),
+            _ => self.statement(&w, out),
         }
     }
 
@@ -260,7 +260,7 @@ impl Session {
         Ok(w.join(" "))
     }
 
-    fn statement(&mut self, w: &[&str]) -> Result {
+    fn statement(&mut self, w: &[&str], out: &mut dyn Write) -> Result {
         let line = self.expand(w)?;
         let before = self.cursor.clone();
         let Some(l) = self.cursor.feed(&line) else { return Ok(()) };
@@ -271,6 +271,9 @@ impl Session {
         let depth = l.path.len();
         let opened = self.cursor.path().len() > depth;
         let r = self.host.configure(&[l]);
+        for (_, e) in &r.absent {
+            writeln!(out, "Nothing to remove: {e}")?;
+        }
         match r.errors.into_iter().next() {
             None => Ok(()),
             Some((_, e)) => {

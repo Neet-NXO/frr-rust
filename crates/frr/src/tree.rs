@@ -63,8 +63,23 @@ fn key(line: &str, s: Option<Section>) -> &str {
 
 /// Position of a top-level statement in the output. Definitions come before their use.
 fn rank(n: &Node) -> u32 {
+    order(n.section, &n.line)
+}
+
+/// The same for a statement or its `no` somewhere in it.
+fn place(l: &ConfigLine) -> u32 {
+    match l.path.first() {
+        Some((s, head)) => order(Some(*s), head),
+        None => {
+            let w = l.words().1;
+            order(Section::Top.opens(&w), &w.join(" "))
+        }
+    }
+}
+
+fn order(section: Option<Section>, line: &str) -> u32 {
     use Section::*;
-    if let Some(s) = n.section {
+    if let Some(s) = section {
         return match s {
             Vrf => 20,
             Interface => 30,
@@ -80,7 +95,7 @@ fn rank(n: &Node) -> u32 {
             _ => 70,
         };
     }
-    let w: Vec<&str> = n.line.trim_start_matches("no ").split(' ').collect();
+    let w: Vec<&str> = line.trim_start_matches("no ").split(' ').collect();
     match w[..] {
         ["frr", ..] => 0,
         ["hostname" | "domainname" | "service" | "log" | "password" | "agentx" | "enable" | "banner", ..] => 1,
@@ -155,7 +170,27 @@ impl Tree {
         self.top.is_empty()
     }
 
-    /// Statements that turn `self` into `new`: first what goes, then what comes.
+    pub fn contains(&self, l: &ConfigLine) -> bool {
+        let mut list = &self.top;
+        for (s, head) in l.path.iter() {
+            let Some(i) = list.find(head, Some(*s)) else { return false };
+            list = &list.nodes[i].sub;
+        }
+        list.iter().any(|n| n.line == l.line)
+    }
+
+    /// Is there, within these sections, a statement that is or begins with this one?
+    pub fn has(&self, path: &[String], line: &str) -> bool {
+        let mut list = &self.top;
+        for p in path {
+            let Some(n) = list.iter().find(|n| n.section.is_some() && n.line == *p) else { return false };
+            list = &n.sub;
+        }
+        list.iter().any(|n| n.line.strip_prefix(line).is_some_and(|r| r.is_empty() || r.starts_with(' ')))
+    }
+
+    /// Statements that turn `self` into `new`: first what goes, then what comes. What
+    /// refers to something goes before it and comes after it.
     ///
     /// The host does not know which statements replace each other. With
     /// `replace`, a statement that seems to be replaced (only the last word
@@ -165,6 +200,9 @@ impl Tree {
     pub fn diff(&self, new: &Tree, replace: bool) -> Vec<ConfigLine> {
         let (mut gone, mut come) = (vec![], vec![]);
         differ(&self.top, &new.top, &mut vec![], replace, &mut gone, &mut come);
+        gone.sort_by_cached_key(place);
+        gone.reverse();
+        come.sort_by_cached_key(place);
         gone.append(&mut come);
         gone
     }
@@ -183,7 +221,7 @@ fn write(s: &mut String, n: &Node, depth: usize) {
     }
 }
 
-fn negate(l: &str) -> String {
+pub fn negate(l: &str) -> String {
     l.strip_prefix("no ").map_or_else(|| format!("no {l}"), str::to_string)
 }
 
@@ -306,14 +344,14 @@ exit
         let (a, b) = (Tree::parse(A), Tree::parse("router bgp 1\n neighbor 10.0.0.1 remote-as 3\n address-family ipv4 unicast\n  network 1.0.0.0/8\nexit\nrouter ospf\n network 0.0.0.0/0 area 0\n"));
         assert_eq!(show(a.diff(&b, true)), [
             "router bgp 1 > address-family ipv4 unicast > no network 2.0.0.0/8",
-            "interface eth0 > no mtu 1500",
             "interface eth0 > no ip address 10.0.0.2/24",
+            "interface eth0 > no mtu 1500",
             "no hostname a",
             "router bgp 1 > neighbor 10.0.0.1 remote-as 3",
             "router ospf",
             "router ospf > network 0.0.0.0/0 area 0",
         ]);
-        assert_eq!(show(a.diff(&b, false))[0], "router bgp 1 > no neighbor 10.0.0.1 remote-as 2");
+        assert_eq!(show(a.diff(&b, false))[1], "router bgp 1 > no neighbor 10.0.0.1 remote-as 2");
         assert_eq!(show(Tree::parse("no ip forwarding").diff(&Tree::default(), true)), ["ip forwarding"]);
         assert!(a.diff(&a, true).is_empty());
     }

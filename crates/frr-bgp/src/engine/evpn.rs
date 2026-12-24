@@ -14,7 +14,6 @@ use crate::debug::{self, dbg_log};
 use crate::blob::Blob;
 use crate::config::{implied_instance, EvpnTargets};
 use crate::decision::MacRank;
-use crate::policy::RmCtx;
 use crate::wire::aspath;
 use crate::wire::nlri::{evpn_key, RouteDist};
 use rib_api::{Esi, LocalMac, Mac, MacDest, MacFlags, RemoteMac, SegmentInfo, VniInfo};
@@ -807,7 +806,7 @@ impl Engine {
         }
         self.evpn_withdraw(j, PID_VPN_NETWORK);
         for n in self.insts[j].conf.evpn.networks.clone() {
-            let Some(mut a) = self.local_attrs(j, Family::Evpn, n.prefix, 0, Some(0), &n.route_map, "static") else { continue };
+            let Some(mut a) = self.local_attrs(j, Family::Evpn, n.prefix, Attrs { origin: 0, ..Default::default() }, &n.route_map, "system") else { continue };
             let m = n.router_mac;
             add_communities(&mut a, &[&[ENCAP_VXLAN, [EVPN, 3, m[0], m[1], m[2], m[3], m[4], m[5]]]]);
             let kind = Kind::Prefix { prefix: n.prefix, gateway: Some(n.gateway).filter(|g| !g.is_unspecified()), vni: n.label };
@@ -916,7 +915,7 @@ impl Engine {
                 }
                 a.edit_extra(|x| x.nlri = Blob::new(&base));
                 if let Some(m) = &conf.route_map {
-                    let mut c = RmCtx { prefix: Some(p), family: Some(f), asn: self.insts[i].conf.asn, ..Default::default() };
+                    let mut c = self.copy_ctx(f, p.key().as_ref(), b.peer, &a, self.insts[i].conf.asn);
                     if !self.conf.policies.run(m, &mut a, &mut c) {
                         continue;
                     }

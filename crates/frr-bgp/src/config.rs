@@ -119,11 +119,12 @@ impl PeerAf {
     pub fn encap_allows(&self, srv6: bool) -> bool {
         self.encap_srv6 == self.encap_mpls || self.encap_srv6 == srv6
     }
+    /// Is there an import or export policy for the purposes of RFC 8212?
     pub fn has_in_policy(&self) -> bool {
         self.rmap_in.is_some() || self.plist_in.is_some() || self.flist_in.is_some() || self.dlist_in.is_some()
     }
     pub fn has_out_policy(&self) -> bool {
-        self.rmap_out.is_some() || self.plist_out.is_some() || self.flist_out.is_some() || self.dlist_out.is_some()
+        self.rmap_out.is_some() || self.plist_out.is_some() || self.flist_out.is_some() || self.dlist_out.is_some() || self.unsuppress.is_some()
     }
     fn in_view(&self) -> PeerAf {
         // Everything that decides how received routes are accepted.
@@ -796,6 +797,8 @@ pub struct Tree {
     /// Hash of the start of a filter rule -> where it was put. Rules can have
     /// moved since, but one whose hash is missing is not there.
     rules: std::collections::HashMap<u64, u32>,
+    /// What says who a neighbour is has been removed; see `settle`.
+    lost: bool,
 }
 
 fn hash(s: &str) -> u64 {
@@ -917,6 +920,38 @@ pub const UNKNOWN_CLAUSE: &str = "unknown route-map statement";
 /// Error of a `no` statement that matches nothing.
 pub const NOTHING: &str = "nothing to remove";
 
+/// Neighbours whose AS is not known any more go with all their statements, and so do the
+/// members and listen ranges of a peer group that is gone. As in FRR.
+fn prune(router: &mut Vec<Node>) {
+    loop {
+        let words: Vec<Vec<&str>> = router.iter().map(|n| toks(&n.line)).collect();
+        let has = |name: &str, what: &str| words.iter().any(|w| w.len() > 3 && w[..3] == ["neighbor", name, what]);
+        let exists = |g: &str| words.iter().any(|w| w[..] == ["neighbor", g, "peer-group"]);
+        let known = |name: &str| {
+            let group = words.iter().find_map(|w| match w[..] {
+                ["neighbor", n, "peer-group", g] | ["neighbor", n, "interface", .., "peer-group", g] if n == name => Some(g),
+                _ => None,
+            });
+            match group {
+                Some(g) => exists(g) && (has(name, "remote-as") || has(name, "interface") || has(g, "remote-as")),
+                None if name.parse::<IpAddr>().is_ok() => has(name, "remote-as"),
+                None => exists(name) || has(name, "interface") || words.iter().any(|w| w[..] == ["neighbor", name, "interface"]),
+            }
+        };
+        let lost: Vec<String> = words.iter().filter_map(|w| Some(*w.get(1).filter(|n| w[0] == "neighbor" && !known(n))?)).map(String::from).collect();
+        let ranges: Vec<String> = router.iter().filter(|n| matches!(toks(&n.line)[..], ["bgp", "listen", "range", _, "peer-group", g] if !exists(g))).map(|n| n.line.clone()).collect();
+        if lost.is_empty() && ranges.is_empty() {
+            return;
+        }
+        let gone = |n: &Node| {
+            let l = n.line.strip_prefix("no ").unwrap_or(&n.line);
+            ranges.contains(&n.line) || l.strip_prefix("neighbor ").and_then(|r| r.split(' ').next()).is_some_and(|x| lost.iter().any(|y| y == x))
+        };
+        router.retain(|n| !gone(n));
+        router.iter_mut().for_each(|n| n.sub.retain(|y| !gone(y)));
+    }
+}
+
 impl Tree {
     pub fn parse(text: &str) -> Result<Tree, String> {
         let mut t = Tree::default();
@@ -954,7 +989,16 @@ impl Tree {
             }
             self.statement(&mut path, l).map_err(|e| format!("line {}: {e} for '{l}'", n + 1))?;
         }
+        self.settle();
         Ok(())
+    }
+
+    /// To be called after a series of statements: what depended on something that is gone
+    /// goes too. Not sooner, because the next statement can put another in its place.
+    pub fn settle(&mut self) {
+        if std::mem::take(&mut self.lost) {
+            self.nodes.iter_mut().filter(|n| n.line.starts_with("router bgp")).for_each(|n| prune(&mut n.sub));
+        }
     }
 
     /// Apply one statement inside the given sections. The sections are opened
@@ -1008,6 +1052,14 @@ impl Tree {
             });
             return if self.nodes.len() == before { Err(NOTHING.into()) } else { Ok(()) };
         }
+        let router = path.first().copied().filter(|r| self.nodes[*r].line.starts_with("router bgp"));
+        if let (true, Some(r), ["neighbor", name, ..]) = (neg, router, &t[..]) {
+            // A setting of a neighbour that is not there. It must not be kept.
+            let about = format!("neighbor {name} ");
+            if !self.nodes[r].sub.iter().any(|x| x.line.starts_with(&about)) {
+                return Err(NOTHING.into());
+            }
+        }
         {
             let list = self.at(path);
             let norm = t.join(" ");
@@ -1030,6 +1082,9 @@ impl Tree {
                         let gone = |x: &Node| hit(x) || x.line.starts_with(&format!("no {norm} "));
                         list.retain(|x| !gone(x));
                         list.iter_mut().for_each(|x| x.sub.retain(|y| !gone(y)));
+                    }
+                    if router.is_some() && matches!(t[..], ["neighbor", _] | ["neighbor", _, "remote-as" | "peer-group" | "interface", ..]) {
+                        self.lost = true;
                     }
                 }
                 return Ok(());

@@ -138,6 +138,8 @@ impl Group {
         self.cond_ok
     }
     fn new(p: Params) -> Group {
+        // Hold back until the condition has been looked at.
+        let cond_ok = p.af.advertise.is_none();
         Group {
             p,
             prev: None,
@@ -153,7 +155,7 @@ impl Group {
             default_attr: None,
             default_version: u64::MAX,
             default_next: None,
-            cond_ok: true,
+            cond_ok,
             cond_version: u64::MAX,
             advertised: 0,
             force: HashSet::new(),
@@ -312,17 +314,15 @@ impl View<'_> {
             bw_style: p.bw_style,
             source_vrf: self.insts.get(a.scope as usize).map(|i| i.conf.vrf.as_deref().unwrap_or("default").into()),
             interface: self.peers[e.src as usize].as_ref().and_then(|p| p.iface.clone()),
-            local_route: e.src == LOCAL,
+            no_default_pref: e.src != LOCAL || self.t.best(d).is_some_and(|p| p.path_id == PID_AGGREGATE),
             igp_metric: nh.map_or(0, |n| n.metric),
             ..Default::default()
         };
         c.set_key(self.fam, self.t.key(d));
         c.rpki = c.prefix.map_or(0, |q| self.vrps.validate(&q, aspath::origin_as(&a.as_path)));
         if e.src == LOCAL {
-            c.proto = Some(match self.t.best(d).map(|p| p.path_id) {
-                Some(PID_REDIST) => local::proto_name(self.inst, c.prefix),
-                _ => "static",
-            });
+            // Routes by `network` and aggregates are BGP's own.
+            c.proto = self.t.best(d).filter(|p| p.path_id == PID_REDIST).map(|_| local::proto_name(self.inst, c.prefix));
         }
         c
     }
@@ -335,14 +335,16 @@ impl View<'_> {
         let a = &ent.attrs;
         let af = &p.af;
         let conf = &self.inst.conf;
-        if p.closed {
-            return None;
-        }
         let key = self.t.key(d);
         let src = self.src_kind(e.src);
         if g.default_attr == Some(e.attr) && e.src == LOCAL {
-            // default-originate: only its own route map applies.
+            // default-originate: only its own route map applies, and it is a policy by
+            // itself in the sense of RFC 8212.
             let mut a = a.clone();
+            if p.graceful_shutdown {
+                a.set_communities(a.communities().chain([attr::C_GSHUT]).collect());
+                a.local_pref = 0;
+            }
             if p.kind == PeerKind::Ebgp {
                 self.ebgp_path(p, &mut a, None);
             }
@@ -352,9 +354,11 @@ impl View<'_> {
             }
             return Some(a);
         }
-        if e.src != LOCAL && src.is_none() {
+        if p.closed || e.src != LOCAL && src.is_none() {
             return None;
         }
+        // The order from here on is that of FRR. Everything that looks at attributes the
+        // route map can change comes after it, or else before it where FRR has it so.
         // Between two route server clients nothing is changed or held back.
         let transparent = af.rs_client
             && self.peers.get(e.src as usize).and_then(|x| x.as_ref()).and_then(|x| x.af(x.fam(fam))).is_some_and(|x| x.rs_client);
@@ -368,8 +372,6 @@ impl View<'_> {
                     attr::C_NO_ADVERTISE if !transparent => return None,
                     attr::C_NO_EXPORT if outside && !transparent => return None,
                     attr::C_LOCAL_AS if (outside || p.kind == PeerKind::Confed) && !transparent => return None,
-                    // RFC 9494: only to peers that understand it.
-                    attr::C_LLGR_STALE if !p.llgr => return None,
                     _ => {}
                 }
             }
@@ -398,39 +400,36 @@ impl View<'_> {
         if p.loop_check && aspath::count(&a.as_path, p.remote_as) > 0 {
             return None;
         }
-        if af.soo.is_some_and(|s| a.ecomm.chunks_exact(8).any(|c| c == s)) {
-            return None;
-        }
         // Routes hidden by an aggregate need the unsuppress map, which then
         // takes the place of the outbound route map.
         let mut map = af.rmap_out.as_ref();
-        if let Some(q) = key.prefix(fam) {
-            if self.aggs.iter().any(|x| x.suppresses(&q, a, &p.pol)) {
-                map = Some(af.unsuppress.as_ref()?);
-            }
-            for l in [&af.plist_out, &af.dlist_out].into_iter().flatten() {
-                if !p.pol.prefix_permitted(l, &q) {
-                    return None;
-                }
-            }
-            if p.orf.as_ref().is_some_and(|l| !l.permits(&q)) {
-                return None;
-            }
+        let prefix = key.prefix(fam);
+        if prefix.is_some_and(|q| self.aggs.iter().any(|x| x.suppresses(&q, a, &p.pol))) {
+            map = Some(af.unsuppress.as_ref()?);
+        }
+        if p.orf.as_ref().is_some_and(|l| !prefix.is_some_and(|q| l.permits(&q))) || !p.pol.key_permitted([&af.dlist_out, &af.plist_out], prefix) {
+            return None;
         }
         if let Some(l) = &af.flist_out {
             if !p.pol.as_path_permitted(l, a) {
                 return None;
             }
         }
+        let mut o = a.clone();
+        // While the condition holds, what the advertise map permits goes out as that map
+        // leaves it, and the outbound route map is not asked.
         if let Some(adv) = &af.advertise {
-            let mut t = a.clone();
             let mut c = self.rm_ctx(p, d, e, a);
-            if !g.cond_ok && p.pol.run(&adv.map, &mut t, &mut c) {
-                return None;
+            c.peer = c.src_peer.take();
+            if p.pol.run(&adv.map, &mut o, &mut c) {
+                if !g.cond_ok {
+                    return None;
+                }
+                map = None;
+            } else {
+                o = a.clone();
             }
         }
-
-        let mut o = a.clone();
         o.weight = 0;
         o.flags &= !(attr::F_SELF | attr::F_GRE | attr::F_OWN_SID);
         if outside {
@@ -446,7 +445,7 @@ impl View<'_> {
         let unspecified = o.nexthop.is_unspecified();
         let third_party = p.lan.is_some_and(|l| l.contains_addr(o.nexthop));
         // Next hops of leaked routes live in another VRF.
-        let foreign = matches!(fam, Family::V4Unicast | Family::V6Unicast) && a.scope as usize != self.index;
+        let foreign = matches!(fam, Family::V4Unicast | Family::V6Unicast) && a.scope as usize != self.index && !a.x().chosen_nh;
         let mut own = unspecified
             || a.has(attr::F_SELF)
             || foreign
@@ -456,20 +455,14 @@ impl View<'_> {
         // Route map.
         let mut bw_set = false;
         if let Some(m) = map {
-            let keep_nh = reflect && !p.rr_outbound_policy;
-            let (nh, ex) = (o.nexthop, o.extra.clone());
+            // A reflector filters, but does not change what it reflects, unless allowed to.
+            let mut kept = (reflect && !p.rr_outbound_policy).then(|| o.clone());
             let mut c = self.rm_ctx(p, d, e, a);
-            if !p.pol.run(m, &mut o, &mut c) {
+            if !p.pol.run(m, kept.as_mut().unwrap_or(&mut o), &mut c) {
                 return None;
             }
-            bw_set = c.bw_set;
-            if keep_nh {
-                o.nexthop = nh;
-                let ll = ex.as_ref().and_then(|x| x.nh_ll);
-                if o.x().nh_ll != ll {
-                    o.edit_extra(|x| x.nh_ll = ll);
-                }
-            } else {
+            if kept.is_none() {
+                bw_set = c.bw_set;
                 match c.nh_mode {
                     NhMode::Default => {}
                     NhMode::Explicit => own = false,
@@ -477,6 +470,14 @@ impl View<'_> {
                     NhMode::Unchanged => own = unspecified,
                 }
             }
+        }
+        // The route map may have added these.
+        if af.soo.is_some_and(|s| o.ecomm.chunks_exact(8).any(|c| c == s)) {
+            return None;
+        }
+        // RFC 9494: only to peers that understand it.
+        if !p.llgr && o.has_community(attr::C_LLGR_STALE) {
+            return None;
         }
         // A next hop the peer cannot parse is replaced as well, and one that
         // is not valid beyond its link.
@@ -500,6 +501,9 @@ impl View<'_> {
             }
         }
         // AS path.
+        if ebgp {
+            self.replace_as(p, &mut o, af);
+        }
         if p.reject_as_sets && aspath::has_set(&o.as_path) {
             // RFC 9774: advertise a consistent brief aggregate instead.
             if e.src == LOCAL && aspath::count(&o.as_path, p.remote_as) > 0 {
@@ -634,8 +638,8 @@ impl View<'_> {
         // Local-only values must not split otherwise equal updates.
         o.scope = 0;
         let x = o.x();
-        if (x.tag, x.table, x.color, x.distance) != (0, 0, 0, 0) {
-            o.edit_extra(|x| (x.tag, x.table, x.color, x.distance) = (0, 0, 0, 0));
+        if (x.tag, x.table, x.color, x.distance, x.chosen_nh) != (0, 0, 0, 0, false) {
+            o.edit_extra(|x| (x.tag, x.table, x.color, x.distance, x.chosen_nh) = (0, 0, 0, 0, false));
         }
         if outside {
             o.local_pref = 0;
@@ -696,9 +700,10 @@ impl View<'_> {
         Some(v)
     }
 
-    fn ebgp_path(&self, p: &Params, o: &mut Attrs, af: Option<&PeerAf>) {
-        let mut path = aspath::strip_confed(&o.as_path);
-        if let Some(af) = af {
+    /// `remove-private-AS` and `as-override`.
+    fn replace_as(&self, p: &Params, o: &mut Attrs, af: &PeerAf) {
+        if af.remove_private || af.as_override {
+            let mut path = aspath::strip_confed(&o.as_path);
             if af.remove_private && (af.remove_private_all || aspath::all_asns(&path).all(aspath::is_private)) {
                 path = aspath::map(&path, |x| {
                     if !aspath::is_private(x) || x == p.remote_as {
@@ -713,6 +718,13 @@ impl View<'_> {
             if af.as_override {
                 path = aspath::map(&path, |x| Some(if x == p.remote_as { p.local_as } else { x }));
             }
+            o.as_path = Blob::new(&path);
+        }
+    }
+
+    fn ebgp_path(&self, p: &Params, o: &mut Attrs, af: Option<&PeerAf>) {
+        let mut path = aspath::strip_confed(&o.as_path);
+        if let Some(af) = af {
             if af.rs_client || af.as_unchanged && !path.is_empty() {
                 o.as_path = Blob::new(&path);
                 return;
@@ -1162,7 +1174,7 @@ impl Engine {
             key: String::new(),
             pol: self.conf.policies.clone(),
             kind: p.kind,
-            closed: ebgp && conf.ebgp_requires_policy && !af.has_out_policy() && f != Family::Evpn,
+            closed: ebgp && !p.conf.oad && conf.ebgp_requires_policy && !af.has_out_policy(),
             af: out_af,
             local_as,
             also_as,
@@ -1300,6 +1312,12 @@ impl Engine {
             dead.push(std::mem::replace(g, Group::new(g.p.clone())));
             false
         });
+        if dead.iter().any(|g| g.default_attr.is_some()) {
+            // Perhaps there only for the default route that was made for this group.
+            let zero = if f.afi_safi().0 == 1 { IpAddr::V4(Ipv4Addr::UNSPECIFIED) } else { IpAddr::V6(Ipv6Addr::UNSPECIFIED) };
+            let d = Prefix::new(zero, 0).and_then(|z| tab.t.find(z.key().as_ref()));
+            tab.reap.extend(d);
+        }
         for g in dead {
             self.release_group(g);
         }
@@ -1581,9 +1599,10 @@ impl Engine {
         let first = *pol.route_maps.get(map)?.keys().next()?;
         let mut best: Option<(u32, Attrs)> = None;
         for d in tab.t.iter() {
-            for p in tab.t.paths(d) {
+            for p in tab.t.paths(d).iter().filter(|p| p.flags & P_FILTERED == 0) {
                 let mut a = base.clone();
-                let mut c = RmCtx { view: Some(self.store.get(p.attr).attrs.clone()), local_route: p.peer == LOCAL, ..Default::default() };
+                // The default route is ours, whatever it depends on.
+                let mut c = RmCtx { view: Some(self.store.get(p.attr).attrs.clone()), local_route: true, no_default_pref: p.peer != LOCAL, ..Default::default() };
                 c.set_key(f, tab.t.key(d));
                 if !pol.run(map, &mut a, &mut c) {
                     continue;
@@ -1658,13 +1677,13 @@ impl Engine {
                         continue;
                     }
                     g.cond_version = *version;
-                    let exists = t.iter().any(|d| {
-                        t.best(d).is_some_and(|b| {
-                            let mut a = self.store.get(b.attr).attrs.clone();
-                            let mut c = RmCtx::default();
-                            c.set_key(f, t.key(d));
-                            pol.run(&adv.cond, &mut a, &mut c)
-                        })
+                    let mut left = t.iter().flat_map(|d| t.paths(d).iter().map(move |b| (d, b))).filter(|x| x.1.flags & P_FILTERED == 0);
+                    let exists = left.any(|(d, b)| {
+                        let mut a = self.store.get(b.attr).attrs.clone();
+                        let peer = self.peers.get(b.peer as usize).and_then(|p| p.as_ref());
+                        let mut c = RmCtx { peer: peer.map(|p| p.names.clone()), no_default_pref: b.peer != LOCAL, ..Default::default() };
+                        c.set_key(f, t.key(d));
+                        pol.run(&adv.cond, &mut a, &mut c)
                     });
                     let ok = exists == adv.exist;
                     if ok != g.cond_ok {

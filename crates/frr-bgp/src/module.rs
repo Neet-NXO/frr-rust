@@ -130,6 +130,7 @@ fn apply(t: &mut Tree, lines: &[(usize, &ConfigLine)], out: &mut [Result<(), Cmd
         }
     }
     if bad.is_none() {
+        new.settle();
         match new.compile() {
             Ok((_, w)) if w.is_empty() => {
                 *t = new;
@@ -155,7 +156,7 @@ fn nothing(t: &Tree, l: &ConfigLine) -> CmdError {
     match set(&mut new, &positive).map(|()| new.compile()) {
         Ok(Ok((_, w))) if !w.is_empty() => CmdError::Unknown,
         Ok(Err(e)) if e.contains(UNKNOWN_CLAUSE) => CmdError::Unknown,
-        _ => CmdError::Failed("there is no such configuration".into()),
+        _ => module_api::absent("there is no such configuration"),
     }
 }
 

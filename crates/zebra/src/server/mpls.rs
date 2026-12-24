@@ -108,7 +108,7 @@ impl Server {
             let n = self.conf.lsps.len();
             self.conf.lsps.retain(|k, _| !(k.0 == input && gw.is_none_or(|g| g == k.1)));
             if n == self.conf.lsps.len() {
-                return Err("no such LSP".into());
+                return Err(CmdError::Absent("no such LSP"));
             }
         }
         if !self.conf.lsps.keys().any(|k| k.0 == input) {

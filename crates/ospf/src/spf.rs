@@ -417,7 +417,7 @@ impl Engine {
         for a in &order {
             self.intra(*a, &mut table);
         }
-        let ranges = self.active_ranges(&table);
+        let ranges = self.active_ranges(&table, None);
         let mut asbrs: BTreeMap<u32, Vec<RouterPath>> = BTreeMap::new();
         for a in self.areas.values() {
             for (r, p) in &a.spf.routers {
@@ -597,14 +597,20 @@ impl Engine {
         }
     }
 
-    /// Configured ranges that contain something, with the cost to advertise.
-    fn active_ranges(&self, table: &BTreeMap<Prefix, Route>) -> BTreeMap<(u32, Prefix), u32> {
+    /// Configured ranges that contain something, with the cost to advertise. What the lists
+    /// of the areas do not let pass to `to`, or else to any area, does not count. For
+    /// OSPFv3 it does, as in FRR.
+    pub(crate) fn active_ranges(&self, table: &BTreeMap<Prefix, Route>, to: Option<u32>) -> BTreeMap<(u32, Prefix), u32> {
         let mut out: BTreeMap<(u32, Prefix), u32> = BTreeMap::new();
         if !self.abr || self.areas.values().all(|a| a.conf.ranges.is_empty()) {
             return out;
         }
         for (p, r) in table.iter().filter(|(_, r)| r.kind == Kind::Intra) {
             let Some(rp) = self.range_of(r.area, p) else { continue };
+            let passes = |t: u32| t != r.area && self.crosses(r.kind, r.area, t, p);
+            if !self.v3 && !to.map_or_else(|| self.areas.keys().any(|t| passes(*t)), passes) {
+                continue;
+            }
             let c = out.entry((r.area, rp)).or_insert(r.cost);
             *c = if self.conf.rfc1583 { (*c).min(r.cost) } else { (*c).max(r.cost) };
         }

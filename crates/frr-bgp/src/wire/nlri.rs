@@ -94,7 +94,7 @@ impl Family {
     pub fn flowspec(self) -> bool {
         matches!(self, V4Flowspec | V6Flowspec | V4VpnFlowspec | V6VpnFlowspec)
     }
-    fn max_plen(self) -> u8 {
+    pub fn max_plen(self) -> u8 {
         if self.afi_safi().0 == 1 { 32 } else { 128 }
     }
 }
@@ -289,6 +289,20 @@ pub fn evpn_key(raw: &[u8]) -> Box<[u8]> {
         _ => k.extend_from_slice(b),
     }
     k.into()
+}
+
+/// The host of a MAC/IP route or the prefix of a prefix route, from its key.
+pub fn evpn_prefix(k: &[u8]) -> Option<Prefix> {
+    let addr = |b: &[u8]| match b.len() {
+        4 => Some(IpAddr::from(<[u8; 4]>::try_from(b).unwrap())),
+        16 => Some(IpAddr::from(<[u8; 16]>::try_from(b).unwrap())),
+        _ => None,
+    };
+    match k.first()? {
+        2 => addr(k.get(21..)?).map(Prefix::host),
+        5 => Prefix::new(addr(k.get(14..)?)?, *k.get(13)?),
+        _ => None,
+    }
 }
 
 /// Parse a run of NLRI. `None` = malformed.

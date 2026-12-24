@@ -76,12 +76,16 @@ impl std::fmt::Debug for ThreadStart {
     }
 }
 
+const NO_ADDRESS: &str = "no such address";
+
 /// Why a command was not carried out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CmdError {
     /// Not a command of this crate.
     Unknown,
     Failed(String),
+    /// There is nothing to take away.
+    Absent(&'static str),
 }
 
 impl std::fmt::Display for CmdError {
@@ -89,6 +93,7 @@ impl std::fmt::Display for CmdError {
         match self {
             CmdError::Unknown => f.write_str("unknown command"),
             CmdError::Failed(e) => f.write_str(e),
+            CmdError::Absent(e) => f.write_str(e),
         }
     }
 }
@@ -1768,6 +1773,13 @@ impl Server {
                 let t: u32 = t.parse().ok().filter(|t| !matches!(t, 0 | 253..=255)).ok_or("invalid table")?;
                 self.add_vrf_conf(name, Some(t))
             }
+            ["vrf", name, "no", "table", ..] => {
+                if self.net.by_name(name).is_some() {
+                    return Err(CmdError::Absent("the table goes together with the VRF"));
+                }
+                self.conf.vrfs.remove(*name);
+                Ok(())
+            }
             ["vrf", name, "vni", n, ..] => {
                 let n: u32 = n.parse().ok().filter(|n| (1..1 << 24).contains(n)).ok_or("invalid VNI")?;
                 if self.conf.l3vnis.iter().any(|(v, o)| *o == n && v != name) {
@@ -1830,7 +1842,7 @@ impl Server {
                     let hit = (&o.vrf, o.table, o.prefix) == (&r.vrf, r.table, r.prefix) && (any || (o.gateway, &o.ifname, o.blackhole) == (r.gateway, &r.ifname, r.blackhole));
                     !hit
                 });
-                if n == self.conf.statics.len() { Err("no such route".into()) } else { Ok(()) }
+                if n == self.conf.statics.len() { Err(CmdError::Absent("no such route")) } else { Ok(()) }
             }
             ["fpm", "address", a, rest @ ..] => {
                 let port = match rest {
@@ -2022,8 +2034,15 @@ impl Server {
                 c.mpls = Some(true);
                 Ok(())
             }
-            ["mpls", "disable"] | ["no", "mpls", ..] => {
+            ["mpls", "disable"] => {
                 c.mpls = Some(false);
+                Ok(())
+            }
+            ["no", "mpls", ..] => {
+                // Unlike FRR do not go on accepting labels because of what is not configured.
+                if c.mpls.take() == Some(true) {
+                    let _ = sysctl(&format!("net/mpls/conf/{name}/input"), false);
+                }
                 Ok(())
             }
             ["evpn", "mh", "es-id", n] => match (evpn::parse_esi(n), n.parse::<u32>()) {
@@ -2116,8 +2135,8 @@ impl Server {
                 s.applied.remove(&a);
                 // Also deletes addresses that were not configured here.
                 match index.map(|i| net::del_addr(ctl, i, a)) {
-                    Some(Err(e)) if !known || e.errno != libc::EADDRNOTAVAIL => Err(e.to_string()),
-                    None if !known => Err("no such address".into()),
+                    Some(Err(e)) if e.errno != libc::EADDRNOTAVAIL => Err(e.to_string()),
+                    Some(Err(_)) | None if !known => Err(NO_ADDRESS.into()),
                     _ => Ok(()),
                 }
             }),
@@ -2131,7 +2150,7 @@ impl Server {
         if r.is_err() && !was_there {
             self.conf.ifs.remove(&name);
         }
-        r.map_err(CmdError::Failed)
+        r.map_err(|e| if e == NO_ADDRESS { CmdError::Absent(NO_ADDRESS) } else { CmdError::Failed(e) })
     }
 
     fn sync_fpm(&mut self) {

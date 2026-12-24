@@ -4,11 +4,13 @@
 //! A module is either in this process (`core`, and modules made for tests) or
 //! in one of its own, which the main process starts and which then connects.
 
-use crate::grammar::Grammar;
+use crate::gone::{self, Gone};
+use crate::grammar::{Grammar, Match};
 use crate::remote::{Conn, End, Op, Remote};
 use crate::tree::{self, Tree};
 use module_api::rib_api::wire;
 use module_api::*;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -115,6 +117,8 @@ pub struct Processes {
 pub struct Report {
     /// Index of the statement and what is wrong with it.
     pub errors: Vec<(usize, String)>,
+    /// `no` statements that found nothing to take away, and what is not there.
+    pub absent: Vec<(usize, String)>,
 }
 
 pub struct Host {
@@ -133,6 +137,8 @@ pub struct Host {
     /// Settings that the processes have.
     log: Mutex<String>,
     snmp: Mutex<String>,
+    /// Sections that have been removed.
+    gone: Mutex<Gone>,
 }
 
 pub struct ModuleInfo {
@@ -169,6 +175,7 @@ impl Host {
             order: Mutex::default(),
             tx: Mutex::new(tx),
             confirm: Mutex::default(),
+            gone: Mutex::default(),
             run_dir: processes.as_ref().map(|p| p.run_dir.clone()),
             arrived: Condvar::new(),
             log: Mutex::default(),
@@ -734,16 +741,46 @@ impl Host {
 
     /// Apply statements. One that no module knows in its section is tried in the
     /// enclosing ones, because `exit` may be left out.
+    ///
+    /// Sections can be removed before what is in them. That is gone too then: another
+    /// `no` for it has nothing left to do, and must not bring the section back.
     pub fn configure(&self, lines: &[ConfigLine]) -> Report {
+        // Not known to the lock: `running` takes it.
+        let idle = gone::idle(lines, || self.running());
         let _o = lock(&self.order);
         let mut errors: Vec<(usize, String)> = vec![];
-        let mut todo: Vec<(usize, ConfigLine)> = lines.iter().cloned().enumerate().collect();
+        let mut absent: Vec<(usize, String)> = vec![];
+        // The section that a statement was meant for and that does not exist any more.
+        let mut lost: HashMap<usize, Arc<str>> = HashMap::new();
+        let mut todo: Vec<(usize, ConfigLine)> = vec![];
+        for (n, l) in lines.iter().enumerate().filter(|(n, _)| !idle.contains(n)) {
+            let mut l = l.clone();
+            let mut g = lock(&self.gone);
+            if let Some(d) = g.depth(&l) {
+                let (no, w) = l.words();
+                let head = l.path[d].1.clone();
+                if matches!(self.grammar.resolve(l.section(), &w, no), Match::Complete(..)) {
+                    if !no {
+                        errors.push((n, format!("'{head}' has been removed")));
+                    }
+                    continue;
+                }
+                // For a section further out: `exit` was left out.
+                l.path = l.path[..d].into();
+                lost.insert(n, head);
+            }
+            g.note(&l);
+            todo.push((n, l));
+        }
+        let begun: Vec<usize> = todo.iter().map(|t| t.0).collect();
         let mut unknown = vec![];
         // Including those whose end has been seen but not dealt with.
         let down: Vec<bool> = self.slots.iter().map(|s| lock(&s.state).live.as_ref().is_none_or(|l| l.remote.as_ref().is_some_and(|r| r.has_ended()))).collect();
         while !todo.is_empty() {
             let batch: Vec<ConfigLine> = todo.iter().map(|t| t.1.clone()).collect();
             let mut known = vec![false; batch.len()];
+            let mut done = vec![false; batch.len()];
+            let mut nothing: Vec<Option<String>> = vec![None; batch.len()];
             for (i, s) in self.slots.iter().enumerate() {
                 let live = lock(&s.state).live.clone();
                 let Some(live) = live.filter(|_| !down[i]) else { continue };
@@ -751,8 +788,11 @@ impl Host {
                     Ok(r) => {
                         for (n, r) in r.into_iter().enumerate().take(batch.len()) {
                             known[n] |= r != Err(CmdError::Unknown);
-                            if let Err(CmdError::Failed(e)) = r {
-                                errors.push((todo[n].0, e));
+                            match r {
+                                Ok(()) => done[n] = true,
+                                Err(CmdError::Absent(e)) if batch[n].words().0 => nothing[n] = Some(e),
+                                Err(CmdError::Failed(e) | CmdError::Absent(e)) => errors.push((todo[n].0, e)),
+                                Err(CmdError::Unknown) => {}
                             }
                         }
                     }
@@ -763,8 +803,16 @@ impl Host {
                     }
                 }
             }
+            // One of several modules may have had it.
+            absent.extend(nothing.into_iter().enumerate().filter(|(n, _)| !done[*n]).filter_map(|(n, e)| Some((todo[n].0, e?))));
             todo = todo.into_iter().zip(known).filter(|t| !t.1).map(|t| t.0).collect();
             todo.retain_mut(|(n, l)| {
+                if let (true, Some(head)) = (l.path.is_empty(), lost.get(n)) {
+                    if !l.words().0 {
+                        errors.push((*n, format!("'{head}' has been removed")));
+                    }
+                    return false;
+                }
                 if l.path.is_empty() {
                     // Perhaps a module that is down knows it.
                     let down: Vec<_> = self.slots.iter().zip(&down).filter(|s| *s.1).map(|s| s.0.module.name()).collect();
@@ -776,6 +824,9 @@ impl Host {
                 l.path = l.path[..l.path.len() - 1].into();
                 true
             });
+        }
+        for n in begun.into_iter().filter(|n| errors.iter().any(|e| e.0 == *n)) {
+            lock(&self.gone).forget(&lines[n]);
         }
         // One that failed just now does not get them again.
         for (s, _) in self.slots.iter().zip(&down).filter(|s| *s.1) {
@@ -795,7 +846,8 @@ impl Host {
         // Several modules can have the same complaint.
         errors.sort();
         errors.dedup();
-        Report { errors }
+        absent.retain(|a| !errors.iter().any(|e| e.0 == a.0));
+        Report { errors, absent }
     }
 
     /// Make this the configuration. Returns what could not be done.
@@ -803,16 +855,26 @@ impl Host {
         // Again each time: the new configuration can be what turns encryption on.
         let new = || Tree::parse(&crate::password::keep_encrypted(text, &self.core_config()));
         let mut problems = vec![];
+        // A setting that is either on or off has no third state: with `no X` for X, there
+        // is a `no X` afterwards. Then neither is wanted, and it stays off.
+        let mut issued: HashSet<ConfigLine> = HashSet::new();
+        let difference = |issued: &HashSet<ConfigLine>, replace| {
+            let new = new();
+            let mut lines = self.running().diff(&new, replace);
+            lines.retain(|l| !issued.contains(&ConfigLine { line: tree::negate(&l.line), ..l.clone() }) || new.contains(l));
+            lines
+        };
         for round in 0..3 {
-            let lines = self.running().diff(&new(), round == 0);
+            let lines = difference(&issued, round == 0);
             if lines.is_empty() {
                 return vec![];
             }
+            issued.extend(lines.iter().cloned());
             let r = self.configure(&lines);
             // In the last round there is no further chance to get it right.
             problems = r.errors.into_iter().map(|(n, e)| format!("'{}': {e}", lines[n].line)).collect();
         }
-        let left = self.running().diff(&new(), false);
+        let left = difference(&issued, false);
         if left.is_empty() {
             return vec![];
         }
