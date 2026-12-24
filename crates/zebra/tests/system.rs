@@ -2501,7 +2501,7 @@ fn have_nft() -> bool {
 /// Rules that change packets, and one that looks at the ECN bits.
 #[test]
 fn policy_routing_that_changes_packets() {
-    if !isolate() || !have_nft() {
+    if !isolate() || !have_nft() || !can(module_api::kernel::Feature::Filters) {
         return;
     }
     let (r, g1, g2, z, h) = two_ways();

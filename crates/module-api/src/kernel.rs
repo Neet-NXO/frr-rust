@@ -71,7 +71,7 @@ impl Feature {
             Feature::RulePorts => "policy routing by protocol and port (Linux 4.17)",
             Feature::Sources => "IPv6 routes by source (CONFIG_IPV6_SUBTREES)",
             Feature::Resilient => "resilient next hop groups (Linux 5.13)",
-            Feature::Filters => "changing packets with nftables (Linux 3.14)",
+            Feature::Filters => "changing packets with nftables (Linux 4.5)",
         }
     }
 }

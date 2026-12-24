@@ -22,12 +22,17 @@ pub struct Filters {
 /// Those that follow from the state of the server.
 pub const TABLES: [&str; 4] = ["inet frr_evpn", "bridge frr_evpn", "inet frr_flowspec", "inet frr_pbr"];
 
+/// The line that an error message is about, from 0.
+fn error_line(error: &str) -> Option<usize> {
+    error.split_once("stdin:")?.1.split(':').next()?.parse::<usize>().ok()?.checked_sub(1)
+}
+
 /// The rule that an error message is about: its line in the text, from 0.
 fn culprit(text: &str, error: &str) -> Option<usize> {
-    let n: usize = error.split_once("stdin:")?.1.split(':').next()?.parse().ok()?;
+    let n = error_line(error)?;
     // Not the beginning or end of a chain.
     let whole = |l: &str| !l.trim().is_empty() && l.matches('{').count() == l.matches('}').count() && !l.contains("type filter") && !l.contains("table ");
-    text.lines().nth(n.checked_sub(1)?).filter(|l| whole(l)).map(|_| n - 1)
+    text.lines().nth(n).filter(|l| whole(l)).map(|_| n)
 }
 
 /// `old`: what is there now, as far as known. Older kernels cannot do all that rules can
@@ -35,11 +40,25 @@ fn culprit(text: &str, error: &str) -> Option<usize> {
 fn apply(names: &[&str], tables: &str, old: &str) -> io::Result<Option<String>> {
     let mut left = tables.to_string();
     let mut refused = None;
+    let mut there = None;
+    if tables.contains("limit rate over ") && !knows_over() {
+        let why = "the kernel cannot drop what is over a rate limit (Linux 4.5 can)";
+        crate::log!("packet filters: {why}; such limits have no effect");
+        refused = Some(why.to_string());
+        left = left.lines().filter(|l| !l.contains("limit rate over ")).flat_map(|l| [l, "\n"]).collect();
+    }
     for _ in 0..100 {
-        let text = replacement(names, &left, old);
+        let text = replacement(names, &left, old, there.as_deref());
         let Err(e) = run(&text) else { return Ok(refused) };
         let error = e.to_string();
-        let Some(n) = culprit(&text, &error) else { return Err(e) };
+        let Some(n) = culprit(&text, &error) else {
+            // Older kernels do not delete what the same transaction has created.
+            if there.is_none() && error_line(&error).and_then(|n| text.lines().nth(n)).is_some_and(|l| l.starts_with("delete table ")) {
+                there = Some(list());
+                continue;
+            }
+            return Err(e);
+        };
         let bad = text.lines().nth(n).unwrap_or("").trim();
         crate::log!("packet filters: the kernel refuses a rule, which has no effect: {bad} ({error})");
         refused.get_or_insert(format!("the kernel refuses a rule: {error}"));
@@ -50,10 +69,34 @@ fn apply(names: &[&str], tables: &str, old: &str) -> io::Result<Option<String>> 
     Err(io::Error::other("too many rules that the kernel does not know"))
 }
 
-fn replacement(names: &[&str], tables: &str, old: &str) -> String {
+/// Kernels before 4.5 overlook the `over` in a rate limit, and so would drop what is
+/// within the limit.
+fn knows_over() -> bool {
+    static KNOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KNOWS.get_or_init(|| {
+        let table = "table inet frr_probe";
+        if run(&format!("{table} {{\n chain c {{\n  limit rate over 1000/second drop\n }}\n}}\n")).is_err() {
+            return true; // Then it refuses such rules.
+        }
+        let back = Command::new("nft").args(["list", "table", "inet", "frr_probe"]).output();
+        let _ = run(&format!("delete {table}\n"));
+        back.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("limit rate over"))
+    })
+}
+
+fn list() -> String {
+    Command::new("nft").args(["list", "tables"]).output().map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// `there`: which tables exist, if that is known for sure.
+fn replacement(names: &[&str], tables: &str, old: &str, there: Option<&str>) -> String {
     // Declaring a table first makes it safe to delete it. All of this is one
     // transaction.
     let mut text = String::new();
+    if let Some(there) = there {
+        names.iter().filter(|t| there.lines().any(|l| l.strip_prefix("table ") == Some(**t))).for_each(|t| text += &format!("delete table {t}\n"));
+        return text + tables;
+    }
     // Not all kernels know all families, so leave the others alone.
     for t in names.iter().filter(|t| tables.contains(*t) || old.contains(*t)) {
         text += &format!("table {t}\ndelete table {t}\n");
@@ -96,7 +139,7 @@ impl Filters {
             let (start, names, done) = (self.on_start.clone(), self.names, self.done.take());
             let t = std::thread::Builder::new().name("filters".into()).spawn(move || {
                 (start.0)();
-                let mut old = Command::new("nft").args(["list", "tables"]).output().map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).into_owned());
+                let mut old = list();
                 while let Ok(mut t) = rx.recv() {
                     while let Ok(newer) = rx.try_recv() {
                         t = newer;
@@ -151,5 +194,13 @@ mod tests {
         let at = |n: u32| culprit(t, &format!("/dev/stdin:{n}:3-9: Error: Could not process rule: Operation not supported"));
         assert_eq!([at(1), at(3), at(4), at(5), at(6), at(9)], [None, None, Some(3), Some(4), None, None]);
         assert_eq!(culprit(t, "nft failed"), None);
+    }
+
+    #[test]
+    fn tables_that_exist() {
+        let names = ["inet a", "inet b", "bridge a"];
+        let new = "table inet a {\n}\n";
+        assert_eq!(replacement(&names, new, "table bridge a {", None), "table inet a\ndelete table inet a\ntable bridge a\ndelete table bridge a\ntable inet a {\n}\n");
+        assert_eq!(replacement(&names, new, "", Some("table inet b\ntable inet ab\n")), "delete table inet b\ntable inet a {\n}\n");
     }
 }
