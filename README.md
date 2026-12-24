@@ -34,7 +34,7 @@ Not shown: 1 made by others (`kernel` instead of a protocol shows them)
 
 - 需要接入第三方 ZAPI 程序，或必须与原版守护进程混用在同一台机器上
 - 依赖[尚未实现的 FRR 命令](docs/frr-differences.md#尚未实现)，例如弹性下一跳组、按源地址选路、PIM 的 MLAG
-- Linux 以外的系统；内核需要 5.3 以上
+- Linux 以外的系统；内核需要 3.10 以上，旧内核缺少的功能见 [内核版本](docs/kernels.md)
 
 ## 从 C 换成 Rust 解决了什么
 

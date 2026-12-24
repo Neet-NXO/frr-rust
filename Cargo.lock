@@ -1128,7 +1128,6 @@ dependencies = [
  "etherparse",
  "fastrand",
  "filter",
- "getrandom",
  "hmac",
  "libc",
  "md-5",

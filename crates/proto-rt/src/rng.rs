@@ -10,8 +10,11 @@ impl Rng {
         Rng(fastrand::Rng::with_seed(seed))
     }
     pub fn from_system() -> Rng {
-        // Without the kernel's there are still time and thread.
-        Rng(getrandom::u64().map_or_else(|_| fastrand::Rng::new(), fastrand::Rng::with_seed))
+        // The standard library's keys are from the kernel, and it does not wait for them:
+        // at boot, kernels before 5.6 can take minutes until they call them random enough,
+        // and nobody would talk to the neighbors.
+        use std::hash::{BuildHasher, RandomState};
+        Rng::new(RandomState::new().hash_one(0u8))
     }
     pub fn u32(&mut self) -> u32 {
         self.0.u32(..)
