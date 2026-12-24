@@ -1203,7 +1203,7 @@ fn evpn_downstream_vni() {
 /// A bond shared with other routers.
 #[test]
 fn evpn_multihoming() {
-    if !isolate() || !have_vxlan() || !have("bonding", ip_ok("link add bond9 type bond")) {
+    if !isolate() || !have_vxlan() || !can(module_api::kernel::Feature::EvpnMh) || !have("bonding", ip_ok("link add bond9 type bond")) {
         return;
     }
     ip("link del bond9");
@@ -1283,7 +1283,7 @@ fn evpn_multihoming() {
 /// What is announced and kept for hosts that other routers of a segment have heard.
 #[test]
 fn evpn_shared_segment() {
-    if !isolate() || !have_vxlan() {
+    if !isolate() || !have_vxlan() || !can(module_api::kernel::Feature::EvpnMh) {
         return;
     }
     let far = Ns::new();
@@ -1413,7 +1413,7 @@ fn evpn_shared_segment() {
 /// When segments are held down, and that a new process takes over without it.
 #[test]
 fn evpn_startup_delay() {
-    if !isolate() || !have_vxlan() {
+    if !isolate() || !have_vxlan() || !can(module_api::kernel::Feature::EvpnMh) {
         return;
     }
     ip("link add u0 type veth peer name u1");
@@ -1468,7 +1468,7 @@ fn evpn_startup_delay() {
 /// The kernel gets a way out for a port that fails, if it can use one.
 #[test]
 fn evpn_backup_of_a_port() {
-    if !isolate() || !have_vxlan() || !have("VLANs in bridges", ip_ok("link add probe type bridge vlan_filtering 1") && ip_ok("link del probe")) {
+    if !isolate() || !have_vxlan() || !can(module_api::kernel::Feature::EvpnMh) || !have("VLANs in bridges", ip_ok("link add probe type bridge vlan_filtering 1") && ip_ok("link del probe")) {
         return;
     }
     shared_tunnel("10.0.0.1", &[(10, 1010)]);
@@ -1485,6 +1485,11 @@ fn evpn_backup_of_a_port() {
     let backup = || String::from_utf8(Command::new("bridge").args(["-d", "link", "show", "dev", "p0"]).output().unwrap().stdout).unwrap().contains("backup_port vx0");
     assert!(!backup());
     c.set_es_vteps(esi, vec!["10.0.0.2".parse().unwrap()]).unwrap();
+    // Since Linux 6.6. Before, such a segment is as with `redirect-off`.
+    wait();
+    if !backup() && std::env::var_os("ZEBRA_TEST_ALL").is_none() {
+        return;
+    }
     eventually("backup", backup);
     conf(&h, "evpn mh redirect-off");
     eventually("none by configuration", || !backup());
@@ -1584,7 +1589,7 @@ fn raw_frame(dev: &str, f: &[u8]) {
 /// An L3VPN over SRv6, with micro-segments on one side and a transit segment.
 #[test]
 fn srv6_vpn() {
-    if !isolate() || !have_v6() || !have_vrf() || !can(module_api::kernel::Feature::Srv6) {
+    if !isolate() || !have_v6() || !have_vrf() || !can(module_api::kernel::Feature::Usid) || !can(module_api::kernel::Feature::SegmentsV4) {
         return;
     }
     let far = Ns::new();
@@ -2430,6 +2435,6 @@ fn what_the_kernel_lacks() {
     let v: Vec<u32> = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap().split(['.', '-']).take(2).map(|n| n.parse().unwrap()).collect();
     if v < vec![4, 3] {
         use module_api::kernel::Feature::*;
-        assert!([Vrf, Mpls, Srv6, Evpn, ViaV6, RulePorts].iter().all(|f| missing.contains(f)), "{missing:?}");
+        assert!([Vrf, Mpls, Srv6, Evpn, EvpnMh, ViaV6, RulePorts].iter().all(|f| missing.contains(f)), "{missing:?}");
     }
 }

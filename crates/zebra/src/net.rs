@@ -38,6 +38,7 @@ const IFLA_VXLAN_LOCAL: u16 = 4;
 const IFLA_VXLAN_COLLECT_METADATA: u16 = 25;
 const IFLA_VXLAN_PORT: u16 = 15;
 const IFLA_VXLAN_LOCAL6: u16 = 17;
+const IFA_F_NODAD: u32 = 0x02;
 const IFA_F_DADFAILED: u32 = 0x08;
 const IFA_F_NOPREFIXROUTE: u32 = 0x200;
 const IFA_F_PERMANENT: u32 = 0x80;
@@ -781,6 +782,17 @@ pub fn add_addr(s: &mut NlSock, index: u32, c: Cidr, o: &AddrOptions) -> R {
         if let (IpAddr::V4(a), true, None) = (c.addr, c.len < 31, o.peer) {
             m.ip(libc::IFA_BROADCAST, IpAddr::V4((u32::from(a) | u32::MAX >> c.len).into()));
         }
+    })
+}
+/// Give an interface back an address that it has lost.
+pub fn restore_addr(s: &mut NlSock, index: u32, a: &Addr) -> R {
+    let flags = a.flags & (IFA_F_NODAD | IFA_F_NOPREFIXROUTE);
+    let mut b = nl::ifaddrmsg(a.cidr.addr.is_ipv6(), a.cidr.len, index);
+    b[2] = flags as u8;
+    s.request(libc::RTM_NEWADDR, nl::NLM_F_CREATE | nl::NLM_F_REPLACE, &b, |m| {
+        m.ip(libc::IFA_LOCAL, a.cidr.addr);
+        m.ip(libc::IFA_ADDRESS, a.peer.unwrap_or(a.cidr.addr));
+        m.u32(libc::IFA_FLAGS as u16, flags);
     })
 }
 pub fn del_addr(s: &mut NlSock, index: u32, c: Cidr) -> R {

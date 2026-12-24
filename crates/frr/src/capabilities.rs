@@ -32,7 +32,7 @@ const fn rule(needs: &'static [Feature], sections: &'static [Section], words: &'
 }
 
 const RULES: &[Rule] = {
-    use Feature::{Evpn, Mpls, RulePorts, Srv6, ViaV6, Vrf};
+    use Feature::{Evpn, EvpnMh, Mpls, RulePorts, SegmentsV4, Srv6, Usid, ViaV6, Vrf};
     use Section::*;
     &[
         // `vrf default` is always there, see `hits`.
@@ -80,6 +80,13 @@ const RULES: &[Rule] = {
         rule(&[Srv6], &[BgpAf], "neighbor * encapsulation-srv6"),
         rule(&[Srv6], &[BgpAf], "neighbor * encapsulation-srv6-relax"),
         rule(&[Srv6], &[Exec], ".. srv6"),
+        rule(&[Usid], &[Srv6Locator], "behavior usid"),
+        rule(&[Usid], &[Srv6Locator], "format usid-f3216"),
+        rule(&[Usid], &[Srv6Locator], "format usid-f4816"),
+        rule(&[SegmentsV4], &[Srv6Sids], "sid .. uDT4"),
+        rule(&[SegmentsV4], &[Srv6Sids], "sid .. uDT46"),
+        rule(&[SegmentsV4], &[Bgp], "sid vpn per-vrf"),
+        rule(&[SegmentsV4], &[BgpAf], "sid .. dt46"),
 
         rule(&[Evpn], &[Section::Vrf, BgpAf], "vni"),
         rule(&[Evpn], &[Top], "vni"),
@@ -91,6 +98,11 @@ const RULES: &[Rule] = {
         rule(&[Evpn], &[BgpAf], "dup-addr-detection"),
         rule(&[Evpn], &[BgpAf], "flooding"),
         rule(&[Evpn], &[BgpAf], "mac-vrf"),
+        // The more special ones first, for the reason that is given.
+        rule(&[EvpnMh], &[Top, Interface], "evpn mh"),
+        rule(&[EvpnMh], &[Exec], "show evpn es"),
+        rule(&[EvpnMh], &[Exec], "show evpn es-evi"),
+        rule(&[EvpnMh], &[Exec], "show evpn l2-nh"),
         rule(&[Evpn], &[Exec], "show evpn"),
         rule(&[Evpn], &[Exec], "clear evpn"),
         rule(&[Evpn], &[Exec], "show bgp l2vpn evpn vni"),

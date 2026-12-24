@@ -51,13 +51,13 @@ fn mpls(c: &Caps) -> bool {
 
 /// A local segment on the loopback interface, which has to be there for encapsulation
 /// to be of use.
-fn srv6(s: &mut NlSock) -> bool {
+fn srv6(s: &mut NlSock, a: nl::Seg6Action, micro: bool) -> Result<(), i32> {
     let b = nl::rtmsg(true, 128, libc::RT_TABLE_MAIN as u32, crate::rib::RTPROT_ZEBRA, 0, libc::RTN_UNICAST, 0);
-    s.request(libc::RTM_NEWROUTE, nl::NLM_F_CREATE, &b, |m| {
+    s.request(libc::RTM_NEWROUTE, nl::NLM_F_CREATE | nl::NLM_F_REPLACE, &b, |m| {
         m.ip(libc::RTA_DST, Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into());
         m.u32(libc::RTA_OIF, 1);
-        nl::put_seg6_local(m, &nl::Seg6Action::End, None, false);
-    }).is_ok()
+        nl::put_seg6_local(m, &a, micro.then_some((32, 16)), false);
+    }).map_err(|e| e.errno)
 }
 
 /// Is an entry still marked as learned elsewhere after the kernel has it?
@@ -83,11 +83,18 @@ fn try_all() -> io::Result<Vec<Feature>> {
     let mut s = NlSock::open(&[], 1 << 16)?;
     net::set_up(&mut s, 1, true).map_err(|e| io::Error::from_raw_os_error(e.errno))?;
     let caps = Caps::find(&mut s);
+    let segments = caps.encap && srv6(&mut s, nl::Seg6Action::End, false).is_ok();
+    let evpn = learned_elsewhere(&mut s);
     let has = [
         (Feature::Vrf, module("vrf") && rules_can(&mut s) || vrf(&mut s)),
         (Feature::Mpls, mpls(&caps)),
-        (Feature::Srv6, caps.encap && srv6(&mut s)),
-        (Feature::Evpn, learned_elsewhere(&mut s)),
+        (Feature::Srv6, segments),
+        (Feature::Usid, segments && srv6(&mut s, nl::Seg6Action::End, true).is_ok()),
+        // Known, if it only misses the VRF or the guarantee that there is one for a table.
+        (Feature::SegmentsV4, segments && !matches!(srv6(&mut s, nl::Seg6Action::EndDt46(4242), false), Err(libc::EINVAL | libc::EOPNOTSUPP))),
+        (Feature::Evpn, evpn),
+        // What is needed besides came one version after these.
+        (Feature::EvpnMh, evpn && caps.bridge_groups),
         (Feature::ViaV6, caps.via6),
         (Feature::RulePorts, rule_ports(&mut s)),
     ];

@@ -461,7 +461,8 @@ struct Server {
     own: Owners,
     pool: LabelPool,
     /// Interfaces that are shut down only because a protocol wants it.
-    held_down: HashSet<u32>,
+    /// With their IPv6 addresses, which the kernel deletes then.
+    held_down: BTreeMap<u32, Vec<Addr>>,
     /// Static label switched paths as last set.
     lsps: BTreeMap<u32, Vec<NextHop>>,
     /// The kernel accepts labels below this.
@@ -542,7 +543,7 @@ impl Server {
             net: Net::default(), net_dirty: true, conf: Config::default(), ifs: HashMap::new(), vrf_gone: HashMap::new(), speeds: HashMap::new(),
             rib: Rib::new(range), connected: HashSet::new(), statics: Default::default(), routing: Default::default(),
             foreign: HashMap::new(), foreign_nh: HashMap::new(), touched: vec![],
-            clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), held_down: HashSet::new(), lsps: BTreeMap::new(), label_room: 0, holds: BTreeMap::new(), evpn: Default::default(), srv6: Default::default(), pbr: Default::default(), ra: Default::default(), no_mpls: false, handle: h2, tap, export: None, filters_dirty: false, filters, sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
+            clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), held_down: BTreeMap::new(), lsps: BTreeMap::new(), label_room: 0, holds: BTreeMap::new(), evpn: Default::default(), srv6: Default::default(), pbr: Default::default(), ra: Default::default(), no_mpls: false, handle: h2, tap, export: None, filters_dirty: false, filters, sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
             resync_at: None, foreign_audit_at: None, retry_at: None, retry_delay: RETRY, sweep_at: None,
             old_range: 1 - range, since_trim: 0,
         };
@@ -951,13 +952,24 @@ impl Server {
             return;
         };
         let (name, up) = (l.name.clone(), l.up());
-        let mut r = if self.held_down.contains(&i) { Ok(()) } else { net::set_protodown(&mut self.ctl, i, down, self.conf.protodown_bit.unwrap_or(PROTODOWN_BIT)) };
+        let held = if down { None } else { self.held_down.remove(&i) };
+        let mut r = if held.is_some() || self.held_down.contains_key(&i) { Ok(()) } else { net::set_protodown(&mut self.ctl, i, down, self.conf.protodown_bit.unwrap_or(PROTODOWN_BIT)) };
         if down && r.as_ref().is_err_and(|e| e.errno == libc::EOPNOTSUPP) {
             // Few drivers know this state. Shut the others down instead. A previous process
             // can have done that.
-            self.held_down.insert(i);
+            if !self.held_down.contains_key(&i) {
+                let lost = self.net.addrs(i).iter().filter(|a| matches!(a.cidr.addr, IpAddr::V6(x) if x.segments()[0] & 0xffc0 != 0xfe80) && !a.dynamic());
+                self.held_down.insert(i, lost.copied().collect());
+            }
             r = net::set_up(&mut self.ctl, i, false);
-        } else if !down && (self.held_down.remove(&i) || !up && r.as_ref().is_err_and(|e| e.errno == libc::EOPNOTSUPP)) && self.conf.ifs.get(&name).is_none_or(|c| c.up != Some(false)) {
+        } else if let (false, Some(lost)) = (down, held) {
+            if self.conf.ifs.get(&name).is_none_or(|c| c.up != Some(false)) {
+                r = net::set_up(&mut self.ctl, i, true);
+                for a in lost {
+                    let _ = net::restore_addr(&mut self.ctl, i, &a);
+                }
+            }
+        } else if !down && (!up && r.as_ref().is_err_and(|e| e.errno == libc::EOPNOTSUPP)) && self.conf.ifs.get(&name).is_none_or(|c| c.up != Some(false)) {
             r = net::set_up(&mut self.ctl, i, true);
         }
         if let Err(e) = r.or_else(|e| if !down && e.errno == libc::EOPNOTSUPP { Ok(()) } else { Err(e) }) {
@@ -1465,7 +1477,7 @@ impl Server {
             let (Some(l), Some(c)) = (net.by_name(name), self.conf.ifs.get_mut(name)) else { continue };
             let new = Seen { up: l.up(), mtu: l.mtu, mac: l.mac.clone(), alias: l.alias.clone(), master: l.master };
             if let Some(old) = s.seen.replace(new.clone()) {
-                if old.up != new.up && !self.held_down.contains(&l.index) && c.up.is_some_and(|u| u != new.up) {
+                if old.up != new.up && !self.held_down.contains_key(&l.index) && c.up.is_some_and(|u| u != new.up) {
                     crate::log!("{name}: set {} on the system", if new.up { "up" } else { "down" });
                     c.up = Some(new.up);
                 }
@@ -1713,7 +1725,7 @@ impl Server {
             if let Some(m) = c.mtu.filter(|m| *m != l.mtu) {
                 attempt(s, name, &format!("set MTU {m}"), || set_mtu(ctl, i, m));
             }
-            if let Some(up) = c.up.filter(|u| *u != l.up() && !self.held_down.contains(&i)) {
+            if let Some(up) = c.up.filter(|u| *u != l.up() && !self.held_down.contains_key(&i)) {
                 let what = if up { "bring up" } else { "shut down" };
                 if attempt(s, name, what, || set_up(ctl, i, up)) {
                     continue;

@@ -17,7 +17,7 @@ dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
 root=$dir/root
 mkdir -p "$root"/{bin,proc,sys,dev,tmp,run,etc,mods}
 cp "$(command -v busybox)" "$root/bin/"
-for b in sh mount cat sleep insmod poweroff mkdir ls ln grep ping kill sed head uname; do ln -s busybox "$root/bin/$b"; done
+for b in sh rm cp mv tr touch cut wc timeout mount cat sleep insmod poweroff mkdir ls ln grep ping kill sed head uname; do ln -s busybox "$root/bin/$b"; done
 cp "$(command -v ip)" "$(command -v bridge)" "$(command -v nft)" "$prog" ${VMTEST_EXTRA:-} "$root/bin/"
 for f in "$root"/bin/{ip,bridge,nft} "$root/bin/$(basename "$prog")" $(for x in ${VMTEST_EXTRA:-}; do echo "$root/bin/$(basename "$x")"; done); do
     (ldd "$f" || true) 2>/dev/null | (grep -o '/[^ ]*' || true) | while read -r l; do mkdir -p "$root$(dirname "$l")"; [ -e "$root$l" ] || cp -L "$l" "$root$l"; done
@@ -25,7 +25,7 @@ done
 # A module without its compression: Ubuntu has .ko.zst, Debian .ko.xz.
 ko() { case $1 in *.zst) zstd -qdc "$1" ;; *.xz) xz -dc "$1" ;; *) cat "$1" ;; esac; }
 n=100
-for m in dummy veth vrf bonding 8021q macvlan bridge vxlan mpls_router mpls_iptunnel nft_meta_bridge nft_reject_bridge nft_limit nft_ct nft_fib_inet; do
+for m in dummy veth vrf bonding 8021q macvlan bridge vxlan mpls_router mpls_iptunnel nft_counter nft_log nft_reject_inet nft_meta_bridge nft_reject_bridge nft_limit nft_ct nft_fib_inet; do
     for f in $(modprobe -d "$modroot" -S "$ver" --show-depends $m | awk '$1=="insmod"{print $2}'); do
         b=$(basename "$f"); b=${b%.ko*}.ko
         ls "$root/mods" | grep -q -- "-$b\$" && continue
@@ -33,10 +33,13 @@ for m in dummy veth vrf bonding 8021q macvlan bridge vxlan mpls_router mpls_iptu
         ko "$f" >"$root/mods/$n-$b"
     done
 done
+# The applets of busybox would take precedence in its shell.
+[ ! -e "$root/bin/bash" ] || ln -sf bash "$root/bin/sh"
 cat >"$root/init" <<EOF
 #!/bin/sh
 export PATH=/bin $([ -n "${VMTEST_PARTIAL:-}" ] || echo ZEBRA_TEST_ALL=1) FRR_TEST_LACKS=${FRR_TEST_LACKS:-} RUST_BACKTRACE=1 ZEBRA_TEST_SEED=${ZEBRA_TEST_SEED:-12345} ${ZEBRA_TEST_IPC:+ZEBRA_TEST_IPC=1}
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+mkdir -p /run/netns /var; ln -s /run /var/run
 ln -s /proc/self/fd/0 /dev/stdin
 for m in /mods/*; do insmod \$m; done
 $(basename "$prog") $(printf '%q ' "$@") && echo VMTEST-OK

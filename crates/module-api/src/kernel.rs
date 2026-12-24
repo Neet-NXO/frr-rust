@@ -16,8 +16,14 @@ pub enum Feature {
     Mpls,
     /// Routes that add segment lists, and local segments.
     Srv6,
+    /// Local segments that shift micro-segments out.
+    Usid,
+    /// Local segments that decapsulate IPv4 packets.
+    SegmentsV4,
     /// Bridges and neighbor tables that take over what the control plane has learned.
     Evpn,
+    /// Bonds that several routers of an EVPN share.
+    EvpnMh,
     /// IPv4 routes through IPv6 neighbors.
     ViaV6,
     /// Policy routing rules that match protocols and ports.
@@ -25,14 +31,18 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 6] = [Feature::Vrf, Feature::Mpls, Feature::Srv6, Feature::Evpn, Feature::ViaV6, Feature::RulePorts];
+    pub const ALL: [Feature; 9] =
+        [Feature::Vrf, Feature::Mpls, Feature::Srv6, Feature::Usid, Feature::SegmentsV4, Feature::Evpn, Feature::EvpnMh, Feature::ViaV6, Feature::RulePorts];
 
     pub fn name(self) -> &'static str {
         match self {
             Feature::Vrf => "vrf",
             Feature::Mpls => "mpls",
             Feature::Srv6 => "srv6",
+            Feature::Usid => "usid",
+            Feature::SegmentsV4 => "segments-v4",
             Feature::Evpn => "evpn",
+            Feature::EvpnMh => "evpn-mh",
             Feature::ViaV6 => "via6",
             Feature::RulePorts => "rule-ports",
         }
@@ -44,6 +54,9 @@ impl Feature {
             Feature::Vrf => "VRFs (Linux 4.8)",
             Feature::Mpls => "MPLS (Linux 4.3, modules mpls_router and mpls_iptunnel)",
             Feature::Srv6 => "SRv6 (Linux 4.14)",
+            Feature::Usid => "SRv6 micro-segments (Linux 6.1)",
+            Feature::SegmentsV4 => "SRv6 segments for IPv4 in VRFs (Linux 5.14)",
+            Feature::EvpnMh => "EVPN multihoming (Linux 5.9)",
             Feature::Evpn => "EVPN with VXLAN (Linux 4.18)",
             Feature::ViaV6 => "IPv4 routes through IPv6 neighbors (Linux 5.2)",
             Feature::RulePorts => "policy routing by protocol and port (Linux 4.17)",

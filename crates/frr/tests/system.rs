@@ -106,14 +106,16 @@ exit
             .lines()
             .any(|l| l.contains("10.0.0.2") && l.contains(" up"))
     };
-    let ldp = || a.show("show mpls ldp neighbor").contains("OPERATIONAL");
+    // Without labels in the kernel there is no LDP either.
+    let labels = !a.show("show version").contains("MPLS (");
+    let ldp = || !labels || a.show("show mpls ldp neighbor").contains("OPERATIONAL");
     let route = || a.ns.sh("ip route show 2.2.2.2").contains("eth0");
     eventually("everything up", 40, || bfd() && ldp() && route());
     assert!(a.show("show ip route rip").contains("2.2.2.2/32"));
-    assert!(a.show("show mpls ldp binding").contains("2.2.2.2/32"));
+    assert!(!labels || a.show("show mpls ldp binding").contains("2.2.2.2/32"));
     for (syntax, part) in [
         ("show ip rip", "2.2.2.2/32"),
-        ("show running-config", "discovery transport-address 1.1.1.1"),
+        ("show running-config", if labels { "discovery transport-address 1.1.1.1" } else { "router rip" }),
         ("show running-config", " timers basic 5 15 10"),
     ] {
         assert!(a.show(syntax).contains(part), "{}", a.show(syntax));

@@ -50,8 +50,8 @@ impl Caps {
     pub fn find(s: &mut NlSock) -> Caps {
         let objects = !matches!(crate::net::dump_nexthops(s), Err(e) if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL)));
         let gw = [&(libc::AF_INET6 as u16).to_ne_bytes()[..], &[0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]].concat();
-        // Not to be created, so a kernel that knows what is meant finds nothing.
-        let r = s.request(nl::RTM_NEWNEXTHOP, 0, &nl::nhmsg(libc::AF_INET as u8, 0, 0), |m| {
+        // Only to be replaced, so a kernel that knows what is meant finds nothing.
+        let r = s.request(nl::RTM_NEWNEXTHOP, nl::NLM_F_REPLACE, &nl::nhmsg(libc::AF_INET as u8, 0, 0), |m| {
             m.u32(nl::NHA_ID, 0xfeed_f00d);
             m.attr(nl::NHA_FDB, &[]);
             m.attr(nl::NHA_GATEWAY, &[192, 0, 2, 253]);
