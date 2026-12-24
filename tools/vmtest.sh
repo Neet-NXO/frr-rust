@@ -25,7 +25,11 @@ done
 # A module without its compression: Ubuntu has .ko.zst, Debian .ko.xz.
 ko() { case $1 in *.zst) zstd -qdc "$1" ;; *.xz) xz -dc "$1" ;; *) cat "$1" ;; esac; }
 n=100
-for m in dummy veth vrf bonding 8021q macvlan bridge vxlan mpls_router mpls_iptunnel nft_counter nft_log nft_reject_inet nft_meta_bridge nft_reject_bridge nft_limit nft_ct nft_fib_inet; do
+# Nobody loads modules there when they are needed. What nftables needs for sets, for
+# example, has had several names.
+for m in dummy veth vrf bonding 8021q macvlan bridge vxlan mpls_router mpls_iptunnel nft_counter nft_log nft_reject_inet nft_meta_bridge nft_reject_bridge nft_limit nft_ct nft_fib_inet \
+    nf_tables_ipv4 nf_tables_ipv6 nf_tables_inet nf_tables_bridge nf_tables_set nft_set_hash nft_set_rbtree nft_set_bitmap nft_hash nft_rbtree nft_meta nft_exthdr \
+    nft_chain_route_ipv4 nft_chain_route_ipv6; do
     for f in $(modprobe -d "$modroot" -S "$ver" --show-depends $m | awk '$1=="insmod"{print $2}'); do
         b=$(basename "$f"); b=${b%.ko*}.ko
         ls "$root/mods" | grep -q -- "-$b\$" && continue
