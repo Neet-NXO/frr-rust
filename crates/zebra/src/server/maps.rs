@@ -5,8 +5,8 @@ use super::*;
 use ::filter::Filters;
 
 impl Server {
-    /// Prefix lists and route maps have changed.
-    pub(super) fn set_routing_filters(&mut self, f: Filters) {
+    /// Prefix lists and route maps are different from now on.
+    pub(super) fn use_routing_filters(&mut self, f: Filters) {
         self.routing = f;
         self.statics.import = true;
         self.sync_maps();
@@ -105,12 +105,14 @@ impl Server {
         Ok(())
     }
 
-    /// `ip import-table N [distance D] [route-map NAME]`
+    /// `ip import-table N [mrib] [distance D] [route-map NAME]`
     pub(super) fn configure_import(&mut self, on: bool, v6: bool, w: &[&str]) -> Result<(), CmdError> {
         let table = w[0].parse::<u32>().ok().filter(|t| (1..253).contains(t)).ok_or("the table must be from 1 to 252")?;
         self.statics.import = true;
+        let multicast = w.get(1) == Some(&"mrib");
+        let w = &w[multicast as usize..];
         if !on {
-            return self.conf.imports.remove(&(v6, table)).map(|_| ()).ok_or("this table is not imported".into());
+            return self.conf.imports.remove(&(v6, table, multicast)).map(|_| ()).ok_or("this table is not imported".into());
         }
         let mut i = Import { distance: DISTANCE_IMPORT, map: None };
         for o in w[1..].chunks(2) {
@@ -120,7 +122,7 @@ impl Server {
                 _ => return Err(CmdError::Unknown),
             }
         }
-        self.conf.imports.insert((v6, table), i);
+        self.conf.imports.insert((v6, table, multicast), i);
         Ok(())
     }
 

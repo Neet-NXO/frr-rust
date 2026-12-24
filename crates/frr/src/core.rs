@@ -49,6 +49,9 @@ const COMMANDS: &[Command] = {
         Command::config(Top, "log timestamp precision (0-6)", "Digits after the second"),
         Command::config(Top, "agentx [SOCKET]", "Show the protocols to SNMP, through the agent at a socket (default /var/agentx/master) or at tcp:ADDRESS:PORT"),
         Command::config(Top, "log commands", "Log all commands"),
+        Command::config(Top, "log unique-id", "Write a number that tells which message it is, whatever is filled in"),
+        Command::config(Top, "log error-category", "Only `no log error-category`: there are no categories here"),
+        Command::config(Top, "log monitor [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", "Does nothing, as in FRR; see `show logging` and `log file`"),
         Command::config(Top, "service integrated-vtysh-config", "One configuration file (always the case)"),
         Command::config(Top, "service password-encryption", "Do not keep passwords of the command line readable"),
         Command::config(Top, "service advanced-vty", "Telnet users may do everything at once, unless there is an `enable password`"),
@@ -111,7 +114,7 @@ fn key(vty: bool, w: &[&str]) -> Option<usize> {
         ["frr", "version" | "defaults", ..] | ["enable", "password", ..] => 2,
         ["service", ..] | ["banner", "motd", ..] => 2,
         ["log", "timestamp", "precision", ..] => 3,
-        ["log", "stdout" | "syslog" | "file" | "facility" | "record-priority" | "record-severity" | "immediate-mode" | "filtered-file" | "commands", ..] => 2,
+        ["log", "stdout" | "syslog" | "file" | "facility" | "record-priority" | "record-severity" | "immediate-mode" | "filtered-file" | "commands" | "unique-id" | "error-category" | "monitor", ..] => 2,
         ["log", "daemon", _, "file", ..] => 4,
         ["log", "filter-text", _, ..] => w.len(),
         ["line", "vty"] | ["allow-reserved-ranges"] => w.len(),
@@ -152,6 +155,7 @@ fn targets(lines: &[(bool, String)]) -> Result<Targets, String> {
             }
             ["log", "filter-text", ..] => t.filters.push(l.split_once("filter-text ").map_or("", |x| x.1).into()),
             ["log", "record-priority" | "record-severity"] => t.priority = true,
+            ["log", "unique-id"] => t.unique_id = true,
             ["log", "timestamp", "precision", n] => t.precision = n.parse().ok().filter(|n| *n <= 6).ok_or("precision is 0 to 6")?,
             ["log", "facility", f] => {
                 t.facility = match f {
@@ -198,6 +202,16 @@ impl Running {
             if !crate::hostname::valid(n) {
                 return Err("a host name has letters, digits, '-', '_' and '.', and at most 64 of them".into());
             }
+        }
+        match w[..] {
+            ["log", "error-category"] if !no => return Err("messages have no category here; see `log unique-id`".into()),
+            // Old configurations have it. FRR takes it without an effect, too.
+            ["log", "monitor", ..] if !no => {
+                level(w.get(2))?;
+                warn!("`log monitor` does nothing; see `show logging` and `log file`");
+                return Ok(());
+            }
+            _ => {}
         }
         let at = lines.iter().position(same);
         // Only this one means something when negated.
@@ -332,6 +346,12 @@ mod tests {
         assert_eq!(show("show ip prefix-list P").unwrap(), "ip prefix-list P seq 5 permit any\n");
         assert_eq!(show("show ipv6 prefix-list").unwrap(), "");
         assert_eq!(show("show route-map M").unwrap(), "route-map M permit 1\n set tag 5\nexit\n");
+        assert!(c("log monitor\nlog monitor errors\nno log error-category\nno log unique-id\nno log monitor").iter().all(|r| r.is_ok()));
+        assert!(c("log monitor loud\nlog error-category").iter().all(|r| matches!(r, Err(CmdError::Failed(_)))));
+        assert!(!r.running_config().contains("log "));
+        assert!(c("log unique-id")[0].is_ok() && r.running_config().starts_with("log unique-id\n"));
+        assert!(targets(&[(false, "log unique-id".into())]).unwrap().unique_id);
+        c("no log unique-id");
         assert_eq!(c("log syslog warnings\nlog stdout loud")[1], Err("unknown level 'loud'".into()));
     }
 

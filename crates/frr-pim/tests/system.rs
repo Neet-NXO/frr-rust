@@ -408,6 +408,24 @@ fn small_things() {
     assert!(!s.contains("STATIC"), "{s}");
 }
 
+/// `ip import-table N mrib`: the way to an RP is another one for multicast.
+#[test]
+fn multicast_routes_from_a_table() {
+    if !ready() {
+        return;
+    }
+    let l = line();
+    let r = Router::start(O, &l.ns[1], &format!("{}router pim\n rp 10.255.0.1\nexit\n", if_conf(false, "")));
+    let way = |table: &str| r.show("show ip pim nexthop").lines().find(|l| l.contains(table)).map_or(String::new(), String::from);
+    eventually("followed", 20, || way("URIB").contains("10.0.12.1"));
+    l.ns[1].sh("ip route add 10.255.0.0/24 via 10.0.23.3 table 100");
+    r.conf("ip import-table 100 mrib\n");
+    eventually("for multicast", 20, || way("MRIB").contains("10.0.23.3"));
+    assert!(way("URIB").contains("10.0.12.1"));
+    l.ns[1].sh("ip route del 10.255.0.0/24 table 100");
+    eventually("no longer", 20, || way("MRIB").is_empty());
+}
+
 /// A neighbor is gone when BFD says so, and only what the filters permit can be joined.
 #[test]
 fn bfd_and_filters() {
@@ -444,6 +462,127 @@ fn bfd_and_filters() {
     r3.conf("interface e1\n no ip igmp route-map M\n ip igmp access-list A\n");
     r3.show("clear ip igmp interfaces");
     eventually("the access-list permits another", 40, || groups() == [3]);
+}
+
+/// `ip mroute PREFIX GATEWAY bfd`: only while the gateway answers.
+#[test]
+fn static_route_with_bfd() {
+    if !ready() {
+        return;
+    }
+    let l = line();
+    // Unicast leads to R1.
+    let r = Router::start(O, &l.ns[1], &format!("{}interface e0\n ip igmp static-group 232.1.1.1 10.0.1.2\nexit\nip mroute 10.0.1.0/24 10.0.23.3 bfd profile fast\n", if_conf(false, "")));
+    let Router::Ours(h) = &r else { unreachable!() };
+    let bfd = MockBfd::new();
+    let _provided = h.services.provide::<dyn Bfd>(Arc::new(bfd.clone()));
+    let gw: IpAddr = "10.0.23.3".parse().unwrap();
+    eventually("there is a session", 20, || bfd.sessions().iter().any(|(k, p)| k.peer == gw && k.ifindex != 0 && k.local == Some("10.0.23.2".parse().unwrap()) && p.profile.as_deref() == Some("fast")));
+    let used = || r.show("show ip pim nexthop-lookup 10.0.1.2 232.1.1.1");
+    eventually("the unicast route is in use", 10, || used().contains("10.0.12.1"));
+    bfd.set(gw, SessionState::Up);
+    eventually("the static route is in use", 5, || used().contains("10.0.23.3"));
+    bfd.set(gw, SessionState::Down);
+    eventually("it no longer is", 5, || used().contains("10.0.12.1"));
+    bfd.set(gw, SessionState::Up);
+    eventually("it is again", 5, || used().contains("10.0.23.3"));
+    r.conf("no ip mroute 10.0.1.0/24 10.0.23.3 bfd profile fast\n");
+    eventually("the session is gone", 5, || bfd.sessions().is_empty());
+    assert!(!r.show("show running-config").contains("mroute") && used().contains("10.0.12.1"));
+}
+
+/// The daemon of an MLAG pair, for both routers at once: it passes on what one has for the
+/// other. Ends when dropped.
+struct Clagd {
+    stop: Arc<AtomicBool>,
+    t: Option<JoinHandle<()>>,
+}
+impl Clagd {
+    fn start() -> Clagd {
+        use frr_pim::mlag::*;
+        use prost::Message;
+        use std::io::{Read, Write};
+        let _ = std::fs::remove_file(SOCKET);
+        let l = std::os::unix::net::UnixListener::bind(SOCKET).unwrap();
+        l.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let end = stop.clone();
+        let t = std::thread::spawn(move || {
+            let mut conns: Vec<(std::os::unix::net::UnixStream, Vec<u8>)> = vec![];
+            // Early messages wait for the second router.
+            let mut kept: Vec<(usize, Vec<u8>)> = vec![];
+            while !end.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = l.accept() {
+                    s.set_nonblocking(true).unwrap();
+                    let role = conns.len() as i32 + 1;
+                    s.write_all(&frame(Kind::PeerFrr, PeerFrr { state: 2 }.encode_to_vec())).unwrap();
+                    s.write_all(&frame(Kind::Status, Status { peerlink: "peerlink".into(), role, peer: 1 }.encode_to_vec())).unwrap();
+                    conns.push((s, vec![]));
+                }
+                for (i, (s, input)) in conns.iter_mut().enumerate() {
+                    let mut b = [0; 4096];
+                    if let Ok(n) = s.read(&mut b) {
+                        input.extend_from_slice(&b[..n]);
+                    }
+                    while let Some(h) = unframe(input).unwrap() {
+                        if matches!(h.kind(), Kind::MrouteAdd | Kind::MrouteDel) {
+                            kept.push((1 - i, frame(h.kind(), h.data)));
+                        }
+                    }
+                }
+                if conns.len() == 2 {
+                    kept.drain(..).for_each(|(to, m)| drop(conns[to].0.write_all(&m)));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = std::fs::remove_file(SOCKET);
+        });
+        Clagd { stop, t: Some(t) }
+    }
+}
+impl Drop for Clagd {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.t.take().unwrap().join();
+    }
+}
+
+/// Two routers with the same links to hosts and to the source.
+#[test]
+fn mlag_pair() {
+    if !ready() {
+        return;
+    }
+    let (s, h, a, b) = (Ns::new("s"), Ns::new("h"), Ns::new("a"), Ns::new("b"));
+    let _up = switch("w1", &[(&s, "eth0", "10.0.1.9/24"), (&a, "e0", "10.0.1.1/24"), (&b, "e0", "10.0.1.2/24")]);
+    let _down = switch("w2", &[(&h, "eth0", "10.0.3.9/24"), (&a, "e1", "10.0.3.1/24"), (&b, "e1", "10.0.3.2/24")]);
+    let daemon = Clagd::start();
+    let conf = format!("{}interface e1\n ip pim active-active\nexit\n", if_conf(false, "").replace(" ip pim \n", " ip pim\n"));
+    let start = |n: &Ns| Router::start(O, n, &conf);
+    let ra = start(&a);
+    eventually("the first is connected", 20, || ra.show("show ip pim mlag summary").contains("MLAG role: PRIMARY"));
+    let rb = start(&b);
+    eventually("the second is connected", 20, || rb.show("show ip pim mlag summary").contains("MLAG role: SECONDARY"));
+    let snd = sender(&s, "eth0", "10.0.1.9", "232.1.1.1");
+    let rcv = receiver(&h, "eth0", "232.1.1.1", Some("10.0.1.9"));
+    let all = [&ra, &rb];
+    flows("MLAG", &rcv, &all, false);
+    let once = |what: &str| {
+        std::thread::sleep(Duration::from_secs(2));
+        let (x, y) = (snd.count(), rcv.count());
+        std::thread::sleep(Duration::from_secs(4));
+        let (sent, got) = (snd.count() - x, rcv.count() - y);
+        assert!(sent.abs_diff(got) <= 2, "{what}: sent {sent}, received {got}\n{}{}", ra.show("show ip pim mlag upstream"), rb.show("show ip pim mlag upstream"));
+    };
+    once("with the daemon");
+    // Both have it, only the first one forwards: the kernel of the other drops the packets.
+    let df = |r: &Router| r.show("show ip pim mlag upstream json");
+    assert!(df(&ra).contains("\"df\":true") && df(&ra).contains("\"peer\"") && df(&rb).contains("\"df\":false"), "{}{}", df(&ra), df(&rb));
+    // Without a daemon the designated router forwards.
+    drop(daemon);
+    eventually("the daemon is gone", 20, || [&ra, &rb].iter().all(|r| r.show("show ip pim mlag summary").contains("daemon connection: down")));
+    once("without the daemon");
+    assert!(!df(&ra).contains("232.1.1.1") && ra.show("show ip pim mlag summary").contains("mlagd: 1"));
 }
 
 /// A switch: `ports` are (namespace, interface, addresses), connected to p0, p1 and so on.

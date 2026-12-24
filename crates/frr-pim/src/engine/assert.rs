@@ -36,18 +36,20 @@ impl Engine {
         let empty = Star::default();
         let st = e.star.as_deref().unwrap_or(&empty);
         let rpf_rp = e.rpf.set();
-        let star = st.e.join_set() | st.e.include & (self.dr_set | st.e.asserts.iter().filter(|a| a.won).fold(0, |s, a| s | bit(a.vif)));
+        // Who forwards to the links of an MLAG pair is decided between the two.
+        let dr = self.dr_set | self.mlag.shared;
+        let star = st.e.join_set() | st.e.include & (dr | st.e.asserts.iter().filter(|a| a.won).fold(0, |s, a| s | bit(a.vif)));
         let Some(s) = s else {
             let metric = Metric { rpt: true, pref: e.rpf.distance as u32, metric: e.rpf.metric };
-            return Conditions { could: star & !rpf_rp, tracking: star | if st.e.joined { rpf_rp } else { 0 }, metric };
+            return Conditions { could: star & !rpf_rp & !st.mute, tracking: star | if st.e.joined { rpf_rp } else { 0 }, metric };
         };
         let old = e.sources.get(&s).map(|x| x.rpf).unwrap_or_default();
-        let rpf = self.rpf(s, g, &old);
+        let rpf = self.way(s, g, &old);
         let no = Sg::default();
         let x = e.sources.get(&s).map_or(&no, |b| &**b);
-        let own = x.e.join_set() | x.e.include & (self.dr_set | x.e.asserts.iter().filter(|a| a.won).fold(0, |s, a| s | bit(a.vif)));
+        let own = x.e.join_set() | x.e.include & (dr | x.e.asserts.iter().filter(|a| a.won).fold(0, |s, a| s | bit(a.vif)));
         let wanted = (star & !x.rpt_set() & !(x.exclude & self.dr_set)) & !(st.e.losers() & !rpf_rp) | own;
-        let could = if x.spt || e.kind != Kind::Asm || rpf.connected { wanted & !rpf.set() } else { 0 };
+        let could = if x.spt || e.kind != Kind::Asm || rpf.connected { wanted & !rpf.set() & !x.mute } else { 0 };
         let mut tracking = wanted;
         if x.e.joined {
             tracking |= rpf.set();

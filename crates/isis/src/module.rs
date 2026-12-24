@@ -458,8 +458,10 @@ impl Proc {
 
     fn set_bfd(&mut self, b: Option<Arc<dyn Bfd>>) {
         let h = self.handle.clone();
-        self.bfd.service(if self.fabric { "openfabric" } else { "isis" }, b, move |k| {
-            let _ = h.post(move |p: &mut Proc, now| p.bfd_down(k, now));
+        self.bfd.service(if self.fabric { "openfabric" } else { "isis" }, b, move |k, up| {
+            if !up {
+                let _ = h.post(move |p: &mut Proc, now| p.bfd_down(k, now));
+            }
         });
     }
 

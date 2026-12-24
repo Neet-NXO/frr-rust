@@ -39,6 +39,8 @@ pub struct Pool {
     pub(super) chunks: Vec<(u32, u32)>,
     /// Ranges that we asked for by number: first and size.
     pub(super) reserved: HashMap<u32, u32>,
+    /// `mpls label bind`: labels for labeled unicast routes of the default VRF.
+    bound: HashMap<rib_api::Prefix, u32>,
 }
 
 impl Pool {
@@ -82,7 +84,7 @@ pub struct PerPrefix {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Local {
     label: u32,
-    /// From the global block rather than from the pool.
+    /// From the global block or the configuration rather than from the pool.
     index: bool,
     /// Next hops it is installed with, an index into `FibSets`.
     fib: u32,
@@ -157,7 +159,7 @@ impl Engine {
         let mut all = self.vpn_label_actions();
         for x in &self.insts {
             for p in x.tabs.iter().flatten().filter_map(|t| t.labels.as_ref()) {
-                all.extend(p.map.values().filter_map(|l| Some((l.label, self.follow(x.vrf, l.fib)?))));
+                all.extend(p.map.values().filter(|l| l.label >= *Labels::DYNAMIC.start()).filter_map(|l| Some((l.label, self.follow(x.vrf, l.fib)?))));
             }
         }
         self.labels.ops = all.into_iter().map(|(l, a)| (l, Some(a))).collect();
@@ -255,8 +257,27 @@ impl Engine {
         self.send_labels();
     }
 
+    /// The configuration gives labels to prefixes; these are all.
+    pub(super) fn label_bindings(&mut self, l: Vec<(rib_api::Prefix, u32)>) {
+        let new: HashMap<_, _> = l.into_iter().collect();
+        let old = std::mem::take(&mut self.labels.bound);
+        let changed: Vec<rib_api::Prefix> = old.keys().chain(new.keys()).filter(|p| old.get(p) != new.get(p)).copied().collect();
+        self.labels.bound = new;
+        let Some(i) = self.insts.iter().position(|x| x.vrf == VrfId::DEFAULT) else { return };
+        for p in changed {
+            let f = if p.is_ipv6() { Family::V6Unicast } else { Family::V4Unicast };
+            let Some(tab) = self.insts[i].tabs[f as usize].as_mut().filter(|t| t.labels.is_some()) else { continue };
+            if let Some(d) = Prefix::new(p.addr(), p.len()).and_then(|p| tab.t.find_prefix(&p)) {
+                tab.touch(d, true);
+            }
+        }
+    }
+
     fn drop_local_label(&mut self, l: Local) {
-        self.set_label(l.label, None);
+        // The null labels lead nowhere.
+        if l.label >= *Labels::DYNAMIC.start() {
+            self.set_label(l.label, None);
+        }
         if !l.index {
             self.give_label(l.label);
         }
@@ -271,8 +292,11 @@ impl Engine {
             let a = &self.store.get(b.attr).attrs;
             (!ends_here(b, a)).then(|| attr::label_index(a))
         });
+        let bound = want.is_some() && !self.labels.bound.is_empty() && self.insts[i].vrf == VrfId::DEFAULT;
+        let bound = tab.t.key(d).prefix(f).filter(|_| bound).and_then(|p| self.labels.bound.get(&rib_api::Prefix::new(p.addr, p.len)));
         let new = match want {
             None => None,
+            Some(_) if bound.is_some() => bound.map(|l| (*l, true)),
             Some(Some(x)) => self.conf.srgb.and_then(|(a, b)| a.checked_add(x).filter(|l| *l <= b)).map(|l| (l, true)),
             Some(None) => match old {
                 Some(l) if !l.index => Some((l.label, false)),
@@ -294,7 +318,7 @@ impl Engine {
         if let (Some(o), true) = (old, moved) {
             self.drop_local_label(o);
         }
-        if let Some(n) = new {
+        if let Some(n) = new.filter(|n| n.label >= *Labels::DYNAMIC.start()) {
             let vrf = self.insts[i].vrf;
             let action = self.follow(vrf, n.fib);
             self.set_label(n.label, action);

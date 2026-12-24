@@ -52,6 +52,19 @@ pub fn set_process_name(n: &'static str) {
     let _ = PROCESS.set(n);
 }
 
+static DRY_RUN: AtomicBool = AtomicBool::new(false);
+
+/// For the host: this process only finds out what a configuration would do.
+pub fn set_dry_run() {
+    DRY_RUN.store(true, Ordering::Release);
+}
+
+/// If so, modules are in a network of their own, but not with files of their own: they must
+/// neither write any, except in the state directory, nor connect to sockets that are files.
+pub fn is_dry_run() -> bool {
+    DRY_RUN.load(Ordering::Acquire)
+}
+
 pub(crate) fn current_name() -> &'static str {
     CURRENT.try_with(|c| c.try_borrow().ok().and_then(|c| c.as_ref().map(|c| c.0.s.module))).ok().flatten().or(PROCESS.get().copied()).unwrap_or("frr")
 }

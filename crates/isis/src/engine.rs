@@ -460,7 +460,9 @@ impl Engine {
                 ifindex: i,
                 name: l.name.clone(),
                 kind,
-                passive: conf.passive || kind == Kind::Loopback,
+                // RFC 9346, 4: no hellos to another AS.
+                passive: conf.passive || kind == Kind::Loopback
+                    || self.conf.te && self.conf.te_inter_as.is_some() && conf.link.as_ref().is_some_and(|l| l.neighbor.is_some()),
                 id: 0,
                 mac: l.mac.get(..6).and_then(|m| m.try_into().ok()).unwrap_or_default(),
                 mtu: (l.mtu as usize).saturating_sub(3).min(16000),
