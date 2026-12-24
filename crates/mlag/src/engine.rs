@@ -593,6 +593,7 @@ impl Engine {
             match self.port(*id) {
                 None => add(false, Some(*id), format!("there is no interface {name}")),
                 Some(b) if !b.bridged => add(false, Some(*id), format!("{name} is not a port of the bridge with the peer link")),
+                Some(b) if b.segment => add(false, Some(*id), format!("{name} is an EVPN Ethernet segment as well (evpn mh); only one of the two can work")),
                 Some(b) if b.bond.is_none() => add(false, Some(*id), format!("{name} is not a bond, so hosts cannot tell whether it is held down")),
                 _ => {}
             }

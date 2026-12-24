@@ -77,6 +77,8 @@ pub struct MlagPort {
     pub mtu: u32,
     /// Ranges of VLANs.
     pub vlans: Vec<(u16, u16)>,
+    /// The configuration makes an EVPN Ethernet segment of it as well.
+    pub segment: bool,
     /// `None`: not a bond.
     pub bond: Option<MlagLacp>,
 }

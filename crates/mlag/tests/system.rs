@@ -275,6 +275,34 @@ fn common_gateway() {
     }
 }
 
+/// Addresses of the routers themselves, among them virtual ones as VRRP has them.
+#[test]
+fn addresses_of_routers() {
+    if !supported() {
+        return;
+    }
+    for vlan in [false, true] {
+        let n = net(vlan);
+        let h = start(&n, "");
+        together(&n, &h);
+        let virt = "00:00:5e:00:01:05";
+        let on = if vlan { "br0.10" } else { "br0" };
+        let at = |i: usize, dev: &str| n.fdb(i, virt).lines().any(|l| l.contains(&format!("dev {dev} ")) && (!vlan || l.contains("vlan 10 ")));
+        for i in [0, 1, 0] {
+            n.r[i].sh(&format!("ip link add virt0 link {on} type macvlan mode bridge; ip link set virt0 address {virt}; ip addr add 10.0.0.254/24 dev virt0; ip link set virt0 up"));
+            eventually("ours, and the other one's", 10, || at(i, "br0") && at(1 - i, "peer0"));
+            // Nobody else gets frames for it.
+            let other = receive(&n.o[1 - i], "eth0", 6);
+            let s = send(&n.host, "bond0", 6, HOST, [0, 0, 0x5e, 0, 1, 5], 5);
+            wait(500);
+            assert!(s.n.load(Ordering::Relaxed) > 10 && other.count() == 0, "{}", other.count());
+            n.o[1 - i].try_sh("ping -c3 -W2 10.0.0.254").unwrap_or_else(|e| panic!("{vlan} {i} {e}\n{}{}\n{}", n.o[1 - i].ip("neigh"), n.r[i].ip("neigh"), n.r[0].sh("bridge fdb show br br0") + "\n" + &n.r[1].sh("bridge fdb show br br0")));
+            n.r[i].ip("link del virt0");
+            eventually("nobody's", 10, || !at(i, "br0") && !at(1 - i, "peer0"));
+        }
+    }
+}
+
 /// Configurations that do not fit together.
 #[test]
 fn conflicts() {
@@ -296,6 +324,10 @@ fn conflicts() {
     assert!(h[0].show("show mlag interfaces").contains("bond 1 has other VLANs: 10,20,30 here, 10,20 there"), "{}", h[0].show("show mlag interfaces"));
     n.r[1].sh("bridge vlan add dev bond1 vid 30; bridge vlan add dev peer0 vid 30");
     eventually("the same", 20, || text("Conflicts: none"));
+    let j: serde_json::Value = serde_json::from_str(&h[0].show("show mlag json")).unwrap();
+    assert_eq!((j["state"].as_str(), j["inService"].as_bool(), j["conflicts"].as_array().map(Vec::len)), (Some("together"), Some(true), Some(0)), "{j}");
+    let j: serde_json::Value = serde_json::from_str(&h[0].show("show mlag interfaces json")).unwrap();
+    assert_eq!((j[0]["id"].as_u64(), j[0]["peerState"].as_str(), j[0]["vlans"].as_str()), (Some(1), Some("up"), Some("10,20,30")), "{j}");
     // A number that only one has.
     h[1].conf("interface bond1\n no mlag id\n mlag id 2\nexit");
     eventually("other numbers", 20, || text("the other router has no bond with number") && text("only the other router has a bond"));

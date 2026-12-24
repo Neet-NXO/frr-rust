@@ -465,7 +465,7 @@ mod tests {
             RibEvent::LabelBindings(vec![("10.0.0.0/8".parse().unwrap(), 100)]),
             RibEvent::MlagPorts(MlagPorts {
                 age: 3, bridge: Some(MlagBridge { name: "br0".into(), filtering: true, vnis: vec![(10, 100)], tunnels: vec![("vx".into(), a("10.0.0.1"))] }), peer_link: None,
-                bonds: vec![MlagPort { name: "bond1".into(), ifindex: 5, up: true, bridged: true, mtu: 1500, vlans: vec![(1, 4094)], bond: Some(MlagLacp { lacp: true, system: Some([2; 6]), partner: None, enabled: true }) }],
+                bonds: vec![MlagPort { name: "bond1".into(), ifindex: 5, up: true, bridged: true, mtu: 1500, vlans: vec![(1, 4094)], segment: false, bond: Some(MlagLacp { lacp: true, system: Some([2; 6]), partner: None, enabled: true }) }],
             }),
             RibEvent::MlagApplied { generation: 7, error: Some("no".into()) }, RibEvent::MlagNews(news()),
         ]

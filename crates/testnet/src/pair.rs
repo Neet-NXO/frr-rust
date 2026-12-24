@@ -50,7 +50,7 @@ pub fn net(vlan: bool) -> Net {
         n.sh("ip link add bond1 type bond mode 802.3ad miimon 50 lacp_rate fast; ip link set e1 down; ip link set e1 master bond1; ip link set bond1 master br0; ip link set bond1 up; ip link set e1 up");
         n.sh("ip link set peer0 master br0; ip link set one0 master br0; ip link add link peer0 name peer0.4094 type vlan id 4094; ip link set peer0.4094 up");
         if vlan {
-            n.sh("bridge vlan add dev br0 vid 20 self; bridge vlan add dev peer0 vid 20; bridge vlan add dev bond1 vid 20; ip link add link br0 name br0.10 type vlan id 10; ip link set br0.10 up");
+            n.sh("bridge vlan add dev br0 vid 10 self; bridge vlan add dev br0 vid 20 self; bridge vlan add dev peer0 vid 20; bridge vlan add dev bond1 vid 20; ip link add link br0 name br0.10 type vlan id 10; ip link set br0.10 up");
         }
         let svi = if vlan { "br0.10" } else { "br0" };
         n.sh(&format!("ip addr add 10.0.0.{}/24 dev {svi}; ip addr add 169.254.9.{}/30 dev peer0.4094", i + 1, i + 1));

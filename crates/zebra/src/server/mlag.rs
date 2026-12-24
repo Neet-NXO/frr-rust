@@ -696,13 +696,16 @@ impl Server {
     fn mlag_svis(&mut self, bridge: u32) {
         let links = &self.net.links;
         let filtering = links.get(&bridge).is_some_and(|b| b.vlan_filtering);
-        let untagged = self.evpn.port_vlans.get(&bridge).and_then(|p| p.vlans.iter().find(|v| v.1)).map_or(1, |v| v.0);
+        let untagged = self.evpn.port_vlans.get(&bridge).and_then(|p| p.vlans.iter().find(|v| v.1)).map(|v| v.0);
         let mut svis = BTreeMap::new();
         let mut own = BTreeSet::new();
         for l in links.values().filter(|_| bridge != 0) {
             let vlan = match l.kind.as_str() {
                 _ if !filtering && (l.index == bridge || l.kind == "vlan" && l.parent == bridge) => 0,
-                _ if l.index == bridge => untagged,
+                _ if l.index == bridge => match untagged {
+                    Some(v) => v,
+                    None => continue,
+                },
                 "vlan" if l.parent == bridge => l.vlan,
                 _ => continue,
             };
@@ -790,8 +793,9 @@ impl Server {
                 let enabled = self.net.links.values().any(|x| x.master == l.index && x.up());
                 MlagLacp { lacp: b.lacp, system: b.system, partner: b.partner, enabled }
             });
+            let segment = self.conf.ifs.get(name).is_some_and(|c| c.esi().is_some());
             let bridged = bridge != 0 && l.master == bridge;
-            Some(MlagPort { name: l.name.clone(), ifindex: l.index, up: l.usable() && !m.waiting.contains_key(&l.index), bridged, mtu: l.mtu, vlans: if bridged && filtering { vlans(l.index) } else { vec![] }, bond })
+            Some(MlagPort { name: l.name.clone(), ifindex: l.index, up: l.usable() && !m.waiting.contains_key(&l.index), bridged, mtu: l.mtu, vlans: if bridged && filtering { vlans(l.index) } else { vec![] }, segment, bond })
         };
         let bridge = self.net.links.get(&bridge).map(|b| {
             let ports: Vec<&Link> = self.net.links.values().filter(|l| l.master == b.index && l.vxlan.is_some()).collect();
