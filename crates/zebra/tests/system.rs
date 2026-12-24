@@ -2561,8 +2561,8 @@ fn groups_with_backup_and_resilience() {
         return;
     }
     let probe = ["nexthop add id 1 via 127.0.0.2 dev lo", "nexthop add id 2 group 1 type resilient buckets 4"];
-    let resilient = have("resilient next hop groups", probe.iter().all(|c| ip_ok(c)));
-    ip("nexthop flush");
+    let resilient = have("resilient next hop groups", have_objects() && probe.iter().all(|c| ip_ok(c)));
+    ip_ok("nexthop flush");
     let (_z, h) = start();
     conf(&h, TWO_LINKS);
     conf(&h, "nexthop-group B\n nexthop 10.0.2.2\nnexthop-group G\n backup-group B\n nexthop 10.0.1.2\n nexthop 10.0.1.3\npbr-map M seq 5\n match dst-ip 99.0.0.0/8\n set nexthop-group G\ninterface a0\n pbr-policy M");
@@ -2610,7 +2610,7 @@ fn delays() {
     // Groups stay for a while, and are used again if there is need.
     let groups = || ip("nexthop show").lines().filter(|l| l.contains(" group ")).map(|l| l.split(' ').nth(1).unwrap().to_string()).collect::<Vec<_>>();
     let g = groups();
-    assert_eq!(g.len(), 1);
+    assert_eq!(g.len(), usize::from(have_objects()));
     conf(&h, "no ip route 20.0.0.0/8 10.0.1.2");
     eventually("no route", || !route());
     assert_eq!(groups(), g);
@@ -2620,7 +2620,7 @@ fn delays() {
     conf(&h, "no ip route 20.0.0.0/8 10.0.1.2");
     let t = Instant::now();
     eventually("gone in the end", || groups().is_empty());
-    assert!(t.elapsed() >= Duration::from_millis(1800), "{:?}", t.elapsed());
+    assert!(!have_objects() || t.elapsed() >= Duration::from_millis(1800), "{:?}", t.elapsed());
     // What waits takes effect at once if nothing is to wait any more.
     conf(&h, "no zebra nexthop-group keep\nip route 20.0.0.0/8 10.0.1.2");
     eventually("route", route);

@@ -951,7 +951,8 @@ pub fn dump_routes(s: &mut NlSock, proto: u8, mut each: impl FnMut(KRoute)) -> s
         let b = nl::rtmsg(v6, 0, 0, proto, 0, 0, 0);
         ok &= s.dump(libc::RTM_GETROUTE, &b, |_| {}, |m| {
             if m.ty == libc::RTM_NEWROUTE {
-                parse_route(m.body).into_iter().for_each(&mut each);
+                // Without IPv6 the kernel gives IPv4 routes once more.
+                parse_route(m.body).filter(|r| r.prefix.is_ipv6() == v6).into_iter().for_each(&mut each);
             }
         })?;
     }

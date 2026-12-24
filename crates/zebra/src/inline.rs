@@ -327,7 +327,8 @@ fn one_metric(body: &mut [u8]) {
 pub fn whole6(s: &mut NlSock, mut send: impl FnMut(&[u8])) {
     let mut all = vec![];
     let r = s.dump(libc::RTM_GETROUTE, &nl::rtmsg(true, 0, 0, 0, 0, 0, 0), |_| {}, |m| {
-        if let Some(r) = crate::net::parse_route(m.body).filter(is_ours) {
+        // Without IPv6 the kernel gives IPv4 routes instead.
+        if let Some(r) = crate::net::parse_route(m.body).filter(|r| r.prefix.is_ipv6() && is_ours(r)) {
             all.push((r, m.body.to_vec()));
         }
     });
