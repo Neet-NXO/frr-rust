@@ -2,10 +2,10 @@
 //! followed by '0' (success) or '1' and a newline.
 
 use crate::config::Sections;
-use crate::json::Json;
 use crate::rib::{RouteView, FIB_WRITTEN};
 use crate::server::{Handle, Reply};
 use rib_api::Proto;
+use serde_json::Value as Json;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
