@@ -9,7 +9,7 @@ is that of all of them.
 
   idle   every protocol that FRR was built with here runs and has nothing to do
   rip    10000 routes from a neighbor, which is the same (ours) for both
-  eigrp  the same
+  eigrp  the same with networks of the neighbor's, as FRR does not take external routes
   bfd    300 sessions with the default 300 ms, with ours at the other end
 """
 import sys
@@ -73,12 +73,13 @@ def idle(ours):
 def routes(ours, name, conf, proto):
     a, b = pair(ours, [name])
     with open(f"{RUN}/batch", "w") as f:
-        f.writelines(f"route add 20.{i >> 8}.{i & 255}.0/24 via 10.0.9.9\n" for i in range(ROUTES))
-    sh(f"ip -n b1 -batch {RUN}/batch")
+        nets = (f"20.{i >> 8}.{i & 255}" for i in range(ROUTES))
+        f.writelines(f"addr add {n}.1/24 dev eth1\n" if name == "eigrpd" else f"route add {n}.0/24 via 10.0.9.9\n" for n in nets)
+    sh(f"ip -n b1 link add eth1 type veth peer name eth2; ip -n b1 link set eth1 up; ip -n b1 link set eth2 up; ip -n b1 -batch {RUN}/batch")
     b.start(conf)
     time.sleep(3)
     m0, c0 = memory(b), cpu(b)
-    a.start(conf + " redistribute kernel" + (" metric 100000 10 255 1 1500" if name == "eigrpd" else "") + "\n")
+    a.start(conf + (" network 20.0.0.0/8\n" if name == "eigrpd" else " redistribute kernel\n"))
     t = time.time()
     # From the first route on, as neighbors take their time.
     first = None
