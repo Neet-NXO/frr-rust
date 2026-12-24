@@ -444,8 +444,8 @@ impl Engine {
             Some(i) => {
                 let best = tab.t.dest(d).best as usize == i;
                 let old = tab.t.paths(d)[i];
-                let keep = old.flags & P_DAMPED;
-                let same = old.attr == p.attr && old.flags & !(P_MULTIPATH | P_DAMPED) == p.flags;
+                let keep = old.flags & (P_DAMPED | P_INFEASIBLE);
+                let same = old.attr == p.attr && old.flags & !(P_MULTIPATH | P_DAMPED | P_INFEASIBLE) == p.flags;
                 p.flags |= keep | old.flags & P_MULTIPATH;
                 if same {
                     p.time = old.time;

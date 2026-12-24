@@ -265,6 +265,7 @@ pub const COMMANDS: &[Command] = &[
     Command::config(BgpAf, "neighbor <A.B.C.D|X:X::X:X|WORD> route-reflector-client", "Reflect routes to this neighbour"),
     Command::config(BgpAf, "neighbor <A.B.C.D|X:X::X:X|WORD> route-server-client", "Pass routes on unchanged"),
     Command::config(BgpAf, "neighbor <A.B.C.D|X:X::X:X|WORD> soft-reconfiguration inbound", "Keep refused routes"),
+    Command::config(BgpAf, "neighbor <A.B.C.D|X:X::X:X|WORD> flowspec-validation", "Take Flowspec rules only about addresses that the neighbour has the best route to (default)"),
     Command::config(BgpAf, "neighbor <A.B.C.D|X:X::X:X|WORD> send-community [<standard|extended [rpki]|large|both|all>]", "Send communities"),
     Command::config(BgpAf, "neighbor <A.B.C.D|X:X::X:X|WORD> allowas-in [route-map NAME] [<(1-10)|origin>]", "Accept routes with our own AS"),
     Command::config(BgpAf, "neighbor <A.B.C.D|X:X::X:X|WORD> as-override", "Replace the AS of the neighbour by ours"),

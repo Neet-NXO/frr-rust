@@ -24,15 +24,9 @@
 
 ## 与 FRR 的差别
 
-- MLAG：没有 mlagd 可以连接，命令只保存配置，`show` 显示未连接时的内容。废弃的隐藏命令 `ip pim mlag` 不支持。
-- MSDP 的 RPF 检查使用去往 RP 的路由的网关，FRR 使用 BGP 未解析的下一跳。RFC 3618 的规则 (iv) 未实现。
-- MRIB 路由的网关必须在直连网段上。
-- Auto-RP 的宣告和发现以 RP 和 mapping agent 的地址为源，从每个 PIM 接口发出。FRR 的发现只从 agent 地址所在的接口发出。
-- 仅在链路内有效的 MLD 组（如 `ff02::1:ff00:1`）不转发，也不在 `show ipv6 mld` 中列出。
-- 计数器、虚接口编号和引用计数与 FRR 不同；直连源的表项带 T 标志。
-- mtrace：回应报文能经过本实现的路由器返回；FRR 10.7.1 只能回应直连网段上的查询者。
-- IPv6 PIM 支持 BFD（`ipv6 pim bfd`），FRR 没有这个命令。
-- 没有 YANG 接口，与其他模块相同。
+见 [docs/frr-differences.md](../../docs/frr-differences.md)。
+
+MRIB 路由的网关必须在直连网段上。没有 YANG 接口。
 
 ## 测试
 

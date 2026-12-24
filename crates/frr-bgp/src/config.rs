@@ -101,6 +101,8 @@ pub struct PeerAf {
     /// Site of origin: added to received routes, never sent back there.
     pub soo: Option<[u8; 8]>,
     pub accept_own: bool,
+    /// `no flowspec-validation`: accept rules about any address.
+    pub any_flow: bool,
     pub nh_local_unchanged: bool,
     /// Announce the RPKI state (RFC 8097).
     pub send_ecomm_rpki: bool,
@@ -849,6 +851,7 @@ fn keeps_no(t: &[&str]) -> bool {
             | ["neighbor", _, "capability", "link-local" | "dynamic" | "software-version", ..]
             | ["neighbor", _, "activate" | "shutdown"]
             | ["neighbor", _, "send-community", ..]
+            | ["neighbor", _, "flowspec-validation"]
             | ["neighbor", _, "enforce-first-as"]
             | ["neighbor", _, "capability", "extended-message"]
     )
@@ -2657,6 +2660,7 @@ fn compile_nbr(p: &mut PeerConf, fam: Option<Family>, no: bool, t: &[&str]) -> R
                 }
                 ["soo", v] => a.soo = Some(parse_ecomm(3, v).ok_or("bad site of origin")?),
                 ["accept-own"] => a.accept_own = true,
+                ["flowspec-validation"] => a.any_flow = no,
                 ["encapsulation-srv6"] => a.encap_srv6 = true,
                 ["encapsulation-srv6-relax"] => a.encap_srv6_relax = true,
                 ["encapsulation-mpls"] => a.encap_mpls = true,

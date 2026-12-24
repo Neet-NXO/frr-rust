@@ -32,27 +32,9 @@ Segment routing policies and the path computation client, in place of FRR's
   fails, the next one takes over after `delegation-timeout`; if none is left,
   paths from servers are given up after `session-timeout-interval`.
 
-## Different from FRR
+## Differences from FRR
 
-- `pce-config` and `pce` take effect at once, also for sessions that exist.
-- The local port is any, not 4189, unless configured. The local address is
-  that of the interface unless configured; FRR uses the router ID.
-- FRR waits up to half a minute for an IPv6 address before it connects.
-- A server is told that it has *created* a path only if it has. FRR also says so
-  after an update. Delegation is given back if the server asks for it.
-- The errors are those of the RFCs: for example 6/9 for a missing route, where FRR says 24/2.
-- A path that the server does not find is delegated without a route, so that the
-  server can still send one, or asked for again after a minute if it is stateless.
-- With a label that means something else at the next router, the outgoing
-  label is swapped; FRR pushes the original one.
-- `show sr-te pcep counters` counts messages, not objects and TLVs. FRR 10.7.1 crashes there.
-
-- The index of a segment is looked up in the label block of the router that will see the label:
-  the one where the segment before it ends. FRR takes the index itself for the label.
-- `nai prefix P iface N` is the adjacency behind interface N of the node with P. FRR takes the
-  segment of the prefix.
-- The label of an adjacency is refused where another router than its owner would see it.
-- `show pathd ted database` shows the same facts in another layout.
+See [docs/frr-differences.md](../../docs/frr-differences.md).
 
 ## Not there yet
 

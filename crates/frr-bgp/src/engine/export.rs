@@ -737,7 +737,7 @@ impl View<'_> {
     }
 
     fn usable(&self, p: &Path) -> bool {
-        p.flags & (P_FILTERED | P_DAMPED) == 0
+        p.flags & (P_FILTERED | P_DAMPED | P_INFEASIBLE) == 0
             && (p.peer == LOCAL || {
                 let n = self.store.get(p.attr).nh;
                 self.nhs.get(n as usize).is_none_or(|n| n.ok)
@@ -1144,6 +1144,7 @@ impl Engine {
         out_af.flist_in = None;
         out_af.dlist_in = None;
         out_af.soft_reconfig = false;
+        out_af.any_flow = false;
         out_af.max_prefix = None;
         out_af.weight = None;
         out_af.allowas_in = None;

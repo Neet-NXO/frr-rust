@@ -659,20 +659,42 @@ fn verify(n: &Net, v3: bool, count: usize) {
 /// networks passes, and with the cost of those that do. FRR filters OSPFv3 ranges less.
 #[test]
 fn filters_come_before_ranges() {
-    let metric = |lists: &str| {
-        let mut n = chain(false, &[
-            ("", &["lo:1", "right:1"]),
-            (&format!("area 1 range 1.0.0.0/8;area 1 filter-list prefix L out;exit;{lists}"), &["left:1", "lo:0", "right:0"]),
-            ("", &["left:0", "lo:0"]),
-        ]);
+    both(|v3| {
+        let (range, one, ip) = if v3 { ("2001:db8:ffff::/48", "2001:db8:ffff::1/128", "ipv6") } else { ("1.0.0.0/8", "1.1.1.1/32", "ip") };
+        let metric = |lists: &str| {
+            let mut n = chain(v3, &[
+                ("", &["lo:1", "right:1"]),
+                (&format!("area 1 range {range};area 1 filter-list prefix L out;exit;{lists}"), &["left:1", "lo:0", "right:0"]),
+                ("", &["left:0", "lo:0"]),
+            ]);
+            n.run(100_000);
+            n.check_sync();
+            n.metric(2, range)
+        };
+        // The range itself is not in the list.
+        assert!(metric(&format!("{ip} prefix-list L permit {one}")).is_some());
+        // All its networks are denied, although the list permits the range.
+        assert_eq!(metric(&format!("{ip} prefix-list L deny {one};{ip} prefix-list L permit any")), None);
+    });
+}
+
+/// Packets for the missing parts of an aggregate end where it was made.
+#[test]
+fn aggregates_do_not_loop() {
+    both(|v3| {
+        let (all, one) = if v3 { ("2001:db8:a000::/36", "2001:db8:a001::/48") } else { ("172.16.0.0/12", "172.16.1.0/24") };
+        let mut n = chain(v3, &[(&format!("redistribute static;summary-address {all}"), &["lo:0", "right:0"]), ("", &["lo:0", "left:0"])]);
         n.run(100_000);
-        n.check_sync();
-        n.metric(2, "1.0.0.0/8")
-    };
-    // The range itself is not in the list.
-    assert!(metric("ip prefix-list L permit 1.1.1.1/32").is_some());
-    // All its networks are denied, although the list permits the range.
-    assert_eq!(metric("ip prefix-list L deny 1.1.1.1/32;ip prefix-list L permit any"), None);
+        assert_eq!((n.metric(0, all), n.metric(1, all)), (None, None));
+        n.redist(0, Proto::Static, one, None);
+        n.run(20_000);
+        assert!(n.metric(1, all).is_some() && n.metric(1, one).is_none());
+        let own = n.nodes[0].fib[&all.parse().unwrap()].group.clone();
+        assert!(own.nexthops().iter().all(|h| h.blackhole), "{own:?}");
+        n.unredist(0, Proto::Static, one);
+        n.run(20_000);
+        assert_eq!((n.metric(0, all), n.metric(1, all)), (None, None));
+    });
 }
 
 /// `shutdown` ends the instance but not its configuration, and old forms of statements.

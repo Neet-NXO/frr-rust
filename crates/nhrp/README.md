@@ -23,14 +23,7 @@ kernel.
 
 ## Differences from FRR
 
-- A shortcut counts as used if the kernel has recently sent something to its neighbor. FRR
-  looks at the neighbor's state, and so loses shortcuts in use when the hold time is short.
-- If ARP packets of a peer overwrite where the kernel thinks that it is, we put that right
-  at once.
-- `clear ipv6 nhrp ...` leaves IPv4 alone, and the other way round.
-- MTUs of bindings are route metrics in the kernel.
-- An FRR spoke also installs a route without gateway to the very address that it asked for;
-  we only install the prefix.
+See [docs/frr-differences.md](../../docs/frr-differences.md).
 
 ## Limits
 
