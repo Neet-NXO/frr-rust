@@ -333,7 +333,8 @@ pub fn open_message(c: &PeerConf, sess: &SessionConf) -> Open {
         enhanced_refresh: !c.dont_negotiate,
         ext_msg: !c.no_ext_msg && !c.dont_negotiate,
         addpath: if c.dont_negotiate { vec![] } else { addpath },
-        enhe: if c.ext_nexthop || c.addr.is_ipv6() && c.interface.is_some() {
+        // Nobody is to send what the kernel could not use.
+        enhe: if (c.ext_nexthop || c.addr.is_ipv6() && c.interface.is_some()) && !module_api::kernel::lacks(module_api::kernel::Feature::ViaV6) {
             families.iter().copied().filter(|f| matches!(f, Family::V4Unicast | Family::V4Vpn | Family::V4Labeled)).collect()
         } else {
             vec![]

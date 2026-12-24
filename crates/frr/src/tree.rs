@@ -158,6 +158,18 @@ impl Tree {
         self.put(l, opens);
     }
 
+    /// Take out what a `no` statement is about: what is or begins with its words.
+    pub fn remove(&mut self, l: &ConfigLine) {
+        let mut list = &mut self.top;
+        for (s, head) in l.path.iter() {
+            let Some(i) = list.find(head, Some(*s)) else { return };
+            list = &mut list.nodes[i].sub;
+        }
+        let what = l.line.strip_prefix("no ").unwrap_or(&l.line);
+        list.nodes.retain(|n| !n.line.strip_prefix(what).is_some_and(|r| r.is_empty() || r.starts_with(' ')));
+        list.index = list.nodes.iter().enumerate().map(|(i, n)| (key(&n.line, n.section).into(), i)).collect();
+    }
+
     fn put(&mut self, l: &ConfigLine, opens: Option<Section>) {
         let mut list = &mut self.top;
         for (s, head) in l.path.iter() {
@@ -401,6 +413,15 @@ pub fn lines(t: &Tree) -> Vec<ConfigLine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal() {
+        let mut t = Tree::parse("router bgp 1\n neighbor A remote-as 2\n neighbor AB remote-as 2\n neighbor A shutdown\nexit\n");
+        parse("router bgp 1\n no neighbor A\n no network 1.0.0.0/8\n").iter().filter(|l| l.words().0).for_each(|l| t.remove(l));
+        assert_eq!(t.render(), "!\nrouter bgp 1\n neighbor AB remote-as 2\nexit\n!\n");
+        parse("no router bgp 1").iter().for_each(|l| t.remove(l));
+        assert!(t.is_empty());
+    }
 
     const A: &str = "router bgp 1
  neighbor 10.0.0.1 remote-as 2

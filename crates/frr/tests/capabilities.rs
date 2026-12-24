@@ -284,11 +284,18 @@ fn check_of_a_file() {
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join("frr.conf");
     std::fs::write(&f, "vrf RED\n vni 100\nexit-vrf\nrouter bgp 65000 vrf RED\n no bgp ebgp-requires-policy\nexit\nip prefix-list A permit any\n").unwrap();
-    let o = std::process::Command::new(env!("CARGO_BIN_EXE_frr")).args(["-C", "-f"]).arg(&f).env("FRR_TEST_LACKS", "vrf").output().unwrap();
-    let e = String::from_utf8_lossy(&o.stderr);
+    let check = |lacks: &str| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_frr")).args(["-C", "-f"]).arg(&f).env("FRR_TEST_LACKS", lacks).output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let skipped = ": 4 statements not read, as this kernel does not support VRFs (Linux 4.8): 4";
+    let (ok, e) = check("vrf");
+    assert!(ok && e.contains(skipped), "{e}");
+    // Where nothing can be tried out, as on CentOS 7 for users other than root.
+    let (ok, e) = check("vrf,namespaces");
+    assert!(ok && e.contains(skipped) && e.contains("; only the syntax was checked (no separate network"), "{e}");
+    std::fs::write(&f, "router bgp 65000\n neighbor 10.0.0.1 remote-as 1\n neighbour 10.0.0.1 remote-as 1\n network 10.0.0.0/8\n").unwrap();
+    let (ok, e) = check("namespaces");
     std::fs::remove_dir_all(&dir).unwrap();
-    if e.contains("no separate network") {
-        return;
-    }
-    assert!(o.status.success() && e.contains(": 4 statements not read, as this kernel does not support VRFs (Linux 4.8): 4"), "{e}");
+    assert!(!ok && e.contains("line 3: Unknown command: neighbour 10.0.0.1 remote-as 1") && e.lines().count() == 2, "{e}");
 }

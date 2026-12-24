@@ -188,17 +188,7 @@ impl Host {
     /// The first modules start first; the RIB must come before its users.
     pub fn start(modules: Vec<Box<dyn Module>>, opt: Options, processes: Option<Processes>) -> Result<(Arc<Host>, std::thread::JoinHandle<()>), String> {
         std::fs::create_dir_all(&opt.state_dir).map_err(|e| format!("{}: {e}", opt.state_dir.display()))?;
-        let mut grammar = Grammar::default();
-        for (i, m) in modules.iter().enumerate() {
-            for c in m.commands() {
-                if let Err(e) = grammar.add(i, c) {
-                    warn!("{}: {e}", m.name());
-                }
-            }
-        }
-        for c in crate::session::COMMANDS.iter().chain(crate::session::SECTIONS).chain(filter::COMMANDS) {
-            grammar.add(usize::MAX, c)?;
-        }
+        let grammar = Grammar::of(&modules)?;
         let (tx, rx) = channel();
         let remote = |n: &str| processes.as_ref().is_some_and(|p| !p.local.contains(&n));
         let host = Arc::new(Host {

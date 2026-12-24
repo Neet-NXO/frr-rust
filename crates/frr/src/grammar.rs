@@ -3,7 +3,7 @@
 
 use crate::capabilities::{hits, Rule};
 use module_api::kernel::Feature;
-use module_api::{Command, Section};
+use module_api::{warn, Command, Module, Section};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -266,6 +266,22 @@ impl State<'_> {
 }
 
 impl Grammar {
+    /// All that these modules know, and what the program itself has.
+    pub fn of(modules: &[Box<dyn Module>]) -> Result<Grammar, String> {
+        let mut g = Grammar::default();
+        for (i, m) in modules.iter().enumerate() {
+            for c in m.commands() {
+                if let Err(e) = g.add(i, c) {
+                    warn!("{}: {e}", m.name());
+                }
+            }
+        }
+        for c in crate::session::COMMANDS.iter().chain(crate::session::SECTIONS).chain(filter::COMMANDS) {
+            g.add(usize::MAX, c)?;
+        }
+        Ok(g)
+    }
+
     /// `owner` is returned by [`Match::Complete`].
     pub fn add(&mut self, owner: usize, c: &Command) -> Result<(), String> {
         let s = Syntax::new(c, owner)?;

@@ -10,9 +10,11 @@ use crate::guard;
 use nix::sched::{unshare, CloneFlags};
 use crate::host::{Host, Options, RESTARTS};
 use crate::remote::{pack, unpack, Packed};
+use crate::grammar::{Grammar, Match};
+use crate::tree::Tree;
 use crate::{capabilities, logging, tree};
 use module_api::rib_api::wire;
-use module_api::{ConfigLine, Module};
+use module_api::{ConfigLine, Module, Section};
 use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -31,8 +33,9 @@ pub struct Outcome {
     /// The configuration before and after them, as the modules report it there.
     pub before: String,
     pub after: String,
-    /// What this kernel cannot do, if that is no error.
-    pub skipped: String,
+    /// What else there is to know: what this kernel cannot do, if that is no error, or that
+    /// not all could be checked.
+    pub note: String,
 }
 
 /// Try statements on top of a configuration. `Err` if that could not be done.
@@ -81,13 +84,46 @@ fn state_dir(pid: u32) -> std::path::PathBuf {
 
 /// A network of our own. Without the right to that, first users of our own.
 fn isolate() -> Result<(), String> {
+    if std::env::var(module_api::kernel::TEST_LACKS).is_ok_and(|v| v.contains("namespaces")) {
+        return Err("no separate network: as a test".into());
+    }
     let new = |f: CloneFlags| unshare(f | CloneFlags::CLONE_NEWNET);
-    new(CloneFlags::empty()).or_else(|_| new(CloneFlags::CLONE_NEWUSER)).map_err(|e| format!("cannot check: no separate network: {e}"))
+    new(CloneFlags::empty()).or_else(|_| new(CloneFlags::CLONE_NEWUSER)).map_err(|e| format!("no separate network: {e}"))
+}
+
+fn note(s: &capabilities::Skipped) -> String {
+    if s.is_empty() { String::new() } else { s.to_string() }
+}
+
+/// Without a network of our own no module may run. Then only the words can be checked, and
+/// what the statements replace is a guess.
+fn by_words(modules: &[Box<dyn Module>], base: &str, lines: Vec<ConfigLine>, file: bool, why: &str) -> Result<Outcome, String> {
+    let g = Grammar::of(modules)?;
+    let n = lines.len();
+    let (lines, at, skipped) = if file { capabilities::screen_lines(&g, lines) } else { (lines, (0..n).collect(), Default::default()) };
+    let mut problems = capabilities::refused(&g, &lines);
+    let mut t = Tree::parse(base);
+    let before = t.render();
+    for (n, l) in lines.iter().enumerate() {
+        let (no, w) = l.words();
+        // Statements about IPv4 can be outside of the address family.
+        let bgp = l.section() == Section::Bgp;
+        let known = l.path.iter().rev().map(|p| p.0).chain([Section::Top]).chain(bgp.then_some(Section::BgpAf)).any(|s| matches!(g.resolve(s, &w, no), Match::Complete(..)));
+        if !known && !problems.iter().any(|p| p.0 == n) {
+            problems.push((n, format!("Unknown command: {}", l.line)));
+        }
+        if no { t.remove(l) } else { t.add(l) }
+    }
+    problems.iter_mut().for_each(|e| e.0 = at[e.0]);
+    let note = [note(&skipped), format!("only the syntax was checked ({why})")];
+    Ok(Outcome { problems, before, after: t.render(), note: note.iter().filter(|n| !n.is_empty()).cloned().collect::<Vec<_>>().join("; ") })
 }
 
 /// Give the statements to the modules, all in this process.
 fn attempt(modules: Vec<Box<dyn Module>>, base: &str, lines: Vec<ConfigLine>, file: bool) -> Result<Outcome, String> {
-    isolate()?;
+    if let Err(e) = isolate() {
+        return by_words(&modules, base, lines, file, &e);
+    }
     logging::dry_run();
     let dir = state_dir(std::process::id());
     std::fs::create_dir(&dir).map_err(|e| format!("cannot check: {}: {e}", dir.display()))?;
@@ -100,8 +136,7 @@ fn attempt(modules: Vec<Box<dyn Module>>, base: &str, lines: Vec<ConfigLine>, fi
         let (lines, at, skipped) = if file { capabilities::screen_lines(&host.grammar, lines) } else { (lines, (0..n).collect(), Default::default()) };
         let mut problems = host.configure(&lines).errors;
         problems.iter_mut().for_each(|e| *e = (at[e.0], e.1.replace(RESTARTS, "")));
-        let skipped = if skipped.is_empty() { String::new() } else { skipped.to_string() };
-        Outcome { problems, skipped, before, after: host.running().render() }
+        Outcome { problems, note: note(&skipped), before, after: host.running().render() }
     });
     let _ = std::fs::remove_dir_all(&dir);
     r
@@ -135,5 +170,5 @@ pub fn text(name: &str, text: &str) -> Result<(Vec<String>, String), String> {
     let start = Instant::now();
     let r = ask("", &lines, true)?;
     module_api::debug!("{name} checked in {} ms", start.elapsed().as_millis());
-    Ok((r.problems.into_iter().map(|(n, e)| format!("{name} line {}: {e}", at[n])).collect(), r.skipped))
+    Ok((r.problems.into_iter().map(|(n, e)| format!("{name} line {}: {e}", at[n])).collect(), r.note))
 }

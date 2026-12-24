@@ -412,6 +412,9 @@ impl Session {
         } else {
             // Only the modules know what a statement replaces or takes with it.
             let r = check::run(&now.render(), &self.candidate)?;
+            if !r.note.is_empty() {
+                writeln!(out, "{}", r.note)?;
+            }
             (Tree::parse(&r.before), Tree::parse(&r.after), r.problems)
         };
         let path = self.cursor.path();
@@ -437,8 +440,11 @@ impl Session {
         if self.candidate.is_empty() {
             return Err("no changes".into());
         }
-        let r = check::run(&self.host.running().render(), &self.candidate)?.problems;
-        fail(r.into_iter().map(|(n, e)| format!("'{}': {e}", self.candidate[n].line)).collect())?;
+        let r = check::run(&self.host.running().render(), &self.candidate)?;
+        if !r.note.is_empty() {
+            writeln!(out, "{}", r.note)?;
+        }
+        fail(r.problems.into_iter().map(|(n, e)| format!("'{}': {e}", self.candidate[n].line)).collect())?;
         Ok(writeln!(out, "No errors")?)
     }
 
