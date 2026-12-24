@@ -13,11 +13,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential ca-certificates cmake debhelper libpcre2-dev rustup
 COPY . /src/frr-rust
 WORKDIR /src/frr-rust
-# QUICK=1 is for trying the package out: built faster, but the programs are slower.
+# QUICK=1 is for trying the package out: built faster, but the programs are much slower.
 ARG QUICK=
 RUN if [ -n "$QUICK" ]; then \
-        export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-            CARGO_PROFILE_RELEASE_OPT_LEVEL=1 CARGO_PROFILE_RELEASE_DEBUG=0; \
+        export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256 \
+            CARGO_PROFILE_RELEASE_OPT_LEVEL=0 CARGO_PROFILE_RELEASE_DEBUG=0 DEB_BUILD_OPTIONS=noautodbgsym; \
     fi; \
     dpkg-buildpackage -b -us -uc
 

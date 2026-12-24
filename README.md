@@ -189,10 +189,12 @@ frr（主进程：只负责守护）
 
 ```sh
 cargo build --release
-cargo test --workspace        # 以 root 运行时，还会在网络命名空间里测试真实的报文和内核路由
+tools/test.sh                 # 编译并运行全部测试，多个测试程序同时跑；需要 root，在网络命名空间里测试真实的报文和内核路由
+tools/test.sh -p zebra        # 只测一个 crate
+tools/ci.sh                   # 推送之前运行：clippy、全部测试，以及改动过的 crate 在完整内核上的测试
 ```
 
-IPv6、VRF、MPLS 的测试需要完整的内核；没有时会跳过，可用 `tools/vmroot.sh` 在虚拟机里运行（装好 `linux-image-amd64` 后设 `KERNEL_ROOT=/`）。
+`tools/ci.sh` 与 GitHub 上的 CI 用同样的步骤，本地通过后再推送。IPv6、VRF、MPLS、GRE 等测试需要完整的内核；本机没有时，`tools/test.sh` 会标出没有实际执行的部分，`tools/ci.sh` 在虚拟机里补跑它们（内核的准备见 `tools/vmroot.sh`）。`tools/ci.sh all` 对所有 crate 这样做，并构建软件包。偶尔失败的测试也当作失败处理，不要重跑了事：到目前为止，多数都查出了程序的缺陷。
 
 ### 如何验证
 

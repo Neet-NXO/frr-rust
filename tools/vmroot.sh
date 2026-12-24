@@ -40,7 +40,7 @@ ln -s /proc/self/fd /new/dev/fd; ln -s fd/0 /new/dev/stdin; ln -s fd/1 /new/dev/
 mkdir -p /new/dev/pts /new/dev/shm; mount -t devpts pts /new/dev/pts; mount -t tmpfs shm /new/dev/shm
 mount -t tmpfs tmpfs /new/tmp; mount -t tmpfs tmpfs /new/run
 cat >/new/tmp/run.sh <<'RUN'
-export HOME=$HOME PATH=$PATH:/usr/sbin:/sbin FRR_TEST_ALL=1 RUST_BACKTRACE=0
+export HOME=$HOME PATH=$PATH:/usr/sbin:/sbin FRR_TEST_ALL=1 FRR_TEST_SLOW=$([ -w /dev/kvm ] || echo 1) RUST_BACKTRACE=0
 for m in dummy veth vrf bonding 8021q macvlan bridge vxlan ip_gre ip6_gre mpls_router mpls_iptunnel mpls_gso nft_compat nft_log xt_NFLOG nfnetlink_log xt_hashlimit \
     nft_meta_bridge nft_reject_bridge nft_limit nft_ct nft_fib_inet; do
     modprobe -d $kr -S $ver \$m

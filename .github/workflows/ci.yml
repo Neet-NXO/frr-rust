@@ -29,8 +29,8 @@ jobs:
       # Fails for errors only, not for warnings.
       - run: cargo clippy --workspace --all-targets --locked
 
-  # Most tests wait for timers of protocols. So that they do not wait for each other either,
-  # each part has a machine of its own. `rest` has all that is in no other part.
+  # To be tried with tools/ci.sh before a push. In two parts, as building takes most of the
+  # time; `rest` has all that is not in the other.
   test:
     strategy:
       fail-fast: false
@@ -38,15 +38,8 @@ jobs:
         include:
           - part: frr
             packages: -p frr -p northbound -p module-api
-          - part: tunnels
-            packages: -p nhrp -p srte -p rip -p babel -p eigrp
-          - part: multicast
-            packages: -p frr-pim -p zebra -p ldp -p bfd
           - part: rest
-            packages: >-
-              --workspace --exclude frr --exclude northbound --exclude module-api
-              --exclude nhrp --exclude srte --exclude rip --exclude babel --exclude eigrp
-              --exclude frr-pim --exclude zebra --exclude ldp --exclude bfd
+            packages: --workspace --exclude frr --exclude northbound --exclude module-api
     name: test (${{ matrix.part }})
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -62,13 +55,11 @@ jobs:
           sudo apt-get install -yq iproute2 iputils-ping iptables nftables snmp snmpd
           sudo systemctl disable --now snmpd
           sudo modprobe -a dummy veth vrf bonding 8021q macvlan bridge vxlan ip_gre ip6_gre mpls_router mpls_iptunnel
-      - run: cargo test ${{ matrix.packages }} --no-run --locked
       # The system tests need root. With ZEBRA_TEST_ALL those of zebra fail instead of
       # being skipped if the kernel lacks something. FRR is not installed, so
       # the comparisons with it are skipped.
-      - run: cargo test ${{ matrix.packages }} --no-fail-fast --locked
+      - run: tools/test.sh ${{ matrix.packages }}
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
           ZEBRA_TEST_ALL: 1
 
   # With Debian 13, as the Dockerfile says.
