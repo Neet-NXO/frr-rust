@@ -5,9 +5,10 @@ use crate::engine::{vifs, Counters, VifSet, REG_VIF};
 use proto_rt::sock::{receive, setopt as set};
 use proto_rt::Sock;
 use std::io;
-use std::mem::{size_of, zeroed};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::RawFd;
+use sys::Addr;
+use zerocopy::{Immutable, IntoBytes};
 
 // Both families use the same numbers (linux/mroute.h, linux/mroute6.h).
 const MRT_INIT: i32 = 200;
@@ -24,11 +25,9 @@ const MRT_DEL_MFC_PROXY: i32 = 211;
 const VIFF_REGISTER: u8 = 4;
 const VIFF_USE_IFINDEX: u8 = 8;
 const MIFF_REGISTER: u8 = 1;
-/// The same numbers for IPv6.
-const SIOCGETVIFCNT: u64 = 0x89e0;
-const SIOCGETSGCNT: u64 = 0x89e1;
 const ICMP6_FILTER: i32 = 1;
 
+#[derive(IntoBytes, Immutable)]
 #[repr(C)]
 struct VifCtl {
     vif: u16,
@@ -38,47 +37,36 @@ struct VifCtl {
     ifindex: i32,
     remote: u32,
 }
+#[derive(IntoBytes, Immutable)]
 #[repr(C)]
 struct MifCtl {
     mif: u16,
     flags: u8,
     threshold: u8,
     ifindex: u16,
+    pad: u16,
     rate: u32,
 }
+#[derive(IntoBytes, Immutable)]
 #[repr(C)]
 struct MfcCtl {
     origin: u32,
     group: u32,
     parent: u16,
     ttls: [u8; 32],
+    pad: u16,
     counters: [u32; 3],
     expire: i32,
 }
+#[derive(IntoBytes, Immutable)]
 #[repr(C)]
 struct Mf6cCtl {
-    origin: libc::sockaddr_in6,
-    group: libc::sockaddr_in6,
+    origin: [u8; 28],
+    group: [u8; 28],
     parent: u16,
+    pad: u16,
     ifs: [u32; 8],
 }
-#[repr(C)]
-struct SgReq {
-    src: u32,
-    group: u32,
-    packets: libc::c_ulong,
-    bytes: libc::c_ulong,
-    wrong_if: libc::c_ulong,
-}
-#[repr(C)]
-struct SgReq6 {
-    src: libc::sockaddr_in6,
-    group: libc::sockaddr_in6,
-    packets: libc::c_ulong,
-    bytes: libc::c_ulong,
-    wrong_if: libc::c_ulong,
-}
-
 /// What the kernel tells or asks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Upcall<'a> {
@@ -96,12 +84,10 @@ fn v4(a: IpAddr) -> u32 {
         _ => 0,
     }
 }
-fn v6(a: IpAddr) -> libc::sockaddr_in6 {
-    let IpAddr::V6(a) = a else { unreachable!("an IPv4 address in an IPv6 table") };
-    let mut s: libc::sockaddr_in6 = unsafe { zeroed() };
-    s.sin6_family = libc::AF_INET6 as _;
-    s.sin6_addr.s6_addr = a.octets();
-    s
+/// `struct sockaddr_in6`
+fn v6(a: IpAddr) -> [u8; 28] {
+    assert!(a.is_ipv6(), "an IPv4 address in an IPv6 table");
+    Addr::from(a).as_bytes().try_into().expect("an IPv6 address")
 }
 
 /// About a packet from [`recv`].
@@ -118,8 +104,8 @@ pub struct Meta {
 /// Room for bursts of new sources, and of Joins or reports. Used only while there is one.
 pub fn receive_buffer(fd: RawFd) {
     let size = 8 << 20;
-    if set(fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, &size).is_err() {
-        let _ = set(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &size);
+    if set(&fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, &size).is_err() {
+        let _ = set(&fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &size);
     }
 }
 
@@ -151,42 +137,33 @@ pub fn prepare_mld(fd: RawFd) -> io::Result<()> {
     for t in [130, 131, 132, 143] {
         block[t / 32] &= !(1 << (t % 32));
     }
-    set(fd, libc::IPPROTO_ICMPV6, ICMP6_FILTER, &block)?;
-    set(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVHOPOPTS, &1i32)?;
+    set(&fd, libc::IPPROTO_ICMPV6, ICMP6_FILTER, &block)?;
+    set(&fd, libc::IPPROTO_IPV6, libc::IPV6_RECVHOPOPTS, &1i32)?;
     // Router Alert with value 0, MLD, and padding.
-    set(fd, libc::IPPROTO_IPV6, libc::IPV6_HOPOPTS, &[0u8, 0, 5, 2, 0, 0, 1, 0])
+    set(&fd, libc::IPPROTO_IPV6, libc::IPV6_HOPOPTS, &[0u8, 0, 5, 2, 0, 0, 1, 0])
 }
 
 /// Join a group, from one source or from all, for as long as the socket is open.
 pub fn join(fd: RawFd, ifindex: u32, group: IpAddr, source: Option<IpAddr>) -> io::Result<()> {
     const MCAST_JOIN_GROUP: i32 = 42;
     const MCAST_JOIN_SOURCE_GROUP: i32 = 46;
+    /// struct group_source_req; without the source also struct group_req
+    #[derive(IntoBytes, Immutable)]
     #[repr(C)]
     struct Req {
         ifindex: u32,
-        group: libc::sockaddr_storage,
-        source: libc::sockaddr_storage,
+        // The addresses are aligned like a `long`.
+        pad: [u8; size_of::<usize>() - 4],
+        group: [u8; 128],
+        source: [u8; 128],
     }
-    let to = |a: IpAddr| unsafe {
-        let mut s: libc::sockaddr_storage = zeroed();
-        match a {
-            IpAddr::V4(_) => {
-                let p = &mut s as *mut _ as *mut libc::sockaddr_in;
-                (*p).sin_family = libc::AF_INET as _;
-                (*p).sin_addr.s_addr = v4(a);
-            }
-            IpAddr::V6(_) => *(&mut s as *mut _ as *mut libc::sockaddr_in6) = v6(a),
-        }
-        s
-    };
     let level = if group.is_ipv6() { libc::IPPROTO_IPV6 } else { libc::IPPROTO_IP };
-    let r = Req { ifindex, group: to(group), source: to(source.unwrap_or(group)) };
-    let (name, len) = match source {
-        Some(_) => (MCAST_JOIN_SOURCE_GROUP, size_of::<Req>()),
-        None => (MCAST_JOIN_GROUP, size_of::<Req>() - size_of::<libc::sockaddr_storage>()),
-    };
-    let e = unsafe { libc::setsockopt(fd, level, name, &r as *const _ as *const _, len as _) };
-    if e < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    let r = Req { ifindex, pad: Default::default(), group: Addr::from(group).storage(), source: Addr::from(source.unwrap_or(group)).storage() };
+    let b = r.as_bytes();
+    match source {
+        Some(_) => set(&fd, level, MCAST_JOIN_SOURCE_GROUP, b),
+        None => set(&fd, level, MCAST_JOIN_GROUP, &b[..b.len() - 128]),
+    }
 }
 
 /// The routing socket of one VRF and address family. The kernel gives it to one
@@ -201,7 +178,7 @@ impl MRoute {
     pub fn open(is_v6: bool, vrf: Option<(&str, u32)>) -> io::Result<MRoute> {
         let mut sock = Sock::raw(is_v6, if is_v6 { libc::IPPROTO_ICMPV6 } else { libc::IPPROTO_IGMP } as u8)?;
         if let Some((name, table)) = vrf {
-            set(sock.fd(), if is_v6 { libc::IPPROTO_IPV6 } else { libc::IPPROTO_IP }, MRT_TABLE, &table)?;
+            set(&sock.fd(), if is_v6 { libc::IPPROTO_IPV6 } else { libc::IPPROTO_IP }, MRT_TABLE, &table)?;
             sock = sock.device(name)?;
         }
         let s = MRoute { sock, v6: is_v6 };
@@ -232,10 +209,10 @@ impl MRoute {
     pub fn sock(&self) -> &Sock {
         &self.sock
     }
-    fn setopt<T>(&self, level: i32, name: i32, v: &T) -> io::Result<()> {
-        set(self.fd(), level, name, v)
+    fn setopt<T: IntoBytes + Immutable>(&self, level: i32, name: i32, v: &T) -> io::Result<()> {
+        set(&self.fd(), level, name, v)
     }
-    fn ctl<T>(&self, name: i32, v: &T) -> io::Result<()> {
+    fn ctl<T: IntoBytes + Immutable>(&self, name: i32, v: &T) -> io::Result<()> {
         self.setopt(if self.v6 { libc::IPPROTO_IPV6 } else { libc::IPPROTO_IP }, name, v)
     }
 
@@ -244,7 +221,7 @@ impl MRoute {
         let register = vif == REG_VIF;
         if self.v6 {
             let flags = if register { MIFF_REGISTER } else { 0 };
-            self.ctl(MRT_ADD_VIF, &MifCtl { mif: vif as u16, flags, threshold: 1, ifindex: ifindex as u16, rate: 0 })
+            self.ctl(MRT_ADD_VIF, &MifCtl { mif: vif as u16, flags, threshold: 1, ifindex: ifindex as u16, pad: 0, rate: 0 })
         } else {
             let flags = if register { VIFF_REGISTER } else { VIFF_USE_IFINDEX };
             self.ctl(MRT_ADD_VIF, &VifCtl { vif: vif as u16, flags, threshold: 1, rate: 0, ifindex: ifindex as i32, remote: 0 })
@@ -260,11 +237,11 @@ impl MRoute {
 
     fn mfc(&self, op: i32, source: IpAddr, group: IpAddr, iif: u8, oifs: VifSet) -> io::Result<()> {
         if self.v6 {
-            let mut c = Mf6cCtl { origin: v6(source), group: v6(group), parent: iif as u16, ifs: [0; 8] };
+            let mut c = Mf6cCtl { origin: v6(source), group: v6(group), parent: iif as u16, pad: 0, ifs: [0; 8] };
             c.ifs[0] = oifs;
             self.ctl(op, &c)
         } else {
-            let mut c = MfcCtl { origin: v4(source), group: v4(group), parent: iif as u16, ttls: [0; 32], counters: [0; 3], expire: 0 };
+            let mut c = MfcCtl { origin: v4(source), group: v4(group), parent: iif as u16, ttls: [0; 32], pad: 0, counters: [0; 3], expire: 0 };
             vifs(oifs).for_each(|v| c.ttls[v as usize] = 1);
             self.ctl(op, &c)
         }
@@ -278,31 +255,24 @@ impl MRoute {
     }
 
     pub fn count(&self, source: IpAddr, group: IpAddr) -> Option<Counters> {
-        let get = |p: *mut libc::c_void| unsafe { libc::ioctl(self.fd(), SIOCGETSGCNT as _, p) } == 0;
-        let ok = |packets: libc::c_ulong, bytes: libc::c_ulong, wrong: libc::c_ulong| Some(Counters { packets, bytes, wrong_if: wrong });
-        if self.v6 {
-            let mut r = SgReq6 { src: v6(source), group: v6(group), packets: 0, bytes: 0, wrong_if: 0 };
-            get(&mut r as *mut _ as *mut _).then_some(())?;
-            ok(r.packets, r.bytes, r.wrong_if)
+        let what = if self.v6 {
+            let mut a = [0; 56];
+            a[..28].copy_from_slice(&v6(source));
+            a[28..].copy_from_slice(&v6(group));
+            sys::Counters::Entry6(a)
         } else {
-            let mut r = SgReq { src: v4(source), group: v4(group), packets: 0, bytes: 0, wrong_if: 0 };
-            get(&mut r as *mut _ as *mut _).then_some(())?;
-            ok(r.packets, r.bytes, r.wrong_if)
-        }
+            let mut a = [0; 8];
+            a[..4].copy_from_slice(v4(source).as_bytes());
+            a[4..].copy_from_slice(v4(group).as_bytes());
+            sys::Counters::Entry4(a)
+        };
+        let [packets, bytes, wrong_if, _] = sys::multicast_counters(&self.fd(), what).ok()?;
+        Some(Counters { packets, bytes, wrong_if })
     }
 
     /// Packets in and out, bytes in and out of an interface.
     pub fn vif_count(&self, vif: u8) -> Option<[u64; 4]> {
-        // struct sioc_vif_req and sioc_mif_req6 are alike.
-        #[repr(C)]
-        struct Req {
-            vif: u16,
-            n: [libc::c_ulong; 4],
-        }
-        let mut r = Req { vif: vif as u16, n: [0; 4] };
-        let ok = unsafe { libc::ioctl(self.fd(), SIOCGETVIFCNT as _, &mut r as *mut Req) } == 0;
-        #[allow(clippy::useless_conversion)]
-        ok.then(|| r.n.map(u64::from))
+        sys::multicast_counters(&self.fd(), sys::Counters::Interface(vif as u16)).ok()
     }
 
     /// Tell upcalls from IGMP packets, which come through the same socket.

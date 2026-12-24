@@ -188,7 +188,7 @@ fn routes_between_vrfs() {
     // Through a gateway in the VRF.
     n.evpn(2, &p(Some("192.168.1.9")), Some("rt=65000:50"));
     assert_eq!(m.get(7, "10.9.0.0/16"), "-");
-    let there = || RibEvent::NextHop(rib_api::NextHopStatus { vrf: VrfId(7), addr: "192.168.1.9".parse().unwrap(), reachable: true, connected: true, metric: 0, ifindexes: vec![], color: 0, labels: Default::default(), nexthops: vec![], distance: 0, prefix: None });
+    let there = || RibEvent::NextHop(rib_api::NextHopStatus { vrf: VrfId(7), addr: "192.168.1.9".parse().unwrap(), reachable: true, connected: true, metric: 0, ifindexes: vec![], color: 0, labels: Default::default(), nexthops: vec![], distance: 0, prefix: None, gateways: vec![], learned: None });
     n.rib(there());
     assert!(m.get(7, "10.9.0.0/16").starts_with("192.168.1.9 [200/0]"), "{}", m.get(7, "10.9.0.0/16"));
     n.conf("router bgp 65000\n address-family l2vpn evpn\n enable-resolve-overlay-index");

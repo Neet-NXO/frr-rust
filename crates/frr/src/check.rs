@@ -6,13 +6,14 @@
 //! statement is judged by the code that would execute it, and what it does to
 //! interfaces, routes and neighbours is gone with the process.
 
+use crate::guard;
+use nix::sched::{unshare, CloneFlags};
 use crate::host::{Host, Options, RESTARTS};
 use crate::remote::{pack, unpack, Packed};
 use crate::{logging, tree};
 use module_api::rib_api::wire;
 use module_api::{ConfigLine, Module};
 use std::io::{self, Read, Write};
-use std::os::fd::FromRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -23,21 +24,24 @@ const LIMIT: Duration = Duration::from_secs(300);
 /// Statements by index, and what is wrong with them.
 pub type Problems = Vec<(usize, String)>;
 
+/// What statements would do.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+pub struct Outcome {
+    pub problems: Problems,
+    /// The configuration before and after them, as the modules report it there.
+    pub before: String,
+    pub after: String,
+}
+
 /// Try statements on top of a configuration. `Err` if that could not be done.
-pub fn run(base: &str, lines: &[ConfigLine]) -> Result<Problems, String> {
+pub fn run(base: &str, lines: &[ConfigLine]) -> Result<Outcome, String> {
     let failed = |e: io::Error| format!("cannot check: {e}");
     let mut c = Command::new("/proc/self/exe");
     // The same modules as here; the options that say who we are do not matter.
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     c.arg0("frr-check").args(&args).arg("--check");
     c.env_remove("NOTIFY_SOCKET").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    // SAFETY: only a system call.
-    unsafe {
-        c.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            Ok(())
-        });
-    }
+    c.env(guard::PARENT, std::process::id().to_string());
     let mut p = c.spawn().map_err(failed)?;
     let mut request = vec![];
     wire::put(&(base, pack(lines)), &mut request);
@@ -69,16 +73,12 @@ fn state_dir(pid: u32) -> std::path::PathBuf {
 
 /// A network of our own. Without the right to that, first users of our own.
 fn isolate() -> Result<(), String> {
-    unsafe {
-        if libc::unshare(libc::CLONE_NEWNET) == 0 || libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) == 0 {
-            return Ok(());
-        }
-    }
-    Err(format!("cannot check: no separate network: {}", io::Error::last_os_error()))
+    let new = |f: CloneFlags| unshare(f | CloneFlags::CLONE_NEWNET);
+    new(CloneFlags::empty()).or_else(|_| new(CloneFlags::CLONE_NEWUSER)).map_err(|e| format!("cannot check: no separate network: {e}"))
 }
 
 /// Give the statements to the modules, all in this process.
-fn attempt(modules: Vec<Box<dyn Module>>, base: &str, lines: &[ConfigLine]) -> Result<Problems, String> {
+fn attempt(modules: Vec<Box<dyn Module>>, base: &str, lines: &[ConfigLine]) -> Result<Outcome, String> {
     isolate()?;
     logging::dry_run();
     let dir = state_dir(std::process::id());
@@ -87,9 +87,10 @@ fn attempt(modules: Vec<Box<dyn Module>>, base: &str, lines: &[ConfigLine]) -> R
     let opt = Options { config: "/dev/null".into(), state_dir: dir.clone() };
     let r = Host::start(modules, opt, None).map(|(host, _)| {
         host.configure(&tree::numbered(base).0);
-        let mut e = host.configure(lines).errors;
-        e.iter_mut().for_each(|e| e.1 = e.1.replace(RESTARTS, ""));
-        e
+        let before = host.running().render();
+        let mut problems = host.configure(lines).errors;
+        problems.iter_mut().for_each(|e| e.1 = e.1.replace(RESTARTS, ""));
+        Outcome { problems, before, after: host.running().render() }
     });
     let _ = std::fs::remove_dir_all(&dir);
     r
@@ -97,13 +98,13 @@ fn attempt(modules: Vec<Box<dyn Module>>, base: &str, lines: &[ConfigLine]) -> R
 
 /// The process that `run` starts.
 pub fn child(modules: Vec<Box<dyn Module>>) -> ! {
+    if !guard::end_with_parent(rustix::process::Signal::KILL) {
+        sys::exit_now(1);
+    }
     // What modules print is not the answer.
-    // SAFETY: descriptor 1 is a pipe that nobody else uses yet.
-    let mut out = unsafe {
-        let fd = libc::fcntl(1, libc::F_DUPFD_CLOEXEC, 3);
-        libc::dup2(2, 1);
-        std::fs::File::from_raw_fd(fd)
-    };
+    let own = rustix::io::fcntl_dupfd_cloexec(io::stdout(), 3).and_then(|fd| rustix::stdio::dup2_stdout(io::stderr()).map(|_| fd));
+    let Ok(own) = own else { sys::exit_now(1) };
+    let mut out = std::fs::File::from(own);
     let mut b = vec![];
     let r = io::stdin().read_to_end(&mut b).map_err(|e| e.to_string()).and_then(|_| {
         let (base, lines): (String, Packed) = wire::get(&b).ok_or("bad request")?;
@@ -113,14 +114,14 @@ pub fn child(modules: Vec<Box<dyn Module>>) -> ! {
     wire::put(&r, &mut a);
     let _ = out.write_all(&a);
     // Nothing that the modules do at the end matters.
-    unsafe { libc::_exit(0) }
+    sys::exit_now(0)
 }
 
 /// `text` as a complete configuration: what is wrong, with line numbers.
 pub fn text(name: &str, text: &str) -> Result<Vec<String>, String> {
     let (lines, at) = tree::numbered(text);
     let start = Instant::now();
-    let r = run("", &lines)?;
+    let r = run("", &lines)?.problems;
     module_api::debug!("{name} checked in {} ms", start.elapsed().as_millis());
     Ok(r.into_iter().map(|(n, e)| format!("{name} line {}: {e}", at[n])).collect())
 }

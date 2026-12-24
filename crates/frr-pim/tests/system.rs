@@ -111,13 +111,13 @@ fn sender(ns: &Ns, ifname: &str, src: &str, group: &str) -> Task {
     let c2 = cell.clone();
     let setup = move || {
         let s = UdpSocket::bind((src, 0)).unwrap();
-        let set = |l, n, v: i32| assert_eq!(unsafe { libc::setsockopt(s.as_raw_fd(), l, n, &v as *const _ as *const _, 4) }, 0);
+        let set = |l, n, v: i32| sys::setopt(&s, l, n, &v).unwrap();
         if src.is_ipv6() {
             set(libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_IF, i as i32);
             set(libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_HOPS, 16);
         } else {
-            let m = libc::ip_mreqn { imr_multiaddr: libc::in_addr { s_addr: 0 }, imr_address: libc::in_addr { s_addr: 0 }, imr_ifindex: i as i32 };
-            assert_eq!(unsafe { libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_IP, libc::IP_MULTICAST_IF, &m as *const _ as *const _, 12) }, 0);
+            // struct ip_mreqn: the interface comes last.
+            sys::setopt(&s, libc::IPPROTO_IP, libc::IP_MULTICAST_IF, &[0, 0, i]).unwrap();
             set(libc::IPPROTO_IP, libc::IP_MULTICAST_TTL, 16);
         }
         s

@@ -2346,6 +2346,7 @@ impl Engine {
         let mut r = RouteAttrs::new(NextHopGroup::new(hops, recursive), dist);
         r.metric = if a.has(attr::F_MED) { a.med } else { 0 };
         r.tag = a.x().tag;
+        r.learned = self.peers[from as usize].as_ref().map(|p| rib_api::Learned { from: p.ip(), asn: crate::wire::aspath::neighbor_as(&a.as_path) });
         Some((r, table))
     }
 
@@ -2606,7 +2607,5 @@ fn tracked_nexthop(a: &Attrs) -> IpAddr {
 }
 
 fn ifindex_by_name(n: &str) -> Option<u32> {
-    let n = std::ffi::CString::new(n).ok()?;
-    // SAFETY: reads a terminated string.
-    Some(unsafe { libc::if_nametoindex(n.as_ptr()) }).filter(|i| *i != 0)
+    nix::net::if_::if_nametoindex(n).ok()
 }

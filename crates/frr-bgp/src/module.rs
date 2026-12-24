@@ -132,8 +132,12 @@ fn apply(t: &mut Tree, lines: &[(usize, &ConfigLine)], out: &mut [Result<(), Cmd
         }
     }
     if bad.is_none() {
-        new.settle();
+        let gone = new.settle();
+        // Something new must not disappear without a word, as what lacks a neighbour. One by
+        // one it shows whether it is wrong, or was only removed again later on.
+        let about = |l: &ConfigLine| l.line.strip_prefix("neighbor ").and_then(|l| l.split(' ').next()).is_some_and(|n| gone.iter().any(|g| g == n));
         match new.compile() {
+            _ if lines.len() > 1 && lines.iter().any(|l| about(l.1)) => bad = Some(CmdError::Unknown),
             Ok((_, w)) if w.is_empty() => {
                 *t = new;
                 return;

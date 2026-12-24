@@ -1,42 +1,13 @@
 //! Passwords of the command line: `password`, `enable password`.
 
-use crate::host::lock;
 use module_api::warn;
-use std::ffi::{c_char, CStr, CString};
-use std::sync::Mutex;
-
-type Crypt = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char;
-
-/// The C library's `crypt`, which also knows what FRR has written. Not linked, so that
-/// the program starts without it.
-fn crypt(password: &str, salt: &str) -> Option<String> {
-    // It returns a static buffer.
-    static ONE: Mutex<()> = Mutex::new(());
-    let _g = lock(&ONE);
-    let (p, s) = (CString::new(password).ok()?, CString::new(salt).ok()?);
-    // SAFETY: that is the function's type, and both strings are valid.
-    unsafe {
-        let lib = [c"libcrypt.so.1", c"libcrypt.so.2"].iter().map(|n| libc::dlopen(n.as_ptr(), libc::RTLD_NOW)).find(|l| !l.is_null())?;
-        let f = libc::dlsym(lib, c"crypt".as_ptr());
-        if f.is_null() {
-            return None;
-        }
-        let r = std::mem::transmute::<*mut libc::c_void, Crypt>(f)(p.as_ptr(), s.as_ptr());
-        if r.is_null() {
-            return None;
-        }
-        // It says so like this if it does not know the method.
-        let r = CStr::from_ptr(r).to_str().ok()?;
-        (r.len() > 2 && !r.starts_with('*')).then(|| r.to_string())
-    }
-}
 
 fn hash(password: &str) -> Option<String> {
     const LETTERS: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let mut b = [0; 16];
     getrandom::fill(&mut b).ok()?;
     let salt: String = b.iter().map(|b| LETTERS[*b as usize % 64] as char).collect();
-    crypt(password, &format!("$6${salt}$"))
+    sys::crypt(password, &format!("$6${salt}$"))
 }
 
 /// In time that does not depend on where they differ.
@@ -57,7 +28,7 @@ fn split(line: &str) -> Option<(&str, bool, &str)> {
 /// Whether a password fits a statement of the configuration.
 pub fn fits(line: &str, password: &str) -> bool {
     match split(line) {
-        Some((_, true, h)) => match crypt(password, h) {
+        Some((_, true, h)) => match sys::crypt(password, h) {
             Some(c) => same(&c, h),
             None => {
                 warn!("cannot compare an encrypted password; is libcrypt installed?");
@@ -119,8 +90,8 @@ mod tests {
         assert!(fits(&e, "secret") && !fits(&e, "secres") && !fits(&e, ""));
         assert_eq!(encrypted(&e), e);
         assert_eq!(encrypted("hostname a"), "hostname a");
-        // As FRR writes them: crypt("zebra", "ab").
-        let des = crypt("zebra", "ab").unwrap();
+        // As FRR writes them: sys::crypt("zebra", "ab").
+        let des = sys::crypt("zebra", "ab").unwrap();
         assert!(des.len() == 13 && fits(&format!("password 8 {des}"), "zebra"));
         let old = format!("hostname a\n{e}\n");
         assert_eq!(keep_encrypted("enable password secret\npassword secret\n", &old), format!("{e}\npassword secret\n"));

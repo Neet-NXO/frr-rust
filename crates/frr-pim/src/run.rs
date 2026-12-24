@@ -289,6 +289,8 @@ fn route_of(n: &NextHopStatus) -> Route {
         distance: n.distance,
         metric: n.metric,
         prefix_len: n.prefix.map_or(0, |p| p.len()),
+        gateways: n.gateways.clone(),
+        learned: n.learned.map(|l| (l.from, l.asn)),
     }
 }
 

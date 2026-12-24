@@ -266,7 +266,7 @@ impl Engine {
 
     /// The peer from which announcements of an RP are accepted (RFC 3618, 10.1.3).
     /// `Err`: the route is not known yet.
-    fn msdp_rpf(&mut self, rp: IpAddr) -> Result<Option<IpAddr>, ()> {
+    pub(super) fn msdp_rpf(&mut self, rp: IpAddr) -> Result<Option<IpAddr>, ()> {
         let up = |a: &IpAddr| self.msdp.peers.get(a).is_some_and(|p| p.state == PeerState::Established);
         if up(&rp) {
             return Ok(Some(rp));
@@ -276,7 +276,14 @@ impl Engine {
         }
         let Some(r) = self.routes.get(&rp).and_then(|t| t.route.as_ref()) else { return Err(()) };
         let up = |a: &IpAddr| self.msdp.peers.get(a).is_some_and(|p| p.state == PeerState::Established);
-        Ok(r.nexthops.iter().filter_map(|n| n.gateway).find(up))
+        let Some((from, asn)) = r.learned else {
+            return Ok(r.nexthops.iter().filter_map(|n| n.gateway).chain(r.gateways.iter().copied()).find(up));
+        };
+        // (ii) the next hop of BGP, (iii) the neighbor that announced the route, or
+        // (iv) the peer with the highest address in the closest AS. FRR takes the lowest,
+        // and leaves (iii) out.
+        let near = self.msdp.peers.iter().filter(|(a, p)| p.conf.asn == Some(asn) && up(a)).map(|x| *x.0).max();
+        Ok(r.gateways.iter().copied().chain([from]).find(up).or(near))
     }
 
     fn msdp_sa(&mut self, from: IpAddr, rp: IpAddr, entries: Vec<(IpAddr, IpAddr)>) {

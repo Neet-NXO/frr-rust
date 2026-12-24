@@ -404,11 +404,21 @@ pub struct RouteAttrs {
     pub src: Option<IpAddr>,
     /// Largest packet to send over the route, if not that of the interface.
     pub mtu: Option<u32>,
+    /// Who announced it, if BGP did.
+    pub learned: Option<Learned>,
+}
+
+/// Where a route of BGP is from.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Learned {
+    pub from: IpAddr,
+    /// The closest AS on the way, 0 if it is ours.
+    pub asn: u32,
 }
 
 impl RouteAttrs {
     pub fn new(group: NextHopGroup, distance: u8) -> RouteAttrs {
-        RouteAttrs { group, distance, metric: 0, tag: 0, src: None, mtu: None }
+        RouteAttrs { group, distance, metric: 0, tag: 0, src: None, mtu: None, learned: None }
     }
     pub fn metric(mut self, m: u32) -> RouteAttrs {
         self.metric = m;
@@ -552,6 +562,10 @@ pub struct NextHopStatus {
     pub distance: u8,
     /// The resolving route: the longest match that is usable.
     pub prefix: Option<Prefix>,
+    /// Its gateways as they were given to the RIB, not resolved.
+    pub gateways: Vec<IpAddr>,
+    /// Who announced it, if BGP did.
+    pub learned: Option<Learned>,
 }
 
 /// What to do with a packet that arrives with a label of ours on top.

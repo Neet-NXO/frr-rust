@@ -123,6 +123,7 @@ struct PathKey {
     map_src: Option<IpAddr>,
     /// Which connection of the protocol it is from, see `Rib::new_generation`.
     generation: bool,
+    learned: Option<Learned>,
 }
 
 impl PathKey {
@@ -598,7 +599,7 @@ impl Core {
 
     fn attrs(&self, k: &PathKey) -> RouteAttrs {
         let g = &self.groups[k.group].key;
-        RouteAttrs { group: g.nhs.clone(), distance: k.distance, metric: k.metric, tag: k.tag, src: k.src, mtu: g.mtu }
+        RouteAttrs { group: g.nhs.clone(), distance: k.distance, metric: k.metric, tag: k.tag, src: k.src, mtu: g.mtu, learned: k.learned }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -922,6 +923,9 @@ struct Reach {
     connected: bool,
     distance: u8,
     prefix: Prefix,
+    /// Of the route.
+    group: Option<u32>,
+    learned: Option<Learned>,
 }
 
 /// Next hop resolution. Read-only, so that the result does not depend on the
@@ -1096,7 +1100,7 @@ impl Resolver<'_> {
             // The last router on the way: `a` is a neighbor on this interface.
             None => self.direct(Some(a), r.ifindex, a.is_ipv6(), &NextHop { weight: r.weight, encap: r.encap, ..NextHop::interface(0) }),
         }).collect();
-        Some(Some(Reach { nhs, metric: path.metric, connected: path.proto == Proto::Connected, distance: path.distance, prefix }))
+        Some(Some(Reach { nhs, metric: path.metric, connected: path.proto == Proto::Connected, distance: path.distance, prefix, group: Some(path.group), learned: path.learned }))
     }
 }
 
@@ -1215,7 +1219,7 @@ impl Rib {
     /// The caller must add a reference.
     fn intern(&mut self, vrf: u32, v6: bool, proto: Proto, generation: bool, a: &RouteAttrs, fec: Option<Rc<Vec<FecLabel>>>, (skip, map_src): (u64, Option<IpAddr>)) -> u32 {
         let group = self.intern_group(GroupKey { vrf, v6, nhs: a.group.clone(), fec, mtu: a.mtu, skip });
-        let key = PathKey { group, metric: a.metric, tag: a.tag, proto, distance: a.distance, src: a.src, map_src, generation };
+        let key = PathKey { group, metric: a.metric, tag: a.tag, proto, distance: a.distance, src: a.src, map_src, generation, learned: a.learned };
         let core = &mut self.core;
         *core.path_ids.entry(key).or_insert_with(|| {
             core.groups[group].refs += 1;
@@ -1624,6 +1628,8 @@ impl Rib {
                 connected: false,
                 distance: base.as_ref().map_or(0, |b| b.distance),
                 prefix: base.map_or(Prefix::host(addr), |b| b.prefix),
+                group: None,
+                learned: None,
             });
         }
         let mut ifindexes: Vec<u32> = r.iter().flat_map(|r| r.nhs.iter().map(|n| n.ifindex)).collect();
@@ -1649,6 +1655,8 @@ impl Rib {
                 ..NextHop::interface(n.ifindex)
             }).collect(),
             distance: r.as_ref().map_or(0, |r| r.distance),
+            gateways: r.as_ref().and_then(|r| r.group).map_or(vec![], |g| self.core.groups[g].key.nhs.nexthops().iter().filter_map(|n| n.gateway).collect()),
+            learned: r.as_ref().and_then(|r| r.learned),
             prefix: r.map(|r| r.prefix),
         }
     }

@@ -6,8 +6,13 @@ version.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
-rustix = { version = "1", features = ["net"] }
+sys = { path = "../sys" }
+nix = { version = "0.32", features = ["sched", "signal", "syslog", "user"] }
+rustix = { version = "1", features = ["fs", "net", "process", "stdio", "system", "termios", "thread"] }
 getrandom = "0.4"
 constant_time_eq = "0.6"
 lexopt = "0.3"
@@ -33,6 +38,8 @@ srte = { path = "../srte" }
 northbound = { path = "../northbound" }
 libc = "0.2"
 regex = "1"
+serde = { version = "1", features = ["derive"] }
+similar = "3"
 mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]

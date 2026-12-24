@@ -15,7 +15,7 @@ impl Test {
     /// All modules in this process, in a network of their own.
     fn new(name: &str) -> Test {
         // SAFETY: only a system call. It concerns this thread, and those that it starts.
-        assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0, "needs root");
+        nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).expect("needs root");
         let modules: Vec<Box<dyn Module>> = vec![
             Box::new(frr::core::Core { names_machine: false }),
             Box::new(zebra::module::ZebraModule { graceful: Default::default(), retain: false }),
@@ -176,9 +176,9 @@ fn show_a_part() {
         l.split(';').for_each(|l| assert!(s.execute(l, &mut o).is_ok()));
         String::from_utf8(o).unwrap().lines().filter(|l| *l != "!").map(|l| l.to_string() + "\n").collect::<String>()
     };
-    run("configure;ip prefix-list P1 seq 5 permit any;ip prefix-list P2 seq 5 permit any;ip route 10.0.0.0/8 blackhole");
+    run("conf t;ip prefix-list P1 seq 5 permit any;ip prefix-list P2 seq 5 permit any;ip route 10.0.0.0/8 blackhole");
     run("interface eth1; description one;interface eth10; description ten");
-    run("router bgp 65000;neighbor 10.0.0.1 remote-as 1;neighbor 10.0.0.11 remote-as 2;no bgp ebgp-requires-policy;address-family ipv4 unicast;neighbor 10.0.0.1 weight 5;network 10.0.0.0/8;end;configure");
+    run("router bgp 65000;neighbor 10.0.0.1 remote-as 1;neighbor 10.0.0.11 remote-as 2;no bgp ebgp-requires-policy;address-family ipv4 unicast;neighbor 10.0.0.1 weight 5;network 10.0.0.0/8;end;conf t");
     assert_eq!(run("show ip prefix"), "ip prefix-list P1 seq 5 permit any\nip prefix-list P2 seq 5 permit any\n");
     assert_eq!(run("show ip prefix-list P2"), "ip prefix-list P2 seq 5 permit any\n");
     assert_eq!(run("show ip route"), "ip route 10.0.0.0/8 blackhole\n");
@@ -196,6 +196,26 @@ fn show_a_part() {
     assert!(run("show modules").contains("running") && run("do show ip route 10.0.0.0/8").contains("S>"));
     assert_eq!(run("show route-map"), "Nothing is configured here. For the state: do show route-map\n");
     // What waits for `commit` is told apart.
-    let r = run("end;configure private;router bgp 65000;neighbor 10.0.0.12 remote-as 3;show neighbor 10.0.0.12;end;discard;end");
+    let r = run("end;configure transaction;router bgp 65000;neighbor 10.0.0.12 remote-as 3;show neighbor 10.0.0.12;end;discard;end");
     assert!(r.starts_with("To be committed:\nrouter bgp 65000\n neighbor 10.0.0.12 remote-as 3\n"), "{r}");
+}
+
+/// A wrong statement is reported, also when another neighbour is removed together with it.
+#[test]
+fn nothing_disappears_silently() {
+    let t = Test::new("orphans");
+    let lines = |l: &str| module_api::config::parse(l);
+    let base = "router bgp 65000\n neighbor 10.0.0.1 remote-as 1\n neighbor 10.0.0.2 remote-as 2\n neighbor 10.0.0.2 weight 5\nexit\n";
+    assert!(t.0.configure(&lines(base)).errors.is_empty());
+    let r = t.0.configure(&lines("router bgp 65000\n no neighbor 10.0.0.1\n neighbor 10.0.0.9 weight 7\n neighbor 10.0.0.2 timers 5 15\n"));
+    assert_eq!(r.errors, [(2, "neighbor 10.0.0.9: remote-as is missing".to_string())]);
+    // Removed again later on: that is no mistake.
+    let r = t.0.configure(&lines("router bgp 65000\n neighbor 10.0.0.3 remote-as 3\n neighbor 10.0.0.3 weight 7\n no neighbor 10.0.0.3 remote-as 3\n"));
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    // Another in its place keeps the rest.
+    let r = t.0.configure(&lines("router bgp 65000\n no neighbor 10.0.0.2 remote-as 2\n neighbor 10.0.0.2 remote-as 4\n"));
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    let c = t.0.running().render();
+    assert!(!c.contains("10.0.0.1 ") && !c.contains("10.0.0.3") && !c.contains("10.0.0.9"), "{c}");
+    assert!(c.contains("10.0.0.2 remote-as 4") && c.contains("10.0.0.2 weight 5") && c.contains("10.0.0.2 timers 5 15"), "{c}");
 }

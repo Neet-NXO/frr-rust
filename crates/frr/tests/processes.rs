@@ -6,7 +6,6 @@ use frr::child::ServiceDef;
 use frr::core;
 use module_api::*;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Run, ExitCode, Stdio};
@@ -265,15 +264,11 @@ impl Test {
 
 fn kill(pid: i32, s: i32) {
     assert!(pid > 1);
-    assert_eq!(unsafe { libc::kill(pid, s) }, 0);
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::try_from(s).unwrap()).unwrap();
 }
 /// The process that made the socket at the other end.
 fn listener(s: &UnixStream) -> i32 {
-    let mut c = libc::ucred { pid: 0, uid: 0, gid: 0 };
-    let mut len = size_of::<libc::ucred>() as u32;
-    let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut c).cast(), &mut len) };
-    assert_eq!(r, 0);
-    c.pid
+    rustix::net::sockopt::socket_peercred(&s).unwrap().pid.as_raw_nonzero().get()
 }
 fn alive(pid: i32) -> bool {
     // A zombie does not count.
@@ -367,7 +362,7 @@ fn the_rib_restarts() {
 fn the_management_restarts() {
     let t = Test::new("mgmt", CONF);
     // Not in the file.
-    t.run("conf t;hostname other;ip prefix-list P permit any;bfd;aa 9;end;conf private;bfd;bb 9;commit confirmed 1");
+    t.run("conf t;hostname other;ip prefix-list P permit any;bfd;aa 9;end;conf transaction;bfd;bb 9;commit confirmed 1");
     let old = t.conf();
     assert!(old.contains("other") && old.contains("aa 9") && old.contains("bb 9"));
     let pids = t.pids();
@@ -423,13 +418,19 @@ fn the_main_process_is_killed() {
 fn a_check_changes_nothing() {
     let t = Test::new("check", CONF);
     let pids = t.pids();
-    assert_eq!(t.run("conf private;bfd;aa 5;no bb 2;commit check"), "No errors\n");
-    assert_eq!(t.run("conf private;bfd;aa 5;xx 6;commit check"), "% 'xx 6': Unknown command: xx 6\n");
+    assert_eq!(t.run("conf transaction;bfd;aa 5;no bb 2;commit check"), "No errors\n");
+    assert_eq!(t.run("conf transaction;bfd;aa 5;xx 6;commit check"), "% 'xx 6': Unknown command: xx 6\n");
     // What would kill it.
-    assert!(t.run("conf private;bfd;aa crash;commit check").ends_with(": aa: panic: bad statement\n"));
-    assert!(t.run("conf private;bfd;aa abort;commit check").starts_with("% this configuration ends the process"));
-    assert_eq!(t.run("conf private;commit check"), "% no changes\n");
-    assert_eq!(t.run("conf t;commit check"), "% nothing to check; see `configure private`\n");
+    assert!(t.run("conf transaction;bfd;aa crash;commit check").ends_with(": aa: panic: bad statement\n"));
+    assert!(t.run("conf transaction;bfd;aa abort;commit check").starts_with("% this configuration ends the process"));
+    assert_eq!(t.run("conf transaction;commit check"), "% no changes\n");
+    // The section that one is in, or everything. `no` takes what is inside with it.
+    let text = "conf transaction;show | compare;hostname x;bfd;aa 5;show | compare;do show | compare;exit;show hostname | comp;show | compare | more";
+    let shown = t.run(text);
+    let (bfd, host) = (" bfd\n+ aa 5\n", "-hostname r\n+hostname x\n");
+    assert!(shown.starts_with(&format!("No differences\n{bfd}{host}{bfd}{host}{host}{bfd}")), "{shown}");
+    assert!(t.run("conf transaction;bfd;xx 6;show | compare").ends_with("% 'xx 6': Unknown command: xx 6\n"));
+    assert_eq!(t.run("conf t;commit check"), "% nothing to check; see `configure transaction`\n");
     let f = t.dir.join("new.conf");
     let log = t.dir.join("not-made");
     std::fs::write(&f, format!("log file {}\nbfd\n aa 1\n\n yy\n", log.display())).unwrap();
@@ -470,7 +471,7 @@ fn a_file_is_applied() {
     assert_eq!(t.run("commit cancel"), "% nothing to take back\n");
     assert_eq!(apply(&new, "confirmed 1"), "");
     eventually("the time is over", || sorted(&t.conf()) == sorted(&old));
-    assert_eq!(apply(&new, "confirmed 1") + &t.run("commit"), "");
+    assert_eq!(apply(&new, "confirmed 1") + &t.run("commit"), "Confirmed: the last commit stays\n");
     std::thread::sleep(Duration::from_millis(1500));
     assert!(t.conf().contains("aa 5"));
     t.end();

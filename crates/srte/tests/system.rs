@@ -4,7 +4,6 @@ use proto_rt::Sock;
 use srte::packet::*;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream};
-use std::os::fd::BorrowedFd;
 use std::time::{Duration, Instant};
 use testnet::*;
 
@@ -68,7 +67,7 @@ impl Listener {
         let end = Instant::now() + Duration::from_secs(60);
         loop {
             if let Some((s, _)) = self.0.accept().unwrap() {
-                let s = TcpStream::from(unsafe { BorrowedFd::borrow_raw(s.fd()) }.try_clone_to_owned().unwrap());
+                let s = TcpStream::from(s.socket().try_clone().unwrap());
                 s.set_nonblocking(false).unwrap();
                 return s;
             }

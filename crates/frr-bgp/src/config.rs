@@ -946,7 +946,7 @@ pub const NOTHING: &str = "nothing to remove";
 
 /// Neighbours whose AS is not known any more go with all their statements, and so do the
 /// members and listen ranges of a peer group that is gone. As in FRR.
-fn prune(router: &mut Vec<Node>) {
+fn prune(router: &mut Vec<Node>, gone_too: &mut Vec<String>) {
     loop {
         let words: Vec<Vec<&str>> = router.iter().map(|n| toks(&n.line)).collect();
         let has = |name: &str, what: &str| words.iter().any(|w| w.len() > 3 && w[..3] == ["neighbor", name, what]);
@@ -973,6 +973,7 @@ fn prune(router: &mut Vec<Node>) {
         };
         router.retain(|n| !gone(n));
         router.iter_mut().for_each(|n| n.sub.retain(|y| !gone(y)));
+        gone_too.extend(lost);
     }
 }
 
@@ -1019,10 +1020,13 @@ impl Tree {
 
     /// To be called after a series of statements: what depended on something that is gone
     /// goes too. Not sooner, because the next statement can put another in its place.
-    pub fn settle(&mut self) {
+    /// Returns the names of neighbours whose statements were removed.
+    pub fn settle(&mut self) -> Vec<String> {
+        let mut gone = vec![];
         if std::mem::take(&mut self.lost) {
-            self.nodes.iter_mut().filter(|n| n.line.starts_with("router bgp")).for_each(|n| prune(&mut n.sub));
+            self.nodes.iter_mut().filter(|n| n.line.starts_with("router bgp")).for_each(|n| prune(&mut n.sub, &mut gone));
         }
+        gone
     }
 
     /// Apply one statement inside the given sections. The sections are opened

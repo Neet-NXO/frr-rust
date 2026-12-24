@@ -5,8 +5,15 @@ use std::io::{self, Write};
 
 const HISTORY: usize = 1000;
 
+/// What comes while a line is edited.
+pub enum Key {
+    Byte(u8),
+    /// Something to tell the user at once.
+    Notice(String),
+}
+
 /// Where the bytes that are typed come from. `None`: there are no more.
-pub type Input<'a> = dyn FnMut() -> io::Result<Option<u8>> + 'a;
+pub type Input<'a> = dyn FnMut() -> io::Result<Option<Key>> + 'a;
 /// What can follow a text, as `Session::complete` says it.
 pub type Complete<'a> = dyn FnMut(&str) -> io::Result<Vec<String>> + 'a;
 
@@ -27,7 +34,7 @@ impl Editor {
 
     /// Read a line from a terminal that neither echoes nor edits. `None` at the end
     /// of input.
-    pub fn read(&mut self, prompt: &str, byte: &mut Input, out: &mut dyn Write, complete: &mut Complete) -> io::Result<Option<String>> {
+    pub fn read(&mut self, prompt: &str, input: &mut Input, out: &mut dyn Write, complete: &mut Complete) -> io::Result<Option<String>> {
         let (mut l, mut at): (Vec<char>, usize) = (vec![], 0);
         let mut hist = self.history.len();
         loop {
@@ -37,7 +44,14 @@ impl Editor {
                 write!(out, "\x1b[{}D", l.len() - at)?;
             }
             out.flush()?;
-            let Some(b) = byte()? else { return Ok(None) };
+            let b = match input()? {
+                None => return Ok(None),
+                Some(Key::Byte(b)) => b,
+                Some(Key::Notice(t)) => {
+                    show(out, &t)?;
+                    continue;
+                }
+            };
             match b {
                 b'\r' | b'\n' => {
                     writeln!(out, "\r")?;
@@ -86,11 +100,11 @@ impl Editor {
                 14 | 16 => recall(&self.history, &mut hist, b == 16, &mut l, &mut at),
                 27 => {
                     // ESC [ letter, ESC O letter or ESC [ number ~
-                    let Some(b'[' | b'O') = byte()? else { continue };
-                    let (mut n, mut c) = (0u32, byte()?.unwrap_or(0));
+                    let Some(b'[' | b'O') = typed(input, out)? else { continue };
+                    let (mut n, mut c) = (0u32, typed(input, out)?.unwrap_or(0));
                     while c.is_ascii_digit() || c == b';' {
                         n = n.wrapping_mul(10).wrapping_add((c as u32).wrapping_sub(48));
-                        c = byte()?.unwrap_or(0);
+                        c = typed(input, out)?.unwrap_or(0);
                     }
                     match (c, n) {
                         (b'A' | b'B', _) => recall(&self.history, &mut hist, c == b'A', &mut l, &mut at),
@@ -141,7 +155,7 @@ impl Editor {
                 0xc0.. => {
                     let mut v = vec![b];
                     for _ in 0..(b.leading_ones() as usize - 1).min(3) {
-                        v.extend(byte()?);
+                        v.extend(typed(input, out)?);
                     }
                     for c in String::from_utf8_lossy(&v).chars() {
                         l.insert(at, c);
@@ -150,6 +164,21 @@ impl Editor {
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+/// Above the line that is being edited.
+fn show(out: &mut dyn Write, notice: &str) -> io::Result<()> {
+    write!(out, "\r\x1b[J*** {notice}\r\n")
+}
+
+fn typed(input: &mut Input, out: &mut dyn Write) -> io::Result<Option<u8>> {
+    loop {
+        match input()? {
+            None => return Ok(None),
+            Some(Key::Byte(b)) => return Ok(Some(b)),
+            Some(Key::Notice(t)) => show(out, &t)?,
         }
     }
 }

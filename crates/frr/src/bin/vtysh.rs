@@ -1,12 +1,18 @@
 //! Command line client. All knowledge about commands is in the server.
 
-use frr::edit::Editor;
+use nix::unistd::{getegid, getgroups, getuid, Group, User};
+use std::os::unix::process::CommandExt;
+use rustix::termios::{tcgetattr, tcsetattr, InputModes, LocalModes, OptionalActions, Termios};
+use frr::edit::{Editor, Key};
+use frr::server::{NOTICE, TERMINAL};
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use frr::pager::{self, Pager};
 use lexopt::prelude::*;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 const USAGE: &str = "\
 Usage: vtysh [-s SOCKET] [-c COMMAND]... [-f FILE] [-b]
@@ -20,6 +26,9 @@ Usage: vtysh [-s SOCKET] [-c COMMAND]... [-f FILE] [-b]
               Subsystem netconf /usr/bin/vtysh --netconf
 
 Without -c, -f or -b, commands are read from the terminal or standard input.
+`configure` puts each statement into effect at once; `configure
+transaction` collects them for `commit`, and `show | compare` shows what is different.
+
 Tab completes, ? shows what can follow. On a terminal long output stops after 50
 lines: space goes on, q ends it. `terminal length N` changes that, 0 is for no
 pauses, and `| no-more` after a command as well.";
@@ -28,13 +37,55 @@ struct Server {
     tx: UnixStream,
     rx: BufReader<UnixStream>,
     prompt: String,
+    /// What the server has said without being asked.
+    notices: VecDeque<String>,
 }
 
 impl Server {
+    /// One line that is not part of an answer.
+    fn notice(&mut self) -> io::Result<()> {
+        let mut l = String::new();
+        self.rx.read_line(&mut l)?;
+        self.notices.push_back(l.trim_matches(|c| c == NOTICE as char || c == '\n').into());
+        Ok(())
+    }
+
+    /// Ask; notices can come before the answer.
+    fn send(&mut self, line: &str) -> io::Result<()> {
+        self.tx.write_all(format!("{}\n", line.replace('\n', " ")).as_bytes())?;
+        while self.rx.fill_buf()?.first() == Some(&NOTICE) {
+            self.notice()?;
+        }
+        Ok(())
+    }
+
+    /// Wait for a key or a notice.
+    fn key(&mut self) -> io::Result<Option<Key>> {
+        // If the server has ended, the next command will tell.
+        let mut there = true;
+        loop {
+            if let Some(n) = self.notices.pop_front() {
+                return Ok(Some(Key::Notice(n)));
+            }
+            let mut fds = [sys::watch(&io::stdin(), false), sys::watch(&self.tx, false)];
+            if self.rx.buffer().is_empty() {
+                sys::poll(if there { &mut fds } else { &mut fds[..1] }, None);
+            }
+            if there && (fds[1].revents != 0 || !self.rx.buffer().is_empty()) {
+                there = !self.rx.fill_buf()?.is_empty();
+                if there {
+                    self.notice()?;
+                }
+            } else if fds[0].revents != 0 {
+                return Ok(byte()?.map(Key::Byte));
+            }
+        }
+    }
+
     /// Copies the answer to `out`. False if the command failed; an error if the
     /// connection ended, which `exit` does too.
     fn ask(&mut self, line: &str, out: &mut dyn Write) -> io::Result<bool> {
-        self.tx.write_all(format!("{}\n", line.replace('\n', " ")).as_bytes())?;
+        self.send(line)?;
         loop {
             let b = self.rx.fill_buf()?;
             if b.is_empty() {
@@ -57,7 +108,7 @@ impl Server {
         if height == 0 {
             return self.ask(line, &mut io::stdout());
         }
-        self.tx.write_all(format!("{}\n", line.replace('\n', " ")).as_bytes())?;
+        self.send(line)?;
         let rx = &mut self.rx;
         std::thread::scope(|s| {
             let (tx, chunks) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -144,6 +195,13 @@ fn main() -> ExitCode {
         }
     };
     let socket = socket.unwrap_or_else(|| "/run/frr/vtysh.sock".into());
+    let refused = |p: &Path| UnixStream::connect(p).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
+    if refused(Path::new(&socket)) {
+        // Does not return if it works.
+        let why = enter_group();
+        eprintln!("vtysh: {socket}: {why}");
+        return ExitCode::FAILURE;
+    }
     if netconf {
         let p = netconf_socket(&socket);
         return match bridge(&p) {
@@ -156,7 +214,7 @@ fn main() -> ExitCode {
     }
     let run = || -> io::Result<bool> {
         let tx = UnixStream::connect(&socket)?;
-        let mut s = Server { rx: BufReader::with_capacity(1 << 16, tx.try_clone()?), tx, prompt: String::new() };
+        let mut s = Server { rx: BufReader::with_capacity(1 << 16, tx.try_clone()?), tx, prompt: String::new(), notices: VecDeque::new() };
         if boot {
             return s.ask("configuration reload", &mut io::stdout());
         }
@@ -182,6 +240,34 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Who has just been added to the group would have to log in again. Instead, start once
+/// more as a member. Returns why that is not possible.
+fn enter_group() -> String {
+    const GROUP: &str = "frrvty";
+    const AGAIN: &str = "VTYSH_GROUP";
+    let refused = || format!("permission denied: only root and members of the group {GROUP} may connect");
+    let group = Group::from_name(GROUP).ok().flatten();
+    let user = User::from_uid(getuid()).ok().flatten();
+    let (Some(group), Some(user)) = (group, user) else { return refused() };
+    let own = getegid() == group.gid || getgroups().is_ok_and(|g| g.contains(&group.gid));
+    if own || !group.mem.contains(&user.name) || std::env::var_os(AGAIN).is_some() {
+        return refused();
+    }
+    let Ok(me) = std::env::current_exe() else { return refused() };
+    let mut line = "exec".to_string();
+    for a in [me.into_os_string()].into_iter().chain(std::env::args_os().skip(1)) {
+        let Ok(a) = a.into_string() else { return refused() };
+        line += &format!(" {}", quoted(&a));
+    }
+    let e = Command::new("sg").args([GROUP, "-c", &line]).env(AGAIN, "1").exec();
+    format!("permission denied until {} logs in again as a member of the group {GROUP} (sg: {e})", user.name)
+}
+
+/// For any shell.
+fn quoted(a: &str) -> String {
+    format!("'{}'", a.replace('\'', r"'\''"))
 }
 
 /// In the directory that `frr` uses with the same `-s`, or next to the socket.
@@ -227,50 +313,47 @@ fn each(s: &mut Server, lines: impl Iterator<Item = io::Result<String>>) -> io::
 // ---- terminal ----
 
 /// Raw mode while a line is edited.
-struct Raw(libc::termios);
+struct Raw(Termios);
 impl Raw {
     fn new() -> io::Result<Raw> {
-        unsafe {
-            let mut t = std::mem::zeroed();
-            if libc::tcgetattr(0, &mut t) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut r = t;
-            r.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
-            r.c_iflag &= !(libc::IXON | libc::ICRNL);
-            libc::tcsetattr(0, libc::TCSADRAIN, &r);
-            Ok(Raw(t))
-        }
+        let t = tcgetattr(io::stdin())?;
+        let mut r = t.clone();
+        r.local_modes -= LocalModes::ICANON | LocalModes::ECHO | LocalModes::ISIG;
+        r.input_modes -= InputModes::IXON | InputModes::ICRNL;
+        tcsetattr(io::stdin(), OptionalActions::Drain, &r)?;
+        Ok(Raw(t))
     }
 }
 impl Drop for Raw {
     fn drop(&mut self) {
-        unsafe { libc::tcsetattr(0, libc::TCSADRAIN, &self.0) };
+        let _ = tcsetattr(io::stdin(), OptionalActions::Drain, &self.0);
     }
 }
 
 fn byte() -> io::Result<Option<u8>> {
+    // Not through the buffer of the standard library, whose content `poll` does not know.
     let mut b = [0];
-    Ok((io::stdin().lock().read(&mut b)? == 1).then_some(b[0]))
+    Ok((rustix::io::retry_on_intr(|| rustix::io::read(io::stdin(), &mut b))? == 1).then_some(b[0]))
 }
 
 fn interactive(s: &mut Server) -> io::Result<()> {
-    s.ask("", &mut io::sink())?;
+    s.ask(TERMINAL, &mut io::sink())?;
+    let s = RefCell::new(s);
     let mut editor = Editor::default();
     let mut lines = pager::LINES;
     loop {
         let line = {
             let _raw = Raw::new()?;
-            let prompt = s.prompt.clone();
+            let prompt = s.borrow().prompt.clone();
             let mut complete = |before: &str| {
                 let mut a = vec![];
-                s.ask(&format!("\t{before}"), &mut a)?;
+                s.borrow_mut().ask(&format!("\t{before}"), &mut a)?;
                 Ok(String::from_utf8_lossy(&a).lines().map(str::to_string).collect())
             };
-            editor.read(&prompt, &mut byte, &mut io::stdout(), &mut complete)?
+            editor.read(&prompt, &mut || s.borrow_mut().key(), &mut io::stdout(), &mut complete)?
         };
         let Some(l) = line else { return Ok(()) };
-        match s.ask_paged(&l, pager::length(&l, &mut lines)) {
+        match s.borrow_mut().ask_paged(&l, pager::length(&l, &mut lines)) {
             Ok(_) => {}
             // `exit`, whether abbreviated or not.
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),

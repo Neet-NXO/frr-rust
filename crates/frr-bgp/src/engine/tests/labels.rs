@@ -126,7 +126,7 @@ fn vrf_label() {
     send(&mut n, 2, V4Vpn, k.clone(), 55, Some("rt=65000:100"));
     n.e.handle(Event::Rib(RibEvent::NextHop(rib_api::NextHopStatus {
         vrf: VrfId::DEFAULT, addr: ip(2), reachable: true, connected: false, metric: 10, ifindexes: vec![3], color: 0,
-        labels: rib_api::Labels::new(&[900]).unwrap(), nexthops: vec![], distance: 110, prefix: None,
+        labels: rib_api::Labels::new(&[900]).unwrap(), nexthops: vec![], distance: 110, prefix: None, gateways: vec![], learned: None,
     })));
     n.run();
     assert_eq!(m.get(7, "10.9.0.0/16"), "10.0.0.2@0/[55] [200/0] recursive");
@@ -162,14 +162,14 @@ fn vpn_label_is_swapped_between_domains() {
     link(&mut n, 3, "eth0", &[], true);
     n.e.handle(Event::Rib(RibEvent::NextHop(rib_api::NextHopStatus {
         vrf: VrfId::DEFAULT, addr: ip(11), reachable: true, connected: true, metric: 0, ifindexes: vec![3], color: 0,
-        labels: Default::default(), nexthops: vec![], distance: 0, prefix: None,
+        labels: Default::default(), nexthops: vec![], distance: 0, prefix: None, gateways: vec![], learned: None,
     })));
     give(&mut n, 300, 64);
     let k = vpn_key("65009:1".parse().unwrap(), &"10.9.0.0/16".parse().unwrap());
     send(&mut n, 11, V4Vpn, k, 55, Some("rt=65000:100"));
     n.e.handle(Event::Rib(RibEvent::NextHop(rib_api::NextHopStatus {
         vrf: VrfId::DEFAULT, addr: ip(11), reachable: true, connected: true, metric: 0, ifindexes: vec![3], color: 0,
-        labels: Default::default(), nexthops: vec![], distance: 0, prefix: None,
+        labels: Default::default(), nexthops: vec![], distance: 0, prefix: None, gateways: vec![], learned: None,
     })));
     n.run();
     assert_eq!(m.label(300), "10.0.0.11/[55]");
@@ -280,7 +280,7 @@ fn srv6_import_encapsulates() {
     let reach = |n: &mut Net, reachable| {
         n.e.handle(Event::Rib(RibEvent::NextHop(rib_api::NextHopStatus {
             vrf: VrfId::DEFAULT, addr: sid, reachable, connected: false, metric: 10, ifindexes: vec![3], color: 0,
-            labels: Default::default(), nexthops: vec![], distance: 110, prefix: None,
+            labels: Default::default(), nexthops: vec![], distance: 110, prefix: None, gateways: vec![], learned: None,
         })));
         n.run();
     };

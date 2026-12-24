@@ -11,6 +11,10 @@ pub struct Route {
     pub distance: u8,
     pub metric: u32,
     pub prefix_len: u8,
+    /// Its gateways as the protocol has them, not resolved.
+    pub gateways: Vec<IpAddr>,
+    /// The neighbor that announced it and the closest AS, if it is from BGP.
+    pub learned: Option<(IpAddr, u32)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -133,7 +137,7 @@ impl Engine {
             }).collect();
             if let Some(distance) = l.iter().map(|x| x.1).min() {
                 let l: Vec<_> = l.into_iter().filter(|x| x.1 == distance).collect();
-                return Some(Route { metric: l[0].2, nexthops: l.into_iter().map(|x| x.0).collect(), connected: false, distance, prefix_len: len });
+                return Some(Route { metric: l[0].2, nexthops: l.into_iter().map(|x| x.0).collect(), connected: false, distance, prefix_len: len, ..Route::default() });
             }
         }
         None

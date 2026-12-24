@@ -1,0 +1,17 @@
+[package]
+name = "sys"
+description = "System calls that no maintained crate offers in a safe form. The only crate with unsafe code"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libc = "0.2"
+nix = { version = "0.32", features = ["signal"] }
+rustix = { version = "1", features = ["event"] }
+zerocopy = { version = "0.8", features = ["derive"] }
+
+# Not those of the workspace, which forbid unsafe code.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

@@ -6,8 +6,11 @@ version.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
+rustix = { version = "1", features = ["process", "thread"] }
 module-api = { path = "../module-api" }
 rib-api = { path = "../rib-api" }
 zebra = { path = "../zebra" }
-libc = "0.2"

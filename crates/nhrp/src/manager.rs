@@ -21,6 +21,8 @@ const DISTANCE: u8 = 10;
 const DEBUGS: [&str; 6] = ["common", "event", "interface", "kernel", "route", "vici"];
 /// Where strongSwan listens; the environment variable FRR_VICI_SOCKET overrides it.
 const VICI: [&str; 2] = ["/var/run/charon.vici", "/var/run/strongswan/charon.vici"];
+/// Another place, for tests.
+pub static VICI_SOCKET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 const VICI_RETRY: Duration = Duration::from_secs(2);
 const EVENT_RETRY: Duration = Duration::from_secs(10);
 /// What may wait for a program that does not read.
@@ -263,7 +265,7 @@ impl Manager {
         } else if due(&self.vici) {
             self.vici.retry = Some(now + VICI_RETRY);
             self.vici_reader = vici::Reader::default();
-            let own = std::env::var("FRR_VICI_SOCKET").ok();
+            let own = VICI_SOCKET.get().cloned().or_else(|| std::env::var("FRR_VICI_SOCKET").ok());
             let s = match &own {
                 Some(p) => connect(p),
                 None => connect(VICI[0]).or_else(|_| connect(VICI[1])),

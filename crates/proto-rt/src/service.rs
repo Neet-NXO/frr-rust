@@ -3,11 +3,12 @@ use module_api::{CmdError, Command, ConfigLine, Context, Instance, Module, Stop,
 use rib_api::{EventSink, RibEvent};
 use std::io::{self, Write};
 use std::marker::PhantomData;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+use sys::Wake;
 
 /// A file descriptor to wait for.
 #[derive(Clone, Copy, Debug)]
@@ -78,29 +79,10 @@ enum Msg<I> {
     Stop(Stop, Sender<()>),
 }
 
-struct Waker {
-    fd: OwnedFd,
-    signaled: AtomicBool,
-}
-
-impl Waker {
-    fn wake(&self) {
-        if !self.signaled.swap(true, Ordering::AcqRel) {
-            let one = 1u64;
-            unsafe { libc::write(self.fd.as_raw_fd(), &one as *const _ as *const _, 8) };
-        }
-    }
-    fn clear(&self) {
-        let mut v = 0u64;
-        unsafe { libc::read(self.fd.as_raw_fd(), &mut v as *mut _ as *mut _, 8) };
-        self.signaled.store(false, Ordering::Release);
-    }
-}
-
 /// Reaches a protocol's thread from anywhere, without blocking.
 pub struct Handle<I> {
     tx: Sender<Msg<I>>,
-    waker: Arc<Waker>,
+    waker: Arc<Wake>,
 }
 
 impl<I> Clone for Handle<I> {
@@ -169,14 +151,7 @@ impl<P: Protocol> Lazy<P> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(io::Error::other("the protocol has stopped"));
         }
-        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let waker = Arc::new(Waker {
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
-            signaled: AtomicBool::new(false),
-        });
+        let waker = Arc::new(Wake::new()?);
         let (tx, rx) = channel();
         let handle = Handle { tx, waker };
         let (h, ctx) = (handle.clone(), self.ctx.clone());
@@ -290,39 +265,20 @@ impl<P: Protocol> Module for ProtoModule<P> {
     }
 }
 
-fn run<P: Protocol>(p: &mut P, rx: Receiver<Msg<P::Input>>, waker: &Waker) {
+fn run<P: Protocol>(p: &mut P, rx: Receiver<Msg<P::Input>>, waker: &Wake) {
     let mut watches = vec![];
-    let mut fds: Vec<libc::pollfd> = vec![];
+    let mut fds: Vec<sys::pollfd> = vec![];
     loop {
         watches.clear();
         p.watches(&mut watches);
         fds.clear();
-        fds.push(libc::pollfd {
-            fd: waker.fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        fds.extend(watches.iter().map(|w| libc::pollfd {
-            fd: w.fd,
-            events: libc::POLLIN | if w.write { libc::POLLOUT } else { 0 },
-            revents: 0,
-        }));
+        fds.push(sys::watch(waker, false));
+        fds.extend(watches.iter().map(|w| sys::watch(&w.fd, w.write)));
         let wait = p.deadline().map(|d| {
             d.saturating_duration_since(Instant::now())
                 .min(Duration::from_secs(3600))
         });
-        let ts = wait.map(|d| libc::timespec {
-            tv_sec: d.as_secs() as _,
-            tv_nsec: d.subsec_nanos() as _,
-        });
-        let n = unsafe {
-            libc::ppoll(
-                fds.as_mut_ptr(),
-                fds.len() as _,
-                ts.as_ref().map_or(std::ptr::null(), |t| t),
-                std::ptr::null(),
-            )
-        };
+        let n = sys::poll(&mut fds, wait);
         let now = Instant::now();
         if n > 0 {
             for (f, w) in fds[1..].iter().zip(&watches) {
