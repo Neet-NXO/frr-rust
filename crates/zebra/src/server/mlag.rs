@@ -26,6 +26,9 @@ type Key = (u16, Mac);
 const LEAVE: Duration = Duration::from_millis(200);
 /// The kernel does not say when the other end of a bond is another one.
 const POLL: Duration = Duration::from_secs(3);
+/// How often to look, and for how long, whether the other end of a bond takes frames.
+const LOOK: Duration = Duration::from_millis(100);
+const WITHOUT_LACP: Duration = Duration::from_secs(5);
 /// So long a filter of a previous process stays without anybody who wants it.
 const LEFTOVER: Duration = Duration::from_secs(60);
 pub(super) const TABLE: &str = "bridge frr_mlag";
@@ -68,6 +71,10 @@ pub(super) struct Mlag {
     bonds: BTreeMap<u16, (u32, bool)>,
     /// Those of them with the same host as at the other router.
     common: BTreeMap<u16, (u32, bool)>,
+    /// Bonds whose other end takes frames, and those where it does not yet, since when.
+    ready: BTreeSet<u32>,
+    waiting: BTreeMap<u32, Instant>,
+    look_at: Option<Instant>,
     svis: BTreeMap<u32, u16>,
     lacp: BTreeMap<u32, Bond>,
     poll_at: Option<Instant>,
@@ -102,14 +109,14 @@ const ORDINARY: u16 = libc::NUD_REACHABLE | libc::NUD_STALE | libc::NUD_DELAY | 
 impl Mlag {
     pub fn new(filters: filter::Filters) -> Mlag {
         Mlag {
-            since: now(), leftover_at: Some(now() + LEFTOVER), setup: None, bridge: 0, peer: 0, bonds: BTreeMap::new(), common: BTreeMap::new(), svis: BTreeMap::new(),
+            since: now(), leftover_at: Some(now() + LEFTOVER), setup: None, bridge: 0, peer: 0, bonds: BTreeMap::new(), common: BTreeMap::new(), ready: BTreeSet::new(), waiting: BTreeMap::new(), look_at: None, svis: BTreeMap::new(),
             lacp: BTreeMap::new(), poll_at: None, undo: Undo::default(), own: BTreeSet::new(), own_set: BTreeSet::new(), heard: BTreeMap::new(),
             theirs: BTreeMap::new(), set: BTreeMap::new(), leaving: BTreeMap::new(), neigh: BTreeMap::new(), hold: BTreeSet::new(), news: vec![], told: None,
             filters, want: String::new(), written: None, applied: 0, failed: BTreeSet::new(), last: false,
         }
     }
     pub fn next(&self) -> Option<Instant> {
-        self.leaving.values().map(|l| l.0).min().into_iter().chain(self.poll_at).chain(self.leftover_at).min()
+        self.leaving.values().map(|l| l.0).min().into_iter().chain(self.poll_at).chain(self.look_at).chain(self.leftover_at).min()
     }
     fn on(&self) -> bool {
         self.setup.is_some() && self.bridge != 0
@@ -350,6 +357,12 @@ impl Server {
         if add {
             m.leaving.remove(&k);
             let place = m.place(port);
+            // Already heard through a bond that the host does not listen on yet, by its LACP.
+            let early = matches!(place, MlagPlace::Bond(i) if m.common.get(&i).is_some_and(|b| !b.1));
+            if early && m.theirs.get(&k).is_some_and(|t| !t.overruled) {
+                m.set.remove(&k);
+                return self.mlag_sync(k);
+            }
             if m.set.get(&k).is_some_and(|p| *p != port) {
                 m.set.remove(&k);
             }
@@ -409,6 +422,10 @@ impl Server {
         if self.mlag.poll_at.is_some_and(|p| p <= t) {
             self.mlag.poll_at = Some(t + POLL);
             self.mlag_read_bonds();
+        }
+        if self.mlag.look_at.is_some_and(|p| p <= t) {
+            self.mlag.look_at = None;
+            self.net_dirty = true;
         }
         if self.mlag.leftover_at.is_some_and(|p| p <= t) {
             self.mlag.leftover_at = None;
@@ -479,10 +496,11 @@ impl Server {
             self.mlag_leave_bridge();
             (self.mlag.bridge, self.mlag.peer) = (bridge, peer);
         }
-        let bonds: BTreeMap<u16, (u32, bool)> = s.bonds.iter().filter_map(|b| {
+        let there: Vec<(u16, u32, bool)> = s.bonds.iter().filter_map(|b| {
             let l = self.net.by_name(&b.name)?;
-            Some((b.id, (l.index, l.usable() && bridge != 0 && l.master == bridge)))
+            Some((b.id, l.index, l.usable() && bridge != 0 && l.master == bridge))
         }).collect();
+        let bonds: BTreeMap<u16, (u32, bool)> = there.into_iter().map(|(id, i, up)| (id, (i, self.mlag_bond_ready(i, up)))).collect();
         let all = std::mem::replace(&mut self.mlag.bonds, bonds.clone());
         let common: BTreeMap<u16, (u32, bool)> = bonds.iter().filter(|b| !s.bonds.iter().any(|x| x.id == *b.0 && x.alone)).map(|b| (*b.0, *b.1)).collect();
         let old = std::mem::replace(&mut self.mlag.common, common.clone());
@@ -544,6 +562,30 @@ impl Server {
         let m = &self.mlag;
         let hold = s.bonds.iter().filter_map(|b| Some((b.hold, m.bonds.get(&b.id)?.0))).filter(|(h, i)| *h || !ready && m.hold.contains(i)).map(|b| b.1).collect();
         self.mlag.hold = hold;
+    }
+
+    /// A bond has a carrier as soon as one of its members has. The host may need a while longer
+    /// until it takes frames there, and as long the other router has to serve it. One that
+    /// does not know LACP will not say so.
+    fn mlag_bond_ready(&mut self, i: u32, up: bool) -> bool {
+        if !up {
+            self.mlag.ready.remove(&i);
+            self.mlag.waiting.remove(&i);
+            return false;
+        }
+        if self.mlag.ready.contains(&i) {
+            return true;
+        }
+        let since = *self.mlag.waiting.entry(i).or_insert_with(now);
+        let members: Vec<u32> = self.net.links.values().filter(|l| l.master == i).map(|l| l.index).collect();
+        let told: Vec<bool> = members.into_iter().filter_map(|m| net::member_collecting(&mut self.ctl, m)).collect();
+        if !told.is_empty() && !told.contains(&true) && now() < since + WITHOUT_LACP {
+            self.mlag.look_at = Some(now() + LOOK);
+            return false;
+        }
+        self.mlag.waiting.remove(&i);
+        self.mlag.ready.insert(i);
+        true
     }
 
     /// Bonds call themselves the same on both routers.
@@ -692,6 +734,8 @@ impl Server {
             let (name, suppress) = (self.net.name(peer), self.net.links[&peer].suppress);
             if self.mlag_attempt(format!("turn off learning on {name}"), |c| net::set_port_learning(c, peer, false, suppress)) {
                 self.mlag.undo.learning = Some(peer);
+                // The kernel only tells about this in the terms of bridges.
+                self.net.links.entry(peer).and_modify(|l| l.learning = false);
             }
         }
         // Each router hears only some of the reports of a host.
@@ -726,7 +770,7 @@ impl Server {
                 MlagLacp { lacp: b.lacp, system: b.system, partner: b.partner, enabled }
             });
             let bridged = bridge != 0 && l.master == bridge;
-            Some(MlagPort { name: l.name.clone(), ifindex: l.index, up: l.usable(), bridged, mtu: l.mtu, vlans: if bridged && filtering { vlans(l.index) } else { vec![] }, bond })
+            Some(MlagPort { name: l.name.clone(), ifindex: l.index, up: l.usable() && !m.waiting.contains_key(&l.index), bridged, mtu: l.mtu, vlans: if bridged && filtering { vlans(l.index) } else { vec![] }, bond })
         };
         let bridge = self.net.links.get(&bridge).map(|b| {
             let ports: Vec<&Link> = self.net.links.values().filter(|l| l.master == b.index && l.vxlan.is_some()).collect();
@@ -842,6 +886,9 @@ impl Server {
         m.theirs.clear();
         m.bonds.clear();
         m.common.clear();
+        m.ready.clear();
+        m.waiting.clear();
+        m.look_at = None;
         m.lacp.clear();
         (m.bridge, m.peer, m.poll_at, m.told, m.applied) = (0, 0, None, None, 0);
         m.want.clear();

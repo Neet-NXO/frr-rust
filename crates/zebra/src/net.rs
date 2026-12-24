@@ -38,6 +38,7 @@ const IFLA_BOND_AD_INFO_PARTNER_MAC: u16 = 5;
 const IFLA_BOND_AD_ACTOR_SYS_PRIO: u16 = 24;
 const IFLA_BOND_AD_USER_PORT_KEY: u16 = 25;
 const IFLA_BOND_AD_ACTOR_SYSTEM: u16 = 26;
+const IFLA_BOND_SLAVE_AD_PARTNER_OPER_PORT_STATE: u16 = 8;
 const IFLA_VXLAN_LEARNING: u16 = 7;
 const IFLA_VXLAN_GROUP: u16 = 2;
 const IFLA_VXLAN_GROUP6: u16 = 16;
@@ -549,6 +550,20 @@ pub fn bond_of(s: &mut NlSock, index: u32) -> Option<Bond> {
             }
         }
         found = Some(b);
+    }).ok()?;
+    found
+}
+
+/// Whether the other end of a member says with LACP that it takes frames. `None`: it cannot be
+/// told.
+pub fn member_collecting(s: &mut NlSock, index: u32) -> Option<bool> {
+    // Synchronized and collecting. The latter alone may be left from before the link was down.
+    const READY: u16 = 0x18;
+    let mut found = None;
+    s.get(libc::RTM_GETLINK, &nl::ifinfomsg(index, 0, 0), |m| {
+        let info = Attrs::after(m.body, 16).find(|a| a.0 == IFLA_LINKINFO).map_or(&[][..], |a| a.1);
+        let data = Attrs::new(info).find(|a| a.0 == IFLA_INFO_SLAVE_DATA).map_or(&[][..], |a| a.1);
+        found = Attrs::new(data).find(|a| a.0 == IFLA_BOND_SLAVE_AD_PARTNER_OPER_PORT_STATE).map(|a| nl::rd16(a.1, 0) & READY == READY);
     }).ok()?;
     found
 }

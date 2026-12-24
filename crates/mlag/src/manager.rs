@@ -186,6 +186,14 @@ impl Manager {
 
     // ---- sockets ----
 
+    /// Something that is tried again and again.
+    fn failed(&mut self, e: String) {
+        if self.trouble.as_ref() != Some(&e) {
+            warn!("{e}");
+            self.trouble = Some(e);
+        }
+    }
+
     /// Follow interfaces and configuration.
     fn sync(&mut self, now: Instant) {
         let over = self.over().cloned();
@@ -205,7 +213,8 @@ impl Manager {
             for v6 in [false, true] {
                 let has = i.addrs.iter().any(|a| a.addr.is_ipv6() == v6);
                 if has && self.link.listen[v6 as usize].is_none() {
-                    let s = Sock::tcp(v6).and_then(|s| s.reuse()?.device(&i.name)?.ttl(255)).and_then(|s| {
+                    let s = Sock::tcp(v6).and_then(|s| s.reuse()?.device(&i.name)).and_then(|s| {
+                        s.unicast_ttl(255)?;
                         s.min_ttl(255)?;
                         let s = s.port(PORT)?;
                         s.listen()?;
@@ -213,7 +222,7 @@ impl Manager {
                     });
                     match s {
                         Ok(s) => self.link.listen[v6 as usize] = Some((self.token(), s)),
-                        Err(e) => warn!("listening on {}: {e}", i.name),
+                        Err(e) => self.failed(format!("listening on {}: {e}", i.name)),
                     }
                 }
                 let find = has && self.conf.pair.as_ref().is_some_and(|p| p.peer_address.is_none());
@@ -224,7 +233,7 @@ impl Manager {
                     let s = Sock::udp(v6).and_then(|s| s.reuse()?.device(&i.name)?.ttl(255)?.multicast_loop(false)?.control_traffic()?.port(PORT));
                     match s.and_then(|s| s.join(group, i.ifindex).map(|_| s)) {
                         Ok(s) => self.link.find[v6 as usize] = Some((self.token(), s)),
-                        Err(e) => warn!("looking for the other router on {}: {e}", i.name),
+                        Err(e) => self.failed(format!("looking for the other router on {}: {e}", i.name)),
                     }
                 }
             }
@@ -239,7 +248,7 @@ impl Manager {
                 match Sock::udp(b.addr.is_ipv6()).and_then(|s| s.reuse()?.device(&b.vrf)?.control_traffic()?.bind(at)) {
                     Ok(sock) => self.backup = Some(Backup { token: self.token(), sock, conf: b, seq: 0, sent: VecDeque::new(), heard: (0, 0) }),
                     // Tried again with each beat: the address may still come.
-                    Err(e) => self.trouble = Some(format!("the backup address: {e}")),
+                    Err(e) => self.failed(format!("the backup address: {e}")),
                 }
             }
         }
@@ -393,7 +402,8 @@ impl Manager {
             IpAddr::V6(a) => SocketAddr::V6(SocketAddrV6::new(a, PORT, 0, if scoped(a) { self.link.ifindex } else { 0 })),
             a => SocketAddr::new(a, PORT),
         };
-        let s = Sock::tcp(to.is_ipv6()).and_then(|s| s.device(&name)?.ttl(255)).and_then(|s| {
+        let s = Sock::tcp(to.is_ipv6()).and_then(|s| s.device(&name)).and_then(|s| {
+            s.unicast_ttl(255)?;
             s.min_ttl(255)?;
             s.no_delay()?;
             s.connect(at)?;
