@@ -66,7 +66,7 @@ fn code(p: Proto) -> char {
         Proto::Ldp => 'L',
         Proto::SrTe => 'T',
         Proto::Table => 't',
-        Proto::Vrrp | Proto::Bfd => '-',
+        Proto::Vrrp | Proto::Bfd | Proto::Mlag => '-',
     }
 }
 

@@ -1251,11 +1251,12 @@ fn evpn_multihoming() {
     // Cut off from the network.
     conf(&h, "interface u0\n evpn mh uplink");
     ip("link set u1 down");
-    eventually("bond held down", || !ip("link show bond1").contains("UP"));
+    // By its members, or the other end would go on sending.
+    eventually("bond held down", || !ip("link show m0").contains("UP") && ip("link show bond1").contains("NO-CARRIER"));
     wait();
     assert!(h.run("show running-config").unwrap().contains("es-df-pref 100\n no shutdown"));
     ip("link set u1 up");
-    eventually("bond released", || ip("link show bond1").contains(",UP"));
+    eventually("bond released", || ip("link show m0").contains(",UP") && ip("link show bond1").contains("LOWER_UP"));
     assert_eq!(net_index("bond1"), bond);
 }
 

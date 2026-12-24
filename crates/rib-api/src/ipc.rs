@@ -58,6 +58,8 @@ enum Request {
     SetSid(Ipv6Addr, Option<SidAction>),
     SetFlows(VrfId, Vec<FlowRule>),
     SetAdvertise(u32, bool),
+    SetMlag(Option<MlagSetup>),
+    MlagPeer(MlagPeer),
 }
 
 // ---- the protocol's end ----
@@ -194,6 +196,12 @@ impl RibClient for Remote {
     fn set_advertise(&self, ifindex: u32, on: bool) -> Result<(), RibClosed> {
         self.send(Request::SetAdvertise(ifindex, on))
     }
+    fn set_mlag(&self, s: Option<MlagSetup>) -> Result<(), RibClosed> {
+        self.send(Request::SetMlag(s))
+    }
+    fn mlag_peer(&self, p: MlagPeer) -> Result<(), RibClosed> {
+        self.send(Request::MlagPeer(p))
+    }
 }
 
 // ---- the RIB's end ----
@@ -321,6 +329,8 @@ fn carry_out(rib: &dyn RibClient, r: Request) -> Result<(), RibClosed> {
         Request::SetSid(s, a) => rib.set_sid(s, a),
         Request::SetFlows(v, r) => rib.set_flows(v, r),
         Request::SetAdvertise(i, on) => rib.set_advertise(i, on),
+        Request::SetMlag(s) => rib.set_mlag(s),
+        Request::MlagPeer(p) => rib.mlag_peer(p),
     }
 }
 
@@ -407,7 +417,19 @@ mod tests {
             Request::SetRemoteMac(1, [9; 6], Some(a("1.1.1.1")), Some(RemoteMac { dest: MacDest::Segment([7; 10]), flags: MacFlags { sticky: true, ..Default::default() }, seq: 4 })),
             Request::SetEsVteps([1; 10], vec![a("1.1.1.1"), a("::1")]), Request::SetEsDf([1; 10], false),
             Request::SetSid("fc00::1".parse().unwrap(), Some(SidAction::EndX { gateway: a("fe80::1"), ifindex: 2 })), Request::SetFlows(VrfId(0), flows),
-            Request::SetAdvertise(300, true), Request::Bye,
+            Request::SetAdvertise(300, true), Request::Bye, Request::SetMlag(None),
+            Request::SetMlag(Some(MlagSetup {
+                generation: 7, peer_link: "peer".into(), system: Some(([2; 6], 1000)), anycast: Some(a("10.0.0.9")), own: vec![("vx".into(), a("::9"))], first: true,
+                bonds: vec![MlagBond { name: "bond1".into(), id: 1, hold: true, shared: false, quiet: true, alone: false }], ask: false,
+            })),
+            Request::MlagPeer(MlagPeer::News(news())), Request::MlagPeer(MlagPeer::Lost),
+        ]
+    }
+
+    fn news() -> Vec<MlagNews> {
+        vec![
+            MlagNews::Host { vlan: 10, mac: [4; 6], at: Some((MlagPlace::Bond(1), 3)), failed: false }, MlagNews::Host { vlan: 0, mac: [4; 6], at: None, failed: true },
+            MlagNews::Neighbor { vlan: 10, ip: a("::1"), mac: [4; 6], router: true, fresh: true }, MlagNews::Ask { vlan: 1, ip: a("10.0.0.1") },
         ]
     }
 
@@ -441,6 +463,11 @@ mod tests {
             RibEvent::Policy { color: 7, endpoint: a("::1"), up: true },
             RibEvent::VxlanGroups(vec![(a("10.0.0.1"), a("239.1.1.1"))]), RibEvent::MulticastTable([true, false]),
             RibEvent::LabelBindings(vec![("10.0.0.0/8".parse().unwrap(), 100)]),
+            RibEvent::MlagPorts(MlagPorts {
+                age: 3, bridge: Some(MlagBridge { name: "br0".into(), filtering: true, vnis: vec![(10, 100)], tunnels: vec![("vx".into(), a("10.0.0.1"))] }), peer_link: None,
+                bonds: vec![MlagPort { name: "bond1".into(), ifindex: 5, up: true, bridged: true, mtu: 1500, vlans: vec![(1, 4094)], bond: Some(MlagLacp { lacp: true, system: Some([2; 6]), partner: None, enabled: true }) }],
+            }),
+            RibEvent::MlagApplied { generation: 7, error: Some("no".into()) }, RibEvent::MlagNews(news()),
         ]
     }
 

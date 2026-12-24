@@ -1,0 +1,14 @@
+[package]
+name = "mlag-api"
+description = "What multicast routing needs from a pair of routers with common links (MLAG): the state of the pair, and a way to compare entries with the other router"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+rib-api = { path = "../rib-api" }
