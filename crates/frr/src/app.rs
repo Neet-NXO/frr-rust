@@ -305,19 +305,27 @@ fn run_management(a: &Args, all: Vec<Box<dyn Module>>, env: Env) -> Result<(), S
                 }
                 // Not started yet: the file is only just being read.
                 let Some(h) = &host else { continue };
-                match std::fs::read_to_string(&h.opt.config) {
-                    Ok(t) => {
-                        h.archive(&h.running().render());
-                        h.replace(&t).iter().for_each(|e| error!("reload: {e}"));
+                match h.reload(0) {
+                    Ok(errors) => {
+                        errors.iter().for_each(|e| error!("reload: {e}"));
                         info!("reloaded {}", h.opt.config.display());
                     }
-                    Err(e) => error!("{}: {e}", h.opt.config.display()),
+                    Err(e) => {
+                        error!("not reloaded: {e}");
+                        h.announce(&format!("not reloaded: {e}"));
+                    }
                 }
             }
             Some(Signal::SIGUSR1) => logging::reopen(),
             Some(Signal::SIGTERM) => break,
             _ => {}
         }
+    }
+    if host.is_none() {
+        host = rx.try_recv().ok().and_then(Result::ok);
+    }
+    if let Some(h) = &host {
+        h.finish();
     }
     match rx.try_recv() {
         Ok(Err(e)) => Err(e),

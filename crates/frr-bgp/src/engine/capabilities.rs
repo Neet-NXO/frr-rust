@@ -74,7 +74,14 @@ impl Engine {
             if list.is_empty() {
                 continue;
             }
-            self.peer(id).sess.as_ref().expect("has a session").out.send(message(&list));
+            let s = self.peer(id).sess.as_ref().expect("has a session");
+            // The routes of a new family can be here before this function ends, and nobody
+            // would send them again.
+            let more = negotiate(&ours, &theirs).families;
+            let mut families = s.out.families.lock().unwrap_or_else(|e| e.into_inner());
+            families.extend(more.into_iter().filter(|f| !s.neg.families.contains(f)));
+            drop(families);
+            s.out.send(message(&list));
             self.renegotiate(id, ours, theirs);
         }
     }

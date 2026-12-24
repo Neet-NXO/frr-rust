@@ -32,7 +32,6 @@ const CAPABILITIES: &[&str] = &[
     "urn:ietf:params:netconf:capability:rollback-on-error:1.0",
     "urn:ietf:params:netconf:capability:validate:1.0",
     "urn:ietf:params:netconf:capability:validate:1.1",
-    "urn:ietf:params:netconf:capability:startup:1.0",
     "urn:ietf:params:netconf:capability:xpath:1.0",
     "urn:ietf:params:netconf:capability:with-defaults:1.0?basic-mode=explicit&also-supported=report-all,trim",
     MONITORING,
@@ -375,7 +374,7 @@ impl Server {
             caps.put(&name("capability"), c).value = Some(c.to_string());
         }
         let stores = n.put(&name("datastores"), "");
-        for d in ["running", "candidate", "startup"] {
+        for d in ["running", "candidate"] {
             stores.put(&name("datastore"), d).put(&name("name"), "").value = Some(d.into());
         }
         let list = s.find("schemas").and_then(|s| s.find("schema"));

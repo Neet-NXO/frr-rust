@@ -64,6 +64,12 @@ pub fn has_frr() -> bool {
     )
 }
 
+/// In a machine without hardware support, which can take ten times as long as a real one
+/// (tools/vmroot.sh sets this). What has to be quick may then be slower.
+pub fn slow() -> bool {
+    std::env::var_os("FRR_TEST_SLOW").is_some_and(|v| !v.is_empty())
+}
+
 pub fn have(what: &str, ok: bool) -> bool {
     skip_unless(ok, what)
 }
