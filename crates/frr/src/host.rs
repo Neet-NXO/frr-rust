@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::os::unix::net::UnixListener;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// How long the RIB keeps the routes of a module that restarts.
 pub const HOLD: Duration = Duration::from_secs(300);
@@ -96,23 +96,29 @@ enum Event {
     Stop,
 }
 
+/// Since the system started. Unlike the time of day, nobody sets it.
+fn uptime() -> Duration {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
 /// `commit confirmed`
 struct Confirm {
-    /// When to go back, and to what.
-    at: SystemTime,
+    /// When to go back, by [`uptime`], and to what.
+    at: Duration,
     old: String,
     /// The next reminder comes when so much is left.
     remind: Option<Duration>,
 }
 
 impl Confirm {
-    fn new(at: SystemTime, old: String) -> Confirm {
+    fn new(at: Duration, old: String) -> Confirm {
         let mut c = Confirm { at, old, remind: None };
         c.remind = notices::next(c.left());
         c
     }
     fn left(&self) -> Duration {
-        self.at.duration_since(SystemTime::now()).unwrap_or_default()
+        self.at.saturating_sub(uptime())
     }
 }
 
@@ -151,6 +157,8 @@ pub struct Host {
     order: Mutex<()>,
     tx: Mutex<Sender<Event>>,
     confirm: Mutex<Option<Confirm>>,
+    /// Held during a commit, so that going back comes before or after it as a whole.
+    committing: Mutex<()>,
     /// Terminals.
     listeners: Mutex<Vec<Weak<Notices>>>,
     run_dir: Option<PathBuf>,
@@ -200,6 +208,7 @@ impl Host {
             order: Mutex::default(),
             tx: Mutex::new(tx),
             confirm: Mutex::default(),
+            committing: Mutex::default(),
             listeners: Mutex::default(),
             gone: Mutex::default(),
             run_dir: processes.as_ref().map(|p| p.run_dir.clone()),
@@ -284,7 +293,7 @@ impl Host {
         }
         if let Ok(t) = std::fs::read_to_string(d.join(CONFIRM)) {
             if let Some((at, old)) = t.split_once('\n').and_then(|(a, t)| Some((a.parse().ok()?, t))) {
-                *lock(&self.confirm) = Some(Confirm::new(UNIX_EPOCH + Duration::from_secs(at), old.into()));
+                *lock(&self.confirm) = Some(Confirm::new(Duration::from_secs(at), old.into()));
             }
         }
         true
@@ -539,6 +548,8 @@ impl Host {
         let mut copy_at = Some(Instant::now());
         loop {
             let confirm = lock(&self.confirm).as_ref().map(|c| Instant::now() + c.left().saturating_sub(c.remind.unwrap_or_default()));
+            // Time is up, but a commit is under way: not again at once.
+            let confirm = confirm.map(|t| t.max(Instant::now() + Duration::from_millis(5)));
             let next = self.slots.iter().filter_map(|s| lock(&s.state).retry_at).chain(confirm).chain(copy_at).min();
             let wait = next.map_or(TICK, |t| t.saturating_duration_since(Instant::now()).min(TICK));
             let e = rx.recv_timeout(wait);
@@ -686,6 +697,8 @@ impl Host {
     }
 
     fn unconfirmed(&self) {
+        // The commit that is under way can be the confirmation.
+        let Ok(_c) = self.committing.try_lock() else { return };
         let mut confirm = lock(&self.confirm);
         let Some(c) = &mut *confirm else { return };
         let left = c.left();
@@ -693,7 +706,7 @@ impl Host {
             if c.remind.is_some_and(|r| left <= r) {
                 c.remind = notices::next(left);
                 drop(confirm);
-                self.announce(&format!("the last commit is taken back in {} unless you enter `commit`", notices::span(left)));
+                self.announce(&notices::taken_back(left));
             }
             return;
         }
@@ -701,7 +714,7 @@ impl Host {
         drop(confirm);
         self.keep_confirm(&None);
         warn!("the last commit was not confirmed; going back");
-        let errors = self.replace(&old);
+        let errors = self.go_back(&old);
         errors.iter().for_each(|e| warn!("{e}"));
         let all = if errors.is_empty() { String::new() } else { format!(", except for {} statements, see `show logging`", errors.len()) };
         self.announce(&format!("the last commit was not confirmed and has been taken back{all}"));
@@ -729,7 +742,7 @@ impl Host {
     fn keep_confirm(&self, c: &Option<Confirm>) {
         let Some(p) = self.run_dir.as_ref().map(|d| d.join(CONFIRM)) else { return };
         let r = match c {
-            Some(c) => save(&p, &format!("{}\n{}", c.at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(), c.old)),
+            Some(c) => save(&p, &format!("{}\n{}", c.at.as_secs(), c.old)),
             None => Ok(drop(std::fs::remove_file(&p))),
         };
         if let Err(e) = r {
@@ -742,7 +755,7 @@ impl Host {
     pub fn set_confirm(&self, c: Option<(Duration, String)>) -> bool {
         let mut confirm = lock(&self.confirm);
         let old = confirm.take();
-        *confirm = c.map(|(d, s)| Confirm::new(SystemTime::now() + d, old.as_ref().map_or(s, |o| o.old.clone())));
+        *confirm = c.map(|(d, s)| Confirm::new(uptime() + d, old.as_ref().map_or(s, |o| o.old.clone())));
         self.keep_confirm(&confirm);
         drop(confirm);
         // To look at the time again.
@@ -750,11 +763,31 @@ impl Host {
         old.is_some()
     }
 
+    /// Wait longer, or less, for the last commit to be confirmed. False if there is none.
+    pub fn extend_confirm(&self, d: Duration) -> bool {
+        let known = lock(&self.confirm).is_some();
+        known && self.set_confirm(Some((d, String::new())))
+    }
+
     /// Go back at once. None if there is nothing to go back to.
     pub fn cancel_confirm(&self) -> Option<Vec<String>> {
+        let _c = self.committing();
         let c = lock(&self.confirm).take()?;
         self.keep_confirm(&None);
-        Some(self.replace(&c.old))
+        let errors = self.go_back(&c.old);
+        self.announce("the last commit has been taken back by `commit cancel`");
+        Some(errors)
+    }
+
+    /// Statements that others entered since the commit go as well: keep them in the archive.
+    fn go_back(&self, old: &str) -> Vec<String> {
+        self.archive(&self.running().render());
+        self.replace(old)
+    }
+
+    /// Until the result is dropped the time for `commit` does not run out.
+    pub fn committing(&self) -> MutexGuard<'_, ()> {
+        lock(&self.committing)
     }
 
     // ---- for the command line ----
@@ -1031,6 +1064,10 @@ impl Host {
 
     /// Save the running configuration.
     pub fn write(&self) -> Result<String, String> {
+        // The next start would bring back what is about to be taken back.
+        if let Some(d) = self.to_confirm() {
+            return Err(format!("not saved: the last commit is not confirmed yet ({} left); enter `commit` or `commit cancel` first", notices::span(d)));
+        }
         let p = &self.opt.config;
         let text = self.running().render();
         // In case something was not understood when the old file was read.

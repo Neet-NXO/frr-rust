@@ -182,7 +182,7 @@ impl Service {
         };
         let apply = |n: &Node| {
             self.store.allowed(Datastore::Running, self.session).map_err(invalid)?;
-            self.store.replace(n, None, &r.comment).map_err(invalid)?;
+            self.store.replace(n, crate::store::Confirm::Now, &r.comment).map_err(invalid)?;
             // From here on it is what others change that it is compared with.
             let running = self.store.get(Datastore::Running).map_err(failed)?;
             if let Some(c) = self.inner().candidates.get_mut(&id) {
