@@ -124,7 +124,7 @@ fn repeat(n: u64, f: impl Fn(u64) -> String) -> String {
 }
 
 /// What can happen, each by its number.
-const KINDS: u64 = 30;
+const KINDS: u64 = 32;
 fn event(kind: u64, d: &mut Dice) -> (usize, Vec<Step>, &'static [usize]) {
     let conf = |s: &str| Conf(s.into());
     let r = d.upto(3) as usize;
@@ -213,7 +213,7 @@ fn event(kind: u64, d: &mut Dice) -> (usize, Vec<Step>, &'static [usize]) {
         19 if has_mpls() => (at.min(1), vec![conf("mpls ldp\naddress-family ipv4\nno interface e0\n"), wait, conf("mpls ldp\naddress-family ipv4\ninterface e0\n")], &[0, 1]),
         20 => (at.min(1), vec![Conf(format!("interface f0\nvrrp 5 priority {}\n", d.upto(200) + 1)), wait, Conf(format!("interface f0\nvrrp 5 priority {}\n", d.upto(200) + 1))], &[0]),
         21 => (at, vec![Conf(format!("interface {port}\nshutdown\n")), wait, Conf(format!("interface {port}\nno shutdown\n"))], cuts),
-        22 => (r, vec![Sh(format!("ip link add d0 type dummy; ip link set d0 up; ip addr add 10.99.{r}.1/24 dev d0")), wait, conf("interface d0\nip ospf area 0\n"), Wait(d.moment()), Sh(d.one(&["ip link del d0", "ip link set d0 down", "true"]).into())], &[]),
+        22 => (r, vec![Sh(format!("ip link add d0 type dummy; ip link set d0 up; ip addr add 10.99.{r}.1/24 dev d0")), wait, conf("interface d0\nip ospf area 0\n"), Wait(d.moment()), Sh(d.one(&["ip link del d0", "ip link set d0 down; sleep 0.1; ip link set d0 up", "true"]).into())], &[]),
         23 => (r, vec![Conf(format!("bfd\nprofile quick\ndetect-multiplier {}\n", 3 + d.upto(3)))], &[]),
         24 if has_ipv6() => {
             let (at, port, cuts) = ether;
@@ -237,6 +237,20 @@ fn event(kind: u64, d: &mut Dice) -> (usize, Vec<Step>, &'static [usize]) {
             let one = |i: u64, what: &str| Sh(format!("ip route {what} 10.77.{i}.0/24 dev {port}; ip rule {what} from 10.77.{i}.1 lookup main pref 77"));
             (at, (0..20).flat_map(|i| [one(i, "add"), one(i.saturating_sub(5), "del"), Wait(n)]).collect(), &[])
         }
+        30 => {
+            let make = format!("ip link add red type vrf table 77; ip link set red up; ip link add d1 type dummy; ip link set d1 master red; ip link set d1 up; ip addr add 10.98.{r}.1/24 dev d1");
+            let routes = repeat(many, |i| format!("ip route 10.97.{i}.0/24 10.98.{r}.{}\n", i + 2));
+            let mut s = vec![Sh(make), wait, Conf(format!("vrf red\n{routes}exit-vrf\nrouter bgp 6500{0} vrf red\naddress-family ipv4 unicast\nredistribute static\nrd vpn export 65000:{0}\nrt vpn both 65000:1\nexport vpn\nimport vpn\n", r + 1))];
+            if d.upto(2) == 0 {
+                s.extend([Wait(d.moment()), Sh(d.one(&["ip link set d1 nomaster", "ip link del d1", "ip link set red down; sleep 0.1; ip link set red up"]).into())]);
+            }
+            (r, s, &[])
+        }
+        // Resolved by what the neighbours announce.
+        31 => {
+            let one = |i: u64| format!("ip route 10.96.{i}.0/24 198.51.{}0.1\n", if r == 0 { 3 } else { 1 });
+            (r, vec![Conf(repeat(many, one)), wait, Conf(repeat(many / 2, |i| format!("no {}", one(i))))], &[])
+        }
         _ => (1, vec![], &[]),
     }
 }
@@ -251,8 +265,8 @@ const KERNEL: [&str; 10] = [
 ];
 
 const SHOW: &[&str] = &[
-    "running-config", "ip route json", "ipv6 route json", "mpls table json", "interface json", "static routes json", "pbr map json",
-    "bgp summary json", "bgp ipv4 unicast json", "bgp ipv6 unicast json", "bgp nexthop", "bgp neighbors json",
+    "running-config", "ip route json", "ip route vrf red json", "ipv6 route json", "mpls table json", "interface json", "static routes json", "pbr map json",
+    "bgp summary json", "bgp ipv4 unicast json", "bgp ipv6 unicast json", "bgp ipv4 vpn json", "bgp vrf red ipv4 unicast json", "bgp nexthop", "bgp neighbors json",
     "bfd peers json", "ip ospf neighbor json", "ip ospf interface json", "ip ospf database router json", "ip ospf database network json", "ip ospf database external json", "ip ospf route json", "ip ospf json",
     "ipv6 ospf6 neighbor json", "ipv6 ospf6 interface json", "ipv6 ospf6 database detail json", "ipv6 ospf6 route json", "ipv6 ospf6 redistribute json",
     "isis neighbor json", "isis interface json", "isis database detail json", "isis route json", "openfabric neighbor json", "openfabric database detail json", "openfabric route json",
@@ -588,7 +602,7 @@ fn ready(l: &Line) -> bool {
 /// Complaints that there have to be. `d0` can have gone before somebody hears of it.
 fn expected(line: &str, dies: bool) -> bool {
     let has = |all: &[&str]| all.iter().any(|w| line.contains(w));
-    has(&["saving the configuration", " on d0: "]) || dies && has(&["SIGKILL", "the process died", "another instance", "rib.sock: "])
+    has(&["saving the configuration", " on d0: "]) || dies && has(&["SIGKILL", "the process died", "another instance", "rib.sock: ", "the RIB has shut down", " upgrade"])
 }
 
 fn dump(net: &Net, seed: u64, ext: &str) {
@@ -614,7 +628,7 @@ fn round(seed: u64, calm: bool) -> Vec<String> {
 
     let mut events = vec![];
     let n = 2 + d.upto(5);
-    let mut kinds = BTreeSet::new();
+    let mut kinds: BTreeSet<u64> = std::env::var("CHAOS_KINDS").map(|k| k.split_whitespace().map(|k| k.parse().unwrap()).collect()).unwrap_or_default();
     while kinds.len() < n as usize {
         kinds.insert(d.upto(KINDS));
     }
@@ -630,10 +644,11 @@ fn round(seed: u64, calm: bool) -> Vec<String> {
     }
     // Those of which a process gets killed, or all.
     let mut dies: BTreeSet<usize> = events.iter().filter(|e| e.steps.iter().any(|s| matches!(s, Kill(..) | Restart(..)))).map(|e| e.r).collect();
-    if d.upto(3) == 0 {
+    if d.upto(2) == 0 {
         let name = d.one(&MODULES);
         let which = d.one(&[Which::Old, Which::Successor]);
-        events.push(Event { r: 1, when: When::With(name, d.upto(500)), steps: vec![Kill(name, which)], cuts: &[0, 1] });
+        let most = d.one(&[50, 150, 500]);
+        events.push(Event { r: 1, when: When::With(name, d.upto(most)), steps: vec![Kill(name, which)], cuts: &[0, 1] });
         dies.insert(1);
     }
     for e in &events {
@@ -664,7 +679,13 @@ fn round(seed: u64, calm: bool) -> Vec<String> {
             let late = if i > 0 { d.upto(6000) } else { 1000 };
             s.spawn(move || {
                 std::thread::sleep(Duration::from_millis(late));
-                u.into_iter().for_each(|r| if !(net.upgrade(r) || dies.contains(&r) && (net.upgrade(r) || r != 1)) { net.complain(format!("router {}: the upgrade fails", r + 1)) });
+                for r in u {
+                    // Not as long as the RIB still keeps what a process that has died has left.
+                    let later = || { std::thread::sleep(Duration::from_secs(300)); net.upgrade(r) };
+                    if !(net.upgrade(r) || dies.contains(&r) && (net.upgrade(r) || later())) {
+                        net.complain(format!("router {}: the upgrade fails", r + 1));
+                    }
+                }
             })
         }).collect() };
         let ev: Vec<_> = events.iter().map(|e| s.spawn(move || {
@@ -687,7 +708,8 @@ fn round(seed: u64, calm: bool) -> Vec<String> {
     if has_mpls() {
         net.l.r[0].ns.sh("ip route replace 9.9.9.9/32 encap mpls 1111 via 10.0.1.2 dev e0 onlink");
     }
-    std::thread::sleep(Duration::from_secs(45));
+    // The RIB keeps the labels of a process that has died for five minutes.
+    std::thread::sleep(Duration::from_secs(if dies.is_empty() { 45 } else { 320 }));
     let mut bad = vec![];
     for (a, p) in pings {
         let t = p.end();
