@@ -151,8 +151,11 @@ fn forwarding() {
             &conf(i as u8 + 1, ifs[i], explicit, ""),
         ));
     }
-    eventually("a label switched path", 20, || {
+    // And one for the answers.
+    eventually("label switched paths", 20, || {
         n[0].sh("ip route show 3.3.3.3").contains("encap mpls")
+            && n[2].sh("ip route show 1.1.1.1").contains("encap mpls")
+            && n[1].sh("ip -f mpls route").contains("via inet 10.0.1.1")
             && n[1]
                 .sh("ip -f mpls route")
                 .contains("as to 0 via inet 10.0.2.3")
