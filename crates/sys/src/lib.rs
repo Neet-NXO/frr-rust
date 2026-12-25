@@ -184,6 +184,13 @@ pub fn inherited(fd: RawFd) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// `priority`: that of RFC 5424, eight times the facility and the severity. `nix` does not
+/// have all facilities.
+pub fn syslog(priority: i32, text: &CStr) {
+    // SAFETY: both are strings, and the second one is only copied.
+    unsafe { libc::syslog(priority, c"%s".as_ptr(), text.as_ptr()) }
+}
+
 /// End the process at once, whatever other threads are doing, and without any cleaning up.
 pub fn exit_now(code: i32) -> ! {
     // SAFETY: nothing runs afterwards.

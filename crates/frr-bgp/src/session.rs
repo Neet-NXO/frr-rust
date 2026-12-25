@@ -471,7 +471,7 @@ pub fn open_message(c: &PeerConf, sess: &SessionConf) -> Open {
         orf,
         link_local: c.cap_link_local,
         dynamic: c.cap_dynamic,
-        version: c.cap_version.map(|old| (concat!("frr-rust/", env!("CARGO_PKG_VERSION")).to_string(), old)),
+        version: c.cap_version.map(|old| (format!("frr-rust/{}", module_api::version()), old)),
         paths_limit: families.iter().map(|f| (*f, c.af[*f as usize].as_ref().map_or(0, |a| a.addpath_limit))).collect(),
         ext_params: c.ext_opt_params,
         bare: c.dont_negotiate,

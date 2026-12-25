@@ -26,6 +26,10 @@ contents:
   - { <<: *frr, packager: apk }
   # There /usr/sbin is a link, and pacman takes no file below one.
   - { <<: *frr, dst: /usr/bin/frr, packager: archlinux }
+  # Not for Alpine, for which it cannot get a package.
+  - &upgrade { src: install.sh, dst: /usr/sbin/frr-upgrade, packager: deb, file_info: { mode: 0755 } }
+  - { <<: *upgrade, packager: rpm }
+  - { <<: *upgrade, dst: /usr/bin/frr-upgrade, packager: archlinux }
   - { src: "${BIN}/vtysh", dst: /usr/bin/vtysh, expand: true, file_info: { mode: 0755 } }
   - { src: "${BIN}/ospfclient", dst: /usr/lib/frr/ospfclient, expand: true, file_info: { mode: 0755 } }
   - { src: packaging/setup.sh, dst: /usr/lib/frr/setup, file_info: { mode: 0755 } }
@@ -39,6 +43,7 @@ contents:
   - &unit { src: tools/frr.service, dst: /usr/lib/systemd/system/frr.service, packager: deb }
   - &users { src: debian/frr-rust.sysusers, dst: /usr/lib/sysusers.d/frr-rust.conf, packager: deb }
   - &networkd { src: debian/networkd.conf, dst: /usr/lib/systemd/networkd.conf.d/50-frr.conf, packager: deb }
+  - { src: debian/needrestart.conf, dst: /etc/needrestart/conf.d/frr-rust.conf, type: config, packager: deb }
   - { <<: *unit, packager: rpm }
   - { <<: *users, packager: rpm }
   - { <<: *networkd, packager: rpm }
