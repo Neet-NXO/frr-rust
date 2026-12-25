@@ -980,7 +980,7 @@ impl Engine {
         h.hello(seqno, interval);
         let (reach, wait) = (h.reach, h.interval * 3 / 2);
         if let Some(t) = sent {
-            n.clock = Some(Clock(t, micros, now)).filter(|_| !self.late);
+            n.clock = (!self.late).then_some(Clock(t, micros, now));
         }
         if interval > 0 {
             self.timers.set(Timer::Missed(k, unicast), now + wait);

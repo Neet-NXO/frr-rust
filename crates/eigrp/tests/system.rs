@@ -267,6 +267,8 @@ fn handover() {
         std::thread::sleep(Duration::from_millis(500));
         Ok(())
     }).unwrap();
+    // The next one begins before this one has heard of it.
+    hb.replace(&eigrp::MODULE);
     eventually("new routes", 3, || ["10.9.9.0/24", "172.20.0.0/16", "10.9.4.0/24"].iter().all(|p| has(&a, p)));
     hb.try_replace(&eigrp::MODULE, || {
         b.ip("addr del 10.9.9.1/24 dev eth1");

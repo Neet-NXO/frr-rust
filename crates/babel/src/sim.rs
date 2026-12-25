@@ -221,7 +221,7 @@ impl Net {
             if SWITCH.get() {
                 // One after the other. More often would take long.
                 self.steps += 1;
-                if self.steps % 5 == 0 {
+                if self.steps.is_multiple_of(5) {
                     let n = self.steps / 5 % self.nodes.len();
                     self.nodes[n].replace(self.now);
                 }

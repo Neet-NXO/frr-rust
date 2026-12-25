@@ -35,6 +35,21 @@ struct Node {
     stopped: bool,
 }
 
+fn state(e: &Engine) -> Vec<u8> {
+    rmp_serde::to_vec_named(e).unwrap()
+}
+
+impl Node {
+    /// One that goes on with what another one was.
+    fn successor(&self, of: &[u8]) -> Engine {
+        let mut e: Engine = rmp_serde::from_slice(of).unwrap();
+        e.rng = self.e.rng.clone();
+        e.adopt(&self.conf, &self.filters, &self.ifaces, &self.ifs, &self.joined);
+        assert!(state(&e) == of && e.out.is_empty());
+        e
+    }
+}
+
 struct Net {
     v6: bool,
     now: Instant,
@@ -42,6 +57,9 @@ struct Net {
     cut: BTreeSet<usize>,
     /// Sender, link, target, data.
     log: Vec<(usize, usize, Option<SocketAddr>, Vec<u8>)>,
+    /// The one that is being replaced, and what it gets only afterwards.
+    busy: Option<usize>,
+    kept: Vec<(SocketAddr, u32, bool, Vec<u8>)>,
 }
 
 fn ip(s: &str) -> IpAddr {
@@ -103,6 +121,8 @@ impl Net {
             nodes: vec![],
             cut: BTreeSet::new(),
             log: vec![],
+            busy: None,
+            kept: vec![],
         }
     }
 
@@ -178,12 +198,9 @@ impl Net {
     /// Let new engines take over. Nobody notices.
     fn replace(&mut self) {
         for x in self.nodes.iter_mut().filter(|x| !x.stopped) {
-            let state = |e: &Engine| rmp_serde::to_vec_named(e).unwrap();
             let before = state(&x.e);
-            let mut e: Engine = rmp_serde::from_slice(&before).unwrap();
-            e.rng = x.e.rng.clone();
-            e.adopt(&x.conf, &x.filters, &x.ifaces, &x.ifs, &x.joined);
-            assert!(state(&e) == before && e.links == x.e.links && e.deadline() == x.e.deadline());
+            let mut e = x.successor(&before);
+            assert!(e.links == x.e.links && e.deadline() == x.e.deadline());
             // What it finds out later is the same.
             e.set_config(&x.conf, &x.filters, self.now);
             e.set_links(&x.ifaces, &x.ifs, self.now);
@@ -254,6 +271,10 @@ impl Net {
                             };
                             if l == link && (x, i) != (n, ifindex) && for_it && info.oper_up {
                                 found = true;
+                                if self.busy == Some(x) {
+                                    self.kept.push((from, i, to.is_none(), data.clone()));
+                                    continue;
+                                }
                                 self.nodes[x].e.receive(
                                     from,
                                     i,
@@ -279,15 +300,19 @@ impl Net {
         while let Some(t) = self
             .nodes
             .iter()
-            .filter_map(|n| n.e.deadline())
+            .enumerate()
+            .filter(|(n, _)| self.busy != Some(*n))
+            .filter_map(|(_, n)| n.e.deadline())
             .min()
             .filter(|t| *t <= end)
         {
             steps += 1;
             assert!(steps < 100_000, "it never rests");
             self.now = self.now.max(t);
-            for n in &mut self.nodes {
-                n.e.tick(self.now);
+            for (n, x) in self.nodes.iter_mut().enumerate() {
+                if self.busy != Some(n) {
+                    x.e.tick(self.now);
+                }
             }
             self.settle();
         }
@@ -1191,4 +1216,38 @@ fn everything_again_with_new_engines() {
     SWITCH.set(true);
     let all: [fn(); 19] = [converges_and_forgets, changes_are_sent_at_once, split_horizon, stop_and_clear, several_paths, authentication, versions, redistribution, filters, rules_change, redistribution_rules_change, distances, passive_and_neighbors, bfd, strangers, queries, next_generation, displays, mib];
     all.iter().for_each(|f| f());
+}
+
+/// Nothing happens until the new one goes on, or the old one, if the new one does not get
+/// there. What has come meanwhile is read then.
+#[test]
+fn it_takes_long() {
+    for secs in [0, 1, 10, 60] {
+        for fails in [false, true] {
+            let mut n = row(ALL);
+            n.run(60);
+            let fibs = |n: &Net| n.nodes.iter().map(|x| x.fib.clone()).collect::<Vec<_>>();
+            let before = fibs(&n);
+            n.log.clear();
+            let old = state(&n.nodes[1].e);
+            n.busy = Some(1);
+            n.run(secs);
+            n.busy = None;
+            if !fails {
+                n.nodes[1].e = n.nodes[1].successor(&old);
+            }
+            for (from, i, multicast, data) in std::mem::take(&mut n.kept) {
+                n.nodes[1].e.receive(from, i, Some(255), multicast, &data, n.now);
+            }
+            n.settle();
+            for _ in 0..200 {
+                n.run(1);
+                assert_eq!(fibs(&n), before, "{secs} {fails}");
+            }
+            // Only regular updates, and nobody is asked for anything.
+            assert!(n.log.iter().all(|l| l.3[0] == RESPONSE));
+            let sent = n.sent(1, 1);
+            assert!(!sent.is_empty() && sent.iter().all(|r| r.metric < INFINITY), "{sent:?}");
+        }
+    }
 }

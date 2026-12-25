@@ -364,6 +364,8 @@ fn handover() {
         b.ip("route add 172.20.0.0/16 via 10.0.2.77");
         Ok(())
     }).unwrap();
+    // The next one begins before this one has heard of it.
+    hb.replace(&rip::RIP);
     eventually("new routes", 7, || has(&a, "10.9.9.0/24") && has(&a, "172.20.0.0/16"));
     hb.try_replace(&rip::RIP, || {
         b.ip("addr del 10.9.9.1/24 dev eth1");
