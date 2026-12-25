@@ -1,0 +1,55 @@
+# Publishes the version in Cargo.toml: started by hand, on main. Builds the packages, tries
+# them out in the distributions, and only then makes the tag and the release. Its text is
+# docs/releases/VERSION.md. install.sh finds the packages by SHA256SUMS.
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: release
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          test "$GITHUB_REF" = refs/heads/main
+          test -f "docs/releases/$v.md"
+          if gh release view "v$v" >/dev/null 2>&1; then echo "v$v is published already"; exit 1; fi
+          echo "version=$v" >>"$GITHUB_OUTPUT"
+
+  packages:
+    needs: version
+    uses: ./.github/workflows/packages.yml
+    with:
+      cpus: '["x86_64", "aarch64"]'
+      quick: false
+
+  publish:
+    needs: [version, packages]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: packages-*
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          (cd dist && sha256sum frr-rust* >SHA256SUMS && cat SHA256SUMS)
+          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "frr-rust $VERSION" --notes-file "docs/releases/$VERSION.md" --latest

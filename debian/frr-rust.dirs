@@ -1,1 +1,2 @@
 etc/frr
+var/log/frr

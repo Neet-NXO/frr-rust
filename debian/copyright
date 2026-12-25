@@ -2,7 +2,9 @@ Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: frr-rust
 Source: https://github.com/neet-nxo/frr-rust
 Comment: The programs also contain the crates in Cargo.lock, among them the C
- library libyang (BSD-3-Clause), each under its own licence.
+ library libyang (BSD-3-Clause), each under its own licence. Those of the packages for
+ all distributions also contain PCRE2 (BSD-3-Clause with the PCRE2 exception, Copyright
+ University of Cambridge and others), and those for musl the C library musl (MIT).
 
 Files: *
 Copyright: 2026 NXO

@@ -261,7 +261,14 @@ fn enter_group() -> String {
         let Ok(a) = a.into_string() else { return refused() };
         line += &format!(" {}", quoted(&a));
     }
-    let e = Command::new("sg").args([GROUP, "-c", &line]).env(AGAIN, "1").exec();
+    let mut e = Command::new("sg").args([GROUP, "-c", &line]).env(AGAIN, "1").exec();
+    if e.kind() == io::ErrorKind::NotFound {
+        // Arch Linux has newgrp of util-linux, which can do the same, and no sg.
+        let other = Command::new("newgrp").args(["-c", &line, GROUP]).env(AGAIN, "1").exec();
+        if other.kind() != io::ErrorKind::NotFound {
+            e = other;
+        }
+    }
     format!("permission denied until {} logs in again as a member of the group {GROUP} (sg: {e})", user.name)
 }
 

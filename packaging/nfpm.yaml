@@ -1,0 +1,98 @@
+# For https://nfpm.goreleaser.com, which makes packages of all kinds from this. See
+# package.sh, which sets the variables.
+name: frr-rust
+arch: ${NFPM_ARCH}
+platform: linux
+version: ${VERSION}
+version_schema: none
+release: "${RELEASE}"
+section: net
+priority: optional
+maintainer: NXO <26018576+Neet-NXO@users.noreply.github.com>
+vendor: frr-rust
+homepage: https://github.com/neet-nxo/frr-rust
+license: MIT AND BSD-2-Clause AND BSD-3-Clause
+description: |-
+  FRR routing suite, written in Rust
+  BGP, OSPF, OSPFv3, IS-IS, OpenFabric, RIP, RIPng, EIGRP, Babel, LDP, BFD, PIM,
+  VRRP and NHRP, with the configuration language and the command line (vtysh) of
+  FRR. It manages interfaces, addresses, VRFs and routes of the kernel itself.
+
+  It takes the place of the package frr and reads the same /etc/frr/frr.conf.
+
+contents:
+  - &frr { src: "${BIN}/frr", dst: /usr/sbin/frr, expand: true, packager: deb, file_info: { mode: 0755 } }
+  - { <<: *frr, packager: rpm }
+  - { <<: *frr, packager: apk }
+  # There /usr/sbin is a link, and pacman takes no file below one.
+  - { <<: *frr, dst: /usr/bin/frr, packager: archlinux }
+  - { src: "${BIN}/vtysh", dst: /usr/bin/vtysh, expand: true, file_info: { mode: 0755 } }
+  - { src: "${BIN}/ospfclient", dst: /usr/lib/frr/ospfclient, expand: true, file_info: { mode: 0755 } }
+  - { src: packaging/setup.sh, dst: /usr/lib/frr/setup, file_info: { mode: 0755 } }
+  - { src: debian/frr-rust.logrotate, dst: /etc/logrotate.d/frr-rust, type: config|noreplace }
+  - { src: crates/frr/README.md, dst: /usr/share/doc/frr-rust/README.md }
+  - { src: debian/copyright, dst: /usr/share/doc/frr-rust/copyright }
+  - { dst: /etc/frr, type: dir, file_info: { mode: 0755 } }
+  - { dst: /var/lib/frr, type: dir, file_info: { mode: 0755 } }
+  - { dst: /var/log/frr, type: dir, file_info: { mode: 0755 } }
+  # Not for Alpine, the only one of these without systemd.
+  - &unit { src: tools/frr.service, dst: /usr/lib/systemd/system/frr.service, packager: deb }
+  - &users { src: debian/frr-rust.sysusers, dst: /usr/lib/sysusers.d/frr-rust.conf, packager: deb }
+  - &networkd { src: debian/networkd.conf, dst: /usr/lib/systemd/networkd.conf.d/50-frr.conf, packager: deb }
+  - { <<: *unit, packager: rpm }
+  - { <<: *users, packager: rpm }
+  - { <<: *networkd, packager: rpm }
+  - { <<: *unit, packager: archlinux }
+  - { <<: *users, packager: archlinux }
+  - { <<: *networkd, packager: archlinux }
+  - { src: packaging/frr.openrc, dst: /etc/init.d/frr, packager: apk, file_info: { mode: 0755 } }
+
+overrides:
+  deb:
+    # `sg` was of login and is of util-linux-extra in newer ones.
+    depends: ["libc6 (>= 2.17)", kmod, "util-linux-extra (>= 2.41.3) | login (<< 1:4.16.0-2+really2.41.3)", nftables, passwd]
+    suggests: [openssh-client, openssh-server, snmpd]
+    conflicts: [frr, quagga-core]
+    replaces: [frr]
+    scripts:
+      postinstall: packaging/scripts/deb-postinst.sh
+      preremove: packaging/scripts/deb-prerm.sh
+      postremove: packaging/scripts/deb-postrm.sh
+  rpm:
+    # Programs instead of packages: these have different names in openSUSE.
+    depends: ["glibc >= 2.17", kmod, nftables, /usr/bin/sg, /usr/sbin/groupadd]
+    conflicts: [quagga]
+    # Also what belongs to FRR: without it, it is of no use.
+    replaces: [frr, frr-pythontools, frr-rpki-rtrlib, frr-snmp]
+    scripts:
+      preinstall: packaging/scripts/rpm-pre.sh
+      preremove: packaging/scripts/rpm-preun.sh
+      postremove: packaging/scripts/rpm-postun.sh
+  archlinux:
+    depends: ["glibc>=2.17", kmod, nftables, shadow, util-linux]
+    conflicts: [frr, quagga]
+    scripts:
+      postinstall: packaging/scripts/install.sh
+      preremove: packaging/scripts/remove.sh
+  apk:
+    # `sg` is of shadow-login.
+    depends: [kmod, nftables, shadow-login, "!frr"]
+    scripts:
+      postinstall: packaging/scripts/install.sh
+      preremove: packaging/scripts/remove.sh
+
+deb:
+  compression: xz
+rpm:
+  # Of the kinds that rpm of CentOS 7 knows the smallest.
+  compression: xz
+  group: System Environment/Daemons
+  scripts:
+    posttrans: packaging/scripts/rpm-posttrans.sh
+archlinux:
+  packager: NXO <26018576+Neet-NXO@users.noreply.github.com>
+  scripts:
+    postupgrade: packaging/scripts/upgrade.sh
+apk:
+  scripts:
+    postupgrade: packaging/scripts/upgrade.sh

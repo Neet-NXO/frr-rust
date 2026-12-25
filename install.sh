@@ -36,7 +36,7 @@ usage() {
 	cat <<'E'
 Usage: install.sh [options]
 Installs the newest release of frr-rust. FRR, from packages or built from its source,
-is replaced: its configuration is tried out first and then taken over, its routes stay
+is uninstalled: its configuration is tried out first and stays, its routes stay
 in the kernel until the new program has started and withdraws them, and FRR comes back
 by itself if it does not start.
 
@@ -158,7 +158,7 @@ E
 # Installed packages as lines "NAME VERSION", for names that begin with $1.
 packages() {
 	case $FORMAT in
-	deb) dpkg-query -W -f '${Package} ${Version} ${Status}\n' "$1*" 2>/dev/null | sed -n 's/ install ok installed$//p' ;;
+	deb) dpkg-query -W -f '${Package} ${Version} ${Status}\n' "$1*" 2>/dev/null | sed -n 's/ [a-z]* ok installed$//p' ;;
 	rpm) rpm -qa --qf '%{NAME} %{VERSION}-%{RELEASE}\n' "$1*" ;;
 	arch) pacman -Q | grep "^$1" || true ;;
 	esac
@@ -187,8 +187,8 @@ processes() {
 	done
 }
 
-# The packages of FRR; not those that only name a repository or hold a policy.
-old_packages() { packages frr | grep -Ev '^frr-rust|-repo |-selinux ' || true; }
+# The packages of FRR; not those that only name a repository, hold a policy or can stay.
+old_packages() { packages frr | grep -Ev '^frr-rust|-(repo|selinux|doc|dbg|dbgsym|debuginfo|debugsource) ' || true; }
 
 detect_frr() {
 	local d f p
@@ -213,6 +213,8 @@ detect_frr() {
 		echo "$f" | indent
 		die "these processes of FRR are in a container that shares this machine's network. Stop it first."
 	fi
+	# Something that belongs to FRR, but not FRR itself, is no router to go back to.
+	if [ -n "$OWN" ] && ! echo "$OLD_PKGS" | grep -q '^frr '; then OLD_PKGS=; fi
 	OLD=none
 	if [ -n "$OLD_PKGS" ]; then OLD=packages; elif [ -n "$OLD_FILES" ]; then OLD=files; fi
 
@@ -289,6 +291,36 @@ statements() {
 		grep -Ev '^$|^!|^#|^exit|^end$|^frr (version|defaults)|^hostname |^service integrated|^no ipv?6? forwarding' | sort -u || true
 }
 
+# Lists and route maps that $1 refers to and does not define. FRR lets all routes pass at
+# many of these places.
+undefined() {
+	awk '
+	function def(kind, name) { if (name != "") defined[kind " " name] = 1 }
+	function use(kind, name) { if (name != "" && !((kind " " name) in used)) { used[kind " " name] = 1; order[++n] = kind " " name } }
+	{ sub(/\r$/, "") }
+	$1 ~ /^[!#]/ || $1 == "no" || $1 == "description" || $3 == "description" || $1 == "call" { next }
+	$1 == "route-map" && $3 ~ /^(permit|deny)$/ { def("route-map", $2); next }
+	$1 == "route-map" && $2 == "vpn" { use("route-map", $4); next }
+	$2 == "prefix-list" && $1 ~ /^ip(v6)?$/ { def("prefix-list", $3); next }
+	$1 == "access-list" { def("access-list", $2); next }
+	$2 == "access-list" { def("access-list", $3); next }
+	$2 == "as-path" && $3 == "access-list" { def("as-path access-list", $4); next }
+	$2 ~ /community-list$/ { def("community-list", $3 ~ /^(standard|expanded)$/ ? $4 : $3); next }
+	$1 == "match" && $2 == "as-path" { use("as-path access-list", $3); next }
+	$1 == "match" && $2 ~ /^(large-|ext)?community$/ { use("community-list", $3); next }
+	$1 == "match" && $2 ~ /^ip(v6)?$/ && $3 ~ /^(address|next-hop|route-source)$/ && $4 !~ /^(prefix-list|prefix-len|address|type)$/ && $4 !~ /:/ { use("access-list", $4); next }
+	{
+		for (i = 1; i < NF; i++) {
+			if ($i ~ /^(route-map|unsuppress-map|advertise-map|exist-map|non-exist-map|table-map)$/) use("route-map", $(i + 1))
+			else if ($i == "prefix-list") use("prefix-list", $(i + 1))
+			else if ($i ~ /^(filter-list|distribute-list)$/ && $(i + 1) == "prefix") use("prefix-list", $(i + 2))
+			else if ($i == "filter-list") use("as-path access-list", $(i + 1))
+			else if ($i == "distribute-list") use("access-list", $(i + 1))
+		}
+	}
+	END { for (i = 1; i <= n; i++) if (!(order[i] in defined)) print order[i] }' "$1"
+}
+
 # What will be different from now on, though no statement is rejected.
 check_habits() {
 	local daemon pattern off='' name options
@@ -303,6 +335,12 @@ check_habits() {
 			head -n 10 "$WORK/unsaved" | indent
 			[ "$(wc -l <"$WORK/unsaved")" -le 10 ] || say "      ... $(wc -l <"$WORK/unsaved") in all"
 		fi
+	fi
+	undefined "$WORK/frr.conf" >"$WORK/undefined" || true
+	if [ -s "$WORK/undefined" ]; then
+		warn "Referred to, but not defined. Nothing passes there now, where FRR may let all routes pass:"
+		head -n 20 "$WORK/undefined" | indent
+		[ "$(wc -l <"$WORK/undefined")" -le 20 ] || say "      ... $(wc -l <"$WORK/undefined") in all"
 	fi
 	name=$(sed -n 's/^hostname \([^ ]*\).*/\1/p' "$WORK/frr.conf" | tail -n 1)
 	if [ -n "$name" ] && [ "$name" != "$(uname -n)" ]; then
@@ -448,6 +486,10 @@ packages_swap() {
 	esac
 }
 
+no_excludes() {
+	if dnf --version 2>/dev/null | grep -q '^dnf5'; then echo '--setopt=disable_excludes=*'; else echo --disableexcludes=all; fi
+}
+
 swap() {
 	local mode="$1" remove="$2" flags='' p
 	shift 2
@@ -457,10 +499,17 @@ swap() {
 	rpm:fetch) flags=--downloadonly ;;
 	rpm:offline) flags=-C ;;
 	esac
+	# Named, because apt keeps a package that is on hold otherwise.
+	if [ $FORMAT = deb ]; then
+		for p in $remove; do set -- "$@" "$p-"; done
+	fi
+	# Whoever keeps FRR at its version, or from being installed, does not mean this. An
+	# `exclude=frr*` would also match frr-rust.
+	if [ $FORMAT = rpm ]; then flags="$flags $(no_excludes)"; fi
 	case $FORMAT in
 	deb)
 		# shellcheck disable=SC2086
-		quiet env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y $flags --reinstall --allow-downgrades \
+		quiet env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y $flags --reinstall --allow-downgrades --allow-change-held-packages \
 			--no-install-recommends -o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef \
 			-o DPkg::Lock::Timeout=120 "$@"
 		;;
@@ -530,11 +579,23 @@ backup() {
 		echo "WAS_RUNNING='${RUNNING:+1}'"
 		echo "UNITS='$UNITS'"
 		echo "HOST='$(uname -n)'"
+		echo "HELD='$(have apt-mark && apt-mark showhold | grep '^frr' | tr '\n' ' ' || true)'"
 		echo "ENABLED='$(systemctl is-enabled frr.service 2>/dev/null || true)'"
 	} >"$SAVE/state"
 	{ ip route show table all && ip -6 route show table all && ip rule; } >"$SAVE/routes.txt" 2>/dev/null || true
 	[ $OLD = packages ] || return 0
-	# For the way back. The repository may have only a newer version by now.
+	# Settings outside of /etc/frr go with the packages.
+	for n in $(echo "$OLD_PKGS" | cut -d ' ' -f 1); do
+		case $FORMAT in
+		deb) dpkg-query -W -f '${Conffiles}\n' "$n" ;;
+		rpm) rpm -qc "$n" ;;
+		esac
+	done | awk '$1 ~ "^/" && $1 !~ "^/etc/frr/" { print $1 }' | while read -r p; do
+		[ ! -f "$p" ] || cp -p --parents "$p" "$SAVE/files"
+	done
+	# For the way back. The repository may have only a newer version by now. dnf deletes
+	# what it has downloaded after the next installation, so what is kept is a copy.
+	mkdir "$WORK/old"
 	set --
 	while read -r n p; do
 		case $FORMAT in
@@ -550,11 +611,12 @@ $OLD_PKGS
 E
 	if [ $# != 0 ]; then
 		if have dnf; then
-			quiet dnf download --destdir "$SAVE/packages" "$@" ||
-				quiet dnf reinstall -y --downloadonly --downloaddir "$SAVE/packages" "$@" || true
+			quiet dnf download "$(no_excludes)" --destdir "$WORK/old" "$@" ||
+				quiet dnf reinstall -y "$(no_excludes)" --downloadonly --downloaddir "$WORK/old" "$@" || true
 		else
-			quiet yum reinstall -y --downloadonly --downloaddir "$SAVE/packages" "$@" || true
+			quiet yum reinstall -y "$(no_excludes)" --downloadonly --downloaddir "$WORK/old" "$@" || true
 		fi
+		cp "$WORK/old/"*.rpm "$SAVE/packages/" 2>/dev/null || true
 	fi
 	# A repository may only have a newer version by now, and none has what somebody built.
 	# Then the files have to do; packages of only some of them would not fit.
@@ -571,6 +633,33 @@ E
 		if [ -L "$p" ] || [ -f "$p" ]; then echo "$p"; fi
 	done >"$WORK/files"
 	quiet tar -C / -cpzf "$SAVE/packages.tar.gz" -T "$WORK/files"
+}
+
+# Debian keeps the settings of a package that was removed, and /etc/frr/frr.conf is one
+# of FRR's. Clearing up later, with `apt purge frr` or `apt purge '~c'`, would delete the
+# configuration of the program that runs now, as well as /run/frr, and disable the
+# service. So let the package manager forget FRR here, where nothing of that can happen.
+forget_old() {
+	local p names
+	[ $FORMAT = deb ] || return 0
+	names=$(dpkg-query -W -f '${Package} ${Status}\n' 'frr*' 2>/dev/null |
+		sed -n 's/ [a-z]* ok config-files$//p' | grep -v '^frr-rust' || true)
+	[ -n "$names" ] || return 0
+	for p in $names; do
+		p=/var/lib/dpkg/info/$p.postrm
+		[ ! -e "$p" ] || printf '#!/bin/sh\nexit 0\n' >"$p"
+	done
+	# What else this script would do. An override with a user who is deleted some day would
+	# stop dpkg from working at all.
+	quiet dpkg-statoverride --remove /etc/frr || true
+	# dpkg sees an empty /etc/frr, and all others the real one.
+	# shellcheck disable=SC2016,SC2086
+	if ! quiet unshare -m sh -c 'mount --make-rprivate / && mount -t tmpfs none /etc/frr && exec dpkg --purge "$@"' sh $names; then
+		warn "The package manager still knows the settings of FRR. Do not purge the package frr: that"
+		say "    would delete /etc/frr/frr.conf, which is in use."
+		return 0
+	fi
+	quiet update-rc.d frr remove || true
 }
 
 # Move a file into the backup.
@@ -638,9 +727,10 @@ replace_frr() {
 	step "Installing frr-rust $NEW"
 	packages_swap install "$(echo "$OLD_PKGS" | cut -d ' ' -f 1)" "$PKG" || die "the package cannot be installed (see $LOG)"
 	[ $FORMAT != rpm ] || rpm_leftover "$(old_packages | cut -d ' ' -f 1)"
-	if [ "$(packages frr-rust | sed -n 's/^frr-rust //p')" != "$NEW" ] || [ -n "$(old_packages)" ]; then
+	if [ "$(packages frr-rust | sed -n 's/^frr-rust //p')" != "$NEW" ] || { [ $OLD = packages ] && [ -n "$(old_packages)" ]; }; then
 		die "the package has not been installed (see $LOG)"
 	fi
+	forget_old
 
 	step "Starting"
 	quiet systemctl daemon-reload || true
@@ -710,13 +800,16 @@ restore_frr() {
 			[ $FORMAT != rpm ] || [ -z "$(old_packages)" ] || rpm_leftover "$(packages frr-rust | cut -d ' ' -f 1)"
 		fi
 		if [ -z "$(old_packages)" ]; then
-			warn "FRR's packages are not available any more. Its files come back without them."
+			warn "FRR's packages are not available any more. Its files come back without them, so updates"
+			say "    of the system do not include FRR."
 			remove_new
 			quiet tar -C / -xpzf "$save/packages.tar.gz" || failed=1
 		fi
 	else
 		remove_new
 	fi
+	# shellcheck disable=SC2086
+	[ -z "${HELD:-}" ] || quiet apt-mark hold $HELD || true
 	# FRR started by its package has read a configuration that may not be its own.
 	quiet systemctl stop frr.service || true
 	clear_run
@@ -754,7 +847,7 @@ restore_frr() {
 }
 
 rollback() {
-	local s
+	local s f
 	# The newest. Going back a second time needs another replacement first.
 	# shellcheck disable=SC2012
 	s=$(ls -d "$BACKUPS"/*/state 2>/dev/null | tail -n 1)
@@ -764,6 +857,12 @@ rollback() {
 	say "FRR from $s comes back, with the configuration of then. What has been configured since"
 	say "is kept in $s/etc.after."
 	confirm
+	# Libraries that only FRR needed may have been cleared up since.
+	set --
+	for f in "$s/packages/"*; do [ ! -f "$f" ] || set -- "$@" "$f"; done
+	if [ $# != 0 ] && [ -z "$FORCE" ] && ! packages_swap fetch frr-rust "$@"; then
+		die "FRR cannot be installed now, perhaps for want of a library that has to be downloaded (see $LOG). Nothing has been changed; --force tries it nevertheless."
+	fi
 	trap '' HUP INT PIPE
 	restore_frr "$s" || die "FRR has not come back completely"
 }
