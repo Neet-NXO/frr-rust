@@ -616,16 +616,16 @@ impl Engine {
         let l = self.peer_mut(id).orf[f as usize].get_or_insert_with(PrefixList::default);
         for o in ops {
             match o {
-                OrfOp::Clear => l.0.clear(),
+                OrfOp::Clear => l.rules_mut().clear(),
                 OrfOp::Add { seq, rule } => {
-                    l.0.insert(seq, rule);
+                    l.rules_mut().insert(seq, rule);
                 }
                 OrfOp::Remove { seq } => {
-                    l.0.remove(&seq);
+                    l.rules_mut().remove(&seq);
                 }
             }
         }
-        if l.0.is_empty() {
+        if l.rules().is_empty() {
             self.peer_mut(id).orf[f as usize] = None;
         }
         // The peer gets an update group of its own with the filter applied.
@@ -655,7 +655,7 @@ impl Engine {
         let list = name.and_then(|n| self.conf.policies.prefix_lists.get(&(v6, n)));
         // Later filters replace the earlier one ("remove all").
         let mut body = if first { vec![] } else { vec![0x80] };
-        for (seq, r) in list.iter().flat_map(|l| &l.0) {
+        for (seq, r) in list.iter().flat_map(|l| l.rules()) {
             body.push(if r.permit { 0 } else { 0x20 });
             body.extend_from_slice(&seq.to_be_bytes());
             let (min, max) = if r.any {

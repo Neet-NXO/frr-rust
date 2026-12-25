@@ -3,6 +3,7 @@
 use igp::cksum::fletcher;
 use igp::wire::{be16, be32, Rd, Wr};
 use rib_api::Prefix;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -497,7 +498,7 @@ pub fn entries(t: Tlvs) -> Vec<Entry> {
 
 // ---- hellos ----
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThreeWay {
     /// 0 up, 1 initializing, 2 down.
     pub state: u8,
@@ -506,7 +507,7 @@ pub struct ThreeWay {
 }
 
 /// What a hello says about its sender.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Hello {
     pub areas: Vec<Vec<u8>>,
     pub protos: Vec<u8>,

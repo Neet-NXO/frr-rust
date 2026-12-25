@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Interfaces and VRFs as last told by the RIB.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Ifaces {
     pub ifs: BTreeMap<u32, InterfaceInfo>,
     pub vrfs: BTreeMap<VrfId, VrfInfo>,

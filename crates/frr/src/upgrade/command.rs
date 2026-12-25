@@ -72,10 +72,16 @@ impl Program {
         all || p.code.is_empty() || p.code != self.code(&p.name)
     }
 
+    /// The same code with another version is still a program to go over to: otherwise the old
+    /// version is shown from then on.
+    fn runs_already(&self, s: &Status) -> bool {
+        self.code(MGMT) == s.code && self.version == s.version
+    }
+
     fn plan(&self, s: &Status, all: bool) -> String {
         let of = |on: bool| s.processes.iter().filter(|p| !INNER.contains(&&*p.name) && self.replaces(p, all) == on).map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
         let mut t = format!("Running:  version {}\nProgram:  version {}, {}\n", s.version, self.version, self.path.display());
-        if self.code(MGMT) == s.code && !all {
+        if self.runs_already(s) && !all {
             return t + "Nothing to do: this is the program that runs.\n";
         }
         t += "The main process becomes the new program, and the management starts again.\n";
@@ -187,7 +193,7 @@ fn begin(a: &Args, run_dir: &Path, status: &Status, say: &dyn Fn(&str)) -> Resul
     };
     let program = Program::new(path)?;
     say(&program.plan(status, a.all));
-    if program.code(MGMT) == status.code && !a.all {
+    if program.runs_already(status) && !a.all {
         return Ok(false);
     }
     program.check(run_dir)?;
@@ -364,6 +370,7 @@ mod tests {
         let t = new.plan(&s, false);
         assert!(t.contains("one after the other: bb, cc\n") && t.contains("the same: aa\n"), "{t}");
         assert!(new.plan(&s, true).contains(": aa, bb, cc\n"));
-        assert!(of(&[(MGMT, "m1")]).plan(&s, false).contains("Nothing to do"));
+        assert!(!of(&[(MGMT, "m1")]).plan(&s, false).contains("Nothing to do"));
+        assert!(Program { version: "1".into(), ..of(&[(MGMT, "m1")]) }.plan(&s, false).contains("Nothing to do"));
     }
 }

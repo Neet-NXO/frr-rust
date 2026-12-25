@@ -564,7 +564,7 @@ impl Engine {
                 llgr_cap: p.llgr_cap.clone(),
                 held: p.held.is_some(),
                 held_until: p.held.flatten(),
-                orf: FAMILIES.into_iter().filter_map(|f| Some((f, p.orf[f as usize].as_ref()?.0.iter().map(|(n, r)| (*n, r.permit, r.prefix, r.ge, r.le)).collect()))).collect(),
+                orf: FAMILIES.into_iter().filter_map(|f| Some((f, p.orf[f as usize].as_ref()?.rules().iter().map(|(n, r)| (*n, r.permit, r.prefix, r.ge, r.le)).collect()))).collect(),
                 orf_wait: p.orf_wait.clone(),
                 warned: p.warned,
                 errors: p.errors,
@@ -825,7 +825,7 @@ impl Engine {
         let mut orf: [Option<crate::policy::PrefixList>; NFAM] = Default::default();
         for (f, rules) in s.orf {
             let rule = |(n, permit, prefix, ge, le)| (n, crate::policy::PrefixRule { permit, prefix, ge, le, any: false, wild: None });
-            orf[f as usize] = Some(crate::policy::PrefixList(rules.into_iter().map(rule).collect()));
+            orf[f as usize].get_or_insert_default().rules_mut().extend(rules.into_iter().map(rule));
         }
         let mut llgr = [None; NFAM];
         s.llgr.into_iter().for_each(|(f, t)| llgr[f as usize] = Some(time::from_duration(t)));

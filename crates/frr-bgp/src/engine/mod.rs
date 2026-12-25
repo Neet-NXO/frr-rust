@@ -627,9 +627,8 @@ pub struct Engine {
     /// Policy has changed since the last run of the update groups.
     rules_moved: bool,
     hostname: String,
+    /// It ends, or another process has everything.
     stopping: bool,
-    /// Another process has everything.
-    released: bool,
     vpn: vpn::VpnState,
     srv6: srv6::State,
     pub evpn: evpn::State,
@@ -707,7 +706,6 @@ impl Engine {
             rules_moved: false,
             hostname: String::new(),
             stopping: false,
-            released: false,
             labels: Default::default(),
             vpn: Default::default(),
             srv6: Default::default(),
@@ -734,7 +732,7 @@ impl Engine {
 
     pub fn run(mut self) {
         let mut tick = Instant::now();
-        while !self.stopping {
+        loop {
             let wait = if self.dirty_since.is_some() {
                 Duration::from_millis(5)
             } else if self.insts.iter().any(|i| !i.fib_wait.is_empty()) {
@@ -747,7 +745,7 @@ impl Engine {
                 Ok(ev) => {
                     self.handle(ev);
                     n = 1;
-                    while n < LOOP_BATCH && !self.released {
+                    while n < LOOP_BATCH && !self.stopping {
                         match self.rx.try_recv() {
                             Ok(ev) => self.handle(ev),
                             Err(_) => break,
@@ -758,7 +756,9 @@ impl Engine {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
-            if self.released {
+            // Sessions that end now are no reason to withdraw anything: the RIB does that,
+            // unless the routes are to stay.
+            if self.stopping {
                 return;
             }
             // Decide when idle; under load only every coalesce interval, which
@@ -837,7 +837,11 @@ impl Engine {
                 }
             }
             Event::Stop { back } => self.stop(back),
-            Event::Export { to, reply } => self.released = !self.hand_over(to, reply),
+            Event::Export { to, reply } => {
+                if !self.hand_over(to, reply) {
+                    self.stopping = true;
+                }
+            }
             // Only while `hand_over` waits for it.
             Event::Resume | Event::Release { .. } => {}
             // Only at the beginning.
