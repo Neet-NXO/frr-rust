@@ -178,6 +178,21 @@ ok "all processes replaced, one after the other"
 vtysh -c 'show running-config' | grep -q '^ip route 10.9.0.0/16 192.0.2.7' || fail "configuration lost"
 ok upgraded
 
+if booted && command -v frr-upgrade >/dev/null; then
+	rm -rf /tmp/release && mkdir /tmp/release && cp "$next"/$f /tmp/release
+	(cd /tmp/release && sha256sum -- * >SHA256SUMS)
+	# Whoever has the lock and does not install anything is no reason to leave the old program.
+	echo "$$ $(awk '{ print $22 }' /proc/$$/stat)" >/run/frr-upgrade.pid
+	frr-upgrade --from /tmp/release >/tmp/upgrade.log && fail "two upgrades at once"
+	grep -q 'is going on, by process' /tmp/upgrade.log || fail "$(cat /tmp/upgrade.log)"
+	/usr/lib/frr/setup upgrade | grep -q 'this is the program that runs' || fail "the scripts of the package do nothing"
+	: >/run/frr-upgrade.pid
+	frr-upgrade --force --from /tmp/release >/tmp/upgrade.log || fail "frr-upgrade: $(cat /tmp/upgrade.log)"
+	[ "$(systemctl show -p MainPID frr)" = "MainPID=$main" ] && kernel_has 0000090A || fail "frr-upgrade has restarted the service"
+	ls /var/backups/frr-rust/packages/$f >/dev/null || fail "the package is not kept"
+	ok "frr-upgrade"
+fi
+
 if booted; then
 	systemctl reload frr
 	systemctl kill --signal=KILL --kill-who=main frr 2>/dev/null || systemctl kill --signal=KILL --kill-whom=main frr

@@ -623,7 +623,7 @@ swap() {
 		if [ "$mode" = fetch ]; then
 			# It does not wait for another one, and this file stays after a power cut.
 			[ -e /var/lib/pacman/db.lck ] || return 0
-			echo "/var/lib/pacman/db.lck is there: pacman runs, or was interrupted and it has to be removed" >>"$LOG"
+			echo "error: /var/lib/pacman/db.lck is there: pacman runs, or it was interrupted and this file has to be removed" >>"$LOG"
 			return 1
 		fi
 		# --noconfirm would decline to remove what is in conflict.
@@ -1075,9 +1075,9 @@ same() {
 ### The way back
 
 remove_new() {
-	[ -n "$(packages frr-rust)" ] || return 0
 	case $FORMAT in
-	deb) quiet apt-get remove -y frr-rust || true ;;
+	# It may be there in part only.
+	deb) quiet apt-get remove -y frr-rust || quiet dpkg --remove --force-remove-reinstreq frr-rust || true ;;
 	rpm) quiet rpm -e frr-rust || true ;;
 	arch) quiet pacman -R --noconfirm frr-rust || true ;;
 	esac
@@ -1097,7 +1097,7 @@ restore_frr() {
 		if [ $# != 0 ] && [ "$(old_packages)" != "$OLD_PKGS" ]; then
 			# Without a repository apt may refuse, though it has the files.
 			packages_swap install frr-rust "$@" ||
-				{ [ $FORMAT = deb ] && quiet apt-get remove -y frr-rust && quiet dpkg -i "$@"; } || true
+				{ [ $FORMAT = deb ] && remove_new && quiet dpkg -i --force-confold "$@"; } || true
 			[ $FORMAT != rpm ] || [ -z "$(old_packages)" ] || rpm_leftover "$(packages frr-rust | cut -d ' ' -f 1)"
 		fi
 		if [ -z "$(old_packages)" ]; then
