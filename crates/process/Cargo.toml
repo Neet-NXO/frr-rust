@@ -11,7 +11,7 @@ workspace = true
 
 [dependencies]
 sys = { path = "../sys" }
-nix = { version = "0.32", features = ["signal", "syslog"] }
+nix = { version = "0.32", features = ["signal"] }
 rustix = { version = "1", features = ["fs", "net", "process", "stdio", "system", "thread"] }
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 module-api = { path = "../module-api" }

@@ -236,7 +236,10 @@ impl Iface {
         }
     }
     pub fn dead(&self) -> Ms {
-        self.params.dead.map_or_else(|| self.params.hello.map_or(40_000, |h| h as Ms * 4000), |d| d as Ms)
+        // As in FRR, where both ends of a link may count on it: only for OSPFv2 does it follow
+        // the hello interval.
+        let hellos = || self.params.hello.filter(|_| self.addr.is_ipv4()).map_or(40_000, |h| h as Ms * 4000);
+        self.params.dead.map_or_else(hellos, |d| d as Ms)
     }
     pub fn retransmit(&self) -> Ms {
         self.params.retransmit.unwrap_or(5) as Ms * 1000
@@ -945,8 +948,8 @@ impl Engine {
     /// Settings of an interface: whether, and for how long, to wait for LDP.
     pub fn ldp_conf(&self, f: &Iface) -> (bool, u16) {
         let (all, one) = (self.conf.ldp_sync, f.params.ldp_sync.unwrap_or_default());
-        let on = one.enable.unwrap_or(all.is_some()) && self.vrf == VrfId::DEFAULT && !self.v3 && f.kind != NetType::Loopback && f.vlink.is_none();
-        (on, one.holddown.or(all.and_then(|a| a.holddown)).unwrap_or(0))
+        let on = one.enable.or(all.enable).unwrap_or(false) && self.vrf == VrfId::DEFAULT && !self.v3 && f.kind != NetType::Loopback && f.vlink.is_none();
+        (on, one.holddown.or(all.holddown).unwrap_or(0))
     }
 
     /// Start or stop waiting where the configuration has changed.

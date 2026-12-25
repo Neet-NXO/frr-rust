@@ -403,7 +403,7 @@ impl Engine {
             if self.conf.dist_out.get(&proto).is_some_and(|l| !self.conf.access_list(l, p)) {
                 continue;
             }
-            let base = self.conf.default_metric.unwrap_or(if proto == Proto::Bgp && !self.v3 { 1 } else { 20 });
+            let base = self.conf.default_metric.unwrap_or(20);
             let Some(x) = self.apply_redist(p, proto, c, Some(attrs), base) else { continue };
             match self.aggregate_of(p) {
                 Some(a) => {

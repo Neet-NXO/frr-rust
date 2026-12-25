@@ -33,7 +33,7 @@ const RETRY: Duration = Duration::from_secs(3);
 
 /// Where writers find the present export, if any.
 #[derive(Clone, Default)]
-pub struct Tap(Arc<Mutex<Option<Arc<Feed>>>>);
+pub struct Tap(Arc<Mutex<Option<Arc<Feed>>>>, Arc<AtomicBool>);
 
 impl Tap {
     fn set(&self, f: Option<Arc<Feed>>) {
@@ -47,6 +47,13 @@ impl Tap {
         if let Some(f) = &*self.0.lock().unwrap_or_else(|e| e.into_inner()) {
             f.push(m);
         }
+    }
+    /// Do routes in the kernel carry their next hops, see [`crate::inline`]?
+    pub fn set_inline(&self, on: bool) {
+        self.1.store(on, Relaxed);
+    }
+    fn inline(&self) -> bool {
+        self.1.load(Relaxed)
     }
 }
 
@@ -97,12 +104,12 @@ pub struct Export {
 impl Export {
     pub fn start(to: SocketAddr, without: Without, tap: Tap, on_start: ThreadStart) -> io::Result<Export> {
         let feed = Arc::new(Feed::default());
-        let f = feed.clone();
+        let (f, t) = (feed.clone(), tap.clone());
         std::thread::Builder::new().name("fpm".into()).spawn(move || {
             (on_start.0)();
             let mut last = String::new();
             while !f.stop.load(Relaxed) {
-                let e = session(to, without, &f).err().map_or(String::new(), |e| e.to_string());
+                let e = session(to, without, &f, &t).err().map_or(String::new(), |e| e.to_string());
                 *f.link() = None;
                 if !e.is_empty() && e != last && !f.stop.load(Relaxed) {
                     crate::log!("FPM {to}: {e}");
@@ -134,7 +141,7 @@ fn frame(out: &mut impl Write, m: &[u8]) -> io::Result<()> {
     out.write_all(m)
 }
 
-fn session(to: SocketAddr, without: Without, feed: &Feed) -> io::Result<()> {
+fn session(to: SocketAddr, without: Without, feed: &Feed, tap: &Tap) -> io::Result<()> {
     let s = TcpStream::connect_timeout(&to, Duration::from_secs(2))?;
     s.set_write_timeout(Some(Duration::from_secs(10)))?;
     s.set_nodelay(true)?;
@@ -154,13 +161,13 @@ fn session(to: SocketAddr, without: Without, feed: &Feed) -> io::Result<()> {
     crate::log!("FPM: connected to {to}");
     let mut out = BufWriter::with_capacity(1 << 16, s);
     let mut form = Translator::new(without);
-    dump(&mut out, &mut form, feed)?;
+    dump(&mut out, &mut form, feed, tap.inline())?;
     out.flush()?;
     changes(&mut out, &mut form, &rx, &mut back, feed)
 }
 
 /// Everything of ours that the kernel has.
-fn dump(out: &mut impl Write, form: &mut Translator, feed: &Feed) -> io::Result<()> {
+fn dump(out: &mut impl Write, form: &mut Translator, feed: &Feed, inline: bool) -> io::Result<()> {
     let mut nl = NlSock::open(&[], 1 << 20)?;
     let mut result = Ok(());
     let mut send = |ty: u16, body: &[u8]| {
@@ -185,7 +192,7 @@ fn dump(out: &mut impl Write, form: &mut Translator, feed: &Feed) -> io::Result<
         })?;
     }
     for f in [libc::AF_INET as u8, libc::AF_INET6 as u8, nl::AF_MPLS] {
-        if f == libc::AF_INET6 as u8 && !objects {
+        if f == libc::AF_INET6 as u8 && inline {
             crate::inline::whole6(&mut nl, |b| send(libc::RTM_NEWROUTE, b));
             continue;
         }

@@ -94,6 +94,8 @@ const COMMANDS: &[Command] = {
         Command::config(Top, "<ip|ipv6> import-table (1-252) [mrib] [distance (1-255)] [route-map NAME]", "Use the routes that other programs have put in a table; `mrib`: only to find where multicast packets come from"),
         Command::config(Top, "zebra route-map delay-timer (0-600)", "Seconds from a change of a route map to its effect on the kernel"),
         Command::config(Top, "zebra nexthop-group keep (1-3600)", "Seconds that next hop groups stay in the kernel without a route"),
+        Command::config(Top, "zebra nexthop kernel enable", "Use next hop objects of the kernel, if it has them; without, each route in the kernel carries its next hops"),
+        Command::config(Top, "zebra nexthop proto only", "Use next hop objects of the kernel only for groups that a protocol manages; none does, so each route carries its next hops"),
         Command::config(Top, "zebra nexthop resolve-via-backup", "Next hops can use the backup of the route to them; always so"),
         Command::config(Top, "mpls fec nexthop-resolution", "Labels lead to next hops that are not neighbors as well; always so"),
         Command::config(Vrf, "mpls fec nexthop-resolution", "Labels lead to next hops that are not neighbors as well; always so"),

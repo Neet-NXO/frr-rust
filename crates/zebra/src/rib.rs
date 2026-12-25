@@ -461,7 +461,7 @@ struct Core {
     caps: Caps,
     /// What it cannot do and has been asked for; said once.
     refused: std::cell::RefCell<BTreeSet<&'static str>>,
-    /// IPv6 routes in a kernel without next hop objects.
+    /// IPv6 routes in the kernel that have no next hop objects.
     placed: Placed,
 }
 
@@ -524,6 +524,11 @@ impl Core {
         if self.cur.keys.len() >= BATCH {
             self.seal();
         }
+    }
+    /// About a route that may have either of two metrics.
+    fn msg_inline(&mut self, key: Key, f: impl FnOnce(&mut MsgBuf, u32)) {
+        self.cur.two_metrics = true;
+        self.msg(key, f);
     }
     fn seal(&mut self) {
         if !self.cur.keys.is_empty() {
@@ -894,6 +899,13 @@ impl Core {
         }).collect()
     }
 
+    /// What is left from the time without next hop objects, once there is another route or none.
+    fn leave_inline(&mut self, place: u32, table: u32, source: Option<&Prefix>, p: &Prefix) {
+        for l in self.placed.leave(place, p) {
+            self.msg_inline(Key::Delete, |m, seq| inline::put_delete6(m, seq, table, source, p, l));
+        }
+    }
+
     /// Like [`Core::encode`], for a kernel without next hop objects.
     fn encode_inline(&mut self, v: &mut VrfRib, p: Prefix) {
         let (vrf, table, v6) = (v.id, v.table_id, p.is_ipv6());
@@ -909,7 +921,7 @@ impl Core {
             }
             let (to, before, after) = if v6 { self.placed.plan(place, &p) } else { Default::default() };
             for l in before {
-                self.msg(Key::Delete, |m, seq| inline::put_delete6(m, seq, table, source.as_ref(), &p, l));
+                self.msg_inline(Key::Delete, |m, seq| inline::put_delete6(m, seq, table, source.as_ref(), &p, l));
             }
             let common = |m: &mut MsgBuf| {
                 if !p.is_default() {
@@ -936,7 +948,7 @@ impl Core {
                 };
                 let mtu = self.groups[g].key.mtu;
                 let flags = nl::NLM_F_CREATE | if v6 { 0 } else { nl::NLM_F_REPLACE };
-                self.msg(Key::Route { vrf, prefix: p, installed: Some(proto) }, |m, seq| {
+                self.msg_inline(Key::Route { vrf, prefix: p, installed: Some(proto) }, |m, seq| {
                     let mut b = nl::rtmsg(v6, p.len(), table, rtprot(proto), 0, ty, inline::flags(&hops));
                     b[2] = source.map_or(0, |s| s.len());
                     m.begin(libc::RTM_NEWROUTE, flags, seq, &b);
@@ -956,7 +968,7 @@ impl Core {
             } else {
                 slot &= !INSTALLED;
                 if !v6 {
-                    self.msg(Key::Route { vrf, prefix: p, installed: None }, |m, seq| {
+                    self.msg_inline(Key::Route { vrf, prefix: p, installed: None }, |m, seq| {
                         m.begin(libc::RTM_DELROUTE, 0, seq, &nl::rtmsg(false, p.len(), table, 0, 0, 0, 0));
                         common(m);
                         m.end();
@@ -966,7 +978,7 @@ impl Core {
             // Of a route that goes for good, one message says so.
             let mut gone = want.is_none().then_some(Key::Route { vrf, prefix: p, installed: None });
             for l in after {
-                self.msg(gone.take().unwrap_or(Key::Delete), |m, seq| inline::put_delete6(m, seq, table, source.as_ref(), &p, l));
+                self.msg_inline(gone.take().unwrap_or(Key::Delete), |m, seq| inline::put_delete6(m, seq, table, source.as_ref(), &p, l));
             }
             if v6 {
                 self.placed.set(place, &p, legs);
@@ -1053,6 +1065,7 @@ impl Core {
                     m.end();
                 });
             }
+            self.leave_inline(table, table, None, &p);
             *val = (slot & (ID | INSTALLED) != NONE).then_some(slot);
         });
     }
@@ -1337,9 +1350,51 @@ impl Rib {
         self.core.caps
     }
 
-    /// What the kernel really has of IPv6 routes of ours, if it has no next hop objects.
+    /// What the kernel really has of IPv6 routes of ours that have no next hop objects.
     pub fn read_placed(&mut self, routes: &[crate::net::KRoute]) {
         self.core.placed.read(routes);
+    }
+
+    /// From now on, write routes with next hop objects or without, and write all once more.
+    /// Each takes the place of the old one, so that there is always one. Nothing may be on its
+    /// way to the kernel; `have` is for `read_placed`. The objects themselves are left.
+    pub fn use_objects(&mut self, on: bool, have: &[crate::net::KRoute]) {
+        let core = &mut self.core;
+        core.caps.objects = on;
+        core.placed.read(have);
+        if on {
+            // None of them is there.
+            let old: Vec<_> = core.groups.v.iter_mut().enumerate()
+                .filter_map(|(i, g)| Some((i as u32, g.as_mut()?.kernel.take()?))).collect();
+            core.singles.v.iter_mut().flatten().for_each(|s| s.installed = false);
+            for (g, _) in &old {
+                if !core.groups[*g].rejects() {
+                    core.sync_group(*g);
+                }
+            }
+            old.into_iter().for_each(|(_, members)| core.release_singles(members));
+        }
+        for v in self.vrfs.values_mut().chain(&mut self.dying) {
+            let (id, source) = (v.id, v.source.is_some());
+            let mut q = Queue { q4: &mut v.q4, q6: &mut v.q6 };
+            v.table.for_each_mut(|p, slot| {
+                if *slot & INSTALLED == 0 {
+                    return;
+                }
+                if source && !on {
+                    core.placed.set_whole(id, &p);
+                }
+                if *slot & QUEUED == 0 {
+                    *slot |= QUEUED;
+                    q.push(p);
+                }
+            });
+        }
+    }
+
+    /// First of the ids for next hop objects of routes, and the end of them.
+    pub fn route_nexthops(&self) -> std::ops::Range<u32> {
+        self.core.id_base..self.bridge_ids()
     }
 
     // ---- VRFs ----
@@ -1883,6 +1938,9 @@ impl Rib {
 
     /// The kernel, or someone else, deleted one of our objects.
     pub fn kernel_deleted_nexthop(&mut self, kid: u32) {
+        if !self.core.caps.objects {
+            return;
+        }
         let id = kid.wrapping_sub(self.core.id_base);
         if id < GROUP_OFFSET {
             if let Some(Some(s)) = self.core.singles.v.get_mut(id as usize) {
@@ -1962,7 +2020,7 @@ impl Rib {
     pub fn kernel_changed_group(&mut self, kid: u32, members: &[(u32, u8)]) {
         let core = &mut self.core;
         let id = kid.wrapping_sub(core.id_base);
-        if !(GROUP_OFFSET..BRIDGE_OFFSET).contains(&id) {
+        if !core.caps.objects || !(GROUP_OFFSET..BRIDGE_OFFSET).contains(&id) {
             return;
         }
         let g = id - GROUP_OFFSET;
@@ -1986,6 +2044,9 @@ impl Rib {
     /// Our objects as they should be in the kernel, to compare with a dump.
     pub fn kernel_nexthops(&self) -> Vec<u32> {
         let c = &self.core;
+        if !c.caps.objects {
+            return vec![];
+        }
         let s = c.singles.iter().filter(|(_, s)| s.installed).map(|(i, _)| c.id_base + i);
         let g = c.groups.iter().filter(|(_, g)| g.kernel.is_some()).map(|(i, _)| c.id_base + GROUP_OFFSET + i);
         s.chain(g).collect()
