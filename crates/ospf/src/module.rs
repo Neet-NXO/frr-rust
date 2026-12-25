@@ -223,6 +223,8 @@ pub struct Proc {
     before: BTreeMap<String, Note>,
     /// We take the place of another instance.
     again: bool,
+    /// What the RIB knows of the grace period.
+    limit: Option<Option<u32>>,
     started: Ms,
 }
 
@@ -288,7 +290,7 @@ impl Proc {
         Ok(Proc {
             v3, rib, handle, wall: 0, links: BTreeMap::new(), vrfs: BTreeMap::new(), confs: vec![], members: vec![],
             subscribed: BTreeSet::new(), bfd: BfdSessions::default(), synced: BTreeSet::new(), ted, api: None, buf: vec![0; 65536],
-            before: read_notes(&file), file, noted: BTreeMap::new(), again: ctx.restarted(), started: 0,
+            before: read_notes(&file), file, noted: BTreeMap::new(), again: ctx.restarted(), limit: None, started: 0,
         })
     }
 
@@ -348,6 +350,11 @@ impl Proc {
         }
         self.subscribe(fresh);
         self.note();
+        let limit = (!self.members.is_empty()).then(|| self.members.iter().filter_map(|m| m.e.conf.gr.restart).max());
+        if limit.is_some() && limit != self.limit {
+            self.limit = limit;
+            let _ = self.rib.will_sweep(limit.flatten().map(|t| Duration::from_secs(t as u64)));
+        }
         // Another engine, or none at all.
         if let Some(a) = self.api.as_mut().filter(|a| a.server.has_clients()) {
             match api_engine(&mut self.members) {
@@ -435,10 +442,8 @@ impl Proc {
     /// Go on where our predecessor stopped, if its neighbors wait for us.
     fn resume(&mut self, name: &(u16, String), c: &Conf, e: &mut Engine) {
         let now = e.now;
-        if self.again {
-            // Without graceful restart the RIB keeps the old routes for a while too.
-            e.timers.set(T::Sweep, now + 60_000);
-        }
+        // Without graceful restart the RIB keeps the old routes for a while too.
+        e.timers.set(T::Sweep, now + 60_000);
         let Some(period) = c.gr.restart else { return };
         let known = self.before.remove(&key(name));
         if now > self.started + 30_000 || !(self.v3 || c.opaque) {

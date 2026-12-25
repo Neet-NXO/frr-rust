@@ -17,6 +17,7 @@ mod mlag;
 mod owned;
 pub mod pbr;
 mod ra;
+mod restart;
 mod show_json;
 mod show_more;
 mod srv6;
@@ -133,6 +134,7 @@ enum Cmd {
     Set(Proto, Set),
     Hold(Proto, Duration),
     Sweep(Proto),
+    WillSweep(Proto, Option<Duration>),
     Router(ra::Heard),
     MlagPeer(MlagPeer),
     MlagFiltered(String, Option<String>),
@@ -313,6 +315,9 @@ impl RibClient for Client {
     }
     fn sweep(&self) -> Result<(), RibClosed> {
         self.h.send(Cmd::Sweep(self.proto))
+    }
+    fn will_sweep(&self, limit: Option<Duration>) -> Result<(), RibClosed> {
+        self.h.send(Cmd::WillSweep(self.proto, limit))
     }
     fn set_protodown(&self, ifindex: u32, down: bool) -> Result<(), RibClosed> {
         self.set(Set::Protodown(ifindex, down.then_some(())))
@@ -503,6 +508,8 @@ struct Server {
     retry_delay: Duration,
     /// When to remove what is left of the previous run.
     sweep_at: Option<Instant>,
+    /// Decides about that.
+    restart: Option<restart::Restart>,
     old_range: u32,
     since_trim: usize,
 }
@@ -560,7 +567,7 @@ impl Server {
             rib: Rib::new(range), connected: HashSet::new(), statics: Default::default(), routing: Default::default(),
             foreign: HashMap::new(), foreign_nh: HashMap::new(), touched: vec![],
             clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), held_down: HashSet::new(), held_members: BTreeSet::new(), mlag, lsps: BTreeMap::new(), label_room: 0, holds: BTreeMap::new(), evpn: Default::default(), srv6: Default::default(), tuning: Default::default(), pbr: Default::default(), ra: Default::default(), no_mpls: false, handle: h2, tap, export: None, filters_dirty: false, filters, sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
-            resync_at: None, foreign_audit_at: None, retry_at: None, retry_delay: RETRY, sweep_at: None,
+            resync_at: None, foreign_audit_at: None, retry_at: None, retry_delay: RETRY, sweep_at: None, restart: None,
             old_range: 1 - range, since_trim: 0,
         };
         s.sweep_at = Some(t + s.opt.graceful);
@@ -574,7 +581,7 @@ impl Server {
             // Deleting the next hops takes the routes along, whatever their number.
             s.sweep_nexthops(&old);
         } else {
-            s.filters.keep_old();
+            s.begin_restart();
         }
         s.net.links = dump_links(&mut s.ctl)?;
         s.net.addrs = dump_addrs(&mut s.ctl)?;
@@ -606,6 +613,7 @@ impl Server {
             }
         }
         self.settle_net();
+        self.config_read();
         Ok(())
     }
 
@@ -722,6 +730,7 @@ impl Server {
             self.foreign_audit_at = None;
             self.audit_foreign();
         }
+        self.restart_timer();
         if due(self.sweep_at) && !due(self.resync_at) {
             self.sweep_at = None;
             if let Ok(all) = dump_nexthops(&mut self.ctl) {
@@ -858,6 +867,7 @@ impl Server {
                     if !held && !self.clients.values().any(|o| o.proto == c.proto) {
                         self.holds.remove(&c.proto);
                         self.purge(c.proto, true);
+                        self.restart_done(c.proto);
                     }
                     self.update_redistribution();
                 }
@@ -896,7 +906,9 @@ impl Server {
             Cmd::Hold(proto, time) => {
                 self.holds.insert(proto, Hold { until: now() + time, resumed: false });
             }
+            Cmd::WillSweep(proto, limit) => self.will_sweep(proto, limit),
             Cmd::Sweep(proto) => {
+                self.restart_done(proto);
                 if self.holds.get(&proto).is_some_and(|h| h.resumed) {
                     self.end_hold(proto);
                 }
@@ -905,6 +917,7 @@ impl Server {
                 let old = self.failures();
                 let mut r: Vec<_> = lines.iter().map(|l| self.configure(l).map(|_| String::new())).collect();
                 self.settle_net();
+                self.config_read();
                 let warnings = self.new_failures(&old);
                 if let Some(Ok(t)) = r.iter_mut().rev().find(|r| r.is_ok()) {
                     *t = warnings;
@@ -1325,11 +1338,15 @@ impl Server {
     /// All routes of others, at start.
     fn dump_foreign(&mut self) -> io::Result<()> {
         let mut v = vec![];
+        let mut old = BTreeSet::new();
         dump_routes(&mut self.ctl, 0, |r| {
-            if !rib::is_our_rtprot(r.proto) {
+            if rib::is_our_rtprot(r.proto) {
+                old.insert((r.proto, r.prefix.is_ipv6()));
+            } else {
                 v.push(r);
             }
         })?;
+        self.left_behind(old);
         for r in v {
             if let Some(vrf) = self.vrf_of_table(r.table) {
                 self.add_foreign(vrf, r);

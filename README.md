@@ -175,6 +175,17 @@ bgp         running          447    00:00:10         1  the process died
 ospf        not in use         -           -         0  -
 ```
 
+### Restart of the service
+
+After a restart, the routes and filter tables left by the previous process remain in force until the protocols they originate from have recovered. They are then replaced, and entries that are no longer valid are removed. This ends the restart period:
+
+- BGP has recovered when all configured neighbors have sent End-of-RIB. The maximum waiting time is the value of `bgp graceful-restart restart-time` (default 120 seconds). If several instances are configured, the largest value applies.
+- OSPF has recovered when its graceful restart is complete, or 60 seconds after the start if none takes place. If `graceful-restart` is configured, the maximum waiting time is its grace period.
+- IS-IS and OpenFabric are considered recovered 60 seconds after the start.
+- For protocols that do not report recovery, such as RIP, EIGRP, Babel and LDP, the period specified with `-g` applies (120 seconds in the supplied systemd unit). The same applies to protocols without a restart time of their own.
+
+The period ends when the last of the protocols concerned has recovered or its maximum waiting time has elapsed. Changes to the restart time take effect immediately.
+
 ### Policy routing with packet modification
 
 UDP packets to port 5060 that arrive on `eth1` from 10.1.0.0/16 are sent to 192.0.2.2 and marked with DSCP EF:
@@ -195,7 +206,7 @@ interface eth1
 exit
 ```
 
-The packet filters used for packet modification, Flowspec and EVPN multihoming are installed as soon as the corresponding rules are present. After a restart, a filter table left by the previous process remains in force, and changes to it take effect once the restart period specified with `-g` has elapsed. The supplied systemd unit sets this period to 120 seconds.
+The packet filters used for packet modification, Flowspec and EVPN multihoming are installed as soon as the corresponding rules are present. After a restart, a filter table left by the previous process remains in force, and changes to it take effect at the end of the restart period (see [Restart of the service](#restart-of-the-service)).
 
 ### MLAG
 

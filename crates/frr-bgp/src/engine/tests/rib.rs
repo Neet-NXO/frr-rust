@@ -7,6 +7,8 @@ use rib_api::{InterfaceAddr, InterfaceInfo, NextHopStatus, Proto, RedistributedR
 pub(super) struct Mock {
     /// Routes there were at each sweep.
     swept: Mutex<Vec<usize>>,
+    /// How long the RIB is to wait for that.
+    limits: Mutex<Vec<u64>>,
     pub(super) labels: Mutex<BTreeMap<u32, String>>,
     pub(super) sids: Mutex<BTreeMap<std::net::Ipv6Addr, String>>,
     /// Calls to allocate, reserve and release labels.
@@ -128,6 +130,10 @@ impl RibClient for Mock {
     }
     fn sweep(&self) -> Result<(), RibClosed> {
         self.swept.lock().unwrap().push(self.fib.lock().unwrap().len());
+        Ok(())
+    }
+    fn will_sweep(&self, limit: Option<Duration>) -> Result<(), RibClosed> {
+        self.limits.lock().unwrap().push(limit.unwrap().as_secs());
         Ok(())
     }
     fn subscribe(&self, s: Subscription) -> Result<(), RibClosed> {
@@ -560,6 +566,18 @@ fn routes_of_an_earlier_process_go_when_all_is_there() {
     assert_eq!(swept(&mut n, &m), [0; 0]);
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(swept(&mut n, &m), [0], "time is up");
+    n.finish();
+}
+
+#[test]
+fn the_rib_waits_as_long_as_the_neighbours() {
+    let (mut n, m) = start(&[11], "");
+    assert_eq!(*m.limits.lock().unwrap(), [120]);
+    n.conf("router bgp 65000\n bgp graceful-restart restart-time 300\n");
+    n.conf("router bgp 65000 vrf RED\n");
+    assert_eq!(*m.limits.lock().unwrap(), [120, 300], "the longest, and only changes");
+    n.conf("router bgp 65000\n no bgp graceful-restart restart-time\n");
+    assert_eq!(*m.limits.lock().unwrap(), [120, 300, 120]);
     n.finish();
 }
 

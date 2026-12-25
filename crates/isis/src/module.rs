@@ -255,7 +255,6 @@ pub struct Proc {
     buf: Vec<u8>,
     /// After a restart: when the RIB may forget what is still missing. IS-IS itself
     /// has no graceful restart, as in FRR.
-    again: bool,
     sweep: Option<Ms>,
 }
 
@@ -281,7 +280,7 @@ impl Proc {
         Ok(Proc {
             fabric, hostname: system_name(), rib, handle, wall: 0, links: BTreeMap::new(), vrfs: BTreeMap::new(), confs: vec![], members: vec![],
             subscribed: BTreeSet::new(), bfd: BfdSessions::default(), synced: BTreeSet::new(), ldp: None, segments: BTreeMap::new(), sids: BTreeMap::new(), ted, pool: Default::default(), locators: BTreeMap::new(), wanted: BTreeMap::new(), remote: BTreeMap::new(), buf: vec![0; 65536],
-            again: ctx.restarted(), sweep: None,
+            sweep: None,
         })
     }
 
@@ -289,7 +288,9 @@ impl Proc {
     fn sync(&mut self, now: Ms) {
         if self.wall == 0 {
             self.wall = unix_ms() - now as i64;
-            self.sweep = self.again.then_some(now + 60_000);
+            // The neighbours do not know that we have restarted, nor do we know when all is there.
+            self.sweep = Some(now + 60_000);
+            let _ = self.rib.will_sweep(None);
         }
         let (vrfs, confs) = (&self.vrfs, &self.confs);
         let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.members)

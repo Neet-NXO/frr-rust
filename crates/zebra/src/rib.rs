@@ -65,7 +65,7 @@ pub fn rtprot(p: Proto) -> u8 {
 pub const RTPROT_ZEBRA: u8 = 11;
 
 pub fn is_our_rtprot(p: u8) -> bool {
-    p == RTPROT_ZEBRA || matches!(p, 186..=193 | 196..=198)
+    p == RTPROT_ZEBRA || matches!(p, 42 | 186..=193 | 196..=198)
 }
 
 struct Slab<T> {
