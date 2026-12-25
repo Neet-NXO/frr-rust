@@ -217,6 +217,10 @@ pub enum Event {
     Resume,
     /// It goes on: end, but let nobody notice. `done` is dropped when that is so.
     Release { done: Sender<()> },
+    /// Become what another process was, which has written this. See `succeed`.
+    Adopt { conf: Option<Box<Config>>, from: module_api::handover::In, reply: Sender<(module_api::handover::In, Result<(), String>)> },
+    /// It has released everything.
+    Go,
 }
 
 #[derive(Debug, Clone)]
@@ -836,6 +840,8 @@ impl Engine {
             Event::Export { to, reply } => self.released = !self.hand_over(to, reply),
             // Only while `hand_over` waits for it.
             Event::Resume | Event::Release { .. } => {}
+            // Only at the beginning.
+            Event::Adopt { .. } | Event::Go => {}
         }
     }
 
@@ -936,10 +942,14 @@ impl Engine {
                 for id in ids {
                     self.remove_peer(id);
                 }
-                self.insts[i].conf.af = Default::default();
-                self.insts[i].conf.evpn = Default::default();
-                self.insts[i].conf.peers.clear();
-                let _ = self.ctl.send(Ctl::Listen { vrf: self.insts[i].conf.vrf.clone(), on: false });
+                let vrf = self.insts[i].conf.vrf.clone();
+                self.insts[i].conf = Instance { vrf: vrf.clone(), ..handover::nobody() };
+                let _ = self.ctl.send(Ctl::Listen { vrf, on: false });
+                for f in FAMILIES {
+                    if self.insts[i].tabs[f as usize].as_ref().is_some_and(|t| !t.aggs.is_empty()) {
+                        self.reset_aggregates(i, f);
+                    }
+                }
                 self.sync_local(i);
             }
         }
@@ -1236,6 +1246,12 @@ impl Engine {
         Some(id)
     }
 
+    /// What a session is started with.
+    fn to_start(&self, id: PeerId, kind: PeerKind) -> (PeerConf, SessionConf) {
+        let p = self.peer(id);
+        (PeerConf { addr: p.addr.unwrap_or(p.conf.addr), ..p.conf.clone() }, self.session_conf(p.inst, &p.conf, kind))
+    }
+
     fn start_peer(&mut self, id: PeerId) {
         let p = self.peer(id);
         let inst = &self.insts[p.inst];
@@ -1252,8 +1268,10 @@ impl Engine {
         }
         let p = self.peer(id);
         // `find_neighbours` starts the session.
-        let Some(addr) = p.addr else { return };
-        let conf = Box::new((PeerConf { addr, ..p.conf.clone() }, self.session_conf(p.inst, &p.conf, p.kind)));
+        if p.addr.is_none() {
+            return;
+        }
+        let conf = Box::new(self.to_start(id, p.kind));
         let _ = self.ctl.send(Ctl::Start { peer: id, conf: Box::new(conf.0.clone()), sess: Box::new(conf.1.clone()), stats: p.stats.clone() });
         self.peer_mut(id).given = Some(conf);
     }
@@ -1943,6 +1961,7 @@ impl Engine {
         self.down(id, Down::Lost(why));
         if self.peers[id as usize].is_some() {
             let _ = self.ctl.send(Ctl::Stop { peer: id, why: Notification::cease(6, ""), remove: false });
+            self.peer_mut(id).given = None;
             self.start_peer(id);
         }
     }
@@ -2039,17 +2058,13 @@ impl Engine {
     /// The BFD service came or went, or another process has it, and perhaps we are another one
     /// ourselves. Then the sessions are still there.
     fn bfd_service(&mut self, client: Option<Box<dyn bfd_api::BfdClient>>) {
-        self.bfd = client;
+        // The old connection ends after the sessions have been registered on this one.
+        let _old = std::mem::replace(&mut self.bfd, client);
         self.bfd_known.clear();
         let ids: Vec<PeerId> = self.live_peers().map(|p| p.id).collect();
         for id in ids {
-            if let (Some(c), Some((key, up))) = (&self.bfd, self.peer(id).bfd) {
-                if let Some(params) = self.bfd_params(id, key.multihop) {
-                    let _ = c.register(key, params);
-                }
-                if up {
-                    self.bfd_known.insert(key);
-                }
+            if let (Some((key, _)), true) = (self.peer(id).bfd, self.bfd.is_some()) {
+                self.bfd_again(id, key);
                 continue;
             }
             self.peer_mut(id).bfd = None;
@@ -2059,6 +2074,17 @@ impl Engine {
             if local.is_some() || strict {
                 self.bfd_register(id, local.or_else(|| self.peer(id).conf.update_source.as_ref().and_then(|a| a.parse().ok())));
             }
+        }
+    }
+
+    /// Go on with a session that BFD has from another connection.
+    fn bfd_again(&mut self, id: PeerId, key: bfd_api::SessionKey) {
+        let Some(c) = &self.bfd else { return };
+        if let Some(params) = self.bfd_params(id, key.multihop) {
+            let _ = c.register(key, params);
+        }
+        if self.peer(id).bfd.is_some_and(|b| b.1) {
+            self.bfd_known.insert(key);
         }
     }
 

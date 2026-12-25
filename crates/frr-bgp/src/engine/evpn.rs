@@ -168,7 +168,7 @@ pub struct State {
     #[serde(with = "handover::map")]
     at: HashMap<DestId, Vec<u32>>,
     #[serde(with = "handover::map")]
-    at_vrf: HashMap<DestId, Vec<usize>>,
+    pub(super) at_vrf: HashMap<DestId, Vec<usize>>,
     #[serde(with = "handover::map")]
     pub es: HashMap<Esi, EsState>,
     /// Given to the RIB.
@@ -1056,10 +1056,13 @@ impl Engine {
         for esi in std::mem::take(&mut self.evpn.todo_es) {
             self.evpn_segment(j, esi);
         }
-        for (v, h) in std::mem::take(&mut self.evpn.todo) {
-            match h {
-                Host::Vtep(ip) => self.evpn_vtep(j, v, ip),
-                _ => self.evpn_remote(j, v, h),
+        // Addresses that turn out to be used twice are looked at again.
+        while !self.evpn.todo.is_empty() {
+            for (v, h) in std::mem::take(&mut self.evpn.todo) {
+                match h {
+                    Host::Vtep(ip) => self.evpn_vtep(j, v, ip),
+                    _ => self.evpn_remote(j, v, h),
+                }
             }
         }
     }

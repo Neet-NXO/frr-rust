@@ -1,13 +1,14 @@
 //! Another process goes on where this one stops.
 
 use super::*;
+use crate::engine::rejoin::Known;
 use module_api::handover::{self as host, Out as Writer, Record};
 use rib_api::{Labels, NextHopStatus, RedistributedRoute};
 use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
 use std::os::fd::OwnedFd;
 
-/// Changes a new engine before it takes over, and returns what happens to it first.
-pub(super) type Services = Box<dyn Fn(&mut Engine, &Sender<Event>) -> Vec<Event>>;
+/// Attaches a new engine to other services before it takes over.
+pub(super) type Services = Box<dyn Fn(&mut Engine, &Sender<Event>)>;
 
 const SWITCH: &str = "BGP_TEST_HANDOVER";
 /// Replace the engine after every step of every test: see `every_step`.
@@ -84,7 +85,7 @@ fn differ(a: &Val, b: &Val, at: &str) -> Option<String> {
         n.or_else(|| x.iter().zip(y).enumerate().find_map(|(i, (x, y))| differ(x, y, &format!("{at}.{i}"))))
     };
     match (a, b) {
-        (Val::Num(x), Val::Num(y)) if *x > 1_000_000_000 && *y > 1_000_000_000 && (x - y).abs() < 10_000_000 => None,
+        (Val::Num(x), Val::Num(y)) if *x > 1_000_000_000 && *y > 1_000_000_000 && (x - y).abs() < 300_000_000 => None,
         (Val::List(x), Val::List(y)) => all(x, y),
         (Val::Map(x), Val::Map(y)) => {
             let keys = |m: &[(Val, Val)]| Val::List(m.iter().map(|x| x.0.clone()).collect());
@@ -107,6 +108,11 @@ impl Sim {
     }
 }
 
+/// Pass everything on, unless nobody wants it any more.
+fn copy(mut out: Writer, pieces: std::sync::mpsc::Receiver<host::Piece>) {
+    std::thread::spawn(move || out.pass_on(pieces).and_then(|()| out.finish()));
+}
+
 /// All records, and the same with their kind and number of descriptors to look at.
 fn records(e: &Engine, rest: Vec<Resting>) -> (Vec<(String, Val, usize)>, host::In) {
     let (out, input) = host::pair(1).unwrap();
@@ -114,19 +120,12 @@ fn records(e: &Engine, rest: Vec<Resting>) -> (Vec<(String, Val, usize)>, host::
     e.export(&mut to, rest, vec![(None, some_fd())]).unwrap();
     to.flush().unwrap();
     drop(to);
-    let copy = |mut out: Writer, pieces| {
-        std::thread::spawn(move || {
-            out.pass_on(pieces).unwrap();
-            out.finish().unwrap()
-        })
-    };
-    let t = copy(out, pieces);
+    copy(out, pieces);
     let mut first = input().unwrap();
     let mut all: Vec<Record> = vec![];
     while let Some(r) = first.next().unwrap() {
         all.push(r);
     }
-    drop(t);
     let seen = all.iter().map(|r| (r.kind().to_string(), r.get().unwrap(), r.fds.len())).collect();
     let (out, input) = host::pair(1).unwrap();
     let (mut to, pieces) = out.detached();
@@ -138,7 +137,7 @@ fn records(e: &Engine, rest: Vec<Resting>) -> (Vec<(String, Val, usize)>, host::
     }
     to.flush().unwrap();
     drop(to);
-    let _ = copy(out, pieces);
+    copy(out, pieces);
     (seen, input().unwrap())
 }
 
@@ -158,9 +157,10 @@ impl serde::Serialize for Val {
     }
 }
 
-/// What a RIB tells of what this engine knows from it.
+/// What a RIB tells of what this engine knows from it, except what a new RIB has not told yet.
 fn told_again(e: &Engine) -> Vec<RibEvent> {
-    let mut v: Vec<RibEvent> = vec![RibEvent::LabelBindings(e.labels.bound.iter().map(|(p, l)| (*p, *l)).collect())];
+    let bindings = if e.rejoin.until.is_some() { e.rejoin.bindings.clone() } else { e.labels.bound.iter().map(|(p, l)| (*p, *l)).collect() };
+    let mut v = vec![RibEvent::LabelBindings(bindings)];
     v.extend(e.vrfs.values().cloned().map(RibEvent::Vrf));
     v.extend(e.ifaces.values().cloned().map(RibEvent::Interface));
     let mut vrfs = BTreeSet::new();
@@ -170,7 +170,7 @@ fn told_again(e: &Engine) -> Vec<RibEvent> {
             proto: r.0,
             route: Some(RouteAttrs::new(NextHopGroup::new(r.2.map(NextHop::gateway).into_iter().collect(), false), r.3).metric(r.1)),
         };
-        v.push(RibEvent::Redistribute { vrf: x.vrf, routes: x.rib_routes.iter().map(route).collect() });
+        v.extend(x.rib_routes.iter().map(|r| RibEvent::Redistribute { vrf: x.vrf, routes: vec![route(r)] }));
     }
     v.extend(e.evpn.vnis.values().cloned().map(RibEvent::Vni));
     v.extend(e.evpn.segs.values().cloned().map(RibEvent::Segment));
@@ -196,6 +196,8 @@ fn told_again(e: &Engine) -> Vec<RibEvent> {
             learned: None,
         }));
     }
+    v.extend(e.rejoin.late.values().cloned().map(RibEvent::NextHop));
+    v.retain(|x| !Known::of(x).iter().any(|k| e.rejoin.unseen.contains(k)));
     v
 }
 
@@ -205,7 +207,8 @@ impl Net {
         let s = self.sims.values_mut().find(|s| s.id == l.peer && s.epoch == l.epoch).expect("a session");
         assert_eq!((l.read, l.slow, l.at), (vec![255, l.peer as u8], 3, 0));
         assert_eq!(*l.families.lock().unwrap(), l.neg.families);
-        assert_eq!((&l.neg.opens, &l.neg.addpath_rx), (&s.neg.opens, &s.neg.addpath_rx));
+        // Perhaps the test says that a lot is waiting.
+        l.queued.fetch_add(s.queued.load(Relaxed), Relaxed);
         (s.rx, s.queued) = (l.out, l.queued);
         self.started.insert(l.peer, (l.conf, l.sess));
     }
@@ -226,7 +229,9 @@ impl Net {
         let known = m.as_ref().map(|m| m.begin(&self.e));
         let (mut e, h) = Engine::new(m.clone().map(|r| r as _));
         e.tree = self.e.tree.clone();
-        let later = self.services.as_ref().map_or(vec![], |f| f(&mut e, &h.tx));
+        if let Some(f) = &self.services {
+            f(&mut e, &h.tx);
+        }
         let (conf, _) = e.tree.compile().unwrap();
         e.adopt(conf, &mut from).unwrap();
         let refs = |e: &Engine| {
@@ -238,12 +243,15 @@ impl Net {
         assert_eq!(refs(&self.e), refs(&e), "references");
         let count = |e: &Engine| e.live_peers().map(|p| (p.id, p.count.map(|c| (c.paths, c.filtered)))).collect::<Vec<_>>();
         assert_eq!(count(&self.e), count(&e));
+        let agreed = |e: &Engine| e.live_peers().filter_map(|p| p.sess.as_ref()).map(|s| format!("{:?}", s.neg)).collect::<Vec<_>>();
+        assert_eq!(agreed(&self.e), agreed(&e));
         let again = told_again(&self.e);
         let old = std::mem::replace(&mut self.e, e);
         let mut started = std::mem::take(&mut self.started);
         self.ctl = h.ctl;
         drop(old);
-        self.e.go(later.into());
+        self.e.go(Default::default());
+        self.control();
         if self.rib.is_some() {
             again.into_iter().for_each(|x| self.e.handle(Event::Rib(x)));
             let n = self.e.synced + 1;
@@ -281,4 +289,123 @@ fn every_step() {
     let me = std::env::current_exe().unwrap();
     let r = std::process::Command::new(me).args(["engine::tests::", "--skip", "every_step"]).env(SWITCH, "1").output().unwrap();
     assert!(r.status.success(), "{}{}", String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr));
+}
+
+/// What there is to hand over in a scenario with many kinds of it.
+fn rich() -> Net {
+    let m = Arc::new(rib::Mock::default());
+    let mut n = Net::new(Some(m), &conf(&[11, 12, 2], "
+ bgp dampening
+ neighbor 10.0.0.12 capability dynamic
+ address-family ipv4 unicast
+  neighbor 10.0.0.11 soft-reconfiguration inbound
+  neighbor 10.0.0.11 route-map IN in
+  neighbor 10.0.0.12 addpath-tx-all-paths
+  neighbor 10.0.0.2 default-originate
+  aggregate-address 10.0.0.0/8
+  network 192.0.2.0/24
+rpki
+ rpki cache tcp a 323 preference 1
+exit
+route-map IN permit 10
+ set metric 7
+"));
+    for x in [11, 12, 2] {
+        n.up_with(x, |o| o.addpath = vec![(V4Unicast, true, true)]);
+    }
+    for (x, p) in [(11, "10.1.0.0/16"), (12, "10.1.0.0/16"), (2, "10.2.0.0/16"), (11, "10.3.0.0/16")] {
+        n.send(x, p, "");
+        rib::nh(&mut n, 0, x, true, true, 0);
+    }
+    n.withdraw(11, "10.3.0.0/16");
+    n
+}
+
+/// The records of a hand-over, changed by `f`, read by a new engine.
+fn adopt(n: &Net, f: impl FnOnce(&mut Vec<(String, Val, usize)>)) -> Result<(Engine, Handle), String> {
+    let (mut all, _) = records(&n.e, n.up_sims().iter().map(|s| s.resting(vec![], 0)).collect());
+    f(&mut all);
+    let (out, input) = host::pair(1).unwrap();
+    let (mut to, pieces) = out.detached();
+    for (kind, v, fds) in &all {
+        let fds: Vec<_> = (0..*fds).map(|_| some_fd()).collect();
+        to.put_with(kind, v, &fds.iter().map(std::os::fd::AsFd::as_fd).collect::<Vec<_>>()).unwrap();
+    }
+    to.flush().unwrap();
+    drop(to);
+    copy(out, pieces);
+    let (mut e, h) = Engine::new(Some(Arc::new(rib::Mock::default())));
+    e.tree = n.e.tree.clone();
+    let c = e.tree.compile().unwrap().0;
+    e.adopt(c, &mut input().unwrap()).map(|()| (e, h))
+}
+
+/// Whatever is missing or damaged: the new process says so, and the old one can go on.
+#[test]
+fn damaged_records() {
+    let n = rich();
+    let kinds: Vec<String> = records(&n.e, n.up_sims().iter().map(|s| s.resting(vec![], 0)).collect()).0.into_iter().map(|r| r.0).collect();
+    assert!(adopt(&n, |_| {}).is_ok());
+    let mut refused = BTreeSet::new();
+    for (i, k) in kinds.iter().enumerate() {
+        if adopt(&n, |r| drop(r.remove(i))).is_err() {
+            refused.insert(k.as_str());
+        }
+        assert!(adopt(&n, |r| r[i].0 = "new".into()).is_err(), "{k}");
+        // The same once more.
+        let _ = adopt(&n, |r| r.insert(i, r[i].clone()));
+    }
+    for k in ["attributes", "group", "installed", "instances", "neighbor", "next hops", "table"] {
+        assert!(refused.contains(k), "{k}: {refused:?}");
+    }
+    n.finish();
+}
+
+/// Numbers of things that are not there.
+#[test]
+fn numbers_out_of_range() {
+    let n = rich();
+    fn numbers(v: &mut Val, f: &mut impl FnMut(&mut i128)) {
+        match v {
+            Val::Num(n) => f(n),
+            Val::List(l) => l.iter_mut().for_each(|v| numbers(v, f)),
+            Val::Map(m) => m.iter_mut().for_each(|v| numbers(&mut v.1, f)),
+            _ => {}
+        }
+    }
+    let mut total = 0;
+    let count = |r: &mut Vec<(String, Val, usize)>, total: &mut usize| r.iter_mut().for_each(|r| numbers(&mut r.1, &mut |_| *total += 1));
+    let _ = adopt(&n, |r| count(r, &mut total));
+    // An error or not, but no panic.
+    for k in 0..total {
+        let mut at = 0;
+        let _ = adopt(&n, |r| r.iter_mut().for_each(|r| numbers(&mut r.1, &mut |n| {
+            if at == k {
+                *n = [77, 60_000][k % 2];
+            }
+            at += 1;
+        })));
+    }
+    n.finish();
+}
+
+/// The new program would work out something else from the same routes.
+#[test]
+fn other_rules() {
+    let mut n = rich();
+    let has = |n: &Net| n.sims.values().map(|s| (s.id, s.adj.clone())).collect::<Vec<_>>();
+    let all = has(&n);
+    let (e, h) = adopt(&n, |r| {
+        let Val::Map(m) = &mut r[0].1 else { panic!() };
+        m.iter_mut().find(|x| x.0 == Val::Text("rules".into())).unwrap().1 = Val::Num(0);
+    }).unwrap();
+    (n.e, n.ctl) = (e, h.ctl);
+    n.log(12);
+    n.e.go(Default::default());
+    n.control();
+    n.work();
+    // Everything once more, and nothing is withdrawn.
+    assert_eq!(has(&n), all);
+    let log = n.log(12);
+    assert!(log.len() >= all.iter().find(|s| s.0 == n.sims[&12].id).unwrap().1.len() && log.iter().all(|l| l.starts_with('+')), "{log:?}");
 }

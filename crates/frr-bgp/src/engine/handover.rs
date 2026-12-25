@@ -79,7 +79,7 @@ pub struct Live {
     pub families: Arc<std::sync::Mutex<Vec<Family>>>,
 }
 
-/// Stands for an instance until its configuration is known.
+/// The configuration of an instance that has been removed, or is not known yet.
 pub(super) fn nobody() -> Instance {
     crate::config::implied_instance(0, String::new())
 }
@@ -101,6 +101,9 @@ struct Main {
     advertise: BTreeSet<u32>,
     #[serde(default)]
     flows_dirty: bool,
+    /// Highest number of a neighbour so far, and one.
+    #[serde(default)]
+    peers: usize,
     /// Neighbour, path id, and the one that we use for it.
     #[serde(default)]
     tx_ids: Vec<(PeerId, u32, u32)>,
@@ -272,8 +275,8 @@ struct Pack {
 #[derive(Serialize, Deserialize)]
 struct RpkiState {
     vrf: Option<String>,
-    /// By command.
-    stopped: bool,
+    /// 0: stopped by command.
+    run: u32,
     servers: Vec<ServerState>,
 }
 
@@ -319,6 +322,7 @@ impl Engine {
             match self.rx.recv() {
                 Ok(Event::Release { done }) => {
                     self.ask(Step::Release, PATIENCE, &mut Some(&mut later));
+                    (self.rib, self.fib_tx, self.bfd) = (None, None, None);
                     drop(done);
                     return false;
                 }
@@ -421,6 +425,7 @@ impl Engine {
             routers: self.routers.clone(),
             advertise: self.advertise.clone(),
             flows_dirty: self.flows_dirty,
+            peers: self.peers.len(),
             tx_ids,
             debug: debug::typed(),
         })?;
@@ -477,7 +482,7 @@ impl Engine {
         let mut rpki: Vec<_> = self.rpki.iter().collect();
         rpki.sort_by_key(|r| r.0);
         for (vrf, r) in rpki {
-            to.put("rpki", &RpkiState { vrf: vrf.clone(), stopped: r.run == 0, servers: r.vrps.export() })?;
+            to.put("rpki", &RpkiState { vrf: vrf.clone(), run: r.run, servers: r.vrps.export() })?;
         }
         self.dumps_export(to)?;
         for (vrf, fd) in listeners {
@@ -596,7 +601,7 @@ impl Engine {
     /// Become what another process was. This one has the same configuration, and nothing has
     /// happened to it yet. Nobody but the RIB, and others that tell us things, hears of it: what
     /// goes to the sessions is for when they begin.
-    pub fn adopt(&mut self, conf: Config, from: &mut In) -> Result<(), String> {
+    pub(super) fn adopt(&mut self, conf: Config, from: &mut In) -> Result<(), String> {
         self.import(conf, from).map_err(|e| e.to_string())
     }
 
@@ -618,6 +623,7 @@ impl Engine {
                 "bgp" => {
                     let m: Main = r.get()?;
                     rules = m.rules;
+                    self.peers.resize_with(m.peers.clamp(1, PeerId::MAX as usize), || None);
                     self.start = m.start;
                     self.kept_forwarding = m.kept_forwarding;
                     self.ifaces = m.ifaces.into_iter().map(|i| (i.ifindex, i)).collect();
@@ -692,6 +698,10 @@ impl Engine {
             self.rpki_adopt(r);
         }
         self.rib_again();
+        // Before the old process leaves, so that BFD never ends them.
+        for (id, key) in self.live_peers().filter_map(|p| Some((p.id, p.bfd?.0))).collect::<Vec<_>>() {
+            self.bfd_again(id, key);
+        }
         self.monitor_configure();
         self.evpn_adopted();
         self.ls_adopted();
@@ -702,14 +712,44 @@ impl Engine {
         Ok(())
     }
 
+    /// Before `adopt`: hear what the RIB would not tell again.
+    pub fn listen_to_rib(&self) {
+        if let Some(r) = &self.rib {
+            let _ = r.subscribe(rib_api::Subscription { fib_results: true, ..Default::default() });
+        }
+    }
+
+    /// Wait for another process, to go on in its place. Returns what has happened meanwhile, or
+    /// `None` if that will not be.
+    pub fn succeed(&mut self) -> Option<VecDeque<Event>> {
+        let mut later = VecDeque::new();
+        loop {
+            match self.rx.recv().ok()? {
+                Event::Adopt { conf, mut from, reply } => {
+                    let conf = conf.map_or_else(|| self.tree.compile().map(|c| c.0), |c| Ok(*c));
+                    let r = conf.and_then(|c| self.adopt(c, &mut from));
+                    let _ = reply.send((from, r));
+                }
+                // Those of the old process must be ours before it leaves.
+                Event::BfdService(c) => self.bfd_service(c),
+                Event::Go => return Some(later),
+                Event::Stop { .. } => return None,
+                e => later.push_back(e),
+            }
+        }
+    }
+
     /// The process before this one has released everything. `later` has what happened since it
     /// began to write.
-    pub(super) fn go(&mut self, later: VecDeque<Event>) {
+    pub fn go(&mut self, later: VecDeque<Event>) {
         for e in later {
             self.handle(e);
         }
-        for id in self.live_peers().filter(|p| p.sess.is_none()).map(|p| p.id).collect::<Vec<_>>() {
-            self.start_peer(id);
+        // Those whose session was not up yet. Others wait for something that starts them.
+        for p in self.live_peers().filter(|p| p.sess.is_none()) {
+            if let Some((conf, sess)) = p.given.as_deref().cloned() {
+                let _ = self.ctl.send(Ctl::Start { peer: p.id, conf: Box::new(conf), sess: Box::new(sess), stats: p.stats.clone() });
+            }
         }
     }
 
@@ -769,7 +809,6 @@ impl Engine {
             None => n.peers.get(&s.conf).cloned(),
         };
         let conf = conf.ok_or_else(|| format!("the neighbour {} is not configured", scope::bare(s.conf)))?;
-        let given = s.given.map(|k| Box::new((PeerConf { addr: s.addr.unwrap_or(conf.addr), ..conf.clone() }, self.session_conf(s.inst, &conf, k))));
         if self.peers.len() <= s.id as usize {
             self.peers.resize_with(s.id as usize + 1, || None);
         }
@@ -791,7 +830,7 @@ impl Engine {
             inst: s.inst,
             names: Self::names(&conf, s.addr),
             conf,
-            given,
+            given: None,
             addr: s.addr,
             iface: s.iface.map(|i| i.into()),
             reach: s.reach,
@@ -836,14 +875,23 @@ impl Engine {
                 pending = Some(Pending { peer: p.id, s, fd: fd.ok_or("a session without a connection")?, out });
             }
         }
-        let id = p.id as usize;
-        self.peers[id] = Some(p);
+        let id = p.id;
+        self.peers[id as usize] = Some(p);
+        if let Some(k) = s.given {
+            let given = self.to_start(id, k);
+            self.peer_mut(id).given = Some(Box::new(given));
+        }
         Ok(pending)
     }
 
     /// Check all numbers, and count who uses what.
     fn count_again(&mut self) -> Result<(), Fail> {
         const ATTRIBUTES: &str = "attributes of a route are missing";
+        let e = &self.evpn;
+        let vrfs = e.vrf_rts.values().chain(e.at_vrf.values()).flatten();
+        if e.inst.iter().chain(e.l3.keys()).chain(vrfs).chain(e.l2.values().filter_map(|l| l.tenant.as_ref())).any(|i| *i >= self.insts.len()) {
+            return Err("an instance is missing".into());
+        }
         self.store.restored()?;
         let nhs = &mut self.nhs.list;
         let mut nexthop = |n: u32| nhs.get_mut(n as usize).map(|n| n.refs += 1).ok_or("a next hop is missing");
@@ -906,10 +954,7 @@ impl Engine {
                 }
             });
         }
-        let (conf, conf2) = match &p.given {
-            Some(g) => (**g).clone(),
-            None => (PeerConf { addr: p.addr.unwrap_or(p.conf.addr), ..p.conf.clone() }, self.session_conf(p.inst, &p.conf, p.kind)),
-        };
+        let (conf, conf2) = p.given.as_deref().cloned().unwrap_or_else(|| self.to_start(id, p.kind));
         let (queued, families) = (sess.out.queued.clone(), sess.out.families.clone());
         Ok(Live { peer: id, epoch: p.epoch, conf, sess: conf2, stats: p.stats.clone(), neg: s.neg, fd, read: s.read.0, slow: s.slow, at: s.at, out, queued, families })
     }
@@ -931,14 +976,13 @@ impl Engine {
 
     fn rpki_adopt(&mut self, s: RpkiState) {
         let Some(conf) = self.conf.rpki.iter().find(|r| r.vrf == s.vrf).cloned() else { return };
-        self.rpki_run += 1;
-        let run = if s.stopped { 0 } else { self.rpki_run };
-        let mut vrps = if s.stopped { Default::default() } else { crate::rpki::Vrps::new(&conf) };
+        self.rpki_run = self.rpki_run.max(s.run);
+        let mut vrps = if s.run == 0 { Default::default() } else { crate::rpki::Vrps::new(&conf) };
         let before = vrps.restore(s.servers);
-        if !s.stopped {
-            let _ = self.ctl.send(Ctl::Rpki { run, conf: conf.clone(), before });
+        if s.run != 0 {
+            let _ = self.ctl.send(Ctl::Rpki { run: s.run, conf: conf.clone(), before });
         }
-        self.rpki.insert(s.vrf, Rpki { vrps, conf, run });
+        self.rpki.insert(s.vrf, Rpki { vrps, conf, run: s.run });
     }
 
     /// The process before this one had other rules. Neighbours get what is different.

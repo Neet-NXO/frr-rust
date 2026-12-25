@@ -40,6 +40,14 @@ pub struct Monitor {
     selected: Option<(Instant, HashMap<PeerId, u64>)>,
 }
 
+#[cfg(test)]
+impl Monitor {
+    /// Is a collector connected?
+    pub fn watched(&self) -> bool {
+        self.targets.iter().any(|t| !t.clients.is_empty())
+    }
+}
+
 struct Target {
     run: u32,
     vrf: Option<String>,

@@ -18,9 +18,9 @@ impl Bed {
         let (mut e, h) = Engine::with(&spawner(), move |_| (None, Some(client.connect("bgp", Box::new(move |ev| sink.lock().unwrap().push(ev))).unwrap())));
         assert!(e.configure(&conf(&[11, 12], more)).unwrap().is_empty());
         let (client, sink) = (bfd.clone(), events.clone());
-        let services = move |_: &mut Engine, _: &Sender<Event>| {
+        let services = move |e: &mut Engine, _: &Sender<Event>| {
             let sink = sink.clone();
-            vec![Event::BfdService(Some(client.connect("bgp", Box::new(move |ev| sink.lock().unwrap().push(ev))).unwrap()))]
+            e.handle(Event::BfdService(Some(client.connect("bgp", Box::new(move |ev| sink.lock().unwrap().push(ev))).unwrap())));
         };
         let n = Net { services: Some(Box::new(services)), ..Net::of(e, h) };
         let mut b = Bed { n, bfd, events };
@@ -91,4 +91,34 @@ fn strict_mode_waits_for_bfd() {
     b.set(11, SessionState::Down);
     assert!(b.n.sims[&11].closed.is_some());
     b.n.finish();
+}
+
+/// The process of BFD is replaced, or that of BGP: sessions stay as they are. If one failed in
+/// between, that counts, although the first event only says that it is down.
+#[test]
+fn another_process() {
+    let mut b = Bed::new(" neighbor 10.0.0.11 bfd\n neighbor 10.0.0.12 bfd strict\n");
+    b.set(12, SessionState::Up);
+    b.n.up(11);
+    b.n.up(12);
+    b.set(11, SessionState::Up);
+    b.n.hand_over();
+    b.pump();
+    let again = |b: &mut Bed, bfd: MockBfd| {
+        let sink = b.events.clone();
+        let c = bfd.connect("bgp", Box::new(move |ev| sink.lock().unwrap().push(ev))).unwrap();
+        b.n.e.handle(Event::BfdService(Some(c)));
+        b.bfd = bfd;
+    };
+    // The old one still has them: the new client hears how it is.
+    let bfd = b.bfd.clone();
+    again(&mut b, bfd);
+    b.pump();
+    assert!([11, 12].iter().all(|x| b.n.sims[x].closed.is_none() && b.n.started.contains_key(&b.n.sims[x].id)));
+    assert_eq!(b.watched(), [ip(11), ip(12)]);
+    // Nobody knows them there.
+    again(&mut b, MockBfd::new());
+    b.bfd.set(ip(12), SessionState::Up);
+    b.pump();
+    assert!([11, 12].iter().all(|x| b.n.sims[x].closed.is_some()));
 }

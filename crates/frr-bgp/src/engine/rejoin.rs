@@ -16,7 +16,7 @@ const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Something that the RIB told and has not repeated yet.
 #[derive(PartialEq, Eq, Hash, Debug)]
-enum Known {
+pub(super) enum Known {
     Interface(u32, String),
     Vrf(VrfId, String),
     Route(VrfId, Proto, rib_api::Prefix),
@@ -33,17 +33,34 @@ enum Known {
 pub(super) struct Rejoin {
     /// Until then the RIB is still finding out.
     #[serde(with = "handover::maybe_time")]
-    until: Option<Instant>,
+    pub(super) until: Option<Instant>,
     /// It has had enough time already, and will say when it has told everything.
     #[serde(skip)]
     ready: bool,
     /// Next hops that were reachable and are not at the moment.
     #[serde(with = "handover::map")]
-    late: HashMap<(VrfId, IpAddr, u32), NextHopStatus>,
+    pub(super) late: HashMap<(VrfId, IpAddr, u32), NextHopStatus>,
     #[serde(skip)]
-    unseen: HashSet<Known>,
+    pub(super) unseen: HashSet<Known>,
     /// What it said last about them; it may still be reading its configuration.
-    bindings: Vec<(rib_api::Prefix, u32)>,
+    pub(super) bindings: Vec<(rib_api::Prefix, u32)>,
+}
+
+impl Known {
+    /// What an event is about.
+    pub(super) fn of(ev: &RibEvent) -> Vec<Known> {
+        vec![match ev {
+            RibEvent::Interface(i) => Known::Interface(i.ifindex, i.name.clone()),
+            RibEvent::Vrf(v) => Known::Vrf(v.id, v.name.clone()),
+            RibEvent::Redistribute { vrf, routes } => return routes.iter().map(|r| Known::Route(*vrf, r.proto, r.prefix)).collect(),
+            RibEvent::Locator(l) => Known::Locator(l.name.clone()),
+            RibEvent::StaticSid(s) => Known::StaticSid(s.sid),
+            RibEvent::Vni(v) => Known::Vni(v.vni),
+            RibEvent::LocalMac(m) => Known::Mac(m.vni, m.mac, m.ip),
+            RibEvent::Segment(s) => Known::Segment(s.esi),
+            _ => return vec![],
+        }]
+    }
 }
 
 /// What goes to the RIB in order.
@@ -208,7 +225,9 @@ impl Engine {
         if self.rejoin.until.is_none() {
             return Some(ev);
         }
-        let unseen = &mut self.rejoin.unseen;
+        for k in Known::of(&ev) {
+            self.rejoin.unseen.remove(&k);
+        }
         match &ev {
             RibEvent::NextHop(s) => {
                 let k = (s.vrf, s.addr, s.color);
@@ -220,18 +239,6 @@ impl Engine {
                     return None;
                 }
             }
-            RibEvent::Interface(i) => drop(unseen.remove(&Known::Interface(i.ifindex, i.name.clone()))),
-            RibEvent::Vrf(v) => drop(unseen.remove(&Known::Vrf(v.id, v.name.clone()))),
-            RibEvent::Redistribute { vrf, routes } => {
-                for r in routes {
-                    unseen.remove(&Known::Route(*vrf, r.proto, r.prefix));
-                }
-            }
-            RibEvent::Locator(l) => drop(unseen.remove(&Known::Locator(l.name.clone()))),
-            RibEvent::StaticSid(s) => drop(unseen.remove(&Known::StaticSid(s.sid))),
-            RibEvent::Vni(v) => drop(unseen.remove(&Known::Vni(v.vni))),
-            RibEvent::LocalMac(m) => drop(unseen.remove(&Known::Mac(m.vni, m.mac, m.ip))),
-            RibEvent::Segment(s) => drop(unseen.remove(&Known::Segment(s.esi))),
             RibEvent::LabelBindings(l) => {
                 self.rejoin.bindings.clone_from(l);
                 return None;

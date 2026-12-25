@@ -532,6 +532,7 @@ impl Engine {
             self.down(id, Down::Sent(why.clone()));
             if self.peers[id as usize].is_some() {
                 let _ = self.ctl.send(Ctl::Stop { peer: id, why, remove: false });
+                self.peer_mut(id).given = None;
             }
         } else if n as u64 * 100 > m.max as u64 * m.threshold as u64 && !p.warned {
             module_api::info!("{}: {} prefixes, limit is {}", p.name(), n, m.max);

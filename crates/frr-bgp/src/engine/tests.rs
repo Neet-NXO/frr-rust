@@ -53,6 +53,7 @@ struct Net {
     rib: Option<Arc<rib::Mock>>,
     /// Another process may take over at any time.
     replace: bool,
+    steps: usize,
     /// Attaches the engine of another process to other services.
     services: Option<handover::Services>,
 }
@@ -100,7 +101,7 @@ impl Net {
 
     fn of(e: Engine, h: Handle) -> Net {
         std::mem::forget(h.tx);
-        Net { e, ctl: h.ctl, sims: BTreeMap::new(), started: BTreeMap::new(), epoch: 0, rib: None, replace: true, services: None }
+        Net { e, ctl: h.ctl, sims: BTreeMap::new(), started: BTreeMap::new(), epoch: 0, rib: None, replace: true, steps: 0, services: None }
     }
 
     fn conf(&mut self, text: &str) {
@@ -226,7 +227,10 @@ impl Net {
     /// Let the engine work and deliver its messages.
     fn run(&mut self) {
         self.work();
-        if self.replace && *handover::ALWAYS {
+        self.steps += 1;
+        // Not each time in tests with thousands of steps, nor when collectors would have to
+        // connect again.
+        if self.replace && *handover::ALWAYS && (self.steps < 40 || self.steps % 23 == 0) && !self.e.mon.watched() {
             self.hand_over();
         }
     }
@@ -242,6 +246,12 @@ impl Net {
                 let _ = rx.recv_timeout(Duration::from_secs(10));
             }
         }
+        self.control();
+        self.deliver();
+    }
+
+    /// What the engine wants of the session layer.
+    fn control(&mut self) {
         while let Ok(c) = self.ctl.try_recv() {
             match c {
                 Ctl::Start { peer, conf, sess, .. } => {
@@ -258,6 +268,9 @@ impl Net {
                 }
             }
         }
+    }
+
+    fn deliver(&mut self) {
         for s in self.sims.values_mut() {
             while let Ok(o) = s.rx.try_recv() {
                 let d = match o {

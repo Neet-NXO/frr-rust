@@ -804,8 +804,7 @@ fn dynamic_neighbours() {
 #[test]
 fn slow_neighbours_do_not_block_others() {
     let mut n = net(&[11, 12, 13], "");
-    let q = n.sims[&13].queued.clone();
-    q.store(HIGH_WATER + 1, Relaxed);
+    n.sims[&13].queued.store(HIGH_WATER + 1, Relaxed);
     n.send(11, P, "");
     assert_eq!(n.adv(12, P), "-", "the group is paused");
     let old = Instant::now() - Duration::from_secs(11);
@@ -817,7 +816,7 @@ fn slow_neighbours_do_not_block_others() {
     n.run();
     assert_ne!(n.adv(12, P), "-");
     assert_eq!(n.adv(13, P), "-");
-    q.store(0, Relaxed);
+    n.sims[&13].queued.store(0, Relaxed);
     n.e.handle(Event::Drained);
     n.run();
     assert_eq!(n.adv(13, P), n.adv(12, P));
