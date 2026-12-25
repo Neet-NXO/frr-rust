@@ -289,6 +289,8 @@ mod tests {
         assert!(c("log unique-id")[0].is_ok() && r.running_config().starts_with("log unique-id\n"));
         assert!(targets(&[(false, "log unique-id".into())]).unwrap().unique_id);
         c("no log unique-id");
+        let facility = |f: &str| targets(&[(false, format!("log facility {f}"))]).map(|t| t.facility).ok();
+        assert_eq!(["kern", "daemon", "cron", "local0", "local7", "local8", "x"].map(facility), [Some(0), Some(3), Some(9), Some(16), Some(23), None, None]);
         assert_eq!(c("log syslog warnings\nlog stdout loud")[1], Err("unknown level 'loud'".into()));
     }
 

@@ -4,7 +4,7 @@ use nix::unistd::{getegid, getgroups, getuid, Group, User};
 use std::os::unix::process::CommandExt;
 use rustix::termios::{tcgetattr, tcsetattr, InputModes, LocalModes, OptionalActions, Termios};
 use frr::edit::{Editor, Key};
-use frr::server::{FINISH, NOTICE, TERMINAL};
+use frr::server::{FINISH, FOLLOW, NOTICE, TERMINAL};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use frr::pager::{self, Pager};
@@ -13,6 +13,7 @@ use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
 Usage: vtysh [-s SOCKET] [-c COMMAND]... [-f FILE] [-b]
@@ -33,7 +34,13 @@ Tab completes, ? shows what can follow. On a terminal long output stops after 50
 lines: space goes on, q ends it. `terminal length N` changes that, 0 is for no
 pauses, and `| no-more` after a command as well.";
 
+/// How long the server may be away while another one takes its place.
+const AWAY: Duration = Duration::from_secs(60);
+
 struct Server {
+    socket: String,
+    /// Somebody sits at the terminal.
+    interactive: bool,
     tx: UnixStream,
     rx: BufReader<UnixStream>,
     prompt: String,
@@ -42,6 +49,59 @@ struct Server {
 }
 
 impl Server {
+    fn new(socket: &str) -> io::Result<Server> {
+        let tx = UnixStream::connect(socket)?;
+        Ok(Server { socket: socket.into(), interactive: false, rx: BufReader::with_capacity(1 << 16, tx.try_clone()?), tx, prompt: String::new(), notices: VecDeque::new() })
+    }
+
+    fn at_terminal(&mut self) -> io::Result<bool> {
+        self.interactive = true;
+        self.ask(TERMINAL, &mut io::sink())
+    }
+
+    /// Connect to the one that has taken the place of ours.
+    fn again(&mut self) -> io::Result<()> {
+        let end = Instant::now() + AWAY;
+        loop {
+            // The socket is there all the time, so this waits. The old one can still be about
+            // to end.
+            let r = Server::new(&self.socket).and_then(|mut s| {
+                if self.interactive { s.at_terminal()? } else { s.ask("", &mut io::sink())? };
+                Ok(s)
+            });
+            match r {
+                Ok(mut s) => {
+                    self.notices.append(&mut s.notices);
+                    s.notices = std::mem::take(&mut self.notices);
+                    *self = s;
+                    return Ok(());
+                }
+                Err(e) if Instant::now() > end => return Err(e),
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
+
+    /// Tell how something goes on that has begun, across the end of this server.
+    fn follow(&mut self) -> io::Result<bool> {
+        let mut said = 0;
+        loop {
+            let mut text = vec![];
+            let r = self.send(&format!("upgrade follow {said}")).and_then(|()| self.answer(&mut text));
+            match r {
+                Ok(how) => {
+                    io::stdout().write_all(&text)?;
+                    said += text.iter().filter(|c| **c == b'\n').count();
+                    if how != FOLLOW {
+                        return Ok(how == b'0');
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(_) => self.again()?,
+            }
+        }
+    }
+
     /// One line that is not part of an answer.
     fn notice(&mut self) -> io::Result<()> {
         let mut l = String::new();
@@ -86,6 +146,15 @@ impl Server {
     /// connection ended, which `exit` does too.
     fn ask(&mut self, line: &str, out: &mut dyn Write) -> io::Result<bool> {
         self.send(line)?;
+        let how = self.answer(out)?;
+        self.done(how)
+    }
+
+    fn done(&mut self, how: u8) -> io::Result<bool> {
+        if how == FOLLOW { self.follow() } else { Ok(how == b'0') }
+    }
+
+    fn answer(&mut self, out: &mut dyn Write) -> io::Result<u8> {
         loop {
             let b = self.rx.fill_buf()?;
             if b.is_empty() {
@@ -139,18 +208,19 @@ impl Server {
             }
             reader.join().unwrap_or_else(|_| Err(io::ErrorKind::Other.into()))
         })?;
-        self.status(&mut io::stdout())
+        let how = self.status(&mut io::stdout())?;
+        self.done(how)
     }
 
     /// What follows the text of an answer.
-    fn status(&mut self, out: &mut dyn Write) -> io::Result<bool> {
+    fn status(&mut self, out: &mut dyn Write) -> io::Result<u8> {
         let mut status = [0; 2];
         self.rx.read_exact(&mut status)?;
         self.prompt.clear();
         self.rx.read_line(&mut self.prompt)?;
         self.prompt.pop();
         out.flush()?;
-        Ok(status[1] == b'0')
+        Ok(status[1])
     }
 }
 
@@ -213,8 +283,7 @@ fn main() -> ExitCode {
         };
     }
     let run = || -> io::Result<bool> {
-        let tx = UnixStream::connect(&socket)?;
-        let mut s = Server { rx: BufReader::with_capacity(1 << 16, tx.try_clone()?), tx, prompt: String::new(), notices: VecDeque::new() };
+        let mut s = Server::new(&socket)?;
         if boot {
             return s.ask("configuration reload", &mut io::stdout());
         }
@@ -304,13 +373,18 @@ fn bridge(p: &Path) -> io::Result<()> {
     }
 }
 
+/// `exit` or `quit`, whether abbreviated or not.
+fn leaves(l: &str) -> bool {
+    !l.trim().is_empty() && ["exit", "quit"].iter().any(|w| w.starts_with(l.trim()))
+}
+
 fn each(s: &mut Server, lines: impl Iterator<Item = io::Result<String>>) -> io::Result<bool> {
     let mut ok = true;
     for l in lines {
         let l = l?;
         match s.ask(&l, &mut io::stdout()) {
             Ok(r) => ok &= r,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !l.trim().is_empty() && ["exit", "quit"].iter().any(|w| w.starts_with(l.trim())) => return Ok(ok),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && leaves(&l) => return Ok(ok),
             Err(e) => return Err(e),
         }
     }
@@ -344,7 +418,7 @@ fn byte() -> io::Result<Option<u8>> {
 }
 
 fn interactive(s: &mut Server) -> io::Result<()> {
-    s.ask(TERMINAL, &mut io::sink())?;
+    s.at_terminal()?;
     let s = RefCell::new(s);
     let mut editor = Editor::default();
     let mut lines = pager::LINES;
@@ -354,7 +428,8 @@ fn interactive(s: &mut Server) -> io::Result<()> {
             let prompt = s.borrow().prompt.clone();
             let mut complete = |before: &str| {
                 let mut a = vec![];
-                s.borrow_mut().ask(&format!("\t{before}"), &mut a)?;
+                // If the server has ended, the next command will tell.
+                let _ = s.borrow_mut().ask(&format!("\t{before}"), &mut a);
                 Ok(String::from_utf8_lossy(&a).lines().map(str::to_string).collect())
             };
             editor.read(&prompt, &mut || s.borrow_mut().key(), &mut io::stdout(), &mut complete)?
@@ -362,8 +437,14 @@ fn interactive(s: &mut Server) -> io::Result<()> {
         let Some(l) = line else { return Ok(()) };
         match s.borrow_mut().ask_paged(&l, pager::length(&l, &mut lines)) {
             Ok(_) => {}
-            // `exit`, whether abbreviated or not.
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe || e.kind() == io::ErrorKind::ConnectionReset || e.kind() == io::ErrorKind::UnexpectedEof => {
+                if leaves(&l) {
+                    return Ok(());
+                }
+                // Not a second time: it may have been this command.
+                s.borrow_mut().again()?;
+                println!("% the server has started again; '{l}' may not have been executed");
+            }
             Err(e) => return Err(e),
         }
     }

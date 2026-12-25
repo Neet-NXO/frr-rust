@@ -4,7 +4,7 @@ use crate::lock;
 use jiff::{tz::TimeZone, Timestamp};
 use module_api::log::{self, Level};
 use std::collections::VecDeque;
-use nix::syslog::{syslog, Facility, Priority, Severity};
+use std::ffi::CString;
 use std::fmt::Arguments;
 use std::fs::File;
 use std::io::Write;
@@ -29,7 +29,8 @@ pub struct Targets {
     pub priority: bool,
     /// Which message it is, whatever is filled in.
     pub unique_id: bool,
-    pub facility: Facility,
+    /// The number of one of [`FACILITIES`](crate::settings::FACILITIES), or of a local one.
+    pub facility: i32,
 }
 
 /// A file, perhaps only for some messages.
@@ -45,7 +46,7 @@ pub struct Target {
 
 impl Default for Targets {
     fn default() -> Targets {
-        Targets { stdout: Some(Level::Info), syslog: None, files: vec![], filters: vec![], precision: 0, priority: false, unique_id: false, facility: Facility::LOG_DAEMON }
+        Targets { stdout: Some(Level::Info), syslog: None, files: vec![], filters: vec![], precision: 0, priority: false, unique_id: false, facility: 3 }
     }
 }
 
@@ -198,13 +199,13 @@ fn write(l: Level, module: &str, id: u64, a: Arguments<'_>) {
     }
     if log.to.syslog.is_some_and(|m| l <= m) {
         let p = match l {
-            Level::Error => Severity::LOG_ERR,
-            Level::Warn => Severity::LOG_WARNING,
-            Level::Info => Severity::LOG_INFO,
-            Level::Debug => Severity::LOG_DEBUG,
+            Level::Error => 3,
+            Level::Warn => 4,
+            Level::Info => 6,
+            Level::Debug => 7,
         };
         let m = format!("{}: {id}{msg}", module.to_uppercase()).replace('\0', " ");
-        let _ = syslog(Priority::new(p, log.to.facility), m.as_str());
+        sys::syslog(log.to.facility << 3 | p, &CString::new(m).unwrap_or_default());
     }
     for f in log.followers.iter_mut().filter(|f| l <= f.level) {
         if f.lost > 0 && f.tx.try_send((module.into(), lost(f.lost))).is_ok() {

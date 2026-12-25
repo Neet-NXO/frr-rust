@@ -9,6 +9,7 @@ use crate::check;
 use crate::password;
 use crate::saving::Change;
 use crate::tree::{self, Tree};
+use crate::upgrade;
 use module_api::*;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +38,9 @@ pub const COMMANDS: &[Command] = {
         Command::exec("show configuration compare (1-4294967295)", "Changes since an archived configuration"),
         Command::exec("show modules", "Protocols and their state"),
         Command::exec("show version", "Version"),
+        Command::exec("show upgrade", "The last upgrade of the program, and the version that each process was started by"),
+        Command::exec("upgrade [<all|check>]", "Go over to the version that is installed now without interrupting the protocols; `check`: only say what would be done; `all`: replace processes too whose code has not changed"),
+        Command::exec("upgrade follow (0-65535)", "What has happened after so many steps, for programs"),
         Command::exec("show memory", "Memory of the processes and of the protocols"),
         Command::exec("module restart NAME", "Restart one protocol"),
         Command::exec("write [<memory|file|terminal>]", "Save the configuration now, also if another program has changed the file; not necessary otherwise"),
@@ -171,6 +175,8 @@ pub struct Session {
     pub closed: bool,
     /// Somebody sits at a terminal.
     pub interactive: bool,
+    /// The last command has begun something that goes on: [`crate::server::FOLLOW`].
+    pub follow: bool,
     /// News for them.
     notices: Option<Arc<Notices>>,
 }
@@ -218,7 +224,7 @@ static SESSIONS: AtomicU64 = AtomicU64::new(1);
 
 impl Session {
     pub fn new(host: Arc<Host>) -> Session {
-        Session { host, mode: Mode::Exec, cursor: Cursor::default(), candidate: vec![], held: vec![], began: None, id: SESSIONS.fetch_add(1, Ordering::Relaxed), name: "somebody".into(), level: Level::Enabled, closed: false, interactive: false, notices: None }
+        Session { host, mode: Mode::Exec, cursor: Cursor::default(), candidate: vec![], held: vec![], began: None, id: SESSIONS.fetch_add(1, Ordering::Relaxed), name: "somebody".into(), level: Level::Enabled, closed: false, interactive: false, follow: false, notices: None }
     }
 
     fn section(&self) -> Section {
@@ -841,6 +847,19 @@ impl Session {
                 h.restart_module(m)?;
             }
             ["show", "version"] => writeln!(out, "frr-rust {} (feature reference: FRR 10.7.1)\n{}", env!("CARGO_PKG_VERSION"), capabilities::overview())?,
+            ["show", "upgrade"] => upgrade::command::show(h.run_dir()?, out)?,
+            ["upgrade", "follow", n] => match upgrade::command::steps(h.run_dir()?, n.parse().map_err(|_| "bad number")?, out)? {
+                Some(r) => r?,
+                None => self.follow = true,
+            },
+            ["upgrade", ref how @ ..] => {
+                // The next management process begins with what is saved.
+                h.save(&h.committing());
+                self.follow = upgrade::command::from_vtysh(h.run_dir()?, how, out)?;
+                if self.follow {
+                    writeln!(out, "It goes on in the background: `show upgrade`.")?;
+                }
+            }
             ["show", "modules"] => {
                 writeln!(out, "{:<12}{:<12}{:>8}{:>12}{:>10}  Last failure", "Module", "State", "Process", "Uptime", "Restarts")?;
                 let own = std::process::id() as i32;

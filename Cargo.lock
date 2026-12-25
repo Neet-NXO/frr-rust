@@ -421,6 +421,7 @@ dependencies = [
  "rip",
  "rustix",
  "serde",
+ "serde_json",
  "similar",
  "srte",
  "sys",
