@@ -1347,6 +1347,9 @@ impl Engine {
                 None => why.clone(),
             };
             self.down(id, Down::Sent(w));
+            if self.peers[id as usize].is_none() {
+                return; // a dynamic neighbour
+            }
         }
         let why = match &self.peer(id).conf.shutdown {
             Some(m) => Notification::cease(2, m),

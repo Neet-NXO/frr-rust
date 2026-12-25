@@ -70,6 +70,22 @@ fn failure_resets_the_session() {
 }
 
 #[test]
+fn dynamic_neighbours_fail_as_well() {
+    let mut b = Bed::new(" neighbor D peer-group\n neighbor D remote-as external\n neighbor D bfd\n bgp listen range 10.0.0.16/28 peer-group D\n");
+    let (reply, _rx) = tokio::sync::oneshot::channel();
+    b.n.e.handle(Event::Dynamic { inst: None, addr: ip(17), reply });
+    b.n.up_with(17, |o| o.asn = 65017);
+    b.pump();
+    b.set(17, SessionState::Up);
+    b.set(17, SessionState::Down);
+    let c = b.n.sims[&17].closed.clone().unwrap();
+    assert_eq!((c.code, c.sub), (6, 10));
+    assert_eq!(b.n.e.live_peers().count(), 2);
+    assert!(b.watched().is_empty());
+    b.n.finish();
+}
+
+#[test]
 fn administrative_down_is_no_failure() {
     let mut b = Bed::new(" neighbor 10.0.0.11 bfd\n");
     b.n.up(11);
