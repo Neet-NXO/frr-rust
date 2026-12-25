@@ -231,6 +231,9 @@ impl Instance for Live {
         if is_broken(self.name, "hang") {
             std::thread::sleep(Duration::from_secs(20));
         }
+        if is_broken(self.name, "slow") {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
         self.adopted.store(true, Ordering::Relaxed);
         while let Some(r) = input.next().map_err(|e| e.to_string())? {
             *self.count.lock().unwrap() = r.get().map_err(|e| e.to_string())?;
@@ -242,6 +245,9 @@ impl Instance for Live {
         info!("resumed");
     }
     fn go(&self) {
+        if is_broken(self.name, "go") {
+            panic!("it does not go on");
+        }
         info!("goes on");
     }
     fn stop(&self, why: Stop) {
@@ -280,6 +286,9 @@ fn server(s: &Services, l: UnixListener) -> Subscription {
 const SERVICES: &[ServiceDef] = &[ServiceDef { name: "rib", owner: "zebra", users: &[], client, server }, ServiceDef { name: "extra", owner: "aa", users: &["dd"], client, server }];
 
 fn program() -> ExitCode {
+    if is_broken("mgmt", "crash") && std::env::args().any(|a| a == "mgmt") {
+        std::process::abort();
+    }
     let f = |name, rib, survives| Box::new(Fake { name, rib, survives }) as Box<dyn Module>;
     app::main(
         |_| vec![Box::new(core::Core { names_machine: false }), f("zebra", false, false), f("aa", false, false), f("bb", true, false), f("cc", true, true), f("dd", true, false), f("ee", false, false)],
@@ -547,6 +556,50 @@ fn the_management_restarts() {
     std::thread::sleep(Duration::from_millis(100));
     eventually("restart", || t.run("show version") != "connection lost" && t.all_up());
     assert_eq!(sorted(&t.conf()), sorted(&old));
+    t.end();
+}
+
+/// Processes that are not there, or die, while the next management starts: what was
+/// configured for them is not lost.
+fn the_management_restarts_alone() {
+    let t = Test::new("mgmt2", CONF);
+    let file = || std::fs::read_to_string(t.dir.join("frr.conf")).unwrap();
+    let copied = || {
+        let old = sorted(&t.conf());
+        eventually("copy", || std::fs::read_to_string(t.dir.join("v.d/running.conf")).is_ok_and(|c| sorted(&c) == old));
+        eventually("saved", || sorted(&file()) == old);
+        old
+    };
+    let bb = t.pid("bb");
+    kill(bb, libc::SIGKILL);
+    eventually("bb", || t.is_new("bb", bb));
+    assert_eq!(t.run("conf t;bfd;dd run;bb 8"), "");
+    let old = copied();
+    // While the management waits for one of them another one dies. That one has to wait before
+    // it is started again.
+    let (mgmt, bb, cc) = (t.pid("mgmt"), t.pid("bb"), t.pid("cc"));
+    kill(cc, libc::SIGSTOP);
+    kill(mgmt, libc::SIGKILL);
+    std::thread::sleep(Duration::from_secs(1));
+    kill(bb, libc::SIGKILL);
+    kill(cc, libc::SIGCONT);
+    eventually("restart", || t.run("show version") != "connection lost");
+    assert_eq!(sorted(&t.conf()), old, "{}", t.log());
+    eventually("bb", || t.all_up());
+    assert_eq!(t.run("conf t;bfd;aa 5"), "");
+    let old = copied();
+    assert!(old.contains(&" bb 8".into()), "{}", t.log());
+    // It goes on without one that does not come, but does not forget it.
+    let (mgmt, dd) = (t.pid("mgmt"), t.pid("dd"));
+    kill(dd, libc::SIGSTOP);
+    kill(mgmt, libc::SIGKILL);
+    std::thread::sleep(Duration::from_secs(40));
+    assert_eq!(sorted(&t.conf()), old, "{}", t.log());
+    assert!(t.pid("dd") == 0);
+    kill(dd, libc::SIGKILL);
+    eventually("dd", || t.is_new("dd", dd));
+    assert_eq!(t.run("conf t;bfd;aa 6"), "");
+    assert!(copied().contains(&" dd run".into()), "{}", t.log());
     t.end();
 }
 
@@ -1621,12 +1674,15 @@ fn upgrade_of_the_main_process_that_fails() {
         let (ok, said) = upgrade(&t, &me, &[p]);
         assert!(ok == Some(1), "{said}");
     }
+    let open = || std::fs::read_dir(format!("/proc/{}/fd", t.p.id())).unwrap().count();
+    let before = open();
     // Something is where its socket has to be, which it notices only after it has begun.
     std::fs::create_dir_all(t.dir.join("v.d/extra.sock/x")).unwrap();
     let new = version(&t, "v1", "extra");
     let (ok, said) = upgrade(&t, &new, &[]);
     assert!(ok == Some(1) && said.contains("version 0 goes on") && said.contains("extra.sock"), "{said} {}", t.log());
     assert_eq!((runs(&t), t.pids()), (me.clone(), pids.clone()));
+    assert_eq!(open(), before);
     std::fs::remove_dir_all(t.dir.join("v.d/extra.sock")).unwrap();
     // Without a file for the state.
     std::fs::create_dir_all(t.dir.join("v.d/main.state.new/x")).unwrap();
@@ -1650,6 +1706,170 @@ fn upgrade_of_the_main_process_that_fails() {
     let mut c = Run::new(&new).args(["upgrade", "--begin", "-s"]).arg(t.dir.join("v.sock")).spawn().unwrap();
     assert!(c.wait().unwrap().success());
     eventually("aa", || t.is_new("aa", old));
+    t.end();
+}
+
+/// Crashes of the management and of others, from before the upgrade or because of it.
+fn upgrade_after_crashes() {
+    let t = Test::new("up-crash", CONF);
+    let crash = |name: &str| {
+        let old = t.pid(name);
+        kill(old, libc::SIGKILL);
+        eventually("restart", || t.is_new(name, old));
+    };
+    // As often as it may during an upgrade, but that was before.
+    (0..3).for_each(|_| crash("mgmt"));
+    let new = version(&t, "v1", "");
+    let (ok, said) = upgrade(&t, &new, &[]);
+    assert!(ok == Some(0), "{said} {}", t.log());
+    // One with which the management does not work: nothing is left of it.
+    let (conf, pids) = (t.conf(), t.pids());
+    let (ok, said) = upgrade(&t, &version(&t, "v2", "aa;mgmt crash"), &[]);
+    assert!(ok == Some(1) && said.contains("frr upgrade: version v1 goes on: the management fails\n"), "{said} {}", t.log());
+    assert_eq!((runs(&t), t.pids(), t.conf()), (new, pids, conf));
+    // Nobody waits for a process that would be started again only much later.
+    (0..4).for_each(|_| crash("bb"));
+    kill(t.pid("bb"), libc::SIGKILL);
+    eventually("the end of bb", || t.log().contains("starting it again in 8 s"));
+    let start = Instant::now();
+    let (ok, said) = upgrade(&t, &version(&t, "v3", "aa"), &[]);
+    assert!(ok == Some(0) && start.elapsed() < Duration::from_secs(6), "{:?} {said} {}", start.elapsed(), t.log());
+    assert!(t.all_up());
+    t.end();
+}
+
+/// It cannot go back, and somebody else starts the main process again: what is said is true.
+fn upgrade_that_stops_half_way() {
+    let mut t = Test::new("up-half", CONF);
+    let old = t.pids();
+    assert_eq!(t.run("aa count;bb count"), "1\n1\n");
+    let new = version(&t, "v1", "aa;bb hang");
+    let stuck = |t: &Test, new: &Path, old: i32| {
+        let u = Run::new(new).args(["upgrade", "-s"]).arg(t.dir.join("v.sock")).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        eventually("aa", || t.is_new("aa", old));
+        u
+    };
+    let u = stuck(&t, &new, old[1]);
+    // Without a file for the state.
+    std::fs::create_dir_all(t.dir.join("v.d/main.state.new/x")).unwrap();
+    let o = u.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && said.contains("has stopped half way: bb: its successor takes too long\nThe rest could not be taken back: ") && !said.contains("goes on"), "{said} {}", t.log());
+    assert!(t.run("show upgrade").starts_with("Version v1 runs.") && runs(&t) == new && t.pid("bb") == old[2]);
+    std::fs::remove_dir_all(t.dir.join("v.d/main.state.new")).unwrap();
+    // The program that runs is that one already, but not all processes are.
+    std::fs::write(new.with_file_name("version"), "v1\naa\nbb").unwrap();
+    let (ok, said) = upgrade(&t, &new, &["--check"]);
+    assert!(ok == Some(0) && said.contains("one after the other: bb\n"), "{said}");
+    let (ok, said) = upgrade(&t, &new, &[]);
+    assert!(ok == Some(0) && said.contains("\nbb: replaced in "), "{said} {}", t.log());
+    assert_eq!(t.run("aa count;bb count"), "2\n2\n");
+    assert!(upgrade(&t, &new, &[]).1.contains("Nothing to do"));
+    // It does not wait for an upgrade that nobody knows any more.
+    let mut u = stuck(&t, &version(&t, "v2", "aa;bb hang"), t.pid("aa"));
+    t.p.kill().unwrap();
+    t.p.wait().unwrap();
+    t.p = Test::launch(&t.dir, &[]);
+    eventually("the end of frr upgrade", || u.try_wait().unwrap().is_some());
+    let o = u.wait_with_output().unwrap();
+    assert!(o.status.code() == Some(1) && String::from_utf8_lossy(&o.stderr).contains("has been started again"), "{o:?}");
+    t.end();
+}
+
+/// The management or a protocol dies in the middle of a hand-over.
+fn death_during_a_handover() {
+    let t = Test::new("up-death", CONF);
+    let crash = |name: &str| kill(t.pid(name), libc::SIGKILL);
+    let begin = |new: &Path| Run::new(new).args(["upgrade", "-s"]).arg(t.dir.join("v.sock")).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let end = |u: Child| {
+        let o = u.wait_with_output().unwrap();
+        (o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
+    };
+    let started = || t.log().matches("AA: started").count();
+    assert_eq!(t.run("aa count;bb count"), "1\n1\n");
+    // The successor of `aa` takes over while the next management waits for `bb`. That one has
+    // to learn whose process it is.
+    for _ in 0..2 {
+        crash("bb");
+        eventually("bb", || t.all_up());
+    }
+    let (old, n, mgmt) = (t.pid("aa"), started(), t.pid("mgmt"));
+    let u = begin(&version(&t, "v1", "aa slow"));
+    eventually("the successor", || started() > n);
+    std::thread::sleep(Duration::from_millis(200));
+    let (bb, new_mgmt) = (t.pid("bb"), t.pid("mgmt"));
+    assert!(mgmt != new_mgmt);
+    kill(bb, libc::SIGKILL);
+    kill(new_mgmt, libc::SIGKILL);
+    let (ok, said) = end(u);
+    assert!(ok == Some(0), "{said} {}", t.log());
+    eventually("a management that knows it", || t.run("aa count") == "2\n");
+    assert!(t.is_new("aa", old) && !alive(old));
+    assert_eq!(t.run("conf t;bfd;aa 7"), "");
+    // One that dies before its successor has all is started again, like always, with the new
+    // program. That is no reason to go back.
+    let (old, n) = (t.pid("aa"), started());
+    let u = begin(&version(&t, "v2", "aa slow;bb"));
+    eventually("the successor", || started() > n);
+    std::thread::sleep(Duration::from_millis(200));
+    kill(old, libc::SIGKILL);
+    let (ok, said) = end(u);
+    assert!(ok == Some(0) && said.contains("\naa: its process has died") && said.contains("\nbb: replaced in "), "{said} {}", t.log());
+    eventually("aa", || t.run("aa count") == "1\n");
+    assert!(t.conf().contains(" aa 7\n"));
+    // One that has nobody before it any more, and does not work, is started again as well.
+    let v3 = version(&t, "v3", "aa;bb go");
+    let n = t.log().matches("the process of bb ended").count();
+    let (ok, said) = upgrade(&t, &v3, &[]);
+    assert!(ok == Some(1) && said.contains("bb: panic: it does not go on; the old process has ended"), "{said} {}", t.log());
+    assert_eq!(t.log().matches("the process of bb ended").count(), n + 1, "{}", t.log());
+    eventually("bb", || t.all_up() && t.run("bb count") == "1\n");
+    t.end();
+}
+
+/// What happens to the configuration in the moment when the management is another one.
+fn changes_during_an_upgrade() {
+    let t = Test::new("up-change", CONF);
+    let new = [version(&t, "v1", ""), version(&t, "v2", "")];
+    let file = || std::fs::read_to_string(t.dir.join("frr.conf")).unwrap();
+    let is_done = || {
+        let s = t.run("show upgrade");
+        s.contains(" runs now instead of ")
+    };
+    // What has been accepted is in the file as well.
+    for (i, new) in new.iter().cycle().take(4).enumerate() {
+        std::thread::scope(|s| {
+            for k in 0..4 {
+                let mut u = BufReader::new(UnixStream::connect(t.dir.join("v.sock")).unwrap());
+                s.spawn(move || {
+                    let mut say = |l: String| {
+                        let _ = u.get_mut().write_all(format!("{l}\n").as_bytes());
+                        let mut a = String::new();
+                        while u.read_line(&mut a).is_ok_and(|n| n > 0) && !a.contains('\0') {}
+                        a.contains('\0')
+                    };
+                    // Until the connection is lost.
+                    if say("conf t".into()) && say("bfd".into()) {
+                        let _ = (0..).find(|n| !say(format!("aa x{i}-{k}-{n}")));
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(150 + 40 * i as u64));
+            assert_eq!(upgrade(&t, new, &[]).0, Some(0), "{}", t.log());
+        });
+        assert!(is_done());
+        let conf = sorted(&t.conf());
+        eventually("saved", || sorted(&file()) == conf);
+    }
+    // `systemctl reload` meanwhile.
+    for (i, new) in new.iter().cycle().take(8).enumerate() {
+        assert_eq!(upgrade(&t, new, &["--begin"]).0, Some(0));
+        std::thread::sleep(Duration::from_millis(25 * i as u64));
+        std::fs::write(t.dir.join("frr.conf"), CONF.replace("aa 1", &format!("aa r{i}"))).unwrap();
+        kill(t.p.id() as i32, libc::SIGHUP);
+        eventually("reload", || t.conf().contains(&format!(" aa r{i}\n")));
+        eventually("the end", is_done);
+    }
     t.end();
 }
 
@@ -1710,6 +1930,7 @@ fn main() -> ExitCode {
         ("one_that_cannot_start", one_that_cannot_start),
         ("the_rib_restarts", the_rib_restarts),
         ("the_management_restarts", the_management_restarts),
+        ("the_management_restarts_alone", the_management_restarts_alone),
         ("the_main_process_is_killed", the_main_process_is_killed),
         ("a_check_changes_nothing", a_check_changes_nothing),
         ("a_file_is_applied", a_file_is_applied),
@@ -1728,6 +1949,10 @@ fn main() -> ExitCode {
         ("upgrade_that_fails", upgrade_that_fails),
         ("broken_main_process", upgrade_of_the_main_process_that_fails),
         ("vtysh_upgrade", upgrade_from_vtysh),
+        ("upgrade_after_crashes", upgrade_after_crashes),
+        ("half_way", upgrade_that_stops_half_way),
+        ("death_during_a_handover", death_during_a_handover),
+        ("changes_during_an_upgrade", changes_during_an_upgrade),
     ];
     let want: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
     let run: Vec<_> = all.iter().copied().filter(|t| want.is_empty() || want.iter().any(|w| t.0.contains(w.as_str()))).map(|(n, f)| (n, std::thread::Builder::new().name(n.into()).spawn(f).unwrap())).collect();

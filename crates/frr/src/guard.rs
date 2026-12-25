@@ -127,6 +127,8 @@ struct Work {
     check: Option<Check>,
     /// When the management has last said something about the upgrade.
     heard: Instant,
+    /// The management is to read the configuration file.
+    reload: bool,
 }
 
 pub enum Listen {
@@ -277,7 +279,7 @@ impl Guard {
         }
         let procs = self.processes(|_| None)?;
         let control = server::bind(&self.socket(CONTROL), false)?;
-        Ok(Work { locks, control, procs, report: None, previous: None, check: None, heard: Instant::now() })
+        Ok(Work { locks, control, procs, report: None, previous: None, check: None, heard: Instant::now(), reload: false })
     }
 
     // ---- becoming another program ----
@@ -292,19 +294,21 @@ impl Guard {
     /// Be the main process that has been another program until now: `previous`.
     fn go_on(&self, previous: Option<RawFd>) -> Result<Work, String> {
         let mut held = vec![];
-        let again = previous.map(|p| format!("/proc/self/fd/{p}"));
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.resume(&mut held, Ok(previous))));
+        // First of all, so that the other one does not get it, nor any child.
+        let previous = previous.and_then(|p| sys::inherited(p).ok());
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.resume(&mut held, Ok(previous.as_ref()))));
         r.unwrap_or(Err("panic".into())).or_else(|e| {
             // Then the other one still can. What it has written is there.
             error!("version {} cannot go on here: {e}", self.version());
-            let p = again.ok_or(e.clone())?;
+            let p = previous.as_ref().ok_or(e.clone())?;
+            let p = format!("/proc/self/fd/{}", p.as_raw_fd());
             Err(self.become_program(&p, &format!("back {e}"), &held.iter().map(AsFd::as_fd).collect::<Vec<_>>()))
         })
     }
 
     /// `held`: what the other program has left open, unchanged until all has worked. `from`:
     /// what the program was before, or, if that is this one, why the other one did not work.
-    fn resume(&self, held: &mut Vec<OwnedFd>, from: Result<Option<RawFd>, &str>) -> Result<Work, String> {
+    fn resume(&self, held: &mut Vec<OwnedFd>, from: Result<Option<&OwnedFd>, &str>) -> Result<Work, String> {
         let s = self.saved()?;
         let mut own = |fd: RawFd| {
             let e = |e: io::Error| format!("descriptor {fd}: {e}");
@@ -314,7 +318,7 @@ impl Guard {
         let locks: Vec<OwnedFd> = s.locks.iter().map(|f| own(*f)).collect::<Result<_, _>>()?;
         let locks = locks.try_into().map_err(|_| "there are no locks")?;
         let control = own(s.control)?.into();
-        let previous = from.unwrap_or_default().map(&mut own).transpose()?;
+        let previous = from.unwrap_or_default().map(OwnedFd::try_clone).transpose().map_err(|e| e.to_string())?;
         let mut there: BTreeMap<String, OwnedFd> = BTreeMap::new();
         for (n, fd) in s.procs.iter().flat_map(|p| &p.sockets) {
             there.insert(n.clone(), own(*fd)?);
@@ -331,7 +335,12 @@ impl Guard {
             p.wanted = o.wanted && known;
             (p.pid, p.program, p.failures, p.restarted) = (o.pid, o.program, o.failures, o.restarted);
             p.stale = o.stale && from.is_ok();
-            (p.end_by, p.start_at) = (at(o.end_in), at(o.start_in).filter(|_| p.wanted));
+            // One that waits before it is tried again does not have to: this is another program.
+            (p.end_by, p.start_at) = (at(o.end_in), o.start_in.filter(|_| p.wanted).map(|_| Instant::now()));
+            if p.name == MGMT {
+                // What it has done before says nothing about this upgrade, see `watch`.
+                p.failures = 0;
+            }
             p.started = Instant::now().checked_sub(Duration::from_millis(o.ran)).unwrap_or_else(Instant::now);
             // This one has nothing that it could not get again.
             if !known || p.name == crate::app::NORTHBOUND && self.differs(p) {
@@ -347,7 +356,7 @@ impl Guard {
             Err(why) => report.back = why.into(),
         }
         info!("going on as version {}", self.version());
-        let mut w = Work { locks, control, procs, report: Some(report), previous, check: None, heard: Instant::now() };
+        let mut w = Work { locks, control, procs, report: Some(report), previous, check: None, heard: Instant::now(), reload: false };
         // The management replaces the others when it starts.
         let more = !self.plan(&w).is_empty();
         match w.procs.iter_mut().find(|p| p.name == MGMT) {
@@ -542,18 +551,19 @@ impl Guard {
     /// Go back to the program that worked.
     fn failed(&self, w: &mut Work, why: &str) {
         w.procs.iter_mut().for_each(Proc::drop_successor);
-        let mut why = why.replace('\n', " ");
-        if let Some(p) = w.previous.take() {
+        // It becomes a variable of the environment.
+        let why = why.replace(['\n', '\0'], " ");
+        let left = w.previous.take().map(|p| {
             error!("the upgrade has failed: {why}; going back");
-            let e = self.become_other(w, &p, Some(&why));
-            why = format!("{why}; cannot go back: {e}");
-        }
+            self.become_other(w, &p, Some(&why))
+        });
         w.procs.iter_mut().for_each(|p| p.stale = false);
         let Some(r) = &mut w.report else { return };
-        // Processes of both versions work together.
-        error!("the upgrade has failed: {why}; some processes run version {}, some another one", self.version());
         r.state = State::Failed;
-        *(if r.back.is_empty() { &mut r.back } else { &mut r.left }) = why;
+        // On the way back `back` says already why.
+        (r.back, r.left) = if r.back.is_empty() { (why, left.unwrap_or_else(|| "the old program is not there any more".into())) } else { (std::mem::take(&mut r.back), why) };
+        // Processes of both versions work together.
+        error!("the upgrade has failed: {}; cannot go back: {}; some processes run version {}, some another one", r.back, r.left, self.version());
     }
 
     /// Is it still going on?
@@ -597,6 +607,11 @@ impl Guard {
                     }
                 }
             }
+            // The one that is about to end does it no more, but the next one does.
+            if let Some(pid) = w.procs.iter().find(|p| p.name == MGMT && p.end_by.is_none()).and_then(|p| p.pid).filter(|_| w.reload) {
+                kill(pid, Signal::SIGHUP);
+                w.reload = false;
+            }
             notify("WATCHDOG=1");
             for p in w.procs.iter_mut().filter(|p| p.end_by.is_some_and(|t| t <= Instant::now())) {
                 warn!("{} does not end; killing it", p.name);
@@ -606,15 +621,10 @@ impl Guard {
             self.watch(w);
             let next = w.procs.iter().flat_map(|p| [p.start_at, p.end_by]).chain([w.check.as_ref().map(|c| c.by)]).flatten().min();
             wait_for_signal(&w.control, next.map_or(TICK, |t| t.saturating_duration_since(Instant::now()).min(TICK)));
-            let tell = |s: Signal, only: Option<&str>| {
-                for p in w.procs.iter().filter(|p| only.is_none_or(|n| n == p.name)) {
-                    p.pid.into_iter().chain(p.successor).for_each(|p| kill(p, s));
-                }
-            };
             match next_signal(Some(Duration::ZERO)) {
                 Some(Signal::SIGTERM) => return,
-                Some(Signal::SIGHUP) => tell(Signal::SIGHUP, Some(MGMT)),
-                Some(Signal::SIGUSR1) => tell(Signal::SIGUSR1, None),
+                Some(Signal::SIGHUP) => w.reload = true,
+                Some(Signal::SIGUSR1) => w.procs.iter().flat_map(|p| [p.pid, p.successor]).flatten().for_each(|p| kill(p, Signal::SIGUSR1)),
                 Some(Signal::SIGUSR2) => self.choose(&mut w.procs),
                 _ => {}
             }
@@ -799,4 +809,45 @@ fn ended(p: &mut Proc, st: ExitStatus) {
     let wait = delay(p.failures);
     p.start_at = Some(Instant::now() + wait);
     error!("the process of {} ended ({st}); starting it again in {} s", p.name, wait.as_secs());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    /// Whether all of `old` is in `new` as well.
+    fn has(new: &Value, old: &Value) -> bool {
+        match (new, old) {
+            (Value::Object(n), Value::Object(o)) => o.iter().all(|(k, v)| n.get(k).is_some_and(|n| has(n, v))),
+            (Value::Array(n), Value::Array(o)) => n.len() == o.len() && n.iter().zip(o).all(|(n, o)| has(n, o)),
+            (n, o) => n == o,
+        }
+    }
+
+    /// What programs of different versions tell each other: never change what is here. More
+    /// fields may come, which others do not look at.
+    #[test]
+    fn same_as_in_the_last_release() {
+        let report = r#"{"from":"10.7.1","to":"10.7.2","began":7,"all":true,"state":"Running","steps":["bgp: done"],"back":"x","left":"y"}"#;
+        let saved = format!(r#"{{"locks":[3,4],"control":5,"procs":[{{"name":"bgp","wanted":true,"end_in":1,"sockets":[["rib",6]],"pid":8,"program":{{"version":"10.7.1","code":"ab"}},"stale":true,"ran":9,"failures":2,"restarted":true,"start_in":null}}],"report":{report}}}"#);
+        let status = format!(r#"{{"version":"10.7.1","code":"cd","upgrade":{report},"processes":[{{"name":"bgp","pid":8,"version":"10.7.1","code":"ab"}}]}}"#);
+        let value = |t: &str| serde_json::from_str::<Value>(t).unwrap();
+        let again = [
+            serde_json::to_value(serde_json::from_str::<Saved>(&saved).unwrap()).unwrap(),
+            serde_json::to_value(serde_json::from_str::<Status>(&status).unwrap()).unwrap(),
+        ];
+        assert!(has(&again[0], &value(&saved)) && has(&again[1], &value(&status)), "{again:?}");
+        assert_eq!([State::Checking, State::Running, State::Done, State::Failed].map(|s| format!("{s:?}")), ["Checking", "Running", "Done", "Failed"]);
+        // Without all that, and with something else.
+        assert!(serde_json::from_str::<Saved>(r#"{"procs":[{"new":1}],"new":{}}"#).is_ok_and(|s| s.procs.len() == 1));
+        // Files, sockets, exit status and environment.
+        let names = [CONTROL, MGMT, STATE, BECOME, WANTED, crate::host::SNAPSHOT, crate::host::CONFIRM, crate::saving::RECORD, crate::saving::MARK];
+        assert_eq!(names, ["main", "mgmt", "main.state", "FRR_MAIN", "modules", "running.conf", "confirm.conf", "saved.conf", "unsaved"]);
+        assert_eq!((FAILED, RESTART, REPLACED), (70, 75, 76));
+        let services: Vec<&str> = process::services::SERVICES.iter().map(|s| s.name).collect();
+        assert!(services.starts_with(&["rib", "bfd", "ldp", "mlag", "ted-ospf", "ted-ospf6", "ted-isis", "ted-openfabric"]));
+        // A vtysh stays when the server is another one.
+        assert_eq!((server::TERMINAL, server::FINISH, server::NOTICE, server::FOLLOW), ("\x01", "\x03", 2, b'2'));
+    }
 }

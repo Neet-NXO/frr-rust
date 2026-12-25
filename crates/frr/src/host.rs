@@ -10,7 +10,7 @@ use crate::gone::{self, Gone};
 use crate::guard::WANTED;
 use crate::grammar::{Grammar, Match};
 use crate::monitor::Monitors;
-use crate::remote::{Conn, End, Op, Remote};
+use crate::remote::{Conn, End, NotReplaced, Old, Op, Remote};
 use crate::saving::{Change, Saver};
 use crate::tree::{self, Tree};
 use module_api::rib_api::wire;
@@ -96,6 +96,8 @@ struct Pending {
     line: ConfigLine,
     /// Another module knew it, which has it in its configuration.
     known: bool,
+    /// It was configured before, so this module gets it until it has taken it.
+    old: bool,
 }
 
 struct Slot {
@@ -349,6 +351,10 @@ impl Host {
             // The process that knew these has ended long ago.
             Some(old) => {
                 let now = host.running();
+                // The rest is that of processes which are not there yet.
+                for s in &host.slots {
+                    lock(&s.state).pending.iter_mut().for_each(|p| p.known = now.contains(&p.line));
+                }
                 let kept: Vec<ConfigLine> = old.into_iter().filter(|l| host.for_idle(l, Need::Shared).is_some() && !now.contains(l)).collect();
                 if !kept.is_empty() {
                     host.configure(&kept);
@@ -409,7 +415,7 @@ impl Host {
         let (lines, _) = tree::numbered(&text);
         for s in &self.slots {
             let mut st = lock(&s.state);
-            st.pending = lines.iter().map(|l| Pending { line: l.clone(), known: true }).collect();
+            st.pending = lines.iter().map(|l| Pending { line: l.clone(), known: true, old: true }).collect();
             st.unasked = true;
         }
         if let Ok(t) = std::fs::read_to_string(d.join(CONFIRM)) {
@@ -513,7 +519,7 @@ impl Host {
             let mut st = lock(&self.slots[i].state);
             info!("starting the process of {}, which the configuration needs", self.slots[i].module.name());
             (st.idle, st.unused_since, st.failures) = (false, None, 0);
-            st.pending = tree::lines(&others).into_iter().map(|line| Pending { line, known: true }).collect();
+            st.pending = tree::lines(&others).into_iter().map(|line| Pending { line, known: true, old: true }).collect();
         }
         self.choose();
         let end = Instant::now() + RETURN;
@@ -747,27 +753,25 @@ impl Host {
             st.down_since = None;
             st.started = Some(Instant::now());
         }
-        if ready {
-            // It was not away; this process was.
-            lock(&slot.state).pending.clear();
-            self.feed(i, &live, &[])?;
-        } else {
+        // If it is ready, it was not away; this process was.
+        let (mut lines, mut shared) = (vec![], 0);
+        if !ready {
             // First the lists that it shares with others, which are not in its own text.
-            let mut lines = self.shared_lists(name);
-            let shared = lines.len();
+            lines = self.shared_lists(name);
+            shared = lines.len();
             lines.extend(tree::numbered(&config).0);
-            let own = lines.len();
-            lines.extend(pending.into_iter().map(|p| p.line));
-            // Not tried again if they are what makes it crash.
-            lock(&slot.state).pending.clear();
-            let r = if lines.is_empty() { vec![] } else { self.feed(i, &live, &lines)? };
-            for (n, r) in r.into_iter().enumerate().take(lines.len()).skip(shared) {
-                match r {
-                    Err(CmdError::Unknown) if n >= own => {}
-                    Err(CmdError::Unknown) if opens(&lines, n) => {}
-                    Err(e) => warn!("{name}: '{}' after the restart: {e}", lines[n].line),
-                    Ok(()) => {}
-                }
+        }
+        let own = lines.len();
+        lines.extend(pending.into_iter().filter(|p| !(ready && p.old)).map(|p| p.line));
+        // New ones are not tried again if they are what makes it crash.
+        lock(&slot.state).pending.retain(|p| p.old);
+        let r = if lines.is_empty() && !ready { vec![] } else { self.feed(i, &live, &lines)? };
+        for (n, r) in r.into_iter().enumerate().take(lines.len()).skip(shared) {
+            match r {
+                Err(CmdError::Unknown) if n >= own => {}
+                Err(CmdError::Unknown) if opens(&lines, n) => {}
+                Err(e) => warn!("{name}: '{}' after the restart: {e}", lines[n].line),
+                Ok(()) => {}
             }
         }
         if let Some(r) = &live.remote {
@@ -842,6 +846,7 @@ impl Host {
         let (r, config) = self.deliver(i, live, lines)?;
         let mut st = lock(&self.slots[i].state);
         (st.config, st.unasked) = (config, false);
+        st.pending.clear();
         Ok(r)
     }
 
@@ -923,13 +928,18 @@ impl Host {
             Ok((work, note)) => Ok(Some(format!("replaced in {:.1} s, during which it stood still for {} ms{note}", start.elapsed().as_secs_f32(), work.as_millis()))),
             Err(e) => {
                 let _ = main(&format!("drop {name}"));
-                Err(e)
+                match e.old {
+                    Old::GoesOn => Err(e.why),
+                    Old::HandedOver => Err(e.why + "; the old process has ended"),
+                    // The main process starts it again, as always. The new version has no part in it.
+                    Old::Died => Ok(Some("its process has died before it could be replaced; it starts again with the new version".into())),
+                }
             }
         }
     }
 
     /// `pid`: the new process. Returns how long none of the two has worked. `order` is held.
-    fn replace_by(&self, i: usize, old: &Arc<Remote>, pid: i32) -> Result<(Duration, String), String> {
+    fn replace_by(&self, i: usize, old: &Arc<Remote>, pid: i32) -> Result<(Duration, String), NotReplaced> {
         let slot = &self.slots[i];
         let name = slot.module.name();
         let end = Instant::now() + ARRIVE;
@@ -938,7 +948,7 @@ impl Host {
                 break c;
             }
             if Instant::now() > end {
-                return Err("the new process does not start".into());
+                return Err("the new process does not start".to_string().into());
             }
             std::thread::sleep(Duration::from_millis(1));
         };
@@ -969,7 +979,7 @@ impl Host {
         self.monitors.attach(name, &new, true);
 
         // It gets the same as after a restart.
-        let config = old.config().ok_or("it does not answer")?;
+        let config = old.config().ok_or(NotReplaced { why: "it has died".into(), old: Old::Died })?;
         let mut lines = self.shared_lists(name);
         let shared = lines.len();
         lines.extend(tree::numbered(&config).0);
@@ -978,7 +988,7 @@ impl Host {
         for (n, r) in r.into_iter().enumerate().take(lines.len()).skip(shared) {
             match r {
                 Err(CmdError::Unknown) if opens(&lines, n) => {}
-                Err(e) => return Err(format!("the new version does not accept '{}': {e}", lines[n].line)),
+                Err(e) => return Err(format!("the new version does not accept '{}': {e}", lines[n].line).into()),
                 Ok(()) => {}
             }
         }
@@ -990,16 +1000,14 @@ impl Host {
             let _ = tx.send(());
         }).map_err(|e| e.to_string())?;
         if rx.recv_timeout(CONFIGURE).is_err() || live.ctx.has_failed() {
-            return Err(failed("it does not answer".into()));
+            return Err(failed("it does not answer".into()).into());
         }
         let now = new.config().ok_or_else(|| failed("it does not answer".into()))?;
         let has = Tree::parse(&now);
         let less: Vec<_> = tree::numbered(&config).0.into_iter().filter(|l| !has.contains(l)).collect();
         let note = less.first().map_or(String::new(), |l| format!("; its configuration is shown without '{}'{}", l.line, if less.len() > 1 { format!(" and {} others", less.len() - 1) } else { String::new() }));
         let start = Instant::now();
-        if let Err(e) = crate::remote::replace(old, &new) {
-            return Err(e.why + if e.goes_on { "" } else { "; the old process has ended" });
-        }
+        crate::remote::replace(old, &new)?;
         let took = start.elapsed();
         {
             let mut st = lock(&slot.state);
@@ -1478,7 +1486,7 @@ impl Host {
                     let gone = w.join(" ");
                     st.pending.iter_mut().filter(|p| p.line.path == l.path && p.line.line == gone).for_each(|p| p.known = true);
                 }
-                st.pending.push(Pending { line: l.clone(), known: no || !unknown.contains(&n) });
+                st.pending.push(Pending { line: l.clone(), known: no || !unknown.contains(&n), old: false });
             }
         }
         drop(_o);
