@@ -106,6 +106,8 @@ struct Main {
     /// Highest number of a neighbour so far, and one.
     #[serde(default)]
     peers: usize,
+    /// Update groups that follow.
+    groups: usize,
     /// Neighbour, path id, and the one that we use for it.
     #[serde(default)]
     tx_ids: Vec<(PeerId, u32, u32)>,
@@ -430,6 +432,7 @@ impl Engine {
             advertise: self.advertise.clone(),
             flows_dirty: self.flows_dirty,
             peers: self.peers.len(),
+            groups: self.insts.iter().flat_map(|i| i.tabs.iter().flatten()).map(|t| t.groups.len()).sum(),
             tx_ids,
             debug: debug::typed(),
         })?;
@@ -610,8 +613,17 @@ impl Engine {
     }
 
     fn import(&mut self, conf: Config, from: &mut In) -> Result<(), Fail> {
+        // The sets of attributes are most of the work, and nobody looks at them before the end.
+        let (sets, rx) = crossbeam_channel::unbounded::<Record>();
+        let mut store = std::mem::take(&mut self.store);
+        let store = std::thread::Builder::new().name("bgp-attributes".into()).spawn(move || {
+            rx.iter().try_for_each(|r| Ok::<_, Fail>(store.restore(r.get()?)?))?;
+            store.restored()?;
+            Ok::<_, Fail>(store)
+        })?;
         let mut conf = Some(conf);
         let mut rules = RULES;
+        let mut left = 0;
         let mut packs: Vec<Arc<Packed>> = vec![];
         let mut pending: Vec<Pending> = vec![];
         let mut listeners = vec![];
@@ -626,7 +638,7 @@ impl Engine {
             match r.kind() {
                 "bgp" => {
                     let m: Main = r.get()?;
-                    rules = m.rules;
+                    (rules, left) = (m.rules, m.groups);
                     self.peers.resize_with(m.peers.clamp(1, PeerId::MAX as usize), || None);
                     self.start = m.start;
                     self.kept_forwarding = m.kept_forwarding;
@@ -655,7 +667,8 @@ impl Engine {
                         self.fibs.restore(i, (a, t))?;
                     }
                 }
-                "attributes" => self.store.restore(r.get()?)?,
+                // If that has failed, it says so in the end.
+                "attributes" => drop(sets.send(r)),
                 "table" => {
                     let t: TabState = r.get()?;
                     at = (t.inst, t.fam);
@@ -672,6 +685,7 @@ impl Engine {
                 }
                 "group" => {
                     let g: GroupOf = r.get()?;
+                    left = left.checked_sub(1).ok_or("a group too many")?;
                     at = (g.inst, g.fam);
                     groups = self.restore_group(&g.state)?;
                 }
@@ -691,9 +705,12 @@ impl Engine {
         if !groups.is_empty() {
             self.known_tab(at)?.groups.append(&mut groups);
         }
-        if conf.is_some() {
+        if conf.is_some() || left > 0 {
             return Err("the tables of BGP are missing".into());
         }
+        drop(sets);
+        self.insts.iter_mut().flat_map(|x| x.tabs.iter_mut().flatten()).for_each(|t| t.t.restored());
+        self.store = store.join().map_err(|_| "a panic")??;
         self.count_again()?;
         let live = pending.into_iter().map(|p| self.session_adopted(p, &packs)).collect::<Result<Vec<_>, _>>()?;
         // From here on nothing can fail.
@@ -896,7 +913,6 @@ impl Engine {
         if e.inst.iter().chain(e.l3.keys()).chain(vrfs).chain(e.l2.values().filter_map(|l| l.tenant.as_ref())).any(|i| *i >= self.insts.len()) {
             return Err("an instance is missing".into());
         }
-        self.store.restored()?;
         let nhs = &mut self.nhs.list;
         let mut nexthop = |n: u32| nhs.get_mut(n as usize).map(|n| n.refs += 1).ok_or("a next hop is missing");
         for (_, e) in self.store.iter().filter(|e| e.1.nh != NO_NH) {
@@ -909,7 +925,6 @@ impl Engine {
         let attrs = |a: AttrId| store.find(a).map(|_| store.retain(a, 1)).ok_or(ATTRIBUTES);
         for x in &mut self.insts {
             for (f, t) in x.tabs.iter_mut().enumerate().filter_map(|(f, t)| Some((f, t.as_mut()?))) {
-                t.t.restored();
                 let slots = t.t.slots() as u32;
                 let known = |d: &DestId| *d < slots;
                 for d in 0..slots {
@@ -932,11 +947,20 @@ impl Engine {
                 }
             }
         }
-        // Whatever nobody refers to would stay for ever.
-        let unused = self.nhs.list.iter().filter(|n| n.refs == 0).count();
-        if self.store.iter().any(|(id, _)| self.store.refs(id) == 0) || unused != self.nhs.free.len() || !self.fibs.restored() {
-            return Err("the tables of BGP do not fit together".into());
+        // Nobody would ever remove what nobody refers to. The RIB does not follow it yet.
+        let rib = self.rib.take();
+        self.fibs.restored();
+        let unused: Vec<AttrId> = self.store.iter().map(|x| x.0).filter(|a| self.store.refs(*a) == 0).collect();
+        for a in unused {
+            self.store.retain(a, 1);
+            self.release(a, 1);
         }
+        let free: HashSet<u32> = self.nhs.free.iter().copied().collect();
+        for i in (0..self.nhs.list.len() as u32).filter(|i| !free.contains(i)) {
+            self.nhs.list[i as usize].refs += 1;
+            self.nh_release(i);
+        }
+        self.rib = rib;
         Ok(())
     }
 

@@ -78,19 +78,18 @@ impl<'a> serde::Deserialize<'a> for Val {
     }
 }
 
-/// Where two values differ. Points of time are the same if there is hardly a difference.
+/// Where two values differ.
 fn differ(a: &Val, b: &Val, at: &str) -> Option<String> {
     let all = |x: &[Val], y: &[Val]| {
         let n = (x.len() != y.len()).then(|| format!("{at}: {} and {} elements: {x:?} | {y:?}", x.len(), y.len()));
         n.or_else(|| x.iter().zip(y).enumerate().find_map(|(i, (x, y))| differ(x, y, &format!("{at}.{i}"))))
     };
     match (a, b) {
-        (Val::Num(x), Val::Num(y)) if *x > 1_000_000_000 && *y > 1_000_000_000 && (x - y).abs() < 300_000_000 => None,
         (Val::List(x), Val::List(y)) => all(x, y),
         (Val::Map(x), Val::Map(y)) => {
             let keys = |m: &[(Val, Val)]| Val::List(m.iter().map(|x| x.0.clone()).collect());
-            // Part of a point of time, and what belongs to the process rather than the engine.
-            let skip = |k: &Val| matches!(k, Val::Text(k) if k == "nanos" || k == "debug");
+            // This belongs to the process rather than the engine.
+            let skip = |k: &Val| matches!(k, Val::Text(k) if k == "debug");
             differ(&keys(x), &keys(y), &format!("{at} keys")).or_else(|| x.iter().zip(y).filter(|(x, _)| !skip(&x.0)).find_map(|((k, x), (_, y))| differ(x, y, &format!("{at}.{k:?}"))))
         }
         _ => (a != b).then(|| format!("{at}: {a:?} | {b:?}")),
@@ -389,6 +388,42 @@ fn numbers_out_of_range() {
         })));
     }
     n.finish();
+}
+
+/// What an earlier version has written. Fields may be added, but these stay as they are: this
+/// file is not to be written again (with BGP_TEST_RECORD=1) but for a new format.
+#[test]
+fn the_format_stays() {
+    let n = rich();
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/src/engine/tests/handover.hex");
+    if std::env::var_os("BGP_TEST_RECORD").is_some() {
+        let all = records(&n.e, n.up_sims().iter().map(|s| s.resting(vec![], 0)).collect()).0;
+        let hex: String = rmp_serde::to_vec(&all).unwrap().iter().map(|b| format!("{b:02x}")).collect();
+        let lines: Vec<&str> = hex.as_bytes().chunks(120).map(|l| std::str::from_utf8(l).unwrap()).collect();
+        std::fs::write(file, lines.join("\n") + "\n").unwrap();
+    }
+    let hex: Vec<u8> = std::fs::read(file).unwrap().into_iter().filter(|b| *b != b'\n').collect();
+    let bytes: Vec<u8> = hex.chunks(2).map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap()).collect();
+    let old: Vec<(String, Val, usize)> = rmp_serde::from_slice(&bytes).unwrap();
+    let (e, _) = adopt(&n, |r| *r = old.clone()).unwrap();
+    let rest = e.live_peers().map(|p| Resting { peer: p.id, epoch: p.epoch, fd: some_fd(), read: vec![255, p.id as u8], slow: 3, queue: vec![], at: 0 });
+    let new = records(&e, rest.collect()).0;
+    /// Without what the later version adds.
+    fn known(new: &Val, old: &Val) -> Val {
+        match (new, old) {
+            (Val::Map(n), Val::Map(o)) => {
+                let of = |k: &Val, o: &Val| Some((k.clone(), known(&n.iter().find(|x| x.0 == *k)?.1, o)));
+                Val::Map(o.iter().filter_map(|(k, o)| of(k, o)).collect())
+            }
+            (Val::List(n), Val::List(o)) if n.len() == o.len() => Val::List(n.iter().zip(o).map(|(n, o)| known(n, o)).collect()),
+            _ => new.clone(),
+        }
+    }
+    // The new one waits for what the RIB tells.
+    for (kind, o, _) in old.iter().filter(|r| r.0 != "rejoin") {
+        let found = new.iter().filter(|r| r.0 == *kind).map(|r| differ(o, &known(&r.1, o), kind));
+        assert!(found.clone().any(|d| d.is_none()), "{kind}: {:?}", found.collect::<Vec<_>>());
+    }
 }
 
 /// The new program would work out something else from the same routes.

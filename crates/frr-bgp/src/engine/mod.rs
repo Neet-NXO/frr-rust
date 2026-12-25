@@ -513,10 +513,11 @@ impl FibSets {
         e.1 += 1;
         Ok(())
     }
-    /// Whether all are in use.
-    fn restored(&mut self) -> bool {
+    fn restored(&mut self) {
+        for e in self.list.iter_mut().filter(|e| e.1 == 0) {
+            e.0.take().map(|a| self.map.remove(&a));
+        }
         self.free = (1..self.list.len() as u32).rev().filter(|i| self.list[*i as usize].0.is_none()).collect();
-        self.list.iter().all(|e| e.0.is_none() == (e.1 == 0))
     }
     fn release(&mut self, i: u32) {
         let e = &mut self.list[i as usize];

@@ -449,6 +449,7 @@ dependencies = [
  "nix",
  "regex",
  "rib-api",
+ "rmp-serde",
  "serde",
  "serde_json",
  "socket2",
