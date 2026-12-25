@@ -1809,8 +1809,9 @@ impl Server {
     fn adopt(&mut self) {
         let t = now();
         let net = &self.net;
-        for (name, s) in &mut self.ifs {
-            let (Some(l), Some(c)) = (net.by_name(name), self.conf.ifs.get_mut(name)) else { continue };
+        for (name, c) in &mut self.conf.ifs {
+            let Some(l) = net.by_name(name) else { continue };
+            let s = self.ifs.entry(name.clone()).or_default();
             let new = Seen { up: l.up(), mtu: l.mtu, mac: l.mac.clone(), alias: l.alias.clone(), master: l.master };
             if let Some(old) = s.seen.replace(new.clone()) {
                 if old.up != new.up && !self.held_down.contains_key(&l.index) && c.up.is_some_and(|u| u != new.up) {

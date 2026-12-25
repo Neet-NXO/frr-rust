@@ -196,6 +196,16 @@ impl Written {
         m
     }
 
+    /// Something is still to be written to the kernel. A successor does that at once.
+    pub fn is_busy(&self) -> bool {
+        let of = |v: &Value, n: &str| matches!(v, Map(m) if m.iter().any(|f| *f == (Str(n.into()), Bool(true))));
+        self.0.iter().any(|(r, v)| match (r.kind(), v) {
+            ("routes", v) => routes(v).iter().any(|r| matches!(r, List(r) if matches!(&r[2], Bytes(b) if b[0] & 1 != 0))),
+            ("labels", List(v)) => v.iter().any(|l| of(l, "dirty")),
+            (_, v) => of(v, "foreign_audit"),
+        })
+    }
+
     /// What is not the same in another one that has been made of this one.
     pub fn differences(&self, o: &Written) -> Vec<String> {
         let (a, b) = (self.by_kind(), o.by_kind());

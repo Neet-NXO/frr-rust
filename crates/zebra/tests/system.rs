@@ -2410,9 +2410,10 @@ fn forwarding_plane_export() {
     let (_s, got) = receiver(&l);
     let all = |got: &std::sync::Mutex<Vec<_>>| eventually("all routes again", || routes(&got.lock().unwrap(), libc::RTM_NEWROUTE) == [[20, 0, 1], [20, 0, 2]].into());
     all(&got);
-    h.replace().unwrap();
-    let (_s, got) = receiver(&l);
-    all(&got);
+    if router::handing_over() {
+        h.replace().unwrap();
+        all(&receiver(&l).1);
+    }
     router::stay(false);
 
     assert!(h.run("show running-config").unwrap().contains("fpm address 127.0.0.1 port "));
@@ -2516,6 +2517,18 @@ fn processes_come_and_go() {
     assert!(e.recv_timeout(Duration::from_secs(5)).is_err());
     assert_eq!(c.sweep(), Err(RibClosed));
     assert_eq!(std::io::Read::read(&mut watch, &mut [0]).unwrap(), 0);
+}
+
+/// The other tests, while one process after the other takes over: see [`router`].
+#[test]
+fn successors_go_on() {
+    if router::handing_over() {
+        return;
+    }
+    // A RIB does not hand over before a restart is complete.
+    let without = ["graceful_restart", "filters_and_restart", "restart_ends", "objects_and_restart", "rules_come_before"].iter().flat_map(|n| ["--skip", *n]);
+    let o = Command::new(std::env::current_exe().unwrap()).args(without).env("ZEBRA_TEST_HANDOVER", "1").output().unwrap();
+    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
 
 /// Not a test: see [`processes_come_and_go`].

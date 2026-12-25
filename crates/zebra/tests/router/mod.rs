@@ -12,7 +12,7 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use value::Written;
 use zebra::nl::{self, NlSock};
 use zebra::server::{CmdError, Reply};
@@ -171,7 +171,7 @@ impl Handle {
 
     /// Let another process do the work from now on.
     pub fn replace(&self) -> Result<(), String> {
-        self.0.replace()
+        self.0.replace().map(drop)
     }
     /// How often that has happened.
     pub fn replaced(&self) -> usize {
@@ -196,15 +196,22 @@ impl Changes {
         ];
         Changes(within(ns, || NlSock::open(&groups, 4 << 20)).unwrap())
     }
-    /// Their numbers, see `rtnetlink`. Without those that come from other routers.
-    pub fn seen(&mut self) -> Vec<u16> {
+    /// Their numbers, see `rtnetlink`.
+    fn all(&mut self) -> Vec<u16> {
         let mut v = vec![];
         while let Ok(Some(b)) = self.0.recv(false) {
-            // Whether a neighbour answers changes all the time.
-            v.extend(nl::Msgs(b).map(|m| m.ty).filter(|t| !matches!(*t, libc::RTM_NEWNEIGH | libc::RTM_DELNEIGH | libc::RTM_GETNEIGH)));
+            v.extend(nl::Msgs(b).map(|m| m.ty));
         }
         v
     }
+    /// Those that do not depend on whether a neighbour answers.
+    pub fn seen(&mut self) -> Vec<u16> {
+        self.all().into_iter().filter(|t| !is_neighbor(*t)).collect()
+    }
+}
+
+fn is_neighbor(t: u16) -> bool {
+    matches!(t, libc::RTM_NEWNEIGH | libc::RTM_DELNEIGH | libc::RTM_GETNEIGH)
 }
 
 impl Router {
@@ -222,11 +229,18 @@ impl Router {
         if !self.loaded.load(Ordering::Relaxed) || self.now().zebra.is_none() {
             return;
         }
-        if let Err(e) = self.replace() {
-            // A restart has to come to its end first.
-            assert!(e.contains("a process before"), "{e}");
-            eprintln!("not handed over: {e}");
+        let mut last = String::new();
+        for _ in 0..20 {
+            match self.replace() {
+                Ok(None) => return,
+                // It cannot be told apart from what we do. Later it is quiet.
+                Ok(Some(d)) => last = d,
+                // A restart has to come to its end first.
+                Err(e) => return assert!(e.contains("a process before"), "{e}"),
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
+        panic!("something changes all the time: {last}");
     }
 
     fn successor(&self, n: &Now) -> zebra::Zebra {
@@ -245,11 +259,12 @@ impl Router {
         z
     }
 
-    fn replace(&self) -> Result<(), String> {
+    /// Returns what has changed at the same time, if the network has.
+    fn replace(&self) -> Result<Option<String>, String> {
+        let mut changes = Changes::new(&self.ns);
         let mut n = self.now();
         let i = self.count.fetch_add(1, Ordering::Relaxed);
         let mut new = self.successor(&n);
-        let start = Instant::now();
         let (all, r) = Written::new(|out| n.h.export(out));
         if let Err(e) = r {
             n.h.resume();
@@ -267,13 +282,14 @@ impl Router {
             new = self.successor(&n);
             let (all, r) = Written::new(|out| n.h.export(out));
             r.inspect_err(|_| n.h.resume())?;
-            return self.finish(n, new, all, start);
+            return Ok(self.finish(n, new, all, &mut changes));
         }
-        self.finish(n, new, all, start)
+        Ok(self.finish(n, new, all, &mut changes))
     }
 
-    fn finish(&self, mut n: MutexGuard<Now>, new: zebra::Zebra, all: Written, start: Instant) -> Result<(), String> {
-        let mut changes = Changes::new(&self.ns);
+    fn finish(&self, mut n: MutexGuard<Now>, new: zebra::Zebra, all: Written, changes: &mut Changes) -> Option<String> {
+        // The old one has written the rest until now.
+        let before = changes.all();
         let mut input = all.read(false);
         let h = new.handle();
         h.adopt(&mut input).unwrap_or_else(|e| panic!("{e}"));
@@ -283,7 +299,6 @@ impl Router {
         n.h = h;
         n.zebra = Some(new);
         n.h.go();
-        let pause = start.elapsed();
         // Before any client can say something, it hands over the same.
         let (again, r) = Written::new(|out| n.h.export(out));
         if let Err(e) = r {
@@ -293,10 +308,13 @@ impl Router {
         let h = n.h.clone();
         n.fronts.iter_mut().for_each(|f| f.server = Some(serve(&f.listener, &h)));
         drop(n);
-        let (d, c) = (all.differences(&again), changes.seen());
-        if !d.is_empty() || !c.is_empty() {
-            eprintln!("after {pause:?}: messages {c:?}, differences {d:#?}");
+        let (d, c) = (all.differences(&again), changes.all());
+        if d.is_empty() && c.iter().all(|t| is_neighbor(*t)) || all.is_busy() {
+            return None;
         }
-        Ok(())
+        let text = format!("messages {c:?}, differences {d:#?}");
+        // Of links and addresses, or neighbours.
+        assert!(before.iter().chain(&c).any(|t| (libc::RTM_NEWLINK..libc::RTM_NEWROUTE).contains(t) || is_neighbor(*t)), "{text}");
+        Some(text)
     }
 }
