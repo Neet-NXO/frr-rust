@@ -10,8 +10,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-rustix = { version = "1", features = ["time"] }
 serde = { version = "1", features = ["derive"] }
+rmp-serde = "1"
 etherparse = "0.21"
 bfd-api = { path = "../bfd-api" }
 filter = { path = "../filter" }

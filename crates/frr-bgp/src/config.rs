@@ -1428,7 +1428,7 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
             let (seq, rest) = match rest {
                 ["seq", s, r @ ..] => (num(s)?, r),
                 ["description", ..] => return Ok(true),
-                r => (l.0.keys().last().map_or(5, |k| k + 5), r),
+                r => (l.rules().keys().last().map_or(5, |k| k + 5), r),
             };
             let [act, pfx, opts @ ..] = rest else { return Err("incomplete prefix-list".into()) };
             let any = *pfx == "any";
@@ -1448,14 +1448,14 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
                 (None, Some(l)) => (prefix.len, l),
                 (Some(g), Some(l)) => (g, l),
             };
-            l.0.insert(seq, PrefixRule { permit: *act == "permit", prefix, ge: g, le: l2, any, wild: None });
+            l.rules_mut().insert(seq, PrefixRule { permit: *act == "permit", prefix, ge: g, le: l2, any, wild: None });
         }
         ["access-list", name, rest @ ..] | ["ip" | "ipv6", "access-list", name, rest @ ..] => {
             let v6 = t[0] == "ipv6";
             let l = p.prefix_lists.entry((v6, format!("acl:{name}"))).or_default();
             let (seq, rest) = match rest {
                 ["seq", s, r @ ..] => (num(s)?, r),
-                r => (l.0.keys().last().map_or(5, |k| k + 5), r),
+                r => (l.rules().keys().last().map_or(5, |k| k + 5), r),
             };
             let (act, rest) = match rest {
                 ["remark", ..] => return Ok(true),
@@ -1493,7 +1493,7 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
                     rule.wild = Some(Box::new((a, None)));
                 }
             }
-            l.0.insert(seq, rule);
+            l.rules_mut().insert(seq, rule);
         }
         ["bgp", "as-path", "access-list", name, rest @ ..] => {
             let (seq, rest) = sequence(rest)?;

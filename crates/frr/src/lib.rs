@@ -5,6 +5,7 @@
 pub mod app;
 pub mod capabilities;
 pub mod check;
+pub mod code;
 pub mod core;
 pub mod edit;
 pub mod gone;
@@ -22,6 +23,7 @@ pub mod server;
 pub mod session;
 pub mod telnet;
 pub mod tree;
+pub mod upgrade;
 
 pub use host::Host;
 pub use process::{agentx, child, logging, remote, services};

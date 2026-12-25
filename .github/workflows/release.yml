@@ -22,7 +22,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          v=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          v=$(packaging/version.sh)
           test "$GITHUB_REF" = refs/heads/main
           test -f "docs/releases/$v.md"
           if gh release view "v$v" >/dev/null 2>&1; then echo "v$v is published already"; exit 1; fi
@@ -52,4 +52,4 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           (cd dist && sha256sum frr-rust* >SHA256SUMS && cat SHA256SUMS)
-          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "frr-rust $VERSION" --notes-file "docs/releases/$VERSION.md" --latest
+          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "FRR-Rust $VERSION" --notes-file "docs/releases/$VERSION.md" --latest

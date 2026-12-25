@@ -2,7 +2,8 @@
 # /usr/lib/frr/setup: what packages and install.sh do besides copying files.
 #
 #   setup install    group, whoever installs into the group, and start the service
-#   setup upgrade    restart the service if it runs; routes stay in the kernel
+#   setup upgrade    let the service go over to the new program, if it runs. Only a version
+#                    that is too old for this is restarted; routes stay in the kernel
 #   setup remove     stop the service; routes, configuration and state are kept
 set -u
 
@@ -46,6 +47,27 @@ service() {
 	if have deb-systemd-invoke; then deb-systemd-invoke "$1" frr.service; else systemctl "$1" frr.service; fi
 }
 
+# frr-upgrade and install.sh install the package themselves, and do the rest as well.
+# Their number can be that of another process by now, which began at another time.
+others_do_it() {
+	{ read -r p t </run/frr-upgrade.pid && [ "$(awk '{ print $22 }' "/proc/$p/stat")" = "$t" ]; } 2>/dev/null
+}
+
+# $1 restarts the service.
+go_over() {
+	frr=/usr/sbin/frr
+	[ -x $frr ] || frr=/usr/bin/frr
+	r=0
+	$frr upgrade 2>&1 || r=$?
+	case $r in
+	0) ;;
+	3) "$1" ;;
+	*) echo "frr-rust: the version from before goes on. To try it again: frr upgrade. To restart it, which interrupts the protocols: ${2}" >&2 ;;
+	esac
+}
+restart_unit() { service restart || true; }
+restart_rc() { rc-service frr restart || true; }
+
 case "${1:-}" in
 install)
 	group
@@ -71,9 +93,11 @@ upgrade)
 	group
 	if systemd; then
 		systemctl daemon-reload || true
-		if systemctl -q is-active frr.service; then service restart || true; fi
+		if ! others_do_it && systemctl -q is-active frr.service; then
+			go_over restart_unit "systemctl restart frr"
+		fi
 	elif openrc && rc-service -q frr status; then
-		rc-service frr restart || true
+		go_over restart_rc "rc-service frr restart"
 	fi
 	;;
 remove)

@@ -510,6 +510,8 @@ impl Host {
         self.saver.on.store(false, Ordering::Relaxed);
         lock(&self.saver.s).end = true;
         self.saver.wake.notify_all();
+        // In an upgrade another process goes on from here.
+        self.last_snapshot();
     }
 
     /// What to compare the running configuration with. False: the file is not the one that
