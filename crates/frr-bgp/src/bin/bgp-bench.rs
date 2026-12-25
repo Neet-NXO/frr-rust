@@ -193,7 +193,7 @@ struct Peer {
 fn connect(local: Ipv4Addr, dut: SocketAddr, asn: u32, v6: bool, hold: u16) -> std::io::Result<TcpStream> {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        match session(local, dut, asn, v6, deadline) {
+        match session(local, dut, asn, v6, hold, deadline) {
             // A neighbour that is not ready for us yet may accept and close.
             Err(e) if Instant::now() < deadline && matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof) => std::thread::sleep(Duration::from_millis(200)),
             r => return r,
@@ -201,7 +201,7 @@ fn connect(local: Ipv4Addr, dut: SocketAddr, asn: u32, v6: bool, hold: u16) -> s
     }
 }
 
-fn session(local: Ipv4Addr, dut: SocketAddr, asn: u32, v6: bool, deadline: Instant) -> std::io::Result<TcpStream> {
+fn session(local: Ipv4Addr, dut: SocketAddr, asn: u32, v6: bool, hold: u16, deadline: Instant) -> std::io::Result<TcpStream> {
     use socket2::*;
     let s = loop {
         let s = Socket::new(Domain::IPV4, Type::STREAM, None)?;
@@ -398,7 +398,7 @@ fn control(dut: SocketAddr, ip: impl Fn(usize) -> Ipv4Addr, t4: &[(u32, u8)], in
     let trickle = Arc::new(AtomicBool::new(false));
     let up = std::cell::Cell::new(0.0);
     let start = |i: usize| -> std::io::Result<Option<(Peer, Sender<Vec<u8>>)>> {
-        let sock = connect(ip(i), dut, 65001 + i as u32, false)?;
+        let sock = connect(ip(i), dut, 65001 + i as u32, false, 0)?;
         up.set(epoch());
         let p = start_rx(sock, t0, Some(index.clone()));
         let (tx, rx) = channel::<Vec<u8>>();

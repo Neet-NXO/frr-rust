@@ -35,3 +35,4 @@ rmp-serde = "1"
 testnet = { path = "../testnet" }
 bfd = { path = "../bfd" }
 isis = { path = "../isis" }
+zebra = { path = "../zebra" }

@@ -6,7 +6,9 @@ use module_api::kernel::Feature;
 use module_api::Module;
 use std::time::Duration;
 use testnet::*;
+use zebra::module::ZebraModule;
 
+const ZEBRA: ZebraModule = ZebraModule { graceful: Duration::ZERO, retain: false };
 const MODULES: &[&dyn Module] = &[&bfd::MODULE, &BgpModule];
 
 fn has(ns: &Ns, route: &str) -> bool {
@@ -43,9 +45,9 @@ fn nobody_notices() {
         n.ip(&format!("addr add 10.0.0.{i}/32 dev lo"));
     }
     let conf = |i: u8, asn: u32, more: &str| format!("bfd\n profile fast\n  transmit-interval 100\n  receive-interval 100\n exit\nexit\nrouter bgp {asn}\n bgp router-id 10.0.0.{i}\n no bgp ebgp-requires-policy\n timers bgp 1 3\n{more}exit\n");
-    let ha = Host::start(&a, MODULES, &conf(1, 65001, " neighbor 10.0.1.2 remote-as external\n neighbor 10.0.1.2 bfd profile fast\n address-family ipv4 unicast\n  network 10.0.0.1/32\n exit-address-family\n"));
-    let hb = Host::start(&b, MODULES, &conf(2, 65002, " neighbor 10.0.1.1 remote-as external\n neighbor 10.0.1.1 bfd profile fast\n neighbor 10.0.2.3 remote-as internal\n address-family ipv4 unicast\n  redistribute connected\n exit-address-family\n"));
-    let hc = Host::start(&c, MODULES, &("ip route 10.0.1.0/24 10.0.2.2\n".to_string() + &conf(3, 65002, " neighbor 10.0.2.2 remote-as internal\n address-family ipv4 unicast\n  network 10.0.0.3/32\n exit-address-family\n")));
+    let ha = Host::start_apart(&a, MODULES, &conf(1, 65001, " neighbor 10.0.1.2 remote-as external\n neighbor 10.0.1.2 bfd profile fast\n address-family ipv4 unicast\n  network 10.0.0.1/32\n exit-address-family\n"));
+    let hb = Host::start_apart(&b, MODULES, &conf(2, 65002, " neighbor 10.0.1.1 remote-as external\n neighbor 10.0.1.1 bfd profile fast\n neighbor 10.0.2.3 remote-as internal\n address-family ipv4 unicast\n  redistribute connected\n exit-address-family\n"));
+    let hc = Host::start_apart(&c, MODULES, &("ip route 10.0.1.0/24 10.0.2.2\n".to_string() + &conf(3, 65002, " neighbor 10.0.2.2 remote-as internal\n address-family ipv4 unicast\n  network 10.0.0.3/32\n exit-address-family\n")));
     eventually("routes", 40, || has(&a, "10.0.0.3") && has(&c, "10.0.0.1"));
     eventually("BFD", 20, || neighbor(&ha, "", "10.0.1.2")["peerBfdInfo"]["status"] == "Up");
     std::thread::sleep(Duration::from_secs(4));
@@ -54,10 +56,11 @@ fn nobody_notices() {
     let w = Unnoticed::start(&[&a, &b, &c], &[(&a, "-I 10.0.0.1 10.0.0.3")]);
     for _ in 0..2 {
         for h in [&hb, &ha, &hc] {
-            // BGP follows BFD to its next process.
-            h.replace(&bfd::MODULE);
-            h.replace(&BgpModule);
-            assert_eq!(all(), before);
+            // BGP follows BFD to its next process, and that of the RIB takes the connection over.
+            for m in [&ZEBRA as &dyn Module, &bfd::MODULE, &BgpModule] {
+                h.replace(m);
+                assert_eq!(all(), before, "{}", m.name());
+            }
         }
     }
     // The next one fails, and it takes longer than the hold time.
@@ -256,7 +259,7 @@ fn vpns() {
             more += "exit\n";
         }
         let families: String = ["ipv4 vpn", "ipv6 vpn", "l2vpn evpn"].map(|f| format!(" address-family {f}\n  neighbor 10.0.0.{o} activate\n{} exit-address-family\n", if f == "l2vpn evpn" { "  advertise-all-vni\n" } else { "" })).concat();
-        Host::start(
+        Host::start_apart(
             n,
             MODULES,
             &format!(
@@ -317,8 +320,10 @@ router bgp 6500{i}
     let w = Unnoticed::start(&[&a, &b], &pings.iter().map(|p| (&a, p.as_str())).collect::<Vec<_>>());
     for _ in 0..3 {
         for h in [&ha, &hb] {
-            h.replace(&BgpModule);
-            assert_eq!(all(), before);
+            for m in [&ZEBRA as &dyn Module, &BgpModule] {
+                h.replace(m);
+                assert_eq!(all(), before, "{}", m.name());
+            }
         }
     }
     std::thread::sleep(Duration::from_secs(4));

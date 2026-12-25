@@ -462,6 +462,7 @@ dependencies = [
  "testnet",
  "tokio",
  "triomphe",
+ "zebra",
  "zerocopy",
 ]
 
