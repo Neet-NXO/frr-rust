@@ -73,9 +73,9 @@ impl Program {
     }
 
     /// The same code with another version is still a program to go over to: otherwise the old
-    /// version is shown from then on.
+    /// version is shown from then on. So is the one that runs if an upgrade has stopped half way.
     fn runs_already(&self, s: &Status) -> bool {
-        self.code(MGMT) == s.code && self.version == s.version
+        self.code(MGMT) == s.code && self.version == s.version && !s.processes.iter().any(|p| self.replaces(p, false))
     }
 
     fn plan(&self, s: &Status, all: bool) -> String {
@@ -216,7 +216,7 @@ fn follow(run_dir: &Path, say: &dyn Fn(&str)) -> Result<(), String> {
             Err(_) => continue,
         };
         there = Instant::now();
-        let r = s.upgrade.unwrap_or_default();
+        let r = s.upgrade.ok_or("frr has been started again meanwhile; `show upgrade` in vtysh tells which version runs")?;
         r.steps.iter().skip(said).for_each(|l| say(l));
         said = r.steps.len();
         match r.state {
@@ -371,6 +371,9 @@ mod tests {
         assert!(t.contains("one after the other: bb, cc\n") && t.contains("the same: aa\n"), "{t}");
         assert!(new.plan(&s, true).contains(": aa, bb, cc\n"));
         assert!(!of(&[(MGMT, "m1")]).plan(&s, false).contains("Nothing to do"));
-        assert!(Program { version: "1".into(), ..of(&[(MGMT, "m1")]) }.plan(&s, false).contains("Nothing to do"));
+        // The program that runs: all processes have to be of it.
+        let same = Program { version: "1".into(), ..of(&[(MGMT, "m1"), ("aa", "a1"), ("bb", "b1")]) };
+        assert!(same.plan(&s, false).contains("after the other: cc\n"));
+        assert!(same.plan(&Status { processes: s.processes[..3].to_vec(), ..s }, false).contains("Nothing to do"));
     }
 }

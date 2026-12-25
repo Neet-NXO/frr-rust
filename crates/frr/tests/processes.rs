@@ -1390,6 +1390,44 @@ fn upgrade_after_crashes() {
     t.end();
 }
 
+/// It cannot go back, and somebody else starts the main process again: what is said is true.
+fn upgrade_that_stops_half_way() {
+    let mut t = Test::new("up-half", CONF);
+    let old = t.pids();
+    assert_eq!(t.run("aa count;bb count"), "1\n1\n");
+    let new = version(&t, "v1", "aa;bb hang");
+    let stuck = |t: &Test, new: &Path, old: i32| {
+        let u = Run::new(new).args(["upgrade", "-s"]).arg(t.dir.join("v.sock")).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        eventually("aa", || t.is_new("aa", old));
+        u
+    };
+    let u = stuck(&t, &new, old[1]);
+    // Without a file for the state.
+    std::fs::create_dir_all(t.dir.join("v.d/main.state.new/x")).unwrap();
+    let o = u.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && said.contains("has stopped half way: bb: its successor takes too long\nThe rest could not be taken back: ") && !said.contains("goes on"), "{said} {}", t.log());
+    assert!(t.run("show upgrade").starts_with("Version v1 runs.") && runs(&t) == new && t.pid("bb") == old[2]);
+    std::fs::remove_dir_all(t.dir.join("v.d/main.state.new")).unwrap();
+    // The program that runs is that one already, but not all processes are.
+    std::fs::write(new.with_file_name("version"), "v1\naa\nbb").unwrap();
+    let (ok, said) = upgrade(&t, &new, &["--check"]);
+    assert!(ok == Some(0) && said.contains("one after the other: bb\n"), "{said}");
+    let (ok, said) = upgrade(&t, &new, &[]);
+    assert!(ok == Some(0) && said.contains("\nbb: replaced in "), "{said} {}", t.log());
+    assert_eq!(t.run("aa count;bb count"), "2\n2\n");
+    assert!(upgrade(&t, &new, &[]).1.contains("Nothing to do"));
+    // It does not wait for an upgrade that nobody knows any more.
+    let mut u = stuck(&t, &version(&t, "v2", "aa;bb hang"), t.pid("aa"));
+    t.p.kill().unwrap();
+    t.p.wait().unwrap();
+    t.p = Test::launch(&t.dir, &[]);
+    eventually("the end of frr upgrade", || u.try_wait().unwrap().is_some());
+    let o = u.wait_with_output().unwrap();
+    assert!(o.status.code() == Some(1) && String::from_utf8_lossy(&o.stderr).contains("has been started again"), "{o:?}");
+    t.end();
+}
+
 /// In vtysh, which goes on with the new management.
 fn upgrade_from_vtysh() {
     let t = Test::new("up-vtysh", CONF);
@@ -1440,7 +1478,7 @@ fn main() -> ExitCode {
     if args.iter().any(|a| ["-f", "--child", "--codes", "upgrade"].contains(&a.as_str())) {
         return program();
     }
-    let all: [(&str, fn()); 22] = [
+    let all: [(&str, fn()); 23] = [
         ("processes_on_demand", processes_on_demand),
         ("protocols_die_alone", protocols_die_alone),
         ("configuration_goes_on_without_a_module", configuration_goes_on_without_a_module),
@@ -1463,6 +1501,7 @@ fn main() -> ExitCode {
         ("broken_main_process", upgrade_of_the_main_process_that_fails),
         ("vtysh_upgrade", upgrade_from_vtysh),
         ("upgrade_after_crashes", upgrade_after_crashes),
+        ("half_way", upgrade_that_stops_half_way),
     ];
     let want: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
     let run: Vec<_> = all.into_iter().filter(|t| want.is_empty() || want.iter().any(|w| t.0.contains(w.as_str()))).map(|(n, f)| (n, std::thread::Builder::new().name(n.into()).spawn(f).unwrap())).collect();

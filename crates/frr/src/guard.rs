@@ -547,18 +547,19 @@ impl Guard {
     /// Go back to the program that worked.
     fn failed(&self, w: &mut Work, why: &str) {
         w.procs.iter_mut().for_each(Proc::drop_successor);
-        let mut why = why.replace('\n', " ");
-        if let Some(p) = w.previous.take() {
+        // It becomes a variable of the environment.
+        let why = why.replace(['\n', '\0'], " ");
+        let left = w.previous.take().map(|p| {
             error!("the upgrade has failed: {why}; going back");
-            let e = self.become_other(w, &p, Some(&why));
-            why = format!("{why}; cannot go back: {e}");
-        }
+            self.become_other(w, &p, Some(&why))
+        });
         w.procs.iter_mut().for_each(|p| p.stale = false);
         let Some(r) = &mut w.report else { return };
-        // Processes of both versions work together.
-        error!("the upgrade has failed: {why}; some processes run version {}, some another one", self.version());
         r.state = State::Failed;
-        *(if r.back.is_empty() { &mut r.back } else { &mut r.left }) = why;
+        // On the way back `back` says already why.
+        (r.back, r.left) = if r.back.is_empty() { (why, left.unwrap_or_else(|| "the old program is not there any more".into())) } else { (std::mem::take(&mut r.back), why) };
+        // Processes of both versions work together.
+        error!("the upgrade has failed: {}; cannot go back: {}; some processes run version {}, some another one", r.back, r.left, self.version());
     }
 
     /// Is it still going on?
