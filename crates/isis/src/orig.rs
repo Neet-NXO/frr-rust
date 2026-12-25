@@ -77,6 +77,21 @@ fn put<'a>(frags: &mut Vec<Frag<'a>>, i: &'a Item, n: usize, room: usize) -> boo
     false
 }
 
+/// A route from elsewhere is new, or gone.
+pub(crate) fn learn(all: &mut Redistributed, p: Prefix, proto: Proto, a: Option<RouteAttrs>) {
+    match a {
+        Some(a) => drop(all.entry(p).or_default().insert(proto, a)),
+        None => {
+            if let Some(m) = all.get_mut(&p) {
+                m.remove(&proto);
+                if m.is_empty() {
+                    all.remove(&p);
+                }
+            }
+        }
+    }
+}
+
 impl Engine {
     /// The metric to announce for a circuit.
     pub fn out_metric(&self, c: &Circuit, l: u8) -> u32 {
@@ -288,7 +303,7 @@ impl Engine {
         let mut places = self.lv_mut(l).places.remove(&pn).unwrap_or_default();
         let mut frags = vec![Frag { items: vec![], fixed: c.fixed.len(), size: c.fixed.len(), exact: true }];
         let mut fresh = vec![];
-        let mut keep = std::collections::HashMap::new();
+        let mut keep = BTreeMap::new();
         for i in &c.items {
             let k = i.key();
             match places.remove(&k) {
@@ -388,55 +403,41 @@ impl Engine {
     // ---- routes from elsewhere ----
 
     pub fn redistributed(&mut self, routes: Vec<RedistributedRoute>) {
-        let want = self.redist_protos();
+        let want = self.conf.redist_protos();
         for r in routes {
-            match r.route.filter(|_| want.contains(&r.proto)) {
-                Some(a) => drop(self.redist.entry(r.prefix).or_default().insert(r.proto, a)),
-                None => {
-                    if let Some(m) = self.redist.get_mut(&r.prefix) {
-                        m.remove(&r.proto);
-                        if m.is_empty() {
-                            self.redist.remove(&r.prefix);
-                        }
-                    }
-                }
-            }
+            learn(&mut self.redist, r.prefix, r.proto, r.route.filter(|_| want.contains(&r.proto)));
         }
         // They come one by one, but often many of them.
         self.timers.set_min(T::Ext, self.now + 20);
     }
 
-    /// Protocols whose routes are needed.
-    pub fn redist_protos(&self) -> std::collections::BTreeSet<Proto> {
-        let mut s: std::collections::BTreeSet<Proto> = self.conf.redist.keys().filter_map(|k| if let Source::Proto(p) = k.1 { Some(p) } else { None }).collect();
-        if self.conf.default_info.values().any(|d| !d.always) {
-            let own = self.conf.proto();
-            s.extend(Proto::ALL.iter().copied().filter(|p| *p != own));
+    /// The routes from elsewhere that belong to a level.
+    pub(crate) fn externals(&self, l: u8) -> BTreeMap<Prefix, u32> {
+        let own = self.conf.proto();
+        let mut ext = BTreeMap::new();
+        for (p, m) in &self.redist {
+            if p.is_default() {
+                continue;
+            }
+            let hit = m.iter().find_map(|(x, a)| Some((*x, a, self.conf.redist.get(&(p.is_ipv6(), Source::Proto(*x), l))?)));
+            if let Some(metric) = hit.and_then(|(x, a, c)| self.external(p, x, Some(a), c)) {
+                ext.insert(*p, metric);
+            }
         }
-        s
+        for ((v6, _), d) in self.conf.default_info.iter().filter(|(k, _)| k.1 == l) {
+            let p = if *v6 { Prefix::v6(0, 0) } else { Prefix::v4(0, 0) };
+            let have = self.redist.get(&p).and_then(|m| m.iter().find(|(x, _)| **x != own));
+            if d.always || have.is_some() {
+                let (x, a) = have.map_or((Proto::Kernel, None), |(x, a)| (*x, Some(a)));
+                ext.extend(self.external(&p, x, a, d).map(|m| (p, m)));
+            }
+        }
+        ext
     }
 
     pub(crate) fn sync_ext(&mut self) {
-        let own = self.conf.proto();
         for l in [L1, L2] {
-            let mut ext = BTreeMap::new();
-            for (p, m) in &self.redist {
-                if p.is_default() {
-                    continue;
-                }
-                let hit = m.iter().find_map(|(x, a)| Some((*x, a, self.conf.redist.get(&(p.is_ipv6(), Source::Proto(*x), l))?)));
-                if let Some(metric) = hit.and_then(|(x, a, c)| self.external(p, x, Some(a), c)) {
-                    ext.insert(*p, metric);
-                }
-            }
-            for ((v6, _), d) in self.conf.default_info.iter().filter(|(k, _)| k.1 == l) {
-                let p = if *v6 { Prefix::v6(0, 0) } else { Prefix::v4(0, 0) };
-                let have = self.redist.get(&p).and_then(|m| m.iter().find(|(x, _)| **x != own));
-                if d.always || have.is_some() {
-                    let (x, a) = have.map_or((Proto::Kernel, None), |(x, a)| (*x, Some(a)));
-                    ext.extend(self.external(&p, x, a, d).map(|m| (p, m)));
-                }
-            }
+            let ext = self.externals(l);
             if self.lv(l).ext != ext {
                 self.lv_mut(l).ext = ext;
                 self.changed(l);

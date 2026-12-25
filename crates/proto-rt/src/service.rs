@@ -2,7 +2,7 @@ use crate::mib::{Objects, Snapshot};
 use module_api::handover::{In, Out};
 use module_api::{CmdError, Command, ConfigLine, Context, Demand, Instance, Module, Need, Stop, Subscription};
 use rib_api::{EventSink, RibClient, RibEvent};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::marker::PhantomData;
 use std::os::fd::RawFd;
@@ -34,8 +34,7 @@ pub struct Watch {
 ///   there is `overlap`. `show` commands are answered.
 /// * The successor, until `adopt`: it gets its configuration and what the RIB says, as usual.
 ///   But there are no descriptors, no `tick`, and it must not open sockets or send anything.
-///   This is the case if [`Context::takes_over`] says so, until `go`; as that does not
-///   change, the protocol has to remember that `go` has been called.
+///   This is the case if [`Context::takes_over`] says so, until `go`.
 /// * Between `adopt` and `go` everything is kept for later.
 /// * After `resume` and `go`, first what has been kept comes, then the descriptors until there
 ///   is nothing more to read, and only then `tick`: so nobody is taken for dead whose packets
@@ -85,12 +84,18 @@ pub trait Protocol: Sized + 'static {
     /// Say goodbye to neighbors. Dropped afterwards.
     fn stop(&mut self, _why: Stop, _now: Instant) {}
 
+    /// See [`Module::survives_rib`].
+    const SURVIVES_RIB: bool = false;
+
     /// See [`Module::handover_format`].
     const HANDOVER: u32 = 0;
     /// See [`Module::handover_limit`].
     const HANDOVER_LIMIT: Duration = Duration::from_secs(5);
+    /// Others can need it without a line of configuration: a successor starts even so.
+    const SERVES: bool = false;
     /// The connection to the RIB, if there is one. A successor waits until the RIB has said
     /// everything that it has asked for with `subscribe` before the old one is stopped.
+    /// `sync` is used for that with low numbers; events with others come to [`Protocol::rib`].
     fn rib_client(&self) -> Option<&dyn RibClient> {
         None
     }
@@ -228,6 +233,13 @@ impl<P: Protocol> Lazy<P> {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+    /// Wait until the RIB has done what it was told, and has said everything.
+    fn sync(&self, limit: Duration) -> bool {
+        let Some(h) = self.running() else { return true };
+        let (tx, rx) = channel();
+        h.post(Msg::Sync(tx));
+        rx.recv_timeout(limit).is_ok()
+    }
     /// Starts the protocol if necessary.
     pub fn handle(&self) -> io::Result<Handle<P::Input>> {
         let mut r = self.running.lock().unwrap_or_else(PoisonError::into_inner);
@@ -313,14 +325,14 @@ impl<P: Protocol> Instance for Lazy<P> {
         }))
     }
     fn loaded(&self, all: bool) {
-        if all && self.waits.load(Ordering::Acquire) {
-            if let Some(h) = self.running() {
-                let (tx, rx) = channel();
-                h.post(Msg::Sync(tx));
-                if rx.recv_timeout(SYNC).is_err() {
-                    module_api::warn!("the RIB takes long to answer");
-                }
-            }
+        if !all || !self.waits.load(Ordering::Acquire) {
+            return;
+        }
+        if P::SERVES {
+            let _ = self.handle();
+        }
+        if !self.sync(SYNC) {
+            module_api::warn!("the RIB takes long to answer");
         }
     }
     fn export(&self, to: &mut Out) -> Result<(), String> {
@@ -331,7 +343,9 @@ impl<P: Protocol> Instance for Lazy<P> {
         h.post(Msg::Export(out, tx));
         let written = to.pass_on(pieces);
         rx.recv().unwrap_or(Err("the protocol is not running".into()))?;
-        written.map_err(|e| e.to_string())
+        written.map_err(|e| e.to_string())?;
+        // What the successor tells the RIB has to come after all that this one has told it.
+        if self.sync(P::HANDOVER_LIMIT) { Ok(()) } else { Err("the RIB takes too long to answer".into()) }
     }
     fn resume(&self) {
         self.held.store(false, Ordering::Release);
@@ -427,6 +441,9 @@ impl<P: Protocol> Module for ProtoModule<P> {
         }
         Ok(l)
     }
+    fn survives_rib(&self) -> bool {
+        P::SURVIVES_RIB
+    }
     fn handover_format(&self) -> u32 {
         P::HANDOVER
     }
@@ -481,7 +498,7 @@ fn run<P: Protocol>(p: &mut P, rx: Receiver<Msg<P::Input>>, waker: &Wake, mut mo
                 let mut left = 4096;
                 while let Ok(m) = rx.try_recv() {
                     match m {
-                        Msg::Rib(RibEvent::Synced(n)) => drop(syncs.remove(&n).map(|tx| tx.send(()))),
+                        Msg::Rib(RibEvent::Synced(n)) if syncs.contains_key(&n) => drop(syncs.remove(&n).map(|tx| tx.send(()))),
                         m @ (Msg::Rib(_) | Msg::Input(_)) if matches!(mode, Mode::Held | Mode::Adopted) => later.push_back(m),
                         Msg::Rib(e) => p.rib(e, now),
                         Msg::Input(i) => p.input(i, now),
@@ -510,7 +527,7 @@ fn run<P: Protocol>(p: &mut P, rx: Receiver<Msg<P::Input>>, waker: &Wake, mut mo
                             return None;
                         }
                         Msg::Sync(tx) => {
-                            let n = syncs.len() as u64 + 1;
+                            let n = syncs.keys().max().unwrap_or(&0) + 1;
                             // Otherwise dropped, which is an answer too.
                             if p.rib_client().is_some_and(|r| r.sync(n).is_ok()) {
                                 syncs.insert(n, tx);
@@ -576,10 +593,12 @@ fn catch_up<P: Protocol>(p: &mut P, later: &mut Later<P>) {
     }
     let end = Instant::now() + Duration::from_millis(500);
     let mut watches = vec![];
+    // Only until each has been empty once: on busy ones there is always something new.
+    let mut empty = HashSet::new();
     loop {
         watches.clear();
         p.watches(&mut watches);
-        watches.retain(|w| !w.write);
+        watches.retain(|w| !w.write && !empty.contains(&w.token));
         let mut fds: Vec<sys::pollfd> = watches.iter().map(|w| sys::watch(&w.fd, false)).collect();
         let now = Instant::now();
         if now > end || sys::poll(&mut fds, Some(Duration::ZERO)) == 0 {
@@ -588,6 +607,8 @@ fn catch_up<P: Protocol>(p: &mut P, later: &mut Later<P>) {
         for (f, w) in fds.iter().zip(&watches) {
             if f.revents != 0 {
                 p.ready(w.token, now);
+            } else {
+                empty.insert(w.token);
             }
         }
     }
@@ -600,10 +621,13 @@ mod tests {
     use rib_api::{Proto, RibClosed, RibService, RouteBatch, Subscription as Sub, VrfId};
     use std::net::{IpAddr, UdpSocket};
     use std::os::fd::{AsFd, AsRawFd};
+    use std::sync::atomic::AtomicU64;
 
     /// Answers `sync` only when it is told to.
     struct Rib(Mutex<Sender<EventSink>>);
     struct Client;
+    /// What `sync` was called with last.
+    static ASKED: AtomicU64 = AtomicU64::new(0);
     impl RibService for Rib {
         fn connect(&self, _: Proto, sink: EventSink) -> Result<Box<dyn RibClient>, RibClosed> {
             self.0.lock().unwrap().send(sink).unwrap();
@@ -626,6 +650,10 @@ mod tests {
         fn flush(&self, _: Option<VrfId>) -> Result<(), RibClosed> {
             Ok(())
         }
+        fn sync(&self, n: u64) -> Result<(), RibClosed> {
+            ASKED.store(n, Ordering::Release);
+            Ok(())
+        }
     }
 
     /// Notes everything that happens. Gives up if it hears nothing for a while.
@@ -643,6 +671,7 @@ mod tests {
         const NAME: &'static str = "echo";
         const COMMANDS: &'static [Command] = &[];
         const HANDOVER: u32 = 1;
+        const SERVES: bool = true;
         fn wants(l: &ConfigLine) -> bool {
             l.line.starts_with("echo ")
         }
@@ -661,8 +690,10 @@ mod tests {
             Ok(Echo { rib, s, log: vec![], dead: Instant::now() + Duration::from_secs(60), beat: None })
         }
         fn rib(&mut self, e: RibEvent, _: Instant) {
-            if let RibEvent::VniGone { vni } = e {
-                self.log.push(format!("rib {vni}"));
+            match e {
+                RibEvent::VniGone { vni } => self.log.push(format!("rib {vni}")),
+                RibEvent::Synced(n) => self.log.push(format!("synced {n}")),
+                _ => {}
             }
         }
         fn input(&mut self, i: u32, _: Instant) {
@@ -737,13 +768,20 @@ mod tests {
     }
     impl One {
         fn new(takes_over: bool) -> One {
-            let (tx, rx) = channel();
-            let services = Services::default();
-            let _rib = services.provide::<dyn RibService>(Arc::new(Rib(Mutex::new(tx))));
-            let ctx = Context::new(Setup { module: "echo", generation: 0, restarted: false, takes_over, state_dir: "/".into(), services, on_failure: Box::new(|f| panic!("{}", f.reason)) });
-            let i = Lazy::<Echo>::new(ctx);
+            let (i, rx, _rib) = One::idle(takes_over);
             assert!(i.configure(&module_api::config::parse("echo on\n"))[0].is_ok());
             One { i, sink: rx.recv().unwrap() }
+        }
+        fn idle(takes_over: bool) -> (Arc<Lazy<Echo>>, Receiver<EventSink>, Subscription) {
+            let (_, i, rx, rib) = One::with_context(takes_over);
+            (i, rx, rib)
+        }
+        fn with_context(takes_over: bool) -> (Context, Arc<Lazy<Echo>>, Receiver<EventSink>, Subscription) {
+            let (tx, rx) = channel();
+            let services = Services::default();
+            let rib = services.provide::<dyn RibService>(Arc::new(Rib(Mutex::new(tx))));
+            let ctx = Context::new(Setup { module: "echo", generation: 0, restarted: false, takes_over, state_dir: "/".into(), services, on_failure: Box::new(|f| panic!("{}", f.reason)) });
+            (ctx.clone(), Lazy::new(ctx), rx, rib)
         }
         fn show(&self, w: &str) -> String {
             let mut out = vec![];
@@ -752,6 +790,20 @@ mod tests {
         }
         fn rib(&mut self, vni: u32) {
             (self.sink)(RibEvent::VniGone { vni });
+        }
+        /// It ends only when the RIB has answered.
+        fn export(&mut self, out: &mut Out) {
+            ASKED.store(0, Ordering::Release);
+            let i = &self.i;
+            std::thread::scope(|s| {
+                let t = s.spawn(move || i.export(out).unwrap());
+                while ASKED.load(Ordering::Acquire) == 0 {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                assert!(!t.is_finished());
+                (self.sink)(RibEvent::Synced(ASKED.load(Ordering::Acquire)));
+            });
         }
     }
 
@@ -780,7 +832,7 @@ mod tests {
 
         for fails in [true, false] {
             let (mut out, input) = handover::pair(1).unwrap();
-            old.i.export(&mut out).unwrap();
+            old.export(&mut out);
             out.finish().unwrap();
             // Nobody listens for longer than it takes to be taken for dead.
             say("2");
@@ -805,6 +857,43 @@ mod tests {
             assert_eq!(new.show("show"), format!("{before},go,rib 8,2"));
         }
         new.i.stop(Stop::Shutdown);
+    }
+
+    /// Without configuration: it may take over what others have asked the old one for.
+    #[test]
+    fn one_that_serves_others() {
+        let (i, rx, _rib) = One::idle(true);
+        i.loaded(false);
+        assert!(i.running().is_none());
+        let j = i.clone();
+        let waits = std::thread::spawn(move || j.loaded(true));
+        let mut one = One { i, sink: rx.recv().unwrap() };
+        // Its own questions to the RIB have other numbers.
+        (one.sink)(RibEvent::Synced(77));
+        // Nobody says when it has asked.
+        while !waits.is_finished() {
+            (one.sink)(RibEvent::Synced(1));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        waits.join().unwrap();
+        one.rib(5);
+        let log = one.show("show");
+        assert_eq!(log.split(',').filter(|l| *l != "synced 1").collect::<Vec<_>>(), ["synced 77", "rib 5"]);
+        one.i.stop(Stop::Shutdown);
+    }
+
+    /// Its process has replaced another one long ago, when there was nothing to do.
+    #[test]
+    fn one_that_begins_later() {
+        let (ctx, i, rx, _rib) = One::with_context(true);
+        ctx.goes_on();
+        i.go();
+        assert!(i.configure(&module_api::config::parse("echo on\n"))[0].is_ok());
+        let one = One { i, sink: rx.recv().unwrap() };
+        one.rib(3);
+        assert_eq!(one.show("show"), "rib 3");
+        assert_ne!(one.show("show port"), "0");
+        one.i.stop(Stop::Shutdown);
     }
 
     #[test]
