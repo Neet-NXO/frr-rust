@@ -392,8 +392,9 @@ impl Host {
     pub fn try_replace(&self, m: &dyn Module, between: impl FnOnce() -> Result<(), String>) -> Result<Duration, String> {
         let i = self.names.iter().position(|n| *n == m.name()).expect("a module of this host");
         let old = self.mods()[i].clone();
+        let ctx = context(m.name(), true, &self.state, &self.services, &self.failures);
         let new = inside(&self.ns, || {
-            let new = m.start(context(m.name(), true, &self.state, &self.services, &self.failures)).unwrap();
+            let new = m.start(ctx.clone()).unwrap();
             new.configure(&parse(&self.text.lock().unwrap()));
             new.loaded(true);
             new
@@ -430,6 +431,7 @@ impl Host {
         let ready = Instant::now();
         inside(&self.ns, || {
             old.release();
+            ctx.goes_on();
             new.go();
         });
         eprintln!("{}: replaced after {:?} and {:?}", m.name(), ready - start, ready.elapsed());

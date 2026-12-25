@@ -773,11 +773,15 @@ mod tests {
             One { i, sink: rx.recv().unwrap() }
         }
         fn idle(takes_over: bool) -> (Arc<Lazy<Echo>>, Receiver<EventSink>, Subscription) {
+            let (_, i, rx, rib) = One::with_context(takes_over);
+            (i, rx, rib)
+        }
+        fn with_context(takes_over: bool) -> (Context, Arc<Lazy<Echo>>, Receiver<EventSink>, Subscription) {
             let (tx, rx) = channel();
             let services = Services::default();
             let rib = services.provide::<dyn RibService>(Arc::new(Rib(Mutex::new(tx))));
             let ctx = Context::new(Setup { module: "echo", generation: 0, restarted: false, takes_over, state_dir: "/".into(), services, on_failure: Box::new(|f| panic!("{}", f.reason)) });
-            (Lazy::new(ctx), rx, rib)
+            (ctx.clone(), Lazy::new(ctx), rx, rib)
         }
         fn show(&self, w: &str) -> String {
             let mut out = vec![];
@@ -875,6 +879,20 @@ mod tests {
         one.rib(5);
         let log = one.show("show");
         assert_eq!(log.split(',').filter(|l| *l != "synced 1").collect::<Vec<_>>(), ["synced 77", "rib 5"]);
+        one.i.stop(Stop::Shutdown);
+    }
+
+    /// Its process has replaced another one long ago, when there was nothing to do.
+    #[test]
+    fn one_that_begins_later() {
+        let (ctx, i, rx, _rib) = One::with_context(true);
+        ctx.goes_on();
+        i.go();
+        assert!(i.configure(&module_api::config::parse("echo on\n"))[0].is_ok());
+        let mut one = One { i, sink: rx.recv().unwrap() };
+        one.rib(3);
+        assert_eq!(one.show("show"), "rib 3");
+        assert_ne!(one.show("show port"), "0");
         one.i.stop(Stop::Shutdown);
     }
 
