@@ -1722,8 +1722,8 @@ impl Protocol for Manager {
     }
 
     const HANDOVER: u32 = 1;
-    /// Until then failures are not noticed. Less than a tenth of it is usual.
-    const HANDOVER_LIMIT: Duration = Duration::from_secs(2);
+    /// Until then failures are not noticed. Thousands of sessions take a tenth of it.
+    const HANDOVER_LIMIT: Duration = Duration::from_secs(1);
     const SERVES: bool = true;
 
     fn rib_client(&self) -> Option<&dyn RibClient> {
@@ -1785,7 +1785,8 @@ mod tests {
     use crate::session::Saved;
     use rib_api::{InterfaceInfo, RibClosed, RouteBatch};
 
-    pub struct NoRib;
+    /// Passes on what it was asked to answer to.
+    pub struct NoRib(pub Option<std::sync::mpsc::Sender<u64>>);
     impl RibClient for NoRib {
         fn submit(&self, _: RouteBatch) -> Result<(), RibClosed> {
             Ok(())
@@ -1801,6 +1802,9 @@ mod tests {
         }
         fn flush(&self, _: Option<VrfId>) -> Result<(), RibClosed> {
             Ok(())
+        }
+        fn sync(&self, n: u64) -> Result<(), RibClosed> {
+            self.0.as_ref().map_or(Ok(()), |tx| tx.send(n)).map_err(|_| RibClosed)
         }
     }
 
@@ -1849,7 +1853,7 @@ mod tests {
             },
             echo: None,
         };
-        Manager::assemble(Arc::new(NoRib), vec![before])
+        Manager::assemble(Arc::new(NoRib(None)), vec![before])
     }
 
     pub fn lo() -> RibEvent {
@@ -1937,7 +1941,7 @@ mod tests {
     #[test]
     fn one_session_whatever_comes_first() {
         let (conf, key) = peer();
-        let mut m = Manager::assemble(Arc::new(NoRib), vec![]);
+        let mut m = Manager::assemble(Arc::new(NoRib(None)), vec![]);
         let now = Instant::now();
         m.input(Input::Connect(1, "rip".into(), Box::new(|_| {})), now);
         let k = SessionKey { local: None, ..key };

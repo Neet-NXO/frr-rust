@@ -902,9 +902,7 @@ mod tests {
             let end = start + Duration::from_millis(ms);
             while !stop(self) {
                 if EVERY_STEP.get() {
-                    for i in 0..2 {
-                        self.s[i] = passed_on(&mut self.s[i]);
-                    }
+                    self.s.iter_mut().for_each(|s| *s = passed_on(s));
                 }
                 let held = [0, 1].map(|i| self.next[i].is_some());
                 let due = |i: usize| if held[i] { self.s[i].send_at(self.now) } else { self.s[i].deadline(self.now) };
@@ -1093,6 +1091,42 @@ mod tests {
         }
     }
 
+    /// What the neighbor has agreed to and how it signs is known from the start.
+    #[test]
+    fn restart_without_questions() {
+        let echo = Params { echo: true, ..fast(50, 3) };
+        let mut n = Net::new(echo.clone(), echo.clone());
+        n.up();
+        let (saved, finals) = (n.s[0].save().unwrap(), n.finals);
+        let mut s = Session::new(saved.discr, Mode::Async, echo, Rng::new(9));
+        s.set_echo_ready(true, n.now);
+        s.resume(&saved, n.now);
+        assert!(s.echo_active && !s.polling);
+        assert_eq!(s.interval(), SLOW);
+        n.s[0] = s;
+        n.run(5000, |n| n.states() != [Up, Up]);
+        assert_eq!((n.states(), n.finals), ([Up, Up], finals));
+
+        let signed = Params { key_chain: Some("k".into()), ..fast(50, 3) };
+        for how in [Digest::Rfc, Digest::Hmac] {
+            let mut n = Net::new(signed.clone(), signed.clone());
+            n.up();
+            let saved = Saved { how, ..n.s[0].save().unwrap() };
+            let mut s = Session::new(saved.discr, Mode::Async, signed.clone(), Rng::new(9));
+            s.resume(&saved, n.now);
+            let mut out = vec![];
+            for i in 0..5 {
+                s.send(n.now + Duration::from_millis(50) * i, &n.keys, &mut out);
+            }
+            assert_eq!(out.len(), 5);
+            for o in out {
+                let Out::Control(b) = o else { panic!() };
+                let (_, a, w) = Packet::parse(&b).unwrap();
+                assert_eq!(a.unwrap().verify(AuthType::Sha1, w, "s3cret").unwrap().1, how);
+            }
+        }
+    }
+
     #[test]
     fn restart_with_other_parameters() {
         for new in [fast(20, 3), fast(200, 3)] {
@@ -1263,6 +1297,7 @@ mod tests {
             one_way_failure_is_signaled,
             shutdown_and_back,
             restart_unnoticed,
+            restart_without_questions,
             restart_with_other_parameters,
             restart_that_takes_too_long,
             passive_waits,

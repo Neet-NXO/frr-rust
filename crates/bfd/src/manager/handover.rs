@@ -265,7 +265,7 @@ mod tests {
     }
 
     fn with_conf(conf: &str) -> Manager {
-        let mut m = Manager::assemble(Arc::new(NoRib), vec![]);
+        let mut m = Manager::assemble(Arc::new(NoRib(None)), vec![]);
         for l in module_api::config::parse(conf) {
             m.configure(&l, Instant::now()).unwrap();
         }
@@ -590,7 +590,7 @@ mod tests {
         for (n, there) in [(1, true), (2, true), (3, false)] {
             m.rib(RibEvent::Closed, now);
             assert_eq!((calls.get(), state(&m)), (n, (Up, true)));
-            m.input(Input::Rib(Arc::new(NoRib)), now);
+            m.input(Input::Rib(Arc::new(NoRib(None))), now);
             m.tick(now);
             assert_eq!(state(&m), (Up, true));
             let number = m.news.as_ref().unwrap().0;
@@ -613,6 +613,64 @@ mod tests {
         m.rib(lo(), now);
         m.tick(now);
         assert_eq!(state(&m), (Down, true));
+    }
+
+    /// The same with the thread that connects, and which waits for the next one.
+    #[test]
+    fn connects_to_another_rib() {
+        use module_api::{Instance, Services, Setup};
+        use rib_api::{RibClosed, RibService};
+        use std::sync::mpsc::Sender;
+        /// Tells who has connected, and what number it wants to have back.
+        struct Rib(Sender<(rib_api::EventSink, Receiver<u64>)>);
+        impl RibService for Rib {
+            fn connect(&self, _: Proto, sink: rib_api::EventSink) -> Result<Box<dyn RibClient>, RibClosed> {
+                let (tx, rx) = channel();
+                self.0.send((sink, rx)).unwrap();
+                Ok(Box::new(NoRib(Some(tx))))
+            }
+        }
+        let (services, wait) = (Services::default(), Duration::from_secs(10));
+        let dir = std::env::temp_dir().join(format!("bfd-rib-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = Context::new(Setup { module: "bfd", generation: 0, restarted: false, takes_over: false, state_dir: dir.clone(), services: services.clone(), on_failure: Box::new(|f| panic!("{}", f.reason)) });
+        let (tx, connected) = channel();
+        let provide = || services.provide::<dyn RibService>(Arc::new(Rib(tx.clone())));
+        let mut rib = Some(provide());
+        let i = Lazy::<Manager>::new(ctx.clone());
+        let _bfd = Manager::on_start(&ctx, &i);
+        let c = services.get::<dyn Bfd>().unwrap().connect("ospf", Box::new(|_| {})).unwrap();
+        c.register(key("127.0.0.2", false), SessionParams::default()).unwrap();
+        let shows = |name: &str| {
+            let mut out = vec![];
+            i.command("show bfd peers", &mut out).unwrap();
+            let s = String::from_utf8(out).unwrap();
+            assert!(s.contains(&format!("vrf default interface {name}\n")), "{s}");
+        };
+        let called = |name: &str| match lo() {
+            RibEvent::Interface(i) => RibEvent::Interface(rib_api::InterfaceInfo { name: name.into(), ..i }),
+            e => e,
+        };
+        let (mut sink, _) = connected.recv_timeout(wait).unwrap();
+        sink(called("a"));
+        shows("a");
+        for (old, new) in [("a", "b"), ("b", "c")] {
+            drop(rib.take());
+            sink(RibEvent::Closed);
+            assert!(connected.recv_timeout(Duration::from_millis(250)).is_err());
+            shows(old);
+            rib = Some(provide());
+            let (next, number) = connected.recv_timeout(wait).unwrap();
+            sink = next;
+            let n = number.recv_timeout(wait).unwrap();
+            sink(called(new));
+            shows(old);
+            sink(RibEvent::Synced(n));
+            shows(new);
+        }
+        i.stop(Stop::Shutdown);
+        drop(rib);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Also what is not there without rights, or only after a crash.
