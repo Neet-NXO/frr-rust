@@ -602,9 +602,9 @@ impl Engine {
     pub(super) fn show_prefix_filter(&self, f: Family, id: PeerId, js: bool) -> String {
         let p = self.peer(id);
         let Some(l) = &p.orf[f as usize] else { return if js { "{}\n".into() } else { "No functional output\n".into() } };
-        let mut o = format!("Address Family: {}\nip{} prefix-list {}.{}: {} entries\n", title(f), if f.afi_safi().0 == 2 { "v6" } else { "" }, p.name(), f.name(), l.0.len());
+        let mut o = format!("Address Family: {}\nip{} prefix-list {}.{}: {} entries\n", title(f), if f.afi_safi().0 == 2 { "v6" } else { "" }, p.name(), f.name(), l.rules().len());
         let mut v = vec![];
-        for (seq, r) in &l.0 {
+        for (seq, r) in l.rules() {
             let _ = write!(o, "   seq {seq} {} ", if r.permit { "permit" } else { "deny" });
             let _ = if r.any { write!(o, "any") } else { write!(o, "{}", r.prefix) };
             if r.ge > r.prefix.len {
