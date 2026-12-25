@@ -80,7 +80,8 @@ impl Engine {
         let mut want: BTreeMap<IpAddr, (MsdpPeer, IpAddr, Option<String>)> = BTreeMap::new();
         for (name, m) in &c.mesh {
             for a in m.source.iter().flat_map(|s| m.members.iter().map(move |a| (*a, *s))) {
-                want.insert(a.0, (MsdpPeer::default(), a.1, Some(name.clone())));
+                // In two groups it is a member of the first.
+                want.entry(a.0).or_insert((MsdpPeer::default(), a.1, Some(name.clone())));
             }
         }
         for (a, p) in &c.peers {

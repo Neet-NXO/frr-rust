@@ -174,6 +174,7 @@ impl Core {
                     m.end();
                 });
             }
+            self.leave_inline(vrf, table, Some(&source), &p);
             *val = (slot & (ID | INSTALLED) != NONE).then_some(slot);
         });
     }

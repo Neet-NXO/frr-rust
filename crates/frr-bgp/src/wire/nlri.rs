@@ -214,7 +214,7 @@ pub fn parse_asn_nn(s: &str) -> Option<(u8, [u8; 6])> {
         o[4..].copy_from_slice(&n.parse::<u16>().ok()?.to_be_bytes());
         return Some((1, o));
     }
-    let asn: u32 = a.parse().ok()?;
+    let asn = a.parse().ok().or_else(|| crate::config::parse_as(a))?;
     if let Ok(a2) = u16::try_from(asn) {
         o[..2].copy_from_slice(&a2.to_be_bytes());
         o[2..].copy_from_slice(&n.parse::<u32>().ok()?.to_be_bytes());
@@ -229,7 +229,12 @@ pub fn parse_asn_nn(s: &str) -> Option<(u8, [u8; 6])> {
 impl std::str::FromStr for RouteDist {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, String> {
-        let (t, b) = parse_asn_nn(s).ok_or_else(|| format!("invalid RD '{s}'"))?;
+        // The type can be in front.
+        let (typ, rest) = match s.split_once(':') {
+            Some((t @ ("0" | "1" | "2"), r)) if r.contains(':') => (t.parse().ok(), r),
+            _ => (None, s),
+        };
+        let (t, b) = parse_asn_nn(rest).filter(|p| typ.is_none_or(|t: u8| t == p.0)).ok_or_else(|| format!("invalid RD '{s}'"))?;
         let mut o = [0u8; 8];
         o[1] = t;
         o[2..].copy_from_slice(&b);

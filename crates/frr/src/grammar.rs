@@ -276,7 +276,7 @@ impl Grammar {
                 }
             }
         }
-        for c in crate::session::COMMANDS.iter().chain(crate::session::SECTIONS).chain(filter::COMMANDS) {
+        for c in crate::session::COMMANDS.iter().chain(crate::session::SECTIONS).chain(filter::COMMANDS).chain(crate::kept::commands()) {
             g.add(usize::MAX, c)?;
         }
         Ok(g)

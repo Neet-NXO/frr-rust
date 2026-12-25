@@ -127,6 +127,7 @@ impl Default for MsdpConfig {
 pub struct EmbeddedConfig {
     pub on: bool,
     pub list: Option<String>,
+    /// Any host can name a new one, so there is always a limit.
     pub limit: Option<u32>,
 }
 
@@ -319,7 +320,8 @@ pub struct IfConfig {
     pub join_prune: Option<u16>,
     /// Milliseconds.
     pub assert_interval: u32,
-    pub assert_override: u32,
+    /// How long before the end the winner asserts again.
+    pub assert_override: Option<u32>,
     pub propagation_delay: u16,
     pub override_interval: u16,
     pub bfd: Option<BfdConfig>,
@@ -349,7 +351,7 @@ impl IfConfig {
             use_source: None,
             join_prune: None,
             assert_interval: 180_000,
-            assert_override: 3_000,
+            assert_override: None,
             propagation_delay: 500,
             override_interval: 2500,
             bfd: None,
@@ -366,5 +368,9 @@ impl IfConfig {
     }
     pub fn holdtime(&self) -> u16 {
         self.hold.unwrap_or_else(|| (self.hello as u32 * 7 / 2).min(65535) as u16)
+    }
+    /// 3 seconds with the usual interval.
+    pub fn assert_override(&self) -> u32 {
+        self.assert_override.unwrap_or(self.assert_interval / 75 + 600)
     }
 }

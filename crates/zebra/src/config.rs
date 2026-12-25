@@ -92,7 +92,7 @@ pub struct RaConf {
     pub prefixes: BTreeMap<Prefix, RaPrefix>,
     pub rdnss: Vec<(Ipv6Addr, Option<u32>)>,
     pub dnssl: Vec<(String, Option<u32>)>,
-    pub nat64: Option<(Prefix, Option<u16>)>,
+    pub nat64: BTreeMap<Prefix, Option<u16>>,
 }
 
 fn seconds(s: &str) -> Result<u32, String> {
@@ -208,7 +208,10 @@ impl RaConf {
                     ["lifetime", l] | [l] => Some(l.parse().map_err(|_| "invalid lifetime")?),
                     _ => return Err("too many words".into()),
                 };
-                self.nat64 = on.then_some((p, life));
+                self.nat64.remove(&p);
+                if on {
+                    self.nat64.insert(p, life);
+                }
             }
         }
         Ok(())
@@ -264,7 +267,7 @@ impl RaConf {
         let life = |l: &Option<u32>| l.map_or(String::new(), |l| format!(" {}", fmt_seconds(l)));
         self.rdnss.iter().for_each(|(a, l)| line(nd("rdnss", format!("{a}{}", life(l)))));
         self.dnssl.iter().for_each(|(d, l)| line(nd("dnssl", format!("{d}{}", life(l)))));
-        if let Some((p, l)) = &self.nat64 {
+        for (p, l) in &self.nat64 {
             line(nd("nat64", format!("{p}{}", l.map_or(String::new(), |l| format!(" lifetime {l}")))));
         }
     }
@@ -430,6 +433,11 @@ pub struct Config {
     pub map_delay: Option<u16>,
     /// Seconds that next hop groups stay in the kernel without a route.
     pub group_keep: Option<u16>,
+    /// `no zebra nexthop kernel enable`: routes in the kernel carry their next hops themselves.
+    pub no_objects: bool,
+    /// `zebra nexthop proto only`. FRR uses next hop objects only for groups that a protocol
+    /// manages then. No protocol does that here.
+    pub proto_objects: bool,
     /// What to leave out of the export of the forwarding table.
     pub fpm_without: crate::fpm::Without,
     /// Statements that ask for what is always so here, with the VRF.
@@ -458,18 +466,28 @@ pub struct Hop {
     pub encap: Encap,
     pub onlink: bool,
     pub blackhole: bool,
+    /// Which of the backup group replace this one. All of them replace all of these.
+    pub backup: Option<String>,
 }
 
 impl Hop {
-    /// `[ADDRESS] [INTERFACE] [nexthop-vrf NAME] [label A/B] [weight N] [onlink]`
+    /// `[ADDRESS] [INTERFACE] [nexthop-vrf NAME] [label A/B] [weight N] [onlink]
+    /// [backup-idx N,N]`
     pub fn parse(w: &[&str]) -> Result<Hop, String> {
-        let mut h = Hop { gateway: None, ifname: None, vrf: None, weight: 1, encap: Encap::None, onlink: false, blackhole: false };
+        let mut h = Hop { gateway: None, ifname: None, vrf: None, weight: 1, encap: Encap::None, onlink: false, blackhole: false, backup: None };
         let mut i = 0;
         while i < w.len() {
             let arg = || w.get(i + 1).copied().ok_or(format!("'{}' needs a value", w[i]));
             match w[i] {
                 "nexthop-vrf" => h.vrf = Some(check_name(arg()?)?),
                 "label" => h.encap = Encap::Mpls(parse_labels(arg()?)?),
+                "backup-idx" => {
+                    let n = arg()?;
+                    if n.split(',').any(|n| n.parse::<u8>().is_err()) {
+                        return Err(format!("invalid index '{n}'"));
+                    }
+                    h.backup = Some(n.into());
+                }
                 "weight" => h.weight = arg()?.parse().ok().filter(|w| *w != 0).ok_or("invalid weight")?,
                 x => {
                     match (x, x.parse::<IpAddr>()) {
@@ -504,6 +522,7 @@ impl std::fmt::Display for Hop {
         }
         v.extend((self.weight != 1).then(|| format!("weight {}", self.weight)));
         v.extend(self.onlink.then(|| "onlink".into()));
+        v.extend(self.backup.as_ref().map(|n| format!("backup-idx {n}")));
         f.write_str(&v.join(" "))
     }
 }
@@ -878,6 +897,12 @@ impl Config {
         self.multihoming.render(&mut s);
         if self.keep_newer_macs {
             s.push_str("no evpn accept-bgp-seq\n");
+        }
+        if self.no_objects {
+            s.push_str("no zebra nexthop kernel enable\n");
+        }
+        if self.proto_objects {
+            s.push_str("zebra nexthop proto only\n");
         }
         self.render_vni(&mut s, "default", "");
         self.render_vrf(&mut s, "default", "");

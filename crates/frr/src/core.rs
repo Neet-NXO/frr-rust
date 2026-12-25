@@ -2,6 +2,7 @@
 //! definitions of lists, route maps and keys. Protocols keep copies of these.
 
 use crate::host::lock;
+use crate::kept::Kept;
 use crate::logging::{self, Target, Targets};
 use nix::syslog::Facility;
 use filter::Filters;
@@ -21,6 +22,7 @@ struct Running {
     names_machine: bool,
     /// Section (`line vty` or none) and statement.
     lines: Mutex<Vec<(bool, String)>>,
+    kept: Mutex<Kept>,
     filters: Mutex<Filters>,
 }
 
@@ -231,7 +233,7 @@ impl Running {
 impl Instance for Running {
     fn configure(&self, new: &[ConfigLine]) -> Vec<Result<(), CmdError>> {
         let mut g = lock(&self.lines);
-        let mut filters = lock(&self.filters);
+        let (mut filters, mut kept) = (lock(&self.filters), lock(&self.kept));
         let before = targets(&g).unwrap_or_default();
         let name = |g: &[(bool, String)]| g.iter().find_map(|l| l.1.strip_prefix("hostname ").map(String::from));
         let old = name(&g);
@@ -240,7 +242,16 @@ impl Instance for Running {
             .map(|l| {
                 let mut v = g.clone();
                 match Running::one(&mut v, l) {
-                    Err(CmdError::Unknown) => return filters.configure(l),
+                    Err(CmdError::Unknown) => {
+                        let r = kept.configure(l);
+                        if r.is_ok() {
+                            crate::kept::without_effect(std::slice::from_ref(l)).iter().for_each(|(l, why)| info!("'{l}' has no effect: {why}"));
+                        }
+                        return match filters.configure(l) {
+                            Err(CmdError::Unknown) => r,
+                            r => r,
+                        };
+                    }
                     r => r?,
                 }
                 let t = targets(&v)?;
@@ -279,7 +290,7 @@ impl Instance for Running {
             s.extend(g.iter().filter(|l| l.0).map(|l| format!(" {}\n", l.1)));
             s.push_str("exit\n");
         }
-        s + &lock(&self.filters).config()
+        s + &lock(&self.kept).config() + &lock(&self.filters).config()
     }
 
     fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {

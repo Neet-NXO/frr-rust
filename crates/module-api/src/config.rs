@@ -10,7 +10,7 @@ pub enum Section {
     Exec,
     /// Outside of any section.
     Top,
-    Interface, LinkParams, Vrf, VrfRpki, NexthopGroup, RouteMap, PbrMap, KeyChain, Key, LineVty, Pseudowire,
+    Interface, LinkParams, Vrf, VrfRpki, NexthopGroup, RouteMap, PbrMap, KeyChain, Key, LineVty, LogTarget, Pseudowire,
     Bgp, BgpAf, BgpVni, BgpSrv6, Bmp, VrfPolicy, VncDefaults, VncNveGroup, VncL2Group, Rpki,
     Ospf, Ospf6, Isis, IsisFlexAlgo, IsisSrv6, IsisSrv6Msd, OpenFabric, Rip, Ripng, Eigrp, Babel, Pim, Pim6,
     Ldp, LdpAf, LdpInterface, L2vpn, L2vpnPw,
@@ -31,6 +31,7 @@ impl Section {
             (Top, ["pbr-map", _, "seq", _]) => PbrMap,
             (Top, ["key", "chain", _]) => KeyChain,
             (Top, ["line", "vty"]) => LineVty,
+            (Top, ["log", "extended", _]) => LogTarget,
             (Top, ["pseudowire", _]) => Pseudowire,
             (Top, ["router", "bgp", ..]) => Bgp,
             (Top, ["router", "ospf", ..]) => Ospf,
@@ -108,6 +109,7 @@ impl Section {
             KeyChain => "config-keychain",
             Key => "config-keychain-key",
             LineVty => "config-line",
+            LogTarget => "config-ext-log",
             Pseudowire => "config-pw",
             Bgp | Ospf | Isis | OpenFabric | Rip | Ripng | Eigrp | Babel => "config-router",
             BgpAf => "config-router-af",
@@ -239,6 +241,10 @@ impl Cursor {
         let w: Vec<&str> = line.split_whitespace().collect();
         let first = *w.first()?;
         if first.starts_with(['!', '#']) {
+            // FRR writes no `exit` after this one.
+            if self.section() == Section::LogTarget && line.starts_with('!') {
+                self.truncate(0);
+            }
             return None;
         }
         let depth = self.path.len();
@@ -359,6 +365,7 @@ ip route 1.0.0.0/8 blackhole
             "bfd > peer 10.0.0.1 > profile b",
             "key chain K", "key chain K > key 1", "key chain K > key 1 > key-string s", "key chain K > key 2",
         ]);
+        assert_eq!(flat("log extended T\n destination none\n!\nno ip forwarding").last().unwrap(), "no ip forwarding");
         assert_eq!(flat("router isis 1\n segment-routing srv6\n  locator L\nsegment-routing\n srv6\n  locators\n   locator L\n    prefix a::/48\n   locator M").last().unwrap(),
             "segment-routing > srv6 > locators > locator M");
     }
