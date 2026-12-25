@@ -655,6 +655,7 @@ mod tests {
         const NAME: &'static str = "echo";
         const COMMANDS: &'static [Command] = &[];
         const HANDOVER: u32 = 1;
+        const SERVES: bool = true;
         fn wants(l: &ConfigLine) -> bool {
             l.line.starts_with("echo ")
         }
@@ -673,8 +674,10 @@ mod tests {
             Ok(Echo { rib, s, log: vec![], dead: Instant::now() + Duration::from_secs(60), beat: None })
         }
         fn rib(&mut self, e: RibEvent, _: Instant) {
-            if let RibEvent::VniGone { vni } = e {
-                self.log.push(format!("rib {vni}"));
+            match e {
+                RibEvent::VniGone { vni } => self.log.push(format!("rib {vni}")),
+                RibEvent::Synced(n) => self.log.push(format!("synced {n}")),
+                _ => {}
             }
         }
         fn input(&mut self, i: u32, _: Instant) {
@@ -749,13 +752,16 @@ mod tests {
     }
     impl One {
         fn new(takes_over: bool) -> One {
-            let (tx, rx) = channel();
-            let services = Services::default();
-            let _rib = services.provide::<dyn RibService>(Arc::new(Rib(Mutex::new(tx))));
-            let ctx = Context::new(Setup { module: "echo", generation: 0, restarted: false, takes_over, state_dir: "/".into(), services, on_failure: Box::new(|f| panic!("{}", f.reason)) });
-            let i = Lazy::<Echo>::new(ctx);
+            let (i, rx, _rib) = One::idle(takes_over);
             assert!(i.configure(&module_api::config::parse("echo on\n"))[0].is_ok());
             One { i, sink: rx.recv().unwrap() }
+        }
+        fn idle(takes_over: bool) -> (Arc<Lazy<Echo>>, Receiver<EventSink>, Subscription) {
+            let (tx, rx) = channel();
+            let services = Services::default();
+            let rib = services.provide::<dyn RibService>(Arc::new(Rib(Mutex::new(tx))));
+            let ctx = Context::new(Setup { module: "echo", generation: 0, restarted: false, takes_over, state_dir: "/".into(), services, on_failure: Box::new(|f| panic!("{}", f.reason)) });
+            (Lazy::new(ctx), rx, rib)
         }
         fn show(&self, w: &str) -> String {
             let mut out = vec![];
@@ -817,6 +823,24 @@ mod tests {
             assert_eq!(new.show("show"), format!("{before},go,rib 8,2"));
         }
         new.i.stop(Stop::Shutdown);
+    }
+
+    /// Without configuration: it may take over what others have asked the old one for.
+    #[test]
+    fn one_that_serves_others() {
+        let (i, rx, _rib) = One::idle(true);
+        i.loaded(false);
+        assert!(i.running().is_none());
+        let j = i.clone();
+        let waits = std::thread::spawn(move || j.loaded(true));
+        let mut one = One { i, sink: rx.recv().unwrap() };
+        // Its own questions to the RIB have other numbers.
+        (one.sink)(RibEvent::Synced(77));
+        (one.sink)(RibEvent::Synced(1));
+        waits.join().unwrap();
+        one.rib(5);
+        assert_eq!(one.show("show"), "synced 77,rib 5");
+        one.i.stop(Stop::Shutdown);
     }
 
     #[test]

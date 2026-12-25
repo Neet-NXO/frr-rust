@@ -1785,7 +1785,7 @@ mod tests {
     use crate::session::Saved;
     use rib_api::{InterfaceInfo, RibClosed, RouteBatch};
 
-    struct NoRib;
+    pub struct NoRib;
     impl RibClient for NoRib {
         fn submit(&self, _: RouteBatch) -> Result<(), RibClosed> {
             Ok(())
@@ -1804,7 +1804,7 @@ mod tests {
         }
     }
 
-    fn peer() -> (PeerKey, SessionKey) {
+    pub fn peer() -> (PeerKey, SessionKey) {
         let peer = PeerKey {
             peer: "127.0.0.2".parse().unwrap(),
             local: Some("127.0.0.1".parse().unwrap()),
@@ -1825,7 +1825,7 @@ mod tests {
         (peer, key)
     }
 
-    fn before(conf: Option<&PeerKey>) -> Manager {
+    pub fn before(conf: Option<&PeerKey>) -> Manager {
         let before = Record {
             key: peer().1,
             conf: conf.map(PeerKey::number),
@@ -1852,7 +1852,7 @@ mod tests {
         Manager::assemble(Arc::new(NoRib), vec![before])
     }
 
-    fn lo() -> RibEvent {
+    pub fn lo() -> RibEvent {
         RibEvent::Interface(InterfaceInfo {
             ifindex: 1,
             name: "lo".into(),
