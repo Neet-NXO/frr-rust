@@ -418,6 +418,11 @@ impl Sock {
         }
     }
 
+    /// Of a stream: nothing more will be sent, but what comes can still be read.
+    pub fn end_of_data(&self) {
+        let _ = self.s.shutdown(std::net::Shutdown::Write);
+    }
+
     pub fn listen(&self) -> io::Result<()> {
         self.s.listen(128)
     }

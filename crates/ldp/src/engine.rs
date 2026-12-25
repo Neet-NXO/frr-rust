@@ -1062,12 +1062,18 @@ impl Ldp {
     fn adopt(&mut self, conn: Conn, id: Id, now: Instant) {
         self.timers.cancel(&Timer::Pending(conn));
         let ttl = self.nbr_gtsm(id);
-        let n = self.nbrs.get_mut(&id).unwrap();
-        if n.active() || n.conn.is_some() {
+        let n = &self.nbrs[&id];
+        if n.active() {
             debug!("ldp: unexpected connection from neighbor {id}");
             self.close_conn(conn);
             return;
         }
+        if let Some(old) = n.conn {
+            // It has only one, so that one has ended without a word that has reached us.
+            self.close_conn(old);
+            self.session_down(id, "it has connected again", now);
+        }
+        let n = self.nbrs.get_mut(&id).unwrap();
         let c = self.conns.get_mut(&conn).unwrap();
         c.nbr = Some(id);
         n.conn = Some(conn);

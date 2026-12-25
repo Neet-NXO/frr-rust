@@ -535,6 +535,20 @@ fn silent_neighbor() {
     assert!(!n.up(1, 2));
 }
 
+/// The end of a session does not reach the one that waits for connections.
+#[test]
+fn a_lost_goodbye() {
+    let mut n = Net::row(2, basic);
+    n.run(6);
+    let now = n.now;
+    n.nodes[1].ldp.clear(None, now);
+    n.nodes[1].ldp.out.retain(|o| !matches!(o, Out::Send { .. } | Out::Close(_)));
+    n.nodes.iter_mut().for_each(|x| x.peers.clear());
+    assert!(n.up(1, 2) && !n.up(2, 1));
+    n.run(6);
+    assert!(n.up(1, 2) && n.up(2, 1));
+}
+
 #[test]
 fn policies() {
     let mut n = Net::row(3, |r| {
