@@ -96,10 +96,11 @@ pub fn end_with_parent(s: rustix::process::Signal) -> bool {
     rustix::process::getppid().map(|p| p.as_raw_nonzero().get()) == Some(p)
 }
 
-/// The kernel should end a protocol rather than the main process if memory runs out.
-pub fn offer_to_oom_killer() {
+/// Which process the kernel ends first if memory runs out: a protocol rather than the main
+/// process, and a successor rather than the one that it is to replace. The value before.
+pub fn offer_to_oom_killer(more: i32) -> i32 {
     let p = "/proc/self/oom_score_adj";
-    if let Some(n) = std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
-        let _ = std::fs::write(p, (n + 100).min(1000).to_string());
-    }
+    let n = std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    let _ = std::fs::write(p, (n + more).min(1000).to_string());
+    n
 }

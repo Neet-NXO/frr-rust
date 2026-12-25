@@ -761,7 +761,7 @@ impl Server {
             self.settle_rib();
             self.settle_pbr();
             // With the marks and tables that they refer to.
-            if self.filters_dirty && self.rules.loaded.is_some() && !self.pbr.unfinished && !self.net_dirty && !self.rules.locked() {
+            if self.filters_dirty && self.rules.loaded.is_some() && !self.pbr.unfinished && !self.net_dirty && !self.rules.locked() && !self.is_leaving() {
                 self.filters_dirty = false;
                 self.rules.asked = true;
                 let t = self.evpn_filters() + &self.flow_filters() + &self.pbr_filters();

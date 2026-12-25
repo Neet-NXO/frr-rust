@@ -77,13 +77,6 @@ pub(super) struct Pbr {
     watching: bool,
 }
 
-impl Pbr {
-    /// Not everything is as it should be yet.
-    pub fn is_busy(&self) -> bool {
-        self.unfinished || self.stale
-    }
-}
-
 fn have_ipv6() -> bool {
     std::path::Path::new("/proc/sys/net/ipv6").exists()
 }

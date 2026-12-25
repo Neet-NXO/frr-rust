@@ -281,7 +281,8 @@ impl Written {
             ("labels", List(v)) => v.iter().any(|l| of(l, "dirty")),
             // The first ones are sent soon after each other.
             ("advertising port", Map(m)) => m.iter().any(|f| matches!(f, (Str(n), Int(..=3)) if n == "count")),
-            (_, v) => of(v, "foreign_audit"),
+            ("pbr", v) => of(v, "stale") || of(v, "unfinished"),
+            (_, v) => of(v, "foreign_audit") || of(v, "filters_dirty"),
         })
     }
 
