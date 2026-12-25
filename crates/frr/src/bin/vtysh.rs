@@ -4,7 +4,7 @@ use nix::unistd::{getegid, getgroups, getuid, Group, User};
 use std::os::unix::process::CommandExt;
 use rustix::termios::{tcgetattr, tcsetattr, InputModes, LocalModes, OptionalActions, Termios};
 use frr::edit::{Editor, Key};
-use frr::server::{NOTICE, TERMINAL};
+use frr::server::{FINISH, NOTICE, TERMINAL};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use frr::pager::{self, Pager};
@@ -303,11 +303,11 @@ fn each(s: &mut Server, lines: impl Iterator<Item = io::Result<String>>) -> io::
         let l = l?;
         match s.ask(&l, &mut io::stdout()) {
             Ok(r) => ok &= r,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !l.trim().is_empty() && ["exit", "quit"].iter().any(|w| w.starts_with(l.trim())) => break,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !l.trim().is_empty() && ["exit", "quit"].iter().any(|w| w.starts_with(l.trim())) => return Ok(ok),
             Err(e) => return Err(e),
         }
     }
-    Ok(ok)
+    Ok(s.ask(FINISH, &mut io::stdout())? && ok)
 }
 
 // ---- terminal ----
