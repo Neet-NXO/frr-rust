@@ -103,7 +103,7 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 | 若干 `show` 命令（如 `show ip pim interface detail`）使 pimd 崩溃 | 正常输出 | 混合组网 |
 | `show running-config` 写出的 `msdp timers` 两个参数颠倒，重新载入后数值互换 | 顺序正确 | 源码 |
 | `show ip pim interface` 的源数量总是 0；若干命令的 `json` 选项没有效果 | 正确 | 源码 |
-| MLAG：没有 clagd 时，`active-active` 接口上两台路由器都转发，主机收到两份 | 由指定路由器（DR）转发 | 源码；系统测试 |
+| MLAG：没有 clagd 时，`active-active` 接口上两台路由器都转发，主机收到两份 | 由指定路由器（DR）转发 | 源码 |
 | MLAG：对端断开后，主路由器仍不把继承自 (*,G) 的共享接口放进 (S,G)；(S,G) 与 (*,G) 的选举结果不同时两台都不转发 | 只看该表项自己的选举结果 | 源码；模拟网络 |
 
 ### NHRP、Babel、SR policy

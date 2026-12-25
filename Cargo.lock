@@ -895,16 +895,12 @@ dependencies = [
 name = "mlag"
 version = "0.1.0"
 dependencies = [
- "frr-pim",
  "mlag-api",
  "module-api",
  "proto-rt",
  "rib-api",
  "serde",
  "serde_json",
- "socket2",
- "sys",
- "testnet",
 ]
 
 [[package]]

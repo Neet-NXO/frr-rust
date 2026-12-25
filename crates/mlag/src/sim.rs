@@ -9,8 +9,11 @@ use rib_api::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
+mod proof;
+
 const STEP: Duration = Duration::from_millis(10);
 
+#[derive(Clone)]
 struct Router {
     e: Engine,
     n: u8,
@@ -32,8 +35,19 @@ struct Router {
     entries: BTreeMap<EntryKey, Entry>,
 }
 
+/// What is late in the next step.
+#[derive(Clone, Copy, Default)]
+struct Late {
+    kernel: [bool; 2],
+    line: [bool; 2],
+    session: bool,
+}
+
+#[derive(Clone)]
 struct Net {
     now: Instant,
+    dt: Duration,
+    late: Late,
     r: [Router; 2],
     link: bool,
     backup: bool,
@@ -43,6 +57,9 @@ struct Net {
     /// Moments in which a flooded frame would have reached the host twice.
     twice: u32,
     given_up: Instant,
+    /// Since the session began, the two have told each other everything, and their kernels
+    /// have done what follows from it.
+    contact: bool,
 }
 
 const CONF: &str = "mlag\n peer-link peer\n system-mac 02:00:00:00:00:99\n startup-delay 2\n timers 100 500\nexit\ninterface bond1\n mlag id 1\n";
@@ -76,6 +93,10 @@ impl Router {
     fn bond(&self) -> MlagBond {
         self.setup.as_ref().map_or(MlagBond::default(), |s| s.bonds.first().cloned().unwrap_or_default())
     }
+    /// Without power a router has neither a process nor anything set up.
+    fn powered(&self) -> bool {
+        self.alive || self.setup.is_some()
+    }
     /// Serves its hosts.
     fn serves(&self) -> bool {
         self.alive && self.up
@@ -86,7 +107,7 @@ impl Net {
     fn new(a: &str, b: &str) -> Net {
         let now = Instant::now() + Duration::from_secs(1000);
         let r = [router(1, false, conf(a), now, 11), router(2, false, conf(b), now, 12)];
-        Net { now, r, link: true, backup: true, backups: true, rng: Rng::new(5), loss: 0, twice: 0, given_up: now }
+        Net { now, dt: STEP, late: Late::default(), r, link: true, backup: true, backups: true, rng: Rng::new(5), loss: 0, twice: 0, given_up: now, contact: false }
     }
 
     fn act(&mut self, i: usize) {
@@ -132,21 +153,25 @@ impl Net {
 
     /// Everything that happens within one step.
     fn step(&mut self) {
-        self.now += STEP;
+        self.now += self.dt;
         let now = self.now;
+        let late = std::mem::take(&mut self.late);
+        // The port goes down if the other end has no power.
+        let link = self.link && self.r.iter().all(Router::powered);
         // The kernel does what was asked for in the last step.
         for i in 0..2 {
             let r = &mut self.r[i];
-            let done = r.next.take();
+            let done = r.next.take_if(|_| !late.kernel[i]);
             if let Some(s) = done.clone() {
                 r.setup = Some(s).filter(|s| !s.ask || r.setup.is_none()).or(r.setup.take());
             }
             let hold = r.bond().hold;
-            r.up = r.cable && !hold;
+            // Not without power.
+            r.up = r.cable && !hold && r.powered();
             if !r.alive {
                 continue;
             }
-            let p = r.ports(self.link);
+            let p = r.ports(link);
             r.e.ports(MlagPorts { age: r.age, ..p }, now);
             if let Some(s) = done.filter(|s| !s.ask) {
                 r.e.applied(s.generation, None, now);
@@ -154,7 +179,7 @@ impl Net {
             self.act(i);
         }
         // A session, as soon as the two can reach each other.
-        if self.r.iter().all(|r| r.alive && r.e.session.is_none()) && self.link && self.rng.range(1, 100) > self.loss {
+        if self.r.iter().all(|r| r.alive && r.e.session.is_none()) && link && !late.session && self.rng.range(1, 100) > self.loss {
             let h = [0, 1].map(|i| self.r[i].e.hello(Way::Session));
             if let [Some(a), Some(b)] = h {
                 let ok = [self.r[0].e.accept(&b, true, now).is_ok(), self.r[1].e.accept(&a, true, now).is_ok()];
@@ -167,8 +192,8 @@ impl Net {
         }
         for i in 0..2 {
             self.act(i);
-            let line = std::mem::take(&mut self.r[i].line);
-            if self.link && self.r[1 - i].alive {
+            let line = if late.line[i] && link { VecDeque::new() } else { std::mem::take(&mut self.r[i].line) };
+            if link && self.r[1 - i].alive {
                 for m in line {
                     self.r[1 - i].e.message(Some(m), now);
                 }
@@ -177,7 +202,7 @@ impl Net {
         }
         // One end has closed the connection.
         for i in 0..2 {
-            if self.r[i].e.session.is_some() && self.r[1 - i].e.session.is_none() && self.link {
+            if self.r[i].e.session.is_some() && self.r[1 - i].e.session.is_none() && link {
                 self.r[i].e.closed("closed", now);
                 self.act(i);
             }
@@ -200,6 +225,9 @@ impl Net {
             let r = &self.r[i];
             assert!(!r.alive || r.e.deadline(now).is_none_or(|d| d > now - Duration::from_secs(1)));
         }
+        let session = self.r.iter().all(|r| r.alive && r.e.session.is_some());
+        let done = self.r.iter().all(|r| r.next.is_none() && r.line.iter().all(|m| *m == Message::Alive) && r.e.session.as_ref().is_some_and(|s| s.synced && s.told));
+        self.contact = session && (self.contact || done);
         // A frame that is flooded by one router goes out by its own bond and over the link.
         for (a, b) in [(0, 1), (1, 0)] {
             let (a, b) = (&self.r[a], &self.r[b]);
@@ -208,7 +236,7 @@ impl Net {
             if a.e.verdict != Verdict::Together && !b.alive {
                 self.given_up = now;
             }
-            if now > self.given_up + Duration::from_millis(100) && self.link && a.up && b.up && a.setup.as_ref().is_some_and(|s| !s.ask) && b.setup.as_ref().is_some_and(|s| !s.ask) && !a.bond().quiet && !b.bond().shared {
+            if now > self.given_up + 10 * self.dt && link && a.up && b.up && a.setup.as_ref().is_some_and(|s| !s.ask) && b.setup.as_ref().is_some_and(|s| !s.ask) && !a.bond().quiet && !b.bond().shared {
                 self.twice += 1;
             }
         }

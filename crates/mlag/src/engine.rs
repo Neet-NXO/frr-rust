@@ -21,6 +21,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+pub mod state;
+
 /// A router whose process ends while its kernel goes on is waited for.
 const BACK: Duration = Duration::from_secs(120);
 /// PIM that ends is often back soon.
@@ -42,6 +45,7 @@ pub enum Verdict {
 }
 
 #[derive(Debug, PartialEq)]
+#[cfg_attr(test, derive(Clone))]
 pub enum Out {
     Send(Message),
     /// End the session.
@@ -57,6 +61,7 @@ pub enum Out {
     Own(BTreeMap<String, IpAddr>),
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub struct Session {
     pub hello: Hello,
     pub since: Instant,
@@ -82,6 +87,7 @@ struct Own {
 
 /// PIM for one address family, here and there.
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub struct Family {
     /// Connected, and has told everything since then.
     here: bool,
@@ -130,6 +136,7 @@ pub struct Conflict {
     pub text: String,
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub struct Engine {
     pub conf: Config,
     me: Option<Mac>,
