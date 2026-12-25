@@ -318,10 +318,11 @@ fn medium_and_weight_options() {
     n.send(12, P, "path=65012,9,9,9 med=1");
     assert_eq!(n.best(P), "12");
     n.conf("router bgp 65000\n address-family ipv4 unicast\n no neighbor 10.0.0.12 weight 10");
-    n.send(12, P, "path=65012,9 med=1");
+    assert_eq!(n.best(P), "11", "in effect at once");
+    n.send(12, P, "path=65012 med=1");
     // Different neighbour AS: MED only counts with always-compare-med;
     // without it the current best external path stays.
-    n.send(11, P, "path=65011,9 med=0");
+    n.send(11, P, "path=65011 med=0");
     assert_eq!(n.best(P), "12");
     n.conf("router bgp 65000\n bgp always-compare-med");
     assert_eq!(n.best(P), "11");
@@ -513,7 +514,7 @@ fn maximum_prefix() {
     n.finish();
 }
 
-fn gr(o: &mut Open) {
+pub(super) fn gr(o: &mut Open) {
     o.gr = Some(GrCap { restarting: false, notification: true, time: 100, families: vec![(V4Unicast, true)] });
 }
 

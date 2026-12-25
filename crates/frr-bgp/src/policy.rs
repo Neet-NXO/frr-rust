@@ -76,12 +76,15 @@ impl PrefixList {
     }
 }
 
+/// Rules by sequence number: permit or deny, and what they match.
+pub type Rules<T> = BTreeMap<u32, (bool, T)>;
+
 #[derive(Clone, Debug, Default)]
-pub struct RegexList(pub Vec<(bool, Regex)>);
+pub struct RegexList(pub Rules<Regex>);
 
 impl RegexList {
     pub fn permits(&self, s: &str) -> bool {
-        self.0.iter().find(|(_, r)| r.is_match(s)).is_some_and(|r| r.0)
+        self.0.values().find(|(_, r)| r.is_match(s)).is_some_and(|r| r.0)
     }
 }
 
@@ -94,7 +97,7 @@ pub fn cisco_regex(s: &str) -> Result<Regex, String> {
 /// (4, 8 or 12 octets); expanded lists match the textual form.
 #[derive(Clone, Debug)]
 pub enum CommList {
-    Standard(Vec<(bool, Vec<Vec<u8>>)>),
+    Standard(Rules<Vec<Vec<u8>>>),
     Expanded(RegexList),
 }
 
@@ -105,7 +108,7 @@ impl CommList {
     pub fn permits(&self, b: &[u8], text: impl Fn() -> String, exact: bool, any: bool) -> bool {
         match self {
             CommList::Standard(rules) => rules
-                .iter()
+                .values()
                 .find(|(_, vals)| {
                     let hit = |v: &Vec<u8>| Self::contains(b, v) || (v.len() == 4 && v[..] == [0; 4]);
                     if exact {
@@ -124,7 +127,7 @@ impl CommList {
     fn permits_one(&self, one: &[u8], text: String) -> bool {
         match self {
             CommList::Standard(rules) => {
-                rules.iter().find(|(_, v)| v.iter().any(|x| x[..] == *one)).is_some_and(|r| r.0)
+                rules.values().find(|(_, v)| v.iter().any(|x| x[..] == *one)).is_some_and(|r| r.0)
             }
             CommList::Expanded(r) => r.permits(&text),
         }
@@ -215,7 +218,7 @@ impl Which {
         match self {
             Which::All => true,
             Which::These(v) => v.contains(&asn),
-            Which::List(l) => p.as_path_lists.get(l).is_some_and(|l| l.0.iter().any(|(_, r)| r.is_match(&asn.to_string()))),
+            Which::List(l) => p.as_path_lists.get(l).is_some_and(|l| l.0.values().any(|(_, r)| r.is_match(&asn.to_string()))),
         }
     }
 }
@@ -320,14 +323,14 @@ pub struct Policies {
     pub ecomm_lists: HashMap<String, CommList>,
     pub route_maps: HashMap<String, RouteMap>,
     /// (permit, address, mask)
-    pub mac_lists: HashMap<String, Vec<(bool, [u8; 6], [u8; 6])>>,
+    pub mac_lists: HashMap<String, Rules<([u8; 6], [u8; 6])>>,
     /// Alias to the communities it stands for, as text.
     pub aliases: HashMap<String, Vec<String>>,
 }
 
 /// Which policies differ between two configurations. A route map counts as
 /// changed when a list or route map it refers to has changed.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, PartialEq)]
 pub struct Changes {
     prefix_lists: HashSet<String>,
     as_path_lists: HashSet<String>,
@@ -643,7 +646,7 @@ impl Policies {
 
     fn mac_permitted(&self, list: &str, mac: &[u8]) -> bool {
         self.mac_lists.get(list).is_some_and(|l| {
-            l.iter().find(|(_, a, m)| mac.iter().zip(a).zip(m).all(|((x, a), m)| x & m == *a & m)).is_some_and(|r| r.0)
+            l.values().find(|(_, (a, m))| mac.iter().zip(a).zip(m).all(|((x, a), m)| x & m == *a & m)).is_some_and(|r| r.0)
         })
     }
 

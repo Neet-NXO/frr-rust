@@ -6,7 +6,6 @@ use crate::blob::Blob;
 use crate::wire::{aspath, attr::Attrs};
 use hashbrown::HashTable;
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::OnceLock;
 
@@ -34,6 +33,9 @@ pub struct Entry {
     pub path_len: u16,
     /// Index into the engine's next hop table, assigned by the engine.
     pub nh: u32,
+    /// What a neighbour sent, if policy has made this of it; otherwise 0. That way other
+    /// rules can be applied at any time.
+    raw: AttrId,
 }
 
 impl Entry {
@@ -66,12 +68,17 @@ impl AttrStore {
     }
 
     /// Intern `a`. The returned id carries one reference.
-    pub fn intern(&mut self, mut a: Attrs, hash: u64) -> AttrId {
-        let h = (hash ^ hash >> 32) as u32;
+    pub fn intern(&mut self, a: Attrs, hash: u64) -> AttrId {
+        self.intern_from(a, hash, 0)
+    }
+
+    /// The same for what policy has made of the set `raw`, which is kept as long.
+    pub fn intern_from(&mut self, mut a: Attrs, hash: u64, raw: AttrId) -> AttrId {
+        let h = (hash ^ hash >> 32) as u32 ^ raw.wrapping_mul(0x9e37_79b9);
         let entries = &self.entries;
         if let Some(&id) = self.table.find(spread(h), |&i| {
             let e = entries[i as usize].as_ref().unwrap();
-            e.hash == h && e.attrs == a
+            e.hash == h && e.raw == raw && e.attrs == a
         }) {
             self.retain(id, 1);
             return id;
@@ -92,7 +99,11 @@ impl AttrStore {
             refs: AtomicU32::new(1),
             hash: h,
             nh: NO_NH,
+            raw,
         };
+        if raw != 0 {
+            self.retain(raw, 1);
+        }
         let id = match self.free.pop() {
             Some(i) => {
                 self.entries[i as usize] = Some(e);
@@ -117,6 +128,19 @@ impl AttrStore {
     pub fn get(&self, id: AttrId) -> &Entry {
         self.entries[id as usize].as_ref().expect("live attribute id")
     }
+    /// The set as it was received.
+    #[inline]
+    pub fn raw(&self, id: AttrId) -> AttrId {
+        match self.get(id).raw {
+            0 => id,
+            r => r,
+        }
+    }
+    /// Is it the same for everybody but the neighbour that sent it?
+    pub fn alike(&self, a: AttrId, b: AttrId) -> bool {
+        let (x, y) = (self.get(a), self.get(b));
+        a == b || (x.raw != 0 || y.raw != 0) && x.attrs == y.attrs
+    }
     pub fn set_nh(&mut self, id: AttrId, nh: u32) {
         self.entries[id as usize].as_mut().expect("live attribute id").nh = nh;
     }
@@ -128,9 +152,9 @@ impl AttrStore {
         self.get(id).refs.fetch_add(n, Relaxed);
     }
 
-    /// Drop `n` references. Returns the next hop index and address when the
-    /// entry was freed, so that the owner can release the next hop.
-    pub fn release(&mut self, id: AttrId, n: u32) -> Option<(u32, IpAddr)> {
+    /// Drop `n` references. When the entry was freed, returns its next hop index and the set
+    /// it was made of, or 0: the caller releases both.
+    pub fn release(&mut self, id: AttrId, n: u32) -> Option<(u32, AttrId)> {
         let e = self.entries[id as usize].as_mut().expect("live attribute id");
         let r = e.refs.get_mut();
         debug_assert!(*r >= n);
@@ -150,7 +174,7 @@ impl AttrStore {
                 o.remove();
             }
         }
-        Some((e.nh, e.attrs.nexthop))
+        Some((e.nh, e.raw))
     }
 
     pub fn len(&self) -> usize {
@@ -220,5 +244,25 @@ mod tests {
         }
         s.shrink();
         assert_eq!((s.len(), s.as_paths()), (0, 0));
+    }
+
+    #[test]
+    fn made_by_policy() {
+        let mut s = AttrStore::new();
+        let mk = |x: u32| Attrs { med: x, ..Default::default() };
+        let raw = [1, 2].map(|x| s.intern_new(mk(x)));
+        let made = raw.map(|r| s.intern_from(mk(9), hash_of(&mk(9)), r));
+        assert!(made[0] != made[1] && s.alike(made[0], made[1]) && !s.alike(raw[0], raw[1]));
+        assert_eq!(made.map(|m| s.raw(m)), raw);
+        assert_eq!(s.raw(raw[0]), raw[0]);
+        for r in raw {
+            s.release(r, 1);
+        }
+        assert_eq!(s.len(), 4);
+        for (m, r) in made.into_iter().zip(raw) {
+            assert_eq!(s.release(m, 1), Some((NO_NH, r)));
+            assert!(s.release(r, 1).is_some());
+        }
+        assert_eq!(s.len(), 0);
     }
 }

@@ -74,7 +74,8 @@ pub const PID_IMPORT_EVPN: u32 = 0xc000_0000;
 #[derive(Debug, Clone)]
 pub enum Out {
     /// Messages and this session's next hop bytes.
-    Shared(Arc<Packed>, Arc<[u8]>),
+    /// Announcements also have the switch that their session shares until rules change.
+    Shared(Arc<Packed>, Arc<[u8]>, Option<Arc<AtomicBool>>),
     Own(Vec<u8>),
     Close(Notification),
 }
@@ -88,10 +89,17 @@ pub struct Outbox {
     pub families: Arc<std::sync::Mutex<Vec<Family>>>,
 }
 
+impl Out {
+    /// The rules have changed since: something else will be sent instead.
+    pub fn is_void(&self) -> bool {
+        matches!(self, Out::Shared(_, _, Some(x)) if x.load(Relaxed))
+    }
+}
+
 impl Outbox {
     fn send(&self, o: Out) {
         let n = match &o {
-            Out::Shared(p, _) => p.data.len(),
+            Out::Shared(p, ..) => p.data.len(),
             Out::Own(v) => v.len(),
             Out::Close(_) => 0,
         };
@@ -274,6 +282,8 @@ pub struct AfCount {
     pub paths: u32,
     pub filtered: u32,
     pub eor: bool,
+    /// Policy has refused routes that were not kept.
+    pub refused: bool,
 }
 
 /// RPKI in one VRF.
@@ -486,9 +496,6 @@ pub struct Tab {
     /// Empty destinations to free once no update group refers to them.
     reap: Vec<DestId>,
     pub groups: Vec<Group>,
-    /// Received attributes of paths that policy modified, kept for
-    /// `soft-reconfiguration inbound`. Unmodified paths need no entry.
-    pre: HashMap<(DestId, PeerId, u32), AttrId>,
     damp: HashMap<(DestId, PeerId, u32), Flap>,
     /// Attributes and neighbour of leaked paths in the table they came from.
     origin: HashMap<(DestId, u32), (AttrId, PeerId)>,
@@ -565,6 +572,8 @@ pub struct Engine {
     rpki_run: u32,
     mon: monitor::Monitor,
     dirty_since: Option<Instant>,
+    /// Policy has changed since the last run of the update groups.
+    rules_moved: bool,
     hostname: String,
     stopping: bool,
     vpn: vpn::VpnState,
@@ -636,6 +645,7 @@ impl Engine {
             rpki_run: 0,
             mon: Default::default(),
             dirty_since: None,
+            rules_moved: false,
             hostname: String::new(),
             stopping: false,
             labels: Default::default(),
@@ -803,7 +813,6 @@ impl Engine {
                 dirty: vec![],
                 reap: vec![],
                 groups: vec![],
-                pre: HashMap::new(),
                 damp: HashMap::new(),
                 origin: HashMap::new(),
                 aggs,
@@ -832,6 +841,7 @@ impl Engine {
     fn apply(&mut self, mut new: Config) {
         self.implied(&mut new);
         let new = Arc::new(new);
+        self.rules_moved = false;
         debug::configure(new.debug.clone());
         let old = std::mem::replace(&mut self.conf, new.clone());
         self.hostname = new.hostname.clone().unwrap_or_else(|| {
@@ -869,6 +879,7 @@ impl Engine {
         } else {
             Changes::default()
         };
+        self.rules_moved |= changed != Changes::default();
         for n in &new.instances {
             let (i, fresh) = match self.insts.iter().position(|x| x.conf.vrf == n.vrf) {
                 Some(i) => (i, false),
@@ -932,7 +943,7 @@ impl Engine {
             if !fresh && was.srv6.reduced != n.srv6.reduced {
                 // Routes imported from here are installed by other instances.
                 (0..self.insts.len()).for_each(|j| self.redecide(j));
-            } else if !fresh && sel(&was) != sel(n) {
+            } else if !fresh && (sel(&was) != sel(n) || n.af.iter().any(|a| changed.map(&a.table_map))) {
                 self.redecide(i);
             }
         }
@@ -954,6 +965,8 @@ impl Engine {
         self.update_sessions();
         self.regroup(&changed);
         self.vrf_check(None, 0);
+        // Nobody uses or gets anything by the old rules from now on.
+        self.settle(false);
         self.mark();
     }
 
@@ -1043,51 +1056,64 @@ impl Engine {
                 None => {
                     self.add_peer(i, c.clone());
                 }
-                Some(id) => {
-                    let kind = kind_of(&conf, c);
-                    let p = self.peer_mut(id);
-                    let old = std::mem::replace(&mut p.conf, c.clone());
-                    if kind != PeerKind::Ebgp || c.remote_as != RemoteAs::Auto || p.sess.is_none() {
-                        p.kind = kind;
-                    }
-                    p.names = Self::names(c, p.addr);
-                    if old.bfd != c.bfd {
-                        self.bfd_release(id);
-                        if let Some(a) = self.peer(id).sess.as_ref().map(|s| s.local.ip()) {
-                            self.bfd_register(id, Some(a));
-                        }
-                    }
-                    let differs = old.session_differs(c) || was.gr_mode(&old) != conf.gr_mode(c);
-                    let told = !all && old.only_capabilities_differ(c) && self.changes_capabilities(id);
-                    if all || differs && !told {
-                        self.held_clear(id);
-                        self.restart_peer(id, Notification::cease(6, ""));
-                        continue;
-                    }
-                    for f in FAMILIES {
-                        let (Some(a), Some(b)) = (&old.af[f as usize], &c.af[f as usize]) else { continue };
-                        let policy = changed.inbound(b);
-                        let ebgp_policy = was.ebgp_requires_policy != conf.ebgp_requires_policy && !b.has_in_policy()
-                            || was.reject_as_sets != conf.reject_as_sets
-                            || was.graceful_shutdown != conf.graceful_shutdown
-                            || old.graceful_shutdown != c.graceful_shutdown
-                            || was.af[f as usize].prefer_global != conf.af[f as usize].prefer_global
-                            || was.af[f as usize].drop_unwanted != conf.af[f as usize].drop_unwanted;
-                        if b.soft_reconfig && !a.soft_reconfig {
-                            // What was received so far was not kept unmodified.
-                            self.send_refresh(id, f);
-                        } else if policy || ebgp_policy || a.inbound_differs(b) {
-                            self.soft_in(id, f);
-                        }
-                    }
-                }
+                Some(id) => self.sync_peer(id, c, all, was, changed),
             }
         }
         let dynamic: Vec<_> = self.live_peers().filter(|p| p.inst == i && p.conf.dynamic).map(|p| p.id).collect();
         for id in dynamic {
-            let g = self.peer(id).conf.group.clone().unwrap_or_default();
-            if !conf.groups.contains_key(&g) || !conf.listen_ranges.iter().any(|(r, n)| *n == g && r.contains_addr(self.peer(id).conf.addr)) {
-                self.remove_peer(id);
+            let (g, addr) = (self.peer(id).conf.group.clone().unwrap_or_default(), self.peer(id).conf.addr);
+            match conf.groups.get(&g) {
+                Some(t) if conf.listen_ranges.iter().any(|(r, n)| *n == g && r.contains_addr(addr)) => {
+                    self.sync_peer(id, &from_group(t, &g, addr), all, was, changed)
+                }
+                _ => self.remove_peer(id),
+            }
+        }
+    }
+
+    /// The configuration of a neighbour, or something that it depends on, may have changed.
+    fn sync_peer(&mut self, id: PeerId, c: &PeerConf, all: bool, was: &Instance, changed: &Changes) {
+        let conf = self.insts[self.peer(id).inst].conf.clone();
+        let kind = kind_of(&conf, c);
+        let p = self.peer_mut(id);
+        let old = std::mem::replace(&mut p.conf, c.clone());
+        if kind != PeerKind::Ebgp || c.remote_as != RemoteAs::Auto || p.sess.is_none() {
+            p.kind = kind;
+        }
+        p.names = Self::names(c, p.addr);
+        if old.bfd != c.bfd {
+            self.bfd_release(id);
+            if let Some(a) = self.peer(id).sess.as_ref().map(|s| s.local.ip()) {
+                self.bfd_register(id, Some(a));
+            }
+        }
+        let differs = old.session_differs(c) || was.gr_mode(&old) != conf.gr_mode(c);
+        let told = !all && old.only_capabilities_differ(c) && self.changes_capabilities(id);
+        if all || differs && !told {
+            if c.dynamic {
+                // The neighbour connects again and gets the new configuration.
+                return self.remove_peer(id);
+            }
+            self.held_clear(id);
+            self.restart_peer(id, Notification::cease(6, ""));
+            return;
+        }
+        for f in FAMILIES {
+            let (Some(a), Some(b)) = (&old.af[f as usize], &c.af[f as usize]) else { continue };
+            let policy = changed.inbound(b)
+                || a.inbound_differs(b)
+                || was.ebgp_requires_policy != conf.ebgp_requires_policy && !b.has_in_policy()
+                || was.reject_as_sets != conf.reject_as_sets
+                || was.graceful_shutdown != conf.graceful_shutdown
+                || old.graceful_shutdown != c.graceful_shutdown
+                || old.enforce_first_as != c.enforce_first_as
+                || was.af[f as usize].prefer_global != conf.af[f as usize].prefer_global
+                || was.af[f as usize].drop_unwanted != conf.af[f as usize].drop_unwanted;
+            if policy {
+                self.soft_in(id, f);
+            }
+            if self.peers[id as usize].is_none() {
+                return; // maximum-prefix ended a dynamic neighbour
             }
         }
     }
@@ -1255,11 +1281,7 @@ impl Engine {
             return false;
         };
         let (Some(t), true) = (c.groups.get(g), n < c.listen_limit) else { return false };
-        let mut t = t.clone();
-        t.addr = addr;
-        t.dynamic = true;
-        t.passive = true;
-        t.group = Some(g.clone());
+        let t = from_group(t, g, addr);
         self.add_peer(i, t).is_some()
     }
 
@@ -1277,7 +1299,7 @@ impl Engine {
         let remote_as = neg.remote_as;
         p.orf = Default::default();
         for c in &mut p.count {
-            c.eor = false;
+            (c.eor, c.refused) = (false, false);
         }
         // Families the peer did not keep forwarding for lose their stale paths.
         let drop: Vec<Family> = FAMILIES
@@ -1461,7 +1483,8 @@ impl Engine {
                 let new = *marked.entry(p.attr).or_insert_with(|| {
                     let mut a = self.store.get(p.attr).attrs.clone();
                     a.set_communities(a.communities().chain([attr::C_LLGR_STALE]).collect());
-                    self.store.intern_new(a)
+                    let h = crate::store::hash_of(&a);
+                    self.store.intern_from(a, h, self.store.raw(p.attr))
                 });
                 self.store.retain(new, 1);
                 self.attach_nh(new);
@@ -1524,7 +1547,6 @@ impl Engine {
         if p.flags & P_MULTIPATH != 0 {
             tab.t.dest_mut(d).flags |= D_MULTIMOD;
         }
-        let pre = if tab.pre.is_empty() { None } else { tab.pre.remove(&(d, p.peer, p.path_id)) };
         let origin = if p.peer == LOCAL { tab.origin.remove(&(d, p.path_id)) } else { None };
         if p.peer != LOCAL {
             if let Some(x) = self.peers[p.peer as usize].as_mut() {
@@ -1536,9 +1558,6 @@ impl Engine {
             }
         }
         self.release(p.attr, 1);
-        if let Some(a) = pre {
-            self.release(a, 1);
-        }
         if matches!(f, Family::V4Unicast | Family::V6Unicast) {
             self.insts[inst].stats.deleted += 1;
         }
@@ -1548,9 +1567,12 @@ impl Engine {
     }
 
     fn release(&mut self, a: AttrId, n: u32) {
-        if let Some((nh, _)) = self.store.release(a, n) {
+        if let Some((nh, raw)) = self.store.release(a, n) {
             if nh != NO_NH {
                 self.nh_release(nh);
+            }
+            if raw != 0 {
+                self.release(raw, 1);
             }
         }
     }
@@ -2031,6 +2053,10 @@ impl Engine {
         self.ls_refresh();
         self.dirty_since = None;
         self.gate_prepare();
+        // New ones suppress routes that must not get out before.
+        for i in 0..self.insts.len() {
+            self.update_aggregates(i);
+        }
         for _ in 0..8 {
             let mut again = false;
             for i in 0..self.insts.len() {
@@ -2054,6 +2080,10 @@ impl Engine {
         }
         self.gate_pass();
         self.monitor();
+        if std::mem::take(&mut self.rules_moved) {
+            self.conditional_tick();
+            self.default_tick();
+        }
         self.flush_groups(idle);
     }
 
@@ -2590,6 +2620,11 @@ impl Tab {
     pub fn lookup_key(&self, k: KeyRef<'_>) -> Option<DestId> {
         self.t.find(k)
     }
+}
+
+/// The configuration of a neighbour at `addr` that matches a listen range of group `g`.
+fn from_group(t: &PeerConf, g: &str, addr: IpAddr) -> PeerConf {
+    PeerConf { addr, dynamic: true, passive: true, group: Some(g.into()), ..t.clone() }
 }
 
 pub fn kind_of(n: &Instance, c: &PeerConf) -> PeerKind {

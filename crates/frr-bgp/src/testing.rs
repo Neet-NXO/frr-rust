@@ -220,12 +220,12 @@ impl Collector {
                 if let Some(i) = m.windows(7).position(|w| w == [0x40, attr::NEXT_HOP, 4, 0, 0, 0, 0]) {
                     m[i + 6] = 1;
                 }
-                parse(&m, &ctx, &crate::wire::nlri::FAMILIES, &ap, |_| 0, &mut b).expect("good UPDATE");
+                parse(&m, &ctx, &crate::wire::nlri::FAMILIES, &ap, &mut b).expect("good UPDATE");
                 assert_eq!(b.errors, 0, "{:?}", b.last_error);
                 let name = |f: Family, n: &Nlri| format!("{peer} {policy} {} {}#{}", f.name(), n.key.as_ref().display(f), n.path_id);
                 for r in &b.runs {
                     match r {
-                        Run::Announce(f, a, _, r) => {
+                        Run::Announce(f, a, r) => {
                             for n in &b.nlri[r.start as usize..r.end as usize] {
                                 let mut a = (**a).clone();
                                 a.label = n.label;
