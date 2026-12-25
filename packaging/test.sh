@@ -207,4 +207,9 @@ drop
 kernel_has 0000090A || fail "removal took the route"
 if booted; then systemctl is-active frr >/dev/null && fail "still running"; fi
 ok removed
+if booted; then
+	put "$new"
+	ready
+	ok "installed again, it runs again"
+fi
 echo "==== passed: $PRETTY_NAME"
