@@ -17,6 +17,7 @@ use crate::decision::MacRank;
 use crate::wire::aspath;
 use crate::wire::nlri::{evpn_key, RouteDist};
 use rib_api::{Esi, LocalMac, Mac, MacDest, MacFlags, RemoteMac, SegmentInfo, VniInfo};
+use serde::{Deserialize, Serialize};
 
 type Rt = [u8; 8];
 
@@ -37,7 +38,7 @@ const DF_PREFERENCE: u8 = 2;
 /// The others need this long to hear of a new segment.
 const DF_DELAY: Duration = Duration::from_secs(3);
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 pub enum Host {
     Mac(Mac),
     Ip(IpAddr),
@@ -45,7 +46,7 @@ pub enum Host {
 }
 
 /// A route of ours in a network (or 0 for segments).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 pub enum What {
     Flood,
     Host(Mac, Option<IpAddr>),
@@ -57,7 +58,7 @@ pub enum What {
 }
 
 /// Who has an automatic route distinguisher.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 enum Owner {
     Inst(usize),
     Vni(u32),
@@ -65,7 +66,7 @@ enum Owner {
 }
 
 /// A network that is up.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct L2 {
     pub vtep: IpAddr,
     pub rd: RouteDist,
@@ -84,7 +85,7 @@ pub struct L2 {
 }
 
 /// A VRF with a network that connects it to those of others.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct L3 {
     pub vni: u32,
     pub vtep: IpAddr,
@@ -100,16 +101,19 @@ pub struct L3 {
 }
 
 /// What is known about a segment, ours or not.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EsState {
     /// Destinations of segment routes.
     dests: BTreeSet<DestId>,
     /// Remote hosts behind it.
+    #[serde(with = "handover::set")]
     hosts: HashSet<(u32, Host)>,
     pub vteps: Vec<IpAddr>,
     /// Routes for the election: endpoint, algorithm, preference.
     pub rivals: Vec<(IpAddr, u8, u16)>,
     pub df: Option<bool>,
+    #[serde(with = "handover::maybe_time")]
     since: Option<Instant>,
 }
 
@@ -132,46 +136,65 @@ impl EsState {
     }
 }
 
-#[derive(Default)]
+/// Its fields, and those of what is in them, are a format: see `handover`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct State {
     /// The instance with the EVPN table in use.
     pub inst: Option<usize>,
     /// The tables below no longer fit configuration and RIB.
     pub stale: bool,
     pub vnis: BTreeMap<u32, VniInfo>,
-    macs: BTreeMap<(u32, Mac, Option<IpAddr>), LocalMac>,
+    pub(super) macs: BTreeMap<(u32, Mac, Option<IpAddr>), LocalMac>,
     pub segs: BTreeMap<Esi, SegmentInfo>,
     pub l2: BTreeMap<u32, L2>,
     /// By instance.
     pub l3: BTreeMap<usize, L3>,
+    #[serde(with = "handover::map")]
     ids: HashMap<Owner, u16>,
     /// Networks and instances by route target.
+    #[serde(with = "handover::map")]
     pub rts: HashMap<Rt, Vec<u32>>,
+    #[serde(with = "handover::map")]
     pub vrf_rts: HashMap<Rt, Vec<usize>>,
     /// Keys of our routes.
     own: BTreeMap<(u32, What), Box<[u8]>>,
     /// Local hosts that a better remote route hides.
+    #[serde(with = "handover::set")]
     lost: HashSet<(u32, What)>,
+    #[serde(with = "handover::map")]
     pub index: HashMap<(u32, Host), Vec<DestId>>,
     /// Where a destination is in the index, and VRFs it is imported to.
+    #[serde(with = "handover::map")]
     at: HashMap<DestId, Vec<u32>>,
-    at_vrf: HashMap<DestId, Vec<usize>>,
+    #[serde(with = "handover::map")]
+    pub(super) at_vrf: HashMap<DestId, Vec<usize>>,
+    #[serde(with = "handover::map")]
     pub es: HashMap<Esi, EsState>,
     /// Given to the RIB.
+    #[serde(with = "handover::map")]
     pub remote: HashMap<(u32, Mac, Option<IpAddr>), RemoteMac>,
     pub flood: BTreeSet<(u32, IpAddr)>,
     /// MAC address in use for a remote IP address.
+    #[serde(with = "handover::map")]
     mac_of: HashMap<(u32, IpAddr), Mac>,
+    #[serde(with = "handover::set")]
     todo: HashSet<(u32, Host)>,
+    #[serde(with = "handover::set")]
     todo_es: HashSet<Esi>,
     /// Destinations to import again when one of these addresses changes.
-    gateways: HashMap<IpAddr, HashSet<DestId>>,
+    #[serde(with = "handover::map")]
+    gateways: HashMap<IpAddr, BTreeSet<DestId>>,
     /// Router MACs of remote endpoints, by instance.
+    #[serde(with = "handover::map")]
     rmacs: HashMap<(usize, IpAddr), Mac>,
     /// Hosts that move about.
+    #[serde(with = "handover::map")]
     dups: HashMap<(u32, Host), dup::Dup>,
+    #[serde(skip)]
     dup_conf: Option<crate::config::DupDetect>,
     /// Configuration that the prefix routes of an instance were made with.
+    #[serde(with = "handover::map")]
     sig: HashMap<usize, String>,
     import_sig: String,
 }
@@ -455,6 +478,11 @@ impl Engine {
         self.mark();
     }
 
+    /// All of it is what another process had made of the same configuration.
+    pub(super) fn evpn_adopted(&mut self) {
+        self.evpn.dup_conf = self.dup_conf();
+    }
+
     /// Instances that nobody configured, for VRFs with a network of their own.
     pub(super) fn implied(&self, conf: &mut Config) {
         conf.instances.retain(|i| !i.implied);
@@ -586,7 +614,7 @@ impl Engine {
         }
         let old_l2 = std::mem::replace(&mut self.evpn.l2, l2);
         let old_l3 = std::mem::replace(&mut self.evpn.l3, l3);
-        let sig = format!("{:?}{:?}{:?}{:?}{}", e.soo, e.resolve_overlay, e.ead_evi_rx, old_l3 == self.evpn.l3, old_l3.len());
+        let sig = format!("{:?}{:?}{:?}", e.soo, e.resolve_overlay, e.ead_evi_rx);
         let mut again = self.evpn.rts != rts || self.evpn.vrf_rts != vrf_rts || old_l3 != self.evpn.l3;
         again |= std::mem::replace(&mut self.evpn.import_sig, sig.clone()) != sig;
         self.evpn.rts = rts;
@@ -1028,10 +1056,13 @@ impl Engine {
         for esi in std::mem::take(&mut self.evpn.todo_es) {
             self.evpn_segment(j, esi);
         }
-        for (v, h) in std::mem::take(&mut self.evpn.todo) {
-            match h {
-                Host::Vtep(ip) => self.evpn_vtep(j, v, ip),
-                _ => self.evpn_remote(j, v, h),
+        // Addresses that turn out to be used twice are looked at again.
+        while !self.evpn.todo.is_empty() {
+            for (v, h) in std::mem::take(&mut self.evpn.todo) {
+                match h {
+                    Host::Vtep(ip) => self.evpn_vtep(j, v, ip),
+                    _ => self.evpn_remote(j, v, h),
+                }
             }
         }
     }

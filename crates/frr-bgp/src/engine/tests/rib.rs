@@ -236,6 +236,30 @@ impl Mock {
     }
 }
 
+/// For [`Mock::end`].
+pub(super) struct Before {
+    state: Vec<String>,
+    calls: [usize; 4],
+}
+
+impl Mock {
+    fn calls(&self) -> [usize; 4] {
+        [self.order.lock().unwrap().len(), self.ranges.lock().unwrap().len(), self.swept.lock().unwrap().len(), self.limits.lock().unwrap().len()]
+    }
+    /// Another connection of BGP: what belongs to the old one goes away.
+    pub(super) fn begin(&self, e: &Engine) -> Before {
+        let b = Before { state: self.state(e), calls: self.calls() };
+        self.tracked.lock().unwrap().clear();
+        *self.sub.lock().unwrap() = None;
+        b
+    }
+    /// It wants to know the same, and has said nothing.
+    pub(super) fn end(&self, e: &Engine, b: Before) {
+        assert_eq!(b.state.join("\n"), self.state(e).join("\n"));
+        assert_eq!(b.calls, self.calls());
+    }
+}
+
 impl Net {
     /// The RIB restarts and knows nothing any more.
     pub(super) fn replace_rib(&mut self) -> Option<Arc<Mock>> {

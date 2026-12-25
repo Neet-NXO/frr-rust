@@ -436,10 +436,12 @@ dependencies = [
 name = "frr-bgp"
 version = "10.7.1"
 dependencies = [
+ "bfd",
  "bfd-api",
  "crossbeam-channel",
  "foldhash 0.1.5",
  "hashbrown 0.15.5",
+ "isis",
  "jiff",
  "libc",
  "mimalloc",
@@ -447,10 +449,13 @@ dependencies = [
  "nix",
  "regex",
  "rib-api",
+ "rmp-serde",
+ "serde",
  "serde_json",
  "socket2",
  "sys",
  "ted-api",
+ "testnet",
  "tokio",
  "triomphe",
  "zerocopy",

@@ -8,9 +8,11 @@
 //!   16-byte records with size-class free lists. There is no allocation and
 //!   no pointer per path.
 
+use crate::columns::{Column, Strings};
 use crate::store::hash_of;
 use crate::wire::nlri::{mask4, mask6, Family, Key, KeyRef, Kind, Prefix};
 use hashbrown::HashTable;
+use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
 pub type DestId = u32;
@@ -88,6 +90,27 @@ pub struct Table {
     npaths: usize,
 }
 
+/// Many destinations with their paths for another process. Free ones have no flags.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rows {
+    first: DestId,
+    flags: Column,
+    plen: Column,
+    /// Of 4 or 16 octets each, or `raw`.
+    key: Column,
+    raw: Strings,
+    fib: Column,
+    best: Column,
+    n: Column,
+    // For all paths of the first destination, then those of the second, and so on.
+    attr: Column,
+    path_id: Column,
+    peer: Column,
+    path_flags: Column,
+    time: Column,
+}
+
 fn key_hash(k: KeyRef<'_>) -> u64 {
     match k {
         KeyRef::V4(a, l) => hash_of(&((u32::from_ne_bytes(a) as u64) << 8 | l as u64)),
@@ -129,6 +152,81 @@ impl Table {
             arena: Vec::new(),
             runs: Default::default(),
             npaths: 0,
+        }
+    }
+
+    /// Everything, for another process that uses the same indices: about `n` destinations.
+    pub fn export(&self, n: usize) -> impl Iterator<Item = Rows> + '_ {
+        (0..self.dests.len()).step_by(n).map(move |first| {
+            let mut r = Rows { first: first as u32, ..Default::default() };
+            for i in first..self.dests.len().min(first + n) {
+                let x = &self.dests[i];
+                r.flags.put([x.flags]);
+                r.plen.put([x.plen]);
+                match &self.keys {
+                    Keys::V4(v) => r.key.put(v[i]),
+                    Keys::V6(v) => r.key.put(v[i]),
+                    Keys::Raw(v) => r.raw.put(&v[i]),
+                }
+                r.fib.u32(x.fib);
+                r.best.u16(x.best);
+                r.n.u16(x.n);
+                for p in self.paths(i as u32) {
+                    r.attr.u32(p.attr);
+                    r.path_id.u32(p.path_id);
+                    r.peer.u16(p.peer);
+                    r.path_flags.u16(p.flags);
+                    r.time.u32(p.time);
+                }
+            }
+            r
+        })
+    }
+
+    /// Take over what [`Table::export`] has written, in the same order. In the end comes
+    /// [`Table::restored`].
+    pub fn restore(&mut self, r: Rows) -> Result<(), &'static str> {
+        const BAD: &str = "routes are missing";
+        let n = r.flags.0.len();
+        if r.first as usize != self.dests.len() || [r.plen.0.len(), r.fib.0.len() / 4, r.best.0.len() / 2, r.n.0.len() / 2].iter().any(|x| *x != n) {
+            return Err(BAD);
+        }
+        match &mut self.keys {
+            Keys::V4(v) => v.extend(r.key.rows::<4>()),
+            Keys::V6(v) => v.extend(r.key.rows::<16>()),
+            Keys::Raw(v) => v.extend(r.raw.iter().map(Box::from)),
+        }
+        let paths = r.attr.u32s().zip(r.path_id.u32s()).zip(r.peer.u16s()).zip(r.path_flags.u16s()).zip(r.time.u32s());
+        let mut paths = paths.map(|((((attr, path_id), peer), flags), time)| Path { attr, path_id, peer, flags, time });
+        for (i, count) in r.n.u16s().enumerate() {
+            let class = CLASS.iter().position(|s| *s >= count).expect("the largest");
+            let off = self.arena.len();
+            self.arena.extend(paths.by_ref().take(count as usize));
+            let best = r.best.u16_at(i);
+            if self.arena.len() != off + count as usize || best != NO_BEST && best >= count {
+                return Err(BAD);
+            }
+            self.arena.resize(off + CLASS[class] as usize, Path { attr: 0, path_id: 0, peer: 0, flags: 0, time: 0 });
+            let [plen] = r.plen.at(i);
+            let [flags] = r.flags.at(i);
+            self.dests.push(Dest { off: if count == 0 { 0 } else { off as u32 }, fib: r.fib.u32_at(i), n: count, best, class: class as u8, plen, flags, _pad: 0 });
+            self.npaths += count as usize;
+        }
+        let keys = match &self.keys {
+            Keys::V4(v) => v.len(),
+            Keys::V6(v) => v.len(),
+            Keys::Raw(v) => v.len(),
+        };
+        if keys != self.dests.len() || paths.next().is_some() { Err(BAD) } else { Ok(()) }
+    }
+
+    pub fn restored(&mut self) {
+        let (keys, dests) = (&self.keys, &self.dests);
+        self.free = (0..dests.len() as u32).rev().filter(|d| dests[*d as usize].flags & D_USED == 0).collect();
+        let hash = |i: &u32| key_hash(key_at(keys, dests, *i));
+        self.index.reserve(dests.len() - self.free.len(), hash);
+        for i in (0..dests.len() as u32).filter(|i| dests[*i as usize].flags & D_USED != 0) {
+            self.index.insert_unique(hash(&i), i, hash);
         }
     }
 

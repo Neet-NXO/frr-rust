@@ -532,6 +532,7 @@ impl Engine {
             self.down(id, Down::Sent(why.clone()));
             if self.peers[id as usize].is_some() {
                 let _ = self.ctl.send(Ctl::Stop { peer: id, why, remove: false });
+                self.peer_mut(id).given = None;
             }
         } else if n as u64 * 100 > m.max as u64 * m.threshold as u64 && !p.warned {
             module_api::info!("{}: {} prefixes, limit is {}", p.name(), n, m.max);
@@ -760,7 +761,7 @@ impl Engine {
         self.rpki_run += 1;
         let run = self.rpki_run;
         self.rpki.insert(vrf.clone(), Rpki { vrps: crate::rpki::Vrps::new(&conf), conf: conf.clone(), run });
-        let _ = self.ctl.send(Ctl::Rpki { run, conf });
+        let _ = self.ctl.send(Ctl::Rpki { run, conf, before: vec![] });
     }
 
     /// `rpki <start|stop|reset>`
@@ -771,7 +772,7 @@ impl Engine {
             "stop" => {
                 r.run = 0;
                 r.vrps = Default::default();
-                let _ = self.ctl.send(Ctl::Rpki { run: 0, conf: crate::rpki::Rpki::new(vrf.clone()) });
+                let _ = self.ctl.send(Ctl::Rpki { run: 0, conf: crate::rpki::Rpki::new(vrf.clone()), before: vec![] });
             }
             _ => self.rpki_start(&vrf),
         }

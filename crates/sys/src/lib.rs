@@ -67,10 +67,20 @@ pub fn getopt<T: IntoBytes + FromBytes + ?Sized>(fd: &impl AsRawFd, level: i32, 
 
 /// Smoothed round trip time of a TCP connection, in microseconds.
 pub fn tcp_rtt(fd: &impl AsRawFd) -> io::Result<u32> {
+    Ok(tcp_info(fd, [std::mem::offset_of!(libc::tcp_info, tcpi_rtt)])?[0])
+}
+
+/// Whether the other side of a TCP connection has got everything that was written.
+pub fn tcp_all_arrived(fd: &impl AsRawFd) -> io::Result<bool> {
+    use std::mem::offset_of;
+    Ok(tcp_info(fd, [offset_of!(libc::tcp_info, tcpi_unacked), offset_of!(libc::tcp_info, tcpi_notsent_bytes)])? == [0; 2])
+}
+
+/// Numbers of 32 bits at these places.
+fn tcp_info<const N: usize>(fd: &impl AsRawFd, at: [usize; N]) -> io::Result<[u32; N]> {
     let mut b = [0u8; size_of::<libc::tcp_info>()];
     getopt(fd, libc::IPPROTO_TCP, libc::TCP_INFO, &mut b)?;
-    let at = std::mem::offset_of!(libc::tcp_info, tcpi_rtt);
-    Ok(u32::from_ne_bytes(b[at..at + 4].try_into().expect("4 bytes")))
+    Ok(at.map(|at| u32::from_ne_bytes(b[at..at + 4].try_into().expect("4 bytes"))))
 }
 
 /// Bind a socket to any kind of address.

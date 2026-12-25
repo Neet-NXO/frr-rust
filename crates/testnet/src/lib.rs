@@ -13,9 +13,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod apart;
+pub mod meanwhile;
 pub mod pair;
 
 use apart::{Apart, Front};
+pub use meanwhile::{Meanwhile, Unnoticed};
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 

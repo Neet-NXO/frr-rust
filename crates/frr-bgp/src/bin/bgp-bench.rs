@@ -163,6 +163,8 @@ struct Rx {
     last: AtomicU64,
     first: AtomicU64,
     unique: AtomicU64,
+    /// The longest time between two UPDATEs, in microseconds.
+    gap: AtomicU64,
     /// The last message of any kind, and the longest time without one.
     heard: AtomicU64,
     silence: AtomicU64,
@@ -223,7 +225,7 @@ type Index = HashMap<Key, u32>;
 fn start_rx(sock: TcpStream, t0: Instant, index: Option<Arc<Index>>) -> Peer {
     let rx = Arc::new(Rx {
         announced: 0.into(), withdrawn: 0.into(), updates: 0.into(), bytes: 0.into(),
-        last: 0.into(), first: u64::MAX.into(), unique: 0.into(), heard: 0.into(), silence: 0.into(),
+        last: 0.into(), first: u64::MAX.into(), unique: 0.into(), gap: 0.into(), heard: 0.into(), silence: 0.into(),
     });
     let stop = Arc::new(AtomicBool::new(false));
     let miss = Arc::new(Mutex::new(Vec::new()));
@@ -270,7 +272,7 @@ fn start_rx(sock: TcpStream, t0: Instant, index: Option<Arc<Index>>) -> Peer {
                     r2.updates.fetch_add(1, Relaxed);
                     if a + w > 0 {
                         r2.first.fetch_min(now, Relaxed);
-                        r2.last.store(now, Relaxed);
+                        r2.gap.fetch_max(now - r2.last.swap(now, Relaxed).min(now), Relaxed);
                     }
                 } else if m[18] == wire::MSG_NOTIFICATION {
                     eprintln!("NOTIFICATION from DUT: {:?}", &m[19..]);
@@ -460,6 +462,38 @@ fn main() -> std::io::Result<()> {
             }
             o += l;
         }
+    }
+    if let Some(cmd) = opt.get("replace") {
+        // Another daemon goes on in the place of this one. A neighbour changes a route all the
+        // time, and another one sees when the changes arrive.
+        let mut tx = connect(ip(npeers), dut, 65001 + npeers as u32, n6 > 0, hold)?;
+        let rx = start_rx(connect(ip(npeers + 1), dut, 65002 + npeers as u32, n6 > 0, hold)?, t0, None);
+        settle(&[&rx], pid, t0, quiet, 1800.0);
+        let heard = || all.iter().map(|p| p.rx.announced.load(Relaxed) + p.rx.withdrawn.load(Relaxed)).collect::<Vec<_>>();
+        let (mut n, mut before) = (0u32, vec![]);
+        for (what, time) in [("", 1), ("gap_before_ms", 5), ("gap_replaced_ms", 20), ("gap_after_ms", 5)] {
+            if what == "gap_replaced_ms" {
+                before = heard();
+                std::process::Command::new("sh").args(["-c", cmd]).spawn()?;
+            }
+            let start = Instant::now();
+            rx.rx.gap.store(0, Relaxed);
+            while start.elapsed().as_secs() < time {
+                n += 1;
+                let a = Attrs { nexthop: ip(npeers).into(), as_path: aspath::from_seq(&[65001 + npeers as u32, 1 + n % 60_000]), flags: F_NEXTHOP, ..Default::default() };
+                let mut o = Packed::default();
+                update::build_announce(&a, Family::V4Unicast, EncodeCtx { as4: true, ibgp: false }, 4096, false, &[Key::V4([10, 0, 0, 0], 8)],
+                    |k, o| nlri::encode(Family::V4Unicast, k.as_ref(), None, 0, None, o), &mut o);
+                tx.write_all(&o.data)?;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if !what.is_empty() {
+                put(what, rx.rx.gap.load(Relaxed) as f64 / 1e3);
+            }
+        }
+        let more = heard().iter().zip(before).map(|(a, b)| a - b).max().unwrap_or(0);
+        eprintln!("  {n} changes; since the other one started at most {more} routes for a neighbour");
+        rx.stop.store(true, Relaxed);
     }
     if let Some(h) = opt.get("hook") {
         // Something is done to the DUT that neighbours are not to notice.
