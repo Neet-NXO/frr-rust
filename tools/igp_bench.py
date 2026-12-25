@@ -26,11 +26,14 @@ import interop
 if "BIN" not in os.environ:
     interop.BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../target/release")
 
-PROTO, WHO = sys.argv[1:3]
-SIDE = int((sys.argv[3:4] or [50])[0])
-EXTRA = int((sys.argv[4:5] or [20000])[0])
+SIDE, EXTRA = 50, 20000
+if __name__ == "__main__":
+    PROTO, WHO = sys.argv[1:3]
+    SIDE = int((sys.argv[3:4] or [SIDE])[0])
+    EXTRA = int((sys.argv[4:5] or [EXTRA])[0])
 CHANGES = 20
 N = SIDE * SIDE
+total = lambda: N + 2 * SIDE * (SIDE - 1) + EXTRA  # Prefixes.
 rid = lambda n: 0x0a800000 + n + 1  # 10.128.0.1 and up
 host = lambda n: rid(n)
 extra = lambda k: 0x14000000 + (k << 8)  # 20.0.0.0/24 and up
@@ -272,10 +275,10 @@ class Isis:
             self.waits[l[12:20]] = 0
 
 
-def feeder(ns, go, changes):
+def feeder(proto, ns, go, changes):
     fd = os.open(f"/run/netns/{ns}", os.O_RDONLY)
     assert ctypes.CDLL(None).setns(fd, 0x40000000) == 0
-    f = {"ospf": Ospf, "isis": Isis}[PROTO](ns)
+    f = {"ospf": Ospf, "isis": Isis}[proto](ns)
     go.set()
     last = done = 0
     while True:
@@ -317,13 +320,12 @@ def main():
     zebra = [p for p, a in ps if p in inside and "zebra" in a][0]
     idle = usage(pid)
     go, changes = multiprocessing.Event(), multiprocessing.Value("i", 0)
-    f = multiprocessing.Process(target=feeder, args=("b2", go, changes), daemon=True)
+    f = multiprocessing.Process(target=feeder, args=(PROTO, "b2", go, changes), daemon=True)
     f.start()
     go.wait()
     t0 = time.time()
-    links = 2 * SIDE * (SIDE - 1)
     count = lambda: int(re.search(r"Prefixes:\s+(\d+)", sh("ip netns exec b1 cat /proc/net/fib_triestat"))[1])
-    d.wait(lambda: count() >= N + links + EXTRA, 300, f"{N + links + EXTRA} routes")
+    d.wait(lambda: count() >= total(), 300, f"{total()} routes")
     took = time.time() - t0
     time.sleep(3)
     full, z = usage(pid), usage(zebra)
@@ -337,4 +339,5 @@ def main():
     f.terminate()
 
 
-main()
+if __name__ == "__main__":
+    main()

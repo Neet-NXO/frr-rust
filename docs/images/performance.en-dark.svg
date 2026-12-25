@@ -1,0 +1,260 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="1346" viewBox="0 0 1120 1346" role="img" aria-label="frr-rust compared with FRR: FRR = 100%, lower is better" font-family="-apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<rect width="100%" height="100%" fill="#0d1117"/>
+<text x="88.0" y="36.0" font-size="20" fill="#efefef" font-weight="600" text-anchor="start">frr-rust compared with FRR: FRR = 100%, lower is better</text>
+<line x1="88" x2="114" y1="62" y2="62" stroke="#e76624" stroke-width="2" stroke-linecap="round"/>
+<circle cx="101" cy="62" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<text x="122.0" y="66.0" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">FRR 10.7.1</text>
+<line x1="225.0" x2="251.0" y1="62" y2="62" stroke="#338ced" stroke-width="2" stroke-linecap="round"/>
+<circle cx="238.0" cy="62" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<text x="259.0" y="66.0" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">frr-rust</text>
+<text x="88.0" y="104.0" font-size="15" fill="#efefef" font-weight="600" text-anchor="start">CPU time</text>
+<text x="88.0" y="124.0" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="start">18 workloads, highest first</text>
+<line x1="88" x2="1096" y1="344.0" y2="344.0" stroke="#2b3036"/>
+<text x="78.0" y="348.0" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">0%</text>
+<line x1="88" x2="1096" y1="310.7" y2="310.7" stroke="#2b3036"/>
+<text x="78.0" y="314.7" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">25%</text>
+<line x1="88" x2="1096" y1="277.3" y2="277.3" stroke="#2b3036"/>
+<text x="78.0" y="281.3" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">50%</text>
+<line x1="88" x2="1096" y1="244.0" y2="244.0" stroke="#2b3036"/>
+<text x="78.0" y="248.0" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">75%</text>
+<line x1="88" x2="1096" y1="210.7" y2="210.7" stroke="#2b3036"/>
+<text x="78.0" y="214.7" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">100%</text>
+<line x1="88" x2="1096" y1="177.3" y2="177.3" stroke="#2b3036"/>
+<text x="78.0" y="181.3" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">125%</text>
+<line x1="88" x2="1096" y1="144.0" y2="144.0" stroke="#2b3036"/>
+<text x="78.0" y="148.0" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">150%</text>
+<polyline points="112.0,210.7 168.5,210.7 224.9,210.7 281.4,210.7 337.9,210.7 394.4,210.7 450.8,210.7 507.3,210.7 563.8,210.7 620.2,210.7 676.7,210.7 733.2,210.7 789.6,210.7 846.1,210.7 902.6,210.7 959.1,210.7 1015.5,210.7 1072.0,210.7" fill="none" stroke="#e76624" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="112.0" cy="210.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="168.5" cy="210.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="224.9" cy="210.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="281.4" cy="210.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="337.9" cy="210.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="394.4" cy="210.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="450.8" cy="210.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="507.3" cy="210.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="563.8" cy="210.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="620.2" cy="210.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="676.7" cy="210.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="733.2" cy="210.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="789.6" cy="210.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="846.1" cy="210.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="902.6" cy="210.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="959.1" cy="210.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="1015.5" cy="210.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="1072.0" cy="210.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<polyline points="112.0,174.2 168.5,187.2 224.9,207.6 281.4,277.5 337.9,289.6 394.4,300.4 450.8,311.5 507.3,323.5 563.8,324.8 620.2,325.5 676.7,329.6 733.2,331.2 789.6,331.8 846.1,333.2 902.6,334.0 959.1,334.5 1015.5,334.9 1072.0,337.6" fill="none" stroke="#338ced" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="112.0" cy="174.2" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="168.5" cy="187.2" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="224.9" cy="207.6" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="281.4" cy="277.5" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="337.9" cy="289.6" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="394.4" cy="300.4" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="450.8" cy="311.5" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="507.3" cy="323.5" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="563.8" cy="324.8" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="620.2" cy="325.5" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="676.7" cy="329.6" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="733.2" cy="331.2" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="789.6" cy="331.8" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="846.1" cy="333.2" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="902.6" cy="334.0" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="959.1" cy="334.5" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="1015.5" cy="334.9" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="1072.0" cy="337.6" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<text x="112.0" y="163.2" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">127%</text>
+<text x="118.0" y="362.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 118.0 362.0)">BFD: 300 sessions, 30 s</text>
+<text x="168.5" y="176.2" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">118%</text>
+<text x="174.5" y="362.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 174.5 362.0)">Show BGP table, 1M routes</text>
+<text x="224.9" y="196.6" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">102%</text>
+<text x="230.9" y="362.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 230.9 362.0)">Idle for 60 s</text>
+<text x="281.4" y="297.5" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">50%</text>
+<text x="287.4" y="362.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 287.4 362.0)">RIP: 10k routes, 75 s</text>
+<text x="337.9" y="309.6" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">41%</text>
+<text x="343.9" y="362.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 343.9 362.0)">Learn 200k kernel routes</text>
+<text x="394.4" y="320.4" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">33%</text>
+<text x="400.4" y="362.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 400.4 362.0)">OSPF: 20 link changes</text>
+<text x="450.8" y="331.5" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">24%</text>
+<text x="456.8" y="362.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 456.8 362.0)">OSPF: 2500 routers</text>
+<text x="507.3" y="312.5" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">15%</text>
+<text x="513.3" y="362.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 513.3 362.0)">BGP: 400k paths, filtered</text>
+<text x="563.8" y="313.8" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">14%</text>
+<text x="569.8" y="362.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 569.8 362.0)">Start with 40k lines</text>
+<text x="620.2" y="314.5" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">14%</text>
+<text x="626.2" y="362.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 626.2 362.0)">IS-IS: 20 link changes</text>
+<text x="676.7" y="318.6" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">11%</text>
+<text x="682.7" y="362.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 682.7 362.0)">IS-IS: 2500 routers</text>
+<text x="733.2" y="320.2" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">10%</text>
+<text x="739.2" y="362.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 739.2 362.0)">BGP: receive 1.4M paths</text>
+<text x="789.6" y="320.8" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">9%</text>
+<text x="795.6" y="362.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 795.6 362.0)">BGP: withdraw 400k routes</text>
+<text x="846.1" y="322.2" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">8%</text>
+<text x="852.1" y="362.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 852.1 362.0)">BGP: 100k routes change</text>
+<text x="902.6" y="323.0" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">8%</text>
+<text x="908.6" y="362.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 908.6 362.0)">BGP: 1M-route neighbour lost</text>
+<text x="959.1" y="323.5" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">7%</text>
+<text x="965.1" y="362.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 965.1 362.0)">BGP: advertise 1M routes</text>
+<text x="1015.5" y="323.9" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">7%</text>
+<text x="1021.5" y="362.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 1021.5 362.0)">BGP: 100 neighbours</text>
+<text x="1072.0" y="326.6" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">5%</text>
+<text x="1078.0" y="362.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 1078.0 362.0)">1M routes change next hop</text>
+<text x="88.0" y="528.0" font-size="15" fill="#efefef" font-weight="600" text-anchor="start">Completion time</text>
+<text x="88.0" y="548.0" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="start">13 workloads, highest first; the duration of the other 5 is set by timers or by the test</text>
+<line x1="88" x2="1096" y1="768.0" y2="768.0" stroke="#2b3036"/>
+<text x="78.0" y="772.0" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">0%</text>
+<line x1="88" x2="1096" y1="734.7" y2="734.7" stroke="#2b3036"/>
+<text x="78.0" y="738.7" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">25%</text>
+<line x1="88" x2="1096" y1="701.3" y2="701.3" stroke="#2b3036"/>
+<text x="78.0" y="705.3" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">50%</text>
+<line x1="88" x2="1096" y1="668.0" y2="668.0" stroke="#2b3036"/>
+<text x="78.0" y="672.0" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">75%</text>
+<line x1="88" x2="1096" y1="634.7" y2="634.7" stroke="#2b3036"/>
+<text x="78.0" y="638.7" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">100%</text>
+<line x1="88" x2="1096" y1="601.3" y2="601.3" stroke="#2b3036"/>
+<text x="78.0" y="605.3" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">125%</text>
+<line x1="88" x2="1096" y1="568.0" y2="568.0" stroke="#2b3036"/>
+<text x="78.0" y="572.0" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">150%</text>
+<polyline points="112.0,634.7 192.0,634.7 272.0,634.7 352.0,634.7 432.0,634.7 512.0,634.7 592.0,634.7 672.0,634.7 752.0,634.7 832.0,634.7 912.0,634.7 992.0,634.7 1072.0,634.7" fill="none" stroke="#e76624" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="112.0" cy="634.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="192.0" cy="634.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="272.0" cy="634.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="352.0" cy="634.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="432.0" cy="634.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="512.0" cy="634.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="592.0" cy="634.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="672.0" cy="634.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="752.0" cy="634.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="832.0" cy="634.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="912.0" cy="634.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="992.0" cy="634.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="1072.0" cy="634.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<polyline points="112.0,594.2 192.0,603.1 272.0,655.6 352.0,671.3 432.0,736.5 512.0,743.6 592.0,745.1 672.0,745.5 752.0,747.8 832.0,753.2 912.0,753.7 992.0,755.8 1072.0,757.2" fill="none" stroke="#338ced" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="112.0" cy="594.2" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="192.0" cy="603.1" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="272.0" cy="655.6" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="352.0" cy="671.3" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="432.0" cy="736.5" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="512.0" cy="743.6" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="592.0" cy="745.1" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="672.0" cy="745.5" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="752.0" cy="747.8" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="832.0" cy="753.2" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="912.0" cy="753.7" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="992.0" cy="755.8" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="1072.0" cy="757.2" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<text x="112.0" y="583.2" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">130%</text>
+<text x="118.0" y="786.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 118.0 786.0)">Learn 200k kernel routes</text>
+<text x="192.0" y="592.1" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">124%</text>
+<text x="198.0" y="786.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 198.0 786.0)">Show BGP table, 1M routes</text>
+<text x="272.0" y="675.6" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">84%</text>
+<text x="278.0" y="786.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 278.0 786.0)">IS-IS: 2500 routers</text>
+<text x="352.0" y="691.3" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">73%</text>
+<text x="358.0" y="786.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 358.0 786.0)">OSPF: 2500 routers</text>
+<text x="432.0" y="756.5" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">24%</text>
+<text x="438.0" y="786.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 438.0 786.0)">Start with 40k lines</text>
+<text x="512.0" y="732.6" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">18%</text>
+<text x="518.0" y="786.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 518.0 786.0)">BGP: 400k paths, filtered</text>
+<text x="592.0" y="734.1" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">17%</text>
+<text x="598.0" y="786.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 598.0 786.0)">BGP: 100k routes change</text>
+<text x="672.0" y="734.5" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">17%</text>
+<text x="678.0" y="786.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 678.0 786.0)">BGP: receive 1.4M paths</text>
+<text x="752.0" y="736.8" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">15%</text>
+<text x="758.0" y="786.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 758.0 786.0)">BGP: withdraw 400k routes</text>
+<text x="832.0" y="742.2" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">11%</text>
+<text x="838.0" y="786.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 838.0 786.0)">BGP: advertise 1M routes</text>
+<text x="912.0" y="742.7" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">11%</text>
+<text x="918.0" y="786.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 918.0 786.0)">BGP: 100 neighbours</text>
+<text x="992.0" y="744.8" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">9%</text>
+<text x="998.0" y="786.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 998.0 786.0)">BGP: 1M-route neighbour lost</text>
+<text x="1072.0" y="746.2" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">8%</text>
+<text x="1078.0" y="786.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 1078.0 786.0)">1M routes change next hop</text>
+<text x="88.0" y="952.0" font-size="15" fill="#efefef" font-weight="600" text-anchor="start">Memory</text>
+<text x="88.0" y="972.0" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="start">18 workloads, highest first; all processes, after the workload</text>
+<line x1="88" x2="1096" y1="1192.0" y2="1192.0" stroke="#2b3036"/>
+<text x="78.0" y="1196.0" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">0%</text>
+<line x1="88" x2="1096" y1="1158.7" y2="1158.7" stroke="#2b3036"/>
+<text x="78.0" y="1162.7" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">25%</text>
+<line x1="88" x2="1096" y1="1125.3" y2="1125.3" stroke="#2b3036"/>
+<text x="78.0" y="1129.3" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">50%</text>
+<line x1="88" x2="1096" y1="1092.0" y2="1092.0" stroke="#2b3036"/>
+<text x="78.0" y="1096.0" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">75%</text>
+<line x1="88" x2="1096" y1="1058.7" y2="1058.7" stroke="#2b3036"/>
+<text x="78.0" y="1062.7" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">100%</text>
+<line x1="88" x2="1096" y1="1025.3" y2="1025.3" stroke="#2b3036"/>
+<text x="78.0" y="1029.3" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">125%</text>
+<line x1="88" x2="1096" y1="992.0" y2="992.0" stroke="#2b3036"/>
+<text x="78.0" y="996.0" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="end">150%</text>
+<polyline points="112.0,1058.7 168.5,1058.7 224.9,1058.7 281.4,1058.7 337.9,1058.7 394.4,1058.7 450.8,1058.7 507.3,1058.7 563.8,1058.7 620.2,1058.7 676.7,1058.7 733.2,1058.7 789.6,1058.7 846.1,1058.7 902.6,1058.7 959.1,1058.7 1015.5,1058.7 1072.0,1058.7" fill="none" stroke="#e76624" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="112.0" cy="1058.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="168.5" cy="1058.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="224.9" cy="1058.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="281.4" cy="1058.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="337.9" cy="1058.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="394.4" cy="1058.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="450.8" cy="1058.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="507.3" cy="1058.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="563.8" cy="1058.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="620.2" cy="1058.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="676.7" cy="1058.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="733.2" cy="1058.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="789.6" cy="1058.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="846.1" cy="1058.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="902.6" cy="1058.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="959.1" cy="1058.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="1015.5" cy="1058.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="1072.0" cy="1058.7" r="4" fill="#e76624" stroke="#0d1117" stroke-width="1.5"/>
+<polyline points="112.0,1092.5 168.5,1105.2 224.9,1114.8 281.4,1131.3 337.9,1139.4 394.4,1161.1 450.8,1161.3 507.3,1163.0 563.8,1178.4 620.2,1179.4 676.7,1179.4 733.2,1179.5 789.6,1179.6 846.1,1180.3 902.6,1180.8 959.1,1180.9 1015.5,1181.6 1072.0,1181.6" fill="none" stroke="#338ced" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="112.0" cy="1092.5" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="168.5" cy="1105.2" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="224.9" cy="1114.8" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="281.4" cy="1131.3" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="337.9" cy="1139.4" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="394.4" cy="1161.1" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="450.8" cy="1161.3" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="507.3" cy="1163.0" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="563.8" cy="1178.4" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="620.2" cy="1179.4" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="676.7" cy="1179.4" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="733.2" cy="1179.5" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="789.6" cy="1179.6" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="846.1" cy="1180.3" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="902.6" cy="1180.8" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="959.1" cy="1180.9" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="1015.5" cy="1181.6" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="1072.0" cy="1181.6" r="4" fill="#338ced" stroke="#0d1117" stroke-width="1.5"/>
+<text x="112.0" y="1112.5" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">75%</text>
+<text x="118.0" y="1210.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 118.0 1210.0)">Idle for 60 s</text>
+<text x="168.5" y="1125.2" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">65%</text>
+<text x="174.5" y="1210.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 174.5 1210.0)">BFD: 300 sessions, 30 s</text>
+<text x="224.9" y="1134.8" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">58%</text>
+<text x="230.9" y="1210.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 230.9 1210.0)">RIP: 10k routes, 75 s</text>
+<text x="281.4" y="1151.3" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">46%</text>
+<text x="287.4" y="1210.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 287.4 1210.0)">OSPF: 2500 routers</text>
+<text x="337.9" y="1159.4" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">39%</text>
+<text x="343.9" y="1210.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 343.9 1210.0)">OSPF: 20 link changes</text>
+<text x="394.4" y="1181.1" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">23%</text>
+<text x="400.4" y="1210.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 400.4 1210.0)">BGP: 100 neighbours</text>
+<text x="450.8" y="1181.3" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">23%</text>
+<text x="456.8" y="1210.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 456.8 1210.0)">Learn 200k kernel routes</text>
+<text x="507.3" y="1183.0" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">22%</text>
+<text x="513.3" y="1210.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 513.3 1210.0)">BGP: 400k paths, filtered</text>
+<text x="563.8" y="1167.4" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">10%</text>
+<text x="569.8" y="1210.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 569.8 1210.0)">BGP: receive 1.4M paths</text>
+<text x="620.2" y="1168.4" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">9%</text>
+<text x="626.2" y="1210.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 626.2 1210.0)">Start with 40k lines</text>
+<text x="676.7" y="1168.4" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">9%</text>
+<text x="682.7" y="1210.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 682.7 1210.0)">BGP: advertise 1M routes</text>
+<text x="733.2" y="1168.5" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">9%</text>
+<text x="739.2" y="1210.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 739.2 1210.0)">BGP: 100k routes change</text>
+<text x="789.6" y="1168.6" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">9%</text>
+<text x="795.6" y="1210.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 795.6 1210.0)">Show BGP table, 1M routes</text>
+<text x="846.1" y="1169.3" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">9%</text>
+<text x="852.1" y="1210.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 852.1 1210.0)">IS-IS: 20 link changes</text>
+<text x="902.6" y="1169.8" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">8%</text>
+<text x="908.6" y="1210.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 908.6 1210.0)">1M routes change next hop</text>
+<text x="959.1" y="1169.9" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">8%</text>
+<text x="965.1" y="1210.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 965.1 1210.0)">IS-IS: 2500 routers</text>
+<text x="1015.5" y="1170.6" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">8%</text>
+<text x="1021.5" y="1210.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 1021.5 1210.0)">BGP: withdraw 400k routes</text>
+<text x="1072.0" y="1170.6" font-size="12" fill="#efefef" font-weight="600" text-anchor="middle">8%</text>
+<text x="1078.0" y="1210.0" font-size="12" fill="#efefef" font-weight="400" text-anchor="end" transform="rotate(-45 1078.0 1210.0)">BGP: 1M-route neighbour lost</text>
+</svg>

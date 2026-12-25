@@ -90,7 +90,7 @@ const COMMANDS: &[Command] = {
         c(Eigrp, "network A.B.C.D/M", "Run EIGRP on interfaces with such addresses"),
         c(Eigrp, "neighbor A.B.C.D", "Talk to this neighbor by unicast"),
         c(Eigrp, "distribute-list [prefix] NAME <in|out> [IFNAME]", "Filter routes"),
-        c(Eigrp, "redistribute <kernel|connected|static|rip|ospf|isis|bgp|nhrp|babel> [metric (1-4294967295) (0-4294967295) (0-255) (1-255) (1-65535)]", "Advertise other routes"),
+        c(Eigrp, "redistribute <kernel|connected|static|rip|ospf|isis|bgp|nhrp|babel|openfabric> [metric (1-4294967295) (0-4294967295) (0-255) (1-255) (1-65535)]", "Advertise other routes"),
         c(Interface, "delay (1-16777215)", "Delay in tens of microseconds, for EIGRP"),
         c(Interface, "eigrp bandwidth (1-10000000)", "Bandwidth in kbit/s"),
         c(Interface, "ip hello-interval eigrp (1-65535)", "Seconds between hellos"),

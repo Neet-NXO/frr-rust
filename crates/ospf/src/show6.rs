@@ -547,7 +547,7 @@ fn describe_route(e: &Engine, p: &Prefix, r: &Route, o: &mut String) -> Value {
 
 fn routes(e: &Engine, a: &[&str], o: &mut String, j: &mut Map<String, Value>) -> Option<()> {
     let table = &e.routes.table;
-    if a == ["summary"] {
+    if matches!(a, ["summary"] | ["summary", "detail"]) {
         let n = |k: &[Kind]| table.values().filter(|r| k.contains(&r.kind)).count();
         let ecmp = table.values().filter(|r| r.nhs.len() > 1).count();
         for (t, k, v) in [

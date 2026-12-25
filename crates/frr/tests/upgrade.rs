@@ -89,7 +89,7 @@ fn ages(r: &Router) -> BTreeMap<String, u64> {
     fn find(at: &str, v: &Value, out: &mut BTreeMap<String, u64>) {
         match v {
             Value::Object(o) => o.iter().for_each(|(k, v)| match secs(k, v) {
-                Some(t) => drop(out.insert(at.into(), t)),
+                Some(t) => { out.insert(at.into(), t); }
                 None => find(&format!("{at} {k}"), v, out),
             }),
             Value::Array(l) => l.iter().enumerate().for_each(|(i, v)| find(&format!("{at} {i}"), v, out)),
@@ -101,9 +101,9 @@ fn ages(r: &Router) -> BTreeMap<String, u64> {
         find(c, &serde_json::from_str(&r.show(&format!("show {c} json"))).unwrap_or_default(), &mut out);
     }
     let t = r.show("show ipv6 ospf6 neighbor detail");
-    t.lines().filter_map(|l| clock(l.split_once("Full for a duration of ")?.1)).enumerate().for_each(|(i, t)| drop(out.insert(format!("ospf6 {i}"), t)));
+    t.lines().filter_map(|l| clock(l.split_once("Full for a duration of ")?.1)).enumerate().for_each(|(i, t)| { out.insert(format!("ospf6 {i}"), t); });
     let t = r.show("show ip eigrp neighbor");
-    t.lines().filter_map(|l| clock(l.split_whitespace().nth(4)?)).enumerate().for_each(|(i, t)| drop(out.insert(format!("eigrp {i}"), t)));
+    t.lines().filter_map(|l| clock(l.split_whitespace().nth(4)?)).enumerate().for_each(|(i, t)| { out.insert(format!("eigrp {i}"), t); });
     out
 }
 

@@ -7,7 +7,7 @@ use module_api::log::Level;
 pub const FACILITIES: [&str; 12] = ["kern", "user", "mail", "daemon", "auth", "syslog", "lpr", "news", "uucp", "cron", "authpriv", "ftp"];
 
 /// FRR's daemons and the modules here.
-const DAEMONS: &[(&str, &str)] = &[
+pub const DAEMONS: &[(&str, &str)] = &[
     ("zebra", "zebra"), ("mgmtd", "mgmt"), ("staticd", "zebra"), ("pbrd", "zebra"), ("bgpd", "bgp"), ("ripd", "rip"), ("ripngd", "ripng"),
     ("ospfd", "ospf"), ("ospf6d", "ospf6"), ("isisd", "isis"), ("fabricd", "openfabric"), ("nhrpd", "nhrp"), ("ldpd", "ldp"), ("babeld", "babel"),
     ("eigrpd", "eigrp"), ("pimd", "pim"), ("pim6d", "pim6"), ("bfdd", "bfd"), ("vrrpd", "vrrp"), ("pathd", "srte"),

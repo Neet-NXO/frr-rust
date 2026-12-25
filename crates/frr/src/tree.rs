@@ -21,6 +21,17 @@ pub struct List {
     index: HashMap<Box<str>, usize>,
 }
 
+impl List {
+    fn without(self, what: impl Fn(&str) -> bool) -> List {
+        let mut l = List::default();
+        for n in self.nodes.into_iter().filter(|n| !what(&n.line)) {
+            l.index.insert(key(&n.line, n.section).into(), l.nodes.len());
+            l.nodes.push(n);
+        }
+        l
+    }
+}
+
 impl std::ops::Deref for List {
     type Target = [Node];
     fn deref(&self) -> &[Node] {
@@ -255,6 +266,11 @@ impl Tree {
         come.sort_by_cached_key(position);
         gone.append(&mut come);
         gone
+    }
+
+    /// Leave out statements that are not in a section.
+    pub fn without(self, what: impl Fn(&str) -> bool) -> Tree {
+        Tree { top: self.top.without(what) }
     }
 }
 

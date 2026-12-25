@@ -99,7 +99,7 @@ impl Module for Fake {
         Duration::from_secs(2)
     }
     fn commands(&self) -> &'static [Command] {
-        const DD: &[Command] = &[Command::exec("dd lists", ""), Command::exec("dd boom", ""), Command::exec("dd state [json]", "")];
+        const DD: &[Command] = &[Command::config(Section::Top, "debug dd <in|out>", ""), Command::exec("dd lists", ""), Command::exec("dd boom", ""), Command::exec("dd state [json]", "")];
         if self.name == "dd" { DD } else { &[] }
     }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
@@ -136,6 +136,13 @@ impl Instance for Live {
                     }
                     return Ok(());
                 }
+                if l.path.is_empty() && w.starts_with(&["debug", self.name]) {
+                    g.retain(|o| *o != w.join(" "));
+                    if !no {
+                        g.push(w.join(" "));
+                    }
+                    return Ok(());
+                }
                 if l.section() != Section::Bfd || (w[0] != self.name && w[0] != "all") {
                     return Err(CmdError::Unknown);
                 }
@@ -161,7 +168,9 @@ impl Instance for Live {
     }
     fn running_config(&self) -> String {
         let g = self.lines.lock().unwrap();
-        if g.is_empty() { String::new() } else { format!("bfd\n{}exit\n", g.iter().map(|l| format!(" {l}\n")).collect::<String>()) }
+        let (debug, g): (Vec<_>, Vec<_>) = g.iter().partition(|l| l.starts_with("debug"));
+        let debug: String = debug.iter().map(|l| format!("{l}\n")).collect();
+        debug + &if g.is_empty() { String::new() } else { format!("bfd\n{}exit\n", g.iter().map(|l| format!(" {l}\n")).collect::<String>()) }
     }
     fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
         match line.strip_prefix(self.name).ok_or(CmdError::Unknown)?.trim() {
@@ -171,6 +180,9 @@ impl Instance for Live {
             }
             "abort" => std::process::abort(),
             "state" => writeln!(out, "up")?,
+            // The name of a neighbour, for example, who would like to write a file.
+            "evil" => writeln!(out, "name\0{}r# \n{}output file /tmp/frr-evil\0{}r# ", '0', '\x04', '0')?,
+            "sleep" => std::thread::sleep(Duration::from_secs(8)),
             "says warn" => warn!("something is odd"),
             "says debug" => debug!("a detail"),
             "says lots" => (0..5000).for_each(|n| debug!("detail {n}")),
@@ -376,6 +388,11 @@ impl Test {
 fn kill(pid: i32, s: i32) {
     assert!(pid > 1);
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::try_from(s).unwrap()).unwrap();
+    if s == libc::SIGSTOP {
+        // Its threads go on until they are told, one after the other.
+        let stopped = |t: std::fs::DirEntry| std::fs::read_to_string(t.path().join("stat")).is_ok_and(|s| s.rsplit_once(") ").is_some_and(|x| x.1.starts_with('T')));
+        eventually("stopping", || std::fs::read_dir(format!("/proc/{pid}/task")).unwrap().all(|t| stopped(t.unwrap())));
+    }
 }
 /// The process that made the socket at the other end.
 fn listener(s: &UnixStream) -> i32 {
@@ -502,8 +519,10 @@ fn the_management_restarts() {
     let t = Test::new("mgmt", CONF);
     // Not in the file.
     t.run("conf t;hostname other;ip prefix-list P permit any;bfd;aa 9;end;conf transaction;bfd;bb 9;commit confirmed 1");
+    // Without this command, which stays one.
+    t.run("conf t;bfd;dd 9;debug dd in;end;debug dd out;no debug dd in");
     let old = t.conf();
-    assert!(old.contains("other") && old.contains("aa 9") && old.contains("bb 9"));
+    assert!(old.contains("other") && old.contains("aa 9") && old.contains("bb 9") && old.contains("debug dd in") && !old.contains("debug dd out"), "{old}");
     let pids = t.pids();
     // The copy is made at most once in a second.
     eventually("copy", || std::fs::read_to_string(t.dir.join("v.d/running.conf")).is_ok_and(|c| c == old));
@@ -512,8 +531,11 @@ fn the_management_restarts() {
     eventually("restart", || t.run("show version") != "connection lost");
     assert_eq!(t.conf(), old);
     assert_eq!(t.pids(), pids);
+    assert_eq!(std::fs::read_to_string(t.dir.join("v.d/debug.conf")).unwrap(), "dd debug dd in\n\ndebug dd out\nno debug dd in");
+    t.run("no debug dd out;debug dd in");
+    assert!(!t.dir.join("v.d/debug.conf").exists() && t.conf() == old);
     // Nobody has been given anything again.
-    assert_eq!(t.log().matches("started, again").count(), 4);
+    assert_eq!(t.log().matches("started, again").count(), 5);
     assert!(std::fs::read_to_string(t.dir.join("v.d/confirm.conf")).unwrap().contains("bfd"));
     assert_eq!(t.run("conf t;bfd;no aa 9"), "");
     // A protocol that dies together with the management gets everything back too.
@@ -956,40 +978,40 @@ fn telnet() {
     let mut c = Telnet::new(port);
     assert!(c.until("Password: ").contains("Welcome\r\n"));
     c.say("wrong", "Password: ");
-    c.say("look", "r> \x1b[K");
+    c.say("look", "r> ");
     // Not everything before `enable`.
-    assert!(c.say("show version", "r> \x1b[K").contains("frr-rust"));
+    assert!(c.say("show version", "r> ").contains("frr-rust"));
     for l in ["sh run", "show running-config", "conf t", "write", "aa boom", "show startup-config"] {
-        assert!(c.say(l, "r> \x1b[K").contains("\n% "), "{l}");
+        assert!(c.say(l, "r> ").contains("\n% "), "{l}");
     }
     c.0.write_all(b"?").unwrap();
-    let help = c.until("r> \x1b[K");
+    let help = c.until("r> ");
     assert!(help.contains("show") && !help.contains("configure"), "{help}");
     c.say("en", "Password: ");
-    c.say("change", "r# \x1b[K");
-    assert!(c.say("show running-config aa", "r# \x1b[K").contains(" aa 1\r\n"));
-    c.say("conf t", "r(config)# \x1b[K");
-    c.say("service password-encryption", "r(config)# \x1b[K");
-    c.say("end", "r# \x1b[K");
+    c.say("change", "r# ");
+    assert!(c.say("show running-config aa", "r# ").contains(" aa 1\r\n"));
+    c.say("conf t", "r(config)# ");
+    c.say("service password-encryption", "r(config)# ");
+    c.say("end", "r# ");
     let conf = t.conf();
     assert!(conf.contains("\npassword 8 $6$") && conf.contains("\nenable password 8 $6$"), "{conf}");
     // Pauses.
-    c.say("terminal length 5", "r# \x1b[K");
+    c.say("terminal length 5", "r# ");
     c.say("aa lots", "line 3\r\n --More-- (space: next, enter: one line, a: all, q: quit) ");
     c.0.write_all(b"\r").unwrap();
     assert!(c.until("--More-- ").contains("line 4\r\n"));
     c.0.write_all(b" ").unwrap();
     assert!(c.until("--More-- ").contains("line 8\r\n"));
     c.0.write_all(b"q").unwrap();
-    c.until("r# \x1b[K");
-    c.say("disable", "r> \x1b[K");
+    c.until("r# ");
+    c.say("disable", "r> ");
     // The connection waits for a new management process, which knows even the latest.
     assert_eq!(t.run("conf t;banner motd line Again"), "");
     kill(t.pid("mgmt"), libc::SIGKILL);
     assert!(c.is_over());
     let mut c = Telnet::new(port);
     assert!(c.until("Password: ").contains("Again\r\n"));
-    c.say("look", "r> \x1b[K");
+    c.say("look", "r> ");
     c.0.write_all(b"exit\r\n").unwrap();
     assert!(c.is_over());
     // Plain passwords in the file are the same as the encrypted ones.
@@ -998,10 +1020,255 @@ fn telnet() {
     assert_eq!(t.conf().matches("password 8 ").count(), 2);
     t.run("conf t;access-list N deny any;line vty;exec-timeout 0 1;no login");
     let mut c = Telnet::new(port);
-    c.until("r> \x1b[K");
+    c.until("r> ");
     c.until("timed out.\r\n");
+    // Also at a pause, and it is not asked again.
+    let mut c = Telnet::new(port);
+    c.until("r> ");
+    c.say("terminal length 5", "r> ");
+    let since = Instant::now();
+    assert_eq!(c.say("list", "timed out.\r\n").matches("--More--").count(), 1);
+    assert!(since.elapsed() < Duration::from_millis(1900), "{:?}", since.elapsed());
+    // A notice comes at once, also after a line that ends with two characters.
+    t.run("conf t;line vty;exec-timeout 0 9");
+    let mut c = Telnet::new(port);
+    c.until("r> ");
+    c.say("enable", "Password: ");
+    c.say("change", "r# ");
+    c.say("terminal monitor aa", "r# ");
+    let since = Instant::now();
+    t.run("aa says warn");
+    c.until("something is odd\r\n");
+    assert!(since.elapsed() < Duration::from_secs(5), "{:?}", since.elapsed());
     t.run("conf t;line vty;access-class N");
     assert!(Telnet::new(port).is_over());
+    t.end();
+}
+
+fn vtysh(t: &Test, args: &[&str]) -> Run {
+    let mut c = Run::new(env!("CARGO_BIN_EXE_vtysh"));
+    c.arg("-s").arg(t.dir.join("v.sock")).args(args).env("VTYSH_HISTFILE", t.dir.join("history")).env_remove("VTYSH_PAGER");
+    c
+}
+
+/// What `vtysh` is started with, as with FRR.
+fn scripts() {
+    let t = Test::new("scripts", CONF);
+    let file = t.dir.join("some").display().to_string();
+    // What it prints, and whether it says that all went well.
+    let run = |args: &[&str], input: &str| {
+        let mut p = vtysh(&t, args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        p.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let o = p.wait_with_output().unwrap();
+        (String::from_utf8(o.stdout).unwrap() + &String::from_utf8(o.stderr).unwrap(), o.status.success())
+    };
+    let (o, ok) = run(&["-c", "sh ver"], "");
+    assert!(ok && o.starts_with("frr-rust "), "{o}");
+    // Nothing after what is wrong, unless somebody wants it.
+    let wrong = ["-c", "conf t", "-c", "hostnam", "-c", "hostname x"];
+    assert_eq!(run(&wrong, ""), ("% Command incomplete: hostnam\n".into(), false));
+    assert!(t.conf().contains("hostname r\n"));
+    assert!(run(&[&["-n"], &wrong[..]].concat(), "").1);
+    assert!(t.conf().contains("hostname x\n"));
+    // Several lines at once, and leaving before the end.
+    assert_eq!(run(&["-c", "conf t\nhostname r\nend\nexit\nnonsense"], ""), (String::new(), true));
+    assert_eq!(run(&["-E", "-c", "conf t", "-c", "bfd", "-c", "do dd state"], "").0, "r# conf t\nr(config)# bfd\nr(config-bfd)# do dd state\nup\n".replace("up\n", &run(&["-c", "dd state"], "").0));
+    assert!(run(&["-t", "-c", "aa seen"], "").0.starts_with("% 2"));
+    assert_eq!(run(&["-c", "show ver?"], ""), ("  version  Version\n".into(), true));
+    // What a module says is not taken for the end of the answer or for a command.
+    assert_eq!(run(&["-c", "aa evil", "-c", "aa state"], "").0, "name.0r# \n.output file /tmp/frr-evil.0r# \nup\n");
+    // Files and standard input.
+    std::fs::write(&file, "bfd\n aa 5\n bb 5\n").unwrap();
+    assert!(run(&["-f", &file], "").1 && t.conf().contains(" aa 5\n"));
+    assert_eq!(run(&["-m", "-f", &file], ""), ("!\nbfd\n aa 5\n bb 5\nexit\n!\n".into(), true));
+    assert!(run(&[], "conf t\nbfd\n aa 6\n").1 && t.conf().contains(" aa 6\n"));
+    assert!(!run(&[], "conf t\nbfd\n nonsense\n aa 7\n").1 && t.conf().contains(" aa 7\n"));
+    assert!(run(&["-c", "conf t\n\tbfd\n\taa 8"], "").1 && t.conf().contains(" aa 8\n"));
+    assert!(run(&["-f", "/dev/stdin"], "bfd\n aa 9\n").1 && t.conf().contains(" aa 9\n"));
+    let more = file.clone() + " more";
+    std::fs::write(&more, "nonsense\n").unwrap();
+    let (o, ok) = run(&["-f", &more], "");
+    assert!(!ok && o.contains("some more line 1: "), "{o}");
+    assert!(!run(&["-f", "/nowhere"], "").1);
+    // All of a file as it is, or nothing.
+    let before = t.conf();
+    std::fs::write(&more, b"hostname other\npassword k\xe4se\n").unwrap();
+    let (o, ok) = run(&["-f", &more], "");
+    assert!(!ok && o.contains("invalid utf-8") && o.contains("nothing of it"), "{o}");
+    let mut s = UnixStream::connect(t.dir.join("v.sock")).unwrap();
+    s.write_all(b"\x0799 x.conf\nhostname oth").unwrap();
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_eq!(s.read_to_end(&mut vec![]).unwrap(), 0);
+    assert_eq!(t.conf(), before);
+    // It is logged like a command.
+    std::fs::write(&more, "log commands\n").unwrap();
+    assert!((0..2).all(|_| run(&["-f", &more], "").1));
+    assert_eq!(t.log().matches(&format!("command: vtysh -f {more}\n")).count(), 1, "{}", t.log());
+    let (o, ok) = run(&["-d", "aa", "-c", "sh run"], "");
+    assert!(ok && o.contains(" aa 9\n") && !o.contains(" bb 5\n"), "{o}");
+    assert_eq!(run(&["-u", "-c", "conf t"], ""), ("% not allowed before `enable`\n".into(), false));
+    // Here, and not in the other process.
+    let _ = std::fs::remove_file(&file);
+    assert_eq!(run(&["-c", &format!("output file {file}"), "-c", "sh ver", "-c", "no output file", "-c", "aa seen"], "").0, run(&["-c", "aa seen"], "").0);
+    assert!(std::fs::read_to_string(&file).unwrap().starts_with("frr-rust "));
+    assert!(run(&["-c", "ping -f"], "").0.starts_with("% cannot do this"));
+    assert!(run(&["-w"], "").0.starts_with("Configuration saved"));
+    assert!(!t.dir.join("history").exists());
+    // The end of the server in the middle is not the end of the script.
+    let mut p = vtysh(&t, &["-n"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut i = p.stdin.take().unwrap();
+    i.write_all(b"aa state\n").unwrap();
+    p.stdout.as_mut().unwrap().read_exact(&mut [0; 3]).unwrap();
+    kill(t.pid("mgmt"), libc::SIGKILL);
+    eventually("a new one", || t.pid("mgmt") > 0);
+    i.write_all(b"aa state\naa state\n").unwrap();
+    drop(i);
+    let o = p.wait_with_output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("frr has ended"), "{o:?}");
+    t.end();
+}
+
+/// `vtysh` with somebody in front of it.
+struct Pty {
+    p: Child,
+    keys: std::fs::File,
+    screen: Arc<Mutex<Vec<u8>>>,
+    seen: usize,
+}
+impl Pty {
+    fn new(t: &Test, args: &[&str]) -> Pty {
+        use rustix::pty;
+        let m = pty::openpt(pty::OpenptFlags::RDWR | pty::OpenptFlags::NOCTTY | pty::OpenptFlags::CLOEXEC).unwrap();
+        pty::grantpt(&m).unwrap();
+        pty::unlockpt(&m).unwrap();
+        let s = std::fs::OpenOptions::new().read(true).write(true).open(pty::ptsname(&m, vec![]).unwrap().to_str().unwrap()).unwrap();
+        let p = vtysh(t, args).stdin(s.try_clone().unwrap()).stdout(s.try_clone().unwrap()).stderr(s).spawn().unwrap();
+        let keys = std::fs::File::from(m);
+        let (mut r, screen) = (keys.try_clone().unwrap(), Arc::new(Mutex::new(vec![])));
+        let to = screen.clone();
+        std::thread::spawn(move || {
+            let mut b = [0; 4096];
+            while let Ok(n @ 1..) = r.read(&mut b) {
+                to.lock().unwrap().extend(&b[..n]);
+            }
+        });
+        Pty { p, keys, screen, seen: 0 }
+    }
+    /// What the screen shows after these keys up to and with this text, which is not echoed.
+    fn say(&mut self, keys: &str, end: &str) -> String {
+        self.keys.write_all(keys.as_bytes()).unwrap();
+        let limit = Instant::now() + Duration::from_secs(20);
+        loop {
+            let s = String::from_utf8_lossy(&self.screen.lock().unwrap()[self.seen..]).into_owned();
+            if let Some(n) = s.find(end) {
+                self.seen += n + end.len();
+                return s[..n].into();
+            }
+            assert!(Instant::now() < limit, "no {end:?} after {keys:?} in {s:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn left(mut self) {
+        eventually("leaving", || self.p.try_wait().unwrap().is_some());
+        assert!(self.p.wait().unwrap().success());
+    }
+}
+
+/// The ways of somebody who comes from FRR.
+fn at_a_terminal() {
+    let t = Test::new("terminal", CONF);
+    let mut v = Pty::new(&t, &[]);
+    v.say("", "r# ");
+    assert!(v.say("do sh ver\r", "\x1b[Jr# ").contains("frr-rust "));
+    v.say("conf t\r", "\x1b[Jr(config)# ");
+    v.say("bfd\r", "\x1b[Jr(config-bfd)# ");
+    v.say("q\r", "\x1b[Jr(config)# ");
+    v.say("bfd\r", "\x1b[Jr(config-bfd)# ");
+    // Ctrl-Z.
+    v.say("\x1a", "\x1b[Jr# ");
+    v.say("conf t\r", "(config)# ");
+    v.say("password secret\r", "\x1b[Jr(config)# ");
+    v.say("passw secret\r", "\x1b[Jr(config)# ");
+    v.say("end\r", "\x1b[Jr# ");
+    // Tab, and the line before.
+    v.say("sh ver\t", "sh version ");
+    v.say("\r", "frr-rust ");
+    v.say("", "\x1b[Jr# ");
+    v.say("\x10", "r# sh ver");
+    assert!(v.say("\r", "\x1b[Jr# ").contains("frr-rust "));
+    // Ctrl-C forgets a line, and stops the output of a command but not the command line.
+    v.say("nonsense\x03", "\x1b[Jr# ");
+    v.say("terminal length 0\r", "\x1b[Jr# ");
+    v.say("aa lots\r", "line 100\r\n");
+    assert!(!v.say("\x03", "\x1b[Jr# ").contains("line 199999"));
+    // A pause, which ends with what was typed ahead.
+    v.say("terminal length 5\r", "\x1b[Jr# ");
+    v.say("aa lots\r", "--More--");
+    v.say("q", "\x1b[Jr# ");
+    // Pasted, with what has more than a screen in it.
+    let o = v.say("conf t\nbfd\naa 8\ndo aa lists\nend\nshow history\n", "--More--");
+    assert!(o.contains("(config-bfd)# aa 8"), "{o}");
+    let o = v.say("a", "\x1b[Jr# ");
+    assert!(o.contains("aa 8\r\n") && o.ends_with("\r\nshow history\r\n\r"), "{o:?}");
+    // The management is started again without an end of this. The line is not lost, and
+    // nothing more is allowed than before.
+    v.say("disable\r", "\x1b[Jr> ");
+    kill(t.pid("mgmt"), libc::SIGKILL);
+    eventually("a new one", || t.pid("mgmt") > 0);
+    assert!(v.say("sh ver\r", "\x1b[Jr> ").contains("frr-rust "));
+    // Before a password can be known as one, it is not kept.
+    v.say("enable\r", "\x1b[Jr# ");
+    v.say("terminal monitor aa\r", "\x1b[Jr# ");
+    v.say("terminal monitor bb\r", "\x1b[Jr# ");
+    v.say("conf t\r", "(config)# ");
+    kill(t.pid("mgmt"), libc::SIGKILL);
+    eventually("a new one", || t.pid("mgmt") > 0);
+    v.say("passw secret\r", "you are not in the configuration mode any more");
+    v.say("", "\x1b[Jr# ");
+    // It shows the messages of both again.
+    t.run("aa says warn;bb says warn");
+    let both = v.say("", "warning: something is odd") + &v.say("", "warning: something is odd");
+    assert!(both.contains("AA: ") && both.contains("BB: "), "{both:?}");
+    v.say("terminal no monitor\r", "\x1b[Jr# ");
+    // While it does not answer, one is told, and can leave.
+    let mgmt = t.pid("mgmt");
+    kill(mgmt, libc::SIGSTOP);
+    let mut other = Pty::new(&t, &[]);
+    v.say("sh ver\r", "\r\n");
+    std::thread::sleep(Duration::from_millis(600));
+    v.say("\x03", "^C\r\n");
+    v.say("", "Ctrl-C leaves vtysh.");
+    kill(mgmt, libc::SIGCONT);
+    v.say("", "\x1b[Jr# ");
+    other.say("", "r# ");
+    kill(mgmt, libc::SIGSTOP);
+    other.say("sh ver\r", "\r\n");
+    std::thread::sleep(Duration::from_millis(600));
+    other.say("\x03", "Ctrl-C leaves vtysh.");
+    other.say("\x03", "");
+    other.left();
+    kill(mgmt, libc::SIGCONT);
+    // Ctrl-D.
+    v.keys.write_all(b"\x04").unwrap();
+    v.left();
+    let h = std::fs::read_to_string(t.dir.join("history")).unwrap();
+    assert!(h.starts_with("do sh ver\nconf t\nbfd\nq\n") && h.contains("aa lots\n") && !h.contains("secret"), "{h}");
+    // The next one knows them.
+    let mut v = Pty::new(&t, &["--exec-timeout", "1"]);
+    v.say("", "r# ");
+    v.say("\x10", "r# sh ver");
+    assert!(v.say("\r", "\x1b[Jr# ").contains("frr-rust "));
+    v.say("", "Vtysh timed-out, exiting");
+    v.left();
+    // A command that does not answer.
+    let mut v = Pty::new(&t, &[]);
+    v.say("", "r# ");
+    v.say("aa sleep\r", "\r\n");
+    v.say("\x03", "^C\r\n");
+    // By mistake.
+    v.say("\x03", "Ctrl-C leaves vtysh.");
+    v.say("\x03", "");
+    v.left();
     t.end();
 }
 
@@ -1436,7 +1703,7 @@ fn main() -> ExitCode {
     if args.iter().any(|a| ["-f", "--child", "--codes", "upgrade"].contains(&a.as_str())) {
         return program();
     }
-    let all: [(&str, fn()); 22] = [
+    let all: &[(&str, fn())] = &[
         ("processes_on_demand", processes_on_demand),
         ("protocols_die_alone", protocols_die_alone),
         ("configuration_goes_on_without_a_module", configuration_goes_on_without_a_module),
@@ -1448,6 +1715,8 @@ fn main() -> ExitCode {
         ("a_file_is_applied", a_file_is_applied),
         ("northbound", northbound),
         ("telnet", telnet),
+        ("scripts", scripts),
+        ("at_a_terminal", at_a_terminal),
         ("terminal_monitor", terminal_monitor),
         ("snmp", snmp),
         ("signals", signals),
@@ -1461,7 +1730,7 @@ fn main() -> ExitCode {
         ("vtysh_upgrade", upgrade_from_vtysh),
     ];
     let want: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
-    let run: Vec<_> = all.into_iter().filter(|t| want.is_empty() || want.iter().any(|w| t.0.contains(w.as_str()))).map(|(n, f)| (n, std::thread::Builder::new().name(n.into()).spawn(f).unwrap())).collect();
+    let run: Vec<_> = all.iter().copied().filter(|t| want.is_empty() || want.iter().any(|w| t.0.contains(w.as_str()))).map(|(n, f)| (n, std::thread::Builder::new().name(n.into()).spawn(f).unwrap())).collect();
     let results: Vec<_> = run.into_iter().map(|(n, h)| (n, h.join().is_ok())).collect();
     for (n, ok) in &results {
         println!("test {n} ... {}", if *ok { "ok" } else { "FAILED" });

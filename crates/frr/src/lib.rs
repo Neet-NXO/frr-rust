@@ -18,12 +18,15 @@ pub mod monitor;
 pub mod notices;
 pub mod pager;
 pub mod password;
+pub mod plain;
 pub mod saving;
+pub mod search;
 pub mod server;
 pub mod session;
 pub mod telnet;
 pub mod tree;
 pub mod upgrade;
+pub mod values;
 
 pub use host::Host;
 pub use process::{agentx, child, logging, remote, services};

@@ -15,18 +15,23 @@ pub struct Pager<'a> {
     left: usize,
     /// The user has seen enough.
     pub quit: bool,
+    /// They have not answered. It is no use to ask again.
+    pub failed: Option<io::ErrorKind>,
 }
 
 impl<'a> Pager<'a> {
     pub fn new(out: &'a mut dyn Write, key: &'a mut dyn FnMut() -> io::Result<Option<u8>>, height: usize) -> Pager<'a> {
-        Pager { out, key, height, left: height, quit: false }
+        Pager { out, key, height, left: height, quit: false, failed: None }
     }
 
     fn pause(&mut self) -> io::Result<()> {
         const TEXT: &str = " --More-- (space: next, enter: one line, a: all, q: quit) ";
+        if let Some(e) = self.failed {
+            return Err(e.into());
+        }
         self.out.write_all(TEXT.as_bytes())?;
         self.out.flush()?;
-        let b = (self.key)()?;
+        let b = (self.key)().inspect_err(|e| self.failed = Some(e.kind()))?;
         write!(self.out, "\r{}\r", " ".repeat(TEXT.len()))?;
         match b {
             None => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -67,23 +72,23 @@ pub fn rows(n: usize) -> usize {
     n.saturating_sub(1).max(n.min(1))
 }
 
-/// What a line that somebody types says about paging: the lines at a time for this
-/// answer, 0 for no pauses. `usual` is changed by `terminal length`.
-pub fn length(line: &str, usual: &mut usize) -> usize {
-    let w: Vec<&str> = line.split_whitespace().collect();
-    let w = w.strip_prefix(&["do"]).unwrap_or(&w);
-    let is = |i: usize, word: &str, least: usize| w.get(i).is_some_and(|x| x.len() >= least && word.starts_with(x));
-    if is(0, "terminal", 4) {
-        if is(1, "no", 2) && is(2, "length", 1) {
-            *usual = LINES;
-        } else if let (true, Some(n)) = (is(1, "length", 1), w.get(2).and_then(|n| n.parse().ok()).filter(|n| *n <= 512)) {
-            *usual = rows(n);
-        }
+/// What a command says, with its words in full, about the lines at a time: so many, or
+/// `Some(None)` for the usual. `None`: it is about something else.
+pub fn setting(command: &str) -> Option<Option<usize>> {
+    match command.split(' ').collect::<Vec<_>>()[..] {
+        ["terminal", "length", n] => Some(Some(rows(n.parse().unwrap_or(0)))),
+        ["terminal", "no", "length"] | ["no", "terminal", "length", ..] | ["terminal", "paginate"] => Some(None),
+        ["no", "terminal", "paginate"] => Some(Some(0)),
+        _ => None,
     }
+}
+
+/// Lines at a time for the answer to a line that somebody types, 0 for no pauses.
+pub fn length(line: &str, usual: usize) -> usize {
     match line.rsplit_once('|').map(|x| x.1.trim()) {
-        Some("more") if *usual == 0 => LINES,
+        Some("more") if usual == 0 => LINES,
         Some("no-more") => 0,
-        _ => *usual,
+        _ => usual,
     }
 }
 
@@ -128,11 +133,11 @@ mod tests {
 
     #[test]
     fn lengths() {
-        let mut n = LINES;
-        assert_eq!((length("show ip bgp", &mut n), length("show ip bgp | no-more", &mut n)), (50, 0));
-        assert_eq!((length("term len 20", &mut n), n), (19, 19));
-        assert_eq!(length("do terminal length 0", &mut n), 0);
-        assert_eq!((length("show ip bgp | include x | more", &mut n), n), (50, 0));
-        assert_eq!((length("terminal no length", &mut n), n), (50, 50));
+        assert_eq!((length("show ip bgp", LINES), length("show ip bgp | no-more", LINES)), (50, 0));
+        assert_eq!((length("show ip bgp | include x | more", 0), length("show ip bgp", 0)), (50, 0));
+        for (l, lines) in [("terminal length 20", Some(19)), ("terminal length 0", Some(0)), ("terminal no length", None), ("no terminal paginate", Some(0)), ("terminal paginate", None), ("terminal length 4294967295", Some(4294967294))] {
+            assert_eq!(setting(l), Some(lines), "{l}");
+        }
+        assert_eq!(setting("show history"), None);
     }
 }

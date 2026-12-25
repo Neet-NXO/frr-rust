@@ -11,7 +11,7 @@ workspace = true
 
 [dependencies]
 sys = { path = "../sys" }
-nix = { version = "0.32", features = ["process", "sched", "signal", "user"] }
+nix = { version = "0.32", features = ["net", "process", "sched", "signal", "user"] }
 rustix = { version = "1", features = ["fs", "net", "process", "stdio", "system", "termios", "thread", "time"] }
 getrandom = "0.4"
 constant_time_eq = "0.6"
@@ -48,6 +48,7 @@ mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 testnet = { path = "../testnet" }
+rustix = { version = "1", features = ["pty"] }
 tokio = { version = "1", features = ["rt"] }
 
 [[bin]]
@@ -56,7 +57,7 @@ path = "src/bin/frr.rs"
 
 [[bin]]
 name = "vtysh"
-path = "src/bin/vtysh.rs"
+path = "src/bin/vtysh/main.rs"
 
 [[test]]
 name = "processes"
