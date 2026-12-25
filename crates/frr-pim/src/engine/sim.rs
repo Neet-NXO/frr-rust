@@ -611,7 +611,8 @@ mod new_processes {
         ($every:literal: $($t:ident)*) => { $(#[test] fn $t() { check(stringify!($t), super::$t, $every) })* };
     }
     tests!(1: neighbors_and_dr sparse_mode_with_rp_in_every_place source_before_member member_of_a_known_source
-        a_source_with_members_beside_it_stops stay_on_the_rp_tree ssm assert_on_a_lan prune_is_overridden prune_from_the_rp_tree_is_overridden
+        a_source_with_members_beside_it_stops stay_on_the_rp_tree ssm assert_on_a_lan
+        no_assert_without_a_route assert_between_the_trees prune_is_overridden prune_from_the_rp_tree_is_overridden
         reroute_and_neighbor_loss exclude_a_source igmp_v2_and_queriers igmp_v3_sources igmp_configuration
         bootstrap bootstrap_for_a_late_router auto_rp msdp_between_domains msdp_mesh_group dense_mode
         dense_mode_on_a_lan dense_mode_in_a_ring static_entries routes_for_multicast_only traceroute vxlan_tunnels
@@ -853,6 +854,42 @@ fn assert_on_a_lan() {
     n.reroute();
     n.run(5000);
     n.stream(1, s, g, 5).iter().for_each(|x| expect(x, &[3, 4, 5]));
+}
+
+/// One who knows no way to the source forwards nothing, so nobody may take it for the best.
+#[test]
+fn no_assert_without_a_route() {
+    let mut n = Net::new(&[&[1, 3], &[1, 3], &[3, 4], &[3, 5]], dense);
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.members(5, g, Member::Include);
+    n.stream(1, s, g, 20);
+    n.r[2].e.route(s, Route::default());
+    n.r[2].e.settle();
+    n.stream(1, s, g, 400).iter().for_each(|x| expect(x, &[3, 5]));
+}
+
+/// The RP forwards to the members on the LAN what the other router does, too, as R3 has joined it
+/// over the shortest path. That R3 has pruned it from the RP tree is not for the members.
+#[test]
+fn assert_between_the_trees() {
+    let mut n = Net::new(&[&[1, 3], &[1, 3], &[3, 4], &[3, 5]], rp(1));
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.members(3, g, Member::Include);
+    n.members(5, g, Member::Include);
+    n.stream(1, s, g, 60);
+    // The Asserts are over.
+    for r in &mut n.r {
+        let e = r.e.groups.get_mut(&g).unwrap();
+        e.star.iter_mut().for_each(|x| x.e.asserts.clear());
+        e.sources.values_mut().for_each(|x| x.e.asserts.clear());
+        r.e.touch_star(g);
+        r.e.touch(s, g);
+        r.e.settle();
+    }
+    n.run(5000);
+    n.stream(1, s, g, 400)[1..].iter().for_each(|x| expect(x, &[3, 5]));
 }
 
 #[test]
