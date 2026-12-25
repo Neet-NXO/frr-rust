@@ -2680,3 +2680,36 @@ fn others_may_replace_our_routes() {
     conf(&h, "no allow-external-route-update");
     eventually("ours again", || route().contains("10.0.1.2"));
 }
+
+/// A process of MLAG that starts again may get to know its ports before its configuration,
+/// so it asks for them later. Nothing has changed until then.
+#[test]
+fn mlag_answers_whoever_asks() {
+    if !isolate() {
+        return;
+    }
+    ip("link add peer0 type veth peer name other");
+    let (_z, h) = start();
+    let begin = || {
+        let (tx, rx) = channel();
+        let c = connect(&h, Proto::Mlag, Box::new(move |e| drop(tx.send(e))));
+        c.subscribe(Subscription { mlag: true, ..Default::default() }).unwrap();
+        (c, rx)
+    };
+    let ports = |what: &str, rx: &Receiver<RibEvent>| {
+        eventually(what, || rx.try_iter().any(|e| matches!(e, RibEvent::MlagPorts(p) if p.peer_link.is_some())));
+    };
+    let ask = MlagSetup { ask: true, peer_link: "peer0".into(), ..Default::default() };
+    let setup = MlagSetup { ask: false, ..ask.clone() };
+    let (c, rx) = begin();
+    c.set_mlag(Some(ask.clone())).unwrap();
+    ports("asked", &rx);
+    c.set_mlag(Some(setup)).unwrap();
+    c.hold_routes(Duration::from_secs(60)).unwrap();
+    drop(c);
+
+    let (c, rx) = begin();
+    ports("the next one, not asked", &rx);
+    c.set_mlag(Some(ask)).unwrap();
+    ports("the next one, asked", &rx);
+}

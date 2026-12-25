@@ -143,6 +143,9 @@ impl Server {
     pub(super) fn mlag_setup(&mut self, s: Option<MlagSetup>, release: bool) {
         self.net_dirty = true;
         if s.as_ref().is_some_and(|s| s.ask) && self.mlag.setup.as_ref().is_some_and(|s| !s.ask) {
+            // A new process asks, whose predecessor has left this setup. What it was told when
+            // it connected may have come before its configuration.
+            self.mlag.told = None;
             return;
         }
         if s.is_none() {
