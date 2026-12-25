@@ -36,7 +36,7 @@ impl Engine {
             now, ops, mtrace_last, links, vifs, routes, imported, fixed, paths, rps, bsr, autorp, msdp, vxlan, mlag, groups,
             // It has them, or finds them out from the rest.
             v6: _, io: _, conf: _, if_conf: _, filters: _, rng: _, dr_set: _, pim_set: _, dense_set: _, mrib_gateways: _,
-            heap: _, heap_limit: _, hold: _,
+            heap: _, heap_limit: _, hold: _, registered: _,
             // Empty when all is settled.
             dirty: _, routes_changed: _, all_changed: _, rps_changed: _, out: _, proxy_dirty: _, last_error: _,
         } = self;

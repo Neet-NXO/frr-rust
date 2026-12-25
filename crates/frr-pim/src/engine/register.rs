@@ -3,9 +3,13 @@
 
 use super::*;
 use rib_api::Prefix;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 const BORDER: u32 = 1 << 31;
 const NULL: u32 = 1 << 30;
+/// More than can be on their way to the RP and back.
+const REMEMBERED: usize = 1024;
 
 impl Engine {
     /// A routable address of ours for unicast messages, best on this interface.
@@ -31,7 +35,25 @@ impl Engine {
     }
 
     pub(super) fn send_register(&mut self, s: IpAddr, g: IpAddr, packet: &[u8]) {
-        self.register(s, g, 0, packet);
+        if !self.comes_back(packet) {
+            self.register(s, g, 0, packet);
+        }
+    }
+    /// The RP can send what we register back to the link of the source, if a router there does not
+    /// know yet that the source is on it, or makes a pause. Not once more, or each packet goes round
+    /// until its TTL is used up.
+    fn comes_back(&mut self, packet: &[u8]) -> bool {
+        // With the TTL the checksum changes.
+        let (ttl, rest) = if packet[0] >> 4 == 6 { (7, 8) } else { (8, 12) };
+        let mut h = DefaultHasher::new();
+        (&packet[..ttl], &packet[rest..]).hash(&mut h);
+        let (id, ttl) = (h.finish(), packet[ttl]);
+        let back = self.registered.iter().any(|x| x.0 == id && x.1 > ttl);
+        if !back {
+            self.registered.truncate(REMEMBERED - 1);
+            self.registered.push_front((id, ttl));
+        }
+        back
     }
     pub(super) fn send_null_register(&mut self, s: IpAddr, g: IpAddr) {
         self.register(s, g, NULL, &pim::null_packet(s, g));

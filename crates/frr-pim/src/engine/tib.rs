@@ -811,7 +811,7 @@ impl Engine {
             }
             let Some(s) = s else { continue };
             let x = self.find_mut(s, g).expect("listed");
-            let dense = x.dm.as_mut().filter(|d| soon(d.join_at)).and_then(|d| {
+            let dense = x.dm.as_mut().filter(|d| d.to.is_some() && soon(d.join_at)).and_then(|d| {
                 d.join_at = 0;
                 d.to
             });
@@ -848,7 +848,7 @@ impl Engine {
             x.kat = now + life;
             self.touch(s, g);
         } else if x.idle != 0 {
-            x.idle = now + life;
+            x.idle = x.idle.max(now + life);
         }
         if dense {
             self.dense_active(s, g);

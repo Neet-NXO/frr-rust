@@ -1,6 +1,7 @@
 //! Dense mode (RFC 3973): packets go everywhere, and who does not want them
 //! says so. For groups without an RP on interfaces that allow it.
 
+use super::jp::holdtime;
 use super::*;
 use crate::wire::pim::{JoinPrune, StateRefresh};
 
@@ -32,7 +33,7 @@ pub struct Dense {
     /// No other Prune before this.
     pub prune_at: Ms,
     prune_gap: Ms,
-    /// To object to a Prune of somebody else.
+    /// To object to a Prune of somebody else. The highest time: as soon as the way is known.
     pub(super) join_at: Ms,
     /// We are next to the source and send State Refreshes.
     pub refresh_at: Ms,
@@ -103,9 +104,16 @@ impl Engine {
         };
         let mut graft = false;
         if d.to != up {
-            // Whatever the old one knew, the new one does not.
-            graft = d.to.is_some() && up.is_some() && olist != 0;
-            d = Box::new(Dense { to: up, refresh_at: d.refresh_at, ..Dense::default() });
+            // Whatever the old one knew, the new one does not. It may have a Prune of ours from
+            // before, also if there was no way for some time.
+            graft = (d.to.is_some() || d.state == DenseState::Pruned) && up.is_some() && olist != 0;
+            let state = if up.is_none() { DenseState::Pruned } else { DenseState::Forwarding };
+            let join_at = match (d.to, d.join_at) {
+                (None, Ms::MAX) => now,
+                (None, t) => t,
+                _ => 0,
+            };
+            d = Box::new(Dense { state, to: up, refresh_at: d.refresh_at, join_at, ..Dense::default() });
         }
         if let Some(to) = up.filter(|_| !gone) {
             let prune = olist == 0 && d.state != DenseState::Pruned;
@@ -113,7 +121,7 @@ impl Engine {
             if prune {
                 (d.state, d.graft_at, d.join_at, d.prune_at, d.prune_gap) = (DenseState::Pruned, 0, 0, now + PRUNE_FIRST, PRUNE_FIRST);
                 self.find_mut(s, g).expect("exists").poll_at = now + PRUNE_FIRST;
-                self.send_jp(to, Some(s), g, false);
+                self.dense_send_prune(to, s, g);
             } else if graft {
                 (d.state, d.graft_at) = (DenseState::AckPending, now + GRAFT_RETRY);
             }
@@ -128,6 +136,17 @@ impl Engine {
         } else {
             self.arm(Some(s), g);
         }
+    }
+
+    /// For as long as a Prune of ours holds on `v`, only we can take it back.
+    fn dense_life(&self, v: u8) -> Ms {
+        self.conf.keep_alive.max(holdtime(self.join_period(v))) as Ms * 1000
+    }
+    fn dense_send_prune(&mut self, to: (u8, IpAddr), s: IpAddr, g: IpAddr) {
+        let until = self.now + self.dense_life(to.0);
+        let x = self.find_mut(s, g).expect("exists");
+        x.idle = x.idle.max(until);
+        self.send_jp(to, Some(s), g, false);
     }
 
     fn send_graft(&mut self, to: (u8, IpAddr), s: IpAddr, g: IpAddr) {
@@ -192,7 +211,7 @@ impl Engine {
     pub(super) fn dense_overheard(&mut self, to: (u8, IpAddr), s: IpAddr, g: IpAddr, join: bool) {
         let soon = self.now + self.t_override(to.0);
         let Some(x) = self.find_mut(s, g) else { return };
-        let Some(d) = x.dm.as_mut().filter(|d| d.to == Some(to) && x.olist != 0) else { return };
+        let Some(d) = x.dm.as_mut().filter(|d| d.to.is_none_or(|t| t == to) && x.olist != 0) else { return };
         d.join_at = match (join, d.join_at) {
             (true, _) => 0,
             (false, 0) => soon,
@@ -236,7 +255,8 @@ impl Engine {
             }
         }
         if due(d.join_at) {
-            get(self, &|d| d.join_at = 0);
+            // It cannot be told before the way is known.
+            get(self, &|d| d.join_at = if d.to.is_some() { 0 } else { Ms::MAX });
             if let Some(to) = d.to {
                 self.send_jp(to, Some(s), g, true);
             }
@@ -263,7 +283,7 @@ impl Engine {
             d.prune_gap = (d.prune_gap * 2).min(PRUNE_AGAIN);
             d.prune_at = now + d.prune_gap;
             x.poll_at = x.poll_at.min(d.prune_at);
-            self.send_jp(to, Some(s), g, false);
+            self.dense_send_prune(to, s, g);
         }
     }
 
@@ -293,7 +313,13 @@ impl Engine {
         if self.dense_set & bit(v) == 0 || self.kind_of(g) != Kind::Dense {
             return;
         }
-        let life = self.conf.keep_alive as Ms * 1000;
+        let life = self.dense_life(v);
+        if m.prune_indicator && self.find(s, g).is_none() && self.routable(s, g) && !self.filtered(v, s, g) {
+            // Pruned by somebody, and we did not object. That is made up for as soon as the way is known.
+            let x = self.sg(s, g);
+            (x.idle, x.dm) = (now + life, Some(Box::new(Dense { join_at: Ms::MAX, ..Dense::default() })));
+            return self.touch(s, g);
+        }
         let Some(x) = self.find_mut(s, g) else { return };
         if x.rpf.vif != Some(v) || x.upstream() != Some((v, src)) {
             // It says who forwards here, as an Assert does.
@@ -322,7 +348,7 @@ impl Engine {
             if let Some(d) = &mut x.dm {
                 d.prune_at = now + PRUNE_AGAIN;
             }
-            self.send_jp((v, src), Some(s), g, false);
+            self.dense_send_prune((v, src), s, g);
         }
         self.arm(Some(s), g);
         if m.ttl > 1 {

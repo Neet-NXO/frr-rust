@@ -192,6 +192,7 @@ pub struct Net {
     /// Packets seen on each link, sent there by routers.
     seen: BTreeMap<(usize, IpAddr, IpAddr), u32>,
     pub messages: u32,
+    packets: u16,
     /// Routers 0 and 1 are an MLAG pair.
     pair: bool,
     pause: Option<Pause>,
@@ -209,10 +210,11 @@ struct Pause {
     later: Vec<(Sock, Event)>,
 }
 
-/// In the order in which they are read, one to its end before the next: the kernel's one, with
-/// IGMP, and that of PIM.
+/// In the order in which they are read, one to its end before the next: what the RIB has said, the
+/// kernel's socket, with IGMP, and that of PIM.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Sock {
+    Rib,
     Kernel,
     Pim,
     Other,
@@ -231,6 +233,9 @@ thread_local! {
 }
 
 const LO: u32 = 1000;
+/// The header is all that matters.
+type Packet = [u8; 20];
+const TTL: usize = 8;
 
 impl Net {
     fn addr(l: u32, r: usize) -> IpAddr {
@@ -240,7 +245,7 @@ impl Net {
     /// `at[r]`: the links router `r` is on.
     pub fn new(at: &[&[u32]], conf: impl Fn(&mut Engine)) -> Net {
         SENT.with(|s| s.borrow_mut().clear());
-        let mut n = Net { now: 1000, r: vec![], links: 0, down: HashSet::new(), seen: BTreeMap::new(), messages: 0, pair: false, pause: None };
+        let mut n = Net { now: 1000, r: vec![], links: 0, down: HashSet::new(), seen: BTreeMap::new(), messages: 0, packets: 0, pair: false, pause: None };
         for (r, links) in at.iter().enumerate() {
             let k = Rc::new(RefCell::new(Kernel::default()));
             let mut e = Engine::new(false, 77 + r as u64 * 1_000_003, Box::new(Hands(k.clone())), Box::new(NoFilters));
@@ -378,9 +383,11 @@ impl Net {
                         }
                         Wire::Data(_, d) => {
                             // Streams have no messages.
-                            let (a, b) = d.split_at(d.len() / 2);
-                            self.r[x].e.msdp_data(me, a);
-                            self.r[x].e.msdp_data(me, b);
+                            self.tell(x, Sock::Other, move |e| {
+                                let (a, b) = d.split_at(d.len() / 2);
+                                e.msdp_data(me, a);
+                                e.msdp_data(me, b);
+                            });
                         }
                         Wire::Close(_) => self.r[x].e.msdp_closed(me, "closed"),
                     }
@@ -428,14 +435,22 @@ impl Net {
         let d = data.to_vec();
         self.tell(x, Sock::Pim, move |e| e.pim_packet(i, to.src, to.dst, &d));
         if data[0] & 15 == pim::REGISTER && data[4] & 0x40 == 0 {
-            let (s, g) = pim::inner_header(&data[8..]).unwrap();
-            self.forward(x, REG_VIF, s, g, 16);
+            self.forward(x, REG_VIF, data[8..].try_into().unwrap());
         }
     }
 
+    fn packet(&mut self, s: IpAddr, g: IpAddr) -> Packet {
+        self.packets += 1;
+        let mut p: Packet = pim::null_packet(s, g).try_into().unwrap();
+        p[4..6].copy_from_slice(&self.packets.to_be_bytes());
+        p[TTL] = 16;
+        p
+    }
+
     /// A packet comes in, as in the kernel's `ip_mr_forward`.
-    fn forward(&mut self, r: usize, vif: u8, s: IpAddr, g: IpAddr, ttl: u8) {
-        assert!(ttl > 0, "forwarding loop");
+    fn forward(&mut self, r: usize, vif: u8, p: Packet) {
+        let (s, g) = pim::inner_header(&p).unwrap();
+        assert!(p[TTL] > 0, "forwarding loop");
         let any = ip("0.0.0.0");
         let find = |k: &Kernel| {
             let star = || k.mfc.get(&(any, g)).filter(|m| m.oifs & bit(vif) != 0).map(|_| (any, g));
@@ -467,24 +482,26 @@ impl Net {
             }
             return;
         }
+        let mut sent = p;
+        sent[TTL] -= 1;
         for o in vifs(oifs & !bit(vif)) {
             if o == REG_VIF {
-                self.tell(r, Sock::Kernel, move |e| e.whole_packet(&pim::null_packet(s, g)));
+                self.tell(r, Sock::Kernel, move |e| e.whole_packet(&p));
                 continue;
             }
             let l = k.borrow().vifs[&o];
             if l != LO && !self.down.contains(&(l as usize)) {
                 *self.seen.entry((l as usize, s, g)).or_default() += 1;
-                self.arrive(l, Some(r), s, g, ttl - 1);
+                self.arrive(l, Some(r), sent);
             }
         }
     }
 
-    fn arrive(&mut self, l: u32, from: Option<usize>, s: IpAddr, g: IpAddr, ttl: u8) {
+    fn arrive(&mut self, l: u32, from: Option<usize>, p: Packet) {
         for x in self.on(l).into_iter().filter(|x| Some(*x) != from) {
             let v = self.r[x].k.borrow().vifs.iter().find(|v| *v.1 == l).map(|v| *v.0);
             if let Some(v) = v {
-                self.forward(x, v, s, g, ttl);
+                self.forward(x, v, p);
             }
         }
     }
@@ -545,7 +562,8 @@ impl Net {
     /// A host sends one packet. Returns how often it was forwarded to each link.
     pub fn data(&mut self, l: u32, s: IpAddr, g: IpAddr) -> BTreeMap<usize, u32> {
         self.seen.clear();
-        self.arrive(l, None, s, g, 16);
+        let p = self.packet(s, g);
+        self.arrive(l, None, p);
         self.exchange();
         self.seen.iter().filter(|x| x.0 .1 == s && x.0 .2 == g).map(|(k, n)| (k.0, *n)).collect()
     }
@@ -595,11 +613,11 @@ impl Net {
     fn reroute(&mut self) {
         for r in 0..self.r.len() {
             let t: Vec<IpAddr> = self.r[r].k.borrow().tracked.iter().copied().collect();
-            for a in t {
-                let x = self.route(r, a);
-                self.r[r].e.route(a, x);
-            }
-            self.r[r].e.settle();
+            let l: Vec<(IpAddr, Route)> = t.into_iter().map(|a| (a, self.route(r, a))).collect();
+            self.tell(r, Sock::Rib, move |e| {
+                l.into_iter().for_each(|(a, x)| e.route(a, x));
+                e.settle();
+            });
         }
     }
     /// Shown only when a test fails.
@@ -944,6 +962,21 @@ fn a_source_on_the_way_to_the_rp() {
     smooth(&got, 5);
 }
 
+/// A source begins on a link whose router gets the group over it as well, from the RP. That one
+/// makes a pause and cannot stop to send the packets back. They are not registered again.
+#[test]
+fn registers_do_not_go_round() {
+    let mut n = Net::new(&[&[1, 2], &[1, 3]], rp(0));
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.members(3, g, Member::Include);
+    n.run(5000);
+    n.pause(0, 3000, true);
+    let got = n.stream(1, s, g, 20);
+    assert!(got[..3].iter().all(|x| x[&1] == 1 && x[&3] == 2), "{got:?}");
+    got[4..].iter().for_each(|x| expect(x, &[3]));
+}
+
 /// Source and member are at the same router. When the source stops, the RP remembers it for
 /// longer than that router does, and wants to join.
 #[test]
@@ -1049,6 +1082,24 @@ fn assert_on_a_lan() {
     n.stream(1, s, g, 5).iter().for_each(|x| expect(x, &[3, 4, 5]));
 }
 
+/// The winner of an Assert has to repeat it in time, also if it makes a pause then.
+#[test]
+fn assert_and_a_pause() {
+    for at in 170..185 {
+        let mut n = Net::new(&[&[1, 3], &[1, 3], &[3, 4], &[3, 5]], |_| ());
+        n.run(10_000);
+        let (s, g) = (ip("10.0.1.100"), ip("232.1.1.1"));
+        n.member(2, 4, Some(s), g, Member::Include);
+        n.member(3, 5, Some(s), g, Member::Include);
+        n.route_over(2, s, 3, 0);
+        n.route_over(3, s, 3, 1);
+        n.run(100);
+        n.stream(1, s, g, at);
+        n.pause(1, 4500, at % 2 == 0);
+        n.stream(1, s, g, 20).iter().for_each(|x| expect(x, &[3, 4, 5]));
+    }
+}
+
 /// One who knows no way to the source forwards nothing, so nobody may take it for the best.
 #[test]
 fn no_assert_without_a_route() {
@@ -1062,9 +1113,10 @@ fn no_assert_without_a_route() {
     n.stream(1, s, g, 400).iter().for_each(|x| expect(x, &[3, 5]));
 
     // The same for a group, whose RP is unknown to the designated router of LAN 3, and for SSM.
-    // R2 and R3 have made R0 and R1 forward to it.
+    // R2 and R3 have made R0 and R1 forward to it. The source is beside the RP.
+    let s = ip("10.0.6.100");
     for (g, of) in [(g, Net::addr(LO, 5)), (ip("232.1.1.1"), s)] {
-        let mut n = Net::new(&[&[1, 3], &[1, 3], &[3, 4], &[3, 5], &[3], &[1]], |e| {
+        let mut n = Net::new(&[&[1, 3], &[1, 3], &[3, 4], &[3, 5], &[3], &[1], &[1, 6]], |e| {
             rp(5)(e);
             e.conf.spt = Spt::Never;
         });
@@ -1076,7 +1128,7 @@ fn no_assert_without_a_route() {
         n.r[4].e.route(of, Route::default());
         n.r[4].e.settle();
         n.run(5000);
-        n.stream(1, s, g, 200)[1..].iter().for_each(|x| expect(x, &[3, 4, 5]));
+        n.stream(6, s, g, 200)[1..].iter().for_each(|x| expect(x, &[1, 3, 4, 5]));
     }
 }
 
@@ -1144,7 +1196,8 @@ fn prune_from_the_rp_tree_is_overridden() {
     n.stream(1, s, g, 10).iter().for_each(|x| expect(x, &[2, 3, 4]));
 }
 
-/// While a router makes a pause somebody else prunes what it wants. Its objection comes in time.
+/// While a router makes a pause, or just before, somebody else prunes what it wants. Its objection
+/// comes in time.
 #[test]
 fn prune_is_overridden_after_a_pause() {
     for (seed, spt) in (0..20).flat_map(|x| [(x, Spt::Immediate), (x, Spt::Never)]) {
@@ -1158,7 +1211,12 @@ fn prune_is_overridden_after_a_pause() {
         n.members(4, g, Member::Include);
         n.stream(1, s, g, 40);
         n.r[1].e.rng = proto_rt::Rng::new(seed);
-        n.pause(1, 2500, seed % 2 == 0);
+        let before = seed % 4 < 2;
+        if before {
+            n.members(4, g, Member::None);
+            n.run(50);
+        }
+        n.pause(1, if before { 4500 } else { 2500 }, seed % 2 == 0);
         n.members(4, g, Member::None);
         for _ in 0..100 {
             expect(&n.data(1, s, g), &[2, 3]);
@@ -1724,6 +1782,73 @@ fn dense_mode_on_a_lan() {
     smooth(&l[5..], 4);
 }
 
+/// A router prunes a new source before another one on the link has been told the way to it,
+/// perhaps as that one makes a pause.
+#[test]
+fn dense_mode_with_a_quick_prune() {
+    for (secs, fails) in [(0, false), (2, false), (2, true)] {
+        let mut n = Net::new(&[&[1, 2], &[2, 3], &[2, 4]], dense);
+        n.run(10_000);
+        let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+        n.members(3, g, Member::Include);
+        if secs > 0 {
+            n.pause(1, secs * 1000 - 500, fails);
+        }
+        n.stream(1, s, g, 20)[secs as usize + 1..].iter().for_each(|x| expect(x, &[2, 3]));
+    }
+}
+
+/// A link that has been down for some minutes: a router prunes what it knows from the time before,
+/// then has a member.
+#[test]
+fn dense_mode_after_an_outage() {
+    for (keep_alive, secs, then) in [(210, 140, 50), (210, 180, 100), (31, 0, 75)] {
+        let mut n = Net::new(LINE, |e| {
+            dense(e);
+            e.conf.keep_alive = keep_alive;
+        });
+        n.run(10_000);
+        let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+        n.stream(1, s, g, 100);
+        n.set_link(3, false);
+        n.stream(1, s, g, secs);
+        n.set_link(3, true);
+        n.stream(1, s, g, then);
+        n.members(4, g, Member::Include);
+        n.stream(1, s, g, 10)[1..].iter().for_each(|x| expect(x, &[2, 3, 4]));
+    }
+}
+
+/// A router has its first member at a time when there is no way to the source.
+#[test]
+fn dense_mode_without_a_route() {
+    let mut n = Net::new(LINE, dense);
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.stream(1, s, g, 10);
+    n.r[2].e.route(s, Route::default());
+    n.members(4, g, Member::Include);
+    n.stream(1, s, g, 2);
+    let back = n.route(2, s);
+    n.r[2].e.route(s, back);
+    n.r[2].e.settle();
+    n.stream(1, s, g, 10)[1..].iter().for_each(|x| expect(x, &[2, 3, 4]));
+}
+
+/// A router has a member, but knows nothing of a source that was pruned some time ago: by itself, or by
+/// another one on the link.
+#[test]
+fn dense_mode_with_a_forgotten_source() {
+    let mut n = Net::new(&[&[1, 2], &[2, 3], &[2, 4]], dense);
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.stream(1, s, g, 20);
+    n.r[1].e.clear();
+    n.members(3, g, Member::Include);
+    // The next State Refresh tells it.
+    n.stream(1, s, g, 100)[70..].iter().for_each(|x| expect(x, &[2, 3]));
+}
+
 /// Packets go round a ring in both directions.
 #[test]
 fn dense_mode_in_a_ring() {
@@ -1930,7 +2055,8 @@ fn vxlan_tunnels() {
     assert!(n.r[0].e.find(vtep(0), g).is_some() && n.r[1].e.find(vtep(0), g).is_some());
     let v = n.r[0].k.borrow().vifs.iter().find(|v| *v.1 == LO).map(|v| *v.0).unwrap();
     n.seen.clear();
-    n.forward(0, v, vtep(0), g, 16);
+    let p = n.packet(vtep(0), g);
+    n.forward(0, v, p);
     // The sender does not get its own packets back.
     assert_eq!(n.seen.iter().map(|k| (k.0 .0, *k.1)).collect::<Vec<_>>(), [(2, 1), (3, 1), (500, 1)]);
     for r in [0, 2] {

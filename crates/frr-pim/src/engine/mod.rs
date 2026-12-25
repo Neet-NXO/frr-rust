@@ -53,7 +53,7 @@ pub use vxlan::Tunnel;
 use crate::wire::{self, pim};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Milliseconds since some moment before the engine was made. 0 means "not running"
@@ -335,6 +335,8 @@ pub struct Engine {
     mrib_gateways: BTreeSet<IpAddr>,
     /// The last traceroute query.
     mtrace_last: Option<(IpAddr, u32)>,
+    /// What was registered last: a hash without the TTL, and the TTL.
+    registered: VecDeque<(u64, u8)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -384,6 +386,7 @@ impl Engine {
             paths: BTreeMap::new(),
             mrib_gateways: BTreeSet::new(),
             mtrace_last: None,
+            registered: VecDeque::new(),
         }
     }
 
