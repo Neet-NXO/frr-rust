@@ -146,9 +146,13 @@ impl Engine {
         self.groups.get_mut(&(k.0.clone(), k.1)).map(|g| &mut g.routers[k.2 as usize])
     }
 
+    pub(crate) fn see(&mut self, ifaces: &Ifaces) {
+        self.ifaces = Ifaces { ifs: ifaces.ifs.clone(), vrfs: BTreeMap::new() };
+    }
+
     /// Bring everything in line with configuration and interfaces.
     pub fn refresh(&mut self, conf: &Config, ifaces: &Ifaces, now: Instant) {
-        self.ifaces = Ifaces { ifs: ifaces.ifs.clone(), vrfs: BTreeMap::new() };
+        self.see(ifaces);
         let mut want: BTreeMap<GroupKey, (Group, bool)> = BTreeMap::new();
         for (name, (_, groups)) in &conf.ifs {
             want.extend(groups.iter().map(|(v, g)| ((name.clone(), *v), (g.clone(), false))));
@@ -186,7 +190,7 @@ impl Engine {
         self.groups.values().flat_map(|g| [of(g, false), of(g, true)]).flatten().collect()
     }
 
-    /// The first call of a new process that goes on with `groups`. `refresh` is to follow.
+    /// A new process goes on with `groups`.
     pub(crate) fn adopt(&mut self, groups: BTreeMap<GroupKey, Virtual>, timers: Timers<Timer>) {
         (self.groups, self.timers) = (groups, timers);
         self.joined = self.listening();

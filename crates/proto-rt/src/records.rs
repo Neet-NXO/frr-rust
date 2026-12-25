@@ -1,8 +1,9 @@
 //! For tests of what an instance hands over to a new process: [`module_api::handover`].
 
 use module_api::handover::{pair, In, Out};
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
-use std::fmt::Debug;
+use std::fmt::{self, Debug};
 use std::os::fd::BorrowedFd;
 
 /// Kind, value and number of descriptors.
@@ -13,7 +14,7 @@ pub fn records<E: Debug>(write: impl FnOnce(&mut Out) -> Result<(), E>) -> Recor
     let mut all = vec![];
     let mut i = handed(write);
     while let Some(r) = i.next().unwrap() {
-        all.push((r.kind().to_string(), r.get().unwrap(), r.fds.len()));
+        all.push((r.kind().to_string(), r.get::<Any>().unwrap().0, r.fds.len()));
     }
     all
 }
@@ -53,5 +54,61 @@ fn within(a: &Value, b: &Value) -> bool {
         (Value::Object(a), Value::Object(b)) => a.iter().all(|(k, v)| b.get(k).is_some_and(|w| within(v, w))),
         (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(v, w)| within(v, w)),
         _ => a == b,
+    }
+}
+
+/// With byte strings as lists.
+struct Any(Value);
+
+impl<'a> Deserialize<'a> for Any {
+    fn deserialize<D: Deserializer<'a>>(d: D) -> Result<Any, D::Error> {
+        d.deserialize_any(Anything)
+    }
+}
+
+struct Anything;
+
+impl<'a> Visitor<'a> for Anything {
+    type Value = Any;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a value")
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Any, E> {
+        Ok(Any(v.into()))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Any, E> {
+        Ok(Any(v.into()))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Any, E> {
+        Ok(Any(v.into()))
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Any, E> {
+        Ok(Any(v.into()))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Any, E> {
+        Ok(Any(v.into()))
+    }
+    fn visit_bytes<E>(self, v: &[u8]) -> Result<Any, E> {
+        Ok(Any(v.into()))
+    }
+    fn visit_unit<E>(self) -> Result<Any, E> {
+        Ok(Any(Value::Null))
+    }
+    fn visit_none<E>(self) -> Result<Any, E> {
+        Ok(Any(Value::Null))
+    }
+    fn visit_seq<A: SeqAccess<'a>>(self, mut a: A) -> Result<Any, A::Error> {
+        let mut v = vec![];
+        while let Some(Any(x)) = a.next_element()? {
+            v.push(x);
+        }
+        Ok(Any(v.into()))
+    }
+    fn visit_map<A: MapAccess<'a>>(self, mut a: A) -> Result<Any, A::Error> {
+        let mut m = serde_json::Map::new();
+        while let Some((k, Any(x))) = a.next_entry()? {
+            m.insert(k, x);
+        }
+        Ok(Any(m.into()))
     }
 }

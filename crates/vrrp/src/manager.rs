@@ -17,6 +17,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const BURST: usize = 256;
+/// Not one of those that the event loop uses.
+const SYNC: u64 = 1 << 32;
 const DEBUGS: [&str; 7] = ["protocol", "autoconfigure", "packets", "sockets", "ndisc", "arp", "zebra"];
 
 pub struct Manager {
@@ -26,7 +28,8 @@ pub struct Manager {
     rib: Arc<dyn RibClient>,
     /// IPv4 and IPv6; opened when needed.
     socks: [Option<Sock>; 2],
-    /// Another process works still, whose place this one will take.
+    /// Another process works still, whose place this one will take, or may have known more of
+    /// the interfaces than this one does so far.
     waits: bool,
     debug: BTreeSet<String>,
     dirty: Option<Instant>,
@@ -170,6 +173,10 @@ impl Protocol for Manager {
     }
 
     fn rib(&mut self, ev: RibEvent, now: Instant) {
+        if let RibEvent::Synced(SYNC) = ev {
+            self.waits = false;
+            return self.apply(now);
+        }
         self.ifaces.update(&ev);
         self.dirty = self.dirty.or(Some(now));
     }
@@ -207,11 +214,11 @@ impl Protocol for Manager {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        self.engine.deadline().into_iter().chain(self.dirty).min()
+        self.engine.deadline().into_iter().chain(self.dirty.filter(|_| !self.waits)).min()
     }
 
     fn tick(&mut self, now: Instant) {
-        if self.dirty.take().is_some() {
+        if !self.waits && self.dirty.take().is_some() {
             self.engine.refresh(&self.conf, &self.ifaces, now);
         }
         self.engine.tick(now);
@@ -303,11 +310,15 @@ impl Protocol for Manager {
     }
 
     fn adopt(&mut self, from: &mut In, _now: Instant) -> Result<(), String> {
-        read(from, &mut self.engine, &mut self.socks).map_err(|e| e.to_string())
+        read(from, &mut self.engine, &mut self.socks).map_err(|e| e.to_string())?;
+        self.engine.see(&self.ifaces);
+        Ok(())
     }
 
     fn go(&mut self, now: Instant) {
-        self.waits = false;
-        self.apply(now);
+        if self.rib.sync(SYNC).is_err() {
+            self.waits = false;
+            self.apply(now);
+        }
     }
 }

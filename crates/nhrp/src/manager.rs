@@ -2,8 +2,10 @@
 
 use crate::config::Config;
 use crate::engine::{Engine, Gre, Out, To};
+use crate::handover::{self, Local};
 use crate::net::{prepare, Netlink, Nflog, Tunnels};
 use crate::vici;
+use module_api::handover::{In, Out as ToNext};
 use module_api::{debug, info, warn, CmdError, Command, ConfigLine, Context, Section, Stop};
 use proto_rt::cli::{show, strip};
 use proto_rt::{putln, Handle, Ifaces, Protocol, Watch};
@@ -11,13 +13,15 @@ use rib_api::{NextHop, NextHopGroup, Prefix, Proto, RibClient, RibEvent, RouteAt
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, ToSocketAddrs};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const BURST: usize = 256;
 const DISTANCE: u8 = 10;
+/// Not one of those that the event loop uses.
+const SYNC: u64 = 1 << 32;
 const DEBUGS: [&str; 6] = ["common", "event", "interface", "kernel", "route", "vici"];
 /// Where strongSwan listens; the environment variable FRR_VICI_SOCKET overrides it.
 const VICI: [&str; 2] = ["/var/run/charon.vici", "/var/run/strongswan/charon.vici"];
@@ -101,6 +105,9 @@ pub struct Manager {
     event_text: Vec<u8>,
     debug: BTreeSet<String>,
     dirty: Option<Instant>,
+    /// Another process works still, whose place this one will take, or may have known more of
+    /// the interfaces than this one does so far.
+    waits: bool,
 }
 
 const fn c(s: Section, syntax: &'static str, help: &'static str) -> Command {
@@ -337,6 +344,51 @@ impl Manager {
     }
 }
 
+impl Manager {
+    fn write(&self, to: &mut ToNext) -> io::Result<()> {
+        to.put_with("tunnels", &(), &[self.tunnels.as_fd()])?;
+        to.put_with("netlink", &(), &[self.netlink.as_fd()])?;
+        to.put_with("neighbors", &(), &[self.neighbors.as_fd()])?;
+        for (kind, n) in ["nflog", "multicast nflog"].iter().zip(&self.nflog) {
+            if let Some((group, n)) = n {
+                to.put_with(kind, group, &[n.0.as_fd()])?;
+            }
+        }
+        for (kind, l, partial) in [("vici", &self.vici, &self.vici_reader.0), ("events", &self.events, &self.event_text)] {
+            let fds: Vec<_> = l.sock.iter().map(|s| s.as_fd()).collect();
+            to.put_with(kind, &Local { out: l.out.clone(), partial: partial.clone(), retry: l.retry }, &fds)?;
+        }
+        handover::write(to, &self.engine)
+    }
+
+    fn read(&mut self, from: &mut In, now: Instant) -> io::Result<()> {
+        self.engine.ask = self.conf.event_socket.is_some();
+        handover::read(from, &mut self.engine, &self.conf, now, |mut r| {
+            match r.kind() {
+                "tunnels" => self.tunnels = r.fd()?.into(),
+                "netlink" => self.netlink = r.fd()?.try_into()?,
+                "neighbors" => self.neighbors = r.fd()?.try_into()?,
+                kind @ ("nflog" | "multicast nflog") => {
+                    let i = (kind != "nflog") as usize;
+                    self.nflog[i] = Some((r.get()?, Nflog(r.fd()?.try_into()?)));
+                }
+                kind @ ("vici" | "events") => {
+                    let vici = kind == "vici";
+                    let l: Local = r.get()?;
+                    let link = Link { sock: r.fds.pop().map(UnixStream::from), out: l.out, retry: l.retry };
+                    if vici {
+                        (self.vici, self.vici_reader.0) = (link, l.partial);
+                    } else {
+                        (self.events, self.event_text) = (link, l.partial);
+                    }
+                }
+                _ => r.unknown()?,
+            }
+            Ok(())
+        })
+    }
+}
+
 fn route(batch: &mut RouteBatch, prefix: Prefix, to: Option<To>) {
     let mut limit = None;
     let nh = match to {
@@ -368,6 +420,8 @@ impl Protocol for Manager {
         answer(&mut Engine::default(), &BTreeSet::new(), line, Instant::now())
     }
 
+    /// The sockets of a successor are for the case that there is nothing to take over. Until
+    /// `go`, nobody reads what comes in.
     fn new(ctx: Context, me: Handle<Input>) -> io::Result<Manager> {
         let rib = ctx.connect_rib(Proto::Nhrp, me.rib_sink()).map_err(io::Error::other)?;
         let s = rib_api::Subscription { interfaces: true, redistribute: Proto::ALL.to_vec(), ..Default::default() };
@@ -389,12 +443,17 @@ impl Protocol for Manager {
             event_text: vec![],
             debug: BTreeSet::new(),
             dirty: None,
+            waits: ctx.takes_over(),
         })
     }
 
     fn rib(&mut self, ev: RibEvent, now: Instant) {
         self.ifaces.update(&ev);
         match ev {
+            RibEvent::Synced(SYNC) => {
+                self.waits = false;
+                return self.apply(now);
+            }
             RibEvent::Interface(i) => self.look_at(i.ifindex),
             RibEvent::InterfaceGone { ifindex, .. } => drop(self.gre.remove(&ifindex)),
             RibEvent::Redistribute { vrf, routes } => {
@@ -486,11 +545,11 @@ impl Protocol for Manager {
 
     fn deadline(&self) -> Option<Instant> {
         let retry = |l: &Link| l.retry.filter(|_| l.sock.is_none());
-        self.engine.deadline().into_iter().chain(self.dirty).chain(retry(&self.vici)).chain(retry(&self.events).filter(|_| self.conf.event_socket.is_some())).min()
+        self.engine.deadline().into_iter().chain(self.dirty.filter(|_| !self.waits)).chain(retry(&self.vici)).chain(retry(&self.events).filter(|_| self.conf.event_socket.is_some())).min()
     }
 
     fn tick(&mut self, now: Instant) {
-        if self.dirty.take().is_some() {
+        if !self.waits && self.dirty.take().is_some() {
             self.refresh(now);
         }
         self.connect(now);
@@ -516,6 +575,9 @@ impl Protocol for Manager {
     }
 
     fn apply(&mut self, now: Instant) {
+        if self.waits {
+            return;
+        }
         self.engine.debug.clone_from(&self.debug);
         if self.engine.ask != self.conf.event_socket.is_some() {
             self.engine.ask = !self.engine.ask;
@@ -547,6 +609,27 @@ impl Protocol for Manager {
         if why == Stop::Shutdown {
             self.engine.stop();
             self.act();
+        }
+    }
+
+    const HANDOVER: u32 = 1;
+
+    fn rib_client(&self) -> Option<&dyn RibClient> {
+        Some(&*self.rib)
+    }
+
+    fn export(&mut self, to: &mut ToNext, _now: Instant) -> Result<(), String> {
+        self.write(to).map_err(|e| e.to_string())
+    }
+
+    fn adopt(&mut self, from: &mut In, now: Instant) -> Result<(), String> {
+        self.read(from, now).map_err(|e| e.to_string())
+    }
+
+    fn go(&mut self, now: Instant) {
+        if self.rib.sync(SYNC).is_err() {
+            self.waits = false;
+            self.apply(now);
         }
     }
 }
