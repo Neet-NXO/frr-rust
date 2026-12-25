@@ -232,6 +232,29 @@ fn messages_cut_anywhere() {
     assert_eq!((&v["messageStats"]["updatesRecv"], &v["messageStats"]["notificationsSent"]), (&(one.len() + 1).into(), &0.into()));
 }
 
+/// The same with messages that are longer than what a session reads at once in the beginning.
+#[test]
+fn long_messages_cut() {
+    let mut d = passive(65, 64, "");
+    let mut m = Manual::connect(64, 65, d.port);
+    m.establish(&Open { ext_msg: true, ..Manual::open(64) });
+    let mut routes = 0;
+    for cut in [8191, 8192, 8193, 30_000, 60_000] {
+        let at = Attrs { nexthop: "127.0.0.64".parse().unwrap(), flags: F_NEXTHOP, as_path: aspath::from_seq(&[65001]), ..Default::default() };
+        let k: Vec<Key> = (routes..routes + 15_500).map(|i: u32| Key::V4(((i << 8) | 0x1000_0000).to_be_bytes(), 24)).collect();
+        let mut pk = update::Packed::default();
+        update::build_announce(&at, Family::V4Unicast, EncodeCtx { as4: true, ibgp: false }, wire::MAX_EXT_MSG, false, &k, |k, o| nlri::encode(Family::V4Unicast, k.as_ref(), None, 0, None, o), &mut pk);
+        assert_eq!(pk.messages, 1);
+        m.s.write_all(&pk.data[..cut]).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        d.replace();
+        m.s.write_all(&pk.data[cut..]).unwrap();
+        routes += 15_500;
+        d.wait("show memory", &format!("{routes} prefixes, {routes} paths"));
+    }
+    assert_eq!(d.about(64)["connectionsEstablished"], 1);
+}
+
 /// Read messages for this time, sending KEEPALIVEs. Returns how many UPDATEs there were, and
 /// the longest pause.
 fn listen(m: &mut Manual, time: Duration) -> (usize, Duration) {
@@ -345,6 +368,39 @@ fn a_closed_window() {
         }
     }
     assert!(seen.values().all(|n| *n == 1), "routes come twice");
+    drop(from);
+}
+
+/// A neighbour that begins to read again while nobody writes gets KEEPALIVEs in time.
+#[test]
+fn a_window_opens_again() {
+    let p = port();
+    let mut conf = side(66, 67, p, 65002, " neighbor 127.0.0.67 passive\n neighbor 127.0.0.68 remote-as 65001\n neighbor 127.0.0.68 passive\n");
+    conf += " neighbor 127.0.0.68 timers 0 0\n";
+    let mut d = Node::start("127.0.0.66", p, &conf);
+    let mut m = Manual::connect(67, 66, p);
+    m.establish(&Manual::open(67));
+    let mut from = Manual::connect(68, 66, p);
+    from.establish(&Open { hold: 0, ..Manual::open(68) });
+    // More than the kernel has room for, whatever that is.
+    for i in 0..20 {
+        for n in i * 1000..(i + 1) * 1000 {
+            let mut at = Attrs { nexthop: "127.0.0.68".parse().unwrap(), flags: F_NEXTHOP, as_path: aspath::from_seq(&[65001]), ..Default::default() };
+            at.set_communities((n..n + 900).collect());
+            from.s.write_all(&one(n, Some(&at))).unwrap();
+        }
+        m.s.write_all(&wire::keepalive()).unwrap();
+        d.updates(68, (i + 1) * 1000);
+    }
+    let mut t = None;
+    d.try_replace(|| {
+        std::thread::sleep(Duration::from_millis(500));
+        t = Some(std::thread::spawn(move || listen(&mut m, Duration::from_secs(6)).1));
+        std::thread::sleep(Duration::from_secs(4));
+        Ok(())
+    }).unwrap();
+    let pause = t.unwrap().join().unwrap();
+    assert!(pause < Duration::from_millis(1900), "{pause:?} without a message");
     drop(from);
 }
 
@@ -479,4 +535,48 @@ fn dynamic_neighbours() {
         std::thread::sleep(Duration::from_millis(20));
     }
     d.wait("show bgp summary", "127.0.0.58");
+}
+
+/// Neighbours lose their connection in the middle and come back at once.
+#[test]
+fn neighbours_come_back_meanwhile() {
+    let p = port();
+    let more = " neighbor 127.0.0.71 passive\n timers bgp 1 3\n neighbor D peer-group\n neighbor D remote-as external\n bgp listen range 127.0.0.72/30 peer-group D\n";
+    let mut d = Node::start("127.0.0.70", p, &side(70, 71, p, 65002, more));
+    let all = [71, 72, 73, 74];
+    let connect = |n: u8| {
+        let mut m = Manual::connect(n, 70, p);
+        m.s.write_all(&Manual::open(n).encode()).unwrap();
+        m
+    };
+    let up = |m: &mut Manual, n: u8| {
+        for want in [wire::MSG_OPEN, wire::MSG_KEEPALIVE] {
+            let x = m.msg().unwrap_or_else(|| panic!("{n}: the connection ends"));
+            assert_eq!(x[18], want, "{n}: {x:?}");
+            m.s.write_all(&wire::keepalive()).unwrap();
+        }
+        m.s.write_all(&announce(n as u32 * 10, 10, &format!("127.0.0.{n}"))).unwrap();
+    };
+    let mut now: Vec<Manual> = all.map(connect).into();
+    now.iter_mut().zip(all).for_each(|(m, n)| up(m, n));
+    d.wait("show memory", "40 prefixes, 40 paths");
+    for round in 0..6 {
+        let (old, new) = (now, &mut Vec::new());
+        d.try_replace(|| {
+            // Nobody reads or accepts any more.
+            std::thread::sleep(Duration::from_millis(300));
+            drop(old);
+            new.extend(all.map(connect));
+            if round % 3 == 2 { Err("no".into()) } else { Ok(()) }
+        }).ok();
+        new.iter_mut().zip(all).for_each(|(m, n)| up(m, n));
+        d.wait("show memory", "40 prefixes, 40 paths");
+        std::thread::sleep(Duration::from_millis(200));
+        now = std::mem::take(new);
+        now.iter_mut().zip(all).for_each(|(m, n)| {
+            m.s.write_all(&wire::keepalive()).unwrap();
+            let v = d.about(n);
+            assert_eq!((&v["bgpState"], &v["remoteRouterId"]), (&"Established".into(), &format!("127.0.0.{n}").into()), "round {round}: {v}");
+        });
+    }
 }

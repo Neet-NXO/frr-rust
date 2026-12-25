@@ -175,9 +175,11 @@ pub enum Down {
     Received(Notification),
     /// Sent, and stay down until the user acts.
     Shutdown(Notification),
-    /// Transport failure, hold timer or replaced by a new connection.
+    /// Transport failure, hold timer or [`REPLACED`].
     Lost(&'static str),
 }
+
+pub const REPLACED: &str = "replaced by a new connection";
 
 pub enum Event {
     Established { peer: PeerId, epoch: u32, neg: Box<Negotiated>, local: SocketAddr, remote: SocketAddr, out: Outbox },
@@ -192,6 +194,8 @@ pub enum Event {
     Drained,
     /// Connection from an address inside a listen range.
     Dynamic { inst: Option<String>, addr: IpAddr, reply: tokio::sync::oneshot::Sender<bool> },
+    /// The session of a dynamic neighbour has ended. Gets an answer if it stays nevertheless.
+    Stays { peer: PeerId, epoch: u32, reply: tokio::sync::oneshot::Sender<()> },
     /// `from`: where the previous part of the output ended.
     Command { line: String, from: Option<show::Cursor>, reply: Sender<show::Page> },
     Configure { text: String, reply: Sender<Result<Vec<String>, String>> },
@@ -358,6 +362,8 @@ pub struct Peer {
     pub errors: u64,
     /// BFD session asked for, and whether it was seen up.
     bfd: Option<(bfd_api::SessionKey, bool)>,
+    /// A dynamic neighbour that had no connection when the timer looked last.
+    idle: bool,
 }
 
 impl Peer {
@@ -823,6 +829,11 @@ impl Engine {
             Event::Dynamic { inst, addr, reply } => {
                 let _ = reply.send(self.dynamic(inst, addr));
             }
+            Event::Stays { peer, epoch, reply } => {
+                if self.peers[peer as usize].as_ref().is_some_and(|p| p.epoch == epoch) {
+                    let _ = reply.send(());
+                }
+            }
             Event::Command { line, from, reply } => {
                 let _ = reply.send(self.page(&line, from));
             }
@@ -1254,6 +1265,7 @@ impl Engine {
             warned: false,
             errors: 0,
             bfd: None,
+            idle: false,
         });
         self.start_peer(id);
         Some(id)
@@ -1347,6 +1359,9 @@ impl Engine {
                 None => why.clone(),
             };
             self.down(id, Down::Sent(w));
+            if self.peers[id as usize].is_none() {
+                return; // a dynamic neighbour
+            }
         }
         let why = match &self.peer(id).conf.shutdown {
             Some(m) => Notification::cease(2, m),
@@ -1391,7 +1406,7 @@ impl Engine {
     fn established(&mut self, id: PeerId, epoch: u32, neg: Negotiated, local: SocketAddr, remote: SocketAddr, out: Outbox) {
         let Some(p) = self.peers[id as usize].as_mut() else { return };
         if p.sess.is_some() {
-            self.down(id, Down::Lost("replaced by a new connection"));
+            self.down(id, Down::Lost(REPLACED));
         }
         let p = self.peers[id as usize].as_mut().unwrap();
         p.epoch = epoch;
@@ -1551,7 +1566,7 @@ impl Engine {
         if keep && time > 0 && !self.peer(id).gr_cap.is_empty() {
             self.peer_mut(id).gr_until = Some(Instant::now() + Duration::from_secs(time as u64));
         }
-        if self.peer(id).conf.dynamic && self.peer(id).gr_until.is_none() {
+        if self.peer(id).conf.dynamic && self.peer(id).gr_until.is_none() && !matches!(why, Down::Lost(REPLACED)) {
             // Dynamic neighbours exist only while connected.
             self.bfd_release(id);
             self.purge(id, None, |_| true);
@@ -2634,6 +2649,13 @@ impl Engine {
                     self.remove_peer(id);
                     continue;
                 }
+            }
+            // It has connected, but no session has come of it.
+            let p = self.peer_mut(id);
+            let idle = p.conf.dynamic && p.sess.is_none() && p.gr_until.is_none() && matches!(p.stats.state.load(Relaxed), 0 | 2);
+            if std::mem::replace(&mut p.idle, idle) && idle {
+                self.remove_peer(id);
+                continue;
             }
             for f in FAMILIES {
                 if self.peer(id).llgr[f as usize].is_some_and(|t| t <= now) {

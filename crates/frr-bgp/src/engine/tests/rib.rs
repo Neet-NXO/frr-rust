@@ -443,7 +443,7 @@ fn interfaces_next_hops_and_failover() {
 #[test]
 fn vrf_instances_follow_the_kernel() {
     let m = Arc::new(Mock::default());
-    let mut n = Net::new(Some(m.clone()), "router bgp 65000 vrf RED\n bgp router-id 10.0.0.1\n no bgp ebgp-requires-policy\n neighbor 10.0.0.11 remote-as 65011\n");
+    let mut n = Net::new(Some(m.clone()), "router bgp 65000 vrf RED\n bgp router-id 10.0.0.1\n no bgp ebgp-requires-policy\n neighbor 10.0.0.11 remote-as 65011\n neighbor D peer-group\n neighbor D remote-as external\n bgp listen range 10.0.0.16/28 peer-group D\n");
     assert!(n.started.is_empty(), "waits for the VRF to exist");
     let vrf = |id| RibEvent::Vrf(VrfInfo { id: VrfId(id), name: "RED".into(), table: 100, router_id: None });
     n.e.handle(Event::Rib(vrf(7)));
@@ -451,10 +451,13 @@ fn vrf_instances_follow_the_kernel() {
     n.send(11, P, "");
     nh(&mut n, 7, 11, true, true, 0);
     assert_eq!(m.get(7, P), "10.0.0.11 [20/0]");
+    let (reply, _rx) = tokio::sync::oneshot::channel();
+    n.e.handle(Event::Dynamic { inst: Some("RED".into()), addr: ip(17), reply });
+    n.up_with(17, |o| o.asn = 65017);
     n.e.handle(Event::Rib(RibEvent::VrfGone { id: VrfId(7), name: "RED".into() }));
     n.run();
     assert!(n.started.is_empty());
-    assert_eq!(n.sims[&11].closed.as_ref().unwrap().code, 6);
+    assert!([11, 17].iter().all(|x| n.sims[x].closed.as_ref().unwrap().code == 6));
     n.finish();
 }
 
