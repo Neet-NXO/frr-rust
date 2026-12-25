@@ -1283,10 +1283,14 @@ impl Server {
         if let Some(v) = self.net.addrs.get_mut(&index) {
             v.retain(|o| (o.cidr, o.peer) != (a.cidr, a.peer));
         }
-        let Some(name) = self.net.links.get(&index).map(|l| &l.name) else { return };
+        let Some((name, up)) = self.net.links.get(&index).map(|l| (&l.name, l.up())) else { return };
         let configured = self.conf.ifs.get(name).is_some_and(|c| c.addrs.contains(&a.cidr));
         if let (true, Some(s)) = (configured, self.ifs.get_mut(name)) {
-            if s.applied.contains(&a.cidr) {
+            if !up {
+                // Lost with the link, which newer kernels report down first. To be added again,
+                // even if the link has long been up when we look at all of this.
+                s.applied.remove(&a.cidr);
+            } else if s.applied.contains(&a.cidr) {
                 s.missing.push((a.cidr, now()));
             }
         }
@@ -1550,7 +1554,7 @@ impl Server {
                 if on(&a) || !s.applied.contains(&a) {
                     continue;
                 }
-                // The address goes first, then the link is reported down.
+                // Older kernels: the address goes first, then the link is reported down.
                 let flapped = s.last_down.is_some_and(|d| d >= since);
                 if !l.up() || flapped {
                     // Lost with the link. To be added again.
