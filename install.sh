@@ -1258,14 +1258,15 @@ main() {
 	# Statements of the configuration get here, with passwords.
 	chmod 600 "$LOG"
 	lock
+	WORK=
+	trap at_exit EXIT
+	trap 'exit 1' HUP INT QUIT TERM
 	# The scripts of the packages leave the rest to this one: see packaging/setup.sh.
 	export FRR_UPGRADE=1
 	# Those of a run that was killed.
 	rm -rf /var/cache/frr-rust.??????
 	# Programs may not be started from /tmp everywhere. Only root can read it.
 	WORK=$(mktemp -d /var/cache/frr-rust.XXXXXX)
-	trap at_exit EXIT
-	trap 'exit 1' HUP INT QUIT TERM
 
 	detect_system
 	[ -n "$CHECK" ] || finish_dpkg
