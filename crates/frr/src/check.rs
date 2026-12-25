@@ -136,7 +136,11 @@ fn attempt(modules: Vec<Box<dyn Module>>, base: &str, lines: Vec<ConfigLine>, fi
         host.configure(&tree::numbered(base).0);
         let before = host.running().render();
         let n = lines.len();
-        let (lines, at, skipped) = if file { capabilities::screen_lines(&host.grammar, lines) } else { (lines, (0..n).collect(), Default::default()) };
+        let (mut lines, at, skipped) = if file { capabilities::screen_lines(&host.grammar, lines) } else { (lines, (0..n).collect(), Default::default()) };
+        if file {
+            // As at the start. BGP would look for each of very many rules in the section before.
+            lines.iter_mut().for_each(|l| host.lift(l));
+        }
         let mut problems = host.configure(&lines).errors;
         problems.iter_mut().for_each(|e| *e = (at[e.0], e.1.replace(RESTARTS, "")));
         Outcome { problems, note: note(&skipped, &lines, file), before, after: host.running().render() }
