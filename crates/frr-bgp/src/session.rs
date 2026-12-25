@@ -205,15 +205,12 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                     }
                 }
                 Some(Ctl::Listen { vrf, on }) => {
-                    if vrf.is_none() {
-                        if on && !default {
-                            listeners.remove(&None);
-                        }
-                        default = on;
-                    }
                     // A VRF device can come back under a new index.
-                    if !on || vrf.is_some() {
-                        listeners.remove(&vrf);
+                    if !on || vrf.is_some() || !default {
+                        close_all(listeners.remove(&vrf)).await;
+                    }
+                    if vrf.is_none() {
+                        default = on;
                     }
                     if on && opt.port != 0 && !listeners.contains_key(&vrf) {
                         match listen(&vrf, &opt, &acc_tx) {
@@ -230,7 +227,7 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                         // See `beside`.
                         let vrfs = listeners.keys().any(Option::is_some);
                         if !default && !vrfs {
-                            listeners.remove(&None);
+                            close_all(listeners.remove(&None)).await;
                         } else if let (false, std::collections::hash_map::Entry::Vacant(v)) = (default, listeners.entry(None)) {
                             let six = Options { listen: opt.listen.iter().copied().filter(IpAddr::is_ipv6).collect(), ..opt.clone() };
                             if let (false, Ok(l)) = (six.listen.is_empty() || opt.port == 0, listen(&None, &six, &acc_tx)) {
@@ -309,6 +306,13 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
 /// there is only one.
 fn beside(vrf: &Option<String>, addr: IpAddr) -> bool {
     vrf.is_some() && scope::is_link_local(addr) && vrfs_are_new()
+}
+
+/// Its tasks have the sockets too, and before they have ended nobody else can listen there.
+async fn close_all(l: Option<Listener>) {
+    if let Some(mut l) = l {
+        l.tasks.shutdown().await;
+    }
 }
 
 fn listen(vrf: &Option<String>, opt: &Options, tx: &mpsc::UnboundedSender<Accepted>) -> io::Result<Listener> {
@@ -1691,5 +1695,25 @@ impl Writer {
         }
         let fd = self.w.as_ref().as_fd().try_clone_to_owned()?;
         Ok(Resting { peer, epoch, fd, read: r.buf[..r.n].to_vec(), slow: r.slow, queue: self.first.iter().cloned().collect(), at: self.at })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// In a VRF it listens anew after each change of the configuration.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn listening_again() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (ctl, rx) = mpsc::unbounded_channel();
+        tokio::spawn(supervise(rx, crossbeam_channel::unbounded().0, Options { port, listen: vec![Ipv4Addr::LOCALHOST.into()] }));
+        for _ in 0..4 {
+            ctl.send(Ctl::Listen { vrf: Some("lo".into()), on: true }).unwrap();
+            let (tell, told) = crossbeam_channel::unbounded();
+            ctl.send(Ctl::Rest(Step::Tell(tell))).unwrap();
+            assert!(matches!(told.recv(), Ok(Ok(Told::Listener(..)))));
+            ctl.send(Ctl::Rest(Step::Resume)).unwrap();
+        }
     }
 }
