@@ -21,7 +21,7 @@ pub use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 use libc::{c_int, c_long, c_void, socklen_t};
 use std::ffi::{CStr, CString};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -161,6 +161,12 @@ pub fn link_speed(socket: &impl AsRawFd, name: &str) -> Option<u32> {
     let half = |at: usize| u16::from_ne_bytes([b[at], b[at + 1]]) as u32;
     let speed = half(12) | half(28) << 16;
     (speed != 0 && speed != u32::MAX && speed != 0xffff).then_some(speed)
+}
+
+/// A socket of a type that can only be made from a raw descriptor.
+pub fn from_fd<T: FromRawFd>(fd: OwnedFd) -> T {
+    // SAFETY: it is open, and nobody else has it.
+    unsafe { T::from_raw_fd(fd.into_raw_fd()) }
 }
 
 /// Take a descriptor that the parent process has left open for us. Each can be taken once.

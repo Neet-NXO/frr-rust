@@ -11,7 +11,9 @@ use crate::packet::{bits, cies, code, error, ext, flag, ip_addresses, Cie, Kind 
 use crate::routes::{Route, Routes};
 use module_api::debug;
 use proto_rt::{putln, Ifaces, Rng, Timers};
+use module_api::handover::{bytes, maybe_time};
 use rib_api::{InterfaceInfo, Prefix, Proto, RedistributedRoute, VrfId};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
@@ -35,7 +37,8 @@ pub type Key = (u32, IpAddr);
 type PeerKey = (u32, IpAddr);
 
 /// In the order of preference: a better kind is not replaced by a worse one.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+/// The names are a format: see `handover.rs`. The same holds for `Binding`, `Vc` and `To`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Kind {
     #[default]
     Invalid,
@@ -61,7 +64,8 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Binding {
     pub kind: Kind,
     pub peer: Option<IpAddr>,
@@ -71,6 +75,7 @@ pub struct Binding {
     pub nat: Option<IpAddr>,
     /// What it thinks its address is.
     pub claimed: Option<IpAddr>,
+    #[serde(with = "maybe_time")]
     pub expires: Option<Instant>,
 }
 
@@ -84,29 +89,32 @@ pub struct Entry {
     pub up: bool,
     pub cur: Binding,
     pub new: Option<Binding>,
-    event: Option<u32>,
-    shortcuts: BTreeSet<Prefix>,
+    pub(crate) event: Option<u32>,
+    pub(crate) shortcuts: BTreeSet<Prefix>,
 }
 
 #[derive(Default, Debug)]
 pub struct Peer {
     pub online: bool,
     /// We have asked for IPsec.
-    requested: bool,
-    fallback: bool,
-    prio: bool,
-    cur: BTreeSet<IpAddr>,
-    new: BTreeSet<IpAddr>,
-    regs: BTreeSet<u32>,
+    pub(crate) requested: bool,
+    pub(crate) fallback: bool,
+    pub(crate) prio: bool,
+    pub(crate) cur: BTreeSet<IpAddr>,
+    pub(crate) new: BTreeSet<IpAddr>,
+    pub(crate) regs: BTreeSet<u32>,
 }
 
 /// An IPsec connection between two addresses.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Vc {
     pub sas: BTreeSet<u32>,
     pub ike: u32,
     pub id: String,
+    #[serde(with = "bytes")]
     pub cert: Vec<u8>,
+    #[serde(with = "bytes")]
     pub local_cert: Vec<u8>,
 }
 
@@ -115,17 +123,17 @@ pub struct Registration {
     /// The server's address, once it has answered.
     pub proto: Option<IpAddr>,
     /// Seconds.
-    timeout: u64,
-    request: Option<u32>,
+    pub(crate) timeout: u64,
+    pub(crate) request: Option<u32>,
 }
 
 #[derive(Debug)]
 pub struct Server {
-    id: u32,
+    pub(crate) id: u32,
     pub proto: Option<IpAddr>,
     pub name: String,
     /// We are one of its addresses.
-    hub: bool,
+    pub(crate) hub: bool,
     pub regs: BTreeMap<IpAddr, Registration>,
 }
 
@@ -134,7 +142,7 @@ pub struct Side {
     pub conf: Family,
     pub on: bool,
     pub addr: Option<IpAddr>,
-    mtu: u16,
+    pub(crate) mtu: u16,
     pub servers: Vec<Server>,
 }
 
@@ -144,22 +152,22 @@ pub struct Iface {
     pub nbma: Option<IpAddr>,
     /// Our address as the server sees it, if that is another one.
     pub nat: Option<IpAddr>,
-    enabled: bool,
-    protection: Option<(String, Option<String>)>,
-    auth: Option<Vec<u8>>,
+    pub(crate) enabled: bool,
+    pub(crate) protection: Option<(String, Option<String>)>,
+    pub(crate) auth: Option<Vec<u8>>,
     pub side: [Side; 2],
 }
 
 #[derive(Debug, Default)]
 pub struct Shortcut {
     /// What has been asked for.
-    addr: Option<IpAddr>,
+    pub(crate) addr: Option<IpAddr>,
     pub kind: Kind,
     pub cache: Option<Key>,
-    hold: u64,
-    retry: u64,
-    expiring: bool,
-    request: Option<u32>,
+    pub(crate) hold: u64,
+    pub(crate) retry: u64,
+    pub(crate) expiring: bool,
+    pub(crate) request: Option<u32>,
 }
 
 /// Parameters of a GRE interface.
@@ -170,7 +178,7 @@ pub struct Gre {
     pub local: Option<Ipv4Addr>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum To {
     Interface { ifindex: u32, mtu: u16 },
     Via { gateway: IpAddr, ifindex: u32 },
@@ -197,7 +205,7 @@ pub enum Out {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum T {
+pub(crate) enum T {
     Resolve(u32, u32),
     Register(u32, u32, IpAddr),
     Unanswered(u32, u32, IpAddr),
@@ -222,7 +230,7 @@ enum Place {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Request {
+pub(crate) enum Request {
     Register(u32, u32, IpAddr),
     Shortcut(Prefix),
 }
@@ -246,18 +254,18 @@ pub struct Engine {
     pub cache: BTreeMap<Key, Entry>,
     pub peers: BTreeMap<PeerKey, Peer>,
     pub vcs: BTreeMap<(IpAddr, IpAddr), Vc>,
-    sas: HashMap<u32, (IpAddr, IpAddr)>,
+    pub(crate) sas: HashMap<u32, (IpAddr, IpAddr)>,
     pub shortcuts: BTreeMap<Prefix, Shortcut>,
-    routes: Routes,
+    pub(crate) routes: Routes,
     /// Addresses with a cache entry that is up.
-    hosts: HashMap<IpAddr, u32>,
-    installed: BTreeMap<Prefix, To>,
-    timers: Timers<T>,
-    requests: HashMap<u32, Request>,
-    events: HashMap<u32, Key>,
-    last: u32,
+    pub(crate) hosts: HashMap<IpAddr, u32>,
+    pub(crate) installed: BTreeMap<Prefix, To>,
+    pub(crate) timers: Timers<T>,
+    pub(crate) requests: HashMap<u32, Request>,
+    pub(crate) events: HashMap<u32, Key>,
+    pub(crate) last: u32,
     rng: Option<Rng>,
-    linked: BTreeMap<u32, u32>,
+    pub(crate) linked: BTreeMap<u32, u32>,
     /// Ask before new bindings are used.
     pub ask: bool,
     pub debug: BTreeSet<String>,
@@ -327,7 +335,7 @@ impl Engine {
         let ix = i.ifindex;
         let f = self.ifs.entry(ix).or_default();
         f.name.clone_from(&i.name);
-        f.auth = c.password.as_ref().map(|p| [&[0, 0, 0, 1], p.0.as_bytes()].concat());
+        f.auth = c.token();
         let mut moved = f.nbma != nbma;
         let mut again = false;
         f.nbma = nbma;
@@ -457,13 +465,15 @@ impl Engine {
     fn check_peer(&mut self, p: PeerKey, now: Instant) {
         let want = self.reachable(p);
         let Some(x) = self.peers.get_mut(&p) else { return };
-        self.timers.cancel(&T::Up(p));
+        if !want || x.online {
+            self.timers.cancel(&T::Up(p));
+        }
         if x.online == want {
             return;
         }
         [T::Initiate(p), T::NoIpsec(p)].iter().for_each(|t| self.timers.cancel(t));
         if want {
-            return self.timers.set(T::Up(p), now + SETTLE);
+            return self.timers.set_if_idle(T::Up(p), now + SETTLE);
         }
         (x.online, x.requested, x.fallback) = (false, false, false);
         for a in x.new.clone() {

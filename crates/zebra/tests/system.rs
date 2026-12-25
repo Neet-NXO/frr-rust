@@ -3295,11 +3295,13 @@ fn mlag_answers_whoever_asks() {
         eventually(what, || rx.try_iter().any(|e| matches!(e, RibEvent::MlagPorts(p) if p.peer_link.is_some())));
     };
     let ask = MlagSetup { ask: true, peer_link: "peer0".into(), ..Default::default() };
-    let setup = MlagSetup { ask: false, ..ask.clone() };
+    let setup = MlagSetup { ask: false, generation: 7, ..ask.clone() };
     let (c, rx) = begin();
     c.set_mlag(Some(ask.clone())).unwrap();
     ports("asked", &rx);
     c.set_mlag(Some(setup)).unwrap();
+    let applied = |e: &RibEvent| matches!(e, RibEvent::MlagApplied { generation: 7, .. });
+    eventually("the setup in effect", || rx.try_iter().any(|e| applied(&e)));
     c.hold_routes(Duration::from_secs(60)).unwrap();
     drop(c);
 
@@ -3307,6 +3309,21 @@ fn mlag_answers_whoever_asks() {
     ports("the next one, not asked", &rx);
     c.set_mlag(Some(ask)).unwrap();
     ports("the next one, asked", &rx);
+
+    // One beside it gets to know everything at once, without the first one being told again.
+    c.sync(1).unwrap();
+    eventually("silence", || rx.try_iter().any(|e| e == RibEvent::Synced(1)));
+    let (d, new) = begin();
+    d.sync(2).unwrap();
+    let mut all = vec![];
+    eventually("everything", || {
+        all.extend(new.try_iter());
+        all.contains(&RibEvent::Synced(2))
+    });
+    assert!(all.iter().any(|e| matches!(e, RibEvent::MlagPorts(p) if p.peer_link.is_some())), "{all:?}");
+    assert!(all.iter().any(|e| matches!(e, RibEvent::MlagNews(_))) && all.iter().any(applied), "{all:?}");
+    let told: Vec<RibEvent> = rx.try_iter().collect();
+    assert!(told.is_empty(), "{told:?}");
 }
 
 /// The other router has had no answer from a neighbor, and wants us to ask it. Both can have

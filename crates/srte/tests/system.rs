@@ -249,6 +249,52 @@ fn sessions_come_back() {
     assert_eq!(h.show("show sr-te policy").trim(), "No SR Policies to display.");
 }
 
+/// A server notices nothing of a new process, and neither does it when one fails. What it says
+/// meanwhile is not lost.
+#[test]
+fn processes_are_replaced() {
+    if !available() {
+        return;
+    }
+    let [a, b] = pair();
+    let l = Listener::new(&b, "secret");
+    let h = Host::start(&a, MODULES, &CONF.replace("    pce-initiated\n", "    pce-initiated\n    tcp-md5-auth secret\n"));
+    let (mut p, steps) = conversation(&l);
+    let id = lsp(steps[2].iter().rfind(|m| lsp(m).delegated).unwrap()).id;
+    let set = |n, label| Message::new(UPDATE, [Body::Change { id: n, remove: false }.into(), Body::Lsp(Lsp { id, delegated: true, ..Lsp::default() }).into(), hops(&[label]).into()]);
+    let made = Lsp { name: Some("made".into()), delegated: true, ..Lsp::default() };
+    p.send(Message::new(INITIATE, [Body::Change { id: 8, remove: false }.into(), Body::Lsp(made).into(), Body::Ends(ip("10.0.1.1"), ip("9.9.9.9")).into(), hops(&[17004]).into(), Body::Color(7).into()]));
+    let made = p.all().iter().map(lsp).find(|l| l.name.as_deref() == Some("made")).unwrap().id;
+    let shows = || ["show sr-te policy detail", "show sr-te pcep session P json"].map(|c| h.show(c).lines().filter(|l| !["message", "total", "Duration"].iter().any(|n| l.contains(n))).map(String::from).collect::<Vec<_>>());
+    let before = shows();
+    for (n, (wait, fails)) in (11..).zip([(0, false), (1000, true), (1000, false), (0, false), (20, true), (300, false)]) {
+        let r = h.try_replace(&srte::MODULE, || {
+            // Half of it is there when one of them goes on.
+            let m = set(n, 17000 + n).encode();
+            p.s.write_all(&m[..9]).unwrap();
+            std::thread::sleep(Duration::from_millis(wait));
+            p.s.write_all(&m[9..]).unwrap();
+            if fails { Err("no".into()) } else { Ok(()) }
+        });
+        assert_eq!(r.is_err(), fails);
+        // As without all this: it goes down and up, and that is all.
+        let got = [p.next(5).unwrap(), p.next(5).unwrap()];
+        assert!(got.iter().all(|m| m.kind == REPORT && number(m) == n && lsp(m).id == id && m.objects.contains(&hops(&[17000 + n]).required(true))), "{got:?}");
+        assert_eq!(p.next(1), None);
+    }
+    p.send(set(20, 17003));
+    assert_eq!(p.all().len(), 2);
+    assert_eq!(shows(), before);
+    let counters = h.show("show sr-te pcep session P json");
+    assert!(["\"messageOpen\": 1,", "\"messageUpdate\": 8,"].iter().all(|c| counters.contains(c)) && !counters.contains("\"messageOpen\": 2"), "{counters}");
+    // It knows its own path, too, and ends the session in the end.
+    p.send(Message::new(INITIATE, [Body::Change { id: 21, remove: true }.into(), Body::Lsp(Lsp { id: made, delegated: true, ..Lsp::default() }).into()]));
+    assert!(p.all().iter().any(|m| lsp(m).removed && lsp(m).id == made));
+    h.replace(&srte::MODULE);
+    drop(h);
+    assert_eq!(p.next(5).unwrap().objects, [Body::Close(1).into()]);
+}
+
 /// d - a - b - c. The policy of a is reached from d by its binding SID.
 #[test]
 fn the_binding_sid_forwards() {
@@ -292,6 +338,26 @@ segment-routing
         h.conf("mpls lsp 18000 10.0.1.2 17003");
         eventually("the other label", 5, || h.show("show sr-te policy").contains(" Active "));
         d.sh("ping -c1 -W3 3.3.3.3");
+        // Another process takes over: no packet is lost, and it is responsible from then on.
+        let changes = a.sh("timeout 6 ip -f mpls monitor route > /tmp/changes-$$ & sleep 0.3; echo $$");
+        let pings = std::thread::scope(|s| {
+            let pings = s.spawn(|| d.sh("ping -q -i 0.005 -c 800 -W 2 3.3.3.3 | grep received"));
+            for _ in 0..5 {
+                h.replace(&srte::MODULE);
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            pings.join().unwrap()
+        });
+        eprintln!("{pings}");
+        assert!(pings.contains(" 0% packet loss"), "{pings}");
+        std::thread::sleep(Duration::from_secs(4));
+        let changes = std::fs::read_to_string(format!("/tmp/changes-{}", changes.trim())).unwrap();
+        assert_eq!(changes, "", "the label was set again");
+        h.conf("segment-routing\ntraffic-eng\npolicy color 1 endpoint 3.3.3.3\nno binding-sid");
+        eventually("no label", 5, || route().is_empty());
+        h.replace(&srte::MODULE);
+        h.conf("segment-routing\ntraffic-eng\npolicy color 1 endpoint 3.3.3.3\nbinding-sid 1111");
+        eventually("the label again", 5, || !route().is_empty());
         r
     };
     eventually("cleaned up", 5, || route().is_empty());
@@ -347,6 +413,18 @@ fn labels_from_the_database() {
     eventually("the end of it", 5, || !used());
     d.publish(origin, topology(17000));
     eventually("another one", 5, used);
+    // Another process looks the label up in what the last one knew.
+    let shown = h.show("show pathd ted database verbose");
+    let policy = h.show("show sr-te policy detail");
+    for _ in 0..3 {
+        h.replace(&srte::MODULE);
+        let end = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < end {
+            assert_eq!(h.show("show sr-te policy detail"), policy);
+        }
+        assert_eq!(h.show("show pathd ted database verbose"), shown);
+    }
+    assert!(d.is_wanted());
     drop(sub);
     eventually("the end of the protocol", 5, || !used());
     assert!(!d.is_wanted());

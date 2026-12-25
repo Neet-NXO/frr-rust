@@ -147,6 +147,24 @@ mod tests {
     }
 
     #[test]
+    fn messages_stay_as_they_are() {
+        let file = |n| format!("{}/src/{n}.hex", env!("CARGO_MANIFEST_DIR"));
+        let k = |source: &str| ("red".to_string(), source.parse().unwrap(), "ff0e::1".parse().unwrap());
+        let e = Entry { cost: 300, forwarder: true };
+        golden(&file("hello"), &[false, true]);
+        golden(&file("changes"), &[Some((k("::"), Some(e))), Some((k("192.0.2.1"), None)), Change::None]);
+        let mut all: Vec<Event> = [Role::None, Role::Primary, Role::Secondary].map(|role| Event::Pair(Some(Pair { role, ..Pair::default() }))).into();
+        all.extend([
+            Event::Pair(None),
+            Event::Pair(Some(Pair { role: Role::Primary, peer: true, ready: true, peerlink: "peer0".into(), local: Some("192.0.2.1".parse().unwrap()), anycast: Some("2001:db8::1".parse().unwrap()), addresses: vec!["10.0.0.1".parse().unwrap()] })),
+            Event::Entry(k("2001:db8::1"), Some(Entry { cost: u32::MAX, forwarder: false })),
+            Event::Entry(k("::"), None),
+            Event::Closed,
+        ]);
+        golden(&file("events"), &all);
+    }
+
+    #[test]
     fn there_and_back() {
         const SOON: Duration = Duration::from_secs(5);
         let path = std::env::temp_dir().join(format!("mlag-ipc-{}", std::process::id()));

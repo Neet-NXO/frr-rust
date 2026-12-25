@@ -27,6 +27,13 @@ impl Routes {
             None => *n -= self.map.remove(&p).is_some() as u32,
         }
     }
+    pub fn get(&self, p: &Prefix) -> Option<Route> {
+        self.map.get(p).copied()
+    }
+    #[cfg(test)]
+    pub fn iter(&self) -> impl Iterator<Item = (&Prefix, &Route)> {
+        self.map.iter()
+    }
     pub fn lookup(&self, a: IpAddr) -> Option<(Prefix, Route)> {
         let n = &self.lengths[a.is_ipv6() as usize];
         (0..=if a.is_ipv6() { 128 } else { 32 }).rev().filter(|l| n[*l as usize] > 0).find_map(|l| {

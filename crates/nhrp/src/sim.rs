@@ -2,12 +2,16 @@
 
 use crate::config::Config;
 use crate::engine::{Engine, Gre, Kind, Out, Sa, To};
+use crate::handover::{read, write, Local};
 use crate::packet::{ext, Kind as Pk, Packet, ETHERTYPE, IPV4};
 use module_api::config::parse;
+use proto_rt::records::{golden, handed, records};
 use proto_rt::Ifaces;
 use rib_api::{InterfaceAddr, InterfaceInfo, NextHop, NextHopGroup, Prefix, Proto, RedistributedRoute, RibEvent, RouteAttrs, VrfId};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
 const ETH: u32 = 1;
@@ -48,6 +52,15 @@ struct Node {
     prepared: usize,
     /// There is traffic to the neighbors, but so many times the kernel does not see it.
     busy: Option<usize>,
+    /// How often neighbors and routes have been set.
+    changes: usize,
+    /// Another process is about to take over; what it will find in the socket.
+    held: Option<Vec<(IpAddr, Vec<u8>)>>,
+}
+
+thread_local! {
+    /// Before every step, a new process takes the place of the one that is to make it.
+    static HANDOVERS: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Net {
@@ -110,14 +123,48 @@ impl Net {
             e.redistributed(&routes, n.now);
             let gre = [(GRE, Gre { link: ETH, local: Some(format!("192.0.2.{r}").parse().unwrap()) })].into();
             let (neighbors, routes) = Default::default();
-            n.nodes.push(Node { e, ifaces, conf: Config::default(), gre, neighbors, routes, nat: None, ipsec: vec![], events: vec![], multicast: 0, prepared: 0, busy: None });
+            n.nodes.push(Node { e, ifaces, conf: Config::default(), gre, neighbors, routes, nat: None, ipsec: vec![], events: vec![], multicast: 0, prepared: 0, busy: None, changes: 0, held: None });
             n.conf(i, c);
         }
         n
     }
 
+    /// The engine of another process, that knows what the RIB says.
+    fn successor(&self, i: usize) -> Engine {
+        let old = &self.nodes[i].e;
+        let mut e = Engine::default();
+        (e.ask, e.debug) = (old.ask, old.debug.clone());
+        e.seed(i as u64 + 1);
+        // It does not tell of routes behind ours.
+        old.routes.iter().filter(|r| !old.installed.contains_key(r.0)).for_each(|(p, r)| e.routes.set(*p, Some(*r)));
+        e
+    }
+
+    /// Another process goes on with it.
+    fn replace(&mut self, i: usize) {
+        let mut e = self.successor(i);
+        let n = &mut self.nodes[i];
+        read(&mut handed(|to| write(to, &n.e)), &mut e, &n.conf, self.now, |r| panic!("{}", r.kind())).unwrap();
+        assert_eq!(e.all(), n.e.all());
+        assert!(e.out.is_empty(), "{:?}", e.out);
+        n.e = e;
+    }
+
+    /// The same, if it is always to be so.
+    fn step(&mut self, i: usize) {
+        if HANDOVERS.get() && self.nodes[i].e.out.is_empty() {
+            self.replace(i);
+            let n = &mut self.nodes[i];
+            let before = n.e.all();
+            n.e.refresh(&n.conf, &n.ifaces, &n.gre, self.now);
+            assert!(n.e.out.is_empty(), "{:?}", n.e.out);
+            assert_eq!(n.e.all(), before);
+        }
+    }
+
     /// Replace the configuration.
     fn conf(&mut self, i: usize, t: &str) {
+        self.step(i);
         let mut c = Config::default();
         parse(t).iter().filter(|l| !l.line.starts_with("interface")).for_each(|l| c.configure(l).unwrap());
         self.nodes[i].e.ask = c.event_socket.is_some();
@@ -130,11 +177,13 @@ impl Net {
         self.settle();
     }
     fn change(&mut self, i: usize, ifindex: u32, f: impl FnOnce(&mut InterfaceInfo)) {
+        self.step(i);
         f(self.nodes[i].ifaces.ifs.get_mut(&ifindex).unwrap());
         self.refresh(i);
     }
     /// The engine of a node, whose output is acted on.
     fn at<T>(&mut self, i: usize, f: impl FnOnce(&mut Engine, Instant) -> T) -> T {
+        self.step(i);
         let r = f(&mut self.nodes[i].e, self.now);
         self.settle();
         r
@@ -150,6 +199,7 @@ impl Net {
     fn settle(&mut self) {
         while let Some(i) = self.nodes.iter().position(|n| !n.e.out.is_empty()) {
             for o in std::mem::take(&mut self.nodes[i].e.out) {
+                self.nodes[i].changes += matches!(o, Out::Neighbor { .. } | Out::Route { .. }) as usize;
                 match o {
                     Out::Send { ifindex, to, ethertype, data } => {
                         assert_eq!(ifindex, GRE);
@@ -161,6 +211,11 @@ impl Net {
                         }
                         self.log.push((i, j, Packet::decode(&data).unwrap()));
                         if !self.cut.contains(&i) && !self.cut.contains(&j) {
+                            if let Some(h) = &mut self.nodes[j].held {
+                                h.push((from, data));
+                                continue;
+                            }
+                            self.step(j);
                             self.nodes[j].e.receive(GRE, from, &data, self.now);
                         }
                     }
@@ -205,11 +260,11 @@ impl Net {
     fn run(&mut self, ms: u64) {
         let end = self.now + Duration::from_millis(ms);
         let mut steps = 0;
-        while let Some(t) = self.nodes.iter().filter_map(|n| n.e.deadline()).min().filter(|t| *t <= end) {
+        while let Some(t) = self.nodes.iter().filter(|n| n.held.is_none()).filter_map(|n| n.e.deadline()).min().filter(|t| *t <= end) {
             steps += 1;
             assert!(steps < 100_000, "it never rests");
             self.now = self.now.max(t);
-            for i in 0..self.nodes.len() {
+            for i in (0..self.nodes.len()).filter(|i| self.nodes[*i].held.is_none()).collect::<Vec<_>>() {
                 self.at(i, |e, now| e.tick(now));
             }
         }
@@ -727,4 +782,142 @@ fn displays() {
     assert!(t.starts_with("Status: ok\n\nType: nhs\nFlags: up\nProtocol-Address: 10.255.0.1/32\nNBMA-Address: 192.0.2.1\n\nType: local\n"), "{t}");
     assert_eq!(j["attr"]["status"], "ok");
     assert!(e.show("nonsense", false).is_none());
+}
+
+/// Everything above, with a new process before every step.
+#[test]
+fn processes_come_and_go() {
+    HANDOVERS.set(true);
+    registration();
+    interfaces();
+    maps_and_mtu();
+    shortcuts();
+    changed_routes();
+    use_noticed_after_a_change();
+    purge();
+    network_address_translation();
+    authentication();
+    ipsec();
+    ipsec_address_change();
+    authorization();
+    multicast();
+    servers_by_name();
+    errors();
+    ipv6_inside();
+}
+
+impl Net {
+    /// Nobody works for so long; then a new process goes on, or the old one.
+    fn pause(&mut self, i: usize, ms: u64, new: bool) {
+        self.nodes[i].held = Some(vec![]);
+        self.run(ms);
+        if new {
+            self.replace(i);
+        }
+        let h = self.nodes[i].held.take().unwrap();
+        self.refresh(i);
+        for (from, data) in h {
+            self.at(i, |e, now| e.receive(GRE, from, &data, now));
+        }
+    }
+}
+
+#[test]
+fn between_two_processes() {
+    let mut n = Net::new(&[HUB, SPOKE, SPOKE]);
+    n.run(1000);
+    n.redirect(2, host(3));
+    n.redirect(3, host(2));
+    n.run(5000);
+    let changes = |n: &Net| n.nodes.iter().map(|n| n.changes).collect::<Vec<_>>();
+    let before = changes(&n);
+    for i in [0, 1, 2] {
+        for new in [false, true] {
+            n.pause(i, 5000, new);
+            for i in [1, 2] {
+                n.at(i, |e, now| e.neighbor_state(&(GRE, tun(4 - i)), false, true, now));
+            }
+            n.run(30_000);
+            assert_eq!(changes(&n), before, "{i} {new}");
+        }
+    }
+    assert_eq!((n.route(1, lan(3)), n.route(2, lan(2))), (via(3), via(2)));
+    // Nobody has registered more often than usual.
+    let registered = n.log.iter().filter(|p| p.2.kind == Pk::RegistrationRequest).count();
+    assert!((20..=24).contains(&registered), "{registered}");
+
+    // The route that a shortcut is about has changed, and the old process did not hear of it.
+    let mut e = n.successor(1);
+    let n1 = &n.nodes[1];
+    e.routes.set(lan(3), Some((Some(tun(1)), GRE)));
+    read(&mut handed(|to| write(to, &n1.e)), &mut e, &n1.conf, n.now, |_| Ok(())).unwrap();
+    n.nodes[1].e = e;
+    n.log.clear();
+    n.run(3000);
+    // It asks again, by the hub, and has the way until then.
+    assert_eq!((n.count(Pk::ResolutionRequest), n.route(1, lan(3))), (2, via(3)));
+    assert_eq!(n.nodes[1].changes, before[1]);
+}
+
+/// The answer to a question for the DNS goes to the old process.
+#[test]
+fn between_question_and_answer() {
+    let mut n = Net::new(&[HUB, ""]);
+    let mut c = Config::default();
+    parse(SPOKE).iter().filter(|l| !l.line.starts_with("interface")).for_each(|l| c.configure(l).unwrap());
+    let i = &mut n.nodes[1];
+    i.conf = c;
+    i.e.refresh(&i.conf, &i.ifaces, &i.gre, n.now);
+    assert!(std::mem::take(&mut i.e.out).iter().any(|o| matches!(o, Out::Resolve { .. })));
+    let mut e = Engine::default();
+    read(&mut handed(|to| write(to, &i.e)), &mut e, &i.conf, n.now, |_| Ok(())).unwrap();
+    i.e = e;
+    n.run(1000);
+    assert_eq!(n.kind(1, tun(1)), Kind::Nhs);
+}
+
+#[test]
+fn records_of_the_first_version() {
+    let with = |c: &str| format!("{c} tunnel protection vici profile dmvpn fallback-profile old\n ip nhrp map 10.255.0.8 192.0.2.8\n ip nhrp authentication secret\n");
+    let mut n = Net::new(&[&with(HUB), &with(SPOKE), &with(SPOKE)]);
+    for (i, j, c) in [(0, 1, 10), (0, 2, 11), (1, 0, 20), (2, 0, 30), (1, 2, 21), (2, 1, 31)] {
+        n.at(i, |e, now| e.sa_up(sa(nbma(i + 1), nbma(j + 1), c, c + 100), now));
+    }
+    n.run(3000);
+    n.redirect(2, host(3));
+    n.run(50);
+    // One that is asked for in vain, and a binding that is to be judged.
+    n.cut.insert(0);
+    n.at(1, |e, now| e.initiate_shortcut(ip("192.168.77.1"), now));
+    n.nodes[1].e.ask = true;
+    let mut q = Packet::new(Pk::RegistrationRequest, nbma(3), tun(9), tun(2));
+    (q.id, q.body) = (7, crate::packet::Cie { hold: 60, ..Default::default() }.bytes());
+    let data = q.encode(Some(b"\0\0\0\x01secret"));
+    n.at(1, |e, now| e.receive(GRE, nbma(3), &data, now));
+    let i = &n.nodes[1];
+    let e = &i.e;
+    assert!(e.cache.values().any(|e| e.new.is_some() && e.event.is_some()) && e.shortcuts.len() > 1 && e.vcs.len() == 2 && e.requests.len() == 1, "{}", e.all());
+    let (s, _t) = std::os::unix::net::UnixStream::pair().unwrap();
+    let local = Local { out: vec![1, 2], partial: vec![3], retry: Some(n.now) };
+    let sockets = |to: &mut module_api::handover::Out, l: &Local| {
+        ["tunnels", "netlink", "neighbors"].iter().try_for_each(|k| to.put_with(k, &(), &[s.as_fd()]))?;
+        to.put_with("nflog", &5u16, &[s.as_fd()])?;
+        to.put_with("multicast nflog", &6u16, &[s.as_fd()])?;
+        to.put_with("vici", l, &[s.as_fd()])?;
+        to.put_with("events", l, &[])
+    };
+    let now = records(|to| sockets(to, &local).and_then(|()| write(to, e)));
+    golden("src/handover.json", &now, s.as_fd(), |from| {
+        let mut e = n.successor(1);
+        let mut l = None;
+        read(from, &mut e, &i.conf, n.now, |r| {
+            if r.kind() == "vici" {
+                l = Some(r.get::<Local>()?);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(e.out.is_empty());
+        records(|to| sockets(to, &l.unwrap()).and_then(|()| write(to, &e)))
+    });
 }

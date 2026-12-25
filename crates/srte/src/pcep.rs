@@ -11,6 +11,7 @@ use crate::policy::{Created, PathInfo, PathKey};
 use module_api::{debug, warn};
 use proto_rt::{Rng, Timers};
 use rib_api::Labels;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -63,7 +64,7 @@ pub enum Out {
     Forget,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum State {
     #[default]
     Idle,
@@ -73,8 +74,8 @@ pub enum State {
     Up,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum Timer {
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Timer {
     Reconnect(String),
     /// While not up.
     Patience(String),
@@ -88,50 +89,50 @@ enum Timer {
 }
 
 #[derive(Clone, Debug)]
-struct Request {
-    key: PathKey,
-    tries: u32,
+pub(crate) struct Request {
+    pub key: PathKey,
+    pub tries: u32,
 }
 
 pub struct Peer {
     pub server: Server,
     pub state: State,
     /// Failed attempts in a row.
-    retries: u32,
+    pub(crate) retries: u32,
     /// Hold times that the server prefers, for later sessions, too.
-    asked: Option<(u8, u8)>,
-    corrected: (bool, bool),
+    pub(crate) asked: Option<(u8, u8)>,
+    pub(crate) corrected: (bool, bool),
     /// What the server announced.
     pub keepalive: u8,
     pub dead: u8,
     pub can: Capabilities,
-    session: u8,
+    pub(crate) session: u8,
     pub since: Option<SystemTime>,
     pub local: Option<SocketAddr>,
-    ids: BTreeMap<PathKey, u32>,
+    pub(crate) ids: BTreeMap<PathKey, u32>,
     pub next_id: u32,
     pub next_request: u32,
-    requests: BTreeMap<u32, Request>,
+    pub(crate) requests: BTreeMap<u32, Request>,
     /// Paths that it does not know, with what they were to satisfy.
-    failed: BTreeMap<PathKey, Constraints>,
+    pub(crate) failed: BTreeMap<PathKey, Constraints>,
     /// What the present path had to satisfy.
-    computed: BTreeMap<PathKey, Constraints>,
+    pub(crate) computed: BTreeMap<PathKey, Constraints>,
     /// What it knows about paths.
-    told: BTreeMap<PathKey, Vec<Object>>,
+    pub(crate) told: BTreeMap<PathKey, Vec<Object>>,
     /// Paths that it does not want to be responsible for.
-    returned: BTreeSet<PathKey>,
+    pub(crate) returned: BTreeSet<PathKey>,
     /// Changes that it waits to hear about.
-    changes: BTreeMap<PathKey, u32>,
+    pub(crate) changes: BTreeMap<PathKey, u32>,
     /// It was responsible and then lost.
     pub failed_before: bool,
-    strange: VecDeque<Instant>,
-    input: Vec<u8>,
+    pub(crate) strange: VecDeque<Instant>,
+    pub(crate) input: Vec<u8>,
     /// Messages sent and received, by kind. The first one is for unknown kinds.
     pub counters: [[u32; 14]; 2],
 }
 
 impl Peer {
-    fn new(server: Server) -> Peer {
+    pub(crate) fn new(server: Server) -> Peer {
         Peer {
             server,
             state: State::Idle,
@@ -205,13 +206,13 @@ impl Peer {
 
 pub struct Engine {
     pub peers: BTreeMap<String, Peer>,
-    paths: BTreeMap<PathKey, PathInfo>,
+    pub(crate) paths: BTreeMap<PathKey, PathInfo>,
     /// The server that is responsible for computed paths. It may be down, if
     /// others wait before they take over.
     pub best: Option<String>,
     /// Our addresses for the ends of paths.
-    ids: (Option<IpAddr>, Option<IpAddr>),
-    timers: Timers<Timer>,
+    pub(crate) ids: (Option<IpAddr>, Option<IpAddr>),
+    pub(crate) timers: Timers<Timer>,
     rng: Rng,
     pub debug: Arc<BTreeSet<&'static str>>,
     pub out: Vec<Out>,
@@ -299,6 +300,16 @@ impl Engine {
     pub fn update(&mut self, paths: BTreeMap<PathKey, PathInfo>, now: Instant) {
         self.paths = paths;
         self.sync_all(now);
+    }
+
+    /// Be silent for so long without any server giving us up.
+    pub(crate) fn will_pause(&mut self, time: Duration, now: Instant) {
+        let short = |n: &String, p: &Peer| {
+            let sent = self.timers.get(&Timer::Keepalive(n.clone()))?.checked_sub(secs(p.hold_times().0))?;
+            Some(now + time > sent + secs(p.hold_times().1))
+        };
+        let names: Vec<String> = self.peers.iter().filter(|(n, p)| short(n, p) == Some(true)).map(|p| p.0.clone()).collect();
+        names.iter().for_each(|n| self.send(n, Message::new(packet::KEEPALIVE, []), now));
     }
 
     /// End the session and start again.
@@ -876,6 +887,7 @@ impl Engine {
         if !lsp.delegated && hops.is_empty() {
             // It is no longer interested, and says nothing about the path.
             p.returned.insert(key);
+            self.sync(name, false, now);
         } else {
             if hops.is_empty() {
                 // Do not ask at once for what it has just taken away.

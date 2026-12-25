@@ -11,6 +11,8 @@ pub mod cli;
 pub mod ifaces;
 pub mod mib;
 pub mod news;
+#[doc(hidden)]
+pub mod records;
 pub mod rng;
 pub mod service;
 pub mod small;

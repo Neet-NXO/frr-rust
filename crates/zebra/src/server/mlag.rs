@@ -206,22 +206,37 @@ impl Server {
     }
 
     /// A client has asked for news.
-    pub(super) fn mlag_subscribe(&mut self) {
+    pub(super) fn mlag_subscribe(&mut self, id: u64) {
+        let others = self.clients.iter().any(|(i, c)| *i != id && c.sub.mlag);
+        if others && self.mlag.told.is_some() {
+            // Another process is about to take the place of the one that knows all this.
+            self.mlag_flush();
+            let ports = self.mlag.told.as_ref().map(|p| self.ports_event(p));
+            let applied = (self.mlag.applied != 0).then(|| RibEvent::MlagApplied { generation: self.mlag.applied, error: self.mlag.written.as_ref().and_then(|w| w.1.clone()) });
+            let all = ports.into_iter().chain([RibEvent::MlagNews(self.mlag_known())]).chain(applied);
+            if let Some(c) = self.clients.get_mut(&id) {
+                all.for_each(|e| (c.sink)(e));
+            }
+            return;
+        }
         self.mlag.told = None;
         self.mlag.applied = 0;
         self.net_dirty = true;
-        self.mlag.news.clear();
-        self.mlag_repeat();
+        self.mlag.news = self.mlag_known();
     }
 
-    /// Tell about all hosts again.
-    fn mlag_repeat(&mut self) {
-        let m = &mut self.mlag;
+    fn ports_event(&self, p: &MlagPorts) -> RibEvent {
+        RibEvent::MlagPorts(MlagPorts { age: self.mlag.since.elapsed().as_secs(), ..p.clone() })
+    }
+
+    /// All hosts.
+    fn mlag_known(&self) -> Vec<MlagNews> {
+        let m = &self.mlag;
         let host = |k: &Key, at| MlagNews::Host { vlan: k.0, mac: k.1, at: Some(at), failed: false };
         let mut all: Vec<MlagNews> = m.own.iter().map(|k| host(k, (MlagPlace::Router, 0))).collect();
         all.extend(m.heard.iter().map(|(k, h)| host(k, (m.place(h.port), h.seq))));
         all.extend(m.neigh.iter().filter_map(|((svi, ip), (mac, router, fresh))| Some(MlagNews::Neighbor { vlan: *m.svis.get(svi)?, ip: *ip, mac: *mac, router: *router, fresh: *fresh })));
-        m.news.extend(all);
+        all
     }
 
     pub(super) fn mlag_peer(&mut self, p: MlagPeer) {
@@ -957,8 +972,8 @@ impl Server {
         });
         let new = MlagPorts { age: 0, bridge, peer_link: port(&s.peer_link), bonds: s.bonds.iter().filter_map(|b| port(&b.name)).collect() };
         if self.mlag.told.as_ref() != Some(&new) {
-            self.mlag.told = Some(new.clone());
-            self.mlag_event(RibEvent::MlagPorts(MlagPorts { age: self.mlag.since.elapsed().as_secs(), ..new }));
+            self.mlag_event(self.ports_event(&new));
+            self.mlag.told = Some(new);
         }
     }
 
