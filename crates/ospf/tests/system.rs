@@ -2,6 +2,7 @@
 //! notice when another process takes over, which is another instance here.
 
 use ldp_api::LdpSync;
+use module_api::kernel::Feature;
 use module_api::Module;
 use ospf::api::net::{Client, News};
 use ospf::{Ospf, Ospf6};
@@ -21,6 +22,8 @@ struct Row {
     v3: bool,
     ns: [Ns; 3],
     hosts: Vec<Host>,
+    /// Where packets from a go while something happens.
+    to: &'static str,
 }
 
 /// Hellos are frequent, so that there are some during everything that happens here.
@@ -38,6 +41,13 @@ fn router(v3: bool, i: usize, more: &str) -> String {
 
 /// `modules`: for the one in the middle, others have only OSPF. `conf`: for each.
 fn row(v3: bool, modules: &[&dyn Module], conf: [String; 3]) -> Row {
+    let r = start(v3, modules, conf, "true");
+    eventually("routes on both sides", 60, || r.full() && r.reach(0, 3) && r.reach(2, 1));
+    r
+}
+
+/// Without waiting. `cmd` is done in the middle before.
+fn start(v3: bool, modules: &[&dyn Module], conf: [String; 3], cmd: &str) -> Row {
     let ns = ["a", "r", "b"].map(Ns::new);
     let net = |n: usize, i: usize| if v3 { format!("fd00:{n}::{i}/64") } else { format!("10.0.{n}.{i}/24") };
     link((&ns[0], "eth0", &net(1, 1)), (&ns[1], "eth0", &net(1, 2)));
@@ -45,11 +55,10 @@ fn row(v3: bool, modules: &[&dyn Module], conf: [String; 3]) -> Row {
     for (i, n) in ns.iter().enumerate() {
         n.ip(&format!("addr add {} dev lo", if v3 { format!("fd00::{}/128 nodad", i + 1) } else { format!("10.0.0.{}/32", i + 1) }));
     }
+    ns[1].sh(cmd);
     let end: &dyn Module = if v3 { &Ospf6 } else { &V2 };
     let hosts = [&[end][..], modules, &[end]].iter().zip(&ns).zip(&conf).map(|((m, n), c)| Host::start(n, m, c)).collect();
-    let r = Row { v3, ns, hosts };
-    eventually("routes on both sides", 60, || r.full() && r.reach(0, 3) && r.reach(2, 1));
-    r
+    Row { v3, ns, hosts, to: if v3 { "fd00::3" } else { "10.0.0.3" } }
 }
 
 fn plain(v3: bool, i: usize) -> String {
@@ -115,7 +124,7 @@ impl Row {
         assert!(dbs.iter().all(|d| d.len() >= 3), "{dbs:?}");
         let start = Instant::now();
         let routes: Vec<_> = self.ns.iter().map(|n| Run::start(n, "ip monitor route")).collect();
-        let ping = Run::start(&self.ns[0], &format!("ping -q -i 0.005 {}", if self.v3 { "fd00::3" } else { "10.0.0.3" }));
+        let ping = Run::start(&self.ns[0], &format!("ping -q -i 0.005 {}", self.to));
         std::thread::sleep(Duration::from_millis(200));
         f();
         // For what has been set off to have its effects.
@@ -478,4 +487,72 @@ fn two_instances() {
     std::thread::sleep(Duration::from_secs(6));
     r.unnoticed("two", || r.replace(1, &V2));
     assert!(ext());
+}
+
+#[test]
+fn vrfs() {
+    if !available() || !can(Feature::Vrf) {
+        return;
+    }
+    for v3 in [false, true] {
+        let m: &dyn Module = if v3 { &Ospf6 } else { &V2 };
+        let (ip, nets) = if v3 { ("ipv6 route", ["fd00:98::/64", "fd00:97::/64"]) } else { ("ip route", ["10.98.0.0/16", "10.97.0.0/16"]) };
+        let mut c = [1, 2, 3].map(|i| plain(v3, i));
+        let red = router(v3, 2, " redistribute static").replace("router ospf6\n", "router ospf6 vrf red\n").replace("router ospf\n", "router ospf vrf red\n");
+        c[1] += &format!("{ip} {} Null0\n{ip} {} Null0 vrf red\n{}{red}", nets[0], nets[1], router(v3, 2, " redistribute static"));
+        let mut r = start(v3, &[m], c, "ip link add red type vrf table 10; ip link set red up; ip link set eth1 master red");
+        if v3 {
+            // It loses its addresses there.
+            r.ns[1].ip("addr add fd00:2::2/64 dev eth1 nodad");
+        }
+        r.to = if v3 { "fd00:1::2" } else { "10.0.1.2" };
+        let known = |i: usize, n: usize| r.ns[i].ip(&format!("{} route show {}", if v3 { "-6" } else { "-4" }, nets[n])).contains("proto ospf");
+        eventually("routes of both", 30, || known(0, 0) && known(2, 1));
+        assert!(!known(0, 1) && !known(2, 0));
+        std::thread::sleep(Duration::from_secs(6));
+        r.unnoticed("VRFs", || (0..3).for_each(|_| r.replace(1, m)));
+        assert!(known(0, 0) && known(2, 1));
+    }
+}
+
+#[test]
+fn segment_routing() {
+    if !available() || !has_mpls() {
+        return;
+    }
+    let c = [1, 2, 3].map(|i| {
+        let sr = format!(" capability opaque\n segment-routing on\n segment-routing global-block 16000 17000\n segment-routing prefix 10.0.0.{i}/32 index {i}\n fast-reroute ti-lfa");
+        let mpls: String = [&["eth0"][..], &["eth0", "eth1"], &["eth1"]][i - 1].iter().map(|e| format!("interface {e}\n mpls enable\nexit\n")).collect();
+        plain(false, i) + &mpls + &router(false, i, &sr)
+    });
+    let r = row(false, &[&V2], c);
+    let labels = || r.ns[1].ip("-f mpls route show");
+    eventually("labels", 20, || labels().contains("16001 ") && labels().contains("16003 ") && r.ns[0].ip("route show 10.0.0.3").contains("16003"));
+    std::thread::sleep(Duration::from_secs(6));
+    let before = labels();
+    assert!(before.lines().count() > 3, "{before}");
+    r.unnoticed("labels", || (0..3).for_each(|i| r.replace(i, &V2)));
+    assert_eq!(before, labels());
+}
+
+/// How long it takes with 100,000 external routes, on both sides of them.
+#[test]
+#[ignore = "takes a while"]
+fn many_routes() {
+    if !available() {
+        return;
+    }
+    let mut c = [1, 2, 3].map(|i| plain(false, i));
+    c[0] += "router ospf\n redistribute kernel\nexit\n";
+    let r = row(false, &[&V2], c);
+    let all: String = (0..100_000).map(|i| format!("route add blackhole 20.{}.{}.{}/32\n", i >> 16, i >> 8 & 255, i & 255)).collect();
+    let file = std::env::temp_dir().join(format!("{}.routes", r.ns[0].name));
+    std::fs::write(&file, all).unwrap();
+    r.ns[0].ip(&format!("-batch {}", file.display()));
+    let _ = std::fs::remove_file(&file);
+    eventually("all routes", 100, || r.ns[2].sh("ip -4 route show proto ospf | wc -l").trim().parse::<u32>().unwrap() > 100_000);
+    std::thread::sleep(Duration::from_secs(10));
+    for (i, what) in [(1, "between them"), (0, "their origin"), (2, "behind")] {
+        r.unnoticed(what, || (0..3).for_each(|_| r.replace(i, &V2)));
+    }
 }

@@ -118,6 +118,30 @@ fn a_neighbor_goes_meanwhile() {
     });
 }
 
+/// What it takes, for the largest networks.
+#[test]
+#[ignore = "to be read"]
+fn how_long() {
+    both(|v3| {
+        let mut n = chain(v3, &[("redistribute static", &["lo:0", "right:0"]), ("", &["lo:0", "left:0"])]);
+        n.replacing = false;
+        for i in 0..100_000 {
+            n.redist(0, Proto::Static, &if v3 { format!("2001:db9:{:x}:{:x}::/64", i >> 16, i & 0xffff) } else { format!("20.{}.{}.{}/32", i >> 16, i >> 8 & 255, i & 255) }, None);
+        }
+        n.run(300_000);
+        assert!(n.nodes[1].fib.len() > 100_000);
+        for (i, what) in ["all routes are its own", "all are of others"].into_iter().enumerate() {
+            n.settle(i);
+            let t = std::time::Instant::now();
+            let all = write(&n.nodes[i].e).unwrap();
+            let (written, t) = (t.elapsed(), std::time::Instant::now());
+            let e = read(&all).unwrap().engine(n.nodes[i].e.conf.clone(), around(&n.nodes[i])).unwrap();
+            assert!(e.out.iter().all(|o| !matches!(o, ospf::engine::Out::Routes(_))));
+            println!("{what}: {} bytes, written in {written:?}, taken over in {:?}", all.len(), t.elapsed());
+        }
+    });
+}
+
 fn around(n: &Node) -> Around {
     Around { links: n.links.clone(), auto_rid: n.e.auto_rid, redist: vec![], now: n.e.now, wall: 0, seed: 1 }
 }
