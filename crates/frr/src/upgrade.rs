@@ -126,10 +126,13 @@ fn replace_all(host: &Host, main: &dyn Fn(&str) -> Result<String, String>) -> Re
             Some(how) => {
                 info!("{name}: {how}");
                 main(&format!("say {name}: {how}"))?;
-                // The main process has still to notice.
-                let end = Instant::now() + Duration::from_secs(10);
-                while main("plan")?.split_whitespace().any(|n| n == name) && Instant::now() < end {
-                    std::thread::sleep(Duration::from_millis(2));
+                // The main process has still to notice, and one that has died to be there again.
+                let end = Instant::now() + AWAY;
+                while main("plan")?.split_whitespace().any(|n| n == name) || !host.runs(name) {
+                    if Instant::now() > end {
+                        return Err(format!("{name}: it does not run"));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
                 }
             }
             None if last.1.elapsed() > AWAY => return Err(format!("{name}: it does not run")),
