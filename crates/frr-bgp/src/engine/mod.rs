@@ -1770,6 +1770,13 @@ impl Engine {
                     self.fast_failover(&info);
                 }
                 self.link_changed(info.ifindex);
+                // A session can be there before we hear of the address that it uses.
+                for p in self.peers.iter_mut().flatten() {
+                    if let Some(s) = p.sess.as_mut().filter(|s| s.ifindex == 0 && info.addrs.iter().any(|a| a.addr == s.local.ip())) {
+                        s.ifindex = info.ifindex;
+                        p.iface = Some(info.name.as_str().into());
+                    }
+                }
                 if info.oper_up && was.as_ref().is_none_or(|w| !w.oper_up || w.addrs != info.addrs) {
                     self.readdressed(info.ifindex);
                 }
