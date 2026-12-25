@@ -266,9 +266,9 @@ const SHOW: &[&str] = &[
 /// Times, counters and numbers that depend on what has happened before, and which of several
 /// interfaces has a network that they all have.
 fn passing(key: &str) -> bool {
-    const PARTS: [&str; 34] = [
+    const PARTS: [&str; 35] = [
         "time", "msec", "age", "expire", "seq", "count", "packets", "bytes", "rcvd", "sent", "checksum", "chksum", "elapsed", "lastused", "hold", "reason", "version", "duration", "stats", "reset", "nexthopgroupid", "spf", "port",
-        "index", "interfaceid", "groupid", "retrans", "memory", "loop", "uptodate", "connections", "lasterror", "pfxsnt", "querier",
+        "index", "interfaceid", "groupid", "retrans", "memory", "loop", "uptodate", "connections", "lasterror", "pfxsnt", "querier", "pdulen",
     ];
     let k = key.to_lowercase();
     ["id", "remote-id", "nhid", "fe80::/64", "172.16.1.0/24"].contains(&&*k) || PARTS.iter().any(|x| k.contains(x))
@@ -289,10 +289,12 @@ fn nameless(v: &mut Value) {
 /// One line for each value, and for each element of a list.
 fn flat(at: &str, v: &Value, out: &mut Vec<String>) {
     match v {
+        // What is in which part of an LSP depends on what has come first.
+        Value::Object(o) if o.contains_key("pduLen") => o.iter().filter(|(k, _)| !passing(k) && *k != "lsp" && *k != "attPOl").for_each(|(k, v)| flat(k, v, out)),
         // link0, link1, ...: in the order in which they have come.
         Value::Object(o) if o.contains_key("link0") => flat(at, &o.values().cloned().collect(), out),
         Value::Object(o) => o.iter().filter(|(k, _)| !passing(k)).for_each(|(k, v)| flat(&format!("{at}/{}", word(k)), v, out)),
-        Value::Array(l) => l.iter().for_each(|v| {
+        Value::Array(l) => l.iter().for_each(|v| if v.get("pduLen").is_some() { flat(at, v, out) } else {
             let mut one = vec![];
             flat("", v, &mut one);
             one.sort();
@@ -358,7 +360,7 @@ fn picture(r: &Router, main: u32) -> Picture {
     }
     all.insert("nexthops".into(), nexthops(r));
     // Connections of LDP whose other side has died are kept for a while.
-    let ended = r.ns.try_sh("ss -Htn state fin-wait-1 state fin-wait-2 '( sport = :646 or dport = :646 )'").map_or(0, |t| t.lines().count() as u32);
+    let ended = r.ns.try_sh("ss -Htnp state fin-wait-1 state fin-wait-2 '( sport = :646 or dport = :646 )'").map_or(0, |t| t.matches("frr-ldp").count() as u32);
     all.insert("processes".into(), processes(main, ended));
     all.values_mut().for_each(|v| v.sort());
     all
@@ -480,7 +482,7 @@ impl Net {
             if o.status.success() {
                 break;
             }
-            let gone = ["frr has ended", "cannot connect", "not running", "No such file"].iter().any(|w| t.contains(w));
+            let gone = ["frr has ended", "cannot connect", "not running", "No such file", "refused"].iter().any(|w| t.contains(w));
             if !gone || Instant::now() > end {
                 self.complain(format!("router {}: {}: {}", r + 1, lines.lines().take(3).collect::<Vec<_>>().join("; "), t.trim()));
                 break;
@@ -488,7 +490,8 @@ impl Net {
             self.say(format!("router {}: again: {}", r + 1, t.trim()));
             std::thread::sleep(Duration::from_millis(100));
         }
-        *conf = Some(x.show("show running-config"));
+        // Nothing if the management has died in the meantime.
+        *conf = Some(x.show("show running-config")).filter(|c| c.starts_with('!'));
     }
 
     fn step(&self, r: usize, s: &Step) {
@@ -586,6 +589,15 @@ fn ready(l: &Line) -> bool {
 fn expected(line: &str, dies: bool) -> bool {
     let has = |all: &[&str]| all.iter().any(|w| line.contains(w));
     has(&["saving the configuration", " on d0: "]) || dies && has(&["SIGKILL", "the process died", "another instance", "rib.sock: "])
+}
+
+fn dump(net: &Net, seed: u64, ext: &str) {
+    let Ok(dir) = std::env::var("VM_SHARE") else { return };
+    for (r, x) in net.l.r.iter().enumerate() {
+        let t = ["nexthop-group rib", "ip route", "ipv6 route", "mpls table", "mpls ldp neighbor detail", "mpls ldp discovery detail", "mpls ldp binding"].map(|c| format!("==== {c}\n{}\n", x.show(&format!("show {c}"))));
+        let p = children(net.main(r)).into_iter().find(|c| c.1 == "ldp").unwrap().0;
+        std::fs::write(format!("{dir}/{seed}-{}.{ext}", r + 1), t.concat() + &x.ns.sh(&format!("ip nexthop; ip route show table all; ip -6 route; ip -f mpls route; echo ==== ss; ss -anpO | grep pid={p},; ss -xanpO | sed 's/^/ALL /'; ss -tano; ls -l /proc/{p}/fd"))).unwrap();
+    }
 }
 
 /// Returns what is wrong.
@@ -709,13 +721,7 @@ fn round(seed: u64, calm: bool) -> Vec<String> {
             }
         }
     }
-    if let Ok(dir) = std::env::var("VM_SHARE") {
-        for (r, x) in net.l.r.iter().enumerate() {
-            let t = ["nexthop-group rib", "ip route", "ipv6 route", "mpls table", "mpls ldp neighbor detail", "mpls ldp discovery detail", "mpls ldp binding"].map(|c| format!("==== {c}\n{}\n", x.show(&format!("show {c}"))));
-            let p = children(net.main(r)).into_iter().find(|c| c.1 == "ldp").unwrap().0;
-            std::fs::write(format!("{dir}/{seed}-{}.txt", r + 1), t.concat() + &x.ns.sh(&format!("ip nexthop; ip route show table all; ip -6 route; ip -f mpls route; echo ==== ss; ss -anpO | grep pid={p},; ss -tano; ls -l /proc/{p}/fd"))).unwrap();
-        }
-    }
+    dump(&net, seed, "txt");
     for (i, c) in caps.into_iter().enumerate() {
         std::fs::write(format!("{}/{seed}-{}.cap", std::env::var("VM_SHARE").unwrap(), i + 1), c.end()).unwrap();
     }
@@ -744,6 +750,10 @@ fn round(seed: u64, calm: bool) -> Vec<String> {
         }
         std::thread::sleep(Duration::from_secs(5));
     }
+    // The databases of the others keep what is out of reach until it is too old.
+    let far = [("ospf", "ip ospf "), ("isis", "isis database"), ("openfabric", "openfabric database")];
+    d.retain(|d| !far.iter().any(|(p, t)| !confs[1].contains(&format!("router {p}")) && d.contains(t)));
+    dump(&net, seed, "ref");
     bad.extend(d);
     bad.extend(net.complaints.into_inner().unwrap());
     if !bad.is_empty() {
