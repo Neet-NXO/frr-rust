@@ -120,16 +120,27 @@ impl Io for Hands {
 /// What an engine writes for its successor, in an order that is always the same.
 fn written(e: &mut Engine) -> Vec<u8> {
     let (a, mut b) = UnixStream::pair().unwrap();
+    // A connection keeps something, so there is mostly no need for a thread.
+    let large = e.msdp.sources.len() + e.groups.values().map(|g| 1 + g.sources.len()).sum::<usize>() > 100;
     let mut all = std::thread::scope(|s| {
-        let t = s.spawn(move || {
+        let mut read = move || {
             let mut v = vec![];
             b.read_to_end(&mut v).unwrap();
             v
-        });
-        let mut o = Out::new(a, 1).unwrap();
-        e.export(&mut o).unwrap();
-        drop(o.finish().unwrap());
-        t.join().unwrap()
+        };
+        let mut write = |a| {
+            let mut o = Out::new(a, 1).unwrap();
+            e.export(&mut o).unwrap();
+            drop(o.finish().unwrap());
+        };
+        if large {
+            let t = s.spawn(read);
+            write(a);
+            t.join().unwrap()
+        } else {
+            write(a);
+            read()
+        }
     });
     let mut l = vec![];
     while let Some(n) = all.first_chunk::<4>() {
@@ -143,7 +154,8 @@ fn written(e: &mut Engine) -> Vec<u8> {
 fn read(state: &[u8], e: &mut Engine) {
     let (mut a, b) = UnixStream::pair().unwrap();
     std::thread::scope(|s| {
-        s.spawn(move || a.write_all(state).unwrap());
+        let mut write = move || a.write_all(state).unwrap();
+        if state.len() > 50_000 { drop(s.spawn(write)) } else { write() }
         let mut i = In::new(b).unwrap();
         while let Some(r) = i.next().unwrap() {
             assert!(e.import(&r).unwrap(), "{}", r.kind());

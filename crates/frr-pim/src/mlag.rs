@@ -170,13 +170,16 @@ impl Link {
             Event::Pair(p) => {
                 self.stats.status += 1;
                 self.told = p;
-                if let (true, Some(until), Some(_)) = (first, self.until, &self.told) {
+                let sure = self.told.as_ref().is_some_and(|p| p.ready || !p.peer);
+                match self.until {
+                    // A process that has just started does not know everything at once.
+                    Some(_) if !sure => {}
                     // This one knows all entries. They follow now.
-                    self.until = Some(until.min(now + REPEAT));
-                    self.set_pair(self.told.clone());
-                // A process that has just started does not know everything at once.
-                } else if self.until.is_none() || self.told.as_ref().is_some_and(|p| p.ready || !p.peer) {
-                    self.settle();
+                    Some(until) if first => {
+                        self.until = Some(until.min(now + REPEAT));
+                        self.set_pair(self.told.clone());
+                    }
+                    _ => self.settle(),
                 }
             }
             Event::Entry(k, e) => {

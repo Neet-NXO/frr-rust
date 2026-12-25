@@ -14,6 +14,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use testnet::{available, eventually, has_ipv6, have, link, Frr, Host, Ns};
 
+mod handover;
+
 fn ready() -> bool {
     available() && have("multicast routing", Path::new("/proc/net/ip_mr_vif").exists()) && has_ipv6()
 }
@@ -104,6 +106,10 @@ const PORT: u16 = 5000;
 
 /// Send to a group, ten packets a second.
 fn sender(ns: &Ns, ifname: &str, src: &str, group: &str) -> Task {
+    stream(ns, ifname, src, group, Duration::from_millis(100))
+}
+/// The packets have numbers.
+fn stream(ns: &Ns, ifname: &str, src: &str, group: &str, every: Duration) -> Task {
     let i = ns.ifindex(ifname);
     let (src, group): (IpAddr, IpAddr) = (src.parse().unwrap(), group.parse().unwrap());
     let cell = Arc::new(Mutex::new(None::<UdpSocket>));
@@ -121,17 +127,26 @@ fn sender(ns: &Ns, ifname: &str, src: &str, group: &str) -> Task {
         }
         s
     };
+    let mut next = std::time::Instant::now();
     let f = move |n: &AtomicU64| {
-        if c2.lock().unwrap().as_ref().unwrap().send_to(&n.load(Ordering::Relaxed).to_be_bytes(), (group, PORT)).is_ok() {
-            n.fetch_add(1, Ordering::Relaxed);
+        // On average as many as asked for, however long a sleep takes.
+        while next <= std::time::Instant::now() {
+            if c2.lock().unwrap().as_ref().unwrap().send_to(&n.load(Ordering::Relaxed).to_be_bytes(), (group, PORT)).is_ok() {
+                n.fetch_add(1, Ordering::Relaxed);
+            }
+            next += every;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(every);
     };
     task(ns, f, setup, cell)
 }
 
 /// Join a group, from one source if given, and count what comes.
 fn receiver(ns: &Ns, ifname: &str, group: &str, source: Option<&str>) -> Task {
+    listener(ns, ifname, group, source, |_| ())
+}
+/// The same, and tell the number of each packet.
+fn listener(ns: &Ns, ifname: &str, group: &str, source: Option<&str>, mut got: impl FnMut(u64) + Send + 'static) -> Task {
     let i = ns.ifindex(ifname);
     let group: IpAddr = group.parse().unwrap();
     let source: Option<IpAddr> = source.map(|s| s.parse().unwrap());
@@ -140,6 +155,7 @@ fn receiver(ns: &Ns, ifname: &str, group: &str, source: Option<&str>) -> Task {
     let setup = move || {
         let s = UdpSocket::bind((group, PORT)).unwrap();
         s.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        sys::setopt(&s, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, &(4i32 << 20)).unwrap();
         frr_pim::kernel::join(s.as_raw_fd(), i, group, source).unwrap();
         s
     };
@@ -147,6 +163,7 @@ fn receiver(ns: &Ns, ifname: &str, group: &str, source: Option<&str>) -> Task {
         let mut b = [0; 100];
         if c2.lock().unwrap().as_ref().unwrap().recv_from(&mut b).is_ok() {
             n.fetch_add(1, Ordering::Relaxed);
+            got(u64::from_be_bytes(b[..8].try_into().unwrap()));
         }
     };
     task(ns, f, setup, cell)
