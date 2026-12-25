@@ -37,7 +37,9 @@ impl Router {
 
     pub fn run_with(ns: &Ns, dir: &std::path::Path, conf: &str, more: &[&str], env: &[(&str, &str)]) -> Child {
         std::fs::write(dir.join("frr.conf"), conf).unwrap();
-        let log = std::fs::File::create(dir.join("log")).unwrap();
+        // Processes of the last run can still have it.
+        let _ = std::fs::remove_file(dir.join("log"));
+        let log = std::fs::File::create_new(dir.join("log")).unwrap();
         Command::new("ip")
             .args(["netns", "exec", &ns.name, env!("CARGO_BIN_EXE_frr"), "-f"])
             .arg(dir.join("frr.conf"))

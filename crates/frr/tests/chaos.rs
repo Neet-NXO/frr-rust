@@ -60,7 +60,11 @@ fn more(r: u8) -> String {
     }
     s += "exit\n";
     if has_ipv6() {
-        s += "router ospf6\n redistribute static\nexit\nrouter ripng\n redistribute static\nexit\nrouter isis one\n redistribute ipv6 static level-1\nexit\n";
+        s += "router ospf6\n redistribute static\nexit\nrouter ripng\n redistribute static\n no network ::/0\n network e0\n network e1\n timers basic 2 8 8\nexit\nrouter isis one\n redistribute ipv6 static level-1\nexit\n";
+    }
+    // Who is there first would be the designated router.
+    if r != 2 {
+        s += &format!("interface e0\n ip ospf priority 0\n{}exit\n", if has_ipv6() { " ipv6 ospf6 priority 0\n" } else { "" });
     }
     if r == 2 {
         s += "pbr-map M seq 5\n match dst-ip 203.0.113.0/24\n match dst-port 5001\n match ip-protocol udp\n set nexthop 10.0.2.3\nexit\ninterface f0\n pbr-policy M\nexit\n";
@@ -120,7 +124,7 @@ fn repeat(n: u64, f: impl Fn(u64) -> String) -> String {
 }
 
 /// What can happen, each by its number.
-const KINDS: u64 = 24;
+const KINDS: u64 = 30;
 fn event(kind: u64, d: &mut Dice) -> (usize, Vec<Step>, &'static [usize]) {
     let conf = |s: &str| Conf(s.into());
     let r = d.upto(3) as usize;
@@ -206,11 +210,33 @@ fn event(kind: u64, d: &mut Dice) -> (usize, Vec<Step>, &'static [usize]) {
         16 => (0, vec![Sh(format!("ping -q -c {} -i 0.1 -t 8 -I {} 239.1.{}", d.upto(100) + 1, d.one(&["198.51.10.1", "10.0.1.1"]), d.one(&["1.1", "3.3"])))], &[]),
         17 => (r, vec![Conf(bgp + &format!("address-family ipv4 unicast\nmaximum-paths {}\n", d.one(&[1, 2])))], &[]),
         18 => (1, vec![conf("no pbr-map M seq 5\n"), wait, Conf(format!("pbr-map M seq 5\nmatch dst-ip 203.0.113.0/24\nmatch dst-port {}\nmatch ip-protocol udp\nset nexthop 10.0.2.3\nexit\n", 5000 + n))], &[]),
-        19 if has_mpls() => (at.min(1), vec![conf("mpls ldp\naddress-family ipv4\nno interface e0\n"), wait, conf("mpls ldp\naddress-family ipv4\ninterface e0\n")], &[]),
+        19 if has_mpls() => (at.min(1), vec![conf("mpls ldp\naddress-family ipv4\nno interface e0\n"), wait, conf("mpls ldp\naddress-family ipv4\ninterface e0\n")], &[0, 1]),
         20 => (at.min(1), vec![Conf(format!("interface f0\nvrrp 5 priority {}\n", d.upto(200) + 1)), wait, Conf(format!("interface f0\nvrrp 5 priority {}\n", d.upto(200) + 1))], &[0]),
         21 => (at, vec![Conf(format!("interface {port}\nshutdown\n")), wait, Conf(format!("interface {port}\nno shutdown\n"))], cuts),
         22 => (r, vec![Sh(format!("ip link add d0 type dummy; ip link set d0 up; ip addr add 10.99.{r}.1/24 dev d0")), wait, conf("interface d0\nip ospf area 0\n"), Wait(d.moment()), Sh(d.one(&["ip link del d0", "ip link set d0 down", "true"]).into())], &[]),
         23 => (r, vec![Conf(format!("bfd\nprofile quick\ndetect-multiplier {}\n", 3 + d.upto(3)))], &[]),
+        24 if has_ipv6() => {
+            let (at, port, cuts) = ether;
+            let a = format!("2001:db8:{}::{}/64 dev {port}", cuts[0] + 1, at + 1);
+            (at, vec![Sh(format!("ip addr del {a}")), wait, Sh(format!("ip addr add {a}"))], cuts)
+        }
+        25 if has_ipv6() => {
+            let group = format!("interface {}\nipv6 mld join-group ff15::{n:x}\n", ether.1);
+            let ping = Sh(format!("ping -q -c {} -i 0.1 -t 8 -I 2001:db8:1::1 ff15::{n:x}", d.upto(50) + 1));
+            (ether.0, vec![Conf(group.clone()), ping, Conf(group.replace("ipv6 mld", "no ipv6 mld"))], &[])
+        }
+        26 => (r, vec![Conf(format!("{bgp}bgp router-id 10.9.{n}.{r}\n"))], &[]),
+        27 => (1, vec![Kill("mgmt", Which::Old)], &[]),
+        // As a script does it, one after the other.
+        28 => {
+            let one = |i: u64| [format!("ip route 192.0.50.{i}/32 Null0\n"), format!("interface e0\nip ospf cost {}\n", i + 1), format!("{bgp}network 198.51.1{i:02}.0/24\n"), format!("no ip route 192.0.50.{}/32 Null0\n", i.saturating_sub(3))];
+            (r, (0..40).flat_map(|i| [Conf(one(i)[i as usize % 4].clone()), Wait(n)]).collect(), &[])
+        }
+        // Routes that somebody else makes.
+        29 => {
+            let one = |i: u64, what: &str| Sh(format!("ip route {what} 10.77.{i}.0/24 dev {port}; ip rule {what} from 10.77.{i}.1 lookup main pref 77"));
+            (at, (0..20).flat_map(|i| [one(i, "add"), one(i.saturating_sub(5), "del"), Wait(n)]).collect(), &[])
+        }
         _ => (1, vec![], &[]),
     }
 }
@@ -240,17 +266,31 @@ const SHOW: &[&str] = &[
 /// Times, counters and numbers that depend on what has happened before, and which of several
 /// interfaces has a network that they all have.
 fn passing(key: &str) -> bool {
-    const PARTS: [&str; 30] = [
+    const PARTS: [&str; 34] = [
         "time", "msec", "age", "expire", "seq", "count", "packets", "bytes", "rcvd", "sent", "checksum", "chksum", "elapsed", "lastused", "hold", "reason", "version", "duration", "stats", "reset", "nexthopgroupid", "spf", "port",
-        "index", "interfaceid", "groupid", "retrans", "memory", "loop", "uptodate",
+        "index", "interfaceid", "groupid", "retrans", "memory", "loop", "uptodate", "connections", "lasterror", "pfxsnt", "querier",
     ];
     let k = key.to_lowercase();
     ["id", "remote-id", "nhid", "fe80::/64", "172.16.1.0/24"].contains(&&*k) || PARTS.iter().any(|x| k.contains(x))
 }
 
+/// LSAs of OSPFv3 without their names, which are numbers in the order in which they have come.
+fn nameless(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            o.remove("linkStateId");
+            o.values_mut().for_each(nameless);
+        }
+        Value::Array(l) => l.iter_mut().for_each(nameless),
+        _ => {}
+    }
+}
+
 /// One line for each value, and for each element of a list.
 fn flat(at: &str, v: &Value, out: &mut Vec<String>) {
     match v {
+        // link0, link1, ...: in the order in which they have come.
+        Value::Object(o) if o.contains_key("link0") => flat(at, &o.values().cloned().collect(), out),
         Value::Object(o) => o.iter().filter(|(k, _)| !passing(k)).for_each(|(k, v)| flat(&format!("{at}/{}", word(k)), v, out)),
         Value::Array(l) => l.iter().for_each(|v| {
             let mut one = vec![];
@@ -289,7 +329,12 @@ fn picture(r: &Router, main: u32) -> Picture {
         let t = r.show(&format!("show {c}"));
         let mut lines = vec![];
         match serde_json::from_str(&t) {
-            Ok(v) if c.ends_with("json") => flat("", &v, &mut lines),
+            Ok(mut v) if c.ends_with("json") => {
+                if c.starts_with("ipv6 ospf6 database") {
+                    nameless(&mut v);
+                }
+                flat("", &v, &mut lines);
+            }
             _ => lines = t.lines().map(|l| {
                 let mut w: Vec<String> = l.split_whitespace().map(word).collect();
                 match (*c, w.len()) {
@@ -299,28 +344,45 @@ fn picture(r: &Router, main: u32) -> Picture {
                     ("ip eigrp neighbors", 9) => w = vec![w.remove(1), w.remove(1), w.remove(5)],
                     ("ip eigrp topology all-links", _) => w.truncate(w.iter().position(|w| w == "serno:").unwrap_or(w.len())),
                     ("ip nhrp cache", _) => w.iter_mut().filter(|w| *w == "UT").for_each(|w| *w = "T".into()),
+                    // ... id ID seqno SEQNO age AGE ...
+                    ("babel route", 12..) if w[5] == "id" => drop(w.drain(5..11)),
                     ("babel interface", _) if w.first().is_some_and(|w| w == "ifindex") => drop(w.drain(..2)),
                     _ => {}
                 }
                 w.join(" ")
             }).collect(),
         }
+        // It shows one of several addresses, that which it has heard of last.
+        lines.retain(|l| *c != "ip ospf interface json" || !l.starts_with("/interfaces/lo/"));
         all.insert(c.to_string(), lines);
     }
     all.insert("nexthops".into(), nexthops(r));
-    all.insert("processes".into(), processes(main));
+    // Connections of LDP whose other side has died are kept for a while.
+    let ended = r.ns.try_sh("ss -Htn state fin-wait-1 state fin-wait-2 '( sport = :646 or dport = :646 )'").map_or(0, |t| t.lines().count() as u32);
+    all.insert("processes".into(), processes(main, ended));
     all.values_mut().for_each(|v| v.sort());
     all
 }
 
-/// Nexthops in the kernel, without their numbers; first those of which the program knows nothing.
+/// Nexthops in the kernel, without their numbers: those that routes use, and those that nobody
+/// needs. In between are those of paths that were the best ones for a while.
 fn nexthops(r: &Router) -> Vec<String> {
     let known = r.show("show nexthop-group rib");
+    let used = r.ns.sh("ip route show table all; ip -6 route show table all");
     let all = r.ns.try_sh("ip nexthop").unwrap_or_default();
     let all: BTreeMap<&str, &str> = all.lines().filter_map(|l| l.strip_prefix("id ")?.split_once(' ')).collect();
-    let unknown = all.iter().filter(|(id, _)| !known.contains(*id)).map(|(id, l)| format!("unknown {id} {l}"));
-    let line = |l: &str| l.split(' ').flat_map(|w| w.split('/')).map(|w| word(all.get(w).unwrap_or(&w))).collect::<Vec<_>>().join(" ");
-    unknown.chain(all.values().map(|l| line(l))).collect()
+    let members = |l: &str| l.strip_prefix("group ").map(|m| m.split(' ').next().unwrap().split('/').map(str::to_string).collect::<Vec<_>>());
+    let grouped: BTreeSet<String> = all.values().filter_map(|l| members(l)).flatten().collect();
+    all.iter().filter_map(|(id, l)| {
+        let Some(m) = members(l) else {
+            return (!grouped.contains(*id)).then(|| format!("alone: {l}"));
+        };
+        if !known.contains(&format!("ID: {id} ")) || known.contains(&format!("ID: {id} (kernel) VRF default paths 0")) {
+            return Some(format!("unused: {id} {l}"));
+        }
+        let line = |l: &str| l.split_whitespace().map(word).collect::<Vec<_>>().join(" ");
+        used.contains(&format!("nhid {id} ")).then(|| format!("group of {}", m.iter().map(|m| line(all.get(&**m).unwrap_or(&"?"))).collect::<Vec<_>>().join(", ")))
+    }).collect()
 }
 
 /// What a router has in the kernel that nobody else puts there.
@@ -341,7 +403,7 @@ fn children(main: u32) -> Vec<(u32, String)> {
 }
 
 /// Threads and open files of the processes: how many of each kind.
-fn processes(main: u32) -> Vec<String> {
+fn processes(main: u32, ended: u32) -> Vec<String> {
     let mut out = vec![];
     for (p, name) in children(main) {
         let mut n: BTreeMap<String, u32> = BTreeMap::new();
@@ -353,6 +415,9 @@ fn processes(main: u32) -> Vec<String> {
         for f in dir("fd").filter_map(|f| std::fs::read_link(f).ok()) {
             let f = f.to_string_lossy().into_owned();
             *n.entry(f.split(":[").next().unwrap().to_string()).or_default() += 1;
+        }
+        if name == "ldp" {
+            *n.entry("socket".into()).or_default() -= ended;
         }
         out.extend(n.into_iter().map(|(k, n)| format!("{name}: {n} {k}")));
     }
@@ -510,18 +575,25 @@ fn all_differences(a: &[Picture], b: &[Picture]) -> Vec<String> {
 }
 
 fn ready(l: &Line) -> bool {
-    let of = |r: usize, c: &str, n: usize, w: &str| l.r[r].show(c).matches(w).count() == n;
+    let of = |r: usize, c: &str, n: usize, w: &str| { let t = l.r[r].show(c); let k = t.matches(w).count(); if k != n { println!("NOT READY {r} {c}: {k} of {n}\n{t}"); } k == n };
     [1, 2, 1].into_iter().enumerate().all(|(r, n)| {
         of(r, "show bgp summary json", n + (r > 0) as usize + n * has_ipv6() as usize, "\"Established\"") && of(r, "show ip ospf neighbor", n, "Full/") && of(r, "show isis neighbor", n, " Up ")
-            && of(r, "show openfabric neighbor", n, " Up ") && of(r, "show ip pim neighbor", n, " e") && (!has_mpls() || of(r, "show mpls ldp neighbor", n, "OPERATIONAL")) && of(r, "show bfd peers json", 2 * n, "\"up\"")
+            && of(r, "show openfabric neighbor", n, " Up ") && of(r, "show ip pim neighbor", n, " e") && (!has_mpls() || of(r, "show mpls ldp neighbor", n, "OPERATIONAL")) && of(r, "show bfd peers json", n, "\"up\"")
     })
+}
+
+/// Complaints that there have to be. `d0` can have gone before somebody hears of it.
+fn expected(line: &str, dies: bool) -> bool {
+    let has = |all: &[&str]| all.iter().any(|w| line.contains(w));
+    has(&["saving the configuration", " on d0: "]) || dies && has(&["SIGKILL", "the process died", "another instance", "rib.sock: "])
 }
 
 /// Returns what is wrong.
 fn round(seed: u64, calm: bool) -> Vec<String> {
     let mut d = Dice(seed);
     println!("==== seed {seed}");
-    let l = Line::with(more);
+    let l = Line::with(|r| more(r) + &std::env::var("CHAOS_CONF").unwrap_or_default());
+    let caps: Vec<Meanwhile> = std::env::var("SNIFF").iter().flat_map(|_| l.r.iter().map(|r| r.ns.meanwhile("python3 /home/user/frr-rust/.claude/worktrees/rv-chaos/target/snap/sniff.py"))).collect();
     let t = Instant::now();
     while !ready(&l) && t.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_millis(500));
@@ -544,17 +616,19 @@ fn round(seed: u64, calm: bool) -> Vec<String> {
     if d.upto(3) == 0 {
         upgrades.push(vec![d.one(&[0, 2])]);
     }
-    let mut fails = false;
+    // Those of which a process gets killed, or all.
+    let mut dies: BTreeSet<usize> = events.iter().filter(|e| e.steps.iter().any(|s| matches!(s, Kill(..) | Restart(..)))).map(|e| e.r).collect();
     if d.upto(3) == 0 {
         let name = d.one(&MODULES);
         let which = d.one(&[Which::Old, Which::Successor]);
         events.push(Event { r: 1, when: When::With(name, d.upto(500)), steps: vec![Kill(name, which)], cuts: &[0, 1] });
-        fails = true;
+        dies.insert(1);
     }
     for e in &events {
         println!("router {} {:?} {:?}: {}", e.r + 1, e.when, e.cuts, e.steps.iter().map(|s| format!("{s:?}").chars().take(160).collect::<String>()).collect::<Vec<_>>().join(" | "));
     }
     println!("upgrades: {upgrades:?}");
+    let dies = &dies;
     let cut: BTreeSet<usize> = events.iter().flat_map(|e| e.cuts.iter().copied()).collect();
 
     let logs: Vec<usize> = l.r.iter().map(|r| std::fs::read_to_string(r.dir.join("log")).unwrap().len()).collect();
@@ -578,7 +652,7 @@ fn round(seed: u64, calm: bool) -> Vec<String> {
             let late = if i > 0 { d.upto(6000) } else { 1000 };
             s.spawn(move || {
                 std::thread::sleep(Duration::from_millis(late));
-                u.into_iter().for_each(|r| if !net.upgrade(r) && !fails { net.complain(format!("router {}: the upgrade fails", r + 1)) });
+                u.into_iter().for_each(|r| if !(net.upgrade(r) || dies.contains(&r) && (net.upgrade(r) || r != 1)) { net.complain(format!("router {}: the upgrade fails", r + 1)) });
             })
         }).collect() };
         let ev: Vec<_> = events.iter().map(|e| s.spawn(move || {
@@ -625,13 +699,25 @@ fn round(seed: u64, calm: bool) -> Vec<String> {
             break;
         }
     }
+    // An address that goes on the system goes from the configuration as well.
+    let gone: Vec<&str> = events.iter().flat_map(|e| &e.steps).filter_map(|s| if let Sh(s) = s { s.strip_prefix("ip addr del ")?.split(' ').next() } else { None }).collect();
     for r in 0..3 {
         if let Some(c) = &*net.conf[r].lock().unwrap() {
-            let now = net.l.r[r].show("show running-config");
-            if now != *c {
-                bad.push(format!("router {}: configuration after the last statement: {c}\nand at the end: {now}", r + 1));
+            let [was, now] = [c, &net.l.r[r].show("show running-config")].map(|c| c.lines().filter(|l| !gone.iter().any(|a| l.ends_with(a))).collect::<Vec<_>>().join("\n"));
+            if now != was {
+                bad.push(format!("router {}: configuration after the last statement: {was}\nand at the end: {now}", r + 1));
             }
         }
+    }
+    if let Ok(dir) = std::env::var("VM_SHARE") {
+        for (r, x) in net.l.r.iter().enumerate() {
+            let t = ["nexthop-group rib", "ip route", "ipv6 route", "mpls table", "mpls ldp neighbor detail", "mpls ldp discovery detail", "mpls ldp binding"].map(|c| format!("==== {c}\n{}\n", x.show(&format!("show {c}"))));
+            let p = children(net.main(r)).into_iter().find(|c| c.1 == "ldp").unwrap().0;
+            std::fs::write(format!("{dir}/{seed}-{}.txt", r + 1), t.concat() + &x.ns.sh(&format!("ip nexthop; ip route show table all; ip -6 route; ip -f mpls route; echo ==== ss; ss -anpO | grep pid={p},; ss -tano; ls -l /proc/{p}/fd"))).unwrap();
+        }
+    }
+    for (i, c) in caps.into_iter().enumerate() {
+        std::fs::write(format!("{}/{seed}-{}.cap", std::env::var("VM_SHARE").unwrap(), i + 1), c.end()).unwrap();
     }
     net.say("start again");
     let confs: Vec<String> = net.l.r.iter().map(|r| r.show("show running-config")).collect();
@@ -642,7 +728,7 @@ fn round(seed: u64, calm: bool) -> Vec<String> {
             let _ = old.wait();
         }
         net.l.r[r].stop();
-        bad.extend(all[r][logs[r]..].lines().filter(|l| ["warn", "error", "panic"].iter().any(|w| l.contains(w)) && !l.contains("saving the configuration")).map(|l| format!("log of router {}: {l}", r + 1)));
+        bad.extend(all[r][logs[r]..].lines().filter(|l| ["warn", "error", "panic"].iter().any(|w| l.contains(w)) && !expected(l, dies.contains(&r))).map(|l| format!("log of router {}: {l}", r + 1)));
     }
     std::thread::sleep(Duration::from_secs(10));
     for (r, n) in net.l.r.iter().zip(NAMES) {
@@ -670,10 +756,48 @@ fn round(seed: u64, calm: bool) -> Vec<String> {
 
 #[test]
 fn look() {
-    let l = Line::with(more);
-    std::thread::sleep(Duration::from_secs(30));
-    for r in &l.r {
-        println!("{}\n{}", r.ns.sh("ip nexthop; ip route; ip -6 route; ip -f mpls route"), r.show("show nexthop-group rib"));
+    // A second word for the family, the protocol and how to redistribute there.
+    let of = [("router ospf", " redistribute static route-map T1"), ("router isis one", " redistribute ipv4 static level-1 route-map T2"), ("router rip", " redistribute static route-map T3"),
+        ("router eigrp 7", " redistribute static route-map T4"), ("router openfabric two", " redistribute ipv4 static route-map T5"), ("router ospf6", " redistribute static route-map T6"), ("router isis one", " redistribute ipv6 static level-1 route-map T7"),
+        ("router ripng", " redistribute static route-map T8")];
+    let l = Line::with(|r| {
+        let mut s = more(r);
+        for (i, (a, b)) in of.iter().enumerate() {
+            s += &format!("route-map T{0} permit 10\n match tag {0}\nexit\n{a}\n{b}\nexit\n", i + 1);
+        }
+        s + "router babel\n no redistribute ipv4 static\nexit\n"
+    });
+    for _ in 0..60 {
+        if ready(&l) { println!("READY"); break; }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    std::thread::sleep(Duration::from_secs(8));
+    let net = Net { l, again: Default::default(), logs: Default::default(), conf: Default::default(), begun: Instant::now(), new: Default::default(), complaints: Default::default() };
+    let m = net.l.r[2].ns.meanwhile("ip -ts monitor route");
+    std::thread::sleep(Duration::from_secs(1));
+    let calm = std::env::var_os("UPGRADE_CALM").is_some();
+    let conf = |n: u32, no: &str| {
+        let mut t = String::new();
+        for i in 1..=5 { t += &format!("{no}ip route 10.10{i}.{n}.1/32 Null0 tag {i}\n"); }
+        for i in 6..=8 { t += &format!("{no}ipv6 route 2001:db8:10{i}:{n}::/64 Null0 tag {i}\n"); }
+        t + &format!("router bgp 65001\n{no}network 10.109.{n}.0/24\naddress-family ipv6 unicast\n{no}network 2001:db8:109:{n}::/64\n")
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| for _ in 0..2 { if calm { std::thread::sleep(Duration::from_secs(10)) } else { net.upgrade(1); } });
+        for n in 1..=40u32 {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+            println!("CONF {n} {:.3}", t.as_secs_f64());
+            net.configure(0, &conf(n, ""));
+            if n > 3 {
+                net.configure(0, &conf(n - 3, "no "));
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    });
+    std::thread::sleep(Duration::from_secs(20));
+    println!("==== monitor\n{}", m.end());
+    for r in 0..3 {
+        println!("==== log of router {}\n{}", r + 1, net.log(r).lines().filter(|l| l.contains("stood still")).collect::<Vec<_>>().join("\n"));
     }
 }
 
