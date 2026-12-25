@@ -86,7 +86,7 @@ impl Module for Fake {
             }
         }
         match self.name {
-            "dd" => Some(Demand { need, word: None }),
+            "dd" => Some(Demand { need, word: None }).filter(|_| !is_broken("dd", "always")),
             "ee" => Some(Demand { need: |_| Need::No, word: Some("ee") }),
             _ => None,
         }
@@ -1722,15 +1722,27 @@ fn upgrade_after_crashes() {
     let new = version(&t, "v1", "");
     let (ok, said) = upgrade(&t, &new, &[]);
     assert!(ok == Some(0), "{said} {}", t.log());
+    // `systemctl reload` while there is no management.
+    (0..4).for_each(|_| crash("mgmt"));
+    kill(t.pid("mgmt"), libc::SIGKILL);
+    eventually("the end of mgmt", || t.log().contains("starting it again in 8 s"));
+    std::fs::write(t.dir.join("frr.conf"), CONF.replace("aa 1", "aa new")).unwrap();
+    kill(t.p.id() as i32, libc::SIGHUP);
+    // Which one of its processes always runs is up to the program.
+    let new = version(&t, "v1a", "dd always");
+    let (ok, said) = upgrade(&t, &new, &[]);
+    assert!(ok == Some(0), "{said} {}", t.log());
+    eventually("reload", || t.conf().contains(" aa new\n"));
+    eventually("dd", || t.pid("dd") > 0);
     // One with which the management does not work: nothing is left of it.
     let (conf, pids) = (t.conf(), t.pids());
     let (ok, said) = upgrade(&t, &version(&t, "v2", "aa;mgmt crash"), &[]);
-    assert!(ok == Some(1) && said.contains("frr upgrade: version v1 goes on: the management fails\n"), "{said} {}", t.log());
+    assert!(ok == Some(1) && said.contains("frr upgrade: version v1a goes on: the management fails\n"), "{said} {}", t.log());
     assert_eq!((runs(&t), t.pids(), t.conf()), (new, pids, conf));
     // Nobody waits for a process that would be started again only much later.
     (0..4).for_each(|_| crash("bb"));
     kill(t.pid("bb"), libc::SIGKILL);
-    eventually("the end of bb", || t.log().contains("starting it again in 8 s"));
+    eventually("the end of bb", || t.log().contains("the process of bb ended (signal: 9 (SIGKILL)); starting it again in 8 s"));
     let start = Instant::now();
     let (ok, said) = upgrade(&t, &version(&t, "v3", "aa"), &[]);
     assert!(ok == Some(0) && start.elapsed() < Duration::from_secs(6), "{:?} {said} {}", start.elapsed(), t.log());

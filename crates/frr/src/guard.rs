@@ -95,6 +95,7 @@ struct Saved {
     control: RawFd,
     procs: Vec<SavedProc>,
     report: Report,
+    reload: bool,
 }
 
 /// Times in milliseconds from now.
@@ -332,11 +333,12 @@ impl Guard {
             });
             let p = &mut procs[i];
             let known = p.name == MGMT || self.modules.contains(&p.name);
-            p.wanted = o.wanted && known;
+            // In the other program it can have been one that only runs when needed.
+            p.wanted = known && (o.wanted || !self.optional.contains(&p.name));
             (p.pid, p.program, p.failures, p.restarted) = (o.pid, o.program, o.failures, o.restarted);
             p.stale = o.stale && from.is_ok();
             // One that waits before it is tried again does not have to: this is another program.
-            (p.end_by, p.start_at) = (at(o.end_in), o.start_in.filter(|_| p.wanted).map(|_| Instant::now()));
+            (p.end_by, p.start_at) = (at(o.end_in), (p.wanted && p.pid.is_none()).then(Instant::now));
             if p.name == MGMT {
                 // What it has done before says nothing about this upgrade, see `watch`.
                 p.failures = 0;
@@ -356,7 +358,7 @@ impl Guard {
             Err(why) => report.back = why.into(),
         }
         info!("going on as version {}", self.version());
-        let mut w = Work { locks, control, procs, report: Some(report), previous, check: None, heard: Instant::now(), reload: false };
+        let mut w = Work { locks, control, procs, report: Some(report), previous, check: None, heard: Instant::now(), reload: s.reload };
         // The management replaces the others when it starts.
         let more = !self.plan(&w).is_empty();
         match w.procs.iter_mut().find(|p| p.name == MGMT) {
@@ -419,6 +421,7 @@ impl Guard {
                 start_in: until(p.start_at),
             }).collect(),
             report: w.report.clone().unwrap_or_default(),
+            reload: w.reload,
         };
         let p = self.run_dir.join(STATE);
         let t = serde_json::to_string(&s).map_err(|e| e.to_string())?;
@@ -830,7 +833,7 @@ mod tests {
     #[test]
     fn same_as_in_the_last_release() {
         let report = r#"{"from":"10.7.1","to":"10.7.2","began":7,"all":true,"state":"Running","steps":["bgp: done"],"back":"x","left":"y"}"#;
-        let saved = format!(r#"{{"locks":[3,4],"control":5,"procs":[{{"name":"bgp","wanted":true,"end_in":1,"sockets":[["rib",6]],"pid":8,"program":{{"version":"10.7.1","code":"ab"}},"stale":true,"ran":9,"failures":2,"restarted":true,"start_in":null}}],"report":{report}}}"#);
+        let saved = format!(r#"{{"locks":[3,4],"control":5,"procs":[{{"name":"bgp","wanted":true,"end_in":1,"sockets":[["rib",6]],"pid":8,"program":{{"version":"10.7.1","code":"ab"}},"stale":true,"ran":9,"failures":2,"restarted":true,"start_in":null}}],"report":{report},"reload":true}}"#);
         let status = format!(r#"{{"version":"10.7.1","code":"cd","upgrade":{report},"processes":[{{"name":"bgp","pid":8,"version":"10.7.1","code":"ab"}}]}}"#);
         let value = |t: &str| serde_json::from_str::<Value>(t).unwrap();
         let again = [
