@@ -951,6 +951,8 @@ answers() { [ -n "$(running)" ]; }
 
 restart_own() {
 	step "Restarting the service"
+	# systemd refuses another start after some of a program that ends at once.
+	quiet systemctl reset-failed frr.service || true
 	quiet systemctl restart frr.service && sleep 2 && answers
 }
 
@@ -1137,6 +1139,7 @@ restore_frr() {
 	[ "$ENABLED" != enabled ] || quiet systemctl enable frr.service || true
 	for p in $UNITS; do
 		[ "$p" = frr.service ] || quiet systemctl enable "$p" || true
+		quiet systemctl reset-failed "$p" || true
 		quiet systemctl restart "$p" || failed=1
 	done
 	if [ -z "$UNITS" ] && [ -n "$WAS_RUNNING" ]; then
