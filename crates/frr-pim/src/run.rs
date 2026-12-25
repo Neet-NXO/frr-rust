@@ -253,6 +253,7 @@ impl<const V6: bool> Pim<V6> {
             // Timers that are due now are left to the next process.
             v.e.hold = true;
             v.e.advance(now);
+            v.e.before_pause(Self::HANDOVER_LIMIT.as_millis() as Ms);
             Self::after(v);
             let k = v.kern.borrow();
             to.put("vrf", &Start { name: name.clone(), id: v.id, table: k.table, cleared: v.cleared.clone() })?;
@@ -726,7 +727,8 @@ impl<const V6: bool> Protocol for Pim<V6> {
         let t = self.ms(now);
         self.write(to, t).map_err(|e| e.to_string())
     }
-    // Joins and the messages of MSDP can wait for much longer than a hand-over takes.
+    // Other Joins than those sent before, and the messages of MSDP, can wait for much longer than
+    // a hand-over takes.
     fn overlap(&mut self, now: Instant) {
         let t = self.ms(now);
         self.vrfs.values_mut().for_each(|v| v.e.hellos(t));

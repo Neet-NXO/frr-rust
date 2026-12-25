@@ -128,8 +128,7 @@ impl Engine {
             p.conf = want.remove(a).map(|w| w.0).unwrap_or_default();
         }
 
-        let all: Vec<(IpAddr, Option<IpAddr>)> = self.groups.iter().flat_map(|(g, e)| [(*g, None)].into_iter().chain(e.sources.keys().map(|s| (*g, Some(*s))))).collect();
-        all.into_iter().for_each(|(g, s)| self.arm(s, g));
+        self.entries().into_iter().for_each(|(g, s)| self.arm(s, g));
         self.bsr_arm();
         self.autorp_arm();
         self.msdp_arm();
