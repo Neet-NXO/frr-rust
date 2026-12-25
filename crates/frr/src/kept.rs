@@ -224,6 +224,11 @@ pub fn without_effect(lines: &[ConfigLine]) -> Vec<(String, &'static str)> {
     lines.iter().filter_map(idle).collect()
 }
 
+/// Whether this is about something that is on in FRR, and that nobody can turn off here.
+pub fn is_always_on(l: &ConfigLine) -> bool {
+    find(l).is_some_and(|f| matches!(f.1.keep, Keep::On))
+}
+
 /// A remark for whoever tries a configuration out.
 pub fn note(lines: &[ConfigLine]) -> String {
     const MANY: usize = 12;

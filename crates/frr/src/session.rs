@@ -1,27 +1,71 @@
 //! One user of the command line, or one script.
 
 use crate::capabilities;
-use crate::grammar::Match;
+use crate::grammar::{also, Match};
 use crate::host::Host;
+use crate::kept;
 use crate::logging::local_time;
 use crate::notices::{span, taken_back, Notices};
 use crate::check;
 use crate::password;
+use crate::plain::{self, Plain};
 use crate::saving::Change;
+use crate::search::Filter;
 use crate::tree::{self, Tree};
+use crate::values::Values;
 use module_api::*;
 use std::io::{self, Write};
+use std::string::FromUtf8Error;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Commands of the host itself.
-pub const COMMANDS: &[Command] = {
+/// Commands of the host itself, as FRR has them.
+pub const COMMANDS: &[Command] = &[
+    Command::exec("configure [terminal [file-lock]]", "Change the configuration; each statement takes effect at once and is saved, a route map when you leave it; `file-lock`: nobody else can change anything meanwhile"),
+    Command::exec("show running-config [DAEMON] [no-header]", "Configuration in effect, of all modules or one"),
+    Command::exec("show startup-config", "Saved configuration"),
+    Command::exec("show modules", "Protocols and their state"),
+    Command::exec("show daemons", "Names of the protocols that are running"),
+    Command::exec("show version [json]", "Version"),
+    Command::exec("show memory [DAEMON]", "Memory of the processes, or of one, and of the protocols"),
+    Command::exec("show history", "The lines that were entered here"),
+    Command::exec("write [<memory|file|integrated>]", "Save the configuration now, also if another program has changed the file; not necessary otherwise"),
+    Command::exec("write terminal [DAEMON] [no-header]", "Configuration in effect, of all modules or one"),
+    Command::exec("copy running-config startup-config", "The same as write"),
+    Command::exec("copy FILE running-config", "Add a file to the configuration"),
+    Command::exec("exit", "Leave"),
+    Command::exec("quit", "Leave"),
+    Command::exec("end", "Stay here; leaves the configuration mode elsewhere"),
+    Command::exec("enable", "Allow everything; for users of telnet, who can have to enter a password"),
+    Command::exec("disable", "Allow only to look, as before `enable`"),
+    Command::exec("terminal monitor [DAEMON]", "Show log messages here as they come, of all modules or one; `log monitor` says which"),
+    Command::exec("no terminal monitor [DAEMON]", "Show no log messages here"),
+    Command::exec("terminal length (0-4294967295)", "Lines after which long output stops, 0 for no pauses"),
+    Command::exec("terminal no length", "The usual pauses in long output"),
+    Command::exec("no terminal length [(0-4294967295)]", "The usual pauses in long output"),
+    Command::exec("terminal paginate", "The usual pauses in long output"),
+    Command::exec("no terminal paginate", "No pauses in long output"),
+    Command::exec("ping [<ip|ipv6>] HOST [source ADDRESS] [count (1-1000)] [dontfragment]", "Send echo requests from this machine"),
+    Command::exec("traceroute [<ip|ipv6>] HOST", "Find the way to a host"),
+    Command::exec("mtrace SOURCE [GROUP]", "Find the way of multicast from a source"),
+    Command::exec("list [permutations]", "The commands that are known here"),
+    Command::exec("find REGEX...", "Commands that a regular expression fits, and where they are known"),
+    Command::exec("clear", "Clear the screen"),
+    Command::exec("output file FILE", "Write what follows into a file instead"),
+    Command::exec("no output file [FILE]", "Write to the terminal again"),
+];
+
+/// Commands that FRR does not have. Where an abbreviation could be one of these or one of
+/// FRR's, it is the latter: that is what people have in their fingers.
+pub const OURS: &[Command] = {
     use Section::*;
     &[
         Command::exec("configure transaction [exclusive]", "Collect changes that take effect together with `commit`, which saves them; `exclusive`: nobody else can change anything meanwhile"),
-        Command::exec("configure [<immediately|terminal>] [exclusive]", "Change the configuration; each statement takes effect at once and is saved, a route map when you leave it; `exclusive`: nobody else can change anything meanwhile"),
+        Command::exec("configure [<immediately|terminal>] exclusive", "Change the configuration, and nobody else can do so meanwhile"),
+        Command::exec("configure immediately", "The same as `configure terminal`"),
         Command::exec("configuration lock [NAME [confirming]]", "Keep others from changing the configuration until `configuration unlock` or the end of the session; for programs"),
+        Command::exec("no debug all", "Stop all of `debug` until it is said again, also what is in the configuration, which stays as it is"),
         Command::exec("configuration unlock", "Let others change the configuration again"),
         Command::exec("clear configuration lock", "End the lock of somebody else on the configuration"),
         Command::exec("show configuration status", "Whether the configuration is saved, and who has a lock on it"),
@@ -31,27 +75,28 @@ pub const COMMANDS: &[Command] = {
         Command::exec("configuration apply FILE [since WORD] [strict] [<check|confirm|confirmed (1-4294967)>]", "Make a file the configuration, all or nothing; `since`: only if the present one has this checksum; `strict`: nothing may be left out because the kernel cannot do it; `confirmed`: take it back after that many seconds unless `commit` follows; `confirm`: this is what follows"),
         Command::exec("rollback configuration (1-4294967295)", "Go back to an archived configuration"),
         Command::exec("commit [<cancel|confirmed [(1-65535)]>]", "Keep the configuration of the last `commit confirmed`, take it back at once, or wait that many minutes from now"),
-        Command::exec("show running-config [NAME]", "Configuration in effect, of all modules or one"),
-        Command::exec("show startup-config", "Saved configuration"),
         Command::exec("show configuration <running|archive>", "Configuration, or the archived ones"),
         Command::exec("show configuration compare (1-4294967295)", "Changes since an archived configuration"),
-        Command::exec("show modules", "Protocols and their state"),
-        Command::exec("show version", "Version"),
-        Command::exec("show memory", "Memory of the processes and of the protocols"),
         Command::exec("module restart NAME", "Restart one protocol"),
-        Command::exec("write [<memory|file|terminal>]", "Save the configuration now, also if another program has changed the file; not necessary otherwise"),
-        Command::exec("copy running-config startup-config", "The same as write"),
-        Command::exec("exit", "Leave"),
-        Command::exec("quit", "Leave"),
-        Command::exec("enable", "Allow everything; for users of telnet, who can have to enter a password"),
-        Command::exec("disable", "Allow only to look, as before `enable`; for users of telnet"),
-        Command::exec("terminal monitor [NAME]", "Show log messages here as they come, of all modules or one; `log monitor` says which"),
-        Command::exec("terminal no monitor [NAME]", "Show no log messages here"),
-        Command::exec("no terminal monitor [NAME]", "Show no log messages here"),
-        Command::exec("terminal length (0-512)", "Lines after which long output stops, 0 for no pauses"),
+        Command::exec("terminal no monitor [DAEMON]", "Show no log messages here"),
         Command::config(Top, "commit [<confirmed [(1-65535)]|check|cancel>]", "Apply the collected changes; with `confirmed`, take them back after that many minutes (10) unless `commit` follows; with `check`, only try them out where they have no effect; `cancel`: take back at once what is not confirmed"),
         Command::config(Top, "discard", "Forget the collected changes"),
         Command::config(Top, "show configuration candidate", "Collected changes"),
+    ]
+};
+
+/// What every section of the configuration has.
+pub const EVERYWHERE: &[Command] = {
+    use Section::Top;
+    &[
+        Command::config(Top, "exit", "Leave this section"),
+        Command::config(Top, "quit", "Leave this section"),
+        Command::config(Top, "end", "Leave the configuration mode"),
+        Command::config(Top, "list [permutations]", "The statements that are known here"),
+        Command::config(Top, "find REGEX...", "Commands that a regular expression fits, and where they are known"),
+        Command::config(Top, "clear", "Clear the screen"),
+        Command::config(Top, "output file FILE", "Write what follows into a file instead"),
+        Command::config(Top, "no output file [FILE]", "Write to the terminal again"),
     ]
 };
 
@@ -119,6 +164,12 @@ pub const SECTIONS: &[Command] = {
         c(Srv6, "formats", "SID formats"),
         c(Srv6Locators, "locator NAME", "Locator"),
         c(Srv6Formats, "format NAME", "Format"),
+        // The other names of `exit`.
+        c(Vrf, "exit-vrf", "Leave this section"),
+        c(LinkParams, "exit-link-params", "Leave this section"),
+        c(BgpAf, "exit-address-family", "Leave this section"),
+        c(BgpVni, "exit-vni", "Leave this section"),
+        c(LdpAf, "exit-address-family", "Leave this section"),
     ]
 };
 
@@ -134,8 +185,8 @@ pub enum Level {
 fn harmless(w: &[&str]) -> bool {
     match w {
         ["show", what, ..] => !matches!(*what, "running-config" | "startup-config" | "configuration" | "logging"),
-        ["terminal", "monitor", ..] | ["terminal", "no", "monitor", ..] => false,
-        ["exit" | "quit" | "enable" | "show"] | ["terminal", ..] => true,
+        ["terminal", "monitor", ..] | ["terminal", "no", "monitor", ..] | ["no", "terminal", "monitor", ..] => false,
+        ["exit" | "quit" | "enable" | "disable" | "show" | "clear"] | ["list", ..] | ["terminal" | "find" | "ping" | "traceroute" | "mtrace", ..] | ["no", "terminal", ..] => true,
         _ => false,
     }
 }
@@ -143,6 +194,12 @@ fn harmless(w: &[&str]) -> bool {
 /// `sh` could be `shutdown`.
 fn is_show(w: &str) -> bool {
     w.len() > 2 && "show".starts_with(w)
+}
+
+/// The commands that are not configuration, but known in every section of it. Their output
+/// can have a filter.
+fn is_help(w: &str) -> bool {
+    w.len() > 2 && ["list", "find"].iter().any(|c| c.starts_with(w))
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -171,6 +228,14 @@ pub struct Session {
     pub closed: bool,
     /// Somebody sits at a terminal.
     pub interactive: bool,
+    /// Has come through the socket, so may do everything without another password.
+    pub trusted: bool,
+    /// Only one module is asked for, `vtysh -d`.
+    pub only: Option<&'static str>,
+    /// What the program at the other end has to do itself, such as `ping`.
+    pub local: Option<String>,
+    /// What failed was an operational command, which FRR only warns about.
+    pub warning: bool,
     /// News for them.
     notices: Option<Arc<Notices>>,
 }
@@ -218,7 +283,7 @@ static SESSIONS: AtomicU64 = AtomicU64::new(1);
 
 impl Session {
     pub fn new(host: Arc<Host>) -> Session {
-        Session { host, mode: Mode::Exec, cursor: Cursor::default(), candidate: vec![], held: vec![], began: None, id: SESSIONS.fetch_add(1, Ordering::Relaxed), name: "somebody".into(), level: Level::Enabled, closed: false, interactive: false, notices: None }
+        Session { host, mode: Mode::Exec, cursor: Cursor::default(), candidate: vec![], held: vec![], began: None, id: SESSIONS.fetch_add(1, Ordering::Relaxed), name: "somebody".into(), level: Level::Enabled, closed: false, interactive: false, trusted: false, only: None, local: None, warning: false, notices: None }
     }
 
     fn section(&self) -> Section {
@@ -270,23 +335,54 @@ impl Session {
         }
     }
 
+    /// What a line means here, with its keywords in full if they are known.
+    fn full(&mut self, line: &str) -> String {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        let m = match w[..] {
+            ["do", ref c @ ..] => self.host.grammar.resolve(Section::Exec, c, false),
+            _ if self.mode == Mode::Exec => self.host.grammar.resolve(Section::Exec, &w, false),
+            _ => self.host.grammar.statement(&self.cursor.path(), &w),
+        };
+        if let Match::Complete(l, _) = m { l } else { w.join(" ") }
+    }
+
+    /// Whether there is a password in a line, which nobody should keep.
+    pub fn secret(&mut self, line: &str) -> bool {
+        let l = self.full(line);
+        password::hide(&l) != l || password::hide(line) != line
+    }
+
+    /// Whether each command is to be logged.
+    fn logs(&self) -> bool {
+        self.host.core_config().lines().any(|l| l == "log commands")
+    }
+
     /// Execute a line and report success. Errors are written like other output.
     pub fn execute(&mut self, line: &str, out: &mut dyn Write) -> io::Result<bool> {
         let line = line.trim();
         if line.is_empty() || line.starts_with(['!', '#']) {
             return Ok(true);
         }
-        if self.host.core_config().lines().any(|l| l == "log commands") {
-            info!("command: {}", password::hide(line));
+        (self.warning, self.local) = (false, None);
+        if self.logs() {
+            info!("command: {}", password::hide(&self.full(line)));
         }
-        let config = self.mode != Mode::Exec && !line.starts_with("do ") && !is_show(line.split(' ').next().unwrap_or(""));
+        let out: &mut dyn Write = &mut Plain::new(out);
+        let first = line.split(' ').next().unwrap_or("");
+        let config = self.mode != Mode::Exec && first != "do" && !is_show(first) && !is_help(first);
         // Pages are the business of whoever has the terminal.
         let line = line.strip_suffix("| more").or(line.strip_suffix("| no-more")).filter(|_| !config).map_or(line, str::trim_end);
         // `|` is a filter only for output; in the configuration it can be part of a regular expression.
         let r = match line.split_once(" | ") {
             Some((l, f)) if !config && f.trim().len() > 2 && "compare".starts_with(f.trim()) => self.compare(l, out),
             Some((l, f)) if !config => match Filter::new(f, out) {
-                Ok(mut f) => self.run(l, &mut f).and_then(|_| Ok(f.finish()?)),
+                Ok(mut out) => self.run(l, &mut out).and_then(|_| {
+                    match &mut self.local {
+                        Some(l) => *l += &format!(" | {f}"),
+                        None => out.finish()?,
+                    }
+                    Ok(())
+                }),
                 Err(e) => Err(CmdError::Failed(e)),
             },
             _ => self.run(line, out),
@@ -301,22 +397,42 @@ impl Session {
     }
 
     fn run(&mut self, line: &str, out: &mut dyn Write) -> Result {
-        let w: Vec<&str> = line.split_whitespace().collect();
-        if self.mode == Mode::Exec {
-            return self.exec(&w, out);
+        let mut w: Vec<&str> = line.split_whitespace().collect();
+        // It is not needed outside of the configuration, but FRR takes it there too.
+        let command = w.len() > 1 && w[0] == "do" && self.level == Level::Enabled;
+        if command {
+            w.remove(0);
         }
         match w[..] {
-            ["do", ref rest @ ..] if !rest.is_empty() => self.exec(rest, out),
-            ["show", "configuration", "candidate"] => {
-                for l in self.candidate.iter().chain(&self.held) {
-                    writeln!(out, "{}{}", " ".repeat(l.path.len()), l.line)?;
-                }
-                Ok(())
+            ["do"] => return Err("Command incomplete: do".into()),
+            // Only `| more`.
+            [] => return Ok(()),
+            _ => {}
+        }
+        if command || self.mode == Mode::Exec {
+            return self.exec(&w, out);
+        }
+        if w == ["show", "configuration", "candidate"] {
+            for l in self.candidate.iter().chain(&self.held) {
+                writeln!(out, "{}{}", " ".repeat(l.path.len()), l.line)?;
             }
-            [s, ref rest @ ..] if is_show(s) => self.show(rest, out),
+            return Ok(());
+        }
+        if is_show(w[0]) {
+            return self.show(&w[1..], out);
+        }
+        let m = self.host.grammar.statement(&self.cursor.path(), &w);
+        // `sh` is `show` where it cannot be a statement.
+        if w[0] == "sh" && w.len() > 1 && matches!(m, Match::Unknown(_)) {
+            return self.show(&w[1..], out);
+        }
+        // Whatever is not found can still be a statement that the grammar does not know.
+        let line = if let Match::Complete(l, _) = m { l } else { w.join(" ") };
+        match line.split(' ').collect::<Vec<_>>()[..] {
             ["end"] => self.leave(out),
             ["exit" | "quit"] if self.cursor.section() == Section::Top => self.leave(out),
-            _ => self.statement(&w, out),
+            ["clear"] | ["list" | "find", ..] | ["output", "file", ..] | ["no", "output", "file", ..] => self.own(&line, out),
+            _ => self.statement(&w, line, out),
         }
     }
 
@@ -403,35 +519,21 @@ impl Session {
         Ok(())
     }
 
-    /// The end of a script, which need not leave the section that it is in.
+    /// The end of a script, which need not leave the section that it is in, or of somebody
+    /// at a terminal, who hears of what would be lost.
     pub fn finish(&mut self, out: &mut dyn Write) -> io::Result<bool> {
-        let r = self.apply_held(out);
+        let mut r = self.apply_held(out);
+        if r.is_ok() && self.interactive && !self.candidate.is_empty() {
+            r = Err("there are changes: `commit` or `discard` them first".into());
+        }
         if let Err(e) = &r {
             writeln!(out, "% {e}")?;
         }
         Ok(r.is_ok())
     }
 
-    /// Full keywords for a statement, looked for in this and the enclosing sections.
-    fn expand(&mut self, w: &[&str]) -> Result<String> {
-        let (no, body) = match w {
-            ["no", rest @ ..] if !rest.is_empty() => (true, rest),
-            _ => (false, w),
-        };
-        let path = self.cursor.path();
-        for d in (0..=path.len()).rev() {
-            let s = if d == 0 { Section::Top } else { path[d - 1].0 };
-            match self.host.grammar.resolve(s, body, no) {
-                Match::Complete(l, _) => return Ok(if no { format!("no {l}") } else { l }),
-                // It can still be a complete command that the grammar does not know.
-                Match::Ambiguous | Match::Incomplete | Match::Unknown(_) => {}
-            }
-        }
-        Ok(w.join(" "))
-    }
-
-    fn statement(&mut self, w: &[&str], out: &mut dyn Write) -> Result {
-        let line = self.expand(w)?;
+    /// `line`: the words of `w` with full keywords.
+    fn statement(&mut self, w: &[&str], line: String, out: &mut dyn Write) -> Result {
         match line.split(' ').collect::<Vec<_>>()[..] {
             ["commit", "check"] => return self.check(out),
             ["commit", "cancel"] => return self.cancel(out),
@@ -511,12 +613,11 @@ impl Session {
     }
 
     /// Say more than "unknown" if the grammar can.
-    fn explain(&self, w: &[&str], e: String) -> CmdError {
+    fn explain(&mut self, w: &[&str], e: String) -> CmdError {
         if !e.starts_with("Unknown command") {
             return e.into();
         }
-        let body = if w[0] == "no" { &w[1..] } else { w };
-        match self.host.grammar.resolve(self.section(), body, false) {
+        match self.host.grammar.statement(&self.cursor.path(), w) {
             Match::Ambiguous => format!("Ambiguous command: {}", w.join(" ")).into(),
             Match::Incomplete => format!("Command incomplete: {}", w.join(" ")).into(),
             _ => e.into(),
@@ -638,13 +739,13 @@ impl Session {
         }
         // Until this is confirmed nothing is saved, so what came before must be.
         host.save(&c);
-        let old = old.render();
+        let old = host.before();
         let lines = std::mem::take(&mut self.candidate);
         let r = host.configure(&lines);
         if let Some((n, e)) = r.errors.first() {
             // All or nothing.
             let mut msg = format!("not committed: '{}': {e}", lines[*n].line);
-            for p in host.replace(&old) {
+            for p in host.take_back(&old) {
                 msg += &format!("\n% cannot take back {p}");
             }
             if let Some(d) = host.to_confirm() {
@@ -653,7 +754,7 @@ impl Session {
             self.candidate = lines;
             return Err(msg.into());
         }
-        host.archive(&old);
+        host.archive(&old.config);
         host.archive(&host.running().render());
         let before = host.set_confirm(minutes.map(|m| (Duration::from_secs(m * 60), old)));
         match minutes {
@@ -701,16 +802,17 @@ impl Session {
     }
 
     fn exec(&mut self, w: &[&str], out: &mut dyn Write) -> Result {
-        // Everybody knows `conf t` from FRR, so it is not ambiguous.
-        let w = match w {
-            [c, "t"] if "configure".starts_with(c) => &[c, "terminal"],
-            w => w,
-        };
         let (line, owners) = match self.host.grammar.resolve(Section::Exec, w, false) {
             Match::Complete(l, o) => (l, o),
             m => {
                 if let Some(f) = capabilities::lacking_command(&self.host.grammar, w) {
                     return Err(capabilities::unknown(&w.join(" "), f).into());
+                }
+                // The beginning is enough, as in the configuration.
+                if let (["no", ..], Match::Complete(l, _)) = (w, self.host.grammar.resolve(Section::Top, &w[1..], true)) {
+                    if l.starts_with("debug") && self.level == Level::Enabled {
+                        return self.debug(&format!("no {l}"), out);
+                    }
                 }
                 // Not in the grammar, but a module may know it.
                 let line = w.join(" ");
@@ -733,7 +835,31 @@ impl Session {
         }
         match self.host.command(&line, &owners, out) {
             Err(CmdError::Unknown) => Err(format!("Unknown command: {line}").into()),
-            r => r,
+            r => {
+                self.warning = r.is_err();
+                r
+            }
+        }
+    }
+
+    /// `debug` and `no debug` as commands.
+    fn debug(&mut self, line: &str, out: &mut dyn Write) -> Result {
+        let _c = self.host.change(self.id)?;
+        let what = ConfigLine { path: Arc::new([]), line: line.into() };
+        if kept::is_always_on(&what) {
+            return Ok(writeln!(out, "No effect: there are no such messages")?);
+        }
+        if let Some((_, why)) = kept::without_effect(&[what]).first() {
+            return Ok(writeln!(out, "No effect: {why}")?);
+        }
+        let r = self.host.debug(line);
+        if line == "no debug all" {
+            // Of this the module itself keeps apart what is a command.
+            let _ = self.host.command("no debug bgp", &[], &mut std::io::sink());
+        }
+        match r.errors.into_iter().next() {
+            Some((_, e)) => Err(e.into()),
+            None => Ok(()),
         }
     }
 
@@ -747,7 +873,7 @@ impl Session {
                 self.cursor.truncate(0);
                 self.apply_held(out)?;
                 let collect = how.first() == Some(&"transaction");
-                if how.last() == Some(&"exclusive") {
+                if matches!(how.last(), Some(&("exclusive" | "file-lock"))) {
                     h.reserve(self.id, &self.name, false)?;
                 }
                 self.mode = if collect { Mode::Transaction } else { Mode::Config };
@@ -767,8 +893,44 @@ impl Session {
             }
             ["terminal", "monitor", ref m @ ..] => self.monitor(m, true)?,
             ["terminal", "no", "monitor", ref m @ ..] | ["no", "terminal", "monitor", ref m @ ..] => self.monitor(m, false)?,
-            ["enable" | "disable"] | ["terminal", ..] => {}
-            ["show", "running-config"] | ["show", "configuration", "running"] | ["write", "terminal"] => out.write_all(h.settled().render().as_bytes())?,
+            ["end"] => {}
+            // Telnet asks for the password, and does not come here with it.
+            ["enable"] if self.trusted => self.level = Level::Enabled,
+            ["enable"] => {}
+            ["disable"] => {
+                if self.mode != Mode::Exec {
+                    self.leave(out)?;
+                }
+                self.level = Level::View;
+            }
+            // Telnet knows the pages of its terminal, and nothing of the machine that it runs on.
+            ["terminal", ..] | ["no", "terminal", ..] | ["clear"] => self.local = Some(line.into()),
+            ["ping" | "traceroute" | "mtrace" | "output", ..] | ["no", "output", ..] | ["show", "history"] if !self.trusted => return Err("only vtysh can do this".into()),
+            ["ping" | "traceroute" | "mtrace" | "output", ..] | ["no", "output", ..] | ["show", "history"] => self.local = Some(line.into()),
+            ["debug", ..] | ["no", "debug", ..] => self.debug(line, out)?,
+            ["list", ..] => {
+                let s = self.section();
+                for c in h.grammar.list(s).iter().filter(|c| self.level == Level::Enabled || harmless(&c.split(' ').collect::<Vec<_>>())) {
+                    writeln!(out, "    {c}")?;
+                }
+            }
+            ["find", ..] => {
+                let re = line.strip_prefix("find ").unwrap_or("");
+                let re = regex::Regex::new(re).map_err(|_| format!("bad regular expression '{re}'"))?;
+                for (place, commands) in h.grammar.names() {
+                    for c in commands.iter().filter(|c| re.is_match(c)) {
+                        writeln!(out, "  ({place})  {c}")?;
+                    }
+                }
+            }
+            ["show", "daemons"] => writeln!(out, " {}", h.modules().iter().filter(|m| m.up.is_some()).map(|m| m.name).collect::<Vec<_>>().join(" "))?,
+            ["show", "running-config", ref how @ ..] | ["write", "terminal", ref how @ ..] => {
+                // There is no header that could be left out.
+                let name = how.strip_suffix(&["no-header"]).unwrap_or(how).first();
+                let module = name.map(|m| h.module_named(m).ok_or(format!("no module {m}"))).transpose()?.or(self.only);
+                out.write_all(module.map_or_else(|| h.settled(), |m| h.running_of(Some(m))).render().as_bytes())?;
+            }
+            ["show", "configuration", "running"] => out.write_all(h.settled().render().as_bytes())?,
             ["show", "configuration", "status"] => h.save_status(out)?,
             ["configuration", "lock", ref o @ ..] => {
                 let name = o.first().map_or(self.name.clone(), |n| n.to_string());
@@ -784,14 +946,8 @@ impl Session {
                 h.release(None);
                 h.announce(&format!("the lock on the configuration has been cleared by {}: {by}", self.name));
             }
-            ["show", "running-config", m] => {
-                if !h.modules().iter().any(|i| i.name == m) {
-                    return Err(format!("no module {m}").into());
-                }
-                out.write_all(h.running_of(Some(m)).render().as_bytes())?;
-            }
             ["show", "startup-config"] => out.write_all(read(&h.opt.config.to_string_lossy())?.as_bytes())?,
-            ["write", ..] | ["copy", ..] => out.write_all(h.write()?.as_bytes())?,
+            ["write", ..] | ["copy", _, "startup-config"] => out.write_all(h.write()?.as_bytes())?,
             ["commit", "cancel"] => self.cancel(out)?,
             ["commit", ref how @ ..] => self.confirm(minutes(how)?, "nothing to confirm", out)?,
             ["show", "configuration", "archive"] => {
@@ -806,18 +962,7 @@ impl Session {
                     writeln!(out, "{}", l.path.iter().map(|p| &*p.1).chain([l.line.as_str()]).collect::<Vec<_>>().join(" / "))?;
                 }
             }
-            ["configuration", "load", "merge", f] => {
-                let (lines, at, skipped) = capabilities::numbered(&h.grammar, &read(f)?);
-                if !skipped.is_empty() {
-                    writeln!(out, "{skipped}")?;
-                }
-                let c = h.change(self.id)?;
-                let old = h.running().render();
-                let errors: Vec<String> = h.configure(&lines).errors.iter().map(|(n, e)| format!("{f} line {}: {e}", at[*n])).collect();
-                h.archive(&old);
-                self.save_unless_unconfirmed(&c, out)?;
-                fail(errors)?;
-            }
+            ["configuration", "load", "merge", f] | ["copy", f, "running-config"] => self.merge(f, &read(f)?, out)?,
             ["configuration", "load", "replace", f] => self.replace(&read(f)?, out)?,
             ["configuration", "apply", f, ref opt @ ..] => self.apply(&read(f)?, opt, out)?,
             ["configuration", "check", f] => {
@@ -840,6 +985,7 @@ impl Session {
                 drop(c);
                 h.restart_module(m)?;
             }
+            ["show", "version", "json"] => writeln!(out, "{{\n  \"version\": \"{}\",\n  \"name\": \"frr-rust\",\n  \"frrVersion\": \"10.7.1\"\n}}", env!("CARGO_PKG_VERSION"))?,
             ["show", "version"] => writeln!(out, "frr-rust {} (feature reference: FRR 10.7.1)\n{}", env!("CARGO_PKG_VERSION"), capabilities::overview())?,
             ["show", "modules"] => {
                 writeln!(out, "{:<12}{:<12}{:>8}{:>12}{:>10}  Last failure", "Module", "State", "Process", "Uptime", "Restarts")?;
@@ -851,18 +997,21 @@ impl Session {
                     writeln!(out, "{:<12}{state:<12}{pid:>8}{up:>12}{:>10}  {}", m.name, m.restarts, m.last_failure.as_deref().unwrap_or("-"))?;
                 }
             }
-            ["show", "memory"] => {
+            ["show", "memory", ref of @ ..] => {
+                let only = of.first().map(|m| h.module_named(m).ok_or(format!("no module {m}"))).transpose()?;
                 writeln!(out, "{:<12}{:>8}{:>12}{:>12}{:>9}", "Process", "PID", "Memory kB", "Peak kB", "Threads")?;
                 let mine = [("main", Some(std::os::unix::process::parent_id() as i32)), ("mgmt", Some(std::process::id() as i32))];
                 for (name, pid) in mine.into_iter().chain(h.modules().into_iter().map(|m| (m.name, m.pid))) {
-                    let Some(pid) = pid else { continue };
+                    let Some(pid) = pid.filter(|_| only.is_none_or(|o| o == name)) else { continue };
                     let Ok(t) = std::fs::read_to_string(format!("/proc/{pid}/status")) else { continue };
                     let v = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)?.split_whitespace().nth(1)).unwrap_or("-");
                     writeln!(out, "{name:<12}{pid:>8}{:>12}{:>12}{:>9}", v("VmRSS"), v("VmHWM"), v("Threads"))?;
                 }
-                match h.command(line, &[], out) {
-                    Err(CmdError::Unknown) => {}
-                    r => r?,
+                if only.is_none() {
+                    match h.command(line, &[], out) {
+                        Err(CmdError::Unknown) => {}
+                        r => r?,
+                    }
                 }
             }
             _ => return Err(CmdError::Unknown),
@@ -882,13 +1031,46 @@ impl Session {
         Ok(())
     }
 
+    /// Add a text to the configuration. `name`: of the file that it is from.
+    fn merge(&self, name: &str, text: &str, out: &mut dyn Write) -> Result {
+        let h = &self.host;
+        let (lines, at, skipped) = capabilities::numbered(&h.grammar, text);
+        if !skipped.is_empty() {
+            writeln!(out, "{skipped}")?;
+        }
+        let c = h.change(self.id)?;
+        let old = h.running().render();
+        let errors: Vec<String> = h.configure(&lines).errors.iter().map(|(n, e)| format!("{name} line {}: {e}", at[*n])).collect();
+        h.archive(&old);
+        self.save_unless_unconfirmed(&c, out)?;
+        fail(errors)
+    }
+
+    /// The same for a file that the program at the other end has read, `vtysh -f`.
+    pub fn load(&mut self, name: &str, text: std::result::Result<String, FromUtf8Error>, out: &mut dyn Write) -> io::Result<bool> {
+        self.warning = false;
+        if self.logs() {
+            info!("command: vtysh -f {}", plain::line(name));
+        }
+        let r = match text {
+            _ if self.level == Level::View => Err("not allowed before `enable`".into()),
+            Ok(t) => self.merge(name, &t, out),
+            // With other characters in its place, a password would be another one.
+            Err(e) => Err(format!("{name}: {}; nothing of it is in effect", e.utf8_error()).into()),
+        };
+        if let Err(e) = &r {
+            writeln!(Plain::new(out), "% {e}")?;
+        }
+        Ok(r.is_ok())
+    }
+
     /// Unlike `replace`, all or nothing. For programs that change the configuration.
     fn apply(&self, text: &str, mut opt: &[&str], out: &mut dyn Write) -> Result {
         let h = &self.host;
         let c = h.change(self.id)?;
-        let old = h.running().render();
+        let old = h.before();
         if let ["since", sum, rest @ ..] = opt {
-            if *sum != checksum(&old) {
+            if *sum != checksum(&old.config) {
                 return Err(CHANGED.into());
             }
             opt = rest;
@@ -900,8 +1082,8 @@ impl Session {
             [] | ["confirm"] => None,
             ["check"] => {
                 drop(c);
-                let lines = Tree::parse(&old).diff(&capabilities::screened(&h.grammar, text).0, true);
-                return fail(check::run(&old, &lines)?.problems.into_iter().map(|(n, e)| format!("'{}': {e}", lines[n].line)).collect());
+                let lines = Tree::parse(&old.config).diff(&capabilities::screened(&h.grammar, text).0, true);
+                return fail(check::run(&old.config, &lines)?.problems.into_iter().map(|(n, e)| format!("'{}': {e}", lines[n].line)).collect());
             }
             ["confirmed", s] => Some(Duration::from_secs(s.parse().map_err(|_| "bad number")?)),
             _ => return Err(CmdError::Unknown),
@@ -909,10 +1091,10 @@ impl Session {
         h.save(&c);
         let mut errors = h.replace(text);
         if !errors.is_empty() {
-            errors.extend(h.replace(&old).into_iter().map(|e| format!("cannot take back {e}")));
+            errors.extend(h.take_back(&old).into_iter().map(|e| format!("cannot take back {e}")));
             return fail(errors);
         }
-        h.archive(&old);
+        h.archive(&old.config);
         h.archive(&h.running().render());
         // Without a word about it, an earlier commit is still to be confirmed.
         if !opt.is_empty() {
@@ -936,41 +1118,52 @@ impl Session {
     }
 
     /// What can follow at the end of `line`: `word<TAB>help` for each possibility,
-    /// where words to be filled in rather than typed begin with a space.
+    /// where words to be filled in rather than typed begin with a space. A second tab and
+    /// what is there to fill in can follow.
     pub fn complete(&mut self, line: &str) -> Vec<String> {
         let part = line.rsplit(char::is_whitespace).next().unwrap_or("");
         let mut w: Vec<&str> = line[..line.len() - part.len()].split_whitespace().collect();
-        let mut sections = vec![self.section()];
-        if self.mode != Mode::Exec {
-            if w.first().is_some_and(|x| is_show(x)) {
+        let g = &self.host.clone().grammar;
+        let command = w.first() == Some(&"do") && self.level == Level::Enabled;
+        if command {
+            w.remove(0);
+        }
+        let mut found = vec![];
+        if command || self.mode == Mode::Exec {
+            found = g.complete(Section::Exec, &w, part);
+            let allowed = |t: &str| self.level == Level::Enabled || harmless(&w.iter().copied().chain([t]).collect::<Vec<_>>());
+            found.retain(|c| allowed(&c.text));
+        } else {
+            let path = self.cursor.path();
+            let sections: Vec<Section> = path.iter().rev().flat_map(|p| also(p.0)).chain([Section::Top]).collect();
+            let is_statement = || sections.iter().any(|s| !g.complete(*s, &w, part).is_empty());
+            if w.first().is_some_and(|x| is_show(x) || *x == "sh" && !is_statement()) {
                 // Statements of this section and those around it, and commands.
-                let path = self.cursor.path();
-                let mut all = vec![];
-                for s in path.iter().rev().map(|p| p.0).chain([Section::Top]) {
-                    all.extend(self.host.grammar.complete(s, &w[1..], part));
-                }
-                all.extend(self.host.grammar.complete(Section::Exec, &w, part));
+                found = sections.iter().flat_map(|s| g.complete(*s, &w[1..], part)).collect();
+                found.extend(g.complete(Section::Exec, &w, part));
                 let mut seen = std::collections::HashSet::new();
-                all.retain(|c| seen.insert(c.0.clone()));
-                return all.into_iter().map(|(t, key, h)| format!("{}{t}\t{h}", if key { "" } else { " " })).collect();
-            }
-            if w.first() == Some(&"do") {
-                sections = vec![Section::Exec];
-                w.remove(0);
+                found.retain(|c| seen.insert(c.text.clone()));
             } else {
-                let path = self.cursor.path();
-                sections = path.iter().rev().map(|p| p.0).chain([Section::Top]).collect();
-                w = w.strip_prefix(&["no"]).map_or(w.clone(), <[_]>::to_vec);
+                let w = w.strip_prefix(&["no"]).unwrap_or(&w);
+                for s in sections {
+                    found = g.complete(s, w, part);
+                    if !found.is_empty() {
+                        break;
+                    }
+                }
             }
         }
-        for s in sections {
-            let c = self.host.grammar.complete(s, &w, part);
-            if !c.is_empty() {
-                let allowed = |t: &str| self.level == Level::Enabled || harmless(&w.iter().copied().chain([t]).collect::<Vec<_>>());
-                return c.into_iter().filter(|c| allowed(&c.0)).map(|(t, key, h)| format!("{}{t}\t{h}", if key { "" } else { " " })).collect();
+        let values = Values::new(&self.host, self.cursor.path());
+        found.into_iter().map(|c| {
+            let mut l = format!("{}{}\t{}", if c.key { "" } else { " " }, c.text, c.help);
+            if !c.key {
+                let v = values.of(&c.text, &c.after, part);
+                if !v.is_empty() {
+                    l += &format!("\t{}", v.join(" "));
+                }
             }
-        }
-        vec![]
+            l
+        }).collect()
     }
 }
 
@@ -982,64 +1175,5 @@ fn uptime(s: u64) -> String {
     match s {
         0..=86_399 => format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60),
         _ => format!("{}d{:02}h{:02}m", s / 86_400, s / 3600 % 24, s / 60 % 60),
-    }
-}
-
-/// `| include RE`, `exclude`, `begin` or `count`.
-struct Filter<'a> {
-    out: &'a mut dyn Write,
-    kind: char,
-    re: regex::Regex,
-    line: Vec<u8>,
-    began: bool,
-    n: usize,
-}
-
-impl<'a> Filter<'a> {
-    fn new(s: &str, out: &'a mut dyn Write) -> std::result::Result<Filter<'a>, String> {
-        let (k, re) = s.trim().split_once(' ').unwrap_or((s.trim(), ""));
-        let kind = ["include", "exclude", "begin", "count"].iter().find(|w| !k.is_empty() && w.starts_with(k)).ok_or("expected: | include|exclude|begin|count REGEX")?;
-        let re = regex::Regex::new(re.trim()).map_err(|_| format!("bad regular expression '{re}'"))?;
-        Ok(Filter { out, kind: kind.chars().next().unwrap_or('i'), re, line: vec![], began: false, n: 0 })
-    }
-    fn line(&mut self) -> io::Result<()> {
-        let hit = self.re.is_match(String::from_utf8_lossy(&self.line).trim_end_matches('\n'));
-        self.began |= hit;
-        self.n += hit as usize;
-        let show = match self.kind {
-            'i' => hit,
-            'e' => !hit,
-            'b' => self.began,
-            _ => false,
-        };
-        if show {
-            self.out.write_all(&self.line)?;
-        }
-        self.line.clear();
-        Ok(())
-    }
-    fn finish(mut self) -> io::Result<()> {
-        if !self.line.is_empty() {
-            self.line()?;
-        }
-        if self.kind == 'c' {
-            writeln!(self.out, "{}", self.n)?;
-        }
-        Ok(())
-    }
-}
-
-impl Write for Filter<'_> {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        for l in b.split_inclusive(|c| *c == b'\n') {
-            self.line.extend_from_slice(l);
-            if l.ends_with(b"\n") {
-                self.line()?;
-            }
-        }
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.out.flush()
     }
 }

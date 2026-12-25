@@ -44,6 +44,9 @@ pub const RESTARTS: &str = "; it restarts with its previous configuration";
 pub const SNAPSHOT: &str = "running.conf";
 /// Time and configuration to go back to, if a commit is not confirmed.
 pub const CONFIRM: &str = "confirm.conf";
+/// What `debug` as a command has done, see [`Debug`]: the configuration, an empty line, and
+/// the commands.
+const DEBUG: &str = "debug.conf";
 const TICK: Duration = Duration::from_secs(10);
 /// A process that nothing is configured for any more ends after this time: often the
 /// next statements bring its protocol back.
@@ -108,6 +111,14 @@ struct Slot {
     conn: Mutex<Option<Conn>>,
 }
 
+impl Slot {
+    /// Including one whose end has been seen but not dealt with.
+    fn is_down(&self) -> bool {
+        let st = lock(&self.state);
+        !st.idle && st.live.as_ref().is_none_or(|l| l.remote.as_ref().is_some_and(|r| r.has_ended()))
+    }
+}
+
 enum Event {
     Failed(Failure),
     /// A process ended because it wanted to be started again.
@@ -124,17 +135,31 @@ fn uptime() -> Duration {
     Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }
 
+/// What a change that fails or is not confirmed is taken back to.
+#[derive(Default)]
+pub struct Before {
+    pub config: String,
+    /// What commands have said about debugging, see [`Debug`].
+    said: Vec<String>,
+}
+
+impl From<String> for Before {
+    fn from(config: String) -> Before {
+        Before { config, said: vec![] }
+    }
+}
+
 /// `commit confirmed`
 struct Confirm {
     /// When to go back, by [`uptime`], and to what.
     at: Duration,
-    old: String,
+    old: Arc<Before>,
     /// The next reminder comes when so much is left.
     remind: Option<Duration>,
 }
 
 impl Confirm {
-    fn new(at: Duration, old: String) -> Confirm {
+    fn new(at: Duration, old: Arc<Before>) -> Confirm {
         let mut c = Confirm { at, old, remind: None };
         c.remind = notices::next(c.left());
         c
@@ -199,6 +224,34 @@ pub struct Host {
     snmp: Mutex<String>,
     /// Sections that have been removed.
     gone: Mutex<Gone>,
+    /// If `debug` as a command has made a difference.
+    debug: Mutex<Option<Debug>>,
+}
+
+/// `debug` as a command is in effect, but no part of the configuration.
+#[derive(Clone)]
+struct Debug {
+    /// The statements about it that are, each with the module that shows it.
+    configured: Vec<(usize, String)>,
+    /// What has been said since the first command, the last word about each thing.
+    said: Vec<String>,
+}
+
+impl Debug {
+    fn say(&mut self, what: &str) {
+        let of = |s: &str| s.strip_prefix("no ").unwrap_or(s).to_string();
+        self.said.retain(|s| what != "no debug all" && of(s) != of(what));
+        self.said.push(what.into());
+    }
+}
+
+/// Whether `no` with this stops what a statement about debugging has begun.
+fn ends(off: &str, line: &str) -> bool {
+    off == "debug all" || line.strip_prefix(off).is_some_and(|r| r.is_empty() || r.starts_with(' '))
+}
+
+fn is_debug(l: &ConfigLine) -> bool {
+    l.words().1.first() == Some(&"debug")
 }
 
 pub struct ModuleInfo {
@@ -238,6 +291,7 @@ impl Host {
             listeners: Mutex::default(),
             monitors: Arc::default(),
             gone: Mutex::default(),
+            debug: Mutex::default(),
             run_dir: processes.as_ref().map(|p| p.run_dir.clone()),
             arrived: Condvar::new(),
             copy: Mutex::default(),
@@ -248,6 +302,11 @@ impl Host {
         let mut old = None;
         if let Some(p) = processes {
             old = if p.resume { host.resume() } else { None };
+            match std::fs::read_to_string(p.run_dir.join(DEBUG)) {
+                Ok(t) if old.is_some() => host.resume_debug(&t),
+                Ok(_) => host.keep_debug(None),
+                Err(_) => {}
+            }
             // To start what the configuration needs together with the rest.
             let mut needed = if old.is_some() { BTreeSet::new() } else {
                 // Not for what will not be read.
@@ -351,7 +410,7 @@ impl Host {
         }
         if let Ok(t) = std::fs::read_to_string(d.join(CONFIRM)) {
             if let Some((at, old)) = t.split_once('\n').and_then(|(a, t)| Some((a.parse().ok()?, t))) {
-                *lock(&self.confirm) = Some(Confirm::new(Duration::from_secs(at), old.into()));
+                *lock(&self.confirm) = Some(Confirm::new(Duration::from_secs(at), Arc::new(old.to_string().into())));
             }
         }
         Some(lines)
@@ -985,7 +1044,8 @@ impl Host {
             }
             return;
         }
-        let old = confirm.take().map(|c| c.old).unwrap_or_default();
+        let old = Arc::clone(&c.old);
+        *confirm = None;
         drop(confirm);
         self.keep_confirm(&None);
         warn!("the last commit was not confirmed; going back");
@@ -1017,7 +1077,7 @@ impl Host {
     fn keep_confirm(&self, c: &Option<Confirm>) {
         let Some(p) = self.run_dir.as_ref().map(|d| d.join(CONFIRM)) else { return };
         let r = match c {
-            Some(c) => save(&p, &format!("{}\n{}", c.at.as_secs(), c.old)),
+            Some(c) => save(&p, &format!("{}\n{}", c.at.as_secs(), c.old.config)),
             None => Ok(drop(std::fs::remove_file(&p))),
         };
         if let Err(e) = r {
@@ -1027,10 +1087,10 @@ impl Host {
 
     /// Go back to a configuration after some time. If that is still to come for an
     /// earlier change, it will be the configuration from before that one.
-    pub fn set_confirm(&self, c: Option<(Duration, String)>) -> bool {
+    pub fn set_confirm(&self, c: Option<(Duration, Before)>) -> bool {
         let mut confirm = lock(&self.confirm);
         let old = confirm.take();
-        *confirm = c.map(|(d, s)| Confirm::new(uptime() + d, old.as_ref().map_or(s, |o| o.old.clone())));
+        *confirm = c.map(|(d, s)| Confirm::new(uptime() + d, old.as_ref().map_or_else(|| Arc::new(s), |o| Arc::clone(&o.old))));
         self.keep_confirm(&confirm);
         drop(confirm);
         // To look at the time again.
@@ -1041,7 +1101,7 @@ impl Host {
     /// Wait longer, or less, for the last commit to be confirmed. False if there is none.
     pub fn extend_confirm(&self, d: Duration) -> bool {
         let known = lock(&self.confirm).is_some();
-        known && self.set_confirm(Some((d, String::new())))
+        known && self.set_confirm(Some((d, Before::default())))
     }
 
     /// Go back at once. None if there is nothing to go back to.
@@ -1054,9 +1114,22 @@ impl Host {
     }
 
     /// Statements that others entered since the commit go as well: keep them in the archive.
-    fn go_back(&self, old: &str) -> Vec<String> {
+    fn go_back(&self, old: &Before) -> Vec<String> {
         self.archive(&self.running().render());
-        self.replace(old)
+        self.take_back(old)
+    }
+
+    /// As it is now, for [`Host::take_back`].
+    pub fn before(&self) -> Before {
+        Before { config: self.running().render(), said: lock(&self.debug).as_ref().map_or(vec![], |d| d.said.clone()) }
+    }
+
+    /// Undo a change. Returns what could not be done.
+    pub fn take_back(&self, old: &Before) -> Vec<String> {
+        let errors = self.replace(&old.config);
+        // The statements that were undone look like the last word about debugging.
+        old.said.iter().for_each(|s| drop(self.debug(s)));
+        errors
     }
 
     // ---- for the command line ----
@@ -1114,6 +1187,14 @@ impl Host {
         if !lines.is_empty() {
             self.saver.touch();
         }
+        let debug = lock(&self.debug).clone().filter(|_| lines.iter().any(is_debug));
+        match debug {
+            Some(d) => self.configure_debug(d, lines),
+            None => self.apply(lines),
+        }
+    }
+
+    fn apply(&self, lines: &[ConfigLine]) -> Report {
         // Not known to the lock: `running` takes it.
         let idle = gone::idle(lines, || self.running());
         let _o = lock(&self.order);
@@ -1153,12 +1234,7 @@ impl Host {
         self.start_needed(&self.needed(&mine));
         drop(mine);
         let mut unknown = vec![];
-        // Including those whose end has been seen but not dealt with.
-        let is_down = |s: &Slot| {
-            let st = lock(&s.state);
-            !st.idle && st.live.as_ref().is_none_or(|l| l.remote.as_ref().is_some_and(|r| r.has_ended()))
-        };
-        let mut down: Vec<bool> = self.slots.iter().map(is_down).collect();
+        let mut down: Vec<bool> = self.slots.iter().map(Slot::is_down).collect();
         while !todo.is_empty() {
             let batch: Vec<ConfigLine> = todo.iter().map(|t| t.1.clone()).collect();
             let mut known = vec![false; batch.len()];
@@ -1204,7 +1280,7 @@ impl Host {
                     }
                 }
                 self.start_needed(&ask);
-                ask.iter().for_each(|i| down[*i] = is_down(&self.slots[*i]));
+                ask.iter().for_each(|i| down[*i] = self.slots[*i].is_down());
             }
             // One of several modules may have had it.
             absent.extend(nothing.into_iter().enumerate().filter(|(n, _)| !done[*n]).filter_map(|(n, e)| Some((todo[n].0, e?))));
@@ -1261,6 +1337,107 @@ impl Host {
         Report { errors, absent }
     }
 
+    // ---- `debug` as a command; the caller holds `Change` ----
+
+    /// The statements about debugging that are in effect, with the module that shows each.
+    fn debugs(&self) -> Vec<(usize, String)> {
+        let of = |(i, s): (usize, &Slot)| self.whole(Some(s.module.name())).top.iter().filter(|n| n.line.starts_with("debug ")).map(|n| (i, n.line.clone())).collect::<Vec<_>>();
+        self.slots.iter().enumerate().flat_map(of).collect()
+    }
+
+    /// `debug WHAT` or `no debug WHAT` as a command: until the opposite or the next start, and
+    /// no part of the configuration.
+    pub fn debug(&self, what: &str) -> Report {
+        let mut d = lock(&self.debug).clone().unwrap_or_else(|| Debug { configured: self.debugs(), said: vec![] });
+        // Before it has an effect, which would look like configuration.
+        self.keep_debug(Some(&d));
+        let r = self.apply(&self.debug_lines(what));
+        if r.errors.is_empty() {
+            d.say(what);
+        }
+        self.settle_debug(&d);
+        r
+    }
+
+    /// How many of these are in effect, whether in the configuration or not.
+    pub fn debugged(&self) -> usize {
+        self.debugs().len()
+    }
+
+    /// The statements for a command. The beginning is enough to stop something.
+    fn debug_lines(&self, what: &str) -> Vec<ConfigLine> {
+        let line = |l: &str| ConfigLine { path: Arc::new([]), line: l.into() };
+        let Some(off) = what.strip_prefix("no ") else { return vec![line(what)] };
+        let found: Vec<ConfigLine> = self.debugs().into_iter().filter(|l| ends(off, &l.1)).map(|l| line(&tree::negate(&l.1))).collect();
+        if found.is_empty() && off != "debug all" { vec![line(what)] } else { found }
+    }
+
+    /// Statements about debugging while something else than the configuration is in effect.
+    /// They are for the configuration, and after them the commands have their effect again:
+    /// only the modules know what one has to do with the other.
+    fn configure_debug(&self, mut d: Debug, lines: &[ConfigLine]) -> Report {
+        let line = |l: &str| ConfigLine { path: Arc::new([]), line: l.into() };
+        let other = |a: &[(usize, String)], b: &[(usize, String)]| a.iter().filter(|l| !b.contains(l)).map(|l| l.1.clone()).collect::<Vec<_>>();
+        self.apply(&other(&self.debugs(), &d.configured).iter().map(|l| line(&tree::negate(l))).collect::<Vec<_>>());
+        self.apply(&other(&d.configured, &self.debugs()).iter().map(|l| line(l)).collect::<Vec<_>>());
+        let (before, down): (_, Vec<bool>) = (self.debugs(), self.slots.iter().map(Slot::is_down).collect());
+        let mut r = self.apply(lines);
+        for (_, l) in lines.iter().enumerate().filter(|(n, l)| is_debug(l) && !r.errors.iter().any(|e| e.0 == *n)) {
+            d.say(&l.line);
+        }
+        // It has ended what a command has begun.
+        r.absent.retain(|a| !is_debug(&lines[a.0]));
+        // One that is down shows what it had, with that of the commands. Only what is new there
+        // is from these statements.
+        let now = self.debugs();
+        for l in lines.iter().filter(|l| l.path.is_empty()) {
+            if let Some(off) = l.line.strip_prefix("no ") {
+                d.configured.retain(|(i, c)| !(down[*i] && ends(off, c)));
+            }
+        }
+        d.configured.retain(|c| down[c.0] && !(now.contains(c) && !before.contains(c)));
+        d.configured.extend(now.into_iter().filter(|l| !down[l.0] || !before.contains(l)));
+        self.keep_debug(Some(&d));
+        for s in &d.said {
+            self.apply(&self.debug_lines(s));
+        }
+        self.settle_debug(&d);
+        r
+    }
+
+    /// Forget about commands that make no difference any more.
+    fn settle_debug(&self, d: &Debug) {
+        let sorted = |mut v: Vec<(usize, String)>| {
+            v.sort();
+            v
+        };
+        self.keep_debug(Some(d).filter(|d| sorted(self.debugs()) != sorted(d.configured.clone())));
+    }
+
+    /// Also for a new management process.
+    fn keep_debug(&self, d: Option<&Debug>) {
+        if let Some(p) = self.run_dir.as_ref().map(|r| r.join(DEBUG)) {
+            let r = match d {
+                Some(d) => {
+                    let c = d.configured.iter().map(|(i, l)| format!("{} {l}\n", self.slots[*i].module.name())).collect::<String>();
+                    save(&p, &(c + "\n" + &d.said.join("\n")))
+                }
+                None => std::fs::remove_file(&p).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }),
+            };
+            if let Err(e) = r {
+                warn!("{}: {e}", p.display());
+            }
+        }
+        *lock(&self.debug) = d.cloned();
+    }
+
+    fn resume_debug(&self, text: &str) {
+        let (c, said) = text.split_once("\n\n").or_else(|| Some(("", text.strip_prefix('\n')?))).unwrap_or_default();
+        let slot = |n: &str| self.slots.iter().position(|s| s.module.name() == n);
+        let configured = c.lines().filter_map(|l| l.split_once(' ')).filter_map(|(n, l)| Some((slot(n)?, l.to_string()))).collect();
+        *lock(&self.debug) = Some(Debug { configured, said: said.lines().map(str::to_string).collect() });
+    }
+
     /// Make this the configuration. Returns what could not be done.
     pub fn replace(&self, text: &str) -> Vec<String> {
         let skipped = capabilities::screened(&self.grammar, text).1;
@@ -1279,17 +1456,28 @@ impl Host {
             lines.retain(|l| !issued.contains(&ConfigLine { line: tree::negate(&l.line), ..l.clone() }) || new.contains(l));
             lines
         };
+        let mut settled = false;
         for round in 0..3 {
             let lines = difference(&issued, round == 0);
             if lines.is_empty() {
                 return vec![];
             }
             issued.extend(lines.iter().cloned());
+            let before = (round == 2).then(|| self.running().render());
             let r = self.configure(&lines);
+            settled = r.errors.is_empty() && before.is_some_and(|b| self.running().render() == b);
             // In the last round there is no further chance to get it right.
             problems = r.errors.into_iter().map(|(n, e)| format!("'{}': {e}", lines[n].line)).collect();
         }
-        let left = difference(&issued, false);
+        let mut left = difference(&issued, false);
+        if settled {
+            // Such as a mask in place of a length: what goes and what comes are the same, only
+            // written in another way.
+            let new = new();
+            let count = |l: &ConfigLine, comes| left.iter().filter(|o| o.path == l.path && new.contains(o) == comes).count();
+            let odd: Vec<ConfigLine> = left.iter().filter(|l| count(l, true) != count(l, false)).cloned().collect();
+            left = odd;
+        }
         if left.is_empty() {
             return vec![];
         }
@@ -1314,6 +1502,16 @@ impl Host {
 
     /// The configuration of one module, or of all.
     pub fn running_of(&self, name: Option<&str>) -> Tree {
+        let t = self.whole(name);
+        let Some(d) = &*lock(&self.debug) else { return t };
+        let mut t = t.without(|l| l.starts_with("debug "));
+        for (_, l) in d.configured.iter().filter(|(i, _)| name.is_none_or(|n| n == self.slots[*i].module.name())) {
+            t.add(&ConfigLine { path: Arc::new([]), line: l.clone() });
+        }
+        t
+    }
+
+    fn whole(&self, name: Option<&str>) -> Tree {
         // Not while a module starts and has only a part of it.
         let _o = lock(&self.order);
         let mut t = Tree::default();

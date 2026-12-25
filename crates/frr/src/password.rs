@@ -54,12 +54,21 @@ pub fn encrypted(line: &str) -> String {
     }
 }
 
-/// For the log.
+/// For the log and the history, a statement without its password. What the keywords stand
+/// for must be known, but the beginning of `password` is enough.
 pub fn hide(line: &str) -> String {
     let w: Vec<&str> = line.split_whitespace().collect();
-    match w.iter().position(|w| w.contains("password") || w.contains("key")) {
-        Some(i) if i + 1 < w.len() => format!("{} ...", w[..=i].join(" ")),
-        _ => line.into(),
+    let before = |i: usize, s: &str| i > 0 && w[i - 1] == s;
+    let secret = |i: &usize| match w[*i] {
+        "authentication-key" | "message-digest-key" | "key-string" | "tcp-md5-auth" => true,
+        "key" => w[..*i].contains(&"hash-algo"),
+        "string" => before(*i, "authentication"),
+        "authentication" => before(*i, "nhrp"),
+        k => k.ends_with("password") || k.len() > 3 && "password".starts_with(k),
+    };
+    match (0..w.len().saturating_sub(1)).find(secret) {
+        Some(i) => format!("{} ...", w[..=i].join(" ")),
+        None => line.into(),
     }
 }
 
@@ -96,6 +105,11 @@ mod tests {
         let old = format!("hostname a\n{e}\n");
         assert_eq!(keep_encrypted("enable password secret\npassword secret\n", &old), format!("{e}\npassword secret\n"));
         assert_eq!(keep_encrypted("enable password other\n", &old), "enable password other\n");
-        assert_eq!(hide("neighbor 1.1.1.1 password x"), "neighbor 1.1.1.1 password ...");
+        for l in ["neighbor 1.1.1.1 password ", "nei 1.1.1.1 pass ", "enable password ", "area-password ", "isis password ", "ip ospf authentication-key ", "ip ospf message-digest-key ", "ip rip authentication string ", "ip nhrp authentication ", "ipv6 ospf6 authentication key-id 1 hash-algo md5 key ", "key-string ", "tcp-md5-auth "] {
+            assert_eq!(hide(&format!("{l}x y")), format!("{l}..."));
+        }
+        for l in ["key chain a", "key 1", "service password-encryption", "username a nopassword", "ip ospf authentication message-digest", "neighbor a passive"] {
+            assert_eq!(hide(l), l);
+        }
     }
 }

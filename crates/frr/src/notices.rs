@@ -1,6 +1,7 @@
 //! What users of a terminal are told without having asked.
 
 use crate::host::lock;
+use crate::plain;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Mutex;
@@ -38,7 +39,7 @@ impl Notices {
             q.lines.pop_front();
             q.lost += 1;
         }
-        q.lines.push_back(text.into());
+        q.lines.push_back(plain::line(text));
         self.wake.wake();
     }
     pub fn pop(&self) -> Option<String> {

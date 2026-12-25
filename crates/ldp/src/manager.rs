@@ -233,7 +233,7 @@ const COMMANDS: &[Command] = {
         c(L2vpnPw, "pw-id (1-4294967295)", "Number of the pseudowire"),
         c(L2vpnPw, "control-word <include|exclude>", "Control word in packets"),
         c(L2vpnPw, "pw-status disable", "Withdraw the label instead of sending the status"),
-        x("show mpls ldp [<ipv4|ipv6>] binding [A.B.C.D/M|X:X::X:X/M] [longer-prefixes] [neighbor A.B.C.D] [local-label (0-1048575)] [remote-label (0-1048575)] [detail] [json]", "Labels of all prefixes"),
+        x("show mpls ldp [<ipv4|ipv6>] binding [<A.B.C.D/M|X:X::X:X/M> [longer-prefixes]] [neighbor A.B.C.D] [local-label (0-1048575)] [remote-label (0-1048575)] [detail] [json]", "Labels of all prefixes"),
         x("show mpls ldp [<ipv4|ipv6>] discovery [detail] [json]", "Hello adjacencies"),
         x("show mpls ldp [<ipv4|ipv6>] interface [json]", "Interfaces"),
         x("show mpls ldp capabilities [json]", "Our capabilities"),

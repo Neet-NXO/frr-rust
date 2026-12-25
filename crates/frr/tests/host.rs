@@ -29,7 +29,7 @@ impl Module for Fake {
         self.name
     }
     fn commands(&self) -> &'static [Command] {
-        const C: &[Command] = &[Command::config(Section::Bfd, "aa value (1-99)", ""), Command::exec("show common", "")];
+        const C: &[Command] = &[Command::config(Section::Bfd, "aa value (1-99)", ""), Command::exec("show common", ""), Command::config(Section::Top, "debug aa <one|two [more]|all>", "")];
         if self.name == "aa" { C } else { &[] }
     }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
@@ -54,6 +54,22 @@ impl Instance for Live {
                 if l.line == "bfd" {
                     return Ok(());
                 }
+                if l.path.is_empty() && w.starts_with(&["debug", self.name]) {
+                    let what = w.join(" ");
+                    let n = g.len();
+                    if w[2] == "three" {
+                        return Err(CmdError::Unknown);
+                    }
+                    // `all` is what it is shown as then, instead of the others.
+                    let all = "debug aa all";
+                    if no || !g.iter().any(|o| o.line == all) {
+                        g.retain(|o| o.line != what && !(o.path.is_empty() && what == all));
+                    }
+                    if !no && !g.iter().any(|o| o.line == all) {
+                        g.push(ConfigLine { line: what, ..l.clone() });
+                    }
+                    return if no && g.len() == n { Err("not there".into()) } else { Ok(()) };
+                }
                 if l.section() != Section::Bfd || w[0] != self.name {
                     return Err(CmdError::Unknown);
                 }
@@ -66,7 +82,9 @@ impl Instance for Live {
                     _ => g.retain(|o| o.line != w.join(" ")),
                 }
                 if !no {
-                    g.push(l.clone());
+                    // However many zeros precede a number.
+                    let line = l.line.replace(" value 0", " value ");
+                    g.push(ConfigLine { line, ..l.clone() });
                     g.sort_by(|a, b| b.line.cmp(&a.line));
                 }
                 Ok(())
@@ -78,7 +96,9 @@ impl Instance for Live {
         if g.is_empty() {
             return String::new();
         }
-        format!("bfd\n{}exit\n", g.iter().map(|l| format!(" {}\n", l.line)).collect::<String>())
+        let (debug, rest): (Vec<_>, Vec<_>) = g.iter().partition(|l| l.path.is_empty());
+        let lines = |v: Vec<&ConfigLine>, i| v.iter().map(|l| format!("{:i$}{}\n", "", l.line)).collect::<String>();
+        lines(debug, 0) + &if rest.is_empty() { String::new() } else { format!("bfd\n{}exit\n", lines(rest, 1)) }
     }
     fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
         match line.strip_prefix(self.name) {
@@ -286,7 +306,7 @@ fn unconfirmed_commit_is_taken_back() {
     t.run("conf t;bfd;aa value 1;end");
     let old = t.run("show run");
     t.run("conf t;bfd;aa value 2;end");
-    t.host.set_confirm(Some((Duration::from_millis(10), old.clone())));
+    t.host.set_confirm(Some((Duration::from_millis(10), old.clone().into())));
     let end = Instant::now() + Duration::from_secs(20);
     while t.run("show run") != old {
         assert!(Instant::now() < end);
@@ -312,19 +332,19 @@ fn reminders_before_going_back() {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    t.host.set_confirm(Some((Duration::from_millis(10_200), old.clone())));
+    t.host.set_confirm(Some((Duration::from_millis(10_200), old.clone().into())));
     assert_eq!(t.run("commit cancel;commit cancel"), "% nothing to take back\n");
     for n in [&a, &b] {
         assert_eq!(next(n), "the last commit has been taken back by `commit cancel`");
     }
     t.run("conf t;bfd;aa value 2;end");
-    t.host.set_confirm(Some((Duration::from_millis(10_200), old.clone())));
+    t.host.set_confirm(Some((Duration::from_millis(10_200), old.clone().into())));
     for n in [&a, &b] {
         assert_eq!(next(n), "the last commit, with all changes since, is taken back in 10 seconds unless you enter `commit`");
     }
     assert_eq!(t.run("commit;commit"), "Confirmed: the last commit stays\n% nothing to confirm\n");
     drop(b);
-    t.host.set_confirm(Some((Duration::from_millis(50), old.clone())));
+    t.host.set_confirm(Some((Duration::from_millis(50), old.clone().into())));
     assert_eq!(next(&a), "the last commit was not confirmed and has been taken back");
     assert_eq!(t.run("show run"), old);
     assert!(a.pop().is_none());
@@ -417,7 +437,7 @@ fn confirmation_at_the_last_moment() {
     let old = t.run("show run");
     t.run("conf t;bfd;aa value 2;end");
     let c = t.host.committing();
-    t.host.set_confirm(Some((Duration::from_millis(20), old)));
+    t.host.set_confirm(Some((Duration::from_millis(20), old.into())));
     std::thread::sleep(Duration::from_millis(200));
     assert!(t.host.to_confirm().is_some_and(|d| d.is_zero()));
     t.host.set_confirm(None);
@@ -435,6 +455,123 @@ fn completion() {
     assert_eq!(t.s.complete("aa value "), [" (1-99)\t"]);
     assert_eq!(t.s.complete("do show comm"), ["common\t"]);
     assert_eq!(t.s.prompt().split_once('(').unwrap().1, "config-bfd)# ");
+}
+
+/// Ways of FRR in every mode. The abbreviations themselves are in `habits.rs`.
+#[test]
+fn habits() {
+    let mut t = Test::new(&["aa"]);
+    assert_eq!(t.run("sh com"), t.run("do sh com"));
+    assert_eq!(t.run("do"), "% Command incomplete: do\n");
+    t.run("conf t;bfd");
+    assert_eq!(t.run("do sh com"), "from aa\n");
+    // To the section around it, to the top, and out.
+    assert_eq!(t.run("aa val 7;bfd;aa value 8;q;q"), "");
+    assert!(t.s.prompt().ends_with("# ") && !t.s.prompt().contains("("));
+    assert_eq!(t.run("conf t;bfd;end;sh run | i value"), " aa value 8\n");
+    assert_eq!(t.run("conf t;bfd;q;ex"), "");
+    assert!(t.s.prompt().ends_with("# ") && !t.s.prompt().contains("("));
+    t.run("disable");
+    assert!(t.s.prompt().ends_with("> "));
+    assert_eq!(t.run("conf t;sh run"), "% not allowed before `enable`\n".repeat(2));
+    assert_eq!(t.run("sh com"), "from aa\n");
+    // `list` knows what can be entered here, and `find` where.
+    assert!(t.run("li").contains("\n    show common\n") && !t.run("list").contains("configure"));
+    assert!(t.run("find show comm.n").contains("  (Exec)  show common\n"));
+    // Without them there is no configuration mode.
+    t.s.trusted = true;
+    t.run("en;conf t;bfd;do disable");
+    assert!(t.s.prompt().ends_with("> ") && !t.s.prompt().contains('('));
+    t.s.trusted = false;
+    assert_eq!(t.run("| more;sh com | more"), "from aa\n");
+    // There is no way back for somebody whom nobody has asked for a password.
+    assert_eq!(t.run("en"), "");
+    assert!(t.s.prompt().ends_with(if t.s.trusted { "# " } else { "> " }));
+    t.s.trusted = true;
+    assert_eq!(t.run("en;q"), "");
+    assert!(t.s.closed);
+}
+
+/// `debug` as a command is in effect, but not in the configuration.
+#[test]
+fn debug_as_a_command() {
+    let mut t = Test::new(&["aa"]);
+    let shown = |t: &Test| t.host.running().render().lines().filter(|l| l.starts_with("debug")).collect::<Vec<_>>().join(",");
+    let now = |t: &Test| (shown(t), t.host.debugged());
+    assert_eq!(t.run("deb aa o;debug aa two more"), "");
+    assert_eq!(now(&t), (String::new(), 2));
+    // In the configuration as well, of which it stays a part.
+    t.run("conf t;debug aa one;end");
+    assert_eq!(now(&t), ("debug aa one".into(), 2));
+    assert!(t.file().contains("debug aa one\n") && !t.file().contains("two"), "{}", t.file());
+    // The beginning is enough. What is in the configuration stays there.
+    assert_eq!(t.run("no deb aa two;no deb aa one"), "");
+    assert_eq!(now(&t), ("debug aa one".into(), 0));
+    assert_eq!(t.run("deb aa two;conf t;no debug aa one;end"), "");
+    assert_eq!(now(&t), (String::new(), 1));
+    // After the module has been started again it still is what it was.
+    t.run("aa boom");
+    t.wait(&[2]);
+    assert_eq!(now(&t), (String::new(), 1));
+    // What fails in the configuration changes nothing, and what is said in a section counts.
+    assert!(t.run("conf t;debug aa three").contains("Unknown command"));
+    assert_eq!(now(&t), (String::new(), 1));
+    assert_eq!(t.run("bfd;debug aa two;end"), "");
+    assert_eq!(now(&t), ("debug aa two".into(), 1));
+    // The module can show several as one.
+    assert_eq!(t.run("deb aa all"), "");
+    assert_eq!(now(&t), ("debug aa two".into(), 1));
+    assert_eq!(t.run("conf t;no debug aa two;debug aa one;end"), "");
+    assert_eq!(now(&t), ("debug aa one".into(), 1));
+    assert_eq!(t.run("no debug all"), "");
+    assert_eq!(now(&t), ("debug aa one".into(), 0));
+    t.run("conf t;no debug aa one;end");
+    assert_eq!(now(&t), (String::new(), 0));
+    assert!(!t.file().contains("debug"), "{}", t.file());
+    // There is nothing to log about this.
+    assert_eq!(t.run("debug ospf event"), "No effect: there is no such debugging output\n");
+    assert_eq!(t.run("no debug ospf6 mess unk;debug ospf6 message unknown"), "No effect: there are no such messages\n".repeat(2));
+    assert!(!t.host.running().render().contains("debug"));
+    // A commit that is taken back takes nothing else with it.
+    let commit = |t: &mut Test, l: &str| t.run(&format!("conf tr;{l};end"));
+    t.run("debug aa one");
+    assert!(commit(&mut t, "debug aa one;debug aa two;bfd;aa refuse;commit").contains("% not committed: 'aa refuse'"));
+    assert_eq!(now(&t), (String::new(), 1));
+    t.run("discard;end");
+    commit(&mut t, "debug aa one;debug aa two;commit confirmed 5");
+    assert_eq!(now(&t), ("debug aa one,debug aa two".into(), 2));
+    t.run("commit cancel");
+    assert_eq!(now(&t), (String::new(), 1));
+    // While the module is down.
+    let mut starts = t.starts()[0];
+    while t.host.modules()[0].up.is_some() {
+        t.run("aa boom");
+        starts += 1;
+        let end = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < end && t.starts()[0] < starts {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert!(t.run("conf t;debug aa two;end").contains("kept for aa"));
+    assert_eq!(now(&t).0, "debug aa two");
+    t.wait(&[starts]);
+    assert_eq!(now(&t), ("debug aa two".into(), 2));
+    t.run("no debug aa one");
+    assert_eq!(now(&t), ("debug aa two".into(), 1));
+}
+
+/// A module can show a statement in another way than it was written.
+#[test]
+fn other_spellings() {
+    let mut t = Test::with(&["aa", "bb"], Some("bfd\n aa value 07\n bb list 1\nexit\n"));
+    assert!(t.host.running().render().contains(" aa value 7\n"));
+    assert_eq!(t.run("configuration reload"), "");
+    std::fs::write(t.dir.join("frr.conf"), "bfd\n aa value 08\n bb list 2\nexit\n").unwrap();
+    assert_eq!(t.run("configuration reload"), "");
+    assert_eq!(t.host.running().render(), "!\nbfd\n aa value 8\n bb list 2\nexit\n!\n");
+    // What is not accepted is still said.
+    std::fs::write(t.dir.join("frr.conf"), "bfd\n aa value 09\n bb refuse\nexit\n").unwrap();
+    assert!(t.run("configuration reload").contains("'bb refuse': refused"));
 }
 
 /// The file follows without a word, but not for each statement.
@@ -656,6 +793,6 @@ fn exclusive() {
     assert_eq!(t.run("configure exclusive"), "% a commit is still to be confirmed\n");
     assert_eq!(t.run("configuration lock x confirming"), "");
     let old = t.file();
-    t.host.set_confirm(Some((Duration::from_millis(10), String::new())));
+    t.host.set_confirm(Some((Duration::from_millis(10), String::new().into())));
     t.eventually("taken back", |t| t.host.running().render() == old);
 }

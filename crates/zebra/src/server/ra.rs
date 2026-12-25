@@ -232,9 +232,9 @@ impl Server {
         }
     }
 
-    pub(super) fn show_ra(&self) -> String {
+    pub(super) fn show_ra(&self, inside: &dyn Fn(&str) -> bool) -> String {
         let mut s = String::new();
-        for a in &self.ra.sent {
+        for a in self.ra.sent.iter().filter(|a| inside(&a.name)) {
             let _ = writeln!(s, "{} every {:?}", a.name, a.interval);
             for ((_, addr), mac) in self.ra.routers.iter().filter(|r| r.0 .0 == a.ifindex) {
                 let _ = writeln!(s, "  router {addr} {}", mac.map_or(String::new(), |m| fmt_mac(&m)));

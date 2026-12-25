@@ -2606,7 +2606,7 @@ impl Server {
             },
             ["evpn", rest @ ..] => return self.show_evpn(rest),
             ["pbr", rest @ ..] => return self.show_pbr(rest),
-            ["ipv6", "nd", "ra-interfaces", ..] => return Ok(self.show_ra()),
+            ["ipv6", "nd", "ra-interfaces", ..] => return Ok(self.show_ra(&|_| true)),
             ["segment-routing", "srv6", rest @ ..] => return self.show_srv6(rest),
             ["mpls", "table"] => return Ok(self.show_mpls()),
             ["label-table"] => {
@@ -2627,6 +2627,8 @@ impl Server {
 
     fn routes(&self, v6: bool, fib: bool, w: &[&str]) -> Result<Reply, String> {
         let (mut json, mut summary, mut all) = (false, false, false);
+        let mrib = w.contains(&"mrib");
+        let number = |s: &str| s.parse::<u32>().is_ok();
         let mut vrfs = vec![0];
         let mut want: Vec<Box<dyn Fn(&Prefix, Proto, u32) -> bool>> = vec![];
         let mut address = None;
@@ -2640,7 +2642,9 @@ impl Server {
             match w[i] {
                 "json" => json = true,
                 "summary" => summary = true,
-                "mrib" => vrfs = vec![rib::MULTICAST],
+                "mrib" => {}
+                // There is one, for the default VRF.
+                "vrf" | "table" if mrib && arg().is_ok_and(|a| w[i] == "table" && (a == "all" || number(a)) || w[i] == "vrf" && !matches!(a, "all" | "default")) => return Err("only the default VRF has a multicast RIB".into()),
                 // The groups are in the JSON output and in `show nexthop-group rib`.
                 "nexthop-group" => {}
                 "vrf" => {
@@ -2650,7 +2654,8 @@ impl Server {
                         n => vrfs = vec![self.sent_vrfs.values().find(|v| v.name == n).ok_or(format!("no VRF {n}"))?.id.0],
                     }
                 }
-                "table" => {
+                // Without a number it is the protocol of that name.
+                "table" if arg().is_ok_and(|t| t == "all" || number(t)) => {
                     words = 2;
                     let t = arg()?;
                     if t == "all" {
@@ -2694,6 +2699,9 @@ impl Server {
                 }
             }
             i += words;
+        }
+        if mrib {
+            (all, vrfs) = (false, vec![rib::MULTICAST]);
         }
         let name = |i: u32| self.net.name(i);
         let views: Vec<RouteView> = vrfs.iter().map(|vrf| {

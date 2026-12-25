@@ -79,9 +79,8 @@ impl Server {
                     Ok(v) => v,
                     Err(e) => return Some(Err(e)),
                 };
-                let t = self.show_ra();
-                let inside = |l: &&str| l.split_whitespace().next().and_then(|n| self.net.by_name(n.trim_end_matches(':'))).is_none_or(|l| all.iter().any(|v| v.id.0 == self.net.vrf_of(l)));
-                Ok(Answer::Text(t.lines().filter(inside).map(|l| format!("{l}\n")).collect()))
+                let inside = |name: &str| self.net.by_name(name).is_none_or(|l| all.iter().any(|v| v.id.0 == self.net.vrf_of(l)));
+                Ok(if json { Answer::Json(self.json_ra(&inside)) } else { Answer::Text(self.show_ra(&inside)) })
             }
             _ => return None,
         })

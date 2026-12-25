@@ -104,6 +104,15 @@ enum Clause {
     Description,
 }
 
+/// `continue` is another way to write `on-match`, which is what FRR shows.
+fn canonical<'a>(w: &[&'a str]) -> Option<Vec<&'a str>> {
+    match *w {
+        ["continue"] => Some(vec!["on-match", "next"]),
+        ["continue", n] => Some(vec!["on-match", "goto", n]),
+        _ => None,
+    }
+}
+
 /// Beginnings of the clauses. What follows is one word, the value, and a new
 /// value replaces the old one. Longer ones come first.
 const HEADS: &[&[&str]] = &[
@@ -258,17 +267,24 @@ impl RouteMap {
     }
 
     pub(crate) fn clause(&mut self, seq: u32, no: bool, w: &[&str]) -> Result {
+        let other = canonical(w);
+        let w = other.as_deref().unwrap_or(w);
         let head = HEADS.iter().position(|h| w.starts_with(h)).ok_or(CmdError::Unknown)?;
         let e = self.entries.get_mut(&seq).ok_or_else(|| module_api::absent("the entry is gone"))?;
         if no {
             // With a value, it must be one that could be ours.
-            if w.len() > HEADS[head].len() {
-                clause(head, w)?;
+            let r = if w.len() > HEADS[head].len() && w != ["on-match", "goto"] { clause(head, w).map(drop) } else { Ok(()) };
+            if matches!(r, Ok(()) | Err(CmdError::Unknown)) {
+                e.clauses.retain(|c| c.0 != head);
             }
-            e.clauses.retain(|c| c.0 != head);
-            return Ok(());
+            return r;
         }
-        let c = (head, w.join(" "), clause(head, w)?);
+        let c = (head, w.join(" "), clause(head, w).inspect_err(|r| {
+            // What only a protocol knows, such as `set metric rtt`, takes the place of ours.
+            if *r == CmdError::Unknown {
+                e.clauses.retain(|c| c.0 != head);
+            }
+        })?);
         match e.clauses.iter_mut().find(|c| c.0 == head) {
             Some(old) => *old = c,
             None => e.clauses.push(c),
