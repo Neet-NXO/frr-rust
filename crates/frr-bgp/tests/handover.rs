@@ -11,6 +11,8 @@ use module_api::handover;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 struct Node {
@@ -119,6 +121,29 @@ fn announce(first: u32, n: u32, nexthop: &str) -> Vec<u8> {
         at.set_communities(vec![g]);
         let k: Vec<Key> = (g..(g + 5).min(first + n)).map(|i| Key::V4(((i << 8) | 0x1000_0000).to_be_bytes(), 24)).collect();
         update::build_announce(&at, Family::V4Unicast, EncodeCtx { as4: true, ibgp: false }, 4096, false, &k, |k, o| nlri::encode(Family::V4Unicast, k.as_ref(), None, 0, None, o), &mut pk);
+    }
+    pk.data
+}
+
+fn key(i: u32) -> Vec<u8> {
+    let a = ((i << 8) | 0x1000_0000).to_be_bytes();
+    vec![24, a[0], a[1], a[2]]
+}
+
+/// An UPDATE about one route; without attributes it goes.
+fn one(i: u32, at: Option<&Attrs>) -> Vec<u8> {
+    let mut pk = update::Packed::default();
+    let k = Key::V4(((i << 8) | 0x1000_0000).to_be_bytes(), 24);
+    match at {
+        Some(at) => update::build_announce(at, Family::V4Unicast, EncodeCtx { as4: true, ibgp: false }, 4096, false, &[k], |k, o| nlri::encode(Family::V4Unicast, k.as_ref(), None, 0, None, o), &mut pk),
+        None => {
+            let k = key(i);
+            let mut m = vec![255; 16];
+            m.extend([0, 27, wire::MSG_UPDATE, 0, 4]);
+            m.extend(k);
+            m.extend([0, 0]);
+            return m;
+        }
     }
     pk.data
 }
@@ -321,6 +346,79 @@ fn a_closed_window() {
     }
     assert!(seen.values().all(|n| *n == 1), "routes come twice");
     drop(from);
+}
+
+/// Routes come and go all the time: in the end both sides know the same.
+#[test]
+fn routes_change_meanwhile() {
+    let p = port();
+    let more = " neighbor 127.0.0.62 passive\n neighbor 127.0.0.63 remote-as 65001\n neighbor 127.0.0.63 passive\n neighbor 127.0.0.62 timers 0 0\n neighbor 127.0.0.63 timers 0 0\n";
+    let mut d = Node::start("127.0.0.61", p, &side(61, 62, p, 65002, more));
+    let mut m = Manual::connect(62, 61, p);
+    m.establish(&Open { hold: 0, ..Manual::open(62) });
+    let mut other = Manual::connect(63, 61, p);
+    other.establish(&Open { hold: 0, ..Manual::open(63) });
+    let stop = Arc::new(AtomicBool::new(false));
+    let ends = stop.clone();
+    let sender = std::thread::spawn(move || {
+        let (mut n, mut has) = (0u32, vec![false; 700]);
+        while !ends.load(Relaxed) {
+            // Always other attributes, so that their numbers are used again.
+            let mut all = vec![];
+            for _ in 0..40 {
+                n += 1;
+                let i = n.wrapping_mul(2_654_435_761) >> 8 & 511;
+                has[i as usize] = n % 3 != 0;
+                if has[i as usize] {
+                    let at = Attrs { nexthop: "127.0.0.62".parse().unwrap(), flags: F_NEXTHOP, as_path: aspath::from_seq(&[65001, n]), ..Default::default() };
+                    all.extend(one(i, Some(&at)));
+                } else {
+                    all.extend(one(i, None));
+                }
+            }
+            m.s.write_all(&all).unwrap();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        m.s.write_all(&one(600, Some(&Attrs { nexthop: "127.0.0.62".parse().unwrap(), flags: F_NEXTHOP, as_path: aspath::from_seq(&[65001]), ..Default::default() }))).unwrap();
+        (m, n, has)
+    });
+    let seen = std::thread::spawn(move || {
+        let (mut all, mut last) = (BTreeMap::new(), false);
+        while let Some(x) = other.msg() {
+            if x[18] == wire::MSG_UPDATE {
+                let (gone, new) = prefixes(&x);
+                all.retain(|p, _| !gone.contains(p));
+                // The last number of the AS path, behind a header and ours.
+                let path = x.windows(4).position(|w| w == [0x40, 2, 14, 2]).map(|i| u32::from_be_bytes(x[i + 13..i + 17].try_into().unwrap()));
+                if new.iter().any(|p| p[..] == key(600)) {
+                    // Others of the same moment can come after it.
+                    last = true;
+                    other.s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                }
+                all.extend(new.into_iter().map(|p| (p, path)));
+            }
+        }
+        assert!(last, "the session goes on");
+        (other, all)
+    });
+    for i in 0..12 {
+        std::thread::sleep(Duration::from_millis(100));
+        let r = d.try_replace(|| if i % 4 == 3 { Err("no".into()) } else { Ok(()) });
+        assert_eq!(r.is_ok(), i % 4 != 3);
+    }
+    stop.store(true, Relaxed);
+    let (_m, n, has) = sender.join().unwrap();
+    let (_other, all) = seen.join().unwrap();
+    assert!(n > 5000, "only {n} changes");
+    let ours: Vec<_> = (0..512).filter(|i| has[*i as usize]).map(key).collect();
+    assert_eq!(all.keys().filter(|k| k[..] != key(600)).cloned().collect::<Vec<_>>(), ours);
+    let o = d.cmd("show bgp ipv4 unicast json");
+    let o: serde_json::Value = serde_json::from_str(&o).unwrap();
+    for (k, path) in all {
+        let p = format!("{}.{}.{}.0/24", k[1], k[2], k[3]);
+        let want = path.map_or("65001".into(), |a| format!("65001 {a}"));
+        assert_eq!(o["routes"][&p][0]["path"], want, "{p}");
+    }
 }
 
 /// Listeners keep the keys, and what waits there gets an answer in the end.

@@ -25,7 +25,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// For connections on which nothing but a KEEPALIVE is missing.
 const ALMOST: Duration = Duration::from_secs(1);
 
-type Fail = Box<dyn std::error::Error + Send + Sync>;
+pub(super) type Fail = Box<dyn std::error::Error + Send + Sync>;
 /// With its VRF.
 type Listener = (Option<String>, OwnedFd);
 
@@ -317,10 +317,15 @@ impl Engine {
     /// goes on.
     pub(super) fn hand_over(&mut self, mut to: Writer, reply: Sender<Result<(), String>>) -> bool {
         let mut later = VecDeque::new();
-        let r = self.freeze(&mut later).and_then(|(rest, listeners)| {
+        // Most of these stay as they are, so the sessions go on meanwhile.
+        self.store.follow(false);
+        let r = self.export_attributes(&mut to).map_err(|e| e.to_string());
+        self.store.follow(true);
+        let r = r.and_then(|()| self.freeze(&mut later)).and_then(|(rest, listeners)| {
             let r = self.export(&mut to, rest, listeners);
             r.and_then(|()| Ok(to.flush()?)).map_err(|e| e.to_string())
         });
+        self.store.follow(false);
         let mut wait = r.is_ok();
         drop(to);
         let _ = reply.send(r);
@@ -452,9 +457,7 @@ impl Engine {
         while sets.peek().is_some() {
             to.put("installed", &sets.by_ref().take(PART).collect::<Vec<_>>())?;
         }
-        for s in self.store.export(PART) {
-            to.put("attributes", &s)?;
-        }
+        self.export_attributes(to)?;
         let tables = || self.insts.iter().enumerate().flat_map(|(i, x)| FAMILIES.into_iter().zip(&x.tabs).filter_map(move |(f, t)| Some((i, f, t.as_deref()?))));
         for (inst, fam, t) in tables() {
             let mut damp: Vec<_> = t.damp.iter().map(|((d, p, i), f)| (*d, *p, *i, *f)).collect();
@@ -494,6 +497,13 @@ impl Engine {
         self.dumps_export(to)?;
         for (vrf, fd) in listeners {
             to.put_with("listener", &vrf, &[fd.as_fd()])?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn export_attributes(&self, to: &mut Writer) -> Result<(), Fail> {
+        for s in self.store.export(PART) {
+            to.put("attributes", &s)?;
         }
         Ok(())
     }
@@ -913,14 +923,6 @@ impl Engine {
         if e.inst.iter().chain(e.l3.keys()).chain(vrfs).chain(e.l2.values().filter_map(|l| l.tenant.as_ref())).any(|i| *i >= self.insts.len()) {
             return Err("an instance is missing".into());
         }
-        let nhs = &mut self.nhs.list;
-        let mut nexthop = |n: u32| nhs.get_mut(n as usize).map(|n| n.refs += 1).ok_or("a next hop is missing");
-        for (_, e) in self.store.iter().filter(|e| e.1.nh != NO_NH) {
-            nexthop(e.nh)?;
-        }
-        for p in self.peers.iter().flatten() {
-            p.reach.map_or(Ok(()), &mut nexthop)?;
-        }
         let (store, peers, fibs) = (&self.store, &mut self.peers, &mut self.fibs);
         let attrs = |a: AttrId| store.find(a).map(|_| store.retain(a, 1)).ok_or(ATTRIBUTES);
         for x in &mut self.insts {
@@ -947,14 +949,19 @@ impl Engine {
                 }
             }
         }
-        // Nobody would ever remove what nobody refers to. The RIB does not follow it yet.
-        let rib = self.rib.take();
+        // Nobody would ever remove what nobody refers to.
         self.fibs.restored();
-        let unused: Vec<AttrId> = self.store.iter().map(|x| x.0).filter(|a| self.store.refs(*a) == 0).collect();
-        for a in unused {
-            self.store.retain(a, 1);
-            self.release(a, 1);
+        self.store.sweep();
+        let nhs = &mut self.nhs.list;
+        let mut nexthop = |n: u32| nhs.get_mut(n as usize).map(|n| n.refs += 1).ok_or("a next hop is missing");
+        for (_, e) in self.store.iter().filter(|e| e.1.nh != NO_NH) {
+            nexthop(e.nh)?;
         }
+        for p in self.peers.iter().flatten() {
+            p.reach.map_or(Ok(()), &mut nexthop)?;
+        }
+        // The RIB does not follow them yet.
+        let rib = self.rib.take();
         let free: HashSet<u32> = self.nhs.free.iter().copied().collect();
         for i in (0..self.nhs.list.len() as u32).filter(|i| !free.contains(i)) {
             self.nhs.list[i as usize].refs += 1;

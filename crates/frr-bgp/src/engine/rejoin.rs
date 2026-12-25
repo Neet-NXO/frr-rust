@@ -92,7 +92,7 @@ pub(super) fn fib_thread(spawn: &Spawn, r: &Arc<dyn RibClient>) -> std::io::Resu
 #[derive(Serialize, Deserialize)]
 pub(super) struct Left {
     #[serde(with = "handover::time")]
-    since: Instant,
+    pub(super) since: Instant,
     /// The neighbours have sent everything. Next hops may still be looked up.
     synced: bool,
     gone: bool,

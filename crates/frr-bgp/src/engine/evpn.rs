@@ -135,6 +135,10 @@ impl EsState {
     pub fn age(&mut self) {
         self.since = Instant::now().checked_sub(DF_DELAY);
     }
+    /// The time begins again, so that it does not end while something is compared.
+    pub fn renew(&mut self) {
+        self.since = self.since.map(|_| Instant::now());
+    }
 }
 
 /// Its fields, and those of what is in them, are a format: see `handover`.

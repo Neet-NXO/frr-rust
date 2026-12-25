@@ -589,9 +589,9 @@ fn routes_of_an_earlier_process_go_when_all_is_there() {
         assert_eq!(swept(&mut n, &m), [1], "once");
         n.finish();
     }
-    let (mut n, m) = start(&[11, 12], " bgp graceful-restart rib-stale-time 1\n");
+    let (mut n, m) = start(&[11, 12], " bgp graceful-restart rib-stale-time 60\n");
     assert_eq!(swept(&mut n, &m), [0; 0]);
-    std::thread::sleep(Duration::from_secs(1));
+    n.e.left.since -= Duration::from_secs(60);
     assert_eq!(swept(&mut n, &m), [0], "time is up");
     n.finish();
 }
