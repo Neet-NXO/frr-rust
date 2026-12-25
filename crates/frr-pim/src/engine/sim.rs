@@ -1141,6 +1141,21 @@ fn auto_rp() {
     n.run(400_000);
     assert_eq!(n.rps("239.2.1.1"), [Some(Net::addr(LO, 0)); 3]);
     assert!(n.r.iter().all(|r| r.e.heap.len() < 20), "timers that nobody needs");
+    // Another agent. We do not have its address yet, as when the system starts.
+    let addr = ip("1.1.1.99");
+    n.r[2].e.conf.autorp.mapping = Some(AddrSelect::Address(addr));
+    n.r[2].e.autorp_changed();
+    n.run(1000);
+    assert_eq!(n.r[2].e.autorp.agent, None);
+    let mut lo = n.r[2].ifs.last().unwrap().clone();
+    lo.addrs.push((addr, 32, None));
+    n.r[2].e.link(lo.clone());
+    n.run(400_000);
+    assert_eq!((n.r[2].e.autorp.agent, n.rps("239.2.1.1")), (Some(addr), vec![Some(Net::addr(LO, 0)); 3]));
+    lo.addrs.pop();
+    n.r[2].e.link(lo);
+    n.run(400_000);
+    assert_eq!((n.r[2].e.autorp.agent, n.rps("239.2.1.1")), (None, vec![None; 3]));
 }
 
 #[test]

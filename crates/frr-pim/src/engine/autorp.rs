@@ -41,12 +41,17 @@ pub(super) fn covers(r: &Ranges, g: IpAddr) -> Option<u8> {
 }
 
 impl Engine {
-    /// Follow the configuration.
+    /// The address of ours for this, if we shall be one.
+    pub(super) fn mapping_agent(&self) -> Option<IpAddr> {
+        self.conf.autorp.mapping.as_ref().and_then(|s| self.select_addr(s))
+    }
+
+    /// Follow the configuration, and that address.
     pub fn autorp_changed(&mut self) {
         let now = self.now;
         let c = &self.conf.autorp;
         let announce = !c.announce.is_empty();
-        let agent = c.mapping.as_ref().and_then(|s| self.select_addr(s));
+        let agent = self.mapping_agent();
         if !c.discovery && !self.autorp.learned.is_empty() {
             self.autorp.learned.clear();
             self.rps_changed = true;

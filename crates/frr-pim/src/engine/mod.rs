@@ -514,8 +514,13 @@ impl Engine {
         if self.links.get(&i) != Some(&l) {
             let addrs = self.links.insert(i, l).map(|o| (o.up, o.addrs)) != self.links.get(&i).map(|l| (l.up, l.addrs.clone()));
             self.sync_vif(i);
-            if addrs && (self.conf.cand_bsr.is_some() || self.conf.cand_rp.is_some()) {
-                self.candidates_changed();
+            if addrs {
+                if self.conf.cand_bsr.is_some() || self.conf.cand_rp.is_some() {
+                    self.candidates_changed();
+                }
+                if self.mapping_agent() != self.autorp.agent {
+                    self.autorp_changed();
+                }
                 self.settle();
             }
         }
