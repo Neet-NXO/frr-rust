@@ -20,7 +20,7 @@ pub const COMMANDS: &[Command] = {
     use Section::*;
     &[
         Command::exec("configure transaction [exclusive]", "Collect changes that take effect together with `commit`, which saves them; `exclusive`: nobody else can change anything meanwhile"),
-        Command::exec("configure [<immediately|terminal>] [exclusive]", "Change the configuration; each statement takes effect at once and is saved; `exclusive`: nobody else can change anything meanwhile"),
+        Command::exec("configure [<immediately|terminal>] [exclusive]", "Change the configuration; each statement takes effect at once and is saved, a route map when you leave it; `exclusive`: nobody else can change anything meanwhile"),
         Command::exec("configuration lock [NAME [confirming]]", "Keep others from changing the configuration until `configuration unlock` or the end of the session; for programs"),
         Command::exec("configuration unlock", "Let others change the configuration again"),
         Command::exec("clear configuration lock", "End the lock of somebody else on the configuration"),
@@ -158,6 +158,9 @@ pub struct Session {
     mode: Mode,
     cursor: Cursor,
     candidate: Vec<ConfigLine>,
+    /// Statements since a route map was entered. It takes effect as a whole when it is left:
+    /// without its `match` an entry would let everything through.
+    held: Vec<ConfigLine>,
     /// What was in effect when the first statement was collected.
     began: Option<Tree>,
     /// For the lock on the configuration.
@@ -198,6 +201,9 @@ pub fn checksum(text: &str) -> String {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if !self.held.is_empty() {
+            warn!("{} left before the end of '{}', which has no effect", self.name, self.held[0].line);
+        }
         self.host.release(Some(self.id));
         if let Some(n) = &self.notices {
             self.host.monitor(n, None, false);
@@ -212,7 +218,7 @@ static SESSIONS: AtomicU64 = AtomicU64::new(1);
 
 impl Session {
     pub fn new(host: Arc<Host>) -> Session {
-        Session { host, mode: Mode::Exec, cursor: Cursor::default(), candidate: vec![], began: None, id: SESSIONS.fetch_add(1, Ordering::Relaxed), name: "somebody".into(), level: Level::Enabled, closed: false, interactive: false, notices: None }
+        Session { host, mode: Mode::Exec, cursor: Cursor::default(), candidate: vec![], held: vec![], began: None, id: SESSIONS.fetch_add(1, Ordering::Relaxed), name: "somebody".into(), level: Level::Enabled, closed: false, interactive: false, notices: None }
     }
 
     fn section(&self) -> Section {
@@ -302,7 +308,7 @@ impl Session {
         match w[..] {
             ["do", ref rest @ ..] if !rest.is_empty() => self.exec(rest, out),
             ["show", "configuration", "candidate"] => {
-                for l in &self.candidate {
+                for l in self.candidate.iter().chain(&self.held) {
                     writeln!(out, "{}{}", " ".repeat(l.path.len()), l.line)?;
                 }
                 Ok(())
@@ -337,10 +343,10 @@ impl Session {
         }
         // Not committed yet, so not in effect.
         let mut new = Tree::default();
-        self.candidate.iter().for_each(|l| new.add(l));
+        self.candidate.iter().chain(&self.held).for_each(|l| new.add(l));
         let new = if w.is_empty() { new.section(heads) } else { new.about(heads, w) };
         if !new.is_empty() {
-            writeln!(out, "To be committed:")?;
+            writeln!(out, "{}", if self.held.is_empty() { "To be committed:" } else { "In effect when you leave the route map:" })?;
             out.write_all(new.render().as_bytes())?;
         } else if t.is_empty() {
             let known = !matches!(self.host.grammar.resolve(Section::Exec, &command, false), Match::Unknown(_) | Match::Incomplete);
@@ -354,6 +360,7 @@ impl Session {
             self.cursor.truncate(0);
             return Err("there are changes: `commit` or `discard` them first".into());
         }
+        let applied = self.apply_held(out);
         let immediate = std::mem::replace(&mut self.mode, Mode::Exec) == Mode::Config;
         self.cursor.truncate(0);
         self.host.release(Some(self.id));
@@ -366,7 +373,43 @@ impl Session {
                 }
             }
         }
+        applied
+    }
+
+    /// Whether statements belong to a route map now.
+    fn in_route_map(&mut self) -> bool {
+        self.cursor.path().iter().any(|p| p.0 == Section::RouteMap)
+    }
+
+    /// Put into effect what was entered since a route map began, all or nothing.
+    fn apply_held(&mut self, out: &mut dyn Write) -> Result {
+        let lines = std::mem::take(&mut self.held);
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let _c = self.host.change(self.id).map_err(|e| format!("'{}' has no effect: {e}", lines[0].line))?;
+        let old = self.host.running();
+        let r = self.host.configure(&lines);
+        if let Some((n, e)) = r.errors.first() {
+            let mut msg = format!("'{}' has no effect, nor what followed it: '{}': {e}", lines[0].line, lines[*n].line);
+            for p in self.host.replace(&old.render()) {
+                msg += &format!("\n% cannot take back {p}");
+            }
+            return Err(msg.into());
+        }
+        for (_, e) in &r.absent {
+            writeln!(out, "Nothing to remove: {e}")?;
+        }
         Ok(())
+    }
+
+    /// The end of a script, which need not leave the section that it is in.
+    pub fn finish(&mut self, out: &mut dyn Write) -> io::Result<bool> {
+        let r = self.apply_held(out);
+        if let Err(e) = &r {
+            writeln!(out, "% {e}")?;
+        }
+        Ok(r.is_ok())
     }
 
     /// Full keywords for a statement, looked for in this and the enclosing sections.
@@ -399,11 +442,18 @@ impl Session {
                 self.cursor.truncate(0);
                 return Ok(());
             }
+            ["discard"] if !self.held.is_empty() => {
+                self.held.clear();
+                self.cursor.truncate(0);
+                return Ok(());
+            }
             ["discard"] => return Err("nothing to discard; see `configure transaction`".into()),
             _ => {}
         }
         let before = self.cursor.clone();
-        let Some(l) = self.cursor.feed(&line) else { return Ok(()) };
+        let Some(l) = self.cursor.feed(&line) else {
+            return if self.in_route_map() { Ok(()) } else { self.apply_held(out) };
+        };
         if let Some(f) = capabilities::lacking(&self.host.grammar, &l) {
             self.cursor = before;
             return Err(capabilities::unknown(&line, f).into());
@@ -415,6 +465,21 @@ impl Session {
             self.candidate.push(l);
             return Ok(());
         }
+        if self.in_route_map() {
+            let depth = self.host.may_change(self.id).map_err(CmdError::from).and_then(|_| self.depth(&l).ok_or_else(|| self.explain(w, format!("Unknown command: {line}"))));
+            return match depth {
+                Ok(d) => {
+                    self.held.push(ConfigLine { path: l.path[..d].into(), ..l });
+                    Ok(())
+                }
+                Err(e) => {
+                    self.cursor = before;
+                    Err(e)
+                }
+            };
+        }
+        // Lists and maps that do not exist permit nothing, so what comes now does no harm.
+        let failed = self.apply_held(out);
         let depth = l.path.len();
         let opened = self.cursor.path().len() > depth;
         let r = {
@@ -425,14 +490,24 @@ impl Session {
             writeln!(out, "Nothing to remove: {e}")?;
         }
         match r.errors.into_iter().next() {
-            None => Ok(()),
+            None => failed,
             Some((_, e)) => {
                 if opened {
                     self.cursor = before;
                 }
+                if let Err(e) = failed {
+                    writeln!(out, "% {e}")?;
+                }
                 Err(self.explain(w, e))
             }
         }
+    }
+
+    /// In how many sections the innermost one is that has such a statement.
+    fn depth(&self, l: &ConfigLine) -> Option<usize> {
+        let (no, w) = l.words();
+        let section = |d: usize| if d == 0 { Section::Top } else { l.path[d - 1].0 };
+        (0..=l.path.len()).rev().find(|d| matches!(self.host.grammar.resolve(section(*d), &w, no), Match::Complete(..)))
     }
 
     /// Say more than "unknown" if the grammar can.
@@ -543,6 +618,10 @@ impl Session {
         // Before anything is given up.
         let minutes = minutes(how)?;
         if self.mode != Mode::Transaction {
+            if !self.held.is_empty() {
+                self.cursor.truncate(0);
+                self.apply_held(out)?;
+            }
             return self.confirm(minutes, "nothing to commit; see `configure transaction`", out);
         }
         self.cursor.truncate(0);
@@ -664,13 +743,16 @@ impl Session {
         let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
         match w[..] {
             ["configure", ref how @ ..] => {
+                // As with `do`.
+                self.cursor.truncate(0);
+                self.apply_held(out)?;
                 let collect = how.first() == Some(&"transaction");
                 if how.last() == Some(&"exclusive") {
                     h.reserve(self.id, &self.name, false)?;
                 }
                 self.mode = if collect { Mode::Transaction } else { Mode::Config };
                 if self.interactive {
-                    out.write_all(if collect { b"Changes take effect and are saved with `commit`; `show | compare` shows them\n" } else { b"Each statement takes effect at once and is saved; `configure transaction` collects them for `commit`\n" })?;
+                    out.write_all(if collect { b"Changes take effect and are saved with `commit`; `show | compare` shows them\n" } else { b"Each statement takes effect at once and is saved, a route map when you leave it; `configure transaction` collects them for `commit`\n" })?;
                     if let Err(e) = h.may_change(self.id) {
                         writeln!(out, "Attention: {e}")?;
                     }
@@ -679,7 +761,10 @@ impl Session {
                     }
                 }
             }
-            ["exit" | "quit"] => self.closed = true,
+            ["exit" | "quit"] => {
+                self.apply_held(out)?;
+                self.closed = true;
+            }
             ["terminal", "monitor", ref m @ ..] => self.monitor(m, true)?,
             ["terminal", "no", "monitor", ref m @ ..] | ["no", "terminal", "monitor", ref m @ ..] => self.monitor(m, false)?,
             ["enable" | "disable"] | ["terminal", ..] => {}

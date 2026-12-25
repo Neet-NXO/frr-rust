@@ -30,8 +30,8 @@ impl Engine {
         }
         for r in b.runs {
             match r {
-                Run::Announce(f, a, h, range) => {
-                    self.announce(id, f, *a, h, &b.nlri[range.start as usize..range.end as usize])
+                Run::Announce(f, a, range) => {
+                    self.announce(id, f, *a, &b.nlri[range.start as usize..range.end as usize], None)
                 }
                 Run::Withdraw(f, range) => {
                     for n in &b.nlri[range.start as usize..range.end as usize] {
@@ -59,6 +59,24 @@ impl Engine {
             }
         }
         self.mark();
+    }
+
+    /// Complete what was received with what it means here, whatever the policy.
+    fn localize(&self, id: PeerId, a: &mut Attrs) {
+        let p = self.peer(id);
+        a.scope = p.inst as u16;
+        // A link-local next hop means something only with its interface.
+        if let Some(n) = p.sess.as_ref().map(|s| s.ifindex).filter(|n| *n != 0) {
+            a.nexthop = scope::with(a.nexthop, n);
+            if let Some(l) = a.x().nh_ll {
+                if let IpAddr::V6(l) = scope::with(IpAddr::V6(l.into()), n) {
+                    a.edit_extra(|x| x.nh_ll = Some(l.octets()));
+                }
+            }
+        }
+        if !a.has(attr::F_LOCAL_PREF) {
+            a.local_pref = self.insts[p.inst].conf.default_local_pref;
+        }
     }
 
     /// Checks and policy that depend only on the attributes.
@@ -110,19 +128,6 @@ impl Engine {
                 }
                 _ => {}
             }
-        }
-        a.scope = p.inst as u16;
-        // A link-local next hop means something only with its interface.
-        if let Some(n) = p.sess.as_ref().map(|s| s.ifindex).filter(|n| *n != 0) {
-            a.nexthop = scope::with(a.nexthop, n);
-            if let Some(l) = a.x().nh_ll {
-                if let IpAddr::V6(l) = scope::with(IpAddr::V6(l.into()), n) {
-                    a.edit_extra(|x| x.nh_ll = Some(l.octets()));
-                }
-            }
-        }
-        if !a.has(attr::F_LOCAL_PREF) {
-            a.local_pref = conf.default_local_pref;
         }
         if let Some(l) = p.local_as(conf) {
             if ebgp && !l.no_prepend && l.asn != conf.public_as() {
@@ -268,23 +273,39 @@ impl Engine {
         unicast_like(f) && p.len == f.max_plen() && self.own_address(id, p.addr)
     }
 
-    /// Would `finish_import` leave the attributes alone?
-    fn unchanged(&self, id: PeerId, f: Family, a: &Attrs) -> bool {
-        let mut b = a.clone();
-        self.finish_import(id, f, &mut b);
-        b == *a
-    }
-
-    /// Intern accepted attributes.
-    fn keep(&mut self, id: PeerId, f: Family, mut a: Attrs) -> AttrId {
+    /// Intern the result of import for `n` prefixes. Returns the attributes and the flags of the
+    /// paths; `None` if they are not kept. `kept`: flags of paths that were there before.
+    fn keep(&mut self, id: PeerId, f: Family, raw: Attrs, v: Verdict, kept: u16, n: usize) -> Option<(AttrId, u16)> {
+        let mut a = match v {
+            Verdict::Accept(a) => a,
+            Verdict::Reject(why) => {
+                self.peer(id).stats.rejects[why].fetch_add(n as u32, Relaxed);
+                if self.peer(id).af(f).is_some_and(|a| a.soft_reconfig) {
+                    return Some((self.store.intern_new(raw), kept | P_FILTERED));
+                }
+                self.peer_mut(id).count[f as usize].refused = true;
+                return None;
+            }
+        };
         self.finish_import(id, f, &mut a);
+        if kept & P_LLGR != 0 {
+            a.set_communities(a.communities().chain([attr::C_LLGR_STALE]).collect());
+        }
         let inst = self.peer(id).inst;
         if !self.insts[inst].saw_bandwidth && attr::bandwidth(&a, false).is_some() {
             self.insts[inst].saw_bandwidth = true;
         }
-        let i = self.store.intern_new(a);
+        let i = if a == raw {
+            self.store.intern_new(raw)
+        } else {
+            let r = self.store.intern_new(raw);
+            let h = hash_of(&a);
+            let i = self.store.intern_from(a, h, r);
+            self.release(r, 1);
+            i
+        };
         self.attach_nh(i);
-        i
+        Some((i, kept))
     }
 
     /// Log what a neighbour sent (`debug bgp updates in`).
@@ -305,14 +326,17 @@ impl Engine {
         list.is_none_or(|l| p.is_some_and(|p| self.conf.policies.prefix_lists.get(&(p.addr.is_ipv6(), l)).is_some_and(|l| l.permits(&p))))
     }
 
-    fn announce(&mut self, id: PeerId, f: Family, raw: Attrs, hash: u64, nlri: &[Nlri]) {
+    /// Apply import policy to routes and store the result. `kept`: they are in the table
+    /// already, with these flags; otherwise they were just received.
+    fn announce(&mut self, id: PeerId, f: Family, mut raw: Attrs, nlri: &[Nlri], kept: Option<u16>) {
         let Some(af) = self.peer(id).af(f) else { return };
-        let soft = af.soft_reconfig;
         let has_rmap = af.rmap_in.is_some();
         let per_nlri_attrs = f.labeled() || f == Family::Evpn;
         let own = |n: &Nlri| n.key.as_ref().prefix(f).is_some_and(|p| self.own_host(id, f, &p));
         let per_prefix = self.import_per_prefix(id, f) || unicast_like(f) && nlri.iter().any(own);
+        self.localize(id, &mut raw);
         let common = self.import_common(id, f, raw.clone());
+        let (flags, new) = (kept.unwrap_or(0), kept.is_none());
         // Fast path: one evaluation and one interned set for the whole run.
         if !per_nlri_attrs && !per_prefix {
             let v = match common {
@@ -320,23 +344,12 @@ impl Engine {
                 Verdict::Accept(a) if self.bad_nexthop(id, f, &a, false) => Verdict::Reject(OWN_NEXTHOP),
                 r => r,
             };
-            let raw_id = match (&v, soft) {
-                (Verdict::Accept(a), true) if *a == raw && self.unchanged(id, f, a) => None,
-                (_, true) => Some(self.store.intern(raw, hash)),
-                _ => None,
-            };
-            let acc = match v {
-                Verdict::Accept(a) => Some(self.keep(id, f, a)),
-                Verdict::Reject(w) => {
-                    self.count(id, w, nlri.len());
-                    None
-                }
-            };
+            let r = self.keep(id, f, raw, v, flags, nlri.len());
             for n in nlri {
-                self.place(id, f, n.key.as_ref(), n.path_id, acc, raw_id);
+                self.place(id, f, n.key.as_ref(), n.path_id, r, new);
             }
-            for i in [acc, raw_id].into_iter().flatten() {
-                self.release(i, 1);
+            if let Some((a, _)) = r {
+                self.release(a, 1);
             }
             return;
         }
@@ -365,99 +378,69 @@ impl Engine {
                 }
                 Verdict::Reject(w) => Verdict::Reject(*w),
             };
-            let raw_id = match (&v, soft) {
-                (Verdict::Accept(a), true) if *a == one && self.unchanged(id, f, a) => None,
-                (_, true) => {
-                    let h = hash_of(&one);
-                    Some(self.store.intern(one, h))
-                }
-                _ => None,
-            };
-            let acc = match v {
-                Verdict::Accept(a) => Some(self.keep(id, f, a)),
-                Verdict::Reject(w) => {
-                    self.count(id, w, 1);
-                    None
-                }
-            };
-            self.place(id, f, key, n.path_id, acc, raw_id);
-            for i in [acc, raw_id].into_iter().flatten() {
-                self.release(i, 1);
+            let r = self.keep(id, f, one, v, flags, 1);
+            self.place(id, f, key, n.path_id, r, new);
+            if let Some((a, _)) = r {
+                self.release(a, 1);
             }
         }
     }
 
-    fn count(&self, id: PeerId, why: usize, n: usize) {
-        self.peer(id).stats.rejects[why].fetch_add(n as u32, Relaxed);
-    }
-
-    /// Store the result of import for one NLRI. `raw` is set when received
-    /// attributes must be remembered in addition to (or instead of) `acc`.
-    fn place(&mut self, id: PeerId, f: Family, k: KeyRef<'_>, path_id: u32, acc: Option<AttrId>, raw: Option<AttrId>) {
-        if debug::on(debug::UPDATE_IN) {
-            let text = match acc {
-                Some(a) => {
+    /// Store the result of import for one NLRI. `new`: it was just received.
+    fn place(&mut self, id: PeerId, f: Family, k: KeyRef<'_>, path_id: u32, r: Option<(AttrId, u16)>, new: bool) {
+        if new && debug::on(debug::UPDATE_IN) {
+            let text = match r {
+                Some((a, 0)) => {
                     let a = &self.store.get(a).attrs;
                     format!("nexthop {}, path {}{}", a.nexthop, self.path_text(a), if debug::on(debug::UPDATE_DETAIL) { format!(", metric {}, localpref {}, community {}, extcommunity {}", a.med, a.local_pref, attr::comm_string(a), attr::ecomm_string(a)) } else { String::new() })
                 }
-                None => "-- DENIED due to policy or a loop".into(),
+                _ => "-- DENIED due to policy or a loop".into(),
             };
             self.log_update(id, f, k, format_args!("{text}"));
         }
         let inst = self.peer(id).inst;
-        let (attr, flags) = match (acc, raw) {
-            (Some(a), _) => (a, 0),
-            (None, Some(r)) => (r, P_FILTERED),
-            (None, None) => {
-                // Rejected and not kept: same as a withdrawal.
-                let n = self.tab(inst, f).t.find(k);
-                if let Some(d) = n {
-                    self.remove_from(id, f, d, path_id);
-                }
-                return;
-            }
-        };
-        let pre = if acc.is_some() { raw } else { None };
-        self.upsert(inst, f, k, Path { attr, path_id, peer: id, flags, time: 0 }, pre);
+        if let Some((attr, flags)) = r {
+            return self.store_path(inst, f, k, Path { attr, path_id, peer: id, flags, time: 0 }, new);
+        }
+        // Rejected and not kept: same as a withdrawal.
+        if let Some(d) = self.tab(inst, f).t.find(k) {
+            self.remove_from(id, f, d, path_id, new);
+        }
     }
 
     /// Add or replace a path, taking a reference on its attributes.
-    pub(super) fn upsert(&mut self, inst: usize, f: Family, k: KeyRef<'_>, mut p: Path, pre: Option<AttrId>) {
+    pub(super) fn upsert(&mut self, inst: usize, f: Family, k: KeyRef<'_>, p: Path) {
+        self.store_path(inst, f, k, p, true);
+    }
+
+    /// `new`: the neighbour sent it, which counts for damping.
+    fn store_path(&mut self, inst: usize, f: Family, k: KeyRef<'_>, mut p: Path, new: bool) {
         p.time = self.now();
         let t = f.table() as usize;
         let tab = self.insts[inst].tabs[t].as_mut().expect("table exists");
         let d = tab.t.find_or_insert(k);
         let pos = tab.t.paths(d).iter().position(|x| x.peer == p.peer && x.path_id == p.path_id);
         self.store.retain(p.attr, 1);
-        // Remember, replace or forget the received attributes.
-        let pre_key = (d, p.peer, p.path_id);
-        let old_pre = match pre {
-            Some(a) => {
-                self.store.retain(a, 1);
-                tab.pre.insert(pre_key, a)
-            }
-            None if tab.pre.is_empty() => None,
-            None => tab.pre.remove(&pre_key),
-        };
         let mut damp_event = false;
         match pos {
             Some(i) => {
                 let best = tab.t.dest(d).best as usize == i;
                 let old = tab.t.paths(d)[i];
                 let keep = old.flags & (P_DAMPED | P_INFEASIBLE);
-                let same = old.attr == p.attr && old.flags & !(P_MULTIPATH | P_DAMPED | P_INFEASIBLE) == p.flags;
+                let alike = self.store.alike(old.attr, p.attr);
+                let same = alike && old.flags & !(P_MULTIPATH | P_DAMPED | P_INFEASIBLE) == p.flags;
                 p.flags |= keep | old.flags & P_MULTIPATH;
                 if same {
                     p.time = old.time;
                 }
                 tab.t.paths_mut(d)[i] = p;
-                if !same || pre != old_pre {
+                if !same || old.attr != p.attr {
                     tab.note(d, &p);
                 }
                 if !same {
-                    damp_event = old.attr != p.attr;
+                    damp_event = !alike;
                     // Only staleness went away: no new advertisement needed.
-                    tab.touch(d, best && old.attr != p.attr || best && (old.flags ^ p.flags) & P_LLGR != 0);
+                    tab.touch(d, best && !alike || best && (old.flags ^ p.flags) & P_LLGR != 0);
                 }
                 if p.peer != LOCAL && (old.flags ^ p.flags) & P_FILTERED != 0 {
                     let c = &mut self.peers[p.peer as usize].as_mut().expect("live peer").count[t];
@@ -483,11 +466,8 @@ impl Engine {
                 }
             }
         }
-        if let Some(a) = old_pre {
-            self.release(a, 1);
-        }
         self.mark();
-        if p.peer != LOCAL {
+        if p.peer != LOCAL && new {
             if let Some(c) = self.damp_conf(p.peer, f) {
                 self.damp_check(inst, f, d, p.peer, p.path_id, if damp_event { 500.0 } else { 0.0 }, c);
             }
@@ -508,16 +488,17 @@ impl Engine {
             self.log_update(id, f, k, format_args!("-- withdrawn"));
         }
         let Some(d) = self.insts[inst].tabs[f.table() as usize].as_ref().and_then(|t| t.t.find(k)) else {
-            return self.count(id, UNKNOWN_WITHDRAW, 1);
+            self.peer(id).stats.rejects[UNKNOWN_WITHDRAW].fetch_add(1, Relaxed);
+            return;
         };
-        self.remove_from(id, f, d, n.path_id);
+        self.remove_from(id, f, d, n.path_id, true);
     }
 
-    fn remove_from(&mut self, id: PeerId, f: Family, d: DestId, path_id: u32) {
+    fn remove_from(&mut self, id: PeerId, f: Family, d: DestId, path_id: u32, damp: bool) {
         let inst = self.peer(id).inst;
         let tab = self.insts[inst].tabs[f.table() as usize].as_ref().expect("table exists");
         if let Some(i) = tab.t.paths(d).iter().position(|x| x.peer == id && x.path_id == path_id) {
-            if let Some(c) = self.damp_conf(id, f) {
+            if let Some(c) = self.damp_conf(id, f).filter(|_| damp) {
                 self.damp_check(inst, f, d, id, path_id, 1000.0, c);
             }
             self.drop_path(inst, f, d, i);
@@ -558,41 +539,69 @@ impl Engine {
         }
     }
 
-    /// Apply changed import policy: from memory if possible, otherwise by
-    /// asking the neighbour to send its routes again.
+    /// Apply changed import policy. What is in the table obeys it at once, also without a
+    /// session; what was refused so far and not kept has to be sent again.
     pub(super) fn soft_in(&mut self, id: PeerId, f: Family) {
+        let refused = self.peer(id).count[f as usize].refused;
+        self.rules_moved = true;
+        self.reapply(id, f);
+        let Some(p) = self.peers[id as usize].as_ref() else { return };
+        let Some(s) = p.sess.as_ref().filter(|s| s.neg.families.contains(&f)) else { return };
+        if s.neg.orf_tx.contains(&f) {
+            self.send_orf(id, f, false);
+        } else if refused {
+            self.request_routes(id, f);
+        }
+    }
+
+    /// Ask a neighbour for all its routes.
+    pub(super) fn request_routes(&mut self, id: PeerId, f: Family) {
+        if self.peer(id).sess.as_ref().is_some_and(|s| s.neg.refresh) {
+            self.send_refresh(id, f);
+            self.peer_mut(id).count[f as usize].refused = false;
+        }
+    }
+
+    /// Apply import policy to what a neighbour has sent before.
+    fn reapply(&mut self, id: PeerId, f: Family) {
+        /// Destinations at a time, so that this needs little memory.
+        const STEP: u32 = 8192;
         let p = self.peer(id);
-        let Some(s) = &p.sess else { return };
-        if !s.neg.families.contains(&f) {
+        let (inst, up, t) = (p.inst, p.sess.is_some(), f.table() as usize);
+        if p.fam(f.table()) != f || p.count[t].paths == 0 {
             return;
         }
-        let stored = p.af(f).is_some_and(|a| a.soft_reconfig) && p.count[f.table() as usize].paths > 0;
-        if !stored {
-            if s.neg.refresh {
-                self.send_refresh(id, f);
+        let slots = self.insts[inst].tabs[t].as_ref().map_or(0, |t| t.t.slots() as u32);
+        let mut work: Vec<(AttrId, u16, DestId, u32)> = vec![];
+        for from in (0..slots).step_by(STEP as usize) {
+            let tab = self.insts[inst].tabs[t].as_ref().expect("table exists");
+            for d in from..slots.min(from + STEP) {
+                let paths = tab.t.paths(d).iter().filter(|x| x.peer == id);
+                work.extend(paths.map(|x| (self.store.raw(x.attr), x.flags & (P_STALE | P_LLGR), d, x.path_id)));
             }
-            return;
-        }
-        let inst = p.inst;
-        let Some(tab) = self.insts[inst].tabs[f.table() as usize].as_ref() else { return };
-        let mut work: Vec<(Key, u32, AttrId)> = vec![];
-        for d in tab.t.iter() {
-            for x in tab.t.paths(d).iter().filter(|x| x.peer == id) {
-                let a = tab.pre.get(&(d, id, x.path_id)).copied().unwrap_or(x.attr);
-                work.push((tab.t.key(d).to_key(), x.path_id, a));
+            work.sort_unstable();
+            // The ids stay valid while paths are replaced.
+            for w in &work {
+                self.store.retain(w.0, 1);
             }
-        }
-        // Hold references so that ids stay valid while paths are replaced.
-        for w in &work {
-            self.store.retain(w.2, 1);
-        }
-        for (key, path_id, a) in work {
-            let raw = self.store.get(a).attrs.clone();
-            let label = raw.label;
-            let key = if f == Family::Evpn { Key::Raw((*raw.x().nlri).into()) } else { key };
-            let h = hash_of(&raw);
-            self.announce(id, f, raw, h, &[Nlri { key, path_id, label }]);
-            self.release(a, 1);
+            for run in work.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+                // Closed by maximum-prefix?
+                if self.peers[id as usize].as_ref().is_some_and(|p| p.sess.is_some() == up) {
+                    let raw = self.store.get(run[0].0).attrs.clone();
+                    let tab = self.insts[inst].tabs[t].as_ref().expect("table exists");
+                    let nlri: Vec<Nlri> = run
+                        .iter()
+                        .map(|w| Nlri {
+                            key: if f == Family::Evpn { Key::Raw((*raw.x().nlri).into()) } else { tab.t.key(w.2).to_key() },
+                            path_id: w.3,
+                            label: raw.label,
+                        })
+                        .collect();
+                    self.announce(id, f, raw, &nlri, Some(run[0].1));
+                }
+                self.release(run[0].0, run.len() as u32);
+            }
+            work.clear();
         }
         self.mark();
     }

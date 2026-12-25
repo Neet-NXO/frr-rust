@@ -281,6 +281,10 @@ ip route 192.0.1.0/24 10.0.0.2
     eventually("routes", 20, || route(&a, "198.51.1.0/24") && route(&a, "198.51.2.0/24"));
     assert_eq!(dropped(&a), [80, 81], "{}{}", a.ns.sh("nft list ruleset"), a.show("show bgp ipv4 flowspec detail"));
 
+    // A script need not leave the route map that it ends with.
+    assert_eq!(a.show("conf t\nroute-map LAST permit 10\nmatch tag 7"), "");
+    assert!(a.show("show running-config").contains("route-map LAST permit 10\n match tag 7\n"));
+
     // Without a way for the packets that they send, neighbors have to know.
     a.stop();
     let last = std::iter::from_fn(|| s.read()).last().unwrap();

@@ -53,6 +53,8 @@ pub struct Path {
     pub distance: u8,
     /// Metric in the protocol it is redistributed from.
     pub external: u32,
+    /// Metric, tag and next hop as a neighbor sent them, for when the rules change.
+    received: Option<(u8, u16, Option<IpAddr>)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -179,6 +181,9 @@ pub struct Engine {
     pub changes: u32,
     /// Requests that were answered.
     pub queries: u32,
+    /// Routes that the rules no longer allow out on an interface, although they are still
+    /// there. Until then they are advertised as unreachable.
+    pulled: BTreeMap<(u32, Prefix), Instant>,
     watched: BTreeMap<PeerKey, Option<String>>,
     timers: Timers<Timer>,
     /// Something changed while triggered updates were held.
@@ -194,6 +199,11 @@ enum Which {
     Changed,
 }
 
+/// Lower is better.
+fn rank(x: &Path) -> (u8, u8) {
+    (x.metric, x.distance)
+}
+
 fn local(kind: Kind, proto: Proto, ifindex: u32) -> Path {
     Path {
         kind,
@@ -206,6 +216,7 @@ fn local(kind: Kind, proto: Proto, ifindex: u32) -> Path {
         tag: 0,
         distance: 0,
         external: 0,
+        received: None,
     }
 }
 
@@ -226,6 +237,7 @@ impl Engine {
             counters: BTreeMap::new(),
             changes: 0,
             queries: 0,
+            pulled: BTreeMap::new(),
             watched: BTreeMap::new(),
             timers,
             pending: false,
@@ -434,11 +446,22 @@ impl Engine {
     // ---- configuration ----
 
     pub fn set_config(&mut self, conf: &Instance, filters: &Arc<Filters>, now: Instant) {
-        let old = std::mem::replace(&mut self.conf, conf.clone());
-        self.filters = filters.clone();
-        if old == self.conf {
+        if self.conf == *conf && self.filters == *filters {
             return;
         }
+        let rules = |c: &Instance| {
+            (
+                c.distribute.clone(),
+                c.route_maps.clone(),
+                c.offsets.clone(),
+                c.redistribute.clone(),
+                (c.distances.clone(), c.distance),
+            )
+        };
+        let moved = self.filters != *filters || rules(&self.conf) != rules(conf);
+        let sent = if moved { self.sent() } else { vec![] };
+        let old = std::mem::replace(&mut self.conf, conf.clone());
+        self.filters = filters.clone();
         let want = |list: &mut dyn Iterator<Item = Prefix>, kind, proto| {
             list.map(|p| (p, local(kind, proto, 0))).collect()
         };
@@ -512,6 +535,67 @@ impl Engine {
         self.aggregates.retain(|p, _| aggregates.contains(p));
         for p in aggregates {
             self.aggregates.entry(p).or_default();
+        }
+        if moved {
+            self.rejudge(now);
+            let allowed: BTreeSet<_> = self.sent().into_iter().collect();
+            let until = now + Duration::from_secs(self.conf.times.garbage as u64);
+            self.pulled.retain(|k, _| !allowed.contains(k));
+            let gone = sent.into_iter().filter(|k| !allowed.contains(k));
+            self.pulled.extend(gone.map(|k| (k, until)));
+            // The neighbors must know at once.
+            self.table.values_mut().for_each(|e| e.changed = true);
+            self.timers.cancel(&Timer::Hold);
+            self.trigger(now);
+        }
+    }
+
+    /// What is advertised where.
+    fn sent(&self) -> Vec<(u32, Prefix)> {
+        let on = self.links.iter().filter(|(_, l)| l.running);
+        on.flat_map(|(i, l)| {
+            let routes = self.routes_for(l, Which::All, None).into_iter();
+            routes
+                .filter(|r| r.metric < INFINITY)
+                .map(|r| (*i, r.prefix))
+        })
+        .collect()
+    }
+
+    /// Apply changed rules to what was learned before.
+    fn rejudge(&mut self, now: Instant) {
+        let list: Vec<(Prefix, Vec<Path>)> = self
+            .table
+            .iter()
+            .filter(|(_, e)| !e.learned.is_empty())
+            .map(|(p, e)| (*p, e.learned.clone()))
+            .collect();
+        for (p, have) in list {
+            let again = |x: &Path| {
+                let (metric, tag, nexthop) = x.received?;
+                let r = Rte {
+                    prefix: p,
+                    tag,
+                    metric,
+                    nexthop,
+                };
+                self.judge((x.from?, x.ifindex), &r)
+            };
+            let mut want: Vec<Path> = have.iter().filter_map(again).collect();
+            let best = want.iter().map(rank).min();
+            want.retain(|x| Some(rank(x)) == best);
+            self.set_learned(p, &have, want, now);
+        }
+    }
+
+    /// Replace what was learned about a prefix.
+    fn set_learned(&mut self, p: Prefix, have: &[Path], want: Vec<Path>, now: Instant) {
+        let same = |x: &Path, w: &Path| (w.from, w.ifindex) == (x.from, x.ifindex);
+        for x in have.iter().filter(|x| !want.iter().any(|w| same(x, w))) {
+            self.stop_expiry(&p, x);
+        }
+        if want != have {
+            self.edit(p, now, |e| e.learned = want);
         }
     }
 
@@ -691,7 +775,7 @@ impl Engine {
                         } else {
                             self.filters.access_list(n, p)
                         };
-                        r.unwrap_or(true)
+                        r == Some(true)
                     })
             })
         })
@@ -942,37 +1026,30 @@ impl Engine {
         }
     }
 
-    fn learn(&mut self, (from, ifindex): PeerKey, mut r: Rte, now: Instant) {
-        let l = &self.links[&ifindex];
+    /// Apply the rules to a route from a neighbor. `None`: it must not be used.
+    fn judge(&self, (from, ifindex): PeerKey, r: &Rte) -> Option<Path> {
+        let l = self.links.get(&ifindex)?;
         let name = &l.info.name;
         let p = r.prefix;
         if !self.permitted(Dir::In, name, &p) {
-            return;
+            return None;
         }
-        let mut metric = r.metric as u32;
-        if let Some(m) = self
-            .conf
-            .route_maps
-            .get(&(name.clone(), Dir::In))
-            .filter(|m| self.filters.route_maps.contains_key(*m))
-        {
+        let (mut metric, mut tag, mut nexthop) = (r.metric as u32, r.tag, r.nexthop);
+        if let Some(m) = self.conf.route_maps.get(&(name.clone(), Dir::In)) {
             let mut route = Route {
                 metric: Some(metric),
-                tag: r.tag as u32,
+                tag: tag as u32,
                 proto: Some(self.proto()),
-                nexthop: r.nexthop,
+                nexthop,
                 ifname: name,
                 ..Route::new(p)
             };
-            if self.map(m, &mut route).is_none() {
-                return;
-            }
+            self.map(m, &mut route)?;
             metric = route.metric.unwrap_or(metric);
-            r.tag = route.tag as u16;
-            r.nexthop = route.nexthop.filter(|n| n.is_ipv6() == self.v6);
+            tag = route.tag as u16;
+            nexthop = route.nexthop.filter(|n| n.is_ipv6() == self.v6);
         }
-        let metric = (metric.saturating_add(self.offset(Dir::In, name, &p).unwrap_or(1) as u32))
-            .min(INFINITY as u32) as u8;
+        let metric = metric.saturating_add(self.offset(Dir::In, name, &p).unwrap_or(1) as u32);
         // A next hop that is not on this link is of no use.
         let on_link = |a: IpAddr| match a {
             IpAddr::V6(a) => is_link_local(a),
@@ -982,32 +1059,34 @@ impl Engine {
                 .iter()
                 .any(|x| x.peer == Some(a) || Prefix::new(x.addr, x.len).contains(a)),
         };
-        let nexthop = r.nexthop.filter(|a| on_link(*a)).unwrap_or(from);
-        if self
-            .links
-            .values()
-            .any(|l| l.info.addrs.iter().any(|a| a.addr == nexthop))
-        {
-            return;
+        let nexthop = nexthop.filter(|a| on_link(*a)).unwrap_or(from);
+        let mut ours = self.links.values().flat_map(|l| &l.info.addrs);
+        if metric >= INFINITY as u32 || ours.any(|a| a.addr == nexthop) {
+            return None;
         }
-        let new = Path {
+        Some(Path {
             from: Some(from),
             nexthop: Some(nexthop),
-            metric,
-            tag: r.tag,
+            metric: metric as u8,
+            tag,
             distance: if self.v6 {
                 DISTANCE
             } else {
                 self.distance(from, &p)
             },
+            received: Some((r.metric, r.tag, r.nexthop)),
             ..local(Kind::Learned, self.proto(), ifindex)
-        };
+        })
+    }
+
+    fn learn(&mut self, (from, ifindex): PeerKey, r: Rte, now: Instant) {
+        let p = r.prefix;
+        let new = self.judge((from, ifindex), &r);
         let have = self
             .table
             .get(&p)
             .map(|e| e.learned.clone())
             .unwrap_or_default();
-        let rank = |x: &Path| (x.metric, x.distance);
         let at = have
             .iter()
             .position(|x| (x.from, x.ifindex) == (Some(from), ifindex));
@@ -1018,12 +1097,14 @@ impl Engine {
             .map(|(_, x)| x);
         let best = others.clone().map(rank).min();
         let mut want = have.clone();
-        if metric >= INFINITY || best.is_some_and(|b| b < rank(&new)) {
-            match at {
-                Some(i) => drop(want.remove(i)),
-                None => return,
+        let Some(new) = new.filter(|n| best.is_none_or(|b| b >= rank(n))) else {
+            if let Some(i) = at {
+                want.remove(i);
+                self.set_learned(p, &have, want, now);
             }
-        } else if best.is_some_and(|b| b == rank(&new)) {
+            return;
+        };
+        if best.is_some_and(|b| b == rank(&new)) {
             match at {
                 Some(i) => want[i] = new.clone(),
                 None if want.len() < self.limit() => want.push(new.clone()),
@@ -1040,21 +1121,12 @@ impl Engine {
         } else {
             want = vec![new.clone()];
         }
-        for x in have.iter().filter(|x| {
-            !want
-                .iter()
-                .any(|w| (w.from, w.ifindex) == (x.from, x.ifindex))
-        }) {
-            self.stop_expiry(&p, x);
-        }
         if want.contains(&new) {
             let timeout = Duration::from_secs(self.conf.times.timeout as u64);
             self.timers
                 .set(Timer::Expire(p, from, ifindex), now + timeout);
         }
-        if want != have {
-            self.edit(p, now, |e| e.learned = want);
-        }
+        self.set_learned(p, &have, want, now);
     }
 
     // ---- neighbors ----
@@ -1184,11 +1256,16 @@ impl Engine {
     fn routes_for(&self, l: &Link, which: Which, v1_from: Option<(Ipv4Addr, u8)>) -> Vec<Rte> {
         let mut v = vec![];
         let name = &l.info.name;
-        let map = self
-            .conf
-            .route_maps
-            .get(&(name.clone(), Dir::Out))
-            .filter(|m| self.filters.route_maps.contains_key(*m));
+        let map = self.conf.route_maps.get(&(name.clone(), Dir::Out));
+        let pulled = |p: &Prefix| self.pulled.contains_key(&(l.info.ifindex, *p));
+        let refused = |p: &Prefix| {
+            pulled(p).then_some(Rte {
+                prefix: *p,
+                tag: 0,
+                metric: INFINITY,
+                nexthop: None,
+            })
+        };
         let connected = |p: &Prefix| {
             l.info
                 .addrs
@@ -1200,12 +1277,14 @@ impl Engine {
             let Some(first) = e.active().first() else {
                 continue;
             };
-            if which == Which::Changed && !e.changed {
+            if which == Which::Changed && !e.changed && !pulled(p) {
                 continue;
             }
-            if v1_from.is_some_and(|a| !packet::v1_can_carry(p, a))
-                || !self.permitted(Dir::Out, name, p)
-            {
+            if v1_from.is_some_and(|a| !packet::v1_can_carry(p, a)) {
+                continue;
+            }
+            if !self.permitted(Dir::Out, name, p) {
+                v.extend(refused(p));
                 continue;
             }
             if self
@@ -1238,7 +1317,10 @@ impl Engine {
             if let Some(m) = map {
                 match self.map(m, &mut r) {
                     Some(s) => set |= s,
-                    None => continue,
+                    None => {
+                        v.extend(refused(p));
+                        continue;
+                    }
                 }
             }
             let redist = self
@@ -1249,7 +1331,10 @@ impl Engine {
             if let Some(m) = redist.and_then(|r| r.route_map.as_ref()) {
                 match self.map(m, &mut r) {
                     Some(s) => set |= s,
-                    None => continue,
+                    None => {
+                        v.extend(refused(p));
+                        continue;
+                    }
                 }
             }
             let mut metric = r.metric.unwrap_or(1);
@@ -1274,10 +1359,13 @@ impl Engine {
             });
         }
         for (p, a) in &self.aggregates {
-            if (which == Which::Changed && !a.changed)
+            if (which == Which::Changed && !a.changed && !pulled(p))
                 || !(a.active || a.until.is_some())
-                || !self.permitted(Dir::Out, name, p)
             {
+                continue;
+            }
+            if !self.permitted(Dir::Out, name, p) {
+                v.extend(refused(p));
                 continue;
             }
             let mut r = Route {
@@ -1287,6 +1375,7 @@ impl Engine {
                 ..Route::new(*p)
             };
             if map.is_some_and(|m| self.map(m, &mut r).is_none()) {
+                v.extend(refused(p));
                 continue;
             }
             let metric = r
@@ -1455,6 +1544,7 @@ impl Engine {
         }
         self.table.values_mut().for_each(|e| e.changed = false);
         self.aggregates.values_mut().for_each(|a| a.changed = false);
+        self.pulled.retain(|_, until| *until > now);
         self.timers.cancel(&Timer::Triggered);
         self.pending = false;
     }

@@ -7,7 +7,6 @@ use crate::config::PeerConf;
 use crate::engine::{Ctl, Down, Event, OrfOp, Out, Outbox, SessionConf, Stats, HIGH_WATER};
 use crate::policy::PrefixRule;
 use crate::scope;
-use crate::store::hash_of;
 use crate::wire::attr::ParseCtx;
 use crate::wire::nlri::{Family, Prefix};
 use crate::wire::open::{negotiate, GrCap, Negotiated, Open};
@@ -1044,7 +1043,7 @@ impl Reader {
                 self.stats.received(typ);
                 match typ {
                     wire::MSG_UPDATE => {
-                        if let Err(e) = update::parse(m, &self.ctx, &families, &self.addpath, hash_of, &mut b) {
+                        if let Err(e) = update::parse(m, &self.ctx, &families, &self.addpath, &mut b) {
                             fail = Some(Down::Sent(e));
                         }
                     }
@@ -1188,6 +1187,15 @@ fn parse_orf(f: Family, d: &[u8]) -> Vec<OrfOp> {
     out
 }
 
+/// `len` bytes have left the queue. Returns how many are left.
+fn sent(queued: &AtomicUsize, engine: &Sender<Event>, len: usize) -> usize {
+    let left = queued.fetch_sub(len, Relaxed) - len;
+    if left <= HIGH_WATER / 2 && left + len > HIGH_WATER / 2 {
+        let _ = engine.send(Event::Drained);
+    }
+    left
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn writer(
     mut w: tokio::net::tcp::OwnedWriteHalf,
@@ -1231,12 +1239,17 @@ async fn writer(
                     // The engine dropped the session; the main task decides.
                     return Down::Lost("session dropped");
                 };
+                if o.is_void() {
+                    let Out::Shared(p, ..) = o else { continue };
+                    sent(&queued, &engine, p.data.len());
+                    continue;
+                }
                 let data: &[u8] = match &o {
                     Out::Own(v) => {
                         stats.sent(v.get(18).copied().unwrap_or(0), 1);
                         v
                     }
-                    Out::Shared(p, patch) => {
+                    Out::Shared(p, patch, _) => {
                         stats.sent(wire::MSG_UPDATE, p.messages as u64);
                         if p.nh_offsets.is_empty() {
                             &p.data
@@ -1262,11 +1275,8 @@ async fn writer(
                     Ok(Err(_)) => return Down::Lost("connection failed"),
                     Err(_) => return Down::Sent(Notification::new(8, 0)),
                 }
-                let was = queued.fetch_sub(len, Relaxed);
-                if was > HIGH_WATER / 2 && was - len <= HIGH_WATER / 2 {
-                    let _ = engine.send(Event::Drained);
-                }
-                if was == len && scratch.capacity() > 64 << 10 {
+                let left = sent(&queued, &engine, len);
+                if left == 0 && scratch.capacity() > 64 << 10 {
                     scratch = vec![];
                 }
             }

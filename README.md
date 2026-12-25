@@ -189,6 +189,8 @@ Because forwarding is interrupted, BGP informs its neighbors when the service is
 
 During operation, a change to a policy or a packet filter also takes effect as a whole. The previous rules remain in effect until the new ones are, so no packet passes unfiltered in between, and no route is written to the kernel until the rules are in effect there, however long this takes. A rule that the kernel refuses is reported in the log and does not hold up the routes. Several statements that belong together should be applied with `configure transaction`.
 
+This also applies to route maps, prefix lists and the other lists that filter routes. After a change, all existing routes are evaluated again immediately, and routes that are no longer permitted are withdrawn. A route map that is entered line by line takes effect when its section is left. A reference to a list that does not exist permits no routes.
+
 If a single protocol process fails, its routes remain in use while it restarts (see [Recovery from a process failure](#recovery-from-a-process-failure)). The third step applies to the new BGP process as well.
 
 #### Forwarding during a restart

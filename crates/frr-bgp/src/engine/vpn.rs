@@ -105,7 +105,7 @@ impl Engine {
             if own_hop {
                 self.attach_nh(id);
             }
-            self.upsert(i, f, k, Path { attr: id, path_id: pid, peer: LOCAL, flags: 0, time: 0 }, None);
+            self.upsert(i, f, k, Path { attr: id, path_id: pid, peer: LOCAL, flags: 0, time: 0 });
             self.set_origin(i, f, k, pid, c.from);
             self.release(id, 1);
         }

@@ -443,9 +443,9 @@ fn main() -> std::io::Result<()> {
             let l = u16::from_be_bytes([f[o + 16], f[o + 17]]) as usize;
             let mut b = update::Batch::default();
             let ctx = wire::attr::ParseCtx { as4: true, ebgp: true, ..Default::default() };
-            update::parse(&f[o..o + l], &ctx, &[Family::V4Unicast], &[], |_| 0, &mut b).unwrap();
+            update::parse(&f[o..o + l], &ctx, &[Family::V4Unicast], &[], &mut b).unwrap();
             for r in &b.runs {
-                if let update::Run::Announce(_, a, _, r) = r {
+                if let update::Run::Announce(_, a, r) = r {
                     let k = &b.nlri[r.start as usize].key;
                     if !miss[index[k] as usize] {
                         shown += 1;

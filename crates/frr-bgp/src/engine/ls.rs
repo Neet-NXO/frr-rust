@@ -391,7 +391,7 @@ impl Engine {
         }
         self.tab(i, Family::LinkState);
         let attr = self.store.intern_new(a);
-        self.upsert(i, Family::LinkState, KeyRef::Raw(nlri), Path { attr, path_id: pid, peer: LOCAL, flags: 0, time: 0 }, None);
+        self.upsert(i, Family::LinkState, KeyRef::Raw(nlri), Path { attr, path_id: pid, peer: LOCAL, flags: 0, time: 0 });
         self.release(attr, 1);
         dbg_log!(debug::LINK_STATE, "{} originated", wire_ls::name(nlri));
     }

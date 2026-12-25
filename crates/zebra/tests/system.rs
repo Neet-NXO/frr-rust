@@ -4,7 +4,7 @@
 //! support are skipped if the kernel lacks it, unless ZEBRA_TEST_ALL is set.
 
 use rib_api::*;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 use zebra::{Handle, Options, Zebra};
@@ -2738,6 +2738,43 @@ fn route_maps_to_the_kernel() {
     conf(&h, "ip nht resolve-via-default");
     reachable(true);
     assert!(h.run("show running-config").unwrap().contains("\nip nht bgp route-map N\n"));
+}
+
+/// One map takes the place of another in one batch: what both deny never gets to the kernel,
+/// and what both permit stays.
+#[test]
+fn route_maps_change_places() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    let map = |n: &str| filters(&format!("ip prefix-list {n} seq 5 permit 20.0.0.0/8\nroute-map {n} permit 10\n match ip address prefix-list {n}"));
+    let all = |f: Option<filter::Filters>, l: &[&str]| assert!(h.configure_with(f, l.iter().map(|l| l.to_string()).collect()).iter().all(|r| r.is_ok()));
+    all(Some(map("A")), &["ip protocol bgp route-map A", "ip protocol static route-map A"]);
+    let (c, _rx) = bgp(&h);
+    add(&*c, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/8", "30.0.0.0/8"]);
+    let there = |x: &str| !ip(&format!("route show {x}")).is_empty();
+    eventually("the first map", || there("20.0.0.0/8"));
+
+    let mut m = Command::new("ip").args(["monitor", "route"]).stdout(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    for (new, old) in [("B", "A"), ("A", "B"), ("B", "A")] {
+        // The old one is gone as well, and there is a new route for it to deny.
+        let change = [format!("ip route 31.0.0.0/8 10.0.1.2 {}", if new == "B" { 5 } else { 6 }), format!("no ip protocol bgp route-map {old}"), format!("no ip protocol static route-map {old}"), format!("ip protocol bgp route-map {new}"), format!("ip protocol static route-map {new}")];
+        all(Some(map(new)), &change.each_ref().map(|s| s.as_str()));
+    }
+    ip("route add 40.0.0.0/8 dev a0");
+    std::thread::sleep(Duration::from_millis(500));
+    m.kill().unwrap();
+    let mut seen = String::new();
+    std::io::Read::read_to_string(&mut m.stdout.take().unwrap(), &mut seen).unwrap();
+    m.wait().unwrap();
+    assert!(seen.contains("40.0.0.0/8"), "{seen}");
+    for x in ["20.0.0.0/8", "30.0.0.0/8", "31.0.0.0/8"] {
+        assert!(!seen.contains(x), "{x} in\n{seen}");
+    }
+    assert!(there("20.0.0.0/8") && !there("30.0.0.0/8") && !there("31.0.0.0/8"));
 }
 
 #[test]

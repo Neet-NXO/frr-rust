@@ -11,8 +11,8 @@ use std::ops::Range;
 /// A consecutive run of NLRI with the same fate.
 #[derive(Debug)]
 pub enum Run {
-    /// Attribute set, its hash, and the range of `Batch::nlri`.
-    Announce(Family, Box<Attrs>, u64, Range<u32>),
+    /// Attribute set and the range of `Batch::nlri`.
+    Announce(Family, Box<Attrs>, Range<u32>),
     Withdraw(Family, Range<u32>),
     EndOfRib(Family),
     /// Route refresh received: (family, subtype).
@@ -36,7 +36,6 @@ pub fn parse(
     ctx: &ParseCtx,
     families: &[Family],
     addpath: &[Family],
-    hash: impl Fn(&Attrs) -> u64,
     b: &mut Batch,
 ) -> Result<(), Notification> {
     let bad = || Notification::new(3, 1);
@@ -116,8 +115,7 @@ pub fn parse(
         nlri::parse(f, ap(f), false, data, |n| b.nlri.push(n)).ok_or_else(|| Notification::new(3, 10))?;
         let e = b.nlri.len() as u32;
         if e > s {
-            let h = hash(&a);
-            b.runs.push(Run::Announce(f, Box::new(a), h, s..e));
+            b.runs.push(Run::Announce(f, Box::new(a), s..e));
         }
         Ok(())
     };
@@ -364,7 +362,7 @@ mod tests {
         let msgs = split(&p, max);
         assert_eq!(msgs.len(), p.messages as usize);
         for m in msgs {
-            parse(m, &ctx, &[fam], &ap, |_| 0, &mut b).unwrap();
+            parse(m, &ctx, &[fam], &ap, &mut b).unwrap();
         }
         assert_eq!(b.errors, 0, "{:?}", b.last_error);
         assert_eq!(b.nlri.iter().map(|n| n.key.clone()).collect::<Vec<_>>(), keys);
@@ -378,7 +376,7 @@ mod tests {
         build_withdraw(fam, max, &keys, |k, o| nlri::encode(fam, k.as_ref(), addpath.then_some(9), 0x800000, None, o), &mut p);
         let mut b = Batch::default();
         for m in split(&p, max) {
-            parse(m, &ctx, &[fam], &ap, |_| 0, &mut b).unwrap();
+            parse(m, &ctx, &[fam], &ap, &mut b).unwrap();
         }
         assert!(b.runs.iter().all(|r| matches!(r, Run::Withdraw(..))));
         assert_eq!(b.nlri.iter().map(|n| n.key.clone()).collect::<Vec<_>>(), keys);
@@ -405,7 +403,7 @@ mod tests {
     fn eor() {
         for f in FAMILIES {
             let mut b = Batch::default();
-            parse(&end_of_rib(f), &ParseCtx::default(), &FAMILIES, &[], |_| 0, &mut b).unwrap();
+            parse(&end_of_rib(f), &ParseCtx::default(), &FAMILIES, &[], &mut b).unwrap();
             assert!(matches!(b.runs[..], [Run::EndOfRib(g)] if g == f));
         }
     }
@@ -425,7 +423,7 @@ mod tests {
         let base = [0x40, 1, 1, 0, 0x40, 2, 6, 2, 1, 0, 0, 0, 5, 0x40, 3, 4, 10, 0, 0, 1];
         let run = |extra: &[u8]| {
             let mut b = Batch::default();
-            parse(&mk(&[&base[..], extra].concat()), &ctx, &[Family::V4Unicast], &[], |_| 0, &mut b).unwrap();
+            parse(&mk(&[&base[..], extra].concat()), &ctx, &[Family::V4Unicast], &[], &mut b).unwrap();
             (matches!(b.runs[0], Run::Withdraw(..)), b.errors)
         };
         assert_eq!(run(&[]), (false, 0));
@@ -436,7 +434,7 @@ mod tests {
         assert_eq!(run(&[0xc0, 7, 3, 0, 0, 0]), (false, 0)); // AGGREGATOR: discard
         // missing next hop
         let mut b = Batch::default();
-        parse(&mk(&base[..13]), &ctx, &[Family::V4Unicast], &[], |_| 0, &mut b).unwrap();
+        parse(&mk(&base[..13]), &ctx, &[Family::V4Unicast], &[], &mut b).unwrap();
         assert!(matches!(b.runs[0], Run::Withdraw(..)));
         assert_eq!(run(&[0x40, 99, 0]), (true, 1)); // unknown well-known
     }
@@ -464,7 +462,7 @@ mod tests {
             let mut b = Batch::default();
             let ctx = ParseCtx { as4: i % 2 == 0, ebgp: i % 3 == 0, ..Default::default() };
             let ap: &[Family] = if i % 5 == 0 { &FAMILIES } else { &[] };
-            let _ = parse(&m, &ctx, &FAMILIES, ap, |_| 0, &mut b);
+            let _ = parse(&m, &ctx, &FAMILIES, ap, &mut b);
         }
     }
 }

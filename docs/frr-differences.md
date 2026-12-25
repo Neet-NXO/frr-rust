@@ -19,6 +19,7 @@
 3. **OSPFv2 的 `summary-address`** 生效时，本机会装入一条同前缀的黑洞路由。
 4. **`hostname`** 会修改系统的主机名；`show ip route` 不列出系统自己的路由（见[有意不同](#有意不同)）。
 5. **配置自动保存**：改动不需要 `write` 就写入 `frr.conf`，重启不再能撤销改错的配置。用 `commit confirmed` 或 `rollback configuration N`，见[自动保存](../crates/frr/README.md#自动保存)。由其他程序生成的 `frr.conf` 不会被覆盖。
+6. **引用的过滤列表不存在时，一律拒绝**，所有协议都是如此（见[路由策略](#路由策略)）。升级前确认配置中引用的 prefix-list、access-list、as-path、团体列表和 route-map 都已定义。
 
 ## 修复的 FRR 问题
 
@@ -139,6 +140,15 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 - SNMP 只能读取。
 - 除了 FRR 的 `configure terminal`，还有事务模式：`configure transaction` 收集改动，`commit` 后生效并保存；`configure exclusive` 独占配置。见 [修改配置](../crates/frr/README.md#修改配置)。
 - 命令行默认分页，配置模式的 `show` 可以按层级查看，见 [frr 的说明](../crates/frr/README.md#查看配置与分页)。
+
+### 路由策略
+
+规则没有完整生效之前，不放行任何路由。
+
+- 引用的 prefix-list、access-list、as-path 或团体列表、route-map 不存在，视为拒绝全部。FRR 的多个协议在这种情况下放行全部。例外与 FRR 相同：只有 `description` 的 prefix-list，以及 route-map 中 `call` 引用的 route-map 不存在。
+- 即时模式下逐条输入 route-map 时，整段在离开它（`exit`、`end`、进入其他配置块或脚本结束）时一次生效。FRR 逐条生效：刚输入 `route-map X permit 10`、还没有输入 `match` 时，它放行全部路由。见 [修改配置](../crates/frr/README.md#修改配置)。
+- 策略或它引用的列表改变后，已有的路由立即重新判定并撤销被拒的，不等待计时器，不需要 `clear`，也不依赖邻居支持 route refresh。为此，BGP 为被策略改写过的路由保留收到时的属性；策略没有改写的路由不多占内存。收到时就被拒绝的路由不保存，规则放宽后通过 route refresh 向邻居重新索取。
+- 写入内核的 route-map（`ip protocol ... route-map` 等）与同一批提交的其他改动一起生效。
 
 ### BGP
 

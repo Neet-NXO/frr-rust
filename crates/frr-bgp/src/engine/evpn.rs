@@ -668,7 +668,7 @@ impl Engine {
         self.tab(j, Family::Evpn);
         let attr = self.store.intern_new(a);
         let flags = if self.evpn.lost.contains(&(vni, what)) { P_FILTERED } else { 0 };
-        self.upsert(j, Family::Evpn, KeyRef::Raw(&key), Path { attr, path_id: pid, peer: LOCAL, flags, time: 0 }, None);
+        self.upsert(j, Family::Evpn, KeyRef::Raw(&key), Path { attr, path_id: pid, peer: LOCAL, flags, time: 0 });
         self.release(attr, 1);
     }
 

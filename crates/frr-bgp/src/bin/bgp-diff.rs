@@ -108,7 +108,7 @@ fn reader(mut s: TcpStream, me: (u32, [u8; 4]), neg: Negotiated, st: Arc<Mutex<S
             wire::MSG_ROUTE_REFRESH => {}
             _ => {
                 let mut b = Batch::default();
-                if let Err(e) = update::parse(&m, &ctx, &neg.families, &neg.addpath_tx, |_| 0, &mut b) {
+                if let Err(e) = update::parse(&m, &ctx, &neg.families, &neg.addpath_tx, &mut b) {
                     st.events.push(format!("bad UPDATE: {e}"));
                 }
                 if b.errors > 0 {
@@ -119,7 +119,7 @@ fn reader(mut s: TcpStream, me: (u32, [u8; 4]), neg: Negotiated, st: Arc<Mutex<S
                     // set of paths of a prefix is compared.
                     let name = |f: Family, x: &Nlri| (format!("{} {}", f.name(), x.key.as_ref().display(f)), x.path_id);
                     match r {
-                        Run::Announce(f, a, _, r) => {
+                        Run::Announce(f, a, r) => {
                             for x in &b.nlri[r.start as usize..r.end as usize] {
                                 let mut a = (*a).clone();
                                 a.label = x.label;

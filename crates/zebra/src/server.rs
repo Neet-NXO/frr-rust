@@ -137,7 +137,7 @@ enum Cmd {
     Flush(Proto, Option<u32>),
     Done(Done),
     Cli(String, Sender<Reply>),
-    Configure(Vec<String>, Sender<Vec<Result<String, CmdError>>>),
+    Configure(Option<Box<::filter::Filters>>, Vec<String>, Sender<Vec<Result<String, CmdError>>>),
     Labels(u64, LabelRequest),
     SetLabels(Proto, Vec<(u32, Option<LabelAction>)>),
     Set(Proto, Set),
@@ -250,9 +250,15 @@ impl Handle {
     /// Execute configuration commands and apply them to the system all at once.
     /// The answers may contain warnings about settings the kernel refused.
     pub fn configure(&self, lines: Vec<String>) -> Vec<Result<String, CmdError>> {
+        self.configure_with(None, lines)
+    }
+
+    /// The same together with changed prefix lists and route maps, so that no route passes
+    /// by half of them.
+    pub fn configure_with(&self, f: Option<::filter::Filters>, lines: Vec<String>) -> Vec<Result<String, CmdError>> {
         let n = lines.len();
         let (tx, rx) = channel();
-        let r = self.send(Cmd::Configure(lines, tx)).ok().and_then(|_| rx.recv().ok());
+        let r = self.send(Cmd::Configure(f.map(Box::new), lines, tx)).ok().and_then(|_| rx.recv().ok());
         r.unwrap_or_else(|| vec![Err(RibClosed.to_string().into()); n])
     }
 
@@ -979,9 +985,17 @@ impl Server {
                     self.end_hold(proto);
                 }
             }
-            Cmd::Configure(lines, tx) => {
+            Cmd::Configure(filters, lines, tx) => {
                 let old = self.failures();
+                let filters = filters.and_then(|f| self.delay_filters(*f));
+                if let Some(f) = filters {
+                    self.routing = f;
+                    self.statics.import = true;
+                    self.net_dirty = true;
+                    self.tuning.report |= !self.conf.nht_maps.is_empty();
+                }
                 let mut r: Vec<_> = lines.iter().map(|l| self.configure(l).map(|_| String::new())).collect();
+                // This passes routes through the maps, once everything is there.
                 self.settle_net();
                 let warnings = self.new_failures(&old);
                 if let Some(Ok(t)) = r.iter_mut().rev().find(|r| r.is_ok()) {
@@ -1607,11 +1621,14 @@ impl Server {
         for _ in 0..20 {
             self.drain();
             if !std::mem::take(&mut self.net_dirty) {
-                return;
+                break;
             }
             self.adopt();
             self.sync_net();
             self.reconcile();
+        }
+        if std::mem::take(&mut self.tuning.report) {
+            self.rib.report_all();
         }
     }
 

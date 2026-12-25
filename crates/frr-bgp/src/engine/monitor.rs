@@ -531,8 +531,7 @@ impl Engine {
             add(POST, path.filter(|x| x.flags & P_FILTERED == 0).map(|p| (p.attr, p.time)));
         }
         if flags & PRE != 0 && p.af(tab.t.family).is_some_and(|a| a.soft_reconfig) {
-            let raw = |x: &Path| d.and_then(|d| tab.pre.get(&(d, peer, pid)).copied()).unwrap_or(x.attr);
-            add(PRE, path.map(|p| (raw(p), p.time)));
+            add(PRE, path.map(|p| (self.store.raw(p.attr), p.time)));
         }
     }
 

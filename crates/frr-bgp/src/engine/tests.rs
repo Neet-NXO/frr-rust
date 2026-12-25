@@ -2,7 +2,6 @@
 //! messages with it; only TCP is left out.
 
 use super::*;
-use crate::store::hash_of;
 use crate::wire::attr::{EncodeCtx, ParseCtx};
 use crate::wire::aspath;
 use crate::wire::nlri::{self, Key, Nlri};
@@ -24,6 +23,7 @@ mod gate;
 mod options;
 mod order;
 mod rib;
+mod rules;
 mod snmp;
 
 /// One simulated neighbour, 10.0.0.<n>.
@@ -165,7 +165,7 @@ impl Net {
         let mut o = 0;
         while o < data.len() {
             let l = u16::from_be_bytes([data[o + 16], data[o + 17]]) as usize;
-            parse(&data[o..o + l], &ctx, &s.neg.families, &s.neg.addpath_rx, hash_of, &mut b).unwrap();
+            parse(&data[o..o + l], &ctx, &s.neg.families, &s.neg.addpath_rx, &mut b).unwrap();
             o += l;
         }
         self.e.handle(Event::Updates { peer: s.id, epoch: s.epoch, batch: b, permit: None });
@@ -246,8 +246,13 @@ impl Net {
                         s.closed = Some(n);
                         continue;
                     }
+                    ref o if o.is_void() => {
+                        let Out::Shared(p, ..) = o else { continue };
+                        s.queued.fetch_sub(p.data.len(), Relaxed);
+                        continue;
+                    }
                     Out::Own(d) => d,
-                    Out::Shared(p, patch) => {
+                    Out::Shared(p, patch, _) => {
                         let mut d = p.data.clone();
                         for &o in &p.nh_offsets {
                             d[o as usize..o as usize + patch.len()].copy_from_slice(&patch);
@@ -329,7 +334,7 @@ impl Sim {
                 continue;
             }
             let mut b = Batch::default();
-            parse(m, &ctx, &self.neg.families, &self.neg.addpath_tx, |_| 0, &mut b).unwrap();
+            parse(m, &ctx, &self.neg.families, &self.neg.addpath_tx, &mut b).unwrap();
             assert_eq!(b.errors, 0, "{:?}", b.last_error);
             for r in b.runs {
                 let name = |f: Family, x: &Nlri| {
@@ -337,7 +342,7 @@ impl Sim {
                     if self.neg.addpath_tx.contains(&f) { format!("{k}#{}", x.path_id) } else { k }
                 };
                 match r {
-                    Run::Announce(f, a, _, r) => {
+                    Run::Announce(f, a, r) => {
                         for x in &b.nlri[r.start as usize..r.end as usize] {
                             let mut a = (*a).clone();
                             a.label = x.label;

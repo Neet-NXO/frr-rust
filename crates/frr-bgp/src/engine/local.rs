@@ -74,7 +74,7 @@ impl Engine {
         a.scope = i as u16;
         self.tab(i, f);
         let id = self.store.intern_new(a);
-        self.upsert(i, f, p.key().as_ref(), Path { attr: id, path_id: pid, peer: LOCAL, flags: 0, time: 0 }, None);
+        self.upsert(i, f, p.key().as_ref(), Path { attr: id, path_id: pid, peer: LOCAL, flags: 0, time: 0 });
         self.release(id, 1);
         self.insts[i].local.insert((f, p, pid));
     }

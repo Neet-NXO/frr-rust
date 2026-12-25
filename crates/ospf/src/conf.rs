@@ -340,12 +340,12 @@ impl Conf {
         self.areas.get(&id).cloned().unwrap_or_default()
     }
 
-    /// A list that does not exist permits everything.
+    /// A list that does not exist permits nothing.
     pub fn prefix_list(&self, name: &str, p: &Prefix) -> bool {
-        self.filters.prefix_list(name, p).unwrap_or(true)
+        self.filters.prefix_list(name, p) == Some(true)
     }
     pub fn access_list(&self, name: &str, p: &Prefix) -> bool {
-        self.filters.access_list(name, p).unwrap_or(true)
+        self.filters.access_list(name, p) == Some(true)
     }
 
     /// Settings for an interface, those for `addr` going first.

@@ -34,6 +34,8 @@ pub struct Member {
     pub id: PeerId,
     /// Bytes that replace the next hop placeholder for this session.
     pub patch: Arc<[u8]>,
+    /// Announcements that wait for the neighbour are void when this is set.
+    stop: Arc<AtomicBool>,
 }
 
 /// Everything export depends on. Equal `key` = same group.
@@ -101,7 +103,7 @@ pub struct Group {
     bits: Vec<u64>,
     full: bool,
     eor: Vec<PeerId>,
-    next: Option<Instant>,
+    pub(super) next: Option<Instant>,
     pub(super) paused: Option<Instant>,
     default_attr: Option<AttrId>,
     default_version: u64,
@@ -187,6 +189,21 @@ impl Group {
         self.full = true;
         self.force_all = true;
         self.dirty.clear();
+    }
+    /// Rules have changed. What was announced by the old ones and has not left yet must not
+    /// leave any more, and what they allowed has to be withdrawn without delay.
+    fn start_over(&mut self, peers: &[Option<Peer>]) {
+        self.next = None;
+        self.default_next = None;
+        for m in &mut self.members {
+            let sess = peers[m.id as usize].as_ref().and_then(|p| p.sess.as_ref());
+            if sess.is_some_and(|s| s.out.queued.load(Relaxed) > 0) {
+                std::mem::take(&mut m.stop).store(true, Relaxed);
+                self.full = true;
+                self.force_all = true;
+                self.dirty.clear();
+            }
+        }
     }
     pub(super) fn uses_rpki(&self) -> bool {
         let map = |m: &String| self.p.pol.uses(m, &|m| matches!(m, Match::Rpki(_)));
@@ -1051,8 +1068,10 @@ impl Group {
                 self.log_sent(v, to, run, (set != WITHDRAW).then(|| &sets[set as usize]));
             }
             let last = i == items.len() || items[i].to != to;
-            if pk.data.len() >= CHUNK || last {
-                self.deliver(v, to, std::mem::take(&mut pk));
+            // Withdrawals must arrive even if the rest does not.
+            let ends = last || set == WITHDRAW && items[i].set != WITHDRAW;
+            if pk.data.len() >= CHUNK || ends {
+                self.deliver(v, to, std::mem::take(&mut pk), set != WITHDRAW);
             }
         }
     }
@@ -1078,7 +1097,7 @@ impl Group {
         }
     }
 
-    fn deliver(&self, v: &View, to: To, pk: Packed) {
+    fn deliver(&self, v: &View, to: To, pk: Packed, routes: bool) {
         if pk.data.is_empty() {
             return;
         }
@@ -1088,7 +1107,7 @@ impl Group {
                 continue;
             }
             if let Some(s) = v.peers[m.id as usize].as_ref().and_then(|p| p.sess.as_ref()) {
-                s.out.send(Out::Shared(pk.clone(), m.patch.clone()));
+                s.out.send(Out::Shared(pk.clone(), m.patch.clone(), routes.then(|| m.stop.clone())));
             }
         }
     }
@@ -1269,7 +1288,7 @@ impl Engine {
         let def = self.default_originate(id, f);
         let t = f.table() as usize;
         let mut tab = self.insts[inst].tabs[t].take().expect("table exists");
-        let m = Member { id, patch };
+        let m = Member { id, patch, stop: Default::default() };
         match tab.groups.iter().position(|g| g.p.key == q.key && g.prev.is_none()) {
             Some(i) => {
                 if let Some(a) = def {
@@ -1373,7 +1392,7 @@ impl Engine {
                     let mut parts: Vec<(Params, Vec<Member>)> = vec![];
                     for m in g.members.drain(..) {
                         let Some((q, patch)) = self.params(m.id, g.p.fam) else { continue };
-                        let m = Member { id: m.id, patch };
+                        let m = Member { id: m.id, patch, stop: m.stop };
                         match parts.iter_mut().find(|x| x.0.key == q.key) {
                             Some(x) => x.1.push(m),
                             None => parts.push((q, vec![m])),
@@ -1395,6 +1414,8 @@ impl Engine {
                             h.bits = g.bits.clone();
                             h.prev = g.prev.clone();
                             h.cond_ok = g.cond_ok;
+                            h.force = g.force.clone();
+                            h.force_all = g.force_all;
                             for e in &h.out {
                                 if e.attr != 0 {
                                     self.store.retain(e.attr, 1);
@@ -1412,6 +1433,7 @@ impl Engine {
                             self.release(a, 1);
                         }
                         let pol = changed.outbound(&q.af);
+                        self.rules_moved |= h.p.key != q.key || pol;
                         if h.p.key != q.key || pol || def_changed || !tab.aggs.is_empty() {
                             let old = std::mem::replace(&mut h.p, q);
                             h.prev.get_or_insert(old);
@@ -1420,6 +1442,9 @@ impl Engine {
                             h.cond_version = u64::MAX;
                         } else {
                             h.p = q;
+                        }
+                        if self.rules_moved {
+                            h.start_over(&self.peers);
                         }
                         out.push(h);
                     }
@@ -1559,6 +1584,8 @@ impl Engine {
         h.prev = g.prev.clone();
         h.default_attr = g.default_attr;
         h.cond_ok = g.cond_ok;
+        h.force = g.force.clone();
+        h.force_all = g.force_all;
         g.paused = None;
         for a in h.out.iter().map(|e| e.attr).chain(h.multi.values().flatten().map(|x| x.1.attr)).chain(h.default_attr) {
             if a != 0 {

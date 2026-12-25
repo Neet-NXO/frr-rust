@@ -57,7 +57,8 @@ impl Server {
         s
     }
 
-    /// Settings that exist once per VRF. `w` is without `no` and `vrf NAME`.
+    /// Settings that exist once per VRF. `w` is without `no` and `vrf NAME`. They count when
+    /// the whole batch is there.
     pub(super) fn configure_vrf(&mut self, on: bool, vrf: &str, w: &[&str]) -> Result<(), CmdError> {
         let v6 = w[0] == "ipv6";
         let key = (check_name(vrf)?, v6);
@@ -77,7 +78,6 @@ impl Server {
                 let (put, take) = if on { (yes, no) } else { (no, yes) };
                 take.remove(&key);
                 put.insert(key);
-                self.sync_maps();
             }
             ["ip" | "ipv6", what @ ("protocol" | "nht"), p, rest @ ..] => {
                 let proto = match *p {
@@ -94,11 +94,7 @@ impl Server {
                 if maps.is_empty() {
                     all.remove(&key);
                 }
-                if *what == "nht" {
-                    self.rib.report_all();
-                } else {
-                    self.sync_maps();
-                }
+                self.tuning.report |= *what == "nht";
             }
             _ => return Err(CmdError::Unknown),
         }

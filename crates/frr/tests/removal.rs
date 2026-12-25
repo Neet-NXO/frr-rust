@@ -205,6 +205,56 @@ fn show_a_part() {
     assert!(r.starts_with("To be committed:\nrouter bgp 65000\n neighbor 10.0.0.12 remote-as 3\n"), "{r}");
 }
 
+/// Half of a route map would let through what the other half denies.
+#[test]
+fn route_maps_take_effect_as_a_whole() {
+    let t = Test::new("maps");
+    let mut s = frr::session::Session::new(t.0.clone());
+    let mut run = |l: &str| {
+        let mut o = vec![];
+        l.split(';').for_each(|l| assert!(s.execute(l, &mut o).is_ok()));
+        String::from_utf8(o).unwrap()
+    };
+    let maps = || t.lines().into_iter().filter(|l| l.contains("route-map")).collect::<Vec<_>>().join("; ");
+    assert_eq!(run("conf t;route-map M permit 10;match ip address prefix-list P;ip prefix-list P seq 5 permit any;set metric 5"), "");
+    assert_eq!(maps(), "");
+    let r = run("show");
+    assert!(r.contains("In effect when you leave the route map:\n!\nroute-map M permit 10\n match ip address prefix-list P\n"), "{r}");
+    // What is wrong is said at once, and is not kept.
+    assert_eq!(run("match nonsense;set metric"), "% Unknown command: match nonsense\n% Command incomplete: set metric\n");
+    // Several entries together, as another one can be what denies.
+    assert_eq!(run("route-map M deny 5;match tag 7"), "");
+    assert_eq!(maps(), "");
+    assert_eq!(run("exit"), "");
+    let all = "route-map M deny 5; route-map M deny 5 / match tag 7; route-map M permit 10; route-map M permit 10 / match ip address prefix-list P; route-map M permit 10 / set metric 5";
+    assert_eq!(maps(), all);
+
+    // Changed: the old entry counts until the new one is complete.
+    assert_eq!(run("no route-map M deny 5;route-map M permit 10;no match ip address prefix-list P"), "");
+    assert_eq!(maps(), all[all.find("route-map M permit 10").unwrap()..]);
+    let one = maps();
+    assert_eq!(run("match tag 8;discard;show route-map M"), "!\nroute-map M permit 10\n match ip address prefix-list P\n set metric 5\nexit\n!\n");
+    // All or nothing, here because of what only the modules can tell. The rest goes on.
+    let r = run("route-map M permit 10;no match ip address prefix-list P;set community x:y;hostname other;router bgp 65000;no bgp ebgp-requires-policy");
+    assert!(r.starts_with("% 'route-map M permit 10' has no effect, nor what followed it: 'set community x:y': ") && r.lines().count() == 1, "{r}");
+    assert_eq!(maps(), one);
+    assert!(t.0.running().render().contains("no bgp ebgp-requires-policy") && t.0.hostname() != "other");
+    // Every way to leave it.
+    for (n, l) in ["exit", "end;conf t", "ip prefix-list Q seq 5 permit any;exit", "router bgp 65000", "commit", "do conf t"].iter().enumerate() {
+        run(&format!("route-map N permit {};match tag 1;{l}", n + 1));
+        assert!(maps().contains(&format!("route-map N permit {} / match tag 1", n + 1)), "{l}");
+    }
+    // The end of a script, but not a lost connection.
+    run("route-map O permit 1");
+    let mut o = vec![];
+    assert!(s.finish(&mut o).unwrap() && o.is_empty());
+    assert!(maps().contains("route-map O permit 1"));
+    let mut s = frr::session::Session::new(t.0.clone());
+    ["conf t", "route-map O permit 2"].iter().for_each(|l| assert!(s.execute(l, &mut o).unwrap()));
+    drop(s);
+    assert!(!maps().contains("route-map O permit 2"));
+}
+
 /// A wrong statement is reported, also when another neighbour is removed together with it.
 #[test]
 fn nothing_disappears_silently() {

@@ -768,10 +768,18 @@ fn filters() {
         n.conf(who, ALL);
         n.run(60);
     }
-    // Lists that do not exist let everything pass.
-    n.conf(0, &with("distribute-list NONE in\n distribute-list prefix NONE in eth1\n route-map NONE in eth1"));
-    n.run(250);
-    assert_eq!(nets(&n), both);
+    // Lists that do not exist let nothing pass.
+    for none in [
+        "distribute-list NONE in",
+        "distribute-list prefix NONE in eth1",
+        "route-map NONE in eth1",
+    ] {
+        n.conf(0, &with(none));
+        assert_eq!(nets(&n), [""; 0], "{none}");
+        n.conf(0, ALL);
+        n.run(60);
+        assert_eq!(nets(&n), both);
+    }
     for (who, map) in [(0, "route-map M in eth1"), (1, "route-map M out eth1")] {
         n.conf(who, &with(map));
         n.run(250);
@@ -794,6 +802,71 @@ fn filters() {
         (n.fib(0, both[0]).unwrap().0, n.fib(0, both[1]).unwrap().0),
         (6, 3)
     );
+}
+
+/// Changed rules count at once for what is there, and the timers go on.
+#[test]
+fn rules_change() {
+    let lists = |l: &str, m: &str| {
+        format!("exit\nip prefix-list P seq 5 {l} 10.9.0.0/16 le 32\nip prefix-list P seq 10 permit any\nroute-map M permit 1\n match ip address prefix-list P\n{m}")
+    };
+    let (net, other) = ("10.9.3.0/24", "10.0.2.0/24");
+    for (who, conf) in [
+        (0, "distribute-list prefix P in\n"),
+        (0, "route-map M in eth1\n"),
+        (1, "distribute-list prefix P out eth1\n"),
+        (1, "route-map M out eth1\n"),
+    ] {
+        let mut n = row(ALL);
+        let c = |l: &str, m: &str| format!("{ALL} {conf}{}", lists(l, m));
+        n.conf(who, &c("permit", ""));
+        n.run(60);
+        assert!(n.fib(0, net).is_some() && n.fib(0, other).is_some(), "{conf}");
+        // Only what is in the list has changed, not its name.
+        n.conf(who, &c("deny", ""));
+        n.run(0);
+        assert_eq!(n.fib(0, net), None, "{conf}");
+        assert!(n.fib(0, other).is_some(), "{conf}");
+        n.run(300);
+        assert_eq!(n.fib(0, net), None, "{conf}");
+        n.conf(who, &c("permit", ""));
+        n.run(60);
+        assert!(n.fib(0, net).is_some(), "{conf}");
+        if !conf.contains("route-map") {
+            continue;
+        }
+        // Always from what was received.
+        for (set, metric) in [(" set metric +2\n", 5), (" set metric +3\n", 6), ("", 3)] {
+            n.conf(who, &c("permit", set));
+            n.run(0);
+            assert_eq!(n.fib(0, net).unwrap().0, metric, "{conf}{set}");
+        }
+        // Nothing is heard any more, but the rules are applied again and again.
+        n.cut.insert(1);
+        for i in 0..20 {
+            n.conf(who, &c("permit", [" set metric +2\n", ""][i % 2]));
+            n.run(10);
+        }
+        assert_eq!(n.fib(0, net), None, "{conf}");
+    }
+}
+
+/// Redistributed routes that are denied from now on are withdrawn.
+#[test]
+fn redistribution_rules_change() {
+    let mut n = row(ALL);
+    let c = |l: &str| format!("{ALL} redistribute static route-map M\nexit\nip prefix-list P seq 5 {l} 9.0.0.0/8 le 32\nroute-map M permit 1\n match ip address prefix-list P\n");
+    n.conf(2, &c("permit"));
+    let now = n.now;
+    n.nodes[2].e.redistributed(pfx("9.1.0.0/16"), Proto::Static, Some(&attrs("10.9.3.7", 1, 0)), now);
+    n.run(60);
+    assert!(n.fib(0, "9.1.0.0/16").is_some());
+    n.conf(2, &c("deny"));
+    n.run(5);
+    assert_eq!((n.fib(1, "9.1.0.0/16"), n.fib(0, "9.1.0.0/16")), (None, None));
+    n.run(300);
+    assert!(!n.nodes[1].e.table.contains_key(&pfx("9.1.0.0/16")), "forgotten");
+    assert!(n.fib(0, "10.9.3.0/24").is_some());
 }
 
 #[test]
