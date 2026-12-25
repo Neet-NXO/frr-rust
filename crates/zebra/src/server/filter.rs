@@ -12,15 +12,27 @@ pub struct Filters {
     names: &'static [&'static str],
     /// Called with what has been written, and why it, or a rule of it, could not be.
     done: Option<Done>,
-    tx: Option<Sender<String>>,
+    tx: Option<Sender<(String, Vec<&'static str>)>>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// What was asked for last.
     last: String,
+    /// Tables of a previous run that stay as they are for now.
+    keep: Vec<&'static str>,
     pub on_start: super::ThreadStart,
 }
 
 /// Those that follow from the state of the server.
 pub const TABLES: [&str; 4] = ["inet frr_evpn", "bridge frr_evpn", "inet frr_flowspec", "inet frr_pbr"];
+
+/// The tables in the kernel, one per line.
+fn in_kernel() -> String {
+    Command::new("nft").args(["list", "tables"]).output().map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// `text` without the tables `names`.
+fn without(text: &str, names: &[&str]) -> String {
+    text.split_inclusive("\n}\n").filter(|t| !names.iter().any(|n| t.starts_with(&format!("table {n} ")))).collect()
+}
 
 /// The line that an error message is about, from 0.
 fn error_line(error: &str) -> Option<usize> {
@@ -54,7 +66,7 @@ fn apply(names: &[&str], tables: &str, old: &str) -> io::Result<Option<String>> 
         let Some(n) = culprit(&text, &error) else {
             // Older kernels do not delete what the same transaction has created.
             if there.is_none() && error_line(&error).and_then(|n| text.lines().nth(n)).is_some_and(|l| l.starts_with("delete table ")) {
-                there = Some(list());
+                there = Some(in_kernel());
                 continue;
             }
             return Err(e);
@@ -82,10 +94,6 @@ fn knows_over() -> bool {
         let _ = run(&format!("delete {table}\n"));
         back.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("limit rate over"))
     })
-}
-
-fn list() -> String {
-    Command::new("nft").args(["list", "tables"]).output().map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
 /// `there`: which tables exist, if that is known for sure.
@@ -116,11 +124,21 @@ fn run(text: &str) -> io::Result<()> {
 
 impl Filters {
     pub fn new(names: &'static [&'static str], on_start: super::ThreadStart, done: Option<Done>) -> Filters {
-        Filters { names, done, tx: None, thread: None, last: String::new(), on_start }
+        Filters { names, done, tx: None, thread: None, last: String::new(), keep: vec![], on_start }
     }
 
-    /// To be called first: replaces the tables of a previous run.
+    /// To be called first, if at all: until `start`, tables that a previous run has left
+    /// stay, as what they were made from may not be back yet. Others are written at once.
+    /// Returns those.
+    pub fn keep_old(&mut self) -> &[&'static str] {
+        let old = in_kernel();
+        self.keep = self.names.iter().copied().filter(|n| old.contains(n)).collect();
+        &self.keep
+    }
+
+    /// Replaces the tables of a previous run.
     pub fn start(&mut self, tables: String) {
+        self.keep.clear();
         self.last = "unknown".into();
         self.set(tables);
     }
@@ -135,20 +153,24 @@ impl Filters {
         }
         self.last = tables.clone();
         if self.tx.is_none() {
-            let (tx, rx) = channel::<String>();
+            let (tx, rx) = channel::<(String, Vec<&'static str>)>();
             let (start, names, done) = (self.on_start.clone(), self.names, self.done.take());
             let t = std::thread::Builder::new().name("filters".into()).spawn(move || {
                 (start.0)();
-                let mut old = list();
-                while let Ok(mut t) = rx.recv() {
+                let mut old = in_kernel();
+                while let Ok((mut t, mut kept)) = rx.recv() {
                     while let Ok(newer) = rx.try_recv() {
-                        t = newer;
+                        (t, kept) = newer;
+                    }
+                    let names: Vec<&str> = names.iter().copied().filter(|n| !kept.contains(n)).collect();
+                    if !kept.is_empty() {
+                        t = without(&t, &kept);
                     }
                     let mut error = None;
                     if names.iter().any(|n| t.contains(n) || old.contains(n)) {
-                        match apply(names, &t, &old) {
+                        match apply(&names, &t, &old) {
                             Ok(refused) => {
-                                old = t.clone();
+                                old = t.clone() + &kept.join("\n");
                                 error = refused;
                             }
                             Err(e) => {
@@ -168,12 +190,13 @@ impl Filters {
             }
         }
         if let Some(tx) = &self.tx {
-            let _ = tx.send(tables);
+            let _ = tx.send((tables, self.keep.clone()));
         }
     }
 
     /// Remove everything and wait until that is done.
     pub fn stop(&mut self) {
+        self.keep.clear();
         if !self.last.is_empty() {
             self.set(String::new());
         }
@@ -202,5 +225,14 @@ mod tests {
         let new = "table inet a {\n}\n";
         assert_eq!(replacement(&names, new, "table bridge a {", None), "table inet a\ndelete table inet a\ntable bridge a\ndelete table bridge a\ntable inet a {\n}\n");
         assert_eq!(replacement(&names, new, "", Some("table inet b\ntable inet ab\n")), "delete table inet b\ntable inet a {\n}\n");
+    }
+
+    #[test]
+    fn tables_left_out() {
+        let [a, b, c] = ["inet a", "bridge a", "inet b"].map(|n| format!("table {n} {{\n chain x {{\n  drop\n }}\n chain in {{\n  jump x\n }}\n}}\n"));
+        let all = format!("{a}{b}{c}");
+        assert_eq!(without(&all, &[]), all);
+        assert_eq!(without(&all, &["bridge a"]), format!("{a}{c}"));
+        assert_eq!(without(&all, &["inet a", "inet b", "inet c"]), b);
     }
 }

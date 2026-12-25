@@ -15,8 +15,11 @@ frr-rust is a routing protocol suite for Linux, written in Rust. It reimplements
 - Each protocol runs in its own process. If a protocol process fails, the main process restarts it and restores its configuration while its routes remain in the kernel.
 - In a test with 1.4 million BGP paths, frr-rust converged in 1.4 seconds and used 246 MB of memory, compared with 12.7 seconds and 1212 MB for FRR. See [Performance](#performance).
 - Packets are parsed entirely in safe Rust. Within this repository, `unsafe` code is confined to [`crates/sys`](crates/sys), and the compiler rejects it in all other crates.
-- Configuration changes can be applied as transactions, with comparison, validation, confirmed commit and automatic rollback.
-- Interfaces, addresses and VRFs are synchronized with the kernel in both directions. Changes made to configured items with tools such as `ip` are reflected in the running configuration.
+- Configuration changes to all protocols can be applied as transactions, with comparison, validation, confirmed commit and automatic rollback.
+- Interfaces, addresses and VRFs are created and managed from the configuration and synchronized with the kernel in both directions.
+- MLAG is built in and does not depend on external software.
+
+[Comparison with FRR](#comparison-with-frr) lists the functions that FRR does not provide, and [Configuration examples](#configuration-examples) shows how they are used.
 
 ### Supported protocols and functions
 
@@ -107,6 +110,176 @@ r1# show ip bgp summary
 
 The command line, configuration management, SNMP, NETCONF and gRPC are described in the documentation of [`crates/frr`](crates/frr/README.md) (in Chinese).
 
+## Configuration examples
+
+The following examples show functions that FRR does not provide or that behave differently.
+
+### Interfaces and VRFs
+
+The statements create a VRF, a bridge and a VLAN interface in the kernel:
+
+```
+r1# configure terminal
+r1(config)# vrf RED
+r1(config-vrf)# table 100
+r1(config-vrf)# exit-vrf
+r1(config)# interface br0 vrf RED
+r1(config-if)# type bridge
+r1(config-if)# ip address 10.5.0.1/24
+r1(config-if)# exit
+r1(config)# interface eth1.10
+r1(config-if)# type vlan 10 parent eth1
+r1(config-if)# master br0
+r1(config-if)# end
+```
+
+If the address is subsequently removed with `ip address del 10.5.0.1/24 dev br0`, it is also removed from the running configuration.
+
+### Reviewing and validating changes
+
+`show | compare` displays the effect of the pending changes, including statements that are removed implicitly. `commit check` validates them without applying them:
+
+```
+r1# configure transaction
+r1(config)# router bgp 65001
+r1(config-router)# timers bgp 10 30
+r1(config-router)# no neighbor 192.0.2.2
+r1(config-router)# show | compare
+ router bgp 65001
+- neighbor 192.0.2.2 remote-as 65002
++ timers bgp 10 30
+r1(config-router)# commit check
+No errors
+r1(config-router)# discard
+```
+
+`configure exclusive` prevents other users, including NETCONF and gRPC clients, from changing the configuration until the session ends.
+
+### Recovery from a process failure
+
+After the BGP process has been terminated with `kill -9`, its routes remain in the kernel:
+
+```
+$ ip route show proto bgp
+10.2.0.0/16 nhid 15000003 via 192.0.2.2 dev eth0 metric 20
+```
+
+The process is restarted and its configuration restored. `show modules` reports the restart (excerpt):
+
+```
+r1# show modules
+Module      State        Process      Uptime  Restarts  Last failure
+core        running          176    00:00:35         0  -
+zebra       running          177    00:00:35         0  -
+bgp         running          447    00:00:10         1  the process died
+ospf        not in use         -           -         0  -
+```
+
+### Restart of the service
+
+After a restart, the routes and filter tables left by the previous process remain in force until the protocols they originate from have recovered. They are then replaced, and entries that are no longer valid are removed. This ends the restart period:
+
+- BGP has recovered when all configured neighbors have sent End-of-RIB. The maximum waiting time is the value of `bgp graceful-restart restart-time` (default 120 seconds). If several instances are configured, the largest value applies.
+- OSPF has recovered when its graceful restart is complete, or 60 seconds after the start if none takes place. If `graceful-restart` is configured, the maximum waiting time is its grace period.
+- IS-IS and OpenFabric are considered recovered 60 seconds after the start.
+- For protocols that do not report recovery, such as RIP, EIGRP, Babel and LDP, the period specified with `-g` applies (120 seconds in the supplied systemd unit). The same applies to protocols without a restart time of their own.
+
+The period ends when the last of the protocols concerned has recovered or its maximum waiting time has elapsed. Changes to the restart time take effect immediately.
+
+### Policy routing with packet modification
+
+UDP packets to port 5060 that arrive on `eth1` from 10.1.0.0/16 are sent to 192.0.2.2 and marked with DSCP EF:
+
+```
+nexthop-group WAN
+ nexthop 192.0.2.2
+exit
+pbr-map EDGE seq 10
+ match src-ip 10.1.0.0/16
+ match ip-protocol udp
+ match dst-port 5060
+ set nexthop-group WAN
+ set dscp ef
+exit
+interface eth1
+ pbr-policy EDGE
+exit
+```
+
+The packet filters used for packet modification, Flowspec and EVPN multihoming are installed as soon as the corresponding rules are present. After a restart, a filter table left by the previous process remains in force, and changes to it take effect at the end of the restart period (see [Restart of the service](#restart-of-the-service)).
+
+### MLAG
+
+Two routers serve a host that is connected to both of them with one LACP bond. The configuration of the second router differs only in `backup-address`:
+
+```
+mlag
+ peer-link peerlink
+ backup-address 192.0.2.2
+ system-mac 44:38:39:ff:00:01
+exit
+interface bond1
+ mlag id 1
+exit
+```
+
+`peerlink` and `bond1` must be ports of the same bridge, and a VLAN interface with an IP address is required on `peerlink`. `show mlag` displays the state (excerpt):
+
+```
+r1# show mlag
+MLAG: together
+  Peer link: peerlink up, session over peerlink.4094
+  Backup: 192.0.2.2 answers
+  System MAC: 44:38:39:ff:00:01, priority 32768
+  Bonds: in service
+  Conflicts: none
+```
+
+See [`crates/mlag`](crates/mlag/README.md) (in Chinese) for the complete procedure, including VXLAN and multicast.
+
+### EIGRP and BFD authentication
+
+EIGRP with redistribution, a summary address and authentication, and a BFD profile that uses MD5:
+
+```
+key chain KEYS
+ key 1
+  key-string s3cret
+  cryptographic-algorithm hmac-sha-256
+ exit
+exit
+router eigrp 100
+ network 10.0.0.0/8
+ redistribute connected
+exit
+interface eth0
+ ip summary-address eigrp 100 10.1.0.0/16
+ ip authentication mode eigrp 100 hmac-sha-256
+ ip authentication key-chain eigrp 100 KEYS
+exit
+key chain BFDKEY
+ key 1
+  key-string s3cret
+  cryptographic-algorithm md5
+ exit
+exit
+bfd
+ profile AUTH
+  authentication key-chain BFDKEY
+ exit
+exit
+```
+
+### NETCONF
+
+Start `frr` with the additional option `-M netconf` and add the following line to `sshd_config`:
+
+```
+Subsystem netconf /usr/bin/vtysh --netconf
+```
+
+Clients can then connect with `ssh -s HOST netconf`. The user must be `root` or a member of the `frrvty` group.
+
 ## Migrating from FRR
 
 1. Back up `/etc/frr/frr.conf`.
@@ -120,30 +293,84 @@ Routes remain in the kernel when the service is restarted or upgraded and when t
 
 By default, systemd-networkd deletes routes that were added by other programs. The package installs `/usr/lib/systemd/networkd.conf.d/50-frr.conf` to disable this behavior. The setting takes effect after systemd-networkd is restarted.
 
-## Differences from FRR
+## Comparison with FRR
+
+The comparison refers to FRR 10.7.1 on Linux. It is based on the source code and documentation of that version and on tests with both implementations.
+
+### Functions not available in FRR
+
+| Function | frr-rust | FRR 10.7.1 |
+|---|---|---|
+| Transactions in `vtysh` | `configure transaction`, `show \| compare`, `commit check` and `commit` for all protocols | The transactional command line (`--tcli`) is intended for developers and is not supported by `vtysh`. `mgmtd` does not cover BGP, OSPF, IS-IS and other protocols |
+| Confirmed commit | `commit confirmed` reverts the change unless it is confirmed, and notifies all logged-in users beforehand | Only in the transactional command line described above |
+| Configuration history | The last 20 versions, `rollback configuration N` | Optional at build time, and only for daemons converted to the northbound interface |
+| Saving the configuration | Automatic | `write` is required |
+| Validation of a configuration file | `frr -C` applies the file in an isolated network namespace, using the code of the protocols | `vtysh -C` checks the syntax |
+| Starting protocols | A process is started when the configuration requires it and stopped when it is no longer required | Daemons are selected in `/etc/frr/daemons` |
+| Failure of a protocol process | Its routes remain in the kernel, and the running configuration is restored | Its routes are removed unless graceful restart is in effect, and the saved configuration is loaded |
+| Failure of the BFD process | Sessions are retained while the process restarts | All sessions go down |
+| Creating interfaces | VRF, bridge, bond, VLAN, VXLAN, veth, macvlan and dummy interfaces | Must be created with other tools |
+| Changes made with system tools | Removing a configured address also removes it from the running configuration | The address remains in the configuration |
+| MLAG | Built in, for IPv4 and IPv6 | Requires the external program `clagd`; IPv4 only |
+| Flowspec filters | Installed with nftables, including port and value ranges in any combination, rate limiting and marking | The netfilter driver is not included, so rules that require packet filters have no effect. Rate limiting is not implemented |
+| Flowspec validation | RFC 8955 and RFC 9117 | Not implemented |
+| Policy routing | Matching ECN; changing addresses, ports, DSCP and ECN | Accepted in the configuration, but ignored on Linux |
+| Next-hop groups in policy routing | Backup groups and resilient groups | Ignored by policy routing |
+| NETCONF | Built in, with candidate configuration, confirmed commit and locking | Only through an optional plugin for Sysrepo |
+| BFD authentication | MD5 and SHA1 according to RFC 5880 | SHA1 with an algorithm that differs from RFC 5880; no MD5 |
+| BFD for PIM on IPv6 | `ipv6 pim bfd` | Not available |
+| VRRP address owner | `priority 255` | The priority is limited to 254 |
+| IS-IS inter-AS traffic engineering | RFC 9346 | The command replies that the function is not yet supported |
+| BGP-LS | Also distributes OSPFv3 and OpenFabric topologies and the pseudonodes of broadcast networks | IS-IS and OSPFv2 |
+| EIGRP | Redistribution, summary addresses and static neighbors | The statements are not implemented or have no effect |
+| Viewing the configuration | `show` in configuration mode displays the current section or selected statements | Only the entire configuration or that of one daemon |
+
+### Protocols and platforms
+
+| | frr-rust | FRR 10.7.1 |
+|---|---|---|
+| BGP with VPN, EVPN, Flowspec, BGP-LS, RPKI and BMP | Yes | Yes |
+| OSPFv2, OSPFv3, IS-IS, OpenFabric | Yes | Yes |
+| SR-MPLS, SRv6, TI-LFA, SR Policy, PCEP | Yes | Yes |
+| RIP, RIPng, Babel | Yes | Yes |
+| EIGRP, NHRP | Yes | Yes, designated as alpha |
+| PIM-SM, PIM-SSM, PIM-DM, IGMP, MLD, MSDP | Yes | Yes |
+| LDP, BFD, S-BFD, VRRP | Yes | Yes |
+| SNMP, gRPC | Yes | Yes, optional at build time |
+| VNC and RFAPI | No | Yes |
+| ZAPI and third-party ZAPI clients | No | Yes |
+| Lua scripts | No | Yes, optional at build time |
+| Data planes other than the Linux kernel, such as DPDK, and distributed BFD | No | Yes |
+| FPM | Netlink format | Netlink and Protocol Buffers formats |
+| Operating systems | Linux | Linux, FreeBSD, OpenBSD |
+| Prebuilt packages | No | Yes |
+| Use in production | No record | Established |
+
+Of the 2119 configuration statements extracted from the FRR source code, 2069 are recognized. Unsupported statements are rejected with an error message. Because ZAPI is not supported, FRR daemons cannot be used together with frr-rust on the same system.
+
+### Differences in behavior
 
 Where FRR deviates from the relevant RFC, frr-rust follows the RFC unless this would impair interoperability. Examples:
 
 | Function | FRR 10.7.1 | frr-rust |
 |---|---|---|
-| BGP Flowspec | Does not validate the origin of received rules | Validates rules according to RFC 8955 and RFC 9117 |
 | OSPFv2 `summary-address` | Does not install a discard route, which can cause routing loops | Installs a discard route |
+| OSPFv3 `area range` | Continues to advertise the summary after a filter has rejected all of its components | Stops advertising the summary |
 | EIGRP | Ignores messages that report a route as unreachable | Withdraws the route |
-| BFD SHA1 authentication | Uses an algorithm that differs from RFC 5880 | Follows RFC 5880 and adapts to neighbors that run FRR |
-
-Of the 2119 configuration statements extracted from the FRR source code, 2069 are recognized. Unsupported statements are rejected with an error message.
-
-The following are not supported:
-
-- Operating systems other than Linux
-- ZAPI, and therefore the use of FRR daemons or third-party ZAPI clients together with frr-rust
-- VNC and RFAPI
+| BGP `addpath-tx-best-selected N` | Sends N+1 paths | Sends N paths |
+| IS-IS remote LFA | `isisd` terminates after a link failure | Uses the backup path |
+| MSDP RPF check | Does not consider which neighbor advertised the route | Follows RFC 3618 |
+| Removing configuration | Removing a statement after its enclosing section can fail or recreate the section | Statements can be removed in any order |
 
 The complete list of differences and unsupported functions is maintained in [docs/frr-differences.md](docs/frr-differences.md) (in Chinese).
 
 ## Performance
 
-The following table compares the BGP implementations with five neighbors and a total of 1.4 million paths. Both ran on the same machine with the same configuration and routes, and without installing routes in the kernel. The values are averages of two runs for FRR and three runs for frr-rust.
+All tests compare frr-rust with FRR 10.7.1 on the same machine. The routes are generated, and the distribution of attributes in an actual Internet routing table may differ.
+
+### BGP
+
+Five neighbors with a total of 1.4 million paths, using the same configuration and routes, without installing routes in the kernel. The values are averages of two runs for FRR and three runs for frr-rust. The results of frr-rust vary by about 20% between runs.
 
 | | FRR 10.7.1 | frr-rust | Ratio |
 |---|---|---|---|
@@ -153,14 +380,38 @@ The following table compares the BGP implementations with five neighbors and a t
 | Time to send the full table to a new neighbor | 4.9 s | 0.53 s | 9.3 |
 | Time to process the loss of a neighbor with 1 million routes | 4.6 s | 0.62 s | 7.5 |
 
-The routes are generated, and the distribution of attributes in an actual Internet routing table may differ. The results of frr-rust vary by about 20% between runs.
+### Kernel routes
 
-Results and test procedures:
+1.5 million IPv4 routes, most of them /24, submitted by another process.
 
-- [BGP](bench/README.md)
-- [RIP, EIGRP, BFD and idle memory usage](bench/protocols.md)
-- [OSPF and IS-IS](tools/igp_bench.py)
-- [Multicast](crates/frr-pim/README.md#性能) (in Chinese)
+| | FRR 10.7.1 | frr-rust | Ratio |
+|---|---|---|---|
+| Time to install all routes | 20.75 s | 1.64 s | 12.7 |
+| Time to change the next hop of all routes | 19.99 s | 0.85 s | 23.7 |
+| Time to withdraw all routes | 19.39 s | 1.16 s | 16.8 |
+| Process memory used for the routes | 792 MiB | 19.5 MiB | 40.6 |
+
+### Other protocols
+
+| | FRR 10.7.1 | frr-rust |
+|---|---|---|
+| OSPFv2, 2500 routers and 20,000 external prefixes: CPU time | 0.17–0.18 s | 0.05–0.06 s |
+| OSPFv2, same network: memory | 41 MB | 14 MB |
+| IS-IS, same network: CPU time | 1.8–2.5 s | 0.07–0.09 s |
+| IS-IS, same network: memory | 560 MB | 28 MB |
+| PIM, 5000 (S,G) joins: time until installed | 48.9 s | 1.1 s |
+| PIM, after the joins: memory | 19.6 MiB | 14.7 MiB |
+| RIP, 10,000 routes: CPU time | 0.17–0.18 s | 0.04 s |
+| RIP, 10,000 routes: memory | 41.8 MB | 25.7 MB |
+| EIGRP, 10,000 routes: CPU time | 0.20 s | 0.08 s |
+| EIGRP, 10,000 routes: memory | 40.7 MB | 30.4 MB |
+| BFD, 300 sessions at 300 ms: CPU load | 6.4–7.0% | 7.7–8.1% |
+| BFD, 300 sessions: memory | 31 MB | 23 MB |
+| No protocol configured: memory (FRR with 18 daemons) | 91 MB | 18 MB |
+
+The PIM test ran in a virtual machine without hardware support, so its times are suitable only for comparison with each other. For OSPF, IS-IS and PIM, memory refers to the protocol process. For RIP, EIGRP and BFD, it refers to all processes of the router.
+
+Results and test procedures: [BGP](bench/README.md), [kernel routes](bench/zebra.md), [OSPF and IS-IS](tools/igp_bench.py), [multicast](crates/frr-pim/README.md#性能) (in Chinese), [RIP, EIGRP, BFD and idle memory usage](bench/protocols.md).
 
 ## Architecture
 

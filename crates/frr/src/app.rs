@@ -26,8 +26,9 @@ is started again if it dies. Command line: vtysh
   -R DIR     sockets between the processes (default: that of -s, with \".d\" for
              `.sock`, or /run/frr)
   -d DIR     state that survives restarts (default /var/lib/frr)
-  -g SECS    keep the routes of the previous run for this long while protocols
-             start; those not announced again by then are removed (default 0)
+  -g SECS    keep the routes of the previous run while protocols start, until
+             they are complete, for at most this long or the restart time that is
+             configured for BGP or OSPF; 0 (default): do not keep them
   -r         leave the routes in the kernel at exit
   -x NAME    do not start this module; can be repeated
   -P PORTS   offer the command line to telnet on these ports, for example

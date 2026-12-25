@@ -943,6 +943,12 @@ pub trait RibClient: Send + Sync {
     fn sweep(&self) -> Result<(), RibClosed> {
         Ok(())
     }
+    /// Once after each start of this protocol or of the RIB there will be a `sweep`. Until
+    /// then the RIB keeps what an earlier run of the whole program has left in the kernel,
+    /// for at most `limit` after its start; `None`: as long as it does for the others.
+    fn will_sweep(&self, _limit: Option<std::time::Duration>) -> Result<(), RibClosed> {
+        Ok(())
+    }
 
     /// Hold an interface down (`protodown`), as VRRP does with its virtual ones.
     ///

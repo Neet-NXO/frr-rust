@@ -18,9 +18,24 @@ impl Router {
     fn start_with(ns: Ns, conf: &str, env: &[(&str, &str)]) -> Router {
         let dir = std::env::temp_dir().join(format!("whole-{}", ns.name));
         std::fs::create_dir_all(&dir).unwrap();
+        let main = Router::run_with(&ns, &dir, conf, &[], env);
+        Router { ns, dir, main }
+    }
+
+    /// Stop everything, except for what is in the kernel.
+    fn stop(&mut self) {
+        sh(&format!("kill -TERM {}", self.main.id())).unwrap();
+        self.main.wait().unwrap();
+    }
+
+    fn run(ns: &Ns, dir: &std::path::Path, conf: &str, more: &[&str]) -> Child {
+        Router::run_with(ns, dir, conf, more, &[])
+    }
+
+    fn run_with(ns: &Ns, dir: &std::path::Path, conf: &str, more: &[&str], env: &[(&str, &str)]) -> Child {
         std::fs::write(dir.join("frr.conf"), conf).unwrap();
         let log = std::fs::File::create(dir.join("log")).unwrap();
-        let main = Command::new("ip")
+        Command::new("ip")
             .args(["netns", "exec", &ns.name, env!("CARGO_BIN_EXE_frr"), "-f"])
             .arg(dir.join("frr.conf"))
             .arg("-R")
@@ -28,12 +43,12 @@ impl Router {
             .arg("-d")
             .arg(dir.join("state"))
             .envs(env.iter().copied())
+            .args(more)
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn()
-            .unwrap();
-        Router { ns, dir, main }
+            .unwrap()
     }
 
     fn show(&self, line: &str) -> String {
@@ -158,6 +173,50 @@ exit
             assert_eq!(events(), seen, "the neighbor has noticed");
         }
     }
+}
+
+/// What a previous run has left goes once BGP has heard from all neighbors, or after the
+/// restart time that it tells them, whatever `-g` says.
+#[test]
+fn old_routes_go_when_bgp_is_complete() {
+    if !available() {
+        return;
+    }
+    let (a, b) = (Ns::new("a"), Ns::new("b"));
+    link((&a, "eth0", "10.0.0.1/24"), (&b, "eth0", "10.0.0.2/24"));
+    let conf = |r: u8, bgp: &str, more: &str| {
+        format!("{more}router bgp 6500{r}\n no bgp ebgp-requires-policy\n no bgp network import-check\n neighbor 10.0.0.{} remote-as external\n{bgp}exit\n", 3 - r)
+    };
+    let nets = |l: &[u8]| conf(2, &l.iter().map(|n| format!(" network 198.51.{n}.0/24\n")).collect::<String>(), "");
+    let ours = |bgp: &str, n: u8| conf(1, bgp, &format!("ip route 192.0.{n}.0/24 10.0.0.2\n"));
+    let keep = ["-r", "-g", "600"];
+    let mut a = Router::start(a, "");
+    a.stop();
+    a.main = Router::run(&a.ns, &a.dir, &ours("", 1), &keep);
+    let mut b = Router::start(b, &nets(&[1, 2]));
+    let route = |a: &Router, p: &str| !a.ns.sh(&format!("ip route show {p}")).is_empty();
+    eventually("everything there", 40, || ["198.51.1.0/24", "198.51.2.0/24", "192.0.1.0/24"].iter().all(|p| route(&a, p)));
+
+    a.stop();
+    b.stop();
+    b.main = Router::run(&b.ns, &b.dir, &nets(&[1]), &[]);
+    assert!(route(&a, "198.51.2.0/24"));
+    a.main = Router::run(&a.ns, &a.dir, &ours("", 2), &keep);
+    eventually("old routes gone", 60, || {
+        assert!(route(&a, "198.51.1.0/24"), "it was there all the time");
+        !route(&a, "198.51.2.0/24") && !route(&a, "192.0.1.0/24")
+    });
+    assert!(route(&a, "192.0.2.0/24"));
+
+    // The neighbor does not come back.
+    a.stop();
+    b.stop();
+    a.main = Router::run(&a.ns, &a.dir, &ours(" bgp graceful-restart restart-time 12\n", 2), &keep);
+    let start = Instant::now();
+    eventually("the restart time is over", 40, || !route(&a, "198.51.1.0/24"));
+    assert!(start.elapsed() >= Duration::from_secs(12), "{:?}", start.elapsed());
+    let log = std::fs::read_to_string(a.dir.join("log")).unwrap();
+    assert!(log.contains("without waiting any longer for bgp"), "{log}");
 }
 
 /// The process of BFD is killed. Neither FRR on the other side nor our own

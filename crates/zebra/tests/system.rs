@@ -433,6 +433,78 @@ fn graceful_restart() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Its number in the kernel is not next to those of the others.
+#[test]
+fn routes_of_babel_are_ours() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    let c = connect(&h, Proto::Babel, Box::new(|_| {}));
+    add(&*c, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/8"]);
+    eventually("installed", || ip("route show 20.0.0.0/8").contains("babel"));
+    h.run("resync").unwrap();
+    wait();
+    let t = h.run("show ip route").unwrap();
+    assert!(t.contains("A>* 20.0.0.0/8"), "{t}");
+}
+
+/// The rest of a previous run goes as soon as those it is from are back.
+#[test]
+fn restart_ends_with_the_last_protocol() {
+    if !isolate() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zebra-restart-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let opt = Options { config: Some(dir.join("zebra.conf")), retain: true, ..Default::default() };
+    let long = Options { graceful: Duration::from_secs(600), ..opt.clone() };
+    let ospf = |z: &Zebra| connect(&z.handle(), Proto::Ospf, Box::new(|_| {}));
+    let route = |x: &str| !ip(&format!("route show {x}")).is_empty();
+    let end = |z: Zebra, c: Vec<Box<dyn RibClient>>| {
+        drop(z);
+        eventually("the end is known", || c.iter().all(|c| c.flush(None).is_err()));
+    };
+    let z = Zebra::start(opt).unwrap();
+    conf(&z.handle(), TWO_LINKS);
+    z.handle().run("write").unwrap();
+    let (b, _ev) = bgp(&z.handle());
+    let o = ospf(&z);
+    add(&*b, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/8", "30.0.0.0/8"]);
+    add(&*o, VrfId::DEFAULT, &["10.0.1.2"], &["40.0.0.0/8", "50.0.0.0/8"]);
+    eventually("installed", || ["20.0.0.0/8", "30.0.0.0/8", "40.0.0.0/8", "50.0.0.0/8"].into_iter().all(route));
+    end(z, vec![b, o]);
+
+    let z = Zebra::start(long.clone()).unwrap();
+    let (b, _ev) = bgp(&z.handle());
+    b.will_sweep(Some(Duration::from_secs(300))).unwrap();
+    add(&*b, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/8"]);
+    b.sweep().unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(route("30.0.0.0/8") && route("50.0.0.0/8"), "OSPF is not back");
+    let o = ospf(&z);
+    o.will_sweep(None).unwrap();
+    add(&*o, VrfId::DEFAULT, &["10.0.1.2"], &["40.0.0.0/8"]);
+    o.sweep().unwrap();
+    eventually("old routes gone", || !route("30.0.0.0/8") && !route("50.0.0.0/8"));
+    assert!(route("20.0.0.0/8") && route("40.0.0.0/8"));
+    end(z, vec![b, o]);
+
+    // The limit is that of the protocol, also if it changes.
+    let z = Zebra::start(long).unwrap();
+    let start = Instant::now();
+    let (b, _ev) = bgp(&z.handle());
+    b.will_sweep(Some(Duration::from_secs(300))).unwrap();
+    // One that is stopped for good is not waited for.
+    drop(ospf(&z));
+    b.will_sweep(Some(Duration::from_secs(4))).unwrap();
+    eventually("time is up", || !route("20.0.0.0/8"));
+    assert!(start.elapsed() >= Duration::from_millis(3900));
+    drop(z);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn interfaces_of_all_kinds() {
     if !isolate() || !have_vrf() {
@@ -628,7 +700,17 @@ fn udp(bind: &str, vrf: Option<&str>) -> std::net::UdpSocket {
         return s2.into();
     }
     drop(s);
-    std::net::UdpSocket::bind(bind).unwrap()
+    // A program that is just being started, such as nft, holds copies of our sockets for a
+    // moment, also of one that has just been closed.
+    let mut s = std::net::UdpSocket::bind(bind);
+    for _ in 0..100 {
+        if !s.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        s = std::net::UdpSocket::bind(bind);
+    }
+    s.unwrap()
 }
 
 /// Send packets from here to `dst` in `to` until one arrives.
@@ -1874,6 +1956,61 @@ fn flowspec() {
     assert!(!r.run(|| String::from_utf8(Command::new("nft").args(["list", "tables"]).output().unwrap().stdout).unwrap()).contains("frr"));
 }
 
+/// Filters work from the first moment. Only those that a previous process has left
+/// wait for the end of the restart, as the protocols may not be back yet.
+#[test]
+fn filters_and_restart() {
+    if !isolate() || !have_nft() {
+        return;
+    }
+    let (r, g1, g2, z, _) = two_ways();
+    drop(z);
+    let again = |graceful| {
+        let opt = Options { graceful: Duration::from_secs(graceful), retain: true, ..Default::default() };
+        let z = r.run(move || Zebra::start(opt).unwrap());
+        conf(&z.handle(), "ip route 99.0.0.0/24 10.2.0.2");
+        z
+    };
+    let tables = || r.run(|| String::from_utf8(Command::new("nft").args(["list", "tables"]).output().unwrap().stdout).unwrap());
+    let drops = |port| FlowRule {
+        ipv6: false,
+        matches: vec![FlowMatch::DestinationPort(vec![(port, port)])],
+        actions: FlowActions { rate_bytes: Some(0), ..Default::default() },
+        interfaces: vec![],
+    };
+
+    // Nothing there from before.
+    let z = again(600);
+    let (c, _ev) = bgp(&z.handle());
+    c.set_flows(VrfId::DEFAULT, vec![drops(5001)]).unwrap();
+    eventually("first filter", || tables().contains("inet frr_flowspec"));
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5000");
+    blocked(&g1, "99.0.0.1:5001");
+    // Changes too.
+    c.set_flows(VrfId::DEFAULT, vec![drops(5002)]).unwrap();
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5001");
+    blocked(&g1, "99.0.0.1:5002");
+    // The client outlives the service, so that nothing is withdrawn.
+    drop(z);
+    eventually("the end is known", || c.flush(None).is_err());
+    assert!(tables().contains("inet frr_flowspec"));
+
+    let z = again(6);
+    let start = Instant::now();
+    conf(&z.handle(), "pbr-map M seq 5\n match dst-port 5003\n match ip-protocol udp\n set nexthop 10.3.0.2\n set dscp ef\ninterface p1\n pbr-policy M");
+    let (c, _ev) = bgp(&z.handle());
+    c.set_flows(VrfId::DEFAULT, vec![drops(5004)]).unwrap();
+    // There was none of this kind.
+    reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5003");
+    blocked(&g1, "99.0.0.1:5002");
+    assert!(start.elapsed() < Duration::from_secs(6), "too slow to tell");
+    // The old one goes in the end.
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5002");
+    assert!(start.elapsed() >= Duration::from_secs(5));
+    blocked(&g1, "99.0.0.1:5004");
+    reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5003");
+}
+
 /// Two routers find each other, as for BGP without configured addresses, and a
 /// host configures itself.
 #[test]
@@ -2783,4 +2920,37 @@ fn what_the_kernel_lacks() {
         use module_api::kernel::Feature::*;
         assert!([Vrf, Mpls, Srv6, Evpn, EvpnMh, ViaV6, RulePorts].iter().all(|f| missing.contains(f)), "{missing:?}");
     }
+}
+
+/// A process of MLAG that starts again may get to know its ports before its configuration,
+/// so it asks for them later. Nothing has changed until then.
+#[test]
+fn mlag_answers_whoever_asks() {
+    if !isolate() {
+        return;
+    }
+    ip("link add peer0 type veth peer name other");
+    let (_z, h) = start();
+    let begin = || {
+        let (tx, rx) = channel();
+        let c = connect(&h, Proto::Mlag, Box::new(move |e| drop(tx.send(e))));
+        c.subscribe(Subscription { mlag: true, ..Default::default() }).unwrap();
+        (c, rx)
+    };
+    let ports = |what: &str, rx: &Receiver<RibEvent>| {
+        eventually(what, || rx.try_iter().any(|e| matches!(e, RibEvent::MlagPorts(p) if p.peer_link.is_some())));
+    };
+    let ask = MlagSetup { ask: true, peer_link: "peer0".into(), ..Default::default() };
+    let setup = MlagSetup { ask: false, ..ask.clone() };
+    let (c, rx) = begin();
+    c.set_mlag(Some(ask.clone())).unwrap();
+    ports("asked", &rx);
+    c.set_mlag(Some(setup)).unwrap();
+    c.hold_routes(Duration::from_secs(60)).unwrap();
+    drop(c);
+
+    let (c, rx) = begin();
+    ports("the next one, not asked", &rx);
+    c.set_mlag(Some(ask)).unwrap();
+    ports("the next one, asked", &rx);
 }
