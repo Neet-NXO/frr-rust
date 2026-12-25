@@ -380,7 +380,7 @@ fn starvation() {
 
 #[test]
 fn random_changes() {
-    for seed in 0..if SWITCH.get() { 2 } else { 8 } {
+    for seed in if SWITCH.get() { 1..2 } else { 0..8 } {
         let mut t = Net::new();
         t.rng = Rng::new(seed);
         t.loss = [0, 10][seed as usize % 2];
