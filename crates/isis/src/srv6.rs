@@ -5,6 +5,7 @@ use crate::engine::*;
 use crate::tlv::*;
 use igp::wire::{Rd, Wr};
 use rib_api::{Locator, Prefix, SidAction, VrfId};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -17,7 +18,7 @@ pub type Hop = (Ipv6Addr, u32);
 ///
 /// They are taken from the end of the range for automatic ones, as BGP takes them
 /// from its start and the RIB does not arbitrate.
-#[derive(Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Pool(BTreeMap<Prefix, BTreeMap<Hop, (u32, usize)>>);
 
 impl Pool {
