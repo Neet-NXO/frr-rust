@@ -5,10 +5,12 @@
 
 use crate::config::{scoped, Config};
 use crate::engine::{Engine, Out};
+use crate::handover::{follow, read, write, At, Known, Progress};
 use crate::show;
 use crate::wire::{lanes, Hello, Lane, Refused, Way, BACKUP_PORT, GROUP4, GROUP6, HELLO, PORT};
 use mlag_api::{Closed, Entry, EntryKey, Event, EventSink, Mlag};
 use module_api::context::retains;
+use module_api::handover::{In, Out as ToNext};
 use module_api::{debug, warn, CmdError, Command, ConfigLine, Context, Section, Stop, Subscription};
 use proto_rt::cli::strip;
 use proto_rt::{putln, Handle, Ifaces, Lazy, Protocol, Rng, SendOpt, Sock, Watch};
@@ -16,6 +18,7 @@ use rib_api::{InterfaceInfo, Mac, Proto, RibClient, RibEvent};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr, SocketAddrV6};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -29,6 +32,8 @@ const STRANGERS: usize = 4;
 const MAX_ADDRESSES: usize = 10_000;
 /// Backup messages to one that asks are not sent more often.
 const ANSWER: Duration = Duration::from_millis(50);
+/// For [`RibClient::sync`].
+const SYNC: u64 = 1 << 32;
 const DEBUGS: [&str; 3] = ["session", "state", "hosts"];
 
 pub enum Input {
@@ -73,36 +78,49 @@ impl Drop for Client {
 }
 
 /// A TCP connection.
-struct Conn {
-    token: u64,
-    sock: Sock,
-    peer: IpAddr,
+pub(crate) struct Conn {
+    pub token: u64,
+    pub sock: Sock,
+    pub peer: IpAddr,
     /// We have begun it.
-    ours: bool,
-    connected: bool,
-    since: Instant,
+    pub ours: bool,
+    pub connected: bool,
+    pub since: Instant,
     /// What we say first.
-    hello: Hello,
-    input: Vec<u8>,
-    output: Vec<u8>,
-    lanes: Option<(Lane, Lane)>,
+    pub hello: Hello,
+    pub input: Vec<u8>,
+    pub output: Vec<u8>,
+    pub lanes: Option<(Lane, Lane)>,
+}
+
+impl Conn {
+    /// Write what is possible.
+    pub fn flush(&mut self) -> io::Result<()> {
+        while self.connected && !self.output.is_empty() {
+            match self.sock.write(&self.output)? {
+                0 => break,
+                n => drop(self.output.drain(..n)),
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Sockets on the interface to the other router, by IPv6 or not.
 #[derive(Default)]
-struct Link {
-    ifindex: u32,
-    listen: [Option<(u64, Sock)>; 2],
-    find: [Option<(u64, Sock)>; 2],
+pub(crate) struct Link {
+    pub ifindex: u32,
+    pub listen: [Option<(u64, Sock)>; 2],
+    pub find: [Option<(u64, Sock)>; 2],
 }
 
-struct Backup {
-    token: u64,
-    sock: Sock,
-    conf: crate::config::Backup,
-    seq: u32,
-    sent: VecDeque<(u32, Instant)>,
-    heard: (u64, u32),
+pub(crate) struct Backup {
+    pub token: u64,
+    pub sock: Sock,
+    pub conf: crate::config::Backup,
+    pub seq: u32,
+    pub sent: VecDeque<At<u32>>,
+    pub heard: (u64, u32),
 }
 
 pub struct Manager {
@@ -110,16 +128,16 @@ pub struct Manager {
     pub engine: Engine,
     ifaces: Ifaces,
     rib: Arc<dyn RibClient>,
-    link: Link,
-    backup: Option<Backup>,
-    session: Option<Conn>,
+    pub(crate) link: Link,
+    pub(crate) backup: Option<Backup>,
+    pub(crate) session: Option<Conn>,
     /// Those that have not said who they are.
-    strangers: Vec<Conn>,
-    /// Where the other router was found, and when.
-    found: Option<(IpAddr, Mac, Instant)>,
+    pub(crate) strangers: Vec<Conn>,
+    /// Where the other router was found.
+    pub(crate) found: Option<At<(IpAddr, Mac)>>,
     /// The other router begins sessions, so we wait until then.
-    patient_until: Option<Instant>,
-    beat_at: Instant,
+    pub(crate) patient_until: Option<Instant>,
+    pub(crate) beat_at: Instant,
     /// The last connection that has failed, and why.
     pub trouble: Option<String>,
     clients: BTreeMap<u64, (bool, EventSink)>,
@@ -127,6 +145,13 @@ pub struct Manager {
     next: u64,
     rng: Rng,
     file: PathBuf,
+    /// Another process goes on, or has done so until just now. Then the RIB may not have told
+    /// all that it knew.
+    pub(crate) waits: Option<Known>,
+    /// What it has sent since it was asked to stop.
+    pub(crate) follows: Option<UnixStream>,
+    /// This one is to stop.
+    progress: Option<Progress>,
 }
 
 const fn c(s: Section, syntax: &'static str, help: &'static str) -> Command {
@@ -161,7 +186,7 @@ const COMMANDS: &[Command] = {
 };
 
 impl Manager {
-    fn token(&mut self) -> u64 {
+    pub(crate) fn token(&mut self) -> u64 {
         self.next += 1;
         self.next
     }
@@ -172,7 +197,7 @@ impl Manager {
         self.conf.pair.as_ref()?.talk_over(&self.ifaces)
     }
     pub fn peer_address(&self) -> Option<IpAddr> {
-        self.session.as_ref().map(|s| s.peer).or(self.conf.pair.as_ref()?.peer_address).or(self.found.map(|f| f.0))
+        self.session.as_ref().map(|s| s.peer).or(self.conf.pair.as_ref()?.peer_address).or(self.found.map(|f| f.1 .0))
     }
     /// Why there cannot be a session.
     pub fn obstacle(&self) -> Option<String> {
@@ -198,6 +223,9 @@ impl Manager {
 
     /// Follow interfaces and configuration.
     fn sync(&mut self, now: Instant) {
+        if self.waits.is_some() {
+            return;
+        }
         let over = self.over().cloned();
         let id: Option<Mac> = over.as_ref().and_then(|i| i.mac.clone().try_into().ok());
         // An address of its own identifies a router, also while the interface is gone for a moment.
@@ -256,7 +284,7 @@ impl Manager {
         }
     }
 
-    fn password(&self) -> Option<String> {
+    pub(crate) fn password(&self) -> Option<String> {
         self.conf.pair.as_ref()?.password.clone()
     }
 
@@ -275,7 +303,7 @@ impl Manager {
             return;
         }
         let me = self.engine.hello(Way::Session).map(|h| h.id);
-        let found = self.found.filter(|f| now < f.2 + 5 * p.keepalive && me.is_some_and(|m| m < f.1)).map(|f| f.0);
+        let found = self.found.filter(|f| now < f.0 + 5 * p.keepalive && me.is_some_and(|m| m < f.1 .1)).map(|f| f.1 .0);
         if let Some(to) = p.peer_address.or(found) {
             self.dial(to, now);
         }
@@ -299,7 +327,7 @@ impl Manager {
         let (h, password) = (self.engine.hello(Way::Backup), self.password());
         let (Some(b), Some(h)) = (&mut self.backup, h) else { return };
         b.seq = b.seq.wrapping_add(1);
-        b.sent.push_back((b.seq, now));
+        b.sent.push_back(At(now, b.seq));
         if b.sent.len() > 64 {
             b.sent.pop_front();
         }
@@ -328,8 +356,8 @@ impl Manager {
             self.engine.stats.backup_received += 1;
             b.heard = (h.instance, h.seq);
             // Only what answers something recent proves that the other router lives.
-            let since = b.sent.iter().find(|s| h.echo == (self.engine.instance, s.0)).map(|s| s.1);
-            let idle = b.sent.back().is_none_or(|s| now >= s.1 + ANSWER);
+            let since = b.sent.iter().find(|s| h.echo == (self.engine.instance, s.1)).map(|s| s.0);
+            let idle = b.sent.back().is_none_or(|s| now >= s.0 + ANSWER);
             if let Some(at) = since {
                 self.engine.backup_heard(h, at);
             }
@@ -353,9 +381,9 @@ impl Manager {
             let Some(h) = self.checked(h, now).filter(|h| h.way == Way::Discovery) else { continue };
             // The first address stays while it is heard, or the two families would alternate.
             let from = m.src.ip();
-            if self.found.is_none_or(|f| f.0 == from || f.1 != h.id || now > f.2 + 5 * self.interval()) {
-                let new = self.found.is_none_or(|f| f.0 != from);
-                self.found = Some((from, h.id, now));
+            if self.found.is_none_or(|f| f.1 .0 == from || f.1 .1 != h.id || now > f.0 + 5 * self.interval()) {
+                let new = self.found.is_none_or(|f| f.1 .0 != from);
+                self.found = Some(At(now, (from, h.id)));
                 if new {
                     if self.debugs("session") {
                         debug!("found {from}");
@@ -481,7 +509,7 @@ impl Manager {
             c.sock.take_error()?;
             c.connected = true;
         }
-        Self::flush(c)?;
+        c.flush()?;
         let mut buf = [0; 16384];
         // Bounded, so that others get their turn.
         for _ in 0..64 {
@@ -492,16 +520,6 @@ impl Manager {
             }
             if c.lanes.is_none() && c.input.len() >= HELLO {
                 break;
-            }
-        }
-        Ok(())
-    }
-
-    fn flush(c: &mut Conn) -> io::Result<()> {
-        while c.connected && !c.output.is_empty() {
-            match c.sock.write(&c.output)? {
-                0 => break,
-                n => drop(c.output.drain(..n)),
             }
         }
         Ok(())
@@ -526,7 +544,7 @@ impl Manager {
 
     fn end_session(&mut self, why: &str, now: Instant) {
         if let Some(mut c) = self.session.take() {
-            let _ = Self::flush(&mut c);
+            let _ = c.flush();
         }
         self.engine.closed(why, now);
         // The other router may begin again, or not.
@@ -585,7 +603,7 @@ impl Manager {
             let lane = &mut c.lanes.as_mut().expect("in a session").0;
             all.iter().for_each(|m| lane.put(m, &mut c.output));
         }
-        if let Some(e) = self.session.as_mut().and_then(|c| Self::flush(c).err()) {
+        if let Some(e) = self.session.as_mut().and_then(|c| c.flush().err()) {
             self.end_session(&e.to_string(), now);
             self.act(now);
         }
@@ -593,6 +611,49 @@ impl Manager {
 
     fn tell_pim(&mut self, v6: bool, e: Event) {
         self.clients.values_mut().filter(|c| c.0 == v6).for_each(|c| (c.1)(e.clone()));
+    }
+
+    /// Of this router.
+    fn addresses(&mut self, now: Instant) {
+        let mut all: Vec<IpAddr> = self.ifaces.ifs.values().flat_map(|i| &i.addrs).map(|a| a.addr).filter(|a| !a.is_loopback()).collect();
+        all.sort_unstable();
+        all.dedup();
+        all.truncate(MAX_ADDRESSES);
+        self.engine.addresses(all, now);
+    }
+
+    /// The RIB has told at least as much as the process before this one knew.
+    fn informed(&mut self, now: Instant) {
+        let Some(k) = self.waits.take() else { return };
+        self.apply(now);
+        self.addresses(now);
+        self.engine.catch_up(k, now);
+        self.act(now);
+    }
+
+    pub(crate) fn with(rib: Arc<dyn RibClient>, rng: Rng, engine: Engine, file: PathBuf, waits: bool, now: Instant) -> Manager {
+        Manager {
+            conf: Config::default(),
+            engine,
+            ifaces: Ifaces::default(),
+            rib,
+            link: Link::default(),
+            backup: None,
+            session: None,
+            strangers: vec![],
+            found: None,
+            patient_until: None,
+            beat_at: now,
+            trouble: None,
+            clients: BTreeMap::new(),
+            debug: BTreeSet::new(),
+            next: 0,
+            rng,
+            file,
+            waits: waits.then(Known::default),
+            follows: None,
+            progress: None,
+        }
     }
 }
 
@@ -631,36 +692,21 @@ impl Protocol for Manager {
         let file = ctx.state_dir().join("mlag-tunnels.json");
         let own = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let first = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        Ok(Manager {
-            conf: Config::default(),
-            engine: Engine::new(rng.u64(), first, ctx.restarted(), own, now),
-            ifaces: Ifaces::default(),
-            rib,
-            link: Link::default(),
-            backup: None,
-            session: None,
-            strangers: vec![],
-            found: None,
-            patient_until: None,
-            beat_at: now,
-            trouble: None,
-            clients: BTreeMap::new(),
-            debug: BTreeSet::new(),
-            next: 0,
-            rng,
-            file,
-        })
+        let engine = Engine::new(rng.u64(), first, ctx.restarted(), own, now);
+        Ok(Manager::with(rib.into(), rng, engine, file, ctx.takes_over(), now))
     }
 
     fn rib(&mut self, ev: RibEvent, now: Instant) {
         self.ifaces.update(&ev);
+        if ev == RibEvent::Synced(SYNC) {
+            return self.informed(now);
+        }
+        if let Some(k) = &mut self.waits {
+            return k.hear(ev, now);
+        }
         match ev {
             RibEvent::Interface(_) | RibEvent::InterfaceGone { .. } | RibEvent::Vrf(_) | RibEvent::VrfGone { .. } => {
-                let mut all: Vec<IpAddr> = self.ifaces.ifs.values().flat_map(|i| &i.addrs).map(|a| a.addr).filter(|a| !a.is_loopback()).collect();
-                all.sort_unstable();
-                all.dedup();
-                all.truncate(MAX_ADDRESSES);
-                self.engine.addresses(all, now);
+                self.addresses(now);
                 self.sync(now);
                 // It may be possible to talk now.
                 if self.session.is_none() {
@@ -771,6 +817,9 @@ impl Protocol for Manager {
     }
 
     fn apply(&mut self, now: Instant) {
+        if self.waits.is_some() {
+            return;
+        }
         let old = self.engine.conf.pair.clone();
         let talk = |p: &Option<crate::config::Pair>| p.as_ref().map(|p| (p.peer_link.clone(), p.peer_interface.clone(), p.peer_address, p.password.clone(), p.system_mac));
         let changed = talk(&old) != talk(&self.conf.pair) && old.is_some();
@@ -820,6 +869,44 @@ impl Protocol for Manager {
                 show::show(self, w, json, now)
             }
             _ => Err(CmdError::Unknown),
+        }
+    }
+
+    const HANDOVER: u32 = 1;
+    /// Routers give up others that are silent for less than a second at worst. The old process
+    /// goes on with signs of life in sessions, but not with what is said over the backup address.
+    const HANDOVER_LIMIT: Duration = Duration::from_secs(2);
+
+    fn rib_client(&self) -> Option<&dyn RibClient> {
+        Some(&*self.rib)
+    }
+    fn export(&mut self, to: &mut ToNext, now: Instant) -> Result<(), String> {
+        self.progress = write(to, self, now).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    fn overlap(&mut self, now: Instant) {
+        let every = self.interval();
+        let (Some(p), Some(c)) = (&mut self.progress, &mut self.session) else { return };
+        if p.go_on(c, every, now).is_err() {
+            // Whoever goes on will notice.
+            self.progress = None;
+        }
+    }
+    fn overlap_deadline(&self) -> Option<Instant> {
+        self.progress.as_ref().map(Progress::deadline)
+    }
+    fn resume(&mut self, _now: Instant) {
+        self.progress = None;
+    }
+    fn adopt(&mut self, from: &mut In, _now: Instant) -> Result<(), String> {
+        read(from, self).map_err(|e| e.to_string())
+    }
+    fn go(&mut self, now: Instant) {
+        if let (Some(f), Some(c)) = (self.follows.take(), &mut self.session) {
+            follow(f, c);
+        }
+        if self.rib.sync(SYNC).is_err() {
+            self.informed(now);
         }
     }
 

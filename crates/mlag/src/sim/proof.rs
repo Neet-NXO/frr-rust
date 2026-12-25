@@ -18,8 +18,8 @@
 //! The rest is about who says that a bond is quiet or shared, and when: the real [`Engine`],
 //! twice, in [`Net`]. Time goes in steps, as long as the interval between signs of life. In
 //! each step at most one thing happens ([`Event`]): something breaks or is repaired, a process
-//! or a router ends or starts, or the kernel, a message or the session is late, any number of
-//! times in a row.
+//! or a router ends or starts, another process takes the place of one that goes on until then,
+//! or the kernel, a message or the session is late, any number of times in a row.
 //!
 //! What a pair does next depends only on its [`state`]: ages matter up to a limit, and counters
 //! only in comparison to each other. So there are finitely many, and [`explore`] goes on until
@@ -73,13 +73,15 @@ enum Event {
     LateKernel(usize),
     LateLine(usize),
     LateSession,
+    /// Another process takes the place of this one, which costs a step. See [`Late`].
+    Replace(usize),
 }
 use Event::*;
 
-const ALL: [Event; 14] = [Nothing, Link, Backup, Cable(0), Cable(1), Process(0), Process(1), Power(0), Power(1), LateKernel(0), LateKernel(1), LateLine(0), LateLine(1), LateSession];
+const ALL: [Event; 16] = [Nothing, Link, Backup, Cable(0), Cable(1), Process(0), Process(1), Power(0), Power(1), LateKernel(0), LateKernel(1), LateLine(0), LateLine(1), LateSession, Replace(0), Replace(1)];
 
 const LINKS: &[Event] = &[Nothing, Link, Backup, Cable(0), Cable(1), LateKernel(0), LateKernel(1), LateLine(0), LateLine(1), LateSession];
-const PROCESSES: &[Event] = &[Nothing, Process(0), Process(1), Cable(0), Cable(1)];
+const PROCESSES: &[Event] = &[Nothing, Process(0), Process(1), Replace(0), Replace(1), Cable(0), Cable(1)];
 const ROUTERS: &[Event] = &[Nothing, Power(0), Power(1), Link, Backup];
 
 /// The next state, or none if this cannot happen now.
@@ -102,6 +104,9 @@ fn after(n: &Net, e: Event) -> Option<Net> {
         LateKernel(i) if n.r[i].next.is_some() => n.late.kernel[i] = true,
         LateLine(i) if !n.r[i].line.is_empty() || n.r[i].e.session.is_some() => n.late.line[i] = true,
         LateSession if n.r.iter().all(|r| r.e.session.is_none()) => n.late.session = true,
+        // Once in a row: that takes far less than the hold time.
+        Replace(i) if n.r[i].alive && !n.r[i].paused => n.late.replaced[i] = true,
+        Replace(_) => return None,
         LateKernel(_) | LateLine(_) | LateSession => return None,
     }
     n.step();
@@ -119,10 +124,14 @@ fn write(n: &Net, h: &mut impl Hasher) {
     let age = |t: Instant| (n.now.saturating_duration_since(t).as_nanos() / DT.as_nanos()).min(OLD);
     (n.link, n.backup, n.contact).hash(h);
     for (i, r) in n.r.iter().enumerate() {
-        (r.alive, r.cable, r.up).hash(h);
+        (r.alive, r.cable, r.up, r.paused).hash(h);
         r.setup.as_ref().map(|s| (s.ask, s.system, s.bonds.iter().map(flags).collect::<Vec<_>>())).hash(h);
         r.next.is_some().hash(h);
         if let Some(s) = &r.next {
+            r.e.state_of(s, h);
+        }
+        r.applied.is_some().hash(h);
+        if let Some(s) = &r.applied {
             r.e.state_of(s, h);
         }
         if r.alive {

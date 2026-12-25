@@ -1,6 +1,7 @@
 //! `show mlag ...`
 
 use crate::config::show_mac;
+use crate::handover::At;
 use crate::engine::{ranges, Conflict, Verdict};
 use crate::manager::Manager;
 use mlag_api::Role;
@@ -85,7 +86,7 @@ fn pair(m: &Manager, now: Instant) -> String {
     putln!(o, "  Peer link: {} {}{}", p.peer_link.as_deref().unwrap_or("-"), if link.is_some_and(|l| l.up) { "up" } else { "down" }, m.over().map_or(String::new(), |i| format!(", session over {}", i.name)));
     match (&p.backup, &e.backup) {
         (None, _) => o += "  Backup: not configured\n",
-        (Some(b), Some((at, _))) if now < *at + p.hold => putln!(o, "  Backup: {} answers", b.addr),
+        (Some(b), Some(At(at, _))) if now < *at + p.hold => putln!(o, "  Backup: {} answers", b.addr),
         (Some(b), _) => putln!(o, "  Backup: {} does not answer", b.addr),
     }
     putln!(o, "  System MAC: {}, priority {}", mac(p.system_mac), p.system_priority);

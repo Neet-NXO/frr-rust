@@ -1261,7 +1261,7 @@ impl Server {
             self.evpn_subscribe(id);
         }
         if mlag {
-            self.mlag_subscribe();
+            self.mlag_subscribe(id);
         }
         if locators {
             self.locators_subscribe(id);
