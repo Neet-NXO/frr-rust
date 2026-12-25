@@ -27,6 +27,8 @@ struct State {
     level: Option<Level>,
     /// To end those from other processes.
     streams: Vec<UnixStream>,
+    /// How often they were started.
+    round: u64,
     /// Ours.
     own: Option<u64>,
 }
@@ -70,6 +72,7 @@ impl Monitors {
         }
         let (id, rx) = logging::follow(level, false);
         g.own = Some(id);
+        g.round += 1;
         drop(g);
         let me = self.clone();
         let _ = std::thread::Builder::new().name("monitor".into()).spawn(move || rx.into_iter().for_each(|(m, l)| me.deliver(&m, &l)));
@@ -77,16 +80,24 @@ impl Monitors {
     }
 
     /// A process is there. If somebody watches, it has to know. `new`: it has only just
-    /// started, and may have said something already.
+    /// started, and may have said something already. From the return on nothing is missed.
     pub fn attach(self: &Arc<Self>, name: &'static str, r: &Remote, new: bool) {
-        let mut g = lock(&self.0);
-        let Some(level) = g.level else { return };
+        let g = lock(&self.0);
+        let (Some(level), round) = (g.level, g.round) else { return };
+        // It may take a while to answer, and others go on.
+        drop(g);
         let Ok((s, end)) = r.monitor(level, new).and_then(|s| Ok((s.try_clone()?, s))) else { return };
+        let mut g = lock(&self.0);
+        if g.level.is_none() || g.round != round {
+            // Changed meanwhile.
+            return;
+        }
         g.streams.push(end);
         drop(g);
         let me = self.clone();
         let _ = std::thread::Builder::new().name(format!("{name}-monitor")).spawn(move || {
-            BufReader::new(s).lines().map_while(Result::ok).for_each(|l| me.deliver(name, &l));
+            // They begin with the time; for the dot see `Remote::monitor`.
+            BufReader::new(s).lines().map_while(Result::ok).for_each(|l| me.deliver(name, l.trim_start_matches('.')));
         });
     }
 
@@ -121,6 +132,8 @@ impl State {
 pub fn feed(s: &mut UnixStream, level: Level, all: bool) {
     let (id, rx) = logging::follow(level, all);
     let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+    // See `Remote::monitor`.
+    let _ = s.write_all(b".");
     loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok((_, l)) => {
