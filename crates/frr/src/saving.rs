@@ -497,12 +497,18 @@ impl Host {
         Ok(errors)
     }
 
-    /// The end is near: save what is still to be saved, and nothing after that.
+    /// The end is near: save what is still to be saved. Nobody changes anything after that.
     pub fn finish(&self) {
+        if lock(&self.saver.s).end {
+            return;
+        }
         let end = Instant::now() + END;
         while Instant::now() < end {
             if let Some(c) = self.try_committing() {
                 self.save(&c);
+                // Never released. What would come now, or be taken back now, is neither saved
+                // nor known to the next process.
+                std::mem::forget(c);
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));

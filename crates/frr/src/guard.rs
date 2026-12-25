@@ -127,6 +127,8 @@ struct Work {
     check: Option<Check>,
     /// When the management has last said something about the upgrade.
     heard: Instant,
+    /// The management is to read the configuration file.
+    reload: bool,
 }
 
 pub enum Listen {
@@ -277,7 +279,7 @@ impl Guard {
         }
         let procs = self.processes(|_| None)?;
         let control = server::bind(&self.socket(CONTROL), false)?;
-        Ok(Work { locks, control, procs, report: None, previous: None, check: None, heard: Instant::now() })
+        Ok(Work { locks, control, procs, report: None, previous: None, check: None, heard: Instant::now(), reload: false })
     }
 
     // ---- becoming another program ----
@@ -352,7 +354,7 @@ impl Guard {
             Err(why) => report.back = why.into(),
         }
         info!("going on as version {}", self.version());
-        let mut w = Work { locks, control, procs, report: Some(report), previous, check: None, heard: Instant::now() };
+        let mut w = Work { locks, control, procs, report: Some(report), previous, check: None, heard: Instant::now(), reload: false };
         // The management replaces the others when it starts.
         let more = !self.plan(&w).is_empty();
         match w.procs.iter_mut().find(|p| p.name == MGMT) {
@@ -603,6 +605,11 @@ impl Guard {
                     }
                 }
             }
+            // The one that is about to end does it no more, but the next one does.
+            if let Some(pid) = w.procs.iter().find(|p| p.name == MGMT && p.end_by.is_none()).and_then(|p| p.pid).filter(|_| w.reload) {
+                kill(pid, Signal::SIGHUP);
+                w.reload = false;
+            }
             notify("WATCHDOG=1");
             for p in w.procs.iter_mut().filter(|p| p.end_by.is_some_and(|t| t <= Instant::now())) {
                 warn!("{} does not end; killing it", p.name);
@@ -612,15 +619,10 @@ impl Guard {
             self.watch(w);
             let next = w.procs.iter().flat_map(|p| [p.start_at, p.end_by]).chain([w.check.as_ref().map(|c| c.by)]).flatten().min();
             wait_for_signal(&w.control, next.map_or(TICK, |t| t.saturating_duration_since(Instant::now()).min(TICK)));
-            let tell = |s: Signal, only: Option<&str>| {
-                for p in w.procs.iter().filter(|p| only.is_none_or(|n| n == p.name)) {
-                    p.pid.into_iter().chain(p.successor).for_each(|p| kill(p, s));
-                }
-            };
             match next_signal(Some(Duration::ZERO)) {
                 Some(Signal::SIGTERM) => return,
-                Some(Signal::SIGHUP) => tell(Signal::SIGHUP, Some(MGMT)),
-                Some(Signal::SIGUSR1) => tell(Signal::SIGUSR1, None),
+                Some(Signal::SIGHUP) => w.reload = true,
+                Some(Signal::SIGUSR1) => w.procs.iter().flat_map(|p| [p.pid, p.successor]).flatten().for_each(|p| kill(p, Signal::SIGUSR1)),
                 Some(Signal::SIGUSR2) => self.choose(&mut w.procs),
                 _ => {}
             }

@@ -13,6 +13,7 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use lexopt::prelude::*;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// The process that speaks NETCONF and gRPC.
@@ -315,6 +316,8 @@ fn run_management(a: &Args, all: Vec<Box<dyn Module>>, env: Env) -> Result<(), S
     // The start can take long, and the main process may want to stop meanwhile.
     let (tx, rx) = std::sync::mpsc::channel();
     let run_dir = a.run_dir.clone();
+    // To be done as soon as there is a host.
+    static RELOAD: AtomicBool = AtomicBool::new(false);
     std::thread::Builder::new()
         .name("start".into())
         .spawn(move || {
@@ -329,6 +332,9 @@ fn run_management(a: &Args, all: Vec<Box<dyn Module>>, env: Env) -> Result<(), S
             }
             let host = r.as_ref().ok().cloned();
             let _ = tx.send(r);
+            if RELOAD.load(Ordering::Acquire) {
+                guard::kill(std::process::id() as i32, Signal::SIGHUP);
+            }
             match host {
                 Some(h) => upgrade::go_on(&h, &run_dir),
                 None => guard::kill(std::process::id() as i32, Signal::SIGTERM),
@@ -339,10 +345,10 @@ fn run_management(a: &Args, all: Vec<Box<dyn Module>>, env: Env) -> Result<(), S
     loop {
         match guard::next_signal(None) {
             Some(Signal::SIGHUP) => {
+                RELOAD.store(true, Ordering::Release);
                 if host.is_none() {
                     host = rx.try_recv().ok().and_then(Result::ok);
                 }
-                // Not started yet: the file is only just being read.
                 let Some(h) = &host else { continue };
                 match h.reload(0) {
                     Ok(errors) => {

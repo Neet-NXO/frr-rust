@@ -1479,6 +1479,52 @@ fn death_during_a_handover() {
     t.end();
 }
 
+/// What happens to the configuration in the moment when the management is another one.
+fn changes_during_an_upgrade() {
+    let t = Test::new("up-change", CONF);
+    let new = [version(&t, "v1", ""), version(&t, "v2", "")];
+    let file = || std::fs::read_to_string(t.dir.join("frr.conf")).unwrap();
+    let is_done = || {
+        let s = t.run("show upgrade");
+        s.contains(" runs now instead of ")
+    };
+    // What has been accepted is in the file as well.
+    for (i, new) in new.iter().cycle().take(4).enumerate() {
+        std::thread::scope(|s| {
+            for k in 0..4 {
+                let mut u = BufReader::new(UnixStream::connect(t.dir.join("v.sock")).unwrap());
+                s.spawn(move || {
+                    let mut say = |l: String| {
+                        let _ = u.get_mut().write_all(format!("{l}\n").as_bytes());
+                        let mut a = String::new();
+                        while u.read_line(&mut a).is_ok_and(|n| n > 0) && !a.contains('\0') {}
+                        a.contains('\0')
+                    };
+                    // Until the connection is lost.
+                    if say("conf t".into()) && say("bfd".into()) {
+                        let _ = (0..).find(|n| !say(format!("aa x{i}-{k}-{n}")));
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(150 + 40 * i as u64));
+            assert_eq!(upgrade(&t, new, &[]).0, Some(0), "{}", t.log());
+        });
+        assert!(is_done());
+        let conf = sorted(&t.conf());
+        eventually("saved", || sorted(&file()) == conf);
+    }
+    // `systemctl reload` meanwhile.
+    for (i, new) in new.iter().cycle().take(8).enumerate() {
+        assert_eq!(upgrade(&t, new, &["--begin"]).0, Some(0));
+        std::thread::sleep(Duration::from_millis(25 * i as u64));
+        std::fs::write(t.dir.join("frr.conf"), CONF.replace("aa 1", &format!("aa r{i}"))).unwrap();
+        kill(t.p.id() as i32, libc::SIGHUP);
+        eventually("reload", || t.conf().contains(&format!(" aa r{i}\n")));
+        eventually("the end", is_done);
+    }
+    t.end();
+}
+
 /// In vtysh, which goes on with the new management.
 fn upgrade_from_vtysh() {
     let t = Test::new("up-vtysh", CONF);
@@ -1529,7 +1575,7 @@ fn main() -> ExitCode {
     if args.iter().any(|a| ["-f", "--child", "--codes", "upgrade"].contains(&a.as_str())) {
         return program();
     }
-    let all: [(&str, fn()); 24] = [
+    let all: [(&str, fn()); 25] = [
         ("processes_on_demand", processes_on_demand),
         ("protocols_die_alone", protocols_die_alone),
         ("configuration_goes_on_without_a_module", configuration_goes_on_without_a_module),
@@ -1554,6 +1600,7 @@ fn main() -> ExitCode {
         ("upgrade_after_crashes", upgrade_after_crashes),
         ("half_way", upgrade_that_stops_half_way),
         ("death_during_a_handover", death_during_a_handover),
+        ("changes_during_an_upgrade", changes_during_an_upgrade),
     ];
     let want: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
     let run: Vec<_> = all.into_iter().filter(|t| want.is_empty() || want.iter().any(|w| t.0.contains(w.as_str()))).map(|(n, f)| (n, std::thread::Builder::new().name(n.into()).spawn(f).unwrap())).collect();
