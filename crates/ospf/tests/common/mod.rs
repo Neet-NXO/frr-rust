@@ -2,11 +2,18 @@
 #![allow(dead_code)]
 
 use filter::Filters;
+use module_api::handover;
 use ospf::conf::{compile, SCHEMA};
-use ospf::engine::{all_dr, all_spf, Engine, NbrState, Out};
+use ospf::engine::{all_dr, all_spf, Engine, NbrState, Out, T};
+use ospf::handover::{Around, Import};
 use rib_api::*;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::io::{self, Read, Write};
 use std::net::IpAddr;
+use std::os::unix::net::UnixStream;
+
+/// The Unix time in milliseconds when that of the network is 0.
+const WALL: i64 = 1_700_000_000_000;
 
 #[derive(PartialEq, Eq)]
 struct Flight {
@@ -63,6 +70,11 @@ pub struct Net {
     n: u64,
     rng: igp::timer::Rng,
     pub sent: u64,
+    /// Replace all engines whenever something happens, as `handover.rs` wants it.
+    pub replacing: bool,
+    pub replaced: u64,
+    pub steps: u64,
+    pub every: u64,
 }
 
 pub fn info(ifindex: u32, name: &str, addrs: &[&str]) -> InterfaceInfo {
@@ -81,14 +93,22 @@ pub fn info(ifindex: u32, name: &str, addrs: &[&str]) -> InterfaceInfo {
     }
 }
 
+impl Drop for Net {
+    fn drop(&mut self) {
+        if self.replaced > 0 {
+            println!("replaced {} times of {}", self.replaced, self.steps);
+        }
+    }
+}
+
 impl Net {
     pub fn new(v3: bool) -> Net {
-        Net { v3, now: 100_000_000, nodes: vec![], links: vec![], flights: BinaryHeap::new(), n: 0, rng: igp::timer::Rng::new(99), sent: 0 }
+        Net { v3, now: 100_000_000, nodes: vec![], links: vec![], flights: BinaryHeap::new(), n: 0, rng: igp::timer::Rng::new(99), sent: 0, replacing: env!("CARGO_CRATE_NAME") == "handover", replaced: 0, steps: 0, every: std::env::var("EVERY").map_or(1, |e| e.parse().unwrap()) }
     }
 
     pub fn router(&mut self, conf: &str) -> usize {
         let i = self.nodes.len();
-        let mut e = Engine::new(self.v3, VrfId::DEFAULT, self.now, 1_700_000_000_000, 1000 + i as u64);
+        let mut e = Engine::new(self.v3, VrfId::DEFAULT, self.now, WALL, 1000 + i as u64);
         e.set_auto_rid(0x01010101 * (i as u32 + 1));
         self.nodes.push(Node {
             name: format!("r{}", i + 1), e, conf: String::new(), fib: BTreeMap::new(), links: BTreeMap::new(), groups: BTreeSet::new(), bfd: BTreeMap::new(), labels: BTreeMap::new(), traps: vec![], teds: BTreeMap::new(), api: Default::default(),
@@ -166,7 +186,7 @@ impl Net {
             old.stop();
             self.collect(i);
         }
-        let mut e = Engine::new(self.v3, VrfId::DEFAULT, now, 1_700_000_000_000, now);
+        let mut e = Engine::new(self.v3, VrfId::DEFAULT, now, WALL, now);
         std::mem::swap(&mut self.nodes[i].e, &mut e);
         self.nodes[i].groups.clear();
         self.run(away);
@@ -185,6 +205,42 @@ impl Net {
                 n.e.redistributed(vec![RedistributedRoute { prefix: p, proto, route: Some(a) }]);
             }
         }
+    }
+
+    /// Another engine takes the place of this one, as in an upgrade. Nobody may notice.
+    pub fn replace(&mut self, i: usize) {
+        while self.nodes[i].e.deadline().is_some_and(|d| d <= self.now) {
+            self.nodes[i].e.tick(self.now);
+            self.collect(i);
+        }
+        self.replaced += 1;
+        let n = &mut self.nodes[i];
+        n.e.now = self.now;
+        let old = &n.e;
+        let first = write(old).unwrap();
+        let around = Around {
+            links: n.links.clone(), auto_rid: old.auto_rid, now: self.now, wall: WALL, seed: self.replaced,
+            redist: old.redist.iter().flat_map(|(p, m)| m.iter().map(|(x, a)| RedistributedRoute { prefix: *p, proto: *x, route: Some(a.clone()) })).collect(),
+        };
+        let mut e = read(&first).unwrap().engine(old.conf.clone(), around).unwrap();
+        // It calculates at once what the old one would have calculated soon.
+        if !old.timers.active(T::Spf) {
+            let mut bfd: BTreeSet<IpAddr> = BTreeSet::new();
+            for o in std::mem::take(&mut e.out) {
+                match o {
+                    Out::Bfd { peer, conf: Some(_), .. } => drop(bfd.insert(peer)),
+                    o => panic!("r{}: {o:?}", i + 1),
+                }
+            }
+            assert_eq!(bfd, n.bfd.iter().filter(|x| *x.1).map(|x| *x.0).collect());
+            e.tick(self.now);
+            assert!(e.out.is_empty(), "r{}: {:?}", i + 1, e.out);
+            compare(&first, &write(&e).unwrap());
+        }
+        n.e = e;
+        self.collect(i);
+        self.nodes[i].e.tick(self.now);
+        self.collect(i);
     }
 
     fn collect(&mut self, i: usize) {
@@ -274,6 +330,10 @@ impl Net {
                     self.nodes[i].e.tick(self.now);
                 }
                 self.collect(i);
+                self.steps += 1;
+                if self.replacing && self.steps % self.every == 0 && !self.nodes[i].e.is_prepared() {
+                    self.replace(i);
+                }
             }
             let t = self.flights.peek().map(|f| f.at).into_iter().chain(self.nodes.iter().filter_map(|n| n.e.deadline())).min().unwrap_or(end + 1);
             if t > end {
@@ -374,6 +434,59 @@ impl Net {
                 assert!(x == y, "area {a}: r{} and r{} differ\n{x:x?}\n{y:x?}", w[0].0 + 1, w[1].0 + 1);
             }
         }
+    }
+}
+
+/// `f` writes, `g` reads. A connection keeps something, so there is mostly no need for a thread.
+fn connected<T, U>(large: bool, f: impl FnOnce(UnixStream) -> io::Result<T> + Send, g: impl FnOnce(UnixStream) -> io::Result<U>) -> io::Result<U>
+where
+    T: Send,
+{
+    let (a, b) = UnixStream::pair()?;
+    std::thread::scope(|s| {
+        let t = if large { Err(s.spawn(move || f(a).map(drop))) } else { Ok(f(a).map(drop)) };
+        let r = g(b);
+        t.unwrap_or_else(|t| t.join().unwrap()).and(r)
+    })
+}
+
+/// All that an engine gives to its successor.
+pub fn write(e: &Engine) -> io::Result<Vec<u8>> {
+    let lsas = e.as_db.len() + e.areas.values().map(|a| a.db.len()).sum::<usize>();
+    let f = |a| {
+        let mut o = handover::Out::new(a, 1)?;
+        e.export(&mut o)?;
+        o.finish()
+    };
+    connected(lsas > 200, f, |mut b| {
+        let mut all = vec![];
+        b.read_to_end(&mut all).map(|_| all)
+    })
+}
+
+pub fn records(all: &[u8]) -> io::Result<Vec<handover::Record>> {
+    connected(all.len() > 100_000, |mut a| a.write_all(all), |b| {
+        let mut i = handover::In::new(b)?;
+        std::iter::from_fn(|| i.next().transpose()).collect()
+    })
+}
+
+pub fn read(all: &[u8]) -> io::Result<Import> {
+    let r = records(all)?;
+    let mut i = Import::new(&r[0])?;
+    for r in &r[1..] {
+        assert!(i.read(r)?, "{}", r.kind());
+    }
+    Ok(i)
+}
+
+fn compare(a: &[u8], b: &[u8]) {
+    if a != b {
+        let all = |x| records(x).unwrap().iter().map(|r| format!("{} {}", r.kind(), r.get::<serde_json::Value>().map_or_else(|e| e.to_string(), |v| v.to_string()))).collect::<Vec<_>>();
+        for (x, y) in all(a).iter().zip(&all(b)) {
+            assert_eq!(x, y);
+        }
+        panic!("{} and {} bytes", a.len(), b.len());
     }
 }
 

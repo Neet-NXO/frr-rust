@@ -6,11 +6,12 @@ use igp::cfg::{after, dotted, num, Node, Schema, Tree};
 use igp::te::{affinity_map, AffinityMap, LinkParams};
 use igp::throttle::ThrottleConf;
 use rib_api::{Prefix, Proto};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum NetType {
     #[default]
     Broadcast,
@@ -334,6 +335,16 @@ impl Conf {
             filters: Arc::default(),
             affinity: AffinityMap::new(),
         }
+    }
+
+    /// Protocols whose routes are needed.
+    pub fn redist_protos(&self) -> BTreeSet<Proto> {
+        let mut s: BTreeSet<Proto> = self.redist.keys().copied().collect();
+        if self.default_info.as_ref().is_some_and(|d| !d.always) {
+            // Any default route but our own.
+            s.extend(Proto::ALL.iter().copied().filter(|p| !matches!(p, Proto::Ospf | Proto::Ospf6)));
+        }
+        s
     }
 
     pub fn area(&self, id: u32) -> AreaConf {

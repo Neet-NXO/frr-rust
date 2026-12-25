@@ -214,6 +214,6 @@ fn connections() {
                 }
             }
         }
-        assert!(l.send().is_empty());
+        assert!(l.send(net.now).is_empty());
     }
 }

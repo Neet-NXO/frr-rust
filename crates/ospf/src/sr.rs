@@ -8,6 +8,7 @@ use crate::spf::{Nh, Node, Route};
 use igp::sr::{operation, Blocks};
 use igp::wire::{be32, ip4, Wr};
 use rib_api::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -66,15 +67,18 @@ pub struct Path {
     pub out: Vec<Option<u32>>,
 }
 
-#[derive(Default)]
+#[derive(Serialize, Deserialize, Default)]
 pub struct Sr {
     pub blocks: Blocks,
     /// Handling of labels in the RIB.
+    #[serde(with = "igp::wire::rib")]
     pub labels: BTreeMap<u32, LabelAction>,
     /// By neighbour: without and with a backup.
     pub adj: BTreeMap<(IfId, NbrId), [Option<u32>; 2]>,
     /// Other routers.
+    #[serde(skip)]
     pub db: BTreeMap<u32, SrNode>,
+    #[serde(skip)]
     pub paths: BTreeMap<Prefix, Path>,
 }
 

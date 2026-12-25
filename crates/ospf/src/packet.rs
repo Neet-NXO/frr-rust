@@ -5,6 +5,7 @@ use crate::engine::*;
 use crate::lsa::*;
 use igp::auth::{apad, same, Algo};
 use igp::cksum::inet;
+use igp::timer::Ms;
 use igp::wire::{be16, be32, ip4, Rd, Wr};
 use std::net::IpAddr;
 
@@ -87,6 +88,18 @@ impl Engine {
         }
     }
 
+    /// Sequence numbers go by the clock, so that ours are greater than those of any process
+    /// before. Those of version 2 are of 32 bits, and may repeat (RFC 2328, D.3).
+    fn next_seq(&self) -> u64 {
+        self.seq_at(self.now).max(self.crypt_seq + self.v3 as u64)
+    }
+
+    /// Not less than any until then.
+    pub(crate) fn seq_at(&self, t: Ms) -> u64 {
+        let unix = self.wall.saturating_add_unsigned(t).max(0) as u64;
+        self.crypt_seq.max(if self.v3 { unix * 1000 } else { unix / 1000 })
+    }
+
     pub fn send(&mut self, i: IfId, kind: u8, body: &[u8], to: To) {
         let Some(f) = self.ifs.get(&i) else { return };
         if f.passive || f.state <= IfState::Loopback || self.rid == 0 {
@@ -114,7 +127,7 @@ impl Engine {
             p.p8(0);
             p.put(body);
             if let Auth::Crypto(id, a, k) = auth {
-                self.crypt_seq += 1;
+                self.crypt_seq = self.next_seq();
                 let mut t = vec![];
                 t.p16(1);
                 t.p16(16 + a.len() as u16);
@@ -133,7 +146,7 @@ impl Engine {
                 Auth::None => (0, [0; 8]),
                 Auth::Simple(k) => (1, *k),
                 Auth::Crypto(id, a, _) => {
-                    self.crypt_seq += 1;
+                    self.crypt_seq = self.next_seq();
                     let mut b = [0; 8];
                     b[2] = *id as u8;
                     b[3] = a.len() as u8;

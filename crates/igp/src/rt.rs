@@ -62,6 +62,7 @@ pub trait Engine: Send + 'static {
     /// to be dropped with it.
     fn release(&mut self) {}
     /// See [`module_api::Instance::adopt`]. Not called if the old process had nothing to do.
+    /// By now all events of the RIB have come that the old one had got before `export`.
     fn adopt(&mut self, _from: &mut In, _now: Ms) -> Result<(), String> {
         Err("it cannot take over the work of another process".into())
     }
@@ -153,11 +154,10 @@ impl<E: Engine> Handle<E> {
 
     // What `Instance` has of the same names.
 
-    pub fn sync(&self) {
+    /// False if the RIB takes too long.
+    pub fn sync(&self) -> bool {
         let (tx, rx) = channel();
-        if self.send(Msg::Sync(tx)).is_ok() && rx.recv_timeout(SYNC).is_err() {
-            module_api::warn!("the RIB takes long to answer");
-        }
+        self.send(Msg::Sync(tx)).is_err() || rx.recv_timeout(SYNC).is_ok()
     }
     pub fn export(&self, to: &mut Out) -> Result<(), String> {
         let (out, pieces) = to.detached();

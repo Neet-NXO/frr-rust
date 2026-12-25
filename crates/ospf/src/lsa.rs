@@ -5,6 +5,7 @@
 
 use igp::timer::Ms;
 use igp::wire::{be16, be32};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -62,7 +63,7 @@ pub mod v3 {
     pub const P_DN: u8 = 0x10;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LsaKey {
     pub kind: u16,
     pub id: u32,
@@ -70,7 +71,7 @@ pub struct LsaKey {
 }
 
 /// Where an LSA is known.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Scope {
     /// On one interface, by its number in the engine.
     Link(u32),

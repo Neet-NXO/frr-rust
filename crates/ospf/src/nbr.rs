@@ -4,7 +4,9 @@ use crate::conf::*;
 use crate::engine::*;
 use crate::lsa::*;
 use crate::packet::*;
+use igp::timer::Ms;
 use igp::wire::{Rd, Wr};
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 impl Engine {
@@ -108,6 +110,19 @@ impl Engine {
         }
         let at = self.now + self.rng.reduce(every, 5);
         self.timers.set(T::Hello(i), at);
+    }
+
+    /// Only the hellos that are due, and nothing else.
+    pub(crate) fn greet(&mut self, now: Ms) {
+        self.now = now;
+        while let Some((i, _)) = self.next_hello().filter(|h| h.1 <= now) {
+            self.timers.cancel(T::Hello(i));
+            self.hello_timer(i);
+        }
+    }
+
+    pub(crate) fn next_hello(&self) -> Option<(IfId, Ms)> {
+        self.timers.iter().find_map(|(t, at)| if let T::Hello(i) = t { Some((i, at)) } else { None })
     }
 
     /// Create the configured neighbors of a non-broadcast network.
@@ -565,6 +580,19 @@ impl Engine {
                 self.out.push(Out::Bfd { ifindex: f.ifindex, local: f.addr, peer: x.addr, conf: want });
             }
         }
+    }
+
+    /// All sessions that there are.
+    pub(crate) fn bfd_sessions(&self) -> Vec<Out> {
+        let mut all = BTreeMap::new();
+        for (k, q) in &self.quick {
+            let IpAddr::V4(local) = q.local else { continue };
+            all.insert(*k, (q.local, self.conf.if_params(&q.name, Some(local)).bfd));
+        }
+        for f in self.ifs.values() {
+            all.extend(f.nbrs.values().filter(|n| n.bfd).map(|n| ((f.ifindex, n.addr), (f.addr, f.params.bfd.clone()))));
+        }
+        all.into_iter().filter(|x| x.1 .1.is_some()).map(|((ifindex, peer), (local, conf))| Out::Bfd { ifindex, local, peer, conf }).collect()
     }
 
     // ---- BFD that goes on without a neighbor ----

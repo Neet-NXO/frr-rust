@@ -1,4 +1,7 @@
 //! One OSPF instance: its state, its timers and its interfaces.
+//!
+//! What can be serialized here goes to a new process of the program ([`crate::handover`]).
+//! The names are a format: another version reads them.
 
 use crate::conf::*;
 use crate::lsa::*;
@@ -7,7 +10,8 @@ use igp::throttle::Throttle;
 use igp::timer::{Ms, Rng, Timers};
 use igp::wire::ip4;
 use rib_api::{InterfaceInfo, Prefix, Proto, RedistributedRoute, RouteAttrs, RouteBatch, VrfId};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -39,7 +43,7 @@ pub enum Out {
     Api(crate::api::Event),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum T {
     Hello(IfId),
     Wait(IfId),
@@ -74,7 +78,7 @@ pub enum T {
     Ted,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IfState {
     Down,
     Loopback,
@@ -85,7 +89,7 @@ pub enum IfState {
     Dr,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NbrState {
     Down,
     Attempt,
@@ -97,6 +101,10 @@ pub enum NbrState {
     Full,
 }
 
+/// Why something has happened.
+pub type Reason = &'static str;
+
+#[derive(Serialize, Deserialize)]
 pub struct Nbr {
     pub rid: u32,
     pub addr: IpAddr,
@@ -119,7 +127,8 @@ pub struct Nbr {
     pub requests: BTreeMap<LsaKey, (i32, u16, u16)>,
     /// The last of those in the latest request packet.
     pub asked: Option<LsaKey>,
-    /// Sent and not yet acknowledged.
+    /// Sent and not yet acknowledged: as it is in the database.
+    #[serde(with = "crate::handover::keys")]
     pub rxmt: BTreeMap<DbKey, Arc<[u8]>>,
     pub crypt_seq: u64,
     pub changes: u32,
@@ -131,15 +140,18 @@ pub struct Nbr {
     pub last_change: Ms,
     pub bfd: bool,
     /// Configured (NBMA).
+    #[serde(skip)]
     pub conf: Option<NbrConf>,
     /// We help it restart: until then, and why.
     pub helper: Option<Helper>,
     /// Why we last stopped helping, or did not begin.
-    pub helped: Option<&'static str>,
-    pub refused: Option<&'static str>,
+    #[serde(deserialize_with = "crate::handover::reason")]
+    pub helped: Option<Reason>,
+    #[serde(deserialize_with = "crate::handover::reason")]
+    pub refused: Option<Reason>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
 pub struct Helper {
     pub until: Ms,
     /// In seconds: as asked for, and as granted.
@@ -166,7 +178,7 @@ impl Nbr {
 }
 
 /// What is known about a neighbor that BFD looks for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Quick {
     pub local: IpAddr,
     pub id: NbrId,
@@ -185,7 +197,7 @@ impl Quick {
 }
 
 /// Whether labels for the neighbor are awaited (RFC 5443).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LdpSync {
     Off,
     /// At most until then. In the meantime the link has the highest metric.
@@ -193,6 +205,7 @@ pub enum LdpSync {
     Done,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Iface {
     pub ifindex: u32,
     pub name: String,
@@ -204,18 +217,22 @@ pub struct Iface {
     pub plen: u8,
     pub peer: Option<Ipv4Addr>,
     /// Version 3: global prefixes.
+    #[serde(with = "igp::wire::rib")]
     pub prefixes: Vec<Prefix>,
     pub mtu: u32,
     pub cost: u32,
+    #[serde(skip)]
     pub params: IfParams,
     pub passive: bool,
     pub dr: u32,
     pub bdr: u32,
     pub nbrs: BTreeMap<NbrId, Nbr>,
     /// Link scope.
+    #[serde(skip)]
     pub db: Db,
     pub acks: Vec<[u8; HDR]>,
     /// To send when the current events are dealt with.
+    #[serde(skip)]
     pub flood: BTreeSet<DbKey>,
     /// Transit area and router id of the other end.
     pub vlink: Option<(u32, u32)>,
@@ -282,15 +299,19 @@ impl Iface {
     }
 }
 
-#[derive(Default)]
+#[derive(Serialize, Deserialize, Default)]
 pub struct Area {
+    #[serde(skip)]
     pub conf: AreaConf,
+    #[serde(skip)]
     pub db: Db,
     /// Virtual links pass through it.
     pub transit: bool,
     pub spf_runs: u32,
     /// Router or network LSAs have changed since the last calculation.
+    #[serde(skip)]
     pub topology: bool,
+    #[serde(skip)]
     pub spf: crate::spf::AreaSpf,
 }
 
@@ -307,7 +328,7 @@ pub struct Engine {
     pub wall: i64,
     pub links: BTreeMap<u32, InterfaceInfo>,
     pub ifs: BTreeMap<IfId, Iface>,
-    next_if: IfId,
+    pub(crate) next_if: IfId,
     pub areas: BTreeMap<u32, Area>,
     pub as_db: Db,
     pub timers: Timers<T>,
@@ -321,7 +342,7 @@ pub struct Engine {
     pub abr: bool,
     pub asbr: bool,
     /// Held back by the minimum interval.
-    pub pending: HashMap<DbKey, (u8, Vec<u8>)>,
+    pub pending: BTreeMap<DbKey, (u8, Vec<u8>)>,
     /// LSAs at their maximum age, to be removed when all neighbors know.
     pub aged: BTreeSet<DbKey>,
     pub routes: Routes,
@@ -337,7 +358,7 @@ pub struct Engine {
     pub restart: Option<crate::gr::Restart>,
     /// The neighbors know that we are about to go away.
     pub prepared: Option<crate::gr::Restart>,
-    pub last_helped: Option<&'static str>,
+    pub last_helped: Option<Reason>,
     /// Neighbors that are looked for with BFD, whether there or not (`ip ospf bfd quick`), by
     /// interface and address.
     pub quick: BTreeMap<(u32, IpAddr), Quick>,
@@ -355,7 +376,7 @@ pub struct Engine {
     pub(crate) ted_dirty: BTreeSet<u32>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Stats {
     pub spf_runs: u32,
     pub spf_last: Ms,
@@ -364,15 +385,17 @@ pub struct Stats {
     pub received: u32,
     pub rx: [u64; 5],
     pub tx: [u64; 5],
-    pub errors: BTreeMap<&'static str, u64>,
+    #[serde(deserialize_with = "crate::handover::counters")]
+    pub errors: BTreeMap<Reason, u64>,
 }
 
 /// Stable numbers for LSAs that have no natural identifier.
-#[derive(Default)]
+#[derive(Serialize, Deserialize, Default)]
 pub struct Ids {
-    map: HashMap<(u16, u32, Prefix), u32>,
+    #[serde(with = "igp::wire::rib")]
+    map: BTreeMap<(u16, u32, Prefix), u32>,
     /// By kind of LSA.
-    next: HashMap<u16, u32>,
+    next: BTreeMap<u16, u32>,
 }
 
 impl Ids {
@@ -421,12 +444,11 @@ impl Engine {
             dirty_ext: false,
             abr: false,
             asbr: false,
-            pending: HashMap::new(),
+            pending: BTreeMap::new(),
             aged: BTreeSet::new(),
             routes: Routes::default(),
             redist: BTreeMap::new(),
-            // Greater than whatever was used before a restart.
-            crypt_seq: ((wall + now as i64) / 1000) as u64,
+            crypt_seq: 0,
             started: now,
             stub_router: false,
             stopping: false,
@@ -468,7 +490,8 @@ impl Engine {
     }
 
     pub fn deadline(&self) -> Option<Ms> {
-        if self.dirty || self.dirty_ext || !self.out.is_empty() { Some(self.now) } else { self.timers.next() }
+        let now = self.dirty || self.dirty_ext || !self.out.is_empty() || self.ifs.values().any(|f| !f.flood.is_empty());
+        if now { Some(self.now) } else { self.timers.next() }
     }
 
     /// Advance the time, run what is due, and gather what is to be sent.
@@ -546,6 +569,8 @@ impl Engine {
             return;
         }
         let old = std::mem::replace(&mut self.conf, conf);
+        let c = &self.conf;
+        self.routes.again |= (c.distance, &c.distance_for, c.max_paths) != (old.distance, &old.distance_for, old.max_paths);
         self.update_rid();
         if self.conf.max_metric_startup.is_some() && old.max_metric_startup.is_none() && self.now < self.started + 1000 {
             self.stub_router = true;
@@ -997,7 +1022,7 @@ impl Engine {
     // ---- redistribution ----
 
     pub fn redistributed(&mut self, routes: Vec<RedistributedRoute>) {
-        let want = self.redist_protos();
+        let want = self.conf.redist_protos();
         for r in routes {
             if r.prefix.is_ipv6() != self.v3 {
                 continue;
@@ -1017,16 +1042,6 @@ impl Engine {
             }
         }
         self.dirty_ext = true;
-    }
-
-    /// Protocols whose routes are needed.
-    pub fn redist_protos(&self) -> BTreeSet<Proto> {
-        let mut s: BTreeSet<Proto> = self.conf.redist.keys().copied().collect();
-        if self.conf.default_info.as_ref().is_some_and(|d| !d.always) {
-            // Any default route but our own.
-            s.extend(Proto::ALL.iter().copied().filter(|p| !matches!(p, Proto::Ospf | Proto::Ospf6)));
-        }
-        s
     }
 
     pub fn clear_neighbors(&mut self, ifname: Option<&str>) {

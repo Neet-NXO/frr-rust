@@ -6,6 +6,7 @@ use crate::engine::*;
 use crate::lsa::*;
 use igp::graph::{Builder, Edge, Graph, Hop, NodeFlags, Spt, NONE};
 use rib_api::{NextHop, NextHopGroup, Prefix, RouteAttrs, RouteBatch};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -89,18 +90,27 @@ pub struct AreaSpf {
     pub routers: BTreeMap<u32, RouterPath>,
 }
 
-#[derive(Default)]
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct Routes {
+    #[serde(skip)]
     pub table: BTreeMap<Prefix, Route>,
+    #[serde(skip)]
     pub asbrs: BTreeMap<u32, RouterPath>,
     /// Active ranges of (area, prefix) with the cost to advertise.
+    #[serde(skip)]
     pub ranges: BTreeMap<(u32, Prefix), u32>,
-    /// Send everything to the RIB again.
+    /// Send everything to the RIB, which has nothing of it yet.
     pub force: bool,
+    /// Send everything to the RIB again: the settings have changed.
+    pub again: bool,
     /// Our own addresses: not in the RIB.
+    #[serde(skip)]
     pub local: BTreeSet<Prefix>,
+    #[serde(skip)]
     pub backups: crate::lfa::Protection,
     /// Neighbours that are gone, and the routes do not yet know.
+    #[serde(skip)]
     pub lost: BTreeSet<(IfId, u32)>,
 }
 
@@ -694,6 +704,7 @@ impl Engine {
         let old_backups = std::mem::replace(&mut self.routes.backups, new).routes;
         let lost = std::mem::take(&mut self.routes.lost);
         let force = std::mem::take(&mut self.routes.force);
+        let again = std::mem::take(&mut self.routes.again);
         // Keeps routing on the old paths until the restart is over.
         if self.restarting {
             self.routes.force = true;
@@ -702,25 +713,17 @@ impl Engine {
         for (p, r) in &mut self.routes.table {
             r.since = old.get(p).filter(|o| *o == r).map_or(Since(self.now), |o| o.since);
         }
-        let mut b = RouteBatch::new(self.vrf);
-        let mut attrs = HashMap::new();
         // The kernel has a route for each of its own addresses.
         let own: BTreeSet<Prefix> = self.links.values().flat_map(|l| &l.addrs).map(|a| Prefix::host(a.addr)).collect();
         let local = self.routes.table.iter().filter(|(p, r)| own.contains(p) && r.nhs.iter().all(|n| n.gw.is_none())).map(|(p, _)| *p).collect();
         let was_local = std::mem::replace(&mut self.routes.local, local);
         // What was found during a restart has not been handed on.
         let old: BTreeMap<Prefix, Route> = old.into_iter().filter(|(p, _)| !force && !was_local.contains(p)).collect();
-        for (p, r) in &self.routes.table {
-            if self.routes.local.contains(p) {
-                continue;
-            }
-            if !force && old.get(p) == Some(r) && old_backups.get(p) == self.routes.backups.routes.get(p) && !r.nhs.iter().any(|n| lost.contains(&(n.iface, n.rid))) && old_paths.get(p) == self.sr.paths.get(p) {
-                continue;
-            }
-            let a = self.attrs(p, r);
-            let h = *attrs.entry(a).or_insert_with_key(|a| b.attrs(a.clone()));
-            b.add(*p, h);
-        }
+        let same = |p: &Prefix, r: &Route| {
+            !force && !again && old.get(p) == Some(r) && old_backups.get(p) == self.routes.backups.routes.get(p)
+                && !r.nhs.iter().any(|n| lost.contains(&(n.iface, n.rid))) && old_paths.get(p) == self.sr.paths.get(p)
+        };
+        let mut b = self.batch(|p, r| !same(p, r));
         for p in old.keys().filter(|p| !self.routes.table.contains_key(p) || self.routes.local.contains(p)) {
             b.withdraw(*p);
         }
@@ -731,6 +734,19 @@ impl Engine {
             self.timers.set(T::Sweep, self.now);
         }
         self.sr_labels();
+    }
+}
+
+impl Engine {
+    /// Routes as the RIB gets them, without those that it is not told.
+    pub(crate) fn batch(&self, which: impl Fn(&Prefix, &Route) -> bool) -> RouteBatch {
+        let mut b = RouteBatch::new(self.vrf);
+        let mut attrs = HashMap::new();
+        for (p, r) in self.routes.table.iter().filter(|(p, r)| !self.routes.local.contains(p) && which(p, r)) {
+            let h = *attrs.entry(self.attrs(p, r)).or_insert_with_key(|a| b.attrs(a.clone()));
+            b.add(*p, h);
+        }
+        b
     }
 }
 
