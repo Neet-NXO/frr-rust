@@ -8,7 +8,7 @@
 frr-rust 是使用 Rust 编写的 Linux 路由协议套件。项目以 [FRRouting](https://frrouting.org)（FRR）10.7.1 为参照版本重新实现其功能，并沿用 `frr.conf` 配置语法和 `vtysh` 命令行。
 
 > [!IMPORTANT]
-> 本项目尚未发布正式版本，没有生产环境使用记录，也未经第三方安全审计。目前适用于实验环境和测试网络。
+> 本项目没有生产环境使用记录，也未经第三方安全审计。目前适用于实验环境和测试网络。
 
 ## 特性
 
@@ -44,9 +44,36 @@ FRR 不提供的功能见[与 FRR 的对比](#与-frr-的对比)，使用方法�
 - `nftables`，用于 Flowspec、EVPN 多归属、MLAG 以及策略路由中的报文改写。
 - 编译环境：Rust 1.100 或更高版本、C 编译器、CMake 和 PCRE2 开发文件。
 
-目前不提供预编译的软件包。
+### 预编译软件包
 
-### Debian 13
+```sh
+curl -fsSL https://raw.githubusercontent.com/neet-nxo/frr-rust/main/install.sh | sudo sh
+```
+
+[`install.sh`](install.sh) 识别系统、内核和已安装的 FRR，下载[最新版本](https://github.com/neet-nxo/frr-rust/releases/latest)的软件包，核对校验和后安装。升级时执行同一命令。如果系统中已有 FRR，脚本将其卸载并保留配置，详见[从 FRR 迁移](#从-frr-迁移)。
+
+| 系统 | 安装方式 |
+|---|---|
+| Debian 11 及以上、Ubuntu 20.04 及以上 | `install.sh`，或 `.deb` 文件 |
+| CentOS 7，RHEL 及其兼容发行版 8 至 10，Fedora | `install.sh`，或 `.rpm` 文件 |
+| Arch Linux | `install.sh`，或 `.pkg.tar.zst` 文件 |
+| openSUSE Leap 16 | `zypper install --allow-unsigned-rpm 文件.rpm` |
+| Alpine Linux | `apk add --allow-untrusted 文件.apk`，然后为每个使用 `vtysh` 的用户执行 `addgroup 用户名 frrvty` |
+| 其他使用 systemd 或 OpenRC 的发行版 | `.tar.gz` 压缩包中的 `install.sh` |
+
+软件包提供 x86_64 和 64 位 ARM 版本，未签名。`install.sh` 要求系统使用 systemd，并支持下列选项，用法如 `curl ... | sudo sh -s -- --check`：
+
+| 选项 | 功能 |
+|---|---|
+| `--check` | 报告当前的安装情况和将要执行的操作，不更改系统 |
+| `-y` | 替换 FRR 时不要求确认 |
+| `--rollback` | 重新安装被替换的 FRR，并恢复其配置 |
+| `--version X` | 安装指定版本，而非最新版本 |
+| `--from 位置` | 从指定目录或 URL 获取软件包和 `SHA256SUMS`，用于无法访问 GitHub 的系统 |
+
+安装完成后，`frr` 服务自动启动。软件包会将执行安装的用户加入 `frrvty` 组，该组成员可以使用 `vtysh` 并修改全部路由配置。如需授权其他用户，请执行 `sudo usermod -aG frrvty 用户名`。
+
+### 在 Debian 13 上编译
 
 Debian 13 自带的 Rust 版本过低，需使用 `rustup` 安装当前稳定版。`rustup` 会取代 `cargo` 和 `rustc` 软件包。
 
@@ -56,8 +83,6 @@ rustup update stable
 dpkg-buildpackage -b -us -uc
 sudo apt install ../frr-rust_*.deb
 ```
-
-安装完成后，`frr` 服务自动启动。软件包会将执行安装的用户加入 `frrvty` 组，该组成员可以使用 `vtysh` 并修改全部路由配置。如需授权其他用户，请执行 `sudo usermod -aG frrvty 用户名`。
 
 ### Docker
 
@@ -73,7 +98,7 @@ docker exec -it r1 vtysh
 docker build --target deb --output . .
 ```
 
-### 其他发行版
+### 在其他发行版上编译
 
 ```sh
 cargo build --release
@@ -306,12 +331,20 @@ Subsystem netconf /usr/bin/vtysh --netconf
 
 ## 从 FRR 迁移
 
-1. 备份 `/etc/frr/frr.conf`。
-2. 执行 `sudo frr -C -f /etc/frr/frr.conf` 检查现有配置。该命令列出不被接受的语句，不会改变系统状态。如需在安装软件包之前检查，请先编译程序，并以 `target/release/frr` 代替 `frr`。
-3. 查阅[默认行为的变化](docs/frr-differences.md#升级前请注意)。这些变化不会产生错误提示，其中需要特别注意的是，来自 eBGP 邻居的 Flowspec 规则默认须通过校验。
-4. 安装软件包。该软件包取代 Debian 的 `frr` 软件包，并使用现有的 `/etc/frr/frr.conf`。协议进程根据配置启动，不再使用 `/etc/frr/daemons`。
+1. 使用 `--check` 选项运行 `install.sh`。脚本列出不被接受的语句、对未定义的列表和 route-map 的引用，以及不会沿用的选项，不会更改系统。
 
-如需恢复使用 FRR，请执行 `sudo apt install frr` 并还原备份。经 frr-rust 修改的配置可能包含 FRR 无法识别的语句。
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/neet-nxo/frr-rust/main/install.sh | sudo sh -s -- --check
+   ```
+
+2. 查阅[默认行为的变化](docs/frr-differences.md#升级前请注意)。这些变化不会产生错误提示，其中需要特别注意的是，来自 eBGP 邻居的 Flowspec 规则默认须通过校验。
+3. 不带该选项运行 `install.sh`。脚本将 FRR 及其配置备份至 `/var/backups/frr-rust`，经确认后卸载 FRR 并安装 frr-rust。新程序无法启动时，自动恢复 FRR。
+
+配置保留在 `/etc/frr/frr.conf` 中。协议进程根据配置启动，不再使用 `/etc/frr/daemons`。脚本可识别通过发行版软件包、FRR 官方软件源和源码安装的 FRR。此后更新系统不会重新安装 FRR。
+
+在 Debian 和 Ubuntu 上，请使用脚本，而不要手工安装 `.deb` 文件。否则软件包管理器仍将 `/etc/frr/frr.conf` 视为 FRR 的文件，此后执行 `apt purge frr` 会将其删除。
+
+如需恢复使用 FRR，请使用 `--rollback` 选项运行 `install.sh`。该操作同时恢复替换之前的配置，此后的配置保存在备份目录中。经 frr-rust 修改的配置可能包含 FRR 无法识别的语句。
 
 服务停止后，路由和报文过滤器保留在内核中，下次启动时被替换；在各协议完成收敛之前，转发会中断（见[服务重启](#服务重启)）。升级服务和从 FRR 迁移时同样如此。卸载软件包后，不再需要的路由须手动删除，或通过重启系统清除。
 
@@ -367,7 +400,7 @@ systemd-networkd 默认删除由其他程序添加的路由。软件包安装的
 | Linux 内核以外的数据面（如 DPDK）以及分布式 BFD | 不支持 | 支持 |
 | FPM | netlink 格式 | netlink 和 Protocol Buffers 格式 |
 | 操作系统 | Linux | Linux、FreeBSD、OpenBSD |
-| 预编译软件包 | 无 | 有 |
+| 预编译软件包 | 有，未签名 | 有 |
 | 生产环境使用 | 无记录 | 已广泛使用 |
 
 从 FRR 源码中提取的 2119 种配置语句中，frr-rust 可识别 2069 种。不支持的语句会被拒绝，并返回错误信息。由于不支持 ZAPI，FRR 守护进程不能与 frr-rust 在同一系统中配合使用。

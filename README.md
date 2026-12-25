@@ -8,7 +8,7 @@ English | [简体中文](README.zh-CN.md)
 frr-rust is a routing protocol suite for Linux, written in Rust. It reimplements the functionality of [FRRouting](https://frrouting.org) (FRR), with FRR 10.7.1 as the reference version, and uses the same `frr.conf` configuration syntax and `vtysh` command line.
 
 > [!IMPORTANT]
-> No version has been released yet. The software has no record of production use and has not undergone a third-party security audit. It is currently suitable for laboratories and test networks.
+> The software has no record of production use and has not undergone a third-party security audit. It is currently suitable for laboratories and test networks.
 
 ## Features
 
@@ -44,9 +44,36 @@ The extent of support differs between protocols. Refer to the README of the resp
 - `nftables`, which is used for Flowspec, EVPN multihoming, MLAG and packet rewriting in policy routing.
 - For building: Rust 1.100 or later, a C compiler, CMake and the PCRE2 development files.
 
-Prebuilt packages are not available at present.
+### Prebuilt packages
 
-### Debian 13
+```sh
+curl -fsSL https://raw.githubusercontent.com/neet-nxo/frr-rust/main/install.sh | sudo sh
+```
+
+[`install.sh`](install.sh) determines the system, the kernel and an existing installation of FRR, downloads the package of the [latest release](https://github.com/neet-nxo/frr-rust/releases/latest), verifies its checksum and installs it. Run the same command to upgrade. If FRR is present, the script uninstalls it and keeps its configuration; see [Migrating from FRR](#migrating-from-frr).
+
+| Systems | Installation |
+|---|---|
+| Debian 11 or later, Ubuntu 20.04 or later | `install.sh`, or the `.deb` file |
+| CentOS 7, RHEL and compatible distributions 8 to 10, Fedora | `install.sh`, or the `.rpm` file |
+| Arch Linux | `install.sh`, or the `.pkg.tar.zst` file |
+| openSUSE Leap 16 | `zypper install --allow-unsigned-rpm FILE.rpm` |
+| Alpine Linux | `apk add --allow-untrusted FILE.apk`, then `addgroup USER frrvty` for each user of `vtysh` |
+| Other distributions with systemd or OpenRC | The `install.sh` in the `.tar.gz` archive |
+
+The packages are available for x86_64 and 64-bit ARM. They are not signed. `install.sh` requires systemd and accepts the following options, for example `curl ... | sudo sh -s -- --check`:
+
+| Option | Function |
+|---|---|
+| `--check` | Reports what is installed and what would be done, without changing the system |
+| `-y` | Replaces FRR without asking for confirmation |
+| `--rollback` | Reinstalls the FRR that was replaced, with its configuration |
+| `--version X` | Installs the given version instead of the latest one |
+| `--from PLACE` | Takes the packages and `SHA256SUMS` from a directory or URL, for systems without access to GitHub |
+
+The `frr` service starts after installation. The package adds the installing user to the `frrvty` group, whose members may run `vtysh` and change the entire routing configuration. To grant this access to another user, run `sudo usermod -aG frrvty USER`.
+
+### Building on Debian 13
 
 The Rust version included in Debian 13 is too old. Install the current stable version with `rustup`, which replaces the `cargo` and `rustc` packages:
 
@@ -56,8 +83,6 @@ rustup update stable
 dpkg-buildpackage -b -us -uc
 sudo apt install ../frr-rust_*.deb
 ```
-
-The `frr` service starts after installation. The package adds the installing user to the `frrvty` group, whose members may run `vtysh` and change the entire routing configuration. To grant this access to another user, run `sudo usermod -aG frrvty USER`.
 
 ### Docker
 
@@ -73,7 +98,7 @@ To build only the Debian package:
 docker build --target deb --output . .
 ```
 
-### Other distributions
+### Building on other distributions
 
 ```sh
 cargo build --release
@@ -306,12 +331,20 @@ Clients can then connect with `ssh -s HOST netconf`. The user must be `root` or 
 
 ## Migrating from FRR
 
-1. Back up `/etc/frr/frr.conf`.
-2. Check the existing configuration with `sudo frr -C -f /etc/frr/frr.conf`. This command lists the statements that are not accepted and does not change the system. To do so before installing the package, build the program and run `target/release/frr` instead of `frr`.
-3. Review the [changes in default behavior](docs/frr-differences.md#升级前请注意). They do not cause error messages. In particular, Flowspec rules received from eBGP neighbors are validated by default.
-4. Install the package. It replaces the Debian package `frr` and uses the existing `/etc/frr/frr.conf`. The file `/etc/frr/daemons` is no longer used, because protocol processes are started according to the configuration.
+1. Run `install.sh` with `--check`. It lists the statements that are not accepted, references to lists and route maps that are not defined, and options that are not taken over. It does not change the system.
 
-To return to FRR, run `sudo apt install frr` and restore the backup. A configuration that has been changed with frr-rust may contain statements that FRR does not recognize.
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/neet-nxo/frr-rust/main/install.sh | sudo sh -s -- --check
+   ```
+
+2. Review the [changes in default behavior](docs/frr-differences.md#升级前请注意). They do not cause error messages. In particular, Flowspec rules received from eBGP neighbors are validated by default.
+3. Run `install.sh` without this option. It saves FRR and its configuration in `/var/backups/frr-rust`, asks for confirmation, uninstalls FRR and installs frr-rust. If the new program does not start, FRR is restored.
+
+The configuration remains in `/etc/frr/frr.conf`. The file `/etc/frr/daemons` is no longer used, because protocol processes are started according to the configuration. Installations of FRR from distribution packages, from the FRR repositories and from source code are recognized. Later updates of the system do not reinstall FRR.
+
+On Debian and Ubuntu, use the script instead of installing the `.deb` file by hand. The package manager otherwise still regards `/etc/frr/frr.conf` as belonging to FRR, and a later `apt purge frr` deletes it.
+
+To return to FRR, run `install.sh` with `--rollback`. This also restores the configuration as it was before the replacement. The later one is kept in the backup. A configuration that has been changed with frr-rust may contain statements that FRR does not recognize.
 
 When the service is stopped, routes and packet filters remain in the kernel. The next start replaces them, which interrupts forwarding until the protocols have converged (see [Restart of the service](#restart-of-the-service)). This also applies to upgrades and to the change from FRR. After the package has been removed, routes that are no longer needed must be deleted manually or by restarting the system.
 
@@ -367,7 +400,7 @@ The comparison refers to FRR 10.7.1 on Linux. It is based on the source code and
 | Data planes other than the Linux kernel, such as DPDK, and distributed BFD | No | Yes |
 | FPM | Netlink format | Netlink and Protocol Buffers formats |
 | Operating systems | Linux | Linux, FreeBSD, OpenBSD |
-| Prebuilt packages | No | Yes |
+| Prebuilt packages | Yes, not signed | Yes |
 | Use in production | No record | Established |
 
 Of the 2119 configuration statements extracted from the FRR source code, 2069 are recognized. Unsupported statements are rejected with an error message. Because ZAPI is not supported, FRR daemons cannot be used together with frr-rust on the same system.
