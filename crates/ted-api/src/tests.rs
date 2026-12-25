@@ -187,7 +187,7 @@ fn from_other_processes() {
 
     let services = Services::default();
     let (tx, rx) = channel();
-    let w = watch(&services, &Protocol::ALL, move |p, e| drop(tx.send((p, e))));
+    let w = watch_and_keep(&services, &Protocol::ALL, Duration::from_millis(200), move |p, e| drop(tx.send((p, e))));
     let mut v = View::default();
     let isis = services.provide(Arc::new(Provider::<ISIS>(ipc::remote(&path))));
     let _ospf = services.provide(Arc::new(Provider::<OSPF>(Arc::new(other.clone()))));
@@ -225,4 +225,111 @@ fn from_other_processes() {
     drop(w);
     assert!(!other.is_wanted());
     let _ = std::fs::remove_file(&path);
+}
+
+/// These are what a process of the last release sends and understands. An encoding that is not
+/// the same as in `events.hex` breaks upgrades: add variants at the end instead.
+#[test]
+fn encoding() {
+    let mut some = Topology::default();
+    some.links.insert(key(1, 2), Link::default());
+    some.prefixes.insert(PrefixKey { node: node(2, 0), prefix: "2001:db8::/32".parse().unwrap() }, Reach::default());
+    let mut all = vec![];
+    for t in [full(), some] {
+        all.push(Event::Update { origin: origin(2), changes: t.changes_since(&Topology::default()) });
+        all.push(Event::Update { origin: origin(1), changes: Topology::default().changes_since(&t) });
+    }
+    let origins = Protocol::ALL.iter().map(|p| Origin { protocol: *p, vrf: VrfId(300), ..origin(1 << 31) });
+    all.extend(origins.map(Event::Gone));
+    all.push(Event::Closed);
+    wire::golden(concat!(env!("CARGO_MANIFEST_DIR"), "/src/events.hex"), &all);
+}
+
+/// How long users wait for one that does not come, and for one that has nothing to say yet.
+#[test]
+fn nobody_comes() {
+    let services = Services::default();
+    let (tx, rx) = channel();
+    let _w = watch(&services, &[Protocol::Isis], move |_, e| drop(tx.send(e)));
+    let provide = |d: &Database| services.provide(Arc::new(Provider::<ISIS>(Arc::new(d.clone()))));
+    let quiet = || assert!(rx.recv_timeout(Duration::from_millis(1500)).is_err());
+    let one = Database::new(|_| ());
+    let service = provide(&one);
+    one.publish(origin(1), full());
+    assert!(matches!(rx.recv_timeout(SOON).unwrap(), Event::Update { .. }));
+    drop(service);
+    quiet();
+    let service = provide(&Database::new(|_| ()));
+    (0..3).for_each(|_| quiet());
+    drop(service);
+    quiet();
+    assert_eq!(rx.recv_timeout(SOON).unwrap(), Event::Closed);
+}
+
+/// Users of a protocol whose process is replaced, starts again, or goes.
+#[test]
+fn another_process() {
+    let services = Services::default();
+    let (tx, rx) = channel();
+    let w = watch_and_keep(&services, &[Protocol::Isis], Duration::from_millis(700), move |_, e| drop(tx.send(e)));
+    let provide = |d: &Database| services.provide(Arc::new(Provider::<ISIS>(Arc::new(d.clone()))));
+    let quiet = || assert_eq!(rx.recv_timeout(Duration::from_millis(100)), Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+    let one = Database::new(|_| ());
+    let service = provide(&one);
+    one.publish(origin(1), full());
+    one.publish(origin(2), full());
+    let mut v = View::default();
+    let see = |v: &mut View, n| (0..n).for_each(|_| v.handle(Protocol::Isis, rx.recv_timeout(SOON).unwrap()));
+    see(&mut v, 2);
+    let before = v.clone();
+
+    // The next one knows the same, and tells it a bit later.
+    drop(service);
+    let two = Database::new(|_| ());
+    let service = provide(&two);
+    quiet();
+    two.publish(origin(2), full());
+    let mut t = full();
+    t.links.insert(key(5, 6), Link::default());
+    two.publish(origin(1), t.clone());
+    // Only what is new comes, and later nothing more.
+    let changes = vec![Change::Link(key(5, 6), Some(Link::default()))];
+    assert_eq!(rx.recv_timeout(SOON).unwrap(), Event::Update { origin: origin(1), changes: changes.clone() });
+    assert!(rx.recv_timeout(Duration::from_millis(1000)).is_err());
+
+    // This one has forgotten everything, but learns most of it again.
+    drop(service);
+    let three = Database::new(|_| ());
+    let service = provide(&three);
+    let mut less = Topology::default();
+    less.nodes.insert(node(1, 0), t.nodes[&node(1, 0)].clone());
+    three.publish(origin(1), less.clone());
+    quiet();
+    less.links = t.links.clone();
+    three.publish(origin(1), less.clone());
+    quiet();
+    // What it takes back itself is gone at once.
+    less.links.remove(&key(5, 6));
+    three.publish(origin(1), less.clone());
+    assert_eq!(rx.recv_timeout(Duration::from_millis(100)).unwrap(), Event::Update { origin: origin(1), changes: vec![Change::Link(key(5, 6), None)] });
+    v.handle(Protocol::Isis, Event::Update { origin: origin(1), changes });
+    v.handle(Protocol::Isis, Event::Update { origin: origin(1), changes: vec![Change::Link(key(5, 6), None)] });
+    assert_eq!(v, before);
+    // The rest does not come.
+    see(&mut v, 2);
+    assert_eq!(v.0, [(origin(1), less.clone())].into());
+
+    // Nobody comes again; or somebody, but not in time for all of it.
+    drop(service);
+    quiet();
+    assert_eq!(rx.recv_timeout(SOON).unwrap(), Event::Closed);
+    let service = provide(&one);
+    one.publish(origin(1), Topology::default());
+    assert_eq!(rx.recv_timeout(SOON).unwrap(), Event::Update { origin: origin(1), changes: vec![] });
+    one.withdraw(&origin(1));
+    assert_eq!(rx.recv_timeout(SOON).unwrap(), Event::Gone(origin(1)));
+    one.publish(origin(2), less);
+    see(&mut v, 1);
+    drop((service, w));
+    assert!(rx.recv_timeout(Duration::from_millis(1000)).is_err());
 }

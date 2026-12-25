@@ -4,7 +4,11 @@
 //! goes away no events come any more; the state of the interfaces is to be
 //! forgotten then, since the next LDP reports all of them again.
 //!
-//! A client first says whether it wants labels; if so, it sends lists of tunnels.
+//! A client first says whether it wants labels; if so, it sends lists of tunnels. If not, it
+//! gets the interfaces that are in sync, then number 0, which no interface has, and then the
+//! changes.
+//!
+//! These messages stay as they are: see [`rib_api::wire`].
 
 use crate::{Asking, LdpSync, Tunnel, TunnelSink};
 use serde::de::DeserializeOwned;
@@ -19,11 +23,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// Events that wait for a client before it is disconnected.
 const MAX_QUEUE: usize = 1 << 16;
 /// The same for labels, of which there can be one for each route.
 const MAX_LABELS: usize = 1 << 22;
+/// How long LDP may take to say which interfaces are in sync.
+const ANSWER: Duration = Duration::from_secs(5);
 
 struct Remote {
     path: PathBuf,
@@ -87,7 +94,15 @@ struct Watch {
 impl LdpSync for Remote {
     /// If LDP has gone there are no events.
     fn watch(&self, sink: Box<dyn Fn(u32, bool) + Send + Sync>) -> Box<dyn Send + Sync> {
-        Box::new(self.open(false, move |(ifindex, up)| sink(ifindex, up)))
+        let (tx, rx) = channel::<()>();
+        let tx = Mutex::new(Some(tx));
+        let w = self.open(false, move |(ifindex, up)| match ifindex {
+            0 => *lock(&tx) = None,
+            i => sink(i, up),
+        });
+        // Until that is dropped.
+        let _ = rx.recv_timeout(ANSWER);
+        Box::new(w)
     }
     fn remote_labels(&self, sink: TunnelSink) -> Box<dyn Asking> {
         Box::new(self.open(true, move |(t, l)| sink(t, l)))
@@ -139,7 +154,11 @@ fn session(s: UnixStream, ldp: &dyn LdpSync, start: &ThreadStart) -> io::Result<
         None => Ok(()),
         Some(false) => {
             let (out, writer) = writer(&s, MAX_QUEUE, start)?;
-            let sub = ldp.watch(Box::new(move |ifindex, up| out((ifindex, up))));
+            let out = Arc::new(out);
+            let news = out.clone();
+            let sub = ldp.watch(Box::new(move |ifindex, up| news((ifindex, up))));
+            out((0, true));
+            drop(out);
             // The client sends nothing more; this is its end.
             let _ = read_message::<bool>(&mut input, &mut buf);
             drop(sub);
@@ -204,13 +223,48 @@ mod tests {
 
     type Sink = Box<dyn Fn(u32, bool) + Send + Sync>;
 
+    /// All kinds of messages.
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Message {
+        WantsLabels(bool),
+        Want(Vec<Tunnel>),
+        Interface((u32, bool)),
+        Labels((Tunnel, Option<RemoteLabels>)),
+    }
+
+    #[test]
+    fn encoding() {
+        let t = |s: &str| -> Tunnel { ([9, 8, 7, 6].into(), s.parse().unwrap()) };
+        let l = RemoteLabels {
+            label: 1_048_575,
+            hops: vec![([10, 0, 0, 1].into(), 3), ("2001:db8::1".parse().unwrap(), 300)],
+        };
+        golden(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/src/messages.hex"),
+            &[
+                Message::WantsLabels(false),
+                Message::WantsLabels(true),
+                Message::Want(vec![]),
+                Message::Want(vec![t("10.0.0.0/8"), t("2001:db8::/33")]),
+                Message::Interface((1000, true)),
+                Message::Interface((1, false)),
+                Message::Interface((0, true)),
+                Message::Labels((t("10.0.0.0/8"), Some(l))),
+                Message::Labels((t("0.0.0.0/0"), Some(RemoteLabels::default()))),
+                Message::Labels((t("1.1.1.1/32"), None)),
+            ],
+        );
+    }
+
     #[derive(Default)]
     struct Fake(Arc<Mutex<(BTreeMap<u32, Sink>, u32)>>);
     struct Sub(u32, Arc<Mutex<(BTreeMap<u32, Sink>, u32)>>);
 
     impl LdpSync for Fake {
         fn watch(&self, sink: Sink) -> Box<dyn Send + Sync> {
-            sink(1, true);
+            // Enough that a client that does not wait would not get all in time.
+            (1..=1000).for_each(|i| sink(i, true));
             let mut g = lock(&self.0);
             g.1 += 1;
             let n = g.1;
@@ -262,7 +316,7 @@ mod tests {
         let c = connect(&path).unwrap();
         let ((a, ra), (_b, rb)) = (watch(&*c), watch(&*c));
         for r in [&ra, &rb] {
-            assert_eq!(r.recv_timeout(SOON), Ok((1, true)));
+            assert!(r.try_iter().eq((1..=1000).map(|i| (i, true))), "there at once, and nothing else");
         }
         let clients = || lock(&fake.0).0.len();
         let wait = |n| {

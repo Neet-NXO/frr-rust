@@ -58,7 +58,7 @@ impl VrfId {
 
 /// An IP prefix. Host bits are always zero.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[serde(try_from = "(IpAddr, u8)")]
+#[serde(into = "(IpAddr, u8)", try_from = "(IpAddr, u8)")]
 pub struct Prefix {
     addr: IpAddr,
     len: u8,
@@ -118,7 +118,14 @@ impl Prefix {
     }
 }
 
-// What comes from another process is checked.
+// What comes from another process is checked. It is written in the same form, not as a
+// structure: with the names of its fields it could not be read again.
+
+impl From<Prefix> for (IpAddr, u8) {
+    fn from(p: Prefix) -> (IpAddr, u8) {
+        (p.addr, p.len)
+    }
+}
 
 impl TryFrom<(IpAddr, u8)> for Prefix {
     type Error = &'static str;

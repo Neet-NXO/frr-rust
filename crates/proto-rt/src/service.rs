@@ -34,8 +34,7 @@ pub struct Watch {
 ///   there is `overlap`. `show` commands are answered.
 /// * The successor, until `adopt`: it gets its configuration and what the RIB says, as usual.
 ///   But there are no descriptors, no `tick`, and it must not open sockets or send anything.
-///   This is the case if [`Context::takes_over`] says so, until `go`; as that does not
-///   change, the protocol has to remember that `go` has been called.
+///   This is the case if [`Context::takes_over`] says so, until `go`.
 /// * Between `adopt` and `go` everything is kept for later.
 /// * After `resume` and `go`, first what has been kept comes, then the descriptors until there
 ///   is nothing more to read, and only then `tick`: so nobody is taken for dead whose packets
@@ -96,6 +95,7 @@ pub trait Protocol: Sized + 'static {
     const SERVES: bool = false;
     /// The connection to the RIB, if there is one. A successor waits until the RIB has said
     /// everything that it has asked for with `subscribe` before the old one is stopped.
+    /// `sync` is used for that with low numbers; events with others come to [`Protocol::rib`].
     fn rib_client(&self) -> Option<&dyn RibClient> {
         None
     }
@@ -233,6 +233,13 @@ impl<P: Protocol> Lazy<P> {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+    /// Wait until the RIB has done what it was told, and has said everything.
+    fn sync(&self, limit: Duration) -> bool {
+        let Some(h) = self.running() else { return true };
+        let (tx, rx) = channel();
+        h.post(Msg::Sync(tx));
+        rx.recv_timeout(limit).is_ok()
+    }
     /// Starts the protocol if necessary.
     pub fn handle(&self) -> io::Result<Handle<P::Input>> {
         let mut r = self.running.lock().unwrap_or_else(PoisonError::into_inner);
@@ -318,14 +325,14 @@ impl<P: Protocol> Instance for Lazy<P> {
         }))
     }
     fn loaded(&self, all: bool) {
-        if all && self.waits.load(Ordering::Acquire) {
-            if let Some(h) = self.running().or_else(|| P::SERVES.then(|| self.handle().ok())?) {
-                let (tx, rx) = channel();
-                h.post(Msg::Sync(tx));
-                if rx.recv_timeout(SYNC).is_err() {
-                    module_api::warn!("the RIB takes long to answer");
-                }
-            }
+        if !all || !self.waits.load(Ordering::Acquire) {
+            return;
+        }
+        if P::SERVES {
+            let _ = self.handle();
+        }
+        if !self.sync(SYNC) {
+            module_api::warn!("the RIB takes long to answer");
         }
     }
     fn export(&self, to: &mut Out) -> Result<(), String> {
@@ -336,7 +343,9 @@ impl<P: Protocol> Instance for Lazy<P> {
         h.post(Msg::Export(out, tx));
         let written = to.pass_on(pieces);
         rx.recv().unwrap_or(Err("the protocol is not running".into()))?;
-        written.map_err(|e| e.to_string())
+        written.map_err(|e| e.to_string())?;
+        // What the successor tells the RIB has to come after all that this one has told it.
+        if self.sync(P::HANDOVER_LIMIT) { Ok(()) } else { Err("the RIB takes too long to answer".into()) }
     }
     fn resume(&self) {
         self.held.store(false, Ordering::Release);
@@ -518,7 +527,7 @@ fn run<P: Protocol>(p: &mut P, rx: Receiver<Msg<P::Input>>, waker: &Wake, mut mo
                             return None;
                         }
                         Msg::Sync(tx) => {
-                            let n = syncs.len() as u64 + 1;
+                            let n = syncs.keys().max().unwrap_or(&0) + 1;
                             // Otherwise dropped, which is an answer too.
                             if p.rib_client().is_some_and(|r| r.sync(n).is_ok()) {
                                 syncs.insert(n, tx);
@@ -612,10 +621,13 @@ mod tests {
     use rib_api::{Proto, RibClosed, RibService, RouteBatch, Subscription as Sub, VrfId};
     use std::net::{IpAddr, UdpSocket};
     use std::os::fd::{AsFd, AsRawFd};
+    use std::sync::atomic::AtomicU64;
 
     /// Answers `sync` only when it is told to.
     struct Rib(Mutex<Sender<EventSink>>);
     struct Client;
+    /// What `sync` was called with last.
+    static ASKED: AtomicU64 = AtomicU64::new(0);
     impl RibService for Rib {
         fn connect(&self, _: Proto, sink: EventSink) -> Result<Box<dyn RibClient>, RibClosed> {
             self.0.lock().unwrap().send(sink).unwrap();
@@ -636,6 +648,10 @@ mod tests {
             Ok(())
         }
         fn flush(&self, _: Option<VrfId>) -> Result<(), RibClosed> {
+            Ok(())
+        }
+        fn sync(&self, n: u64) -> Result<(), RibClosed> {
+            ASKED.store(n, Ordering::Release);
             Ok(())
         }
     }
@@ -771,6 +787,20 @@ mod tests {
         fn rib(&mut self, vni: u32) {
             (self.sink)(RibEvent::VniGone { vni });
         }
+        /// It ends only when the RIB has answered.
+        fn export(&mut self, out: &mut Out) {
+            ASKED.store(0, Ordering::Release);
+            let i = &self.i;
+            std::thread::scope(|s| {
+                let t = s.spawn(move || i.export(out).unwrap());
+                while ASKED.load(Ordering::Acquire) == 0 {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                assert!(!t.is_finished());
+                (self.sink)(RibEvent::Synced(ASKED.load(Ordering::Acquire)));
+            });
+        }
     }
 
     #[test]
@@ -798,7 +828,7 @@ mod tests {
 
         for fails in [true, false] {
             let (mut out, input) = handover::pair(1).unwrap();
-            old.i.export(&mut out).unwrap();
+            old.export(&mut out);
             out.finish().unwrap();
             // Nobody listens for longer than it takes to be taken for dead.
             say("2");

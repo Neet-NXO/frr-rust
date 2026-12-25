@@ -710,6 +710,7 @@ dependencies = [
 name = "isis"
 version = "10.7.1"
 dependencies = [
+ "bfd",
  "bfd-api",
  "filter",
  "igp",
@@ -717,8 +718,10 @@ dependencies = [
  "ldp-api",
  "module-api",
  "rib-api",
+ "serde",
  "serde_json",
  "ted-api",
+ "testnet",
 ]
 
 [[package]]
@@ -782,6 +785,7 @@ dependencies = [
  "module-api",
  "proto-rt",
  "rib-api",
+ "serde",
  "serde_json",
  "testnet",
 ]

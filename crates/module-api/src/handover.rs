@@ -38,6 +38,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// Descriptors that one record can have.
@@ -326,7 +327,6 @@ pub fn answer(s: &mut UnixStream, wait: Duration) -> io::Result<Option<u8>> {
 pub mod time {
     use super::*;
     use serde::{Deserialize, Deserializer, Serializer};
-    use std::sync::OnceLock;
 
     /// A point of time in both forms: always the same one, so that nothing is lost by going from
     /// one to the other and back. The best of some, as others may run between the two questions.
@@ -465,10 +465,8 @@ mod tests {
         assert_eq!(i.format(), 3);
         let r = i.next().unwrap().unwrap();
         let v: Old = r.get().unwrap();
-        let near = |a: Instant, b: Instant| (if a > b { a - b } else { b - a }) < Duration::from_millis(100);
-        assert!(near(v.at, old.at) && near(v.soon.unwrap(), old.soon.unwrap()));
         assert_eq!((v.at, time::to_duration(v.at)), (at, time::to_duration(at)));
-        assert_eq!(Old { at, soon: old.soon, ..v }, old);
+        assert_eq!(v, old);
         // Another version, which knows other fields.
         let v: New = r.get().unwrap();
         assert_eq!((v.name.as_str(), v.fresh, v.kinds.len()), ("x", None, 3));
