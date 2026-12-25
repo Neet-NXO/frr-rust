@@ -611,7 +611,7 @@ mod new_processes {
         ($every:literal: $($t:ident)*) => { $(#[test] fn $t() { check(stringify!($t), super::$t, $every) })* };
     }
     tests!(1: neighbors_and_dr sparse_mode_with_rp_in_every_place source_before_member member_of_a_known_source
-        a_source_with_members_beside_it_stops stay_on_the_rp_tree ssm assert_on_a_lan
+        a_source_with_members_beside_it_stops the_rp_is_behind_the_last_router stay_on_the_rp_tree ssm assert_on_a_lan
         no_assert_without_a_route assert_between_the_trees prune_is_overridden prune_from_the_rp_tree_is_overridden
         reroute_and_neighbor_loss exclude_a_source igmp_v2_and_queriers igmp_v3_sources igmp_configuration
         bootstrap bootstrap_for_a_late_router auto_rp msdp_between_domains msdp_mesh_group dense_mode
@@ -780,6 +780,24 @@ fn a_source_with_members_beside_it_stops() {
         assert!(n.messages - before < 400, "RP {place}: {} messages", n.messages - before);
         assert!(n.r.iter().all(|r| r.e.find(s, g).is_none()));
     }
+}
+
+/// The way from the source to the RP leads over the router that has members and stays on the RP
+/// tree. It keeps what it gets over the shortest path as the RP has joined.
+#[test]
+fn the_rp_is_behind_the_last_router() {
+    let mut n = Net::new(&[&[1, 2], &[2, 3, 4], &[3]], |e| {
+        rp(2)(e);
+        e.conf.spt = Spt::Never;
+    });
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.members(4, g, Member::Include);
+    n.run(100);
+    smooth(&n.stream(1, s, g, 100), 4);
+    let before = n.messages;
+    n.stream(1, s, g, 300).iter().for_each(|x| expect(x, &[2, 4]));
+    assert!(n.messages - before < 200, "{} messages", n.messages - before);
 }
 
 #[test]

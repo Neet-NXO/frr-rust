@@ -602,9 +602,7 @@ impl Engine {
             _ if !desired => false,
             Kind::Ssm => true,
             _ => {
-                // Without its packets, a source on our own link is no reason to prune the RP tree:
-                // the RP would join and prune in turns.
-                x.spt || rpf.connected && kat || x.native || me && !x.tunneled || inherited(false) == 0
+                x.spt || rpf.connected || x.native || me && !x.tunneled || inherited(false) == 0
                     || up.is_some() && up == star_up || losers & rpf.set() != 0
             }
         } && rpf.vif.is_some();
@@ -619,7 +617,7 @@ impl Engine {
             _ => {}
         }
 
-        let from_s = x.spt || kind != Kind::Asm || rp.is_none() || rpf.connected && (kat || sg_set != 0);
+        let from_s = x.spt || kind != Kind::Asm || rp.is_none() || rpf.connected && kat;
         let iif = if from_s { rpf.vif } else if me { Some(REG_VIF) } else { rp_rpf.vif };
         let mut oifs = if from_s { x.olist } else { x.olist_rpt };
         if let Some(i) = iif {
@@ -633,8 +631,9 @@ impl Engine {
             None => {}
         }
 
-        // PruneDesired(S,G,rpt)
-        let prune = star.e.joined && !me && (x.olist_rpt == 0 || x.spt && star_up != up);
+        // PruneDesired(S,G,rpt). What we have on the shortest path only as others joined it, perhaps
+        // the RP itself for our (*,G), can end with this: we would join and prune in turns.
+        let prune = star.e.joined && !me && (x.olist_rpt == 0 || x.spt && kat && star_up != up);
         let was = std::mem::replace(&mut x.rpt_pruned, prune);
         let tell = (prune != was && star.e.joined).then(|| {
             // RPF'(S,G,rpt)
@@ -792,7 +791,7 @@ impl Engine {
     /// Ask the kernel whether the source has sent since the last time.
     fn poll(&mut self, s: IpAddr, g: IpAddr) {
         let now = self.now;
-        let wanted = self.wants_spt(s, g);
+        let wanted = self.wants_spt(s, g) || self.joined_for_others(s, g) && self.find(s, g).is_some_and(|x| x.spt);
         let Some(x) = self.find(s, g) else { return };
         let c = if x.e.mfc.is_some() { self.io.mfc_count(s, g) } else { None };
         let life = self.kat_time(g);
@@ -840,6 +839,13 @@ impl Engine {
         let Some(st) = &e.star else { return false };
         let exc = e.sources.get(&s).map_or(0, |x| x.exclude);
         st.include & !st.lost & !exc != 0 && self.spt_desired(g)
+    }
+
+    /// Is it on the shortest path as others have joined it, and (*,G) wants it, too? Then it stays
+    /// there when they leave.
+    fn joined_for_others(&self, s: IpAddr, g: IpAddr) -> bool {
+        let e = self.groups.get(&g).filter(|e| !e.rp_is_me);
+        e.and_then(|e| e.sources.get(&s)).is_some_and(|x| x.e.joined && x.olist_rpt != 0)
     }
 
     // ---- What the kernel tells ----
@@ -891,7 +897,7 @@ impl Engine {
                     self.touch(s, g);
                 }
             }
-            if rpf.connected {
+            if rpf.connected || self.joined_for_others(s, g) {
                 self.keep_alive(s, g, life);
             }
         }
