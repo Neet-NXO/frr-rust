@@ -3,7 +3,7 @@
 use crate::timer::Ms;
 use module_api::handover::{self, In, Out};
 use rib_api::{RibClient, RibEvent};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::fd::RawFd;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -339,15 +339,151 @@ fn catch_up<E: Engine>(e: &mut E, later: &mut VecDeque<Msg<E>>) {
     }
     let end = now() + 500;
     let mut raw = vec![];
+    // Only until each has been empty once: on busy ones there is always something new.
+    let mut empty = HashSet::new();
     loop {
         raw.clear();
         e.fds(&mut raw);
+        raw.retain(|fd| !empty.contains(fd));
         let mut fds: Vec<_> = raw.iter().map(|fd| sys::watch(fd, false)).collect();
         if now() > end || sys::poll(&mut fds, Some(std::time::Duration::ZERO)) == 0 {
             return;
         }
-        for f in fds.iter().filter(|f| f.revents != 0) {
-            e.readable(f.fd, now());
+        for f in &fds {
+            if f.revents != 0 {
+                e.readable(f.fd, now());
+            } else {
+                empty.insert(f.fd);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use module_api::{Context, Services, Setup};
+    use std::net::UdpSocket;
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::time::Duration;
+
+    /// Notes everything that happens. Gives up if it hears nothing for a while.
+    struct Echo {
+        s: Option<UdpSocket>,
+        log: Vec<String>,
+        dead: Ms,
+        beat: Option<Ms>,
+    }
+    const HOLD: Ms = 300;
+
+    impl Engine for Echo {
+        fn tick(&mut self, now: Ms) {
+            if now >= self.dead {
+                self.log.push("dead".into());
+                self.dead = Ms::MAX;
+            }
+        }
+        fn deadline(&self) -> Option<Ms> {
+            Some(self.dead)
+        }
+        fn rib_event(&mut self, ev: RibEvent, _: Ms) {
+            if let RibEvent::VniGone { vni } = ev {
+                self.log.push(format!("rib {vni}"));
+            }
+        }
+        fn fds(&self, out: &mut Vec<RawFd>) {
+            out.extend(self.s.iter().map(|s| s.as_raw_fd()));
+        }
+        fn readable(&mut self, _: RawFd, now: Ms) {
+            let mut b = [0; 16];
+            if let Ok((n, _)) = self.s.as_ref().unwrap().recv_from(&mut b) {
+                self.log.push(String::from_utf8_lossy(&b[..n]).into());
+                self.dead = now + HOLD;
+            }
+        }
+        fn stop(&mut self, _: Ms) {
+            panic!("no goodbye");
+        }
+        fn export(&mut self, to: &mut Out, now: Ms) -> Result<(), String> {
+            self.beat = Some(now);
+            to.put_with("all", &self.log, &[self.s.as_ref().unwrap().as_fd()]).map_err(|e| e.to_string())
+        }
+        fn overlap(&mut self, _: Ms) {
+            self.log.push("beat".into());
+            self.beat = None;
+        }
+        fn overlap_deadline(&self) -> Option<Ms> {
+            self.beat
+        }
+        fn resume(&mut self, _: Ms) {
+            self.log.push("resume".into());
+        }
+        fn adopt(&mut self, from: &mut In, _: Ms) -> Result<(), String> {
+            let mut r = from.next().unwrap().unwrap();
+            self.log = r.get().unwrap();
+            self.s = Some(UdpSocket::from(r.fd().unwrap()));
+            // Over if nothing has come since then.
+            self.dead = 0;
+            Ok(())
+        }
+        fn go(&mut self, _: Ms) {
+            self.log.push("go".into());
+        }
+    }
+
+    fn start(s: Option<UdpSocket>) -> Running<Echo> {
+        let ctx = Context::new(Setup {
+            module: "echo", generation: 0, restarted: false, takes_over: s.is_none(), state_dir: std::env::temp_dir(), services: Services::default(), on_failure: Box::new(|x| panic!("{x:?}")),
+        });
+        Running::start(&ctx, "echo", s.is_none(), |_| Ok(Echo { s, log: vec![], dead: Ms::MAX, beat: None })).unwrap()
+    }
+
+    #[test]
+    fn hand_over() {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.set_nonblocking(true).unwrap();
+        let (to, other) = (s.local_addr().unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap());
+        let mut old = start(Some(s));
+        let log = |r: &Running<Echo>| r.handle().call(|e, _| e.log.join(",")).unwrap();
+        let mut n = 0;
+        // Things happen when nobody is there for them.
+        let mut meanwhile = |all: &[&Running<Echo>]| {
+            std::thread::sleep(Duration::from_millis(HOLD + 50));
+            n += 1;
+            for r in all {
+                r.handle().rib_event(RibEvent::VniGone { vni: n });
+                r.handle().post(move |e, _| e.log.push(format!("job {n}"))).unwrap();
+            }
+            other.send_to(format!("packet {n}").as_bytes(), to).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        meanwhile(&[&old]);
+        assert_eq!(log(&old), "rib 1,job 1,packet 1");
+        for ok in [false, true] {
+            old.handle().call(|e, _| e.log.clear()).unwrap();
+            let new = start(None);
+            let (mut out, input) = handover::pair(1).unwrap();
+            old.handle().export(&mut out).unwrap();
+            out.finish().unwrap();
+            assert!(new.handle().sync());
+            new.handle().adopt(&mut input().unwrap()).unwrap();
+            meanwhile(&[&old, &new]);
+            assert_eq!((log(&old), log(&new)), ("beat".into(), String::new()));
+            if !ok {
+                drop(new);
+                old.handle().resume();
+                assert_eq!(log(&old), "beat,resume,rib 2,job 2,packet 2");
+                continue;
+            }
+            old.handle().release();
+            assert!(old.handle().call(|_, _| ()).is_err());
+            new.handle().go();
+            assert_eq!(log(&new), "go,rib 3,job 3,packet 3");
+            meanwhile(&[&new]);
+            // It gives up only now.
+            assert_eq!(log(&new), "go,rib 3,job 3,packet 3,dead,rib 4,job 4,packet 4");
+            old = new;
+        }
+        old.handle().release();
     }
 }
