@@ -262,7 +262,7 @@ impl Session {
             used_rx: self.used_rx,
             polling: self.polling,
             since,
-            seq_tx: self.last_tx.map_or(self.seq.tx, |t| self.numbered(t)),
+            seq_tx: self.last_tx.filter(|_| self.p.key_chain.is_some()).map_or(self.seq.tx, |t| self.numbered(t)),
             how: self.seq.how,
         })
     }
