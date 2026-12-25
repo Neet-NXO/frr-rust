@@ -216,6 +216,9 @@ impl Instance for Live {
         if is_broken(self.name, "hang") {
             std::thread::sleep(Duration::from_secs(20));
         }
+        if is_broken(self.name, "slow") {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
         self.adopted.store(true, Ordering::Relaxed);
         while let Some(r) = input.next().map_err(|e| e.to_string())? {
             *self.count.lock().unwrap() = r.get().map_err(|e| e.to_string())?;
@@ -227,6 +230,9 @@ impl Instance for Live {
         info!("resumed");
     }
     fn go(&self) {
+        if is_broken(self.name, "go") {
+            panic!("it does not go on");
+        }
         info!("goes on");
     }
     fn stop(&self, why: Stop) {
@@ -265,6 +271,9 @@ fn server(s: &Services, l: UnixListener) -> Subscription {
 const SERVICES: &[ServiceDef] = &[ServiceDef { name: "rib", owner: "zebra", users: &[], client, server }, ServiceDef { name: "extra", owner: "aa", users: &["dd"], client, server }];
 
 fn program() -> ExitCode {
+    if is_broken("mgmt", "crash") && std::env::args().any(|a| a == "mgmt") {
+        std::process::abort();
+    }
     let f = |name, rib, survives| Box::new(Fake { name, rib, survives }) as Box<dyn Module>;
     app::main(
         |_| vec![Box::new(core::Core { names_machine: false }), f("zebra", false, false), f("aa", false, false), f("bb", true, false), f("cc", true, true), f("dd", true, false), f("ee", false, false)],
@@ -1352,6 +1361,35 @@ fn upgrade_of_the_main_process_that_fails() {
     t.end();
 }
 
+/// Crashes of the management and of others, from before the upgrade or because of it.
+fn upgrade_after_crashes() {
+    let t = Test::new("up-crash", CONF);
+    let crash = |name: &str| {
+        let old = t.pid(name);
+        kill(old, libc::SIGKILL);
+        eventually("restart", || t.is_new(name, old));
+    };
+    // As often as it may during an upgrade, but that was before.
+    (0..3).for_each(|_| crash("mgmt"));
+    let new = version(&t, "v1", "");
+    let (ok, said) = upgrade(&t, &new, &[]);
+    assert!(ok == Some(0), "{said} {}", t.log());
+    // One with which the management does not work: nothing is left of it.
+    let (conf, pids) = (t.conf(), t.pids());
+    let (ok, said) = upgrade(&t, &version(&t, "v2", "aa;mgmt crash"), &[]);
+    assert!(ok == Some(1) && said.contains("frr upgrade: version v1 goes on: the management fails\n"), "{said} {}", t.log());
+    assert_eq!((runs(&t), t.pids(), t.conf()), (new, pids, conf));
+    // Nobody waits for a process that would be started again only much later.
+    (0..4).for_each(|_| crash("bb"));
+    kill(t.pid("bb"), libc::SIGKILL);
+    eventually("the end of bb", || t.log().contains("starting it again in 8 s"));
+    let start = Instant::now();
+    let (ok, said) = upgrade(&t, &version(&t, "v3", "aa"), &[]);
+    assert!(ok == Some(0) && start.elapsed() < Duration::from_secs(6), "{:?} {said} {}", start.elapsed(), t.log());
+    assert!(t.all_up());
+    t.end();
+}
+
 /// In vtysh, which goes on with the new management.
 fn upgrade_from_vtysh() {
     let t = Test::new("up-vtysh", CONF);
@@ -1402,7 +1440,7 @@ fn main() -> ExitCode {
     if args.iter().any(|a| ["-f", "--child", "--codes", "upgrade"].contains(&a.as_str())) {
         return program();
     }
-    let all: [(&str, fn()); 21] = [
+    let all: [(&str, fn()); 22] = [
         ("processes_on_demand", processes_on_demand),
         ("protocols_die_alone", protocols_die_alone),
         ("configuration_goes_on_without_a_module", configuration_goes_on_without_a_module),
@@ -1424,6 +1462,7 @@ fn main() -> ExitCode {
         ("upgrade_that_fails", upgrade_that_fails),
         ("broken_main_process", upgrade_of_the_main_process_that_fails),
         ("vtysh_upgrade", upgrade_from_vtysh),
+        ("upgrade_after_crashes", upgrade_after_crashes),
     ];
     let want: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
     let run: Vec<_> = all.into_iter().filter(|t| want.is_empty() || want.iter().any(|w| t.0.contains(w.as_str()))).map(|(n, f)| (n, std::thread::Builder::new().name(n.into()).spawn(f).unwrap())).collect();

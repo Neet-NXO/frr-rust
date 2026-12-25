@@ -331,7 +331,12 @@ impl Guard {
             p.wanted = o.wanted && known;
             (p.pid, p.program, p.failures, p.restarted) = (o.pid, o.program, o.failures, o.restarted);
             p.stale = o.stale && from.is_ok();
-            (p.end_by, p.start_at) = (at(o.end_in), at(o.start_in).filter(|_| p.wanted));
+            // One that waits before it is tried again does not have to: this is another program.
+            (p.end_by, p.start_at) = (at(o.end_in), o.start_in.filter(|_| p.wanted).map(|_| Instant::now()));
+            if p.name == MGMT {
+                // What it has done before says nothing about this upgrade, see `watch`.
+                p.failures = 0;
+            }
             p.started = Instant::now().checked_sub(Duration::from_millis(o.ran)).unwrap_or_else(Instant::now);
             // This one has nothing that it could not get again.
             if !known || p.name == crate::app::NORTHBOUND && self.differs(p) {
