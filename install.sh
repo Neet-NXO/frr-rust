@@ -97,7 +97,13 @@ die() {
 have() { command -v "$1" >/dev/null 2>&1; }
 # Is version $1 at least $2?
 at_least() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$2" ]; }
-quiet() { "$@" >>"$LOG" 2>&1 </dev/null; }
+quiet() { $APART "$@" >>"$LOG" 2>&1 </dev/null; }
+# From here on it is finished, also without the terminal, or undone. The programs that are
+# called get no Ctrl-C at all: parts of apt end at one even if they should not.
+no_break() {
+	trap '' HUP INT QUIT PIPE
+	APART=setsid
+}
 indent() { while IFS= read -r l; do say "      $l"; done; }
 
 ### The system
@@ -620,7 +626,7 @@ swap() {
 			return 1
 		fi
 		# --noconfirm would decline to remove what is in conflict.
-		yes 2>/dev/null | pacman -U "$@" >>"$LOG" 2>&1
+		yes 2>/dev/null | $APART pacman -U "$@" >>"$LOG" 2>&1
 		;;
 	esac
 }
@@ -1020,9 +1026,8 @@ upgrade_own() {
 	get_previous
 	: >"$WORK/sessions"
 	[ -z "$RUNS" ] || sessions >"$WORK/sessions"
-	# From here on it is finished, also without the terminal, or undone.
 	CRITICAL=own
-	trap '' HUP INT QUIT PIPE
+	no_break
 	before=$(main_pid)
 	step "Installing frr-rust $NEW"
 	install_own "$PKG" || die_package "the package cannot be installed (see $LOG)"
@@ -1157,7 +1162,7 @@ rollback() {
 	if [ $# != 0 ] && [ -z "$FORCE" ] && ! packages_swap fetch frr-rust "$@"; then
 		die "FRR cannot be installed now, perhaps for want of a library that has to be downloaded (see $LOG). Nothing has been changed; --force tries it nevertheless."
 	fi
-	trap '' HUP INT QUIT PIPE
+	no_break
 	restore_frr "$s" || die "FRR has not come back completely"
 }
 
@@ -1181,7 +1186,7 @@ at_exit() {
 	local r=$? c="$CRITICAL"
 	trap - EXIT
 	if [ -n "$c" ]; then
-		trap '' HUP INT QUIT PIPE TERM
+		trap '' TERM
 		CRITICAL=
 		set +e
 		journalctl -u frr.service -n 30 --no-pager >>"$LOG" 2>&1
@@ -1200,7 +1205,7 @@ at_exit() {
 
 main() {
 	local version='' back='' from=''
-	FROM='' YES='' FORCE='' CHECK='' USE_RUNNING='' REJECTED='' CRITICAL='' PREV='' UPGRADE='' OPTION=--yes
+	FROM='' YES='' FORCE='' CHECK='' USE_RUNNING='' REJECTED='' CRITICAL='' PREV='' UPGRADE='' OPTION=--yes APART=''
 	case ${0##*/} in frr-upgrade) UPGRADE=1 OPTION=--restart ;; esac
 	if [ -n "$UPGRADE" ] && [ -r /etc/default/frr-upgrade ]; then
 		set -a
@@ -1321,9 +1326,8 @@ main() {
 		sessions >"$WORK/sessions"
 		backup
 	fi
-	# From here on it is finished, also without the terminal, or undone.
 	CRITICAL=1
-	trap '' HUP INT QUIT PIPE
+	no_break
 	replace_frr
 	CRITICAL=
 	keep
