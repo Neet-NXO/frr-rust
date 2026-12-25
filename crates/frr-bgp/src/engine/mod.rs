@@ -1417,12 +1417,9 @@ impl Engine {
         for c in &mut p.count {
             (c.eor, c.refused) = (false, false);
         }
-        // Families the peer did not keep forwarding for lose their stale paths.
-        let drop: Vec<Family> = FAMILIES
-            .iter()
-            .copied()
-            .filter(|f| !neg.gr.as_ref().is_some_and(|g| g.families.contains(&(*f, true))) || !neg.families.contains(f))
-            .collect();
+        // Families the peer did not keep forwarding for lose their stale paths. Labeled routes
+        // are in the same table as others.
+        let kept: Vec<Family> = neg.gr.iter().flat_map(|g| &g.families).filter(|x| x.1 && neg.families.contains(&x.0)).map(|x| x.0).collect();
         let stale = p.gr_until.take().is_some() || p.llgr.iter().any(|l| l.is_some());
         p.gr_cap = neg.gr.iter().flat_map(|g| &g.families).map(|f| f.0).collect();
         p.llgr_cap = neg.llgr.clone();
@@ -1452,8 +1449,10 @@ impl Engine {
         }
         self.bfd_register(id, Some(local.ip()));
         if stale {
-            for f in drop {
-                self.purge(id, Some(f), |x| x.flags & (P_STALE | P_LLGR) != 0);
+            for f in FAMILIES.into_iter().filter(|f| !kept.contains(f)) {
+                if !kept.iter().any(|k| k.table() == f.table()) {
+                    self.purge(id, Some(f), |x| x.flags & (P_STALE | P_LLGR) != 0);
+                }
                 self.peer_mut(id).llgr[f as usize] = None;
             }
             // The rest waits for End-of-RIB, but not forever.
@@ -2641,10 +2640,9 @@ impl Engine {
                 for f in FAMILIES {
                     if !up && self.llgr_time(id, f).is_some() && self.peer(id).count[f.table() as usize].paths > 0 {
                         self.enter_llgr(id, f);
-                    } else {
-                        self.purge(id, Some(f), |x| x.flags & P_STALE != 0 && x.flags & P_LLGR == 0);
                     }
                 }
+                self.purge(id, None, |x| x.flags & P_STALE != 0 && x.flags & P_LLGR == 0);
                 if self.peer(id).conf.dynamic && !up {
                     self.remove_peer(id);
                     continue;

@@ -529,6 +529,8 @@ fn graceful_restart_helper() {
     assert_eq!(n.sims[&12].adj.len(), 2, "routes are kept");
     assert!(n.cmd("show bgp").contains("S>"));
     n.up_with(11, gr);
+    n.run();
+    assert_eq!(n.sims[&12].adj.len(), 2, "until End-of-RIB");
     n.send(11, "10.1.0.0/16", "");
     n.eor(11, V4Unicast);
     assert_eq!(n.log(12), ["-10.2.0.0/16"], "only the missing route is withdrawn");
