@@ -602,7 +602,9 @@ impl Engine {
             _ if !desired => false,
             Kind::Ssm => true,
             _ => {
-                x.spt || rpf.connected || x.native || me && !x.tunneled || inherited(false) == 0
+                // Without its packets, a source on our own link is no reason to prune the RP tree:
+                // the RP would join and prune in turns.
+                x.spt || rpf.connected && kat || x.native || me && !x.tunneled || inherited(false) == 0
                     || up.is_some() && up == star_up || losers & rpf.set() != 0
             }
         } && rpf.vif.is_some();
@@ -617,7 +619,7 @@ impl Engine {
             _ => {}
         }
 
-        let from_s = x.spt || kind != Kind::Asm || rp.is_none() || rpf.connected && kat;
+        let from_s = x.spt || kind != Kind::Asm || rp.is_none() || rpf.connected && (kat || sg_set != 0);
         let iif = if from_s { rpf.vif } else if me { Some(REG_VIF) } else { rp_rpf.vif };
         let mut oifs = if from_s { x.olist } else { x.olist_rpt };
         if let Some(i) = iif {

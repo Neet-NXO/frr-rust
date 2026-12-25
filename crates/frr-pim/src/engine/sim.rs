@@ -610,8 +610,8 @@ mod new_processes {
     macro_rules! tests {
         ($every:literal: $($t:ident)*) => { $(#[test] fn $t() { check(stringify!($t), super::$t, $every) })* };
     }
-    tests!(1: neighbors_and_dr sparse_mode_with_rp_in_every_place source_before_member member_of_a_known_source stay_on_the_rp_tree ssm assert_on_a_lan
-        prune_is_overridden prune_from_the_rp_tree_is_overridden
+    tests!(1: neighbors_and_dr sparse_mode_with_rp_in_every_place source_before_member member_of_a_known_source
+        a_source_with_members_beside_it_stops stay_on_the_rp_tree ssm assert_on_a_lan prune_is_overridden prune_from_the_rp_tree_is_overridden
         reroute_and_neighbor_loss exclude_a_source igmp_v2_and_queriers igmp_v3_sources igmp_configuration
         bootstrap bootstrap_for_a_late_router auto_rp msdp_between_domains msdp_mesh_group dense_mode
         dense_mode_on_a_lan dense_mode_in_a_ring static_entries routes_for_multicast_only traceroute vxlan_tunnels
@@ -762,6 +762,23 @@ fn member_of_a_known_source() {
     n.stream(1, s, g, 2).iter().for_each(|x| expect(x, &[2, 3, 4, 5]));
     let x = n.r[2].e.find(s, g).unwrap();
     assert!(x.e.joined && x.spt && n.r[2].k.borrow().mfc[&(s, g)].oifs & bit(REG_VIF) == 0);
+}
+
+/// Source and member are at the same router. When the source stops, the RP remembers it for
+/// longer than that router does, and wants to join.
+#[test]
+fn a_source_with_members_beside_it_stops() {
+    for place in 0..3 {
+        let mut n = Net::new(LINE, rp(place));
+        n.run(10_000);
+        let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+        n.members(1, g, Member::Include);
+        n.stream(1, s, g, 60);
+        let before = n.messages;
+        n.run(700_000);
+        assert!(n.messages - before < 400, "RP {place}: {} messages", n.messages - before);
+        assert!(n.r.iter().all(|r| r.e.find(s, g).is_none()));
+    }
 }
 
 #[test]
