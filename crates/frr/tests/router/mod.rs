@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use testnet::{sh, Ns};
 
+pub mod line;
+
 pub struct Router {
     pub ns: Ns,
     pub dir: PathBuf,
