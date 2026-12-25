@@ -24,7 +24,8 @@ export RUSTUP_TOOLCHAIN
 out=$(realpath -m "${CARGO_TARGET_DIR:-target}")
 mkdir -p "$out/pcre2"
 src=$out/pcre2/pcre2-$PCRE2
-if [ ! -d "$src" ]; then
+# Not only the directory: the cache of the CI keeps empty ones.
+if [ ! -f "$src/CMakeLists.txt" ]; then
 	tar=$src.tar.bz2
 	curl -fsSL --retry 3 -o "$tar" "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-$PCRE2/pcre2-$PCRE2.tar.bz2"
 	echo "$PCRE2_SHA256  $tar" | sha256sum -c - >&2
