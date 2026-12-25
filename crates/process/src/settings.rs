@@ -2,7 +2,9 @@
 
 use crate::logging::{self, Target, Targets};
 use module_api::log::Level;
-use nix::syslog::Facility;
+
+/// Of syslog, by their numbers.
+pub const FACILITIES: [&str; 12] = ["kern", "user", "mail", "daemon", "auth", "syslog", "lpr", "news", "uucp", "cron", "authpriv", "ftp"];
 
 /// FRR's daemons and the modules here.
 const DAEMONS: &[(&str, &str)] = &[
@@ -59,19 +61,9 @@ pub fn targets(lines: &[(bool, String)]) -> Result<Targets, String> {
             ["log", "unique-id"] => t.unique_id = true,
             ["log", "timestamp", "precision", n] => t.precision = n.parse().ok().filter(|n| *n <= 6).ok_or("precision is 0 to 6")?,
             ["log", "facility", f] => {
-                t.facility = match f {
-                    "kern" => Facility::LOG_KERN,
-                    "user" => Facility::LOG_USER,
-                    "daemon" => Facility::LOG_DAEMON,
-                    "auth" => Facility::LOG_AUTH,
-                    "syslog" => Facility::LOG_SYSLOG,
-                    _ => {
-                        use Facility::*;
-                        let local = [LOG_LOCAL0, LOG_LOCAL1, LOG_LOCAL2, LOG_LOCAL3, LOG_LOCAL4, LOG_LOCAL5, LOG_LOCAL6, LOG_LOCAL7];
-                        let n: Option<usize> = f.strip_prefix("local").and_then(|n| n.parse().ok());
-                        *n.and_then(|n| local.get(n)).ok_or(format!("unknown facility '{f}'"))?
-                    }
-                }
+                const LOCAL: usize = 16;
+                let local = || f.strip_prefix("local")?.parse().ok().filter(|n| *n < 8).map(|n: usize| n + LOCAL);
+                t.facility = FACILITIES.iter().position(|n| n == &f).or_else(local).ok_or(format!("unknown facility '{f}'"))? as i32;
             }
             _ => {}
         }
