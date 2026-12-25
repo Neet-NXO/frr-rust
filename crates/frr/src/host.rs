@@ -719,7 +719,7 @@ impl Host {
         }
         let mut f = filter::Filters::default();
         let (mut lines, _) = tree::numbered(&self.core_config());
-        lines.retain(|l| ["hostname ", "domainname ", "frr defaults "].iter().any(|p| l.line.starts_with(p)) || f.configure(l) != Err(CmdError::Unknown));
+        lines.retain(|l| ["hostname ", "domainname ", "frr defaults ", "frr version "].iter().any(|p| l.line.starts_with(p)) || f.configure(l) != Err(CmdError::Unknown));
         lines
     }
 

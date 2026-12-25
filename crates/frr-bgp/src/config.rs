@@ -802,8 +802,8 @@ pub struct Tree {
     /// Hash of the start of a filter rule -> where it was put. Rules can have
     /// moved since, but one whose hash is missing is not there.
     rules: std::collections::HashMap<u64, u32>,
-    /// What says who a neighbour is has been removed; see `settle`.
-    lost: bool,
+    /// Neighbours and groups of which has been removed what says who they are; see `settle`.
+    lost: BTreeSet<String>,
 }
 
 fn hash(s: &str) -> u64 {
@@ -870,12 +870,38 @@ fn for_all_instances(t: &[&str]) -> bool {
     )
 }
 
+/// Why there is no session with a neighbour whose AS is not known.
+pub const NO_AS: &str = "no remote-as";
+
 /// The profile with other defaults than `traditional`.
 const DATACENTER: &str = "frr defaults datacenter";
 
 /// What `DATACENTER` turns on. Only then is a `no` for it to be stored.
 fn on_in_datacenter(t: &[&str]) -> bool {
-    matches!(t, ["bgp", "deterministic-med"] | ["bgp", "default", "show-hostname" | "dynamic-capability" | "software-version-capability"])
+    matches!(
+        t,
+        ["bgp", "deterministic-med" | "log-neighbor-changes"]
+            | ["bgp", "default", "show-hostname" | "show-nexthop-hostname" | "dynamic-capability" | "software-version-capability"]
+    )
+}
+
+/// What decides about default settings.
+#[derive(Clone, Copy)]
+struct Defaults {
+    datacenter: bool,
+    /// The FRR that wrote the file, from `frr version`. FRR has changed defaults over time;
+    /// a file from before keeps the old ones.
+    version: (u32, u32),
+}
+
+impl Defaults {
+    fn of(nodes: &[Node]) -> Defaults {
+        let version = nodes.iter().find_map(|n| n.line.strip_prefix("frr version ")).and_then(|v| {
+            let mut n = v.split(|c: char| !c.is_ascii_digit()).map_while(|x| x.parse().ok());
+            Some((n.next()?, n.next().unwrap_or(0)))
+        });
+        Defaults { datacenter: nodes.iter().any(|n| n.line == DATACENTER), version: version.unwrap_or((u32::MAX, 0)) }
+    }
 }
 
 /// Number of leading tokens that identify a single-valued statement. A new
@@ -923,8 +949,9 @@ fn key_len(t: &[&str]) -> usize {
         ["mac", "access-list", _, "seq", _, ..] | ["bgp", _, _, "seq", _, ..] => 5,
         ["bgp", _, _, _, "seq", _, ..] => 6,
         ["access-list", _, "remark", ..] => 3,
+        ["mac", "access-list", _, "remark", ..] => 4,
         ["hostname" | "domainname", ..] => 1,
-        ["frr", "defaults", ..] => 2,
+        ["frr", "defaults" | "version", ..] => 2,
         ["set", "as-path" | "extcommunity" | "ipv6" | "ip" | "evpn" | "ipv4" | "vpnv4" | "vpnv6" | "sr-te" | "l3vpn", ..] => 3.min(t.len()),
         ["set", ..] => 2,
         ["on-match", ..] | ["call", ..] => 1,
@@ -949,8 +976,9 @@ pub const UNKNOWN_CLAUSE: &str = "unknown route-map statement";
 pub const NOTHING: &str = "nothing to remove";
 
 /// Neighbours whose AS is not known any more go with all their statements, and so do the
-/// members and listen ranges of a peer group that is gone. As in FRR.
-fn prune(router: &mut Vec<Node>, gone_too: &mut Vec<String>) {
+/// members and listen ranges of a peer group that is gone. As in FRR. `changed` have lost
+/// something; other members may have been without an AS from the start.
+fn prune(router: &mut Vec<Node>, changed: &BTreeSet<String>, gone_too: &mut Vec<String>) {
     loop {
         let words: Vec<Vec<&str>> = router.iter().map(|n| toks(&n.line)).collect();
         let has = |name: &str, what: &str| words.iter().any(|w| w.len() > 3 && w[..3] == ["neighbor", name, what]);
@@ -961,7 +989,7 @@ fn prune(router: &mut Vec<Node>, gone_too: &mut Vec<String>) {
                 _ => None,
             });
             match group {
-                Some(g) => exists(g) && (has(name, "remote-as") || has(name, "interface") || has(g, "remote-as")),
+                Some(g) => exists(g) && (has(name, "remote-as") || has(name, "interface") || has(g, "remote-as") || !changed.contains(g) && !changed.contains(name)),
                 None if name.parse::<IpAddr>().is_ok() => has(name, "remote-as"),
                 None => exists(name) || has(name, "interface") || words.iter().any(|w| w[..] == ["neighbor", name, "interface"]),
             }
@@ -1029,8 +1057,9 @@ impl Tree {
     /// Returns the names of neighbours whose statements were removed.
     pub fn settle(&mut self) -> Vec<String> {
         let mut gone = vec![];
-        if std::mem::take(&mut self.lost) {
-            self.nodes.iter_mut().filter(|n| n.line.starts_with("router bgp")).for_each(|n| prune(&mut n.sub, &mut gone));
+        let lost = std::mem::take(&mut self.lost);
+        if !lost.is_empty() {
+            self.nodes.iter_mut().filter(|n| n.line.starts_with("router bgp")).for_each(|n| prune(&mut n.sub, &lost, &mut gone));
         }
         gone
     }
@@ -1118,8 +1147,8 @@ impl Tree {
                         list.retain(|x| !gone(x));
                         list.iter_mut().for_each(|x| x.sub.retain(|y| !gone(y)));
                     }
-                    if router.is_some() && matches!(t[..], ["neighbor", _] | ["neighbor", _, "remote-as" | "peer-group" | "interface", ..]) {
-                        self.lost = true;
+                    if let (Some(_), ["neighbor", n] | ["neighbor", n, "remote-as" | "peer-group" | "interface", ..]) = (router, &t[..]) {
+                        self.lost.insert(n.to_string());
                     }
                 }
                 return Ok(());
@@ -1268,12 +1297,12 @@ impl Tree {
         let mut p = Policies::default();
         let mut warn = vec![];
         let mut text = String::new();
-        let datacenter = self.nodes.iter().any(|n| n.line == DATACENTER);
+        let defaults = Defaults::of(&self.nodes);
         let common: Vec<&Node> = self.nodes.iter().filter(|n| for_all_instances(&toks(n.line.strip_prefix("no ").unwrap_or(&n.line)))).collect();
         // They are also judged when there is no instance yet.
         if !common.is_empty() {
             let n = Node { line: "router bgp 1".into(), sub: common.iter().copied().cloned().collect() };
-            compile_instance(&n, 1, None, datacenter, &mut warn)?;
+            compile_instance(&n, 1, None, defaults, &mut warn)?;
         }
         for n in &self.nodes {
             let t = toks(&n.line);
@@ -1293,7 +1322,7 @@ impl Tree {
                     // An instance can have the same for itself.
                     let sub = common.iter().copied().chain(&n.sub).cloned().collect();
                     let n = Node { line: n.line.clone(), sub };
-                    c.instances.push(compile_instance(&n, asn, vrf, datacenter, &mut warn)?);
+                    c.instances.push(compile_instance(&n, asn, vrf, defaults, &mut warn)?);
                 }
                 ["debug", "bgp", ref w @ ..] => {
                     let w = w.join(" ");
@@ -1511,6 +1540,12 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
                                 match *v {
                                     "rt" => sub = 2,
                                     "soo" => sub = 3,
+                                    "nt" => sub = 9,
+                                    "color" => sub = 0x0b,
+                                    // FRR writes this one as it shows it.
+                                    v if v.starts_with("Color:") => out.push(color(&v[6..])?.to_vec()),
+                                    v if sub == 9 => out.push(node_target(v)?.to_vec()),
+                                    v if sub == 0x0b => out.push(color(v)?.to_vec()),
                                     v => out.push(parse_ecomm(sub, v).ok_or("bad extended community")?.to_vec()),
                                 }
                             }
@@ -1520,6 +1555,7 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
                 }
             }
         }
+        ["mac", "access-list", _, "remark", ..] => {}
         ["mac", "access-list", name, rest @ ..] => {
             let (seq, rest) = sequence(rest)?;
             let bad = || "bad MAC address".to_string();
@@ -1596,7 +1632,11 @@ fn compile_rpki(vrf: Option<String>, n: &Node) -> Result<crate::rpki::Rpki, Stri
                     ["tcp", h, p] | [h, p] => (h, p, None),
                     _ => return Err(e("incomplete".into())),
                 };
-                let port = num(port).map_err(e)?;
+                let port = match port {
+                    "rpki-rtr" => 323,
+                    "rpki-rtr-tls" => 324,
+                    p => num(p).map_err(e)?,
+                };
                 r.caches.push(Cache { host: host.into(), port, ssh, source, preference });
             }
             _ => return Err(e("unknown statement".into())),
@@ -1612,6 +1652,20 @@ fn rpki_state(v: &str) -> Result<u8, String> {
         "invalid" => Ok(3),
         _ => Err("bad RPKI state".into()),
     }
+}
+
+/// `address` or `address:0`
+fn node_target(x: &str) -> Result<[u8; 8], String> {
+    let a = x.split(':').next().unwrap_or(x).parse::<Ipv4Addr>().map_err(|_| "bad node target")?.octets();
+    Ok([1, 9, a[0], a[1], a[2], a[3], 0, 0])
+}
+
+/// `CO:value` with the CO bits written out, e.g. `01:100`.
+fn color(x: &str) -> Result<[u8; 8], String> {
+    let (co, n) = x.split_once(':').unwrap_or(("00", x));
+    let co = u8::from_str_radix(co, 2).ok().filter(|c| *c < 4).ok_or("bad color")?;
+    let n = num::<u32>(n)?.to_be_bytes();
+    Ok([3, 0x0b, co << 6, 0, n[0], n[1], n[2], n[3]])
 }
 
 fn compile_rm_line(t: &[&str], e: &mut RmEntry) -> Result<(), String> {
@@ -1641,6 +1695,7 @@ fn compile_rm_line(t: &[&str], e: &mut RmEntry) -> Result<(), String> {
             ["prefix-list", n] => m.push(Match::NextHopList(*f == "ipv6", n.to_string())),
             ["address", a] => m.push(Match::NextHop(ip(a)?)),
             ["type", "blackhole"] => m.push(Match::Blackhole(*f == "ipv6")),
+            ["prefix-len", n] => m.push(Match::NextHopLen(*f == "ipv6", num(n)?)),
             [n] => m.push(match ip(n) {
                 Ok(a) => Match::NextHop(a),
                 Err(_) => Match::NextHopList(*f == "ipv6", format!("acl:{n}")),
@@ -1732,26 +1787,11 @@ fn compile_rm_line(t: &[&str], e: &mut RmEntry) -> Result<(), String> {
             s.push(Set::ExtCommunity(sub, c));
         }
         ["set", "extcommunity", "nt", v @ ..] => {
-            let c = v
-                .iter()
-                .map(|x| {
-                    let a = x.split(':').next().unwrap_or(x).parse::<Ipv4Addr>().map_err(|_| "bad node target")?.octets();
-                    Ok([1, 9, a[0], a[1], a[2], a[3], 0, 0])
-                })
-                .collect::<Result<_, String>>()?;
+            let c = v.iter().map(|x| node_target(x)).collect::<Result<_, String>>()?;
             s.push(Set::ExtCommunity(9, c));
         }
         ["set", "extcommunity", "color", v @ ..] => {
-            // `CO:value` with the CO bits written out, e.g. `01:100`.
-            let c = v
-                .iter()
-                .map(|x| {
-                    let (co, n) = x.split_once(':').unwrap_or(("00", x));
-                    let co = u8::from_str_radix(co, 2).ok().filter(|c| *c < 4).ok_or("bad color")?;
-                    let n = num::<u32>(n)?.to_be_bytes();
-                    Ok([3, 0x0b, co << 6, 0, n[0], n[1], n[2], n[3]])
-                })
-                .collect::<Result<_, String>>()?;
+            let c = v.iter().map(|x| color(x)).collect::<Result<_, String>>()?;
             s.push(Set::ExtCommunity(0x0b, c));
         }
         ["set", "extcommunity", "bandwidth", v, o @ ..] => {
@@ -1763,15 +1803,8 @@ fn compile_rm_line(t: &[&str], e: &mut RmEntry) -> Result<(), String> {
             s.push(Set::Bandwidth(b, o.contains(&"non-transitive")));
         }
         ["set", "extended-comm-list", n, "delete"] => s.push(Set::ExtCommListDelete(n.to_string())),
-        ["set", "local-preference", v] => s.push(Set::LocalPref(Arith::parse(v).ok_or("bad number")?)),
-        ["set", "metric", v] => s.push(Set::Metric(match *v {
-            "igp" => Metric::Igp,
-            "aigp" => Metric::Aigp,
-            "rtt" => Metric::Rtt(Arith::Set(0)),
-            "+rtt" => Metric::Rtt(Arith::Add(0)),
-            "-rtt" => Metric::Rtt(Arith::Sub(0)),
-            v => Metric::Num(Arith::parse(v).ok_or("bad number")?),
-        })),
+        ["set", "local-preference", v] => s.push(Set::LocalPref(Metric::parse(v).ok_or("bad number")?)),
+        ["set", "metric", v] => s.push(Set::Metric(Metric::parse(v).ok_or("bad number")?)),
         ["set", "origin", v] => s.push(Set::Origin(origin(v)?)),
         ["set", "weight", v] => s.push(Set::Weight(num(v)?)),
         ["set", "tag", "untagged"] => s.push(Set::Tag(0)),
@@ -1986,17 +2019,21 @@ fn compile_instance(
     n: &Node,
     asn: u32,
     vrf: Option<String>,
-    datacenter: bool,
+    Defaults { datacenter, version }: Defaults,
     warn: &mut Vec<String>,
 ) -> Result<Instance, String> {
     let mut i = default_instance(asn, vrf);
     if datacenter {
-        (i.ebgp_requires_policy, i.deterministic_med, i.show_hostname) = (false, true, true);
+        (i.deterministic_med, i.show_hostname, i.show_nh_hostname) = (true, true, true);
     }
+    i.ebgp_requires_policy = !datacenter && version >= (7, 4);
+    i.import_check = datacenter || version >= (7, 4);
+    i.suppress_duplicates = version >= (7, 6);
+    (i.gr_notification, i.hard_admin_reset) = (version >= (8, 3), version >= (8, 3));
     // Neighbour statements are collected first, because a peer group can be
     // configured after its members.
     let mut nbr: NbrLines = BTreeMap::new();
-    let mut first_as = true;
+    let mut first_as = version >= (9, 1);
     let (mut cap_version, mut cap_link_local, mut cap_dynamic) = (datacenter.then_some(true), false, datacenter);
     let mut add_nbr = |fam: Option<Family>, no: bool, t: &[&str]| {
         let list = nbr.entry(t[1].to_string()).or_default();
@@ -2077,7 +2114,7 @@ fn compile_instance(
                     ["default", "ipv4-unicast"] => i.default_ipv4_unicast = on,
                     ["default", "shutdown"] => i.default_shutdown = true,
                     ["default", "show-hostname"] => i.show_hostname = on,
-                    ["default", "show-nexthop-hostname"] => i.show_nh_hostname = true,
+                    ["default", "show-nexthop-hostname"] => i.show_nh_hostname = on,
                     ["default", "software-version-capability", o @ ..] => cap_version = on.then_some(o.is_empty()),
                     ["default", "link-local-capability"] => cap_link_local = true,
                     ["default", "dynamic-capability"] => cap_dynamic = on,
@@ -2234,12 +2271,19 @@ fn compile_instance(
         }
         Ok(p)
     };
+    // FRR writes that a neighbour is a member before its AS, and it can also have none at all.
+    let idle = |mut p: PeerConf| {
+        if p.remote_as == RemoteAs::As(0) {
+            p.shutdown.get_or_insert_with(|| NO_AS.into());
+        }
+        p
+    };
     let mut peers = BTreeMap::new();
     let mut groups = BTreeMap::new();
     for name in nbr.keys() {
         if let Ok(a) = name.parse::<IpAddr>() {
-            let p = build(name, a, warn)?;
-            if p.remote_as == RemoteAs::As(0) {
+            let p = idle(build(name, a, warn)?);
+            if p.remote_as == RemoteAs::As(0) && p.group.is_none() {
                 return Err(format!("neighbor {name}: remote-as is missing"));
             }
             peers.insert(a, p);
@@ -2247,10 +2291,7 @@ fn compile_instance(
             groups.insert(name.clone(), build(name, IpAddr::V4(Ipv4Addr::UNSPECIFIED), warn)?);
         } else if is_unnumbered(name) {
             let a = unnumbered_id(name);
-            let mut p = build(name, a, warn)?;
-            if p.remote_as == RemoteAs::As(0) {
-                return Err(format!("neighbor {name}: remote-as is missing"));
-            }
+            let mut p = idle(build(name, a, warn)?);
             p.interface = Some(name.clone());
             peers.insert(a, p);
         } else {

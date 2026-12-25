@@ -14,6 +14,7 @@ pub mod grammar;
 pub mod guard;
 pub mod host;
 pub mod hostname;
+pub mod kept;
 pub mod logging;
 pub mod monitor;
 pub mod notices;

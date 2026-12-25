@@ -64,7 +64,9 @@ fn option(b: &mut Vec<u8>, ty: u8, body: &[u8]) {
 
 /// `prefixes`: of the interface's addresses. The kernel fills in the checksum.
 fn compose(c: &RaConf, interval: u32, mac: &[u8], prefixes: &[(Prefix, Ipv6Addr)]) -> Vec<u8> {
-    let lifetime = c.lifetime.unwrap_or((interval / 1000 * 3).clamp(1, 9000) as u16);
+    // Three times as long, in seconds.
+    let long = (interval as u64 * 3 / 1000).max(1) as u32;
+    let lifetime = c.lifetime.unwrap_or(long.min(9000) as u16);
     let pref = match c.preference.filter(|_| lifetime != 0) {
         Some(Preference::High) => 1 << 3,
         Some(Preference::Low) => 3 << 3,
@@ -104,7 +106,7 @@ fn compose(c: &RaConf, interval: u32, mac: &[u8], prefixes: &[(Prefix, Ipv6Addr)
         o.extend(addr.octets());
         option(&mut b, 3, &o);
     }
-    let dns_life = |l: &Option<u32>| l.unwrap_or(interval / 1000 * 3).to_be_bytes();
+    let dns_life = |l: &Option<u32>| l.unwrap_or(long).to_be_bytes();
     for (a, l) in &c.rdnss {
         option(&mut b, 25, &[&[0, 0][..], &dns_life(l), &a.octets()].concat());
     }
@@ -117,10 +119,10 @@ fn compose(c: &RaConf, interval: u32, mac: &[u8], prefixes: &[(Prefix, Ipv6Addr)
         o.push(0);
         option(&mut b, 31, &o);
     }
-    if let Some((p, l)) = &c.nat64 {
+    for (p, l) in &c.nat64 {
         let code = [96, 64, 56, 48, 40, 32].iter().position(|l| *l == p.len()).unwrap_or(0) as u16;
-        let life = l.unwrap_or((interval / 1000 * 3).min(65535) as u16).div_ceil(8).min(8191);
-        let IpAddr::V6(a) = p.addr() else { return b };
+        let life = l.unwrap_or(long.min(65535) as u16).div_ceil(8).min(8191);
+        let IpAddr::V6(a) = p.addr() else { continue };
         option(&mut b, 38, &[&(life << 3 | code).to_be_bytes()[..], &a.octets()[..12]].concat());
     }
     b
@@ -417,7 +419,7 @@ mod tests {
         let c = RaConf {
             managed: true, preference: Some(Preference::High), mtu: Some(1400), lifetime: Some(1800),
             rdnss: vec![("2001:db8::53".parse().unwrap(), Some(60))], dnssl: vec![("example.com".into(), None)],
-            nat64: Some(("64:ff9b::/96".parse().unwrap(), None)),
+            nat64: [("64:ff9b::/96".parse().unwrap(), None)].into(),
             ..Default::default()
         };
         let own = ("2001:db8:1::/64".parse().unwrap(), "2001:db8:1::1".parse().unwrap());

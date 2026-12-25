@@ -65,7 +65,8 @@ const NAMES: [(Debug, &str, bool); 30] = [
     (Debug::ZEBRA, "% zebra", true),
     (Debug::MLAG, "% mlag", true),
     (Debug::BSM, "% bsm", true),
-    (Debug::VXLAN, "pim vxlan", false),
+    // Written for IPv6 as well, where it has no meaning.
+    (Debug::VXLAN, "% vxlan", true),
     (Debug::SSMPINGD, "ssmpingd", true),
     (Debug::HELLO, "% packets hello", true),
     (Debug::JOINS, "% packets joins", true),

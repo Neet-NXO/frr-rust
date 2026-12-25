@@ -401,6 +401,13 @@ impl Protocol for Manager {
         let ["debug", "eigrp", ref w @ ..] = w[..] else { return self.conf.configure(l) };
         // `packet` is how FRR writes it.
         let w = if w.last() == Some(&"detail") { &w[..w.len() - 1] } else { w };
+        // `packets all` in FRR also leads to these: two kinds without a name, one that does not
+        // exist here, and one spelled differently.
+        let w = match w {
+            ["packet"] | ["packet", "probe"] => return Ok(()),
+            ["packet", "SIA", "query"] => &["packet", "siaquery"][..],
+            w => w,
+        };
         let (kinds, dir): (&[&str], &[&str]) = match w {
             ["packets" | "packet", "all"] => (&KINDS, &[]),
             ["packets" | "packet", "all", d] => (&KINDS, &[d]),

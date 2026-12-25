@@ -4,8 +4,11 @@
 use super::*;
 use std::fmt::Write;
 
-/// Priority of the rule for sequence number 0, as in FRR.
-const FIRST_RULE: u32 = 300;
+/// Priority of the rule for a sequence number, as in FRR: 300 for the first one, and for the
+/// last one, 700, just before the kernel's rule for VRFs.
+fn priority(seq: u32) -> u32 {
+    299 + seq
+}
 /// Rules for packets marked by a filter come before all others.
 pub(super) const MARK_RULE: u32 = 200;
 /// The part of the packet mark that says where a filter has redirected to.
@@ -120,8 +123,9 @@ impl Server {
     fn resilience(&mut self, g: Option<rib::Resilient>) -> Option<rib::Resilient> {
         let g = g?;
         let there = net::has_resilient_groups(&mut self.ctl);
-        if !there && !std::mem::replace(&mut self.pbr.logged, true) {
-            crate::log!("nexthop-group: resilient groups need Linux 5.13 or later; flows can move to other next hops when a group changes");
+        let need = if there { "next hop objects (`zebra nexthop kernel enable`)" } else { "Linux 5.13 or later" };
+        if !(there && self.uses_objects()) && !std::mem::replace(&mut self.pbr.logged, true) {
+            crate::log!("nexthop-group: resilient groups need {need}; flows can move to other next hops when a group changes");
         }
         there.then_some(g)
     }
@@ -293,13 +297,13 @@ impl Server {
                 if let Some(mark) = self.pbr.sequence_marks.get(&(map.clone(), *seq)) {
                     // The filter has looked at all the rest.
                     for v6 in families.iter().filter(|v6| m.fits(**v6)) {
-                        rules.insert(Rule { v6: *v6, priority: FIRST_RULE + seq, iif: ifname.clone(), mark: Some((*mark, MARK_MASK)), table, ..Default::default() });
+                        rules.insert(Rule { v6: *v6, priority: priority(*seq), iif: ifname.clone(), mark: Some((*mark, MARK_MASK)), table, ..Default::default() });
                     }
                     continue;
                 }
                 for v6 in families.iter().filter(|v6| m.fits(**v6)) {
                     rules.insert(Rule {
-                        v6: *v6, priority: FIRST_RULE + seq, iif: ifname.clone(), src: m.src, dst: m.dst, proto: m.proto.unwrap_or(0),
+                        v6: *v6, priority: priority(*seq), iif: ifname.clone(), src: m.src, dst: m.dst, proto: m.proto.unwrap_or(0),
                         sport: m.sport.map(|p| (p, p)), dport: m.dport.map(|p| (p, p)), dscp: m.dscp, mark: m.mark.map(|m| (m, u32::MAX)), table,
                     });
                 }
@@ -382,9 +386,6 @@ impl Server {
             (true, ["match", "vlan" | "pcp", _]) => {
                 return Err("Linux takes the VLAN tag off before it routes; give the policy to the interface of the VLAN instead".into())
             }
-            (true, ["set", "vlan" | "pcp" | "queue-id", _] | ["strip", "vlan"]) => {
-                return Err("this needs forwarding hardware; in Linux the outgoing interface decides about the VLAN tag".into())
-            }
             _ => return Err(CmdError::Unknown),
         }
         if !m.fits(false) && !m.fits(true) {
@@ -434,9 +435,9 @@ impl Server {
         match w {
             ["map", name @ ..] => {
                 for ((n, seq), m) in self.conf.pbr_maps.iter().filter(|m| name.first().is_none_or(|n| *n == m.0 .0)) {
-                    let _ = writeln!(s, "pbr-map {n} seq {seq} rule {}", FIRST_RULE + seq);
+                    let _ = writeln!(s, "pbr-map {n} seq {seq} rule {}", priority(*seq));
                     s += &m.render();
-                    let at = FIRST_RULE + seq;
+                    let at = priority(*seq);
                     let users: Vec<&str> = self.pbr.rules.iter().filter(|r| r.priority == at && self.conf.ifs.get(&r.iif).is_some_and(|c| c.pbr_policy.as_ref() == Some(n))).map(|r| r.iif.as_str()).collect::<BTreeSet<_>>().into_iter().collect();
                     let _ = writeln!(s, " installed for: {}", if users.is_empty() { "-".into() } else { users.join(" ") });
                     for (_, e) in self.pbr.failed.iter().filter(|r| r.0.priority == at) {
@@ -473,7 +474,7 @@ impl Server {
         let policy = |n: &str| self.conf.ifs.get(n).and_then(|c| c.pbr_policy.as_ref());
         Ok(match w {
             ["map", name @ ..] => Json::Array(self.conf.pbr_maps.iter().filter(|m| name.first().is_none_or(|n| *n == m.0 .0)).map(|((n, seq), m)| {
-                let at = FIRST_RULE + seq;
+                let at = priority(*seq);
                 let users: BTreeSet<&str> = self.pbr.rules.iter().filter(|r| r.priority == at && policy(&r.iif) == Some(n)).map(|r| r.iif.as_str()).collect();
                 let rules: Vec<Json> = m.render().lines().map(|l| l.trim().into()).collect();
                 let refused: Vec<Json> = self.pbr.failed.iter().filter(|r| r.0.priority == at).map(|r| r.1.to_string().into()).collect();
