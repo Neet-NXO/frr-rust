@@ -15,8 +15,11 @@ frr-rust 是使用 Rust 编写的 Linux 路由协议套件。项目以 [FRRoutin
 - 每个协议运行在独立的进程中。协议进程异常退出后，主进程会将其重新启动并恢复配置，其间该协议的路由保留在内核中。
 - 在 140 万条 BGP 路径的测试中，frr-rust 的收敛时间为 1.4 秒，内存占用为 246 MB；FRR 分别为 12.7 秒和 1212 MB。详见[性能](#性能)。
 - 报文解析全部使用安全的 Rust 代码。在本仓库中，`unsafe` 代码仅存在于 [`crates/sys`](crates/sys)，其他 crate 均由编译器禁止使用。
-- 配置变更支持事务方式，提供差异比较、有效性检查、限时确认和自动回滚。
-- 接口、地址和 VRF 与内核双向同步。使用 `ip` 等工具修改已配置的项目后，运行配置随之更新。
+- 所有协议的配置变更均支持事务方式，提供差异比较、有效性检查、限时确认和自动回滚。
+- 可通过配置创建和管理接口、地址与 VRF，并与内核双向同步。
+- 内置 MLAG，不依赖外部软件。
+
+FRR 不提供的功能见[与 FRR 的对比](#与-frr-的对比)，使用方法见[配置示例](#配置示例)。
 
 ### 支持的协议和功能
 
@@ -107,6 +110,165 @@ r1# show ip bgp summary
 
 命令行、配置管理、SNMP、NETCONF 和 gRPC 的使用方法见 [`crates/frr`](crates/frr/README.md)。
 
+## 配置示例
+
+以下示例说明 FRR 不提供或行为不同的功能。
+
+### 接口和 VRF
+
+以下语句在内核中创建 VRF、网桥和 VLAN 接口：
+
+```
+r1# configure terminal
+r1(config)# vrf RED
+r1(config-vrf)# table 100
+r1(config-vrf)# exit-vrf
+r1(config)# interface br0 vrf RED
+r1(config-if)# type bridge
+r1(config-if)# ip address 10.5.0.1/24
+r1(config-if)# exit
+r1(config)# interface eth1.10
+r1(config-if)# type vlan 10 parent eth1
+r1(config-if)# master br0
+r1(config-if)# end
+```
+
+此后如果使用 `ip address del 10.5.0.1/24 dev br0` 删除该地址，运行配置中的相应语句也会被删除。
+
+### 查看和检查变更
+
+`show | compare` 显示待提交变更的实际效果，包括随之删除的语句。`commit check` 检查变更的有效性，但不使其生效：
+
+```
+r1# configure transaction
+r1(config)# router bgp 65001
+r1(config-router)# timers bgp 10 30
+r1(config-router)# no neighbor 192.0.2.2
+r1(config-router)# show | compare
+ router bgp 65001
+- neighbor 192.0.2.2 remote-as 65002
++ timers bgp 10 30
+r1(config-router)# commit check
+No errors
+r1(config-router)# discard
+```
+
+`configure exclusive` 在会话结束前禁止其他用户修改配置，包括 NETCONF 和 gRPC 客户端。
+
+### 进程故障恢复
+
+使用 `kill -9` 终止 BGP 进程后，其路由仍保留在内核中：
+
+```
+$ ip route show proto bgp
+10.2.0.0/16 nhid 15000003 via 192.0.2.2 dev eth0 metric 20
+```
+
+该进程会重新启动并恢复配置。`show modules` 显示重启记录（节选）：
+
+```
+r1# show modules
+Module      State        Process      Uptime  Restarts  Last failure
+core        running          176    00:00:35         0  -
+zebra       running          177    00:00:35         0  -
+bgp         running          447    00:00:10         1  the process died
+ospf        not in use         -           -         0  -
+```
+
+### 修改报文的策略路由
+
+将从 `eth1` 收到、源地址属于 10.1.0.0/16 且目的端口为 5060 的 UDP 报文发往 192.0.2.2，并标记为 DSCP EF：
+
+```
+nexthop-group WAN
+ nexthop 192.0.2.2
+exit
+pbr-map EDGE seq 10
+ match src-ip 10.1.0.0/16
+ match ip-protocol udp
+ match dst-port 5060
+ set nexthop-group WAN
+ set dscp ef
+exit
+interface eth1
+ pbr-policy EDGE
+exit
+```
+
+用于修改报文、Flowspec 和 EVPN 多归属的报文过滤器在 `-g` 选项指定的重启期结束后安装。随附的 systemd 单元将该时间设为服务启动后 120 秒。
+
+### MLAG
+
+两台路由器为同一主机提供服务，主机通过一个 LACP bond 同时连接两台路由器。第二台路由器的配置仅 `backup-address` 不同：
+
+```
+mlag
+ peer-link peerlink
+ backup-address 192.0.2.2
+ system-mac 44:38:39:ff:00:01
+exit
+interface bond1
+ mlag id 1
+exit
+```
+
+`peerlink` 和 `bond1` 须为同一网桥的端口，且 `peerlink` 上须有配置了 IP 地址的 VLAN 接口。`show mlag` 显示运行状态（节选）：
+
+```
+r1# show mlag
+MLAG: together
+  Peer link: peerlink up, session over peerlink.4094
+  Backup: 192.0.2.2 answers
+  System MAC: 44:38:39:ff:00:01, priority 32768
+  Bonds: in service
+  Conflicts: none
+```
+
+完整的配置步骤以及与 VXLAN 和组播配合使用的方法见 [`crates/mlag`](crates/mlag/README.md)。
+
+### EIGRP 和 BFD 认证
+
+以下示例配置 EIGRP 的重分发、汇总地址和认证，以及使用 MD5 的 BFD 配置模板：
+
+```
+key chain KEYS
+ key 1
+  key-string s3cret
+  cryptographic-algorithm hmac-sha-256
+ exit
+exit
+router eigrp 100
+ network 10.0.0.0/8
+ redistribute connected
+exit
+interface eth0
+ ip summary-address eigrp 100 10.1.0.0/16
+ ip authentication mode eigrp 100 hmac-sha-256
+ ip authentication key-chain eigrp 100 KEYS
+exit
+key chain BFDKEY
+ key 1
+  key-string s3cret
+  cryptographic-algorithm md5
+ exit
+exit
+bfd
+ profile AUTH
+  authentication key-chain BFDKEY
+ exit
+exit
+```
+
+### NETCONF
+
+启动 `frr` 时增加 `-M netconf` 选项，并在 `sshd_config` 中加入以下内容：
+
+```
+Subsystem netconf /usr/bin/vtysh --netconf
+```
+
+客户端即可通过 `ssh -s 主机 netconf` 连接。登录用户须为 `root` 或 `frrvty` 组成员。
+
 ## 从 FRR 迁移
 
 1. 备份 `/etc/frr/frr.conf`。
@@ -120,30 +282,84 @@ r1# show ip bgp summary
 
 systemd-networkd 默认删除由其他程序添加的路由。软件包安装的 `/usr/lib/systemd/networkd.conf.d/50-frr.conf` 会关闭此行为，该设置在 systemd-networkd 重启后生效。
 
-## 与 FRR 的差异
+## 与 FRR 的对比
+
+对比对象为 Linux 上的 FRR 10.7.1，依据为该版本的源码和文档，以及对两种实现的测试。
+
+### FRR 不具备的功能
+
+| 功能 | frr-rust | FRR 10.7.1 |
+|---|---|---|
+| `vtysh` 中的事务 | `configure transaction`、`show \| compare`、`commit check` 和 `commit`，适用于所有协议 | 事务命令行（`--tcli`）面向开发者，`vtysh` 不支持。`mgmtd` 不涵盖 BGP、OSPF、IS-IS 等协议 |
+| 限时确认提交 | `commit confirmed` 在未经确认时撤销变更，并提前通知所有已登录用户 | 仅限上述事务命令行 |
+| 配置历史 | 保留最近 20 个版本，支持 `rollback configuration N` | 编译时可选，且仅适用于已转换至 northbound 接口的守护进程 |
+| 配置保存 | 自动保存 | 需要执行 `write` |
+| 配置文件检查 | `frr -C` 在隔离的网络命名空间中，由各协议的实际代码应用该文件 | `vtysh -C` 检查语法 |
+| 协议启动 | 配置需要时启动相应进程，不再需要时停止 | 在 `/etc/frr/daemons` 中指定守护进程 |
+| 协议进程故障 | 路由保留在内核中，并恢复运行配置 | 除非平滑重启生效，否则路由被删除；重新加载已保存的配置 |
+| BFD 进程故障 | 进程重启期间会话保持 | 全部会话中断 |
+| 创建接口 | 支持 VRF、网桥、bond、VLAN、VXLAN、veth、macvlan 和 dummy 接口 | 须使用其他工具创建 |
+| 使用系统工具所作的修改 | 删除已配置的地址后，该地址同时从运行配置中删除 | 该地址仍保留在配置中 |
+| MLAG | 内置，支持 IPv4 和 IPv6 | 依赖外部程序 `clagd`，仅支持 IPv4 |
+| Flowspec 过滤 | 通过 nftables 安装，支持端口和取值范围的任意组合、限速和标记 | 未包含 netfilter 驱动，需要报文过滤器的规则不生效；未实现限速 |
+| Flowspec 校验 | 遵循 RFC 8955 和 RFC 9117 | 未实现 |
+| 策略路由 | 可匹配 ECN，并可修改地址、端口、DSCP 和 ECN | 接受相应配置，但在 Linux 上忽略 |
+| 策略路由中的下一跳组 | 支持备份组和弹性组 | 策略路由忽略这两项设置 |
+| NETCONF | 内置，支持候选配置、限时确认提交和锁 | 仅可通过可选的 Sysrepo 插件使用 |
+| BFD 认证 | 符合 RFC 5880 的 MD5 和 SHA1 | SHA1 算法与 RFC 5880 不一致，不支持 MD5 |
+| IPv6 PIM 的 BFD | `ipv6 pim bfd` | 不支持 |
+| VRRP 地址拥有者 | `priority 255` | 优先级上限为 254 |
+| IS-IS 跨自治系统流量工程 | 遵循 RFC 9346 | 执行命令后提示尚不支持 |
+| BGP-LS | 还可发布 OSPFv3 和 OpenFabric 拓扑，以及广播网络的伪节点 | 支持 IS-IS 和 OSPFv2 |
+| EIGRP | 支持重分发、汇总地址和静态邻居 | 相应语句未实现或不生效 |
+| 查看配置 | 在配置模式下使用 `show` 查看当前配置节或指定语句 | 仅可查看全部配置或单个守护进程的配置 |
+
+### 协议和平台
+
+| | frr-rust | FRR 10.7.1 |
+|---|---|---|
+| BGP，包括 VPN、EVPN、Flowspec、BGP-LS、RPKI 和 BMP | 支持 | 支持 |
+| OSPFv2、OSPFv3、IS-IS、OpenFabric | 支持 | 支持 |
+| SR-MPLS、SRv6、TI-LFA、SR Policy、PCEP | 支持 | 支持 |
+| RIP、RIPng、Babel | 支持 | 支持 |
+| EIGRP、NHRP | 支持 | 支持，标注为 alpha 阶段 |
+| PIM-SM、PIM-SSM、PIM-DM、IGMP、MLD、MSDP | 支持 | 支持 |
+| LDP、BFD、S-BFD、VRRP | 支持 | 支持 |
+| SNMP、gRPC | 支持 | 支持，编译时可选 |
+| VNC 和 RFAPI | 不支持 | 支持 |
+| ZAPI 和第三方 ZAPI 客户端 | 不支持 | 支持 |
+| Lua 脚本 | 不支持 | 支持，编译时可选 |
+| Linux 内核以外的数据面（如 DPDK）以及分布式 BFD | 不支持 | 支持 |
+| FPM | netlink 格式 | netlink 和 Protocol Buffers 格式 |
+| 操作系统 | Linux | Linux、FreeBSD、OpenBSD |
+| 预编译软件包 | 无 | 有 |
+| 生产环境使用 | 无记录 | 已广泛使用 |
+
+从 FRR 源码中提取的 2119 种配置语句中，frr-rust 可识别 2069 种。不支持的语句会被拒绝，并返回错误信息。由于不支持 ZAPI，FRR 守护进程不能与 frr-rust 在同一系统中配合使用。
+
+### 行为差异
 
 对于 FRR 不符合相关 RFC 的行为，frr-rust 以 RFC 为准，影响互通的情况除外。示例如下：
 
 | 功能 | FRR 10.7.1 | frr-rust |
 |---|---|---|
-| BGP Flowspec | 不校验所收到规则的来源 | 按照 RFC 8955 和 RFC 9117 校验 |
 | OSPFv2 `summary-address` | 不安装黑洞路由，可能导致路由环路 | 安装黑洞路由 |
+| OSPFv3 `area range` | 成员路由全部被过滤后，仍继续发布汇总路由 | 停止发布汇总路由 |
 | EIGRP | 忽略通告路由不可达的消息 | 撤销相应路由 |
-| BFD SHA1 认证 | 所用算法与 RFC 5880 不一致 | 遵循 RFC 5880，并可适配运行 FRR 的邻居 |
-
-从 FRR 源码中提取的 2119 种配置语句中，frr-rust 可识别 2069 种。不支持的语句会被拒绝，并返回错误信息。
-
-以下各项不受支持：
-
-- Linux 以外的操作系统
-- ZAPI，因此不能与 FRR 守护进程或第三方 ZAPI 客户端配合使用
-- VNC 和 RFAPI
+| BGP `addpath-tx-best-selected N` | 发送 N+1 条路径 | 发送 N 条路径 |
+| IS-IS 远程 LFA | 链路故障后 `isisd` 异常退出 | 使用备份路径 |
+| MSDP RPF 检查 | 不考虑路由由哪个邻居通告 | 遵循 RFC 3618 |
+| 删除配置 | 外层配置节删除后，删除其中的语句可能失败或重新创建该配置节 | 可按任意顺序删除语句 |
 
 完整的差异和未支持功能列表见 [docs/frr-differences.md](docs/frr-differences.md)。
 
 ## 性能
 
-下表比较两者的 BGP 实现。测试使用 5 个邻居，共 140 万条路径，在同一台机器上采用相同的配置和路由，不向内核写入路由。FRR 的数据为两次测试的平均值，frr-rust 的数据为三次测试的平均值。
+以下测试均在同一台机器上比较 frr-rust 与 FRR 10.7.1。测试路由由程序生成，其属性分布可能与实际的互联网路由表不同。
+
+### BGP
+
+测试使用 5 个邻居，共 140 万条路径，两者采用相同的配置和路由，不向内核写入路由。FRR 的数据为两次测试的平均值，frr-rust 的数据为三次测试的平均值。frr-rust 各次测试的结果相差约 20%。
 
 | | FRR 10.7.1 | frr-rust | 比值 |
 |---|---|---|---|
@@ -153,14 +369,38 @@ systemd-networkd 默认删除由其他程序添加的路由。软件包安装的
 | 向新邻居发送全表的时间 | 4.9 s | 0.53 s | 9.3 |
 | 处理 100 万条路由的邻居断开的时间 | 4.6 s | 0.62 s | 7.5 |
 
-测试路由由程序生成，其属性分布可能与实际的互联网路由表不同。frr-rust 各次测试的结果相差约 20%。
+### 内核路由
 
-测试结果和方法见以下文档：
+测试使用由另一进程提交的 150 万条 IPv4 路由，其中大部分为 /24。
 
-- [BGP](bench/README.md)（英文）
-- [RIP、EIGRP、BFD 和空闲时的内存占用](bench/protocols.md)（英文）
-- [OSPF 和 IS-IS](tools/igp_bench.py)（英文）
-- [组播](crates/frr-pim/README.md#性能)
+| | FRR 10.7.1 | frr-rust | 比值 |
+|---|---|---|---|
+| 安装全部路由的时间 | 20.75 s | 1.64 s | 12.7 |
+| 更改全部路由下一跳的时间 | 19.99 s | 0.85 s | 23.7 |
+| 撤销全部路由的时间 | 19.39 s | 1.16 s | 16.8 |
+| 进程中路由占用的内存 | 792 MiB | 19.5 MiB | 40.6 |
+
+### 其他协议
+
+| | FRR 10.7.1 | frr-rust |
+|---|---|---|
+| OSPFv2，2500 台路由器和 20,000 条外部前缀：CPU 时间 | 0.17–0.18 s | 0.05–0.06 s |
+| OSPFv2，相同网络：内存 | 41 MB | 14 MB |
+| IS-IS，相同网络：CPU 时间 | 1.8–2.5 s | 0.07–0.09 s |
+| IS-IS，相同网络：内存 | 560 MB | 28 MB |
+| PIM，5000 个 (S,G) Join：安装完成的时间 | 48.9 s | 1.1 s |
+| PIM，Join 完成后：内存 | 19.6 MiB | 14.7 MiB |
+| RIP，10,000 条路由：CPU 时间 | 0.17–0.18 s | 0.04 s |
+| RIP，10,000 条路由：内存 | 41.8 MB | 25.7 MB |
+| EIGRP，10,000 条路由：CPU 时间 | 0.20 s | 0.08 s |
+| EIGRP，10,000 条路由：内存 | 40.7 MB | 30.4 MB |
+| BFD，300 个会话，间隔 300 ms：CPU 占用率 | 6.4–7.0% | 7.7–8.1% |
+| BFD，300 个会话：内存 | 31 MB | 23 MB |
+| 未配置协议：内存（FRR 运行 18 个守护进程） | 91 MB | 18 MB |
+
+PIM 测试在没有硬件虚拟化支持的虚拟机中进行，其时间仅可用于相互比较。OSPF、IS-IS 和 PIM 的内存为协议进程的内存；RIP、EIGRP 和 BFD 的内存为路由器全部进程的内存。
+
+测试结果和方法见：[BGP](bench/README.md)（英文）、[内核路由](bench/zebra.md)（英文）、[OSPF 和 IS-IS](tools/igp_bench.py)（英文）、[组播](crates/frr-pim/README.md#性能)、[RIP、EIGRP、BFD 和空闲时的内存占用](bench/protocols.md)（英文）。
 
 ## 架构
 
