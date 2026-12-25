@@ -524,13 +524,14 @@ get_package() {
 
 # Unpack the new package, to try its program: $NEWFRR, or nothing if it does not run here.
 unpack() {
-	local t="$WORK/new"
+	local t="$WORK/new" r=0
 	mkdir "$t"
 	case $FORMAT in
-	deb) dpkg-deb -x "$PKG" "$t" ;;
+	deb) quiet dpkg-deb -x "$PKG" "$t" || r=$? ;;
 	rpm) quiet rpm --root "$t" -i --nodeps --noscripts --nosignature "$PKG" || true ;;
-	arch) bsdtar -xf "$PKG" -C "$t" ;;
+	arch) quiet bsdtar -xf "$PKG" -C "$t" || r=$? ;;
 	esac
+	[ $r = 0 ] || die "the package cannot be unpacked, perhaps for want of room in /var/cache (see $LOG)"
 	NEWFRR=$t/usr/sbin/frr
 	# Where the two directories are one, a package may only name this one.
 	[ -e "$NEWFRR" ] || NEWFRR=$t/usr/bin/frr
@@ -560,7 +561,7 @@ try_config() {
 
 # Also with what the package manager has said last about an error.
 die_package() {
-	tail -n 20 "$LOG" | grep -E '^ *(E|[Ee]rror|dpkg)[: ]|held by' | uniq | tail -n 3 | indent
+	tail -n 20 "$LOG" | grep -E '^ *(E|[Ee]rror|dpkg)[: ]|held by|more space' | uniq | tail -n 3 | indent
 	die "$@"
 }
 
@@ -1080,7 +1081,10 @@ upgrade_own() {
 	keep
 	# One that was interrupted at the first installation has started it now.
 	if [ -n "$RUNS" ] || answers; then
-		[ "$(running)" = "${NEW%-*}" ] || warn "Another version runs than the one that is installed. To go over to it: frr upgrade"
+		case $(running) in
+		'' | "${NEW%-*}") ;;
+		*) warn "Another version runs than the one that is installed. To go over to it: frr upgrade" ;;
+		esac
 		report
 	else
 		step "frr-rust $NEW is installed. The service does not run, as before."
