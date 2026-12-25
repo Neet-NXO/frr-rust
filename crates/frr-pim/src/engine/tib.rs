@@ -573,6 +573,9 @@ impl Engine {
             return self.recompute_dense(s, g);
         }
 
+        // Members can come when the source is known already. Its next packet is to switch over, as
+        // that of a new source does by way of (*,G).
+        let ask = self.wants_spt(s, g);
         let e = self.groups.get_mut(&g).expect("exists");
         let (rp, me, kind, blocked, rp_rpf, star_up) = (e.rp, e.rp_is_me, e.kind, e.blocked, e.rpf, e.upstream());
         let none = Star::default();
@@ -624,7 +627,7 @@ impl Engine {
             // The other router of an MLAG pair gets a copy, and accepts ours. Both sending
             // Registers with data would give the RP two copies.
             Some(v) => oifs |= bit(v),
-            None if x.reg == Reg::Join => oifs |= bit(REG_VIF),
+            None if x.reg == Reg::Join || ask && !kat => oifs |= bit(REG_VIF),
             None => {}
         }
 

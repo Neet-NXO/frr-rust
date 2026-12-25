@@ -610,7 +610,7 @@ mod new_processes {
     macro_rules! tests {
         ($every:literal: $($t:ident)*) => { $(#[test] fn $t() { check(stringify!($t), super::$t, $every) })* };
     }
-    tests!(1: neighbors_and_dr sparse_mode_with_rp_in_every_place source_before_member stay_on_the_rp_tree ssm assert_on_a_lan
+    tests!(1: neighbors_and_dr sparse_mode_with_rp_in_every_place source_before_member member_of_a_known_source stay_on_the_rp_tree ssm assert_on_a_lan
         prune_is_overridden prune_from_the_rp_tree_is_overridden
         reroute_and_neighbor_loss exclude_a_source igmp_v2_and_queriers igmp_v3_sources igmp_configuration
         bootstrap bootstrap_for_a_late_router auto_rp msdp_between_domains msdp_mesh_group dense_mode
@@ -744,6 +744,24 @@ fn source_before_member() {
     n.run(100);
     let got = n.stream(1, s, g, 5);
     got.iter().for_each(|x| expect(x, &[2, 3, 4]));
+}
+
+/// The last router has seen packets of the source that were for others on its link. A member of
+/// its own gets them over the shortest path with the next one, not only once it asks the kernel.
+#[test]
+fn member_of_a_known_source() {
+    let mut n = Net::new(&[&[1, 2], &[2, 3], &[3, 4], &[3, 5]], rp(1));
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.members(5, g, Member::Include);
+    n.run(100);
+    smooth(&n.stream(1, s, g, 10), 5);
+    assert!(!n.r[2].e.find(s, g).unwrap().e.joined);
+    n.members(4, g, Member::Include);
+    n.run(100);
+    n.stream(1, s, g, 2).iter().for_each(|x| expect(x, &[2, 3, 4, 5]));
+    let x = n.r[2].e.find(s, g).unwrap();
+    assert!(x.e.joined && x.spt && n.r[2].k.borrow().mfc[&(s, g)].oifs & bit(REG_VIF) == 0);
 }
 
 #[test]

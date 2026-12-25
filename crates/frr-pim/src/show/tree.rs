@@ -409,7 +409,7 @@ fn outgoing(v: &View, i: &Item) -> Vec<Reason> {
     vifs(oifs & !bit(iif)).map(|vif| {
         let b = bit(vif);
         // To the last hop router members are the reason to look at packets from the RP.
-        let last_hop = vif == REG_VIF && i.s.is_none();
+        let last_hop = vif == REG_VIF && i.sg.is_none_or(|x| x.reg != Reg::Join);
         let pim = i.e.join_set() & b != 0 || vif == REG_VIF && !last_hop || i.group.kind == Kind::Dense;
         let vxlan = i.group.star.as_ref().is_some_and(|s| s.e.include & b != 0) && v.e.vxlan.values().any(|t| t.oif == Some(vif));
         let member = (i.e.include & b != 0 || last_hop) && !vxlan;
