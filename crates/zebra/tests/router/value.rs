@@ -3,8 +3,9 @@
 use module_api::handover::{pair, In, Out, Record};
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, Serializer};
+use serde_json::{json, Value as Json};
 use std::collections::BTreeMap;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::Arc;
 
 /// Any value of any structure.
@@ -84,6 +85,41 @@ impl Serialize for Value {
     }
 }
 
+/// As text. An object `{"x": ..}` stands for bytes, and `{"": ..}` for a map with keys that are
+/// no text.
+impl From<&Value> for Json {
+    fn from(v: &Value) -> Json {
+        match v {
+            Nil => Json::Null,
+            Bool(b) => json!(b),
+            Int(n) => if let Ok(n) = u64::try_from(*n) { json!(n) } else { json!(*n as i64) },
+            Float(n) => json!(n),
+            Str(s) => json!(s),
+            Bytes(b) => json!({ "x": b.iter().map(|b| format!("{b:02x}")).collect::<String>() }),
+            List(v) => v.iter().map(Json::from).collect(),
+            Map(v) if v.iter().all(|(k, _)| matches!(k, Str(_))) => Json::Object(v.iter().map(|(k, v)| if let Str(k) = k { (k.clone(), v.into()) } else { unreachable!() }).collect()),
+            Map(v) => json!({ "": v.iter().map(|(k, v)| json!([Json::from(k), Json::from(v)])).collect::<Json>() }),
+        }
+    }
+}
+
+impl From<&Json> for Value {
+    fn from(v: &Json) -> Value {
+        match v {
+            Json::Null => Nil,
+            Json::Bool(b) => Bool(*b),
+            Json::Number(n) => n.as_i128().map_or_else(|| Float(n.as_f64().unwrap()), Int),
+            Json::String(s) => Str(s.clone()),
+            Json::Array(v) => List(v.iter().map(Value::from).collect()),
+            Json::Object(m) => match m.iter().next() {
+                Some((k, Json::String(x))) if k == "x" => Bytes((0..x.len()).step_by(2).map(|i| u8::from_str_radix(&x[i..i + 2], 16).unwrap()).collect()),
+                Some((k, Json::Array(v))) if k.is_empty() => Map(v.iter().map(|e| ((&e[0]).into(), (&e[1]).into())).collect()),
+                _ => Map(m.iter().map(|(k, v)| (Str(k.clone()), v.into())).collect()),
+            },
+        }
+    }
+}
+
 impl Value {
     /// Sets are written in any order, so lists are taken for sets.
     fn sort(&mut self) {
@@ -111,6 +147,18 @@ impl Value {
             List(v) => v.iter().map(|x| x.key() + ",").collect(),
             Map(v) => v.iter().map(|(k, v)| k.key() + ":" + &v.key() + ",").collect(),
             _ => format!("{self:?}"),
+        }
+    }
+
+    /// Without the fields that `o` does not have.
+    fn only(&mut self, o: &Value) {
+        match (self, o) {
+            (List(a), List(b)) => a.iter_mut().zip(b).for_each(|(a, b)| a.only(b)),
+            (Map(a), Map(b)) => {
+                a.retain(|(k, _)| !matches!(k, Str(_)) || b.iter().any(|x| x.0 == *k));
+                a.iter_mut().zip(b).for_each(|(a, b)| a.1.only(&b.1));
+            }
+            _ => {}
         }
     }
 
@@ -181,6 +229,19 @@ impl Written {
         input().unwrap()
     }
 
+    /// Each record as a line: its kind, how many sockets it has, and what is in it. Those of the
+    /// connections are left out.
+    pub fn to_text(&self) -> String {
+        self.0.iter().filter(|(r, _)| !["connection", "output"].contains(&r.kind())).map(|(r, v)| json!([r.kind(), r.fds.len(), Json::from(v)]).to_string() + "\n").collect()
+    }
+    /// `s` takes the place of all sockets.
+    pub fn from_text(text: &str, s: BorrowedFd) -> Written {
+        let all = text.lines().map(|l| serde_json::from_str::<(String, usize, Json)>(l).unwrap());
+        let (w, r) = Written::new(|out| all.map(|(k, n, v)| out.put_with(&k, &Value::from(&v), &vec![s; n])).collect::<Result<(), _>>().map_err(|e| e.to_string()));
+        r.unwrap();
+        w
+    }
+
     /// Without the connections, which are not written by the RIB itself.
     fn by_kind(&self) -> BTreeMap<&str, Value> {
         let mut m = BTreeMap::new();
@@ -206,6 +267,13 @@ impl Written {
             ("advertising port", Map(m)) => m.iter().any(|f| matches!(f, (Str(n), Int(..=3)) if n == "count")),
             (_, v) => of(v, "foreign_audit"),
         })
+    }
+
+    /// The same, but only if something is missing. Another version may know more.
+    pub fn missing(&self, o: &Written) -> Vec<String> {
+        let (a, mut b) = (self.by_kind(), o.by_kind());
+        a.iter().for_each(|(k, a)| if let Some(b) = b.get_mut(k) { b.only(a) });
+        a.iter().filter_map(|(k, a)| a.differs(b.get(k).unwrap_or(&Nil), k)).collect()
     }
 
     /// What is not the same in another one that has been made of this one.

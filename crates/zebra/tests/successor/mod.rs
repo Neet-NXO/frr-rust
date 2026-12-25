@@ -34,7 +34,9 @@ fn nft() -> String {
 
 /// What the kernel has of us, and what others have told it.
 fn kernel() -> String {
-    ["-d route show table all", "-d -6 route show table all", "nexthop", "rule", "-6 rule", "link", "addr", "-f mpls route"].iter().filter(|a| ip_ok(a)).map(|a| ip(a)).collect::<String>() + &nft()
+    let all = ["-d route show table all", "-d -6 route show table all", "nexthop", "rule", "-6 rule", "link", "addr", "-f mpls route"].iter().filter(|a| ip_ok(a)).map(|a| ip(a)).collect::<String>() + &nft();
+    // Time goes on.
+    all.split_inclusive(' ').filter(|w| !w.trim_end().ends_with("sec")).collect()
 }
 
 /// A bit of everything, and clients that follow it all. Between them and the kernel nothing is
@@ -44,18 +46,29 @@ fn nobody_is_told_anything_again() {
     if !isolate() {
         return;
     }
+    let v6 = have_v6();
+    let a = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
     let (_z, h) = start();
+    let bfd = bfd_api::mock::MockBfd::new();
+    h.set_bfd(Some(Arc::new(bfd.clone())));
     conf(&h, TWO_LINKS);
     conf(&h, "interface d0\n type veth peer d1\n ip address 10.0.9.1/24\n shutdown\nip route 99.0.0.0/8 10.0.1.2\nip route 98.0.0.0/8 10.0.8.8\nip route 97.0.0.0/8 blackhole 200\n\
-        mpls label bind 30.0.0.0/8 200\nrouter-id 1.2.3.4\nnexthop-group G\n nexthop 10.0.2.2\npbr-map M seq 5\n match dst-ip 99.0.0.0/24\n set nexthop-group G\ninterface a0\n pbr-policy M");
+        mpls label bind 30.0.0.0/8 200\nrouter-id 1.2.3.4\nnexthop-group G\n nexthop 10.0.2.2\npbr-map M seq 5\n match dst-ip 99.0.0.0/24\n set nexthop-group G\ninterface a0\n pbr-policy M\n\
+        ip route 96.0.0.0/8 10.0.1.2 bfd\nip route 96.0.0.0/8 10.0.2.2 200");
+    h.set_filters(filters("ip prefix-list L permit 96.0.0.0/3 le 32\nip prefix-list L permit 20.0.0.0/6 le 32\nroute-map R permit 10\n match ip address prefix-list L"));
+    conf(&h, "ip protocol bgp route-map R");
+    eventually("BFD", || bfd.sessions().len() == 1);
+    bfd.set(a("10.0.1.2"), bfd_api::SessionState::Up);
     if have_vrf() {
         conf(&h, "vrf RED\n table 10\n ip route 10.0.0.0/8 10.9.0.2\ninterface r0\n type veth peer r1\n ip address 10.9.0.1/24\n master RED");
     }
-    if have_v6() {
-        conf(&h, "segment-routing\n srv6\n  locators\n   locator MAIN\n    prefix fc00:0:1::/48\ninterface b0\n ipv6 address 2001:db8::1/64");
+    if v6 {
+        conf(&h, "segment-routing\n srv6\n  locators\n   locator MAIN\n    prefix fc00:0:1::/48\ninterface b0\n ipv6 address 2001:db8::1/64\n ipv6 nd ra-interval 600\n ipv6 nd prefix 2001:db8::/64\n no ipv6 nd suppress-ra");
     }
-    if have_vxlan() {
-        conf(&h, "interface br10\n type bridge\n ip address 10.10.0.1/24\ninterface vx100\n type vxlan 100 local 10.0.1.1\n master br10\ninterface p1\n type veth peer p2\n master br10");
+    let vxlan = have_vxlan();
+    if vxlan {
+        conf(&h, "evpn mh startup-delay 0\ninterface br10\n type bridge\n ip address 10.10.0.1/24\ninterface vx100\n type vxlan 100 local 10.0.1.1\n master br10\ninterface p1\n type veth peer p2\n master br10\n\
+            evpn mh es-id 7\n evpn mh es-sys-mac 00:11:22:33:44:55\ninterface p3\n type veth peer p4\n master br10");
     }
     let clients = [Proto::Bgp, Proto::SrTe, Proto::Isis].map(|p| asks_for_everything(&h, p));
     let [(bgp, _), (te, _), (igp, _)] = &clients;
@@ -63,7 +76,6 @@ fn nobody_is_told_anything_again() {
     // Not to be used, and not to be reached.
     add(&**bgp, VrfId::DEFAULT, &["10.0.2.2"], &["99.0.0.0/8"]);
     add(&**bgp, VrfId::DEFAULT, &["10.7.7.7"], &["22.0.0.0/8"]);
-    let a = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
     for x in ["10.0.1.2", "10.0.8.8", "99.1.1.1"] {
         bgp.track_nexthop(VrfId::DEFAULT, a(x)).unwrap();
     }
@@ -71,12 +83,42 @@ fn nobody_is_told_anything_again() {
     bgp.allocate_labels(100).unwrap();
     te.set_policy(7, a("10.0.1.2"), Some(NextHopGroup::new(vec![NextHop::gateway(a("10.0.2.2"))], false))).unwrap();
     te.set_policy(8, a("10.0.1.2"), Some(NextHopGroup::new(vec![NextHop::gateway(a("10.6.6.6"))], false))).unwrap();
-    igp.set_protodown(net_index("b1"), false).unwrap();
+    igp.set_protodown(net_index("d1"), true).unwrap();
     if can(module_api::kernel::Feature::Mpls) {
+        conf(&h, "interface b0\n mpls enable\nmpls lsp 2000 10.0.2.2 2001");
         igp.set_label(1111, Some(LabelAction::Forward(NextHopGroup::new(vec![NextHop::gateway(a("10.0.1.2")).with_encap(label(1112).into())], false)))).unwrap();
     }
+    bgp.set_fec(p("20.0.0.0/8"), vec![FecLabel { gateway: a("10.0.1.2"), ifindex: 0, label: 1113 }]).unwrap();
+    let filters = have_nft();
+    if filters {
+        conf(&h, "pbr-map M seq 6\n match dst-port 5003\n match ip-protocol udp\n set nexthop 10.0.2.2\n set dscp ef");
+        let drops = |port| FlowRule { ipv6: false, matches: vec![FlowMatch::DestinationPort(vec![(port, port)])], actions: FlowActions { rate_bytes: Some(0), ..Default::default() }, interfaces: vec![] };
+        bgp.set_flows(VrfId::DEFAULT, vec![drops(5001), drops(5002)]).unwrap();
+    }
+    if v6 {
+        bgp.set_advertise(net_index("a0"), true).unwrap();
+        bgp.set_sid("fc00:0:1::7".parse().unwrap(), Some(SidAction::End)).unwrap();
+    }
+    if vxlan {
+        let mac = |n| [2, 0, 0, 0, 0, n];
+        let there = |dest, seq| Some(RemoteMac { dest, flags: Default::default(), seq });
+        let far = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        bgp.set_flood(100, a("10.0.1.2"), true).unwrap();
+        bgp.set_remote_mac(100, mac(1), None, there(MacDest::Vtep(a("10.0.1.2")), 0)).unwrap();
+        bgp.set_remote_mac(100, mac(2), Some(a("10.10.0.2")), there(MacDest::Vtep(a("10.0.1.2")), 5)).unwrap();
+        bgp.set_es_vteps(far, vec![a("10.0.1.2"), a("10.0.2.2")]).unwrap();
+        bgp.set_remote_mac(100, mac(3), None, there(MacDest::Segment(far), 1)).unwrap();
+        igp.set_mlag(Some(MlagSetup { peer_link: "p3".into(), ..Default::default() })).unwrap();
+        assert!(Command::new("bridge").args("fdb add 02:00:00:00:00:09 dev p1 master".split(' ')).status().unwrap().success());
+    }
+    // Its routes stay for a while.
+    let (gone, _) = client(&h, Proto::Ospf);
+    add(&*gone, VrfId::DEFAULT, &["10.0.1.2"], &["40.0.0.0/8"]);
+    gone.hold_routes(Duration::from_secs(1000)).unwrap();
+    drop(gone);
     let mut watch = wire::dial(&h.socket(), wire::WATCH).unwrap();
     watch.set_nonblocking(true).unwrap();
+    eventually("all of it", || ip("route").contains("40.0.0.0/8") && ip("route").contains("96.0.0.0/8 "));
     // Addresses are being tried, bridge ports begin to work.
     let mut quiet = Instant::now();
     let end = quiet + Duration::from_secs(60);
@@ -95,6 +137,9 @@ fn nobody_is_told_anything_again() {
         for (c, who) in clients.iter().zip(["BGP", "SR-TE", "IS-IS"]) {
             assert_eq!(told(c), [], "{who} has been told something");
         }
+    }
+    if std::env::var_os("ZEBRA_TEST_RECORD").is_some() {
+        h.record();
     }
     let written: Vec<u16> = changes.all().into_iter().filter(|t| !matches!(*t, libc::RTM_NEWNEIGH | libc::RTM_DELNEIGH | libc::RTM_GETNEIGH)).collect();
     assert!(written.is_empty(), "messages from the kernel: {written:?}");

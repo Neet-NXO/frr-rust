@@ -2,6 +2,8 @@
 //! over its work again and again, whenever a test configures or waits for something. Nobody
 //! may notice: neither the test, nor its clients, nor the kernel.
 
+// Some of it is only for the tests in `src`.
+#[allow(dead_code)]
 mod value;
 
 use bfd_api::Bfd;
@@ -172,6 +174,14 @@ impl Handle {
     /// Let another process do the work from now on.
     pub fn replace(&self) -> Result<(), String> {
         self.0.replace().map(drop)
+    }
+    /// For `src/server/handover.json`.
+    pub fn record(&self) {
+        let n = self.0.now();
+        let (all, r) = Written::new(|out| n.h.export(out));
+        r.unwrap();
+        n.h.resume();
+        print!("\n{}", all.to_text());
     }
 }
 

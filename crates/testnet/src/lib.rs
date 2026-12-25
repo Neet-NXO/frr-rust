@@ -12,7 +12,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod apart;
 pub mod pair;
+
+use apart::{Apart, Front};
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
@@ -312,6 +315,8 @@ pub struct Host {
     /// All that has been configured.
     text: Mutex<String>,
     pub services: Services,
+    /// If the RIB does not share them.
+    front: Option<Front>,
     failures: Arc<Mutex<Vec<Failure>>>,
 }
 
@@ -344,7 +349,17 @@ fn inside<T: Send>(ns: &str, f: impl FnOnce() -> T + Send) -> T {
 impl Host {
     #[track_caller]
     pub fn start(ns: &Ns, modules: &[&dyn Module], conf: &str) -> Host {
+        Host::begin(ns, modules, conf, false)
+    }
+    /// The RIB is behind a socket, as if it were another process. Then it can be replaced too.
+    #[track_caller]
+    pub fn start_apart(ns: &Ns, modules: &[&dyn Module], conf: &str) -> Host {
+        Host::begin(ns, modules, conf, true)
+    }
+    #[track_caller]
+    fn begin(ns: &Ns, modules: &[&dyn Module], conf: &str, apart: bool) -> Host {
         let services = Services::default();
+        let rib = apart.then(|| Apart::new(&services));
         let failures = Arc::new(Mutex::new(vec![]));
         let zebra = zebra::module::ZebraModule {
             graceful: Duration::ZERO,
@@ -352,12 +367,11 @@ impl Host {
         };
         let state = std::env::temp_dir().join(format!("state-{}", ns.name));
         std::fs::create_dir_all(&state).unwrap();
-        let mods = inside(&ns.name, || {
-            let start = |m: &&dyn Module| {
-                m.start(context(m.name(), false, &state, &services, &failures)).unwrap()
-            };
-            let zebra: &dyn Module = &zebra;
-            [&zebra].into_iter().chain(modules).map(start).collect::<Vec<_>>()
+        let (mods, front) = inside(&ns.name, || {
+            let start = |m: &dyn Module, s: &Services| m.start(context(m.name(), false, &state, s, &failures)).unwrap();
+            let zebra = start(&zebra, rib.as_ref().map_or(&services, |r| &r.services));
+            let front = rib.map(|r| Front::new(&state, r, &services));
+            ([zebra].into_iter().chain(modules.iter().map(|m| start(*m, &services))).collect::<Vec<_>>(), front)
         });
         let h = Host {
             ns: ns.name.clone(),
@@ -366,6 +380,7 @@ impl Host {
             names: ["zebra"].into_iter().chain(modules.iter().map(|m| m.name())).collect(),
             text: Mutex::default(),
             services,
+            front,
             failures,
         };
         h.conf(conf);
@@ -392,8 +407,11 @@ impl Host {
     pub fn try_replace(&self, m: &dyn Module, between: impl FnOnce() -> Result<(), String>) -> Result<Duration, String> {
         let i = self.names.iter().position(|n| *n == m.name()).expect("a module of this host");
         let old = self.mods()[i].clone();
+        let front = self.front.as_ref().filter(|_| i == 0);
+        let rib = front.map(|_| Apart::new(&self.services));
+        let services = rib.as_ref().map_or(&self.services, |r| &r.services);
         let new = inside(&self.ns, || {
-            let new = m.start(context(m.name(), true, &self.state, &self.services, &self.failures)).unwrap();
+            let new = m.start(context(m.name(), true, &self.state, services, &self.failures)).unwrap();
             new.configure(&parse(&self.text.lock().unwrap()));
             new.loaded(true);
             new
@@ -429,8 +447,14 @@ impl Host {
         }
         let ready = Instant::now();
         inside(&self.ns, || {
+            if let Some(f) = front {
+                f.offer(None);
+            }
             old.release();
             new.go();
+            if let Some(f) = front {
+                f.offer(rib);
+            }
         });
         eprintln!("{}: replaced after {:?} and {:?}", m.name(), ready - start, ready.elapsed());
         self.mods.lock().unwrap()[i] = new;

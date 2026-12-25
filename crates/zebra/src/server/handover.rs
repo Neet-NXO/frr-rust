@@ -518,3 +518,31 @@ impl Server {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/router/value.rs"]
+#[allow(dead_code)]
+mod value;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Everything that the first version that could do this has written is understood, and
+    /// nothing of it is lost. `ZEBRA_TEST_RECORD=1` lets the test
+    /// `nobody_is_told_anything_again` print this file, but it is not to be changed.
+    #[test]
+    fn records_of_the_first_version() {
+        let s = NlSock::open(&[], 1 << 16).unwrap();
+        let first = value::Written::from_text(include_str!("handover.json"), s.as_fd());
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let waker = Arc::new(Wake::new().unwrap());
+        let h = Handle { tx, waker: waker.clone(), next_client: Default::default(), fronts: Default::default() };
+        let mut new = Server::new(Options { wait: true, successor: true, ..Default::default() }, h, rx, waker).unwrap();
+        new.take_over(&mut first.read(false)).unwrap();
+        let (again, r) = value::Written::new(|out| new.export(out).map_err(|e| e.to_string()));
+        r.unwrap();
+        let d = first.missing(&again);
+        assert!(d.is_empty(), "{d:#?}");
+    }
+}
