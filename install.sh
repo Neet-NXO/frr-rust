@@ -988,7 +988,7 @@ back_own() {
 			sleep 2
 		done
 		runs=$(running)
-		if [ "$v" = "$OWN" ] && [ "$runs" != "${OWN%-*}" ]; then
+		if [ "$v" = "$OWN" ] && [ "$runs" != "${OWN%-*}" ] && { active || [ -n "$runs" ]; }; then
 			step "Going back to it"
 			go_over "$(own_program)" upgrade
 			if [ "$STATUS" = 0 ]; then runs=${OWN%-*}; else runs=$(running); fi
