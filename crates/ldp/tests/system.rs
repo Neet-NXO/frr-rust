@@ -1,9 +1,10 @@
 //! LDP over real sockets, between ourselves and with the original FRR.
 
 use ldp::packet::{self, Body, Capabilities, Fec, Hello, Init, LabelMsg, LabelOp, Message, PORT};
-use ldp_api::LdpSync;
+use ldp_api::{Asking, LdpSync, RemoteLabels, Tunnel};
 use module_api::{CmdError, Command, ConfigLine, Context, Instance, Module, Stop};
 use proto_rt::wire::Rd;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex};
@@ -549,6 +550,27 @@ impl Drop for Kernel {
     }
 }
 
+/// One every 5 ms, all of which are answered.
+struct Ping(std::process::Child);
+impl Ping {
+    fn start(n: &Ns, from: &str, to: &str) -> Ping {
+        let mut c = std::process::Command::new("ip");
+        let c = c.args(["netns", "exec", &n.name, "ping", "-q", "-i", "0.005", "-W", "1", "-I", from, to]);
+        Ping(c.stdout(std::process::Stdio::piped()).spawn().unwrap())
+    }
+    #[track_caller]
+    fn end(mut self) {
+        sh(&format!("kill -INT {}", self.0.id())).unwrap();
+        let mut s = String::new();
+        self.0.stdout.take().unwrap().read_to_string(&mut s).unwrap();
+        self.0.wait().unwrap();
+        println!("{s}");
+        // The last one can be under way.
+        let count: Vec<u32> = s.lines().find(|l| l.contains("transmitted")).unwrap().split(' ').filter_map(|w| w.parse().ok()).collect();
+        assert!(count[0] > 200 && count[0] - count[1] <= 1, "{s}");
+    }
+}
+
 #[test]
 fn another_process_goes_on() {
     if !available() {
@@ -591,11 +613,7 @@ fn another_process_goes_on() {
     std::thread::sleep(secs(1));
     let before: Vec<_> = hosts.iter().map(|h| (sessions(h), bindings(h))).collect();
     let since = Instant::now() - secs(seconds_up(&ha, "2.2.2.2").min(seconds_up(&hc, "2.2.2.2")));
-    let mut ping = std::process::Command::new("ip")
-        .args(["netns", "exec", &n[0].name, "ping", "-q", "-i", "0.005", "-W", "1", "-I", "1.1.1.1", "3.3.3.3"])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let ping = Ping::start(&n[0], "1.1.1.1", "3.3.3.3");
     std::thread::sleep(millis(200));
     let links = [n[1].ifindex("eth0"), n[1].ifindex("eth1")].map(|i| (i, true));
     for h in [&hb, &hb, &ha, &hc, &hb] {
@@ -615,14 +633,7 @@ fn another_process_goes_on() {
     for (h, nbr) in [(&ha, "2.2.2.2"), (&hc, "2.2.2.2"), (&hb, "1.1.1.1"), (&hb, "3.3.3.3")] {
         assert!(secs(seconds_up(h, nbr) + 2) > since.elapsed(), "{nbr} is up for {}", seconds_up(h, nbr));
     }
-    sh(&format!("kill -INT {}", ping.id())).unwrap();
-    let mut s = String::new();
-    ping.stdout.take().unwrap().read_to_string(&mut s).unwrap();
-    ping.wait().unwrap();
-    println!("{s}");
-    // The last one can be under way.
-    let count: Vec<u32> = s.lines().find(|l| l.contains("transmitted")).unwrap().split(' ').filter_map(|w| w.parse().ok()).collect();
-    assert!(count[0] > 200 && count[0] - count[1] <= 1, "{s}");
+    ping.end();
     for w in &watches {
         assert_eq!(w.changes(), Vec::<String>::new());
     }
@@ -642,6 +653,125 @@ fn another_process_goes_on() {
     if mpls {
         eventually("no labels", 5, || n[1].sh("ip -f mpls route").is_empty());
     }
+}
+
+/// Sessions over IPv6, with labels for both.
+#[test]
+fn both_families_go_on() {
+    if !available() || !has_ipv6() {
+        return;
+    }
+    let mpls = has_mpls();
+    let n = row(["a", "b", "c"]);
+    for (i, a) in [(0, "eth0 1::1"), (1, "eth0 1::2"), (1, "eth1 2::2"), (2, "eth1 2::3")] {
+        let (dev, a) = a.split_once(' ').unwrap();
+        n[i].sh(&format!("ip addr add 2001:db8:{a}/64 dev {dev} nodad"));
+    }
+    let conf = |r: u8, ifs: &[&str], routes: &[(u8, &str)]| {
+        let mut s: String = routes.iter().map(|(o, via)| format!("ipv6 route 2001:db8::{o}/128 2001:db8:{via}\n")).collect();
+        s += &conf(r, ifs, "", "");
+        let ifs: String = ifs.iter().map(|i| format!("  interface {i}\n  exit\n")).collect();
+        s + &format!("mpls ldp\n address-family ipv6\n  discovery transport-address 2001:db8::{r}\n{ifs} exit-address-family\nexit\n")
+    };
+    for (i, n) in n.iter().enumerate() {
+        n.sh(&format!("ip addr add 2001:db8::{}/128 dev lo; sysctl -qw net.ipv6.conf.all.forwarding=1", i + 1));
+    }
+    let ha = Host::start(&n[0], &[&ldp::MODULE], &conf(1, &["eth0"], &[(2, "1::2"), (3, "1::2")]));
+    let hb = Host::start(&n[1], &[&ldp::MODULE], &conf(2, &["eth0", "eth1"], &[(1, "1::1"), (3, "2::3")]));
+    let hc = Host::start(&n[2], &[&ldp::MODULE], &conf(3, &["eth1"], &[(2, "2::2"), (1, "2::2")]));
+    let hosts = [&ha, &hb, &hc];
+    eventually("sessions over IPv6", 40, || {
+        let s = hb.show("show mpls ldp neighbor");
+        ["1.1.1.1", "3.3.3.3"].iter().all(|i| s.contains(&format!("ipv6 {i}         OPERATIONAL")))
+    });
+    let bindings = |h: &Host| h.show("show mpls ldp binding json");
+    eventually("labels", 10, || {
+        let route = |i: usize, p: &str| n[i].sh(&format!("ip -{} route show {p}", if p.contains(':') { 6 } else { 4 })).contains("encap mpls");
+        ["3.3.3.3/32", "2001:db8::3/128"].iter().all(|p| ha.show(&format!("show mpls ldp binding {p}")).contains(" yes"))
+            && (!mpls || route(0, "3.3.3.3") && route(0, "2001:db8::3") && route(2, "1.1.1.1") && route(2, "2001:db8::1"))
+    });
+    let watches = [0, 1, 2].map(|i| Kernel::watch(&n[i]));
+    std::thread::sleep(secs(2));
+    let all = || hosts.map(|h| (sessions(h), bindings(h), h.show("show mpls ldp discovery json")));
+    let before = all();
+    let start = Instant::now();
+    let pings = [Ping::start(&n[0], "1.1.1.1", "3.3.3.3"), Ping::start(&n[0], "2001:db8::1", "2001:db8::3")];
+    for h in [&hb, &ha, &hb, &hc] {
+        replace(h);
+        assert_eq!(all(), before);
+    }
+    std::thread::sleep(secs(20));
+    assert_eq!(all(), before);
+    for (h, nbr) in [(&ha, "2.2.2.2"), (&hc, "2.2.2.2"), (&hb, "1.1.1.1"), (&hb, "3.3.3.3")] {
+        assert!(seconds_up(h, nbr) + 1 >= start.elapsed().as_secs());
+    }
+    pings.into_iter().for_each(Ping::end);
+    for w in &watches {
+        assert_eq!(w.changes(), Vec::<String>::new());
+    }
+    // The sockets that listen are still there for both.
+    ha.show("clear mpls ldp neighbor");
+    hc.show("clear mpls ldp neighbor");
+    eventually("they have ended", 5, || seconds_up_or_0(&ha, "2.2.2.2") + seconds_up_or_0(&hc, "2.2.2.2") < 15);
+    eventually("again", 40, || up(&hb, "1.1.1.1") && up(&hb, "3.3.3.3"));
+}
+
+/// An IGP that wants labels of a distant router asks the successor for them again, but not at
+/// once.
+#[test]
+fn labels_for_an_igp_go_on() {
+    if !available() {
+        return;
+    }
+    type News = (Tunnel, Option<RemoteLabels>);
+    let n = row(["a", "b", "c"]);
+    let ha = Host::start(&n[0], &[&ldp::MODULE], &conf(1, &["eth0"], "", ""));
+    let hb = Host::start(&n[1], &[&ldp::MODULE], &conf(2, &["eth0", "eth1"], "", ""));
+    let hc = Host::start(&n[2], &[&ldp::MODULE], &conf(3, &["eth1"], "  discovery targeted-hello accept\n", ""));
+    let service = Arc::new(Mutex::new(None::<Arc<dyn LdpSync>>));
+    let s = service.clone();
+    let _sub = ha.services.watch::<dyn LdpSync>(move |l| *s.lock().unwrap() = l);
+    let t = |p: &str| -> Tunnel { ([3, 3, 3, 3].into(), p.parse().unwrap()) };
+    let want = [t("2.2.2.2/32"), t("3.3.3.3/32"), t("7.7.7.7/32")];
+    let ask = || -> (Box<dyn Asking>, std::sync::mpsc::Receiver<News>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = service.lock().unwrap().clone().unwrap();
+        let a = s.remote_labels(Box::new(move |t, l| tx.send((t, l)).unwrap()));
+        a.want(want.into());
+        (a, rx)
+    };
+
+    let mut known = BTreeMap::new();
+    let (mut asking, mut rx) = ask();
+    eventually("labels", 40, || {
+        known.extend(rx.try_iter());
+        known.values().flatten().count() == 2
+    });
+    assert!(up(&ha, "3.3.3.3") && known[&want[2]].is_none());
+    std::thread::sleep(secs(1));
+    let before = [&ha, &hb, &hc].map(sessions);
+    let start = Instant::now();
+    for h in [&ha, &hc, &ha] {
+        let new = std::ptr::eq(h, &ha);
+        replace(h);
+        std::thread::sleep(secs(5));
+        if new {
+            (asking, rx) = ask();
+            assert_eq!(rx.try_iter().collect::<BTreeMap<_, _>>(), known, "all of it at once");
+        }
+        assert!(rx.recv_timeout(secs(1)).is_err());
+        assert_eq!([&ha, &hb, &hc].map(sessions), before);
+    }
+    // For longer than the successor would wait.
+    std::thread::sleep(secs(35));
+    assert!(rx.try_recv().is_err() && seconds_up(&ha, "3.3.3.3") + 1 >= start.elapsed().as_secs());
+    // This one waits, and nobody comes.
+    replace(&ha);
+    drop(asking);
+    std::thread::sleep(secs(20));
+    assert!(up(&ha, "3.3.3.3"));
+    eventually("the end of the session", 15, || !up(&ha, "3.3.3.3") && !up(&hc, "1.1.1.1"));
+    assert!(up(&ha, "2.2.2.2"));
 }
 
 fn seconds_up_or_0(h: &Host, nbr: &str) -> u64 {
@@ -860,7 +990,7 @@ fn streams_go_on() {
         f.tcp.write_all(y).unwrap();
         eventually("the label", 5, || h.show(&format!("show mpls ldp binding 20.0.0.{i}/32")).contains(&format!(" {} ", 700 + i)));
     }
-    let mut all = std::collections::BTreeMap::new();
+    let mut all = BTreeMap::new();
     let mut last = 0;
     for n in 1.. {
         if all.len() == N as usize {
