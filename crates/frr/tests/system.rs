@@ -1,91 +1,11 @@
 //! Two routers, each the whole program with its processes.
 
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 use testnet::*;
 
-struct Router {
-    ns: Ns,
-    dir: PathBuf,
-    main: Child,
-}
-
-impl Router {
-    fn start(ns: Ns, conf: &str) -> Router {
-        Router::start_with(ns, conf, &[])
-    }
-    fn start_with(ns: Ns, conf: &str, env: &[(&str, &str)]) -> Router {
-        let dir = std::env::temp_dir().join(format!("whole-{}", ns.name));
-        std::fs::create_dir_all(&dir).unwrap();
-        let main = Router::run_with(&ns, &dir, conf, &[], env);
-        Router { ns, dir, main }
-    }
-
-    /// Stop everything, except for what is in the kernel.
-    fn stop(&mut self) {
-        sh(&format!("kill -TERM {}", self.main.id())).unwrap();
-        self.main.wait().unwrap();
-    }
-
-    fn run(ns: &Ns, dir: &std::path::Path, conf: &str, more: &[&str]) -> Child {
-        Router::run_with(ns, dir, conf, more, &[])
-    }
-
-    fn run_with(ns: &Ns, dir: &std::path::Path, conf: &str, more: &[&str], env: &[(&str, &str)]) -> Child {
-        std::fs::write(dir.join("frr.conf"), conf).unwrap();
-        let log = std::fs::File::create(dir.join("log")).unwrap();
-        Command::new("ip")
-            .args(["netns", "exec", &ns.name, env!("CARGO_BIN_EXE_frr"), "-f"])
-            .arg(dir.join("frr.conf"))
-            .arg("-R")
-            .arg(&dir)
-            .arg("-d")
-            .arg(dir.join("state"))
-            .envs(env.iter().copied())
-            .args(more)
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap()
-    }
-
-    fn show(&self, line: &str) -> String {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_vtysh"));
-        let o = c
-            .arg("-s")
-            .arg(self.dir.join("vtysh.sock"))
-            .args(["-c", line])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)
-    }
-
-    /// The process of a module.
-    fn child(&self, name: &str) -> Option<u32> {
-        let list = sh(&format!("pgrep -P {}", self.main.id())).unwrap_or_default();
-        list.lines().filter_map(|p| p.parse().ok()).find(|p| {
-            std::fs::read_to_string(format!("/proc/{p}/comm"))
-                .is_ok_and(|c| c.trim() == format!("frr-{name}"))
-        })
-    }
-}
-
-impl Drop for Router {
-    fn drop(&mut self) {
-        let _ = sh(&format!("kill -TERM {}", self.main.id()));
-        let _ = self.main.wait();
-        if std::thread::panicking() {
-            eprintln!(
-                "---- {}\n{}",
-                self.ns.name,
-                std::fs::read_to_string(self.dir.join("log")).unwrap_or_default()
-            );
-        }
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
+mod router;
+use router::Router;
 
 /// RIP finds the loopbacks and is watched by BFD, LDP has its session between them.
 #[test]
