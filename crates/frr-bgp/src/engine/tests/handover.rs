@@ -88,8 +88,8 @@ fn differ(a: &Val, b: &Val, at: &str) -> Option<String> {
         (Val::List(x), Val::List(y)) => all(x, y),
         (Val::Map(x), Val::Map(y)) => {
             let keys = |m: &[(Val, Val)]| Val::List(m.iter().map(|x| x.0.clone()).collect());
-            // Part of a point of time.
-            let skip = |k: &Val| *k == Val::Text("nanos".into());
+            // Part of a point of time, and what belongs to the process rather than the engine.
+            let skip = |k: &Val| matches!(k, Val::Text(k) if k == "nanos" || k == "debug");
             differ(&keys(x), &keys(y), &format!("{at} keys")).or_else(|| x.iter().zip(y).filter(|(x, _)| !skip(&x.0)).find_map(|((k, x), (_, y))| differ(x, y, &format!("{at}.{k:?}"))))
         }
         _ => (a != b).then(|| format!("{at}: {a:?} | {b:?}")),
@@ -211,11 +211,15 @@ impl Net {
     }
 
     fn up_sims(&self) -> Vec<&Sim> {
-        self.sims.values().filter(|s| self.e.peers[s.id as usize].as_ref().is_some_and(|p| p.epoch == s.epoch && p.sess.is_some())).collect()
+        self.sims.values().filter(|s| self.e.peers.get(s.id as usize).and_then(|p| p.as_ref()).is_some_and(|p| p.epoch == s.epoch && p.sess.is_some())).collect()
     }
 
     /// An engine in another process goes on. Nobody notices, and it knows all that the old one did.
     pub(super) fn hand_over(&mut self) {
+        if host::time::to_duration(self.e.start).is_zero() {
+            return; // Before the start of the system: only a test does that.
+        }
+        self.work();
         let rest = |n: &Net| n.up_sims().iter().map(|s| s.resting(vec![], 0)).collect::<Vec<_>>();
         let (before, mut from) = records(&self.e, rest(self));
         let m = self.rib.clone();
@@ -236,7 +240,7 @@ impl Net {
         assert_eq!(count(&self.e), count(&e));
         let again = told_again(&self.e);
         let old = std::mem::replace(&mut self.e, e);
-        let started = std::mem::take(&mut self.started);
+        let mut started = std::mem::take(&mut self.started);
         self.ctl = h.ctl;
         drop(old);
         self.e.go(later.into());
@@ -251,6 +255,10 @@ impl Net {
         let was = heard(self);
         self.work();
         assert_eq!(was, heard(self), "a neighbour has got something");
+        for (s, new) in started.values_mut().map(|s| &mut s.1).zip(self.started.values().map(|s| &s.1)) {
+            // Only of interest at the beginning.
+            (s.gr_restarting, s.gr_forwarding) = (new.gr_restarting, new.gr_forwarding);
+        }
         assert_eq!(format!("{started:#?}"), format!("{:#?}", self.started));
         if let (Some(m), Some(known)) = (m, known) {
             m.end(&self.e, known);

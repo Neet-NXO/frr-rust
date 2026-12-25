@@ -614,7 +614,7 @@ impl Engine {
         }
         let old_l2 = std::mem::replace(&mut self.evpn.l2, l2);
         let old_l3 = std::mem::replace(&mut self.evpn.l3, l3);
-        let sig = format!("{:?}{:?}{:?}{:?}{}", e.soo, e.resolve_overlay, e.ead_evi_rx, old_l3 == self.evpn.l3, old_l3.len());
+        let sig = format!("{:?}{:?}{:?}", e.soo, e.resolve_overlay, e.ead_evi_rx);
         let mut again = self.evpn.rts != rts || self.evpn.vrf_rts != vrf_rts || old_l3 != self.evpn.l3;
         again |= std::mem::replace(&mut self.evpn.import_sig, sig.clone()) != sig;
         self.evpn.rts = rts;

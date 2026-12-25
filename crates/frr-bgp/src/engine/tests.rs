@@ -144,13 +144,14 @@ impl Net {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let queued = Arc::new(AtomicUsize::new(0));
         self.epoch += 1;
+        let families = Arc::new(Mutex::new(neg.families.clone()));
         self.e.handle(Event::Established {
             peer: id,
             epoch: self.epoch,
             neg: Box::new(neg.clone()),
             local,
             remote,
-            out: Outbox { tx, queued: queued.clone(), families: Default::default() },
+            out: Outbox { tx, queued: queued.clone(), families },
         });
         let sim = Sim { id, neg, ebgp: s.ebgp, epoch: self.epoch, rx, queued, adj: BTreeMap::new(), eor: vec![], refresh: vec![], closed: None, log: vec![] };
         self.sims.insert(n, sim);
@@ -320,7 +321,7 @@ impl Net {
         self.replace_rib();
         let ids: Vec<u8> = self.sims.keys().copied().collect();
         for n in ids {
-            if self.e.peers[self.sims[&n].id as usize].as_ref().is_some_and(|p| p.sess.is_some()) {
+            if self.e.peers.get(self.sims[&n].id as usize).and_then(|p| p.as_ref()).is_some_and(|p| p.sess.is_some()) {
                 self.down(n, Down::Received(Notification::cease(2, "")));
             }
         }

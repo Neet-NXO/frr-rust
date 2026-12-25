@@ -58,7 +58,7 @@ impl VrfId {
 
 /// An IP prefix. Host bits are always zero.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[serde(try_from = "(IpAddr, u8)")]
+#[serde(into = "(IpAddr, u8)", try_from = "(IpAddr, u8)")]
 pub struct Prefix {
     addr: IpAddr,
     len: u8,
@@ -125,6 +125,11 @@ impl TryFrom<(IpAddr, u8)> for Prefix {
     fn try_from((addr, len): (IpAddr, u8)) -> Result<Prefix, &'static str> {
         let p = Prefix::new(addr, len);
         if p.len == len && p.addr == addr { Ok(p) } else { Err("not a prefix") }
+    }
+}
+impl From<Prefix> for (IpAddr, u8) {
+    fn from(p: Prefix) -> (IpAddr, u8) {
+        (p.addr, p.len)
     }
 }
 

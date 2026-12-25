@@ -179,7 +179,7 @@ pub fn typed() -> BTreeSet<String> {
 pub fn restore(typed: BTreeSet<String>) {
     let mut g = state();
     let s = g.as_mut().expect("set");
-    s.typed = typed;
+    s.typed.extend(typed);
     s.update();
 }
 
