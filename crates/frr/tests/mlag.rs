@@ -125,6 +125,8 @@ fn processes_die() {
         assert_eq!(roles(), before);
     }
     // Both go over to another program, one after the other: the other one notices nothing.
+    // What the crashes have left has to be gone first.
+    wait(10_000);
     for i in [0, 1] {
         let log = |i: usize| std::fs::read_to_string(p[i].dir.join("log")).unwrap();
         let said = log(1 - i).len();

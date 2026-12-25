@@ -1,7 +1,7 @@
 //! The RIB of a router is replaced while its protocols, which are in other processes, go on.
 
 use module_api::{Instance, Stop};
-use process::remote::{replace, Conn, End, Remote};
+use process::remote::{replace, Conn, End, Old, Remote};
 use rib_api::*;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -209,7 +209,7 @@ fn real_processes() {
                     });
                     replace(&old.r, &new.r)
                 });
-                assert!(e.is_err_and(|e| e.goes_on) && !old.r.has_ended());
+                assert!(e.is_err_and(|e| matches!(e.old, Old::GoesOn | Old::Refuses)) && !old.r.has_ended());
             }
             _ => {
                 let t = Instant::now();

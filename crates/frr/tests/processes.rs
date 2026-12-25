@@ -32,6 +32,10 @@ struct Live {
     /// What only this process knows, until it hands it over.
     count: Mutex<u32>,
     held: AtomicBool,
+    /// Until then it cannot hand anything over.
+    busy: Mutex<Option<Instant>>,
+    /// It never lets go of what it has.
+    stuck: AtomicBool,
     adopted: AtomicBool,
     _keep: Subscription,
 }
@@ -114,7 +118,7 @@ impl Module for Fake {
         if is_broken(self.name, "start") && !context::is_dry_run() {
             return Err("this version does not work".into());
         }
-        Ok(Arc::new(Live { name: self.name, ctx, lines: Mutex::default(), lists: Mutex::default(), seen, count: Mutex::new(0), held: AtomicBool::new(false), adopted: AtomicBool::new(false), _keep: keep }))
+        Ok(Arc::new(Live { name: self.name, ctx, lines: Mutex::default(), lists: Mutex::default(), seen, count: Mutex::new(0), held: AtomicBool::new(false), busy: Mutex::default(), stuck: AtomicBool::new(false), adopted: AtomicBool::new(false), _keep: keep }))
     }
 }
 
@@ -189,6 +193,8 @@ impl Instance for Live {
             "overflow" => drop(writeln!(out, "{}", overflow(0))),
             "trap" => snmp::trap(snmp::Trap { oid: oid("9"), objects: vec![(oid("1.0"), "x".into())] }),
             "panic" => panic!("in a command"),
+            "stuck" => self.stuck.store(true, Ordering::Relaxed),
+            "busy" => *self.busy.lock().unwrap() = Some(Instant::now() + Duration::from_secs(4)),
             "lists" => writeln!(out, "{}", self.lists.lock().unwrap().join(","))?,
             "count" => {
                 let mut c = self.count.lock().unwrap();
@@ -221,6 +227,9 @@ impl Instance for Live {
         (name == "aa").then(|| Arc::new(vec![o]) as _)
     }
     fn export(&self, out: &mut handover::Out) -> Result<(), String> {
+        if self.busy.lock().unwrap().is_some_and(|t| t > Instant::now()) {
+            return Err("it is busy".into());
+        }
         self.held.store(true, Ordering::Relaxed);
         out.put("count", &*self.count.lock().unwrap()).map_err(|e| e.to_string())
     }
@@ -243,6 +252,11 @@ impl Instance for Live {
     fn resume(&self) {
         self.held.store(false, Ordering::Relaxed);
         info!("resumed");
+    }
+    fn release(&self) {
+        while self.stuck.load(Ordering::Relaxed) {
+            std::thread::park();
+        }
     }
     fn go(&self) {
         if is_broken(self.name, "go") {
@@ -1610,8 +1624,12 @@ fn upgrade_of_processes() {
     assert!(t.is_new("mgmt", mgmt) && !alive(old[0]) && !alive(old[1]));
     // All of them, whatever they have. One cannot do it, and says so.
     let v2 = version(&t, "v2", "");
+    // It is waited for if one cannot do it at once.
+    t.run("aa busy;bb stuck");
     let (ok, said) = upgrade(&t, &v2, &["--all"]);
     assert!(ok == Some(0) && said.contains("cc: restarted, since it cannot hand over its work\n"), "{said} {}", t.log());
+    assert!(said.contains("\naa: not yet: it is busy\naa: replaced in ") && said.contains("\nbb: replaced in 3."), "{said}");
+    assert!(t.log().contains("BB: warning: it does not let go of everything within 3 s, and ends"), "{}", t.log());
     assert!(t.pids().iter().zip(&now).all(|p| p.0 != p.1) && t.all_up());
     assert_eq!(t.run("aa count;bb count;cc count;zebra count"), "4\n3\n1\n3\n");
     assert_eq!(sorted(&t.conf()), sorted(&conf));

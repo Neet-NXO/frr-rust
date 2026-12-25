@@ -271,6 +271,9 @@ impl Remote {
     }
 }
 
+/// Before the reason if the old process has said at once that it cannot hand anything over now.
+pub(crate) const REFUSES: char = '?';
+
 /// The successor could not take over.
 pub struct NotReplaced {
     pub why: String,
@@ -282,6 +285,8 @@ pub struct NotReplaced {
 pub enum Old {
     /// It works as if nothing had happened.
     GoesOn,
+    /// The same, because it cannot hand its work over at the moment, such as soon after a crash.
+    Refuses,
     /// It has given everything away, and has ended.
     HandedOver,
     /// By itself, before that.
@@ -332,10 +337,12 @@ pub fn replace(old: &Remote, new: &Remote) -> Result<(), NotReplaced> {
     let old = match from_old.as_deref() {
         Some(".") => Old::HandedOver,
         Some("") => Old::Died,
+        // The new one has been told why. It has another reason if it has failed itself.
+        Some(t) if t.strip_prefix(REFUSES).is_some_and(|why| from_new.as_deref().is_some_and(|n| n.contains(why))) => Old::Refuses,
         _ => Old::GoesOn,
     };
     // The new one knows best, but may have died without a word, or hang.
-    let why = [from_new, from_old].into_iter().flatten().find(|t| !t.is_empty() && t != ".");
+    let why = [from_new, from_old].into_iter().flatten().map(|t| t.trim_start_matches(REFUSES).to_string()).find(|t| !t.is_empty() && t != ".");
     Err(NotReplaced { why: why.unwrap_or_else(|| "the new process has ended".into()), old })
 }
 

@@ -5,7 +5,7 @@ use crate::run::{self, Env, FAILED, REPLACED, RESTART};
 use crate::{lock, HOLD};
 use crate::{agentx, logging, settings};
 use module_api::log::Level;
-use crate::remote::{self, Conn, Op, Pieces};
+use crate::remote::{self, Conn, Op, Pieces, REFUSES};
 use module_api::handover::{self, In, Out};
 use module_api::rib_api::wire;
 use module_api::*;
@@ -19,12 +19,15 @@ use std::time::{Duration, Instant};
 
 /// How long a module may take to stop.
 const STOP: Duration = Duration::from_secs(8);
+const PANIC: &str = "panic: ";
 const RECONNECT: Duration = Duration::from_millis(200);
 /// How long a service may be away that says that another process will offer it.
 const FOLLOWS: Duration = Duration::from_secs(10);
 /// How long a successor waits for the old process to end its work, which is a matter of
 /// milliseconds.
 const RELEASE: Duration = Duration::from_secs(20);
+/// How long the old process may take to end its work.
+const LET_GO: Duration = Duration::from_secs(3);
 /// What the two say to each other after that: the successor is ready, and the old one has let
 /// go of everything.
 const READY: u8 = b'r';
@@ -185,7 +188,7 @@ fn monitor(path: &Path) -> io::Result<UnixStream> {
 
 impl Child {
     fn start(self: Arc<Child>, module: Box<dyn Module>, env: Env) {
-        let r = self.ctx.guard(|| module.start(self.ctx.clone())).unwrap_or_else(|e| Err(format!("panic: {e}")));
+        let r = self.ctx.guard(|| module.start(self.ctx.clone())).unwrap_or_else(|e| Err(format!("{PANIC}{e}")));
         match r {
             Ok(i) => *lock(&self.live) = Some(i),
             Err(e) => {
@@ -243,7 +246,7 @@ impl Child {
                         wire::put(&(r, config), &mut answer);
                     }
                     Err(e) => {
-                        self.ctx.fail(format!("panic: {e}"));
+                        self.ctx.fail(format!("{PANIC}{e}"));
                         return Ok(());
                     }
                 }
@@ -251,7 +254,7 @@ impl Child {
             Op::Config => match self.ctx.guard(|| live.running_config()) {
                 Ok(c) => answer = c.into_bytes(),
                 Err(e) => {
-                    self.ctx.fail(format!("panic: {e}"));
+                    self.ctx.fail(format!("{PANIC}{e}"));
                     return Ok(());
                 }
             },
@@ -331,7 +334,7 @@ impl Child {
 
     /// A panic counts as a failure.
     fn call<R>(&self, f: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
-        self.ctx.guard(f).unwrap_or_else(|e| Err(format!("panic: {e}")))
+        self.ctx.guard(f).unwrap_or_else(|e| Err(format!("{PANIC}{e}")))
     }
 
     /// Give everything to the successor and end. Returns only if that has failed.
@@ -342,9 +345,12 @@ impl Child {
         let give = || {
             to.set_write_timeout(Some(self.limit)).map_err(e)?;
             let mut out = Out::new(to, format).map_err(e)?;
+            let asked = Instant::now();
             if let Err(why) = self.call(|| live.export(&mut out)) {
                 out.give_up(&why);
-                return Err(why);
+                // It has not begun if it says so at once.
+                let refuses = asked.elapsed() < Duration::from_millis(500) && !why.starts_with(PANIC);
+                return Err(if refuses { format!("{REFUSES}{why}") } else { why });
             }
             let mut s = out.finish().map_err(e)?;
             info!("its successor has got everything after {} ms", start.elapsed().as_millis());
@@ -361,6 +367,7 @@ impl Child {
                 // Nobody can be told to stop here any more.
                 self.stopping.store(true, Ordering::Release);
                 let ready = Instant::now();
+                self.end_in_any_case(&s, tell);
                 // Others come to the successor then, which already knows them.
                 wire::successor_follows();
                 self.offer(false);
@@ -373,11 +380,25 @@ impl Child {
             }
             Err(why) => {
                 if let Err(e) = self.ctx.guard(|| live.resume()) {
-                    self.ctx.fail(format!("panic: {e}"));
+                    self.ctx.fail(format!("{PANIC}{e}"));
                 }
                 Err(why)
             }
         }
+    }
+
+    /// The successor has everything and waits only for the end of this one, so nothing here may
+    /// hold it up for long.
+    fn end_in_any_case(&self, to: &UnixStream, tell: &UnixStream) {
+        let (Ok(mut to), Ok(mut tell)) = (to.try_clone(), tell.try_clone()) else { return };
+        let _ = std::thread::Builder::new().name("end".into()).spawn(move || {
+            std::thread::sleep(LET_GO);
+            warn!("it does not let go of everything within {} s, and ends", LET_GO.as_secs());
+            let _ = to.write_all(&[GONE]);
+            let _ = tell.write_all(b".");
+            let _ = io::stdout().flush();
+            sys::exit_now(REPLACED)
+        });
     }
 
     /// Be the successor.

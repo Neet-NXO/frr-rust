@@ -179,10 +179,15 @@ impl Server {
         }
     }
 
+    /// It is there, or will be back.
+    pub(super) fn has_bgp(&self) -> bool {
+        self.holds.contains_key(&Proto::Bgp) || self.clients.values().any(|c| c.proto == Proto::Bgp)
+    }
+
     /// When the old Flowspec filters go at the latest.
     fn old_flows_end(&self) -> Option<Instant> {
         let o = self.rules.old.as_ref().filter(|o| !o.replaced)?;
-        if self.holds.contains_key(&Proto::Bgp) || self.clients.values().any(|c| c.proto == Proto::Bgp) {
+        if self.has_bgp() {
             // BGP itself goes on without neighbours that do not answer. This is for when it hangs.
             return Some(o.since? + o.limit.unwrap_or(LIMIT) + Duration::from_secs(5));
         }

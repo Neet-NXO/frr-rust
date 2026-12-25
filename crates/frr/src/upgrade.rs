@@ -31,6 +31,19 @@ pub const ERROR: &str = "error: ";
 const ORDER: [&str; 8] = ["zebra", "bfd", "ospf", "ospf6", "isis", "openfabric", "ldp", "srte"];
 /// How long to wait for a process that is not there just now.
 const AWAY: Duration = Duration::from_secs(60);
+/// How long to try again if it cannot hand over its work at the moment. After a crash or a
+/// start the protocols have to be complete first.
+const BUSY: Duration = Duration::from_secs(150);
+
+/// What has become of a process that is to be replaced.
+pub enum Replaced {
+    /// How that went.
+    Yes(String),
+    /// There is none at the moment.
+    Away,
+    /// It gave a reason why it cannot be done now, and goes on.
+    NotNow(String),
+}
 
 /// What the main process says about itself.
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
@@ -115,6 +128,7 @@ pub fn go_on(host: &Host, run_dir: &Path) {
 
 fn replace_all(host: &Host, main: &dyn Fn(&str) -> Result<String, String>) -> Result<(), String> {
     let mut last = (String::new(), Instant::now());
+    let mut waits = String::new();
     loop {
         let plan = main("plan")?;
         let rank = |n: &&str| ORDER.iter().position(|o| o == n).unwrap_or(ORDER.len());
@@ -123,7 +137,7 @@ fn replace_all(host: &Host, main: &dyn Fn(&str) -> Result<String, String>) -> Re
             last = (name.into(), Instant::now());
         }
         match host.replace_process(name, main).map_err(|e| format!("{name}: {e}"))? {
-            Some(how) => {
+            Replaced::Yes(how) => {
                 info!("{name}: {how}");
                 main(&format!("say {name}: {how}"))?;
                 // The main process has still to notice.
@@ -132,8 +146,18 @@ fn replace_all(host: &Host, main: &dyn Fn(&str) -> Result<String, String>) -> Re
                     std::thread::sleep(Duration::from_millis(2));
                 }
             }
-            None if last.1.elapsed() > AWAY => return Err(format!("{name}: it does not run")),
-            None => std::thread::sleep(Duration::from_millis(100)),
+            Replaced::Away if last.1.elapsed() > AWAY => return Err(format!("{name}: it does not run")),
+            Replaced::Away => std::thread::sleep(Duration::from_millis(100)),
+            Replaced::NotNow(why) if last.1.elapsed() > BUSY => return Err(format!("{name}: {why}")),
+            // Everything works meanwhile.
+            Replaced::NotNow(why) => {
+                if why != waits {
+                    info!("{name}: not yet: {why}");
+                    main(&format!("say {name}: not yet: {why}"))?;
+                    waits = why;
+                }
+                std::thread::sleep((last.1.elapsed() / 4).clamp(Duration::from_millis(500), Duration::from_secs(5)));
+            }
         }
     }
 }

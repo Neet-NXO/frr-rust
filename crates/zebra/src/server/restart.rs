@@ -9,11 +9,15 @@ use super::*;
 const SETTLE: Duration = Duration::from_secs(2);
 /// For static routes, so that they take the place of the old ones without a gap.
 const WRITE: Duration = Duration::from_secs(5);
+/// For BGP to connect after all have their configuration, with some to spare.
+const CONNECT: Duration = Duration::from_secs(5);
 
 pub(super) struct Restart {
     since: Instant,
     /// Where routes and the like from before are from: the kernel's number, and IPv6.
     left: BTreeSet<(u8, bool)>,
+    /// Filters or addresses that look as if they were from BGP. Those of MLAG do too.
+    maybe_bgp: bool,
     /// Protocols that will say when they are complete, and how long to wait for it.
     limits: BTreeMap<Proto, Option<Duration>>,
     done: BTreeSet<Proto>,
@@ -27,8 +31,13 @@ impl Restart {
             Kernel | Connected | Static | Table | Vrrp | Bfd | Mlag => false,
             // The kernel has one number for both.
             Ospf | Ospf6 => self.left.contains(&(rib::rtprot(p), p == Ospf6)),
+            Bgp if self.maybe_bgp => true,
             _ => [false, true].iter().any(|v6| self.left.contains(&(rib::rtprot(p), *v6))),
         }
+    }
+
+    fn has_left_anything(&self) -> bool {
+        self.maybe_bgp || !self.left.is_empty()
     }
 
     fn waiting(&self) -> Vec<Proto> {
@@ -49,12 +58,9 @@ impl Server {
         if old.contains(&filter::FLOWS) {
             self.keep_old_flows();
         }
-        let mut bgp = !old.is_empty();
-        let _ = net::dump_neighbors(&mut self.ctl, true, |n| bgp |= n.flags & nl::NTF_EXT_LEARNED != 0);
-        if bgp {
-            left.insert((rib::rtprot(Proto::Bgp), false));
-        }
-        self.restart = Some(Restart { since: now(), left, limits: BTreeMap::new(), done: BTreeSet::new() });
+        let mut maybe_bgp = !old.is_empty();
+        let _ = net::dump_neighbors(&mut self.ctl, true, |n| maybe_bgp |= n.flags & nl::NTF_EXT_LEARNED != 0);
+        self.restart = Some(Restart { since: now(), left, maybe_bgp, limits: BTreeMap::new(), done: BTreeSet::new() });
     }
 
     pub(super) fn left_behind(&mut self, routes: BTreeSet<(u8, bool)>) {
@@ -85,16 +91,21 @@ impl Server {
             let end = open + WRITE;
             self.sweep_at = Some(if busy && end > now() { end } else { now() });
             if self.sweep_at <= Some(now()) {
-                if !r.left.is_empty() {
+                if r.has_left_anything() {
                     crate::log!("removing the routes of the previous run");
                 }
                 self.restart = None;
             }
             return;
         }
-        let waiting = r.waiting();
+        let mut waiting = r.waiting();
         let longest = r.since + self.opt.graceful;
         let mut end = self.rules.loaded.map_or(longest, |t| t + SETTLE);
+        // There is no BGP if it has not connected by now. Its routes would be a sign of trouble.
+        if let Some(t) = self.rules.all_loaded.filter(|_| !r.left.iter().any(|l| l.0 == rib::rtprot(Proto::Bgp)) && !self.has_bgp()) {
+            waiting.retain(|p| *p != Proto::Bgp);
+            end = end.max(t + CONNECT);
+        }
         for p in &waiting {
             end = end.max(r.limits.get(p).copied().flatten().map_or(longest, |l| r.since + l));
         }
@@ -104,7 +115,7 @@ impl Server {
             if waiting.is_empty() && busy && now() < longest {
                 end = longest;
             } else {
-                if !r.left.is_empty() {
+                if r.has_left_anything() {
                     let names: Vec<&str> = waiting.iter().map(|p| p.name()).collect();
                     let more = if names.is_empty() { String::new() } else { format!(", without waiting any longer for {}", names.join(", ")) };
                     crate::log!("removing what is left of the previous run after {} s{more}", r.since.elapsed().as_secs());

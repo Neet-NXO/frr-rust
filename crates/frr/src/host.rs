@@ -13,6 +13,7 @@ use crate::monitor::Monitors;
 use crate::remote::{Conn, End, NotReplaced, Old, Op, Remote};
 use crate::saving::{Change, Saver};
 use crate::tree::{self, Tree};
+use crate::upgrade::Replaced;
 use module_api::rib_api::wire;
 use module_api::*;
 pub use process::{lock, HOLD};
@@ -880,11 +881,13 @@ impl Host {
             })
             .map_err(|e| e.to_string())?;
         let end = Instant::now() + CONFIGURE;
+        let mut failed = false;
         let r = loop {
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(r) => break r,
                 Err(RecvTimeoutError::Disconnected) => break Err("thread lost".into()),
-                Err(RecvTimeoutError::Timeout) if live.ctx.has_failed() => break Err("it failed".into()),
+                // The thread knows better what has happened, and may be about to say so.
+                Err(RecvTimeoutError::Timeout) if std::mem::replace(&mut failed, live.ctx.has_failed()) => break Err("it failed".into()),
                 Err(RecvTimeoutError::Timeout) if Instant::now() > end => break Err("it does not answer".into()),
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -910,29 +913,30 @@ impl Host {
     /// Let a process of the new program take the place of one that works, so that nobody
     /// notices. `main` asks the main process. Returns what has happened; `None` if the module
     /// has no process just now.
-    pub(crate) fn replace_process(&self, name: &str, main: &dyn Fn(&str) -> Result<String, String>) -> Result<Option<String>, String> {
+    pub(crate) fn replace_process(&self, name: &str, main: &dyn Fn(&str) -> Result<String, String>) -> Result<Replaced, String> {
         let i = self.slots.iter().position(|s| s.remote && s.module.name() == name).ok_or("no such module")?;
         let slot = &self.slots[i];
         let o = lock(&self.order);
         let live = lock(&slot.state).live.clone();
-        let Some(old) = live.and_then(|l| l.remote).filter(|r| !r.has_ended()) else { return Ok(None) };
+        let Some(old) = live.and_then(|l| l.remote).filter(|r| !r.has_ended()) else { return Ok(Replaced::Away) };
         if slot.module.handover_format() == 0 || old.format == 0 {
             drop(o);
-            return self.restart_module(name).map(|()| Some("restarted, since it cannot hand over its work".into()));
+            return self.restart_module(name).map(|()| Replaced::Yes("restarted, since it cannot hand over its work".into()));
         }
         crate::upgrade::enough_memory(old.pid)?;
         lock(&slot.successor).take();
         let start = Instant::now();
         let pid = main(&format!("successor {name}"))?.parse::<i32>().map_err(|e| e.to_string())?;
         match self.replace_by(i, &old, pid) {
-            Ok((work, note)) => Ok(Some(format!("replaced in {:.1} s, during which it stood still for {} ms{note}", start.elapsed().as_secs_f32(), work.as_millis()))),
+            Ok((work, note)) => Ok(Replaced::Yes(format!("replaced in {:.1} s, during which it stood still for {} ms{note}", start.elapsed().as_secs_f32(), work.as_millis()))),
             Err(e) => {
                 let _ = main(&format!("drop {name}"));
                 match e.old {
                     Old::GoesOn => Err(e.why),
+                    Old::Refuses => Ok(Replaced::NotNow(e.why)),
                     Old::HandedOver => Err(e.why + "; the old process has ended"),
                     // The main process starts it again, as always. The new version has no part in it.
-                    Old::Died => Ok(Some("its process has died before it could be replaced; it starts again with the new version".into())),
+                    Old::Died => Ok(Replaced::Yes("its process has died before it could be replaced; it starts again with the new version".into())),
                 }
             }
         }
