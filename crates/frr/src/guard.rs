@@ -810,3 +810,44 @@ fn ended(p: &mut Proc, st: ExitStatus) {
     p.start_at = Some(Instant::now() + wait);
     error!("the process of {} ended ({st}); starting it again in {} s", p.name, wait.as_secs());
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    /// Whether all of `old` is in `new` as well.
+    fn has(new: &Value, old: &Value) -> bool {
+        match (new, old) {
+            (Value::Object(n), Value::Object(o)) => o.iter().all(|(k, v)| n.get(k).is_some_and(|n| has(n, v))),
+            (Value::Array(n), Value::Array(o)) => n.len() == o.len() && n.iter().zip(o).all(|(n, o)| has(n, o)),
+            (n, o) => n == o,
+        }
+    }
+
+    /// What programs of different versions tell each other: never change what is here. More
+    /// fields may come, which others do not look at.
+    #[test]
+    fn same_as_in_the_last_release() {
+        let report = r#"{"from":"10.7.1","to":"10.7.2","began":7,"all":true,"state":"Running","steps":["bgp: done"],"back":"x","left":"y"}"#;
+        let saved = format!(r#"{{"locks":[3,4],"control":5,"procs":[{{"name":"bgp","wanted":true,"end_in":1,"sockets":[["rib",6]],"pid":8,"program":{{"version":"10.7.1","code":"ab"}},"stale":true,"ran":9,"failures":2,"restarted":true,"start_in":null}}],"report":{report}}}"#);
+        let status = format!(r#"{{"version":"10.7.1","code":"cd","upgrade":{report},"processes":[{{"name":"bgp","pid":8,"version":"10.7.1","code":"ab"}}]}}"#);
+        let value = |t: &str| serde_json::from_str::<Value>(t).unwrap();
+        let again = [
+            serde_json::to_value(serde_json::from_str::<Saved>(&saved).unwrap()).unwrap(),
+            serde_json::to_value(serde_json::from_str::<Status>(&status).unwrap()).unwrap(),
+        ];
+        assert!(has(&again[0], &value(&saved)) && has(&again[1], &value(&status)), "{again:?}");
+        assert_eq!([State::Checking, State::Running, State::Done, State::Failed].map(|s| format!("{s:?}")), ["Checking", "Running", "Done", "Failed"]);
+        // Without all that, and with something else.
+        assert!(serde_json::from_str::<Saved>(r#"{"procs":[{"new":1}],"new":{}}"#).is_ok_and(|s| s.procs.len() == 1));
+        // Files, sockets, exit status and environment.
+        let names = [CONTROL, MGMT, STATE, BECOME, WANTED, crate::host::SNAPSHOT, crate::host::CONFIRM, crate::saving::RECORD, crate::saving::MARK];
+        assert_eq!(names, ["main", "mgmt", "main.state", "FRR_MAIN", "modules", "running.conf", "confirm.conf", "saved.conf", "unsaved"]);
+        assert_eq!((FAILED, RESTART, REPLACED), (70, 75, 76));
+        let services: Vec<&str> = process::services::SERVICES.iter().map(|s| s.name).collect();
+        assert!(services.starts_with(&["rib", "bfd", "ldp", "mlag", "ted-ospf", "ted-ospf6", "ted-isis", "ted-openfabric"]));
+        // A vtysh stays when the server is another one.
+        assert_eq!((server::TERMINAL, server::FINISH, server::NOTICE, server::FOLLOW), ("\x01", "\x03", 2, b'2'));
+    }
+}

@@ -146,6 +146,27 @@ mod tests {
         }
     }
 
+    /// The other end may be of another version.
+    #[test]
+    fn same_as_in_the_last_release() {
+        let file = |f: &str| format!("{}/src/{f}.hex", env!("CARGO_MANIFEST_DIR"));
+        let ip = |a: &str| a.parse().unwrap();
+        let keys: [EntryKey; 2] = [("red".into(), ip("192.0.2.1"), ip("239.1.1.1")), (String::new(), ip("2001:db8::1"), ip("ff3e::1"))];
+        let e = Entry { cost: 300, forwarder: true };
+        golden(&file("first"), &[false, true]);
+        golden::<Change>(&file("changes"), &[None, Some((keys[0].clone(), Some(e))), Some((keys[1].clone(), None))]);
+        let pair = Pair { role: Role::Secondary, peer: true, ready: true, peerlink: "bond1".into(), local: Some(ip("10.0.0.1")), anycast: Some(ip("2001:db8::7")), addresses: vec![ip("10.0.0.2")] };
+        golden(&file("events"), &[
+            Event::Pair(None),
+            Event::Pair(Some(Pair::default())),
+            Event::Pair(Some(Pair { role: Role::Primary, ..pair.clone() })),
+            Event::Pair(Some(pair)),
+            Event::Entry(keys[0].clone(), Some(e)),
+            Event::Entry(keys[1].clone(), None),
+            Event::Closed,
+        ]);
+    }
+
     #[test]
     fn there_and_back() {
         const SOON: Duration = Duration::from_secs(5);
