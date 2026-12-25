@@ -134,11 +134,6 @@ impl TryFrom<(IpAddr, u8)> for Prefix {
         if p.len == len && p.addr == addr { Ok(p) } else { Err("not a prefix") }
     }
 }
-impl From<Prefix> for (IpAddr, u8) {
-    fn from(p: Prefix) -> (IpAddr, u8) {
-        (p.addr, p.len)
-    }
-}
 
 impl TryFrom<Vec<u32>> for Labels {
     type Error = &'static str;
