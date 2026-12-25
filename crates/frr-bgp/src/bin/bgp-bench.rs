@@ -468,7 +468,9 @@ fn main() -> std::io::Result<()> {
         // time, and another one sees when the changes arrive.
         let mut tx = connect(ip(npeers), dut, 65001 + npeers as u32, n6 > 0, hold)?;
         let rx = start_rx(connect(ip(npeers + 1), dut, 65002 + npeers as u32, n6 > 0, hold)?, t0, None);
-        settle(&[&rx], pid, t0, quiet, 1800.0);
+        // One that does not read would make the DUT wait.
+        let reads = start_rx(tx.try_clone()?, t0, None);
+        settle(&[&rx, &reads], pid, t0, quiet, 1800.0);
         let heard = || all.iter().map(|p| p.rx.announced.load(Relaxed) + p.rx.withdrawn.load(Relaxed)).collect::<Vec<_>>();
         let (mut n, mut before) = (0u32, vec![]);
         for (what, time) in [("", 1), ("gap_before_ms", 5), ("gap_replaced_ms", 20), ("gap_after_ms", 5)] {
@@ -493,7 +495,7 @@ fn main() -> std::io::Result<()> {
         }
         let more = heard().iter().zip(before).map(|(a, b)| a - b).max().unwrap_or(0);
         eprintln!("  {n} changes; since the other one started at most {more} routes for a neighbour");
-        rx.stop.store(true, Relaxed);
+        [rx, reads].iter().for_each(|p| p.stop.store(true, Relaxed));
     }
     if let Some(h) = opt.get("hook") {
         // Something is done to the DUT that neighbours are not to notice.

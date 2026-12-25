@@ -113,6 +113,7 @@ pub struct EsState {
     /// Routes for the election: endpoint, algorithm, preference.
     pub rivals: Vec<(IpAddr, u8, u16)>,
     pub df: Option<bool>,
+    /// Others may take part in the election for a while from then on.
     #[serde(with = "handover::maybe_time")]
     since: Option<Instant>,
 }
@@ -462,8 +463,10 @@ impl Engine {
                 self.evpn_host(vni, mac, ip);
             }
             RibEvent::Segment(s) => {
-                e.es.entry(s.esi).or_default().since.get_or_insert_with(Instant::now);
-                e.segs.insert(s.esi, s);
+                let esi = s.esi;
+                if e.segs.insert(esi, s).is_none() {
+                    e.es.entry(esi).or_default().since = Some(Instant::now());
+                }
                 e.stale = true;
             }
             RibEvent::SegmentGone { esi } => {
@@ -1446,9 +1449,9 @@ impl Engine {
     pub(super) fn evpn_tick(&mut self) {
         self.dup_tick();
         let e = &mut self.evpn;
-        let wait: Vec<Esi> = e.segs.keys().filter(|x| e.es.get(*x).is_some_and(|s| s.df != Some(true) && s.since.is_some_and(|t| t.elapsed() < DF_DELAY + Duration::from_secs(2)))).copied().collect();
-        if !wait.is_empty() {
-            e.todo_es.extend(wait);
+        let late = e.es.iter_mut().filter_map(|(x, s)| s.since.take_if(|t| t.elapsed() >= DF_DELAY).map(|_| *x));
+        e.todo_es.extend(late);
+        if !e.todo_es.is_empty() {
             self.evpn_eval();
         }
     }
