@@ -1174,36 +1174,45 @@ fn prune_is_overridden() {
 }
 
 /// The same for a source on the RP tree. Something else about the entry changes before the Join
-/// is due.
+/// is due, or a pause begins.
 #[test]
 fn prune_from_the_rp_tree_is_overridden() {
-    let mut n = Net::new(&[&[1, 2], &[2, 3], &[2, 4]], |e| {
-        rp(0)(e);
-        e.conf.spt = Spt::Never;
-    });
-    n.run(10_000);
-    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
-    n.members(3, g, Member::Include);
-    n.members(4, g, Member::Include);
-    n.run(100);
-    n.stream(1, s, g, 5).iter().for_each(|x| expect(x, &[2, 3, 4]));
-    let e = &mut n.r[2].e;
-    let v = e.vif_by_index(2).unwrap().vif;
-    e.send_rpt((v, Net::addr(2, 0)), s, g, false);
-    e.settle();
-    n.run(1);
-    n.r[1].e.recheck();
-    n.stream(1, s, g, 10).iter().for_each(|x| expect(x, &[2, 3, 4]));
+    for (pause, fails) in [(false, false), (true, false), (true, true)] {
+        let mut n = Net::new(&[&[1, 2], &[2, 3], &[2, 4]], |e| {
+            rp(0)(e);
+            e.conf.spt = Spt::Never;
+        });
+        n.run(10_000);
+        let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+        n.members(3, g, Member::Include);
+        n.members(4, g, Member::Include);
+        n.run(100);
+        n.stream(1, s, g, 5).iter().for_each(|x| expect(x, &[2, 3, 4]));
+        let e = &mut n.r[2].e;
+        let v = e.vif_by_index(2).unwrap().vif;
+        e.send_rpt((v, Net::addr(2, 0)), s, g, false);
+        e.settle();
+        n.run(1);
+        if pause {
+            n.pause(1, 4500, fails);
+        } else {
+            n.r[1].e.recheck();
+        }
+        n.stream(1, s, g, 10).iter().for_each(|x| expect(x, &[2, 3, 4]));
+    }
 }
 
 /// While a router makes a pause, or just before, somebody else prunes what it wants. Its objection
 /// comes in time.
 #[test]
 fn prune_is_overridden_after_a_pause() {
-    for (seed, spt) in (0..20).flat_map(|x| [(x, Spt::Immediate), (x, Spt::Never)]) {
-        let mut n = Net::new(&[&[1, 2], &[2, 3], &[2, 4]], |e| {
-            rp(0)(e);
-            e.conf.spt = spt.clone();
+    for (seed, spt) in (0..20).flat_map(|x| [(x, Some(Spt::Immediate)), (x, Some(Spt::Never)), (x, None)]) {
+        let mut n = Net::new(&[&[1, 2], &[2, 3], &[2, 4]], |e| match &spt {
+            Some(spt) => {
+                rp(0)(e);
+                e.conf.spt = spt.clone();
+            }
+            None => dense(e),
         });
         n.run(10_000);
         let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
