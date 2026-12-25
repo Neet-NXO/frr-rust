@@ -315,9 +315,10 @@ pub fn pair(format: u32) -> io::Result<(Out, impl FnOnce() -> io::Result<In>)> {
 pub fn answer(s: &mut UnixStream, wait: Duration) -> io::Result<Option<u8>> {
     s.set_read_timeout(Some(wait))?;
     let mut b = [0];
-    match s.read(&mut b)? {
-        0 => Ok(None),
-        _ => Ok(Some(b[0])),
+    // Unlike `read` this goes on after a debugger, or whatever else has stopped the process.
+    match s.read_exact(&mut b) {
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        r => r.map(|()| Some(b[0])),
     }
 }
 

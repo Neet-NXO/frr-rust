@@ -140,10 +140,13 @@ fn replace_all(host: &Host, main: &dyn Fn(&str) -> Result<String, String>) -> Re
             Replaced::Yes(how) => {
                 info!("{name}: {how}");
                 main(&format!("say {name}: {how}"))?;
-                // The main process has still to notice.
-                let end = Instant::now() + Duration::from_secs(10);
-                while main("plan")?.split_whitespace().any(|n| n == name) && Instant::now() < end {
-                    std::thread::sleep(Duration::from_millis(2));
+                // The main process has still to notice, and one that has died to be there again.
+                let end = Instant::now() + AWAY;
+                while main("plan")?.split_whitespace().any(|n| n == name) || !host.runs(name) {
+                    if Instant::now() > end {
+                        return Err(format!("{name}: it does not run"));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
                 }
             }
             Replaced::Away if last.1.elapsed() > AWAY => return Err(format!("{name}: it does not run")),
@@ -162,15 +165,56 @@ fn replace_all(host: &Host, main: &dyn Fn(&str) -> Result<String, String>) -> Re
     }
 }
 
+/// The first number of the line that begins with this.
+fn number(p: &Path, key: &str) -> Option<u64> {
+    let t = std::fs::read_to_string(p).ok()?;
+    t.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse().ok())
+}
+
 /// Whether there is room for a second one of this process.
 pub fn enough_memory(pid: i32) -> Result<(), String> {
-    let of = |p: &str, key: &str| -> Option<u64> {
-        let t = std::fs::read_to_string(p).ok()?;
-        t.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse().ok())
-    };
-    let (Some(need), Some(there)) = (of(&format!("/proc/{pid}/status"), "VmRSS:"), of("/proc/meminfo", "MemAvailable:")) else { return Ok(()) };
+    let p = |f: &str| Path::new("/proc").join(f);
+    let (Some(need), Some(free)) = (number(&p(&format!("{pid}/status")), "VmRSS:"), number(&p("meminfo"), "MemAvailable:")) else { return Ok(()) };
+    let groups = std::fs::read_to_string(p(&format!("{pid}/cgroup"))).unwrap_or_default();
+    let group = groups.lines().find_map(|l| l.strip_prefix("0::/"));
+    let there = group.and_then(|g| left_in(Path::new("/sys/fs/cgroup"), g)).unwrap_or(free).min(free);
     if need + need / 10 < there {
         return Ok(());
     }
     Err(format!("not enough memory for a second process beside it: that needs {} MB, and {} MB are available", (need + need / 10) >> 10, there >> 10))
+}
+
+/// What the limits of the service or of the container leave, in KB: otherwise the kernel would
+/// make room there, and end the process that has most.
+fn left_in(root: &Path, group: &str) -> Option<u64> {
+    Path::new(group).ancestors().map(|g| root.join(g)).filter_map(|g| {
+        // Files that have been read are given up first.
+        let used = number(&g.join("memory.current"), "")?.saturating_sub(number(&g.join("memory.stat"), "inactive_file ")?);
+        Some(number(&g.join("memory.max"), "")?.saturating_sub(used) >> 10)
+    }).min()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_with_a_limit() {
+        let root = std::env::temp_dir().join(format!("frr-groups-{}", std::process::id()));
+        let group = |g: &str, max: &str, current: u64| {
+            std::fs::create_dir_all(root.join(g)).unwrap();
+            for (f, t) in [("max", max.to_string()), ("current", current.to_string()), ("stat", "anon 1\ninactive_file 1048576\nactive_file 5\n".into())] {
+                std::fs::write(root.join(g).join(format!("memory.{f}")), t + "\n").unwrap();
+            }
+        };
+        group("system.slice/frr.service", "max", 9 << 20);
+        assert_eq!(left_in(&root, "system.slice/frr.service"), None);
+        group("system.slice", "20971520", 11 << 20);
+        assert_eq!(left_in(&root, "system.slice/frr.service"), Some(10 << 10));
+        // In a container the group is the root itself.
+        group("", "8388608", 11 << 20);
+        assert_eq!(left_in(&root, ""), Some(0));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(enough_memory(std::process::id() as i32).is_ok());
+    }
 }

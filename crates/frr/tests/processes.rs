@@ -90,7 +90,7 @@ impl Module for Fake {
             }
         }
         match self.name {
-            "dd" => Some(Demand { need, word: None }),
+            "dd" => Some(Demand { need, word: None }).filter(|_| !is_broken("dd", "always")),
             "ee" => Some(Demand { need: |_| Need::No, word: Some("ee") }),
             _ => None,
         }
@@ -115,7 +115,8 @@ impl Module for Fake {
             ctx.services().watch::<dyn Num>(move |v| *s.lock().unwrap() += v.is_some() as u32)
         };
         info!("started, again: {}", ctx.restarted());
-        if is_broken(self.name, "start") && !context::is_dry_run() {
+        let broken = is_broken(self.name, "start") || is_broken(self.name, "alone") && !ctx.takes_over();
+        if broken && !context::is_dry_run() {
             return Err("this version does not work".into());
         }
         Ok(Arc::new(Live { name: self.name, ctx, lines: Mutex::default(), lists: Mutex::default(), seen, count: Mutex::new(0), held: AtomicBool::new(false), busy: Mutex::default(), stuck: AtomicBool::new(false), adopted: AtomicBool::new(false), _keep: keep }))
@@ -231,6 +232,9 @@ impl Instance for Live {
             return Err("it is busy".into());
         }
         self.held.store(true, Ordering::Relaxed);
+        if is_broken(self.name, "export") {
+            std::thread::sleep(Duration::from_secs(1000));
+        }
         out.put("count", &*self.count.lock().unwrap()).map_err(|e| e.to_string())
     }
     fn adopt(&self, input: &mut handover::In) -> Result<(), String> {
@@ -240,7 +244,7 @@ impl Instance for Live {
         if is_broken(self.name, "hang") {
             std::thread::sleep(Duration::from_secs(20));
         }
-        if is_broken(self.name, "slow") {
+        if is_broken(self.name, "slow") || is_broken(self.name, "alone") {
             std::thread::sleep(Duration::from_millis(1500));
         }
         self.adopted.store(true, Ordering::Relaxed);
@@ -254,7 +258,7 @@ impl Instance for Live {
         info!("resumed");
     }
     fn release(&self) {
-        while self.stuck.load(Ordering::Relaxed) {
+        while self.stuck.load(Ordering::Relaxed) || is_broken(self.name, "release") {
             std::thread::park();
         }
     }
@@ -1740,15 +1744,27 @@ fn upgrade_after_crashes() {
     let new = version(&t, "v1", "");
     let (ok, said) = upgrade(&t, &new, &[]);
     assert!(ok == Some(0), "{said} {}", t.log());
+    // `systemctl reload` while there is no management.
+    (0..4).for_each(|_| crash("mgmt"));
+    kill(t.pid("mgmt"), libc::SIGKILL);
+    eventually("the end of mgmt", || t.log().contains("starting it again in 8 s"));
+    std::fs::write(t.dir.join("frr.conf"), CONF.replace("aa 1", "aa new")).unwrap();
+    kill(t.p.id() as i32, libc::SIGHUP);
+    // Which one of its processes always runs is up to the program.
+    let new = version(&t, "v1a", "dd always");
+    let (ok, said) = upgrade(&t, &new, &[]);
+    assert!(ok == Some(0), "{said} {}", t.log());
+    eventually("reload", || t.conf().contains(" aa new\n"));
+    eventually("dd", || t.pid("dd") > 0);
     // One with which the management does not work: nothing is left of it.
     let (conf, pids) = (t.conf(), t.pids());
     let (ok, said) = upgrade(&t, &version(&t, "v2", "aa;mgmt crash"), &[]);
-    assert!(ok == Some(1) && said.contains("frr upgrade: version v1 goes on: the management fails\n"), "{said} {}", t.log());
+    assert!(ok == Some(1) && said.contains("frr upgrade: version v1a goes on: the management fails\n"), "{said} {}", t.log());
     assert_eq!((runs(&t), t.pids(), t.conf()), (new, pids, conf));
     // Nobody waits for a process that would be started again only much later.
     (0..4).for_each(|_| crash("bb"));
     kill(t.pid("bb"), libc::SIGKILL);
-    eventually("the end of bb", || t.log().contains("starting it again in 8 s"));
+    eventually("the end of bb", || t.log().contains("the process of bb ended (signal: 9 (SIGKILL)); starting it again in 8 s"));
     let start = Instant::now();
     let (ok, said) = upgrade(&t, &version(&t, "v3", "aa"), &[]);
     assert!(ok == Some(0) && start.elapsed() < Duration::from_secs(6), "{:?} {said} {}", start.elapsed(), t.log());
@@ -1835,6 +1851,31 @@ fn death_during_a_handover() {
     assert!(ok == Some(0) && said.contains("\naa: its process has died") && said.contains("\nbb: replaced in "), "{said} {}", t.log());
     eventually("aa", || t.run("aa count") == "1\n");
     assert!(t.conf().contains(" aa 7\n"));
+    // Unless the new version does not work.
+    let (old, n, me) = (t.pid("aa"), started(), runs(&t));
+    let u = begin(&version(&t, "v2a", "aa alone"));
+    eventually("the successor", || started() > n);
+    std::thread::sleep(Duration::from_millis(200));
+    kill(old, libc::SIGKILL);
+    let (ok, said) = end(u);
+    assert!(ok == Some(1) && said.contains("version v2 goes on: aa: it does not run"), "{said} {}", t.log());
+    assert!(runs(&t) == me && t.all_up() && t.conf().contains(" aa 7\n"));
+    // A debugger stops one of them for a moment.
+    let (old, n) = (t.pid("aa"), started());
+    let u = begin(&version(&t, "v2b", "aa slow"));
+    eventually("the successor", || started() > n);
+    std::thread::sleep(Duration::from_millis(200));
+    kill(old, libc::SIGSTOP);
+    std::thread::sleep(Duration::from_millis(100));
+    kill(old, libc::SIGCONT);
+    let (ok, said) = end(u);
+    assert!(ok == Some(0) && said.contains("\naa: replaced in "), "{said} {}", t.log());
+    // One that has given everything away and then hangs.
+    assert_eq!(t.run("aa count"), "1\n");
+    std::fs::write(t.dir.join("v2b/version"), "v2b\naa release").unwrap();
+    let (ok, said) = upgrade(&t, &version(&t, "v2c", "aa"), &[]);
+    assert!(ok == Some(0) && said.contains("\naa: replaced in "), "{said} {}", t.log());
+    assert_eq!(t.run("aa count"), "2\n");
     // One that has nobody before it any more, and does not work, is started again as well.
     let v3 = version(&t, "v3", "aa;bb go");
     let n = t.log().matches("the process of bb ended").count();

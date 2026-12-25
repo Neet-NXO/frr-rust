@@ -122,6 +122,19 @@ fn parts() {
     }
 }
 
+/// `systemctl reload` with a file that says the same in another way than the program.
+#[test]
+fn written_in_another_way() {
+    let t = Test::new("another-way");
+    let text = "interface eth0\n vrrp 5\n vrrp 5 priority 150\n vrrp 5 ip 192.0.2.100\nexit\nrouter pim\n rp 1.1.1.1\nexit\n";
+    assert!(t.0.configure(&tree::numbered(text).0).errors.is_empty());
+    let all = t.lines();
+    assert!(all.iter().any(|l| l.ends_with("vrrp 5 version 3")), "{all:#?}");
+    let bad = t.0.replace(text);
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert_eq!(t.lines(), all);
+}
+
 /// Opened again only to take back what is gone already.
 #[test]
 fn a_removed_section_stays_removed() {

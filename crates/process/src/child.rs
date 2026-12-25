@@ -106,7 +106,7 @@ pub fn run(module: Box<dyn Module>, env: Env, defs: &'static [ServiceDef]) -> ! 
         ctx, module: name, live: Mutex::default(), ready: false.into(), stopping: false.into(), format: module.handover_format(), limit: module.handover_limit(), takes_over: env.takes_over.into(), offers: Mutex::default(), offer: Box::new(offer),
     });
     if !env.takes_over {
-        c.offer(true);
+        c.offer();
     }
     let survives = module.survives_rib();
     let (tx, rib) = channel();
@@ -295,7 +295,7 @@ impl Child {
             Op::Export | Op::Adopt => {
                 let other = other.ok_or(io::ErrorKind::InvalidData)?;
                 let format = body.first_chunk().map_or(0, |b| u32::from_le_bytes(*b));
-                let r = if op == Op::Export { self.hand_over(&*live, other, format, s) } else { self.take_over(&*live, other) };
+                let r = if op == Op::Export { self.hand_over(&live, other, format, s) } else { self.take_over(&*live, other) };
                 let said = s.write_all(r.as_ref().map_or_else(String::as_str, |()| ".").as_bytes());
                 match r {
                     // Of no use any more. Or this is the only process by now, and has to be started
@@ -323,13 +323,9 @@ impl Child {
         Conn::hello(s, self.module, self.ready.load(Ordering::Acquire), self.takes_over.load(Ordering::Acquire), self.format)
     }
 
-    /// Offer to other modules what this one provides, or no longer.
-    fn offer(&self, on: bool) {
-        let mut g = lock(&self.offers);
-        g.clear();
-        if on {
-            *g = (self.offer)();
-        }
+    /// Offer to other modules what this one provides.
+    fn offer(&self) {
+        *lock(&self.offers) = (self.offer)();
     }
 
     /// A panic counts as a failure.
@@ -338,7 +334,7 @@ impl Child {
     }
 
     /// Give everything to the successor and end. Returns only if that has failed.
-    fn hand_over(&self, live: &dyn Instance, to: UnixStream, format: u32, tell: &mut UnixStream) -> Result<(), String> {
+    fn hand_over(&self, live: &Arc<dyn Instance>, to: UnixStream, format: u32, tell: &mut UnixStream) -> Result<(), String> {
         let e = |e: io::Error| if would_block(&e) { "its successor takes too long".into() } else { e.to_string() };
         let start = Instant::now();
         let end = start + self.limit;
@@ -367,11 +363,21 @@ impl Child {
                 // Nobody can be told to stop here any more.
                 self.stopping.store(true, Ordering::Release);
                 let ready = Instant::now();
-                self.end_in_any_case(&s, tell);
                 // Others come to the successor then, which already knows them.
                 wire::successor_follows();
-                self.offer(false);
-                let _ = self.ctx.guard(|| live.release());
+                let (c, live, offers) = (self.ctx.clone(), live.clone(), std::mem::take(&mut *lock(&self.offers)));
+                let (tx, rx) = channel();
+                let _ = std::thread::Builder::new().name("release".into()).spawn(move || {
+                    let _ = c.guard(|| {
+                        drop(offers);
+                        live.release();
+                    });
+                    let _ = tx.send(());
+                });
+                // The end of this process does the same, and the successor waits for nothing else.
+                if rx.recv_timeout(LET_GO).is_err() {
+                    warn!("it does not let go of everything within {} s, and ends", LET_GO.as_secs());
+                }
                 let _ = s.write_all(&[GONE]);
                 info!("its successor goes on, after {} ms and {} us", (ready - start).as_millis(), ready.elapsed().as_micros());
                 let _ = tell.write_all(b".");
@@ -385,20 +391,6 @@ impl Child {
                 Err(why)
             }
         }
-    }
-
-    /// The successor has everything and waits only for the end of this one, so nothing here may
-    /// hold it up for long.
-    fn end_in_any_case(&self, to: &UnixStream, tell: &UnixStream) {
-        let (Ok(mut to), Ok(mut tell)) = (to.try_clone(), tell.try_clone()) else { return };
-        let _ = std::thread::Builder::new().name("end".into()).spawn(move || {
-            std::thread::sleep(LET_GO);
-            warn!("it does not let go of everything within {} s, and ends", LET_GO.as_secs());
-            let _ = to.write_all(&[GONE]);
-            let _ = tell.write_all(b".");
-            let _ = io::stdout().flush();
-            sys::exit_now(REPLACED)
-        });
     }
 
     /// Be the successor.
@@ -420,7 +412,7 @@ impl Child {
                 live.go();
                 Ok(())
             })?;
-            self.offer(true);
+            self.offer();
             Ok(())
         })();
         if let Err(why) = &r {

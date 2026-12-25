@@ -279,7 +279,7 @@ fn run<E: Engine>(e: &mut E, rx: Receiver<Msg<E>>, wake: &Wake, mut mode: Mode) 
                         return None;
                     }
                     Ok(Msg::Sync(tx)) => {
-                        let n = syncs.len() as u64 + 1;
+                        let n = syncs.keys().max().unwrap_or(&0) + 1;
                         if e.rib_client().is_some_and(|r| r.sync(n).is_ok()) {
                             syncs.insert(n, tx);
                         } else {

@@ -22,7 +22,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::os::unix::net::UnixListener;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -245,6 +245,12 @@ impl Debug {
         self.said.retain(|s| what != "no debug all" && of(s) != of(what));
         self.said.push(what.into());
     }
+}
+
+/// For one instance of a module, so that nothing that it says is taken for that of another one.
+fn new_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Whether `no` with this stops what a statement about debugging has begun.
@@ -586,7 +592,7 @@ impl Host {
         let live = {
             let mut st = lock(&slot.state);
             // Its end is no failure.
-            st.generation += 1;
+            st.generation = new_generation();
             (st.idle, st.unused_since, st.retry_at, st.config) = (true, None, None, kept.render());
             st.pending.clear();
             st.live.take()
@@ -713,7 +719,7 @@ impl Host {
         }
         let (generation, config, pending) = {
             let mut st = lock(&slot.state);
-            st.generation += 1;
+            st.generation = new_generation();
             (st.generation, st.config.clone(), st.pending.clone())
         };
         let tx = Mutex::new(lock(&self.tx).clone());
@@ -919,6 +925,12 @@ impl Host {
         let o = lock(&self.order);
         let live = lock(&slot.state).live.clone();
         let Some(old) = live.and_then(|l| l.remote).filter(|r| !r.has_ended()) else { return Ok(Replaced::Away) };
+        // This one has taken over just now, while the management was away, and the main process
+        // still waits for the end of the one before it, which takes time if that has much memory.
+        let status: crate::upgrade::Status = serde_json::from_str(&main("status")?).map_err(|e| e.to_string())?;
+        if !status.processes.iter().any(|p| p.name == name && p.pid == old.pid) {
+            return Ok(Replaced::Away);
+        }
         if slot.module.handover_format() == 0 || old.format == 0 {
             drop(o);
             return self.restart_module(name).map(|()| Replaced::Yes("restarted, since it cannot hand over its work".into()));
@@ -926,8 +938,9 @@ impl Host {
         crate::upgrade::enough_memory(old.pid)?;
         lock(&slot.successor).take();
         let start = Instant::now();
-        let pid = main(&format!("successor {name}"))?.parse::<i32>().map_err(|e| e.to_string())?;
-        match self.replace_by(i, &old, pid) {
+        let pid = main(&format!("successor {name}")).and_then(|p| p.parse::<i32>().map_err(|e| e.to_string()));
+        let pid = pid.map_err(|why| NotReplaced { why, old: if old.ends() { Old::Died } else { Old::GoesOn } });
+        match pid.and_then(|pid| self.replace_by(i, &old, pid)) {
             Ok((work, note)) => Ok(Replaced::Yes(format!("replaced in {:.1} s, during which it stood still for {} ms{note}", start.elapsed().as_secs_f32(), work.as_millis()))),
             Err(e) => {
                 let _ = main(&format!("drop {name}"));
@@ -935,11 +948,18 @@ impl Host {
                     Old::GoesOn => Err(e.why),
                     Old::Refuses => Ok(Replaced::NotNow(e.why)),
                     Old::HandedOver => Err(e.why + "; the old process has ended"),
-                    // The main process starts it again, as always. The new version has no part in it.
+                    // The new version has no part in it. The main process starts it again, as always.
                     Old::Died => Ok(Replaced::Yes("its process has died before it could be replaced; it starts again with the new version".into())),
                 }
             }
         }
+    }
+
+    /// Whether the module has a process that works, if it needs one.
+    pub(crate) fn runs(&self, name: &str) -> bool {
+        // Not while it starts.
+        let _o = lock(&self.order);
+        self.slots.iter().any(|s| s.module.name() == name && !s.is_down())
     }
 
     /// `pid`: the new process. Returns how long none of the two has worked. `order` is held.
@@ -956,7 +976,7 @@ impl Host {
             }
             std::thread::sleep(Duration::from_millis(1));
         };
-        let generation = lock(&slot.state).generation + 1;
+        let generation = new_generation();
         let why = Arc::new(Mutex::new(None));
         let (tx, w) = (Mutex::new(lock(&self.tx).clone()), why.clone());
         let ctx = Context::new(Setup {
@@ -1130,11 +1150,7 @@ impl Host {
         let old = lock(&s.state).live.as_ref().and_then(|l| l.remote.clone());
         if let Some(old) = old {
             // There is only ever one, so the old one is dead, seen to be or not yet.
-            let end = Instant::now() + Duration::from_secs(1);
-            while !old.has_ended() && Instant::now() < end {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            if old.has_ended() {
+            if old.ends() {
                 // Why is about to be said; first things first.
                 std::thread::sleep(Duration::from_millis(1));
                 let _ = lock(&self.tx).send(Event::Arrived(i));
@@ -1630,15 +1646,21 @@ impl Host {
             lines.retain(|l| !issued.contains(&ConfigLine { line: tree::negate(&l.line), ..l.clone() }) || new.contains(l));
             lines
         };
+        let mut failed: HashSet<ConfigLine> = HashSet::new();
         let mut settled = false;
         for round in 0..3 {
             let lines = difference(&issued, round == 0);
             if lines.is_empty() {
                 return vec![];
             }
+            // What has been taken back and is there again is another way to write something new.
+            // That would go with it: with `no vrrp 5 version 3` for `vrrp 5` all of this group.
+            let new = new();
+            let lines: Vec<ConfigLine> = lines.into_iter().filter(|l| !issued.contains(l) || failed.contains(l) || new.contains(l)).collect();
             issued.extend(lines.iter().cloned());
             let before = (round == 2).then(|| self.running().render());
             let r = self.configure(&lines);
+            failed = r.errors.iter().map(|e| lines[e.0].clone()).collect();
             settled = r.errors.is_empty() && before.is_some_and(|b| self.running().render() == b);
             // In the last round there is no further chance to get it right.
             problems = r.errors.into_iter().map(|(n, e)| format!("'{}': {e}", lines[n].line)).collect();

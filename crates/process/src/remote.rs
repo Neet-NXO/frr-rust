@@ -226,6 +226,15 @@ impl Remote {
         self.ended.load(Ordering::Acquire)
     }
 
+    /// The same after something has not been answered: everybody sees the end a moment later.
+    pub fn ends(&self) -> bool {
+        let end = Instant::now() + Duration::from_secs(1);
+        while !self.has_ended() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.has_ended()
+    }
+
     fn request(&self, op: Op, body: &[u8], more: Option<&UnixStream>) -> io::Result<UnixStream> {
         let (mut mine, theirs) = UnixStream::pair()?;
         {
@@ -281,7 +290,7 @@ pub struct NotReplaced {
 }
 
 /// What has become of the old process.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Old {
     /// It works as if nothing had happened.
     GoesOn,
@@ -316,13 +325,15 @@ pub fn replace(old: &Remote, new: &Remote) -> Result<(), NotReplaced> {
         std::thread::Builder::new().name("replace".into()).spawn(move || {
             let mut t = String::new();
             let _ = s.set_read_timeout(Some(REPLACE));
-            let _ = s.read_to_string(&mut t);
+            if s.read_to_string(&mut t).is_err() {
+                t = "it does not answer".into();
+            }
             let _ = tx.send((is_new, t));
         }).map_err(failed)?;
     }
     drop(tx);
     let (mut from_new, mut from_old) = (None, None);
-    let mut wait = REPLACE;
+    let mut wait = REPLACE + LAST_WORD;
     while let Ok((is_new, t)) = rx.recv_timeout(wait) {
         if is_new && t == "." {
             return Ok(());
@@ -336,9 +347,10 @@ pub fn replace(old: &Remote, new: &Remote) -> Result<(), NotReplaced> {
     }
     let old = match from_old.as_deref() {
         Some(".") => Old::HandedOver,
-        Some("") => Old::Died,
         // The new one has been told why. It has another reason if it has failed itself.
         Some(t) if t.strip_prefix(REFUSES).is_some_and(|why| from_new.as_deref().is_some_and(|n| n.contains(why))) => Old::Refuses,
+        // It says nothing either if it hangs, or cannot take the socket.
+        _ if old.ends() => Old::Died,
         _ => Old::GoesOn,
     };
     // The new one knows best, but may have died without a word, or hang.
@@ -362,10 +374,7 @@ impl Instance for Remote {
     fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
         // Said only once everybody can see it, so that what follows finds it gone.
         let died = |_: io::Error| {
-            let end = Instant::now() + Duration::from_secs(1);
-            while !self.has_ended() && Instant::now() < end {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            self.ends();
             CmdError::from("the process died")
         };
         let mut s = BufReader::with_capacity(1 << 16, self.request(Op::Command, line.as_bytes(), None).map_err(died)?);
@@ -441,6 +450,34 @@ mod tests {
         assert_eq!(put(&|b| wire::put(&(&r, "c"), b)), "0400010001010161010201620163");
         assert_eq!(put(&|b| wire::put(&vec!["a".to_string()], b)), "010161");
         assert_eq!(Level::ALL.map(|l| l as u8), [0, 1, 2, 3]);
+    }
+
+    /// A process that answers nothing can be alive, which makes a difference for an upgrade.
+    #[test]
+    fn who_is_dead() {
+        let process = |says: &'static str, ends: bool| {
+            let (a, b) = UnixStream::pair().unwrap();
+            std::thread::spawn(move || {
+                let (mut s, _) = next_request(&b).unwrap().unwrap();
+                read_request(&mut s).unwrap();
+                let _ = s.write_all(says.as_bytes());
+                drop(s);
+                if !ends {
+                    std::thread::sleep(Duration::from_secs(10));
+                }
+            });
+            Remote::new(Conn { name: "x".into(), pid: 1, ready: true, takes_over: false, format: 1, s: a }, |_| {}).unwrap()
+        };
+        for (old, new, what) in [
+            (("", false), ("", true), Old::GoesOn),
+            (("its successor has failed", false), ("", true), Old::GoesOn),
+            (("", true), ("", false), Old::Died),
+            ((".", true), ("no", true), Old::HandedOver),
+        ] {
+            let r = replace(&process(old.0, old.1), &process(new.0, new.1));
+            assert!(r.is_err_and(|e| e.old == what), "{old:?} {new:?}");
+        }
+        assert!(replace(&process(".", true), &process(".", false)).is_ok());
     }
 
     #[test]
