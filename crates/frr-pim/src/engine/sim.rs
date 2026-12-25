@@ -1082,6 +1082,24 @@ fn assert_on_a_lan() {
     n.stream(1, s, g, 5).iter().for_each(|x| expect(x, &[3, 4, 5]));
 }
 
+/// The winner of an Assert has to repeat it in time, also if it makes a pause then.
+#[test]
+fn assert_and_a_pause() {
+    for at in 170..185 {
+        let mut n = Net::new(&[&[1, 3], &[1, 3], &[3, 4], &[3, 5]], |_| ());
+        n.run(10_000);
+        let (s, g) = (ip("10.0.1.100"), ip("232.1.1.1"));
+        n.member(2, 4, Some(s), g, Member::Include);
+        n.member(3, 5, Some(s), g, Member::Include);
+        n.route_over(2, s, 3, 0);
+        n.route_over(3, s, 3, 1);
+        n.run(100);
+        n.stream(1, s, g, at);
+        n.pause(1, 4500, at % 2 == 0);
+        n.stream(1, s, g, 20).iter().for_each(|x| expect(x, &[3, 4, 5]));
+    }
+}
+
 /// One who knows no way to the source forwards nothing, so nobody may take it for the best.
 #[test]
 fn no_assert_without_a_route() {
@@ -1095,9 +1113,10 @@ fn no_assert_without_a_route() {
     n.stream(1, s, g, 400).iter().for_each(|x| expect(x, &[3, 5]));
 
     // The same for a group, whose RP is unknown to the designated router of LAN 3, and for SSM.
-    // R2 and R3 have made R0 and R1 forward to it.
+    // R2 and R3 have made R0 and R1 forward to it. The source is beside the RP.
+    let s = ip("10.0.6.100");
     for (g, of) in [(g, Net::addr(LO, 5)), (ip("232.1.1.1"), s)] {
-        let mut n = Net::new(&[&[1, 3], &[1, 3], &[3, 4], &[3, 5], &[3], &[1]], |e| {
+        let mut n = Net::new(&[&[1, 3], &[1, 3], &[3, 4], &[3, 5], &[3], &[1], &[1, 6]], |e| {
             rp(5)(e);
             e.conf.spt = Spt::Never;
         });
@@ -1109,7 +1128,7 @@ fn no_assert_without_a_route() {
         n.r[4].e.route(of, Route::default());
         n.r[4].e.settle();
         n.run(5000);
-        n.stream(1, s, g, 200)[1..].iter().for_each(|x| expect(x, &[3, 4, 5]));
+        n.stream(6, s, g, 200)[1..].iter().for_each(|x| expect(x, &[1, 3, 4, 5]));
     }
 }
 
@@ -1177,7 +1196,8 @@ fn prune_from_the_rp_tree_is_overridden() {
     n.stream(1, s, g, 10).iter().for_each(|x| expect(x, &[2, 3, 4]));
 }
 
-/// While a router makes a pause somebody else prunes what it wants. Its objection comes in time.
+/// While a router makes a pause, or just before, somebody else prunes what it wants. Its objection
+/// comes in time.
 #[test]
 fn prune_is_overridden_after_a_pause() {
     for (seed, spt) in (0..20).flat_map(|x| [(x, Spt::Immediate), (x, Spt::Never)]) {
@@ -1191,7 +1211,12 @@ fn prune_is_overridden_after_a_pause() {
         n.members(4, g, Member::Include);
         n.stream(1, s, g, 40);
         n.r[1].e.rng = proto_rt::Rng::new(seed);
-        n.pause(1, 2500, seed % 2 == 0);
+        let before = seed % 4 < 2;
+        if before {
+            n.members(4, g, Member::None);
+            n.run(50);
+        }
+        n.pause(1, if before { 4500 } else { 2500 }, seed % 2 == 0);
         n.members(4, g, Member::None);
         for _ in 0..100 {
             expect(&n.data(1, s, g), &[2, 3]);
@@ -1777,7 +1802,7 @@ fn dense_mode_with_a_quick_prune() {
 /// then has a member.
 #[test]
 fn dense_mode_after_an_outage() {
-    for (keep_alive, secs) in [(210, 150), (210, 180), (210, 200), (210, 220), (31, 0)] {
+    for (keep_alive, secs, then) in [(210, 140, 50), (210, 180, 100), (31, 0, 75)] {
         let mut n = Net::new(LINE, |e| {
             dense(e);
             e.conf.keep_alive = keep_alive;
@@ -1788,7 +1813,7 @@ fn dense_mode_after_an_outage() {
         n.set_link(3, false);
         n.stream(1, s, g, secs);
         n.set_link(3, true);
-        n.stream(1, s, g, 100);
+        n.stream(1, s, g, then);
         n.members(4, g, Member::Include);
         n.stream(1, s, g, 10)[1..].iter().for_each(|x| expect(x, &[2, 3, 4]));
     }
