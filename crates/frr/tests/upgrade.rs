@@ -74,7 +74,11 @@ fn ages(r: &Router) -> BTreeMap<String, u64> {
         match (k, v) {
             ("peerUptimeMsec" | "lastPrgrsvChangeMsec", v) => Some(v.as_u64()? / 1000),
             ("uptime", Value::Number(n)) => n.as_u64(),
-            ("last-ago", v) => v.as_str()?.strip_suffix('s')?.parse().ok(),
+            // 5s, 1m2s
+            ("last-ago", v) => v.as_str()?.split_inclusive(['h', 'm', 's']).try_fold(0, |s, x| {
+                let unit = [("h", 3600), ("m", 60), ("s", 1)].iter().find(|u| x.ends_with(u.0))?.1;
+                Some(s + x[..x.len() - 1].parse::<u64>().ok()? * unit)
+            }),
             ("upTime" | "uptime", v) => clock(v.as_str()?),
             _ => None,
         }

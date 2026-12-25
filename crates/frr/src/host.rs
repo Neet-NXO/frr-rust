@@ -630,7 +630,8 @@ impl Host {
                 error!("{name} did not start: {e}");
                 st.last_failure = Some(e.clone());
                 st.failures += 1;
-                st.retry_at = Some(Instant::now() + delay(st.failures));
+                // The main process starts processes again.
+                st.retry_at = (!slot.remote).then(|| Instant::now() + delay(st.failures));
             }
         }
         r
@@ -975,10 +976,10 @@ impl Host {
     fn supervise(&self, rx: Receiver<Event>) {
         let mut copy_at = Some(Instant::now());
         loop {
-            let confirm = lock(&self.confirm).as_ref().map(|c| Instant::now() + c.left().saturating_sub(c.remind.unwrap_or_default()));
-            // Time is up, but a commit is under way: not again at once.
-            let confirm = confirm.map(|t| t.max(Instant::now() + Duration::from_millis(5)));
-            let unused = self.slots.iter().filter_map(|s| lock(&s.state).unused_since).map(|t| t + LINGER).collect::<Vec<_>>();
+            // Time can be up while somebody is configuring: not again at once.
+            let soon = Instant::now() + Duration::from_millis(5);
+            let confirm = lock(&self.confirm).as_ref().map(|c| (Instant::now() + c.left().saturating_sub(c.remind.unwrap_or_default())).max(soon));
+            let unused = self.slots.iter().filter_map(|s| lock(&s.state).unused_since).map(|t| (t + LINGER).max(soon)).collect::<Vec<_>>();
             let next = self.slots.iter().filter_map(|s| lock(&s.state).retry_at).chain(unused).chain(confirm).chain(copy_at).min();
             let wait = next.map_or(TICK, |t| t.saturating_duration_since(Instant::now()).min(TICK));
             let e = rx.recv_timeout(wait);
@@ -1104,8 +1105,7 @@ impl Host {
     }
 
     fn retry(&self) {
-        // Processes are waited for instead.
-        let due = |s: &Slot| !s.remote && lock(&s.state).retry_at.is_some_and(|t| t <= Instant::now());
+        let due = |s: &Slot| lock(&s.state).retry_at.is_some_and(|t| t <= Instant::now());
         if self.slots.iter().any(due) {
             let _o = lock(&self.order);
             for i in 0..self.slots.len() {

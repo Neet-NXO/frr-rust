@@ -142,6 +142,9 @@ impl Instance for Live {
                 if is_broken(self.name, &format!("refuses {}", w[1])) || !context::is_dry_run() && is_broken(self.name, &format!("hates {}", w[1])) {
                     return Err("not any more".into());
                 }
+                if is_broken(self.name, &format!("dies at {}", w[1])) {
+                    std::process::abort();
+                }
                 match w[1] {
                     "crash" => panic!("bad statement"),
                     "abort" => std::process::abort(),
@@ -293,9 +296,12 @@ impl Test {
         Test { p: Test::launch(&dir, args), dir }
     }
     fn launch(dir: &Path, args: &[&str]) -> Child {
+        Test::launch_program(&std::env::current_exe().unwrap(), dir, args)
+    }
+    fn launch_program(program: &Path, dir: &Path, args: &[&str]) -> Child {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("out")).unwrap();
         let d = |n: &str| dir.join(n).display().to_string();
-        let p = Run::new(std::env::current_exe().unwrap())
+        let p = Run::new(program)
             // For the script that gets releases, and not as a service of systemd.
             .env("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()))
             .env_remove("INVOCATION_ID")
@@ -440,6 +446,34 @@ fn configuration_goes_on_without_a_module() {
     eventually("restart", || t.all_up());
     assert_eq!(sorted(&t.run("show running-config aa")), sorted("!\nbfd\n aa 1\n aa 5\n all 7\nexit\n!\n"));
     assert!(t.log().contains("again: true"));
+    t.end();
+}
+
+/// The management waits for a process that dies at each start, and does nothing else for it.
+fn one_that_cannot_start() {
+    let mut t = Test::new("hopeless", CONF);
+    kill(t.p.id() as i32, libc::SIGTERM);
+    t.p.wait().unwrap();
+    let p = version(&t, "v1", "");
+    t.p = Test::launch_program(&p, &t.dir, &[]);
+    std::fs::write(p.with_file_name("version"), "v1\naa dies at 1").unwrap();
+    kill(t.pid("aa"), libc::SIGKILL);
+    eventually("some tries", || t.log().contains("starting it again in 2 s"));
+    // The next one does not know how often that has been.
+    kill(t.pid("mgmt"), libc::SIGKILL);
+    eventually("another try", || t.log().contains("starting it again in 4 s"));
+    eventually("its end", || t.log().rsplit("taking over").next().unwrap().contains("aa did not start: the process died"));
+    std::thread::sleep(Duration::from_millis(1100));
+    let used = || {
+        let s = std::fs::read_to_string(format!("/proc/{}/stat", t.pid("mgmt"))).unwrap();
+        s.rsplit(')').next().unwrap().split_whitespace().skip(11).take(2).map(|x| x.parse::<u64>().unwrap()).sum::<u64>()
+    };
+    let before = used();
+    std::thread::sleep(Duration::from_secs(2));
+    // In hundredths of a second.
+    let n = used() - before;
+    assert!(n < 50, "{n}");
+    assert_eq!(t.run("bb state"), "up\n");
     t.end();
 }
 
@@ -1402,10 +1436,11 @@ fn main() -> ExitCode {
     if args.iter().any(|a| ["-f", "--child", "--codes", "upgrade"].contains(&a.as_str())) {
         return program();
     }
-    let all: [(&str, fn()); 21] = [
+    let all: [(&str, fn()); 22] = [
         ("processes_on_demand", processes_on_demand),
         ("protocols_die_alone", protocols_die_alone),
         ("configuration_goes_on_without_a_module", configuration_goes_on_without_a_module),
+        ("one_that_cannot_start", one_that_cannot_start),
         ("the_rib_restarts", the_rib_restarts),
         ("the_management_restarts", the_management_restarts),
         ("the_main_process_is_killed", the_main_process_is_killed),
