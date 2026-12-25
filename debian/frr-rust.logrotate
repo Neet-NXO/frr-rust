@@ -1,0 +1,13 @@
+# For `log file` in the configuration.
+/var/log/frr/*.log {
+	size 500k
+	rotate 14
+	missingok
+	notifempty
+	compress
+	delaycompress
+	sharedscripts
+	postrotate
+		systemctl kill --kill-who=main -s USR1 frr.service 2>/dev/null || pkill -o -USR1 -x frr || true
+	endscript
+}

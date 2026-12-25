@@ -29,10 +29,12 @@ contents:
   - { src: "${BIN}/vtysh", dst: /usr/bin/vtysh, expand: true, file_info: { mode: 0755 } }
   - { src: "${BIN}/ospfclient", dst: /usr/lib/frr/ospfclient, expand: true, file_info: { mode: 0755 } }
   - { src: packaging/setup.sh, dst: /usr/lib/frr/setup, file_info: { mode: 0755 } }
+  - { src: debian/frr-rust.logrotate, dst: /etc/logrotate.d/frr-rust, type: config|noreplace }
   - { src: crates/frr/README.md, dst: /usr/share/doc/frr-rust/README.md }
   - { src: debian/copyright, dst: /usr/share/doc/frr-rust/copyright }
   - { dst: /etc/frr, type: dir, file_info: { mode: 0755 } }
   - { dst: /var/lib/frr, type: dir, file_info: { mode: 0755 } }
+  - { dst: /var/log/frr, type: dir, file_info: { mode: 0755 } }
   # Not for Alpine, the only one of these without systemd.
   - &unit { src: tools/frr.service, dst: /usr/lib/systemd/system/frr.service, packager: deb }
   - &users { src: debian/frr-rust.sysusers, dst: /usr/lib/sysusers.d/frr-rust.conf, packager: deb }
@@ -60,7 +62,8 @@ overrides:
     # Programs instead of packages: these have different names in openSUSE.
     depends: ["glibc >= 2.17", kmod, nftables, /usr/bin/sg, /usr/sbin/groupadd]
     conflicts: [quagga]
-    replaces: [frr]
+    # Also what belongs to FRR: without it, it is of no use.
+    replaces: [frr, frr-pythontools, frr-rpki-rtrlib, frr-snmp]
     scripts:
       preinstall: packaging/scripts/rpm-pre.sh
       preremove: packaging/scripts/rpm-preun.sh
