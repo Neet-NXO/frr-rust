@@ -294,19 +294,21 @@ impl Guard {
     /// Be the main process that has been another program until now: `previous`.
     fn go_on(&self, previous: Option<RawFd>) -> Result<Work, String> {
         let mut held = vec![];
-        let again = previous.map(|p| format!("/proc/self/fd/{p}"));
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.resume(&mut held, Ok(previous))));
+        // First of all, so that the other one does not get it, nor any child.
+        let previous = previous.and_then(|p| sys::inherited(p).ok());
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.resume(&mut held, Ok(previous.as_ref()))));
         r.unwrap_or(Err("panic".into())).or_else(|e| {
             // Then the other one still can. What it has written is there.
             error!("version {} cannot go on here: {e}", self.version());
-            let p = again.ok_or(e.clone())?;
+            let p = previous.as_ref().ok_or(e.clone())?;
+            let p = format!("/proc/self/fd/{}", p.as_raw_fd());
             Err(self.become_program(&p, &format!("back {e}"), &held.iter().map(AsFd::as_fd).collect::<Vec<_>>()))
         })
     }
 
     /// `held`: what the other program has left open, unchanged until all has worked. `from`:
     /// what the program was before, or, if that is this one, why the other one did not work.
-    fn resume(&self, held: &mut Vec<OwnedFd>, from: Result<Option<RawFd>, &str>) -> Result<Work, String> {
+    fn resume(&self, held: &mut Vec<OwnedFd>, from: Result<Option<&OwnedFd>, &str>) -> Result<Work, String> {
         let s = self.saved()?;
         let mut own = |fd: RawFd| {
             let e = |e: io::Error| format!("descriptor {fd}: {e}");
@@ -316,7 +318,7 @@ impl Guard {
         let locks: Vec<OwnedFd> = s.locks.iter().map(|f| own(*f)).collect::<Result<_, _>>()?;
         let locks = locks.try_into().map_err(|_| "there are no locks")?;
         let control = own(s.control)?.into();
-        let previous = from.unwrap_or_default().map(&mut own).transpose()?;
+        let previous = from.unwrap_or_default().map(OwnedFd::try_clone).transpose().map_err(|e| e.to_string())?;
         let mut there: BTreeMap<String, OwnedFd> = BTreeMap::new();
         for (n, fd) in s.procs.iter().flat_map(|p| &p.sockets) {
             there.insert(n.clone(), own(*fd)?);

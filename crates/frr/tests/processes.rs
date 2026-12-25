@@ -1329,12 +1329,15 @@ fn upgrade_of_the_main_process_that_fails() {
         let (ok, said) = upgrade(&t, &me, &[p]);
         assert!(ok == Some(1), "{said}");
     }
+    let open = || std::fs::read_dir(format!("/proc/{}/fd", t.p.id())).unwrap().count();
+    let before = open();
     // Something is where its socket has to be, which it notices only after it has begun.
     std::fs::create_dir_all(t.dir.join("v.d/extra.sock/x")).unwrap();
     let new = version(&t, "v1", "extra");
     let (ok, said) = upgrade(&t, &new, &[]);
     assert!(ok == Some(1) && said.contains("version 0 goes on") && said.contains("extra.sock"), "{said} {}", t.log());
     assert_eq!((runs(&t), t.pids()), (me.clone(), pids.clone()));
+    assert_eq!(open(), before);
     std::fs::remove_dir_all(t.dir.join("v.d/extra.sock")).unwrap();
     // Without a file for the state.
     std::fs::create_dir_all(t.dir.join("v.d/main.state.new/x")).unwrap();
