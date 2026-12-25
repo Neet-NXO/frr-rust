@@ -4,6 +4,7 @@
 use crate::config::{Config, L2vpn, PwConf};
 use crate::engine::{Id, Ldp};
 use crate::packet::{status, *};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::time::Instant;
@@ -11,14 +12,14 @@ use std::time::Instant;
 /// Bit of the PW status: not forwarding.
 const NOT_FORWARDING: u32 = 1;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Remote {
     pub label: u32,
     pub fec: PwFec,
     pub status: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sent {
     pub label: u32,
     pub fec: PwFec,
@@ -26,7 +27,7 @@ pub struct Sent {
 }
 
 /// A pseudowire with a complete configuration.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pw {
     pub l2vpn: String,
     pub name: String,
@@ -56,7 +57,7 @@ impl Pw {
 /// Label, FEC and status as received.
 type Mapping = (u32, PwFec, Option<u32>);
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Pws {
     pub list: Vec<Pw>,
     /// Mappings for pseudowires that are not configured here (yet).

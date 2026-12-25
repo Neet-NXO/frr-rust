@@ -13,7 +13,8 @@ const PERIOD: Ms = 60_000;
 /// How many are sent at a time.
 const BATCH: usize = 500;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Tunnel {
     pub iif: Option<u8>,
     pub oif: Option<u8>,
@@ -95,8 +96,13 @@ impl Engine {
             t.burst = if ready { t.burst.saturating_sub(1) } else { BURST };
             t.at = now + if t.burst > 0 { SHORT } else { PERIOD };
         }
+        self.vxlan_arm(now + SHORT / 10);
+    }
+
+    /// Queue the timer, not before `earliest`.
+    pub(super) fn vxlan_arm(&mut self, earliest: Ms) {
         if let Some(t) = self.vxlan.iter().filter(|x| !x.0 .0.is_unspecified()).map(|x| x.1.at).min() {
-            self.at(t.max(now + SHORT / 10), Key::Vxlan);
+            self.at(t.max(earliest), Key::Vxlan);
         }
     }
 }

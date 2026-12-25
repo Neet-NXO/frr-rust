@@ -228,7 +228,7 @@ impl<'a> Work<'a> {
                 out.routes.insert(*p, ways);
             }
         }
-        for (k, n) in f.nbrs.iter().filter(|(_, n)| n.state == NbrState::Full) {
+        for (k, n) in f.nbrs.iter().filter(|(_, n)| n.adjacent()) {
             let Some(to) = self.s.index.get(&Node::Router(n.rid)).filter(|n| a.spt.reached(**n)) else { continue };
             if out.adjs.contains_key(&(i, *k)) {
                 continue;

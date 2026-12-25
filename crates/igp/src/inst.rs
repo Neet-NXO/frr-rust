@@ -96,7 +96,8 @@ impl<P: Protocol> Inst<P> {
             return Ok(());
         }
         if st.running.is_none() {
-            let r = Running::start(&self.ctx, self.ctx.module(), self.waits.load(Ordering::Acquire), |h| self.p.make(&self.ctx, h)).map_err(|e| e.to_string())?;
+            let waits = self.waits.load(Ordering::Acquire);
+            let r = Running::start(&self.ctx, self.ctx.module(), waits, |h| self.p.make(&self.ctx, h)).map_err(|e| e.to_string())?;
             st.watch = self.p.watch(&self.ctx, r.handle());
             self.set_running(st, Some(r));
             self.name(st);
@@ -202,10 +203,8 @@ impl<P: Protocol> Instance for Inst<P> {
     }
 
     fn loaded(&self, all: bool) {
-        if all && self.waits.load(Ordering::Acquire) {
-            if let Some(h) = self.handle() {
-                h.sync();
-            }
+        if all && self.waits.load(Ordering::Acquire) && self.handle().is_some_and(|h| !h.sync()) {
+            module_api::warn!("the RIB takes long to answer");
         }
     }
 
@@ -228,7 +227,12 @@ impl<P: Protocol> Instance for Inst<P> {
         if from.is_empty().map_err(|e| e.to_string())? {
             return Ok(());
         }
-        self.handle().ok_or("there is no configuration for what the old process does")?.adopt(from)
+        let h = self.handle().ok_or("there is no configuration for what the old process does")?;
+        // It has stopped. What it knew of the network then, we have to know as well.
+        if !h.sync() {
+            return Err("the RIB does not answer".into());
+        }
+        h.adopt(from)
     }
 
     fn go(&self) {
@@ -267,6 +271,16 @@ struct Known {
 }
 
 impl Known {
+    /// Whether there was a service, and is one now.
+    fn service(&mut self, before: bool, now: bool) {
+        if !now {
+            self.up.clear();
+        }
+        if before {
+            self.adopted.clone_from(&self.up);
+        }
+    }
+
     /// Whether this is a failure (`false`) or a session that has come up.
     fn event(&mut self, ev: &BfdEvent) -> Option<bool> {
         let up = ev.state == bfd_api::SessionState::Up;
@@ -308,8 +322,10 @@ impl BfdSessions {
         }
     }
 
-    /// The service has come or gone. `tell` gets the sessions that fail (`false`) or come up.
+    /// The service has come or gone, or is another one, which has taken over the sessions of
+    /// the last. `tell` gets the sessions that fail (`false`) or come up.
     pub fn service(&mut self, name: &str, b: Option<Arc<dyn Bfd>>, tell: impl Fn(SessionKey, bool) + Send + Sync + 'static) {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner).service(self.client.is_some(), b.is_some());
         let known = self.known.clone();
         let sink = move |ev: BfdEvent| {
             let r = known.lock().unwrap_or_else(PoisonError::into_inner).event(&ev);
@@ -337,6 +353,11 @@ impl BfdSessions {
         k.adopted.clone_from(&up);
         k.up = up;
     }
+
+    /// Has BFD said something about all of these?
+    pub fn confirmed(&self) -> bool {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner).adopted.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -355,5 +376,12 @@ mod tests {
         assert_eq!((k.event(&ev(3, Down, Down)), k.event(&ev(3, Up, Down)), k.event(&ev(2, Down, Down))), (None, Some(true), None));
         assert_eq!(k.event(&ev(1, Down, Up)), Some(false));
         assert_eq!(k.up, [key(3)].into());
+
+        // Another process of the service, in which a session has failed; and one after a crash.
+        k.service(true, true);
+        assert_eq!((k.event(&ev(3, Down, Down)), k.event(&ev(3, Up, Down))), (Some(false), Some(true)));
+        k.service(true, false);
+        k.service(false, true);
+        assert_eq!((k.event(&ev(3, Down, Down)), k.up.len()), (None, 0));
     }
 }

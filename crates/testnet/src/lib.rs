@@ -409,9 +409,9 @@ impl Host {
         let old = self.mods()[i].clone();
         let front = self.front.as_ref().filter(|_| i == 0);
         let rib = front.map(|_| Apart::new(&self.services));
-        let services = rib.as_ref().map_or(&self.services, |r| &r.services);
+        let ctx = context(m.name(), true, &self.state, rib.as_ref().map_or(&self.services, |r| &r.services), &self.failures);
         let new = inside(&self.ns, || {
-            let new = m.start(context(m.name(), true, &self.state, services, &self.failures)).unwrap();
+            let new = m.start(ctx.clone()).unwrap();
             new.configure(&parse(&self.text.lock().unwrap()));
             new.loaded(true);
             new
@@ -451,6 +451,7 @@ impl Host {
                 f.offer(None);
             }
             old.release();
+            ctx.goes_on();
             new.go();
             if let Some(f) = front {
                 f.offer(rib);

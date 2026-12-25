@@ -373,6 +373,7 @@ impl Child {
                 return Err("the old process goes on, or has died".into());
             }
             self.takes_over.store(false, Ordering::Release);
+            self.ctx.goes_on();
             self.call(|| {
                 live.go();
                 Ok(())

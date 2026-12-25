@@ -4,6 +4,7 @@ use crate::packet::{PW_ETHERNET, PW_ETHERNET_TAGGED};
 use module_api::{CmdError, ConfigLine, Section};
 use proto_rt::cli::{num, parse};
 use proto_rt::putln;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -68,7 +69,8 @@ pub struct NbrConf {
     pub gtsm: Option<Gtsm>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Handed over with the state of a pseudowire, see [`crate::engine::Ldp`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PwConf {
     pub lsr: Option<Ipv4Addr>,
     pub addr: Option<IpAddr>,

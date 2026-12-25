@@ -118,18 +118,20 @@ impl Prefix {
     }
 }
 
-// What comes from another process is checked.
+// What comes from another process is checked. It is written in the same form, not as a
+// structure: with the names of its fields it could not be read again.
+
+impl From<Prefix> for (IpAddr, u8) {
+    fn from(p: Prefix) -> (IpAddr, u8) {
+        (p.addr, p.len)
+    }
+}
 
 impl TryFrom<(IpAddr, u8)> for Prefix {
     type Error = &'static str;
     fn try_from((addr, len): (IpAddr, u8)) -> Result<Prefix, &'static str> {
         let p = Prefix::new(addr, len);
         if p.len == len && p.addr == addr { Ok(p) } else { Err("not a prefix") }
-    }
-}
-impl From<Prefix> for (IpAddr, u8) {
-    fn from(p: Prefix) -> (IpAddr, u8) {
-        (p.addr, p.len)
     }
 }
 
