@@ -89,3 +89,84 @@ jobs:
             setpriv --reuid admin --regid admin --clear-groups vtysh -c "show version"
             useradd -m guest
             ! setpriv --reuid guest --regid guest --clear-groups vtysh -c "show version"'
+
+  # One build for all distributions, see packaging/.
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [x86_64, aarch64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup update stable --no-self-update && rustup show
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.cpu }}
+      - name: Zig and nfpm
+        run: |
+          pipx install cargo-zigbuild==$(sed -n 's/^cargo-zigbuild==//p' packaging/requirements.txt)
+          pipx inject cargo-zigbuild $(grep ziglang packaging/requirements.txt)
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - run: packaging/build.sh ${{ matrix.cpu }}-unknown-linux-gnu ${{ matrix.cpu }}-unknown-linux-musl
+      - run: packaging/package.sh ${{ matrix.cpu }}-unknown-linux-gnu ${{ matrix.cpu }}-unknown-linux-musl
+      # To upgrade to.
+      - run: packaging/package.sh ${{ matrix.cpu }}-unknown-linux-gnu ${{ matrix.cpu }}-unknown-linux-musl
+        env:
+          RELEASE: 2
+          DIST: dist2
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: packages-${{ matrix.cpu }}
+          path: dist
+          compression-level: 0
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: upgrade-${{ matrix.cpu }}
+          path: dist2
+          compression-level: 0
+          retention-days: 1
+
+  # Install, use, upgrade and remove them.
+  distributions:
+    needs: portable
+    runs-on: ${{ matrix.cpu == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: rpm
+            cpu: x86_64
+            run: |
+              packaging/test-all.sh centos:7 rockylinux/rockylinux:10 fedora:latest opensuse/leap:latest
+              packaging/test-all.sh --systemd rockylinux/rockylinux:8 rockylinux/rockylinux:9
+          - name: deb
+            cpu: x86_64
+            run: |
+              packaging/test-all.sh debian:12 ubuntu:20.04 ubuntu:26.04
+              packaging/test-all.sh --systemd debian:13 ubuntu:22.04 ubuntu:24.04
+          - name: others
+            cpu: x86_64
+            run: |
+              packaging/test-all.sh alpine:latest archlinux:latest
+              packaging/test-all.sh --tar alpine:latest debian:13
+          - name: aarch64
+            cpu: aarch64
+            run: |
+              packaging/test-all.sh rockylinux/rockylinux:9 debian:13 alpine:latest
+    name: distributions (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: packages-${{ matrix.cpu }}
+          path: dist
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: upgrade-${{ matrix.cpu }}
+          path: dist2
+      - run: sudo modprobe -a veth
+      - run: ${{ matrix.run }}

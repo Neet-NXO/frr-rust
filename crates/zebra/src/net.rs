@@ -438,7 +438,7 @@ pub fn parse_neigh(b: &[u8]) -> Option<KNeigh> {
         match t {
             libc::NDA_LLADDR => n.mac = d.try_into().ok(),
             libc::NDA_DST if !bridge => n.ip = nl::get_ip(d),
-            libc::NDA_MASTER => n.master = nl::rd32(d, 0),
+            nl::NDA_MASTER => n.master = nl::rd32(d, 0),
             libc::NDA_VLAN => n.vlan = nl::rd16(d, 0),
             // struct nda_cacheinfo { u32 confirmed, used, updated, refcnt }
             libc::NDA_CACHEINFO => n.idle = nl::rd32(d, 8),
