@@ -276,7 +276,7 @@ impl Router {
             n.h.resume();
             return Err(e);
         }
-        if i % 3 == 0 {
+        if i.is_multiple_of(3) {
             // Now and then the first successor fails.
             let e = new.handle().adopt(&mut all.read(true)).unwrap_err();
             assert!(e.contains("something new"), "{e}");

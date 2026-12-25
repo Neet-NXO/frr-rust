@@ -86,7 +86,7 @@ fn nobody_is_told_anything_again() {
     igp.set_protodown(net_index("d1"), true).unwrap();
     if can(module_api::kernel::Feature::Mpls) {
         conf(&h, "interface b0\n mpls enable\nmpls lsp 2000 10.0.2.2 2001");
-        igp.set_label(1111, Some(LabelAction::Forward(NextHopGroup::new(vec![NextHop::gateway(a("10.0.1.2")).with_encap(label(1112).into())], false)))).unwrap();
+        igp.set_label(1111, Some(LabelAction::Forward(NextHopGroup::new(vec![NextHop::gateway(a("10.0.1.2")).with_encap(label(1112))], false)))).unwrap();
     }
     bgp.set_fec(p("20.0.0.0/8"), vec![FecLabel { gateway: a("10.0.1.2"), ifindex: 0, label: 1113 }]).unwrap();
     let filters = have_nft();
@@ -344,4 +344,47 @@ fn a_restart_of_the_module() {
     i.stop(Stop::Shutdown);
     assert!(!ip("route").contains("20.0.0.0/8") && !ip("rule").contains("304:") && !nft().contains("frr_flowspec"));
     eventually("goodbye", || !v6 || !known());
+}
+
+/// In the middle of a flood of changes nothing is lost, and nothing is done twice.
+#[test]
+fn routes_in_motion() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    let (c, events) = asks_for_everything(&h, Proto::Bgp);
+    let all: Vec<Prefix> = (0..1000).map(|i| Prefix::v4(20 << 24 | i << 8, 24)).collect();
+    let end = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let flood = s.spawn(|| {
+            let mut n = 0;
+            // The last round is always the same.
+            while !end.load(Ordering::Relaxed) || n % 6 != 0 {
+                for part in all.chunks(100) {
+                    let mut b = RouteBatch::new(VrfId::DEFAULT);
+                    let a = b.attrs(RouteAttrs::new(NextHopGroup::gateway(["10.0.1.2", "10.0.2.2"][n % 2].parse().unwrap()), 20));
+                    // A third of them comes and goes.
+                    part.iter().enumerate().for_each(|(i, p)| if n % 3 == 1 && i % 3 == 0 { b.withdraw(*p) } else { b.add(*p, a) });
+                    c.submit(b).unwrap();
+                }
+                n += 1;
+            }
+        });
+        for _ in 0..4 {
+            h.replace().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        end.store(true, Ordering::Relaxed);
+        flood.join().unwrap();
+    });
+    c.sync(1).unwrap();
+    while events.recv_timeout(Duration::from_secs(20)).unwrap() != RibEvent::Synced(1) {}
+    let there = || ip("route show proto bgp").lines().filter(|l| l.contains(" via 10.0.2.2 dev b0 ")).count();
+    eventually("all routes", || there() == all.len());
+    assert_eq!(ip("route show proto bgp").lines().count(), all.len());
+    assert!(h.run("show memory").unwrap().contains("Failed installations   0"));
+    drop(c);
+    eventually("withdrawn", || ip("route show proto bgp").is_empty());
 }

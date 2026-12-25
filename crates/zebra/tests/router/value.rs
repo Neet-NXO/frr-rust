@@ -236,8 +236,8 @@ impl Written {
     }
     /// `s` takes the place of all sockets.
     pub fn from_text(text: &str, s: BorrowedFd) -> Written {
-        let all = text.lines().map(|l| serde_json::from_str::<(String, usize, Json)>(l).unwrap());
-        let (w, r) = Written::new(|out| all.map(|(k, n, v)| out.put_with(&k, &Value::from(&v), &vec![s; n])).collect::<Result<(), _>>().map_err(|e| e.to_string()));
+        let mut all = text.lines().map(|l| serde_json::from_str::<(String, usize, Json)>(l).unwrap());
+        let (w, r) = Written::new(|out| all.try_for_each(|(k, n, v)| out.put_with(&k, &Value::from(&v), &vec![s; n])).map_err(|e| e.to_string()));
         r.unwrap();
         w
     }

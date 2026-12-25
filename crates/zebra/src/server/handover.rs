@@ -260,7 +260,8 @@ impl Server {
         loop {
             let Some(l) = &self.leave else { return true };
             let export = l.to.is_some();
-            if let Some(why) = self.unfinished(export) {
+            let busy = || (l.end <= now()).then_some("its clients do not stop");
+            if let Some(why) = self.unfinished(export).or_else(busy) {
                 // A restart may take minutes to its end.
                 if l.end <= now() || self.restart.is_some() || self.rules.has_old() {
                     self.leave.take().into_iter().for_each(|l| drop(l.tell.send(Err(why.into()))));
@@ -271,6 +272,10 @@ impl Server {
             if export && self.ra.is_running() {
                 self.freeze_ra();
                 continue;
+            }
+            // As long as clients are served, there is no end of that.
+            if !export {
+                break;
             }
             match self.rx.try_recv() {
                 Ok(c) => self.handle(c),
