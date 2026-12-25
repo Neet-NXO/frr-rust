@@ -1,5 +1,6 @@
 //! EIGRP over real sockets, between ourselves and with the original FRR.
 
+use std::time::Duration;
 use testnet::*;
 
 const MODULES: &[&dyn module_api::Module] = &[&eigrp::MODULE];
@@ -199,6 +200,10 @@ fn in_a_vrf() {
     let h = Host::start(&b, MODULES, &conf("").replace("eigrp 1\n network", "eigrp 1 vrf RED\n network"));
     eventually("routes through the VRF", 10, || has(&a, "10.9.3.0/24") && has(&c, "10.9.1.0/24"));
     a.sh("ping -c1 -W2 -I 10.9.1.1 10.9.3.1");
+    let u = Unnoticed::start(&[&a, &b, &c], &[(&a, "-I 10.9.1.1 10.9.3.1")]);
+    h.replace(&eigrp::MODULE);
+    std::thread::sleep(Duration::from_secs(6));
+    u.end();
     assert!(b.ip("route show table 10").contains("10.9.3.0/24") && !has(&b, "10.9.3.0/24"));
     assert_eq!(h.show("show ip eigrp topology"), " EIGRP Routing Process not enabled\n");
     assert!(h.show("show ip eigrp vrf RED topology").contains("10.9.3.0/24"));
@@ -206,4 +211,96 @@ fn in_a_vrf() {
     eventually("disabled", 3, || h.show("show ip eigrp vrf RED topology") == " EIGRP Routing Process not enabled\n");
     vrf();
     eventually("routes again", 10, || b.ip("route show table 10").contains("10.9.3.0/24"));
+}
+
+/// How long the neighbors have been up, in seconds.
+fn uptimes(h: &Host) -> Vec<u32> {
+    let time = |w: &str| w.split(':').try_fold(0, |s, x| Some(s * 60 + x.parse::<u32>().ok()?));
+    let t = h.show("show ip eigrp neighbors");
+    t.lines().filter(|l| l.contains(" eth")).map(|l| l.split_whitespace().filter(|w| w.contains(':')).find_map(time).unwrap_or_else(|| panic!("{t}"))).collect()
+}
+
+/// New processes take over from old ones, or try to, and the neighbors and the kernel notice
+/// nothing.
+#[test]
+fn handover() {
+    if !available() {
+        return;
+    }
+    let [a, b, c] = row();
+    let all = conf(&auth("hmac-sha-256", "secret"));
+    let ha = Host::start(&a, MODULES, &all);
+    let own = "router eigrp 1\n redistribute static\n redistribute kernel metric 1000 100 255 1 1500\nexit\nip route 172.16.0.0/16 blackhole\ninterface eth0\n ip summary-address eigrp 1 10.128.0.0/9\nexit\n";
+    let hb = Host::start(&b, MODULES, &format!("{all}{own}"));
+    let hc = Host::start(&c, MODULES, &all);
+    eventually("routes", 8, || has(&a, "10.9.3.0/24") && has(&c, "10.9.1.0/24") && has(&a, "172.16.0.0/16"));
+    // Longer than the hold time.
+    std::thread::sleep(Duration::from_secs(4));
+    let before = [&ha, &hb, &hc].map(uptimes);
+    let topology = hb.show("show ip eigrp topology");
+    let u = Unnoticed::start(&[&a, &b, &c], &[(&a, "-I 10.9.1.1 10.9.3.1")]);
+    for _ in 0..3 {
+        hb.replace(&eigrp::MODULE);
+        assert_eq!(hb.show("show ip eigrp topology"), topology);
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    // It takes long; one fails, the other does not.
+    for r in [Err("no".to_string()), Ok(())] {
+        let done = hb.try_replace(&eigrp::MODULE, || {
+            std::thread::sleep(Duration::from_secs(5));
+            r.clone()
+        });
+        assert_eq!(done.map(drop), r);
+        std::thread::sleep(Duration::from_secs(4));
+    }
+    eprintln!("{} pings answered", u.end());
+    assert_eq!(hb.show("show ip eigrp topology"), topology);
+    for (before, after) in before.iter().zip([&ha, &hb, &hc].map(uptimes)) {
+        assert!(before.len() == after.len() && before.iter().zip(&after).all(|(b, a)| a - b >= 20), "{before:?} {after:?}");
+    }
+
+    // What changes just then is not lost, whoever tells it.
+    hb.try_replace(&eigrp::MODULE, || {
+        b.ip("addr add 10.9.9.1/24 dev eth1");
+        b.ip("route add 172.20.0.0/16 via 10.0.2.77");
+        c.ip("addr add 10.9.4.1/24 dev stub");
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(())
+    }).unwrap();
+    eventually("new routes", 3, || ["10.9.9.0/24", "172.20.0.0/16", "10.9.4.0/24"].iter().all(|p| has(&a, p)));
+    hb.try_replace(&eigrp::MODULE, || {
+        b.ip("addr del 10.9.9.1/24 dev eth1");
+        b.ip("route del 172.20.0.0/16");
+        c.ip("link set stub down");
+        Ok(())
+    }).unwrap();
+    eventually("no routes", 3, || !["10.9.9.0/24", "172.20.0.0/16", "10.9.3.0/24", "10.9.4.0/24"].iter().any(|p| has(&a, p)));
+    assert!(has(&a, "172.16.0.0/16") && uptimes(&ha)[0] > 20);
+    // The last one says goodbye, as the first would have.
+    drop(hb);
+    eventually("goodbye", 2, || !has(&a, "172.16.0.0/16"));
+}
+
+/// After a crash the routes stay until the neighbors have told them again. Others go.
+#[test]
+fn after_a_crash() {
+    if !available() {
+        return;
+    }
+    let [a, b, c] = row();
+    let _c = Host::start(&c, MODULES, &conf(""));
+    let h = Host::start(&b, MODULES, "");
+    h.crashed(rib_api::Proto::Eigrp, 90, &b, &[("10.9.3.0/24", "10.0.2.3", "eth1"), ("10.9.5.0/24", "10.0.2.3", "eth1")]);
+    eventually("old routes", 3, || has(&b, "10.9.3.0/24") && has(&b, "10.9.5.0/24"));
+    c.ip("route add 10.0.1.0/24 via 10.0.2.2");
+    a.ip("route add 10.9.3.0/24 via 10.0.1.2");
+    let u = Unnoticed::start(&[], &[(&a, "-I 10.0.1.1 10.9.3.1")]);
+    h.conf(&conf(""));
+    std::thread::sleep(Duration::from_secs(50));
+    assert!(has(&b, "10.9.5.0/24"));
+    // One that takes over goes on with it.
+    h.replace(&eigrp::MODULE);
+    eventually("no old route", 15, || !has(&b, "10.9.5.0/24"));
+    assert!(has(&b, "10.9.3.0/24"));
+    u.end();
 }

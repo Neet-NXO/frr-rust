@@ -78,8 +78,10 @@ impl Unnoticed {
             n += last;
         }
         for (name, m) in self.routes {
+            // The kernel's own ones, such as those of new link-local addresses, are no matter.
             let out = m.end();
-            assert!(out.is_empty(), "routes of {name}:\n{out}");
+            let out: Vec<&str> = out.lines().filter(|l| !l.contains(" proto kernel ")).collect();
+            assert!(out.is_empty(), "routes of {name}:\n{}", out.join("\n"));
         }
         n
     }

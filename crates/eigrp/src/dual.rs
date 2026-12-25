@@ -6,8 +6,10 @@
 //! changes until they have answered.
 
 use crate::packet::{External, Metric, Route, Weights, INFINITY};
+use module_api::handover::time;
 use proto_rt::SmallMap;
 use rib_api::Proto;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::time::Instant;
@@ -15,7 +17,7 @@ use std::time::Instant;
 /// Interface and address.
 pub type Nbr = (u32, Ipv4Addr);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum From {
     /// On this interface.
     Connected(u32),
@@ -31,7 +33,7 @@ impl From {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Path {
     /// As it was received; for local ones as we use it.
     pub route: Route,
@@ -43,7 +45,7 @@ pub struct Path {
 }
 
 /// What neighbors get to know of a destination.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Advert {
     pub metric: Metric,
     pub tag: u8,
@@ -58,7 +60,7 @@ pub const NOTHING: Advert = Advert { metric: Metric::UNREACHABLE, tag: 0, extern
 
 /// How the computation that is under way began, and what has happened since. Named by the
 /// numbers of the RFC's state machine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Origin {
     /// By ourselves, and the distance has grown since.
     A0,
@@ -70,19 +72,20 @@ pub enum Origin {
     A3,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Active {
     pub origin: Origin,
     /// The successor that waits for our answer.
     pub asked_by: Option<Nbr>,
     pub waiting: BTreeSet<Nbr>,
+    #[serde(with = "time")]
     pub since: Instant,
     /// How often neighbors were asked whether they are still at it, and whether they
     /// have answered the last time.
     pub reminded: BTreeMap<Nbr, (u8, bool)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Dest {
     pub paths: SmallMap<From, Path>,
     /// The lowest distance since the last time that it was active.

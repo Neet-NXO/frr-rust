@@ -2,7 +2,9 @@
 
 use proto_rt::auth::{equal, md5, Algo};
 use proto_rt::wire::{checksum, Malformed, Parse, Rd, Wr};
+use module_api::handover::bytes;
 use rib_api::Prefix;
+use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::net::Ipv4Addr;
 
 pub const PROTOCOL: u8 = 88;
@@ -62,7 +64,7 @@ pub const ROUTE_ACTIVE: u8 = 4;
 pub type Weights = [u8; 6];
 
 /// The components of a distance. Delay and bandwidth are scaled as on the wire.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Metric {
     /// 256 for each 10 microseconds.
     pub delay: u32,
@@ -117,7 +119,7 @@ fn scaled(bandwidth: u32) -> u32 {
 }
 
 /// Where a route from outside of EIGRP comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct External {
     pub router: Ipv4Addr,
     pub asn: u32,
@@ -186,6 +188,27 @@ impl Route {
             out.push(Route { prefix: Prefix::v4(u32::from_be_bytes(a), len), nexthop, metric, tag, flags, external });
         }
         Ok(())
+    }
+}
+
+/// For a new process, as in packets.
+impl Serialize for Route {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut o = Vec::with_capacity(Route::SIZE);
+        self.write(&mut o);
+        s.serialize_bytes(&o)
+    }
+}
+impl<'a> Deserialize<'a> for Route {
+    fn deserialize<D: Deserializer<'a>>(d: D) -> Result<Route, D::Error> {
+        let b = bytes::deserialize(d)?;
+        let mut r = Rd(&b);
+        let mut all = vec![];
+        let read = r.u16().and_then(|t| r.u16().and_then(|_| Route::read(t == tlv::EXTERNAL, r, &mut all)));
+        match (read, &all[..]) {
+            (Ok(()), [one]) => Ok(*one),
+            _ => Err(de::Error::custom("not a route")),
+        }
     }
 }
 
@@ -293,6 +316,16 @@ impl Packet {
         let c = checksum(&[&o]);
         o.set16(2, c);
         o
+    }
+
+    /// Does another packet with the same number say something else? It is the same in all
+    /// versions, as a new process gets it from an old one.
+    pub fn digest(&self) -> u64 {
+        let mut o = Vec::with_capacity(5 + self.routes.len() * Route::SIZE);
+        o.p8(self.op as u8).p32(self.flags);
+        self.routes.iter().for_each(|r| r.write(&mut o));
+        let d = md5(&[&o]);
+        u64::from_be_bytes(std::array::from_fn(|i| d[i]))
     }
 
     pub fn decode(b: &[u8]) -> Result<Packet, &'static str> {
@@ -423,6 +456,7 @@ mod tests {
         let p = sample();
         assert_eq!(Packet::decode(&p.encode(None)).unwrap(), p);
         let a = |n| Ipv4Addr::new(10, 0, 0, n);
+        assert_eq!((p.digest(), Packet { seq: 1, ack: 1, ..p.clone() }.digest()), (0x3214a74eef8346af, p.digest()));
         let hello = Hello { parameters: Some(([1, 0, 1, 0, 0, 0], 15)), software: Some(SOFTWARE), busy: vec![a(1), a(2)], next_multicast: Some(9), terminated: vec![a(3)] };
         let p = Packet { hello, ..Packet::new(Op::Hello, 1) };
         assert_eq!(Packet::decode(&p.encode(None)).unwrap(), p);

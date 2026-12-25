@@ -5,29 +5,48 @@ use crate::engine::{Engine, Out};
 use crate::packet::{GROUP, PROTOCOL};
 use crate::show::Which;
 use filter::Filters;
+use module_api::handover::{maybe_time, In, Out as Handover};
 use module_api::{debug, warn, CmdError, Command, ConfigLine, Context, Section, Stop};
 use proto_rt::sock::strip_ipv4;
-use proto_rt::{put, putln, Handle, Ifaces, Protocol, Rng, SendOpt, Sock, Timers, Watch};
+use proto_rt::{put, putln, Handle, Ifaces, News, Protocol, Rng, SendOpt, Sock, Timers, Watch};
 use rib_api::{Proto, RibClient, RibEvent};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Packets read before others get a turn.
 const BURST: usize = 256;
 const RETRY: Duration = Duration::from_secs(10);
+/// After a crash all neighbors have told their routes by then. What the RIB has from before
+/// and is not among them goes.
+const SWEEP: Duration = Duration::from_secs(60);
 
 const KINDS: [&str; 8] = ["ack", "hello", "query", "reply", "request", "siaquery", "siareply", "update"];
 const DIRS: [&str; 2] = ["send", "recv"];
 
-/// A process whose VRF exists.
+/// A process whose VRF exists. Like [`Engine`], it is a format for new processes, as is
+/// [`Common`]. The socket goes with it.
+#[derive(Serialize, Deserialize)]
 struct Running {
+    vrf: String,
     engine: Engine,
+    #[serde(skip)]
     sock: Option<Sock>,
+    #[serde(skip)]
     token: u64,
     joined: BTreeSet<u32>,
+}
+
+/// What all processes have in common.
+#[derive(Serialize, Deserialize)]
+struct Common {
+    ifaces: Ifaces,
+    #[serde(default, with = "maybe_time")]
+    sweep: Option<Instant>,
 }
 
 pub struct Manager {
@@ -43,6 +62,10 @@ pub struct Manager {
     dirty: Option<Instant>,
     retry: Timers<()>,
     next_token: u64,
+    sweep: Option<Instant>,
+    /// Not before `go`.
+    works: bool,
+    news: Option<News>,
 }
 
 const fn c(s: Section, syntax: &'static str, help: &'static str) -> Command {
@@ -142,6 +165,9 @@ impl Manager {
 
     /// Bring instances, sockets and engines in line with everything else.
     fn refresh(&mut self, now: Instant) {
+        if !self.works {
+            return self.subscribe(false);
+        }
         let vrfs: BTreeMap<Id, _> = self.conf.instances.keys().filter_map(|n| Some((n.clone(), self.ifaces.vrf(&n.1)?))).collect();
         let gone: Vec<Id> = self.running.iter().filter(|(n, r)| vrfs.get(*n) != Some(&r.engine.vrf)).map(|(n, _)| n.clone()).collect();
         for n in &gone {
@@ -160,7 +186,7 @@ impl Manager {
             let r = self.running.entry(n.clone()).or_insert_with(|| {
                 self.next_token += 1;
                 fresh = true;
-                Running { engine: Engine::new(n.0, id, Rng::from_system()), sock: None, token: self.next_token, joined: BTreeSet::new() }
+                Running { vrf: n.1.clone(), engine: Engine::new(n.0, id, Rng::from_system()), sock: None, token: self.next_token, joined: BTreeSet::new() }
             });
             if r.sock.is_none() {
                 match Self::open(&n.1) {
@@ -227,6 +253,19 @@ impl Manager {
                 }
             }
         }
+    }
+
+    /// For a successor: from now on, what the RIB has told this process counts.
+    fn catch_up(&mut self, now: Instant) {
+        let Some(news) = self.news.take() else { return };
+        for r in self.running.values_mut() {
+            for (p, proto, a) in news.changes(r.engine.vrf, r.engine.foreign().collect::<Vec<_>>()) {
+                r.engine.redistributed(p, proto, a, now);
+            }
+            r.engine.done(now);
+        }
+        self.ifaces = news.ifaces;
+        self.refresh(now);
     }
 
     fn debugging(&self) -> String {
@@ -316,6 +355,10 @@ impl Protocol for Manager {
     fn new(ctx: Context, me: Handle<()>) -> io::Result<Self> {
         let rib = ctx.connect_rib(Proto::Eigrp, me.rib_sink()).map_err(io::Error::other)?;
         rib.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, ..Default::default() }).map_err(io::Error::other)?;
+        let works = !ctx.takes_over();
+        if works {
+            rib.will_sweep(None).map_err(io::Error::other)?;
+        }
         Ok(Manager {
             conf: Config::default(),
             filters: Default::default(),
@@ -328,10 +371,19 @@ impl Protocol for Manager {
             dirty: None,
             retry: Timers::default(),
             next_token: 0,
+            sweep: works.then(|| Instant::now() + SWEEP),
+            works,
+            news: (!works).then(News::default),
         })
     }
 
     fn rib(&mut self, ev: RibEvent, now: Instant) {
+        if let Some(n) = &mut self.news {
+            return match ev {
+                RibEvent::Synced(_) => self.catch_up(now),
+                ev => n.update(ev),
+            };
+        }
         match ev {
             RibEvent::Redistribute { vrf, routes } => {
                 for r in self.running.values_mut().filter(|r| r.engine.vrf == vrf) {
@@ -377,12 +429,16 @@ impl Protocol for Manager {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        self.running.values().filter_map(|r| r.engine.deadline()).chain(self.dirty).chain(self.retry.next()).min()
+        self.running.values().filter_map(|r| r.engine.deadline()).chain(self.dirty).chain(self.retry.next()).chain(self.sweep).min()
     }
 
     fn tick(&mut self, now: Instant) {
         if self.dirty.take().is_some() | self.retry.pop(now).is_some() {
             self.refresh(now);
+        }
+        if self.sweep.is_some_and(|t| t <= now) {
+            self.sweep = None;
+            let _ = self.rib.sweep();
         }
         for n in self.running.keys().cloned().collect::<Vec<_>>() {
             if let Some(r) = self.running.get_mut(&n) {
@@ -473,6 +529,64 @@ impl Protocol for Manager {
             o += &self.run(&id, &what, now);
         }
         Ok(o)
+    }
+
+    const HANDOVER: u32 = 1;
+    /// Neighbors get hellos meanwhile, and send again what is not acknowledged.
+    const HANDOVER_LIMIT: Duration = Duration::from_secs(10);
+    fn rib_client(&self) -> Option<&dyn RibClient> {
+        Some(&*self.rib)
+    }
+    fn export(&mut self, to: &mut Handover, now: Instant) -> Result<(), String> {
+        let e = |e: io::Error| e.to_string();
+        if self.dirty.take().is_some() {
+            self.refresh(now);
+        }
+        to.put("common", &Common { ifaces: self.ifaces.clone(), sweep: self.sweep }).map_err(e)?;
+        for r in self.running.values() {
+            to.put_with("instance", r, r.sock.as_ref().map(|s| s.as_fd()).as_slice()).map_err(e)?;
+        }
+        Ok(())
+    }
+    fn overlap_deadline(&self) -> Option<Instant> {
+        self.running.values().filter_map(|r| r.engine.next_hello()).min()
+    }
+    fn overlap(&mut self, now: Instant) {
+        self.running.values_mut().for_each(|r| r.engine.hellos(now));
+        self.running.keys().cloned().collect::<Vec<_>>().iter().for_each(|n| self.act(n));
+    }
+    fn adopt(&mut self, from: &mut In, now: Instant) -> Result<(), String> {
+        let e = |e: io::Error| e.to_string();
+        while let Some(mut r) = from.next().map_err(e)? {
+            match r.kind() {
+                "common" => {
+                    let c: Common = r.get().map_err(e)?;
+                    (self.ifaces, self.sweep) = (c.ifaces, c.sweep);
+                }
+                "instance" => {
+                    let mut i: Running = r.get().map_err(e)?;
+                    let id = (i.engine.asn, i.vrf.clone());
+                    let conf = self.conf.instances.get(&id).ok_or("a process that is not configured")?;
+                    i.engine.debug = self.debug.clone();
+                    i.engine.adopt(conf, &self.filters, &self.ifaces, &self.conf.ifs, &i.joined);
+                    i.sock = r.fds.pop().map(|f| Sock::from_fd(f, false, i.engine.vrf.0));
+                    if i.sock.is_none() {
+                        self.retry.set((), now + RETRY);
+                    }
+                    self.next_token += 1;
+                    i.token = self.next_token;
+                    self.running.insert(id, i);
+                }
+                _ => r.unknown().map_err(e)?,
+            }
+        }
+        Ok(())
+    }
+    fn go(&mut self, now: Instant) {
+        self.works = true;
+        if self.running.is_empty() || self.rib.sync(0).is_err() {
+            self.catch_up(now);
+        }
     }
 
     fn stop(&mut self, why: Stop, _now: Instant) {
