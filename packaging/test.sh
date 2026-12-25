@@ -152,15 +152,29 @@ kernel_has 0000090A || { vtysh -c 'show ip route' -c 'show interface brief'; fai
 vtysh -c 'show ip bgp' | grep -q 10.9.0.0/16 || fail "not in BGP"
 ok "configuration and routes"
 /usr/sbin/frr -C -f /etc/frr/frr.conf || fail "check"
+/usr/sbin/frr --version | grep -qF "$(ls "$new" | sed -n 's/^frr-rust[-_]\([0-9.]*[0-9]\).*/\1/p' | head -1) " || fail "$(/usr/sbin/frr --version)"
 
-# Nobody is brought back into the group; routes stay, also while nothing runs.
+# The processes stay: they have the same program. Nobody is brought back into the group.
 leave admin frrvty
-booted || stop
+processes() { vtysh -c 'show upgrade' | awk '/^Process/ { on = 1; next } on { print $1, $2 }'; }
+before=$(processes)
+[ "$(echo "$before" | grep -c '^bgp ')" = 1 ] || fail "show upgrade: $(vtysh -c 'show upgrade')"
 put "$next"
 kernel_has 0000090A || fail "the upgrade lost the route"
 id -nG admin | grep -qw frrvty && fail "the upgrade brought admin back"
-start
-ready
+[ "$(processes)" = "$before" ] || fail "other processes after the upgrade: $before; $(processes)"
+# Now all of them are replaced, but the main process is the same.
+main=${pid:-}
+if booted; then main=$(systemctl show -p MainPID frr | cut -d = -f 2); fi
+(while kernel_has 0000090A; do sleep 0.1 || sleep 1; done; echo lost >/tmp/lost) &
+watch=$!
+in_net /usr/sbin/frr upgrade --all || fail "upgrade of all processes"
+kill $watch 2>/dev/null || true
+[ ! -e /tmp/lost ] || fail "the route was gone for a while"
+! processes | grep -qxF "$(echo "$before" | grep '^bgp ')" || fail "bgp has not been replaced"
+kill -0 "$main" && vtysh -c 'show ip bgp' | grep -q 10.9.0.0/16 || fail "not in BGP after the upgrade"
+if booted; then [ "$(systemctl show -p MainPID frr)" = "MainPID=$main" ] && systemctl -q is-active frr || fail "the service has been restarted"; fi
+ok "all processes replaced, one after the other"
 vtysh -c 'show running-config' | grep -q '^ip route 10.9.0.0/16 192.0.2.7' || fail "configuration lost"
 ok upgraded
 

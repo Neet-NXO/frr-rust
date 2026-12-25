@@ -2,7 +2,7 @@
 //! process learns when it starts.
 
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -69,6 +69,13 @@ pub fn next_signal(wait: Option<Duration>) -> Option<Signal> {
     match SIGNALS.get()?.next(wait)? {
         Signal::SIGINT => Some(Signal::SIGTERM),
         s => Some(s),
+    }
+}
+
+/// Until there is a signal, or something from another descriptor, or this time is over.
+pub fn wait_for_signal(other: &impl AsRawFd, wait: Duration) {
+    if let Some(s) = SIGNALS.get() {
+        s.wait(other, wait);
     }
 }
 

@@ -20,6 +20,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,9 @@ const STOP: Duration = Duration::from_secs(8);
 /// How long it may take until a new process works in the place of an old one. More than each
 /// of them waits for the other, see [`Module::handover_limit`].
 const REPLACE: Duration = Duration::from_secs(150);
+/// How long to wait for what one of them has to say, once the other one has said that it has
+/// not worked.
+const LAST_WORD: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -284,22 +288,35 @@ pub fn replace(old: &Remote, new: &Remote) -> Result<(), NotReplaced> {
     drop(b);
     let to_old = old.request(Op::Export, &new.format.min(old.format).to_le_bytes(), Some(&a)).map_err(failed)?;
     drop(a);
-    // Either says a dot, or why not.
-    let answer = |mut s: UnixStream| {
-        let mut t = String::new();
-        let _ = s.set_read_timeout(Some(REPLACE));
-        s.read_to_string(&mut t).map(|_| t).unwrap_or_default()
-    };
-    match answer(to_new) {
-        t if t == "." => Ok(()),
-        t => {
-            // It has not been used by then, or does not know what it is asked.
-            let o = answer(to_old);
-            let goes_on = o != "." && !old.has_ended();
-            let why = [&t, &o].into_iter().find(|t| !t.is_empty() && *t != ".").cloned();
-            Err(NotReplaced { why: why.unwrap_or_else(|| "the new process has ended".into()), goes_on })
-        }
+    // Either says a dot, or why not. Nothing if it has died.
+    let (tx, rx) = channel();
+    for (is_new, mut s) in [(true, to_new), (false, to_old)] {
+        let tx = tx.clone();
+        std::thread::Builder::new().name("replace".into()).spawn(move || {
+            let mut t = String::new();
+            let _ = s.set_read_timeout(Some(REPLACE));
+            let _ = s.read_to_string(&mut t);
+            let _ = tx.send((is_new, t));
+        }).map_err(failed)?;
     }
+    drop(tx);
+    let (mut from_new, mut from_old) = (None, None);
+    let mut wait = REPLACE;
+    while let Ok((is_new, t)) = rx.recv_timeout(wait) {
+        if is_new && t == "." {
+            return Ok(());
+        }
+        // The other one follows, unless it is the reason. If the old one has ended as it should,
+        // the new one has still to begin.
+        if is_new || t != "." {
+            wait = LAST_WORD;
+        }
+        *(if is_new { &mut from_new } else { &mut from_old }) = Some(t);
+    }
+    let goes_on = from_old.as_deref() != Some(".") && !old.has_ended();
+    // The new one knows best, but may have died without a word, or hang.
+    let why = [from_new, from_old].into_iter().flatten().find(|t| !t.is_empty() && t != ".");
+    Err(NotReplaced { why: why.unwrap_or_else(|| "the new process has ended".into()), goes_on })
 }
 
 impl Instance for Remote {
