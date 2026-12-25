@@ -4,6 +4,7 @@
 //! A module is either in this process (`core`, and modules made for tests) or
 //! in one of its own, which the main process starts and which then connects.
 
+use crate::capabilities;
 use crate::notices::{self, Notices};
 use crate::gone::{self, Gone};
 use crate::guard::WANTED;
@@ -215,17 +216,7 @@ impl Host {
     /// The first modules start first; the RIB must come before its users.
     pub fn start(modules: Vec<Box<dyn Module>>, opt: Options, processes: Option<Processes>) -> Result<(Arc<Host>, std::thread::JoinHandle<()>), String> {
         std::fs::create_dir_all(&opt.state_dir).map_err(|e| format!("{}: {e}", opt.state_dir.display()))?;
-        let mut grammar = Grammar::default();
-        for (i, m) in modules.iter().enumerate() {
-            for c in m.commands() {
-                if let Err(e) = grammar.add(i, c) {
-                    warn!("{}: {e}", m.name());
-                }
-            }
-        }
-        for c in crate::session::COMMANDS.iter().chain(crate::session::SECTIONS).chain(filter::COMMANDS) {
-            grammar.add(usize::MAX, c)?;
-        }
+        let grammar = Grammar::of(&modules)?;
         let (tx, rx) = channel();
         let remote = |n: &str| processes.as_ref().is_some_and(|p| !p.local.contains(&n));
         let saver = Saver::new(opt.config.clone(), processes.as_ref().map(|p| p.run_dir.clone()));
@@ -259,7 +250,9 @@ impl Host {
             old = if p.resume { host.resume() } else { None };
             // To start what the configuration needs together with the rest.
             let mut needed = if old.is_some() { BTreeSet::new() } else {
-                host.needed(&tree::numbered(&std::fs::read_to_string(&host.opt.config).unwrap_or_default()).0)
+                // Not for what will not be read.
+                let all = tree::numbered(&std::fs::read_to_string(&host.opt.config).unwrap_or_default()).0;
+                host.needed(&capabilities::screen_lines(&host.grammar, all).0)
             };
             if p.resume {
                 let names = std::fs::read_to_string(p.run_dir.join(WANTED)).unwrap_or_default();
@@ -1124,12 +1117,14 @@ impl Host {
         // Not known to the lock: `running` takes it.
         let idle = gone::idle(lines, || self.running());
         let _o = lock(&self.order);
-        let mut errors: Vec<(usize, String)> = vec![];
+        // What the kernel cannot do does not exist, and must not mean something further out.
+        let mut errors = capabilities::refused(&self.grammar, lines);
+        let hidden: HashSet<usize> = errors.iter().map(|e| e.0).collect();
         let mut absent: Vec<(usize, String)> = vec![];
         // The section that a statement was meant for and that does not exist any more.
         let mut lost: HashMap<usize, Arc<str>> = HashMap::new();
         let mut todo: Vec<(usize, ConfigLine)> = vec![];
-        for (n, l) in lines.iter().enumerate().filter(|(n, _)| !idle.contains(n)) {
+        for (n, l) in lines.iter().enumerate().filter(|(n, _)| !idle.contains(n) && !hidden.contains(n)) {
             let mut l = l.clone();
             let mut g = lock(&self.gone);
             if let Some(d) = g.depth(&l) {
@@ -1239,7 +1234,7 @@ impl Host {
         // One that failed just now does not get them again.
         for (s, _) in self.slots.iter().zip(&down).filter(|s| *s.1) {
             let mut st = lock(&s.state);
-            for (n, l) in lines.iter().enumerate() {
+            for (n, l) in lines.iter().enumerate().filter(|(n, _)| !hidden.contains(n)) {
                 let (no, w) = l.words();
                 if no {
                     let gone = w.join(" ");
@@ -1268,8 +1263,12 @@ impl Host {
 
     /// Make this the configuration. Returns what could not be done.
     pub fn replace(&self, text: &str) -> Vec<String> {
+        let skipped = capabilities::screened(&self.grammar, text).1;
+        if !skipped.is_empty() {
+            warn!("{skipped}");
+        }
         // Again each time: the new configuration can be what turns encryption on.
-        let new = || Tree::parse(&crate::password::keep_encrypted(text, &self.core_config()));
+        let new = || capabilities::screened(&self.grammar, &crate::password::keep_encrypted(text, &self.core_config())).0;
         let mut problems = vec![];
         // A setting that is either on or off has no third state: with `no X` for X, there
         // is a `no X` afterwards. Then neither is wanted, and it stays off.
@@ -1403,7 +1402,10 @@ impl Host {
             }
             r => r.map_err(|e| format!("{}: {e}", p.display()))?,
         };
-        let (lines, at) = tree::numbered(&text);
+        let (lines, at, skipped) = capabilities::numbered(&self.grammar, &text);
+        if !skipped.is_empty() {
+            warn!("{}: {skipped}", p.display());
+        }
         let errors = self.configure(&lines).errors;
         for (n, e) in errors.iter().take(100) {
             error!("{} line {}: {e}", p.display(), at[*n]);
@@ -1411,7 +1413,10 @@ impl Host {
         if errors.len() > 100 {
             error!("{}: {} more errors", p.display(), errors.len() - 100);
         }
-        Ok((Some(text), errors.len()))
+        for hint in capabilities::returned(&self.grammar, p) {
+            warn!("{hint}");
+        }
+        Ok((Some(text), errors.len() + skipped.count()))
     }
 
     fn history(&self) -> PathBuf {

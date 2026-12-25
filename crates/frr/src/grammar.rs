@@ -1,7 +1,9 @@
 //! Command syntax: abbreviations, completion and help. The notation is described
 //! at [`module_api::Command`].
 
-use module_api::{Command, Section};
+use crate::capabilities::{hits, Rule};
+use module_api::kernel::Feature;
+use module_api::{warn, Command, Module, Section};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -145,6 +147,25 @@ fn token(w: &str) -> Result<Token, String> {
 }
 
 impl Syntax {
+    /// Is there a way from `n` to the end that no rule hides?
+    fn ends<'a>(&'a self, s: Section, rules: &[&'static Rule], n: usize, line: &mut Vec<(&'a str, bool)>, left: &mut u32) -> bool {
+        if n == ACCEPT {
+            return hits(rules, s, line, false).is_none();
+        }
+        if *left == 0 || line.len() > 40 {
+            return true;
+        }
+        *left -= 1;
+        line.push(match &self.nodes[n].token {
+            Token::Key(k) => (k, true),
+            Token::Word(w) | Token::Rest(w) => (w, false),
+            _ => ("", false),
+        });
+        let found = self.nodes[n].next.iter().any(|n| self.ends(s, rules, *n, line, left));
+        line.pop();
+        found
+    }
+
     fn new(c: &Command, owner: usize) -> Result<Syntax, String> {
         let mut p = Parser { s: c.syntax };
         let parts = p.alternatives(None).map_err(|e| format!("syntax '{}': {e}", c.syntax))?.remove(0);
@@ -218,9 +239,49 @@ struct State<'a> {
     syntax: &'a Syntax,
     at: Vec<usize>,
     line: Vec<String>,
+    /// Which words of `line` are keywords.
+    keys: Vec<bool>,
+}
+
+impl State<'_> {
+    /// What the kernel would need for this command, if it has not got it.
+    fn lacks(&self, s: Section, typed: bool) -> Option<Feature> {
+        let rules = Rule::active();
+        if rules.is_empty() {
+            return None;
+        }
+        hits(rules, s, &self.line.iter().map(String::as_str).zip(self.keys.iter().copied()).collect::<Vec<_>>(), typed)
+    }
+
+    /// Can the word at `n` be the next one of a command that the kernel can carry out?
+    fn leads_on(&self, s: Section, n: usize) -> bool {
+        let rules = Rule::active();
+        if rules.is_empty() {
+            return true;
+        }
+        let mut line: Vec<(&str, bool)> = self.line.iter().map(String::as_str).zip(self.keys.iter().copied()).collect();
+        // Long ones have so many ways that not all can be looked at.
+        self.syntax.ends(s, rules, n, &mut line, &mut 2000)
+    }
 }
 
 impl Grammar {
+    /// All that these modules know, and what the program itself has.
+    pub fn of(modules: &[Box<dyn Module>]) -> Result<Grammar, String> {
+        let mut g = Grammar::default();
+        for (i, m) in modules.iter().enumerate() {
+            for c in m.commands() {
+                if let Err(e) = g.add(i, c) {
+                    warn!("{}: {e}", m.name());
+                }
+            }
+        }
+        for c in crate::session::COMMANDS.iter().chain(crate::session::SECTIONS).chain(filter::COMMANDS) {
+            g.add(usize::MAX, c)?;
+        }
+        Ok(g)
+    }
+
     /// `owner` is returned by [`Match::Complete`].
     pub fn add(&mut self, owner: usize, c: &Command) -> Result<(), String> {
         let s = Syntax::new(c, owner)?;
@@ -230,7 +291,7 @@ impl Grammar {
 
     fn walk(&self, section: Section, words: &[&str]) -> Result<Vec<State<'_>>, usize> {
         let all = self.sections.get(&format!("{section:?}")).map_or(&[][..], |v| v);
-        let mut states: Vec<State> = all.iter().map(|s| State { syntax: s, at: s.start.clone(), line: vec![] }).collect();
+        let mut states: Vec<State> = all.iter().map(|s| State { syntax: s, at: s.start.clone(), line: vec![], keys: vec![] }).collect();
         for (i, w) in words.iter().enumerate() {
             let mut next: Vec<(Fit, State)> = vec![];
             for st in &states {
@@ -239,7 +300,8 @@ impl Grammar {
                     if let Some(f) = n.token.fit(w) {
                         let mut line = st.line.clone();
                         line.push(if let Token::Key(k) = &n.token { k.clone() } else { w.to_string() });
-                        next.push((f, State { syntax: st.syntax, at: n.next.clone(), line }));
+                        let keys = st.keys.iter().copied().chain([matches!(n.token, Token::Key(_))]).collect();
+                        next.push((f, State { syntax: st.syntax, at: n.next.clone(), line, keys }));
                     }
                 }
             }
@@ -259,6 +321,11 @@ impl Grammar {
         if done.is_empty() && prefix {
             done = states.iter().collect();
         }
+        let all = done.len();
+        done.retain(|s| s.lacks(section, true).is_none());
+        if done.len() < all && done.is_empty() {
+            return Match::Unknown(words.len() - 1);
+        }
         let mut lines: Vec<String> = done.iter().map(|s| s.line.join(" ")).collect();
         lines.sort();
         lines.dedup();
@@ -272,13 +339,21 @@ impl Grammar {
         }
     }
 
+    /// What the kernel lacks for a statement. `None`: this is not one.
+    pub fn lacks(&self, section: Section, words: &[&str]) -> Option<Option<Feature>> {
+        let states = self.walk(section, words).ok()?;
+        let mut all = states.iter().map(|s| s.lacks(section, true));
+        let first = all.next()?;
+        Some(first.filter(|_| all.all(|f| f.is_some())))
+    }
+
     /// What can follow `words`, beginning with `part`: text and help. Things to
     /// be filled in rather than typed come with `false`.
     pub fn complete(&self, section: Section, words: &[&str], part: &str) -> Vec<(String, bool, &'static str)> {
         let Ok(states) = self.walk(section, words) else { return vec![] };
         let mut all: BTreeMap<(bool, String), Vec<&'static str>> = BTreeMap::new();
         for s in &states {
-            for n in &s.at {
+            for n in s.at.iter().filter(|n| s.leads_on(section, **n)) {
                 if *n == ACCEPT {
                     if part.is_empty() {
                         all.entry((true, "<cr>".into())).or_default().push(s.syntax.help);

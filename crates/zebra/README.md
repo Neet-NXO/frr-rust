@@ -2,7 +2,7 @@
 
 对应 FRR 的 zebra、staticd 和 pbrd。在 `frr` 程序里是一个子进程，也可以单独运行 `zebrad`。
 各协议用 `rib-api` 与它交互：跨进程用 `rib_api::ipc`（Unix 套接字），同进程用 `Handle::connect`，两者行为相同。
-需要 root 权限和 Linux 5.3 以上内核（使用 nexthop object）。Flowspec 和 EVPN 多归属的过滤需要 `nft` 命令。
+需要 root 权限和 Linux 3.10 以上内核。5.3 以上使用 nexthop object，更早的内核每条路由自带下一跳（`src/inline.rs`），见 [内核版本](../../docs/kernels.md)。Flowspec 和 EVPN 多归属的过滤需要 `nft` 命令。规则在原来的表里替换，新规则生效前旧规则一直有效（`src/server/filter.rs`）；规则在内核里生效之前不写路由，不设时限（`src/server/rules.rs`）。
 
 ## 使用
 

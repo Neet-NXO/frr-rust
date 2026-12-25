@@ -65,7 +65,7 @@ impl Drop for CompatMode {
     }
 }
 
-pub fn run(mut sock: NlSock, rx: Receiver<Batch>, tap: &Tap, mut done: impl FnMut(Done)) {
+pub fn run(mut sock: NlSock, rx: Receiver<Batch>, tap: &Tap, objects: bool, mut done: impl FnMut(Done)) {
     let compat = CompatMode::open();
     while let Ok(mut b) = rx.recv() {
         if b.keys.is_empty() {
@@ -83,7 +83,11 @@ pub fn run(mut sock: NlSock, rx: Receiver<Batch>, tap: &Tap, mut done: impl FnMu
             crate::log!("writing routes to the kernel: {e}");
             (vec![], true)
         });
-        tap.push(b.msgs.buf);
+        if objects {
+            tap.push(b.msgs.buf);
+        } else if tap.active() {
+            tap.push(crate::inline::export(&b));
+        }
         done(Done { keys: b.keys, errors, lost });
     }
 }

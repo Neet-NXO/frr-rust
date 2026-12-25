@@ -12,12 +12,15 @@
 //! * An entry on a bond is one that the kernel watches: it says when the host is heard here as
 //!   well, and when it has been silent for long. If only the other router has heard the host
 //!   and its bond fails, the entry becomes an ordinary one, which ages.
+//!   Kernels before 5.9 say neither; there such entries are looked at every few seconds.
 //! * IP neighbors are only hints: ordinary entries, which the kernel checks itself. An answer
 //!   to one router may arrive at the other, if both have the same address.
 
 use super::*;
 use crate::nl::{Fdb, FdbDest, FdbIn};
+use proto_rt::{SendOpt, Sock};
 use std::fmt::Write;
+use std::net::{Ipv6Addr, SocketAddrV6};
 
 /// VLAN (0 if the bridge does not separate them) and address.
 type Key = (u16, Mac);
@@ -29,6 +32,9 @@ const POLL: Duration = Duration::from_secs(3);
 /// How often to look, and for how long, whether the other end of a bond takes frames.
 const LOOK: Duration = Duration::from_millis(100);
 const WITHOUT_LACP: Duration = Duration::from_secs(5);
+/// The kernel notices every tenth of a second that a member has a link again, and only then
+/// forgets what its other end has said.
+const FORGET: Duration = Duration::from_millis(500);
 /// So long a filter of a previous process stays without anybody who wants it.
 const LEFTOVER: Duration = Duration::from_secs(60);
 pub(super) const TABLE: &str = "bridge frr_mlag";
@@ -74,6 +80,8 @@ pub(super) struct Mlag {
     /// Bonds whose other end takes frames, and those where it does not yet, since when.
     ready: BTreeSet<u32>,
     waiting: BTreeMap<u32, Instant>,
+    /// Bonds that were down: what the kernel says about the other end can be from before.
+    stale: BTreeSet<u32>,
     look_at: Option<Instant>,
     svis: BTreeMap<u32, u16>,
     lacp: BTreeMap<u32, Bond>,
@@ -87,6 +95,9 @@ pub(super) struct Mlag {
     /// Entries of ours in the bridge, with their port.
     set: BTreeMap<Key, u32>,
     leaving: BTreeMap<Key, (Instant, u32)>,
+    /// Entries for which the kernel does not say whether the host is heard, although we have
+    /// asked it to. If it is after this, it is heard here.
+    mute: BTreeMap<Key, Instant>,
     /// With MAC address, router flag, and whether it has just answered.
     neigh: BTreeMap<(u32, IpAddr), (Mac, bool, bool)>,
     /// Asked for only because the other router has had no answer.
@@ -110,12 +121,17 @@ pub(super) struct Mlag {
 /// Neighbor states of entries that the kernel looks after.
 const ORDINARY: u16 = libc::NUD_REACHABLE | libc::NUD_STALE | libc::NUD_DELAY | libc::NUD_PROBE;
 
+/// An entry that does not age, and that the kernel does not watch.
+fn is_static(n: &KNeigh) -> bool {
+    n.bridge && n.state & (libc::NUD_NOARP | libc::NUD_PERMANENT) == libc::NUD_NOARP && !n.notify && n.flags & nl::NTF_EXT_LEARNED == 0
+}
+
 impl Mlag {
     pub fn new(filters: filter::Filters) -> Mlag {
         Mlag {
-            since: now(), leftover_at: Some(now() + LEFTOVER), setup: None, bridge: 0, peer: 0, bonds: BTreeMap::new(), common: BTreeMap::new(), ready: BTreeSet::new(), waiting: BTreeMap::new(), look_at: None, svis: BTreeMap::new(),
+            since: now(), leftover_at: Some(now() + LEFTOVER), setup: None, bridge: 0, peer: 0, bonds: BTreeMap::new(), common: BTreeMap::new(), ready: BTreeSet::new(), waiting: BTreeMap::new(), stale: BTreeSet::new(), look_at: None, svis: BTreeMap::new(),
             lacp: BTreeMap::new(), poll_at: None, undo: Undo::default(), own: BTreeSet::new(), own_set: BTreeSet::new(), heard: BTreeMap::new(),
-            theirs: BTreeMap::new(), set: BTreeMap::new(), leaving: BTreeMap::new(), neigh: BTreeMap::new(), sought: BTreeSet::new(), hold: BTreeSet::new(), served: BTreeSet::new(), news: vec![], told: None,
+            theirs: BTreeMap::new(), set: BTreeMap::new(), leaving: BTreeMap::new(), mute: BTreeMap::new(), neigh: BTreeMap::new(), sought: BTreeSet::new(), hold: BTreeSet::new(), served: BTreeSet::new(), news: vec![], told: None,
             filters, want: String::new(), written: None, applied: 0, failed: BTreeSet::new(), last: false,
         }
     }
@@ -133,6 +149,10 @@ impl Mlag {
     pub fn vouches(&self, bridge: u32, vlan: u16, mac: Mac, port: u32) -> Option<bool> {
         let ours = bridge == self.bridge && self.set.get(&(vlan, mac)) == Some(&port);
         ours.then(|| self.theirs.get(&(vlan, mac)).is_some_and(|t| t.place != MlagPlace::Router))
+    }
+    /// Is an entry static because of us?
+    pub fn has_set(&self, bridge: u32, vlan: u16, mac: Mac) -> bool {
+        bridge == self.bridge && self.mute.contains_key(&(vlan, mac))
     }
 }
 
@@ -239,19 +259,47 @@ impl Server {
                 match svis.filter_map(|s| Some((s, *m.neigh.get(&(s, ip))?))).max_by_key(|n| n.1 .2) {
                     Some((_, (mac, router, true))) => m.news.push(MlagNews::Neighbor { vlan, ip, mac, router, fresh: true }),
                     // Ask it as well.
-                    Some((svi, (mac, ..))) => self.mlag_send(true, |m, seq| nl::hand_over_neigh(m, seq, svi, ip, mac, true)),
+                    Some((svi, (mac, ..))) => if !self.mlag_solicit(svi, ip, true) {
+                        self.mlag_send(true, |m, seq| nl::hand_over_neigh(m, seq, svi, ip, mac, true));
+                    },
                     // All answers may come to us.
                     None => {
                         let on = |s: &u32, net: &Net| net.links.get(s).is_some_and(|l| l.usable()) && net.addrs(*s).iter().any(|a| a.cidr.prefix().contains(ip));
                         if let Some(svi) = self.mlag.svis.iter().filter(|s| *s.1 == vlan).map(|s| *s.0).find(|s| on(s, &self.net)) {
                             self.mlag.sought.insert((svi, ip));
-                            self.mlag_send(true, |m, seq| nl::seek_neigh(m, seq, svi, ip));
+                            if !self.mlag_solicit(svi, ip, false) {
+                                self.mlag_send(true, |m, seq| nl::seek_neigh(m, seq, svi, ip));
+                            }
                         }
                     }
                 }
             }
             MlagNews::Host { .. } | MlagNews::Neighbor { .. } => {}
         }
+    }
+
+    /// Ask an IPv6 neighbor from the address that it answers to the other router. When told to
+    /// ask, the kernel does so from the link-local address. Two routers with the same MAC
+    /// address have the same one, a duplicate that only one of them can use at most, and the
+    /// answer to it can take another way through the bond of the host.
+    ///
+    /// The kernel only accepts the answer if it has an entry. For a neighbor that is not
+    /// `known`, a packet to it makes one: the kernel asks from the address of that packet,
+    /// which is a solicitation itself.
+    fn mlag_solicit(&self, svi: u32, ip: IpAddr, known: bool) -> bool {
+        let IpAddr::V6(to) = ip else { return false };
+        let bad = libc::IFA_F_DADFAILED | libc::IFA_F_TENTATIVE;
+        let Some(src) = self.net.addrs(svi).iter().find(|a| a.flags & bad == 0 && a.cidr.prefix().contains(ip)) else { return false };
+        let Some(l) = self.net.links.get(&svi).filter(|l| l.mac.len() == 6) else { return false };
+        let mut p = vec![135, 0, 0, 0, 0, 0, 0, 0];
+        p.extend(to.octets());
+        p.extend([1, 1]);
+        p.extend(&l.mac);
+        let opt = SendOpt { src: Some(src.cidr.addr), ifindex: svi, ttl: Some(255) };
+        let [.., x, y, z] = to.octets();
+        let all = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 1, 0xff00 | u16::from(x), u16::from_be_bytes([y, z]));
+        let to = SocketAddrV6::new(if known { all } else { to }, 0, 0, 0);
+        Sock::raw(true, libc::IPPROTO_ICMPV6 as u8).and_then(|s| s.device(&l.name)?.send(&p, to.into(), opt)).is_ok()
     }
 
     // ---- hosts ----
@@ -333,7 +381,9 @@ impl Server {
         }
         let Some(mac) = n.mac.filter(|m| m[0] & 1 == 0) else { return };
         let filtering = self.net.links.get(&self.mlag.bridge).is_some_and(|b| b.vlan_filtering);
-        if add && !filtering && n.vlan != 0 && n.master == self.mlag.bridge && (n.notify || n.flags & nl::NTF_EXT_LEARNED != 0) {
+        // By us, and the kernel does not know that it should report activity.
+        let silent = |vlan| is_static(n) && self.mlag.set.get(&(vlan, mac)) == Some(&n.ifindex);
+        if add && !filtering && n.vlan != 0 && n.master == self.mlag.bridge && (n.notify || silent(0) || n.flags & nl::NTF_EXT_LEARNED != 0) {
             // The kernel makes a copy of our entries for each VLAN of the port, although the
             // bridge does not look at VLANs. Nobody would ever remove them.
             if n.ifindex == self.mlag.peer || self.mlag.bonds.values().any(|b| b.0 == n.ifindex) {
@@ -346,6 +396,14 @@ impl Server {
             return;
         }
         let (k, port) = ((n.vlan, mac), n.ifindex);
+        if add && silent(k.0) {
+            self.mlag.mute.insert(k, now());
+            if !self.mlag.heard.contains_key(&k) {
+                return;
+            }
+        } else if !add || !n.notify && !is_static(n) {
+            self.mlag.mute.remove(&k);
+        }
         let tunnel = self.net.links.get(&port).is_some_and(|l| l.vxlan.is_some());
         let m = &mut self.mlag;
         if tunnel {
@@ -453,8 +511,10 @@ impl Server {
             self.mlag_tell_gone(k, failed);
         }
         if self.mlag.poll_at.is_some_and(|p| p <= t) {
-            self.mlag.poll_at = Some(t + POLL);
             self.mlag_read_bonds();
+            self.mlag_listen();
+            // Reading a large table takes time.
+            self.mlag.poll_at = Some(now() + POLL.max(30 * now().saturating_duration_since(t)));
         }
         if self.mlag.look_at.is_some_and(|p| p <= t) {
             self.mlag.look_at = None;
@@ -463,6 +523,34 @@ impl Server {
         if self.mlag.leftover_at.is_some_and(|p| p <= t) {
             self.mlag.leftover_at = None;
             self.mlag.filters.start(String::new());
+        }
+    }
+
+    /// Find out what newer kernels say themselves: which hosts are heard, and which have been
+    /// silent for long.
+    fn mlag_listen(&mut self) {
+        if self.mlag.mute.is_empty() {
+            return;
+        }
+        let (bridge, peer, t) = (self.mlag.bridge, self.mlag.peer, now());
+        let limit = self.net.links.get(&bridge).map_or(30_000, |b| b.ageing);
+        let mut all = vec![];
+        if let Err(e) = net::dump_neighbors(&mut self.ctl, true, |n| if n.master == bridge && n.ifindex != peer && is_static(&n) { all.push(n) }) {
+            return crate::log!("reading the bridge: {e}");
+        }
+        for n in all {
+            let Some(k) = n.mac.map(|m| (n.vlan, m)) else { continue };
+            let Some(since) = self.mlag.mute.get(&k) else { continue };
+            let heard = self.mlag.heard.get(&k).is_some_and(|h| h.port == n.ifindex);
+            // The kernel rounds down.
+            let lately = Duration::from_millis(10 * n.idle as u64 + 20) < t.saturating_duration_since(*since);
+            let inactive = n.idle >= limit;
+            if inactive && heard || !inactive && !heard && lately {
+                self.on_neigh(KNeigh { notify: true, inactive, ..n }, true);
+                if inactive && self.mlag.set.contains_key(&k) {
+                    self.mlag.mute.insert(k, t);
+                }
+            }
         }
     }
 
@@ -562,6 +650,14 @@ impl Server {
                     let e = Fdb { port: peer, mac, vlan: n.vlan, vni: 0, sticky: false, to: FdbDest::Local };
                     self.mlag_send(false, |m, seq| nl::put_fdb(m, seq, false, &e, FdbIn::Both));
                 }
+                // Probably of a previous process, on a kernel that does not report activity.
+                let left = is_static(&n) && n.master == bridge && self.mlag.bonds.values().any(|b| b.0 == n.ifindex);
+                if let Some(mac) = n.mac.filter(|_| left) {
+                    let limit = self.net.links.get(&bridge).map_or(0, |b| b.ageing);
+                    self.mlag.mute.insert((n.vlan, mac), now());
+                    self.mlag_neigh(&KNeigh { notify: true, inactive: n.idle >= limit, ..n }, true);
+                    continue;
+                }
                 self.mlag_neigh(&n, true);
             }
         }
@@ -604,6 +700,9 @@ impl Server {
     /// does not know LACP will not say so.
     fn mlag_bond_ready(&mut self, i: u32, up: bool) -> bool {
         if !up {
+            if !self.net.links.get(&i).is_some_and(|l| l.usable()) {
+                self.mlag.stale.insert(i);
+            }
             self.mlag.ready.remove(&i);
             self.mlag.waiting.remove(&i);
             return false;
@@ -613,12 +712,20 @@ impl Server {
         }
         let since = *self.mlag.waiting.entry(i).or_insert_with(now);
         let members: Vec<u32> = self.net.links.values().filter(|l| l.master == i).map(|l| l.index).collect();
-        let told: Vec<bool> = members.into_iter().filter_map(|m| net::member_collecting(&mut self.ctl, m)).collect();
-        if !told.is_empty() && !told.contains(&true) && now() < since + WITHOUT_LACP {
+        let mut told: Vec<bool> = members.into_iter().filter_map(|m| net::member_collecting(&mut self.ctl, m)).collect();
+        if told.is_empty() {
+            told = net::members_collecting(&self.net.name(i));
+        }
+        let takes = told.contains(&true);
+        if !told.is_empty() && (!takes || now() >= since + FORGET) {
+            self.mlag.stale.remove(&i);
+        }
+        if !told.is_empty() && (!takes || self.mlag.stale.contains(&i)) && now() < since + WITHOUT_LACP {
             self.mlag.look_at = Some(now() + LOOK);
             return false;
         }
         self.mlag.waiting.remove(&i);
+        self.mlag.stale.remove(&i);
         self.mlag.ready.insert(i);
         true
     }
@@ -645,11 +752,16 @@ impl Server {
     fn mlag_set_bond(&mut self, i: u32, name: &str, have: Bond, want: Bond) {
         // The key can only be changed while the bond is down.
         let flap = have.key != want.key && self.net.links.get(&i).is_some_and(|l| l.up());
+        let mac = self.net.links.get(&i).and_then(|l| Mac::try_from(&l.mac[..]).ok());
         self.mlag_attempt(format!("set the LACP system of {name}"), |c| {
             if flap {
                 net::set_up(c, i, false)?;
             }
-            let r = net::set_bond(c, i, &want, have.key != want.key);
+            let mut r = net::set_bond(c, i, &want, have.key != want.key);
+            if let (Err(_), None, Some(mac)) = (&r, want.system, mac) {
+                // Before 5.16 there is no way back to none; its own address has the same effect.
+                r = net::set_bond(c, i, &Bond { system: Some(mac), ..want }, have.key != want.key);
+            }
             if flap {
                 net::set_up(c, i, true)?;
             }
@@ -885,6 +997,7 @@ impl Server {
         let theirs = std::mem::take(&mut self.mlag.theirs);
         all.into_iter().for_each(|k| self.mlag_sync(k));
         self.mlag.theirs = theirs;
+        self.mlag.mute.clear();
         self.mlag.neigh.clear();
         self.mlag.sought.clear();
         let bridge = self.mlag.bridge;
@@ -929,6 +1042,7 @@ impl Server {
         m.common.clear();
         m.ready.clear();
         m.waiting.clear();
+        m.stale.clear();
         m.look_at = None;
         m.lacp.clear();
         (m.bridge, m.peer, m.poll_at, m.told, m.applied) = (0, 0, None, None, 0);

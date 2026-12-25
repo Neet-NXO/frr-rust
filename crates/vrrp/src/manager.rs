@@ -86,11 +86,12 @@ impl Manager {
                         debug!("{} {group} on {}", if on { "joining" } else { "leaving" }, self.ifaces.name(ifindex));
                     }
                     let name = self.ifaces.name(ifindex);
+                    let vrf = self.ifaces.get(ifindex).map_or(0, |i| i.vrf.0);
                     let Some(s) = self.sock(v6) else { continue };
                     if !on {
                         // It fails if the interface is gone.
                         let _ = s.leave(group, ifindex);
-                    } else if let Err(e) = s.join(group, ifindex) {
+                    } else if let Err(e) = s.join_in(group, ifindex, vrf) {
                         warn!("joining the group on {name}: {e}");
                     }
                 }

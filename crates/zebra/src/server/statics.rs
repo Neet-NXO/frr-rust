@@ -296,12 +296,15 @@ impl Server {
         for (table, src, p) in extra {
             let mut b = nl::rtmsg(true, p.len(), table, 0, 0, 0, 0);
             b[2] = src.len();
-            let _ = self.ctl.request(libc::RTM_DELROUTE, 0, &b, |m| {
-                m.ip(libc::RTA_DST, p.addr());
-                m.ip(libc::RTA_SRC, src.addr());
-                m.u32(libc::RTA_TABLE, table);
-                m.u32(libc::RTA_PRIORITY, rib::KERNEL_METRIC);
-            });
+            // Older kernels delete one next hop at a time, and there both metrics are used.
+            for other in [false, true] {
+                while self.ctl.request(libc::RTM_DELROUTE, 0, &b, |m| {
+                    m.ip(libc::RTA_DST, p.addr());
+                    m.ip(libc::RTA_SRC, src.addr());
+                    m.u32(libc::RTA_TABLE, table);
+                    m.u32(libc::RTA_PRIORITY, inline::metric(other));
+                }).is_ok() {}
+            }
         }
     }
 

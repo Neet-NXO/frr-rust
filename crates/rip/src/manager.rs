@@ -37,6 +37,9 @@ const fn group(v6: bool) -> IpAddr {
 struct Running {
     engine: Engine,
     sock: Option<Sock>,
+    /// For what older kernels do not deliver to one that is bound to a VRF. This also gets
+    /// what is for others, which the engine ignores.
+    unbound: Option<Sock>,
     token: u64,
     joined: BTreeSet<u32>,
     /// By interface.
@@ -247,6 +250,7 @@ impl<const V6: bool> Manager<V6> {
                 Running {
                     engine: Engine::new(V6, id, Rng::from_system(), now),
                     sock: None,
+                    unbound: None,
                     token: self.next_token,
                     joined: BTreeSet::new(),
                     lines: BTreeMap::new(),
@@ -256,6 +260,9 @@ impl<const V6: bool> Manager<V6> {
                 match Self::open(&n) {
                     Ok(s) => {
                         r.sock = Some(s);
+                        if V6 && n != "default" && module_api::kernel::vrfs_are_new() {
+                            r.unbound = Self::open("default").map_err(|e| warn!("{}: {e}", Self::NAME)).ok();
+                        }
                         r.joined.clear();
                     }
                     Err(e) => {
@@ -316,7 +323,7 @@ impl<const V6: bool> Manager<V6> {
                 Out::Join { ifindex, on } => {
                     let Some(s) = &r.sock else { continue };
                     if on {
-                        if let Err(e) = s.join(group(V6), ifindex) {
+                        if let Err(e) = s.join_in(group(V6), ifindex, vrf.0) {
                             warn!(
                                 "{}: joining the group on {}: {e}",
                                 Self::NAME,
@@ -547,12 +554,9 @@ impl<const V6: bool> Protocol for Manager<V6> {
     }
 
     fn watches(&self, out: &mut Vec<Watch>) {
-        out.extend(self.running.values().filter_map(|r| {
-            Some(Watch {
-                fd: r.sock.as_ref()?.fd(),
-                token: r.token,
-                write: false,
-            })
+        out.extend(self.running.values().flat_map(|r| {
+            let all = r.sock.iter().chain(&r.unbound);
+            all.map(|s| Watch { fd: s.fd(), token: r.token, write: false })
         }));
     }
 
@@ -567,18 +571,19 @@ impl<const V6: bool> Protocol for Manager<V6> {
         };
         let r = self.running.get_mut(&vrf).unwrap();
         let mut buf = [0; 9100];
-        for _ in 0..BURST {
-            let Some(s) = &r.sock else { break };
-            match s.recv(&mut buf) {
-                Ok(Some(m)) => {
-                    let multicast = m.dst.is_some_and(|d| d.is_multicast());
-                    r.engine
-                        .receive(m.src, m.ifindex, m.ttl, multicast, &buf[..m.len], now);
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    debug!("{}: receiving: {e}", Self::NAME);
-                    break;
+        for s in r.sock.iter().chain(&r.unbound) {
+            for _ in 0..BURST {
+                match s.recv(&mut buf) {
+                    Ok(Some(m)) => {
+                        let multicast = m.dst.is_some_and(|d| d.is_multicast());
+                        r.engine
+                            .receive(m.src, m.ifindex, m.ttl, multicast, &buf[..m.len], now);
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        debug!("{}: receiving: {e}", Self::NAME);
+                        break;
+                    }
                 }
             }
         }

@@ -39,6 +39,9 @@ impl Tap {
     fn set(&self, f: Option<Arc<Feed>>) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = f;
     }
+    pub fn active(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
     /// Take over messages that the kernel has got.
     pub fn push(&self, m: Vec<u8>) {
         if let Some(f) = &*self.0.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -172,7 +175,8 @@ fn dump(out: &mut impl Write, form: &mut Translator, feed: &Feed) -> io::Result<
         }
     };
     // Single next hops have to come before the groups they are in.
-    for groups in [false, true] {
+    let objects = crate::inline::Caps::find(&mut nl).objects;
+    for groups in [false, true].into_iter().filter(|_| objects) {
         nl.dump(nl::RTM_GETNEXTHOP, &nl::nhmsg(0, 0, 0), |_| {}, |m| {
             let group = nl::Attrs::after(m.body, 8).any(|a| a.0 == nl::NHA_GROUP);
             if m.body.get(2) == Some(&RTPROT_ZEBRA) && group == groups {
@@ -181,6 +185,10 @@ fn dump(out: &mut impl Write, form: &mut Translator, feed: &Feed) -> io::Result<
         })?;
     }
     for f in [libc::AF_INET as u8, libc::AF_INET6 as u8, nl::AF_MPLS] {
+        if f == libc::AF_INET6 as u8 && !objects {
+            crate::inline::whole6(&mut nl, |b| send(libc::RTM_NEWROUTE, b));
+            continue;
+        }
         let mut b = [0; 12];
         b[0] = f;
         let r = nl.dump(libc::RTM_GETROUTE, &b, |_| {}, |m| {

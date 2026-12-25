@@ -990,7 +990,8 @@ fn killed_while_saving() {
         for i in 0..2 {
             let pid = t.pid("mgmt");
             let last = std::thread::scope(|s| {
-                let w = s.spawn(|| (0..500).find(|n| t.run(&format!("conf tr;bfd;aa w{i}-{n};commit;end")) == "connection lost"));
+                // It may also have ended between two of them.
+                let w = s.spawn(|| (0..500).find(|n| t.run(&format!("conf tr;bfd;aa w{i}-{n};commit;end")) == "connection lost" || t.is_new("mgmt", pid)));
                 std::thread::sleep(Duration::from_millis(60 + k * 23 + i * 7));
                 kill(pid, libc::SIGKILL);
                 w.join().unwrap().unwrap()

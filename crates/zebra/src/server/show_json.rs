@@ -57,9 +57,9 @@ impl Server {
             "administrativeStatus": updown(l.up()), "operationalStatus": updown(l.usable()), "vrfName": self.net.vrf_name(self.net.vrf_of(l)),
             "index": l.index, "mtu": l.mtu, "hardwareAddress": fmt_mac(&l.mac), "ipAddresses": addrs,
         });
-        for (k, v) in [("description", &l.alias), ("type", &l.kind)] {
+        for (k, v) in [("description", self.description(l)), ("type", &l.kind)] {
             if !v.is_empty() {
-                j[k] = json!(v.as_str());
+                j[k] = json!(v);
             }
         }
         if l.master != 0 {

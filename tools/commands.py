@@ -92,7 +92,7 @@ for i,(n,h,l,c) in enumerate(out):
 # In a place of its own: some statements name files, which are created.
 with tempfile.TemporaryDirectory() as d:
     with open(d+'/frr.conf','w') as f: f.write('\n'.join(text)+'\n')
-    r=subprocess.run([os.path.abspath(FRR),'-C','-f',d+'/frr.conf'],capture_output=True,text=True,cwd=d)
+    r=subprocess.run([os.path.abspath(FRR),'-C','-f',d+'/frr.conf'],capture_output=True,text=True,cwd=d,env={**os.environ,'FRR_TEST_LACKS':'nothing'})
 unknown=collections.OrderedDict()
 for l in (r.stdout+r.stderr).splitlines():
     m=re.match(r'.*line (\d+): (.*)',l)

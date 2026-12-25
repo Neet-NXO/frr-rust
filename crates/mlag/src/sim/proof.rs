@@ -126,7 +126,7 @@ fn write(n: &Net, h: &mut impl Hasher) {
             r.e.state_of(s, h);
         }
         if r.alive {
-            r.e.state(n.r[1 - i].e.seq(), &r.line, age, h);
+            r.e.state(&n.r[1 - i].e, &r.line, age, h);
         }
     }
 }

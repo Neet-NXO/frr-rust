@@ -80,6 +80,20 @@ pub fn bind(fd: &impl AsRawFd, a: &Addr) -> io::Result<()> {
     check(unsafe { libc::bind(fd.as_raw_fd(), b.as_ptr().cast(), b.len() as socklen_t) }).map(drop)
 }
 
+/// Bind to a port that a socket for another device, or for none, has as well. Linux before 5.0
+/// wants `SO_REUSEPORT` from both. It is set afterwards, so that the first one notices if
+/// somebody else has the port.
+pub fn bind_beside(fd: &impl AsRawFd, a: &Addr) -> io::Result<()> {
+    let reuse = || setopt(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, &1i32);
+    match bind(fd, a) {
+        Err(e) if e.raw_os_error() == Some(libc::EADDRINUSE) => {
+            reuse()?;
+            bind(fd, a)
+        }
+        r => r.and_then(|()| reuse()),
+    }
+}
+
 /// Counters of the kernel's multicast routing.
 #[derive(Clone, Copy, Debug)]
 pub enum Counters {

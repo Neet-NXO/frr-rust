@@ -169,6 +169,11 @@ pub fn main(modules: impl Fn(&Args) -> Vec<Box<dyn Module>>, services: &'static 
     if a.check_child {
         check::child(all);
     }
+    // The others are told.
+    if a.child.is_none() {
+        let all = std::env::var(module_api::kernel::TEST_LACKS).is_ok_and(|v| v == "nothing");
+        module_api::kernel::declare(if all { vec![] } else { zebra::probe::missing() });
+    }
     if a.check {
         return check_file(&a.config);
     }
@@ -215,7 +220,10 @@ pub fn main(modules: impl Fn(&Args) -> Vec<Box<dyn Module>>, services: &'static 
 fn check_file(p: &std::path::Path) -> ExitCode {
     let name = p.display().to_string();
     let r = std::fs::read_to_string(p).map_err(|e| format!("{name}: {e}")).and_then(|t| check::text(&name, &t));
-    let errors = r.unwrap_or_else(|e| vec![e]);
+    let (errors, skipped) = r.unwrap_or_else(|e| (vec![e], String::new()));
+    if !skipped.is_empty() {
+        eprintln!("{name}: {skipped}");
+    }
     errors.iter().for_each(|e| eprintln!("{e}"));
     if errors.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

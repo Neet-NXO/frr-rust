@@ -1,6 +1,7 @@
 //! Sockets with the options routing protocols need. All are non-blocking.
 
 use socket2::{Domain, InterfaceIndexOrAddress, Protocol, SockFilter, Socket, Type};
+use module_api::kernel::{vrfs_are_new, vrfs_hide_interfaces};
 use std::io::{self, IoSlice, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
@@ -12,6 +13,8 @@ use zerocopy::{Immutable, IntoBytes};
 pub struct Sock {
     s: Socket,
     v6: bool,
+    /// The device that it is bound to.
+    device: u32,
 }
 
 /// About a received packet.
@@ -95,7 +98,7 @@ impl Sock {
         if v6 && ty != Type::RAW {
             s.set_only_v6(true)?;
         }
-        Ok(Sock { s, v6 })
+        Ok(Sock { s, v6, device: 0 })
     }
     pub fn udp(v6: bool) -> io::Result<Sock> {
         let s = Sock::new(v6, Type::DGRAM, None)?;
@@ -124,7 +127,7 @@ impl Sock {
             ..Link::default()
         };
         sys::bind(&s, &a.into())?;
-        Ok(Sock { s, v6: false })
+        Ok(Sock { s, v6: false, device: 0 })
     }
 
     /// On a packet socket: let only unfragmented UDP packets to one of two ports
@@ -192,11 +195,15 @@ impl Sock {
         Ok(self)
     }
     /// Restrict to an interface or VRF. An empty name lifts the restriction.
-    pub fn device(self, name: &str) -> io::Result<Sock> {
+    pub fn device(mut self, name: &str) -> io::Result<Sock> {
         self.s
             .bind_device(Some(name.as_bytes()).filter(|n| !n.is_empty()))?;
+        if !name.is_empty() {
+            self.device = rustix::net::netdevice::name_to_index(&self.s, name)?;
+        }
         Ok(self)
     }
+
     pub fn bind(self, a: SocketAddr) -> io::Result<Sock> {
         self.s.bind(&a.into())?;
         Ok(self)
@@ -209,6 +216,17 @@ impl Sock {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
         };
         self.bind(SocketAddr::new(any, port))
+    }
+    /// Listen on a port on all addresses.
+    pub fn listener(self, port: u16) -> io::Result<Sock> {
+        let any = if self.v6 { IpAddr::from(Ipv6Addr::UNSPECIFIED) } else { Ipv4Addr::UNSPECIFIED.into() };
+        if vrfs_are_new() {
+            sys::bind_beside(&self.s, &SocketAddr::new(any, port).into())?;
+        } else {
+            self.s.bind(&SocketAddr::new(any, port).into())?;
+        }
+        self.listen()?;
+        Ok(self)
     }
     /// TTL or hop limit of unicast and multicast packets.
     pub fn ttl(self, ttl: u8) -> io::Result<Sock> {
@@ -278,6 +296,17 @@ impl Sock {
 
     /// Joining twice is no error.
     pub fn join(&self, group: IpAddr, ifindex: u32) -> io::Result<()> {
+        self.join_in(group, ifindex, self.device)
+    }
+    /// The same for an interface in the VRF with this device (0: the default one), if the
+    /// socket is not bound to that.
+    pub fn join_in(&self, group: IpAddr, ifindex: u32, vrf: u32) -> io::Result<()> {
+        self.join_on(group, ifindex)?;
+        // It stays there until the socket is closed.
+        let hidden = if self.v6 { vrfs_are_new() } else { vrfs_hide_interfaces() };
+        if hidden && vrf != 0 && vrf != ifindex { self.join_on(group, vrf) } else { Ok(()) }
+    }
+    fn join_on(&self, group: IpAddr, ifindex: u32) -> io::Result<()> {
         let r = match group {
             IpAddr::V4(g) => self
                 .s
@@ -303,10 +332,16 @@ impl Sock {
         receive(self.fd(), buf, |_, _, _| {})
     }
 
-    pub fn send(&self, data: &[u8], mut to: SocketAddr, o: SendOpt) -> io::Result<()> {
+    pub fn send(&self, data: &[u8], mut to: SocketAddr, mut o: SendOpt) -> io::Result<()> {
         if let SocketAddr::V6(a) = &mut to {
             if o.ifindex != 0 {
                 a.set_scope_id(o.ifindex);
+                // Older kernels refuse an interface of the VRF that the socket is bound to,
+                // unless the address needs one. The route in the VRF leads there as well.
+                let scoped = a.ip().is_unicast_link_local() || a.ip().is_multicast();
+                if self.device != 0 && !scoped && vrfs_are_new() {
+                    o.ifindex = self.device;
+                }
             }
         }
         let mut ctl = Control::<16>::default();
@@ -374,7 +409,7 @@ impl Sock {
         match self.s.accept4(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) {
             Err(e) if would_block(&e) => Ok(None),
             Err(e) => Err(e),
-            Ok((s, a)) => Ok(a.as_socket().map(|a| (Sock { s, v6: self.v6 }, a))),
+            Ok((s, a)) => Ok(a.as_socket().map(|a| (Sock { s, v6: self.v6, device: 0 }, a))),
         }
     }
     /// Start connecting. The socket becomes writable when the outcome is known;

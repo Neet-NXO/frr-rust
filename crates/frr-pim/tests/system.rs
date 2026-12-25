@@ -347,9 +347,16 @@ fn msdp_with_frr() {
 /// The router in the middle has its interfaces in a VRF.
 #[test]
 fn vrf() {
+    if !testnet::have("VRFs", testnet::sh("ip link add frrtprobe type vrf table 77 && ip link del frrtprobe").is_ok()) {
+        return;
+    }
+    use module_api::kernel::Feature::{VrfMulticast, VrfMulticast6};
     for v6 in [false, true] {
         if !ready() {
             return;
+        }
+        if !testnet::can(if v6 { VrfMulticast6 } else { VrfMulticast }) {
+            continue;
         }
         let l = line();
         l.ns[1].sh("ip link add red type vrf table 10; ip link set red up; sysctl -qw net.ipv6.conf.all.keep_addr_on_down=1; ip addr add 10.255.0.2/32 dev red; ip addr add 2001:db8:ff::2/128 dev red nodad; ip addr del 10.255.0.2/32 dev lo; ip addr del 2001:db8:ff::2/128 dev lo; ip link set e0 master red; ip link set e1 master red");
@@ -597,7 +604,8 @@ fn pair_of_routers(v6: bool) {
 /// A switch: `ports` are (namespace, interface, addresses), connected to p0, p1 and so on.
 fn switch(name: &str, ports: &[(&Ns, &str, &str)]) -> Ns {
     let sw = Ns::new(name);
-    sw.sh("ip link add br0 type bridge mcast_snooping 0; ip link set br0 up");
+    // Kernels before 4.4 know the setting only by its file.
+    sw.sh("ip link add br0 type bridge; echo 0 > /sys/class/net/br0/bridge/multicast_snooping; ip link set br0 up");
     for (i, p) in ports.iter().enumerate() {
         link((&sw, &format!("p{i}"), ""), *p);
         sw.sh(&format!("ip link set p{i} master br0"));

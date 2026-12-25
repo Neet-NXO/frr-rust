@@ -7,7 +7,7 @@ use crate::config::AddrOptions;
 use rib_api::{Mac, NextHop, Prefix};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::str::FromStr;
 
 const IFLA_ADDRESS: u16 = 1;
@@ -28,6 +28,7 @@ const IFLA_AF_SPEC: u16 = 26;
 const IFLA_EXT_MASK: u16 = 29;
 const IFLA_BR_VLAN_FILTERING: u16 = 7;
 const IFLA_BR_MCAST_SNOOPING: u16 = 23;
+const IFLA_BR_AGEING_TIME: u16 = 4;
 const IFLA_BRPORT_LEARNING: u16 = 8;
 const IFLA_BRPORT_NEIGH_SUPPRESS: u16 = 32;
 const IFLA_BRPORT_BACKUP_PORT: u16 = 34;
@@ -46,6 +47,7 @@ const IFLA_VXLAN_LOCAL: u16 = 4;
 const IFLA_VXLAN_COLLECT_METADATA: u16 = 25;
 const IFLA_VXLAN_PORT: u16 = 15;
 const IFLA_VXLAN_LOCAL6: u16 = 17;
+const IFA_F_NODAD: u32 = 0x02;
 const IFA_F_DADFAILED: u32 = 0x08;
 const IFA_F_NOPREFIXROUTE: u32 = 0x200;
 const IFA_F_PERMANENT: u32 = 0x80;
@@ -147,12 +149,16 @@ pub struct Link {
     pub vlan_filtering: bool,
     /// Bridge that sends multicast only to where somebody has asked for it.
     pub snooping: bool,
+    /// How long a bridge remembers a silent host, in hundredths of a second.
+    pub ageing: u32,
     /// For a bridge port: addresses are learned from its traffic; ARP and
     /// neighbor discovery are answered on behalf of hosts behind it.
     pub learning: bool,
     pub suppress: bool,
     /// Held down for some reason, of ours or of others.
     pub protodown: bool,
+    /// The kernel gives it a link-local address that nobody can guess, whenever it comes up.
+    pub random: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,6 +174,11 @@ pub struct Vxlan {
 }
 
 impl Link {
+    /// Would the kernel make this link-local address itself?
+    pub fn makes(&self, a: Ipv6Addr) -> bool {
+        let [x, b, c, d, e, f] = self.mac[..] else { return self.random };
+        self.random || a.octets()[8..] == [x ^ 2, b, c, 0xff, 0xfe, d, e, f]
+    }
     pub fn up(&self) -> bool {
         self.flags & libc::IFF_UP as u32 != 0
     }
@@ -247,6 +258,11 @@ pub fn parse_link(b: &[u8]) -> Option<Link> {
             IFLA_LINK => l.parent = nl::rd32(d, 0),
             IFLA_MASTER => l.master = nl::rd32(d, 0),
             IFLA_IFALIAS => l.alias = nl::get_str(d),
+            // struct: AF_INET6 { IFLA_INET6_ADDR_GEN_MODE }: 2 and 3 are not derived from the MAC address.
+            IFLA_AF_SPEC => {
+                let v6 = Attrs::new(d).find(|a| a.0 == libc::AF_INET6 as u16).map_or(&[][..], |a| a.1);
+                l.random = Attrs::new(v6).any(|a| a.0 == 8 && matches!(a.1, [2 | 3]));
+            }
             IFLA_PROTO_DOWN => l.protodown = d.first() == Some(&1),
             IFLA_LINKINFO => {
                 let get = |t: u16| Attrs::new(d).find(|a| a.0 == t).map(|a| a.1);
@@ -259,6 +275,7 @@ pub fn parse_link(b: &[u8]) -> Option<Link> {
                     "bridge" => {
                         let on = |t: u16| value(t).is_some_and(|a| a.first() == Some(&1));
                         (l.vlan_filtering, l.snooping) = (on(IFLA_BR_VLAN_FILTERING), on(IFLA_BR_MCAST_SNOOPING));
+                        l.ageing = value(IFLA_BR_AGEING_TIME).map_or(30_000, |a| nl::rd32(a, 0));
                     }
                     "vxlan" => {
                         l.vxlan = Some(Vxlan {
@@ -378,7 +395,7 @@ pub fn parse_source_route(b: &[u8]) -> Option<crate::rib::SourceRoute> {
     let of = |what: u16| Attrs::after(b, 12).find(|a| a.0 == what).map(|a| a.1);
     let table = of(libc::RTA_TABLE).map_or(b[4] as u32, |d| nl::rd32(d, 0));
     let dst = of(libc::RTA_DST).map_or(Some(IpAddr::from([0; 16])), nl::get_ip)?;
-    let ours = of(libc::RTA_PRIORITY).is_some_and(|d| nl::rd32(d, 0) == crate::rib::KERNEL_METRIC);
+    let ours = of(libc::RTA_PRIORITY).is_some_and(|d| crate::inline::either(nl::rd32(d, 0)));
     ours.then_some((table, Prefix::new(nl::get_ip(of(libc::RTA_SRC)?)?, b[2]), Prefix::new(dst, b[1])))
 }
 
@@ -401,6 +418,8 @@ pub struct KNeigh {
     pub notify: bool,
     /// There has been none.
     pub inactive: bool,
+    /// Since something was heard or set, in hundredths of a second.
+    pub idle: u32,
     /// Written by our own thread for the kernel.
     pub ours: bool,
 }
@@ -414,13 +433,15 @@ pub fn parse_neigh(b: &[u8]) -> Option<KNeigh> {
     if !bridge && !matches!(b[0] as i32, libc::AF_INET | libc::AF_INET6) {
         return None;
     }
-    let mut n = KNeigh { ifindex: nl::rd32(b, 4), state: nl::rd16(b, 8), flags: b[10], mac: None, ip: None, bridge, master: 0, vlan: 0, vni: 0, notify: false, inactive: false, ours: false };
+    let mut n = KNeigh { ifindex: nl::rd32(b, 4), state: nl::rd16(b, 8), flags: b[10], mac: None, ip: None, bridge, master: 0, vlan: 0, vni: 0, notify: false, inactive: false, idle: 0, ours: false };
     for (t, d) in Attrs::after(b, 12) {
         match t {
             libc::NDA_LLADDR => n.mac = d.try_into().ok(),
             libc::NDA_DST if !bridge => n.ip = nl::get_ip(d),
             libc::NDA_MASTER => n.master = nl::rd32(d, 0),
             libc::NDA_VLAN => n.vlan = nl::rd16(d, 0),
+            // struct nda_cacheinfo { u32 confirmed, used, updated, refcnt }
+            libc::NDA_CACHEINFO => n.idle = nl::rd32(d, 8),
             nl::NDA_SRC_VNI => n.vni = nl::rd32(d, 0),
             nl::NDA_FDB_EXT_ATTRS => {
                 let f = Attrs::new(d).find(|a| a.0 == nl::NFEA_ACTIVITY_NOTIFY).map_or(0, |a| a.1.first().copied().unwrap_or(0));
@@ -554,11 +575,30 @@ pub fn bond_of(s: &mut NlSock, index: u32) -> Option<Bond> {
     found
 }
 
+/// The other end of a member of a bond takes frames: synchronized and collecting. The latter
+/// alone may be left from before the link was down.
+const READY: u16 = 0x18;
+
+/// The same as [`member_collecting`] for all members, for kernels before 5.5, which tell it
+/// to people only.
+pub fn members_collecting(bond: &str) -> Vec<bool> {
+    collecting(&std::fs::read_to_string(format!("/proc/thread-self/net/bonding/{bond}")).unwrap_or_default())
+}
+
+fn collecting(text: &str) -> Vec<bool> {
+    let mut partner = false;
+    text.lines().map(str::trim).filter_map(|l| {
+        if l.starts_with("details ") {
+            partner = l.starts_with("details partner");
+        }
+        let n: u16 = l.strip_prefix("port state: ").filter(|_| partner)?.parse().ok()?;
+        Some(n & READY == READY)
+    }).collect()
+}
+
 /// Whether the other end of a member says with LACP that it takes frames. `None`: it cannot be
 /// told.
 pub fn member_collecting(s: &mut NlSock, index: u32) -> Option<bool> {
-    // Synchronized and collecting. The latter alone may be left from before the link was down.
-    const READY: u16 = 0x18;
     let mut found = None;
     s.get(libc::RTM_GETLINK, &nl::ifinfomsg(index, 0, 0), |m| {
         let info = Attrs::after(m.body, 16).find(|a| a.0 == IFLA_LINKINFO).map_or(&[][..], |a| a.1);
@@ -623,14 +663,24 @@ const FRA_DSCP: u16 = 25;
 
 /// Add or delete a policy routing rule.
 pub fn rule(s: &mut NlSock, add: bool, r: &Rule) -> R {
-    let new = put_rule(s, add, r, true);
-    let Some(d) = r.dscp.filter(|_| add && new.is_ok()) else { return new };
-    // Kernels before 6.14 ignore the DSCP without a word, and the rule would catch all
-    // packets. They only know the old type of service field, for IPv4 without its upper bits.
-    if dump_rules(s).contains(r) {
-        return new;
+    let ports = r.proto != 0 || r.sport.is_some() || r.dport.is_some();
+    if !add || !ports && r.dscp.is_none() {
+        return put_rule(s, add, r, true);
     }
-    put_rule(s, false, r, true)?;
+    // Kernels ignore what they do not know without a word, and the rule would catch all
+    // packets. So try it first for an interface that cannot exist.
+    let trial = Rule { iif: "frr/probe".into(), ..r.clone() };
+    put_rule(s, true, &trial, true)?;
+    let known = dump_rules(s).contains(&trial);
+    put_rule(s, false, &trial, true)?;
+    if known {
+        return put_rule(s, true, r, true);
+    }
+    let Some(d) = r.dscp.filter(|_| !ports) else {
+        let text = if r.dscp.is_none() { "protocols and ports (Linux 4.17 can)" } else { "all of this" };
+        return Err(NlError { errno: libc::EOPNOTSUPP, text: format!("this kernel cannot match {text}") });
+    };
+    // Before 6.14 they only know the old type of service field, for IPv4 without its upper bits.
     if d >= 8 && !r.v6 {
         return Err(NlError { errno: libc::EOPNOTSUPP, text: "this kernel cannot match a DSCP above 7 (Linux 6.14 can)".into() });
     }
@@ -689,7 +739,7 @@ pub fn parse_rule(b: &[u8]) -> Option<Rule> {
         return None;
     }
     let mut r = Rule { v6: b[0] == libc::AF_INET6 as u8, table: b[4] as u32, dscp: (b[3] != 0).then_some(b[3] >> 2), ..Default::default() };
-    let (mut proto, mut mark, mut mask) = (0, None, u32::MAX);
+    let (mut proto, mut mark, mut mask) = (None, None, u32::MAX);
     let range = |d: &[u8]| Some((nl::rd16(d, 0), nl::rd16(d, 2)));
     for (t, d) in Attrs::after(b, 12) {
         match t {
@@ -700,7 +750,7 @@ pub fn parse_rule(b: &[u8]) -> Option<Rule> {
             FRA_FWMARK => mark = Some(nl::rd32(d, 0)),
             FRA_FWMASK => mask = nl::rd32(d, 0),
             FRA_TABLE => r.table = nl::rd32(d, 0),
-            FRA_PROTOCOL => proto = *d.first()?,
+            FRA_PROTOCOL => proto = d.first().copied(),
             FRA_IP_PROTO => r.proto = *d.first()?,
             FRA_SPORT_RANGE => r.sport = range(d),
             FRA_DPORT_RANGE => r.dport = range(d),
@@ -709,7 +759,9 @@ pub fn parse_rule(b: &[u8]) -> Option<Rule> {
         }
     }
     r.mark = mark.filter(|m| *m != 0).map(|m| (m, mask));
-    (proto == crate::rib::RTPROT_ZEBRA).then_some(r)
+    // Before Linux 4.17 they do not say whose they are. The priorities are FRR's.
+    let looks_so = || r.priority == 200 && r.mark.is_some() || (301..=1000).contains(&r.priority) && !r.iif.is_empty();
+    proto.map_or_else(looks_so, |p| p == crate::rib::RTPROT_ZEBRA).then_some(r)
 }
 
 /// Label and protocol of an MPLS route.
@@ -857,6 +909,14 @@ pub fn set_protodown(s: &mut NlSock, index: u32, down: bool, bit: u8) -> R {
     if down {
         set(s, index, |m| m.attr(IFLA_PROTO_DOWN, &on))?;
     }
+    // Before Linux 4.1 the kernel ignores it.
+    let mut known = false;
+    s.dump(libc::RTM_GETLINK, &nl::ifinfomsg(0, 0, 0), |_| {}, |m| {
+        known |= nl::rd32(m.body, 4) == index && Attrs::after(m.body, 16).any(|a| a.0 == IFLA_PROTO_DOWN);
+    })?;
+    if !known {
+        return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP).into());
+    }
     let reason = set(s, index, |m| {
         m.nest(IFLA_PROTO_DOWN_REASON, |m| {
             m.u32(1, 1 << bit);
@@ -881,6 +941,17 @@ pub fn add_addr(s: &mut NlSock, index: u32, c: Cidr, o: &AddrOptions) -> R {
         if let (IpAddr::V4(a), true, None) = (c.addr, c.len < 31, o.peer) {
             m.ip(libc::IFA_BROADCAST, IpAddr::V4((u32::from(a) | u32::MAX >> c.len).into()));
         }
+    })
+}
+/// Give an interface back an address that it has lost.
+pub fn restore_addr(s: &mut NlSock, index: u32, a: &Addr) -> R {
+    let flags = a.flags & (IFA_F_NODAD | IFA_F_NOPREFIXROUTE);
+    let mut b = nl::ifaddrmsg(a.cidr.addr.is_ipv6(), a.cidr.len, index);
+    b[2] = flags as u8;
+    s.request(libc::RTM_NEWADDR, nl::NLM_F_CREATE | nl::NLM_F_REPLACE, &b, |m| {
+        m.ip(libc::IFA_LOCAL, a.cidr.addr);
+        m.ip(libc::IFA_ADDRESS, a.peer.unwrap_or(a.cidr.addr));
+        m.u32(libc::IFA_FLAGS as u16, flags);
     })
 }
 pub fn del_addr(s: &mut NlSock, index: u32, c: Cidr) -> R {
@@ -924,9 +995,21 @@ pub fn dump_routes(s: &mut NlSock, proto: u8, mut each: impl FnMut(KRoute)) -> s
         let b = nl::rtmsg(v6, 0, 0, proto, 0, 0, 0);
         ok &= s.dump(libc::RTM_GETROUTE, &b, |_| {}, |m| {
             if m.ty == libc::RTM_NEWROUTE {
-                parse_route(m.body).into_iter().for_each(&mut each);
+                // Without IPv6 the kernel gives IPv4 routes once more.
+                parse_route(m.body).filter(|r| r.prefix.is_ipv6() == v6).into_iter().for_each(&mut each);
             }
         })?;
     }
     Ok(ok)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn what_partners_say() {
+        let member = |actor: u16, partner: u16| format!("Slave Interface: e1\nMII Status: up\ndetails actor lacp pdu:\n    port key: 9\n    port state: {actor}\ndetails partner lacp pdu:\n    system priority: 65535\n    port state: {partner}\n\n");
+        let bond = format!("Ethernet Channel Bonding Driver: v3.7.1\n\n{}{}", member(61, 61), member(61, 5));
+        assert_eq!(super::collecting(&bond), [true, false]);
+        assert!(super::collecting("").is_empty());
+    }
 }

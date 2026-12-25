@@ -426,8 +426,8 @@ impl Kern {
         if self.msdp_peers.is_empty() {
             self.listener = None;
         } else if self.listener.is_none() {
-            let r = Sock::tcp(false).and_then(|s| s.reuse()).and_then(|s| self.device(s)).and_then(|s| s.port(MSDP_PORT));
-            match r.and_then(|s| s.listen().map(|_| s)) {
+            let r = Sock::tcp(false).and_then(|s| s.reuse()).and_then(|s| self.device(s)).and_then(|s| s.listener(MSDP_PORT));
+            match r {
                 Ok(s) => self.listener = Some((self.shared.token(), s)),
                 Err(e) => warn!("MSDP: cannot listen on port {MSDP_PORT}: {e}"),
             }

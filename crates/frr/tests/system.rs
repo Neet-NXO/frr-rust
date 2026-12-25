@@ -13,9 +13,12 @@ struct Router {
 
 impl Router {
     fn start(ns: Ns, conf: &str) -> Router {
+        Router::start_with(ns, conf, &[])
+    }
+    fn start_with(ns: Ns, conf: &str, env: &[(&str, &str)]) -> Router {
         let dir = std::env::temp_dir().join(format!("whole-{}", ns.name));
         std::fs::create_dir_all(&dir).unwrap();
-        let main = Router::run(&ns, &dir, conf, &[]);
+        let main = Router::run_with(&ns, &dir, conf, &[], env);
         Router { ns, dir, main }
     }
 
@@ -26,6 +29,10 @@ impl Router {
     }
 
     fn run(ns: &Ns, dir: &std::path::Path, conf: &str, more: &[&str]) -> Child {
+        Router::run_with(ns, dir, conf, more, &[])
+    }
+
+    fn run_with(ns: &Ns, dir: &std::path::Path, conf: &str, more: &[&str], env: &[(&str, &str)]) -> Child {
         std::fs::write(dir.join("frr.conf"), conf).unwrap();
         let log = std::fs::File::create(dir.join("log")).unwrap();
         Command::new("ip")
@@ -35,6 +42,7 @@ impl Router {
             .arg(&dir)
             .arg("-d")
             .arg(dir.join("state"))
+            .envs(env.iter().copied())
             .args(more)
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
@@ -125,14 +133,17 @@ exit
             .lines()
             .any(|l| l.contains("10.0.0.2") && l.contains(" up"))
     };
-    let ldp = || a.show("show mpls ldp neighbor").contains("OPERATIONAL");
+    // Without labels in the kernel there is no LDP either.
+    eventually("the command line", 20, || a.show("show version").contains("frr-rust"));
+    let labels = !a.show("show version").contains("MPLS (");
+    let ldp = || !labels || a.show("show mpls ldp neighbor").contains("OPERATIONAL");
     let route = || a.ns.sh("ip route show 2.2.2.2").contains("eth0");
     eventually("everything up", 40, || bfd() && ldp() && route());
     assert!(a.show("show ip route rip").contains("2.2.2.2/32"));
-    assert!(a.show("show mpls ldp binding").contains("2.2.2.2/32"));
+    assert!(!labels || a.show("show mpls ldp binding").contains("2.2.2.2/32"));
     for (syntax, part) in [
         ("show ip rip", "2.2.2.2/32"),
-        ("show running-config", "discovery transport-address 1.1.1.1"),
+        ("show running-config", if labels { "discovery transport-address 1.1.1.1" } else { "router rip" }),
         ("show running-config", " timers basic 5 15 10"),
     ] {
         assert!(a.show(syntax).contains(part), "{}", a.show(syntax));
@@ -146,7 +157,7 @@ exit
     }
 
     // Each comes back after it was killed, without the route ever being gone.
-    for name in ["ldp", "rip", "bfd"] {
+    for name in ["ldp", "rip", "bfd"].into_iter().filter(|n| labels || *n != "ldp") {
         let events = || b.show("show bfd peers counters").lines().filter(|l| l.contains("Session ")).collect::<String>();
         let old = a.child(name).unwrap_or_else(|| panic!("no process {name}"));
         let seen = events();
@@ -480,4 +491,88 @@ fn every_kind_of_bfd_session_goes_on() {
     }
     let t = part(&a, "show bfd peers counters", "Session down events: ");
     assert!(t.len() == 6 && t.iter().all(|l| l.ends_with(": 0")), "{t:?}");
+}
+
+/// Whoever is only mentioned in statements that this kernel cannot carry out has no process.
+#[test]
+fn no_process_for_what_the_kernel_lacks() {
+    if !available() {
+        return;
+    }
+    let ns = Ns::new("a");
+    ns.sh("ip link add eth0 type veth peer name eth1 && ip addr add 10.0.0.1/24 dev eth0 && ip link set eth0 up");
+    let conf = "vrf RED
+exit-vrf
+interface eth0
+ mpls enable
+ ip pim active-active
+ ipv6 pim active-active
+exit
+interface eth1 vrf RED
+ vrrp 5
+ ip igmp
+ ip nhrp network-id 1
+ ipv6 mld
+exit
+router bgp 65000 vrf RED
+ neighbor 192.0.2.1 remote-as 65001
+exit
+router ospf vrf RED
+exit
+router ospf6 vrf RED
+exit
+router isis A vrf RED
+exit
+router ripng vrf RED
+exit
+router eigrp 5 vrf RED
+exit
+router pim vrf RED
+exit
+mpls ldp
+ router-id 10.0.0.1
+exit
+l2vpn A type vpls
+exit
+mlag
+ peer-link eth0
+exit
+segment-routing
+ traffic-eng
+  segment-list A
+  exit
+ exit
+exit
+router rip
+ network 10.0.0.0/8
+exit
+";
+    let r = Router::start_with(ns, conf, &[("FRR_TEST_LACKS", "vrf,mpls,mlag")]);
+    eventually("the one that is left", 40, || r.child("rip").is_some());
+    let running = || {
+        let l = sh(&format!("ps -o comm= --ppid {}", r.main.id())).unwrap_or_default();
+        let mut v: Vec<String> = l.lines().map(|l| l.trim().to_string()).collect();
+        v.sort();
+        v
+    };
+    let first = running();
+    let protocols = ["bgp", "ospf", "ospf6", "isis", "ripng", "eigrp", "pim", "pim6", "ldp", "mlag", "vrrp", "nhrp", "bfd", "srte"];
+    for p in protocols {
+        assert!(r.child(p).is_none(), "{p} runs: {first:?}");
+    }
+    // Nor when somebody tries to enter it.
+    for l in ["router bgp 65000 vrf RED", "mpls ldp", "mlag"] {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_vtysh"));
+        let o = c.arg("-s").arg(r.dir.join("vtysh.sock")).args(["-c", "configure terminal", "-c", l]).output().unwrap();
+        let t = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+        assert!(t.contains("this kernel does not support"), "{t}");
+    }
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert_eq!(running(), first);
+    let m = r.show("show modules");
+    for p in protocols {
+        assert!(m.lines().any(|l| l.split_whitespace().any(|w| w == p) && l.contains("not in use")), "{p}\n{m}");
+    }
+    let c = r.show("show running-config");
+    assert!(c.contains("router rip") && !c.contains("RED") && !c.contains("mlag"), "{c}");
 }

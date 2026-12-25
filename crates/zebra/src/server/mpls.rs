@@ -6,7 +6,7 @@ const LABELS: &str = "/proc/sys/net/mpls/platform_labels";
 const STATIC: Owner = (Proto::Static, false);
 
 /// Make the kernel's label table big enough for `label`.
-fn make_room(label: u32) -> Result<(), String> {
+pub(super) fn make_room(label: u32) -> Result<(), String> {
     let have = std::fs::read_to_string(LABELS).map_err(|e| format!("{LABELS}: {e}"))?;
     if have.trim().parse().unwrap_or(0u32) > label {
         return Ok(());
@@ -30,7 +30,8 @@ impl Server {
             }
         }
         self.no_mpls = !there();
-        !self.no_mpls
+        // Linux 4.1 and 4.2 forward by label, but routes cannot add any.
+        !self.no_mpls && self.rib.caps().encap
     }
 
     pub(super) fn set_labels(&mut self, proto: Proto, labels: Vec<(u32, Option<LabelAction>)>) {

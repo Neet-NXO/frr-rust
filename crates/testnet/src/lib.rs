@@ -52,8 +52,14 @@ pub fn has_ipv6() -> bool {
     )
 }
 
+/// Whether the kernel can do something, found out as the program does it.
+pub fn can(f: module_api::kernel::Feature) -> bool {
+    skip_unless(!zebra::probe::missing().contains(&f), f.title())
+}
+
+/// Linux 4.1 and 4.2 have the switches, but no routes that add labels.
 pub fn has_mpls() -> bool {
-    skip_unless(
+    can(module_api::kernel::Feature::Mpls) && skip_unless(
         Path::new("/proc/sys/net/mpls").exists(),
         "MPLS in the kernel",
     )

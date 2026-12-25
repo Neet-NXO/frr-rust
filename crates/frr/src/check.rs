@@ -10,9 +10,11 @@ use crate::guard;
 use nix::sched::{unshare, CloneFlags};
 use crate::host::{Host, Options, RESTARTS};
 use crate::remote::{pack, unpack, Packed};
-use crate::{logging, tree};
+use crate::grammar::{Grammar, Match};
+use crate::tree::Tree;
+use crate::{capabilities, logging, tree};
 use module_api::rib_api::wire;
-use module_api::{ConfigLine, Module};
+use module_api::{ConfigLine, Module, Section};
 use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -31,20 +33,29 @@ pub struct Outcome {
     /// The configuration before and after them, as the modules report it there.
     pub before: String,
     pub after: String,
+    /// What else there is to know: what this kernel cannot do, if that is no error, or that
+    /// not all could be checked.
+    pub note: String,
 }
 
 /// Try statements on top of a configuration. `Err` if that could not be done.
 pub fn run(base: &str, lines: &[ConfigLine]) -> Result<Outcome, String> {
+    ask(base, lines, false)
+}
+
+/// `file`: leave out what this kernel cannot do.
+fn ask(base: &str, lines: &[ConfigLine], file: bool) -> Result<Outcome, String> {
     let failed = |e: io::Error| format!("cannot check: {e}");
     let mut c = Command::new("/proc/self/exe");
     // The same modules as here; the options that say who we are do not matter.
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     c.arg0("frr-check").args(&args).arg("--check");
+    c.env(module_api::kernel::LACKS, module_api::kernel::for_child());
     c.env_remove("NOTIFY_SOCKET").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     c.env(guard::PARENT, std::process::id().to_string());
     let mut p = c.spawn().map_err(failed)?;
     let mut request = vec![];
-    wire::put(&(base, pack(lines)), &mut request);
+    wire::put(&(base, pack(lines), file), &mut request);
     let (mut to, mut from) = (p.stdin.take().expect("piped"), p.stdout.take().expect("piped"));
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = std::thread::Builder::new().name("check".into()).spawn(move || {
@@ -73,13 +84,46 @@ fn state_dir(pid: u32) -> std::path::PathBuf {
 
 /// A network of our own. Without the right to that, first users of our own.
 fn isolate() -> Result<(), String> {
+    if std::env::var(module_api::kernel::TEST_LACKS).is_ok_and(|v| v.contains("namespaces")) {
+        return Err("no separate network: as a test".into());
+    }
     let new = |f: CloneFlags| unshare(f | CloneFlags::CLONE_NEWNET);
-    new(CloneFlags::empty()).or_else(|_| new(CloneFlags::CLONE_NEWUSER)).map_err(|e| format!("cannot check: no separate network: {e}"))
+    new(CloneFlags::empty()).or_else(|_| new(CloneFlags::CLONE_NEWUSER)).map_err(|e| format!("no separate network: {e}"))
+}
+
+fn note(s: &capabilities::Skipped) -> String {
+    if s.is_empty() { String::new() } else { s.to_string() }
+}
+
+/// Without a network of our own no module may run. Then only the words can be checked, and
+/// what the statements replace is a guess.
+fn by_words(modules: &[Box<dyn Module>], base: &str, lines: Vec<ConfigLine>, file: bool, why: &str) -> Result<Outcome, String> {
+    let g = Grammar::of(modules)?;
+    let n = lines.len();
+    let (lines, at, skipped) = if file { capabilities::screen_lines(&g, lines) } else { (lines, (0..n).collect(), Default::default()) };
+    let mut problems = capabilities::refused(&g, &lines);
+    let mut t = Tree::parse(base);
+    let before = t.render();
+    for (n, l) in lines.iter().enumerate() {
+        let (no, w) = l.words();
+        // Statements about IPv4 can be outside of the address family.
+        let bgp = l.section() == Section::Bgp;
+        let known = l.path.iter().rev().map(|p| p.0).chain([Section::Top]).chain(bgp.then_some(Section::BgpAf)).any(|s| matches!(g.resolve(s, &w, no), Match::Complete(..)));
+        if !known && !problems.iter().any(|p| p.0 == n) {
+            problems.push((n, format!("Unknown command: {}", l.line)));
+        }
+        if no { t.remove(l) } else { t.add(l) }
+    }
+    problems.iter_mut().for_each(|e| e.0 = at[e.0]);
+    let note = [note(&skipped), format!("only the syntax was checked ({why})")];
+    Ok(Outcome { problems, before, after: t.render(), note: note.iter().filter(|n| !n.is_empty()).cloned().collect::<Vec<_>>().join("; ") })
 }
 
 /// Give the statements to the modules, all in this process.
-fn attempt(modules: Vec<Box<dyn Module>>, base: &str, lines: &[ConfigLine]) -> Result<Outcome, String> {
-    isolate()?;
+fn attempt(modules: Vec<Box<dyn Module>>, base: &str, lines: Vec<ConfigLine>, file: bool) -> Result<Outcome, String> {
+    if let Err(e) = isolate() {
+        return by_words(&modules, base, lines, file, &e);
+    }
     logging::dry_run();
     module_api::context::set_dry_run();
     let dir = state_dir(std::process::id());
@@ -89,9 +133,11 @@ fn attempt(modules: Vec<Box<dyn Module>>, base: &str, lines: &[ConfigLine]) -> R
     let r = Host::start(modules, opt, None).map(|(host, _)| {
         host.configure(&tree::numbered(base).0);
         let before = host.running().render();
-        let mut problems = host.configure(lines).errors;
-        problems.iter_mut().for_each(|e| e.1 = e.1.replace(RESTARTS, ""));
-        Outcome { problems, before, after: host.running().render() }
+        let n = lines.len();
+        let (lines, at, skipped) = if file { capabilities::screen_lines(&host.grammar, lines) } else { (lines, (0..n).collect(), Default::default()) };
+        let mut problems = host.configure(&lines).errors;
+        problems.iter_mut().for_each(|e| *e = (at[e.0], e.1.replace(RESTARTS, "")));
+        Outcome { problems, note: note(&skipped), before, after: host.running().render() }
     });
     let _ = std::fs::remove_dir_all(&dir);
     r
@@ -108,8 +154,8 @@ pub fn child(modules: Vec<Box<dyn Module>>) -> ! {
     let mut out = std::fs::File::from(own);
     let mut b = vec![];
     let r = io::stdin().read_to_end(&mut b).map_err(|e| e.to_string()).and_then(|_| {
-        let (base, lines): (String, Packed) = wire::get(&b).ok_or("bad request")?;
-        attempt(modules, &base, &unpack(lines).ok_or("bad request")?)
+        let (base, lines, file): (String, Packed, bool) = wire::get(&b).ok_or("bad request")?;
+        attempt(modules, &base, unpack(lines).ok_or("bad request")?, file)
     });
     let mut a = vec![];
     wire::put(&r, &mut a);
@@ -118,11 +164,12 @@ pub fn child(modules: Vec<Box<dyn Module>>) -> ! {
     sys::exit_now(0)
 }
 
-/// `text` as a complete configuration: what is wrong, with line numbers.
-pub fn text(name: &str, text: &str) -> Result<Vec<String>, String> {
+/// `text` as a complete configuration: what is wrong, with line numbers, and a remark on
+/// what this kernel cannot do.
+pub fn text(name: &str, text: &str) -> Result<(Vec<String>, String), String> {
     let (lines, at) = tree::numbered(text);
     let start = Instant::now();
-    let r = run("", &lines)?.problems;
+    let r = ask("", &lines, true)?;
     module_api::debug!("{name} checked in {} ms", start.elapsed().as_millis());
-    Ok(r.into_iter().map(|(n, e)| format!("{name} line {}: {e}", at[n])).collect())
+    Ok((r.problems.into_iter().map(|(n, e)| format!("{name} line {}: {e}", at[n])).collect(), r.note))
 }

@@ -15,11 +15,11 @@ impl Engine {
         now - self.session.as_ref().map_or(self.lost_at, |s| s.heard)
     }
 
-    /// Write all that later decisions depend on. `there`: `seq` of the other router; `line`:
+    /// Write all that later decisions depend on. `peer`: the other router; `line`:
     /// what is on its way to it. Counters matter only in comparison to where they are now.
-    pub fn state(&self, there: u32, line: &VecDeque<Message>, age: impl Fn(Instant) -> u128, h: &mut impl Hasher) {
+    pub fn state(&self, peer: &Engine, line: &VecDeque<Message>, age: impl Fn(Instant) -> u128, h: &mut impl Hasher) {
         assert!(self.farewell.is_none() && self.refused.is_none() && self.filter_error.is_none(), "not in the model");
-        let seq = self.seq();
+        let (seq, there) = (self.seq(), peer.seq());
         let generation = self.setup.as_ref().map_or(0, |s| s.generation);
         (self.verdict as u8, self.role as u8, self.serving, self.rejoin, self.forgotten).hash(h);
         self.ports.as_ref().map(|p| (p.peer_link.as_ref().map(|l| l.up), p.bonds.iter().map(|b| (b.up, b.bond.map(|b| (b.enabled, b.system)))).collect::<Vec<_>>())).hash(h);
@@ -29,8 +29,10 @@ impl Engine {
             let hold = if self.verdict == Verdict::Unknown { 10 } else { 5 };
             age(self.lost_at).min(hold).hash(h);
             (self.link_up() && self.link_at > self.lost_at).then(|| age(self.link_at).min(hold)).hash(h);
+            (self.back_at > self.lost_at).then(|| age(self.back_at).min(hold)).hash(h);
             self.backup.as_ref().filter(|b| b.0 > self.lost_at && age(b.0) < 5).map(|b| (age(b.0), b.1.role as u8)).hash(h);
         }
+        (self.known == peer.instance).hash(h);
         self.bonds.values().for_each(|b| (b.up, b.acked.map(|a| a == seq)).hash(h));
         // What is remembered of a session that has ended is not compared by number any more.
         let new = self.session.as_ref().is_none_or(|s| s.new);

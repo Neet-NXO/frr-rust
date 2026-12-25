@@ -4,6 +4,7 @@
 
 pub mod agentx;
 pub mod app;
+pub mod capabilities;
 pub mod check;
 pub mod child;
 pub mod core;

@@ -8,6 +8,7 @@ use crate::io::{IoRef, Kern, Shared, Source};
 use crate::kernel::{MRoute, Upcall};
 use bfd_api::{Bfd, BfdEvent, SessionState};
 use mlag_api::Mlag;
+use module_api::kernel::{lacks, Feature};
 use module_api::{debug, warn, CmdError, Command, ConfigLine, Context, Demand, Instance, Module, Stop};
 use proto_rt::sock::strip_ipv4;
 use proto_rt::{Handle, Ifaces, Lazy, Protocol, Watch};
@@ -81,6 +82,8 @@ pub struct Pim<const V6: bool> {
     pub conf: Conf,
     /// Those that exist and have a use for multicast routing.
     pub vrfs: BTreeMap<String, Vrf>,
+    /// Those where the kernel cannot do it, as already told.
+    impossible: BTreeSet<String>,
     filters: Rc<RefCell<filter::Filters>>,
     filters_changed: bool,
     changed_vrfs: BTreeSet<String>,
@@ -111,7 +114,13 @@ impl<const V6: bool> Pim<V6> {
         let table = self.ifaces.vrfs.values().find(|v| v.name == name).map(|v| v.table);
         let wanted = |i: &InterfaceInfo| Some(i.vrf) == id && self.conf.ifs.contains_key(&i.name);
         let used = self.conf.vrfs.contains_key(name) || self.ifaces.ifs.values().any(wanted);
-        let id = id.filter(|_| used);
+        // Neighbors would send us what we cannot pass on.
+        let lack = if V6 { Feature::VrfMulticast6 } else { Feature::VrfMulticast };
+        let possible = matches!(id, None | Some(VrfId::DEFAULT)) || !lacks(lack);
+        if used && !possible && self.impossible.insert(name.into()) {
+            warn!("VRF {name}: this kernel does not support {}", lack.title());
+        }
+        let id = id.filter(|_| used && possible);
         if self.vrfs.get(name).map(|v| v.id) != id {
             self.vrfs.remove(name);
             let Some(id) = id else { return };
@@ -366,6 +375,7 @@ impl<const V6: bool> Protocol for Pim<V6> {
             ifaces: Ifaces::default(),
             conf: Conf::default(),
             vrfs: BTreeMap::new(),
+            impossible: BTreeSet::new(),
             filters: Rc::default(),
             filters_changed: false,
             changed_vrfs: BTreeSet::new(),

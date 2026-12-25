@@ -97,8 +97,10 @@ fn echo_between_ourselves() {
     }
     let (a, b) = (Ns::new("a"), Ns::new("b"));
     link((&a, "eth0", "10.0.0.1/24"), (&b, "eth0", "10.0.0.2/24"));
+    // Three lost ones end the session, so this is how long the machine may do something else.
+    let every = if slow() { 200 } else { 20 };
     let conf =
-        |p: &str| format!("bfd\n peer {p} interface eth0\n  echo-mode\n  echo-interval 20\n");
+        |p: &str| format!("bfd\n peer {p} interface eth0\n  echo-mode\n  echo-interval {every}\n");
     let ha = Host::start(&a, &[&bfd::MODULE], &conf("10.0.0.2"));
     let hb = Host::start(&b, &[&bfd::MODULE], &conf("10.0.0.1"));
     eventually("echo running", 10, || {

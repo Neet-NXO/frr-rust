@@ -264,10 +264,15 @@ impl NlSock {
                 s.opt(libc::SOL_SOCKET, plain, buf as i32)?;
             }
         }
-        s.opt(SOL_NETLINK, NETLINK_CAP_ACK, 1)?;
+        // Since Linux 4.3 and 4.20.
+        let _ = s.opt(SOL_NETLINK, NETLINK_CAP_ACK, 1);
         let _ = s.opt(SOL_NETLINK, NETLINK_GET_STRICT_CHK, 1);
         for g in groups {
-            s.opt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, *g as i32)?;
+            match s.join(*g) {
+                // Such a kernel has no next hop objects.
+                Err(_) if *g == RTNLGRP_NEXTHOP => {}
+                r => r?,
+            }
         }
         Ok(s)
     }
@@ -527,13 +532,14 @@ impl std::fmt::Display for Seg6Action {
     }
 }
 
+pub const SEG6_LOCAL_FLAVORS: u16 = 11;
+
 /// `next_csid`: for micro-segments, the bits of the block and those to shift out.
 pub fn put_seg6_local(m: &mut MsgBuf, a: &Seg6Action, next_csid: Option<(u8, u8)>, psp: bool) {
     const TABLE: u16 = 3;
     const NH6: u16 = 5;
     const OIF: u16 = 7;
     const VRFTABLE: u16 = 9;
-    const FLAVORS: u16 = 11;
     m.attr(RTA_ENCAP_TYPE, &7u16.to_ne_bytes()); // LWTUNNEL_ENCAP_SEG6_LOCAL
     m.nest(RTA_ENCAP | NLA_F_NESTED, |m| {
         let code = match a {
@@ -556,7 +562,7 @@ pub fn put_seg6_local(m: &mut MsgBuf, a: &Seg6Action, next_csid: Option<(u8, u8)
             Seg6Action::EndDt6(t, true) | Seg6Action::EndDt4(t) | Seg6Action::EndDt46(t) => m.u32(VRFTABLE, t),
         }
         if next_csid.is_some() || psp {
-            m.nest(FLAVORS | NLA_F_NESTED, |m| {
+            m.nest(SEG6_LOCAL_FLAVORS | NLA_F_NESTED, |m| {
                 m.u32(1, (next_csid.is_some() as u32) << 4 | (psp as u32) << 1);
                 if let Some((block, node)) = next_csid {
                     m.attr(2, &[block]);

@@ -9,6 +9,7 @@
 //! of single things. The supervisor only tries to get the first one, so whoever has it
 //! may wait for the supervisor.
 
+use crate::capabilities;
 use crate::host::{lock, Host};
 use crate::notices::span;
 use crate::session::checksum;
@@ -407,7 +408,7 @@ impl Host {
         k.record(&Base { text: last.clone(), file: b.file.clone() });
         if sum != new || force {
             if there.as_ref().is_some_and(|t| *t != last && *t != b.text) {
-                self.keep_original(&path, s.refused);
+                self.keep_original(&path, s.refused).map_err(failed)?;
                 s.refused = 0;
             }
             if let (true, Some(d)) = (force, path.parent()) {
@@ -431,10 +432,12 @@ impl Host {
     }
 
     /// The file has not been written by this program.
-    fn keep_original(&self, p: &Path, refused: usize) {
+    fn keep_original(&self, p: &Path, refused: usize) -> io::Result<()> {
         let mut to = p.as_os_str().to_owned();
         to.push(".orig");
         let to = PathBuf::from(to);
+        let kept = capabilities::keep(&self.grammar, p).map_err(|e| io::Error::new(e.kind(), format!("its statements for other kernels cannot be kept: {e}")))?;
+        kept.into_iter().for_each(|n| self.announce(&n));
         let _ = std::fs::remove_file(&to);
         let r = std::fs::hard_link(p, &to).or_else(|_| std::fs::copy(p, &to).map(drop));
         let what = if refused > 0 { format!(" and {refused} statements that were not accepted") } else { String::new() };
@@ -442,6 +445,7 @@ impl Host {
             Ok(()) => warn!("saving the configuration to {}: comments{what} are only in {} from now on", p.display(), to.display()),
             Err(e) => warn!("{}: {e}", to.display()),
         }
+        Ok(())
     }
 
     /// `write`: at once, whoever has written to the file. For FRR's tools and habits.
@@ -453,7 +457,15 @@ impl Host {
         if !self.saver.on.load(Ordering::Relaxed) {
             return Err(format!("not saved: {} is not to be written", self.saver.path.display()));
         }
+        let old = std::fs::read_to_string(&self.saver.path).unwrap_or_default();
+        let to_lose = capabilities::numbered(&self.grammar, &old).2;
+        // Where a link leads, as when saving.
+        let path = std::fs::canonicalize(&self.saver.path).unwrap_or(self.saver.path.clone());
         match self.save_as(&c, true, false) {
+            None if !to_lose.is_empty() => {
+                let at = capabilities::kept_at(&path, &old).unwrap_or(path);
+                Ok(format!("Configuration saved to {}\n{to_lose}; they are kept in {}\n", self.saver.path.display(), at.display()))
+            }
             None => Ok(format!("Configuration saved to {}\n", self.saver.path.display())),
             Some(e) => Err(e),
         }
@@ -476,7 +488,7 @@ impl Host {
         }
         let errors = self.replace(&text);
         let mut s = lock(&k.s);
-        s.refused = errors.len();
+        s.refused = errors.len() + capabilities::numbered(&self.grammar, &text).2.count();
         let b = Base { text: self.running().render(), file: vec![Some(checksum(&text))] };
         k.record(&b);
         (s.base, s.trouble, s.entry) = (Some(b), None, None);

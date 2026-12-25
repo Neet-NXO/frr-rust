@@ -16,16 +16,22 @@ fn router(hub: &Ns, name: &str, r: u8) -> Ns {
         all.push(("sh6", "02", "2001:db8::100/64"));
     }
     for (i, f, a) in all {
-        let random = if has_ipv6() { format!("ip link set {i} addrgenmode random") } else { "true".into() };
-        n.sh(&format!("ip link add {i} link eth0 type macvlan mode bridge; {random}"));
+        // Kernels before 4.5 cannot do this, see README.md.
+        let random = !has_ipv6() || n.try_sh(&format!("ip link add {i} link eth0 type macvlan mode bridge; ip link set {i} addrgenmode random")).is_ok();
+        if !has_ipv6() {
+            n.sh(&format!("ip link add {i} link eth0 type macvlan mode bridge"));
+        }
         n.sh(&format!("ip link set {i} address 00:00:5e:00:{f}:05; ip addr add {a} dev {i} $(echo {a} | grep -q : && echo nodad); ip link set {i} up"));
+        if !random {
+            n.sh(&format!("ip addr add fe80::5:{r}/64 dev {i} nodad"));
+        }
     }
     n
 }
 
 fn hub() -> Ns {
     let h = Ns::new("hub");
-    h.sh("ip link add br0 type bridge mcast_snooping 0; ip addr add 10.0.0.50/24 dev br0; ip link set br0 up");
+    h.sh("ip link add br0 type bridge; echo 0 > /sys/class/net/br0/bridge/multicast_snooping; ip addr add 10.0.0.50/24 dev br0; ip link set br0 up");
     if has_ipv6() {
         h.ip("addr add 2001:db8::50/64 dev br0 nodad");
     }
@@ -47,6 +53,12 @@ fn is(s: &str, state: &str) -> bool {
     s.lines().filter(|l| l.starts_with(" Status (v") && l.trim_end().ends_with(state)).count() == n
 }
 
+/// Kernels before 4.1, and many drivers, do not know `protodown`; there it is shut down.
+fn held_down(n: &Ns) -> bool {
+    let l = n.ip("link show sh4");
+    l.contains("protodown on") || !l.contains(",UP")
+}
+
 /// The shared address answers.
 fn answers(hub: &Ns) -> bool {
     hub.try_sh("ping -c1 -W1 10.0.0.100").is_ok() && (!has_ipv6() || hub.try_sh("ping -c1 -W1 2001:db8::100").is_ok())
@@ -66,7 +78,7 @@ fn between_ourselves() {
     eventually("answers", 5, || answers(&h));
     assert!(h.sh("ip neigh show 10.0.0.100").contains("00:00:5e:00:01:05"));
     // The backup keeps its interface down.
-    assert!(b.ip("link show sh4").contains("protodown on"), "{}", b.ip("link show sh4"));
+    assert!(held_down(&b), "{}", b.ip("link show sh4"));
     // Its port fails.
     h.ip("link set port1 down");
     eventually("the other one takes over", 5, || is(&show(&hb), "Master"));
@@ -76,7 +88,7 @@ fn between_ourselves() {
     // It says goodbye.
     drop(ha);
     eventually("the other one takes over", 2, || is(&show(&hb), "Master"));
-    assert!(a.ip("link show sh4").contains("protodown on"));
+    assert!(held_down(&a));
     eventually("answers", 5, || answers(&h));
     // By itself, from what the system has.
     hb.conf("interface eth0\n no vrrp 5\nexit\nvrrp autoconfigure");

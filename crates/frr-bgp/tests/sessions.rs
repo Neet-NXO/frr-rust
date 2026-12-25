@@ -36,12 +36,14 @@ impl Daemon {
     #[track_caller]
     fn wait(&self, c: &str, want: &str) -> String {
         let t = Instant::now();
+        // In a machine without hardware support everything takes longer, see tools/vmroot.sh.
+        let limit = Duration::from_secs(if std::env::var_os("FRR_TEST_SLOW").is_some_and(|v| !v.is_empty()) { 150 } else { 15 });
         loop {
             let o = self.cmd(c);
             if o.contains(want) {
                 return o;
             }
-            assert!(t.elapsed() < Duration::from_secs(15), "no '{want}' in '{c}':\n{o}");
+            assert!(t.elapsed() < limit, "no '{want}' in '{c}':\n{o}");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -291,7 +293,9 @@ fn dynamic_neighbour_over_tcp() {
 #[test]
 fn full_table_through_two_daemons() {
     // Neighbour -> A -> B: 200,000 routes with real flow control.
-    let (a, b) = pair(31, 32, " neighbor 127.0.0.33 remote-as 65003\n neighbor 127.0.0.33 passive\n neighbor 127.0.0.33 timers 0 0\n", "");
+    // Without optimization and hardware support, a machine may well be busy with them for the 3 s
+    // after which the others give up.
+    let (a, b) = pair(31, 32, " neighbor 127.0.0.32 timers 10 30\n neighbor 127.0.0.33 remote-as 65003\n neighbor 127.0.0.33 passive\n neighbor 127.0.0.33 timers 0 0\n", " neighbor 127.0.0.31 timers 10 30\n");
     a.wait("show bgp neighbors 127.0.0.32", "= Established");
     use frr_bgp::wire::{aspath, attr::*, nlri::{self, Key}, update};
     let mut pk = update::Packed::default();

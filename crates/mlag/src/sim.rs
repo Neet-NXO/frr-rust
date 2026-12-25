@@ -436,6 +436,28 @@ fn a_process_starts_again() {
         assert_eq!((n.verdicts(), n.roles()), ([Together; 2], roles));
         assert_eq!(n.twice, 0);
     }
+    // It needs so long that it is back at the moment when it would be given up.
+    let secondary = n.roles().iter().position(|r| *r == Secondary).unwrap();
+    for ms in (200..700).step_by(20) {
+        n.kill(1 - secondary);
+        n.run(ms);
+        n.start(1 - secondary, false, BACKUP);
+        // Heard over the other way first; the session takes a moment longer.
+        n.loss = 100;
+        let mut always = true;
+        for x in 0..300 {
+            if x == 20 {
+                n.loss = 0;
+            }
+            n.step();
+            always &= n.serve()[secondary];
+        }
+        assert!(always, "after {ms} ms the only one left has closed its bonds");
+        assert_eq!(n.verdicts(), [Together; 2]);
+        if n.roles()[secondary] == Primary {
+            break; // Given up, and rightly.
+        }
+    }
     // Its process does not come back: the other router carries on, and does not send twice.
     n.kill(0);
     n.run(3000);
