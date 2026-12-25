@@ -118,7 +118,8 @@ impl Prefix {
     }
 }
 
-// What comes from another process is checked.
+// What comes from another process is checked. It is written in the same form, not as a
+// structure: with the names of its fields it could not be read again.
 
 impl From<Prefix> for (IpAddr, u8) {
     fn from(p: Prefix) -> (IpAddr, u8) {

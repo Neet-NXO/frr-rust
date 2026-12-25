@@ -785,6 +785,7 @@ dependencies = [
  "module-api",
  "proto-rt",
  "rib-api",
+ "serde",
  "serde_json",
  "testnet",
 ]
