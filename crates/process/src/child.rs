@@ -212,8 +212,13 @@ impl Child {
     /// Answer the management until it goes away.
     fn serve(self: &Arc<Child>, env: &Env) -> io::Result<()> {
         let mut s = UnixStream::connect(env.socket("mgmt"))?;
+        let successor = self.takes_over.load(Ordering::Acquire);
         self.hello(&mut s)?;
         *lock(&CONTROL) = Some(s.try_clone()?);
+        if successor && !self.takes_over.load(Ordering::Acquire) {
+            // It has taken over just now.
+            return Ok(());
+        }
         while let Some((mut r, other)) = remote::next_request(&s)? {
             let c = self.clone();
             std::thread::Builder::new().name("request".into()).spawn(move || drop(c.request(&mut r, other)))?;
@@ -288,11 +293,27 @@ impl Child {
                 let other = other.ok_or(io::ErrorKind::InvalidData)?;
                 let format = body.first_chunk().map_or(0, |b| u32::from_le_bytes(*b));
                 let r = if op == Op::Export { self.hand_over(&*live, other, format, s) } else { self.take_over(&*live, other) };
-                return s.write_all(r.map_or_else(|e| e, |()| ".".into()).as_bytes());
+                let said = s.write_all(r.as_ref().map_or_else(String::as_str, |()| ".").as_bytes());
+                match r {
+                    // Of no use any more. Or this is the only process by now, and has to be started
+                    // again.
+                    Err(e) if op == Op::Adopt => leave('F', &e, FAILED),
+                    // Another management process knows this one as a successor, if at all.
+                    Ok(()) if said.is_err() => self.introduce_again(),
+                    _ => {}
+                }
+                return said;
             }
         }
         answer.push(b'.');
         s.write_all(&answer)
+    }
+
+    /// `serve` connects once more.
+    fn introduce_again(&self) {
+        if let Some(s) = &*lock(&CONTROL) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
     }
 
     fn hello(&self, s: &mut UnixStream) -> io::Result<()> {

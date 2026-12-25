@@ -1428,6 +1428,57 @@ fn upgrade_that_stops_half_way() {
     t.end();
 }
 
+/// The management or a protocol dies in the middle of a hand-over.
+fn death_during_a_handover() {
+    let t = Test::new("up-death", CONF);
+    let crash = |name: &str| kill(t.pid(name), libc::SIGKILL);
+    let begin = |new: &Path| Run::new(new).args(["upgrade", "-s"]).arg(t.dir.join("v.sock")).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let end = |u: Child| {
+        let o = u.wait_with_output().unwrap();
+        (o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
+    };
+    let started = || t.log().matches("AA: started").count();
+    assert_eq!(t.run("aa count;bb count"), "1\n1\n");
+    // The successor of `aa` takes over while the next management waits for `bb`. That one has
+    // to learn whose process it is.
+    for _ in 0..2 {
+        crash("bb");
+        eventually("bb", || t.all_up());
+    }
+    let (old, n, mgmt) = (t.pid("aa"), started(), t.pid("mgmt"));
+    let u = begin(&version(&t, "v1", "aa slow"));
+    eventually("the successor", || started() > n);
+    std::thread::sleep(Duration::from_millis(200));
+    let (bb, new_mgmt) = (t.pid("bb"), t.pid("mgmt"));
+    assert!(mgmt != new_mgmt);
+    kill(bb, libc::SIGKILL);
+    kill(new_mgmt, libc::SIGKILL);
+    let (ok, said) = end(u);
+    assert!(ok == Some(0), "{said} {}", t.log());
+    eventually("a management that knows it", || t.run("aa count") == "2\n");
+    assert!(t.is_new("aa", old) && !alive(old));
+    assert_eq!(t.run("conf t;bfd;aa 7"), "");
+    // One that dies before its successor has all is started again, like always, with the new
+    // program. That is no reason to go back.
+    let (old, n) = (t.pid("aa"), started());
+    let u = begin(&version(&t, "v2", "aa slow;bb"));
+    eventually("the successor", || started() > n);
+    std::thread::sleep(Duration::from_millis(200));
+    kill(old, libc::SIGKILL);
+    let (ok, said) = end(u);
+    assert!(ok == Some(0) && said.contains("\naa: its process has died") && said.contains("\nbb: replaced in "), "{said} {}", t.log());
+    eventually("aa", || t.run("aa count") == "1\n");
+    assert!(t.conf().contains(" aa 7\n"));
+    // One that has nobody before it any more, and does not work, is started again as well.
+    let v3 = version(&t, "v3", "aa;bb go");
+    let n = t.log().matches("the process of bb ended").count();
+    let (ok, said) = upgrade(&t, &v3, &[]);
+    assert!(ok == Some(1) && said.contains("bb: panic: it does not go on; the old process has ended"), "{said} {}", t.log());
+    assert_eq!(t.log().matches("the process of bb ended").count(), n + 1, "{}", t.log());
+    eventually("bb", || t.all_up() && t.run("bb count") == "1\n");
+    t.end();
+}
+
 /// In vtysh, which goes on with the new management.
 fn upgrade_from_vtysh() {
     let t = Test::new("up-vtysh", CONF);
@@ -1478,7 +1529,7 @@ fn main() -> ExitCode {
     if args.iter().any(|a| ["-f", "--child", "--codes", "upgrade"].contains(&a.as_str())) {
         return program();
     }
-    let all: [(&str, fn()); 23] = [
+    let all: [(&str, fn()); 24] = [
         ("processes_on_demand", processes_on_demand),
         ("protocols_die_alone", protocols_die_alone),
         ("configuration_goes_on_without_a_module", configuration_goes_on_without_a_module),
@@ -1502,6 +1553,7 @@ fn main() -> ExitCode {
         ("vtysh_upgrade", upgrade_from_vtysh),
         ("upgrade_after_crashes", upgrade_after_crashes),
         ("half_way", upgrade_that_stops_half_way),
+        ("death_during_a_handover", death_during_a_handover),
     ];
     let want: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
     let run: Vec<_> = all.into_iter().filter(|t| want.is_empty() || want.iter().any(|w| t.0.contains(w.as_str()))).map(|(n, f)| (n, std::thread::Builder::new().name(n.into()).spawn(f).unwrap())).collect();

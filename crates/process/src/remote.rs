@@ -274,14 +274,30 @@ impl Remote {
 /// The successor could not take over.
 pub struct NotReplaced {
     pub why: String,
-    /// The old process goes on as if nothing had happened.
-    pub goes_on: bool,
+    pub old: Old,
+}
+
+/// What has become of the old process.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Old {
+    /// It works as if nothing had happened.
+    GoesOn,
+    /// It has given everything away, and has ended.
+    HandedOver,
+    /// By itself, before that.
+    Died,
+}
+
+impl From<String> for NotReplaced {
+    fn from(why: String) -> NotReplaced {
+        NotReplaced { why, old: Old::GoesOn }
+    }
 }
 
 /// Let `new` take the place of `old`, whose process then ends with [`crate::run::REPLACED`].
 /// Returns when the new one works.
 pub fn replace(old: &Remote, new: &Remote) -> Result<(), NotReplaced> {
-    let failed = |e: io::Error| NotReplaced { why: e.to_string(), goes_on: true };
+    let failed = |e: io::Error| NotReplaced::from(e.to_string());
     let (a, b) = UnixStream::pair().map_err(failed)?;
     // First the one that has to wait.
     let to_new = new.request(Op::Adopt, &[], Some(&b)).map_err(failed)?;
@@ -313,10 +329,14 @@ pub fn replace(old: &Remote, new: &Remote) -> Result<(), NotReplaced> {
         }
         *(if is_new { &mut from_new } else { &mut from_old }) = Some(t);
     }
-    let goes_on = from_old.as_deref() != Some(".") && !old.has_ended();
+    let old = match from_old.as_deref() {
+        Some(".") => Old::HandedOver,
+        Some("") => Old::Died,
+        _ => Old::GoesOn,
+    };
     // The new one knows best, but may have died without a word, or hang.
     let why = [from_new, from_old].into_iter().flatten().find(|t| !t.is_empty() && t != ".");
-    Err(NotReplaced { why: why.unwrap_or_else(|| "the new process has ended".into()), goes_on })
+    Err(NotReplaced { why: why.unwrap_or_else(|| "the new process has ended".into()), old })
 }
 
 impl Instance for Remote {

@@ -10,7 +10,7 @@ use crate::gone::{self, Gone};
 use crate::guard::WANTED;
 use crate::grammar::{Grammar, Match};
 use crate::monitor::Monitors;
-use crate::remote::{Conn, End, Op, Remote};
+use crate::remote::{Conn, End, NotReplaced, Old, Op, Remote};
 use crate::saving::{Change, Saver};
 use crate::tree::{self, Tree};
 use module_api::rib_api::wire;
@@ -863,13 +863,18 @@ impl Host {
             Ok((work, note)) => Ok(Some(format!("replaced in {:.1} s, during which it stood still for {} ms{note}", start.elapsed().as_secs_f32(), work.as_millis()))),
             Err(e) => {
                 let _ = main(&format!("drop {name}"));
-                Err(e)
+                match e.old {
+                    Old::GoesOn => Err(e.why),
+                    Old::HandedOver => Err(e.why + "; the old process has ended"),
+                    // The main process starts it again, as always. The new version has no part in it.
+                    Old::Died => Ok(Some("its process has died before it could be replaced; it starts again with the new version".into())),
+                }
             }
         }
     }
 
     /// `pid`: the new process. Returns how long none of the two has worked. `order` is held.
-    fn replace_by(&self, i: usize, old: &Arc<Remote>, pid: i32) -> Result<(Duration, String), String> {
+    fn replace_by(&self, i: usize, old: &Arc<Remote>, pid: i32) -> Result<(Duration, String), NotReplaced> {
         let slot = &self.slots[i];
         let name = slot.module.name();
         let end = Instant::now() + ARRIVE;
@@ -878,7 +883,7 @@ impl Host {
                 break c;
             }
             if Instant::now() > end {
-                return Err("the new process does not start".into());
+                return Err("the new process does not start".to_string().into());
             }
             std::thread::sleep(Duration::from_millis(1));
         };
@@ -909,7 +914,7 @@ impl Host {
         self.monitors.attach(name, &new, true);
 
         // It gets the same as after a restart.
-        let config = old.config().ok_or("it does not answer")?;
+        let config = old.config().ok_or(NotReplaced { why: "it has died".into(), old: Old::Died })?;
         let mut lines = self.shared_lists(name);
         let shared = lines.len();
         lines.extend(tree::numbered(&config).0);
@@ -918,7 +923,7 @@ impl Host {
         for (n, r) in r.into_iter().enumerate().take(lines.len()).skip(shared) {
             match r {
                 Err(CmdError::Unknown) if opens(&lines, n) => {}
-                Err(e) => return Err(format!("the new version does not accept '{}': {e}", lines[n].line)),
+                Err(e) => return Err(format!("the new version does not accept '{}': {e}", lines[n].line).into()),
                 Ok(()) => {}
             }
         }
@@ -930,16 +935,14 @@ impl Host {
             let _ = tx.send(());
         }).map_err(|e| e.to_string())?;
         if rx.recv_timeout(CONFIGURE).is_err() || live.ctx.has_failed() {
-            return Err(failed("it does not answer".into()));
+            return Err(failed("it does not answer".into()).into());
         }
         let now = new.config().ok_or_else(|| failed("it does not answer".into()))?;
         let has = Tree::parse(&now);
         let less: Vec<_> = tree::numbered(&config).0.into_iter().filter(|l| !has.contains(l)).collect();
         let note = less.first().map_or(String::new(), |l| format!("; its configuration is shown without '{}'{}", l.line, if less.len() > 1 { format!(" and {} others", less.len() - 1) } else { String::new() }));
         let start = Instant::now();
-        if let Err(e) = crate::remote::replace(old, &new) {
-            return Err(e.why + if e.goes_on { "" } else { "; the old process has ended" });
-        }
+        crate::remote::replace(old, &new)?;
         let took = start.elapsed();
         {
             let mut st = lock(&slot.state);
