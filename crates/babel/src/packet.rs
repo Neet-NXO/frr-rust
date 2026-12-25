@@ -41,7 +41,7 @@ const UNICAST: u16 = 0x8000;
 const SET_PREFIX: u8 = 0x80;
 const SET_ID: u8 = 0x40;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub struct RouterId(pub [u8; 8]);
 
 impl std::fmt::Display for RouterId {

@@ -97,6 +97,8 @@ dependencies = [
  "module-api",
  "proto-rt",
  "rib-api",
+ "rmp-serde",
+ "serde",
  "testnet",
 ]
 
@@ -304,6 +306,8 @@ dependencies = [
  "module-api",
  "proto-rt",
  "rib-api",
+ "rmp-serde",
+ "serde",
  "testnet",
 ]
 
@@ -1263,6 +1267,8 @@ dependencies = [
  "module-api",
  "proto-rt",
  "rib-api",
+ "rmp-serde",
+ "serde",
  "testnet",
 ]
 

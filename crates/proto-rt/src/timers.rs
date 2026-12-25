@@ -1,6 +1,8 @@
+use module_api::handover::time;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Named one-shot timers.
 #[derive(Debug, Clone)]
@@ -70,9 +72,21 @@ impl<K: Clone + Ord + Hash> FromIterator<(K, Instant)> for Timers<K> {
     }
 }
 
+/// Each with its time.
+impl<K: Serialize> Serialize for Timers<K> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.queue.iter().map(|(t, k)| (k, time::to_duration(*t).as_nanos() as u64)))
+    }
+}
+impl<'a, K: Deserialize<'a> + Clone + Ord + Hash> Deserialize<'a> for Timers<K> {
+    fn deserialize<D: Deserializer<'a>>(d: D) -> Result<Self, D::Error> {
+        let v = Vec::<(K, u64)>::deserialize(d)?;
+        Ok(v.into_iter().map(|(k, t)| (k, time::from_duration(Duration::from_nanos(t)))).collect())
+    }
+}
+
 #[test]
 fn timers() {
-    use std::time::Duration;
     let t = Instant::now();
     let s = Duration::from_secs(1);
     let mut q = Timers::default();
@@ -83,6 +97,8 @@ fn timers() {
     assert_eq!(q.next(), Some(t + s * 2));
     assert_eq!(q.iter().collect::<Vec<_>>(), [(&"b", t + s * 2), (&"a", t + s * 3)]);
     assert_eq!(q.iter().map(|(k, t)| (*k, t)).collect::<Timers<_>>().queue, q.queue);
+    let json = serde_json::to_string(&q).unwrap();
+    assert_eq!(serde_json::from_str::<Timers<String>>(&json).unwrap().iter().map(|(_, t)| t).collect::<Vec<_>>(), [t + s * 2, t + s * 3]);
     assert_eq!(q.pop(t + s), None);
     assert_eq!(q.pop(t + s * 5), Some("b"));
     q.cancel(&"a");

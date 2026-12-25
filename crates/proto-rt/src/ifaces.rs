@@ -1,9 +1,10 @@
 use rib_api::{InterfaceInfo, RibEvent, VrfId, VrfInfo};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Interfaces and VRFs as last told by the RIB.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Ifaces {
     pub ifs: BTreeMap<u32, InterfaceInfo>,
     pub vrfs: BTreeMap<VrfId, VrfInfo>,

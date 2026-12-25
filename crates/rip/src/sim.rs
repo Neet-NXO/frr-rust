@@ -1,6 +1,6 @@
 //! Several routers in simulated time.
 
-use crate::config::Config;
+use crate::config::{Config, IfConf, Instance};
 use crate::engine::*;
 use crate::packet::{self, AuthMode, Rte, INFINITY, RESPONSE};
 use filter::Filters;
@@ -8,14 +8,23 @@ use module_api::config::parse;
 use module_api::CmdError;
 use proto_rt::{Ifaces, Rng};
 use rib_api::*;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+thread_local! {
+    /// Whether a new engine takes over from each old one again and again.
+    static SWITCH: Cell<bool> = const { Cell::new(false) };
+}
+
 struct Node {
     e: Engine,
     ifaces: Ifaces,
+    conf: Instance,
+    filters: Arc<Filters>,
+    ifs: BTreeMap<String, (String, IfConf)>,
     /// ifindex to link.
     links: BTreeMap<u32, usize>,
     fib: BTreeMap<Prefix, RouteAttrs>,
@@ -23,6 +32,22 @@ struct Node {
     watched: BTreeMap<IpAddr, Option<String>>,
     /// Packets to addresses of nobody here.
     strays: Vec<(Option<SocketAddr>, Vec<u8>)>,
+    stopped: bool,
+}
+
+fn state(e: &Engine) -> Vec<u8> {
+    rmp_serde::to_vec_named(e).unwrap()
+}
+
+impl Node {
+    /// One that goes on with what another one was.
+    fn successor(&self, of: &[u8]) -> Engine {
+        let mut e: Engine = rmp_serde::from_slice(of).unwrap();
+        e.rng = self.e.rng.clone();
+        e.adopt(&self.conf, &self.filters, &self.ifaces, &self.ifs, &self.joined);
+        assert!(state(&e) == of && e.out.is_empty());
+        e
+    }
 }
 
 struct Net {
@@ -32,6 +57,9 @@ struct Net {
     cut: BTreeSet<usize>,
     /// Sender, link, target, data.
     log: Vec<(usize, usize, Option<SocketAddr>, Vec<u8>)>,
+    /// The one that is being replaced, and what it gets only afterwards.
+    busy: Option<usize>,
+    kept: Vec<(SocketAddr, u32, bool, Vec<u8>)>,
 }
 
 fn ip(s: &str) -> IpAddr {
@@ -93,6 +121,8 @@ impl Net {
             nodes: vec![],
             cut: BTreeSet::new(),
             log: vec![],
+            busy: None,
+            kept: vec![],
         }
     }
 
@@ -115,11 +145,15 @@ impl Net {
         self.nodes.push(Node {
             e,
             ifaces,
+            conf: Instance::default(),
+            filters: Arc::default(),
+            ifs: BTreeMap::new(),
             links,
             fib: BTreeMap::new(),
             joined: BTreeSet::new(),
             watched: BTreeMap::new(),
             strays: vec![],
+            stopped: false,
         });
         self.conf(n, conf);
         n
@@ -138,8 +172,9 @@ impl Net {
             }
         }
         let x = &mut self.nodes[n];
-        x.e.set_config(&c.instances["default"], &Arc::new(f), self.now);
-        x.e.set_links(&x.ifaces, &c.ifs, self.now);
+        (x.conf, x.filters, x.ifs) = (c.instances.remove("default").unwrap(), Arc::new(f), c.ifs);
+        x.e.set_config(&x.conf, &x.filters, self.now);
+        x.e.set_links(&x.ifaces, &x.ifs, self.now);
         self.settle();
     }
 
@@ -147,7 +182,8 @@ impl Net {
     fn change(&mut self, n: usize, ifindex: u32, f: impl FnOnce(&mut InterfaceInfo)) {
         let x = &mut self.nodes[n];
         f(x.ifaces.ifs.get_mut(&ifindex).unwrap());
-        x.e.set_links(&x.ifaces, &BTreeMap::new(), self.now);
+        x.ifs.clear();
+        x.e.set_links(&x.ifaces, &x.ifs, self.now);
         self.settle();
     }
 
@@ -159,6 +195,20 @@ impl Net {
             .unwrap()
     }
 
+    /// Let new engines take over. Nobody notices.
+    fn replace(&mut self) {
+        for x in self.nodes.iter_mut().filter(|x| !x.stopped) {
+            let before = state(&x.e);
+            let mut e = x.successor(&before);
+            assert!(e.links == x.e.links && e.deadline() == x.e.deadline());
+            // What it finds out later is the same.
+            e.set_config(&x.conf, &x.filters, self.now);
+            e.set_links(&x.ifaces, &x.ifs, self.now);
+            assert!(state(&e) == before && e.out.is_empty(), "{:?}", e.out);
+            x.e = e;
+        }
+    }
+
     /// Have all output handled, until there is none.
     fn settle(&mut self) {
         let mut q = VecDeque::new();
@@ -167,7 +217,12 @@ impl Net {
                 x.e.flush();
                 q.extend(x.e.out.drain(..).map(|o| (n, o)));
             }
-            let Some((n, o)) = q.pop_front() else { break };
+            let Some((n, o)) = q.pop_front() else {
+                if SWITCH.get() {
+                    self.replace();
+                }
+                break;
+            };
             match o {
                 Out::Join { ifindex, on: true } => assert!(self.nodes[n].joined.insert(ifindex)),
                 Out::Join { ifindex, on: false } => assert!(self.nodes[n].joined.remove(&ifindex)),
@@ -216,6 +271,10 @@ impl Net {
                             };
                             if l == link && (x, i) != (n, ifindex) && for_it && info.oper_up {
                                 found = true;
+                                if self.busy == Some(x) {
+                                    self.kept.push((from, i, to.is_none(), data.clone()));
+                                    continue;
+                                }
                                 self.nodes[x].e.receive(
                                     from,
                                     i,
@@ -241,15 +300,19 @@ impl Net {
         while let Some(t) = self
             .nodes
             .iter()
-            .filter_map(|n| n.e.deadline())
+            .enumerate()
+            .filter(|(n, _)| self.busy != Some(*n))
+            .filter_map(|(_, n)| n.e.deadline())
             .min()
             .filter(|t| *t <= end)
         {
             steps += 1;
             assert!(steps < 100_000, "it never rests");
             self.now = self.now.max(t);
-            for n in &mut self.nodes {
-                n.e.tick(self.now);
+            for (n, x) in self.nodes.iter_mut().enumerate() {
+                if self.busy != Some(n) {
+                    x.e.tick(self.now);
+                }
             }
             self.settle();
         }
@@ -450,6 +513,7 @@ fn stop_and_clear() {
     assert_eq!(n.fib(0, "10.9.3.0/24").unwrap().0, 3);
     let now = n.now;
     n.nodes[2].e.stop(now);
+    n.nodes[2].stopped = true;
     n.settle();
     assert_eq!(n.fib(1, "10.9.3.0/24"), None);
     n.nodes.pop();
@@ -1145,4 +1209,45 @@ fn mib() {
     let [one, two] = [1, 2].map(|i| of(&o, &[3, 10, 0, i, 2]));
     assert_eq!([&one[2], &one[4], &one[5], &one[6]], [&Integer(3), &Integer(2), &Integer(2), &Integer(1)]);
     assert_eq!([&two[2], &two[4], &two[5]], [&Integer(1), &Integer(1), &Integer(3)]);
+}
+
+#[test]
+fn everything_again_with_new_engines() {
+    SWITCH.set(true);
+    let all: [fn(); 19] = [converges_and_forgets, changes_are_sent_at_once, split_horizon, stop_and_clear, several_paths, authentication, versions, redistribution, filters, rules_change, redistribution_rules_change, distances, passive_and_neighbors, bfd, strangers, queries, next_generation, displays, mib];
+    all.iter().for_each(|f| f());
+}
+
+/// Nothing happens until the new one goes on, or the old one, if the new one does not get
+/// there. What has come meanwhile is read then.
+#[test]
+fn it_takes_long() {
+    for secs in [0, 1, 10, 60] {
+        for fails in [false, true] {
+            let mut n = row(ALL);
+            n.run(60);
+            let fibs = |n: &Net| n.nodes.iter().map(|x| x.fib.clone()).collect::<Vec<_>>();
+            let before = fibs(&n);
+            n.log.clear();
+            let old = state(&n.nodes[1].e);
+            n.busy = Some(1);
+            n.run(secs);
+            n.busy = None;
+            if !fails {
+                n.nodes[1].e = n.nodes[1].successor(&old);
+            }
+            for (from, i, multicast, data) in std::mem::take(&mut n.kept) {
+                n.nodes[1].e.receive(from, i, Some(255), multicast, &data, n.now);
+            }
+            n.settle();
+            for _ in 0..200 {
+                n.run(1);
+                assert_eq!(fibs(&n), before, "{secs} {fails}");
+            }
+            // Only regular updates, and nobody is asked for anything.
+            assert!(n.log.iter().all(|l| l.3[0] == RESPONSE));
+            let sent = n.sent(1, 1);
+            assert!(!sent.is_empty() && sent.iter().all(|r| r.metric < INFINITY), "{sent:?}");
+        }
+    }
 }
