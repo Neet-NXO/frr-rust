@@ -197,6 +197,8 @@ pub struct Net {
     pause: Option<Pause>,
 }
 
+type Event = Box<dyn FnOnce(&mut Engine)>;
+
 /// A router whose old process has stopped working. The new one does not begin before the end.
 struct Pause {
     r: usize,
@@ -204,7 +206,7 @@ struct Pause {
     /// For the new process, unless it fails.
     state: Option<Vec<u8>>,
     /// What waits in the sockets.
-    later: Vec<Box<dyn FnOnce(&mut Engine)>>,
+    later: Vec<Event>,
 }
 
 /// When, by whom, and what.
@@ -875,6 +877,49 @@ fn member_of_a_known_source() {
     n.stream(1, s, g, 2).iter().for_each(|x| expect(x, &[2, 3, 4, 5]));
     let x = n.r[2].e.find(s, g).unwrap();
     assert!(x.e.joined && x.spt && n.r[2].k.borrow().mfc[&(s, g)].oifs & bit(REG_VIF) == 0);
+}
+
+/// Somebody has joined the source before it sends. Its router tells the RP, or other RPs if it is
+/// one, with the first packet.
+#[test]
+fn a_source_that_was_joined_before() {
+    for place in 0..4 {
+        let mut n = Net::new(&[&[1, 2, 5], &[2, 3], &[3, 4]], |e| if place < 3 { rp(place)(e) });
+        if place == 3 {
+            for (r, x) in n.r.iter_mut().enumerate() {
+                rp(r)(&mut x.e);
+                x.e.rps_changed();
+            }
+            msdp_peers(&mut n, 0, &[(2, 1)]);
+            msdp_peers(&mut n, 1, &[(2, 0), (3, 2)]);
+            msdp_peers(&mut n, 2, &[(3, 1)]);
+            n.run(80_000);
+        }
+        n.run(10_000);
+        let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+        n.members(4, g, Member::Include);
+        n.report(5, 200, RecordType::Allow, g, &[s]);
+        n.run(5000);
+        let got = n.stream(1, s, g, 100);
+        smooth(&got, 4);
+        smooth(&got, 5);
+        expect(&got[10], &[2, 3, 4, 5]);
+    }
+}
+
+/// The router that is to register the source gets the group on the same link from the RP. The
+/// kernel forwards the first packet without a word, but it makes the last router join.
+#[test]
+fn a_source_on_the_way_to_the_rp() {
+    let mut n = Net::new(&[&[1, 2], &[1, 3], &[2, 4], &[3, 5]], rp(2));
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.members(4, g, Member::Include);
+    n.members(5, g, Member::Include);
+    n.run(5000);
+    let got = n.stream(1, s, g, 100);
+    smooth(&got[1..], 4);
+    smooth(&got, 5);
 }
 
 /// Source and member are at the same router. When the source stops, the RP remembers it for

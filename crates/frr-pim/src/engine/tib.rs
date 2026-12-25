@@ -619,6 +619,8 @@ impl Engine {
 
         let from_s = x.spt || kind != Kind::Asm || rp.is_none() || rpf.connected && kat;
         let iif = if from_s { rpf.vif } else if me { Some(REG_VIF) } else { rp_rpf.vif };
+        // Somebody can join a source of ours before it sends. Its first packet makes us register it.
+        let ask = ask || from_s && kind == Kind::Asm && rpf.connected && rpf.set() & dr != 0;
         let mut oifs = if from_s { x.olist } else { x.olist_rpt };
         if let Some(i) = iif {
             oifs &= !bit(i);
@@ -913,12 +915,14 @@ impl Engine {
         if !self.routable(s, g) {
             return;
         }
-        if self.find(s, g).is_some_and(|x| x.reg == Reg::Join) {
-            self.send_register(s, g, packet);
-        } else if self.wants_spt(s, g) {
+        let registers = |e: &Engine| e.find(s, g).is_some_and(|x| x.reg == Reg::Join);
+        if !registers(self) && (self.wants_spt(s, g) || self.find(s, g).is_some_and(|x| x.rpf.connected)) {
             let life = self.conf.keep_alive as Ms * 1000;
             self.keep_alive(s, g, life);
             self.settle();
+        }
+        if registers(self) {
+            self.send_register(s, g, packet);
         }
     }
 }

@@ -406,10 +406,13 @@ struct Reason {
 /// Interfaces of an entry in the kernel, without the incoming one.
 fn outgoing(v: &View, i: &Item) -> Vec<Reason> {
     let Some((iif, oifs)) = i.e.mfc else { return vec![] };
-    vifs(oifs & !bit(iif)).map(|vif| {
+    let registers = i.sg.is_some_and(|x| x.reg == Reg::Join);
+    // To the last hop router members are the reason to look at packets from the RP. If there are
+    // none, or this is the RP, it only waits for the first packet of a source.
+    let waits = !registers && (i.group.rp_is_me || i.group.star.as_ref().is_none_or(|s| s.include & !s.lost == 0));
+    vifs(oifs & !bit(iif) & !if waits { bit(REG_VIF) } else { 0 }).map(|vif| {
         let b = bit(vif);
-        // To the last hop router members are the reason to look at packets from the RP.
-        let last_hop = vif == REG_VIF && i.sg.is_none_or(|x| x.reg != Reg::Join);
+        let last_hop = vif == REG_VIF && !registers;
         let pim = i.e.join_set() & b != 0 || vif == REG_VIF && !last_hop || i.group.kind == Kind::Dense;
         let vxlan = i.group.star.as_ref().is_some_and(|s| s.e.include & b != 0) && v.e.vxlan.values().any(|t| t.oif == Some(vif));
         let member = (i.e.include & b != 0 || last_hop) && !vxlan;
