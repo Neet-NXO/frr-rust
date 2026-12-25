@@ -514,7 +514,7 @@ fn run<P: Protocol>(p: &mut P, rx: Receiver<Msg<P::Input>>, waker: &Wake, mut mo
                             return None;
                         }
                         Msg::Sync(tx) => {
-                            let n = syncs.len() as u64 + 1;
+                            let n = syncs.keys().max().unwrap_or(&0) + 1;
                             // Otherwise dropped, which is an answer too.
                             if p.rib_client().is_some_and(|r| r.sync(n).is_ok()) {
                                 syncs.insert(n, tx);
