@@ -260,8 +260,8 @@ fn with_bfd() {
     let downs = || hosts.each_ref().map(|h| h.show("show bfd peers counters").lines().filter(|l| l.contains("Session down events")).map(|l| l.trim().to_string()).collect::<Vec<_>>());
     let before = downs();
     assert_eq!(before[1], ["Session down events: 0"; 2]);
-    for h in [&hosts[1], &hosts[0], &hosts[2], &hosts[1]] {
-        h.replace(&Isis);
+    for (h, m) in [(1, &Isis as &dyn Module), (0, &Isis), (1, &bfd::MODULE), (2, &Isis), (1, &Isis), (0, &bfd::MODULE)].map(|(i, m)| (&hosts[i], m)) {
+        h.replace(m);
         pause(1200);
         assert_eq!((downs(), up(h)), (before.clone(), if std::ptr::eq(h, &hosts[1]) { 2 } else { 1 }));
     }
