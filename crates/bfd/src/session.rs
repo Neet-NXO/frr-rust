@@ -1,17 +1,22 @@
 //! One session: the state machine and timing rules of RFC 5880, section 6, and
 //! the S-BFD initiator of RFC 7880, section 7.3. Knows nothing of sockets.
+//!
+//! What a session consists of is also what a new process gets from the old one, by the names
+//! of the fields. So fields may be added, with `#[serde(default)]`, but not be renamed or
+//! mean something else.
 
 use serde::{Deserialize, Serialize};
 use crate::packet::*;
 use bfd_api::{Diag, SessionState};
 use filter::{unix_time, Algo, Filters, Key};
+use module_api::handover::{maybe_time, time};
 use proto_rt::Rng;
 use std::time::{Duration, Instant};
 
 /// Interval while the session is not up (6.8.3).
 const SLOW: u32 = 1_000_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// Two routers talking to each other.
     Async,
@@ -22,7 +27,7 @@ pub enum Mode {
 }
 
 /// Settings in effect. Times are in microseconds.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Params {
     pub mult: u8,
     pub min_tx: u32,
@@ -62,7 +67,7 @@ impl Default for Params {
 }
 
 /// What the neighbor said last.
-#[derive(Clone, Copy, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
 pub struct Remote {
     pub discr: u32,
     pub state: SessionState,
@@ -76,7 +81,8 @@ pub struct Remote {
     pub heard: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default)]
+#[serde(default)]
 pub struct Stats {
     pub rx: u64,
     pub tx: u64,
@@ -94,7 +100,7 @@ pub struct Stats {
     pub auth_seq: u64,
 }
 
-/// What a new process needs to go on with a session that is up.
+/// What a new process needs to go on with a session that is up, if there is no old one any more.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Saved {
     pub discr: u32,
@@ -109,8 +115,9 @@ pub struct Saved {
     pub used_tx: u32,
     pub used_rx: u32,
     pub polling: bool,
-    /// Since when it is up, by the system's monotonic clock in nanoseconds.
-    pub since: u64,
+    /// Since when it is up.
+    #[serde(with = "time")]
+    pub since: Instant,
     pub seq_tx: u32,
     pub how: Digest,
 }
@@ -126,15 +133,17 @@ pub enum Out {
     Echo,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default)]
 struct AuthSeq {
     tx: u32,
     /// Last accepted number, if known.
     rx: Option<u32>,
-    /// As the neighbor does it.
     how: Digest,
+    /// The neighbor does it like that.
+    sure: bool,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Session {
     pub discr: u32,
     pub mode: Mode,
@@ -144,24 +153,34 @@ pub struct Session {
     pub remote: Remote,
     pub stats: Stats,
     /// Since when the session is up, or else down.
+    #[serde(with = "maybe_time")]
     pub since: Option<Instant>,
     /// What we tell the neighbor; differs from `p` only until a poll sequence
     /// ends.
     used_tx: u32,
     used_rx: u32,
     polling: bool,
+    #[serde(with = "maybe_time")]
     last_tx: Option<Instant>,
+    #[serde(with = "maybe_time")]
     last_rx: Option<Instant>,
     /// Jittered interval, measured from `last_tx`.
     gap: Duration,
     /// Echo packets can be sent: the neighbor's MAC address is known.
     echo_ready: bool,
     pub echo_active: bool,
+    #[serde(with = "maybe_time")]
     echo_last_tx: Option<Instant>,
+    #[serde(with = "maybe_time")]
     echo_last_rx: Option<Instant>,
     echo_gap: Duration,
     rtt: std::collections::VecDeque<u32>,
     seq: AuthSeq,
+    /// From here on two processes may send for the session, one after the other, and
+    /// neither knows what the other has sent: see [`Session::numbered`].
+    #[serde(with = "maybe_time")]
+    shared: Option<Instant>,
+    #[serde(skip, default = "Rng::from_system")]
     rng: Rng,
 }
 
@@ -192,8 +211,7 @@ impl Session {
         let (used_tx, used_rx) = (p.min_tx.max(SLOW), p.min_rx);
         let seq = AuthSeq {
             tx: rng.u64() as u32 >> 1,
-            rx: None,
-            how: Digest::default(),
+            ..Default::default()
         };
         let remote = if let Mode::SbfdInit(d) = mode {
             Remote { discr: d, ..NOBODY }
@@ -222,12 +240,12 @@ impl Session {
             echo_gap: Duration::ZERO,
             rtt: Default::default(),
             seq,
+            shared: None,
             rng,
         }
     }
 
-    /// `clock`: the system's monotonic clock at `start`, any point in time.
-    pub fn save(&self, start: Instant, clock: u64) -> Option<Saved> {
+    pub fn save(&self) -> Option<Saved> {
         let since = self.since.filter(|_| self.state == SessionState::Up)?;
         let r = &self.remote;
         Some(Saved {
@@ -243,8 +261,7 @@ impl Session {
             used_tx: self.used_tx,
             used_rx: self.used_rx,
             polling: self.polling,
-            since: (clock + (since.saturating_duration_since(start)).as_nanos() as u64)
-                .saturating_sub(start.saturating_duration_since(since).as_nanos() as u64),
+            since,
             seq_tx: self.seq.tx,
             how: self.seq.how,
         })
@@ -252,18 +269,13 @@ impl Session {
 
     /// Go on with a session of an earlier process. This one is new and
     /// configured. The neighbor gets a full detection time to be heard.
-    pub fn resume(&mut self, o: &Saved, now: Instant, start: Instant, clock: u64) {
+    pub fn resume(&mut self, o: &Saved, now: Instant) {
         if self.state == SessionState::AdminDown {
             return;
         }
         self.state = SessionState::Up;
         self.diag = Diag::None;
-        self.since = Some(
-            (start + Duration::from_nanos(o.since.saturating_sub(clock)))
-                .checked_sub(Duration::from_nanos(clock.saturating_sub(o.since)))
-                .unwrap_or(now)
-                .min(now),
-        );
+        self.since = Some(o.since.min(now));
         self.remote = Remote {
             discr: o.remote_discr,
             state: SessionState::Up,
@@ -281,12 +293,43 @@ impl Session {
             tx: o.seq_tx,
             rx: None,
             how: o.how,
+            sure: true,
         };
         self.last_rx = Some(now);
         self.last_tx = None;
+        // With echo at once, the neighbor need not agree to quick control packets first.
+        self.echo_active = self.wants_echo();
         // The configuration may be another one than before.
         self.renegotiate();
-        self.adjust_echo(now);
+    }
+
+    /// Another process may take over from here. This one goes on with [`Session::send`] alone.
+    pub fn share(&mut self, now: Instant) {
+        self.shared = Some(now);
+    }
+
+    /// There is only this process now. What has arrived meanwhile is about to be looked at, so
+    /// the neighbor gets a full detection time from here. It has not heard of us for nobody
+    /// knows how long, so everything is due.
+    pub fn go_on(&mut self, now: Instant) {
+        // A little later, as the clocks of the two are not read at the same time.
+        self.seq.tx = self.numbered(now + Duration::from_micros(50));
+        self.shared = None;
+        self.last_rx = self.last_rx.map(|_| now);
+        self.echo_last_rx = self.echo_last_rx.map(|_| now);
+        (self.last_tx, self.echo_last_tx) = (None, None);
+    }
+
+    /// The last sequence number that can be in use at this time. The numbers of what is sent
+    /// after [`Session::share`] follow from the time: they grow with every packet, as there is
+    /// never less than this between two, and only by one or two, as a neighbor accepts no more
+    /// than three times the multiplier (6.7.3).
+    fn numbered(&self, now: Instant) -> u32 {
+        self.shared.map_or(self.seq.tx, |t| {
+            let least = self.interval() as u128 * 75 / 100;
+            let n = now.saturating_duration_since(t).as_micros() / least.max(1);
+            self.seq.tx.wrapping_add(1 + n as u32)
+        })
     }
 
     pub fn configure(&mut self, p: Params, now: Instant, out: &mut Vec<Out>) {
@@ -295,7 +338,7 @@ impl Session {
         }
         let old = std::mem::replace(&mut self.p, p);
         if self.p.key_chain != old.key_chain || self.p.meticulous != old.meticulous {
-            self.seq.rx = None;
+            (self.seq.rx, self.seq.sure) = (None, false);
         }
         if self.p.shutdown != old.shutdown {
             if self.p.shutdown {
@@ -432,17 +475,14 @@ impl Session {
 
     /// When to call [`Session::tick`].
     pub fn deadline(&self, now: Instant) -> Option<Instant> {
-        [
-            self.sends()
-                .then(|| self.last_tx.map_or(now, |t| t + self.gap)),
-            self.detect_at(),
-            self.echo_active
-                .then(|| self.echo_last_tx.map_or(now, |t| t + self.echo_gap)),
-            self.echo_detect_at(),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        [self.send_at(now), self.detect_at(), self.echo_detect_at()].into_iter().flatten().min()
+    }
+
+    /// When to call [`Session::send`].
+    pub fn send_at(&self, now: Instant) -> Option<Instant> {
+        let control = self.sends().then(|| self.last_tx.map_or(now, |t| t + self.gap));
+        let echo = self.echo_active.then(|| self.echo_last_tx.map_or(now, |t| t + self.echo_gap));
+        control.into_iter().chain(echo).min()
     }
 
     fn detect_at(&self) -> Option<Instant> {
@@ -464,6 +504,11 @@ impl Session {
         if self.echo_detect_at().is_some_and(|t| t <= now) && self.state == SessionState::Up {
             self.go(SessionState::Down, Diag::EchoFailed, now);
         }
+        self.send(now, keys, out);
+    }
+
+    /// Only what is due to be sent. The state stays as it is.
+    pub fn send(&mut self, now: Instant, keys: &Filters, out: &mut Vec<Out>) {
         if self.sends() && self.last_tx.is_none_or(|t| t + self.gap <= now) {
             self.transmit(0, now, keys, out);
         }
@@ -480,7 +525,7 @@ impl Session {
     /// The neighbor has been silent for the detection time (6.8.1: RemoteDiscr).
     fn forget(&mut self) {
         self.last_rx = None;
-        self.seq.rx = None;
+        (self.seq.rx, self.seq.sure) = (None, false);
         if self.mode == Mode::Async {
             self.remote = Remote {
                 diag: self.remote.diag,
@@ -559,19 +604,18 @@ impl Session {
                     self.gap = Duration::from_secs(1);
                     return;
                 };
-                self.seq.tx = self.seq.tx.wrapping_add(1);
-                p.write_signed(
-                    self.auth_type(k),
-                    k.id as u8,
-                    &k.secret,
-                    self.seq.tx,
-                    self.seq.how,
-                )
+                let seq = if self.shared.is_some() {
+                    self.numbered(now)
+                } else {
+                    self.seq.tx = self.seq.tx.wrapping_add(1);
+                    self.seq.tx
+                };
+                p.write_signed(self.auth_type(k), k.id as u8, &k.secret, seq, self.seq.how)
             }
         };
         // How the peer calculates digests shows in its packets. Before the first one, both
         // ways take turns, as FRR waits for its own if it is passive.
-        if self.seq.rx.is_none() {
+        if !self.seq.sure {
             self.seq.how = self.seq.how.other();
         }
         self.stats.tx += 1;
@@ -620,7 +664,7 @@ impl Session {
                         return false;
                     }
                 }
-                (self.seq.rx, self.seq.how) = (Some(s), how);
+                (self.seq.rx, self.seq.how, self.seq.sure) = (Some(s), how, true);
                 return true;
             }
         }
@@ -709,12 +753,13 @@ impl Session {
         }
     }
 
-    /// An echo packet of ours came back.
-    pub fn echo_returned(&mut self, rtt: Duration, now: Instant) {
+    /// An echo packet of ours came back. `rtt`: if known.
+    pub fn echo_returned(&mut self, rtt: Option<Duration>, now: Instant) {
         self.stats.echo_rx += 1;
         if self.echo_active {
             self.echo_last_rx = Some(now);
         }
+        let Some(rtt) = rtt else { return };
         if self.rtt.len() == 8 {
             self.rtt.pop_front();
         }
@@ -741,13 +786,17 @@ impl Session {
     }
 
     /// Echo runs while the session is up and the neighbor is willing (6.4, 6.8.8).
-    fn adjust_echo(&mut self, _now: Instant) {
-        let want = self.mode == Mode::Async
+    fn wants_echo(&self) -> bool {
+        self.mode == Mode::Async
             && self.p.echo
             && self.echo_ready
             && self.state == SessionState::Up
             && self.remote.state == SessionState::Up
-            && self.remote.min_echo_rx != 0;
+            && self.remote.min_echo_rx != 0
+    }
+
+    fn adjust_echo(&mut self, _now: Instant) {
+        let want = self.wants_echo();
         if want != self.echo_active {
             self.stop_echo();
             self.echo_active = want;
@@ -791,6 +840,22 @@ mod tests {
         cut: bool,
         sent: [u64; 2],
         finals: u32,
+        /// New processes that wait until the old ones have ended.
+        next: [Option<Session>; 2],
+    }
+
+    thread_local! {
+        /// Whether another process goes on after every step.
+        static EVERY_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// As another process gets it. Random numbers go on, so that tests can be repeated.
+    fn passed_on(s: &mut Session) -> Session {
+        let b = rmp_serde::to_vec_named(s).unwrap();
+        let mut new: Session = rmp_serde::from_slice(&b).unwrap();
+        assert_eq!(rmp_serde::to_vec_named(&new).unwrap(), b);
+        std::mem::swap(&mut new.rng, &mut s.rng);
+        new
     }
 
     impl Net {
@@ -812,6 +877,7 @@ mod tests {
                 cut: false,
                 sent: [0; 2],
                 finals: 0,
+                next: [None, None],
             }
         }
         fn put(&mut self, from: usize, out: Vec<Out>) {
@@ -824,7 +890,7 @@ mod tests {
                             .push((self.now + Duration::from_millis(1), 1 - from, b));
                     }
                     Out::Echo if !self.cut => {
-                        self.s[from].echo_returned(Duration::from_millis(2), self.now)
+                        self.s[from].echo_returned(Some(Duration::from_millis(2)), self.now)
                     }
                     Out::Echo => {}
                 }
@@ -835,9 +901,16 @@ mod tests {
             let start = self.now;
             let end = start + Duration::from_millis(ms);
             while !stop(self) {
+                if EVERY_STEP.get() {
+                    for i in 0..2 {
+                        self.s[i] = passed_on(&mut self.s[i]);
+                    }
+                }
+                let held = [0, 1].map(|i| self.next[i].is_some());
+                let due = |i: usize| if held[i] { self.s[i].send_at(self.now) } else { self.s[i].deadline(self.now) };
                 let t = (0..2)
-                    .filter_map(|i| self.s[i].deadline(self.now))
-                    .chain(self.wire.iter().map(|w| w.0))
+                    .filter_map(due)
+                    .chain(self.wire.iter().filter(|w| !held[w.1]).map(|w| w.0))
                     .min();
                 let Some(t) = t.filter(|t| *t <= end) else {
                     self.now = end;
@@ -846,12 +919,16 @@ mod tests {
                 self.now = self.now.max(t);
                 for i in 0..2 {
                     let mut out = vec![];
-                    self.s[i].tick(self.now, &self.keys, &mut out);
+                    if held[i] {
+                        self.s[i].send(self.now, &self.keys, &mut out);
+                    } else {
+                        self.s[i].tick(self.now, &self.keys, &mut out);
+                    }
                     self.put(i, out);
                 }
                 let (due, rest) = std::mem::take(&mut self.wire)
                     .into_iter()
-                    .partition(|w| w.0 <= self.now);
+                    .partition(|w| w.0 <= self.now && !held[w.1]);
                 self.wire = rest;
                 let due: Vec<(Instant, usize, Vec<u8>)> = due;
                 for (_, to, b) in due {
@@ -864,6 +941,18 @@ mod tests {
                 }
             }
             (self.now - start).as_millis() as u64
+        }
+        /// Another process goes on with one of them, or the old one if that `fails`. For `ms`
+        /// both have it: the old one only sends, and what arrives waits.
+        fn hand_over(&mut self, i: usize, ms: u64, fails: bool) {
+            self.s[i].share(self.now);
+            self.next[i] = Some(passed_on(&mut self.s[i]));
+            self.run(ms, |_| false);
+            let next = self.next[i].take().unwrap();
+            if !fails {
+                self.s[i] = next;
+            }
+            self.s[i].go_on(self.now);
         }
         fn states(&self) -> [SessionState; 2] {
             [self.s[0].state, self.s[1].state]
@@ -954,7 +1043,7 @@ mod tests {
 
     /// One end is started again and hears nothing meanwhile.
     fn restart(n: &mut Net, ms: u64, p: Params) {
-        let saved = n.s[0].save(n.now, 5_000_000_000).unwrap();
+        let saved = n.s[0].save().unwrap();
         let mut s = Session::new(saved.discr, Mode::Async, Params::default(), Rng::new(9));
         // Silent, but its counterpart goes on.
         n.s[0].p.passive = true;
@@ -968,7 +1057,7 @@ mod tests {
         }
         n.wire.retain(|w| w.1 == 1);
         s.configure(p, n.now, &mut vec![]);
-        s.resume(&saved, n.now, n.now, 5_000_000_000 + ms * 1_000_000);
+        s.resume(&saved, n.now);
         s.set_echo_ready(true, n.now);
         n.s[0] = s;
     }
@@ -1164,6 +1253,79 @@ mod tests {
         n.cut = false;
         n.up();
         assert!(n.s[0].echo_active);
+    }
+
+    #[test]
+    fn scenarios_in_many_processes() {
+        EVERY_STEP.set(true);
+        for f in [
+            up_then_cut,
+            one_way_failure_is_signaled,
+            shutdown_and_back,
+            restart_unnoticed,
+            restart_with_other_parameters,
+            restart_that_takes_too_long,
+            passive_waits,
+            timers_change_without_flapping,
+            authentication,
+            echo_detects_failure,
+        ] {
+            f();
+        }
+        EVERY_STEP.set(false);
+    }
+
+    /// Whenever another process takes over and however long that takes: the neighbor sees
+    /// nothing of it, not even one that expects every single packet.
+    #[test]
+    fn handed_over() {
+        let signed = |meticulous| Params { key_chain: Some("k".into()), meticulous, ..fast(50, 3) };
+        let echo = Params { echo: true, ..fast(50, 3) };
+        let passive = Params { passive: true, ..fast(50, 3) };
+        let single = Params { meticulous: true, key_chain: Some("k".into()), ..fast(50, 1) };
+        for p in [fast(10, 3), signed(false), signed(true), echo, passive, single] {
+            for (at, ms) in (0..60).step_by(7).flat_map(|at| [0, 1, 40, 400, 2000].map(|ms| (at, ms))) {
+                let mut n = Net::new(p.clone(), Params { passive: false, ..p.clone() });
+                n.up();
+                n.run(at, |_| false);
+                let (since, finals) = ([0, 1].map(|i| n.s[i].since), n.finals);
+                for (i, fails) in [(0, false), (0, true), (1, false), (0, false), (0, false)] {
+                    let tx = n.s[i].stats.tx;
+                    n.hand_over(i, ms, fails);
+                    assert_eq!((n.states(), n.s[i].echo_active), ([Up, Up], p.echo));
+                    n.run(at * 5, |n| n.states() != [Up, Up]);
+                    assert!(n.s[i].stats.tx > tx || at * 5 < 50);
+                }
+                n.run(3000, |n| n.states() != [Up, Up]);
+                assert_eq!((n.states(), [0, 1].map(|i| n.s[i].since)), ([Up, Up], since), "{p:?} {at} {ms}");
+                // No question either.
+                assert_eq!(n.finals, finals);
+                for s in &n.s {
+                    let c = &s.stats;
+                    assert_eq!((c.ups, c.downs, c.rx_bad, c.auth_fail, c.auth_seq), (1, 0, 0, 0, 0), "{p:?} {at} {ms}");
+                }
+                // One that fails meanwhile is noticed as always, from when the new one begins.
+                n.cut = true;
+                n.hand_over(0, 10, false);
+                let t = n.s[0].detection_time().as_millis() as u64;
+                assert!(n.run(t + 1, |n| n.s[0].state == Down) <= t);
+            }
+        }
+    }
+
+    #[test]
+    fn handed_over_during_a_poll() {
+        for (ms, i) in (0..60).flat_map(|ms| [(ms, 0), (ms, 1)]) {
+            let mut n = Net::new(fast(50, 3), fast(50, 3));
+            n.up();
+            let t = n.now;
+            n.s[0].configure(fast(20, 3), t, &mut vec![]);
+            n.run(ms, |_| false);
+            n.hand_over(i, 30, false);
+            n.run(3000, |n| n.states() != [Up, Up]);
+            assert_eq!((n.states(), n.s[0].stats.downs + n.s[1].stats.downs), ([Up, Up], 0));
+            assert!(!n.s[0].polling && n.s[0].used_tx == 20_000 && n.s[1].remote.min_rx == 20_000);
+        }
     }
 
     #[test]

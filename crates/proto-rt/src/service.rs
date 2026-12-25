@@ -2,7 +2,7 @@ use crate::mib::{Objects, Snapshot};
 use module_api::handover::{In, Out};
 use module_api::{CmdError, Command, ConfigLine, Context, Demand, Instance, Module, Need, Stop, Subscription};
 use rib_api::{EventSink, RibClient, RibEvent};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::marker::PhantomData;
 use std::os::fd::RawFd;
@@ -85,10 +85,15 @@ pub trait Protocol: Sized + 'static {
     /// Say goodbye to neighbors. Dropped afterwards.
     fn stop(&mut self, _why: Stop, _now: Instant) {}
 
+    /// See [`Module::survives_rib`].
+    const SURVIVES_RIB: bool = false;
+
     /// See [`Module::handover_format`].
     const HANDOVER: u32 = 0;
     /// See [`Module::handover_limit`].
     const HANDOVER_LIMIT: Duration = Duration::from_secs(5);
+    /// Others can need it without a line of configuration: a successor starts even so.
+    const SERVES: bool = false;
     /// The connection to the RIB, if there is one. A successor waits until the RIB has said
     /// everything that it has asked for with `subscribe` before the old one is stopped.
     fn rib_client(&self) -> Option<&dyn RibClient> {
@@ -314,7 +319,7 @@ impl<P: Protocol> Instance for Lazy<P> {
     }
     fn loaded(&self, all: bool) {
         if all && self.waits.load(Ordering::Acquire) {
-            if let Some(h) = self.running() {
+            if let Some(h) = self.running().or_else(|| P::SERVES.then(|| self.handle().ok())?) {
                 let (tx, rx) = channel();
                 h.post(Msg::Sync(tx));
                 if rx.recv_timeout(SYNC).is_err() {
@@ -427,6 +432,9 @@ impl<P: Protocol> Module for ProtoModule<P> {
         }
         Ok(l)
     }
+    fn survives_rib(&self) -> bool {
+        P::SURVIVES_RIB
+    }
     fn handover_format(&self) -> u32 {
         P::HANDOVER
     }
@@ -481,7 +489,7 @@ fn run<P: Protocol>(p: &mut P, rx: Receiver<Msg<P::Input>>, waker: &Wake, mut mo
                 let mut left = 4096;
                 while let Ok(m) = rx.try_recv() {
                     match m {
-                        Msg::Rib(RibEvent::Synced(n)) => drop(syncs.remove(&n).map(|tx| tx.send(()))),
+                        Msg::Rib(RibEvent::Synced(n)) if syncs.contains_key(&n) => drop(syncs.remove(&n).map(|tx| tx.send(()))),
                         m @ (Msg::Rib(_) | Msg::Input(_)) if matches!(mode, Mode::Held | Mode::Adopted) => later.push_back(m),
                         Msg::Rib(e) => p.rib(e, now),
                         Msg::Input(i) => p.input(i, now),
@@ -576,10 +584,12 @@ fn catch_up<P: Protocol>(p: &mut P, later: &mut Later<P>) {
     }
     let end = Instant::now() + Duration::from_millis(500);
     let mut watches = vec![];
+    // Only until each has been empty once: on busy ones there is always something new.
+    let mut empty = HashSet::new();
     loop {
         watches.clear();
         p.watches(&mut watches);
-        watches.retain(|w| !w.write);
+        watches.retain(|w| !w.write && !empty.contains(&w.token));
         let mut fds: Vec<sys::pollfd> = watches.iter().map(|w| sys::watch(&w.fd, false)).collect();
         let now = Instant::now();
         if now > end || sys::poll(&mut fds, Some(Duration::ZERO)) == 0 {
@@ -588,6 +598,8 @@ fn catch_up<P: Protocol>(p: &mut P, later: &mut Later<P>) {
         for (f, w) in fds.iter().zip(&watches) {
             if f.revents != 0 {
                 p.ready(w.token, now);
+            } else {
+                empty.insert(w.token);
             }
         }
     }

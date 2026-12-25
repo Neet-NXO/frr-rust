@@ -117,7 +117,7 @@ dependencies = [
  "module-api",
  "proto-rt",
  "rib-api",
- "rustix",
+ "rmp-serde",
  "serde",
  "serde_json",
  "testnet",

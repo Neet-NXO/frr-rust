@@ -12,16 +12,21 @@ use filter::Filters;
 use module_api::{
     debug, info, warn, CmdError, Command, ConfigLine, Context, Section, Stop, Subscription,
 };
+use proto_rt::sock::setopt;
 use proto_rt::ifaces::{ipv4_of, ipv6_of, is_link_local, link_local_of};
+use module_api::handover::{In, Out as ToNext};
 use proto_rt::{cli, Handle, Ifaces, Lazy, Protocol, Rng, SendOpt, Sock, Timers, Watch};
 use rib_api::{Mac, Prefix, Proto, RibClient, RibEvent, VrfId};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+
+mod handover;
 
 pub const SBFD_PORT: u16 = 7784;
 const SINGLE_HOP_PORT: u16 = 3784;
@@ -31,12 +36,19 @@ const BURST: usize = 256;
 /// After a restart, how long the configuration, the clients and the interfaces
 /// have to come back until a session of before is taken for gone.
 const RETURN: Duration = Duration::from_secs(10);
+/// How long clients of the previous process have to ask for their sessions again. It is
+/// done in no time, unless one is replaced itself just then.
+const CLIENTS_RETURN: Duration = Duration::from_secs(60);
+/// Marks the numbers of those clients of the previous process.
+const BEFORE: u64 = 1 << 63;
 
 pub enum Input {
     Connect(u64, String, EventSink),
     Disconnect(u64),
     Register(u64, SessionKey, SessionParams),
     Deregister(u64, SessionKey),
+    /// The connection to a RIB that has come back.
+    Rib(Arc<dyn RibClient>),
 }
 
 /// What other modules get to see. Starts the BFD thread when first used.
@@ -93,8 +105,15 @@ impl Drop for Client {
 
 struct User {
     name: String,
-    sink: EventSink,
-    sessions: BTreeMap<SessionKey, SessionParams>,
+    /// `None`: a client of the previous process that has not come back yet.
+    sink: Option<EventSink>,
+    sessions: BTreeMap<SessionKey, Asked>,
+}
+
+/// What a client asked for, and what it was told last.
+struct Asked {
+    params: SessionParams,
+    told: SessionState,
 }
 
 /// Sends echo packets and sees them come back, past the IP stack, which would
@@ -125,16 +144,30 @@ pub struct Entry {
     told: SessionState,
     /// To go on with as soon as the interface is known.
     resume: Option<Record>,
+    /// It was up when the previous process died: if it is not any more, clients have to hear of
+    /// that when they come back. Who they were is not known; these have come back since.
+    was_up: Option<BTreeSet<String>>,
     /// What the store has. Key and port change only in [`Manager::refresh`].
-    saved: Option<Saved>,
+    saved: Option<(Saved, Option<Mac>)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u16)]
 enum Port {
-    Single,
-    Multi,
-    Echo,
-    Sbfd,
+    Single = SINGLE_HOP_PORT,
+    Multi = MULTIHOP_PORT,
+    Echo = ECHO_PORT,
+    Sbfd = SBFD_PORT,
+}
+
+/// Whether this process has the sockets.
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    /// Not yet: the old one does.
+    Waits,
+    Works,
+    /// The next one has them too. This one only goes on sending.
+    Held,
 }
 
 enum Token {
@@ -159,17 +192,26 @@ pub struct Manager {
     rng: Rng,
     /// Interfaces or the configuration changed.
     dirty: bool,
+    phase: Phase,
+    /// Echo packets carry the time since then.
     start: Instant,
-    /// The system's monotonic clock at `start`.
-    clock: u64,
+    /// Those of before have waited for this process to begin.
+    begun: Instant,
     store: Option<Store>,
+    state_file: PathBuf,
     /// Sessions of the previous process that nobody has asked for yet.
     before: Vec<Record>,
     before_until: Option<Instant>,
     /// What clients asked for that belongs to a configured peer of the previous
     /// process, until the configuration is there.
     waiting: Vec<(u64, SessionKey)>,
-    _rib: Arc<dyn RibClient>,
+    /// Until when clients of the previous process can come back.
+    clients_until: Option<Instant>,
+    rib: Arc<dyn RibClient>,
+    /// What a RIB that has come back says, until it answers to the number.
+    news: Option<(u64, Ifaces)>,
+    /// Connects to the next RIB, elsewhere, and sends [`Input::Rib`].
+    reconnect: Box<dyn Fn(Weak<dyn RibClient>)>,
 }
 
 /// May two keys mean the same session? Unspecified parts match anything.
@@ -181,17 +223,11 @@ fn compatible(a: &SessionKey, b: &SessionKey) -> bool {
         && (a.ifindex == 0 || b.ifindex == 0 || a.ifindex == b.ifindex)
 }
 
-/// Finds a configured peer again. The program is the same after a restart.
-fn hash(p: &PeerKey) -> u64 {
+/// How the first version of the store denoted a configured peer.
+pub fn hash(p: &PeerKey) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     p.hash(&mut h);
     h.finish()
-}
-
-/// The system's monotonic clock in nanoseconds, the same for all processes.
-fn clock() -> u64 {
-    let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
 /// The state as clients see it.
@@ -277,7 +313,8 @@ fn moved(old: &SessionKey, new: &SessionKey) -> bool {
 }
 
 impl Manager {
-    fn assemble(rib: Arc<dyn RibClient>, store: Option<Store>, before: Vec<Record>) -> Manager {
+    fn assemble(rib: Arc<dyn RibClient>, before: Vec<Record>) -> Manager {
+        let now = Instant::now();
         Manager {
             conf: Config::default(),
             keys: Filters::default(),
@@ -292,13 +329,32 @@ impl Manager {
             raw6: None,
             rng: Rng::from_system(),
             dirty: false,
-            start: Instant::now(),
-            clock: clock(),
-            store,
-            before_until: (!before.is_empty()).then(|| Instant::now() + RETURN),
+            phase: Phase::Works,
+            start: now,
+            begun: now,
+            store: None,
+            state_file: PathBuf::new(),
+            before_until: (!before.is_empty()).then(|| now + RETURN),
+            clients_until: (!before.is_empty()).then(|| now + CLIENTS_RETURN),
             before,
             waiting: vec![],
-            _rib: rib,
+            rib,
+            news: None,
+            reconnect: Box::new(|_| {}),
+        }
+    }
+
+    /// What the previous process has left, if `resume`.
+    fn open_store(&mut self, resume: bool) -> Vec<Record> {
+        match Store::open(&self.state_file, resume) {
+            Ok((s, before)) => {
+                self.store = Some(s);
+                before
+            }
+            Err(e) => {
+                warn!("{}: {e}; sessions do not survive a restart", self.state_file.display());
+                vec![]
+            }
         }
     }
 
@@ -350,12 +406,12 @@ impl Manager {
 
     /// The session of the previous process that this one goes on with.
     fn take_before(&mut self, key: &SessionKey, conf: Option<&PeerKey>) -> Option<Record> {
-        let h = conf.map(hash);
+        let numbers = conf.map(|c| [c.number(), hash(c)]);
         let is_bfd = conf.is_none_or(|c| c.mode == PeerMode::Bfd);
         let i = self
             .before
             .iter()
-            .position(|r| h.is_some() && r.conf == h)
+            .position(|r| r.conf.is_some_and(|c| numbers.is_some_and(|n| n.contains(&c))))
             .or_else(|| {
                 // Those of configured peers are not for clients, see `waits`.
                 let same =
@@ -415,6 +471,7 @@ impl Manager {
             } else {
                 SessionState::Down
             },
+            was_up: resume.as_ref().map(|_| BTreeSet::new()),
             resume,
             saved: None,
         };
@@ -471,18 +528,20 @@ impl Manager {
         if e.resume.is_some() {
             return;
         }
-        let s = e.s.save(self.start, self.clock);
+        let echo = e.echo.as_ref().filter(|_| e.s.echo_active).and_then(|x| x.neighbor);
+        let s = e.s.save().map(|s| (s, echo));
         if e.saved == s {
             return;
         }
         e.saved = s;
         match s {
-            Some(s) => {
+            Some((s, echo)) => {
                 let r = Record {
                     key: e.key,
-                    conf: e.conf.as_ref().map(hash),
+                    conf: e.conf.as_ref().map(PeerKey::number),
                     port: e.sock.as_ref().map_or(0, |s| s.2),
                     s,
+                    echo,
                 };
                 if let Err(e) = store.put(&r) {
                     debug!("saving sessions: {e}");
@@ -541,6 +600,9 @@ impl Manager {
     /// Bring the sessions in line with the configuration, the clients and the
     /// interfaces.
     fn reconcile(&mut self, now: Instant) {
+        if self.phase == Phase::Waits {
+            return;
+        }
         self.dirty = false;
         // Peers that are no longer configured.
         let gone: Vec<u32> = self
@@ -660,8 +722,17 @@ impl Manager {
         }
         let e = self.sessions.get_mut(&id).unwrap();
         if let Some(r) = e.resume.take() {
-            e.s.resume(&r.s, now, self.start, self.clock);
+            if r.echo.is_some() && e.s.p.echo {
+                self.open_echo(id);
+            }
+            let e = self.sessions.get_mut(&id).unwrap();
+            if let Some(x) = &mut e.echo {
+                x.neighbor = r.echo;
+                e.s.set_echo_ready(true, now);
+            }
+            e.s.resume(&r.s, now);
         }
+        let e = self.sessions.get_mut(&id).unwrap();
         if e.conf.as_ref().is_some_and(|c| c.srv6.is_some()) && self.raw6.is_none() {
             // IPPROTO_RAW: we write the IPv6 header.
             self.raw6 = Sock::raw(true, libc::IPPROTO_RAW as u8)
@@ -745,7 +816,7 @@ impl Manager {
         let asked: Vec<&SessionParams> = e
             .users
             .iter()
-            .filter_map(|(u, k)| self.users.get(u)?.sessions.get(k))
+            .filter_map(|(u, k)| Some(&self.users.get(u)?.sessions.get(k)?.params))
             .collect();
         let cpi = !asked.is_empty() && asked.iter().all(|a| a.control_plane_independent);
         if let Some(s) = e.conf.as_ref().and_then(|c| self.conf.peers.get(c)) {
@@ -831,12 +902,10 @@ impl Manager {
                 } else {
                     s.device(&self.ifaces.vrf_name(vrf))?
                 };
-                s.port(match port {
-                    Port::Single => SINGLE_HOP_PORT,
-                    Port::Multi => MULTIHOP_PORT,
-                    Port::Echo => ECHO_PORT,
-                    Port::Sbfd => SBFD_PORT,
-                })
+                // Room for what arrives while one process takes the place of another. Without
+                // privilege the above has to do.
+                let _ = setopt(s.socket(), libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, &(4 << 20));
+                s.port(port as u16)
             };
             match open() {
                 Ok(s) => {
@@ -850,6 +919,17 @@ impl Manager {
 
     /// Run something on a session and deal with the consequences.
     fn with(
+        &mut self,
+        id: u32,
+        now: Instant,
+        f: impl FnOnce(&mut Session, &Filters, &mut Vec<Out>),
+    ) {
+        self.carry_out(id, now, f);
+        self.post(id, now);
+    }
+
+    /// Run something on a session and send what it wants to be sent.
+    fn carry_out(
         &mut self,
         id: u32,
         now: Instant,
@@ -885,7 +965,6 @@ impl Manager {
                 }
             }
         }
-        self.post(id, now);
     }
 
     /// Restart the timer and report a new state.
@@ -917,16 +996,16 @@ impl Manager {
             );
         }
         for (u, k) in &e.users {
-            if let Some(u) = self.users.get_mut(u) {
-                e.s.stats.notified += 1;
-                (u.sink)(BfdEvent {
-                    key: *k,
-                    state,
-                    previous,
-                    diag: e.s.diag,
-                    remote_control_plane_independent: e.s.remote.cpi,
-                });
-            }
+            let Some(User { sink: Some(sink), sessions, .. }) = self.users.get_mut(u) else { continue };
+            e.s.stats.notified += 1;
+            let told = sessions.get_mut(k).map(|a| std::mem::replace(&mut a.told, state));
+            sink(BfdEvent {
+                key: *k,
+                state,
+                previous: told.unwrap_or(previous),
+                diag: e.s.diag,
+                remote_control_plane_independent: e.s.remote.cpi,
+            });
         }
     }
 
@@ -934,7 +1013,10 @@ impl Manager {
         let Some(u) = self.users.get_mut(&user) else {
             return;
         };
-        u.sessions.insert(key, params);
+        match u.sessions.get_mut(&key) {
+            Some(a) => a.params = params,
+            None => drop(u.sessions.insert(key, Asked { params, told: SessionState::Down })),
+        }
         self.attach(user, key, now);
         self.open_shared();
     }
@@ -945,38 +1027,77 @@ impl Manager {
             return;
         }
         let same = self.by_peer.get(&key.peer).into_iter().flatten();
-        let id = match same
-            .copied()
-            .find(|id| self.sessions[id].users.contains(&(user, key)))
-        {
-            Some(id) => id,
-            None if self.find(&key).is_none() && self.waits(&key) => {
-                return self.waiting.push((user, key));
+        if let Some(id) = same.copied().find(|id| self.sessions[id].users.contains(&(user, key))) {
+            return self.refresh(id, now);
+        }
+        let before = self.come_back(user, &key);
+        if before.is_none() && self.find(&key).is_none() && self.waits(&key) {
+            return self.waiting.push((user, key));
+        }
+        let id = before.map(|b| b.0).or_else(|| self.find(&key)).unwrap_or_else(|| self.create(key, None));
+        let e = self.sessions.get_mut(&id).unwrap();
+        e.users.push((user, key));
+        if e.conf.is_none() {
+            // Take over what an earlier client left open.
+            e.key.local = e.key.local.or(key.local);
+            if e.key.ifindex == 0 {
+                e.key.ifindex = key.ifindex;
             }
-            None => {
-                let id = self.find(&key).unwrap_or_else(|| self.create(key, None));
-                let e = self.sessions.get_mut(&id).unwrap();
-                e.users.push((user, key));
-                if e.conf.is_none() {
-                    // Take over what an earlier client left open.
-                    e.key.local = e.key.local.or(key.local);
-                    if e.key.ifindex == 0 {
-                        e.key.ifindex = key.ifindex;
-                    }
-                }
-                let state = e.told;
-                let ev = BfdEvent {
-                    key,
-                    state,
-                    previous: state,
-                    diag: e.s.diag,
-                    remote_control_plane_independent: e.s.remote.cpi,
-                };
-                (self.users.get_mut(&user).unwrap().sink)(ev);
-                id
-            }
+        }
+        let u = self.users.get_mut(&user).unwrap();
+        let was_up = e.was_up.as_mut().is_some_and(|back| back.insert(u.name.clone()));
+        let state = e.told;
+        let previous = before.map(|b| b.1).or(was_up.then_some(SessionState::Up)).unwrap_or(state);
+        let ev = BfdEvent {
+            key,
+            state,
+            previous,
+            diag: e.s.diag,
+            remote_control_plane_independent: e.s.remote.cpi,
         };
+        if let Some(a) = u.sessions.get_mut(&key) {
+            a.told = state;
+        }
+        if let Some(sink) = &mut u.sink {
+            sink(ev);
+        }
         self.refresh(id, now);
+    }
+
+    /// If this is what a client of the same name had asked the previous process for, it takes
+    /// its place. Returns the session, and what the client was told last.
+    fn come_back(&mut self, user: u64, key: &SessionKey) -> Option<(u32, SessionState)> {
+        let name = &self.users.get(&user)?.name;
+        let same = |u: &u64| self.users.get(u).is_some_and(|u| u.sink.is_none() && u.name == *name);
+        let ids = self.by_peer.get(&key.peer)?;
+        let all = || {
+            let users = ids.iter().flat_map(|id| self.sessions[id].users.iter().map(|u| (*id, *u)));
+            users.filter(|(_, (u, k))| same(u) && compatible(k, key))
+        };
+        let (id, old) = all().find(|(_, u)| u.1 == *key).or_else(|| all().next())?;
+        self.sessions.get_mut(&id)?.users.retain(|u| *u != old);
+        let u = self.users.get_mut(&old.0)?;
+        let told = u.sessions.remove(&old.1)?.told;
+        if u.sessions.is_empty() {
+            self.users.remove(&old.0);
+        }
+        Some((id, told))
+    }
+
+    /// A client is gone, with all that it has asked for.
+    fn leave(&mut self, user: u64, now: Instant) {
+        let keys: Vec<SessionKey> = self.users.get(&user).map_or(vec![], |u| u.sessions.keys().copied().collect());
+        keys.iter().for_each(|k| self.deregister(user, k, now));
+        self.users.remove(&user);
+        self.open_shared();
+    }
+
+    /// Clients of the previous process that have not come back by now do not come back.
+    fn end_clients_return(&mut self, now: Instant) {
+        self.clients_until = None;
+        self.sessions.values_mut().for_each(|e| e.was_up = None);
+        let gone: Vec<u64> = self.users.iter().filter(|u| u.1.sink.is_none()).map(|u| *u.0).collect();
+        gone.into_iter().for_each(|u| self.leave(u, now));
     }
 
     fn deregister(&mut self, user: u64, key: &SessionKey, now: Instant) {
@@ -1078,7 +1199,7 @@ impl Manager {
             }
         } else if let Ok((p, a, w)) = Packet::parse(data) {
             // An S-BFD echo that the network has returned.
-            if self
+            if self.phase == Phase::Works && self
                 .sessions
                 .get(&p.your_discr)
                 .is_some_and(|e| e.s.mode == Mode::SbfdEcho && p.my_discr == p.your_discr)
@@ -1122,7 +1243,8 @@ impl Manager {
             self.with(id, now, |s, _, _| s.set_echo_ready(true, now));
         } else if f.dst_port == ECHO_PORT && f.src == io.local && f.src_mac[..] != io.ours[..] {
             if let Some((_, sent)) = parse_echo(f.data).filter(|x| x.0 == id) {
-                let rtt = (now - self.start).saturating_sub(Duration::from_micros(sent));
+                let sent = self.start + Duration::from_micros(sent);
+                let rtt = (sent >= self.begun).then(|| now.saturating_duration_since(sent));
                 self.with(id, now, |s, _, _| s.echo_returned(rtt, now));
             }
         }
@@ -1178,6 +1300,10 @@ impl Manager {
             _ => Err(CmdError::Unknown),
         }
     }
+}
+
+fn subscribe(rib: &dyn RibClient) -> Result<(), rib_api::RibClosed> {
+    rib.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, ..Default::default() })
 }
 
 type Render<T> = fn(&Manager, &Entry, Instant) -> T;
@@ -1319,54 +1445,79 @@ impl Protocol for Manager {
 
     fn new(ctx: Context, me: Handle<Input>) -> io::Result<Manager> {
         // BFD has no routes; the name only identifies the connection.
-        let rib = ctx
-            .connect_rib(Proto::Bfd, me.rib_sink())
-            .map_err(io::Error::other)?;
-        rib.subscribe(rib_api::Subscription {
-            interfaces: true,
-            vrfs: true,
-            ..Default::default()
-        })
-        .map_err(io::Error::other)?;
-        let path = ctx.state_dir().join("bfd-sessions");
-        let (store, before) = match Store::open(&path, ctx.restarted()) {
-            Ok((s, b)) => (Some(s), b),
-            Err(e) => {
-                warn!("{}: {e}; sessions do not survive a restart", path.display());
-                (None, vec![])
+        let rib = ctx.connect_rib(Proto::Bfd, me.rib_sink()).map_err(io::Error::other)?;
+        subscribe(&*rib).map_err(io::Error::other)?;
+        let mut m = Manager::assemble(rib, vec![]);
+        m.state_file = ctx.state_dir().join("bfd-sessions");
+        if ctx.takes_over() {
+            m.phase = Phase::Waits;
+        } else {
+            let before = m.open_store(ctx.restarted());
+            if !before.is_empty() {
+                info!("going on with {} sessions", before.len());
+                m.before_until = Some(m.start + RETURN);
+                m.clients_until = Some(m.start + CLIENTS_RETURN);
             }
-        };
-        if !before.is_empty() {
-            info!("going on with {} sessions", before.len());
+            m.before = before;
         }
-        Ok(Manager::assemble(rib, store, before))
+        m.reconnect = Box::new(move |old| {
+            let (c, me) = (ctx.clone(), me.clone());
+            let wait = move || {
+                // Until it has been replaced, or this has ended.
+                while old.strong_count() > 0 {
+                    match c.connect_rib(Proto::Bfd, me.rib_sink()) {
+                        Ok(r) => {
+                            me.send(Input::Rib(r));
+                            return;
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                    }
+                }
+            };
+            if let Err(e) = ctx.spawn("bfd-rib", wait) {
+                ctx.fail(format!("no connection to the RIB: {e}"));
+            }
+        });
+        Ok(m)
     }
 
+    const SURVIVES_RIB: bool = true;
+
     fn rib(&mut self, ev: RibEvent, _now: Instant) {
-        self.ifaces.update(&ev);
+        match ev {
+            RibEvent::Closed => {
+                self.news = None;
+                return (self.reconnect)(Arc::downgrade(&self.rib));
+            }
+            RibEvent::Synced(n) => match self.news.take_if(|x| x.0 == n) {
+                Some(news) => self.ifaces = news.1,
+                None => return,
+            },
+            ev => match &mut self.news {
+                Some(n) => return n.1.update(&ev),
+                None => self.ifaces.update(&ev),
+            },
+        }
         self.dirty = true;
     }
 
     fn input(&mut self, i: Input, now: Instant) {
         match i {
-            Input::Connect(id, name, sink) => drop(self.users.insert(
-                id,
-                User {
-                    name,
-                    sink,
-                    sessions: BTreeMap::new(),
-                },
-            )),
+            Input::Connect(id, name, sink) => {
+                self.users.insert(id, User { name, sink: Some(sink), sessions: BTreeMap::new() });
+            }
             Input::Register(id, k, p) => self.register(id, k, p, now),
             Input::Deregister(id, k) => self.deregister(id, &k, now),
-            Input::Disconnect(id) => {
-                let keys: Vec<SessionKey> = self
-                    .users
-                    .get(&id)
-                    .map_or(vec![], |u| u.sessions.keys().copied().collect());
-                keys.iter().for_each(|k| self.deregister(id, k, now));
-                self.users.remove(&id);
-                self.open_shared();
+            Input::Disconnect(id) => self.leave(id, now),
+            Input::Rib(r) => {
+                // Until it has said everything, all is as before.
+                self.next_token += 1;
+                let n = self.next_token | 1 << 63;
+                self.news = Some((n, Ifaces::default()));
+                self.rib = r;
+                if subscribe(&*self.rib).and_then(|()| self.rib.sync(n)).is_err() {
+                    (self.reconnect)(Arc::downgrade(&self.rib));
+                }
             }
         }
     }
@@ -1450,6 +1601,7 @@ impl Protocol for Manager {
                 .next()
                 .into_iter()
                 .chain(self.before_until)
+                .chain(self.clients_until)
                 .min()
         }
     }
@@ -1478,6 +1630,9 @@ impl Protocol for Manager {
         }
         if self.before_until.is_some_and(|t| t <= now) {
             self.end_return(now);
+        }
+        if self.clients_until.is_some_and(|t| t <= now) {
+            self.end_clients_return(now);
         }
         while let Some(id) = self.timers.pop(now) {
             self.with(id, now, |s, keys, out| s.tick(now, keys, out));
@@ -1566,6 +1721,52 @@ impl Protocol for Manager {
         }
     }
 
+    const HANDOVER: u32 = 1;
+    /// Until then failures are not noticed. Less than a tenth of it is usual.
+    const HANDOVER_LIMIT: Duration = Duration::from_secs(2);
+    const SERVES: bool = true;
+
+    fn rib_client(&self) -> Option<&dyn RibClient> {
+        Some(&*self.rib)
+    }
+    fn export(&mut self, to: &mut ToNext, now: Instant) -> Result<(), String> {
+        self.share(now);
+        self.write(to)
+    }
+    /// The deadlines are those of [`Manager::share`] then.
+    fn overlap(&mut self, now: Instant) {
+        while let Some(id) = self.timers.pop(now) {
+            self.carry_out(id, now, |s, keys, out| s.send(now, keys, out));
+            if let Some(t) = self.sessions.get(&id).and_then(|e| e.s.send_at(now)) {
+                self.timers.set(id, t);
+            }
+        }
+    }
+    fn overlap_deadline(&self) -> Option<Instant> {
+        self.timers.next()
+    }
+    /// Others rely on getting back what they send there. The state of our sessions has no part
+    /// in it.
+    fn overlap_watches(&self, out: &mut Vec<Watch>) {
+        let back = self.shared.iter().filter(|(k, _)| matches!(k.1, Port::Echo | Port::Sbfd));
+        out.extend(back.map(|(_, (s, t))| Watch { fd: s.fd(), token: *t, write: false }));
+    }
+    fn resume(&mut self, now: Instant) {
+        self.go_on(now);
+    }
+    fn adopt(&mut self, from: &mut In, now: Instant) -> Result<(), String> {
+        self.read(from)?;
+        self.clients_until = Some(now + CLIENTS_RETURN);
+        Ok(())
+    }
+    fn go(&mut self, now: Instant) {
+        self.begun = now;
+        self.go_on(now);
+        // The old process no longer uses it. Everything is written to it in a moment.
+        self.open_store(false);
+        self.dirty = true;
+    }
+
     fn stop(&mut self, why: Stop, now: Instant) {
         // Before a restart neighbors are left in the dark for a moment, which is
         // shorter than most detection times and otherwise a real failure.
@@ -1627,7 +1828,7 @@ mod tests {
     fn before(conf: Option<&PeerKey>) -> Manager {
         let before = Record {
             key: peer().1,
-            conf: conf.map(hash),
+            conf: conf.map(PeerKey::number),
             port: 50000,
             s: Saved {
                 discr: 7,
@@ -1642,12 +1843,13 @@ mod tests {
                 used_tx: 1_000_000,
                 used_rx: 1_000_000,
                 polling: false,
-                since: clock(),
+                since: Instant::now(),
                 seq_tx: 0,
                 how: Digest::Rfc,
             },
+            echo: None,
         };
-        Manager::assemble(Arc::new(NoRib), None, vec![before])
+        Manager::assemble(Arc::new(NoRib), vec![before])
     }
 
     fn lo() -> RibEvent {
@@ -1735,7 +1937,7 @@ mod tests {
     #[test]
     fn one_session_whatever_comes_first() {
         let (conf, key) = peer();
-        let mut m = Manager::assemble(Arc::new(NoRib), None, vec![]);
+        let mut m = Manager::assemble(Arc::new(NoRib), vec![]);
         let now = Instant::now();
         m.input(Input::Connect(1, "rip".into(), Box::new(|_| {})), now);
         let k = SessionKey { local: None, ..key };
