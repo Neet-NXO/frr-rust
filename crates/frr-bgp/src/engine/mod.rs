@@ -1765,12 +1765,17 @@ impl Engine {
             }
             RibEvent::Interface(info) => {
                 let was = self.ifaces.insert(info.ifindex, info.clone());
-                let down = was.is_some_and(|w| w.oper_up) && !info.oper_up;
+                let down = was.as_ref().is_some_and(|w| w.oper_up) && !info.oper_up;
                 if down {
                     self.fast_failover(&info);
                 }
                 self.link_changed(info.ifindex);
-                self.vrf_check(Some(info.vrf), info.ifindex);
+                if info.oper_up && was.as_ref().is_none_or(|w| !w.oper_up || w.addrs != info.addrs) {
+                    self.readdressed(info.ifindex);
+                }
+                if was.as_ref() != Some(&info) {
+                    self.vrf_check(Some(info.vrf), info.ifindex);
+                }
             }
             RibEvent::InterfaceGone { ifindex, .. } => {
                 self.routers.remove(&ifindex);

@@ -424,6 +424,13 @@ fn interfaces_next_hops_and_failover() {
     nh(&mut n, 0, 11, true, true, 0);
     assert_eq!(n.adv(12, P), "nh=10.0.0.11 path=65000,65011");
     assert_eq!(n.adv(12, "2001:db8::/32"), "nh=fd00::1 path=65000 med=0");
+    // Another address: only what has our next hop in it is sent again.
+    for x in [11, 12, 2] {
+        n.log(x);
+    }
+    link(&mut n, 3, "eth0", &["10.0.0.1/24", "fd00::2/64", "fe80::1/64"], true);
+    assert_eq!(n.adv(12, "2001:db8::/32"), "nh=fd00::2 path=65000 med=0");
+    assert_eq!([11, 12, 2].map(|x| n.log(x).len()), [0, 1, 0]);
     // Interface down: external sessions end at once, internal ones stay.
     iface(&mut n, false);
     assert!(n.sims[&12].closed.is_none());
@@ -589,9 +596,9 @@ fn routes_of_an_earlier_process_go_when_all_is_there() {
         assert_eq!(swept(&mut n, &m), [1], "once");
         n.finish();
     }
-    let (mut n, m) = start(&[11, 12], " bgp graceful-restart rib-stale-time 1\n");
+    let (mut n, m) = start(&[11, 12], " bgp graceful-restart rib-stale-time 60\n");
     assert_eq!(swept(&mut n, &m), [0; 0]);
-    std::thread::sleep(Duration::from_secs(1));
+    n.e.left.since -= Duration::from_secs(60);
     assert_eq!(swept(&mut n, &m), [0], "time is up");
     n.finish();
 }

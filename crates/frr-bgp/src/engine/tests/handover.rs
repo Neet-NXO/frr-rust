@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::engine::rejoin::Known;
-use module_api::handover::{self as host, Out as Writer, Record};
+use module_api::handover::{self as host, Out as Writer};
 use rib_api::{Labels, NextHopStatus, RedistributedRoute};
 use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
 use std::os::fd::OwnedFd;
@@ -16,7 +16,7 @@ pub(super) static ALWAYS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|
 
 /// Any value of a record.
 #[derive(Clone, PartialEq, Debug)]
-enum Val {
+pub(super) enum Val {
     Nil,
     Bool(bool),
     Num(i128),
@@ -112,32 +112,40 @@ fn copy(mut out: Writer, pieces: std::sync::mpsc::Receiver<host::Piece>) {
     std::thread::spawn(move || out.pass_on(pieces).and_then(|()| out.finish()));
 }
 
-/// All records, and the same with their kind and number of descriptors to look at.
-fn records(e: &Engine, rest: Vec<Resting>) -> (Vec<(String, Val, usize)>, host::In) {
+/// A record: its kind, what is in it, and its descriptors.
+pub(super) type Seen = (String, Val, Arc<Vec<OwnedFd>>);
+
+/// What `f` writes.
+fn written(f: impl FnOnce(&mut Writer) -> Result<(), super::super::handover::Fail>) -> Vec<Seen> {
     let (out, input) = host::pair(1).unwrap();
     let (mut to, pieces) = out.detached();
-    e.export(&mut to, rest, vec![(None, some_fd())]).unwrap();
+    f(&mut to).unwrap();
     to.flush().unwrap();
     drop(to);
     copy(out, pieces);
-    let mut first = input().unwrap();
-    let mut all: Vec<Record> = vec![];
-    while let Some(r) = first.next().unwrap() {
-        all.push(r);
-    }
-    let seen = all.iter().map(|r| (r.kind().to_string(), r.get().unwrap(), r.fds.len())).collect();
+    let mut from = input().unwrap();
+    std::iter::from_fn(|| from.next().unwrap()).map(|r| (r.kind().to_string(), r.get().unwrap(), r.fds.into())).collect()
+}
+
+/// All that another process gets now, or before it with [`Net::early`].
+fn records(n: &Net) -> Vec<Seen> {
+    let rest = n.up_sims().iter().map(|s| s.resting(vec![], 0)).collect();
+    written(|to| n.e.export(to, rest, vec![(None, some_fd())]))
+}
+
+/// For another engine to read.
+fn feed(all: &[Seen]) -> host::In {
     let (out, input) = host::pair(1).unwrap();
     let (mut to, pieces) = out.detached();
     // As if a version had written it that knows more.
     to.put("?later", &1).unwrap();
-    for r in &all {
-        let fds: Vec<_> = r.fds.iter().map(std::os::fd::AsFd::as_fd).collect();
-        to.put_with(r.kind(), &r.get::<Val>().unwrap(), &fds).unwrap();
+    for (kind, v, fds) in all {
+        to.put_with(kind, v, &fds.iter().map(std::os::fd::AsFd::as_fd).collect::<Vec<_>>()).unwrap();
     }
     to.flush().unwrap();
     drop(to);
     copy(out, pieces);
-    (seen, input().unwrap())
+    input().unwrap()
 }
 
 impl serde::Serialize for Val {
@@ -221,11 +229,14 @@ impl Net {
         if host::time::to_duration(self.e.start).is_zero() {
             return; // Before the start of the system: only a test does that.
         }
-        // If the machine is slow, the time for this may have come.
         self.e.evpn_tick();
+        self.e.evpn.es.values_mut().for_each(|s| s.renew());
         self.work();
-        let rest = |n: &Net| n.up_sims().iter().map(|s| s.resting(vec![], 0)).collect::<Vec<_>>();
-        let (before, mut from) = records(&self.e, rest(self));
+        // Perhaps some of it has been written a while ago.
+        let mut all = std::mem::take(&mut self.early);
+        all.extend(records(self));
+        self.e.store.follow(false);
+        let before = records(self);
         let m = self.rib.clone();
         let known = m.as_ref().map(|m| m.begin(&self.e));
         let (mut e, h) = Engine::new(m.clone().map(|r| r as _));
@@ -234,7 +245,7 @@ impl Net {
             f(&mut e, &h.tx);
         }
         let (conf, _) = e.tree.compile().unwrap();
-        e.adopt(conf, &mut from).unwrap();
+        e.adopt(conf, &mut feed(&all)).unwrap();
         let refs = |e: &Engine| {
             let sets: Vec<_> = e.store.iter().map(|(i, x)| (i, e.store.refs(i), x.nh)).collect();
             let hops: Vec<_> = e.nhs.list.iter().enumerate().filter(|n| n.1.refs > 0).map(|(i, n)| (i, n.refs)).collect();
@@ -272,8 +283,10 @@ impl Net {
         if let (Some(m), Some(known)) = (m, known) {
             m.end(&self.e, known);
         }
-        let (after, _) = records(&self.e, rest(self));
-        let kinds = |r: &[(String, Val, usize)]| r.iter().map(|r| (r.0.clone(), r.2)).collect::<Vec<_>>();
+        let after = records(self);
+        self.early = written(|to| self.e.export_attributes(to));
+        self.e.store.follow(true);
+        let kinds = |r: &[Seen]| r.iter().map(|r| (r.0.clone(), r.2.len())).collect::<Vec<_>>();
         assert_eq!(kinds(&before), kinds(&after));
         for (a, b) in before.iter().zip(&after) {
             assert_eq!(differ(&a.1, &b.1, &a.0), None);
@@ -319,33 +332,26 @@ route-map IN permit 10
         rib::nh(&mut n, 0, x, true, true, 0);
     }
     n.withdraw(11, "10.3.0.0/16");
+    n.e.store.follow(false);
+    n.early.clear();
     n
 }
 
 /// The records of a hand-over, changed by `f`, read by a new engine.
-fn adopt(n: &Net, f: impl FnOnce(&mut Vec<(String, Val, usize)>)) -> Result<(Engine, Handle), String> {
-    let (mut all, _) = records(&n.e, n.up_sims().iter().map(|s| s.resting(vec![], 0)).collect());
+fn adopt(n: &Net, f: impl FnOnce(&mut Vec<Seen>)) -> Result<(Engine, Handle), String> {
+    let mut all = records(n);
     f(&mut all);
-    let (out, input) = host::pair(1).unwrap();
-    let (mut to, pieces) = out.detached();
-    for (kind, v, fds) in &all {
-        let fds: Vec<_> = (0..*fds).map(|_| some_fd()).collect();
-        to.put_with(kind, v, &fds.iter().map(std::os::fd::AsFd::as_fd).collect::<Vec<_>>()).unwrap();
-    }
-    to.flush().unwrap();
-    drop(to);
-    copy(out, pieces);
     let (mut e, h) = Engine::new(Some(Arc::new(rib::Mock::default())));
     e.tree = n.e.tree.clone();
     let c = e.tree.compile().unwrap().0;
-    e.adopt(c, &mut input().unwrap()).map(|()| (e, h))
+    e.adopt(c, &mut feed(&all)).map(|()| (e, h))
 }
 
 /// Whatever is missing or damaged: the new process says so, and the old one can go on.
 #[test]
 fn damaged_records() {
     let n = rich();
-    let kinds: Vec<String> = records(&n.e, n.up_sims().iter().map(|s| s.resting(vec![], 0)).collect()).0.into_iter().map(|r| r.0).collect();
+    let kinds: Vec<String> = records(&n).into_iter().map(|r| r.0).collect();
     assert!(adopt(&n, |_| {}).is_ok());
     let mut refused = BTreeSet::new();
     for (i, k) in kinds.iter().enumerate() {
@@ -375,7 +381,7 @@ fn numbers_out_of_range() {
         }
     }
     let mut total = 0;
-    let count = |r: &mut Vec<(String, Val, usize)>, total: &mut usize| r.iter_mut().for_each(|r| numbers(&mut r.1, &mut |_| *total += 1));
+    let count = |r: &mut Vec<Seen>, total: &mut usize| r.iter_mut().for_each(|r| numbers(&mut r.1, &mut |_| *total += 1));
     let _ = adopt(&n, |r| count(r, &mut total));
     // An error or not, but no panic.
     for k in 0..total {
@@ -397,7 +403,7 @@ fn the_format_stays() {
     let n = rich();
     let file = concat!(env!("CARGO_MANIFEST_DIR"), "/src/engine/tests/handover.hex");
     if std::env::var_os("BGP_TEST_RECORD").is_some() {
-        let all = records(&n.e, n.up_sims().iter().map(|s| s.resting(vec![], 0)).collect()).0;
+        let all: Vec<_> = records(&n).into_iter().map(|r| (r.0, r.1, r.2.len())).collect();
         let hex: String = rmp_serde::to_vec(&all).unwrap().iter().map(|b| format!("{b:02x}")).collect();
         let lines: Vec<&str> = hex.as_bytes().chunks(120).map(|l| std::str::from_utf8(l).unwrap()).collect();
         std::fs::write(file, lines.join("\n") + "\n").unwrap();
@@ -405,9 +411,10 @@ fn the_format_stays() {
     let hex: Vec<u8> = std::fs::read(file).unwrap().into_iter().filter(|b| *b != b'\n').collect();
     let bytes: Vec<u8> = hex.chunks(2).map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap()).collect();
     let old: Vec<(String, Val, usize)> = rmp_serde::from_slice(&bytes).unwrap();
+    let old: Vec<Seen> = old.into_iter().map(|r| (r.0, r.1, Arc::new((0..r.2).map(|_| some_fd()).collect()))).collect();
     let (e, _) = adopt(&n, |r| *r = old.clone()).unwrap();
     let rest = e.live_peers().map(|p| Resting { peer: p.id, epoch: p.epoch, fd: some_fd(), read: vec![255, p.id as u8], slow: 3, queue: vec![], at: 0 });
-    let new = records(&e, rest.collect()).0;
+    let new = written(|to| e.export(to, rest.collect(), vec![(None, some_fd())]));
     /// Without what the later version adds.
     fn known(new: &Val, old: &Val) -> Val {
         match (new, old) {

@@ -53,6 +53,8 @@ struct Net {
     rib: Option<Arc<rib::Mock>>,
     /// Another process may take over at any time.
     replace: bool,
+    /// Attributes that it can have got already, see `AttrStore::follow`.
+    early: Vec<handover::Seen>,
     steps: usize,
     /// Attaches the engine of another process to other services.
     services: Option<handover::Services>,
@@ -101,7 +103,7 @@ impl Net {
 
     fn of(e: Engine, h: Handle) -> Net {
         std::mem::forget(h.tx);
-        Net { e, ctl: h.ctl, sims: BTreeMap::new(), started: BTreeMap::new(), epoch: 0, rib: None, replace: true, steps: 0, services: None }
+        Net { e, ctl: h.ctl, sims: BTreeMap::new(), started: BTreeMap::new(), epoch: 0, rib: None, replace: true, early: vec![], steps: 0, services: None }
     }
 
     fn conf(&mut self, text: &str) {

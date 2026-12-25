@@ -70,6 +70,8 @@ pub struct AttrStore {
     free: Vec<u32>,
     table: HashTable<u32>,
     paths: HashTable<Blob>,
+    /// Those that are new since another process has got all, see `export`.
+    changed: Option<Vec<AttrId>>,
 }
 
 pub const NO_NH: u32 = u32::MAX;
@@ -143,19 +145,27 @@ impl AttrStore {
         AttrStore { entries: vec![None], ..Default::default() }
     }
 
+    /// Whether the next `export` is to have only what is new from now on.
+    pub fn follow(&mut self, on: bool) {
+        self.changed = on.then(Vec::new);
+    }
+
     /// What there is, for another process that uses the same ids: about `n` sets.
     pub fn export(&self, n: usize) -> impl Iterator<Item = Sets> + '_ {
-        self.entries.chunks(n).enumerate().map(move |(k, part)| {
+        let mut ids = self.changed.clone().unwrap_or_else(|| (1..self.entries.len() as u32).collect());
+        ids.sort_unstable();
+        ids.dedup();
+        ids.retain(|i| self.find(*i).is_some());
+        (0..ids.len()).step_by(n).map(move |k| {
             let mut s = Sets::default();
-            for (i, e) in part.iter().enumerate().filter_map(|(i, e)| Some((k * n + i, e.as_ref()?))) {
-                s.put(i as u32, e);
-            }
+            ids[k..].iter().take(n).for_each(|i| s.put(*i, self.get(*i)));
             s
         })
     }
 
-    /// Take over what [`AttrStore::export`] has written. Nobody has a reference yet but those
-    /// that are made of another one. In the end comes [`AttrStore::restored`].
+    /// Take over what [`AttrStore::export`] has written; what comes later replaces the earlier
+    /// one with the same id. Nobody has a reference yet but those that are made of another one.
+    /// In the end comes [`AttrStore::restored`].
     pub fn restore(&mut self, s: Sets) -> Result<(), &'static str> {
         let mut text = [&s.as_path, &s.comm, &s.ecomm, &s.lcomm].map(|t| t.iter());
         let mut extra = s.extra.into_iter().peekable();
@@ -185,8 +195,11 @@ impl AttrStore {
             if self.entries.len() <= i {
                 self.entries.resize_with(i + 1, || None);
             }
-            if id == 0 || self.entries[i].replace(e).is_some() {
-                return Err("a set of attributes comes twice");
+            if id == 0 {
+                return Err("attributes that cannot be");
+            }
+            if let Some(old) = self.entries[i].replace(e) {
+                self.unshare(&old);
             }
         }
         Ok(())
@@ -208,6 +221,18 @@ impl AttrStore {
         Ok(())
     }
 
+    /// Remove the sets that nobody refers to.
+    pub fn sweep(&mut self) {
+        let unused: Vec<AttrId> = self.iter().filter(|x| x.1.uses() == 0).map(|x| x.0).collect();
+        for id in unused {
+            self.retain(id, 1);
+            let mut next = id;
+            while let Some((_, raw @ 1..)) = self.release(next, 1) {
+                next = raw;
+            }
+        }
+    }
+
     pub fn refs(&self, id: AttrId) -> u32 {
         self.find(id).map_or(0, |e| e.refs.load(Relaxed))
     }
@@ -227,6 +252,17 @@ impl AttrStore {
             Some(b) => a.as_path = b.clone(),
             None => {
                 self.paths.insert_unique(ph, a.as_path.clone(), |b| hash_of(&**b));
+            }
+        }
+    }
+
+    /// Forget the AS path of one that is gone if nobody else has it.
+    fn unshare(&mut self, e: &Entry) {
+        // Two references left: the table's and this one.
+        if e.attrs.as_path.ref_count() == 2 {
+            let ph = hash_of(&*e.attrs.as_path);
+            if let Ok(o) = self.paths.find_entry(ph, |b| b.ptr_eq(&e.attrs.as_path)) {
+                o.remove();
             }
         }
     }
@@ -264,6 +300,7 @@ impl AttrStore {
         };
         let entries = &self.entries;
         self.table.insert_unique(spread(h), id, |&i| spread(entries[i as usize].as_ref().unwrap().hash));
+        self.changed.iter_mut().for_each(|c| c.push(id));
         id
     }
 
@@ -291,6 +328,7 @@ impl AttrStore {
     }
     pub fn set_nh(&mut self, id: AttrId, nh: u32) {
         self.entries[id as usize].as_mut().expect("live attribute id").nh = nh;
+        self.changed.iter_mut().for_each(|c| c.push(id));
     }
 
     /// Reference counts are atomic so that update groups can take references
@@ -315,13 +353,7 @@ impl AttrStore {
         if let Ok(o) = self.table.find_entry(spread(e.hash), |&i| i == id) {
             o.remove();
         }
-        // Two references left: the table's and this one.
-        if e.attrs.as_path.ref_count() == 2 {
-            let ph = hash_of(&*e.attrs.as_path);
-            if let Ok(o) = self.paths.find_entry(ph, |b| b.ptr_eq(&e.attrs.as_path)) {
-                o.remove();
-            }
-        }
+        self.unshare(&e);
         Some((e.nh, e.raw))
     }
 

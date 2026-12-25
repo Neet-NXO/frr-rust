@@ -193,7 +193,7 @@ struct Peer {
 fn connect(local: Ipv4Addr, dut: SocketAddr, asn: u32, v6: bool, hold: u16) -> std::io::Result<TcpStream> {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        match session(local, dut, asn, v6, deadline) {
+        match session(local, dut, asn, v6, hold, deadline) {
             // A neighbour that is not ready for us yet may accept and close.
             Err(e) if Instant::now() < deadline && matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof) => std::thread::sleep(Duration::from_millis(200)),
             r => return r,
@@ -201,7 +201,7 @@ fn connect(local: Ipv4Addr, dut: SocketAddr, asn: u32, v6: bool, hold: u16) -> s
     }
 }
 
-fn session(local: Ipv4Addr, dut: SocketAddr, asn: u32, v6: bool, deadline: Instant) -> std::io::Result<TcpStream> {
+fn session(local: Ipv4Addr, dut: SocketAddr, asn: u32, v6: bool, hold: u16, deadline: Instant) -> std::io::Result<TcpStream> {
     use socket2::*;
     let s = loop {
         let s = Socket::new(Domain::IPV4, Type::STREAM, None)?;
@@ -398,7 +398,7 @@ fn control(dut: SocketAddr, ip: impl Fn(usize) -> Ipv4Addr, t4: &[(u32, u8)], in
     let trickle = Arc::new(AtomicBool::new(false));
     let up = std::cell::Cell::new(0.0);
     let start = |i: usize| -> std::io::Result<Option<(Peer, Sender<Vec<u8>>)>> {
-        let sock = connect(ip(i), dut, 65001 + i as u32, false)?;
+        let sock = connect(ip(i), dut, 65001 + i as u32, false, 0)?;
         up.set(epoch());
         let p = start_rx(sock, t0, Some(index.clone()));
         let (tx, rx) = channel::<Vec<u8>>();
@@ -583,7 +583,9 @@ fn main() -> std::io::Result<()> {
         // time, and another one sees when the changes arrive.
         let mut tx = connect(ip(npeers), dut, 65001 + npeers as u32, n6 > 0, hold)?;
         let rx = start_rx(connect(ip(npeers + 1), dut, 65002 + npeers as u32, n6 > 0, hold)?, t0, None);
-        settle(&[&rx], pid, t0, quiet, 1800.0);
+        // One that does not read would make the DUT wait.
+        let reads = start_rx(tx.try_clone()?, t0, None);
+        settle(&[&rx, &reads], pid, t0, quiet, 1800.0);
         let heard = || all.iter().map(|p| p.rx.announced.load(Relaxed) + p.rx.withdrawn.load(Relaxed)).collect::<Vec<_>>();
         let (mut n, mut before) = (0u32, vec![]);
         for (what, time) in [("", 1), ("gap_before_ms", 5), ("gap_replaced_ms", 20), ("gap_after_ms", 5)] {
@@ -608,7 +610,7 @@ fn main() -> std::io::Result<()> {
         }
         let more = heard().iter().zip(before).map(|(a, b)| a - b).max().unwrap_or(0);
         eprintln!("  {n} changes; since the other one started at most {more} routes for a neighbour");
-        rx.stop.store(true, Relaxed);
+        [rx, reads].iter().for_each(|p| p.stop.store(true, Relaxed));
     }
     if let Some(h) = opt.get("hook") {
         // Something is done to the DUT that neighbours are not to notice.
