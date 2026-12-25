@@ -7,7 +7,7 @@ use bfd_api::{Bfd, BfdClient, BfdEvent, SessionKey, SessionParams};
 use filter::Filters;
 use module_api::handover::{In, Out};
 use module_api::{CmdError, ConfigLine, Context, Instance, Stop};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -255,6 +255,34 @@ impl<P: Protocol> Instance for Inst<P> {
 pub struct BfdSessions {
     client: Option<Box<dyn BfdClient>>,
     sessions: BTreeMap<SessionKey, SessionParams>,
+    known: Arc<Mutex<Known>>,
+}
+
+#[derive(Default)]
+struct Known {
+    /// Sessions that are up.
+    up: BTreeSet<SessionKey>,
+    /// Those of them of which only the old process knows that, see [`BfdSessions::adopt`].
+    adopted: BTreeSet<SessionKey>,
+}
+
+impl Known {
+    /// Whether this is a failure (`false`) or a session that has come up.
+    fn event(&mut self, ev: &BfdEvent) -> Option<bool> {
+        let up = ev.state == bfd_api::SessionState::Up;
+        // The first event says only how it is.
+        let adopted = self.adopted.remove(&ev.key);
+        if up {
+            self.up.insert(ev.key);
+        } else {
+            self.up.remove(&ev.key);
+        }
+        match () {
+            () if ev.failed() || adopted && ev.state == bfd_api::SessionState::Down => Some(false),
+            () if up && ev.previous != ev.state && !adopted => Some(true),
+            () => None,
+        }
+    }
 }
 
 impl BfdSessions {
@@ -269,6 +297,10 @@ impl BfdSessions {
             }
             None => {
                 self.sessions.remove(&key);
+                let mut k = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+                k.up.remove(&key);
+                k.adopted.remove(&key);
+                drop(k);
                 if let Some(b) = &self.client {
                     let _ = b.deregister(&key);
                 }
@@ -278,9 +310,11 @@ impl BfdSessions {
 
     /// The service has come or gone. `tell` gets the sessions that fail (`false`) or come up.
     pub fn service(&mut self, name: &str, b: Option<Arc<dyn Bfd>>, tell: impl Fn(SessionKey, bool) + Send + Sync + 'static) {
+        let known = self.known.clone();
         let sink = move |ev: BfdEvent| {
-            if ev.failed() || ev.state == bfd_api::SessionState::Up && ev.previous != ev.state {
-                tell(ev.key, !ev.failed());
+            let r = known.lock().unwrap_or_else(PoisonError::into_inner).event(&ev);
+            if let Some(up) = r {
+                tell(ev.key, up);
             }
         };
         self.client = b.and_then(|b| b.connect(name, Box::new(sink)).ok());
@@ -289,5 +323,37 @@ impl BfdSessions {
                 let _ = b.register(*k, p.clone());
             }
         }
+    }
+    /// The sessions that are up, for the process that takes the place of this one.
+    pub fn up(&self) -> BTreeSet<SessionKey> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner).up.clone()
+    }
+
+    /// These were up for the old process. To be called before [`BfdSessions::set`], which
+    /// registers them for this one: a session that is down by then has failed meanwhile, and
+    /// `tell` gets it.
+    pub fn adopt(&mut self, up: BTreeSet<SessionKey>) {
+        let mut k = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        k.adopted.clone_from(&up);
+        k.up = up;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bfd_api::SessionState::{self, *};
+
+    #[test]
+    fn sessions_of_the_old_process() {
+        let key = |i| SessionKey::single_hop("10.0.0.1".parse().unwrap(), i, rib_api::VrfId(0));
+        let ev = |i, state: SessionState, previous| BfdEvent { key: key(i), state, previous, diag: bfd_api::Diag::None, remote_control_plane_independent: false };
+        let mut k = Known { up: [key(1), key(2)].into(), adopted: [key(1), key(2)].into() };
+        // As it was; and one that has failed when nobody was told.
+        assert_eq!((k.event(&ev(1, Up, Up)), k.event(&ev(2, Down, Down))), (None, Some(false)));
+        // What comes later, and others, are as always.
+        assert_eq!((k.event(&ev(3, Down, Down)), k.event(&ev(3, Up, Down)), k.event(&ev(2, Down, Down))), (None, Some(true), None));
+        assert_eq!(k.event(&ev(1, Down, Up)), Some(false));
+        assert_eq!(k.up, [key(3)].into());
     }
 }
