@@ -2,6 +2,7 @@
 
 use ldp::packet::{self, Body, Capabilities, Fec, Hello, Init, LabelMsg, LabelOp, Message, PORT};
 use ldp_api::LdpSync;
+use module_api::{CmdError, Command, ConfigLine, Context, Instance, Module, Stop};
 use proto_rt::wire::Rd;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
@@ -916,4 +917,84 @@ fn a_connection_goes_on() {
     eventually("the session", 5, || up(&h, "0.9.9.9"));
     f.write(Body::Label(LabelMsg::new(LabelOp::Mapping, Fec::Prefix("20.0.0.1/32".parse().unwrap()), Some(77))));
     eventually("the label", 5, || h.show("show mpls ldp binding 20.0.0.1/32").contains(" 77 "));
+}
+
+/// LDP, with commands that stop it for a restart, and start it again.
+struct Restarts;
+struct Restarted {
+    ctx: Context,
+    inner: Mutex<Arc<dyn Instance>>,
+    lines: Mutex<Vec<ConfigLine>>,
+}
+impl Module for Restarts {
+    fn name(&self) -> &'static str {
+        "ldp"
+    }
+    fn commands(&self) -> &'static [Command] {
+        ldp::MODULE.commands()
+    }
+    fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
+        let inner = Mutex::new(ldp::MODULE.start(ctx.clone())?);
+        Ok(Arc::new(Restarted { ctx, inner, lines: Mutex::default() }))
+    }
+}
+impl Restarted {
+    fn inner(&self) -> Arc<dyn Instance> {
+        self.inner.lock().unwrap().clone()
+    }
+}
+impl Instance for Restarted {
+    fn configure(&self, lines: &[ConfigLine]) -> Vec<Result<(), CmdError>> {
+        self.lines.lock().unwrap().extend_from_slice(lines);
+        self.inner().configure(lines)
+    }
+    fn running_config(&self) -> String {
+        self.inner().running_config()
+    }
+    fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
+        match line {
+            "stop for a restart" => {
+                self.ctx.hold_routes(secs(60));
+                self.inner().stop(Stop::Restart);
+            }
+            "start again" => {
+                let new = ldp::MODULE.start(self.ctx.clone()).unwrap();
+                new.configure(&self.lines.lock().unwrap());
+                *self.inner.lock().unwrap() = new;
+            }
+            l => return self.inner().command(l, out),
+        }
+        Ok(())
+    }
+    fn stop(&self, why: Stop) {
+        self.inner().stop(why);
+    }
+}
+
+#[test]
+fn a_restart_leaves_the_labels() {
+    if !available() || !has_mpls() {
+        return;
+    }
+    let n = row(["a", "b", "c"]);
+    let ha = Host::start(&n[0], &[&ldp::MODULE], &conf(1, &["eth0"], "", ""));
+    let hb = Host::start(&n[1], &[&Restarts], &conf(2, &["eth0", "eth1"], "", ""));
+    let _hc = Host::start(&n[2], &[&ldp::MODULE], &conf(3, &["eth1"], "", ""));
+    let ready = || up(&hb, "1.1.1.1") && up(&hb, "3.3.3.3") && ["1.1.1.1", "3.3.3.3"].iter().all(|a| hb.show(&format!("show mpls ldp binding {a}/32")).contains(" yes"));
+    eventually("sessions and labels", 25, ready);
+    let table = || (hb.show("show mpls fec"), hb.show("show mpls table"), n[1].sh("ip -f mpls route"));
+    let complete = || {
+        let (fecs, labels, _) = table();
+        fecs.contains("1.1.1.1/32") && fecs.contains("3.3.3.3/32") && labels.contains("10.0.1.1") && labels.contains("10.0.2.3")
+    };
+    std::thread::sleep(secs(1));
+    let before = table();
+    assert!(complete(), "{before:?}");
+    let _ = hb.show("stop for a restart");
+    assert!(!up(&ha, "2.2.2.2"), "it says goodbye");
+    std::thread::sleep(secs(1));
+    assert_eq!(table(), before);
+    let _ = hb.show("start again");
+    eventually("sessions and labels", 25, ready);
+    assert!(complete());
 }
