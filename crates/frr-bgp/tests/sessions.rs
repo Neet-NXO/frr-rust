@@ -51,7 +51,7 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.tx.send(Event::Stop);
+        let _ = self.tx.send(Event::Stop { back: true });
         let _ = self.thread.take().unwrap().join();
         let rt = self.rt.take().unwrap();
         let _ = rt.block_on(self.sessions.take().unwrap());

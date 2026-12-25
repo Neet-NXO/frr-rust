@@ -18,7 +18,7 @@ const RED: &str = "router bgp 65000 vrf red
 ";
 
 impl Net {
-    fn rule(&mut self, from: u8, f: Family, raw: &[u8], a: Option<&str>) {
+    pub(super) fn rule(&mut self, from: u8, f: Family, raw: &[u8], a: Option<&str>) {
         let i = Nlri { key: Key::Raw(raw.into()), path_id: 0, label: 0 };
         let a = a.map(|a| attrs(from, self.sims[&from].ebgp, a));
         let d = self.encode(from, f, &[i], a.as_ref());

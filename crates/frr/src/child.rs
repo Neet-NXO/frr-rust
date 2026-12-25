@@ -240,7 +240,11 @@ impl Child {
                 return Ok(());
             }
             Op::Recent => wire::put(&logging::recent(), &mut answer),
-            Op::Ready => self.ready.store(true, Ordering::Release),
+            Op::Ready => {
+                let all = body.first() == Some(&1);
+                let _ = self.ctx.guard(|| live.loaded(all));
+                self.ready.fetch_or(all, Ordering::AcqRel);
+            }
             Op::Restart => self.restart("as asked"),
         }
         answer.push(b'.');

@@ -129,6 +129,11 @@ pub trait Instance: Send + Sync {
     /// fails does not stop the others.
     fn configure(&self, lines: &[ConfigLine]) -> Vec<Result<(), CmdError>>;
 
+    /// After a start, the whole configuration has been given to `configure`; `all`: that of
+    /// the other modules as well. Can be called again. The RIB returns only when the kernel
+    /// has all rules, and the others get their configuration after that.
+    fn loaded(&self, _all: bool) {}
+
     /// The configuration in effect, in FRR's syntax, without defaults. Given to
     /// `configure` of a fresh instance it must have the same effect. Objects shared
     /// with other modules may be included; the host merges equal lines.

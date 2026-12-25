@@ -20,6 +20,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::os::unix::net::UnixListener;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -176,6 +177,8 @@ pub struct Host {
     pub grammar: Grammar,
     /// Held while the configuration changes and while modules start and stop.
     order: Mutex<()>,
+    /// The modules have what is in the configuration file.
+    loaded: AtomicBool,
     tx: Mutex<Sender<Event>>,
     confirm: Mutex<Option<Confirm>>,
     /// Held during each change as a whole, see [`crate::saving`].
@@ -229,6 +232,7 @@ impl Host {
             services: Services::default(),
             grammar,
             order: Mutex::default(),
+            loaded: AtomicBool::new(false),
             tx: Mutex::new(tx),
             confirm: Mutex::default(),
             listeners: Mutex::default(),
@@ -293,6 +297,7 @@ impl Host {
                 }
             }
         }
+        host.all_loaded();
         host.begin_saving(read_now).map_err(|e| format!("cannot save the configuration: {e}"))?;
         let h = host.clone();
         let t = std::thread::Builder::new().name("supervisor".into()).spawn(move || h.supervise(rx)).map_err(|e| e.to_string())?;
@@ -373,6 +378,26 @@ impl Host {
     /// The first module without a process that needs this statement at least so much.
     fn for_idle(&self, l: &ConfigLine, least: Need) -> Option<usize> {
         self.slots.iter().position(|s| s.demand.is_some_and(|d| (d.need)(l) >= least) && lock(&s.state).idle)
+    }
+
+    /// Move a statement out of sections that do not know it, if one further out does: in
+    /// files without `exit`, as FRR wrote them up to version 7.
+    fn lift(&self, l: &mut ConfigLine) {
+        let known = |l: &ConfigLine| {
+            let (no, w) = l.words();
+            !matches!(self.grammar.resolve(l.section(), &w, no), Match::Unknown(_))
+        };
+        if l.path.is_empty() || known(l) {
+            return;
+        }
+        let mut out = l.clone();
+        while let [rest @ .., _] = &*out.path {
+            out.path = rest.into();
+            if known(&out) {
+                *l = out;
+                return;
+            }
+        }
     }
 
     /// Modules without a process that has to judge these statements.
@@ -668,9 +693,22 @@ impl Host {
         if let Some(r) = &live.remote {
             // What SNMP shows is complete only now.
             let _ = r.ask(Op::Snmp, lock(&self.snmp).as_bytes());
-            let _ = r.ask(Op::Ready, &[]);
+        }
+        if self.loaded.load(Ordering::Acquire) {
+            let _ = live.ctx.guard(|| live.instance.loaded(true));
         }
         Ok(())
+    }
+
+    fn all_loaded(&self) {
+        let _o = lock(&self.order);
+        self.loaded.store(true, Ordering::Release);
+        for s in &self.slots {
+            let live = lock(&s.state).live.clone();
+            if let Some(l) = live {
+                let _ = l.ctx.guard(|| l.instance.loaded(true));
+            }
+        }
     }
 
     /// Prefix lists, access lists, route maps, key chains and the name, for a module that
@@ -1105,6 +1143,11 @@ impl Host {
             g.note(&l);
             todo.push((n, l));
         }
+        if !self.loaded.load(Ordering::Acquire) {
+            // The RIB has to know its rules before others go on. So it is not left to them to
+            // find out that a statement is for a section further out.
+            todo.iter_mut().for_each(|t| self.lift(&mut t.1));
+        }
         let begun: Vec<usize> = todo.iter().map(|t| t.0).collect();
         let mine: Vec<ConfigLine> = todo.iter().map(|t| t.1.clone()).collect();
         self.start_needed(&self.needed(&mine));
@@ -1128,6 +1171,10 @@ impl Host {
                     let Some(live) = live.filter(|_| !down[i]) else { continue };
                     match self.feed(i, &live, &batch) {
                         Ok(r) => {
+                            if !self.loaded.load(Ordering::Acquire) {
+                                // The RIB comes first and returns when its rules work.
+                                let _ = live.ctx.guard(|| live.instance.loaded(false));
+                            }
                             for (n, r) in r.into_iter().enumerate().take(batch.len()) {
                                 known[n] |= r != Err(CmdError::Unknown);
                                 match r {

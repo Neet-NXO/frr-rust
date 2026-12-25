@@ -8,6 +8,7 @@
 
 pub mod evpn;
 pub mod flow;
+mod gate;
 pub mod export;
 mod import;
 mod labels;
@@ -197,7 +198,8 @@ pub enum Event {
     Tap { peer: PeerId, epoch: u32, data: Vec<u8> },
     /// SNMP asks for an object, or for the one after it.
     Mib { oid: Vec<u32>, next: bool, reply: Sender<Option<(Vec<u32>, module_api::snmp::Value)>> },
-    Stop,
+    /// `back`: this process or another one goes on soon, and packets are forwarded meanwhile.
+    Stop { back: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -576,6 +578,9 @@ pub struct Engine {
     snmp: snmp::State,
     rejoin: rejoin::Rejoin,
     left: rejoin::Left,
+    gate: gate::Gate,
+    /// Packets were forwarded all the time since an earlier process of BGP.
+    pub kept_forwarding: bool,
     spawn: Spawn,
 }
 
@@ -643,6 +648,8 @@ impl Engine {
             snmp: Default::default(),
             rejoin: Default::default(),
             left: Default::default(),
+            gate: gate::Gate::new(true),
+            kept_forwarding: false,
             spawn: spawn.clone(),
         };
         (e, Handle { tx, ctl: ctl_rx })
@@ -753,18 +760,19 @@ impl Engine {
                     self.tap(peer, &data);
                 }
             }
-            Event::Stop => self.stop(),
+            Event::Stop { back } => self.stop(back),
         }
     }
 
     /// Shut down. With graceful restart the connections just end, and the
-    /// neighbours keep our routes until we are back.
-    fn stop(&mut self) {
+    /// neighbours keep our routes until we are back. Without a way for their packets
+    /// until then, they had better look for another one at once.
+    fn stop(&mut self, back: bool) {
         self.stopping = true;
-        let ids: Vec<PeerId> = self.live_peers().filter(|p| self.insts[p.inst].conf.gr_mode(&p.conf) != GrMode::Restart).map(|p| p.id).collect();
+        let ids: Vec<PeerId> = self.live_peers().filter(|p| !back || self.insts[p.inst].conf.gr_mode(&p.conf) != GrMode::Restart).map(|p| p.id).collect();
         for id in ids {
             if let Some(s) = &self.peer(id).sess {
-                s.out.send(Out::Close(Notification::cease(2, "")));
+                s.out.send(Out::Close(self.hard_reset(id, Notification::cease(2, ""))));
             }
         }
     }
@@ -950,7 +958,11 @@ impl Engine {
     }
 
     fn pick_vrf(&mut self, i: usize) {
-        let Some(name) = self.insts[i].conf.vrf.clone() else { return };
+        let Some(name) = self.insts[i].conf.vrf.clone() else {
+            // Sessions from before the router ID is known would only be ended again.
+            self.insts[i].vrf_ready = !self.gate.used || self.insts[i].conf.router_id.is_some() || self.vrfs.contains_key("default");
+            return;
+        };
         match self.vrfs.get(&name) {
             Some(v) => {
                 self.insts[i].vrf = v.id;
@@ -998,7 +1010,8 @@ impl Engine {
             domainname: self.conf.domainname.clone().unwrap_or_default(),
             gr_time: n.gr_restart_time,
             gr_restarting: inst.hold_until.is_some() && n.gr_restart,
-            gr_forwarding: n.gr_preserve_fw,
+            // Also since an earlier session of this process.
+            gr_forwarding: n.gr_preserve_fw && (self.kept_forwarding || self.by_addr.get(&(i, c.addr)).is_some_and(|p| self.peer(*p).ups > 0)),
             gr: n.gr_mode(c) != GrMode::Disable,
             gr_restarter: n.gr_mode(c) == GrMode::Restart,
             llgr_time: n.llgr_stale_time,
@@ -1385,6 +1398,8 @@ impl Engine {
             s.out.send(Out::Close(n.clone()));
         }
         self.peer_traps(id, false);
+        // The next session begins differently from the first one after a restart.
+        self.update_sessions();
         let p = self.peer(id);
         let inst = p.inst;
         let conf = &self.insts[inst].conf;
@@ -2015,6 +2030,7 @@ impl Engine {
         self.evpn_refresh();
         self.ls_refresh();
         self.dirty_since = None;
+        self.gate_prepare();
         for _ in 0..8 {
             let mut again = false;
             for i in 0..self.insts.len() {
@@ -2036,7 +2052,7 @@ impl Engine {
                 break;
             }
         }
-        self.flow_update();
+        self.gate_pass();
         self.monitor();
         self.flush_groups(idle);
     }
@@ -2264,12 +2280,6 @@ impl Engine {
         }
     }
 
-    fn submit(&self, b: RouteBatch) {
-        if let Some(tx) = self.fib_tx.as_ref().filter(|_| !b.is_empty()) {
-            let _ = tx.send(rejoin::Fib::Routes(b));
-        }
-    }
-
     fn route_attrs(&self, i: usize, f: Family, tab: &Tab, d: DestId, b: &Path) -> Option<Fib> {
         let conf = &self.insts[i].conf;
         let af = &conf.af[f as usize];
@@ -2484,6 +2494,7 @@ impl Engine {
                 self.regroup(&Changes::default());
             }
         }
+        self.gate_tick();
         self.left_tick();
         self.damp_tick();
         self.monitor_tick();

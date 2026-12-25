@@ -20,6 +20,7 @@ mod ls;
 mod monitor;
 mod families;
 mod flow;
+mod gate;
 mod options;
 mod order;
 mod rib;
@@ -78,8 +79,14 @@ fn net(peers: &[u8], more: &str) -> Net {
 
 impl Net {
     fn new(rib: Option<Arc<rib::Mock>>, conf: &str) -> Net {
+        Net::with(rib, conf, |_| {})
+    }
+
+    /// `f` is called before there is a configuration.
+    fn with(rib: Option<Arc<rib::Mock>>, conf: &str, f: impl FnOnce(&mut Engine)) -> Net {
         let (mut e, h) = Engine::new(rib.clone().map(|r| r as _));
         std::mem::forget(h.tx);
+        f(&mut e);
         let w = e.configure(conf).unwrap();
         assert!(w.is_empty(), "unsupported: {w:?}");
         let mut n = Net { e, ctl: h.ctl, sims: BTreeMap::new(), started: BTreeMap::new(), epoch: 0, rib };

@@ -7,7 +7,7 @@
 ## 使用
 
 ```
-zebrad -f /etc/frr-rust/zebra.conf        # -g 秒数：平滑重启，协议恢复后即结束，最多等这么久（协议可另定上限）；-r：退出时保留路由
+zebrad -f /etc/frr-rust/zebra.conf        # -r：退出时保留路由和过滤器，下次启动时先换规则、再撤旧路由；-g 秒数：旧路由保留到协议恢复，最多等这么久（协议可另定上限）
 zctl -c 'show interface brief'
 zctl -c 'vrf RED' -c 'table 100'
 zctl -c 'interface eth1 vrf RED' -c 'ip address 192.0.2.1/24' -c 'no shutdown'

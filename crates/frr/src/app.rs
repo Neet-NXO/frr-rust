@@ -28,8 +28,10 @@ is started again if it dies. Command line: vtysh
   -d DIR     state that survives restarts (default /var/lib/frr)
   -g SECS    keep the routes of the previous run while protocols start, until
              they are complete, for at most this long or the restart time that is
-             configured for BGP or OSPF; 0 (default): do not keep them
-  -r         leave the routes in the kernel at exit
+             configured for BGP or OSPF; 0 (default): withdraw them as soon as
+             the filters and policy routing of this run are complete
+  -r         leave routes and filters in the kernel at exit, for the next run to
+             replace
   -x NAME    do not start this module; can be repeated
   -P PORTS   offer the command line to telnet on these ports, for example
              2600,2601; `frr` stands for those of all of FRR's daemons
@@ -180,6 +182,7 @@ pub fn main(modules: impl Fn(&Args) -> Vec<Box<dyn Module>>, services: &'static 
         return ExitCode::FAILURE;
     }
     guard::set_retain(a.retain);
+    module_api::context::set_graceful(a.graceful != 0);
     logging::init();
     let r = match a.child.clone() {
         None => run_guard(&a, &all, services),

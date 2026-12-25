@@ -37,7 +37,8 @@ usage() {
 Usage: install.sh [options]
 Installs the newest release of frr-rust. FRR, from packages or built from its source,
 is replaced: its configuration is tried out first and then taken over, its routes stay
-in the kernel meanwhile, and it comes back by itself if the new program does not start.
+in the kernel until the new program has started and withdraws them, and FRR comes back
+by itself if it does not start.
 
   --check          tell what is here and what would be done, and change nothing
   -y, --yes        replace FRR without asking
@@ -580,8 +581,8 @@ set_aside() {
 
 stop_old() {
 	local u p
-	# Killed, not stopped: FRR would remove its routes from the kernel. The new program
-	# takes them over and removes those that nobody announces any more.
+	# Killed, not stopped: FRR would remove its routes from the kernel. They stay until
+	# the filters and policy routing of the new program work, which then withdraws them.
 	for u in $UNITS; do
 		quiet systemctl kill -s KILL "$u" || true
 		quiet systemctl stop "$u" || true
@@ -619,7 +620,7 @@ replace_frr() {
 	local f before
 	before=$(main_pid)
 	if [ $OLD != none ]; then
-		step "Stopping FRR; its routes stay in the kernel"
+		step "Stopping FRR; its routes stay in the kernel until the new program has started"
 		stop_old
 		# These would take precedence over what the package brings.
 		for f in /etc/systemd/system/frr.service /etc/systemd/system/frr.service.d $OLD_FILES; do

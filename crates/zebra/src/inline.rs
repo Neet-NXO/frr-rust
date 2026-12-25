@@ -358,10 +358,10 @@ pub fn whole6(s: &mut NlSock, mut send: impl FnMut(&[u8])) {
     }
 }
 
-/// Delete all routes in the kernel that are, or look like, ours.
-pub fn sweep(s: &mut NlSock) {
+/// Delete all routes in these tables of the kernel that are, or look like, ours.
+pub fn sweep(s: &mut NlSock, tables: impl Fn(u32) -> bool) {
     let mut doomed = vec![];
-    if let Err(e) = crate::net::dump_routes(s, 0, |r| if is_ours(&r) { doomed.push(r) }) {
+    if let Err(e) = crate::net::dump_routes(s, 0, |r| if is_ours(&r) && tables(r.table) { doomed.push(r) }) {
         crate::log!("reading old routes: {e}");
     }
     // Answers come for failures only, such as for what is gone already; many at a time.

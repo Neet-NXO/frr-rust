@@ -31,6 +31,10 @@ pub struct Options {
     pub workers: usize,
     /// How to start threads.
     pub spawn: Spawn,
+    /// No route goes to the RIB or to a neighbour before the Flowspec rules are complete.
+    pub wait_for_rules: bool,
+    /// Packets were forwarded all the time since an earlier process of BGP.
+    pub kept_forwarding: bool,
     /// Called on each thread of the session runtime.
     pub on_thread_start: Arc<dyn Fn() + Send + Sync>,
 }
@@ -46,6 +50,8 @@ impl Default for Options {
             sessions: Default::default(),
             workers: 0,
             spawn: spawner(),
+            wait_for_rules: false,
+            kept_forwarding: false,
             on_thread_start: Arc::new(|| {}),
         }
     }
@@ -103,6 +109,8 @@ impl Bgp {
         if let Some(t) = o.ted {
             engine.ls.set_source(t, h.tx.clone());
         }
+        engine.wait_for_rules(o.wait_for_rules);
+        engine.kept_forwarding = o.kept_forwarding;
         let warn = engine.configure(&o.config)?;
         for e in o.events {
             engine.handle(Event::Rib(e));
@@ -183,7 +191,7 @@ impl Bgp {
     pub fn stopper(&self) -> impl Fn() + Send + 'static {
         let tx = self.tx.clone();
         move || {
-            let _ = tx.send(Event::Stop);
+            let _ = tx.send(Event::Stop { back: true });
         }
     }
 
@@ -193,9 +201,10 @@ impl Bgp {
         self.done.recv().map_err(|_| "BGP stopped unexpectedly".into())
     }
 
-    /// Close all sessions and wait for the end.
-    pub fn stop(self) -> Result<(), String> {
-        self.stopper()();
+    /// Close all sessions and wait for the end. `back`: another process goes on soon, and
+    /// packets are forwarded meanwhile; so neighbours that can do so keep our routes.
+    pub fn stop(self, back: bool) -> Result<(), String> {
+        let _ = self.tx.send(Event::Stop { back });
         self.wait()
     }
 }
@@ -266,7 +275,7 @@ fn local_interfaces() -> Vec<rib_api::InterfaceInfo> {
 
 impl Drop for Bgp {
     fn drop(&mut self) {
-        let _ = self.tx.send(Event::Stop);
+        let _ = self.tx.send(Event::Stop { back: true });
         // Closed or already received: nothing to wait for.
         let _ = self.done.recv();
     }
