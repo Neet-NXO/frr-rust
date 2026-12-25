@@ -142,7 +142,7 @@ exit
     }
 
     // Each comes back after it was killed, without the route ever being gone.
-    for name in ["ldp", "rip", "bfd"] {
+    for name in ["ldp", "rip", "bfd"].into_iter().filter(|n| labels || *n != "ldp") {
         let events = || b.show("show bfd peers counters").lines().filter(|l| l.contains("Session ")).collect::<String>();
         let old = a.child(name).unwrap_or_else(|| panic!("no process {name}"));
         let seen = events();

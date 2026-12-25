@@ -17,6 +17,8 @@
 | 功能 | 主线内核 | 消失的命令 |
 |---|---|---|
 | VRF（VRF 设备和 l3mdev 规则） | 4.8 | `vrf NAME`、所有语句和 `show`、`clear` 里的 `vrf NAME`、`nexthop-vrf`、`import vrf`、`match source-vrf`。`vrf default` 仍可用 |
+| 从 VRF 发出 IPv4 组播报文 | 4.10 | `router ospf`、`router rip`、`router eigrp` 的 `vrf NAME`，以及它们的 `show`、`clear` 里的 `vrf NAME`。VRF 里的 VRRP（IPv4）不启动并记日志，否则每台都会成为主路由器 |
+| VRF 里的组播路由 | IPv4 4.12，IPv6 4.20 | `router pim vrf`、`router pim6 vrf`、VRF 里的 `ip mroute`、`ip igmp`、`ipv6 mld`，以及相应 `show`、`clear` 里的 `vrf NAME`。VRF 里的接口即使写了 `ip pim` 也不启用，否则邻居会把流量发给一台无法转发的路由器 |
 | MPLS（模块 `mpls_router`、`mpls_iptunnel`） | 4.3 | `mpls ...`（含 LDP）、静态路由的 `label`、OSPF 和 IS-IS 的 `segment-routing`、TI-LFA、SR policy、BGP 的 labeled-unicast 地址族、`label vpn`、`nexthop vpn`；SRv6 也没有时还有 `import vpn`、`export vpn`、`rd vpn`、`rt vpn`。`address-family ipv4 vpn` 保留，路由反射器不需要内核支持 |
 | SRv6（seg6 封装与 seg6local） | 4.14 | `segment-routing srv6`、`sid ...`、静态路由的 `segments` |
 | SRv6 微段（uSID） | 6.1 | locator 的 `behavior usid`、`format usid-*` |
@@ -39,7 +41,12 @@ DISTROS
 | 下一跳对象（nexthop object） | 5.3 | 每条路由自带下一跳。IPv4 用原子替换。IPv6 不用 `NLM_F_REPLACE`：旧内核替换多下一跳路由时，有的只换掉其中一个，有的会损坏链表；改为用 20、21 两个度量值轮换，先加新路由再逐个删除旧的下一跳，任何时刻内核里至少有一条。下一跳变化时要重写所有使用它的路由，路由多时比新内核慢 |
 | SRv6 段 End.DT6 用于 VRF（`vrftable`） | 5.11 | 直接按表号查表。转发相同；发往本路由器自己 VRF 内地址的报文会被旧内核丢弃 |
 | SRv6 的倒数第二跳弹出（`flavor psp`） | 6.3 | 由最后一台路由器去掉段列表 |
-| 网桥表项的活动通知（MLAG） | 5.9 | 主机从哪台听到的判断变慢，主机离开后表项清理较晚 |
+| VRF 里的套接字能收到发往接口的报文 | IPv4 4.14，IPv6 5.0 | 组播组在 VRF 设备上也加入一次；OSPF、RIPng、BFD 和 BGP 另用不绑定 VRF 的套接字接收，按来源接口区分 |
+| 同一端口在多个 VRF 里监听 | 5.0 | 使用 `SO_REUSEPORT` |
+| 网桥表项的活动通知（MLAG） | 5.9 | 每 3 秒读取一次网桥表，判断主机是否还在、由哪台听到，最多晚几秒 |
+| bond 成员的 LACP 对端状态（MLAG） | 5.5 | 读取 `/proc/net/bonding` |
+| 清除 bond 的 LACP 系统标识（取消 MLAG 时） | 5.16 | 改为 bond 自己的 MAC，效果相同 |
+| 链路本地地址 `addrgenmode random`（VRRP） | 4.5 | 需要手工给每台路由器的 macvlan 加一个不同的链路本地地址，见 [`vrrp`](../crates/vrrp/README.md) |
 | 端口的备用下一跳（`backup_nhid`） | 6.6 | 与 `evpn mh redirect-off` 相同：端口断开后逐个主机改走隧道 |
 | 接口 protodown | 4.1，且要驱动支持 | 直接关闭接口；重新启用时补回随之消失的 IPv6 地址 |
 | IPv6 路由的下一跳权重 | 4.16 | 内核忽略权重，平均分担 |
@@ -57,7 +64,7 @@ DISTROS
 
 ## 怎样测试
 
-`FRR_TEST_LACKS` 让程序把一些功能当作没有，只用于测试，用逗号分隔：`vrf`、`mpls`、`srv6`、`evpn`、`mlag`、`via6`、`rule-ports`、`nexthop-objects`、`encap`、`namespaces`，以及 `usid`、`segments-v4`、`evpn-mh`、`sources`、`resilient`、`filters`。`nothing` 表示不检测，全部当作具备，例如 `tools/commands.py` 统计命令覆盖率时。
+`FRR_TEST_LACKS` 让程序把一些功能当作没有，只用于测试，用逗号分隔：`vrf`、`mpls`、`srv6`、`evpn`、`mlag`、`via6`、`rule-ports`、`nexthop-objects`、`encap`、`namespaces`，以及 `vrf-groups`、`vrf-multicast`、`vrf-multicast6`、`usid`、`segments-v4`、`evpn-mh`、`sources`、`resilient`、`filters`。`nothing` 表示不检测，全部当作具备，例如 `tools/commands.py` 统计命令覆盖率时。
 
 ```sh
 FRR_TEST_LACKS=nexthop-objects cargo test -p zebra --test system
@@ -78,6 +85,6 @@ VMTEST_EXTRA="/bin/bash target/debug/frr target/debug/vtysh" \
 VM_PARTIAL=1 KERNEL_ROOT=deb-4.19 tools/vmroot.sh target/debug/.../system-*
 ```
 
-`tools/vm-routing.sh` 在两个命名空间里各运行一份完整程序，用 OSPF、OSPFv3 和 iBGP 交换路由，检查 ECMP、断开一条链路、恢复、`commit check`、退出后清理路由。
+`tools/vm-routing.sh` 在两个命名空间里各运行一份完整程序，用 OSPF、OSPFv3 和 iBGP 交换路由，检查 ECMP、断开一条链路、恢复、`commit check`、退出后清理路由；内核有 VRF 时，还在 VRF 里运行 OSPF、OSPFv3 和经链路本地地址的 BGP、BFD。
 
 RESULTS

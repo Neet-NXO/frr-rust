@@ -266,5 +266,7 @@ fn with_bfd() {
     });
     // Its packets to one address are lost, those to all are not: only BFD notices.
     b.sh("ip neigh replace 10.0.1.1 lladdr 02:00:00:00:00:99 nud permanent dev eth0");
-    eventually("failure noticed", 4, || !has(&a, "10.0.2.0/24"));
+    // Until the two have agreed on something faster, it takes three packets of one second. RIP
+    // itself would need minutes.
+    eventually("failure noticed", 10, || !has(&a, "10.0.2.0/24"));
 }

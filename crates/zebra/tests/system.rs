@@ -457,9 +457,11 @@ fn interfaces_of_all_kinds() {
         let l = ip("link");
         !l.contains("d0.7@") && !l.contains("mv0@")
     });
+    eventually("no longer configured", || !h.run("show running-config").unwrap().contains("interface d0\n"));
     wait();
+    // They have not been shut down, although the kernel does that on the way.
     let c = h.run("show running-config").unwrap();
-    assert!(!c.contains("interface d0\n") && c.contains("interface d0.7") && c.contains("interface mv0"), "{c}");
+    assert!(c.contains("interface d0.7\n type vlan 7 parent d0\n master br0\n no shutdown") && c.contains("interface mv0"), "{c}");
     ip("link add d0 type dummy");
     eventually("children", || ip("link show master br0").contains("d0.7@d0") && ip("addr").contains("10.6.0.1/32"));
 }

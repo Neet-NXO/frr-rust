@@ -50,6 +50,8 @@ use std::time::{Duration, Instant};
 /// How long to wait for an explanation (link down, parent deleted) before taking
 /// the disappearance of an address or interface for the administrator's wish.
 const GRACE: Duration = Duration::from_millis(200);
+/// The kernel shuts an interface down before it deletes it, with those on top of it.
+const ENDING: Duration = Duration::from_millis(500);
 /// First delay before trying a refused route again; doubles each time.
 const RETRY: Duration = Duration::from_secs(1);
 /// Batches handed to the kernel thread at a time. Few, so that routes that
@@ -429,6 +431,8 @@ struct IfState {
     /// Those that have disappeared, and when.
     missing: Vec<(Cidr, Instant)>,
     last_down: Option<Instant>,
+    /// Shut down on the system, which may be the beginning of its end.
+    lowered: Option<Instant>,
     gone: Option<Instant>,
     /// Changes the kernel refused. Not tried again until something changes.
     failed: BTreeMap<String, String>,
@@ -657,7 +661,7 @@ impl Server {
 
     fn timeout(&self) -> i32 {
         let t = now();
-        let soon = self.ifs.values().any(|i| !i.missing.is_empty() || i.gone.is_some()) || !self.vrf_gone.is_empty();
+        let soon = self.ifs.values().any(|i| !i.missing.is_empty() || i.gone.is_some() || i.lowered.is_some()) || !self.vrf_gone.is_empty();
         let hold = self.holds.values().map(|h| h.until).min();
         [self.resync_at, self.foreign_audit_at, self.retry_at, self.sweep_at, self.statics.bfd.next(), self.evpn_next(), self.mlag.next(), self.tuning.next(), self.rib.next_death(), hold, soon.then(|| t + GRACE / 2)]
             .into_iter()
@@ -715,7 +719,7 @@ impl Server {
     fn timers(&mut self) {
         let t = now();
         let due = |d: Option<Instant>| d.is_some_and(|d| d <= t);
-        if self.ifs.values().any(|i| !i.missing.is_empty() || i.gone.is_some()) || !self.vrf_gone.is_empty() {
+        if self.ifs.values().any(|i| !i.missing.is_empty() || i.gone.is_some() || i.lowered.is_some()) || !self.vrf_gone.is_empty() {
             self.net_dirty = true;
             self.settle_net();
         }
@@ -1546,8 +1550,12 @@ impl Server {
             let new = Seen { up: l.up(), mtu: l.mtu, mac: l.mac.clone(), alias: l.alias.clone(), master: l.master };
             if let Some(old) = s.seen.replace(new.clone()) {
                 if old.up != new.up && !self.held_down.contains_key(&l.index) && c.up.is_some_and(|u| u != new.up) {
-                    crate::log!("{name}: set {} on the system", if new.up { "up" } else { "down" });
-                    c.up = Some(new.up);
+                    if new.up {
+                        crate::log!("{name}: set up on the system");
+                        c.up = Some(true);
+                    } else {
+                        s.lowered = Some(t);
+                    }
                 }
                 if old.mtu != new.mtu && c.mtu.is_some_and(|m| m != new.mtu) {
                     crate::log!("{name}: MTU set to {} on the system", new.mtu);
@@ -1564,6 +1572,13 @@ impl Server {
                     crate::log!("{name}: master changed to {} on the system", master.as_deref().unwrap_or("none"));
                     c.master = master;
                 }
+            }
+            if l.up() || c.up != Some(true) {
+                s.lowered = None;
+            } else if s.lowered.is_some_and(|d| t >= d + ENDING) {
+                s.lowered = None;
+                crate::log!("{name}: set down on the system");
+                c.up = Some(false);
             }
             let have = net.addrs(l.index);
             let on = |a: &Cidr| have.iter().any(|h| h.cidr == *a);
@@ -1797,7 +1812,7 @@ impl Server {
             if let Some(m) = c.mtu.filter(|m| *m != l.mtu) {
                 attempt(s, name, &format!("set MTU {m}"), || set_mtu(ctl, i, m));
             }
-            if let Some(up) = c.up.filter(|u| *u != l.up() && !self.held_down.contains_key(&i)) {
+            if let Some(up) = c.up.filter(|u| *u != l.up() && !self.held_down.contains_key(&i) && s.lowered.is_none()) {
                 let what = if up { "bring up" } else { "shut down" };
                 if attempt(s, name, what, || set_up(ctl, i, up)) {
                     continue;
@@ -2163,6 +2178,9 @@ impl Server {
             }
             ["no", "shutdown"] => {
                 c.up = Some(true);
+                if let Some(s) = self.ifs.get_mut(&name) {
+                    s.lowered = None;
+                }
                 Ok(())
             }
             ["mtu", m] => m.parse().map(|m| c.mtu = Some(m)).map_err(|_| "invalid MTU".into()),

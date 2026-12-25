@@ -30,6 +30,9 @@ const POLL: Duration = Duration::from_secs(3);
 /// How often to look, and for how long, whether the other end of a bond takes frames.
 const LOOK: Duration = Duration::from_millis(100);
 const WITHOUT_LACP: Duration = Duration::from_secs(5);
+/// The kernel notices every tenth of a second that a member has a link again, and only then
+/// forgets what its other end has said.
+const FORGET: Duration = Duration::from_millis(500);
 /// So long a filter of a previous process stays without anybody who wants it.
 const LEFTOVER: Duration = Duration::from_secs(60);
 pub(super) const TABLE: &str = "bridge frr_mlag";
@@ -75,6 +78,8 @@ pub(super) struct Mlag {
     /// Bonds whose other end takes frames, and those where it does not yet, since when.
     ready: BTreeSet<u32>,
     waiting: BTreeMap<u32, Instant>,
+    /// Bonds that were down: what the kernel says about the other end can be from before.
+    stale: BTreeSet<u32>,
     look_at: Option<Instant>,
     svis: BTreeMap<u32, u16>,
     lacp: BTreeMap<u32, Bond>,
@@ -122,7 +127,7 @@ fn is_static(n: &KNeigh) -> bool {
 impl Mlag {
     pub fn new(filters: filter::Filters) -> Mlag {
         Mlag {
-            since: now(), leftover_at: Some(now() + LEFTOVER), setup: None, bridge: 0, peer: 0, bonds: BTreeMap::new(), common: BTreeMap::new(), ready: BTreeSet::new(), waiting: BTreeMap::new(), look_at: None, svis: BTreeMap::new(),
+            since: now(), leftover_at: Some(now() + LEFTOVER), setup: None, bridge: 0, peer: 0, bonds: BTreeMap::new(), common: BTreeMap::new(), ready: BTreeSet::new(), waiting: BTreeMap::new(), stale: BTreeSet::new(), look_at: None, svis: BTreeMap::new(),
             lacp: BTreeMap::new(), poll_at: None, undo: Undo::default(), own: BTreeSet::new(), own_set: BTreeSet::new(), heard: BTreeMap::new(),
             theirs: BTreeMap::new(), set: BTreeMap::new(), leaving: BTreeMap::new(), mute: BTreeMap::new(), neigh: BTreeMap::new(), sought: BTreeSet::new(), hold: BTreeSet::new(), served: BTreeSet::new(), news: vec![], told: None,
             filters, want: String::new(), written: None, applied: 0, failed: BTreeSet::new(), last: false,
@@ -662,6 +667,9 @@ impl Server {
     /// does not know LACP will not say so.
     fn mlag_bond_ready(&mut self, i: u32, up: bool) -> bool {
         if !up {
+            if !self.net.links.get(&i).is_some_and(|l| l.usable()) {
+                self.mlag.stale.insert(i);
+            }
             self.mlag.ready.remove(&i);
             self.mlag.waiting.remove(&i);
             return false;
@@ -675,11 +683,16 @@ impl Server {
         if told.is_empty() {
             told = net::members_collecting(&self.net.name(i));
         }
-        if !told.is_empty() && !told.contains(&true) && now() < since + WITHOUT_LACP {
+        let takes = told.contains(&true);
+        if !told.is_empty() && (!takes || now() >= since + FORGET) {
+            self.mlag.stale.remove(&i);
+        }
+        if !told.is_empty() && (!takes || self.mlag.stale.contains(&i)) && now() < since + WITHOUT_LACP {
             self.mlag.look_at = Some(now() + LOOK);
             return false;
         }
         self.mlag.waiting.remove(&i);
+        self.mlag.stale.remove(&i);
         self.mlag.ready.insert(i);
         true
     }
@@ -996,6 +1009,7 @@ impl Server {
         m.common.clear();
         m.ready.clear();
         m.waiting.clear();
+        m.stale.clear();
         m.look_at = None;
         m.lacp.clear();
         (m.bridge, m.peer, m.poll_at, m.told, m.applied) = (0, 0, None, None, 0);
