@@ -136,7 +136,14 @@ fn processes_are_replaced() {
     eventually("answers", 5, || answers(&h));
     // What would change if anybody took over from another one.
     let steady = |h: &Host| -> Vec<String> { show(h).lines().filter(|l| !["Advertisements Tx", "Advertisements Rx"].iter().any(|n| l.contains(n))).map(String::from).collect() };
-    let before = [steady(&ha), steady(&hb)];
+    let now = || [steady(&ha), steady(&hb)];
+    // Both can be masters at first.
+    let mut before = now();
+    eventually("no more changes", 10, || {
+        std::thread::sleep(Duration::from_millis(1000));
+        let last = std::mem::replace(&mut before, now());
+        before == last && is(&before[1].join("\n"), "Backup")
+    });
     assert!(before[0].iter().any(|l| l.contains("transitions")) && before[0].iter().any(|l| l.contains("Gratuitous ARP Tx")), "{before:#?}");
     let links = || [&a, &b].map(|n| n.ip("-o link show").lines().map(|l| l.split(" qlen").next().unwrap().to_string()).collect::<Vec<_>>());
     let before_links = links();
@@ -162,7 +169,7 @@ fn processes_are_replaced() {
     eprintln!("the longest silence of the master: {gap:?}; {pings}");
     assert!(pings.contains(" 0% packet loss"), "{pings}");
     assert!(!goodbye);
-    assert_eq!([steady(&ha), steady(&hb)], before);
+    assert_eq!(now(), before);
     assert_eq!(links(), before_links);
     // The memberships are there still, and they are given up in the end.
     drop(ha);
