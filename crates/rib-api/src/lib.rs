@@ -127,11 +127,6 @@ impl From<Prefix> for (IpAddr, u8) {
     }
 }
 
-impl From<Prefix> for (IpAddr, u8) {
-    fn from(p: Prefix) -> (IpAddr, u8) {
-        (p.addr, p.len)
-    }
-}
 impl TryFrom<(IpAddr, u8)> for Prefix {
     type Error = &'static str;
     fn try_from((addr, len): (IpAddr, u8)) -> Result<Prefix, &'static str> {

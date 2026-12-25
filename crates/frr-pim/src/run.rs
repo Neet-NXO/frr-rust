@@ -842,6 +842,8 @@ impl<const V6: bool> Instance for Waiting<V6> {
         if self.lazy.running().is_none() && !from.is_empty().map_err(e)? {
             self.lazy.handle().map_err(e)?;
             self.lazy.configure(&self.remembered());
+            // This one has to wait for the RIB, too.
+            self.lazy.loaded(true);
         }
         self.lazy.adopt(from)
     }
