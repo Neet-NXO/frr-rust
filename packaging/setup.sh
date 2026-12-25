@@ -41,16 +41,21 @@ user() {
 
 # systemd runs, not only is it installed: this can be the making of an image.
 systemd() { [ -d /run/systemd/system ]; }
+# Also while it starts, which can take minutes.
+active() {
+	case $(systemctl is-active frr.service) in active | activating | reloading | refreshing) ;; *) return 1 ;; esac
+}
 openrc() { have rc-service && [ -e /run/openrc/softlevel ]; }
 # On Debian the administrator can have a say in it.
 service() {
 	if have deb-systemd-invoke; then deb-systemd-invoke "$1" frr.service; else systemctl "$1" frr.service; fi
 }
 
-# frr-upgrade and install.sh install the package themselves, and do the rest as well.
-# Their number can be that of another process by now, which began at another time.
+# frr-upgrade and install.sh do the rest themselves if it is them who install the package,
+# unless they have been killed. Their number can be that of another process by now, which
+# began at another time.
 others_do_it() {
-	{ read -r p t </run/frr-upgrade.pid && [ "$(awk '{ print $22 }' "/proc/$p/stat")" = "$t" ]; } 2>/dev/null
+	[ -n "${FRR_UPGRADE:-}" ] && { read -r p t </run/frr-upgrade.pid && [ "$(awk '{ print $22 }' "/proc/$p/stat")" = "$t" ]; } 2>/dev/null
 }
 
 # $1 restarts the service.
@@ -93,7 +98,7 @@ upgrade)
 	group
 	if systemd; then
 		systemctl daemon-reload || true
-		if ! others_do_it && systemctl -q is-active frr.service; then
+		if ! others_do_it && active; then
 			go_over restart_unit "systemctl restart frr"
 		fi
 	elif openrc && rc-service -q frr status; then
