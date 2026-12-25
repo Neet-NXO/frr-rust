@@ -55,6 +55,9 @@ struct General {
     configuration: String,
     /// Whether routes of others have to be looked at.
     foreign_audit: bool,
+    /// Whether the packet filters are to be worked out again.
+    #[serde(default)]
+    filters_dirty: bool,
     #[serde(with = "time")]
     loaded: Instant,
     #[serde(with = "maybe_time")]
@@ -237,8 +240,8 @@ impl Server {
             _ if self.restart.is_some() || self.sweep_at.is_some() || self.rules.has_old() => Some("the kernel still has routes or filters of a process before, whose protocols are not complete again"),
             _ if self.resync_at.is_some() => Some("it has to compare everything with the kernel"),
             _ if self.net_dirty || self.ifs.values().any(moving) || !self.vrf_gone.is_empty() || self.rib.is_dying() => Some("interfaces are changing"),
-            _ if self.filters_dirty || self.filters.pending() || self.mlag_filters_pending() || self.rules.locked() => Some("packet filters are being written"),
-            _ if self.pbr.is_busy() => Some("rules for policy routing are being written"),
+            // Further changes of the rules are for the successor, or there would be no end of them.
+            _ if export && (self.filters.pending() || self.mlag_filters_pending()) => Some("packet filters are being written"),
             _ if self.objects_left || self.uses_objects() != self.rib.caps().objects => Some("all routes are being written in another way"),
             _ if self.tuning.next().is_some() => Some("route maps are about to change"),
             _ if export && (self.in_flight > 0 || !self.rib.is_written()) => Some("routes are being written"),
@@ -258,6 +261,11 @@ impl Server {
             self.use_routing_filters(f);
         }
         loop {
+            // Each change of the rules leads to this as well.
+            if self.net_dirty {
+                self.settle_net();
+                self.settle_rib();
+            }
             let Some(l) = &self.leave else { return true };
             let export = l.to.is_some();
             let busy = || (l.end <= now()).then_some("its clients do not stop");
@@ -336,7 +344,7 @@ impl Server {
         out.put("general", &General {
             next_client: self.handle.next_client.load(Ordering::Relaxed), pool: self.pool.clone(), written: self.written, label_room: self.label_room, no_mpls: self.no_mpls, kernel: self.kernel,
             configuration: self.conf.render(),
-            foreign_audit: self.foreign_audit_at.is_some(), loaded, all_loaded: self.rules.all_loaded, open,
+            foreign_audit: self.foreign_audit_at.is_some(), filters_dirty: self.filters_dirty, loaded, all_loaded: self.rules.all_loaded, open,
             filters: self.filters.last().into(), mlag_filters: self.mlag.filters.last().into(),
         })?;
         put_all(out, "links", self.net.links.values())?;
@@ -509,7 +517,7 @@ impl Server {
         (self.rules.loaded, self.rules.all_loaded, self.rules.open, self.rules.asked) = (Some(g.loaded), g.all_loaded, Some(g.open), true);
         self.filters.adopt(g.filters);
         self.mlag.filters.adopt(g.mlag_filters);
-        self.filters_dirty = false;
+        self.filters_dirty = g.filters_dirty;
         self.adopt_statics(statics);
         Ok(connections)
     }

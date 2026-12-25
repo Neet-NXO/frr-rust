@@ -278,6 +278,48 @@ fn the_old_one_goes_on() {
     assert!(l.iter().all(|e| !matches!(e, RibEvent::Interface(_) | RibEvent::Closed)), "{l:?}");
 }
 
+/// Rules that change faster than the kernel gets them do not keep the old one from ending.
+#[test]
+fn rules_change_all_the_time() {
+    if !isolate() || !have_nft() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    let c = asks_for_everything(&h, Proto::Bgp);
+    let to = |n: u16, all: u16| -> Vec<FlowRule> {
+        (0..all).map(|i| {
+            let mut actions = FlowActions::default();
+            if i % 100 == 0 {
+                actions.redirect_to = Some(std::net::Ipv4Addr::new(10, 0, 1 + (n / 3 % 2) as u8, 2 + (n % 5) as u8).into());
+            }
+            FlowRule { ipv6: false, matches: vec![FlowMatch::DestinationPort(vec![(n + i, n + i)])], actions, interfaces: vec![] }
+        }).collect()
+    };
+    c.0.set_flows(VrfId::DEFAULT, to(1000, 300)).unwrap();
+    eventually("the first filter", || nft().contains("dport 1000 "));
+    let end = AtomicBool::new(false);
+    let r = std::thread::scope(|s| {
+        s.spawn(|| for n in 1001.. {
+            c.0.set_flows(VrfId::DEFAULT, to(n, 300)).unwrap();
+            if end.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let r: Vec<_> = (0..5).map(|_| h.replace()).collect();
+        end.store(true, Ordering::Relaxed);
+        r
+    });
+    assert_eq!(r, vec![Ok(()); 5]);
+    c.0.set_flows(VrfId::DEFAULT, to(9000, 200)).unwrap();
+    eventually("the last filter", || nft().contains("dport 9199 ") && !nft().contains("dport 9200 "));
+    // One table, and the way to it.
+    eventually("the rest", || ip("rule").lines().count() == 4 && ip("route show table all").matches("default").count() == 1);
+    assert!(ip("route show table all").contains("via 10.0.1.2 "), "{}", ip("route show table all"));
+}
+
 /// A module that is restarted leaves everything where it is, and tells no host that this
 /// router is gone. The next one goes on from there.
 #[test]
