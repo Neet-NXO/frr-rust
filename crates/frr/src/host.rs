@@ -458,7 +458,7 @@ impl Host {
 
     /// Move a statement out of sections that do not know it, if one further out does: in
     /// files without `exit`, as FRR wrote them up to version 7.
-    fn lift(&self, l: &mut ConfigLine) {
+    pub(crate) fn lift(&self, l: &mut ConfigLine) {
         let known = |l: &ConfigLine| {
             let (no, w) = l.words();
             !matches!(self.grammar.resolve(l.section(), &w, no), Match::Unknown(_))

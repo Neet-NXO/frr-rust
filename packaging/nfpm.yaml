@@ -60,6 +60,7 @@ overrides:
     conflicts: [frr, quagga-core]
     replaces: [frr]
     scripts:
+      preinstall: packaging/scripts/deb-preinst.sh
       postinstall: packaging/scripts/deb-postinst.sh
       preremove: packaging/scripts/deb-prerm.sh
       postremove: packaging/scripts/deb-postrm.sh

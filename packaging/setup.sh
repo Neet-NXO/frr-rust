@@ -78,8 +78,13 @@ go_over() {
 restart_unit() { service restart || true; }
 restart_rc() { rc-service frr restart || true; }
 
+# rpm and pacman leave it to the kernel when files reach the disk. On XFS the program is
+# empty after a power cut until then.
+on_disk() { sync -f /usr/sbin /etc 2>/dev/null || sync; }
+
 case "${1:-}" in
 install)
+	on_disk
 	group
 	user
 	if deb; then
@@ -100,6 +105,7 @@ install)
 	fi
 	;;
 upgrade)
+	on_disk
 	group
 	if systemd; then
 		systemctl daemon-reload || true
