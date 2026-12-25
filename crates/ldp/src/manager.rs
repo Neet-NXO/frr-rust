@@ -25,8 +25,9 @@ const GROUPS: [IpAddr; 2] = [
     IpAddr::V4(Ipv4Addr::new(224, 0, 0, 2)),
     IpAddr::V6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2)),
 ];
-/// How long to go on sending the last messages of a connection.
-const LINGER: Duration = Duration::from_secs(3);
+/// How long the other side has to hear of the end of a connection, for which there may have
+/// to be a new route first. Later it has noticed by itself.
+const LINGER: Duration = Duration::from_secs(180);
 /// Packets or pieces of a stream read before others get a turn.
 const BURST: usize = 64;
 /// How long a new process that has taken over goes on with what IGPs wanted from the old one.
@@ -166,6 +167,8 @@ pub enum Input {
 struct Stream {
     sock: Sock,
     connecting: bool,
+    /// Something has been sent, so the other side has to hear of the end.
+    used: bool,
     /// Still to be sent.
     backlog: Vec<u8>,
     closing: bool,
@@ -523,16 +526,18 @@ impl Manager {
             Out::Send { conn, data } => {
                 if let Some(s) = self.streams.get_mut(&conn) {
                     s.backlog.extend(data);
+                    s.used = true;
                     self.write(conn, now);
                 }
             }
             Out::Close(conn) => {
                 if let Some(s) = self.streams.get_mut(&conn) {
                     s.closing = true;
-                    if s.backlog.is_empty() || s.connecting {
+                    if s.connecting || !s.used {
                         self.remove(conn);
                     } else {
                         self.timers.set(Timer::Linger(conn), now + LINGER);
+                        self.write(conn, now);
                     }
                 }
             }
@@ -554,6 +559,7 @@ impl Manager {
             Stream {
                 sock,
                 connecting,
+                used: false,
                 backlog: vec![],
                 closing: false,
             },
@@ -584,7 +590,9 @@ impl Manager {
             }
         }
         if s.closing {
-            self.remove(conn);
+            // Not closed before the other side does so: if it still sends something, the system
+            // answers a closed connection with a reset, which TTL security keeps from it.
+            s.sock.end_of_data();
         }
     }
 
@@ -633,7 +641,7 @@ impl Manager {
                     let s: StreamRecord = r.get()?;
                     self.add(s.conn, Sock::from_fd(r.fd()?, s.v6, 0), s.connecting);
                     let new = self.streams.get_mut(&s.conn).expect("just added");
-                    (new.backlog, new.closing) = (s.backlog, s.closing);
+                    (new.backlog, new.closing, new.used) = (s.backlog, s.closing, true);
                     if s.closing {
                         self.timers.set(Timer::Linger(s.conn), now + LINGER);
                     }
@@ -1016,11 +1024,11 @@ impl Protocol for Manager {
             self.ldp.out.retain(|o| !matches!(o, Out::Label(..) | Out::Fec(..)));
         }
         self.act(now);
-        // Let the notifications get out.
+        // Let the notifications arrive.
         let end = Instant::now() + Duration::from_millis(500);
         while !self.streams.is_empty() && Instant::now() < end {
             let c: Vec<Conn> = self.streams.keys().copied().collect();
-            c.into_iter().for_each(|c| self.write(c, now));
+            c.into_iter().for_each(|c| self.stream_ready(c, now));
             std::thread::sleep(Duration::from_millis(5));
         }
     }

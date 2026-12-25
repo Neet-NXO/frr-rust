@@ -253,6 +253,12 @@ fn new_generation() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// What a configuration says about where to log to, and where the SNMP agent is.
+fn settings_in(conf: &str) -> (String, String) {
+    let log = conf.lines().filter(|l| l.starts_with("log ")).flat_map(|l| [l, "\n"]).collect();
+    (log, conf.lines().find_map(crate::core::agent).unwrap_or_default().into())
+}
+
 /// Whether `no` with this stops what a statement about debugging has begun.
 fn ends(off: &str, line: &str) -> bool {
     off == "debug all" || line.strip_prefix(off).is_some_and(|r| r.is_empty() || r.starts_with(' '))
@@ -418,6 +424,8 @@ impl Host {
         let d = self.run_dir.as_ref()?;
         let text = std::fs::read_to_string(d.join(SNAPSHOT)).ok()?;
         info!("taking over from the previous management process");
+        // The processes have these and are told them again when they connect.
+        (*lock(&self.log), *lock(&self.snmp)) = settings_in(&text);
         // Those that have their configuration still will not be given this.
         let (lines, _) = tree::numbered(&text);
         for s in &self.slots {
@@ -641,9 +649,8 @@ impl Host {
     /// Pass on where to log to, and where the SNMP agent is.
     fn settings(&self) {
         let conf = self.core_config();
-        let log: String = conf.lines().filter(|l| l.starts_with("log ")).flat_map(|l| [l, "\n"]).collect();
-        let snmp = conf.lines().find_map(crate::core::agent).unwrap_or_default();
-        for (op, last, new) in [(Op::Log, &self.log, log), (Op::Snmp, &self.snmp, snmp.to_string())] {
+        let (log, snmp) = settings_in(&conf);
+        for (op, last, new) in [(Op::Log, &self.log, log), (Op::Snmp, &self.snmp, snmp)] {
             let mut g = lock(last);
             if *g != new {
                 for s in &self.slots {

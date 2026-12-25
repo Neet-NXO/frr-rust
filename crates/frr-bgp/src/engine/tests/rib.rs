@@ -441,6 +441,20 @@ fn interfaces_next_hops_and_failover() {
 }
 
 #[test]
+fn a_session_before_its_interface() {
+    let m = Arc::new(Mock::default());
+    let mut n = Net::new(Some(m), &conf(&[11], " address-family ipv6 unicast\n neighbor 10.0.0.11 activate\n network 2001:db8::/32\n exit-address-family\n no bgp network import-check\n"));
+    n.up(11);
+    n.run();
+    assert_eq!(n.adv(11, "2001:db8::/32"), "nh=::ffff:10.0.0.1 path=65000 med=0");
+    iface(&mut n, true);
+    assert_eq!(n.adv(11, "2001:db8::/32"), "nh=fd00::1 path=65000 med=0");
+    iface(&mut n, false);
+    assert!(n.e.peer(n.sims[&11].id).sess.is_none());
+    n.finish();
+}
+
+#[test]
 fn vrf_instances_follow_the_kernel() {
     let m = Arc::new(Mock::default());
     let mut n = Net::new(Some(m.clone()), "router bgp 65000 vrf RED\n bgp router-id 10.0.0.1\n no bgp ebgp-requires-policy\n neighbor 10.0.0.11 remote-as 65011\n neighbor D peer-group\n neighbor D remote-as external\n bgp listen range 10.0.0.16/28 peer-group D\n");

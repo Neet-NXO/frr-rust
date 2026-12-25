@@ -123,6 +123,32 @@ fn what_cannot_be_taken_over() {
     hand_over(&mut manager(), more).unwrap();
 }
 
+/// The other side gets the last message and the end, although it has still sent something.
+#[test]
+fn a_goodbye() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let sock = l.accept().unwrap().0;
+    sock.set_nonblocking(true).unwrap();
+    let (mut m, now) = (manager(), Instant::now());
+    m.add(1, Sock::from_fd(sock.into(), false, 0), false);
+    m.one(Out::Send { conn: 1, data: b"bye".into() }, now);
+    peer.write_all(b"before").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    m.one(Out::Close(1), now);
+    let mut b = [0; 9];
+    assert_eq!(peer.read(&mut b).unwrap(), 3);
+    peer.write_all(b"after").unwrap();
+    assert_eq!(peer.read(&mut b).unwrap(), 0);
+    m.stream_ready(1, now);
+    assert_eq!(m.streams.len(), 1);
+    drop(peer);
+    std::thread::sleep(Duration::from_millis(20));
+    m.stream_ready(1, now);
+    assert!(m.streams.is_empty() && m.timers.iter().next().is_none());
+}
+
 /// Whatever it is.
 #[derive(Debug, PartialEq)]
 enum Any {
