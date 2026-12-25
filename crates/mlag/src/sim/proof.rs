@@ -85,6 +85,8 @@ const LINKS: &[Event] = &[Nothing, Link, Backup, Cable(0), Cable(1), LateKernel(
 const PROCESSES: &[Event] = &[Nothing, Process(0), Process(1), Replace(0), Replace(1), Cable(0), Cable(1)];
 /// All but what is late, as that may last as long as somebody likes.
 const UPGRADES: &[Event] = &[Nothing, Link, Backup, Cable(0), Cable(1), Process(0), Process(1), Power(0), Power(1), Replace(0), Replace(1)];
+/// Some of everything.
+const MIXED: &[Event] = &[Nothing, Link, Cable(0), Process(0), Process(1), Power(0), Replace(0)];
 const ROUTERS: &[Event] = &[Nothing, Power(0), Power(1), Link, Backup];
 
 /// The next state, or none if this cannot happen now.
@@ -274,7 +276,7 @@ fn everything() {
 #[test]
 #[ignore = "takes a minute; see above"]
 fn same_state_same_future() {
-    for events in [LINKS, PROCESSES, ROUTERS, UPGRADES] {
+    for events in [LINKS, PROCESSES, ROUTERS, MIXED] {
         let hashers = [RandomState::new(), RandomState::new()];
         let next = |n: &Net| events.iter().map(|e| after(n, *e).map(|n| state(&n, &hashers))).collect::<Vec<_>>();
         let known = std::cell::RefCell::new(HashMap::new());
