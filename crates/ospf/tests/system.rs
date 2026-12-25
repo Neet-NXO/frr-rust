@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use testnet::*;
@@ -401,30 +402,32 @@ fn topology() {
     let r = row(false, &[&V2], [1, 2, 3].map(|i| plain(false, i) + &router(false, i, te)));
     let h = &r.hosts[1];
     std::thread::sleep(Duration::from_secs(6));
-    let all: Arc<Mutex<(ted_api::View, Vec<ted_api::View>)>> = Arc::default();
-    let seen = all.clone();
-    let _watching = ted_api::watch(&h.services, &[ted_api::Protocol::Ospf], move |p, e| {
-        let mut s = seen.lock().unwrap();
-        let last = !matches!(e, ted_api::Event::Closed);
-        s.0.handle(p, e);
-        if last {
-            let v = s.0.clone();
-            s.1.push(v);
-        }
+    // What each process says first, and what a user hears.
+    let said: Arc<Mutex<Vec<ted_api::Event>>> = Arc::default();
+    let (seen, now) = (said.clone(), Mutex::new(None));
+    let _firsts = h.services.watch::<ted_api::Provider<{ ted_api::OSPF }>>(move |p| {
+        let (seen, first) = (seen.clone(), std::sync::Once::new());
+        *now.lock().unwrap() = p.map(|p| p.0.watch(Box::new(move |e| first.call_once(|| seen.lock().unwrap().push(e)))));
     });
-    eventually("the database", 5, || !all.lock().unwrap().1.is_empty());
-    let first = all.lock().unwrap().1.pop().unwrap();
-    assert_eq!(first.0.values().map(|t| t.nodes.len()).collect::<Vec<_>>(), [5]);
-    for _ in 0..3 {
-        let t = Instant::now();
+    let heard: Arc<Mutex<ted_api::View>> = Arc::default();
+    let count = Arc::new(AtomicU32::new(0));
+    let (view, n) = (heard.clone(), count.clone());
+    let _watching = ted_api::watch(&h.services, &[ted_api::Protocol::Ospf], move |p, e| {
+        view.lock().unwrap().handle(p, e);
+        n.fetch_add(1, Ordering::SeqCst);
+    });
+    let nodes = || heard.lock().unwrap().0.values().map(|t| t.nodes.len()).collect::<Vec<_>>();
+    eventually("the database", 5, || said.lock().unwrap().len() == 1 && nodes() == [5]);
+    let events = count.load(Ordering::SeqCst);
+    for i in 2..5 {
         r.unnoticed("TED", || {
-            h.replace(&V2);
-            eventually("the database again", 5, || !all.lock().unwrap().1.is_empty());
+            r.replace(1, &V2);
+            eventually("the database again", 5, || said.lock().unwrap().len() == i);
         });
-        // Everything at once.
-        let now = std::mem::take(&mut all.lock().unwrap().1);
-        assert!(now.iter().all(|v| *v == first), "{:?} after {:?}", now, t.elapsed());
     }
+    let said = said.lock().unwrap();
+    assert!(said.iter().all(|e| *e == said[0]), "{said:?}");
+    assert_eq!(count.load(Ordering::SeqCst), events);
 }
 
 #[test]
@@ -489,6 +492,12 @@ fn two_instances() {
     std::thread::sleep(Duration::from_secs(6));
     r.unnoticed("two", || r.replace(1, &V2));
     assert!(ext());
+    // The successor can also begin anew.
+    r.hosts[1].conf("no router ospf 7\nno router ospf\n");
+    eventually("nothing any more", 10, || !r.neighbors(0).iter().any(|n| n.1));
+    r.hosts[1].conf(&router(false, 2, " redistribute static\n"));
+    eventually("all again", 30, || r.full() && r.reach(0, 2));
+    r.unnoticed("again", || r.replace(1, &V2));
 }
 
 #[test]
