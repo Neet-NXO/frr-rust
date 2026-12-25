@@ -9,6 +9,14 @@ use std::sync::Arc;
 
 type Client = (Box<dyn RibClient>, Receiver<RibEvent>);
 
+/// The kernel gives IPv6 addresses at once, and not a second later in the middle of a test.
+fn isolate() -> bool {
+    super::isolate() && {
+        let _ = std::fs::write("/proc/sys/net/ipv6/conf/default/accept_dad", "0");
+        true
+    }
+}
+
 /// From another process, with all that one can ask for.
 fn asks_for_everything(h: &Handle, proto: Proto) -> Client {
     let (tx, rx) = channel();
@@ -241,8 +249,6 @@ fn the_old_one_goes_on() {
         return;
     }
     router::stay(true);
-    // The kernel gives addresses at once, and not a second later in the middle of this.
-    let _ = std::fs::write("/proc/sys/net/ipv6/conf/default/accept_dad", "0");
     let (_z, h) = start();
     conf(&h, TWO_LINKS);
     let far = asks_for_everything(&h, Proto::Bgp);

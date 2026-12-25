@@ -265,7 +265,7 @@ impl Router {
         z
     }
 
-    /// Returns what has changed at the same time, if the network has.
+    /// Returns what has changed at the same time, if the network has, or by the time.
     fn replace(&self) -> Result<Option<String>, String> {
         let mut changes = Changes::new(&self.ns);
         let mut n = self.now();
@@ -310,7 +310,7 @@ impl Router {
         if let Err(e) = r {
             assert!(e.contains("clients in its own process"), "{e}");
         }
-        let c = changes.all();
+        let (c, due) = (changes.all(), all.was_due());
         n.h.resume();
         let h = n.h.clone();
         n.fronts.iter_mut().for_each(|f| f.server = Some(serve(&f.listener, &h)));
@@ -321,7 +321,7 @@ impl Router {
         }
         let text = format!("messages {c:?}, differences {d:#?}");
         // Of links and addresses, or neighbours.
-        assert!(before.iter().chain(&c).any(|t| (libc::RTM_NEWLINK..libc::RTM_NEWROUTE).contains(t) || is_neighbor(*t)), "{text}");
+        assert!(due || before.iter().chain(&c).any(|t| (libc::RTM_NEWLINK..libc::RTM_NEWROUTE).contains(t) || is_neighbor(*t)), "{text}");
         Some(text)
     }
 }

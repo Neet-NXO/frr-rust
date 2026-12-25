@@ -1,12 +1,13 @@
 //! What a RIB hands over, in a form that can be compared.
 
-use module_api::handover::{pair, In, Out, Record};
+use module_api::handover::{pair, time, In, Out, Record};
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, Serializer};
 use serde_json::{json, Value as Json};
 use std::collections::BTreeMap;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Any value of any structure.
 #[derive(Clone, Debug, PartialEq)]
@@ -162,6 +163,16 @@ impl Value {
         }
     }
 
+    /// A point of time in between.
+    fn has_time(&self, from: i128, to: i128) -> bool {
+        match self {
+            Int(n) => from < *n && *n <= to,
+            List(v) => v.iter().any(|v| v.has_time(from, to)),
+            Map(v) => v.iter().any(|(_, v)| v.has_time(from, to)),
+            _ => false,
+        }
+    }
+
     /// The first difference, and where it is.
     fn differs(&self, o: &Value, at: &str) -> Option<String> {
         match (self, o) {
@@ -194,14 +205,19 @@ fn routes(record: &Value) -> Vec<Value> {
     v
 }
 
-/// Everything that has been written.
+/// Everything that has been written, and when that began.
 #[derive(Clone)]
-pub struct Written(Arc<Vec<(Record, Value)>>);
+pub struct Written(Arc<Vec<(Record, Value)>>, i128);
+
+fn now() -> i128 {
+    time::to_duration(Instant::now()).as_nanos() as i128
+}
 
 impl Written {
     /// `export` writes, and says why not.
     pub fn new(export: impl FnOnce(&mut Out) -> Result<(), String>) -> (Written, Result<(), String>) {
         let (mut out, input) = pair(1).unwrap();
+        let begun = now();
         let t = std::thread::spawn(move || {
             let mut i: In = input().unwrap();
             let mut all = vec![];
@@ -209,7 +225,7 @@ impl Written {
                 let v = r.get().unwrap();
                 all.push((r, v));
             }
-            Written(Arc::new(all))
+            Written(Arc::new(all), begun)
         });
         let r = export(&mut out);
         out.finish().unwrap();
@@ -267,6 +283,12 @@ impl Written {
             ("advertising port", Map(m)) => m.iter().any(|f| matches!(f, (Str(n), Int(..=3)) if n == "count")),
             (_, v) => of(v, "foreign_audit"),
         })
+    }
+
+    /// The time of something has come since then, so it can be different now.
+    pub fn was_due(&self) -> bool {
+        let now = now();
+        self.0.iter().any(|(_, v)| v.has_time(self.1, now))
     }
 
     /// The same, but only if something is missing. Another version may know more.
