@@ -1,6 +1,10 @@
 //! LDP over real sockets, between ourselves and with the original FRR.
 
+use ldp::packet::{self, Body, Capabilities, Fec, Hello, Init, LabelMsg, LabelOp, Message, PORT};
 use ldp_api::LdpSync;
+use proto_rt::wire::Rd;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use testnet::*;
@@ -612,7 +616,7 @@ fn another_process_goes_on() {
     }
     sh(&format!("kill -INT {}", ping.id())).unwrap();
     let mut s = String::new();
-    std::io::Read::read_to_string(&mut ping.stdout.take().unwrap(), &mut s).unwrap();
+    ping.stdout.take().unwrap().read_to_string(&mut s).unwrap();
     ping.wait().unwrap();
     println!("{s}");
     // The last one can be under way.
@@ -641,4 +645,275 @@ fn another_process_goes_on() {
 
 fn seconds_up_or_0(h: &Host, nbr: &str) -> u64 {
     if up(h, nbr) { seconds_up(h, nbr) } else { 0 }
+}
+
+/// Hellos are valid for three seconds, and what is said in sessions for 15.
+fn impatient(r: u8, ifs: &[&str], global: &str) -> String {
+    conf(r, ifs, "  session holdtime 15\n", &(global.to_string() + " discovery hello interval 1\n discovery hello holdtime 3\n"))
+}
+
+#[test]
+fn a_successor_that_is_slow_or_fails() {
+    if !available() {
+        return;
+    }
+    let n = row(["a", "b", "c"]);
+    let ha = Host::start(&n[0], &[&ldp::MODULE], &impatient(1, &["eth0"], ""));
+    let hb = Host::start(&n[1], &[&ldp::MODULE], &impatient(2, &["eth0", "eth1"], ""));
+    let hc = Host::start(&n[2], &[&ldp::MODULE], &impatient(3, &["eth1"], ""));
+    let hosts = [&ha, &hb, &hc];
+    let all = || hosts.map(|h| (sessions(h), h.show("show mpls ldp binding json")));
+    eventually("sessions", 20, || up(&hb, "1.1.1.1") && up(&hb, "3.3.3.3"));
+    eventually("labels", 5, || ha.show("show mpls ldp binding 3.3.3.3/32").contains(" yes") && hc.show("show mpls ldp binding 1.1.1.1/32").contains(" yes"));
+    let before = all();
+    let start = Instant::now();
+    // As long as the time that it may take: longer than a hello is valid, and than the interval
+    // of keepalives.
+    for i in 0..6 {
+        let r = replace_after(&hb, || {
+            std::thread::sleep(millis(4800));
+            if i % 3 == 2 { Ok(()) } else { Err("no".into()) }
+        });
+        assert_eq!(r.is_ok(), i % 3 == 2);
+        assert_eq!(all(), before);
+    }
+    assert!(seconds_up(&ha, "2.2.2.2") + 1 >= start.elapsed().as_secs());
+    std::thread::sleep(secs(16));
+    assert_eq!(all(), before);
+
+    // What happens in the meantime is dealt with by whoever goes on.
+    for fails in [true, false] {
+        let r = replace_after(&hb, || {
+            n[1].sh("ip link set eth1 down");
+            // It says it again, and does not get an answer.
+            ha.conf("mpls ldp\n address-family ipv4\n  label local advertise explicit-null");
+            std::thread::sleep(secs(1));
+            if fails { Err("no".into()) } else { Ok(()) }
+        });
+        assert_eq!(r.is_err(), fails);
+        eventually("the session on the link has ended", 3, || !up(&hb, "3.3.3.3") && !up(&hc, "2.2.2.2"));
+        eventually("the other label", 3, || hb.show("show mpls ldp binding 1.1.1.1/32").contains("exp-null"));
+        assert!(seconds_up(&ha, "2.2.2.2") + 1 >= start.elapsed().as_secs());
+        n[1].sh("ip link set eth1 up");
+        ha.conf("mpls ldp\n address-family ipv4\n  no label local advertise explicit-null");
+        eventually("again", 25, || up(&hb, "3.3.3.3") && up(&hc, "2.2.2.2"));
+        eventually("the first label", 3, || hb.show("show mpls ldp binding 1.1.1.1/32").contains("imp-null"));
+    }
+}
+
+#[test]
+fn passwords_and_pseudowires_go_on() {
+    if !available() {
+        return;
+    }
+    let n = row(["a", "b", "c"]);
+    let pw = |peer: u8, id: u32| {
+        format!("l2vpn V type vpls\n member pseudowire mpw0\n  neighbor lsr-id {peer}.{peer}.{peer}.{peer}\n  pw-id {id}\n exit\nexit\n")
+    };
+    let secret = |r: u8| format!(" neighbor {r}.{r}.{r}.{r} password secret\n");
+    let ha = Host::start(&n[0], &[&ldp::MODULE], &(impatient(1, &["eth0"], &(secret(2) + &secret(3))) + &pw(3, 100)));
+    let hb = Host::start(&n[1], &[&ldp::MODULE], &impatient(2, &["eth0", "eth1"], &secret(1)));
+    let hc = Host::start(&n[2], &[&ldp::MODULE], &(impatient(3, &["eth1"], &secret(1)) + &pw(1, 100)));
+    let hosts = [&ha, &hb, &hc];
+    let ready = || {
+        let vc = |h: &Host| h.show("show l2vpn atom vc").contains("V                UP");
+        up(&ha, "2.2.2.2") && up(&ha, "3.3.3.3") && up(&hb, "3.3.3.3") && vc(&ha) && vc(&hc)
+    };
+    eventually("sessions and the pseudowire", 40, ready);
+    let all = || hosts.map(|h| (sessions(h), h.show("show mpls ldp binding json"), h.show("show l2vpn atom binding"), h.show("show mpls ldp discovery json")));
+    std::thread::sleep(secs(1));
+    let before = all();
+    let start = Instant::now();
+    for h in [&ha, &hc, &hb, &ha] {
+        replace(h);
+        assert_eq!(all(), before);
+    }
+    std::thread::sleep(secs(20));
+    assert_eq!(all(), before);
+    assert!(seconds_up(&ha, "3.3.3.3").min(seconds_up(&hb, "1.1.1.1")) + 1 >= start.elapsed().as_secs());
+
+    // The socket that listens knows the passwords, and those who have none may not connect.
+    let failures = |h: &Host| h.show("show mpls ldp neighbor 3.3.3.3 detail");
+    for h in [&ha, &hc] {
+        h.show("clear mpls ldp neighbor");
+        eventually("again", 40, ready);
+        assert!(failures(&ha).contains("TCP MD5 Signature"));
+    }
+    hc.conf("mpls ldp\n neighbor 1.1.1.1 password other");
+    eventually("no session", 5, || !up(&ha, "3.3.3.3"));
+    std::thread::sleep(secs(5));
+    assert!(!up(&ha, "3.3.3.3") && up(&ha, "2.2.2.2"));
+    replace(&hc);
+    replace(&ha);
+    hc.conf("mpls ldp\n neighbor 1.1.1.1 password secret");
+    eventually("again", 60, ready);
+}
+
+/// A neighbor that does with its connection what it wants. Its hellos end with it.
+struct Fake {
+    id: Ipv4Addr,
+    tcp: TcpStream,
+    msg: u32,
+    _hellos: std::sync::mpsc::Sender<()>,
+}
+
+/// Says hello from eth0 of `n`.
+fn hellos(n: &Ns, id: Ipv4Addr) -> std::sync::mpsc::Sender<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    n.run(move || {
+        let s = UdpSocket::bind(("10.0.1.2", PORT)).unwrap();
+        std::thread::spawn(move || {
+            let hello = Hello { hold: 15, transport4: Some(id), sequence: Some(1), ..Default::default() };
+            let p = pdu(id, 1, Body::Hello(hello));
+            while rx.recv_timeout(secs(1)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                let _ = s.send_to(&p, ("224.0.0.2", PORT));
+            }
+        });
+    });
+    tx
+}
+fn pdu(id: Ipv4Addr, msg: u32, body: Body) -> Vec<u8> {
+    let mut b = vec![];
+    packet::start_pdu(&mut b, id);
+    Message { id: msg, body }.write(&mut b);
+    packet::finish_pdu(&mut b);
+    b
+}
+
+impl Fake {
+    fn write(&mut self, body: Body) {
+        self.msg += 1;
+        self.tcp.write_all(&pdu(self.id, self.msg, body)).unwrap();
+    }
+    /// The messages of the next PDU.
+    fn read(&mut self) -> Vec<Message> {
+        let mut b = vec![0; packet::PDU_HEADER];
+        self.tcp.read_exact(&mut b).unwrap();
+        let (len, id) = packet::header(&b, packet::MAX_PDU).unwrap().unwrap();
+        assert_eq!(id, Ipv4Addr::new(1, 1, 1, 1));
+        b.resize(len, 0);
+        self.tcp.read_exact(&mut b[packet::PDU_HEADER..]).unwrap();
+        let mut r = Rd(&b[packet::PDU_HEADER..]);
+        std::iter::from_fn(|| (!r.is_empty()).then(|| packet::message(&mut r).unwrap().unwrap())).collect()
+    }
+    fn begin(&mut self) {
+        self.tcp.set_read_timeout(Some(secs(10))).unwrap();
+        self.write(Body::Init(Init {
+            keepalive: 180,
+            on_demand: false,
+            loop_detection: false,
+            path_vector_limit: 0,
+            max_pdu: 0,
+            receiver: [1, 1, 1, 1].into(),
+            receiver_space: 0,
+            caps: Capabilities::default(),
+        }));
+        self.write(Body::KeepAlive);
+    }
+}
+
+/// Router a, the namespace of a neighbor that is none, and `routes` static routes over it.
+fn half(routes: u32) -> (Ns, Ns, Host) {
+    let (a, b) = (Ns::new("a"), Ns::new("b"));
+    link((&a, "eth0", "10.0.1.1/24"), (&b, "eth0", "10.0.1.2/24"));
+    a.sh("ip addr add 1.1.1.1/32 dev lo");
+    b.sh("ip route add 224.0.0.0/4 dev eth0; ip route add 1.1.1.1 via 10.0.1.1; echo 0 > /proc/sys/net/ipv4/ip_forward");
+    let mut c: String = (0..routes).map(|i| format!("ip route 20.0.{}.{}/32 10.0.1.2\n", i / 256, i % 256)).collect();
+    c += "ip route 9.9.9.9/32 10.0.1.2\nip route 0.9.9.9/32 10.0.1.2\n";
+    let h = Host::start(&a, &[&ldp::MODULE], &(c + &conf(1, &["eth0"], "", "")));
+    (a, b, h)
+}
+
+/// Neither what has arrived in part gets lost, nor what could be sent only in part.
+#[test]
+fn streams_go_on() {
+    if !available() {
+        return;
+    }
+    const N: u32 = 2000;
+    let (a, b, h) = half(N);
+    // Then not much gets out before it is read.
+    a.sh("sysctl -qw net.ipv4.tcp_wmem=\"4096 4096 4096\"");
+    b.sh("sysctl -qw net.ipv4.tcp_rmem=\"4096 4096 4096\"; ip addr add 9.9.9.9/32 dev lo; \
+          ip route change 1.1.1.1 via 10.0.1.1 src 9.9.9.9");
+    let id = Ipv4Addr::new(9, 9, 9, 9);
+    let _hellos = hellos(&b, id);
+    let there = || h.show("show mpls ldp neighbor").contains("9.9.9.9");
+    eventually("the first hello", 5, there);
+    let tcp = b.run(|| TcpStream::connect(("1.1.1.1", PORT)).unwrap());
+    let mut f = Fake { id, tcp, msg: 1, _hellos };
+    f.begin();
+    eventually("the session", 5, || up(&h, "9.9.9.9"));
+
+    // In every message there is one, between its parts.
+    let label = |p: &str, l| Body::Label(LabelMsg::new(LabelOp::Mapping, Fec::Prefix(p.parse().unwrap()), Some(l)));
+    for i in 0..8u32 {
+        let p = pdu(id, 100 + i, label(&format!("20.0.0.{i}/32"), 700 + i));
+        let (x, y) = p.split_at([1, 3, 9, 10, 13, 20, p.len() - 1, p.len()][i as usize]);
+        f.tcp.write_all(x).unwrap();
+        // Not every time: they can also arrive after the last look.
+        if i % 2 == 0 {
+            std::thread::sleep(millis(100));
+        }
+        replace(&h);
+        f.tcp.write_all(y).unwrap();
+        eventually("the label", 5, || h.show(&format!("show mpls ldp binding 20.0.0.{i}/32")).contains(&format!(" {} ", 700 + i)));
+    }
+    let mut all = std::collections::BTreeMap::new();
+    let mut last = 0;
+    for n in 1.. {
+        if all.len() == N as usize {
+            break;
+        }
+        for m in f.read() {
+            assert!(m.id > last, "{} after {last}", m.id);
+            last = m.id;
+            match m.body {
+                Body::Label(LabelMsg { op: LabelOp::Mapping, fecs, label, .. }) => {
+                    let Fec::Prefix(p) = fecs[0] else { panic!("{fecs:?}") };
+                    if p.to_string().starts_with("20.") {
+                        assert!(all.insert(p, label).is_none(), "{p} twice");
+                    }
+                }
+                Body::Init(_) | Body::KeepAlive | Body::Address { .. } => {}
+                b => panic!("{b:?}"),
+            }
+        }
+        if n % 3 == 0 {
+            replace(&h);
+        }
+    }
+    // And both ends agree on what was said.
+    let s = h.show("show mpls ldp binding 20.0.0.0/8 longer-prefixes json");
+    let s: serde_json::Value = serde_json::from_str(&s).unwrap();
+    for b in s["bindings"].as_array().unwrap() {
+        let p = b["prefix"].as_str().unwrap().parse().unwrap();
+        assert_eq!(all[&p].unwrap().to_string(), b["localLabel"]);
+    }
+    assert!(up(&h, "9.9.9.9"));
+}
+
+/// A connection that is still being set up.
+#[test]
+fn a_connection_goes_on() {
+    if !available() {
+        return;
+    }
+    let (_a, b, h) = half(3);
+    // With this id, it is not the one that connects.
+    let id = Ipv4Addr::new(0, 9, 9, 9);
+    let l = b.run(|| TcpListener::bind(("0.0.0.0", PORT)).unwrap());
+    let _hellos = hellos(&b, id);
+    eventually("the first hello", 5, || h.show("show mpls ldp neighbor").contains("0.9.9.9"));
+    // Its address is nowhere.
+    replace(&h);
+    b.sh("ip addr add 0.9.9.9/32 dev lo");
+    replace(&h);
+    let (tcp, _) = l.accept().unwrap();
+    replace(&h);
+    let mut f = Fake { id, tcp, msg: 1, _hellos };
+    f.begin();
+    eventually("the session", 5, || up(&h, "0.9.9.9"));
+    f.write(Body::Label(LabelMsg::new(LabelOp::Mapping, Fec::Prefix("20.0.0.1/32".parse().unwrap()), Some(77))));
+    eventually("the label", 5, || h.show("show mpls ldp binding 20.0.0.1/32").contains(" 77 "));
 }
