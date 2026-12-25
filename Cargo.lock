@@ -441,6 +441,7 @@ dependencies = [
  "crossbeam-channel",
  "foldhash 0.1.5",
  "hashbrown 0.15.5",
+ "isis",
  "jiff",
  "libc",
  "mimalloc",

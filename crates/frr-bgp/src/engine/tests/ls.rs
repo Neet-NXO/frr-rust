@@ -20,7 +20,7 @@ fn with_ted(more: &str) -> (Net, Database) {
     let source = db.clone();
     let services = move |e: &mut Engine, tx: &Sender<Event>| {
         let source = source.clone();
-        e.ls.set_source(Box::new(move |sink: TedSink| Box::new(source.watch(Box::new(move |x| sink(Protocol::Isis, x, false))))), tx.clone());
+        e.ls.set_source(Box::new(move |sink: TedSink| Box::new(source.watch(Box::new(move |x| sink(Protocol::Isis, x))))), tx.clone());
     };
     services(&mut e, &h.tx);
     let w = e.configure(&conf(&[2, 11], more)).unwrap();
@@ -268,42 +268,47 @@ fn static_segments() {
     n.finish();
 }
 
-/// Another process has the database: what it has not changed stays with the neighbours.
+/// Another process of BGP hears everything again: what has not changed stays with the neighbours.
 #[test]
-fn a_database_moves_to_another_process() {
+fn a_database_is_told_again() {
     let sink: Arc<Mutex<Option<TedSink>>> = Default::default();
     let (mut e, h) = Engine::new(None);
     let to = sink.clone();
-    e.ls.set_source(Box::new(move |s| {
-        *to.lock().unwrap() = Some(s);
-        Box::new(())
-    }), h.tx.clone());
+    let services = move |e: &mut Engine, tx: &Sender<Event>| {
+        let to = to.clone();
+        let watch = move |s| -> Box<dyn std::any::Any + Send> {
+            *to.lock().unwrap() = Some(s);
+            Box::new(())
+        };
+        e.ls.set_source(Box::new(watch), tx.clone());
+    };
+    services(&mut e, &h.tx);
     e.configure(&conf(&[2], AF)).unwrap();
-    let mut n = Net { replace: false, ..Net::of(e, h) };
+    let mut n = Net { replace: false, services: Some(Box::new(services)), ..Net::of(e, h) };
     n.run();
     n.up(2);
     let o = origin(Protocol::Isis, 2);
     let all = |t: &Topology| ted_api::Event::Update { origin: o.clone(), changes: t.changes_since(&Topology::default()) };
-    let tell = |n: &mut Net, e, again| {
-        sink.lock().unwrap().as_ref().unwrap()(Protocol::Isis, e, again);
+    let tell = |n: &mut Net, e| {
+        sink.lock().unwrap().as_ref().unwrap()(Protocol::Isis, e);
         drain(n);
         std::mem::take(&mut n.sims.get_mut(&2).unwrap().log).len()
     };
     let mut t = topology();
-    assert_eq!(tell(&mut n, all(&t), false), 7);
-    assert_eq!(tell(&mut n, ted_api::Event::Closed, true), 0);
-    assert_eq!(tell(&mut n, all(&t), false), 0);
-    // It has heard something new meanwhile.
-    assert_eq!(tell(&mut n, ted_api::Event::Closed, true), 0);
+    assert_eq!(tell(&mut n, all(&t)), 7);
+    n.hand_over();
+    assert_eq!(tell(&mut n, all(&t)), 0);
+    // There is something new meanwhile.
+    n.hand_over();
     t.nodes.remove(&system(2, 0));
-    assert_eq!(tell(&mut n, all(&t), false), 1);
+    assert_eq!(tell(&mut n, all(&t)), 1);
     assert_eq!(names(&n).len(), 6);
     // Later changes add to it.
     let change = ted_api::Change::Node(system(3, 0), Some(Node::default()));
-    assert_eq!(tell(&mut n, ted_api::Event::Update { origin: o.clone(), changes: vec![change] }, false), 1);
+    assert_eq!(tell(&mut n, ted_api::Event::Update { origin: o.clone(), changes: vec![change] }), 1);
     assert_eq!(names(&n).len(), 7);
-    // This time nobody comes.
-    assert_eq!(tell(&mut n, ted_api::Event::Closed, false), 7);
+    n.hand_over();
+    assert_eq!(tell(&mut n, ted_api::Event::Closed), 7);
     assert!(names(&n).is_empty());
     n.finish();
 }

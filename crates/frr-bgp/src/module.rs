@@ -204,16 +204,6 @@ fn nothing(t: &Tree, l: &ConfigLine) -> CmdError {
     }
 }
 
-fn ted_there(s: &Services, p: ted_api::Protocol) -> bool {
-    use ted_api::{Protocol::*, Provider, FABRIC, ISIS, OSPF, OSPF6};
-    match p {
-        Ospf => s.get::<Provider<OSPF>>().is_some(),
-        Ospf6 => s.get::<Provider<OSPF6>>().is_some(),
-        Isis => s.get::<Provider<ISIS>>().is_some(),
-        Fabric => s.get::<Provider<FABRIC>>().is_some(),
-    }
-}
-
 impl Running {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -236,13 +226,7 @@ impl Running {
         };
         let (bgp, _) = Bgp::start(Options {
             rib: Some(Box::new(move |sink| d.connect_rib(Proto::Bgp, sink))),
-            ted: Some(Box::new(move |sink| {
-                let s = t.services().clone();
-                Box::new(ted_api::watch(t.services(), &ted_api::Protocol::ALL, move |p, e| {
-                    let again = matches!(e, ted_api::Event::Closed) && ted_there(&s, p);
-                    sink(p, e, again)
-                }))
-            })),
+            ted: Some(Box::new(move |sink| Box::new(ted_api::watch(t.services(), &ted_api::Protocol::ALL, sink)))),
             spawn,
             on_thread_start: Arc::new(move || e.enter()),
             wait_for_rules: true,

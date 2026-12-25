@@ -54,6 +54,8 @@ fn nobody_notices() {
     let w = Unnoticed::start(&[&a, &b, &c], &[(&a, "-I 10.0.0.1 10.0.0.3")]);
     for _ in 0..2 {
         for h in [&hb, &ha, &hc] {
+            // BGP follows BFD to its next process.
+            h.replace(&bfd::MODULE);
             h.replace(&BgpModule);
             assert_eq!(all(), before);
         }
@@ -162,6 +164,37 @@ fn all_kinds_of_sessions() {
     }
     b.ip("link set eth1 down");
     eventually("the interface is down", 10, || !session(&ha, "", "eth1").0.starts_with("\"Established\""));
+}
+
+/// The databases of a link state protocol whose process is replaced as well: a - b - c, IS-IS
+/// between the first two, and c hears of it from b.
+#[test]
+fn link_state() {
+    if !available() {
+        return;
+    }
+    let [a, b, c] = ["a", "b", "c"].map(Ns::new);
+    link((&a, "eth0", "10.0.1.1/24"), (&b, "eth0", "10.0.1.2/24"));
+    link((&b, "eth1", "10.0.2.2/24"), (&c, "eth0", "10.0.2.3/24"));
+    let igp = |i: u8| format!("interface lo\n ip router isis A\nexit\ninterface eth0\n ip router isis A\n isis network point-to-point\n isis hello-interval 1\nexit\nrouter isis A\n net 49.0001.0000.0000.000{i}.00\n metric-style wide\n mpls-te on\n mpls-te router-address 10.0.0.{i}\n distribute link-state\nexit\n");
+    let bgp = |i: u8, o: u8| format!("router bgp 6500{i}\n bgp router-id 10.0.0.{i}\n no bgp ebgp-requires-policy\n timers bgp 1 3\n neighbor 10.0.2.{o} remote-as external\n address-family link-state link-state\n  neighbor 10.0.2.{o} activate\n exit-address-family\nexit\n");
+    a.ip("addr add 10.0.0.1/32 dev lo");
+    b.ip("addr add 10.0.0.2/32 dev lo");
+    let all: &[&dyn Module] = &[&bfd::MODULE, &isis::Isis, &BgpModule];
+    let _ha = Host::start(&a, all, &igp(1));
+    let hb = Host::start(&b, all, &(igp(2) + &bgp(2, 3)));
+    let hc = Host::start(&c, MODULES, &bgp(3, 2));
+    let table = || hc.show("show bgp link-state link-state");
+    eventually("both routers and their networks", 40, || ["0000.0000.0001", "0000.0000.0002", "10.0.0.1", "10.0.0.2"].iter().all(|w| table().contains(w)));
+    std::thread::sleep(Duration::from_secs(8));
+    let (before, was) = (session(&hc, "", "10.0.2.2"), table());
+    for m in [&isis::Isis as &dyn Module, &BgpModule, &isis::Isis, &BgpModule] {
+        hb.replace(m);
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!((session(&hc, "", "10.0.2.2"), table()), (before.clone(), was.clone()), "{}", m.name());
+    }
+    a.ip("addr del 10.0.0.1/32 dev lo");
+    eventually("a network goes", 10, || !table().contains("10.0.0.1/32"));
 }
 
 /// VRFs that are connected by labels, segments and EVPN (see `vpn.sh`).
