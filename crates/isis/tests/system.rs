@@ -337,12 +337,14 @@ fn in_a_vrf() {
     eventually("no route", 5, || !has(&row.b, "10.0.0.3 table 10") && has(&row.b, "10.0.0.1"));
 }
 
+type SyncSink = Box<dyn Fn(u32, bool) + Send + Sync>;
+
 /// LDP as others see it.
 #[derive(Clone, Default)]
-struct Ldp(Arc<Mutex<Vec<Box<dyn Fn(u32, bool) + Send + Sync>>>>);
+struct Ldp(Arc<Mutex<Vec<SyncSink>>>);
 
 impl LdpSync for Ldp {
-    fn watch(&self, sink: Box<dyn Fn(u32, bool) + Send + Sync>) -> Box<dyn Send + Sync> {
+    fn watch(&self, sink: SyncSink) -> Box<dyn Send + Sync> {
         self.0.lock().unwrap().push(sink);
         Box::new(())
     }

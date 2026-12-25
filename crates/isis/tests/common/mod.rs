@@ -12,6 +12,7 @@ use isis::engine::{Engine, Out};
 use ldp_api::RemoteLabels;
 use module_api::handover::{In, Out as Successor};
 use rib_api::*;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::io::{Read, Write};
 use std::net::IpAddr;
@@ -82,6 +83,11 @@ pub struct Net {
     pub bytes: usize,
 }
 
+thread_local! {
+    /// How often any engine of a test was replaced.
+    static REPLACED: Cell<u32> = const { Cell::new(0) };
+}
+
 /// Everything that an engine hands over.
 pub fn export(e: &Engine) -> Vec<u8> {
     let (a, mut b) = UnixStream::pair().unwrap();
@@ -148,7 +154,7 @@ pub fn assert_same(a: &[u8], b: &[u8]) {
 impl Drop for Net {
     fn drop(&mut self) {
         if self.replaced > 0 {
-            println!("{} engines replaced", self.replaced);
+            println!("{} engines replaced, {} so far", self.replaced, REPLACED.get());
         }
     }
 }
@@ -256,7 +262,7 @@ impl Net {
         assert_same(&bytes, &export(&new));
         // Work that is due will be done at once by the new one, so the old one has to do it too.
         old.derive(now);
-        if self.replaced % 16 == 0 {
+        if self.replaced & 15 == 0 {
             for (a, b) in looks(old).into_iter().zip(looks(&mut new)) {
                 assert_eq!(a, b);
             }
@@ -334,7 +340,8 @@ impl Net {
         n.countdown -= 1;
         if n.countdown == 0 {
             // Sometimes at every step, sometimes long after; and not for ever that often.
-            n.countdown = (1 << (self.chance.u32() % 6)) * (1 + self.replaced / 100);
+            let so_far = REPLACED.replace(REPLACED.get() + 1);
+            n.countdown = (1 << (self.chance.u32() % 6)) * (1 + so_far / 30);
             self.hand_over(i);
             self.collect(i);
         }
