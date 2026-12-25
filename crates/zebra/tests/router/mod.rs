@@ -218,6 +218,10 @@ impl Router {
     }
 
     fn replace_now(&self) {
+        // Until points of time are large numbers, see `value`.
+        while std::fs::read_to_string("/proc/uptime").unwrap().split('.').next().unwrap().len() < 2 {
+            std::thread::sleep(Duration::from_secs(1));
+        }
         if !self.loaded.load(Ordering::Relaxed) || self.now().zebra.is_none() {
             return;
         }
