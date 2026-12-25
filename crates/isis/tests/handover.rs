@@ -196,3 +196,56 @@ fn other_versions() {
     net.nodes[2].e.conf.ifs.remove("eth1");
     assert!(adopt(&net.nodes[2].e, &bytes, now).err().unwrap().to_string().contains("no configuration for eth1"));
 }
+
+/// `area.hex` has what a router of the last release has handed over, with as much in it as
+/// possible. With `GOLDEN=1` in the environment it is written anew, which is right only if
+/// the old one can still be read.
+#[test]
+fn last_release() {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/area.hex");
+    let mut net = Net::new();
+    for i in 1..=3 {
+        let one = |n: &str, more: &str| format!("interface {n}\n ip router isis 1\n ipv6 router isis 1\n{more}exit\n");
+        let ifs = one("lo", "") + &one("eth0", " isis fast-reroute ti-lfa\n") + &one("eth1", " isis network point-to-point\n isis bfd\n isis mpls ldp-sync\n");
+        net.router(&format!("{ifs}affinity-map RED bit-position 3\nrouter isis 1\n net 49.0001.0000.0000.000{i}.00\n topology ipv6-unicast\n metric-style wide\n mpls-te on\n set-overload-bit on-startup 600\n \
+            redistribute ipv4 static level-2\n segment-routing on\n segment-routing prefix 10.0.0.{i}/32 index {i}\n segment-routing prefix 10.0.0.{i}/32 algorithm 128 index 1{i}\n \
+            flex-algo 128\n  advertise-definition\n exit\n segment-routing srv6\n  locator L\n exit\nexit\n"));
+        net.iface(i - 1, "lo", &[&format!("10.0.0.{i}/32"), &format!("2001:db8::{i}/128")]);
+        let prefix = format!("fc00:0:{i}::/48").parse().unwrap();
+        net.nodes[i - 1].e.set_locator("L", Some(rib_api::Locator { name: "L".into(), prefix, block_len: 32, node_len: 16, func_len: 16, usid: false, psp: false }));
+    }
+    net.link(&[(0, "eth0", &["10.1.0.1/24"]), (1, "eth0", &["10.1.0.2/24"]), (2, "eth0", &["10.1.0.3/24"])]);
+    net.link(&[(1, "eth1", &["10.2.0.2/24"]), (2, "eth1", &["10.2.0.3/24"])]);
+    net.redist(1, Proto::Static, "10.9.0.0/16", true);
+    net.redist(2, Proto::Static, "10.8.0.0/16", true);
+    net.run(60_000);
+    net.nodes[1].e.ldp_synced(3, true);
+    net.nodes[2].e.ldp_synced(3, true);
+    net.run(40_000);
+    let now = net.now;
+    let e = &mut net.nodes[1].e;
+    e.tick(now);
+    if std::env::var_os("GOLDEN").is_some() {
+        std::fs::write(file, export(e).iter().map(|b| format!("{b:02x}")).collect::<String>() + "\n").unwrap();
+    }
+    let hex = std::fs::read_to_string(file).unwrap();
+    let bytes: Vec<u8> = hex.trim().as_bytes().chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap()).collect();
+    let mut new = adopt(e, &bytes, now).unwrap();
+    new.go(now);
+    new.tick(now);
+    let up = |e: &isis::engine::Engine| e.circuits.values().map(|c| c.adjs.values().filter(|a| a.up() && a.sids.iter().flatten().count() > 0).count()).collect::<Vec<_>>();
+    assert_eq!((up(&new), new.starting), (vec![0, 4, 1], true));
+    for l in [1, 2] {
+        assert_eq!((new.lv(l).db.len(), new.lv(l).trees.len()), (e.lv(l).db.len(), e.lv(l).trees.len()));
+    }
+    assert_eq!((new.installed.len(), new.sr.labels.len(), new.srv6.sids.len()), (e.installed.len(), e.sr.labels.len(), e.srv6.sids.len()));
+    // Nothing is new in the RIB, nor for the neighbours but hellos and the like.
+    new.tick(now + 1000);
+    let news = |o: &Out| match o {
+        Out::Send { pdu, .. } => matches!(pdu[4], LSP_L1 | LSP_L2),
+        Out::Ted(..) => false,
+        _ => true,
+    };
+    let news: Vec<_> = new.out.iter().filter(|o| news(o)).collect();
+    assert!(news.is_empty(), "{news:?}");
+}
