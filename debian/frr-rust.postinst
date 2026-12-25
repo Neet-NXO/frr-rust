@@ -3,6 +3,8 @@ set -e
 
 #DEBHELPER#
 
+if [ "$1" = configure ] && [ -n "$2" ]; then /usr/lib/frr/setup upgrade; fi
+
 # Whoever installs the package may use vtysh, without any further step. Only at the first
 # installation: who has been taken out of the group since stays out.
 if [ "$1" = configure ] && [ -z "$2" ]; then

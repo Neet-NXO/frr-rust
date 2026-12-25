@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "babel"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "filter",
  "module-api",
@@ -108,7 +108,7 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "bfd"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "bfd-api",
  "etherparse",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "bfd-api"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "rib-api",
  "serde",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "eigrp"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "filter",
  "module-api",
@@ -358,7 +358,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "filter"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "jiff",
  "module-api",
@@ -391,7 +391,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "frr"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "babel",
  "bfd",
@@ -421,6 +421,7 @@ dependencies = [
  "rip",
  "rustix",
  "serde",
+ "serde_json",
  "similar",
  "srte",
  "sys",
@@ -433,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "frr-bgp"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "bfd-api",
  "crossbeam-channel",
@@ -457,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "frr-pim"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "bfd",
  "bfd-api",
@@ -679,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "igp"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "bfd-api",
  "filter",
@@ -707,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "isis"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "bfd",
  "bfd-api",
@@ -776,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "ldp"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "filter",
  "ldp-api",
@@ -790,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "ldp-api"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "rib-api",
  "serde",
@@ -898,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "mlag"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "mlag-api",
  "module-api",
@@ -910,7 +911,7 @@ dependencies = [
 
 [[package]]
 name = "mlag-api"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "rib-api",
  "serde",
@@ -918,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "module-api"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "rib-api",
  "rmp-serde",
@@ -971,7 +972,7 @@ dependencies = [
 
 [[package]]
 name = "nhrp"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "libc",
  "module-api",
@@ -1002,7 +1003,7 @@ dependencies = [
 
 [[package]]
 name = "northbound"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "jiff",
  "prost",
@@ -1038,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "ospf"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "bfd-api",
  "filter",
@@ -1129,7 +1130,7 @@ dependencies = [
 
 [[package]]
 name = "process"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "bfd-api",
  "jiff",
@@ -1167,7 +1168,7 @@ dependencies = [
 
 [[package]]
 name = "proto-rt"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "constant_time_eq",
  "etherparse",
@@ -1234,7 +1235,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rib-api"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "libc",
  "postcard",
@@ -1244,7 +1245,7 @@ dependencies = [
 
 [[package]]
 name = "rip"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "bfd",
  "bfd-api",
@@ -1433,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "srte"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "jiff",
  "module-api",
@@ -1480,7 +1481,7 @@ checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 
 [[package]]
 name = "sys"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "libc",
  "nix",
@@ -1490,7 +1491,7 @@ dependencies = [
 
 [[package]]
 name = "ted-api"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "module-api",
  "rib-api",
@@ -1499,7 +1500,7 @@ dependencies = [
 
 [[package]]
 name = "testnet"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "module-api",
  "proto-rt",
@@ -1710,7 +1711,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "vrrp"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "etherparse",
  "module-api",
@@ -1772,7 +1773,7 @@ dependencies = [
 
 [[package]]
 name = "zebra"
-version = "1.0.0"
+version = "10.7.1"
 dependencies = [
  "bfd-api",
  "filter",
