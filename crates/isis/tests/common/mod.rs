@@ -127,7 +127,7 @@ fn looks(e: &mut Engine) -> Vec<String> {
     let all = [
         "summary", "summary json", "interface detail", "interface detail json", "neighbor detail", "neighbor detail json", "hostname", "spf-delay-ietf", "mpls ldp-sync",
         "database detail", "database detail json", "segment-routing node", "segment-routing node algorithm", "mpls-te router", "mpls-te interface",
-        "mpls-te database verbose", "flooding", "segment-routing srv6 node", "flex-algo", "fast-reroute summary", "topology", "topology algorithm 128", "route", "route json",
+        "mpls-te database", "mpls-te database json", "flooding", "segment-routing srv6 node", "flex-algo", "fast-reroute summary", "topology", "topology algorithm 128", "route", "route json",
         "route prefix-sid", "route backup", "route algorithm 128",
     ];
     let show = |w: &str| isis::show::show(&[e], &w.split(' ').collect::<Vec<_>>()).unwrap_or_else(|| panic!("no command {w}"));
@@ -142,6 +142,14 @@ fn assert_same(a: &[u8], b: &[u8]) {
         let at = a.iter().zip(b).take_while(|(a, b)| a == b).count();
         let part = |v: &[u8]| String::from_utf8_lossy(&v[at.saturating_sub(200)..(at + 100).min(v.len())]).into_owned();
         panic!("not the same from byte {at} of {} and {} on:\n{}\n{}", a.len(), b.len(), part(a), part(b));
+    }
+}
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        if self.replaced > 0 {
+            println!("{} engines replaced", self.replaced);
+        }
     }
 }
 
@@ -276,6 +284,7 @@ impl Net {
         let bytes = export(&n.e);
         let new = adopt(&n.e, if works { &bytes } else { &bytes[..bytes.len() / 2] }, self.now);
         assert_eq!(new.is_ok(), works);
+        self.replaced += works as u32;
         n.pause = Some(Pause { until: self.now + pause, new: new.ok(), waiting: vec![] });
     }
 
@@ -324,8 +333,8 @@ impl Net {
         let n = &mut self.nodes[i];
         n.countdown -= 1;
         if n.countdown == 0 {
-            // Sometimes at every step, sometimes long after.
-            n.countdown = 1 << (self.chance.u32() % 10);
+            // Sometimes at every step, sometimes long after; and not for ever that often.
+            n.countdown = (1 << (self.chance.u32() % 6)) * (1 + self.replaced / 100);
             self.hand_over(i);
             self.collect(i);
         }
