@@ -811,3 +811,16 @@ fn bfd_sessions_from_before() {
     new.connect(connect());
     assert!(failed(&mut new).iter().all(|x| !x.2 && x.1 == SessionState::Down));
 }
+
+#[test]
+fn formats() {
+    crate::run::remains::<Tables>(r#"{"autorp_groups":[true,false],"star_iif":{"239.1.1.1":2}}"#);
+    let what = [
+        r#""MRoute""#, r#""Pim""#, r#""Mld""#, r#""AutoRp""#, r#""MsdpListener""#,
+        r#"{"Port":{"vif":2,"ifindex":3,"autorp":[true,false]}}"#,
+        r#"{"Join":{"ifindex":3,"group":"232.1.1.1","source":"10.0.0.2","since":7}}"#,
+        r#"{"Ping":{"addr":"10.0.0.1","since":7,"requests":4}}"#,
+        r#"{"Msdp":{"peer":"10.0.0.2","up":true,"unsent":[4,0,3]}}"#,
+    ];
+    what.iter().for_each(|w| crate::run::remains::<Passed>(&format!(r#"{{"what":{w},"device":5}}"#)));
+}

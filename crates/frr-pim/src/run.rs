@@ -861,3 +861,22 @@ fn router_alert_option() {
     h[21] = 0;
     assert!(!router_alert(&h));
 }
+
+/// What the process before has written, here as JSON, can be read, and no field gets lost.
+#[cfg(test)]
+pub fn remains<T: Serialize + serde::de::DeserializeOwned>(old: &str) {
+    fn within(old: &serde_json::Value, new: &serde_json::Value) -> bool {
+        match (old, new) {
+            (serde_json::Value::Object(o), serde_json::Value::Object(n)) => o.iter().all(|(k, v)| n.get(k).is_some_and(|n| within(v, n))),
+            _ => old == new,
+        }
+    }
+    let new = serde_json::to_string(&serde_json::from_str::<T>(old).unwrap()).unwrap();
+    assert!(within(&serde_json::from_str(old).unwrap(), &serde_json::from_str(&new).unwrap()), "{old} is {new} now");
+}
+
+#[test]
+fn formats() {
+    remains::<Common>(r#"{"epoch":7,"started":5,"bfd":[{"peer":"10.0.0.2","local":null,"ifindex":3,"vrf":0,"multihop":false}]}"#);
+    remains::<Start>(r#"{"name":"red","id":4,"table":10,"cleared":{}}"#);
+}

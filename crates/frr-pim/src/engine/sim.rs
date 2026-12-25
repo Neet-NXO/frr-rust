@@ -196,11 +196,14 @@ pub struct Net {
     pair: bool,
 }
 
+/// When, by whom, and what.
+type Sent = (Ms, usize, SendTo, Vec<u8>);
+
 thread_local! {
     /// Replace the engine of one router after the other, every so many times that time goes on.
     static SWAP: Cell<Option<usize>> = const { Cell::new(None) };
-    /// What has been sent since a [`Net`] was made: when, by whom, and what.
-    static SENT: RefCell<Vec<(Ms, usize, SendTo, Vec<u8>)>> = const { RefCell::new(vec![]) };
+    /// What has been sent since a [`Net`] was made.
+    static SENT: RefCell<Vec<Sent>> = const { RefCell::new(vec![]) };
     /// The most that an engine has written for its successor.
     static SAMPLE: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
 }
@@ -573,7 +576,7 @@ mod new_processes {
         SWAP.set(Some(every));
         test();
         let now = SENT.take();
-        let shown = |x: Option<&(Ms, usize, SendTo, Vec<u8>)>| format!("{x:02x?}");
+        let shown = |x: Option<&Sent>| format!("{x:02x?}");
         if let Some(i) = (0..now.len().max(before.len())).find(|i| shown(now.get(*i)) != shown(before.get(*i))) {
             panic!("message {i} was {} and is now {}", shown(before.get(i)), shown(now.get(i)));
         }

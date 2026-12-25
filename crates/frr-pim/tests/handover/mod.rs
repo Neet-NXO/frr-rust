@@ -36,7 +36,7 @@ impl Stream {
         Stream { snd: stream(from, "eth0", src, group, Duration::from_micros(500)), _rcv: rcv, got, checked: 0 }
     }
     /// What is sent from now on counts.
-    fn from_now(&mut self) {
+    fn begin(&mut self) {
         self.got.lock().unwrap().clear();
         // One can be under way and not be counted yet.
         self.checked = self.snd.count() + 1;
@@ -149,7 +149,7 @@ fn all_in_turn(what: &str, v6: bool, l: &Line, r: &[Host], vrf: &dyn Fn(usize) -
     let mut ears = Ears::new(v6, &l.ns);
     let before = (Instant::now(), ages(r, v6, vrf));
     assert!(before.1.len() > 10, "{:?}", before.1);
-    streams.iter_mut().for_each(Stream::from_now);
+    streams.iter_mut().for_each(Stream::begin);
     for (i, x) in r.iter().enumerate() {
         for fails in [true, false] {
             let n = counted(x, v6, vrf(i));
@@ -407,7 +407,7 @@ fn new_process_mlag() {
         let decided = || upstream(&r[0]).contains("\"df\":true") && upstream(&r[0]).contains("\"peer\"") && upstream(&r[1]).contains("\"df\":false");
         eventually("it is decided", 20, decided);
         std::thread::sleep(Duration::from_secs(10));
-        s.from_now();
+        s.begin();
         let mut same = |what: &str| {
             for _ in 0..3 {
                 std::thread::sleep(Duration::from_secs(3));

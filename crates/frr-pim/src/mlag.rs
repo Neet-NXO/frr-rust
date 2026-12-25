@@ -305,6 +305,14 @@ mod tests {
         assert!(!l.connected() && l.pair().is_none() && l.deadline().is_none());
     }
 
+    #[test]
+    fn format() {
+        crate::run::remains::<Link>(
+            r#"{"until":null,"pair":{"role":"Primary","peer":true,"ready":true,"peerlink":"p","local":null,"anycast":"10.0.0.1","addresses":[]},
+                "peers":{},"ours":{},"stats":{"conn_downs":1,"peer_downs":2,"peer_frr_downs":3,"add_rx":4,"add_tx":5,"del_rx":6,"del_tx":7,"status":8}}"#,
+        );
+    }
+
     /// Our process is replaced, or that of the service, or both one after the other. What they
     /// have agreed upon stays.
     #[test]

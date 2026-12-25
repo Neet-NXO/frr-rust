@@ -51,6 +51,9 @@ pub struct Peer {
     pub filtered_out: u32,
 }
 
+/// Of a configured peer: options, our address, mesh group.
+type Wanted = (MsdpPeer, IpAddr, Option<String>);
+
 impl Peer {
     /// Is the other one, `a`, to connect to us?
     fn listens(&self, a: IpAddr) -> bool {
@@ -88,8 +91,8 @@ pub struct MsdpState {
 }
 
 impl Engine {
-    /// The configured peers: options, our address, mesh group.
-    pub(super) fn msdp_wanted(&self) -> BTreeMap<IpAddr, (MsdpPeer, IpAddr, Option<String>)> {
+    /// The configured peers.
+    pub(super) fn msdp_wanted(&self) -> BTreeMap<IpAddr, Wanted> {
         let c = &self.conf.msdp;
         let mut want: BTreeMap<IpAddr, (MsdpPeer, IpAddr, Option<String>)> = BTreeMap::new();
         for (name, m) in &c.mesh {
