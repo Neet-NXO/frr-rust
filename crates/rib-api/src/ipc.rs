@@ -637,7 +637,12 @@ type Wake = Weak<Sender<Option<RibEvent>>>;
 
 impl From<io::Error> for Halt {
     fn from(e: io::Error) -> Halt {
-        Halt::Wrong(e)
+        match e.kind() {
+            // It has not read all that it was told, for instance as another process has taken
+            // its place.
+            io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe => Halt::Ended,
+            _ => Halt::Wrong(e),
+        }
     }
 }
 
@@ -662,9 +667,6 @@ impl Input {
             }
             match s.read(&mut self.buf[self.to..]) {
                 Ok(0) => return Err(Halt::Ended),
-                // It has not read all that it was told, for instance as another process has taken
-                // its place.
-                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Err(Halt::Ended),
                 Ok(m) => self.to += m,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => by.ready(s, false)?,
