@@ -2954,3 +2954,38 @@ fn mlag_answers_whoever_asks() {
     c.set_mlag(Some(ask)).unwrap();
     ports("the next one, asked", &rx);
 }
+
+/// The other router has had no answer from a neighbor, and wants us to ask it. Both can have
+/// the same MAC address, and so the same link-local one, which then is of no use.
+#[test]
+fn mlag_asks_without_a_link_local_address() {
+    if !isolate() || !have_v6() || !have("bridges", ip_ok("link add br0 type bridge")) {
+        return;
+    }
+    ip("link add peer0 type veth peer name other");
+    let host = Ns::new();
+    host.cable("p0", "eth0");
+    host.run(|| ip("addr add 2001:db8::9/64 dev eth0 nodad"));
+    for a in ["link set peer0 up master br0", "link set p0 up master br0", "link set br0 up", "addr add 2001:db8::fe/64 dev br0 nodad"] {
+        ip(a);
+    }
+    eventually("the usual address", || ip("-6 addr show dev br0").contains("scope link"));
+    ip("-6 addr flush dev br0 scope link");
+    let (_z, h) = start();
+    let (c, _rx) = client(&h, Proto::Mlag);
+    c.set_mlag(Some(MlagSetup { peer_link: "peer0".into(), ..Default::default() })).unwrap();
+    let state = || ip("-6 neigh show 2001:db8::9 dev br0");
+    let ask = || c.mlag_peer(MlagPeer::News(vec![MlagNews::Ask { vlan: 0, ip: "2001:db8::9".parse().unwrap() }])).unwrap();
+    eventually("an answer", || {
+        ask();
+        state().contains("REACHABLE")
+    });
+    // One that is known is asked again.
+    let mac = host.run(|| ip("-o link show dev eth0"));
+    let mac = mac.split("link/ether ").nth(1).unwrap().split(' ').next().unwrap().to_string();
+    ip(&format!("neigh replace 2001:db8::9 dev br0 lladdr {mac} nud stale"));
+    eventually("another answer", || {
+        ask();
+        state().contains("REACHABLE")
+    });
+}
