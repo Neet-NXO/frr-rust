@@ -7,6 +7,7 @@
 //! the RIB is replaced by a successor again and again: see [`router`].
 
 mod router;
+mod successor;
 
 use rib_api::*;
 use router::{Handle, Zebra};
