@@ -196,7 +196,7 @@ pub const PIM6: &[Command] = &[
     c(Interface, "ipv6 mld static-group X:X::X:X [X:X::X:X]", "Forward a group (and source) without members"),
     c(Top, "debug mld [<events|packets|trace [detail]>]", "Log MLD"),
     c(Top, "debug mroute6 [detail]", "Log changes to the forwarding cache"),
-    c(Top, "debug pimv6 [<bsm|events|mlag|nht [detail]|packets [<hello|joins|register>]|packet-dump <send|receive>|trace [detail]|zebra>]", "Log PIM"),
+    c(Top, "debug pimv6 [<bsm|events|mlag|nht [detail]|packets [<hello|joins|register>]|packet-dump <send|receive>|trace [detail]|vxlan|zebra>]", "Log PIM"),
     c(Exec, "show debugging pimv6", "What is logged"),
     c(Exec, "show ipv6 mld [vrf NAME] groups [json]", "Groups with members"),
     c(Exec, "show ipv6 mld [vrf NAME] interface [<detail|IFNAME>] [json]", "Interfaces with MLD"),

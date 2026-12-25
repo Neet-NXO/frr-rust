@@ -346,6 +346,7 @@ impl Engine {
     fn reset_reason(&self, p: &Peer) -> (String, Option<u8>) {
         let told = |s: &str| format!("{s} (n/a)");
         match &p.last_notify {
+            _ if p.conf.shutdown.as_deref() == Some(crate::config::NO_AS) => (told("No AS number"), None),
             _ if p.conf.shutdown.is_some() => (told("Admin. shutdown"), Some(11)),
             Some((sent, n)) => (format!("Notification {} ({})", if *sent { "sent" } else { "received" }, notification(n)), Some(if *sent { 14 } else { 13 })),
             None => match &p.last_reset {
@@ -492,7 +493,7 @@ impl Engine {
                 let _ = writeln!(o, " Belongs to the subnet range group: {r}");
             }
         }
-        if p.conf.shutdown.is_some() || c.shutdown {
+        if p.conf.shutdown.as_deref().is_some_and(|m| m != crate::config::NO_AS) || c.shutdown {
             let _ = writeln!(o, " Administratively shut down");
         }
         let rid = p.sess.as_ref().map_or(Ipv4Addr::UNSPECIFIED, |_| Ipv4Addr::from(p.remote_id));
@@ -768,7 +769,7 @@ impl Engine {
         if p.conf.dynamic {
             put("dynamicPeer", true.into());
         }
-        if p.conf.shutdown.is_some() || c.shutdown {
+        if p.conf.shutdown.as_deref().is_some_and(|m| m != crate::config::NO_AS) || c.shutdown {
             put("adminShutDown", true.into());
         }
         put("bgpVersion", 4.into());

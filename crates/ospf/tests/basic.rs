@@ -212,7 +212,7 @@ fn external_and_default() {
             n.redist(0, Proto::Bgp, &p(i), None);
         }
         n.run(20_000);
-        assert_eq!(n.metric(2, &p(1999)), Some(if v3 { 20 } else { 1 }));
+        assert_eq!(n.metric(2, &p(1999)), Some(20));
         n.check_sync();
         for i in 0..2000 {
             n.unredist(0, Proto::Bgp, &p(i));

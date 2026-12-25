@@ -48,7 +48,7 @@
 
 | 功能 | 主线内核 | 没有时 |
 |---|---|---|
-| 下一跳对象（nexthop object） | 5.3 | 每条路由自带下一跳。IPv4 用原子替换。IPv6 不用 `NLM_F_REPLACE`：旧内核替换多下一跳路由时，有的只换掉其中一个，有的会损坏链表；改为用 20、21 两个度量值轮换，先加新路由再逐个删除旧的下一跳，任何时刻内核里至少有一条。下一跳变化时要重写所有使用它的路由，路由多时比新内核慢 |
+| 下一跳对象（nexthop object） | 5.3，或者配置了 `no zebra nexthop kernel enable` | 每条路由自带下一跳。IPv4 用原子替换。IPv6 不用 `NLM_F_REPLACE`：旧内核替换多下一跳路由时，有的只换掉其中一个，有的会损坏链表；改为用 20、21 两个度量值轮换，先加新路由再逐个删除旧的下一跳，任何时刻内核里至少有一条。下一跳变化时要重写所有使用它的路由，路由多时比新内核慢 |
 | SRv6 段 End.DT6 用于 VRF（`vrftable`） | 5.11 | 直接按表号查表。转发相同；发往本路由器自己 VRF 内地址的报文会被旧内核丢弃 |
 | SRv6 的倒数第二跳弹出（`flavor psp`） | 6.3 | 由最后一台路由器去掉段列表 |
 | VRF 里的套接字能收到发往接口的报文 | IPv4 4.14，IPv6 5.0 | 组播组在 VRF 设备上也加入一次；OSPF、RIPng、BFD 和 BGP 另用不绑定 VRF 的套接字接收，按来源接口区分 |
@@ -80,6 +80,7 @@
 
 ```sh
 FRR_TEST_LACKS=nexthop-objects cargo test -p zebra --test system
+ZEBRA_TEST_INLINE=1 cargo test -p zebra --test system   # 改用 no zebra nexthop kernel enable
 ```
 
 真实的旧内核在 QEMU 里启动，不需要 KVM。内核取自发行版的软件包，解开到一个目录：

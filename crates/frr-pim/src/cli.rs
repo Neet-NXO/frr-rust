@@ -2,7 +2,7 @@
 
 use crate::debug::Debug;
 use crate::engine::*;
-use module_api::{CmdError, ConfigLine, Section};
+use module_api::{CmdError, ConfigLine, Section, warn};
 use proto_rt::cli::{num, parse};
 use rib_api::Prefix;
 use std::collections::BTreeMap;
@@ -51,7 +51,8 @@ fn ours(v6: bool, l: &ConfigLine) -> Option<(bool, Section, Vec<&str>)> {
 }
 
 pub fn wants(v6: bool, l: &ConfigLine) -> bool {
-    ours(v6, l).is_some_and(|o| !o.0)
+    // Two things can be turned off on an interface that has nothing else for us.
+    ours(v6, l).is_some_and(|(no, s, w)| !no || s == Section::Interface && matches!(w[..], ["pim", "bsm" | "unicast-bsm"]))
 }
 
 /// Whether there is something to do because of it.
@@ -174,7 +175,7 @@ fn interface(c: &mut IfConfig, v6: bool, no: bool, w: &[&str]) -> Result {
         ["pim", "allowed-neighbors", ..] if no => c.allowed_neighbors = None,
         ["pim", "allowed-neighbors", "prefix-list", l] => c.allowed_neighbors = Some(l.to_string()),
         ["pim", "assert-interval", w @ ..] => return value(&mut c.assert_interval, 180_000, no, w, 1000, 86_400_000),
-        ["pim", "assert-override-interval", w @ ..] => return value(&mut c.assert_override, 3000, no, w, 1000, 86_400_000),
+        ["pim", "assert-override-interval", w @ ..] => return optional(&mut c.assert_override, no, w, 1000, 86_400_000),
         ["pim", "override-interval", w @ ..] => return value(&mut c.override_interval, 2500, no, w, 0, 65535),
         ["pim", "join-prune-interval", w @ ..] => return optional(&mut c.join_prune, no, w, 5, 600),
         ["multicast", "boundary", "oil", w @ ..] => return name(&mut c.boundary_oil, no, w),
@@ -447,8 +448,8 @@ fn msdp(m: &mut MsdpConfig, no: bool, w: &[&str]) -> Result {
                     x.members.remove(&a);
                 }
             } else {
-                if m.mesh.iter().any(|(n, x)| n != g && x.members.contains(&a)) {
-                    return Err(format!("{a} is a member of another mesh group").into());
+                if let Some((n, _)) = m.mesh.iter().find(|(n, x)| n != g && x.members.contains(&a)) {
+                    warn!("msdp mesh-group {g}: {a} is a member of the mesh group {n} as well");
                 }
                 m.mesh.entry(g.to_string()).or_default().members.insert(a);
             }
@@ -748,8 +749,8 @@ fn interface_text(c: &IfConfig, v6: bool) -> String {
     if c.assert_interval != 180_000 {
         line!("pim assert-interval {}", c.assert_interval);
     }
-    if c.assert_override != 3000 {
-        line!("pim assert-override-interval {}", c.assert_override);
+    if let Some(n) = c.assert_override {
+        line!("pim assert-override-interval {n}");
     }
     if c.override_interval != 2500 {
         line!("pim override-interval {}", c.override_interval);
@@ -1149,7 +1150,6 @@ interface x
             "rp 1.1.1.2: Group range specified cannot exact match another",
             "rp 1.1.1.2 10.0.0.0/8: Bad group address specified: 10.0.0.0/8",
             "rp 1.1.1.4 prefix-list A: The same prefix-list cannot be applied to multiple RPs",
-            "msdp mesh-group B member 1.1.1.1: 1.1.1.1 is a member of another mesh group",
             "embedded-rp: Unknown command",
             "ip igmp version 1: '1' is not a number from 2 to 3",
             "ip igmp join-group 10.0.0.1: 10.0.0.1 is not a multicast group",

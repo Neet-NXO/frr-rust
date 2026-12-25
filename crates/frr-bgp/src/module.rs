@@ -90,7 +90,7 @@ fn ours(l: &ConfigLine) -> bool {
             l.words().1[..],
             ["router", "bgp", ..]
                 | ["hostname" | "domainname", _]
-                | ["frr", "defaults", _]
+                | ["frr", "defaults" | "version", _, ..]
                 | ["rpki"]
                 | ["debug", "bgp" | "rpki", ..]
                 | ["dump", "bgp", ..]
@@ -129,7 +129,7 @@ fn answers(line: &str) -> bool {
 /// Statements that the host keeps itself.
 fn shared(line: &str) -> bool {
     let l = line.strip_prefix("no ").unwrap_or(line);
-    ["hostname ", "domainname ", "frr defaults ", "ip prefix-list ", "ipv6 prefix-list ", "access-list ", "ip access-list ", "ipv6 access-list "].iter().any(|p| l.starts_with(p))
+    ["hostname ", "domainname ", "frr defaults ", "frr version ", "ip prefix-list ", "ipv6 prefix-list ", "access-list ", "ip access-list ", "ipv6 access-list "].iter().any(|p| l.starts_with(p))
 }
 
 fn set(t: &mut Tree, l: &ConfigLine) -> Result<(), String> {
@@ -150,11 +150,16 @@ fn problem(e: String, l: &ConfigLine) -> CmdError {
 fn apply(t: &mut Tree, lines: &[(usize, &ConfigLine)], out: &mut [Result<(), CmdError>]) {
     let mut new = t.clone();
     let mut bad = None;
-    for (_, l) in lines {
-        if let Err(e) = set(&mut new, l) {
-            bad = Some(if e == NOTHING { nothing(t, l) } else { problem(e, l) });
-            break;
+    let mut good = Vec::with_capacity(lines.len());
+    for (i, l) in lines {
+        match set(&mut new, l) {
+            Ok(()) => good.push((*i, *l)),
+            Err(e) => out[*i] = Err(if e == NOTHING { nothing(t, l) } else { problem(e, l) }),
         }
+    }
+    if good.len() < lines.len() {
+        // These do not matter to the rest.
+        return if good.is_empty() { () } else { apply(t, &good, out) };
     }
     if bad.is_none() {
         let gone = new.settle();

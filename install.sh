@@ -466,6 +466,8 @@ try_config() {
 	"$new" -C -f "$WORK/frr.conf" >"$WORK/rejected" 2>&1 </dev/null || r=$?
 	if [ $r = 0 ]; then
 		say "    All statements are accepted."
+		# Some may have no effect here.
+		[ ! -s "$WORK/rejected" ] || sed "s,$WORK/,," "$WORK/rejected" | head -n 40 | indent
 		return 0
 	fi
 	warn "Not accepted:"
