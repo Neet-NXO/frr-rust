@@ -90,7 +90,11 @@ pub trait Protocol: Sized + 'static {
     /// See [`Module::handover_limit`].
     const HANDOVER_LIMIT: Duration = Duration::from_secs(5);
     /// The connection to the RIB, if there is one. A successor waits until the RIB has said
-    /// everything that it has asked for with `subscribe` before the old one is stopped.
+    /// everything that it has asked for with `subscribe` before the old one is stopped, and
+    /// `export` is complete when the RIB has done everything.
+    ///
+    /// The thread uses [`RibClient::sync`] for that with numbers from 1 on. The answer to
+    /// another one, such as 0, goes to [`Protocol::rib`].
     fn rib_client(&self) -> Option<&dyn RibClient> {
         None
     }
@@ -331,7 +335,11 @@ impl<P: Protocol> Instance for Lazy<P> {
         h.post(Msg::Export(out, tx));
         let written = to.pass_on(pieces);
         rx.recv().unwrap_or(Err("the protocol is not running".into()))?;
-        written.map_err(|e| e.to_string())
+        written.map_err(|e| e.to_string())?;
+        // Otherwise the RIB could get the first changes of the successor before our last ones.
+        let (tx, rx) = channel();
+        h.post(Msg::Sync(tx));
+        rx.recv_timeout(P::HANDOVER_LIMIT / 2).map_err(|_| "the RIB takes long to answer".into())
     }
     fn resume(&self) {
         self.held.store(false, Ordering::Release);
@@ -481,7 +489,7 @@ fn run<P: Protocol>(p: &mut P, rx: Receiver<Msg<P::Input>>, waker: &Wake, mut mo
                 let mut left = 4096;
                 while let Ok(m) = rx.try_recv() {
                     match m {
-                        Msg::Rib(RibEvent::Synced(n)) => drop(syncs.remove(&n).map(|tx| tx.send(()))),
+                        Msg::Rib(RibEvent::Synced(n)) if syncs.contains_key(&n) => drop(syncs.remove(&n).map(|tx| tx.send(()))),
                         m @ (Msg::Rib(_) | Msg::Input(_)) if matches!(mode, Mode::Held | Mode::Adopted) => later.push_back(m),
                         Msg::Rib(e) => p.rib(e, now),
                         Msg::Input(i) => p.input(i, now),
@@ -510,7 +518,7 @@ fn run<P: Protocol>(p: &mut P, rx: Receiver<Msg<P::Input>>, waker: &Wake, mut mo
                             return None;
                         }
                         Msg::Sync(tx) => {
-                            let n = syncs.len() as u64 + 1;
+                            let n = syncs.keys().max().unwrap_or(&0) + 1;
                             // Otherwise dropped, which is an answer too.
                             if p.rib_client().is_some_and(|r| r.sync(n).is_ok()) {
                                 syncs.insert(n, tx);
@@ -661,8 +669,10 @@ mod tests {
             Ok(Echo { rib, s, log: vec![], dead: Instant::now() + Duration::from_secs(60), beat: None })
         }
         fn rib(&mut self, e: RibEvent, _: Instant) {
-            if let RibEvent::VniGone { vni } = e {
-                self.log.push(format!("rib {vni}"));
+            match e {
+                RibEvent::VniGone { vni } => self.log.push(format!("rib {vni}")),
+                RibEvent::Synced(n) => self.log.push(format!("synced {n}")),
+                _ => {}
             }
         }
         fn input(&mut self, i: u32, _: Instant) {
@@ -780,8 +790,9 @@ mod tests {
 
         for fails in [true, false] {
             let (mut out, input) = handover::pair(1).unwrap();
-            old.i.export(&mut out).unwrap();
-            out.finish().unwrap();
+            let i = old.i.clone();
+            let t = std::thread::spawn(move || i.export(&mut out).map(|()| out));
+            std::thread::sleep(Duration::from_millis(100));
             // Nobody listens for longer than it takes to be taken for dead.
             say("2");
             old.rib(2);
@@ -792,17 +803,24 @@ mod tests {
             let mut o = vec![];
             assert!(old.i.command("clear", &mut o).is_err());
             assert!(old.i.configure(&module_api::config::parse("echo off\n"))[0].is_err());
+            assert!(!t.is_finished());
             if fails {
+                // The RIB does not answer.
+                assert!(t.join().unwrap().err().unwrap().contains("RIB"));
                 old.i.resume();
                 assert_eq!(old.show("show"), format!("{before},beat,resume,rib 2,input 3,2"));
                 continue;
             }
+            (old.sink)(RibEvent::Synced(2));
+            t.join().unwrap().unwrap().finish().unwrap();
             new.i.adopt(&mut input().unwrap()).unwrap();
             new.rib(8);
             assert_eq!(new.show("show"), before);
             old.i.release();
             new.i.go();
             assert_eq!(new.show("show"), format!("{before},go,rib 8,2"));
+            (new.sink)(RibEvent::Synced(0));
+            assert_eq!(new.show("show"), format!("{before},go,rib 8,2,synced 0"));
         }
         new.i.stop(Stop::Shutdown);
     }

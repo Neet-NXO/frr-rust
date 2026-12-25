@@ -4,10 +4,12 @@
 use crate::config::{Dir, IfConf, Instance, SplitHorizon, DISTANCE};
 use crate::packet::{self, AuthMode, Claim, Rte, Secret, HEADER, INFINITY, REQUEST, RESPONSE};
 use filter::{unix_time, Filters, Route};
+use module_api::handover::{maybe_time, time};
 use module_api::{debug, info};
 use proto_rt::ifaces::{ipv4_of, is_link_local, link_local_of, Ifaces};
 use proto_rt::{Rng, Timers};
 use rib_api::{InterfaceInfo, NextHop, NextHopGroup, Prefix, Proto, RouteAttrs, RouteBatch, VrfId};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -28,7 +30,7 @@ pub const fn port(v6: bool) -> u16 {
 }
 
 /// Where a route comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Kind {
     /// The network of an interface that runs RIP.
     Interface,
@@ -40,7 +42,7 @@ pub enum Kind {
     Learned,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Path {
     pub kind: Kind,
     pub proto: Proto,
@@ -57,7 +59,7 @@ pub struct Path {
     received: Option<(u8, u16, Option<IpAddr>)>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Entry {
     /// By priority; at most one of each kind.
     locals: Vec<Path>,
@@ -98,8 +100,9 @@ pub struct Link {
     pub passive: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Peer {
+    #[serde(with = "time")]
     pub seen: Instant,
     pub bad_packets: u32,
     pub bad_routes: u32,
@@ -111,7 +114,7 @@ pub struct Peer {
 pub type PeerKey = (IpAddr, u32);
 
 /// Counted per interface for SNMP.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Counters {
     pub bad_packets: u32,
     pub bad_routes: u32,
@@ -120,11 +123,12 @@ pub struct Counters {
 }
 
 /// A summary route of RIPng.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Aggregate {
     pub active: bool,
     changed: bool,
     /// Advertised as unreachable until then.
+    #[serde(default, with = "maybe_time")]
     until: Option<Instant>,
 }
 
@@ -154,7 +158,7 @@ pub enum Out {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 enum Timer {
     Update,
     Triggered,
@@ -166,12 +170,23 @@ enum Timer {
     Aggregates,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Until(#[serde(with = "time")] Instant);
+
+/// This is what a new process gets from an old one, see [`Engine::adopt`]. So the fields that
+/// are not skipped, and those of the types in them, are a format: there can be new ones with
+/// `serde(default)`, but the others keep their names and meanings.
+#[derive(Serialize, Deserialize)]
 pub struct Engine {
     pub v6: bool,
     pub vrf: VrfId,
+    #[serde(skip)]
     pub conf: Instance,
+    #[serde(skip)]
     filters: Arc<Filters>,
+    #[serde(skip)]
     pub debug: Arc<BTreeSet<String>>,
+    #[serde(skip)]
     pub links: BTreeMap<u32, Link>,
     pub table: BTreeMap<Prefix, Entry>,
     pub aggregates: BTreeMap<Prefix, Aggregate>,
@@ -183,13 +198,16 @@ pub struct Engine {
     pub queries: u32,
     /// Routes that the rules no longer allow out on an interface, although they are still
     /// there. Until then they are advertised as unreachable.
-    pulled: BTreeMap<(u32, Prefix), Instant>,
+    pulled: BTreeMap<(u32, Prefix), Until>,
     watched: BTreeMap<PeerKey, Option<String>>,
     timers: Timers<Timer>,
     /// Something changed while triggered updates were held.
     pending: bool,
-    rng: Rng,
+    #[serde(skip, default = "Rng::from_system")]
+    pub rng: Rng,
+    #[serde(skip)]
     batch: RouteBatch,
+    #[serde(skip)]
     pub out: Vec<Out>,
 }
 
@@ -539,7 +557,7 @@ impl Engine {
         if moved {
             self.rejudge(now);
             let allowed: BTreeSet<_> = self.sent().into_iter().collect();
-            let until = now + Duration::from_secs(self.conf.times.garbage as u64);
+            let until = Until(now + Duration::from_secs(self.conf.times.garbage as u64));
             self.pulled.retain(|k, _| !allowed.contains(k));
             let gone = sent.into_iter().filter(|k| !allowed.contains(k));
             self.pulled.extend(gone.map(|k| (k, until)));
@@ -603,13 +621,7 @@ impl Engine {
         self.conf.ecmp.unwrap_or(1).max(1) as usize
     }
 
-    /// Interfaces or their configuration may have changed.
-    pub fn set_links(
-        &mut self,
-        all: &Ifaces,
-        ifs: &BTreeMap<String, (String, IfConf)>,
-        now: Instant,
-    ) {
+    fn links_of(&self, all: &Ifaces, ifs: &BTreeMap<String, (String, IfConf)>) -> BTreeMap<u32, Link> {
         let mut links = BTreeMap::new();
         for i in all.ifs.values().filter(|i| i.vrf == self.vrf) {
             let covered = |n: &Prefix| {
@@ -635,6 +647,36 @@ impl Engine {
                 },
             );
         }
+        links
+    }
+
+    /// Go on with what another process has written. `joined`: where it receives. Nobody is told
+    /// anything; the next [`Engine::set_config`] and [`Engine::set_links`] find out about
+    /// what is different by then.
+    pub fn adopt(&mut self, conf: &Instance, filters: &Arc<Filters>, all: &Ifaces, ifs: &BTreeMap<String, (String, IfConf)>, joined: &BTreeSet<u32>) {
+        self.conf = conf.clone();
+        self.filters = filters.clone();
+        self.batch = RouteBatch::new(self.vrf);
+        self.links = self.links_of(all, ifs);
+        for (i, l) in &mut self.links {
+            l.running &= l.info.loopback || joined.contains(i);
+        }
+    }
+
+    /// What is redistributed.
+    pub fn foreign(&self) -> impl Iterator<Item = (Prefix, Proto)> + '_ {
+        let all = self.table.iter().flat_map(|(p, e)| e.locals.iter().map(|l| (*p, l)));
+        all.filter(|(_, l)| l.kind == Kind::Redistributed).map(|(p, l)| (p, l.proto))
+    }
+
+    /// Interfaces or their configuration may have changed.
+    pub fn set_links(
+        &mut self,
+        all: &Ifaces,
+        ifs: &BTreeMap<String, (String, IfConf)>,
+        now: Instant,
+    ) {
+        let links = self.links_of(all, ifs);
         let old = std::mem::replace(&mut self.links, links);
         let runs = |l: &BTreeMap<u32, Link>, i: &u32| {
             l.get(i).is_some_and(|l| l.running && !l.info.loopback)
@@ -1544,7 +1586,7 @@ impl Engine {
         }
         self.table.values_mut().for_each(|e| e.changed = false);
         self.aggregates.values_mut().for_each(|a| a.changed = false);
-        self.pulled.retain(|_, until| *until > now);
+        self.pulled.retain(|_, until| until.0 > now);
         self.timers.cancel(&Timer::Triggered);
         self.pending = false;
     }

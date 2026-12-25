@@ -1,6 +1,6 @@
 //! Several routers in simulated time.
 
-use crate::config::Config;
+use crate::config::{Config, IfConf, Instance};
 use crate::engine::*;
 use crate::packet::{self, AuthMode, Rte, INFINITY, RESPONSE};
 use filter::Filters;
@@ -8,14 +8,23 @@ use module_api::config::parse;
 use module_api::CmdError;
 use proto_rt::{Ifaces, Rng};
 use rib_api::*;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+thread_local! {
+    /// Whether a new engine takes over from each old one again and again.
+    static SWITCH: Cell<bool> = const { Cell::new(false) };
+}
+
 struct Node {
     e: Engine,
     ifaces: Ifaces,
+    conf: Instance,
+    filters: Arc<Filters>,
+    ifs: BTreeMap<String, (String, IfConf)>,
     /// ifindex to link.
     links: BTreeMap<u32, usize>,
     fib: BTreeMap<Prefix, RouteAttrs>,
@@ -23,6 +32,7 @@ struct Node {
     watched: BTreeMap<IpAddr, Option<String>>,
     /// Packets to addresses of nobody here.
     strays: Vec<(Option<SocketAddr>, Vec<u8>)>,
+    stopped: bool,
 }
 
 struct Net {
@@ -115,11 +125,15 @@ impl Net {
         self.nodes.push(Node {
             e,
             ifaces,
+            conf: Instance::default(),
+            filters: Arc::default(),
+            ifs: BTreeMap::new(),
             links,
             fib: BTreeMap::new(),
             joined: BTreeSet::new(),
             watched: BTreeMap::new(),
             strays: vec![],
+            stopped: false,
         });
         self.conf(n, conf);
         n
@@ -138,8 +152,9 @@ impl Net {
             }
         }
         let x = &mut self.nodes[n];
-        x.e.set_config(&c.instances["default"], &Arc::new(f), self.now);
-        x.e.set_links(&x.ifaces, &c.ifs, self.now);
+        (x.conf, x.filters, x.ifs) = (c.instances.remove("default").unwrap(), Arc::new(f), c.ifs);
+        x.e.set_config(&x.conf, &x.filters, self.now);
+        x.e.set_links(&x.ifaces, &x.ifs, self.now);
         self.settle();
     }
 
@@ -147,7 +162,8 @@ impl Net {
     fn change(&mut self, n: usize, ifindex: u32, f: impl FnOnce(&mut InterfaceInfo)) {
         let x = &mut self.nodes[n];
         f(x.ifaces.ifs.get_mut(&ifindex).unwrap());
-        x.e.set_links(&x.ifaces, &BTreeMap::new(), self.now);
+        x.ifs.clear();
+        x.e.set_links(&x.ifaces, &x.ifs, self.now);
         self.settle();
     }
 
@@ -159,6 +175,23 @@ impl Net {
             .unwrap()
     }
 
+    /// Let new engines take over. Nobody notices.
+    fn replace(&mut self) {
+        for x in self.nodes.iter_mut().filter(|x| !x.stopped) {
+            let state = |e: &Engine| rmp_serde::to_vec_named(e).unwrap();
+            let before = state(&x.e);
+            let mut e: Engine = rmp_serde::from_slice(&before).unwrap();
+            e.rng = x.e.rng.clone();
+            e.adopt(&x.conf, &x.filters, &x.ifaces, &x.ifs, &x.joined);
+            assert!(state(&e) == before && e.links == x.e.links && e.deadline() == x.e.deadline());
+            // What it finds out later is the same.
+            e.set_config(&x.conf, &x.filters, self.now);
+            e.set_links(&x.ifaces, &x.ifs, self.now);
+            assert!(state(&e) == before && e.out.is_empty(), "{:?}", e.out);
+            x.e = e;
+        }
+    }
+
     /// Have all output handled, until there is none.
     fn settle(&mut self) {
         let mut q = VecDeque::new();
@@ -167,7 +200,12 @@ impl Net {
                 x.e.flush();
                 q.extend(x.e.out.drain(..).map(|o| (n, o)));
             }
-            let Some((n, o)) = q.pop_front() else { break };
+            let Some((n, o)) = q.pop_front() else {
+                if SWITCH.get() {
+                    self.replace();
+                }
+                break;
+            };
             match o {
                 Out::Join { ifindex, on: true } => assert!(self.nodes[n].joined.insert(ifindex)),
                 Out::Join { ifindex, on: false } => assert!(self.nodes[n].joined.remove(&ifindex)),
@@ -450,6 +488,7 @@ fn stop_and_clear() {
     assert_eq!(n.fib(0, "10.9.3.0/24").unwrap().0, 3);
     let now = n.now;
     n.nodes[2].e.stop(now);
+    n.nodes[2].stopped = true;
     n.settle();
     assert_eq!(n.fib(1, "10.9.3.0/24"), None);
     n.nodes.pop();
@@ -1145,4 +1184,11 @@ fn mib() {
     let [one, two] = [1, 2].map(|i| of(&o, &[3, 10, 0, i, 2]));
     assert_eq!([&one[2], &one[4], &one[5], &one[6]], [&Integer(3), &Integer(2), &Integer(2), &Integer(1)]);
     assert_eq!([&two[2], &two[4], &two[5]], [&Integer(1), &Integer(1), &Integer(3)]);
+}
+
+#[test]
+fn everything_again_with_new_engines() {
+    SWITCH.set(true);
+    let all: [fn(); 19] = [converges_and_forgets, changes_are_sent_at_once, split_horizon, stop_and_clear, several_paths, authentication, versions, redistribution, filters, rules_change, redistribution_rules_change, distances, passive_and_neighbors, bfd, strangers, queries, next_generation, displays, mib];
+    all.iter().for_each(|f| f());
 }

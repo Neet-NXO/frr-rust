@@ -6,13 +6,17 @@
 
 use module_api::config::{parse, ConfigLine};
 use module_api::{handover, CmdError, Context, Failure, Instance, Module, Services, Setup, Stop};
+use rib_api::{NextHop, NextHopGroup, Proto, RibService, RouteAttrs, RouteBatch, VrfId};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod meanwhile;
 pub mod pair;
+
+pub use meanwhile::{Meanwhile, Unnoticed};
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
@@ -437,6 +441,21 @@ impl Host {
         // Not stopped: a process would have ended.
         drop(old);
         Ok(start.elapsed())
+    }
+
+    /// The RIB has routes (prefix, gateway, interface) of a process that has crashed. The next
+    /// one of the protocol takes them over.
+    pub fn crashed(&self, proto: Proto, distance: u8, ns: &Ns, routes: &[(&str, &str, &str)]) {
+        let rib = self.services.get::<dyn RibService>().unwrap();
+        let c = rib.connect(proto, Box::new(|_| {})).unwrap();
+        let mut b = RouteBatch::new(VrfId::DEFAULT);
+        for (p, gateway, ifname) in routes {
+            let hop = NextHop { ifindex: ns.ifindex(ifname), ..NextHop::gateway(gateway.parse().unwrap()) };
+            let a = b.attrs(RouteAttrs::new(NextHopGroup::new(vec![hop], false), distance));
+            b.add(p.parse().unwrap(), a);
+        }
+        c.submit(b).unwrap();
+        c.hold_routes(Duration::from_secs(300)).unwrap();
     }
 
     pub fn inside<T: Send>(&self, f: impl FnOnce() -> T + Send) -> T {

@@ -326,17 +326,28 @@ pub fn answer(s: &mut UnixStream, wait: Duration) -> io::Result<Option<u8>> {
 pub mod time {
     use super::*;
     use serde::{Deserialize, Deserializer, Serializer};
+    use std::sync::OnceLock;
 
-    fn now() -> (Instant, Duration) {
-        let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-        (Instant::now(), Duration::new(t.tv_sec as u64, t.tv_nsec as u32))
+    /// The same moment on both, always the same one: so nothing is lost on the way there and back.
+    fn both() -> (Instant, Duration) {
+        static BOTH: OnceLock<(Instant, Duration)> = OnceLock::new();
+        *BOTH.get_or_init(|| {
+            // Without having been interrupted in between.
+            let one = || {
+                let i = Instant::now();
+                let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+                (i.elapsed(), i, Duration::new(t.tv_sec as u64, t.tv_nsec as u32))
+            };
+            let (_, i, d) = (0..10).map(|_| one()).min().expect("several");
+            (i, d)
+        })
     }
     pub fn to_duration(t: Instant) -> Duration {
-        let (i, d) = now();
+        let (i, d) = both();
         if t > i { d + (t - i) } else { d.saturating_sub(i - t) }
     }
     pub fn from_duration(t: Duration) -> Instant {
-        let (i, d) = now();
+        let (i, d) = both();
         if t > d { i.checked_add(t - d).unwrap_or(i) } else { i.checked_sub(d - t).unwrap_or(i) }
     }
     pub fn serialize<S: Serializer>(t: &Instant, s: S) -> Result<S::Ok, S::Error> {
@@ -457,9 +468,7 @@ mod tests {
         assert_eq!(i.format(), 3);
         let r = i.next().unwrap().unwrap();
         let v: Old = r.get().unwrap();
-        let near = |a: Instant, b: Instant| (if a > b { a - b } else { b - a }) < Duration::from_millis(100);
-        assert!(near(v.at, old.at) && near(v.soon.unwrap(), old.soon.unwrap()));
-        assert_eq!(Old { at, soon: old.soon, ..v }, old);
+        assert_eq!(v, old);
         // Another version, which knows other fields.
         let v: New = r.get().unwrap();
         assert_eq!((v.name.as_str(), v.fresh, v.kinds.len()), ("x", None, 3));

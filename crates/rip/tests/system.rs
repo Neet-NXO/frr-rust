@@ -1,5 +1,6 @@
 //! RIP and RIPng over real sockets, between ourselves and with the original FRR.
 
+use std::time::Duration;
 use testnet::*;
 
 const MODULES: &[&dyn module_api::Module] = &[&rip::RIP, &rip::RIPNG];
@@ -232,6 +233,11 @@ fn in_a_vrf() {
         has(&a, "10.9.3.0/24") && has(&c, "2001:db8:1::/64")
     });
     a.sh("ping -c1 -W2 -I 10.9.1.1 10.9.3.1");
+    let u = Unnoticed::start(&[&a, &b, &c], &[(&a, "-I 10.9.1.1 10.9.3.1"), (&a, "-I 2001:db8:1::1 2001:db8:3::1")]);
+    h.replace(&rip::RIP);
+    h.replace(&rip::RIPNG);
+    std::thread::sleep(Duration::from_secs(16));
+    u.end();
     assert!(b.ip("route show table 10").contains("10.9.3.0/24") && !has(&b, "10.9.3.0/24"));
     assert_eq!(h.show("show ip rip"), "% RIP instance not found\n");
     assert!(h.show("show ip rip vrf RED").contains("10.9.3.0/24"));
@@ -271,9 +277,98 @@ fn with_bfd() {
         let due = t.split("next due in ").nth(1).and_then(|t| t.split(' ').next()?.parse::<u32>().ok());
         due.is_some_and(|d| d > 13)
     });
+    // New processes watch the same sessions. They are not down for a moment.
+    let u = Unnoticed::start(&[&a, &b], &[]);
+    let since = |h: &Host| h.show("show bfd peers").lines().find(|l| l.contains("Up")).unwrap_or_default().to_string();
+    ha.replace(&rip::RIP);
+    hb.replace(&rip::RIP);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(ha.show("show bfd peers brief").contains(" up") && since(&hb).contains("Up"));
+    u.end();
     // Its packets to one address are lost, those to all are not: only BFD notices.
     b.sh("ip neigh replace 10.0.1.1 lladdr 02:00:00:00:00:99 nud permanent dev eth0");
     // Until the two have agreed on something faster, it takes three packets of one second. RIP
     // itself would need minutes.
     eventually("failure noticed", 10, || !has(&a, "10.0.2.0/24"));
+}
+
+/// New processes take over from old ones, or try to, and the neighbors and the kernel notice
+/// nothing.
+#[test]
+fn handover() {
+    if !available() {
+        return;
+    }
+    let [a, b, c] = row();
+    let auth = "interface eth0\n ip rip authentication mode md5\n ip rip authentication string secret\nexit\n";
+    let _a = Host::start(&a, MODULES, &conf(auth));
+    let own = "router rip\n redistribute static metric 3\n redistribute kernel\n allow-ecmp 4\n offset-list A in 3 eth1\nexit\naccess-list A seq 5 permit any\nip route 172.16.0.0/16 blackhole\n";
+    let hb = Host::start(&b, MODULES, &conf(&format!("{auth}{own}")));
+    let _c = Host::start(&c, MODULES, &conf(""));
+    let v6 = has_ipv6();
+    eventually("routes", 12, || {
+        has(&a, "10.9.3.0/24") && has(&c, "10.9.1.0/24") && has(&a, "172.16.0.0/16") && (!v6 || has(&a, "2001:db8:3::/64") && has(&c, "2001:db8:1::/64"))
+    });
+    let ping: &[_] = &[(&a, "-I 10.9.1.1 10.9.3.1"), (&a, "-I 2001:db8:1::1 2001:db8:3::1")];
+    let u = Unnoticed::start(&[&a, &b, &c], if v6 { ping } else { &ping[..1] });
+    let peers = || hb.show("show ip rip status").lines().filter(|l| l.contains("10.0.")).map(|l| l.split_whitespace().next().unwrap().to_string()).collect::<Vec<_>>();
+    let before = peers();
+    for _ in 0..3 {
+        hb.replace(&rip::RIP);
+        hb.replace(&rip::RIPNG);
+        assert_eq!(peers(), before);
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    // One that fails, but not at once.
+    let r = hb.try_replace(&rip::RIP, || {
+        std::thread::sleep(Duration::from_secs(2));
+        Err("no".into())
+    });
+    assert_eq!(r.unwrap_err(), "no");
+    // Longer than it takes until a route times out.
+    std::thread::sleep(Duration::from_secs(16));
+    eprintln!("{} pings answered", u.end());
+
+    // What changes just then is not lost.
+    hb.try_replace(&rip::RIP, || {
+        b.ip("addr add 10.9.9.1/24 dev eth1");
+        b.ip("route add 172.20.0.0/16 via 10.0.2.77");
+        Ok(())
+    }).unwrap();
+    eventually("new routes", 7, || has(&a, "10.9.9.0/24") && has(&a, "172.20.0.0/16"));
+    hb.try_replace(&rip::RIP, || {
+        b.ip("addr del 10.9.9.1/24 dev eth1");
+        b.ip("route del 172.20.0.0/16");
+        c.ip("link set stub down");
+        Ok(())
+    }).unwrap();
+    eventually("no routes", 7, || !has(&a, "10.9.9.0/24") && !has(&a, "172.20.0.0/16") && !has(&a, "10.9.3.0/24"));
+    assert!(has(&a, "172.16.0.0/16"));
+    // The last one says goodbye, as the first would have.
+    drop(hb);
+    eventually("goodbye", 7, || !has(&a, "172.16.0.0/16"));
+}
+
+/// After a crash the routes stay until the neighbors have told them again. Others go.
+#[test]
+fn after_a_crash() {
+    if !available() {
+        return;
+    }
+    let [a, b, c] = row();
+    let _c = Host::start(&c, MODULES, &conf(""));
+    let h = Host::start(&b, MODULES, "");
+    h.crashed(rib_api::Proto::Rip, 120, &b, &[("10.9.3.0/24", "10.0.2.3", "eth1"), ("10.9.5.0/24", "10.0.2.3", "eth1")]);
+    eventually("old routes", 3, || has(&b, "10.9.3.0/24") && has(&b, "10.9.5.0/24"));
+    c.ip("route add 10.0.1.0/24 via 10.0.2.2");
+    a.ip("route add 10.9.3.0/24 via 10.0.1.2");
+    let u = Unnoticed::start(&[], &[(&a, "-I 10.0.1.1 10.9.3.1")]);
+    h.conf(&conf(""));
+    std::thread::sleep(Duration::from_secs(50));
+    assert!(has(&b, "10.9.5.0/24"));
+    // One that takes over goes on with it.
+    h.replace(&rip::RIP);
+    eventually("no old route", 15, || !has(&b, "10.9.5.0/24"));
+    assert!(has(&b, "10.9.3.0/24"));
+    u.end();
 }
