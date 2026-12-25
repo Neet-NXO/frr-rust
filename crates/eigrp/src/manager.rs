@@ -607,6 +607,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn formats() {
+        testnet::formats(&[include_str!("handover-1.hex")], |b| {
+            let v: (Common, Vec<Running>) = rmp_serde::from_slice(b).unwrap();
+            rmp_serde::to_vec_named(&v).unwrap()
+        });
+    }
+
+    #[test]
     fn commands() {
         let ok = |l| parse(l).unwrap();
         assert_eq!(ok("show ip eigrp topology"), Exec::Do("default", What::Topology(Which::Usable)));
