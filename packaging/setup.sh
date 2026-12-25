@@ -46,9 +46,11 @@ active() {
 	case $(systemctl is-active frr.service) in active | activating | reloading | refreshing) ;; *) return 1 ;; esac
 }
 openrc() { have rc-service && [ -e /run/openrc/softlevel ]; }
-# On Debian the administrator can have a say in it.
+# On Debian the administrator can have a say in it. Those programs work for packages only,
+# not for the archive.
+deb() { [ -n "${DPKG_MAINTSCRIPT_PACKAGE:-}" ] && have deb-systemd-helper; }
 service() {
-	if have deb-systemd-invoke; then deb-systemd-invoke "$1" frr.service; else systemctl "$1" frr.service; fi
+	if deb; then deb-systemd-invoke "$1" frr.service; else systemctl "$1" frr.service; fi
 }
 
 # frr-upgrade and install.sh do the rest themselves if it is them who install the package,
@@ -77,7 +79,7 @@ case "${1:-}" in
 install)
 	group
 	user
-	if have deb-systemd-helper; then
+	if deb; then
 		# The package frr can have left it masked.
 		deb-systemd-helper unmask frr.service >/dev/null || true
 		deb-systemd-helper enable frr.service >/dev/null || true
@@ -107,7 +109,7 @@ upgrade)
 	;;
 remove)
 	if systemd; then service stop || true; fi
-	if have deb-systemd-helper; then
+	if deb; then
 		:
 	elif have systemctl; then
 		systemctl disable frr.service || true
