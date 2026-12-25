@@ -90,7 +90,7 @@ impl Module for Fake {
             }
         }
         match self.name {
-            "dd" => Some(Demand { need, word: None }).filter(|_| !is_broken("dd", "always")),
+            "dd" => (!is_broken("dd", "always")).then_some(Demand { need, word: None }),
             "ee" => Some(Demand { need: |_| Need::No, word: Some("ee") }),
             _ => None,
         }
