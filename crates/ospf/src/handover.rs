@@ -288,6 +288,13 @@ impl Import {
         }
         e.aged = e.dbs().flat_map(|(s, db)| db.0.iter().filter(|(_, l)| is_max_age(l.hdr().age())).map(move |(k, _)| (s, *k))).collect();
         e.timers = timers.into_iter().collect();
+        // Another version may see the configuration in another way: with other neighbors.
+        let wanted = e.wanted();
+        for f in e.ifs.values().filter(|f| f.vlink.is_none()) {
+            if wanted.values().any(|n| (n.ifindex, n.addr) == (f.ifindex, f.addr) && (n.area, n.kind, n.passive) != (f.area, f.kind, f.passive)) {
+                return Err(invalid(format!("interface {}: it is used in another way", f.name)));
+            }
+        }
         // What has changed around it meanwhile.
         e.set_auto_rid(a.auto_rid);
         e.sr_configure();

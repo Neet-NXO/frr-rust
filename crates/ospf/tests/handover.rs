@@ -134,6 +134,12 @@ fn refusals() {
         let mut other = conf.clone();
         other.router_id = Some(7);
         assert!(read(&all).unwrap().engine(other, around(&n.nodes[1])).is_err());
+        for (from, to) in [("area 1", "area 5"), ("authentication", "network point-to-point\n authentication"), ("", "")] {
+            let pre = if v3 { "ipv6 ospf6 " } else { "ip ospf " };
+            let text = n.nodes[1].conf.replacen(from, &to.replace('\n', &format!("\n {pre}")), if from.is_empty() { 0 } else { 9 });
+            let e = read(&all).unwrap().engine(compiled(v3, &text), around(&n.nodes[1]));
+            assert_eq!(e.is_ok(), from.is_empty(), "{text}");
+        }
         // Something is missing.
         for skip in 1..r.len() {
             let mut i = ospf::handover::Import::new(&r[0]).unwrap();
@@ -162,4 +168,73 @@ fn refusals() {
         n.settle(1);
         assert!(write(&n.nodes[1].e).is_err());
     });
+}
+
+/// The network in which [`recorded`] engines have been written, by the second router: it has
+/// something of everything, and there is an exchange with a neighbor that restarts. This has
+/// to stay as it is.
+fn everything(v3: bool) -> Net {
+    use ospf::api::*;
+    let mut n = row(v3);
+    let more = if v3 { "" } else {
+        " capability opaque\n segment-routing on\n segment-routing prefix 2.2.2.2/32 index 2\n mpls-te on\n mpls-te export\n mpls ldp-sync\n"
+    };
+    let gr = " graceful-restart\n graceful-restart helper enable\n";
+    for i in 0..4 {
+        let c = n.nodes[i].conf.clone();
+        let bfd = if v3 { " ipv6 ospf6 bfd\n" } else { " ip ospf bfd\n" };
+        let c = if i == 1 { c.replace("interface left\n", &format!("interface left\n{bfd}")) + more } else { c };
+        n.configure(i, &(c + if v3 || i == 1 { "" } else { " capability opaque\n" } + gr));
+    }
+    if !v3 {
+        n.nodes[1].e.ldp_synced(2, true);
+        let r = &mut n.nodes[1];
+        r.api.open(1);
+        r.api.engine(Some(&mut r.e), true);
+        let lsa = ospf::lsa::build(false, LsaKey { kind: 10, id: 140 << 24 | 1, adv: 0 }, 0, 0, 0, b"some");
+        r.api.request(1, REGISTER_TYPE, 1, &[10, 140, 0, 0], Some(&mut r.e));
+        r.api.request(1, ORIGINATE, 2, &[&[0; 8][..], &lsa].concat(), Some(&mut r.e));
+    }
+    n.run(100_000);
+    n.restart(2, true, 3000);
+    let busy = |n: &Net| n.nodes[1].e.ifs.values().flat_map(|f| f.nbrs.values()).any(|x| x.helper.is_some() && x.state == NbrState::Exchange);
+    for _ in 0..30_000 {
+        if busy(&n) {
+            break;
+        }
+        n.run(1);
+    }
+    assert!(busy(&n));
+    n.settle(1);
+    n
+}
+
+/// What releases have written can be read. `GOLDEN=1` in the environment writes it for this one.
+#[test]
+fn recorded() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/written");
+    if std::env::var_os("GOLDEN").is_some() {
+        for v3 in [false, true] {
+            let hex: String = write(&everything(v3).nodes[1].e).unwrap().iter().map(|b| format!("{b:02x}")).collect();
+            std::fs::write(format!("{dir}/{}-v{}.hex", env!("CARGO_PKG_VERSION"), if v3 { 3 } else { 2 }), hex + "\n").unwrap();
+        }
+    }
+    let files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).collect();
+    assert!(files.len() >= 2);
+    for f in files {
+        let v3 = f.to_str().unwrap().ends_with("-v3.hex");
+        let hex = std::fs::read_to_string(&f).unwrap();
+        let all: Vec<u8> = hex.trim().as_bytes().chunks(2).map(|x| u8::from_str_radix(std::str::from_utf8(x).unwrap(), 16).unwrap()).collect();
+        let mut n = everything(v3);
+        let before = seen(&n);
+        let e = read(&all).unwrap().engine(n.nodes[1].e.conf.clone(), Around { wall: 1_700_000_000_000, ..around(&n.nodes[1]) }).unwrap();
+        n.take_over(1, e);
+        assert_eq!(seen(&n).1[1].keys().collect::<Vec<_>>(), before.1[1].keys().collect::<Vec<_>>(), "{f:?}");
+        n.run(200_000);
+        assert_eq!(n.state(1).iter().map(|x| x.1).collect::<Vec<_>>(), [NbrState::Full; 2]);
+        n.check_sync();
+        all_reach(&n, v3);
+        // The one of the client is still there.
+        assert_eq!(n.nodes[2].e.areas[&0].db.0.keys().filter(|k| k.id == 140 << 24 | 1).count(), !v3 as usize);
+    }
 }

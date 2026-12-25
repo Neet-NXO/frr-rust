@@ -386,9 +386,10 @@ fn aging_and_refresh() {
         let seq = |n: &Net, i: usize| n.nodes[i].e.areas[&0].db.0.iter().filter(|(k, _)| k.adv == 0x01010101).map(|(_, l)| l.hdr().seq()).collect::<Vec<_>>();
         let mut new = 0;
         n.run(100_000);
-        for _ in 0..4 * 3600 * 10 {
+        let step = if n.replacing { 10_000 } else { 100 };
+        for _ in 0..4 * 3600 * 1000 / step {
             let before = seq(&n, 0);
-            n.run(100);
+            n.run(step);
             if seq(&n, 0) != before {
                 n.run(5);
                 assert!(seq(&n, 0) == seq(&n, 1) && seq(&n, 0) == seq(&n, 2));

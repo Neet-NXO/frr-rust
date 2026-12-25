@@ -3,7 +3,7 @@
 
 use filter::Filters;
 use module_api::handover;
-use ospf::conf::{compile, SCHEMA};
+use ospf::conf::{compile, Conf, SCHEMA};
 use ospf::engine::{all_dr, all_spf, Engine, NbrState, Out, T};
 use ospf::handover::{Around, Import};
 use rib_api::*;
@@ -107,6 +107,14 @@ pub fn info(ifindex: u32, name: &str, addrs: &[&str]) -> InterfaceInfo {
     }
 }
 
+pub fn compiled(v3: bool, conf: &str) -> Conf {
+    let mut bad = vec![];
+    let lines = module_api::config::parse(conf);
+    let c = compile(v3, &SCHEMA.parse(conf), &Filters::parse(&lines).0.into(), &mut bad);
+    assert!(bad.is_empty(), "{bad:?}");
+    c.into_iter().next().expect("an instance")
+}
+
 impl Net {
     pub fn new(v3: bool) -> Net {
         Net { v3, now: 100_000_000, nodes: vec![], links: vec![], flights: BinaryHeap::new(), n: 0, rng: igp::timer::Rng::new(99), sent: 0, replacing: env!("CARGO_CRATE_NAME") == "handover", pausing: false, held: None, choice: igp::timer::Rng::new(7) }
@@ -125,13 +133,9 @@ impl Net {
     }
 
     pub fn configure(&mut self, i: usize, conf: &str) {
-        let mut bad = vec![];
-        let lines = module_api::config::parse(conf);
-        let c = compile(self.v3, &SCHEMA.parse(conf), &Filters::parse(&lines).0.into(), &mut bad);
-        assert!(bad.is_empty(), "{bad:?}");
         self.nodes[i].conf = conf.into();
         self.nodes[i].e.now = self.now;
-        self.nodes[i].e.configure(c.into_iter().next().expect("an instance"));
+        self.nodes[i].e.configure(compiled(self.v3, conf));
     }
 
     pub fn iface(&mut self, i: usize, name: &str, addrs: &[&str]) -> u32 {
@@ -267,7 +271,7 @@ impl Net {
         self.collect(i);
     }
 
-    fn take_over(&mut self, i: usize, mut e: Engine) {
+    pub fn take_over(&mut self, i: usize, mut e: Engine) {
         e.set_ted_wanted(self.nodes[i].e.ted_wanted);
         self.nodes[i].e = e;
         self.collect(i);

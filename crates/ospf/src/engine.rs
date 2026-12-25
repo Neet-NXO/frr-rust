@@ -575,6 +575,7 @@ impl Engine {
         if conf == self.conf {
             return;
         }
+        let opaque: BTreeMap<IfId, bool> = self.ifs.iter().map(|(i, f)| (*i, self.says_opaque(f))).collect();
         let old = std::mem::replace(&mut self.conf, conf);
         let c = &self.conf;
         self.routes.again |= (c.distance, &c.distance_for, c.max_paths) != (old.distance, &old.distance_for, old.max_paths);
@@ -586,6 +587,9 @@ impl Engine {
         }
         self.sync_areas();
         self.sync_ifaces();
+        let other = |(i, f): &(&IfId, &Iface)| opaque.get(i).is_some_and(|o| *o != self.says_opaque(f));
+        let nbrs: Vec<(IfId, NbrId)> = self.ifs.iter().filter(other).flat_map(|(i, f)| f.nbrs.iter().filter(|(_, x)| x.state >= NbrState::ExStart).map(|(n, _)| (*i, *n))).collect();
+        nbrs.into_iter().for_each(|(i, n)| self.mismatch(i, n, "another opaque capability"));
         let nbma: Vec<IfId> = self.ifs.iter().filter(|(_, f)| f.kind == NetType::Nbma).map(|(i, _)| *i).collect();
         for i in nbma {
             self.sync_nbma(i);
@@ -691,7 +695,7 @@ impl Engine {
     }
 
     /// The interfaces that should be running, by what tells them apart.
-    fn wanted(&self) -> BTreeMap<(u32, IpAddr), Iface> {
+    pub(crate) fn wanted(&self) -> BTreeMap<(u32, IpAddr), Iface> {
         let mut out = BTreeMap::new();
         if self.rid == 0 {
             return out;

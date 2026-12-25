@@ -312,12 +312,18 @@ impl Engine {
     }
 
     /// Describe the next part of the database.
+    /// Whether we tell our neighbors that we understand opaque LSAs. Only database descriptions
+    /// say so.
+    pub(crate) fn says_opaque(&self, f: &Iface) -> bool {
+        !self.v3 && self.conf.opaque && f.params.no_opaque != Some(true)
+    }
+
     fn send_dd(&mut self, i: IfId, n: NbrId, mut flags: u8) {
         let Some(f) = self.ifs.get(&i) else { return };
         let fixed = if self.v3 { 12 } else { 8 };
         let fit = (self.room(i) - fixed) / HDR;
         let mut opt = self.options(f);
-        if !self.v3 && self.conf.opaque && f.params.no_opaque != Some(true) {
+        if self.says_opaque(f) {
             opt |= v2::O_O;
         }
         let mtu = if f.vlink.is_some() { 0 } else { f.mtu as u16 };
