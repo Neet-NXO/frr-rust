@@ -671,7 +671,7 @@ impl Engine {
 
     pub fn run(mut self) {
         let mut tick = Instant::now();
-        while !self.stopping {
+        loop {
             let wait = if self.dirty_since.is_some() {
                 Duration::from_millis(5)
             } else if self.insts.iter().any(|i| !i.fib_wait.is_empty()) {
@@ -684,7 +684,7 @@ impl Engine {
                 Ok(ev) => {
                     self.handle(ev);
                     n = 1;
-                    while n < LOOP_BATCH {
+                    while n < LOOP_BATCH && !self.stopping {
                         match self.rx.try_recv() {
                             Ok(ev) => self.handle(ev),
                             Err(_) => break,
@@ -694,6 +694,11 @@ impl Engine {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
+            }
+            // Sessions that end now are no reason to withdraw anything: the RIB does that,
+            // unless the routes are to stay.
+            if self.stopping {
+                return;
             }
             // Decide when idle; under load only every coalesce interval, which
             // lets several neighbours' copies of a route arrive first.
