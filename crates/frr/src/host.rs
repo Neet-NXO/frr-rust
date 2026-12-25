@@ -1642,15 +1642,21 @@ impl Host {
             lines.retain(|l| !issued.contains(&ConfigLine { line: tree::negate(&l.line), ..l.clone() }) || new.contains(l));
             lines
         };
+        let mut failed: HashSet<ConfigLine> = HashSet::new();
         let mut settled = false;
         for round in 0..3 {
             let lines = difference(&issued, round == 0);
             if lines.is_empty() {
                 return vec![];
             }
+            // What has been taken back and is there again is another way to write something new.
+            // That would go with it: with `no vrrp 5 version 3` for `vrrp 5` all of this group.
+            let new = new();
+            let lines: Vec<ConfigLine> = lines.into_iter().filter(|l| !issued.contains(l) || failed.contains(l) || new.contains(l)).collect();
             issued.extend(lines.iter().cloned());
             let before = (round == 2).then(|| self.running().render());
             let r = self.configure(&lines);
+            failed = r.errors.iter().map(|e| lines[e.0].clone()).collect();
             settled = r.errors.is_empty() && before.is_some_and(|b| self.running().render() == b);
             // In the last round there is no further chance to get it right.
             problems = r.errors.into_iter().map(|(n, e)| format!("'{}': {e}", lines[n].line)).collect();
