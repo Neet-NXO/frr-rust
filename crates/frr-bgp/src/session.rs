@@ -1110,7 +1110,8 @@ impl Task {
         let mut reader = None;
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut last = Instant::now();
+        // The writer has said nothing for up to this time already.
+        let mut last = None;
         loop {
             tokio::select! {
                 // It may have to wait for the engine first.
@@ -1122,8 +1123,9 @@ impl Task {
                     *done = None;
                 }
                 _ = tick.tick() => {
-                    if w.keepalive.is_some_and(|k| last.elapsed() + tick.period() >= k) && w.keep_alive() {
-                        last = Instant::now();
+                    let due = |k| last.is_none_or(|t: Instant| t.elapsed() + tick.period() >= k);
+                    if w.keepalive.is_some_and(due) && w.keep_alive() {
+                        last = Some(Instant::now());
                     }
                 }
                 c = rx.recv() => {
@@ -1151,6 +1153,7 @@ impl Task {
                         },
                     };
                     self.calm.store(false, Relaxed);
+                    w.greet = true;
                     let r = match reader {
                         Some(r) => Ok(r),
                         None => match (&mut *rd).await {
