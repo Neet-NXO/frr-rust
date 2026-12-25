@@ -12,6 +12,7 @@ use module_api::config::Section;
 use module_api::kernel::{self, Feature};
 use module_api::ConfigLine;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -369,30 +370,101 @@ fn full(file: &Path) -> PathBuf {
     to.into()
 }
 
-/// Before a file is overwritten: keep it if it has statements that will not be in the new
-/// one, only because this kernel cannot do them. Returns what to say. Unlike other copies
-/// it is only replaced by one that has such statements as well.
-pub fn keep(g: &Grammar, file: &Path) -> Option<String> {
-    let skipped = numbered(g, &std::fs::read_to_string(file).ok()?).2;
-    if skipped.is_empty() {
-        return None;
-    }
-    let to = full(file);
-    let _ = std::fs::remove_file(&to);
-    match std::fs::hard_link(file, &to).or_else(|_| std::fs::copy(file, &to).map(drop)) {
-        Ok(()) => Some(format!("{skipped}. They are not in {} any more, but in {}", file.display(), to.display())),
-        Err(e) => Some(format!("{skipped}. They could not be kept in {}: {e}", to.display())),
+/// All copies that `keep` has made: `.full` and `.full.1` and so on.
+fn copies(file: &Path) -> Vec<PathBuf> {
+    let first = full(file);
+    let (Some(dir), Some(name)) = (first.parent(), first.file_name().and_then(|n| n.to_str())) else { return vec![] };
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let mut v: Vec<(u32, PathBuf)> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| {
+        let n = match e.file_name().to_str()?.strip_prefix(name)? {
+            "" => 0,
+            n => n.strip_prefix('.')?.parse().ok()?,
+        };
+        Some((n, dir.join(e.file_name())))
+    }).collect();
+    v.sort();
+    v.into_iter().map(|c| c.1).collect()
+}
+
+/// Which copy has this text?
+pub fn kept_at(file: &Path, text: &str) -> Option<PathBuf> {
+    copies(file).into_iter().find(|c| std::fs::read(c).is_ok_and(|b| b == text.as_bytes()))
+}
+
+/// Give a file another name as well, one that is not taken.
+fn also(from: &Path, to: &Path) -> io::Result<()> {
+    match std::fs::hard_link(from, to) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+            let r = std::fs::File::open(from).and_then(|mut f| io::copy(&mut f, &mut std::fs::File::create_new(to)?));
+            r.map(drop).inspect_err(|e| if e.kind() != io::ErrorKind::AlreadyExists { drop(std::fs::remove_file(to)) })
+        }
+        r => r,
     }
 }
 
-/// Is there a file with statements that another kernel could not do, and this one can?
-pub fn returned(g: &Grammar, file: &Path) -> Option<String> {
+/// Before a file is overwritten: keep it if it has statements that will not be in the new
+/// one, only because this kernel cannot do them. Returns what to say. Unlike other copies
+/// none of these is ever lost: an earlier one gets a number. The file must not be
+/// overwritten if this fails.
+pub fn keep(g: &Grammar, file: &Path) -> io::Result<Option<String>> {
+    let text = match std::fs::read(file) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let skipped = numbered(g, &text).2;
+    if skipped.is_empty() {
+        return Ok(None);
+    }
+    let say = |to: &Path| format!("{skipped}. They are not in {} any more, but in {}", file.display(), to.display());
+    if let Some(at) = kept_at(file, &text) {
+        return Ok(Some(say(&at)));
+    }
     let to = full(file);
-    let skipped = numbered(g, &std::fs::read_to_string(&to).ok()?).2;
-    skipped.is_empty().then(|| {
+    let name = |end: &str| {
+        let mut n = to.as_os_str().to_owned();
+        n.push(end);
+        PathBuf::from(n)
+    };
+    let mut said = say(&to);
+    match std::fs::read(&to) {
+        Ok(old) => {
+            let there = copies(file).into_iter().find(|c| *c != to && std::fs::read(c).is_ok_and(|b| b == old));
+            let there = match there {
+                Some(c) => c,
+                None => {
+                    let mut n = 1;
+                    loop {
+                        let c = name(&format!(".{n}"));
+                        match also(&to, &c) {
+                            Ok(()) => break c,
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            };
+            said += &format!("; what was there before is in {}", there.display());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    // At any time there is the old one or the new one.
+    let tmp = name(".new");
+    let _ = std::fs::remove_file(&tmp);
+    also(file, &tmp)?;
+    std::fs::rename(&tmp, &to)?;
+    Ok(Some(said))
+}
+
+/// Are there files with statements that another kernel could not do, and this one can?
+pub fn returned(g: &Grammar, file: &Path) -> Vec<String> {
+    let mut v = copies(file);
+    v.retain(|c| std::fs::read_to_string(c).is_ok_and(|t| numbered(g, &t).2.is_empty()));
+    v.iter().map(|to| {
         let to = to.display();
         format!("{to} has statements that an earlier kernel did not support, and this one does: `configuration load merge {to}` brings them back; delete the file if they are not wanted")
-    })
+    }).collect()
 }
 
 /// For `show version`; empty if nothing is missing.

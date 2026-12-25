@@ -7,7 +7,7 @@
 - `vtysh` 不补全、不提示，也不接受缩写；完整输入时报错并说明原因：`% Unknown command: show vrf (this kernel does not support VRFs (Linux 4.8))`。
 - 配置文件里的对应语句不读取，也不会为它们启动协议进程。整段跳过：`vrf RED`、`router bgp 65000 vrf RED`、`interface eth1 vrf RED` 连同其中的全部语句一起跳过；`route-map`、`pbr-map` 的一条里若有内核做不到的匹配条件，整条跳过，否则少一个条件会放过更多。语句不会落到外层或默认 VRF。
 - 日志和 `frr -C` 汇总跳过了多少条、缺什么功能，不算错误。
-- 配置改动后会自动保存，不需要 `write`。原文件里有被跳过的语句时，第一次保存前先把它保留为 `frr.conf.full`，之后不再覆盖。换新内核后可以从中恢复：`configuration load merge /etc/frr/frr.conf.full`。
+- 配置改动后会自动保存，不需要 `write`。保存前，如果原文件里有被跳过的语句，先把它保留为 `frr.conf.full`，并写入日志；无法保留时不保存。以后又有人在 `frr.conf` 里写入这类语句时，同样保留，已有的 `frr.conf.full` 改名为 `frr.conf.full.1`、`.2`……，不会丢失，内容相同的不重复保留。换新内核后可以从中恢复：`configuration load merge /etc/frr/frr.conf.full`。
 - 通过 NETCONF、gRPC 或 `configuration apply FILE strict` 修改时，涉及这些功能的语句报错，不会悄悄略过。
 
 `show version` 列出当前内核缺少的功能。

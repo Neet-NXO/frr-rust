@@ -264,6 +264,40 @@ fn files() {
     assert_eq!(t.run("show running-config"), LEFT);
 }
 
+/// Somebody writes such statements into the file again and again: none of them is lost.
+#[test]
+fn copies_have_numbers() {
+    let mut t = Test::new("copies");
+    let dir = t.dir.clone();
+    let conf = dir.join("frr.conf");
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
+    let count = || std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_str().unwrap().starts_with("frr.conf.full")).count();
+    t.run("write");
+    let one = format!("{LEFT}vrf BLUE\n");
+    std::fs::write(&conf, &one).unwrap();
+    let r = t.run("write");
+    assert!(r.contains(&format!("kept in {}\n", dir.join("frr.conf.full").display())), "{r}");
+    assert_eq!((read("frr.conf.full"), read("frr.conf.full.1"), read("frr.conf"), count()), (one.clone(), FILE.to_string(), LEFT.to_string(), 2));
+    let two = format!("{LEFT}vrf GREEN\n");
+    std::fs::write(&conf, &two).unwrap();
+    t.run("write");
+    assert_eq!((read("frr.conf.full"), read("frr.conf.full.1"), read("frr.conf.full.2"), count()), (two.clone(), FILE.to_string(), one.clone(), 3));
+    // Known already, so there is no other copy.
+    for (text, at) in [(FILE, "frr.conf.full.1"), (&two, "frr.conf.full")] {
+        std::fs::write(&conf, text).unwrap();
+        let r = t.run("write");
+        assert!(r.contains(&format!("kept in {}\n", dir.join(at).display())), "{r}");
+        assert_eq!((read("frr.conf.full"), read("frr.conf.full.1"), read("frr.conf.full.2"), count()), (two.clone(), FILE.to_string(), one.clone(), 3));
+    }
+    // One that cannot be kept is not overwritten.
+    std::fs::remove_file(dir.join("frr.conf.full")).unwrap();
+    std::fs::create_dir(dir.join("frr.conf.full")).unwrap();
+    let three = format!("{LEFT}vrf WHITE\n");
+    std::fs::write(&conf, &three).unwrap();
+    let r = t.run("write");
+    assert!(r.contains("cannot be kept") && read("frr.conf") == three, "{r}");
+}
+
 /// Nobody has to enter `write`.
 #[test]
 fn saved_by_itself() {

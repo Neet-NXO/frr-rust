@@ -1366,7 +1366,7 @@ impl Host {
         if errors.len() > 100 {
             error!("{}: {} more errors", p.display(), errors.len() - 100);
         }
-        if let Some(hint) = capabilities::returned(&self.grammar, p) {
+        for hint in capabilities::returned(&self.grammar, p) {
             warn!("{hint}");
         }
         Ok((Some(text), errors.len() + skipped.count()))
