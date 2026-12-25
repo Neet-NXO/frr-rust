@@ -17,8 +17,6 @@ fn fresh(peers: &[u8], more: &str) -> (Net, Arc<Mock>) {
 
 /// What came since the last call.
 fn order(m: &Mock) -> Vec<String> {
-    // The submitting thread runs behind the engine.
-    std::thread::sleep(Duration::from_millis(30));
     std::mem::take(&mut *m.order.lock().unwrap())
 }
 

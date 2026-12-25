@@ -763,7 +763,9 @@ fn mpls_vpn() {
         mpls lsp 1000 10.0.2.1 implicit-null\nmpls lsp 2000 10.0.1.1 implicit-null");
     let (_f, hf) = run_there(&far, "vrf RED\n table 10\ninterface r0\n type dummy\n ip address 192.168.2.1/24\n master RED\ninterface b0\n ip address 10.0.2.1/24\n mpls enable\n\
         ip route 10.0.1.1/32 10.0.2.2 label 2000");
-    assert!(core.run(|| ip("-f mpls route")).contains("1000 via inet 10.0.2.1 dev c1"));
+    eventually("static label", || core.run(|| ip("-f mpls route")).contains("1000 via inet 10.0.2.1 dev c1"));
+    // Nobody has asked for a label here yet, but explicit null may come in.
+    assert_ne!(std::fs::read_to_string("/proc/sys/net/mpls/platform_labels").unwrap(), "0\n");
 
     // The way to the other edge comes from an IGP, its label from LDP.
     let (vrf, vrf_far) = (VrfId(net_index("RED")), VrfId(far.run(|| net_index("RED"))));
@@ -1882,6 +1884,7 @@ fn policy_routing() {
     never_reaches(&g2, "99.0.0.1:5001", || {
         conf(&h, "pbr-map M seq 7\n match dscp cs3\n set nexthop 10.3.0.2");
         eventually("done, or refused", || rules().contains("307:") || h.run("show pbr map").unwrap().contains(" refused: "));
+        std::thread::sleep(Duration::from_millis(200));
     });
     reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5001");
     assert!(h.run("pbr-map M seq 6 match dst-port 0").is_err());

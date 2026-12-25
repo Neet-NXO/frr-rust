@@ -1,0 +1,62 @@
+What is wrong with Linux 7.4 under ARCH=um for our purposes.
+
+Time travel mode loses time while programs compute:
+
+* Reading the clock leaves the time of the reading in time_travel_next_event. If the timer
+  fires afterwards, the time is set to that instead of the time of the timer, so it stands
+  still for a program that reads the clock now and then.
+* After a pause, the timer is set to a wrong time and does not fire.
+And rustix relies on a getcpu in the vDSO.
+
+--- a/arch/um/kernel/time.c
++++ b/arch/um/kernel/time.c
+@@ -650,14 +650,15 @@
+ 			 */
+ 			os_timer_set_interval(cpu, time_travel_timer_interval);
+ 		} else {
+-			os_timer_one_shot(cpu, time_travel_timer_event.time - next);
++			os_timer_one_shot(cpu, time_travel_timer_event.time - time_travel_time);
+ 		}
+ 	}
+ }
+ 
+ static void time_travel_handle_real_alarm(void)
+ {
+-	time_travel_set_time(time_travel_next_event);
++	if (time_travel_timer_event.pending)
++		time_travel_set_time(time_travel_timer_event.time);
+ 
+ 	time_travel_del_event(&time_travel_timer_event);
+ 
+--- a/arch/x86/um/vdso/vdso.lds.S
++++ b/arch/x86/um/vdso/vdso.lds.S
+@@ -24,6 +24,8 @@
+ 		__vdso_gettimeofday;
+ 		time;
+ 		__vdso_time;
++		getcpu;
++		__vdso_getcpu;
+ 	local: *;
+ 	};
+ }
+--- a/arch/x86/um/vdso/um_vdso.c
++++ b/arch/x86/um/vdso/um_vdso.c
+@@ -52,3 +52,18 @@
+ 	return secs;
+ }
+ __kernel_old_time_t time(__kernel_old_time_t *t) __attribute__((weak, alias("__vdso_time")));
++
++long __vdso_getcpu(unsigned int *cpu, unsigned int *node, void *unused);
++long __vdso_getcpu(unsigned int *cpu, unsigned int *node, void *unused)
++{
++	long ret;
++
++	asm volatile("syscall"
++		: "=a" (ret)
++		: "0" (__NR_getcpu), "D" (cpu), "S" (node), "d" (unused)
++		: "rcx", "r11", "memory");
++
++	return ret;
++}
++long getcpu(unsigned int *, unsigned int *, void *)
++	__attribute__((weak, alias("__vdso_getcpu")));

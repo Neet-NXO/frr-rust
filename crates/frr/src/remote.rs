@@ -222,8 +222,15 @@ impl Remote {
         (v.pop() == Some(b'.')).then_some(v)
     }
 
+    /// What is said after the return arrives, unless the process is so busy that it does not
+    /// answer in a second.
     pub fn monitor(&self, l: Level, all: bool) -> io::Result<UnixStream> {
-        self.request(Op::Monitor, &[l as u8, all as u8])
+        let mut s = self.request(Op::Monitor, &[l as u8, all as u8])?;
+        s.set_read_timeout(Some(Duration::from_secs(1)))?;
+        // If the dot comes later, it is in front of the first message.
+        let _ = s.read_exact(&mut [0]);
+        s.set_read_timeout(None)?;
+        Ok(s)
     }
 
     /// `None` if the process died.

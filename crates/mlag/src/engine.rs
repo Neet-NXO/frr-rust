@@ -21,6 +21,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+pub mod state;
+
 /// A router whose process ends while its kernel goes on is waited for.
 const BACK: Duration = Duration::from_secs(120);
 /// PIM that ends is often back soon.
@@ -42,6 +45,7 @@ pub enum Verdict {
 }
 
 #[derive(Debug, PartialEq)]
+#[cfg_attr(test, derive(Clone))]
 pub enum Out {
     Send(Message),
     /// End the session.
@@ -57,6 +61,7 @@ pub enum Out {
     Own(BTreeMap<String, IpAddr>),
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub struct Session {
     pub hello: Hello,
     pub since: Instant,
@@ -82,6 +87,7 @@ struct Own {
 
 /// PIM for one address family, here and there.
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub struct Family {
     /// Connected, and has told everything since then.
     here: bool,
@@ -130,6 +136,7 @@ pub struct Conflict {
     pub text: String,
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub struct Engine {
     pub conf: Config,
     me: Option<Mac>,
@@ -143,7 +150,9 @@ pub struct Engine {
     lost_at: Instant,
     /// Since then the peer link works.
     link_at: Instant,
-    /// The present process of the other router was first heard over the backup address.
+    /// The process of the other router that was heard last, and since when over the backup
+    /// address, if it was heard there before there was a session.
+    known: u64,
     back_at: Instant,
     pub lost_why: String,
     farewell: Option<Leaving>,
@@ -203,7 +212,7 @@ impl Engine {
     /// `restarted`: the process follows one that has crashed or was restarted.
     pub fn new(instance: u64, first: u64, restarted: bool, own: BTreeMap<String, IpAddr>, now: Instant) -> Engine {
         Engine {
-            conf: Config::default(), me: None, instance, started: now, restarted, ports: None, ports_at: now, session: None, lost_at: now, link_at: now, back_at: now, lost_why: String::new(),
+            conf: Config::default(), me: None, instance, started: now, restarted, ports: None, ports_at: now, session: None, lost_at: now, link_at: now, known: 0, back_at: now, lost_why: String::new(),
             farewell: None, backup: None, refused: None, verdict: Verdict::Unknown, role: Role::None, serving: false, rejoin: false, bonds: BTreeMap::new(),
             peer_state: None, peer_bonds: None, owed: vec![], setup: None, first, applied: 0, filter_error: None, told_state: None, told_bonds: None, shut: BTreeSet::new(),
             hosts: BTreeMap::new(), peer_hosts: BTreeMap::new(), peer_old: BTreeSet::new(), neighbors: BTreeMap::new(), pending_hosts: BTreeMap::new(),
@@ -364,6 +373,7 @@ impl Engine {
         info!("session with {}", show_mac(&theirs.id));
         self.stats.sessions += 1;
         let bonds = self.bonds.iter().filter(|b| b.1.up).map(|(i, b)| (*i, b.seq)).collect();
+        self.known = theirs.instance;
         self.session = Some(Session { hello: theirs, since: now, heard: now, sent: now, synced: false, told: false, new: true, bonds });
         (self.farewell, self.refused, self.forgotten) = (None, None, false);
         (self.told_state, self.told_bonds) = (None, None);
@@ -397,8 +407,8 @@ impl Engine {
 
     /// The other router was heard over its backup address, and it hears us.
     pub fn backup_heard(&mut self, h: Hello, now: Instant) {
-        if self.backup.as_ref().is_none_or(|b| b.1.instance != h.instance) {
-            self.back_at = now;
+        if self.known != h.instance {
+            (self.known, self.back_at) = (h.instance, now);
         }
         self.backup = Some((now, h));
         self.settle(now);

@@ -1,14 +1,13 @@
 #!/bin/bash
 # What CI does, to be run before a push.
 #
-#   tools/ci.sh          clippy and all tests; for the crates that differ from origin/main,
-#                        those that this kernel cannot run on one that has everything
-#   tools/ci.sh all      that for all crates, and the package
+#   tools/ci.sh          clippy and all tests: on this kernel, and at the same time on one that
+#                        has everything (tools/uml.sh, which is built at the first use)
+#   tools/ci.sh all      the package as well
 #   tools/ci.sh fast     clippy and the tests on this kernel
 #
-# Needs root. That kernel runs in a virtual machine and is expected in ~/vm/root, see
-# tools/vmroot.sh; the package needs Docker. A test that fails now and then is one that
-# fails: so far there was mostly a reason for it in the program.
+# Needs root; the package needs Docker. A test that fails now and then is one that fails: so
+# far there was mostly a reason for it in the program.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 mode=${1:-changed}
@@ -27,38 +26,33 @@ clippy() {
     cargo clippy --workspace --all-targets --locked >"$log/clippy.txt" 2>&1 || { grep -E '^error' -A9 "$log/clippy.txt" | head -80; return 1; }
 }
 
-# Tests that had to be skipped here as the kernel lacks something, on one that does not.
+# All tests that are not only about the crate itself, on a kernel that has everything and in
+# which waiting takes no time (tools/uml.sh). Each program has a kernel of its own.
 machine() {
-    python3 - "$log" "$mode" >"$log/machine.sh" <<'EOF' || return
-import os, re, shlex, subprocess, sys
-log, mode = sys.argv[1:]
-git = lambda *a: subprocess.run(("git",) + a, capture_output=True, text=True, check=True).stdout.split("\n")
-changed = {f.split("/")[1] for f in git("diff", "--name-only", "origin/main") + git("ls-files", "-o", "--exclude-standard") if f.startswith("crates/")}
-for l in open(log + "/programs"):
-    crate, name, d, file = l.rstrip("\n").split("\t")
-    if mode != "all" and crate not in changed:
-        continue
-    text = open(f"{log}/{crate}-{name}.log", errors="replace").read()
-    want = []
-    for part in re.split(r"^---- (?=\S+ stdout ----$)", text, flags=re.M)[1:]:
-        test = part.split()[0]
-        # Needs other programs, which are not in that machine either.
-        why = set(re.findall(r"^skipped: (.*)", part, flags=re.M)) - {"no FRR in $FRR_PREFIX", "no snmpd"}
-        if why and test not in want:
-            want.append(test)
-    if want:
-        print(f"echo; echo '-- {crate} {name}'; cd {shlex.quote(d)} && {{ {shlex.quote(file)} --exact --test-threads=3 {' '.join(want)} || r=1; }}")
-EOF
-    [ -s "$log/machine.sh" ] || { echo "nothing was skipped"; return 0; }
-    grep -o -- "-- [^']*" "$log/machine.sh"
     # Without the comparisons if FRR is not here.
-    local frr="unset FRR_TEST_ALL"; [ -x "${FRR_PREFIX:-/opt/frr}/sbin/zebra" ] && frr=:
-    VM_TIMEOUT=${VM_TIMEOUT:-3000} tools/vmroot.sh bash -c "$frr; r=0; export ZEBRA_TEST_ALL=1; . $log/machine.sh; exit \$r" >"$log/machine.txt" 2>&1
+    [ -x "${FRR_PREFIX:-/opt/frr}/sbin/zebra" ] && export FRR_TEST_ALL=1 || unset FRR_TEST_ALL
+    export ZEBRA_TEST_ALL=1 log
+    rm -f "$log"/uml-*.txt
+    awk -F'\t' '$5 == "test" { print ($1 == "zebra" ? 0 : $2 == "basic" || $2 == "system" ? 1 : 2) "\t" $0 }' "$log/programs" | sort -s -n | cut -f2- |
+        xargs -P "$(($(nproc) > 2 ? $(nproc) - 1 : 1))" --process-slot-var=UML_CPU -d '\n' -I{} bash -c 'machine_one "$1"' x {}
     local r=$?
-    grep -acE '^test .* .*ok' "$log/machine.txt" | sed 's/$/ tests passed/'
-    [ $r = 0 ] || { grep -aE 'FAILED|panicked at|panic in' -A8 "$log/machine.txt" | head -80; tail -5 "$log/machine.txt"; echo "all of it: $log/machine.txt"; }
-    return $r
+    echo "$(cat "$log"/uml-*.txt | grep -acE '^test .* .*ok') tests passed"
+    return "$((r != 0))"
 }
+machine_one() {
+    IFS=$'\t' read -r crate name dir file _ <<<"$1"
+    local out=$log/uml-$crate-$name.txt t=$SECONDS
+    (cd "$dir" && VM_TIMEOUT=${VM_TIMEOUT:-300} "$tools/uml.sh" "$file" --show-output) >"$out" 2>&1 && { echo "ok      $crate $name, $((SECONDS - t)) s"; return; }
+    echo "FAILED  $crate $name, $((SECONDS - t)) s"
+    grep -aE 'FAILED|panicked at|panic in|uml.sh: ' -A8 "$out" | head -60; echo "        all of it: $out"
+    return 1
+}
+export -f machine_one
+machine_end() {
+    wait "$other"; local r=$?
+    cat "$log/machine.txt"; return $r
+}
+export tools=$PWD/tools
 
 package() {
     docker build --build-arg QUICK=1 -t frr-rust-ci . || return
@@ -73,8 +67,24 @@ package() {
     return $r
 }
 
+# The proofs that take longer, if what they are about has changed.
+proofs() {
+    git diff --quiet origin/main -- crates/mlag && [ "$mode" != all ] && return 0
+    CARGO_PROFILE_DEV_OPT_LEVEL=2 CARGO_TARGET_DIR=target/proofs cargo test --locked -q -p mlag --lib proof -- --ignored >"$log/proofs.txt" 2>&1 || { tail -40 "$log/proofs.txt"; return 1; }
+}
+
 step clippy clippy
+if [ "$mode" != fast ]; then
+    # Only here: it takes all CPUs.
+    step "a kernel for the tests" tools/uml.sh --build
+    step build env LIST="$log/programs" tools/test.sh
+    # This one computes and the other one mostly waits, so they go together.
+    machine >"$log/machine.txt" 2>&1 & other=$!
+fi
 step tests tools/test.sh
-[ "$mode" = fast ] || step "tests on a full kernel" machine
+if [ "$mode" != fast ]; then
+    step "tests on a full kernel" machine_end
+    step proofs proofs
+fi
 [ "$mode" != all ] || step package package
 if [ ${#failed[@]} = 0 ]; then echo "All is well, after $((SECONDS - start)) s"; else echo "Not to be pushed: ${failed[*]}"; exit 1; fi

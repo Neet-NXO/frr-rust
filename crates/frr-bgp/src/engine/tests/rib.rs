@@ -196,8 +196,6 @@ impl Mock {
         assert!(self.advertise.lock().unwrap().is_empty());
     }
     pub(super) fn get(&self, vrf: u32, p: &str) -> String {
-        // The submitting thread runs behind the engine.
-        std::thread::sleep(Duration::from_millis(30));
         self.fib.lock().unwrap().get(&(vrf, p.into())).cloned().unwrap_or("-".into())
     }
 }
@@ -220,8 +218,6 @@ pub(super) fn start(peers: &[u8], more: &str) -> (Net, Arc<Mock>) {
 impl Mock {
     /// All that it knows and has to keep.
     fn state(&self, e: &Engine) -> Vec<String> {
-        // The submitting thread runs behind the engine.
-        std::thread::sleep(Duration::from_millis(30));
         let mut s = vec![];
         let there = |v: u32| v == 0 || e.vrfs.values().any(|x| x.id.0 == v);
         // With a VRF its routes are gone.
@@ -556,7 +552,6 @@ fn routes_of_an_earlier_process_go_when_all_is_there() {
             n.e.tick();
             n.run();
         }
-        std::thread::sleep(Duration::from_millis(30));
         m.swept.lock().unwrap().clone()
     };
     for restart in ["", " bgp graceful-restart\n"] {

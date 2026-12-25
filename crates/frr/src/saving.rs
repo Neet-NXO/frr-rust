@@ -185,8 +185,9 @@ fn read(p: &Path) -> io::Result<Option<String>> {
 }
 
 /// So that at any time the old or the new one is complete, also after a power failure.
-/// The file keeps its owner and its rights.
-fn write(p: &Path, text: &str) -> io::Result<()> {
+/// The file keeps its owner and its rights. `known`: what is there; if somebody has written to
+/// it since, it stays, and the result is `false`.
+fn write(p: &Path, text: &str, known: Option<&Option<String>>) -> io::Result<bool> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let old = std::fs::metadata(p).ok();
     if old.as_ref().is_some_and(|m| !m.is_file()) {
@@ -200,7 +201,7 @@ fn write(p: &Path, text: &str) -> io::Result<()> {
     let tmp = name(".new");
     let _ = std::fs::remove_file(&tmp);
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o640).open(&tmp)?;
-    let r = (|| {
+    let r = (|| -> io::Result<bool> {
         if let Some(m) = &old {
             // Without the right to that it stays ours.
             let _ = std::os::unix::fs::fchown(&f, Some(m.uid()), Some(m.gid()));
@@ -208,23 +209,32 @@ fn write(p: &Path, text: &str) -> io::Result<()> {
         }
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
+        // That may have taken long, unlike the rest.
+        if known.is_some_and(|k| !read(p).is_ok_and(|t| t == *k)) {
+            std::fs::remove_file(&tmp)?;
+            return Ok(false);
+        }
         match std::fs::rename(&tmp, p) {
             // A file that is mounted by itself, as into a container, cannot be replaced.
             Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
                 let mut to = std::fs::OpenOptions::new().write(true).truncate(true).open(p)?;
                 to.write_all(text.as_bytes())?;
                 to.sync_all()?;
-                std::fs::remove_file(&tmp)
+                std::fs::remove_file(&tmp)?;
             }
-            r => r,
+            r => r?,
         }
+        Ok(true)
     })();
     if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    r?;
+    if !r? {
+        return Ok(false);
+    }
     // The name as well.
-    std::fs::File::open(p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")))?.sync_all()
+    std::fs::File::open(p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")))?.sync_all()?;
+    Ok(true)
 }
 
 impl Host {
@@ -404,7 +414,9 @@ impl Host {
             if let (true, Some(d)) = (force, path.parent()) {
                 let _ = std::fs::create_dir_all(d);
             }
-            write(&path, &b.text).map_err(failed)?;
+            if !write(&path, &b.text, (!force).then_some(&there)).map_err(failed)? {
+                return Err(Trouble::Theirs);
+            }
         }
         b.file = vec![new];
         k.record(&b);
@@ -549,12 +561,13 @@ mod tests {
         let d = std::env::temp_dir().join(format!("frr-saving-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let p = d.join("a");
-        write(&p, "1").unwrap();
+        assert!(write(&p, "1", Some(&None)).unwrap());
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o640);
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o604)).unwrap();
-        write(&p, "2").unwrap();
+        assert!(!write(&p, "x", Some(&None)).unwrap() && std::fs::read_to_string(&p).unwrap() == "1");
+        assert!(write(&p, "2", Some(&Some("1".into()))).unwrap());
         assert_eq!((read(&p).unwrap().as_deref(), std::fs::metadata(&p).unwrap().permissions().mode() & 0o777), (Some("2"), 0o604));
-        assert!(write(Path::new("/dev/null"), "x").is_err() && write(&d, "x").is_err() && write(&d.join("no/a"), "x").is_err());
+        assert!(write(Path::new("/dev/null"), "x", None).is_err() && write(&d, "x", None).is_err() && write(&d.join("no/a"), "x", None).is_err());
         assert_eq!((read(&d.join("b")).unwrap(), std::fs::read_dir(&d).unwrap().count()), (None, 1));
         std::fs::remove_dir_all(&d).unwrap();
     }
