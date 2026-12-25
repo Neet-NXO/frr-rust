@@ -599,7 +599,7 @@ swap() {
 	case $FORMAT in
 	deb)
 		# shellcheck disable=SC2086
-		quiet env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y $flags --reinstall --allow-downgrades --allow-change-held-packages \
+		quiet apt-get install -y $flags --reinstall --allow-downgrades --allow-change-held-packages \
 			--no-install-recommends -o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef \
 			-o DPkg::Lock::Timeout=120 "$@"
 		;;
@@ -632,11 +632,20 @@ swap() {
 	esac
 }
 
-# Killed in the middle, or by a power cut, dpkg does nothing else before this.
-finish_dpkg() {
-	[ $FORMAT = deb ] && [ -n "$(ls /var/lib/dpkg/updates 2>/dev/null)" ] || return 0
-	step "Finishing what the package manager was interrupted in"
-	quiet dpkg --configure -a --force-confold || true
+# What a package manager has left that was killed in the middle, or by a power cut.
+finish_packages() {
+	local conf=/var/lib/rpm-state/frr-rust/frr.conf
+	# dpkg does nothing else before this.
+	if [ $FORMAT = deb ] && [ -n "$(ls /var/lib/dpkg/updates 2>/dev/null)" ]; then
+		step "Finishing what the package manager was interrupted in"
+		quiet dpkg --configure -a --force-confold || true
+	fi
+	# With older packages of FRR its configuration goes too; see packaging/scripts.
+	if [ $FORMAT = rpm ] && [ -e $conf ] && [ ! -e /etc/frr/frr.conf ]; then
+		step "Bringing back /etc/frr/frr.conf, which the package manager was interrupted in"
+		mkdir -p /etc/frr
+		(umask 077 && cat $conf >/etc/frr/frr.conf)
+	fi
 }
 
 # rpm keeps a package whose script for the removal fails, though the one that takes its
@@ -849,6 +858,8 @@ replace_frr() {
 
 report() {
 	local i=0 lost
+	# Nothing depends on what is left to do.
+	trap 'i=60' INT
 	say "    $(timeout 60 vtysh -c 'show version' </dev/null | head -n 1)"
 	if [ -s "$WORK/sessions" ]; then
 		step "Looking after the $(wc -l <"$WORK/sessions") neighbors that had a BGP session"
@@ -858,10 +869,10 @@ report() {
 			[ -n "$lost" ] && [ $i -lt 60 ]
 		do
 			i=$((i + 1))
-			sleep 2
+			sleep 2 || true
 		done
 		if [ -n "$lost" ]; then
-			warn "Not back after two minutes:"
+			warn "Not back yet:"
 			echo "$lost" | indent
 		else
 			say "    All have one."
@@ -901,12 +912,15 @@ get_previous() {
 	done
 	[ -z "$PREV" ] || return 0
 	step "Getting frr-rust $OWN too, for the way back"
-	if get "https://github.com/$REPO/releases/download/v${OWN%-*}" "$WORK/previous" "${OWN%-*}" && [ "$(version_of "$GOT")" = "$OWN" ] && store "$GOT"; then
-		PREV=$KEPT/${GOT##*/}
-	else
-		warn "It is not available. If the new version cannot take over, the old one goes on, but the"
-		say "    next start of the service will be that of the new one."
-	fi
+	for f in "$FROM" "https://github.com/$REPO/releases/download/v${OWN%-*}"; do
+		rm -rf "$WORK/previous"
+		if get "$f" "$WORK/previous" "${OWN%-*}" && [ "$(version_of "$GOT")" = "$OWN" ] && store "$GOT"; then
+			PREV=$KEPT/${GOT##*/}
+			return
+		fi
+	done
+	warn "It is not available. If the new version cannot take over, the old one goes on, but the"
+	say "    next start of the service will be that of the new one."
 }
 
 # Also an older one.
@@ -958,26 +972,27 @@ restart_own() {
 
 # After a failure: what is installed and runs is the version from before.
 back_own() {
-	local i=0 v runs
+	local i=0 v runs=
 	if [ -n "$PREV" ]; then
 		step "Installing frr-rust $OWN again"
 		install_own "$PREV" || warn "This has failed (see $LOG)."
 	fi
 	v=$(installed)
 	if [ -n "$RUNS" ]; then
-		answers || { [ "$RUNS" = 1 ] && restart_own; } || warn "The service does not run; the journal says why: journalctl -u frr"
+		# One that goes on is not restarted, whose sessions work: a large configuration can keep it busy.
+		answers || { [ "$(main_pid)" != "$MAIN" ] && restart_own; } || warn "The service does not answer; the journal may say why: journalctl -u frr"
 		# The main process may have gone on with what was broken off here.
 		while [ $i -lt 150 ] && ask 'show upgrade' | grep -Eq ': (Going |The new program is being checked)'; do
 			i=$((i + 1))
 			sleep 2
 		done
-		if [ "$v" = "$OWN" ] && [ "$(running)" != "${OWN%-*}" ]; then
+		runs=$(running)
+		if [ "$v" = "$OWN" ] && [ "$runs" != "${OWN%-*}" ]; then
 			step "Going back to it"
 			go_over "$(own_program)" upgrade
+			if [ "$STATUS" = 0 ]; then runs=${OWN%-*}; else runs=$(running); fi
 		fi
 	fi
-	runs=
-	[ -z "$RUNS" ] || runs=$(running)
 	if [ "$v" != "$OWN" ] || [ "${runs:-${v%-*}}" != "${v%-*}" ]; then
 		warn "The package that is installed now is ${v:-damaged}: the next start of the service will be that of"
 		say "    its program. Install the right one before: frr-upgrade --version ${OWN%-*}, or --from PLACE"
@@ -985,12 +1000,12 @@ back_own() {
 	case ${RUNS:+1}:$runs in
 	1:"${OWN%-*}") say "frr-rust $OWN goes on as before. What went wrong is in $LOG" ;;
 	1:?*) say "frr-rust $runs runs. What went wrong is in $LOG" ;;
-	*) say "The service does not run. What went wrong is in $LOG" ;;
+	*) say "The service does not $([ -z "$RUNS" ] || ! active && echo run || echo answer). What went wrong is in $LOG" ;;
 	esac
 }
 
 upgrade_own() {
-	local restart='' before
+	local restart=''
 	RUNS=
 	if active; then RUNS=1; elif answers; then RUNS=by-hand; fi
 	if [ -n "$RUNS" ] && [ -n "$NEWFRR" ]; then
@@ -1029,10 +1044,15 @@ upgrade_own() {
 	fi
 	get_previous
 	: >"$WORK/sessions"
+	# All this has taken a while.
+	if [ -n "$RUNS" ] && ! active && ! answers; then
+		warn "The service has been stopped meanwhile, and stays so."
+		RUNS='' restart=''
+	fi
 	[ -z "$RUNS" ] || sessions >"$WORK/sessions"
+	MAIN=$(main_pid)
 	CRITICAL=own
 	no_break
-	before=$(main_pid)
 	step "Installing frr-rust $NEW"
 	install_own "$PKG" || die_package "the package cannot be installed (see $LOG)"
 	quiet systemctl daemon-reload || true
@@ -1046,17 +1066,25 @@ upgrade_own() {
 			[ -n "$YES" ] && [ $RUNS = 1 ] || die "frr-rust $OWN cannot hand over to it. With $OPTION the service is restarted instead."
 			restart=1
 			;;
-		*) die "frr-rust $NEW has not taken over" ;;
+		*)
+			# Stopped by somebody just now, it stays so.
+			if [ "$STATUS" = 4 ] && ! active; then RUNS=; else die "frr-rust $NEW has not taken over"; fi
+			;;
 		esac
 	fi
 	# The scripts of an old release may have done it already.
-	if [ -n "$restart" ] && { [ "$(main_pid)" = "$before" ] || ! answers; }; then
+	if [ -n "$restart" ] && { [ "$(main_pid)" = "$MAIN" ] || ! answers; }; then
 		restart_own || die "the service does not start; the journal says why: journalctl -u frr"
 	fi
 	CRITICAL=
 	keep
 	# One that was interrupted at the first installation has started it now.
-	if [ -n "$RUNS" ] || answers; then report; else step "frr-rust $NEW is installed. The service does not run, as before."; fi
+	if [ -n "$RUNS" ] || answers; then
+		[ "$(running)" = "${NEW%-*}" ] || warn "Another version runs than the one that is installed. To go over to it: frr upgrade"
+		report
+	else
+		step "frr-rust $NEW is installed. The service does not run, as before."
+	fi
 }
 
 # The right version is installed. It may not be the one that runs.
@@ -1147,7 +1175,7 @@ restore_frr() {
 	fi
 	[ -z "$failed" ] || return 1
 	mv "$save/state" "$save/state.done"
-	say "    FRR is as it was before."
+	say "    FRR is as it was before.$([ -n "$WAS_RUNNING" ] || echo " It did not run then.")"
 }
 
 rollback() {
@@ -1156,7 +1184,6 @@ rollback() {
 	# shellcheck disable=SC2012
 	s=$(ls -d "$BACKUPS"/*/state 2>/dev/null | tail -n 1)
 	[ -n "$s" ] || die "no FRR has been replaced here"
-	[ -n "$(packages frr-rust)" ] || die "frr-rust is not installed"
 	s=${s%/state}
 	say "FRR from $s comes back, with the configuration of then. What has been configured since"
 	say "is kept in $s/etc.after."
@@ -1164,7 +1191,8 @@ rollback() {
 	# Libraries that only FRR needed may have been cleared up since.
 	set --
 	for f in "$s/packages/"*; do [ ! -f "$f" ] || set -- "$@" "$f"; done
-	if [ $# != 0 ] && [ -z "$FORCE" ] && ! packages_swap fetch frr-rust "$@"; then
+	# Without frr-rust, or with a part of it, there is nothing to lose: its installation was interrupted.
+	if [ $# != 0 ] && [ -z "$FORCE" ] && [ -n "$(installed)" ] && ! packages_swap fetch frr-rust "$@"; then
 		die "FRR cannot be installed now, perhaps for want of a library that has to be downloaded (see $LOG). Nothing has been changed; --force tries it nevertheless."
 	fi
 	no_break
@@ -1195,7 +1223,7 @@ at_exit() {
 		CRITICAL=
 		set +e
 		journalctl -u frr.service -n 30 --no-pager >>"$LOG" 2>&1
-		finish_dpkg
+		finish_packages
 		if [ "$c" = own ]; then
 			back_own
 		elif [ $OLD != none ]; then
@@ -1245,6 +1273,8 @@ main() {
 	done
 	# Programs are asked for text that is read here, and sort and comm have to agree.
 	export LC_ALL=C
+	# No questions, and no other service is restarted because one of its libraries is new.
+	export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
 	PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin
 	[ "$(id -u)" = 0 ] || { echo "error: this needs root, for example with sudo" >&2 && exit 1; }
 	[ -n "$FROM" ] || FROM=$from
@@ -1272,7 +1302,7 @@ main() {
 	WORK=$(mktemp -d /var/cache/frr-rust.XXXXXX)
 
 	detect_system
-	[ -n "$CHECK" ] || finish_dpkg
+	[ -n "$CHECK" ] || finish_packages
 	if [ -n "$back" ]; then
 		rollback
 		exit
@@ -1284,6 +1314,8 @@ main() {
 	if [ $OLD != none ]; then
 		collect_config
 	else
+		# If the replacement of FRR was interrupted before this, or was not done by this script.
+		[ -z "$OWN" ] || [ -n "$UPGRADE$CHECK" ] || forget_old
 		CONF_DIR=/etc/frr
 		: >"$WORK/frr.conf"
 		[ ! -e /etc/frr/frr.conf ] || cat /etc/frr/frr.conf >"$WORK/frr.conf"
