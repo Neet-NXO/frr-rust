@@ -1,13 +1,22 @@
 //! A network of routers in virtual time.
+//!
+//! `handover.rs` has all tests once more. In these the engines are replaced all the time, each
+//! by another one that has got everything from it in the way in which one process gives it to
+//! the next. The old one goes on for a while as the `twin` of the new one: from the same input
+//! both have to make the same at the same time.
 #![allow(dead_code)]
 
 use filter::Filters;
 use isis::conf::{compile, SCHEMA};
 use isis::engine::{Engine, Out};
 use ldp_api::RemoteLabels;
+use module_api::handover::{In, Out as Successor};
 use rib_api::*;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::io::{Read, Write};
 use std::net::IpAddr;
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
 
 #[derive(PartialEq, Eq)]
 struct Flight {
@@ -28,7 +37,19 @@ impl PartialOrd for Flight {
     }
 }
 
+/// An engine that others have to do without for a while.
+struct Pause {
+    until: u64,
+    /// The one that is about to take its place; `None` if that has failed.
+    new: Option<Engine>,
+    waiting: Vec<(u32, [u8; 6], Vec<u8>)>,
+}
+
 pub struct Node {
+    twin: Option<Engine>,
+    /// Steps until it is replaced again.
+    countdown: u32,
+    pause: Option<Pause>,
     pub traps: Vec<module_api::snmp::Trap>,
     /// What it lets others know, by level or area.
     pub teds: BTreeMap<u8, Option<ted_api::Topology>>,
@@ -55,11 +76,78 @@ pub struct Net {
     n: u64,
     pub rng: igp::timer::Rng,
     pub sent: u64,
+    chance: igp::timer::Rng,
+    /// How often an engine was replaced, and what the last one has handed over.
+    pub replaced: u32,
+    pub bytes: usize,
+}
+
+/// Everything that an engine hands over.
+pub fn export(e: &Engine) -> Vec<u8> {
+    let (a, mut b) = UnixStream::pair().unwrap();
+    let t = std::thread::spawn(move || {
+        let mut v = vec![];
+        b.read_to_end(&mut v).unwrap();
+        v
+    });
+    let mut out = Successor::new(a, 1).unwrap();
+    e.export(&mut out).unwrap();
+    drop(out.finish().unwrap());
+    t.join().unwrap()
+}
+
+/// An engine that knows what the old one does from elsewhere, and the rest from `bytes`.
+pub fn adopt(old: &Engine, bytes: &[u8], now: u64) -> std::io::Result<Engine> {
+    let mut e = Engine::new(old.vrf, now, old.wall, now);
+    e.set_hostname(&old.hostname);
+    e.set_router_id(old.rid);
+    old.links.values().for_each(|l| e.set_link(l.clone()));
+    (e.conf, e.redist, e.srv6.locators) = (old.conf.clone(), old.redist.clone(), old.srv6.locators.clone());
+    e.srv6.pool = Arc::new(Mutex::new(old.srv6.pool.lock().unwrap().clone()));
+    let (mut a, b) = UnixStream::pair().unwrap();
+    let bytes = bytes.to_vec();
+    let t = std::thread::spawn(move || drop(a.write_all(&bytes)));
+    let mut from = In::new(b)?;
+    let mut read = || -> std::io::Result<()> {
+        while let Some(r) = from.next()? {
+            e.adopt(&r)?;
+        }
+        Ok(())
+    };
+    let r = read();
+    drop(from);
+    t.join().unwrap();
+    r?;
+    e.derive(now);
+    Ok(e)
+}
+
+/// What users see of it.
+fn looks(e: &mut Engine) -> Vec<String> {
+    let all = [
+        "summary", "summary json", "interface detail", "interface detail json", "neighbor detail", "neighbor detail json", "hostname", "spf-delay-ietf", "mpls ldp-sync",
+        "database detail", "database detail json", "segment-routing node", "segment-routing node algorithm", "mpls-te router", "mpls-te interface",
+        "mpls-te database verbose", "flooding", "segment-routing srv6 node", "flex-algo", "fast-reroute summary", "topology", "topology algorithm 128", "route", "route json",
+        "route prefix-sid", "route backup", "route algorithm 128",
+    ];
+    let show = |w: &str| isis::show::show(&[e], &w.split(' ').collect::<Vec<_>>()).unwrap_or_else(|| panic!("no command {w}"));
+    let mut out: Vec<String> = all.iter().map(|w| format!("{w}: {}", show(w))).collect();
+    let now = e.now;
+    out.push(format!("{:?}", igp::mib::dump(&isis::mib::mib(|e: &mut Engine| Some(&*e)), e, now)));
+    out
+}
+
+fn assert_same(a: &[u8], b: &[u8]) {
+    if a != b {
+        let at = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+        let part = |v: &[u8]| String::from_utf8_lossy(&v[at.saturating_sub(200)..(at + 100).min(v.len())]).into_owned();
+        panic!("not the same from byte {at} of {} and {} on:\n{}\n{}", a.len(), b.len(), part(a), part(b));
+    }
 }
 
 impl Net {
     pub fn new() -> Net {
-        Net { now: 100_000_000, nodes: vec![], links: vec![], flights: BinaryHeap::new(), n: 0, rng: igp::timer::Rng::new(99), sent: 0 }
+        Net { now: 100_000_000, nodes: vec![], links: vec![], flights: BinaryHeap::new(), n: 0, rng: igp::timer::Rng::new(99), sent: 0, chance: igp::timer::Rng::new(7), replaced: 0, bytes: 0 }
     }
 
     pub fn router(&mut self, conf: &str) -> usize {
@@ -67,7 +155,7 @@ impl Net {
         let mut e = Engine::new(VrfId::DEFAULT, self.now, 1_700_000_000_000, 1000 + i as u64);
         e.set_hostname(&format!("r{}", i + 1));
         e.set_router_id(Some((0x01010101 * (i as u32 + 1)).into()));
-        self.nodes.push(Node { e, fib: BTreeMap::new(), labels: BTreeMap::new(), sids: BTreeMap::new(), links: BTreeMap::new(), bfd: BTreeSet::new(), traps: vec![], teds: BTreeMap::new() });
+        self.nodes.push(Node { e, fib: BTreeMap::new(), labels: BTreeMap::new(), sids: BTreeMap::new(), links: BTreeMap::new(), bfd: BTreeSet::new(), traps: vec![], teds: BTreeMap::new(), twin: None, countdown: 1, pause: None });
         self.configure(i, conf);
         i
     }
@@ -146,8 +234,109 @@ impl Net {
         self.nodes[i].e.redistributed(vec![r]);
     }
 
+    /// Another engine goes on in the place of this one, with everything that it has.
+    pub fn hand_over(&mut self, i: usize) {
+        self.collect(i);
+        self.nodes[i].twin = None;
+        self.nodes[i].e.tick(self.now);
+        self.collect(i);
+        let (now, seed) = (self.now, self.chance.u64());
+        let old = &mut self.nodes[i].e;
+        let bytes = export(old);
+        let mut new = adopt(old, &bytes, now).unwrap();
+        assert!(new.out.is_empty(), "{:?}", new.out);
+        assert_same(&bytes, &export(&new));
+        // Work that is due will be done at once by the new one, so the old one has to do it too.
+        old.derive(now);
+        if self.replaced % 16 == 0 {
+            for (a, b) in looks(old).into_iter().zip(looks(&mut new)) {
+                assert_eq!(a, b);
+            }
+        }
+        for e in [&mut *old, &mut new] {
+            e.go(now);
+            e.rng = igp::timer::Rng::new(seed);
+        }
+        if old.ted_wanted {
+            [&mut *old, &mut new].into_iter().for_each(|e| e.set_ted_wanted(true));
+        }
+        self.nodes[i].twin = Some(std::mem::replace(old, new));
+        self.replaced += 1;
+        self.bytes = bytes.len();
+    }
+
+    /// The same, but until the new one goes on the others hear nothing but hellos. `works`:
+    /// otherwise the new one fails, and the old one has to go on after all.
+    pub fn hand_over_slowly(&mut self, i: usize, pause: u64, works: bool) {
+        self.collect(i);
+        self.nodes[i].twin = None;
+        self.nodes[i].e.tick(self.now);
+        self.collect(i);
+        let n = &mut self.nodes[i];
+        let bytes = export(&n.e);
+        let new = adopt(&n.e, if works { &bytes } else { &bytes[..bytes.len() / 2] }, self.now);
+        assert_eq!(new.is_ok(), works);
+        n.pause = Some(Pause { until: self.now + pause, new: new.ok(), waiting: vec![] });
+    }
+
+    fn end_pause(&mut self, i: usize) {
+        let now = self.now;
+        let n = &mut self.nodes[i];
+        let Some(p) = n.pause.take_if(|p| p.until <= now) else { return };
+        if let Some(mut new) = p.new {
+            new.go(now);
+            new.set_ted_wanted(n.e.ted_wanted);
+            n.e = new;
+        }
+        n.e.now = now;
+        p.waiting.iter().for_each(|(x, src, pdu)| n.e.rx(*x, *src, pdu));
+        n.e.tick(now);
+    }
+
+    /// When it has something to do.
+    fn due(&self, i: usize) -> Option<u64> {
+        let n = &self.nodes[i];
+        match &n.pause {
+            Some(p) => Some(n.e.overlap_deadline().map_or(p.until, |t| t.min(p.until))),
+            None => n.e.deadline(),
+        }
+    }
+
+    fn step(&mut self, i: usize) {
+        let now = self.now;
+        if self.due(i).is_some_and(|d| d <= now) {
+            let n = &mut self.nodes[i];
+            if n.pause.is_some() {
+                n.e.overlap(now);
+                self.end_pause(i);
+            } else {
+                if let Some(t) = &mut n.twin {
+                    assert_eq!(t.deadline(), n.e.deadline());
+                    t.tick(now);
+                }
+                n.e.tick(now);
+            }
+        }
+        self.collect(i);
+        if !module_path!().starts_with("handover::") || self.nodes[i].pause.is_some() {
+            return;
+        }
+        let n = &mut self.nodes[i];
+        n.countdown -= 1;
+        if n.countdown == 0 {
+            // Sometimes at every step, sometimes long after.
+            n.countdown = 1 << (self.chance.u32() % 10);
+            self.hand_over(i);
+            self.collect(i);
+        }
+    }
+
     fn collect(&mut self, i: usize) {
-        for o in std::mem::take(&mut self.nodes[i].e.out) {
+        let n = &mut self.nodes[i];
+        if let Some(t) = &mut n.twin {
+            assert_eq!(std::mem::take(&mut t.out), n.e.out, "r{} at {}", i + 1, self.now);
+        }
+        for o in std::mem::take(&mut n.e.out) {
             match o {
                 Out::Send { ifindex, pdu, .. } => {
                     self.sent += 1;
@@ -167,7 +356,10 @@ impl Net {
                         }
                     }
                 }
-                Out::Reserve(a, n) => self.nodes[i].e.sr_reserved(a, n),
+                Out::Reserve(a, n) => {
+                    let x = &mut self.nodes[i];
+                    [Some(&mut x.e), x.twin.as_mut()].into_iter().flatten().for_each(|e| e.sr_reserved(a, n));
+                }
                 Out::Release(..) => {}
                 Out::Sids(s) => self.nodes[i].sids = s,
                 Out::Remote(want) => {
@@ -175,7 +367,8 @@ impl Net {
                     for (pq, p) in want {
                         let hops = self.nodes[i].e.circuits.values().flat_map(|c| c.adjs.values()).flat_map(|a| a.says.addrs4.iter().map(|x| IpAddr::V4(*x)).chain(a.says.addrs6.iter().map(|x| IpAddr::V6(*x))));
                         let r = RemoteLabels { label: 50000 + 100 * pq.octets()[3] as u32, hops: hops.map(|a| (a, 3)).collect() };
-                        self.nodes[i].e.remote_labels((pq, p), Some(r));
+                        let x = &mut self.nodes[i];
+                        [Some(&mut x.e), x.twin.as_mut()].into_iter().flatten().for_each(|e| e.remote_labels((pq, p), Some(r.clone())));
                     }
                 }
                 Out::Ted(a, t) => drop(self.nodes[i].teds.insert(a, t)),
@@ -201,14 +394,11 @@ impl Net {
 
     pub fn run(&mut self, ms: u64) {
         let end = self.now + ms;
+        // Whoever has called this can have changed the engines.
+        self.nodes.iter_mut().for_each(|n| n.twin = None);
         loop {
-            for i in 0..self.nodes.len() {
-                if self.nodes[i].e.deadline().is_some_and(|d| d <= self.now) {
-                    self.nodes[i].e.tick(self.now);
-                }
-                self.collect(i);
-            }
-            let t = self.flights.peek().map(|f| f.at).into_iter().chain(self.nodes.iter().filter_map(|n| n.e.deadline())).min().unwrap_or(end);
+            (0..self.nodes.len()).for_each(|i| self.step(i));
+            let t = self.flights.peek().map(|f| f.at).into_iter().chain((0..self.nodes.len()).filter_map(|i| self.due(i))).min().unwrap_or(end);
             if t > end {
                 self.now = end;
                 return;
@@ -221,9 +411,17 @@ impl Net {
                 }
                 let src = self.nodes[f.from.0].links[&f.from.1].mac[..].try_into().unwrap();
                 for (i, x) in self.links[f.link].ends.clone() {
-                    if (i, x) != f.from {
-                        self.nodes[i].e.now = self.now;
-                        self.nodes[i].e.rx(x, src, &f.pdu);
+                    let n = &mut self.nodes[i];
+                    if (i, x) == f.from {
+                        continue;
+                    }
+                    if let Some(p) = &mut n.pause {
+                        p.waiting.push((x, src, f.pdu.clone()));
+                        continue;
+                    }
+                    for e in [Some(&mut n.e), n.twin.as_mut()].into_iter().flatten() {
+                        e.now = self.now;
+                        e.rx(x, src, &f.pdu);
                     }
                 }
             }

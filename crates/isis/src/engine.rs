@@ -1,5 +1,9 @@
 //! One IS-IS area as a state machine. Adjacencies are in `adj`, flooding in
 //! `flood`, our own LSPs in `orig` and routes in `spf`.
+//!
+//! What can be serialized here goes to the process that takes the place of this one, see
+//! `state`. So the fields and variants of these types are a format: new ones need a default,
+//! and those that are there are neither renamed nor changed.
 
 use crate::conf::{Conf, IfConf, L1, L12, L2};
 use crate::mib::{Counts, LevelCounts};
@@ -7,6 +11,8 @@ use crate::tlv::*;
 use igp::throttle::{Ietf, Throttle, ThrottleConf};
 use igp::timer::{Ms, Rng, Timers};
 use rib_api::*;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -14,6 +20,7 @@ pub const ALL_L1: [u8; 6] = [0x01, 0x80, 0xc2, 0x00, 0x00, 0x14];
 pub const ALL_L2: [u8; 6] = [0x01, 0x80, 0xc2, 0x00, 0x00, 0x15];
 pub const ALL_IS: [u8; 6] = [0x09, 0x00, 0x2b, 0x00, 0x00, 0x05];
 
+#[derive(Clone, Debug, PartialEq)]
 pub enum Out {
     Send { ifindex: u32, dst: [u8; 6], pdu: Vec<u8> },
     Routes(RouteBatch),
@@ -32,14 +39,14 @@ pub enum Out {
     Bfd { ifindex: u32, local: IpAddr, peer: IpAddr, conf: Option<Option<String>> },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Lan,
     P2p,
     Loopback,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AdjState {
     Down,
     Initializing,
@@ -47,7 +54,7 @@ pub enum AdjState {
 }
 
 /// A neighbour on a circuit. On a LAN there is one for each level.
-#[derive(Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Adj {
     /// For SNMP, on its circuit.
     pub num: u32,
@@ -69,6 +76,7 @@ pub struct Adj {
     pub mt: Vec<u16>,
     pub flaps: u32,
     pub last_flap: Ms,
+    #[serde(skip)]
     pub reason: &'static str,
     pub bfd: Option<(IpAddr, IpAddr)>,
     /// Changes of its role as designated router.
@@ -94,7 +102,7 @@ impl Adj {
 }
 
 /// What a circuit has for each level.
-#[derive(Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct CircuitLevel {
     /// The LAN's pseudonode; zeros if it has none.
     pub dis: NodeId,
@@ -111,10 +119,12 @@ pub struct CircuitLevel {
     pub ssn: BTreeSet<LspId>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Circuit {
     pub ifindex: u32,
     pub name: String,
+    /// Another process has it from the configuration.
+    #[serde(skip)]
     pub conf: IfConf,
     pub kind: Kind,
     pub passive: bool,
@@ -136,6 +146,7 @@ pub struct Circuit {
     /// Hellos not accepted.
     pub rejected: u64,
     pub counts: Counts,
+    #[serde(with = "crate::state::twice")]
     pub ldp_waiting: Option<Option<Ms>>,
 }
 
@@ -156,8 +167,9 @@ impl Circuit {
 }
 
 /// A link state PDU in the database.
-#[derive(Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Lsp {
+    #[serde(with = "crate::state::boxed")]
     pub pdu: Box<[u8]>,
     /// When its lifetime is over.
     pub expires: Ms,
@@ -183,14 +195,21 @@ impl Lsp {
     }
 }
 
-#[derive(Default)]
+/// What is not serialized follows from the database, or is handed over with it.
+#[derive(Serialize, Deserialize, Default)]
 pub struct Level {
+    #[serde(skip)]
     pub db: BTreeMap<LspId, Lsp>,
+    #[serde(skip)]
     pub trees: Vec<crate::spf::Tree>,
+    #[serde(skip)]
     pub routes: BTreeMap<Prefix, crate::spf::Route>,
+    #[serde(skip)]
     pub caps: BTreeMap<SysId, crate::sr::Caps>,
     /// The definitions in use of flexible algorithms, and whose they are.
+    #[serde(skip)]
     pub fads: BTreeMap<u8, (SysId, crate::sr::Fad)>,
+    #[serde(skip)]
     pub flex: BTreeMap<u8, crate::sr::Flex>,
     pub spf: Throttle,
     pub ietf: Ietf,
@@ -199,15 +218,16 @@ pub struct Level {
     pub spf_us: u64,
     pub gen: Throttle,
     /// Where each piece of our LSPs is, so that a change stays in one fragment.
-    pub places: BTreeMap<u8, std::collections::HashMap<Vec<u8>, u8>>,
+    pub places: BTreeMap<u8, BTreeMap<Vec<u8>, u8>>,
     pub gen_count: u32,
     pub purges: u32,
     pub counts: LevelCounts,
     /// External routes that we announce.
+    #[serde(skip)]
     pub ext: BTreeMap<Prefix, u32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum T {
     /// Circuit and level.
     Hello(u32, u8),
@@ -232,7 +252,7 @@ pub(crate) enum T {
     Ext,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Stats {
     pub rx: [u64; 10],
     pub tx: [u64; 10],
@@ -240,7 +260,7 @@ pub struct Stats {
     pub dropped: [u64; 10],
     /// LSPs that nobody acknowledged in time.
     pub resent: u64,
-    pub errors: BTreeMap<&'static str, u64>,
+    pub errors: BTreeMap<Cow<'static, str>, u64>,
 }
 
 /// Position of a PDU type in counters.
@@ -259,6 +279,9 @@ pub fn slot(kind: u8) -> usize {
     }
 }
 
+/// Routes from elsewhere.
+pub type Redistributed = BTreeMap<Prefix, BTreeMap<Proto, RouteAttrs>>;
+
 pub struct Engine {
     pub now: Ms,
     /// Unix time in milliseconds at `now` 0.
@@ -271,11 +294,11 @@ pub struct Engine {
     pub circuits: BTreeMap<u32, Circuit>,
     pub levels: [Level; 2],
     pub(crate) timers: Timers<T>,
-    pub(crate) rng: Rng,
+    pub rng: Rng,
     pub out: Vec<Out>,
     pub stats: Stats,
     pub names: BTreeMap<SysId, (String, u8)>,
-    pub redist: BTreeMap<Prefix, BTreeMap<Proto, RouteAttrs>>,
+    pub redist: Redistributed,
     /// Overloaded because we have just started.
     pub starting: bool,
     /// Routes in the RIB.
@@ -289,9 +312,9 @@ pub struct Engine {
     /// What LDP was asked for.
     pub(crate) asked: BTreeSet<ldp_api::Tunnel>,
     pub started: Ms,
-    pub(crate) ted_wanted: bool,
+    pub ted_wanted: bool,
     /// Number of the latest circuit.
-    next_num: u32,
+    pub(crate) next_num: u32,
     pub(crate) was_overloaded: bool,
     /// When notifications of each kind were last sent.
     pub(crate) told: BTreeMap<u32, Ms>,
@@ -366,7 +389,7 @@ impl Engine {
     }
 
     pub fn error(&mut self, what: &'static str) {
-        *self.stats.errors.entry(what).or_default() += 1;
+        *self.stats.errors.entry(what.into()).or_default() += 1;
     }
 
     /// Apply a configuration. What has changed starts over as far as needed.
@@ -434,7 +457,7 @@ impl Engine {
     }
 
     /// Bring the circuits in line with interfaces and configuration.
-    fn sync_circuits(&mut self) {
+    pub(crate) fn sync_circuits(&mut self) {
         let mut want = BTreeMap::new();
         if self.running() {
             for l in self.links.values() {

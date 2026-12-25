@@ -253,6 +253,15 @@ impl Conf {
         if self.fabric { Proto::OpenFabric } else { Proto::Isis }
     }
 
+    /// Protocols whose routes are needed.
+    pub fn redist_protos(&self) -> BTreeSet<Proto> {
+        let mut s: BTreeSet<Proto> = self.redist.keys().filter_map(|k| if let Source::Proto(p) = k.1 { Some(p) } else { None }).collect();
+        if self.default_info.values().any(|d| !d.always) {
+            s.extend(Proto::ALL.iter().copied().filter(|p| *p != self.proto()));
+        }
+        s
+    }
+
     pub fn new(fabric: bool, tag: &str) -> Conf {
         Conf {
             fabric, tag: tag.into(), vrf: "default".into(), areas: vec![], sys: [0; 6], is_type: if fabric { L2 } else { L12 }, narrow: false, wide: true,

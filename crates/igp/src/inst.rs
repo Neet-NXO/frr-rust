@@ -337,6 +337,11 @@ impl BfdSessions {
         k.adopted.clone_from(&up);
         k.up = up;
     }
+
+    /// Has BFD said something about all of these?
+    pub fn confirmed(&self) -> bool {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner).adopted.is_empty()
+    }
 }
 
 #[cfg(test)]
