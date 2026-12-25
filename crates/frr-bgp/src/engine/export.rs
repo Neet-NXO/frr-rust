@@ -1541,6 +1541,16 @@ impl Engine {
         }
     }
 
+    /// Our own next hop for the neighbours on this interface may be another one now.
+    pub(super) fn readdressed(&mut self, ifindex: u32) {
+        let here = |m: &Member| self.peer(m.id).sess.as_ref().is_some_and(|s| s.ifindex == ifindex);
+        let mut groups = self.insts.iter().flat_map(|i| i.tabs.iter().flatten()).flat_map(|t| &t.groups);
+        if groups.any(|g| g.members.iter().any(here) && !self.group_is_current(g)) {
+            self.regroup(&Changes::default());
+            self.mark();
+        }
+    }
+
     /// Re-derive group membership after a configuration change. Only actual
     /// differences in the resulting advertisements are sent.
     pub(super) fn regroup(&mut self, changed: &Changes) {
@@ -1555,18 +1565,22 @@ impl Engine {
                 let mut out: Vec<Group> = vec![];
                 for mut g in std::mem::take(&mut tab.groups) {
                     // Partition the members by their new parameters.
-                    let mut parts: Vec<(Params, Vec<Member>)> = vec![];
+                    let mut parts: Vec<(Params, Vec<Member>, bool)> = vec![];
                     for m in g.members.drain(..) {
                         let Some((q, patch)) = self.params(m.id, g.p.fam) else { continue };
+                        let moved = patch != m.patch;
                         let m = Member { id: m.id, patch, stop: m.stop };
                         match parts.iter_mut().find(|x| x.0.key == q.key) {
-                            Some(x) => x.1.push(m),
-                            None => parts.push((q, vec![m])),
+                            Some(x) => {
+                                x.1.push(m);
+                                x.2 |= moved;
+                            }
+                            None => parts.push((q, vec![m], moved)),
                         }
                     }
                     let n = parts.len();
                     let mut whole = Some(g);
-                    for (k, (q, members)) in parts.into_iter().enumerate() {
+                    for (k, (q, members, moved)) in parts.into_iter().enumerate() {
                         let mut h = if k + 1 == n {
                             whole.take().unwrap()
                         } else {
@@ -1611,6 +1625,9 @@ impl Engine {
                         }
                         if self.rules_moved {
                             h.start_over(&self.peers);
+                        }
+                        if moved {
+                            h.mark_all();
                         }
                         out.push(h);
                     }
