@@ -326,17 +326,25 @@ pub fn answer(s: &mut UnixStream, wait: Duration) -> io::Result<Option<u8>> {
 pub mod time {
     use super::*;
     use serde::{Deserialize, Deserializer, Serializer};
+    use std::sync::OnceLock;
 
-    fn now() -> (Instant, Duration) {
-        let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-        (Instant::now(), Duration::new(t.tv_sec as u64, t.tv_nsec as u32))
+    /// A point of time in both forms: always the same one, so that nothing is lost by going from
+    /// one to the other and back. The best of some, as others may run between the two questions.
+    fn known() -> (Instant, Duration) {
+        static KNOWN: OnceLock<(Instant, Duration)> = OnceLock::new();
+        let ask = |_| {
+            let i = Instant::now();
+            let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+            (i.elapsed(), (i, Duration::new(t.tv_sec as u64, t.tv_nsec as u32)))
+        };
+        *KNOWN.get_or_init(|| (0..20).map(ask).min().expect("some").1)
     }
     pub fn to_duration(t: Instant) -> Duration {
-        let (i, d) = now();
+        let (i, d) = known();
         if t > i { d + (t - i) } else { d.saturating_sub(i - t) }
     }
     pub fn from_duration(t: Duration) -> Instant {
-        let (i, d) = now();
+        let (i, d) = known();
         if t > d { i.checked_add(t - d).unwrap_or(i) } else { i.checked_sub(d - t).unwrap_or(i) }
     }
     pub fn serialize<S: Serializer>(t: &Instant, s: S) -> Result<S::Ok, S::Error> {
@@ -459,6 +467,7 @@ mod tests {
         let v: Old = r.get().unwrap();
         let near = |a: Instant, b: Instant| (if a > b { a - b } else { b - a }) < Duration::from_millis(100);
         assert!(near(v.at, old.at) && near(v.soon.unwrap(), old.soon.unwrap()));
+        assert_eq!((v.at, time::to_duration(v.at)), (at, time::to_duration(at)));
         assert_eq!(Old { at, soon: old.soon, ..v }, old);
         // Another version, which knows other fields.
         let v: New = r.get().unwrap();

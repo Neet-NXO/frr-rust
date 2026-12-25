@@ -2,7 +2,9 @@
 //!
 //! [`connect`] gives a [`BfdClient`] that behaves like one in BFD's own process.
 //! When BFD goes away its calls fail, and no events come: that says nothing about
-//! the sessions. Connect to the next BFD and register them again. When a client
+//! the sessions. Connect to the next BFD and register them again, with the same name: if it
+//! has taken the place of the old one, it knows what that client had been told, and a session
+//! that has failed in between has [`BfdEvent::failed`] in its first event. When a client
 //! goes away in any manner, its sessions are deregistered.
 //!
 //! Every event is written at once. A client that does not read never delays BFD:
@@ -19,12 +21,18 @@ use std::path::Path;
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Events that wait for a client before it is disconnected.
 const MAX_QUEUE: usize = 1 << 16;
+/// How long the last events may take to be written when BFD ends the connection.
+const LAST_WORDS: Duration = Duration::from_millis(100);
 
 /// The number tells registrations of the same session apart, so that events of
 /// one that has ended can be recognized.
+///
+/// This, [`Notice`] and all types in them may only be extended with new variants at the
+/// end: see [`rib_api::wire`].
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 enum Request {
     Hello(String),
@@ -114,8 +122,8 @@ impl BfdClient for Remote {
 
 impl Drop for Remote {
     fn drop(&mut self) {
-        lock(&self.registered).clear();
         let _ = lock(&self.out).0.shutdown(Shutdown::Both);
+        // What has arrived is still passed on: the next BFD takes it for known.
         if let Some(t) = self
             .reader
             .take()
@@ -123,6 +131,7 @@ impl Drop for Remote {
         {
             let _ = t.join();
         }
+        lock(&self.registered).clear();
     }
 }
 
@@ -170,17 +179,19 @@ fn session(s: UnixStream, bfd: &dyn Bfd, start: &ThreadStart) -> io::Result<()> 
 
     let registered = Registered::default();
     let (known, end) = (registered.clone(), s.try_clone()?);
+    // The writer ends with the sink. BFD can keep that, as it does not listen to clients when
+    // another process is about to take its place: then it is taken away in the end.
+    let to_writer = Arc::new(Mutex::new(Some(tx)));
+    let queue = Arc::downgrade(&to_writer);
     let sink = move |event: BfdEvent| {
         let Some(&registration) = lock(&known).get(&event.key) else {
             return;
         };
-        if tx
-            .try_send(Notice {
-                event,
-                registration,
-            })
-            .is_err()
-        {
+        let notice = Notice {
+            event,
+            registration,
+        };
+        if lock(&to_writer).as_ref().is_some_and(|tx| tx.try_send(notice).is_err()) {
             let _ = end.shutdown(Shutdown::Both);
         }
     };
@@ -210,7 +221,15 @@ fn session(s: UnixStream, bfd: &dyn Bfd, start: &ThreadStart) -> io::Result<()> 
                 break;
             }
         }
-        // Dropping `c` deregisters everything and ends the sink, and so the writer.
+        // Dropping `c` deregisters everything.
+    }
+    // The writer ends when it has written all that is there, or if the client does not read.
+    if let Some(q) = queue.upgrade() {
+        *lock(&q) = None;
+    }
+    let until = Instant::now() + LAST_WORDS;
+    while !writer.is_finished() && Instant::now() < until {
+        std::thread::sleep(Duration::from_micros(200));
     }
     let _ = s.shutdown(Shutdown::Both);
     let _ = writer.join();
@@ -222,7 +241,6 @@ mod tests {
     use super::*;
     use crate::mock::MockBfd;
     use std::sync::mpsc::{channel, Receiver};
-    use std::time::{Duration, Instant};
 
     struct Setup {
         path: std::path::PathBuf,
@@ -408,6 +426,29 @@ mod tests {
             .unwrap(),
         );
         t.join().unwrap().unwrap();
+    }
+
+    /// The other end may be of another version.
+    #[test]
+    fn same_as_in_the_last_release() {
+        let file = |f: &str| format!("{}/src/{f}.hex", env!("CARGO_MANIFEST_DIR"));
+        let ways = [
+            SessionKey::single_hop("192.0.2.1".parse().unwrap(), 70_000, VrfId(0)),
+            SessionKey::multihop("2001:db8::1".parse().unwrap(), "2001:db8::2".parse().unwrap(), VrfId(7)),
+        ];
+        let params = SessionParams { control_plane_independent: true, ..SessionParams::default().profile("fast").intervals(3, 50, 70).min_ttl(250) };
+        golden(&file("requests"), &[
+            Request::Hello("ospf".into()),
+            Request::Register(ways[0], SessionParams::default(), 1),
+            Request::Register(ways[1], params, 1 << 40),
+            Request::Deregister(ways[0].local("192.0.2.2".parse().unwrap())),
+        ]);
+        use SessionState::*;
+        let notices: Vec<Notice> = (0..9).map(|n| Notice {
+            event: BfdEvent { key: ways[n % 2], state: [AdminDown, Down, Init, Up][n % 4], previous: [Up, Down][n % 2], diag: Diag::from_wire(n as u8), remote_control_plane_independent: n % 2 == 1 },
+            registration: 1 << (7 * n),
+        }).collect();
+        golden(&file("notices"), &notices);
     }
 
     /// A client that does not read is disconnected, and BFD never waits for it.

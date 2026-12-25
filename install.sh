@@ -803,7 +803,7 @@ report() {
 	local i=0 lost
 	say "    $(timeout 60 vtysh -c 'show version' </dev/null | head -n 1)"
 	if [ -s "$WORK/sessions" ]; then
-		step "Waiting for the $(wc -l <"$WORK/sessions") neighbors that had a BGP session"
+		step "Looking after the $(wc -l <"$WORK/sessions") neighbors that had a BGP session"
 		while
 			sessions >"$WORK/now"
 			lost=$(comm -23 "$WORK/sessions" "$WORK/now")
@@ -816,7 +816,7 @@ report() {
 			warn "Not back after two minutes:"
 			echo "$lost" | indent
 		else
-			say "    All are back."
+			say "    All have one."
 		fi
 	fi
 	step "Done. The command line is \"vtysh\", the service \"frr\"."
