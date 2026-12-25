@@ -2,12 +2,19 @@
 //!
 //! They need root and `ip`, and are skipped without. Parts that need IPv6 or VRF
 //! support are skipped if the kernel lacks it, unless ZEBRA_TEST_ALL is set.
+//!
+//! With ZEBRA_TEST_IPC the clients come through a socket. With ZEBRA_TEST_HANDOVER, moreover,
+//! the RIB is replaced by a successor again and again: see [`router`].
+
+mod router;
+mod successor;
 
 use rib_api::*;
+use router::{Handle, Zebra};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
-use zebra::{Handle, Options, Zebra};
+use zebra::Options;
 
 /// Run `ip` with the words of `args`. Panics if it fails.
 fn ip(args: &str) -> String {
@@ -87,6 +94,7 @@ fn next_hops() -> String {
 
 #[track_caller]
 fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+    router::replace_all();
     let end = Instant::now() + Duration::from_secs(if slow() { 60 } else { 10 });
     while !f() {
         assert!(Instant::now() < end, "timed out: {what}");
@@ -101,6 +109,7 @@ fn slow() -> bool {
 
 /// Long enough for a wrong reaction to happen.
 fn wait() {
+    router::replace_all();
     std::thread::sleep(Duration::from_millis(600));
 }
 
@@ -119,36 +128,12 @@ fn conf(h: &Handle, lines: &str) {
     for c in lines.lines().filter_map(|l| s.command(l)) {
         assert_eq!(h.run(&c), Ok(String::new()), "{c}");
     }
+    router::replace_all();
 }
 
 /// Through a socket if ZEBRA_TEST_IPC is set, as from another process.
 fn connect(h: &Handle, proto: Proto, sink: EventSink) -> Box<dyn RibClient> {
-    if std::env::var_os("ZEBRA_TEST_IPC").is_none() {
-        return h.connect(proto, sink).unwrap();
-    }
-    // One socket per RIB, as in reality: it puts a client that comes back after its
-    // predecessor. The service ends with the process.
-    static SOCKETS: std::sync::Mutex<Vec<(Handle, std::path::PathBuf)>> = std::sync::Mutex::new(vec![]);
-    let mut all = SOCKETS.lock().unwrap();
-    let path = match all.iter().find(|s| s.0 == *h) {
-        Some(s) => s.1.clone(),
-        None => {
-            let (path, server) = serve(h);
-            std::mem::forget(server);
-            all.push((h.clone(), path.clone()));
-            path
-        }
-    };
-    drop(all);
-    ipc::connect(&path, proto, sink).unwrap()
-}
-
-fn serve(h: &Handle) -> (std::path::PathBuf, wire::Acceptor) {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let path = std::env::temp_dir().join(format!("rib-{}-{}.sock", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    let _ = std::fs::remove_file(&path);
-    let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
-    (path, ipc::serve(l, std::sync::Arc::new(h.clone()), std::sync::Arc::new(|| {})).unwrap())
+    if router::remote_clients() { ipc::connect(&h.socket(), proto, sink).unwrap() } else { h.connect(proto, sink).unwrap() }
 }
 
 fn bgp(h: &Handle) -> (Box<dyn RibClient>, Receiver<RibEvent>) {
@@ -1047,7 +1032,9 @@ fn a_successor_goes_on() {
     assert!(r.iter().any(|e| e == RibEvent::Labels { start: first, size: 10 }));
 
     // Another one, soon after. Nothing depends on what the first had said.
-    let (last, _r) = bgp(&h);
+    let (last, r) = bgp(&h);
+    last.sync(6).unwrap();
+    event(&r, "it is there", |e| *e == RibEvent::Synced(6));
     drop(new);
     wait();
     assert_eq!(ip("-d route show 20.0.0.0/8"), before);
@@ -1446,6 +1433,28 @@ fn evpn_multihoming() {
     ip("link set u1 up");
     eventually("bond released", || ip("link show m0").contains(",UP") && ip("link show bond1").contains("LOWER_UP"));
     assert_eq!(net_index("bond1"), bond);
+}
+
+/// The kernel says of some settings only that something has changed. That is no reason to set
+/// them again.
+#[test]
+fn a_bridge_comes_to_rest() {
+    if !isolate() || !have_vxlan() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, "interface u0\n type veth peer u1\n ip address 10.0.0.1/24\ninterface br10\n type bridge\ninterface vx100\n type vxlan 100 local 10.0.0.1\n master br10");
+    let (c, ev) = bgp(&h);
+    c.subscribe(Subscription { evpn: true, ..Default::default() }).unwrap();
+    event(&ev, "VNI", |e| matches!(e, RibEvent::Vni(_)));
+    let quiet = || ip("-d link show vx100").contains("learning off");
+    eventually("no learning", quiet);
+    ip("link set vx100 type bridge_slave learning on");
+    eventually("no learning again", quiet);
+    wait();
+    let mut c = router::Changes::new(&std::fs::File::open("/proc/thread-self/ns/net").unwrap());
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!c.all().contains(&libc::RTM_NEWLINK));
 }
 
 /// What is announced and kept for hosts that other routers of a segment have heard.
@@ -2367,6 +2376,8 @@ fn forwarding_plane_export() {
     eventually("routes", || ip("route").contains("20.0.1.0/24"));
 
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // A receiver sees the end of a process.
+    router::stay(true);
     conf(&h, &format!("fpm address 127.0.0.1 port {}", l.local_addr().unwrap().port()));
     // Prefixes in the order they came.
     let routes = |v: &[(u16, Vec<u8>)], ty: u16| v.iter().filter(|m| m.0 == ty && m.1[1] == 24).map(|m| {
@@ -2398,7 +2409,13 @@ fn forwarding_plane_export() {
     // Lost and back.
     s.shutdown(std::net::Shutdown::Both).unwrap();
     let (_s, got) = receiver(&l);
-    eventually("all routes again", || routes(&got.lock().unwrap(), libc::RTM_NEWROUTE) == [[20, 0, 1], [20, 0, 2]].into());
+    let all = |got: &std::sync::Mutex<Vec<_>>| eventually("all routes again", || routes(&got.lock().unwrap(), libc::RTM_NEWROUTE) == [[20, 0, 1], [20, 0, 2]].into());
+    all(&got);
+    if router::handing_over() {
+        h.replace().unwrap();
+        all(&receiver(&l).1);
+    }
+    router::stay(false);
 
     assert!(h.run("show running-config").unwrap().contains("fpm address 127.0.0.1 port "));
     conf(&h, "no fpm address");
@@ -2470,7 +2487,7 @@ fn processes_come_and_go() {
     }
     let (z, h) = start();
     conf(&h, TWO_LINKS);
-    let (path, server) = serve(&h);
+    let path = h.serve();
     let remote = || {
         let (tx, rx) = channel();
         (ipc::connect(&path, Proto::Bgp, Box::new(move |e| drop(tx.send(e)))).unwrap(), rx)
@@ -2495,11 +2512,24 @@ fn processes_come_and_go() {
 
     // The RIB ends.
     let (c, e) = remote();
-    drop((server, z));
+    h.close();
+    drop(z);
     event(&e, "end", |e| *e == RibEvent::Closed);
     assert!(e.recv_timeout(Duration::from_secs(5)).is_err());
     assert_eq!(c.sweep(), Err(RibClosed));
     assert_eq!(std::io::Read::read(&mut watch, &mut [0]).unwrap(), 0);
+}
+
+/// The other tests, while one process after the other takes over: see [`router`].
+#[test]
+fn successors_go_on() {
+    if router::handing_over() {
+        return;
+    }
+    // A RIB does not hand over before a restart is complete.
+    let without = ["graceful_restart", "filters_and_restart", "restart_ends", "objects_and_restart", "rules_come_before"].iter().flat_map(|n| ["--skip", *n]);
+    let o = Command::new(std::env::current_exe().unwrap()).args(without).env("ZEBRA_TEST_HANDOVER", "1").output().unwrap();
+    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
 
 /// Not a test: see [`processes_come_and_go`].
@@ -3102,7 +3132,8 @@ fn delays() {
     let t = Instant::now();
     h.set_filters(filters("route-map M permit 10"));
     eventually("after some time", route);
-    assert!(t.elapsed() >= Duration::from_millis(1900), "{:?}", t.elapsed());
+    // Nobody who takes over waits for it.
+    assert!(router::handing_over() || t.elapsed() >= Duration::from_millis(1900), "{:?}", t.elapsed());
     // Groups stay for a while, and are used again if there is need.
     let groups = || next_hops().lines().filter(|l| l.contains(" group ")).map(|l| l.split(' ').nth(1).unwrap().to_string()).collect::<Vec<_>>();
     let g = groups();
@@ -3122,7 +3153,7 @@ fn delays() {
     eventually("route", route);
     h.set_filters(filters("route-map M deny 10"));
     conf(&h, "mpls fec nexthop-resolution\nzebra nexthop resolve-via-backup\nip table range 500 600\nno fpm use-next-hop-groups");
-    assert!(route());
+    assert!(router::handing_over() || route());
     let c = h.run("show running-config").unwrap();
     for l in ["zebra route-map delay-timer 2", "mpls fec nexthop-resolution", "zebra nexthop resolve-via-backup", "ip table range 500 600", "no fpm use-next-hop-groups"] {
         assert!(c.lines().any(|x| x == l), "{l}\n{c}");
@@ -3169,6 +3200,7 @@ fn plain_export() {
     add(&*c, VrfId::DEFAULT, &["10.0.0.2", "10.0.0.3"], &["20.0.0.0/24"]);
     eventually("route", || ip("route").contains("20.0.0.0/24"));
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    router::stay(true);
     conf(&h, &format!("no fpm use-next-hop-groups\nno fpm use-route-replace\nfpm address 127.0.0.1 port {}", l.local_addr().unwrap().port()));
     let (_s, got) = receiver(&l);
     // The number of next hops of each message about a route; 0: a removal.
@@ -3347,6 +3379,12 @@ impl NoGap {
             }
             assert!(changes > 0, "{p} was not written:\n{}", lines.join("\n"));
         }
+    }
+}
+
+impl Drop for NoGap {
+    fn drop(&mut self) {
+        let _ = (self.ip.kill(), self.ip.wait());
     }
 }
 

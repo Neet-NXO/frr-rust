@@ -7,18 +7,22 @@
 //!   ribbench host [ROUTES]
 //!   ribbench report [IPV4-ROUTES] [IPV6-ROUTES]
 //!   ribbench ipc ...
+//!   ribbench handover [IPV4-ROUTES] [IPV6-ROUTES] [distinct attribute sets]
 //!   ribbench prefixes [IPV4-ROUTES] [IPV6-ROUTES]
 //!
-//! With `ipc`, the protocol is a process of its own and uses a socket.
+//! With `ipc`, the protocol is a process of its own and uses a socket. With `handover` too, and
+//! another process of the RIB takes over when all routes are there.
 //!
 //! `host` uses the routes of FRR's `sharp install routes`, consecutive /32s, and
 //! reports the kernel's verdict on each route as zebra does to sharpd, to
 //! compare the two; see tools/frr-zebra-bench.sh. `report` does so with the usual
 //! prefixes, those that `prefixes` prints for that script.
 
+use module_api::handover::{In, Out};
 use rib_api::*;
-use std::io::{BufRead, BufReader, Lines, Write};
-use std::os::unix::net::UnixListener;
+use std::io::{BufRead, BufReader, Lines, Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
@@ -161,6 +165,77 @@ impl Client {
     }
 }
 
+const CONFIG: [&str; 4] = ["interface up0 type veth peer up1", "interface up0 ip address 10.0.0.1/24", "interface alt0 type veth peer alt1", "interface alt0 ip address 10.0.1.1/24"];
+/// The neighbors' addresses are reached through a route, as with iBGP.
+const ROUTES: [&str; 2] = ["ip route 192.0.2.0/24 10.0.0.2", "ip route 192.0.2.0/24 10.0.1.2 250"];
+const CONFIG6: &str = "interface up0 ipv6 address 2001:db8::1/64";
+
+fn configure(h: &Handle, v6: bool) {
+    CONFIG.iter().chain(v6.then_some(&CONFIG6)).chain(&ROUTES).for_each(|c| conf(h, c));
+}
+
+/// Another process of the RIB: the old one is at the other end of standard input.
+fn successor(v6: bool) {
+    let z = Zebra::start(Options { wait: true, successor: true, ..Default::default() }).expect("start");
+    let h = z.handle();
+    configure(&h, v6);
+    h.loaded(true);
+    let mut s = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+    s.write_all(b"s").unwrap();
+    let mut i = In::new(s).unwrap();
+    h.adopt(&mut i).expect("adopt");
+    let mut s = i.finish().unwrap();
+    s.write_all(b"r").unwrap();
+    s.read_exact(&mut [0]).unwrap();
+    h.go();
+    let path = std::env::temp_dir().join(format!("ribbench-{}.sock", std::process::id()));
+    let _server = ipc::serve(UnixListener::bind(&path).unwrap(), Arc::new(h.clone()), Arc::new(|| {})).unwrap();
+    std::fs::remove_file(path).unwrap();
+    s.write_all(b"g").unwrap();
+    while s.read_exact(&mut [0]).is_ok() {
+        wait_idle(&h);
+        s.write_all(format!("{:.1} MiB (peak {:.1} MiB)\n", rss_mib("VmRSS"), rss_mib("VmHWM")).as_bytes()).unwrap();
+    }
+}
+
+/// Let another process take over, and measure for how long none works.
+fn hand_over(h: &Handle, server: ipc::Server, c: &mut Client) {
+    let (mut s, other) = UnixStream::pair().unwrap();
+    let mut p = Command::new(std::env::current_exe().unwrap()).args(std::env::args().skip(1)).env("RIBBENCH_SUCCESSOR", "1").stdin(OwnedFd::from(other)).spawn().unwrap();
+    s.read_exact(&mut [0]).unwrap();
+    println!("{:<34} {:.1} MiB", "the old process before", rss_mib("VmRSS"));
+    let start = Instant::now();
+    let mut out = Out::new(s, 1).unwrap();
+    h.export(&mut out).expect("export");
+    let exported = start.elapsed();
+    let mut s = out.finish().unwrap();
+    s.read_exact(&mut [0]).unwrap();
+    let ready = start.elapsed();
+    drop(server);
+    h.release();
+    s.write_all(b"g").unwrap();
+    s.read_exact(&mut [0]).unwrap();
+    println!("{:<34} {:.0} ms (written after {:.0} ms, read after {:.0} ms)", "nobody at work", start.elapsed().as_secs_f64() * 1e3, exported.as_secs_f64() * 1e3, ready.as_secs_f64() * 1e3);
+    println!("{:<34} {:.1} MiB (peak {:.1} MiB)", "the old process", rss_mib("VmRSS"), rss_mib("VmHWM"));
+    let mut i = BufReader::new(s.try_clone().unwrap());
+    // It answers when the kernel has everything.
+    let mut answer = || {
+        s.write_all(b"?").unwrap();
+        let mut l = String::new();
+        i.read_line(&mut l).unwrap();
+        l
+    };
+    print!("{:<34} {}", "the new process", answer());
+    for (what, order) in [("same routes again", "0"), ("other next hop for every route", "1")] {
+        let t = Instant::now();
+        let accepted = c.run(order);
+        let l = answer();
+        print!("{what:<34} accepted {:>6.2} s, in the kernel {:>6.2} s, {l}", accepted.as_secs_f64(), t.elapsed().as_secs_f64());
+    }
+    drop((s, i));
+    p.wait().unwrap();
+}
+
 /// Distinct prefixes in the proportions of the Internet table: mostly /24.
 fn prefixes(v4: usize, v6: usize) -> Vec<Prefix> {
     let mut v = Vec::with_capacity(v4 + v6);
@@ -186,7 +261,8 @@ fn prefixes(v4: usize, v6: usize) -> Vec<Prefix> {
 fn main() {
     zebra::use_one_heap();
     let mut args = std::env::args().skip(1).peekable();
-    let ipc = args.next_if(|a| a == "ipc").is_some();
+    let handover = args.next_if(|a| a == "handover").is_some();
+    let ipc = handover || args.next_if(|a| a == "ipc").is_some();
     let print = args.next_if(|a| a == "prefixes").is_some();
     let report = args.next_if(|a| a == "report").is_some();
     let consecutive = args.next_if(|a| a == "host").is_some();
@@ -194,6 +270,9 @@ fn main() {
     let a: Vec<usize> = args.map(|a| a.parse().expect("a number")).collect();
     let (v4, v6) = (a.first().copied().unwrap_or(1_500_000), a.get(1).copied().unwrap_or(0));
     let sets = a.get(2).copied().unwrap_or(NEIGHBORS);
+    if std::env::var_os("RIBBENCH_SUCCESSOR").is_some() {
+        return successor(v6 > 0);
+    }
     let all: Vec<Prefix> = if consecutive { (0..v4 as u32).map(|i| Prefix::v4((20 << 24) + i, 32)).collect() } else { prefixes(v4, v6) };
     if print {
         let mut o = std::io::BufWriter::new(std::io::stdout());
@@ -208,16 +287,7 @@ fn main() {
 
     let z = Zebra::start(Options::default()).expect("start");
     let h = z.handle();
-    conf(&h, "interface up0 type veth peer up1");
-    conf(&h, "interface up0 ip address 10.0.0.1/24");
-    conf(&h, "interface alt0 type veth peer alt1");
-    conf(&h, "interface alt0 ip address 10.0.1.1/24");
-    if v6 > 0 {
-        conf(&h, "interface up0 ipv6 address 2001:db8::1/64");
-    }
-    // The neighbors' addresses are reached through a route, as with iBGP.
-    conf(&h, "ip route 192.0.2.0/24 10.0.0.2");
-    conf(&h, "ip route 192.0.2.0/24 10.0.1.2 250");
+    configure(&h, v6 > 0);
     let mut server = None;
     let mut c = if ipc {
         drop(all);
@@ -254,6 +324,11 @@ fn main() {
 
     if host {
         assert_eq!(c.reported(), count);
+    }
+    if handover {
+        let (server, path) = server.take().unwrap();
+        std::fs::remove_file(path).unwrap();
+        return hand_over(&h, server, &mut c);
     }
 
     phase("same routes again", "0", &mut c);

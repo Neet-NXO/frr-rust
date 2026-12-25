@@ -134,6 +134,11 @@ impl TryFrom<(IpAddr, u8)> for Prefix {
         if p.len == len && p.addr == addr { Ok(p) } else { Err("not a prefix") }
     }
 }
+impl From<Prefix> for (IpAddr, u8) {
+    fn from(p: Prefix) -> (IpAddr, u8) {
+        (p.addr, p.len)
+    }
+}
 
 impl TryFrom<Vec<u32>> for Labels {
     type Error = &'static str;
@@ -891,11 +896,24 @@ impl std::error::Error for RibClosed {}
 /// Something that gives access to the RIB.
 pub trait RibService: Send + Sync {
     fn connect(&self, proto: Proto, sink: EventSink) -> Result<Box<dyn RibClient>, RibClosed>;
+    /// It is about to be served to other processes. Returns the connections that the RIB has
+    /// taken over from a process before this one, which are served first.
+    fn served(&self, _by: ipc::Front) -> Vec<ipc::Connection> {
+        vec![]
+    }
+    /// Go on with a client that has been taken over: [`RibClient::number`].
+    fn attach(&self, _number: u64, _proto: Proto, _sink: EventSink) -> Result<Box<dyn RibClient>, RibClosed> {
+        Err(RibClosed)
+    }
 }
 
 /// A protocol's connection to the RIB. Calls are applied in order.
 /// Dropping it withdraws the protocol's routes.
 pub trait RibClient: Send + Sync {
+    /// How the RIB calls it.
+    fn number(&self) -> Option<u64> {
+        None
+    }
     /// Blocks while the RIB's input queue is full.
     fn submit(&self, batch: RouteBatch) -> Result<(), RibClosed>;
     /// Replaces the previous subscription.

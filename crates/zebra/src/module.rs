@@ -23,7 +23,8 @@ const RESTART_TIME: Duration = Duration::from_secs(300);
 
 struct Running {
     h: Handle,
-    zebra: Mutex<Option<(Zebra, [Subscription; 2])>>,
+    ctx: Context,
+    zebra: Mutex<Option<(Zebra, Vec<Subscription>)>>,
     filters: Mutex<Filters>,
 }
 
@@ -202,6 +203,9 @@ impl Module for ZebraModule {
     fn follows_system(&self) -> bool {
         true
     }
+    fn handover_format(&self) -> u32 {
+        1
+    }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
         let c = ctx.clone();
         let zebra = Zebra::start(Options {
@@ -209,14 +213,18 @@ impl Module for ZebraModule {
             graceful: if ctx.restarted() { RESTART_TIME } else { self.graceful },
             retain: self.retain,
             wait: true,
+            successor: ctx.takes_over(),
             on_thread_start: ThreadStart(Arc::new(move || c.enter())),
         })
         .map_err(|e| e.to_string())?;
         let h = zebra.handle();
-        let s = ctx.services().provide::<dyn RibService>(Arc::new(h.clone()));
         let to = h.clone();
         let bfd = ctx.services().watch::<dyn Bfd>(move |b| to.set_bfd(b));
-        Ok(Arc::new(Running { h, zebra: Mutex::new(Some((zebra, [s, bfd]))), filters: Mutex::default() }))
+        let r = Running { h, zebra: Mutex::new(Some((zebra, vec![bfd]))), filters: Mutex::default(), ctx };
+        if !r.ctx.takes_over() {
+            r.provide();
+        }
+        Ok(Arc::new(r))
     }
 }
 
@@ -239,6 +247,19 @@ fn error(e: server::CmdError) -> CmdError {
         server::CmdError::Unknown => CmdError::Unknown,
         server::CmdError::Failed(e) => CmdError::Failed(e),
         server::CmdError::Absent(e) => module_api::absent(e),
+    }
+}
+
+impl Running {
+    fn provide(&self) {
+        let s = self.ctx.services().provide::<dyn RibService>(Arc::new(self.h.clone()));
+        if let Some(z) = &mut *self.zebra() {
+            // Nobody else is to connect while the rest ends.
+            z.1.insert(0, s);
+        }
+    }
+    fn zebra(&self) -> std::sync::MutexGuard<'_, Option<(Zebra, Vec<Subscription>)>> {
+        self.zebra.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -298,11 +319,28 @@ impl Instance for Running {
         Ok(())
     }
 
-    fn stop(&self, _: Stop) {
-        let z = self.zebra.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some((zebra, service)) = z {
-            drop(service);
-            drop(zebra);
+    fn export(&self, to: &mut handover::Out) -> Result<(), String> {
+        self.h.export(to)
+    }
+    fn resume(&self) {
+        self.h.resume();
+    }
+    fn release(&self) {
+        self.h.release();
+    }
+    fn adopt(&self, from: &mut handover::In) -> Result<(), String> {
+        self.h.adopt(from)
+    }
+    fn go(&self) {
+        self.h.go();
+        self.provide();
+    }
+
+    fn stop(&self, why: Stop) {
+        let z = self.zebra().take();
+        if let Some((zebra, services)) = z {
+            drop(services);
+            if why == Stop::Restart { zebra.restart() } else { drop(zebra) }
         }
     }
 }

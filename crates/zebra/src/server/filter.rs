@@ -37,6 +37,13 @@ pub struct Filters {
     pub on_start: super::ThreadStart,
 }
 
+/// Without any tables.
+impl Default for Filters {
+    fn default() -> Filters {
+        Filters::new(&[], Default::default(), None)
+    }
+}
+
 /// Those that follow from the state of the server.
 pub const TABLES: [&str; 4] = [EVPN[0], EVPN[1], FLOWS, "inet frr_pbr"];
 pub const EVPN: [&str; 2] = ["inet frr_evpn", "bridge frr_evpn"];
@@ -279,9 +286,21 @@ impl Filters {
         self.last = "unknown".into();
     }
 
+    /// What was asked for last, for another process, which goes on from there.
+    pub fn last(&self) -> &str {
+        &self.last
+    }
+    pub fn adopt(&mut self, last: String) {
+        self.last = last;
+    }
+
     /// The kernel does not have yet what was asked for last.
     pub fn pending(&self) -> bool {
         self.settled.load(Ordering::Acquire) != self.asked
+    }
+
+    pub fn is_asked(&self) -> bool {
+        self.asked != 0
     }
 
     pub fn active(&self) -> bool {

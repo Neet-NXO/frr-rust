@@ -1507,7 +1507,9 @@ dependencies = [
 name = "testnet"
 version = "10.7.1"
 dependencies = [
+ "bfd-api",
  "module-api",
+ "process",
  "proto-rt",
  "rib-api",
  "rustix",
@@ -1780,18 +1782,23 @@ dependencies = [
 name = "zebra"
 version = "10.7.1"
 dependencies = [
+ "bfd",
  "bfd-api",
  "filter",
+ "frr-bgp",
  "lexopt",
  "libc",
  "module-api",
  "nix",
+ "ospf",
  "proto-rt",
  "rib-api",
  "rustix",
+ "serde",
  "serde_json",
  "socket2",
  "sys",
+ "testnet",
 ]
 
 [[package]]

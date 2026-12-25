@@ -39,12 +39,15 @@ const FORGET: Duration = Duration::from_millis(500);
 const LEFTOVER: Duration = Duration::from_secs(60);
 pub(super) const TABLE: &str = "bridge frr_mlag";
 
-#[derive(Clone, Copy, PartialEq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct Heard {
     port: u32,
     seq: u32,
 }
 
+// Another process can get it as it is: see `server::handover`.
+#[derive(Serialize, Deserialize)]
 struct Theirs {
     place: MlagPlace,
     seq: u32,
@@ -55,7 +58,9 @@ struct Theirs {
 }
 
 /// What we have changed.
-#[derive(Default)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Undo {
     learning: Option<u32>,
     snooping: Option<u32>,
@@ -66,9 +71,14 @@ struct Undo {
     tunnels: BTreeMap<String, IpAddr>,
 }
 
+// Another process can get it as it is: see `server::handover`.
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct Mlag {
+    #[serde(with = "time")]
     since: Instant,
     /// The filter of a previous process goes then.
+    #[serde(with = "maybe_time")]
     leftover_at: Option<Instant>,
     setup: Option<MlagSetup>,
     bridge: u32,
@@ -79,12 +89,15 @@ pub(super) struct Mlag {
     common: BTreeMap<u16, (u32, bool)>,
     /// Bonds whose other end takes frames, and those where it does not yet, since when.
     ready: BTreeSet<u32>,
+    #[serde(with = "times")]
     waiting: BTreeMap<u32, Instant>,
     /// Bonds that were down: what the kernel says about the other end can be from before.
     stale: BTreeSet<u32>,
+    #[serde(with = "maybe_time")]
     look_at: Option<Instant>,
     svis: BTreeMap<u32, u16>,
     lacp: BTreeMap<u32, Bond>,
+    #[serde(with = "maybe_time")]
     poll_at: Option<Instant>,
     undo: Undo,
     /// Addresses of this router itself, and those of them that we have told the bridge.
@@ -94,9 +107,11 @@ pub(super) struct Mlag {
     theirs: BTreeMap<Key, Theirs>,
     /// Entries of ours in the bridge, with their port.
     set: BTreeMap<Key, u32>,
+    #[serde(with = "times")]
     leaving: BTreeMap<Key, (Instant, u32)>,
     /// Entries for which the kernel does not say whether the host is heard, although we have
     /// asked it to. If it is after this, it is heard here.
+    #[serde(with = "times")]
     mute: BTreeMap<Key, Instant>,
     /// With MAC address, router flag, and whether it has just answered.
     neigh: BTreeMap<(u32, IpAddr), (Mac, bool, bool)>,
@@ -108,7 +123,8 @@ pub(super) struct Mlag {
     served: BTreeSet<u32>,
     news: Vec<MlagNews>,
     told: Option<MlagPorts>,
-    filters: filter::Filters,
+    #[serde(skip)]
+    pub filters: filter::Filters,
     want: String,
     /// The last filter that was written, and why it could not be.
     written: Option<(String, Option<String>)>,
@@ -124,6 +140,12 @@ const ORDINARY: u16 = libc::NUD_REACHABLE | libc::NUD_STALE | libc::NUD_DELAY | 
 /// An entry that does not age, and that the kernel does not watch.
 fn is_static(n: &KNeigh) -> bool {
     n.bridge && n.state & (libc::NUD_NOARP | libc::NUD_PERMANENT) == libc::NUD_NOARP && !n.notify && n.flags & nl::NTF_EXT_LEARNED == 0
+}
+
+impl Default for Mlag {
+    fn default() -> Mlag {
+        Mlag::new(filter::Filters::default())
+    }
 }
 
 impl Mlag {
@@ -969,6 +991,12 @@ impl Server {
     }
 
     /// `nft` has done its work.
+    /// The kernel, or we ourselves, do not know yet what has become of the last filter.
+    pub(super) fn mlag_filters_pending(&self) -> bool {
+        let f = &self.mlag.filters;
+        f.pending() || f.is_asked() && self.mlag.written.as_ref().is_none_or(|w| w.0 != f.last())
+    }
+
     pub(super) fn mlag_filtered(&mut self, text: String, error: Option<String>) {
         self.mlag.written = Some((text, error));
         self.mlag_applied();

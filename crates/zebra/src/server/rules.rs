@@ -22,7 +22,7 @@ const LIMIT: Duration = Duration::from_secs(120);
 pub(super) struct Rules {
     /// When our configuration was complete, and that of the others.
     pub loaded: Option<Instant>,
-    all_loaded: Option<Instant>,
+    pub all_loaded: Option<Instant>,
     /// When the first routes were allowed.
     pub open: Option<Instant>,
     /// Who wants to know that.
@@ -63,6 +63,10 @@ impl Rules {
     /// The filters stay as they are for now.
     pub fn locked(&self) -> bool {
         self.turn != Turn::Rules
+    }
+    /// Filters of a previous run are still in effect.
+    pub fn has_old(&self) -> bool {
+        self.old.is_some()
     }
     pub fn old_marks(&self) -> impl Iterator<Item = &u32> {
         self.old.iter().flat_map(|o| &o.marks)

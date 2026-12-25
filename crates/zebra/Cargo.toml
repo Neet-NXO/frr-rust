@@ -21,6 +21,7 @@ filter = { path = "../filter" }
 bfd-api = { path = "../bfd-api" }
 proto-rt = { path = "../proto-rt" }
 libc = "0.2"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [[bin]]
@@ -34,3 +35,10 @@ path = "src/bin/zctl.rs"
 [[bin]]
 name = "ribbench"
 path = "src/bin/ribbench.rs"
+
+# A router with some of its protocols, for tests/upgrade.rs.
+[dev-dependencies]
+testnet = { path = "../testnet" }
+ospf = { path = "../ospf" }
+bfd = { path = "../bfd" }
+frr-bgp = { path = "../frr-bgp" }
