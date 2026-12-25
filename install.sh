@@ -498,6 +498,14 @@ get() {
 get_package() {
 	step "Looking for a package in $FROM"
 	if ! get "$FROM" "$WORK/pkg" "$version"; then
+		if [ -n "$version" ] && [ "$FROM" = "$from" ]; then
+			# The place that is always used can have the newest one only.
+			warn "$FAULT"
+			rm -rf "$WORK/pkg"
+			FROM=https://github.com/$REPO/releases/download/v$version from=
+			get_package
+			return
+		fi
 		case $FAULT in none*) names "$WORK/pkg/SHA256SUMS" | indent ;; esac
 		die "$FAULT"
 	fi
@@ -542,6 +550,12 @@ try_config() {
 	REJECTED=1
 }
 
+# Also with what the package manager has said last about an error.
+die_package() {
+	tail -n 20 "$LOG" | grep -E '^ *(E|[Ee]rror|dpkg)[: ]' | tail -n 3 | indent
+	die "$@"
+}
+
 # Install packages $3... in the place of $2. With the mode `fetch` it only gets what is
 # needed for that and finds out whether it can be done; `install` does it, if possible
 # with what is there already: the network may depend on the router.
@@ -550,7 +564,8 @@ packages_swap() {
 	shift
 	case $mode in
 	fetch) swap fetch "$@" ;;
-	install) swap offline "$@" || swap online "$@" ;;
+	# apt takes no file with --no-download, and what `fetch` has got without being told.
+	install) { [ $FORMAT != deb ] && swap offline "$@"; } || swap online "$@" ;;
 	esac
 }
 
@@ -563,7 +578,6 @@ swap() {
 	shift 2
 	case $FORMAT:$mode in
 	deb:fetch) flags=--download-only ;;
-	deb:offline) flags=--no-download ;;
 	rpm:fetch) flags=--downloadonly ;;
 	rpm:offline) flags=-C ;;
 	esac
@@ -614,7 +628,7 @@ swap() {
 finish_dpkg() {
 	[ $FORMAT = deb ] && [ -n "$(ls /var/lib/dpkg/updates)" ] || return 0
 	step "Finishing what the package manager was interrupted in"
-	quiet dpkg --configure -a || true
+	quiet dpkg --configure -a --force-confold || true
 }
 
 # rpm keeps a package whose script for the removal fails, though the one that takes its
@@ -805,7 +819,7 @@ replace_frr() {
 		put_config || true
 	fi
 	step "Installing frr-rust $NEW"
-	packages_swap install "$(echo "$OLD_PKGS" | cut -d ' ' -f 1)" "$PKG" || die "the package cannot be installed (see $LOG)"
+	packages_swap install "$(echo "$OLD_PKGS" | cut -d ' ' -f 1)" "$PKG" || die_package "the package cannot be installed (see $LOG)"
 	[ $FORMAT != rpm ] || rpm_leftover "$(old_packages | cut -d ' ' -f 1)"
 	if [ "$(installed)" != "$NEW" ] || { [ $OLD = packages ] && [ -n "$(old_packages)" ]; }; then
 		die "the package has not been installed (see $LOG)"
@@ -895,7 +909,12 @@ install_own() {
 	packages_swap install "" "$1" || true
 	[ -z "$held" ] || quiet apt-mark hold frr-rust || true
 	[ "$(installed)" != "$v" ] || return 0
-	[ $FORMAT = rpm ] && quiet rpm -U --oldpackage --replacepkgs --nosignature "$1"
+	case $FORMAT in
+	# In the place of one that is there in part, apt takes no older one.
+	deb) [ -z "$(installed)" ] && quiet dpkg -i --force-confold "$1" ;;
+	rpm) quiet rpm -U --oldpackage --replacepkgs --nosignature "$1" ;;
+	*) return 1 ;;
+	esac
 }
 
 # Also while it starts, which can take minutes: there are processes of the old program then.
@@ -995,7 +1014,7 @@ upgrade_own() {
 	step "Getting what the package needs"
 	if ! packages_swap fetch "" "$PKG"; then
 		[ $FORMAT != deb ] || quiet apt-get update || true
-		packages_swap fetch "" "$PKG" || die "the package cannot be installed here (see $LOG). Nothing has been changed."
+		packages_swap fetch "" "$PKG" || [ -n "$INCOMPLETE" ] || die_package "the package cannot be installed here (see $LOG). Nothing has been changed."
 	fi
 	get_previous
 	: >"$WORK/sessions"
@@ -1005,7 +1024,7 @@ upgrade_own() {
 	trap '' HUP INT QUIT PIPE
 	before=$(main_pid)
 	step "Installing frr-rust $NEW"
-	install_own "$PKG" || die "the package cannot be installed (see $LOG)"
+	install_own "$PKG" || die_package "the package cannot be installed (see $LOG)"
 	quiet systemctl daemon-reload || true
 	if [ -n "$RUNS" ] && [ -z "$restart" ]; then
 		step "Going over to it"
@@ -1026,12 +1045,15 @@ upgrade_own() {
 	fi
 	CRITICAL=
 	keep
-	if [ -n "$RUNS" ]; then report; else step "frr-rust $NEW is installed. The service does not run, as before."; fi
+	# One that was interrupted at the first installation has started it now.
+	if [ -n "$RUNS" ] || answers; then report; else step "frr-rust $NEW is installed. The service does not run, as before."; fi
 }
 
 # The right version is installed. It may not be the one that runs.
 same() {
 	step "frr-rust $OWN is installed already."
+	# What came in another way is not kept yet.
+	[ -n "$CHECK" ] || [ -e "$KEPT/${PKG##*/}" ] || store "$PKG" || true
 	if active; then
 		go_over "$(own_program)" upgrade ${CHECK:+--check}
 		[ -z "$CHECK" ] || return 0
@@ -1214,7 +1236,7 @@ main() {
 	export LC_ALL=C
 	PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin
 	[ "$(id -u)" = 0 ] || { echo "error: this needs root, for example with sudo" >&2 && exit 1; }
-	[ -n "$FROM$version" ] || FROM=$from
+	[ -n "$FROM" ] || FROM=$from
 	case $FROM in
 	'')
 		FROM=https://github.com/$REPO/releases/latest/download
@@ -1224,7 +1246,7 @@ main() {
 	*) FROM=$(cd "$FROM" && pwd) ;;
 	esac
 	umask 022
-	echo "--- $(date)" >>"$LOG"
+	echo "--- $(date)" >>"$LOG" || die "cannot write to $LOG"
 	# Statements of the configuration get here, with passwords.
 	chmod 600 "$LOG"
 	lock
@@ -1290,7 +1312,7 @@ main() {
 	if ! packages_swap fetch "$(echo "$OLD_PKGS" | cut -d ' ' -f 1)" "$PKG"; then
 		[ $FORMAT != deb ] || quiet apt-get update || true
 		packages_swap fetch "$(echo "$OLD_PKGS" | cut -d ' ' -f 1)" "$PKG" ||
-			die "the package cannot be installed here (see $LOG). Nothing has been changed."
+			die_package "the package cannot be installed here (see $LOG). Nothing has been changed."
 	fi
 	SAVE=$BACKUPS/$(date +%Y%m%d-%H%M%S)
 	: >"$WORK/sessions"
