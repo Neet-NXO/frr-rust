@@ -637,7 +637,7 @@ impl Engine {
             line(true, &format!("    {name}-mode: {}{}{}", if adv { "advertised" } else { "" }, if adv && rcv { ", " } else { "" }, if rcv { "received" } else { "" }));
         }
         if let Some(l) = &p.orf[f as usize] {
-            line(true, &format!("Outbound Route Filter (ORF): received ({} entries)", l.0.len()));
+            line(true, &format!("Outbound Route Filter (ORF): received ({} entries)", l.rules().len()));
         }
         line(p.orf_wait.contains(&f), "First update is deferred until ORF or ROUTE-REFRESH is received");
         line(a.rr_client, "Route-Reflector Client");
@@ -898,7 +898,7 @@ impl Engine {
             put("afDependentCap", json!({ "orfType": 64, "orfPrefixList": l }));
         }
         if let Some(l) = &p.orf[f as usize] {
-            put("orfRecvdCounter", l.0.len().into());
+            put("orfRecvdCounter", l.rules().len().into());
         }
         for (k, on) in [
             ("orfFirstUpdate", p.orf_wait.contains(&f)),

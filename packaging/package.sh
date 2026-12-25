@@ -6,7 +6,7 @@
 # Needs nfpm: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VERSION=$(packaging/version.sh)
+VERSION=${VERSION:-$(packaging/version.sh)}
 export VERSION RELEASE=${RELEASE:-1}
 out=${DIST:-dist}
 mkdir -p "$out"
