@@ -195,7 +195,7 @@ interface eth1
 exit
 ```
 
-The packet filters used for packet modification, Flowspec and EVPN multihoming are installed once the restart period specified with `-g` has elapsed. The supplied systemd unit sets this period to 120 seconds after the start of the service.
+The packet filters used for packet modification, Flowspec and EVPN multihoming are installed as soon as the corresponding rules are present. After a restart, a filter table left by the previous process remains in force, and changes to it take effect once the restart period specified with `-g` has elapsed. The supplied systemd unit sets this period to 120 seconds.
 
 ### MLAG
 

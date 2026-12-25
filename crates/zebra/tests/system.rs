@@ -603,7 +603,17 @@ fn udp(bind: &str, vrf: Option<&str>) -> std::net::UdpSocket {
         return s2.into();
     }
     drop(s);
-    std::net::UdpSocket::bind(bind).unwrap()
+    // A program that is just being started, such as nft, holds copies of our sockets for a
+    // moment, also of one that has just been closed.
+    let mut s = std::net::UdpSocket::bind(bind);
+    for _ in 0..100 {
+        if !s.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        s = std::net::UdpSocket::bind(bind);
+    }
+    s.unwrap()
 }
 
 /// Send packets from here to `dst` in `to` until one arrives.
@@ -1792,6 +1802,61 @@ fn flowspec() {
     }
     drop(z);
     assert!(!r.run(|| String::from_utf8(Command::new("nft").args(["list", "tables"]).output().unwrap().stdout).unwrap()).contains("frr"));
+}
+
+/// Filters work from the first moment. Only those that a previous process has left
+/// wait for the end of the restart, as the protocols may not be back yet.
+#[test]
+fn filters_and_restart() {
+    if !isolate() || !have_nft() {
+        return;
+    }
+    let (r, g1, g2, z, _) = two_ways();
+    drop(z);
+    let again = |graceful| {
+        let opt = Options { graceful: Duration::from_secs(graceful), retain: true, ..Default::default() };
+        let z = r.run(move || Zebra::start(opt).unwrap());
+        conf(&z.handle(), "ip route 99.0.0.0/24 10.2.0.2");
+        z
+    };
+    let tables = || r.run(|| String::from_utf8(Command::new("nft").args(["list", "tables"]).output().unwrap().stdout).unwrap());
+    let drops = |port| FlowRule {
+        ipv6: false,
+        matches: vec![FlowMatch::DestinationPort(vec![(port, port)])],
+        actions: FlowActions { rate_bytes: Some(0), ..Default::default() },
+        interfaces: vec![],
+    };
+
+    // Nothing there from before.
+    let z = again(600);
+    let (c, _ev) = bgp(&z.handle());
+    c.set_flows(VrfId::DEFAULT, vec![drops(5001)]).unwrap();
+    eventually("first filter", || tables().contains("inet frr_flowspec"));
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5000");
+    blocked(&g1, "99.0.0.1:5001");
+    // Changes too.
+    c.set_flows(VrfId::DEFAULT, vec![drops(5002)]).unwrap();
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5001");
+    blocked(&g1, "99.0.0.1:5002");
+    // The client outlives the service, so that nothing is withdrawn.
+    drop(z);
+    eventually("the end is known", || c.flush(None).is_err());
+    assert!(tables().contains("inet frr_flowspec"));
+
+    let z = again(6);
+    let start = Instant::now();
+    conf(&z.handle(), "pbr-map M seq 5\n match dst-port 5003\n match ip-protocol udp\n set nexthop 10.3.0.2\n set dscp ef\ninterface p1\n pbr-policy M");
+    let (c, _ev) = bgp(&z.handle());
+    c.set_flows(VrfId::DEFAULT, vec![drops(5004)]).unwrap();
+    // There was none of this kind.
+    reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5003");
+    blocked(&g1, "99.0.0.1:5002");
+    assert!(start.elapsed() < Duration::from_secs(6), "too slow to tell");
+    // The old one goes in the end.
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5002");
+    assert!(start.elapsed() >= Duration::from_secs(5));
+    blocked(&g1, "99.0.0.1:5004");
+    reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5003");
 }
 
 /// Two routers find each other, as for BGP without configured addresses, and a
