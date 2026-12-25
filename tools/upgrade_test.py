@@ -60,7 +60,7 @@ def topology(n):
     sh(f"ip -n {FEED} route add 10.0.1.0/24 via 10.0.0.1")
     for ns in (DUT, FEED):
         sh(f"ip netns exec {ns} sysctl -q net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0")
-        sh(f"for f in /proc/sys/net/ipv4/conf/*/rp_filter; do ip netns exec {ns} sh -c \"echo 0 >$f\"; done")
+        sh(f"ip netns exec {ns} sh -c 'for f in /proc/sys/net/ipv4/conf/*/rp_filter; do echo 0 >$f; done'")
 
 
 # ---- packets, in processes of their own ----
