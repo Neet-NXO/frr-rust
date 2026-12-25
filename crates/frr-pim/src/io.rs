@@ -60,7 +60,7 @@ pub struct BfdLink {
     /// Those for gateways of static routes. A gateway can be a neighbor, too, for which
     /// there can be other parameters: they win.
     paths: HashMap<SessionKey, SessionParams>,
-    /// Those that are up.
+    /// Those that are up, as far as BFD is there to say so.
     pub up: HashSet<SessionKey>,
     /// Those that were up for the process before this one, or for the one before the present
     /// one of BFD, until we hear how they are now.
@@ -72,7 +72,7 @@ impl BfdLink {
         match (&self.client, &c) {
             // It has taken over the sessions of the last one.
             (Some(_), Some(_)) => self.adopted.clone_from(&self.up),
-            (_, None) => self.adopted.clear(),
+            (_, None) => (self.up, self.adopted) = Default::default(),
             _ => {}
         }
         let _old = std::mem::replace(&mut self.client, c);
@@ -806,9 +806,8 @@ fn bfd_sessions_from_before() {
     new.connect(connect());
     assert!(failed(&mut new).iter().all(|x| !x.2) && new.up == [key(1)].into());
     // BFD ends, and begins anew: that says nothing about the neighbors.
-    bfd.set(key(1).peer, SessionState::Down);
-    events.lock().unwrap().clear();
     new.connect(None);
+    assert!(new.up.is_empty());
     new.connect(connect());
-    assert!(failed(&mut new).iter().all(|x| !x.2) && new.up.is_empty());
+    assert!(failed(&mut new).iter().all(|x| !x.2 && x.1 == SessionState::Down));
 }

@@ -9,6 +9,7 @@ use module_api::handover::{In, Out};
 use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::time::Instant;
 use std::rc::Rc;
 
 fn ip(s: &str) -> IpAddr {
@@ -899,6 +900,47 @@ fn many_joins_share_packets() {
     n.run(60_000);
     assert!(n.messages - before < 100, "{} messages", n.messages - before);
     assert_eq!(n.r[0].k.borrow().mfc.len(), 2000);
+}
+
+/// Between two threads, as it is between processes. To be compiled with optimization.
+#[test]
+#[ignore = "measures"]
+fn how_long_a_hand_over_takes() {
+    let mut n = Net::new(LINE, |_| ());
+    n.run(10_000);
+    let v = n.r[2].e.vif_by_index(4).unwrap().vif;
+    for i in 0..50_000u32 {
+        n.r[2].e.member(v, Some(ip("10.0.1.100")), Ipv4Addr::from(0xe8000100 + i).into(), Member::Include);
+    }
+    n.r[2].e.settle();
+    n.run(1000);
+    let e = &mut n.r[1].e;
+    let (conf, if_conf) = (e.conf.clone(), e.if_conf.clone());
+    let (a, mut b) = UnixStream::pair().unwrap();
+    let (c, d) = UnixStream::pair().unwrap();
+    let start = Instant::now();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let mut e = Engine::new(false, 1, Box::new(Hands(Rc::default())), Box::new(NoFilters));
+            (e.conf, e.if_conf) = (conf, if_conf);
+            let mut i = In::new(d).unwrap();
+            while let Some(r) = i.next().unwrap() {
+                e.import(&r).unwrap();
+            }
+            println!("read after {:?}", start.elapsed());
+            e.imported();
+            println!("taken over after {:?}", start.elapsed());
+            e.hold = false;
+            e.recheck();
+            e.settle();
+            println!("checked after {:?}", start.elapsed());
+        });
+        s.spawn(move || println!("{} bytes", std::io::copy(&mut b, &mut { c }).unwrap()));
+        let mut o = Out::new(a, 1).unwrap();
+        e.export(&mut o).unwrap();
+        o.finish().unwrap();
+        println!("written after {:?}", start.elapsed());
+    });
 }
 
 /// Members that come and go leave nothing behind, not even in the timer queue.

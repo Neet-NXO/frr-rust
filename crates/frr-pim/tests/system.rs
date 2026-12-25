@@ -451,6 +451,10 @@ fn multicast_routes_from_a_table() {
     r.conf("ip import-table 100 mrib\n");
     eventually("for multicast", 20, || way("MRIB").contains("10.0.23.3"));
     assert!(way("URIB").contains("10.0.12.1"));
+    // A new process asks for these as well.
+    let Router::Ours(h) = &r else { unreachable!() };
+    h.replace(&frr_pim::PIM);
+    assert!(way("MRIB").contains("10.0.23.3") && way("URIB").contains("10.0.12.1"));
     l.ns[1].sh("ip route del 10.255.0.0/24 table 100");
     eventually("no longer", 20, || way("MRIB").is_empty());
 }
