@@ -144,6 +144,7 @@ impl Net {
     /// Deliver until nothing is under way.
     fn settle(&mut self) {
         let mut queue = VecDeque::new();
+        let mut delivered = 0;
         loop {
             for n in 0..self.nodes.len() {
                 for o in std::mem::take(&mut self.nodes[n].e.out) {
@@ -173,6 +174,8 @@ impl Net {
                 self.no_loops();
             }
             let Some((from, link, src, to, data)) = queue.pop_front() else { return };
+            delivered += 1;
+            assert!(delivered < 100_000, "they do not stop talking");
             // One after the other, but not while there are only hellos.
             if SWITCH.get() && (data[1] != Op::Hello as u8 || data[15] != 0) {
                 self.replaced += 1;
@@ -320,6 +323,22 @@ fn neighbors_go() {
     t.conf(2, BASIC);
     t.run(secs(6));
     assert_eq!((t.route(0, "10.0.100.0/24"), t.route(2, "10.0.1.0/24")), ("10.0.1.2 33280".into(), "10.0.2.2 30720".into()));
+    t.settled();
+}
+
+/// After a link has failed for a moment, one can get a first packet that was sent before it has
+/// started again itself. Then both think that the other one has started again.
+#[test]
+fn a_late_first_packet() {
+    let mut t = line();
+    t.log.clear();
+    let old = Packet { flags: flag::INIT, seq: 9999, ..Packet::new(Op::Update, 1) }.encode(None);
+    t.nodes[0].e.receive(v4("10.0.1.2"), 1, false, &old, t.now);
+    t.settle();
+    let first = t.count(|p| p.flags & flag::INIT != 0);
+    assert!(first <= 3, "{first}");
+    t.run(secs(1));
+    assert_eq!((t.route(0, "10.0.100.0/24"), t.route(1, "10.0.100.0/24")), ("10.0.1.2 33280".into(), "10.0.2.3 30720".into()));
     t.settled();
 }
 

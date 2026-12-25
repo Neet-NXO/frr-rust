@@ -939,6 +939,9 @@ impl Engine {
         }
         let Some(x) = self.neighbors.get_mut(&n) else { return };
         self.timers.set(Timer::Hold(n), now + x.hold);
+        // As long as it has not confirmed our first packet, its own is no new beginning. Otherwise
+        // both could go on forever to answer the other one's with another one.
+        let known = x.greeted && x.acknowledged;
         if p.ack != 0 {
             self.acked(n, p.ack, now);
         }
@@ -957,7 +960,7 @@ impl Engine {
         }
         let first = p.op == Op::Update && p.flags & flag::INIT != 0 && p.flags & flag::RESTART == 0;
         if first {
-            if x.greeted {
+            if known {
                 info!("eigrp {}: neighbor {} ({}) is down: peer restarted", self.asn, n.1, self.name(n.0));
                 if self.up.contains(&n) {
                     self.notify_down(n);
