@@ -17,7 +17,7 @@ pub fn of(codes: Codes, name: &str) -> String {
 /// Tests have programs with other versions.
 pub fn version(codes: Codes) -> String {
     match of(codes, "version") {
-        v if v.is_empty() => env!("CARGO_PKG_VERSION").into(),
+        v if v.is_empty() => module_api::version().into(),
         v => v,
     }
 }

@@ -241,35 +241,90 @@ fn installed() -> Result<PathBuf, String> {
     if p.exists() { Ok(p) } else { Err(format!("{} does not exist", p.display())) }
 }
 
-/// `upgrade`, `upgrade all` and `upgrade check`. Returns whether something has begun.
-pub fn from_vtysh(run_dir: &Path, how: &[&str], out: &mut dyn Write) -> Result<bool, String> {
-    let mut c = Command::new(installed()?);
-    c.args(["upgrade", "--begin", "-R"]).arg(run_dir).args(how.iter().map(|w| format!("--{w}")));
-    let o = c.stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
-    let _ = out.write_all(&o.stdout);
-    if !o.status.success() {
-        let e = String::from_utf8_lossy(&o.stderr);
-        return Err(e.trim_end().trim_start_matches("frr upgrade: ").into());
-    }
-    Ok(status(run_dir)?.upgrade.is_some_and(|u| matches!(u.state, State::Checking | State::Running)))
+/// The script of the packages that gets a release and installs it; see install.sh.
+const SCRIPT: &str = "frr-upgrade";
+/// What it says, or `frr upgrade`, after a start from vtysh. The last line is `exit STATUS`.
+const LOG: &str = "upgrade.log";
+/// Locked while it runs.
+const JOB: &str = r#"exec 9>>"$0" && flock -n 9 || exit 1
+exec >>"$0" 2>&1 </dev/null
+"$@" 9>&-
+echo "exit $?""#;
+
+fn script() -> Result<PathBuf, String> {
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/sbin:/usr/bin".into());
+    let found = std::env::split_paths(&path).map(|d| d.join(SCRIPT)).find(|p| p.exists());
+    found.ok_or_else(|| format!("{SCRIPT}, which gets releases, is not installed: it comes with the packages. Without them, install the new program where this one is, and then `upgrade installed`"))
 }
 
-/// What has happened after so many steps; `None` if there is more to come.
-pub fn steps(run_dir: &Path, after: usize, out: &mut dyn Write) -> io::Result<Option<Result<(), String>>> {
-    let r = match status(run_dir) {
-        Ok(s) => s.upgrade.unwrap_or_default(),
-        Err(e) => return Ok(Some(Err(e))),
-    };
-    for l in r.steps.iter().skip(after) {
-        writeln!(out, "{l}")?;
-    }
-    Ok(match r.state {
-        State::Checking | State::Running => None,
-        State::Done => {
-            writeln!(out, "{}", outcome(&r))?;
-            Some(Ok(()))
+/// The log of an upgrade from vtysh, and whether it still goes on.
+fn job(run_dir: &Path) -> io::Result<(String, bool)> {
+    use rustix::fs::{flock, FlockOperation::NonBlockingLockExclusive};
+    let f = std::fs::File::open(run_dir.join(LOG))?;
+    // In this order, so that all is there if it has ended.
+    let on = flock(&f, NonBlockingLockExclusive).is_err() || f.metadata()?.modified()?.elapsed().is_ok_and(|d| d < Duration::from_secs(5));
+    let t = io::read_to_string(&f)?;
+    let ended = t.ends_with('\n') && t.lines().last().is_some_and(|l| l.starts_with("exit "));
+    Ok((t, on && !ended))
+}
+
+/// `upgrade ...` begins something that outlasts this process, which is replaced on the way.
+pub fn from_vtysh(run_dir: &Path, how: &[&str]) -> Result<(), String> {
+    let e = |e: io::Error| e.to_string();
+    let mut words: Vec<std::ffi::OsString> = vec![];
+    match how {
+        ["installed", how @ ..] => {
+            words.extend([installed()?.into(), "upgrade".into(), "-R".into(), run_dir.into()]);
+            words.extend(how.iter().map(|w| format!("--{w}").into()));
         }
-        State::Failed => Some(Err(outcome(&r))),
+        ["version", v] if v.is_empty() || !v.chars().all(|c| c.is_ascii_digit() || c == '.') => return Err(format!("{v} is no version")),
+        ["version", v] => words.extend([script()?.into(), "--version".into(), v.into()]),
+        how => {
+            words.push(script()?.into());
+            words.extend(how.iter().map(|w| format!("--{w}").into()));
+        }
+    }
+    if job(run_dir).is_ok_and(|j| j.1) {
+        return Err("an upgrade is going on already: `show upgrade`".into());
+    }
+    let log = run_dir.join(LOG);
+    std::fs::File::create(&log).map_err(e)?;
+    // Outside of the service, because the package manager must survive its end.
+    let service = std::env::var_os("INVOCATION_ID").is_some() && Path::new("/run/systemd/system").exists();
+    let mut c = Command::new(if service { "systemd-run" } else { "sh" });
+    if service {
+        // One that was killed is still there.
+        let _ = Command::new("systemctl").args(["reset-failed", "frr-upgrade.service"]).stdin(Stdio::null()).output();
+        c.args(["--quiet", "--unit=frr-upgrade", "--description=Upgrade of frr-rust", "sh"]);
+    }
+    c.args(["-c", JOB]).arg(&log).args(words).stdin(Stdio::null());
+    if service {
+        let o = c.output().map_err(e)?;
+        return if o.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&o.stderr).trim_end().into()) };
+    }
+    let mut c = std::os::unix::process::CommandExt::process_group(&mut c, 0).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(e)?;
+    std::thread::spawn(move || c.wait());
+    Ok(())
+}
+
+/// What it has said after so many lines; `None` if there is more to come.
+pub fn steps(run_dir: &Path, after: usize, out: &mut dyn Write) -> io::Result<Option<Result<(), String>>> {
+    let (t, on) = match job(run_dir) {
+        Ok(j) => j,
+        Err(e) => return Ok(Some(Err(e.to_string()))),
+    };
+    let mut end = None;
+    for l in t.split_inclusive('\n').skip(after).filter(|l| l.ends_with('\n')) {
+        match l.strip_prefix("exit ") {
+            Some(s) if !on => end = Some(s.trim_end() == "0"),
+            _ => out.write_all(l.as_bytes())?,
+        }
+    }
+    Ok(match end {
+        Some(true) => Some(Ok(())),
+        None if on => None,
+        Some(false) => Some(Err("this has not been done".into())),
+        None => Some(Err("this has been broken off; `show upgrade` tells which version runs".into())),
     })
 }
 
@@ -281,6 +336,15 @@ pub fn show(run_dir: &Path, out: &mut dyn Write) -> Result<(), String> {
         let began = local_time(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(r.began));
         t += &format!("Last upgrade, {began}, from {} to {}{}: {}\n", r.from, if r.to.is_empty() { "?" } else { &r.to }, if r.all { ", all processes" } else { "" }, outcome(r));
         r.steps.iter().for_each(|l| t += &format!("  {l}\n"));
+    }
+    match job(run_dir) {
+        Ok((l, true)) => t += &format!("An upgrade is going on: {}\n", l.lines().last().unwrap_or("")),
+        Ok((l, false)) if !l.is_empty() && !l.ends_with("exit 0\n") => {
+            t += "The last one that was asked for in vtysh has not been done:\n";
+            let l: Vec<&str> = l.lines().filter(|l| !l.starts_with("exit ")).collect();
+            l[l.len().saturating_sub(8)..].iter().for_each(|l| t += &format!("  {l}\n"));
+        }
+        _ => {}
     }
     t += &format!("\n{:<12}{:>8}  Started by version\n", "Process", "PID");
     s.processes.iter().for_each(|p| t += &format!("{:<12}{:>8}  {}\n", p.name, p.pid, p.version));

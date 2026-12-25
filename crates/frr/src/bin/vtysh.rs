@@ -23,6 +23,7 @@ Usage: vtysh [-s SOCKET] [-c COMMAND]... [-f FILE] [-b]
   -f FILE     apply a file of configuration statements together, then exit
   -b          the same with the startup configuration
   -s SOCKET   default /run/frr/vtysh.sock
+  -v          tell the version
   --netconf   connect standard input and output to NETCONF, for sshd_config:
               Subsystem netconf /usr/bin/vtysh --netconf
 
@@ -231,6 +232,7 @@ struct Args {
     file: Option<String>,
     boot: bool,
     netconf: bool,
+    version: bool,
     help: bool,
 }
 
@@ -244,6 +246,7 @@ fn parse() -> Result<Args, lexopt::Error> {
             Short('c') => a.commands.extend(p.value()?.string()?.lines().map(str::to_string)),
             Short('f') => a.file = Some(p.value()?.string()?),
             Short('b') => a.boot = true,
+            Short('v') | Long("version") => a.version = true,
             Long("netconf") => a.netconf = true,
             Short('h') | Long("help") => a.help = true,
             o => return Err(o.unexpected()),
@@ -254,6 +257,10 @@ fn parse() -> Result<Args, lexopt::Error> {
 
 fn main() -> ExitCode {
     let Args { socket, commands, file, boot, netconf, .. } = match parse() {
+        Ok(Args { version: true, .. }) => {
+            println!("{}", module_api::about());
+            return ExitCode::SUCCESS;
+        }
         Ok(Args { help: true, .. }) => {
             eprintln!("{USAGE}");
             return ExitCode::SUCCESS;

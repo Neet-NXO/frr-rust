@@ -39,7 +39,9 @@ pub const COMMANDS: &[Command] = {
         Command::exec("show modules", "Protocols and their state"),
         Command::exec("show version", "Version"),
         Command::exec("show upgrade", "The last upgrade of the program, and the version that each process was started by"),
-        Command::exec("upgrade [<all|check>]", "Go over to the version that is installed now without interrupting the protocols; `check`: only say what would be done; `all`: replace processes too whose code has not changed"),
+        Command::exec("upgrade [check]", "Get the newest release, and go over to it without interrupting the protocols; `check`: only say what there is and what would be done"),
+        Command::exec("upgrade version WORD", "Get this release, which can be an older one too, and go over to it"),
+        Command::exec("upgrade installed [<all|check>]", "Go over to the program that is installed now; `check`: only say what would be done; `all`: replace processes too whose code has not changed"),
         Command::exec("upgrade follow (0-65535)", "What has happened after so many steps, for programs"),
         Command::exec("show memory", "Memory of the processes and of the protocols"),
         Command::exec("module restart NAME", "Restart one protocol"),
@@ -846,7 +848,7 @@ impl Session {
                 drop(c);
                 h.restart_module(m)?;
             }
-            ["show", "version"] => writeln!(out, "frr-rust {} (feature reference: FRR 10.7.1)\n{}", env!("CARGO_PKG_VERSION"), capabilities::overview())?,
+            ["show", "version"] => writeln!(out, "{}\n{}", module_api::about(), capabilities::overview())?,
             ["show", "upgrade"] => upgrade::command::show(h.run_dir()?, out)?,
             ["upgrade", "follow", n] => match upgrade::command::steps(h.run_dir()?, n.parse().map_err(|_| "bad number")?, out)? {
                 Some(r) => r?,
@@ -855,10 +857,8 @@ impl Session {
             ["upgrade", ref how @ ..] => {
                 // The next management process begins with what is saved.
                 h.save(&h.committing());
-                self.follow = upgrade::command::from_vtysh(h.run_dir()?, how, out)?;
-                if self.follow {
-                    writeln!(out, "It goes on in the background: `show upgrade`.")?;
-                }
+                upgrade::command::from_vtysh(h.run_dir()?, how)?;
+                self.follow = true;
             }
             ["show", "modules"] => {
                 writeln!(out, "{:<12}{:<12}{:>8}{:>12}{:>10}  Last failure", "Module", "State", "Process", "Uptime", "Restarts")?;

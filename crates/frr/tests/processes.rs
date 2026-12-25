@@ -296,6 +296,9 @@ impl Test {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("out")).unwrap();
         let d = |n: &str| dir.join(n).display().to_string();
         let p = Run::new(std::env::current_exe().unwrap())
+            // For the script that gets releases, and not as a service of systemd.
+            .env("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()))
+            .env_remove("INVOCATION_ID")
             .args(["-f", &d("frr.conf"), "-s", &d("v.sock"), "-d", &d("state")])
             .args(args)
             .stdin(Stdio::null())
@@ -1355,18 +1358,42 @@ fn upgrade_from_vtysh() {
     let vtysh = |p: &str| Run::new(env!("CARGO_BIN_EXE_vtysh")).arg("-s").arg(t.dir.join("v.sock")).args(p.split(';').flat_map(|c| ["-c", c])).output().unwrap();
     let text = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
     let o = vtysh("upgrade");
+    assert!(!o.status.success() && text(&o).contains("frr-upgrade, which gets releases, is not installed"), "{}", text(&o));
+    let o = vtysh("upgrade installed");
     assert!(o.status.success() && text(&o).contains("Nothing to do"), "{}", text(&o));
     // The program is another one now, where it was, as after the update of a package.
     let new = version(&t, "v1", "");
     assert_eq!(upgrade(&t, &new, &[]).0, Some(0));
-    std::fs::rename(version(&t, "v2", "aa"), &new).unwrap();
-    std::fs::rename(t.dir.join("v2/version"), t.dir.join("v1/version")).unwrap();
+    let install = |name: &str, different: &str| {
+        std::fs::rename(version(&t, name, different), &new).unwrap();
+        std::fs::rename(t.dir.join(name).join("version"), t.dir.join("v1/version")).unwrap();
+    };
+    install("v2", "aa");
     assert_eq!(t.run("aa count;bb count"), "1\n1\n");
-    let o = vtysh("upgrade check");
+    let o = vtysh("upgrade installed check");
     assert!(text(&o).contains("Running:  version v1") && text(&o).contains("version v2") && text(&o).contains("other: aa\n"), "{}", text(&o));
-    let o = vtysh("upgrade;aa count;bb count;show upgrade");
+    let o = vtysh("upgrade installed;aa count;bb count;show upgrade");
     let said = text(&o);
     assert!(o.status.success() && said.contains("\naa: replaced in ") && said.contains("\nVersion v2 runs now instead of v1.\n2\n2\nVersion v2 runs.\n"), "{said} {}", t.log());
+    // With the script that gets a release, whose end is that of the command.
+    let script = t.dir.join("frr-upgrade");
+    std::fs::write(&script, format!("#!/bin/sh\necho \"called with $*\"\n{} upgrade -s {}/v.sock", new.display(), t.dir.display())).unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    install("v3", "bb");
+    let o = vtysh("upgrade version 10.7.1.2;aa count;bb count");
+    let said = text(&o);
+    assert!(o.status.success() && said.starts_with("called with --version 10.7.1.2\n") && said.ends_with("\nVersion v3 runs now instead of v2.\n3\n3\n"), "{said} {}", t.log());
+    assert!(text(&vtysh("upgrade version ../x")).contains("../x is no version"));
+    // One at a time; and what is said when it fails.
+    std::fs::write(&script, "#!/bin/sh\necho begun $*\nsleep 2\necho error: no network >&2\nexit 1").unwrap();
+    std::thread::scope(|s| {
+        let first = s.spawn(|| vtysh("upgrade check"));
+        eventually("the script", || text(&vtysh("show upgrade")).contains("An upgrade is going on: begun --check\n"));
+        assert!(text(&vtysh("upgrade")).contains("is going on already"));
+        let o = first.join().unwrap();
+        assert!(!o.status.success() && text(&o).starts_with("begun --check\nerror: no network\n"), "{}", text(&o));
+    });
+    assert!(text(&vtysh("show upgrade")).contains("has not been done:\n  begun --check\n  error: no network\n\n"));
     t.end();
 }
 

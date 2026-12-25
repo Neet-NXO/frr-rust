@@ -46,6 +46,7 @@ version without interrupting the protocols; see its --help.
              `ospfapi[:[ADDR:]PORT]` (default 127.0.0.1:2607): the database of
              OSPFv2, for clients of FRR's OSPF API. Only netconf asks who they are
   -l         list the modules
+  -v         tell the version
   -C         check the configuration file, change nothing, and exit
 
 SIGHUP makes the configuration file the running configuration, SIGUSR1 opens the
@@ -66,6 +67,7 @@ pub struct Args {
     /// Where to offer the OSPF API.
     pub ospf_api: Option<SocketAddr>,
     list: bool,
+    version: bool,
     check: bool,
     /// Try what comes on standard input.
     check_child: bool,
@@ -95,6 +97,7 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
         grpc: None,
         ospf_api: None,
         list: false,
+        version: false,
         check: false,
         check_child: false,
         child: None,
@@ -119,6 +122,7 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
                 w => a.grpc = Some(address(w, "grpc", 50051)?),
             },
             Short('l') => a.list = true,
+            Short('v') | Long("version") => a.version = true,
             Short('C') | Long("dryrun") => a.check = true,
             Long("check") => a.check_child = true,
             Long("child") => a.child = Some(value(&mut p)?),
@@ -174,6 +178,10 @@ pub fn main(modules: impl Fn(&Args) -> Vec<Box<dyn Module>>, services: &'static 
         }
     };
     let mut all = modules(&a);
+    if a.version {
+        println!("{}", module_api::about());
+        return ExitCode::SUCCESS;
+    }
     if a.list {
         all.iter().for_each(|m| println!("{}", m.name()));
         return ExitCode::SUCCESS;
@@ -287,7 +295,7 @@ fn run_northbound(a: &Args, env: Env) -> Result<(), String> {
         northbound::netconf::serve(l, store.clone()).map_err(e)?;
     }
     if let Some(l) = env.listener("grpc") {
-        northbound::grpc::serve(l, store, env!("CARGO_PKG_VERSION")).map_err(e)?;
+        northbound::grpc::serve(l, store, module_api::version()).map_err(e)?;
     }
     loop {
         match guard::next_signal(None) {
