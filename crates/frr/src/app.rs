@@ -217,7 +217,7 @@ pub fn main(modules: impl Fn(&Args) -> Vec<Box<dyn Module>>, services: &'static 
             if !guard::end_with_parent(rustix::process::Signal::TERM) {
                 return ExitCode::FAILURE;
             }
-            guard::offer_to_oom_killer();
+            guard::offer_to_oom_killer(100);
             let env = Env::new(a.run_dir.clone(), a.state_dir.clone());
             title(&name);
             if name == MGMT {

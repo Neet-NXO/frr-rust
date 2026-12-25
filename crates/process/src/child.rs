@@ -404,6 +404,8 @@ impl Child {
     /// Be the successor.
     fn take_over(&self, live: &dyn Instance, from: UnixStream) -> Result<(), String> {
         let e = |e: io::Error| e.to_string();
+        // There may not be enough memory for both.
+        let usual = run::offer_to_oom_killer(1000);
         let r = (|| {
             // The old one watches the time.
             let mut input = In::new(from).map_err(e)?;
@@ -414,6 +416,7 @@ impl Child {
             if handover::answer(&mut s, RELEASE).map_err(e)? != Some(GONE) {
                 return Err("the old process goes on, or has died".into());
             }
+            run::offer_to_oom_killer(usual - 1000);
             self.takes_over.store(false, Ordering::Release);
             self.ctx.goes_on();
             self.call(|| {

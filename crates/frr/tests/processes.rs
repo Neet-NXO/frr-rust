@@ -46,6 +46,9 @@ fn mine(name: &str) -> Option<String> {
     let t = std::fs::read_to_string(std::env::current_exe().ok()?.with_file_name("version")).ok()?;
     t.lines().skip(1).find_map(|l| Some(l.strip_prefix(name)?.trim().to_string()))
 }
+fn oom_score(pid: i32) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj")).unwrap()
+}
 fn is_broken(name: &str, how: &str) -> bool {
     mine(name).is_some_and(|m| m == how)
 }
@@ -242,6 +245,9 @@ impl Instance for Live {
         }
         if is_broken(self.name, "slow") {
             std::thread::sleep(Duration::from_millis(1500));
+        }
+        if oom_score(std::process::id() as i32) != "1000\n" {
+            return Err("the kernel may end the old one if memory runs out".into());
         }
         self.adopted.store(true, Ordering::Relaxed);
         while let Some(r) = input.next().map_err(|e| e.to_string())? {
@@ -1617,6 +1623,7 @@ fn upgrade_of_processes() {
     assert!(slow == "connection lost" || slow == "done by the new one\n", "{slow}");
     let now = t.pids();
     assert!(now[0] != old[0] && now[1] != old[1] && now[2] == old[2] && now[3] == old[3], "{old:?} {now:?}");
+    assert_eq!(oom_score(now[1]), oom_score(now[2]));
     assert_eq!(t.run("aa count;bb count;cc count;zebra count"), "3\n2\n2\n2\n");
     assert_eq!(t.conf(), conf);
     // Those that use the RIB have noticed nothing.
