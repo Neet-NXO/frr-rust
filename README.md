@@ -479,7 +479,7 @@ tools/ci.sh               # checks to run before pushing
 
 The tests require root privileges. System tests run in network namespaces and use real packets and kernel routes. Tests for functions that the running kernel lacks have no effect, and `tools/test.sh` reports them.
 
-`tools/ci.sh` runs Clippy and all tests. For crates that differ from `origin/main`, it also repeats the affected tests in a virtual machine with a complete kernel, which must be prepared as described in [`tools/vmroot.sh`](tools/vmroot.sh). `tools/ci.sh all` does so for all crates and builds the package. `tools/ci.sh fast` omits the virtual machine.
+`tools/ci.sh` runs Clippy and all tests, and repeats the system tests with a complete kernel. That kernel runs as an ordinary process (User Mode Linux) and skips waiting times; [`tools/uml.sh`](tools/uml.sh) downloads and builds it on first use. `tools/ci.sh all` also builds the package. `tools/ci.sh fast` omits the complete kernel. To test with the kernel of a distribution and several CPUs, use [`tools/vmroot.sh`](tools/vmroot.sh).
 
 The GitHub workflow runs Clippy, all tests and the package build for each pull request. Comparisons with FRR require a local FRR installation and are not part of the workflow:
 

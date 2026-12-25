@@ -479,7 +479,7 @@ tools/ci.sh               # 推送前的检查
 
 测试需要 root 权限。系统测试在网络命名空间中运行，使用真实的报文和内核路由。如果当前内核缺少某项功能，相应的测试不会实际执行，`tools/test.sh` 会列出这些测试。
 
-`tools/ci.sh` 运行 Clippy 和全部测试。对于与 `origin/main` 有差异的 crate，还会在具备完整内核的虚拟机中重新运行受影响的测试，虚拟机须按 [`tools/vmroot.sh`](tools/vmroot.sh) 中的说明准备。`tools/ci.sh all` 对所有 crate 执行上述步骤并构建软件包，`tools/ci.sh fast` 不使用虚拟机。
+`tools/ci.sh` 运行 Clippy 和全部测试，并在完整内核中重新运行系统测试。该内核以普通进程的形式运行（User Mode Linux），并跳过等待时间；[`tools/uml.sh`](tools/uml.sh) 在首次使用时下载并编译它。`tools/ci.sh all` 还会构建软件包，`tools/ci.sh fast` 不使用完整内核。如需使用发行版内核和多个 CPU 进行测试，请使用 [`tools/vmroot.sh`](tools/vmroot.sh)。
 
 GitHub 工作流对每个拉取请求运行 Clippy、全部测试和软件包构建。与 FRR 的对比测试需要在本地安装 FRR，不包含在工作流中：
 

@@ -13,7 +13,8 @@ export log=$PWD/target/ci; mkdir -p "$log"
 [ "$(id -u)" = 0 ] && export root= || export root="sudo -E"
 
 t=$SECONDS list=${LIST:-$log/programs}
-# Crate, name, directory, file.
+# Crate, name, directory, file, and whether it is of the crate itself (lib, bin) or beside it
+# (test).
 cargo test --locked --no-run --message-format=json-render-diagnostics "$@" >"$log/build.json" || exit 1
 python3 - "$log/build.json" >"$list" <<'EOF'
 import sys, json, os
@@ -23,13 +24,13 @@ for l in open(sys.argv[1]):
     m = json.loads(l)
     if m.get("executable") and m.get("profile", {}).get("test"):
         d = os.path.dirname(m["manifest_path"])
-        print(os.path.basename(d), m["target"]["name"], d, m["executable"], sep="\t")
+        print(os.path.basename(d), m["target"]["name"], d, m["executable"], m["target"]["kind"][0], sep="\t")
 EOF
 echo "built $(wc -l <"$list") test programs in $((SECONDS - t)) s"
 [ -z "${LIST:-}" ] || exit 0
 
 one() {
-    IFS=$'\t' read -r crate name dir file <<<"$1"
+    IFS=$'\t' read -r crate name dir file _ <<<"$1"
     local out=$log/$crate-$name.log t=$SECONDS
     cd "$dir" && $root "$file" --show-output >"$out" 2>&1
     local r=$?
@@ -46,8 +47,8 @@ one() {
 export -f one
 rm -f "$log"/*-*.log
 t=$SECONDS
-# Those with real networks take long, so they go first.
-sort -t$'\t' -k2,2r "$list" | xargs -P "$(($(nproc) + 2))" -d '\n' -I{} bash -c 'one "$1"' x {}
+# The longest first: that of processes, and those with real networks.
+awk -F'\t' '{ print ($2 == "processes" ? 0 : $2 == "system" || $2 == "mlag" ? 1 : $5 == "test" ? 2 : 3) "\t" $0 }' "$list" | sort -s -n | cut -f2- | xargs -P "$(($(nproc) + 2))" -d '\n' -I{} bash -c 'one "$1"' x {}
 r=$?
 echo "$(cat "$log"/*-*.log | grep -acE '^test .* ok$') tests passed, $(cat "$log"/*-*.log | grep -acE '^test .* FAILED$') failed, in $((SECONDS - t)) s"
 exit $((r != 0))
