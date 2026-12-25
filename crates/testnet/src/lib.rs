@@ -12,7 +12,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod meanwhile;
 pub mod pair;
+
+pub use meanwhile::{Meanwhile, Unnoticed};
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 

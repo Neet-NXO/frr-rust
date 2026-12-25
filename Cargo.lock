@@ -436,6 +436,7 @@ dependencies = [
 name = "frr-bgp"
 version = "10.7.1"
 dependencies = [
+ "bfd",
  "bfd-api",
  "crossbeam-channel",
  "foldhash 0.1.5",
@@ -452,6 +453,7 @@ dependencies = [
  "socket2",
  "sys",
  "ted-api",
+ "testnet",
  "tokio",
  "triomphe",
  "zerocopy",
