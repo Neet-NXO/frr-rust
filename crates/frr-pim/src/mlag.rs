@@ -6,12 +6,18 @@
 
 use crate::engine::{Pair, Role};
 use mlag_api::{Client, Entry, EntryKey, Event, Mlag, HOLD};
+use module_api::handover::maybe_time;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// So long after a connection stands the entries of the other router should all be there.
+const REPEAT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Stats {
     pub conn_downs: u32,
     pub peer_downs: u32,
@@ -23,25 +29,38 @@ pub struct Stats {
     pub status: u32,
 }
 
-/// The connection, and what has come through it.
-#[derive(Default)]
+/// The connection, and what has come through it. The next process gets the latter, so the
+/// fields are a format.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Link {
+    #[serde(skip)]
     service: Option<Arc<dyn Mlag>>,
+    #[serde(skip)]
     client: Option<Box<dyn Client>>,
     /// Tells events of the current connection from those of earlier ones.
+    #[serde(skip)]
     pub turn: u64,
+    /// It has said nothing yet.
+    #[serde(skip)]
+    new: bool,
     /// Somebody has a use for it.
+    #[serde(skip)]
     wanted: bool,
     /// What is known is from before, and valid until then.
+    #[serde(with = "maybe_time")]
     until: Option<Instant>,
+    #[serde(skip)]
     old: BTreeSet<EntryKey>,
     /// As told by the service, and as it counts.
+    #[serde(skip)]
     told: Option<mlag_api::Pair>,
     pair: Option<mlag_api::Pair>,
     pub peers: BTreeMap<EntryKey, u32>,
     ours: BTreeMap<EntryKey, Entry>,
     pub stats: Stats,
     /// Entries of the other router that are new, others or gone.
+    #[serde(skip)]
     changed: Vec<(EntryKey, Option<u32>)>,
 }
 
@@ -79,6 +98,20 @@ impl Link {
         self.forget();
     }
 
+    /// Go on with what another process knew. The service gets a connection from us when
+    /// somebody [wants](Link::want) it.
+    pub fn adopt(&mut self, l: Link, now: Instant) {
+        *self = Link { service: self.service.take(), ..l };
+        self.keep(now);
+    }
+    /// What is known stays valid for some time.
+    fn keep(&mut self, now: Instant) {
+        if self.pair.is_some() {
+            self.until.get_or_insert(now + HOLD);
+            self.old = self.peers.keys().cloned().collect();
+        }
+    }
+
     /// The service is there, or gone.
     pub fn service(&mut self, s: Option<Arc<dyn Mlag>>, v6: bool, sink: impl Fn(u64, Event) + Send + 'static, now: Instant) {
         self.closed(now);
@@ -98,6 +131,7 @@ impl Link {
         }
         let _ = c.complete();
         self.client = Some(c);
+        self.new = true;
     }
 
     fn closed(&mut self, now: Instant) {
@@ -106,10 +140,8 @@ impl Link {
         }
         self.stats.conn_downs += 1;
         self.told = None;
-        if self.pair.is_some() {
-            self.until = Some(now + HOLD);
-            self.old = self.peers.keys().cloned().collect();
-        }
+        self.until = None;
+        self.keep(now);
     }
 
     /// Nothing that was said counts any more.
@@ -132,14 +164,22 @@ impl Link {
         if turn != self.turn {
             return;
         }
+        let first = std::mem::take(&mut self.new);
         match e {
             Event::Closed => self.closed(now),
             Event::Pair(p) => {
                 self.stats.status += 1;
                 self.told = p;
-                // A new process does not know everything at once.
-                if self.until.is_none() || self.told.as_ref().is_some_and(|p| p.ready || !p.peer) {
-                    self.settle();
+                let sure = self.told.as_ref().is_some_and(|p| p.ready || !p.peer);
+                match self.until {
+                    // A process that has just started does not know everything at once.
+                    Some(_) if !sure => {}
+                    // This one knows all entries. They follow now.
+                    Some(until) if first => {
+                        self.until = Some(until.min(now + REPEAT));
+                        self.set_pair(self.told.clone());
+                    }
+                    _ => self.settle(),
                 }
             }
             Event::Entry(k, e) => {
@@ -263,5 +303,76 @@ mod tests {
         l.event(3, pair(true), t);
         l.want(false, true, |_, _| ());
         assert!(!l.connected() && l.pair().is_none() && l.deadline().is_none());
+    }
+
+    #[test]
+    fn format() {
+        crate::run::remains::<Link>(
+            r#"{"until":null,"pair":{"role":"Primary","peer":true,"ready":true,"peerlink":"p","local":null,"anycast":"10.0.0.1","addresses":[]},
+                "peers":{},"ours":{},"stats":{"conn_downs":1,"peer_downs":2,"peer_frr_downs":3,"add_rx":4,"add_tx":5,"del_rx":6,"del_tx":7,"status":8}}"#,
+        );
+    }
+
+    /// Our process is replaced, or that of the service, or both one after the other. What they
+    /// have agreed upon stays.
+    #[test]
+    fn new_processes() {
+        let ip = |a: &str| a.parse::<IpAddr>().unwrap();
+        let k = |g: &str| (String::new(), ip("0.0.0.0"), ip(g));
+        let (t, second) = (Instant::now(), Duration::from_secs(1));
+        let pair = |ready| Some(mlag_api::Pair { role: mlag_api::Role::Primary, peer: true, ready, peerlink: "peer0".into(), ..Default::default() });
+        let entry = |g, cost| Event::Entry(k(g), Some(Entry { cost, forwarder: false }));
+        let connected = |seen: &Fake| {
+            let mut l = Link::default();
+            l.service(Some(Arc::new(Fake(seen.0.clone()))), false, |_, _| (), t);
+            l
+        };
+        let first = Fake::default();
+        let mut l = connected(&first);
+        l.want(true, false, |_, _| ());
+        l.send("", ip("0.0.0.0"), ip("239.1.1.1"), Some((9, true)));
+        [entry("239.1.1.1", 5), entry("239.1.1.2", 6), Event::Pair(pair(true))].into_iter().for_each(|e| l.event(1, e, t));
+        l.news();
+
+        let handed_over = |l: &Link, seen: &Fake| {
+            let (mut to, from) = module_api::handover::pair(1).unwrap();
+            to.put("mlag", l).unwrap();
+            to.finish().unwrap();
+            let mut new = connected(seen);
+            new.adopt(from().unwrap().next().unwrap().unwrap().get().unwrap(), t);
+            assert!(!new.connected() && seen.0.lock().unwrap().is_empty(), "the old one is still there");
+            new.want(true, false, |_, _| ());
+            new
+        };
+        for ready_at_once in [false, true] {
+            let seen = Fake::default();
+            let mut n = handed_over(&l, &seen);
+            assert_eq!(*seen.0.lock().unwrap(), [(k("239.1.1.1"), Some(Entry { cost: 9, forwarder: true }))]);
+            assert_eq!((n.pair(), n.news(), n.deadline()), (l.pair(), vec![], Some(t + HOLD)));
+            if ready_at_once {
+                // The service has gone on. It says about the pair first.
+                n.event(1, Event::Pair(pair(true)), t);
+                assert_eq!((n.pair(), n.news(), n.deadline()), (l.pair(), vec![], Some(t + REPEAT)));
+                n.event(1, entry("239.1.1.1", 5), t);
+                // The other entry has gone meanwhile.
+                assert!(!n.tick(t + second) && n.news().is_empty() && n.tick(t + REPEAT));
+            } else {
+                // One that has just started, too.
+                n.event(1, Event::Pair(pair(false)), t);
+                n.event(1, entry("239.1.1.1", 5), t);
+                assert_eq!((n.pair(), n.news()), (l.pair(), vec![]));
+                n.event(1, Event::Pair(pair(true)), t);
+            }
+            assert_eq!((n.pair(), n.news(), n.deadline(), n.stats.conn_downs), (l.pair(), vec![(k("239.1.1.2"), None)], None, 0));
+        }
+
+        // The service gets a successor, and is never away.
+        let next = Fake::default();
+        l.service(Some(Arc::new(Fake(next.0.clone()))), false, |_, _| (), t);
+        assert!(l.connected() && next.0.lock().unwrap().len() == 1 && l.pair().is_some_and(|p| p.peer_frr));
+        l.event(1, Event::Closed, t);
+        [Event::Pair(pair(true)), entry("239.1.1.2", 6), entry("239.1.1.1", 5)].into_iter().for_each(|e| l.event(2, e, t));
+        assert!(l.tick(t + REPEAT) && l.news().is_empty() && l.pair().is_some_and(|p| p.peer_frr) && l.connected());
+        assert_eq!((l.stats.peer_downs, l.stats.peer_frr_downs, first.0.lock().unwrap().len()), (0, 0, 1));
     }
 }

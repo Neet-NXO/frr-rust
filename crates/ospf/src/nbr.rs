@@ -4,7 +4,9 @@ use crate::conf::*;
 use crate::engine::*;
 use crate::lsa::*;
 use crate::packet::*;
+use igp::timer::Ms;
 use igp::wire::{Rd, Wr};
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 impl Engine {
@@ -108,6 +110,19 @@ impl Engine {
         }
         let at = self.now + self.rng.reduce(every, 5);
         self.timers.set(T::Hello(i), at);
+    }
+
+    /// Only the hellos that are due, and nothing else.
+    pub fn greet(&mut self, now: Ms) {
+        self.now = now;
+        while let Some((i, _)) = self.next_hello().filter(|h| h.1 <= now) {
+            self.timers.cancel(T::Hello(i));
+            self.hello_timer(i);
+        }
+    }
+
+    pub fn next_hello(&self) -> Option<(IfId, Ms)> {
+        self.timers.iter().find_map(|(t, at)| if let T::Hello(i) = t { Some((i, at)) } else { None })
     }
 
     /// Create the configured neighbors of a non-broadcast network.
@@ -297,12 +312,18 @@ impl Engine {
     }
 
     /// Describe the next part of the database.
+    /// Whether we tell our neighbors that we understand opaque LSAs. Only database descriptions
+    /// say so.
+    pub(crate) fn says_opaque(&self, f: &Iface) -> bool {
+        !self.v3 && self.conf.opaque && f.params.no_opaque != Some(true)
+    }
+
     fn send_dd(&mut self, i: IfId, n: NbrId, mut flags: u8) {
         let Some(f) = self.ifs.get(&i) else { return };
         let fixed = if self.v3 { 12 } else { 8 };
         let fit = (self.room(i) - fixed) / HDR;
         let mut opt = self.options(f);
-        if !self.v3 && self.conf.opaque && f.params.no_opaque != Some(true) {
+        if self.says_opaque(f) {
             opt |= v2::O_O;
         }
         let mtu = if f.vlink.is_some() { 0 } else { f.mtu as u16 };
@@ -565,6 +586,19 @@ impl Engine {
                 self.out.push(Out::Bfd { ifindex: f.ifindex, local: f.addr, peer: x.addr, conf: want });
             }
         }
+    }
+
+    /// All sessions that there are.
+    pub(crate) fn bfd_sessions(&self) -> Vec<Out> {
+        let mut all = BTreeMap::new();
+        for (k, q) in &self.quick {
+            let IpAddr::V4(local) = q.local else { continue };
+            all.insert(*k, (q.local, self.conf.if_params(&q.name, Some(local)).bfd));
+        }
+        for f in self.ifs.values() {
+            all.extend(f.nbrs.values().filter(|n| n.bfd).map(|n| ((f.ifindex, n.addr), (f.addr, f.params.bfd.clone()))));
+        }
+        all.into_iter().filter(|x| x.1 .1.is_some()).map(|((ifindex, peer), (local, conf))| Out::Bfd { ifindex, local, peer, conf }).collect()
     }
 
     // ---- BFD that goes on without a neighbor ----

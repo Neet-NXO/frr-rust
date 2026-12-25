@@ -2,6 +2,7 @@
 
 use super::*;
 use rib_api::Prefix;
+use serde::{Deserialize, Serialize};
 
 pub const PROTO: u8 = 103;
 pub const HELLO: u8 = 0;
@@ -86,7 +87,8 @@ pub fn open(src: IpAddr, dst: IpAddr, b: &[u8]) -> Option<(u8, u8, &[u8])> {
     Some((ty, b[1], &b[4..]))
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Hello {
     pub holdtime: Option<u16>,
     /// Propagation delay, override interval, and the T bit (can disable join suppression).
@@ -232,7 +234,7 @@ impl JoinPrune {
 }
 
 /// How good an Assert is. Smaller wins, and among equals the higher address.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Metric {
     pub rpt: bool,
     pub pref: u32,
@@ -356,14 +358,14 @@ pub fn null_packet(s: IpAddr, g: IpAddr) -> Vec<u8> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BsmRp {
     pub addr: IpAddr,
     pub holdtime: u16,
     pub prio: u8,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BsmGroup {
     pub range: Prefix,
     /// B and Z.
@@ -373,7 +375,7 @@ pub struct BsmGroup {
     pub rps: Vec<BsmRp>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bootstrap {
     pub tag: u16,
     pub hash_len: u8,

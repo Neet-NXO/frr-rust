@@ -23,7 +23,8 @@ pub struct RpEntry {
 }
 
 /// RPs learned from others.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RpSet {
     pub bsr: BTreeMap<Prefix, IpAddr>,
     /// RPs from group addresses, and how many groups use each.

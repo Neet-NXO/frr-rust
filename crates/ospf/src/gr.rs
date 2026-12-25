@@ -7,6 +7,7 @@ use crate::lsa::*;
 use crate::packet::To;
 use igp::timer::Ms;
 use igp::wire::{Rd, Wr};
+use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
 pub const UNKNOWN: u8 = 0;
@@ -18,7 +19,7 @@ pub const TIMEOUT: &str = "Grace timer expiry";
 pub const TOPOLOGY: &str = "Topology Change";
 
 /// Our own restart.
-#[derive(Clone, Copy, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
 pub struct Restart {
     pub until: Ms,
     /// In seconds.
