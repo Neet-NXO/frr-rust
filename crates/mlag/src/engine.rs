@@ -143,6 +143,8 @@ pub struct Engine {
     lost_at: Instant,
     /// Since then the peer link works.
     link_at: Instant,
+    /// The present process of the other router was first heard over the backup address.
+    back_at: Instant,
     pub lost_why: String,
     farewell: Option<Leaving>,
     pub backup: Option<(Instant, Hello)>,
@@ -201,7 +203,7 @@ impl Engine {
     /// `restarted`: the process follows one that has crashed or was restarted.
     pub fn new(instance: u64, first: u64, restarted: bool, own: BTreeMap<String, IpAddr>, now: Instant) -> Engine {
         Engine {
-            conf: Config::default(), me: None, instance, started: now, restarted, ports: None, ports_at: now, session: None, lost_at: now, link_at: now, lost_why: String::new(),
+            conf: Config::default(), me: None, instance, started: now, restarted, ports: None, ports_at: now, session: None, lost_at: now, link_at: now, back_at: now, lost_why: String::new(),
             farewell: None, backup: None, refused: None, verdict: Verdict::Unknown, role: Role::None, serving: false, rejoin: false, bonds: BTreeMap::new(),
             peer_state: None, peer_bonds: None, owed: vec![], setup: None, first, applied: 0, filter_error: None, told_state: None, told_bonds: None, shut: BTreeSet::new(),
             hosts: BTreeMap::new(), peer_hosts: BTreeMap::new(), peer_old: BTreeSet::new(), neighbors: BTreeMap::new(), pending_hosts: BTreeMap::new(),
@@ -395,6 +397,9 @@ impl Engine {
 
     /// The other router was heard over its backup address, and it hears us.
     pub fn backup_heard(&mut self, h: Hello, now: Instant) {
+        if self.backup.as_ref().is_none_or(|b| b.1.instance != h.instance) {
+            self.back_at = now;
+        }
         self.backup = Some((now, h));
         self.settle(now);
     }
@@ -562,7 +567,7 @@ impl Engine {
         let backup = self.backup.as_ref().filter(|b| b.0 > since && now < b.0 + hold).map(|b| b.0);
         if let Some(at) = refused.or(backup) {
             // Its process may just have been restarted, or the link been repaired.
-            let since = since.max(self.link_at);
+            let since = since.max(self.link_at).max(self.back_at);
             let sure = refused.is_some() || !self.link_up() || now >= since + patience;
             let next = if sure { at + hold } else { since + patience };
             return (if sure { Verdict::Apart } else { self.verdict }, Some(next.min(at + hold)));
