@@ -469,6 +469,7 @@ dependencies = [
  "nix",
  "proto-rt",
  "rib-api",
+ "serde",
  "serde_json",
  "socket2",
  "sys",
@@ -1045,6 +1046,7 @@ dependencies = [
 name = "ospf"
 version = "10.7.1"
 dependencies = [
+ "bfd",
  "bfd-api",
  "filter",
  "igp",
@@ -1052,10 +1054,12 @@ dependencies = [
  "module-api",
  "rib-api",
  "rustix",
+ "serde",
  "serde_json",
  "socket2",
  "sys",
  "ted-api",
+ "testnet",
 ]
 
 [[package]]

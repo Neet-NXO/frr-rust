@@ -70,9 +70,8 @@ impl<K: Copy + Ord + Hash> Timers<K> {
 
 impl<K: Copy + Ord + Hash> FromIterator<(K, Ms)> for Timers<K> {
     fn from_iter<I: IntoIterator<Item = (K, Ms)>>(i: I) -> Timers<K> {
-        let mut t = Timers::default();
-        i.into_iter().for_each(|(k, at)| t.set(k, at));
-        t
+        let at: HashMap<K, Ms> = i.into_iter().collect();
+        Timers { queue: at.iter().map(|(k, t)| (*t, *k)).collect(), at }
     }
 }
 

@@ -889,7 +889,7 @@ mod tests {
         ctx.goes_on();
         i.go();
         assert!(i.configure(&module_api::config::parse("echo on\n"))[0].is_ok());
-        let one = One { i, sink: rx.recv().unwrap() };
+        let mut one = One { i, sink: rx.recv().unwrap() };
         one.rib(3);
         assert_eq!(one.show("show"), "rib 3");
         assert_ne!(one.show("show port"), "0");

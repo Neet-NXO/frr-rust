@@ -75,3 +75,20 @@ pub fn be32(b: &[u8], at: usize) -> u32 {
 pub fn ip4(v: u32) -> std::net::Ipv4Addr {
     v.into()
 }
+
+/// `#[serde(with = "igp::wire::rib")]` for types of the RIB's interface in what one process
+/// hands over to another: as in messages between processes, which stay the same.
+pub mod rib {
+    use module_api::handover::bytes;
+    use serde::de::{DeserializeOwned, Error};
+    use serde::{Deserializer, Serialize, Serializer};
+
+    pub fn serialize<T: Serialize, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
+        let mut b = vec![];
+        rib_api::wire::put(v, &mut b);
+        s.serialize_bytes(&b)
+    }
+    pub fn deserialize<'a, T: DeserializeOwned, D: Deserializer<'a>>(d: D) -> Result<T, D::Error> {
+        rib_api::wire::get(&bytes::deserialize(d)?).ok_or_else(|| D::Error::custom("not understood"))
+    }
+}

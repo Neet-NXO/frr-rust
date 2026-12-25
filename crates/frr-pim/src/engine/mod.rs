@@ -9,6 +9,8 @@
 //! [`Engine::settle`] then recomputes it, compares with what neighbors and the
 //! kernel were last told, and sends the difference. There are no incremental
 //! updates that could drift.
+//!
+//! The fields of all that can be serialized are a format, see [`handover`].
 
 mod autorp;
 mod bsr;
@@ -16,6 +18,7 @@ mod clear;
 pub mod config;
 mod dense;
 mod gm;
+mod handover;
 mod hello;
 mod jp;
 mod mlag;
@@ -48,6 +51,7 @@ pub use tib::*;
 pub use vxlan::Tunnel;
 
 use crate::wire::{self, pim};
+use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -78,7 +82,8 @@ pub fn vifs(mut s: VifSet) -> impl Iterator<Item = u8> {
     })
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Counters {
     pub packets: u64,
     pub bytes: u64,
@@ -171,7 +176,8 @@ impl Filters for NoFilters {
 }
 
 /// An interface as the system has it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Link {
     pub ifindex: u32,
     pub name: String,
@@ -184,7 +190,8 @@ pub struct Link {
     pub addrs: Vec<(IpAddr, u8, Option<IpAddr>)>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct IfStats {
     pub hello_rx: u32, pub hello_tx: u32,
     pub join_rx: u32, pub join_tx: u32,
@@ -204,7 +211,8 @@ pub struct IfStats {
 }
 
 /// What the engine has done, for `show`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Ops {
     /// Routes looked up, and events that made that necessary for many entries.
     pub lookups: u64,
@@ -218,9 +226,11 @@ pub struct Ops {
 }
 
 /// An interface that takes part in multicast routing.
+#[derive(Serialize, Deserialize)]
 pub struct Vif {
     pub vif: u8,
     pub link: Link,
+    #[serde(skip, default = "handover::later")]
     pub conf: IfConfig,
     /// Our address in PIM messages: link-local for IPv6.
     pub addr: IpAddr,
@@ -297,6 +307,8 @@ pub struct Engine {
     heap: BinaryHeap<Reverse<(Ms, Key)>>,
     /// Tidy the queue up when it has grown to this.
     heap_limit: usize,
+    /// No timer runs out. What we have not read yet could have renewed it.
+    pub hold: bool,
     rng: proto_rt::Rng,
 
     dirty: Vec<Dirty>,
@@ -352,6 +364,7 @@ impl Engine {
             dense_set: 0,
             heap: BinaryHeap::new(),
             heap_limit: HEAP_MIN,
+            hold: false,
             rng: proto_rt::Rng::new(seed),
             dirty: vec![],
             routes: HashMap::new(),
@@ -458,17 +471,20 @@ impl Engine {
 
     /// When [`Engine::advance`] has to be called next.
     pub fn deadline(&self) -> Option<Ms> {
-        self.heap.peek().map(|e| e.0 .0)
+        if self.hold { Some(self.now) } else { self.heap.peek().map(|e| e.0 .0) }
     }
 
     /// Set the clock and run all timers that are due.
     pub fn advance(&mut self, now: Ms) {
         self.now = self.now.max(now);
         while let Some(Reverse((t, k))) = self.heap.peek().copied() {
-            if t > self.now {
+            if t > self.now || self.hold {
                 break;
             }
-            self.heap.pop();
+            // The same can be in it more than once.
+            while self.heap.peek() == Some(&Reverse((t, k))) {
+                self.heap.pop();
+            }
             match k {
                 Key::Hello(v) => self.hello_timer(v),
                 Key::Neighbors(v) => self.neighbor_timer(v),
@@ -488,13 +504,23 @@ impl Engine {
 
     // ---- Interfaces ----
 
-    pub fn link(&mut self, l: Link) {
+    pub fn link(&mut self, mut l: Link) {
         let i = l.ifindex;
+        // We use the first address. That the others come in another order is no reason for
+        // another choice.
+        if let Some(o) = self.links.get(&i).filter(|o| o.addrs.len() == l.addrs.len() && o.addrs.iter().all(|a| l.addrs.contains(a))) {
+            l.addrs.clone_from(&o.addrs);
+        }
         if self.links.get(&i) != Some(&l) {
             let addrs = self.links.insert(i, l).map(|o| (o.up, o.addrs)) != self.links.get(&i).map(|l| (l.up, l.addrs.clone()));
             self.sync_vif(i);
-            if addrs && (self.conf.cand_bsr.is_some() || self.conf.cand_rp.is_some()) {
-                self.candidates_changed();
+            if addrs {
+                if self.conf.cand_bsr.is_some() || self.conf.cand_rp.is_some() {
+                    self.candidates_changed();
+                }
+                if self.mapping_agent() != self.autorp.agent {
+                    self.autorp_changed();
+                }
                 self.settle();
             }
         }

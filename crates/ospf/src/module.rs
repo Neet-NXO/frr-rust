@@ -1,10 +1,10 @@
 //! OSPF as modules of the single process: configuration, sockets and services.
 
-
 use crate::api::net::{Did, Listener, Pair};
 use crate::conf::{compile, BfdConf, Conf, SCHEMA};
 use crate::engine::{Engine, Out, T};
 use crate::gr;
+use crate::handover::{self, Around, Import};
 use bfd_api::{Bfd, SessionKey, SessionParams};
 use filter::Filters;
 use igp::cfg::{Schema, Tree};
@@ -15,16 +15,25 @@ use igp::rt::{self, Handle};
 use igp::sock::OspfSocket;
 use igp::timer::Ms;
 use ldp_api::LdpSync;
+use module_api::handover::{In, Out as To};
 use module_api::{Command, ConfigLine, Context, Demand, Instance, Module, Need, Section};
 use rib_api::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::os::fd::RawFd;
+use std::os::fd::{AsFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+
+/// See [`Module::handover_format`].
+const FORMAT: u32 = 1;
+
+/// When another process takes the place of one of LDP, or of us, how long to wait until it
+/// says that LDP is still ready on a link.
+const CONFIRM: Ms = 5000;
 
 /// `router ospf`. `api`: where to offer the OSPF API, if at all.
 #[derive(Clone, Copy, Debug, Default)]
@@ -45,6 +54,12 @@ impl Module for Ospf {
         // Clients of the API can come at any time.
         self.api.is_none().then_some(Demand { need: |l| need(false, l), word: None })
     }
+    fn handover_format(&self) -> u32 {
+        FORMAT
+    }
+    fn handover_limit(&self) -> Duration {
+        handover::LIMIT
+    }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
         Ok(Arc::new(Inst::new(Version { v3: false, api: self.api }, ctx)))
     }
@@ -59,6 +74,12 @@ impl Module for Ospf6 {
     }
     fn demand(&self) -> Option<Demand> {
         Some(Demand { need: |l| need(true, l), word: None })
+    }
+    fn handover_format(&self) -> u32 {
+        FORMAT
+    }
+    fn handover_limit(&self) -> Duration {
+        handover::LIMIT
     }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
         Ok(Arc::new(Inst::new(Version { v3: true, api: None }, ctx)))
@@ -129,7 +150,10 @@ impl Protocol for Version {
     }
     fn make(&self, ctx: &Context, h: Handle<Proc>) -> io::Result<Proc> {
         let mut p = Proc::new(self.v3, ctx, h)?;
-        p.api = self.api.and_then(|a| Listener::new(a).inspect_err(|e| module_api::error!("OSPF API on {a}: {e}")).ok());
+        p.api_at = self.api;
+        if p.works {
+            p.listen();
+        }
         Ok(p)
     }
     fn watch(&self, ctx: &Context, h: &Handle<Proc>) -> Vec<module_api::Subscription> {
@@ -141,14 +165,15 @@ impl Protocol for Version {
             // Ends with the next service, or with the module.
             let watching: Mutex<Option<Box<dyn Send + Sync>>> = Mutex::new(None);
             out.push(ctx.services().watch::<dyn LdpSync>(move |s| {
-                let _ = l.post(|p: &mut Proc, now| std::mem::take(&mut p.synced).into_iter().for_each(|i| p.ldp_sync(i, false, now)));
+                let mut w = watching.lock().unwrap_or_else(PoisonError::into_inner);
+                let replaced = w.take().is_some() && s.is_some();
+                let _ = l.post(move |p: &mut Proc, now| p.ldp_service(replaced, now));
                 let sink = l.clone();
-                let w = s.map(|s| {
+                *w = s.map(|s| {
                     s.watch(Box::new(move |i, up| {
                         let _ = sink.post(move |p: &mut Proc, now| p.ldp_sync(i, up, now));
                     }))
                 });
-                *watching.lock().unwrap_or_else(PoisonError::into_inner) = w;
             }));
         }
         out
@@ -212,8 +237,11 @@ pub struct Proc {
     bfd: BfdSessions,
     /// Links on which LDP is ready.
     synced: BTreeSet<u32>,
+    /// Those on which it was, and until when that has to be confirmed.
+    unconfirmed: (BTreeSet<u32>, Ms),
     ted: Publisher,
     api: Option<Listener>,
+    api_at: Option<SocketAddr>,
     buf: Vec<u8>,
     /// Where to note that we may be back soon.
     file: PathBuf,
@@ -228,10 +256,36 @@ pub struct Proc {
     /// What the RIB knows of the grace period.
     limit: Option<Option<u32>>,
     started: Ms,
+    /// Not the successor of a process that works still.
+    works: bool,
+    /// Routes of other protocols that come before there are engines.
+    early: Vec<(VrfId, Vec<RedistributedRoute>)>,
+}
+
+/// For another process: what is not about one engine.
+#[derive(Serialize, Deserialize)]
+struct Common {
+    bfd_up: BTreeSet<SessionKey>,
+    /// About instances that are not there yet.
+    before: BTreeMap<String, Note>,
+    again: bool,
+    kept: bool,
+    started: Ms,
+}
+
+/// The same for each engine.
+#[derive(Serialize, Deserialize)]
+struct Swept(bool);
+
+/// With the socket.
+#[derive(Serialize, Deserialize)]
+struct Handed {
+    ifindex: u32,
+    origin: igp::sock::Origin,
 }
 
 /// About the graceful restart of an instance.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 struct Note {
     /// The grace period in seconds.
     period: u32,
@@ -288,11 +342,15 @@ impl Proc {
         let wanted = move |on| {
             let _ = h.post(move |p: &mut Proc, now| p.ted_wanted(on, now));
         };
-        let ted = if v3 { Publisher::new::<{ ted_api::OSPF6 }>(ctx.services(), wanted) } else { Publisher::new::<{ ted_api::OSPF }>(ctx.services(), wanted) };
+        let mut ted = if v3 { Publisher::later::<{ ted_api::OSPF6 }>(ctx.services(), wanted) } else { Publisher::later::<{ ted_api::OSPF }>(ctx.services(), wanted) };
+        let works = !ctx.takes_over();
+        if works {
+            ted.offer();
+        }
         Ok(Proc {
             v3, rib, handle, wall: 0, links: BTreeMap::new(), vrfs: BTreeMap::new(), confs: vec![], members: vec![],
-            subscribed: BTreeSet::new(), bfd: BfdSessions::default(), synced: BTreeSet::new(), ted, api: None, buf: vec![0; 65536],
-            before: read_notes(&file), file, noted: BTreeMap::new(), again: ctx.restarted(), kept: ctx.kept_forwarding(), limit: None, started: 0,
+            subscribed: BTreeSet::new(), bfd: BfdSessions::default(), synced: BTreeSet::new(), unconfirmed: Default::default(), ted, api: None, api_at: None, buf: vec![0; 65536],
+            before: if works { read_notes(&file) } else { BTreeMap::new() }, file, noted: BTreeMap::new(), again: ctx.restarted(), kept: ctx.kept_forwarding(), limit: None, started: 0, works, early: vec![],
         })
     }
 
@@ -301,6 +359,9 @@ impl Proc {
         if self.wall == 0 {
             self.wall = unix_ms() - now as i64;
             self.started = now;
+        }
+        if !self.works {
+            return self.subscribe(false);
         }
         let vrfs = &self.vrfs;
         let confs = &self.confs;
@@ -330,7 +391,7 @@ impl Proc {
                 Some(i) => i,
                 None => {
                     let mut e = Engine::new(self.v3, vrf.id, now, self.wall, unix_ms() as u64 ^ (c.instance as u64) << 40 ^ (vrf.id.0 as u64) << 20);
-                    e.ldp_ready = self.synced.clone();
+                    e.ldp_ready = &self.synced | &self.unconfirmed.0;
                     e.set_ted_wanted(self.ted.is_wanted());
                     e.set_auto_rid(vrf.router_id.map_or(0, u32::from));
                     self.resume(&name, &c, &mut e);
@@ -341,14 +402,14 @@ impl Proc {
             };
             let m = &mut self.members[at];
             m.e.now = now;
-            let before = m.e.redist_protos();
+            let before = m.e.conf.redist_protos();
             m.e.configure(c);
             for l in self.links.values() {
                 if l.vrf == m.e.vrf && !m.e.links.contains_key(&l.ifindex) {
                     m.e.set_link(l.clone());
                 }
             }
-            fresh |= !m.e.redist_protos().is_subset(&before);
+            fresh |= !m.e.conf.redist_protos().is_subset(&before);
         }
         self.subscribe(fresh);
         self.note();
@@ -364,12 +425,16 @@ impl Proc {
                 e => a.server.engine(e, false),
             }
         }
-        self.api_send();
+        self.api_send(now);
     }
 
     // ---- the OSPF API ----
 
-    fn api_open(&mut self, p: Pair) {
+    fn listen(&mut self) {
+        self.api = self.api_at.and_then(|a| Listener::new(a).inspect_err(|e| module_api::error!("OSPF API on {a}: {e}")).ok());
+    }
+
+    fn api_open(&mut self, p: Pair, now: Ms) {
         let Some(a) = &mut self.api else { return };
         match a.open(p) {
             Ok(()) => {
@@ -379,7 +444,7 @@ impl Proc {
             }
             Err(e) => module_api::warn!("OSPF API: {e}"),
         }
-        self.api_send();
+        self.api_send(now);
     }
 
     fn api_close(&mut self, id: u32) {
@@ -399,7 +464,7 @@ impl Proc {
         if a.is_listener(fd) {
             let h = self.handle.clone();
             a.accept(move |c| {
-                let _ = h.post(move |p: &mut Proc, _| p.api_open(c));
+                let _ = h.post(move |p: &mut Proc, now| p.api_open(c, now));
             });
             return true;
         }
@@ -423,12 +488,12 @@ impl Proc {
                 }
             }
         }
-        self.api_send();
+        self.api_send(now);
         true
     }
 
-    fn api_send(&mut self) {
-        for id in self.api.as_mut().map_or(vec![], |a| a.send()) {
+    fn api_send(&mut self, now: Ms) {
+        for id in self.api.as_mut().map_or(vec![], |a| a.send(now)) {
             module_api::warn!("OSPF API: a client does not read what we send");
             self.api_close(id);
         }
@@ -502,11 +567,16 @@ impl Proc {
     }
 
     fn subscribe(&mut self, again: bool) {
-        let want: BTreeSet<Proto> = self.members.iter().flat_map(|m| m.e.redist_protos()).collect();
+        let confs: Vec<&Conf> = if self.works { self.members.iter().map(|m| &m.e.conf).collect() } else { self.confs.iter().collect() };
+        let want: BTreeSet<Proto> = confs.into_iter().flat_map(|c| c.redist_protos()).collect();
         if want != self.subscribed || again && !want.is_empty() {
-            self.subscribed = want.clone();
-            let s = Subscription { interfaces: true, vrfs: true, redistribute: want.into_iter().collect(), ..Default::default() };
-            let _ = self.rib.subscribe(s);
+            let s = |redistribute| Subscription { interfaces: true, vrfs: true, redistribute, ..Default::default() };
+            // The RIB sends only what is new in the subscription.
+            if again && !self.subscribed.is_disjoint(&want) {
+                let _ = self.rib.subscribe(s(vec![]));
+            }
+            let _ = self.rib.subscribe(s(want.iter().copied().collect()));
+            self.subscribed = want;
         }
     }
 
@@ -593,7 +663,27 @@ impl Proc {
         });
     }
 
+    /// LDP has come or gone. `replaced`: another process has taken the place of the last one.
+    /// As that is no change, what is ready is so until the new one has had time to say it.
+    fn ldp_service(&mut self, replaced: bool, now: Ms) {
+        let old = std::mem::take(&mut self.synced);
+        if replaced {
+            self.unconfirmed.0.extend(old);
+            self.unconfirmed.1 = now + CONFIRM;
+        } else {
+            old.into_iter().for_each(|i| self.ldp_sync(i, false, now));
+            self.ldp_unconfirmed(now);
+        }
+    }
+
+    fn ldp_unconfirmed(&mut self, now: Ms) {
+        for i in std::mem::take(&mut self.unconfirmed.0) {
+            self.ldp_sync(i, false, now);
+        }
+    }
+
     fn ldp_sync(&mut self, ifindex: u32, up: bool, now: Ms) {
+        self.unconfirmed.0.remove(&ifindex);
         if up { self.synced.insert(ifindex) } else { self.synced.remove(&ifindex) };
         for m in &mut self.members {
             m.e.now = now;
@@ -606,6 +696,80 @@ impl Proc {
             m.e.now = now;
             if up { m.e.bfd_up(k.ifindex, k.peer) } else { m.e.bfd_down(k.ifindex, k.peer) }
         }
+    }
+
+    fn ldp_deadline(&self) -> Option<Ms> {
+        (!self.unconfirmed.0.is_empty()).then_some(self.unconfirmed.1)
+    }
+
+    /// Everything, for another process.
+    fn write(&self, to: &mut To) -> io::Result<()> {
+        to.put("common", &Common { bfd_up: self.bfd.up(), before: self.before.clone(), again: self.again, kept: self.kept, started: self.started })?;
+        for m in &self.members {
+            m.e.export(to)?;
+            to.put("swept", &Swept(m.swept))?;
+            for (ifindex, s) in &m.socks {
+                to.put_with("socket", &Handed { ifindex: *ifindex, origin: s.origin() }, &[s.as_fd()])?;
+            }
+        }
+        self.api.as_ref().map_or(Ok(()), |a| a.export(to))
+    }
+
+    fn read(&mut self, from: &mut In, now: Ms) -> io::Result<()> {
+        let odd = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
+        let mut common: Option<Common> = None;
+        let mut all: Vec<(Import, BTreeMap<u32, OspfSocket>, bool)> = vec![];
+        let mut api: Option<Listener> = None;
+        while let Some(mut r) = from.next()? {
+            match (r.kind(), all.last_mut(), &mut api) {
+                ("common", ..) => common = Some(r.get()?),
+                ("engine", ..) => all.push((Import::new(&r)?, BTreeMap::new(), false)),
+                ("api", ..) => api = Some(Listener::adopt(r)?),
+                ("api client", _, Some(a)) => a.adopt_client(r)?,
+                ("swept", Some(m), _) => m.2 = r.get::<Swept>()?.0,
+                ("socket", Some(m), _) => {
+                    let h: Handed = r.get()?;
+                    m.1.insert(h.ifindex, OspfSocket::from_fd(r.fd()?, h.origin));
+                }
+                (_, Some(m), _) => {
+                    if !m.0.read(&r)? {
+                        r.unknown()?;
+                    }
+                }
+                _ => r.unknown()?,
+            }
+        }
+        let common = common.ok_or_else(|| odd("not from OSPF".into()))?;
+        let mut members = vec![];
+        for (i, socks, swept) in all {
+            let h = &i.head;
+            let name = (h.instance, h.vrf.clone());
+            let c = self.confs.iter().find(|c| (c.instance, &c.vrf) == (name.0, &name.1)).ok_or_else(|| odd(format!("no configuration for instance {}", key(&name))))?;
+            let vrf = self.vrfs.get(&name.1).filter(|v| v.id.0 == h.vrf_id).ok_or_else(|| odd(format!("VRF {} is another one now", name.1)))?;
+            let around = Around {
+                links: self.links.iter().filter(|(_, l)| l.vrf == vrf.id).map(|(i, l)| (*i, l.clone())).collect(),
+                auto_rid: vrf.router_id.map_or(0, u32::from),
+                redist: self.early.iter().filter(|e| e.0 == vrf.id).flat_map(|e| e.1.iter().cloned()).collect(),
+                now, wall: self.wall, seed: unix_ms() as u64 ^ (name.0 as u64) << 40 ^ (h.vrf_id as u64) << 20,
+            };
+            members.push(Member { name, e: i.engine(c.clone(), around)?, socks, swept });
+        }
+        // From here on it works. Our BFD sessions must not be without a user when the old
+        // process ends.
+        self.early.clear();
+        self.bfd.adopt(common.bfd_up);
+        for m in &mut members {
+            let (bfd, rest) = std::mem::take(&mut m.e.out).into_iter().partition(|o| matches!(o, Out::Bfd { .. }));
+            m.e.out = bfd;
+            self.act(m);
+            m.e.out = rest;
+        }
+        (self.before, self.again, self.kept, self.started) = (common.before, common.again, common.kept, common.started);
+        (self.members, self.api) = (members, api);
+        // LDP may have told us more, or not yet everything.
+        self.unconfirmed = (self.members.iter().flat_map(|m| m.e.ldp_ready.clone()).collect(), now + CONFIRM);
+        std::mem::take(&mut self.synced).into_iter().for_each(|i| self.ldp_sync(i, true, now));
+        Ok(())
     }
 
     /// Close the sockets of interfaces that are no longer in use.
@@ -640,6 +804,9 @@ impl Proc {
 
 impl rt::Engine for Proc {
     fn tick(&mut self, now: Ms) {
+        if self.ldp_deadline().is_some_and(|d| d <= now) {
+            self.ldp_unconfirmed(now);
+        }
         for mut m in std::mem::take(&mut self.members) {
             if m.e.deadline().is_some_and(|d| d <= now) || !m.e.out.is_empty() {
                 m.e.tick(now);
@@ -647,7 +814,7 @@ impl rt::Engine for Proc {
             }
             self.members.push(m);
         }
-        self.api_send();
+        self.api_send(now);
         if self.members.iter().any(|m| m.swept) && self.members.iter().all(|m| m.swept || !m.e.timers.active(T::Sweep)) {
             self.members.iter_mut().for_each(|m| m.swept = false);
             let _ = self.rib.sweep();
@@ -655,7 +822,8 @@ impl rt::Engine for Proc {
     }
 
     fn deadline(&self) -> Option<Ms> {
-        self.members.iter().filter_map(|m| m.e.deadline()).min()
+        let api = self.api.as_ref().and_then(|a| a.deadline());
+        self.members.iter().filter_map(|m| m.e.deadline()).chain(api).chain(self.ldp_deadline()).min()
     }
 
     fn rib_event(&mut self, ev: RibEvent, now: Ms) {
@@ -701,6 +869,9 @@ impl rt::Engine for Proc {
                 for m in self.members.iter_mut().filter(|m| m.e.vrf == vrf) {
                     m.e.redistributed(routes.clone());
                 }
+                if !self.works {
+                    self.early.push((vrf, routes));
+                }
             }
             _ => {}
         }
@@ -743,5 +914,59 @@ impl rt::Engine for Proc {
         }
         // What is left tells our successor what to expect.
         let _ = write_notes(&self.file, &self.noted);
+    }
+
+    // ---- another process takes over ----
+
+    fn rib_client(&self) -> Option<&dyn RibClient> {
+        Some(&*self.rib)
+    }
+
+    fn export(&mut self, to: &mut To, now: Ms) -> Result<(), String> {
+        // So that nothing is left half done.
+        for _ in 0..10 {
+            if self.deadline().is_none_or(|d| d > now) {
+                break;
+            }
+            self.tick(now);
+        }
+        for m in &mut self.members {
+            m.e.now = now;
+        }
+        self.write(to).map_err(|e| e.to_string())
+    }
+
+    fn overlap(&mut self, now: Ms) {
+        for mut m in std::mem::take(&mut self.members) {
+            m.e.greet(now);
+            self.act(&mut m);
+            self.members.push(m);
+        }
+    }
+
+    fn overlap_deadline(&self) -> Option<Ms> {
+        self.members.iter().filter_map(|m| m.e.next_hello()).map(|h| h.1).min()
+    }
+
+    fn adopt(&mut self, from: &mut In, now: Ms) -> Result<(), String> {
+        self.read(from, now).map_err(|e| e.to_string())
+    }
+
+    fn go(&mut self, now: Ms) {
+        self.works = true;
+        for mut m in std::mem::take(&mut self.members) {
+            m.e.now = now;
+            self.act(&mut m);
+            self.members.push(m);
+        }
+        self.sync(now);
+        // If the old one had no engines.
+        for (vrf, routes) in std::mem::take(&mut self.early) {
+            self.rib_event(RibEvent::Redistribute { vrf, routes }, now);
+        }
+        self.ted.offer();
+        if self.api.is_none() {
+            self.listen();
+        }
     }
 }
