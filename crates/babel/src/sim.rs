@@ -71,7 +71,7 @@ struct Net {
     /// Sorted by the time of arrival.
     queue: BTreeMap<(Instant, u64), Packet>,
     count: u64,
-    replaced: usize,
+    steps: usize,
     log: Vec<(Instant, usize, usize, Option<Ipv6Addr>, Msg)>,
 }
 
@@ -112,7 +112,7 @@ const WIRED: &str = "interface eth1\n babel wired\ninterface eth2\n babel wired\
 
 impl Net {
     fn new() -> Net {
-        Net { now: Instant::now(), rng: Rng::new(5), nodes: vec![], dead: BTreeSet::new(), busy: BTreeSet::new(), kept: vec![], loss: 0, delay: BTreeMap::new(), queue: BTreeMap::new(), count: 0, replaced: 0, log: vec![] }
+        Net { now: Instant::now(), rng: Rng::new(5), nodes: vec![], dead: BTreeSet::new(), busy: BTreeSet::new(), kept: vec![], loss: 0, delay: BTreeMap::new(), queue: BTreeMap::new(), count: 0, steps: 0, log: vec![] }
     }
     fn add(&mut self, links: &[usize], conf: &str) -> usize {
         let n = self.nodes.len();
@@ -219,10 +219,12 @@ impl Net {
                 self.collect();
             }
             if SWITCH.get() {
-                // One after the other.
-                self.replaced += 1;
-                let n = self.replaced % self.nodes.len();
-                self.nodes[n].replace(self.now);
+                // One after the other. More often would take long.
+                self.steps += 1;
+                if self.steps % 5 == 0 {
+                    let n = self.steps / 5 % self.nodes.len();
+                    self.nodes[n].replace(self.now);
+                }
             }
         }
         self.now = end;

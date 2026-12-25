@@ -1,5 +1,6 @@
 //! Babel over real sockets, between ourselves and with the original FRR.
 
+use std::time::Duration;
 use testnet::*;
 
 const MODULES: &[&dyn module_api::Module] = &[&babel::MODULE];
@@ -162,4 +163,90 @@ fn two_ways_with_frr() {
     b.ip("link set eth0 up");
     // Likewise.
     eventually("the better way", 90, || via("10.0.3.2"));
+}
+
+/// New processes take over from old ones, or try to, and the neighbors and the kernel notice
+/// nothing.
+#[test]
+fn handover() {
+    if !available() || !has_ipv6() {
+        return;
+    }
+    let [a, b, c] = row();
+    let ha = Host::start(&a, MODULES, &conf(""));
+    let own = " redistribute ipv4 kernel\n redistribute ipv4 static\n";
+    let hb = Host::start(&b, MODULES, &format!("{}ip route 172.16.0.0/16 blackhole\n", conf(own)));
+    let hc = Host::start(&c, MODULES, &conf(""));
+    // No hello has been missed by anybody.
+    let all_heard = || [(&ha, 1), (&hb, 2), (&hc, 1)].iter().all(|(h, n)| h.show("show babel neighbor").matches(" reach ffff ").count() == *n);
+    eventually("routes", 20, || has_net(&a, 3) && has_net(&c, 1) && has(&a, "172.16.0.0/16") && all_heard());
+    // All but the age.
+    let routes = |h: &Host| h.show("show babel route").lines().map(|l| l.split_once(" age ").map_or(l.into(), |(x, y)| format!("{x} {}", y.split_once(' ').unwrap().1))).collect::<Vec<_>>();
+    let before = [&ha, &hb, &hc].map(routes);
+    let u = Unnoticed::start(&[&a, &b, &c], &[(&a, "-I 10.9.1.1 10.9.3.1"), (&a, "-I 2001:db8:1::1 2001:db8:3::1")]);
+    for _ in 0..3 {
+        hb.replace(&babel::MODULE);
+        assert_eq!(routes(&hb), before[1]);
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(all_heard());
+    }
+    // It takes many hellos; one fails, the other does not.
+    for r in [Err("no".to_string()), Ok(())] {
+        let done = hb.try_replace(&babel::MODULE, || {
+            std::thread::sleep(Duration::from_secs(4));
+            r.clone()
+        });
+        assert_eq!(done.map(drop), r);
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(all_heard(), "{}", ha.show("show babel neighbor"));
+        }
+    }
+    eprintln!("{} pings answered", u.end());
+    assert_eq!([&ha, &hb, &hc].map(routes), before);
+
+    // What changes just then is not lost, whoever tells it.
+    hb.try_replace(&babel::MODULE, || {
+        b.ip("addr add 10.9.9.1/24 dev eth1");
+        b.ip("route add 172.20.0.0/16 via 10.0.2.77");
+        c.ip("addr add 10.9.4.1/24 dev stub");
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(())
+    }).unwrap();
+    eventually("new routes", 3, || ["10.9.9.0/24", "172.20.0.0/16", "10.9.4.0/24"].iter().all(|p| has(&a, p)));
+    hb.try_replace(&babel::MODULE, || {
+        b.ip("addr del 10.9.9.1/24 dev eth1");
+        b.ip("route del 172.20.0.0/16");
+        c.ip("link set stub down");
+        Ok(())
+    }).unwrap();
+    eventually("no routes", 3, || !["10.9.9.0/24", "172.20.0.0/16", "10.9.3.0/24", "10.9.4.0/24"].iter().any(|p| has(&a, p)));
+    assert!(has(&a, "172.16.0.0/16") && all_heard());
+    // The last one says goodbye, as the first would have.
+    drop(hb);
+    eventually("goodbye", 2, || !has(&a, "172.16.0.0/16"));
+}
+
+/// After a crash the routes stay until the neighbors have told them again. Others go.
+#[test]
+fn after_a_crash() {
+    if !available() || !has_ipv6() {
+        return;
+    }
+    let [a, b, c] = row();
+    let _c = Host::start(&c, MODULES, &conf(""));
+    let h = Host::start(&b, MODULES, "");
+    h.crashed(rib_api::Proto::Babel, 100, &b, &[("10.9.3.0/24", "10.0.2.3", "eth1"), ("10.9.5.0/24", "10.0.2.3", "eth1")]);
+    eventually("old routes", 3, || has(&b, "10.9.3.0/24") && has(&b, "10.9.5.0/24"));
+    c.ip("route add 10.0.1.0/24 via 10.0.2.2");
+    a.ip("route add 10.9.3.0/24 via 10.0.1.2");
+    let u = Unnoticed::start(&[], &[(&a, "-I 10.0.1.1 10.9.3.1")]);
+    h.conf(&conf(""));
+    std::thread::sleep(Duration::from_secs(50));
+    assert!(has(&b, "10.9.5.0/24"));
+    // One that takes over goes on with it.
+    h.replace(&babel::MODULE);
+    eventually("no old route", 15, || !has(&b, "10.9.5.0/24"));
+    assert!(has(&b, "10.9.3.0/24"));
+    u.end();
 }

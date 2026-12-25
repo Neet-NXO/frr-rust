@@ -30,14 +30,23 @@ struct Node {
     joined: BTreeSet<u32>,
 }
 
+fn state(e: &Engine) -> Vec<u8> {
+    rmp_serde::to_vec_named(e).unwrap()
+}
+
 impl Node {
-    /// Let a new engine take over. Nobody notices.
-    fn replace(&mut self, now: Instant) {
-        let state = |e: &Engine| rmp_serde::to_vec_named(e).unwrap();
-        let before = state(&self.e);
-        let mut e: Engine = rmp_serde::from_slice(&before).unwrap();
+    /// One that goes on with what another one was.
+    fn successor(&self, of: &[u8]) -> Engine {
+        let mut e: Engine = rmp_serde::from_slice(of).unwrap();
         e.rng = self.e.rng.clone();
         e.adopt(&self.conf, &self.filters, &self.ifaces, &self.ifs, &self.joined);
+        assert!(state(&e) == of && e.out.is_empty());
+        e
+    }
+    /// Let a new engine take over. Nobody notices.
+    fn replace(&mut self, now: Instant) {
+        let before = state(&self.e);
+        let mut e = self.successor(&before);
         assert_eq!(e.deadline(), self.e.deadline());
         // What it finds out later is the same.
         e.configure(&self.conf, &self.filters, &self.ifaces, &self.ifs, now);
@@ -53,6 +62,9 @@ struct Net {
     cut: BTreeSet<usize>,
     /// Routers that neither receive nor do anything.
     dead: BTreeSet<usize>,
+    /// Those that are being replaced, and what they get only afterwards.
+    busy: BTreeSet<usize>,
+    kept: Vec<(usize, u32, Ipv4Addr, bool, Vec<u8>)>,
     /// Percentage of packets that get lost.
     loss: u64,
     /// Check at each step that packets go nowhere in circles.
@@ -97,7 +109,7 @@ const BASIC: &str = "router eigrp 1\n network 10.0.0.0/8\n";
 
 impl Net {
     fn new() -> Net {
-        Net { now: Instant::now(), rng: Rng::new(7), nodes: vec![], cut: BTreeSet::new(), dead: BTreeSet::new(), loss: 0, check: true, log: vec![], replaced: 0 }
+        Net { now: Instant::now(), rng: Rng::new(7), nodes: vec![], cut: BTreeSet::new(), dead: BTreeSet::new(), busy: BTreeSet::new(), kept: vec![], loss: 0, check: true, log: vec![], replaced: 0 }
     }
     fn add(&mut self, links: &[usize], conf: &str) -> usize {
         let n = self.nodes.len();
@@ -179,7 +191,11 @@ impl Net {
                 let Some(i) = node.links.iter().find(|l| *l.1 == link).map(|l| *l.0) else { continue };
                 let mine = node.ifaces.ifs[&i].addrs.iter().any(|a| Some(a.addr) == to.map(IpAddr::V4));
                 if node.ifaces.ifs[&i].oper_up && (mine || (to.is_none() && node.joined.contains(&i))) {
-                    node.e.receive(src, i, to.is_none(), &data, self.now);
+                    if self.busy.contains(&n) {
+                        self.kept.push((n, i, src, to.is_none(), data.clone()));
+                    } else {
+                        node.e.receive(src, i, to.is_none(), &data, self.now);
+                    }
                 }
             }
         }
@@ -191,11 +207,15 @@ impl Net {
         }
         let end = self.now + d;
         loop {
-            let next = (0..self.nodes.len()).filter(|n| !self.dead.contains(n)).filter_map(|n| Some((self.nodes[n].e.deadline()?, n))).min();
+            let next = (0..self.nodes.len()).filter(|n| !self.dead.contains(n)).filter_map(|n| Some((if self.busy.contains(&n) { self.nodes[n].e.next_hello()? } else { self.nodes[n].e.deadline()? }, n))).min();
             let Some((t, n)) = next.filter(|n| n.0 <= end) else { break };
             self.now = self.now.max(t);
             let now = self.now;
-            self.nodes[n].e.tick(now);
+            if self.busy.contains(&n) {
+                self.nodes[n].e.hellos(now);
+            } else {
+                self.nodes[n].e.tick(now);
+            }
             self.settle();
         }
         self.now = self.now.max(end);
@@ -847,4 +867,46 @@ fn everything_again_with_new_engines() {
     SWITCH.set(true);
     let all: [fn(); 16] = [a_line, neighbors_go, feasible_successor, diffusing_computation, random_changes, stuck_in_active, shared_network, many_routes, redistribution_follows_the_configuration, filters, summary, who_becomes_a_neighbor, configuration_changes, clear, nonsense, mib];
     all.iter().for_each(|f| f());
+}
+
+/// While a new one begins, the old one only sends hellos, and the new one gets everything else
+/// later, even much later. Or it does not get there, and the old one goes on.
+#[test]
+fn it_takes_long() {
+    for ms in [0, 1, 700, 4000, 9000, 25000] {
+        for fails in [false, true] {
+            let mut t = Net::new();
+            t.add(&[1, 100], &format!("{BASIC} redistribute static\n"));
+            t.add(&[1, 2], BASIC);
+            t.add(&[2, 101], BASIC);
+            t.run(secs(20));
+            t.settled();
+            let since = |t: &Net| t.nodes.iter().flat_map(|n| n.e.neighbors.values().map(|n| n.since)).collect::<Vec<_>>();
+            let before = since(&t);
+            t.log.clear();
+            let old = state(&t.nodes[1].e);
+            t.busy.insert(1);
+            // It is told of a new route, and asked about one that is gone.
+            let a = RouteAttrs::new(NextHopGroup::new(vec![NextHop::interface(1)], false), 1);
+            let now = t.now;
+            t.nodes[0].e.redistributed(pfx("20.0.0.0/8"), Proto::Static, Some(&a), now);
+            t.nodes[0].e.done(now);
+            t.change(2, 2, BASIC, |i| i.oper_up = false);
+            t.run(Duration::from_millis(ms));
+            assert!(t.nodes[1].fib.contains_key(&pfx("10.0.101.0/24")) && !t.nodes[2].fib.contains_key(&pfx("20.0.0.0/8")));
+            t.busy.clear();
+            if !fails {
+                t.nodes[1].e = t.nodes[1].successor(&old);
+            }
+            for (n, i, src, multicast, data) in std::mem::take(&mut t.kept) {
+                t.nodes[n].e.receive(src, i, multicast, &data, t.now);
+            }
+            t.settle();
+            t.run(secs(30));
+            t.settled();
+            assert!(!t.nodes.iter().any(|n| n.fib.contains_key(&pfx("10.0.101.0/24"))) && t.nodes[2].fib.contains_key(&pfx("20.0.0.0/8")));
+            assert_eq!(since(&t), before, "{ms} {fails}");
+            assert_eq!(t.count(|p| p.flags & flag::INIT != 0 || !p.hello.terminated.is_empty()), 0);
+        }
+    }
 }
