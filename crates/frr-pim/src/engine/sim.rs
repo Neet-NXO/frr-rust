@@ -210,10 +210,11 @@ struct Pause {
     later: Vec<(Sock, Event)>,
 }
 
-/// In the order in which they are read, one to its end before the next: the kernel's one, with
-/// IGMP, and that of PIM.
+/// In the order in which they are read, one to its end before the next: what the RIB has said, the
+/// kernel's socket, with IGMP, and that of PIM.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Sock {
+    Rib,
     Kernel,
     Pim,
     Other,
@@ -612,11 +613,11 @@ impl Net {
     fn reroute(&mut self) {
         for r in 0..self.r.len() {
             let t: Vec<IpAddr> = self.r[r].k.borrow().tracked.iter().copied().collect();
-            for a in t {
-                let x = self.route(r, a);
-                self.r[r].e.route(a, x);
-            }
-            self.r[r].e.settle();
+            let l: Vec<(IpAddr, Route)> = t.into_iter().map(|a| (a, self.route(r, a))).collect();
+            self.tell(r, Sock::Rib, move |e| {
+                l.into_iter().for_each(|(a, x)| e.route(a, x));
+                e.settle();
+            });
         }
     }
     /// Shown only when a test fails.
@@ -1756,7 +1757,6 @@ fn dense_mode_on_a_lan() {
     smooth(&l[5..], 4);
 }
 
-/// Packets go round a ring in both directions.
 /// A router prunes a new source before another one on the link has been told the way to it,
 /// perhaps as that one makes a pause.
 #[test]
@@ -1773,6 +1773,58 @@ fn dense_mode_with_a_quick_prune() {
     }
 }
 
+/// A link that has been down for some minutes: a router prunes what it knows from the time before,
+/// then has a member.
+#[test]
+fn dense_mode_after_an_outage() {
+    for (keep_alive, secs) in [(210, 150), (210, 180), (210, 200), (210, 220), (31, 0)] {
+        let mut n = Net::new(LINE, |e| {
+            dense(e);
+            e.conf.keep_alive = keep_alive;
+        });
+        n.run(10_000);
+        let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+        n.stream(1, s, g, 100);
+        n.set_link(3, false);
+        n.stream(1, s, g, secs);
+        n.set_link(3, true);
+        n.stream(1, s, g, 100);
+        n.members(4, g, Member::Include);
+        n.stream(1, s, g, 10)[1..].iter().for_each(|x| expect(x, &[2, 3, 4]));
+    }
+}
+
+/// A router has its first member at a time when there is no way to the source.
+#[test]
+fn dense_mode_without_a_route() {
+    let mut n = Net::new(LINE, dense);
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.stream(1, s, g, 10);
+    n.r[2].e.route(s, Route::default());
+    n.members(4, g, Member::Include);
+    n.stream(1, s, g, 2);
+    let back = n.route(2, s);
+    n.r[2].e.route(s, back);
+    n.r[2].e.settle();
+    n.stream(1, s, g, 10)[1..].iter().for_each(|x| expect(x, &[2, 3, 4]));
+}
+
+/// A router has a member, but knows nothing of a source that was pruned some time ago: by itself, or by
+/// another one on the link.
+#[test]
+fn dense_mode_with_a_forgotten_source() {
+    let mut n = Net::new(&[&[1, 2], &[2, 3], &[2, 4]], dense);
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.stream(1, s, g, 20);
+    n.r[1].e.clear();
+    n.members(3, g, Member::Include);
+    // The next State Refresh tells it.
+    n.stream(1, s, g, 100)[70..].iter().for_each(|x| expect(x, &[2, 3]));
+}
+
+/// Packets go round a ring in both directions.
 #[test]
 fn dense_mode_in_a_ring() {
     ring(false);

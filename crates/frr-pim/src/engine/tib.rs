@@ -848,7 +848,7 @@ impl Engine {
             x.kat = now + life;
             self.touch(s, g);
         } else if x.idle != 0 {
-            x.idle = now + life;
+            x.idle = x.idle.max(now + life);
         }
         if dense {
             self.dense_active(s, g);
