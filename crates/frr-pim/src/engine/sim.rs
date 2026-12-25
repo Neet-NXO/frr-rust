@@ -158,6 +158,17 @@ struct Router {
     ifs: Vec<Link>,
 }
 
+impl Router {
+    /// The engine of another process, which has got this. It asks the RIB and BFD again.
+    fn heir(&self, state: &[u8], k: &Kernel) -> (Engine, Rc<RefCell<Kernel>>) {
+        let k = Rc::new(RefCell::new(Kernel { tracked: HashSet::new(), paths: BTreeMap::new(), ..k.clone() }));
+        let mut e = Engine::new(self.e.v6, 1, Box::new(Hands(k.clone())), Box::new(NoFilters));
+        (e.conf, e.if_conf, e.rng) = (self.e.conf.clone(), self.e.if_conf.clone(), self.e.rng.clone());
+        read(state, &mut e);
+        (e, k)
+    }
+}
+
 /// Routers `0..n`, links `1..`. The interface of a router on link `l` has
 /// ifindex `l` and address 10.0.l.(router+1); its loopback is 1.1.1.(router+1).
 pub struct Net {
@@ -177,6 +188,8 @@ thread_local! {
     static SWAP: Cell<Option<usize>> = const { Cell::new(None) };
     /// What has been sent since a [`Net`] was made: when, by whom, and what.
     static SENT: RefCell<Vec<(Ms, usize, SendTo, Vec<u8>)>> = const { RefCell::new(vec![]) };
+    /// The most that an engine has written for its successor.
+    static SAMPLE: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
 }
 
 const LO: u32 = 1000;
@@ -420,31 +433,24 @@ impl Net {
         let x = &mut self.r[r];
         let state = written(&mut x.e);
         let old = x.k.take();
-        // The new one asks the RIB and BFD again.
-        let heir = || {
-            let k = Rc::new(RefCell::new(Kernel { tracked: HashSet::new(), paths: BTreeMap::new(), ..old.clone() }));
-            let mut e = Engine::new(x.e.v6, 1, Box::new(Hands(k.clone())), Box::new(NoFilters));
-            (e.conf, e.if_conf, e.rng) = (x.e.conf.clone(), x.e.if_conf.clone(), x.e.rng.clone());
-            read(&state, &mut e);
-            (e, k)
-        };
         let same = |k: &Kernel| {
             let mfc = |k: &Kernel| k.mfc.iter().map(|(a, m)| (*a, m.iif, m.oifs)).collect::<Vec<_>>();
             assert!((&k.vifs, mfc(k), &k.joined, &k.listening) == (&old.vifs, mfc(&old), &old.joined, &old.listening));
             assert_eq!((k.sent.len(), k.wires.len(), k.mlag.len()), (old.sent.len(), old.wires.len(), old.mlag.len()));
             assert_eq!((&k.tracked, &k.paths), (&old.tracked, &old.paths));
         };
-        let (mut e, k) = heir();
+        let (mut e, k) = x.heir(&state, &old);
         same(&k.borrow());
         assert_eq!((e.dr_set, e.pim_set, e.dense_set, &e.mrib_gateways), (x.e.dr_set, x.e.pim_set, x.e.dense_set, &x.e.mrib_gateways));
         assert_eq!((e.mlag.shared, e.mlag.term), (x.e.mlag.shared, x.e.mlag.term));
         assert!(written(&mut e) == state, "not all of the state has been taken over");
         k.borrow_mut().news.clone_from(&old.news);
         // If it computes everything again nothing is to be done.
-        let (mut e2, k2) = heir();
+        let (mut e2, k2) = x.heir(&state, &old);
         e2.recheck();
         same(&k2.borrow());
         (x.e, x.k) = (e, k);
+        SAMPLE.with_borrow_mut(|s| if s.len() < state.len() { *s = state });
     }
 
     /// A host sends one packet. Returns how often it was forwarded to each link.
@@ -545,7 +551,10 @@ fn smooth(got: &[BTreeMap<usize, u32>], l: usize) {
 mod new_processes {
     use super::*;
 
-    fn check(test: fn(), every: usize) {
+    /// What releases have written in some of these tests.
+    const SAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/engine/samples");
+
+    fn check(name: &str, test: fn(), every: usize) {
         test();
         let before = SENT.take();
         SWAP.set(Some(every));
@@ -555,16 +564,102 @@ mod new_processes {
         if let Some(i) = (0..now.len().max(before.len())).find(|i| shown(now.get(*i)) != shown(before.get(*i))) {
             panic!("message {i} was {} and is now {}", shown(before.get(i)), shown(now.get(i)));
         }
+        if std::env::var_os("SAMPLES").is_some_and(|l| l.to_string_lossy().split(' ').any(|n| n == name)) {
+            std::fs::write(format!("{SAMPLES}/{name}"), SAMPLE.take()).unwrap();
+        }
     }
+
+    /// All of it can be read, and no field has another name. To add some of the tests below:
+    /// `SAMPLES="bootstrap churn"` in the environment.
+    #[test]
+    fn samples_of_releases() {
+        // Short strings of letters are mostly names of fields.
+        let names = |b: &[u8]| -> BTreeSet<String> {
+            let at = |i: usize| b.get(i + 1..).filter(|_| (0xa2..0xc0).contains(&b[i])).and_then(|x| x.get(..b[i] as usize & 31));
+            let text = |x: &[u8]| Some(String::from_utf8(x.into()).ok()?).filter(|s| s.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
+            (0..b.len()).filter_map(|i| text(at(i)?)).collect()
+        };
+        let mut seen = 0;
+        for f in std::fs::read_dir(SAMPLES).unwrap() {
+            let old = std::fs::read(f.unwrap().path()).unwrap();
+            let mut e = Engine::new(false, 1, Box::new(Hands(Rc::default())), Box::new(NoFilters));
+            read(&old, &mut e);
+            let (old, new) = (names(&old), names(&written(&mut e)));
+            assert!(old.is_subset(&new), "fields that are no more: {:?}", old.difference(&new).collect::<Vec<_>>());
+            seen += old.len();
+        }
+        assert!(seen > 100);
+    }
+
     macro_rules! tests {
-        ($every:literal: $($t:ident)*) => { $(#[test] fn $t() { check(super::$t, $every) })* };
+        ($every:literal: $($t:ident)*) => { $(#[test] fn $t() { check(stringify!($t), super::$t, $every) })* };
     }
     tests!(1: neighbors_and_dr sparse_mode_with_rp_in_every_place source_before_member stay_on_the_rp_tree ssm assert_on_a_lan
-        prune_is_overridden reroute_and_neighbor_loss exclude_a_source igmp_v2_and_queriers igmp_v3_sources igmp_configuration
-        bootstrap bootstrap_for_a_late_router auto_rp embedded_rp msdp_between_domains msdp_mesh_group dense_mode
+        prune_is_overridden prune_from_the_rp_tree_is_overridden
+        reroute_and_neighbor_loss exclude_a_source igmp_v2_and_queriers igmp_v3_sources igmp_configuration
+        bootstrap bootstrap_for_a_late_router auto_rp msdp_between_domains msdp_mesh_group dense_mode
         dense_mode_on_a_lan dense_mode_in_a_ring static_entries routes_for_multicast_only traceroute vxlan_tunnels
         clear_commands mlag_pair mlag_shared_vxlan_endpoint static_routes_with_bfd msdp_rpf_rules);
     tests!(100: many_joins_share_packets churn msdp_many_sources);
+}
+
+/// A hand-over takes longer than neighbors and their Joins last, or fails after that time. What
+/// they have sent meanwhile is read before a timer runs out.
+#[test]
+fn a_long_pause() {
+    for fails in [true, false] {
+        let mut n = Net::new(LINE, |e| {
+            rp(1)(e);
+            e.if_conf.values_mut().for_each(|c| (c.hello, c.hold, c.join_prune) = (1, Some(3), Some(2)));
+            e.links.keys().copied().collect::<Vec<_>>().into_iter().for_each(|i| e.sync_vif(i));
+        });
+        n.run(10_000);
+        let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+        n.members(4, g, Member::Include);
+        n.stream(1, s, g, 10);
+        let state = written(&mut n.r[1].e);
+        let mut waits = vec![];
+        for _ in 0..20 {
+            n.now += 1000;
+            for r in [0, 2] {
+                // They wait, too: the pause is not that long.
+                n.r[r].e.vifs.iter_mut().flatten().flat_map(|x| x.neighbors.values_mut()).for_each(|x| x.expires += 1000);
+                n.r[r].k.borrow_mut().now = n.now;
+                n.r[r].e.advance(n.now);
+                waits.append(&mut n.r[r].k.borrow_mut().sent);
+            }
+            // As for a command.
+            n.r[1].e.advance(n.now);
+        }
+        assert!(waits.len() > 40 && n.r[1].k.borrow().sent.is_empty());
+        if !fails {
+            let k = n.r[1].k.take();
+            (n.r[1].e, n.r[1].k) = n.r[1].heir(&state, &k);
+            n.r[1].k.borrow_mut().news.clear();
+        }
+        let e = &mut n.r[1].e;
+        e.advance(n.now);
+        assert_eq!(e.deadline(), Some(n.now), "it is to go on soon");
+        waits.iter().for_each(|(to, data)| e.pim_packet(to.ifindex, to.src, to.dst, data));
+        e.hold = false;
+        n.stream(1, s, g, 10).iter().for_each(|x| expect(x, &[2, 3, 4]));
+        assert!(n.r.iter().flat_map(|r| r.e.vifs.iter().flatten()).flat_map(|x| x.neighbors.values()).all(|x| x.since < 5000));
+    }
+}
+
+/// The kernel names the addresses of an interface in another order.
+#[test]
+fn addresses_in_another_order() {
+    let mut n = Net::new(&[&[1], &[1]], |_| ());
+    let mut l = n.r[0].ifs[0].clone();
+    l.addrs.push((ip("10.0.1.77"), 24, None));
+    n.r[0].e.link(l.clone());
+    n.run(10_000);
+    let before = SENT.with_borrow(Vec::len);
+    l.addrs.reverse();
+    n.r[0].e.link(l);
+    n.run(100);
+    assert!(SENT.with_borrow(Vec::len) == before && n.r[0].e.vif_by_index(1).unwrap().addr == Net::addr(1, 0));
 }
 
 #[test]
@@ -724,6 +819,29 @@ fn prune_is_overridden() {
     n.member(2, 4, Some(s), g, Member::None);
     n.run(4000);
     expect(&n.data(1, s, g), &[]);
+}
+
+/// The same for a source on the RP tree. Something else about the entry changes before the Join
+/// is due.
+#[test]
+fn prune_from_the_rp_tree_is_overridden() {
+    let mut n = Net::new(&[&[1, 2], &[2, 3], &[2, 4]], |e| {
+        rp(0)(e);
+        e.conf.spt = Spt::Never;
+    });
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.members(3, g, Member::Include);
+    n.members(4, g, Member::Include);
+    n.run(100);
+    n.stream(1, s, g, 5).iter().for_each(|x| expect(x, &[2, 3, 4]));
+    let e = &mut n.r[2].e;
+    let v = e.vif_by_index(2).unwrap().vif;
+    e.send_rpt((v, Net::addr(2, 0)), s, g, false);
+    e.settle();
+    n.run(1);
+    n.r[1].e.recheck();
+    n.stream(1, s, g, 10).iter().for_each(|x| expect(x, &[2, 3, 4]));
 }
 
 #[test]
@@ -1009,6 +1127,7 @@ fn auto_rp() {
     n.r[1].e.autorp_changed();
     n.run(400_000);
     assert_eq!(n.rps("239.2.1.1"), [Some(Net::addr(LO, 0)); 3]);
+    assert!(n.r.iter().all(|r| r.e.heap.len() < 20), "timers that nobody needs");
 }
 
 #[test]
@@ -1526,6 +1645,11 @@ fn mlag_pair() {
     set(&mut n, None, None);
     assert_eq!(on(&mut n), 1);
     assert!(n.r.iter().all(|r| r.e.mlag.told.is_empty() && r.e.mlag.peers.is_empty()));
+    // Only one of them has heard of it so far: it says that its entries do not count.
+    set(&mut n, told(Role::Primary, true, true), told(Role::Secondary, true, true));
+    assert_eq!(n.r[1].e.mlag.peers.len(), 2);
+    set(&mut n, None, told(Role::Secondary, true, true));
+    assert!(n.r[1].e.mlag.peers.is_empty());
     set(&mut n, told(Role::Primary, true, true), told(Role::Secondary, true, true));
     assert_eq!(on(&mut n), 0);
     n.members(1, g, Member::None);

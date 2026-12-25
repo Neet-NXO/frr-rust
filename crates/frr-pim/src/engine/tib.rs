@@ -636,7 +636,9 @@ impl Engine {
             let v = rp_rpf.vif?;
             Some((v, x.e.assert_winner(Some(v)).or(star_up.map(|u| u.1))?))
         });
-        x.rpt_at = 0;
+        if prune || !star.e.joined {
+            x.rpt_at = 0;
+        }
         let (all, star_mute) = (x.olist | x.olist_rpt, star.mute);
         let gone = x.is_empty();
         if gone {

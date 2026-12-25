@@ -771,3 +771,44 @@ impl Io for IoRef {
         k.shared.mlag.borrow_mut().send(&k.vrf_name, source, group, entry);
     }
 }
+
+/// What the first event about a session says to somebody who has known it before.
+#[test]
+fn bfd_sessions_from_before() {
+    use bfd_api::{mock::MockBfd, Bfd};
+    let bfd = MockBfd::new();
+    let events = Arc::new(std::sync::Mutex::new(vec![]));
+    let connect = || {
+        let e = events.clone();
+        Some(bfd.connect("pim", Box::new(move |x| e.lock().unwrap().push(x))).unwrap())
+    };
+    let key = |n: u8| SessionKey { peer: Ipv4Addr::new(10, 0, 0, n).into(), local: None, vrf: VrfId::DEFAULT, ifindex: 1, multihop: false };
+    let failed = |l: &mut BfdLink| events.lock().unwrap().drain(..).map(|e| (e.key, e.state, l.event(&e))).collect::<Vec<_>>();
+    let mut old = BfdLink::default();
+    old.connect(connect());
+    (1..=3).for_each(|n| old.set(false, key(n), Some(SessionParams::default())));
+    bfd.set(key(1).peer, SessionState::Up);
+    bfd.set(key(2).peer, SessionState::Up);
+    assert!(failed(&mut old).iter().all(|x| !x.2) && old.up.len() == 2);
+
+    // The second one fails while nobody listens. The third was never up.
+    let mut new = BfdLink::default();
+    new.connect(connect());
+    new.adopt(old.up.clone());
+    bfd.set(key(2).peer, SessionState::Down);
+    events.lock().unwrap().clear();
+    (1..=3).for_each(|n| new.set(false, key(n), Some(SessionParams::default())));
+    drop(old);
+    let mut first = failed(&mut new);
+    first.sort_by_key(|x| x.0.peer);
+    assert_eq!(first, [(key(1), SessionState::Up, false), (key(2), SessionState::Down, true), (key(3), SessionState::Down, false)]);
+    // BFD gets a successor, with the same sessions.
+    new.connect(connect());
+    assert!(failed(&mut new).iter().all(|x| !x.2) && new.up == [key(1)].into());
+    // BFD ends, and begins anew: that says nothing about the neighbors.
+    bfd.set(key(1).peer, SessionState::Down);
+    events.lock().unwrap().clear();
+    new.connect(None);
+    new.connect(connect());
+    assert!(failed(&mut new).iter().all(|x| !x.2) && new.up.is_empty());
+}
