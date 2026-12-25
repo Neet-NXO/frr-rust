@@ -38,6 +38,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// Descriptors that one record can have.
@@ -327,9 +328,14 @@ pub mod time {
     use super::*;
     use serde::{Deserialize, Deserializer, Serializer};
 
+    /// The same moment on both, always the same one: so reading what has been written gives
+    /// exactly that again within a process.
     fn now() -> (Instant, Duration) {
-        let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-        (Instant::now(), Duration::new(t.tv_sec as u64, t.tv_nsec as u32))
+        static NOW: OnceLock<(Instant, Duration)> = OnceLock::new();
+        *NOW.get_or_init(|| {
+            let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+            (Instant::now(), Duration::new(t.tv_sec as u64, t.tv_nsec as u32))
+        })
     }
     pub fn to_duration(t: Instant) -> Duration {
         let (i, d) = now();
@@ -457,9 +463,7 @@ mod tests {
         assert_eq!(i.format(), 3);
         let r = i.next().unwrap().unwrap();
         let v: Old = r.get().unwrap();
-        let near = |a: Instant, b: Instant| (if a > b { a - b } else { b - a }) < Duration::from_millis(100);
-        assert!(near(v.at, old.at) && near(v.soon.unwrap(), old.soon.unwrap()));
-        assert_eq!(Old { at, soon: old.soon, ..v }, old);
+        assert_eq!(v, old);
         // Another version, which knows other fields.
         let v: New = r.get().unwrap();
         assert_eq!((v.name.as_str(), v.fresh, v.kinds.len()), ("x", None, 3));

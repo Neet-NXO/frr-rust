@@ -3,6 +3,7 @@
 
 use proto_rt::wire::{Malformed, Parse, Rd, Wr};
 use rib_api::Prefix;
+use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const PORT: u16 = 646;
@@ -143,7 +144,7 @@ pub struct Hello {
     pub cisco: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Capabilities {
     pub dynamic: bool,
     pub typed_wildcard: bool,
@@ -170,7 +171,7 @@ pub struct Init {
     pub caps: Capabilities,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PwFec {
     pub ty: u16,
     pub control_word: bool,

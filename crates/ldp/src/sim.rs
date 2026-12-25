@@ -6,8 +6,10 @@ use crate::packet::{self, LabelOp};
 use filter::Filters;
 use ldp_api::{RemoteLabels, Tunnel};
 use module_api::config::parse;
+use module_api::handover;
 use rib_api::*;
-use std::collections::{BTreeMap, VecDeque};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -29,6 +31,12 @@ struct Net {
     nodes: Vec<Node>,
     cut: Vec<usize>,
     sent: usize,
+}
+
+thread_local! {
+    /// Whether another process goes on for each router after each step, and in the middle of
+    /// what it receives.
+    static REPLACE: Cell<bool> = const { Cell::new(false) };
 }
 
 fn ip(s: &str) -> IpAddr {
@@ -163,7 +171,9 @@ impl Net {
     /// Do what a router wants done. Everything arrives at once and in order.
     fn collect(&mut self, first: usize) {
         let mut todo = VecDeque::from([first]);
+        let mut changed = BTreeSet::new();
         while let Some(i) = todo.pop_front() {
+            changed.insert(i);
             for o in std::mem::take(&mut self.nodes[i].ldp.out) {
                 self.act(i, o, &mut todo);
             }
@@ -171,6 +181,26 @@ impl Net {
                 todo.push_back(i);
             }
         }
+        if REPLACE.get() {
+            changed.into_iter().for_each(|i| self.replace(i));
+        }
+    }
+
+    /// Another process that has heard the same from the RIB, but nothing else, goes on in
+    /// the place of a router. It does so without a word to anybody.
+    fn replace(&mut self, i: usize) {
+        let now = self.now;
+        let old = &mut self.nodes[i].ldp;
+        let out = std::mem::take(&mut old.out);
+        old.flush(now);
+        assert_eq!(old.out, []);
+        let (mut new, own) = successor(old);
+        same(old, &mut new, "after it was read");
+        new.go(own, now);
+        assert_eq!(new.out, []);
+        same(old, &mut new, "after it has begun to work");
+        new.out = out;
+        *old = new;
     }
 
     fn act(&mut self, i: usize, o: Out, todo: &mut VecDeque<usize>) {
@@ -252,8 +282,11 @@ impl Net {
                 self.sent += 1;
                 if let Some(Some((j, c))) = self.nodes[i].peers.get(&conn).copied() {
                     // In pieces, as TCP may deliver it.
-                    for d in data.chunks(700) {
+                    for d in data.chunks(if REPLACE.get() { 33 } else { 700 }) {
                         self.nodes[j].ldp.received(c, d, now);
+                        if REPLACE.get() {
+                            self.replace(j);
+                        }
                     }
                     todo.push_back(j);
                 }
@@ -344,6 +377,55 @@ impl Net {
             label = l;
         }
         path
+    }
+}
+
+/// The engine of the process that takes the place of another one, before it goes on, and what
+/// it has heard from the RIB itself.
+fn successor(old: &Ldp) -> (Ldp, Ldp) {
+    let (mut out, input) = handover::pair(1).unwrap();
+    let (mut new, labels) = std::thread::scope(|s| {
+        s.spawn(|| {
+            out.put("ldp", old).unwrap();
+            old.bindings().iter().for_each(|b| out.put("label", &b).unwrap());
+            out.finish().unwrap();
+        });
+        let mut i = input().unwrap();
+        let new: Ldp = i.next().unwrap().unwrap().get().unwrap();
+        let labels = std::iter::from_fn(|| Some(i.next().unwrap()?.get().unwrap()));
+        (new, labels.collect::<BTreeMap<Prefix, _>>())
+    });
+    new.lib.map = labels;
+    let mut own = Ldp::default();
+    (own.ifaces, own.auto_id) = (old.ifaces.clone(), old.auto_id);
+    for (p, r) in old.bindings().iter().filter_map(|(p, b)| Some((p, b.route.as_ref()?))) {
+        let hops = r.hops.iter().map(|h| NextHop { ifindex: h.1, ..NextHop::gateway(h.0) });
+        let a = RouteAttrs::new(NextHopGroup::new(hops.collect(), false), 110);
+        own.route(*p, r.proto, Some(&a), Instant::now());
+    }
+    assert_eq!(own.out, []);
+    (new.conf, new.filters) = (old.conf.clone(), old.filters.clone());
+    (new.ifaces, new.auto_id) = (own.ifaces.clone(), own.auto_id);
+    new.debug.clone_from(&old.debug);
+    (new, own)
+}
+
+/// Two engines do not differ in anything.
+#[track_caller]
+fn same(a: &mut Ldp, b: &mut Ldp, when: &str) {
+    assert!(a.timers.iter().eq(b.timers.iter()), "{when}: {:?}\n{:?}", a.timers, b.timers);
+    let text = |l: &mut Ldp| {
+        // These are not always in the same order in there.
+        let timers = std::mem::take(&mut l.timers);
+        let all = format!("{l:?}");
+        l.timers = timers;
+        all
+    };
+    let (a, b) = (text(a), text(b));
+    if a != b {
+        let at = a.bytes().zip(b.bytes()).position(|(a, b)| a != b).unwrap_or_default();
+        let part = |s: &str| s.chars().skip(at.saturating_sub(200)).take(300).collect::<String>();
+        panic!("{when}:\n{}\n{}", part(&a), part(&b));
     }
 }
 
@@ -748,4 +830,23 @@ fn mib() {
     stats[11] = Counter32(1);
     assert_eq!(row(&o, &[1, 2, 4, 1], &us), stats);
     assert_eq!(row(&o, &[1, 3, 3, 1], &to(1))[1], Integer(1), "its hello is still valid");
+}
+
+/// Everything again, with other processes that go on in the place of the routers all the time.
+#[test]
+fn successors() {
+    REPLACE.set(true);
+    label_switched_paths();
+    loss_of_a_neighbor();
+    silent_neighbor();
+    policies();
+    ordered_control();
+    passwords_and_backoff();
+    both_families();
+    targeted_sessions();
+    labels_of_distant_routers();
+    pseudowires();
+    garbage();
+    mib();
+    REPLACE.set(false);
 }

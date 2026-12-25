@@ -13,7 +13,10 @@
 //! While the service is missing, or for interfaces that have not been
 //! reported, there is no synchronization: LDP is not running there. As FRR does,
 //! stop waiting after the configured hold time.
-
+//!
+//! In an upgrade another process of LDP takes the place of the first: one service follows
+//! the other, without `None` between them. The new one knows all that the old one knew. So
+//! ask it the same again, and then compare: only what is different has changed.
 //!
 //! For the labels, say which ones with [`LdpSync::remote_labels`]. LDP has a
 //! targeted session with each of these routers for as long as somebody asks.
@@ -42,14 +45,15 @@ pub type TunnelSink = Box<dyn Fn(Tunnel, Option<RemoteLabels>) + Send + Sync>;
 
 /// Somebody who wants to know labels, until this is dropped.
 pub trait Asking: Send + Sync {
-    /// All that is wanted from now on. What is known of it already comes at once.
+    /// All that is wanted from now on. What is known of the tunnels that are new in it comes at
+    /// once, for each of them: also that there are no labels (yet).
     fn want(&self, all: BTreeSet<Tunnel>);
 }
 
 /// Registered by the LDP module in the services. Using it does not start LDP.
 pub trait LdpSync: Send + Sync {
-    /// Calls `sink` at once for every interface that is in sync, then for every
-    /// change, with the ifindex and whether it is. `sink` must not block and must
+    /// Calls `sink` at once for every interface that is in sync, before this returns, then
+    /// for every change, with the ifindex and whether it is. `sink` must not block and must
     /// not call this service. Ends when the result is dropped.
     fn watch(&self, sink: Box<dyn Fn(u32, bool) + Send + Sync>) -> Box<dyn Send + Sync>;
 

@@ -3,10 +3,11 @@
 use crate::engine::{Id, Ldp, Out, Source};
 use ldp_api::{RemoteLabels, Tunnel};
 use rib_api::Prefix;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Remote {
     want: BTreeSet<Tunnel>,
     /// Prefixes whose labels matter: the wanted ones, and those of the routers.
@@ -30,6 +31,13 @@ impl Remote {
         self.want = want;
         self.changed = true;
         true
+    }
+
+    pub fn wanted(&self) -> &BTreeSet<Tunnel> {
+        &self.want
+    }
+    pub fn told(&self) -> &BTreeMap<Tunnel, RemoteLabels> {
+        &self.told
     }
 
     /// The addresses of the distant routers.

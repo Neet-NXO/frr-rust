@@ -12,20 +12,22 @@ use proto_rt::SmallMap;
 use rib_api::{
     Encap, FecLabel, LabelAction, Labels, NextHop, NextHopGroup, Prefix, Proto, RouteAttrs,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
 use std::time::Instant;
 
 const LABELS_AT_ONCE: u32 = 256;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Route {
     pub proto: Proto,
     /// Gateways and interfaces. Empty if this router is the way out.
     pub hops: Vec<(IpAddr, u32)>,
 }
 
-#[derive(Clone, Debug, Default)]
+/// Handed over as it is, like [`Ldp`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Binding {
     pub route: Option<Route>,
     /// A label of our pool. Kept as long as some neighbor may still use it.
@@ -52,14 +54,16 @@ impl Binding {
 
 /// Free labels, in blocks from the RIB. The one that was returned last is used
 /// last, in case somebody still sends packets with it.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Pool {
     free: VecDeque<u32>,
     asked: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Lib {
+    /// Handed over one by one.
+    #[serde(skip)]
     pub map: BTreeMap<Prefix, Binding>,
     pub pool: Pool,
     /// Prefixes waiting for a label.
@@ -107,23 +111,36 @@ impl Ldp {
             hops.dedup();
             Route { proto, hops }
         });
-        match (self.lib.map.get_mut(&p), route) {
-            // The end of a route that another protocol has replaced already.
-            (Some(b), None) if b.route.as_ref().is_some_and(|r| r.proto != proto) => return,
-            (Some(b), r) if b.route == r => return,
-            (Some(b), r) => b.route = r,
-            (None, None) => return,
-            (None, r) => {
-                self.lib.map.insert(
-                    p,
-                    Binding {
-                        route: r,
-                        ..Default::default()
-                    },
-                );
-            }
+        let old = self.lib.map.get(&p).and_then(|b| b.route.as_ref());
+        // The end of a route that another protocol has replaced already.
+        if route.is_none() && old.is_some_and(|r| r.proto != proto) {
+            return;
+        }
+        self.set_route(p, route, now);
+    }
+
+    fn set_route(&mut self, p: Prefix, route: Option<Route>, now: Instant) {
+        match self.lib.map.get_mut(&p) {
+            Some(b) if b.route == route => return,
+            Some(b) => b.route = route,
+            None if route.is_none() => return,
+            None => drop(self.lib.map.insert(p, Binding { route, ..Default::default() })),
         }
         self.update(p, now);
+    }
+
+    /// After a hand-over: what `own` has heard from the RIB since it was started, instead of
+    /// what the old process knew. The labels stay where that is the same.
+    pub(crate) fn take_routes(&mut self, own: Lib, now: Instant) {
+        if self.lib.pool.asked {
+            // The answer was for the old one.
+            self.out.push(Out::AllocateLabels(LABELS_AT_ONCE));
+        }
+        let mut routes: BTreeMap<Prefix, Option<Route>> = self.lib.map.keys().map(|p| (*p, None)).collect();
+        routes.extend(own.map.into_iter().map(|(p, b)| (p, b.route)));
+        for (p, r) in routes {
+            self.set_route(p, r, now);
+        }
     }
 
     /// The RIB gave us labels.
