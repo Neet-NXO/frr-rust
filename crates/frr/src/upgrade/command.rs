@@ -267,8 +267,9 @@ fn script() -> Result<PathBuf, String> {
 fn job(run_dir: &Path) -> io::Result<(String, bool)> {
     use rustix::fs::{flock, FlockOperation::NonBlockingLockExclusive};
     let f = std::fs::File::open(run_dir.join(LOG))?;
-    // In this order, so that all is there if it has ended.
-    let on = flock(&f, NonBlockingLockExclusive).is_err() || f.metadata()?.modified()?.elapsed().is_ok_and(|d| d < Duration::from_secs(5));
+    // Before it is read, so that all is there if it has ended. The lock is not touched while
+    // the one that has just begun is about to take it.
+    let on = f.metadata()?.modified()?.elapsed().is_ok_and(|d| d < Duration::from_secs(5)) || flock(&f, NonBlockingLockExclusive).is_err();
     let t = io::read_to_string(&f)?;
     let ended = t.ends_with('\n') && t.lines().last().is_some_and(|l| l.starts_with("exit "));
     Ok((t, on && !ended))
@@ -294,7 +295,8 @@ pub fn from_vtysh(run_dir: &Path, how: &[&str]) -> Result<(), String> {
         return Err("an upgrade is going on already: `show upgrade`".into());
     }
     let log = run_dir.join(LOG);
-    std::fs::File::create(&log).map_err(e)?;
+    // Only for root: it can have statements of the configuration, with passwords.
+    std::os::unix::fs::OpenOptionsExt::mode(std::fs::File::options().write(true).create(true).truncate(true), 0o600).open(&log).map_err(e)?;
     // Outside of the service, because the package manager must survive its end.
     let service = std::env::var_os("INVOCATION_ID").is_some() && Path::new("/run/systemd/system").exists();
     let mut c = Command::new(if service { "systemd-run" } else { "sh" });
@@ -375,5 +377,21 @@ mod tests {
         let same = Program { version: "1".into(), ..of(&[(MGMT, "m1"), ("aa", "a1"), ("bb", "b1")]) };
         assert!(same.plan(&s, false).contains("after the other: cc\n"));
         assert!(same.plan(&Status { processes: s.processes[..3].to_vec(), ..s }, false).contains("Nothing to do"));
+    }
+
+    /// Whoever asks how it goes does not keep it from beginning.
+    #[test]
+    fn asked_while_it_begins() {
+        let d = std::env::temp_dir().join(format!("frr-job-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for _ in 0..20 {
+            std::fs::File::create(d.join(LOG)).unwrap();
+            let mut c = Command::new("sh").args(["-c", JOB]).arg(d.join(LOG)).args(["echo", "done"]).spawn().unwrap();
+            while c.try_wait().unwrap().is_none() {
+                assert!(job(&d).unwrap().0.len() < 100);
+            }
+            assert_eq!(job(&d).unwrap(), ("done\nexit 0\n".into(), false));
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
