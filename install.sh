@@ -261,6 +261,7 @@ detect_frr() {
 	fi
 	# Something that belongs to FRR, but not FRR itself, is no router to go back to.
 	if [ -n "$OWN" ] && ! echo "$OLD_PKGS" | grep -q '^frr '; then OLD_PKGS=; fi
+	if [ -n "$OWN" ] && [ -z "$RUNNING" ]; then OLD_FILES=; fi
 	OLD=none
 	if [ -n "$OLD_PKGS" ]; then OLD=packages; elif [ -n "$OLD_FILES" ]; then OLD=files; fi
 
@@ -559,7 +560,7 @@ try_config() {
 
 # Also with what the package manager has said last about an error.
 die_package() {
-	tail -n 20 "$LOG" | grep -E '^ *(E|[Ee]rror|dpkg)[: ]' | tail -n 3 | indent
+	tail -n 20 "$LOG" | grep -E '^ *(E|[Ee]rror|dpkg)[: ]|held by' | uniq | tail -n 3 | indent
 	die "$@"
 }
 
@@ -946,7 +947,7 @@ own_program() { if [ -x /usr/sbin/frr ]; then echo /usr/sbin/frr; else echo /usr
 ask() { timeout 60 vtysh -c "$1" 2>/dev/null </dev/null; }
 # The version that runs.
 running() { ask 'show version' | sed -n '1s/^frr-rust \([^ ]*\).*/\1/p'; }
-answers() { active && [ -n "$(running)" ]; }
+answers() { [ -n "$(running)" ]; }
 
 restart_own() {
 	step "Restarting the service"
@@ -962,7 +963,7 @@ back_own() {
 	fi
 	v=$(installed)
 	if [ -n "$RUNS" ]; then
-		answers || restart_own || warn "The service does not run; the journal says why: journalctl -u frr"
+		answers || { [ "$RUNS" = 1 ] && restart_own; } || warn "The service does not run; the journal says why: journalctl -u frr"
 		# The main process may have gone on with what was broken off here.
 		while [ $i -lt 150 ] && ask 'show upgrade' | grep -Eq ': (Going |The new program is being checked)'; do
 			i=$((i + 1))
@@ -979,7 +980,7 @@ back_own() {
 		warn "The package that is installed now is ${v:-damaged}: the next start of the service will be that of"
 		say "    its program. Install the right one before: frr-upgrade --version ${OWN%-*}, or --from PLACE"
 	fi
-	case $RUNS:$runs in
+	case ${RUNS:+1}:$runs in
 	1:"${OWN%-*}") say "frr-rust $OWN goes on as before. What went wrong is in $LOG" ;;
 	1:?*) say "frr-rust $runs runs. What went wrong is in $LOG" ;;
 	*) say "The service does not run. What went wrong is in $LOG" ;;
@@ -989,7 +990,7 @@ back_own() {
 upgrade_own() {
 	local restart='' before
 	RUNS=
-	! active || RUNS=1
+	if active; then RUNS=1; elif answers; then RUNS=by-hand; fi
 	if [ -n "$RUNS" ] && [ -n "$NEWFRR" ]; then
 		# An old release knows nothing of this.
 		if quiet "$NEWFRR" --codes; then
@@ -1009,6 +1010,7 @@ upgrade_own() {
 		esac
 	fi
 	if [ -n "$restart" ]; then
+		[ $RUNS = 1 ] || die "the version that runs cannot hand over to frr-rust $NEW, and it was not started by systemd. End it first."
 		warn "The version that runs cannot hand over to frr-rust $NEW. The service has to be restarted"
 		say "    this time, which interrupts the sessions with neighbors."
 	fi
@@ -1039,7 +1041,7 @@ upgrade_own() {
 		0) ;;
 		2 | 3)
 			# Only known now if the new program could not be tried out.
-			[ -n "$YES" ] || die "frr-rust $OWN cannot hand over to it. With $OPTION the service is restarted instead."
+			[ -n "$YES" ] && [ $RUNS = 1 ] || die "frr-rust $OWN cannot hand over to it. With $OPTION the service is restarted instead."
 			restart=1
 			;;
 		*) die "frr-rust $NEW has not taken over" ;;
@@ -1060,7 +1062,7 @@ same() {
 	step "frr-rust $OWN is installed already."
 	# What came in another way is not kept yet.
 	[ -n "$CHECK" ] || [ -e "$KEPT/${PKG##*/}" ] || store "$PKG" || true
-	if active; then
+	if active || answers; then
 		go_over "$(own_program)" upgrade ${CHECK:+--check}
 		[ -z "$CHECK" ] || return 0
 		[ "$STATUS" = 0 ] || die "it does not run, but another version. A restart interrupts the sessions with neighbors: systemctl restart frr"

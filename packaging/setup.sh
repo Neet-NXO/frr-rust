@@ -69,7 +69,10 @@ go_over() {
 	case $r in
 	0) ;;
 	3) "$1" ;;
-	*) echo "frr-rust: the version from before goes on. To try it again: frr upgrade. To restart it, which interrupts the protocols: ${2}" >&2 ;;
+	*)
+		# Nothing runs, and it has said so.
+		[ $r = 4 ] && ! active || echo "frr-rust: the version from before goes on. To try it again: frr upgrade. To restart it, which interrupts the protocols: ${2}" >&2
+		;;
 	esac
 }
 restart_unit() { service restart || true; }
@@ -100,7 +103,8 @@ upgrade)
 	group
 	if systemd; then
 		systemctl daemon-reload || true
-		if ! others_do_it && active; then
+		# Also one that was started by hand.
+		if ! others_do_it && { active || [ -S /run/frr/main.sock ]; }; then
 			go_over restart_unit "systemctl restart frr"
 		fi
 	elif openrc && rc-service -q frr status; then
