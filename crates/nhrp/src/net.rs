@@ -4,7 +4,7 @@
 use crate::engine::Gre;
 use netlink_packet_core::{
     NetlinkBuffer, NetlinkDeserializable, NetlinkHeader, NetlinkMessage, NetlinkPayload, NetlinkSerializable, NLM_F_ACK, NLM_F_CREATE,
-    NLM_F_REPLACE, NLM_F_REQUEST,
+    NLM_F_DUMP, NLM_F_REPLACE, NLM_F_REQUEST,
 };
 use netlink_packet_netfilter::nflog::{config_request, ConfigCmd, PacketNla, ULogMessage};
 use netlink_packet_netfilter::{NetfilterMessage, NetfilterMessageInner, NetfilterProtoFamily};
@@ -180,7 +180,11 @@ impl Netlink {
     /// For how long nothing has been sent to a neighbor; `None` if it is unknown. While
     /// it is reachable the kernel does not keep that, so then it counts as used.
     pub fn idle(&self, ifindex: u32, addr: IpAddr) -> io::Result<Option<Duration>> {
-        let r = self.request(0, RouteNetlinkMessage::GetNeighbour(neighbor(ifindex, addr)))?;
+        let r = match self.request(0, RouteNetlinkMessage::GetNeighbour(neighbor(ifindex, addr))) {
+            // Before Linux 5.0 one can only ask for all of them.
+            Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => self.find_neighbor(ifindex, addr)?,
+            r => r?,
+        };
         let Some(RouteNetlinkMessage::NewNeighbour(m)) = r else { return Ok(None) };
         if m.header.state == NeighbourState::Reachable {
             return Ok(Some(Duration::ZERO));
@@ -188,6 +192,31 @@ impl Netlink {
         // In hundredths of seconds.
         let used = m.attributes.iter().find_map(|a| if let NeighbourAttribute::CacheInfo(c) = a { Some(c.used) } else { None });
         Ok(used.map(|n| Duration::from_millis(10 * n as u64)))
+    }
+
+    fn find_neighbor(&self, ifindex: u32, addr: IpAddr) -> io::Result<Option<RouteNetlinkMessage>> {
+        let mut m = neighbor(ifindex, addr);
+        let what = std::mem::take(&mut m.attributes);
+        let mut h = NetlinkHeader::default();
+        h.flags = NLM_F_REQUEST | NLM_F_DUMP;
+        let mut m = NetlinkMessage::new(h, RouteNetlinkMessage::GetNeighbour(m).into());
+        m.finalize();
+        let mut b = vec![0; m.buffer_len()];
+        m.serialize(&mut b);
+        self.s.send(&b, 0)?;
+        let mut found = None;
+        // All of it has to be read, or it would be the answer to the next request.
+        while let Some(part) = self.read(32768)? {
+            for (_, p) in part {
+                match p {
+                    NetlinkPayload::Done(_) => return Ok(found),
+                    NetlinkPayload::Error(e) if e.code.is_some() => return Err(e.to_io()),
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(m)) if m.header.ifindex == ifindex && what.iter().all(|a| m.attributes.contains(a)) => found = Some(RouteNetlinkMessage::NewNeighbour(m)),
+                    _ => {}
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// What has been reported about neighbors, but not what `not` has done. `None`: no more.
