@@ -204,7 +204,11 @@ impl Engine {
         let d = self.lan_delay(v);
         d.0 + d.1
     }
+    /// When to object, or 0 if what we have just read could have waited for us.
     pub(super) fn t_override(&mut self, v: u8) -> Ms {
+        if self.hold {
+            return 0;
+        }
         let o = self.lan_delay(v).1;
         self.random(o + 1)
     }

@@ -264,6 +264,10 @@ impl Engine {
     pub fn find_star(&self, g: IpAddr) -> Option<&Star> {
         self.groups.get(&g)?.star.as_deref()
     }
+    /// All (*,G) and (S,G), by group.
+    pub(super) fn entries(&self) -> Vec<(IpAddr, Option<IpAddr>)> {
+        self.groups.iter().flat_map(|(g, e)| e.star.iter().map(|_| (*g, None)).chain(e.sources.keys().map(|s| (*g, Some(*s))))).collect()
+    }
     pub(super) fn find_star_mut(&mut self, g: IpAddr) -> Option<&mut Star> {
         self.groups.get_mut(&g)?.star.as_deref_mut()
     }
@@ -788,6 +792,38 @@ impl Engine {
             self.touch(s, g);
         }
         self.arm(Some(s), g);
+    }
+
+    /// Send now what is due during a pause of ours and is of no use after it: what we say against
+    /// a Prune of somebody else, and that we still forward to a link.
+    pub fn before_pause(&mut self, pause: Ms) {
+        let end = self.now + pause;
+        let soon = |t: Ms| t != 0 && t <= end;
+        for (g, s) in self.entries() {
+            let e = self.entry_mut(s, g).expect("listed");
+            let won: Vec<u8> = e.asserts.iter().filter(|a| a.won && soon(a.at)).map(|a| a.vif).collect();
+            if soon(e.join_at) {
+                self.refresh_join(s, g);
+            }
+            for v in won {
+                let m = self.conditions(s, g).metric;
+                self.win(v, s, g, m);
+            }
+            let Some(s) = s else { continue };
+            let x = self.find_mut(s, g).expect("listed");
+            let dense = x.dm.as_mut().filter(|d| soon(d.join_at)).and_then(|d| {
+                d.join_at = 0;
+                d.to
+            });
+            if soon(x.rpt_at) {
+                x.rpt_at = 0;
+                self.override_rpt(s, g);
+            }
+            if let Some(to) = dense {
+                self.send_jp(to, Some(s), g, true);
+            }
+        }
+        self.settle();
     }
 
     /// Ask the kernel whether the source has sent since the last time.

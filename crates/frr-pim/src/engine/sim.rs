@@ -206,7 +206,16 @@ struct Pause {
     /// For the new process, unless it fails.
     state: Option<Vec<u8>>,
     /// What waits in the sockets.
-    later: Vec<Event>,
+    later: Vec<(Sock, Event)>,
+}
+
+/// In the order in which they are read, one to its end before the next: the kernel's one, with
+/// IGMP, and that of PIM.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Sock {
+    Kernel,
+    Pim,
+    Other,
 }
 
 /// When, by whom, and what.
@@ -300,20 +309,30 @@ impl Net {
         Route { nexthops: n, connected: false, distance: 110, metric: best(from).min(999), prefix_len: 32, ..Route::default() }
     }
 
+    /// Of several ways of router `r` to `a`, only that over another one on a link.
+    fn route_over(&mut self, r: usize, a: IpAddr, l: u32, up: usize) {
+        let mut x = self.route(r, a);
+        x.nexthops.retain(|h| h.gateway == Some(Net::addr(l, up)));
+        self.r[r].e.route(a, x);
+        self.r[r].e.settle();
+    }
+
     /// A packet or something else for a router's engine.
-    fn tell(&mut self, r: usize, f: impl FnOnce(&mut Engine) + 'static) {
+    fn tell(&mut self, r: usize, by: Sock, f: impl FnOnce(&mut Engine) + 'static) {
         match &mut self.pause {
-            Some(p) if p.r == r => p.later.push(Box::new(f)),
+            Some(p) if p.r == r => p.later.push((by, Box::new(f))),
             _ => f(&mut self.r[r].e),
         }
     }
 
     fn pause(&mut self, r: usize, ms: Ms, fails: bool) {
+        self.r[r].e.before_pause(5000);
         let state = written(&mut self.r[r].e);
         self.pause = Some(Pause { r, end: self.now + ms, state: (!fails).then_some(state), later: vec![] });
     }
     fn go_on(&mut self) {
-        let Pause { r, state, later, .. } = self.pause.take().unwrap();
+        let Pause { r, state, mut later, .. } = self.pause.take().unwrap();
+        later.sort_by_key(|x| x.0);
         let x = &mut self.r[r];
         x.e.advance(self.now);
         if let Some(s) = state {
@@ -323,7 +342,7 @@ impl Net {
             x.e.advance(self.now);
             x.e.recheck();
         }
-        later.into_iter().for_each(|f| f(&mut x.e));
+        later.into_iter().for_each(|(_, f)| f(&mut x.e));
         x.e.hold = false;
         x.e.advance(self.now);
     }
@@ -390,7 +409,8 @@ impl Net {
         if to.dst.is_multicast() {
             for x in self.on(to.ifindex).into_iter().filter(|x| *x != r) {
                 let d = data.to_vec();
-                self.tell(x, move |e| {
+                let by = match to.proto { 17 => Sock::Other, pim::PROTO => Sock::Pim, _ => Sock::Kernel };
+                self.tell(x, by, move |e| {
                     if to.proto == 17 {
                         e.autorp_packet(to.ifindex, to.src, &d);
                     } else if to.proto == pim::PROTO {
@@ -406,7 +426,7 @@ impl Net {
         let way = self.route(x, to.src);
         let Some(i) = way.nexthops.first().map(|n| n.ifindex) else { return };
         let d = data.to_vec();
-        self.tell(x, move |e| e.pim_packet(i, to.src, to.dst, &d));
+        self.tell(x, Sock::Pim, move |e| e.pim_packet(i, to.src, to.dst, &d));
         if data[0] & 15 == pim::REGISTER && data[4] & 0x40 == 0 {
             let (s, g) = pim::inner_header(&data[8..]).unwrap();
             self.forward(x, REG_VIF, s, g, 16);
@@ -423,7 +443,7 @@ impl Net {
         };
         let k = self.r[r].k.clone();
         if find(&k.borrow()).is_none() && vif != REG_VIF {
-            self.tell(r, move |e| e.no_cache(vif, s, g));
+            self.tell(r, Sock::Kernel, move |e| e.no_cache(vif, s, g));
         }
         let Some(key) = find(&k.borrow()) else { return };
         let (iif, oifs, upcall) = {
@@ -443,13 +463,13 @@ impl Net {
         };
         if iif != vif {
             if upcall && vif != REG_VIF {
-                self.tell(r, move |e| e.wrong_vif(vif, s, g));
+                self.tell(r, Sock::Kernel, move |e| e.wrong_vif(vif, s, g));
             }
             return;
         }
         for o in vifs(oifs & !bit(vif)) {
             if o == REG_VIF {
-                self.tell(r, move |e| e.whole_packet(&pim::null_packet(s, g)));
+                self.tell(r, Sock::Kernel, move |e| e.whole_packet(&pim::null_packet(s, g)));
                 continue;
             }
             let l = k.borrow().vifs[&o];
@@ -517,6 +537,8 @@ impl Net {
         e2.recheck();
         same(&k2.borrow());
         (x.e, x.k) = (e, k);
+        // It takes no time here, so nothing waits.
+        x.e.hold = false;
         SAMPLE.with_borrow_mut(|s| if s.len() < state.len() { *s = state });
     }
 
@@ -558,7 +580,7 @@ impl Net {
         let b = m.encode(src, dst);
         for r in self.on(l) {
             let b = b.clone();
-            self.tell(r, move |e| e.gm_packet(l, src, dst, true, &b));
+            self.tell(r, Sock::Kernel, move |e| e.gm_packet(l, src, dst, true, &b));
         }
         self.exchange();
     }
@@ -1009,12 +1031,8 @@ fn assert_on_a_lan() {
     n.member(2, 4, Some(s), g, Member::Include);
     n.member(3, 5, Some(s), g, Member::Include);
     // By hand: different routes.
-    for (r, up) in [(2, 0), (3, 1)] {
-        let mut x = n.route(r, s);
-        x.nexthops.retain(|h| h.gateway == Some(Net::addr(3, up)));
-        n.r[r].e.route(s, x);
-        n.r[r].e.settle();
-    }
+    n.route_over(2, s, 3, 0);
+    n.route_over(3, s, 3, 1);
     n.run(100);
     let got = n.stream(1, s, g, 700);
     assert_eq!(got[0].get(&3), Some(&2));
@@ -1042,6 +1060,24 @@ fn no_assert_without_a_route() {
     n.r[2].e.route(s, Route::default());
     n.r[2].e.settle();
     n.stream(1, s, g, 400).iter().for_each(|x| expect(x, &[3, 5]));
+
+    // The same for a group, whose RP is unknown to the designated router of LAN 3, and for SSM.
+    // R2 and R3 have made R0 and R1 forward to it.
+    for (g, of) in [(g, Net::addr(LO, 5)), (ip("232.1.1.1"), s)] {
+        let mut n = Net::new(&[&[1, 3], &[1, 3], &[3, 4], &[3, 5], &[3], &[1]], |e| {
+            rp(5)(e);
+            e.conf.spt = Spt::Never;
+        });
+        n.run(10_000);
+        let (ty, l) = if of == s { (RecordType::Allow, vec![s]) } else { (RecordType::ToEx, vec![]) };
+        [3, 4, 5].into_iter().for_each(|to| n.report(to, 200, ty, g, &l));
+        n.route_over(2, of, 3, 0);
+        n.route_over(3, of, 3, 1);
+        n.r[4].e.route(of, Route::default());
+        n.r[4].e.settle();
+        n.run(5000);
+        n.stream(1, s, g, 200)[1..].iter().for_each(|x| expect(x, &[3, 4, 5]));
+    }
 }
 
 /// The RP forwards to the members on the LAN what the other router does, too, as R3 has joined it
@@ -1106,6 +1142,29 @@ fn prune_from_the_rp_tree_is_overridden() {
     n.run(1);
     n.r[1].e.recheck();
     n.stream(1, s, g, 10).iter().for_each(|x| expect(x, &[2, 3, 4]));
+}
+
+/// While a router makes a pause somebody else prunes what it wants. Its objection comes in time.
+#[test]
+fn prune_is_overridden_after_a_pause() {
+    for (seed, spt) in (0..20).flat_map(|x| [(x, Spt::Immediate), (x, Spt::Never)]) {
+        let mut n = Net::new(&[&[1, 2], &[2, 3], &[2, 4]], |e| {
+            rp(0)(e);
+            e.conf.spt = spt.clone();
+        });
+        n.run(10_000);
+        let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+        n.members(3, g, Member::Include);
+        n.members(4, g, Member::Include);
+        n.stream(1, s, g, 40);
+        n.r[1].e.rng = proto_rt::Rng::new(seed);
+        n.pause(1, 2500, seed % 2 == 0);
+        n.members(4, g, Member::None);
+        for _ in 0..100 {
+            expect(&n.data(1, s, g), &[2, 3]);
+            n.run(100);
+        }
+    }
 }
 
 #[test]

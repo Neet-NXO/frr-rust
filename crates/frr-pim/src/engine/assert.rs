@@ -95,7 +95,7 @@ impl Engine {
         }
     }
 
-    fn win(&mut self, v: u8, s: Option<IpAddr>, g: IpAddr, metric: Metric) {
+    pub(super) fn win(&mut self, v: u8, s: Option<IpAddr>, g: IpAddr, metric: Metric) {
         let Some(x) = self.vif(v) else { return };
         let at = self.now + x.conf.assert_interval.saturating_sub(x.conf.assert_override()).max(100) as Ms;
         self.set_assert(s, g, Assert { vif: v, won: true, winner: x.addr, metric, at, since: self.now });
