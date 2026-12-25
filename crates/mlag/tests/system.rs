@@ -75,7 +75,9 @@ fn processes_are_replaced() {
     n.r[0].ip("link set peer0 down");
     let apart = || (0..2).all(|i| show(i).contains("MLAG: apart") && show(i).contains("Bonds: in service") == was[i]);
     eventually("without the link", 20, apart);
-    h.iter().for_each(|h| drop(h.replace(&mlag::MODULE)));
+    for h in &h {
+        h.replace(&mlag::MODULE);
+    }
     wait(2 * hold);
     assert!(apart() && roles() == was, "{}\n{}", show(0), show(1));
     n.r[0].ip("link set peer0 up");

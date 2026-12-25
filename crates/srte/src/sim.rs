@@ -2,14 +2,26 @@
 
 use crate::config::tests::{change, read};
 use crate::config::{Config, PolicyKey};
+use crate::handover;
+use crate::manager::Conn;
 use crate::packet::*;
 use crate::pcep::{Engine, Out, Server, State};
 use crate::policy::{PathKey, Policies};
-use proto_rt::Rng;
+use proto_rt::records::{golden, handed, records, Records};
+use proto_rt::{Rng, Sock};
 use rib_api::Labels;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, UdpSocket};
+use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
+use ted_api::{Node, NodeId, Origin, Topology, View};
+
+thread_local! {
+    /// After every step a new process takes the place of the one that has made it. If that
+    /// has done nothing, it is only every tenth, which are counted here.
+    static HANDOVERS: Cell<Option<u32>> = const { Cell::new(None) };
+}
 
 struct Sim {
     conf: Config,
@@ -117,14 +129,44 @@ impl Sim {
 
     fn configure(&mut self, text: &str) {
         change(&mut self.conf, &format!("segment-routing\ntraffic-eng\n{text}"));
+        self.engine.configure(self.servers(), self.now);
+        self.apply();
+        self.settle();
+    }
+
+    fn servers(&self) -> BTreeMap<String, Server> {
         let p = &self.conf.pcep;
         let servers = p.peers.iter().map(|(n, precedence)| {
             let s = &p.servers[n];
             (n.clone(), Server { address: s.address.unwrap(), port: s.port, precedence: *precedence, msd: p.msd(), options: p.options(s) })
         });
-        self.engine.configure(servers.collect(), self.now);
-        self.apply();
-        self.settle();
+        servers.collect()
+    }
+
+    /// Everything that is handed over, with some socket for each connection.
+    fn conns(&self) -> BTreeMap<String, Conn> {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let conn = |n: &String| (n.clone(), Conn { sock: Sock::from_fd(s.try_clone().unwrap().into(), false, 0), token: 0, connecting: false, out: vec![1, 2] });
+        self.connected.iter().map(conn).collect()
+    }
+    fn records(&self, view: &View) -> Records {
+        records(|to| handover::write(to, &self.engine, &self.policies, &self.conns(), view))
+    }
+
+    /// Another process goes on. It has nothing to say, neither to servers nor to the RIB.
+    fn replace(&mut self) {
+        let nothing = View::default();
+        let mut new = Sim { conf: self.conf.clone(), engine: Engine::new(Rng::new(8)), policies: Policies::default(), now: self.now, got: std::mem::take(&mut self.got), connected: self.connected.clone() };
+        let mut conns = BTreeMap::new();
+        let mut i = handed(|to| handover::write(to, &self.engine, &self.policies, &self.conns(), &nothing));
+        handover::read(&mut i, &new.conf, new.servers(), &mut new.engine, &mut new.policies, &mut conns).unwrap();
+        assert!(conns.keys().eq(&self.connected) && conns.values().all(|c| c.out == [1, 2]));
+        assert_eq!(new.records(&nothing), self.records(&nothing));
+        new.engine.configure(new.servers(), new.now);
+        new.policies.refresh(&new.conf);
+        new.engine.update(new.policies.paths(), new.now);
+        assert!(new.engine.out.is_empty() && new.policies.out.is_empty(), "{:?} {:?}", new.engine.out, new.policies.out);
+        *self = new;
     }
 
     /// What the manager does after a change of the paths. All policies with a path are up.
@@ -136,11 +178,19 @@ impl Sim {
     }
 
     fn settle(&mut self) {
+        let mut idle = true;
         loop {
             let out = std::mem::take(&mut self.engine.out);
             if out.is_empty() {
+                let n = HANDOVERS.get();
+                HANDOVERS.set(n.map(|n| n + 1));
+                // Not before there is a configuration.
+                if n.is_some_and(|n| !idle || n % 10 == 0) && self.engine.peers.keys().eq(self.servers().keys()) {
+                    self.replace();
+                }
                 return;
             }
+            idle = false;
             let mut changed = false;
             for o in out {
                 match o {
@@ -326,7 +376,8 @@ fn updates() {
     // The server does not care any more.
     s.tell("P", update(12, 2, false, &[]));
     assert_eq!(s.best(), labels(&[22]));
-    assert!(s.take("P").iter().all(|m| !lsp(m).delegated && change_id(m) == 12));
+    let m = s.take("P");
+    assert!(m.len() == 2 && m.iter().all(|m| !lsp(m).delegated && change_id(m) == 12), "{m:?}");
     s.tell("P", update(13, 2, true, &[23]));
     assert_eq!(error(&s.take("P")[0]), Some((19, 1)));
 }
@@ -768,4 +819,70 @@ fn clearing_a_session() {
     s.engine.stop(s.now);
     s.settle();
     assert!(s.take("P").iter().any(|m| m.kind == CLOSE));
+}
+
+#[test]
+fn processes_come_and_go() {
+    HANDOVERS.set(Some(0));
+    a_session_with_a_path();
+    updates();
+    changes_of_the_configuration();
+    no_answer();
+    no_path();
+    a_stateless_server();
+    a_bad_route_in_a_reply();
+    servers_create_paths();
+    creating_has_to_be_allowed();
+    another_server_takes_over();
+    a_short_interruption();
+    nobody_is_left();
+    silence();
+    keepalives_are_sent_in_time();
+    settings_are_negotiated();
+    opening_takes_too_long();
+    attempts_become_rarer();
+    nonsense();
+    messages_in_pieces();
+    ends_of_another_family();
+    clearing_a_session();
+}
+
+/// A server that does not wait for long hears something just before.
+#[test]
+fn before_a_pause() {
+    let pause = Duration::from_secs(3);
+    for (timers, secs, n) in [("", 29, 0), ("timer keep-alive 3 dead-timer 4", 2, 1), ("timer keep-alive 3 dead-timer 4", 0, 0), ("timer keep-alive 30 dead-timer 20", 15, 0), ("timer keep-alive 30 dead-timer 20", 18, 1)] {
+        let mut s = Sim::new(&CONF.replace("pce-initiated", timers), &["P"]);
+        s.up("P", STATEFUL);
+        s.got.get_mut("P").unwrap().clear();
+        s.wait(secs);
+        s.engine.will_pause(pause, s.now);
+        s.settle();
+        assert_eq!(s.got["P"].len(), n, "{timers} {secs}");
+    }
+}
+
+#[test]
+fn records_of_the_first_version() {
+    // A server that has made a path and was asked for another one, and one that is away.
+    let mut s = Sim::new(&CONF.replace("exit\npce Q", "tcp-md5-auth hidden\nexit\npce Q"), &["P"]);
+    s.up("P", STATEFUL);
+    s.tell("P", create(5, "made", Some(7), &[40]));
+    s.tell("P", Message::new(99, []));
+    s.configure("policy color 3 endpoint 1.1.1.1\nbinding-sid 1112\ncandidate-path preference 100 name x dynamic\nbandwidth 7\nexit\npcep\npcc\npeer Q precedence 20");
+    s.tell("P", reply(1, &[17, 18]));
+    s.policies.reserved(1111, true);
+    s.apply();
+    s.settle();
+    let mut t = Topology::default();
+    t.nodes.insert(NodeId::Isis { system: [1; 6], circuit: 0 }, Node { local: true, ..Node::default() });
+    let view = View(BTreeMap::from([(Origin { protocol: ted_api::Protocol::Isis, instance: "I".into(), vrf: rib_api::VrfId::DEFAULT, area: 2 }, t)]));
+    let now = s.records(&view);
+    assert!(!format!("{now:?}").contains("hidden"));
+    let fd = UdpSocket::bind("127.0.0.1:0").unwrap();
+    golden("src/handover.json", &now, fd.as_fd(), |i| {
+        let (mut e, mut p, mut c) = (Engine::new(Rng::new(1)), Policies::default(), BTreeMap::new());
+        let view = handover::read(i, &s.conf, s.servers(), &mut e, &mut p, &mut c).unwrap();
+        records(|to| handover::write(to, &e, &p, &c, &view))
+    });
 }

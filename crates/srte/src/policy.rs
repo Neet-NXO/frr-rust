@@ -4,17 +4,18 @@ use crate::config::{self, Config, Constraints, PolicyKey};
 use crate::packet::{Hop, Status};
 use crate::ted;
 use rib_api::Labels;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use ted_api::Topology;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PathKey {
     pub policy: PolicyKey,
     pub preference: u32,
 }
 
 /// A candidate path that a server has created.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Created {
     pub name: String,
     pub binding_sid: Option<u32>,
@@ -79,12 +80,12 @@ pub struct Policies {
     /// What there is to look segments up in.
     pub known: Vec<Topology>,
     /// Segments from servers.
-    given: BTreeMap<PathKey, (Vec<Hop>, String)>,
-    created: BTreeMap<PathKey, Created>,
-    up: BTreeSet<PolicyKey>,
-    installed: BTreeMap<PolicyKey, Labels>,
+    pub(crate) given: BTreeMap<PathKey, (Vec<Hop>, String)>,
+    pub(crate) created: BTreeMap<PathKey, Created>,
+    pub(crate) up: BTreeSet<PolicyKey>,
+    pub(crate) installed: BTreeMap<PolicyKey, Labels>,
     /// Labels that were asked for, and if they are ours, what they are for.
-    binding: BTreeMap<u32, Option<Option<Labels>>>,
+    pub(crate) binding: BTreeMap<u32, Option<Option<Labels>>>,
     pub out: Vec<Out>,
 }
 
@@ -125,6 +126,11 @@ impl Policies {
     }
     pub fn is_up(&self, key: &PolicyKey) -> bool {
         self.up.contains(key)
+    }
+
+    /// Labels that were asked for, and have not been given to us.
+    pub(crate) fn unanswered(&self) -> impl Iterator<Item = u32> + '_ {
+        self.binding.iter().filter(|b| b.1.is_none()).map(|b| *b.0)
     }
 
     /// The answer to [`Out::Reserve`]. Call `refresh` afterwards.

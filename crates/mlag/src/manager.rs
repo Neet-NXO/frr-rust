@@ -693,7 +693,7 @@ impl Protocol for Manager {
         let own = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let first = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         let engine = Engine::new(rng.u64(), first, ctx.restarted(), own, now);
-        Ok(Manager::with(rib.into(), rng, engine, file, ctx.takes_over(), now))
+        Ok(Manager::with(rib, rng, engine, file, ctx.takes_over(), now))
     }
 
     fn rib(&mut self, ev: RibEvent, now: Instant) {
