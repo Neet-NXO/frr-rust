@@ -4,7 +4,7 @@
 
 use crate::debug::{self, dbg_peer};
 use crate::config::PeerConf;
-use crate::engine::{Ctl, Down, Event, OrfOp, Out, Outbox, Resting, SessionConf, Stats, Step, Told, HIGH_WATER};
+use crate::engine::{Ctl, Down, Event, OrfOp, Out, Outbox, Resting, SessionConf, Stats, Step, Told, HIGH_WATER, REPLACED};
 use crate::policy::PrefixRule;
 use crate::scope;
 use crate::wire::attr::ParseCtx;
@@ -158,7 +158,7 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                     }
                     let (tx, rx) = mpsc::unbounded_channel();
                     peers.insert(peer, Entry { peer, vrf: sess.vrf.clone(), addr: conf.addr, password: conf.password.clone(), tx });
-                    let p = Task { peer, conf: *conf, sess: *sess, stats, engine: engine.clone(), other_as: false.into(), next: Default::default(), calm: calm.into() };
+                    let p = Task { peer, conf: *conf, sess: *sess, stats, engine: engine.clone(), other_as: false.into(), next: Default::default(), calm: calm.into(), back: acc_tx.clone() };
                     tasks.spawn(p.run(rx, None));
                 }
                 Some(Ctl::Adopt(l)) => {
@@ -166,7 +166,7 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                     let (tx, rx) = mpsc::unbounded_channel();
                     peers.insert(l.peer, Entry { peer: l.peer, vrf: l.sess.vrf.clone(), addr: l.conf.addr, password: l.conf.password.clone(), tx });
                     let other_as = l.sess.dual_as.is_some() && l.neg.local_as != l.sess.local_as;
-                    let p = Task { peer: l.peer, conf: l.conf, sess: l.sess, stats: l.stats, engine: engine.clone(), other_as: other_as.into(), next: Default::default(), calm: calm.into() };
+                    let p = Task { peer: l.peer, conf: l.conf, sess: l.sess, stats: l.stats, engine: engine.clone(), other_as: other_as.into(), next: Default::default(), calm: calm.into(), back: acc_tx.clone() };
                     let u = Up { epoch: l.epoch, neg: l.neg, fd: l.fd, families: l.families, out: l.out, queued: l.queued, before: Some((l.read, l.slow, l.at, l.more)) };
                     tasks.spawn(p.run(rx, Some(Box::new(u))));
                 }
@@ -382,6 +382,8 @@ struct Task {
     next: Mutex<Option<Box<(PeerConf, SessionConf)>>>,
     /// Set up no connections for now.
     calm: AtomicBool,
+    /// For connections that are not ours after all.
+    back: mpsc::UnboundedSender<Accepted>,
 }
 
 /// A connection whose OPENs have been exchanged.
@@ -415,6 +417,8 @@ enum Ended<T> {
 enum End {
     Stopped,
     Down,
+    /// The neighbour has connected again already.
+    Again(TcpStream),
     Replaced(Half),
 }
 
@@ -503,6 +507,7 @@ impl Task {
 
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>, mut up: Option<Box<Up>>) {
         let mut pending: Option<Half> = None;
+        let mut again: Option<TcpStream> = None;
         let mut first = up.is_none();
         loop {
             if let Some(c) = self.next.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
@@ -511,7 +516,7 @@ impl Task {
             let end = match up.take() {
                 Some(u) => self.up(*u, &mut rx).await,
                 None => {
-                    let h = match self.establish(&mut rx, pending.take(), first).await {
+                    let h = match self.establish(&mut rx, pending.take(), again.take(), first).await {
                         Some(h) => h,
                         None if self.next.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() => continue,
                         None => break,
@@ -523,6 +528,7 @@ impl Task {
             match end {
                 End::Stopped => break,
                 End::Down => {}
+                End::Again(s) => again = Some(s),
                 End::Replaced(s) => pending = Some(s),
             }
             self.state(0);
@@ -531,7 +537,7 @@ impl Task {
     }
 
     /// Get to the point where KEEPALIVEs have been exchanged. `None` = stop.
-    async fn establish(&self, rx: &mut mpsc::UnboundedReceiver<Cmd>, first_in: Option<Half>, now: bool) -> Option<Half> {
+    async fn establish(&self, rx: &mut mpsc::UnboundedReceiver<Cmd>, first_in: Option<Half>, again: Option<TcpStream>, now: bool) -> Option<Half> {
         let connected = AtomicBool::new(false);
         if let Some(h) = first_in {
             if h.confirmed {
@@ -544,7 +550,7 @@ impl Task {
                 Err(false) => {}
             }
         }
-        let mut inc: Option<Fut> = None;
+        let mut inc: Option<Fut> = again.map(|s| Box::pin(self.handshake(s, false)) as Fut);
         let mut out: Option<Fut> = None;
         // The connection that lost collision detection, kept until the other
         // one is usable.
@@ -1004,13 +1010,14 @@ impl Task {
         let mut again: Option<Fut> = None;
         // If the session ends instead, the engine has to know that first.
         let mut resting;
+        let said = |why: &Down| if let Down::Sent(n) | Down::Shutdown(n) = why { Some(n.clone()) } else { None };
         let (why, notify, end) = loop {
             let idle = alive.idle();
             let wake = if hold == 0 { Duration::from_secs(3600) } else { limit.saturating_sub(idle) + Duration::from_millis(10) };
             tokio::select! {
                 r = &mut rd => {
                     let why = ended(r);
-                    let n = if let Down::Sent(n) | Down::Shutdown(n) = &why { Some(n.clone()) } else { None };
+                    let n = said(&why);
                     break (why, n, End::Down);
                 }
                 r = &mut wr => {
@@ -1029,10 +1036,21 @@ impl Task {
                         break (why.unwrap_or(Down::Lost("shut down")), None, End::Stopped);
                     }
                     Some(Cmd::Conf(c)) => self.set_next(c),
-                    // RFC 4724 4.2: a restarting peer opens a new connection.
-                    // It counts once a valid OPEN has arrived on it.
-                    Some(Cmd::Incoming(s)) if restartable => again = Some(Box::pin(self.takeover(s))),
-                    Some(Cmd::Incoming(s)) => close(s, Notification::cease(7, "")).await,
+                    Some(Cmd::Incoming(s)) => {
+                        // Both may have waited for us: the end of this connection, and the next one.
+                        if let Ok(r) = tokio::time::timeout(Duration::from_millis(100), &mut rd).await {
+                            let why = ended(r);
+                            let n = said(&why);
+                            break (why, n, End::Again(s));
+                        }
+                        // RFC 4724 4.2: a restarting peer opens a new connection.
+                        // It counts once a valid OPEN has arrived on it.
+                        if restartable {
+                            again = Some(Box::pin(self.takeover(s)));
+                        } else {
+                            close(s, Notification::cease(7, "")).await;
+                        }
+                    }
                     Some(Cmd::Step(Step::Park(done))) => {
                         self.calm.store(true, Relaxed);
                         park.send_replace(true);
@@ -1049,7 +1067,7 @@ impl Task {
                         match r {
                             Ok(r) => rd = tokio::spawn(r.run()),
                             Err(why) => {
-                                let n = if let Down::Sent(n) | Down::Shutdown(n) = &why { Some(n.clone()) } else { None };
+                                let n = said(&why);
                                 break (why, n, End::Down);
                             }
                         }
@@ -1067,7 +1085,7 @@ impl Task {
                         // The old connection may still tell why it ended.
                         let why = tokio::time::timeout(Duration::from_millis(100), &mut rd).await;
                         let why = why.ok().map(ended).filter(|w| matches!(w, Down::Received(_)));
-                        break (why.unwrap_or(Down::Lost("replaced by a new connection")), None, End::Replaced(h));
+                        break (why.unwrap_or(Down::Lost(REPLACED)), None, End::Replaced(h));
                     }
                 }
                 _ = tokio::time::sleep(wake) => {
@@ -1085,7 +1103,43 @@ impl Task {
         }
         wr.abort();
         down(why);
-        end
+        match end {
+            End::Down if self.conf.dynamic => self.stays(epoch, None, rx).await,
+            End::Again(s) if self.conf.dynamic => self.stays(epoch, Some(s), rx).await,
+            _ => end,
+        }
+    }
+
+    /// Only the engine knows whether a dynamic neighbour is still one after its session. If
+    /// not, this ends, and whoever has connected meanwhile is somebody new.
+    async fn stays(&self, epoch: u32, mut again: Option<TcpStream>, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> End {
+        self.state(0);
+        let (reply, mut answer) = oneshot::channel();
+        let _ = self.engine.send(Event::Stays { peer: self.peer, epoch, reply });
+        let mut open = true;
+        loop {
+            tokio::select! {
+                r = &mut answer, if open => {
+                    if r.is_ok() {
+                        return again.map_or(End::Down, End::Again);
+                    }
+                    // `Stop` comes.
+                    open = false;
+                }
+                c = rx.recv() => match c {
+                    Some(Cmd::Incoming(s)) => again = Some(s),
+                    Some(Cmd::Conf(c)) => self.set_next(c),
+                    Some(Cmd::Step(Step::Release(_))) | None => return End::Stopped,
+                    Some(Cmd::Step(s)) => self.calm.store(!matches!(s, Step::Resume), Relaxed),
+                    Some(Cmd::Stop(_)) => {
+                        if let Some((s, from)) = again.and_then(|s| s.peer_addr().ok().map(|a| (s, a))) {
+                            let _ = self.back.send(Accepted { vrf: self.sess.vrf.clone(), from, s, asked: false });
+                        }
+                        return End::Stopped;
+                    }
+                }
+            }
+        }
     }
 
     /// After the engine closed a session, its `Stop` follows right away.

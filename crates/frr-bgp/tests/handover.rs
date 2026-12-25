@@ -536,3 +536,47 @@ fn dynamic_neighbours() {
     }
     d.wait("show bgp summary", "127.0.0.58");
 }
+
+/// Neighbours lose their connection in the middle and come back at once.
+#[test]
+fn neighbours_come_back_meanwhile() {
+    let p = port();
+    let more = " neighbor 127.0.0.71 passive\n timers bgp 1 3\n neighbor D peer-group\n neighbor D remote-as external\n bgp listen range 127.0.0.72/30 peer-group D\n";
+    let mut d = Node::start("127.0.0.70", p, &side(70, 71, p, 65002, more));
+    let all = [71, 72, 73, 74];
+    let connect = |n: u8| {
+        let mut m = Manual::connect(n, 70, p);
+        m.s.write_all(&Manual::open(n).encode()).unwrap();
+        m
+    };
+    let up = |m: &mut Manual, n: u8| {
+        for want in [wire::MSG_OPEN, wire::MSG_KEEPALIVE] {
+            let x = m.msg().unwrap_or_else(|| panic!("{n}: the connection ends"));
+            assert_eq!(x[18], want, "{n}: {x:?}");
+            m.s.write_all(&wire::keepalive()).unwrap();
+        }
+        m.s.write_all(&announce(n as u32 * 10, 10, &format!("127.0.0.{n}"))).unwrap();
+    };
+    let mut now: Vec<Manual> = all.map(connect).into();
+    now.iter_mut().zip(all).for_each(|(m, n)| up(m, n));
+    d.wait("show memory", "40 prefixes, 40 paths");
+    for round in 0..6 {
+        let (old, new) = (now, &mut Vec::new());
+        d.try_replace(|| {
+            // Nobody reads or accepts any more.
+            std::thread::sleep(Duration::from_millis(300));
+            drop(old);
+            new.extend(all.map(connect));
+            if round % 3 == 2 { Err("no".into()) } else { Ok(()) }
+        }).ok();
+        new.iter_mut().zip(all).for_each(|(m, n)| up(m, n));
+        d.wait("show memory", "40 prefixes, 40 paths");
+        std::thread::sleep(Duration::from_millis(200));
+        now = std::mem::take(new);
+        now.iter_mut().zip(all).for_each(|(m, n)| {
+            m.s.write_all(&wire::keepalive()).unwrap();
+            let v = d.about(n);
+            assert_eq!((&v["bgpState"], &v["remoteRouterId"]), (&"Established".into(), &format!("127.0.0.{n}").into()), "round {round}: {v}");
+        });
+    }
+}
