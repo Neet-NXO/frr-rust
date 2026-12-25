@@ -53,7 +53,9 @@ impl Engine {
         let no = Sg::default();
         let x = e.sources.get(&s).map_or(&no, |b| &**b);
         let own = x.e.join_set() | x.e.include & (dr | x.e.asserts.iter().filter(|a| a.won).fold(0, |s, a| s | bit(a.vif)));
-        let wanted = (joins & !x.rpt_set() | members & !(x.exclude & self.dr_set)) & !(st.e.losers() & !rpf_rp) | own;
+        // Who has lost the Assert for the group does not serve its members, even next to the RP.
+        let members = members & !st.e.losers();
+        let wanted = joins & !x.rpt_set() & !(st.e.losers() & !rpf_rp) | members & !(x.exclude & self.dr_set) | own;
         let could = if rpf.vif.is_some() && (x.spt || e.kind != Kind::Asm || rpf.connected) { wanted & !rpf.set() & !x.mute } else { 0 };
         let mut tracking = wanted;
         if x.e.joined {

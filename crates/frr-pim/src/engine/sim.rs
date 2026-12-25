@@ -194,6 +194,17 @@ pub struct Net {
     pub messages: u32,
     /// Routers 0 and 1 are an MLAG pair.
     pair: bool,
+    pause: Option<Pause>,
+}
+
+/// A router whose old process has stopped working. The new one does not begin before the end.
+struct Pause {
+    r: usize,
+    end: Ms,
+    /// For the new process, unless it fails.
+    state: Option<Vec<u8>>,
+    /// What waits in the sockets.
+    later: Vec<Box<dyn FnOnce(&mut Engine)>>,
 }
 
 /// When, by whom, and what.
@@ -218,7 +229,7 @@ impl Net {
     /// `at[r]`: the links router `r` is on.
     pub fn new(at: &[&[u32]], conf: impl Fn(&mut Engine)) -> Net {
         SENT.with(|s| s.borrow_mut().clear());
-        let mut n = Net { now: 1000, r: vec![], links: 0, down: HashSet::new(), seen: BTreeMap::new(), messages: 0, pair: false };
+        let mut n = Net { now: 1000, r: vec![], links: 0, down: HashSet::new(), seen: BTreeMap::new(), messages: 0, pair: false, pause: None };
         for (r, links) in at.iter().enumerate() {
             let k = Rc::new(RefCell::new(Kernel::default()));
             let mut e = Engine::new(false, 77 + r as u64 * 1_000_003, Box::new(Hands(k.clone())), Box::new(NoFilters));
@@ -287,6 +298,34 @@ impl Net {
         Route { nexthops: n, connected: false, distance: 110, metric: best(from).min(999), prefix_len: 32, ..Route::default() }
     }
 
+    /// A packet or something else for a router's engine.
+    fn tell(&mut self, r: usize, f: impl FnOnce(&mut Engine) + 'static) {
+        match &mut self.pause {
+            Some(p) if p.r == r => p.later.push(Box::new(f)),
+            _ => f(&mut self.r[r].e),
+        }
+    }
+
+    fn pause(&mut self, r: usize, ms: Ms, fails: bool) {
+        let state = written(&mut self.r[r].e);
+        self.pause = Some(Pause { r, end: self.now + ms, state: (!fails).then_some(state), later: vec![] });
+    }
+    fn go_on(&mut self) {
+        let Pause { r, state, later, .. } = self.pause.take().unwrap();
+        let x = &mut self.r[r];
+        x.e.advance(self.now);
+        if let Some(s) = state {
+            let k = x.k.take();
+            (x.e, x.k) = x.heir(&s, &k);
+            x.k.borrow_mut().news.clear();
+            x.e.advance(self.now);
+            x.e.recheck();
+        }
+        later.into_iter().for_each(|f| f(&mut x.e));
+        x.e.hold = false;
+        x.e.advance(self.now);
+    }
+
     fn exchange(&mut self) {
         for _ in 0..200 {
             let mut idle = true;
@@ -348,20 +387,24 @@ impl Net {
     fn transmit(&mut self, r: usize, to: SendTo, data: &[u8]) {
         if to.dst.is_multicast() {
             for x in self.on(to.ifindex).into_iter().filter(|x| *x != r) {
-                if to.proto == 17 {
-                    self.r[x].e.autorp_packet(to.ifindex, to.src, data);
-                } else if to.proto == pim::PROTO {
-                    self.r[x].e.pim_packet(to.ifindex, to.src, to.dst, data);
-                } else {
-                    self.r[x].e.gm_packet(to.ifindex, to.src, to.dst, true, data);
-                }
+                let d = data.to_vec();
+                self.tell(x, move |e| {
+                    if to.proto == 17 {
+                        e.autorp_packet(to.ifindex, to.src, &d);
+                    } else if to.proto == pim::PROTO {
+                        e.pim_packet(to.ifindex, to.src, to.dst, &d);
+                    } else {
+                        e.gm_packet(to.ifindex, to.src, to.dst, true, &d);
+                    }
+                });
             }
             return;
         }
         let Some(x) = (0..self.r.len()).find(|x| self.r[*x].ifs.iter().any(|i| i.addrs[0].0 == to.dst)) else { return };
         let way = self.route(x, to.src);
         let Some(i) = way.nexthops.first().map(|n| n.ifindex) else { return };
-        self.r[x].e.pim_packet(i, to.src, to.dst, data);
+        let d = data.to_vec();
+        self.tell(x, move |e| e.pim_packet(i, to.src, to.dst, &d));
         if data[0] & 15 == pim::REGISTER && data[4] & 0x40 == 0 {
             let (s, g) = pim::inner_header(&data[8..]).unwrap();
             self.forward(x, REG_VIF, s, g, 16);
@@ -378,7 +421,7 @@ impl Net {
         };
         let k = self.r[r].k.clone();
         if find(&k.borrow()).is_none() && vif != REG_VIF {
-            self.r[r].e.no_cache(vif, s, g);
+            self.tell(r, move |e| e.no_cache(vif, s, g));
         }
         let Some(key) = find(&k.borrow()) else { return };
         let (iif, oifs, upcall) = {
@@ -398,13 +441,13 @@ impl Net {
         };
         if iif != vif {
             if upcall && vif != REG_VIF {
-                self.r[r].e.wrong_vif(vif, s, g);
+                self.tell(r, move |e| e.wrong_vif(vif, s, g));
             }
             return;
         }
         for o in vifs(oifs & !bit(vif)) {
             if o == REG_VIF {
-                self.r[r].e.whole_packet(&pim::null_packet(s, g));
+                self.tell(r, move |e| e.whole_packet(&pim::null_packet(s, g)));
                 continue;
             }
             let l = k.borrow().vifs[&o];
@@ -431,15 +474,21 @@ impl Net {
                 self.swap(step % self.r.len());
             }
             self.exchange();
-            self.r.iter_mut().for_each(|r| r.e.hold = false);
-            let next = self.r.iter().filter_map(|r| r.e.deadline()).min().unwrap_or(end).max(self.now + 1).min(end);
+            let paused = self.pause.as_ref().map(|p| (p.r, p.end));
+            let works = |r: usize| paused.is_none_or(|p| p.0 != r);
+            self.r.iter_mut().enumerate().filter(|r| works(r.0)).for_each(|r| r.1.e.hold = false);
+            let due = self.r.iter().enumerate().filter_map(|(i, r)| if works(i) { r.e.deadline() } else { r.e.next_hello() });
+            let next = due.chain(paused.map(|p| p.1)).min().unwrap_or(end).max(self.now + 1).min(end);
             if self.now == end {
                 return;
             }
             self.now = next;
-            for r in &mut self.r {
+            for (i, r) in self.r.iter_mut().enumerate() {
                 r.k.borrow_mut().now = next;
-                r.e.advance(next);
+                if works(i) { r.e.advance(next) } else { r.e.hellos(next) }
+            }
+            if paused.is_some_and(|p| p.1 <= next) {
+                self.go_on();
             }
         }
     }
@@ -506,7 +555,8 @@ impl Net {
         };
         let b = m.encode(src, dst);
         for r in self.on(l) {
-            self.r[r].e.gm_packet(l, src, dst, true, &b);
+            let b = b.clone();
+            self.tell(r, move |e| e.gm_packet(l, src, dst, true, &b));
         }
         self.exchange();
     }
@@ -662,6 +712,68 @@ fn a_long_pause() {
         e.hold = false;
         n.stream(1, s, g, 10).iter().for_each(|x| expect(x, &[2, 3, 4]));
         assert!(n.r.iter().flat_map(|r| r.e.vifs.iter().flatten()).flat_map(|x| x.neighbors.values()).all(|x| x.since < 5000));
+    }
+}
+
+/// Members and sources come and go, and one router after the other makes a pause: a new process
+/// takes over, or fails. When it is quiet everybody gets once what he wants.
+#[test]
+fn pauses_at_any_time() {
+    // With the links that have members.
+    let nets: &[(&[&[u32]], &[u32])] = &[
+        (LINE, &[4]),
+        (&[&[1, 2], &[2, 3], &[2, 4]], &[2, 3, 4]),
+        (&[&[1, 3], &[1, 3], &[3, 4], &[3, 5]], &[3, 4, 5]),
+        (&[&[1, 2, 4], &[2, 3], &[4, 5], &[3, 5, 6]], &[4, 6]),
+        (&[&[1, 2, 5], &[2, 3], &[3, 4, 5]], &[4]),
+        (&[&[1, 2, 3], &[2, 4], &[3, 4]], &[4]),
+    ];
+    // These numbers have found something.
+    for (seed, (i, (at, to))) in [800, 2300].into_iter().flat_map(|s| nets.iter().enumerate().map(move |n| (s, n))) {
+        // Everyone as the RP, SSM, and dense mode.
+        for mode in 0..at.len() + 2 {
+            let ssm = mode == at.len();
+            let mut n = Net::new(at, |e| match mode {
+                m if m < at.len() => rp(m)(e),
+                _ if ssm => {}
+                _ => dense(e),
+            });
+            n.run(10_000);
+            let (mut rng, srcs) = (proto_rt::Rng::new((seed + i * 10 + mode) as u64), [ip("10.0.1.100"), ip("10.0.1.101")]);
+            let (mut members, mut sends) = (BTreeSet::new(), BTreeSet::new());
+            let report = |n: &mut Net, (l, g): (u32, IpAddr), on: bool| match (ssm, on) {
+                (true, on) => n.report(l, 200, if on { RecordType::Allow } else { RecordType::Block }, g, &srcs),
+                (false, on) => n.report(l, 200, if on { RecordType::ToEx } else { RecordType::ToIn }, g, &[]),
+            };
+            for step in 0..1200 {
+                let (quiet, any) = (step % 120 >= 85, |rng: &mut proto_rt::Rng, n: usize| rng.range(0, n as u64 - 1) as usize);
+                if !quiet && any(&mut rng, 10) == 0 {
+                    let g = Ipv4Addr::new(if ssm { 232 } else { 239 }, 1, 1, any(&mut rng, 3) as u8).into();
+                    if any(&mut rng, 2) == 0 {
+                        let x = (to[any(&mut rng, to.len())], g);
+                        let on = !members.remove(&x);
+                        if on { members.insert(x); }
+                        report(&mut n, x, on);
+                    } else {
+                        let x = (srcs[any(&mut rng, 2)], g);
+                        if !sends.remove(&x) { sends.insert(x); }
+                    }
+                }
+                if !quiet && n.pause.is_none() && any(&mut rng, 10) == 0 {
+                    n.pause(any(&mut rng, at.len()), rng.range(10, 5000), rng.range(0, 1) == 0);
+                }
+                // They answer all queries.
+                if step % 3 == 0 {
+                    members.iter().for_each(|x| report(&mut n, *x, true));
+                }
+                for (s, g) in &sends {
+                    let got = n.data(1, *s, *g);
+                    let ok = |l: &u32| !members.contains(&(*l, *g)) || got.get(&(*l as usize)) == Some(&1);
+                    assert!(step % 120 < 115 || to.iter().all(ok), "net {i} mode {mode} at {}: ({s},{g}) {got:?} {members:?}", n.now);
+                }
+                n.run(500);
+            }
+        }
     }
 }
 
