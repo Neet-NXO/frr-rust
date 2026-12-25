@@ -663,14 +663,19 @@ const FRA_DSCP: u16 = 25;
 
 /// Add or delete a policy routing rule.
 pub fn rule(s: &mut NlSock, add: bool, r: &Rule) -> R {
-    let new = put_rule(s, add, r, true);
     let ports = r.proto != 0 || r.sport.is_some() || r.dport.is_some();
-    if !add || new.is_err() || !ports && r.dscp.is_none() || dump_rules(s).contains(r) {
-        return new;
+    if !add || !ports && r.dscp.is_none() {
+        return put_rule(s, add, r, true);
     }
     // Kernels ignore what they do not know without a word, and the rule would catch all
-    // packets.
-    put_rule(s, false, r, true)?;
+    // packets. So try it first for an interface that cannot exist.
+    let trial = Rule { iif: "frr/probe".into(), ..r.clone() };
+    put_rule(s, true, &trial, true)?;
+    let known = dump_rules(s).contains(&trial);
+    put_rule(s, false, &trial, true)?;
+    if known {
+        return put_rule(s, true, r, true);
+    }
     let Some(d) = r.dscp.filter(|_| !ports) else {
         let text = if r.dscp.is_none() { "protocols and ports (Linux 4.17 can)" } else { "all of this" };
         return Err(NlError { errno: libc::EOPNOTSUPP, text: format!("this kernel cannot match {text}") });
