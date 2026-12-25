@@ -493,6 +493,29 @@ mod tests {
         assert_eq!((m.sessions[&7].s.state, m.sessions[&7].s.stats.downs), (Up, 0));
     }
 
+    /// A new process can die as soon as it has begun, and then the next one needs the file.
+    #[test]
+    fn saved_all_the_time() {
+        let path = std::env::temp_dir().join(format!("bfd-saved-{}", std::process::id()));
+        let now = Instant::now();
+        let saved = || Store::open(&path, true).unwrap().1.into_iter().map(|r| (r.s.discr, r.port, r.conf)).collect::<Vec<_>>();
+        let mut m = configured();
+        m.state_file = path.clone();
+        m.open_store(false);
+        let id = only(&m, "127.0.0.2");
+        up(&mut m, id, now);
+        let what = [(id, m.sessions[&id].sock.as_ref().unwrap().2, m.sessions[&id].conf.as_ref().map(PeerKey::number))];
+        assert_eq!(saved(), what);
+        let mut new = successor(&m);
+        new.state_file = path.clone();
+        adopt(&mut new, &mut m, now).unwrap();
+        new.tick(now);
+        assert_eq!(saved(), what);
+        new.go(now);
+        assert_eq!(saved(), what);
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// Sessions wait for their clients, which hear of what they have missed.
     #[test]
     fn clients_come_back() {

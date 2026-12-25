@@ -1737,6 +1737,8 @@ impl Protocol for Manager {
     fn overlap(&mut self, now: Instant) {
         while let Some(id) = self.timers.pop(now) {
             self.carry_out(id, now, |s, keys, out| s.send(now, keys, out));
+            // The new one can die before it has written anything.
+            self.save(id);
             if let Some(t) = self.sessions.get(&id).and_then(|e| e.s.send_at(now)) {
                 self.timers.set(id, t);
             }
@@ -1762,8 +1764,9 @@ impl Protocol for Manager {
     fn go(&mut self, now: Instant) {
         self.begun = now;
         self.go_on(now);
-        // The old process no longer uses it. Everything is written to it in a moment.
+        // The old process no longer uses it.
         self.open_store(false);
+        self.sessions.keys().copied().collect::<Vec<_>>().into_iter().for_each(|id| self.save(id));
         self.dirty = true;
     }
 

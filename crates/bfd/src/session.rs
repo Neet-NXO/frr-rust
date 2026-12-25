@@ -262,7 +262,7 @@ impl Session {
             used_rx: self.used_rx,
             polling: self.polling,
             since,
-            seq_tx: self.seq.tx,
+            seq_tx: self.last_tx.map_or(self.seq.tx, |t| self.numbered(t)),
             how: self.seq.how,
         })
     }
@@ -1346,6 +1346,23 @@ mod tests {
                 assert!(n.run(t + 1, |n| n.s[0].state == Down) <= t);
             }
         }
+    }
+
+    /// The new process has died at once. The next one has only what the old one has saved until
+    /// then, with numbers that the neighbor accepts.
+    #[test]
+    fn dies_after_a_hand_over() {
+        let p = Params { key_chain: Some("k".into()), meticulous: true, ..fast(50, 3) };
+        let mut n = Net::new(p.clone(), p.clone());
+        n.up();
+        n.run(1000, |_| false);
+        n.s[0].share(n.now);
+        n.next[0] = Some(passed_on(&mut n.s[0]));
+        n.run(700, |_| false);
+        n.next[0] = None;
+        restart(&mut n, 30, p);
+        n.run(2000, |n| n.states() != [Up, Up]);
+        assert_eq!((n.states(), n.s[1].stats.downs, n.s[1].stats.auth_seq), ([Up, Up], 0, 0));
     }
 
     #[test]
