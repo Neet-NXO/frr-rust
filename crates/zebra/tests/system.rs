@@ -3382,6 +3382,12 @@ impl NoGap {
     }
 }
 
+impl Drop for NoGap {
+    fn drop(&mut self) {
+        let _ = (self.ip.kill(), self.ip.wait());
+    }
+}
+
 /// Something for `ip monitor` to see.
 fn noise(what: &str) {
     ip(&format!("route {what} blackhole 192.0.2.77"));

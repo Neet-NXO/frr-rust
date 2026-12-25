@@ -195,6 +195,7 @@ fn the_old_one_goes_on() {
     if !isolate() {
         return;
     }
+    router::stay(true);
     let (_z, h) = start();
     conf(&h, TWO_LINKS);
     let far = asks_for_everything(&h, Proto::Bgp);
