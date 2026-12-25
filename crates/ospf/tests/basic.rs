@@ -736,6 +736,41 @@ fn filters_come_before_ranges() {
     });
 }
 
+/// The contents of a list count at once when they change, and a list that is gone permits nothing.
+#[test]
+fn changed_lists() {
+    both(|v3| {
+        let (x, ip) = if v3 { ("2001:db8:aa::/48", "ipv6") } else { ("172.16.0.0/16", "ip") };
+        let any = |l: &str| format!("{ip} prefix-list {l} seq 9 permit any");
+        let map = format!("route-map M permit 10; match {ip} address prefix-list P");
+        let c = |lists: &str| conf(v3, &format!("redistribute static route-map M;exit;{map};exit;{lists}"), &["lo:1", "right:1"]);
+        let b = |lists: &str| conf(v3, &format!("area 1 filter-list prefix L out;exit;{lists}"), &["left:1", "lo:0", "right:0"]);
+        let mut n = chain(v3, &[("", &["lo:1", "right:1"]), ("", &["left:1", "lo:0", "right:0"]), ("", &["left:0", "lo:0"])]);
+        let lo1 = lo(v3, 1);
+        n.configure(0, &c(&any("P")));
+        n.configure(1, &b(&any("L")));
+        n.redist(0, Proto::Static, x, None);
+        n.run(100_000);
+        assert!(n.metric(2, x).is_some() && n.metric(2, &lo1).is_some());
+        for (i, deny) in [format!("{};{ip} prefix-list P seq 5 deny {x}", any("P")), String::new()].into_iter().enumerate() {
+            n.configure(0, &c(&deny));
+            n.run(1000);
+            assert_eq!(n.metric(2, x), None, "{i}");
+            n.configure(0, &c(&any("P")));
+            n.run(20_000);
+            assert!(n.metric(2, x).is_some());
+        }
+        for (i, deny) in [format!("{};{ip} prefix-list L seq 5 deny {lo1}", any("L")), String::new()].into_iter().enumerate() {
+            n.configure(1, &b(&deny));
+            n.run(1000);
+            assert_eq!(n.metric(2, &lo1), None, "{i}");
+            n.configure(1, &b(&any("L")));
+            n.run(20_000);
+            assert!(n.metric(2, &lo1).is_some());
+        }
+    });
+}
+
 /// Packets for the missing parts of an aggregate end where it was made.
 #[test]
 fn aggregates_do_not_loop() {

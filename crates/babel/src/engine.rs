@@ -361,7 +361,7 @@ impl Engine {
         let name = self.name(i);
         self.conf.lists.iter().filter(|((v6, n, dir, _), _)| *v6 == p.is_ipv6() && *dir == d && n.as_ref().is_none_or(|n| n == name)).all(|((.., prefix), list)| {
             let r = if *prefix { self.filters.prefix_list(list, p) } else { self.filters.access_list(list, p) };
-            r.unwrap_or(true)
+            r == Some(true)
         })
     }
 

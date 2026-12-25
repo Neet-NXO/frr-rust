@@ -345,6 +345,29 @@ fn many_external_routes() {
 }
 
 #[test]
+fn changed_lists() {
+    let mut net = Net::new();
+    routers(&mut net, 3, &["eth0", "eth1"], "", P2P);
+    wire(&mut net, (0, "eth0"), (1, "eth0"));
+    wire(&mut net, (1, "eth1"), (2, "eth0"));
+    let map = "route-map M permit 10\n match ip address prefix-list P\nexit\n";
+    let c = |rule: &str| conf(1, "49.0001", &["lo", "eth0", "eth1"], " redistribute ipv4 static level-2 route-map M\n", P2P) + map + rule;
+    let any = "ip prefix-list P seq 9 permit any\n";
+    net.configure(0, &c(any));
+    net.redist(0, Proto::Static, "20.0.0.0/16", true);
+    net.redist(0, Proto::Static, "20.1.0.0/16", true);
+    net.run(40_000);
+    for (rule, other) in [(format!("{any}ip prefix-list P seq 5 deny 20.0.0.0/16\n"), true), (String::new(), false)] {
+        assert_ne!(net.route(2, "20.0.0.0/16"), "-");
+        net.configure(0, &c(&rule));
+        net.run(1000);
+        assert_eq!((net.route(2, "20.0.0.0/16").as_str(), net.route(2, "20.1.0.0/16") != "-"), ("-", other));
+        net.configure(0, &c(any));
+        net.run(20_000);
+    }
+}
+
+#[test]
 fn a_restarted_router_outbids_its_past() {
     let mut net = Net::new();
     routers(&mut net, 3, &["eth0", "eth1"], "", P2P);

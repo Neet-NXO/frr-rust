@@ -6,6 +6,8 @@ use ::filter::Filters;
 
 #[derive(Default)]
 pub(super) struct Tuning {
+    /// Clients have to hear again about their next hops, once the changes are complete.
+    pub(super) report: bool,
     /// Route maps as they are now, and when they take effect (`zebra route-map delay-timer`).
     next: Option<(Instant, Filters)>,
 }
@@ -19,16 +21,24 @@ impl Tuning {
 impl Server {
     /// Prefix lists and route maps have changed.
     pub(super) fn set_routing_filters(&mut self, f: Filters) {
+        if let Some(f) = self.delay_filters(f) {
+            self.use_routing_filters(f);
+        }
+    }
+
+    /// Put them off, or return them if they are to be used now.
+    pub(super) fn delay_filters(&mut self, f: Filters) -> Option<Filters> {
         let at = match (&self.tuning.next, self.conf.map_delay) {
             (_, None | Some(0)) => {
                 self.tuning.next = None;
-                return self.use_routing_filters(f);
+                return Some(f);
             }
             // The time runs since the first change.
             (Some((at, _)), _) => *at,
             (None, Some(d)) => now() + Duration::from_secs(d.into()),
         };
         self.tuning.next = Some((at, f));
+        None
     }
 
     pub(super) fn tuning_timer(&mut self, t: Instant) {

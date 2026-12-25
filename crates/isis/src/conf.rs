@@ -271,7 +271,7 @@ impl Conf {
         if self.topologies.contains_key(&crate::tlv::MT_V6) { crate::tlv::MT_V6 } else { MT_STD }
     }
     pub fn filter_list(&self, name: &str, p: &Prefix) -> bool {
-        self.filters.access_list(name, p).unwrap_or(true)
+        self.filters.access_list(name, p) == Some(true)
     }
 }
 

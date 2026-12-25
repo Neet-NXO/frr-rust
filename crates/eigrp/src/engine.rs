@@ -74,7 +74,7 @@ impl Link {
     fn permits(&self, f: &Filters, d: Dir, p: &Prefix) -> bool {
         self.lists.iter().filter(|l| l.0 == d).all(|(_, prefix, n)| {
             let r = if *prefix { f.prefix_list(n, p) } else { f.access_list(n, p) };
-            r.unwrap_or(true)
+            r == Some(true)
         })
     }
     fn is_summarized(&self, p: &Prefix) -> bool {
