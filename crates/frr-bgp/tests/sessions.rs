@@ -218,10 +218,14 @@ fn dynamic_neighbour_over_tcp() {
     let d = Daemon::start("127.0.0.28", p, "router bgp 65002\n bgp router-id 127.0.0.28\n no bgp ebgp-requires-policy\n neighbor D peer-group\n neighbor D remote-as external\n bgp listen range 127.0.0.24/29 peer-group D\n");
     let mut m = Manual::connect(27, 28, p);
     m.establish(&Manual::open(27));
+    // One that never says anything.
+    drop(Manual::connect(26, 28, p));
+    d.wait("show bgp summary", "127.0.0.26");
+    m.s.write_all(&wire::keepalive()).unwrap();
     d.wait("show bgp summary", "127.0.0.27");
     drop(m);
     let t = Instant::now();
-    while d.cmd("show bgp summary").contains("127.0.0.27") {
+    while ["127.0.0.26", "127.0.0.27"].iter().any(|a| d.cmd("show bgp summary").contains(a)) {
         assert!(t.elapsed() < Duration::from_secs(10));
         std::thread::sleep(Duration::from_millis(20));
     }

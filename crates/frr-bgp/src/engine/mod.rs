@@ -358,6 +358,8 @@ pub struct Peer {
     pub errors: u64,
     /// BFD session asked for, and whether it was seen up.
     bfd: Option<(bfd_api::SessionKey, bool)>,
+    /// A dynamic neighbour that had no connection when the timer looked last.
+    idle: bool,
 }
 
 impl Peer {
@@ -1254,6 +1256,7 @@ impl Engine {
             warned: false,
             errors: 0,
             bfd: None,
+            idle: false,
         });
         self.start_peer(id);
         Some(id)
@@ -2637,6 +2640,13 @@ impl Engine {
                     self.remove_peer(id);
                     continue;
                 }
+            }
+            // It has connected, but no session has come of it.
+            let p = self.peer_mut(id);
+            let idle = p.conf.dynamic && p.sess.is_none() && p.gr_until.is_none() && matches!(p.stats.state.load(Relaxed), 0 | 2);
+            if std::mem::replace(&mut p.idle, idle) && idle {
+                self.remove_peer(id);
+                continue;
             }
             for f in FAMILIES {
                 if self.peer(id).llgr[f as usize].is_some_and(|t| t <= now) {

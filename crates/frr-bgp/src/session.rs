@@ -811,6 +811,7 @@ impl Task {
         }
         if self.conf.delay_open > 0 {
             // Let the neighbour speak first if it wants to.
+            self.state(1);
             let _ = tokio::time::timeout(Duration::from_secs(self.conf.delay_open as u64), s.readable()).await;
         }
         let sent = mine.encode();

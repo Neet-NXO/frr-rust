@@ -895,6 +895,7 @@ impl Engine {
             warned: s.warned,
             errors: s.errors,
             bfd: s.bfd,
+            idle: false,
         };
         let mut pending = None;
         match s.session {
