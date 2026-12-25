@@ -354,6 +354,7 @@ impl Host {
             failures,
         };
         h.conf(conf);
+        h.mods.iter().for_each(|m| m.loaded(true));
         h
     }
 

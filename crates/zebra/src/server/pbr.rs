@@ -7,10 +7,11 @@ use std::fmt::Write;
 /// Priority of the rule for sequence number 0, as in FRR.
 const FIRST_RULE: u32 = 300;
 /// Rules for packets marked by a filter come before all others.
-const MARK_RULE: u32 = 200;
+pub(super) const MARK_RULE: u32 = 200;
 /// The part of the packet mark that says where a filter has redirected to.
 pub const MARK_MASK: u32 = 0x00ff_ffff;
 pub const FIRST_MARK: u32 = 0x5f_0000;
+const LAST_MARK: u32 = 0x5f_ffff;
 pub const FIRST_TABLE: u32 = 10_000;
 
 /// A rule as it is in the kernel.
@@ -57,8 +58,13 @@ pub(super) struct Pbr {
     /// For rules that need a filter, by map and sequence number.
     pub sequence_marks: BTreeMap<(String, u32), u32>,
     logged: bool,
+    next_mark: u32,
     /// Somebody touched the rules.
     pub check: bool,
+    /// The kernel is still being told about tables; the rules for them follow.
+    pub unfinished: bool,
+    /// There may be rules and tables that are not needed any more.
+    stale: bool,
     watching: bool,
 }
 
@@ -95,6 +101,21 @@ impl Server {
         }
     }
 
+    /// One that was not in use lately either: a filter that is about to be replaced may
+    /// still set it.
+    fn free_mark(&mut self) -> u32 {
+        let used: HashSet<u32> = self.pbr.marks.values().chain(self.pbr.sequence_marks.values()).chain(self.rules.old_marks()).copied().collect();
+        let next = self.pbr.next_mark.clamp(FIRST_MARK, LAST_MARK);
+        let m = (next..=LAST_MARK).chain(FIRST_MARK..next).find(|m| !used.contains(m)).expect("a free mark");
+        self.pbr.next_mark = m + 1;
+        m
+    }
+
+    /// The VRFs that stand for tables of policy routing.
+    pub(super) fn pbr_vrfs(&self) -> Vec<u32> {
+        self.pbr.tables.values().map(|t| t.0).collect()
+    }
+
     /// Resilient groups, if the kernel has them.
     fn resilience(&mut self, g: Option<rib::Resilient>) -> Option<rib::Resilient> {
         let g = g?;
@@ -119,47 +140,21 @@ impl Server {
         }
         self.pbr.marks.retain(|r, _| redirects.contains(r));
         for r in &redirects {
-            let free = (FIRST_MARK..).find(|m| !self.pbr.marks.values().chain(self.pbr.sequence_marks.values()).any(|o| o == m)).expect("a free mark");
-            self.pbr.marks.entry(*r).or_insert(free);
+            if !self.pbr.marks.contains_key(r) {
+                let m = self.free_mark();
+                self.pbr.marks.insert(*r, m);
+            }
         }
         let maps = &self.conf.pbr_maps;
         self.pbr.sequence_marks.retain(|k, _| maps.get(k).is_some_and(|m| m.needs_filter()));
-        for (k, _) in maps.iter().filter(|m| m.1.needs_filter()) {
-            let free = (FIRST_MARK..).find(|m| !self.pbr.marks.values().chain(self.pbr.sequence_marks.values()).any(|o| o == m)).expect("a free mark");
-            self.pbr.sequence_marks.entry(k.clone()).or_insert(free);
+        let new: Vec<(String, u32)> = maps.iter().filter(|m| m.1.needs_filter() && !self.pbr.sequence_marks.contains_key(m.0)).map(|m| m.0.clone()).collect();
+        for k in new {
+            let m = self.free_mark();
+            self.pbr.sequence_marks.insert(k, m);
         }
-        self.filters_dirty |= !self.pbr.sequence_marks.is_empty() || !self.pbr.tables.is_empty();
 
         // Tables.
-        let mut want: BTreeMap<Use, NextHopGroup> = BTreeMap::new();
-        for ((map, seq), m) in &self.conf.pbr_maps {
-            match &m.set {
-                Some(PbrSet::Nexthop(h)) => drop(want.insert(Use::Sequence(map.clone(), *seq), self.hops(std::slice::from_ref(h), &[]))),
-                Some(PbrSet::Group(g)) => {
-                    let of = |g: &String| self.conf.nexthop_groups.get(g);
-                    let backup = of(g).and_then(|v| of(v.backup.as_ref()?));
-                    let hops = |g: Option<&HopGroup>| g.map_or(vec![], |g| g.hops.clone());
-                    want.insert(Use::Group(g.clone()), self.hops(&hops(of(g)), &hops(backup)));
-                }
-                _ => {}
-            }
-        }
-        for r in &redirects {
-            if let Redirect::To(vrf, a) = r {
-                let n = NextHop { vrf: Some(VrfId(*vrf)), ..NextHop::gateway(*a) };
-                want.insert(Use::Redirect(*r), NextHopGroup::new(vec![n], true));
-            }
-        }
-        let gone: Vec<Use> = self.pbr.tables.keys().filter(|k| !want.contains_key(k)).cloned().collect();
-        for k in gone {
-            if let Some((vrf, ..)) = self.pbr.tables.remove(&k) {
-                for v6 in [false, true] {
-                    self.rib.set(vrf, any(v6), Proto::Static, Err(1));
-                }
-                self.rib.remove_vrf(vrf);
-            }
-        }
-        for (k, nhs) in want {
+        for (k, nhs) in self.wanted_tables() {
             let old = self.pbr.tables.get(&k).cloned();
             let resilient = if let Use::Group(g) = &k { self.conf.nexthop_groups.get(g).and_then(|g| g.resilient) } else { None };
             if old.as_ref().is_some_and(|o| o.2 == nhs && o.3 == resilient) {
@@ -168,7 +163,7 @@ impl Server {
             let range = self.conf.table_range.filter(|_| matches!(k, Use::Redirect(_)));
             let first = range.map(|r| r.0).or(self.conf.pbr_table).unwrap_or(FIRST_TABLE);
             let (vrf, table) = old.map_or_else(|| {
-                let used: HashSet<u32> = self.pbr.tables.values().map(|t| t.1).chain(self.net.links.values().filter(|l| l.is_vrf()).map(|l| l.table)).chain(self.rib.extra_tables()).collect();
+                let used: HashSet<u32> = self.pbr.tables.values().map(|t| t.1).chain(self.net.links.values().filter(|l| l.is_vrf()).map(|l| l.table)).chain(self.rib.extra_tables()).chain(self.rules.old_tables()).collect();
                 let table = (first..).find(|t| !used.contains(t)).expect("a free table");
                 if range.is_some_and(|r| table > r.1) {
                     crate::log!("ip table range: all tables are in use; continuing with {table}");
@@ -187,18 +182,63 @@ impl Server {
                 self.rib.set(vrf, any(v6), Proto::Static, if there { Ok(&a) } else { Err(1) });
             }
             self.pbr.tables.insert(k, (vrf, table, nhs, resilient));
+            self.pbr.unfinished = true;
         }
+        if !self.pbr.unfinished {
+            self.add_rules();
+        }
+    }
 
-        // Rules.
+    fn wanted_tables(&self) -> BTreeMap<Use, NextHopGroup> {
+        let mut want: BTreeMap<Use, NextHopGroup> = BTreeMap::new();
+        for ((map, seq), m) in &self.conf.pbr_maps {
+            match &m.set {
+                Some(PbrSet::Nexthop(h)) => drop(want.insert(Use::Sequence(map.clone(), *seq), self.hops(std::slice::from_ref(h), &[]))),
+                Some(PbrSet::Group(g)) => {
+                    let of = |g: &String| self.conf.nexthop_groups.get(g);
+                    let backup = of(g).and_then(|v| of(v.backup.as_ref()?));
+                    let hops = |g: Option<&HopGroup>| g.map_or(vec![], |g| g.hops.clone());
+                    want.insert(Use::Group(g.clone()), self.hops(&hops(of(g)), &hops(backup)));
+                }
+                _ => {}
+            }
+        }
+        for r in self.redirects() {
+            if let Redirect::To(vrf, a) = r {
+                let n = NextHop { vrf: Some(VrfId(vrf)), ..NextHop::gateway(a) };
+                want.insert(Use::Redirect(r), NextHopGroup::new(vec![n], true));
+            }
+        }
+        want
+    }
+
+    /// Go on with a change of the rules when the kernel has what they lead to. Each step
+    /// waits for the one before, so that packets meet either the old rules or the new ones:
+    /// tables, rules that lead to them, filters, and last the removal of what was before.
+    pub(super) fn settle_pbr(&mut self) {
+        if self.pbr.unfinished && self.in_flight == 0 && !self.rib.queued_in(self.pbr_vrfs()) {
+            self.pbr.unfinished = false;
+            self.add_rules();
+        }
+    }
+
+    /// The last step. True if there was something to do.
+    pub(super) fn finish_pbr(&mut self) -> bool {
+        if !self.pbr.stale || self.pbr.unfinished || self.filters_dirty || self.filters.pending() {
+            return false;
+        }
+        self.pbr.stale = false;
+        self.remove_old_rules();
+        true
+    }
+
+    fn add_rules(&mut self) {
+        self.filters_dirty |= !self.pbr.sequence_marks.is_empty() || !self.pbr.tables.is_empty();
         let rules = self.wanted_rules();
         if std::mem::take(&mut self.pbr.check) {
             self.pbr.rules = net::dump_rules(&mut self.ctl).into_iter().collect();
         }
-        let old: Vec<Rule> = self.pbr.rules.iter().filter(|r| !rules.contains(r)).cloned().collect();
-        for r in old {
-            self.pbr.rules.remove(&r);
-            let _ = net::rule(&mut self.ctl, false, &r);
-        }
+        self.pbr.stale = true;
         self.pbr.failed.retain(|r, _| rules.contains(r));
         for r in rules {
             if self.pbr.rules.contains(&r) || self.pbr.failed.contains_key(&r) {
@@ -211,6 +251,25 @@ impl Server {
                     self.pbr.failed.insert(r, e.to_string());
                 }
                 _ => drop(self.pbr.rules.insert(r)),
+            }
+        }
+    }
+
+    fn remove_old_rules(&mut self) {
+        let rules = self.wanted_rules();
+        let old: Vec<Rule> = self.pbr.rules.iter().filter(|r| !rules.contains(r) && !self.rules.needs(r)).cloned().collect();
+        for r in old {
+            self.pbr.rules.remove(&r);
+            let _ = net::rule(&mut self.ctl, false, &r);
+        }
+        let want = self.wanted_tables();
+        let gone: Vec<Use> = self.pbr.tables.keys().filter(|k| !want.contains_key(k)).cloned().collect();
+        for k in gone {
+            if let Some((vrf, ..)) = self.pbr.tables.remove(&k) {
+                for v6 in [false, true] {
+                    self.rib.set(vrf, any(v6), Proto::Static, Err(1));
+                }
+                self.rib.remove_vrf(vrf);
             }
         }
     }
@@ -262,7 +321,7 @@ impl Server {
     /// Remove rules of a previous run (`all`: ours as well).
     pub(super) fn sweep_rules(&mut self, all: bool) {
         for r in net::dump_rules(&mut self.ctl) {
-            if all || !self.pbr.rules.contains(&r) {
+            if all || !self.pbr.rules.contains(&r) && !self.rules.needs(&r) {
                 let _ = net::rule(&mut self.ctl, false, &r);
             }
         }

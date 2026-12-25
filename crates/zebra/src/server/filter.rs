@@ -3,7 +3,9 @@
 
 use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
+use std::sync::Arc;
 
 type Done = Box<dyn Fn(String, Option<String>) + Send>;
 
@@ -12,17 +14,22 @@ pub struct Filters {
     names: &'static [&'static str],
     /// Called with what has been written, and why it could not be.
     done: Option<Done>,
-    tx: Option<Sender<(String, Vec<&'static str>)>>,
+    tx: Option<Sender<(u64, String, Vec<&'static str>)>>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// What was asked for last.
     last: String,
+    /// How often something was asked for, and how much of that has been dealt with.
+    asked: u64,
+    settled: Arc<AtomicU64>,
     /// Tables of a previous run that stay as they are for now.
     keep: Vec<&'static str>,
     pub on_start: super::ThreadStart,
 }
 
 /// Those that follow from the state of the server.
-pub const TABLES: [&str; 4] = ["inet frr_evpn", "bridge frr_evpn", "inet frr_flowspec", "inet frr_pbr"];
+pub const TABLES: [&str; 4] = [EVPN[0], EVPN[1], FLOWS, "inet frr_pbr"];
+pub const EVPN: [&str; 2] = ["inet frr_evpn", "bridge frr_evpn"];
+pub const FLOWS: &str = "inet frr_flowspec";
 
 /// The tables in the kernel, one per line.
 fn there() -> String {
@@ -55,16 +62,28 @@ fn apply(names: &[&str], tables: &str, old: &str) -> io::Result<()> {
 
 impl Filters {
     pub fn new(names: &'static [&'static str], on_start: super::ThreadStart, done: Option<Done>) -> Filters {
-        Filters { names, done, tx: None, thread: None, last: String::new(), keep: vec![], on_start }
+        Filters { names, done, tx: None, thread: None, last: String::new(), asked: 0, settled: Arc::default(), keep: vec![], on_start }
     }
 
-    /// To be called first, if at all: until `start`, tables that a previous run has left
-    /// stay, as what they were made from may not be back yet. Others are written at once.
-    /// Returns those.
-    pub fn keep_old(&mut self) -> &[&'static str] {
+    /// To be called first, if at all. What a previous run has left goes with the next `set`,
+    /// but those of `names` stay until `release`, as what they are made from comes from
+    /// elsewhere. Returns those of them that are there.
+    pub fn keep_old(&mut self, names: &[&'static str]) -> Vec<&'static str> {
         let old = there();
-        self.keep = self.names.iter().copied().filter(|n| old.contains(n)).collect();
-        &self.keep
+        self.keep = names.iter().copied().filter(|n| old.contains(n)).collect();
+        if self.names.iter().any(|n| old.contains(n)) {
+            self.last = "unknown".into();
+        }
+        self.keep.clone()
+    }
+
+    /// The next `set` replaces these.
+    pub fn release(&mut self, names: &[&str]) {
+        let n = self.keep.len();
+        self.keep.retain(|k| !names.contains(k));
+        if self.keep.len() != n {
+            self.last = "unknown".into();
+        }
     }
 
     /// Replaces the tables of a previous run.
@@ -72,6 +91,11 @@ impl Filters {
         self.keep.clear();
         self.last = "unknown".into();
         self.set(tables);
+    }
+
+    /// The kernel does not have yet what was asked for last.
+    pub fn pending(&self) -> bool {
+        self.settled.load(Ordering::Acquire) != self.asked
     }
 
     pub fn active(&self) -> bool {
@@ -84,14 +108,14 @@ impl Filters {
         }
         self.last = tables.clone();
         if self.tx.is_none() {
-            let (tx, rx) = channel::<(String, Vec<&'static str>)>();
-            let (start, names, done) = (self.on_start.clone(), self.names, self.done.take());
+            let (tx, rx) = channel::<(u64, String, Vec<&'static str>)>();
+            let (start, names, done, settled) = (self.on_start.clone(), self.names, self.done.take(), self.settled.clone());
             let t = std::thread::Builder::new().name("filters".into()).spawn(move || {
                 (start.0)();
                 let mut old = there();
-                while let Ok((mut t, mut kept)) = rx.recv() {
+                while let Ok((mut n, mut t, mut kept)) = rx.recv() {
                     while let Ok(newer) = rx.try_recv() {
-                        (t, kept) = newer;
+                        (n, t, kept) = newer;
                     }
                     let names: Vec<&str> = names.iter().copied().filter(|n| !kept.contains(n)).collect();
                     if !kept.is_empty() {
@@ -107,6 +131,7 @@ impl Filters {
                             }
                         }
                     }
+                    settled.store(n, Ordering::Release);
                     if let Some(f) = &done {
                         f(t, error);
                     }
@@ -118,7 +143,8 @@ impl Filters {
             }
         }
         if let Some(tx) = &self.tx {
-            let _ = tx.send((tables, self.keep.clone()));
+            self.asked += 1;
+            let _ = tx.send((self.asked, tables, self.keep.clone()));
         }
     }
 

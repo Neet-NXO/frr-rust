@@ -216,6 +216,8 @@ impl Running {
             ted: Some(Box::new(move |sink| Box::new(ted_api::watch(t.services(), &ted_api::Protocol::ALL, sink)))),
             spawn,
             on_thread_start: Arc::new(move || e.enter()),
+            wait_for_rules: true,
+            kept_forwarding: self.ctx.kept_forwarding(),
             ..Default::default()
         })?;
         self.mib.set(Some(bgp.mib()));
@@ -238,7 +240,7 @@ impl Running {
             let old = st.bgp.take();
             return old.map_or(Ok(()), |(b, w)| {
                 drop(w);
-                b.stop()
+                b.stop(false)
             });
         }
         let (conf, _) = st.tree.compile()?;
@@ -295,13 +297,13 @@ impl Instance for Running {
         Some(self.mib.clone())
     }
 
-    fn stop(&self, _why: Stop) {
+    fn stop(&self, why: Stop) {
         let mut st = self.lock();
         st.stopped = true;
         self.mib.set(None);
         if let Some((b, w)) = st.bgp.take() {
             drop(w);
-            let _ = b.stop();
+            let _ = b.stop(why == Stop::Restart || context::survives());
         }
     }
 }

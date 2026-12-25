@@ -223,6 +223,8 @@ pub struct Proc {
     before: BTreeMap<String, Note>,
     /// We take the place of another instance.
     again: bool,
+    /// Packets have been forwarded all the time since that one ended.
+    kept: bool,
     /// What the RIB knows of the grace period.
     limit: Option<Option<u32>>,
     started: Ms,
@@ -290,7 +292,7 @@ impl Proc {
         Ok(Proc {
             v3, rib, handle, wall: 0, links: BTreeMap::new(), vrfs: BTreeMap::new(), confs: vec![], members: vec![],
             subscribed: BTreeSet::new(), bfd: BfdSessions::default(), synced: BTreeSet::new(), ted, api: None, buf: vec![0; 65536],
-            before: read_notes(&file), file, noted: BTreeMap::new(), again: ctx.restarted(), limit: None, started: 0,
+            before: read_notes(&file), file, noted: BTreeMap::new(), again: ctx.restarted(), kept: ctx.kept_forwarding(), limit: None, started: 0,
         })
     }
 
@@ -446,7 +448,8 @@ impl Proc {
         e.timers.set(T::Sweep, now + 60_000);
         let Some(period) = c.gr.restart else { return };
         let known = self.before.remove(&key(name));
-        if now > self.started + 30_000 || !(self.v3 || c.opaque) {
+        // Without a way for their packets the neighbors must not go on as if we were there.
+        if !self.kept || now > self.started + 30_000 || !(self.v3 || c.opaque) {
             return;
         }
         match known {

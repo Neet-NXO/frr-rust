@@ -66,9 +66,16 @@ impl Engine {
             let mut want = open_message(&new.0, &new.1);
             self.peer_mut(id).given = Some(new);
             let Some((mut ours, theirs)) = Self::opens(self.peer(id)).filter(|_| self.changes_capabilities(id)) else { continue };
-            // That we have restarted was only of interest at the beginning.
+            // That we have restarted was only of interest at the beginning, as is whether
+            // we went on to forward packets.
             if let (Some(a), Some(b)) = (&mut want.gr, &ours.gr) {
                 a.restarting = b.restarting;
+                for x in &mut a.families {
+                    x.1 = b.families.iter().find(|o| o.0 == x.0).map_or(x.1, |o| o.1);
+                }
+            }
+            for x in &mut want.llgr {
+                x.1 = ours.llgr.iter().find(|o| o.0 == x.0).map_or(x.1, |o| o.1);
             }
             let list: Vec<Entry> = difference(&ours, &want).into_iter().filter(|(a, code, v)| ours.change(*a == SET, *code, v)).collect();
             if list.is_empty() {

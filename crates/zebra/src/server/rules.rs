@@ -1,0 +1,180 @@
+//! Rules come before routes. Filters and policy routing have to be complete in the kernel
+//! before a route is written there, at the start as well as after a change.
+//!
+//! What a previous run has left is replaced as a whole. The filters from Flowspec come from
+//! the neighbours of BGP, so the old ones stay until BGP says that it has them all.
+
+use super::pbr::{Rule, MARK_RULE};
+use super::*;
+
+/// Routes do not wait any longer than this for `nft`, at the start and later.
+const PATIENCE: (Duration, Duration) = (Duration::from_secs(30), Duration::from_secs(5));
+/// For BGP to connect, after all have their configuration.
+const CONNECT: Duration = Duration::from_secs(1);
+/// How long to wait for BGP if it does not say.
+const LIMIT: Duration = Duration::from_secs(120);
+
+#[derive(Default)]
+pub(super) struct Rules {
+    /// When our configuration was complete, and that of the others.
+    pub loaded: Option<Instant>,
+    all_loaded: Option<Instant>,
+    /// When the first routes were allowed.
+    pub open: Option<Instant>,
+    /// Who wants to know that.
+    told: Vec<Sender<()>>,
+    blocked: Option<Instant>,
+    /// The rules change all the time, so routes go on without waiting until then.
+    free: Option<Instant>,
+    old: Option<OldFlows>,
+}
+
+/// What the Flowspec filters of a previous run refer to.
+#[derive(Default)]
+struct OldFlows {
+    since: Option<Instant>,
+    limit: Option<Duration>,
+    /// The new filters are being written.
+    replaced: bool,
+    marks: Vec<u32>,
+    tables: BTreeSet<u32>,
+    nexthops: HashSet<u32>,
+}
+
+impl Rules {
+    pub fn old_marks(&self) -> impl Iterator<Item = &u32> {
+        self.old.iter().flat_map(|o| &o.marks)
+    }
+    pub fn old_tables(&self) -> impl Iterator<Item = u32> + '_ {
+        self.old.iter().flat_map(|o| o.tables.iter().copied())
+    }
+    /// Does an old filter need this rule of the kernel?
+    pub fn needs(&self, r: &Rule) -> bool {
+        r.priority == MARK_RULE && r.mark.is_some_and(|(m, _)| self.old_marks().any(|o| *o == m))
+    }
+    /// The next hops that the old filters need, of `all`.
+    pub fn needed_nexthops(&self, all: &[KNexthop]) -> HashSet<u32> {
+        let Some(o) = &self.old else { return HashSet::new() };
+        let used = all.iter().filter(|n| o.nexthops.contains(&n.id));
+        used.flat_map(|n| n.group.iter().map(|m| m.0).chain([n.id])).collect()
+    }
+    /// Note a route of a previous run.
+    pub fn old_route(&mut self, table: u32, nhid: u32) {
+        if let Some(o) = self.old.as_mut().filter(|o| o.tables.contains(&table)) {
+            o.nexthops.insert(nhid);
+        }
+    }
+}
+
+impl Server {
+    /// Keep the old Flowspec filters and what they need.
+    pub(super) fn keep_old_flows(&mut self) {
+        let mut o = OldFlows { since: Some(now()), ..Default::default() };
+        for r in net::dump_rules(&mut self.ctl).into_iter().filter(|r| r.priority == MARK_RULE) {
+            o.marks.extend(r.mark.map(|m| m.0));
+            o.tables.insert(r.table);
+        }
+        // Those of VRFs belong to others.
+        o.tables.remove(&(libc::RT_TABLE_MAIN as u32));
+        for l in self.net.links.values().filter(|l| l.is_vrf()) {
+            o.tables.remove(&l.table);
+        }
+        self.rules.old = Some(o);
+    }
+
+    /// Our configuration is complete; `all`: so is that of the protocols.
+    pub(super) fn loaded(&mut self, all: bool, tell: Option<Sender<()>>) {
+        if all {
+            self.rules.all_loaded.get_or_insert_with(now);
+        }
+        if self.rules.loaded.is_none() {
+            self.rules.loaded = Some(now());
+            self.net_dirty = true;
+            self.filters_dirty = true;
+        }
+        match tell {
+            Some(t) if self.rules.open.is_none() => self.rules.told.push(t),
+            Some(t) => {
+                let _ = t.send(());
+            }
+            None => {}
+        }
+    }
+
+    /// Whether routes may be written: the kernel has all rules, or it takes too long.
+    pub(super) fn rules_first(&mut self) -> bool {
+        if self.rules.loaded.is_none() {
+            return false;
+        }
+        let busy = self.net_dirty || self.filters_dirty || self.filters.pending() || self.pbr.unfinished;
+        if busy && self.rules.free.is_none_or(|t| t <= now()) {
+            let t = *self.rules.blocked.get_or_insert_with(now);
+            if now() < t + self.patience() {
+                return false;
+            }
+            if self.rules.open.is_none() {
+                crate::log!("the packet filters are not complete after {} s; going on with the routes", PATIENCE.0.as_secs());
+            }
+            self.rules.free = Some(now() + PATIENCE.1);
+        }
+        self.rules.blocked = None;
+        if self.rules.open.is_none() {
+            self.rules.open = Some(now());
+            for t in self.rules.told.drain(..) {
+                let _ = t.send(());
+            }
+            // What a previous run has left can go now.
+            self.sweep_at = Some(now());
+        }
+        true
+    }
+
+    fn patience(&self) -> Duration {
+        if self.rules.open.is_none() { PATIENCE.0 } else { PATIENCE.1 }
+    }
+
+    pub(super) fn rules_next(&self) -> Option<Instant> {
+        self.rules.blocked.map(|t| t + self.patience()).into_iter().chain(self.old_flows_end()).min()
+    }
+
+    pub(super) fn limit_old_flows(&mut self, limit: Option<Duration>) {
+        if let Some(o) = &mut self.rules.old {
+            o.limit = limit;
+        }
+    }
+
+    /// When the old Flowspec filters go at the latest.
+    fn old_flows_end(&self) -> Option<Instant> {
+        let o = self.rules.old.as_ref().filter(|o| !o.replaced)?;
+        if self.holds.contains_key(&Proto::Bgp) || self.clients.values().any(|c| c.proto == Proto::Bgp) {
+            // BGP itself goes on without neighbours that do not answer. This is for when it hangs.
+            return Some(o.since? + o.limit.unwrap_or(LIMIT) + Duration::from_secs(5));
+        }
+        self.rules.all_loaded.map(|t| t + CONNECT)
+    }
+
+    /// BGP has all rules, or there will be none.
+    pub(super) fn flows_complete(&mut self) {
+        let g = self.rib.generation(Proto::Bgp);
+        self.net_dirty |= !self.own.flows.purge(|o| o.0 == Proto::Bgp && o.1 != g).is_empty();
+        if let Some(o) = self.rules.old.as_mut().filter(|o| !o.replaced) {
+            o.replaced = true;
+            self.filters.release(&[filter::FLOWS]);
+            self.filters_dirty = true;
+        }
+    }
+
+    pub(super) fn rules_timer(&mut self) {
+        if self.old_flows_end().is_some_and(|t| t <= now()) {
+            self.flows_complete();
+        }
+        // With the routes of the previous run, if those are still there.
+        let written = !self.net_dirty && !self.filters_dirty && !self.filters.pending();
+        if written && self.rules.loaded.is_some() && self.rules.old.as_ref().is_some_and(|o| o.replaced) {
+            self.rules.old = None;
+            if self.restart.is_none() {
+                self.sweep_kernel();
+            }
+        }
+    }
+}

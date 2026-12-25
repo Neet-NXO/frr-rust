@@ -164,8 +164,152 @@ exit
     }
 }
 
-/// What a previous run has left goes once BGP has heard from all neighbors, or after the
-/// restart time that it tells them, whatever `-g` says.
+/// A neighbor with Flowspec, AS 65002, that does only what it is told to.
+struct Speaker(std::net::TcpStream);
+
+impl Speaker {
+    /// Wait for a connection and establish the session.
+    fn accept(l: &std::net::TcpListener) -> Speaker {
+        let (s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut s = Speaker(s);
+        assert_eq!(s.read().unwrap().0, 1);
+        // Capabilities: IPv4 unicast and Flowspec, graceful restart, AS numbers of four bytes.
+        let caps = [1, 4, 0, 1, 0, 1, 1, 4, 0, 1, 0, 133, 64, 2, 0, 0, 65, 4, 0, 0, 0xfd, 0xea];
+        let mut open = vec![4, 0xfd, 0xea, 0, 180, 10, 0, 0, 2, caps.len() as u8 + 2, 2, caps.len() as u8];
+        open.extend(caps);
+        s.send(1, &open);
+        s.send(4, &[]);
+        assert_eq!(s.read().unwrap().0, 4);
+        s
+    }
+
+    fn send(&mut self, kind: u8, body: &[u8]) {
+        use std::io::Write;
+        let mut m = vec![0xff; 16];
+        m.extend((body.len() as u16 + 19).to_be_bytes());
+        m.push(kind);
+        m.extend(body);
+        self.0.write_all(&m).unwrap();
+    }
+
+    /// Type and content of the next message, if one comes in time.
+    fn read(&mut self) -> Option<(u8, Vec<u8>)> {
+        use std::io::Read;
+        let mut h = [0; 19];
+        self.0.read_exact(&mut h).ok()?;
+        let mut b = vec![0; u16::from_be_bytes([h[16], h[17]]) as usize - 19];
+        self.0.read_exact(&mut b).ok()?;
+        Some((h[18], b))
+    }
+
+    fn update(&mut self, attrs: &[u8], nlri: &[u8]) {
+        let mut b = vec![0, 0];
+        b.extend((attrs.len() as u16).to_be_bytes());
+        b.extend(attrs);
+        b.extend(nlri);
+        self.send(2, &b);
+    }
+
+    /// 198.51.N.0/24, and what is dropped of it, UDP to a port.
+    fn route(&mut self, n: u8) {
+        self.update(&[0x40, 1, 1, 0, 0x40, 2, 6, 2, 1, 0, 0, 0xfd, 0xea, 0x40, 3, 4, 10, 0, 0, 2], &[24, 198, 51, n]);
+    }
+    fn rule(&mut self, n: u8, port: u8) {
+        let mut a = vec![0x40, 1, 1, 0, 0x40, 2, 6, 2, 1, 0, 0, 0xfd, 0xea, 0xc0, 16, 8, 0x80, 6, 0, 0, 0, 0, 0, 0];
+        a.extend([0x80, 14, 17, 0, 1, 133, 0, 0, 11, 1, 24, 198, 51, n, 3, 0x81, 17, 5, 0x81, port]);
+        self.update(&a, &[]);
+    }
+    fn end(&mut self, flowspec: bool) {
+        if flowspec { self.update(&[0x80, 15, 3, 0, 1, 133], &[]) } else { self.update(&[], &[]) }
+    }
+}
+
+/// After a restart the routes of the previous run are withdrawn at once, and new ones only
+/// come after all Flowspec rules.
+#[test]
+fn rules_come_before_routes() {
+    if !available() || !have("nft", sh("nft list tables").is_ok()) {
+        return;
+    }
+    let (a, b) = (Ns::new("a"), Ns::new("b"));
+    link((&a, "eth0", "10.0.0.1/24"), (&b, "eth0", "10.0.0.2/24"));
+    let l = b.run(|| std::net::TcpListener::bind("10.0.0.2:179").unwrap());
+    // Without `exit` in front of what belongs to others, like files of older versions of FRR.
+    let conf = "router bgp 65001
+ no bgp ebgp-requires-policy
+ no bgp network import-check
+ bgp graceful-restart
+ bgp graceful-restart preserve-fw-state
+ neighbor 10.0.0.2 remote-as 65002
+ network 203.0.113.0/24
+ address-family ipv4 flowspec
+  neighbor 10.0.0.2 activate
+ exit-address-family
+ip route 192.0.1.0/24 10.0.0.2
+";
+    let mut a = Router::start(a, "");
+    a.stop();
+    a.main = Router::run(&a.ns, &a.dir, conf, &["-r"]);
+    let route = |a: &Router, p: &str| !a.ns.sh(&format!("ip route show {p}")).is_empty();
+    // Ports whose packets are dropped.
+    let dropped = |a: &Router| {
+        let t = a.ns.sh("nft list ruleset");
+        [80, 81, 82].into_iter().filter(|p| t.contains(&format!(" dport {p} jump"))).collect::<Vec<_>>()
+    };
+    let mut s = Speaker::accept(&l);
+    s.route(1);
+    s.route(2);
+    s.rule(1, 80);
+    s.rule(2, 81);
+    s.end(false);
+    eventually("static route", 20, || route(&a, "192.0.1.0/24"));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!route(&a, "198.51.1.0/24"), "before the end of the rules");
+    s.end(true);
+    eventually("routes", 20, || route(&a, "198.51.1.0/24") && route(&a, "198.51.2.0/24"));
+    assert_eq!(dropped(&a), [80, 81], "{}{}", a.ns.sh("nft list ruleset"), a.show("show bgp ipv4 flowspec detail"));
+
+    // Without a way for the packets that they send, neighbors have to know.
+    a.stop();
+    let last = std::iter::from_fn(|| s.read()).last().unwrap();
+    assert_eq!((last.0, &last.1[..2]), (3, &[6, 2][..]));
+    assert!(route(&a, "198.51.1.0/24"), "until the next start");
+
+    let seen = a.dir.join("seen");
+    let mut watch = Command::new("ip")
+        .args(["-n", &a.ns.name, "monitor", "route", "nexthop"])
+        .stdout(std::fs::File::create(&seen).unwrap())
+        .spawn()
+        .unwrap();
+    a.main = Router::run(&a.ns, &a.dir, conf, &["-r"]);
+    let start = Instant::now();
+    eventually("old routes gone", 20, || !route(&a, "198.51.1.0/24"));
+    println!("old routes gone after {:?}", start.elapsed());
+    let _ = (watch.kill(), watch.wait());
+    let seen = std::fs::read_to_string(seen).unwrap();
+    let kept = seen.lines().take_while(|l| !l.starts_with("Deleted")).any(|l| l.starts_with("192.0.1.0/24"));
+    assert!(kept && route(&a, "192.0.1.0/24"), "what is configured stays all the time: {seen}");
+    assert_eq!(dropped(&a), [80, 81], "the old rules, as there are no new ones yet");
+    let mut s = Speaker::accept(&l);
+    s.rule(1, 82);
+    s.route(1);
+    s.end(false);
+    s.0.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let nets = |s: &mut Speaker| std::iter::from_fn(|| s.read()).filter(|m| m.0 == 2 && m.1.ends_with(&[24, 203, 0, 113])).count();
+    assert_eq!(nets(&mut s), 0, "announced before the end of the rules");
+    assert!(!route(&a, "198.51.1.0/24"));
+    assert_eq!(dropped(&a), [80, 81]);
+    s.end(true);
+    eventually("new route", 20, || route(&a, "198.51.1.0/24"));
+    assert_eq!(dropped(&a), [82]);
+    assert_eq!(nets(&mut s), 1);
+    let log = std::fs::read_to_string(a.dir.join("log")).unwrap();
+    assert!(!log.contains("panic"), "{log}");
+}
+
+/// With `-g`: what a previous run has left goes once BGP has heard from all neighbors, or
+/// after the restart time that it tells them, whatever `-g` says.
 #[test]
 fn old_routes_go_when_bgp_is_complete() {
     if !available() {

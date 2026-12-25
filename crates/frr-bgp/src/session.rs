@@ -821,7 +821,13 @@ impl Task {
                 }
                 c = rx.recv() => match c {
                     Some(Cmd::Stop(n)) => break (Down::Sent(n.clone()), Some(n), End::Stopped),
-                    None => break (Down::Lost("shut down"), None, End::Stopped),
+                    None => {
+                        // The engine has ended. What it sent last is still to be written, above
+                        // all the reason: without it the neighbour would keep our routes.
+                        let last = tokio::time::timeout(Duration::from_secs(1), &mut wr).await;
+                        let why = last.ok().and_then(|r| r.ok()).filter(|w| matches!(w, Down::Sent(_)));
+                        break (why.unwrap_or(Down::Lost("shut down")), None, End::Stopped);
+                    }
                     Some(Cmd::Conf(c)) => self.set_next(c),
                     // RFC 4724 4.2: a restarting peer opens a new connection.
                     // It counts once a valid OPEN has arrived on it.

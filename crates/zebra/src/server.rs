@@ -18,6 +18,7 @@ mod owned;
 pub mod pbr;
 mod ra;
 mod restart;
+mod rules;
 mod show_json;
 mod show_more;
 mod srv6;
@@ -59,8 +60,12 @@ const IN_FLIGHT: usize = 4;
 pub struct Options {
     /// Read at start, written by `write`.
     pub config: Option<PathBuf>,
-    /// Keep the routes of a previous run for this long, to be replaced one by one.
+    /// Keep the routes of a previous run for this long, to be replaced one by one. Without,
+    /// they go as soon as the rules of this one are complete.
     pub graceful: Duration,
+    /// The configuration comes from somebody who also says when it is complete
+    /// ([`Handle::loaded`]). No route is written before.
+    pub wait: bool,
     /// Leave our routes in the kernel at exit.
     pub retain: bool,
     /// Called first by every thread.
@@ -135,6 +140,8 @@ enum Cmd {
     Hold(Proto, Duration),
     Sweep(Proto),
     WillSweep(Proto, Option<Duration>),
+    FlowsComplete(Proto),
+    Loaded(bool, Option<Sender<()>>),
     Router(ra::Heard),
     MlagPeer(MlagPeer),
     MlagFiltered(String, Option<String>),
@@ -245,6 +252,15 @@ impl Handle {
         r.unwrap_or_else(|| vec![Err(RibClosed.to_string().into()); n])
     }
 
+    /// The configuration is complete; `all`: that of the protocols as well. Returns when
+    /// the kernel has all rules, so that nothing is routed without them.
+    pub fn loaded(&self, all: bool) {
+        let (tx, rx) = channel();
+        if self.send(Cmd::Loaded(all, Some(tx))).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+
     /// Like [`Handle::command`], for commands that answer with text.
     pub fn run(&self, line: &str) -> Result<String, String> {
         match self.command(line) {
@@ -318,6 +334,9 @@ impl RibClient for Client {
     }
     fn will_sweep(&self, limit: Option<Duration>) -> Result<(), RibClosed> {
         self.h.send(Cmd::WillSweep(self.proto, limit))
+    }
+    fn flows_complete(&self) -> Result<(), RibClosed> {
+        self.h.send(Cmd::FlowsComplete(self.proto))
     }
     fn set_protodown(&self, ifindex: u32, down: bool) -> Result<(), RibClosed> {
         self.set(Set::Protodown(ifindex, down.then_some(())))
@@ -510,6 +529,7 @@ struct Server {
     sweep_at: Option<Instant>,
     /// Decides about that.
     restart: Option<restart::Restart>,
+    rules: rules::Rules,
     old_range: u32,
     since_trim: usize,
 }
@@ -545,7 +565,10 @@ impl Server {
         // Must not keep the queue alive, or a lost RIB would not be noticed.
         let (h, h2) = (handle.clone(), handle);
         let start = opt.on_thread_start.clone();
-        let filters = filter::Filters::new(&filter::TABLES, start.clone(), None);
+        let h3 = h2.clone();
+        let filters = filter::Filters::new(&filter::TABLES, start.clone(), Some(Box::new(move |_, _| {
+            let _ = h3.waker.wake();
+        })));
         let h3 = h2.clone();
         let mlag = mlag::Mlag::new(filter::Filters::new(&[mlag::TABLE], start.clone(), Some(Box::new(move |text, error| {
             let _ = h3.send(Cmd::MlagFiltered(text, error));
@@ -559,7 +582,6 @@ impl Server {
                 let _ = h.send(Cmd::Done(d));
             })
         })?;
-        let t = now();
         let mut s = Server {
             opt, rx, waker, mon, ctl, dp_pid,
             dp_tx: Some(dp_tx), dp_thread: Some(dp_thread), in_flight: 0, written: (0, 0, 0),
@@ -567,30 +589,27 @@ impl Server {
             rib: Rib::new(range), connected: HashSet::new(), statics: Default::default(), routing: Default::default(),
             foreign: HashMap::new(), foreign_nh: HashMap::new(), touched: vec![],
             clients: BTreeMap::new(), own: Owners::default(), pool: LabelPool::default(), held_down: HashSet::new(), held_members: BTreeSet::new(), mlag, lsps: BTreeMap::new(), label_room: 0, holds: BTreeMap::new(), evpn: Default::default(), srv6: Default::default(), tuning: Default::default(), pbr: Default::default(), ra: Default::default(), no_mpls: false, handle: h2, tap, export: None, filters_dirty: false, filters, sent_ifs: BTreeMap::new(), sent_vrfs: BTreeMap::new(),
-            resync_at: None, foreign_audit_at: None, retry_at: None, retry_delay: RETRY, sweep_at: None, restart: None,
+            resync_at: None, foreign_audit_at: None, retry_at: None, retry_delay: RETRY, sweep_at: None, restart: None, rules: Default::default(),
             old_range: 1 - range, since_trim: 0,
         };
-        s.sweep_at = Some(t + s.opt.graceful);
         // After a restart of this process alone the network is as it was.
         if s.opt.graceful.is_zero() {
             s.delay_segments();
         }
         s.rib.add_vrf(0, libc::RT_TABLE_MAIN as u32);
         s.rib.add_vrf(rib::MULTICAST, 0);
-        if s.opt.graceful.is_zero() {
-            // Deleting the next hops takes the routes along, whatever their number.
-            s.sweep_nexthops(&old);
-        } else {
-            s.begin_restart();
-        }
         s.net.links = dump_links(&mut s.ctl)?;
         s.net.addrs = dump_addrs(&mut s.ctl)?;
+        s.begin_restart();
         for n in old {
             s.on_nexthop(n, false);
         }
         s.sync_net();
         s.dump_foreign()?;
         s.load_config()?;
+        if !s.opt.wait {
+            s.loaded(true, None);
+        }
         Ok(s)
     }
 
@@ -613,7 +632,6 @@ impl Server {
             }
         }
         self.settle_net();
-        self.config_read();
         Ok(())
     }
 
@@ -646,11 +664,14 @@ impl Server {
             }
             self.timers();
             self.settle_rib();
-            if self.filters_dirty {
+            self.settle_pbr();
+            // With the marks and tables that they refer to.
+            if self.filters_dirty && self.rules.loaded.is_some() && !self.pbr.unfinished && !self.net_dirty {
                 self.filters_dirty = false;
                 let t = self.evpn_filters() + &self.flow_filters() + &self.pbr_filters();
                 self.filters.set(t);
             }
+            more |= self.finish_pbr();
             self.mlag_flush();
             self.feed();
         }
@@ -660,7 +681,7 @@ impl Server {
         let t = now();
         let soon = self.ifs.values().any(|i| !i.missing.is_empty() || i.gone.is_some()) || !self.vrf_gone.is_empty();
         let hold = self.holds.values().map(|h| h.until).min();
-        [self.resync_at, self.foreign_audit_at, self.retry_at, self.sweep_at, self.statics.bfd.next(), self.evpn_next(), self.mlag.next(), self.tuning.next(), self.rib.next_death(), hold, soon.then(|| t + GRACE / 2)]
+        [self.resync_at, self.foreign_audit_at, self.retry_at, self.sweep_at, self.statics.bfd.next(), self.evpn_next(), self.mlag.next(), self.tuning.next(), self.rib.next_death(), self.rules_next(), hold, soon.then(|| t + GRACE / 2)]
             .into_iter()
             .flatten()
             .min()
@@ -701,8 +722,9 @@ impl Server {
         if self.resync_at.is_some_and(|t| t <= now()) {
             return;
         }
+        let open = self.rules_first();
         while self.in_flight < IN_FLIGHT {
-            let Some(b) = self.rib.next_batch() else { break };
+            let Some(b) = (if open { self.rib.next_batch() } else { self.rib.next_batch_in(self.pbr_vrfs()) }) else { break };
             if self.dp_tx.as_ref().is_some_and(|tx| tx.send(b).is_ok()) {
                 self.in_flight += 1;
             }
@@ -730,20 +752,19 @@ impl Server {
             self.foreign_audit_at = None;
             self.audit_foreign();
         }
+        self.rules_timer();
         self.restart_timer();
+        let t = now();
+        let due = |d: Option<Instant>| d.is_some_and(|d| d <= t);
         if due(self.sweep_at) && !due(self.resync_at) {
             self.sweep_at = None;
-            if let Ok(all) = dump_nexthops(&mut self.ctl) {
-                self.sweep_nexthops(&all);
+            if !self.opt.graceful.is_zero() {
+                // It was BGP's turn to say that they are complete.
+                self.flows_complete();
             }
-            self.sweep_labels(false);
-            self.sweep_evpn(false);
-            self.sweep_sources(false);
-            self.sweep_srv6(false);
-            self.sweep_rules(false);
-            let filters = self.evpn_filters() + &self.flow_filters() + &self.pbr_filters();
-            self.filters.start(filters);
-            self.resync_at = Some(t);
+            self.filters.release(&filter::EVPN);
+            self.filters_dirty = true;
+            self.sweep_kernel();
         }
         if due(self.resync_at) && self.in_flight == 0 {
             self.resync_at = None;
@@ -763,6 +784,19 @@ impl Server {
         }
     }
 
+    /// Remove what a previous run has left.
+    fn sweep_kernel(&mut self) {
+        if let Ok(all) = dump_nexthops(&mut self.ctl) {
+            self.sweep_nexthops(&all);
+        }
+        self.sweep_labels(false);
+        self.sweep_evpn(false);
+        self.sweep_sources(false);
+        self.sweep_srv6(false);
+        self.sweep_rules(false);
+        self.resync_at = Some(now());
+    }
+
     fn stop(&mut self) {
         self.dp_tx = None;
         if let Some(t) = self.dp_thread.take() {
@@ -773,6 +807,7 @@ impl Server {
             (c.sink)(RibEvent::Closed);
         }
         if !self.opt.retain {
+            self.rules = Default::default();
             if let Ok(all) = dump_nexthops(&mut self.ctl) {
                 self.sweep_nexthops(&all);
                 self.old_range = 1 - self.old_range;
@@ -802,10 +837,11 @@ impl Server {
 
     /// Delete the next hop objects of the previous run, and so its routes.
     fn sweep_nexthops(&mut self, all: &[KNexthop]) {
+        let needed = self.rules.needed_nexthops(all);
         // Groups first; that is what routes refer to.
         let (g, s): (Vec<_>, Vec<_>) = all
             .iter()
-            .filter(|n| n.proto == rib::RTPROT_ZEBRA && rib::id_range(n.id) == Some(self.old_range))
+            .filter(|n| n.proto == rib::RTPROT_ZEBRA && rib::id_range(n.id) == Some(self.old_range) && !needed.contains(&n.id))
             .partition(|n| !n.group.is_empty());
         for n in g.into_iter().chain(s) {
             let r = self.ctl.request(nl::RTM_DELNEXTHOP, 0, &nl::nhmsg(0, 0, 0), |m| m.u32(nl::NHA_ID, n.id));
@@ -906,7 +942,16 @@ impl Server {
             Cmd::Hold(proto, time) => {
                 self.holds.insert(proto, Hold { until: now() + time, resumed: false });
             }
-            Cmd::WillSweep(proto, limit) => self.will_sweep(proto, limit),
+            Cmd::WillSweep(proto, limit) => {
+                if proto == Proto::Bgp {
+                    self.limit_old_flows(limit);
+                }
+                self.will_sweep(proto, limit);
+            }
+            Cmd::FlowsComplete(proto) => if proto == Proto::Bgp {
+                self.flows_complete();
+            },
+            Cmd::Loaded(all, tell) => self.loaded(all, tell),
             Cmd::Sweep(proto) => {
                 self.restart_done(proto);
                 if self.holds.get(&proto).is_some_and(|h| h.resumed) {
@@ -917,7 +962,6 @@ impl Server {
                 let old = self.failures();
                 let mut r: Vec<_> = lines.iter().map(|l| self.configure(l).map(|_| String::new())).collect();
                 self.settle_net();
-                self.config_read();
                 let warnings = self.new_failures(&old);
                 if let Some(Ok(t)) = r.iter_mut().rev().find(|r| r.is_ok()) {
                     *t = warnings;
@@ -1338,10 +1382,11 @@ impl Server {
     /// All routes of others, at start.
     fn dump_foreign(&mut self) -> io::Result<()> {
         let mut v = vec![];
-        let mut old = BTreeSet::new();
+        let (mut old, rules) = (BTreeSet::new(), &mut self.rules);
         dump_routes(&mut self.ctl, 0, |r| {
             if rib::is_our_rtprot(r.proto) {
                 old.insert((r.proto, r.prefix.is_ipv6()));
+                rules.old_route(r.table, r.nhid);
             } else {
                 v.push(r);
             }

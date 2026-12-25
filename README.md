@@ -177,14 +177,36 @@ ospf        not in use         -           -         0  -
 
 ### Restart of the service
 
-After a restart, the routes and filter tables left by the previous process remain in force until the protocols they originate from have recovered. They are then replaced, and entries that are no longer valid are removed. This ends the restart period:
+After a restart, routes are used only when the rules that apply to them are in effect:
 
-- BGP has recovered when all configured neighbors have sent End-of-RIB. The maximum waiting time is the value of `bgp graceful-restart restart-time` (default 120 seconds). If several instances are configured, the largest value applies.
+1. The configuration is read completely. Policy routing and its packet filters replace those of the previous run as a whole. The protocols receive their configuration, including all route maps and prefix lists, only after this step, and establish their sessions afterwards.
+2. The static routes are installed, and all other routes left by the previous run are withdrawn.
+3. Routes learned from BGP are installed, and routes are announced to BGP neighbors, when the Flowspec rules are complete. This is the case when every neighbor with an active Flowspec address family has sent End-of-RIB for it. The new rules replace those of the previous run as a whole. Neighbors that do not support Flowspec are not waited for. If End-of-RIB is not received within the time specified with `bgp graceful-restart restart-time` (default 120 seconds; the largest value if there are several instances), BGP continues without it and writes a message to the log.
+
+Static routes and routes from interior gateway protocols do not wait for Flowspec rules, because BGP sessions may depend on them.
+
+Because forwarding is interrupted, BGP informs its neighbors when the service is stopped and does not claim to have preserved the forwarding state, even if `bgp graceful-restart preserve-fw-state` is configured. OSPF does not perform a graceful restart in this case. Neighbors can therefore use other paths until the router is ready.
+
+During operation, a change to a policy or a packet filter also takes effect as a whole. Several statements that belong together should be applied with `configure transaction`.
+
+If a single protocol process fails, its routes remain in use while it restarts (see [Recovery from a process failure](#recovery-from-a-process-failure)). The third step applies to the new BGP process as well.
+
+#### Forwarding during a restart
+
+With the option `-g`, the routes of the previous run remain in use until the protocols have recovered. Forwarding is not interrupted, but packets may follow outdated routes during this time. The option is set with `sudo systemctl edit frr`:
+
+```
+[Service]
+ExecStart=
+ExecStart=/usr/sbin/frr -f /etc/frr/frr.conf -r -g 120
+```
+
+The rules are replaced as described above. The old routes are removed when the last of the protocols concerned has recovered or its maximum waiting time has elapsed:
+
+- BGP has recovered when all configured neighbors have sent End-of-RIB. The maximum waiting time is the value of `bgp graceful-restart restart-time`.
 - OSPF has recovered when its graceful restart is complete, or 60 seconds after the start if none takes place. If `graceful-restart` is configured, the maximum waiting time is its grace period.
 - IS-IS and OpenFabric are considered recovered 60 seconds after the start.
-- For protocols that do not report recovery, such as RIP, EIGRP, Babel and LDP, the period specified with `-g` applies (120 seconds in the supplied systemd unit). The same applies to protocols without a restart time of their own.
-
-The period ends when the last of the protocols concerned has recovered or its maximum waiting time has elapsed. Changes to the restart time take effect immediately.
+- For protocols that do not report recovery, such as RIP, EIGRP, Babel and LDP, the period specified with `-g` applies. The same applies to protocols without a restart time of their own.
 
 ### Policy routing with packet modification
 
@@ -206,7 +228,7 @@ interface eth1
 exit
 ```
 
-The packet filters used for packet modification, Flowspec and EVPN multihoming are installed as soon as the corresponding rules are present. After a restart, a filter table left by the previous process remains in force, and changes to it take effect at the end of the restart period (see [Restart of the service](#restart-of-the-service)).
+The packet filters used for packet modification, Flowspec and EVPN multihoming are installed as soon as the corresponding rules are present. They are in effect before the routes that they apply to (see [Restart of the service](#restart-of-the-service)).
 
 ### MLAG
 
@@ -289,7 +311,7 @@ Clients can then connect with `ssh -s HOST netconf`. The user must be `root` or 
 
 To return to FRR, run `sudo apt install frr` and restore the backup. A configuration that has been changed with frr-rust may contain statements that FRR does not recognize.
 
-Routes remain in the kernel when the service is restarted or upgraded and when the package is removed. After removal, routes that are no longer needed must be deleted manually or by restarting the system.
+When the service is stopped, routes and packet filters remain in the kernel. The next start replaces them, which interrupts forwarding until the protocols have converged (see [Restart of the service](#restart-of-the-service)). This also applies to upgrades and to the change from FRR. After the package has been removed, routes that are no longer needed must be deleted manually or by restarting the system.
 
 By default, systemd-networkd deletes routes that were added by other programs. The package installs `/usr/lib/systemd/networkd.conf.d/50-frr.conf` to disable this behavior. The setting takes effect after systemd-networkd is restarted.
 

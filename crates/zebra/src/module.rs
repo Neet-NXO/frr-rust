@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 pub struct ZebraModule {
-    /// Keep the routes of a previous process for this long.
+    /// Keep the routes of a previous process for this long; zero: until the rules are complete.
     pub graceful: Duration,
     /// Leave the routes in the kernel at exit.
     pub retain: bool,
@@ -206,6 +206,7 @@ impl Module for ZebraModule {
             config: None,
             graceful: if ctx.restarted() { RESTART_TIME } else { self.graceful },
             retain: self.retain,
+            wait: true,
             on_thread_start: ThreadStart(Arc::new(move || c.enter())),
         })
         .map_err(|e| e.to_string())?;
@@ -240,6 +241,9 @@ fn error(e: server::CmdError) -> CmdError {
 }
 
 impl Instance for Running {
+    fn loaded(&self, all: bool) {
+        self.h.loaded(all);
+    }
     fn configure(&self, lines: &[ConfigLine]) -> Vec<Result<(), CmdError>> {
         // Lists and route maps go first, as other lines may refer to them.
         let mut filters = self.filters.lock().unwrap_or_else(PoisonError::into_inner);

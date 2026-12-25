@@ -1876,8 +1876,8 @@ fn flowspec() {
     assert!(!r.run(|| String::from_utf8(Command::new("nft").args(["list", "tables"]).output().unwrap().stdout).unwrap()).contains("frr"));
 }
 
-/// Filters work from the first moment. Only those that a previous process has left
-/// wait for the end of the restart, as the protocols may not be back yet.
+/// Filters work from the first moment. Only those from Flowspec that a previous process has
+/// left wait for the end of the restart, if BGP does not say that it has them all.
 #[test]
 fn filters_and_restart() {
     if !isolate() || !have_nft() {
@@ -1929,6 +1929,149 @@ fn filters_and_restart() {
     assert!(start.elapsed() >= Duration::from_secs(5));
     blocked(&g1, "99.0.0.1:5004");
     reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5003");
+}
+
+/// Send packets to `dst` all the time during `f`. None may get to `to`.
+#[track_caller]
+fn never_reaches<T>(to: &Ns, dst: &'static str, f: impl FnOnce() -> T) -> T {
+    let rx = to.run(move || udp(dst, None));
+    rx.set_nonblocking(true).unwrap();
+    let tx = udp("10.1.0.2:0", None);
+    let end = std::sync::atomic::AtomicBool::new(false);
+    let (r, sent) = std::thread::scope(|s| {
+        let t = s.spawn(|| {
+            let mut n = 0;
+            while !end.load(std::sync::atomic::Ordering::Relaxed) {
+                n += tx.send_to(b"leak", dst).is_ok() as u32;
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            n
+        });
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        std::thread::sleep(Duration::from_millis(50));
+        end.store(true, std::sync::atomic::Ordering::Relaxed);
+        (r.unwrap_or_else(|e| std::panic::resume_unwind(e)), t.join().unwrap())
+    });
+    assert!(sent > 100, "{sent} packets are not enough");
+    let mut leaked = 0;
+    while rx.recv_from(&mut [0; 16]).is_ok() {
+        leaked += 1;
+    }
+    assert_eq!(leaked, 0, "of {sent} packets to {dst}");
+    r
+}
+
+/// After a restart no packet takes a route before the rules are there, the old routes go at
+/// once, and the filters of Flowspec change over as a whole.
+#[test]
+fn rules_come_before_routes() {
+    if !isolate() || !have_nft() {
+        return;
+    }
+    let (r, g1, _g2, z, _) = two_ways();
+    drop(z);
+    g1.run(|| {
+        ip("addr add 97.0.0.1/32 dev lo");
+        ip("addr add 98.0.0.1/32 dev lo");
+        ip("addr add 98.0.0.2/32 dev lo");
+    });
+    let opt = Options { wait: true, retain: true, ..Default::default() };
+    let start = || {
+        let opt = opt.clone();
+        r.run(move || Zebra::start(opt).unwrap())
+    };
+    let nft = || r.run(|| String::from_utf8(Command::new("nft").args(["list", "ruleset"]).output().unwrap().stdout).unwrap());
+    let route = |p: &'static str| r.run(move || ip(&format!("route show {p}")));
+    let block = |port| format!("pbr-map M seq 5\n match dst-port {port}\n match ip-protocol udp\n set nexthop blackhole\n set dscp ef\ninterface p1\n pbr-policy M\n");
+    let drops = |port| FlowRule {
+        ipv6: false,
+        matches: vec![FlowMatch::DestinationPort(vec![(port, port)])],
+        actions: FlowActions { rate_bytes: Some(0), ..Default::default() },
+        interfaces: vec![],
+    };
+
+    // To the other router.
+    let away = || FlowRule { actions: FlowActions { redirect_to: Some("10.3.0.2".parse().unwrap()), ..Default::default() }, ..drops(5007) };
+
+    // The first run lets 5001 pass and blocks 5002, 5004 and 5005.
+    let z = start();
+    conf(&z.handle(), &(block(5002) + "ip route 99.0.0.0/24 10.2.0.2"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(route("99.0.0.0/24").is_empty(), "a route before the end of the configuration");
+    z.handle().loaded(true);
+    assert!(nft().contains("frr_pbr"));
+    let (c, _ev) = bgp(&z.handle());
+    c.set_flows(VrfId::DEFAULT, vec![drops(5004), drops(5005), away()]).unwrap();
+    c.flows_complete().unwrap();
+    add(&*c, VrfId::DEFAULT, &["10.2.0.2"], &["98.0.0.1/32", "98.0.0.2/32"]);
+    reaches(None, "10.1.0.2:0", &g1, None, "98.0.0.1:5001");
+    for d in ["99.0.0.1:5002", "98.0.0.1:5004", "98.0.0.1:5005"] {
+        blocked(&g1, d);
+    }
+    drop(z);
+    eventually("the end is known", || c.flush(None).is_err());
+
+    // The second one blocks 5001, 5004 and 5006, and lets the others pass. 97.0.0.1 is new.
+    let z = start();
+    let h = z.handle();
+    let c = never_reaches(&g1, "97.0.0.1:5001", || never_reaches(&g1, "98.0.0.1:5004", || never_reaches(&g1, "99.0.0.1:5007", || {
+        conf(&h, &(block(5001) + "ip route 99.0.0.0/24 10.2.0.2\nip route 97.0.0.0/24 10.2.0.2"));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(route("97.0.0.0/24").is_empty() && !route("98.0.0.1").is_empty());
+        h.loaded(false);
+        assert!(nft().contains("5001") && !nft().contains("5002"));
+        eventually("old routes gone", || route("98.0.0.1").is_empty() && route("98.0.0.2").is_empty());
+        reaches(None, "10.1.0.2:0", &g1, None, "97.0.0.1:5002");
+        reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5002");
+        let (c, _ev) = bgp(&h);
+        h.loaded(true);
+        // As long as BGP has not said that these are all.
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(nft().contains("5005"));
+        c
+    })));
+    never_reaches(&g1, "98.0.0.1:5004", || never_reaches(&g1, "98.0.0.1:5006", || never_reaches(&g1, "99.0.0.1:5007", || {
+        c.set_flows(VrfId::DEFAULT, vec![drops(5004), drops(5006), away()]).unwrap();
+        c.flows_complete().unwrap();
+        add(&*c, VrfId::DEFAULT, &["10.2.0.2"], &["98.0.0.1/32"]);
+        reaches(None, "10.1.0.2:0", &g1, None, "98.0.0.1:5005");
+    })));
+    assert!(route("98.0.0.2").is_empty());
+    drop(z);
+    eventually("the end is known", || c.flush(None).is_err());
+
+    // Without BGP.
+    let z = start();
+    conf(&z.handle(), "ip route 99.0.0.0/24 10.2.0.2");
+    z.handle().loaded(true);
+    assert!(!nft().contains("frr_pbr"));
+    eventually("no Flowspec any more", || !nft().contains("frr_"));
+    reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5004");
+}
+
+/// A change of the rules leaves no gap between the old ones and the new ones.
+#[test]
+fn policy_routing_changes_at_once() {
+    if !isolate() || !have_nft() {
+        return;
+    }
+    let (_r, g1, _g2, _z, h) = two_ways();
+    // With and without a packet filter.
+    for more in ["", " set dscp ef\n"] {
+        let rule = |seq| format!("pbr-map M seq {seq}\n match dst-port 5001\n match ip-protocol udp\n set nexthop blackhole\n{more}");
+        conf(&h, &(rule(5) + "interface p1\n pbr-policy M"));
+        eventually("rule", || h.run("show pbr map").unwrap().contains("installed for: p1"));
+        std::thread::sleep(Duration::from_millis(300));
+        blocked(&g1, "99.0.0.1:5001");
+        never_reaches(&g1, "99.0.0.1:5001", || for i in 0..10 {
+            let mut s = zebra::config::Sections::default();
+            let all = format!("no pbr-map M seq {}\n{}", 5 + i, rule(6 + i)).lines().filter_map(|l| s.command(l)).collect();
+            assert!(h.configure(all).iter().all(|r| r.is_ok()));
+            std::thread::sleep(Duration::from_millis(60));
+        });
+        conf(&h, "no pbr-map M seq 15");
+        reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5001");
+    }
 }
 
 /// Two routers find each other, as for BGP without configured addresses, and a
