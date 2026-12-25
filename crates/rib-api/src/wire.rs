@@ -176,11 +176,7 @@ fn welcome(mut s: UnixStream, serve: &dyn Fn(UnixStream)) {
     match b[0] {
         USE => serve(s),
         // Until it goes, or we do. The other half is open still.
-        WATCH => {
-            if s.read(&mut b).is_ok() && FOLLOWED.load(Ordering::Acquire) {
-                let _ = s.write_all(&[1]);
-            }
-        }
+        WATCH if s.read(&mut b).is_ok() && FOLLOWED.load(Ordering::Acquire) => drop(s.write_all(&[1])),
         _ => {}
     }
 }
