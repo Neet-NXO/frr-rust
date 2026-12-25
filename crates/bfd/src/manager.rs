@@ -1722,7 +1722,7 @@ impl Protocol for Manager {
     }
 
     const HANDOVER: u32 = 1;
-    /// Until then failures are not noticed. Thousands of sessions take a tenth of it.
+    /// Until then failures are not noticed. A thousand sessions take a tenth of it.
     const HANDOVER_LIMIT: Duration = Duration::from_secs(1);
     const SERVES: bool = true;
 

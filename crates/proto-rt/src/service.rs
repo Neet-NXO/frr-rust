@@ -836,10 +836,15 @@ mod tests {
         let mut one = One { i, sink: rx.recv().unwrap() };
         // Its own questions to the RIB have other numbers.
         (one.sink)(RibEvent::Synced(77));
-        (one.sink)(RibEvent::Synced(1));
+        // Nobody says when it has asked.
+        while !waits.is_finished() {
+            (one.sink)(RibEvent::Synced(1));
+            std::thread::sleep(Duration::from_millis(1));
+        }
         waits.join().unwrap();
         one.rib(5);
-        assert_eq!(one.show("show"), "synced 77,rib 5");
+        let log = one.show("show");
+        assert_eq!(log.split(',').filter(|l| *l != "synced 1").collect::<Vec<_>>(), ["synced 77", "rib 5"]);
         one.i.stop(Stop::Shutdown);
     }
 
