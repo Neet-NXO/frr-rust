@@ -20,8 +20,7 @@ use sys::Wake;
 ///   is `overlap`. What is [called](Handle::call) is done, which is for `show` commands.
 /// * The successor, until `adopt`: events and jobs come as usual, but no socket is read and
 ///   there is no `tick`. It must not open sockets or send anything. This is the case if
-///   [`Context::takes_over`](module_api::Context::takes_over) says so, until `go`; as that does
-///   not change, the engine has to remember that `go` has been called.
+///   [`Context::takes_over`](module_api::Context::takes_over) says so, until `go`.
 /// * Between `adopt` and `go` everything is kept for later.
 /// * After `resume` and `go`, first what has been kept comes, then the sockets until there is
 ///   nothing more to read, and only then `tick`: so nobody is taken for dead whose hellos have

@@ -98,10 +98,6 @@ impl<P: Protocol> Inst<P> {
         if st.running.is_none() {
             let waits = self.waits.load(Ordering::Acquire);
             let r = Running::start(&self.ctx, self.ctx.module(), waits, |h| self.p.make(&self.ctx, h)).map_err(|e| e.to_string())?;
-            // The old process is long gone, but the context does not say so.
-            if self.ctx.takes_over() && !waits {
-                r.handle().go();
-            }
             st.watch = self.p.watch(&self.ctx, r.handle());
             self.set_running(st, Some(r));
             self.name(st);
