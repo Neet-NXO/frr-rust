@@ -241,6 +241,8 @@ fn the_old_one_goes_on() {
         return;
     }
     router::stay(true);
+    // The kernel gives addresses at once, and not a second later in the middle of this.
+    let _ = std::fs::write("/proc/sys/net/ipv6/conf/default/accept_dad", "0");
     let (_z, h) = start();
     conf(&h, TWO_LINKS);
     let far = asks_for_everything(&h, Proto::Bgp);
@@ -266,7 +268,8 @@ fn the_old_one_goes_on() {
     drop(near);
     eventually("withdrawn", || both() == n);
     h.replace().unwrap();
-    assert!(told(&far).iter().all(|e| !matches!(e, RibEvent::Interface(_) | RibEvent::Closed)));
+    let l = told(&far);
+    assert!(l.iter().all(|e| !matches!(e, RibEvent::Interface(_) | RibEvent::Closed)), "{l:?}");
 }
 
 /// A module that is restarted leaves everything where it is, and tells no host that this
