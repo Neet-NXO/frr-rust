@@ -4,6 +4,8 @@
 #
 #   tools/test.sh [CARGO OPTIONS]     such as -p zebra; default --workspace
 #
+# Those of the RIB run a second time as on kernels before 5.3, see docs/kernels.md.
+#
 # With LIST=FILE it only builds, and writes to FILE what there is to run. What each
 # program prints is in target/ci/. Not as root, the programs are started with sudo.
 set -uo pipefail
@@ -29,9 +31,11 @@ echo "built $(wc -l <"$list") test programs in $((SECONDS - t)) s"
 [ -z "${LIST:-}" ] || exit 0
 
 one() {
-    IFS=$'\t' read -r crate name dir file <<<"$1"
+    IFS=$'\t' read -r crate name dir file lacks <<<"$1"
+    # What is said to be missing must not be a failure.
+    local how=(env); [ -z "$lacks" ] || { how=(env -u ZEBRA_TEST_ALL FRR_TEST_LACKS="$lacks"); name+="-without-$lacks"; }
     local out=$log/$crate-$name.log t=$SECONDS
-    cd "$dir" && $root "$file" --show-output >"$out" 2>&1
+    cd "$dir" && "${how[@]}" $root "$file" --show-output >"$out" 2>&1
     local r=$?
     # Together, so that the lines of others do not come in between.
     { if [ $r = 0 ]; then
@@ -47,7 +51,7 @@ export -f one
 rm -f "$log"/*-*.log
 t=$SECONDS
 # Those with real networks take long, so they go first.
-sort -t$'\t' -k2,2r "$list" | xargs -P "$(($(nproc) + 2))" -d '\n' -I{} bash -c 'one "$1"' x {}
+{ sort -t$'\t' -k2,2r "$list"; awk -F'\t' '$1 == "zebra" && $2 == "system" { print $0 "\tnexthop-objects" }' "$list"; } | xargs -P "$(($(nproc) + 2))" -d '\n' -I{} bash -c 'one "$1"' x {}
 r=$?
 echo "$(cat "$log"/*-*.log | grep -acE '^test .* ok$') tests passed, $(cat "$log"/*-*.log | grep -acE '^test .* FAILED$') failed, in $((SECONDS - t)) s"
 exit $((r != 0))

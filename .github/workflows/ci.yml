@@ -61,11 +61,6 @@ jobs:
       - run: tools/test.sh ${{ matrix.packages }}
         env:
           ZEBRA_TEST_ALL: 1
-      # As on kernels before 5.3, see docs/kernels.md.
-      - run: cargo test -p zebra --test system --locked
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
-          FRR_TEST_LACKS: nexthop-objects
 
   # With Debian 13, as the Dockerfile says.
   package:
