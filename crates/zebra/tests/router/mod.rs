@@ -241,6 +241,7 @@ impl Router {
                 Ok(None) => return,
                 // It cannot be told apart from what we do. Later it is quiet.
                 Ok(Some(d)) => last = d,
+                Err(e) if e.contains("not reached the kernel yet") => last = e,
                 // A restart has to come to its end first.
                 Err(e) => return assert!(e.contains("a process before"), "{e}"),
             }
