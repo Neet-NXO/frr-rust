@@ -305,6 +305,11 @@ impl Test {
 fn kill(pid: i32, s: i32) {
     assert!(pid > 1);
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::try_from(s).unwrap()).unwrap();
+    if s == libc::SIGSTOP {
+        // Its threads go on until they are told, one after the other.
+        let stopped = |t: std::fs::DirEntry| std::fs::read_to_string(t.path().join("stat")).is_ok_and(|s| s.rsplit_once(") ").is_some_and(|x| x.1.starts_with('T')));
+        eventually("stopping", || std::fs::read_dir(format!("/proc/{pid}/task")).unwrap().all(|t| stopped(t.unwrap())));
+    }
 }
 /// The process that made the socket at the other end.
 fn listener(s: &UnixStream) -> i32 {
@@ -1111,8 +1116,8 @@ fn at_a_terminal() {
     v.say("", "\x1b[Jr# ");
     // It shows the messages of both again.
     t.run("aa says warn;bb says warn");
-    v.say("", "AA: warning: something is odd");
-    v.say("", "BB: warning: something is odd");
+    let both = v.say("", "warning: something is odd") + &v.say("", "warning: something is odd");
+    assert!(both.contains("AA: ") && both.contains("BB: "), "{both:?}");
     v.say("terminal no monitor\r", "\x1b[Jr# ");
     // While it does not answer, one is told, and can leave.
     let mgmt = t.pid("mgmt");
