@@ -1763,6 +1763,11 @@ impl Server {
         self.sent_vrfs = vrfs;
     }
 
+    /// Older kernels do not say that it has been set.
+    fn description<'a>(&'a self, l: &'a Link) -> &'a str {
+        self.conf.ifs.get(&l.name).and_then(|c| c.descr.as_deref()).unwrap_or(&l.alias)
+    }
+
     /// Make the system as configured. Does one round; the resulting events
     /// lead to the next.
     fn reconcile(&mut self) {
@@ -2200,7 +2205,10 @@ impl Server {
             }
             ["no", "description", ..] => {
                 c.descr = None;
-                index.map_or(Ok(()), |i| net::set_alias(ctl, i, "").map_err(text))
+                index.map_or(Ok(()), |i| {
+                    self.net.links.entry(i).and_modify(|l| l.alias.clear());
+                    net::set_alias(ctl, i, "").map_err(text)
+                })
             }
             ["mpls", "enable"] => {
                 c.mpls = Some(true);
@@ -2373,8 +2381,9 @@ impl Server {
                     let conf = self.conf.ifs.get(&l.name);
                     let updown = |b| if b { "up" } else { "down" };
                     let _ = writeln!(s, "Interface {} is {}, line protocol is {}", l.name, updown(l.up()), updown(l.usable()));
-                    if !l.alias.is_empty() {
-                        let _ = writeln!(s, "  Description: {}", l.alias);
+                    let d = self.description(l);
+                    if !d.is_empty() {
+                        let _ = writeln!(s, "  Description: {d}");
                     }
                     let _ = writeln!(s, "  vrf: {}", self.net.vrf_name(self.net.vrf_of(l)));
                     let _ = write!(s, "  index {} mtu {}", l.index, l.mtu);

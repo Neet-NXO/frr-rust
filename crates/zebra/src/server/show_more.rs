@@ -97,11 +97,11 @@ impl Server {
         let l = self.links_in(vrf)?;
         let st = |b| if b { "up" } else { "down" };
         if json {
-            return Ok(Answer::Json(Json::from_iter(l.iter().map(|l| (l.name.clone(), json!({ "status": st(l.up()), "protocol": st(l.usable()), "description": l.alias.as_str() }))))));
+            return Ok(Answer::Json(Json::from_iter(l.iter().map(|l| (l.name.clone(), json!({ "status": st(l.up()), "protocol": st(l.usable()), "description": self.description(l) }))))));
         }
         let mut s = format!("{:<16}{:<8}{:<10}Description\n", "Interface", "Status", "Protocol");
         l.iter().for_each(|l| {
-                let _ = writeln!(s, "{:<16}{:<8}{:<10}{}", l.name, st(l.up()), st(l.usable()), l.alias);
+                let _ = writeln!(s, "{:<16}{:<8}{:<10}{}", l.name, st(l.up()), st(l.usable()), self.description(l));
             });
         Ok(Answer::Text(s))
     }
