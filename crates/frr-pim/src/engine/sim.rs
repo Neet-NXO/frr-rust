@@ -1757,6 +1757,22 @@ fn dense_mode_on_a_lan() {
 }
 
 /// Packets go round a ring in both directions.
+/// A router prunes a new source before another one on the link has been told the way to it,
+/// perhaps as that one makes a pause.
+#[test]
+fn dense_mode_with_a_quick_prune() {
+    for (secs, fails) in [(0, false), (2, false), (2, true)] {
+        let mut n = Net::new(&[&[1, 2], &[2, 3], &[2, 4]], dense);
+        n.run(10_000);
+        let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+        n.members(3, g, Member::Include);
+        if secs > 0 {
+            n.pause(1, secs * 1000 - 500, fails);
+        }
+        n.stream(1, s, g, 20)[secs as usize + 1..].iter().for_each(|x| expect(x, &[2, 3]));
+    }
+}
+
 #[test]
 fn dense_mode_in_a_ring() {
     ring(false);

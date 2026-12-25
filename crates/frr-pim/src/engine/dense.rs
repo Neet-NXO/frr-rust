@@ -32,7 +32,7 @@ pub struct Dense {
     /// No other Prune before this.
     pub prune_at: Ms,
     prune_gap: Ms,
-    /// To object to a Prune of somebody else.
+    /// To object to a Prune of somebody else. The highest time: as soon as the way is known.
     pub(super) join_at: Ms,
     /// We are next to the source and send State Refreshes.
     pub refresh_at: Ms,
@@ -105,7 +105,12 @@ impl Engine {
         if d.to != up {
             // Whatever the old one knew, the new one does not.
             graft = d.to.is_some() && up.is_some() && olist != 0;
-            d = Box::new(Dense { to: up, refresh_at: d.refresh_at, ..Dense::default() });
+            let join_at = match (d.to, d.join_at) {
+                (None, Ms::MAX) => now,
+                (None, t) => t,
+                _ => 0,
+            };
+            d = Box::new(Dense { to: up, refresh_at: d.refresh_at, join_at, ..Dense::default() });
         }
         if let Some(to) = up.filter(|_| !gone) {
             let prune = olist == 0 && d.state != DenseState::Pruned;
@@ -192,7 +197,7 @@ impl Engine {
     pub(super) fn dense_overheard(&mut self, to: (u8, IpAddr), s: IpAddr, g: IpAddr, join: bool) {
         let soon = self.now + self.t_override(to.0);
         let Some(x) = self.find_mut(s, g) else { return };
-        let Some(d) = x.dm.as_mut().filter(|d| d.to == Some(to) && x.olist != 0) else { return };
+        let Some(d) = x.dm.as_mut().filter(|d| d.to.is_none_or(|t| t == to) && x.olist != 0) else { return };
         d.join_at = match (join, d.join_at) {
             (true, _) => 0,
             (false, 0) => soon,
@@ -236,7 +241,8 @@ impl Engine {
             }
         }
         if due(d.join_at) {
-            get(self, &|d| d.join_at = 0);
+            // It cannot be told before the way is known.
+            get(self, &|d| d.join_at = if d.to.is_some() { 0 } else { Ms::MAX });
             if let Some(to) = d.to {
                 self.send_jp(to, Some(s), g, true);
             }
