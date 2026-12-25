@@ -695,3 +695,22 @@ fn a_vrf_that_vanished_with_the_rib() {
     // The RIB has removed its routes with it.
     assert!(n.e.vrfs.is_empty() && n.sims[&11].closed.is_some());
 }
+
+/// Some neighbours close the connection as soon as they have read that we go. That is not to
+/// withdraw what stays in the kernel for the next process.
+#[test]
+fn routes_stay_at_the_end() {
+    for back in [false, true] {
+        let (mut n, m) = start(&[11], "");
+        n.send(11, P, "path=65011");
+        nh(&mut n, 0, 11, true, true, 0);
+        assert_ne!(m.get(0, P), "-");
+        let (tx, rx) = crossbeam_channel::unbounded();
+        n.e.rx = rx;
+        let (peer, epoch) = (n.sims[&11].id, n.sims[&11].epoch);
+        tx.send(Event::Stop { back }).unwrap();
+        tx.send(Event::Down { peer, epoch, why: Down::Lost("connection closed by peer") }).unwrap();
+        n.e.run();
+        assert_ne!(m.get(0, P), "-", "back: {back}");
+    }
+}
