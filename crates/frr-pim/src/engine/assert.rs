@@ -31,25 +31,32 @@ impl Engine {
         if let (Kind::Dense, Some(s)) = (e.kind, s) {
             let Some(x) = e.sources.get(&s) else { return none };
             let metric = Metric { rpt: false, pref: x.rpf.distance as u32, metric: x.rpf.metric };
-            return Conditions { could: (self.dense_set | self.dense_wanted(s, g)) & !x.rpf.set(), tracking: self.dense_set, metric };
+            // Without a route, or as long as we do not know it yet, we forward nothing, and the metric
+            // would be the best of all.
+            let could = if x.rpf.vif.is_some() { (self.dense_set | self.dense_wanted(s, g)) & !x.rpf.set() } else { 0 };
+            return Conditions { could, tracking: self.dense_set, metric };
         }
         let empty = Star::default();
         let st = e.star.as_deref().unwrap_or(&empty);
         let rpf_rp = e.rpf.set();
         // Who forwards to the links of an MLAG pair is decided between the two.
         let dr = self.dr_set | self.mlag.shared;
-        let star = st.e.join_set() | st.e.include & (dr | st.e.asserts.iter().filter(|a| a.won).fold(0, |s, a| s | bit(a.vif)));
+        let (joins, members) = (st.e.join_set(), st.e.include & (dr | st.e.asserts.iter().filter(|a| a.won).fold(0, |s, a| s | bit(a.vif))));
+        let star = joins | members;
         let Some(s) = s else {
             let metric = Metric { rpt: true, pref: e.rpf.distance as u32, metric: e.rpf.metric };
-            return Conditions { could: star & !rpf_rp & !st.mute, tracking: star | if st.e.joined { rpf_rp } else { 0 }, metric };
+            let could = if e.rp_is_me || e.rpf.vif.is_some() { star & !rpf_rp & !st.mute } else { 0 };
+            return Conditions { could, tracking: star | if st.e.joined { rpf_rp } else { 0 }, metric };
         };
         let old = e.sources.get(&s).map(|x| x.rpf).unwrap_or_default();
         let rpf = self.way(s, g, &old);
         let no = Sg::default();
         let x = e.sources.get(&s).map_or(&no, |b| &**b);
         let own = x.e.join_set() | x.e.include & (dr | x.e.asserts.iter().filter(|a| a.won).fold(0, |s, a| s | bit(a.vif)));
-        let wanted = (star & !x.rpt_set() & !(x.exclude & self.dr_set)) & !(st.e.losers() & !rpf_rp) | own;
-        let could = if x.spt || e.kind != Kind::Asm || rpf.connected { wanted & !rpf.set() & !x.mute } else { 0 };
+        // Who has lost the Assert for the group does not serve its members, even next to the RP.
+        let members = members & !st.e.losers();
+        let wanted = joins & !x.rpt_set() & !(st.e.losers() & !rpf_rp) | members & !(x.exclude & self.dr_set) | own;
+        let could = if rpf.vif.is_some() && (x.spt || e.kind != Kind::Asm || rpf.connected) { wanted & !rpf.set() & !x.mute } else { 0 };
         let mut tracking = wanted;
         if x.e.joined {
             tracking |= rpf.set();

@@ -573,6 +573,9 @@ impl Engine {
             return self.recompute_dense(s, g);
         }
 
+        // Members can come when the source is known already. Its next packet is to switch over, as
+        // that of a new source does by way of (*,G).
+        let ask = self.wants_spt(s, g);
         let e = self.groups.get_mut(&g).expect("exists");
         let (rp, me, kind, blocked, rp_rpf, star_up) = (e.rp, e.rp_is_me, e.kind, e.blocked, e.rpf, e.upstream());
         let none = Star::default();
@@ -616,6 +619,8 @@ impl Engine {
 
         let from_s = x.spt || kind != Kind::Asm || rp.is_none() || rpf.connected && kat;
         let iif = if from_s { rpf.vif } else if me { Some(REG_VIF) } else { rp_rpf.vif };
+        // Somebody can join a source of ours before it sends. Its first packet makes us register it.
+        let ask = ask || from_s && kind == Kind::Asm && rpf.connected && rpf.set() & dr != 0;
         let mut oifs = if from_s { x.olist } else { x.olist_rpt };
         if let Some(i) = iif {
             oifs &= !bit(i);
@@ -624,12 +629,13 @@ impl Engine {
             // The other router of an MLAG pair gets a copy, and accepts ours. Both sending
             // Registers with data would give the RP two copies.
             Some(v) => oifs |= bit(v),
-            None if x.reg == Reg::Join => oifs |= bit(REG_VIF),
+            None if x.reg == Reg::Join || ask && !kat => oifs |= bit(REG_VIF),
             None => {}
         }
 
-        // PruneDesired(S,G,rpt)
-        let prune = star.e.joined && !me && (x.olist_rpt == 0 || x.spt && star_up != up);
+        // PruneDesired(S,G,rpt). What we have on the shortest path only as others joined it, perhaps
+        // the RP itself for our (*,G), can end with this: we would join and prune in turns.
+        let prune = star.e.joined && !me && (x.olist_rpt == 0 || x.spt && kat && star_up != up);
         let was = std::mem::replace(&mut x.rpt_pruned, prune);
         let tell = (prune != was && star.e.joined).then(|| {
             // RPF'(S,G,rpt)
@@ -787,7 +793,7 @@ impl Engine {
     /// Ask the kernel whether the source has sent since the last time.
     fn poll(&mut self, s: IpAddr, g: IpAddr) {
         let now = self.now;
-        let wanted = self.wants_spt(s, g);
+        let wanted = self.wants_spt(s, g) || self.joined_for_others(s, g) && self.find(s, g).is_some_and(|x| x.spt);
         let Some(x) = self.find(s, g) else { return };
         let c = if x.e.mfc.is_some() { self.io.mfc_count(s, g) } else { None };
         let life = self.kat_time(g);
@@ -835,6 +841,13 @@ impl Engine {
         let Some(st) = &e.star else { return false };
         let exc = e.sources.get(&s).map_or(0, |x| x.exclude);
         st.include & !st.lost & !exc != 0 && self.spt_desired(g)
+    }
+
+    /// Is it on the shortest path as others have joined it, and (*,G) wants it, too? Then it stays
+    /// there when they leave.
+    fn joined_for_others(&self, s: IpAddr, g: IpAddr) -> bool {
+        let e = self.groups.get(&g).filter(|e| !e.rp_is_me);
+        e.and_then(|e| e.sources.get(&s)).is_some_and(|x| x.e.joined && x.olist_rpt != 0)
     }
 
     // ---- What the kernel tells ----
@@ -886,7 +899,7 @@ impl Engine {
                     self.touch(s, g);
                 }
             }
-            if rpf.connected {
+            if rpf.connected || self.joined_for_others(s, g) {
                 self.keep_alive(s, g, life);
             }
         }
@@ -902,12 +915,14 @@ impl Engine {
         if !self.routable(s, g) {
             return;
         }
-        if self.find(s, g).is_some_and(|x| x.reg == Reg::Join) {
-            self.send_register(s, g, packet);
-        } else if self.wants_spt(s, g) {
+        let registers = |e: &Engine| e.find(s, g).is_some_and(|x| x.reg == Reg::Join);
+        if !registers(self) && (self.wants_spt(s, g) || self.find(s, g).is_some_and(|x| x.rpf.connected)) {
             let life = self.conf.keep_alive as Ms * 1000;
             self.keep_alive(s, g, life);
             self.settle();
+        }
+        if registers(self) {
+            self.send_register(s, g, packet);
         }
     }
 }
