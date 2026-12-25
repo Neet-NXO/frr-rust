@@ -6,7 +6,7 @@ use crate::wire::pim::Hello;
 /// Protects against an attacker who makes up neighbors.
 const MAX_NEIGHBORS: usize = 4096;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Neighbor {
     pub hello: Hello,
     pub since: Ms,

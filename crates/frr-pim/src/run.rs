@@ -8,13 +8,15 @@ use crate::io::{IoRef, Kern, Shared, Source};
 use crate::kernel::{MRoute, Upcall};
 use bfd_api::{Bfd, BfdEvent, SessionState};
 use mlag_api::Mlag;
+use module_api::handover::{time, In, Out};
 use module_api::kernel::{lacks, Feature};
 use module_api::{debug, warn, CmdError, Command, ConfigLine, Context, Demand, Instance, Module, Stop};
 use proto_rt::sock::strip_ipv4;
 use proto_rt::{Handle, Ifaces, Lazy, Protocol, Watch};
-use rib_api::{InterfaceInfo, NextHopStatus, Prefix, Proto, RibEvent, VrfId};
+use rib_api::{InterfaceInfo, NextHopStatus, Prefix, Proto, RibClient, RibEvent, VrfId};
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::rc::Rc;
@@ -76,6 +78,25 @@ pub struct Vrf {
     pub cleared: crate::show::Cleared,
 }
 
+/// What all VRFs have in common, for the next process. A field that is new needs a default.
+#[derive(Serialize, Deserialize)]
+struct Common {
+    #[serde(with = "time")]
+    epoch: Instant,
+    #[serde(with = "time")]
+    started: Instant,
+    /// BFD sessions that are up.
+    bfd: HashSet<bfd_api::SessionKey>,
+}
+/// The state of a VRF begins with this.
+#[derive(Serialize, Deserialize)]
+struct Start {
+    name: String,
+    id: VrfId,
+    table: Option<u32>,
+    cleared: crate::show::Cleared,
+}
+
 pub struct Pim<const V6: bool> {
     pub shared: Rc<Shared>,
     pub ifaces: Ifaces,
@@ -95,6 +116,8 @@ pub struct Pim<const V6: bool> {
     vxlan: BTreeSet<(IpAddr, IpAddr)>,
     seeds: proto_rt::Rng,
     buf: Vec<u8>,
+    /// Another process still does the work: nothing is opened or sent.
+    waits: bool,
     me: Handle<Input>,
     _services: [module_api::Subscription; 2],
 }
@@ -104,12 +127,27 @@ impl<const V6: bool> Pim<V6> {
         now.saturating_duration_since(self.epoch).as_millis() as Ms + 1
     }
 
+    fn instant(&self, t: Ms) -> Instant {
+        self.epoch + Duration::from_millis(t.saturating_sub(1))
+    }
+
     fn vrf_by_id(&mut self, id: VrfId) -> Option<&mut Vrf> {
         self.vrfs.values_mut().find(|v| v.id == id)
     }
 
+    /// A VRF about which nothing is known yet.
+    fn vrf(&mut self, name: &str, id: VrfId, table: Option<u32>) -> Vrf {
+        let kern = Rc::new(RefCell::new(Kern::new(self.shared.clone(), id, name.into(), table)));
+        let lists = Lists { v6: V6, f: self.filters.clone() };
+        let e = Engine::new(V6, self.seeds.u64(), Box::new(IoRef(kern.clone())), Box::new(lists));
+        Vrf { e, kern, id, cleared: Default::default() }
+    }
+
     /// Start or stop multicast routing in a VRF as needed.
     fn sync_vrf(&mut self, name: &str) {
+        if self.waits {
+            return;
+        }
         let id = self.ifaces.vrf(name);
         let table = self.ifaces.vrfs.values().find(|v| v.name == name).map(|v| v.table);
         let wanted = |i: &InterfaceInfo| Some(i.vrf) == id && self.conf.ifs.contains_key(&i.name);
@@ -125,9 +163,8 @@ impl<const V6: bool> Pim<V6> {
             self.vrfs.remove(name);
             let Some(id) = id else { return };
             let table = if id == VrfId::DEFAULT { None } else { table };
-            let kern = Rc::new(RefCell::new(Kern::new(self.shared.clone(), id, name.into(), table)));
-            let lists = Lists { v6: V6, f: self.filters.clone() };
-            let mut e = Engine::new(V6, self.seeds.u64(), Box::new(IoRef(kern.clone())), Box::new(lists));
+            let mut v = self.vrf(name, id, table);
+            let e = &mut v.e;
             e.now = self.ms(Instant::now());
             e.configure(self.conf.effective(name));
             let (pair, peers) = {
@@ -136,7 +173,7 @@ impl<const V6: bool> Pim<V6> {
             };
             e.mlag_pair(pair);
             peers.into_iter().for_each(|(s, g, c)| e.mlag_peer(s, g, Some(c)));
-            self.vrfs.insert(name.into(), Vrf { e, kern, id, cleared: Default::default() });
+            self.vrfs.insert(name.into(), v);
             let ifs: Vec<u32> = self.ifaces.ifs.values().filter(|i| i.vrf == id).map(|i| i.ifindex).collect();
             ifs.into_iter().for_each(|i| self.sync_link(i));
             if id == VrfId::DEFAULT && !self.vxlan.is_empty() {
@@ -162,6 +199,9 @@ impl<const V6: bool> Pim<V6> {
 
     /// Connect to the module that looks after an MLAG pair while there is a use for it.
     fn sync_mlag(&mut self) {
+        if self.waits {
+            return;
+        }
         let want = !self.vxlan.is_empty() || self.conf.ifs.values().any(|c| c.active_active && c.pim);
         self.shared.mlag.borrow_mut().want(want, V6, self.mlag_sink());
         self.mlag_news();
@@ -201,6 +241,63 @@ impl<const V6: bool> Pim<V6> {
                 None => {}
             }
         }
+    }
+
+    fn write(&mut self, to: &mut Out, now: Ms) -> io::Result<()> {
+        if self.vrfs.is_empty() {
+            return Ok(());
+        }
+        to.put("pim", &Common { epoch: self.epoch, started: self.started, bfd: self.shared.bfd.borrow().up.clone() })?;
+        to.put("mlag", &*self.shared.mlag.borrow())?;
+        for (name, v) in &mut self.vrfs {
+            // Timers that are due now are left to the next process.
+            v.e.hold = true;
+            v.e.advance(now);
+            Self::after(v);
+            let k = v.kern.borrow();
+            to.put("vrf", &Start { name: name.clone(), id: v.id, table: k.table, cleared: v.cleared.clone() })?;
+            k.export(to)?;
+            drop(k);
+            v.e.export(to)?;
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, from: &mut In, now: Instant) -> io::Result<()> {
+        let mut vrf = String::new();
+        while let Some(mut r) = from.next()? {
+            match r.kind() {
+                "pim" => {
+                    let c: Common = r.get()?;
+                    (self.epoch, self.started) = (c.epoch, c.started);
+                    self.shared.bfd.borrow_mut().adopt(c.bfd);
+                }
+                "mlag" => self.shared.mlag.borrow_mut().adopt(r.get()?, now),
+                "vrf" => {
+                    let s: Start = r.get()?;
+                    let mut v = self.vrf(&s.name, s.id, s.table);
+                    v.cleared = s.cleared;
+                    (v.e.conf, v.e.if_conf) = (self.conf.effective(&s.name), self.conf.ifs.clone());
+                    vrf = s.name;
+                    self.vrfs.insert(vrf.clone(), v);
+                }
+                _ => {
+                    let v = self.vrfs.get_mut(&vrf);
+                    let known = match v {
+                        Some(v) => v.e.import(&r)? || v.kern.borrow_mut().import(&mut r)?,
+                        None => false,
+                    };
+                    if !known {
+                        r.unknown()?;
+                    }
+                }
+            }
+        }
+        for v in self.vrfs.values_mut() {
+            v.e.imported();
+            v.kern.borrow_mut().msdp_peers(v.e.msdp_listens());
+        }
+        Ok(())
     }
 
     /// After the engine of a VRF has worked: tell it which connections failed.
@@ -385,6 +482,7 @@ impl<const V6: bool> Protocol for Pim<V6> {
             vxlan: BTreeSet::new(),
             seeds: proto_rt::Rng::from_system(),
             buf: vec![0; 1 << 16],
+            waits: ctx.takes_over(),
             me,
             _services: [bfd, mlag],
         })
@@ -486,9 +584,10 @@ impl<const V6: bool> Protocol for Pim<V6> {
             Input::Session(e) => {
                 let t = self.ms(now);
                 let k = e.key;
+                let failed = self.shared.bfd.borrow_mut().event(&e);
                 if let Some(v) = self.vrf_by_id(k.vrf) {
                     v.e.advance(t);
-                    if e.failed() && !k.multihop {
+                    if failed && !k.multihop {
                         v.e.bfd_down(k.ifindex, k.peer);
                     }
                     if let Some(local) = k.local {
@@ -535,12 +634,12 @@ impl<const V6: bool> Protocol for Pim<V6> {
 
     fn deadline(&self) -> Option<Instant> {
         let t = self.vrfs.values().filter_map(|v| v.e.deadline()).min();
-        let t = t.map(|t| self.epoch + Duration::from_millis(t.saturating_sub(1)));
-        t.into_iter().chain(self.shared.mlag.borrow().deadline()).min()
+        t.map(|t| self.instant(t)).into_iter().chain(self.shared.mlag.borrow().deadline()).min()
     }
     fn tick(&mut self, now: Instant) {
         let t = self.ms(now);
         for v in self.vrfs.values_mut().filter(|v| v.e.deadline().is_some_and(|d| d <= t)) {
+            v.e.hold = false;
             v.e.advance(t);
             Self::after(v);
         }
@@ -618,6 +717,46 @@ impl<const V6: bool> Protocol for Pim<V6> {
     fn stop(&mut self, _why: Stop, _now: Instant) {
         self.vrfs.values_mut().for_each(|v| v.e.shutdown());
     }
+
+    const HANDOVER: u32 = 1;
+    fn rib_client(&self) -> Option<&dyn RibClient> {
+        Some(&*self.shared.rib)
+    }
+    fn export(&mut self, to: &mut Out, now: Instant) -> Result<(), String> {
+        let t = self.ms(now);
+        self.write(to, t).map_err(|e| e.to_string())
+    }
+    // Joins and the messages of MSDP can wait for much longer than a hand-over takes.
+    fn overlap(&mut self, now: Instant) {
+        let t = self.ms(now);
+        self.vrfs.values_mut().for_each(|v| v.e.hellos(t));
+    }
+    fn overlap_deadline(&self) -> Option<Instant> {
+        self.vrfs.values().filter_map(|v| v.e.next_hello()).min().map(|t| self.instant(t))
+    }
+    fn adopt(&mut self, from: &mut In, now: Instant) -> Result<(), String> {
+        self.read(from, now).map_err(|e| e.to_string())
+    }
+    fn go(&mut self, now: Instant) {
+        self.waits = false;
+        let t = self.ms(now);
+        self.vrfs.values_mut().for_each(|v| v.e.advance(t));
+        // What has changed since the other process stopped, or what it had not begun with.
+        let vrfs: BTreeSet<String> = self.ifaces.vrfs.values().map(|v| v.name.clone()).chain(self.conf.vrfs.keys().cloned()).chain(self.vrfs.keys().cloned()).collect();
+        vrfs.iter().for_each(|n| self.sync_vrf(n));
+        let links: BTreeSet<u32> = self.ifaces.ifs.keys().copied().chain(self.vrfs.values().flat_map(|v| v.e.links.keys().copied())).collect();
+        links.into_iter().for_each(|i| self.sync_link(i));
+        self.sync_vxlan();
+        self.sync_mlag();
+        let multicast = self.shared.multicast.get();
+        for v in self.vrfs.values_mut() {
+            if !multicast {
+                v.e.no_multicast_routes();
+            }
+            v.e.recheck();
+            Self::after(v);
+        }
+    }
 }
 
 /// `pim` or `pim6`, for the host.
@@ -646,6 +785,20 @@ impl<const V6: bool> Module for PimModule<V6> {
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
         Ok(Arc::new(Waiting::<V6> { lazy: Lazy::new(ctx), filters: Mutex::default() }))
     }
+    fn handover_format(&self) -> u32 {
+        Pim::<V6>::HANDOVER
+    }
+    fn handover_limit(&self) -> Duration {
+        Pim::<V6>::HANDOVER_LIMIT
+    }
+}
+
+impl<const V6: bool> Waiting<V6> {
+    /// The configuration that has not been given to anybody yet.
+    fn remembered(&self) -> Vec<ConfigLine> {
+        let mut f = self.filters.lock().unwrap_or_else(PoisonError::into_inner);
+        module_api::config::parse(&std::mem::take(&mut *f).config())
+    }
 }
 
 impl<const V6: bool> Instance for Waiting<V6> {
@@ -653,11 +806,11 @@ impl<const V6: bool> Instance for Waiting<V6> {
         if self.lazy.running().is_some() {
             return self.lazy.configure(lines);
         }
-        let mut f = self.filters.lock().unwrap_or_else(PoisonError::into_inner);
         if !lines.iter().any(Pim::<V6>::wants) {
+            let mut f = self.filters.lock().unwrap_or_else(PoisonError::into_inner);
             return lines.iter().map(|l| f.configure(l)).collect();
         }
-        let mut all = module_api::config::parse(&std::mem::take(&mut *f).config());
+        let mut all = self.remembered();
         let known = all.len();
         all.extend_from_slice(lines);
         self.lazy.configure(&all).split_off(known)
@@ -670,6 +823,30 @@ impl<const V6: bool> Instance for Waiting<V6> {
     }
     fn stop(&self, why: Stop) {
         self.lazy.stop(why)
+    }
+    fn loaded(&self, all: bool) {
+        self.lazy.loaded(all)
+    }
+    fn export(&self, to: &mut Out) -> Result<(), String> {
+        self.lazy.export(to)
+    }
+    fn resume(&self) {
+        self.lazy.resume()
+    }
+    fn release(&self) {
+        self.lazy.release()
+    }
+    fn adopt(&self, from: &mut In) -> Result<(), String> {
+        let e = |e: io::Error| e.to_string();
+        // The other process can have something left from a configuration that is gone.
+        if self.lazy.running().is_none() && !from.is_empty().map_err(e)? {
+            self.lazy.handle().map_err(e)?;
+            self.lazy.configure(&self.remembered());
+        }
+        self.lazy.adopt(from)
+    }
+    fn go(&self) {
+        self.lazy.go()
     }
 }
 

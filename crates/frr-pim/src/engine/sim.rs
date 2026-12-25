@@ -5,14 +5,17 @@
 use super::*;
 use crate::wire::gm::{Gm, Record, RecordType};
 use crate::wire::pim;
-use std::cell::RefCell;
+use module_api::handover::{In, Out};
+use std::cell::{Cell, RefCell};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::rc::Rc;
 
 fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Mfc {
     iif: u8,
     oifs: VifSet,
@@ -21,7 +24,7 @@ struct Mfc {
 }
 
 /// What a router has done to its surroundings.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Kernel {
     now: Ms,
     vifs: BTreeMap<u8, u32>,
@@ -40,6 +43,7 @@ struct Kernel {
 }
 
 /// What happens to MSDP connections.
+#[derive(Clone)]
 enum Wire {
     Connect(IpAddr),
     Data(IpAddr, Vec<u8>),
@@ -113,6 +117,41 @@ impl Io for Hands {
     }
 }
 
+/// What an engine writes for its successor, in an order that is always the same.
+fn written(e: &mut Engine) -> Vec<u8> {
+    let (a, mut b) = UnixStream::pair().unwrap();
+    let mut all = std::thread::scope(|s| {
+        let t = s.spawn(move || {
+            let mut v = vec![];
+            b.read_to_end(&mut v).unwrap();
+            v
+        });
+        let mut o = Out::new(a, 1).unwrap();
+        e.export(&mut o).unwrap();
+        drop(o.finish().unwrap());
+        t.join().unwrap()
+    });
+    let mut l = vec![];
+    while let Some(n) = all.first_chunk::<4>() {
+        let rest = all.split_off(4 + u32::from_le_bytes(*n) as usize);
+        l.push(std::mem::replace(&mut all, rest));
+    }
+    let end = l.len() - 1;
+    l[1..end].sort();
+    l.concat()
+}
+fn read(state: &[u8], e: &mut Engine) {
+    let (mut a, b) = UnixStream::pair().unwrap();
+    std::thread::scope(|s| {
+        s.spawn(move || a.write_all(state).unwrap());
+        let mut i = In::new(b).unwrap();
+        while let Some(r) = i.next().unwrap() {
+            assert!(e.import(&r).unwrap(), "{}", r.kind());
+        }
+    });
+    e.imported();
+}
+
 struct Router {
     e: Engine,
     k: Rc<RefCell<Kernel>>,
@@ -133,6 +172,13 @@ pub struct Net {
     pair: bool,
 }
 
+thread_local! {
+    /// Replace the engine of one router after the other, every so many times that time goes on.
+    static SWAP: Cell<Option<usize>> = const { Cell::new(None) };
+    /// What has been sent since a [`Net`] was made: when, by whom, and what.
+    static SENT: RefCell<Vec<(Ms, usize, SendTo, Vec<u8>)>> = const { RefCell::new(vec![]) };
+}
+
 const LO: u32 = 1000;
 
 impl Net {
@@ -142,6 +188,7 @@ impl Net {
 
     /// `at[r]`: the links router `r` is on.
     pub fn new(at: &[&[u32]], conf: impl Fn(&mut Engine)) -> Net {
+        SENT.with(|s| s.borrow_mut().clear());
         let mut n = Net { now: 1000, r: vec![], links: 0, down: HashSet::new(), seen: BTreeMap::new(), messages: 0, pair: false };
         for (r, links) in at.iter().enumerate() {
             let k = Rc::new(RefCell::new(Kernel::default()));
@@ -259,6 +306,7 @@ impl Net {
                     idle = false;
                     self.messages += 1;
                     self.transmit(r, to, &data);
+                    SENT.with(|s| s.borrow_mut().push((self.now, r, to, data)));
                 }
             }
             if idle {
@@ -349,8 +397,12 @@ impl Net {
 
     pub fn run(&mut self, ms: Ms) {
         let end = self.now + ms;
-        loop {
+        for step in 1.. {
+            if SWAP.get().is_some_and(|n| step % n == 0) {
+                self.swap(step % self.r.len());
+            }
             self.exchange();
+            self.r.iter_mut().for_each(|r| r.e.hold = false);
             let next = self.r.iter().filter_map(|r| r.e.deadline()).min().unwrap_or(end).max(self.now + 1).min(end);
             if self.now == end {
                 return;
@@ -361,6 +413,38 @@ impl Net {
                 r.e.advance(next);
             }
         }
+    }
+
+    /// Another process takes the place of a router's. Nobody notices.
+    fn swap(&mut self, r: usize) {
+        let x = &mut self.r[r];
+        let state = written(&mut x.e);
+        let old = x.k.take();
+        // The new one asks the RIB and BFD again.
+        let heir = || {
+            let k = Rc::new(RefCell::new(Kernel { tracked: HashSet::new(), paths: BTreeMap::new(), ..old.clone() }));
+            let mut e = Engine::new(x.e.v6, 1, Box::new(Hands(k.clone())), Box::new(NoFilters));
+            (e.conf, e.if_conf, e.rng) = (x.e.conf.clone(), x.e.if_conf.clone(), x.e.rng.clone());
+            read(&state, &mut e);
+            (e, k)
+        };
+        let same = |k: &Kernel| {
+            let mfc = |k: &Kernel| k.mfc.iter().map(|(a, m)| (*a, m.iif, m.oifs)).collect::<Vec<_>>();
+            assert!((&k.vifs, mfc(k), &k.joined, &k.listening) == (&old.vifs, mfc(&old), &old.joined, &old.listening));
+            assert_eq!((k.sent.len(), k.wires.len(), k.mlag.len()), (old.sent.len(), old.wires.len(), old.mlag.len()));
+            assert_eq!((&k.tracked, &k.paths), (&old.tracked, &old.paths));
+        };
+        let (mut e, k) = heir();
+        same(&k.borrow());
+        assert_eq!((e.dr_set, e.pim_set, e.dense_set, &e.mrib_gateways), (x.e.dr_set, x.e.pim_set, x.e.dense_set, &x.e.mrib_gateways));
+        assert_eq!((e.mlag.shared, e.mlag.term), (x.e.mlag.shared, x.e.mlag.term));
+        assert!(written(&mut e) == state, "not all of the state has been taken over");
+        k.borrow_mut().news.clone_from(&old.news);
+        // If it computes everything again nothing is to be done.
+        let (mut e2, k2) = heir();
+        e2.recheck();
+        same(&k2.borrow());
+        (x.e, x.k) = (e, k);
     }
 
     /// A host sends one packet. Returns how often it was forwarded to each link.
@@ -454,6 +538,33 @@ fn expect(got: &BTreeMap<usize, u32>, links: &[usize]) {
 fn smooth(got: &[BTreeMap<usize, u32>], l: usize) {
     let lost = got.iter().filter(|x| x.get(&l).is_none()).count();
     assert!(lost <= 1 && got.iter().all(|x| x.get(&l).is_none_or(|n| *n == 1)), "{lost} lost: {:?}", &got[..got.len().min(20)]);
+}
+
+/// The same tests, while the engines are replaced again and again. All messages have to be the
+/// same, at the same time.
+mod new_processes {
+    use super::*;
+
+    fn check(test: fn(), every: usize) {
+        test();
+        let before = SENT.take();
+        SWAP.set(Some(every));
+        test();
+        let now = SENT.take();
+        let shown = |x: Option<&(Ms, usize, SendTo, Vec<u8>)>| format!("{x:02x?}");
+        if let Some(i) = (0..now.len().max(before.len())).find(|i| shown(now.get(*i)) != shown(before.get(*i))) {
+            panic!("message {i} was {} and is now {}", shown(before.get(i)), shown(now.get(i)));
+        }
+    }
+    macro_rules! tests {
+        ($every:literal: $($t:ident)*) => { $(#[test] fn $t() { check(super::$t, $every) })* };
+    }
+    tests!(1: neighbors_and_dr sparse_mode_with_rp_in_every_place source_before_member stay_on_the_rp_tree ssm assert_on_a_lan
+        prune_is_overridden reroute_and_neighbor_loss exclude_a_source igmp_v2_and_queriers igmp_v3_sources igmp_configuration
+        bootstrap bootstrap_for_a_late_router auto_rp embedded_rp msdp_between_domains msdp_mesh_group dense_mode
+        dense_mode_on_a_lan dense_mode_in_a_ring static_entries routes_for_multicast_only traceroute vxlan_tunnels
+        clear_commands mlag_pair mlag_shared_vxlan_endpoint static_routes_with_bfd msdp_rpf_rules);
+    tests!(100: many_joins_share_packets churn msdp_many_sources);
 }
 
 #[test]

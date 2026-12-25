@@ -13,7 +13,7 @@ const PRUNE_FIRST: Ms = 4_000;
 const REFRESH: Ms = 60_000;
 const REFRESH_TTL: u8 = 16;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DenseState {
     #[default]
     Forwarding,
@@ -23,7 +23,8 @@ pub enum DenseState {
 }
 
 /// What we have told the router towards the source.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Dense {
     pub state: DenseState,
     pub to: Option<(u8, IpAddr)>,

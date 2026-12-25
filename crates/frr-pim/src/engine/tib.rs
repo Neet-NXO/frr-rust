@@ -4,7 +4,7 @@
 use super::assert::Assert;
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Kind {
     #[default]
     Asm,
@@ -13,7 +13,7 @@ pub enum Kind {
 }
 
 /// A downstream router's interest on an interface.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Down {
     pub vif: u8,
     pub expires: Ms,
@@ -25,7 +25,7 @@ pub struct Down {
 }
 
 /// A local member's interest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Member {
     None,
     Include,
@@ -34,7 +34,8 @@ pub enum Member {
 }
 
 /// What (*,G) and (S,G) have in common.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Entry {
     pub joins: Vec<Down>,
     pub asserts: Vec<Assert>,
@@ -50,11 +51,14 @@ pub struct Entry {
     pub since: Ms,
     /// As installed in the kernel: incoming interface and outgoing ones.
     pub mfc: Option<(u8, VifSet)>,
+    #[serde(skip)]
     pub(super) queued: Ms,
+    #[serde(skip)]
     dirty: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Star {
     pub e: Entry,
     // Computed.
@@ -67,7 +71,7 @@ pub struct Star {
     pub mute: VifSet,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reg {
     #[default]
     NoInfo,
@@ -79,7 +83,8 @@ pub enum Reg {
     JoinPending,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Sg {
     pub e: Entry,
     pub rpf: Rpf,
@@ -120,7 +125,8 @@ pub struct Sg {
     pub mute: VifSet,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Group {
     pub kind: Kind,
     pub rp: Option<IpAddr>,

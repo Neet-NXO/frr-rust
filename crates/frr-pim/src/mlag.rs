@@ -6,12 +6,18 @@
 
 use crate::engine::{Pair, Role};
 use mlag_api::{Client, Entry, EntryKey, Event, Mlag, HOLD};
+use module_api::handover::maybe_time;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// So long after a connection stands the entries of the other router should all be there.
+const REPEAT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Stats {
     pub conn_downs: u32,
     pub peer_downs: u32,
@@ -23,25 +29,38 @@ pub struct Stats {
     pub status: u32,
 }
 
-/// The connection, and what has come through it.
-#[derive(Default)]
+/// The connection, and what has come through it. The next process gets the latter, so the
+/// fields are a format.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Link {
+    #[serde(skip)]
     service: Option<Arc<dyn Mlag>>,
+    #[serde(skip)]
     client: Option<Box<dyn Client>>,
     /// Tells events of the current connection from those of earlier ones.
+    #[serde(skip)]
     pub turn: u64,
+    /// It has said nothing yet.
+    #[serde(skip)]
+    new: bool,
     /// Somebody has a use for it.
+    #[serde(skip)]
     wanted: bool,
     /// What is known is from before, and valid until then.
+    #[serde(with = "maybe_time")]
     until: Option<Instant>,
+    #[serde(skip)]
     old: BTreeSet<EntryKey>,
     /// As told by the service, and as it counts.
+    #[serde(skip)]
     told: Option<mlag_api::Pair>,
     pair: Option<mlag_api::Pair>,
     pub peers: BTreeMap<EntryKey, u32>,
     ours: BTreeMap<EntryKey, Entry>,
     pub stats: Stats,
     /// Entries of the other router that are new, others or gone.
+    #[serde(skip)]
     changed: Vec<(EntryKey, Option<u32>)>,
 }
 
@@ -79,6 +98,20 @@ impl Link {
         self.forget();
     }
 
+    /// Go on with what another process knew. The service gets a connection from us when
+    /// somebody [wants](Link::want) it.
+    pub fn adopt(&mut self, l: Link, now: Instant) {
+        *self = Link { service: self.service.take(), ..l };
+        self.keep(now);
+    }
+    /// What is known stays valid for some time.
+    fn keep(&mut self, now: Instant) {
+        if self.pair.is_some() {
+            self.until.get_or_insert(now + HOLD);
+            self.old = self.peers.keys().cloned().collect();
+        }
+    }
+
     /// The service is there, or gone.
     pub fn service(&mut self, s: Option<Arc<dyn Mlag>>, v6: bool, sink: impl Fn(u64, Event) + Send + 'static, now: Instant) {
         self.closed(now);
@@ -98,6 +131,7 @@ impl Link {
         }
         let _ = c.complete();
         self.client = Some(c);
+        self.new = true;
     }
 
     fn closed(&mut self, now: Instant) {
@@ -106,10 +140,8 @@ impl Link {
         }
         self.stats.conn_downs += 1;
         self.told = None;
-        if self.pair.is_some() {
-            self.until = Some(now + HOLD);
-            self.old = self.peers.keys().cloned().collect();
-        }
+        self.until = None;
+        self.keep(now);
     }
 
     /// Nothing that was said counts any more.
@@ -132,13 +164,18 @@ impl Link {
         if turn != self.turn {
             return;
         }
+        let first = std::mem::take(&mut self.new);
         match e {
             Event::Closed => self.closed(now),
             Event::Pair(p) => {
                 self.stats.status += 1;
                 self.told = p;
-                // A new process does not know everything at once.
-                if self.until.is_none() || self.told.as_ref().is_some_and(|p| p.ready || !p.peer) {
+                if let (true, Some(until), Some(_)) = (first, self.until, &self.told) {
+                    // This one knows all entries. They follow now.
+                    self.until = Some(until.min(now + REPEAT));
+                    self.set_pair(self.told.clone());
+                // A process that has just started does not know everything at once.
+                } else if self.until.is_none() || self.told.as_ref().is_some_and(|p| p.ready || !p.peer) {
                     self.settle();
                 }
             }

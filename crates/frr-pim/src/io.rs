@@ -5,14 +5,17 @@ use crate::debug::Debug;
 use crate::engine::{vifs, BfdConfig, Counters, Io, Path, SendTo, VifSet, REG_VIF};
 use crate::kernel::{self, MRoute};
 use crate::wire::{gm, pim};
-use bfd_api::{BfdClient, SessionKey, SessionParams};
+use bfd_api::{BfdClient, BfdEvent, SessionKey, SessionParams, SessionState};
+use module_api::handover::{bytes, time, Out, Record};
 use module_api::{debug, info, warn};
 use proto_rt::{SendOpt, Sock, Watch};
 use rib_api::{RibClient, VrfId};
+use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::fd::AsFd;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
@@ -57,16 +60,39 @@ pub struct BfdLink {
     /// Those for gateways of static routes. A gateway can be a neighbor, too, for which
     /// there can be other parameters: they win.
     paths: HashMap<SessionKey, SessionParams>,
+    /// Those that are up.
+    pub up: HashSet<SessionKey>,
+    /// Those that were up for the process before this one, or for the one before the present
+    /// one of BFD, until we hear how they are now.
+    adopted: HashSet<SessionKey>,
 }
 
 impl BfdLink {
     pub fn connect(&mut self, c: Option<Box<dyn BfdClient>>) {
+        match (&self.client, &c) {
+            // It has taken over the sessions of the last one.
+            (Some(_), Some(_)) => self.adopted.clone_from(&self.up),
+            (_, None) => self.adopted.clear(),
+            _ => {}
+        }
         self.client = c;
         if let Some(c) = &self.client {
             for (k, p) in self.paths.iter().chain(&self.sessions) {
                 let _ = c.register(*k, p.clone());
             }
         }
+    }
+    /// Go on with sessions of which another process knew that they are up. To be called before
+    /// they are set.
+    pub fn adopt(&mut self, up: HashSet<SessionKey>) {
+        self.adopted.clone_from(&up);
+        self.up = up;
+    }
+    /// Take note of the state of a session. True if it has failed.
+    pub fn event(&mut self, e: &BfdEvent) -> bool {
+        let adopted = self.adopted.remove(&e.key);
+        if e.state == SessionState::Up { self.up.insert(e.key) } else { self.up.remove(&e.key) };
+        e.failed() || adopted && e.state == SessionState::Down
     }
     fn set(&mut self, path: bool, k: SessionKey, p: Option<SessionParams>) {
         let wanted = |l: &BfdLink| l.sessions.get(&k).or(l.paths.get(&k)).cloned();
@@ -77,6 +103,10 @@ impl BfdLink {
             None => drop(list.remove(&k)),
         }
         let new = wanted(self);
+        if new.is_none() {
+            self.up.remove(&k);
+            self.adopted.remove(&k);
+        }
         let Some(c) = &self.client else { return };
         let _ = match new {
             // A second user wants to hear the state, although nothing else is new.
@@ -112,6 +142,33 @@ impl Ping {
     pub fn fd(&self) -> i32 {
         self.sock.fd()
     }
+}
+
+/// What a socket is for, and what else there is to know about it, for the next process.
+#[derive(Serialize, Deserialize)]
+enum Use {
+    MRoute,
+    Pim,
+    Mld,
+    AutoRp,
+    MsdpListener,
+    /// Memberships of ours on an interface.
+    Port { vif: u8, ifindex: u32, autorp: [bool; 2] },
+    Join { ifindex: u32, group: IpAddr, source: Option<IpAddr>, #[serde(with = "time")] since: Instant },
+    Ping { addr: IpAddr, #[serde(with = "time")] since: Instant, requests: u64 },
+    Msdp { peer: IpAddr, up: bool, #[serde(with = "bytes")] unsent: Vec<u8> },
+}
+#[derive(Serialize, Deserialize)]
+struct Passed {
+    what: Use,
+    /// See [`Sock::device_index`].
+    device: u32,
+}
+/// What else belongs to the sockets of a VRF.
+#[derive(Serialize, Deserialize)]
+struct Tables {
+    autorp_groups: [bool; 2],
+    star_iif: HashMap<IpAddr, u8>,
 }
 
 /// Which socket has something for us.
@@ -174,6 +231,65 @@ impl Kern {
             conns: BTreeMap::new(),
             broken: vec![],
         }
+    }
+
+    /// Write down all sockets for the next process.
+    pub fn export(&self, to: &mut Out) -> io::Result<()> {
+        to.put("tables", &Tables { autorp_groups: self.autorp_groups, star_iif: self.star_iif.clone() })?;
+        let mut put = |what: Use, s: &Sock| to.put_with("socket", &Passed { what, device: s.device_index() }, &[s.as_fd()]);
+        if let Some((_, m)) = &self.mroute {
+            put(Use::MRoute, m.sock())?;
+        }
+        for (what, s) in [(Use::Pim, &self.pim), (Use::Mld, &self.mld), (Use::AutoRp, &self.autorp), (Use::MsdpListener, &self.listener)] {
+            if let Some((_, s)) = s {
+                put(what, s)?;
+            }
+        }
+        for (vif, p) in &self.ports {
+            put(Use::Port { vif: *vif, ifindex: p.ifindex, autorp: p.autorp }, &p.member)?;
+        }
+        for ((ifindex, group, source), (s, since)) in &self.joins {
+            put(Use::Join { ifindex: *ifindex, group: *group, source: *source, since: *since }, s)?;
+        }
+        for (a, p) in &self.pings {
+            put(Use::Ping { addr: *a, since: p.since, requests: p.requests }, &p.sock)?;
+        }
+        for (peer, c) in &self.conns {
+            put(Use::Msdp { peer: *peer, up: c.up, unsent: c.unsent.clone() }, &c.sock)?;
+        }
+        Ok(())
+    }
+    /// Take in one record of [`Kern::export`]. `false`: it is none. The other process has the
+    /// same sockets still, so nothing is done to them.
+    pub fn import(&mut self, r: &mut Record) -> io::Result<bool> {
+        match r.kind() {
+            "tables" => {
+                let t: Tables = r.get()?;
+                (self.autorp_groups, self.star_iif) = (t.autorp_groups, t.star_iif);
+            }
+            "socket" => {
+                let p: Passed = r.get()?;
+                let sock = Sock::from_fd(r.fd()?, self.shared.v6, p.device);
+                let token = self.shared.token();
+                match p.what {
+                    Use::MRoute => self.mroute = Some((token, MRoute::adopt(sock)?)),
+                    Use::Pim => self.pim = Some((token, sock)),
+                    Use::Mld => self.mld = Some((token, sock)),
+                    Use::AutoRp => self.autorp = Some((token, sock)),
+                    Use::MsdpListener => self.listener = Some((token, sock)),
+                    Use::Port { vif, ifindex, autorp } => drop(self.ports.insert(vif, Port { ifindex, member: sock, autorp })),
+                    Use::Join { ifindex, group, source, since } => drop(self.joins.insert((ifindex, group, source), (sock, since))),
+                    Use::Ping { addr, since, requests } => drop(self.pings.insert(addr, Ping { token, sock, since, requests })),
+                    Use::Msdp { peer, up, unsent } => drop(self.conns.insert(peer, Conn { token, sock, up, unsent })),
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+    /// Peers whose connections the listener takes, with passwords. It has these already.
+    pub fn msdp_peers(&mut self, l: BTreeMap<IpAddr, String>) {
+        self.msdp_peers = l;
     }
 
     fn debug(&self, what: Debug) -> bool {
@@ -653,16 +769,5 @@ impl Io for IoRef {
             debug!("MLAG entry ({source},{group}): {}", entry.map_or("gone".into(), |(c, df)| format!("cost {c}, {}", if df { "forwarder" } else { "not forwarder" })));
         }
         k.shared.mlag.borrow_mut().send(&k.vrf_name, source, group, entry);
-    }
-}
-
-impl Drop for Kern {
-    fn drop(&mut self) {
-        // The peers are to see an orderly end.
-        self.conns.clear();
-        let ifs: BTreeSet<u8> = self.ports.keys().copied().collect();
-        if let Some((_, m)) = &self.mroute {
-            ifs.into_iter().for_each(|v| drop(m.del_vif(v)));
-        }
     }
 }

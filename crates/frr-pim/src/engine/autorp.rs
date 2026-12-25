@@ -10,14 +10,15 @@ const MAX_RPS: usize = 1024;
 /// Groups of an RP; `true` excludes a range.
 pub type Ranges = Vec<(Prefix, bool)>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AnnouncedRp {
     pub ranges: Ranges,
     /// 0: never.
     pub expires: Ms,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AutoRpState {
     /// From the mapping agent: what is in use.
     pub learned: BTreeMap<IpAddr, AnnouncedRp>,
@@ -127,7 +128,7 @@ impl Engine {
         self.autorp_arm();
     }
 
-    fn autorp_arm(&mut self) {
+    pub(super) fn autorp_arm(&mut self) {
         let a = &mut self.autorp;
         a.expire_at = a.learned.values().chain(a.heard.values()).map(|r| r.expires).filter(|t| *t != 0).min().unwrap_or(0);
         let t = [a.expire_at, a.announce_at, a.discover_at].into_iter().filter(|t| *t != 0).min();

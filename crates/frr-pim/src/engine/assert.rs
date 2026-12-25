@@ -3,7 +3,7 @@
 use super::*;
 use crate::wire::pim::{Assert as Message, Metric};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Assert {
     pub vif: u8,
     /// We are the one who forwards.

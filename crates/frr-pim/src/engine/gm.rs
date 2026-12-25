@@ -5,7 +5,8 @@ use super::*;
 use crate::wire::gm::{self, Gm, Query, Record, RecordType};
 use std::collections::BTreeSet;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GmSource {
     /// When it is no longer wanted. 0 in exclude mode: the source is blocked.
     pub until: Ms,
@@ -15,7 +16,8 @@ pub struct GmSource {
     told: Option<Member>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GmGroup {
     /// Somebody wants all sources but those listed.
     pub exclude: bool,
@@ -30,6 +32,7 @@ pub struct GmGroup {
     pub query_at: Ms,
     pub last_reporter: Option<IpAddr>,
     told: bool,
+    #[serde(skip)]
     pub(super) queued: Ms,
 }
 
@@ -40,7 +43,8 @@ impl GmGroup {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GmStats {
     /// By version.
     /// By version, and kind: general, of a group, of a group and sources.
@@ -63,7 +67,8 @@ pub struct GmStats {
 }
 
 /// Of one interface.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GmIf {
     pub groups: BTreeMap<IpAddr, GmGroup>,
     /// Another router sends the queries, until then.
@@ -292,7 +297,7 @@ impl Engine {
         self.gm_arm(v, g);
     }
 
-    fn gm_arm(&mut self, v: u8, g: IpAddr) {
+    pub(super) fn gm_arm(&mut self, v: u8, g: IpAddr) {
         let Some(e) = self.vif_mut(v).and_then(|x| x.gm.as_mut()).and_then(|m| m.groups.get_mut(&g)) else { return };
         let t = e.sources.values().map(|s| s.until).chain([e.until, e.query_at]).filter(|t| *t != 0).min().unwrap_or(0);
         if t != 0 && (e.queued == 0 || t < e.queued) {
