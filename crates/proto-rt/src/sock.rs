@@ -332,10 +332,16 @@ impl Sock {
         receive(self.fd(), buf, |_, _, _| {})
     }
 
-    pub fn send(&self, data: &[u8], mut to: SocketAddr, o: SendOpt) -> io::Result<()> {
+    pub fn send(&self, data: &[u8], mut to: SocketAddr, mut o: SendOpt) -> io::Result<()> {
         if let SocketAddr::V6(a) = &mut to {
             if o.ifindex != 0 {
                 a.set_scope_id(o.ifindex);
+                // Older kernels refuse an interface of the VRF that the socket is bound to,
+                // unless the address needs one. The route in the VRF leads there as well.
+                let scoped = a.ip().is_unicast_link_local() || a.ip().is_multicast();
+                if self.device != 0 && !scoped && vrfs_are_new() {
+                    o.ifindex = self.device;
+                }
             }
         }
         let mut ctl = Control::<16>::default();
