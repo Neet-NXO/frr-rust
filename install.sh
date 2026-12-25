@@ -17,6 +17,10 @@
 #   script takes the package for the newest DISTRO that is not newer than the system.
 # - The package is called frr-rust, conflicts with frr, and has /usr/sbin/frr,
 #   /usr/bin/vtysh and frr.service.
+# - The payload of the rpm for CentOS 7 is not compressed with zstd, which its rpm does not
+#   know: built on version 8 or older it is not.
+# - MIN_KERNEL below is what the program of the release needs.
+# After the first release, and after changes to the packages, install one with this script.
 
 # shellcheck disable=SC3043  # `local`: every shell that is /bin/sh somewhere has it.
 set -eu
