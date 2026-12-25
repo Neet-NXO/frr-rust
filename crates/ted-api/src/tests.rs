@@ -245,6 +245,27 @@ fn encoding() {
     wire::golden(concat!(env!("CARGO_MANIFEST_DIR"), "/src/events.hex"), &all);
 }
 
+/// How long users wait for one that does not come, and for one that has nothing to say yet.
+#[test]
+fn nobody_comes() {
+    let services = Services::default();
+    let (tx, rx) = channel();
+    let _w = watch(&services, &[Protocol::Isis], move |_, e| drop(tx.send(e)));
+    let provide = |d: &Database| services.provide(Arc::new(Provider::<ISIS>(Arc::new(d.clone()))));
+    let quiet = || assert!(rx.recv_timeout(Duration::from_millis(1500)).is_err());
+    let one = Database::new(|_| ());
+    let service = provide(&one);
+    one.publish(origin(1), full());
+    assert!(matches!(rx.recv_timeout(SOON).unwrap(), Event::Update { .. }));
+    drop(service);
+    quiet();
+    let service = provide(&Database::new(|_| ()));
+    (0..3).for_each(|_| quiet());
+    drop(service);
+    quiet();
+    assert_eq!(rx.recv_timeout(SOON).unwrap(), Event::Closed);
+}
+
 /// Users of a protocol whose process is replaced, starts again, or goes.
 #[test]
 fn another_process() {

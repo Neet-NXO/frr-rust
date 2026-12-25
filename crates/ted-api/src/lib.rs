@@ -59,9 +59,9 @@ pub const OSPF6: usize = Protocol::Ospf6 as usize;
 pub const ISIS: usize = Protocol::Isis as usize;
 pub const FABRIC: usize = Protocol::Fabric as usize;
 
-/// How long there may be nobody who has the database, before it is forgotten, and how long the
-/// next one has to repeat what it had. So nothing changes for users when the process of a
-/// protocol is replaced, or starts again and soon has its neighbours back.
+/// How long the next one who has the database may take to repeat what is known of it. So
+/// nothing changes for users when the process of a protocol is replaced, or starts again and
+/// soon has its neighbours back.
 const KEEP: Duration = Duration::from_secs(15);
 
 /// Watch the databases of some protocols, whenever they run. Ends when the result is
@@ -89,6 +89,9 @@ fn follow<const P: usize>(services: &Services, keep: Duration, sink: Arc<dyn Fn(
         // Nothing of the old one may come after this.
         if now.take().is_some() {
             to.0.close();
+        }
+        if p.is_some() {
+            to.0.found();
         }
         let to = to.0.clone();
         *now = p.map(|p| p.0.watch(Box::new(move |e| to.handle(e))));

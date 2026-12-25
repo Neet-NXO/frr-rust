@@ -7,11 +7,14 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+/// How long there may be nobody who has the database.
+const GONE: Duration = Duration::from_secs(3);
+
 /// Between a user and the database of one protocol, wherever that is.
 pub struct Keeper {
     keep: Duration,
     state: Mutex<State>,
-    ended: Condvar,
+    changed: Condvar,
 }
 
 struct State {
@@ -57,7 +60,7 @@ impl State {
 impl Keeper {
     pub fn new(keep: Duration, sink: impl Fn(Event) + Send + Sync + 'static) -> Arc<Keeper> {
         let state = State { sink: Some(Box::new(sink)), known: BTreeMap::new(), next: None, timer: false };
-        Arc::new(Keeper { keep, state: Mutex::new(state), ended: Condvar::new() })
+        Arc::new(Keeper { keep, state: Mutex::new(state), changed: Condvar::new() })
     }
 
     pub fn handle(self: &Arc<Self>, e: Event) {
@@ -91,11 +94,19 @@ impl Keeper {
         self.lost(&mut lock(&self.state));
     }
 
+    /// There is one, but it may still have to find out what the last one had.
+    pub fn found(&self) {
+        if let Some((until, _)) = &mut lock(&self.state).next {
+            *until = Instant::now() + self.keep;
+        }
+    }
+
     fn lost(self: &Arc<Self>, s: &mut State) {
         if s.known.is_empty() {
             return;
         }
-        s.next = Some((Instant::now() + self.keep, BTreeMap::new()));
+        s.next = Some((Instant::now() + self.keep.min(GONE), BTreeMap::new()));
+        self.changed.notify_all();
         if !std::mem::replace(&mut s.timer, true) {
             let k = self.clone();
             if std::thread::Builder::new().name("ted-keep".into()).spawn(move || k.wait()).is_err() {
@@ -112,7 +123,7 @@ impl Keeper {
             if left.is_zero() {
                 s.settle();
             } else {
-                s = self.ended.wait_timeout(s, left).unwrap_or_else(PoisonError::into_inner).0;
+                s = self.changed.wait_timeout(s, left).unwrap_or_else(PoisonError::into_inner).0;
             }
         }
         s.timer = false;
@@ -125,7 +136,7 @@ pub struct End(pub Arc<Keeper>);
 impl Drop for End {
     fn drop(&mut self) {
         lock(&self.0.state).sink = None;
-        self.0.ended.notify_all();
+        self.0.changed.notify_all();
     }
 }
 
