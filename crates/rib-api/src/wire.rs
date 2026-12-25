@@ -27,7 +27,7 @@ use std::thread::JoinHandle;
 // ---- messages ----
 
 /// No message is longer.
-const MAX_MESSAGE: usize = 1 << 28;
+pub(crate) const MAX_MESSAGE: usize = 1 << 28;
 
 /// Append the encoded value.
 pub fn put(v: &impl Serialize, out: &mut Vec<u8>) {
@@ -83,7 +83,7 @@ pub const WATCH: u8 = 0;
 /// First byte from one that is going to use it. The answer is the same byte in
 /// both cases.
 pub const USE: u8 = 1;
-const WELCOME: u8 = 1;
+pub(crate) const WELCOME: u8 = 1;
 
 /// Connect to a service, and wait until it has answered.
 pub fn dial(path: &Path, purpose: u8) -> io::Result<UnixStream> {
@@ -101,6 +101,10 @@ static FOLLOWED: AtomicBool = AtomicBool::new(false);
 /// process will offer it in a moment.
 pub fn successor_follows() {
     FOLLOWED.store(true, Ordering::Release);
+}
+
+pub(crate) fn followed() -> bool {
+    FOLLOWED.load(Ordering::Acquire)
 }
 
 /// To be called first by each new thread.
@@ -159,7 +163,7 @@ impl Acceptor {
             }
             for s in lock(&open).values() {
                 // First only one half, so that a last word is possible.
-                let how = if FOLLOWED.load(Ordering::Acquire) { Shutdown::Read } else { Shutdown::Both };
+                let how = if followed() { Shutdown::Read } else { Shutdown::Both };
                 let _ = s.shutdown(how);
             }
             threads.into_iter().for_each(|t| drop(t.join()));
@@ -176,7 +180,11 @@ fn welcome(mut s: UnixStream, serve: &dyn Fn(UnixStream)) {
     match b[0] {
         USE => serve(s),
         // Until it goes, or we do. The other half is open still.
-        WATCH if s.read(&mut b).is_ok() && FOLLOWED.load(Ordering::Acquire) => drop(s.write_all(&[1])),
+        WATCH => {
+            if s.read(&mut b).is_ok() && followed() {
+                let _ = s.write_all(&[1]);
+            }
+        }
         _ => {}
     }
 }
