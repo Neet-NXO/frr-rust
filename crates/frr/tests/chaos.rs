@@ -368,8 +368,13 @@ fn picture(r: &Router, main: u32) -> Picture {
                 w.join(" ")
             }).collect(),
         }
-        // It shows one of several addresses, that which it has heard of last.
-        lines.retain(|l| *c != "ip ospf interface json" || !l.starts_with("/interfaces/lo/"));
+        lines.retain(|l| match *c {
+            // One of several addresses, that which it has heard of last.
+            "ip ospf interface json" => !l.starts_with("/interfaces/lo/"),
+            // The rest comes with the first route and with the first address.
+            "bgp ipv4 vpn json" | "bgp vrf red ipv4 unicast json" => l.starts_with("/routes"),
+            _ => true,
+        });
         all.insert(c.to_string(), lines);
     }
     all.insert("nexthops".into(), nexthops(r));
