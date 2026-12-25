@@ -1415,6 +1415,27 @@ fn signals() {
     t.end();
 }
 
+/// Where to log and where the SNMP agent is, all processes know still when the management
+/// has started again.
+fn settings_stay() {
+    let t = Test::new("settings", CONF);
+    let (log, agent) = (t.dir.join("log"), t.dir.join("agentx"));
+    let l = UnixListener::bind(&agent).unwrap();
+    t.run(&format!("conf t;log timestamp precision 3;log file {};agentx {}", log.display(), agent.display()));
+    let (s, _) = l.accept().unwrap();
+    let pid = t.pid("mgmt");
+    kill(pid, libc::SIGKILL);
+    eventually("restart", || t.is_new("mgmt", pid) && t.all_up());
+    t.run("aa boom");
+    let has = |f: &str| f.lines().any(|l| l.contains("AA: error: panic") && l.as_bytes()[19] == b'.');
+    eventually("message", || std::fs::read_to_string(&log).is_ok_and(|f| has(&f)));
+    eventually("restart", || t.all_up());
+    drop(s);
+    l.set_nonblocking(true).unwrap();
+    eventually("another connection", || l.accept().is_ok());
+    t.end();
+}
+
 /// The management is killed at some moment between a change and the end of saving. Each run
 /// only a few times: it waits longer and longer before it starts again.
 fn killed_while_saving() {
@@ -1959,6 +1980,7 @@ fn main() -> ExitCode {
         ("terminal_monitor", terminal_monitor),
         ("snmp", snmp),
         ("signals", signals),
+        ("settings_stay", settings_stay),
         ("saving", saving),
         ("killed_while_saving", killed_while_saving),
         ("locks", locks),
