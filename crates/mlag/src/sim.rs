@@ -261,7 +261,7 @@ impl Net {
         }
         // One end has closed the connection.
         for i in 0..2 {
-            if self.r[i].e.session.is_some() && self.r[1 - i].e.session.is_none() && link && !late.replaced[i] {
+            if self.r[i].alive && self.r[i].e.session.is_some() && self.r[1 - i].e.session.is_none() && link && !late.replaced[i] {
                 self.r[i].e.closed("closed", now);
                 self.act(i);
             }

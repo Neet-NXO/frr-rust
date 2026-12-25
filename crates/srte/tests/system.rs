@@ -267,9 +267,7 @@ fn processes_are_replaced() {
     let made = p.all().iter().map(lsp).find(|l| l.name.as_deref() == Some("made")).unwrap().id;
     let shows = || ["show sr-te policy detail", "show sr-te pcep session P json"].map(|c| h.show(c).lines().filter(|l| !["message", "total", "Duration"].iter().any(|n| l.contains(n))).map(String::from).collect::<Vec<_>>());
     let before = shows();
-    let mut n = 10;
-    for (wait, fails) in [(0, false), (1000, true), (1000, false), (0, false), (20, true), (300, false)] {
-        n += 1;
+    for (n, (wait, fails)) in (11..).zip([(0, false), (1000, true), (1000, false), (0, false), (20, true), (300, false)]) {
         let r = h.try_replace(&srte::MODULE, || {
             // Half of it is there when one of them goes on.
             let m = set(n, 17000 + n).encode();
