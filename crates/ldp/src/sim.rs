@@ -746,7 +746,7 @@ fn garbage() {
     let mut n = Net::row(2, basic);
     n.run(12);
     let mut rng = proto_rt::Rng::new(1);
-    for round in 0..300 {
+    for round in 0..if REPLACE.get() { 30 } else { 300 } {
         let (Some(conn), true) = (n.ldp(1).nbrs.get(&id(2)).and_then(|x| x.conn), n.up(1, 2))
         else {
             n.run(130);
@@ -849,4 +849,118 @@ fn successors() {
     garbage();
     mib();
     REPLACE.set(false);
+}
+
+/// What has changed while one process followed another is dealt with as if the first had
+/// heard of it.
+#[test]
+fn news_for_a_successor() {
+    let p = |i: u8| pfx(&format!("{i}.{i}.{i}.{i}/32"));
+    let conf = |r: u8| match r {
+        // This one has its id from the RIB.
+        3 => basic(3).replace(" router-id 3.3.3.3\n", ""),
+        r => basic(r),
+    };
+    let mut n = Net::row(4, conf);
+    n.nodes[2].ldp.auto_id = Some(id(3));
+    let now = n.now;
+    n.nodes[2].ldp.interfaces_changed(now);
+    n.run(40);
+    assert!(n.up(1, 2) && n.up(2, 3) && n.up(3, 4));
+    assert_eq!(n.trace(1, 4).len(), 4);
+
+    // Routes: one has gone, one is new, and one goes elsewhere.
+    let (now, before) = (n.now, n.sent);
+    let (mut new, mut own) = successor(&n.nodes[1].ldp);
+    own.route(p(1), Proto::Ospf, None, now);
+    own.route(p(3), Proto::Ospf, Some(&hops(&[("10.0.1.1", 1)])), now);
+    own.route(p(9), Proto::Ospf, Some(&hops(&[("10.0.2.3", 2)])), now);
+    new.go(own, now);
+    n.nodes[1].ldp = new;
+    n.collect(1);
+    assert_eq!(n.sent - before, 4, "a PDU to each neighbor, and one from each");
+    let at = |n: &Net, r: u8, i: u8| n.ldp(r).bindings().get(&p(i)).and_then(|b| b.received.get(&id(2)).copied());
+    assert!(at(&n, 1, 1).is_none() && at(&n, 1, 9).is_some() && at(&n, 3, 9).is_some());
+    assert_eq!(n.nodes[1].fecs[&p(3)][0].gateway, ip("10.0.1.1"));
+    assert!(!n.nodes[1].fecs.contains_key(&p(1)) && n.nodes[1].fecs.contains_key(&p(4)));
+    assert!(n.up(1, 2) && n.up(2, 3));
+
+    // An interface is down.
+    let (mut new, mut own) = successor(&n.nodes[1].ldp);
+    own.ifaces.update(&RibEvent::Interface(iface(2, &["10.0.2.2/24".into()], false)));
+    new.go(own, n.now);
+    n.nodes[1].ldp = new;
+    n.collect(1);
+    assert!(n.up(1, 2) && !n.up(2, 3) && !n.up(3, 2));
+    assert!(!n.nodes[1].fecs.contains_key(&p(4)));
+    n.iface(2, 2, true);
+    n.run(20);
+    assert!(n.up(2, 3) && n.nodes[1].fecs.contains_key(&p(4)));
+
+    // Another id: that is a new beginning.
+    let (mut new, mut own) = successor(&n.nodes[2].ldp);
+    own.auto_id = Some(id(33));
+    new.go(own, n.now);
+    n.nodes[2].ldp = new;
+    n.collect(2);
+    assert!(!n.up(2, 3));
+    n.run(20);
+    assert!(n.up(2, 33) && n.up(4, 33) && !n.up(2, 3));
+
+    // Labels that the old one has asked for, and did not get.
+    let (l, now) = (&mut n.nodes[0].ldp, n.now);
+    let gw = hops(&[("10.0.1.2", 2)]);
+    let many = (0..300u32).map(|i| pfx(&format!("20.0.{}.{}/32", i / 256, i % 256)));
+    many.clone().for_each(|p| l.route(p, Proto::Ospf, Some(&gw), now));
+    l.flush(now);
+    let asked = |o: &Vec<Out>| o.iter().filter(|o| matches!(o, Out::AllocateLabels(_))).count();
+    assert_eq!(asked(&l.out), 1);
+    l.out.retain(|o| !matches!(o, Out::AllocateLabels(_)));
+    n.collect(0);
+    let have = |n: &Net| many.clone().filter(|p| n.ldp(2).bindings().get(p).is_some_and(|b| b.received.contains_key(&id(1)))).count();
+    assert!((1..300).contains(&have(&n)));
+    let (mut new, own) = successor(&n.nodes[0].ldp);
+    new.go(own, now);
+    assert_eq!((asked(&new.out), new.out.len()), (1, 1));
+    n.nodes[0].ldp = new;
+    n.collect(0);
+    assert_eq!(have(&n), 300);
+}
+
+/// Keepalives are sent before nothing can be sent for a while, hellos all the time.
+#[test]
+fn while_nobody_works() {
+    let mut n = Net::row(2, |r| basic(r) + "\n address-family ipv4\n  session holdtime 15\n  discovery hello interval 1\n  discovery hello holdtime 3");
+    n.run(30);
+    assert!(n.up(1, 2) && n.up(2, 1));
+    let up = n.ldp(2).nbrs[&id(1)].up_since;
+    let mut keepalives = 0;
+    for _ in 0..40 {
+        let l = &mut n.nodes[0].ldp;
+        l.keepalives_until(n.now + Duration::from_secs(5), n.now);
+        keepalives += l.out.len();
+        n.collect(0);
+        // It works only for a moment every five seconds. The other one does all the time.
+        let end = n.now + Duration::from_secs(5);
+        while let Some((t, i)) = [(n.nodes[0].ldp.hello_deadline(), 0), (n.nodes[1].ldp.deadline(), 1)]
+            .into_iter()
+            .filter_map(|(t, i)| Some((t.filter(|t| *t <= end)?, i)))
+            .min()
+        {
+            n.now = n.now.max(t);
+            match i {
+                0 => n.nodes[0].ldp.send_hellos(t),
+                _ => n.nodes[1].ldp.tick(t),
+            }
+            let l = &n.nodes[0].ldp;
+            assert!(i == 1 || matches!(l.out[..], [Out::LinkHello { .. }]), "{:?}", l.out);
+            n.collect(i);
+        }
+        n.now = end;
+    }
+    assert!((40..80).contains(&keepalives), "{keepalives}");
+    assert_eq!(n.ldp(2).nbrs[&id(1)].up_since, up);
+    // What it did not do in between is done now.
+    n.run(1);
+    assert!(n.up(1, 2) && n.up(2, 1));
 }

@@ -1,5 +1,8 @@
 //! LDP over real sockets, between ourselves and with the original FRR.
 
+use ldp_api::LdpSync;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use testnet::*;
 
 /// Three routers in a row, a - b - c, with loopbacks 1.1.1.1 to 3.3.3.3.
@@ -464,4 +467,178 @@ fn dual_stack_with_frr() {
         ha.show("show mpls ldp binding 2001:db8::2/128")
             .contains(" yes")
     });
+}
+
+/// Another process goes on for this one, as in an upgrade.
+fn replace(h: &Host) {
+    replace_after(h, || Ok(())).unwrap();
+}
+fn replace_after(h: &Host, between: impl Fn() -> Result<(), String>) -> Result<(), String> {
+    let end = Instant::now() + secs(5);
+    loop {
+        // The RIB has to have answered the last one.
+        match h.try_replace(&ldp::MODULE, &between) {
+            Err(e) if e.contains("just taken over") && Instant::now() < end => std::thread::sleep(millis(50)),
+            r => return r.map(drop),
+        }
+    }
+}
+fn secs(s: u64) -> Duration {
+    Duration::from_secs(s)
+}
+fn millis(s: u64) -> Duration {
+    Duration::from_millis(s)
+}
+
+/// What a router knows of its sessions: all but how long they are there, and what is only
+/// there to keep them.
+fn sessions(h: &Host) -> String {
+    let all: serde_json::Value = serde_json::from_str(&h.show("show mpls ldp neighbor detail json")).unwrap();
+    let mut o = String::new();
+    for (id, n) in all.as_object().unwrap() {
+        for k in ["tcpLocalPort", "tcpRemotePort", "state", "discoverySources", "sentMessages", "receivedMessages"] {
+            let v: Vec<String> = match &n[k] {
+                serde_json::Value::Array(a) => a.iter().map(|v| v.to_string()).filter(|v| !v.contains("keepalive")).collect(),
+                v => vec![v.to_string()],
+            };
+            o += &format!("{id} {k} {v:?}\n");
+        }
+    }
+    o
+}
+fn seconds_up(h: &Host, nbr: &str) -> u64 {
+    let s = h.show("show mpls ldp neighbor");
+    let l = s.lines().find(|l| l.contains(nbr) && l.contains("OPERATIONAL")).unwrap_or_else(|| panic!("{nbr}: {s}"));
+    let t: Vec<u64> = l.split_whitespace().last().unwrap().split(':').map(|n| n.parse().unwrap()).collect();
+    t.iter().fold(0, |s, n| s * 60 + n)
+}
+
+/// What the kernel is told about routes from now on.
+struct Kernel(std::process::Child, std::path::PathBuf);
+impl Kernel {
+    fn watch(n: &Ns) -> Kernel {
+        let file = std::env::temp_dir().join(format!("routes-{}", n.name));
+        let out = std::fs::File::create(&file).unwrap();
+        let mut c = std::process::Command::new("ip");
+        let c = c.args(["netns", "exec", &n.name, "ip", "monitor", "route"]).stdout(out).spawn().unwrap();
+        // It says that it has begun by what it sees.
+        let k = Kernel(c, file);
+        eventually("ip monitor", 5, || {
+            n.sh("ip route add 192.0.2.1 dev lo; ip route del 192.0.2.1 dev lo");
+            k.seen().contains("192.0.2.1")
+        });
+        k
+    }
+    fn seen(&self) -> String {
+        std::fs::read_to_string(&self.1).unwrap()
+    }
+    fn changes(&self) -> Vec<String> {
+        self.seen().lines().filter(|l| !l.contains("192.0.2.1")).map(String::from).collect()
+    }
+}
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+        let _ = std::fs::remove_file(&self.1);
+    }
+}
+
+#[test]
+fn another_process_goes_on() {
+    if !available() {
+        return;
+    }
+    let mpls = has_mpls();
+    let n = row(["a", "b", "c"]);
+    let more: String = (0..300).map(|i| format!("ip route 20.0.{}.{}/32 10.0.2.3\n", i / 256, i % 256)).collect();
+    let ha = Host::start(&n[0], &[&ldp::MODULE], &conf(1, &["eth0"], "", ""));
+    let hb = Host::start(&n[1], &[&ldp::MODULE], &(more + &conf(2, &["eth0", "eth1"], "", "")));
+    let hc = Host::start(&n[2], &[&ldp::MODULE], &conf(3, &["eth1"], "", ""));
+    let bindings = |h: &Host| h.show("show mpls ldp binding json");
+    eventually("sessions", 20, || up(&hb, "1.1.1.1") && up(&hb, "3.3.3.3"));
+    eventually("labels", 5, || {
+        let all = |h: &Host| bindings(h).contains("20.0.1.43/32") && bindings(h).contains("20.0.0.0/32");
+        all(&ha) && all(&hc) && (!mpls || n[1].sh("ip -f mpls route").contains("via inet 10.0.2.3") && n[0].sh("ip route show 3.3.3.3").contains("encap mpls"))
+    });
+    if mpls {
+        // Then it must be the labels that get packets through.
+        eventually("the way back", 5, || n[2].sh("ip route show 1.1.1.1").contains("encap mpls"));
+        n[1].sh("sysctl -qw net.ipv4.ip_forward=0");
+    }
+
+    // The interfaces in sync, as an IGP is told.
+    let (tx, events) = std::sync::mpsc::channel::<Option<Vec<(u32, bool)>>>();
+    let watch = Mutex::new(None);
+    let _sub = hb.services.watch::<dyn LdpSync>(move |s| {
+        let Some(s) = s else { return tx.send(None).unwrap() };
+        let at_once = Arc::new(Mutex::new(vec![]));
+        let list = at_once.clone();
+        *watch.lock().unwrap() = Some(s.watch(Box::new(move |i, up| list.lock().unwrap().push((i, up)))));
+        tx.send(Some(at_once.lock().unwrap().clone())).unwrap();
+    });
+    eventually("both in sync", 15, || hb.show("show mpls ldp igp-sync").matches("exchange complete").count() == 2);
+    assert!(events.try_iter().count() > 0);
+
+    let hosts = [&ha, &hb, &hc];
+    let watches = [0, 1, 2].map(|i| Kernel::watch(&n[i]));
+    // That was a route, of which they told each other.
+    std::thread::sleep(secs(1));
+    let before: Vec<_> = hosts.iter().map(|h| (sessions(h), bindings(h))).collect();
+    let since = Instant::now() - secs(seconds_up(&ha, "2.2.2.2").min(seconds_up(&hc, "2.2.2.2")));
+    let mut ping = std::process::Command::new("ip")
+        .args(["netns", "exec", &n[0].name, "ping", "-q", "-i", "0.005", "-W", "1", "-I", "1.1.1.1", "3.3.3.3"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(millis(200));
+    let links = [n[1].ifindex("eth0"), n[1].ifindex("eth1")].map(|i| (i, true));
+    for h in [&hb, &hb, &ha, &hc, &hb] {
+        replace(h);
+        for (h, (s, b)) in hosts.iter().zip(&before) {
+            assert_eq!((&sessions(h), &bindings(h)), (s, b));
+        }
+    }
+    // One service followed the other, and it knew all of this at once.
+    let all: Vec<_> = events.try_iter().map(|e| e.map(|mut l| { l.sort(); l })).collect();
+    assert_eq!(all, vec![Some(links.to_vec()); 3]);
+    // Longer than hellos and keepalives are valid.
+    std::thread::sleep(secs(20));
+    for (h, (s, b)) in hosts.iter().zip(&before) {
+        assert_eq!((&sessions(h), &bindings(h)), (s, b));
+    }
+    for (h, nbr) in [(&ha, "2.2.2.2"), (&hc, "2.2.2.2"), (&hb, "1.1.1.1"), (&hb, "3.3.3.3")] {
+        assert!(secs(seconds_up(h, nbr) + 2) > since.elapsed(), "{nbr} is up for {}", seconds_up(h, nbr));
+    }
+    sh(&format!("kill -INT {}", ping.id())).unwrap();
+    let mut s = String::new();
+    std::io::Read::read_to_string(&mut ping.stdout.take().unwrap(), &mut s).unwrap();
+    ping.wait().unwrap();
+    println!("{s}");
+    // The last one can be under way.
+    let count: Vec<u32> = s.lines().find(|l| l.contains("transmitted")).unwrap().split(' ').filter_map(|w| w.parse().ok()).collect();
+    assert!(count[0] > 200 && count[0] - count[1] <= 1, "{s}");
+    for w in &watches {
+        assert_eq!(w.changes(), Vec::<String>::new());
+    }
+    drop(watches);
+
+    // It takes part in everything that comes: a route, a new session, the end.
+    hb.conf("ip route 20.0.2.1/32 10.0.2.3\nno ip route 20.0.0.7/32 10.0.2.3");
+    eventually("news", 5, || bindings(&ha).contains("20.0.2.1/32") && !bindings(&ha).contains("20.0.0.7/32"));
+    hc.show("clear mpls ldp neighbor");
+    ha.show("clear mpls ldp neighbor");
+    eventually("sessions have ended", 5, || seconds_up_or_0(&ha, "2.2.2.2") + seconds_up_or_0(&hc, "2.2.2.2") < 15);
+    eventually("sessions again", 20, || up(&hb, "1.1.1.1") && up(&hb, "3.3.3.3") && up(&ha, "2.2.2.2") && up(&hc, "2.2.2.2"));
+    eventually("labels again", 5, || bindings(&ha).contains("20.0.2.1/32"));
+    hb.conf("no mpls ldp");
+    eventually("goodbye", 3, || !up(&ha, "2.2.2.2") && !up(&hc, "2.2.2.2"));
+    assert!(!n[1].sh("cat /proc/net/udp").contains(":0286"));
+    if mpls {
+        eventually("no labels", 5, || n[1].sh("ip -f mpls route").is_empty());
+    }
+}
+
+fn seconds_up_or_0(h: &Host, nbr: &str) -> u64 {
+    if up(h, nbr) { seconds_up(h, nbr) } else { 0 }
 }
