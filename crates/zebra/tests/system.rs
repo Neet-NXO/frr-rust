@@ -78,11 +78,16 @@ fn next_hops() -> String {
 
 #[track_caller]
 fn eventually(what: &str, mut f: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(if slow() { 60 } else { 10 });
     while !f() {
         assert!(Instant::now() < end, "timed out: {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// In a machine without hardware support everything takes longer, see tools/vmroot.sh.
+fn slow() -> bool {
+    std::env::var_os("FRR_TEST_SLOW").is_some_and(|v| !v.is_empty())
 }
 
 /// Long enough for a wrong reaction to happen.
@@ -1974,7 +1979,7 @@ fn filters_and_restart() {
     let (r, g1, g2, z, _) = two_ways();
     drop(z);
     let again = |graceful| {
-        let opt = Options { graceful: Duration::from_secs(graceful), retain: true, ..Default::default() };
+        let opt = Options { graceful: Duration::from_secs(graceful), retain: true, wait: true, ..Default::default() };
         let z = r.run(move || Zebra::start(opt).unwrap());
         conf(&z.handle(), "ip route 99.0.0.0/24 10.2.0.2");
         z
@@ -1990,6 +1995,8 @@ fn filters_and_restart() {
     // Nothing there from before.
     let z = again(600);
     let (c, _ev) = bgp(&z.handle());
+    // Without BGP by then, nothing would be expected of it.
+    z.handle().loaded(true);
     c.set_flows(VrfId::DEFAULT, vec![drops(5001)]).unwrap();
     eventually("first filter", || tables().contains("inet frr_flowspec"));
     reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5000");
@@ -2003,18 +2010,20 @@ fn filters_and_restart() {
     eventually("the end is known", || c.flush(None).is_err());
     assert!(tables().contains("inet frr_flowspec"));
 
-    let z = again(6);
+    let keep = if slow() { 25 } else { 6 };
+    let z = again(keep);
     let start = Instant::now();
     conf(&z.handle(), "pbr-map M seq 5\n match dst-port 5003\n match ip-protocol udp\n set nexthop 10.3.0.2\n set dscp ef\ninterface p1\n pbr-policy M");
     let (c, _ev) = bgp(&z.handle());
+    z.handle().loaded(true);
     c.set_flows(VrfId::DEFAULT, vec![drops(5004)]).unwrap();
     // There was none of this kind.
     reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5003");
     blocked(&g1, "99.0.0.1:5002");
-    assert!(start.elapsed() < Duration::from_secs(6), "too slow to tell");
+    assert!(start.elapsed() < Duration::from_secs(keep), "too slow to tell");
     // The old one goes in the end.
     reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5002");
-    assert!(start.elapsed() >= Duration::from_secs(5));
+    assert!(start.elapsed() >= Duration::from_secs(keep - 1));
     blocked(&g1, "99.0.0.1:5004");
     reaches(None, "10.1.0.2:0", &g2, None, "99.0.0.1:5003");
 }
@@ -2047,6 +2056,51 @@ fn never_reaches<T>(to: &Ns, dst: &'static str, f: impl FnOnce() -> T) -> T {
     }
     assert_eq!(leaked, 0, "of {sent} packets to {dst}");
     r
+}
+
+/// No packet slips through while filters are exchanged, however often. A route waits until the
+/// kernel has the rules from before it, but not for ever if they never stop changing.
+#[test]
+fn filters_change_at_once() {
+    if !isolate() || !have_nft() {
+        return;
+    }
+    let (r, g1, _g2, _z, h) = two_ways();
+    g1.run(|| ip("addr add 98.0.0.1/32 dev lo"));
+    let drops = |port| FlowRule {
+        ipv6: false,
+        matches: vec![FlowMatch::DestinationPort(vec![(port, port)])],
+        actions: FlowActions { rate_bytes: Some(0), ..Default::default() },
+        interfaces: vec![],
+    };
+    let nft = || r.run(|| String::from_utf8(Command::new("nft").args(["list", "table", "inet", "frr_flowspec"]).output().unwrap().stdout).unwrap());
+    let (c, _ev) = bgp(&h);
+    // At another place, and among others, each time.
+    let set = |n: u16| c.set_flows(VrfId::DEFAULT, (0..n % 4).map(|i| drops(6000 + n + i)).chain([drops(5001)]).chain((0..n % 3).map(|i| drops(7000 + n + i))).collect()).unwrap();
+    set(0);
+    eventually("the first filter", || nft().contains("5001"));
+    never_reaches(&g1, "99.0.0.1:5001", || for n in 1..=20 {
+        set(n);
+        // The last rule.
+        eventually("the next filter", || nft().contains(&format!(" {} ", if n % 3 > 0 { 7000 + n + n % 3 - 1 } else { 6000 + n + (n % 4).max(1) - 1 })) || n % 12 == 0);
+    });
+    // Chains that are not needed any more are not kept.
+    set(0);
+    eventually("one rule left", || nft().matches("chain ").count() == 3);
+
+    let start = Instant::now();
+    never_reaches(&g1, "98.0.0.1:5001", || {
+        add(&*c, VrfId::DEFAULT, &["10.2.0.2"], &["98.0.0.1/32"]);
+        for n in (1..=20).cycle() {
+            set(n);
+            if !r.run(|| ip("route show 98.0.0.1")).is_empty() {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "the route waits for ever");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+    reaches(None, "10.1.0.2:0", &g1, None, "98.0.0.1:5000");
 }
 
 /// After a restart no packet takes a route before the rules are there, the old routes go at

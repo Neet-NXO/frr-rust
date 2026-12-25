@@ -67,6 +67,7 @@
 | netlink 错误文字（ext ack）、`CAP_ACK`、严格过滤的 dump | 4.12、4.3、4.20 | 只有错误码；dump 后自己过滤 |
 | 单独的网络命名空间（`commit check`、`show \| compare`、`frr -C`） | 3.8；非 root 用户还要用户命名空间，CentOS 7 默认关闭（`user.max_user_namespaces=0`） | root 不受影响。做不到时只检查语法，并注明 `only the syntax was checked` |
 | nftables（Flowspec、EVPN 多归属的过滤） | 3.13；CentOS 7 已移植 | 需要 `nft` 命令。没有时记日志，路由不受影响，但规则不在本机执行。内核拒绝的规则逐条跳过并记日志，其余照常生效；4.5 以前不能丢弃超过速率的报文，Flowspec 的限速跳过 |
+| 在一个事务里替换 nftables 规则而没有空档 | 4.9；CentOS 7 的 3.10 也没有空档 | 4.1 在新旧规则交替的瞬间会放过个别报文（实测约十万个里几个到几十个），换掉整张表时更久。因此在 3.11 到 4.8 上先装一张内容相同的保护表 `..._guard`，换完原来的表再删除它。这期间限速规则会计两次 |
 | `nexthop_compat_mode` | 5.8 | 不需要 |
 
 其他使用的内核接口都早于 3.10：epoll、eventfd、signalfd、`TCP_MD5SIG`、`IP_MINTTL`、`SO_BINDTODEVICE`、组播路由（`MRT_TABLE`）、NFLOG、BPF 套接字过滤器。`TCP_MD5SIG_EXT`、TCP-AO、`openat2`、`memfd` 没有使用。
@@ -98,4 +99,13 @@ VM_PARTIAL=1 KERNEL_ROOT=deb-4.19 tools/vmroot.sh target/debug/.../system-*
 
 `tools/vm-routing.sh` 在两个命名空间里各运行一份完整程序，用 OSPF、OSPFv3 和 iBGP 交换路由，检查 ECMP、断开一条链路、恢复、`commit check`、退出后清理路由；内核有 VRF 时，还在 VRF 里运行 OSPF、OSPFv3 和经链路本地地址的 BGP、BFD。
 
-RESULTS
+2026-12-25 在 CentOS 7（3.10.0-1160）、Debian 8（3.16）、主线 4.1.52、Debian 9（4.9）、CentOS 8（4.18.0-348）、Debian 10（4.19）和 Debian 11（5.10）的内核上测试，都在 QEMU 里，没有用真实硬件：
+
+- 网络层（`zebra`，59 项）和 `tools/vm-routing.sh`：七个内核都通过。
+- BGP、LDP、RIP、BFD、Babel、EIGRP、NHRP、PIM、SR policy、VRRP 的系统测试：七个内核都通过。
+- 完整程序的 MLAG（`crates/frr/tests/mlag.rs`）：4.19 和 5.10 通过。CentOS 8 的内核没有这项测试需要的 `9p` 模块，只测了网络层里的 MLAG 部分。
+
+内核没有的功能，对应的测试跳过，不计为失败。已知的限制：
+
+- Debian 8 的 3.16 拒绝 nftables 1.0.9 的所有命令，因此 Flowspec 等过滤规则在那里没有测试，也不会生效；路由不受影响。没有试过 Debian 8 自带的旧版 `nft`。
+- 4.1 上在高负载下出现过一次重启后某个地址 60 秒不通，此后约 900 次重启没有重现，原因没有查明。

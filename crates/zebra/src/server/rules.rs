@@ -7,8 +7,12 @@
 use super::pbr::{Rule, MARK_RULE};
 use super::*;
 
-/// Routes do not wait any longer than this for `nft`, at the start and later.
-const PATIENCE: (Duration, Duration) = (Duration::from_secs(30), Duration::from_secs(5));
+/// How long routes wait for rules that change all the time before it is their turn.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// And how long that lasts at most.
+const TURN: Duration = Duration::from_secs(1);
+/// `nft` should not need as long as this.
+const LATE: Duration = Duration::from_secs(30);
 /// For BGP to connect, after all have their configuration.
 const CONNECT: Duration = Duration::from_secs(1);
 /// How long to wait for BGP if it does not say.
@@ -24,9 +28,23 @@ pub(super) struct Rules {
     /// Who wants to know that.
     told: Vec<Sender<()>>,
     blocked: Option<Instant>,
-    /// The rules change all the time, so routes go on without waiting until then.
-    free: Option<Instant>,
+    late: bool,
+    /// The filters have been written, or are being written.
+    pub asked: bool,
+    turn: Turn,
     old: Option<OldFlows>,
+}
+
+/// Rules that change all the time would keep the routes waiting for ever. They never go
+/// without them, though: further changes wait instead, until the kernel has all rules so far
+/// and then the routes.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Turn {
+    #[default]
+    Rules,
+    /// The next changes wait, but the kernel does not have the last ones yet.
+    Soon,
+    Routes(Instant),
 }
 
 /// What the Flowspec filters of a previous run refer to.
@@ -42,6 +60,10 @@ struct OldFlows {
 }
 
 impl Rules {
+    /// The filters stay as they are for now.
+    pub fn locked(&self) -> bool {
+        self.turn != Turn::Rules
+    }
     pub fn old_marks(&self) -> impl Iterator<Item = &u32> {
         self.old.iter().flat_map(|o| &o.marks)
     }
@@ -101,23 +123,33 @@ impl Server {
         }
     }
 
-    /// Whether routes may be written: the kernel has all rules, or it takes too long.
+    /// Whether routes may be written: the kernel has all rules. There is no other way, however
+    /// long it takes.
     pub(super) fn rules_first(&mut self) -> bool {
         if self.rules.loaded.is_none() {
             return false;
         }
-        let busy = self.net_dirty || self.filters_dirty || self.filters.pending() || self.pbr.unfinished;
-        if busy && self.rules.free.is_none_or(|t| t <= now()) {
+        let pending = self.filters.pending();
+        if matches!(self.rules.turn, Turn::Routes(end) if end <= now() || self.rib.is_idle()) {
+            self.rules.turn = Turn::Rules;
+        }
+        if self.rules.turn == Turn::Rules && self.rules.asked && self.rules.blocked.is_some_and(|t| now() >= t + PATIENCE) {
+            self.rules.turn = Turn::Soon;
+        }
+        if self.rules.turn == Turn::Soon && !pending {
+            self.rules.turn = Turn::Routes(now() + TURN);
+        }
+        let busy = self.net_dirty || self.filters_dirty || pending || self.pbr.unfinished;
+        if busy && !matches!(self.rules.turn, Turn::Routes(_)) {
             let t = *self.rules.blocked.get_or_insert_with(now);
-            if now() < t + self.patience() {
-                return false;
+            if !self.rules.late && now() >= t + LATE {
+                self.rules.late = true;
+                crate::log!("the packet filters are not complete after {} s; the routes are still waiting for them", LATE.as_secs());
             }
-            if self.rules.open.is_none() {
-                crate::log!("the packet filters are not complete after {} s; going on with the routes", PATIENCE.0.as_secs());
-            }
-            self.rules.free = Some(now() + PATIENCE.1);
+            return false;
         }
         self.rules.blocked = None;
+        self.rules.late = false;
         if self.rules.open.is_none() {
             self.rules.open = Some(now());
             for t in self.rules.told.drain(..) {
@@ -129,12 +161,12 @@ impl Server {
         true
     }
 
-    fn patience(&self) -> Duration {
-        if self.rules.open.is_none() { PATIENCE.0 } else { PATIENCE.1 }
-    }
-
     pub(super) fn rules_next(&self) -> Option<Instant> {
-        self.rules.blocked.map(|t| t + self.patience()).into_iter().chain(self.old_flows_end()).min()
+        let r = &self.rules;
+        let patience = r.blocked.filter(|_| r.turn == Turn::Rules && r.asked).map(|t| t + PATIENCE);
+        let late = r.blocked.filter(|_| !r.late).map(|t| t + LATE);
+        let end = if let Turn::Routes(t) = r.turn { Some(t) } else { None };
+        [patience, late, end, self.old_flows_end()].into_iter().flatten().min()
     }
 
     pub(super) fn limit_old_flows(&mut self, limit: Option<Duration>) {

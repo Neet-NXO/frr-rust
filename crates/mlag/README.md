@@ -116,7 +116,7 @@ ip link add link peerlink name peerlink.4094 type vlan id 4094    # 两台在这
 
 ### 内核功能
 
-TESTED
+在 4.18（CentOS 8）、4.19（Debian 10）、5.10（Debian 11）、6.8（Ubuntu 24.04）和 7.4 上测试过；CentOS 8 上只测了内核操作，没有测完整程序。
 
 启动时逐项试用。缺少下面任何一项时，`mlag` 的命令不存在，配置文件里的也不读取（见 [内核版本](../../docs/kernels.md)），因为勉强运行会让主机收到重复的帧或失去连接：
 

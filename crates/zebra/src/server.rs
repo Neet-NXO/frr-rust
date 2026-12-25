@@ -676,14 +676,18 @@ impl Server {
             self.settle_rib();
             self.settle_pbr();
             // With the marks and tables that they refer to.
-            if self.filters_dirty && self.rules.loaded.is_some() && !self.pbr.unfinished && !self.net_dirty {
+            if self.filters_dirty && self.rules.loaded.is_some() && !self.pbr.unfinished && !self.net_dirty && !self.rules.locked() {
                 self.filters_dirty = false;
+                self.rules.asked = true;
                 let t = self.evpn_filters() + &self.flow_filters() + &self.pbr_filters();
                 self.filters.set(t);
             }
             more |= self.finish_pbr();
             self.mlag_flush();
+            let locked = self.rules.locked();
             self.feed();
+            // It is the turn of the filters again.
+            more |= locked && !self.rules.locked();
         }
     }
 
