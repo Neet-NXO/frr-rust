@@ -1434,6 +1434,28 @@ fn evpn_multihoming() {
     assert_eq!(net_index("bond1"), bond);
 }
 
+/// The kernel says of some settings only that something has changed. That is no reason to set
+/// them again.
+#[test]
+fn a_bridge_comes_to_rest() {
+    if !isolate() || !have_vxlan() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, "interface u0\n type veth peer u1\n ip address 10.0.0.1/24\ninterface br10\n type bridge\ninterface vx100\n type vxlan 100 local 10.0.0.1\n master br10");
+    let (c, ev) = bgp(&h);
+    c.subscribe(Subscription { evpn: true, ..Default::default() }).unwrap();
+    event(&ev, "VNI", |e| matches!(e, RibEvent::Vni(_)));
+    let quiet = || ip("-d link show vx100").contains("learning off");
+    eventually("no learning", quiet);
+    ip("link set vx100 type bridge_slave learning on");
+    eventually("no learning again", quiet);
+    wait();
+    let mut c = router::Changes::new(&std::fs::File::open("/proc/thread-self/ns/net").unwrap());
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(c.seen(), vec![0; 0]);
+}
+
 /// What is announced and kept for hosts that other routers of a segment have heard.
 #[test]
 fn evpn_shared_segment() {

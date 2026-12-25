@@ -2049,6 +2049,7 @@ impl Server {
                 attempt(s, name, &format!("create VRF with table {table}"), || create_vrf(&mut self.ctl, name, *table));
             }
         }
+        let mut quiet = vec![];
         for (name, c) in &self.conf.ifs {
             let s = self.ifs.entry(name.clone()).or_default();
             let Some(l) = self.net.by_name(name) else {
@@ -2105,8 +2106,8 @@ impl Server {
                     attempt(s, name, "turn off learning", || set_vxlan_learning(ctl, i, false));
                 }
                 let bridged = self.net.links.get(&l.master).is_some_and(|b| b.kind == "bridge");
-                if bridged && (l.learning || !l.suppress) {
-                    attempt(s, name, "turn off learning on the bridge port", || set_port_learning(ctl, i, false, true));
+                if bridged && (l.learning || !l.suppress) && attempt(s, name, "turn off learning on the bridge port", || set_port_learning(ctl, i, false, true)) {
+                    quiet.push(i);
                 }
             }
             let have = self.net.addrs(i);
@@ -2117,6 +2118,10 @@ impl Server {
                     attempt(s, name, &format!("add address {a}"), || add_addr(ctl, i, *a, c.addr_options.get(a).unwrap_or(&AddrOptions::default())));
                 }
             }
+        }
+        // The kernel only tells about this in the terms of bridges.
+        for i in quiet {
+            self.net.links.entry(i).and_modify(|l| (l.learning, l.suppress) = (false, true));
         }
     }
 

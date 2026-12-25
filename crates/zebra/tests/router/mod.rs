@@ -184,10 +184,10 @@ fn serve(l: &UnixListener, h: &zebra::Handle) -> ipc::Server {
 }
 
 /// Everything that is written into the kernel, whoever does it.
-struct Changes(NlSock);
+pub struct Changes(NlSock);
 
 impl Changes {
-    fn new(ns: &File) -> Changes {
+    pub fn new(ns: &File) -> Changes {
         let groups = [
             nl::RTNLGRP_LINK, nl::RTNLGRP_IPV4_IFADDR, nl::RTNLGRP_IPV6_IFADDR, nl::RTNLGRP_IPV4_ROUTE, nl::RTNLGRP_IPV6_ROUTE,
             nl::RTNLGRP_NEXTHOP, nl::RTNLGRP_NEIGH, nl::RTNLGRP_IPV4_RULE, nl::RTNLGRP_IPV6_RULE,
@@ -197,7 +197,7 @@ impl Changes {
         Changes(within(ns, || NlSock::open(&groups, 4 << 20)).unwrap())
     }
     /// Their numbers, see `rtnetlink`. Without those that come from other routers.
-    fn seen(&mut self) -> Vec<u16> {
+    pub fn seen(&mut self) -> Vec<u16> {
         let mut v = vec![];
         while let Ok(Some(b)) = self.0.recv(false) {
             // Whether a neighbour answers changes all the time.
