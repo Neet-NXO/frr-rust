@@ -929,7 +929,9 @@ fn key_len(t: &[&str]) -> usize {
         ["bgp", "bestpath", "bandwidth" | "med", ..] => 3,
         ["bgp", "bestpath", "as-path", "multipath-relax", ..] => 4,
         ["bgp", "community", "alias", ..] => 4,
-        ["bgp", "default", "local-preference", ..] => 3,
+        ["bgp", "input-queue-limit" | "output-queue-limit", _] => 2,
+        ["bgp", "route-map", "delay-timer", _] => 3,
+        ["bgp", "default", "local-preference" | "subgroup-pkt-queue-max", ..] => 3,
         ["bgp", "confederation", "identifier", ..] => 3,
         ["redistribute", "ospf" | "table" | "table-direct", ..] => 3,
         ["network", _, "rd", _, "ethtag", ..] => 6,
@@ -952,9 +954,13 @@ fn key_len(t: &[&str]) -> usize {
         ["mac", "access-list", _, "remark", ..] => 4,
         ["hostname" | "domainname", ..] => 1,
         ["frr", "defaults" | "version", ..] => 2,
+        ["match", "ip" | "ipv6", _, "prefix-list" | "prefix-len" | "address" | "type", ..] => 4,
+        ["match", "ip" | "ipv6" | "evpn" | "vpn" | "mac", ..] => 3.min(t.len()),
+        ["match", ..] => 2.min(t.len()),
+        ["set", "ipv6", "next-hop", "global" | "local" | "prefer-global" | "peer-address", ..] | ["set", "evpn", "gateway-ip", _, ..] => 4,
         ["set", "as-path" | "extcommunity" | "ipv6" | "ip" | "evpn" | "ipv4" | "vpnv4" | "vpnv6" | "sr-te" | "l3vpn", ..] => 3.min(t.len()),
         ["set", ..] => 2,
-        ["on-match", ..] | ["call", ..] => 1,
+        ["on-match" | "call" | "description" | "table-map" | "read-quanta" | "write-quanta", ..] => 1,
         ["label", "vpn", "export", "allocation-mode", ..] => 4,
         ["rd" | "label" | "nexthop", "vpn", ..] => 3,
         ["sid", "vpn", "per-vrf", ..] => 4,
@@ -967,6 +973,24 @@ fn key_len(t: &[&str]) -> usize {
         ["dup-addr-detection", ..] | ["mac-vrf", "soo", ..] | ["ead-es-frag", ..] => 2.min(t.len()),
         ["advertise", "ipv4" | "ipv6", "unicast", ..] => 3,
         _ => t.len(),
+    }
+}
+
+/// Other ways to write a statement become the one that is kept, as in FRR. One that is
+/// not valid stays as it is.
+fn canonical(t: &[&str], depth: usize) -> Option<String> {
+    if depth == 0 {
+        return None;
+    }
+    let net = |p: Prefix, rest: &[&str]| [&[t[0], &p.to_string()], rest].concat().join(" ");
+    match *t {
+        ["neighbor", n, "enforce-multihop"] => Some(format!("neighbor {n} disable-connected-check")),
+        ["network" | "aggregate-address", p, ref o @ ..] if p.contains('/') => Some(net(p.parse().ok()?, o)),
+        ["network", p, "mask", m, ref o @ ..] | ["aggregate-address", p, m, ref o @ ..] => Some(net(with_mask(p, Some(m)).ok()?, o)),
+        ["network", p, ref o @ ..] => Some(net(with_mask(p, None).ok()?, o)),
+        ["continue"] => Some("on-match next".into()),
+        ["continue", n] => Some(format!("on-match goto {n}")),
+        _ => None,
     }
 }
 
@@ -1080,8 +1104,9 @@ impl Tree {
             Some(b) => (true, b.trim()),
             None => (false, l),
         };
-        let t = toks(body);
         let depth = path.len();
+        let other = canonical(&toks(body), depth);
+        let t = toks(other.as_deref().unwrap_or(body));
         if let (2.., ["route-target", d @ ("both" | "import" | "export"), v @ ..]) = (depth, &t[..]) {
             // One statement for each direction and target.
             let both = ["import", "export"];
@@ -1123,6 +1148,7 @@ impl Tree {
                 return Err(NOTHING.into());
             }
         }
+        let clauses = depth == 1 && self.nodes[path[0]].line.starts_with("route-map ");
         let profile = on_in_datacenter(&t) && self.nodes.iter().any(|n| n.line == DATACENTER);
         {
             let list = self.at(path);
@@ -1136,7 +1162,14 @@ impl Tree {
                     list.push(Node { line: format!("no {norm}"), sub: vec![] });
                 } else {
                     let more = format!("{norm} ");
-                    let hit = |x: &Node| x.line == norm || x.line.starts_with(&more);
+                    let hit = |x: &Node| {
+                        // Of a clause there is only one, whatever its value.
+                        let one = clauses && t.len() >= key_len(&t) && {
+                            let (y, k) = (toks(&x.line), key_len(&t));
+                            key_len(&y) == k && y.starts_with(&t[..k])
+                        };
+                        one || !(clauses && t[0] == "match") && (x.line == norm || x.line.starts_with(&more))
+                    };
                     if !list.iter().any(hit) {
                         return Err(NOTHING.into());
                     }
@@ -1683,8 +1716,7 @@ fn compile_rm_line(t: &[&str], e: &mut RmEntry) -> Result<(), String> {
         ["description", ..] => {}
         ["call", n] => e.call = Some(n.to_string()),
         ["on-match", "next"] => e.flow = Flow::Next,
-        ["on-match", "goto", n] | ["continue", n] => e.flow = Flow::Goto(num(n)?),
-        ["continue"] => e.flow = Flow::Next,
+        ["on-match", "goto", n] => e.flow = Flow::Goto(num(n)?),
         ["match", f @ ("ip" | "ipv6"), "address", rest @ ..] => match rest {
             ["prefix-list", n] => m.push(Match::PrefixList(*f == "ipv6", n.to_string())),
             ["prefix-len", n] => m.push(Match::PrefixLen(*f == "ipv6", num(n)?)),
@@ -2923,6 +2955,55 @@ route-map B permit 10
         assert_eq!(crate::wire::attr::ecomm_string(&a), "RT:65000:1");
         a.med = 6;
         assert!(!c.policies.run("A", &mut a, &mut RmCtx::default()));
+    }
+
+    /// A new value takes the place of the old one, and there is one way to write each.
+    #[test]
+    fn one_statement() {
+        let of = |text: &str| Tree::parse(text).unwrap().to_text();
+        for (a, b) in [
+            ("match ip address prefix-list A", "match ip address prefix-list B"),
+            ("match ip address A", "match ip address B"),
+            ("match ipv6 next-hop prefix-list A", "match ipv6 next-hop prefix-list B"),
+            ("match ip next-hop prefix-len 24", "match ip next-hop prefix-len 25"),
+            ("match community A", "match community B exact-match"),
+            ("match source-protocol static", "match source-protocol bgp"),
+            ("match evpn vni 1", "match evpn vni 2"),
+            ("match peer 10.0.0.1", "match peer local"),
+            ("match metric 1", "match metric 2"),
+            ("on-match next", "on-match goto 20"),
+            ("set ipv6 next-hop global 2001:db8::1", "set ipv6 next-hop global 2001:db8::2"),
+        ] {
+            assert_eq!(of(&format!("route-map M permit 10\n {a}\n {b}\n")), of(&format!("route-map M permit 10\n {b}\n")));
+            // As in FRR the value does not matter.
+            assert_eq!(of(&format!("route-map M permit 10\n {b}\n no {a}\n")), "route-map M permit 10\n");
+        }
+        // These are not the same.
+        let text = "route-map M permit 10\n match ip address A\n match ip address prefix-list A\n match ip address prefix-len 24\n match evpn vni 2\n \
+            match evpn route-type macip\n match ipv6 address A\n set ipv6 next-hop global 2001:db8::1\n set ipv6 next-hop local fe80::1\nexit\n!\n";
+        assert_eq!(of(text), text);
+        assert_eq!(of(&format!("{text}route-map M permit 10\n no match ip address\n")), text.replace(" match ip address A\n", ""));
+        assert_eq!(of("route-map M permit 10\n on-match next\n continue 20\nroute-map M permit 11\n continue\nroute-map M permit 12\n continue 5\n no continue"),
+            "route-map M permit 10\n on-match goto 20\nexit\n!\nroute-map M permit 11\n on-match next\nexit\n!\nroute-map M permit 12\n");
+        let af = |l: &str| of(&format!("router bgp 1\n neighbor 10.0.0.1 remote-as 2\n address-family ipv4 unicast\n{l}"));
+        for (l, want) in [
+            ("network 10.5.0.0 mask 255.255.0.0", "  network 10.5.0.0/16\n"),
+            ("network 10.0.0.0 route-map R", "  network 10.0.0.0/8 route-map R\n"),
+            ("network 10.5.1.1/16", "  network 10.5.0.0/16\n"),
+            ("network 10.5.0.0/16\nno network 10.5.0.0 mask 255.255.0.0", ""),
+            ("network 10.5.0.0 mask 255.255.0.0\nno network 10.5.0.0/16", ""),
+            ("network 10.5.0.0/16\nnetwork 10.5.0.0 mask 255.255.0.0 route-map R", "  network 10.5.0.0/16 route-map R\n"),
+            ("aggregate-address 10.6.0.0 255.255.0.0 summary-only", "  aggregate-address 10.6.0.0/16 summary-only\n"),
+            ("aggregate-address 10.6.0.0 255.255.0.0\nno aggregate-address 10.6.0.0/16", ""),
+            ("table-map U\ntable-map V", "  table-map V\n"),
+            ("table-map U\ntable-map V\nno table-map V", ""),
+        ] {
+            assert_eq!(af(l), af(want), "{l}");
+        }
+        assert!(Tree::parse("router bgp 1\n address-family ipv4 unicast\n  network 10.0.0.0 mask 255.0.255.0").is_ok_and(|t| t.compile().is_err()));
+        let bgp = |l: &str| of(&format!("router bgp 1\n neighbor 10.0.0.1 remote-as 2\n{l}"));
+        assert_eq!(bgp(" neighbor 10.0.0.1 enforce-multihop\n no neighbor 10.0.0.1 disable-connected-check"), bgp(""));
+        assert_eq!(bgp(" read-quanta 1\n read-quanta 2\n bgp input-queue-limit 1\n bgp input-queue-limit 2"), bgp(" read-quanta 2\n bgp input-queue-limit 2"));
     }
 
     #[test]

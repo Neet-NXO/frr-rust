@@ -1418,6 +1418,14 @@ fn evpn_shared_segment() {
     c.subscribe(Subscription { evpn: true, ..Default::default() }).unwrap();
     let esi = [3, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0, 0, 7];
 
+    // One of them, or none.
+    let shown = |w: &str| h.run(&format!("show evpn {w}")).map(|t| t.lines().filter(|l| !l.starts_with("Type:") && !l.starts_with("VNI") && !l.starts_with("VLAN")).count());
+    eventually("one segment", || shown("es") == Ok(1));
+    assert_eq!((shown("es 03:00:11:22:33:44:55:00:00:07"), shown("es detail"), shown("es-evi vni 100"), shown("es-evi vni 101")), (Ok(1), Ok(1), Ok(1), Ok(0)));
+    assert!(shown("es 03:00:11:22:33:44:55:00:00:08").is_err() && shown("es 7").is_err());
+    let all = shown("access-vlan").unwrap();
+    assert!(all > 0 && shown("access-vlan detail") == Ok(all) && shown("access-vlan nope 1") == Ok(0));
+
     // Down at first, until the network has had time to find its way here.
     event(&ev, "held down", |e| matches!(e, RibEvent::Segment(s) if s.esi == esi && !s.up && s.vnis == [100]));
     let mh = h.run("show evpn").unwrap();
@@ -1882,6 +1890,8 @@ fn policy_routing() {
     let rules = || r.run(|| ip("rule"));
     assert!(rules().contains("304:	from all to 99.0.0.0/24 iif p1") && rules().contains("dport 5001 lookup 10000 proto zebra"), "{}", rules());
     assert!(h.run("show pbr map").unwrap().contains("pbr-map M seq 5 rule 304"));
+    let lines = |w: &str| h.run(&format!("show pbr {w}")).unwrap().lines().count();
+    assert_eq!((lines("interface p1"), lines("interface p2"), lines("nexthop-groups G"), lines("nexthop-groups X")), (1, 0, 1, 0));
 
     // A rule deleted by others returns.
     r.run(|| ip("rule del prio 304"));
@@ -2277,6 +2287,7 @@ fn router_advertisements() {
     assert!(c.contains(" no ipv6 nd suppress-ra\n ipv6 nd ra-interval 5\n ipv6 nd mtu 1400\n ipv6 nd prefix 2001:db8:9::/64 1000 500"), "{c}");
 
     let j: serde_json::Value = serde_json::from_str(&a.run("show ipv6 nd ra-interfaces json").unwrap()).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&a.run("show ipv6 nd ra-interfaces vrf default json").unwrap()).unwrap(), j);
     assert_eq!(j["a0"]["routers"][0]["address"], addr.to_string(), "{j}");
 
     // It says goodbye.
@@ -2837,7 +2848,9 @@ fn routes_from_other_tables() {
     let main = |x: &str| ip(&format!("route show {x}"));
     conf(&h, "ip import-table 100");
     eventually("imported", || main("20.0.0.0/8").contains("via 10.0.1.2") && !main("21.0.0.0/8").is_empty());
-    assert!(h.run("show ip route table").unwrap_err().contains("value"));
+    // Without a number they are those of all such tables.
+    let t = h.run("show ip route table").unwrap();
+    assert!(t.contains("t>* 20.0.0.0/8 [15/0]") && !t.contains("C>*"), "{t}");
     assert!(h.run("show ip route 20.0.0.0/8").unwrap().contains("t>* 20.0.0.0/8 [15/0]"));
     ip("route add 22.0.0.0/8 via 10.0.2.2 table 100");
     ip("route del 21.0.0.0/8 table 100");
@@ -2883,6 +2896,10 @@ fn multicast_routes_from_other_tables() {
     assert_eq!(ip("route show 20.0.0.0/8"), "");
     let t = h.run("show ip route mrib").unwrap();
     assert!(t.contains("t>* 20.0.0.0/8 [30/0] via 10.0.1.2, a0"), "{t}");
+    // Whatever the order of the words.
+    assert_eq!(h.run("show ip route vrf default mrib"), Ok(t.clone()));
+    assert_eq!(h.run("show ip route mrib vrf default"), Ok(t.clone()));
+    assert!(h.run("show ip route mrib table 100").is_err());
     // Both at once.
     conf(&h, "ip import-table 100");
     eventually("for all packets", || ip("route show 20.0.0.0/8").contains("10.0.1.2"));

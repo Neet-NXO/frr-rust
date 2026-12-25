@@ -1,7 +1,7 @@
 //! The command line for telnet (`frr -P`), as FRR's daemons have it: with a
 //! password, two levels of rights, and pauses in long output.
 
-use crate::edit::{Editor, Key};
+use crate::edit::{Editor, Key, CLEAR};
 use crate::notices::Notices;
 use crate::host::Host;
 use crate::pager::{self, Pager};
@@ -49,22 +49,26 @@ pub fn ports(s: &str) -> Result<Vec<u16>, String> {
 /// Accept connections in the background.
 pub fn serve(l: TcpListener, host: Arc<Host>) -> io::Result<()> {
     static NOW: AtomicUsize = AtomicUsize::new(0);
+    /// One of them, until the end of its thread, whatever that is.
+    struct One;
+    impl Drop for One {
+        fn drop(&mut self) {
+            NOW.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
     std::thread::Builder::new().name("telnet".into()).spawn(move || {
         for s in l.incoming() {
             let r = s.and_then(|s| {
-                if NOW.fetch_add(1, Ordering::Relaxed) >= USERS {
-                    NOW.fetch_sub(1, Ordering::Relaxed);
+                let before = NOW.fetch_add(1, Ordering::Relaxed);
+                let one = One;
+                if before >= USERS {
                     return Ok(());
                 }
                 let h = host.clone();
-                let t = std::thread::Builder::new().name("telnet-client".into()).spawn(move || {
+                std::thread::Builder::new().name("telnet-client".into()).spawn(move || {
+                    let _one = one;
                     let _ = client(s, h);
-                    NOW.fetch_sub(1, Ordering::Relaxed);
-                });
-                if t.is_err() {
-                    NOW.fetch_sub(1, Ordering::Relaxed);
-                }
-                t.map(drop)
+                }).map(drop)
             });
             if let Err(e) = r {
                 warn!("cannot serve a telnet user: {e}");
@@ -136,19 +140,26 @@ impl Settings {
 struct Input {
     s: BufReader<TcpStream>,
     height: Option<usize>,
+    /// Not known to the editor yet.
+    columns: Option<usize>,
     cr: bool,
     /// How long to wait for the user.
     timeout: Option<Duration>,
+    /// When there was something from them last, or could be.
+    since: Instant,
 }
 
 impl Input {
-    /// The next byte, or a notice if one comes first.
-    fn key(&mut self, notices: &Notices, enabled: bool) -> io::Result<Option<Key>> {
-        let end = self.timeout.map(|t| Instant::now() + t);
+    /// The next byte, or a notice if one comes first. `rest`: how long to wait for it.
+    fn key(&mut self, notices: &Notices, enabled: bool, rest: Option<Duration>) -> io::Result<Option<Key>> {
+        let end = rest.map(|t| Instant::now() + t).or(self.timeout.map(|t| self.since + t));
         while self.s.buffer().is_empty() {
+            if let Some(n) = self.columns.take() {
+                return Ok(Some(Key::Columns(n)));
+            }
             let mut fds = [sys::watch(self.s.get_ref(), false), sys::watch(&notices.wake, false)];
             if sys::poll(&mut fds, end.map(|e| e.saturating_duration_since(Instant::now()))) == 0 && end.is_some_and(|e| e <= Instant::now()) {
-                return Err(io::ErrorKind::TimedOut.into());
+                return if rest.is_some() { Ok(Some(Key::Rest)) } else { Err(io::ErrorKind::TimedOut.into()) };
             }
             if let Some(n) = notices.pop().filter(|_| enabled) {
                 return Ok(Some(Key::Notice(n)));
@@ -157,6 +168,7 @@ impl Input {
                 break;
             }
         }
+        self.since = Instant::now();
         Ok(self.byte()?.map(Key::Byte))
     }
 
@@ -200,7 +212,8 @@ impl Input {
                 v.push(b);
             }
         }
-        if let [NAWS, _, _, h, l] = v[..] {
+        if let [NAWS, w, x, h, l] = v[..] {
+            self.columns = Some(u16::from_be_bytes([w, x]) as usize);
             self.height = Some(u16::from_be_bytes([h, l]) as usize).filter(|h| *h > 0);
         }
         Ok(())
@@ -284,7 +297,7 @@ fn client(s: TcpStream, host: Arc<Host>) -> io::Result<()> {
     s.set_read_timeout(Some(LOGIN))?;
     let mut out = Output(BufWriter::with_capacity(1 << 14, s.try_clone()?));
     out.0.write_all(&HELLO)?;
-    let input = RefCell::new(Input { s: BufReader::new(s.try_clone()?), height: None, cr: false, timeout: set.timeout });
+    let input = RefCell::new(Input { s: BufReader::new(s.try_clone()?), height: None, columns: None, cr: false, timeout: set.timeout, since: Instant::now() });
     if set.login {
         let Some(p) = &set.password else {
             // The other side has something to say too; without reading it, closing would lose this.
@@ -328,7 +341,8 @@ fn converse(input: &RefCell<Input>, out: &mut Output, host: Arc<Host>, from: IpA
     while !session.borrow().closed {
         let prompt = session.borrow().prompt();
         let enabled = session.borrow().level == Level::Enabled;
-        let line = editor.read(&prompt, &mut || input.borrow_mut().key(&notices, enabled), out, &mut |b| Ok(session.borrow_mut().complete(b)))?;
+        input.borrow_mut().since = Instant::now();
+        let line = editor.read(&prompt, &mut |rest| input.borrow_mut().key(&notices, enabled, rest), out, &mut |b| Ok(session.borrow_mut().complete(b)))?;
         let Some(line) = line else { break };
         let set = Settings::read(&host.core_config());
         let mut session = session.borrow_mut();
@@ -345,27 +359,23 @@ fn converse(input: &RefCell<Input>, out: &mut Output, host: Arc<Host>, from: IpA
                 session.level = Level::View;
                 continue;
             }
-            ["terminal", "length", n] => {
-                length = n.parse().ok();
-                continue;
-            }
-            ["terminal", "no", "length"] => {
-                length = None;
-                continue;
-            }
             _ => {}
         }
         // Somebody who sends the next line already is a script or does not want to wait.
         let typed = input.borrow().waiting();
         let window = input.borrow().height;
-        let mut usual = length.or(set.length).or(window).map_or(pager::LINES, pager::rows);
-        let height = if typed { 0 } else { pager::length(&line, &mut usual) };
+        let usual = length.or(set.length.or(window).map(pager::rows)).unwrap_or(pager::LINES);
+        let height = if typed { 0 } else { pager::length(&line, usual) };
         let mut key = || input.borrow_mut().byte();
         let mut p = Pager::new(out, &mut key, height);
         let r = session.execute(&line, &mut p);
         let quit = p.quit;
         if !quit {
             r?;
+        }
+        match session.local.take() {
+            Some(c) if c == "clear" => out.write_all(CLEAR)?,
+            c => length = c.and_then(|c| pager::setting(&c)).unwrap_or(length),
         }
         if let Some(r) = session.reminder(&line) {
             writeln!(out, "{r}")?;

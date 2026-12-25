@@ -44,6 +44,9 @@ pub const RESTARTS: &str = "; it restarts with its previous configuration";
 pub const SNAPSHOT: &str = "running.conf";
 /// Time and configuration to go back to, if a commit is not confirmed.
 pub const CONFIRM: &str = "confirm.conf";
+/// What `debug` as a command has done, see [`Debug`]: the configuration, an empty line, and
+/// the commands.
+const DEBUG: &str = "debug.conf";
 const TICK: Duration = Duration::from_secs(10);
 /// A process that nothing is configured for any more ends after this time: often the
 /// next statements bring its protocol back.
@@ -199,6 +202,29 @@ pub struct Host {
     snmp: Mutex<String>,
     /// Sections that have been removed.
     gone: Mutex<Gone>,
+    /// If `debug` as a command has made a difference.
+    debug: Mutex<Option<Debug>>,
+}
+
+/// `debug` as a command is in effect, but no part of the configuration.
+#[derive(Clone)]
+struct Debug {
+    /// The statements about it that are, each with the module that shows it.
+    configured: Vec<(usize, String)>,
+    /// What has been said since the first command, the last word about each thing.
+    said: Vec<String>,
+}
+
+impl Debug {
+    fn say(&mut self, what: &str) {
+        let of = |s: &str| s.strip_prefix("no ").unwrap_or(s).to_string();
+        self.said.retain(|s| what != "no debug all" && of(s) != of(what));
+        self.said.push(what.into());
+    }
+}
+
+fn is_debug(l: &ConfigLine) -> bool {
+    l.words().1.first() == Some(&"debug")
 }
 
 pub struct ModuleInfo {
@@ -238,6 +264,7 @@ impl Host {
             listeners: Mutex::default(),
             monitors: Arc::default(),
             gone: Mutex::default(),
+            debug: Mutex::default(),
             run_dir: processes.as_ref().map(|p| p.run_dir.clone()),
             arrived: Condvar::new(),
             copy: Mutex::default(),
@@ -248,6 +275,11 @@ impl Host {
         let mut old = None;
         if let Some(p) = processes {
             old = if p.resume { host.resume() } else { None };
+            match std::fs::read_to_string(p.run_dir.join(DEBUG)) {
+                Ok(t) if old.is_some() => host.resume_debug(&t),
+                Ok(_) => host.keep_debug(None),
+                Err(_) => {}
+            }
             // To start what the configuration needs together with the rest.
             let mut needed = if old.is_some() { BTreeSet::new() } else {
                 // Not for what will not be read.
@@ -1114,6 +1146,14 @@ impl Host {
         if !lines.is_empty() {
             self.saver.touch();
         }
+        let debug = lock(&self.debug).clone().filter(|_| lines.iter().any(is_debug));
+        match debug {
+            Some(d) => self.configure_debug(d, lines),
+            None => self.apply(lines),
+        }
+    }
+
+    fn apply(&self, lines: &[ConfigLine]) -> Report {
         // Not known to the lock: `running` takes it.
         let idle = gone::idle(lines, || self.running());
         let _o = lock(&self.order);
@@ -1261,6 +1301,99 @@ impl Host {
         Report { errors, absent }
     }
 
+    // ---- `debug` as a command; the caller holds `Change` ----
+
+    /// The statements about debugging that are in effect, with the module that shows each.
+    fn debugs(&self) -> Vec<(usize, String)> {
+        let of = |(i, s): (usize, &Slot)| self.whole(Some(s.module.name())).top.iter().filter(|n| n.line.starts_with("debug ")).map(|n| (i, n.line.clone())).collect::<Vec<_>>();
+        self.slots.iter().enumerate().flat_map(of).collect()
+    }
+
+    /// `debug WHAT` or `no debug WHAT` as a command: until the opposite or the next start, and
+    /// no part of the configuration.
+    pub fn debug(&self, what: &str) -> Report {
+        let mut d = lock(&self.debug).clone().unwrap_or_else(|| Debug { configured: self.debugs(), said: vec![] });
+        // Before it has an effect, which would look like configuration.
+        self.keep_debug(Some(&d));
+        let r = self.apply(&self.debug_lines(what));
+        if r.errors.is_empty() {
+            d.say(what);
+        }
+        self.settle_debug(&d);
+        r
+    }
+
+    /// How many of these are in effect, whether in the configuration or not.
+    pub fn debugged(&self) -> usize {
+        self.debugs().len()
+    }
+
+    /// The statements for a command. The beginning is enough to stop something.
+    fn debug_lines(&self, what: &str) -> Vec<ConfigLine> {
+        let line = |l: &str| ConfigLine { path: Arc::new([]), line: l.into() };
+        let Some(off) = what.strip_prefix("no ") else { return vec![line(what)] };
+        let all = off == "debug all";
+        let of = |l: &(usize, String)| all || l.1.strip_prefix(off).is_some_and(|r| r.is_empty() || r.starts_with(' '));
+        let found: Vec<ConfigLine> = self.debugs().into_iter().filter(of).map(|l| line(&tree::negate(&l.1))).collect();
+        if found.is_empty() && !all { vec![line(what)] } else { found }
+    }
+
+    /// Statements about debugging while something else than the configuration is in effect.
+    /// They are for the configuration, and after them the commands have their effect again:
+    /// only the modules know what one has to do with the other.
+    fn configure_debug(&self, mut d: Debug, lines: &[ConfigLine]) -> Report {
+        let line = |l: &str| ConfigLine { path: Arc::new([]), line: l.into() };
+        let other = |a: &[(usize, String)], b: &[(usize, String)]| a.iter().filter(|l| !b.contains(l)).map(|l| l.1.clone()).collect::<Vec<_>>();
+        self.apply(&other(&self.debugs(), &d.configured).iter().map(|l| line(&tree::negate(l))).collect::<Vec<_>>());
+        self.apply(&other(&d.configured, &self.debugs()).iter().map(|l| line(l)).collect::<Vec<_>>());
+        let mut r = self.apply(lines);
+        for (_, l) in lines.iter().enumerate().filter(|(n, l)| is_debug(l) && !r.errors.iter().any(|e| e.0 == *n)) {
+            d.say(&l.line);
+        }
+        // It has ended what a command has begun.
+        r.absent.retain(|a| !is_debug(&lines[a.0]));
+        d.configured = self.debugs();
+        self.keep_debug(Some(&d));
+        for s in &d.said {
+            self.apply(&self.debug_lines(s));
+        }
+        self.settle_debug(&d);
+        r
+    }
+
+    /// Forget about commands that make no difference any more.
+    fn settle_debug(&self, d: &Debug) {
+        let sorted = |mut v: Vec<(usize, String)>| {
+            v.sort();
+            v
+        };
+        self.keep_debug(Some(d).filter(|d| sorted(self.debugs()) != sorted(d.configured.clone())));
+    }
+
+    /// Also for a new management process.
+    fn keep_debug(&self, d: Option<&Debug>) {
+        if let Some(p) = self.run_dir.as_ref().map(|r| r.join(DEBUG)) {
+            let r = match d {
+                Some(d) => {
+                    let c = d.configured.iter().map(|(i, l)| format!("{} {l}\n", self.slots[*i].module.name())).collect::<String>();
+                    save(&p, &(c + "\n" + &d.said.join("\n")))
+                }
+                None => std::fs::remove_file(&p).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }),
+            };
+            if let Err(e) = r {
+                warn!("{}: {e}", p.display());
+            }
+        }
+        *lock(&self.debug) = d.cloned();
+    }
+
+    fn resume_debug(&self, text: &str) {
+        let (c, said) = text.split_once("\n\n").or_else(|| Some(("", text.strip_prefix('\n')?))).unwrap_or_default();
+        let slot = |n: &str| self.slots.iter().position(|s| s.module.name() == n);
+        let configured = c.lines().filter_map(|l| l.split_once(' ')).filter_map(|(n, l)| Some((slot(n)?, l.to_string()))).collect();
+        *lock(&self.debug) = Some(Debug { configured, said: said.lines().map(str::to_string).collect() });
+    }
+
     /// Make this the configuration. Returns what could not be done.
     pub fn replace(&self, text: &str) -> Vec<String> {
         let skipped = capabilities::screened(&self.grammar, text).1;
@@ -1314,6 +1447,16 @@ impl Host {
 
     /// The configuration of one module, or of all.
     pub fn running_of(&self, name: Option<&str>) -> Tree {
+        let t = self.whole(name);
+        let Some(d) = &*lock(&self.debug) else { return t };
+        let mut t = t.without(|l| l.starts_with("debug "));
+        for (_, l) in d.configured.iter().filter(|(i, _)| name.is_none_or(|n| n == self.slots[*i].module.name())) {
+            t.add(&ConfigLine { path: Arc::new([]), line: l.clone() });
+        }
+        t
+    }
+
+    fn whole(&self, name: Option<&str>) -> Tree {
         // Not while a module starts and has only a part of it.
         let _o = lock(&self.order);
         let mut t = Tree::default();

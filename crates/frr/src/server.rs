@@ -1,14 +1,16 @@
 //! The socket that `vtysh` connects to.
 //!
-//! A request is one line. The answer is text, then a NUL byte, `0` (success) or
-//! `1`, the new prompt and a newline. A request that begins with a tab asks for
-//! completions of what follows it.
+//! A request is one line. The answer is text, then a NUL byte, [`DONE`] or another of these,
+//! the new prompt and a newline. A request that begins with a tab asks for completions of
+//! what follows it. An answer that begins with [`LOCAL`] is a command that `vtysh` has to
+//! execute itself.
 
 use crate::notices::Notices;
+use crate::plain::Plain;
 use crate::session::Session;
 use crate::Host;
 use module_api::warn;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -40,12 +42,32 @@ pub fn bind(path: &Path, users: bool) -> Result<UnixListener, String> {
     Ok(l)
 }
 
+/// How a command went.
+pub const DONE: u8 = b'0';
+pub const FAILED: u8 = b'1';
+/// Something goes on that outlasts this process. `upgrade follow N` tells what has happened
+/// after N lines about it, with the same at the end for as long as there is more to come.
+pub const FOLLOW: u8 = b'2';
+/// An operational command could not do what it should. For FRR that is no error.
+pub const WARNING: u8 = b'3';
+/// After `exit`. The connection ends.
+pub const LEFT: u8 = b'9';
+
 /// Sent by a client that has a terminal, instead of a command.
 pub const TERMINAL: &str = "\x01";
 /// Sent at the end of a script: what it has entered is complete.
 pub const FINISH: &str = "\x03";
+/// Followed by a module: `vtysh -d` asks only for its configuration.
+pub const ONLY: char = '\x05';
+/// Followed by a line: whether it has no password in it, so that it can be kept.
+pub const KEEP: char = '\x06';
+/// Followed by a number of bytes, a space and the name of a file, and after the end of the
+/// line by so many bytes: statements that are added to the configuration.
+pub const LOAD: char = '\x07';
 /// Before a line that is not part of an answer. Comes only between answers.
 pub const NOTICE: u8 = 2;
+/// Before a command with its words in full, such as `ping 192.0.2.1`.
+pub const LOCAL: u8 = 4;
 
 /// Accept connections in the background.
 pub fn serve(l: UnixListener, host: Arc<Host>) -> io::Result<()> {
@@ -67,7 +89,8 @@ pub fn serve(l: UnixListener, host: Arc<Host>) -> io::Result<()> {
 fn client(s: UnixStream, host: Arc<Host>) -> io::Result<()> {
     let mut out = BufWriter::with_capacity(1 << 16, s.try_clone()?);
     let mut input = BufReader::new(s);
-    let mut session = Session::new(host);
+    let mut session = Session::new(host.clone());
+    session.trusted = true;
     if let Ok(c) = rustix::net::sockopt::socket_peercred(input.get_ref()) {
         let uid = c.uid.as_raw();
         session.name = nix::unistd::User::from_uid(uid.into()).ok().flatten().map_or_else(|| format!("user {uid}"), |u| u.name);
@@ -80,7 +103,7 @@ fn client(s: UnixStream, host: Arc<Host>) -> io::Result<()> {
             let mut fds = [sys::watch(input.get_ref(), false), sys::watch(&n.wake, false)];
             sys::poll(&mut fds, None);
             while let Some(t) = n.pop() {
-                writeln!(out, "{}{}", NOTICE as char, t.replace('\n', " "))?;
+                writeln!(out, "{}{t}", NOTICE as char)?;
             }
             out.flush()?;
             if fds[0].revents != 0 {
@@ -88,7 +111,7 @@ fn client(s: UnixStream, host: Arc<Host>) -> io::Result<()> {
             }
         }
         line.clear();
-        if io::Read::take(&mut input, LINE).read_line(&mut line)? == 0 {
+        if Read::take(&mut input, LINE).read_line(&mut line)? == 0 {
             break;
         }
         let ok = if line.trim_end() == TERMINAL {
@@ -97,23 +120,40 @@ fn client(s: UnixStream, host: Arc<Host>) -> io::Result<()> {
             true
         } else if line.trim_end() == FINISH {
             session.finish(&mut out)?
+        } else if let Some(m) = line.strip_prefix(ONLY) {
+            session.only = host.module_named(m.trim_end());
+            if session.only.is_none() {
+                writeln!(out, "% no module {}; `show daemons` lists them", m.trim_end())?;
+            }
+            session.only.is_some()
         } else if let Some(l) = line.strip_prefix('\t') {
             for c in session.complete(l.trim_end_matches('\n')) {
-                writeln!(out, "{c}")?;
+                writeln!(Plain(&mut out), "{c}")?;
             }
             true
+        } else if let Some(l) = line.strip_prefix(KEEP) {
+            !session.secret(l.trim())
+        } else if let Some(l) = line.strip_prefix(LOAD) {
+            let (n, name) = l.trim_end_matches('\n').split_once(' ').unwrap_or((l, ""));
+            let mut text = vec![];
+            Read::take(&mut input, n.parse().map_err(io::Error::other)?).read_to_end(&mut text)?;
+            session.load(name, &String::from_utf8_lossy(&text), &mut out)?
         } else {
             let ok = session.execute(&line, &mut out)?;
-            if let Some(r) = session.reminder(&line) {
+            if let Some(l) = session.local.take() {
+                write!(out, "{}{l}", LOCAL as char)?;
+            } else if let Some(r) = session.reminder(&line) {
                 writeln!(out, "{r}")?;
             }
             ok
         };
-        // The end of the connection is the answer to `exit`.
-        if session.closed {
-            break;
-        }
-        writeln!(out, "\0{}{}", if ok { 0 } else { 1 }, session.prompt())?;
+        let status = match ok {
+            _ if session.closed => LEFT,
+            true => DONE,
+            false if session.warning => WARNING,
+            false => FAILED,
+        };
+        writeln!(out, "\0{}{}", status as char, session.prompt())?;
         out.flush()?;
     }
     Ok(())

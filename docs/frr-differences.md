@@ -129,6 +129,7 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 | 策略路由：Linux 上忽略 `match ecn`，规则因此匹配了更多报文；忽略 `set src-ip`、`dst-ip`、`src-port`、`dst-port`、`dscp`、`ecn` | 用 nftables 实现 | 源码、系统测试 |
 | `nexthop-group` 的 `backup-group`、`resilient` 只有测试用的 sharpd 使用，策略路由忽略；弹性组的两个计时器在内核中是配置值的 10 倍 | 用于策略路由，时间正确 | 源码、系统测试 |
 | 外层配置删除后，再删内层会报错或把外层重新建出来 | 任何顺序都可以，见 [删除配置](../crates/frr/README.md#删除配置) | `crates/frr/tests/removal.rs` |
+| `neighbor X rem 65001` 被当作 `remote-link-id`，而不是 `remote-as` | 按 `remote-as` 处理 | 实测、`crates/frr/tests/habits.rs` |
 
 ## 有意不同
 
@@ -141,6 +142,19 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 - SNMP 只能读取。
 - 除了 FRR 的 `configure terminal`，还有事务模式：`configure transaction` 收集改动，`commit` 后生效并保存；`configure exclusive` 独占配置。见 [修改配置](../crates/frr/README.md#修改配置)。
 - 命令行默认分页，配置模式的 `show` 可以按层级查看，见 [frr 的说明](../crates/frr/README.md#查看配置与分页)。
+
+### 命令行（vtysh）
+
+操作习惯与 FRR 相同，见[命令行（vtysh）](../crates/frr/README.md#命令行vtysh)。以 FRR 10.7.1 各模式的命令列表生成约 1.3 万条语句逐条比较：双方都有的语句中，约 97% 的最短缩写结果相同；其余几乎都是只写一两个字母的语句，这里提示有歧义，多写一个字母即可。已知的不同之处：
+
+- 配置模式中的 `show` 显示配置，运行状态用 `do show ...`；不属于配置的 `show` 命令仍按运行状态命令执行。
+- FRR 提示有歧义的几种缩写在这里可用，例如 `sh ip rou`、`link-params` 中的 `ex`。
+- 启动时不显示欢迎信息。长输出每 50 行暂停，FRR 是否分页取决于 `VTYSH_PAGER`。
+- 即时模式的改动自动保存，因此 `write` 只在需要立即写入时使用。
+- 含有密码的语句和用 `-c` 执行的语句不写入历史文件。
+- 在 `#` 下执行的 `debug` 和 `no debug` 从不改变配置，也不受管理进程重新启动的影响；`no debug all` 停止全部调试输出，配置中的语句保留。FRR 中没有对应分类的 `debug`（见[接受但没有效果](#接受但没有效果)）执行时说明没有效果。
+- 除 `| include` 外，还有 `| exclude`、`| begin`、`| count`，都可以缩写；`| more` 和 `| no-more` 决定这一条命令是否分页。
+- 管理进程重新启动后自动重新连接。
 
 ### 路由策略
 
@@ -222,6 +236,7 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 - **没有这类路由**：OSPF、IS-IS、RIP、EIGRP、Babel 的 `redistribute local|vnc|sharp|table-direct`，`ip protocol sharp`、`ip nht sharp`。
 - **正则表达式的反向引用和前后查找**：as-path 和团体列表中的 `\1`、`(?!...)`、`(?<=...)`；方括号内的 `[` 要写成 `\[`。
 - **其他**：`nexthop-group` 中下一跳的 `vni N`；`ipv6 mld proxy`（FRR 只能通过 YANG 设置）；`debug bgp updates prefix l2vpn evpn ...`。
+- **运行状态命令**：`show event ...`、`show work-queues`、`show watchfrr`、`show mgmt ...`、`show yang ...`、`show ip rpf`、`clear ip prefix-list`、`clear route-map counters`、`send log`；带实例编号的 `show ip ospf (1-65535) ...`，这里直接列出所有实例。
 - **FRR 的测试命令**：`bgp local-mac vni N mac X seq N`，向 BGP 伪造一个本机的主机。
 
 ### 接受但没有效果

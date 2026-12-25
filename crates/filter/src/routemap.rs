@@ -104,6 +104,15 @@ enum Clause {
     Description,
 }
 
+/// `continue` is another way to write `on-match`, which is what FRR shows.
+fn canonical<'a>(w: &[&'a str]) -> Option<Vec<&'a str>> {
+    match *w {
+        ["continue"] => Some(vec!["on-match", "next"]),
+        ["continue", n] => Some(vec!["on-match", "goto", n]),
+        _ => None,
+    }
+}
+
 /// Beginnings of the clauses. What follows is one word, the value, and a new
 /// value replaces the old one. Longer ones come first.
 const HEADS: &[&[&str]] = &[
@@ -258,6 +267,8 @@ impl RouteMap {
     }
 
     pub(crate) fn clause(&mut self, seq: u32, no: bool, w: &[&str]) -> Result {
+        let other = canonical(w);
+        let w = other.as_deref().unwrap_or(w);
         let head = HEADS.iter().position(|h| w.starts_with(h)).ok_or(CmdError::Unknown)?;
         let e = self.entries.get_mut(&seq).ok_or_else(|| module_api::absent("the entry is gone"))?;
         if no {

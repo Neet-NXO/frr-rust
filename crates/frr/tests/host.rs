@@ -29,7 +29,7 @@ impl Module for Fake {
         self.name
     }
     fn commands(&self) -> &'static [Command] {
-        const C: &[Command] = &[Command::config(Section::Bfd, "aa value (1-99)", ""), Command::exec("show common", "")];
+        const C: &[Command] = &[Command::config(Section::Bfd, "aa value (1-99)", ""), Command::exec("show common", ""), Command::config(Section::Top, "debug aa <one|two [more]|all>", "")];
         if self.name == "aa" { C } else { &[] }
     }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
@@ -53,6 +53,22 @@ impl Instance for Live {
                 let (no, w) = l.words();
                 if l.line == "bfd" {
                     return Ok(());
+                }
+                if l.path.is_empty() && w.starts_with(&["debug", self.name]) {
+                    let what = w.join(" ");
+                    let n = g.len();
+                    if w[2] == "three" {
+                        return Err(CmdError::Unknown);
+                    }
+                    // `all` is what it is shown as then, instead of the others.
+                    let all = "debug aa all";
+                    if no || !g.iter().any(|o| o.line == all) {
+                        g.retain(|o| o.line != what && !(o.path.is_empty() && what == all));
+                    }
+                    if !no && !g.iter().any(|o| o.line == all) {
+                        g.push(ConfigLine { line: what, ..l.clone() });
+                    }
+                    return if no && g.len() == n { Err("not there".into()) } else { Ok(()) };
                 }
                 if l.section() != Section::Bfd || w[0] != self.name {
                     return Err(CmdError::Unknown);
@@ -78,7 +94,9 @@ impl Instance for Live {
         if g.is_empty() {
             return String::new();
         }
-        format!("bfd\n{}exit\n", g.iter().map(|l| format!(" {}\n", l.line)).collect::<String>())
+        let (debug, rest): (Vec<_>, Vec<_>) = g.iter().partition(|l| l.path.is_empty());
+        let lines = |v: Vec<&ConfigLine>, i| v.iter().map(|l| format!("{:i$}{}\n", "", l.line)).collect::<String>();
+        lines(debug, 0) + &if rest.is_empty() { String::new() } else { format!("bfd\n{}exit\n", lines(rest, 1)) }
     }
     fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
         match line.strip_prefix(self.name) {
@@ -435,6 +453,81 @@ fn completion() {
     assert_eq!(t.s.complete("aa value "), [" (1-99)\t"]);
     assert_eq!(t.s.complete("do show comm"), ["common\t"]);
     assert_eq!(t.s.prompt().split_once('(').unwrap().1, "config-bfd)# ");
+}
+
+/// Ways of FRR in every mode. The abbreviations themselves are in `habits.rs`.
+#[test]
+fn habits() {
+    let mut t = Test::new(&["aa"]);
+    assert_eq!(t.run("sh com"), t.run("do sh com"));
+    assert_eq!(t.run("do"), "% Command incomplete: do\n");
+    t.run("conf t;bfd");
+    assert_eq!(t.run("do sh com"), "from aa\n");
+    // To the section around it, to the top, and out.
+    assert_eq!(t.run("aa val 7;bfd;aa value 8;q;q"), "");
+    assert!(t.s.prompt().ends_with("# ") && !t.s.prompt().contains("("));
+    assert_eq!(t.run("conf t;bfd;end;sh run | i value"), " aa value 8\n");
+    assert_eq!(t.run("conf t;bfd;q;ex"), "");
+    assert!(t.s.prompt().ends_with("# ") && !t.s.prompt().contains("("));
+    t.run("disable");
+    assert!(t.s.prompt().ends_with("> "));
+    assert_eq!(t.run("conf t;sh run"), "% not allowed before `enable`\n".repeat(2));
+    assert_eq!(t.run("sh com"), "from aa\n");
+    // `list` knows what can be entered here, and `find` where.
+    assert!(t.run("li").contains("\n    show common\n") && !t.run("list").contains("configure"));
+    assert!(t.run("find show comm.n").contains("  (Exec)  show common\n"));
+    // Without them there is no configuration mode.
+    t.s.trusted = true;
+    t.run("en;conf t;bfd;do disable");
+    assert!(t.s.prompt().ends_with("> ") && !t.s.prompt().contains('('));
+    t.s.trusted = false;
+    assert_eq!(t.run("| more;sh com | more"), "from aa\n");
+    // There is no way back for somebody whom nobody has asked for a password.
+    assert_eq!(t.run("en"), "");
+    assert!(t.s.prompt().ends_with(if t.s.trusted { "# " } else { "> " }));
+    t.s.trusted = true;
+    assert_eq!(t.run("en;q"), "");
+    assert!(t.s.closed);
+}
+
+/// `debug` as a command is in effect, but not in the configuration.
+#[test]
+fn debug_as_a_command() {
+    let mut t = Test::new(&["aa"]);
+    let shown = |t: &Test| t.host.running().render().lines().filter(|l| l.starts_with("debug")).collect::<Vec<_>>().join(",");
+    let now = |t: &Test| (shown(t), t.host.debugged());
+    assert_eq!(t.run("deb aa o;debug aa two more"), "");
+    assert_eq!(now(&t), (String::new(), 2));
+    // In the configuration as well, of which it stays a part.
+    t.run("conf t;debug aa one;end");
+    assert_eq!(now(&t), ("debug aa one".into(), 2));
+    assert!(t.file().contains("debug aa one\n") && !t.file().contains("two"), "{}", t.file());
+    // The beginning is enough. What is in the configuration stays there.
+    assert_eq!(t.run("no deb aa two;no deb aa one"), "");
+    assert_eq!(now(&t), ("debug aa one".into(), 0));
+    assert_eq!(t.run("deb aa two;conf t;no debug aa one;end"), "");
+    assert_eq!(now(&t), (String::new(), 1));
+    // After the module has been started again it still is what it was.
+    t.run("aa boom");
+    t.wait(&[2]);
+    assert_eq!(now(&t), (String::new(), 1));
+    // What fails in the configuration changes nothing, and what is said in a section counts.
+    assert!(t.run("conf t;debug aa three").contains("Unknown command"));
+    assert_eq!(now(&t), (String::new(), 1));
+    assert_eq!(t.run("bfd;debug aa two;end"), "");
+    assert_eq!(now(&t), ("debug aa two".into(), 1));
+    // The module can show several as one.
+    assert_eq!(t.run("deb aa all"), "");
+    assert_eq!(now(&t), ("debug aa two".into(), 1));
+    assert_eq!(t.run("conf t;no debug aa two;debug aa one;end"), "");
+    assert_eq!(now(&t), ("debug aa one".into(), 1));
+    assert_eq!(t.run("no debug all"), "");
+    assert_eq!(now(&t), ("debug aa one".into(), 0));
+    t.run("conf t;no debug aa one;end");
+    assert_eq!(now(&t), (String::new(), 0));
+    assert!(!t.file().contains("debug"), "{}", t.file());
+    // There is nothing to log about this.
+    assert_eq!(t.run("debug ospf event"), "No effect: there is no such debugging output\n");
 }
 
 /// The file follows without a word, but not for each statement.

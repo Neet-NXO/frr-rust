@@ -1262,7 +1262,7 @@ const fn commands() -> [Command; 38] {
         "BFD sessions",
     );
     c[33] = Command::exec(
-        "show bfd [vrf NAME] peer <A.B.C.D|X:X::X:X> [multihop] [local-address <A.B.C.D|X:X::X:X>] [interface IFNAME] [counters] [json]",
+        "show bfd [vrf NAME] peer <A.B.C.D|X:X::X:X> [{multihop|local-address <A.B.C.D|X:X::X:X>|interface IFNAME}] [counters] [json]",
         "One BFD session",
     );
     c[34] = Command::exec(
@@ -1274,7 +1274,7 @@ const fn commands() -> [Command; 38] {
         "S-BFD discriminators we answer to",
     );
     c[36] = Command::exec(
-        "clear bfd [vrf NAME] <peers|peer <A.B.C.D|X:X::X:X>|bfd-name NAME> counters",
+        "clear bfd [vrf NAME] <peers|peer <A.B.C.D|X:X::X:X> [{multihop|local-address <A.B.C.D|X:X::X:X>|interface IFNAME}]|bfd-name NAME> counters",
         "Set counters to zero",
     );
     c[37] = Command::exec("show debugging bfd", "What is being logged");
