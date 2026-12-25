@@ -1,0 +1,31 @@
+#!/sbin/openrc-run
+# For Alpine and others with OpenRC. The options are those of frr.service.
+
+name="FRR routing suite"
+command=/usr/sbin/frr
+command_args="-f /etc/frr/frr.conf -r ${frr_args:-}"
+command_background=yes
+pidfile=/run/frr.pid
+output_logger="logger -t frr -p daemon.info"
+error_logger="logger -t frr -p daemon.info"
+# It ends its processes in the right order, which can take a while.
+retry="TERM/60/KILL/5"
+rc_ulimit="-n 1048576"
+extra_started_commands="reload"
+
+depend() {
+	after bootmisc sysctl modules
+	before net
+	use logger
+}
+
+start_pre() {
+	checkpath -d /run/frr /var/lib/frr
+	export MIMALLOC_PURGE_DELAY=0 MIMALLOC_ALLOW_THP=0
+}
+
+reload() {
+	ebegin "Reloading $RC_SVCNAME"
+	start-stop-daemon --signal HUP --pidfile "$pidfile"
+	eend $?
+}

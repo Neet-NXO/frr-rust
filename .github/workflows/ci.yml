@@ -101,3 +101,7 @@ jobs:
             setpriv --reuid admin --regid admin --clear-groups vtysh -c "show version"
             useradd -m guest
             ! setpriv --reuid guest --regid guest --clear-groups vtysh -c "show version"'
+
+  # Those of the releases, for all distributions.
+  packages:
+    uses: ./.github/workflows/packages.yml

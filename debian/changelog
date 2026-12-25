@@ -1,3 +1,10 @@
+frr-rust (1.0.0) trixie; urgency=medium
+
+  * First release. The packages of the releases, for all distributions, come from
+    packaging/; this one is for whoever builds on Debian.
+
+ -- NXO <26018576+Neet-NXO@users.noreply.github.com>  Fri, 25 Dec 2026 09:40:00 +0000
+
 frr-rust (0.1.0) trixie; urgency=medium
 
   * First package, for Debian 13.
