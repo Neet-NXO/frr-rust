@@ -227,7 +227,8 @@ old_packages() { packages frr | grep -Ev '^frr-rust|-(repo|selinux|doc|dbg|dbgsy
 detect_frr() {
 	local d f p
 	OLD_PKGS=$(old_packages)
-	OWN=$(installed | sort -V | head -n 1)
+	# Of two that which runs, or else the older one.
+	OWN=$(installed | sort -V | awk -v r="$(running)-" 'NR == 1 || index($0, r) == 1 { v = $0 } END { print v }')
 	if [ -z "$OWN" ] && [ $FORMAT = deb ]; then
 		OWN=$(dpkg-query -W -f '${Status} ${Version}\n' frr-rust 2>/dev/null | sed -n '/ config-files \| not-installed /d; s/.* //p')
 	fi
