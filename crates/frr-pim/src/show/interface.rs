@@ -101,7 +101,7 @@ fn single(v: &View, ifs: &[If], name: &str, o: &mut Out) {
             let jp = c.join_prune.unwrap_or(v.e.conf.join_prune);
             for (k, n) in [
                 ("helloPeriod", c.hello as u64), ("holdTime", c.holdtime() as u64), ("joinPruneInterval", jp as u64),
-                ("assertInterval", c.assert_interval as u64), ("assertOverrideInterval", c.assert_override as u64),
+                ("assertInterval", c.assert_interval as u64), ("assertOverrideInterval", c.assert_override() as u64),
             ] {
                 set(k, n.into());
             }

@@ -518,6 +518,8 @@ impl Engine {
     pub fn state_name(p: &Peer) -> &'static str {
         if p.sess.is_some() {
             "Established"
+        } else if p.conf.shutdown.as_deref() == Some(crate::config::NO_AS) {
+            "Idle"
         } else if p.conf.shutdown.is_some() {
             "Idle (Admin)"
         } else if p.held.is_some() {

@@ -358,7 +358,8 @@ fn general(e: &Engine, instance: u16, o: &mut String, j: &mut Map<String, Value>
         let _ = writeln!(o, " {t} changes are logged");
         j.insert(k.into(), json!(true));
     }
-    if let Some(l) = c.ldp_sync {
+    let l = c.ldp_sync;
+    if l.enable == Some(true) {
         let hold = l.holddown.unwrap_or(0);
         o.push_str(" MPLS LDP-IGP Sync is enabled\n");
         let _ = if hold == 0 { writeln!(o, " MPLS LDP-IGP Sync holddown timer is disabled") } else { writeln!(o, " MPLS LDP-IGP Sync holddown timer {hold} sec") };
@@ -1356,7 +1357,7 @@ fn ldp_sync(e: &Engine, a: &[&str], o: &mut String, j: &mut Map<String, Value>) 
                 continue;
             }
             // Nothing is known of it as long as nobody asks for it.
-            if !on && e.conf.ldp_sync.is_none() && f.params.ldp_sync.is_none() {
+            if !on && e.conf.ldp_sync.enable.is_none() && f.params.ldp_sync.is_none() {
                 continue;
             }
             let _ = write!(o, "{:<10}\n  LDP-IGP Synchronization enabled: {}\n  Holddown timer in seconds: {hold}\n", l.name, if on { "yes" } else { "no" });

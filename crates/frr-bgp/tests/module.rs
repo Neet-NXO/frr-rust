@@ -43,6 +43,25 @@ no bgp as-path access-list B",
     i.stop(Stop::Shutdown);
 }
 
+/// FRR writes that a neighbour is in a group before its AS. What is refused elsewhere in the
+/// file, or is for others, must not come between the two.
+#[test]
+fn members_come_before_their_as() {
+    for members in 1..=9 {
+        let i = start();
+        let each: String = (1..=members)
+            .map(|n| format!(" neighbor 192.0.2.{n} peer-group TRANSIT\n neighbor 192.0.2.{n} remote-as {}\n neighbor eth{n} interface peer-group TRANSIT\n neighbor eth{n} remote-as external\n", 65010 + n))
+            .collect();
+        let bgp = format!("router bgp 65000\n neighbor TRANSIT peer-group\n{each}exit\n");
+        let r = configure(&i, &format!("frr defaults datacenter\n{bgp}route-map SRC permit 10\n set src 192.0.2.9\n match metric-type type-1\nexit\nno ip prefix-list NONE\n"));
+        // There is no RIB in this test.
+        let wrong: Vec<_> = r.iter().filter(|r| matches!(r, Err(CmdError::Failed(e)) if !e.contains("RIB"))).collect();
+        assert!(wrong.is_empty(), "{members}: {wrong:?}");
+        assert!(i.running_config().contains(&bgp), "{members}: {}", i.running_config());
+        i.stop(Stop::Shutdown);
+    }
+}
+
 #[test]
 fn without_a_rib_the_reason_is_given() {
     let i = start();

@@ -61,6 +61,8 @@ impl Server {
             }
             (true, ["zebra", "nexthop-group", "keep", n]) => self.conf.group_keep = Some(number(n, 1, 3600)?),
             (false, ["zebra", "nexthop-group", "keep", ..]) => self.conf.group_keep = None,
+            (_, ["zebra", "nexthop", "kernel", "enable"]) => self.conf.no_objects = !on,
+            (_, ["zebra", "nexthop", "proto", "only"]) => self.conf.proto_objects = on,
             (_, ["fpm", what @ ("use-next-hop-groups" | "use-route-replace")]) => {
                 let to = &mut self.conf.fpm_without;
                 *(if *what == "use-route-replace" { &mut to.replace } else { &mut to.groups }) = !on;

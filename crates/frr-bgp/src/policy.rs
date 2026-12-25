@@ -139,6 +139,8 @@ pub enum Match {
     /// Prefix list by name; true = IPv6 list.
     PrefixList(bool, String),
     PrefixLen(bool, u8),
+    /// Of the route to it, for the RIB. Here a next hop is an address, so it has all bits.
+    NextHopLen(bool, u8),
     NextHopList(bool, String),
     NextHop(IpAddr),
     AsPath(String),
@@ -194,6 +196,30 @@ pub enum Metric {
     Rtt(Arith),
     Igp,
     Aigp,
+}
+
+impl Metric {
+    pub fn parse(v: &str) -> Option<Metric> {
+        Some(match v {
+            "igp" => Metric::Igp,
+            "aigp" => Metric::Aigp,
+            "rtt" => Metric::Rtt(Arith::Set(0)),
+            "+rtt" => Metric::Rtt(Arith::Add(0)),
+            "-rtt" => Metric::Rtt(Arith::Sub(0)),
+            v => Metric::Num(Arith::parse(v)?),
+        })
+    }
+
+    fn apply(&self, old: u32, a: &Attrs, c: &RmCtx) -> u32 {
+        match self {
+            Metric::Num(n) => n.apply(old),
+            Metric::Rtt(Arith::Add(_)) => old.saturating_add(c.rtt),
+            Metric::Rtt(Arith::Sub(_)) => old.saturating_sub(c.rtt),
+            Metric::Rtt(_) => c.rtt,
+            Metric::Igp => c.igp_metric,
+            Metric::Aigp => a.x().aigp.unwrap_or(0).min(u32::MAX as u64) as u32,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -268,7 +294,7 @@ pub enum Set {
     ExtCommListDelete(String),
     /// Bandwidth, and whether it is non-transitive.
     Bandwidth(LinkBw, bool),
-    LocalPref(Arith),
+    LocalPref(Metric),
     Metric(Metric),
     Origin(u8),
     Weight(u32),
@@ -550,7 +576,7 @@ impl Policies {
         self.entries(map, 0).iter().any(|e| e.matches.iter().any(f))
     }
     pub fn uses_rtt(&self, map: &str) -> bool {
-        self.entries(map, 0).iter().any(|e| e.sets.iter().any(|s| matches!(s, Set::Metric(Metric::Rtt(_)))))
+        self.entries(map, 0).iter().any(|e| e.sets.iter().any(|s| matches!(s, Set::Metric(Metric::Rtt(_)) | Set::LocalPref(Metric::Rtt(_)))))
     }
     fn entries(&self, map: &str, depth: u32) -> Vec<&RmEntry> {
         let mut v: Vec<&RmEntry> = self.route_maps.get(map).into_iter().flat_map(|m| m.values()).collect();
@@ -661,6 +687,7 @@ impl Policies {
             Match::PrefixLen(v6, l) => c.prefix.is_some_and(|p| p.addr.is_ipv6() == *v6 && p.len == *l),
             Match::NextHopList(v6, n) => route_v6 == Some(*v6) && next_hops(a).any(|h| h.is_ipv6() == *v6 && self.prefix_permitted(n, &Prefix::host(h))),
             Match::NextHop(x) => next_hops(a).any(|h| h == *x),
+            Match::NextHopLen(v6, n) => *n == 32 && next_hops(a).any(|h| h.is_ipv6() == *v6),
             Match::AsPath(n) => self.as_path_permitted(n, a),
             Match::Community(n, exact, any) => {
                 self.comm_lists.get(n).is_some_and(|l| l.permits(&a.comm, || attr::comm_string(a), *exact, *any))
@@ -816,19 +843,12 @@ impl Policies {
                 }
             }
             Set::LocalPref(v) => {
-                a.local_pref = v.apply(a.local_pref);
+                a.local_pref = v.apply(a.local_pref, a, c);
                 a.flags |= attr::F_LOCAL_PREF;
             }
             Set::Metric(v) => {
                 let med = if a.has(attr::F_MED) { a.med } else { 0 };
-                a.med = match v {
-                    Metric::Num(n) => n.apply(med),
-                    Metric::Rtt(Arith::Add(_)) => med.saturating_add(c.rtt),
-                    Metric::Rtt(Arith::Sub(_)) => med.saturating_sub(c.rtt),
-                    Metric::Rtt(_) => c.rtt,
-                    Metric::Igp => c.igp_metric,
-                    Metric::Aigp => a.x().aigp.unwrap_or(0).min(u32::MAX as u64) as u32,
-                };
+                a.med = v.apply(med, a, c);
                 a.flags |= attr::F_MED;
             }
             Set::Origin(o) => a.origin = *o,

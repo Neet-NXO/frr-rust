@@ -28,6 +28,8 @@ pub struct Batch {
     pub keys: Vec<Key>,
     /// Contains a replacement of a next hop group that routes may be using.
     pub replaces_group: bool,
+    /// IPv6 routes in it may have either of the metrics of [`crate::inline`].
+    pub two_metrics: bool,
 }
 
 pub struct Done {
@@ -65,7 +67,7 @@ impl Drop for CompatMode {
     }
 }
 
-pub fn run(mut sock: NlSock, rx: Receiver<Batch>, tap: &Tap, objects: bool, mut done: impl FnMut(Done)) {
+pub fn run(mut sock: NlSock, rx: Receiver<Batch>, tap: &Tap, mut done: impl FnMut(Done)) {
     let compat = CompatMode::open();
     while let Ok(mut b) = rx.recv() {
         if b.keys.is_empty() {
@@ -83,7 +85,7 @@ pub fn run(mut sock: NlSock, rx: Receiver<Batch>, tap: &Tap, objects: bool, mut 
             crate::log!("writing routes to the kernel: {e}");
             (vec![], true)
         });
-        if objects {
+        if !b.two_metrics {
             tap.push(b.msgs.buf);
         } else if tap.active() {
             tap.push(crate::inline::export(&b));

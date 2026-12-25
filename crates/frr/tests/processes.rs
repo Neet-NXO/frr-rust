@@ -4,11 +4,13 @@
 use frr::app;
 use frr::child::ServiceDef;
 use frr::core;
+use module_api::rib_api::wire::Acceptor;
 use module_api::*;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Run, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,7 +29,31 @@ struct Live {
     lists: Mutex<Vec<String>>,
     /// How often the RIB was there.
     seen: Arc<Mutex<u32>>,
+    /// What only this process knows, until it hands it over.
+    count: Mutex<u32>,
+    held: AtomicBool,
+    adopted: AtomicBool,
     _keep: Subscription,
+}
+
+/// What is in the file `version` beside the program: its version in the first line, and then
+/// processes with another code than those of version 1, perhaps with what is wrong with them.
+fn mine(name: &str) -> Option<String> {
+    let t = std::fs::read_to_string(std::env::current_exe().ok()?.with_file_name("version")).ok()?;
+    t.lines().skip(1).find_map(|l| Some(l.strip_prefix(name)?.trim().to_string()))
+}
+fn is_broken(name: &str, how: &str) -> bool {
+    mine(name).is_some_and(|m| m == how)
+}
+fn codes() -> frr::code::Codes {
+    let t = std::fs::read_to_string(std::env::current_exe().unwrap().with_file_name("version")).unwrap_or("0".into());
+    let version = t.lines().next().unwrap().to_string();
+    let keep = |t: String| -> &'static str { Box::leak(t.into_boxed_str()) };
+    let mut v = vec![("version", keep(version.clone())), ("mgmt", keep(format!("mgmt {version}")))];
+    for n in ["zebra", "aa", "bb", "cc", "dd", "ee", "northbound"] {
+        v.push((n, if mine(n).is_some() { keep(format!("{n} {version}")) } else { n }));
+    }
+    Box::leak(v.into_boxed_slice())
 }
 
 /// Stands for the RIB.
@@ -65,6 +91,13 @@ impl Module for Fake {
             _ => None,
         }
     }
+    fn handover_format(&self) -> u32 {
+        // One cannot do it.
+        if self.name == "cc" { 0 } else { 1 }
+    }
+    fn handover_limit(&self) -> Duration {
+        Duration::from_secs(2)
+    }
     fn commands(&self) -> &'static [Command] {
         const DD: &[Command] = &[Command::exec("dd lists", ""), Command::exec("dd boom", ""), Command::exec("dd state [json]", "")];
         if self.name == "dd" { DD } else { &[] }
@@ -78,7 +111,10 @@ impl Module for Fake {
             ctx.services().watch::<dyn Num>(move |v| *s.lock().unwrap() += v.is_some() as u32)
         };
         info!("started, again: {}", ctx.restarted());
-        Ok(Arc::new(Live { name: self.name, ctx, lines: Mutex::default(), lists: Mutex::default(), seen, _keep: keep }))
+        if is_broken(self.name, "start") && !context::is_dry_run() {
+            return Err("this version does not work".into());
+        }
+        Ok(Arc::new(Live { name: self.name, ctx, lines: Mutex::default(), lists: Mutex::default(), seen, count: Mutex::new(0), held: AtomicBool::new(false), adopted: AtomicBool::new(false), _keep: keep }))
     }
 }
 
@@ -102,6 +138,9 @@ impl Instance for Live {
                 }
                 if l.section() != Section::Bfd || (w[0] != self.name && w[0] != "all") {
                     return Err(CmdError::Unknown);
+                }
+                if is_broken(self.name, &format!("refuses {}", w[1])) || !context::is_dry_run() && is_broken(self.name, &format!("hates {}", w[1])) {
+                    return Err("not any more".into());
                 }
                 match w[1] {
                     "crash" => panic!("bad statement"),
@@ -136,6 +175,19 @@ impl Instance for Live {
             "trap" => snmp::trap(snmp::Trap { oid: oid("9"), objects: vec![(oid("1.0"), "x".into())] }),
             "panic" => panic!("in a command"),
             "lists" => writeln!(out, "{}", self.lists.lock().unwrap().join(","))?,
+            "count" => {
+                let mut c = self.count.lock().unwrap();
+                *c += 1;
+                writeln!(out, "{c}")?;
+            }
+            // Not while it is being replaced, as a protocol does it.
+            "slow" if self.adopted.load(Ordering::Relaxed) => writeln!(out, "done by the new one")?,
+            "slow" => {
+                while !self.held.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_secs(30));
+            }
             "seen" => writeln!(out, "{}", self.seen.lock().unwrap())?,
             "lots" => {
                 for n in 0..200_000 {
@@ -152,6 +204,30 @@ impl Instance for Live {
         o.scalar(&[1], move || Some(name.into()));
         o.table(&[2, 1], Three);
         (name == "aa").then(|| Arc::new(vec![o]) as _)
+    }
+    fn export(&self, out: &mut handover::Out) -> Result<(), String> {
+        self.held.store(true, Ordering::Relaxed);
+        out.put("count", &*self.count.lock().unwrap()).map_err(|e| e.to_string())
+    }
+    fn adopt(&self, input: &mut handover::In) -> Result<(), String> {
+        if is_broken(self.name, "crash") {
+            std::process::abort();
+        }
+        if is_broken(self.name, "hang") {
+            std::thread::sleep(Duration::from_secs(20));
+        }
+        self.adopted.store(true, Ordering::Relaxed);
+        while let Some(r) = input.next().map_err(|e| e.to_string())? {
+            *self.count.lock().unwrap() = r.get().map_err(|e| e.to_string())?;
+        }
+        if is_broken(self.name, "adopt") { Err("this version cannot do it".into()) } else { Ok(()) }
+    }
+    fn resume(&self) {
+        self.held.store(false, Ordering::Relaxed);
+        info!("resumed");
+    }
+    fn go(&self) {
+        info!("goes on");
     }
     fn stop(&self, why: Stop) {
         info!("stopped: {why:?}");
@@ -180,23 +256,21 @@ fn client(s: &Services, _: &Path) -> Option<Subscription> {
     Some(s.provide::<dyn Num>(Arc::new(There)))
 }
 fn server(s: &Services, l: UnixListener) -> Subscription {
-    std::thread::spawn(move || {
-        for c in l.incoming() {
-            let mut c = c.unwrap();
-            // The other side can have died while it was waiting.
-            if c.read_exact(&mut [0]).is_ok() && c.write_all(&[1]).is_ok() {
-                std::mem::forget(c);
-            }
-        }
-    });
-    s.watch::<dyn Num>(|_| {})
+    let there = Mutex::new(None);
+    s.watch::<dyn Num>(move |v| {
+        *there.lock().unwrap() = v.map(|_| Acceptor::start("rib", l.try_clone().unwrap(), Arc::new(|| {}), |_| {}).unwrap());
+    })
 }
+
+const SERVICES: &[ServiceDef] = &[ServiceDef { name: "rib", owner: "zebra", users: &[], client, server }, ServiceDef { name: "extra", owner: "aa", users: &["dd"], client, server }];
 
 fn program() -> ExitCode {
     let f = |name, rib, survives| Box::new(Fake { name, rib, survives }) as Box<dyn Module>;
     app::main(
         |_| vec![Box::new(core::Core { names_machine: false }), f("zebra", false, false), f("aa", false, false), f("bb", true, false), f("cc", true, true), f("dd", true, false), f("ee", false, false)],
-        &[ServiceDef { name: "rib", owner: "zebra", users: &[], client, server }],
+        // Some versions have one more.
+        &SERVICES[..1 + mine("extra").is_some() as usize],
+        codes(),
     )
 }
 
@@ -222,6 +296,9 @@ impl Test {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("out")).unwrap();
         let d = |n: &str| dir.join(n).display().to_string();
         let p = Run::new(std::env::current_exe().unwrap())
+            // For the script that gets releases, and not as a service of systemd.
+            .env("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()))
+            .env_remove("INVOCATION_ID")
             .args(["-f", &d("frr.conf"), "-s", &d("v.sock"), "-d", &d("state")])
             .args(args)
             .stdin(Stdio::null())
@@ -285,7 +362,7 @@ impl Test {
         kill(self.p.id() as i32, libc::SIGTERM);
         assert!(self.p.wait().unwrap().success(), "{}", self.log());
         assert!(!self.dir.join("v.sock").exists());
-        assert!(!self.log().contains("does not"), "{}", self.log());
+        assert!(!["does not end", "does not stop"].iter().any(|w| self.log().contains(w)), "{}", self.log());
         std::fs::remove_dir_all(&self.dir).unwrap();
     }
 }
@@ -1096,12 +1173,236 @@ fn locks() {
     t.end();
 }
 
+/// Another version of this program, with what is different in it: see [`mine`].
+fn version(t: &Test, name: &str, different: &str) -> PathBuf {
+    let d = t.dir.join(name);
+    std::fs::create_dir(&d).unwrap();
+    let (me, p) = (std::env::current_exe().unwrap(), d.join("frr"));
+    if std::fs::hard_link(&me, &p).is_err() {
+        std::fs::copy(&me, &p).unwrap();
+    }
+    std::fs::write(d.join("version"), format!("{name}\n{}", different.replace(';', "\n"))).unwrap();
+    p
+}
+
+/// `frr upgrade`: whether it was successful, and all that it has said.
+fn upgrade(t: &Test, p: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let o = Run::new(p).arg("upgrade").args(args).arg("-s").arg(t.dir.join("v.sock")).output().unwrap();
+    (o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
+}
+
+fn runs(t: &Test) -> PathBuf {
+    std::fs::read_link(format!("/proc/{}/exe", t.p.id())).unwrap()
+}
+
+/// Only the main process and the management are other ones: nobody else notices anything.
+fn upgrade_of_the_main_process() {
+    let t = Test::with("up-main", CONF, &["-M", "netconf"]);
+    let port = Netconf::new(&t);
+    // Not in the file.
+    t.run("conf t;hostname other;ip prefix-list P permit any;bfd;aa 9;dd run;end;conf transaction;bfd;bb 9;commit confirmed 1");
+    assert_eq!(t.run("aa count;aa count;bb count"), "1\n2\n1\n");
+    let (conf, pids, dd, mgmt) = (t.conf(), t.pids(), t.pid("dd"), t.pid("mgmt"));
+    let new = version(&t, "v1", "");
+    let (ok, said) = upgrade(&t, &new, &["--check"]);
+    assert!(ok == Some(0) && said.contains("the same: northbound, zebra, aa, bb, cc, dd\n") || said.contains("the same: zebra, aa, bb, cc, dd, northbound\n"), "{said}");
+    assert!(t.pid("mgmt") == mgmt && runs(&t) != new);
+    let (ok, said) = upgrade(&t, &new, &[]);
+    assert!(ok == Some(0) && said.contains("Version v1 runs now instead of 0."), "{said} {}", t.log());
+    assert_eq!(runs(&t), new);
+    assert_eq!((t.conf(), t.pids(), t.pid("dd")), (conf, pids.clone(), dd));
+    assert!(t.is_new("mgmt", mgmt));
+    assert_eq!(t.run("aa count;bb count"), "3\n2\n");
+    assert!(t.run("show upgrade").contains("from 0 to v1: Version v1 runs now"), "{}", t.run("show upgrade"));
+    // Nothing is given to anybody again, and the time for a commit goes on.
+    assert_eq!(t.log().matches("started, again").count(), 5);
+    assert!(t.run("commit").contains("Confirmed"));
+    drop(port);
+    let (ok, said) = upgrade(&t, &new, &[]);
+    assert!(ok == Some(0) && said.contains("Nothing to do"), "{said}");
+    // The new one looks after them like the old one, and starts them from itself.
+    kill(pids[1], libc::SIGKILL);
+    eventually("restart", || t.is_new("aa", pids[1]) && t.all_up());
+    assert_eq!(std::fs::read_link(format!("/proc/{}/exe", t.pid("aa"))).unwrap(), new);
+    assert!(t.conf().contains(" aa 9\n"));
+    // Without the options that say where it runs.
+    assert_eq!(Run::new(&new).args(["upgrade", "-R", "/nowhere"]).output().unwrap().status.code(), Some(4));
+    t.end();
+}
+
+/// Processes with other code are replaced and go on where the old ones were.
+fn upgrade_of_processes() {
+    let t = Test::with("up-all", CONF, &["-M", "netconf"]);
+    t.run("conf t;bfd;aa 9;end");
+    assert_eq!(t.run("aa count;aa count;bb count;cc count;zebra count"), "1\n2\n1\n1\n1\n");
+    let (conf, old, mgmt) = (t.conf(), t.pids(), t.pid("mgmt"));
+    let new = version(&t, "v1", "zebra;aa");
+    // As a user of vtysh, who sees all of it.
+    let slow = std::thread::scope(|s| {
+        let slow = s.spawn(|| t.run("aa slow"));
+        std::thread::sleep(Duration::from_millis(200));
+        let (ok, said) = upgrade(&t, &new, &[]);
+        assert!(ok == Some(0) && said.contains("one after the other: zebra, aa\n") && said.contains("\naa: replaced in "), "{said} {}", t.log());
+        slow.join().unwrap()
+    });
+    // Its command is lost with the management, which is told so.
+    assert!(slow == "connection lost" || slow == "done by the new one\n", "{slow}");
+    let now = t.pids();
+    assert!(now[0] != old[0] && now[1] != old[1] && now[2] == old[2] && now[3] == old[3], "{old:?} {now:?}");
+    assert_eq!(t.run("aa count;bb count;cc count;zebra count"), "3\n2\n2\n2\n");
+    assert_eq!(t.conf(), conf);
+    // Those that use the RIB have noticed nothing.
+    assert!(!t.log().contains("the RIB restarts") && !t.log().contains("failed"), "{}", t.log());
+    assert!(t.is_new("mgmt", mgmt) && !alive(old[0]) && !alive(old[1]));
+    // All of them, whatever they have. One cannot do it, and says so.
+    let v2 = version(&t, "v2", "");
+    let (ok, said) = upgrade(&t, &v2, &["--all"]);
+    assert!(ok == Some(0) && said.contains("cc: restarted, since it cannot hand over its work\n"), "{said} {}", t.log());
+    assert!(t.pids().iter().zip(&now).all(|p| p.0 != p.1) && t.all_up());
+    assert_eq!(t.run("aa count;bb count;cc count;zebra count"), "4\n3\n1\n3\n");
+    assert_eq!(sorted(&t.conf()), sorted(&conf));
+    // They end and start like others.
+    let pids = t.pids();
+    kill(pids[2], libc::SIGKILL);
+    eventually("restart", || t.is_new("bb", pids[2]) && t.all_up());
+    assert_eq!(sorted(&t.conf()), sorted(&conf));
+    assert_eq!(t.run("module restart zebra"), "");
+    assert_eq!(sorted(&t.conf()), sorted(&conf));
+    t.end();
+}
+
+/// Whatever is wrong with the new version, the old one goes on, with all that it knew.
+fn upgrade_that_fails() {
+    std::thread::scope(|s| {
+        for (n, (how, why)) in [
+            ("start", "bb: the new process has failed: it did not start: this version does not work"),
+            ("crash", "bb: "),
+            ("adopt", "bb: this version cannot do it"),
+            ("hang", "bb: its successor takes too long"),
+            ("hates 2", "bb: the new version does not accept 'bb 2': not any more"),
+            ("refuses 2", "does not accept the running configuration"),
+        ].into_iter().enumerate() {
+            s.spawn(move || {
+                let t = Test::new(&format!("up-bad-{n}"), CONF);
+                assert_eq!(t.run("aa count;bb count"), "1\n1\n");
+                let (conf, old, me) = (t.conf(), t.pids(), runs(&t));
+                // One has been replaced by then, and gets back what it had.
+                let new = version(&t, "v1", &format!("aa;bb {how}"));
+                let (ok, said) = upgrade(&t, &new, &[]);
+                assert!(ok == Some(1) && said.contains(why), "{how}: {said} {}", t.log());
+                let early = how.starts_with("refuses");
+                assert!(early || said.contains("frr upgrade: version 0 goes on: ") && said.contains("\naa: replaced in "), "{how}: {said}");
+                assert_eq!(runs(&t), me);
+                let now = t.pids();
+                assert_eq!((now[0], now[2], now[3]), (old[0], old[2], old[3]), "{how}: {}", t.log());
+                assert_eq!(now[1] == old[1], early);
+                assert_eq!(t.run("aa count;bb count"), "2\n2\n", "{how}: {}", t.log());
+                assert_eq!(t.conf(), conf);
+                assert!(!early || !t.log().contains("resumed"));
+                // The next one can be better.
+                let good = version(&t, "v2", "aa;bb");
+                let (ok, said) = upgrade(&t, &good, &[]);
+                assert!(ok == Some(0), "{how}: {said} {}", t.log());
+                assert_eq!(t.run("aa count;bb count"), "3\n3\n");
+                assert_eq!(runs(&t), good);
+                t.end();
+            });
+        }
+    });
+}
+
+/// The new main process does not get far, or the management does not.
+fn upgrade_of_the_main_process_that_fails() {
+    let t = Test::new("up-broken", CONF);
+    let (pids, me) = (t.pids(), runs(&t));
+    assert_eq!(t.run("aa count"), "1\n");
+    for p in ["/bin/true", "/etc/passwd", "/nowhere"] {
+        let (ok, said) = upgrade(&t, &me, &[p]);
+        assert!(ok == Some(1), "{said}");
+    }
+    // Something is where its socket has to be, which it notices only after it has begun.
+    std::fs::create_dir_all(t.dir.join("v.d/extra.sock/x")).unwrap();
+    let new = version(&t, "v1", "extra");
+    let (ok, said) = upgrade(&t, &new, &[]);
+    assert!(ok == Some(1) && said.contains("version 0 goes on") && said.contains("extra.sock"), "{said} {}", t.log());
+    assert_eq!((runs(&t), t.pids()), (me.clone(), pids.clone()));
+    std::fs::remove_dir_all(t.dir.join("v.d/extra.sock")).unwrap();
+    // Without a file for the state.
+    std::fs::create_dir_all(t.dir.join("v.d/main.state.new/x")).unwrap();
+    let (ok, said) = upgrade(&t, &new, &[]);
+    assert!(ok == Some(1) && said.contains("main.state"), "{said} {}", t.log());
+    std::fs::remove_dir_all(t.dir.join("v.d/main.state.new")).unwrap();
+    // One that is under way when the management dies goes on after that.
+    let new = version(&t, "v2", "aa;bb hang");
+    std::thread::scope(|s| {
+        let u = s.spawn(|| upgrade(&t, &new, &[]));
+        eventually("aa", || t.is_new("aa", pids[1]));
+        kill(t.pid("mgmt"), libc::SIGKILL);
+        let (ok, said) = u.join().unwrap();
+        assert!(ok == Some(1) && said.contains("bb: "), "{said} {}", t.log());
+    });
+    assert_eq!(t.run("aa count"), "2\n");
+    assert_eq!((runs(&t), t.pid("bb")), (me, pids[2]));
+    // And if everything is to end, it does.
+    let new = version(&t, "v3", "aa;bb hang");
+    let old = t.pid("aa");
+    let mut c = Run::new(&new).args(["upgrade", "--begin", "-s"]).arg(t.dir.join("v.sock")).spawn().unwrap();
+    assert!(c.wait().unwrap().success());
+    eventually("aa", || t.is_new("aa", old));
+    t.end();
+}
+
+/// In vtysh, which goes on with the new management.
+fn upgrade_from_vtysh() {
+    let t = Test::new("up-vtysh", CONF);
+    let vtysh = |p: &str| Run::new(env!("CARGO_BIN_EXE_vtysh")).arg("-s").arg(t.dir.join("v.sock")).args(p.split(';').flat_map(|c| ["-c", c])).output().unwrap();
+    let text = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+    let o = vtysh("upgrade");
+    assert!(!o.status.success() && text(&o).contains("frr-upgrade, which gets releases, is not installed"), "{}", text(&o));
+    let o = vtysh("upgrade installed");
+    assert!(o.status.success() && text(&o).contains("Nothing to do"), "{}", text(&o));
+    // The program is another one now, where it was, as after the update of a package.
+    let new = version(&t, "v1", "");
+    assert_eq!(upgrade(&t, &new, &[]).0, Some(0));
+    let install = |name: &str, different: &str| {
+        std::fs::rename(version(&t, name, different), &new).unwrap();
+        std::fs::rename(t.dir.join(name).join("version"), t.dir.join("v1/version")).unwrap();
+    };
+    install("v2", "aa");
+    assert_eq!(t.run("aa count;bb count"), "1\n1\n");
+    let o = vtysh("upgrade installed check");
+    assert!(text(&o).contains("Running:  version v1") && text(&o).contains("version v2") && text(&o).contains("other: aa\n"), "{}", text(&o));
+    let o = vtysh("upgrade installed;aa count;bb count;show upgrade");
+    let said = text(&o);
+    assert!(o.status.success() && said.contains("\naa: replaced in ") && said.contains("\nVersion v2 runs now instead of v1.\n2\n2\nVersion v2 runs.\n"), "{said} {}", t.log());
+    // With the script that gets a release, whose end is that of the command.
+    let script = t.dir.join("frr-upgrade");
+    std::fs::write(&script, format!("#!/bin/sh\necho \"called with $*\"\n{} upgrade -s {}/v.sock", new.display(), t.dir.display())).unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    install("v3", "bb");
+    let o = vtysh("upgrade version 10.7.1.2;aa count;bb count");
+    let said = text(&o);
+    assert!(o.status.success() && said.starts_with("called with --version 10.7.1.2\n") && said.ends_with("\nVersion v3 runs now instead of v2.\n3\n3\n"), "{said} {}", t.log());
+    assert!(text(&vtysh("upgrade version ../x")).contains("../x is no version"));
+    // One at a time; and what is said when it fails.
+    std::fs::write(&script, "#!/bin/sh\necho begun $*\nsleep 2\necho error: no network >&2\nexit 1").unwrap();
+    std::thread::scope(|s| {
+        let first = s.spawn(|| vtysh("upgrade check"));
+        eventually("the script", || text(&vtysh("show upgrade")).contains("An upgrade is going on: begun --check\n"));
+        assert!(text(&vtysh("upgrade")).contains("is going on already"));
+        let o = first.join().unwrap();
+        assert!(!o.status.success() && text(&o).starts_with("begun --check\nerror: no network\n"), "{}", text(&o));
+    });
+    assert!(text(&vtysh("show upgrade")).contains("has not been done:\n  begun --check\n  error: no network\n\n"));
+    t.end();
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "-f" || a == "--child") {
+    if args.iter().any(|a| ["-f", "--child", "--codes", "upgrade"].contains(&a.as_str())) {
         return program();
     }
-    let all: [(&str, fn()); 16] = [
+    let all: [(&str, fn()); 21] = [
         ("processes_on_demand", processes_on_demand),
         ("protocols_die_alone", protocols_die_alone),
         ("configuration_goes_on_without_a_module", configuration_goes_on_without_a_module),
@@ -1118,6 +1419,11 @@ fn main() -> ExitCode {
         ("saving", saving),
         ("killed_while_saving", killed_while_saving),
         ("locks", locks),
+        ("upgrade_of_the_main_process", upgrade_of_the_main_process),
+        ("upgrade_of_processes", upgrade_of_processes),
+        ("upgrade_that_fails", upgrade_that_fails),
+        ("broken_main_process", upgrade_of_the_main_process_that_fails),
+        ("vtysh_upgrade", upgrade_from_vtysh),
     ];
     let want: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
     let run: Vec<_> = all.into_iter().filter(|t| want.is_empty() || want.iter().any(|w| t.0.contains(w.as_str()))).map(|(n, f)| (n, std::thread::Builder::new().name(n.into()).spawn(f).unwrap())).collect();

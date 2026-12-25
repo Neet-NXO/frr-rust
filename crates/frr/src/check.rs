@@ -12,7 +12,7 @@ use crate::host::{Host, Options, RESTARTS};
 use crate::remote::{pack, unpack, Packed};
 use crate::grammar::{Grammar, Match};
 use crate::tree::Tree;
-use crate::{capabilities, logging, tree};
+use crate::{capabilities, kept, logging, tree};
 use module_api::rib_api::wire;
 use module_api::{ConfigLine, Module, Section};
 use std::io::{self, Read, Write};
@@ -91,8 +91,10 @@ fn isolate() -> Result<(), String> {
     new(CloneFlags::empty()).or_else(|_| new(CloneFlags::CLONE_NEWUSER)).map_err(|e| format!("no separate network: {e}"))
 }
 
-fn note(s: &capabilities::Skipped) -> String {
-    if s.is_empty() { String::new() } else { s.to_string() }
+fn note(s: &capabilities::Skipped, lines: &[ConfigLine], file: bool) -> String {
+    let skipped = if s.is_empty() { String::new() } else { s.to_string() };
+    let kept = if file { kept::note(lines) } else { String::new() };
+    [skipped, kept].iter().filter(|n| !n.is_empty()).cloned().collect::<Vec<_>>().join("; ")
 }
 
 /// Without a network of our own no module may run. Then only the words can be checked, and
@@ -115,7 +117,7 @@ fn by_words(modules: &[Box<dyn Module>], base: &str, lines: Vec<ConfigLine>, fil
         if no { t.remove(l) } else { t.add(l) }
     }
     problems.iter_mut().for_each(|e| e.0 = at[e.0]);
-    let note = [note(&skipped), format!("only the syntax was checked ({why})")];
+    let note = [note(&skipped, &lines, file), format!("only the syntax was checked ({why})")];
     Ok(Outcome { problems, before, after: t.render(), note: note.iter().filter(|n| !n.is_empty()).cloned().collect::<Vec<_>>().join("; ") })
 }
 
@@ -137,7 +139,7 @@ fn attempt(modules: Vec<Box<dyn Module>>, base: &str, lines: Vec<ConfigLine>, fi
         let (lines, at, skipped) = if file { capabilities::screen_lines(&host.grammar, lines) } else { (lines, (0..n).collect(), Default::default()) };
         let mut problems = host.configure(&lines).errors;
         problems.iter_mut().for_each(|e| *e = (at[e.0], e.1.replace(RESTARTS, "")));
-        Outcome { problems, note: note(&skipped), before, after: host.running().render() }
+        Outcome { problems, note: note(&skipped, &lines, file), before, after: host.running().render() }
     });
     let _ = std::fs::remove_dir_all(&dir);
     r

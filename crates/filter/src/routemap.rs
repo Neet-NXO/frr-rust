@@ -70,7 +70,8 @@ enum Match {
     Interface(String),
     Tag(u32),
     Metric(u32),
-    Proto(Proto),
+    /// `None` is one that does not exist here.
+    Proto(Option<Proto>),
     /// Multicast group (true) or source.
     Multicast(bool, IpAddr),
     MulticastPrefixList(bool, bool, String),
@@ -203,7 +204,12 @@ fn clause(head: usize, w: &[&str]) -> Result<Clause> {
         ("match", _, "metric") => m(Match::Metric(number(v)?)),
         ("match", _, "tag") => m(Match::Tag(tag()?)),
         ("match", _, "source-instance") => m(Match::Instance(num(v, 0, 255)?)),
-        ("match", _, "source-protocol") => m(Match::Proto(parse_proto(v).ok_or_else(|| format!("unknown protocol '{v}'"))?)),
+        ("match", _, "source-protocol") => match (parse_proto(v), v) {
+            // There are no routes of these.
+            (None, "local" | "sharp" | "vnc" | "vnc-direct") => m(Match::Proto(None)),
+            (None, _) => Err(format!("unknown protocol '{v}'").into()),
+            (p, _) => m(Match::Proto(p)),
+        },
         ("set", &"next-hop", _) => s(Action::NextHop(same_family(addr()?)?)),
         ("set", _, "metric") => match v.as_bytes() {
             [b'+', n, ..] if n.is_ascii_digit() => s(Action::AddMetric(number(&v[1..])?)),
@@ -355,7 +361,7 @@ impl Filters {
             Match::Interface(n) => r.ifname == n,
             Match::Tag(t) => r.tag == *t,
             Match::Metric(x) => r.metric == Some(*x),
-            Match::Proto(p) => r.proto == Some(*p),
+            Match::Proto(p) => p.is_some() && r.proto == *p,
             Match::Multicast(group, a) => r.sg.is_some_and(|x| *a == if *group { x.1 } else { x.0 }),
             Match::MulticastPrefixList(group, f, n) => r.sg.is_some_and(|x| {
                 let a = if *group { x.1 } else { x.0 };
