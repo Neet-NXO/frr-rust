@@ -15,6 +15,19 @@ use std::os::unix::net::UnixStream;
 /// The Unix time in milliseconds when that of the network is 0.
 const WALL: i64 = 1_700_000_000_000;
 
+/// A router whose engine has been written, and says nothing but hello.
+struct Held {
+    node: usize,
+    written: Vec<u8>,
+    /// If it has read everything already.
+    next: Option<Engine>,
+    until: u64,
+    /// What it has not read yet.
+    packets: Vec<(u32, IpAddr, IpAddr, Vec<u8>)>,
+    links: Vec<InterfaceInfo>,
+    redist: Vec<RedistributedRoute>,
+}
+
 #[derive(PartialEq, Eq)]
 struct Flight {
     at: u64,
@@ -72,6 +85,9 @@ pub struct Net {
     pub sent: u64,
     /// Whether other engines take over again and again, as `handover.rs` wants it.
     pub replacing: bool,
+    /// Whether that takes seconds sometimes, or fails.
+    pub pausing: bool,
+    held: Option<Held>,
     choice: igp::timer::Rng,
 }
 
@@ -93,7 +109,7 @@ pub fn info(ifindex: u32, name: &str, addrs: &[&str]) -> InterfaceInfo {
 
 impl Net {
     pub fn new(v3: bool) -> Net {
-        Net { v3, now: 100_000_000, nodes: vec![], links: vec![], flights: BinaryHeap::new(), n: 0, rng: igp::timer::Rng::new(99), sent: 0, replacing: env!("CARGO_CRATE_NAME") == "handover", choice: igp::timer::Rng::new(7) }
+        Net { v3, now: 100_000_000, nodes: vec![], links: vec![], flights: BinaryHeap::new(), n: 0, rng: igp::timer::Rng::new(99), sent: 0, replacing: env!("CARGO_CRATE_NAME") == "handover", pausing: false, held: None, choice: igp::timer::Rng::new(7) }
     }
 
     pub fn router(&mut self, conf: &str) -> usize {
@@ -133,7 +149,10 @@ impl Net {
         let n = &mut self.nodes[i];
         n.links.insert(x.ifindex, x.clone());
         n.e.now = self.now;
-        n.e.set_link(x);
+        match &mut self.held {
+            Some(h) if h.node == i => h.links.push(x),
+            _ => n.e.set_link(x),
+        }
     }
 
     /// Connect interfaces, given as (router, name, address).
@@ -157,11 +176,16 @@ impl Net {
 
     pub fn redist(&mut self, i: usize, proto: Proto, p: &str, nh: Option<&str>) {
         let g = nh.map_or(NextHopGroup::new(vec![NextHop::blackhole()], false), |n| NextHopGroup::gateway(n.parse().unwrap()));
-        let r = RedistributedRoute { prefix: p.parse().unwrap(), proto, route: Some(RouteAttrs::new(g, 1)) };
-        self.nodes[i].e.redistributed(vec![r]);
+        self.redistribute(i, RedistributedRoute { prefix: p.parse().unwrap(), proto, route: Some(RouteAttrs::new(g, 1)) });
     }
     pub fn unredist(&mut self, i: usize, proto: Proto, p: &str) {
-        self.nodes[i].e.redistributed(vec![RedistributedRoute { prefix: p.parse().unwrap(), proto, route: None }]);
+        self.redistribute(i, RedistributedRoute { prefix: p.parse().unwrap(), proto, route: None });
+    }
+    fn redistribute(&mut self, i: usize, r: RedistributedRoute) {
+        match &mut self.held {
+            Some(h) if h.node == i => h.redist.push(r),
+            _ => self.nodes[i].e.redistributed(vec![r]),
+        }
     }
 
     /// The process ends and another takes its place after `away`. Routes stay.
@@ -197,25 +221,33 @@ impl Net {
         }
     }
 
-    /// Another engine takes the place of this one, as in an upgrade. Nobody may notice.
-    pub fn replace(&mut self, i: usize) {
+    /// All that can be done now, as it is before an engine is written.
+    pub fn settle(&mut self, i: usize) {
         while self.nodes[i].e.deadline().is_some_and(|d| d <= self.now) {
             self.nodes[i].e.tick(self.now);
             self.collect(i);
         }
-        let seed = self.choice.u32() as u64;
+        self.nodes[i].e.now = self.now;
+    }
+
+    /// An engine that knows what this one has written, and `more` of other protocols.
+    fn successor(&mut self, i: usize, written: &[u8], more: &[RedistributedRoute]) -> Engine {
+        let (n, seed) = (&self.nodes[i], self.choice.u32() as u64);
+        let mut redist: Vec<_> = n.e.redist.iter().flat_map(|(p, m)| m.iter().map(|(x, a)| RedistributedRoute { prefix: *p, proto: *x, route: Some(a.clone()) })).collect();
+        redist.extend_from_slice(more);
+        let around = Around { links: n.links.clone(), auto_rid: n.e.auto_rid, now: self.now, wall: WALL, seed, redist };
+        read(written).unwrap().engine(n.e.conf.clone(), around).unwrap()
+    }
+
+    /// Another engine takes the place of this one, as in an upgrade. Nobody may notice.
+    pub fn replace(&mut self, i: usize) {
+        self.settle(i);
+        let first = write(&self.nodes[i].e).unwrap();
+        let mut e = self.successor(i, &first, &[]);
         let n = &mut self.nodes[i];
-        n.e.now = self.now;
-        let old = &n.e;
-        let first = write(old).unwrap();
-        let around = Around {
-            links: n.links.clone(), auto_rid: old.auto_rid, now: self.now, wall: WALL, seed,
-            redist: old.redist.iter().flat_map(|(p, m)| m.iter().map(|(x, a)| RedistributedRoute { prefix: *p, proto: *x, route: Some(a.clone()) })).collect(),
-        };
-        let mut e = read(&first).unwrap().engine(old.conf.clone(), around).unwrap();
         // It calculates at once what the old one would have calculated soon. Our own links count
         // as they are, even if the LSA about them has to wait.
-        let settled = !old.timers.active(T::Spf) && old.pending.is_empty();
+        let settled = !n.e.timers.active(T::Spf) && n.e.pending.is_empty();
         let mut bfd: BTreeSet<IpAddr> = BTreeSet::new();
         for o in std::mem::take(&mut e.out) {
             match o {
@@ -230,11 +262,41 @@ impl Net {
             assert!(e.out.is_empty(), "r{}: {:?}", i + 1, e.out);
             compare(&first, &write(&e).unwrap());
         }
-        e.set_ted_wanted(old.ted_wanted);
-        n.e = e;
-        self.collect(i);
+        self.take_over(i, e);
         self.nodes[i].e.tick(self.now);
         self.collect(i);
+    }
+
+    fn take_over(&mut self, i: usize, mut e: Engine) {
+        e.set_ted_wanted(self.nodes[i].e.ted_wanted);
+        self.nodes[i].e = e;
+        self.collect(i);
+    }
+
+    /// The same, but it takes that long. In the meantime the old one only says hello.
+    pub fn hold(&mut self, i: usize, ms: u64) {
+        self.settle(i);
+        let written = write(&self.nodes[i].e).unwrap();
+        let next = (self.choice.u32() % 2 == 0).then(|| self.successor(i, &written, &[]));
+        self.held = Some(Held { node: i, written, next, until: self.now + ms, packets: vec![], links: vec![], redist: vec![] });
+    }
+
+    /// The new one goes on, or the old one after all.
+    pub fn go(&mut self, ok: bool) {
+        let mut h = self.held.take().unwrap();
+        let i = h.node;
+        if ok {
+            let e = h.next.take().unwrap_or_else(|| {
+                h.links.clear();
+                self.successor(i, &h.written, &std::mem::take(&mut h.redist))
+            });
+            self.take_over(i, e);
+        }
+        let e = &mut self.nodes[i].e;
+        e.now = self.now;
+        h.links.into_iter().for_each(|l| e.set_link(l));
+        e.redistributed(h.redist);
+        h.packets.iter().for_each(|(x, src, dst, p)| e.rx(*x, *src, *dst, p));
     }
 
     fn collect(&mut self, i: usize) {
@@ -320,6 +382,15 @@ impl Net {
         let end = self.now + ms;
         loop {
             for i in 0..self.nodes.len() {
+                if let Some(h) = self.held.as_ref().filter(|h| h.node == i) {
+                    if !self.pausing || h.until > self.now {
+                        self.nodes[i].e.greet(self.now);
+                        self.collect(i);
+                        continue;
+                    }
+                    let ok = self.choice.u32() % 2 == 0;
+                    self.go(ok);
+                }
                 if self.nodes[i].e.deadline().is_some_and(|d| d <= self.now) {
                     self.nodes[i].e.tick(self.now);
                 }
@@ -327,9 +398,18 @@ impl Net {
                 // Less often where it takes longer.
                 if self.replacing && self.choice.u32() as usize % self.nodes.len().pow(2) == 0 && !self.nodes[i].e.is_prepared() {
                     self.replace(i);
+                    if self.pausing && self.held.is_none() && self.choice.u32() % 100 == 0 {
+                        let ms = self.choice.u32() as u64 % 20_000;
+                        self.hold(i, ms);
+                    }
                 }
             }
-            let t = self.flights.peek().map(|f| f.at).into_iter().chain(self.nodes.iter().filter_map(|n| n.e.deadline())).min().unwrap_or(end + 1);
+            let held = self.held.as_ref().map(|h| (h.node, h.until));
+            let next = |(i, n): (usize, &Node)| match held {
+                Some((h, until)) if h == i => [n.e.next_hello().map(|x| x.1), self.pausing.then_some(until)].into_iter().flatten().min(),
+                _ => n.e.deadline(),
+            };
+            let t = self.flights.peek().map(|f| f.at).into_iter().chain(self.nodes.iter().enumerate().filter_map(next)).min().unwrap_or(end + 1);
             if t > end {
                 self.now = end;
                 return;
@@ -353,6 +433,10 @@ impl Net {
             let n = &mut self.nodes[i];
             let mine = n.links[&x].addrs.iter().any(|a| a.addr == f.dst);
             if if multicast { n.groups.contains(&(x, f.dst)) } else { mine } {
+                if let Some(h) = self.held.as_mut().filter(|h| h.node == i) {
+                    h.packets.push((x, f.src, f.dst, f.pkt.clone()));
+                    continue;
+                }
                 n.e.now = self.now;
                 n.e.rx(x, f.src, f.dst, &f.pkt);
                 self.collect(i);

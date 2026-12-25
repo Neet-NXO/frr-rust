@@ -113,7 +113,7 @@ impl Engine {
     }
 
     /// Only the hellos that are due, and nothing else.
-    pub(crate) fn greet(&mut self, now: Ms) {
+    pub fn greet(&mut self, now: Ms) {
         self.now = now;
         while let Some((i, _)) = self.next_hello().filter(|h| h.1 <= now) {
             self.timers.cancel(T::Hello(i));
@@ -121,7 +121,7 @@ impl Engine {
         }
     }
 
-    pub(crate) fn next_hello(&self) -> Option<(IfId, Ms)> {
+    pub fn next_hello(&self) -> Option<(IfId, Ms)> {
         self.timers.iter().find_map(|(t, at)| if let T::Hello(i) = t { Some((i, at)) } else { None })
     }
 

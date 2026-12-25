@@ -1,5 +1,5 @@
 //! Networks of simulated routers, both versions.
-mod common;
+pub mod common;
 use common::Net;
 use ospf::engine::{IfState, NbrState::*};
 use rib_api::Proto;
@@ -26,13 +26,13 @@ fn a(v3: bool, n: usize, i: usize) -> String {
 fn net(v3: bool, n: usize) -> String {
     if v3 { format!("2001:db8:{n:x}::/64") } else { format!("10.0.{n}.0/24") }
 }
-fn lo(v3: bool, i: usize) -> String {
+pub fn lo(v3: bool, i: usize) -> String {
     if v3 { format!("2001:db8:ffff::{i}/128") } else { format!("{i}.{i}.{i}.{i}/32") }
 }
 fn ip(s: &str) -> &str {
     s.split('/').next().unwrap()
 }
-fn both(f: impl Fn(bool)) {
+pub fn both(f: impl Fn(bool)) {
     for v3 in [false, true] {
         println!("version {}", if v3 { 3 } else { 2 });
         f(v3);
@@ -40,7 +40,7 @@ fn both(f: impl Fn(bool)) {
 }
 
 /// `r1 - r2 - ... `, each link of cost 10, loopbacks in the area of the left link.
-fn chain(v3: bool, routers: &[(&str, &[&str])]) -> Net {
+pub fn chain(v3: bool, routers: &[(&str, &[&str])]) -> Net {
     let mut n = Net::new(v3);
     for (i, (r, ifs)) in routers.iter().enumerate() {
         n.router(&conf(v3, r, ifs));
@@ -52,7 +52,7 @@ fn chain(v3: bool, routers: &[(&str, &[&str])]) -> Net {
     n
 }
 
-fn all_reach(n: &Net, v3: bool) {
+pub fn all_reach(n: &Net, v3: bool) {
     for i in 0..n.nodes.len() {
         for j in 0..n.nodes.len() {
             assert_eq!(n.deliver_to(i, ip(&lo(v3, j + 1))), BTreeSet::from([j]));
@@ -265,6 +265,60 @@ fn authentication() {
     }
 }
 
+/// They follow the clock, however much is said: another process that knows nothing of them is
+/// heard at once.
+#[test]
+fn sequence_numbers_of_packets() {
+    for (v3, extra) in [(false, "authentication message-digest;message-digest-key 3 md5 secret"), (true, "authentication key-id 5 hash-algo hmac-sha-1 key secret")] {
+        let i = ["lo:0".to_string(), format!("right:0:{extra};hello-interval 1"), format!("left:0:{extra};hello-interval 1")];
+        let i: Vec<&str> = i.iter().map(|s| s.as_str()).collect();
+        let mut n = chain(v3, &[("", &i), ("", &i), ("", &i)]);
+        let (mut last, mut count) = (0, 0);
+        for _ in 0..100_000 {
+            n.run(1);
+            let s = n.nodes[1].e.crypt_seq;
+            assert!(s >= last);
+            count += (s > last) as u32;
+            last = s;
+        }
+        assert_eq!(n.state(1).iter().filter(|x| x.1 == Full).count(), 2);
+        let unix = 1_700_000_000_000 + n.now;
+        assert!(last <= if v3 { unix * 1000 } else { unix / 1000 } && count > 50, "{last} {count}");
+        n.nodes[1].e = ospf::engine::Engine::new(v3, rib_api::VrfId::DEFAULT, n.now, 1_700_000_000_000, 5);
+        n.nodes[1].e.set_auto_rid(0x02020202);
+        n.nodes[1].fib.clear();
+        let c = n.nodes[1].conf.clone();
+        n.configure(1, &c);
+        for l in n.nodes[1].links.clone().into_values() {
+            n.set_info(1, l);
+        }
+        let changes = |n: &Net| n.nodes[0].e.ifs.values().flat_map(|f| f.nbrs.values().map(|x| x.changes)).sum::<u32>();
+        let before = changes(&n);
+        n.run(1100);
+        assert!(changes(&n) > before);
+    }
+}
+
+/// Routes that are the same go to the RIB again if they are to be used in another way.
+#[test]
+fn distance_and_number_of_ways() {
+    both(|v3| {
+        let mut n = chain(v3, &[("", &["lo:0", "right:0", "b:0"]), ("", &["lo:0", "left:0", "a:0"])]);
+        n.link(&[(0, "b", &a(v3, 2, 1)), (1, "a", &a(v3, 2, 2))]);
+        n.run(100_000);
+        let route = |n: &Net| {
+            let r = &n.nodes[0].fib[&lo(v3, 2).parse().unwrap()];
+            (r.distance, r.group.nexthops().len())
+        };
+        assert_eq!(route(&n), (110, 2));
+        for (line, want) in [("distance 77", (77, 2)), ("maximum-paths 1", (110, 1)), ("", (110, 2))] {
+            n.configure(0, &conf(v3, line, &["lo:0", "right:0", "b:0"]));
+            n.run(20_000);
+            assert_eq!(route(&n), want, "{line}");
+        }
+    });
+}
+
 #[test]
 fn non_broadcast() {
     // Unicast only, and a hub with spokes.
@@ -327,8 +381,21 @@ fn restart_with_old_lsas_about() {
 #[test]
 fn aging_and_refresh() {
     both(|v3| {
-        let mut n = chain(v3, &[("", &["lo:0", "right:0"]), ("", &["lo:0", "left:0"])]);
-        n.run(4 * 3600 * 1000);
+        let mut n = chain(v3, &[("", &["lo:0", "right:0"]), ("", &["lo:0", "left:0", "right:0"]), ("", &["lo:0", "left:0"])]);
+        // A new instance goes out at once, also if nothing else happens.
+        let seq = |n: &Net, i: usize| n.nodes[i].e.areas[&0].db.0.iter().filter(|(k, _)| k.adv == 0x01010101).map(|(_, l)| l.hdr().seq()).collect::<Vec<_>>();
+        let mut new = 0;
+        n.run(100_000);
+        for _ in 0..4 * 3600 * 10 {
+            let before = seq(&n, 0);
+            n.run(100);
+            if seq(&n, 0) != before {
+                n.run(5);
+                assert!(seq(&n, 0) == seq(&n, 1) && seq(&n, 0) == seq(&n, 2));
+                new += 1;
+            }
+        }
+        assert!(new > 7, "{new}");
         all_reach(&n, v3);
         n.check_sync();
         let age = n.nodes[1].e.areas[&0].db.0.values().map(|l| l.age(n.now)).max().unwrap();
@@ -363,10 +430,12 @@ fn sequence_wrap() {
 #[test]
 fn lossy_random_networks() {
     both(|v3| {
-        for seed in 1..40u64 {
+        // Fewer with other engines all the time, which takes longer.
+        for seed in 1..if Net::new(v3).replacing { 10 } else { 40u64 } {
             let mut r = igp::timer::Rng::new(seed);
             let count = 9;
             let mut n = Net::new(v3);
+            n.pausing = n.replacing;
             // Cost by interface number; everything in the backbone.
             let ifs: Vec<String> = (0..12).map(|i| format!("e{i}:0:cost {}{}", 1 + r.u32() % 20, if i % 2 == 0 { ";network point-to-point" } else { "" })).collect();
             let mut ifs: Vec<&str> = ifs.iter().map(|s| s.as_str()).collect();
