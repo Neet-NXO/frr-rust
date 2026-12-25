@@ -6,7 +6,7 @@ mod value;
 
 use bfd_api::Bfd;
 use rib_api::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -61,11 +61,17 @@ pub struct Handle(Arc<Router>);
 thread_local! {
     /// Those that the test of this thread deals with.
     static ROUTERS: RefCell<Vec<Weak<Router>>> = const { RefCell::new(vec![]) };
+    static STAY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// No more of that in this test until further notice.
+pub fn stay(on: bool) {
+    STAY.set(on);
 }
 
 /// Replace all of them, if there is to be any of that.
 pub fn replace_all() {
-    if handing_over() {
+    if handing_over() && !STAY.get() {
         let all: Vec<_> = ROUTERS.with_borrow(|r| r.iter().filter_map(Weak::upgrade).collect());
         all.iter().for_each(|r| r.replace_now());
     }
@@ -224,7 +230,7 @@ impl Router {
     }
 
     fn successor(&self, n: &Now) -> zebra::Zebra {
-        let z = within(&self.ns, || zebra::Zebra::start(Options { config: None, wait: true, successor: true, ..self.opt.clone() })).unwrap();
+        let z = within(&self.ns, || zebra::Zebra::start(Options { wait: true, successor: true, ..self.opt.clone() })).unwrap();
         let h = z.handle();
         if n.bfd.is_some() {
             h.set_bfd(n.bfd.clone());

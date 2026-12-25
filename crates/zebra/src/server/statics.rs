@@ -33,6 +33,14 @@ impl Watched {
     pub fn next(&self) -> Option<Instant> {
         self.sessions.values().filter_map(|s| s.until).min()
     }
+
+    /// Ask for all of them, when the service does not know us yet.
+    fn register(&self) {
+        let Some(c) = &self.client else { return };
+        for (k, s) in &self.sessions {
+            let _ = c.register(*k, s.params.clone());
+        }
+    }
 }
 
 // Another process can get it as it is: see `server::handover`.
@@ -192,36 +200,31 @@ impl Server {
         self.statics.bfd.client = s.and_then(|s| s.connect("static", Box::new(move |e| {
                 let _ = h.send(Cmd::BfdEvent(e));
             })).ok());
-        self.register_sessions();
-    }
-
-    /// All that there are, with a service that does not know us.
-    fn register_sessions(&mut self) {
         let b = &mut self.statics.bfd;
-        if let Some(c) = &b.client {
-            for (k, s) in &mut b.sessions {
-                s.until = s.usable.then(|| now() + BFD_HOLD);
-                let _ = c.register(*k, s.params.clone());
-            }
+        if b.client.is_some() {
+            b.sessions.values_mut().for_each(|s| s.until = s.usable.then(|| now() + BFD_HOLD));
         }
+        b.register();
     }
 
-    /// Those of the process before stay registered until it ends.
+    /// The sessions of the process before are there until it ends.
     pub(super) fn adopt_statics(&mut self, mut s: Statics) {
         s.bfd.client = self.statics.bfd.client.take();
         self.statics = s;
-        self.register_sessions();
+        self.statics.bfd.register();
     }
 
     pub(super) fn on_bfd(&mut self, e: BfdEvent) {
         let Some(s) = self.statics.bfd.sessions.get_mut(&e.key) else { return };
-        s.state = e.state;
+        let known = std::mem::replace(&mut s.state, e.state);
+        let first = e.previous == e.state; // It answers a registration.
         match e.state {
             SessionState::Up => (s.usable, s.until) = (true, None),
             // Somebody has switched the session off. The gateway may be well.
             SessionState::AdminDown => {}
-            // On again: give it time to come up.
-            _ if s.usable && e.previous == SessionState::AdminDown => s.until = s.until.or(Some(now() + BFD_HOLD)),
+            _ if first && known == e.state => {}
+            // On again, or new to the service: give it time to come up.
+            _ if s.usable && (first || e.previous == SessionState::AdminDown) => s.until = s.until.or(Some(now() + BFD_HOLD)),
             _ if e.previous != SessionState::Up && s.until.is_some() => {}
             _ => (s.usable, s.until) = (false, None),
         }

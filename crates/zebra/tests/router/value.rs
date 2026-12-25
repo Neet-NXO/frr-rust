@@ -131,6 +131,21 @@ impl Value {
     }
 }
 
+/// The single ones of a record of them, as their order may change.
+fn routes(record: &Value) -> Vec<Value> {
+    let Map(m) = record else { panic!("{record:?}") };
+    let field = |n: &str| &m.iter().find(|(k, _)| *k == Str(n.into())).unwrap().1;
+    let Bytes(b) = field("routes") else { panic!("{record:?}") };
+    let (mut v, mut at) = (vec![], &b[..]);
+    while let [_, len, ..] = at {
+        let head = 2 + len.div_ceil(8) as usize;
+        let n = head + 2 + 4 * u16::from_le_bytes([at[head], at[head + 1]]) as usize;
+        v.push(List(vec![field("vrf").clone(), field("ipv6").clone(), Bytes(at[..n].into())]));
+        at = &at[n..];
+    }
+    v
+}
+
 /// Everything that has been written.
 #[derive(Clone)]
 pub struct Written(Arc<Vec<(Record, Value)>>);
@@ -172,6 +187,7 @@ impl Written {
         for (r, v) in self.0.iter().filter(|(r, _)| !["connection", "output"].contains(&r.kind())) {
             let List(all) = m.entry(r.kind()).or_insert(List(vec![])) else { unreachable!() };
             match v {
+                v if r.kind() == "routes" => all.extend(routes(v)),
                 List(v) => all.extend(v.iter().cloned()),
                 v => all.push(v.clone()),
             }

@@ -80,7 +80,7 @@ pub(super) struct Pbr {
 impl Pbr {
     /// Not everything is as it should be yet.
     pub fn is_busy(&self) -> bool {
-        self.unfinished || self.stale || self.check
+        self.unfinished || self.stale
     }
 }
 

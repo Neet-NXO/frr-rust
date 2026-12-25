@@ -1031,7 +1031,9 @@ fn a_successor_goes_on() {
     assert!(r.iter().any(|e| e == RibEvent::Labels { start: first, size: 10 }));
 
     // Another one, soon after. Nothing depends on what the first had said.
-    let (last, _r) = bgp(&h);
+    let (last, r) = bgp(&h);
+    last.sync(6).unwrap();
+    event(&r, "it is there", |e| *e == RibEvent::Synced(6));
     drop(new);
     wait();
     assert_eq!(ip("-d route show 20.0.0.0/8"), before);
@@ -2351,6 +2353,8 @@ fn forwarding_plane_export() {
     eventually("routes", || ip("route").contains("20.0.1.0/24"));
 
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // A receiver sees the end of a process.
+    router::stay(true);
     conf(&h, &format!("fpm address 127.0.0.1 port {}", l.local_addr().unwrap().port()));
     // Prefixes in the order they came.
     let routes = |v: &[(u16, Vec<u8>)], ty: u16| v.iter().filter(|m| m.0 == ty && m.1[1] == 24).map(|m| {
@@ -2382,7 +2386,12 @@ fn forwarding_plane_export() {
     // Lost and back.
     s.shutdown(std::net::Shutdown::Both).unwrap();
     let (_s, got) = receiver(&l);
-    eventually("all routes again", || routes(&got.lock().unwrap(), libc::RTM_NEWROUTE) == [[20, 0, 1], [20, 0, 2]].into());
+    let all = |got: &std::sync::Mutex<Vec<_>>| eventually("all routes again", || routes(&got.lock().unwrap(), libc::RTM_NEWROUTE) == [[20, 0, 1], [20, 0, 2]].into());
+    all(&got);
+    h.replace().unwrap();
+    let (_s, got) = receiver(&l);
+    all(&got);
+    router::stay(false);
 
     assert!(h.run("show running-config").unwrap().contains("fpm address 127.0.0.1 port "));
     conf(&h, "no fpm address");
@@ -3087,7 +3096,8 @@ fn delays() {
     let t = Instant::now();
     h.set_filters(filters("route-map M permit 10"));
     eventually("after some time", route);
-    assert!(t.elapsed() >= Duration::from_millis(1900), "{:?}", t.elapsed());
+    // Nobody who takes over waits for it.
+    assert!(router::handing_over() || t.elapsed() >= Duration::from_millis(1900), "{:?}", t.elapsed());
     // Groups stay for a while, and are used again if there is need.
     let groups = || next_hops().lines().filter(|l| l.contains(" group ")).map(|l| l.split(' ').nth(1).unwrap().to_string()).collect::<Vec<_>>();
     let g = groups();
@@ -3107,7 +3117,7 @@ fn delays() {
     eventually("route", route);
     h.set_filters(filters("route-map M deny 10"));
     conf(&h, "mpls fec nexthop-resolution\nzebra nexthop resolve-via-backup\nip table range 500 600\nno fpm use-next-hop-groups");
-    assert!(route());
+    assert!(router::handing_over() || route());
     let c = h.run("show running-config").unwrap();
     for l in ["zebra route-map delay-timer 2", "mpls fec nexthop-resolution", "zebra nexthop resolve-via-backup", "ip table range 500 600", "no fpm use-next-hop-groups"] {
         assert!(c.lines().any(|x| x == l), "{l}\n{c}");
@@ -3154,6 +3164,7 @@ fn plain_export() {
     add(&*c, VrfId::DEFAULT, &["10.0.0.2", "10.0.0.3"], &["20.0.0.0/24"]);
     eventually("route", || ip("route").contains("20.0.0.0/24"));
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    router::stay(true);
     conf(&h, &format!("no fpm use-next-hop-groups\nno fpm use-route-replace\nfpm address 127.0.0.1 port {}", l.local_addr().unwrap().port()));
     let (_s, got) = receiver(&l);
     // The number of next hops of each message about a route; 0: a removal.

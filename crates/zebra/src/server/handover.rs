@@ -49,6 +49,10 @@ struct General {
     label_room: u32,
     #[serde(default)]
     no_mpls: bool,
+    /// What the kernel can do.
+    kernel: Caps,
+    /// As it is now. It follows the system, so ours may be older.
+    configuration: String,
     /// Whether routes of others have to be looked at.
     foreign_audit: bool,
     #[serde(with = "time")]
@@ -235,6 +239,7 @@ impl Server {
             _ if self.net_dirty || self.ifs.values().any(moving) || !self.vrf_gone.is_empty() || self.rib.is_dying() => Some("interfaces are changing"),
             _ if self.filters_dirty || self.filters.pending() || self.mlag_filters_pending() || self.rules.locked() => Some("packet filters are being written"),
             _ if self.pbr.is_busy() => Some("rules for policy routing are being written"),
+            _ if self.objects_left || self.uses_objects() != self.rib.caps().objects => Some("all routes are being written in another way"),
             _ if self.tuning.next().is_some() => Some("route maps are about to change"),
             _ if export && (self.in_flight > 0 || !self.rib.is_written()) => Some("routes are being written"),
             _ => None,
@@ -256,7 +261,8 @@ impl Server {
             let Some(l) = &self.leave else { return true };
             let export = l.to.is_some();
             if let Some(why) = self.unfinished(export) {
-                if l.end <= now() {
+                // A restart may take minutes to its end.
+                if l.end <= now() || self.restart.is_some() || self.rules.has_old() {
                     self.leave.take().into_iter().for_each(|l| drop(l.tell.send(Err(why.into()))));
                     self.resume_ra();
                 }
@@ -323,7 +329,8 @@ impl Server {
         let (Some(loaded), Some(open)) = (self.rules.loaded, self.rules.open) else { return Err(invalid("without a configuration")) };
         out.put_with("sockets", &(), &[self.mon.as_fd(), self.dp_fd.as_fd()])?;
         out.put("general", &General {
-            next_client: self.handle.next_client.load(Ordering::Relaxed), pool: self.pool.clone(), written: self.written, label_room: self.label_room, no_mpls: self.no_mpls,
+            next_client: self.handle.next_client.load(Ordering::Relaxed), pool: self.pool.clone(), written: self.written, label_room: self.label_room, no_mpls: self.no_mpls, kernel: self.kernel,
+            configuration: self.conf.render(),
             foreign_audit: self.foreign_audit_at.is_some(), loaded, all_loaded: self.rules.all_loaded, open,
             filters: self.filters.last().into(), mlag_filters: self.mlag.filters.last().into(),
         })?;
@@ -412,6 +419,7 @@ impl Server {
             Ok(())
         }
         let mut connections: Vec<Connection> = vec![];
+        (self.net, self.ifs) = Default::default();
         let (mut sockets, mut general, mut statics) = (None, None, None);
         while let Some(mut r) = from.next()? {
             if self.rib.adopt(&r)? || self.ra.adopt(&mut r)? {
@@ -475,6 +483,15 @@ impl Server {
         if !connections.iter().filter_map(|c| c.client).all(|c| self.clients.contains_key(&c)) {
             return Err(invalid("a connection of an unknown client"));
         }
+        if self.conf.render() != g.configuration {
+            self.conf = Config::default();
+            let ifs = std::mem::take(&mut self.ifs);
+            let mut s = Sections::default();
+            for l in g.configuration.lines().filter_map(|l| s.command(l)) {
+                self.configure(&l).map_err(|e| invalid(&format!("configuration: {l}: {e}")))?;
+            }
+            self.ifs = ifs;
+        }
         self.rib.adopted()?;
         self.old_range = 1 - self.rib.range();
         self.rib.adopt_maps(self.route_maps());
@@ -482,7 +499,7 @@ impl Server {
         self.mon = NlSock::from_fd(mon)?;
         self.start_dplane(NlSock::from_fd(dp)?)?;
         self.handle.next_client.fetch_max(g.next_client, Ordering::Relaxed);
-        (self.pool, self.written, self.label_room, self.no_mpls) = (g.pool, g.written, g.label_room, g.no_mpls);
+        (self.pool, self.written, self.label_room, self.no_mpls, self.kernel) = (g.pool, g.written, g.label_room, g.no_mpls, g.kernel);
         self.foreign_audit_at = g.foreign_audit.then(now);
         (self.rules.loaded, self.rules.all_loaded, self.rules.open, self.rules.asked) = (Some(g.loaded), g.all_loaded, Some(g.open), true);
         self.filters.adopt(g.filters);
