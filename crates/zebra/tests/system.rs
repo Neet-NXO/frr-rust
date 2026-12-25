@@ -1835,13 +1835,17 @@ fn two_ways() -> (Ns, Ns, Ns, Zebra, Handle) {
 /// Packets to `dst` do not get to `to`.
 #[track_caller]
 fn blocked(to: &Ns, dst: &'static str) {
+    assert!(!arrives(to, dst), "{dst} was reached");
+}
+
+fn arrives(to: &Ns, dst: &'static str) -> bool {
     let tx = udp("10.1.0.2:0", None);
     let rx = to.run(move || udp(dst, None));
     rx.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
     for _ in 0..5 {
         let _ = tx.send_to(b"hello", dst);
     }
-    assert!(rx.recv_from(&mut [0; 16]).is_err(), "{dst} was reached");
+    rx.recv_from(&mut [0; 16]).is_ok()
 }
 
 #[test]
@@ -2132,17 +2136,21 @@ fn rules_come_before_routes() {
 /// A change of the rules leaves no gap between the old ones and the new ones.
 #[test]
 fn policy_routing_changes_at_once() {
+    use module_api::kernel::Feature::{Filters, RulePorts};
     if !isolate() || !have_nft() {
         return;
     }
     let (_r, g1, _g2, _z, h) = two_ways();
     // With and without a packet filter.
-    for more in ["", " set dscp ef\n"] {
+    for (more, needs) in [("", RulePorts), (" set dscp ef\n", Filters)] {
+        if !can(needs) {
+            continue;
+        }
         let rule = |seq| format!("pbr-map M seq {seq}\n match dst-port 5001\n match ip-protocol udp\n set nexthop blackhole\n{more}");
         conf(&h, &(rule(5) + "interface p1\n pbr-policy M"));
         eventually("rule", || h.run("show pbr map").unwrap().contains("installed for: p1"));
-        std::thread::sleep(Duration::from_millis(300));
-        blocked(&g1, "99.0.0.1:5001");
+        // The filter takes a little longer.
+        eventually("no way", || !arrives(&g1, "99.0.0.1:5001"));
         never_reaches(&g1, "99.0.0.1:5001", || for i in 0..10 {
             let mut s = zebra::config::Sections::default();
             let all = format!("no pbr-map M seq {}\n{}", 5 + i, rule(6 + i)).lines().filter_map(|l| s.command(l)).collect();
