@@ -3,11 +3,14 @@
 //! pointer to a private copy.
 
 use crate::blob::Blob;
-use crate::wire::{aspath, attr::Attrs};
+use crate::columns::{Column, Strings};
+use crate::wire::{aspath, attr::Attrs, attr::Extra};
 use hashbrown::HashTable;
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub type AttrId = u32;
 
@@ -38,7 +41,23 @@ pub struct Entry {
     raw: AttrId,
 }
 
+fn mixed(hash: u64, raw: AttrId) -> u32 {
+    (hash ^ hash >> 32) as u32 ^ raw.wrapping_mul(0x9e37_79b9)
+}
+
 impl Entry {
+    fn new(attrs: Attrs, hash: u64, raw: AttrId) -> Entry {
+        Entry {
+            neighbor_as: aspath::neighbor_as(&attrs.as_path),
+            path_len: aspath::length(&attrs.as_path).min(u16::MAX as u32) as u16,
+            attrs,
+            refs: AtomicU32::new(1),
+            hash: mixed(hash, raw),
+            nh: NO_NH,
+            raw,
+        }
+    }
+
     /// How many hold this set.
     pub fn uses(&self) -> u32 {
         self.refs.load(std::sync::atomic::Ordering::Relaxed)
@@ -55,6 +74,63 @@ pub struct AttrStore {
 
 pub const NO_NH: u32 = u32::MAX;
 
+/// Many attribute sets for another process.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sets {
+    id: Column,
+    flags: Column,
+    origin: Column,
+    scope: Column,
+    /// The version of IP, then 16 octets.
+    nexthop: Column,
+    med: Column,
+    local_pref: Column,
+    weight: Column,
+    label: Column,
+    as_path: Strings,
+    comm: Strings,
+    ecomm: Strings,
+    lcomm: Strings,
+    nh: Column,
+    raw: Column,
+    /// By id.
+    extra: Vec<(AttrId, Extra)>,
+}
+
+impl Sets {
+    fn put(&mut self, id: AttrId, e: &Entry) {
+        let a = &e.attrs;
+        self.id.u32(id);
+        self.flags.put([a.flags]);
+        self.origin.put([a.origin]);
+        self.scope.u16(a.scope);
+        let mut n = [0; 17];
+        match a.nexthop {
+            IpAddr::V4(a) => {
+                n[0] = 4;
+                n[1..5].copy_from_slice(&a.octets());
+            }
+            IpAddr::V6(a) => {
+                n[0] = 6;
+                n[1..].copy_from_slice(&a.octets());
+            }
+        }
+        self.nexthop.put(n);
+        self.med.u32(a.med);
+        self.local_pref.u32(a.local_pref);
+        self.weight.u32(a.weight);
+        self.label.u32(a.label);
+        self.as_path.put(&a.as_path);
+        self.comm.put(&a.comm);
+        self.ecomm.put(&a.ecomm);
+        self.lcomm.put(&a.lcomm);
+        self.nh.u32(e.nh);
+        self.raw.u32(e.raw);
+        self.extra.extend(a.extra.as_ref().map(|x| (id, (**x).clone())));
+    }
+}
+
 // hashbrown takes the group index from the low bits and the tag from the top
 // 7 bits, so a 32-bit hash has to be spread out again.
 fn spread(h: u32) -> u64 {
@@ -67,6 +143,94 @@ impl AttrStore {
         AttrStore { entries: vec![None], ..Default::default() }
     }
 
+    /// What there is, for another process that uses the same ids: about `n` sets.
+    pub fn export(&self, n: usize) -> impl Iterator<Item = Sets> + '_ {
+        self.entries.chunks(n).enumerate().map(move |(k, part)| {
+            let mut s = Sets::default();
+            for (i, e) in part.iter().enumerate().filter_map(|(i, e)| Some((k * n + i, e.as_ref()?))) {
+                s.put(i as u32, e);
+            }
+            s
+        })
+    }
+
+    /// Take over what [`AttrStore::export`] has written. Nobody has a reference yet but those
+    /// that are made of another one. In the end comes [`AttrStore::restored`].
+    pub fn restore(&mut self, s: Sets) -> Result<(), &'static str> {
+        let mut text = [&s.as_path, &s.comm, &s.ecomm, &s.lcomm].map(|t| t.iter());
+        let mut extra = s.extra.into_iter().peekable();
+        for (i, id) in s.id.u32s().enumerate() {
+            let mut a = Attrs {
+                flags: s.flags.at::<1>(i)[0],
+                origin: s.origin.at::<1>(i)[0],
+                scope: s.scope.u16_at(i),
+                nexthop: match s.nexthop.at::<17>(i) {
+                    [4, a, b, c, d, ..] => IpAddr::from([a, b, c, d]),
+                    [_, a @ ..] => IpAddr::from(a),
+                },
+                med: s.med.u32_at(i),
+                local_pref: s.local_pref.u32_at(i),
+                weight: s.weight.u32_at(i),
+                label: s.label.u32_at(i),
+                extra: extra.next_if(|x| x.0 == id).map(|x| Arc::new(x.1)),
+                ..Default::default()
+            };
+            for (to, from) in [&mut a.as_path, &mut a.comm, &mut a.ecomm, &mut a.lcomm].into_iter().zip(&mut text) {
+                *to = Blob::new(from.next().ok_or("attributes are missing")?);
+            }
+            self.share(&mut a);
+            let hash = hash_of(&a);
+            let e = Entry { nh: s.nh.u32_at(i), refs: AtomicU32::new(0), ..Entry::new(a, hash, s.raw.u32_at(i)) };
+            let i = id as usize;
+            if self.entries.len() <= i {
+                self.entries.resize_with(i + 1, || None);
+            }
+            if id == 0 || self.entries[i].replace(e).is_some() {
+                return Err("a set of attributes comes twice");
+            }
+        }
+        Ok(())
+    }
+
+    /// All have been restored.
+    pub fn restored(&mut self) -> Result<(), &'static str> {
+        self.free = (1..self.entries.len() as u32).rev().filter(|i| self.entries[*i as usize].is_none()).collect();
+        let entries = &self.entries;
+        let hash = |i: &u32| spread(entries[*i as usize].as_ref().expect("live attribute id").hash);
+        self.table.reserve(entries.len(), hash);
+        for (i, e) in entries.iter().enumerate().filter_map(|(i, e)| Some((i as u32, e.as_ref()?))) {
+            if e.raw != 0 {
+                let raw = entries.get(e.raw as usize).and_then(|e| e.as_ref()).ok_or("attributes are missing")?;
+                raw.refs.fetch_add(1, Relaxed);
+            }
+            self.table.insert_unique(hash(&i), i, hash);
+        }
+        Ok(())
+    }
+
+    pub fn refs(&self, id: AttrId) -> u32 {
+        self.find(id).map_or(0, |e| e.refs.load(Relaxed))
+    }
+
+    /// Those with this id, if there are any.
+    pub fn find(&self, id: AttrId) -> Option<&Entry> {
+        self.entries.get(id as usize)?.as_ref()
+    }
+
+    /// Use the AS path that others have already.
+    fn share(&mut self, a: &mut Attrs) {
+        if a.as_path.is_empty() {
+            return;
+        }
+        let ph = hash_of(&*a.as_path);
+        match self.paths.find(ph, |b| *b == a.as_path) {
+            Some(b) => a.as_path = b.clone(),
+            None => {
+                self.paths.insert_unique(ph, a.as_path.clone(), |b| hash_of(&**b));
+            }
+        }
+    }
+
     /// Intern `a`. The returned id carries one reference.
     pub fn intern(&mut self, a: Attrs, hash: u64) -> AttrId {
         self.intern_from(a, hash, 0)
@@ -74,7 +238,7 @@ impl AttrStore {
 
     /// The same for what policy has made of the set `raw`, which is kept as long.
     pub fn intern_from(&mut self, mut a: Attrs, hash: u64, raw: AttrId) -> AttrId {
-        let h = (hash ^ hash >> 32) as u32 ^ raw.wrapping_mul(0x9e37_79b9);
+        let h = mixed(hash, raw);
         let entries = &self.entries;
         if let Some(&id) = self.table.find(spread(h), |&i| {
             let e = entries[i as usize].as_ref().unwrap();
@@ -83,24 +247,8 @@ impl AttrStore {
             self.retain(id, 1);
             return id;
         }
-        if !a.as_path.is_empty() {
-            let ph = hash_of(&*a.as_path);
-            match self.paths.find(ph, |b| *b == a.as_path) {
-                Some(b) => a.as_path = b.clone(),
-                None => {
-                    self.paths.insert_unique(ph, a.as_path.clone(), |b| hash_of(&**b));
-                }
-            }
-        }
-        let e = Entry {
-            neighbor_as: aspath::neighbor_as(&a.as_path),
-            path_len: aspath::length(&a.as_path).min(u16::MAX as u32) as u16,
-            attrs: a,
-            refs: AtomicU32::new(1),
-            hash: h,
-            nh: NO_NH,
-            raw,
-        };
+        self.share(&mut a);
+        let e = Entry::new(a, hash, raw);
         if raw != 0 {
             self.retain(raw, 1);
         }

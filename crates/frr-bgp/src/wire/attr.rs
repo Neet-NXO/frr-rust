@@ -2,6 +2,7 @@
 
 use super::{aspath, nlri::Family, Notification, Rd};
 use crate::blob::Blob;
+use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -57,7 +58,7 @@ pub const C_LOCAL_AS: u32 = 0xffffff03;
 pub const C_NO_PEER: u32 = 0xffffff04;
 
 /// Way to a destination in another router's VRF through VXLAN.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub struct Overlay {
     pub vni: u32,
     pub router_mac: [u8; 6],
@@ -65,8 +66,9 @@ pub struct Overlay {
     pub esi: [u8; 10],
 }
 
-/// Rarely used attributes, out of line.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+/// Rarely used attributes, out of line. Its fields are a format: see `engine::handover`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Extra {
     pub aggregator: Option<(u32, [u8; 4])>,
     pub originator: Option<[u8; 4]>,

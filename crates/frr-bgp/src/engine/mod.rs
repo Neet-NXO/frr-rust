@@ -10,6 +10,7 @@ pub mod evpn;
 pub mod flow;
 mod gate;
 pub mod export;
+mod handover;
 mod import;
 mod labels;
 mod local;
@@ -44,12 +45,15 @@ use crate::wire::{
 use crate::debug::{self, dbg_log, dbg_peer};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use export::Group;
+use serde::{Deserialize, Serialize};
 use rib_api::{NextHop, NextHopGroup, RibClient, RibEvent, RouteAttrs, RouteBatch, VrfId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+pub use handover::{Live, Resting, Step, Told};
 
 pub type PeerId = u16;
 /// Paths originated here.
@@ -140,10 +144,9 @@ pub struct Stats {
     pub rejects: [AtomicU32; REJECTS],
 }
 
-/// Seconds since the first call, from 1: 0 stands for never.
+/// Seconds since the system started, the same in all processes. From 1: 0 stands for never.
 pub fn clock() -> u32 {
-    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
-    START.elapsed().as_secs() as u32 + 1
+    module_api::handover::time::to_duration(Instant::now()).as_secs() as u32 + 1
 }
 
 impl Stats {
@@ -208,6 +211,12 @@ pub enum Event {
     Mib { oid: Vec<u32>, next: bool, reply: Sender<Option<(Vec<u32>, module_api::snmp::Value)>> },
     /// `back`: this process or another one goes on soon, and packets are forwarded meanwhile.
     Stop { back: bool },
+    /// Stop where we are and write everything for another process, which has the answer.
+    Export { to: module_api::handover::Out, reply: Sender<Result<(), String>> },
+    /// It does not go on.
+    Resume,
+    /// It goes on: end, but let nobody notice. `done` is dropped when that is so.
+    Release { done: Sender<()> },
 }
 
 #[derive(Debug, Clone)]
@@ -227,7 +236,13 @@ pub enum Ctl {
     Listen { vrf: Option<String>, on: bool },
     /// Use these RPKI cache servers in a VRF from now on. `run` is part of
     /// their updates.
-    Rpki { run: u32, conf: crate::rpki::Rpki },
+    Rpki { run: u32, conf: crate::rpki::Rpki, before: Vec<crate::rpki::Before> },
+    /// Go on with the session of another process.
+    Adopt(Box<Live>),
+    /// Use its listening sockets. `default`: also for connections in no VRF.
+    Listeners { all: Vec<(Option<String>, std::os::fd::OwnedFd)>, default: bool },
+    /// All sessions and listeners do this.
+    Rest(Step),
     /// Keep connections to these monitoring collectors, or end them.
     Bmp { run: u32, conf: Option<(Arc<crate::bmp::Targets>, crate::bmp::StatusList)> },
 }
@@ -259,7 +274,7 @@ pub struct SessionConf {
     pub tcp_keepalive: Option<(u16, u16, u8)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Serialize, Deserialize)]
 pub enum PeerKind {
     Ibgp,
     Confed,
@@ -389,12 +404,14 @@ impl Peer {
     }
 }
 
-/// Next hop tracking entry.
+/// Next hop tracking entry. Its fields are a format: see `handover`.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Nh {
     inst: u16,
     addr: IpAddr,
     /// Through the segment routing policy with this color, 0: none.
     color: u32,
+    #[serde(skip)]
     refs: u32,
     pub ok: bool,
     pub connected: bool,
@@ -408,11 +425,12 @@ pub struct Nh {
     resolved: Option<rib_api::Prefix>,
     gates: Vec<(Option<IpAddr>, u32)>,
     /// Last change.
+    #[serde(with = "handover::time")]
     at: Instant,
 }
 
-/// Flap history of a path.
-#[derive(Clone, Copy)]
+/// Flap history of a path. Its fields are a format: see `handover`.
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Flap {
     penalty: f32,
     /// When `penalty` was computed, and the first flap.
@@ -477,6 +495,25 @@ impl FibSets {
     fn retain(&mut self, i: u32) {
         self.list[i as usize].1 += 1;
     }
+    /// From another process. Then all users are counted, and in the end comes `restored`.
+    fn restore(&mut self, i: u32, a: Fib) -> Result<(), &'static str> {
+        let i = i as usize;
+        if self.list.len() <= i {
+            self.list.resize(i + 1, (None, 0));
+        }
+        self.map.insert(a.clone(), i as u32);
+        if i == 0 || self.list[i].0.replace(a).is_some() { Err("a set of next hops comes twice") } else { Ok(()) }
+    }
+    fn count(&mut self, i: u32) -> Result<(), &'static str> {
+        let e = if i == 0 { return Ok(()) } else { self.list.get_mut(i as usize).filter(|e| e.0.is_some()).ok_or("next hops of a route are missing")? };
+        e.1 += 1;
+        Ok(())
+    }
+    /// Whether all are in use.
+    fn restored(&mut self) -> bool {
+        self.free = (1..self.list.len() as u32).rev().filter(|i| self.list[*i as usize].0.is_none()).collect();
+        self.list.iter().all(|e| e.0.is_none() == (e.1 == 0))
+    }
     fn release(&mut self, i: u32) {
         let e = &mut self.list[i as usize];
         e.1 -= 1;
@@ -511,29 +548,40 @@ pub struct Tab {
     pub version: u64,
 }
 
+/// Its fields are a format: see `handover`.
+#[derive(Serialize, Deserialize)]
 pub struct Inst {
+    #[serde(skip, default = "handover::nobody")]
     pub conf: Instance,
     pub vrf: VrfId,
     pub vrf_ready: bool,
     pub router_id: Ipv4Addr,
+    #[serde(skip)]
     pub tabs: [Option<Box<Tab>>; NFAM],
     /// Routes offered by the RIB for redistribution and import checks.
     /// (protocol, metric, gateway, distance)
+    #[serde(with = "handover::map")]
     rib_routes: HashMap<Prefix, (rib_api::Proto, u32, Option<IpAddr>, u8)>,
     /// Local routes present in the tables: (family, prefix, pseudo path id).
+    #[serde(with = "handover::set")]
     local: HashSet<(Family, Prefix, u32)>,
     /// Advertise nothing before this time (restarting speaker, update-delay).
+    #[serde(with = "handover::maybe_time")]
     hold_until: Option<Instant>,
     /// Same, counted from the first session (`advertisement-delay`).
+    #[serde(with = "handover::maybe_time")]
     adv_until: Option<Instant>,
     /// Advertise the start-up MED before this time.
+    #[serde(with = "handover::maybe_time")]
     max_med_until: Option<Instant>,
     /// When this instance was created, and whether a session ever came up.
+    #[serde(with = "handover::time")]
     since: Instant,
     started: bool,
     /// Some route had a link bandwidth.
     saw_bandwidth: bool,
     /// Installed routes, advertised after `fib_delay`.
+    #[serde(with = "handover::queue")]
     fib_wait: std::collections::VecDeque<(Instant, Family, VrfId, Vec<Prefix>)>,
     /// By which the RIB knows packets for this VRF: IPv4 and IPv6 routes.
     vpn_label: [Option<vpn::VrfLabel>; 2],
@@ -576,6 +624,8 @@ pub struct Engine {
     rules_moved: bool,
     hostname: String,
     stopping: bool,
+    /// Another process has everything.
+    released: bool,
     vpn: vpn::VpnState,
     srv6: srv6::State,
     pub evpn: evpn::State,
@@ -588,8 +638,13 @@ pub struct Engine {
     rejoin: rejoin::Rejoin,
     left: rejoin::Left,
     gate: gate::Gate,
+    /// The last answer of the RIB to [`RibClient::sync`].
+    synced: u64,
+    /// BFD sessions that another process knew to be up.
+    bfd_known: BTreeSet<bfd_api::SessionKey>,
     /// Packets were forwarded all the time since an earlier process of BGP.
     pub kept_forwarding: bool,
+    tx_ids: export::TxIds,
     spawn: Spawn,
 }
 
@@ -648,6 +703,7 @@ impl Engine {
             rules_moved: false,
             hostname: String::new(),
             stopping: false,
+            released: false,
             labels: Default::default(),
             vpn: Default::default(),
             srv6: Default::default(),
@@ -659,7 +715,10 @@ impl Engine {
             rejoin: Default::default(),
             left: Default::default(),
             gate: gate::Gate::new(true),
+            synced: 0,
+            bfd_known: BTreeSet::new(),
             kept_forwarding: false,
+            tx_ids: Default::default(),
             spawn: spawn.clone(),
         };
         (e, Handle { tx, ctl: ctl_rx })
@@ -684,7 +743,7 @@ impl Engine {
                 Ok(ev) => {
                     self.handle(ev);
                     n = 1;
-                    while n < LOOP_BATCH {
+                    while n < LOOP_BATCH && !self.released {
                         match self.rx.try_recv() {
                             Ok(ev) => self.handle(ev),
                             Err(_) => break,
@@ -694,6 +753,9 @@ impl Engine {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
+            }
+            if self.released {
+                return;
             }
             // Decide when idle; under load only every coalesce interval, which
             // lets several neighbours' copies of a route arrive first.
@@ -771,6 +833,9 @@ impl Engine {
                 }
             }
             Event::Stop { back } => self.stop(back),
+            Event::Export { to, reply } => self.released = !self.hand_over(to, reply),
+            // Only while `hand_over` waits for it.
+            Event::Resume | Event::Release { .. } => {}
         }
     }
 
@@ -838,20 +903,25 @@ impl Engine {
         Ok(warn)
     }
 
-    fn apply(&mut self, mut new: Config) {
+    /// Returns the old configuration.
+    fn take_conf(&mut self, mut new: Config) -> Arc<Config> {
         self.implied(&mut new);
-        let new = Arc::new(new);
-        self.rules_moved = false;
         debug::configure(new.debug.clone());
-        let old = std::mem::replace(&mut self.conf, new.clone());
         self.hostname = new.hostname.clone().unwrap_or_else(|| {
             std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string()
         });
+        std::mem::replace(&mut self.conf, Arc::new(new))
+    }
+
+    fn apply(&mut self, new: Config) {
+        self.rules_moved = false;
+        let old = self.take_conf(new);
+        let new = self.conf.clone();
         let mut checked = vec![];
         for r in &old.rpki {
             if !new.rpki.iter().any(|n| n.vrf == r.vrf) {
                 self.rpki.remove(&r.vrf);
-                let _ = self.ctl.send(Ctl::Rpki { run: 0, conf: crate::rpki::Rpki::new(r.vrf.clone()) });
+                let _ = self.ctl.send(Ctl::Rpki { run: 0, conf: crate::rpki::Rpki::new(r.vrf.clone()), before: vec![] });
                 checked.push(r.vrf.clone());
             }
         }
@@ -1782,7 +1852,7 @@ impl Engine {
             RibEvent::LocatorGone { name } => self.locator_gone(&name),
             RibEvent::SidFailed { sid, error } => module_api::info!("segment {sid} was not installed: {error}"),
             RibEvent::Closed => module_api::info!("the RIB has ended; sessions and routes stay until it is back"),
-            RibEvent::Synced(_) => {}
+            RibEvent::Synced(n) => self.rib_synced(n),
             RibEvent::LabelBindings(l) => self.label_bindings(l),
             RibEvent::VxlanGroups(_) | RibEvent::MulticastTable(_) | RibEvent::Policy { .. } => {}
             RibEvent::MlagPorts(_) | RibEvent::MlagApplied { .. } | RibEvent::MlagNews(_) => {}
@@ -1919,9 +1989,22 @@ impl Engine {
 
     // ---- BFD -------------------------------------------------------------
 
+    fn bfd_params(&self, id: PeerId, multihop: bool) -> Option<bfd_api::SessionParams> {
+        let p = self.peer(id);
+        let c = p.conf.bfd.as_ref()?;
+        Some(bfd_api::SessionParams {
+            profile: c.profile.clone(),
+            detect_mult: c.timers.map(|t| t.0),
+            min_rx_ms: c.timers.map(|t| t.1),
+            min_tx_ms: c.timers.map(|t| t.2),
+            min_ttl: multihop.then(|| 255 - p.conf.ebgp_multihop.unwrap_or(254).min(254)).filter(|t| *t > 0),
+            control_plane_independent: c.check_control_plane,
+        })
+    }
+
     fn bfd_register(&mut self, id: PeerId, local: Option<IpAddr>) {
         let p = self.peer(id);
-        let (Some(client), Some(c)) = (&self.bfd, &p.conf.bfd) else { return };
+        let Some(client) = &self.bfd else { return };
         let vrf = self.insts[p.inst].vrf;
         // The neighbour is adjacent if it is on one of our subnets.
         let Some(addr) = p.addr else { return };
@@ -1939,14 +2022,7 @@ impl Engine {
             _ => bfd_api::SessionKey::single_hop(scope::bare(addr), on.map_or(0, |i| i.ifindex), vrf),
         };
         key.local = local;
-        let params = bfd_api::SessionParams {
-            profile: c.profile.clone(),
-            detect_mult: c.timers.map(|t| t.0),
-            min_rx_ms: c.timers.map(|t| t.1),
-            min_tx_ms: c.timers.map(|t| t.2),
-            min_ttl: multihop.then(|| 255 - p.conf.ebgp_multihop.unwrap_or(254).min(254)).filter(|t| *t > 0),
-            control_plane_independent: c.check_control_plane,
-        };
+        let Some(params) = self.bfd_params(id, multihop) else { return };
         // Strict mode starts before the local address is known. That session
         // stays in use.
         let early = bfd_api::SessionKey { local: None, ifindex: 0, ..key };
@@ -1960,11 +2036,22 @@ impl Engine {
         }
     }
 
-    /// The BFD service came, went or was restarted.
+    /// The BFD service came or went, or another process has it, and perhaps we are another one
+    /// ourselves. Then the sessions are still there.
     fn bfd_service(&mut self, client: Option<Box<dyn bfd_api::BfdClient>>) {
         self.bfd = client;
+        self.bfd_known.clear();
         let ids: Vec<PeerId> = self.live_peers().map(|p| p.id).collect();
         for id in ids {
+            if let (Some(c), Some((key, up))) = (&self.bfd, self.peer(id).bfd) {
+                if let Some(params) = self.bfd_params(id, key.multihop) {
+                    let _ = c.register(key, params);
+                }
+                if up {
+                    self.bfd_known.insert(key);
+                }
+                continue;
+            }
             self.peer_mut(id).bfd = None;
             let p = self.peer(id);
             let strict = p.conf.bfd.as_ref().is_some_and(|b| b.strict);
@@ -1977,6 +2064,7 @@ impl Engine {
 
     fn bfd_release(&mut self, id: PeerId) {
         if let (Some((k, _)), Some(c)) = (self.peer_mut(id).bfd.take(), &self.bfd) {
+            self.bfd_known.remove(&k);
             let _ = c.deregister(&k);
         }
     }
@@ -1984,12 +2072,14 @@ impl Engine {
     fn bfd_event(&mut self, ev: bfd_api::BfdEvent) {
         let up = ev.state == bfd_api::SessionState::Up;
         dbg_log!(debug::BFD, "bfd: {:?}", ev);
+        // The first event only says how it is. This one was up before.
+        let failed = ev.failed() || self.bfd_known.remove(&ev.key) && ev.state == bfd_api::SessionState::Down;
         let ids: Vec<PeerId> = self.live_peers().filter(|p| p.bfd.is_some_and(|b| b.0 == ev.key)).map(|p| p.id).collect();
         for id in ids {
             self.peer_mut(id).bfd = Some((ev.key, up));
             let p = self.peer(id);
             let strict = p.conf.bfd.as_ref().is_some_and(|b| b.strict);
-            if ev.failed() && p.sess.is_some() {
+            if failed && p.sess.is_some() {
                 // During a graceful restart BFD may only have died with the
                 // control plane, unless it runs independently of it.
                 let check = p.conf.bfd.as_ref().is_some_and(|b| b.check_control_plane);
@@ -2477,6 +2567,7 @@ impl Engine {
         self.evpn_tick();
         self.mib_tick();
         self.rejoin_tick();
+        self.ted_tick();
         let now = Instant::now();
         let ids: Vec<PeerId> = self.live_peers().map(|p| p.id).collect();
         for id in ids {

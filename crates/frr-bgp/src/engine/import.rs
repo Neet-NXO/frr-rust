@@ -760,7 +760,7 @@ impl Engine {
         self.rpki_run += 1;
         let run = self.rpki_run;
         self.rpki.insert(vrf.clone(), Rpki { vrps: crate::rpki::Vrps::new(&conf), conf: conf.clone(), run });
-        let _ = self.ctl.send(Ctl::Rpki { run, conf });
+        let _ = self.ctl.send(Ctl::Rpki { run, conf, before: vec![] });
     }
 
     /// `rpki <start|stop|reset>`
@@ -771,7 +771,7 @@ impl Engine {
             "stop" => {
                 r.run = 0;
                 r.vrps = Default::default();
-                let _ = self.ctl.send(Ctl::Rpki { run: 0, conf: crate::rpki::Rpki::new(vrf.clone()) });
+                let _ = self.ctl.send(Ctl::Rpki { run: 0, conf: crate::rpki::Rpki::new(vrf.clone()), before: vec![] });
             }
             _ => self.rpki_start(&vrf),
         }

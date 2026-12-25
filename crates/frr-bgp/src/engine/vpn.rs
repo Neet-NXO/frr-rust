@@ -9,6 +9,7 @@ use crate::policy::RmCtx;
 use crate::wire::aspath;
 use crate::wire::nlri::{vpn_key, vpn_key_split, RouteDist};
 use rib_api::LabelAction;
+use serde::{Deserialize, Serialize};
 
 pub(super) const UNICAST: [Family; 2] = [Family::V4Unicast, Family::V6Unicast];
 /// Paths of one destination that are copied at most.
@@ -31,8 +32,8 @@ struct Leak {
     export: Vec<[u8; 8]>,
 }
 
-/// Label on which packets are looked up in a VRF.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Label on which packets are looked up in a VRF. Its fields are a format: see `handover`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct VrfLabel {
     label: u32,
     auto: bool,
@@ -53,15 +54,21 @@ impl VrfLabel {
     }
 }
 
-#[derive(Default)]
+/// Its fields are a format: see `handover`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VpnState {
     sig: String,
     /// Route targets that some VRF imports, for `no bgp retain route-target all`.
+    #[serde(with = "handover::two_sets")]
     wanted: [HashSet<[u8; 8]>; 2],
     /// Labels for one next hop in a VRF. `None`: not there yet.
+    #[serde(with = "handover::map")]
     per_nexthop: HashMap<(usize, IpAddr), Option<u32>>,
     /// Labels exchanged for those of another domain, by next hop and label field.
+    #[serde(with = "handover::map")]
     pub switched: HashMap<(IpAddr, u32), Option<u32>>,
+    #[serde(with = "handover::maybe_time")]
     sweep: Option<Instant>,
 }
 

@@ -733,7 +733,7 @@ fn rpki_changes_apply() {
     n.send(11, P, "");
     assert_ne!(n.adv(12, P), "-");
     let vrp = |asn| crate::rpki::Vrp { prefix: P.parse().unwrap(), max_len: 16, asn };
-    let up = |add: Vec<_>, del: Vec<_>| Event::Rpki(crate::rpki::Update { vrf: None, run: 1, server: 0, what: crate::rpki::What::Data { reset: false, add, del } });
+    let up = |add: Vec<_>, del: Vec<_>| Event::Rpki(crate::rpki::Update { vrf: None, run: 1, server: 0, what: crate::rpki::What::Data { reset: false, add, del, until: None } });
     n.e.handle(up(vec![vrp(1)], vec![]));
     n.run();
     assert_eq!(n.adv(12, P), "-", "invalid");

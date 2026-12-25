@@ -171,6 +171,18 @@ pub fn command(cmd: &str, on: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// What was entered, for another process.
+pub fn typed() -> BTreeSet<String> {
+    state().as_ref().expect("set").typed.clone()
+}
+
+pub fn restore(typed: BTreeSet<String>) {
+    let mut g = state();
+    let s = g.as_mut().expect("set");
+    s.typed = typed;
+    s.update();
+}
+
 /// Commands of the configuration, without `debug bgp`.
 pub fn configure(list: BTreeSet<String>) {
     let mut g = state();

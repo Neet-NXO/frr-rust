@@ -20,6 +20,7 @@ mod monitor;
 mod families;
 mod flow;
 mod gate;
+mod handover;
 mod options;
 mod order;
 mod rib;
@@ -50,6 +51,10 @@ struct Net {
     started: BTreeMap<PeerId, (PeerConf, SessionConf)>,
     epoch: u32,
     rib: Option<Arc<rib::Mock>>,
+    /// Another process may take over at any time.
+    replace: bool,
+    /// Attaches the engine of another process to other services.
+    services: Option<handover::Services>,
 }
 
 fn ip(n: u8) -> IpAddr {
@@ -85,13 +90,17 @@ impl Net {
     /// `f` is called before there is a configuration.
     fn with(rib: Option<Arc<rib::Mock>>, conf: &str, f: impl FnOnce(&mut Engine)) -> Net {
         let (mut e, h) = Engine::new(rib.clone().map(|r| r as _));
-        std::mem::forget(h.tx);
         f(&mut e);
         let w = e.configure(conf).unwrap();
         assert!(w.is_empty(), "unsupported: {w:?}");
-        let mut n = Net { e, ctl: h.ctl, sims: BTreeMap::new(), started: BTreeMap::new(), epoch: 0, rib };
+        let mut n = Net { rib, ..Net::of(e, h) };
         n.run();
         n
+    }
+
+    fn of(e: Engine, h: Handle) -> Net {
+        std::mem::forget(h.tx);
+        Net { e, ctl: h.ctl, sims: BTreeMap::new(), started: BTreeMap::new(), epoch: 0, rib: None, replace: true, services: None }
     }
 
     fn conf(&mut self, text: &str) {
@@ -215,6 +224,13 @@ impl Net {
 
     /// Let the engine work and deliver its messages.
     fn run(&mut self) {
+        self.work();
+        if self.replace && *handover::ALWAYS {
+            self.hand_over();
+        }
+    }
+
+    fn work(&mut self) {
         for _ in 0..3 {
             self.e.settle(true);
         }
@@ -233,7 +249,9 @@ impl Net {
                 Ctl::Update { peer, conf } => {
                     self.started.insert(peer, *conf);
                 }
-                Ctl::Listen { .. } | Ctl::Rpki { .. } | Ctl::Bmp { .. } => {}
+                Ctl::Listen { .. } | Ctl::Rpki { .. } | Ctl::Bmp { .. } | Ctl::Listeners { .. } => {}
+                Ctl::Adopt(l) => self.adopted(*l),
+                Ctl::Rest(_) => unreachable!(),
                 Ctl::Stop { peer, .. } => {
                     self.started.remove(&peer);
                 }
@@ -294,7 +312,11 @@ impl Net {
 
     /// Everything withdrawn and all sessions gone: nothing may be left over.
     fn finish(mut self) {
-        // Whatever was tested, a new RIB has to learn it too.
+        // Whatever was tested, another process of BGP has to go on with it, and a new RIB has to
+        // learn it.
+        if self.replace {
+            self.hand_over();
+        }
         self.replace_rib();
         let ids: Vec<u8> = self.sims.keys().copied().collect();
         for n in ids {

@@ -1,6 +1,7 @@
 //! Address families, prefixes and NLRI encoding.
 
 use super::Rd;
+use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -28,6 +29,19 @@ pub const FAMILIES: [Family; 14] = [
     V6Flowspec, V4VpnFlowspec, V6VpnFlowspec, LinkState,
 ];
 pub const NFAM: usize = FAMILIES.len();
+
+/// As its numbers in messages.
+impl Serialize for Family {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.afi_safi().serialize(s)
+    }
+}
+impl<'a> Deserialize<'a> for Family {
+    fn deserialize<D: serde::Deserializer<'a>>(d: D) -> Result<Family, D::Error> {
+        let (a, s) = Deserialize::deserialize(d)?;
+        Family::from_afi_safi(a, s).ok_or_else(|| serde::de::Error::custom(format!("unknown address family {a}/{s}")))
+    }
+}
 
 impl Family {
     pub fn afi_safi(self) -> (u16, u8) {
@@ -133,7 +147,7 @@ pub fn mask6(a: [u8; 16], len: u8) -> [u8; 16] {
 }
 
 /// An IPv4 or IPv6 prefix with host bits cleared.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Prefix {
     pub addr: IpAddr,
     pub len: u8,
@@ -188,7 +202,7 @@ impl std::fmt::Display for Prefix {
 }
 
 /// Route distinguisher, 8 octets as on the wire.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord, Default, Serialize, Deserialize)]
 pub struct RouteDist(pub [u8; 8]);
 
 impl std::fmt::Display for RouteDist {

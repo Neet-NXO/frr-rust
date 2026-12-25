@@ -16,9 +16,13 @@ impl Bed {
         let events: Arc<Mutex<Vec<BfdEvent>>> = Default::default();
         let (client, sink) = (bfd.clone(), events.clone());
         let (mut e, h) = Engine::with(&spawner(), move |_| (None, Some(client.connect("bgp", Box::new(move |ev| sink.lock().unwrap().push(ev))).unwrap())));
-        std::mem::forget(h.tx);
         assert!(e.configure(&conf(&[11, 12], more)).unwrap().is_empty());
-        let n = Net { e, ctl: h.ctl, sims: BTreeMap::new(), started: BTreeMap::new(), epoch: 0, rib: None };
+        let (client, sink) = (bfd.clone(), events.clone());
+        let services = move |_: &mut Engine, _: &Sender<Event>| {
+            let sink = sink.clone();
+            vec![Event::BfdService(Some(client.connect("bgp", Box::new(move |ev| sink.lock().unwrap().push(ev))).unwrap()))]
+        };
+        let n = Net { services: Some(Box::new(services)), ..Net::of(e, h) };
         let mut b = Bed { n, bfd, events };
         b.pump();
         b

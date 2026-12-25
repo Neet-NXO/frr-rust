@@ -3,21 +3,26 @@
 //! a whole. Later, a rule goes to the RIB before the routes that came along with it.
 
 use super::*;
+use serde::{Deserialize, Serialize};
 
 /// For neighbours that do not say when they have sent everything.
 const SILENT: Duration = Duration::from_secs(10);
 /// For VRFs that are configured to appear.
 const VRFS: Duration = Duration::from_secs(5);
 
+/// Its fields are a format: see `handover`.
+#[derive(Serialize, Deserialize)]
 pub(super) struct Gate {
     /// Whether there was one at the start.
     pub used: bool,
+    #[serde(with = "handover::time")]
     since: Instant,
     pub open: bool,
     /// The RIB knows that the rules are complete.
     told: bool,
     /// Rules are in use: routes wait in `later` until those have been given to the RIB.
     ordered: bool,
+    #[serde(skip)]
     later: std::cell::RefCell<Vec<RouteBatch>>,
 }
 

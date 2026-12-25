@@ -4,6 +4,7 @@
 use super::*;
 use crate::debug::{self, dbg_log};
 use rib_api::{Encap, LabelAction, Labels};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 /// Label field of an NLRI for a label at the bottom of the stack.
@@ -20,8 +21,9 @@ pub fn encap(field: u32) -> Encap {
     }
 }
 
-/// Labels come from the RIB in ranges, on demand.
-#[derive(Default)]
+/// Labels come from the RIB in ranges, on demand. Its fields are a format: see `handover`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Pool {
     fresh: VecDeque<(u32, u32)>,
     /// Returned ones, oldest first.
@@ -38,9 +40,11 @@ pub struct Pool {
     /// All ranges we got: (first, size).
     pub(super) chunks: Vec<(u32, u32)>,
     /// Ranges that we asked for by number: first and size.
+    #[serde(with = "handover::map")]
     pub(super) reserved: HashMap<u32, u32>,
     /// `mpls label bind`: labels for labeled unicast routes of the default VRF.
-    bound: HashMap<rib_api::Prefix, u32>,
+    #[serde(with = "handover::map")]
+    pub(super) bound: HashMap<rib_api::Prefix, u32>,
 }
 
 impl Pool {
@@ -74,14 +78,16 @@ impl Pool {
     }
 }
 
-/// Local labels of a table with labeled unicast neighbours.
+/// Local labels of a table with labeled unicast neighbours. Its fields are a format, too.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PerPrefix {
     /// For routes that end here: implicit or explicit null.
     pub null: u32,
+    #[serde(with = "handover::map")]
     map: HashMap<DestId, Local>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Local {
     label: u32,
     /// From the global block or the configuration rather than from the pool.

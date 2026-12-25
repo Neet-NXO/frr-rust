@@ -18,14 +18,15 @@ fn with_ted(more: &str) -> (Net, Database) {
     let db = Database::new(|_| {});
     let (mut e, h) = Engine::new(None);
     let source = db.clone();
-    e.ls.set_source(
-        Box::new(move |sink: TedSink| Box::new(source.watch(Box::new(move |x| sink(Protocol::Isis, x))))),
-        h.tx.clone(),
-    );
-    std::mem::forget(h.tx);
+    let services = move |e: &mut Engine, tx: &Sender<Event>| {
+        let source = source.clone();
+        e.ls.set_source(Box::new(move |sink: TedSink| Box::new(source.watch(Box::new(move |x| sink(Protocol::Isis, x, false))))), tx.clone());
+        vec![]
+    };
+    services(&mut e, &h.tx);
     let w = e.configure(&conf(&[2, 11], more)).unwrap();
     assert!(w.is_empty(), "{w:?}");
-    let mut n = Net { e, ctl: h.ctl, rib: None, sims: BTreeMap::new(), started: BTreeMap::new(), epoch: 0 };
+    let mut n = Net { services: Some(Box::new(services)), ..Net::of(e, h) };
     n.run();
     n.up(2);
     n.up(11);
