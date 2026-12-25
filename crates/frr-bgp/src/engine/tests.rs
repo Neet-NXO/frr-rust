@@ -218,6 +218,13 @@ impl Net {
         for _ in 0..3 {
             self.e.settle(true);
         }
+        // The thread that sends to the RIB runs behind the engine.
+        if let Some(to) = &self.e.fib_tx {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            if to.send(rejoin::Fib::Reached(tx)).is_ok() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }
         while let Ok(c) = self.ctl.try_recv() {
             match c {
                 Ctl::Start { peer, conf, sess, .. } => {

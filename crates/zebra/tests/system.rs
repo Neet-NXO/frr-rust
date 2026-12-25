@@ -1796,8 +1796,7 @@ fn policy_routing() {
     reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5001");
     // Old kernels cannot do this. The rule must not catch other packets then.
     conf(&h, "pbr-map M seq 7\n match dscp cs3\n set nexthop 10.3.0.2");
-    let new = rules().contains("307:");
-    assert!(new || h.run("show pbr map").unwrap().contains(" refused: "), "{}", rules());
+    eventually("done or refused", || rules().contains("307:") || h.run("show pbr map").unwrap().contains(" refused: "));
     reaches(None, "10.1.0.2:0", &g1, None, "99.0.0.1:5001");
     assert!(h.run("pbr-map M seq 6 match dst-port 0").is_err());
     drop(z);

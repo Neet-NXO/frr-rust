@@ -158,7 +158,7 @@ impl Server {
                 crate::log!("watching neighbors: {e}");
             }
             self.evpn.vlans_dirty = true;
-            self.mlag.filters.start(String::new());
+            self.mlag.filters.replace_next();
         }
         self.mlag.setup = s;
     }

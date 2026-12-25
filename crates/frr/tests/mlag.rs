@@ -1,7 +1,7 @@
 //! The whole program on both routers of an MLAG pair, whose processes are killed. Runs where
 //! the kernel has bridges and bonds:
 //!
-//!   tools/vmtest-crates.sh frr mlag
+//!   tools/uml.sh PROGRAM, which `cargo test --no-run -p frr --test mlag` names
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -127,7 +127,7 @@ fn processes_die() {
     // Everything at once. The kernel goes on by itself for a while.
     for i in [0, 1] {
         all("the whole program is killed, and starts again", 0, &mut || {
-            sh(&format!("ip netns pids {} | xargs -r kill -9", p[i].ns)).unwrap();
+            sh(&format!("ip netns pids {} | xargs -r kill -9 2>/dev/null || true", p[i].ns)).unwrap();
             let _ = p[i].main.take().unwrap().wait();
             wait(500);
             p[i].start();

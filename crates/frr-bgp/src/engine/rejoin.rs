@@ -42,6 +42,9 @@ pub(super) enum Fib {
     Routes(RouteBatch),
     /// All routes have been sent: drop those of the process before this one.
     Sweep,
+    /// Say that all before this has been sent.
+    #[cfg(test)]
+    Reached(Sender<()>),
 }
 
 /// Sends routes to the RIB. `submit` can block; the engine never does.
@@ -51,6 +54,11 @@ pub(super) fn fib_thread(spawn: &Spawn, r: &Arc<dyn RibClient>) -> std::io::Resu
     let send = move |x| match x {
         Fib::Routes(b) => r.submit(b),
         Fib::Sweep => r.sweep(),
+        #[cfg(test)]
+        Fib::Reached(tx) => {
+            let _ = tx.send(());
+            Ok(())
+        }
     };
     spawn("bgp-fib", Box::new(move || while rx.recv().is_ok_and(|x| send(x).is_ok()) {}))?;
     Ok(tx)

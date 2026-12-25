@@ -88,9 +88,15 @@ impl Filters {
 
     /// Replaces the tables of a previous run.
     pub fn start(&mut self, tables: String) {
+        self.replace_next();
+        self.set(tables);
+    }
+
+    /// The next `set` replaces what a previous run has left, in one step. To be used instead of
+    /// `start` if it is not known yet by what: there must not be a moment without a filter.
+    pub fn replace_next(&mut self) {
         self.keep.clear();
         self.last = "unknown".into();
-        self.set(tables);
     }
 
     /// The kernel does not have yet what was asked for last.
