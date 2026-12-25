@@ -233,6 +233,7 @@ fn in_a_vrf() {
         has(&a, "10.9.3.0/24") && has(&c, "2001:db8:1::/64")
     });
     a.sh("ping -c1 -W2 -I 10.9.1.1 10.9.3.1");
+    eventually("the other ways", 15, || has(&a, "2001:db8:3::/64") && has(&c, "10.9.1.0/24"));
     let u = Unnoticed::start(&[&a, &b, &c], &[(&a, "-I 10.9.1.1 10.9.3.1"), (&a, "-I 2001:db8:1::1 2001:db8:3::1")]);
     h.replace(&rip::RIP);
     h.replace(&rip::RIPNG);
@@ -272,24 +273,52 @@ fn with_bfd() {
     });
     // The next regular update, which still gets through, would bring the route back at once:
     // as with FRR, it is learned again. The first one is sent soon after the start.
-    eventually("no update is due", 60, || {
+    let quiet = || eventually("no update is due", 60, || {
         let t = hb.show("show ip rip status");
         let due = t.split("next due in ").nth(1).and_then(|t| t.split(' ').next()?.parse::<u32>().ok());
         due.is_some_and(|d| d > 13)
     });
+    quiet();
     // New processes watch the same sessions. They are not down for a moment.
     let u = Unnoticed::start(&[&a, &b], &[]);
-    let since = |h: &Host| h.show("show bfd peers").lines().find(|l| l.contains("Up")).unwrap_or_default().to_string();
+    let uptime = |h: &Host| h.show("show bfd peers").split("Uptime: ").nth(1).and_then(|t| t.split(' ').next()?.parse::<u32>().ok());
+    let before = [&ha, &hb].map(|h| uptime(h).unwrap());
     ha.replace(&rip::RIP);
     hb.replace(&rip::RIP);
     std::thread::sleep(Duration::from_secs(2));
-    assert!(ha.show("show bfd peers brief").contains(" up") && since(&hb).contains("Up"));
+    assert!([&ha, &hb].iter().zip(before).all(|(h, b)| uptime(h).is_some_and(|u| u >= b + 2)));
     u.end();
     // Its packets to one address are lost, those to all are not: only BFD notices.
     b.sh("ip neigh replace 10.0.1.1 lladdr 02:00:00:00:00:99 nud permanent dev eth0");
     // Until the two have agreed on something faster, it takes three packets of one second. RIP
     // itself would need minutes.
     eventually("failure noticed", 10, || !has(&a, "10.0.2.0/24"));
+    // The same while a new process begins.
+    b.ip("neigh del 10.0.1.1 dev eth0");
+    let up = || ha.show("show bfd peers brief").contains(" up");
+    eventually("route", 60, || has(&a, "10.0.2.0/24") && up());
+    quiet();
+    ha.try_replace(&rip::RIP, || {
+        b.sh("ip neigh replace 10.0.1.1 lladdr 02:00:00:00:00:99 nud permanent dev eth0");
+        eventually("session down", 10, || !up());
+        assert!(has(&a, "10.0.2.0/24"));
+        Ok(())
+    }).unwrap();
+    eventually("failure noticed", 1, || !has(&a, "10.0.2.0/24"));
+}
+
+/// The process has taken the place of another one long ago, when there was nothing to do.
+#[test]
+fn begins_later() {
+    if !available() {
+        return;
+    }
+    let [a, b, _c] = row();
+    let _a = Host::start(&a, MODULES, &conf(""));
+    let h = Host::start(&b, MODULES, "");
+    h.replace(&rip::RIP);
+    h.conf("router rip\n network 10.0.0.0/8\n");
+    eventually("routes", 12, || has(&b, "10.9.1.0/24") && has(&a, "10.0.2.0/24"));
 }
 
 /// New processes take over from old ones, or try to, and the neighbors and the kernel notice

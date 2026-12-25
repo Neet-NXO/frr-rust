@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::AsFd;
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,8 @@ const FAREWELL: Duration = Duration::from_secs(1);
 /// After a crash all neighbors have answered by then. What the RIB has from before and nobody
 /// has told us again goes.
 const SWEEP: Duration = Duration::from_secs(60);
+/// How long BFD may take to answer to a successor.
+const ANSWER: Duration = Duration::from_secs(2);
 
 const fn group(v6: bool) -> IpAddr {
     if v6 {
@@ -124,6 +127,8 @@ pub struct Manager<const V6: bool> {
     next_token: u64,
     me: Handle<Input>,
     bfd: Option<Box<dyn BfdClient>>,
+    /// For a successor: the sessions of which BFD has said something.
+    bfd_answers: Option<Receiver<SessionKey>>,
     /// The sessions that were up last.
     bfd_up: BTreeSet<SessionKey>,
     _bfd_watch: Option<Subscription>,
@@ -549,6 +554,7 @@ impl<const V6: bool> Protocol for Manager<V6> {
             next_token: 0,
             me,
             bfd: None,
+            bfd_answers: None,
             bfd_up: BTreeSet::new(),
             _bfd_watch: watch,
             sweep: works.then(|| Instant::now() + SWEEP),
@@ -589,7 +595,10 @@ impl<const V6: bool> Protocol for Manager<V6> {
             }
             Input::Service(Some(b)) => {
                 let h = self.me.clone();
-                let sink = Box::new(move |e| {
+                let (tx, rx) = channel();
+                self.bfd_answers = (!self.works).then_some(rx);
+                let sink = Box::new(move |e: BfdEvent| {
+                    let _ = tx.send(e.key);
                     h.send(Input::Bfd(e));
                 });
                 self.bfd = b.connect(Self::NAME, sink).ok();
@@ -785,6 +794,8 @@ impl<const V6: bool> Protocol for Manager<V6> {
     }
 
     const HANDOVER: u32 = 1;
+    /// Neighbors wait much longer for the next update.
+    const HANDOVER_LIMIT: Duration = Duration::from_secs(10);
     fn rib_client(&self) -> Option<&dyn RibClient> {
         Some(&*self.rib)
     }
@@ -828,8 +839,14 @@ impl<const V6: bool> Protocol for Manager<V6> {
                 _ => r.unknown().map_err(e)?,
             }
         }
-        // Before the old one lets go of the sessions.
+        // Before the old one lets go of the sessions, BFD has to know that they are still wanted.
         self.register();
+        let mut open = self.bfd_up.clone();
+        let answers = self.bfd_answers.take();
+        while !open.is_empty() {
+            let k = answers.as_ref().and_then(|a| a.recv_timeout(ANSWER).ok());
+            open.remove(&k.ok_or("BFD does not answer")?);
+        }
         Ok(())
     }
     fn go(&mut self, now: Instant) {

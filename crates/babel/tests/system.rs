@@ -250,3 +250,17 @@ fn after_a_crash() {
     assert!(has(&b, "10.9.3.0/24"));
     u.end();
 }
+
+/// The process has taken the place of another one long ago, when there was nothing to do.
+#[test]
+fn begins_later() {
+    if !available() || !has_ipv6() {
+        return;
+    }
+    let [a, b, _c] = row();
+    let _a = Host::start(&a, MODULES, &conf(""));
+    let h = Host::start(&b, MODULES, "");
+    h.replace(&babel::MODULE);
+    h.conf(&conf(""));
+    eventually("routes", 10, || has_net(&b, 1) && has(&a, "10.0.2.0/24"));
+}

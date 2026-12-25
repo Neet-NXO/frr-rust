@@ -393,6 +393,8 @@ impl Protocol for Manager {
     }
 
     const HANDOVER: u32 = 1;
+    /// Neighbors get hellos meanwhile, and wait longer than that for the next update.
+    const HANDOVER_LIMIT: Duration = Duration::from_secs(5);
     fn rib_client(&self) -> Option<&dyn RibClient> {
         Some(&*self.rib)
     }

@@ -304,3 +304,17 @@ fn after_a_crash() {
     assert!(has(&b, "10.9.3.0/24"));
     u.end();
 }
+
+/// The process has taken the place of another one long ago, when there was nothing to do.
+#[test]
+fn begins_later() {
+    if !available() {
+        return;
+    }
+    let [a, b, _c] = row();
+    let _a = Host::start(&a, MODULES, &conf(""));
+    let h = Host::start(&b, MODULES, "");
+    h.replace(&eigrp::MODULE);
+    h.conf("router eigrp 1\n network 10.0.0.0/8\n");
+    eventually("routes", 8, || has(&b, "10.9.1.0/24") && has(&a, "10.0.2.0/24"));
+}
