@@ -1370,10 +1370,12 @@ fn upgrade_from_vtysh() {
     };
     install("v2", "aa");
     assert_eq!(t.run("aa count;bb count"), "1\n1\n");
+    assert!(text(&vtysh("show upgrade")).contains("Version v1 runs.\n") && text(&vtysh("show upgrade")).contains("\nVersion v2 is installed. "));
     let o = vtysh("upgrade installed check");
     assert!(text(&o).contains("Running:  version v1") && text(&o).contains("version v2") && text(&o).contains("other: aa\n"), "{}", text(&o));
     let o = vtysh("upgrade installed;aa count;bb count;show upgrade");
     let said = text(&o);
+    assert!(!said.contains(" is installed."), "{said}");
     assert!(o.status.success() && said.contains("\naa: replaced in ") && said.contains("\nVersion v2 runs now instead of v1.\n2\n2\nVersion v2 runs.\n"), "{said} {}", t.log());
     // With the script that gets a release, whose end is that of the command.
     let script = t.dir.join("frr-upgrade");

@@ -251,8 +251,8 @@ fn installed() -> Result<PathBuf, String> {
 const SCRIPT: &str = "frr-upgrade";
 /// What it says, or `frr upgrade`, after a start from vtysh. The last line is `exit STATUS`.
 const LOG: &str = "upgrade.log";
-/// Locked while it runs.
-const JOB: &str = r#"exec 9>>"$0" && flock -n 9 || exit 1
+/// Locked while it runs. Who asks how it goes has the lock for a moment too: so wait.
+const JOB: &str = r#"exec 9>>"$0" && flock 9 || exit 1
 exec >>"$0" 2>&1 </dev/null
 "$@" 9>&-
 echo "exit $?""#;
@@ -267,9 +267,8 @@ fn script() -> Result<PathBuf, String> {
 fn job(run_dir: &Path) -> io::Result<(String, bool)> {
     use rustix::fs::{flock, FlockOperation::NonBlockingLockExclusive};
     let f = std::fs::File::open(run_dir.join(LOG))?;
-    // Before it is read, so that all is there if it has ended. The lock is not touched while
-    // the one that has just begun is about to take it.
-    let on = f.metadata()?.modified()?.elapsed().is_ok_and(|d| d < Duration::from_secs(5)) || flock(&f, NonBlockingLockExclusive).is_err();
+    // In this order, so that all is there if it has ended.
+    let on = flock(&f, NonBlockingLockExclusive).is_err() || f.metadata()?.modified()?.elapsed().is_ok_and(|d| d < Duration::from_secs(5));
     let t = io::read_to_string(&f)?;
     let ended = t.ends_with('\n') && t.lines().last().is_some_and(|l| l.starts_with("exit "));
     Ok((t, on && !ended))
@@ -353,6 +352,10 @@ pub fn show(run_dir: &Path, out: &mut dyn Write) -> Result<(), String> {
             l[l.len().saturating_sub(8)..].iter().for_each(|l| t += &format!("  {l}\n"));
         }
         _ => {}
+    }
+    // The scripts of a package say it only to who installs it, if anybody reads that.
+    if let Some(p) = installed().ok().and_then(|p| Program::new(p).ok()).filter(|p| !p.runs_already(&s)) {
+        t += &format!("Version {} is installed. It will run after the next start of the service, or with `upgrade installed`.\n", p.version);
     }
     t += &format!("\n{:<12}{:>8}  Started by version\n", "Process", "PID");
     s.processes.iter().for_each(|p| t += &format!("{:<12}{:>8}  {}\n", p.name, p.pid, p.version));
