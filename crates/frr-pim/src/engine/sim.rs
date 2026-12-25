@@ -610,7 +610,8 @@ fn a_long_pause() {
     for fails in [true, false] {
         let mut n = Net::new(LINE, |e| {
             rp(1)(e);
-            e.if_conf.values_mut().for_each(|c| (c.hello, c.hold, c.join_prune) = (1, Some(3), Some(2)));
+            let last = e.links.contains_key(&4);
+            e.if_conf.values_mut().for_each(|c| (c.hello, c.hold, c.join_prune) = (1, Some(3), last.then_some(2)));
             e.links.keys().copied().collect::<Vec<_>>().into_iter().for_each(|i| e.sync_vif(i));
         });
         n.run(10_000);
@@ -1650,6 +1651,7 @@ fn mlag_pair() {
     assert_eq!(n.r[1].e.mlag.peers.len(), 2);
     set(&mut n, None, told(Role::Secondary, true, true));
     assert!(n.r[1].e.mlag.peers.is_empty());
+    set(&mut n, None, None);
     set(&mut n, told(Role::Primary, true, true), told(Role::Secondary, true, true));
     assert_eq!(on(&mut n), 0);
     n.members(1, g, Member::None);

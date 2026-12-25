@@ -75,7 +75,7 @@ impl BfdLink {
             (_, None) => self.adopted.clear(),
             _ => {}
         }
-        self.client = c;
+        let _old = std::mem::replace(&mut self.client, c);
         if let Some(c) = &self.client {
             for (k, p) in self.paths.iter().chain(&self.sessions) {
                 let _ = c.register(*k, p.clone());
