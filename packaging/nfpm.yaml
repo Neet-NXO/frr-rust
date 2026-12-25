@@ -65,7 +65,7 @@ overrides:
       preremove: packaging/scripts/rpm-preun.sh
       postremove: packaging/scripts/rpm-postun.sh
   archlinux:
-    depends: ["glibc>=2.17", kmod, nftables, shadow]
+    depends: ["glibc>=2.17", kmod, nftables, shadow, util-linux]
     conflicts: [frr, quagga]
     scripts:
       postinstall: packaging/scripts/install.sh

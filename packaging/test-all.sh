@@ -16,7 +16,9 @@ esac
 new=${DIST:-$PWD/dist} next=${DIST2:-$PWD/dist2}
 [ -d "$next" ] || next=$new
 common=(--privileged -v "$PWD/packaging:/packaging:ro" -v "$new:/dist:ro" -v "$next:/dist2:ro" -e OFFLINE ${DOCKER_ARGS:-})
+# Images of Debian and Ubuntu forbid packages to start services.
 prepare='
+rm -f /usr/sbin/policy-rc.d
 if command -v apt-get; then apt-get update -q; DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends systemd systemd-sysv
 elif command -v zypper; then zypper -n install systemd gawk
 elif command -v dnf; then dnf -y -q install systemd; fi >/dev/null 2>&1; [ -e /sbin/init ] || [ -e /usr/lib/systemd/systemd ]'
