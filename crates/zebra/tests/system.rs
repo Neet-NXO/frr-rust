@@ -2540,7 +2540,7 @@ fn successors_go_on() {
     // A RIB does not hand over before a restart is complete.
     let without = ["graceful_restart", "filters_and_restart", "restart_ends", "objects_and_restart", "rules_come_before"].iter().flat_map(|n| ["--skip", *n]);
     let o = Command::new(std::env::current_exe().unwrap()).args(without).env("ZEBRA_TEST_HANDOVER", "1").output().unwrap();
-    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(o.status.success(), "{}: {}{}", o.status, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
 
 /// Not a test: see [`processes_come_and_go`].

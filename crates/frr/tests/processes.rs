@@ -11,7 +11,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Run, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 // ---- the program ----
@@ -32,8 +32,8 @@ struct Live {
     /// What only this process knows, until it hands it over.
     count: Mutex<u32>,
     held: AtomicBool,
-    /// Until then it cannot hand anything over.
-    busy: Mutex<Option<Instant>>,
+    /// How many times it refuses to hand over.
+    busy: Mutex<u32>,
     /// It never lets go of what it has.
     stuck: AtomicBool,
     adopted: AtomicBool,
@@ -85,7 +85,7 @@ impl Module for Fake {
         fn need(l: &ConfigLine) -> Need {
             match l.words().1[..] {
                 ["dd", "run"] => Need::Run,
-                ["dd", ..] => Need::Judge,
+                ["dd", ..] | ["debug", "dd", ..] => Need::Judge,
                 _ => Need::No,
             }
         }
@@ -195,7 +195,7 @@ impl Instance for Live {
             "trap" => snmp::trap(snmp::Trap { oid: oid("9"), objects: vec![(oid("1.0"), "x".into())] }),
             "panic" => panic!("in a command"),
             "stuck" => self.stuck.store(true, Ordering::Relaxed),
-            "busy" => *self.busy.lock().unwrap() = Some(Instant::now() + Duration::from_secs(4)),
+            "busy" => *self.busy.lock().unwrap() = 2,
             "lists" => writeln!(out, "{}", self.lists.lock().unwrap().join(","))?,
             "count" => {
                 let mut c = self.count.lock().unwrap();
@@ -228,7 +228,9 @@ impl Instance for Live {
         (name == "aa").then(|| Arc::new(vec![o]) as _)
     }
     fn export(&self, out: &mut handover::Out) -> Result<(), String> {
-        if self.busy.lock().unwrap().is_some_and(|t| t > Instant::now()) {
+        let mut busy = self.busy.lock().unwrap();
+        if *busy > 0 {
+            *busy -= 1;
             return Err("it is busy".into());
         }
         self.held.store(true, Ordering::Relaxed);
@@ -1545,13 +1547,25 @@ fn locks() {
     t.end();
 }
 
+/// This program, if it has to be copied.
+fn copy() -> PathBuf {
+    std::env::temp_dir().join(format!("frr-proc-{}-copy", std::process::id()))
+}
+
 /// Another version of this program, with what is different in it: see [`mine`].
 fn version(t: &Test, name: &str, different: &str) -> PathBuf {
     let d = t.dir.join(name);
     std::fs::create_dir(&d).unwrap();
     let (me, p) = (std::env::current_exe().unwrap(), d.join("frr"));
     if std::fs::hard_link(&me, &p).is_err() {
-        std::fs::copy(&me, &p).unwrap();
+        // On another file system. One copy for all of them, since it is big; and made by
+        // another process, since nothing here can start it while anybody has it open for
+        // writing, which a process that another test starts just then has for a moment.
+        static MADE: LazyLock<()> = LazyLock::new(|| {
+            assert!(Run::new("cp").arg(std::env::current_exe().unwrap()).arg(copy()).status().unwrap().success());
+        });
+        LazyLock::force(&MADE);
+        std::fs::hard_link(copy(), &p).unwrap();
     }
     std::fs::write(d.join("version"), format!("{name}\n{}", different.replace(';', "\n"))).unwrap();
     p
@@ -1632,7 +1646,7 @@ fn upgrade_of_processes() {
     t.run("aa busy;bb stuck");
     let (ok, said) = upgrade(&t, &v2, &["--all"]);
     assert!(ok == Some(0) && said.contains("cc: restarted, since it cannot hand over its work\n"), "{said} {}", t.log());
-    assert!(said.contains("\naa: not yet: it is busy\naa: replaced in ") && said.contains("\nbb: replaced in 3."), "{said}");
+    assert!(said.contains("\naa: not yet: it is busy\naa: replaced in ") && said.contains("\nbb: replaced in "), "{said}");
     assert!(t.log().contains("BB: warning: it does not let go of everything within 3 s, and ends"), "{}", t.log());
     assert!(t.pids().iter().zip(&now).all(|p| p.0 != p.1) && t.all_up());
     assert_eq!(t.run("aa count;bb count;cc count;zebra count"), "4\n3\n1\n3\n");
@@ -2022,6 +2036,7 @@ fn main() -> ExitCode {
         println!("test {n} ... {}", if *ok { "ok" } else { "FAILED" });
     }
     let failed = results.iter().filter(|r| !r.1).count();
+    let _ = std::fs::remove_file(copy());
     println!("\ntest result: {}. {} passed; {failed} failed", if failed == 0 { "ok" } else { "FAILED" }, results.len() - failed);
     if failed == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

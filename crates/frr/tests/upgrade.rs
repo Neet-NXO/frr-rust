@@ -237,7 +237,7 @@ impl Line {
 
 #[test]
 fn nobody_notices() {
-    if !available() {
+    if !available() || !have("multicast routing", std::path::Path::new("/proc/net/ip_mr_vif").exists()) {
         return;
     }
     let l = Line::new();
