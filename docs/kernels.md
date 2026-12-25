@@ -46,6 +46,7 @@ DISTROS
 | 网桥表项的活动通知（MLAG） | 5.9 | 每 3 秒读取一次网桥表，判断主机是否还在、由哪台听到，最多晚几秒 |
 | bond 成员的 LACP 对端状态（MLAG） | 5.5 | 读取 `/proc/net/bonding` |
 | 清除 bond 的 LACP 系统标识（取消 MLAG 时） | 5.16 | 改为 bond 自己的 MAC，效果相同 |
+| 查询单个邻居（NHRP 判断捷径是否在用） | 5.0 | 读取整张邻居表 |
 | 链路本地地址 `addrgenmode random`（VRRP） | 4.5 | 需要手工给每台路由器的 macvlan 加一个不同的链路本地地址，见 [`vrrp`](../crates/vrrp/README.md) |
 | 端口的备用下一跳（`backup_nhid`） | 6.6 | 与 `evpn mh redirect-off` 相同：端口断开后逐个主机改走隧道 |
 | 接口 protodown | 4.1，且要驱动支持 | 直接关闭接口；重新启用时补回随之消失的 IPv6 地址 |

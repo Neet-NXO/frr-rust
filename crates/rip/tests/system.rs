@@ -259,10 +259,17 @@ fn with_bfd() {
     let slow = "router rip\n network 10.0.0.0/8\nexit\ninterface eth0\n ip rip bfd\nexit\n";
     let m: &[&dyn module_api::Module] = &[&bfd::MODULE, &rip::RIP];
     let ha = Host::start(&a, m, slow);
-    let _b = Host::start(&b, m, slow);
+    let hb = Host::start(&b, m, slow);
     eventually("route", 12, || has(&a, "10.0.2.0/24"));
     eventually("session", 12, || {
         ha.show("show bfd peers brief").contains(" up")
+    });
+    // The next regular update, which still gets through, would bring the route back at once:
+    // as with FRR, it is learned again. The first one is sent soon after the start.
+    eventually("no update is due", 60, || {
+        let t = hb.show("show ip rip status");
+        let due = t.split("next due in ").nth(1).and_then(|t| t.split(' ').next()?.parse::<u32>().ok());
+        due.is_some_and(|d| d > 13)
     });
     // Its packets to one address are lost, those to all are not: only BFD notices.
     b.sh("ip neigh replace 10.0.1.1 lladdr 02:00:00:00:00:99 nud permanent dev eth0");
