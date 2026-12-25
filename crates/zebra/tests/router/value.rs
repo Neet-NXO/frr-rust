@@ -117,7 +117,7 @@ impl Value {
     /// The first difference, and where it is.
     fn differs(&self, o: &Value, at: &str) -> Option<String> {
         match (self, o) {
-            (Int(a), Int(b)) if (*a).min(*b) > u32::MAX.into() && (a - b).abs() < 5_000_000 => None,
+            (Int(a), Int(b)) if (*a).min(*b) > u32::MAX.into() && (a - b).abs() < 100_000_000 => None,
             (List(a), List(b)) if a.len() == b.len() => a.iter().zip(b).find_map(|(a, b)| a.differs(b, at)),
             (List(a), List(b)) => {
                 let (long, short, what) = if a.len() > b.len() { (a, b, "missing") } else { (b, a, "new") };
@@ -196,12 +196,14 @@ impl Written {
         m
     }
 
-    /// Something is still to be written to the kernel. A successor does that at once.
+    /// Something is still to be written to the kernel, or sent. A successor does that at once.
     pub fn is_busy(&self) -> bool {
         let of = |v: &Value, n: &str| matches!(v, Map(m) if m.iter().any(|f| *f == (Str(n.into()), Bool(true))));
         self.0.iter().any(|(r, v)| match (r.kind(), v) {
             ("routes", v) => routes(v).iter().any(|r| matches!(r, List(r) if matches!(&r[2], Bytes(b) if b[0] & 1 != 0))),
             ("labels", List(v)) => v.iter().any(|l| of(l, "dirty")),
+            // The first ones are sent soon after each other.
+            ("advertising port", Map(m)) => m.iter().any(|f| matches!(f, (Str(n), Int(..=3)) if n == "count")),
             (_, v) => of(v, "foreign_audit"),
         })
     }

@@ -420,7 +420,11 @@ fn run(mut ports: Vec<Port>, rx: Receiver<Order>, waker: Arc<Wake>, found: impl 
                     ports.iter_mut().for_each(|p| p.send_last());
                     return vec![];
                 }
-                Ok(Order::Leave) | Err(TryRecvError::Disconnected) => return ports,
+                Ok(Order::Leave) | Err(TryRecvError::Disconnected) => {
+                    // They are among the routers of the port already.
+                    let _ = news.into_iter().all(&found);
+                    return ports;
+                }
                 Err(TryRecvError::Empty) => break,
             }
         }

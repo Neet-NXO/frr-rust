@@ -173,10 +173,6 @@ impl Handle {
     pub fn replace(&self) -> Result<(), String> {
         self.0.replace().map(drop)
     }
-    /// How often that has happened.
-    pub fn replaced(&self) -> usize {
-        self.0.count.load(Ordering::Relaxed)
-    }
 }
 
 fn serve(l: &UnixListener, h: &zebra::Handle) -> ipc::Server {
@@ -197,16 +193,12 @@ impl Changes {
         Changes(within(ns, || NlSock::open(&groups, 4 << 20)).unwrap())
     }
     /// Their numbers, see `rtnetlink`.
-    fn all(&mut self) -> Vec<u16> {
+    pub fn all(&mut self) -> Vec<u16> {
         let mut v = vec![];
         while let Ok(Some(b)) = self.0.recv(false) {
             v.extend(nl::Msgs(b).map(|m| m.ty));
         }
         v
-    }
-    /// Those that do not depend on whether a neighbour answers.
-    pub fn seen(&mut self) -> Vec<u16> {
-        self.all().into_iter().filter(|t| !is_neighbor(*t)).collect()
     }
 }
 
@@ -304,11 +296,12 @@ impl Router {
         if let Err(e) = r {
             assert!(e.contains("clients in its own process"), "{e}");
         }
+        let c = changes.all();
         n.h.resume();
         let h = n.h.clone();
         n.fronts.iter_mut().for_each(|f| f.server = Some(serve(&f.listener, &h)));
         drop(n);
-        let (d, c) = (all.differences(&again), changes.all());
+        let d = all.differences(&again);
         if d.is_empty() && c.iter().all(|t| is_neighbor(*t)) || all.is_busy() {
             return None;
         }

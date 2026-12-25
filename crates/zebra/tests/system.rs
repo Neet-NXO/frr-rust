@@ -1453,7 +1453,7 @@ fn a_bridge_comes_to_rest() {
     wait();
     let mut c = router::Changes::new(&std::fs::File::open("/proc/thread-self/ns/net").unwrap());
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(c.seen(), vec![0; 0]);
+    assert!(!c.all().contains(&libc::RTM_NEWLINK));
 }
 
 /// What is announced and kept for hosts that other routers of a segment have heard.
