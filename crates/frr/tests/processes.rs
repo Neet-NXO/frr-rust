@@ -503,6 +503,50 @@ fn the_management_restarts() {
     t.end();
 }
 
+/// Processes that are not there, or die, while the next management starts: what was
+/// configured for them is not lost.
+fn the_management_restarts_alone() {
+    let t = Test::new("mgmt2", CONF);
+    let file = || std::fs::read_to_string(t.dir.join("frr.conf")).unwrap();
+    let copied = || {
+        let old = sorted(&t.conf());
+        eventually("copy", || std::fs::read_to_string(t.dir.join("v.d/running.conf")).is_ok_and(|c| sorted(&c) == old));
+        eventually("saved", || sorted(&file()) == old);
+        old
+    };
+    let bb = t.pid("bb");
+    kill(bb, libc::SIGKILL);
+    eventually("bb", || t.is_new("bb", bb));
+    assert_eq!(t.run("conf t;bfd;dd run;bb 8"), "");
+    let old = copied();
+    // While the management waits for one of them another one dies. That one has to wait before
+    // it is started again.
+    let (mgmt, bb, cc) = (t.pid("mgmt"), t.pid("bb"), t.pid("cc"));
+    kill(cc, libc::SIGSTOP);
+    kill(mgmt, libc::SIGKILL);
+    std::thread::sleep(Duration::from_secs(1));
+    kill(bb, libc::SIGKILL);
+    kill(cc, libc::SIGCONT);
+    eventually("restart", || t.run("show version") != "connection lost");
+    assert_eq!(sorted(&t.conf()), old, "{}", t.log());
+    eventually("bb", || t.all_up());
+    assert_eq!(t.run("conf t;bfd;aa 5"), "");
+    let old = copied();
+    assert!(old.contains(&" bb 8".into()), "{}", t.log());
+    // It goes on without one that does not come, but does not forget it.
+    let (mgmt, dd) = (t.pid("mgmt"), t.pid("dd"));
+    kill(dd, libc::SIGSTOP);
+    kill(mgmt, libc::SIGKILL);
+    std::thread::sleep(Duration::from_secs(40));
+    assert_eq!(sorted(&t.conf()), old, "{}", t.log());
+    assert!(t.pid("dd") == 0);
+    kill(dd, libc::SIGKILL);
+    eventually("dd", || t.is_new("dd", dd));
+    assert_eq!(t.run("conf t;bfd;aa 6"), "");
+    assert!(copied().contains(&" dd run".into()), "{}", t.log());
+    t.end();
+}
+
 fn the_main_process_is_killed() {
     let mut t = Test::new("main", CONF);
     let mut pids = t.pids();
@@ -1578,12 +1622,13 @@ fn main() -> ExitCode {
     if args.iter().any(|a| ["-f", "--child", "--codes", "upgrade"].contains(&a.as_str())) {
         return program();
     }
-    let all: [(&str, fn()); 25] = [
+    let all: [(&str, fn()); 26] = [
         ("processes_on_demand", processes_on_demand),
         ("protocols_die_alone", protocols_die_alone),
         ("configuration_goes_on_without_a_module", configuration_goes_on_without_a_module),
         ("the_rib_restarts", the_rib_restarts),
         ("the_management_restarts", the_management_restarts),
+        ("the_management_restarts_alone", the_management_restarts_alone),
         ("the_main_process_is_killed", the_main_process_is_killed),
         ("a_check_changes_nothing", a_check_changes_nothing),
         ("a_file_is_applied", a_file_is_applied),
