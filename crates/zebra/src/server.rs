@@ -573,6 +573,8 @@ impl Server {
         if s.opt.graceful.is_zero() {
             // Deleting the next hops takes the routes along, whatever their number.
             s.sweep_nexthops(&old);
+        } else {
+            s.filters.keep_old();
         }
         s.net.links = dump_links(&mut s.ctl)?;
         s.net.addrs = dump_addrs(&mut s.ctl)?;
@@ -636,7 +638,7 @@ impl Server {
             }
             self.timers();
             self.settle_rib();
-            if self.filters_dirty && self.sweep_at.is_none() {
+            if self.filters_dirty {
                 self.filters_dirty = false;
                 let t = self.evpn_filters() + &self.flow_filters() + &self.pbr_filters();
                 self.filters.set(t);

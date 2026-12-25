@@ -12,15 +12,22 @@ pub struct Filters {
     names: &'static [&'static str],
     /// Called with what has been written, and why it could not be.
     done: Option<Done>,
-    tx: Option<Sender<String>>,
+    tx: Option<Sender<(String, bool)>>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// What was asked for last.
     last: String,
+    /// Tables of a previous run stay as they are for now.
+    keep: bool,
     pub on_start: super::ThreadStart,
 }
 
 /// Those that follow from the state of the server.
 pub const TABLES: [&str; 4] = ["inet frr_evpn", "bridge frr_evpn", "inet frr_flowspec", "inet frr_pbr"];
+
+/// `text` without the tables `names`.
+fn without(text: &str, names: &[&str]) -> String {
+    text.split_inclusive("\n}\n").filter(|t| !names.iter().any(|n| t.starts_with(&format!("table {n} ")))).collect()
+}
 
 /// `old`: what is there now, as far as known.
 fn apply(names: &[&str], tables: &str, old: &str) -> io::Result<()> {
@@ -43,11 +50,18 @@ fn apply(names: &[&str], tables: &str, old: &str) -> io::Result<()> {
 
 impl Filters {
     pub fn new(names: &'static [&'static str], on_start: super::ThreadStart, done: Option<Done>) -> Filters {
-        Filters { names, done, tx: None, thread: None, last: String::new(), on_start }
+        Filters { names, done, tx: None, thread: None, last: String::new(), keep: false, on_start }
     }
 
-    /// To be called first: replaces the tables of a previous run.
+    /// To be called first, if at all: until `start`, tables that a previous run has left
+    /// stay, as what they were made from may not be back yet. Others are written at once.
+    pub fn keep_old(&mut self) {
+        self.keep = true;
+    }
+
+    /// Replaces the tables of a previous run.
     pub fn start(&mut self, tables: String) {
+        self.keep = false;
         self.last = "unknown".into();
         self.set(tables);
     }
@@ -62,19 +76,25 @@ impl Filters {
         }
         self.last = tables.clone();
         if self.tx.is_none() {
-            let (tx, rx) = channel::<String>();
+            let (tx, rx) = channel::<(String, bool)>();
             let (start, names, done) = (self.on_start.clone(), self.names, self.done.take());
             let t = std::thread::Builder::new().name("filters".into()).spawn(move || {
                 (start.0)();
                 let mut old = Command::new("nft").args(["list", "tables"]).output().map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).into_owned());
-                while let Ok(mut t) = rx.recv() {
+                let left: Vec<&str> = names.iter().copied().filter(|n| old.contains(n)).collect();
+                while let Ok((mut t, mut keep)) = rx.recv() {
                     while let Ok(newer) = rx.try_recv() {
-                        t = newer;
+                        (t, keep) = newer;
+                    }
+                    let kept = if keep { &left[..] } else { &[] };
+                    let names: Vec<&str> = names.iter().copied().filter(|n| !kept.contains(n)).collect();
+                    if !kept.is_empty() {
+                        t = without(&t, kept);
                     }
                     let mut error = None;
                     if names.iter().any(|n| t.contains(n) || old.contains(n)) {
-                        match apply(names, &t, &old) {
-                            Ok(()) => old = t.clone(),
+                        match apply(&names, &t, &old) {
+                            Ok(()) => old = t.clone() + &kept.join("\n"),
                             Err(e) => {
                                 crate::log!("packet filters: {e}");
                                 error = Some(e.to_string());
@@ -92,12 +112,13 @@ impl Filters {
             }
         }
         if let Some(tx) = &self.tx {
-            let _ = tx.send(tables);
+            let _ = tx.send((tables, self.keep));
         }
     }
 
     /// Remove everything and wait until that is done.
     pub fn stop(&mut self) {
+        self.keep = false;
         if !self.last.is_empty() {
             self.set(String::new());
         }
@@ -105,5 +126,19 @@ impl Filters {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tables_left_out() {
+        let [a, b, c] = ["inet a", "bridge a", "inet b"].map(|n| format!("table {n} {{\n chain x {{\n  drop\n }}\n chain in {{\n  jump x\n }}\n}}\n"));
+        let all = format!("{a}{b}{c}");
+        assert_eq!(without(&all, &[]), all);
+        assert_eq!(without(&all, &["bridge a"]), format!("{a}{c}"));
+        assert_eq!(without(&all, &["inet a", "inet b", "inet c"]), b);
     }
 }
