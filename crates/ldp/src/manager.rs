@@ -4,8 +4,8 @@ use crate::config::Config;
 use crate::engine::{Conn, Ldp, Out};
 use crate::packet::PORT;
 use filter::Filters;
-use module_api::handover::{self, bytes, time};
 use ldp_api::{Asking, LdpSync, RemoteLabels, Tunnel, TunnelSink};
+use module_api::handover::{self, bytes, time};
 use module_api::{
     debug, warn, CmdError, Command, ConfigLine, Context, Section, Stop, Subscription,
 };
