@@ -51,7 +51,22 @@ pub use service::{Services, Subscription};
 
 use std::fmt;
 use std::io::{self, Write};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+/// The version of FRR that has the same features, which is also how ours begins.
+pub const REFERENCE: &str = "10.7.1";
+
+/// Of this program: `10.7.1`, and `10.7.1.2` for our second revision of that. Cargo knows
+/// only three numbers, so in its files this one is `10.7.1+2`.
+pub fn version() -> &'static str {
+    static V: LazyLock<String> = LazyLock::new(|| env!("CARGO_PKG_VERSION").replace('+', "."));
+    &V
+}
+
+/// How programs introduce themselves.
+pub fn about() -> String {
+    format!("frr-rust {} (feature reference: FRR {REFERENCE})", version())
+}
 
 /// A protocol that can be started, and started again after a crash.
 pub trait Module: Send + Sync {

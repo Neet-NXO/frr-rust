@@ -84,6 +84,8 @@ struct State {
     unasked: bool,
     /// Since when it has been seen not to run.
     down_since: Option<Instant>,
+    /// The process that the present one has replaced, in an upgrade.
+    replaced: Option<i32>,
 }
 
 #[derive(Clone)]
@@ -101,6 +103,8 @@ struct Slot {
     demand: Option<Demand>,
     /// A process that waits for its module's configuration.
     conn: Mutex<Option<Conn>>,
+    /// One that is to take the place of the one that works.
+    successor: Mutex<Option<Conn>>,
 }
 
 enum Event {
@@ -222,7 +226,7 @@ impl Host {
             slots: modules.into_iter().map(|module| {
                 let remote = remote(module.name());
                 let demand = module.demand().filter(|_| remote);
-                Slot { remote, state: Mutex::new(State { idle: demand.is_some(), ..Default::default() }), demand, module, conn: Mutex::default() }
+                Slot { remote, state: Mutex::new(State { idle: demand.is_some(), ..Default::default() }), demand, module, conn: Mutex::default(), successor: Mutex::default() }
             }).collect(),
             services: Services::default(),
             grammar,
@@ -309,6 +313,11 @@ impl Host {
                         warn!("unexpected process {} ({})", c.pid, c.name);
                         continue;
                     };
+                    if c.takes_over {
+                        // Somebody waits for it.
+                        *lock(&self.slots[i].successor) = Some(c);
+                        continue;
+                    }
                     *lock(&self.slots[i].conn) = Some(c);
                     self.arrived.notify_all();
                     let _ = lock(&self.tx).send(Event::Arrived(i));
@@ -530,9 +539,25 @@ impl Host {
 
     /// Keep a copy of the running configuration.
     fn snapshot(&self) {
+        if self.run_dir.is_some() {
+            self.keep_copy(self.running().render());
+        }
+    }
+
+    /// The same at the end, when somebody may have the lock who goes on for long.
+    pub(crate) fn last_snapshot(&self) {
+        let end = Instant::now() + Duration::from_secs(1);
+        while self.run_dir.is_some() && Instant::now() < end {
+            if let Ok(_o) = self.order.try_lock() {
+                return self.keep_copy(self.tree_of(None).render());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn keep_copy(&self, text: String) {
         let Some(d) = &self.run_dir else { return };
         let mut last = lock(&self.copy);
-        let text = self.running().render();
         if text != *last {
             match save(&d.join(SNAPSHOT), &text) {
                 Ok(()) => *last = text,
@@ -679,8 +704,7 @@ impl Host {
             for (n, r) in r.into_iter().enumerate().take(lines.len()).skip(shared) {
                 match r {
                     Err(CmdError::Unknown) if n >= own => {}
-                    // It only knows what is in the section, not the line that begins it.
-                    Err(CmdError::Unknown) if lines.get(n + 1).is_some_and(|l| l.path.last().is_some_and(|p| *p.1 == *lines[n].line)) => {}
+                    Err(CmdError::Unknown) if opens(&lines, n) => {}
                     Err(e) => warn!("{name}: '{}' after the restart: {e}", lines[n].line),
                     Ok(()) => {}
                 }
@@ -755,6 +779,14 @@ impl Host {
 
     /// Give statements to one module and note its configuration.
     fn feed(&self, i: usize, live: &Live, lines: &[ConfigLine]) -> Result<Vec<Result<(), CmdError>>, String> {
+        let (r, config) = self.deliver(i, live, lines)?;
+        let mut st = lock(&self.slots[i].state);
+        (st.config, st.unasked) = (config, false);
+        Ok(r)
+    }
+
+    /// Give statements to one module. Returns what it says to each, and its configuration.
+    fn deliver(&self, i: usize, live: &Live, lines: &[ConfigLine]) -> Result<(Vec<Result<(), CmdError>>, String), String> {
         let name = self.slots[i].module.name();
         let (tx, rx) = channel();
         let (l, v) = (live.clone(), lines.to_vec());
@@ -799,14 +831,142 @@ impl Host {
                 if r.len() != lines.len() {
                     warn!("{name}: {} results for {} statements", r.len(), lines.len());
                 }
-                let mut st = lock(&self.slots[i].state);
-                (st.config, st.unasked) = (config, false);
-                Ok(r)
+                Ok((r, config))
             }
             Err(e) => {
                 live.ctx.fail(e.clone());
                 Err(e)
             }
+        }
+    }
+
+    // ---- upgrades ----
+
+    /// Let a process of the new program take the place of one that works, so that nobody
+    /// notices. `main` asks the main process. Returns what has happened; `None` if the module
+    /// has no process just now.
+    pub(crate) fn replace_process(&self, name: &str, main: &dyn Fn(&str) -> Result<String, String>) -> Result<Option<String>, String> {
+        let i = self.slots.iter().position(|s| s.remote && s.module.name() == name).ok_or("no such module")?;
+        let slot = &self.slots[i];
+        let o = lock(&self.order);
+        let live = lock(&slot.state).live.clone();
+        let Some(old) = live.and_then(|l| l.remote).filter(|r| !r.has_ended()) else { return Ok(None) };
+        if slot.module.handover_format() == 0 || old.format == 0 {
+            drop(o);
+            return self.restart_module(name).map(|()| Some("restarted, since it cannot hand over its work".into()));
+        }
+        crate::upgrade::enough_memory(old.pid)?;
+        lock(&slot.successor).take();
+        let start = Instant::now();
+        let pid = main(&format!("successor {name}"))?.parse::<i32>().map_err(|e| e.to_string())?;
+        match self.replace_by(i, &old, pid) {
+            Ok((work, note)) => Ok(Some(format!("replaced in {:.1} s, during which it stood still for {} ms{note}", start.elapsed().as_secs_f32(), work.as_millis()))),
+            Err(e) => {
+                let _ = main(&format!("drop {name}"));
+                Err(e)
+            }
+        }
+    }
+
+    /// `pid`: the new process. Returns how long none of the two has worked. `order` is held.
+    fn replace_by(&self, i: usize, old: &Arc<Remote>, pid: i32) -> Result<(Duration, String), String> {
+        let slot = &self.slots[i];
+        let name = slot.module.name();
+        let end = Instant::now() + ARRIVE;
+        let conn = loop {
+            if let Some(c) = lock(&slot.successor).take_if(|c| c.pid == pid) {
+                break c;
+            }
+            if Instant::now() > end {
+                return Err("the new process does not start".into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let generation = lock(&slot.state).generation + 1;
+        let why = Arc::new(Mutex::new(None));
+        let (tx, w) = (Mutex::new(lock(&self.tx).clone()), why.clone());
+        let ctx = Context::new(Setup {
+            module: name,
+            generation,
+            restarted: false,
+            takes_over: true,
+            state_dir: self.opt.state_dir.clone(),
+            services: self.services.clone(),
+            // Of no interest to anybody until it works.
+            on_failure: Box::new(move |f| {
+                lock(&w).get_or_insert(f.reason.clone());
+                let _ = lock(&tx).send(Event::Failed(f));
+            }),
+        });
+        let (c, tx) = (ctx.clone(), Mutex::new(lock(&self.tx).clone()));
+        let new = Remote::new(conn, move |e| match e {
+            End::Failed(e) => c.fail(e),
+            End::Restart(e) => drop(lock(&tx).send(Event::Left(i, generation, e))),
+        });
+        let new = Arc::new(new.map_err(|e| e.to_string())?);
+        let live = Live { ctx, instance: new.clone(), remote: Some(new.clone()) };
+        let _ = new.ask(Op::Log, lock(&self.log).as_bytes());
+        self.monitors.attach(name, &new, true);
+
+        // It gets the same as after a restart.
+        let config = old.config().ok_or("it does not answer")?;
+        let mut lines = self.shared_lists(name);
+        let shared = lines.len();
+        lines.extend(tree::numbered(&config).0);
+        let failed = |e: String| format!("the new process has failed: {}", lock(&why).take().unwrap_or(e));
+        let r = self.deliver(i, &live, &lines).map_err(failed)?.0;
+        for (n, r) in r.into_iter().enumerate().take(lines.len()).skip(shared) {
+            match r {
+                Err(CmdError::Unknown) if opens(&lines, n) => {}
+                Err(e) => return Err(format!("the new version does not accept '{}': {e}", lines[n].line)),
+                Ok(()) => {}
+            }
+        }
+        // It returns once the RIB has answered with all that it has for this one.
+        let (tx, rx) = channel();
+        let l = live.clone();
+        std::thread::Builder::new().name(format!("{name}-loaded")).spawn(move || {
+            l.instance.loaded(true);
+            let _ = tx.send(());
+        }).map_err(|e| e.to_string())?;
+        if rx.recv_timeout(CONFIGURE).is_err() || live.ctx.has_failed() {
+            return Err(failed("it does not answer".into()));
+        }
+        let now = new.config().ok_or_else(|| failed("it does not answer".into()))?;
+        let has = Tree::parse(&now);
+        let less: Vec<_> = tree::numbered(&config).0.into_iter().filter(|l| !has.contains(l)).collect();
+        let note = less.first().map_or(String::new(), |l| format!("; its configuration is shown without '{}'{}", l.line, if less.len() > 1 { format!(" and {} others", less.len() - 1) } else { String::new() }));
+        let start = Instant::now();
+        if let Err(e) = crate::remote::replace(old, &new) {
+            return Err(e.why + if e.goes_on { "" } else { "; the old process has ended" });
+        }
+        let took = start.elapsed();
+        {
+            let mut st = lock(&slot.state);
+            (st.live, st.generation, st.replaced, st.config) = (Some(live), generation, Some(old.pid), now);
+        }
+        // Somebody may have changed this meanwhile.
+        let _ = new.ask(Op::Log, lock(&self.log).as_bytes());
+        let _ = new.ask(Op::Snmp, lock(&self.snmp).as_bytes());
+        Ok((took, note))
+    }
+
+    /// After a process has died over a command: whether that was because another one has
+    /// taken its place.
+    fn replaced(&self, i: usize, l: &Live) -> Option<Live> {
+        let old = l.remote.as_ref()?.pid;
+        let end = Instant::now() + STOP;
+        loop {
+            let st = lock(&self.slots[i].state);
+            let now = st.live.clone()?;
+            if now.remote.as_ref()?.pid != old {
+                return Some(now).filter(|_| st.replaced == Some(old));
+            }
+            drop(st);
+            if Instant::now() > end {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -853,6 +1013,8 @@ impl Host {
 
     fn failed(&self, f: Failure) {
         let Some(i) = self.slots.iter().position(|s| s.module.name() == f.module) else { return };
+        // Another one can be about to take its place.
+        let _o = self.slots[i].remote.then(|| lock(&self.order));
         let wait = {
             let mut st = lock(&self.slots[i].state);
             if st.generation != f.generation || (self.slots[i].remote && st.live.is_none()) {
@@ -868,7 +1030,6 @@ impl Host {
         if self.slots[i].remote {
             error!("{} failed: {}", f.module, f.reason);
             // The main process starts it again.
-            let _o = lock(&self.order);
             self.halt(i, Stop::Restart);
             lock(&self.slots[i].state).restarts += 1;
             return;
@@ -1065,6 +1226,11 @@ impl Host {
         let (tx, rx) = channel();
         lock(&self.tx).send(Event::Restart(i, tx)).map_err(|_| "shutting down")?;
         rx.recv().unwrap_or_else(|_| Err("shutting down".into()))
+    }
+
+    /// Where the sockets are, if there are other processes.
+    pub fn run_dir(&self) -> Result<&Path, String> {
+        self.run_dir.as_deref().ok_or_else(|| "there is only one process".into())
     }
 
     /// Settings of the command line, lists and maps, as in the configuration.
@@ -1312,6 +1478,11 @@ impl Host {
     pub fn running_of(&self, name: Option<&str>) -> Tree {
         // Not while a module starts and has only a part of it.
         let _o = lock(&self.order);
+        self.tree_of(name)
+    }
+
+    /// The same; `order` is held.
+    fn tree_of(&self, name: Option<&str>) -> Tree {
         let mut t = Tree::default();
         for (i, s) in self.slots.iter().enumerate().filter(|s| name.is_none_or(|n| n == s.1.module.name())) {
             t.merge(&self.config_of(i));
@@ -1368,7 +1539,13 @@ impl Host {
                     continue;
                 };
                 // A crash here does not touch the module's threads, so it goes on.
-                match l.ctx.guard(|| l.instance.command(line, out)) {
+                let mut out = Watched(out, false);
+                let mut r = l.ctx.guard(|| l.instance.command(line, &mut out));
+                let died = l.remote.as_ref().is_some_and(|r| r.has_ended()) && !matches!(r, Ok(Ok(())));
+                if let Some(l) = (died && !out.1).then(|| self.replaced(i, &l)).flatten() {
+                    r = l.ctx.guard(|| l.instance.command(line, &mut out));
+                }
+                match r {
                     Ok(Err(CmdError::Unknown)) => {}
                     Ok(r) => result = if result == Ok(()) { result } else { r },
                     Err(e) => result = Err(CmdError::Failed(format!("{}: internal error: {e}", s.module.name()))),
@@ -1454,6 +1631,23 @@ impl Host {
             let _ = std::fs::remove_file(self.history().join(format!("{n}.conf")));
         }
         Some(n)
+    }
+}
+
+/// Whether a statement begins a section that has something in it: a module may only know that.
+fn opens(lines: &[ConfigLine], n: usize) -> bool {
+    lines.get(n + 1).is_some_and(|l| l.path.last().is_some_and(|p| *p.1 == *lines[n].line))
+}
+
+/// Notes whether anything has been written.
+struct Watched<'a>(&'a mut dyn Write, bool);
+impl Write for Watched<'_> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.1 |= !b.is_empty();
+        self.0.write(b)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
     }
 }
 

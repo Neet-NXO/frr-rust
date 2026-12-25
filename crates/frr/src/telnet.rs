@@ -98,7 +98,7 @@ impl Settings {
             length: None,
             advanced: false,
             access: [None, None],
-            banner: format!("\nHello, this is frr-rust {}.\n\n", env!("CARGO_PKG_VERSION")),
+            banner: format!("\nHello, this is frr-rust {}.\n\n", module_api::version()),
         };
         for l in conf.lines() {
             let w: Vec<&str> = l.split_whitespace().collect();
