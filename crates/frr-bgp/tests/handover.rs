@@ -232,6 +232,29 @@ fn messages_cut_anywhere() {
     assert_eq!((&v["messageStats"]["updatesRecv"], &v["messageStats"]["notificationsSent"]), (&(one.len() + 1).into(), &0.into()));
 }
 
+/// The same with messages that are longer than what a session reads at once in the beginning.
+#[test]
+fn long_messages_cut() {
+    let mut d = passive(65, 64, "");
+    let mut m = Manual::connect(64, 65, d.port);
+    m.establish(&Open { ext_msg: true, ..Manual::open(64) });
+    let mut routes = 0;
+    for cut in [8191, 8192, 8193, 30_000, 60_000] {
+        let at = Attrs { nexthop: "127.0.0.64".parse().unwrap(), flags: F_NEXTHOP, as_path: aspath::from_seq(&[65001]), ..Default::default() };
+        let k: Vec<Key> = (routes..routes + 15_500).map(|i: u32| Key::V4(((i << 8) | 0x1000_0000).to_be_bytes(), 24)).collect();
+        let mut pk = update::Packed::default();
+        update::build_announce(&at, Family::V4Unicast, EncodeCtx { as4: true, ibgp: false }, wire::MAX_EXT_MSG, false, &k, |k, o| nlri::encode(Family::V4Unicast, k.as_ref(), None, 0, None, o), &mut pk);
+        assert_eq!(pk.messages, 1);
+        m.s.write_all(&pk.data[..cut]).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        d.replace();
+        m.s.write_all(&pk.data[cut..]).unwrap();
+        routes += 15_500;
+        d.wait("show memory", &format!("{routes} prefixes, {routes} paths"));
+    }
+    assert_eq!(d.about(64)["connectionsEstablished"], 1);
+}
+
 /// Read messages for this time, sending KEEPALIVEs. Returns how many UPDATEs there were, and
 /// the longest pause.
 fn listen(m: &mut Manual, time: Duration) -> (usize, Duration) {

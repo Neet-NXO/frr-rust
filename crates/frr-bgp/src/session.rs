@@ -952,8 +952,8 @@ impl Task {
         let alive = Arc::new(Alive { start: Instant::now(), last: AtomicU64::new(0), busy: AtomicBool::new(false) });
         let (park, parked) = watch::channel(false);
         let n = read.len();
-        // Grows to READ_BUF only while the peer sends that much at once.
-        read.resize(n.max(4096).max(max.min(8192)), 0);
+        // With room behind it. Grows to READ_BUF only while the peer sends that much at once.
+        read.resize((2 * n).max(max.min(8192)), 0);
         let reader = Reader {
             r,
             buf: read,
