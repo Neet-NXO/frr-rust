@@ -8,6 +8,7 @@ use crate::engine::*;
 use crate::lsa::*;
 use crate::opaque::{EXT_LINK, EXT_PREFIX, GRACE, INTER_AS, ROUTER_INFO, TE};
 use igp::wire::{Rd, Wr};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -78,7 +79,7 @@ pub enum Event {
 type Given = BTreeMap<(Scope, u16, u32), Vec<u8>>;
 
 /// The engine's part.
-#[derive(Default)]
+#[derive(Serialize, Deserialize, Default)]
 pub struct Api {
     on: bool,
     /// What clients have registered.
@@ -274,7 +275,7 @@ impl Engine {
 }
 
 /// Which LSAs a client is interested in.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Default, PartialEq)]
 struct Filter {
     /// A bit for each type.
     types: u16,
@@ -300,7 +301,7 @@ impl Filter {
     }
 }
 
-#[derive(Default)]
+#[derive(Serialize, Deserialize, Default)]
 struct Client {
     types: BTreeSet<(u16, u8)>,
     filter: Filter,
@@ -314,10 +315,11 @@ pub struct ToClient {
     pub msg: Vec<u8>,
 }
 
-#[derive(Default)]
+#[derive(Serialize, Deserialize, Default)]
 pub struct Server {
     clients: BTreeMap<u32, Client>,
     reachable: BTreeSet<u32>,
+    #[serde(skip)]
     pub out: Vec<ToClient>,
 }
 

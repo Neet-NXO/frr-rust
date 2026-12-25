@@ -18,6 +18,7 @@
 //! Users call [`watch`], and may keep everything in a [`View`].
 
 pub mod ipc;
+mod keep;
 mod model;
 
 pub use model::*;
@@ -26,7 +27,10 @@ use module_api::{Services, Subscription};
 use rib_api::wire::lock;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+/// This and everything in it goes from one process to another of a different version: only new
+/// variants of enums are possible, at their end.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum Event {
     /// The first one for an origin has everything there is, even if that is nothing.
@@ -55,30 +59,42 @@ pub const OSPF6: usize = Protocol::Ospf6 as usize;
 pub const ISIS: usize = Protocol::Isis as usize;
 pub const FABRIC: usize = Protocol::Fabric as usize;
 
+/// How long the next one who has the database may take to repeat what is known of it. So
+/// nothing changes for users when the process of a protocol is replaced, or starts again and
+/// soon has its neighbours back.
+const KEEP: Duration = Duration::from_secs(15);
+
 /// Watch the databases of some protocols, whenever they run. Ends when the result is
 /// dropped, which must not happen in the sink.
 pub fn watch(services: &Services, from: &[Protocol], sink: impl Fn(Protocol, Event) + Send + Sync + 'static) -> Vec<Subscription> {
+    watch_and_keep(services, from, KEEP, sink)
+}
+
+fn watch_and_keep(services: &Services, from: &[Protocol], keep: Duration, sink: impl Fn(Protocol, Event) + Send + Sync + 'static) -> Vec<Subscription> {
     let sink = Arc::new(sink);
     let one = |p: &Protocol| match p {
-        Protocol::Ospf => follow::<OSPF>(services, sink.clone()),
-        Protocol::Ospf6 => follow::<OSPF6>(services, sink.clone()),
-        Protocol::Isis => follow::<ISIS>(services, sink.clone()),
-        Protocol::Fabric => follow::<FABRIC>(services, sink.clone()),
+        Protocol::Ospf => follow::<OSPF>(services, keep, sink.clone()),
+        Protocol::Ospf6 => follow::<OSPF6>(services, keep, sink.clone()),
+        Protocol::Isis => follow::<ISIS>(services, keep, sink.clone()),
+        Protocol::Fabric => follow::<FABRIC>(services, keep, sink.clone()),
     };
     from.iter().map(one).collect()
 }
 
-fn follow<const P: usize>(services: &Services, sink: Arc<dyn Fn(Protocol, Event) + Send + Sync>) -> Subscription {
+fn follow<const P: usize>(services: &Services, keep: Duration, sink: Arc<dyn Fn(Protocol, Event) + Send + Sync>) -> Subscription {
     let now = Mutex::new(None);
-    let protocol = Protocol::ALL[P];
+    let to = keep::End(keep::Keeper::new(keep, move |e| sink(Protocol::ALL[P], e)));
     services.watch::<Provider<P>>(move |p| {
         let mut now = lock(&now);
         // Nothing of the old one may come after this.
         if now.take().is_some() {
-            sink(protocol, Event::Closed);
+            to.0.close();
         }
-        let sink = sink.clone();
-        *now = p.map(|p| p.0.watch(Box::new(move |e| sink(protocol, e))));
+        if p.is_some() {
+            to.0.found();
+        }
+        let to = to.0.clone();
+        *now = p.map(|p| p.0.watch(Box::new(move |e| to.handle(e))));
     })
 }
 

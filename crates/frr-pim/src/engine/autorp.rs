@@ -10,14 +10,15 @@ const MAX_RPS: usize = 1024;
 /// Groups of an RP; `true` excludes a range.
 pub type Ranges = Vec<(Prefix, bool)>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AnnouncedRp {
     pub ranges: Ranges,
     /// 0: never.
     pub expires: Ms,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AutoRpState {
     /// From the mapping agent: what is in use.
     pub learned: BTreeMap<IpAddr, AnnouncedRp>,
@@ -40,12 +41,17 @@ pub(super) fn covers(r: &Ranges, g: IpAddr) -> Option<u8> {
 }
 
 impl Engine {
-    /// Follow the configuration.
+    /// The address of ours for this, if we shall be one.
+    pub(super) fn mapping_agent(&self) -> Option<IpAddr> {
+        self.conf.autorp.mapping.as_ref().and_then(|s| self.select_addr(s))
+    }
+
+    /// Follow the configuration, and that address.
     pub fn autorp_changed(&mut self) {
         let now = self.now;
         let c = &self.conf.autorp;
         let announce = !c.announce.is_empty();
-        let agent = c.mapping.as_ref().and_then(|s| self.select_addr(s));
+        let agent = self.mapping_agent();
         if !c.discovery && !self.autorp.learned.is_empty() {
             self.autorp.learned.clear();
             self.rps_changed = true;
@@ -127,7 +133,7 @@ impl Engine {
         self.autorp_arm();
     }
 
-    fn autorp_arm(&mut self) {
+    pub(super) fn autorp_arm(&mut self) {
         let a = &mut self.autorp;
         a.expire_at = a.learned.values().chain(a.heard.values()).map(|r| r.expires).filter(|t| *t != 0).min().unwrap_or(0);
         let t = [a.expire_at, a.announce_at, a.discover_at].into_iter().filter(|t| *t != 0).min();

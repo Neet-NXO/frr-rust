@@ -3,7 +3,8 @@
 use super::*;
 
 /// The unicast route to an address, fully resolved.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Route {
     pub nexthops: Vec<NextHop>,
     /// The address is on a subnet of ours.
@@ -17,14 +18,15 @@ pub struct Route {
     pub learned: Option<(IpAddr, u32)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct NextHop {
     /// `None`: the address itself, on the link.
     pub gateway: Option<IpAddr>,
     pub ifindex: u32,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Tracked {
     pub users: u32,
     /// `None` until the RIB has answered.
@@ -32,7 +34,8 @@ pub struct Tracked {
 }
 
 /// Where packets from an address should come from.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Rpf {
     pub vif: Option<u8>,
     /// The PIM neighbor to send Joins to.
