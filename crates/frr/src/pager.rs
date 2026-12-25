@@ -15,18 +15,23 @@ pub struct Pager<'a> {
     left: usize,
     /// The user has seen enough.
     pub quit: bool,
+    /// They have not answered. It is no use to ask again.
+    pub failed: Option<io::ErrorKind>,
 }
 
 impl<'a> Pager<'a> {
     pub fn new(out: &'a mut dyn Write, key: &'a mut dyn FnMut() -> io::Result<Option<u8>>, height: usize) -> Pager<'a> {
-        Pager { out, key, height, left: height, quit: false }
+        Pager { out, key, height, left: height, quit: false, failed: None }
     }
 
     fn pause(&mut self) -> io::Result<()> {
         const TEXT: &str = " --More-- (space: next, enter: one line, a: all, q: quit) ";
+        if let Some(e) = self.failed {
+            return Err(e.into());
+        }
         self.out.write_all(TEXT.as_bytes())?;
         self.out.flush()?;
-        let b = (self.key)()?;
+        let b = (self.key)().inspect_err(|e| self.failed = Some(e.kind()))?;
         write!(self.out, "\r{}\r", " ".repeat(TEXT.len()))?;
         match b {
             None => return Err(io::ErrorKind::UnexpectedEof.into()),

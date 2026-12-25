@@ -273,13 +273,18 @@ impl RouteMap {
         let e = self.entries.get_mut(&seq).ok_or_else(|| module_api::absent("the entry is gone"))?;
         if no {
             // With a value, it must be one that could be ours.
-            if w.len() > HEADS[head].len() {
-                clause(head, w)?;
+            let r = if w.len() > HEADS[head].len() && w != ["on-match", "goto"] { clause(head, w).map(drop) } else { Ok(()) };
+            if matches!(r, Ok(()) | Err(CmdError::Unknown)) {
+                e.clauses.retain(|c| c.0 != head);
             }
-            e.clauses.retain(|c| c.0 != head);
-            return Ok(());
+            return r;
         }
-        let c = (head, w.join(" "), clause(head, w)?);
+        let c = (head, w.join(" "), clause(head, w).inspect_err(|r| {
+            // What only a protocol knows, such as `set metric rtt`, takes the place of ours.
+            if *r == CmdError::Unknown {
+                e.clauses.retain(|c| c.0 != head);
+            }
+        })?);
         match e.clauses.iter_mut().find(|c| c.0 == head) {
             Some(old) => *old = c,
             None => e.clauses.push(c),

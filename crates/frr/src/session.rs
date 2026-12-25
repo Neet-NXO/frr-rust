@@ -8,13 +8,14 @@ use crate::logging::local_time;
 use crate::notices::{span, taken_back, Notices};
 use crate::check;
 use crate::password;
-use crate::plain::Plain;
+use crate::plain::{self, Plain};
 use crate::saving::Change;
 use crate::search::Filter;
 use crate::tree::{self, Tree};
 use crate::values::Values;
 use module_api::*;
 use std::io::{self, Write};
+use std::string::FromUtf8Error;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -351,6 +352,11 @@ impl Session {
         password::hide(&l) != l || password::hide(line) != line
     }
 
+    /// Whether each command is to be logged.
+    fn logs(&self) -> bool {
+        self.host.core_config().lines().any(|l| l == "log commands")
+    }
+
     /// Execute a line and report success. Errors are written like other output.
     pub fn execute(&mut self, line: &str, out: &mut dyn Write) -> io::Result<bool> {
         let line = line.trim();
@@ -358,10 +364,10 @@ impl Session {
             return Ok(true);
         }
         (self.warning, self.local) = (false, None);
-        if self.host.core_config().lines().any(|l| l == "log commands") {
+        if self.logs() {
             info!("command: {}", password::hide(&self.full(line)));
         }
-        let out: &mut dyn Write = &mut Plain(out);
+        let out: &mut dyn Write = &mut Plain::new(out);
         let first = line.split(' ').next().unwrap_or("");
         let config = self.mode != Mode::Exec && first != "do" && !is_show(first) && !is_help(first);
         // Pages are the business of whoever has the terminal.
@@ -733,13 +739,13 @@ impl Session {
         }
         // Until this is confirmed nothing is saved, so what came before must be.
         host.save(&c);
-        let old = old.render();
+        let old = host.before();
         let lines = std::mem::take(&mut self.candidate);
         let r = host.configure(&lines);
         if let Some((n, e)) = r.errors.first() {
             // All or nothing.
             let mut msg = format!("not committed: '{}': {e}", lines[*n].line);
-            for p in host.replace(&old) {
+            for p in host.take_back(&old) {
                 msg += &format!("\n% cannot take back {p}");
             }
             if let Some(d) = host.to_confirm() {
@@ -748,7 +754,7 @@ impl Session {
             self.candidate = lines;
             return Err(msg.into());
         }
-        host.archive(&old);
+        host.archive(&old.config);
         host.archive(&host.running().render());
         let before = host.set_confirm(minutes.map(|m| (Duration::from_secs(m * 60), old)));
         match minutes {
@@ -840,6 +846,9 @@ impl Session {
     fn debug(&mut self, line: &str, out: &mut dyn Write) -> Result {
         let _c = self.host.change(self.id)?;
         let what = ConfigLine { path: Arc::new([]), line: line.into() };
+        if kept::is_always_on(&what) {
+            return Ok(writeln!(out, "No effect: there are no such messages")?);
+        }
         if let Some((_, why)) = kept::without_effect(&[what]).first() {
             return Ok(writeln!(out, "No effect: {why}")?);
         }
@@ -1038,11 +1047,19 @@ impl Session {
     }
 
     /// The same for a file that the program at the other end has read, `vtysh -f`.
-    pub fn load(&mut self, name: &str, text: &str, out: &mut dyn Write) -> io::Result<bool> {
+    pub fn load(&mut self, name: &str, text: std::result::Result<String, FromUtf8Error>, out: &mut dyn Write) -> io::Result<bool> {
         self.warning = false;
-        let r = if self.level == Level::View { Err("not allowed before `enable`".into()) } else { self.merge(name, text, out) };
+        if self.logs() {
+            info!("command: vtysh -f {}", plain::line(name));
+        }
+        let r = match text {
+            _ if self.level == Level::View => Err("not allowed before `enable`".into()),
+            Ok(t) => self.merge(name, &t, out),
+            // With other characters in its place, a password would be another one.
+            Err(e) => Err(format!("{name}: {}; nothing of it is in effect", e.utf8_error()).into()),
+        };
         if let Err(e) = &r {
-            writeln!(Plain(out), "% {e}")?;
+            writeln!(Plain::new(out), "% {e}")?;
         }
         Ok(r.is_ok())
     }
@@ -1051,9 +1068,9 @@ impl Session {
     fn apply(&self, text: &str, mut opt: &[&str], out: &mut dyn Write) -> Result {
         let h = &self.host;
         let c = h.change(self.id)?;
-        let old = h.running().render();
+        let old = h.before();
         if let ["since", sum, rest @ ..] = opt {
-            if *sum != checksum(&old) {
+            if *sum != checksum(&old.config) {
                 return Err(CHANGED.into());
             }
             opt = rest;
@@ -1065,8 +1082,8 @@ impl Session {
             [] | ["confirm"] => None,
             ["check"] => {
                 drop(c);
-                let lines = Tree::parse(&old).diff(&capabilities::screened(&h.grammar, text).0, true);
-                return fail(check::run(&old, &lines)?.problems.into_iter().map(|(n, e)| format!("'{}': {e}", lines[n].line)).collect());
+                let lines = Tree::parse(&old.config).diff(&capabilities::screened(&h.grammar, text).0, true);
+                return fail(check::run(&old.config, &lines)?.problems.into_iter().map(|(n, e)| format!("'{}': {e}", lines[n].line)).collect());
             }
             ["confirmed", s] => Some(Duration::from_secs(s.parse().map_err(|_| "bad number")?)),
             _ => return Err(CmdError::Unknown),
@@ -1074,10 +1091,10 @@ impl Session {
         h.save(&c);
         let mut errors = h.replace(text);
         if !errors.is_empty() {
-            errors.extend(h.replace(&old).into_iter().map(|e| format!("cannot take back {e}")));
+            errors.extend(h.take_back(&old).into_iter().map(|e| format!("cannot take back {e}")));
             return fail(errors);
         }
-        h.archive(&old);
+        h.archive(&old.config);
         h.archive(&h.running().render());
         // Without a word about it, an earlier commit is still to be confirmed.
         if !opt.is_empty() {

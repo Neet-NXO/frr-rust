@@ -1,7 +1,6 @@
 //! The connection to `frr`. What it says is described in `frr::server`.
 
-use frr::password;
-use frr::server::{DONE, FOLLOW, KEEP, LEFT, LOAD, LOCAL, NOTICE, ONLY, TERMINAL, WARNING};
+use frr::server::{DONE, FOLLOW, LEFT, LOAD, LOCAL, NOTICE, ONLY, TERMINAL, WARNING};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -30,8 +29,8 @@ pub struct Client {
     terminal: bool,
     /// The only module that is asked for.
     module: Option<String>,
-    /// The command that shows the log here, if one does.
-    pub monitor: Option<String>,
+    /// The commands that show the log here, as they have to be said again.
+    pub monitor: Vec<String>,
     tx: UnixStream,
     pub rx: BufReader<UnixStream>,
     pub prompt: String,
@@ -45,15 +44,20 @@ impl Client {
     pub fn new(path: &str) -> io::Result<Client> {
         let tx = UnixStream::connect(path)?;
         let rx = BufReader::with_capacity(1 << 16, tx.try_clone()?);
-        Ok(Client { path: path.into(), terminal: false, module: None, monitor: None, tx, rx, prompt: String::new(), notices: VecDeque::new(), lost: false })
+        Ok(Client { path: path.into(), terminal: false, module: None, monitor: vec![], tx, rx, prompt: String::new(), notices: VecDeque::new(), lost: false })
     }
 
     /// The same for somebody at a terminal.
     pub fn at_terminal(path: &str) -> io::Result<Client> {
         let mut c = Client::new(path)?;
-        c.ask(TERMINAL, &mut io::sink())?;
-        c.terminal = true;
+        c.sit()?;
         Ok(c)
+    }
+
+    fn sit(&mut self) -> io::Result<()> {
+        self.ask(TERMINAL, &mut io::sink())?;
+        self.terminal = true;
+        Ok(())
     }
 
     /// Ask only for this module. False if there is none of that name, which `out` says.
@@ -67,17 +71,28 @@ impl Client {
         self.prompt.ends_with("> ")
     }
 
-    /// In the same state as ours, but not in the configuration mode.
-    fn another(&self) -> io::Result<Client> {
-        let mut c = if self.terminal { Client::at_terminal(&self.path)? } else { Client::new(&self.path)? };
+    /// How long to wait for each part of an answer.
+    pub fn limit(&self, time: Duration) -> io::Result<()> {
+        self.tx.set_read_timeout(Some(time))
+    }
+
+    /// In the same state as ours, but not in the configuration mode. While nobody is there
+    /// who would answer, one can connect all the same.
+    fn another(&self, time: Duration) -> io::Result<Client> {
+        let mut c = Client::new(&self.path)?;
+        c.limit(time.max(Duration::from_millis(100)))?;
+        if self.terminal {
+            c.sit()?;
+        }
         if let Some(m) = &self.module {
             c.only(m, &mut io::sink())?;
         }
-        if let Some(m) = &self.monitor {
+        for m in &self.monitor {
             c.ask(m, &mut io::sink())?;
-            c.monitor = Some(m.clone());
         }
+        c.monitor.clone_from(&self.monitor);
         c.ask(if self.looks() { "disable" } else { "" }, &mut io::sink())?;
+        c.tx.set_read_timeout(None)?;
         Ok(c)
     }
 
@@ -86,7 +101,7 @@ impl Client {
     pub fn again(&mut self, time: Duration) -> io::Result<()> {
         let end = Instant::now() + time;
         loop {
-            match self.another() {
+            match self.another(end.saturating_duration_since(Instant::now())) {
                 Ok(mut c) => {
                     self.notices.append(&mut c.notices);
                     c.notices = std::mem::take(&mut self.notices);
@@ -105,6 +120,7 @@ impl Client {
         self.lost |= r.is_err();
         r.map_err(|e| match e.kind() {
             io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => io::Error::new(io::ErrorKind::ConnectionReset, "frr has ended"),
+            io::ErrorKind::WouldBlock => io::Error::new(io::ErrorKind::TimedOut, "it is not running, or busy"),
             _ => e,
         })
     }
@@ -195,12 +211,6 @@ impl Client {
         }
         out.flush()?;
         Ok(Answer { status: self.status()?, local })
-    }
-
-    /// Whether a line can be kept, since there is no password in it.
-    pub fn keeps(&mut self, line: &str) -> bool {
-        let known = self.ask(&format!("{KEEP}{line}"), &mut io::sink()).map(|a| a.status == Status::Done);
-        known.unwrap_or_else(|_| password::hide(line) == line)
     }
 
     /// Add statements to the configuration. `name`: where they are from.

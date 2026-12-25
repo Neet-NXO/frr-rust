@@ -181,6 +181,7 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 - 没有配置 `maximum-paths` 时最多使用 16 条等价路径；FRR 的官方软件包是 256 条，编译时没有指定则是 16 条。
 - 计时：没有配置 `coalesce-time` 时，空闲状态下的变化立即通告，FRR 至少等待 1 秒；连接失败后的重试间隔固定，FRR 逐次加倍到 120 秒；等待对方 OPEN 的时间是 RFC 4271 建议的 240 秒，FRR 用 hold time。BFD 严格模式下 hold time 为 0 的会话在 BFD 断开时立即结束，不等待 `hold-time N`。
 - 还没有 AS 号的邻居（只写了 `peer-group` 或 `interface`）保留在配置中，状态为 `Idle`，与 FRR 相同。只写了其他设置、既没有 AS 也不属于任何组的地址仍然报错。
+- `no` 后面的值与配置中的不同时，只能有一个值的语句同样被删除，与 FRR 相同（例如配置为 `timers bgp 10 30` 时执行 `no timers bgp 3 9`）。`remote-as` 例外：FRR 会因此删除整个邻居，这里提示没有可删除的内容。
 - `show`：邻居按地址排序；路由没有版本号，因此没有 `show bgp ... version N`；update group 的内部计数和 `debug bgp lptest` 没有对应物。
 - BGP4V2-MIB 另有文本形式的 AS 路径；遍历路由表时，顺序以开始遍历时为准。
 

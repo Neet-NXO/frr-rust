@@ -70,10 +70,17 @@ impl Shell {
     pub fn done(&mut self, line: &str) {
         let w: Vec<&str> = line.split_whitespace().skip_while(|w| *w == "do").collect();
         let monitor = |a: &str, b: &str| "terminal".starts_with(a) && "monitor".starts_with(b);
-        match w[..] {
-            [t, m, ..] if monitor(t, m) => self.client.monitor = Some(line.into()),
-            ["no", t, m, ..] | [t, "no", m, ..] if monitor(t, m) => self.client.monitor = None,
-            _ => {}
+        let (on, module) = match w[..] {
+            ["no", t, m, ref module @ ..] | [t, "no", m, ref module @ ..] if monitor(t, m) => (false, module),
+            [t, m, ref module @ ..] if monitor(t, m) => (true, module),
+            _ => return,
+        };
+        // One for all is the last word, one for a module is about that.
+        let all = &mut self.client.monitor;
+        let line = w.join(" ");
+        all.retain(|l| !module.is_empty() && *l != line);
+        if on || !module.is_empty() {
+            all.push(line);
         }
     }
 

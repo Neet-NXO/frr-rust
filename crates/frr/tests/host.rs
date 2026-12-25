@@ -82,7 +82,9 @@ impl Instance for Live {
                     _ => g.retain(|o| o.line != w.join(" ")),
                 }
                 if !no {
-                    g.push(l.clone());
+                    // However many zeros precede a number.
+                    let line = l.line.replace(" value 0", " value ");
+                    g.push(ConfigLine { line, ..l.clone() });
                     g.sort_by(|a, b| b.line.cmp(&a.line));
                 }
                 Ok(())
@@ -304,7 +306,7 @@ fn unconfirmed_commit_is_taken_back() {
     t.run("conf t;bfd;aa value 1;end");
     let old = t.run("show run");
     t.run("conf t;bfd;aa value 2;end");
-    t.host.set_confirm(Some((Duration::from_millis(10), old.clone())));
+    t.host.set_confirm(Some((Duration::from_millis(10), old.clone().into())));
     let end = Instant::now() + Duration::from_secs(20);
     while t.run("show run") != old {
         assert!(Instant::now() < end);
@@ -330,19 +332,19 @@ fn reminders_before_going_back() {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    t.host.set_confirm(Some((Duration::from_millis(10_200), old.clone())));
+    t.host.set_confirm(Some((Duration::from_millis(10_200), old.clone().into())));
     assert_eq!(t.run("commit cancel;commit cancel"), "% nothing to take back\n");
     for n in [&a, &b] {
         assert_eq!(next(n), "the last commit has been taken back by `commit cancel`");
     }
     t.run("conf t;bfd;aa value 2;end");
-    t.host.set_confirm(Some((Duration::from_millis(10_200), old.clone())));
+    t.host.set_confirm(Some((Duration::from_millis(10_200), old.clone().into())));
     for n in [&a, &b] {
         assert_eq!(next(n), "the last commit, with all changes since, is taken back in 10 seconds unless you enter `commit`");
     }
     assert_eq!(t.run("commit;commit"), "Confirmed: the last commit stays\n% nothing to confirm\n");
     drop(b);
-    t.host.set_confirm(Some((Duration::from_millis(50), old.clone())));
+    t.host.set_confirm(Some((Duration::from_millis(50), old.clone().into())));
     assert_eq!(next(&a), "the last commit was not confirmed and has been taken back");
     assert_eq!(t.run("show run"), old);
     assert!(a.pop().is_none());
@@ -435,7 +437,7 @@ fn confirmation_at_the_last_moment() {
     let old = t.run("show run");
     t.run("conf t;bfd;aa value 2;end");
     let c = t.host.committing();
-    t.host.set_confirm(Some((Duration::from_millis(20), old)));
+    t.host.set_confirm(Some((Duration::from_millis(20), old.into())));
     std::thread::sleep(Duration::from_millis(200));
     assert!(t.host.to_confirm().is_some_and(|d| d.is_zero()));
     t.host.set_confirm(None);
@@ -528,6 +530,48 @@ fn debug_as_a_command() {
     assert!(!t.file().contains("debug"), "{}", t.file());
     // There is nothing to log about this.
     assert_eq!(t.run("debug ospf event"), "No effect: there is no such debugging output\n");
+    assert_eq!(t.run("no debug ospf6 mess unk;debug ospf6 message unknown"), "No effect: there are no such messages\n".repeat(2));
+    assert!(!t.host.running().render().contains("debug"));
+    // A commit that is taken back takes nothing else with it.
+    let commit = |t: &mut Test, l: &str| t.run(&format!("conf tr;{l};end"));
+    t.run("debug aa one");
+    assert!(commit(&mut t, "debug aa one;debug aa two;bfd;aa refuse;commit").contains("% not committed: 'aa refuse'"));
+    assert_eq!(now(&t), (String::new(), 1));
+    t.run("discard;end");
+    commit(&mut t, "debug aa one;debug aa two;commit confirmed 5");
+    assert_eq!(now(&t), ("debug aa one,debug aa two".into(), 2));
+    t.run("commit cancel");
+    assert_eq!(now(&t), (String::new(), 1));
+    // While the module is down.
+    let mut starts = t.starts()[0];
+    while t.host.modules()[0].up.is_some() {
+        t.run("aa boom");
+        starts += 1;
+        let end = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < end && t.starts()[0] < starts {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert!(t.run("conf t;debug aa two;end").contains("kept for aa"));
+    assert_eq!(now(&t).0, "debug aa two");
+    t.wait(&[starts]);
+    assert_eq!(now(&t), ("debug aa two".into(), 2));
+    t.run("no debug aa one");
+    assert_eq!(now(&t), ("debug aa two".into(), 1));
+}
+
+/// A module can show a statement in another way than it was written.
+#[test]
+fn other_spellings() {
+    let mut t = Test::with(&["aa", "bb"], Some("bfd\n aa value 07\n bb list 1\nexit\n"));
+    assert!(t.host.running().render().contains(" aa value 7\n"));
+    assert_eq!(t.run("configuration reload"), "");
+    std::fs::write(t.dir.join("frr.conf"), "bfd\n aa value 08\n bb list 2\nexit\n").unwrap();
+    assert_eq!(t.run("configuration reload"), "");
+    assert_eq!(t.host.running().render(), "!\nbfd\n aa value 8\n bb list 2\nexit\n!\n");
+    // What is not accepted is still said.
+    std::fs::write(t.dir.join("frr.conf"), "bfd\n aa value 09\n bb refuse\nexit\n").unwrap();
+    assert!(t.run("configuration reload").contains("'bb refuse': refused"));
 }
 
 /// The file follows without a word, but not for each statement.
@@ -749,6 +793,6 @@ fn exclusive() {
     assert_eq!(t.run("configure exclusive"), "% a commit is still to be confirmed\n");
     assert_eq!(t.run("configuration lock x confirming"), "");
     let old = t.file();
-    t.host.set_confirm(Some((Duration::from_millis(10), String::new())));
+    t.host.set_confirm(Some((Duration::from_millis(10), String::new().into())));
     t.eventually("taken back", |t| t.host.running().render() == old);
 }

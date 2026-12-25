@@ -3,35 +3,57 @@
 
 use std::io::{self, Write};
 
-/// Control characters, also those behind the byte 0xc2 in UTF-8.
-fn harmful(before: u8, b: u8) -> bool {
-    (b < b' ' && b != b'\n' && b != b'\t') || b == 0x7f || (before == 0xc2 && b < 0xa0)
+/// Before a control character of two bytes in UTF-8, and others.
+const LEAD: u8 = 0xc2;
+
+pub struct Plain<'a> {
+    out: &'a mut dyn Write,
+    /// `LEAD` was the last byte. What it is depends on the next one.
+    held: bool,
 }
 
-pub struct Plain<'a>(pub &'a mut dyn Write);
+impl<'a> Plain<'a> {
+    pub fn new(out: &'a mut dyn Write) -> Plain<'a> {
+        Plain { out, held: false }
+    }
+}
 
 impl Write for Plain<'_> {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        let mut last = 0;
-        if !b.iter().any(|b| harmful(std::mem::replace(&mut last, *b), *b)) {
-            self.0.write_all(b)?;
-        } else {
-            let mut v: Vec<u8> = Vec::with_capacity(b.len());
-            for b in b {
-                let before = v.last().copied().unwrap_or(0);
-                if harmful(before, *b) {
-                    v.truncate(v.len() - usize::from(before == 0xc2));
-                    v.push(b'.');
-                } else {
-                    v.push(*b);
-                }
-            }
-            self.0.write_all(&v)?;
+        let harmful = |b: u8| (b < b' ' && b != b'\n' && b != b'\t') || b == 0x7f;
+        if !self.held && !b.iter().any(|b| *b == LEAD || harmful(*b)) {
+            self.out.write_all(b)?;
+            return Ok(b.len());
         }
+        let mut v: Vec<u8> = Vec::with_capacity(b.len() + 1);
+        for b in b {
+            let second = std::mem::take(&mut self.held);
+            if second && (0x80..0xa0).contains(b) {
+                v.push(b'.');
+                continue;
+            }
+            if second {
+                v.push(LEAD);
+            }
+            match *b {
+                LEAD => self.held = true,
+                b if harmful(b) => v.push(b'.'),
+                b => v.push(b),
+            }
+        }
+        self.out.write_all(&v)?;
         Ok(b.len())
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        self.out.flush()
+    }
+}
+
+impl Drop for Plain<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            let _ = self.out.write_all(&[LEAD]);
+        }
     }
 }
 
@@ -47,9 +69,28 @@ mod tests {
     #[test]
     fn characters() {
         let mut o = vec![];
-        write!(Plain(&mut o), "a\tb\u{e9}\n").unwrap();
-        write!(Plain(&mut o), "name\0{}r# \n{}output file x\x1b[2J\r\u{9b}2J", '0', '\x04').unwrap();
+        write!(Plain::new(&mut o), "a\tb\u{e9}\n").unwrap();
+        write!(Plain::new(&mut o), "name\0{}r# \n{}output file x\x1b[2J\r\u{9b}2J", '0', '\x04').unwrap();
         assert_eq!(String::from_utf8(o).unwrap(), "a\tb\u{e9}\nname.0r# \n.output file x.[2J..2J");
         assert_eq!(line("a\nb\x02c"), "a b c");
+    }
+
+    /// Output arrives in pieces that end anywhere.
+    #[test]
+    fn pieces() {
+        let s = "1 \u{b0}C \u{9b}2J \u{e9}\u{85}\x1b[m \u{2603}\u{80}";
+        let cut = |n: usize| {
+            let mut o = vec![];
+            let mut p = Plain::new(&mut o);
+            s.as_bytes().chunks(n).for_each(|b| p.write_all(b).unwrap());
+            drop(p);
+            String::from_utf8(o).unwrap()
+        };
+        for n in 1..=s.len() {
+            assert_eq!(cut(n), "1 \u{b0}C .2J \u{e9}..[m \u{2603}.", "{n}");
+        }
+        let mut o = vec![];
+        Plain::new(&mut o).write_all(&[b'a', LEAD]).unwrap();
+        assert_eq!(o, [b'a', LEAD]);
     }
 }

@@ -136,6 +136,13 @@ impl Settings {
     }
 }
 
+enum Part {
+    Byte(u8),
+    /// Something of telnet itself.
+    Nothing,
+    End,
+}
+
 /// What is typed, without telnet's own messages.
 struct Input {
     s: BufReader<TcpStream>,
@@ -153,23 +160,31 @@ impl Input {
     /// The next byte, or a notice if one comes first. `rest`: how long to wait for it.
     fn key(&mut self, notices: &Notices, enabled: bool, rest: Option<Duration>) -> io::Result<Option<Key>> {
         let end = rest.map(|t| Instant::now() + t).or(self.timeout.map(|t| self.since + t));
-        while self.s.buffer().is_empty() {
+        loop {
             if let Some(n) = self.columns.take() {
                 return Ok(Some(Key::Columns(n)));
             }
-            let mut fds = [sys::watch(self.s.get_ref(), false), sys::watch(&notices.wake, false)];
-            if sys::poll(&mut fds, end.map(|e| e.saturating_duration_since(Instant::now()))) == 0 && end.is_some_and(|e| e <= Instant::now()) {
-                return if rest.is_some() { Ok(Some(Key::Rest)) } else { Err(io::ErrorKind::TimedOut.into()) };
+            if self.s.buffer().is_empty() {
+                let mut fds = [sys::watch(self.s.get_ref(), false), sys::watch(&notices.wake, false)];
+                if sys::poll(&mut fds, end.map(|e| e.saturating_duration_since(Instant::now()))) == 0 && end.is_some_and(|e| e <= Instant::now()) {
+                    return if rest.is_some() { Ok(Some(Key::Rest)) } else { Err(io::ErrorKind::TimedOut.into()) };
+                }
+                if let Some(n) = notices.pop().filter(|_| enabled) {
+                    return Ok(Some(Key::Notice(n)));
+                }
+                if fds[0].revents == 0 {
+                    continue;
+                }
             }
-            if let Some(n) = notices.pop().filter(|_| enabled) {
-                return Ok(Some(Key::Notice(n)));
-            }
-            if fds[0].revents != 0 {
-                break;
+            match self.part()? {
+                Part::End => return Ok(None),
+                Part::Byte(b) => {
+                    self.since = Instant::now();
+                    return Ok(Some(Key::Byte(b)));
+                }
+                Part::Nothing => {}
             }
         }
-        self.since = Instant::now();
-        Ok(self.byte()?.map(Key::Byte))
     }
 
     fn raw(&mut self) -> io::Result<Option<u8>> {
@@ -179,24 +194,33 @@ impl Input {
 
     fn byte(&mut self) -> io::Result<Option<u8>> {
         loop {
-            let Some(b) = self.raw()? else { return Ok(None) };
-            // A line ends with CR and either LF or NUL.
-            if std::mem::replace(&mut self.cr, b == b'\r') && (b == b'\n' || b == 0) {
-                continue;
-            }
-            if b != IAC {
-                return Ok(Some(b));
-            }
-            match self.raw()? {
-                Some(IAC) => return Ok(Some(IAC)),
-                Some(251..=254) => drop(self.raw()?),
-                Some(SB) => self.option()?,
-                // Interrupt Process
-                Some(244) => return Ok(Some(3)),
-                Some(_) => {}
-                None => return Ok(None),
+            match self.part()? {
+                Part::End => return Ok(None),
+                Part::Byte(b) => return Ok(Some(b)),
+                Part::Nothing => {}
             }
         }
+    }
+
+    fn part(&mut self) -> io::Result<Part> {
+        let Some(b) = self.raw()? else { return Ok(Part::End) };
+        // A line ends with CR and either LF or NUL.
+        if std::mem::replace(&mut self.cr, b == b'\r') && (b == b'\n' || b == 0) {
+            return Ok(Part::Nothing);
+        }
+        if b != IAC {
+            return Ok(Part::Byte(b));
+        }
+        match self.raw()? {
+            Some(IAC) => return Ok(Part::Byte(IAC)),
+            Some(251..=254) => drop(self.raw()?),
+            Some(SB) => self.option()?,
+            // Interrupt Process
+            Some(244) => return Ok(Part::Byte(3)),
+            Some(_) => {}
+            None => return Ok(Part::End),
+        }
+        Ok(Part::Nothing)
     }
 
     fn option(&mut self) -> io::Result<()> {
@@ -370,6 +394,9 @@ fn converse(input: &RefCell<Input>, out: &mut Output, host: Arc<Host>, from: IpA
         let mut p = Pager::new(out, &mut key, height);
         let r = session.execute(&line, &mut p);
         let quit = p.quit;
+        if let Some(e) = p.failed {
+            return Err(e.into());
+        }
         if !quit {
             r?;
         }

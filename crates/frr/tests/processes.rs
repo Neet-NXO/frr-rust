@@ -906,6 +906,24 @@ fn telnet() {
     let mut c = Telnet::new(port);
     c.until("r> ");
     c.until("timed out.\r\n");
+    // Also at a pause, and it is not asked again.
+    let mut c = Telnet::new(port);
+    c.until("r> ");
+    c.say("terminal length 5", "r> ");
+    let since = Instant::now();
+    assert_eq!(c.say("list", "timed out.\r\n").matches("--More--").count(), 1);
+    assert!(since.elapsed() < Duration::from_millis(1900), "{:?}", since.elapsed());
+    // A notice comes at once, also after a line that ends with two characters.
+    t.run("conf t;line vty;exec-timeout 0 9");
+    let mut c = Telnet::new(port);
+    c.until("r> ");
+    c.say("enable", "Password: ");
+    c.say("change", "r# ");
+    c.say("terminal monitor aa", "r# ");
+    let since = Instant::now();
+    t.run("aa says warn");
+    c.until("something is odd\r\n");
+    assert!(since.elapsed() < Duration::from_secs(5), "{:?}", since.elapsed());
     t.run("conf t;line vty;access-class N");
     assert!(Telnet::new(port).is_over());
     t.end();
@@ -956,6 +974,20 @@ fn scripts() {
     let (o, ok) = run(&["-f", &more], "");
     assert!(!ok && o.contains("some more line 1: "), "{o}");
     assert!(!run(&["-f", "/nowhere"], "").1);
+    // All of a file as it is, or nothing.
+    let before = t.conf();
+    std::fs::write(&more, b"hostname other\npassword k\xe4se\n").unwrap();
+    let (o, ok) = run(&["-f", &more], "");
+    assert!(!ok && o.contains("invalid utf-8") && o.contains("nothing of it"), "{o}");
+    let mut s = UnixStream::connect(t.dir.join("v.sock")).unwrap();
+    s.write_all(b"\x0799 x.conf\nhostname oth").unwrap();
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_eq!(s.read_to_end(&mut vec![]).unwrap(), 0);
+    assert_eq!(t.conf(), before);
+    // It is logged like a command.
+    std::fs::write(&more, "log commands\n").unwrap();
+    assert!((0..2).all(|_| run(&["-f", &more], "").1));
+    assert_eq!(t.log().matches(&format!("command: vtysh -f {more}\n")).count(), 1, "{}", t.log());
     let (o, ok) = run(&["-d", "aa", "-c", "sh run"], "");
     assert!(ok && o.contains(" aa 9\n") && !o.contains(" bb 5\n"), "{o}");
     assert_eq!(run(&["-u", "-c", "conf t"], ""), ("% not allowed before `enable`\n".into(), false));
@@ -1068,6 +1100,38 @@ fn at_a_terminal() {
     kill(t.pid("mgmt"), libc::SIGKILL);
     eventually("a new one", || t.pid("mgmt") > 0);
     assert!(v.say("sh ver\r", "\x1b[Jr> ").contains("frr-rust "));
+    // Before a password can be known as one, it is not kept.
+    v.say("enable\r", "\x1b[Jr# ");
+    v.say("terminal monitor aa\r", "\x1b[Jr# ");
+    v.say("terminal monitor bb\r", "\x1b[Jr# ");
+    v.say("conf t\r", "(config)# ");
+    kill(t.pid("mgmt"), libc::SIGKILL);
+    eventually("a new one", || t.pid("mgmt") > 0);
+    v.say("passw secret\r", "you are not in the configuration mode any more");
+    v.say("", "\x1b[Jr# ");
+    // It shows the messages of both again.
+    t.run("aa says warn;bb says warn");
+    v.say("", "AA: warning: something is odd");
+    v.say("", "BB: warning: something is odd");
+    v.say("terminal no monitor\r", "\x1b[Jr# ");
+    // While it does not answer, one is told, and can leave.
+    let mgmt = t.pid("mgmt");
+    kill(mgmt, libc::SIGSTOP);
+    let mut other = Pty::new(&t, &[]);
+    v.say("sh ver\r", "\r\n");
+    std::thread::sleep(Duration::from_millis(600));
+    v.say("\x03", "^C\r\n");
+    v.say("", "Ctrl-C leaves vtysh.");
+    kill(mgmt, libc::SIGCONT);
+    v.say("", "\x1b[Jr# ");
+    other.say("", "r# ");
+    kill(mgmt, libc::SIGSTOP);
+    other.say("sh ver\r", "\r\n");
+    std::thread::sleep(Duration::from_millis(600));
+    other.say("\x03", "Ctrl-C leaves vtysh.");
+    other.say("\x03", "");
+    other.left();
+    kill(mgmt, libc::SIGCONT);
     // Ctrl-D.
     v.keys.write_all(b"\x04").unwrap();
     v.left();

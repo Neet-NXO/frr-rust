@@ -375,6 +375,16 @@ exit
         // Another way to write `on-match`.
         change(&mut f, "route-map R permit 1\n on-match next\n continue 3\nroute-map R permit 2\n continue\nroute-map R permit 3\n continue 4\n no continue");
         assert!(f.config().contains("route-map R permit 1\n on-match goto 3\nexit\nroute-map R permit 2\n on-match next\nexit\nroute-map R permit 3\nexit\n"), "{}", f.config());
+        // One that only BGP knows takes the place of ours, which must not come back after it.
+        let u = Err(CmdError::Unknown);
+        let map = |t: &str| {
+            let mut f = Filters::default();
+            (change(&mut f, &format!("route-map S permit 1\n{t}")).split_off(1), f.config())
+        };
+        let empty = "route-map S permit 1\nexit\n";
+        assert_eq!(map(" set metric 100\n set metric rtt"), (vec![Ok(()), u.clone()], empty.into()));
+        assert_eq!(map(" set metric 100\n no set metric rtt"), (vec![Ok(()), u], empty.into()));
+        assert_eq!(map(" on-match goto 20\n no on-match goto"), (vec![Ok(()), Ok(())], empty.into()));
     }
 
     #[test]

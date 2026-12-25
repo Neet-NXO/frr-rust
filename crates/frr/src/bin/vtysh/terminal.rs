@@ -5,7 +5,7 @@ use crate::history;
 use crate::shell::Shell;
 use frr::edit::Key;
 use frr::pager::{self, Pager};
-use frr::server::FINISH;
+use frr::server::{FINISH, KEEP};
 use rustix::termios::{tcgetattr, tcgetwinsize, tcsetattr, InputModes, LocalModes, OptionalActions, SpecialCodeIndex, Termios};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 const CTRL_C: u8 = 3;
 /// How long a command may go on after that before we say something.
 const PATIENCE: Duration = Duration::from_secs(2);
+
+/// Our own questions are answered in less time than this.
+const AT_ONCE: Duration = Duration::from_millis(500);
 
 /// How long a command waits for an `frr` that is just being started.
 const BACK: Duration = Duration::from_secs(3);
@@ -239,6 +242,27 @@ impl<'a> Arriving<'a> {
     }
 }
 
+/// The whole answer to a question that nobody has typed, and whether they did not want to
+/// wait for it any more.
+fn ask(client: &mut Client, keys: &mut Keys, line: &str) -> io::Result<(Status, Vec<u8>, bool)> {
+    client.send(line)?;
+    let mut a = Arriving::new(client, keys);
+    let since = Instant::now();
+    while !a.begun {
+        // What is typed ahead is about what follows.
+        if since.elapsed() >= AT_ONCE {
+            a.stopped()?;
+        }
+        a.step(Some(AT_ONCE))?;
+    }
+    let stopped = a.stop.is_some();
+    let mut text = vec![];
+    while let Some(b) = client.text()? {
+        text.extend(b);
+    }
+    Ok((client.status()?, text, stopped))
+}
+
 /// A screen at a time.
 fn show(a: Arriving, height: usize) -> io::Result<()> {
     let a = RefCell::new(a);
@@ -371,32 +395,63 @@ impl Shell {
             keys.since = None;
             let r = {
                 let prompt = self.client.prompt.clone();
-                let client = RefCell::new(&mut self.client);
-                let mut complete = |before: &str| Ok(client.borrow_mut().complete(before).unwrap_or_default());
-                self.editor.read(&prompt, &mut |rest| keys.next(&mut client.borrow_mut(), rest), &mut io::stdout(), &mut complete)
+                let both = RefCell::new((&mut self.client, &mut keys));
+                let mut complete = |before: &str| {
+                    let (client, keys) = &mut *both.borrow_mut();
+                    match ask(client, keys, &format!("\t{before}")) {
+                        Ok((_, a, _)) => Ok(String::from_utf8_lossy(&a).lines().map(str::to_string).collect()),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => Err(e),
+                        // The next command tells.
+                        Err(_) => Ok(vec![]),
+                    }
+                };
+                let mut next = |rest| {
+                    let (client, keys) = &mut *both.borrow_mut();
+                    keys.next(client, rest)
+                };
+                self.editor.read(&prompt, &mut next, &mut io::stdout(), &mut complete)
             };
             let line = match r {
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                    let _ = self.client.ask("end", &mut io::sink());
+                    let _ = self.client.limit(BACK).and_then(|()| self.client.ask("end", &mut io::sink()));
                     println!("\nVtysh timed-out, exiting");
                     return Ok(());
                 }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(()),
                 r => r?,
             };
             own(self, false)?;
             let Some(l) = line else {
-                if warned || keys.ended || self.client.ask(FINISH, &mut io::stdout()).map_or(true, |a| a.status == Status::Done) {
+                if warned || keys.ended {
                     return Ok(());
+                }
+                match ask(&mut self.client, &mut keys, FINISH) {
+                    Ok((Status::Done, ..)) | Err(_) => return Ok(()),
+                    Ok((_, text, _)) => io::stdout().write_all(&text)?,
                 }
                 warned = true;
                 continue;
             };
             warned = false;
-            // This also finds out whether `frr` is still there.
-            if !l.trim().is_empty() && self.client.keeps(&l) {
+            // This also finds out whether `frr` is still there. Only it knows a password that
+            // follows an abbreviation.
+            let mut kept = None;
+            while kept.is_none() {
+                kept = match ask(&mut self.client, &mut keys, &format!("{KEEP}{l}")) {
+                    Ok((status, _, stopped)) => Some((status == Status::Done && !l.trim().is_empty(), !stopped)),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(()),
+                    Err(e) if !self.client.lost => return Err(e),
+                    Err(_) if self.revive() => None,
+                    // Nothing keeps them here.
+                    Err(_) if self.client.lost && matches!(l.trim(), "exit" | "quit" | "q") => return Ok(()),
+                    Err(_) => Some((false, false)),
+                };
+            }
+            let (keep, go) = kept.unwrap_or_default();
+            if keep {
                 history.add(&l);
             }
-            if self.client.lost && !self.revive() {
+            if !go {
                 continue;
             }
             match self.answer(&l, &mut keys) {

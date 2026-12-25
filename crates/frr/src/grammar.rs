@@ -457,6 +457,10 @@ impl State<'_> {
     fn words(&self) -> Vec<(&str, bool)> {
         self.line.iter().map(String::as_str).zip(self.keys.iter().copied()).collect()
     }
+    fn text(&self) -> String {
+        // With `no` in front there is one more fit than words.
+        if self.fits.len() > self.line.len() { "no " } else { "" }.to_string() + &self.line.join(" ")
+    }
     fn is_rare(&self) -> bool {
         // `ex` is `exit`.
         self.line.len() == 1 && self.line[0].starts_with("exit-") || RARE.iter().any(|r| r.0.contains(&self.section) && fits(&r.1.split(' ').collect::<Vec<_>>(), &self.words()))
@@ -649,8 +653,7 @@ impl Grammar {
                 states.retain(|s| !odd(s));
             }
         }
-        // With `no` in front there is one more fit than words.
-        let mut lines: Vec<String> = states.iter().map(|(s, _)| if s.fits.len() > s.line.len() { "no " } else { "" }.to_string() + &s.line.join(" ")).collect();
+        let mut lines: Vec<String> = states.iter().map(|s| s.0.text()).collect();
         lines.sort();
         lines.dedup();
         let mut owners: Vec<usize> = states.iter().map(|s| s.0.syntax.owner).collect();
@@ -660,8 +663,9 @@ impl Grammar {
     }
 
     /// A statement, looked for in the sections of this path: the innermost one first. What
-    /// is ambiguous there does not mean something further out instead, unless that has these
-    /// very words: `key chain NAME` is not an abbreviation of `key-string`.
+    /// is ambiguous there does not mean something further out instead, unless that is a whole
+    /// statement of these very words: `key chain NAME` is not an abbreviation of `key-string`,
+    /// but `no key` is one of `no key-string`.
     pub fn statement<T: AsRef<str>>(&self, path: &[(Section, T)], words: &[&str]) -> Match {
         let no = words.first().filter(|w| words.len() > 1 && !w.is_empty() && "no".starts_with(**w));
         // The first that fits, if none has these words, and why nothing does.
@@ -685,9 +689,10 @@ impl Grammar {
                     Err(i) => unknown = unknown.max(i + 1),
                 }
             }
+            let whole: Vec<String> = states.iter().filter(|s: &&(State, bool)| found.is_some() && s.0.at.contains(&ACCEPT)).map(|s| s.0.text()).collect();
             let m = if states.is_empty() { Match::Unknown(unknown) } else { Grammar::best(states, Some((s, v6))) };
             match (m, &mut other) {
-                (Match::Complete(l, o), _) if l.split(' ').eq(words.iter().copied()) => return Match::Complete(l, o),
+                (Match::Complete(l, o), _) if (found.is_none() || whole.contains(&l)) && l.split(' ').eq(words.iter().copied()) => return Match::Complete(l, o),
                 (m @ (Match::Complete(..) | Match::Ambiguous), _) => drop(found.get_or_insert(m)),
                 (Match::Unknown(i), Match::Unknown(j)) => *j = i.max(*j),
                 (Match::Unknown(_), _) => {}
@@ -853,6 +858,7 @@ mod tests {
         let s = |l: &str| g.statement(&path, &l.split(' ').collect::<Vec<_>>());
         assert_eq!([s("key 2"), s("no key 1"), s("key chain B"), s("no key chain A")], [ok("key 2", &[10]), ok("no key 1", &[10]), ok("key chain B", &[12]), ok("no key chain A", &[12])]);
         assert_eq!([s("key-s 2"), s("key abc")], [ok("key-string 2", &[11]), ok("key-string abc", &[11])]);
+        assert_eq!([s("no key"), s("no key-s")], [ok("no key-string", &[11]), ok("no key-string", &[11])]);
     }
 
     #[test]

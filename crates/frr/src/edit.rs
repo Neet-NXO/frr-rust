@@ -41,6 +41,8 @@ pub struct Editor {
     cut: Vec<char>,
     /// Of the terminal; 0 if nobody knows.
     columns: usize,
+    /// There was more in this line than there is room for.
+    long: bool,
 }
 
 /// A key, however many bytes it sends.
@@ -251,6 +253,7 @@ impl Editor {
         // The word that Alt-. has put there last, and from which line.
         let mut argument: Option<(usize, usize)> = None;
         let mut drawn = false;
+        self.long = false;
         loop {
             if !drawn {
                 match &search {
@@ -285,9 +288,12 @@ impl Editor {
             if p != Press::Alt('.') {
                 argument = None;
             }
-            if matches!(p, Press::Char(_)) && t.l.len() >= LINE {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "the line is too long"));
+            if matches!(p, Press::Char(_)) && t.l.len() >= LINE && search.is_none() {
+                self.long = true;
+                drawn = true;
+                continue;
             }
+            self.long &= !t.l.is_empty();
             if let Some(s) = &mut search {
                 match p {
                     Press::Char(c) if s.what.len() < LINE => s.what.push(c),
@@ -334,7 +340,7 @@ impl Editor {
                 // The next key stands for itself.
                 Press::Ctrl(22) => {
                     let Some(b) = next()? else { return Ok(None) };
-                    if let Some(Press::Char(c)) = press(b, &mut next)? {
+                    if let Some(Press::Char(c)) = press(b, &mut next)?.filter(|_| t.l.len() < LINE) {
                         save(&mut undo, &t);
                         t.insert([c]);
                     }
@@ -370,6 +376,11 @@ impl Editor {
         screen.leave(out, prompt, t, if matches!(r, End::Stop) { "^C" } else { "" })?;
         out.flush()?;
         Ok(Some(match r {
+            // What there is of it is another statement.
+            End::Enter if self.long => {
+                out.write_all(b"% the line is too long\r\n")?;
+                Some(String::new())
+            }
             End::Enter => {
                 let l = t.string();
                 self.remember(&l);
@@ -385,7 +396,9 @@ impl Editor {
     #[expect(clippy::too_many_arguments, reason = "all of it is the state of one line")]
     fn edit(&mut self, p: Press, t: &mut Text, last: &mut Press, undo: &mut Vec<Text>, hist: &mut usize, draft: &mut Text, argument: &mut Option<(usize, usize)>) -> Option<End> {
         let before = std::mem::replace(last, p);
-        let old = t.clone();
+        // Letters that were typed one after the other are taken back together.
+        let word = |p| matches!(p, Press::Char(c) if c != ' ');
+        let old = (!word(p) || !word(before)).then(|| t.clone());
         // Several cuts one after the other are one.
         let mut cut = |t: &mut Text, from: usize, to: usize, back: bool| {
             let v: Vec<char> = t.l.drain(from..to).collect();
@@ -464,10 +477,8 @@ impl Editor {
             }
             _ => {}
         }
-        // Letters that were typed one after the other are taken back together.
-        let word = |p| matches!(p, Press::Char(c) if c != ' ');
-        if old.l != t.l && !(word(p) && word(before)) {
-            save(undo, &old);
+        if let Some(o) = old.filter(|o| o.l != t.l) {
+            save(undo, &o);
         }
         None
     }
@@ -481,9 +492,11 @@ enum End {
     Close,
 }
 
+/// The oldest ones go first.
 fn save(undo: &mut Vec<Text>, t: &Text) {
-    if undo.len() < UNDO && undo.len() * t.l.len() < UNDO_TEXT {
-        undo.push(t.clone());
+    undo.push(t.clone());
+    while undo.len() > UNDO || undo.len() * t.l.len() > UNDO_TEXT {
+        undo.remove(0);
     }
 }
 
@@ -766,9 +779,22 @@ mod tests {
     #[test]
     fn limits() {
         assert!((LINE / 2..=LINE).contains(&line(&("a".to_string() + &"\x15\x19\x19".repeat(40))).len()));
-        let mut n = 0..=LINE;
-        let r = Editor::default().read("r# ", &mut |_| Ok(n.next().map(|_| Key::Byte(b'a'))), &mut io::sink(), &mut |_| Ok(vec![]));
-        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        // What is too long is no line at all, and the next one is not lost.
+        let mut e = Editor::default();
+        let full = "a".repeat(LINE / 16) + "\x15" + &"\x19".repeat(16);
+        let (l, f) = keys(&mut e, 80, &format!("{full}aaa\rb\r{full}a\x15c\r"), &[]);
+        assert_eq!(l, ["", "b", "c"].map(|l| Some(l.to_string())));
+        assert_eq!(e.history().collect::<Vec<_>>(), ["b", "c"]);
+        assert_eq!(f.text().iter().filter(|l| *l == "% the line is too long").count(), 1);
+    }
+
+    /// The last step can always be taken back, however long the line is.
+    #[test]
+    fn undo_of_long_lines() {
+        for n in [100, 300, 2000] {
+            let l: String = (0..n).map(|i| format!("AS{i:04} ")).collect();
+            assert_eq!(line(&format!("{l}x\x17\x1f")), format!("{l}x"));
+        }
     }
 
     #[test]

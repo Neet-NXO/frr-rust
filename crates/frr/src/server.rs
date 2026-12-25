@@ -128,16 +128,20 @@ fn client(s: UnixStream, host: Arc<Host>) -> io::Result<()> {
             session.only.is_some()
         } else if let Some(l) = line.strip_prefix('\t') {
             for c in session.complete(l.trim_end_matches('\n')) {
-                writeln!(Plain(&mut out), "{c}")?;
+                writeln!(Plain::new(&mut out), "{c}")?;
             }
             true
         } else if let Some(l) = line.strip_prefix(KEEP) {
             !session.secret(l.trim())
         } else if let Some(l) = line.strip_prefix(LOAD) {
             let (n, name) = l.trim_end_matches('\n').split_once(' ').unwrap_or((l, ""));
+            let n = n.parse().map_err(io::Error::other)?;
             let mut text = vec![];
-            Read::take(&mut input, n.parse().map_err(io::Error::other)?).read_to_end(&mut text)?;
-            session.load(name, &String::from_utf8_lossy(&text), &mut out)?
+            // A part of it would be another configuration.
+            if (Read::take(&mut input, n).read_to_end(&mut text)? as u64) < n {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            session.load(name, String::from_utf8(text), &mut out)?
         } else {
             let ok = session.execute(&line, &mut out)?;
             if let Some(l) = session.local.take() {

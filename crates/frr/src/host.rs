@@ -111,6 +111,14 @@ struct Slot {
     conn: Mutex<Option<Conn>>,
 }
 
+impl Slot {
+    /// Including one whose end has been seen but not dealt with.
+    fn is_down(&self) -> bool {
+        let st = lock(&self.state);
+        !st.idle && st.live.as_ref().is_none_or(|l| l.remote.as_ref().is_some_and(|r| r.has_ended()))
+    }
+}
+
 enum Event {
     Failed(Failure),
     /// A process ended because it wanted to be started again.
@@ -127,17 +135,31 @@ fn uptime() -> Duration {
     Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }
 
+/// What a change that fails or is not confirmed is taken back to.
+#[derive(Default)]
+pub struct Before {
+    pub config: String,
+    /// What commands have said about debugging, see [`Debug`].
+    said: Vec<String>,
+}
+
+impl From<String> for Before {
+    fn from(config: String) -> Before {
+        Before { config, said: vec![] }
+    }
+}
+
 /// `commit confirmed`
 struct Confirm {
     /// When to go back, by [`uptime`], and to what.
     at: Duration,
-    old: String,
+    old: Arc<Before>,
     /// The next reminder comes when so much is left.
     remind: Option<Duration>,
 }
 
 impl Confirm {
-    fn new(at: Duration, old: String) -> Confirm {
+    fn new(at: Duration, old: Arc<Before>) -> Confirm {
         let mut c = Confirm { at, old, remind: None };
         c.remind = notices::next(c.left());
         c
@@ -221,6 +243,11 @@ impl Debug {
         self.said.retain(|s| what != "no debug all" && of(s) != of(what));
         self.said.push(what.into());
     }
+}
+
+/// Whether `no` with this stops what a statement about debugging has begun.
+fn ends(off: &str, line: &str) -> bool {
+    off == "debug all" || line.strip_prefix(off).is_some_and(|r| r.is_empty() || r.starts_with(' '))
 }
 
 fn is_debug(l: &ConfigLine) -> bool {
@@ -383,7 +410,7 @@ impl Host {
         }
         if let Ok(t) = std::fs::read_to_string(d.join(CONFIRM)) {
             if let Some((at, old)) = t.split_once('\n').and_then(|(a, t)| Some((a.parse().ok()?, t))) {
-                *lock(&self.confirm) = Some(Confirm::new(Duration::from_secs(at), old.into()));
+                *lock(&self.confirm) = Some(Confirm::new(Duration::from_secs(at), Arc::new(old.to_string().into())));
             }
         }
         Some(lines)
@@ -1017,7 +1044,8 @@ impl Host {
             }
             return;
         }
-        let old = confirm.take().map(|c| c.old).unwrap_or_default();
+        let old = Arc::clone(&c.old);
+        *confirm = None;
         drop(confirm);
         self.keep_confirm(&None);
         warn!("the last commit was not confirmed; going back");
@@ -1049,7 +1077,7 @@ impl Host {
     fn keep_confirm(&self, c: &Option<Confirm>) {
         let Some(p) = self.run_dir.as_ref().map(|d| d.join(CONFIRM)) else { return };
         let r = match c {
-            Some(c) => save(&p, &format!("{}\n{}", c.at.as_secs(), c.old)),
+            Some(c) => save(&p, &format!("{}\n{}", c.at.as_secs(), c.old.config)),
             None => Ok(drop(std::fs::remove_file(&p))),
         };
         if let Err(e) = r {
@@ -1059,10 +1087,10 @@ impl Host {
 
     /// Go back to a configuration after some time. If that is still to come for an
     /// earlier change, it will be the configuration from before that one.
-    pub fn set_confirm(&self, c: Option<(Duration, String)>) -> bool {
+    pub fn set_confirm(&self, c: Option<(Duration, Before)>) -> bool {
         let mut confirm = lock(&self.confirm);
         let old = confirm.take();
-        *confirm = c.map(|(d, s)| Confirm::new(uptime() + d, old.as_ref().map_or(s, |o| o.old.clone())));
+        *confirm = c.map(|(d, s)| Confirm::new(uptime() + d, old.as_ref().map_or_else(|| Arc::new(s), |o| Arc::clone(&o.old))));
         self.keep_confirm(&confirm);
         drop(confirm);
         // To look at the time again.
@@ -1073,7 +1101,7 @@ impl Host {
     /// Wait longer, or less, for the last commit to be confirmed. False if there is none.
     pub fn extend_confirm(&self, d: Duration) -> bool {
         let known = lock(&self.confirm).is_some();
-        known && self.set_confirm(Some((d, String::new())))
+        known && self.set_confirm(Some((d, Before::default())))
     }
 
     /// Go back at once. None if there is nothing to go back to.
@@ -1086,9 +1114,22 @@ impl Host {
     }
 
     /// Statements that others entered since the commit go as well: keep them in the archive.
-    fn go_back(&self, old: &str) -> Vec<String> {
+    fn go_back(&self, old: &Before) -> Vec<String> {
         self.archive(&self.running().render());
-        self.replace(old)
+        self.take_back(old)
+    }
+
+    /// As it is now, for [`Host::take_back`].
+    pub fn before(&self) -> Before {
+        Before { config: self.running().render(), said: lock(&self.debug).as_ref().map_or(vec![], |d| d.said.clone()) }
+    }
+
+    /// Undo a change. Returns what could not be done.
+    pub fn take_back(&self, old: &Before) -> Vec<String> {
+        let errors = self.replace(&old.config);
+        // The statements that were undone look like the last word about debugging.
+        old.said.iter().for_each(|s| drop(self.debug(s)));
+        errors
     }
 
     // ---- for the command line ----
@@ -1193,12 +1234,7 @@ impl Host {
         self.start_needed(&self.needed(&mine));
         drop(mine);
         let mut unknown = vec![];
-        // Including those whose end has been seen but not dealt with.
-        let is_down = |s: &Slot| {
-            let st = lock(&s.state);
-            !st.idle && st.live.as_ref().is_none_or(|l| l.remote.as_ref().is_some_and(|r| r.has_ended()))
-        };
-        let mut down: Vec<bool> = self.slots.iter().map(is_down).collect();
+        let mut down: Vec<bool> = self.slots.iter().map(Slot::is_down).collect();
         while !todo.is_empty() {
             let batch: Vec<ConfigLine> = todo.iter().map(|t| t.1.clone()).collect();
             let mut known = vec![false; batch.len()];
@@ -1244,7 +1280,7 @@ impl Host {
                     }
                 }
                 self.start_needed(&ask);
-                ask.iter().for_each(|i| down[*i] = is_down(&self.slots[*i]));
+                ask.iter().for_each(|i| down[*i] = self.slots[*i].is_down());
             }
             // One of several modules may have had it.
             absent.extend(nothing.into_iter().enumerate().filter(|(n, _)| !done[*n]).filter_map(|(n, e)| Some((todo[n].0, e?))));
@@ -1332,10 +1368,8 @@ impl Host {
     fn debug_lines(&self, what: &str) -> Vec<ConfigLine> {
         let line = |l: &str| ConfigLine { path: Arc::new([]), line: l.into() };
         let Some(off) = what.strip_prefix("no ") else { return vec![line(what)] };
-        let all = off == "debug all";
-        let of = |l: &(usize, String)| all || l.1.strip_prefix(off).is_some_and(|r| r.is_empty() || r.starts_with(' '));
-        let found: Vec<ConfigLine> = self.debugs().into_iter().filter(of).map(|l| line(&tree::negate(&l.1))).collect();
-        if found.is_empty() && !all { vec![line(what)] } else { found }
+        let found: Vec<ConfigLine> = self.debugs().into_iter().filter(|l| ends(off, &l.1)).map(|l| line(&tree::negate(&l.1))).collect();
+        if found.is_empty() && off != "debug all" { vec![line(what)] } else { found }
     }
 
     /// Statements about debugging while something else than the configuration is in effect.
@@ -1346,13 +1380,23 @@ impl Host {
         let other = |a: &[(usize, String)], b: &[(usize, String)]| a.iter().filter(|l| !b.contains(l)).map(|l| l.1.clone()).collect::<Vec<_>>();
         self.apply(&other(&self.debugs(), &d.configured).iter().map(|l| line(&tree::negate(l))).collect::<Vec<_>>());
         self.apply(&other(&d.configured, &self.debugs()).iter().map(|l| line(l)).collect::<Vec<_>>());
+        let (before, down): (_, Vec<bool>) = (self.debugs(), self.slots.iter().map(Slot::is_down).collect());
         let mut r = self.apply(lines);
         for (_, l) in lines.iter().enumerate().filter(|(n, l)| is_debug(l) && !r.errors.iter().any(|e| e.0 == *n)) {
             d.say(&l.line);
         }
         // It has ended what a command has begun.
         r.absent.retain(|a| !is_debug(&lines[a.0]));
-        d.configured = self.debugs();
+        // One that is down shows what it had, with that of the commands. Only what is new there
+        // is from these statements.
+        let now = self.debugs();
+        for l in lines.iter().filter(|l| l.path.is_empty()) {
+            if let Some(off) = l.line.strip_prefix("no ") {
+                d.configured.retain(|(i, c)| !(down[*i] && ends(off, c)));
+            }
+        }
+        d.configured.retain(|c| down[c.0] && !(now.contains(c) && !before.contains(c)));
+        d.configured.extend(now.into_iter().filter(|l| !down[l.0] || !before.contains(l)));
         self.keep_debug(Some(&d));
         for s in &d.said {
             self.apply(&self.debug_lines(s));
@@ -1412,17 +1456,28 @@ impl Host {
             lines.retain(|l| !issued.contains(&ConfigLine { line: tree::negate(&l.line), ..l.clone() }) || new.contains(l));
             lines
         };
+        let mut settled = false;
         for round in 0..3 {
             let lines = difference(&issued, round == 0);
             if lines.is_empty() {
                 return vec![];
             }
             issued.extend(lines.iter().cloned());
+            let before = (round == 2).then(|| self.running().render());
             let r = self.configure(&lines);
+            settled = r.errors.is_empty() && before.is_some_and(|b| self.running().render() == b);
             // In the last round there is no further chance to get it right.
             problems = r.errors.into_iter().map(|(n, e)| format!("'{}': {e}", lines[n].line)).collect();
         }
-        let left = difference(&issued, false);
+        let mut left = difference(&issued, false);
+        if settled {
+            // Such as a mask in place of a length: what goes and what comes are the same, only
+            // written in another way.
+            let new = new();
+            let count = |l: &ConfigLine, comes| left.iter().filter(|o| o.path == l.path && new.contains(o) == comes).count();
+            let odd: Vec<ConfigLine> = left.iter().filter(|l| count(l, true) != count(l, false)).cloned().collect();
+            left = odd;
+        }
         if left.is_empty() {
             return vec![];
         }
