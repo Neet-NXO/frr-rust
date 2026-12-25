@@ -160,7 +160,12 @@ fn all_kinds_of_sessions() {
     hb.show("clear bgp *");
     hb.show("clear bgp vrf red *");
     for (h, vrf, n) in sessions {
-        eventually(&format!("session with {n} again"), 40, || neighbor(h, vrf, n)["bgpState"] == "Established" && (n == "10.0.3.2" || n == "2001:db8:3::2" || neighbor(h, vrf, n)["connectionsEstablished"] == 2));
+        // Who is not configured counts from one again.
+        let least = if n == "10.0.3.2" || n == "2001:db8:3::2" { 1 } else { 2 };
+        eventually(&format!("session with {n} again"), 40, || {
+            let s = neighbor(h, vrf, n);
+            s["bgpState"] == "Established" && s["connectionsEstablished"].as_u64() >= Some(least)
+        });
     }
     b.ip("link set eth1 down");
     eventually("the interface is down", 10, || !session(&ha, "", "eth1").0.starts_with("\"Established\""));

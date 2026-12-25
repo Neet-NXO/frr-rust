@@ -356,6 +356,8 @@ impl Engine {
     /// follows from it is done or in a queue. What happens then goes to `later`.
     fn freeze(&mut self, later: &mut VecDeque<Event>) -> Result<(Vec<Resting>, Vec<Listener>), String> {
         // The most of it while the sessions go on.
+        let rx = self.rx.clone();
+        rx.try_iter().take(rx.len()).for_each(|e| self.handle(e));
         self.barrier(None)?;
         self.ask(Step::Calm, ALMOST, &mut None);
         if !self.ask(Step::Park, PATIENCE, &mut None) {
