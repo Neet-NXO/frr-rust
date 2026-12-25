@@ -140,11 +140,20 @@ impl Default for PrefixTable {
 
 impl PrefixTable {
     pub fn new() -> PrefixTable {
+        PrefixTable::seeded(Seeded::default().0)
+    }
+
+    /// Like another one, with its [seed](Self::seed): to fill it in the order of that one is
+    /// much faster, because neighbors are in the cache.
+    pub fn seeded(seed: u64) -> PrefixTable {
         PrefixTable {
-            v4: (0..=32).map(|_| FastMap::default()).collect(),
-            v6: (0..=64).map(|_| FastMap::default()).collect(),
-            v6l: (65..=128).map(|_| FastMap::default()).collect(),
+            v4: (0..=32).map(|_| FastMap::with_hasher(Seeded(seed))).collect(),
+            v6: (0..=64).map(|_| FastMap::with_hasher(Seeded(seed))).collect(),
+            v6l: (65..=128).map(|_| FastMap::with_hasher(Seeded(seed))).collect(),
         }
+    }
+    pub fn seed(&self) -> u64 {
+        self.v4[0].hasher().0
     }
 
     pub fn get(&self, p: &Prefix) -> Option<u32> {

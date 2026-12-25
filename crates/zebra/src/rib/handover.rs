@@ -64,6 +64,9 @@ struct VrfRecord {
     /// Number of routes by family and length, to make room for them.
     #[serde(default)]
     routes: Vec<(bool, u8, usize)>,
+    /// They come in the order of a table with this one.
+    #[serde(default)]
+    seed: Option<u64>,
 }
 
 /// Routes of a VRF, one after the other: flags, length and significant bytes of the prefix,
@@ -134,9 +137,6 @@ impl<T> Slab<T> {
         self.v[i as usize] = Some(t);
         Ok(())
     }
-    fn get(&self, i: u32) -> Option<&T> {
-        self.v.get(i as usize)?.as_ref()
-    }
     /// Find what is free.
     fn close(&mut self) {
         self.free = (0..self.v.len() as u32).rev().filter(|i| self.v[*i as usize].is_none()).collect();
@@ -145,7 +145,7 @@ impl<T> Slab<T> {
 
 impl VrfRib {
     fn export(&self, core: &Core, out: &mut Out) -> io::Result<()> {
-        out.put("vrf", &VrfRecord { id: self.id, table: self.table_id, source: self.source, routes: self.table.sizes() })?;
+        out.put("vrf", &VrfRecord { id: self.id, table: self.table_id, source: self.source, routes: self.table.sizes(), seed: Some(self.table.seed()) })?;
         let mut blocks = [false, true].map(|ipv6| Routes { vrf: self.id, ipv6, routes: vec![] });
         let mut r = Ok(());
         self.table.for_each(|p, slot| {
@@ -290,7 +290,7 @@ impl Rib {
                 if let Some((base, _)) = v.source {
                     self.maps.alias.insert(v.id, base);
                 }
-                let mut table = PrefixTable::new();
+                let mut table = v.seed.map_or_else(PrefixTable::new, PrefixTable::seeded);
                 table.reserve(&v.routes);
                 self.vrfs.insert(v.id, VrfRib { source: v.source, table, ..VrfRib::new(v.id, v.table) });
             }
@@ -355,15 +355,14 @@ impl Core {
         };
         let (count, b) = b.split_first_chunk()?;
         let (ids, b) = b.split_at_checked(4 * u16::from_le_bytes(*count) as usize)?;
-        let ids: Vec<u32> = ids.as_chunks().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-        for i in &ids {
-            self.paths.get(*i)?;
-            self.paths[*i].refs += 1;
+        let mut ids = ids.as_chunks().0.iter().map(|c| u32::from_le_bytes(*c));
+        for i in ids.clone() {
+            self.paths.v.get_mut(i as usize)?.as_mut()?.refs += 1;
         }
-        let mut slot = match ids[..] {
-            [] => NONE,
-            [i] => i,
-            _ => MULTI | self.multis.insert(ids),
+        let mut slot = match ids.len() {
+            0 => NONE,
+            1 => ids.next()?,
+            _ => MULTI | self.multis.insert(ids.collect()),
         };
         slot |= [(QUEUED, R_QUEUED), (INSTALLED, R_INSTALLED), (FAILED, R_FAILED)].iter().filter(|f| flags & f.1 != 0).map(|f| f.0).sum::<u32>();
         if slot & QUEUED != 0 {
