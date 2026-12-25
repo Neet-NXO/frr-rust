@@ -62,11 +62,13 @@ pub(super) struct Left {
     /// The neighbours have sent everything. Next hops may still be looked up.
     synced: bool,
     gone: bool,
+    /// How long the RIB waits for that at most, as told to it.
+    limit: Option<u16>,
 }
 
 impl Default for Left {
     fn default() -> Self {
-        Self { since: Instant::now(), synced: false, gone: false }
+        Self { since: Instant::now(), synced: false, gone: false, limit: None }
     }
 }
 
@@ -80,6 +82,8 @@ impl Engine {
             Err(e) => panic!("cannot start a thread: {e}"),
         }
         self.rib = Some(r.clone());
+        self.left.limit = None;
+        self.tell_limit();
         self.rejoin = Rejoin { until: Some(Instant::now() + PATIENCE), late: HashMap::new(), unseen: self.known(), bindings: vec![] };
         // First what the rest refers to.
         self.subscribe();
@@ -238,6 +242,17 @@ impl Engine {
         }
         self.sweep_routes();
         self.mark();
+    }
+
+    /// After a restart of everything the RIB waits for us as long as the neighbours do.
+    pub(super) fn tell_limit(&mut self) {
+        let limit = self.conf.instances.iter().map(|i| i.gr_restart_time).max();
+        if limit.is_some() && limit != self.left.limit {
+            self.left.limit = limit;
+            if let Some(r) = &self.rib {
+                let _ = r.will_sweep(limit.map(|t| Duration::from_secs(t as u64)));
+            }
+        }
     }
 
     fn sweep_routes(&self) {

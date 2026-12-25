@@ -410,6 +410,78 @@ fn graceful_restart() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Its number in the kernel is not next to those of the others.
+#[test]
+fn routes_of_babel_are_ours() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    let c = connect(&h, Proto::Babel, Box::new(|_| {}));
+    add(&*c, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/8"]);
+    eventually("installed", || ip("route show 20.0.0.0/8").contains("babel"));
+    h.run("resync").unwrap();
+    wait();
+    let t = h.run("show ip route").unwrap();
+    assert!(t.contains("A>* 20.0.0.0/8"), "{t}");
+}
+
+/// The rest of a previous run goes as soon as those it is from are back.
+#[test]
+fn restart_ends_with_the_last_protocol() {
+    if !isolate() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zebra-restart-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let opt = Options { config: Some(dir.join("zebra.conf")), retain: true, ..Default::default() };
+    let long = Options { graceful: Duration::from_secs(600), ..opt.clone() };
+    let ospf = |z: &Zebra| connect(&z.handle(), Proto::Ospf, Box::new(|_| {}));
+    let route = |x: &str| !ip(&format!("route show {x}")).is_empty();
+    let end = |z: Zebra, c: Vec<Box<dyn RibClient>>| {
+        drop(z);
+        eventually("the end is known", || c.iter().all(|c| c.flush(None).is_err()));
+    };
+    let z = Zebra::start(opt).unwrap();
+    conf(&z.handle(), TWO_LINKS);
+    z.handle().run("write").unwrap();
+    let (b, _ev) = bgp(&z.handle());
+    let o = ospf(&z);
+    add(&*b, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/8", "30.0.0.0/8"]);
+    add(&*o, VrfId::DEFAULT, &["10.0.1.2"], &["40.0.0.0/8", "50.0.0.0/8"]);
+    eventually("installed", || ["20.0.0.0/8", "30.0.0.0/8", "40.0.0.0/8", "50.0.0.0/8"].into_iter().all(route));
+    end(z, vec![b, o]);
+
+    let z = Zebra::start(long.clone()).unwrap();
+    let (b, _ev) = bgp(&z.handle());
+    b.will_sweep(Some(Duration::from_secs(300))).unwrap();
+    add(&*b, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/8"]);
+    b.sweep().unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(route("30.0.0.0/8") && route("50.0.0.0/8"), "OSPF is not back");
+    let o = ospf(&z);
+    o.will_sweep(None).unwrap();
+    add(&*o, VrfId::DEFAULT, &["10.0.1.2"], &["40.0.0.0/8"]);
+    o.sweep().unwrap();
+    eventually("old routes gone", || !route("30.0.0.0/8") && !route("50.0.0.0/8"));
+    assert!(route("20.0.0.0/8") && route("40.0.0.0/8"));
+    end(z, vec![b, o]);
+
+    // The limit is that of the protocol, also if it changes.
+    let z = Zebra::start(long).unwrap();
+    let start = Instant::now();
+    let (b, _ev) = bgp(&z.handle());
+    b.will_sweep(Some(Duration::from_secs(300))).unwrap();
+    // One that is stopped for good is not waited for.
+    drop(ospf(&z));
+    b.will_sweep(Some(Duration::from_secs(4))).unwrap();
+    eventually("time is up", || !route("20.0.0.0/8"));
+    assert!(start.elapsed() >= Duration::from_millis(3900));
+    drop(z);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn interfaces_of_all_kinds() {
     if !isolate() || !have_vrf() {

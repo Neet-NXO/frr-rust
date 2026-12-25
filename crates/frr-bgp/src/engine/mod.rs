@@ -936,6 +936,7 @@ impl Engine {
         self.flows_dirty = true;
         self.flow_recheck_all();
         self.ls_configure();
+        self.tell_limit();
         self.subscribe();
         self.find_neighbours();
         for v in checked {
