@@ -634,7 +634,7 @@ swap() {
 
 # Killed in the middle, or by a power cut, dpkg does nothing else before this.
 finish_dpkg() {
-	[ $FORMAT = deb ] && [ -n "$(ls /var/lib/dpkg/updates)" ] || return 0
+	[ $FORMAT = deb ] && [ -n "$(ls /var/lib/dpkg/updates 2>/dev/null)" ] || return 0
 	step "Finishing what the package manager was interrupted in"
 	quiet dpkg --configure -a --force-confold || true
 }
@@ -879,7 +879,7 @@ report() {
 store() {
 	mkdir -p "$KEPT"
 	chmod 700 "$BACKUPS"
-	quiet cp "$1" "$KEPT/.new" && sync "$KEPT/.new" && mv -f "$KEPT/.new" "$KEPT/${1##*/}" && return
+	quiet cp "$1" "$KEPT/.new" && quiet sync "$KEPT/.new" && mv -f "$KEPT/.new" "$KEPT/${1##*/}" && return
 	rm -f "$KEPT/.new"
 	return 1
 }
