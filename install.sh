@@ -1099,7 +1099,11 @@ same() {
 	if active || answers; then
 		go_over "$(own_program)" upgrade ${CHECK:+--check}
 		[ -z "$CHECK" ] || return 0
-		[ "$STATUS" = 0 ] || die "it does not run, but another version. A restart interrupts the sessions with neighbors: systemctl restart frr"
+		case $STATUS in
+		0) ;;
+		4) die "it does not stay up; the journal says why: journalctl -u frr" ;;
+		*) die "it does not run, but another version. A restart interrupts the sessions with neighbors: systemctl restart frr" ;;
+		esac
 	elif [ -z "$UPGRADE$CHECK" ]; then
 		quiet systemctl enable frr.service || true
 		systemctl start frr.service
@@ -1222,8 +1226,8 @@ lock() {
 at_exit() {
 	local r=$? c="$CRITICAL"
 	trap - EXIT
+	trap '' HUP INT QUIT TERM PIPE
 	if [ -n "$c" ]; then
-		trap '' TERM
 		CRITICAL=
 		set +e
 		journalctl -u frr.service -n 30 --no-pager >>"$LOG" 2>&1
