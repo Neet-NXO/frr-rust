@@ -496,7 +496,8 @@ fn two_instances() {
     r.hosts[1].conf("no router ospf 7\nno router ospf\n");
     eventually("nothing any more", 10, || !r.neighbors(0).iter().any(|n| n.1));
     r.hosts[1].conf(&router(false, 2, " redistribute static\n"));
-    eventually("all again", 30, || r.full() && r.reach(0, 2));
+    eventually("all again", 30, || r.full() && r.reach(0, 2) && r.reach(0, 3) && r.reach(2, 1));
+    std::thread::sleep(Duration::from_secs(6));
     r.unnoticed("again", || r.replace(1, &V2));
 }
 
