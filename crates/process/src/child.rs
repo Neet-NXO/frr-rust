@@ -1,12 +1,12 @@
 //! A process that runs one module.
 
 use sys::signal::Kind as Signal;
-use crate::{agentx, core};
-use crate::guard::{Env, FAILED, RESTART};
-use crate::host::{lock, HOLD};
-use crate::{logging, monitor};
+use crate::run::{self, Env, FAILED, REPLACED, RESTART};
+use crate::{lock, HOLD};
+use crate::{agentx, logging, settings};
 use module_api::log::Level;
 use crate::remote::{self, Conn, Op, Pieces};
+use module_api::handover::{self, In, Out};
 use module_api::rib_api::wire;
 use module_api::*;
 use std::io::{self, BufWriter, Read, Write};
@@ -20,6 +20,15 @@ use std::time::{Duration, Instant};
 /// How long a module may take to stop.
 const STOP: Duration = Duration::from_secs(8);
 const RECONNECT: Duration = Duration::from_millis(200);
+/// How long a service may be away that says that another process will offer it.
+const FOLLOWS: Duration = Duration::from_secs(10);
+/// How long a successor waits for the old process to end its work, which is a matter of
+/// milliseconds.
+const RELEASE: Duration = Duration::from_secs(20);
+/// What the two say to each other after that: the successor is ready, and the old one has let
+/// go of everything.
+const READY: u8 = b'r';
+const GONE: u8 = b'g';
 
 /// An interface between modules that reaches across processes.
 ///
@@ -61,6 +70,14 @@ struct Child {
     live: Mutex<Option<Arc<dyn Instance>>>,
     ready: AtomicBool,
     stopping: AtomicBool,
+    format: u32,
+    limit: Duration,
+    /// Not yet, or no longer.
+    takes_over: AtomicBool,
+    /// Offers what the module provides to others, on sockets that only one process may
+    /// use at a time.
+    offers: Mutex<Vec<Subscription>>,
+    offer: Box<dyn Fn() -> Vec<Subscription> + Send + Sync>,
 }
 
 pub fn run(module: Box<dyn Module>, env: Env, defs: &'static [ServiceDef]) -> ! {
@@ -70,6 +87,7 @@ pub fn run(module: Box<dyn Module>, env: Env, defs: &'static [ServiceDef]) -> ! 
         module: name,
         generation: 0,
         restarted: env.restarted,
+        takes_over: env.takes_over,
         state_dir: env.state_dir.clone(),
         services: services.clone(),
         on_failure: Box::new(|f| {
@@ -77,15 +95,16 @@ pub fn run(module: Box<dyn Module>, env: Env, defs: &'static [ServiceDef]) -> ! 
             leave('F', &f.reason, FAILED)
         }),
     });
-    let mut keep = vec![];
-    for d in defs {
-        if d.owner == name {
-            if let Some(l) = env.listener(d.name) {
-                keep.push((d.server)(&services, l));
-            }
-        }
+    let sockets: Vec<(&ServiceDef, UnixListener)> = defs.iter().filter(|d| d.owner == name).filter_map(|d| Some((d, env.listener(d.name)?))).collect();
+    let provided = services.clone();
+    // Again if a successor has failed.
+    let offer = move || sockets.iter().filter_map(|(d, l)| Some((d.server)(&provided, l.try_clone().ok()?))).collect();
+    let c = Arc::new(Child {
+        ctx, module: name, live: Mutex::default(), ready: false.into(), stopping: false.into(), format: module.handover_format(), limit: module.handover_limit(), takes_over: env.takes_over.into(), offers: Mutex::default(), offer: Box::new(offer),
+    });
+    if !env.takes_over {
+        c.offer(true);
     }
-    let c = Arc::new(Child { ctx, module: name, live: Mutex::default(), ready: false.into(), stopping: false.into() });
     let survives = module.survives_rib();
     let (tx, rib) = channel();
     let used = |d: &&ServiceDef| d.owner != name && (d.name != RIB || module.uses_rib()) && (d.users.is_empty() || d.users.contains(&name));
@@ -96,14 +115,30 @@ pub fn run(module: Box<dyn Module>, env: Env, defs: &'static [ServiceDef]) -> ! 
                 std::thread::sleep(RECONNECT);
                 continue;
             };
-            let Some(there) = (d.client)(&services, &path) else {
+            let Some(mut there) = (d.client)(&services, &path) else {
                 std::thread::sleep(RECONNECT);
                 continue;
             };
             if d.name == RIB {
                 let _ = tx.send(());
             }
-            let _ = s.read(&mut [0]);
+            // It says so if another process takes the place of that one at once. Then there
+            // is no moment without the service.
+            while s.read(&mut [0]).is_ok_and(|n| n == 1) {
+                let end = Instant::now() + FOLLOWS;
+                let next = loop {
+                    if let Some(n) = monitor(&path).ok().and_then(|m| Some((m, (d.client)(&services, &path)?))) {
+                        break Some(n);
+                    }
+                    if Instant::now() > end {
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                let Some(n) = next else { break };
+                // The new one is there already when the old one goes.
+                (s, there) = n;
+            }
             drop(there);
             if d.name == RIB && !survives && !c.stopping.load(Ordering::Acquire) {
                 c.restart("the RIB restarts");
@@ -116,15 +151,15 @@ pub fn run(module: Box<dyn Module>, env: Env, defs: &'static [ServiceDef]) -> ! 
         let c = c.clone();
         std::thread::Builder::new().name("main".into()).spawn(move || {
             let _ = rib.recv();
-            c.start(module, env, keep)
+            c.start(module, env)
         })
     } else {
         let c = c.clone();
-        std::thread::Builder::new().name("main".into()).spawn(move || c.start(module, env, keep))
+        std::thread::Builder::new().name("main".into()).spawn(move || c.start(module, env))
     }
     .expect("thread");
     loop {
-        match crate::guard::next_signal(None) {
+        match run::next_signal(None) {
             Some(Signal::SIGUSR1) => logging::reopen(),
             Some(Signal::SIGTERM) => break,
             _ => {}
@@ -136,6 +171,10 @@ pub fn run(module: Box<dyn Module>, env: Env, defs: &'static [ServiceDef]) -> ! 
     sys::exit_now(0)
 }
 
+fn would_block(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+}
+
 /// A connection that lasts for as long as the service.
 fn monitor(path: &Path) -> io::Result<UnixStream> {
     let mut s = UnixStream::connect(path)?;
@@ -145,7 +184,7 @@ fn monitor(path: &Path) -> io::Result<UnixStream> {
 }
 
 impl Child {
-    fn start(self: Arc<Child>, module: Box<dyn Module>, env: Env, keep: Vec<Subscription>) {
+    fn start(self: Arc<Child>, module: Box<dyn Module>, env: Env) {
         let r = self.ctx.guard(|| module.start(self.ctx.clone())).unwrap_or_else(|e| Err(format!("panic: {e}")));
         match r {
             Ok(i) => *lock(&self.live) = Some(i),
@@ -154,14 +193,13 @@ impl Child {
                 error!("{}: {e}", self.module);
                 // The management keeps the reason.
                 if let Ok(mut s) = UnixStream::connect(env.socket("mgmt")) {
-                    if Conn::hello(&mut s, self.module, false).is_ok() {
+                    if self.hello(&mut s).is_ok() {
                         *lock(&CONTROL) = Some(s);
                     }
                 }
                 leave('F', &e, FAILED)
             }
         }
-        let _keep = keep;
         loop {
             if let Err(e) = self.serve(&env) {
                 debug!("management: {e}");
@@ -174,16 +212,16 @@ impl Child {
     /// Answer the management until it goes away.
     fn serve(self: &Arc<Child>, env: &Env) -> io::Result<()> {
         let mut s = UnixStream::connect(env.socket("mgmt"))?;
-        Conn::hello(&mut s, self.module, self.ready.load(Ordering::Acquire))?;
+        self.hello(&mut s)?;
         *lock(&CONTROL) = Some(s.try_clone()?);
-        while let Some(mut r) = remote::recv_fd(&s)? {
+        while let Some((mut r, other)) = remote::next_request(&s)? {
             let c = self.clone();
-            std::thread::Builder::new().name("request".into()).spawn(move || drop(c.request(&mut r)))?;
+            std::thread::Builder::new().name("request".into()).spawn(move || drop(c.request(&mut r, other)))?;
         }
         Ok(())
     }
 
-    fn request(&self, s: &mut UnixStream) -> io::Result<()> {
+    fn request(&self, s: &mut UnixStream, other: Option<UnixStream>) -> io::Result<()> {
         let (op, body) = remote::read_request(s)?;
         let live = lock(&self.live).clone();
         let Some(live) = live else { return Ok(()) };
@@ -226,7 +264,7 @@ impl Child {
                 return s.write_all(&answer);
             }
             Op::Log => {
-                if let Err(e) = core::set_log(&String::from_utf8_lossy(&body)) {
+                if let Err(e) = settings::set_log(&String::from_utf8_lossy(&body)) {
                     warn!("{e}");
                 }
             }
@@ -236,7 +274,7 @@ impl Child {
             }
             Op::Monitor => {
                 let level = Level::ALL.into_iter().find(|l| body.first() == Some(&(*l as u8))).unwrap_or(Level::Debug);
-                monitor::feed(s, level, body.get(1) == Some(&1));
+                logging::feed(s, level, body.get(1) == Some(&1));
                 return Ok(());
             }
             Op::Recent => wire::put(&logging::recent(), &mut answer),
@@ -246,9 +284,106 @@ impl Child {
                 self.ready.fetch_or(all, Ordering::AcqRel);
             }
             Op::Restart => self.restart("as asked"),
+            Op::Export | Op::Adopt => {
+                let other = other.ok_or(io::ErrorKind::InvalidData)?;
+                let format = body.first_chunk().map_or(0, |b| u32::from_le_bytes(*b));
+                let r = if op == Op::Export { self.hand_over(&*live, other, format, s) } else { self.take_over(&*live, other) };
+                return s.write_all(r.map_or_else(|e| e, |()| ".".into()).as_bytes());
+            }
         }
         answer.push(b'.');
         s.write_all(&answer)
+    }
+
+    fn hello(&self, s: &mut UnixStream) -> io::Result<()> {
+        Conn::hello(s, self.module, self.ready.load(Ordering::Acquire), self.takes_over.load(Ordering::Acquire), self.format)
+    }
+
+    /// Offer to other modules what this one provides, or no longer.
+    fn offer(&self, on: bool) {
+        let mut g = lock(&self.offers);
+        g.clear();
+        if on {
+            *g = (self.offer)();
+        }
+    }
+
+    /// A panic counts as a failure.
+    fn call<R>(&self, f: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
+        self.ctx.guard(f).unwrap_or_else(|e| Err(format!("panic: {e}")))
+    }
+
+    /// Give everything to the successor and end. Returns only if that has failed.
+    fn hand_over(&self, live: &dyn Instance, to: UnixStream, format: u32, tell: &mut UnixStream) -> Result<(), String> {
+        let e = |e: io::Error| if would_block(&e) { "its successor takes too long".into() } else { e.to_string() };
+        let start = Instant::now();
+        let end = start + self.limit;
+        let give = || {
+            to.set_write_timeout(Some(self.limit)).map_err(e)?;
+            let mut out = Out::new(to, format).map_err(e)?;
+            if let Err(why) = self.call(|| live.export(&mut out)) {
+                out.give_up(&why);
+                return Err(why);
+            }
+            let mut s = out.finish().map_err(e)?;
+            info!("its successor has got everything after {} ms", start.elapsed().as_millis());
+            // Nothing there is none of.
+            let left = end.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+            match handover::answer(&mut s, left).map_err(e)? {
+                Some(READY) => Ok(s),
+                // It says why to the management.
+                _ => Err("its successor has failed".into()),
+            }
+        };
+        match give() {
+            Ok(mut s) => {
+                // Nobody can be told to stop here any more.
+                self.stopping.store(true, Ordering::Release);
+                let ready = Instant::now();
+                // Others come to the successor then, which already knows them.
+                wire::successor_follows();
+                self.offer(false);
+                let _ = self.ctx.guard(|| live.release());
+                let _ = s.write_all(&[GONE]);
+                info!("its successor goes on, after {} ms and {} us", (ready - start).as_millis(), ready.elapsed().as_micros());
+                let _ = tell.write_all(b".");
+                let _ = io::stdout().flush();
+                sys::exit_now(REPLACED)
+            }
+            Err(why) => {
+                if let Err(e) = self.ctx.guard(|| live.resume()) {
+                    self.ctx.fail(format!("panic: {e}"));
+                }
+                Err(why)
+            }
+        }
+    }
+
+    /// Be the successor.
+    fn take_over(&self, live: &dyn Instance, from: UnixStream) -> Result<(), String> {
+        let e = |e: io::Error| e.to_string();
+        let r = (|| {
+            // The old one watches the time.
+            let mut input = In::new(from).map_err(e)?;
+            self.call(|| live.adopt(&mut input))?;
+            let mut s = input.finish().map_err(e)?;
+            s.write_all(&[READY]).map_err(e)?;
+            // Without this it may have gone on at the last moment.
+            if handover::answer(&mut s, RELEASE).map_err(e)? != Some(GONE) {
+                return Err("the old process goes on, or has died".into());
+            }
+            self.takes_over.store(false, Ordering::Release);
+            self.call(|| {
+                live.go();
+                Ok(())
+            })?;
+            self.offer(true);
+            Ok(())
+        })();
+        if let Err(why) = &r {
+            warn!("it cannot take over: {why}");
+        }
+        r
     }
 
     fn restart(&self, why: &str) -> ! {
@@ -263,7 +398,7 @@ impl Child {
     }
 
     fn stop(&self, why: Stop) {
-        if why == Stop::Restart || crate::guard::retain() {
+        if why == Stop::Restart || run::retain() {
             self.ctx.hold_routes(HOLD);
         }
         let Some(live) = lock(&self.live).take() else { return };

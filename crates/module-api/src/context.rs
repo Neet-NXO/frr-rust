@@ -22,6 +22,8 @@ pub struct Setup {
     pub module: &'static str,
     pub generation: u64,
     pub restarted: bool,
+    /// See [`Context::takes_over`].
+    pub takes_over: bool,
     pub state_dir: PathBuf,
     pub services: Services,
     /// Called at most once, on the failing thread.
@@ -133,6 +135,7 @@ impl Context {
             module,
             generation: 0,
             restarted: false,
+            takes_over: false,
             state_dir: std::env::temp_dir(),
             services: Services::default(),
             on_failure: Box::new(|_| {}),
@@ -150,10 +153,17 @@ impl Context {
     pub fn restarted(&self) -> bool {
         self.0.s.restarted
     }
+    /// Another process of this module works at this moment, and this one is to take its place:
+    /// [`crate::handover`]. Until [`Instance::go`](crate::Instance::go) it must not open
+    /// sockets of its protocol, send anything, or write files that the other one uses. The
+    /// answer stays the same afterwards.
+    pub fn takes_over(&self) -> bool {
+        self.0.s.takes_over
+    }
     /// Packets have been forwarded all the time while this module was away: it restarts
     /// alone, or the RIB keeps the routes of the previous run ([`survives`]).
     pub fn kept_forwarding(&self) -> bool {
-        self.restarted() || survives()
+        self.restarted() || self.takes_over() || survives()
     }
     /// For the few things that must survive a restart, such as authentication
     /// sequence numbers. Exists.
@@ -245,6 +255,7 @@ mod tests {
             module: "test",
             generation: 7,
             restarted: false,
+            takes_over: false,
             state_dir: "/".into(),
             services: Services::default(),
             on_failure: Box::new(move |f| tx.lock().unwrap().send(f).unwrap()),

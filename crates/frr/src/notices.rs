@@ -1,6 +1,7 @@
 //! What users of a terminal are told without having asked.
 
 use crate::host::lock;
+pub use process::logging::lost;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Mutex;
@@ -21,10 +22,6 @@ struct Queue {
 }
 
 const ROOM: usize = 1000;
-
-pub fn lost(n: usize) -> String {
-    format!("({n} messages left out: too many at once)")
-}
 
 impl Notices {
     pub fn new() -> io::Result<Notices> {

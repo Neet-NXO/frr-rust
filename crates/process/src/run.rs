@@ -1,0 +1,95 @@
+//! What the main process and the others have in common: signals, exit codes, and what a
+//! process learns when it starts.
+
+use std::io;
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::time::Duration;
+use sys::signal::{Kind as Signal, Signals};
+
+/// Exit status: start again at once, this is not a failure.
+pub const RESTART: i32 = 75;
+/// Exit status after a panic.
+pub const FAILED: i32 = 70;
+/// Exit status: another process goes on with what this one did.
+pub const REPLACED: i32 = 76;
+/// Set for a process that is to take the place of one that works.
+pub const SUCCESSOR: &str = "FRR_SUCCESSOR";
+
+static RETAIN: AtomicBool = AtomicBool::new(false);
+pub fn set_retain(on: bool) {
+    RETAIN.store(on, Ordering::Relaxed);
+    module_api::context::set_retain(on);
+}
+/// Leave the routes in the kernel at the end.
+pub fn retain() -> bool {
+    RETAIN.load(Ordering::Relaxed)
+}
+
+/// What a child learns from the main process.
+pub struct Env {
+    pub run_dir: PathBuf,
+    pub state_dir: PathBuf,
+    /// This is not its first process.
+    pub restarted: bool,
+    /// Another one of the module works still: [`module_api::handover`].
+    pub takes_over: bool,
+}
+
+impl Env {
+    /// Of this process.
+    pub fn new(run_dir: PathBuf, state_dir: PathBuf) -> Env {
+        let set = |n| std::env::var_os(n).is_some();
+        Env { run_dir, state_dir, restarted: set("FRR_RESTARTED"), takes_over: set(SUCCESSOR) }
+    }
+
+    pub fn socket(&self, name: &str) -> PathBuf {
+        self.run_dir.join(format!("{name}.sock"))
+    }
+    /// The listening socket that the main process has made. Can be taken once.
+    pub fn listener<T: From<OwnedFd>>(&self, name: &str) -> Option<T> {
+        let fd = std::env::var(format!("FRR_FD_{name}")).ok()?.parse().ok()?;
+        sys::inherited(fd).ok().map(T::from)
+    }
+}
+
+static SIGNALS: OnceLock<Signals> = OnceLock::new();
+
+/// To be called before threads start, so that all inherit it.
+pub fn block_signals() -> io::Result<()> {
+    let s = Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP, Signal::SIGUSR1, Signal::SIGUSR2, Signal::SIGCHLD])?;
+    let _ = SIGNALS.set(s);
+    Ok(())
+}
+
+/// Wait for a signal; SIGINT counts as SIGTERM.
+pub fn next_signal(wait: Option<Duration>) -> Option<Signal> {
+    match SIGNALS.get()?.next(wait)? {
+        Signal::SIGINT => Some(Signal::SIGTERM),
+        s => Some(s),
+    }
+}
+
+pub fn kill(pid: i32, s: Signal) {
+    let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), s);
+}
+
+/// The number of the process that starts another one.
+pub const PARENT: &str = "FRR_PARENT";
+
+/// Get this signal if the process that has started us ends. False if it has already.
+pub fn end_with_parent(s: rustix::process::Signal) -> bool {
+    let Some(p) = std::env::var(PARENT).ok().and_then(|p| p.parse().ok()) else { return true };
+    let _ = rustix::process::set_parent_process_death_signal(Some(s));
+    rustix::process::getppid().map(|p| p.as_raw_nonzero().get()) == Some(p)
+}
+
+/// The kernel should end a protocol rather than the main process if memory runs out.
+pub fn offer_to_oom_killer() {
+    let p = "/proc/self/oom_score_adj";
+    if let Some(n) = std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
+        let _ = std::fs::write(p, (n + 100).min(1000).to_string());
+    }
+}

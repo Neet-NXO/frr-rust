@@ -1,7 +1,9 @@
 //! Runs one engine on its own thread.
 
 use crate::timer::Ms;
-use rib_api::RibEvent;
+use module_api::handover::{self, In, Out};
+use rib_api::{RibClient, RibEvent};
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::RawFd;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -9,6 +11,23 @@ use std::sync::Arc;
 use std::time::Instant;
 use sys::Wake;
 
+/// To hand its work over to a new process ([`module_api::handover`]), an engine has the
+/// functions from [`Engine::rib_client`] on. The thread takes care that nothing else is called
+/// at the wrong time:
+///
+/// * The old one, from `export` until `resume`: events of the RIB and what is
+///   [posted](Handle::post) are kept for later, no socket is read, and instead of `tick` there
+///   is `overlap`. What is [called](Handle::call) is done, which is for `show` commands.
+/// * The successor, until `adopt`: events and jobs come as usual, but no socket is read and
+///   there is no `tick`. It must not open sockets or send anything. This is the case if
+///   [`Context::takes_over`](module_api::Context::takes_over) says so, until `go`; as that does
+///   not change, the engine has to remember that `go` has been called.
+/// * Between `adopt` and `go` everything is kept for later.
+/// * After `resume` and `go`, first what has been kept comes, then the sockets until there is
+///   nothing more to read, and only then `tick`: so nobody is taken for dead whose hellos have
+///   waited.
+///
+/// All times are those of [`now`], so they mean the same in both processes.
 pub trait Engine: Send + 'static {
     /// Do what is due, then send what has accumulated.
     fn tick(&mut self, now: Ms);
@@ -19,6 +38,36 @@ pub trait Engine: Send + 'static {
     fn readable(&mut self, fd: RawFd, now: Ms);
     /// Say goodbye to the neighbours. The engine is dropped afterwards.
     fn stop(&mut self, now: Ms);
+
+    /// The connection to the RIB, if there is one. A successor waits until the RIB has said
+    /// everything that it has asked for with `subscribe` before the old one is stopped.
+    fn rib_client(&self) -> Option<&dyn RibClient> {
+        None
+    }
+    /// See [`module_api::Instance::export`]. The successor reads while this runs, but this does
+    /// not wait for it.
+    fn export(&mut self, _to: &mut Out, _now: Ms) -> Result<(), String> {
+        Err("it cannot hand its work over".into())
+    }
+    /// What the old one has to do after `export`, so that neighbours do not give up: hellos.
+    fn overlap(&mut self, _now: Ms) {}
+    /// When to call [`Engine::overlap`] next.
+    fn overlap_deadline(&self) -> Option<Ms> {
+        None
+    }
+    /// There is no successor. Also called if `export` has failed.
+    fn resume(&mut self, _now: Ms) {}
+    /// The successor goes on. The engine is dropped afterwards, without `stop`: this must have
+    /// no effect on the sockets, which the successor has as well. The connection to the RIB is
+    /// to be dropped with it.
+    fn release(&mut self) {}
+    /// See [`module_api::Instance::adopt`]. Not called if the old process had nothing to do.
+    fn adopt(&mut self, _from: &mut In, _now: Ms) -> Result<(), String> {
+        Err("it cannot take over the work of another process".into())
+    }
+    /// See [`module_api::Instance::go`]. Always called for a successor, also without `adopt`
+    /// before.
+    fn go(&mut self, _now: Ms) {}
 }
 
 type Job<E> = Box<dyn FnOnce(&mut E, Ms) + Send>;
@@ -26,8 +75,32 @@ type Job<E> = Box<dyn FnOnce(&mut E, Ms) + Send>;
 enum Msg<E> {
     Rib(RibEvent),
     Job(Job<E>),
+    /// Somebody waits for the result.
+    Call(Job<E>),
     Stop,
+    /// Answer once the RIB has said everything.
+    Sync(Sender<()>),
+    Export(Out, Sender<Result<(), String>>),
+    Adopt(In, Sender<(In, Result<(), String>)>),
+    Resume(Sender<()>),
+    Release(Sender<()>),
+    Go(Sender<()>),
 }
+
+/// What the thread does, see [`Engine`].
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Works,
+    /// After `export`.
+    Held,
+    /// A successor before `adopt`.
+    Waits,
+    /// A successor after it.
+    Adopted,
+}
+
+/// How long the RIB may take to describe the network to a successor.
+const SYNC: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Talks to an engine on its thread.
 pub struct Handle<E> {
@@ -55,12 +128,12 @@ impl<E: Engine> Handle<E> {
     /// Run `f` on the engine's thread and wait for its result.
     pub fn call<R: Send + 'static>(&self, f: impl FnOnce(&mut E, Ms) -> R + Send + 'static) -> Result<R, Stopped> {
         let (tx, rx) = channel();
-        self.post(move |e, now| {
+        self.send(Msg::Call(Box::new(move |e, now| {
             let _ = tx.send(f(e, now));
-        })?;
+        })))?;
         rx.recv().map_err(|_| Stopped)
     }
-    /// Run `f` on the engine's thread without waiting.
+    /// Run `f` on the engine's thread without waiting. Between two processes it waits.
     pub fn post(&self, f: impl FnOnce(&mut E, Ms) + Send + 'static) -> Result<(), Stopped> {
         self.send(Msg::Job(Box::new(f)))
     }
@@ -72,6 +145,42 @@ impl<E: Engine> Handle<E> {
         self.wake.wake();
         Ok(())
     }
+    fn ask<T>(&self, m: impl FnOnce(Sender<T>) -> Msg<E>) -> Result<T, String> {
+        let (tx, rx) = channel();
+        self.send(m(tx)).map_err(|e| e.to_string())?;
+        rx.recv().map_err(|_| Stopped.to_string())
+    }
+
+    // What `Instance` has of the same names.
+
+    pub fn sync(&self) {
+        let (tx, rx) = channel();
+        if self.send(Msg::Sync(tx)).is_ok() && rx.recv_timeout(SYNC).is_err() {
+            module_api::warn!("the RIB takes long to answer");
+        }
+    }
+    pub fn export(&self, to: &mut Out) -> Result<(), String> {
+        let (out, pieces) = to.detached();
+        let (tx, rx) = channel();
+        self.send(Msg::Export(out, tx)).map_err(|e| e.to_string())?;
+        let written = to.pass_on(pieces);
+        rx.recv().map_err(|_| Stopped.to_string())??;
+        written.map_err(|e| e.to_string())
+    }
+    pub fn adopt(&self, from: &mut In) -> Result<(), String> {
+        let (rest, r) = self.ask(|tx| Msg::Adopt(from.take(), tx))?;
+        *from = rest;
+        r
+    }
+    pub fn resume(&self) {
+        let _ = self.ask(Msg::Resume);
+    }
+    pub fn release(&self) {
+        let _ = self.ask(Msg::Release);
+    }
+    pub fn go(&self) {
+        let _ = self.ask(Msg::Go);
+    }
 }
 
 /// A running engine. Dropping it stops the thread and waits for it.
@@ -81,8 +190,9 @@ pub struct Running<E: Engine> {
 }
 
 impl<E: Engine> Running<E> {
-    /// Two steps, because an engine's RIB client wants the handle for its events.
-    pub fn start(ctx: &module_api::Context, name: &str, make: impl FnOnce(Handle<E>) -> io::Result<E>) -> io::Result<Running<E>> {
+    /// Two steps, because an engine's RIB client wants the handle for its events. `waits`: it
+    /// is a successor, and the old process works still.
+    pub fn start(ctx: &module_api::Context, name: &str, waits: bool, make: impl FnOnce(Handle<E>) -> io::Result<E>) -> io::Result<Running<E>> {
         let (tx, rx) = channel();
         let handle = Handle { tx, wake: Arc::new(Wake::new()?) };
         let engine = make(handle.clone())?;
@@ -90,7 +200,11 @@ impl<E: Engine> Running<E> {
         let (alive, done) = channel();
         ctx.spawn(name, move || {
             let _alive = alive;
-            run(engine, rx, &wake);
+            let mut engine = engine;
+            let released = run(&mut engine, rx, &wake, if waits { Mode::Waits } else { Mode::Works });
+            drop(engine);
+            // Now it has nothing any more.
+            released.map(|tx| tx.send(()));
         })?;
         Ok(Running { handle, done })
     }
@@ -107,20 +221,38 @@ impl<E: Engine> Drop for Running<E> {
     }
 }
 
-fn run<E: Engine>(mut e: E, rx: Receiver<Msg<E>>, wake: &Wake) {
-    let t0 = Instant::now();
-    // Not 0, so that "long ago" can be expressed.
-    let now = || t0.elapsed().as_millis() as Ms + 100_000_000;
+/// Milliseconds of the clock that all processes of this machine share. Not from 0 on, so that
+/// "long ago" can be expressed.
+pub fn now() -> Ms {
+    handover::time::to_duration(Instant::now()).as_millis() as Ms + 100_000_000
+}
+
+/// Returns whom to tell when the engine has been dropped.
+fn run<E: Engine>(e: &mut E, rx: Receiver<Msg<E>>, wake: &Wake, mut mode: Mode) -> Option<Sender<()>> {
     let mut fds = vec![];
     let mut raw = vec![];
+    let mut later = VecDeque::new();
+    let mut syncs: HashMap<u64, Sender<()>> = HashMap::new();
     loop {
-        e.tick(now());
         raw.clear();
-        e.fds(&mut raw);
+        let deadline = match mode {
+            Mode::Works => {
+                e.tick(now());
+                e.fds(&mut raw);
+                e.deadline()
+            }
+            Mode::Held => {
+                if e.overlap_deadline().is_some_and(|d| d <= now()) {
+                    e.overlap(now());
+                }
+                e.overlap_deadline()
+            }
+            Mode::Waits | Mode::Adopted => None,
+        };
         fds.clear();
         fds.push(sys::watch(wake, false));
         fds.extend(raw.iter().map(|fd| sys::watch(fd, false)));
-        let wait = e.deadline().map_or(60_000, |d| d.saturating_sub(now()).min(60_000));
+        let wait = deadline.map_or(60_000, |d| d.saturating_sub(now()).min(60_000));
         if sys::poll(&mut fds, Some(std::time::Duration::from_millis(wait))) == 0 {
             continue;
         }
@@ -129,9 +261,58 @@ fn run<E: Engine>(mut e: E, rx: Receiver<Msg<E>>, wake: &Wake) {
             // Bounded, so that hellos are not starved by a flood of events.
             for i in 0..4096 {
                 match rx.try_recv() {
+                    Ok(Msg::Rib(RibEvent::Synced(n))) => drop(syncs.remove(&n).map(|tx| tx.send(()))),
+                    Ok(m @ (Msg::Rib(_) | Msg::Job(_))) if matches!(mode, Mode::Held | Mode::Adopted) => later.push_back(m),
                     Ok(Msg::Rib(ev)) => e.rib_event(ev, now()),
-                    Ok(Msg::Job(f)) => f(&mut e, now()),
-                    Ok(Msg::Stop) => return e.stop(now()),
+                    Ok(Msg::Job(f) | Msg::Call(f)) => f(e, now()),
+                    Ok(Msg::Stop) => {
+                        // One that has not begun has nobody to say goodbye to.
+                        if matches!(mode, Mode::Works | Mode::Held) {
+                            e.stop(now());
+                        }
+                        return None;
+                    }
+                    Ok(Msg::Sync(tx)) => {
+                        let n = syncs.len() as u64 + 1;
+                        if e.rib_client().is_some_and(|r| r.sync(n).is_ok()) {
+                            syncs.insert(n, tx);
+                        } else {
+                            let _ = tx.send(());
+                        }
+                    }
+                    Ok(Msg::Export(mut out, tx)) => {
+                        let r = e.export(&mut out, now()).and_then(|()| out.flush().map_err(|e| e.to_string()));
+                        mode = Mode::Held;
+                        drop(out);
+                        let _ = tx.send(r);
+                    }
+                    Ok(Msg::Adopt(mut from, tx)) => {
+                        let r = e.adopt(&mut from, now());
+                        if r.is_ok() {
+                            mode = Mode::Adopted;
+                        }
+                        let _ = tx.send((from, r));
+                    }
+                    Ok(m @ (Msg::Resume(_) | Msg::Go(_))) => {
+                        mode = Mode::Works;
+                        let tx = match m {
+                            Msg::Resume(tx) => {
+                                e.resume(now());
+                                tx
+                            }
+                            Msg::Go(tx) => {
+                                e.go(now());
+                                tx
+                            }
+                            _ => continue,
+                        };
+                        catch_up(e, &mut later);
+                        let _ = tx.send(());
+                    }
+                    Ok(Msg::Release(tx)) => {
+                        e.release();
+                        return Some(tx);
+                    }
                     Err(_) => break,
                 }
                 if i == 4095 {
@@ -143,6 +324,30 @@ fn run<E: Engine>(mut e: E, rx: Receiver<Msg<E>>, wake: &Wake) {
             if f.revents != 0 {
                 e.readable(f.fd, now());
             }
+        }
+    }
+}
+
+/// What came while there was nobody to take care of it, before any timer runs out.
+fn catch_up<E: Engine>(e: &mut E, later: &mut VecDeque<Msg<E>>) {
+    for m in later.drain(..) {
+        match m {
+            Msg::Rib(ev) => e.rib_event(ev, now()),
+            Msg::Job(f) => f(e, now()),
+            _ => {}
+        }
+    }
+    let end = now() + 500;
+    let mut raw = vec![];
+    loop {
+        raw.clear();
+        e.fds(&mut raw);
+        let mut fds: Vec<_> = raw.iter().map(|fd| sys::watch(fd, false)).collect();
+        if now() > end || sys::poll(&mut fds, Some(std::time::Duration::ZERO)) == 0 {
+            return;
+        }
+        for f in fds.iter().filter(|f| f.revents != 0) {
+            e.readable(f.fd, now());
         }
     }
 }

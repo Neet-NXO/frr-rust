@@ -2,7 +2,7 @@
 
 use bfd_api::{Bfd, BfdClient, BfdClosed};
 use crate::child::{ServiceDef, RIB};
-use crate::host::lock;
+use crate::lock;
 use module_api::rib_api::{ipc, wire, EventSink, Proto, RibClient, RibClosed};
 use ldp_api::LdpSync;
 use mlag_api::Mlag;

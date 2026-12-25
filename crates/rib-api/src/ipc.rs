@@ -31,6 +31,8 @@ const MAX_WAITING: usize = 20_000_000;
 
 // ---- messages ----
 
+/// Like [`RibEvent`] and all types in them, this may only be extended with new variants at the
+/// end: see [`crate::wire`].
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 enum Request {
     /// The client was dropped, rather than lost.
@@ -62,6 +64,8 @@ enum Request {
     SetAdvertise(u32, bool),
     SetMlag(Option<MlagSetup>),
     MlagPeer(MlagPeer),
+    Sync(u64),
+    Renew(Duration),
 }
 
 // ---- the protocol's end ----
@@ -176,6 +180,12 @@ impl RibClient for Remote {
     }
     fn will_sweep(&self, limit: Option<Duration>) -> Result<(), RibClosed> {
         self.send(Request::WillSweep(limit))
+    }
+    fn sync(&self, n: u64) -> Result<(), RibClosed> {
+        self.send(Request::Sync(n))
+    }
+    fn renew(&self, limit: Duration) -> Result<(), RibClosed> {
+        self.send(Request::Renew(limit))
     }
     fn flows_complete(&self) -> Result<(), RibClosed> {
         self.send(Request::FlowsComplete)
@@ -341,6 +351,8 @@ fn carry_out(rib: &dyn RibClient, r: Request) -> Result<(), RibClosed> {
         Request::SetAdvertise(i, on) => rib.set_advertise(i, on),
         Request::SetMlag(s) => rib.set_mlag(s),
         Request::MlagPeer(p) => rib.mlag_peer(p),
+        Request::Sync(n) => rib.sync(n),
+        Request::Renew(t) => rib.renew(t),
     }
 }
 
@@ -433,6 +445,7 @@ mod tests {
                 bonds: vec![MlagBond { name: "bond1".into(), id: 1, hold: true, shared: false, quiet: true, alone: false }], ask: false,
             })),
             Request::MlagPeer(MlagPeer::News(news())), Request::MlagPeer(MlagPeer::Lost),
+            Request::Sync(u64::MAX), Request::Renew(Duration::from_secs(30)),
         ]
     }
 
@@ -477,7 +490,7 @@ mod tests {
                 age: 3, bridge: Some(MlagBridge { name: "br0".into(), filtering: true, vnis: vec![(10, 100)], tunnels: vec![("vx".into(), a("10.0.0.1"))] }), peer_link: None,
                 bonds: vec![MlagPort { name: "bond1".into(), ifindex: 5, up: true, bridged: true, mtu: 1500, vlans: vec![(1, 4094)], segment: false, bond: Some(MlagLacp { lacp: true, system: Some([2; 6]), partner: None, enabled: true }) }],
             }),
-            RibEvent::MlagApplied { generation: 7, error: Some("no".into()) }, RibEvent::MlagNews(news()),
+            RibEvent::MlagApplied { generation: 7, error: Some("no".into()) }, RibEvent::MlagNews(news()), RibEvent::Synced(300),
         ]
     }
 
@@ -494,6 +507,12 @@ mod tests {
                 wire::get::<T>(&c);
             }
         }
+    }
+
+    #[test]
+    fn encoding_stays() {
+        wire::golden(concat!(env!("CARGO_MANIFEST_DIR"), "/src/requests.hex"), &requests());
+        wire::golden(concat!(env!("CARGO_MANIFEST_DIR"), "/src/events.hex"), &events());
     }
 
     #[test]

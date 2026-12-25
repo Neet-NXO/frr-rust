@@ -25,7 +25,7 @@ fn code(p: Proto) -> char {
         Proto::Babel => 'A',
         Proto::Ldp => 'L',
         Proto::SrTe => 't',
-        Proto::Table | Proto::Vrrp | Proto::Bfd | Proto::Mlag => '?',
+        Proto::Table | Proto::Vrrp | Proto::Bfd | Proto::Mlag | Proto::Pim | Proto::Pim6 => '?',
     }
 }
 

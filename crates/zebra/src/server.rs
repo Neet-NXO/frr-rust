@@ -141,8 +141,10 @@ enum Cmd {
     Labels(u64, LabelRequest),
     SetLabels(Proto, Vec<(u32, Option<LabelAction>)>),
     Set(Proto, Set),
-    Hold(Proto, Duration),
+    Hold(u64, Proto, Duration),
     Sweep(Proto),
+    Sync(u64, u64),
+    Renew(Proto, Duration),
     WillSweep(Proto, Option<Duration>),
     FlowsComplete(Proto),
     Loaded(bool, Option<Sender<()>>),
@@ -337,7 +339,13 @@ impl RibClient for Client {
         self.h.send(Cmd::Track(self.id, (vrf.0, a, color), false))
     }
     fn hold_routes(&self, time: Duration) -> Result<(), RibClosed> {
-        self.h.send(Cmd::Hold(self.proto, time))
+        self.h.send(Cmd::Hold(self.id, self.proto, time))
+    }
+    fn sync(&self, n: u64) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Sync(self.id, n))
+    }
+    fn renew(&self, limit: Duration) -> Result<(), RibClosed> {
+        self.h.send(Cmd::Renew(self.proto, limit))
     }
     fn sweep(&self) -> Result<(), RibClosed> {
         self.h.send(Cmd::Sweep(self.proto))
@@ -966,8 +974,22 @@ impl Server {
             Cmd::BfdEvent(e) => self.on_bfd(e),
             Cmd::SetLabels(proto, l) => self.set_labels(proto, l),
             Cmd::Set(proto, s) => self.set(proto, s),
-            Cmd::Hold(proto, time) => {
-                self.holds.insert(proto, Hold { until: now() + time, resumed: false });
+            Cmd::Hold(id, proto, time) => {
+                // If another client goes on, nothing depends on this one.
+                if !self.clients.iter().any(|(i, c)| *i != id && c.proto == proto) {
+                    self.holds.insert(proto, Hold { until: now() + time, resumed: false });
+                }
+            }
+            Cmd::Sync(id, n) => {
+                self.settle_rib();
+                if let Some(c) = self.clients.get_mut(&id) {
+                    (c.sink)(RibEvent::Synced(n));
+                }
+            }
+            Cmd::Renew(proto, limit) => {
+                self.purge(proto, false);
+                self.rib.new_generation(proto);
+                self.holds.insert(proto, Hold { until: now() + limit, resumed: true });
             }
             Cmd::WillSweep(proto, limit) => {
                 if proto == Proto::Bgp {

@@ -31,10 +31,13 @@
 //!   In tests, several modules share a process.
 //! * To check a configuration, `frr` gives it to modules in a process with an empty network.
 //!   Files are still those of the machine: see [`context::is_dry_run`].
+//! * In a process that is to replace another one ([`Context::takes_over`]) a module neither
+//!   opens sockets of its protocol nor sends anything before [`Instance::go`].
 //! * Log with [`error!`], [`warn!`], [`info!`] and [`debug!`].
 
 pub mod config;
 pub mod context;
+pub mod handover;
 pub mod kernel;
 pub mod log;
 mod service;
@@ -87,6 +90,20 @@ pub trait Module: Send + Sync {
     /// without configuration. [`CmdError::Unknown`]: the host finds words for it.
     fn idle_command(&self, _line: &str) -> Result<String, CmdError> {
         Err(CmdError::Unknown)
+    }
+
+    /// The format of what [`Instance::export`] writes, if a new process can go on in the place
+    /// of the old one: see [`handover`]. A new number means that older programs cannot read
+    /// it; all lower ones have to be written and read as well. 0: that is not possible, and
+    /// an upgrade restarts the module.
+    fn handover_format(&self) -> u32 {
+        0
+    }
+
+    /// For how long [`Instance::export`] and [`Instance::adopt`] may take together. After that
+    /// the old instance goes on. It has to be less than what neighbours bear.
+    fn handover_limit(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(30)
     }
 
     /// Start without configuration. It follows with [`Instance::configure`].
@@ -149,6 +166,31 @@ pub trait Instance: Send + Sync {
     fn mib(&self) -> Option<Arc<dyn snmp::Mib>> {
         None
     }
+
+    /// Stop where it is, and write down everything that another process needs to go on from
+    /// there, with the sockets. From the call on nothing may change that is written, and
+    /// nothing be sent but what keeps neighbours from giving up. See [`handover`].
+    fn export(&self, _to: &mut handover::Out) -> Result<(), String> {
+        Err("it cannot hand its work over".into())
+    }
+
+    /// After `export`, whether it has worked or not: there is no successor. Go on.
+    fn resume(&self) {}
+
+    /// After `export`: the successor is about to go on. From the return on nothing may be sent
+    /// or received. The process ends then, without [`Instance::stop`].
+    fn release(&self) {}
+
+    /// Become what the old instance was. The configuration is complete, and `loaded(true)` has
+    /// been called: whatever has to be waited for, such as the interfaces from the RIB, should be
+    /// waited for there, as the old one still works then. Nothing may be sent or received until
+    /// [`Instance::go`]. If that fails, the old one goes on.
+    fn adopt(&self, _from: &mut handover::In) -> Result<(), String> {
+        Err("it cannot take over the work of another process".into())
+    }
+
+    /// After `adopt`: go on where the old instance has stopped, which is gone.
+    fn go(&self) {}
 
     /// Stop all threads and close all sockets, within a few seconds. After a
     /// panic this is called too, so it must not wait for a dead thread.

@@ -5,9 +5,11 @@ use crate::mib::{self, Mib, Slot};
 use crate::rt::{self, Handle, Running};
 use bfd_api::{Bfd, BfdClient, BfdEvent, SessionKey, SessionParams};
 use filter::Filters;
+use module_api::handover::{In, Out};
 use module_api::{CmdError, ConfigLine, Context, Instance, Stop};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// How a protocol differs from the others.
@@ -45,6 +47,10 @@ pub trait Protocol: Clone + Send + Sync + 'static {
 pub struct Inst<P: Protocol> {
     p: P,
     ctx: Context,
+    /// The old process works still.
+    waits: AtomicBool,
+    /// Its successor is about to go on.
+    held: AtomicBool,
     state: Mutex<State<P>>,
     /// For SNMP, which outlives a run of the protocol.
     engine: Slot<P::Proc>,
@@ -62,7 +68,7 @@ struct State<P: Protocol> {
 impl<P: Protocol> Inst<P> {
     pub fn new(p: P, ctx: Context) -> Inst<P> {
         let state = State { tree: Tree::default(), filters: Arc::default(), confs: vec![], hostname: None, watch: vec![], running: None };
-        Inst { p, ctx, state: Mutex::new(state), engine: Slot::default() }
+        Inst { p, waits: ctx.takes_over().into(), held: AtomicBool::new(false), ctx, state: Mutex::new(state), engine: Slot::default() }
     }
 
     fn state(&self) -> MutexGuard<'_, State<P>> {
@@ -90,7 +96,7 @@ impl<P: Protocol> Inst<P> {
             return Ok(());
         }
         if st.running.is_none() {
-            let r = Running::start(&self.ctx, self.ctx.module(), |h| self.p.make(&self.ctx, h)).map_err(|e| e.to_string())?;
+            let r = Running::start(&self.ctx, self.ctx.module(), self.waits.load(Ordering::Acquire), |h| self.p.make(&self.ctx, h)).map_err(|e| e.to_string())?;
             st.watch = self.p.watch(&self.ctx, r.handle());
             self.set_running(st, Some(r));
             self.name(st);
@@ -100,6 +106,10 @@ impl<P: Protocol> Inst<P> {
             r.handle().post(move |p, now| P::apply(p, confs, now)).map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+
+    fn handle(&self) -> Option<Handle<P::Proc>> {
+        self.state().running.as_ref().map(|r| r.handle().clone())
     }
 
     fn name(&self, st: &State<P>) {
@@ -179,13 +189,51 @@ impl<P: Protocol> Instance for Inst<P> {
         if args.is_empty() {
             return Ok(());
         }
-        let Some(h) = self.state().running.as_ref().map(|r| r.handle().clone()) else { return Ok(()) };
+        let Some(h) = self.handle() else { return Ok(()) };
+        if self.held.load(Ordering::Acquire) && line.split(' ').next() != Some("show") {
+            return Err("a new process is about to take over; try again".into());
+        }
         let text = h.call(move |p, now| P::run(p, &args.iter().map(|s| s.as_str()).collect::<Vec<_>>(), now));
         match text {
             Ok(Some(t)) => Ok(out.write_all(t.as_bytes())?),
             Ok(None) => Err(CmdError::Unknown),
             Err(e) => Err(CmdError::Failed(e.to_string())),
         }
+    }
+
+    fn loaded(&self, all: bool) {
+        if all && self.waits.load(Ordering::Acquire) {
+            if let Some(h) = self.handle() {
+                h.sync();
+            }
+        }
+    }
+
+    fn export(&self, to: &mut Out) -> Result<(), String> {
+        let Some(h) = self.handle() else { return Ok(()) };
+        self.held.store(true, Ordering::Release);
+        h.export(to)
+    }
+
+    fn resume(&self) {
+        self.held.store(false, Ordering::Release);
+        self.handle().iter().for_each(Handle::resume);
+    }
+
+    fn release(&self) {
+        self.handle().iter().for_each(Handle::release);
+    }
+
+    fn adopt(&self, from: &mut In) -> Result<(), String> {
+        if from.is_empty().map_err(|e| e.to_string())? {
+            return Ok(());
+        }
+        self.handle().ok_or("there is no configuration for what the old process does")?.adopt(from)
+    }
+
+    fn go(&self) {
+        self.waits.store(false, Ordering::Release);
+        self.handle().iter().for_each(Handle::go);
     }
 
     fn stop(&self, why: Stop) {

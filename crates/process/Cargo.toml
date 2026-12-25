@@ -1,0 +1,21 @@
+[package]
+name = "process"
+description = "What a process that runs one module consists of, besides the module"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sys = { path = "../sys" }
+nix = { version = "0.32", features = ["signal", "syslog"] }
+rustix = { version = "1", features = ["fs", "net", "process", "stdio", "system", "thread"] }
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+module-api = { path = "../module-api" }
+bfd-api = { path = "../bfd-api" }
+ldp-api = { path = "../ldp-api" }
+mlag-api = { path = "../mlag-api" }
+ted-api = { path = "../ted-api" }

@@ -192,7 +192,7 @@ pub fn main(modules: impl Fn(&Args) -> Vec<Box<dyn Module>>, services: &'static 
                 return ExitCode::FAILURE;
             }
             guard::offer_to_oom_killer();
-            let env = Env { run_dir: a.run_dir.clone(), state_dir: a.state_dir.clone(), restarted: std::env::var_os("FRR_RESTARTED").is_some() };
+            let env = Env::new(a.run_dir.clone(), a.state_dir.clone());
             title(&name);
             if name == MGMT {
                 module_api::context::set_process_name("mgmt");

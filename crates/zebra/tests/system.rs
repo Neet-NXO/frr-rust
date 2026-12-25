@@ -997,6 +997,52 @@ fn routes_survive_a_protocol_restart() {
     });
 }
 
+/// During an upgrade there are two clients of one protocol for a moment.
+#[test]
+fn a_successor_goes_on() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    let (old, r) = bgp(&h);
+    old.allocate_labels(10).unwrap();
+    add(&*old, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/8", "30.0.0.0/8"]);
+    eventually("routes", || ip("route").matches("via 10.0.1.2").count() == 2);
+    let first = r.iter().find_map(|e| if let RibEvent::Labels { start, .. } = e { Some(start) } else { None }).unwrap();
+    let before = ip("-d route show 20.0.0.0/8");
+
+    let (new, r) = bgp(&h);
+    new.subscribe(Subscription { interfaces: true, ..Default::default() }).unwrap();
+    new.sync(5).unwrap();
+    let seen: Vec<RibEvent> = r.iter().take_while(|e| *e != RibEvent::Synced(5)).collect();
+    assert_eq!(seen.iter().filter(|e| matches!(e, RibEvent::Interface(i) if ["a0", "a1", "b0", "b1"].contains(&&*i.name))).count(), 4);
+    // What the old one does at last cannot harm, however it ends.
+    old.hold_routes(Duration::from_millis(100)).unwrap();
+    drop(old);
+    wait();
+    assert_eq!(ip("route").matches("via 10.0.1.2").count(), 2);
+
+    // It says what it still wants. Labels stay with the protocol.
+    new.renew(Duration::from_secs(60)).unwrap();
+    new.reserve_labels(first, 10).unwrap();
+    add(&*new, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/8"]);
+    wait();
+    assert!(ip("route").contains("30.0.0.0/8"));
+    new.sweep().unwrap();
+    eventually("swept", || !ip("route").contains("30.0.0.0/8"));
+    assert_eq!(ip("-d route show 20.0.0.0/8"), before);
+    assert!(r.iter().any(|e| e == RibEvent::Labels { start: first, size: 10 }));
+
+    // Another one, soon after. Nothing depends on what the first had said.
+    let (last, _r) = bgp(&h);
+    drop(new);
+    wait();
+    assert_eq!(ip("-d route show 20.0.0.0/8"), before);
+    drop(last);
+    eventually("withdrawn", || !ip("route").contains("20.0.0.0/8"));
+}
+
 fn have_vxlan() -> bool {
     let ok = ip_ok("link add probe type bridge") && ip_ok("link add probe2 type vxlan id 1 dstport 4789");
     let _ = (ip_ok("link del probe"), ip_ok("link del probe2"));

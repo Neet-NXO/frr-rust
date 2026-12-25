@@ -1782,6 +1782,7 @@ impl Engine {
             RibEvent::LocatorGone { name } => self.locator_gone(&name),
             RibEvent::SidFailed { sid, error } => module_api::info!("segment {sid} was not installed: {error}"),
             RibEvent::Closed => module_api::info!("the RIB has ended; sessions and routes stay until it is back"),
+            RibEvent::Synced(_) => {}
             RibEvent::LabelBindings(l) => self.label_bindings(l),
             RibEvent::VxlanGroups(_) | RibEvent::MulticastTable(_) | RibEvent::Policy { .. } => {}
             RibEvent::MlagPorts(_) | RibEvent::MlagApplied { .. } | RibEvent::MlagNews(_) => {}

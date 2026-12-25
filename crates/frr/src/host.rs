@@ -15,17 +15,16 @@ use crate::saving::{Change, Saver};
 use crate::tree::{self, Tree};
 use module_api::rib_api::wire;
 use module_api::*;
+pub use process::{lock, HOLD};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-/// How long the RIB keeps the routes of a module that restarts.
-pub const HOLD: Duration = Duration::from_secs(300);
 /// How long a module may take to stop.
 const STOP: Duration = Duration::from_secs(10);
 /// How long a module may take over a configuration before it counts as hung.
@@ -53,10 +52,6 @@ const LINGER: Duration = Duration::from_secs(5);
 const PLAIN: [&str; 6] = ["ip prefix-list ", "ipv6 prefix-list ", "access-list ", "ipv6 access-list ", "ip route ", "ipv6 route "];
 /// The module that all after it depend on.
 const RIB: &str = "zebra";
-
-pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 #[derive(Clone)]
 struct Live {
@@ -635,6 +630,7 @@ impl Host {
             module: name,
             generation,
             restarted,
+            takes_over: false,
             state_dir: self.opt.state_dir.clone(),
             services: self.services.clone(),
             on_failure: Box::new(move |f| {

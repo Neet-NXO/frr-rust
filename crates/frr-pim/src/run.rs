@@ -359,7 +359,7 @@ impl<const V6: bool> Protocol for Pim<V6> {
     }
 
     fn new(ctx: Context, me: Handle<Input>) -> io::Result<Self> {
-        let rib = ctx.connect_rib(Proto::SrTe, me.rib_sink()).map_err(io::Error::other)?;
+        let rib = ctx.connect_rib(if V6 { Proto::Pim6 } else { Proto::Pim }, me.rib_sink()).map_err(io::Error::other)?;
         rib.subscribe(rib_api::Subscription { interfaces: true, vrfs: true, vxlan_groups: !V6, multicast_table: true, ..Default::default() }).map_err(io::Error::other)?;
         let h = me.clone();
         let bfd = ctx.services().watch::<dyn Bfd>(move |b| {

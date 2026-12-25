@@ -3,9 +3,13 @@
 //! The module's process connects and says who it is. After that, every request
 //! gets a socket of its own, which is sent over the connection, so that a slow
 //! reader of one answer holds nothing else up. The end of the connection is the
-//! end of the process. Both sides are always the same executable.
+//! end of the process.
+//!
+//! During an upgrade the two are of different versions, in either direction. So what is said
+//! here can only be extended: requests keep their numbers and the form of what follows them,
+//! and one that is not known is not answered.
 
-use crate::host::lock;
+use crate::lock;
 use module_api::rib_api::wire;
 use module_api::log::Level;
 use module_api::*;
@@ -13,7 +17,7 @@ use rustix::io::retry_on_intr;
 use rustix::net::{recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 use std::io::{self, BufReader, IoSlice, IoSliceMut, Read, Write};
 use std::mem::MaybeUninit;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,6 +25,9 @@ use std::time::{Duration, Instant};
 
 /// How long a process may take to stop before it is killed.
 const STOP: Duration = Duration::from_secs(8);
+/// How long it may take until a new process works in the place of an old one. More than each
+/// of them waits for the other, see [`Module::handover_limit`].
+const REPLACE: Duration = Duration::from_secs(150);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -41,12 +48,17 @@ pub enum Op {
     /// Log messages as they come, up to a level, until the other side hangs up; perhaps
     /// first those that there have been.
     Monitor,
+    /// With a socket to the successor: give it everything, see `module_api::handover`. What
+    /// follows is the format that the successor reads.
+    Export,
+    /// With a socket to the process whose place this one takes.
+    Adopt,
 }
 
 impl Op {
     fn from(b: u8) -> Option<Op> {
         use Op::*;
-        [Configure, Config, Command, Log, Snmp, Recent, Ready, Restart, Monitor].into_iter().find(|o| *o as u8 == b)
+        [Configure, Config, Command, Log, Snmp, Recent, Ready, Restart, Monitor, Export, Adopt].into_iter().find(|o| *o as u8 == b)
     }
 }
 
@@ -79,26 +91,26 @@ pub fn unpack(v: Packed) -> Option<Vec<ConfigLine>> {
 
 // ---- passing sockets ----
 
-fn send_fd(s: &UnixStream, fd: &impl AsFd) -> io::Result<()> {
-    let fds = [fd.as_fd()];
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+fn send_fds(s: &UnixStream, fds: &[BorrowedFd<'_>]) -> io::Result<()> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
     let mut c = SendAncillaryBuffer::new(&mut space);
-    c.push(SendAncillaryMessage::ScmRights(&fds));
+    c.push(SendAncillaryMessage::ScmRights(fds));
     retry_on_intr(|| sendmsg(s, &[IoSlice::new(&[0])], &mut c, SendFlags::NOSIGNAL))?;
     Ok(())
 }
 
-/// The next request. `None` at the end of the connection.
-pub fn recv_fd(s: &UnixStream) -> io::Result<Option<UnixStream>> {
+/// The next request, perhaps with another socket. `None` at the end of the connection.
+pub fn next_request(s: &UnixStream) -> io::Result<Option<(UnixStream, Option<UnixStream>)>> {
     let mut byte = [0];
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
     let mut c = RecvAncillaryBuffer::new(&mut space);
     let r = retry_on_intr(|| recvmsg(s, &mut [IoSliceMut::new(&mut byte)], &mut c, RecvFlags::CMSG_CLOEXEC))?;
     if r.bytes == 0 {
         return Ok(None);
     }
-    let fd = c.drain().find_map(|m| if let RecvAncillaryMessage::ScmRights(mut f) = m { f.next() } else { None });
-    fd.map(|f| Some(f.into())).ok_or(io::ErrorKind::InvalidData.into())
+    let mut fds = c.drain().filter_map(|m| if let RecvAncillaryMessage::ScmRights(f) = m { Some(f) } else { None }).flatten();
+    let one = fds.next().ok_or(io::ErrorKind::InvalidData)?;
+    Ok(Some((one.into(), fds.next().map(UnixStream::from))))
 }
 
 /// The other side of a request.
@@ -135,6 +147,10 @@ pub struct Conn {
     pub pid: i32,
     /// It has its configuration already; it is the management that is new.
     pub ready: bool,
+    /// It is to take the place of another process of the module.
+    pub takes_over: bool,
+    /// See [`Module::handover_format`].
+    pub format: u32,
     s: UnixStream,
 }
 
@@ -154,12 +170,15 @@ impl Conn {
         s.set_read_timeout(None)?;
         let t = String::from_utf8_lossy(&line);
         let w: Vec<&str> = t.split(' ').collect();
-        let [name, pid, ready] = w[..] else { return Err(io::ErrorKind::InvalidData.into()) };
-        Ok(Conn { name: name.into(), pid: pid.parse().map_err(|_| io::ErrorKind::InvalidData)?, ready: ready == "1", s })
+        let [name, pid, ready, ref more @ ..] = w[..] else { return Err(io::ErrorKind::InvalidData.into()) };
+        let format = more.iter().find_map(|w| w.strip_prefix("format=")?.parse().ok()).unwrap_or(0);
+        Ok(Conn { name: name.into(), pid: pid.parse().map_err(|_| io::ErrorKind::InvalidData)?, ready: ready == "1", takes_over: more.contains(&"successor"), format, s })
     }
 
-    pub fn hello(s: &mut UnixStream, name: &str, ready: bool) -> io::Result<()> {
-        s.write_all(format!("{name} {} {}\n", std::process::id(), ready as u8).as_bytes())
+    /// Words that the other side does not know are not looked at.
+    pub fn hello(s: &mut UnixStream, name: &str, ready: bool, takes_over: bool, format: u32) -> io::Result<()> {
+        let more = if takes_over { " successor" } else { "" };
+        s.write_all(format!("{name} {} {} format={format}{more}\n", std::process::id(), ready as u8).as_bytes())
     }
 }
 
@@ -175,6 +194,8 @@ pub struct Remote {
     s: UnixStream,
     sending: Mutex<()>,
     pub pid: i32,
+    /// See [`Module::handover_format`].
+    pub format: u32,
     ended: Arc<AtomicBool>,
 }
 
@@ -194,18 +215,19 @@ impl Remote {
                 None => End::Failed("the process died".into()),
             });
         })?;
-        Ok(Remote { s: c.s, sending: Mutex::default(), pid: c.pid, ended })
+        Ok(Remote { s: c.s, sending: Mutex::default(), pid: c.pid, format: c.format, ended })
     }
 
     pub fn has_ended(&self) -> bool {
         self.ended.load(Ordering::Acquire)
     }
 
-    fn request(&self, op: Op, body: &[u8]) -> io::Result<UnixStream> {
+    fn request(&self, op: Op, body: &[u8], more: Option<&UnixStream>) -> io::Result<UnixStream> {
         let (mut mine, theirs) = UnixStream::pair()?;
         {
+            let fds: Vec<_> = [&theirs].into_iter().chain(more).map(|s| s.as_fd()).collect();
             let _g = lock(&self.sending);
-            send_fd(&self.s, &theirs)?;
+            send_fds(&self.s, &fds)?;
         }
         drop(theirs);
         mine.write_all(&[op as u8])?;
@@ -217,7 +239,7 @@ impl Remote {
     /// The whole answer; `None` if the process died over it.
     pub fn ask(&self, op: Op, body: &[u8]) -> Option<Vec<u8>> {
         let mut v = vec![];
-        self.request(op, body).ok()?.read_to_end(&mut v).ok()?;
+        self.request(op, body, None).ok()?.read_to_end(&mut v).ok()?;
         // Complete answers end like this.
         (v.pop() == Some(b'.')).then_some(v)
     }
@@ -225,7 +247,7 @@ impl Remote {
     /// What is said after the return arrives, unless the process is so busy that it does not
     /// answer in a second.
     pub fn monitor(&self, l: Level, all: bool) -> io::Result<UnixStream> {
-        let mut s = self.request(Op::Monitor, &[l as u8, all as u8])?;
+        let mut s = self.request(Op::Monitor, &[l as u8, all as u8], None)?;
         s.set_read_timeout(Some(Duration::from_secs(1)))?;
         // If the dot comes later, it is in front of the first message.
         let _ = s.read_exact(&mut [0]);
@@ -242,6 +264,41 @@ impl Remote {
         let mut b = vec![];
         wire::put(&pack(lines), &mut b);
         wire::get(&self.ask(Op::Configure, &b)?)
+    }
+}
+
+/// The successor could not take over.
+pub struct NotReplaced {
+    pub why: String,
+    /// The old process goes on as if nothing had happened.
+    pub goes_on: bool,
+}
+
+/// Let `new` take the place of `old`, whose process then ends with [`crate::run::REPLACED`].
+/// Returns when the new one works.
+pub fn replace(old: &Remote, new: &Remote) -> Result<(), NotReplaced> {
+    let failed = |e: io::Error| NotReplaced { why: e.to_string(), goes_on: true };
+    let (a, b) = UnixStream::pair().map_err(failed)?;
+    // First the one that has to wait.
+    let to_new = new.request(Op::Adopt, &[], Some(&b)).map_err(failed)?;
+    drop(b);
+    let to_old = old.request(Op::Export, &new.format.min(old.format).to_le_bytes(), Some(&a)).map_err(failed)?;
+    drop(a);
+    // Either says a dot, or why not.
+    let answer = |mut s: UnixStream| {
+        let mut t = String::new();
+        let _ = s.set_read_timeout(Some(REPLACE));
+        s.read_to_string(&mut t).map(|_| t).unwrap_or_default()
+    };
+    match answer(to_new) {
+        t if t == "." => Ok(()),
+        t => {
+            // It has not been used by then, or does not know what it is asked.
+            let o = answer(to_old);
+            let goes_on = o != "." && !old.has_ended();
+            let why = [&t, &o].into_iter().find(|t| !t.is_empty() && *t != ".").cloned();
+            Err(NotReplaced { why: why.unwrap_or_else(|| "the new process has ended".into()), goes_on })
+        }
     }
 }
 
@@ -267,7 +324,7 @@ impl Instance for Remote {
             }
             CmdError::from("the process died")
         };
-        let mut s = BufReader::with_capacity(1 << 16, self.request(Op::Command, line.as_bytes()).map_err(died)?);
+        let mut s = BufReader::with_capacity(1 << 16, self.request(Op::Command, line.as_bytes(), None).map_err(died)?);
         loop {
             let mut n = [0; 4];
             s.read_exact(&mut n).map_err(died)?;
@@ -286,12 +343,12 @@ impl Instance for Remote {
     /// Always for a restart; to shut down is up to the main process.
     fn stop(&self, _: Stop) {
         let end = Instant::now() + STOP;
-        let _r = self.request(Op::Restart, &[]);
+        let _r = self.request(Op::Restart, &[], None);
         while !self.has_ended() {
             if Instant::now() > end {
                 warn!("process {} does not stop; killing it", self.pid);
                 // It has the connection open, so the number is still its own.
-                crate::guard::kill(self.pid, sys::signal::Kind::SIGKILL);
+                crate::run::kill(self.pid, sys::signal::Kind::SIGKILL);
                 return;
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -316,12 +373,17 @@ mod tests {
     fn sockets_can_be_sent() {
         let (a, b) = UnixStream::pair().unwrap();
         let (mut x, y) = UnixStream::pair().unwrap();
-        send_fd(&a, &y).unwrap();
+        send_fds(&a, &[y.as_fd()]).unwrap();
+        send_fds(&a, &[a.as_fd(), y.as_fd()]).unwrap();
         drop((a, y));
-        recv_fd(&b).unwrap().unwrap().write_all(b"hi").unwrap();
+        let (mut one, none) = next_request(&b).unwrap().unwrap();
+        assert!(none.is_none());
+        one.write_all(b"h").unwrap();
+        next_request(&b).unwrap().unwrap().1.unwrap().write_all(b"i").unwrap();
         let mut t = String::new();
+        drop(one);
         x.read_to_string(&mut t).unwrap();
         assert_eq!(t, "hi");
-        assert!(recv_fd(&b).unwrap().is_none());
+        assert!(next_request(&b).unwrap().is_none());
     }
 }

@@ -1,6 +1,6 @@
 //! Where log messages go: `log file|syslog|stdout`, and a buffer for `show logging`.
 
-use crate::host::lock;
+use crate::lock;
 use jiff::{tz::TimeZone, Timestamp};
 use module_api::log::{self, Level};
 use std::collections::VecDeque;
@@ -10,9 +10,10 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::os::unix::net::UnixStream;
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const BUFFER: usize = 1000;
 
@@ -206,7 +207,7 @@ fn write(l: Level, module: &str, id: u64, a: Arguments<'_>) {
         let _ = syslog(Priority::new(p, log.to.facility), m.as_str());
     }
     for f in log.followers.iter_mut().filter(|f| l <= f.level) {
-        if f.lost > 0 && f.tx.try_send((module.into(), crate::notices::lost(f.lost))).is_ok() {
+        if f.lost > 0 && f.tx.try_send((module.into(), lost(f.lost))).is_ok() {
             f.lost = 0;
         }
         // Never wait: this can be any thread of a protocol.
@@ -218,4 +219,34 @@ fn write(l: Level, module: &str, id: u64, a: Arguments<'_>) {
         }
         log.recent.push_back(s);
     }
+}
+
+pub fn lost(n: usize) -> String {
+    format!("({n} messages left out: too many at once)")
+}
+
+/// In the other processes: pass messages on until the management hangs up.
+pub fn feed(s: &mut UnixStream, level: Level, all: bool) {
+    let (id, rx) = follow(level, all);
+    let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+    // See `Remote::monitor`.
+    let _ = s.write_all(b".");
+    loop {
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok((_, l)) => {
+                if s.write_all(format!("{}\n", l.replace('\n', " ")).as_bytes()).is_err() {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let mut fds = [sys::watch(&*s, false)];
+                sys::poll(&mut fds, Some(Duration::ZERO));
+                if sys::hung_up(&fds[0]) {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    unfollow(id);
 }

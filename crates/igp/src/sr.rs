@@ -1,10 +1,11 @@
 //! Labels of segment routing, as far as it is the same for all protocols.
 
 use rib_api::LabelAction;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The label blocks that the RIB keeps for us, as first label and size.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Blocks {
     want: Vec<(u32, u32)>,
     held: BTreeSet<(u32, u32)>,

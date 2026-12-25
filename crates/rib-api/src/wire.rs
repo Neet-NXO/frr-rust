@@ -1,8 +1,17 @@
 //! Messages between our processes, encoded by postcard, and their connections.
 //!
-//! Wrong data gives `None` or an error, never a panic. Both ends are the same
-//! program, so there is no versioning beyond what the services do in their first
-//! message.
+//! Wrong data gives `None` or an error, never a panic.
+//!
+//! During an upgrade the two ends can be of different versions, as processes are replaced
+//! one after the other, first those that offer a service and then their users. The encoding
+//! has neither names nor versions. So:
+//!
+//! - What has been in a release stays as it is: structures get no other fields, variants of
+//!   enums keep their fields and places. Whatever is new is a new variant at the end.
+//! - A service sends such a new event only to a client that has asked for it with
+//!   something new, as an older one would not understand it.
+//!
+//! [`golden`] compares this in tests with what has been released.
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -11,6 +20,7 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
@@ -84,6 +94,15 @@ pub fn dial(path: &Path, purpose: u8) -> io::Result<UnixStream> {
     if b[0] == WELCOME { Ok(s) } else { Err(wrong_data()) }
 }
 
+/// Whether another process is about to offer the services of this one.
+static FOLLOWED: AtomicBool = AtomicBool::new(false);
+
+/// From now on, those who [watch](WATCH) a service that ends are told by one byte that another
+/// process will offer it in a moment.
+pub fn successor_follows() {
+    FOLLOWED.store(true, Ordering::Release);
+}
+
 /// To be called first by each new thread.
 pub type ThreadStart = Arc<dyn Fn() + Send + Sync>;
 
@@ -139,7 +158,9 @@ impl Acceptor {
                 threads.extend(t);
             }
             for s in lock(&open).values() {
-                let _ = s.shutdown(Shutdown::Both);
+                // First only one half, so that a last word is possible.
+                let how = if FOLLOWED.load(Ordering::Acquire) { Shutdown::Read } else { Shutdown::Both };
+                let _ = s.shutdown(how);
             }
             threads.into_iter().for_each(|t| drop(t.join()));
         })?;
@@ -154,8 +175,12 @@ fn welcome(mut s: UnixStream, serve: &dyn Fn(UnixStream)) {
     }
     match b[0] {
         USE => serve(s),
-        // Until it goes, or we do.
-        WATCH => drop(s.read(&mut b)),
+        // Until it goes, or we do. The other half is open still.
+        WATCH => {
+            if s.read(&mut b).is_ok() && FOLLOWED.load(Ordering::Acquire) {
+                let _ = s.write_all(&[1]);
+            }
+        }
         _ => {}
     }
 }
@@ -166,5 +191,30 @@ impl Drop for Acceptor {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// For tests: each value is encoded as it was in the last release that is in `file`, which has a
+/// line of hexadecimal digits for each. New ones follow at its end; with `GOLDEN=1` in the
+/// environment they are written to it.
+#[doc(hidden)]
+pub fn golden<T: Serialize>(file: &str, all: &[T]) {
+    use std::fmt::Write;
+    let old = std::fs::read_to_string(file).unwrap_or_default();
+    let mut new = String::new();
+    for v in all {
+        let mut b = vec![];
+        put(v, &mut b);
+        b.iter().for_each(|b| write!(new, "{b:02x}").expect("a string"));
+        new.push('\n');
+    }
+    for (n, (o, w)) in old.lines().zip(new.lines()).enumerate() {
+        assert_eq!(o, w, "{file}: message {} is not encoded as before; see rib-api/src/wire.rs", n + 1);
+    }
+    assert!(old.lines().count() <= all.len(), "{file}: messages are missing");
+    if std::env::var_os("GOLDEN").is_some() {
+        std::fs::write(file, new).expect("write");
+    } else {
+        assert_eq!(old.len(), new.len(), "{file}: run this test with GOLDEN=1 to add the new messages");
     }
 }

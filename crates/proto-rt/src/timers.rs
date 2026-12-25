@@ -44,6 +44,10 @@ impl<K: Clone + Ord + Hash> Timers<K> {
     pub fn get(&self, k: &K) -> Option<Instant> {
         self.when.get(k).copied()
     }
+    /// All that run, the next one first.
+    pub fn iter(&self) -> impl Iterator<Item = (&K, Instant)> {
+        self.queue.iter().map(|(t, k)| (k, *t))
+    }
     pub fn next(&self) -> Option<Instant> {
         self.queue.first().map(|e| e.0)
     }
@@ -58,6 +62,14 @@ impl<K: Clone + Ord + Hash> Timers<K> {
     }
 }
 
+impl<K: Clone + Ord + Hash> FromIterator<(K, Instant)> for Timers<K> {
+    fn from_iter<I: IntoIterator<Item = (K, Instant)>>(i: I) -> Timers<K> {
+        let mut t = Timers::default();
+        i.into_iter().for_each(|(k, at)| t.set(k, at));
+        t
+    }
+}
+
 #[test]
 fn timers() {
     use std::time::Duration;
@@ -69,6 +81,8 @@ fn timers() {
     q.set("a", t + s * 3);
     q.set_if_idle("b", t);
     assert_eq!(q.next(), Some(t + s * 2));
+    assert_eq!(q.iter().collect::<Vec<_>>(), [(&"b", t + s * 2), (&"a", t + s * 3)]);
+    assert_eq!(q.iter().map(|(k, t)| (*k, t)).collect::<Timers<_>>().queue, q.queue);
     assert_eq!(q.pop(t + s), None);
     assert_eq!(q.pop(t + s * 5), Some("b"));
     q.cancel(&"a");
