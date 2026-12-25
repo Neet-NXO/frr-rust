@@ -19,9 +19,18 @@ mkdir -p "$root"/{bin,proc,sys,dev,tmp,run,etc,mods}
 cp "$(command -v busybox)" "$root/bin/"
 for b in sh rm cp mv tr touch cut wc timeout mount cat sleep insmod poweroff mkdir ls ln grep ping kill sed head uname sysctl tail sort uniq awk pgrep ps xargs env id test expr find; do ln -s busybox "$root/bin/$b"; done
 cp "$(command -v ip)" "$(command -v bridge)" "$(command -v nft)" "$prog" ${VMTEST_EXTRA:-} "$root/bin/"
-for f in "$root"/bin/{ip,bridge,nft} "$root/bin/$(basename "$prog")" $(for x in ${VMTEST_EXTRA:-}; do echo "$root/bin/$(basename "$x")"; done); do
+# That of busybox cannot do all that is needed.
+if p=$(command -v ping); then rm "$root/bin/ping"; cp "$p" "$root/bin/"; fi
+for f in "$root"/bin/{ip,bridge,nft,ping} "$root/bin/$(basename "$prog")" $(for x in ${VMTEST_EXTRA:-}; do echo "$root/bin/$(basename "$x")"; done); do
     (ldd "$f" || true) 2>/dev/null | (grep -o '/[^ ]*' || true) | while read -r l; do mkdir -p "$root$(dirname "$l")"; [ -e "$root$l" ] || cp -L "$l" "$root$l"; done
 done
+# For the tests of NHRP. The older variant needs nothing that old kernels lack.
+ipt=$(command -v iptables-legacy || command -v iptables || true) xt=$(find /usr/lib -name libxt_NFLOG.so -printf '%h\n' -quit)
+if [ -n "$ipt" ] && [ -n "$xt" ]; then
+    cp "$ipt" "$root/bin/iptables"
+    mkdir -p "$root$xt"; cp "$xt"/lib{xt_NFLOG,xt_hashlimit,xt_standard}.so "$root$xt/"
+    for l in $(ldd "$ipt" "$xt/libxt_hashlimit.so" | grep -o '/[^ :]*' | sort -u); do [ -e "$root$l" ] || { mkdir -p "$root$(dirname "$l")"; cp -L "$l" "$root$l"; }; done
+fi
 # A module without its compression: Ubuntu has .ko.zst, Debian .ko.xz.
 ko() { case $1 in *.zst) zstd -qdc "$1" ;; *.xz) xz -dc "$1" ;; *) cat "$1" ;; esac; }
 n=100
@@ -29,7 +38,8 @@ n=100
 # example, has had several names.
 for m in dummy veth vrf bonding 8021q macvlan bridge vxlan mpls_router mpls_iptunnel nft_counter nft_log nft_reject_inet nft_meta_bridge nft_reject_bridge nft_limit nft_ct nft_fib_inet \
     nf_tables_ipv4 nf_tables_ipv6 nf_tables_inet nf_tables_bridge nf_tables_set nft_set_hash nft_set_rbtree nft_set_bitmap nft_hash nft_rbtree nft_meta nft_exthdr \
-    nft_chain_route_ipv4 nft_chain_route_ipv6; do
+    nft_chain_route_ipv4 nft_chain_route_ipv6 \
+    ip_gre ip6_gre iptable_filter iptable_mangle nft_compat nfnetlink_log nf_log_ipv4 xt_NFLOG xt_hashlimit; do
     for f in $(modprobe -d "$modroot" -S "$ver" --show-depends $m | awk '$1=="insmod"{print $2}'); do
         b=$(basename "$f"); b=${b%.ko*}.ko
         ls "$root/mods" | grep -q -- "-$b\$" && continue
