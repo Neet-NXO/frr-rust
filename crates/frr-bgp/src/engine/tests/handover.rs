@@ -17,6 +17,7 @@ pub(super) static ALWAYS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|
 #[derive(Clone, PartialEq, Debug)]
 enum Val {
     Nil,
+    Bool(bool),
     Num(i128),
     Float(f64),
     Text(String),
@@ -37,7 +38,7 @@ impl<'a> serde::Deserialize<'a> for Val {
                 Ok(Val::Nil)
             }
             fn visit_bool<E>(self, v: bool) -> Result<Val, E> {
-                Ok(Val::Num(v as i128))
+                Ok(Val::Bool(v))
             }
             fn visit_i64<E>(self, v: i64) -> Result<Val, E> {
                 Ok(Val::Num(v as i128))
@@ -145,6 +146,7 @@ impl serde::Serialize for Val {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
             Val::Nil => s.serialize_unit(),
+            Val::Bool(b) => s.serialize_bool(*b),
             Val::Num(n) if *n < 0 => s.serialize_i64(*n as i64),
             Val::Num(n) => s.serialize_u64(*n as u64),
             Val::Float(f) => s.serialize_f64(*f),
