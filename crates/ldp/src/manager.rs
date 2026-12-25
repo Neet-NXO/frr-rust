@@ -236,7 +236,7 @@ pub struct Manager {
     dirty: Option<Instant>,
     families: [Option<Family>; 2],
     keys: BTreeMap<IpAddr, String>,
-    streams: HashMap<Conn, Stream>,
+    streams: BTreeMap<Conn, Stream>,
     tokens: HashMap<u64, Token>,
     next_token: u64,
     timers: Timers<Timer>,
@@ -304,6 +304,27 @@ const COMMANDS: &[Command] = {
 };
 
 impl Manager {
+    fn with(rib: Arc<dyn RibClient>, hub: Arc<SyncHub>, waits: bool) -> Manager {
+        Manager {
+            ldp: Ldp::default(),
+            waits,
+            own: None,
+            conf: Config::default(),
+            filters: Filters::default(),
+            rib,
+            subscribed: false,
+            dirty: None,
+            families: [None, None],
+            keys: BTreeMap::new(),
+            streams: BTreeMap::new(),
+            tokens: HashMap::new(),
+            next_token: 0,
+            timers: Timers::default(),
+            start: Instant::now(),
+            hub,
+        }
+    }
+
     fn token(&mut self, t: Token) -> u64 {
         self.next_token += 1;
         self.tokens.insert(self.next_token, t);
@@ -749,24 +770,8 @@ impl Protocol for Manager {
         rib.subscribe(s).map_err(io::Error::other)?;
         // In tests the one of the old instance is there, too.
         let new = |h: &Arc<SyncHub>| !std::mem::replace(&mut h.lock().in_use, true);
-        Ok(Manager {
-            ldp: Ldp::default(),
-            waits: ctx.takes_over(),
-            own: None,
-            conf: Config::default(),
-            filters: Filters::default(),
-            rib,
-            subscribed: false,
-            dirty: None,
-            families: [None, None],
-            keys: BTreeMap::new(),
-            streams: HashMap::new(),
-            tokens: HashMap::new(),
-            next_token: 0,
-            timers: Timers::default(),
-            start: Instant::now(),
-            hub: ctx.services().get::<SyncHub>().filter(new).unwrap_or_default(),
-        })
+        let hub = ctx.services().get::<SyncHub>().filter(new).unwrap_or_default();
+        Ok(Manager::with(rib, hub, ctx.takes_over()))
     }
 
     fn rib(&mut self, ev: RibEvent, now: Instant) {
@@ -807,7 +812,9 @@ impl Protocol for Manager {
 
     fn watches(&self, out: &mut Vec<Watch>) {
         for f in self.families.iter().flatten() {
-            for (s, token) in [&f.udp, &f.tcp].into_iter().zip(f.tokens) {
+            // Connections first: one that came before the hello that says who it is, and so
+            // before there was a key for it, has to be known as such.
+            for (s, token) in [&f.udp, &f.tcp].into_iter().zip(f.tokens).rev() {
                 out.push(Watch {
                     fd: s.fd(),
                     token,
@@ -1018,3 +1025,6 @@ impl Protocol for Manager {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

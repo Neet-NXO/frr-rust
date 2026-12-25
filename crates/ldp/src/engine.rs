@@ -884,18 +884,20 @@ impl Ldp {
             pdu: 0,
         };
         self.nbrs.insert(id, n);
-        if let Some(key) = self.conf.nbrs.get(&id).and_then(|c| c.password.clone()) {
-            self.out.push(Out::Key {
-                peer: remote,
-                key: Some(key),
-            });
+        let key = self.conf.nbrs.get(&id).and_then(|c| c.password.clone());
+        let signed = key.is_some();
+        if signed {
+            self.out.push(Out::Key { peer: remote, key });
         }
         let waiting = self
             .conns
             .iter()
             .find(|(_, c)| c.nbr.is_none() && c.remote.is_some_and(|r| r.ip() == remote));
-        if let Some(c) = waiting.map(|c| *c.0) {
-            self.adopt(c, id, now);
+        match waiting.map(|c| *c.0) {
+            // Without a key only connections without a signature get through.
+            Some(c) if signed => self.close_conn(c),
+            Some(c) => self.adopt(c, id, now),
+            None => {}
         }
     }
 

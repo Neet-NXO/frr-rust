@@ -1049,6 +1049,27 @@ fn a_connection_goes_on() {
     eventually("the label", 5, || h.show("show mpls ldp binding 20.0.0.1/32").contains(" 77 "));
 }
 
+/// Not even if it is there before the first hello says that there has to be a signature.
+#[test]
+fn a_connection_without_a_signature() {
+    if !available() {
+        return;
+    }
+    let (_a, b, h) = half(0);
+    h.conf("mpls ldp\n neighbor 9.9.9.9 password secret");
+    b.sh("ip addr add 9.9.9.9/32 dev lo; ip route change 1.1.1.1 via 10.0.1.1 src 9.9.9.9");
+    let id = Ipv4Addr::new(9, 9, 9, 9);
+    let connect = || b.run(|| TcpStream::connect_timeout(&"1.1.1.1:646".parse().unwrap(), secs(2)));
+    let tcp = connect().unwrap();
+    std::thread::sleep(millis(500));
+    let mut f = Fake { id, tcp, msg: 1, _hellos: hellos(&b, id) };
+    f.begin();
+    let mut buf = [0; 100];
+    assert!(matches!(f.tcp.read(&mut buf), Ok(0) | Err(_)));
+    assert!(h.show("show mpls ldp neighbor").contains("9.9.9.9") && !up(&h, "9.9.9.9"));
+    assert!(connect().is_err());
+}
+
 /// LDP, with commands that stop it for a restart, and start it again.
 struct Restarts;
 struct Restarted {

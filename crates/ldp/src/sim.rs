@@ -262,8 +262,13 @@ impl Net {
                 key,
                 ..
             } => {
-                let there =
-                    owner(self, remote).filter(|j| self.nodes[*j].keys.get(&local) == key.as_ref());
+                // Keys are set at once.
+                let has = |n: &Node| {
+                    let mut new = n.ldp.out.iter().filter_map(|o| if let Out::Key { peer, key } = o { Some((peer, key)) } else { None });
+                    let old = n.keys.get(&local);
+                    new.rfind(|k| *k.0 == local).map_or(old, |k| k.1.as_ref()) == key.as_ref()
+                };
+                let there = owner(self, remote).filter(|j| has(&self.nodes[*j]));
                 let Some(j) = there else {
                     self.nodes[i].ldp.closed(conn, now);
                     return;
@@ -615,6 +620,13 @@ fn passwords_and_backoff() {
     n.configure(1, "mpls ldp\n neighbor 2.2.2.2 password y");
     n.run(20);
     assert!(!n.up(1, 2) && !n.up(2, 1));
+    // Nor does it help to connect before the first hello.
+    let mut n = Net::row(2, |r| basic(r) + if r == 1 { "\n exit-address-family\n neighbor 2.2.2.2 password x" } else { "" });
+    let at = |a: &str, port| SocketAddr::new(ip(a), port);
+    n.nodes[0].ldp.accepted(at("1.1.1.1", 646), at("2.2.2.2", 40000), n.now);
+    assert_eq!(n.ldp(1).conns().count(), 1);
+    n.run(2);
+    assert!(n.ldp(1).nbrs.contains_key(&id(2)) && n.ldp(1).conns().count() == 0);
 }
 
 #[test]
@@ -849,6 +861,40 @@ fn successors() {
     garbage();
     mib();
     REPLACE.set(false);
+}
+
+/// A router with something of everything: what a hand-over has to be able to say.
+pub(crate) fn everything() -> Ldp {
+    let pws = |v: &[(u8, u32)]| -> String {
+        let one = |(i, (peer, id)): (usize, &(u8, u32))| format!("\n member pseudowire mpw{i}\n  neighbor lsr-id {peer}.{peer}.{peer}.{peer}\n  pw-id {id}");
+        "\nl2vpn V type vpls".to_string() + &v.iter().enumerate().map(one).collect::<String>()
+    };
+    let more = |r: u8| match r {
+        2 => "\n address-family ipv4\n  discovery targeted-hello accept\n exit-address-family\n neighbor 1.1.1.1 password x\n neighbor 3.3.3.3 password y".to_string() + &pws(&[(4, 1), (4, 2)]),
+        1 => "\n exit-address-family\n neighbor 2.2.2.2 password x".into(),
+        4 => "\n address-family ipv4\n  neighbor 2.2.2.2 targeted\n  discovery targeted-hello accept".to_string() + &pws(&[(2, 1), (2, 3)]),
+        _ => String::new(),
+    };
+    let mut n = Net::row(4, |r| if r < 3 { dual(r) } else { basic(r) } + &more(r));
+    n.nodes[1].ldp.set_remote([(id(4), pfx("4.4.4.4/32"))].into(), n.now);
+    n.collect(1);
+    n.run(40);
+    assert!(n.up(2, 1) && !n.up(2, 3) && n.up(2, 4));
+
+    // It has said that there is no such route any more, and waits for labels.
+    let (l, now) = (&mut n.nodes[1].ldp, n.now);
+    l.route(pfx("4.4.4.4/32"), Proto::Ospf, None, now);
+    l.lib.pool.free.truncate(3);
+    (0..5).for_each(|i| l.route(pfx(&format!("20.0.0.{i}/32")), Proto::Ospf, Some(&hops(&[("10.0.1.1", 1)])), now));
+    l.flush(now);
+    l.out.clear();
+    // The beginning of a PDU, and somebody who is not known yet.
+    let c = l.nbrs[&id(1)].conn.unwrap();
+    l.received(c, &[0, 1, 0, 20, 1], now);
+    let c = l.accepted(SocketAddr::new(ip("2.2.2.2"), 646), SocketAddr::new(ip("9.9.9.9"), 40000), now);
+    l.received(c, &[0, 1], now);
+    assert_eq!(l.out, []);
+    std::mem::take(l)
 }
 
 /// What has changed while one process followed another is dealt with as if the first had

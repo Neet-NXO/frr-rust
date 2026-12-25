@@ -56,7 +56,7 @@ impl Binding {
 /// last, in case somebody still sends packets with it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Pool {
-    free: VecDeque<u32>,
+    pub free: VecDeque<u32>,
     asked: bool,
 }
 
