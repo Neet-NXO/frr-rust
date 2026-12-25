@@ -258,7 +258,7 @@ impl Bgp {
 
     /// Wait until BGP has stopped by itself or through a [`Bgp::stopper`].
     /// An error means that it crashed.
-    pub fn wait(self) -> Result<(), String> {
+    pub fn wait(&self) -> Result<(), String> {
         self.done.recv().map_err(|_| "BGP stopped unexpectedly".into())
     }
 

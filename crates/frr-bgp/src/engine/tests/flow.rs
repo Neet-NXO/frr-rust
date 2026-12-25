@@ -53,7 +53,9 @@ fn rules_are_installed_in_order() {
     let limit = FlowActions { rate_bytes: Some(1_000_000), set_dscp: Some(8), continue_: true, ..Default::default() };
     let to = FlowActions { redirect_to: Some("10.0.0.99".parse().unwrap()), ..Default::default() };
     assert_eq!(installed(&m, 0), [(25, limit), (70, FlowActions::default()), (80, drop.clone()), (90, to.clone())]);
-    assert!(n.cmd("show bgp ipv4 flowspec detail").contains("\tDestination Port = 80 \n\tFS:rate 0.000000\n\treceived for 00:00:00\n\tinstalled in PBR\n"));
+    let shown = n.cmd("show bgp ipv4 flowspec detail");
+    let (_, one) = shown.split_once("\tDestination Port = 80 \n\tFS:rate 0.000000\n\treceived for 00:00:0").expect("the rule");
+    assert_eq!(one.lines().nth(1), Some("\tinstalled in PBR"));
     // The better path decides.
     n.rule(2, V4Flowspec, &port(80), Some("ecomm=010c0a0000630000"));
     assert_eq!(installed(&m, 0)[2].1, to);

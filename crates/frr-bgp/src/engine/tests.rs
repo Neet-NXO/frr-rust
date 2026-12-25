@@ -230,7 +230,7 @@ impl Net {
         self.steps += 1;
         // Not each time in tests with thousands of steps, nor when collectors would have to
         // connect again.
-        if self.replace && *handover::ALWAYS && (self.steps < 40 || self.steps % 23 == 0) && !self.e.mon.watched() {
+        if self.replace && *handover::ALWAYS && (self.steps < 40 || self.steps.is_multiple_of(23)) && !self.e.mon.watched() {
             self.hand_over();
         }
     }

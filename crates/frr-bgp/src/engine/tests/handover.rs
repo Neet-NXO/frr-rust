@@ -222,6 +222,8 @@ impl Net {
         if host::time::to_duration(self.e.start).is_zero() {
             return; // Before the start of the system: only a test does that.
         }
+        // If the machine is slow, the time for this may have come.
+        self.e.evpn_tick();
         self.work();
         let rest = |n: &Net| n.up_sims().iter().map(|s| s.resting(vec![], 0)).collect::<Vec<_>>();
         let (before, mut from) = records(&self.e, rest(self));

@@ -19,7 +19,7 @@ impl Column {
         self.put(v.to_le_bytes());
     }
     pub fn rows<const N: usize>(&self) -> impl ExactSizeIterator<Item = [u8; N]> + '_ {
-        self.0.chunks_exact(N).map(|c| c.try_into().expect("so many"))
+        self.0.as_chunks().0.iter().copied()
     }
     pub fn u16s(&self) -> impl ExactSizeIterator<Item = u16> + '_ {
         self.rows().map(u16::from_le_bytes)

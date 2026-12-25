@@ -26,6 +26,8 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const ALMOST: Duration = Duration::from_secs(1);
 
 type Fail = Box<dyn std::error::Error + Send + Sync>;
+/// With its VRF.
+type Listener = (Option<String>, OwnedFd);
 
 /// What sessions and listeners do for a hand-over. Whoever has done it drops its sender.
 #[derive(Clone)]
@@ -167,6 +169,9 @@ struct StatsState {
     rejects: Vec<u32>,
 }
 
+/// Number, permit, prefix, and the lengths from and to.
+type OrfEntry = (u32, bool, Prefix, u8, u8);
+
 #[derive(Serialize, Deserialize)]
 struct PeerState {
     id: PeerId,
@@ -219,9 +224,8 @@ struct PeerState {
     held: bool,
     #[serde(default, with = "maybe_time")]
     held_until: Option<Instant>,
-    /// Number, permit, prefix, and the lengths from and to.
     #[serde(default)]
-    orf: Vec<(Family, Vec<(u32, bool, Prefix, u8, u8)>)>,
+    orf: Vec<(Family, Vec<OrfEntry>)>,
     #[serde(default)]
     orf_wait: Vec<Family>,
     #[serde(default)]
@@ -343,7 +347,7 @@ impl Engine {
 
     /// Get to a point where everything that has happened is in our tables, and where all that
     /// follows from it is done or in a queue. What happens then goes to `later`.
-    fn freeze(&mut self, later: &mut VecDeque<Event>) -> Result<(Vec<Resting>, Vec<(Option<String>, OwnedFd)>), String> {
+    fn freeze(&mut self, later: &mut VecDeque<Event>) -> Result<(Vec<Resting>, Vec<Listener>), String> {
         // The most of it while the sessions go on.
         self.barrier(None)?;
         self.ask(Step::Calm, ALMOST, &mut None);
@@ -411,7 +415,7 @@ impl Engine {
     }
 
     /// Write everything. `rest`: the sessions; there must be one for each neighbour that is up.
-    pub(super) fn export(&self, to: &mut Writer, rest: Vec<Resting>, listeners: Vec<(Option<String>, OwnedFd)>) -> Result<(), Fail> {
+    pub(super) fn export(&self, to: &mut Writer, rest: Vec<Resting>, listeners: Vec<Listener>) -> Result<(), Fail> {
         let mut tx_ids: Vec<_> = self.tx_ids.0.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|((p, i), t)| (*p, *i, *t)).collect();
         tx_ids.sort_unstable();
         let mut vrfs: Vec<_> = self.vrfs.values().cloned().collect();
@@ -959,7 +963,7 @@ impl Engine {
         Ok(Live { peer: id, epoch: p.epoch, conf, sess: conf2, stats: p.stats.clone(), neg: s.neg, fd, read: s.read.0, slow: s.slow, at: s.at, out, queued, families })
     }
 
-    fn sessions_adopted(&mut self, live: Vec<Live>, listeners: Vec<(Option<String>, OwnedFd)>) {
+    fn sessions_adopted(&mut self, live: Vec<Live>, listeners: Vec<Listener>) {
         let there: Vec<Option<String>> = listeners.iter().map(|l| l.0.clone()).collect();
         let default = there.contains(&None) && self.insts.iter().any(|x| x.conf.vrf.is_none() && x.vrf_ready);
         let _ = self.ctl.send(Ctl::Listeners { all: listeners, default });

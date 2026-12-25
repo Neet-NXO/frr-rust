@@ -644,7 +644,7 @@ pub struct Engine {
     gate: gate::Gate,
     /// The last answer of the RIB to [`RibClient::sync`].
     synced: u64,
-    /// BFD sessions that another process knew to be up.
+    /// BFD sessions that are up.
     bfd_known: BTreeSet<bfd_api::SessionKey>,
     /// Packets were forwarded all the time since an earlier process of BGP.
     pub kept_forwarding: bool,
@@ -2098,9 +2098,13 @@ impl Engine {
     fn bfd_event(&mut self, ev: bfd_api::BfdEvent) {
         let up = ev.state == bfd_api::SessionState::Up;
         dbg_log!(debug::BFD, "bfd: {:?}", ev);
-        // The first event only says how it is. This one was up before.
-        let failed = ev.failed() || self.bfd_known.remove(&ev.key) && ev.state == bfd_api::SessionState::Down;
         let ids: Vec<PeerId> = self.live_peers().filter(|p| p.bfd.is_some_and(|b| b.0 == ev.key)).map(|p| p.id).collect();
+        // The first event of a connection only says how it is, but we may know it from another.
+        let was_up = self.bfd_known.remove(&ev.key);
+        if up && !ids.is_empty() {
+            self.bfd_known.insert(ev.key);
+        }
+        let failed = ev.failed() || was_up && ev.state == bfd_api::SessionState::Down;
         for id in ids {
             self.peer_mut(id).bfd = Some((ev.key, up));
             let p = self.peer(id);
