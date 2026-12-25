@@ -13,11 +13,13 @@ use crate::nl::{self, MsgBuf, NlSock};
 use crate::rib::{is_our_rtprot, KERNEL_METRIC};
 use crate::table::{FastMap, PrefixTable};
 use rib_api::{Encap, NextHop, Prefix};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::IpAddr;
 
 /// What the kernel can do with routes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Caps {
     /// Next hop objects.
     pub objects: bool,
@@ -194,6 +196,13 @@ impl Placed {
                 self.free.push(i);
             }
         }
+    }
+
+    /// Everything, for [`Placed::set`].
+    pub fn all(&self) -> Vec<(u32, Prefix, &[Leg])> {
+        let mut v = vec![];
+        self.tables.iter().for_each(|(t, l)| l.for_each(|p, i| v.push((*t, p, &self.lists[i as usize].0[..]))));
+        v
     }
 
     /// What the kernel really has.

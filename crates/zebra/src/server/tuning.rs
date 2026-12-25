@@ -16,6 +16,9 @@ impl Tuning {
     pub fn next(&self) -> Option<Instant> {
         self.next.as_ref().map(|n| n.0)
     }
+    pub fn take(&mut self) -> Option<(Instant, Filters)> {
+        self.next.take()
+    }
 }
 
 impl Server {

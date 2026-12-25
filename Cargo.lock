@@ -1780,6 +1780,7 @@ dependencies = [
  "proto-rt",
  "rib-api",
  "rustix",
+ "serde",
  "serde_json",
  "socket2",
  "sys",

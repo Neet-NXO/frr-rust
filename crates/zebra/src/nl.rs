@@ -1,11 +1,12 @@
 //! Minimal rtnetlink: sockets, message building and attribute parsing.
 
 use rib_api::{Encap, Mac};
+use serde::{Deserialize, Serialize};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use rustix::net::{self as sock, netlink::SocketAddrNetlink, AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
 use socket2::{SockFilter, SockRef};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 // Not (all) in the libc crate.
 pub const RTM_NEWNEXTHOP: u16 = 104;
@@ -250,6 +251,12 @@ pub struct NlSock {
     pub tap: Option<crate::fpm::Tap>,
 }
 
+impl AsFd for NlSock {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
 impl NlSock {
     /// `buf`: socket buffer size in both directions.
     pub fn open(groups: &[u32], buf: usize) -> io::Result<NlSock> {
@@ -277,6 +284,13 @@ impl NlSock {
             }
         }
         Ok(s)
+    }
+
+    /// One that another process has given to us, with its groups, its filter and what has
+    /// arrived. Nothing is done with it.
+    pub fn from_fd(fd: OwnedFd) -> io::Result<NlSock> {
+        let pid = SocketAddrNetlink::try_from(sock::getsockname(&fd)?)?.pid();
+        Ok(NlSock { fd, pid, seq: 0, rbuf: vec![0; 64 * 1024], tap: None })
     }
 
     fn opt(&self, level: i32, name: i32, v: i32) -> io::Result<()> {
@@ -511,7 +525,8 @@ pub fn label_msg(proto: u8) -> [u8; 12] {
 }
 
 /// What the kernel does with packets for a local segment. VRFs are given by table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Seg6Action {
     End,
     /// Interface 0: left to the kernel.
@@ -654,7 +669,8 @@ pub fn hand_over_neigh(m: &mut MsgBuf, seq: u32, ifindex: u32, ip: IpAddr, mac: 
     m.end();
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FdbDest {
     /// Behind a tunnel.
     Vtep(IpAddr),
@@ -664,7 +680,8 @@ pub enum FdbDest {
     Local,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fdb {
     pub port: u32,
     pub mac: Mac,

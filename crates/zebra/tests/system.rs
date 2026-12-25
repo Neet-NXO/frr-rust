@@ -2,12 +2,18 @@
 //!
 //! They need root and `ip`, and are skipped without. Parts that need IPv6 or VRF
 //! support are skipped if the kernel lacks it, unless ZEBRA_TEST_ALL is set.
+//!
+//! With ZEBRA_TEST_IPC the clients come through a socket. With ZEBRA_TEST_HANDOVER, moreover,
+//! the RIB is replaced by a successor again and again: see [`router`].
+
+mod router;
 
 use rib_api::*;
+use router::{Handle, Zebra};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
-use zebra::{Handle, Options, Zebra};
+use zebra::Options;
 
 /// Run `ip` with the words of `args`. Panics if it fails.
 fn ip(args: &str) -> String {
@@ -78,6 +84,7 @@ fn next_hops() -> String {
 
 #[track_caller]
 fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+    router::replace_all();
     let end = Instant::now() + Duration::from_secs(if slow() { 60 } else { 10 });
     while !f() {
         assert!(Instant::now() < end, "timed out: {what}");
@@ -92,6 +99,7 @@ fn slow() -> bool {
 
 /// Long enough for a wrong reaction to happen.
 fn wait() {
+    router::replace_all();
     std::thread::sleep(Duration::from_millis(600));
 }
 
@@ -107,36 +115,12 @@ fn conf(h: &Handle, lines: &str) {
     for c in lines.lines().filter_map(|l| s.command(l)) {
         assert_eq!(h.run(&c), Ok(String::new()), "{c}");
     }
+    router::replace_all();
 }
 
 /// Through a socket if ZEBRA_TEST_IPC is set, as from another process.
 fn connect(h: &Handle, proto: Proto, sink: EventSink) -> Box<dyn RibClient> {
-    if std::env::var_os("ZEBRA_TEST_IPC").is_none() {
-        return h.connect(proto, sink).unwrap();
-    }
-    // One socket per RIB, as in reality: it puts a client that comes back after its
-    // predecessor. The service ends with the process.
-    static SOCKETS: std::sync::Mutex<Vec<(Handle, std::path::PathBuf)>> = std::sync::Mutex::new(vec![]);
-    let mut all = SOCKETS.lock().unwrap();
-    let path = match all.iter().find(|s| s.0 == *h) {
-        Some(s) => s.1.clone(),
-        None => {
-            let (path, server) = serve(h);
-            std::mem::forget(server);
-            all.push((h.clone(), path.clone()));
-            path
-        }
-    };
-    drop(all);
-    ipc::connect(&path, proto, sink).unwrap()
-}
-
-fn serve(h: &Handle) -> (std::path::PathBuf, wire::Acceptor) {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let path = std::env::temp_dir().join(format!("rib-{}-{}.sock", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    let _ = std::fs::remove_file(&path);
-    let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
-    (path, ipc::serve(l, std::sync::Arc::new(h.clone()), std::sync::Arc::new(|| {})).unwrap())
+    if router::remote_clients() { ipc::connect(&h.socket(), proto, sink).unwrap() } else { h.connect(proto, sink).unwrap() }
 }
 
 fn bgp(h: &Handle) -> (Box<dyn RibClient>, Receiver<RibEvent>) {
@@ -2457,7 +2441,7 @@ fn processes_come_and_go() {
     }
     let (z, h) = start();
     conf(&h, TWO_LINKS);
-    let (path, server) = serve(&h);
+    let path = h.serve();
     let remote = || {
         let (tx, rx) = channel();
         (ipc::connect(&path, Proto::Bgp, Box::new(move |e| drop(tx.send(e)))).unwrap(), rx)
@@ -2482,7 +2466,8 @@ fn processes_come_and_go() {
 
     // The RIB ends.
     let (c, e) = remote();
-    drop((server, z));
+    h.close();
+    drop(z);
     event(&e, "end", |e| *e == RibEvent::Closed);
     assert!(e.recv_timeout(Duration::from_secs(5)).is_err());
     assert_eq!(c.sweep(), Err(RibClosed));

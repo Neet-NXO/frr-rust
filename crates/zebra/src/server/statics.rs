@@ -9,17 +9,22 @@ pub(super) type StaticKey = (u32, Prefix, u32);
 /// How long a route stays when BFD starts anew, so that the session can come up again.
 const BFD_HOLD: Duration = Duration::from_secs(5);
 
+// Another process can get it as it is: see `server::handover`.
+#[derive(Serialize, Deserialize)]
 struct Session {
     params: SessionParams,
     state: SessionState,
     /// The gateway may be used.
     usable: bool,
     /// When to stop using it, unless the session comes up.
+    #[serde(default, with = "maybe_time")]
     until: Option<Instant>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct Watched {
+    #[serde(skip)]
     client: Option<Box<dyn BfdClient>>,
     sessions: BTreeMap<SessionKey, Session>,
 }
@@ -30,7 +35,9 @@ impl Watched {
     }
 }
 
-#[derive(Default)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct Statics {
     pub routes: BTreeMap<StaticKey, RouteAttrs>,
     pub bfd: Watched,
@@ -185,6 +192,11 @@ impl Server {
         self.statics.bfd.client = s.and_then(|s| s.connect("static", Box::new(move |e| {
                 let _ = h.send(Cmd::BfdEvent(e));
             })).ok());
+        self.register_sessions();
+    }
+
+    /// All that there are, with a service that does not know us.
+    fn register_sessions(&mut self) {
         let b = &mut self.statics.bfd;
         if let Some(c) = &b.client {
             for (k, s) in &mut b.sessions {
@@ -192,6 +204,13 @@ impl Server {
                 let _ = c.register(*k, s.params.clone());
             }
         }
+    }
+
+    /// Those of the process before stay registered until it ends.
+    pub(super) fn adopt_statics(&mut self, mut s: Statics) {
+        s.bfd.client = self.statics.bfd.client.take();
+        self.statics = s;
+        self.register_sessions();
     }
 
     pub(super) fn on_bfd(&mut self, e: BfdEvent) {

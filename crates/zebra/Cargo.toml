@@ -21,6 +21,7 @@ filter = { path = "../filter" }
 bfd-api = { path = "../bfd-api" }
 proto-rt = { path = "../proto-rt" }
 libc = "0.2"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [[bin]]
