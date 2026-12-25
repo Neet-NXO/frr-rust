@@ -187,7 +187,7 @@ fn from_other_processes() {
 
     let services = Services::default();
     let (tx, rx) = channel();
-    let w = watch_and_keep(&services, &Protocol::ALL, Duration::from_millis(200), move |p, e| drop(tx.send((p, e))));
+    let w = watch_and_keep(&services, &Protocol::ALL, Duration::from_millis(200), &View::default(), move |p, e| drop(tx.send((p, e))));
     let mut v = View::default();
     let isis = services.provide(Arc::new(Provider::<ISIS>(ipc::remote(&path))));
     let _ospf = services.provide(Arc::new(Provider::<OSPF>(Arc::new(other.clone()))));
@@ -271,7 +271,7 @@ fn nobody_comes() {
 fn another_process() {
     let services = Services::default();
     let (tx, rx) = channel();
-    let w = watch_and_keep(&services, &[Protocol::Isis], Duration::from_millis(700), move |_, e| drop(tx.send(e)));
+    let w = watch_and_keep(&services, &[Protocol::Isis], Duration::from_millis(700), &View::default(), move |_, e| drop(tx.send(e)));
     let provide = |d: &Database| services.provide(Arc::new(Provider::<ISIS>(Arc::new(d.clone()))));
     let quiet = || assert_eq!(rx.recv_timeout(Duration::from_millis(100)), Err(std::sync::mpsc::RecvTimeoutError::Timeout));
     let one = Database::new(|_| ());
@@ -332,4 +332,24 @@ fn another_process() {
     see(&mut v, 1);
     drop((service, w));
     assert!(rx.recv_timeout(Duration::from_millis(1000)).is_err());
+}
+
+/// The user is another process, which has got what the last one knew.
+#[test]
+fn another_user() {
+    let services = Services::default();
+    let d = Database::new(|_| ());
+    let _service = services.provide(Arc::new(Provider::<ISIS>(Arc::new(d.clone()))));
+    let mut t = full();
+    t.links.insert(key(5, 6), Link::default());
+    let known = View(BTreeMap::from([(origin(1), t.clone()), (origin(2), full())]));
+    let (tx, rx) = channel();
+    let _w = watch_and_keep(&services, &[Protocol::Isis], Duration::from_millis(500), &known, move |_, e| drop(tx.send(e)));
+    d.publish(origin(1), full());
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    d.publish(origin(3), full());
+    let mut v = known.clone();
+    let mut see = |n| (0..n).for_each(|_| v.handle(Protocol::Isis, rx.recv_timeout(SOON).unwrap()));
+    see(3);
+    assert_eq!(v, View(BTreeMap::from([(origin(1), full()), (origin(3), full())])));
 }

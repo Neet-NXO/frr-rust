@@ -274,14 +274,30 @@ impl Remote {
 /// The successor could not take over.
 pub struct NotReplaced {
     pub why: String,
-    /// The old process goes on as if nothing had happened.
-    pub goes_on: bool,
+    pub old: Old,
+}
+
+/// What has become of the old process.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Old {
+    /// It works as if nothing had happened.
+    GoesOn,
+    /// It has given everything away, and has ended.
+    HandedOver,
+    /// By itself, before that.
+    Died,
+}
+
+impl From<String> for NotReplaced {
+    fn from(why: String) -> NotReplaced {
+        NotReplaced { why, old: Old::GoesOn }
+    }
 }
 
 /// Let `new` take the place of `old`, whose process then ends with [`crate::run::REPLACED`].
 /// Returns when the new one works.
 pub fn replace(old: &Remote, new: &Remote) -> Result<(), NotReplaced> {
-    let failed = |e: io::Error| NotReplaced { why: e.to_string(), goes_on: true };
+    let failed = |e: io::Error| NotReplaced::from(e.to_string());
     let (a, b) = UnixStream::pair().map_err(failed)?;
     // First the one that has to wait.
     let to_new = new.request(Op::Adopt, &[], Some(&b)).map_err(failed)?;
@@ -313,10 +329,14 @@ pub fn replace(old: &Remote, new: &Remote) -> Result<(), NotReplaced> {
         }
         *(if is_new { &mut from_new } else { &mut from_old }) = Some(t);
     }
-    let goes_on = from_old.as_deref() != Some(".") && !old.has_ended();
+    let old = match from_old.as_deref() {
+        Some(".") => Old::HandedOver,
+        Some("") => Old::Died,
+        _ => Old::GoesOn,
+    };
     // The new one knows best, but may have died without a word, or hang.
     let why = [from_new, from_old].into_iter().flatten().find(|t| !t.is_empty() && t != ".");
-    Err(NotReplaced { why: why.unwrap_or_else(|| "the new process has ended".into()), goes_on })
+    Err(NotReplaced { why: why.unwrap_or_else(|| "the new process has ended".into()), old })
 }
 
 impl Instance for Remote {
@@ -384,6 +404,36 @@ mod tests {
         wire::put(&pack(&l), &mut b);
         assert_eq!(unpack(wire::get(&b).unwrap()).unwrap(), l);
         assert!(wire::get::<Packed>(&b[..b.len() - 1]).is_none());
+    }
+
+    /// The other end may be of another version. New requests get other numbers, and what is
+    /// added to one that there is must not disturb who does not know it.
+    #[test]
+    fn same_as_in_the_last_release() {
+        let hex = |v: &[u8]| v.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let put = |v: &dyn Fn(&mut Vec<u8>)| {
+            let mut b = vec![];
+            v(&mut b);
+            hex(&b)
+        };
+        use Op::*;
+        let all = [Configure, Config, Command, Log, Snmp, Recent, Ready, Restart, Monitor, Export, Adopt];
+        assert_eq!(all.map(|o| o as u8), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        let (a, mut b) = UnixStream::pair().unwrap();
+        Conn::hello(&mut b, "bgp", false, true, 3).unwrap();
+        b.write_all(b"bfd 7 1 format=0 something=new\nospf 8 0 x\n").unwrap();
+        let mut c = Conn::accept(a.try_clone().unwrap()).unwrap();
+        assert_eq!((c.name.as_str(), c.pid, c.ready, c.takes_over, c.format), ("bgp", std::process::id() as i32, false, true, 3));
+        c = Conn::accept(a.try_clone().unwrap()).unwrap();
+        assert_eq!((c.name.as_str(), c.pid, c.ready, c.takes_over, c.format), ("bfd", 7, true, false, 0));
+        assert!(Conn::accept(a).is_ok_and(|c| c.pid == 8 && !c.takes_over && c.format == 0));
+
+        let l = config::parse("hostname a\nrouter bgp 1\n no neighbor 1.1.1.1\n");
+        assert_eq!(put(&|b| wire::put(&pack(&l), b)), "0301000a686f73746e616d652061000c726f7574657220626770203101010c726f75746572206267702031136e6f206e65696768626f7220312e312e312e31");
+        let r = vec![Ok(()), Err(CmdError::Unknown), Err(CmdError::Failed("a".into())), Err(CmdError::Absent("b".into()))];
+        assert_eq!(put(&|b| wire::put(&(&r, "c"), b)), "0400010001010161010201620163");
+        assert_eq!(put(&|b| wire::put(&vec!["a".to_string()], b)), "010161");
+        assert_eq!(Level::ALL.map(|l| l as u8), [0, 1, 2, 3]);
     }
 
     #[test]

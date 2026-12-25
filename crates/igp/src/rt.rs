@@ -8,7 +8,7 @@ use std::io;
 use std::os::fd::RawFd;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use sys::Wake;
 
 /// To hand its work over to a new process ([`module_api::handover`]), an engine has the
@@ -100,7 +100,9 @@ enum Mode {
 }
 
 /// How long the RIB may take to describe the network to a successor.
-const SYNC: std::time::Duration = std::time::Duration::from_secs(15);
+const SYNC: Duration = Duration::from_secs(15);
+/// And how long to do the last that it has been told, while no neighbour is listened to.
+const LAST: Duration = Duration::from_secs(2);
 
 /// Talks to an engine on its thread.
 pub struct Handle<E> {
@@ -155,8 +157,11 @@ impl<E: Engine> Handle<E> {
 
     /// False if the RIB takes too long.
     pub fn sync(&self) -> bool {
+        self.sync_within(SYNC)
+    }
+    fn sync_within(&self, limit: Duration) -> bool {
         let (tx, rx) = channel();
-        self.send(Msg::Sync(tx)).is_err() || rx.recv_timeout(SYNC).is_ok()
+        self.send(Msg::Sync(tx)).is_err() || rx.recv_timeout(limit).is_ok()
     }
     pub fn export(&self, to: &mut Out) -> Result<(), String> {
         let (out, pieces) = to.detached();
@@ -164,7 +169,9 @@ impl<E: Engine> Handle<E> {
         self.send(Msg::Export(out, tx)).map_err(|e| e.to_string())?;
         let written = to.pass_on(pieces);
         rx.recv().map_err(|_| Stopped.to_string())??;
-        written.map_err(|e| e.to_string())
+        written.map_err(|e| e.to_string())?;
+        // What the successor tells the RIB has to come after all that this one has told it.
+        self.sync_within(LAST).then_some(()).ok_or("the RIB takes too long to answer".into())
     }
     pub fn adopt(&self, from: &mut In) -> Result<(), String> {
         let (rest, r) = self.ask(|tx| Msg::Adopt(from.take(), tx))?;
@@ -216,7 +223,7 @@ impl<E: Engine> Drop for Running<E> {
     fn drop(&mut self) {
         let _ = self.handle.send(Msg::Stop);
         // Ends when the thread does, also by a panic.
-        let _ = self.done.recv_timeout(std::time::Duration::from_secs(3));
+        let _ = self.done.recv_timeout(Duration::from_secs(3));
     }
 }
 
@@ -252,7 +259,7 @@ fn run<E: Engine>(e: &mut E, rx: Receiver<Msg<E>>, wake: &Wake, mut mode: Mode) 
         fds.push(sys::watch(wake, false));
         fds.extend(raw.iter().map(|fd| sys::watch(fd, false)));
         let wait = deadline.map_or(60_000, |d| d.saturating_sub(now()).min(60_000));
-        if sys::poll(&mut fds, Some(std::time::Duration::from_millis(wait))) == 0 {
+        if sys::poll(&mut fds, Some(Duration::from_millis(wait))) == 0 {
             continue;
         }
         if fds[0].revents != 0 {
@@ -345,7 +352,7 @@ fn catch_up<E: Engine>(e: &mut E, later: &mut VecDeque<Msg<E>>) {
         e.fds(&mut raw);
         raw.retain(|fd| !empty.contains(fd));
         let mut fds: Vec<_> = raw.iter().map(|fd| sys::watch(fd, false)).collect();
-        if now() > end || sys::poll(&mut fds, Some(std::time::Duration::ZERO)) == 0 {
+        if now() > end || sys::poll(&mut fds, Some(Duration::ZERO)) == 0 {
             return;
         }
         for f in &fds {
@@ -364,7 +371,38 @@ mod tests {
     use module_api::{Context, Services, Setup};
     use std::net::UdpSocket;
     use std::os::fd::{AsFd, AsRawFd};
-    use std::time::Duration;
+    use rib_api::{RibClosed, RouteBatch, Subscription, VrfId};
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A RIB that takes a while to answer `sync`, and notes when it has.
+    struct Slow(Handle<Echo>, Arc<AtomicBool>);
+    impl RibClient for Slow {
+        fn submit(&self, _: RouteBatch) -> Result<(), RibClosed> {
+            Ok(())
+        }
+        fn subscribe(&self, _: Subscription) -> Result<(), RibClosed> {
+            Ok(())
+        }
+        fn track_nexthop(&self, _: VrfId, _: IpAddr) -> Result<(), RibClosed> {
+            Ok(())
+        }
+        fn untrack_nexthop(&self, _: VrfId, _: IpAddr) -> Result<(), RibClosed> {
+            Ok(())
+        }
+        fn flush(&self, _: Option<VrfId>) -> Result<(), RibClosed> {
+            Ok(())
+        }
+        fn sync(&self, n: u64) -> Result<(), RibClosed> {
+            let (h, done) = (self.0.clone(), self.1.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                done.store(true, Ordering::Release);
+                h.rib_event(RibEvent::Synced(n));
+            });
+            Ok(())
+        }
+    }
 
     /// Notes everything that happens. Gives up if it hears nothing for a while.
     struct Echo {
@@ -372,6 +410,7 @@ mod tests {
         log: Vec<String>,
         dead: Ms,
         beat: Option<Ms>,
+        rib: Slow,
     }
     const HOLD: Ms = 300;
 
@@ -402,6 +441,9 @@ mod tests {
         }
         fn stop(&mut self, _: Ms) {
             panic!("no goodbye");
+        }
+        fn rib_client(&self) -> Option<&dyn RibClient> {
+            Some(&self.rib)
         }
         fn export(&mut self, to: &mut Out, now: Ms) -> Result<(), String> {
             self.beat = Some(now);
@@ -434,7 +476,7 @@ mod tests {
         let ctx = Context::new(Setup {
             module: "echo", generation: 0, restarted: false, takes_over: s.is_none(), state_dir: std::env::temp_dir(), services: Services::default(), on_failure: Box::new(|x| panic!("{x:?}")),
         });
-        Running::start(&ctx, "echo", s.is_none(), |_| Ok(Echo { s, log: vec![], dead: Ms::MAX, beat: None })).unwrap()
+        Running::start(&ctx, "echo", s.is_none(), |h| Ok(Echo { s, log: vec![], dead: Ms::MAX, beat: None, rib: Slow(h, Arc::default()) })).unwrap()
     }
 
     #[test]
@@ -462,7 +504,11 @@ mod tests {
             old.handle().call(|e, _| e.log.clear()).unwrap();
             let new = start(None);
             let (mut out, input) = handover::pair(1).unwrap();
+            let done = old.handle().call(|e, _| e.rib.1.clone()).unwrap();
+            done.store(false, Ordering::Release);
             old.handle().export(&mut out).unwrap();
+            // The RIB has done all that the old one has told it.
+            assert!(done.load(Ordering::Acquire));
             out.finish().unwrap();
             assert!(new.handle().sync());
             new.handle().adopt(&mut input().unwrap()).unwrap();

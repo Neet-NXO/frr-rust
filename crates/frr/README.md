@@ -14,7 +14,7 @@ frr（主进程：守护）
 
 ```
 frr -f /etc/frr/frr.conf        # 启动；-g 秒数：旧路由保留到协议恢复；-r：退出时保留路由和过滤器；-x 名称：不启动某模块
-vtysh                           # 交互式命令行，Tab 补全，? 帮助，支持缩写
+vtysh                           # 交互式命令行，操作方式与 FRR 的 vtysh 相同，见“命令行（vtysh）”
 vtysh -c 'show ip route'
 vtysh -c 'show running-config | include bgp'
 vtysh -f changes.conf           # 整个文件作为一批应用
@@ -23,6 +23,26 @@ kill -HUP <pid>                 # 重新加载配置文件，只改动有差异�
 ```
 
 systemd 单元：`tools/frr.service`。
+
+## 升级
+
+用法、各协议的情况和实测数据见 [docs/upgrade.md](../../docs/upgrade.md)，这里说明做法。
+
+- 每个模块在编译时得到一个指纹（`build.rs`）：它和它依赖的全部源代码、第三方库的版本、编译选项。`frr --codes` 列出它们。版本号不计入。
+- `frr upgrade` 由新程序执行。它先检查运行中的配置，再把自己的路径告诉主进程。主进程保存子进程表，用 `exec` 换成新程序；监听套接字和子进程不变。新程序在限定时间内没有报告就绪，就换回旧程序。
+- 随后管理进程重新启动，逐个替换指纹不同的进程。新旧进程同时存在：新进程读完配置并连接 zebra 之后，旧进程执行 `export`，新进程执行 `adopt`，都成功后旧进程才执行 `release` 并退出，新进程执行 `go`。此前的任何失败都由旧进程的 `resume` 收回。接口见 `module-api` 的 `Instance`。
+- 交接的内容带有字段名，用 MessagePack 编码。新版本只能增加有默认值的字段，这样 10.7.1 之后的任意两个版本之间都能交接，也包括降级。各协议用一份保存下来的 10.7.1 数据测试这一点。
+- 不能交接的模块（`handover_format()` 为 0）改为重启，`frr upgrade` 会说明。目前只有 `northbound` 如此。
+- 结果写入运行目录，供 `show upgrade` 读取。从 `vtysh` 启动的升级把全部输出写入其中的 `upgrade.log`，管理进程换过之后 `vtysh` 从那里接着显示。
+
+测试：
+
+| 测试 | 内容 |
+|---|---|
+| `cargo test -p frr --test processes upgrade` | 用假的协议模块：版本不同、指纹相同、各阶段失败、进程中途被杀 |
+| `cargo test -p frr --test upgrade` | 三台路由器和全部协议；替换中间一台的所有进程，核对邻居的会话时长和日志、三台内核的变化、持续发送的报文 |
+| `cargo test -p frr --test mlag` | MLAG 的两台路由器先后升级，主机的帧不丢失、不重复 |
+| `tools/upgrade_test.py 旧程序 新程序` | 大量 BGP 路由下的停顿、丢包和内存 |
 
 ## 按需启动协议进程
 
@@ -119,6 +139,93 @@ systemd 单元：`tools/frr.service`。
 - 需要独占时用 `configure exclusive`。它与 NETCONF 对 running 的 `<lock>`、gRPC 的锁是同一把，互相有效，会话结束时释放；`show configuration status` 显示持有者，`clear configuration lock` 可强制解除。有待确认的提交时不能加锁。锁不影响未确认提交的到期回滚。
 - 即时模式下两人改同一条语句，后一条生效，与 FRR 相同。
 
+## 命令行（vtysh）
+
+操作习惯以 FRR 10.7.1 的 vtysh 为准，从 FRR 换过来不需要重新适应。本节说明这些操作的具体行为，与 FRR 不同之处另见[差异说明](../../docs/frr-differences.md#命令行vtysh)。
+
+### 缩写
+
+每个词都可以缩写，规则与 FRR 相同：从左到右逐词比较，写全的关键字优先于缩写，关键字优先于名称；只有同样合适的语句不止一条时才提示 `Ambiguous command`。例如 `sh ip bgp su`、`conf t`、`int eth0`、`no shut`、`wr`。
+
+- `configure transaction`、`commit`、`rollback` 等 FRR 没有的命令从不占用缩写：某个缩写既可以是 FRR 的命令，又可以是本程序新增的命令时，总是前者。
+- `no` 之后只需写到能够确定是哪一条语句，不必写出参数。
+- 内核或配置中不可用的语句不参与比较，因此不会使缩写产生歧义。
+
+### 各模式通用的命令
+
+| 命令 | 作用 |
+|---|---|
+| `exit`、`quit`（`q`） | 回到外一层；在 `#` 下退出 vtysh。各配置块的 `exit-address-family`、`exit-vrf` 等也可使用 |
+| `end`、Ctrl-Z | 离开配置模式 |
+| `do 命令` | 在任何配置块里执行运行状态命令；在 `#` 下也可以写，`do` 不起作用 |
+| 外层的语句 | 当前块没有这条语句时，自动到外层查找并执行，例如在 `router bgp` 里直接输入 `interface eth0` 或 `ip route ...` |
+| `enable`、`disable` | 进入或离开特权模式；`>` 提示符下只能查看运行状态 |
+| `list [permutations]`、`find 正则表达式` | 列出当前模式的全部语句；在所有模式中查找语句，并显示它所在的模式 |
+| `debug ...`、`no debug ...` | 在 `#` 下打开或停止调试输出，立即生效，不改变配置，保持到执行相反的命令或 frr 重新启动为止；在配置模式中则是配置的一部分。`no debug all` 停止全部，配置中的语句保留 |
+| `ping`、`traceroute`、`mtrace` | 调用本机的同名程序（`mtrace` 为 `mtracebis`），Ctrl-C 停止 |
+| `show history`、`terminal length N`、`output file FILE`、`clear` | 与 FRR 相同 |
+
+`show` 等查看命令之后可以加 `| include`、`| exclude`、`| begin`、`| count`，后接正则表达式；这些词同样可以缩写。
+
+### 按键
+
+| 按键 | 作用 |
+|---|---|
+| Tab、`?` | 补全，包括接口、邻居、VRF、列表和 route-map 的名称；列出接下来可以输入的内容及说明 |
+| Ctrl-C | 放弃当前行；命令正在输出时只停止输出，不离开 vtysh 和当前模式。命令在 2 秒内没有结束时给出提示，此时再按一次则离开 |
+| Ctrl-D | 空行上相当于 `exit`，否则删除光标处的字符 |
+| 上下方向键、Ctrl-P、Ctrl-N、Alt-`<`、Alt-`>` | 浏览历史记录；跳到最早、最新 |
+| Ctrl-R、Ctrl-S | 向前、向后搜索历史记录，Ctrl-G 取消 |
+| Alt-`.` | 插入上一条语句的最后一个词，重复按则取更早的 |
+| Ctrl-A、Ctrl-E、Alt-B、Alt-F、Ctrl-左、Ctrl-右 | 移到行首、行尾；按词移动 |
+| Ctrl-W、Alt-退格、Alt-D、Ctrl-K、Ctrl-U、Ctrl-Y | 删除词或行的一部分；取回删除的内容 |
+| Ctrl-T、Ctrl-`_`、Ctrl-V、Ctrl-L | 交换字符；撤销；原样输入下一个字符（例如 `?`）；清屏 |
+
+可以一次粘贴多行配置。超过终端宽度的行会折到下一行。telnet 使用同一个行编辑器。
+
+### 历史记录
+
+输入过的语句保存在 `~/.history_frr`，与 FRR 使用同一个文件，最多 1000 行。`-H FILE` 或环境变量 `VTYSH_HISTFILE` 指定其他文件，`/dev/null` 表示不保存。含有密码的语句不写入文件。
+
+### 启动参数与脚本
+
+`vtysh --help` 列出全部参数，名称和含义与 FRR 相同。与脚本有关的约定：
+
+- `-c` 可以出现多次，也可以在一个参数里写多行。遇到错误的语句时停止，其后的不再执行，返回值为 1；`-n` 忽略错误，返回值为 0。运行状态命令没有做成（例如查询的对象不存在）不算错误。
+- `-c 'show ip ?'` 列出接下来可以输入的内容。
+- `-E` 在输出之前显示提示符和命令，`-t` 显示执行时间，`-u` 只能查看，`-d bgpd` 只显示该协议的配置。
+- `-f FILE` 整体应用一个配置文件（`-` 为标准输入），文件由 vtysh 读取，因此只需要当前用户能够读取；`-b` 重新应用启动配置，`-w` 保存配置，`-C` 只检查配置文件，`-m` 为配置文件补上各配置块的结尾。
+- 从标准输入读取命令时，出错后继续执行后面的语句，只要有一条失败，返回值就是 1。
+- `VTYSH_PAGER` 指定分页程序，`VTYSH_LOG` 指定记录所执行命令的文件，`--exec-timeout` 或 `VTYSH_TIMEOUT` 设置无操作时自动退出的秒数。
+
+### 重新连接
+
+管理进程重新启动后，正在使用的 vtysh 自动重新连接并回到 `#`，不需要重新登录。未提交的改动和 `configure exclusive` 的锁随连接一起失效，vtysh 会说明；断开时正在执行的命令不会自动重做。
+
+### 套接字协议
+
+`vtysh` 只是终端，命令的解释全部由 `frr-mgmt` 完成。请求为一行文本；应答依次为输出、一个 NUL 字节、一个状态字符、提示符和换行，定义见 `src/server.rs`。
+
+| 状态 | 含义 |
+|---|---|
+| `0` | 完成 |
+| `1` | 失败 |
+| `2` | 仍在进行：客户端用 `upgrade follow N` 询问第 N 行之后的进展，直到状态不再是 `2` |
+| `3` | 运行状态命令没有做成；与 FRR 相同，脚本的返回值不受影响 |
+| `9` | 会话结束 |
+
+以控制字符开头的请求由客户端使用，不是命令：`\t` 补全，`0x01` 说明对方是终端，`0x03` 结束仍在进行的命令，`0x05` 只看一个协议，`0x06` 询问一条语句能否写入历史记录，`0x07` 应用随后发送的文件。输出中的控制字符一律显示为 `.`，因此来自其他路由器的名称和描述不会影响终端。
+
+### 测试
+
+| 测试 | 内容 |
+|---|---|
+| `cargo test -p frr --test habits` | 约 120 条常用的缩写，以全部协议的语法检查；每一种配置块中的 `q`、`ex` 和 `end` |
+| `cargo test -p frr --test processes scripts` | 启动参数、返回值、输出文件 |
+| `cargo test -p frr --test processes at_a_terminal` | 在伪终端中操作：按键、分页、粘贴、历史记录、管理进程重新启动 |
+
+新增命令时，FRR 没有的命令写入 `src/session.rs` 的 `OURS`，再运行 `habits` 测试，确认没有占用已有的缩写。
+
 ## 查看配置与分页
 
 配置模式里的 `show` 查看配置，`do show ...` 执行运行状态命令：
@@ -134,7 +241,7 @@ systemd 单元：`tools/frr.service`。
 
 事务模式中尚未提交的语句另列在 `To be committed:` 之后。
 
-终端上每输出 50 行暂停：空格下一屏，回车下一行，`a` 全部输出，`q` 结束。`terminal length N` 改变行数，0 为不暂停；单条命令可加 `| more` 或 `| no-more`。`vtysh -c`、管道和脚本不暂停。telnet 用户的默认行数为窗口高度。
+终端上每输出 50 行暂停：空格下一屏，回车下一行，`a` 全部输出，`q` 结束。`terminal length N` 改变行数，0 为不暂停；单条命令可加 `| more` 或 `| no-more`。`vtysh -c`、管道和脚本不暂停。telnet 用户的默认行数为窗口高度。环境变量 `VTYSH_PAGER` 指定外部分页程序，例如 `less`。
 
 ## 在终端上看日志
 

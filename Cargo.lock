@@ -97,6 +97,8 @@ dependencies = [
  "module-api",
  "proto-rt",
  "rib-api",
+ "rmp-serde",
+ "serde",
  "testnet",
 ]
 
@@ -304,6 +306,8 @@ dependencies = [
  "module-api",
  "proto-rt",
  "rib-api",
+ "rmp-serde",
+ "serde",
  "testnet",
 ]
 
@@ -912,8 +916,10 @@ dependencies = [
  "module-api",
  "proto-rt",
  "rib-api",
+ "rmp-serde",
  "serde",
  "serde_json",
+ "testnet",
 ]
 
 [[package]]
@@ -989,6 +995,7 @@ dependencies = [
  "netlink-sys",
  "proto-rt",
  "rib-api",
+ "serde",
  "serde_json",
  "socket2",
  "sys",
@@ -1263,6 +1270,8 @@ dependencies = [
  "module-api",
  "proto-rt",
  "rib-api",
+ "rmp-serde",
+ "serde",
  "testnet",
 ]
 
@@ -1450,6 +1459,7 @@ dependencies = [
  "module-api",
  "proto-rt",
  "rib-api",
+ "serde",
  "serde_json",
  "ted-api",
  "testnet",
@@ -1512,7 +1522,9 @@ dependencies = [
 name = "testnet"
 version = "10.7.1"
 dependencies = [
+ "bfd-api",
  "module-api",
+ "process",
  "proto-rt",
  "rib-api",
  "rustix",
@@ -1727,6 +1739,7 @@ dependencies = [
  "module-api",
  "proto-rt",
  "rib-api",
+ "serde",
  "serde_json",
  "testnet",
 ]
@@ -1785,18 +1798,24 @@ dependencies = [
 name = "zebra"
 version = "10.7.1"
 dependencies = [
+ "bfd",
  "bfd-api",
  "filter",
+ "frr-bgp",
  "lexopt",
  "libc",
  "module-api",
  "nix",
+ "ospf",
+ "process",
  "proto-rt",
  "rib-api",
  "rustix",
+ "serde",
  "serde_json",
  "socket2",
  "sys",
+ "testnet",
 ]
 
 [[package]]

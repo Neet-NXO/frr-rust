@@ -89,6 +89,13 @@ impl Keeper {
         }
     }
 
+    /// The user has been told all this already, by a process that has gone.
+    pub fn knows(self: &Arc<Self>, all: BTreeMap<Origin, Topology>) {
+        let mut s = lock(&self.state);
+        s.known = all;
+        self.lost(&mut s);
+    }
+
     /// The database has gone.
     pub fn close(self: &Arc<Self>) {
         self.lost(&mut lock(&self.state));

@@ -489,6 +489,31 @@ mod tests {
         t.join().unwrap();
     }
 
+    /// How records are written: the other process can be of any other version.
+    #[test]
+    fn same_as_in_the_last_release() {
+        #[derive(Serialize)]
+        struct Small {
+            a: u32,
+            b: Option<&'static str>,
+            #[serde(with = "bytes")]
+            c: Vec<u8>,
+        }
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let mut o = Out::new(a, 3).unwrap();
+        o.put("one", &Small { a: 300, b: Some("x"), c: vec![1, 2] }).unwrap();
+        o.finish().unwrap();
+        let (c, mut d) = UnixStream::pair().unwrap();
+        Out::new(c, 1).unwrap().give_up("no");
+        let hex = |s: &mut UnixStream| {
+            let mut v = vec![];
+            s.read_to_end(&mut v).unwrap();
+            v.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        assert_eq!(hex(&mut b), "0900000000 06 666f726d6174 03 15000000 00 03 6f6e65 83 a161 cd012c a162 a178 a163 c4020102 06000000 00 03 656e64 c0".replace(' ', ""));
+        assert_eq!(hex(&mut d), "0900000000 06 666f726d6174 01 0d000000 00 08 676976656e207570 a26e6f".replace(' ', ""));
+    }
+
     #[test]
     fn threads() {
         let (mut out, input) = pair(2).unwrap();

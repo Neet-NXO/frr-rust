@@ -18,7 +18,9 @@ const LAST_MARK: u32 = 0x5f_ffff;
 pub const FIRST_TABLE: u32 = 10_000;
 
 /// A rule as it is in the kernel.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Rule {
     pub v6: bool,
     pub priority: u32,
@@ -36,7 +38,8 @@ pub struct Rule {
 }
 
 /// Where a filter sends packets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub(super) enum Redirect {
     Vrf(u32),
     /// An address reachable in a VRF.
@@ -44,14 +47,17 @@ pub(super) enum Redirect {
 }
 
 /// What a table of ours is for.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 enum Use {
     Sequence(String, u32),
     Group(String),
     Redirect(Redirect),
 }
 
-#[derive(Default)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct Pbr {
     /// Pseudo VRF, table, and what is routed there.
     tables: BTreeMap<Use, (u32, u32, NextHopGroup, Option<rib::Resilient>)>,
@@ -69,6 +75,13 @@ pub(super) struct Pbr {
     /// There may be rules and tables that are not needed any more.
     stale: bool,
     watching: bool,
+}
+
+impl Pbr {
+    /// Not everything is as it should be yet.
+    pub fn is_busy(&self) -> bool {
+        self.unfinished || self.stale
+    }
 }
 
 fn have_ipv6() -> bool {
@@ -445,13 +458,13 @@ impl Server {
                     }
                 }
             }
-            ["interface", ..] => {
-                for (n, p) in self.conf.ifs.iter().filter_map(|(n, c)| Some((n, c.pbr_policy.as_ref()?))) {
+            ["interface", name @ ..] => {
+                for (n, p) in self.conf.ifs.iter().filter_map(|(n, c)| Some((n, c.pbr_policy.as_ref()?))).filter(|x| name.first().is_none_or(|n| n == x.0)) {
                     let known = self.conf.pbr_maps.keys().any(|k| k.0 == *p);
                     let _ = writeln!(s, "{n} with pbr-policy {p}{}", if known { "" } else { " (map does not exist)" });
                 }
             }
-            ["nexthop-groups", ..] => {
+            ["nexthop-groups", one @ ..] => {
                 for (u, (vrf, table, ..)) in &self.pbr.tables {
                     let name = match u {
                         Use::Group(g) => g.clone(),
@@ -459,6 +472,9 @@ impl Server {
                         Use::Redirect(Redirect::To(_, a)) => format!("to {a}"),
                         Use::Redirect(Redirect::Vrf(_)) => continue,
                     };
+                    if one.first().is_some_and(|n| *n != name) {
+                        continue;
+                    }
                     let ok = [false, true].iter().any(|v6| self.rib.owns(*vrf, &any(*v6)));
                     let _ = writeln!(s, "{name} table {table} {}", if ok { "installed" } else { "no usable next hop" });
                 }
@@ -483,17 +499,20 @@ impl Server {
                     "interfaces": users, "refused": refused,
                 })
             }).collect()),
-            ["interface", ..] => Json::Array(self.conf.ifs.keys().filter_map(|n| {
+            ["interface", name @ ..] => Json::Array(self.conf.ifs.keys().filter(|x| name.first().is_none_or(|n| n == x)).filter_map(|n| {
                 let p = policy(n)?;
                 Some(json!({ "name": n.as_str(), "policy": p.as_str(), "valid": self.conf.pbr_maps.keys().any(|k| k.0 == *p) }))
             }).collect()),
-            ["nexthop-groups", ..] => Json::Array(self.pbr.tables.iter().filter_map(|(u, (vrf, table, ..))| {
+            ["nexthop-groups", one @ ..] => Json::Array(self.pbr.tables.iter().filter_map(|(u, (vrf, table, ..))| {
                 let name = match u {
                     Use::Group(g) => g.clone(),
                     Use::Sequence(m, q) => format!("{m}{q}"),
                     Use::Redirect(Redirect::To(_, a)) => format!("to {a}"),
                     Use::Redirect(Redirect::Vrf(_)) => return None,
                 };
+                if one.first().is_some_and(|n| *n != name) {
+                    return None;
+                }
                 let ok = [false, true].iter().any(|v6| self.rib.owns(*vrf, &any(*v6)));
                 Some(json!({ "name": name, "table": *table, "installed": ok }))
             }).collect()),

@@ -66,7 +66,9 @@ impl Router {
     pub fn configure(&self, lines: &[&str]) {
         let mut c = Command::new(env!("CARGO_BIN_EXE_vtysh"));
         c.arg("-s").arg(self.dir.join("vtysh.sock")).args(["-c", "configure terminal"]);
-        lines.iter().for_each(|l| drop(c.args(["-c", l])));
+        for l in lines {
+            c.args(["-c", l]);
+        }
         let o = c.output().unwrap();
         assert!(o.status.success(), "{lines:?}: {o:?}");
     }

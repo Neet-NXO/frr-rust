@@ -59,6 +59,13 @@ pub struct Interface {
     pub family: [Family; 2],
 }
 
+impl Interface {
+    /// The authentication in packets.
+    pub fn token(&self) -> Option<Vec<u8>> {
+        self.password.as_ref().map(|p| [&[0, 0, 0, 1], p.0.as_bytes()].concat())
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub event_socket: Option<String>,

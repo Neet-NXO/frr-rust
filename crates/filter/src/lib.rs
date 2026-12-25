@@ -189,16 +189,19 @@ pub const COMMANDS: &[Command] = {
         Command::config(RouteMap, "match interface IFNAME", "Outgoing interface"),
         Command::config(RouteMap, "match metric (0-4294967295)", "Metric"),
         Command::config(RouteMap, "match tag <untagged|(1-4294967295)>", "Tag"),
-        Command::config(RouteMap, "match source-protocol <kernel|connected|static|bgp|ospf|ospf6|isis|rip|ripng|eigrp|babel>", "Protocol of the route"),
+        Command::config(RouteMap, "match source-protocol <kernel|connected|local|static|bgp|ospf|ospf6|isis|rip|ripng|eigrp|babel|nhrp|openfabric>", "Protocol of the route"),
         Command::config(RouteMap, "set ip next-hop A.B.C.D", "Next hop"),
         Command::config(RouteMap, "set ipv6 next-hop local X:X::X:X", "Link-local next hop"),
-        Command::config(RouteMap, "set metric METRIC", "Metric; relative with + or -"),
+        Command::config(RouteMap, "set metric <METRIC|igp|aigp|rtt|+rtt|-rtt>", "Metric; relative with + or -"),
         Command::config(RouteMap, "set <min-metric|max-metric> (0-4294967295)", "Bound of the metric"),
         Command::config(RouteMap, "set metric-type <type-1|type-2|internal|external>", "Type of an external route"),
         Command::config(RouteMap, "set tag <untagged|(1-4294967295)>", "Tag"),
         Command::config(RouteMap, "set forwarding-address ADDRESS", "OSPF forwarding address"),
         Command::config(RouteMap, "set src ADDRESS", "Preferred source address"),
         Command::config(RouteMap, "on-match <next|goto (1-65535)>", "Go on after a match"),
+        Command::config(RouteMap, "continue [(1-65535)]", "Go on after a match, with the entry of this number or the next one"),
+        Command::config(RouteMap, "match source-instance (0-255)", "Instance of the protocol of the route"),
+        Command::config(RouteMap, "match ip next-hop prefix-len (0-32)", "Length of the prefix of the next hop"),
         Command::config(RouteMap, "call NAME", "Run another route map as well"),
         Command::config(RouteMap, "description LINE...", "Description"),
         Command::config(Key, "key-string LINE...", "Secret"),
@@ -369,6 +372,19 @@ exit
         assert_eq!(r, [Ok(()), u.clone(), u.clone(), Ok(()), Ok(()), Ok(()), u, Ok(()), Ok(())]);
         assert_eq!(f.route_maps["M"].numbers().collect::<Vec<_>>(), [10, 20, 40]);
         assert!(!f.route_maps.contains_key("Q") && !f.config().contains("+5"));
+        // Another way to write `on-match`.
+        change(&mut f, "route-map R permit 1\n on-match next\n continue 3\nroute-map R permit 2\n continue\nroute-map R permit 3\n continue 4\n no continue");
+        assert!(f.config().contains("route-map R permit 1\n on-match goto 3\nexit\nroute-map R permit 2\n on-match next\nexit\nroute-map R permit 3\nexit\n"), "{}", f.config());
+        // One that only BGP knows takes the place of ours, which must not come back after it.
+        let u = Err(CmdError::Unknown);
+        let map = |t: &str| {
+            let mut f = Filters::default();
+            (change(&mut f, &format!("route-map S permit 1\n{t}")).split_off(1), f.config())
+        };
+        let empty = "route-map S permit 1\nexit\n";
+        assert_eq!(map(" set metric 100\n set metric rtt"), (vec![Ok(()), u.clone()], empty.into()));
+        assert_eq!(map(" set metric 100\n no set metric rtt"), (vec![Ok(()), u], empty.into()));
+        assert_eq!(map(" on-match goto 20\n no on-match goto"), (vec![Ok(()), Ok(())], empty.into()));
     }
 
     #[test]

@@ -9,6 +9,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use sys::signal::{Kind as Signal, Signals};
 
+// During an upgrade the processes of one version are the children of another one, so these
+// numbers stay as they are.
+
 /// Exit status: start again at once, this is not a failure.
 pub const RESTART: i32 = 75;
 /// Exit status after a panic.

@@ -867,7 +867,7 @@ fn two_octet_as_neighbours() {
 
 #[test]
 fn show_commands() {
-    let mut n = net(&[11, 12], "");
+    let mut n = net(&[11, 12], "ip prefix-list L permit 10.1.0.0/16\nroute-map M permit 10\n match ip address prefix-list L\n");
     n.send(11, P, "path=65011,77 comm=1:1");
     n.send(11, "10.1.2.0/24", "");
     for (c, want) in [
@@ -879,6 +879,12 @@ fn show_commands() {
         ("show bgp community 1:1", "Displayed 1 routes"),
         ("show bgp regexp _77$", "Displayed 1 routes"),
         ("show bgp neighbors 10.0.0.12 advertised-routes", "Total number of prefixes 2"),
+        ("show bgp neighbors 10.0.0.12 advertised-routes route-map M 10.1.0.0/16", "Total number of prefixes 1"),
+        ("show bgp neighbors 10.0.0.12 advertised-routes route-map M", "Total number of prefixes 1"),
+        ("show bgp neighbors 10.0.0.12 advertised-routes route-map M 10.1.2.0/24", "Total number of prefixes 0"),
+        ("show bgp ipv4 unicast 10.1.0.0/16 internal bestpath", "Community: 1:1"),
+        ("show bgp detail internal json", "10.1.2.0/24"),
+        ("show bgp neighbors 10.0.0.11 flap-statistics detail", ""),
         ("show bgp neighbors 10.0.0.11 routes", "Displayed 2 routes"),
         ("show bgp neighbors", "Hold time is 90 seconds"),
         ("show bgp nexthop", "10.0.0.11 valid"),
@@ -895,7 +901,14 @@ fn show_commands() {
     }
     let j: serde_json::Value = serde_json::from_str(&n.cmd("show bgp summary json")).unwrap();
     assert_eq!(j["ipv4Unicast"]["peers"]["10.0.0.11"]["pfxRcd"], 2, "{j}");
-    serde_json::from_str::<serde_json::Value>(&n.cmd("show bgp json")).unwrap();
+    for c in ["show bgp json", "show bgp all json", "show bgp all summary json", "show bgp all summary failed json", "show bgp vrf all summary json", "show bgp ipv4 all summary json"] {
+        serde_json::from_str::<serde_json::Value>(&n.cmd(c)).unwrap_or_else(|e| panic!("{c}: {e}"));
+    }
+    for (c, want) in [("established", 2), ("failed", 0)] {
+        let j: serde_json::Value = serde_json::from_str(&n.cmd(&format!("show bgp neighbors json brief {c}"))).unwrap();
+        assert_eq!(j.as_object().unwrap().len(), want);
+        assert_eq!(n.cmd(&format!("show bgp neighbors 10.0.0.11 json brief {c}")).contains("10.0.0.11"), want == 2);
+    }
     serde_json::from_str::<serde_json::Value>(&n.cmd("show memory json")).unwrap();
     n.finish();
 }

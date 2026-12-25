@@ -67,23 +67,33 @@ const KEEP: Duration = Duration::from_secs(15);
 /// Watch the databases of some protocols, whenever they run. Ends when the result is
 /// dropped, which must not happen in the sink.
 pub fn watch(services: &Services, from: &[Protocol], sink: impl Fn(Protocol, Event) + Send + Sync + 'static) -> Vec<Subscription> {
-    watch_and_keep(services, from, KEEP, sink)
+    watch_and_keep(services, from, KEEP, &View::default(), sink)
 }
 
-fn watch_and_keep(services: &Services, from: &[Protocol], keep: Duration, sink: impl Fn(Protocol, Event) + Send + Sync + 'static) -> Vec<Subscription> {
+/// The same for a user that knows all this already, from the process before it. It hears
+/// only of what is new, and what has gone.
+pub fn watch_on(services: &Services, from: &[Protocol], known: &View, sink: impl Fn(Protocol, Event) + Send + Sync + 'static) -> Vec<Subscription> {
+    watch_and_keep(services, from, KEEP, known, sink)
+}
+
+fn watch_and_keep(services: &Services, from: &[Protocol], keep: Duration, known: &View, sink: impl Fn(Protocol, Event) + Send + Sync + 'static) -> Vec<Subscription> {
     let sink = Arc::new(sink);
-    let one = |p: &Protocol| match p {
-        Protocol::Ospf => follow::<OSPF>(services, keep, sink.clone()),
-        Protocol::Ospf6 => follow::<OSPF6>(services, keep, sink.clone()),
-        Protocol::Isis => follow::<ISIS>(services, keep, sink.clone()),
-        Protocol::Fabric => follow::<FABRIC>(services, keep, sink.clone()),
+    let one = |p: &Protocol| {
+        let known = known.0.iter().filter(|(o, _)| o.protocol == *p).map(|(o, t)| (o.clone(), t.clone())).collect();
+        match p {
+            Protocol::Ospf => follow::<OSPF>(services, keep, known, sink.clone()),
+            Protocol::Ospf6 => follow::<OSPF6>(services, keep, known, sink.clone()),
+            Protocol::Isis => follow::<ISIS>(services, keep, known, sink.clone()),
+            Protocol::Fabric => follow::<FABRIC>(services, keep, known, sink.clone()),
+        }
     };
     from.iter().map(one).collect()
 }
 
-fn follow<const P: usize>(services: &Services, keep: Duration, sink: Arc<dyn Fn(Protocol, Event) + Send + Sync>) -> Subscription {
+fn follow<const P: usize>(services: &Services, keep: Duration, known: BTreeMap<Origin, Topology>, sink: Arc<dyn Fn(Protocol, Event) + Send + Sync>) -> Subscription {
     let now = Mutex::new(None);
     let to = keep::End(keep::Keeper::new(keep, move |e| sink(Protocol::ALL[P], e)));
+    to.0.knows(known);
     services.watch::<Provider<P>>(move |p| {
         let mut now = lock(&now);
         // Nothing of the old one may come after this.

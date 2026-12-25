@@ -3,11 +3,13 @@
 use module_api::{CmdError, ConfigLine, Section};
 use proto_rt::cli::{num, parse};
 use proto_rt::putln;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-/// One virtual router on an interface, for both address families.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One virtual router on an interface, for both address families. Handed over: see `handover.rs`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Group {
     pub version: u8,
     pub priority: u8,

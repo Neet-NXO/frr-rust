@@ -16,13 +16,24 @@ use proto_rt::sock::would_block;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io::{self, IoSlice};
 use std::net::{IpAddr, Ipv4Addr};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::time::Duration;
 use sys::message::{receive, send, Control};
 use sys::Link;
 
 /// Packets with the outer address in place of a MAC address.
 pub struct Tunnels(Socket);
+
+impl From<OwnedFd> for Tunnels {
+    fn from(fd: OwnedFd) -> Tunnels {
+        Tunnels(fd.into())
+    }
+}
+impl AsFd for Tunnels {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
 
 impl Tunnels {
     pub fn new() -> io::Result<Tunnels> {
@@ -70,6 +81,22 @@ pub struct Netlink {
     s: netlink_sys::Socket,
     /// The kernel's name for this socket.
     pub port: u32,
+}
+
+impl TryFrom<OwnedFd> for Netlink {
+    type Error = io::Error;
+    /// One that is set up already.
+    fn try_from(fd: OwnedFd) -> io::Result<Netlink> {
+        let s: netlink_sys::Socket = sys::from_fd(fd);
+        let mut a = netlink_sys::SocketAddr::new(0, 0);
+        s.get_address(&mut a)?;
+        Ok(Netlink { s, port: a.port_number() })
+    }
+}
+impl AsFd for Netlink {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.s.as_fd()
+    }
 }
 
 impl Netlink {
@@ -272,7 +299,7 @@ impl Neighbor {
 }
 
 /// Packets from the netfilter target NFLOG.
-pub struct Nflog(Netlink);
+pub struct Nflog(pub Netlink);
 
 /// Interfaces (0: none) and content of a logged packet.
 #[derive(Debug, Default, PartialEq, Eq)]

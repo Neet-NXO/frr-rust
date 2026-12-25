@@ -5,11 +5,13 @@
 //! * [`wire`]: what the two routers say to each other.
 //! * [`engine`]: decides who does what. It has no sockets, and time is given to it.
 //! * [`manager`]: sockets, and the connections to the RIB and to PIM.
+//! * [`handover`]: gives all of it to a new process.
 //!
 //! What this means for bridge and bonds is up to the RIB (`rib_api::MlagSetup`).
 
 pub mod config;
 pub mod engine;
+mod handover;
 pub mod manager;
 mod show;
 #[cfg(test)]

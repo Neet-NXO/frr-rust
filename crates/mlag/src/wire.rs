@@ -260,7 +260,8 @@ impl Message {
 pub struct Lane {
     key: Option<Vec<u8>>,
     from_lower: bool,
-    seq: u64,
+    /// Messages so far.
+    pub(crate) count: u64,
 }
 
 /// The lanes for what `ours` sends and receives.
@@ -268,13 +269,13 @@ pub fn lanes(password: Option<&str>, ours: &Hello, theirs: &Hello) -> (Lane, Lan
     let lower = ours.id < theirs.id;
     let (a, b) = if lower { (ours, theirs) } else { (theirs, ours) };
     let key = password.map(|p| Algo::Sha256.mac(p.as_bytes(), &[b"mlag session", &a.nonce, &b.nonce]));
-    (Lane { key: key.clone(), from_lower: lower, seq: 0 }, Lane { key, from_lower: !lower, seq: 0 })
+    (Lane { key: key.clone(), from_lower: lower, count: 0 }, Lane { key, from_lower: !lower, count: 0 })
 }
 
 impl Lane {
     fn digest(&mut self, m: &[u8]) -> Option<Vec<u8>> {
-        let seq = self.seq;
-        self.seq += 1;
+        let seq = self.count;
+        self.count += 1;
         self.key.as_ref().map(|k| Algo::Sha256.mac(k, &[&[self.from_lower as u8], &seq.to_be_bytes(), m]))
     }
 
@@ -326,12 +327,27 @@ mod tests {
             Message::Bonds(vec![Bond { id: 1, name: "bond1".into(), up: true, seq: 3, partner: Some([3; 6]), ..Bond::default() }]),
             Message::Closed(vec![(1, 3)]),
             Message::Shut(vec![1, 1023]),
-            Message::Hosts(vec![MlagNews::Host { vlan: 10, mac: [6; 6], at: Some((MlagPlace::Bond(1), 1)), failed: false }]),
+            Message::Hosts(vec![
+                MlagNews::Host { vlan: 10, mac: [6; 6], at: Some((MlagPlace::Bond(1), 1)), failed: false },
+                MlagNews::Host { vlan: 0, mac: [6; 6], at: Some((MlagPlace::Port, 0)), failed: false },
+                MlagNews::Host { vlan: 0, mac: [6; 6], at: Some((MlagPlace::Router, 0)), failed: false },
+                MlagNews::Host { vlan: 0, mac: [6; 6], at: None, failed: true },
+                MlagNews::Neighbor { vlan: 10, ip: "10.0.0.1".parse().unwrap(), mac: [6; 6], router: true, fresh: true },
+                MlagNews::Ask { vlan: 10, ip: "2001:db8::1".parse().unwrap() },
+            ]),
             Message::Complete,
             Message::Entries(true, vec![(k, Some(Entry { cost: 5, forwarder: true }))]),
             Message::Pim(false, true),
             Message::Bye(Leaving::Back),
         ]
+    }
+
+    /// Routers with different versions of this program understand each other.
+    #[test]
+    fn messages_stay_as_they_are() {
+        let all: Vec<(u8, Vec<u8>)> = messages().iter().map(|m| (m.kind(), m.body())).collect();
+        rib_api::wire::golden(concat!(env!("CARGO_MANIFEST_DIR"), "/src/messages.hex"), &all);
+        rib_api::wire::golden(concat!(env!("CARGO_MANIFEST_DIR"), "/src/hello.hex"), &[hello(1).encode(None), hello(1).encode(Some("secret"))]);
     }
 
     #[test]

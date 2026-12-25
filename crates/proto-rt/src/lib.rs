@@ -10,6 +10,9 @@ pub mod auth;
 pub mod cli;
 pub mod ifaces;
 pub mod mib;
+pub mod news;
+#[doc(hidden)]
+pub mod records;
 pub mod rng;
 pub mod service;
 pub mod small;
@@ -18,6 +21,7 @@ pub mod timers;
 pub mod wire;
 
 pub use ifaces::Ifaces;
+pub use news::News;
 pub use rng::Rng;
 pub use service::{demand, Handle, Lazy, ProtoModule, Protocol, Watch};
 pub use small::SmallMap;

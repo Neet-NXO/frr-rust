@@ -637,6 +637,8 @@ pub struct Engine {
     flows_dirty: bool,
     /// The command being answered asks for wide columns.
     wide: bool,
+    /// It asks only for neighbours that are up, or for those that are not.
+    up: Option<bool>,
     pub ls: ls::State,
     snmp: snmp::State,
     rejoin: rejoin::Rejoin,
@@ -713,6 +715,7 @@ impl Engine {
             evpn: Default::default(),
             flows_dirty: false,
             wide: false,
+            up: None,
             ls: Default::default(),
             snmp: Default::default(),
             rejoin: Default::default(),
@@ -752,6 +755,11 @@ impl Engine {
                             Err(_) => break,
                         }
                         n += 1;
+                    }
+                    if self.stopping {
+                        // That the sessions end now must not withdraw routes, which may be
+                        // there to stay.
+                        return;
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}

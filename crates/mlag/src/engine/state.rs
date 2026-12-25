@@ -10,6 +10,14 @@ impl Engine {
         self.bonds.values().next().map_or(0, |b| b.seq)
     }
 
+    pub fn pim_here(&self) -> [bool; 2] {
+        self.pim.each_ref().map(|f| f.here)
+    }
+    /// What PIM would be told is not handed over, but follows from the rest.
+    pub fn same_for_pim(&self, other: &Engine) -> bool {
+        [0, 1].iter().all(|i| self.pim[*i].sent == other.pim[*i].sent)
+    }
+
     /// For so long nothing has been heard of the other router.
     pub fn silence(&self, now: Instant) -> Duration {
         now - self.session.as_ref().map_or(self.lost_at, |s| s.heard)

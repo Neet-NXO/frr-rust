@@ -8,10 +8,11 @@ use process::settings::{level, targets};
 use filter::Filters;
 use module_api::log::Level;
 use module_api::*;
+use rib_api::Prefix;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-pub use process::settings::module_of;
+pub use process::settings::{module_of, DAEMONS};
 
 pub struct Core {
     /// `hostname` names the machine too.
@@ -33,7 +34,11 @@ const COMMANDS: &[Command] = {
     const LEVELS: &str = "Log messages up to this level";
     &[
         Command::exec("show logging", "Where messages go, and the latest ones"),
-        Command::exec("show <ip|ipv6> prefix-list [NAME]", "Prefix lists"),
+        Command::exec("show <ip|ipv6> prefix-list [NAME [seq (1-4294967295)]]", "Prefix lists"),
+        Command::exec("show <ip|ipv6> prefix-list summary [NAME]", "How long the prefix lists are"),
+        Command::exec("show <ip|ipv6> prefix-list detail [NAME]", "Prefix lists, and how long they are"),
+        Command::exec("show ip prefix-list NAME A.B.C.D/M [<longer|first-match>]", LOOK),
+        Command::exec("show ipv6 prefix-list NAME X:X::X:X/M [<longer|first-match>]", LOOK),
         Command::exec("show <ip|ipv6> access-list [NAME]", "Access lists"),
         Command::exec("show route-map [NAME]", "Route maps"),
         Command::config(Top, "hostname NAME", "Name of this machine, also in the prompt and for neighbours"),
@@ -43,12 +48,12 @@ const COMMANDS: &[Command] = {
         Command::config(Top, "log stdout [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", LEVELS),
         Command::config(Top, "log syslog [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", LEVELS),
         Command::config(Top, "log file FILE [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", LEVELS),
-        Command::config(Top, "log daemon NAME file FILE [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", "File for the messages of one protocol, by the name of FRR's daemon"),
+        Command::config(Top, "log daemon DAEMON file FILE [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", "File for the messages of one protocol, by the name of FRR's daemon"),
         Command::config(Top, "log filtered-file FILE [<emergencies|alerts|critical|errors|warnings|notifications|informational|debugging>]", "File for messages that contain one of the texts of `log filter-text`"),
         Command::config(Top, "log filter-text LINE...", "Text of messages for the filtered file; can be repeated"),
         Command::config(Top, "log immediate-mode", "Write each message at once (always the case)"),
         Command::config(Top, "log record-severity", "Write the level of each message"),
-        Command::config(Top, "log facility NAME", "Facility for syslog"),
+        Command::config(Top, "log facility <kern|user|mail|daemon|auth|syslog|lpr|news|uucp|local0|local1|local2|local3|local4|local5|local6|local7>", "Facility for syslog"),
         Command::config(Top, "log record-priority", "Write the level of each message"),
         Command::config(Top, "log timestamp precision (0-6)", "Digits after the second"),
         Command::config(Top, "agentx [SOCKET]", "Show the protocols to SNMP, through the agent at a socket (default /var/agentx/master) or at tcp:ADDRESS:PORT"),
@@ -70,6 +75,7 @@ const COMMANDS: &[Command] = {
         Command::config(LineVty, "ipv6 access-class NAME", "Access list for the IPv6 addresses of telnet users"),
     ]
 };
+const LOOK: &str = "Rules for exactly this prefix, or for those in it, or the first one that it fits";
 
 /// `log monitor`
 pub fn monitor_level(conf: &str) -> Level {
@@ -223,6 +229,36 @@ impl Instance for Running {
         let shown = |v6: bool, n: &String, f: &&str, want: Option<&&str>| v6 == (*f == "ipv6") && want.is_none_or(|w| w == n);
         match &w[..] {
             ["show", "logging"] => {}
+            ["show", family @ ("ip" | "ipv6"), "prefix-list", how @ ("summary" | "detail"), name @ ..] if name.len() < 2 => {
+                for ((v6, n), l) in f.prefix_lists.iter().filter(|(k, _)| shown(k.0, &k.1, family, name.first())) {
+                    writeln!(out, "{family} prefix-list {n}: {} entries", l.rules().count())?;
+                    if *how == "detail" {
+                        let one = Filters { prefix_lists: [((*v6, n.clone()), l.clone())].into(), ..Filters::default() };
+                        one.config().lines().try_for_each(|l| writeln!(out, "  {}", l.splitn(4, ' ').last().unwrap_or(l)))?;
+                    }
+                }
+                return Ok(());
+            }
+            ["show", family @ ("ip" | "ipv6"), "prefix-list", name, which @ ..] if !which.is_empty() => {
+                f = Filters { prefix_lists: f.prefix_lists.into_iter().filter(|(k, _)| shown(k.0, &k.1, family, Some(name))).collect(), ..Filters::default() };
+                let text = f.config();
+                // `ip prefix-list NAME seq N permit PREFIX`
+                let entries = text.lines().filter_map(|l| Some((l, l.split(' ').nth(4)?, l.split(' ').nth(6)?.parse::<Prefix>().ok())));
+                let found: Vec<&str> = match which {
+                    ["seq", n] => entries.filter(|e| e.1 == *n).map(|e| e.0).collect(),
+                    [p, how @ ..] => {
+                        let p: Prefix = p.parse().map_err(|_| "not a prefix")?;
+                        let within = |a: Prefix, b: Prefix| a.len() <= b.len() && a.contains(b.addr());
+                        match how {
+                            [] => entries.filter(|e| e.2 == Some(p)).map(|e| e.0).collect(),
+                            ["longer"] => entries.filter(|e| e.2.is_some_and(|e| within(p, e))).map(|e| e.0).collect(),
+                            _ => entries.filter(|e| e.2.is_none_or(|e| within(e, p))).map(|e| e.0).take(1).collect(),
+                        }
+                    }
+                    [] => vec![],
+                };
+                return Ok(found.iter().try_for_each(|l| writeln!(out, "{l}"))?);
+            }
             ["show", family @ ("ip" | "ipv6"), kind @ ("prefix-list" | "access-list"), name @ ..] if name.len() < 2 => {
                 f = Filters {
                     prefix_lists: f.prefix_lists.into_iter().filter(|(k, _)| *kind == "prefix-list" && shown(k.0, &k.1, family, name.first())).collect(),

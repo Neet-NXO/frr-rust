@@ -12,16 +12,20 @@
 //! - [`RibClient::submit`] blocks while the RIB is busy, as it does without a
 //!   socket between. Events never block the RIB: they are queued for a slow
 //!   client, and one that is hopelessly behind is disconnected.
+//! - If the RIB hands its work over to another process, its connections go along,
+//!   and clients do not notice: see [`Front`].
 
-use crate::wire::{dial, lock, put_message, read_message, wrong_data, Acceptor, ThreadStart, USE};
+use crate::wire::{dial, lock, put_message, read_message, wrong_data, ThreadStart, MAX_MESSAGE, USE, WATCH, WELCOME};
 use crate::*;
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::Shutdown;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub const CRASH_HOLD: Duration = Duration::from_secs(300);
@@ -224,100 +228,471 @@ impl RibClient for Remote {
 
 // ---- the RIB's end ----
 
-/// Connections by protocol, for [`Known::enter`].
-#[derive(Default)]
-struct Known {
-    all: Mutex<Vec<(Proto, u64, UnixStream)>>,
+/// A connection as one process of the RIB hands it to the next: the socket, and how far it is.
+pub struct Connection {
+    pub stream: UnixStream,
+    /// [`WATCH`] or [`USE`], if it has said that already.
+    pub purpose: Option<u8>,
+    pub proto: Option<Proto>,
+    /// [`RibClient::number`], if the RIB knows it.
+    pub client: Option<u64>,
+    /// It has said how long its routes are to be kept without it.
+    pub held: bool,
+    /// Read, but not carried out.
+    pub input: Vec<u8>,
+    /// Not sent yet.
+    pub output: Vec<u8>,
+}
+
+/// One that is served here.
+struct Session {
+    id: u64,
+    c: Connection,
+    rib: Option<Box<dyn RibClient>>,
+    events: Option<Events>,
+}
+
+/// What the RIB says, on the way to the writer. `None` only wakes it.
+struct Events {
+    from: Receiver<Option<RibEvent>>,
+    to: Weak<Sender<Option<RibEvent>>>,
+    waiting: Arc<AtomicUsize>,
+}
+
+/// Why a connection is not read any more.
+enum Halt {
+    /// We are to stop, not the client: see [`Mode`].
+    Stopped,
+    Ended,
+    Bye,
+    /// The RIB has ended.
+    Closed,
+    Wrong(io::Error),
+}
+
+const RUN: u8 = 0;
+/// All threads leave everything as it is.
+const FREEZE: u8 = 1;
+/// They end once everything has been read.
+const END: u8 = 2;
+
+struct Shared {
+    rib: Arc<dyn RibService>,
+    listener: UnixListener,
+    start: ThreadStart,
+    mode: AtomicU8,
+    /// Something can be read from the second one unless the mode is [`RUN`].
+    wake: (UnixStream, UnixStream),
+    next: AtomicU64,
+    acceptor: Mutex<Option<JoinHandle<()>>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    /// Those whose thread has stopped because of [`FREEZE`].
+    frozen: Mutex<Vec<Session>>,
+    /// All connections, with the protocol if they have said it, for [`Shared::enter`].
+    known: Mutex<Vec<(Option<Proto>, u64, UnixStream)>>,
     left: Condvar,
 }
 
-impl Known {
-    /// A protocol that has crashed may be back before everything it had sent is
-    /// processed. Wait for that, or its new routes would be held as old ones.
-    fn enter(&self, proto: Proto, id: u64, s: UnixStream) {
-        let mut all = lock(&self.all);
-        let dead: Vec<u64> = all.iter().filter(|c| c.0 == proto && hung_up(&c.2)).map(|c| c.1).collect();
-        all.push((proto, id, s));
-        while all.iter().any(|c| dead.contains(&c.1)) {
-            all = self.left.wait(all).unwrap_or_else(|e| e.into_inner());
+/// Serves the RIB until dropped, which ends the connections, unless they are
+/// [frozen](Front::freeze).
+pub struct Server(Arc<Shared>);
+
+/// What the RIB can do with its connections: see [`RibService::served`].
+#[derive(Clone)]
+pub struct Front(Weak<Shared>);
+
+/// Serve the RIB on `listener` until the result is dropped.
+pub fn serve(listener: UnixListener, rib: Arc<dyn RibService>, start: ThreadStart) -> io::Result<Server> {
+    let s = Arc::new(Shared {
+        rib,
+        listener,
+        start,
+        mode: AtomicU8::new(RUN),
+        wake: UnixStream::pair()?,
+        next: AtomicU64::new(0),
+        acceptor: Mutex::default(),
+        threads: Mutex::default(),
+        frozen: Mutex::default(),
+        known: Mutex::default(),
+        left: Condvar::new(),
+    });
+    for c in s.rib.served(Front(Arc::downgrade(&s))) {
+        s.add(c);
+    }
+    s.run()?;
+    Ok(Server(s))
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if self.0.mode.load(Acquire) == RUN {
+            self.0.halt(END);
         }
     }
-    fn leave(&self, id: u64) {
-        lock(&self.all).retain(|c| c.1 != id);
+}
+
+impl Front {
+    /// Stop reading and writing, wherever that is, and accepting. Before that, the RIB gets
+    /// everything that has been read completely, so it must go on with its work until this
+    /// returns. What it says from then on stays here.
+    pub fn freeze(&self) {
+        if let Some(s) = self.0.upgrade().filter(|s| s.mode.load(Acquire) == RUN) {
+            s.halt(FREEZE);
+        }
+    }
+
+    /// All connections, after [`Front::freeze`]. The RIB says nothing from now on.
+    pub fn connections(&self) -> io::Result<Vec<Connection>> {
+        let Some(s) = self.0.upgrade() else { return Ok(vec![]) };
+        let mut all = lock(&s.frozen);
+        all.sort_by_key(|s| s.id);
+        all.iter_mut().map(Session::copy).collect()
+    }
+
+    /// Go on after [`Front::freeze`].
+    pub fn resume(&self) -> io::Result<()> {
+        match self.0.upgrade().filter(|s| s.mode.load(Acquire) == FREEZE) {
+            Some(s) => s.run(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Session {
+    fn copy(&mut self) -> io::Result<Connection> {
+        let c = &mut self.c;
+        if let Some(e) = &self.events {
+            e.from.try_iter().flatten().for_each(|v| e.take(&v, &mut c.output));
+        }
+        Ok(Connection { stream: c.stream.try_clone()?, input: c.input.clone(), output: c.output.clone(), ..*c })
+    }
+}
+
+impl Events {
+    /// Encode one that has been received.
+    fn take(&self, e: &RibEvent, out: &mut Vec<u8>) {
+        self.waiting.fetch_sub(weight(e), Relaxed);
+        put_message(e, out);
+    }
+}
+
+impl Shared {
+    fn add(&self, c: Connection) {
+        let id = self.next.fetch_add(1, Relaxed);
+        lock(&self.frozen).push(Session { id, c, rib: None, events: None });
+    }
+
+    /// Start the threads.
+    fn run(self: &Arc<Self>) -> io::Result<()> {
+        if self.mode.swap(RUN, AcqRel) != RUN {
+            (&self.wake.1).read_exact(&mut [0])?;
+        }
+        let mut all = std::mem::take(&mut *lock(&self.frozen));
+        all.sort_by_key(|s| s.id);
+        // First all of them: somebody may wait for one that is lost.
+        for s in &all {
+            self.know(s.c.proto, s.id, &s.c.stream)?;
+        }
+        all.into_iter().for_each(|s| self.spawn(s));
+        let s = self.clone();
+        *lock(&self.acceptor) = Some(self.thread("rib-client", move || s.accept())?);
+        Ok(())
+    }
+
+    fn thread(&self, name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
+        let start = self.start.clone();
+        std::thread::Builder::new().name(name.into()).spawn(move || {
+            start();
+            f();
+        })
+    }
+
+    fn halt(&self, mode: u8) {
+        self.mode.store(mode, Release);
+        let _ = (&self.wake.0).write_all(&[0]);
+        drop(lock(&self.known));
         self.left.notify_all();
+        let a = lock(&self.acceptor).take();
+        a.into_iter().for_each(|t| drop(t.join()));
+        if mode == END {
+            // What has been said until now still counts.
+            lock(&self.known).iter().for_each(|c| drop(c.2.shutdown(Shutdown::Read)));
+        }
+        let all = std::mem::take(&mut *lock(&self.threads));
+        all.into_iter().for_each(|t| drop(t.join()));
+    }
+
+    fn accept(self: Arc<Self>) {
+        while self.ready(&self.listener, false).is_ok() {
+            match self.listener.accept().and_then(|(s, _)| s.set_nonblocking(true).map(|()| s)) {
+                Ok(stream) => {
+                    let c = Connection { stream, purpose: None, proto: None, client: None, held: false, input: vec![], output: vec![] };
+                    let id = self.next.fetch_add(1, Relaxed);
+                    if let Err(e) = self.know(None, id, &c.stream) {
+                        eprintln!("client of the RIB: {e}");
+                    }
+                    self.spawn(Session { id, c, rib: None, events: None });
+                }
+                // Out of file descriptors, probably.
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
+
+    fn spawn(self: &Arc<Self>, s: Session) {
+        let (me, id) = (self.clone(), s.id);
+        let mut g = lock(&self.threads);
+        g.retain(|t| !t.is_finished());
+        match self.thread("rib-client", move || me.session(s)) {
+            Ok(t) => g.push(t),
+            Err(e) => {
+                eprintln!("client of the RIB: {e}");
+                self.forget(id);
+            }
+        }
+    }
+
+    /// Wait until the socket can be read or written, or everything is to stop.
+    fn ready(&self, s: &impl AsRawFd, write: bool) -> Result<(), Halt> {
+        let mut fds = [sys::watch(s, write), sys::watch(&self.wake.1, false)];
+        while fds[0].revents == 0 {
+            if self.mode.load(Acquire) != RUN {
+                return Err(Halt::Stopped);
+            }
+            sys::poll(&mut fds, None);
+        }
+        Ok(())
+    }
+
+    fn know(&self, proto: Option<Proto>, id: u64, s: &UnixStream) -> io::Result<()> {
+        let mut all = lock(&self.known);
+        match all.iter_mut().find(|c| c.1 == id) {
+            Some(c) => c.0 = proto,
+            None => all.push((proto, id, s.try_clone()?)),
+        }
+        self.left.notify_all();
+        Ok(())
+    }
+
+    fn forget(&self, id: u64) {
+        lock(&self.known).retain(|c| c.1 != id);
+        self.left.notify_all();
+    }
+
+    /// A protocol that has crashed may be back before everything it had sent is
+    /// processed. Wait for that, or its new routes would be held as old ones.
+    fn enter(&self, proto: Proto, id: u64, s: &UnixStream) -> Result<(), Halt> {
+        self.know(Some(proto), id, s)?;
+        let mut all = lock(&self.known);
+        let dead: Vec<u64> = all.iter().filter(|c| c.1 < id && hung_up(&c.2)).map(|c| c.1).collect();
+        // One that has not said what it is may be of this protocol as well.
+        while all.iter().any(|c| dead.contains(&c.1) && c.0.is_none_or(|p| p == proto)) {
+            if self.mode.load(Acquire) == FREEZE {
+                return Err(Halt::Stopped);
+            }
+            all = self.left.wait(all).unwrap_or_else(|e| e.into_inner());
+        }
+        Ok(())
+    }
+
+    /// The thread of one connection.
+    fn session(self: Arc<Self>, mut s: Session) {
+        let mut input = Input { to: s.c.input.len(), buf: std::mem::take(&mut s.c.input), from: 0 };
+        let mut writer = None;
+        let why = self.greet(&mut s, &mut input).and_then(|()| self.converse(&mut s, &mut input, &mut writer)).unwrap_or_else(|h| h);
+        if matches!(why, Halt::Stopped) && self.mode.load(Acquire) == FREEZE {
+            let rest = writer.take().map(|(w, wake): (Writer, Wake)| {
+                if let Some(to) = wake.upgrade() {
+                    let _ = to.send(None);
+                }
+                w.join().ok().flatten()
+            });
+            s.c.input = input.buf[input.from..input.to].to_vec();
+            // It may have lost the client. What that has said before is still to be read.
+            if let Some(Some((events, out))) = rest {
+                (s.events, s.c.output) = (Some(events), out);
+            }
+            return lock(&self.frozen).push(s);
+        }
+        if let Halt::Wrong(e) = &why {
+            eprintln!("client of the RIB{}: {e}", s.c.proto.map_or(String::new(), |p| format!(" ({})", p.name())));
+        }
+        if let Some(rib) = s.rib.filter(|_| !s.c.held && !matches!(why, Halt::Bye | Halt::Closed)) {
+            let _ = rib.hold_routes(CRASH_HOLD);
+        }
+        if s.c.purpose == Some(WATCH) && wire::followed() {
+            let _ = (&s.c.stream).write_all(&[1]);
+        }
+        let _ = s.c.stream.shutdown(Shutdown::Both);
+        // The RIB drops the sink with its client, which ends the writer.
+        if let Some((w, _)) = writer {
+            let _ = w.join();
+        }
+        self.forget(s.id);
+    }
+
+    /// Until the client can say what it wants from the RIB.
+    fn greet(&self, s: &mut Session, input: &mut Input) -> Result<(), Halt> {
+        let c = &mut s.c;
+        let purpose = match c.purpose {
+            Some(p) => p,
+            None => {
+                let p = input.need(1, &c.stream, self)?[0];
+                input.from += 1;
+                // There is room for the first byte.
+                (&c.stream).write_all(&[WELCOME])?;
+                *c.purpose.insert(p)
+            }
+        };
+        match purpose {
+            USE => {}
+            // Until it goes, or we do.
+            WATCH => loop {
+                input.need(1, &c.stream, self)?;
+                input.from += 1;
+            },
+            _ => return Err(Halt::Ended),
+        }
+        if s.rib.is_some() {
+            return Ok(());
+        }
+        let proto = match c.proto {
+            Some(p) => p,
+            None => match input.message(&c.stream, self)? {
+                Request::Hello(p) => *c.proto.insert(p),
+                _ => return Err(wrong_data().into()),
+            },
+        };
+        self.enter(proto, s.id, &c.stream)?;
+        let (tx, from) = channel();
+        let (tx, waiting) = (Arc::new(tx), Arc::new(AtomicUsize::new(0)));
+        let events = Events { from, to: Arc::downgrade(&tx), waiting: waiting.clone() };
+        let sink = sink(tx, waiting, c.stream.try_clone()?);
+        let rib = match c.client {
+            Some(n) => self.rib.attach(n, proto, sink),
+            None => self.rib.connect(proto, sink),
+        };
+        let rib = rib.map_err(|_| Halt::Closed)?;
+        c.client = rib.number();
+        (s.rib, s.events) = (Some(rib), Some(events));
+        Ok(())
+    }
+
+    /// Carry out what the client says, while another thread writes what the RIB says.
+    fn converse(self: &Arc<Self>, s: &mut Session, input: &mut Input, writer: &mut Option<(Writer, Wake)>) -> Result<Halt, Halt> {
+        let Some(rib) = &s.rib else { return Ok(Halt::Closed) };
+        if let Some(events) = s.events.take() {
+            let (me, stream, wake, out) = (self.clone(), s.c.stream.try_clone()?, events.to.clone(), std::mem::take(&mut s.c.output));
+            let w = std::thread::Builder::new().name("rib-events".into()).spawn(move || {
+                (me.start)();
+                let r = me.write_events(&stream, events, out);
+                if r.is_none() {
+                    // The RIB is gone, or the client.
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+                r
+            })?;
+            *writer = Some((w, wake));
+        }
+        loop {
+            let r = match input.message(&s.c.stream, self)? {
+                Request::Bye => return Ok(Halt::Bye),
+                r => r,
+            };
+            s.c.held |= matches!(r, Request::HoldRoutes(_));
+            carry_out(&**rib, r).map_err(|_| Halt::Closed)?;
+        }
+    }
+
+    /// `None`: the connection cannot be used any more. Otherwise we are to stop, and this is left.
+    fn write_events(&self, mut to: &UnixStream, events: Events, mut out: Vec<u8>) -> Option<(Events, Vec<u8>)> {
+        loop {
+            let mut n = 0;
+            while n < out.len() {
+                match to.write(&out[n..]) {
+                    Ok(m) => n += m,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => if self.ready(to, true).is_err() {
+                        out.drain(..n);
+                        return Some((events, out));
+                    },
+                    Err(_) => return None,
+                }
+            }
+            out.clear();
+            if self.mode.load(Acquire) != RUN {
+                return Some((events, out));
+            }
+            let mut next = events.from.recv().ok()?;
+            while let Some(e) = next {
+                events.take(&e, &mut out);
+                next = if out.len() < 1 << 16 { events.from.try_recv().ok().flatten() } else { None };
+            }
+        }
+    }
+}
+
+type Writer = JoinHandle<Option<(Events, Vec<u8>)>>;
+type Wake = Weak<Sender<Option<RibEvent>>>;
+
+impl From<io::Error> for Halt {
+    fn from(e: io::Error) -> Halt {
+        Halt::Wrong(e)
+    }
+}
+
+/// What has been read from a connection. Reading can stop after any byte and go on later.
+struct Input {
+    buf: Vec<u8>,
+    /// Between these two is what has not been used yet.
+    from: usize,
+    to: usize,
+}
+
+impl Input {
+    /// The next `n` bytes. They stay.
+    fn need(&mut self, n: usize, mut s: &UnixStream, by: &Shared) -> Result<&[u8], Halt> {
+        if self.buf.len() - self.from < n {
+            self.buf.copy_within(self.from..self.to, 0);
+            (self.from, self.to) = (0, self.to - self.from);
+        }
+        while self.to - self.from < n {
+            if self.to == self.buf.len() {
+                self.buf.resize((2 * self.to).max(1 << 16), 0);
+            }
+            match s.read(&mut self.buf[self.to..]) {
+                Ok(0) => return Err(Halt::Ended),
+                Ok(m) => self.to += m,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => by.ready(s, false)?,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(&self.buf[self.from..self.from + n])
+    }
+
+    fn message(&mut self, s: &UnixStream, by: &Shared) -> Result<Request, Halt> {
+        if by.mode.load(Acquire) == FREEZE {
+            return Err(Halt::Stopped);
+        }
+        let n = self.need(4, s, by)?;
+        let n = u32::from_le_bytes([n[0], n[1], n[2], n[3]]) as usize;
+        if n > MAX_MESSAGE {
+            return Err(wrong_data().into());
+        }
+        let r = wire::get(&self.need(4 + n, s, by)?[4..]).ok_or_else(wrong_data)?;
+        self.from += 4 + n;
+        // One long message should not cost memory for ever.
+        if self.from == self.to && self.buf.len() > 1 << 20 {
+            *self = Input { buf: vec![], from: 0, to: 0 };
+        }
+        Ok(r)
     }
 }
 
 fn hung_up(s: &UnixStream) -> bool {
     let mut p = [sys::pollfd { events: 0, ..sys::watch(s, false) }];
-    sys::poll(&mut p, Some(std::time::Duration::ZERO)) > 0 && p[0].revents & libc::POLLHUP != 0
-}
-
-/// Serve the RIB on `listener` until the result is dropped.
-pub fn serve(listener: UnixListener, rib: Arc<dyn RibService>, start: ThreadStart) -> io::Result<Acceptor> {
-    let known = Known::default();
-    let next = AtomicUsize::new(0);
-    let begin = start.clone();
-    Acceptor::start("rib-client", listener, start, move |s| {
-        let id = next.fetch_add(1, Relaxed) as u64;
-        if let Err(e) = session(s, id, &*rib, &known, &begin) {
-            eprintln!("client of the RIB: {e}");
-        }
-        known.leave(id);
-    })
-}
-
-fn session(s: UnixStream, id: u64, rib: &dyn RibService, known: &Known, start: &ThreadStart) -> io::Result<()> {
-    let mut input = BufReader::with_capacity(1 << 16, s.try_clone()?);
-    let mut buf = vec![];
-    let proto = match read_message(&mut input, &mut buf)? {
-        Some(Request::Hello(p)) => p,
-        None => return Ok(()),
-        _ => return Err(wrong_data()),
-    };
-    known.enter(proto, id, s.try_clone()?);
-
-    let (tx, rx) = channel::<RibEvent>();
-    let waiting = Arc::new(AtomicUsize::new(0));
-    let (w, out, begin) = (waiting.clone(), s.try_clone()?, start.clone());
-    let writer = std::thread::Builder::new().name("rib-events".into()).spawn(move || {
-        begin();
-        let _ = write_events(&out, &rx, &w);
-        // The RIB is gone, or the client.
-        let _ = out.shutdown(Shutdown::Both);
-    })?;
-    let rib = rib.connect(proto, sink(tx, waiting, s.try_clone()?));
-    let mut held = false;
-    let mut end = Err(RibClosed);
-    if let Ok(rib) = rib {
-        end = Ok(());
-        loop {
-            let r = match read_message(&mut input, &mut buf) {
-                Ok(Some(Request::Bye)) => break,
-                Ok(Some(r)) => r,
-                e => {
-                    if !held {
-                        let _ = rib.hold_routes(CRASH_HOLD);
-                    }
-                    if let Err(e) = e {
-                        eprintln!("client of the RIB ({}): {e}", proto.name());
-                    }
-                    break;
-                }
-            };
-            held |= matches!(r, Request::HoldRoutes(_));
-            end = carry_out(&*rib, r);
-            if end.is_err() {
-                break;
-            }
-        }
-        // The RIB drops the sink with it, which ends the writer.
-        drop(rib);
-    }
-    let _ = end;
-    let _ = s.shutdown(Shutdown::Both);
-    let _ = writer.join();
-    Ok(())
+    sys::poll(&mut p, Some(Duration::ZERO)) > 0 && p[0].revents & libc::POLLHUP != 0
 }
 
 fn carry_out(rib: &dyn RibClient, r: Request) -> Result<(), RibClosed> {
@@ -364,29 +739,14 @@ fn weight(e: &RibEvent) -> usize {
     }
 }
 
-fn sink(tx: Sender<RibEvent>, waiting: Arc<AtomicUsize>, s: UnixStream) -> EventSink {
+fn sink(tx: Arc<Sender<Option<RibEvent>>>, waiting: Arc<AtomicUsize>, s: UnixStream) -> EventSink {
     Box::new(move |e| {
         if waiting.fetch_add(weight(&e), Relaxed) > MAX_WAITING {
             let _ = s.shutdown(Shutdown::Both);
             return;
         }
-        let _ = tx.send(e);
+        let _ = tx.send(Some(e));
     })
-}
-
-fn write_events(mut out: &UnixStream, rx: &Receiver<RibEvent>, waiting: &AtomicUsize) -> io::Result<()> {
-    let mut buf = vec![];
-    while let Ok(e) = rx.recv() {
-        buf.clear();
-        let mut next = Some(e);
-        while let Some(e) = next {
-            waiting.fetch_sub(weight(&e), Relaxed);
-            put_message(&e, &mut buf);
-            next = if buf.len() < 1 << 16 { rx.try_recv().ok() } else { None };
-        }
-        out.write_all(&buf)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -626,6 +986,283 @@ mod tests {
         assert!(!early.is_finished());
         let _server = serve(again, service, Arc::new(|| {})).unwrap();
         early.join().unwrap().unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A RIB that gives everything to the next one, and remembers what it was asked to do.
+    #[derive(Default)]
+    struct Next {
+        log: Arc<Mutex<Vec<String>>>,
+        front: Mutex<Option<Front>>,
+        inherited: Mutex<Vec<Connection>>,
+        sinks: Arc<Mutex<Vec<EventSink>>>,
+    }
+    struct NextClient(u64, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<EventSink>>>);
+    impl RibService for Next {
+        fn connect(&self, p: Proto, sink: EventSink) -> Result<Box<dyn RibClient>, RibClosed> {
+            lock(&self.log).push(format!("connect {}", p.name()));
+            lock(&self.sinks).push(sink);
+            Ok(Box::new(NextClient(7, self.log.clone(), self.sinks.clone())))
+        }
+        fn served(&self, by: Front) -> Vec<Connection> {
+            *lock(&self.front) = Some(by);
+            std::mem::take(&mut lock(&self.inherited))
+        }
+        fn attach(&self, n: u64, _: Proto, sink: EventSink) -> Result<Box<dyn RibClient>, RibClosed> {
+            lock(&self.sinks).push(sink);
+            Ok(Box::new(NextClient(n, self.log.clone(), self.sinks.clone())))
+        }
+    }
+    impl NextClient {
+        fn note(&self, s: String) -> Result<(), RibClosed> {
+            lock(&self.1).push(s);
+            Ok(())
+        }
+    }
+    impl Drop for NextClient {
+        fn drop(&mut self) {
+            let _ = self.note(format!("drop {}", self.0));
+            drop(lock(&self.2).remove(0));
+        }
+    }
+    impl RibClient for NextClient {
+        fn number(&self) -> Option<u64> {
+            Some(self.0)
+        }
+        fn submit(&self, b: RouteBatch) -> Result<(), RibClosed> {
+            self.note(format!("{} routes", b.len()))
+        }
+        fn subscribe(&self, _: Subscription) -> Result<(), RibClosed> {
+            self.note("subscribe".into())
+        }
+        fn track_nexthop(&self, _: VrfId, a: IpAddr) -> Result<(), RibClosed> {
+            self.note(format!("track {a}"))
+        }
+        fn untrack_nexthop(&self, _: VrfId, _: IpAddr) -> Result<(), RibClosed> {
+            Ok(())
+        }
+        fn flush(&self, _: Option<VrfId>) -> Result<(), RibClosed> {
+            Ok(())
+        }
+        fn hold_routes(&self, t: Duration) -> Result<(), RibClosed> {
+            self.note(format!("hold {}", t.as_secs()))
+        }
+    }
+
+    fn begin(listener: &UnixListener, inherited: Vec<Connection>, log: &Arc<Mutex<Vec<String>>>) -> (Server, Arc<Next>, Front) {
+        let rib = Arc::new(Next { log: log.clone(), inherited: Mutex::new(inherited), ..Default::default() });
+        let server = serve(listener.try_clone().unwrap(), rib.clone(), Arc::new(|| {})).unwrap();
+        let front = lock(&rib.front).clone().unwrap();
+        (server, rib, front)
+    }
+
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !f() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn socket(name: &str) -> (std::path::PathBuf, UnixListener) {
+        let path = std::env::temp_dir().join(format!("rib-api-{name}-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let l = UnixListener::bind(&path).unwrap();
+        (path, l)
+    }
+
+    /// Another process, or the same one, goes on after any byte that a client has sent.
+    #[test]
+    fn frozen_at_any_byte() {
+        let (path, listener) = socket("frozen");
+        let mut said = vec![USE];
+        let mut small = RouteBatch::new(VrfId(1));
+        let k = small.attrs(RouteAttrs::new(NextHopGroup::gateway(a("1.1.1.1")), 20));
+        small.add("10.0.0.0/8".parse().unwrap(), k);
+        for r in [Request::Hello(Proto::Bgp), Request::Submit(small), Request::Track(VrfId(0), a("1.1.1.1"), 0), Request::HoldRoutes(Duration::from_secs(9)), Request::Sync(1)] {
+            put_message(&r, &mut said);
+        }
+        let end = said.len();
+        put_message(&Request::Bye, &mut said);
+        for cut in 0..=said.len() {
+            for resume in [false, true] {
+                let log = Arc::default();
+                let (mut server, mut rib, front) = begin(&listener, vec![], &log);
+                let mut c = UnixStream::connect(&path).unwrap();
+                c.write_all(&said[..cut]).unwrap();
+                if cut % 3 == 0 {
+                    // Not always before anything has been read.
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                front.freeze();
+                let before = lock(&log).clone();
+                let all = front.connections().unwrap();
+                if resume {
+                    front.resume().unwrap();
+                } else {
+                    let old = (server, rib);
+                    (server, rib, _) = begin(&listener, all, &log);
+                    // It is not noticed when that ends, but notes that its client is dropped.
+                    let known = lock(&log).len();
+                    drop(old);
+                    lock(&log).retain(|l| cut == said.len() || !l.starts_with("drop"));
+                    assert!(known >= before.len());
+                }
+                if cut == 0 {
+                    // It may not have been accepted yet, and stays in the queue.
+                    lock(&log).clear();
+                }
+                c.write_all(&said[cut..]).unwrap();
+                let want = ["connect bgp", "1 routes", "track 1.1.1.1", "hold 9", "drop 7"];
+                until(&format!("after {cut} of {end}"), || lock(&log).len() >= want.len());
+                assert_eq!(*lock(&log), want, "after {cut} of {end}");
+                let mut got = vec![];
+                c.read_to_end(&mut got).unwrap();
+                assert_eq!(got, [WELCOME]);
+                drop((server, rib));
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A client that does not read gets everything later, once and in order, and one that only
+    /// watches hears nothing.
+    #[test]
+    fn events_on_the_way() {
+        let (path, listener) = socket("events");
+        let log = Arc::default();
+        let (mut server, mut rib, mut front) = begin(&listener, vec![], &log);
+        let (mut go, gate) = UnixStream::pair().unwrap();
+        let (tx, rx) = channel();
+        let c = connect(&path, Proto::Bgp, Box::new(move |e| {
+            if matches!(e, RibEvent::Synced(0)) {
+                let _ = (&gate).read_exact(&mut [0]);
+            }
+            let _ = tx.send(e);
+        })).unwrap();
+        let watching = dial(&path, WATCH).unwrap();
+        watching.set_nonblocking(true).unwrap();
+        c.subscribe(Subscription::default()).unwrap();
+        until("no client", || lock(&log).len() == 2);
+        let mut n = 0;
+        let mut say = |rib: &Next, much: usize| {
+            for _ in 0..much {
+                lock(&rib.sinks)[0](RibEvent::Synced(n));
+                n += 1;
+                lock(&rib.sinks)[0](RibEvent::InterfaceGone { ifindex: 1, name: "x".repeat(1000) });
+            }
+        };
+        for round in 0..6 {
+            say(&rib, 300);
+            if round == 4 {
+                go.write_all(&[0]).unwrap();
+            }
+            front.freeze();
+            say(&rib, 10);
+            let all = front.connections().unwrap();
+            assert_eq!(all.len(), 2);
+            assert!(round > 3 || !all[0].output.is_empty());
+            if round % 2 == 0 {
+                front.resume().unwrap();
+                continue;
+            }
+            let old = (server, rib);
+            (server, rib, front) = begin(&listener, all, &log);
+            until("no sink", || lock(&rib.sinks).len() == 1);
+            drop(old);
+        }
+        for i in 0..6 * 310 {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), RibEvent::Synced(i));
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), RibEvent::InterfaceGone { .. }));
+        }
+        assert_eq!((&watching).read(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        // It takes its leave while nobody looks.
+        front.freeze();
+        lock(&log).clear();
+        drop(c);
+        front.resume().unwrap();
+        until("not dropped", || lock(&log).contains(&"drop 7".into()));
+        assert!(!lock(&log).iter().any(|l| l.starts_with("hold")));
+        drop(server);
+        assert_eq!((&watching).read(&mut [0]).unwrap(), 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// What a client had sent before it was lost during a hand-over is carried out, and then its
+    /// routes are held. The next one of its protocol waits for that.
+    #[test]
+    fn lost_while_frozen() {
+        let (path, listener) = socket("lost");
+        let log = Arc::default();
+        let (server, rib, front) = begin(&listener, vec![], &log);
+        let mut c = dial(&path, USE).unwrap();
+        let mut b = vec![];
+        put_message(&Request::Hello(Proto::Bgp), &mut b);
+        c.write_all(&b).unwrap();
+        until("no client", || lock(&log).len() == 1);
+        front.freeze();
+        b.clear();
+        (0..3).for_each(|_| put_message(&Request::Submit(batch()), &mut b));
+        c.write_all(&b).unwrap();
+        drop(c);
+        // Accepted only by the next process.
+        let p = path.clone();
+        let back = std::thread::spawn(move || connect(&p, Proto::Bgp, Box::new(|_| {})).unwrap());
+        let all = front.connections().unwrap();
+        let old = (server, rib);
+        let (_server, _rib, _) = begin(&listener, all, &log);
+        let _back = back.join().unwrap();
+        until("not all", || lock(&log).len() >= 7);
+        assert_eq!(*lock(&log), ["connect bgp", "8 routes", "8 routes", "8 routes", "hold 300", "drop 7", "connect bgp"]);
+        drop(old);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Two of the same protocol wait to be served, and the first one is gone already, before it
+    /// was known what it is.
+    #[test]
+    fn one_after_the_other() {
+        let (path, listener) = socket("queue");
+        for _ in 0..100 {
+            let log = Arc::default();
+            let old = begin(&listener, vec![], &log);
+            let [mut first, mut second] = [0; 2].map(|_| dial(&path, USE).unwrap());
+            old.2.freeze();
+            for (c, n) in [(&mut first, 9), (&mut second, 8)] {
+                let mut b = vec![];
+                [Request::Hello(Proto::Bgp), Request::Submit(batch()), Request::HoldRoutes(Duration::from_secs(n))].iter().for_each(|r| put_message(r, &mut b));
+                c.write_all(&b).unwrap();
+            }
+            drop(first);
+            let _next = begin(&listener, old.2.connections().unwrap(), &log);
+            until("not all", || lock(&log).len() >= 7);
+            assert_eq!(*lock(&log), ["connect bgp", "8 routes", "hold 9", "drop 7", "connect bgp", "8 routes", "hold 8"]);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// One says goodbye and goes, so that nothing can be told to it any more, while all are to
+    /// stop. Its last word counts all the same.
+    #[test]
+    fn goodbye_while_freezing() {
+        let (path, listener) = socket("goodbye");
+        for i in 0..200 {
+            let log = Arc::default();
+            let old = begin(&listener, vec![], &log);
+            let c = connect(&path, Proto::Bgp, Box::new(|_| {})).unwrap();
+            until("no client", || lock(&log).len() == 1);
+            old.2.freeze();
+            c.submit(batch()).unwrap();
+            drop(c);
+            (0..10).for_each(|n| lock(&old.1.sinks)[0](RibEvent::Synced(n)));
+            old.2.resume().unwrap();
+            std::thread::sleep(Duration::from_micros(i % 10 * 20));
+            old.2.freeze();
+            let next = begin(&listener, old.2.connections().unwrap(), &log);
+            until("not all", || lock(&log).iter().any(|l| l.starts_with("drop")));
+            assert_eq!(*lock(&log), ["connect bgp", "8 routes", "drop 7"], "{i}");
+            drop(next);
+        }
         let _ = std::fs::remove_file(&path);
     }
 }

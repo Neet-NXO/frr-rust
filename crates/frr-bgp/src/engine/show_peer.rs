@@ -384,7 +384,7 @@ impl Engine {
     pub(super) fn show_neighbors(&self, inst: usize, fam: Option<Family>, only: Option<PeerId>, gr: bool, js: bool) -> String {
         let mut o = String::new();
         let mut all = Map::new();
-        for p in self.live_peers().filter(|p| p.inst == inst && only.is_none_or(|i| p.id == i)) {
+        for p in self.live_peers().filter(|p| p.inst == inst && only.is_none_or(|i| p.id == i) && self.up.is_none_or(|u| u == p.sess.is_some())) {
             if fam.is_some_and(|f| only.is_none() && !p.conf.families().iter().any(|x| x.afi_safi().0 == f.afi_safi().0)) {
                 continue;
             }

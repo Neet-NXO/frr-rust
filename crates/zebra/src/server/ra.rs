@@ -18,7 +18,8 @@ const DEFAULT_INTERVAL: u32 = 600_000;
 const INITIAL: u32 = 4;
 const INITIAL_DELAY: Duration = Duration::from_secs(1);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Advert {
     ifindex: u32,
     name: String,
@@ -29,7 +30,10 @@ struct Advert {
 
 enum Order {
     Advertise(Vec<Advert>),
+    /// Say goodbye.
     Stop,
+    /// Somebody else goes on from there, or a process that is started anew. Nobody hears of it.
+    Leave,
 }
 
 /// What the listening thread has found out.
@@ -43,12 +47,17 @@ pub(super) struct Heard {
 #[derive(Default)]
 pub(super) struct Ra {
     tx: Option<(Sender<Order>, Arc<Wake>)>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<std::thread::JoinHandle<Vec<Port>>>,
+    /// While there is no thread.
+    ports: Vec<Port>,
     sent: Vec<Advert>,
     pub routers: BTreeMap<(u32, Ipv6Addr), Option<Mac>>,
 }
 
 impl Ra {
+    pub fn is_running(&self) -> bool {
+        self.thread.is_some()
+    }
     /// (interface, its name, interval)
     pub fn sending(&self) -> impl Iterator<Item = (u32, &str, Duration)> {
         self.sent.iter().map(|a| (a.ifindex, a.name.as_str(), a.interval))
@@ -183,21 +192,47 @@ impl Server {
         let (tx, rx) = channel();
         let (w, h) = (waker.clone(), self.handle.clone());
         let start = self.opt.on_thread_start.clone();
+        let ports = std::mem::take(&mut self.ra.ports);
         self.ra.thread = Some(std::thread::Builder::new().name("ipv6-ra".into()).spawn(move || {
             (start.0)();
-            run(rx, w, |r| h.send(Cmd::Router(r)).is_ok())
+            run(ports, rx, w, |r| h.send(Cmd::Router(r)).is_ok())
         })?);
         self.ra.tx = Some((tx, waker));
         Ok(())
     }
 
-    pub(super) fn stop_ra(&mut self) {
+    /// `goodbye`: other routers and hosts get to know.
+    pub(super) fn stop_ra(&mut self, goodbye: bool) {
+        self.halt_ra(if goodbye { Order::Stop } else { Order::Leave });
+        self.ra.ports.clear();
+    }
+
+    /// Leave everything as it is, until [`Server::resume_ra`].
+    pub(super) fn freeze_ra(&mut self) {
+        self.halt_ra(Order::Leave);
+    }
+
+    fn halt_ra(&mut self, o: Order) {
         if let Some((tx, w)) = self.ra.tx.take() {
-            let _ = tx.send(Order::Stop);
+            let _ = tx.send(o);
             w.wake();
         }
         if let Some(t) = self.ra.thread.take() {
-            self.wait_for(t);
+            // It may be waiting for room in our queue.
+            while !t.is_finished() {
+                if let Ok(c) = self.rx.recv_timeout(Duration::from_millis(1)) {
+                    self.handle(c);
+                }
+            }
+            self.ra.ports = t.join().unwrap_or_default();
+        }
+    }
+
+    pub(super) fn resume_ra(&mut self) {
+        if !self.ra.ports.is_empty() && self.ra.tx.is_none() {
+            if let Err(e) = self.start_ra() {
+                crate::log!("router advertisements: {e}");
+            }
         }
     }
 
@@ -232,9 +267,9 @@ impl Server {
         }
     }
 
-    pub(super) fn show_ra(&self) -> String {
+    pub(super) fn show_ra(&self, inside: &dyn Fn(&str) -> bool) -> String {
         let mut s = String::new();
-        for a in &self.ra.sent {
+        for a in self.ra.sent.iter().filter(|a| inside(&a.name)) {
             let _ = writeln!(s, "{} every {:?}", a.name, a.interval);
             for ((_, addr), mac) in self.ra.routers.iter().filter(|r| r.0 .0 == a.ifindex) {
                 let _ = writeln!(s, "  router {addr} {}", mac.map_or(String::new(), |m| fmt_mac(&m)));
@@ -343,8 +378,7 @@ fn parse_mac_option(mut o: &[u8]) -> Option<Mac> {
 }
 
 /// Until told to stop, or `found` returns false.
-fn run(rx: Receiver<Order>, waker: Arc<Wake>, found: impl Fn(Heard) -> bool) {
-    let mut ports: Vec<Port> = vec![];
+fn run(mut ports: Vec<Port>, rx: Receiver<Order>, waker: Arc<Wake>, found: impl Fn(Heard) -> bool) -> Vec<Port> {
     let mut buf = vec![0u8; 2048];
     loop {
         let mut fds = vec![sys::watch(&*waker, false)];
@@ -382,9 +416,14 @@ fn run(rx: Receiver<Order>, waker: Arc<Wake>, found: impl Fn(Heard) -> bool) {
                         }
                     }
                 }
-                Ok(Order::Stop) | Err(TryRecvError::Disconnected) => {
+                Ok(Order::Stop) => {
                     ports.iter_mut().for_each(|p| p.send_last());
-                    return;
+                    return vec![];
+                }
+                Ok(Order::Leave) | Err(TryRecvError::Disconnected) => {
+                    // They are among the routers of the port already.
+                    let _ = news.into_iter().all(&found);
+                    return ports;
                 }
                 Err(TryRecvError::Empty) => break,
             }
@@ -405,8 +444,64 @@ fn run(rx: Receiver<Order>, waker: Arc<Wake>, found: impl Fn(Heard) -> bool) {
             });
         }
         if !news.into_iter().all(&found) {
-            return;
+            return ports;
         }
+    }
+}
+
+// ---- for another process ----
+
+/// Without the ports, which have a socket each.
+#[derive(Serialize, Deserialize)]
+struct RaRecord {
+    sent: Vec<Advert>,
+    routers: BTreeMap<(u32, Ipv6Addr), Option<Mac>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PortRecord {
+    advert: Advert,
+    count: u32,
+    #[serde(with = "time")]
+    next: Instant,
+    #[serde(default, with = "maybe_time")]
+    last: Option<Instant>,
+    routers: Vec<RouterRecord>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RouterRecord {
+    addr: Ipv6Addr,
+    mac: Option<Mac>,
+    #[serde(default, with = "maybe_time")]
+    until: Option<Instant>,
+}
+
+impl Ra {
+    pub fn export(&self, out: &mut Out) -> io::Result<()> {
+        out.put("router advertisements", &RaRecord { sent: self.sent.clone(), routers: self.routers.clone() })?;
+        self.ports.iter().try_for_each(|p| {
+            let routers = p.routers.iter().map(|(addr, (mac, until))| RouterRecord { addr: *addr, mac: *mac, until: *until }).collect();
+            let r = PortRecord { advert: p.a.clone(), count: p.count, next: p.next, last: p.last, routers };
+            out.put_with("advertising port", &r, &[p.sock.socket().as_fd()])
+        })
+    }
+
+    pub fn adopt(&mut self, r: &mut Record) -> io::Result<bool> {
+        match r.kind() {
+            "router advertisements" => {
+                let r: RaRecord = r.get()?;
+                (self.sent, self.routers) = (r.sent, r.routers);
+            }
+            "advertising port" => {
+                let p: PortRecord = r.get()?;
+                let sock = Sock::from_fd(r.fd()?, true, p.advert.ifindex);
+                let routers = p.routers.into_iter().map(|r| (r.addr, (r.mac, r.until))).collect();
+                self.ports.push(Port { a: p.advert, sock, count: p.count, next: p.next, last: p.last, routers });
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 }
 

@@ -3,7 +3,9 @@
 use crate::config::{Config, PolicyKey};
 use crate::pcep::{self, Engine, Server};
 use crate::policy::{self, Policies};
+use crate::handover::{read, write};
 use crate::{show, ted};
+use module_api::handover::{In, Out as ToNext};
 use module_api::{debug, warn, CmdError, Command, ConfigLine, Context, Section, Services, Stop, Subscription};
 use proto_rt::ifaces::{ipv6_of, is_link_local};
 use proto_rt::{putln, Handle, Ifaces, Rng, Sock, Watch};
@@ -25,12 +27,12 @@ const KINDS: [(&str, &str); 6] = [
     ("pceplib", "pcep pceplib"),
 ];
 
-struct Conn {
-    sock: Sock,
-    token: u64,
-    connecting: bool,
+pub(crate) struct Conn {
+    pub sock: Sock,
+    pub token: u64,
+    pub connecting: bool,
     /// Not sent yet.
-    out: Vec<u8>,
+    pub out: Vec<u8>,
 }
 
 pub struct Manager {
@@ -52,6 +54,11 @@ pub struct Manager {
     ted: Option<Ted>,
     /// When to look segments up again.
     look: Option<Instant>,
+    /// Another process goes on, or has done so until just now. Then the RIB may not have told
+    /// all that it knew. What it has said about policies meanwhile.
+    waits: Option<BTreeMap<PolicyKey, bool>>,
+    /// What that process knew of the database.
+    before: View,
 }
 
 /// From the database of links and nodes, with the number of the watch.
@@ -67,7 +74,8 @@ struct Ted {
 
 /// Changes come in groups.
 const GATHER: Duration = Duration::from_millis(100);
-
+/// For [`RibClient::sync`].
+const SYNC: u64 = 1 << 32;
 
 const fn c(s: Section, syntax: &'static str, help: &'static str) -> Command {
     Command::config(s, syntax, help)
@@ -166,8 +174,18 @@ fn hops(l: Labels) -> NextHopGroup {
 }
 
 impl Manager {
+    fn servers(&self) -> BTreeMap<String, Server> {
+        let p = &self.conf.pcep;
+        let one = |(name, precedence): (&String, &u8)| {
+            let s = p.servers.get(name)?;
+            Some((name.clone(), Server { address: s.address?, port: s.port, precedence: *precedence, msd: p.msd(), options: p.options(s) }))
+        };
+        p.peers.iter().filter_map(one).collect()
+    }
+
     /// Bring everything in line with the configuration and the addresses.
     fn refresh(&mut self, now: Instant) {
+        self.dirty = None;
         let v4 = self.ifaces.vrfs.get(&VrfId::DEFAULT).and_then(|v| v.router_id).map(IpAddr::V4);
         let of = |lo: bool| {
             let ifs = self.ifaces.ifs.values().filter(move |i| i.vrf == VrfId::DEFAULT && (i.name == "lo") == lo);
@@ -176,12 +194,7 @@ impl Manager {
         let v6 = of(true).or(of(false)).map(IpAddr::V6);
         self.engine.router(v4, v6, now);
         self.engine.debug = self.debug.clone();
-        let p = &self.conf.pcep;
-        let servers = p.peers.iter().filter_map(|(name, precedence)| {
-            let s = p.servers.get(name)?;
-            Some((name.clone(), Server { address: s.address?, port: s.port, precedence: *precedence, msd: p.msd(), options: p.options(s) }))
-        });
-        self.engine.configure(servers.collect(), now);
+        self.engine.configure(self.servers(), now);
         self.import();
         self.changed = true;
         self.act(now);
@@ -196,15 +209,23 @@ impl Manager {
         }
         self.ted = None;
         self.look = None;
-        self.policies.known.clear();
+        let view = std::mem::take(&mut self.before);
+        self.policies.known = ted::merge(&view);
         self.ted = from.map(|from| {
             self.tokens += 1;
             let (id, me) = (self.tokens, self.me.clone());
-            let watch = ted_api::watch(&self.services, &[from], move |p, e| {
+            let watch = ted_api::watch_on(&self.services, &[from], &view, move |p, e| {
                 me.send(Input(id, p, e));
             });
-            Ted { from, id, view: View::default(), _watch: watch }
+            Ted { from, id, view, _watch: watch }
         });
+    }
+
+    /// The RIB has told at least as much as the process before this one knew.
+    fn informed(&mut self, now: Instant) {
+        let Some(heard) = self.waits.take() else { return };
+        heard.into_iter().for_each(|(k, up)| self.policies.usable(k, up));
+        self.refresh(now);
     }
 
     fn connect(&mut self, name: &str) -> io::Result<()> {
@@ -377,12 +398,19 @@ impl proto_rt::Protocol for Manager {
             me,
             ted: None,
             look: None,
+            waits: ctx.takes_over().then(BTreeMap::new),
+            before: View::default(),
         })
     }
 
     fn rib(&mut self, ev: RibEvent, now: Instant) {
         match ev {
+            RibEvent::Synced(SYNC) => self.informed(now),
             RibEvent::Policy { color, endpoint, up } => {
+                if let Some(heard) = &mut self.waits {
+                    heard.insert(PolicyKey { endpoint, color }, up);
+                    return;
+                }
                 self.policies.usable(PolicyKey { endpoint, color }, up);
                 self.changed = true;
                 self.act(now);
@@ -459,11 +487,11 @@ impl proto_rt::Protocol for Manager {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        self.dirty.into_iter().chain(self.look).chain(self.engine.deadline()).min()
+        self.dirty.filter(|_| self.waits.is_none()).into_iter().chain(self.look).chain(self.engine.deadline()).min()
     }
 
     fn tick(&mut self, now: Instant) {
-        if self.dirty.take().is_some() {
+        if self.dirty.is_some() && self.waits.is_none() {
             self.refresh(now);
         }
         if self.look.is_some_and(|t| t <= now) {
@@ -484,7 +512,9 @@ impl proto_rt::Protocol for Manager {
     }
 
     fn apply(&mut self, now: Instant) {
-        self.refresh(now);
+        if self.waits.is_none() {
+            self.refresh(now);
+        }
     }
 
     fn running_config(&self) -> String {
@@ -529,6 +559,38 @@ impl proto_rt::Protocol for Manager {
                 o
             }
         })
+    }
+
+    const HANDOVER: u32 = 1;
+    /// Dead timers have at least four seconds.
+    const HANDOVER_LIMIT: Duration = Duration::from_secs(2);
+
+    fn rib_client(&self) -> Option<&dyn RibClient> {
+        Some(&*self.rib)
+    }
+    fn export(&mut self, to: &mut ToNext, now: Instant) -> Result<(), String> {
+        self.engine.will_pause(Self::HANDOVER_LIMIT + Duration::from_secs(1), now);
+        self.act(now);
+        let nothing = View::default();
+        let view = self.ted.as_ref().map_or(&nothing, |t| &t.view);
+        write(to, &self.engine, &self.policies, &self.conns, view).map_err(|e| e.to_string())
+    }
+    fn adopt(&mut self, from: &mut In, _now: Instant) -> Result<(), String> {
+        self.before = read(from, &self.conf, self.servers(), &mut self.engine, &mut self.policies, &mut self.conns).map_err(|e| e.to_string())?;
+        for c in self.conns.values_mut() {
+            self.tokens += 1;
+            c.token = self.tokens;
+        }
+        Ok(())
+    }
+    fn go(&mut self, now: Instant) {
+        // The answers have gone to the old process.
+        for b in self.policies.unanswered() {
+            let _ = self.rib.reserve_labels(b, 1);
+        }
+        if self.rib.sync(SYNC).is_err() {
+            self.informed(now);
+        }
     }
 
     fn stop(&mut self, _why: Stop, now: Instant) {

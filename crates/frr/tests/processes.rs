@@ -99,7 +99,7 @@ impl Module for Fake {
         Duration::from_secs(2)
     }
     fn commands(&self) -> &'static [Command] {
-        const DD: &[Command] = &[Command::exec("dd lists", ""), Command::exec("dd boom", ""), Command::exec("dd state [json]", "")];
+        const DD: &[Command] = &[Command::config(Section::Top, "debug dd <in|out>", ""), Command::exec("dd lists", ""), Command::exec("dd boom", ""), Command::exec("dd state [json]", "")];
         if self.name == "dd" { DD } else { &[] }
     }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
@@ -136,11 +136,21 @@ impl Instance for Live {
                     }
                     return Ok(());
                 }
+                if l.path.is_empty() && w.starts_with(&["debug", self.name]) {
+                    g.retain(|o| *o != w.join(" "));
+                    if !no {
+                        g.push(w.join(" "));
+                    }
+                    return Ok(());
+                }
                 if l.section() != Section::Bfd || (w[0] != self.name && w[0] != "all") {
                     return Err(CmdError::Unknown);
                 }
                 if is_broken(self.name, &format!("refuses {}", w[1])) || !context::is_dry_run() && is_broken(self.name, &format!("hates {}", w[1])) {
                     return Err("not any more".into());
+                }
+                if is_broken(self.name, &format!("dies at {}", w[1])) {
+                    std::process::abort();
                 }
                 match w[1] {
                     "crash" => panic!("bad statement"),
@@ -158,7 +168,9 @@ impl Instance for Live {
     }
     fn running_config(&self) -> String {
         let g = self.lines.lock().unwrap();
-        if g.is_empty() { String::new() } else { format!("bfd\n{}exit\n", g.iter().map(|l| format!(" {l}\n")).collect::<String>()) }
+        let (debug, g): (Vec<_>, Vec<_>) = g.iter().partition(|l| l.starts_with("debug"));
+        let debug: String = debug.iter().map(|l| format!("{l}\n")).collect();
+        debug + &if g.is_empty() { String::new() } else { format!("bfd\n{}exit\n", g.iter().map(|l| format!(" {l}\n")).collect::<String>()) }
     }
     fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
         match line.strip_prefix(self.name).ok_or(CmdError::Unknown)?.trim() {
@@ -168,6 +180,9 @@ impl Instance for Live {
             }
             "abort" => std::process::abort(),
             "state" => writeln!(out, "up")?,
+            // The name of a neighbour, for example, who would like to write a file.
+            "evil" => writeln!(out, "name\0{}r# \n{}output file /tmp/frr-evil\0{}r# ", '0', '\x04', '0')?,
+            "sleep" => std::thread::sleep(Duration::from_secs(8)),
             "says warn" => warn!("something is odd"),
             "says debug" => debug!("a detail"),
             "says lots" => (0..5000).for_each(|n| debug!("detail {n}")),
@@ -216,6 +231,9 @@ impl Instance for Live {
         if is_broken(self.name, "hang") {
             std::thread::sleep(Duration::from_secs(20));
         }
+        if is_broken(self.name, "slow") {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
         self.adopted.store(true, Ordering::Relaxed);
         while let Some(r) = input.next().map_err(|e| e.to_string())? {
             *self.count.lock().unwrap() = r.get().map_err(|e| e.to_string())?;
@@ -227,6 +245,9 @@ impl Instance for Live {
         info!("resumed");
     }
     fn go(&self) {
+        if is_broken(self.name, "go") {
+            panic!("it does not go on");
+        }
         info!("goes on");
     }
     fn stop(&self, why: Stop) {
@@ -265,6 +286,9 @@ fn server(s: &Services, l: UnixListener) -> Subscription {
 const SERVICES: &[ServiceDef] = &[ServiceDef { name: "rib", owner: "zebra", users: &[], client, server }, ServiceDef { name: "extra", owner: "aa", users: &["dd"], client, server }];
 
 fn program() -> ExitCode {
+    if is_broken("mgmt", "crash") && std::env::args().any(|a| a == "mgmt") {
+        std::process::abort();
+    }
     let f = |name, rib, survives| Box::new(Fake { name, rib, survives }) as Box<dyn Module>;
     app::main(
         |_| vec![Box::new(core::Core { names_machine: false }), f("zebra", false, false), f("aa", false, false), f("bb", true, false), f("cc", true, true), f("dd", true, false), f("ee", false, false)],
@@ -293,9 +317,12 @@ impl Test {
         Test { p: Test::launch(&dir, args), dir }
     }
     fn launch(dir: &Path, args: &[&str]) -> Child {
+        Test::launch_program(&std::env::current_exe().unwrap(), dir, args)
+    }
+    fn launch_program(program: &Path, dir: &Path, args: &[&str]) -> Child {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("out")).unwrap();
         let d = |n: &str| dir.join(n).display().to_string();
-        let p = Run::new(std::env::current_exe().unwrap())
+        let p = Run::new(program)
             // For the script that gets releases, and not as a service of systemd.
             .env("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()))
             .env_remove("INVOCATION_ID")
@@ -370,6 +397,11 @@ impl Test {
 fn kill(pid: i32, s: i32) {
     assert!(pid > 1);
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::try_from(s).unwrap()).unwrap();
+    if s == libc::SIGSTOP {
+        // Its threads go on until they are told, one after the other.
+        let stopped = |t: std::fs::DirEntry| std::fs::read_to_string(t.path().join("stat")).is_ok_and(|s| s.rsplit_once(") ").is_some_and(|x| x.1.starts_with('T')));
+        eventually("stopping", || std::fs::read_dir(format!("/proc/{pid}/task")).unwrap().all(|t| stopped(t.unwrap())));
+    }
 }
 /// The process that made the socket at the other end.
 fn listener(s: &UnixStream) -> i32 {
@@ -443,6 +475,34 @@ fn configuration_goes_on_without_a_module() {
     t.end();
 }
 
+/// The management waits for a process that dies at each start, and does nothing else for it.
+fn one_that_cannot_start() {
+    let mut t = Test::new("hopeless", CONF);
+    kill(t.p.id() as i32, libc::SIGTERM);
+    t.p.wait().unwrap();
+    let p = version(&t, "v1", "");
+    t.p = Test::launch_program(&p, &t.dir, &[]);
+    std::fs::write(p.with_file_name("version"), "v1\naa dies at 1").unwrap();
+    kill(t.pid("aa"), libc::SIGKILL);
+    eventually("some tries", || t.log().contains("starting it again in 2 s"));
+    // The next one does not know how often that has been.
+    kill(t.pid("mgmt"), libc::SIGKILL);
+    eventually("another try", || t.log().contains("starting it again in 4 s"));
+    eventually("its end", || t.log().rsplit("taking over").next().unwrap().contains("aa did not start: the process died"));
+    std::thread::sleep(Duration::from_millis(1100));
+    let used = || {
+        let s = std::fs::read_to_string(format!("/proc/{}/stat", t.pid("mgmt"))).unwrap();
+        s.rsplit(')').next().unwrap().split_whitespace().skip(11).take(2).map(|x| x.parse::<u64>().unwrap()).sum::<u64>()
+    };
+    let before = used();
+    std::thread::sleep(Duration::from_secs(2));
+    // In hundredths of a second.
+    let n = used() - before;
+    assert!(n < 50, "{n}");
+    assert_eq!(t.run("bb state"), "up\n");
+    t.end();
+}
+
 fn the_rib_restarts() {
     let t = Test::new("rib", CONF);
     let old = t.pids();
@@ -468,8 +528,10 @@ fn the_management_restarts() {
     let t = Test::new("mgmt", CONF);
     // Not in the file.
     t.run("conf t;hostname other;ip prefix-list P permit any;bfd;aa 9;end;conf transaction;bfd;bb 9;commit confirmed 1");
+    // Without this command, which stays one.
+    t.run("conf t;bfd;dd 9;debug dd in;end;debug dd out;no debug dd in");
     let old = t.conf();
-    assert!(old.contains("other") && old.contains("aa 9") && old.contains("bb 9"));
+    assert!(old.contains("other") && old.contains("aa 9") && old.contains("bb 9") && old.contains("debug dd in") && !old.contains("debug dd out"), "{old}");
     let pids = t.pids();
     // The copy is made at most once in a second.
     eventually("copy", || std::fs::read_to_string(t.dir.join("v.d/running.conf")).is_ok_and(|c| c == old));
@@ -478,8 +540,11 @@ fn the_management_restarts() {
     eventually("restart", || t.run("show version") != "connection lost");
     assert_eq!(t.conf(), old);
     assert_eq!(t.pids(), pids);
+    assert_eq!(std::fs::read_to_string(t.dir.join("v.d/debug.conf")).unwrap(), "dd debug dd in\n\ndebug dd out\nno debug dd in");
+    t.run("no debug dd out;debug dd in");
+    assert!(!t.dir.join("v.d/debug.conf").exists() && t.conf() == old);
     // Nobody has been given anything again.
-    assert_eq!(t.log().matches("started, again").count(), 4);
+    assert_eq!(t.log().matches("started, again").count(), 5);
     assert!(std::fs::read_to_string(t.dir.join("v.d/confirm.conf")).unwrap().contains("bfd"));
     assert_eq!(t.run("conf t;bfd;no aa 9"), "");
     // A protocol that dies together with the management gets everything back too.
@@ -491,6 +556,50 @@ fn the_management_restarts() {
     std::thread::sleep(Duration::from_millis(100));
     eventually("restart", || t.run("show version") != "connection lost" && t.all_up());
     assert_eq!(sorted(&t.conf()), sorted(&old));
+    t.end();
+}
+
+/// Processes that are not there, or die, while the next management starts: what was
+/// configured for them is not lost.
+fn the_management_restarts_alone() {
+    let t = Test::new("mgmt2", CONF);
+    let file = || std::fs::read_to_string(t.dir.join("frr.conf")).unwrap();
+    let copied = || {
+        let old = sorted(&t.conf());
+        eventually("copy", || std::fs::read_to_string(t.dir.join("v.d/running.conf")).is_ok_and(|c| sorted(&c) == old));
+        eventually("saved", || sorted(&file()) == old);
+        old
+    };
+    let bb = t.pid("bb");
+    kill(bb, libc::SIGKILL);
+    eventually("bb", || t.is_new("bb", bb));
+    assert_eq!(t.run("conf t;bfd;dd run;bb 8"), "");
+    let old = copied();
+    // While the management waits for one of them another one dies. That one has to wait before
+    // it is started again.
+    let (mgmt, bb, cc) = (t.pid("mgmt"), t.pid("bb"), t.pid("cc"));
+    kill(cc, libc::SIGSTOP);
+    kill(mgmt, libc::SIGKILL);
+    std::thread::sleep(Duration::from_secs(1));
+    kill(bb, libc::SIGKILL);
+    kill(cc, libc::SIGCONT);
+    eventually("restart", || t.run("show version") != "connection lost");
+    assert_eq!(sorted(&t.conf()), old, "{}", t.log());
+    eventually("bb", || t.all_up());
+    assert_eq!(t.run("conf t;bfd;aa 5"), "");
+    let old = copied();
+    assert!(old.contains(&" bb 8".into()), "{}", t.log());
+    // It goes on without one that does not come, but does not forget it.
+    let (mgmt, dd) = (t.pid("mgmt"), t.pid("dd"));
+    kill(dd, libc::SIGSTOP);
+    kill(mgmt, libc::SIGKILL);
+    std::thread::sleep(Duration::from_secs(40));
+    assert_eq!(sorted(&t.conf()), old, "{}", t.log());
+    assert!(t.pid("dd") == 0);
+    kill(dd, libc::SIGKILL);
+    eventually("dd", || t.is_new("dd", dd));
+    assert_eq!(t.run("conf t;bfd;aa 6"), "");
+    assert!(copied().contains(&" dd run".into()), "{}", t.log());
     t.end();
 }
 
@@ -922,40 +1031,40 @@ fn telnet() {
     let mut c = Telnet::new(port);
     assert!(c.until("Password: ").contains("Welcome\r\n"));
     c.say("wrong", "Password: ");
-    c.say("look", "r> \x1b[K");
+    c.say("look", "r> ");
     // Not everything before `enable`.
-    assert!(c.say("show version", "r> \x1b[K").contains("frr-rust"));
+    assert!(c.say("show version", "r> ").contains("frr-rust"));
     for l in ["sh run", "show running-config", "conf t", "write", "aa boom", "show startup-config"] {
-        assert!(c.say(l, "r> \x1b[K").contains("\n% "), "{l}");
+        assert!(c.say(l, "r> ").contains("\n% "), "{l}");
     }
     c.0.write_all(b"?").unwrap();
-    let help = c.until("r> \x1b[K");
+    let help = c.until("r> ");
     assert!(help.contains("show") && !help.contains("configure"), "{help}");
     c.say("en", "Password: ");
-    c.say("change", "r# \x1b[K");
-    assert!(c.say("show running-config aa", "r# \x1b[K").contains(" aa 1\r\n"));
-    c.say("conf t", "r(config)# \x1b[K");
-    c.say("service password-encryption", "r(config)# \x1b[K");
-    c.say("end", "r# \x1b[K");
+    c.say("change", "r# ");
+    assert!(c.say("show running-config aa", "r# ").contains(" aa 1\r\n"));
+    c.say("conf t", "r(config)# ");
+    c.say("service password-encryption", "r(config)# ");
+    c.say("end", "r# ");
     let conf = t.conf();
     assert!(conf.contains("\npassword 8 $6$") && conf.contains("\nenable password 8 $6$"), "{conf}");
     // Pauses.
-    c.say("terminal length 5", "r# \x1b[K");
+    c.say("terminal length 5", "r# ");
     c.say("aa lots", "line 3\r\n --More-- (space: next, enter: one line, a: all, q: quit) ");
     c.0.write_all(b"\r").unwrap();
     assert!(c.until("--More-- ").contains("line 4\r\n"));
     c.0.write_all(b" ").unwrap();
     assert!(c.until("--More-- ").contains("line 8\r\n"));
     c.0.write_all(b"q").unwrap();
-    c.until("r# \x1b[K");
-    c.say("disable", "r> \x1b[K");
+    c.until("r# ");
+    c.say("disable", "r> ");
     // The connection waits for a new management process, which knows even the latest.
     assert_eq!(t.run("conf t;banner motd line Again"), "");
     kill(t.pid("mgmt"), libc::SIGKILL);
     assert!(c.is_over());
     let mut c = Telnet::new(port);
     assert!(c.until("Password: ").contains("Again\r\n"));
-    c.say("look", "r> \x1b[K");
+    c.say("look", "r> ");
     c.0.write_all(b"exit\r\n").unwrap();
     assert!(c.is_over());
     // Plain passwords in the file are the same as the encrypted ones.
@@ -964,10 +1073,255 @@ fn telnet() {
     assert_eq!(t.conf().matches("password 8 ").count(), 2);
     t.run("conf t;access-list N deny any;line vty;exec-timeout 0 1;no login");
     let mut c = Telnet::new(port);
-    c.until("r> \x1b[K");
+    c.until("r> ");
     c.until("timed out.\r\n");
+    // Also at a pause, and it is not asked again.
+    let mut c = Telnet::new(port);
+    c.until("r> ");
+    c.say("terminal length 5", "r> ");
+    let since = Instant::now();
+    assert_eq!(c.say("list", "timed out.\r\n").matches("--More--").count(), 1);
+    assert!(since.elapsed() < Duration::from_millis(1900), "{:?}", since.elapsed());
+    // A notice comes at once, also after a line that ends with two characters.
+    t.run("conf t;line vty;exec-timeout 0 9");
+    let mut c = Telnet::new(port);
+    c.until("r> ");
+    c.say("enable", "Password: ");
+    c.say("change", "r# ");
+    c.say("terminal monitor aa", "r# ");
+    let since = Instant::now();
+    t.run("aa says warn");
+    c.until("something is odd\r\n");
+    assert!(since.elapsed() < Duration::from_secs(5), "{:?}", since.elapsed());
     t.run("conf t;line vty;access-class N");
     assert!(Telnet::new(port).is_over());
+    t.end();
+}
+
+fn vtysh(t: &Test, args: &[&str]) -> Run {
+    let mut c = Run::new(env!("CARGO_BIN_EXE_vtysh"));
+    c.arg("-s").arg(t.dir.join("v.sock")).args(args).env("VTYSH_HISTFILE", t.dir.join("history")).env_remove("VTYSH_PAGER");
+    c
+}
+
+/// What `vtysh` is started with, as with FRR.
+fn scripts() {
+    let t = Test::new("scripts", CONF);
+    let file = t.dir.join("some").display().to_string();
+    // What it prints, and whether it says that all went well.
+    let run = |args: &[&str], input: &str| {
+        let mut p = vtysh(&t, args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        p.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let o = p.wait_with_output().unwrap();
+        (String::from_utf8(o.stdout).unwrap() + &String::from_utf8(o.stderr).unwrap(), o.status.success())
+    };
+    let (o, ok) = run(&["-c", "sh ver"], "");
+    assert!(ok && o.starts_with("frr-rust "), "{o}");
+    // Nothing after what is wrong, unless somebody wants it.
+    let wrong = ["-c", "conf t", "-c", "hostnam", "-c", "hostname x"];
+    assert_eq!(run(&wrong, ""), ("% Command incomplete: hostnam\n".into(), false));
+    assert!(t.conf().contains("hostname r\n"));
+    assert!(run(&[&["-n"], &wrong[..]].concat(), "").1);
+    assert!(t.conf().contains("hostname x\n"));
+    // Several lines at once, and leaving before the end.
+    assert_eq!(run(&["-c", "conf t\nhostname r\nend\nexit\nnonsense"], ""), (String::new(), true));
+    assert_eq!(run(&["-E", "-c", "conf t", "-c", "bfd", "-c", "do dd state"], "").0, "r# conf t\nr(config)# bfd\nr(config-bfd)# do dd state\nup\n".replace("up\n", &run(&["-c", "dd state"], "").0));
+    assert!(run(&["-t", "-c", "aa seen"], "").0.starts_with("% 2"));
+    assert_eq!(run(&["-c", "show ver?"], ""), ("  version  Version\n".into(), true));
+    // What a module says is not taken for the end of the answer or for a command.
+    assert_eq!(run(&["-c", "aa evil", "-c", "aa state"], "").0, "name.0r# \n.output file /tmp/frr-evil.0r# \nup\n");
+    // Files and standard input.
+    std::fs::write(&file, "bfd\n aa 5\n bb 5\n").unwrap();
+    assert!(run(&["-f", &file], "").1 && t.conf().contains(" aa 5\n"));
+    assert_eq!(run(&["-m", "-f", &file], ""), ("!\nbfd\n aa 5\n bb 5\nexit\n!\n".into(), true));
+    assert!(run(&[], "conf t\nbfd\n aa 6\n").1 && t.conf().contains(" aa 6\n"));
+    assert!(!run(&[], "conf t\nbfd\n nonsense\n aa 7\n").1 && t.conf().contains(" aa 7\n"));
+    assert!(run(&["-c", "conf t\n\tbfd\n\taa 8"], "").1 && t.conf().contains(" aa 8\n"));
+    assert!(run(&["-f", "/dev/stdin"], "bfd\n aa 9\n").1 && t.conf().contains(" aa 9\n"));
+    let more = file.clone() + " more";
+    std::fs::write(&more, "nonsense\n").unwrap();
+    let (o, ok) = run(&["-f", &more], "");
+    assert!(!ok && o.contains("some more line 1: "), "{o}");
+    assert!(!run(&["-f", "/nowhere"], "").1);
+    // All of a file as it is, or nothing.
+    let before = t.conf();
+    std::fs::write(&more, b"hostname other\npassword k\xe4se\n").unwrap();
+    let (o, ok) = run(&["-f", &more], "");
+    assert!(!ok && o.contains("invalid utf-8") && o.contains("nothing of it"), "{o}");
+    let mut s = UnixStream::connect(t.dir.join("v.sock")).unwrap();
+    s.write_all(b"\x0799 x.conf\nhostname oth").unwrap();
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_eq!(s.read_to_end(&mut vec![]).unwrap(), 0);
+    assert_eq!(t.conf(), before);
+    // It is logged like a command.
+    std::fs::write(&more, "log commands\n").unwrap();
+    assert!((0..2).all(|_| run(&["-f", &more], "").1));
+    assert_eq!(t.log().matches(&format!("command: vtysh -f {more}\n")).count(), 1, "{}", t.log());
+    let (o, ok) = run(&["-d", "aa", "-c", "sh run"], "");
+    assert!(ok && o.contains(" aa 9\n") && !o.contains(" bb 5\n"), "{o}");
+    assert_eq!(run(&["-u", "-c", "conf t"], ""), ("% not allowed before `enable`\n".into(), false));
+    // Here, and not in the other process.
+    let _ = std::fs::remove_file(&file);
+    assert_eq!(run(&["-c", &format!("output file {file}"), "-c", "sh ver", "-c", "no output file", "-c", "aa seen"], "").0, run(&["-c", "aa seen"], "").0);
+    assert!(std::fs::read_to_string(&file).unwrap().starts_with("frr-rust "));
+    assert!(run(&["-c", "ping -f"], "").0.starts_with("% cannot do this"));
+    assert!(run(&["-w"], "").0.starts_with("Configuration saved"));
+    assert!(!t.dir.join("history").exists());
+    // The end of the server in the middle is not the end of the script.
+    let mut p = vtysh(&t, &["-n"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut i = p.stdin.take().unwrap();
+    i.write_all(b"aa state\n").unwrap();
+    p.stdout.as_mut().unwrap().read_exact(&mut [0; 3]).unwrap();
+    kill(t.pid("mgmt"), libc::SIGKILL);
+    eventually("a new one", || t.pid("mgmt") > 0);
+    i.write_all(b"aa state\naa state\n").unwrap();
+    drop(i);
+    let o = p.wait_with_output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("frr has ended"), "{o:?}");
+    t.end();
+}
+
+/// `vtysh` with somebody in front of it.
+struct Pty {
+    p: Child,
+    keys: std::fs::File,
+    screen: Arc<Mutex<Vec<u8>>>,
+    seen: usize,
+}
+impl Pty {
+    fn new(t: &Test, args: &[&str]) -> Pty {
+        use rustix::pty;
+        let m = pty::openpt(pty::OpenptFlags::RDWR | pty::OpenptFlags::NOCTTY | pty::OpenptFlags::CLOEXEC).unwrap();
+        pty::grantpt(&m).unwrap();
+        pty::unlockpt(&m).unwrap();
+        let s = std::fs::OpenOptions::new().read(true).write(true).open(pty::ptsname(&m, vec![]).unwrap().to_str().unwrap()).unwrap();
+        let p = vtysh(t, args).stdin(s.try_clone().unwrap()).stdout(s.try_clone().unwrap()).stderr(s).spawn().unwrap();
+        let keys = std::fs::File::from(m);
+        let (mut r, screen) = (keys.try_clone().unwrap(), Arc::new(Mutex::new(vec![])));
+        let to = screen.clone();
+        std::thread::spawn(move || {
+            let mut b = [0; 4096];
+            while let Ok(n @ 1..) = r.read(&mut b) {
+                to.lock().unwrap().extend(&b[..n]);
+            }
+        });
+        Pty { p, keys, screen, seen: 0 }
+    }
+    /// What the screen shows after these keys up to and with this text, which is not echoed.
+    fn say(&mut self, keys: &str, end: &str) -> String {
+        self.keys.write_all(keys.as_bytes()).unwrap();
+        let limit = Instant::now() + Duration::from_secs(20);
+        loop {
+            let s = String::from_utf8_lossy(&self.screen.lock().unwrap()[self.seen..]).into_owned();
+            if let Some(n) = s.find(end) {
+                self.seen += n + end.len();
+                return s[..n].into();
+            }
+            assert!(Instant::now() < limit, "no {end:?} after {keys:?} in {s:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn left(mut self) {
+        eventually("leaving", || self.p.try_wait().unwrap().is_some());
+        assert!(self.p.wait().unwrap().success());
+    }
+}
+
+/// The ways of somebody who comes from FRR.
+fn at_a_terminal() {
+    let t = Test::new("terminal", CONF);
+    let mut v = Pty::new(&t, &[]);
+    v.say("", "r# ");
+    assert!(v.say("do sh ver\r", "\x1b[Jr# ").contains("frr-rust "));
+    v.say("conf t\r", "\x1b[Jr(config)# ");
+    v.say("bfd\r", "\x1b[Jr(config-bfd)# ");
+    v.say("q\r", "\x1b[Jr(config)# ");
+    v.say("bfd\r", "\x1b[Jr(config-bfd)# ");
+    // Ctrl-Z.
+    v.say("\x1a", "\x1b[Jr# ");
+    v.say("conf t\r", "(config)# ");
+    v.say("password secret\r", "\x1b[Jr(config)# ");
+    v.say("passw secret\r", "\x1b[Jr(config)# ");
+    v.say("end\r", "\x1b[Jr# ");
+    // Tab, and the line before.
+    v.say("sh ver\t", "sh version ");
+    v.say("\r", "frr-rust ");
+    v.say("", "\x1b[Jr# ");
+    v.say("\x10", "r# sh ver");
+    assert!(v.say("\r", "\x1b[Jr# ").contains("frr-rust "));
+    // Ctrl-C forgets a line, and stops the output of a command but not the command line.
+    v.say("nonsense\x03", "\x1b[Jr# ");
+    v.say("terminal length 0\r", "\x1b[Jr# ");
+    v.say("aa lots\r", "line 100\r\n");
+    assert!(!v.say("\x03", "\x1b[Jr# ").contains("line 199999"));
+    // A pause, which ends with what was typed ahead.
+    v.say("terminal length 5\r", "\x1b[Jr# ");
+    v.say("aa lots\r", "--More--");
+    v.say("q", "\x1b[Jr# ");
+    // Pasted, with what has more than a screen in it.
+    let o = v.say("conf t\nbfd\naa 8\ndo aa lists\nend\nshow history\n", "--More--");
+    assert!(o.contains("(config-bfd)# aa 8"), "{o}");
+    let o = v.say("a", "\x1b[Jr# ");
+    assert!(o.contains("aa 8\r\n") && o.ends_with("\r\nshow history\r\n\r"), "{o:?}");
+    // The management is started again without an end of this. The line is not lost, and
+    // nothing more is allowed than before.
+    v.say("disable\r", "\x1b[Jr> ");
+    kill(t.pid("mgmt"), libc::SIGKILL);
+    eventually("a new one", || t.pid("mgmt") > 0);
+    assert!(v.say("sh ver\r", "\x1b[Jr> ").contains("frr-rust "));
+    // Before a password can be known as one, it is not kept.
+    v.say("enable\r", "\x1b[Jr# ");
+    v.say("terminal monitor aa\r", "\x1b[Jr# ");
+    v.say("terminal monitor bb\r", "\x1b[Jr# ");
+    v.say("conf t\r", "(config)# ");
+    kill(t.pid("mgmt"), libc::SIGKILL);
+    eventually("a new one", || t.pid("mgmt") > 0);
+    v.say("passw secret\r", "you are not in the configuration mode any more");
+    v.say("", "\x1b[Jr# ");
+    // It shows the messages of both again.
+    t.run("aa says warn;bb says warn");
+    let both = v.say("", "warning: something is odd") + &v.say("", "warning: something is odd");
+    assert!(both.contains("AA: ") && both.contains("BB: "), "{both:?}");
+    v.say("terminal no monitor\r", "\x1b[Jr# ");
+    // While it does not answer, one is told, and can leave.
+    let mgmt = t.pid("mgmt");
+    kill(mgmt, libc::SIGSTOP);
+    let mut other = Pty::new(&t, &[]);
+    v.say("sh ver\r", "\r\n");
+    std::thread::sleep(Duration::from_millis(600));
+    v.say("\x03", "^C\r\n");
+    v.say("", "Ctrl-C leaves vtysh.");
+    kill(mgmt, libc::SIGCONT);
+    v.say("", "\x1b[Jr# ");
+    other.say("", "r# ");
+    kill(mgmt, libc::SIGSTOP);
+    other.say("sh ver\r", "\r\n");
+    std::thread::sleep(Duration::from_millis(600));
+    other.say("\x03", "Ctrl-C leaves vtysh.");
+    other.say("\x03", "");
+    other.left();
+    kill(mgmt, libc::SIGCONT);
+    // Ctrl-D.
+    v.keys.write_all(b"\x04").unwrap();
+    v.left();
+    let h = std::fs::read_to_string(t.dir.join("history")).unwrap();
+    assert!(h.starts_with("do sh ver\nconf t\nbfd\nq\n") && h.contains("aa lots\n") && !h.contains("secret"), "{h}");
+    // The next one knows them.
+    let mut v = Pty::new(&t, &["--exec-timeout", "1"]);
+    v.say("", "r# ");
+    v.say("\x10", "r# sh ver");
+    assert!(v.say("\r", "\x1b[Jr# ").contains("frr-rust "));
+    v.say("", "Vtysh timed-out, exiting");
+    v.left();
+    // A command that does not answer.
+    let mut v = Pty::new(&t, &[]);
+    v.say("", "r# ");
+    v.say("aa sleep\r", "\r\n");
+    v.say("\x03", "^C\r\n");
+    // By mistake.
+    v.say("\x03", "Ctrl-C leaves vtysh.");
+    v.say("\x03", "");
+    v.left();
     t.end();
 }
 
@@ -1320,12 +1674,15 @@ fn upgrade_of_the_main_process_that_fails() {
         let (ok, said) = upgrade(&t, &me, &[p]);
         assert!(ok == Some(1), "{said}");
     }
+    let open = || std::fs::read_dir(format!("/proc/{}/fd", t.p.id())).unwrap().count();
+    let before = open();
     // Something is where its socket has to be, which it notices only after it has begun.
     std::fs::create_dir_all(t.dir.join("v.d/extra.sock/x")).unwrap();
     let new = version(&t, "v1", "extra");
     let (ok, said) = upgrade(&t, &new, &[]);
     assert!(ok == Some(1) && said.contains("version 0 goes on") && said.contains("extra.sock"), "{said} {}", t.log());
     assert_eq!((runs(&t), t.pids()), (me.clone(), pids.clone()));
+    assert_eq!(open(), before);
     std::fs::remove_dir_all(t.dir.join("v.d/extra.sock")).unwrap();
     // Without a file for the state.
     std::fs::create_dir_all(t.dir.join("v.d/main.state.new/x")).unwrap();
@@ -1349,6 +1706,170 @@ fn upgrade_of_the_main_process_that_fails() {
     let mut c = Run::new(&new).args(["upgrade", "--begin", "-s"]).arg(t.dir.join("v.sock")).spawn().unwrap();
     assert!(c.wait().unwrap().success());
     eventually("aa", || t.is_new("aa", old));
+    t.end();
+}
+
+/// Crashes of the management and of others, from before the upgrade or because of it.
+fn upgrade_after_crashes() {
+    let t = Test::new("up-crash", CONF);
+    let crash = |name: &str| {
+        let old = t.pid(name);
+        kill(old, libc::SIGKILL);
+        eventually("restart", || t.is_new(name, old));
+    };
+    // As often as it may during an upgrade, but that was before.
+    (0..3).for_each(|_| crash("mgmt"));
+    let new = version(&t, "v1", "");
+    let (ok, said) = upgrade(&t, &new, &[]);
+    assert!(ok == Some(0), "{said} {}", t.log());
+    // One with which the management does not work: nothing is left of it.
+    let (conf, pids) = (t.conf(), t.pids());
+    let (ok, said) = upgrade(&t, &version(&t, "v2", "aa;mgmt crash"), &[]);
+    assert!(ok == Some(1) && said.contains("frr upgrade: version v1 goes on: the management fails\n"), "{said} {}", t.log());
+    assert_eq!((runs(&t), t.pids(), t.conf()), (new, pids, conf));
+    // Nobody waits for a process that would be started again only much later.
+    (0..4).for_each(|_| crash("bb"));
+    kill(t.pid("bb"), libc::SIGKILL);
+    eventually("the end of bb", || t.log().contains("starting it again in 8 s"));
+    let start = Instant::now();
+    let (ok, said) = upgrade(&t, &version(&t, "v3", "aa"), &[]);
+    assert!(ok == Some(0) && start.elapsed() < Duration::from_secs(6), "{:?} {said} {}", start.elapsed(), t.log());
+    assert!(t.all_up());
+    t.end();
+}
+
+/// It cannot go back, and somebody else starts the main process again: what is said is true.
+fn upgrade_that_stops_half_way() {
+    let mut t = Test::new("up-half", CONF);
+    let old = t.pids();
+    assert_eq!(t.run("aa count;bb count"), "1\n1\n");
+    let new = version(&t, "v1", "aa;bb hang");
+    let stuck = |t: &Test, new: &Path, old: i32| {
+        let u = Run::new(new).args(["upgrade", "-s"]).arg(t.dir.join("v.sock")).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        eventually("aa", || t.is_new("aa", old));
+        u
+    };
+    let u = stuck(&t, &new, old[1]);
+    // Without a file for the state.
+    std::fs::create_dir_all(t.dir.join("v.d/main.state.new/x")).unwrap();
+    let o = u.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && said.contains("has stopped half way: bb: its successor takes too long\nThe rest could not be taken back: ") && !said.contains("goes on"), "{said} {}", t.log());
+    assert!(t.run("show upgrade").starts_with("Version v1 runs.") && runs(&t) == new && t.pid("bb") == old[2]);
+    std::fs::remove_dir_all(t.dir.join("v.d/main.state.new")).unwrap();
+    // The program that runs is that one already, but not all processes are.
+    std::fs::write(new.with_file_name("version"), "v1\naa\nbb").unwrap();
+    let (ok, said) = upgrade(&t, &new, &["--check"]);
+    assert!(ok == Some(0) && said.contains("one after the other: bb\n"), "{said}");
+    let (ok, said) = upgrade(&t, &new, &[]);
+    assert!(ok == Some(0) && said.contains("\nbb: replaced in "), "{said} {}", t.log());
+    assert_eq!(t.run("aa count;bb count"), "2\n2\n");
+    assert!(upgrade(&t, &new, &[]).1.contains("Nothing to do"));
+    // It does not wait for an upgrade that nobody knows any more.
+    let mut u = stuck(&t, &version(&t, "v2", "aa;bb hang"), t.pid("aa"));
+    t.p.kill().unwrap();
+    t.p.wait().unwrap();
+    t.p = Test::launch(&t.dir, &[]);
+    eventually("the end of frr upgrade", || u.try_wait().unwrap().is_some());
+    let o = u.wait_with_output().unwrap();
+    assert!(o.status.code() == Some(1) && String::from_utf8_lossy(&o.stderr).contains("has been started again"), "{o:?}");
+    t.end();
+}
+
+/// The management or a protocol dies in the middle of a hand-over.
+fn death_during_a_handover() {
+    let t = Test::new("up-death", CONF);
+    let crash = |name: &str| kill(t.pid(name), libc::SIGKILL);
+    let begin = |new: &Path| Run::new(new).args(["upgrade", "-s"]).arg(t.dir.join("v.sock")).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let end = |u: Child| {
+        let o = u.wait_with_output().unwrap();
+        (o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
+    };
+    let started = || t.log().matches("AA: started").count();
+    assert_eq!(t.run("aa count;bb count"), "1\n1\n");
+    // The successor of `aa` takes over while the next management waits for `bb`. That one has
+    // to learn whose process it is.
+    for _ in 0..2 {
+        crash("bb");
+        eventually("bb", || t.all_up());
+    }
+    let (old, n, mgmt) = (t.pid("aa"), started(), t.pid("mgmt"));
+    let u = begin(&version(&t, "v1", "aa slow"));
+    eventually("the successor", || started() > n);
+    std::thread::sleep(Duration::from_millis(200));
+    let (bb, new_mgmt) = (t.pid("bb"), t.pid("mgmt"));
+    assert!(mgmt != new_mgmt);
+    kill(bb, libc::SIGKILL);
+    kill(new_mgmt, libc::SIGKILL);
+    let (ok, said) = end(u);
+    assert!(ok == Some(0), "{said} {}", t.log());
+    eventually("a management that knows it", || t.run("aa count") == "2\n");
+    assert!(t.is_new("aa", old) && !alive(old));
+    assert_eq!(t.run("conf t;bfd;aa 7"), "");
+    // One that dies before its successor has all is started again, like always, with the new
+    // program. That is no reason to go back.
+    let (old, n) = (t.pid("aa"), started());
+    let u = begin(&version(&t, "v2", "aa slow;bb"));
+    eventually("the successor", || started() > n);
+    std::thread::sleep(Duration::from_millis(200));
+    kill(old, libc::SIGKILL);
+    let (ok, said) = end(u);
+    assert!(ok == Some(0) && said.contains("\naa: its process has died") && said.contains("\nbb: replaced in "), "{said} {}", t.log());
+    eventually("aa", || t.run("aa count") == "1\n");
+    assert!(t.conf().contains(" aa 7\n"));
+    // One that has nobody before it any more, and does not work, is started again as well.
+    let v3 = version(&t, "v3", "aa;bb go");
+    let n = t.log().matches("the process of bb ended").count();
+    let (ok, said) = upgrade(&t, &v3, &[]);
+    assert!(ok == Some(1) && said.contains("bb: panic: it does not go on; the old process has ended"), "{said} {}", t.log());
+    assert_eq!(t.log().matches("the process of bb ended").count(), n + 1, "{}", t.log());
+    eventually("bb", || t.all_up() && t.run("bb count") == "1\n");
+    t.end();
+}
+
+/// What happens to the configuration in the moment when the management is another one.
+fn changes_during_an_upgrade() {
+    let t = Test::new("up-change", CONF);
+    let new = [version(&t, "v1", ""), version(&t, "v2", "")];
+    let file = || std::fs::read_to_string(t.dir.join("frr.conf")).unwrap();
+    let is_done = || {
+        let s = t.run("show upgrade");
+        s.contains(" runs now instead of ")
+    };
+    // What has been accepted is in the file as well.
+    for (i, new) in new.iter().cycle().take(4).enumerate() {
+        std::thread::scope(|s| {
+            for k in 0..4 {
+                let mut u = BufReader::new(UnixStream::connect(t.dir.join("v.sock")).unwrap());
+                s.spawn(move || {
+                    let mut say = |l: String| {
+                        let _ = u.get_mut().write_all(format!("{l}\n").as_bytes());
+                        let mut a = String::new();
+                        while u.read_line(&mut a).is_ok_and(|n| n > 0) && !a.contains('\0') {}
+                        a.contains('\0')
+                    };
+                    // Until the connection is lost.
+                    if say("conf t".into()) && say("bfd".into()) {
+                        let _ = (0..).find(|n| !say(format!("aa x{i}-{k}-{n}")));
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(150 + 40 * i as u64));
+            assert_eq!(upgrade(&t, new, &[]).0, Some(0), "{}", t.log());
+        });
+        assert!(is_done());
+        let conf = sorted(&t.conf());
+        eventually("saved", || sorted(&file()) == conf);
+    }
+    // `systemctl reload` meanwhile.
+    for (i, new) in new.iter().cycle().take(8).enumerate() {
+        assert_eq!(upgrade(&t, new, &["--begin"]).0, Some(0));
+        std::thread::sleep(Duration::from_millis(25 * i as u64));
+        std::fs::write(t.dir.join("frr.conf"), CONF.replace("aa 1", &format!("aa r{i}"))).unwrap();
+        kill(t.p.id() as i32, libc::SIGHUP);
+        eventually("reload", || t.conf().contains(&format!(" aa r{i}\n")));
+        eventually("the end", is_done);
+    }
     t.end();
 }
 
@@ -1402,17 +1923,21 @@ fn main() -> ExitCode {
     if args.iter().any(|a| ["-f", "--child", "--codes", "upgrade"].contains(&a.as_str())) {
         return program();
     }
-    let all: [(&str, fn()); 21] = [
+    let all: &[(&str, fn())] = &[
         ("processes_on_demand", processes_on_demand),
         ("protocols_die_alone", protocols_die_alone),
         ("configuration_goes_on_without_a_module", configuration_goes_on_without_a_module),
+        ("one_that_cannot_start", one_that_cannot_start),
         ("the_rib_restarts", the_rib_restarts),
         ("the_management_restarts", the_management_restarts),
+        ("the_management_restarts_alone", the_management_restarts_alone),
         ("the_main_process_is_killed", the_main_process_is_killed),
         ("a_check_changes_nothing", a_check_changes_nothing),
         ("a_file_is_applied", a_file_is_applied),
         ("northbound", northbound),
         ("telnet", telnet),
+        ("scripts", scripts),
+        ("at_a_terminal", at_a_terminal),
         ("terminal_monitor", terminal_monitor),
         ("snmp", snmp),
         ("signals", signals),
@@ -1424,9 +1949,13 @@ fn main() -> ExitCode {
         ("upgrade_that_fails", upgrade_that_fails),
         ("broken_main_process", upgrade_of_the_main_process_that_fails),
         ("vtysh_upgrade", upgrade_from_vtysh),
+        ("upgrade_after_crashes", upgrade_after_crashes),
+        ("half_way", upgrade_that_stops_half_way),
+        ("death_during_a_handover", death_during_a_handover),
+        ("changes_during_an_upgrade", changes_during_an_upgrade),
     ];
     let want: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
-    let run: Vec<_> = all.into_iter().filter(|t| want.is_empty() || want.iter().any(|w| t.0.contains(w.as_str()))).map(|(n, f)| (n, std::thread::Builder::new().name(n.into()).spawn(f).unwrap())).collect();
+    let run: Vec<_> = all.iter().copied().filter(|t| want.is_empty() || want.iter().any(|w| t.0.contains(w.as_str()))).map(|(n, f)| (n, std::thread::Builder::new().name(n.into()).spawn(f).unwrap())).collect();
     let results: Vec<_> = run.into_iter().map(|(n, h)| (n, h.join().is_ok())).collect();
     for (n, ok) in &results {
         println!("test {n} ... {}", if *ok { "ok" } else { "FAILED" });

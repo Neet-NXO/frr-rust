@@ -124,6 +124,20 @@ fn processes_die() {
         });
         assert_eq!(roles(), before);
     }
+    // Both go over to another program, one after the other: the other one notices nothing.
+    for i in [0, 1] {
+        let log = |i: usize| std::fs::read_to_string(p[i].dir.join("log")).unwrap();
+        let said = log(1 - i).len();
+        all("all processes are replaced", 0, &mut || {
+            let t = sh(&format!("{} upgrade --all -s {} -R {} 2>&1", env!("CARGO_BIN_EXE_frr"), p[i].path("vty"), p[i].path("run"))).unwrap();
+            println!("{t}");
+            assert!(t.contains("\nmlag: replaced in ") && t.contains("\npim: replaced in ") && !t.contains("restarted"), "{t}");
+            wait(7000);
+        });
+        together(&p);
+        assert_eq!(&log(1 - i)[said..], "");
+        assert_eq!(roles(), before);
+    }
     // Everything at once. The kernel goes on by itself for a while.
     for i in [0, 1] {
         all("the whole program is killed, and starts again", 0, &mut || {

@@ -10,7 +10,7 @@ use crate::proto::*;
 use crate::proto::northbound_server::{Northbound, NorthboundServer};
 use crate::schema;
 use crate::state;
-use crate::store::{Datastore, Session, Store};
+use crate::store::{first_number, Datastore, Session, Store};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -50,7 +50,7 @@ struct Service {
 /// Answer in the background.
 pub fn serve(l: std::net::TcpListener, store: Arc<Store>, version: &'static str) -> std::io::Result<()> {
     l.set_nonblocking(true)?;
-    let service = Service { session: store.new_session(), store, inner: Arc::default(), version };
+    let service = Service { session: store.new_session(), store, inner: Arc::new(Mutex::new(Inner { last: first_number(), ..Inner::default() })), version };
     let service = NorthboundServer::new(service).max_decoding_message_size(LIMIT).max_encoding_message_size(usize::MAX);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("grpc").enable_all().build()?;
     std::thread::Builder::new().name("grpc".into()).spawn(move || {
