@@ -77,6 +77,19 @@ pub fn retains() -> bool {
     RETAIN.load(Ordering::Acquire)
 }
 
+static GRACEFUL: AtomicBool = AtomicBool::new(false);
+
+/// For the host: what a previous run has left in the kernel stays until the protocols are
+/// complete again (`frr -g`).
+pub fn set_graceful(on: bool) {
+    GRACEFUL.store(on, Ordering::Release);
+}
+
+/// Packets are forwarded while the whole program restarts and until it is complete again.
+pub fn survives() -> bool {
+    retains() && GRACEFUL.load(Ordering::Acquire)
+}
+
 pub(crate) fn current_name() -> &'static str {
     CURRENT.try_with(|c| c.try_borrow().ok().and_then(|c| c.as_ref().map(|c| c.0.s.module))).ok().flatten().or(PROCESS.get().copied()).unwrap_or("frr")
 }
@@ -136,6 +149,11 @@ impl Context {
     /// the kernel may still have its state.
     pub fn restarted(&self) -> bool {
         self.0.s.restarted
+    }
+    /// Packets have been forwarded all the time while this module was away: it restarts
+    /// alone, or the RIB keeps the routes of the previous run ([`survives`]).
+    pub fn kept_forwarding(&self) -> bool {
+        self.restarted() || survives()
     }
     /// For the few things that must survive a restart, such as authentication
     /// sequence numbers. Exists.

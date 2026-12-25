@@ -20,6 +20,8 @@ pub(super) struct Mock {
     /// Hosts, tunnel endpoints and segments of EVPN.
     pub(super) evpn: Mutex<BTreeMap<String, String>>,
     pub(super) flows: Mutex<BTreeMap<u32, Vec<rib_api::FlowRule>>>,
+    /// The order in which rules and routes came.
+    pub(super) order: Mutex<Vec<String>>,
 }
 
 fn hops(g: &rib_api::NextHopGroup) -> String {
@@ -111,13 +113,19 @@ impl RibClient for Mock {
         Ok(())
     }
     fn set_flows(&self, vrf: VrfId, r: Vec<rib_api::FlowRule>) -> Result<(), RibClosed> {
+        self.order.lock().unwrap().push(format!("{} rules", r.len()));
         self.flows.lock().unwrap().insert(vrf.0, r);
+        Ok(())
+    }
+    fn flows_complete(&self) -> Result<(), RibClosed> {
+        self.order.lock().unwrap().push("complete".into());
         Ok(())
     }
     fn submit(&self, b: RouteBatch) -> Result<(), RibClosed> {
         let mut f = self.fib.lock().unwrap();
         for o in b.ops() {
             let k = (b.vrf.0, o.prefix.to_string());
+            self.order.lock().unwrap().push(format!("{}{}", if o.attrs.is_some() { "+" } else { "-" }, k.1));
             match o.attrs {
                 Some(a) => {
                     let a = &b.all_attrs()[a.index()];

@@ -12,9 +12,10 @@ Type=notify
 NotifyAccess=all
 # The main process ends the others in the right order.
 KillMode=mixed
-# Routes stay in the kernel while the program is replaced, and are taken over again.
-# -g is for protocols without a restart time of their own.
-ExecStart=/usr/sbin/frr -f /etc/frr/frr.conf -r -g 120
+# Routes and filters stay in the kernel while the program is replaced. The new one withdraws
+# the routes as soon as its own rules are complete. To keep them until the protocols have
+# recovered, add -g with the longest time in seconds.
+ExecStart=/usr/sbin/frr -f /etc/frr/frr.conf -r
 # A protocol that dies is started again by the main process.
 OOMPolicy=continue
 ExecReload=/bin/kill -HUP $MAINPID

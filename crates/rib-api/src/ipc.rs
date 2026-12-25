@@ -51,6 +51,7 @@ enum Request {
     HoldRoutes(Duration),
     Sweep,
     WillSweep(Option<Duration>),
+    FlowsComplete,
     SetProtodown(u32, bool),
     SetFlood(u32, IpAddr, bool),
     SetRemoteMac(u32, Mac, Option<IpAddr>, Option<RemoteMac>),
@@ -175,6 +176,9 @@ impl RibClient for Remote {
     }
     fn will_sweep(&self, limit: Option<Duration>) -> Result<(), RibClosed> {
         self.send(Request::WillSweep(limit))
+    }
+    fn flows_complete(&self) -> Result<(), RibClosed> {
+        self.send(Request::FlowsComplete)
     }
     fn set_protodown(&self, ifindex: u32, down: bool) -> Result<(), RibClosed> {
         self.send(Request::SetProtodown(ifindex, down))
@@ -326,6 +330,7 @@ fn carry_out(rib: &dyn RibClient, r: Request) -> Result<(), RibClosed> {
         Request::HoldRoutes(t) => rib.hold_routes(t),
         Request::Sweep => rib.sweep(),
         Request::WillSweep(t) => rib.will_sweep(t),
+        Request::FlowsComplete => rib.flows_complete(),
         Request::SetProtodown(i, d) => rib.set_protodown(i, d),
         Request::SetFlood(n, a, on) => rib.set_flood(n, a, on),
         Request::SetRemoteMac(n, m, i, r) => rib.set_remote_mac(n, m, i, r),
@@ -417,7 +422,7 @@ mod tests {
             Request::Track(VrfId(1), a("1.1.1.1"), 0), Request::Untrack(VrfId(1), a("::1"), 5), Request::Flush(None), Request::Flush(Some(VrfId(2))),
             Request::AllocateLabels(10), Request::ReserveLabels(16000, 8000), Request::ReleaseLabels(16, 1),
             Request::SetLabels(vec![(100, None), (101, Some(LabelAction::PopToVrf(VrfId(9)))), (102, Some(LabelAction::Forward(NextHopGroup::gateway(a("1.1.1.1")))))]),
-            Request::SetFec("1.1.1.1/32".parse().unwrap(), vec![fec]), Request::SetPolicy(1, a("1.1.1.1"), None), Request::HoldRoutes(Duration::from_millis(1500)), Request::Sweep, Request::WillSweep(None), Request::WillSweep(Some(Duration::from_secs(120))),
+            Request::SetFec("1.1.1.1/32".parse().unwrap(), vec![fec]), Request::SetPolicy(1, a("1.1.1.1"), None), Request::HoldRoutes(Duration::from_millis(1500)), Request::Sweep, Request::WillSweep(None), Request::FlowsComplete, Request::WillSweep(Some(Duration::from_secs(120))),
             Request::SetProtodown(1, true), Request::SetFlood(10, a("1.1.1.1"), false),
             Request::SetRemoteMac(1, [9; 6], Some(a("1.1.1.1")), Some(RemoteMac { dest: MacDest::Segment([7; 10]), flags: MacFlags { sticky: true, ..Default::default() }, seq: 4 })),
             Request::SetEsVteps([1; 10], vec![a("1.1.1.1"), a("::1")]), Request::SetEsDf([1; 10], false),

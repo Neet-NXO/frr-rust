@@ -13,7 +13,7 @@ frr（主进程：守护）
 主进程还持有所有监听套接字，因此某个子进程重启期间，发往它的连接会等待，不会被拒绝。
 
 ```
-frr -f /etc/frr/frr.conf        # 启动；-g 秒数：平滑重启；-r：退出时保留路由；-x 名称：不启动某模块
+frr -f /etc/frr/frr.conf        # 启动；-g 秒数：旧路由保留到协议恢复；-r：退出时保留路由和过滤器；-x 名称：不启动某模块
 vtysh                           # 交互式命令行，Tab 补全，? 帮助，支持缩写
 vtysh -c 'show ip route'
 vtysh -c 'show running-config | include bgp'
@@ -274,6 +274,12 @@ Subsystem netconf /usr/bin/vtysh --netconf
 | 内存耗尽 | 内核优先结束子进程，而不是主进程 |
 | 主进程被杀 | 子进程有序退出；systemd 重新启动 `frr`，它等旧的子进程都退出后才开始 |
 
-`tools/frr.service` 用 `-r -g 120` 启动：整个程序重启期间内核继续转发，协议恢复后再接管路由。
+`tools/frr.service` 用 `-r` 启动：程序退出后内核里的路由和过滤器都留着，由下一次启动替换。顺序是先规则后路由：
+
+1. 管理进程先把全部配置交给 zebra，再调用 `Instance::loaded`。zebra 等 nftables 确认过滤器和策略路由都已写入才返回，其他协议此时才得到配置。
+2. zebra 写入静态路由，随即撤销上一次运行留下的路由。
+3. BGP 收齐 Flowspec（End-of-RIB）后调用 `RibClient::flows_complete`，zebra 整表替换旧的 Flowspec 过滤器，之后才写入 BGP 的路由。
+
+`-g 秒数` 改为保留旧路由，直到各协议恢复完成，见根目录 README 的“服务重启”。子进程单独重启时路由总是保留。
 
 启动和停止由配置决定，见[按需启动协议进程](#按需启动协议进程)。模块通过 `Module::demand` 说明哪些语句需要它；没有实现它的模块一直运行。

@@ -1446,7 +1446,8 @@ impl Engine {
             let held = self.holding(i) || self.insts[i].adv_until.is_some();
             for f in FAMILIES {
                 let Some(t) = self.insts[i].tabs[f as usize].as_ref() else { continue };
-                if held && t.groups.iter().any(|g| g.pending()) {
+                // The rules themselves are not held, or two that start would wait for each other.
+                if (held || !self.gate.open && !f.flowspec()) && t.groups.iter().any(|g| g.pending()) {
                     continue;
                 }
                 if t.groups.iter().any(|g| g.pending()) || !t.reap.is_empty() {

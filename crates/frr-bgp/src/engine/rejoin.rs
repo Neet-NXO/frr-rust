@@ -97,11 +97,8 @@ impl Engine {
         for a in self.srv6.sids.values() {
             let _ = r.set_sid(a.addr, Some(a.action()));
         }
-        self.resend_routes();
+        self.gate_rejoin(&*r);
         self.resend_evpn(&*r);
-        for x in self.insts.iter().filter(|x| !x.flows.1.is_empty()) {
-            let _ = r.set_flows(x.flows.0, x.flows.1.clone());
-        }
         self.mark();
     }
 
@@ -136,7 +133,7 @@ impl Engine {
     }
 
     /// All routes in the order of the tables.
-    fn resend_routes(&mut self) {
+    pub(super) fn resend_routes(&mut self) {
         let Some(tx) = &self.fib_tx else { return };
         for x in &self.insts {
             for (f, tab) in FAMILIES.into_iter().zip(&x.tabs) {
@@ -264,7 +261,7 @@ impl Engine {
     /// Drop the routes of the process before this one, once all neighbours have
     /// sent theirs or after `bgp graceful-restart rib-stale-time`.
     pub(super) fn left_tick(&mut self) {
-        if self.left.gone || self.insts.is_empty() {
+        if self.left.gone || self.insts.is_empty() || !self.gate.open {
             return;
         }
         let stale = self.insts.iter().map(|x| x.conf.gr_rib_stale).max().unwrap_or(0);

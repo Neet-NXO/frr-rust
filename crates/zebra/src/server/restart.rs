@@ -1,10 +1,14 @@
-//! What a previous run has left in the kernel stays until the protocols it is from are
-//! complete again. Those that know when they are say so ([`RibClient::will_sweep`]).
+//! What a previous run has left in the kernel goes as soon as the rules of this one are
+//! complete and what is configured has been written. With [`Options::graceful`] it stays
+//! until the protocols it is from are complete again. Those that know when they are say so
+//! ([`RibClient::will_sweep`]).
 
 use super::*;
 
 /// For the last pieces of the configuration and for next hops to be resolved.
 const SETTLE: Duration = Duration::from_secs(2);
+/// For static routes, so that they take the place of the old ones without a gap.
+const WRITE: Duration = Duration::from_secs(5);
 
 pub(super) struct Restart {
     since: Instant,
@@ -13,8 +17,6 @@ pub(super) struct Restart {
     /// Protocols that will say when they are complete, and how long to wait for it.
     limits: BTreeMap<Proto, Option<Duration>>,
     done: BTreeSet<Proto>,
-    /// When the configuration has been read.
-    read: Option<Instant>,
 }
 
 impl Restart {
@@ -42,23 +44,22 @@ impl Server {
         let _ = self.ctl.dump(libc::RTM_GETROUTE, &[nl::AF_MPLS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], |_| {}, |m| {
             left.extend(net::parse_label_route(m.body).filter(|l| rib::is_our_rtprot(l.1)).map(|l| (l.1, false)));
         });
-        let mut bgp = self.filters.keep_old().iter().any(|t| !t.ends_with("frr_pbr"));
+        // Policy routing is all in the configuration. The others need BGP.
+        let old = self.filters.keep_old(&[filter::EVPN[0], filter::EVPN[1], filter::FLOWS]);
+        if old.contains(&filter::FLOWS) {
+            self.keep_old_flows();
+        }
+        let mut bgp = !old.is_empty();
         let _ = net::dump_neighbors(&mut self.ctl, true, |n| bgp |= n.flags & nl::NTF_EXT_LEARNED != 0);
         if bgp {
             left.insert((rib::rtprot(Proto::Bgp), false));
         }
-        self.restart = Some(Restart { since: now(), left, limits: BTreeMap::new(), done: BTreeSet::new(), read: None });
+        self.restart = Some(Restart { since: now(), left, limits: BTreeMap::new(), done: BTreeSet::new() });
     }
 
     pub(super) fn left_behind(&mut self, routes: BTreeSet<(u8, bool)>) {
         if let Some(r) = &mut self.restart {
             r.left.extend(routes);
-        }
-    }
-
-    pub(super) fn config_read(&mut self) {
-        if let Some(r) = &mut self.restart {
-            r.read.get_or_insert_with(now);
         }
     }
 
@@ -78,9 +79,22 @@ impl Server {
     /// When to remove what is left, as far as is known now.
     pub(super) fn restart_timer(&mut self) {
         let Some(r) = &self.restart else { return };
+        if self.opt.graceful.is_zero() {
+            let Some(open) = self.rules.open else { return self.sweep_at = None };
+            let busy = self.net_dirty || self.in_flight > 0 || !self.rib.is_idle();
+            let end = open + WRITE;
+            self.sweep_at = Some(if busy && end > now() { end } else { now() });
+            if self.sweep_at <= Some(now()) {
+                if !r.left.is_empty() {
+                    crate::log!("removing the routes of the previous run");
+                }
+                self.restart = None;
+            }
+            return;
+        }
         let waiting = r.waiting();
         let longest = r.since + self.opt.graceful;
-        let mut end = r.read.map_or(longest, |t| t + SETTLE);
+        let mut end = self.rules.loaded.map_or(longest, |t| t + SETTLE);
         for p in &waiting {
             end = end.max(r.limits.get(p).copied().flatten().map_or(longest, |l| r.since + l));
         }

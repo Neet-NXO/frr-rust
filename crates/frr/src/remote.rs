@@ -34,7 +34,7 @@ pub enum Op {
     Snmp,
     /// The latest log messages.
     Recent,
-    /// The module has all its configuration.
+    /// The module has all its configuration; with a byte that is 1, so have the others.
     Ready,
     /// End the process, to be started again.
     Restart,
@@ -241,6 +241,10 @@ impl Remote {
 impl Instance for Remote {
     fn configure(&self, lines: &[ConfigLine]) -> Vec<Result<(), CmdError>> {
         self.configure_all(lines).map_or(vec![Err(CmdError::Unknown); lines.len()], |r| r.0)
+    }
+
+    fn loaded(&self, all: bool) {
+        let _ = self.ask(Op::Ready, &[all as u8]);
     }
 
     fn running_config(&self) -> String {

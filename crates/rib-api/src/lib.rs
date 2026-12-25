@@ -950,6 +950,13 @@ pub trait RibClient: Send + Sync {
         Ok(())
     }
 
+    /// The rules given with `set_flows` are complete: they replace those that an earlier
+    /// run of this protocol or of the whole program has left. To be called once after each
+    /// start of this protocol or of the RIB, before the first routes.
+    fn flows_complete(&self) -> Result<(), RibClosed> {
+        Ok(())
+    }
+
     /// Hold an interface down (`protodown`), as VRRP does with its virtual ones.
     ///
     /// Unlike the rest, this stays when the client or the RIB ends, until it is

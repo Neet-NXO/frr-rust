@@ -1972,6 +1972,27 @@ impl Rib {
 
     // ---- kernel ----
 
+    /// Are there routes in these VRFs that the kernel does not have yet?
+    pub fn queued_in(&self, vrfs: impl IntoIterator<Item = u32>) -> bool {
+        vrfs.into_iter().any(|v| self.vrfs.get(&v).is_some_and(|v| v.queued() > 0))
+    }
+
+    /// Like `next_batch`, but only for these VRFs.
+    pub fn next_batch_in(&mut self, vrfs: impl IntoIterator<Item = u32>) -> Option<Batch> {
+        let core = &mut self.core;
+        for v in vrfs {
+            let Some(v) = self.vrfs.get_mut(&v) else { continue };
+            while core.sealed.is_empty() {
+                let Some(p) = v.pop() else { break };
+                core.encode(v, p);
+            }
+        }
+        if core.sealed.is_empty() {
+            core.seal();
+        }
+        core.sealed.pop_front()
+    }
+
     /// The next batch for the kernel, if there is anything to write.
     pub fn next_batch(&mut self) -> Option<Batch> {
         if let Some(b) = self.core.sealed.pop_front() {
