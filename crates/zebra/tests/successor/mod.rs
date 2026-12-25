@@ -370,6 +370,8 @@ fn routes_in_motion() {
                     c.submit(b).unwrap();
                 }
                 n += 1;
+                // Where time is simulated, it passes only for those who wait.
+                std::thread::sleep(Duration::from_millis(1));
             }
         });
         for _ in 0..4 {
