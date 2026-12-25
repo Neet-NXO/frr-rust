@@ -156,9 +156,8 @@ fn large_network() {
     new.go(now);
     new.tick(now);
     println!("{} routers: {} bytes, export {exported:?}, adopt {adopted:?}, go {:?}", N * N, bytes.len(), time.elapsed());
-    // Its acknowledgements are due as before, and there is nothing else.
+    // Nothing is new for the RIB.
     new.tick(now + 1000);
-    e.tick(now + 1000);
     assert_eq!(new.out.iter().filter(|o| !matches!(o, Out::Send { .. })).collect::<Vec<_>>(), Vec::<&Out>::new());
 }
 
