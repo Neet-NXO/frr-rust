@@ -126,6 +126,21 @@ fn restart_keeps_labels() {
     assert_eq!((net.nodes[1].labels.keys().collect::<Vec<_>>(), net.trace(0, 16004)), (before.keys().collect(), "2 3 4 ip".to_string()));
 }
 
+/// Neighbors that are there already get opaque LSAs as soon as we have some.
+#[test]
+fn opaque_later() {
+    let mut net = row(|i| (String::new(), segments(i)));
+    let c = net.nodes[1].conf.clone();
+    net.configure(1, &c.replace(" capability opaque\n", ""));
+    net.run(60_000);
+    let seen = |net: &Net, i: usize| net.nodes[i].e.areas[&0].db.0.keys().filter(|k| k.kind == 10 && k.adv == 0x0a000002).count();
+    assert!(seen(&net, 0) == 0 && seen(&net, 1) == 0 && net.state(1).iter().all(|n| n.1 == ospf::engine::NbrState::Full));
+    net.configure(1, &c);
+    net.run(20_000);
+    assert!(seen(&net, 0) > 0 && seen(&net, 3) > 0);
+    net.check_sync();
+}
+
 #[test]
 fn traffic_engineering() {
     let params = " link-params\n  metric 77\n  max-bw 1.25e+09\n  delay 100 min 90 max 110\n  affinity red\n  affinity-mode standard\n exit-link-params\n";

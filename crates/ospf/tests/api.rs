@@ -156,6 +156,23 @@ fn nonsense() {
     }
 }
 
+/// Another process gets the connections, unless a client is just coming.
+fn take_over(l: &mut Listener) {
+    let (mut out, input) = module_api::handover::pair(1).unwrap();
+    if l.export(&mut out).is_err() {
+        return;
+    }
+    out.finish().unwrap();
+    let (mut input, mut new) = (input().unwrap(), None);
+    while let Some(r) = input.next().unwrap() {
+        match &mut new {
+            None => new = Some(Listener::adopt(r).unwrap()),
+            Some(n) => n.adopt_client(r).unwrap(),
+        }
+    }
+    *l = new.unwrap();
+}
+
 /// Real connections, to an engine whose time does not go on.
 #[test]
 fn connections() {
@@ -182,6 +199,9 @@ fn connections() {
     });
     let (tx, rx) = channel();
     loop {
+        if net.replacing {
+            take_over(&mut l);
+        }
         let mut fds = vec![];
         l.fds(&mut fds);
         let mut p: Vec<_> = fds.iter().map(|fd| sys::watch(fd, false)).collect();
@@ -214,6 +234,6 @@ fn connections() {
                 }
             }
         }
-        assert!(l.send().is_empty());
+        assert!(l.send(net.now).is_empty());
     }
 }

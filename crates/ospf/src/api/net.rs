@@ -2,69 +2,96 @@
 //! client for other programs.
 
 use super::*;
+use igp::timer::Ms;
+use module_api::handover::{self, Record};
+use rustix::io::Errno;
+use rustix::net::{RecvFlags, SendFlags};
 use socket2::{Domain, Socket, Type};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, RawFd};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
 /// A client that does not read loses its connection when this much waits for it.
 const MAX_WAITING: usize = 64 << 20;
 
+/// How often to try again when a client reads slowly. Longer if it does not read at all.
+const RETRY: Ms = 5;
+const RETRY_MAX: Ms = 500;
+
+/// One direction of a connection, with what does not fit into it yet.
 struct Writer {
-    tx: Sender<Vec<u8>>,
-    waiting: Arc<AtomicUsize>,
+    sock: TcpStream,
+    waiting: VecDeque<u8>,
 }
 
 impl Writer {
-    /// Ends when dropped, or with the connection.
-    fn new(mut s: TcpStream) -> io::Result<Writer> {
-        let (tx, rx) = channel::<Vec<u8>>();
-        let waiting = Arc::new(AtomicUsize::new(0));
-        let left = waiting.clone();
-        s.set_nodelay(true)?;
-        std::thread::Builder::new().name("ospf-api".into()).spawn(move || {
-            for m in rx {
-                if s.write_all(&m).is_err() {
-                    // The reader notices.
-                    left.store(MAX_WAITING, Ordering::Relaxed);
-                    break;
-                }
-                left.fetch_sub(m.len(), Ordering::Relaxed);
-            }
-        })?;
-        Ok(Writer { tx, waiting })
+    fn new(sock: TcpStream) -> io::Result<Writer> {
+        sock.set_nodelay(true)?;
+        // The whole database at once.
+        let _ = socket2::SockRef::from(&sock).set_send_buffer_size(4 << 20);
+        Ok(Writer { sock, waiting: VecDeque::new() })
     }
 
-    fn send(&self, m: Vec<u8>) -> bool {
-        self.waiting.fetch_add(m.len(), Ordering::Relaxed) + m.len() < MAX_WAITING && self.tx.send(m).is_ok()
+    /// Returns whether something has been sent. An error if the client has gone, or does not read.
+    fn write(&mut self) -> io::Result<bool> {
+        let before = self.waiting.len();
+        while !self.waiting.is_empty() {
+            match rustix::net::send(&self.sock, self.waiting.as_slices().0, SendFlags::DONTWAIT | SendFlags::NOSIGNAL) {
+                Ok(n) => drop(self.waiting.drain(..n)),
+                Err(Errno::INTR) => {}
+                Err(Errno::AGAIN) if self.waiting.len() < MAX_WAITING => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(self.waiting.len() < before)
     }
 }
 
 struct Conn {
-    sock: TcpStream,
-    buf: Vec<u8>,
+    /// Requests come here too.
     answers: Writer,
+    buf: Vec<u8>,
     news: Writer,
 }
 
-impl Drop for Conn {
-    fn drop(&mut self) {
-        let _ = self.sock.shutdown(Shutdown::Both);
-    }
-}
-
 /// Both connections of a new client.
-pub struct Pair(TcpStream, TcpStream);
+pub struct Pair {
+    sock: TcpStream,
+    news: TcpStream,
+    _opening: Arc<()>,
+}
 
 pub struct Listener {
     listener: TcpListener,
     conns: BTreeMap<u32, Conn>,
     last: u32,
     pub server: Server,
+    /// When to try again to send, and how long that was put off.
+    retry: Option<(Ms, Ms)>,
+    /// Shared with clients that we are just connecting back to.
+    opening: Arc<()>,
+}
+
+/// For another process ([`crate::handover`]), with the socket.
+#[derive(Serialize, Deserialize)]
+struct Head<S> {
+    last: u32,
+    server: S,
+}
+
+/// With both sockets.
+#[derive(Serialize, Deserialize)]
+struct Handed {
+    id: u32,
+    /// Part of a request.
+    #[serde(with = "handover::bytes")]
+    buf: Vec<u8>,
+    #[serde(with = "handover::bytes")]
+    answers: Vec<u8>,
+    #[serde(with = "handover::bytes")]
+    news: Vec<u8>,
 }
 
 /// What a client did.
@@ -77,7 +104,38 @@ impl Listener {
     pub fn new(at: SocketAddr) -> io::Result<Listener> {
         let listener = TcpListener::bind(at)?;
         listener.set_nonblocking(true)?;
-        Ok(Listener { listener, conns: BTreeMap::new(), last: 0, server: Server::default() })
+        Ok(Listener::with(listener, 0, Server::default()))
+    }
+
+    fn with(listener: TcpListener, last: u32, server: Server) -> Listener {
+        Listener { listener, conns: BTreeMap::new(), last, server, retry: None, opening: Arc::default() }
+    }
+
+    /// Everything, for another process.
+    pub fn export(&self, to: &mut handover::Out) -> io::Result<()> {
+        if Arc::strong_count(&self.opening) > 1 {
+            return Err(io::Error::other("a client of the OSPF API is just connecting"));
+        }
+        to.put_with("api", &Head { last: self.last, server: &self.server }, &[self.listener.as_fd()])?;
+        for (id, c) in &self.conns {
+            let left = |w: &Writer| w.waiting.iter().copied().collect();
+            let h = Handed { id: *id, buf: c.buf.clone(), answers: left(&c.answers), news: left(&c.news) };
+            to.put_with("api client", &h, &[c.answers.sock.as_fd(), c.news.sock.as_fd()])?;
+        }
+        Ok(())
+    }
+
+    pub fn adopt(mut r: Record) -> io::Result<Listener> {
+        let h: Head<Server> = r.get()?;
+        Ok(Listener { retry: Some((0, RETRY)), ..Listener::with(r.fd()?.into(), h.last, h.server) })
+    }
+
+    pub fn adopt_client(&mut self, r: Record) -> io::Result<()> {
+        let h: Handed = r.get()?;
+        let [sock, news] = <[_; 2]>::try_from(r.fds).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        let w = |s: OwnedFd, b: Vec<u8>| Writer { sock: s.into(), waiting: b.into() };
+        self.conns.insert(h.id, Conn { answers: w(sock, h.answers), buf: h.buf, news: w(news, h.news) });
+        Ok(())
     }
 
     pub fn address(&self) -> io::Result<SocketAddr> {
@@ -86,7 +144,7 @@ impl Listener {
 
     pub fn fds(&self, out: &mut Vec<RawFd>) {
         out.push(self.listener.as_raw_fd());
-        out.extend(self.conns.values().map(|c| c.sock.as_raw_fd()));
+        out.extend(self.conns.values().map(|c| c.answers.sock.as_raw_fd()));
     }
 
     pub fn is_listener(&self, fd: RawFd) -> bool {
@@ -97,20 +155,19 @@ impl Listener {
     pub fn accept(&self, done: impl FnOnce(Pair) + Send + 'static) {
         let Ok((sock, peer)) = self.listener.accept() else { return };
         let Some(port) = peer.port().checked_add(1) else { return };
+        let opening = self.opening.clone();
         let _ = std::thread::Builder::new().name("ospf-api".into()).spawn(move || {
             let back = SocketAddr::new(peer.ip(), port);
             match TcpStream::connect_timeout(&back, Duration::from_secs(5)) {
-                Ok(news) => done(Pair(sock, news)),
+                Ok(news) => done(Pair { sock, news, _opening: opening }),
                 Err(e) => module_api::warn!("OSPF API: connecting to {back}: {e}"),
             }
         });
     }
 
     /// Both connections are there: a new client.
-    pub fn open(&mut self, Pair(sock, news): Pair) -> io::Result<()> {
-        // Shared with the writer, which wants to block: reads ask not to, one by one.
-        sock.set_nonblocking(false)?;
-        let c = Conn { buf: vec![], answers: Writer::new(sock.try_clone()?)?, news: Writer::new(news)?, sock };
+    pub fn open(&mut self, Pair { sock, news, .. }: Pair) -> io::Result<()> {
+        let c = Conn { answers: Writer::new(sock)?, buf: vec![], news: Writer::new(news)? };
         self.last += 1;
         self.conns.insert(self.last, c);
         self.server.open(self.last);
@@ -119,10 +176,10 @@ impl Listener {
 
     /// Read what has come on this socket. None: it is not one of ours.
     pub fn read(&mut self, fd: RawFd) -> Option<(u32, Vec<Did>)> {
-        let (id, c) = self.conns.iter_mut().find(|(_, c)| c.sock.as_raw_fd() == fd)?;
+        let (id, c) = self.conns.iter_mut().find(|(_, c)| c.answers.sock.as_raw_fd() == fd)?;
         let mut b = [0; 16384];
-        let n = match rustix::net::recv(&c.sock, &mut b[..], rustix::net::RecvFlags::DONTWAIT) {
-            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => return Some((*id, vec![])),
+        let n = match rustix::net::recv(&c.answers.sock, &mut b[..], RecvFlags::DONTWAIT) {
+            Err(Errno::AGAIN | Errno::INTR) => return Some((*id, vec![])),
             Err(_) => 0,
             Ok((n, _)) => n,
         };
@@ -155,15 +212,34 @@ impl Listener {
     }
 
     /// Send what the server has to say. Returns clients that do not listen.
-    pub fn send(&mut self) -> Vec<u32> {
-        let mut bad = vec![];
+    pub fn send(&mut self, now: Ms) -> Vec<u32> {
+        let again = self.retry.filter(|r| r.0 <= now);
+        if self.server.out.is_empty() && again.is_none() {
+            return vec![];
+        }
         for m in std::mem::take(&mut self.server.out) {
-            let Some(c) = self.conns.get(&m.client) else { continue };
-            if !(if m.answer { &c.answers } else { &c.news }).send(m.msg) && !bad.contains(&m.client) {
-                bad.push(m.client);
+            let Some(c) = self.conns.get_mut(&m.client) else { continue };
+            (if m.answer { &mut c.answers } else { &mut c.news }).waiting.extend(m.msg);
+        }
+        let (mut bad, mut some, mut left) = (vec![], false, false);
+        for (id, c) in &mut self.conns {
+            for w in [&mut c.answers, &mut c.news] {
+                match w.write() {
+                    Ok(sent) => some |= sent,
+                    Err(_) if bad.last() == Some(id) => {}
+                    Err(_) => bad.push(*id),
+                }
+                left |= !w.waiting.is_empty();
             }
         }
+        let wait = again.filter(|_| !some).map_or(RETRY, |r| (r.1 * 2).min(RETRY_MAX));
+        self.retry = left.then_some((now + wait, wait));
         bad
+    }
+
+    /// When to call [`Listener::send`] again.
+    pub fn deadline(&self) -> Option<Ms> {
+        self.retry.map(|r| r.0)
     }
 }
 

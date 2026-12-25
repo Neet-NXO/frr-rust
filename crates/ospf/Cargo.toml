@@ -19,5 +19,10 @@ ted-api = { path = "../ted-api" }
 ldp-api = { path = "../ldp-api" }
 filter = { path = "../filter" }
 module-api = { path = "../module-api" }
+serde = { version = "1", features = ["derive"] }
 socket2 = "0.6"
 serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+bfd = { path = "../bfd" }
+testnet = { path = "../testnet" }
