@@ -195,6 +195,9 @@ fn nobody_notices() {
         // A goodbye is still one.
         hosts[1].conf(&format!("no router {proto} A"));
         eventually("no routes", 5, || !has(&row.a, "10.0.0.3") && !has(&row.b, "10.0.0.1"));
+        // And this process can begin once more.
+        hosts[1].conf(&conf(proto, 2, "", ""));
+        eventually("routes again", 30, || has(&row.a, "10.0.0.3") && has(&row.b, "10.0.0.1"));
     }
 }
 
@@ -299,6 +302,39 @@ fn routes_from_elsewhere() {
     hosts[1].replace(&Isis);
     pause(1000);
     assert_eq!(db().matches("172.21.0.0/16").count(), 2, "{}", db());
+}
+
+/// An area in a VRF beside another one.
+#[test]
+fn in_a_vrf() {
+    if !available() || !can(Feature::Vrf) {
+        return;
+    }
+    let row = row();
+    row.b.ip("link add RED type vrf table 10");
+    row.b.ip("link set RED up");
+    row.b.ip("link set eth1 master RED");
+    let hosts = [(&row.a, "A", "A"), (&row.b, "A", "B vrf RED"), (&row.c, "B", "B")].map(|(n, eth0, second)| {
+        let i = if eth0 == "B" { 3 } else { 1 + (second != "A") as usize };
+        let each = |n: &str, area: &str| format!("interface {n}\n ip router isis {area}\n isis hello-interval 1\n isis hello-multiplier 3\nexit\n");
+        let area = |a: &str| format!("router isis {a}\n net 49.0001.0000.0000.000{i}.00\nexit\n");
+        let own = if eth0 == second { String::new() } else { area(second) };
+        Host::start(n, MODULES, &format!("{}{}{}{}{own}", each("lo", eth0), each("eth0", eth0), each("eth1", &second[..1]), area(eth0)))
+    });
+    eventually("routes", 40, || has(&row.b, "10.0.0.1") && has(&row.b, "10.0.0.3 table 10") && has(&row.c, "10.0.2.0/24"));
+    pause(12_000);
+    let all = |h: &Host| [h.show("show isis vrf all neighbor"), h.show("show isis vrf all summary json"), h.show("show isis vrf all database")].map(|s| s.lines().filter(|l| l.contains("vm") || l.contains("Area") || l.contains("vrf")).map(|l| l.split_whitespace().filter(|w| !w.parse::<u32>().is_ok()).collect::<Vec<_>>().join(" ") + "\n").collect::<String>());
+    let before = hosts.each_ref().map(all);
+    assert_eq!((before[1][0].matches(" Up ").count(), before[1][1].contains("RED")), (4, true));
+    let monitors = [&row.a, &row.b, &row.c].map(Monitor::start);
+    for h in [&hosts[1], &hosts[0], &hosts[2], &hosts[1]] {
+        h.replace(&Isis);
+        pause(4000);
+        assert_eq!(hosts.each_ref().map(all), before);
+    }
+    monitors.iter().for_each(|m| assert_eq!(m.seen(), ""));
+    hosts[1].conf("no router isis B vrf RED");
+    eventually("no route", 5, || !has(&row.b, "10.0.0.3 table 10") && has(&row.b, "10.0.0.1"));
 }
 
 /// LDP as others see it.

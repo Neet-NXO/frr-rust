@@ -137,7 +137,7 @@ fn looks(e: &mut Engine) -> Vec<String> {
     out
 }
 
-fn assert_same(a: &[u8], b: &[u8]) {
+pub fn assert_same(a: &[u8], b: &[u8]) {
     if a != b {
         let at = a.iter().zip(b).take_while(|(a, b)| a == b).count();
         let part = |v: &[u8]| String::from_utf8_lossy(&v[at.saturating_sub(200)..(at + 100).min(v.len())]).into_owned();

@@ -14,6 +14,8 @@ mod lfa_frr;
 mod snmp;
 
 use common::*;
+use isis::engine::Out;
+use isis::tlv::*;
 use rib_api::Proto;
 use std::collections::BTreeMap;
 
@@ -115,6 +117,49 @@ fn something_else_has_changed() {
     new.tick(now + 1000);
     assert_eq!(seq(&new), before + 1);
     assert_eq!(new.lv(2).ext.len(), 0);
+}
+
+/// Behind r3 is a square of other routers, with 8 networks each.
+#[test]
+fn large_network() {
+    const N: u32 = if cfg!(debug_assertions) { 20 } else { 50 };
+    let mut net = lan();
+    let (mut now, mac) = (net.now, net.nodes[2].links[&2].mac[..].try_into().unwrap());
+    let e = &mut net.nodes[0].e;
+    let r3 = [0, 0, 0, 0, 0, 3, 0, 0];
+    let id = |i: u32| [0, 1, 0, 0, (i >> 8) as u8, i as u8, 0, 0];
+    let is = |to: &[LspId]| [vec![T_IS, 11 * to.len() as u8], to.iter().flat_map(|t| [&t[..7], &[0, 0, 10, 0]].concat()).collect()].concat();
+    let square = (0..N * N).map(|i| {
+        let (x, y) = (i % N, i / N);
+        let to = [(x > 0).then(|| id(i - 1)), (x < N - 1).then(|| id(i + 1)), (y > 0).then(|| id(i - N)), (y < N - 1).then(|| id(i + N)), (i == 0).then_some(r3)];
+        let nets = (i * 8..i * 8 + 8).flat_map(|i| [T_IP, 8, 0, 0, 0, 1, 24, 20, (i >> 8) as u8, i as u8]);
+        let to = is(&to.into_iter().flatten().collect::<Vec<_>>());
+        (id(i), 1, [T_PROTO, 1, NLPID4].into_iter().chain(to).chain(nets).collect())
+    });
+    let x = e.lv(2).db[&r3].view();
+    let all: Vec<(LspId, u32, Vec<u8>)> = [(r3, x.seq() + 1, [&x.0[LSP_HDR..], &is(&[id(0)])].concat())].into_iter().chain(square).collect();
+    e.now = now;
+    all.iter().for_each(|(id, seq, tlvs)| e.rx(2, mac, &build_lsp(2, id, *seq, 1200, 3, tlvs, &Password::None)));
+    for _ in 0..100 {
+        now += 100;
+        e.tick(now);
+    }
+    e.out.clear();
+    assert!(e.installed.len() > 8 * N as usize * N as usize);
+    let time = std::time::Instant::now();
+    let bytes = export(e);
+    let exported = time.elapsed();
+    let mut new = adopt(e, &bytes, now).unwrap();
+    let adopted = time.elapsed() - exported;
+    assert_same(&bytes, &export(&new));
+    let time = std::time::Instant::now();
+    new.go(now);
+    new.tick(now);
+    println!("{} routers: {} bytes, export {exported:?}, adopt {adopted:?}, go {:?}", N * N, bytes.len(), time.elapsed());
+    // Its acknowledgements are due as before, and there is nothing else.
+    new.tick(now + 1000);
+    e.tick(now + 1000);
+    assert_eq!(new.out.iter().filter(|o| !matches!(o, Out::Send { .. })).collect::<Vec<_>>(), Vec::<&Out>::new());
 }
 
 fn swap(bytes: &[u8], a: &str, b: &str) -> Vec<u8> {
