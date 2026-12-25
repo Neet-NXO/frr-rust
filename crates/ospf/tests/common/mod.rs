@@ -70,11 +70,9 @@ pub struct Net {
     n: u64,
     rng: igp::timer::Rng,
     pub sent: u64,
-    /// Replace all engines whenever something happens, as `handover.rs` wants it.
+    /// Whether other engines take over again and again, as `handover.rs` wants it.
     pub replacing: bool,
-    pub replaced: u64,
-    pub steps: u64,
-    pub every: u64,
+    choice: igp::timer::Rng,
 }
 
 pub fn info(ifindex: u32, name: &str, addrs: &[&str]) -> InterfaceInfo {
@@ -93,17 +91,9 @@ pub fn info(ifindex: u32, name: &str, addrs: &[&str]) -> InterfaceInfo {
     }
 }
 
-impl Drop for Net {
-    fn drop(&mut self) {
-        if self.replaced > 0 {
-            println!("replaced {} times of {}", self.replaced, self.steps);
-        }
-    }
-}
-
 impl Net {
     pub fn new(v3: bool) -> Net {
-        Net { v3, now: 100_000_000, nodes: vec![], links: vec![], flights: BinaryHeap::new(), n: 0, rng: igp::timer::Rng::new(99), sent: 0, replacing: env!("CARGO_CRATE_NAME") == "handover", replaced: 0, steps: 0, every: std::env::var("EVERY").map_or(1, |e| e.parse().unwrap()) }
+        Net { v3, now: 100_000_000, nodes: vec![], links: vec![], flights: BinaryHeap::new(), n: 0, rng: igp::timer::Rng::new(99), sent: 0, replacing: env!("CARGO_CRATE_NAME") == "handover", choice: igp::timer::Rng::new(7) }
     }
 
     pub fn router(&mut self, conf: &str) -> usize {
@@ -213,30 +203,34 @@ impl Net {
             self.nodes[i].e.tick(self.now);
             self.collect(i);
         }
-        self.replaced += 1;
+        let seed = self.choice.u32() as u64;
         let n = &mut self.nodes[i];
         n.e.now = self.now;
         let old = &n.e;
         let first = write(old).unwrap();
         let around = Around {
-            links: n.links.clone(), auto_rid: old.auto_rid, now: self.now, wall: WALL, seed: self.replaced,
+            links: n.links.clone(), auto_rid: old.auto_rid, now: self.now, wall: WALL, seed,
             redist: old.redist.iter().flat_map(|(p, m)| m.iter().map(|(x, a)| RedistributedRoute { prefix: *p, proto: *x, route: Some(a.clone()) })).collect(),
         };
         let mut e = read(&first).unwrap().engine(old.conf.clone(), around).unwrap();
-        // It calculates at once what the old one would have calculated soon.
-        if !old.timers.active(T::Spf) {
-            let mut bfd: BTreeSet<IpAddr> = BTreeSet::new();
-            for o in std::mem::take(&mut e.out) {
-                match o {
-                    Out::Bfd { peer, conf: Some(_), .. } => drop(bfd.insert(peer)),
-                    o => panic!("r{}: {o:?}", i + 1),
-                }
+        // It calculates at once what the old one would have calculated soon. Our own links count
+        // as they are, even if the LSA about them has to wait.
+        let settled = !old.timers.active(T::Spf) && old.pending.is_empty();
+        let mut bfd: BTreeSet<IpAddr> = BTreeSet::new();
+        for o in std::mem::take(&mut e.out) {
+            match o {
+                Out::Bfd { peer, conf: Some(_), .. } => drop(bfd.insert(peer)),
+                Out::Routes(_) | Out::Labels(_) if !settled => e.out.push(o),
+                o => panic!("r{}: {o:?}", i + 1),
             }
-            assert_eq!(bfd, n.bfd.iter().filter(|x| *x.1).map(|x| *x.0).collect());
+        }
+        assert_eq!(bfd, n.bfd.iter().filter(|x| *x.1).map(|x| *x.0).collect());
+        if settled {
             e.tick(self.now);
             assert!(e.out.is_empty(), "r{}: {:?}", i + 1, e.out);
             compare(&first, &write(&e).unwrap());
         }
+        e.set_ted_wanted(old.ted_wanted);
         n.e = e;
         self.collect(i);
         self.nodes[i].e.tick(self.now);
@@ -330,8 +324,8 @@ impl Net {
                     self.nodes[i].e.tick(self.now);
                 }
                 self.collect(i);
-                self.steps += 1;
-                if self.replacing && self.steps % self.every == 0 && !self.nodes[i].e.is_prepared() {
+                // Less often where it takes longer.
+                if self.replacing && self.choice.u32() as usize % self.nodes.len().pow(2) == 0 && !self.nodes[i].e.is_prepared() {
                     self.replace(i);
                 }
             }

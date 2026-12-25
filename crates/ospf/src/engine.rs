@@ -168,6 +168,10 @@ impl Nbr {
             crypt_seq: 0, changes: 0, resent: 0, regressed: None, full_since: 0, last_change: 0, bfd: false, conf: None, helper: None, helped: None, refused: None,
         }
     }
+    /// Fully, or it is about to be so again after a restart that we help it with.
+    pub fn adjacent(&self) -> bool {
+        self.state == NbrState::Full || self.helper.is_some()
+    }
     /// How hello packets name it as designated router.
     pub fn ident(&self, v3: bool) -> u32 {
         match self.addr {
@@ -283,7 +287,7 @@ impl Iface {
         matches!(self.kind, NetType::Broadcast | NetType::Nbma)
     }
     pub fn full(&self) -> impl Iterator<Item = &Nbr> {
-        self.nbrs.values().filter(|n| n.state == NbrState::Full || n.helper.is_some())
+        self.nbrs.values().filter(|n| n.adjacent())
     }
     /// The subnet, version 2.
     pub fn subnet(&self) -> Prefix {
@@ -374,7 +378,7 @@ pub struct Engine {
     pub translating: BTreeSet<u32>,
     pub sr: crate::sr::Sr,
     pub api: crate::api::Api,
-    pub(crate) ted_wanted: bool,
+    pub ted_wanted: bool,
     /// Areas about which others are to be told.
     pub(crate) ted_dirty: BTreeSet<u32>,
 }

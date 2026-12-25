@@ -137,7 +137,7 @@ impl Engine {
         let mut want = vec![];
         if self.sr_on() && !self.restarting {
             for (i, f) in self.ifs.iter().filter(|(_, f)| f.vlink.is_none() && f.kind != NetType::Loopback) {
-                want.extend(f.nbrs.iter().filter(|(_, n)| n.state == NbrState::Full).map(|(k, _)| ((*i, *k), [true, self.routes.backups.adjs.contains_key(&(*i, *k))])));
+                want.extend(f.nbrs.iter().filter(|(_, n)| n.adjacent()).map(|(k, _)| ((*i, *k), [true, self.routes.backups.adjs.contains_key(&(*i, *k))])));
             }
         }
         let want: BTreeMap<_, _> = want.into_iter().collect();

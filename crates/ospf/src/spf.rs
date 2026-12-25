@@ -344,7 +344,7 @@ impl Engine {
         let links: Vec<(IfId, (u32, u32))> = self.ifs.iter().filter_map(|(i, f)| Some((*i, f.vlink?))).collect();
         let transit: BTreeSet<u32> = links
             .iter()
-            .filter(|(i, _)| self.ifs[i].nbrs.values().any(|n| n.state == NbrState::Full))
+            .filter(|(i, _)| self.ifs[i].full().next().is_some())
             .map(|(_, v)| v.0)
             .collect();
         for (id, a) in &mut self.areas {
