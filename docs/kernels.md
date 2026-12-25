@@ -32,7 +32,17 @@
 | 按源地址选择的 IPv6 路由（`CONFIG_IPV6_SUBTREES`） | 编译选项，CentOS 8 没有打开 | `ipv6 route ... from` |
 | 弹性下一跳组 | 5.13 | `nexthop-group` 的 `resilient` |
 
-DISTROS
+下面是实际内核上试用的结果，只列出缺少的：
+
+| 发行版内核 | 缺少 |
+|---|---|
+| CentOS 7，3.10.0-1160 | VRF、MPLS、SRv6、EVPN VXLAN、MLAG、IPv4 经 IPv6 下一跳、策略路由匹配端口、按源地址选择的 IPv6 路由、弹性下一跳组。可以用 nftables 修改报文 |
+| Debian 8（3.16）、主线 4.1 | VRF、MPLS、SRv6、EVPN VXLAN、MLAG、IPv4 经 IPv6 下一跳、策略路由匹配端口、用 nftables 修改报文、弹性下一跳组 |
+| Debian 9，4.9 | 从 VRF 发出 IPv4 组播报文、VRF 里的组播路由、SRv6、EVPN VXLAN、MLAG、IPv4 经 IPv6 下一跳、策略路由匹配端口、弹性下一跳组 |
+| CentOS 8，4.18.0-348 | VRF 里的 IPv6 组播路由、SRv6、EVPN 多归属、IPv4 经 IPv6 下一跳、按源地址选择的 IPv6 路由、弹性下一跳组 |
+| Debian 10，4.19 | VRF 里的 IPv6 组播路由、SRv6 微段和 IPv4 解封、EVPN 多归属、IPv4 经 IPv6 下一跳、弹性下一跳组 |
+| Debian 11，5.10 | SRv6 微段和 IPv4 解封、弹性下一跳组 |
+| Ubuntu 24.04，6.8 | 无 |
 
 ## 缺少时换一种做法的功能
 

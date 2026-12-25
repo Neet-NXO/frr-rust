@@ -20,7 +20,7 @@ use super::*;
 use crate::nl::{Fdb, FdbDest, FdbIn};
 use proto_rt::{SendOpt, Sock};
 use std::fmt::Write;
-use std::net::SocketAddrV6;
+use std::net::{Ipv6Addr, SocketAddrV6};
 
 /// VLAN (0 if the bridge does not separate them) and address.
 type Key = (u16, Mac);
@@ -259,7 +259,7 @@ impl Server {
                 match svis.filter_map(|s| Some((s, *m.neigh.get(&(s, ip))?))).max_by_key(|n| n.1 .2) {
                     Some((_, (mac, router, true))) => m.news.push(MlagNews::Neighbor { vlan, ip, mac, router, fresh: true }),
                     // Ask it as well.
-                    Some((svi, (mac, ..))) => if !self.mlag_solicit(svi, ip) {
+                    Some((svi, (mac, ..))) => if !self.mlag_solicit(svi, ip, true) {
                         self.mlag_send(true, |m, seq| nl::hand_over_neigh(m, seq, svi, ip, mac, true));
                     },
                     // All answers may come to us.
@@ -267,7 +267,7 @@ impl Server {
                         let on = |s: &u32, net: &Net| net.links.get(s).is_some_and(|l| l.usable()) && net.addrs(*s).iter().any(|a| a.cidr.prefix().contains(ip));
                         if let Some(svi) = self.mlag.svis.iter().filter(|s| *s.1 == vlan).map(|s| *s.0).find(|s| on(s, &self.net)) {
                             self.mlag.sought.insert((svi, ip));
-                            if !self.mlag_solicit(svi, ip) {
+                            if !self.mlag_solicit(svi, ip, false) {
                                 self.mlag_send(true, |m, seq| nl::seek_neigh(m, seq, svi, ip));
                             }
                         }
@@ -278,26 +278,28 @@ impl Server {
         }
     }
 
-    /// Ask an IPv6 neighbor if the kernel would not. When told to do so, it asks from the
-    /// link-local address, or not at all if that cannot be used. Two routers with the same MAC
-    /// address have the same one, so it is a duplicate. For a packet that waits for the
-    /// neighbor, it asks from the address of the packet; this one is a solicitation itself.
-    fn mlag_solicit(&self, svi: u32, ip: IpAddr) -> bool {
+    /// Ask an IPv6 neighbor from the address that it answers to the other router. When told to
+    /// ask, the kernel does so from the link-local address. Two routers with the same MAC
+    /// address have the same one, a duplicate that only one of them can use at most, and the
+    /// answer to it can take another way through the bond of the host.
+    ///
+    /// The kernel only accepts the answer if it has an entry. For a neighbor that is not
+    /// `known`, a packet to it makes one: the kernel asks from the address of that packet,
+    /// which is a solicitation itself.
+    fn mlag_solicit(&self, svi: u32, ip: IpAddr, known: bool) -> bool {
         let IpAddr::V6(to) = ip else { return false };
         let bad = libc::IFA_F_DADFAILED | libc::IFA_F_TENTATIVE;
-        let good = || self.net.addrs(svi).iter().filter(|a| a.flags & bad == 0);
-        if good().any(|a| matches!(a.cidr.addr, IpAddr::V6(a) if a.is_unicast_link_local())) {
-            return false;
-        }
-        let Some(src) = good().find(|a| a.cidr.prefix().contains(ip)) else { return false };
+        let Some(src) = self.net.addrs(svi).iter().find(|a| a.flags & bad == 0 && a.cidr.prefix().contains(ip)) else { return false };
         let Some(l) = self.net.links.get(&svi).filter(|l| l.mac.len() == 6) else { return false };
         let mut p = vec![135, 0, 0, 0, 0, 0, 0, 0];
         p.extend(to.octets());
         p.extend([1, 1]);
         p.extend(&l.mac);
         let opt = SendOpt { src: Some(src.cidr.addr), ifindex: svi, ttl: Some(255) };
-        let sent = Sock::raw(true, libc::IPPROTO_ICMPV6 as u8).and_then(|s| s.device(&l.name)?.send(&p, SocketAddrV6::new(to, 0, 0, 0).into(), opt));
-        sent.is_ok()
+        let [.., x, y, z] = to.octets();
+        let all = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 1, 0xff00 | u16::from(x), u16::from_be_bytes([y, z]));
+        let to = SocketAddrV6::new(if known { all } else { to }, 0, 0, 0);
+        Sock::raw(true, libc::IPPROTO_ICMPV6 as u8).and_then(|s| s.device(&l.name)?.send(&p, to.into(), opt)).is_ok()
     }
 
     // ---- hosts ----

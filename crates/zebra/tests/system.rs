@@ -3110,7 +3110,7 @@ fn mlag_answers_whoever_asks() {
 /// The other router has had no answer from a neighbor, and wants us to ask it. Both can have
 /// the same MAC address, and so the same link-local one, which then is of no use.
 #[test]
-fn mlag_asks_without_a_link_local_address() {
+fn mlag_asks_for_the_other_router() {
     if !isolate() || !have_v6() || !have("bridges", ip_ok("link add br0 type bridge")) {
         return;
     }
@@ -3121,23 +3121,28 @@ fn mlag_asks_without_a_link_local_address() {
     for a in ["link set peer0 up master br0", "link set p0 up master br0", "link set br0 up", "addr add 2001:db8::fe/64 dev br0 nodad"] {
         ip(a);
     }
-    eventually("the usual address", || ip("-6 addr show dev br0").contains("scope link"));
-    ip("-6 addr flush dev br0 scope link");
+    eventually("the usual address", || ip("-6 addr show dev br0 scope link").contains("inet6") && !ip("-6 addr show dev br0").contains("tentative"));
     let (_z, h) = start();
     let (c, _rx) = client(&h, Proto::Mlag);
     c.set_mlag(Some(MlagSetup { peer_link: "peer0".into(), ..Default::default() })).unwrap();
     let state = || ip("-6 neigh show 2001:db8::9 dev br0");
-    let ask = || c.mlag_peer(MlagPeer::News(vec![MlagNews::Ask { vlan: 0, ip: "2001:db8::9".parse().unwrap() }])).unwrap();
-    eventually("an answer", || {
-        ask();
-        state().contains("REACHABLE")
+    let answered = |what: &str| eventually(what, || {
+        c.mlag_peer(MlagPeer::News(vec![MlagNews::Ask { vlan: 0, ip: "2001:db8::9".parse().unwrap() }])).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        state().contains("REACHABLE") && !state().contains("02:00:00:00:00:99")
     });
-    // One that is known is asked again.
-    let mac = host.run(|| ip("-o link show dev eth0"));
-    let mac = mac.split("link/ether ").nth(1).unwrap().split(' ').next().unwrap().to_string();
-    ip(&format!("neigh replace 2001:db8::9 dev br0 lladdr {mac} nud stale"));
-    eventually("another answer", || {
-        ask();
-        state().contains("REACHABLE")
-    });
+    for local in [true, false] {
+        if !local {
+            ip("-6 addr flush dev br0 scope link");
+        }
+        host.run(|| ip("-6 neigh flush all"));
+        answered("the first time");
+        // The answer went to the address that both routers have.
+        let asked = host.run(|| ip("-6 neigh show dev eth0"));
+        assert!(asked.contains("2001:db8::fe ") && !asked.contains("fe80:"), "{asked}");
+        // One that is known is asked again, and can have changed.
+        ip("neigh replace 2001:db8::9 dev br0 lladdr 02:00:00:00:00:99 nud stale");
+        answered("again");
+        ip("neigh del 2001:db8::9 dev br0");
+    }
 }
