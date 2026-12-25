@@ -353,12 +353,15 @@ fn old_routes_go_when_bgp_is_complete() {
     assert!(route(&a, "192.0.2.0/24"));
 
     // The neighbor does not come back.
+    let state = |a: &Router| a.ns.sh("ip route; ip nexthop") + &std::fs::read_to_string(a.dir.join("log")).unwrap();
+    let before = state(&a);
     a.stop();
     b.stop();
+    assert!(route(&a, "198.51.1.0/24"), "gone with the program: {before}\nnow: {}", state(&a));
     a.main = Router::run(&a.ns, &a.dir, &ours(" bgp graceful-restart restart-time 12\n", 2), &keep);
     let start = Instant::now();
     eventually("the restart time is over", 40, || !route(&a, "198.51.1.0/24"));
-    assert!(start.elapsed() >= Duration::from_secs(12), "{:?}", start.elapsed());
+    assert!(start.elapsed() >= Duration::from_secs(12), "{:?}: {}", start.elapsed(), state(&a));
     let log = std::fs::read_to_string(a.dir.join("log")).unwrap();
     assert!(log.contains("without waiting any longer for bgp"), "{log}");
 }

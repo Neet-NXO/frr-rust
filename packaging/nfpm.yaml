@@ -47,7 +47,8 @@ contents:
 
 overrides:
   deb:
-    depends: ["libc6 (>= 2.17)", kmod, login, nftables, passwd]
+    # `sg` was of login and is of util-linux-extra in newer ones.
+    depends: ["libc6 (>= 2.17)", kmod, "util-linux-extra (>= 2.41.3) | login (<< 1:4.16.0-2+really2.41.3)", nftables, passwd]
     suggests: [openssh-client, openssh-server, snmpd]
     conflicts: [frr, quagga-core]
     replaces: [frr]
