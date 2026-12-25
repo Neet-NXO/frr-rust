@@ -2,12 +2,16 @@
 
 use crate::config::Config;
 use crate::engine::{Engine, Out, State};
+use crate::handover::{read, write};
 use crate::packet::{virtual_mac, Advert};
 use module_api::config::parse;
-use proto_rt::Ifaces;
+use proto_rt::records::{golden, handed, records};
+use proto_rt::{Ifaces, Sock};
 use rib_api::{InterfaceAddr, InterfaceInfo, RibEvent, VrfId};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
 const BASE: u32 = 1;
@@ -25,6 +29,20 @@ struct Node {
     announced: Vec<Vec<u8>>,
     /// Sending fails.
     broken: bool,
+    /// Another process is about to take over; what it will find in the socket.
+    held: Option<Vec<(bool, IpAddr, Vec<u8>)>>,
+}
+
+thread_local! {
+    /// Before every step, a new process takes the place of the one that is to make it.
+    static HANDOVERS: Cell<bool> = const { Cell::new(false) };
+}
+
+const NONE: [Option<Sock>; 2] = [None, None];
+
+/// Everything but what is to be done.
+fn all(e: &Engine) -> String {
+    format!("{:?}\n{:?}\n{:?}", e.groups, e.joined, e.timers.iter().collect::<Vec<_>>())
 }
 
 struct Net {
@@ -77,7 +95,7 @@ impl Net {
                 ifaces.update(&RibEvent::Interface(x));
             }
             let (joined, down, ra) = Default::default();
-            n.nodes.push(Node { e: Engine::default(), ifaces, conf: Config::default(), joined, down, ra, announced: vec![], broken: false });
+            n.nodes.push(Node { e: Engine::default(), ifaces, conf: Config::default(), joined, down, ra, announced: vec![], broken: false, held: None });
             n.conf(i, c);
         }
         n
@@ -94,7 +112,57 @@ impl Net {
         self.settle();
     }
 
+    /// Another process goes on with it.
+    fn replace(&mut self, i: usize) {
+        let n = &mut self.nodes[i];
+        let mut e = Engine::default();
+        read(&mut handed(|to| write(to, &n.e, &NONE)), &mut e, &mut [None, None]).unwrap();
+        assert_eq!(all(&e), all(&n.e));
+        n.e = e;
+    }
+
+    /// The same, if it is always to be so.
+    fn step(&mut self, i: usize) {
+        if HANDOVERS.get() && self.nodes[i].e.out.is_empty() {
+            let owes = all(&self.nodes[i].e).contains("pending: true");
+            self.replace(i);
+            let n = &mut self.nodes[i];
+            n.e.refresh(&n.conf, &n.ifaces, self.now);
+            // It has nothing to say but what the old one could not say.
+            assert!(n.e.out.is_empty() || owes, "{:?}", n.e.out);
+        }
+    }
+
+    fn receive(&mut self, i: usize, v6: bool, src: IpAddr, data: Vec<u8>) {
+        if let Some(h) = &mut self.nodes[i].held {
+            return h.push((v6, src, data));
+        }
+        self.step(i);
+        self.nodes[i].e.receive(v6, src, BASE, Some(255), &data, self.now);
+    }
+
+    /// The old process waits for a new one.
+    fn hold(&mut self, i: usize) {
+        self.nodes[i].held = Some(vec![]);
+    }
+
+    /// The new one goes on, or the old one does.
+    fn release(&mut self, i: usize, new: bool) {
+        if new {
+            self.replace(i);
+            self.refresh(i);
+            assert!(self.nodes[i].e.out.is_empty());
+        }
+        for (v6, src, data) in self.nodes[i].held.take().unwrap() {
+            self.receive(i, v6, src, data);
+        }
+        self.settle();
+    }
+
     fn refresh(&mut self, i: usize) {
+        if HANDOVERS.get() && self.nodes[i].e.out.is_empty() {
+            self.replace(i);
+        }
         let n = &mut self.nodes[i];
         n.e.refresh(&n.conf, &n.ifaces, self.now);
     }
@@ -134,7 +202,7 @@ impl Net {
                         }
                         for j in (0..self.nodes.len()).filter(|j| *j != i) {
                             if !self.cut.contains(&i) && !self.cut.contains(&j) && self.nodes[j].joined.contains(&(BASE, key.2)) {
-                                self.nodes[j].e.receive(key.2, src, BASE, Some(255), &data, self.now);
+                                self.receive(j, key.2, src, data.clone());
                             }
                         }
                     }
@@ -146,12 +214,19 @@ impl Net {
     fn run(&mut self, ms: u64) {
         let end = self.now + Duration::from_millis(ms);
         let mut steps = 0;
-        while let Some(t) = self.nodes.iter().filter_map(|n| n.e.deadline()).min().filter(|t| *t <= end) {
+        let deadline = |n: &Node| if n.held.is_some() { n.e.overlap_deadline() } else { n.e.deadline() };
+        while let Some(t) = self.nodes.iter().filter_map(deadline).min().filter(|t| *t <= end) {
             steps += 1;
             assert!(steps < 100_000, "it never rests");
             self.now = self.now.max(t);
             for i in 0..self.nodes.len() {
-                self.nodes[i].e.tick(self.now);
+                if self.nodes[i].held.is_some() {
+                    self.nodes[i].e.overlap(self.now);
+                } else {
+                    self.step(i);
+                    self.settle();
+                    self.nodes[i].e.tick(self.now);
+                }
                 self.settle();
             }
         }
@@ -423,4 +498,75 @@ fn owner() {
     n.run(10);
     assert_eq!(n.masters(), [vec![0], vec![0]]);
     assert!(n.nodes[0].conf.config().contains(" vrrp 5 priority 255\n"));
+}
+
+/// Everything above, with a new process before every step.
+#[test]
+fn processes_come_and_go() {
+    HANDOVERS.set(true);
+    election_and_failure();
+    preemption();
+    intervals();
+    checksums();
+    interfaces();
+    unusable_for_a_while();
+    autoconfiguration();
+    strangers();
+    displays();
+    owner();
+}
+
+/// Nobody notices that there is no process that works for longer than others wait.
+#[test]
+fn between_two_processes() {
+    let c = "advertisement-interval 10";
+    let mut n = Net::new(&[&with(&format!("priority 200; {c}")), &with(c)]);
+    n.run(5000);
+    assert_eq!(n.masters(), [vec![0], vec![0]]);
+    for i in [0, 1] {
+        for new in [false, true] {
+            let before = [0, 1].map(|i| (n.stats(i, false), n.stats(i, true)));
+            n.hold(i);
+            n.run(1000);
+            n.release(i, new);
+            n.run(1000);
+            assert_eq!(n.masters(), [vec![0], vec![0]]);
+            for (i, (v4, v6)) in before.into_iter().enumerate() {
+                for (old, v6) in [(v4, false), (v6, true)] {
+                    let s = n.stats(i, v6);
+                    assert_eq!((s.transitions, s.announced), (old.transitions, old.announced));
+                    assert_eq!((s.sent - old.sent, s.received - old.received), if i == 0 { (200, 0) } else { (0, 200) });
+                }
+            }
+        }
+    }
+    // The master dies meanwhile.
+    n.hold(1);
+    n.cut.insert(0);
+    n.run(500);
+    assert_eq!(n.masters(), [vec![0], vec![0]]);
+    n.release(1, true);
+    n.run(1);
+    assert_eq!(n.masters(), [vec![0, 1], vec![0, 1]]);
+    // One that is better appears, and is heard afterwards.
+    n.hold(1);
+    n.cut.clear();
+    n.run(500);
+    assert_eq!(n.masters(), [vec![0, 1], vec![0, 1]]);
+    n.release(1, true);
+    assert_eq!(n.masters(), [vec![0], vec![0]]);
+}
+
+#[test]
+fn records_of_the_first_version() {
+    let mut n = Net::new(&[&with("priority 200; ip 10.0.0.101")]);
+    n.run(5000);
+    let s = Sock::udp(false).unwrap();
+    let copy = || Some(Sock::from_fd(s.as_fd().try_clone_to_owned().unwrap(), true, 0));
+    let now = records(|to| write(to, &n.nodes[0].e, &[None, copy()]));
+    golden("src/handover.json", &now, s.as_fd(), |i| {
+        let (mut e, mut socks) = (Engine::default(), NONE);
+        read(i, &mut e, &mut socks).unwrap();
+        records(|to| write(to, &e, &socks))
+    });
 }

@@ -7,6 +7,7 @@ use module_api::{debug, info, warn};
 use proto_rt::ifaces::{ipv4_of, link_local_of};
 use proto_rt::{Ifaces, Timers};
 use rib_api::{InterfaceInfo, VrfId};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
@@ -23,7 +24,9 @@ pub type GroupKey = (String, u8);
 /// The third part is true for IPv6.
 pub type Key = (String, u8, bool);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+// From here to `Virtual`: the names of the fields are a format, see `handover.rs`.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum State {
     #[default]
     Initialize,
@@ -41,7 +44,8 @@ impl State {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Stats {
     pub sent: u32,
     pub received: u32,
@@ -50,7 +54,8 @@ pub struct Stats {
 }
 
 /// Our part in a virtual router, for one address family.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Router {
     pub state: State,
     /// The interface with the virtual MAC address.
@@ -65,7 +70,7 @@ pub struct Router {
     pending: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Virtual {
     pub conf: Group,
     pub auto: bool,
@@ -87,7 +92,7 @@ pub enum Out {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum Timer {
+pub(crate) enum Timer {
     Advert(Key),
     MasterDown(Key),
 }
@@ -96,10 +101,10 @@ enum Timer {
 pub struct Engine {
     pub groups: BTreeMap<GroupKey, Virtual>,
     ifaces: Ifaces,
-    joined: BTreeSet<(u32, bool)>,
+    pub(crate) joined: BTreeSet<(u32, bool)>,
     /// Interfaces in VRFs where it is not possible, as already told.
     lost: BTreeSet<String>,
-    timers: Timers<Timer>,
+    pub(crate) timers: Timers<Timer>,
     pub debug: Arc<BTreeSet<String>>,
     pub out: Vec<Out>,
 }
@@ -168,18 +173,23 @@ impl Engine {
         for (k, (g, auto)) in want {
             self.update(k, g, auto, now);
         }
-        let mut join = BTreeSet::new();
-        for g in self.groups.values() {
-            for v6 in [false, true] {
-                if g.routers[v6 as usize].state != State::Initialize {
-                    join.insert((g.base, v6));
-                }
-            }
-        }
+        let join = self.listening();
         for (ifindex, v6) in self.joined.symmetric_difference(&join).copied() {
             self.out.push(Out::Join { ifindex, v6, on: join.contains(&(ifindex, v6)) });
         }
         self.joined = join;
+    }
+
+    /// Interfaces and families where others can be heard.
+    fn listening(&self) -> BTreeSet<(u32, bool)> {
+        let of = |g: &Virtual, v6: bool| (g.routers[v6 as usize].state != State::Initialize).then_some((g.base, v6));
+        self.groups.values().flat_map(|g| [of(g, false), of(g, true)]).flatten().collect()
+    }
+
+    /// The first call of a new process that goes on with `groups`. `refresh` is to follow.
+    pub(crate) fn adopt(&mut self, groups: BTreeMap<GroupKey, Virtual>, timers: Timers<Timer>) {
+        (self.groups, self.timers) = (groups, timers);
+        self.joined = self.listening();
     }
 
     /// If this is a shared interface: family, number, and the interface below.
@@ -406,6 +416,22 @@ impl Engine {
                 Timer::MasterDown(k) => self.lead(&k, now),
             }
         }
+    }
+
+    /// While another process is about to take over: the others have to hear a master. Nothing
+    /// else happens.
+    pub fn overlap(&mut self, now: Instant) {
+        let advert = |(t, at): (&Timer, Instant)| if let Timer::Advert(k) = t { (at <= now).then(|| k.clone()) } else { None };
+        for k in self.timers.iter().filter_map(advert).collect::<Vec<_>>() {
+            self.schedule(&k, now);
+            if self.up(&k) && !self.router(&k).unwrap().pending {
+                self.advertise(&k, None, now);
+            }
+        }
+    }
+
+    pub fn overlap_deadline(&self) -> Option<Instant> {
+        self.timers.iter().find(|t| matches!(t.0, Timer::Advert(_))).map(|t| t.1)
     }
 
     pub fn receive(&mut self, v6: bool, src: IpAddr, ifindex: u32, ttl: Option<u8>, p: &[u8], now: Instant) {

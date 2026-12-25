@@ -1,5 +1,7 @@
 //! VRRP over real interfaces, between ourselves and with the original FRR.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use testnet::*;
 
 const MODULES: &[&dyn module_api::Module] = &[&vrrp::MODULE];
@@ -93,6 +95,89 @@ fn between_ourselves() {
     // By itself, from what the system has.
     hb.conf("interface eth0\n no vrrp 5\nexit\nvrrp autoconfigure");
     eventually("made by itself", 10, || is(&show(&hb), "Master") && show(&hb).contains("10.0.0.100"));
+}
+
+/// What the hub hears: whether somebody has said goodbye, and the longest silence.
+fn listen(hub: &Ns, stop: &'static AtomicBool) -> std::thread::JoinHandle<(bool, Duration)> {
+    let port = hub.ifindex("br0");
+    let s = hub.run(move || {
+        let s = proto_rt::Sock::raw(false, 112).unwrap();
+        s.join(vrrp::packet::GROUP4.into(), port).unwrap();
+        s
+    });
+    std::thread::spawn(move || {
+        let (mut goodbye, mut gap, mut last) = (false, Duration::ZERO, Instant::now());
+        let mut buf = [0; 1500];
+        while !stop.load(Ordering::Relaxed) {
+            while let Some(m) = s.recv(&mut buf).unwrap() {
+                let p = proto_rt::sock::strip_ipv4(&buf[..m.len]).unwrap().1;
+                goodbye |= p[2] == 0;
+                gap = gap.max(last.elapsed());
+                last = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (goodbye, gap)
+    })
+}
+
+/// New processes take over, and nobody notices.
+#[test]
+fn processes_are_replaced() {
+    if !have("macvlan", supported()) {
+        return;
+    }
+    let h = hub();
+    let (a, b) = (router(&h, "a", 1), router(&h, "b", 2));
+    let ha = Host::start(&a, MODULES, &conf("priority 200\nadvertisement-interval 50"));
+    let hb = Host::start(&b, MODULES, &conf("advertisement-interval 50"));
+    let show = |h: &Host| h.show("show vrrp");
+    eventually("master and backup", 10, || is(&show(&ha), "Master") && is(&show(&hb), "Backup"));
+    eventually("answers", 5, || answers(&h));
+    // What would change if anybody took over from another one.
+    let steady = |h: &Host| -> Vec<String> { show(h).lines().filter(|l| !["Advertisements Tx", "Advertisements Rx"].iter().any(|n| l.contains(n))).map(String::from).collect() };
+    let before = [steady(&ha), steady(&hb)];
+    assert!(before[0].iter().any(|l| l.contains("transitions")) && before[0].iter().any(|l| l.contains("Gratuitous ARP Tx")), "{before:#?}");
+    let links = || [&a, &b].map(|n| n.ip("-o link show").lines().map(|l| l.split(" qlen").next().unwrap().to_string()).collect::<Vec<_>>());
+    let before_links = links();
+    static STOP: AtomicBool = AtomicBool::new(false);
+    let heard = listen(&h, &STOP);
+    let pings = std::thread::scope(|s| {
+        let pings = s.spawn(|| h.sh("ping -q -i 0.005 -c 1000 -W 2 10.0.0.100 | grep received"));
+        for n in 0..5 {
+            ha.replace(&vrrp::MODULE);
+            hb.replace(&vrrp::MODULE);
+            // The next one fails, after longer than the backup waits.
+            let r = ha.try_replace(&vrrp::MODULE, || {
+                std::thread::sleep(Duration::from_millis(400));
+                Err("no".into())
+            });
+            assert_eq!(r, Err("no".into()));
+            std::thread::sleep(Duration::from_millis(50 * n));
+        }
+        pings.join().unwrap()
+    });
+    STOP.store(true, Ordering::Relaxed);
+    let (goodbye, gap) = heard.join().unwrap();
+    eprintln!("the longest silence of the master: {gap:?}; {pings}");
+    assert!(pings.contains(" 0% packet loss"), "{pings}");
+    assert!(!goodbye);
+    assert_eq!([steady(&ha), steady(&hb)], before);
+    assert_eq!(links(), before_links);
+    // The memberships are there still, and they are given up in the end.
+    drop(ha);
+    eventually("the other one takes over", 2, || is(&show(&hb), "Master"));
+    eventually("answers", 5, || answers(&h));
+    // By itself, and with nothing at all.
+    hb.conf("interface eth0\n no vrrp 5\nexit\nvrrp autoconfigure");
+    eventually("made by itself", 10, || is(&show(&hb), "Master"));
+    let before = steady(&hb);
+    hb.replace(&vrrp::MODULE);
+    assert_eq!(steady(&hb), before);
+    hb.conf("no vrrp autoconfigure");
+    hb.replace(&vrrp::MODULE);
+    hb.conf(&conf("advertisement-interval 50"));
+    eventually("again", 5, || is(&show(&hb), "Master"));
 }
 
 #[test]

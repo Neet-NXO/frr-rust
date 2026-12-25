@@ -10,6 +10,8 @@ pub mod auth;
 pub mod cli;
 pub mod ifaces;
 pub mod mib;
+#[doc(hidden)]
+pub mod records;
 pub mod rng;
 pub mod service;
 pub mod small;

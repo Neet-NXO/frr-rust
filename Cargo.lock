@@ -979,6 +979,7 @@ dependencies = [
  "netlink-sys",
  "proto-rt",
  "rib-api",
+ "serde",
  "serde_json",
  "socket2",
  "sys",
@@ -1714,6 +1715,7 @@ dependencies = [
  "module-api",
  "proto-rt",
  "rib-api",
+ "serde",
  "serde_json",
  "testnet",
 ]

@@ -1,0 +1,4 @@
+[
+["socket",{"v6":true},1],
+["group",{"interface":"eth0","vrid":5,"group":{"conf":{"version":3,"priority":200,"interval":100,"preempt":true,"pseudo":true,"shutdown":false,"addrs":[{"V4":[10,0,0,100]},{"V6":[32,1,13,184,0,0,0,0,0,0,0,0,0,0,1,0]},{"V4":[10,0,0,101]}]},"auto":false,"base":1,"routers":[{"state":"Master","shared":[2,"vr4"],"src":{"V4":[10,0,0,1]},"master_interval":100,"stats":{"sent":2,"received":0,"announced":2,"transitions":2},"addrs":[{"V4":[10,0,0,100]},{"V4":[10,0,0,101]}],"pending":false},{"state":"Master","shared":[3,"vr6"],"src":{"V6":[254,128,0,0,0,0,0,0,0,0,0,0,0,10,0,1]},"master_interval":100,"stats":{"sent":2,"received":0,"announced":1,"transitions":2},"addrs":[{"V6":[32,1,13,184,0,0,0,0,0,0,0,0,0,0,1,0]}],"pending":false}]},"timers":[3121671160694,3121671160694]},0]
+]
