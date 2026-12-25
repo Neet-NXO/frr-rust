@@ -192,6 +192,7 @@ pub struct Net {
     /// Packets seen on each link, sent there by routers.
     seen: BTreeMap<(usize, IpAddr, IpAddr), u32>,
     pub messages: u32,
+    packets: u16,
     /// Routers 0 and 1 are an MLAG pair.
     pair: bool,
     pause: Option<Pause>,
@@ -231,6 +232,9 @@ thread_local! {
 }
 
 const LO: u32 = 1000;
+/// The header is all that matters.
+type Packet = [u8; 20];
+const TTL: usize = 8;
 
 impl Net {
     fn addr(l: u32, r: usize) -> IpAddr {
@@ -240,7 +244,7 @@ impl Net {
     /// `at[r]`: the links router `r` is on.
     pub fn new(at: &[&[u32]], conf: impl Fn(&mut Engine)) -> Net {
         SENT.with(|s| s.borrow_mut().clear());
-        let mut n = Net { now: 1000, r: vec![], links: 0, down: HashSet::new(), seen: BTreeMap::new(), messages: 0, pair: false, pause: None };
+        let mut n = Net { now: 1000, r: vec![], links: 0, down: HashSet::new(), seen: BTreeMap::new(), messages: 0, packets: 0, pair: false, pause: None };
         for (r, links) in at.iter().enumerate() {
             let k = Rc::new(RefCell::new(Kernel::default()));
             let mut e = Engine::new(false, 77 + r as u64 * 1_000_003, Box::new(Hands(k.clone())), Box::new(NoFilters));
@@ -378,9 +382,11 @@ impl Net {
                         }
                         Wire::Data(_, d) => {
                             // Streams have no messages.
-                            let (a, b) = d.split_at(d.len() / 2);
-                            self.r[x].e.msdp_data(me, a);
-                            self.r[x].e.msdp_data(me, b);
+                            self.tell(x, Sock::Other, move |e| {
+                                let (a, b) = d.split_at(d.len() / 2);
+                                e.msdp_data(me, a);
+                                e.msdp_data(me, b);
+                            });
                         }
                         Wire::Close(_) => self.r[x].e.msdp_closed(me, "closed"),
                     }
@@ -428,14 +434,22 @@ impl Net {
         let d = data.to_vec();
         self.tell(x, Sock::Pim, move |e| e.pim_packet(i, to.src, to.dst, &d));
         if data[0] & 15 == pim::REGISTER && data[4] & 0x40 == 0 {
-            let (s, g) = pim::inner_header(&data[8..]).unwrap();
-            self.forward(x, REG_VIF, s, g, 16);
+            self.forward(x, REG_VIF, data[8..].try_into().unwrap());
         }
     }
 
+    fn packet(&mut self, s: IpAddr, g: IpAddr) -> Packet {
+        self.packets += 1;
+        let mut p: Packet = pim::null_packet(s, g).try_into().unwrap();
+        p[4..6].copy_from_slice(&self.packets.to_be_bytes());
+        p[TTL] = 16;
+        p
+    }
+
     /// A packet comes in, as in the kernel's `ip_mr_forward`.
-    fn forward(&mut self, r: usize, vif: u8, s: IpAddr, g: IpAddr, ttl: u8) {
-        assert!(ttl > 0, "forwarding loop");
+    fn forward(&mut self, r: usize, vif: u8, p: Packet) {
+        let (s, g) = pim::inner_header(&p).unwrap();
+        assert!(p[TTL] > 0, "forwarding loop");
         let any = ip("0.0.0.0");
         let find = |k: &Kernel| {
             let star = || k.mfc.get(&(any, g)).filter(|m| m.oifs & bit(vif) != 0).map(|_| (any, g));
@@ -467,24 +481,26 @@ impl Net {
             }
             return;
         }
+        let mut sent = p;
+        sent[TTL] -= 1;
         for o in vifs(oifs & !bit(vif)) {
             if o == REG_VIF {
-                self.tell(r, Sock::Kernel, move |e| e.whole_packet(&pim::null_packet(s, g)));
+                self.tell(r, Sock::Kernel, move |e| e.whole_packet(&p));
                 continue;
             }
             let l = k.borrow().vifs[&o];
             if l != LO && !self.down.contains(&(l as usize)) {
                 *self.seen.entry((l as usize, s, g)).or_default() += 1;
-                self.arrive(l, Some(r), s, g, ttl - 1);
+                self.arrive(l, Some(r), sent);
             }
         }
     }
 
-    fn arrive(&mut self, l: u32, from: Option<usize>, s: IpAddr, g: IpAddr, ttl: u8) {
+    fn arrive(&mut self, l: u32, from: Option<usize>, p: Packet) {
         for x in self.on(l).into_iter().filter(|x| Some(*x) != from) {
             let v = self.r[x].k.borrow().vifs.iter().find(|v| *v.1 == l).map(|v| *v.0);
             if let Some(v) = v {
-                self.forward(x, v, s, g, ttl);
+                self.forward(x, v, p);
             }
         }
     }
@@ -545,7 +561,8 @@ impl Net {
     /// A host sends one packet. Returns how often it was forwarded to each link.
     pub fn data(&mut self, l: u32, s: IpAddr, g: IpAddr) -> BTreeMap<usize, u32> {
         self.seen.clear();
-        self.arrive(l, None, s, g, 16);
+        let p = self.packet(s, g);
+        self.arrive(l, None, p);
         self.exchange();
         self.seen.iter().filter(|x| x.0 .1 == s && x.0 .2 == g).map(|(k, n)| (k.0, *n)).collect()
     }
@@ -942,6 +959,21 @@ fn a_source_on_the_way_to_the_rp() {
     let got = n.stream(1, s, g, 100);
     smooth(&got[1..], 4);
     smooth(&got, 5);
+}
+
+/// A source begins on a link whose router gets the group over it as well, from the RP. That one
+/// makes a pause and cannot stop to send the packets back. They are not registered again.
+#[test]
+fn registers_do_not_go_round() {
+    let mut n = Net::new(&[&[1, 2], &[1, 3]], rp(0));
+    n.run(10_000);
+    let (s, g) = (ip("10.0.1.100"), ip("239.1.1.1"));
+    n.members(3, g, Member::Include);
+    n.run(5000);
+    n.pause(0, 3000, true);
+    let got = n.stream(1, s, g, 20);
+    assert!(got[..3].iter().all(|x| x[&1] == 1 && x[&3] == 2), "{got:?}");
+    got[4..].iter().for_each(|x| expect(x, &[3]));
 }
 
 /// Source and member are at the same router. When the source stops, the RP remembers it for
@@ -1930,7 +1962,8 @@ fn vxlan_tunnels() {
     assert!(n.r[0].e.find(vtep(0), g).is_some() && n.r[1].e.find(vtep(0), g).is_some());
     let v = n.r[0].k.borrow().vifs.iter().find(|v| *v.1 == LO).map(|v| *v.0).unwrap();
     n.seen.clear();
-    n.forward(0, v, vtep(0), g, 16);
+    let p = n.packet(vtep(0), g);
+    n.forward(0, v, p);
     // The sender does not get its own packets back.
     assert_eq!(n.seen.iter().map(|k| (k.0 .0, *k.1)).collect::<Vec<_>>(), [(2, 1), (3, 1), (500, 1)]);
     for r in [0, 2] {
