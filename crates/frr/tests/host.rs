@@ -348,7 +348,7 @@ fn modes_of_configuration() {
     assert_eq!(t.run("bfd;aa value 3;commit;commit;end"), "Confirmed: the last commit stays\n% no changes\n");
     // At a terminal it says which one it is, and repeats that something is to be confirmed.
     t.s.interactive = true;
-    assert_eq!(t.run("conf t;end"), "Each statement takes effect at once and is saved; `configure transaction` collects them for `commit`\n");
+    assert_eq!(t.run("conf t;end"), "Each statement takes effect at once and is saved, a route map when you leave it; `configure transaction` collects them for `commit`\n");
     assert_eq!(t.run("conf tr;end"), "Changes take effect and are saved with `commit`; `show | compare` shows them\n");
     assert_eq!(t.s.reminder("bfd"), None);
     t.run("conf tr;bfd;aa value 4;commit confirmed 5");

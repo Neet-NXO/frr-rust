@@ -16,11 +16,12 @@
 //! [`Filters::config`], so that the text is the same everywhere.
 //!
 //! What names of lists and maps mean when nothing is defined under them depends
-//! on the place in FRR. The functions here return `None` then:
+//! on the place. The functions here return `None` then:
 //!
 //! * inside a route map a missing list matches nothing;
-//! * `distribute-list` with a missing list permits: `unwrap_or(true)`;
-//! * a missing route map denies, unless the protocol says otherwise.
+//! * `distribute-list` and the like with a missing list deny, unlike in FRR: a route must not
+//!   get through because its rules are not there;
+//! * a missing route map denies as well.
 
 mod keychain;
 mod list;

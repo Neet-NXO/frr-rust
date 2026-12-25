@@ -920,6 +920,8 @@ fn key_len(t: &[&str]) -> usize {
         ["ip" | "ipv6", "prefix-list" | "access-list", _, "seq", _, ..] => 5,
         ["ip" | "ipv6", "prefix-list", _, "description", ..] | ["ip" | "ipv6", "access-list", _, "remark", ..] => 4,
         ["access-list", _, "seq", _, ..] => 4,
+        ["mac", "access-list", _, "seq", _, ..] | ["bgp", _, _, "seq", _, ..] => 5,
+        ["bgp", _, _, _, "seq", _, ..] => 6,
         ["access-list", _, "remark", ..] => 3,
         ["hostname" | "domainname", ..] => 1,
         ["frr", "defaults", ..] => 2,
@@ -1375,6 +1377,21 @@ fn num<T: std::str::FromStr>(s: &str) -> Result<T, String> {
     s.parse().map_err(|_| format!("bad number '{s}'"))
 }
 
+/// The sequence number of a rule, if it has one, and the rest.
+fn sequence<'a, 'b>(t: &'b [&'a str]) -> Result<(Option<u32>, &'b [&'a str]), String> {
+    Ok(match t {
+        ["seq", n, rest @ ..] => (Some(num(n)?), rest),
+        _ => (None, t),
+    })
+}
+
+/// Without a number, a rule goes to the end.
+fn add_rule<T>(l: &mut Rules<T>, seq: Option<u32>, permit: bool, rule: T) {
+    let next = || l.last_key_value().map_or(5, |k| k.0.saturating_add(5));
+    let seq = seq.unwrap_or_else(next);
+    l.insert(seq, (permit, rule));
+}
+
 fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String> {
     match t {
         [f @ ("ip" | "ipv6"), "prefix-list", name, rest @ ..] => {
@@ -1450,10 +1467,10 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
             l.0.insert(seq, rule);
         }
         ["bgp", "as-path", "access-list", name, rest @ ..] => {
-            let rest = if let ["seq", _, r @ ..] = rest { r } else { rest };
+            let (seq, rest) = sequence(rest)?;
             let [act, re @ ..] = rest else { return Err("incomplete as-path list".into()) };
             let r = cisco_regex(&re.join(" "))?;
-            p.as_path_lists.entry(name.to_string()).or_default().0.push((*act == "permit", r));
+            add_rule(&mut p.as_path_lists.entry(name.to_string()).or_default().0, seq, *act == "permit", r);
         }
         ["bgp", kind @ ("community-list" | "large-community-list" | "extcommunity-list"), rest @ ..] => {
             let (exp, name, rest) = match rest {
@@ -1462,7 +1479,7 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
                 [n, r @ ..] => (n.parse::<u32>().is_ok_and(|x| (100..=500).contains(&x)), n, r),
                 _ => return Err("incomplete list".into()),
             };
-            let rest = if let ["seq", _, r @ ..] = rest { r } else { rest };
+            let (seq, rest) = sequence(rest)?;
             let [act, vals @ ..] = rest else { return Err("incomplete list".into()) };
             let map = match *kind {
                 "community-list" => &mut p.comm_lists,
@@ -1471,10 +1488,10 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
             };
             let permit = *act == "permit";
             let l = map.entry(name.to_string()).or_insert_with(|| {
-                if exp { CommList::Expanded(Default::default()) } else { CommList::Standard(vec![]) }
+                if exp { CommList::Expanded(Default::default()) } else { CommList::Standard(Default::default()) }
             });
             match l {
-                CommList::Expanded(r) => r.0.push((permit, cisco_regex(&vals.join(" "))?)),
+                CommList::Expanded(r) => add_rule(&mut r.0, seq, permit, cisco_regex(&vals.join(" "))?),
                 CommList::Standard(r) => {
                     let mut out = vec![];
                     match *kind {
@@ -1499,12 +1516,12 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
                             }
                         }
                     }
-                    r.push((permit, out));
+                    add_rule(r, seq, permit, out);
                 }
             }
         }
         ["mac", "access-list", name, rest @ ..] => {
-            let rest = if let ["seq", _, r @ ..] = rest { r } else { rest };
+            let (seq, rest) = sequence(rest)?;
             let bad = || "bad MAC address".to_string();
             let (act, mac) = match rest {
                 [act, "any"] => (act, ([0; 6], [0; 6])),
@@ -1517,7 +1534,7 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
                 }
                 _ => return Err("incomplete access-list".into()),
             };
-            p.mac_lists.entry(name.to_string()).or_default().push((*act == "permit", mac.0, mac.1));
+            add_rule(p.mac_lists.entry(name.to_string()).or_default(), seq, *act == "permit", mac);
         }
         ["bgp", "community", "alias", c, name] => {
             // Written as BGP prints it.

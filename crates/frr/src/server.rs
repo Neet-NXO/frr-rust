@@ -42,6 +42,8 @@ pub fn bind(path: &Path, users: bool) -> Result<UnixListener, String> {
 
 /// Sent by a client that has a terminal, instead of a command.
 pub const TERMINAL: &str = "\x01";
+/// Sent at the end of a script: what it has entered is complete.
+pub const FINISH: &str = "\x03";
 /// Before a line that is not part of an answer. Comes only between answers.
 pub const NOTICE: u8 = 2;
 
@@ -93,6 +95,8 @@ fn client(s: UnixStream, host: Arc<Host>) -> io::Result<()> {
             session.interactive = true;
             notices = session.listen().ok();
             true
+        } else if line.trim_end() == FINISH {
+            session.finish(&mut out)?
         } else if let Some(l) = line.strip_prefix('\t') {
             for c in session.complete(l.trim_end_matches('\n')) {
                 writeln!(out, "{c}")?;

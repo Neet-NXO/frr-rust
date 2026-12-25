@@ -799,8 +799,7 @@ impl Engine {
                 }
                 let mut list = vec![];
                 for (n, (p, r)) in tab.t.paths(d).iter().zip(&ranks).filter(|(p, _)| want(k, d, p)).enumerate() {
-                    let received = refused.then(|| tab.pre.get(&(d, p.peer, p.path_id))).flatten();
-                    let a = &self.store.get(received.copied().unwrap_or(p.attr)).attrs;
+                    let a = &self.store.get(if refused { self.store.raw(p.attr) } else { p.attr }).attrs;
                     let src = self.source(tab, d, p);
                     let rpki = self.rpki_state(inst, f, k, a);
                     c.paths += 1;

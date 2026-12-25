@@ -245,19 +245,17 @@ impl Instance for Running {
         self.h.loaded(all);
     }
     fn configure(&self, lines: &[ConfigLine]) -> Vec<Result<(), CmdError>> {
-        // Lists and route maps go first, as other lines may refer to them.
+        // Lists and route maps go along, as other lines may refer to them.
         let mut filters = self.filters.lock().unwrap_or_else(PoisonError::into_inner);
         let old = filters.clone();
         let lists: Vec<Option<Result<(), CmdError>>> = lines.iter().map(|l| match filters.configure(l) {
             Err(CmdError::Unknown) => None,
             r => Some(r),
         }).collect();
-        if *filters != old {
-            self.h.set_filters(filters.clone());
-        }
+        let moved = (*filters != old).then(|| filters.clone());
         drop(filters);
         let full: Vec<Option<String>> = lines.iter().zip(&lists).map(|(l, f)| full(l).filter(|_| f.is_none())).collect();
-        let mut results = self.h.configure(full.iter().flatten().cloned().collect()).into_iter();
+        let mut results = self.h.configure_with(moved, full.iter().flatten().cloned().collect()).into_iter();
         full.iter().zip(lists)
             .map(|(f, list)| if let Some(r) = list { r } else { match f.as_ref().and_then(|_| results.next()) {
                 None => Err(CmdError::Unknown),

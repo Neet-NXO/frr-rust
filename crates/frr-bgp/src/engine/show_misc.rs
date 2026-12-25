@@ -1110,17 +1110,16 @@ impl Engine {
                     self.send_capabilities(id);
                     continue;
                 }
-                ["in", "prefix-filter"] => {
-                    families.iter().for_each(|f| self.send_orf(id, *f, false));
-                    (true, false)
-                }
                 ["soft"] => (true, true),
-                ["soft", "in"] | ["in"] => (true, false),
+                ["soft", "in"] | ["in"] | ["in", "prefix-filter"] => (true, false),
                 ["soft", "out"] | ["out"] => (false, true),
                 _ => return "% Unknown command\n".into(),
             };
             for f in families {
                 if soft_in {
+                    // Asked for by hand: also look for routes that got lost.
+                    let soft = self.peer(id).af(f).is_some_and(|a| a.soft_reconfig);
+                    self.peer_mut(id).count[f as usize].refused |= !soft;
                     self.soft_in(id, f);
                 }
                 if soft_out {
