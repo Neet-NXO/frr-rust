@@ -1,7 +1,13 @@
 //! The RIB of a router is replaced while its protocols, which are in other processes, go on.
 
+use module_api::{Instance, Stop};
+use process::remote::{replace, Conn, End, Remote};
+use rib_api::*;
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
 use testnet::*;
 use zebra::module::ZebraModule;
 
@@ -95,4 +101,149 @@ fn protocols_go_on() {
     eventually("a new one", 20, || routes().contains("9.9.9.10 "));
     n.ip("link set eth0 down");
     eventually("all gone", 20, || !["9.9.9.9 ", "7.7.7.0/24 "].iter().any(|p| routes().contains(p)));
+}
+
+/// What the main process does for the RIB.
+struct Main<'a> {
+    ns: &'a Ns,
+    dir: PathBuf,
+    mgmt: UnixListener,
+    rib: UnixListener,
+}
+
+/// A process of the RIB.
+struct Process {
+    child: Child,
+    r: Remote,
+    end: Receiver<End>,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = (self.child.kill(), self.child.wait());
+    }
+}
+
+const CONFIG: &str = "ip protocol bgp route-map M\nip route 99.0.0.0/8 10.0.0.2\nip prefix-list L permit 20.0.0.0/8\nroute-map M permit 10\n match ip address prefix-list L";
+
+impl Main<'_> {
+    fn start(&self, name: &str) -> Process {
+        let fd = self.rib.try_clone().unwrap();
+        // It is to be inherited.
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::empty()).unwrap();
+        let mut c = Command::new("ip");
+        c.args(["netns", "exec", &self.ns.name]).arg(std::env::current_exe().unwrap()).args(["--exact", "a_process", "--include-ignored", "--nocapture"]);
+        c.env("UPGRADE_DIR", &self.dir).env("FRR_FD_rib", std::os::fd::AsRawFd::as_raw_fd(&fd).to_string()).env(name, "1");
+        let child = c.stdout(Stdio::null()).spawn().unwrap();
+        let conn = Conn::accept(self.mgmt.accept().unwrap().0).unwrap();
+        assert_eq!((&*conn.name, conn.takes_over), ("zebra", name == process::run::SUCCESSOR));
+        let (tx, end) = channel();
+        let r = Remote::new(conn, move |e| drop(tx.send(e))).unwrap();
+        let c = module_api::config::parse(CONFIG);
+        assert_eq!(r.configure(&c), vec![Ok(()); c.len()]);
+        r.loaded(true);
+        Process { child, r, end }
+    }
+}
+
+/// Not a test: see [`real_processes`].
+#[test]
+#[ignore]
+fn a_process() {
+    let Some(dir) = std::env::var_os("UPGRADE_DIR").map(PathBuf::from) else { return };
+    process::run::block_signals().unwrap();
+    process::child::run(Box::new(ZEBRA), process::run::Env::new(dir.clone(), dir), process::services::SERVICES)
+}
+
+/// As the program does it, with a process of its own for each. Some end at the wrong moment.
+#[test]
+fn real_processes() {
+    if !available() {
+        return;
+    }
+    let (r, n) = (Ns::new("r"), Ns::new("n"));
+    link((&r, "eth0", "10.0.0.1/24"), (&n, "eth0", "10.0.0.2/24"));
+    let dir = std::env::temp_dir().join(format!("upgrade-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let bind = |n: &str| UnixListener::bind(dir.join(n)).unwrap();
+    let m = Main { ns: &r, mgmt: bind("mgmt.sock"), rib: bind("rib.sock"), dir: dir.clone() };
+    let mut old = m.start("NOTHING");
+
+    let connect = || {
+        let (tx, rx) = channel();
+        (ipc::connect(&dir.join("rib.sock"), Proto::Bgp, Box::new(move |e| drop(tx.send(e)))).unwrap(), rx)
+    };
+    let add = |c: &dyn RibClient, p: &str| {
+        let mut b = RouteBatch::new(VrfId::DEFAULT);
+        let a = b.attrs(RouteAttrs::new(NextHopGroup::gateway("10.0.0.2".parse().unwrap()), 20));
+        b.add(p.parse().unwrap(), a);
+        c.submit(b).unwrap();
+    };
+    let routes = || r.ip("route");
+    let (c, events) = connect();
+    c.subscribe(Subscription { interfaces: true, vrfs: true, redistribute: vec![Proto::Static, Proto::Bgp], ..Default::default() }).unwrap();
+    c.track_nexthop(VrfId::DEFAULT, "99.1.1.1".parse().unwrap()).unwrap();
+    add(&*c, "20.0.0.0/8");
+    // Not for the kernel, by the route map.
+    add(&*c, "21.0.0.0/8");
+    eventually("routes", 20, || routes().contains("20.0.0.0/8") && routes().contains("99.0.0.0/8"));
+    std::thread::sleep(Duration::from_secs(1));
+    let told = || {
+        c.sync(5).unwrap();
+        std::iter::repeat_with(|| events.recv_timeout(Duration::from_secs(20)).unwrap()).take_while(|e| *e != RibEvent::Synced(5)).count()
+    };
+    assert!(told() > 3);
+    let before = routes();
+    for i in 0..9 {
+        let new = m.start(process::run::SUCCESSOR);
+        match i % 3 {
+            1 => {
+                // At once, or while the old one waits for its answer.
+                let signal = |s: &str| sh(&format!("kill -{s} {}", new.r.pid)).unwrap();
+                signal(if i == 1 { "KILL" } else { "STOP" });
+                let e = std::thread::scope(|s| {
+                    s.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(i * 50));
+                        signal("KILL");
+                    });
+                    replace(&old.r, &new.r)
+                });
+                assert!(e.is_err_and(|e| e.goes_on) && !old.r.has_ended());
+            }
+            _ => {
+                let t = Instant::now();
+                replace(&old.r, &new.r).unwrap_or_else(|e| panic!("{}", e.why));
+                println!("replaced in {:?}", t.elapsed());
+                assert_eq!(old.child.wait().unwrap().code(), Some(process::run::REPLACED));
+                let _ = old.end.recv().unwrap();
+                old = new;
+            }
+        }
+        assert_eq!(told(), 0, "{i}");
+        assert_eq!(routes(), before);
+        assert_eq!(n.ip("neigh").lines().filter(|l| l.contains("FAILED")).count(), 0);
+    }
+    assert!(old.r.running_config().contains("ip protocol bgp route-map M"));
+    add(&*c, "20.0.0.0/8");
+    add(&*c, "30.0.0.0/8");
+    assert_eq!(told(), 0);
+
+    // Restarted on purpose: clients have to connect again, but nothing is removed. The next one
+    // writes it with other ids of next hops.
+    let plain = |t: &str| t.split(' ').filter(|w| w.parse::<u32>().is_ok_and(|n| n < 1000) || w.parse::<u32>().is_err()).collect::<Vec<_>>().join(" ");
+    old.r.stop(Stop::Restart);
+    old.child.wait().unwrap();
+    assert_eq!(routes(), before);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)), Ok(RibEvent::Closed));
+    let next = m.start("FRR_RESTARTED");
+    let (c, _events) = connect();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(plain(&routes()), plain(&before));
+    add(&*c, "20.0.0.0/8");
+    c.sweep().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(plain(&routes()), plain(&before));
+    drop(next);
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1802,6 +1802,7 @@ dependencies = [
  "module-api",
  "nix",
  "ospf",
+ "process",
  "proto-rt",
  "rib-api",
  "rustix",

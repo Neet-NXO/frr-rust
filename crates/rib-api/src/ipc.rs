@@ -273,6 +273,7 @@ enum Halt {
 const RUN: u8 = 0;
 /// All threads leave everything as it is.
 const FREEZE: u8 = 1;
+/// They end once everything has been read.
 const END: u8 = 2;
 
 struct Shared {
@@ -287,8 +288,8 @@ struct Shared {
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// Those whose thread has stopped because of [`FREEZE`].
     frozen: Mutex<Vec<Session>>,
-    /// Connections by protocol, for [`Shared::enter`].
-    known: Mutex<Vec<(Proto, u64, UnixStream)>>,
+    /// All connections, with the protocol if they have said it, for [`Shared::enter`].
+    known: Mutex<Vec<(Option<Proto>, u64, UnixStream)>>,
     left: Condvar,
 }
 
@@ -390,9 +391,7 @@ impl Shared {
         all.sort_by_key(|s| s.id);
         // First all of them: somebody may wait for one that is lost.
         for s in &all {
-            if let Some(p) = s.c.proto {
-                self.know(p, s.id, &s.c.stream)?;
-            }
+            self.know(s.c.proto, s.id, &s.c.stream)?;
         }
         all.into_iter().for_each(|s| self.spawn(s));
         let s = self.clone();
@@ -415,6 +414,10 @@ impl Shared {
         self.left.notify_all();
         let a = lock(&self.acceptor).take();
         a.into_iter().for_each(|t| drop(t.join()));
+        if mode == END {
+            // What has been said until now still counts.
+            lock(&self.known).iter().for_each(|c| drop(c.2.shutdown(Shutdown::Read)));
+        }
         let all = std::mem::take(&mut *lock(&self.threads));
         all.into_iter().for_each(|t| drop(t.join()));
     }
@@ -424,7 +427,11 @@ impl Shared {
             match self.listener.accept().and_then(|(s, _)| s.set_nonblocking(true).map(|()| s)) {
                 Ok(stream) => {
                     let c = Connection { stream, purpose: None, proto: None, client: None, held: false, input: vec![], output: vec![] };
-                    self.spawn(Session { id: self.next.fetch_add(1, Relaxed), c, rib: None, events: None });
+                    let id = self.next.fetch_add(1, Relaxed);
+                    if let Err(e) = self.know(None, id, &c.stream) {
+                        eprintln!("client of the RIB: {e}");
+                    }
+                    self.spawn(Session { id, c, rib: None, events: None });
                 }
                 // Out of file descriptors, probably.
                 Err(_) => std::thread::sleep(Duration::from_millis(100)),
@@ -433,12 +440,15 @@ impl Shared {
     }
 
     fn spawn(self: &Arc<Self>, s: Session) {
-        let me = self.clone();
+        let (me, id) = (self.clone(), s.id);
         let mut g = lock(&self.threads);
         g.retain(|t| !t.is_finished());
         match self.thread("rib-client", move || me.session(s)) {
             Ok(t) => g.push(t),
-            Err(e) => eprintln!("client of the RIB: {e}"),
+            Err(e) => {
+                eprintln!("client of the RIB: {e}");
+                self.forget(id);
+            }
         }
     }
 
@@ -454,22 +464,30 @@ impl Shared {
         Ok(())
     }
 
-    fn know(&self, proto: Proto, id: u64, s: &UnixStream) -> io::Result<()> {
+    fn know(&self, proto: Option<Proto>, id: u64, s: &UnixStream) -> io::Result<()> {
         let mut all = lock(&self.known);
-        if !all.iter().any(|c| c.1 == id) {
-            all.push((proto, id, s.try_clone()?));
+        match all.iter_mut().find(|c| c.1 == id) {
+            Some(c) => c.0 = proto,
+            None => all.push((proto, id, s.try_clone()?)),
         }
+        self.left.notify_all();
         Ok(())
+    }
+
+    fn forget(&self, id: u64) {
+        lock(&self.known).retain(|c| c.1 != id);
+        self.left.notify_all();
     }
 
     /// A protocol that has crashed may be back before everything it had sent is
     /// processed. Wait for that, or its new routes would be held as old ones.
     fn enter(&self, proto: Proto, id: u64, s: &UnixStream) -> Result<(), Halt> {
-        self.know(proto, id, s)?;
+        self.know(Some(proto), id, s)?;
         let mut all = lock(&self.known);
-        let dead: Vec<u64> = all.iter().filter(|c| c.0 == proto && c.1 < id && hung_up(&c.2)).map(|c| c.1).collect();
-        while all.iter().any(|c| dead.contains(&c.1)) {
-            if self.mode.load(Acquire) != RUN {
+        let dead: Vec<u64> = all.iter().filter(|c| c.1 < id && hung_up(&c.2)).map(|c| c.1).collect();
+        // One that has not said what it is may be of this protocol as well.
+        while all.iter().any(|c| dead.contains(&c.1) && c.0.is_none_or(|p| p == proto)) {
+            if self.mode.load(Acquire) == FREEZE {
                 return Err(Halt::Stopped);
             }
             all = self.left.wait(all).unwrap_or_else(|e| e.into_inner());
@@ -481,7 +499,7 @@ impl Shared {
     fn session(self: Arc<Self>, mut s: Session) {
         let mut input = Input { to: s.c.input.len(), buf: std::mem::take(&mut s.c.input), from: 0 };
         let mut writer = None;
-        let mut why = self.greet(&mut s, &mut input).and_then(|()| self.converse(&mut s, &mut input, &mut writer)).unwrap_or_else(|h| h);
+        let why = self.greet(&mut s, &mut input).and_then(|()| self.converse(&mut s, &mut input, &mut writer)).unwrap_or_else(|h| h);
         if matches!(why, Halt::Stopped) && self.mode.load(Acquire) == FREEZE {
             let rest = writer.take().map(|(w, wake): (Writer, Wake)| {
                 if let Some(to) = wake.upgrade() {
@@ -490,16 +508,11 @@ impl Shared {
                 w.join().ok().flatten()
             });
             s.c.input = input.buf[input.from..input.to].to_vec();
-            match rest {
-                // It has lost the client, or the RIB has.
-                Some(None) => why = Halt::Ended,
-                r => {
-                    if let Some(Some((events, out))) = r {
-                        (s.events, s.c.output) = (Some(events), out);
-                    }
-                    return lock(&self.frozen).push(s);
-                }
+            // It may have lost the client. What that has said before is still to be read.
+            if let Some(Some((events, out))) = rest {
+                (s.events, s.c.output) = (Some(events), out);
             }
+            return lock(&self.frozen).push(s);
         }
         if let Halt::Wrong(e) = &why {
             eprintln!("client of the RIB{}: {e}", s.c.proto.map_or(String::new(), |p| format!(" ({})", p.name())));
@@ -515,8 +528,7 @@ impl Shared {
         if let Some((w, _)) = writer {
             let _ = w.join();
         }
-        lock(&self.known).retain(|c| c.1 != s.id);
-        self.left.notify_all();
+        self.forget(s.id);
     }
 
     /// Until the client can say what it wants from the RIB.
@@ -568,18 +580,20 @@ impl Shared {
 
     /// Carry out what the client says, while another thread writes what the RIB says.
     fn converse(self: &Arc<Self>, s: &mut Session, input: &mut Input, writer: &mut Option<(Writer, Wake)>) -> Result<Halt, Halt> {
-        let (Some(rib), Some(events)) = (&s.rib, s.events.take()) else { return Ok(Halt::Closed) };
-        let (me, stream, wake, out) = (self.clone(), s.c.stream.try_clone()?, events.to.clone(), std::mem::take(&mut s.c.output));
-        let w = std::thread::Builder::new().name("rib-events".into()).spawn(move || {
-            (me.start)();
-            let r = me.write_events(&stream, events, out);
-            if r.is_none() {
-                // The RIB is gone, or the client.
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-            r
-        })?;
-        *writer = Some((w, wake));
+        let Some(rib) = &s.rib else { return Ok(Halt::Closed) };
+        if let Some(events) = s.events.take() {
+            let (me, stream, wake, out) = (self.clone(), s.c.stream.try_clone()?, events.to.clone(), std::mem::take(&mut s.c.output));
+            let w = std::thread::Builder::new().name("rib-events".into()).spawn(move || {
+                (me.start)();
+                let r = me.write_events(&stream, events, out);
+                if r.is_none() {
+                    // The RIB is gone, or the client.
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+                r
+            })?;
+            *writer = Some((w, wake));
+        }
         loop {
             let r = match input.message(&s.c.stream, self)? {
                 Request::Bye => return Ok(Halt::Bye),
@@ -658,7 +672,7 @@ impl Input {
     }
 
     fn message(&mut self, s: &UnixStream, by: &Shared) -> Result<Request, Halt> {
-        if by.mode.load(Acquire) != RUN {
+        if by.mode.load(Acquire) == FREEZE {
             return Err(Halt::Stopped);
         }
         let n = self.need(4, s, by)?;
@@ -1201,6 +1215,54 @@ mod tests {
         until("not all", || lock(&log).len() >= 7);
         assert_eq!(*lock(&log), ["connect bgp", "8 routes", "8 routes", "8 routes", "hold 300", "drop 7", "connect bgp"]);
         drop(old);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Two of the same protocol wait to be served, and the first one is gone already, before it
+    /// was known what it is.
+    #[test]
+    fn one_after_the_other() {
+        let (path, listener) = socket("queue");
+        for _ in 0..100 {
+            let log = Arc::default();
+            let old = begin(&listener, vec![], &log);
+            let [mut first, mut second] = [0; 2].map(|_| dial(&path, USE).unwrap());
+            old.2.freeze();
+            for (c, n) in [(&mut first, 9), (&mut second, 8)] {
+                let mut b = vec![];
+                [Request::Hello(Proto::Bgp), Request::Submit(batch()), Request::HoldRoutes(Duration::from_secs(n))].iter().for_each(|r| put_message(r, &mut b));
+                c.write_all(&b).unwrap();
+            }
+            drop(first);
+            let _next = begin(&listener, old.2.connections().unwrap(), &log);
+            until("not all", || lock(&log).len() >= 7);
+            assert_eq!(*lock(&log), ["connect bgp", "8 routes", "hold 9", "drop 7", "connect bgp", "8 routes", "hold 8"]);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// One says goodbye and goes, so that nothing can be told to it any more, while all are to
+    /// stop. Its last word counts all the same.
+    #[test]
+    fn goodbye_while_freezing() {
+        let (path, listener) = socket("goodbye");
+        for i in 0..200 {
+            let log = Arc::default();
+            let old = begin(&listener, vec![], &log);
+            let c = connect(&path, Proto::Bgp, Box::new(|_| {})).unwrap();
+            until("no client", || lock(&log).len() == 1);
+            old.2.freeze();
+            c.submit(batch()).unwrap();
+            drop(c);
+            (0..10).for_each(|n| lock(&old.1.sinks)[0](RibEvent::Synced(n)));
+            old.2.resume().unwrap();
+            std::thread::sleep(Duration::from_micros(i % 10 * 20));
+            old.2.freeze();
+            let next = begin(&listener, old.2.connections().unwrap(), &log);
+            until("not all", || lock(&log).iter().any(|l| l.starts_with("drop")));
+            assert_eq!(*lock(&log), ["connect bgp", "8 routes", "drop 7"], "{i}");
+            drop(next);
+        }
         let _ = std::fs::remove_file(&path);
     }
 }

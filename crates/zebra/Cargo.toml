@@ -36,9 +36,10 @@ path = "src/bin/zctl.rs"
 name = "ribbench"
 path = "src/bin/ribbench.rs"
 
-# A router with some of its protocols, for tests/upgrade.rs.
+# Processes, and a router with some of its protocols, for tests/upgrade.rs.
 [dev-dependencies]
 testnet = { path = "../testnet" }
+process = { path = "../process" }
 ospf = { path = "../ospf" }
 bfd = { path = "../bfd" }
 frr-bgp = { path = "../frr-bgp" }

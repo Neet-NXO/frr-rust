@@ -3161,8 +3161,8 @@ fn delays() {
     conf(&h, "ip route 20.0.0.0/8 10.0.1.2");
     eventually("route", route);
     assert_eq!(groups(), g);
-    conf(&h, "no ip route 20.0.0.0/8 10.0.1.2");
     let t = Instant::now();
+    conf(&h, "no ip route 20.0.0.0/8 10.0.1.2");
     eventually("gone in the end", || groups().is_empty());
     assert!(!have_objects() || t.elapsed() >= Duration::from_millis(1800), "{:?}", t.elapsed());
     // What waits takes effect at once if nothing is to wait any more.
