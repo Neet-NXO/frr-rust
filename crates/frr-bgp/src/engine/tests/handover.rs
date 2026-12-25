@@ -103,7 +103,7 @@ fn some_fd() -> OwnedFd {
 impl Sim {
     /// What the session layer says of its session.
     fn resting(&self, queue: Vec<Out>, at: usize) -> Resting {
-        Resting { peer: self.id, epoch: self.epoch, fd: some_fd(), read: vec![255, self.id as u8], slow: 3, queue, at }
+        Resting { peer: self.id, epoch: self.epoch, fd: some_fd(), read: vec![255, self.id as u8], slow: 3, queue, at, more: None }
     }
 }
 
@@ -413,7 +413,7 @@ fn the_format_stays() {
     let old: Vec<(String, Val, usize)> = rmp_serde::from_slice(&bytes).unwrap();
     let old: Vec<Seen> = old.into_iter().map(|r| (r.0, r.1, Arc::new((0..r.2).map(|_| some_fd()).collect()))).collect();
     let (e, _) = adopt(&n, |r| *r = old.clone()).unwrap();
-    let rest = e.live_peers().map(|p| Resting { peer: p.id, epoch: p.epoch, fd: some_fd(), read: vec![255, p.id as u8], slow: 3, queue: vec![], at: 0 });
+    let rest = e.live_peers().map(|p| Resting { peer: p.id, epoch: p.epoch, fd: some_fd(), read: vec![255, p.id as u8], slow: 3, queue: vec![], at: 0, more: None });
     let new = written(|to| e.export(to, rest.collect(), vec![(None, some_fd())]));
     /// Without what the later version adds.
     fn known(new: &Val, old: &Val) -> Val {

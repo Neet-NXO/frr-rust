@@ -22,6 +22,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -166,7 +167,7 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                     peers.insert(l.peer, Entry { peer: l.peer, vrf: l.sess.vrf.clone(), addr: l.conf.addr, password: l.conf.password.clone(), tx });
                     let other_as = l.sess.dual_as.is_some() && l.neg.local_as != l.sess.local_as;
                     let p = Task { peer: l.peer, conf: l.conf, sess: l.sess, stats: l.stats, engine: engine.clone(), other_as: other_as.into(), next: Default::default(), calm: calm.into() };
-                    let u = Up { epoch: l.epoch, neg: l.neg, fd: l.fd, families: l.families, out: l.out, queued: l.queued, before: Some((l.read, l.slow, l.at)) };
+                    let u = Up { epoch: l.epoch, neg: l.neg, fd: l.fd, families: l.families, out: l.out, queued: l.queued, before: Some((l.read, l.slow, l.at, l.more)) };
                     tasks.spawn(p.run(rx, Some(Box::new(u))));
                 }
                 Some(Ctl::Listeners { all, default: d }) => {
@@ -400,8 +401,8 @@ struct Up {
     families: Arc<Mutex<Vec<Family>>>,
     out: mpsc::UnboundedReceiver<Out>,
     queued: Arc<AtomicUsize>,
-    /// Another process had it: see `read`, `slow` and `at` of [`Resting`].
-    before: Option<(Vec<u8>, u32, usize)>,
+    /// Another process had it: see `read`, `slow`, `at` and `more` of [`Resting`].
+    before: Option<(Vec<u8>, u32, usize, Option<OwnedFd>)>,
 }
 
 /// What becomes of the task that reads or writes.
@@ -936,7 +937,7 @@ impl Task {
             return End::Down;
         };
         let (hold, restartable, greet) = (neg.hold, neg.gr.is_some(), before.is_some());
-        let (mut read, slow, at) = before.unwrap_or_default();
+        let (mut read, slow, at, more) = before.unwrap_or_default();
         let ctx = ParseCtx {
             as4: neg.as4,
             ebgp: self.ebgp(neg.remote_as),
@@ -982,7 +983,8 @@ impl Task {
             w,
             rx: out,
             first: VecDeque::new(),
-            at,
+            at: at + more.map_or(0, written),
+            told: None,
             scratch: vec![],
             close: Some(close_rx),
             park: parked,
@@ -1106,7 +1108,6 @@ impl Task {
             Ok(Ended::Parked(w)) => w,
             r => return Err(Some(ended(r))),
         };
-        w.finish_message(Duration::from_millis(100)).await;
         let mut reader = None;
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1123,6 +1124,7 @@ impl Task {
                     *done = None;
                 }
                 _ = tick.tick() => {
+                    w.finish_message();
                     let due = |k| last.is_none_or(|t: Instant| t.elapsed() + tick.period() >= k);
                     if w.keepalive.is_some_and(due) && w.keep_alive() {
                         last = Some(Instant::now());
@@ -1166,6 +1168,15 @@ impl Task {
             }
         }
     }
+}
+
+/// The sum of the numbers that have come.
+fn written(more: OwnedFd) -> usize {
+    use io::Read;
+    let (mut s, mut b) = (UnixStream::from(more), vec![]);
+    // It ends with an error if the other process is still there.
+    let _ = s.set_nonblocking(true).and_then(|()| s.read_to_end(&mut b));
+    b.as_chunks().0.iter().map(|n| u32::from_ne_bytes(*n) as usize).sum()
 }
 
 /// Why a reader or writer has ended.
@@ -1494,6 +1505,8 @@ struct Writer {
     first: VecDeque<Out>,
     /// How much of the first one has been written.
     at: usize,
+    /// Gets what is written of it by [`Writer::finish_message`]: see `more` of [`Resting`].
+    told: Option<UnixStream>,
     /// The first one with our next hop, if it has places for that.
     scratch: Vec<u8>,
     close: Option<oneshot::Receiver<Notification>>,
@@ -1656,9 +1669,9 @@ impl Writer {
         end.min(data.len()) - self.at.min(data.len())
     }
 
-    /// Write the rest of it, if the neighbour takes it in this time.
-    async fn finish_message(&mut self, limit: Duration) {
-        let until = tokio::time::Instant::now() + limit;
+    /// Write the rest of it, as far as the neighbour takes it.
+    fn finish_message(&mut self) {
+        use io::Write;
         loop {
             let n = self.missing();
             let data = octets(&self.first, &self.scratch);
@@ -1668,8 +1681,11 @@ impl Writer {
                 }
                 return;
             }
-            match tokio::time::timeout_at(until, self.w.write(&data[self.at..self.at + n])).await {
-                Ok(Ok(k)) if k > 0 => self.at += k,
+            match self.w.try_write(&data[self.at..self.at + n]) {
+                Ok(k) if k > 0 => {
+                    self.at += k;
+                    let _ = self.told.as_mut().map(|t| t.write_all(&(k as u32).to_ne_bytes()));
+                }
                 _ => return,
             }
         }
@@ -1690,6 +1706,11 @@ impl Writer {
             self.first.push_back(o);
         }
         let fd = self.w.as_ref().as_fd().try_clone_to_owned()?;
-        Ok(Resting { peer, epoch, fd, read: r.buf[..r.n].to_vec(), slow: r.slow, queue: self.first.iter().cloned().collect(), at: self.at })
+        let mut more = None;
+        if self.missing() > 0 {
+            let (a, b) = UnixStream::pair()?;
+            (self.told, more) = (Some(a), Some(b.into()));
+        }
+        Ok(Resting { peer, epoch, fd, read: r.buf[..r.n].to_vec(), slow: r.slow, queue: self.first.iter().cloned().collect(), at: self.at, more })
     }
 }

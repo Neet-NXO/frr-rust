@@ -371,6 +371,39 @@ fn a_closed_window() {
     drop(from);
 }
 
+/// A neighbour that begins to read again while nobody writes gets KEEPALIVEs in time.
+#[test]
+fn a_window_opens_again() {
+    let p = port();
+    let mut conf = side(66, 67, p, 65002, " neighbor 127.0.0.67 passive\n neighbor 127.0.0.68 remote-as 65001\n neighbor 127.0.0.68 passive\n");
+    conf += " neighbor 127.0.0.68 timers 0 0\n";
+    let mut d = Node::start("127.0.0.66", p, &conf);
+    let mut m = Manual::connect(67, 66, p);
+    m.establish(&Manual::open(67));
+    let mut from = Manual::connect(68, 66, p);
+    from.establish(&Open { hold: 0, ..Manual::open(68) });
+    // More than the kernel has room for, whatever that is.
+    for i in 0..20 {
+        for n in i * 1000..(i + 1) * 1000 {
+            let mut at = Attrs { nexthop: "127.0.0.68".parse().unwrap(), flags: F_NEXTHOP, as_path: aspath::from_seq(&[65001]), ..Default::default() };
+            at.set_communities((n..n + 900).collect());
+            from.s.write_all(&one(n, Some(&at))).unwrap();
+        }
+        m.s.write_all(&wire::keepalive()).unwrap();
+        d.updates(68, (i + 1) * 1000);
+    }
+    let mut t = None;
+    d.try_replace(|| {
+        std::thread::sleep(Duration::from_millis(500));
+        t = Some(std::thread::spawn(move || listen(&mut m, Duration::from_secs(6)).1));
+        std::thread::sleep(Duration::from_secs(4));
+        Ok(())
+    }).unwrap();
+    let pause = t.unwrap().join().unwrap();
+    assert!(pause < Duration::from_millis(1900), "{pause:?} without a message");
+    drop(from);
+}
+
 /// Routes come and go all the time: in the end both sides know the same.
 #[test]
 fn routes_change_meanwhile() {

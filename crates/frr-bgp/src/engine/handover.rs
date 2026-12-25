@@ -62,6 +62,9 @@ pub struct Resting {
     /// What is still to be sent, and how much of the first one has been.
     pub queue: Vec<Out>,
     pub at: usize,
+    /// If that is in the middle of a message, the rest is still written as soon as that is
+    /// possible, and KEEPALIVEs behind it. From here comes how much of it, as numbers of 32 bits.
+    pub more: Option<OwnedFd>,
 }
 
 /// A session of an earlier process that goes on.
@@ -76,6 +79,7 @@ pub struct Live {
     pub read: Vec<u8>,
     pub slow: u32,
     pub at: usize,
+    pub more: Option<OwnedFd>,
     pub out: tokio::sync::mpsc::UnboundedReceiver<Out>,
     pub queued: Arc<AtomicUsize>,
     pub families: Arc<std::sync::Mutex<Vec<Family>>>,
@@ -236,7 +240,7 @@ struct PeerState {
     errors: u64,
     #[serde(default)]
     bfd: Option<(bfd_api::SessionKey, bool)>,
-    /// With the descriptor of the connection.
+    /// With `more` of [`Resting`], if there is one, and the connection.
     session: Option<SessionState>,
 }
 
@@ -515,7 +519,7 @@ impl Engine {
         // Neighbours of one group have the same messages in their queues.
         let mut packs: HashMap<*const Packed, u32> = HashMap::new();
         for p in self.live_peers() {
-            let mut fd = None;
+            let mut fds = vec![];
             let mut session = None;
             if let Some(s) = &p.sess {
                 let r = rest.remove(&(p.id, p.epoch)).ok_or_else(|| format!("the session with {} is ending", p.name()))?;
@@ -549,7 +553,8 @@ impl Engine {
                     queue,
                     at: r.at,
                 });
-                fd = Some(r.fd);
+                fds.extend(r.more);
+                fds.push(r.fd);
             }
             let fams = |f: fn(&AfCount) -> bool| FAMILIES.into_iter().filter(|x| f(&p.count[*x as usize])).collect();
             let s = PeerState {
@@ -586,7 +591,7 @@ impl Engine {
                 bfd: p.bfd,
                 session,
             };
-            to.put_with("neighbor", &s, &fd.iter().map(|f| f.as_fd()).collect::<Vec<_>>())?;
+            to.put_with("neighbor", &s, &fds.iter().map(|f| f.as_fd()).collect::<Vec<_>>())?;
         }
         Ok(())
     }
@@ -613,6 +618,7 @@ struct Pending {
     peer: PeerId,
     s: SessionState,
     fd: OwnedFd,
+    more: Option<OwnedFd>,
     out: tokio::sync::mpsc::UnboundedReceiver<Out>,
 }
 
@@ -692,8 +698,8 @@ impl Engine {
                     packs.push(Arc::new(Packed { data: p.data.0, nh_offsets: p.nh_offsets.u32s().collect(), messages: p.messages }));
                 }
                 "neighbor" => {
-                    let fd = r.fds.pop();
-                    pending.extend(self.adopt_peer(r.get()?, fd)?);
+                    let fds = std::mem::take(&mut r.fds);
+                    pending.extend(self.adopt_peer(r.get()?, fds)?);
                 }
                 "group" => {
                     let g: GroupOf = r.get()?;
@@ -835,7 +841,7 @@ impl Engine {
         Ok(())
     }
 
-    fn adopt_peer(&mut self, s: PeerState, fd: Option<OwnedFd>) -> Result<Option<Pending>, Fail> {
+    fn adopt_peer(&mut self, s: PeerState, mut fds: Vec<OwnedFd>) -> Result<Option<Pending>, Fail> {
         let n = &self.insts.get(s.inst).ok_or("a neighbour without an instance")?.conf;
         let conf = match &s.dynamic {
             Some(g) => n.groups.get(g).map(|t| from_group(t, g, s.conf)),
@@ -905,7 +911,7 @@ impl Engine {
                     since: s.since,
                     ifindex: s.ifindex,
                 });
-                pending = Some(Pending { peer: p.id, s, fd: fd.ok_or("a session without a connection")?, out });
+                pending = Some(Pending { peer: p.id, s, fd: fds.pop().ok_or("a session without a connection")?, more: fds.pop(), out });
             }
         }
         let id = p.id;
@@ -974,7 +980,7 @@ impl Engine {
     }
 
     fn session_adopted(&mut self, p: Pending, packs: &[Arc<Packed>]) -> Result<Live, Fail> {
-        let Pending { peer: id, s, fd, out } = p;
+        let Pending { peer: id, s, fd, more, out } = p;
         let p = self.peer(id);
         let sess = p.sess.as_ref().ok_or("no session")?;
         let groups = || self.insts[p.inst].tabs.iter().flatten().flat_map(|t| &t.groups);
@@ -993,7 +999,7 @@ impl Engine {
         }
         let (conf, conf2) = p.given.as_deref().cloned().unwrap_or_else(|| self.to_start(id, p.kind));
         let (queued, families) = (sess.out.queued.clone(), sess.out.families.clone());
-        Ok(Live { peer: id, epoch: p.epoch, conf, sess: conf2, stats: p.stats.clone(), neg: s.neg, fd, read: s.read.0, slow: s.slow, at: s.at, out, queued, families })
+        Ok(Live { peer: id, epoch: p.epoch, conf, sess: conf2, stats: p.stats.clone(), neg: s.neg, fd, read: s.read.0, slow: s.slow, at: s.at, more, out, queued, families })
     }
 
     fn sessions_adopted(&mut self, live: Vec<Live>, listeners: Vec<Listener>) {
