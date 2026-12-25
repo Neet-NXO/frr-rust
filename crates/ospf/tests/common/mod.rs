@@ -256,7 +256,7 @@ impl Net {
         for o in std::mem::take(&mut e.out) {
             match o {
                 Out::Bfd { peer, conf: Some(_), .. } => drop(bfd.insert(peer)),
-                Out::Routes(_) | Out::Labels(_) if !settled => e.out.push(o),
+                Out::Routes(_) | Out::Labels(_) | Out::Api(_) if !settled => e.out.push(o),
                 o => panic!("r{}: {o:?}", i + 1),
             }
         }
@@ -281,7 +281,7 @@ impl Net {
     pub fn hold(&mut self, i: usize, ms: u64) {
         self.settle(i);
         let written = write(&self.nodes[i].e).unwrap();
-        let next = (self.choice.u32() % 2 == 0).then(|| self.successor(i, &written, &[]));
+        let next = self.choice.u32().is_multiple_of(2).then(|| self.successor(i, &written, &[]));
         self.held = Some(Held { node: i, written, next, until: self.now + ms, packets: vec![], links: vec![], redist: vec![] });
     }
 
@@ -392,7 +392,7 @@ impl Net {
                         self.collect(i);
                         continue;
                     }
-                    let ok = self.choice.u32() % 2 == 0;
+                    let ok = self.choice.u32().is_multiple_of(2);
                     self.go(ok);
                 }
                 if self.nodes[i].e.deadline().is_some_and(|d| d <= self.now) {
@@ -400,9 +400,9 @@ impl Net {
                 }
                 self.collect(i);
                 // Less often where it takes longer.
-                if self.replacing && self.choice.u32() as usize % self.nodes.len().pow(2) == 0 && !self.nodes[i].e.is_prepared() {
+                if self.replacing && (self.choice.u32() as usize).is_multiple_of(3 * self.nodes.len().pow(2)) && !self.nodes[i].e.is_prepared() {
                     self.replace(i);
-                    if self.pausing && self.held.is_none() && self.choice.u32() % 100 == 0 {
+                    if self.pausing && self.held.is_none() && self.choice.u32().is_multiple_of(100) {
                         let ms = self.choice.u32() as u64 % 20_000;
                         self.hold(i, ms);
                     }

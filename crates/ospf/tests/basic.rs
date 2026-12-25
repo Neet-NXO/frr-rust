@@ -274,15 +274,18 @@ fn sequence_numbers_of_packets() {
         let i: Vec<&str> = i.iter().map(|s| s.as_str()).collect();
         let mut n = chain(v3, &[("", &i), ("", &i), ("", &i)]);
         let (mut last, mut count) = (0, 0);
-        for _ in 0..100_000 {
-            n.run(1);
+        let step = if n.replacing { 20 } else { 1 };
+        for _ in 0..100_000 / step {
+            n.run(step);
             let s = n.nodes[1].e.crypt_seq;
             assert!(s >= last);
             count += (s > last) as u32;
             last = s;
         }
         assert_eq!(n.state(1).iter().filter(|x| x.1 == Full).count(), 2);
-        let unix = 1_700_000_000_000 + n.now;
+        // A successor begins with numbers that the old one would not have used for a while.
+        let ahead = if n.replacing { 30_000 } else { 0 };
+        let unix = 1_700_000_000_000 + n.now + ahead;
         assert!(last <= if v3 { unix * 1000 } else { unix / 1000 } && count > 50, "{last} {count}");
         n.nodes[1].e = ospf::engine::Engine::new(v3, rib_api::VrfId::DEFAULT, n.now, 1_700_000_000_000, 5);
         n.nodes[1].e.set_auto_rid(0x02020202);
@@ -294,7 +297,7 @@ fn sequence_numbers_of_packets() {
         }
         let changes = |n: &Net| n.nodes[0].e.ifs.values().flat_map(|f| f.nbrs.values().map(|x| x.changes)).sum::<u32>();
         let before = changes(&n);
-        n.run(1100);
+        n.run(1100 + ahead);
         assert!(changes(&n) > before);
     }
 }

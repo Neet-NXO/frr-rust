@@ -202,10 +202,8 @@ impl<P: Protocol> Instance for Inst<P> {
     }
 
     fn loaded(&self, all: bool) {
-        if all && self.waits.load(Ordering::Acquire) {
-            if self.handle().is_some_and(|h| !h.sync()) {
-                module_api::warn!("the RIB takes long to answer");
-            }
+        if all && self.waits.load(Ordering::Acquire) && self.handle().is_some_and(|h| !h.sync()) {
+            module_api::warn!("the RIB takes long to answer");
         }
     }
 

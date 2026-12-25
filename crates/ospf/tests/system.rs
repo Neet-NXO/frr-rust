@@ -309,11 +309,13 @@ fn bfd_sessions() {
     assert!(t.elapsed() < Duration::from_secs(20));
 }
 
+type Sink = Box<dyn Fn(u32, bool) + Send + Sync>;
+
 /// LDP as OSPF knows it.
 #[derive(Default)]
 struct Labels {
     ready: Mutex<BTreeSet<u32>>,
-    sink: Mutex<Option<Box<dyn Fn(u32, bool) + Send + Sync>>>,
+    sink: Mutex<Option<Sink>>,
 }
 
 impl Labels {
@@ -327,7 +329,7 @@ impl Labels {
 }
 
 impl LdpSync for Labels {
-    fn watch(&self, sink: Box<dyn Fn(u32, bool) + Send + Sync>) -> Box<dyn Send + Sync> {
+    fn watch(&self, sink: Sink) -> Box<dyn Send + Sync> {
         self.ready.lock().unwrap().iter().for_each(|i| sink(*i, true));
         *self.sink.lock().unwrap() = Some(sink);
         Box::new(())

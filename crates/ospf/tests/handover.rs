@@ -175,7 +175,7 @@ fn refusals() {
         for _ in 0..2000 {
             let mut bad = all.clone();
             let at = rng.u32() as usize % bad.len();
-            if rng.u32() % 8 == 0 { bad.truncate(at) } else { bad[at] ^= 1 << (rng.u32() % 8) }
+            if rng.u32().is_multiple_of(8) { bad.truncate(at) } else { bad[at] ^= 1 << (rng.u32() % 8) }
             let Ok(r) = records(&bad) else { continue };
             let Some(Ok(mut i)) = r.first().map(ospf::handover::Import::new) else { continue };
             if r[1..].iter().all(|r| i.read(r).is_ok()) {
