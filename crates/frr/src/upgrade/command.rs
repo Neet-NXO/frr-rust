@@ -160,8 +160,9 @@ pub fn run(args: Vec<String>) -> ExitCode {
     let status = match status(&run_dir) {
         Ok(s) => s,
         Err(e) if UnixStream::connect(run_dir.join(format!("{CONTROL}.sock"))).is_ok() => return failed(&e),
-        Err(e) if UnixStream::connect(&vtysh).is_ok() => {
-            eprintln!("frr upgrade: {e}\nThe version that runs cannot go over to another one. Restart it once, which interrupts the protocols: systemctl restart frr");
+        // 1.0.0, which has no such socket. install.sh does not show this line.
+        Err(_) if UnixStream::connect(&vtysh).is_ok() => {
+            eprintln!("The version that runs is too old to hand over to another one. Restart it once, which interrupts the protocols: systemctl restart frr");
             return ExitCode::from(TOO_OLD);
         }
         Err(e) => {
