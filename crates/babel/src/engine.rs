@@ -754,7 +754,8 @@ impl Engine {
         for t in [Timer::Missed(k, false), Timer::Missed(k, true), Timer::Ihu(k)] {
             self.timers.cancel(&t);
         }
-        let all: Vec<Prefix> = self.table.iter().filter(|d| d.1.routes.contains_key(&k)).map(|d| *d.0).collect();
+        // What it has taken back itself is on its way out already.
+        let all: Vec<Prefix> = self.table.iter().filter(|d| d.1.routes.get(&k).is_some_and(|r| r.refmetric != INFINITY)).map(|d| *d.0).collect();
         for p in all {
             self.retract(p, k, now);
         }

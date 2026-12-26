@@ -348,6 +348,21 @@ fn neighbors_go() {
     assert_eq!((t.route(0, P6), t.route(1, P6)), ("unreachable".into(), "unreachable".into()));
 }
 
+/// What a neighbor has taken back is not kept longer because it has gone in the meantime.
+#[test]
+fn a_goodbye_and_the_end() {
+    let mut t = line(&WIRED.replace(" babel wired\n", " babel wired\n babel hello-interval 1000\n"));
+    t.run(secs(20));
+    t.nodes[2].e.stop();
+    t.collect();
+    t.dead.insert(2);
+    // 3.5 times the interval of updates
+    t.run(secs(55));
+    assert_eq!((t.route(1, P6), t.nodes[1].e.neighbors.len()), ("unreachable".into(), 1));
+    t.run(secs(2));
+    assert_eq!(t.route(1, P6), "none");
+}
+
 /// The better way breaks, and the other one is not feasible: this needs a new number.
 #[test]
 fn starvation() {

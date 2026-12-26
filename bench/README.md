@@ -6,6 +6,10 @@ in [`docs/images`](../docs/images) from the results.
 
 ![CPU time, completion time and memory of frr-rust relative to FRR 10.7.1](../docs/images/performance.en.svg)
 
+The CPU time alone, as the ratio of frr-rust to FRR:
+
+![CPU time of frr-rust divided by that of FRR 10.7.1](../docs/images/cpu-time.en.svg)
+
 ## What is measured
 
 All processes of the router together: with FRR `watchfrr`, `mgmtd`, `zebra`, `staticd` and

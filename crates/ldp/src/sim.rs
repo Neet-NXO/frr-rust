@@ -987,6 +987,30 @@ fn news_for_a_successor() {
     assert_eq!(have(&n), 300);
 }
 
+/// A route comes and goes several times before the neighbor answers, as while it is replaced.
+/// One release for each withdrawal is still to come then, and none is for the label of today.
+#[test]
+fn faster_than_the_answers() {
+    let mut n = Net::row(2, basic);
+    n.run(20);
+    let p = pfx("9.9.9.0/24");
+    let have = |n: &Net, r: u8, of: u8| n.ldp(r).bindings().get(&p).and_then(|b| if r == of { b.sent.values().next().copied() } else { b.received.get(&id(of)).copied() });
+    for times in 1..5 {
+        let l = &mut n.nodes[0].ldp;
+        for there in [true, false].into_iter().cycle().take(2 * times - 1) {
+            l.route(p, Proto::Ospf, Some(&connected(2)).filter(|_| there), n.now);
+        }
+        l.flush(n.now);
+        n.collect(0);
+        assert!(have(&n, 1, 1).is_some() && have(&n, 1, 1) == have(&n, 2, 1), "{times}");
+        n.nodes[0].ldp.route(p, Proto::Ospf, None, n.now);
+        n.nodes[0].ldp.flush(n.now);
+        n.collect(0);
+        assert_eq!((have(&n, 1, 1), have(&n, 2, 1)), (None, None), "{times}");
+        assert!(!n.ldp(1).bindings().contains_key(&p), "{times}");
+    }
+}
+
 /// Keepalives are sent before nothing can be sent for a while, hellos all the time.
 #[test]
 fn while_nobody_works() {
