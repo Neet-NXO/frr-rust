@@ -518,6 +518,23 @@ pub(super) fn gr(o: &mut Open) {
     o.gr = Some(GrCap { restarting: false, notification: true, time: 100, families: vec![(V4Unicast, true)] });
 }
 
+/// The first neighbour of a kind sends its routes before there is a second one.
+#[test]
+fn the_second_gets_what_the_first_has_sent() {
+    let mut n = net(&[11], " neighbor 10.0.0.12 remote-as 65012\n neighbor 10.0.0.13 remote-as 65013\n");
+    n.send(11, "10.1.0.0/16", "");
+    n.run();
+    n.up(12);
+    n.run();
+    assert_eq!(n.sims[&12].adj.keys().collect::<Vec<_>>(), ["10.1.0.0/16"]);
+    assert_eq!(n.sims[&12].eor, [V4Unicast]);
+    n.send(12, "10.2.0.0/16", "");
+    n.up(13);
+    n.run();
+    assert_eq!(n.sims[&13].adj.len(), 2);
+    assert_eq!(n.sims[&11].adj.keys().collect::<Vec<_>>(), ["10.2.0.0/16"]);
+}
+
 #[test]
 fn graceful_restart_helper() {
     let mut n = net(&[12], " neighbor 10.0.0.11 remote-as 65011\n");
