@@ -524,3 +524,17 @@ fn primary_address_of_routers_that_share_one() {
     assert!(line(&n, "172.16.0.0").contains("nh=10.0.0.100 ") && line(&n, "172.16.0.0").contains("Rmac:00:00:5e:00:01:01"));
     n.finish();
 }
+
+/// Without routes there is no head either, however long it took to find none.
+#[test]
+fn nothing_of_that_kind() {
+    let mut n = net(&[2, 3], " address-family l2vpn evpn\n  neighbor 10.0.0.2 activate\n  neighbor 10.0.0.3 activate\n");
+    for i in 0..9 {
+        n.evpn(2, &host([2, 0, 0, 0, 0, i], None, 10, 0), Some("rt=65000:10"));
+    }
+    for line in ["neighbors 10.0.0.3 routes", "rd 1:1", "rd 1:1 tags", "route type 5"] {
+        assert_eq!(n.cmd(&format!("show bgp l2vpn evpn {line}")), "No EVPN prefixes exist that match\n", "{line}");
+    }
+    let o = n.cmd("show bgp l2vpn evpn");
+    assert_eq!((o.matches("Network").count(), o.matches("Route Distinguisher").count()), (1, 1), "{o}");
+}

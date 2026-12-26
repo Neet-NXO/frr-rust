@@ -748,7 +748,10 @@ impl Engine {
             if rules {
                 o += if js { "[" } else { "" };
             } else if !js {
-                o = self.table_head(inst, f, tab.version, style);
+                // Without routes there is no head for EVPN, so it waits for the first one.
+                if f != Family::Evpn {
+                    o = self.table_head(inst, f, tab.version, style);
+                }
             } else if f == Family::Evpn {
                 o.push('{');
             } else {
@@ -776,6 +779,9 @@ impl Engine {
                 if rd_family(f) && c.rd != rd_of(f, k).map(|r| r.0) {
                     let rd = rd_of(f, k).unwrap_or(RouteDist([0; 8]));
                     if !js {
+                        if f == Family::Evpn && c.rd.is_none() {
+                            o += &self.table_head(inst, f, tab.version, style);
+                        }
                         let _ = writeln!(o, "Route Distinguisher: {rd}");
                     } else {
                         let _ = write!(o, "{}\n\"{rd}\": {{", if c.rd.is_some() { "}," } else { "" });
@@ -870,7 +876,6 @@ impl Engine {
                 writeln!(o, "\n}}, \"totalRoutes\": {}, \"totalPaths\": {all}, \"numRoutes\": {n} }}", tab.t.len())
             }
             (_, Family::Evpn) if n == 0 => {
-                o.clear();
                 writeln!(o, "No EVPN prefixes exist{}", if tab.t.len() == 0 { "" } else { " that match" })
             }
             (_, Family::Evpn) if matches!(style, Style::Tags | Style::Overlay) => writeln!(o, "\nDisplayed {n} out of {} total prefixes", tab.t.len()),

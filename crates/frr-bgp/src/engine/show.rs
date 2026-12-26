@@ -34,6 +34,10 @@ pub struct Cursor {
     pub(super) first: bool,
     /// Which of several tables this is about; `true`: not begun yet.
     stage: (usize, bool),
+    /// The instances and families of a command about several tables, and how many instances there
+    /// were at its beginning. Others can come meanwhile.
+    parts: Vec<(usize, Option<Family>)>,
+    insts: usize,
 }
 
 pub struct Page {
@@ -95,8 +99,16 @@ impl Engine {
 
     /// Execute one operational or configuration command.
     pub(super) fn page(&mut self, line: &str, from: Option<Cursor>) -> Page {
+        let insts = from.as_ref().map_or(self.insts.len(), |c| c.insts);
+        let at = from.as_ref().map(|c| (c.stage, c.at));
         let mut cur = from;
         let text = self.run_command(line, &mut cur);
+        // Each part comes a bit further. If this one does not, what it is about has gone, and it
+        // would never end.
+        cur = cur.filter(|c| at != Some((c.stage, c.at)));
+        if let Some(c) = &mut cur {
+            c.insts = insts;
+        }
         Page { text, more: cur }
     }
 
@@ -272,7 +284,7 @@ impl Engine {
         if let ["vrf" | "view", v, rest @ ..] = r {
             insts = match self.instance(v) {
                 Some(i) => vec![i],
-                None if *v == "all" => (0..self.insts.len()).collect(),
+                None if *v == "all" => (0..cur.as_ref().map_or(self.insts.len(), |c| c.insts)).collect(),
                 None => return format!("% BGP instance {v} not found\n"),
             };
             r = rest;
@@ -334,6 +346,9 @@ impl Engine {
                 false => list.push((i, fam)),
             }
         }
+        if let Some(c) = cur.as_mut().filter(|c| !c.parts.is_empty()) {
+            list = std::mem::take(&mut c.parts);
+        }
         let (stage, fresh) = cur.as_ref().map_or((0, true), |c| c.stage);
         if fresh {
             *cur = None;
@@ -368,11 +383,14 @@ impl Engine {
                 *cur = None;
                 return part;
             }
-            true => "{}",
+            true => {
+                *cur = None;
+                "{}"
+            }
             false => &part,
         };
         match cur {
-            Some(c) => c.stage = (stage, false),
+            Some(c) => (c.stage, c.parts) = ((stage, false), list),
             None => {
                 let last = stage + 1 == list.len();
                 if js && every && insts.len() > 1 && (last || first(stage + 1)) {
@@ -381,7 +399,7 @@ impl Engine {
                 if last {
                     o += if js { "}\n" } else { "" };
                 } else {
-                    *cur = Some(Cursor::next(stage + 1));
+                    *cur = Some(Cursor { parts: list, ..Cursor::next(stage + 1) });
                 }
             }
         }
@@ -429,6 +447,8 @@ impl Engine {
                 let addr = |a: &str| a.parse().ok().and_then(|a| self.by_addr.get(&(inst, a)).copied());
                 let by_name = || self.by_addr.get(&(inst, crate::config::unnumbered_id(a))).copied();
                 let Some(p) = addr(a).or_else(by_name).or_else(|| self.live_peers().find(|p| p.inst == inst && (p.name() == *a || p.addr.is_some_and(|x| scope::bare(x).to_string() == *a))).map(|p| p.id)) else {
+                    // It can have gone since the last part.
+                    *cur = None;
                     return if js { "{\n  \"bgpNoSuchNeighbor\": true\n}\n".into() } else { "% No such neighbor in this view/vrf\n".into() };
                 };
                 match rest {

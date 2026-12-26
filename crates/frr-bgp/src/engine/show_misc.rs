@@ -409,7 +409,10 @@ impl Engine {
             // One after the other would need too much memory at once.
             return match list.first().and_then(|(_, f, _, g)| Some((f, g.members.first()?.id))) {
                 Some((f, id)) => self.show_advertised(inst, self.peer(id).fam(*f), id, js, cur, &|_, _| true),
-                None => String::new(),
+                None => {
+                    *cur = None;
+                    String::new()
+                }
             };
         }
         let mut o = String::new();
