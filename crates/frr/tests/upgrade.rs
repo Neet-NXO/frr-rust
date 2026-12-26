@@ -1,5 +1,6 @@
 //! A router in the middle with everything it can do is upgraded, with all of its processes.
-//! Its neighbours are not to notice.
+//! Its neighbours are not to notice. With UPGRADE_FROM=PROGRAM it goes from that one to this
+//! one and back.
 
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -171,7 +172,7 @@ fn nobody_notices() {
         let was = x.children();
         let before = l.watch();
         std::thread::sleep(Duration::from_secs(2));
-        let o = Command::new(env!("CARGO_BIN_EXE_frr")).args(["upgrade", "--all", "-s"]).arg(x.dir.join("vtysh.sock")).arg("-R").arg(&x.dir).output().unwrap();
+        let o = Command::new(if round == 1 { env!("CARGO_BIN_EXE_frr").into() } else { router::before() }).args(["upgrade", "--all", "-s"]).arg(x.dir.join("vtysh.sock")).arg("-R").arg(&x.dir).output().unwrap();
         let t = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
         println!("{t}");
         assert!(o.status.success() && !t.contains("restarted"), "{t}\n{}", l.log(1));
