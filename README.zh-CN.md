@@ -1,7 +1,7 @@
 # frr-rust
 
 [![CI](https://github.com/neet-nxo/frr-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/neet-nxo/frr-rust/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: GPL-2.0-or-later](https://img.shields.io/badge/license-GPL--2.0--or--later-blue.svg)](LICENSE)
 
 [English](README.md) | 简体中文
 
@@ -673,8 +673,10 @@ GitHub 工作流运行 Clippy、全部测试和软件包构建。对于拉取请
 
 ## 许可证
 
-frr-rust 采用 [MIT 许可证](LICENSE)。
+frr-rust 是自由软件，采用 [GNU 通用公共许可证](LICENSE)第 2 版，或由使用者选择任何更新的版本（`GPL-2.0-or-later`）。FRR 采用相同的许可证。1.0.0、10.7.1 和 10.7.1-1 以 MIT 许可证发布。
 
-`crates/northbound/yang/` 中的 YANG 模块和 `crates/northbound/proto/` 中的接口定义来自 FRR 和 IETF，适用其各自的许可证；`frr-pathd`、`frr-deviations-ietf-key-chain` 和 `ietf-syslog-types` 由本项目编写。详见 [`debian/copyright`](debian/copyright)。
+程序中还包含第三方库。其中一部分仅以 Apache License 2.0 提供，该许可证与 GPL 第 3 版兼容，与第 2 版不兼容，因此编译后的程序整体按第 3 版分发。全部第三方库的声明位于软件包的 `/usr/share/doc/frr-rust` 目录下的 `third-party-licenses.txt`。
+
+`crates/northbound/yang/` 中的 YANG 模块和 `crates/northbound/proto/` 中的接口定义来自 FRR 和 IETF，适用其各自的许可证；`frr-pathd`、`frr-deviations-ietf-key-chain` 和 `ietf-syslog-types` 由本项目编写。补丁 `tools/sharpd-prefixes.patch` 和 `tools/uml.patch` 仅用于性能测试和测试，修改的是 FRR 和 Linux 的文件，适用这些文件的许可证。详见 [`debian/copyright`](debian/copyright)。
 
 本项目与 FRRouting 项目没有隶属关系。
