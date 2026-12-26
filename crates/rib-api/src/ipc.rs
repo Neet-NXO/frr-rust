@@ -874,6 +874,19 @@ mod tests {
         }
     }
 
+    /// Whatever it has not read, a process that ends has ended.
+    #[test]
+    fn an_end_with_something_unread() {
+        let (mut s, mut client) = UnixStream::pair().unwrap();
+        let (mut b, mut buf) = (vec![], vec![]);
+        put_message(&7u32, &mut b);
+        client.write_all(&b).unwrap();
+        s.write_all(&b).unwrap();
+        drop(client);
+        assert_eq!(read_message::<u32>(&mut s, &mut buf).unwrap(), Some(7));
+        assert_eq!(read_message::<u32>(&mut s, &mut buf).unwrap(), None);
+    }
+
     #[test]
     fn encoding_stays() {
         wire::golden(concat!(env!("CARGO_MANIFEST_DIR"), "/src/requests.hex"), &requests());
