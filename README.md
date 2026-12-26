@@ -266,7 +266,7 @@ The rules are replaced as described above. The old routes are removed when the l
 - BGP has recovered when all configured neighbors have sent End-of-RIB. The maximum waiting time is the value of `bgp graceful-restart restart-time`.
 - OSPF has recovered when its graceful restart is complete, or 60 seconds after the start if none takes place. If `graceful-restart` is configured, the maximum waiting time is its grace period.
 - IS-IS, OpenFabric, RIP, RIPng, EIGRP and Babel are considered recovered 60 seconds after the start.
-- For protocols that do not report recovery, such as LDP and NHRP, the period specified with `-g` applies. The same applies to protocols without a restart time of their own.
+- For protocols that do not report recovery, such as LDP and NHRP, the period specified with `-g` applies. This period is also the maximum waiting time for protocols without a restart time of their own.
 
 ### Policy routing with packet modification
 
