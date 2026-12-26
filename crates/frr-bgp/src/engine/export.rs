@@ -1461,11 +1461,16 @@ impl Engine {
                     self.release(a, 1);
                 }
                 tab.groups[i].members.push(m);
-                if tab.groups[i].full {
-                    tab.groups[i].eor.push(id);
+                if !tab.groups[i].full {
+                    tab.groups[i].replay(&self.view(inst, f.table(), &tab), id);
+                }
+                let g = &mut tab.groups[i];
+                // The routes of the only member until now are not in `out`.
+                if g.full || g.members.len() == 2 {
+                    g.full = true;
+                    g.dirty.clear();
+                    g.eor.push(id);
                 } else {
-                    let g = &tab.groups[i];
-                    g.replay(&self.view(inst, f.table(), &tab), id);
                     self.send_eor(id, f);
                 }
             }
