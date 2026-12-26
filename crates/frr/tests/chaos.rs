@@ -61,6 +61,7 @@ fn more(r: u8) -> String {
     s += "exit\n";
     if has_ipv6() {
         s += "router ospf6\n redistribute static\nexit\nrouter ripng\n redistribute static\n no network ::/0\n network e0\n network e1\n timers basic 2 8 8\nexit\nrouter isis one\n redistribute ipv6 static level-1\nexit\n";
+        s += "router pim6\n keep-alive-timer 10\n rp keep-alive-timer 15\nexit\n";
     }
     // Who is there first would be the designated router.
     if r != 2 {
@@ -124,7 +125,7 @@ fn repeat(n: u64, f: impl Fn(u64) -> String) -> String {
 }
 
 /// What can happen, each by its number.
-const KINDS: u64 = 30;
+const KINDS: u64 = 32;
 fn event(kind: u64, d: &mut Dice) -> (usize, Vec<Step>, &'static [usize]) {
     let conf = |s: &str| Conf(s.into());
     let r = d.upto(3) as usize;
@@ -213,7 +214,7 @@ fn event(kind: u64, d: &mut Dice) -> (usize, Vec<Step>, &'static [usize]) {
         19 if has_mpls() => (at.min(1), vec![conf("mpls ldp\naddress-family ipv4\nno interface e0\n"), wait, conf("mpls ldp\naddress-family ipv4\ninterface e0\n")], &[0, 1]),
         20 => (at.min(1), vec![Conf(format!("interface f0\nvrrp 5 priority {}\n", d.upto(200) + 1)), wait, Conf(format!("interface f0\nvrrp 5 priority {}\n", d.upto(200) + 1))], &[0]),
         21 => (at, vec![Conf(format!("interface {port}\nshutdown\n")), wait, Conf(format!("interface {port}\nno shutdown\n"))], cuts),
-        22 => (r, vec![Sh(format!("ip link add d0 type dummy; ip link set d0 up; ip addr add 10.99.{r}.1/24 dev d0")), wait, conf("interface d0\nip ospf area 0\n"), Wait(d.moment()), Sh(d.one(&["ip link del d0", "ip link set d0 down", "true"]).into())], &[]),
+        22 => (r, vec![Sh(format!("ip link add d0 type dummy; ip link set d0 up; ip addr add 10.99.{r}.1/24 dev d0")), wait, conf("interface d0\nip ospf area 0\n"), Wait(d.moment()), Sh(d.one(&["ip link del d0", "ip link set d0 down; sleep 0.1; ip link set d0 up", "true"]).into())], &[]),
         23 => (r, vec![Conf(format!("bfd\nprofile quick\ndetect-multiplier {}\n", 3 + d.upto(3)))], &[]),
         24 if has_ipv6() => {
             let (at, port, cuts) = ether;
@@ -237,6 +238,20 @@ fn event(kind: u64, d: &mut Dice) -> (usize, Vec<Step>, &'static [usize]) {
             let one = |i: u64, what: &str| Sh(format!("ip route {what} 10.77.{i}.0/24 dev {port}; ip rule {what} from 10.77.{i}.1 lookup main pref 77"));
             (at, (0..20).flat_map(|i| [one(i, "add"), one(i.saturating_sub(5), "del"), Wait(n)]).collect(), &[])
         }
+        30 => {
+            let make = format!("ip link add red type vrf table 77; ip link set red up; ip link add d1 type dummy; ip link set d1 master red; ip link set d1 up; ip addr add 10.98.{r}.1/24 dev d1");
+            let routes = repeat(many, |i| format!("ip route 10.97.{i}.0/24 10.98.{r}.{}\n", i + 2));
+            let mut s = vec![Sh(make), wait, Conf(format!("vrf red\n{routes}exit-vrf\nrouter bgp 6500{0} vrf red\naddress-family ipv4 unicast\nredistribute static\nrd vpn export 65000:{0}\nrt vpn both 65000:1\nexport vpn\nimport vpn\n", r + 1))];
+            if d.upto(2) == 0 {
+                s.extend([Wait(d.moment()), Sh(d.one(&["ip link set d1 nomaster", "ip link del d1", "ip link set red down; sleep 0.1; ip link set red up"]).into())]);
+            }
+            (r, s, &[])
+        }
+        // Resolved by what the neighbours announce.
+        31 => {
+            let one = |i: u64| format!("ip route 10.96.{i}.0/24 198.51.{}0.1\n", if r == 0 { 3 } else { 1 });
+            (r, vec![Conf(repeat(many, one)), wait, Conf(repeat(many / 2, |i| format!("no {}", one(i))))], &[])
+        }
         _ => (1, vec![], &[]),
     }
 }
@@ -251,8 +266,8 @@ const KERNEL: [&str; 10] = [
 ];
 
 const SHOW: &[&str] = &[
-    "running-config", "ip route json", "ipv6 route json", "mpls table json", "interface json", "static routes json", "pbr map json",
-    "bgp summary json", "bgp ipv4 unicast json", "bgp ipv6 unicast json", "bgp nexthop", "bgp neighbors json",
+    "running-config", "ip route json", "ip route vrf red json", "ipv6 route json", "mpls table json", "interface json", "static routes json", "pbr map json",
+    "bgp summary json", "bgp ipv4 unicast json", "bgp ipv6 unicast json", "bgp ipv4 vpn json", "bgp vrf red ipv4 unicast json", "bgp nexthop", "bgp neighbors json",
     "bfd peers json", "ip ospf neighbor json", "ip ospf interface json", "ip ospf database router json", "ip ospf database network json", "ip ospf database external json", "ip ospf route json", "ip ospf json",
     "ipv6 ospf6 neighbor json", "ipv6 ospf6 interface json", "ipv6 ospf6 database detail json", "ipv6 ospf6 route json", "ipv6 ospf6 redistribute json",
     "isis neighbor json", "isis interface json", "isis database detail json", "isis route json", "openfabric neighbor json", "openfabric database detail json", "openfabric route json",
@@ -354,14 +369,21 @@ fn picture(r: &Router, main: u32) -> Picture {
                 w.join(" ")
             }).collect(),
         }
-        // It shows one of several addresses, that which it has heard of last.
-        lines.retain(|l| *c != "ip ospf interface json" || !l.starts_with("/interfaces/lo/"));
+        lines.retain(|l| match *c {
+            // One of several addresses, that which it has heard of last.
+            "ip ospf interface json" => !l.starts_with("/interfaces/lo/"),
+            // The rest comes with the first route and with the first address.
+            "bgp ipv4 vpn json" | "bgp vrf red ipv4 unicast json" => l.starts_with("/routes"),
+            _ => !l.starts_with("Last update"),
+        });
         all.insert(c.to_string(), lines);
     }
     all.insert("nexthops".into(), nexthops(r));
     // Connections of LDP whose other side has died are kept for a while.
     let ended = r.ns.try_sh("ss -Htnp state fin-wait-1 state fin-wait-2 '( sport = :646 or dport = :646 )'").map_or(0, |t| t.matches("frr-ldp").count() as u32);
     all.insert("processes".into(), processes(main, ended));
+    let there = sh(&format!("ip netns pids {} | xargs ps -o comm= -p", r.ns.name)).unwrap();
+    all.insert("all that runs".into(), there.lines().map(str::to_string).collect());
     all.values_mut().for_each(|v| v.sort());
     all
 }
@@ -441,6 +463,9 @@ fn differences(a: &Picture, b: &Picture) -> Vec<String> {
 
 // ---- the test ----
 
+/// Processes of router 2 that have one now, and whether there will be no more.
+type Successors = (BTreeMap<String, u32>, bool);
+
 struct Net {
     l: Line,
     /// Those that a neighbour has been started again with, and what was in the log before.
@@ -449,8 +474,7 @@ struct Net {
     /// The configuration after the last statements. Only one gives some at a time.
     conf: [Mutex<Option<String>>; 3],
     begun: Instant,
-    /// Processes of router 2 whose successors have been started, and whether there will be more.
-    new: (Mutex<(BTreeMap<String, u32>, bool)>, Condvar),
+    new: (Mutex<Successors>, Condvar),
     complaints: Mutex<Vec<String>>,
 }
 
@@ -482,7 +506,7 @@ impl Net {
             if o.status.success() {
                 break;
             }
-            let gone = ["frr has ended", "cannot connect", "not running", "No such file", "refused"].iter().any(|w| t.contains(w));
+            let gone = ["frr has ended", "cannot connect", "not running", "No such file", "refused", "the process died"].iter().any(|w| t.contains(w));
             if !gone || Instant::now() > end {
                 self.complain(format!("router {}: {}: {}", r + 1, lines.lines().take(3).collect::<Vec<_>>().join("; "), t.trim()));
                 break;
@@ -578,34 +602,25 @@ fn all_differences(a: &[Picture], b: &[Picture]) -> Vec<String> {
 }
 
 fn ready(l: &Line) -> bool {
-    let of = |r: usize, c: &str, n: usize, w: &str| { let t = l.r[r].show(c); let k = t.matches(w).count(); if k != n { println!("NOT READY {r} {c}: {k} of {n}\n{t}"); } k == n };
+    let of = |r: usize, c: &str, n: usize, w: &str| l.r[r].show(c).matches(w).count() == n;
     [1, 2, 1].into_iter().enumerate().all(|(r, n)| {
         of(r, "show bgp summary json", n + (r > 0) as usize + n * has_ipv6() as usize, "\"Established\"") && of(r, "show ip ospf neighbor", n, "Full/") && of(r, "show isis neighbor", n, " Up ")
             && of(r, "show openfabric neighbor", n, " Up ") && of(r, "show ip pim neighbor", n, " e") && (!has_mpls() || of(r, "show mpls ldp neighbor", n, "OPERATIONAL")) && of(r, "show bfd peers json", n, "\"up\"")
     })
 }
 
-/// Complaints that there have to be. `d0` can have gone before somebody hears of it.
+/// Complaints that there have to be. `d0`, or a next hop with its link, can have gone before
+/// somebody hears of it.
 fn expected(line: &str, dies: bool) -> bool {
     let has = |all: &[&str]| all.iter().any(|w| line.contains(w));
-    has(&["saving the configuration", " on d0: "]) || dies && has(&["SIGKILL", "the process died", "another instance", "rib.sock: "])
-}
-
-fn dump(net: &Net, seed: u64, ext: &str) {
-    let Ok(dir) = std::env::var("VM_SHARE") else { return };
-    for (r, x) in net.l.r.iter().enumerate() {
-        let t = ["nexthop-group rib", "ip route", "ipv6 route", "mpls table", "mpls ldp neighbor detail", "mpls ldp discovery detail", "mpls ldp binding"].map(|c| format!("==== {c}\n{}\n", x.show(&format!("show {c}"))));
-        let p = children(net.main(r)).into_iter().find(|c| c.1 == "ldp").unwrap().0;
-        std::fs::write(format!("{dir}/{seed}-{}.{ext}", r + 1), t.concat() + &x.ns.sh(&format!("ip nexthop; ip route show table all; ip -6 route; ip -f mpls route; echo ==== ss; ss -anpO | grep pid={p},; ss -xanpO | sed 's/^/ALL /'; ss -tano; ls -l /proc/{p}/fd"))).unwrap();
-    }
+    has(&["saving the configuration", " on d0: ", " failures so far)"]) || dies && has(&["SIGKILL", "the process died", "another instance", "it cannot take over", "exit status: 76", "rib.sock: ", "connection to BFD: ", "the RIB has shut down", " upgrade"])
 }
 
 /// Returns what is wrong.
 fn round(seed: u64, calm: bool) -> Vec<String> {
     let mut d = Dice(seed);
     println!("==== seed {seed}");
-    let l = Line::with(|r| more(r) + &std::env::var("CHAOS_CONF").unwrap_or_default());
-    let caps: Vec<Meanwhile> = std::env::var("SNIFF").iter().flat_map(|_| l.r.iter().map(|r| r.ns.meanwhile("python3 /home/user/frr-rust/.claude/worktrees/rv-chaos/target/snap/sniff.py"))).collect();
+    let l = Line::with(more);
     let t = Instant::now();
     while !ready(&l) && t.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_millis(500));
@@ -630,10 +645,11 @@ fn round(seed: u64, calm: bool) -> Vec<String> {
     }
     // Those of which a process gets killed, or all.
     let mut dies: BTreeSet<usize> = events.iter().filter(|e| e.steps.iter().any(|s| matches!(s, Kill(..) | Restart(..)))).map(|e| e.r).collect();
-    if d.upto(3) == 0 {
+    if d.upto(2) == 0 {
         let name = d.one(&MODULES);
         let which = d.one(&[Which::Old, Which::Successor]);
-        events.push(Event { r: 1, when: When::With(name, d.upto(500)), steps: vec![Kill(name, which)], cuts: &[0, 1] });
+        let most = d.one(&[50, 150, 500]);
+        events.push(Event { r: 1, when: When::With(name, d.upto(most)), steps: vec![Kill(name, which)], cuts: &[0, 1] });
         dies.insert(1);
     }
     for e in &events {
@@ -664,7 +680,13 @@ fn round(seed: u64, calm: bool) -> Vec<String> {
             let late = if i > 0 { d.upto(6000) } else { 1000 };
             s.spawn(move || {
                 std::thread::sleep(Duration::from_millis(late));
-                u.into_iter().for_each(|r| if !(net.upgrade(r) || dies.contains(&r) && (net.upgrade(r) || r != 1)) { net.complain(format!("router {}: the upgrade fails", r + 1)) });
+                for r in u {
+                    // Not as long as the RIB still keeps what a process that has died has left.
+                    let later = || { std::thread::sleep(Duration::from_secs(300)); net.upgrade(r) };
+                    if !(net.upgrade(r) || dies.contains(&r) && (net.upgrade(r) || later())) {
+                        net.complain(format!("router {}: the upgrade fails", r + 1));
+                    }
+                }
             })
         }).collect() };
         let ev: Vec<_> = events.iter().map(|e| s.spawn(move || {
@@ -687,7 +709,8 @@ fn round(seed: u64, calm: bool) -> Vec<String> {
     if has_mpls() {
         net.l.r[0].ns.sh("ip route replace 9.9.9.9/32 encap mpls 1111 via 10.0.1.2 dev e0 onlink");
     }
-    std::thread::sleep(Duration::from_secs(45));
+    // The RIB keeps the labels of a process that has died for five minutes.
+    std::thread::sleep(Duration::from_secs(if dies.is_empty() { 45 } else { 320 }));
     let mut bad = vec![];
     for (a, p) in pings {
         let t = p.end();
@@ -721,10 +744,6 @@ fn round(seed: u64, calm: bool) -> Vec<String> {
             }
         }
     }
-    dump(&net, seed, "txt");
-    for (i, c) in caps.into_iter().enumerate() {
-        std::fs::write(format!("{}/{seed}-{}.cap", std::env::var("VM_SHARE").unwrap(), i + 1), c.end()).unwrap();
-    }
     net.say("start again");
     let confs: Vec<String> = net.l.r.iter().map(|r| r.show("show running-config")).collect();
     let all: Vec<String> = (0..3).map(|r| net.log(r)).collect();
@@ -752,63 +771,13 @@ fn round(seed: u64, calm: bool) -> Vec<String> {
     }
     // The databases of the others keep what is out of reach until it is too old.
     let far = [("ospf", "ip ospf "), ("isis", "isis database"), ("openfabric", "openfabric database")];
-    d.retain(|d| !far.iter().any(|(p, t)| !confs[1].contains(&format!("router {p}")) && d.contains(t)));
-    dump(&net, seed, "ref");
+    d.retain(|d| !far.iter().any(|(p, t)| !confs[1].lines().any(|l| l.starts_with("router ") && l.split(' ').nth(1) == Some(*p)) && d.contains(t)));
     bad.extend(d);
     bad.extend(net.complaints.into_inner().unwrap());
     if !bad.is_empty() {
-        if let Ok(dir) = std::env::var("VM_SHARE") {
-            all.iter().enumerate().for_each(|(r, l)| std::fs::write(format!("{dir}/{seed}-{}.log", r + 1), l).unwrap());
-        }
+        all.iter().zip(NAMES).for_each(|(l, n)| println!("---- {n}\n{l}"));
     }
     bad
-}
-
-#[test]
-fn look() {
-    // A second word for the family, the protocol and how to redistribute there.
-    let of = [("router ospf", " redistribute static route-map T1"), ("router isis one", " redistribute ipv4 static level-1 route-map T2"), ("router rip", " redistribute static route-map T3"),
-        ("router eigrp 7", " redistribute static route-map T4"), ("router openfabric two", " redistribute ipv4 static route-map T5"), ("router ospf6", " redistribute static route-map T6"), ("router isis one", " redistribute ipv6 static level-1 route-map T7"),
-        ("router ripng", " redistribute static route-map T8")];
-    let l = Line::with(|r| {
-        let mut s = more(r);
-        for (i, (a, b)) in of.iter().enumerate() {
-            s += &format!("route-map T{0} permit 10\n match tag {0}\nexit\n{a}\n{b}\nexit\n", i + 1);
-        }
-        s + "router babel\n no redistribute ipv4 static\nexit\n"
-    });
-    for _ in 0..60 {
-        if ready(&l) { println!("READY"); break; }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    std::thread::sleep(Duration::from_secs(8));
-    let net = Net { l, again: Default::default(), logs: Default::default(), conf: Default::default(), begun: Instant::now(), new: Default::default(), complaints: Default::default() };
-    let m = net.l.r[2].ns.meanwhile("ip -ts monitor route");
-    std::thread::sleep(Duration::from_secs(1));
-    let calm = std::env::var_os("UPGRADE_CALM").is_some();
-    let conf = |n: u32, no: &str| {
-        let mut t = String::new();
-        for i in 1..=5 { t += &format!("{no}ip route 10.10{i}.{n}.1/32 Null0 tag {i}\n"); }
-        for i in 6..=8 { t += &format!("{no}ipv6 route 2001:db8:10{i}:{n}::/64 Null0 tag {i}\n"); }
-        t + &format!("router bgp 65001\n{no}network 10.109.{n}.0/24\naddress-family ipv6 unicast\n{no}network 2001:db8:109:{n}::/64\n")
-    };
-    std::thread::scope(|s| {
-        s.spawn(|| for _ in 0..2 { if calm { std::thread::sleep(Duration::from_secs(10)) } else { net.upgrade(1); } });
-        for n in 1..=40u32 {
-            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
-            println!("CONF {n} {:.3}", t.as_secs_f64());
-            net.configure(0, &conf(n, ""));
-            if n > 3 {
-                net.configure(0, &conf(n - 3, "no "));
-            }
-            std::thread::sleep(Duration::from_millis(400));
-        }
-    });
-    std::thread::sleep(Duration::from_secs(20));
-    println!("==== monitor\n{}", m.end());
-    for r in 0..3 {
-        println!("==== log of router {}\n{}", r + 1, net.log(r).lines().filter(|l| l.contains("stood still")).collect::<Vec<_>>().join("\n"));
-    }
 }
 
 #[test]

@@ -879,3 +879,23 @@ fn shut_down() {
     assert_eq!((conf("router ospf\n shutdown\n"), conf("router ospf\n network 10.0.0.0/8 area 0\n")), (0, 1));
     assert_eq!(conf("router ospf\n area 1 virtual-link 2.2.2.2 hello-interval 3 retransmit-interval 4 retransmit-window 50 transmit-delay 1 dead-interval 12\n"), 1);
 }
+
+/// An interface that has just come goes down and up again before the router may say so.
+#[test]
+fn a_short_break() {
+    both(|v3| {
+        for ms in [20, 100, 400, 2000] {
+            let mut n = chain(v3, &[("", &["lo:0", "right:0", "new:0"]), ("", &["lo:0", "left:0"])]);
+            n.run(100_000);
+            let id = n.iface(0, "new", &[&a(v3, 9, 1)]);
+            n.run(2000);
+            let mut x = n.nodes[0].links[&id].clone();
+            for (up, ms) in [(false, ms), (true, 10_000)] {
+                x.oper_up = up;
+                n.set_info(0, x.clone());
+                n.run(ms);
+            }
+            assert_eq!([0, 1].map(|i| n.metric(i, &net(v3, 9))), [Some(1), Some(2)], "{ms}");
+        }
+    });
+}

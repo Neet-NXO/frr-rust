@@ -57,7 +57,9 @@ pub fn wrong_data() -> io::Error {
 pub fn read_message<T: DeserializeOwned>(r: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<Option<T>> {
     let mut n = [0; 4];
     match r.read_exact(&mut n) {
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        // Reset: it has not read all that it was told, for instance as another process has taken
+        // its place.
+        Err(e) if matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => return Ok(None),
         r => r?,
     }
     let n = u32::from_le_bytes(n) as usize;
