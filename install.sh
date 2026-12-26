@@ -971,8 +971,9 @@ go_over() {
 
 own_program() { if [ -x /usr/sbin/frr ]; then echo /usr/sbin/frr; else echo /usr/bin/frr; fi; }
 
-# Not into the log, which can be full.
-ask() { timeout 60 vtysh -c "$1" 2>/dev/null </dev/null; }
+# Not into the log, which can be full. With FRR_UPGRADE=1 vtysh answers the script of 10.7.1,
+# which does not know release_of.
+ask() { FRR_UPGRADE='' timeout 60 vtysh -c "$1" 2>/dev/null </dev/null; }
 # The version that runs.
 running() { ask 'show version' | sed -n '1s/^frr-rust \([^ ]*\).*/\1/p'; }
 answers() { [ -n "$(running)" ]; }

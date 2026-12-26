@@ -2010,6 +2010,13 @@ fn upgrade_from_vtysh() {
     let said = text(&o);
     assert!(o.status.success() && said.starts_with("called with --version 10.7.1-2\n") && said.ends_with("\nVersion v3 runs now instead of v2.\n3\n3\n"), "{said} {}", t.log());
     assert!(text(&vtysh("upgrade version ../x")).contains("../x is no version"));
+    // The script of 10.7.1 compares this with the version of a package of rpm or pacman.
+    let version = |stderr: Stdio| {
+        let mut c = Run::new(env!("CARGO_BIN_EXE_vtysh"));
+        let o = c.arg("-s").arg(t.dir.join("v.sock")).args(["-c", "show version"]).env("FRR_UPGRADE", "1").stderr(stderr).output().unwrap();
+        text(&o).split(' ').nth(1).unwrap().to_string()
+    };
+    assert_eq!([version(Stdio::null()), version(Stdio::piped())], [module_api::version().replace('-', "_"), module_api::version().into()]);
     // One at a time; and what is said when it fails.
     std::fs::write(&script, "#!/bin/sh\necho begun $*\nsleep 2\necho error: no network >&2\nexit 1").unwrap();
     std::thread::scope(|s| {
