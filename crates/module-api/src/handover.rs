@@ -72,6 +72,8 @@ pub struct In {
     s: Option<UnixStream>,
     buf: Vec<u8>,
     at: usize,
+    /// Behind what has been received into it.
+    end: usize,
     fds: VecDeque<OwnedFd>,
     format: u32,
     /// Read already, but not yet given to anybody.
@@ -186,7 +188,7 @@ impl Out {
 
 impl In {
     pub fn new(s: UnixStream) -> io::Result<In> {
-        let mut i = In { s: Some(s), buf: vec![], at: 0, fds: VecDeque::new(), format: 0, ahead: None, ended: false };
+        let mut i = In { s: Some(s), buf: vec![], at: 0, end: 0, fds: VecDeque::new(), format: 0, ahead: None, ended: false };
         let r = i.next()?.ok_or(io::ErrorKind::UnexpectedEof)?;
         i.format = r.get()?;
         Ok(i)
@@ -217,7 +219,7 @@ impl In {
 
     /// All of it, to be read by another thread. To be put back in the end.
     pub fn take(&mut self) -> In {
-        let nothing = In { s: None, buf: vec![], at: 0, fds: VecDeque::new(), format: self.format, ahead: None, ended: true };
+        let nothing = In { s: None, buf: vec![], at: 0, end: 0, fds: VecDeque::new(), format: self.format, ahead: None, ended: true };
         std::mem::replace(self, nothing)
     }
 
@@ -245,10 +247,10 @@ impl In {
     fn bytes(&mut self, n: usize) -> io::Result<Vec<u8>> {
         let mut v = Vec::with_capacity(n);
         while v.len() < n {
-            if self.at == self.buf.len() {
+            if self.at == self.end {
                 self.fill()?;
             }
-            let m = (n - v.len()).min(self.buf.len() - self.at);
+            let m = (n - v.len()).min(self.end - self.at);
             v.extend_from_slice(&self.buf[self.at..self.at + m]);
             self.at += m;
         }
@@ -258,14 +260,16 @@ impl In {
     /// Descriptors would be lost with anything but `recvmsg`.
     fn fill(&mut self) -> io::Result<()> {
         let s = self.s.as_ref().ok_or(io::ErrorKind::UnexpectedEof)?;
-        self.at = 0;
-        self.buf.resize(PIECE, 0);
+        (self.at, self.end) = (0, 0);
+        if self.buf.is_empty() {
+            self.buf = vec![0; PIECE];
+        }
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
         let mut c = RecvAncillaryBuffer::new(&mut space);
         let r = retry_on_intr(|| recvmsg(s, &mut [IoSliceMut::new(&mut self.buf)], &mut c, RecvFlags::CMSG_CLOEXEC));
-        let n = r.as_ref().map_or(0, |r| r.bytes);
-        self.buf.truncate(n);
         let r = r?;
+        let n = r.bytes;
+        self.end = n;
         for m in c.drain() {
             if let RecvAncillaryMessage::ScmRights(f) = m {
                 self.fds.extend(f);

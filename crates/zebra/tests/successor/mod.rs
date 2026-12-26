@@ -406,10 +406,21 @@ fn routes_in_motion() {
     let (_z, h) = start();
     conf(&h, TWO_LINKS);
     let (c, events) = asks_for_everything(&h, Proto::Bgp);
+    // Its own start has to be over, which the flood would delay.
+    eventually("the first one", || h.replace().is_ok());
     let all: Vec<Prefix> = (0..1000).map(|i| Prefix::v4(20 << 24 | i << 8, 24)).collect();
     let end = AtomicBool::new(false);
-    std::thread::scope(|s| {
-        let flood = s.spawn(|| {
+    /// Also if something fails, or the flood would go on.
+    struct End<'a>(&'a AtomicBool);
+    impl Drop for End<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let (c, events) = std::thread::scope(|s| {
+        let ending = End(&end);
+        let (all, end) = (&all, &end);
+        let flood = s.spawn(move || {
             let mut n = 0;
             // The last round is always the same.
             while !end.load(Ordering::Relaxed) || n % 6 != 0 {
@@ -421,26 +432,35 @@ fn routes_in_motion() {
                     c.submit(b).unwrap();
                 }
                 n += 1;
+                // Some rounds are always under way, but not more and more of them if the machine
+                // has other things to do: nobody could write them in the time there is.
+                c.sync(n as u64).unwrap();
+                while n > 5 && events.recv_timeout(Duration::from_secs(20)).unwrap() != RibEvent::Synced(n as u64 - 5) {}
                 // Where time is simulated, it passes only for those who wait.
                 std::thread::sleep(Duration::from_millis(1));
             }
+            (c, events)
         });
         // While many others need the kernel, its answers can take longer than a hand-over waits.
         let slow = |r: &Result<(), String>| r.as_ref().is_err_and(|e| e == "routes are being written");
-        let r: Result<Vec<_>, _> = (0..4).map(|_| {
-            let r = (0..10).map(|_| h.replace()).find(|r| !slow(r)).unwrap_or(Err("too slow".into()));
+        for _ in 0..4 {
+            (0..10).map(|_| h.replace()).find(|r| !slow(r)).expect("it is too slow").unwrap();
             std::thread::sleep(Duration::from_millis(50));
-            r
-        }).collect();
-        end.store(true, Ordering::Relaxed);
-        flood.join().unwrap();
-        r.unwrap();
+        }
+        drop(ending);
+        flood.join().unwrap()
     });
-    c.sync(1).unwrap();
-    while events.recv_timeout(Duration::from_secs(20)).unwrap() != RibEvent::Synced(1) {}
-    let there = || ip("route show proto bgp").lines().filter(|l| l.contains(" via 10.0.2.2 dev b0 ")).count();
-    eventually("all routes", || there() == all.len());
-    assert_eq!(ip("route show proto bgp").lines().count(), all.len());
+    c.sync(0).unwrap();
+    while events.recv_timeout(Duration::from_secs(20)).unwrap() != RibEvent::Synced(0) {}
+    // For some time, as a round before the last one can still be on its way to the kernel. It
+    // looks the same in between.
+    let mut times = 0;
+    eventually("all routes", || {
+        let now = ip("route show proto bgp");
+        let good = now.lines().filter(|l| l.contains(" via 10.0.2.2 dev b0 ")).count();
+        times = if (good, now.lines().count()) == (all.len(), all.len()) { times + 1 } else { 0 };
+        times == 5
+    });
     assert!(h.run("show memory").unwrap().contains("Failed installations   0"));
     drop(c);
     eventually("withdrawn", || ip("route show proto bgp").is_empty());

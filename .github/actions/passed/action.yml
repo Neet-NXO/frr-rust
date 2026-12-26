@@ -1,0 +1,17 @@
+name: Passed
+description: Note that this has been done, for the job `plan` of ci.yml. To be the last step.
+inputs:
+  key:
+    description: Of the job and what it depends on, from tools/tests.py.
+    required: true
+runs:
+  using: composite
+  steps:
+    - run: echo "$KEY" >"$RUNNER_TEMP/this-has-passed"
+      shell: bash
+      env:
+        KEY: ${{ inputs.key }}
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/this-has-passed
+        key: ${{ inputs.key }}

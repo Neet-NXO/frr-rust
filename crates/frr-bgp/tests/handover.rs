@@ -398,8 +398,11 @@ fn a_window_opens_again() {
             let mut at = Attrs { nexthop: "127.0.0.68".parse().unwrap(), flags: F_NEXTHOP, as_path: aspath::from_seq(&[65001]), ..Default::default() };
             at.set_communities((n..n + 900).collect());
             from.s.write_all(&one(n, Some(&at))).unwrap();
+            // On a busy machine all of them can take longer than the hold time.
+            if n % 100 == 99 {
+                m.s.write_all(&wire::keepalive()).unwrap();
+            }
         }
-        m.s.write_all(&wire::keepalive()).unwrap();
         d.updates(68, (i + 1) * 1000);
     }
     let mut t = None;
