@@ -79,6 +79,46 @@ enum Keys {
     Raw(Vec<Box<[u8]>>),
 }
 
+/// Destinations in the order of their keys as they were at some time. The table can change
+/// meanwhile.
+pub enum Order {
+    V4(Vec<([u8; 4], u8, DestId)>),
+    V6(Vec<([u8; 16], u8, DestId)>),
+    Raw(Vec<(Box<[u8]>, u8, DestId)>),
+}
+
+impl Default for Order {
+    fn default() -> Self {
+        Order::Raw(vec![])
+    }
+}
+
+impl Order {
+    pub fn len(&self) -> usize {
+        match self {
+            Order::V4(v) => v.len(),
+            Order::V6(v) => v.len(),
+            Order::Raw(v) => v.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn at(&self, i: usize) -> (KeyRef<'_>, DestId) {
+        match self {
+            Order::V4(v) => (KeyRef::V4(v[i].0, v[i].1), v[i].2),
+            Order::V6(v) => (KeyRef::V6(&v[i].0, v[i].1), v[i].2),
+            Order::Raw(v) => (KeyRef::Raw(&v[i].0), v[i].2),
+        }
+    }
+    /// The destination at a place of the list, if it still exists.
+    pub fn get(&self, t: &Table, i: usize) -> Option<DestId> {
+        let (k, d) = self.at(i);
+        // Its number can have become that of another one.
+        if t.used(d) && key_eq(t.key(d), k) { Some(d) } else { t.find(k) }
+    }
+}
+
 pub struct Table {
     pub family: Family,
     index: HashTable<u32>,
@@ -397,14 +437,23 @@ impl Table {
     }
 
     /// Destinations in key order (for display).
-    pub fn sorted(&self) -> Vec<DestId> {
-        let mut v: Vec<u32> = self.iter().collect();
-        match &self.keys {
-            Keys::V4(k) => v.sort_unstable_by_key(|&i| (k[i as usize], self.dests[i as usize].plen)),
-            Keys::V6(k) => v.sort_unstable_by_key(|&i| (k[i as usize], self.dests[i as usize].plen)),
-            Keys::Raw(k) => v.sort_unstable_by(|&a, &b| k[a as usize].cmp(&k[b as usize])),
+    pub fn order(&self) -> Order {
+        // The keys are in the list that is sorted: to look at them elsewhere takes twice as long.
+        fn sort<K: Ord>(v: impl Iterator<Item = (K, u8, DestId)>) -> Vec<(K, u8, DestId)> {
+            let mut v: Vec<_> = v.collect();
+            v.sort_unstable();
+            v
         }
-        v
+        let len = |d: DestId| self.dests[d as usize].plen;
+        match &self.keys {
+            Keys::V4(k) => Order::V4(sort(self.iter().map(|d| (k[d as usize], len(d), d)))),
+            Keys::V6(k) => Order::V6(sort(self.iter().map(|d| (k[d as usize], len(d), d)))),
+            Keys::Raw(k) => Order::Raw(sort(self.iter().map(|d| (k[d as usize].clone(), 0, d)))),
+        }
+    }
+    pub fn sorted(&self) -> Vec<DestId> {
+        let o = self.order();
+        (0..o.len()).map(|i| o.at(i).1).collect()
     }
 
     /// Longest match; `ok` can skip entries (for example those without a best path).
@@ -495,6 +544,7 @@ mod tests {
         }
         assert_eq!(t.len(), m.len());
         assert_eq!(t.path_count(), m.values().map(|v| v.len()).sum::<usize>());
+        let order = t.order();
         for (d, (k, v)) in t.sorted().into_iter().zip(&m) {
             assert_eq!(&t.key(d).to_key(), k);
             let mut a: Vec<_> = t.paths(d).iter().map(|p| (p.peer, p.attr)).collect();
@@ -502,6 +552,22 @@ mod tests {
             a.sort();
             b.sort();
             assert_eq!(a, b);
+        }
+        // Every other destination goes, and others get their numbers.
+        for k in m.keys().step_by(2) {
+            let d = t.find(k.as_ref()).unwrap();
+            while !t.paths(d).is_empty() {
+                t.remove_path(d, 0);
+            }
+            t.remove(d);
+        }
+        for i in 0..m.len() as u32 {
+            t.find_or_insert(KeyRef::V4((0xf000_0000 | i).to_be_bytes(), 32));
+        }
+        for (i, k) in m.keys().enumerate() {
+            let d = order.get(&t, i);
+            assert_eq!(d, t.find(k.as_ref()));
+            assert_eq!(d.is_none(), i % 2 == 0);
         }
     }
 

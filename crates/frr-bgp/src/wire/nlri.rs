@@ -1,6 +1,7 @@
 //! Address families, prefixes and NLRI encoding.
 
 use super::Rd;
+use crate::text;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -448,6 +449,22 @@ impl KeyRef<'_> {
             KeyRef::Raw(b) if fam.vpn() => vpn_key_split(fam, b).map(|x| x.1),
             _ => None,
         }
+    }
+    /// Append what `display` returns.
+    pub fn put(self, o: &mut String, fam: Family) {
+        let len = match self {
+            KeyRef::V4(a, len) => {
+                text::octets(o, a);
+                len
+            }
+            KeyRef::V6(a, len) => {
+                text::address(o, IpAddr::from(*a));
+                len
+            }
+            _ => return o.push_str(&self.display(fam)),
+        };
+        o.push('/');
+        text::number(o, len.into());
     }
     pub fn display(self, fam: Family) -> String {
         match self {

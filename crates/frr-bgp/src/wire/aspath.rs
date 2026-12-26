@@ -1,6 +1,7 @@
 //! AS_PATH operations on the canonical (4-octet ASN) wire form.
 
 use crate::blob::Blob;
+use crate::config::AsNotation;
 
 pub const SET: u8 = 1;
 pub const SEQ: u8 = 2;
@@ -267,11 +268,17 @@ pub fn to_string(p: &[u8]) -> String {
     to_text(p, Default::default())
 }
 
-pub fn to_text(p: &[u8], n: crate::config::AsNotation) -> String {
-    use std::fmt::Write;
+pub fn to_text(p: &[u8], n: AsNotation) -> String {
     let mut o = String::new();
+    put(&mut o, p, n);
+    o
+}
+
+/// Append the path as text.
+pub fn put(o: &mut String, p: &[u8], n: AsNotation) {
+    let start = o.len();
     for (t, s) in segments(p) {
-        if !o.is_empty() {
+        if o.len() > start {
             o.push(' ');
         }
         let (open, sep, close) = match t {
@@ -285,16 +292,10 @@ pub fn to_text(p: &[u8], n: crate::config::AsNotation) -> String {
             if i > 0 {
                 o.push_str(sep);
             }
-            match n {
-                crate::config::AsNotation::Plain => {
-                    let _ = write!(o, "{a}");
-                }
-                n => o.push_str(&n.show(a)),
-            }
+            n.put(o, a);
         }
         o.push_str(close);
     }
-    o
 }
 
 #[cfg(test)]

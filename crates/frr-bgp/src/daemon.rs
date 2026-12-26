@@ -290,20 +290,27 @@ pub struct Commander(Sender<Event>);
 impl Commander {
     /// Output is written in parts as it is produced.
     pub fn run(&self, line: &str, out: &mut dyn Write) -> Result<(), String> {
-        let mut from = None;
-        loop {
+        let ask = |from| {
             let (reply, rx) = crossbeam_channel::bounded(1);
-            self.0.send(Event::Command { line: line.into(), from: from.take(), reply }).map_err(|_| GONE)?;
-            let p = rx.recv().map_err(|_| GONE)?;
+            self.0.send(Event::Command { line: line.into(), from, reply }).map_err(|_| GONE)?;
+            Ok::<_, String>(rx)
+        };
+        let mut next = Some(ask(None)?);
+        let mut spare = String::new();
+        while let Some(rx) = next {
+            let mut p = rx.recv().map_err(|_| GONE)?;
             if let Some(e) = p.text.strip_prefix("% ") {
                 return Err(e.trim_end().into());
             }
+            // The next part is made while this one is on its way.
+            next = p.more.map(|mut c| {
+                c.spare = std::mem::take(&mut spare);
+                ask(Some(c))
+            }).transpose()?;
             out.write_all(p.text.as_bytes()).map_err(|e| e.to_string())?;
-            if p.more.is_none() {
-                return Ok(());
-            }
-            from = p.more;
+            spare = std::mem::take(&mut p.text);
         }
+        Ok(())
     }
 }
 

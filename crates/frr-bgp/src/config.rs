@@ -5,6 +5,7 @@
 //! difference between two compiled configurations.
 
 use crate::policy::*;
+use crate::text;
 use crate::wire::attr::{parse_community, parse_ecomm, parse_lcomm};
 use crate::wire::nlri::{Family, Prefix, RouteDist, FAMILIES, NFAM};
 use crate::wire::open::Role;
@@ -735,10 +736,17 @@ pub enum AsNotation {
 
 impl AsNotation {
     pub fn show(self, a: u32) -> String {
-        match self {
-            AsNotation::Plain => a.to_string(),
-            AsNotation::Dot if a <= 0xffff => a.to_string(),
-            _ => format!("{}.{}", a >> 16, a & 0xffff),
+        let mut o = String::new();
+        self.put(&mut o, a);
+        o
+    }
+    pub fn put(self, o: &mut String, a: u32) {
+        if self == AsNotation::DotPlus || self == AsNotation::Dot && a > 0xffff {
+            text::number(o, a >> 16);
+            o.push('.');
+            text::number(o, a & 0xffff);
+        } else {
+            text::number(o, a);
         }
     }
 }

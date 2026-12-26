@@ -333,7 +333,8 @@ impl Engine {
                     self.detail(o, j, F, tab, *d, p, &r);
                 } else {
                     let internal = p.peer != LOCAL && self.peer(p.peer).kind == PeerKind::Ibgp;
-                    self.short(o, F, &Self::status(p, &r, internal, 0), if i == 0 { &name } else { "" }, &self.store.get(p.attr).attrs, self.peers.get(p.peer as usize).and_then(Option::as_ref));
+                    Self::status(o, p, &r, internal, 0);
+                    self.short(o, F, if i == 0 { &name } else { "" }, &self.store.get(p.attr).attrs, self.peers.get(p.peer as usize).and_then(Option::as_ref));
                 }
             }
             if let Some(m) = m.as_deref_mut() {

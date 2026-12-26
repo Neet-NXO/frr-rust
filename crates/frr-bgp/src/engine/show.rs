@@ -3,8 +3,9 @@
 use super::show_path::{Style, Want};
 use super::*;
 use crate::config::family;
+use crate::table::Order;
 use crate::wire::aspath;
-use crate::wire::nlri::{self, Key, KeyRef};
+use crate::wire::nlri::{self, KeyRef};
 use serde_json::json;
 use std::fmt::Write;
 
@@ -18,9 +19,12 @@ pub(super) fn uptime(s: u64) -> String {
 
 /// Large tables are shown in parts, so that neither the engine is held up nor
 /// all of the text is in memory at once. Changes in between are visible.
+#[derive(Default)]
 pub struct Cursor {
-    keys: Vec<Key>,
+    list: Order,
     at: usize,
+    /// Memory for the next part.
+    pub spare: String,
     /// Destinations and paths shown so far.
     pub(super) shown: usize,
     pub(super) paths: usize,
@@ -38,32 +42,39 @@ pub struct Page {
 }
 
 /// Destinations looked at per part.
-const PAGE: usize = 5000;
+const PAGE: usize = if cfg!(test) { 3 } else { 5000 };
 
 impl Cursor {
     pub(super) fn new(t: &Table) -> Cursor {
-        let mut keys: Vec<Key> = t.sorted().into_iter().map(|d| t.key(d).to_key()).collect();
-        if t.family == Family::Evpn {
+        let mut list = t.order();
+        if let (Family::Evpn, Order::Raw(v)) = (t.family, &mut list) {
             // By route distinguisher, then by type.
-            keys.sort_by_cached_key(|k| if let Key::Raw(b) = k { (b.get(1..9).map(<[u8]>::to_vec), b.clone()) } else { Default::default() });
+            v.sort_by(|(a, ..), (b, ..)| a.get(1..9).cmp(&b.get(1..9)));
         }
-        Cursor { keys, at: 0, shown: 0, paths: 0, rd: None, first: true, stage: (0, false) }
+        Cursor { list, first: true, ..Default::default() }
+    }
+
+    /// Where to write the next part.
+    pub(super) fn paper(cur: &mut Option<Cursor>) -> String {
+        let mut o = cur.as_mut().map_or(String::new(), |c| std::mem::take(&mut c.spare));
+        o.clear();
+        o
     }
 
     fn next(stage: usize) -> Cursor {
-        Cursor { keys: vec![], at: 0, shown: 0, paths: 0, rd: None, first: true, stage: (stage, true) }
+        Cursor { first: true, stage: (stage, true), ..Default::default() }
     }
 
     /// Call `f` for the destinations of the next part. Returns true at the end.
     pub(super) fn step(&mut self, tab: &Tab, mut f: impl FnMut(&mut Cursor, DestId)) -> bool {
-        let end = (self.at + PAGE).min(self.keys.len());
+        let end = (self.at + PAGE).min(self.list.len());
         for i in self.at..end {
-            if let Some(d) = tab.t.find(self.keys[i].as_ref()) {
+            if let Some(d) = self.list.get(&tab.t, i) {
                 f(self, d);
             }
         }
         self.at = end;
-        end == self.keys.len()
+        end == self.list.len()
     }
 }
 
@@ -76,10 +87,9 @@ impl Engine {
         loop {
             let p = self.page(line, from);
             o += &p.text;
-            if p.more.is_none() {
-                return o;
-            }
-            from = p.more;
+            let Some(mut c) = p.more else { return o };
+            c.spare = p.text;
+            from = Some(c);
         }
     }
 
