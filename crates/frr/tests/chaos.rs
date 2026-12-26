@@ -382,6 +382,8 @@ fn picture(r: &Router, main: u32) -> Picture {
     // Connections of LDP whose other side has died are kept for a while.
     let ended = r.ns.try_sh("ss -Htnp state fin-wait-1 state fin-wait-2 '( sport = :646 or dport = :646 )'").map_or(0, |t| t.matches("frr-ldp").count() as u32);
     all.insert("processes".into(), processes(main, ended));
+    let there = sh(&format!("ip netns pids {} | xargs ps -o comm= -p", r.ns.name)).unwrap();
+    all.insert("all that runs".into(), there.lines().map(str::to_string).collect());
     all.values_mut().for_each(|v| v.sort());
     all
 }
