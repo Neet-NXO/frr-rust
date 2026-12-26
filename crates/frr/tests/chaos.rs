@@ -63,6 +63,10 @@ fn more(r: u8) -> String {
         s += "router ospf6\n redistribute static\nexit\nrouter ripng\n redistribute static\n no network ::/0\n network e0\n network e1\n timers basic 2 8 8\nexit\nrouter isis one\n redistribute ipv6 static level-1\nexit\n";
         s += "router pim6\n keep-alive-timer 10\n rp keep-alive-timer 15\nexit\n";
     }
+    // What is taken back stays for 3.5 times that.
+    for i in &["e0", "e1"][..1 + (r == 2) as usize] {
+        s += &format!("interface {i}\n babel update-interval 4000\nexit\n");
+    }
     // Who is there first would be the designated router.
     if r != 2 {
         s += &format!("interface e0\n ip ospf priority 0\n{}exit\n", if has_ipv6() { " ipv6 ospf6 priority 0\n" } else { "" });
