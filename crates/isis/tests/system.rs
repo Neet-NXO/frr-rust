@@ -139,66 +139,71 @@ fn pause(ms: u64) {
 /// Both, with a designated router and without.
 #[test]
 fn nobody_notices() {
+    unnoticed(&Isis, "isis");
+}
+#[test]
+fn nobody_notices_with_openfabric() {
+    unnoticed(&OpenFabric, "openfabric");
+}
+fn unnoticed(module: &dyn Module, proto: &str) {
     if !available() {
         return;
     }
     let row = row();
-    for (module, proto) in [(&Isis as &dyn Module, "isis"), (&OpenFabric, "openfabric")] {
-        let hosts = row.hosts(MODULES, proto, "", "");
-        eventually("routes", 40, || has(&row.a, "10.0.0.3") && has(&row.c, "10.0.0.1"));
-        // Until all is said: the first ones are sent again if nobody acknowledges them.
-        pause(12_000);
-        let before = hosts.each_ref().map(|h| view(h, proto));
-        // One for each level on the LAN.
-        let flaps = if proto == "isis" { r#"["1", "1", "1"]"# } else { r#"["1", "1"]"# };
-        assert!(before[1].0.ends_with(flaps), "{}", before[1].0);
-        let monitors = [&row.a, &row.b, &row.c].map(Monitor::start);
-        let ping = Ping::start(&row.a, "-I 10.0.0.1 10.0.0.3");
-        pause(300);
-        let mut slowest = Duration::ZERO;
-        for h in [&hosts[1], &hosts[1], &hosts[0], &hosts[2], &hosts[1]] {
-            slowest = slowest.max(h.replace(module));
-            pause(1500);
-        }
-        // The new one cannot, and the old one goes on after more time than neighbours have
-        // patience; then one that needs as long.
-        for r in [Err("no".to_string()), Ok(())] {
-            let works = r.is_ok();
-            let got = hosts[1].try_replace(module, || {
-                pause(4000);
-                r
-            });
-            assert_eq!(got.is_ok(), works);
-            pause(4000);
-        }
-        let (sent, back) = ping.end();
-        eprintln!("{proto}: {sent} packets, {} lost, at most {slowest:?} between two processes", sent - back);
-        assert_eq!((sent > 500, sent - back), (true, 0));
-        for (h, before) in hosts.iter().zip(&before) {
-            assert_eq!(&view(h, proto), before);
-        }
-        monitors.iter().for_each(|m| assert_eq!(m.seen(), ""));
-
-        // The one that works now does everything: neighbours come and go.
-        row.c.ip("link set eth0 down");
-        eventually("no route", 5, || !has(&row.a, "10.0.0.3"));
-        row.c.ip("link set eth0 up");
-        eventually("a route", 30, || has(&row.a, "10.0.0.3"));
-        // Also when that happens between two processes.
-        hosts[1].try_replace(module, || {
-            row.c.ip("link set eth0 down");
-            Ok(())
-        }).unwrap();
-        eventually("no route", 5, || !has(&row.a, "10.0.0.3"));
-        row.c.ip("link set eth0 up");
-        eventually("a route", 30, || has(&row.a, "10.0.0.3"));
-        // A goodbye is still one.
-        hosts[1].conf(&format!("no router {proto} A"));
-        eventually("no routes", 5, || !has(&row.a, "10.0.0.3") && !has(&row.b, "10.0.0.1"));
-        // And this process can begin once more.
-        hosts[1].conf(&conf(proto, 2, "", ""));
-        eventually("routes again", 30, || has(&row.a, "10.0.0.3") && has(&row.b, "10.0.0.1"));
+    let hosts = row.hosts(MODULES, proto, "", "");
+    eventually("routes", 40, || has(&row.a, "10.0.0.3") && has(&row.c, "10.0.0.1"));
+    // Until all is said: the first ones are sent again if nobody acknowledges them.
+    pause(12_000);
+    let before = hosts.each_ref().map(|h| view(h, proto));
+    // One for each level on the LAN.
+    let flaps = if proto == "isis" { r#"["1", "1", "1"]"# } else { r#"["1", "1"]"# };
+    assert!(before[1].0.ends_with(flaps), "{}", before[1].0);
+    let monitors = [&row.a, &row.b, &row.c].map(Monitor::start);
+    let ping = Ping::start(&row.a, "-I 10.0.0.1 10.0.0.3");
+    pause(300);
+    let mut slowest = Duration::ZERO;
+    for h in [&hosts[1], &hosts[1], &hosts[0], &hosts[2], &hosts[1]] {
+        slowest = slowest.max(h.replace(module));
+        pause(1500);
     }
+    // The new one cannot, and the old one goes on after more time than neighbours have
+    // patience; then one that needs as long.
+    for r in [Err("no".to_string()), Ok(())] {
+        let works = r.is_ok();
+        let got = hosts[1].try_replace(module, || {
+            pause(4000);
+            r
+        });
+        assert_eq!(got.is_ok(), works);
+        pause(4000);
+    }
+    let (sent, back) = ping.end();
+    eprintln!("{proto}: {sent} packets, {} lost, at most {slowest:?} between two processes", sent - back);
+    assert_eq!((sent > 500, sent - back), (true, 0));
+    for (h, before) in hosts.iter().zip(&before) {
+        assert_eq!(&view(h, proto), before);
+    }
+    monitors.iter().for_each(|m| assert_eq!(m.seen(), ""));
+
+    // The one that works now does everything: neighbours come and go.
+    row.c.ip("link set eth0 down");
+    eventually("no route", 5, || !has(&row.a, "10.0.0.3"));
+    row.c.ip("link set eth0 up");
+    eventually("a route", 30, || has(&row.a, "10.0.0.3"));
+    // Also when that happens between two processes.
+    hosts[1].try_replace(module, || {
+        row.c.ip("link set eth0 down");
+        Ok(())
+    }).unwrap();
+    eventually("no route", 5, || !has(&row.a, "10.0.0.3"));
+    row.c.ip("link set eth0 up");
+    eventually("a route", 30, || has(&row.a, "10.0.0.3"));
+    // A goodbye is still one.
+    hosts[1].conf(&format!("no router {proto} A"));
+    eventually("no routes", 5, || !has(&row.a, "10.0.0.3") && !has(&row.b, "10.0.0.1"));
+    // And this process can begin once more.
+    hosts[1].conf(&conf(proto, 2, "", ""));
+    eventually("routes again", 30, || has(&row.a, "10.0.0.3") && has(&row.b, "10.0.0.1"));
 }
 
 /// Labels, segments of IPv6 with their backups, and another algorithm.

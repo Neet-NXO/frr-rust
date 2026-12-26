@@ -41,12 +41,17 @@ impl Daemon {
         let t = Instant::now();
         // In a machine without hardware support everything takes longer, see tools/vmroot.sh.
         let limit = Duration::from_secs(if std::env::var_os("FRR_TEST_SLOW").is_some_and(|v| !v.is_empty()) { 150 } else { 15 });
+        // On a busy machine, too, but it goes on.
+        let (mut last, mut changed) = (String::new(), t);
         loop {
             let o = self.cmd(c);
             if o.contains(want) {
                 return o;
             }
-            assert!(t.elapsed() < limit, "no '{want}' in '{c}':\n{o}");
+            if o != last && t.elapsed() < 4 * limit {
+                (last, changed) = (o.clone(), Instant::now());
+            }
+            assert!(changed.elapsed() < limit, "no '{want}' in '{c}':\n{o}");
             std::thread::sleep(Duration::from_millis(20));
         }
     }

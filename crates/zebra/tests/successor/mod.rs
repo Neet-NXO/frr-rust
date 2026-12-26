@@ -408,8 +408,17 @@ fn routes_in_motion() {
     let (c, events) = asks_for_everything(&h, Proto::Bgp);
     let all: Vec<Prefix> = (0..1000).map(|i| Prefix::v4(20 << 24 | i << 8, 24)).collect();
     let end = AtomicBool::new(false);
-    std::thread::scope(|s| {
-        let flood = s.spawn(|| {
+    /// Also if something fails, or the flood would go on.
+    struct End<'a>(&'a AtomicBool);
+    impl Drop for End<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let (c, events) = std::thread::scope(|s| {
+        let ending = End(&end);
+        let (all, end) = (&all, &end);
+        let flood = s.spawn(move || {
             let mut n = 0;
             // The last round is always the same.
             while !end.load(Ordering::Relaxed) || n % 6 != 0 {
@@ -421,19 +430,24 @@ fn routes_in_motion() {
                     c.submit(b).unwrap();
                 }
                 n += 1;
+                // Some rounds are always under way, but not more and more of them if the machine
+                // has other things to do: nobody could write them in the time there is.
+                c.sync(n as u64).unwrap();
+                while n > 5 && events.recv_timeout(Duration::from_secs(20)).unwrap() != RibEvent::Synced(n as u64 - 5) {}
                 // Where time is simulated, it passes only for those who wait.
                 std::thread::sleep(Duration::from_millis(1));
             }
+            (c, events)
         });
         for _ in 0..4 {
             h.replace().unwrap();
             std::thread::sleep(Duration::from_millis(50));
         }
-        end.store(true, Ordering::Relaxed);
-        flood.join().unwrap();
+        drop(ending);
+        flood.join().unwrap()
     });
-    c.sync(1).unwrap();
-    while events.recv_timeout(Duration::from_secs(20)).unwrap() != RibEvent::Synced(1) {}
+    c.sync(0).unwrap();
+    while events.recv_timeout(Duration::from_secs(20)).unwrap() != RibEvent::Synced(0) {}
     let there = || ip("route show proto bgp").lines().filter(|l| l.contains(" via 10.0.2.2 dev b0 ")).count();
     eventually("all routes", || there() == all.len());
     assert_eq!(ip("route show proto bgp").lines().count(), all.len());
