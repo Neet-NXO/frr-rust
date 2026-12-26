@@ -14,7 +14,7 @@ frr-rust is a routing protocol suite for Linux, written in Rust. It reimplements
 
 - Each protocol runs in its own process. If a protocol process fails, the main process restarts it and restores its configuration while its routes remain in the kernel.
 - From version 10.7.1 on, frr-rust can be upgraded during operation. Each protocol process hands over its sessions and state to its successor, and forwarding continues. See [Upgrading](#upgrading).
-- In a test with 1.4 million BGP paths, including the installation of the routes in the kernel, frr-rust converged in 2.7 seconds and used 178 MB of memory, compared with 16.0 seconds and 1750 MB for FRR. See [Performance](#performance).
+- In a test with 1.4 million BGP paths, including the installation of the routes in the kernel, frr-rust converged in 2.5 seconds and used 184 MB of memory, compared with 15.4 seconds and 1750 MB for FRR. See [Performance](#performance).
 - Packets are parsed entirely in safe Rust. Within this repository, `unsafe` code is confined to [`crates/sys`](crates/sys), and the compiler rejects it in all other crates.
 - Configuration changes to all protocols can be applied as transactions, with comparison, validation, confirmed commit and automatic rollback.
 - Interfaces, addresses and VRFs are created and managed from the configuration and synchronized with the kernel in both directions.
@@ -542,14 +542,14 @@ The existing configuration of FRR was used. The defaults and meanings listed und
 
 ## Performance
 
-The comparison refers to the official package of FRR 10.7.1 for Ubuntu 24.04 and to frr-rust at commit `2636a5f`. Both ran on 25 December 2026 on the same virtual machine (4 cores of an Intel Xeon at 2.1 GHz, 15 GB of memory, Linux 6.18) with the same configuration, neighbors and routes. All processes of the router are included, and routes are installed in the kernel. The commit precedes release 10.7.1 and does not contain the later changes, which include changes to `vtysh`, the functions for upgrading and corrections to the protocols.
+The comparison refers to the official package of FRR 10.7.1 for Ubuntu 24.04 and to frr-rust at commit `a1a07c9`. Both ran on 26 December 2026 on the same virtual machine (4 cores of an Intel Xeon at 2.1 GHz, 15 GB of memory, Linux 6.18) with the same configuration, neighbors and routes. All processes of the router are included, and routes are installed in the kernel. The commit follows release 10.7.1 and contains the performance improvements of release 10.7.1-1.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/performance.en-dark.svg">
   <img src="docs/images/performance.en.svg" alt="CPU time, completion time and memory of frr-rust relative to FRR 10.7.1">
 </picture>
 
-CPU time, completion time and memory relative to FRR 10.7.1 (100%); lower is better. The workloads were selected before the measurement, and all of them are shown. frr-rust requires more CPU time than FRR for BFD and for displaying a large BGP table. Displaying the table and learning routes from the kernel also take longer. When idle, both require approximately the same CPU time.
+CPU time, completion time and memory relative to FRR 10.7.1 (100%); lower is better. The workloads were selected before the measurement, and all of them are shown. When idle, both require approximately the same CPU time.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/cpu-time.en-dark.svg">
@@ -558,30 +558,30 @@ CPU time, completion time and memory relative to FRR 10.7.1 (100%); lower is bet
 
 CPU time of each workload, frr-rust divided by FRR 10.7.1. A value below 1 means that frr-rust uses less. The data are the same as in the first chart.
 
-The table contains the medians in the form FRR / frr-rust. The workloads for OSPF, IS-IS, RIP, BFD and idle operation were run three times, all others five times.
+The table contains the values in the form FRR / frr-rust. Every workload was run once with each program; individual runs can differ by more than 10%.
 
 | Workload | CPU time (s) | Completion time (s) | Memory (MB) |
 |---|---|---|---|
-| BGP: receive 1.4 million paths from 5 neighbors | 35.85 / 3.43 | 16.03 / 2.71 | 1750 / 178 |
-| BGP: advertise 1 million routes to a new neighbor | 3.83 / 0.27 | 4.95 / 0.55 | 1904 / 179 |
-| BGP: 100,000 routes change | 2.58 / 0.21 | 1.01 / 0.17 | 1906 / 178 |
-| BGP: receive 400,000 paths through filters | 5.69 / 0.87 | 3.71 / 0.68 | 422 / 92 |
-| BGP: 100 neighbors with 1,000 routes each | 6.95 / 0.48 | 5.74 / 0.61 | 260 / 60 |
-| Show the BGP table with 1 million routes | 1.55 / 1.82 | 1.44 / 1.78 | 1906 / 177 |
-| BGP: loss of a neighbor with 1 million routes | 23.34 / 1.76 | 14.62 / 1.33 | 1878 / 146 |
-| BGP: withdraw 400,000 routes | 12.88 / 1.18 | 8.00 / 1.21 | 1571 / 123 |
-| 1 million routes change their next hop | 28.35 / 1.36 | 18.42 / 1.49 | 1634 / 137 |
-| Learn 200,000 routes from the kernel | 2.57 / 1.05 | 2.11 / 2.75 | 148 / 34 |
-| Start with a configuration of 40,000 lines | 28.00 / 4.03 | 14.70 / 3.47 | 649 / 61 |
-| OSPFv2: synchronize with 2,500 routers | 0.75 / 0.18 | 7.43 / 5.39 | 80 / 36 |
-| OSPFv2: 20 link changes | 2.44 / 0.80 | – | 96 / 38 |
-| IS-IS: synchronize with 2,500 routers | 1.22 / 0.13 | 27.46 / 23.15 | 594 / 50 |
-| IS-IS: 20 link changes | 9.25 / 1.28 | – | 594 / 52 |
-| RIP: 10,000 routes, 75 s | 0.22 / 0.11 | – | 41 / 24 |
-| BFD: 300 sessions at 300 ms, 30 s | 2.21 / 2.82 | – | 30 / 19 |
-| Idle for 60 s | 0.09 / 0.10 | – | 46 / 35 |
+| BGP: receive 1.4 million paths from 5 neighbors | 33.88 / 3.24 | 15.36 / 2.50 | 1750 / 184 |
+| BGP: advertise 1 million routes to a new neighbor | 3.56 / 0.25 | 4.80 / 0.52 | 1904 / 185 |
+| BGP: 100,000 routes change | 2.54 / 0.21 | 0.91 / 0.17 | 1905 / 183 |
+| BGP: receive 400,000 paths through filters | 5.45 / 0.82 | 3.51 / 0.67 | 422 / 97 |
+| BGP: 100 neighbors with 1,000 routes each | 6.66 / 0.43 | 5.58 / 0.58 | 260 / 66 |
+| Show the BGP table with 1 million routes | 1.44 / 0.49 | 1.34 / 0.35 | 1906 / 183 |
+| BGP: loss of a neighbor with 1 million routes | 22.61 / 1.80 | 14.45 / 1.36 | 1878 / 150 |
+| BGP: withdraw 400,000 routes | 12.16 / 1.18 | 7.66 / 1.31 | 1412 / 132 |
+| 1 million routes change their next hop | 27.09 / 1.33 | 17.84 / 1.50 | 1635 / 144 |
+| Learn 200,000 routes from the kernel | 2.50 / 0.34 | 2.08 / 1.25 | 150 / 38 |
+| Start with a configuration of 40,000 lines | 26.80 / 3.63 | 13.55 / 3.09 | 649 / 66 |
+| OSPFv2: synchronize with 2,500 routers | 0.68 / 0.12 | 7.41 / 5.25 | 80 / 42 |
+| OSPFv2: 20 link changes | 2.08 / 0.74 | – | 96 / 43 |
+| IS-IS: synchronize with 2,500 routers | 1.09 / 0.10 | 27.35 / 23.14 | 595 / 54 |
+| IS-IS: 20 link changes | 11.27 / 1.85 | – | 595 / 57 |
+| RIP: 10,000 routes, 75 s | 0.20 / 0.10 | – | 41 / 27 |
+| BFD: 300 sessions at 300 ms, 30 s | 1.30 / 0.63 | – | 29 / 23 |
+| Idle for 60 s | 0.08 / 0.08 | – | 46 / 39 |
 
-- Completion time is not stated where protocol timers or the test determine the duration. For OSPF and IS-IS, most of the completion time is that of the neighbor, which runs FRR in both cases.
+- Completion time is not stated where protocol timers or the test determine the duration. For OSPF and IS-IS, most of the completion time is that of the neighbor, which runs FRR in both cases. For RIP, BFD and idle operation, the neighbor runs frr-rust in both cases.
 - The kernel of the test system does not support IPv6, MPLS, VRFs and multicast routing. OSPFv3, LDP, EVPN and PIM are therefore not included.
 - The routes are generated, and the distribution of attributes in an actual Internet routing table may differ.
 
