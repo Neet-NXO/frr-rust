@@ -60,6 +60,10 @@ impl Engine {
             return;
         }
         let x = self.vif(v).expect("exists");
+        if done > 0 && x.is_mine(src) {
+            // Passed on by us.
+            return;
+        }
         let mut why = code::OK;
         if done == 0 {
             if !x.on_link(h.dest) {

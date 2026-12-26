@@ -22,6 +22,8 @@ pub struct Setup {
     pub module: &'static str,
     pub generation: u64,
     pub restarted: bool,
+    /// See [`Context::takes_over`].
+    pub takes_over: bool,
     pub state_dir: PathBuf,
     pub services: Services,
     /// Called at most once, on the failing thread.
@@ -30,6 +32,7 @@ pub struct Setup {
 
 struct Shared {
     s: Setup,
+    takes_over: AtomicBool,
     failed: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
     ribs: Mutex<Vec<Weak<dyn RibClient>>>,
@@ -124,7 +127,7 @@ impl Context {
                 }
             }));
         });
-        Context(Arc::new(Shared { s, failed: AtomicBool::new(false), threads: Mutex::default(), ribs: Mutex::default() }))
+        Context(Arc::new(Shared { takes_over: s.takes_over.into(), s, failed: AtomicBool::new(false), threads: Mutex::default(), ribs: Mutex::default() }))
     }
 
     /// For unit tests: nothing around the module.
@@ -133,6 +136,7 @@ impl Context {
             module,
             generation: 0,
             restarted: false,
+            takes_over: false,
             state_dir: std::env::temp_dir(),
             services: Services::default(),
             on_failure: Box::new(|_| {}),
@@ -150,10 +154,21 @@ impl Context {
     pub fn restarted(&self) -> bool {
         self.0.s.restarted
     }
+    /// Another process of this module works at this moment, and this one is to take its place:
+    /// [`crate::handover`]. Until [`Instance::go`](crate::Instance::go) it must not open
+    /// sockets of its protocol, send anything, or write files that the other one uses. From
+    /// then on this is false, so that what begins later does not wait as well.
+    pub fn takes_over(&self) -> bool {
+        self.0.takes_over.load(Ordering::Acquire)
+    }
+    /// For the host, right before [`Instance::go`](crate::Instance::go): the other one is gone.
+    pub fn goes_on(&self) {
+        self.0.takes_over.store(false, Ordering::Release);
+    }
     /// Packets have been forwarded all the time while this module was away: it restarts
     /// alone, or the RIB keeps the routes of the previous run ([`survives`]).
     pub fn kept_forwarding(&self) -> bool {
-        self.restarted() || survives()
+        self.restarted() || self.0.s.takes_over || survives()
     }
     /// For the few things that must survive a restart, such as authentication
     /// sequence numbers. Exists.
@@ -245,6 +260,7 @@ mod tests {
             module: "test",
             generation: 7,
             restarted: false,
+            takes_over: false,
             state_dir: "/".into(),
             services: Services::default(),
             on_failure: Box::new(move |f| tx.lock().unwrap().send(f).unwrap()),

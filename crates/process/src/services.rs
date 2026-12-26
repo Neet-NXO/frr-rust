@@ -2,7 +2,7 @@
 
 use bfd_api::{Bfd, BfdClient, BfdClosed};
 use crate::child::{ServiceDef, RIB};
-use crate::host::lock;
+use crate::lock;
 use module_api::rib_api::{ipc, wire, EventSink, Proto, RibClient, RibClosed};
 use ldp_api::LdpSync;
 use mlag_api::Mlag;
@@ -40,7 +40,7 @@ fn rib_client(s: &Services, path: &Path) -> Option<Subscription> {
 }
 
 fn rib_server(s: &Services, l: UnixListener) -> Subscription {
-    serve_while_provided::<dyn RibService>(s, l, |l, rib| ipc::serve(l, rib, Arc::new(|| {})))
+    while_provided::<dyn RibService, _>(s, l, |l, rib| ipc::serve(l, rib, Arc::new(|| {})))
 }
 
 struct RemoteBfd(PathBuf);
@@ -104,6 +104,15 @@ fn serve_while_provided<T: ?Sized + Send + Sync + 'static>(
     s: &Services,
     l: UnixListener,
     serve: impl Fn(UnixListener, Arc<T>) -> std::io::Result<wire::Acceptor> + Send + Sync + 'static,
+) -> Subscription {
+    while_provided(s, l, serve)
+}
+
+/// `A` serves until it is dropped.
+fn while_provided<T: ?Sized + Send + Sync + 'static, A: Send + 'static>(
+    s: &Services,
+    l: UnixListener,
+    serve: impl Fn(UnixListener, Arc<T>) -> std::io::Result<A> + Send + Sync + 'static,
 ) -> Subscription {
     let running = Mutex::new(None);
     s.watch::<T>(move |v| {

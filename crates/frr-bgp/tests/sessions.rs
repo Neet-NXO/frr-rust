@@ -1,11 +1,14 @@
 //! Sessions over real TCP on loopback addresses: daemon against daemon, and
 //! daemon against a hand-driven neighbour.
 
+mod common;
+
+use common::{port, side, Manual};
 use frr_bgp::engine::{Engine, Event};
 use frr_bgp::session::{supervise, Options};
 use frr_bgp::wire::{self, nlri::Family, open::Open, Notification};
-use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::io::Write;
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 struct Daemon {
@@ -57,24 +60,6 @@ impl Drop for Daemon {
         let _ = rt.block_on(self.sessions.take().unwrap());
         rt.shutdown_background();
     }
-}
-
-/// A free TCP port on all loopback addresses used here.
-fn port() -> u16 {
-    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(20000);
-    loop {
-        let p = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if TcpListener::bind(("0.0.0.0", p)).is_ok() {
-            return p;
-        }
-    }
-}
-
-const BASE: &str = " no bgp ebgp-requires-policy\n bgp allow-martian-nexthop\n timers bgp 1 3\n";
-
-fn side(me: u8, other: u8, port: u16, asn: u32, more: &str) -> String {
-    format!("router bgp {asn}\n bgp router-id 127.0.0.{me}\n{BASE} neighbor 127.0.0.{other} remote-as {}\n neighbor 127.0.0.{other} port {port}\n neighbor 127.0.0.{other} update-source 127.0.0.{me}\n neighbor 127.0.0.{other} timers connect 1\n{more}",
-        if asn == 65001 { 65002 } else { 65001 })
 }
 
 /// Two daemons, 127.0.0.<a> (AS 65001) and 127.0.0.<b> (AS 65002).
@@ -143,54 +128,6 @@ fn md5_and_ttl_security() {
     b.conf(&format!("router bgp 65002\n neighbor 127.0.0.15 password other"));
     std::thread::sleep(Duration::from_secs(2));
     assert!(!b.cmd("show bgp neighbors").contains("= Established"));
-}
-
-/// A neighbour driven by the test; the daemon under test is passive.
-struct Manual {
-    s: TcpStream,
-}
-
-impl Manual {
-    fn connect(from: u8, to: u8, port: u16) -> Manual {
-        let t = Instant::now();
-        loop {
-            let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-            s.set_reuse_address(true).unwrap();
-            s.bind(&SocketAddr::from(([127, 0, 0, from], 0)).into()).unwrap();
-            if s.connect(&SocketAddr::from(([127, 0, 0, to], port)).into()).is_ok() {
-                let s: TcpStream = s.into();
-                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-                return Manual { s };
-            }
-            assert!(t.elapsed() < Duration::from_secs(10), "cannot connect");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-    fn msg(&mut self) -> Option<Vec<u8>> {
-        let mut h = vec![0; 19];
-        self.s.read_exact(&mut h).ok()?;
-        h.resize(u16::from_be_bytes([h[16], h[17]]) as usize, 0);
-        self.s.read_exact(&mut h[19..]).ok()?;
-        Some(h)
-    }
-    /// Next NOTIFICATION as (code, subcode).
-    fn notification(&mut self) -> Option<(u8, u8)> {
-        while let Some(m) = self.msg() {
-            if m[18] == wire::MSG_NOTIFICATION {
-                return Some((m[19], m[20]));
-            }
-        }
-        None
-    }
-    fn open(from: u8) -> Open {
-        Open { asn: 65001, hold: 3, router_id: [127, 0, 0, from], as4: true, refresh: true, families: vec![Family::V4Unicast], ..Default::default() }
-    }
-    fn establish(&mut self, o: &Open) {
-        self.s.write_all(&o.encode()).unwrap();
-        assert_eq!(self.msg().unwrap()[18], wire::MSG_OPEN);
-        self.s.write_all(&wire::keepalive()).unwrap();
-        assert_eq!(self.msg().unwrap()[18], wire::MSG_KEEPALIVE);
-    }
 }
 
 fn passive(me: u8, other: u8, more: &str) -> (Daemon, u16) {
@@ -281,10 +218,14 @@ fn dynamic_neighbour_over_tcp() {
     let d = Daemon::start("127.0.0.28", p, "router bgp 65002\n bgp router-id 127.0.0.28\n no bgp ebgp-requires-policy\n neighbor D peer-group\n neighbor D remote-as external\n bgp listen range 127.0.0.24/29 peer-group D\n");
     let mut m = Manual::connect(27, 28, p);
     m.establish(&Manual::open(27));
+    // One that never says anything.
+    drop(Manual::connect(26, 28, p));
+    d.wait("show bgp summary", "127.0.0.26");
+    m.s.write_all(&wire::keepalive()).unwrap();
     d.wait("show bgp summary", "127.0.0.27");
     drop(m);
     let t = Instant::now();
-    while d.cmd("show bgp summary").contains("127.0.0.27") {
+    while ["127.0.0.26", "127.0.0.27"].iter().any(|a| d.cmd("show bgp summary").contains(a)) {
         assert!(t.elapsed() < Duration::from_secs(10));
         std::thread::sleep(Duration::from_millis(20));
     }

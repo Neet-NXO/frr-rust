@@ -6,9 +6,9 @@ use crate::wire::attr::{self, Attrs};
 use crate::wire::aspath;
 use crate::wire::nlri::{self, Family, KeyRef, Prefix, RouteDist};
 use regex::Regex;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Debug)]
 pub struct PrefixRule {
@@ -63,16 +63,76 @@ impl PrefixRule {
 }
 
 /// Rules by sequence number; the implicit end is deny.
-#[derive(Clone, Debug, Default)]
-pub struct PrefixList(pub BTreeMap<u32, PrefixRule>);
+#[derive(Clone, Default)]
+pub struct PrefixList {
+    rules: BTreeMap<u32, PrefixRule>,
+    /// Made when a list that is not short is used for the first time.
+    index: OnceLock<PrefixIndex>,
+}
+
+/// Where the rules of a list are that can match a prefix. Lists made from the
+/// registries have thousands, too many to compare every route with each.
+#[derive(Clone, Default)]
+struct PrefixIndex {
+    /// The numbers of the rules with this prefix, in order.
+    by_prefix: HashMap<Prefix, Vec<u32>, foldhash::fast::FixedState>,
+    /// The lengths of these prefixes, ascending.
+    lengths: Vec<u8>,
+    /// `any` and those with wildcards.
+    others: Vec<u32>,
+}
+
+/// Up to here, going through the rules is as fast.
+const SHORT_LIST: usize = 8;
+
+impl std::fmt::Debug for PrefixList {
+    // `Changes::between` compares this text.
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.rules.fmt(f)
+    }
+}
 
 impl PrefixList {
+    pub fn rules(&self) -> &BTreeMap<u32, PrefixRule> {
+        &self.rules
+    }
+    pub fn rules_mut(&mut self) -> &mut BTreeMap<u32, PrefixRule> {
+        self.index.take();
+        &mut self.rules
+    }
     /// A list without rules, which has only a description, permits everything.
     pub fn permits(&self, p: &Prefix) -> bool {
-        self.0.is_empty() || self.first(p)
+        self.rules.is_empty() || self.first(p)
     }
     fn first(&self, p: &Prefix) -> bool {
-        self.0.values().find(|r| r.matches(p)).is_some_and(|r| r.permit)
+        if self.rules.len() <= SHORT_LIST {
+            return self.rules.values().find(|r| r.matches(p)).is_some_and(|r| r.permit);
+        }
+        let ix = self.index.get_or_init(|| PrefixIndex::new(&self.rules));
+        let matches = |seq: &u32| self.rules[seq].matches(p);
+        let mut first = ix.others.iter().copied().find(matches);
+        for len in ix.lengths.iter().copied().take_while(|l| *l <= p.len) {
+            if let Some(seqs) = Prefix::new(p.addr, len).and_then(|p| ix.by_prefix.get(&p)) {
+                let found = seqs.iter().copied().take_while(|s| first.is_none_or(|f| *s < f)).find(matches);
+                first = found.or(first);
+            }
+        }
+        first.is_some_and(|seq| self.rules[&seq].permit)
+    }
+}
+
+impl PrefixIndex {
+    fn new(rules: &BTreeMap<u32, PrefixRule>) -> PrefixIndex {
+        let mut ix = PrefixIndex::default();
+        for (seq, r) in rules {
+            if r.any || r.wild.is_some() {
+                ix.others.push(*seq);
+            } else {
+                ix.by_prefix.entry(r.prefix).or_default().push(*seq);
+            }
+        }
+        ix.lengths = ix.by_prefix.keys().map(|p| p.len).collect::<BTreeSet<_>>().into_iter().collect();
+        ix
     }
 }
 
@@ -139,6 +199,8 @@ pub enum Match {
     /// Prefix list by name; true = IPv6 list.
     PrefixList(bool, String),
     PrefixLen(bool, u8),
+    /// Of the route to it, for the RIB. Here a next hop is an address, so it has all bits.
+    NextHopLen(bool, u8),
     NextHopList(bool, String),
     NextHop(IpAddr),
     AsPath(String),
@@ -194,6 +256,30 @@ pub enum Metric {
     Rtt(Arith),
     Igp,
     Aigp,
+}
+
+impl Metric {
+    pub fn parse(v: &str) -> Option<Metric> {
+        Some(match v {
+            "igp" => Metric::Igp,
+            "aigp" => Metric::Aigp,
+            "rtt" => Metric::Rtt(Arith::Set(0)),
+            "+rtt" => Metric::Rtt(Arith::Add(0)),
+            "-rtt" => Metric::Rtt(Arith::Sub(0)),
+            v => Metric::Num(Arith::parse(v)?),
+        })
+    }
+
+    fn apply(&self, old: u32, a: &Attrs, c: &RmCtx) -> u32 {
+        match self {
+            Metric::Num(n) => n.apply(old),
+            Metric::Rtt(Arith::Add(_)) => old.saturating_add(c.rtt),
+            Metric::Rtt(Arith::Sub(_)) => old.saturating_sub(c.rtt),
+            Metric::Rtt(_) => c.rtt,
+            Metric::Igp => c.igp_metric,
+            Metric::Aigp => a.x().aigp.unwrap_or(0).min(u32::MAX as u64) as u32,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -268,7 +354,7 @@ pub enum Set {
     ExtCommListDelete(String),
     /// Bandwidth, and whether it is non-transitive.
     Bandwidth(LinkBw, bool),
-    LocalPref(Arith),
+    LocalPref(Metric),
     Metric(Metric),
     Origin(u8),
     Weight(u32),
@@ -550,7 +636,7 @@ impl Policies {
         self.entries(map, 0).iter().any(|e| e.matches.iter().any(f))
     }
     pub fn uses_rtt(&self, map: &str) -> bool {
-        self.entries(map, 0).iter().any(|e| e.sets.iter().any(|s| matches!(s, Set::Metric(Metric::Rtt(_)))))
+        self.entries(map, 0).iter().any(|e| e.sets.iter().any(|s| matches!(s, Set::Metric(Metric::Rtt(_)) | Set::LocalPref(Metric::Rtt(_)))))
     }
     fn entries(&self, map: &str, depth: u32) -> Vec<&RmEntry> {
         let mut v: Vec<&RmEntry> = self.route_maps.get(map).into_iter().flat_map(|m| m.values()).collect();
@@ -661,6 +747,7 @@ impl Policies {
             Match::PrefixLen(v6, l) => c.prefix.is_some_and(|p| p.addr.is_ipv6() == *v6 && p.len == *l),
             Match::NextHopList(v6, n) => route_v6 == Some(*v6) && next_hops(a).any(|h| h.is_ipv6() == *v6 && self.prefix_permitted(n, &Prefix::host(h))),
             Match::NextHop(x) => next_hops(a).any(|h| h == *x),
+            Match::NextHopLen(v6, n) => *n == 32 && next_hops(a).any(|h| h.is_ipv6() == *v6),
             Match::AsPath(n) => self.as_path_permitted(n, a),
             Match::Community(n, exact, any) => {
                 self.comm_lists.get(n).is_some_and(|l| l.permits(&a.comm, || attr::comm_string(a), *exact, *any))
@@ -816,19 +903,12 @@ impl Policies {
                 }
             }
             Set::LocalPref(v) => {
-                a.local_pref = v.apply(a.local_pref);
+                a.local_pref = v.apply(a.local_pref, a, c);
                 a.flags |= attr::F_LOCAL_PREF;
             }
             Set::Metric(v) => {
                 let med = if a.has(attr::F_MED) { a.med } else { 0 };
-                a.med = match v {
-                    Metric::Num(n) => n.apply(med),
-                    Metric::Rtt(Arith::Add(_)) => med.saturating_add(c.rtt),
-                    Metric::Rtt(Arith::Sub(_)) => med.saturating_sub(c.rtt),
-                    Metric::Rtt(_) => c.rtt,
-                    Metric::Igp => c.igp_metric,
-                    Metric::Aigp => a.x().aigp.unwrap_or(0).min(u32::MAX as u64) as u32,
-                };
+                a.med = v.apply(med, a, c);
                 a.flags |= attr::F_MED;
             }
             Set::Origin(o) => a.origin = *o,
@@ -876,5 +956,52 @@ impl Policies {
             Set::EvpnGateway(g) => attr::set_evpn_gateway(a, *g),
             Set::AcceptGre => c.accept_gre = true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Long lists give the same answers as going through all their rules.
+    #[test]
+    fn long_prefix_lists() {
+        let mut x = 1u32;
+        let mut below = |n: u32| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            (x >> 8) % n
+        };
+        let mut permitted = 0;
+        for round in 0..200 {
+            let mut l = PrefixList::default();
+            // Few addresses, so that rules overlap and there are several for a prefix.
+            let prefix = |v6: bool, below: &mut dyn FnMut(u32) -> u32| {
+                let a = below(4) << 30 | below(4) << 20 | below(4) << 8;
+                let addr = if v6 { IpAddr::from((a as u128).to_be_bytes().map(|b| b.rotate_left(1))) } else { IpAddr::from(a.to_be_bytes()) };
+                Prefix::new(addr, below(if v6 { 129 } else { 33 }) as u8).unwrap()
+            };
+            for seq in 0..10 + round {
+                let p = prefix(seq % 3 == 0, &mut below);
+                let ge = p.len + below(5) as u8;
+                let rule = PrefixRule { permit: below(3) > 0, prefix: p, ge, le: ge + below(9) as u8, any: below(80) == 0, wild: None };
+                l.rules_mut().insert(seq * 5, rule);
+                if seq % 40 == 20 {
+                    // Changes after it was used.
+                    l.permits(&p);
+                    l.rules_mut().remove(&(seq * 5 - 50));
+                }
+            }
+            if round % 4 == 0 {
+                let w = Wild::parse(false, &["64.0.0.0", "0.255.255.255"]).unwrap().0;
+                l.rules_mut().insert(23, PrefixRule { permit: true, prefix: "0.0.0.0/0".parse().unwrap(), ge: 0, le: 128, any: false, wild: Some(Box::new((w, None))) });
+            }
+            for i in 0..500 {
+                let p = prefix(i % 3 == 0, &mut below);
+                let expected = l.rules().values().find(|r| r.matches(&p)).is_some_and(|r| r.permit);
+                assert_eq!(l.permits(&p), expected, "{p:?} in {l:?}");
+                permitted += expected as usize;
+            }
+        }
+        assert!((10_000..90_000).contains(&permitted), "{permitted}");
     }
 }

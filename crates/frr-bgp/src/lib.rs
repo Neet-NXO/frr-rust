@@ -4,6 +4,7 @@
 
 pub mod blob;
 pub mod bmp;
+mod columns;
 mod commands;
 pub mod config;
 pub mod daemon;

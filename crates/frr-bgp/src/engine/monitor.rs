@@ -15,9 +15,11 @@ use crate::wire::open::Open;
 use crate::wire::update;
 use jiff::fmt::strtime;
 use jiff::ZonedDateTime;
+use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::os::fd::AsFd;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// (destination, neighbour or `LOCAL` for the selected route, path id)
@@ -36,6 +38,14 @@ pub struct Monitor {
     routes: Option<Routes>,
     /// Selected routes by neighbour, and when they were counted.
     selected: Option<(Instant, HashMap<PeerId, u64>)>,
+}
+
+#[cfg(test)]
+impl Monitor {
+    /// Is a collector connected?
+    pub fn watched(&self) -> bool {
+        self.targets.iter().any(|t| !t.clients.is_empty())
+    }
 }
 
 struct Target {
@@ -121,6 +131,15 @@ struct Job {
     seq: u32,
 }
 
+/// MRT files for another process, which has the configuration.
+#[derive(Serialize, Deserialize)]
+struct DumpState {
+    /// Which of the three.
+    kind: usize,
+    #[serde(with = "handover::maybe_time")]
+    next: Option<Instant>,
+}
+
 fn unix() -> (u32, u32) {
     let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     (t.as_secs() as u32, t.subsec_micros())
@@ -199,6 +218,31 @@ impl Engine {
             }
         }
         self.monitor_views();
+    }
+
+    /// Another process goes on with the files. A table dump that is not complete begins again.
+    pub(super) fn dumps_export(&self, to: &mut handover::Writer) -> std::io::Result<()> {
+        for (kind, l) in self.mon.logs.iter().enumerate() {
+            let Some(l) = l else { continue };
+            let fd: Vec<_> = l.file.iter().map(|f| f.as_fd()).collect();
+            to.put_with("dump", &DumpState { kind, next: l.next }, &fd)?;
+        }
+        if let Some(r) = &self.mon.routes {
+            to.put("dump", &DumpState { kind: 2, next: if r.job.is_some() { Some(Instant::now()) } else { r.next } })?;
+        }
+        Ok(())
+    }
+
+    /// Before `monitor_configure`, which opens what is missing.
+    pub(super) fn dump_adopt(&mut self, mut r: handover::Record) -> std::io::Result<()> {
+        let s: DumpState = r.get()?;
+        let Some(conf) = self.conf.dumps.get(s.kind).cloned().flatten() else { return Ok(()) };
+        if s.kind < 2 {
+            self.mon.logs[s.kind] = Some(Log { conf, file: r.fds.pop().map(File::from), next: s.next });
+        } else {
+            self.mon.routes = Some(Routes { conf, next: s.next, job: None });
+        }
+        Ok(())
     }
 
     pub(super) fn bmp_event(&mut self, ev: BmpEvent) {

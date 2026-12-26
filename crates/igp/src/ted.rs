@@ -12,15 +12,30 @@ use ted_api::*;
 /// Offers what the engines find out, for as long as it exists.
 pub struct Publisher {
     db: Database,
-    _service: module_api::Subscription,
+    provide: Box<dyn Fn() -> module_api::Subscription + Send>,
+    service: Option<module_api::Subscription>,
 }
 
 impl Publisher {
     /// `wanted` as for [`Database::new`]: it may only pass the message on.
     pub fn new<const P: usize>(services: &module_api::Services, wanted: impl Fn(bool) + Send + Sync + 'static) -> Publisher {
+        let mut p = Publisher::later::<P>(services, wanted);
+        p.offer();
+        p
+    }
+
+    /// For a process that is to replace another one, which offers it until then.
+    pub fn later<const P: usize>(services: &module_api::Services, wanted: impl Fn(bool) + Send + Sync + 'static) -> Publisher {
         let db = Database::new(wanted);
-        let service = services.provide(Arc::new(Provider::<P>(Arc::new(db.clone()))));
-        Publisher { db, _service: service }
+        let (s, p) = (services.clone(), Arc::new(Provider::<P>(Arc::new(db.clone()))));
+        Publisher { db, provide: Box::new(move || s.provide(p.clone())), service: None }
+    }
+
+    /// From now on.
+    pub fn offer(&mut self) {
+        if self.service.is_none() {
+            self.service = Some((self.provide)());
+        }
     }
 
     /// `None`: there is nothing any more.

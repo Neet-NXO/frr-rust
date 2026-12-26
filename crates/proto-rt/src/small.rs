@@ -7,6 +7,22 @@ use std::ops::Index;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmallMap<K, V>(Vec<(K, V)>);
 
+/// As any other map.
+impl<K: serde::Serialize, V: serde::Serialize> serde::Serialize for SmallMap<K, V> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_map(self.0.iter().map(|e| (&e.0, &e.1)))
+    }
+}
+impl<'a, K: serde::Deserialize<'a> + Ord, V: serde::Deserialize<'a>> serde::Deserialize<'a> for SmallMap<K, V> {
+    fn deserialize<D: serde::Deserializer<'a>>(d: D) -> Result<Self, D::Error> {
+        let mut m = SmallMap::default();
+        for (k, v) in std::collections::BTreeMap::deserialize(d)? {
+            m.insert(k, v);
+        }
+        Ok(m)
+    }
+}
+
 impl<K, V> Default for SmallMap<K, V> {
     fn default() -> Self {
         SmallMap(Vec::new())

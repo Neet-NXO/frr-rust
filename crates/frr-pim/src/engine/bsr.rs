@@ -15,7 +15,7 @@ const MAX_RPS: usize = 1024;
 /// The No-Forward bit in the PIM header.
 const NO_FORWARD: u8 = 0x80;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BsrState {
     #[default]
     NoInfo,
@@ -27,7 +27,7 @@ pub enum BsrState {
     Elected,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct LearnedRp {
     pub addr: IpAddr,
     pub prio: u8,
@@ -45,7 +45,8 @@ impl LearnedRp {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BsrGroup {
     /// The best first.
     pub rps: Vec<LearnedRp>,
@@ -55,7 +56,7 @@ pub struct BsrGroup {
     pub tag: u16,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Candidate {
     pub prio: u8,
     pub holdtime: u16,
@@ -64,7 +65,8 @@ pub struct Candidate {
     pub groups: BTreeSet<Prefix>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Bsr {
     pub state: BsrState,
     pub addr: Option<IpAddr>,
@@ -193,6 +195,13 @@ impl Engine {
     fn bsr_timer_in(&mut self, t: Ms) {
         self.bsr.timer = self.now + t;
         self.at(self.now + t, Key::Bsr);
+    }
+
+    /// Queue all timers.
+    pub(super) fn bsr_arm(&mut self) {
+        for t in [self.bsr.timer, self.bsr.expire_at, self.bsr.adv_at].into_iter().filter(|t| *t != 0) {
+            self.at(t, Key::Bsr);
+        }
     }
 
     pub(super) fn bsr_timer(&mut self) {

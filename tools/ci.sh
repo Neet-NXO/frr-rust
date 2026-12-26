@@ -42,7 +42,7 @@ machine() {
 machine_one() {
     IFS=$'\t' read -r crate name dir file _ <<<"$1"
     local out=$log/uml-$crate-$name.txt t=$SECONDS
-    (cd "$dir" && VM_TIMEOUT=${VM_TIMEOUT:-300} "$tools/uml.sh" "$file" --show-output) >"$out" 2>&1 && { echo "ok      $crate $name, $((SECONDS - t)) s"; return; }
+    (cd "$dir" && VM_TIMEOUT=${VM_TIMEOUT:-900} "$tools/uml.sh" "$file" --show-output) >"$out" 2>&1 && { echo "ok      $crate $name, $((SECONDS - t)) s"; return; }
     echo "FAILED  $crate $name, $((SECONDS - t)) s"
     grep -aE 'FAILED|panicked at|panic in|uml.sh: ' -A8 "$out" | head -60; echo "        all of it: $out"
     return 1

@@ -1,7 +1,9 @@
 # $1: how many there will be. The package frr, which this one takes the place of, is
 # removed after this, and takes its configuration along: keep a copy.
 d=/var/lib/rpm-state/frr-rust
-rm -rf $d
+# At another one, what is there is from a first installation that was interrupted before it
+# started the service, and is still needed.
+if [ "$1" -eq 1 ] || [ -S /run/frr/main.sock ]; then rm -rf $d; fi
 mkdir -p -m 700 $d
 if [ "$1" -eq 1 ]; then
 	touch $d/first

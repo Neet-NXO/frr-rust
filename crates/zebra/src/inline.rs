@@ -1,5 +1,6 @@
-//! Routes for kernels without next hop objects (Linux before 5.3): each route carries
-//! its next hops itself, so a change of a next hop means writing all routes that use it.
+//! Routes for kernels without next hop objects (Linux before 5.3), or if these are not to be
+//! used (`no zebra nexthop kernel enable`): each route carries its next hops itself, so a
+//! change of a next hop means writing all routes that use it.
 //!
 //! IPv4 routes are replaced, which is atomic in all versions. IPv6 routes are not: what
 //! `NLM_F_REPLACE` does to a route with several next hops differs between versions, from
@@ -11,13 +12,16 @@
 use crate::net::KRoute;
 use crate::nl::{self, MsgBuf, NlSock};
 use crate::rib::{is_our_rtprot, KERNEL_METRIC};
+use crate::server::SID_METRIC;
 use crate::table::{FastMap, PrefixTable};
 use rib_api::{Encap, NextHop, Prefix};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::IpAddr;
 
 /// What the kernel can do with routes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Caps {
     /// Next hop objects.
     pub objects: bool,
@@ -147,9 +151,17 @@ pub fn is_ours(r: &KRoute) -> bool {
     is_our_rtprot(r.proto) && (r.metric == metric(false) || r.prefix.is_ipv6() && r.metric == metric(true))
 }
 
-fn legs(r: &KRoute) -> impl Iterator<Item = Leg> + '_ {
-    let reject = r.ty != libc::RTN_UNICAST;
-    r.nhs.iter().map(move |n| (r.metric == metric(true), if reject { None } else { n.gateway }, if reject { 0 } else { n.ifindex }))
+fn legs(r: &KRoute) -> Vec<Leg> {
+    let other = r.metric == metric(true);
+    if r.nhid != 0 || r.ty != libc::RTN_UNICAST {
+        return vec![whole(other)];
+    }
+    r.nhs.iter().map(|n| (other, n.gateway, n.ifindex)).collect()
+}
+
+/// A route that rejects packets, or one with a next hop object. It goes as a whole.
+fn whole(other: bool) -> Leg {
+    (other, None, 0)
 }
 
 /// The IPv6 routes of ours in the kernel, by table. Those for some sources only are under
@@ -164,6 +176,26 @@ pub struct Placed {
 }
 
 impl Placed {
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// Take note of a route that has a next hop object, or was written like one.
+    pub fn set_whole(&mut self, table: u32, p: &Prefix) {
+        self.set(table, p, vec![whole(false)]);
+    }
+
+    /// The metric that is only used without next hop objects is not to be there any more.
+    /// Returns what is to be deleted.
+    pub fn leave(&mut self, table: u32, p: &Prefix) -> Vec<Leg> {
+        if self.is_empty() || !p.is_ipv6() {
+            return vec![];
+        }
+        let v = self.get(table, p).iter().filter(|l| l.0).copied().collect();
+        self.set(table, p, vec![]);
+        v
+    }
+
     pub fn get(&self, table: u32, p: &Prefix) -> &[Leg] {
         self.tables.get(&table).and_then(|t| t.get(p)).map_or(&[], |i| &self.lists[i as usize].0)
     }
@@ -194,6 +226,13 @@ impl Placed {
                 self.free.push(i);
             }
         }
+    }
+
+    /// Everything, for [`Placed::set`].
+    pub fn all(&self) -> Vec<(u32, Prefix, &[Leg])> {
+        let mut v = vec![];
+        self.tables.iter().for_each(|(t, l)| l.for_each(|p, i| v.push((*t, p, &self.lists[i as usize].0[..]))));
+        v
     }
 
     /// What the kernel really has.
@@ -236,6 +275,9 @@ pub fn digest(v6: bool, reject: bool, hops: impl Iterator<Item = (Option<IpAddr>
 }
 
 pub fn digest_of(r: &KRoute) -> u32 {
+    if r.nhid != 0 {
+        return 0; // Not as it should be, wherever it leads.
+    }
     digest(r.prefix.is_ipv6(), r.ty != libc::RTN_UNICAST, r.nhs.iter().map(|n| (n.gateway, n.ifindex, n.weight)))
 }
 
@@ -328,17 +370,21 @@ pub fn whole6(s: &mut NlSock, mut send: impl FnMut(&[u8])) {
     let mut all = vec![];
     let r = s.dump(libc::RTM_GETROUTE, &nl::rtmsg(true, 0, 0, 0, 0, 0, 0), |_| {}, |m| {
         // Without IPv6 the kernel gives IPv4 routes instead.
-        if let Some(r) = crate::net::parse_route(m.body).filter(|r| r.prefix.is_ipv6() && is_ours(r)) {
+        if let Some(r) = crate::net::parse_route(m.body).filter(|r| r.prefix.is_ipv6() && (is_ours(r) || is_our_rtprot(r.proto) && r.metric == SID_METRIC)) {
             all.push((r, m.body.to_vec()));
         }
     });
     if r.is_err() {
         return; // No IPv6.
     }
+    let mut parts: HashMap<(u32, Prefix), usize> = HashMap::new();
+    all.iter().for_each(|(r, _)| *parts.entry((r.table, r.prefix)).or_default() += 1);
     let encap = |b: &[u8]| nl::Attrs::after(b, 12).any(|a| a.0 == nl::RTA_ENCAP);
-    let (raw, plain): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| encap(&r.1));
-    for (_, mut b) in raw {
-        one_metric(&mut b);
+    let (raw, plain): (Vec<_>, Vec<_>) = all.into_iter().partition(|(r, b)| parts[&(r.table, r.prefix)] == 1 || encap(b));
+    for (r, mut b) in raw {
+        if either(r.metric) {
+            one_metric(&mut b);
+        }
         send(&b);
     }
     for r in merge(plain.into_iter().map(|r| KRoute { metric: KERNEL_METRIC, ..r.0 }).collect()) {
@@ -369,7 +415,7 @@ pub fn sweep(s: &mut NlSock, tables: impl Fn(u32) -> bool) {
         let mut m = MsgBuf::new();
         for r in part {
             if r.prefix.is_ipv6() {
-                legs(r).for_each(|l| put_delete6(&mut m, 0, r.table, None, &r.prefix, l));
+                legs(r).into_iter().for_each(|l| put_delete6(&mut m, 0, r.table, None, &r.prefix, l));
                 continue;
             }
             m.begin(libc::RTM_DELROUTE, 0, 0, &nl::rtmsg(false, r.prefix.len(), r.table, 0, 0, 0, 0));

@@ -273,7 +273,7 @@ fn rpki_state_for_internal_neighbours() {
     let mut n = net(&[11, 2], " address-family ipv4 unicast\n  neighbor 10.0.0.2 send-community extended rpki\nrpki\n rpki cache tcp a 323 preference 1\n");
     n.send(11, P, "");
     assert!(!n.adv(2, P).contains("ecomm"));
-    let rpki = |add| Event::Rpki(crate::rpki::Update { vrf: None, run: 1, server: 0, what: crate::rpki::What::Data { reset: true, add, del: vec![] } });
+    let rpki = |add| Event::Rpki(crate::rpki::Update { vrf: None, run: 1, server: 0, what: crate::rpki::What::Data { reset: true, add, del: vec![], until: None } });
     let vrp = |asn| crate::rpki::Vrp { prefix: P.parse().unwrap(), max_len: 16, asn };
     n.e.handle(rpki(vec![vrp(65011)]));
     n.run();
@@ -300,7 +300,7 @@ vrf red
     let mut n = net(&[11], RPKI);
     let vrp = |p: &str, asn| crate::rpki::Vrp { prefix: p.parse().unwrap(), max_len: 24, asn };
     let red = Some("red".to_string());
-    let up = |vrf: &Option<String>, run, server, add| Event::Rpki(Update { vrf: vrf.clone(), run, server, what: What::Data { reset: true, add, del: vec![] } });
+    let up = |vrf: &Option<String>, run, server, add| Event::Rpki(Update { vrf: vrf.clone(), run, server, what: What::Data { reset: true, add, del: vec![], until: None } });
     assert_eq!(n.cmd("show rpki prefix-table"), "No connection to RPKI cache server.\n");
     n.e.handle(up(&None, 1, 0, vec![vrp("10.0.0.0/8", 1), vrp("2001:db8::/20", 2)]));
     n.e.handle(up(&red, 2, 0, vec![vrp("10.2.0.0/16", 3)]));
@@ -379,6 +379,52 @@ fn the_other_profile() {
     assert_eq!(conf(&format!("{bgp}exit\nfrr defaults traditional\n")), conf(bgp));
     let back = " bgp ebgp-requires-policy\n no bgp deterministic-med\n no bgp default show-hostname\n no bgp default dynamic-capability\n timers bgp 60 180\n neighbor 10.0.0.2 timers connect 30\n";
     assert_eq!(conf(&format!("frr defaults datacenter\n{bgp}{back}")), conf(bgp));
+}
+
+/// A file that an old FRR has written keeps the defaults of that time.
+#[test]
+fn defaults_of_old_versions() {
+    let conf = |v: &str| {
+        let t = format!("{v}\nrouter bgp 1\n neighbor 10.0.0.2 remote-as 2\n");
+        let i = crate::config::Tree::parse(&t).unwrap().compile().unwrap().0.instances.remove(0);
+        let first_as = i.peers.values().next().unwrap().enforce_first_as;
+        [i.ebgp_requires_policy, i.import_check, i.suppress_duplicates, i.gr_notification, i.hard_admin_reset, first_as]
+    };
+    for v in ["!", "frr version 10.7.1", "frr version 9.1", "frr version 9.1.3-0~deb12u1", "frr version unknown"] {
+        assert_eq!(conf(v), [true; 6], "{v}");
+    }
+    assert_eq!(conf("frr version 9.0.2"), [true, true, true, true, true, false]);
+    assert_eq!(conf("frr version 8.4_git"), [true, true, true, true, true, false]);
+    assert_eq!(conf("frr version 8.1"), [true, true, true, false, false, false]);
+    assert_eq!(conf("frr version 7.5.1"), [true, true, false, false, false, false]);
+    assert_eq!(conf("frr version 7.3"), [false; 6]);
+    assert_eq!(conf("frr version 7.3\nfrr defaults datacenter"), [false, true, false, false, false, false]);
+}
+
+/// Neighbours without an AS are kept and wait for one, as in FRR.
+#[test]
+fn without_an_as() {
+    let mut n = net(&[11], "");
+    n.conf("router bgp 65000\n neighbor G peer-group\n neighbor 10.0.0.12 peer-group G\n neighbor 10.0.0.12 description x\n neighbor eth9 interface\n neighbor 10.0.0.13 remote-as 13");
+    let s = n.cmd("show bgp summary");
+    let state = |s: &str, who: &str| s.lines().find(|l| l.starts_with(who)).map(|l| l.contains(" Idle ")).unwrap_or_else(|| panic!("{who}: {s}"));
+    assert!(state(&s, "10.0.0.12") && state(&s, "eth9") && !s.contains("(Admin)"), "{s}");
+    assert!(!n.cmd("show bgp neighbors 10.0.0.12").contains("Administratively"));
+    // They stay when somebody else goes.
+    n.conf("router bgp 65000\n no neighbor 10.0.0.13 remote-as 13");
+    assert!(n.cmd("show bgp summary").contains("10.0.0.12"));
+    n.conf("router bgp 65000\n neighbor 10.0.0.12 remote-as 65012");
+    n.up(12);
+    // Now it goes with its AS.
+    n.conf("router bgp 65000\n no neighbor 10.0.0.12 remote-as 65012");
+    n.sims.remove(&12);
+    let s = n.cmd("show bgp summary");
+    assert!(!s.contains("10.0.0.12") && s.contains("eth9"), "{s}");
+    // Alone, or in a group that does not exist, it is a mistake.
+    for l in ["neighbor 10.0.0.14 description x", "neighbor 10.0.0.14 peer-group NONE"] {
+        assert!(n.e.configure(&format!("router bgp 65000\n {l}")).is_err(), "{l}");
+    }
+    n.finish();
 }
 
 #[test]

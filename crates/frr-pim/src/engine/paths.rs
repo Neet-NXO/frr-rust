@@ -8,7 +8,7 @@ use rib_api::Prefix;
 const HOLD: Ms = 5_000;
 
 /// What BFD follows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Path {
     pub gateway: IpAddr,
     pub local: IpAddr,
@@ -16,7 +16,8 @@ pub struct Path {
     pub ifindex: u32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PathState {
     pub profile: Option<String>,
     pub usable: bool,
@@ -84,10 +85,14 @@ impl Engine {
         None
     }
 
+    pub(super) fn gateways(&self) -> BTreeSet<IpAddr> {
+        let of = |h: &MribHop| if let MribHop::Gateway(g) = h { Some(*g) } else { None };
+        self.conf.mrib.values().flat_map(|h| h.keys()).filter_map(of).collect()
+    }
+
     /// Follow the ways to gateways that are not next to us.
     pub(super) fn mrib_configured(&mut self) {
-        let of = |h: &MribHop| if let MribHop::Gateway(g) = h { Some(*g) } else { None };
-        let new: BTreeSet<IpAddr> = self.conf.mrib.values().flat_map(|h| h.keys()).filter_map(of).collect();
+        let new = self.gateways();
         let old = std::mem::replace(&mut self.mrib_gateways, new.clone());
         new.difference(&old).for_each(|g| self.track(*g));
         old.difference(&new).for_each(|g| self.untrack(*g));
@@ -150,6 +155,12 @@ impl Engine {
         if !self.paths.is_empty() {
             self.at(end, Key::Paths);
         }
+    }
+
+    /// Queue the timers.
+    pub(super) fn paths_arm(&mut self) {
+        let all: Vec<Ms> = self.paths.values().map(|s| s.until).filter(|t| *t != 0).collect();
+        all.into_iter().for_each(|t| self.at(t, Key::Paths));
     }
 
     pub(super) fn path_timer(&mut self) {

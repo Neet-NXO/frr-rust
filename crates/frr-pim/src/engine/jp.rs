@@ -27,7 +27,7 @@ impl Queue {
     }
 }
 
-fn holdtime(period: Ms) -> u16 {
+pub(super) fn holdtime(period: Ms) -> u16 {
     (period / 1000 * 7 / 2).min(0xfffe) as u16
 }
 

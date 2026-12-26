@@ -13,6 +13,7 @@ use crate::policy::{BwStyle, Match, NhMode, PeerNames, Policies, RmCtx};
 use crate::wire::attr::EncodeCtx;
 use crate::wire::nlri;
 use crate::wire::open::Role;
+use crate::columns::Column;
 use crate::wire::{aspath, update};
 
 /// Adj-RIB-Out entry; `attr` 0 = not advertised.
@@ -35,7 +36,7 @@ pub struct Member {
     /// Bytes that replace the next hop placeholder for this session.
     pub patch: Arc<[u8]>,
     /// Announcements that wait for the neighbour are void when this is set.
-    stop: Arc<AtomicBool>,
+    pub(super) stop: Arc<AtomicBool>,
 }
 
 /// Everything export depends on. Equal `key` = same group.
@@ -117,6 +118,58 @@ pub struct Group {
     pub(super) since: Instant,
 }
 
+/// An update group for another process, which finds out itself what its members have in common.
+#[derive(Serialize, Deserialize)]
+pub(super) struct GroupState {
+    /// The family of the table is that of the record.
+    pub fam: Family,
+    pub members: Vec<PeerId>,
+    pub eor: Vec<PeerId>,
+    dirty: Column,
+    force: Column,
+    full: bool,
+    force_all: bool,
+    /// What was sent does not follow from the rules of today.
+    moved: bool,
+    #[serde(with = "handover::maybe_time")]
+    next: Option<Instant>,
+    #[serde(with = "handover::maybe_time")]
+    paused: Option<Instant>,
+    default_attr: AttrId,
+    default_version: u64,
+    #[serde(with = "handover::maybe_time")]
+    default_next: Option<Instant>,
+    cond_ok: bool,
+    cond_version: u64,
+    #[serde(with = "handover::time")]
+    since: Instant,
+    /// A slow neighbour that was taken out of another group.
+    alone: bool,
+}
+
+/// What a part of the destinations was advertised with: the Adj-RIB-Out.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Sent {
+    /// With add-path the destination and transmit id of every entry; otherwise there is one for
+    /// each destination from this one on.
+    first: DestId,
+    dest: Column,
+    tx: Column,
+    attr: Column,
+    src: Column,
+}
+
+impl Sent {
+    fn put(&mut self, e: Entry) {
+        self.attr.u32(e.attr);
+        self.src.u16(e.src);
+    }
+    fn entries(&self) -> impl Iterator<Item = Entry> + '_ {
+        self.attr.u32s().zip(self.src.u16s()).map(|(attr, src)| Entry { attr, src })
+    }
+}
+
 impl To {
     fn includes(self, id: PeerId) -> bool {
         match self {
@@ -164,6 +217,103 @@ impl Group {
             force_all: false,
             since: Instant::now(),
         }
+    }
+
+    /// `now`: whether its members have the parameters of the group.
+    pub(super) fn state(&self, now: bool) -> GroupState {
+        GroupState {
+            fam: self.p.fam,
+            members: self.members.iter().map(|m| m.id).collect(),
+            eor: self.eor.clone(),
+            dirty: if self.full { Column::default() } else { self.dirty.iter().copied().collect() },
+            force: self.force.iter().copied().collect::<BTreeSet<_>>().into_iter().collect(),
+            full: self.full,
+            force_all: self.force_all,
+            moved: !now || self.prev.is_some(),
+            next: self.next,
+            paused: self.paused,
+            default_attr: self.default_attr.unwrap_or(0),
+            default_version: self.default_version,
+            default_next: self.default_next,
+            cond_ok: self.cond_ok,
+            cond_version: self.cond_version,
+            since: self.since,
+            alone: self.p.key.ends_with(&self.slow_key()),
+        }
+    }
+
+    fn slow_key(&self) -> String {
+        format!("slow{}", self.members.first().map_or(0, |m| m.id))
+    }
+
+    /// What was sent, in parts of about `n`.
+    pub(super) fn sent(&self, n: usize) -> impl Iterator<Item = Sent> + '_ {
+        let mut multi: Vec<DestId> = self.multi.keys().copied().collect();
+        multi.sort_unstable();
+        let one = self.out.chunks(n).enumerate().map(move |(k, part)| {
+            let mut s = Sent { first: (k * n) as DestId, ..Default::default() };
+            part.iter().for_each(|e| s.put(*e));
+            s
+        });
+        let many = (0..multi.len()).step_by(n).map(move |k| {
+            let mut s = Sent::default();
+            for d in &multi[k..multi.len().min(k + n)] {
+                for (tx, e) in &self.multi[d] {
+                    s.dest.u32(*d);
+                    s.tx.u32(*tx);
+                    s.put(*e);
+                }
+            }
+            s
+        });
+        one.chain(many)
+    }
+
+    /// The reverse of `state`, for members with the same parameters.
+    fn restore(p: Params, members: Vec<Member>, s: &GroupState) -> Group {
+        let mut g = Group::new(p);
+        g.eor = s.eor.iter().copied().filter(|id| members.iter().any(|m| m.id == *id)).collect();
+        g.members = members;
+        if s.alone {
+            g.p.key.push_str(&g.slow_key());
+        }
+        g.full = false;
+        s.dirty.u32s().for_each(|d| g.mark(d));
+        g.force = s.force.u32s().collect();
+        g.full = s.full;
+        g.force_all = s.force_all;
+        if s.moved {
+            g.mark_all();
+        }
+        (g.next, g.paused, g.default_next, g.since) = (s.next, s.paused, s.default_next, s.since);
+        g.default_attr = Some(s.default_attr).filter(|a| *a != 0);
+        (g.default_version, g.cond_ok, g.cond_version) = (s.default_version, s.cond_ok, s.cond_version);
+        g
+    }
+
+    /// The reverse of `sent`.
+    pub(super) fn restore_sent(&mut self, s: &Sent) {
+        if !self.p.addpath {
+            self.out.resize(s.first as usize, Entry::default());
+            self.out.extend(s.entries());
+            self.advertised += s.attr.u32s().filter(|a| *a != 0).count();
+            return;
+        }
+        for ((d, tx), e) in s.dest.u32s().zip(s.tx.u32s()).zip(s.entries()) {
+            self.multi.entry(d).or_default().push((tx, e));
+            self.advertised += 1;
+        }
+    }
+
+    /// Are all its destinations below this one?
+    pub(super) fn fits(&self, slots: u32) -> bool {
+        self.out.len() <= slots as usize && self.multi.keys().chain(&self.dirty).chain(&self.force).all(|d| *d < slots)
+    }
+
+    /// The attributes that it holds, once for each reference.
+    pub(super) fn held(&self) -> impl Iterator<Item = AttrId> + '_ {
+        let sent = self.out.iter().chain(self.multi.values().flatten().map(|x| &x.1)).map(|e| e.attr);
+        sent.chain(self.default_attr).filter(|a| *a != 0)
     }
 
     #[inline]
@@ -255,6 +405,7 @@ pub struct View<'a> {
     pub switched: &'a HashMap<(IpAddr, u32), Option<u32>>,
     pub origins: &'a HashMap<(DestId, u32), (AttrId, PeerId)>,
     pub srv6: &'a [Option<srv6::UnicastSid>; 2],
+    pub tx_ids: &'a TxIds,
 }
 
 fn unicast_table(f: Family) -> bool {
@@ -762,7 +913,7 @@ impl View<'_> {
     }
 
     /// Paths to advertise with add-path, as (tx id, entry).
-    fn tx_paths(&self, mode: AddPathTx, d: DestId, ids: &TxIds) -> Vec<(u32, Entry)> {
+    fn tx_paths(&self, mode: AddPathTx, d: DestId) -> Vec<(u32, Entry)> {
         let all: Vec<Path> = self.t.paths(d).iter().filter(|p| self.usable(p)).copied().collect();
         let best = self.t.best(d).copied();
         let keep: Vec<Path> = match mode {
@@ -808,13 +959,13 @@ impl View<'_> {
                 out
             }
         };
-        keep.iter().map(|p| (ids.get(p.peer, p.path_id), Entry { attr: p.attr, src: p.peer })).collect()
+        keep.iter().map(|p| (self.tx_ids.get(p.peer, p.path_id), Entry { attr: p.attr, src: p.peer })).collect()
     }
 }
 
 /// Add-path transmit ids: unique per source path and stable.
 #[derive(Default)]
-pub struct TxIds(std::sync::Mutex<HashMap<(PeerId, u32), u32>>);
+pub struct TxIds(pub(super) std::sync::Mutex<HashMap<(PeerId, u32), u32>>);
 
 impl TxIds {
     fn get(&self, peer: PeerId, path_id: u32) -> u32 {
@@ -825,11 +976,6 @@ impl TxIds {
         let n = m.len() as u32;
         *m.entry((peer, path_id)).or_insert(0xf000_0000 + n)
     }
-}
-
-pub fn tx_ids() -> &'static TxIds {
-    static T: std::sync::OnceLock<TxIds> = std::sync::OnceLock::new();
-    T.get_or_init(TxIds::default)
 }
 
 fn self_nh(len: usize) -> IpAddr {
@@ -908,9 +1054,8 @@ impl Group {
         let mut work: Vec<(Entry, Entry, DestId, u32)> = Vec::with_capacity(dirty.len());
         let default_key = |d: DestId| v.t.key(d).prefix(v.fam).is_some_and(|p| p.len == 0);
         if self.p.addpath {
-            let ids = tx_ids();
             for d in dirty {
-                let mut new = v.tx_paths(self.p.af.addpath_tx, d, ids);
+                let mut new = v.tx_paths(self.p.af.addpath_tx, d);
                 new.truncate(self.p.paths_limit);
                 if let (Some(a), true) = (self.default_attr, default_key(d)) {
                     new = vec![(1, Entry { attr: a, src: LOCAL })];
@@ -1236,6 +1381,27 @@ impl Engine {
         Some((q, patch))
     }
 
+    /// Do the members of a group still belong together, and is it what they get?
+    pub(super) fn group_is_current(&self, g: &Group) -> bool {
+        g.members.iter().all(|m| self.params(m.id, g.p.fam).is_some_and(|(q, patch)| patch == m.patch && g.p.key.strip_prefix(&q.key).is_some_and(|x| x.is_empty() || x == g.slow_key())))
+    }
+
+    /// Update groups as another process had them. There can be more than before if this
+    /// version tells more neighbours apart.
+    pub(super) fn restore_group(&self, s: &GroupState) -> Result<Vec<Group>, String> {
+        let mut parts: Vec<(Params, Vec<Member>)> = vec![];
+        for id in &s.members {
+            let known = self.peers.get(*id as usize).is_some_and(|p| p.is_some());
+            let (q, patch) = known.then(|| self.params(*id, s.fam)).flatten().ok_or_else(|| format!("neighbour {id} has no session for {}", s.fam.name()))?;
+            let m = Member { id: *id, patch, stop: Default::default() };
+            match parts.iter_mut().find(|x| x.0.key == q.key) {
+                Some(x) => x.1.push(m),
+                None => parts.push((q, vec![m])),
+            }
+        }
+        Ok(parts.into_iter().map(|(q, members)| Group::restore(q, members, s)).collect())
+    }
+
     /// Our next hop towards a session, as encoded.
     fn self_nexthop(&self, s: &Session, f: Family, enhe: bool) -> Arc<[u8]> {
         let me = s.local.ip();
@@ -1295,11 +1461,15 @@ impl Engine {
                     self.release(a, 1);
                 }
                 tab.groups[i].members.push(m);
-                if tab.groups[i].full {
-                    tab.groups[i].eor.push(id);
+                // Also if all are to be looked at: only what has changed since is sent then.
+                tab.groups[i].replay(&self.view(inst, f.table(), &tab), id);
+                let g = &mut tab.groups[i];
+                // The routes of the only member until now are not in `out`.
+                if g.full || g.members.len() == 2 {
+                    g.full = true;
+                    g.dirty.clear();
+                    g.eor.push(id);
                 } else {
-                    let g = &tab.groups[i];
-                    g.replay(&self.view(inst, f.table(), &tab), id);
                     self.send_eor(id, f);
                 }
             }
@@ -1316,7 +1486,7 @@ impl Engine {
     }
 
     pub(super) fn view<'a>(&'a self, inst: usize, fam: Family, tab: &'a Tab) -> View<'a> {
-        View { fam, index: inst, inst: &self.insts[inst], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t: &tab.t, aggs: &tab.aggs, labels: tab.labels.as_ref(), vrps: self.vrps(inst), insts: &self.insts, switched: &self.vpn.switched, origins: &tab.origin, srv6: &self.srv6.unicast }
+        View { fam, index: inst, inst: &self.insts[inst], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t: &tab.t, aggs: &tab.aggs, labels: tab.labels.as_ref(), vrps: self.vrps(inst), insts: &self.insts, switched: &self.vpn.switched, origins: &tab.origin, srv6: &self.srv6.unicast, tx_ids: &self.tx_ids }
     }
 
     pub(super) fn leave_groups(&mut self, id: PeerId, f: Family) {
@@ -1375,6 +1545,16 @@ impl Engine {
         }
     }
 
+    /// Our own next hop for the neighbours on this interface may be another one now.
+    pub(super) fn readdressed(&mut self, ifindex: u32) {
+        let here = |m: &Member| self.peer(m.id).sess.as_ref().is_some_and(|s| s.ifindex == ifindex);
+        let mut groups = self.insts.iter().flat_map(|i| i.tabs.iter().flatten()).flat_map(|t| &t.groups);
+        if groups.any(|g| g.members.iter().any(here) && !self.group_is_current(g)) {
+            self.regroup(&Changes::default());
+            self.mark();
+        }
+    }
+
     /// Re-derive group membership after a configuration change. Only actual
     /// differences in the resulting advertisements are sent.
     pub(super) fn regroup(&mut self, changed: &Changes) {
@@ -1389,18 +1569,22 @@ impl Engine {
                 let mut out: Vec<Group> = vec![];
                 for mut g in std::mem::take(&mut tab.groups) {
                     // Partition the members by their new parameters.
-                    let mut parts: Vec<(Params, Vec<Member>)> = vec![];
+                    let mut parts: Vec<(Params, Vec<Member>, bool)> = vec![];
                     for m in g.members.drain(..) {
                         let Some((q, patch)) = self.params(m.id, g.p.fam) else { continue };
+                        let moved = patch != m.patch;
                         let m = Member { id: m.id, patch, stop: m.stop };
                         match parts.iter_mut().find(|x| x.0.key == q.key) {
-                            Some(x) => x.1.push(m),
-                            None => parts.push((q, vec![m])),
+                            Some(x) => {
+                                x.1.push(m);
+                                x.2 |= moved;
+                            }
+                            None => parts.push((q, vec![m], moved)),
                         }
                     }
                     let n = parts.len();
                     let mut whole = Some(g);
-                    for (k, (q, members)) in parts.into_iter().enumerate() {
+                    for (k, (q, members, moved)) in parts.into_iter().enumerate() {
                         let mut h = if k + 1 == n {
                             whole.take().unwrap()
                         } else {
@@ -1445,6 +1629,9 @@ impl Engine {
                         }
                         if self.rules_moved {
                             h.start_over(&self.peers);
+                        }
+                        if moved {
+                            h.mark_all();
                         }
                         out.push(h);
                     }
@@ -1505,7 +1692,7 @@ impl Engine {
                     if !g.p.interval.is_zero() {
                         g.next = Some(now + g.p.interval);
                     }
-                    let v = View { fam: *f, index: *i, inst: &self.insts[*i], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t, aggs, labels: labels.as_ref(), vrps: self.vrps(*i), insts: &self.insts, switched: &self.vpn.switched, origins: origin, srv6: &self.srv6.unicast };
+                    let v = View { fam: *f, index: *i, inst: &self.insts[*i], store: &self.store, peers: &self.peers, nhs: &self.nhs.list, t, aggs, labels: labels.as_ref(), vrps: self.vrps(*i), insts: &self.insts, switched: &self.vpn.switched, origins: origin, srv6: &self.srv6.unicast, tx_ids: &self.tx_ids };
                     jobs.push((v, g));
                 }
             }
@@ -1573,8 +1760,8 @@ impl Engine {
         let Some(g) = tab.groups.iter_mut().find(|g| g.has(id) && g.members.len() > 1) else { return };
         let k = g.members.iter().position(|m| m.id == id).unwrap();
         let mut h = Group::new(g.p.clone());
-        h.p.key.push_str(&format!("slow{id}"));
         h.members.push(g.members.remove(k));
+        h.p.key.push_str(&h.slow_key());
         h.out = g.out.clone();
         h.multi = g.multi.clone();
         h.advertised = g.advertised;

@@ -3,6 +3,9 @@
 use super::*;
 use rib_api::Prefix;
 
+/// How many RPs group addresses may name, unless configured otherwise.
+const EMBEDDED_RPS: u32 = 25;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RpSource {
     /// Written into the address of an IPv6 group (RFC 3956).
@@ -20,7 +23,8 @@ pub struct RpEntry {
 }
 
 /// RPs learned from others.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RpSet {
     pub bsr: BTreeMap<Prefix, IpAddr>,
     /// RPs from group addresses, and how many groups use each.
@@ -68,7 +72,7 @@ impl Engine {
         let net = Prefix::v6((u128::from(a) >> 32 & u64::MAX as u128) << 64, len);
         let IpAddr::V6(net) = net.addr() else { return None };
         let rp = IpAddr::V6(Ipv6Addr::from(u128::from(net) | id as u128));
-        let full = c.limit.is_some_and(|l| self.rps.embedded.len() as u64 >= l as u64);
+        let full = self.rps.embedded.len() as u64 >= c.limit.unwrap_or(EMBEDDED_RPS) as u64;
         (!full || self.rps.embedded.contains_key(&rp)).then_some(rp)
     }
 

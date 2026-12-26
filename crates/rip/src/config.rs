@@ -195,7 +195,8 @@ impl Config {
 
     pub fn wants(v6: bool, l: &ConfigLine) -> bool {
         let rip = if v6 { "ripng" } else { "rip" };
-        let w: Vec<&str> = l.line.split(' ').collect();
+        // `no ip rip split-horizon` is a setting too.
+        let (_, w) = l.words();
         match l.section() {
             Section::Top => w.starts_with(&["router", rip]),
             Section::Interface => w.starts_with(&[if v6 { "ipv6" } else { "ip" }, rip]),

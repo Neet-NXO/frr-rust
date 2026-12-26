@@ -10,22 +10,22 @@ use crate::gone::{self, Gone};
 use crate::guard::WANTED;
 use crate::grammar::{Grammar, Match};
 use crate::monitor::Monitors;
-use crate::remote::{Conn, End, Op, Remote};
+use crate::remote::{Conn, End, NotReplaced, Old, Op, Remote};
 use crate::saving::{Change, Saver};
 use crate::tree::{self, Tree};
+use crate::upgrade::Replaced;
 use module_api::rib_api::wire;
 use module_api::*;
+pub use process::{lock, HOLD};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::os::unix::net::UnixListener;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-/// How long the RIB keeps the routes of a module that restarts.
-pub const HOLD: Duration = Duration::from_secs(300);
 /// How long a module may take to stop.
 const STOP: Duration = Duration::from_secs(10);
 /// How long a module may take over a configuration before it counts as hung.
@@ -44,6 +44,9 @@ pub const RESTARTS: &str = "; it restarts with its previous configuration";
 pub const SNAPSHOT: &str = "running.conf";
 /// Time and configuration to go back to, if a commit is not confirmed.
 pub const CONFIRM: &str = "confirm.conf";
+/// What `debug` as a command has done, see [`Debug`]: the configuration, an empty line, and
+/// the commands.
+const DEBUG: &str = "debug.conf";
 const TICK: Duration = Duration::from_secs(10);
 /// A process that nothing is configured for any more ends after this time: often the
 /// next statements bring its protocol back.
@@ -53,10 +56,6 @@ const LINGER: Duration = Duration::from_secs(5);
 const PLAIN: [&str; 6] = ["ip prefix-list ", "ipv6 prefix-list ", "access-list ", "ipv6 access-list ", "ip route ", "ipv6 route "];
 /// The module that all after it depend on.
 const RIB: &str = "zebra";
-
-pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 #[derive(Clone)]
 struct Live {
@@ -89,6 +88,8 @@ struct State {
     unasked: bool,
     /// Since when it has been seen not to run.
     down_since: Option<Instant>,
+    /// The process that the present one has replaced, in an upgrade.
+    replaced: Option<i32>,
 }
 
 #[derive(Clone)]
@@ -96,6 +97,8 @@ struct Pending {
     line: ConfigLine,
     /// Another module knew it, which has it in its configuration.
     known: bool,
+    /// It was configured before, so this module gets it until it has taken it.
+    old: bool,
 }
 
 struct Slot {
@@ -106,6 +109,16 @@ struct Slot {
     demand: Option<Demand>,
     /// A process that waits for its module's configuration.
     conn: Mutex<Option<Conn>>,
+    /// One that is to take the place of the one that works.
+    successor: Mutex<Option<Conn>>,
+}
+
+impl Slot {
+    /// Including one whose end has been seen but not dealt with.
+    fn is_down(&self) -> bool {
+        let st = lock(&self.state);
+        !st.idle && st.live.as_ref().is_none_or(|l| l.remote.as_ref().is_some_and(|r| r.has_ended()))
+    }
 }
 
 enum Event {
@@ -124,17 +137,31 @@ fn uptime() -> Duration {
     Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }
 
+/// What a change that fails or is not confirmed is taken back to.
+#[derive(Default)]
+pub struct Before {
+    pub config: String,
+    /// What commands have said about debugging, see [`Debug`].
+    said: Vec<String>,
+}
+
+impl From<String> for Before {
+    fn from(config: String) -> Before {
+        Before { config, said: vec![] }
+    }
+}
+
 /// `commit confirmed`
 struct Confirm {
     /// When to go back, by [`uptime`], and to what.
     at: Duration,
-    old: String,
+    old: Arc<Before>,
     /// The next reminder comes when so much is left.
     remind: Option<Duration>,
 }
 
 impl Confirm {
-    fn new(at: Duration, old: String) -> Confirm {
+    fn new(at: Duration, old: Arc<Before>) -> Confirm {
         let mut c = Confirm { at, old, remind: None };
         c.remind = notices::next(c.left());
         c
@@ -199,6 +226,46 @@ pub struct Host {
     snmp: Mutex<String>,
     /// Sections that have been removed.
     gone: Mutex<Gone>,
+    /// If `debug` as a command has made a difference.
+    debug: Mutex<Option<Debug>>,
+}
+
+/// `debug` as a command is in effect, but no part of the configuration.
+#[derive(Clone)]
+struct Debug {
+    /// The statements about it that are, each with the module that shows it.
+    configured: Vec<(usize, String)>,
+    /// What has been said since the first command, the last word about each thing.
+    said: Vec<String>,
+}
+
+impl Debug {
+    fn say(&mut self, what: &str) {
+        let of = |s: &str| s.strip_prefix("no ").unwrap_or(s).to_string();
+        self.said.retain(|s| what != "no debug all" && of(s) != of(what));
+        self.said.push(what.into());
+    }
+}
+
+/// For one instance of a module, so that nothing that it says is taken for that of another one.
+fn new_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What a configuration says about where to log to, and where the SNMP agent is.
+fn settings_in(conf: &str) -> (String, String) {
+    let log = conf.lines().filter(|l| l.starts_with("log ")).flat_map(|l| [l, "\n"]).collect();
+    (log, conf.lines().find_map(crate::core::agent).unwrap_or_default().into())
+}
+
+/// Whether `no` with this stops what a statement about debugging has begun.
+fn ends(off: &str, line: &str) -> bool {
+    off == "debug all" || line.strip_prefix(off).is_some_and(|r| r.is_empty() || r.starts_with(' '))
+}
+
+fn is_debug(l: &ConfigLine) -> bool {
+    l.words().1.first() == Some(&"debug")
 }
 
 pub struct ModuleInfo {
@@ -227,7 +294,7 @@ impl Host {
             slots: modules.into_iter().map(|module| {
                 let remote = remote(module.name());
                 let demand = module.demand().filter(|_| remote);
-                Slot { remote, state: Mutex::new(State { idle: demand.is_some(), ..Default::default() }), demand, module, conn: Mutex::default() }
+                Slot { remote, state: Mutex::new(State { idle: demand.is_some(), ..Default::default() }), demand, module, conn: Mutex::default(), successor: Mutex::default() }
             }).collect(),
             services: Services::default(),
             grammar,
@@ -238,6 +305,7 @@ impl Host {
             listeners: Mutex::default(),
             monitors: Arc::default(),
             gone: Mutex::default(),
+            debug: Mutex::default(),
             run_dir: processes.as_ref().map(|p| p.run_dir.clone()),
             arrived: Condvar::new(),
             copy: Mutex::default(),
@@ -248,6 +316,11 @@ impl Host {
         let mut old = None;
         if let Some(p) = processes {
             old = if p.resume { host.resume() } else { None };
+            match std::fs::read_to_string(p.run_dir.join(DEBUG)) {
+                Ok(t) if old.is_some() => host.resume_debug(&t),
+                Ok(_) => host.keep_debug(None),
+                Err(_) => {}
+            }
             // To start what the configuration needs together with the rest.
             let mut needed = if old.is_some() { BTreeSet::new() } else {
                 // Not for what will not be read.
@@ -291,6 +364,10 @@ impl Host {
             // The process that knew these has ended long ago.
             Some(old) => {
                 let now = host.running();
+                // The rest is that of processes which are not there yet.
+                for s in &host.slots {
+                    lock(&s.state).pending.iter_mut().for_each(|p| p.known = now.contains(&p.line));
+                }
                 let kept: Vec<ConfigLine> = old.into_iter().filter(|l| host.for_idle(l, Need::Shared).is_some() && !now.contains(l)).collect();
                 if !kept.is_empty() {
                     host.configure(&kept);
@@ -314,6 +391,11 @@ impl Host {
                         warn!("unexpected process {} ({})", c.pid, c.name);
                         continue;
                     };
+                    if c.takes_over {
+                        // Somebody waits for it.
+                        *lock(&self.slots[i].successor) = Some(c);
+                        continue;
+                    }
                     *lock(&self.slots[i].conn) = Some(c);
                     self.arrived.notify_all();
                     let _ = lock(&self.tx).send(Event::Arrived(i));
@@ -342,16 +424,18 @@ impl Host {
         let d = self.run_dir.as_ref()?;
         let text = std::fs::read_to_string(d.join(SNAPSHOT)).ok()?;
         info!("taking over from the previous management process");
+        // The processes have these and are told them again when they connect.
+        (*lock(&self.log), *lock(&self.snmp)) = settings_in(&text);
         // Those that have their configuration still will not be given this.
         let (lines, _) = tree::numbered(&text);
         for s in &self.slots {
             let mut st = lock(&s.state);
-            st.pending = lines.iter().map(|l| Pending { line: l.clone(), known: true }).collect();
+            st.pending = lines.iter().map(|l| Pending { line: l.clone(), known: true, old: true }).collect();
             st.unasked = true;
         }
         if let Ok(t) = std::fs::read_to_string(d.join(CONFIRM)) {
             if let Some((at, old)) = t.split_once('\n').and_then(|(a, t)| Some((a.parse().ok()?, t))) {
-                *lock(&self.confirm) = Some(Confirm::new(Duration::from_secs(at), old.into()));
+                *lock(&self.confirm) = Some(Confirm::new(Duration::from_secs(at), Arc::new(old.to_string().into())));
             }
         }
         Some(lines)
@@ -382,7 +466,7 @@ impl Host {
 
     /// Move a statement out of sections that do not know it, if one further out does: in
     /// files without `exit`, as FRR wrote them up to version 7.
-    fn lift(&self, l: &mut ConfigLine) {
+    pub(crate) fn lift(&self, l: &mut ConfigLine) {
         let known = |l: &ConfigLine| {
             let (no, w) = l.words();
             !matches!(self.grammar.resolve(l.section(), &w, no), Match::Unknown(_))
@@ -450,7 +534,7 @@ impl Host {
             let mut st = lock(&self.slots[i].state);
             info!("starting the process of {}, which the configuration needs", self.slots[i].module.name());
             (st.idle, st.unused_since, st.failures) = (false, None, 0);
-            st.pending = tree::lines(&others).into_iter().map(|line| Pending { line, known: true }).collect();
+            st.pending = tree::lines(&others).into_iter().map(|line| Pending { line, known: true, old: true }).collect();
         }
         self.choose();
         let end = Instant::now() + RETURN;
@@ -516,7 +600,7 @@ impl Host {
         let live = {
             let mut st = lock(&slot.state);
             // Its end is no failure.
-            st.generation += 1;
+            st.generation = new_generation();
             (st.idle, st.unused_since, st.retry_at, st.config) = (true, None, None, kept.render());
             st.pending.clear();
             st.live.take()
@@ -535,9 +619,25 @@ impl Host {
 
     /// Keep a copy of the running configuration.
     fn snapshot(&self) {
+        if self.run_dir.is_some() {
+            self.keep_copy(self.running().render());
+        }
+    }
+
+    /// The same at the end, when somebody may have the lock who goes on for long.
+    pub(crate) fn last_snapshot(&self) {
+        let end = Instant::now() + Duration::from_secs(1);
+        while self.run_dir.is_some() && Instant::now() < end {
+            if let Ok(_o) = self.order.try_lock() {
+                return self.keep_copy(self.tree_of(None).render());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn keep_copy(&self, text: String) {
         let Some(d) = &self.run_dir else { return };
         let mut last = lock(&self.copy);
-        let text = self.running().render();
         if text != *last {
             match save(&d.join(SNAPSHOT), &text) {
                 Ok(()) => *last = text,
@@ -549,9 +649,8 @@ impl Host {
     /// Pass on where to log to, and where the SNMP agent is.
     fn settings(&self) {
         let conf = self.core_config();
-        let log: String = conf.lines().filter(|l| l.starts_with("log ")).flat_map(|l| [l, "\n"]).collect();
-        let snmp = conf.lines().find_map(crate::core::agent).unwrap_or_default();
-        for (op, last, new) in [(Op::Log, &self.log, log), (Op::Snmp, &self.snmp, snmp.to_string())] {
+        let (log, snmp) = settings_in(&conf);
+        for (op, last, new) in [(Op::Log, &self.log, log), (Op::Snmp, &self.snmp, snmp)] {
             let mut g = lock(last);
             if *g != new {
                 for s in &self.slots {
@@ -610,7 +709,8 @@ impl Host {
                 error!("{name} did not start: {e}");
                 st.last_failure = Some(e.clone());
                 st.failures += 1;
-                st.retry_at = Some(Instant::now() + delay(st.failures));
+                // The main process starts processes again.
+                st.retry_at = (!slot.remote).then(|| Instant::now() + delay(st.failures));
             }
         }
         r
@@ -626,7 +726,7 @@ impl Host {
         }
         let (generation, config, pending) = {
             let mut st = lock(&slot.state);
-            st.generation += 1;
+            st.generation = new_generation();
             (st.generation, st.config.clone(), st.pending.clone())
         };
         let tx = Mutex::new(lock(&self.tx).clone());
@@ -635,6 +735,7 @@ impl Host {
             module: name,
             generation,
             restarted,
+            takes_over: false,
             state_dir: self.opt.state_dir.clone(),
             services: self.services.clone(),
             on_failure: Box::new(move |f| {
@@ -666,28 +767,25 @@ impl Host {
             st.down_since = None;
             st.started = Some(Instant::now());
         }
-        if ready {
-            // It was not away; this process was.
-            lock(&slot.state).pending.clear();
-            self.feed(i, &live, &[])?;
-        } else {
+        // If it is ready, it was not away; this process was.
+        let (mut lines, mut shared) = (vec![], 0);
+        if !ready {
             // First the lists that it shares with others, which are not in its own text.
-            let mut lines = self.shared_lists(name);
-            let shared = lines.len();
+            lines = self.shared_lists(name);
+            shared = lines.len();
             lines.extend(tree::numbered(&config).0);
-            let own = lines.len();
-            lines.extend(pending.into_iter().map(|p| p.line));
-            // Not tried again if they are what makes it crash.
-            lock(&slot.state).pending.clear();
-            let r = if lines.is_empty() { vec![] } else { self.feed(i, &live, &lines)? };
-            for (n, r) in r.into_iter().enumerate().take(lines.len()).skip(shared) {
-                match r {
-                    Err(CmdError::Unknown) if n >= own => {}
-                    // It only knows what is in the section, not the line that begins it.
-                    Err(CmdError::Unknown) if lines.get(n + 1).is_some_and(|l| l.path.last().is_some_and(|p| *p.1 == *lines[n].line)) => {}
-                    Err(e) => warn!("{name}: '{}' after the restart: {e}", lines[n].line),
-                    Ok(()) => {}
-                }
+        }
+        let own = lines.len();
+        lines.extend(pending.into_iter().filter(|p| !(ready && p.old)).map(|p| p.line));
+        // New ones are not tried again if they are what makes it crash.
+        lock(&slot.state).pending.retain(|p| p.old);
+        let r = if lines.is_empty() && !ready { vec![] } else { self.feed(i, &live, &lines)? };
+        for (n, r) in r.into_iter().enumerate().take(lines.len()).skip(shared) {
+            match r {
+                Err(CmdError::Unknown) if n >= own => {}
+                Err(CmdError::Unknown) if opens(&lines, n) => {}
+                Err(e) => warn!("{name}: '{}' after the restart: {e}", lines[n].line),
+                Ok(()) => {}
             }
         }
         if let Some(r) = &live.remote {
@@ -719,7 +817,7 @@ impl Host {
         }
         let mut f = filter::Filters::default();
         let (mut lines, _) = tree::numbered(&self.core_config());
-        lines.retain(|l| ["hostname ", "domainname ", "frr defaults "].iter().any(|p| l.line.starts_with(p)) || f.configure(l) != Err(CmdError::Unknown));
+        lines.retain(|l| ["hostname ", "domainname ", "frr defaults ", "frr version "].iter().any(|p| l.line.starts_with(p)) || f.configure(l) != Err(CmdError::Unknown));
         lines
     }
 
@@ -759,6 +857,15 @@ impl Host {
 
     /// Give statements to one module and note its configuration.
     fn feed(&self, i: usize, live: &Live, lines: &[ConfigLine]) -> Result<Vec<Result<(), CmdError>>, String> {
+        let (r, config) = self.deliver(i, live, lines)?;
+        let mut st = lock(&self.slots[i].state);
+        (st.config, st.unasked) = (config, false);
+        st.pending.clear();
+        Ok(r)
+    }
+
+    /// Give statements to one module. Returns what it says to each, and its configuration.
+    fn deliver(&self, i: usize, live: &Live, lines: &[ConfigLine]) -> Result<(Vec<Result<(), CmdError>>, String), String> {
         let name = self.slots[i].module.name();
         let (tx, rx) = channel();
         let (l, v) = (live.clone(), lines.to_vec());
@@ -787,11 +894,13 @@ impl Host {
             })
             .map_err(|e| e.to_string())?;
         let end = Instant::now() + CONFIGURE;
+        let mut failed = false;
         let r = loop {
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(r) => break r,
                 Err(RecvTimeoutError::Disconnected) => break Err("thread lost".into()),
-                Err(RecvTimeoutError::Timeout) if live.ctx.has_failed() => break Err("it failed".into()),
+                // The thread knows better what has happened, and may be about to say so.
+                Err(RecvTimeoutError::Timeout) if std::mem::replace(&mut failed, live.ctx.has_failed()) => break Err("it failed".into()),
                 Err(RecvTimeoutError::Timeout) if Instant::now() > end => break Err("it does not answer".into()),
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -803,9 +912,7 @@ impl Host {
                 if r.len() != lines.len() {
                     warn!("{name}: {} results for {} statements", r.len(), lines.len());
                 }
-                let mut st = lock(&self.slots[i].state);
-                (st.config, st.unasked) = (config, false);
-                Ok(r)
+                Ok((r, config))
             }
             Err(e) => {
                 live.ctx.fail(e.clone());
@@ -814,15 +921,163 @@ impl Host {
         }
     }
 
+    // ---- upgrades ----
+
+    /// Let a process of the new program take the place of one that works, so that nobody
+    /// notices. `main` asks the main process. Returns what has happened; `None` if the module
+    /// has no process just now.
+    pub(crate) fn replace_process(&self, name: &str, main: &dyn Fn(&str) -> Result<String, String>) -> Result<Replaced, String> {
+        let i = self.slots.iter().position(|s| s.remote && s.module.name() == name).ok_or("no such module")?;
+        let slot = &self.slots[i];
+        let o = lock(&self.order);
+        let live = lock(&slot.state).live.clone();
+        let Some(old) = live.and_then(|l| l.remote).filter(|r| !r.has_ended()) else { return Ok(Replaced::Away) };
+        // This one has taken over just now, while the management was away, and the main process
+        // still waits for the end of the one before it, which takes time if that has much memory.
+        let status: crate::upgrade::Status = serde_json::from_str(&main("status")?).map_err(|e| e.to_string())?;
+        if !status.processes.iter().any(|p| p.name == name && p.pid == old.pid) {
+            return Ok(Replaced::Away);
+        }
+        if slot.module.handover_format() == 0 || old.format == 0 {
+            drop(o);
+            return self.restart_module(name).map(|()| Replaced::Yes("restarted, since it cannot hand over its work".into()));
+        }
+        crate::upgrade::enough_memory(old.pid)?;
+        lock(&slot.successor).take();
+        let start = Instant::now();
+        let pid = main(&format!("successor {name}")).and_then(|p| p.parse::<i32>().map_err(|e| e.to_string()));
+        let pid = pid.map_err(|why| NotReplaced { why, old: if old.ends() { Old::Died } else { Old::GoesOn } });
+        match pid.and_then(|pid| self.replace_by(i, &old, pid)) {
+            Ok((work, note)) => Ok(Replaced::Yes(format!("replaced in {:.1} s, during which it stood still for {} ms{note}", start.elapsed().as_secs_f32(), work.as_millis()))),
+            Err(e) => {
+                let _ = main(&format!("drop {name}"));
+                match e.old {
+                    Old::GoesOn => Err(e.why),
+                    Old::Refuses => Ok(Replaced::NotNow(e.why)),
+                    Old::HandedOver => Err(e.why + "; the old process has ended"),
+                    // The new version has no part in it. The main process starts it again, as always.
+                    Old::Died => Ok(Replaced::Yes("its process has died before it could be replaced; it starts again with the new version".into())),
+                }
+            }
+        }
+    }
+
+    /// Whether the module has a process that works, if it needs one.
+    pub(crate) fn runs(&self, name: &str) -> bool {
+        // Not while it starts.
+        let _o = lock(&self.order);
+        self.slots.iter().any(|s| s.module.name() == name && !s.is_down())
+    }
+
+    /// `pid`: the new process. Returns how long none of the two has worked. `order` is held.
+    fn replace_by(&self, i: usize, old: &Arc<Remote>, pid: i32) -> Result<(Duration, String), NotReplaced> {
+        let slot = &self.slots[i];
+        let name = slot.module.name();
+        let end = Instant::now() + ARRIVE;
+        let conn = loop {
+            if let Some(c) = lock(&slot.successor).take_if(|c| c.pid == pid) {
+                break c;
+            }
+            if Instant::now() > end {
+                return Err("the new process does not start".to_string().into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let generation = new_generation();
+        let why = Arc::new(Mutex::new(None));
+        let (tx, w) = (Mutex::new(lock(&self.tx).clone()), why.clone());
+        let ctx = Context::new(Setup {
+            module: name,
+            generation,
+            restarted: false,
+            takes_over: true,
+            state_dir: self.opt.state_dir.clone(),
+            services: self.services.clone(),
+            // Of no interest to anybody until it works.
+            on_failure: Box::new(move |f| {
+                lock(&w).get_or_insert(f.reason.clone());
+                let _ = lock(&tx).send(Event::Failed(f));
+            }),
+        });
+        let (c, tx) = (ctx.clone(), Mutex::new(lock(&self.tx).clone()));
+        let new = Remote::new(conn, move |e| match e {
+            End::Failed(e) => c.fail(e),
+            End::Restart(e) => drop(lock(&tx).send(Event::Left(i, generation, e))),
+        });
+        let new = Arc::new(new.map_err(|e| e.to_string())?);
+        let live = Live { ctx, instance: new.clone(), remote: Some(new.clone()) };
+        let _ = new.ask(Op::Log, lock(&self.log).as_bytes());
+        self.monitors.attach(name, &new, true);
+
+        // It gets the same as after a restart.
+        let config = old.config().ok_or(NotReplaced { why: "it has died".into(), old: Old::Died })?;
+        let mut lines = self.shared_lists(name);
+        let shared = lines.len();
+        lines.extend(tree::numbered(&config).0);
+        let failed = |e: String| format!("the new process has failed: {}", lock(&why).take().unwrap_or(e));
+        let r = self.deliver(i, &live, &lines).map_err(failed)?.0;
+        for (n, r) in r.into_iter().enumerate().take(lines.len()).skip(shared) {
+            match r {
+                Err(CmdError::Unknown) if opens(&lines, n) => {}
+                Err(e) => return Err(format!("the new version does not accept '{}': {e}", lines[n].line).into()),
+                Ok(()) => {}
+            }
+        }
+        // It returns once the RIB has answered with all that it has for this one.
+        let (tx, rx) = channel();
+        let l = live.clone();
+        std::thread::Builder::new().name(format!("{name}-loaded")).spawn(move || {
+            l.instance.loaded(true);
+            let _ = tx.send(());
+        }).map_err(|e| e.to_string())?;
+        if rx.recv_timeout(CONFIGURE).is_err() || live.ctx.has_failed() {
+            return Err(failed("it does not answer".into()).into());
+        }
+        let now = new.config().ok_or_else(|| failed("it does not answer".into()))?;
+        let has = Tree::parse(&now);
+        let less: Vec<_> = tree::numbered(&config).0.into_iter().filter(|l| !has.contains(l)).collect();
+        let note = less.first().map_or(String::new(), |l| format!("; its configuration is shown without '{}'{}", l.line, if less.len() > 1 { format!(" and {} others", less.len() - 1) } else { String::new() }));
+        let start = Instant::now();
+        crate::remote::replace(old, &new)?;
+        let took = start.elapsed();
+        {
+            let mut st = lock(&slot.state);
+            (st.live, st.generation, st.replaced, st.config) = (Some(live), generation, Some(old.pid), now);
+        }
+        // Somebody may have changed this meanwhile.
+        let _ = new.ask(Op::Log, lock(&self.log).as_bytes());
+        let _ = new.ask(Op::Snmp, lock(&self.snmp).as_bytes());
+        Ok((took, note))
+    }
+
+    /// After a process has died over a command: whether that was because another one has
+    /// taken its place.
+    fn replaced(&self, i: usize, l: &Live) -> Option<Live> {
+        let old = l.remote.as_ref()?.pid;
+        let end = Instant::now() + STOP;
+        loop {
+            let st = lock(&self.slots[i].state);
+            let now = st.live.clone()?;
+            if now.remote.as_ref()?.pid != old {
+                return Some(now).filter(|_| st.replaced == Some(old));
+            }
+            drop(st);
+            if Instant::now() > end {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     // ---- supervision ----
 
     fn supervise(&self, rx: Receiver<Event>) {
         let mut copy_at = Some(Instant::now());
         loop {
-            let confirm = lock(&self.confirm).as_ref().map(|c| Instant::now() + c.left().saturating_sub(c.remind.unwrap_or_default()));
-            // Time is up, but a commit is under way: not again at once.
-            let confirm = confirm.map(|t| t.max(Instant::now() + Duration::from_millis(5)));
-            let unused = self.slots.iter().filter_map(|s| lock(&s.state).unused_since).map(|t| t + LINGER).collect::<Vec<_>>();
+            // Time can be up while somebody is configuring: not again at once.
+            let soon = Instant::now() + Duration::from_millis(5);
+            let confirm = lock(&self.confirm).as_ref().map(|c| (Instant::now() + c.left().saturating_sub(c.remind.unwrap_or_default())).max(soon));
+            let unused = self.slots.iter().filter_map(|s| lock(&s.state).unused_since).map(|t| (t + LINGER).max(soon)).collect::<Vec<_>>();
             let next = self.slots.iter().filter_map(|s| lock(&s.state).retry_at).chain(unused).chain(confirm).chain(copy_at).min();
             let wait = next.map_or(TICK, |t| t.saturating_duration_since(Instant::now()).min(TICK));
             let e = rx.recv_timeout(wait);
@@ -857,6 +1112,8 @@ impl Host {
 
     fn failed(&self, f: Failure) {
         let Some(i) = self.slots.iter().position(|s| s.module.name() == f.module) else { return };
+        // Another one can be about to take its place.
+        let _o = self.slots[i].remote.then(|| lock(&self.order));
         let wait = {
             let mut st = lock(&self.slots[i].state);
             if st.generation != f.generation || (self.slots[i].remote && st.live.is_none()) {
@@ -872,7 +1129,6 @@ impl Host {
         if self.slots[i].remote {
             error!("{} failed: {}", f.module, f.reason);
             // The main process starts it again.
-            let _o = lock(&self.order);
             self.halt(i, Stop::Restart);
             lock(&self.slots[i].state).restarts += 1;
             return;
@@ -901,11 +1157,7 @@ impl Host {
         let old = lock(&s.state).live.as_ref().and_then(|l| l.remote.clone());
         if let Some(old) = old {
             // There is only ever one, so the old one is dead, seen to be or not yet.
-            let end = Instant::now() + Duration::from_secs(1);
-            while !old.has_ended() && Instant::now() < end {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            if old.has_ended() {
+            if old.ends() {
                 // Why is about to be said; first things first.
                 std::thread::sleep(Duration::from_millis(1));
                 let _ = lock(&self.tx).send(Event::Arrived(i));
@@ -947,8 +1199,7 @@ impl Host {
     }
 
     fn retry(&self) {
-        // Processes are waited for instead.
-        let due = |s: &Slot| !s.remote && lock(&s.state).retry_at.is_some_and(|t| t <= Instant::now());
+        let due = |s: &Slot| lock(&s.state).retry_at.is_some_and(|t| t <= Instant::now());
         if self.slots.iter().any(due) {
             let _o = lock(&self.order);
             for i in 0..self.slots.len() {
@@ -985,7 +1236,8 @@ impl Host {
             }
             return;
         }
-        let old = confirm.take().map(|c| c.old).unwrap_or_default();
+        let old = Arc::clone(&c.old);
+        *confirm = None;
         drop(confirm);
         self.keep_confirm(&None);
         warn!("the last commit was not confirmed; going back");
@@ -1017,7 +1269,7 @@ impl Host {
     fn keep_confirm(&self, c: &Option<Confirm>) {
         let Some(p) = self.run_dir.as_ref().map(|d| d.join(CONFIRM)) else { return };
         let r = match c {
-            Some(c) => save(&p, &format!("{}\n{}", c.at.as_secs(), c.old)),
+            Some(c) => save(&p, &format!("{}\n{}", c.at.as_secs(), c.old.config)),
             None => Ok(drop(std::fs::remove_file(&p))),
         };
         if let Err(e) = r {
@@ -1027,10 +1279,10 @@ impl Host {
 
     /// Go back to a configuration after some time. If that is still to come for an
     /// earlier change, it will be the configuration from before that one.
-    pub fn set_confirm(&self, c: Option<(Duration, String)>) -> bool {
+    pub fn set_confirm(&self, c: Option<(Duration, Before)>) -> bool {
         let mut confirm = lock(&self.confirm);
         let old = confirm.take();
-        *confirm = c.map(|(d, s)| Confirm::new(uptime() + d, old.as_ref().map_or(s, |o| o.old.clone())));
+        *confirm = c.map(|(d, s)| Confirm::new(uptime() + d, old.as_ref().map_or_else(|| Arc::new(s), |o| Arc::clone(&o.old))));
         self.keep_confirm(&confirm);
         drop(confirm);
         // To look at the time again.
@@ -1041,7 +1293,7 @@ impl Host {
     /// Wait longer, or less, for the last commit to be confirmed. False if there is none.
     pub fn extend_confirm(&self, d: Duration) -> bool {
         let known = lock(&self.confirm).is_some();
-        known && self.set_confirm(Some((d, String::new())))
+        known && self.set_confirm(Some((d, Before::default())))
     }
 
     /// Go back at once. None if there is nothing to go back to.
@@ -1054,9 +1306,22 @@ impl Host {
     }
 
     /// Statements that others entered since the commit go as well: keep them in the archive.
-    fn go_back(&self, old: &str) -> Vec<String> {
+    fn go_back(&self, old: &Before) -> Vec<String> {
         self.archive(&self.running().render());
-        self.replace(old)
+        self.take_back(old)
+    }
+
+    /// As it is now, for [`Host::take_back`].
+    pub fn before(&self) -> Before {
+        Before { config: self.running().render(), said: lock(&self.debug).as_ref().map_or(vec![], |d| d.said.clone()) }
+    }
+
+    /// Undo a change. Returns what could not be done.
+    pub fn take_back(&self, old: &Before) -> Vec<String> {
+        let errors = self.replace(&old.config);
+        // The statements that were undone look like the last word about debugging.
+        old.said.iter().for_each(|s| drop(self.debug(s)));
+        errors
     }
 
     // ---- for the command line ----
@@ -1069,6 +1334,11 @@ impl Host {
         let (tx, rx) = channel();
         lock(&self.tx).send(Event::Restart(i, tx)).map_err(|_| "shutting down")?;
         rx.recv().unwrap_or_else(|_| Err("shutting down".into()))
+    }
+
+    /// Where the sockets are, if there are other processes.
+    pub fn run_dir(&self) -> Result<&Path, String> {
+        self.run_dir.as_deref().ok_or_else(|| "there is only one process".into())
     }
 
     /// Settings of the command line, lists and maps, as in the configuration.
@@ -1114,6 +1384,14 @@ impl Host {
         if !lines.is_empty() {
             self.saver.touch();
         }
+        let debug = lock(&self.debug).clone().filter(|_| lines.iter().any(is_debug));
+        match debug {
+            Some(d) => self.configure_debug(d, lines),
+            None => self.apply(lines),
+        }
+    }
+
+    fn apply(&self, lines: &[ConfigLine]) -> Report {
         // Not known to the lock: `running` takes it.
         let idle = gone::idle(lines, || self.running());
         let _o = lock(&self.order);
@@ -1153,12 +1431,7 @@ impl Host {
         self.start_needed(&self.needed(&mine));
         drop(mine);
         let mut unknown = vec![];
-        // Including those whose end has been seen but not dealt with.
-        let is_down = |s: &Slot| {
-            let st = lock(&s.state);
-            !st.idle && st.live.as_ref().is_none_or(|l| l.remote.as_ref().is_some_and(|r| r.has_ended()))
-        };
-        let mut down: Vec<bool> = self.slots.iter().map(is_down).collect();
+        let mut down: Vec<bool> = self.slots.iter().map(Slot::is_down).collect();
         while !todo.is_empty() {
             let batch: Vec<ConfigLine> = todo.iter().map(|t| t.1.clone()).collect();
             let mut known = vec![false; batch.len()];
@@ -1204,7 +1477,7 @@ impl Host {
                     }
                 }
                 self.start_needed(&ask);
-                ask.iter().for_each(|i| down[*i] = is_down(&self.slots[*i]));
+                ask.iter().for_each(|i| down[*i] = self.slots[*i].is_down());
             }
             // One of several modules may have had it.
             absent.extend(nothing.into_iter().enumerate().filter(|(n, _)| !done[*n]).filter_map(|(n, e)| Some((todo[n].0, e?))));
@@ -1240,7 +1513,7 @@ impl Host {
                     let gone = w.join(" ");
                     st.pending.iter_mut().filter(|p| p.line.path == l.path && p.line.line == gone).for_each(|p| p.known = true);
                 }
-                st.pending.push(Pending { line: l.clone(), known: no || !unknown.contains(&n) });
+                st.pending.push(Pending { line: l.clone(), known: no || !unknown.contains(&n), old: false });
             }
         }
         drop(_o);
@@ -1261,6 +1534,107 @@ impl Host {
         Report { errors, absent }
     }
 
+    // ---- `debug` as a command; the caller holds `Change` ----
+
+    /// The statements about debugging that are in effect, with the module that shows each.
+    fn debugs(&self) -> Vec<(usize, String)> {
+        let of = |(i, s): (usize, &Slot)| self.whole(Some(s.module.name())).top.iter().filter(|n| n.line.starts_with("debug ")).map(|n| (i, n.line.clone())).collect::<Vec<_>>();
+        self.slots.iter().enumerate().flat_map(of).collect()
+    }
+
+    /// `debug WHAT` or `no debug WHAT` as a command: until the opposite or the next start, and
+    /// no part of the configuration.
+    pub fn debug(&self, what: &str) -> Report {
+        let mut d = lock(&self.debug).clone().unwrap_or_else(|| Debug { configured: self.debugs(), said: vec![] });
+        // Before it has an effect, which would look like configuration.
+        self.keep_debug(Some(&d));
+        let r = self.apply(&self.debug_lines(what));
+        if r.errors.is_empty() {
+            d.say(what);
+        }
+        self.settle_debug(&d);
+        r
+    }
+
+    /// How many of these are in effect, whether in the configuration or not.
+    pub fn debugged(&self) -> usize {
+        self.debugs().len()
+    }
+
+    /// The statements for a command. The beginning is enough to stop something.
+    fn debug_lines(&self, what: &str) -> Vec<ConfigLine> {
+        let line = |l: &str| ConfigLine { path: Arc::new([]), line: l.into() };
+        let Some(off) = what.strip_prefix("no ") else { return vec![line(what)] };
+        let found: Vec<ConfigLine> = self.debugs().into_iter().filter(|l| ends(off, &l.1)).map(|l| line(&tree::negate(&l.1))).collect();
+        if found.is_empty() && off != "debug all" { vec![line(what)] } else { found }
+    }
+
+    /// Statements about debugging while something else than the configuration is in effect.
+    /// They are for the configuration, and after them the commands have their effect again:
+    /// only the modules know what one has to do with the other.
+    fn configure_debug(&self, mut d: Debug, lines: &[ConfigLine]) -> Report {
+        let line = |l: &str| ConfigLine { path: Arc::new([]), line: l.into() };
+        let other = |a: &[(usize, String)], b: &[(usize, String)]| a.iter().filter(|l| !b.contains(l)).map(|l| l.1.clone()).collect::<Vec<_>>();
+        self.apply(&other(&self.debugs(), &d.configured).iter().map(|l| line(&tree::negate(l))).collect::<Vec<_>>());
+        self.apply(&other(&d.configured, &self.debugs()).iter().map(|l| line(l)).collect::<Vec<_>>());
+        let (before, down): (_, Vec<bool>) = (self.debugs(), self.slots.iter().map(Slot::is_down).collect());
+        let mut r = self.apply(lines);
+        for (_, l) in lines.iter().enumerate().filter(|(n, l)| is_debug(l) && !r.errors.iter().any(|e| e.0 == *n)) {
+            d.say(&l.line);
+        }
+        // It has ended what a command has begun.
+        r.absent.retain(|a| !is_debug(&lines[a.0]));
+        // One that is down shows what it had, with that of the commands. Only what is new there
+        // is from these statements.
+        let now = self.debugs();
+        for l in lines.iter().filter(|l| l.path.is_empty()) {
+            if let Some(off) = l.line.strip_prefix("no ") {
+                d.configured.retain(|(i, c)| !(down[*i] && ends(off, c)));
+            }
+        }
+        d.configured.retain(|c| down[c.0] && !(now.contains(c) && !before.contains(c)));
+        d.configured.extend(now.into_iter().filter(|l| !down[l.0] || !before.contains(l)));
+        self.keep_debug(Some(&d));
+        for s in &d.said {
+            self.apply(&self.debug_lines(s));
+        }
+        self.settle_debug(&d);
+        r
+    }
+
+    /// Forget about commands that make no difference any more.
+    fn settle_debug(&self, d: &Debug) {
+        let sorted = |mut v: Vec<(usize, String)>| {
+            v.sort();
+            v
+        };
+        self.keep_debug(Some(d).filter(|d| sorted(self.debugs()) != sorted(d.configured.clone())));
+    }
+
+    /// Also for a new management process.
+    fn keep_debug(&self, d: Option<&Debug>) {
+        if let Some(p) = self.run_dir.as_ref().map(|r| r.join(DEBUG)) {
+            let r = match d {
+                Some(d) => {
+                    let c = d.configured.iter().map(|(i, l)| format!("{} {l}\n", self.slots[*i].module.name())).collect::<String>();
+                    save(&p, &(c + "\n" + &d.said.join("\n")))
+                }
+                None => std::fs::remove_file(&p).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }),
+            };
+            if let Err(e) = r {
+                warn!("{}: {e}", p.display());
+            }
+        }
+        *lock(&self.debug) = d.cloned();
+    }
+
+    fn resume_debug(&self, text: &str) {
+        let (c, said) = text.split_once("\n\n").or_else(|| Some(("", text.strip_prefix('\n')?))).unwrap_or_default();
+        let slot = |n: &str| self.slots.iter().position(|s| s.module.name() == n);
+        let configured = c.lines().filter_map(|l| l.split_once(' ')).filter_map(|(n, l)| Some((slot(n)?, l.to_string()))).collect();
+        *lock(&self.debug) = Some(Debug { configured, said: said.lines().map(str::to_string).collect() });
+    }
+
     /// Make this the configuration. Returns what could not be done.
     pub fn replace(&self, text: &str) -> Vec<String> {
         let skipped = capabilities::screened(&self.grammar, text).1;
@@ -1279,17 +1653,34 @@ impl Host {
             lines.retain(|l| !issued.contains(&ConfigLine { line: tree::negate(&l.line), ..l.clone() }) || new.contains(l));
             lines
         };
+        let mut failed: HashSet<ConfigLine> = HashSet::new();
+        let mut settled = false;
         for round in 0..3 {
             let lines = difference(&issued, round == 0);
             if lines.is_empty() {
                 return vec![];
             }
+            // What has been taken back and is there again is another way to write something new.
+            // That would go with it: with `no vrrp 5 version 3` for `vrrp 5` all of this group.
+            let new = new();
+            let lines: Vec<ConfigLine> = lines.into_iter().filter(|l| !issued.contains(l) || failed.contains(l) || new.contains(l)).collect();
             issued.extend(lines.iter().cloned());
+            let before = (round == 2).then(|| self.running().render());
             let r = self.configure(&lines);
+            failed = r.errors.iter().map(|e| lines[e.0].clone()).collect();
+            settled = r.errors.is_empty() && before.is_some_and(|b| self.running().render() == b);
             // In the last round there is no further chance to get it right.
             problems = r.errors.into_iter().map(|(n, e)| format!("'{}': {e}", lines[n].line)).collect();
         }
-        let left = difference(&issued, false);
+        let mut left = difference(&issued, false);
+        if settled {
+            // Such as a mask in place of a length: what goes and what comes are the same, only
+            // written in another way.
+            let new = new();
+            let count = |l: &ConfigLine, comes| left.iter().filter(|o| o.path == l.path && new.contains(o) == comes).count();
+            let odd: Vec<ConfigLine> = left.iter().filter(|l| count(l, true) != count(l, false)).cloned().collect();
+            left = odd;
+        }
         if left.is_empty() {
             return vec![];
         }
@@ -1314,8 +1705,23 @@ impl Host {
 
     /// The configuration of one module, or of all.
     pub fn running_of(&self, name: Option<&str>) -> Tree {
+        let t = self.whole(name);
+        let Some(d) = &*lock(&self.debug) else { return t };
+        let mut t = t.without(|l| l.starts_with("debug "));
+        for (_, l) in d.configured.iter().filter(|(i, _)| name.is_none_or(|n| n == self.slots[*i].module.name())) {
+            t.add(&ConfigLine { path: Arc::new([]), line: l.clone() });
+        }
+        t
+    }
+
+    fn whole(&self, name: Option<&str>) -> Tree {
         // Not while a module starts and has only a part of it.
         let _o = lock(&self.order);
+        self.tree_of(name)
+    }
+
+    /// The same; `order` is held.
+    fn tree_of(&self, name: Option<&str>) -> Tree {
         let mut t = Tree::default();
         for (i, s) in self.slots.iter().enumerate().filter(|s| name.is_none_or(|n| n == s.1.module.name())) {
             t.merge(&self.config_of(i));
@@ -1372,7 +1778,13 @@ impl Host {
                     continue;
                 };
                 // A crash here does not touch the module's threads, so it goes on.
-                match l.ctx.guard(|| l.instance.command(line, out)) {
+                let mut out = Watched(out, false);
+                let mut r = l.ctx.guard(|| l.instance.command(line, &mut out));
+                let died = l.remote.as_ref().is_some_and(|r| r.has_ended()) && !matches!(r, Ok(Ok(())));
+                if let Some(l) = (died && !out.1).then(|| self.replaced(i, &l)).flatten() {
+                    r = l.ctx.guard(|| l.instance.command(line, &mut out));
+                }
+                match r {
                     Ok(Err(CmdError::Unknown)) => {}
                     Ok(r) => result = if result == Ok(()) { result } else { r },
                     Err(e) => result = Err(CmdError::Failed(format!("{}: internal error: {e}", s.module.name()))),
@@ -1458,6 +1870,23 @@ impl Host {
             let _ = std::fs::remove_file(self.history().join(format!("{n}.conf")));
         }
         Some(n)
+    }
+}
+
+/// Whether a statement begins a section that has something in it: a module may only know that.
+fn opens(lines: &[ConfigLine], n: usize) -> bool {
+    lines.get(n + 1).is_some_and(|l| l.path.last().is_some_and(|p| *p.1 == *lines[n].line))
+}
+
+/// Notes whether anything has been written.
+struct Watched<'a>(&'a mut dyn Write, bool);
+impl Write for Watched<'_> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.1 |= !b.is_empty();
+        self.0.write(b)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
     }
 }
 

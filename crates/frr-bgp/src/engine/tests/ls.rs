@@ -18,14 +18,14 @@ fn with_ted(more: &str) -> (Net, Database) {
     let db = Database::new(|_| {});
     let (mut e, h) = Engine::new(None);
     let source = db.clone();
-    e.ls.set_source(
-        Box::new(move |sink: TedSink| Box::new(source.watch(Box::new(move |x| sink(Protocol::Isis, x))))),
-        h.tx.clone(),
-    );
-    std::mem::forget(h.tx);
+    let services = move |e: &mut Engine, tx: &Sender<Event>| {
+        let source = source.clone();
+        e.ls.set_source(Box::new(move |sink: TedSink| Box::new(source.watch(Box::new(move |x| sink(Protocol::Isis, x))))), tx.clone());
+    };
+    services(&mut e, &h.tx);
     let w = e.configure(&conf(&[2, 11], more)).unwrap();
     assert!(w.is_empty(), "{w:?}");
-    let mut n = Net { e, ctl: h.ctl, rib: None, sims: BTreeMap::new(), started: BTreeMap::new(), epoch: 0 };
+    let mut n = Net { services: Some(Box::new(services)), ..Net::of(e, h) };
     n.run();
     n.up(2);
     n.up(11);
@@ -265,5 +265,50 @@ fn static_segments() {
     n.run();
     assert!(!names(&n).iter().any(|x| x == end));
     assert_eq!(attribute(&n, 2, &link)["srv6EndxSids"].as_array().unwrap().len(), 1);
+    n.finish();
+}
+
+/// Another process of BGP hears everything again: what has not changed stays with the neighbours.
+#[test]
+fn a_database_is_told_again() {
+    let sink: Arc<Mutex<Option<TedSink>>> = Default::default();
+    let (mut e, h) = Engine::new(None);
+    let to = sink.clone();
+    let services = move |e: &mut Engine, tx: &Sender<Event>| {
+        let to = to.clone();
+        let watch = move |s| -> Box<dyn std::any::Any + Send> {
+            *to.lock().unwrap() = Some(s);
+            Box::new(())
+        };
+        e.ls.set_source(Box::new(watch), tx.clone());
+    };
+    services(&mut e, &h.tx);
+    e.configure(&conf(&[2], AF)).unwrap();
+    let mut n = Net { replace: false, services: Some(Box::new(services)), ..Net::of(e, h) };
+    n.run();
+    n.up(2);
+    let o = origin(Protocol::Isis, 2);
+    let all = |t: &Topology| ted_api::Event::Update { origin: o.clone(), changes: t.changes_since(&Topology::default()) };
+    let tell = |n: &mut Net, e| {
+        sink.lock().unwrap().as_ref().unwrap()(Protocol::Isis, e);
+        drain(n);
+        std::mem::take(&mut n.sims.get_mut(&2).unwrap().log).len()
+    };
+    let mut t = topology();
+    assert_eq!(tell(&mut n, all(&t)), 7);
+    n.hand_over();
+    assert_eq!(tell(&mut n, all(&t)), 0);
+    // There is something new meanwhile.
+    n.hand_over();
+    t.nodes.remove(&system(2, 0));
+    assert_eq!(tell(&mut n, all(&t)), 1);
+    assert_eq!(names(&n).len(), 6);
+    // Later changes add to it.
+    let change = ted_api::Change::Node(system(3, 0), Some(Node::default()));
+    assert_eq!(tell(&mut n, ted_api::Event::Update { origin: o.clone(), changes: vec![change] }), 1);
+    assert_eq!(names(&n).len(), 7);
+    n.hand_over();
+    assert_eq!(tell(&mut n, ted_api::Event::Closed), 7);
+    assert!(names(&n).is_empty());
     n.finish();
 }

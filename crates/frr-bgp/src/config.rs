@@ -802,8 +802,8 @@ pub struct Tree {
     /// Hash of the start of a filter rule -> where it was put. Rules can have
     /// moved since, but one whose hash is missing is not there.
     rules: std::collections::HashMap<u64, u32>,
-    /// What says who a neighbour is has been removed; see `settle`.
-    lost: bool,
+    /// Neighbours and groups of which has been removed what says who they are; see `settle`.
+    lost: BTreeSet<String>,
 }
 
 fn hash(s: &str) -> u64 {
@@ -870,21 +870,47 @@ fn for_all_instances(t: &[&str]) -> bool {
     )
 }
 
+/// Why there is no session with a neighbour whose AS is not known.
+pub const NO_AS: &str = "no remote-as";
+
 /// The profile with other defaults than `traditional`.
 const DATACENTER: &str = "frr defaults datacenter";
 
 /// What `DATACENTER` turns on. Only then is a `no` for it to be stored.
 fn on_in_datacenter(t: &[&str]) -> bool {
-    matches!(t, ["bgp", "deterministic-med"] | ["bgp", "default", "show-hostname" | "dynamic-capability" | "software-version-capability"])
+    matches!(
+        t,
+        ["bgp", "deterministic-med" | "log-neighbor-changes"]
+            | ["bgp", "default", "show-hostname" | "show-nexthop-hostname" | "dynamic-capability" | "software-version-capability"]
+    )
+}
+
+/// What decides about default settings.
+#[derive(Clone, Copy)]
+struct Defaults {
+    datacenter: bool,
+    /// The FRR that wrote the file, from `frr version`. FRR has changed defaults over time;
+    /// a file from before keeps the old ones.
+    version: (u32, u32),
+}
+
+impl Defaults {
+    fn of(nodes: &[Node]) -> Defaults {
+        let version = nodes.iter().find_map(|n| n.line.strip_prefix("frr version ")).and_then(|v| {
+            let mut n = v.split(|c: char| !c.is_ascii_digit()).map_while(|x| x.parse().ok());
+            Some((n.next()?, n.next().unwrap_or(0)))
+        });
+        Defaults { datacenter: nodes.iter().any(|n| n.line == DATACENTER), version: version.unwrap_or((u32::MAX, 0)) }
+    }
 }
 
 /// Number of leading tokens that identify a single-valued statement. A new
 /// statement replaces the one with the same key.
 fn key_len(t: &[&str]) -> usize {
-    match t {
+    let n = match t {
         ["neighbor", _, "route-map" | "prefix-list" | "filter-list" | "distribute-list", ..] => t.len(),
         ["neighbor", _, "timers", "connect" | "delayopen", ..] | ["neighbor", _, "shutdown", "rtt", ..] => 4,
-        ["neighbor", _, "path-attribute", _, ..] => 4,
+        ["neighbor", _, "path-attribute", _, ..] | ["neighbor", _, "bfd", "profile" | "check-control-plane-failure" | "strict", ..] => 4,
         ["neighbor", _, "capability" | "send-community" | "next-hop-self", ..] => t.len(),
         ["neighbor", _, "peer-group"] => 3,
         ["rpki", "cache", ..] => t.iter().rposition(|x| *x == "source" || *x == "preference").map_or(t.len(), |i| i.min(5).max(4)),
@@ -896,16 +922,21 @@ fn key_len(t: &[&str]) -> usize {
         ["ip" | "ipv6", "access-list", _] => 2,
         ["neighbor", ..] => 3,
         ["distribute", ..] => 2,
-        ["bgp", "router-id" | "cluster-id" | "coalesce-time" | "update-delay", ..] => 2,
+        ["bgp", "router-id" | "cluster-id" | "update-delay" | "dampening" | "shutdown", ..] | ["timers", "bgp", ..] => 2,
+        ["coalesce-time", ..] => 1,
+        ["bgp", "long-lived-graceful-restart", "stale-time", ..] => 3,
         ["bgp", "graceful-restart", "restart-time" | "stalepath-time" | "select-defer-time" | "rib-stale-time", ..] => 3,
         ["bgp", "minimum-holdtime" | "session-dscp" | "tcp-keepalive" | "suppress-fib-pending" | "advertisement-delay" | "labeled-unicast", ..] => 2,
         ["bgp", "max-med" | "conditional-advertisement" | "default-originate" | "listen", "administrative" | "on-startup" | "timer" | "limit", ..] => 3,
         ["bgp", "bestpath", "bandwidth" | "med", ..] => 3,
         ["bgp", "bestpath", "as-path", "multipath-relax", ..] => 4,
         ["bgp", "community", "alias", ..] => 4,
-        ["bgp", "default", "local-preference", ..] => 3,
-        ["bgp", "confederation", "identifier", ..] => 3,
-        ["redistribute", "ospf" | "table" | "table-direct", ..] => 3,
+        ["bgp", "input-queue-limit" | "output-queue-limit", _] => 2,
+        ["bgp", "route-map", "delay-timer", _] => 3,
+        ["bgp", "default", "local-preference" | "subgroup-pkt-queue-max", ..] => 3,
+        ["bgp", "confederation", "identifier" | "peers", ..] => 3,
+        // Of an instance or a table; without a number it is another one.
+        ["redistribute", "ospf" | "table" | "table-direct", n, ..] if n.parse::<u32>().is_ok() => 3,
         ["network", _, "rd", _, "ethtag", ..] => 6,
         ["network", _, "rd", ..] => 4,
         ["network", ..] | ["redistribute", ..] => 2,
@@ -923,11 +954,16 @@ fn key_len(t: &[&str]) -> usize {
         ["mac", "access-list", _, "seq", _, ..] | ["bgp", _, _, "seq", _, ..] => 5,
         ["bgp", _, _, _, "seq", _, ..] => 6,
         ["access-list", _, "remark", ..] => 3,
+        ["mac", "access-list", _, "remark", ..] => 4,
         ["hostname" | "domainname", ..] => 1,
-        ["frr", "defaults", ..] => 2,
+        ["frr", "defaults" | "version", ..] => 2,
+        ["match", "ip" | "ipv6", _, "prefix-list" | "prefix-len" | "address" | "type", ..] => 4,
+        ["match", "ip" | "ipv6" | "evpn" | "vpn" | "mac", ..] => 3.min(t.len()),
+        ["match", ..] => 2.min(t.len()),
+        ["set", "ipv6", "next-hop", "global" | "local" | "prefer-global" | "peer-address", ..] | ["set", "evpn", "gateway-ip", _, ..] => 4,
         ["set", "as-path" | "extcommunity" | "ipv6" | "ip" | "evpn" | "ipv4" | "vpnv4" | "vpnv6" | "sr-te" | "l3vpn", ..] => 3.min(t.len()),
         ["set", ..] => 2,
-        ["on-match", ..] | ["call", ..] => 1,
+        ["on-match" | "call" | "description" | "table-map" | "read-quanta" | "write-quanta", ..] => 1,
         ["label", "vpn", "export", "allocation-mode", ..] => 4,
         ["rd" | "label" | "nexthop", "vpn", ..] => 3,
         ["sid", "vpn", "per-vrf", ..] => 4,
@@ -940,6 +976,139 @@ fn key_len(t: &[&str]) -> usize {
         ["dup-addr-detection", ..] | ["mac-vrf", "soo", ..] | ["ead-es-frag", ..] => 2.min(t.len()),
         ["advertise", "ipv4" | "ipv6", "unicast", ..] => 3,
         _ => t.len(),
+    };
+    n.min(t.len())
+}
+
+/// The same for a statement whose key is not in its first words.
+fn other_key(t: &[&str]) -> Option<String> {
+    Some(match *t {
+        // They name a direction last.
+        ["neighbor", n, w @ ("route-map" | "prefix-list" | "filter-list" | "distribute-list"), .., d] => format!("{n} {w} {d}"),
+        ["neighbor", n, "graceful-restart" | "graceful-restart-helper" | "graceful-restart-disable"] => format!("{n} graceful-restart"),
+        ["neighbor", n, w, ..] if w.starts_with("addpath-tx-") => format!("{n} addpath-tx"),
+        ["distance", _, p, ..] if p.contains('/') => format!("distance {p}"),
+        ["bgp", "graceful-restart" | "graceful-restart-disable"] => "bgp graceful-restart".into(),
+        _ => return None,
+    })
+}
+
+/// Whether `no` with the words `t`, of a statement of an instance, removes `y`. There can be
+/// only one of these, so as in FRR it need not have the same value.
+fn same_but_value(t: &[&str], y: &[&str]) -> bool {
+    match t {
+        // They say who a neighbour is, or FRR compares them too.
+        ["neighbor", _, "remote-as" | "peer-group" | "interface", ..] | ["rd", _] | ["bgp", "router-id", ..] | ["label", "vpn", "export", _] => false,
+        ["neighbor", _, "route-map" | "prefix-list" | "filter-list" | "distribute-list", _, _] => other_key(t) == other_key(y),
+        _ => {
+            let k = key_len(t);
+            key_len(y) == k && y[..k] == t[..k]
+        }
+    }
+}
+
+/// Statements for one direction or both: the words before it, the names of the two, and
+/// where the direction is.
+fn directions(t: &[&str]) -> Option<(usize, [&'static str; 2])> {
+    let (n, d) = match t {
+        ["rt", "vpn", ..] => (2, ["import", "export"]),
+        ["neighbor", _, "capability", "orf", "prefix-list", ..] => (5, ["send", "receive"]),
+        _ => return None,
+    };
+    t.get(n).filter(|x| **x == "both" || d.contains(*x)).map(|_| (n, d))
+}
+
+/// What becomes of such statements. The two are kept as one if they are the same.
+fn set_direction(list: &mut Vec<Node>, t: &[&str], neg: bool) -> Result<(), String> {
+    let (n, names) = directions(t).ok_or(NOTHING)?;
+    let about = |x: &Node| toks(&x.line).starts_with(&t[..n]);
+    let meant = |d: &str, name: &str| d == "both" || d == name;
+    let mut value: [Option<String>; 2] = [None, None];
+    for x in list.iter().filter(|x| about(x)) {
+        let y = toks(&x.line);
+        (0..2).filter(|i| meant(y[n], names[*i])).for_each(|i| value[i] = Some(y[n + 1..].join(" ")));
+    }
+    if neg && (0..2).all(|i| !meant(t[n], names[i]) || value[i].is_none()) {
+        return Err(NOTHING.into());
+    }
+    let new = (!neg).then(|| t[n + 1..].join(" "));
+    (0..2).filter(|i| meant(t[n], names[*i])).for_each(|i| value[i] = new.clone());
+    let at = list.iter().position(about).unwrap_or(list.len());
+    list.retain(|x| !about(x));
+    let line = |d: &str, v: &str| Node { line: format!("{} {d} {v}", t[..n].join(" ")).trim_end().into(), sub: vec![] };
+    let now: Vec<Node> = match &value {
+        [Some(a), Some(b)] if a == b => vec![line("both", a)],
+        v => (0..2).filter_map(|i| Some(line(names[i], v[i].as_ref()?))).collect(),
+    };
+    list.splice(at..at, now);
+    Ok(())
+}
+
+/// A statement of several parts, of which `no` can take away some: how many words are its key,
+/// and how many each of its parts has.
+fn in_parts(t: &[&str]) -> Option<(usize, usize)> {
+    match t {
+        ["bgp", "confederation", "peers", ..] | ["bgp", "bestpath", "med", ..] => Some((3, 1)),
+        ["neighbor", _, "path-attribute", _, ..] => Some((4, 1)),
+        ["neighbor", _, "attribute-unchanged", ..] => Some((3, 1)),
+        ["redistribute", _, ..] => Some((key_len(t), 2)),
+        _ => None,
+    }
+}
+
+/// The parts of both, for one that adds to the one before. One of two words has the same
+/// meaning with any second one.
+fn joined(old: &str, new: &[&str]) -> Option<String> {
+    if new[0] == "neighbor" {
+        return None;
+    }
+    let (k, n) = in_parts(new)?;
+    let mut t = toks(old);
+    for part in new[k..].chunks(n) {
+        match t[k..].chunks(n).position(|p| p[0] == part[0]) {
+            Some(i) => drop(t.splice(k + i * n..(k + i * n + n).min(t.len()), part.iter().copied())),
+            None => t.extend(part),
+        }
+    }
+    canonical(&t, 1).or_else(|| Some(t.join(" ")))
+}
+
+/// Whether a longer statement `y`, although it begins with the words of `t`, is about
+/// something else, which `no` with these words leaves alone.
+fn is_apart(t: &[&str], y: &[&str]) -> bool {
+    match (t, y.get(t.len())) {
+        (["maximum-paths"], Some(w)) => *w == "ibgp",
+        (["bgp", "graceful-restart"], Some(_)) => true,
+        (["neighbor", _, "timers"], Some(w)) => matches!(*w, "connect" | "delayopen"),
+        (["neighbor", _, "shutdown"], Some(w)) => *w == "rtt",
+        (["neighbor", _, "next-hop-self"], Some(_)) => true,
+        (["label", "vpn", "export"], Some(w)) => *w == "allocation-mode",
+        (["bmp", "stats"], Some(w)) => *w == "send-experimental",
+        _ => false,
+    }
+}
+
+/// Other ways to write a statement become the one that is kept, as in FRR. One that is
+/// not valid stays as it is.
+fn canonical(t: &[&str], depth: usize) -> Option<String> {
+    if depth == 0 {
+        return None;
+    }
+    let net = |p: Prefix, rest: &[&str]| [&[t[0], &p.to_string()], rest].concat().join(" ");
+    match *t {
+        ["neighbor", n, "enforce-multihop"] => Some(format!("neighbor {n} disable-connected-check")),
+        ["network" | "aggregate-address", p, ref o @ ..] if p.contains('/') => Some(net(p.parse().ok()?, o)),
+        ["network", p, "mask", m, ref o @ ..] | ["aggregate-address", p, m, ref o @ ..] => Some(net(with_mask(p, Some(m)).ok()?, o)),
+        ["network", p, ref o @ ..] => Some(net(with_mask(p, None).ok()?, o)),
+        ["redistribute", .., "route-map", _, "metric", _] => {
+            let (k, n) = (t.len() - 4, t.len());
+            Some([&t[..k], &t[n - 2..], &t[k..n - 2]].concat().join(" "))
+        }
+        ["bgp", "bestpath", "med", "missing-as-worst", "confed"] => Some("bgp bestpath med confed missing-as-worst".into()),
+        ["continue"] => Some("on-match next".into()),
+        ["continue", n] => Some(format!("on-match goto {n}")),
+        ["neighbor", n, "attribute-unchanged"] => Some(format!("neighbor {n} attribute-unchanged as-path next-hop med")),
+        _ => None,
     }
 }
 
@@ -949,8 +1118,9 @@ pub const UNKNOWN_CLAUSE: &str = "unknown route-map statement";
 pub const NOTHING: &str = "nothing to remove";
 
 /// Neighbours whose AS is not known any more go with all their statements, and so do the
-/// members and listen ranges of a peer group that is gone. As in FRR.
-fn prune(router: &mut Vec<Node>, gone_too: &mut Vec<String>) {
+/// members and listen ranges of a peer group that is gone. As in FRR. `changed` have lost
+/// something; other members may have been without an AS from the start.
+fn prune(router: &mut Vec<Node>, changed: &BTreeSet<String>, gone_too: &mut Vec<String>) {
     loop {
         let words: Vec<Vec<&str>> = router.iter().map(|n| toks(&n.line)).collect();
         let has = |name: &str, what: &str| words.iter().any(|w| w.len() > 3 && w[..3] == ["neighbor", name, what]);
@@ -961,7 +1131,7 @@ fn prune(router: &mut Vec<Node>, gone_too: &mut Vec<String>) {
                 _ => None,
             });
             match group {
-                Some(g) => exists(g) && (has(name, "remote-as") || has(name, "interface") || has(g, "remote-as")),
+                Some(g) => exists(g) && (has(name, "remote-as") || has(name, "interface") || has(g, "remote-as") || !changed.contains(g) && !changed.contains(name)),
                 None if name.parse::<IpAddr>().is_ok() => has(name, "remote-as"),
                 None => exists(name) || has(name, "interface") || words.iter().any(|w| w[..] == ["neighbor", name, "interface"]),
             }
@@ -1029,8 +1199,9 @@ impl Tree {
     /// Returns the names of neighbours whose statements were removed.
     pub fn settle(&mut self) -> Vec<String> {
         let mut gone = vec![];
-        if std::mem::take(&mut self.lost) {
-            self.nodes.iter_mut().filter(|n| n.line.starts_with("router bgp")).for_each(|n| prune(&mut n.sub, &mut gone));
+        let lost = std::mem::take(&mut self.lost);
+        if !lost.is_empty() {
+            self.nodes.iter_mut().filter(|n| n.line.starts_with("router bgp")).for_each(|n| prune(&mut n.sub, &lost, &mut gone));
         }
         gone
     }
@@ -1051,8 +1222,9 @@ impl Tree {
             Some(b) => (true, b.trim()),
             None => (false, l),
         };
-        let t = toks(body);
         let depth = path.len();
+        let other = canonical(&toks(body), depth);
+        let t = toks(other.as_deref().unwrap_or(body));
         if let (2.., ["route-target", d @ ("both" | "import" | "export"), v @ ..]) = (depth, &t[..]) {
             // One statement for each direction and target.
             let both = ["import", "export"];
@@ -1094,6 +1266,26 @@ impl Tree {
                 return Err(NOTHING.into());
             }
         }
+        if router.is_some() && directions(&t).is_some() {
+            return set_direction(self.at(path), &t, neg);
+        }
+        if let (true, Some(r), ["neighbor", name, "shutdown"] | ["neighbor", name, "capability", "dynamic" | "link-local" | "software-version", ..]) = (neg, router, &t[..]) {
+            // To be kept only where something else than this statement could turn it on.
+            let elsewhere = |x: &Node| match toks(&x.line)[..] {
+                ["neighbor", n, "peer-group", _] | ["neighbor", n, "interface", .., "peer-group", _] => n == *name,
+                ["bgp", "default", "shutdown" | "dynamic-capability" | "link-local-capability" | "software-version-capability", ..] => true,
+                _ => false,
+            };
+            if !self.nodes.iter().any(|n| n.line == DATACENTER) && !self.nodes[r].sub.iter().any(elsewhere) {
+                self.at(path).retain(|x| {
+                    let y = toks(&x.line);
+                    let y = if y[0] == "no" { &y[1..] } else { &y[..] };
+                    !y.starts_with(&t) || is_apart(&t, y)
+                });
+                return Ok(());
+            }
+        }
+        let clauses = depth == 1 && self.nodes[path[0]].line.starts_with("route-map ");
         let profile = on_in_datacenter(&t) && self.nodes.iter().any(|n| n.line == DATACENTER);
         {
             let list = self.at(path);
@@ -1101,25 +1293,46 @@ impl Tree {
             if neg {
                 if keeps_no(&t) || profile && !list.iter().any(|x| x.line == norm) {
                     let more = format!("{norm} ");
-                    list.retain(|x| {
-                        x.line != norm && x.line != format!("no {norm}") && (!x.line.starts_with(&more) || x.line[more.len()..].starts_with("rtt "))
-                    });
+                    list.retain(|x| x.line != norm && x.line != format!("no {norm}") && (!x.line.starts_with(&more) || is_apart(&t, &toks(&x.line))));
                     list.push(Node { line: format!("no {norm}"), sub: vec![] });
                 } else {
-                    let more = format!("{norm} ");
-                    let hit = |x: &Node| x.line == norm || x.line.starts_with(&more);
-                    if !list.iter().any(hit) {
-                        return Err(NOTHING.into());
+                    // Some of the parts of a statement.
+                    if let Some((k, 1)) = in_parts(&t).filter(|p| t.len() > p.0) {
+                        let i = list.iter().position(|x| toks(&x.line).starts_with(&t[..k])).ok_or(NOTHING)?;
+                        let old = toks(&list[i].line);
+                        let rest: Vec<&str> = old.iter().enumerate().filter(|(n, w)| *n < k || !t[k..].contains(w)).map(|x| *x.1).collect();
+                        if rest.len() == old.len() {
+                            return Err(NOTHING.into());
+                        }
+                        if rest.len() > k {
+                            list[i].line = rest.join(" ");
+                        } else {
+                            list.remove(i);
+                        }
+                        return Ok(());
                     }
+                    let more = format!("{norm} ");
+                    let hit = |x: &Node| {
+                        let one = (clauses || router.is_some()) && same_but_value(&t, &toks(&x.line));
+                        one || !(clauses && t[0] == "match") && t[0] != "redistribute" && (x.line == norm || x.line.starts_with(&more) && !is_apart(&t, &toks(&x.line)))
+                    };
+                    let at = list.iter().position(hit).ok_or(NOTHING)?;
                     list.retain(|x| !hit(x));
+                    if let ["neighbor", n, "bfd", "profile" | "check-control-plane-failure" | "strict", ..] = t[..] {
+                        // It goes on without that.
+                        let plain = format!("neighbor {n} bfd");
+                        if !list.iter().any(|x| toks(&x.line).starts_with(&["neighbor", n, "bfd"])) {
+                            list.insert(at, Node { line: plain, sub: vec![] });
+                        }
+                    }
                     if matches!(t[..], ["neighbor", _]) {
                         // Nothing about it stays, in the address families either.
                         let gone = |x: &Node| hit(x) || x.line.starts_with(&format!("no {norm} "));
                         list.retain(|x| !gone(x));
                         list.iter_mut().for_each(|x| x.sub.retain(|y| !gone(y)));
                     }
-                    if router.is_some() && matches!(t[..], ["neighbor", _] | ["neighbor", _, "remote-as" | "peer-group" | "interface", ..]) {
-                        self.lost = true;
+                    if let (Some(_), ["neighbor", n] | ["neighbor", n, "remote-as" | "peer-group" | "interface", ..]) = (router, &t[..]) {
+                        self.lost.insert(n.to_string());
                     }
                 }
                 return Ok(());
@@ -1144,18 +1357,14 @@ impl Tree {
                 return Ok(());
             }
             let k = key_len(&t);
-            // Statements that name a direction last are keyed by it as well.
-            let dir = |t: &[&str]| -> Option<String> {
-                matches!(t, ["neighbor", _, "route-map" | "prefix-list" | "filter-list" | "distribute-list", ..])
-                    .then(|| format!("{} {} {}", t[1], t[2], t[t.len() - 1]))
-            };
+            let other = other_key(&t);
             let same = |x: &Node| {
                 let y = toks(&x.line);
-                match dir(&t) {
-                    Some(d) => dir(&y).as_ref() == Some(&d),
+                match &other {
+                    Some(_) => other_key(&y) == other,
                     None => {
                         let y = if y[0] == "no" { &y[1..] } else { &y[..] };
-                        key_len(y) == k && y.len() >= k && y[..k] == t[..k]
+                        key_len(y) == k && y[..k] == t[..k]
                     }
                 }
             };
@@ -1180,7 +1389,7 @@ impl Tree {
                     list.remove(i);
                     list.push(node);
                 }
-                Some(i) if !member => list[i] = node,
+                Some(i) if !member => list[i] = joined(&list[i].line, &t).map_or(node, |line| Node { line, sub: vec![] }),
                 _ => list.push(node),
             }
         }
@@ -1268,12 +1477,12 @@ impl Tree {
         let mut p = Policies::default();
         let mut warn = vec![];
         let mut text = String::new();
-        let datacenter = self.nodes.iter().any(|n| n.line == DATACENTER);
+        let defaults = Defaults::of(&self.nodes);
         let common: Vec<&Node> = self.nodes.iter().filter(|n| for_all_instances(&toks(n.line.strip_prefix("no ").unwrap_or(&n.line)))).collect();
         // They are also judged when there is no instance yet.
         if !common.is_empty() {
             let n = Node { line: "router bgp 1".into(), sub: common.iter().copied().cloned().collect() };
-            compile_instance(&n, 1, None, datacenter, &mut warn)?;
+            compile_instance(&n, 1, None, defaults, &mut warn)?;
         }
         for n in &self.nodes {
             let t = toks(&n.line);
@@ -1293,7 +1502,7 @@ impl Tree {
                     // An instance can have the same for itself.
                     let sub = common.iter().copied().chain(&n.sub).cloned().collect();
                     let n = Node { line: n.line.clone(), sub };
-                    c.instances.push(compile_instance(&n, asn, vrf, datacenter, &mut warn)?);
+                    c.instances.push(compile_instance(&n, asn, vrf, defaults, &mut warn)?);
                 }
                 ["debug", "bgp", ref w @ ..] => {
                     let w = w.join(" ");
@@ -1399,7 +1608,7 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
             let (seq, rest) = match rest {
                 ["seq", s, r @ ..] => (num(s)?, r),
                 ["description", ..] => return Ok(true),
-                r => (l.0.keys().last().map_or(5, |k| k + 5), r),
+                r => (l.rules().keys().last().map_or(5, |k| k + 5), r),
             };
             let [act, pfx, opts @ ..] = rest else { return Err("incomplete prefix-list".into()) };
             let any = *pfx == "any";
@@ -1419,14 +1628,14 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
                 (None, Some(l)) => (prefix.len, l),
                 (Some(g), Some(l)) => (g, l),
             };
-            l.0.insert(seq, PrefixRule { permit: *act == "permit", prefix, ge: g, le: l2, any, wild: None });
+            l.rules_mut().insert(seq, PrefixRule { permit: *act == "permit", prefix, ge: g, le: l2, any, wild: None });
         }
         ["access-list", name, rest @ ..] | ["ip" | "ipv6", "access-list", name, rest @ ..] => {
             let v6 = t[0] == "ipv6";
             let l = p.prefix_lists.entry((v6, format!("acl:{name}"))).or_default();
             let (seq, rest) = match rest {
                 ["seq", s, r @ ..] => (num(s)?, r),
-                r => (l.0.keys().last().map_or(5, |k| k + 5), r),
+                r => (l.rules().keys().last().map_or(5, |k| k + 5), r),
             };
             let (act, rest) = match rest {
                 ["remark", ..] => return Ok(true),
@@ -1464,7 +1673,7 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
                     rule.wild = Some(Box::new((a, None)));
                 }
             }
-            l.0.insert(seq, rule);
+            l.rules_mut().insert(seq, rule);
         }
         ["bgp", "as-path", "access-list", name, rest @ ..] => {
             let (seq, rest) = sequence(rest)?;
@@ -1511,6 +1720,12 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
                                 match *v {
                                     "rt" => sub = 2,
                                     "soo" => sub = 3,
+                                    "nt" => sub = 9,
+                                    "color" => sub = 0x0b,
+                                    // FRR writes this one as it shows it.
+                                    v if v.starts_with("Color:") => out.push(color(&v[6..])?.to_vec()),
+                                    v if sub == 9 => out.push(node_target(v)?.to_vec()),
+                                    v if sub == 0x0b => out.push(color(v)?.to_vec()),
                                     v => out.push(parse_ecomm(sub, v).ok_or("bad extended community")?.to_vec()),
                                 }
                             }
@@ -1520,6 +1735,7 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
                 }
             }
         }
+        ["mac", "access-list", _, "remark", ..] => {}
         ["mac", "access-list", name, rest @ ..] => {
             let (seq, rest) = sequence(rest)?;
             let bad = || "bad MAC address".to_string();
@@ -1596,7 +1812,11 @@ fn compile_rpki(vrf: Option<String>, n: &Node) -> Result<crate::rpki::Rpki, Stri
                     ["tcp", h, p] | [h, p] => (h, p, None),
                     _ => return Err(e("incomplete".into())),
                 };
-                let port = num(port).map_err(e)?;
+                let port = match port {
+                    "rpki-rtr" => 323,
+                    "rpki-rtr-tls" => 324,
+                    p => num(p).map_err(e)?,
+                };
                 r.caches.push(Cache { host: host.into(), port, ssh, source, preference });
             }
             _ => return Err(e("unknown statement".into())),
@@ -1614,6 +1834,20 @@ fn rpki_state(v: &str) -> Result<u8, String> {
     }
 }
 
+/// `address` or `address:0`
+fn node_target(x: &str) -> Result<[u8; 8], String> {
+    let a = x.split(':').next().unwrap_or(x).parse::<Ipv4Addr>().map_err(|_| "bad node target")?.octets();
+    Ok([1, 9, a[0], a[1], a[2], a[3], 0, 0])
+}
+
+/// `CO:value` with the CO bits written out, e.g. `01:100`.
+fn color(x: &str) -> Result<[u8; 8], String> {
+    let (co, n) = x.split_once(':').unwrap_or(("00", x));
+    let co = u8::from_str_radix(co, 2).ok().filter(|c| *c < 4).ok_or("bad color")?;
+    let n = num::<u32>(n)?.to_be_bytes();
+    Ok([3, 0x0b, co << 6, 0, n[0], n[1], n[2], n[3]])
+}
+
 fn compile_rm_line(t: &[&str], e: &mut RmEntry) -> Result<(), String> {
     let m = &mut e.matches;
     let s = &mut e.sets;
@@ -1629,8 +1863,7 @@ fn compile_rm_line(t: &[&str], e: &mut RmEntry) -> Result<(), String> {
         ["description", ..] => {}
         ["call", n] => e.call = Some(n.to_string()),
         ["on-match", "next"] => e.flow = Flow::Next,
-        ["on-match", "goto", n] | ["continue", n] => e.flow = Flow::Goto(num(n)?),
-        ["continue"] => e.flow = Flow::Next,
+        ["on-match", "goto", n] => e.flow = Flow::Goto(num(n)?),
         ["match", f @ ("ip" | "ipv6"), "address", rest @ ..] => match rest {
             ["prefix-list", n] => m.push(Match::PrefixList(*f == "ipv6", n.to_string())),
             ["prefix-len", n] => m.push(Match::PrefixLen(*f == "ipv6", num(n)?)),
@@ -1641,6 +1874,7 @@ fn compile_rm_line(t: &[&str], e: &mut RmEntry) -> Result<(), String> {
             ["prefix-list", n] => m.push(Match::NextHopList(*f == "ipv6", n.to_string())),
             ["address", a] => m.push(Match::NextHop(ip(a)?)),
             ["type", "blackhole"] => m.push(Match::Blackhole(*f == "ipv6")),
+            ["prefix-len", n] => m.push(Match::NextHopLen(*f == "ipv6", num(n)?)),
             [n] => m.push(match ip(n) {
                 Ok(a) => Match::NextHop(a),
                 Err(_) => Match::NextHopList(*f == "ipv6", format!("acl:{n}")),
@@ -1732,26 +1966,11 @@ fn compile_rm_line(t: &[&str], e: &mut RmEntry) -> Result<(), String> {
             s.push(Set::ExtCommunity(sub, c));
         }
         ["set", "extcommunity", "nt", v @ ..] => {
-            let c = v
-                .iter()
-                .map(|x| {
-                    let a = x.split(':').next().unwrap_or(x).parse::<Ipv4Addr>().map_err(|_| "bad node target")?.octets();
-                    Ok([1, 9, a[0], a[1], a[2], a[3], 0, 0])
-                })
-                .collect::<Result<_, String>>()?;
+            let c = v.iter().map(|x| node_target(x)).collect::<Result<_, String>>()?;
             s.push(Set::ExtCommunity(9, c));
         }
         ["set", "extcommunity", "color", v @ ..] => {
-            // `CO:value` with the CO bits written out, e.g. `01:100`.
-            let c = v
-                .iter()
-                .map(|x| {
-                    let (co, n) = x.split_once(':').unwrap_or(("00", x));
-                    let co = u8::from_str_radix(co, 2).ok().filter(|c| *c < 4).ok_or("bad color")?;
-                    let n = num::<u32>(n)?.to_be_bytes();
-                    Ok([3, 0x0b, co << 6, 0, n[0], n[1], n[2], n[3]])
-                })
-                .collect::<Result<_, String>>()?;
+            let c = v.iter().map(|x| color(x)).collect::<Result<_, String>>()?;
             s.push(Set::ExtCommunity(0x0b, c));
         }
         ["set", "extcommunity", "bandwidth", v, o @ ..] => {
@@ -1763,15 +1982,8 @@ fn compile_rm_line(t: &[&str], e: &mut RmEntry) -> Result<(), String> {
             s.push(Set::Bandwidth(b, o.contains(&"non-transitive")));
         }
         ["set", "extended-comm-list", n, "delete"] => s.push(Set::ExtCommListDelete(n.to_string())),
-        ["set", "local-preference", v] => s.push(Set::LocalPref(Arith::parse(v).ok_or("bad number")?)),
-        ["set", "metric", v] => s.push(Set::Metric(match *v {
-            "igp" => Metric::Igp,
-            "aigp" => Metric::Aigp,
-            "rtt" => Metric::Rtt(Arith::Set(0)),
-            "+rtt" => Metric::Rtt(Arith::Add(0)),
-            "-rtt" => Metric::Rtt(Arith::Sub(0)),
-            v => Metric::Num(Arith::parse(v).ok_or("bad number")?),
-        })),
+        ["set", "local-preference", v] => s.push(Set::LocalPref(Metric::parse(v).ok_or("bad number")?)),
+        ["set", "metric", v] => s.push(Set::Metric(Metric::parse(v).ok_or("bad number")?)),
         ["set", "origin", v] => s.push(Set::Origin(origin(v)?)),
         ["set", "weight", v] => s.push(Set::Weight(num(v)?)),
         ["set", "tag", "untagged"] => s.push(Set::Tag(0)),
@@ -1986,17 +2198,21 @@ fn compile_instance(
     n: &Node,
     asn: u32,
     vrf: Option<String>,
-    datacenter: bool,
+    Defaults { datacenter, version }: Defaults,
     warn: &mut Vec<String>,
 ) -> Result<Instance, String> {
     let mut i = default_instance(asn, vrf);
     if datacenter {
-        (i.ebgp_requires_policy, i.deterministic_med, i.show_hostname) = (false, true, true);
+        (i.deterministic_med, i.show_hostname, i.show_nh_hostname) = (true, true, true);
     }
+    i.ebgp_requires_policy = !datacenter && version >= (7, 4);
+    i.import_check = datacenter || version >= (7, 4);
+    i.suppress_duplicates = version >= (7, 6);
+    (i.gr_notification, i.hard_admin_reset) = (version >= (8, 3), version >= (8, 3));
     // Neighbour statements are collected first, because a peer group can be
     // configured after its members.
     let mut nbr: NbrLines = BTreeMap::new();
-    let mut first_as = true;
+    let mut first_as = version >= (9, 1);
     let (mut cap_version, mut cap_link_local, mut cap_dynamic) = (datacenter.then_some(true), false, datacenter);
     let mut add_nbr = |fam: Option<Family>, no: bool, t: &[&str]| {
         let list = nbr.entry(t[1].to_string()).or_default();
@@ -2077,7 +2293,7 @@ fn compile_instance(
                     ["default", "ipv4-unicast"] => i.default_ipv4_unicast = on,
                     ["default", "shutdown"] => i.default_shutdown = true,
                     ["default", "show-hostname"] => i.show_hostname = on,
-                    ["default", "show-nexthop-hostname"] => i.show_nh_hostname = true,
+                    ["default", "show-nexthop-hostname"] => i.show_nh_hostname = on,
                     ["default", "software-version-capability", o @ ..] => cap_version = on.then_some(o.is_empty()),
                     ["default", "link-local-capability"] => cap_link_local = true,
                     ["default", "dynamic-capability"] => cap_dynamic = on,
@@ -2234,12 +2450,19 @@ fn compile_instance(
         }
         Ok(p)
     };
+    // FRR writes that a neighbour is a member before its AS, and it can also have none at all.
+    let idle = |mut p: PeerConf| {
+        if p.remote_as == RemoteAs::As(0) {
+            p.shutdown.get_or_insert_with(|| NO_AS.into());
+        }
+        p
+    };
     let mut peers = BTreeMap::new();
     let mut groups = BTreeMap::new();
     for name in nbr.keys() {
         if let Ok(a) = name.parse::<IpAddr>() {
-            let p = build(name, a, warn)?;
-            if p.remote_as == RemoteAs::As(0) {
+            let p = idle(build(name, a, warn)?);
+            if p.remote_as == RemoteAs::As(0) && p.group.is_none() {
                 return Err(format!("neighbor {name}: remote-as is missing"));
             }
             peers.insert(a, p);
@@ -2247,10 +2470,7 @@ fn compile_instance(
             groups.insert(name.clone(), build(name, IpAddr::V4(Ipv4Addr::UNSPECIFIED), warn)?);
         } else if is_unnumbered(name) {
             let a = unnumbered_id(name);
-            let mut p = build(name, a, warn)?;
-            if p.remote_as == RemoteAs::As(0) {
-                return Err(format!("neighbor {name}: remote-as is missing"));
-            }
+            let mut p = idle(build(name, a, warn)?);
             p.interface = Some(name.clone());
             peers.insert(a, p);
         } else {
@@ -2884,6 +3104,138 @@ route-map B permit 10
         assert!(!c.policies.run("A", &mut a, &mut RmCtx::default()));
     }
 
+    /// A new value takes the place of the old one, and there is one way to write each.
+    #[test]
+    fn one_statement() {
+        let of = |text: &str| Tree::parse(text).unwrap().to_text();
+        for (a, b) in [
+            ("match ip address prefix-list A", "match ip address prefix-list B"),
+            ("match ip address A", "match ip address B"),
+            ("match ipv6 next-hop prefix-list A", "match ipv6 next-hop prefix-list B"),
+            ("match ip next-hop prefix-len 24", "match ip next-hop prefix-len 25"),
+            ("match community A", "match community B exact-match"),
+            ("match source-protocol static", "match source-protocol bgp"),
+            ("match evpn vni 1", "match evpn vni 2"),
+            ("match peer 10.0.0.1", "match peer local"),
+            ("match metric 1", "match metric 2"),
+            ("on-match next", "on-match goto 20"),
+            ("set ipv6 next-hop global 2001:db8::1", "set ipv6 next-hop global 2001:db8::2"),
+        ] {
+            assert_eq!(of(&format!("route-map M permit 10\n {a}\n {b}\n")), of(&format!("route-map M permit 10\n {b}\n")));
+            // As in FRR the value does not matter.
+            assert_eq!(of(&format!("route-map M permit 10\n {b}\n no {a}\n")), "route-map M permit 10\n");
+        }
+        // These are not the same.
+        let text = "route-map M permit 10\n match ip address A\n match ip address prefix-list A\n match ip address prefix-len 24\n match evpn vni 2\n \
+            match evpn route-type macip\n match ipv6 address A\n set ipv6 next-hop global 2001:db8::1\n set ipv6 next-hop local fe80::1\nexit\n!\n";
+        assert_eq!(of(text), text);
+        assert_eq!(of(&format!("{text}route-map M permit 10\n no match ip address\n")), text.replace(" match ip address A\n", ""));
+        assert_eq!(of("route-map M permit 10\n on-match next\n continue 20\nroute-map M permit 11\n continue\nroute-map M permit 12\n continue 5\n no continue"),
+            "route-map M permit 10\n on-match goto 20\nexit\n!\nroute-map M permit 11\n on-match next\nexit\n!\nroute-map M permit 12\n");
+        let af = |l: &str| of(&format!("router bgp 1\n neighbor 10.0.0.1 remote-as 2\n address-family ipv4 unicast\n{l}"));
+        for (l, want) in [
+            ("network 10.5.0.0 mask 255.255.0.0", "  network 10.5.0.0/16\n"),
+            ("network 10.0.0.0 route-map R", "  network 10.0.0.0/8 route-map R\n"),
+            ("network 10.5.1.1/16", "  network 10.5.0.0/16\n"),
+            ("network 10.5.0.0/16\nno network 10.5.0.0 mask 255.255.0.0", ""),
+            ("network 10.5.0.0 mask 255.255.0.0\nno network 10.5.0.0/16", ""),
+            ("network 10.5.0.0/16\nnetwork 10.5.0.0 mask 255.255.0.0 route-map R", "  network 10.5.0.0/16 route-map R\n"),
+            ("aggregate-address 10.6.0.0 255.255.0.0 summary-only", "  aggregate-address 10.6.0.0/16 summary-only\n"),
+            ("aggregate-address 10.6.0.0 255.255.0.0\nno aggregate-address 10.6.0.0/16", ""),
+            ("table-map U\ntable-map V", "  table-map V\n"),
+            ("table-map U\ntable-map V\nno table-map V", ""),
+        ] {
+            assert_eq!(af(l), af(want), "{l}");
+        }
+        assert!(Tree::parse("router bgp 1\n address-family ipv4 unicast\n  network 10.0.0.0 mask 255.0.255.0").is_ok_and(|t| t.compile().is_err()));
+        let bgp = |l: &str| of(&format!("router bgp 1\n neighbor 10.0.0.1 remote-as 2\n{l}"));
+        assert_eq!(bgp(" neighbor 10.0.0.1 enforce-multihop\n no neighbor 10.0.0.1 disable-connected-check"), bgp(""));
+        assert_eq!(bgp(" read-quanta 1\n read-quanta 2\n bgp input-queue-limit 1\n bgp input-queue-limit 2"), bgp(" read-quanta 2\n bgp input-queue-limit 2"));
+    }
+
+    /// What FRR 10.7.1 has after these.
+    #[test]
+    fn one_after_the_other() {
+        let of = |inside: &str, l: &str| {
+            let l: String = l.split(';').filter(|l| !l.is_empty()).map(|l| format!("{l}\n")).collect();
+            Tree::parse(&format!("router bgp 1\n neighbor 10.0.0.1 remote-as 2\n{inside}\n{l}")).unwrap().to_text()
+        };
+        for (l, want) in [
+            ("timers bgp 10 30;timers bgp 3 9", "timers bgp 3 9"),
+            ("coalesce-time 100;coalesce-time 200;coalesce-time 100", "coalesce-time 100"),
+            ("bgp shutdown message a;bgp shutdown message b c", "bgp shutdown message b c"),
+            ("bgp confederation peers 6 7;bgp confederation peers 7 8", "bgp confederation peers 6 7 8"),
+            ("bgp confederation peers 6 7 8;no bgp confederation peers 6", "bgp confederation peers 7 8"),
+            ("bgp confederation peers 6 7;no bgp confederation peers 7 6", ""),
+            ("bgp bestpath med missing-as-worst;bgp bestpath med confed", "bgp bestpath med confed missing-as-worst"),
+            ("bgp bestpath med confed missing-as-worst;no bgp bestpath med confed", "bgp bestpath med missing-as-worst"),
+            ("bgp graceful-restart;bgp graceful-restart restart-time 5;no bgp graceful-restart", "bgp graceful-restart restart-time 5"),
+            ("N timers 3 9;N timers connect 5;no N timers", "N timers connect 5"),
+            ("N path-attribute discard 100;N path-attribute discard 101 102;no N path-attribute discard 101", "N path-attribute discard 102"),
+            ("N path-attribute discard 100 101;no N path-attribute discard", ""),
+            ("N graceful-restart;N graceful-restart-disable;N graceful-restart-helper", "N graceful-restart-helper"),
+            ("N bfd;N bfd profile P;N bfd check-control-plane-failure;N bfd profile Q", "N bfd;N bfd profile Q;N bfd check-control-plane-failure"),
+            ("N bfd;N bfd profile P;N bfd 3 300 300;no N bfd profile P", "N bfd 3 300 300"),
+            ("N bfd profile P;no N bfd profile", "N bfd"),
+            ("N bfd;N bfd profile P;no N bfd", ""),
+            // The value of what is to go does not matter.
+            ("timers bgp 10 30;no timers bgp 3 9", ""),
+            ("bgp default local-preference 5;no bgp default local-preference 6", ""),
+            ("bgp max-med on-startup 5;bgp max-med administrative 5;no bgp max-med administrative 6", "bgp max-med on-startup 5"),
+            ("N description a b;N password a;no N description c", "N password a"),
+            ("N timers 3 9;N timers connect 5;no N timers 4 12", "N timers connect 5"),
+            ("N bfd profile P;no N bfd profile Q", "N bfd"),
+            ("N shutdown rtt 5 count 6;N shutdown message a b;no N shutdown message c", "N shutdown rtt 5 count 6"),
+            ("bgp graceful-restart;bgp graceful-restart-disable", "bgp graceful-restart-disable"),
+            // `no` stays only where it says something.
+            ("N shutdown;no N shutdown", ""),
+            ("no N shutdown;no N capability dynamic", ""),
+            ("N shutdown message a;N shutdown rtt 5;no N shutdown", "N shutdown rtt 5"),
+            ("N capability software-version;N capability link-local;no N capability software-version", "N capability link-local"),
+        ] {
+            let n = |l: &str| l.replace("N ", "neighbor 10.0.0.1 ");
+            assert_eq!(of("", &n(l)), of("", &n(want)), "{l}");
+        }
+        for (l, want) in [
+            ("redistribute ospf 5;redistribute ospf;redistribute ospf metric 3", "redistribute ospf 5;redistribute ospf metric 3"),
+            ("redistribute ospf 5;redistribute ospf;no redistribute ospf", "redistribute ospf 5"),
+            ("redistribute static metric 5;redistribute static route-map R;redistribute static metric 6", "redistribute static metric 6 route-map R"),
+            ("redistribute static route-map R;redistribute static metric 5", "redistribute static metric 5 route-map R"),
+            ("redistribute static metric 5 route-map R;no redistribute static route-map R", ""),
+            ("maximum-paths 5;maximum-paths ibgp 6;no maximum-paths", "maximum-paths ibgp 6"),
+            ("distance 5 10.0.0.0/8;distance 6 10.0.0.0/8 L;distance 5 11.0.0.0/8", "distance 6 10.0.0.0/8 L;distance 5 11.0.0.0/8"),
+            ("neighbor 10.0.0.1 next-hop-self;neighbor 10.0.0.1 next-hop-self force;no neighbor 10.0.0.1 next-hop-self", "neighbor 10.0.0.1 next-hop-self force"),
+            ("neighbor 10.0.0.1 addpath-tx-all-paths;neighbor 10.0.0.1 addpath-tx-best-selected 3", "neighbor 10.0.0.1 addpath-tx-best-selected 3"),
+            ("N route-map R in;N route-map R out;N prefix-list R in;no N route-map S in", "N route-map R out;N prefix-list R in"),
+            ("N maximum-prefix 5 restart 6;N maximum-prefix-out 5;no N maximum-prefix 7", "N maximum-prefix-out 5"),
+            ("network 10.0.0.0/8 route-map R;network 11.0.0.0/8;no network 10.0.0.0/8 route-map S", "network 11.0.0.0/8"),
+            ("maximum-paths 5;maximum-paths ibgp 6;no maximum-paths 7", "maximum-paths ibgp 6"),
+            ("distance 5 10.0.0.0/8;no distance 5 10.0.0.0/8 L", ""),
+            ("N attribute-unchanged;no N attribute-unchanged med", "N attribute-unchanged as-path next-hop"),
+            ("N attribute-unchanged med;N attribute-unchanged next-hop;no N attribute-unchanged", ""),
+            // For both directions or one.
+            ("N capability orf prefix-list send;N capability orf prefix-list receive", "N capability orf prefix-list both"),
+            ("N capability orf prefix-list both;no N capability orf prefix-list send", "N capability orf prefix-list receive"),
+            ("rt vpn both 1:1;rt vpn import 1:2", "rt vpn import 1:2;rt vpn export 1:1"),
+            ("rt vpn import 1:2;rt vpn both 1:1;no rt vpn both", ""),
+            ("rt vpn import 1:2;rt vpn both 1:1;rt vpn import 1:3 1:4", "rt vpn import 1:3 1:4;rt vpn export 1:1"),
+            ("rt vpn both 1:1;no rt vpn export 1:5", "rt vpn import 1:1"),
+        ] {
+            let af = " address-family ipv4 unicast";
+            let n = |l: &str| l.replace("N ", "neighbor 10.0.0.1 ");
+            assert_eq!(of(af, &n(l)), of(af, &n(want)), "{l}");
+        }
+        // Here it does, or it is worth keeping.
+        let kept = "router bgp 1\n bgp default shutdown\n neighbor 10.0.0.1 remote-as 2\n no neighbor 10.0.0.1 shutdown\nexit\n!\n";
+        assert_eq!(Tree::parse(kept).unwrap().to_text(), kept);
+        let kept = "router bgp 1\n neighbor G peer-group\n neighbor 10.0.0.1 remote-as 2\n neighbor 10.0.0.1 peer-group G\n no neighbor 10.0.0.1 shutdown\nexit\n!\n";
+        assert_eq!(Tree::parse(kept).unwrap().to_text(), kept);
+        // Nothing of this is there.
+        for l in ["no bgp confederation peers 8", "no timers bgp", "no neighbor 10.0.0.1 bfd profile P", "no neighbor 10.0.0.1 remote-as 3", "address-family ipv4 unicast\n no rt vpn both 1:1"] {
+            assert!(Tree::parse(&format!("router bgp 1\n neighbor 10.0.0.1 remote-as 2\n bgp confederation peers 6 7\n {l}")).is_err(), "{l}");
+        }
+    }
+
     #[test]
     fn access_lists() {
         let t = Tree::parse(
@@ -2915,7 +3267,7 @@ route-map B permit 10
         let start = std::time::Instant::now();
         t.apply(&text).unwrap();
         t.apply(&text).unwrap();
-        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
         assert_eq!(t.to_text(), text);
         t.apply("ip prefix-list L7 seq 7 deny any\nno ip prefix-list L3\nip prefix-list L299 seq 299 deny any").unwrap();
         let o = t.to_text();

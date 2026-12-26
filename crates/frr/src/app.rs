@@ -4,7 +4,8 @@ use sys::signal::Kind as Signal;
 use crate::child::{self, ServiceDef};
 use crate::guard::{self, Env, Guard, Listen, MGMT};
 use crate::host::{notify, Options, Processes};
-use crate::{check, core, logging, server, telnet, Host};
+use crate::code::Codes;
+use crate::{check, core, logging, server, telnet, upgrade, Host};
 use module_api::{error, info, Module};
 use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr, TcpListener};
@@ -12,14 +13,18 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use lexopt::prelude::*;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// The process that speaks NETCONF and gRPC.
 pub(crate) const NORTHBOUND: &str = "northbound";
 
 const USAGE: &str = "\
 Usage: frr [options]
+       frr upgrade [--check] [PROGRAM]
 Runs the routing protocols that are configured, each in a process of its own that
-is started again if it dies. Command line: vtysh
+is started again if it dies. Command line: vtysh. `frr upgrade` goes over to another
+version without interrupting the protocols; see its --help.
 
   -f FILE    configuration (default /etc/frr/frr.conf)
   -s PATH    socket for vtysh (default /run/frr/vtysh.sock)
@@ -42,6 +47,7 @@ is started again if it dies. Command line: vtysh
              `ospfapi[:[ADDR:]PORT]` (default 127.0.0.1:2607): the database of
              OSPFv2, for clients of FRR's OSPF API. Only netconf asks who they are
   -l         list the modules
+  -v         tell the version
   -C         check the configuration file, change nothing, and exit
 
 SIGHUP makes the configuration file the running configuration, SIGUSR1 opens the
@@ -62,6 +68,7 @@ pub struct Args {
     /// Where to offer the OSPF API.
     pub ospf_api: Option<SocketAddr>,
     list: bool,
+    version: bool,
     check: bool,
     /// Try what comes on standard input.
     check_child: bool,
@@ -81,8 +88,8 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
     let mut a = Args {
         config: "/etc/frr/frr.conf".into(),
         state_dir: "/var/lib/frr".into(),
-        socket: "/run/frr/vtysh.sock".into(),
-        run_dir: "/run/frr".into(),
+        socket: PathBuf::new(),
+        run_dir: PathBuf::new(),
         graceful: 0,
         retain: false,
         without: vec![],
@@ -91,6 +98,7 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
         grpc: None,
         ospf_api: None,
         list: false,
+        version: false,
         check: false,
         check_child: false,
         child: None,
@@ -115,6 +123,7 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
                 w => a.grpc = Some(address(w, "grpc", 50051)?),
             },
             Short('l') => a.list = true,
+            Short('v') | Long("version") => a.version = true,
             Short('C') | Long("dryrun") => a.check = true,
             Long("check") => a.check_child = true,
             Long("child") => a.child = Some(value(&mut p)?),
@@ -123,17 +132,20 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
         }
     }
     a.telnet = ports.into_iter().map(|p| SocketAddr::new(addr, p)).collect();
-    if let Some(s) = &socket {
-        a.run_dir = s.with_extension("d");
-        a.socket = s.clone();
-    }
-    if let Some(d) = run_dir {
-        if socket.is_none() {
-            a.socket = d.join("vtysh.sock");
-        }
-        a.run_dir = d;
-    }
+    (a.socket, a.run_dir) = directories(socket, run_dir);
     Ok(a)
+}
+
+/// The socket for vtysh and the directory for the others, by the options `-s` and `-R`.
+pub fn directories(socket: Option<PathBuf>, run_dir: Option<PathBuf>) -> (PathBuf, PathBuf) {
+    match (socket, run_dir) {
+        (Some(s), Some(d)) => (s, d),
+        (Some(s), None) => (s.clone(), s.with_extension("d")),
+        (None, d) => {
+            let d = d.unwrap_or_else(|| "/run/frr".into());
+            (d.join("vtysh.sock"), d)
+        }
+    }
 }
 
 /// The address in `NAME[:[ADDR:]PORT]`.
@@ -147,9 +159,19 @@ fn address(w: &str, name: &str, port: u16) -> Result<SocketAddr, String> {
     at.filter(|a| a.port() != 0).ok_or_else(|| "-M needs netconf, grpc[:[ADDR:]PORT] or ospfapi[:[ADDR:]PORT]".into())
 }
 
-/// The whole program. `modules` in the order in which they start, `core` first.
-pub fn main(modules: impl Fn(&Args) -> Vec<Box<dyn Module>>, services: &'static [ServiceDef]) -> ExitCode {
-    let a = match parse(std::env::args().skip(1).collect()) {
+/// The whole program. `modules` in the order in which they start, `core` first; `codes`:
+/// [`crate::code::CODES`].
+pub fn main(modules: impl Fn(&Args) -> Vec<Box<dyn Module>>, services: &'static [ServiceDef], codes: Codes) -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("upgrade") => return upgrade::command::run(args[1..].to_vec()),
+        Some("--codes") => {
+            upgrade::command::print_codes(codes);
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
+    let a = match parse(args) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{}{USAGE}", if e.is_empty() { e.clone() } else { format!("frr: {e}\n\n") });
@@ -157,6 +179,10 @@ pub fn main(modules: impl Fn(&Args) -> Vec<Box<dyn Module>>, services: &'static 
         }
     };
     let mut all = modules(&a);
+    if a.version {
+        println!("{}", module_api::about());
+        return ExitCode::SUCCESS;
+    }
     if a.list {
         all.iter().for_each(|m| println!("{}", m.name()));
         return ExitCode::SUCCESS;
@@ -185,14 +211,14 @@ pub fn main(modules: impl Fn(&Args) -> Vec<Box<dyn Module>>, services: &'static 
     module_api::context::set_graceful(a.graceful != 0);
     logging::init();
     let r = match a.child.clone() {
-        None => run_guard(&a, &all, services),
+        None => run_guard(&a, &all, services, codes),
         Some(name) => {
             // If the main process is killed, end in good order.
             if !guard::end_with_parent(rustix::process::Signal::TERM) {
                 return ExitCode::FAILURE;
             }
-            guard::offer_to_oom_killer();
-            let env = Env { run_dir: a.run_dir.clone(), state_dir: a.state_dir.clone(), restarted: std::env::var_os("FRR_RESTARTED").is_some() };
+            guard::offer_to_oom_killer(100);
+            let env = Env::new(a.run_dir.clone(), a.state_dir.clone());
             title(&name);
             if name == MGMT {
                 module_api::context::set_process_name("mgmt");
@@ -235,7 +261,7 @@ fn title(name: &str) {
     }
 }
 
-fn run_guard(a: &Args, all: &[Box<dyn Module>], services: &[ServiceDef]) -> Result<(), String> {
+fn run_guard(a: &Args, all: &[Box<dyn Module>], services: &[ServiceDef], codes: Codes) -> Result<(), String> {
     let mut modules: Vec<String> = all.iter().map(|m| m.name()).filter(|n| *n != core::NAME).map(str::to_string).collect();
     let services = services.iter().filter(|s| modules.iter().any(|m| m == s.owner)).map(|s| (s.name.into(), s.owner.into())).collect();
     let mut sockets = vec![];
@@ -253,7 +279,7 @@ fn run_guard(a: &Args, all: &[Box<dyn Module>], services: &[ServiceDef]) -> Resu
     }
     let optional = all.iter().filter(|m| m.demand().is_some()).map(|m| m.name().to_string()).collect();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    Guard { run_dir: a.run_dir.clone(), args, vtysh: a.socket.clone(), sockets, modules, optional, services }.run()
+    Guard { run_dir: a.run_dir.clone(), args, vtysh: a.socket.clone(), sockets, modules, optional, services, codes }.run()
 }
 
 /// It has nothing that others depend on: it asks the management for everything, and
@@ -270,7 +296,7 @@ fn run_northbound(a: &Args, env: Env) -> Result<(), String> {
         northbound::netconf::serve(l, store.clone()).map_err(e)?;
     }
     if let Some(l) = env.listener("grpc") {
-        northbound::grpc::serve(l, store, env!("CARGO_PKG_VERSION")).map_err(e)?;
+        northbound::grpc::serve(l, store, module_api::version()).map_err(e)?;
     }
     loop {
         match guard::next_signal(None) {
@@ -289,6 +315,9 @@ fn run_management(a: &Args, all: Vec<Box<dyn Module>>, env: Env) -> Result<(), S
     let opt = Options { config: a.config.clone(), state_dir: a.state_dir.clone() };
     // The start can take long, and the main process may want to stop meanwhile.
     let (tx, rx) = std::sync::mpsc::channel();
+    let run_dir = a.run_dir.clone();
+    // To be done as soon as there is a host.
+    static RELOAD: AtomicBool = AtomicBool::new(false);
     std::thread::Builder::new()
         .name("start".into())
         .spawn(move || {
@@ -301,10 +330,14 @@ fn run_management(a: &Args, all: Vec<Box<dyn Module>>, env: Env) -> Result<(), S
                 info!("ready");
                 notify("READY=1");
             }
-            let failed = r.is_err();
+            let host = r.as_ref().ok().cloned();
             let _ = tx.send(r);
-            if failed {
-                guard::kill(std::process::id() as i32, Signal::SIGTERM);
+            if RELOAD.load(Ordering::Acquire) {
+                guard::kill(std::process::id() as i32, Signal::SIGHUP);
+            }
+            match host {
+                Some(h) => upgrade::go_on(&h, &run_dir),
+                None => guard::kill(std::process::id() as i32, Signal::SIGTERM),
             }
         })
         .map_err(|e| e.to_string())?;
@@ -312,10 +345,10 @@ fn run_management(a: &Args, all: Vec<Box<dyn Module>>, env: Env) -> Result<(), S
     loop {
         match guard::next_signal(None) {
             Some(Signal::SIGHUP) => {
+                RELOAD.store(true, Ordering::Release);
                 if host.is_none() {
                     host = rx.try_recv().ok().and_then(Result::ok);
                 }
-                // Not started yet: the file is only just being read.
                 let Some(h) = &host else { continue };
                 match h.reload(0) {
                     Ok(errors) => {
@@ -333,6 +366,8 @@ fn run_management(a: &Args, all: Vec<Box<dyn Module>>, env: Env) -> Result<(), S
             _ => {}
         }
     }
+    // Who has asked for this, perhaps by `upgrade`, gets an answer.
+    server::finish(Duration::from_secs(1));
     if host.is_none() {
         host = rx.try_recv().ok().and_then(Result::ok);
     }

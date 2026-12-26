@@ -8,6 +8,17 @@ impl Server {
         self.evpn.vnis.get(&vni).map(|v| (v.vxlan, v.info.clone()))
     }
 
+    /// The segment that is asked for, if it is one.
+    fn segment(&self, w: &[&str]) -> Result<Option<Esi>, CmdError> {
+        let ["es", e] = w else { return Ok(None) };
+        if *e == "detail" {
+            return Ok(None);
+        }
+        let e = parse_esi(e).ok_or("invalid ESI")?;
+        let known = self.evpn.segments.values().any(|g| g.esi == e) || self.own.es_vteps.iter().any(|v| *v.0 == e);
+        if known { Ok(Some(e)) } else { Err("this segment does not exist".into()) }
+    }
+
     /// For each network: its segments. For each router: the segments that it has.
     fn segments_seen(&self) -> (BTreeSet<(u32, Esi, char)>, BTreeMap<IpAddr, usize>) {
         let mut evi = BTreeSet::new();
@@ -123,12 +134,13 @@ impl Server {
                 }
             }
             ["es", ..] => {
-                for g in self.evpn.segments.values() {
+                let one = self.segment(w)?;
+                for g in self.evpn.segments.values().filter(|g| one.is_none_or(|e| e == g.esi)) {
                     let df = self.own.es_df.get(&g.esi).is_none_or(|d| *d);
                     let _ = writeln!(s, "{} local {} {} preference {}{}{}", fmt_esi(&g.esi), self.net.name(g.ifindex), if g.up { "up" } else { "down" },
                         g.df_preference, if df { "" } else { " non-DF" }, if g.bypass { " bypass" } else { "" });
                 }
-                for (e, v) in self.own.es_vteps.iter() {
+                for (e, v) in self.own.es_vteps.iter().filter(|v| one.is_none_or(|e| e == *v.0)) {
                     let v: Vec<String> = v.iter().map(|a| a.to_string()).collect();
                     let _ = writeln!(s, "{} remote {}", fmt_esi(e), v.join(" "));
                 }
@@ -218,9 +230,10 @@ impl Server {
                 l.peek().ok_or("this next hop does not exist")?;
                 l.for_each(|(a, m, n)| s += &format!("Ip: {a}\n  RMAC: {}\n  Refcount: {n}\n", fmt_mac(m)));
             }
-            ["es-evi", ..] => {
+            ["es-evi", rest @ ..] => {
+                let only = if let ["vni", n, ..] = rest { one(n)? } else { None };
                 let _ = writeln!(s, "Type: L local, R remote\n{:<10}{:<32}Type", "VNI", "ESI");
-                self.segments_seen().0.iter().for_each(|(v, e, t)| {
+                self.segments_seen().0.iter().filter(|x| only.is_none_or(|n| n == x.0)).for_each(|(v, e, t)| {
                 let _ = writeln!(s, "{v:<10}{:<32}{t}", fmt_esi(e));
             });
             }
@@ -236,9 +249,9 @@ impl Server {
                 let _ = writeln!(s, "{:<40}{id:<12}{n}", a.to_string());
             });
             }
-            ["access-vlan", ..] => {
+            ["access-vlan", rest @ ..] => {
                 let _ = writeln!(s, "{:<22}{:<16}{:<9}{:<16}# Members", "VLAN", "SVI", "L2-VNI", "VXLAN-IF");
-                for (bridge, vlan, vni, dev, svi, n) in self.vlans_seen() {
+                for (bridge, vlan, vni, dev, svi, n) in self.vlans_seen().into_iter().filter(|v| wanted_vlan(rest, v)) {
                     let _ = writeln!(s, "{:<22}{svi:<16}{vni:<9}{dev:<16}{n}", format!("{bridge}.{vlan}"));
                 }
             }
@@ -246,6 +259,11 @@ impl Server {
         }
         Ok(s)
     }
+}
+
+/// Is it the bridge and VLAN that were asked for, if any?
+fn wanted_vlan(w: &[&str], v: &(String, u16, u32, String, String, usize)) -> bool {
+    !matches!(w, [bridge, vlan] if *bridge != v.0 || vlan.parse() != Ok(v.1))
 }
 
 impl Server {
@@ -331,6 +349,7 @@ impl Server {
                 by_vni(only, all, "numArpNd", "neighbors")
             }
             ["es", ..] => {
+                let one = self.segment(w)?;
                 let mut v: BTreeMap<Esi, Json> = BTreeMap::new();
                 for g in self.evpn.segments.values() {
                     let df = self.own.es_df.get(&g.esi).is_none_or(|d| *d);
@@ -342,7 +361,10 @@ impl Server {
                     let vteps = a.iter().map(ToString::to_string).collect::<Vec<_>>();
                     v.entry(*e).or_insert_with(|| json!({ "esi": fmt_esi(e) }))["vteps"] = json!(vteps);
                 }
-                Json::Array(v.into_values().collect())
+                match one {
+                    Some(e) => v.remove(&e).unwrap_or(json!({})),
+                    None => Json::Array(v.into_values().collect()),
+                }
             }
             ["vni", "detail"] | ["vni", _] => {
                 let Json::Object(all) = self.json_evpn(&["vni"])? else { return Err(CmdError::Unknown) };
@@ -388,10 +410,16 @@ impl Server {
                     }
                 }
             }
+            ["es-evi", "vni", n, ..] => {
+                let Json::Array(mut v) = self.json_evpn(&["es-evi"])? else { return Err(CmdError::Unknown) };
+                let n = vni(n)?;
+                v.retain(|x| n.is_none_or(|n| x["vni"] == json!(n)));
+                Json::Array(v)
+            }
             ["es-evi", ..] => Json::Array(self.segments_seen().0.iter().map(|(v, e, t)| json!({ "vni": *v, "esi": fmt_esi(e), "type": if *t == 'L' { "local" } else { "remote" } })).collect()),
             ["es-peer"] => Json::Array(self.segments_seen().1.iter().map(|(a, n)| json!({ "vtep": a.to_string(), "esCount": *n })).collect()),
             ["l2-nh"] => Json::Array(self.evpn.vtep_ids.iter().map(|(a, (id, n))| json!({ "vtep": a.to_string(), "nhId": *id, "esCount": *n })).collect()),
-            ["access-vlan", ..] => Json::Array(self.vlans_seen().into_iter().map(|(b, vlan, vni, dev, svi, n)| {
+            ["access-vlan", rest @ ..] => Json::Array(self.vlans_seen().into_iter().filter(|v| wanted_vlan(rest, v)).map(|(b, vlan, vni, dev, svi, n)| {
                 json!({ "bridge": b, "vlan": vlan as u32, "vni": vni, "vxlanIf": dev, "sviIf": svi, "memberCount": n })
             }).collect()),
             _ => return Err(CmdError::Unknown),

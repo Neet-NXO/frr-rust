@@ -13,26 +13,40 @@ use rib_api::MacDest::Segment;
 const HOLD: Owner = (Proto::Static, false);
 
 /// What another router of a segment of ours has heard.
+// Another process can get it as it is: see `server::handover`.
+#[derive(Serialize, Deserialize)]
 struct Synced {
     r: RemoteMac,
     /// It no longer says so.
+    #[serde(default, with = "maybe_time")]
     until: Option<Instant>,
 }
 
-#[derive(Default)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct Shared {
     synced: BTreeMap<HostKey, Synced>,
     /// The same by time, for those that have one.
+    #[serde(skip)]
     holds: BTreeSet<(Instant, HostKey)>,
     /// Announced for others.
     pub proxies: BTreeMap<HostKey, LocalMac>,
     /// Segments are held down since then, for `evpn mh startup-delay`.
+    #[serde(with = "maybe_time")]
     delay_from: Option<Instant>,
     isolated: bool,
     /// By port: tunnel device and group that the kernel switches to when it fails, and
     /// the bridge.
     backups: BTreeMap<u32, (u32, u32, u32)>,
     backup_failed: bool,
+}
+
+impl Shared {
+    /// What has not been handed over.
+    pub fn adopted(&mut self) {
+        self.holds = self.synced.iter().filter_map(|(k, s)| Some((s.until?, *k))).collect();
+    }
 }
 
 pub(super) fn segment_of(s: &BTreeMap<Esi, SegmentInfo>, port: u32) -> Option<Esi> {

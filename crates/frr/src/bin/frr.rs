@@ -36,5 +36,5 @@ fn modules(a: &Args) -> Vec<Box<dyn Module>> {
 }
 
 fn main() -> ExitCode {
-    app::main(modules, SERVICES)
+    app::main(modules, SERVICES, frr::code::CODES)
 }

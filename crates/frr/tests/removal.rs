@@ -122,6 +122,19 @@ fn parts() {
     }
 }
 
+/// `systemctl reload` with a file that says the same in another way than the program.
+#[test]
+fn written_in_another_way() {
+    let t = Test::new("another-way");
+    let text = "interface eth0\n vrrp 5\n vrrp 5 priority 150\n vrrp 5 ip 192.0.2.100\nexit\nrouter pim\n rp 1.1.1.1\nexit\n";
+    assert!(t.0.configure(&tree::numbered(text).0).errors.is_empty());
+    let all = t.lines();
+    assert!(all.iter().any(|l| l.ends_with("vrrp 5 version 3")), "{all:#?}");
+    let bad = t.0.replace(text);
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert_eq!(t.lines(), all);
+}
+
 /// Opened again only to take back what is gone already.
 #[test]
 fn a_removed_section_stays_removed() {
@@ -289,4 +302,30 @@ fn a_check_leaves_files_alone() {
     assert_eq!(std::fs::read_to_string(&old).unwrap(), "in use");
     assert!(!std::path::Path::new(&new).exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What FRR 10.7.1 writes that is easily forgotten: rare statements, those that only change
+/// something inside FRR, and its order. All is accepted, nothing is lost, and what has no
+/// effect is named.
+#[test]
+fn a_configuration_of_frr() {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/from_frr.conf");
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_frr")).args(["-C", "-f", file]).env("FRR_TEST_LACKS", "nothing").output().unwrap();
+    let said = String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned();
+    assert!(o.status.success(), "{said}");
+    assert!(said.contains("kept without effect: ") && said.contains("'zebra work-queue 20' (there is no such queue)"), "{said}");
+    assert!(!said.contains("nexthop kernel enable"), "{said}");
+    let t = Test::new("from-frr");
+    let all = module_api::config::parse(include_str!("from_frr.conf"));
+    let r = t.0.configure(&all);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    let now = t.lines();
+    let lost: Vec<String> = all.iter().map(show).filter(|l| !now.contains(l)).collect();
+    assert_eq!(lost, [""; 0], "{}", t.0.running().render());
+    // Once more, from what is written.
+    let again = Test::new("from-frr-2");
+    let (lines, _) = tree::numbered(&t.0.running().render());
+    let r = again.0.configure(&lines);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(again.0.running().render(), t.0.running().render());
 }

@@ -103,8 +103,17 @@ impl Engine {
         if self.wide {
             t.pop();
         }
+        // More about each path than we would show otherwise: there is no more.
+        if let Some(i) = t.windows(2).position(|w| matches!(w, ["detail" | "detail-routes", "internal"])) {
+            t.remove(i + 1);
+        }
         // `json`, `json detail` or `json brief`
         let mut js = false;
+        self.up = None;
+        if let [.., "json", "brief", s @ ("established" | "failed")] = t[..] {
+            self.up = Some(s == "established");
+            t.pop();
+        }
         if let [.., "json"] | [.., "json", "detail" | "brief"] = t[..] {
             js = true;
             let full = t.last() == Some(&"detail");
@@ -299,9 +308,11 @@ impl Engine {
                 // A summary has a part for every family anyway.
                 every = rest.first() != Some(&"summary") || fam.is_some();
                 r = rest;
+            } else if fam == Some(Family::Evpn) && !matches!(rest, [] | ["tags" | "overlay"]) {
+                r = rest;
             }
         }
-        if insts.len() == 1 && fams.len() == 1 && !every {
+        if insts.len() == 1 && !every {
             return self.show_one(insts[0], fam, r, js, cur);
         }
         // One after the other. The parts of a large table are parts of all this.
@@ -340,7 +351,16 @@ impl Engine {
                 let _ = writeln!(o, "\nFor address family: {}", super::show_peer::title(f.unwrap_or(Family::V4Unicast)));
             }
         }
-        o += &self.show_one(i, f, r, js, cur);
+        let part = self.show_one(i, f, r, js, cur);
+        o += match js && part.starts_with("% ") {
+            // It is wrong for all of them, so this is all there is to say.
+            true if stage == 0 => {
+                *cur = None;
+                return part;
+            }
+            true => "{}",
+            false => &part,
+        };
         match cur {
             Some(c) => c.stage = (stage, false),
             None => {
@@ -404,22 +424,27 @@ impl Engine {
                 match rest {
                     [] => self.show_neighbors(inst, fam, Some(p), false, js),
                     ["graceful-restart"] => self.show_neighbors(inst, fam, Some(p), true, js),
-                    ["prefix-counts"] => self.show_counts(inst, f, p, js),
+                    ["prefix-counts"] | ["prefix-counts", "detail"] => self.show_counts(inst, f, p, js),
                     ["dampening", "parameters"] => self.show_damp_conf(inst, &[f], Some(p), js),
-                    ["flap-statistics"] => self.show_flaps(inst, f, false, Some(p), js),
-                    ["dampened-routes"] => self.show_flaps(inst, f, true, Some(p), js),
+                    ["flap-statistics"] | ["flap-statistics", "detail"] => self.show_flaps(inst, f, false, Some(p), js),
+                    ["dampened-routes"] | ["dampened-routes", "detail"] => self.show_flaps(inst, f, true, Some(p), js),
                     ["received", "prefix-filter"] => self.show_prefix_filter(f, p, js),
-                    ["routes"] => table(Style::Short, &|_, _, x| x.peer == p, cur),
+                    ["routes", d @ ..] if matches!(d, [] | ["detail"]) => {
+                        table(if d.is_empty() { Style::Short } else { Style::Detail }, &|_, _, x| x.peer == p, cur)
+                    }
                     ["bestpath-routes", d @ ..] if matches!(d, [] | ["detail"]) => {
-                        let Some(tab) = self.insts[inst].tabs[f.table() as usize].as_ref() else { return String::new() };
+                        let tab = self.insts[inst].tabs[f.table() as usize].as_ref();
                         let style = if d.is_empty() { Style::Short } else { Style::Detail };
-                        table(style, &|_, d, x| x.peer == p && tab.t.best(d) == Some(x), cur)
+                        table(style, &|_, d, x| x.peer == p && tab.is_some_and(|t| t.t.best(d) == Some(x)), cur)
                     }
                     [what @ ("advertised-routes" | "received-routes" | "filtered-routes"), opt @ ..] => {
-                        let (map, prefix) = match opt {
-                            [] | ["detail"] => (None, None),
-                            ["route-map", m] | ["route-map", m, "detail"] => (Some(*m), None),
-                            [x] | [x, "detail"] => (None, Some(*x)),
+                        let (map, opt) = match opt {
+                            ["route-map", m, o @ ..] => (Some(*m), o),
+                            o => (None, o),
+                        };
+                        let prefix = match opt {
+                            [] | ["detail"] => None,
+                            [x] | [x, "detail"] => Some(*x),
                             _ => return UNKNOWN.into(),
                         };
                         let prefix = match prefix.map(|p| p.parse::<Prefix>()) {
@@ -491,8 +516,8 @@ impl Engine {
                 Err(e) => format!("% {e}\n"),
             },
             ["route", n] | [n] if f == Family::LinkState && n.starts_with('[') => self.ls_route(inst, n, js),
-            [p, only @ ..] if evpn && p.contains(['.', '/', '[']) && matches!(only, [] | ["bestpath" | "multipath"]) => {
-                self.show_route(inst, Family::Evpn, p, js, only.first().unwrap_or(&""), None)
+            [p, only @ ..] if evpn && p.contains(['.', '/', '[', ':']) && matches!(only, [] | ["internal"] | ["bestpath" | "multipath"] | ["internal", "bestpath" | "multipath"]) => {
+                self.show_route(inst, Family::Evpn, p, js, only.last().filter(|w| **w != "internal").unwrap_or(&""), None)
             }
             [w @ ("cidr-only" | "community" | "large-community" | "self-originate" | "prefix-list" | "access-list" | "filter-list" | "community-list" | "large-community-list" | "alias" | "route-map" | "rpki"), rest @ ..] => {
                 let words: Vec<&str> = [w].into_iter().chain(rest).copied().collect();
@@ -503,7 +528,7 @@ impl Engine {
             }
             _ if evpn => self.show_evpn(inst, r, js, cur),
             [p, "internal"] | [p] => self.show_route(inst, f, p, js, "", rd),
-            [p, only @ ("bestpath" | "multipath")] | [p, "rpki", only @ ("valid" | "invalid" | "notfound")] => self.show_route(inst, f, p, js, only, rd),
+            [p, only @ ("bestpath" | "multipath")] | [p, "internal", only @ ("bestpath" | "multipath")] | [p, "rpki", only @ ("valid" | "invalid" | "notfound")] => self.show_route(inst, f, p, js, only, rd),
             _ => UNKNOWN.into(),
         }
     }
@@ -518,6 +543,8 @@ impl Engine {
     pub fn state_name(p: &Peer) -> &'static str {
         if p.sess.is_some() {
             "Established"
+        } else if p.conf.shutdown.as_deref() == Some(crate::config::NO_AS) {
+            "Idle"
         } else if p.conf.shutdown.is_some() {
             "Idle (Admin)"
         } else if p.held.is_some() {

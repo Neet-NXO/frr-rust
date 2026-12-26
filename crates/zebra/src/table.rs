@@ -140,11 +140,20 @@ impl Default for PrefixTable {
 
 impl PrefixTable {
     pub fn new() -> PrefixTable {
+        PrefixTable::seeded(Seeded::default().0)
+    }
+
+    /// Like another one, with its [seed](Self::seed): to fill it in the order of that one is
+    /// much faster, because neighbors are in the cache.
+    pub fn seeded(seed: u64) -> PrefixTable {
         PrefixTable {
-            v4: (0..=32).map(|_| FastMap::default()).collect(),
-            v6: (0..=64).map(|_| FastMap::default()).collect(),
-            v6l: (65..=128).map(|_| FastMap::default()).collect(),
+            v4: (0..=32).map(|_| FastMap::with_hasher(Seeded(seed))).collect(),
+            v6: (0..=64).map(|_| FastMap::with_hasher(Seeded(seed))).collect(),
+            v6l: (65..=128).map(|_| FastMap::with_hasher(Seeded(seed))).collect(),
         }
+    }
+    pub fn seed(&self) -> u64 {
+        self.v4[0].hasher().0
     }
 
     pub fn get(&self, p: &Prefix) -> Option<u32> {
@@ -242,6 +251,26 @@ impl PrefixTable {
         let v4 = self.v4.iter().map(|m| m.len()).sum();
         let v6 = self.v6.iter().map(|m| m.len()).sum::<usize>() + self.v6l.iter().map(|m| m.len()).sum::<usize>();
         (v4, v6)
+    }
+
+    /// The number of prefixes by family (true: IPv6) and length, where there are any.
+    pub fn sizes(&self) -> Vec<(bool, u8, usize)> {
+        let v4 = self.v4.iter().map(|m| m.len()).zip(0..).map(|(n, l)| (false, l, n));
+        let v6 = self.v6.iter().map(|m| m.len()).chain(self.v6l.iter().map(|m| m.len())).zip(0..).map(|(n, l)| (true, l, n));
+        v4.chain(v6).filter(|s| s.2 != 0).collect()
+    }
+
+    /// Make room for so many.
+    pub fn reserve(&mut self, sizes: &[(bool, u8, usize)]) {
+        for (v6, l, n) in sizes {
+            // A wrong number only costs memory, so not too much of that.
+            let (l, n) = (*l as usize, (*n).min(1 << 24));
+            match v6 {
+                false => self.v4.get_mut(l).into_iter().for_each(|m| m.reserve(n)),
+                true if l <= 64 => self.v6[l].reserve(n),
+                true => self.v6l.get_mut(l - 65).into_iter().for_each(|m| m.reserve(n)),
+            }
+        }
     }
 
     /// Bytes held by the hash tables.

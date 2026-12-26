@@ -6,7 +6,7 @@ use crate::wire::pim::Hello;
 /// Protects against an attacker who makes up neighbors.
 const MAX_NEIGHBORS: usize = 4096;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Neighbor {
     pub hello: Hello,
     pub since: Ms,
@@ -204,7 +204,11 @@ impl Engine {
         let d = self.lan_delay(v);
         d.0 + d.1
     }
+    /// When to object, or 0 if what we have just read could have waited for us.
     pub(super) fn t_override(&mut self, v: u8) -> Ms {
+        if self.hold {
+            return 0;
+        }
         let o = self.lan_delay(v).1;
         self.random(o + 1)
     }

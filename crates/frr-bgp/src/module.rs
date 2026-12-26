@@ -50,6 +50,10 @@ struct State {
     /// Runs while there is a `router bgp`.
     bgp: Option<(Bgp, [Subscription; 2])>,
     stopped: bool,
+    /// Another process still works.
+    waits: bool,
+    /// It has no BGP that runs.
+    idle: bool,
 }
 
 impl Module for BgpModule {
@@ -68,11 +72,15 @@ impl Module for BgpModule {
                     let _ = c.spawn("bgp-start", move || me.rib_there());
                 }
             });
-            Running { ctx, mib: Arc::default(), _rib: rib, state: Mutex::default() }
+            let state = Mutex::new(State { waits: ctx.takes_over(), ..Default::default() });
+            Running { ctx, mib: Arc::default(), _rib: rib, state }
         }))
     }
     fn survives_rib(&self) -> bool {
         true
+    }
+    fn handover_format(&self) -> u32 {
+        1
     }
     fn demand(&self) -> Option<Demand> {
         Some(Demand { need, word: None })
@@ -90,7 +98,7 @@ fn ours(l: &ConfigLine) -> bool {
             l.words().1[..],
             ["router", "bgp", ..]
                 | ["hostname" | "domainname", _]
-                | ["frr", "defaults", _]
+                | ["frr", "defaults" | "version", _, ..]
                 | ["rpki"]
                 | ["debug", "bgp" | "rpki", ..]
                 | ["dump", "bgp", ..]
@@ -129,7 +137,7 @@ fn answers(line: &str) -> bool {
 /// Statements that the host keeps itself.
 fn shared(line: &str) -> bool {
     let l = line.strip_prefix("no ").unwrap_or(line);
-    ["hostname ", "domainname ", "frr defaults ", "ip prefix-list ", "ipv6 prefix-list ", "access-list ", "ip access-list ", "ipv6 access-list "].iter().any(|p| l.starts_with(p))
+    ["hostname ", "domainname ", "frr defaults ", "frr version ", "ip prefix-list ", "ipv6 prefix-list ", "access-list ", "ip access-list ", "ipv6 access-list "].iter().any(|p| l.starts_with(p))
 }
 
 fn set(t: &mut Tree, l: &ConfigLine) -> Result<(), String> {
@@ -150,11 +158,16 @@ fn problem(e: String, l: &ConfigLine) -> CmdError {
 fn apply(t: &mut Tree, lines: &[(usize, &ConfigLine)], out: &mut [Result<(), CmdError>]) {
     let mut new = t.clone();
     let mut bad = None;
-    for (_, l) in lines {
-        if let Err(e) = set(&mut new, l) {
-            bad = Some(if e == NOTHING { nothing(t, l) } else { problem(e, l) });
-            break;
+    let mut good = Vec::with_capacity(lines.len());
+    for (i, l) in lines {
+        match set(&mut new, l) {
+            Ok(()) => good.push((*i, *l)),
+            Err(e) => out[*i] = Err(if e == NOTHING { nothing(t, l) } else { problem(e, l) }),
         }
+    }
+    if good.len() < lines.len() {
+        // These do not matter to the rest.
+        return if good.is_empty() { () } else { apply(t, &good, out) };
     }
     if bad.is_none() {
         let gone = new.settle();
@@ -198,14 +211,14 @@ impl Running {
 
     fn rib_there(&self) {
         let mut st = self.lock();
-        if st.bgp.is_none() {
+        if st.bgp.is_none() && !st.waits {
             if let Err(e) = self.update(&mut st) {
                 error!("{e}");
             }
         }
     }
 
-    fn launch(&self) -> Result<(Bgp, [Subscription; 2]), String> {
+    fn launch(&self, takes_over: bool) -> Result<(Bgp, [Subscription; 2]), String> {
         let (c, d, e, t) = (self.ctx.clone(), self.ctx.clone(), self.ctx.clone(), self.ctx.clone());
         let spawn: Spawn = Arc::new(move |name, f| c.spawn(name, f));
         let Some(rib) = self.ctx.services().get::<dyn RibService>() else {
@@ -218,6 +231,7 @@ impl Running {
             on_thread_start: Arc::new(move || e.enter()),
             wait_for_rules: true,
             kept_forwarding: self.ctx.kept_forwarding(),
+            takes_over,
             ..Default::default()
         })?;
         self.mib.set(Some(bgp.mib()));
@@ -244,8 +258,11 @@ impl Running {
             });
         }
         let (conf, _) = st.tree.compile()?;
+        if st.waits {
+            return Ok(());
+        }
         if st.bgp.is_none() {
-            st.bgp = Some(self.launch()?);
+            st.bgp = Some(self.launch(false)?);
         }
         st.bgp.as_ref().expect("running").0.apply(conf)
     }
@@ -291,6 +308,68 @@ impl Instance for Running {
             return Err("BGP is not configured".into());
         };
         c.run(line, out).map_err(|e| if e == "Unknown command" { CmdError::Unknown } else { CmdError::Failed(e) })
+    }
+
+    /// Get ready while another process still works.
+    fn loaded(&self, all: bool) {
+        let mut st = self.lock();
+        if all && st.waits && st.bgp.is_none() && st.tree.active() {
+            // If the RIB is not there yet, `adopt` tries again.
+            st.bgp = self.launch(true).ok();
+        }
+    }
+
+    fn export(&self, to: &mut handover::Out) -> Result<(), String> {
+        match &self.lock().bgp {
+            Some((b, _)) => b.export(to),
+            // No records at all.
+            None => Ok(()),
+        }
+    }
+
+    fn resume(&self) {
+        if let Some((b, _)) = &self.lock().bgp {
+            b.resume();
+        }
+    }
+
+    fn release(&self) {
+        let mut st = self.lock();
+        st.stopped = true;
+        if let Some((b, w)) = st.bgp.take() {
+            drop(w);
+            b.release();
+            // Nobody waits until it has cleared up.
+            std::mem::forget(b);
+        }
+    }
+
+    fn adopt(&self, from: &mut handover::In) -> Result<(), String> {
+        let mut st = self.lock();
+        st.idle = from.is_empty().map_err(|e| e.to_string())?;
+        if st.idle {
+            return Ok(());
+        }
+        let (conf, _) = st.tree.compile()?;
+        if st.bgp.is_none() {
+            st.bgp = Some(self.launch(true)?);
+        }
+        st.bgp.as_ref().expect("running").0.adopt(Some(conf), from)
+    }
+
+    fn go(&self) {
+        let mut st = self.lock();
+        st.waits = false;
+        if !std::mem::take(&mut st.idle) {
+            if let Some((b, _)) = &st.bgp {
+                return b.go();
+            }
+        }
+        // As at any other start.
+        drop(st.bgp.take());
+        if let Err(e) = self.update(&mut st) {
+            error!("{e}");
+        }
     }
 
     fn mib(&self) -> Option<Arc<dyn snmp::Mib>> {

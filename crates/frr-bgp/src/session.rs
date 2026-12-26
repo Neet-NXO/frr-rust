@@ -4,7 +4,7 @@
 
 use crate::debug::{self, dbg_peer};
 use crate::config::PeerConf;
-use crate::engine::{Ctl, Down, Event, OrfOp, Out, Outbox, SessionConf, Stats, HIGH_WATER};
+use crate::engine::{Ctl, Down, Event, OrfOp, Out, Outbox, Resting, SessionConf, Stats, Step, Told, HIGH_WATER, REPLACED};
 use crate::policy::PrefixRule;
 use crate::scope;
 use crate::wire::attr::ParseCtx;
@@ -17,18 +17,21 @@ use module_api::kernel::vrfs_are_new;
 use socket2::{Domain, Socket, Type};
 use sys::{setopt, Addr};
 use zerocopy::{Immutable, IntoBytes};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
 
 /// Session states for display, stored in `Stats::state`.
 pub const STATES: [&str; 6] = ["Idle", "Connect", "Active", "OpenSent", "OpenConfirm", "Established"];
@@ -40,6 +43,7 @@ enum Cmd {
     Conf(Box<(PeerConf, SessionConf)>),
     Incoming(TcpStream),
     Stop(Notification),
+    Step(Step),
 }
 
 struct Entry {
@@ -58,12 +62,37 @@ struct Accepted {
 }
 
 /// Listening sockets of one VRF.
+#[derive(Default)]
 struct Listener {
     fds: Vec<Arc<TcpListener>>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    tasks: JoinSet<()>,
 }
 
 impl Listener {
+    fn add(&mut self, vrf: &Option<String>, s: TcpListener) {
+        if let Ok(a) = s.local_addr() {
+            LISTENING.lock().unwrap_or_else(|e| e.into_inner()).push((vrf.clone(), s.as_raw_fd(), a));
+        }
+        self.fds.push(Arc::new(s));
+    }
+
+    /// Until `tasks` are ended. Then connections wait in the kernel.
+    fn accept(&mut self, vrf: &Option<String>, tx: &mpsc::UnboundedSender<Accepted>) {
+        for s in self.fds.iter().filter(|_| self.tasks.len() < self.fds.len()).cloned().collect::<Vec<_>>() {
+            let (tx, vrf) = (tx.clone(), vrf.clone());
+            self.tasks.spawn(async move {
+                loop {
+                    match s.accept().await {
+                        Ok((c, from)) => {
+                            let _ = tx.send(Accepted { vrf: vrf.clone(), from, s: c, asked: false });
+                        }
+                        Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                    }
+                }
+            });
+        }
+    }
+
     fn set_key(&self, addr: IpAddr, key: Option<&str>) {
         for fd in &self.fds {
             // An IPv4 key does not fit the IPv6 socket and the other way round.
@@ -78,9 +107,6 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        for t in &self.tasks {
-            t.abort();
-        }
         let fds: Vec<i32> = self.fds.iter().map(|s| s.as_raw_fd()).collect();
         LISTENING.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| !fds.contains(&l.1));
     }
@@ -111,9 +137,11 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
     let mut peers: HashMap<u16, Entry> = HashMap::new();
     let mut listeners: HashMap<Option<String>, Listener> = HashMap::new();
     let mut default = false;
-    let mut rpki: HashMap<Option<String>, tokio::task::JoinSet<()>> = HashMap::new();
-    let mut bmp: HashMap<u32, tokio::task::JoinSet<()>> = HashMap::new();
-    let mut tasks = tokio::task::JoinSet::new();
+    let mut rpki: HashMap<Option<String>, JoinSet<()>> = HashMap::new();
+    let mut bmp: HashMap<u32, JoinSet<()>> = HashMap::new();
+    let mut tasks = JoinSet::new();
+    // Perhaps another process goes on: no new connections.
+    let mut calm = false;
     let (acc_tx, mut acc_rx) = mpsc::unbounded_channel::<Accepted>();
     loop {
         tokio::select! {
@@ -130,19 +158,60 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                     }
                     let (tx, rx) = mpsc::unbounded_channel();
                     peers.insert(peer, Entry { peer, vrf: sess.vrf.clone(), addr: conf.addr, password: conf.password.clone(), tx });
-                    let p = Task { peer, conf: *conf, sess: *sess, stats, engine: engine.clone(), other_as: AtomicBool::new(false), next: Default::default() };
-                    tasks.spawn(p.run(rx));
+                    let p = Task { peer, conf: *conf, sess: *sess, stats, engine: engine.clone(), other_as: false.into(), next: Default::default(), calm: calm.into(), back: acc_tx.clone() };
+                    tasks.spawn(p.run(rx, None));
+                }
+                Some(Ctl::Adopt(l)) => {
+                    EPOCH.fetch_max(l.epoch.saturating_add(1), Relaxed);
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    peers.insert(l.peer, Entry { peer: l.peer, vrf: l.sess.vrf.clone(), addr: l.conf.addr, password: l.conf.password.clone(), tx });
+                    let other_as = l.sess.dual_as.is_some() && l.neg.local_as != l.sess.local_as;
+                    let p = Task { peer: l.peer, conf: l.conf, sess: l.sess, stats: l.stats, engine: engine.clone(), other_as: other_as.into(), next: Default::default(), calm: calm.into(), back: acc_tx.clone() };
+                    let u = Up { epoch: l.epoch, neg: l.neg, fd: l.fd, families: l.families, out: l.out, queued: l.queued, before: Some((l.read, l.slow, l.at, l.more)) };
+                    tasks.spawn(p.run(rx, Some(Box::new(u))));
+                }
+                Some(Ctl::Listeners { all, default: d }) => {
+                    default = d;
+                    for (vrf, fd) in all {
+                        match TcpListener::from_std(fd.into()) {
+                            Ok(s) => listeners.entry(vrf.clone()).or_default().add(&vrf, s),
+                            Err(e) => module_api::error!("cannot listen on port {}: {e}", opt.port),
+                        }
+                    }
+                    listeners.iter_mut().for_each(|(v, l)| l.accept(v, &acc_tx));
+                }
+                Some(Ctl::Rest(step)) => {
+                    calm = !matches!(step, Step::Resume);
+                    match &step {
+                        Step::Calm(_) => for l in listeners.values_mut() {
+                            l.tasks.shutdown().await;
+                        }
+                        Step::Tell(to) => for (v, l) in &listeners {
+                            for s in &l.fds {
+                                let _ = to.send(s.as_fd().try_clone_to_owned().map(|fd| Told::Listener(v.clone(), fd)));
+                            }
+                        }
+                        Step::Resume => listeners.iter_mut().for_each(|(v, l)| l.accept(v, &acc_tx)),
+                        // The other process wants these ports.
+                        Step::Release(_) => {
+                            for set in rpki.values_mut().chain(bmp.values_mut()).chain(listeners.values_mut().map(|l| &mut l.tasks)) {
+                                set.shutdown().await;
+                            }
+                            (rpki, bmp, listeners) = Default::default();
+                        }
+                        Step::Park(_) => {}
+                    }
+                    for e in peers.values() {
+                        let _ = e.tx.send(Cmd::Step(step.clone()));
+                    }
                 }
                 Some(Ctl::Listen { vrf, on }) => {
-                    if vrf.is_none() {
-                        if on && !default {
-                            listeners.remove(&None);
-                        }
-                        default = on;
-                    }
                     // A VRF device can come back under a new index.
-                    if !on || vrf.is_some() {
-                        listeners.remove(&vrf);
+                    if !on || vrf.is_some() || !default {
+                        close_all(listeners.remove(&vrf)).await;
+                    }
+                    if vrf.is_none() {
+                        default = on;
                     }
                     if on && opt.port != 0 && !listeners.contains_key(&vrf) {
                         match listen(&vrf, &opt, &acc_tx) {
@@ -159,7 +228,7 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                         // See `beside`.
                         let vrfs = listeners.keys().any(Option::is_some);
                         if !default && !vrfs {
-                            listeners.remove(&None);
+                            close_all(listeners.remove(&None)).await;
                         } else if let (false, std::collections::hash_map::Entry::Vacant(v)) = (default, listeners.entry(None)) {
                             let six = Options { listen: opt.listen.iter().copied().filter(IpAddr::is_ipv6).collect(), ..opt.clone() };
                             if let (false, Ok(l)) = (six.listen.is_empty() || opt.port == 0, listen(&None, &six, &acc_tx)) {
@@ -171,20 +240,20 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                         }
                     }
                 }
-                Some(Ctl::Rpki { run, conf }) => {
+                Some(Ctl::Rpki { run, conf, before }) => {
                     // Dropping the old set ends its tasks.
-                    let mut set = tokio::task::JoinSet::new();
+                    let mut set = JoinSet::new();
                     for server in 0..conf.caches.len() {
                         let (tx, vrf) = (engine.clone(), conf.vrf.clone());
                         let emit = move |what| tx.send(Event::Rpki(crate::rpki::Update { vrf: vrf.clone(), run, server, what })).is_ok();
-                        set.spawn(crate::rpki::client(conf.clone(), server, emit));
+                        set.spawn(crate::rpki::client(conf.clone(), server, before.get(server).copied().flatten(), emit));
                     }
                     rpki.insert(conf.vrf, set);
                 }
                 Some(Ctl::Bmp { run, conf }) => {
                     bmp.remove(&run);
                     if let Some((t, status)) = conf {
-                        let mut set = tokio::task::JoinSet::new();
+                        let mut set = JoinSet::new();
                         set.spawn(crate::bmp::run(run, t, status, engine.clone()));
                         bmp.insert(run, set);
                     }
@@ -204,7 +273,7 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                 }
             },
             Some(_) = tasks.join_next() => {}
-            Some(a) = acc_rx.recv() => {
+            Some(a) = acc_rx.recv(), if !calm => {
                 let ip = scope::from_socket(a.from);
                 let also = |e: &&Entry| e.addr == ip && beside(&e.vrf, ip);
                 match peers.values().find(|e| e.addr == ip && e.vrf == a.vrf).or_else(|| peers.values().find(also)) {
@@ -240,8 +309,15 @@ fn beside(vrf: &Option<String>, addr: IpAddr) -> bool {
     vrf.is_some() && scope::is_link_local(addr) && vrfs_are_new()
 }
 
+/// Its tasks have the sockets too, and before they have ended nobody else can listen there.
+async fn close_all(l: Option<Listener>) {
+    if let Some(mut l) = l {
+        l.tasks.shutdown().await;
+    }
+}
+
 fn listen(vrf: &Option<String>, opt: &Options, tx: &mpsc::UnboundedSender<Accepted>) -> io::Result<Listener> {
-    let mut l = Listener { fds: vec![], tasks: vec![] };
+    let mut l = Listener::default();
     let mut err = None;
     for a in &opt.listen {
         let r = (|| {
@@ -265,27 +341,11 @@ fn listen(vrf: &Option<String>, opt: &Options, tx: &mpsc::UnboundedSender<Accept
             TcpListener::from_std(s.into())
         })();
         match r {
-            Ok(s) => {
-                if let Ok(a) = s.local_addr() {
-                    LISTENING.lock().unwrap_or_else(|e| e.into_inner()).push((vrf.clone(), s.as_raw_fd(), a));
-                }
-                let s = Arc::new(s);
-                l.fds.push(s.clone());
-                let (tx, vrf) = (tx.clone(), vrf.clone());
-                l.tasks.push(tokio::spawn(async move {
-                    loop {
-                        match s.accept().await {
-                            Ok((c, from)) => {
-                                let _ = tx.send(Accepted { vrf: vrf.clone(), from, s: c, asked: false });
-                            }
-                            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-                        }
-                    }
-                }));
-            }
+            Ok(s) => l.add(vrf, s),
             Err(e) => err = Some(e),
         }
     }
+    l.accept(vrf, tx);
     match (l.fds.is_empty(), err) {
         (true, Some(e)) => Err(e),
         _ => Ok(l),
@@ -324,6 +384,10 @@ struct Task {
     other_as: AtomicBool,
     /// Changed configuration for the next session.
     next: Mutex<Option<Box<(PeerConf, SessionConf)>>>,
+    /// Set up no connections for now.
+    calm: AtomicBool,
+    /// For connections that are not ours after all.
+    back: mpsc::UnboundedSender<Accepted>,
 }
 
 /// A connection whose OPENs have been exchanged.
@@ -335,9 +399,30 @@ struct Half {
     confirmed: bool,
 }
 
+/// A session that is up.
+struct Up {
+    epoch: u32,
+    neg: Negotiated,
+    fd: OwnedFd,
+    families: Arc<Mutex<Vec<Family>>>,
+    out: mpsc::UnboundedReceiver<Out>,
+    queued: Arc<AtomicUsize>,
+    /// Another process had it: see `read`, `slow`, `at` and `more` of [`Resting`].
+    before: Option<(Vec<u8>, u32, usize, Option<OwnedFd>)>,
+}
+
+/// What becomes of the task that reads or writes.
+enum Ended<T> {
+    Down(Down),
+    /// Can be started again.
+    Parked(Box<T>),
+}
+
 enum End {
     Stopped,
     Down,
+    /// The neighbour has connected again already.
+    Again(TcpStream),
     Replaced(Half),
 }
 
@@ -395,7 +480,7 @@ pub fn open_message(c: &PeerConf, sess: &SessionConf) -> Open {
         orf,
         link_local: c.cap_link_local,
         dynamic: c.cap_dynamic,
-        version: c.cap_version.map(|old| (concat!("frr-rust/", env!("CARGO_PKG_VERSION")).to_string(), old)),
+        version: c.cap_version.map(|old| (format!("frr-rust/{}", module_api::version()), old)),
         paths_limit: families.iter().map(|f| (*f, c.af[*f as usize].as_ref().map_or(0, |a| a.addpath_limit))).collect(),
         ext_params: c.ext_opt_params,
         bare: c.dont_negotiate,
@@ -424,22 +509,30 @@ impl Task {
         *self.next.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
     }
 
-    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>, mut up: Option<Box<Up>>) {
         let mut pending: Option<Half> = None;
-        let mut first = true;
+        let mut again: Option<TcpStream> = None;
+        let mut first = up.is_none();
         loop {
             if let Some(c) = self.next.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
                 (self.conf, self.sess) = *c;
             }
-            let h = match self.establish(&mut rx, pending.take(), first).await {
-                Some(h) => h,
-                None if self.next.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() => continue,
-                None => break,
+            let end = match up.take() {
+                Some(u) => self.up(*u, &mut rx).await,
+                None => {
+                    let h = match self.establish(&mut rx, pending.take(), again.take(), first).await {
+                        Some(h) => h,
+                        None if self.next.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() => continue,
+                        None => break,
+                    };
+                    first = false;
+                    self.established(h, &mut rx).await
+                }
             };
-            first = false;
-            match self.established(h, &mut rx).await {
+            match end {
                 End::Stopped => break,
                 End::Down => {}
+                End::Again(s) => again = Some(s),
                 End::Replaced(s) => pending = Some(s),
             }
             self.state(0);
@@ -448,7 +541,7 @@ impl Task {
     }
 
     /// Get to the point where KEEPALIVEs have been exchanged. `None` = stop.
-    async fn establish(&self, rx: &mut mpsc::UnboundedReceiver<Cmd>, first_in: Option<Half>, now: bool) -> Option<Half> {
+    async fn establish(&self, rx: &mut mpsc::UnboundedReceiver<Cmd>, first_in: Option<Half>, again: Option<TcpStream>, now: bool) -> Option<Half> {
         let connected = AtomicBool::new(false);
         if let Some(h) = first_in {
             if h.confirmed {
@@ -461,7 +554,7 @@ impl Task {
                 Err(false) => {}
             }
         }
-        let mut inc: Option<Fut> = None;
+        let mut inc: Option<Fut> = again.map(|s| Box::pin(self.handshake(s, false)) as Fut);
         let mut out: Option<Fut> = None;
         // The connection that lost collision detection, kept until the other
         // one is usable.
@@ -481,6 +574,21 @@ impl Task {
                         self.set_next(c);
                         return None;
                     }
+                    Some(Cmd::Step(Step::Release(_))) => {
+                        *self.next.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        return None;
+                    }
+                    Some(Cmd::Step(s)) => {
+                        let calm = !matches!(s, Step::Resume);
+                        if calm {
+                            (inc, out, spare) = (None, None, None);
+                            self.state(0);
+                        } else if self.calm.load(Relaxed) {
+                            timer.as_mut().reset(tokio::time::Instant::now());
+                        }
+                        self.calm.store(calm, Relaxed);
+                        continue;
+                    }
                     Some(Cmd::Incoming(s)) => {
                         inc = Some(Box::pin(self.handshake(s, false)));
                         continue;
@@ -495,7 +603,7 @@ impl Task {
                     inc = None;
                     r
                 }
-                _ = &mut timer => {
+                _ = &mut timer, if !self.calm.load(Relaxed) => {
                     timer.as_mut().reset(tokio::time::Instant::now() + retry);
                     if let Some(h) = spare.take() {
                         Ok(h)
@@ -558,22 +666,43 @@ impl Task {
         }
         self.stats.sent(wire::MSG_KEEPALIVE, 1);
         let limit = Duration::from_secs(if h.neg.hold == 0 { 240 } else { h.neg.hold as u64 });
-        let r = loop {
-            tokio::select! {
-                m = tokio::time::timeout(limit, read_msg(&mut h.s, wire::MAX_MSG)) => break m,
-                c = rx.recv() => match c {
-                    Some(Cmd::Incoming(s)) => drop(s),
-                    Some(Cmd::Conf(c)) => {
-                        self.set_next(c);
-                        close(h.s, Notification::cease(6, "")).await;
-                        return Err(true);
-                    }
-                    Some(Cmd::Stop(n)) => {
-                        close(h.s, n).await;
-                        return Err(true);
-                    }
-                    None => return Err(true),
-                },
+        // `Err`: what to say at the end.
+        let r = {
+            let answer = tokio::time::timeout(limit, read_msg(&mut h.s, wire::MAX_MSG));
+            tokio::pin!(answer);
+            let mut _done = None;
+            loop {
+                tokio::select! {
+                    m = &mut answer => break Ok(m),
+                    c = rx.recv() => match c {
+                        Some(Cmd::Incoming(s)) => drop(s),
+                        Some(Cmd::Step(s)) => {
+                            self.calm.store(!matches!(s, Step::Resume), Relaxed);
+                            match s {
+                                // For the neighbour the session is up, or will be in a moment.
+                                Step::Calm(d) => _done = Some(d),
+                                Step::Park(_) => return Err(false),
+                                Step::Release(_) => break Err(None),
+                                Step::Tell(_) | Step::Resume => {}
+                            }
+                        }
+                        Some(Cmd::Conf(c)) => {
+                            self.set_next(c);
+                            break Err(Some(Notification::cease(6, "")));
+                        }
+                        Some(Cmd::Stop(n)) => break Err(Some(n)),
+                        None => break Err(None),
+                    },
+                }
+            }
+        };
+        let r = match r {
+            Ok(m) => m,
+            Err(n) => {
+                if let Some(n) = n {
+                    close(h.s, n).await;
+                }
+                return Err(true);
             }
         };
         match r {
@@ -692,6 +821,7 @@ impl Task {
         }
         if self.conf.delay_open > 0 {
             // Let the neighbour speak first if it wants to.
+            self.state(1);
             let _ = tokio::time::timeout(Duration::from_secs(self.conf.delay_open as u64), s.readable()).await;
         }
         let sent = mine.encode();
@@ -786,13 +916,39 @@ impl Task {
     async fn established(&self, h: Half, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> End {
         let epoch = EPOCH.fetch_add(1, Relaxed);
         let (Ok(local), Ok(remote)) = (h.s.local_addr(), h.s.peer_addr()) else { return End::Down };
-        let hold = h.neg.hold;
-        let (tx, out_rx) = mpsc::unbounded_channel();
+        let Ok(fd) = h.s.into_std().map(OwnedFd::from) else { return End::Down };
+        let (tx, out) = mpsc::unbounded_channel();
         let queued = Arc::new(AtomicUsize::new(0));
-        let neg = h.neg;
-        let (restartable, dynamic) = (neg.gr.is_some(), neg.dynamic);
         self.state(5);
         module_api::info!("{}: established", self.name());
+        let families = Arc::new(Mutex::new(h.neg.families.clone()));
+        let ev = Event::Established {
+            peer: self.peer,
+            epoch,
+            neg: Box::new(h.neg.clone()),
+            local,
+            remote,
+            out: Outbox { tx, queued: queued.clone(), families: families.clone() },
+        };
+        if self.engine.send(ev).is_err() {
+            return End::Stopped;
+        }
+        self.up(Up { epoch, neg: h.neg, fd, families, out, queued, before: None }, rx).await
+    }
+
+    /// Read and write until a session ends.
+    async fn up(&self, u: Up, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> End {
+        let Up { epoch, neg, fd, families, out, queued, before } = u;
+        let down = |why: Down| {
+            module_api::info!("{}: down: {why:?}", self.name());
+            let _ = self.engine.send(Event::Down { peer: self.peer, epoch, why });
+        };
+        let Ok(s) = TcpStream::from_std(fd.into()) else {
+            down(Down::Lost("connection failed"));
+            return End::Down;
+        };
+        let (hold, restartable, greet) = (neg.hold, neg.gr.is_some(), before.is_some());
+        let (mut read, slow, at, more) = before.unwrap_or_default();
         let ctx = ParseCtx {
             as4: neg.as4,
             ebgp: self.ebgp(neg.remote_as),
@@ -804,57 +960,74 @@ impl Task {
             withdraw: self.conf.withdraw_attrs.clone(),
         };
         let max = if neg.ext_msg { wire::MAX_EXT_MSG } else { wire::MAX_MSG };
-        let (families, addpath) = (Arc::new(Mutex::new(neg.families.clone())), neg.addpath_rx.clone());
-        let ev = Event::Established {
-            peer: self.peer,
-            epoch,
-            neg: Box::new(neg),
-            local,
-            remote,
-            out: Outbox { tx, queued: queued.clone(), families: families.clone() },
-        };
-        if self.engine.send(ev).is_err() {
-            return End::Stopped;
-        }
-        let (r, w) = h.s.into_split();
+        let (r, w) = s.into_split();
         let alive = Arc::new(Alive { start: Instant::now(), last: AtomicU64::new(0), busy: AtomicBool::new(false) });
+        let (park, parked) = watch::channel(false);
+        let n = read.len();
+        // With room behind it. Grows to READ_BUF only while the peer sends that much at once.
+        read.resize((2 * n).max(max.min(8192)), 0);
         let reader = Reader {
+            r,
+            buf: read,
+            n,
+            slow,
+            park: parked.clone(),
             name: self.name(),
             peer: self.peer,
             epoch,
             ctx,
             families,
-            addpath,
+            addpath: neg.addpath_rx,
             max,
             stats: self.stats.clone(),
             engine: self.engine.clone(),
             alive: alive.clone(),
             rtt_limit: self.conf.shutdown_rtt,
-            dynamic,
+            dynamic: neg.dynamic,
         };
         let ka = match (self.conf.keepalive, hold) {
             (_, 0) | (0, _) => None,
             (k, h) => Some(Duration::from_secs((k as u64).min(h as u64 / 3).max(1))),
         };
         let (close_tx, close_rx) = oneshot::channel::<Notification>();
-        let mut rd = tokio::spawn(reader.run(r));
-        let mut wr = tokio::spawn(writer(w, out_rx, close_rx, queued, ka, hold, self.stats.clone(), self.engine.clone(), self.name()));
+        let writer = Writer {
+            w,
+            rx: out,
+            first: VecDeque::new(),
+            at: at + more.map_or(0, written),
+            told: None,
+            scratch: vec![],
+            close: Some(close_rx),
+            park: parked,
+            queued,
+            keepalive: ka,
+            greet,
+            hold,
+            stats: self.stats.clone(),
+            engine: self.engine.clone(),
+            name: self.name(),
+        };
+        let mut rd = tokio::spawn(reader.run());
+        let mut wr = tokio::spawn(writer.run());
         let mut close_tx = Some(close_tx);
         let limit = Duration::from_secs(hold as u64);
         let mut again: Option<Fut> = None;
+        // If the session ends instead, the engine has to know that first.
+        let mut resting;
+        let said = |why: &Down| if let Down::Sent(n) | Down::Shutdown(n) = why { Some(n.clone()) } else { None };
         let (why, notify, end) = loop {
             let idle = alive.idle();
             let wake = if hold == 0 { Duration::from_secs(3600) } else { limit.saturating_sub(idle) + Duration::from_millis(10) };
             tokio::select! {
                 r = &mut rd => {
-                    let why = r.unwrap_or(Down::Lost("internal error"));
-                    let n = if let Down::Sent(n) | Down::Shutdown(n) = &why { Some(n.clone()) } else { None };
+                    let why = ended(r);
+                    let n = said(&why);
                     break (why, n, End::Down);
                 }
                 r = &mut wr => {
                     // The engine closed the session, or writing failed.
-                    let why = r.unwrap_or(Down::Lost("internal error"));
-                    let end = if matches!(why, Down::Sent(_)) { wait_stop(rx).await } else { End::Down };
+                    let why = ended(r);
+                    let end = if matches!(why, Down::Sent(_)) { self.wait_stop(rx).await } else { End::Down };
                     break (why, None, end);
                 }
                 c = rx.recv() => match c {
@@ -863,14 +1036,51 @@ impl Task {
                         // The engine has ended. What it sent last is still to be written, above
                         // all the reason: without it the neighbour would keep our routes.
                         let last = tokio::time::timeout(Duration::from_secs(1), &mut wr).await;
-                        let why = last.ok().and_then(|r| r.ok()).filter(|w| matches!(w, Down::Sent(_)));
+                        let why = last.ok().map(ended).filter(|w| matches!(w, Down::Sent(_)));
                         break (why.unwrap_or(Down::Lost("shut down")), None, End::Stopped);
                     }
                     Some(Cmd::Conf(c)) => self.set_next(c),
-                    // RFC 4724 4.2: a restarting peer opens a new connection.
-                    // It counts once a valid OPEN has arrived on it.
-                    Some(Cmd::Incoming(s)) if restartable => again = Some(Box::pin(self.takeover(s))),
-                    Some(Cmd::Incoming(s)) => close(s, Notification::cease(7, "")).await,
+                    Some(Cmd::Incoming(s)) => {
+                        // Both may have waited for us: the end of this connection, and the next one.
+                        if let Ok(r) = tokio::time::timeout(Duration::from_millis(100), &mut rd).await {
+                            let why = ended(r);
+                            let n = said(&why);
+                            break (why, n, End::Again(s));
+                        }
+                        // RFC 4724 4.2: a restarting peer opens a new connection.
+                        // It counts once a valid OPEN has arrived on it.
+                        if restartable {
+                            again = Some(Box::pin(self.takeover(s)));
+                        } else {
+                            close(s, Notification::cease(7, "")).await;
+                        }
+                    }
+                    Some(Cmd::Step(Step::Park(done))) => {
+                        self.calm.store(true, Relaxed);
+                        park.send_replace(true);
+                        resting = Some(done);
+                        let (r, w, stop) = match self.rest(&mut rd, &mut wr, &mut resting, epoch, rx).await {
+                            Ok(x) => x,
+                            // Another process has the connection, and the last word.
+                            Err(None) => return End::Stopped,
+                            Err(Some(why)) => break (why, None, End::Down),
+                        };
+                        park.send_replace(false);
+                        alive.touch();
+                        wr = tokio::spawn(w.run());
+                        match r {
+                            Ok(r) => rd = tokio::spawn(r.run()),
+                            Err(why) => {
+                                let n = said(&why);
+                                break (why, n, End::Down);
+                            }
+                        }
+                        if let Some(n) = stop {
+                            break (Down::Sent(n.clone()), Some(n), End::Stopped);
+                        }
+                    }
+                    Some(Cmd::Step(Step::Release(_))) => return End::Stopped,
+                    Some(Cmd::Step(s)) => self.calm.store(!matches!(s, Step::Resume), Relaxed),
                 },
                 r = async { again.as_mut().unwrap().await }, if again.is_some() => {
                     again = None;
@@ -878,8 +1088,8 @@ impl Task {
                     if let Ok(h) = r {
                         // The old connection may still tell why it ended.
                         let why = tokio::time::timeout(Duration::from_millis(100), &mut rd).await;
-                        let why = why.ok().and_then(|r| r.ok()).filter(|w| matches!(w, Down::Received(_)));
-                        break (why.unwrap_or(Down::Lost("replaced by a new connection")), None, End::Replaced(h));
+                        let why = why.ok().map(ended).filter(|w| matches!(w, Down::Received(_)));
+                        break (why.unwrap_or(Down::Lost(REPLACED)), None, End::Replaced(h));
                     }
                 }
                 _ = tokio::time::sleep(wake) => {
@@ -896,20 +1106,143 @@ impl Task {
             let _ = tokio::time::timeout(Duration::from_secs(2), &mut wr).await;
         }
         wr.abort();
-        module_api::info!("{}: down: {why:?}", self.name());
-        let _ = self.engine.send(Event::Down { peer: self.peer, epoch, why });
-        end
+        down(why);
+        match end {
+            End::Down if self.conf.dynamic => self.stays(epoch, None, rx).await,
+            End::Again(s) if self.conf.dynamic => self.stays(epoch, Some(s), rx).await,
+            _ => end,
+        }
+    }
+
+    /// Only the engine knows whether a dynamic neighbour is still one after its session. If
+    /// not, this ends, and whoever has connected meanwhile is somebody new.
+    async fn stays(&self, epoch: u32, mut again: Option<TcpStream>, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> End {
+        self.state(0);
+        let (reply, mut answer) = oneshot::channel();
+        let _ = self.engine.send(Event::Stays { peer: self.peer, epoch, reply });
+        let mut open = true;
+        loop {
+            tokio::select! {
+                r = &mut answer, if open => {
+                    if r.is_ok() {
+                        return again.map_or(End::Down, End::Again);
+                    }
+                    // `Stop` comes.
+                    open = false;
+                }
+                c = rx.recv() => match c {
+                    Some(Cmd::Incoming(s)) => again = Some(s),
+                    Some(Cmd::Conf(c)) => self.set_next(c),
+                    Some(Cmd::Step(Step::Release(_))) | None => return End::Stopped,
+                    Some(Cmd::Step(s)) => self.calm.store(!matches!(s, Step::Resume), Relaxed),
+                    Some(Cmd::Stop(_)) => {
+                        if let Some((s, from)) = again.and_then(|s| s.peer_addr().ok().map(|a| (s, a))) {
+                            let _ = self.back.send(Accepted { vrf: self.sess.vrf.clone(), from, s, asked: false });
+                        }
+                        return End::Stopped;
+                    }
+                }
+            }
+        }
+    }
+
+    /// After the engine closed a session, its `Stop` follows right away.
+    async fn wait_stop(&self, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> End {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
+                Ok(Some(Cmd::Stop(_) | Cmd::Step(Step::Release(_))) | None) => return End::Stopped,
+                Ok(Some(Cmd::Step(s))) => self.calm.store(!matches!(s, Step::Resume), Relaxed),
+                Ok(Some(Cmd::Incoming(_) | Cmd::Conf(_))) => {}
+                Err(_) => return End::Down,
+            }
+        }
+    }
+
+    /// Nothing is read, and nothing is sent but KEEPALIVEs, until it is clear who goes on. If it
+    /// is this process: with the reader or why it has ended, the writer, and perhaps the reason to
+    /// stop at once. Otherwise `None`, or why the session has ended.
+    #[allow(clippy::type_complexity)]
+    async fn rest(&self, rd: &mut JoinHandle<Ended<Reader>>, wr: &mut JoinHandle<Ended<Writer>>, done: &mut Option<Sender<()>>, epoch: u32, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<(Result<Box<Reader>, Down>, Box<Writer>, Option<Notification>), Option<Down>> {
+        let mut w = match wr.await {
+            Ok(Ended::Parked(w)) => w,
+            r => return Err(Some(ended(r))),
+        };
+        let mut reader = None;
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The writer has said nothing for up to this time already.
+        let mut last = None;
+        loop {
+            tokio::select! {
+                // It may have to wait for the engine first.
+                r = &mut *rd, if reader.is_none() => {
+                    reader = Some(match r {
+                        Ok(Ended::Parked(r)) => r,
+                        r => return Ok((Err(ended(r)), w, None)),
+                    });
+                    *done = None;
+                }
+                _ = tick.tick() => {
+                    w.finish_message();
+                    let due = |k| last.is_none_or(|t: Instant| t.elapsed() + tick.period() >= k);
+                    if w.keepalive.is_some_and(due) && w.keep_alive() {
+                        last = Some(Instant::now());
+                    }
+                }
+                c = rx.recv() => {
+                    let stop = match c {
+                        Some(Cmd::Stop(n)) => Some(n),
+                        // Not even a word at the end.
+                        None => return Err(None),
+                        Some(Cmd::Conf(c)) => {
+                            self.set_next(c);
+                            continue;
+                        }
+                        Some(Cmd::Incoming(_)) => continue,
+                        Some(Cmd::Step(s)) => match (s, &reader) {
+                            (Step::Resume, _) => None,
+                            (Step::Release(_), _) => {
+                                // Dropping it would shut the connection down for the other process, too.
+                                w.w.forget();
+                                return Err(None);
+                            }
+                            (Step::Tell(to), Some(r)) => {
+                                let _ = to.send(w.tell(r, self.peer, epoch).map(|r| Told::Session(Box::new(r))));
+                                continue;
+                            }
+                            _ => continue,
+                        },
+                    };
+                    self.calm.store(false, Relaxed);
+                    w.greet = true;
+                    let r = match reader {
+                        Some(r) => Ok(r),
+                        None => match (&mut *rd).await {
+                            Ok(Ended::Parked(r)) => Ok(r),
+                            r => Err(ended(r)),
+                        },
+                    };
+                    return Ok((r, w, stop));
+                }
+            }
+        }
     }
 }
 
-/// After the engine closed a session, its `Stop` follows right away.
-async fn wait_stop(rx: &mut mpsc::UnboundedReceiver<Cmd>) -> End {
-    loop {
-        match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
-            Ok(Some(Cmd::Stop(_))) | Ok(None) => return End::Stopped,
-            Ok(Some(Cmd::Incoming(_) | Cmd::Conf(_))) => {}
-            Err(_) => return End::Down,
-        }
+/// The sum of the numbers that have come.
+fn written(more: OwnedFd) -> usize {
+    use io::Read;
+    let (mut s, mut b) = (UnixStream::from(more), vec![]);
+    // It ends with an error if the other process is still there.
+    let _ = s.set_nonblocking(true).and_then(|()| s.read_to_end(&mut b));
+    b.as_chunks().0.iter().map(|n| u32::from_ne_bytes(*n) as usize).sum()
+}
+
+/// Why a reader or writer has ended.
+fn ended<T>(r: Result<Ended<T>, tokio::task::JoinError>) -> Down {
+    match r {
+        Ok(Ended::Down(why)) => why,
+        _ => Down::Lost("internal error"),
     }
 }
 
@@ -943,6 +1276,13 @@ async fn close(mut s: TcpStream, n: Notification) {
         let _ = s.shutdown().await;
     })
     .await;
+}
+
+/// Until somebody else might read or write.
+async fn parked(p: &mut watch::Receiver<bool>) {
+    if p.wait_for(|p| *p).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 enum Fail {
@@ -981,6 +1321,14 @@ impl Alive {
 }
 
 struct Reader {
+    r: OwnedReadHalf,
+    /// The beginning of a message, `n` octets.
+    buf: Vec<u8>,
+    n: usize,
+    /// How often the round trip time was too long.
+    slow: u32,
+    /// Stop reading while this is set.
+    park: watch::Receiver<bool>,
     peer: u16,
     epoch: u32,
     ctx: ParseCtx,
@@ -1002,22 +1350,33 @@ const READ_BUF: usize = 128 << 10;
 const IN_FLIGHT: usize = 4;
 
 impl Reader {
-    async fn run(self, mut r: tokio::net::tcp::OwnedReadHalf) -> Down {
+    async fn run(mut self) -> Ended<Reader> {
+        match self.read().await {
+            Some(why) => Ended::Down(why),
+            None => Ended::Parked(Box::new(self)),
+        }
+    }
+
+    /// `None`: parked.
+    async fn read(&mut self) -> Option<Down> {
         let sem = Arc::new(Semaphore::new(IN_FLIGHT));
-        // Grows to READ_BUF only while the peer sends that much at once.
-        let mut buf = vec![0u8; 4096.max(self.max.min(8192))];
-        let mut n = 0;
-        let mut slow = 0u32;
         // Messages may be left in the buffer.
         let mut left = false;
         loop {
             if !std::mem::take(&mut left) {
-                match r.read(&mut buf[n..]).await {
-                    Ok(0) => return Down::Lost("connection closed by peer"),
-                    Ok(k) => n += k,
-                    Err(_) => return Down::Lost("connection failed"),
+                let r = tokio::select! {
+                    biased;
+                    () = parked(&mut self.park) => return None,
+                    r = self.r.read(&mut self.buf[self.n..]) => r,
+                };
+                match r {
+                    Ok(0) => return Some(Down::Lost("connection closed by peer")),
+                    Ok(k) => self.n += k,
+                    Err(_) => return Some(Down::Lost("connection failed")),
                 }
             }
+            let Reader { buf, slow, .. } = self;
+            let mut n = self.n;
             let families = self.families.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut caps = None;
             self.alive.touch();
@@ -1049,17 +1408,17 @@ impl Reader {
                     }
                     wire::MSG_KEEPALIVE => {
                         dbg_peer!(debug::KEEPALIVE, self.name, "{} KEEPALIVE rcvd", self.name);
-                        let rtt = tcp_rtt(r.as_ref());
+                        let rtt = tcp_rtt(self.r.as_ref());
                         self.stats.rtt.store(rtt, Relaxed);
                         match self.rtt_limit {
                             Some((max, times)) if rtt > max => {
-                                slow += 1;
-                                if slow > times as u32 {
+                                *slow += 1;
+                                if *slow > times as u32 {
                                     let why = format!("shutdown due to high round-trip-time ({rtt}ms > {max}ms, hit {slow} times)");
                                     fail = Some(Down::Shutdown(Notification::cease(2, &why)));
                                 }
                             }
-                            _ => slow = slow.saturating_sub(1),
+                            _ => *slow = slow.saturating_sub(1),
                         }
                     }
                     wire::MSG_CAPABILITY if self.dynamic => {
@@ -1093,8 +1452,9 @@ impl Reader {
             if full && buf.len() < READ_BUF {
                 buf.resize((buf.len() * 4).min(READ_BUF), 0);
             } else if !full && n == 0 && o < 4096 && buf.len() > 8192 {
-                buf = vec![0; 8192];
+                *buf = vec![0; 8192];
             }
+            self.n = n;
             if !b.runs.is_empty() || b.errors > 0 {
                 b.nlri.shrink_to_fit();
                 self.alive.busy.store(true, Relaxed);
@@ -1102,11 +1462,11 @@ impl Reader {
                 self.alive.touch();
                 self.alive.busy.store(false, Relaxed);
                 if self.engine.send(Event::Updates { peer: self.peer, epoch: self.epoch, batch: b, permit }).is_err() {
-                    return Down::Lost("shutting down");
+                    return Some(Down::Lost("shutting down"));
                 }
             }
             if let Some(f) = fail {
-                return f;
+                return Some(f);
             }
             if let Some(caps) = caps {
                 let (done, wait) = oneshot::channel();
@@ -1196,90 +1556,240 @@ fn sent(queued: &AtomicUsize, engine: &Sender<Event>, len: usize) -> usize {
     left
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn writer(
-    mut w: tokio::net::tcp::OwnedWriteHalf,
-    mut rx: mpsc::UnboundedReceiver<Out>,
-    mut close: oneshot::Receiver<Notification>,
+/// The sending side of a session.
+struct Writer {
+    w: OwnedWriteHalf,
+    rx: mpsc::UnboundedReceiver<Out>,
+    /// Taken from there already.
+    first: VecDeque<Out>,
+    /// How much of the first one has been written.
+    at: usize,
+    /// Gets what is written of it by [`Writer::finish_message`]: see `more` of [`Resting`].
+    told: Option<UnixStream>,
+    /// The first one with our next hop, if it has places for that.
+    scratch: Vec<u8>,
+    close: Option<oneshot::Receiver<Notification>>,
+    /// Stop writing while this is set.
+    park: watch::Receiver<bool>,
     queued: Arc<AtomicUsize>,
     keepalive: Option<Duration>,
+    /// Begin with a KEEPALIVE.
+    greet: bool,
     hold: u16,
     stats: Arc<Stats>,
     engine: Sender<Event>,
     name: String,
-) -> Down {
-    // RFC 9687: give up on a peer that stops reading.
-    let send_hold = Duration::from_secs(if hold == 0 { 3600 } else { (hold as u64 * 2).max(480) });
-    let mut scratch: Vec<u8> = vec![];
-    let every = keepalive.unwrap_or(Duration::from_secs(3600));
-    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut closed = false;
-    loop {
-        tokio::select! {
-            biased;
-            n = &mut close, if !closed => match n {
-                Ok(n) => {
-                    let _ = w.write_all(&n.encode()).await;
-                    stats.sent(wire::MSG_NOTIFICATION, 1);
-                    let _ = w.shutdown().await;
-                    return Down::Sent(n);
+}
+
+/// The octets of the first one; `scratch` is for `next_hops`.
+fn octets<'a>(first: &'a VecDeque<Out>, scratch: &'a [u8]) -> &'a [u8] {
+    match first.front() {
+        Some(Out::Own(v)) => v,
+        Some(Out::Shared(p, ..)) if p.nh_offsets.is_empty() => &p.data,
+        Some(Out::Shared(..)) => scratch,
+        Some(Out::Close(_)) | None => &[],
+    }
+}
+
+fn next_hops(o: &Out, scratch: &mut Vec<u8>) {
+    let Out::Shared(p, patch, _) = o else { return };
+    if !p.nh_offsets.is_empty() {
+        scratch.clear();
+        scratch.extend_from_slice(&p.data);
+        for &o in &p.nh_offsets {
+            scratch[o as usize..o as usize + patch.len()].copy_from_slice(patch);
+        }
+    }
+}
+
+impl Writer {
+    async fn run(mut self) -> Ended<Writer> {
+        match self.write().await {
+            Some(why) => Ended::Down(why),
+            None => Ended::Parked(Box::new(self)),
+        }
+    }
+
+    /// `None`: parked.
+    async fn write(&mut self) -> Option<Down> {
+        if self.at > 0 {
+            // Somebody has begun with it.
+            self.first.extend(self.rx.try_recv().ok().filter(|_| self.first.is_empty()));
+            if let Some(o) = self.first.front() {
+                next_hops(o, &mut self.scratch);
+                if let Some(why) = self.write_first().await {
+                    return Some(why);
                 }
-                Err(_) => closed = true,
-            },
-            _ = tick.tick(), if keepalive.is_some() => {
-                if w.write_all(&wire::keepalive()).await.is_err() {
-                    return Down::Lost("connection failed");
-                }
-                stats.sent(wire::MSG_KEEPALIVE, 1);
-                dbg_peer!(debug::KEEPALIVE, name, "{name} sending KEEPALIVE");
             }
-            o = rx.recv() => {
-                let Some(o) = o else {
+        }
+        let every = self.keepalive.unwrap_or(Duration::from_secs(3600));
+        let start = tokio::time::Instant::now() + if std::mem::take(&mut self.greet) { Duration::ZERO } else { every };
+        let mut tick = tokio::time::interval_at(start, every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                () = parked(&mut self.park) => return None,
+                n = async { self.close.as_mut().unwrap().await }, if self.close.is_some() => {
+                    self.close = None;
+                    if let Ok(n) = n {
+                        return Some(self.say_goodbye(n).await);
+                    }
+                }
+                _ = tick.tick(), if self.keepalive.is_some() => {
+                    if self.w.write_all(&wire::keepalive()).await.is_err() {
+                        return Some(Down::Lost("connection failed"));
+                    }
+                    self.sent_keepalive();
+                }
+                o = self.rx.recv(), if self.first.is_empty() => match o {
+                    Some(o) => self.first.push_back(o),
                     // The engine dropped the session; the main task decides.
-                    return Down::Lost("session dropped");
-                };
-                if o.is_void() {
-                    let Out::Shared(p, ..) = o else { continue };
-                    sent(&queued, &engine, p.data.len());
+                    None => return Some(Down::Lost("session dropped")),
+                },
+                () = std::future::ready(()), if !self.first.is_empty() => {}
+            }
+            let Some(o) = self.first.front() else { continue };
+            match o {
+                Out::Close(n) => {
+                    let n = n.clone();
+                    return Some(self.say_goodbye(n).await);
+                }
+                o if o.is_void() => {
+                    self.done_with_first();
                     continue;
                 }
-                let data: &[u8] = match &o {
-                    Out::Own(v) => {
-                        stats.sent(v.get(18).copied().unwrap_or(0), 1);
-                        v
-                    }
-                    Out::Shared(p, patch, _) => {
-                        stats.sent(wire::MSG_UPDATE, p.messages as u64);
-                        if p.nh_offsets.is_empty() {
-                            &p.data
-                        } else {
-                            scratch.clear();
-                            scratch.extend_from_slice(&p.data);
-                            for &o in &p.nh_offsets {
-                                scratch[o as usize..o as usize + patch.len()].copy_from_slice(patch);
-                            }
-                            &scratch
-                        }
-                    }
-                    Out::Close(n) => {
-                        let _ = w.write_all(&n.encode()).await;
-                        stats.sent(wire::MSG_NOTIFICATION, 1);
-                        let _ = w.shutdown().await;
-                        return Down::Sent(n.clone());
-                    }
-                };
-                let len = data.len();
-                match tokio::time::timeout(send_hold, w.write_all(data)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_)) => return Down::Lost("connection failed"),
-                    Err(_) => return Down::Sent(Notification::new(8, 0)),
-                }
-                let left = sent(&queued, &engine, len);
-                if left == 0 && scratch.capacity() > 64 << 10 {
-                    scratch = vec![];
-                }
+                Out::Own(v) => self.stats.sent(v.get(18).copied().unwrap_or(0), 1),
+                Out::Shared(p, ..) => self.stats.sent(wire::MSG_UPDATE, p.messages as u64),
             }
+            next_hops(o, &mut self.scratch);
+            if let Some(why) = self.write_first().await {
+                return Some(why);
+            }
+        }
+    }
+
+    async fn say_goodbye(&mut self, n: Notification) -> Down {
+        let _ = self.w.write_all(&n.encode()).await;
+        self.stats.sent(wire::MSG_NOTIFICATION, 1);
+        let _ = self.w.shutdown().await;
+        Down::Sent(n)
+    }
+
+    fn sent_keepalive(&self) {
+        self.stats.sent(wire::MSG_KEEPALIVE, 1);
+        dbg_peer!(debug::KEEPALIVE, self.name, "{} sending KEEPALIVE", self.name);
+    }
+
+    /// Write the first one, as far as possible before we are parked. Returns why the session is
+    /// down, if it is.
+    async fn write_first(&mut self) -> Option<Down> {
+        // RFC 9687: give up on a peer that stops reading.
+        let limit = Duration::from_secs(if self.hold == 0 { 3600 } else { (self.hold as u64 * 2).max(480) });
+        let until = tokio::time::Instant::now() + limit;
+        let data = octets(&self.first, &self.scratch);
+        while self.at < data.len() {
+            let r = tokio::select! {
+                biased;
+                () = parked(&mut self.park) => return None,
+                r = tokio::time::timeout_at(until, self.w.write(&data[self.at..])) => r,
+            };
+            match r {
+                Ok(Ok(n)) if n > 0 => self.at += n,
+                Ok(_) => return Some(Down::Lost("connection failed")),
+                Err(_) => return Some(Down::Sent(Notification::new(8, 0))),
+            }
+        }
+        self.done_with_first();
+        None
+    }
+
+    fn done_with_first(&mut self) {
+        self.at = 0;
+        let len = match self.first.pop_front() {
+            Some(Out::Own(v)) => v.len(),
+            Some(Out::Shared(p, ..)) => p.data.len(),
+            Some(Out::Close(_)) | None => 0,
+        };
+        let left = sent(&self.queued, &self.engine, len);
+        if left == 0 && self.scratch.capacity() > 64 << 10 {
+            self.scratch = vec![];
+        }
+    }
+
+    // ---- while parked ----
+
+    /// How much of a message that has been begun is missing.
+    fn missing(&self) -> usize {
+        let (data, mut end) = (octets(&self.first, &self.scratch), 0);
+        while end < self.at {
+            end += data.get(end + 16..end + 18).map_or(data.len(), |l| u16::from_be_bytes([l[0], l[1]]) as usize);
+        }
+        end.min(data.len()) - self.at.min(data.len())
+    }
+
+    /// Write the rest of it, as far as the neighbour takes it.
+    fn finish_message(&mut self) {
+        use io::Write;
+        loop {
+            let n = self.missing();
+            let data = octets(&self.first, &self.scratch);
+            if n == 0 {
+                if self.at > 0 && self.at == data.len() {
+                    self.done_with_first();
+                }
+                return;
+            }
+            match self.w.try_write(&data[self.at..self.at + n]) {
+                Ok(k) if k > 0 => {
+                    self.at += k;
+                    let _ = self.told.as_mut().map(|t| t.write_all(&(k as u32).to_ne_bytes()));
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// Only if it goes out as a whole for sure: another process knows how far we are.
+    fn keep_alive(&mut self) -> bool {
+        let ok = self.missing() == 0 && sys::tcp_all_arrived(self.w.as_ref()).unwrap_or(false) && self.w.try_write(&wire::keepalive()).is_ok();
+        if ok {
+            self.sent_keepalive();
+        }
+        ok
+    }
+
+    /// All that another process has to know of this session.
+    fn tell(&mut self, r: &Reader, peer: u16, epoch: u32) -> io::Result<Resting> {
+        while let Ok(o) = self.rx.try_recv() {
+            self.first.push_back(o);
+        }
+        let fd = self.w.as_ref().as_fd().try_clone_to_owned()?;
+        let mut more = None;
+        if self.missing() > 0 {
+            let (a, b) = UnixStream::pair()?;
+            (self.told, more) = (Some(a), Some(b.into()));
+        }
+        Ok(Resting { peer, epoch, fd, read: r.buf[..r.n].to_vec(), slow: r.slow, queue: self.first.iter().cloned().collect(), at: self.at, more })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// In a VRF it listens anew after each change of the configuration.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn listening_again() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (ctl, rx) = mpsc::unbounded_channel();
+        tokio::spawn(supervise(rx, crossbeam_channel::unbounded().0, Options { port, listen: vec![Ipv4Addr::LOCALHOST.into()] }));
+        for _ in 0..4 {
+            ctl.send(Ctl::Listen { vrf: Some("lo".into()), on: true }).unwrap();
+            let (tell, told) = crossbeam_channel::unbounded();
+            ctl.send(Ctl::Rest(Step::Tell(tell))).unwrap();
+            assert!(matches!(told.recv(), Ok(Ok(Told::Listener(..)))));
+            ctl.send(Ctl::Rest(Step::Resume)).unwrap();
         }
     }
 }

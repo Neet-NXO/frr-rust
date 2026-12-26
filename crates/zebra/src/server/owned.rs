@@ -1,6 +1,7 @@
 //! What the protocols have asked for, and who asked.
 
 use rib_api::{Labels, Proto};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// A protocol and one of its two generations, see `Rib::new_generation`.
@@ -48,6 +49,13 @@ impl<K: Ord + Clone, V: Clone + PartialEq> Owned<K, V> {
     pub fn forget(&mut self, k: &K) {
         self.0.remove(k);
     }
+    /// Everything, for [`Owned::adopt`].
+    pub fn all(&self) -> &BTreeMap<K, Vec<(Owner, V)>> {
+        &self.0
+    }
+    pub fn adopt(&mut self, some: Vec<(K, Vec<(Owner, V)>)>) {
+        self.0.extend(some);
+    }
     pub fn get(&self, k: &K) -> Option<&V> {
         self.0.get(k)?.first().map(|o| &o.1)
     }
@@ -63,6 +71,9 @@ impl<K: Ord + Clone, V: Clone + PartialEq> Owned<K, V> {
 }
 
 /// Hands out ranges of MPLS labels.
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LabelPool {
     /// By first label: size and owner.
     blocks: BTreeMap<u32, (u32, Owner)>,

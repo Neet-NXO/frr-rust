@@ -7,10 +7,12 @@
 use crate::config::{Channel, Dir, IfConf, Instance};
 use crate::packet::{self, seqno_diff, Msg, RouterId, Update, Writer, CHANNELS, INFINITY};
 use filter::Filters;
+use module_api::handover::{maybe_time, time};
 use module_api::{debug, info};
 use proto_rt::ifaces::{ipv4_of, link_local_of};
 use proto_rt::{Ifaces, Rng, SmallMap, Timers};
 use rib_api::{InterfaceInfo, NextHop, NextHopGroup, Prefix, Proto, RouteAttrs, RouteBatch, VrfId};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -43,7 +45,7 @@ pub enum Out {
     Routes(RouteBatch),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 enum Timer {
     Hello(u32),
     Update(u32),
@@ -72,7 +74,7 @@ pub struct Link {
 }
 
 /// Which of the last 16 hellos have come; the highest bit is the latest.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 struct History {
     reach: u16,
     expected: Option<u16>,
@@ -118,7 +120,15 @@ impl History {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+/// When a neighbor sent its last hello, on its clock, and when we received it, on ours.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Clock(u32, u32, #[serde(with = "time")] Instant);
+
+/// The average of a metric up to then.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Smooth(f64, #[serde(with = "time")] Instant);
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Neighbor {
     hellos: History,
     unicast: History,
@@ -126,15 +136,16 @@ pub struct Neighbor {
     pub txcost: u16,
     /// Microseconds.
     pub rtt: u32,
+    #[serde(default, with = "maybe_time")]
     rtt_time: Option<Instant>,
-    /// When it sent its last hello, on its clock, and when we received it, on ours.
-    clock: Option<(u32, u32, Instant)>,
+    clock: Option<Clock>,
     /// Of its packets and ours together.
     pub cost: u16,
+    #[serde(default, with = "maybe_time")]
     last_dump: Option<Instant>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Stage {
     Fresh,
     /// It should have been announced again by now.
@@ -143,7 +154,7 @@ enum Stage {
     Retracted,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Route {
     pub id: RouterId,
     pub seqno: u16,
@@ -151,13 +162,14 @@ pub struct Route {
     pub refmetric: u16,
     pub nexthop: IpAddr,
     pub channels: [u8; CHANNELS],
+    #[serde(with = "time")]
     pub time: Instant,
     hold: Duration,
     stage: Stage,
-    smooth: (f64, Instant),
+    smooth: Smooth,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Dest {
     pub routes: SmallMap<Nbr, Route>,
     pub selected: Option<Nbr>,
@@ -169,34 +181,44 @@ pub struct Dest {
     last: Option<(RouterId, u16)>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Source {
     seqno: u16,
     metric: u16,
+    #[serde(with = "time")]
     used: Instant,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Request {
     seqno: u16,
     tries: u32,
+    #[serde(with = "time")]
     since: Instant,
     /// For somebody else: not repeated.
     forwarded: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Installed {
     Via(IpAddr, u32, u16),
     Unreachable,
 }
 
+/// This is what a new process gets from an old one, see [`Engine::adopt`]. So the fields that
+/// are not skipped, and those of the types in them, are a format: there can be new ones with
+/// `serde(default)`, but the others keep their names and meanings.
+#[derive(Serialize, Deserialize)]
 pub struct Engine {
     pub id: RouterId,
     pub vrf: VrfId,
+    #[serde(skip)]
     pub conf: Instance,
+    #[serde(skip)]
     filters: Arc<Filters>,
+    #[serde(skip)]
     pub debug: Arc<BTreeSet<String>>,
+    #[serde(skip)]
     pub links: BTreeMap<u32, Link>,
     pub neighbors: BTreeMap<Nbr, Neighbor>,
     pub table: BTreeMap<Prefix, Dest>,
@@ -214,10 +236,17 @@ pub struct Engine {
     /// Where they begin on an interface.
     first_hello: u16,
     timers: Timers<Timer>,
-    rng: Rng,
+    #[serde(skip, default = "Rng::from_system")]
+    pub rng: Rng,
     /// Our clock for round trip times.
+    #[serde(with = "time")]
     epoch: Instant,
+    /// What is received has waited for a while: not good for round trip times.
+    #[serde(skip)]
+    pub late: bool,
+    #[serde(skip)]
     batch: RouteBatch,
+    #[serde(skip)]
     pub out: Vec<Out>,
 }
 
@@ -264,6 +293,7 @@ impl Engine {
             timers,
             rng,
             epoch: now,
+            late: false,
             batch: RouteBatch::new(vrf),
             out: vec![],
         }
@@ -286,20 +316,7 @@ impl Engine {
 
     /// Take over the configuration and the state of the interfaces.
     pub fn configure(&mut self, conf: &Instance, filters: &Arc<Filters>, all: &Ifaces, ifs: &BTreeMap<String, (String, IfConf)>, now: Instant) {
-        let mut links = BTreeMap::new();
-        for i in all.ifs.values().filter(|i| i.vrf == self.vrf) {
-            let enabled = conf.interfaces.contains(&i.name);
-            let addr = link_local_of(i);
-            let link = Link {
-                conf: ifs.get(&i.name).map(|c| c.1.clone()).unwrap_or_default(),
-                enabled,
-                running: enabled && i.oper_up && addr.is_some() && !i.loopback,
-                addr: addr.unwrap_or(Ipv6Addr::UNSPECIFIED),
-                v4: ipv4_of(i).next().map(|a| a.0),
-                info: i.clone(),
-            };
-            links.insert(i.ifindex, link);
-        }
+        let links = self.links_of(conf, all, ifs);
         let same = |a: &Link, b: &Link| a.running && b.running && a.addr == b.addr;
         let ended: Vec<u32> = self.links.iter().filter(|(i, l)| l.running && !links.get(i).is_some_and(|n| same(l, n))).map(|l| *l.0).collect();
         for i in ended {
@@ -355,6 +372,39 @@ impl Engine {
             all.into_iter().for_each(|p| self.select(p, now));
         }
         self.flush_routes();
+    }
+
+    fn links_of(&self, conf: &Instance, all: &Ifaces, ifs: &BTreeMap<String, (String, IfConf)>) -> BTreeMap<u32, Link> {
+        let link = |i: &InterfaceInfo| {
+            let enabled = conf.interfaces.contains(&i.name);
+            let addr = link_local_of(i);
+            Link {
+                conf: ifs.get(&i.name).map(|c| c.1.clone()).unwrap_or_default(),
+                enabled,
+                running: enabled && i.oper_up && addr.is_some() && !i.loopback,
+                addr: addr.unwrap_or(Ipv6Addr::UNSPECIFIED),
+                v4: ipv4_of(i).next().map(|a| a.0),
+                info: i.clone(),
+            }
+        };
+        all.ifs.values().filter(|i| i.vrf == self.vrf).map(|i| (i.ifindex, link(i))).collect()
+    }
+
+    /// Go on with what another process has written. `joined`: where it receives. Nobody is told
+    /// anything; the next [`Engine::configure`] finds out about what is different by then.
+    pub fn adopt(&mut self, conf: &Instance, filters: &Arc<Filters>, all: &Ifaces, ifs: &BTreeMap<String, (String, IfConf)>, joined: &BTreeSet<u32>) {
+        self.conf = conf.clone();
+        self.filters = filters.clone();
+        self.batch = RouteBatch::new(self.vrf);
+        self.links = self.links_of(conf, all, ifs);
+        for (i, l) in &mut self.links {
+            l.running &= joined.contains(i);
+        }
+    }
+
+    /// What is redistributed.
+    pub fn foreign(&self) -> impl Iterator<Item = (Prefix, Proto)> + '_ {
+        self.foreign.keys().copied()
     }
 
     fn permits(&self, i: u32, d: Dir, p: &Prefix) -> bool {
@@ -498,7 +548,7 @@ impl Engine {
         let Some(r) = self.table.get(&p).and_then(|d| d.routes.get(&k)) else { return };
         let v = self.smoothed(&k, r, now).min(UNPROVEN);
         if let Some(r) = self.table.get_mut(&p).and_then(|d| d.routes.get_mut(&k)) {
-            r.smooth = (v, now);
+            r.smooth = Smooth(v, now);
         }
     }
 
@@ -704,7 +754,8 @@ impl Engine {
         for t in [Timer::Missed(k, false), Timer::Missed(k, true), Timer::Ihu(k)] {
             self.timers.cancel(&t);
         }
-        let all: Vec<Prefix> = self.table.iter().filter(|d| d.1.routes.contains_key(&k)).map(|d| *d.0).collect();
+        // What it has taken back itself is on its way out already.
+        let all: Vec<Prefix> = self.table.iter().filter(|d| d.1.routes.get(&k).is_some_and(|r| r.refmetric != INFINITY)).map(|d| *d.0).collect();
         for p in all {
             self.retract(p, k, now);
         }
@@ -930,7 +981,7 @@ impl Engine {
         h.hello(seqno, interval);
         let (reach, wait) = (h.reach, h.interval * 3 / 2);
         if let Some(t) = sent {
-            n.clock = Some((t, micros, now));
+            n.clock = (!self.late).then_some(Clock(t, micros, now));
         }
         if interval > 0 {
             self.timers.set(Timer::Missed(k, unicast), now + wait);
@@ -955,7 +1006,7 @@ impl Engine {
         let decay = self.links.get(&k.0).map_or(256, |l| l.conf.rtt_decay) as u64;
         let Some(n) = self.neighbors.get_mut(&k) else { return };
         n.txcost = cost;
-        if let Some(((ours, received), sent)) = times {
+        if let Some(((ours, received), sent)) = times.filter(|_| !self.late) {
             // On our side the whole time, on the other what it took to answer.
             let rtt = micros.wrapping_sub(ours).saturating_sub(sent.wrapping_sub(received));
             if rtt < 60_000_000 && sent.wrapping_sub(received) < 1_000_000_000 {
@@ -1026,13 +1077,45 @@ impl Engine {
         self.settle(p, k, now);
         let hold = Duration::from_millis(u.interval.max(1) as u64 * 35);
         let d = self.table.entry(p).or_default();
-        let r = d.routes.get_or_insert(k, Route { id, seqno: 0, refmetric: INFINITY, nexthop, channels: u.channels, time: now, hold, stage: Stage::Fresh, smooth: (UNPROVEN, now) });
+        let r = d.routes.get_or_insert(k, Route { id, seqno: 0, refmetric: INFINITY, nexthop, channels: u.channels, time: now, hold, stage: Stage::Fresh, smooth: Smooth(UNPROVEN, now) });
         *r = Route { id, seqno: u.seqno, refmetric: u.metric, nexthop, channels: u.channels, time: now, hold, stage: Stage::Fresh, smooth: r.smooth };
         self.timers.set(Timer::Route(p, k), now + hold * 7 / 8);
         self.select(p, now);
     }
 
     // ---- Time
+
+    pub fn next_hello(&self) -> Option<Instant> {
+        self.timers.iter().find(|t| matches!(t.0, Timer::Hello(_))).map(|t| t.1)
+    }
+    fn interval(&self, i: u32) -> Duration {
+        Duration::from_millis(self.links.get(&i).map_or(4000, |l| l.conf.hello.max(20)) as u64)
+    }
+    fn due(&self, now: Instant) -> Vec<(u32, Instant)> {
+        let due = self.timers.iter().take_while(|t| t.1 <= now);
+        due.filter_map(|(t, at)| if let Timer::Hello(i) = t { Some((*i, at)) } else { None }).collect()
+    }
+    /// Only the hellos of `tick`, while another process begins to go on with what this one was.
+    /// They come at regular times, so that the other one knows which numbers have been used.
+    pub fn hellos(&mut self, now: Instant) {
+        for (i, at) in self.due(now) {
+            self.hello(i, now);
+            self.timers.set(Timer::Hello(i), at + self.interval(i));
+        }
+    }
+    /// This is the other one, and has to go on now. A number that is used twice does no harm,
+    /// but one that is missing does.
+    pub fn go(&mut self, now: Instant) {
+        self.late = true;
+        for (i, at) in self.due(now) {
+            let interval = self.interval(i);
+            let sent = (now - at + interval).saturating_sub(interval.min(Duration::from_millis(100))).as_millis() / interval.as_millis();
+            if let Some(h) = self.hellos.get_mut(&i) {
+                *h = (h.0.wrapping_add(sent as u16), h.1.wrapping_add(sent as u32));
+            }
+            self.timers.set(Timer::Hello(i), at + interval * sent as u32);
+        }
+    }
 
     pub fn tick(&mut self, now: Instant) {
         while let Some(t) = self.timers.pop(now) {

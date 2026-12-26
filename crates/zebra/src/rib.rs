@@ -16,6 +16,7 @@ use crate::nl::{self, MsgBuf};
 use crate::table::{FastMap, PrefixTable};
 use filter::Filters;
 use rib_api::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -23,6 +24,7 @@ use std::net::IpAddr;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+pub mod handover;
 mod source;
 pub use source::{SourceRoute, SOURCES};
 
@@ -59,7 +61,7 @@ pub fn rtprot(p: Proto) -> u8 {
         Proto::Ldp => 193,
         Proto::SrTe => 198,
         // Without routes.
-        Proto::Table | Proto::Vrrp | Proto::Bfd | Proto::Mlag => RTPROT_ZEBRA,
+        Proto::Table | Proto::Vrrp | Proto::Bfd | Proto::Mlag | Proto::Pim | Proto::Pim6 => RTPROT_ZEBRA,
     }
 }
 /// Next hop objects and helper routes of our own.
@@ -116,7 +118,8 @@ impl<T> std::ops::IndexMut<u32> for Slab<T> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 struct PathKey {
     group: u32,
     metric: u32,
@@ -181,7 +184,7 @@ struct GroupKey {
 }
 
 /// A group whose flows stay with their next hops when others come or go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Resilient {
     pub buckets: u16,
     /// Seconds without packets after which a bucket may move.
@@ -249,7 +252,8 @@ impl Group {
 }
 
 /// A resolved next hop, as the kernel wants it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 struct Rnh {
     v6: bool,
     gw: Option<IpAddr>,
@@ -283,7 +287,8 @@ fn without_implicit_null(e: Encap) -> Encap {
 }
 
 /// The MAC addresses that go with a next hop behind a VXLAN tunnel.
-#[derive(Clone, Copy, PartialEq, Eq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Overlay {
     l3: L3Vni,
     vtep: IpAddr,
@@ -306,7 +311,8 @@ fn concerns_others(p: &Prefix) -> bool {
 }
 
 /// What to do with an incoming label.
-#[derive(Clone, Copy, PartialEq, Eq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Lfe {
     Pop(u32),
     Forward(u32),
@@ -385,7 +391,8 @@ impl Queue<'_> {
 }
 
 /// How the network looks, as far as next hops are concerned.
-#[derive(Default, PartialEq, Eq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Topology {
     /// Interfaces that are up and have carrier.
     pub usable: HashSet<u32>,
@@ -396,7 +403,7 @@ pub struct Topology {
     pub l3vnis: HashMap<u32, L3Vni>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct L3Vni {
     pub vrf: u32,
     pub svi: u32,
@@ -440,6 +447,10 @@ struct Core {
     sealed: VecDeque<Batch>,
     redist_mask: u32,
     redist: Vec<(VrfId, RedistributedRoute)>,
+    /// Protocols that want to hear which of their routes are installed.
+    report_mask: u32,
+    /// Routes that they have set again, and that did not have to be written.
+    there: Vec<Key>,
     /// The current connection of each protocol.
     generation: [bool; Proto::ALL.len()],
     fecs: FastMap<Prefix, Rc<Vec<FecLabel>>>,
@@ -454,7 +465,7 @@ struct Core {
     caps: Caps,
     /// What it cannot do and has been asked for; said once.
     refused: std::cell::RefCell<BTreeSet<&'static str>>,
-    /// IPv6 routes in a kernel without next hop objects.
+    /// IPv6 routes in the kernel that have no next hop objects.
     placed: Placed,
 }
 
@@ -517,6 +528,11 @@ impl Core {
         if self.cur.keys.len() >= BATCH {
             self.seal();
         }
+    }
+    /// About a route that may have either of two metrics.
+    fn msg_inline(&mut self, key: Key, f: impl FnOnce(&mut MsgBuf, u32)) {
+        self.cur.two_metrics = true;
+        self.msg(key, f);
     }
     fn seal(&mut self) {
         if !self.cur.keys.is_empty() {
@@ -654,6 +670,9 @@ impl Core {
         let mut slot = self.replace(slot, proto, sub, new);
         let after = self.best(slot, Group::active);
         self.changed(vrf, *p, &mut slot, before, after, q);
+        if new.is_some() && self.report_mask & 1 << proto as u32 != 0 && slot & FLAGS == INSTALLED && after.is_some_and(|a| a.proto == proto) {
+            self.there.push(Key::Route { vrf, prefix: *p, installed: Some(proto) });
+        }
         *val = (slot & (ID | QUEUED | INSTALLED) != NONE).then_some(slot);
     }
 
@@ -887,6 +906,13 @@ impl Core {
         }).collect()
     }
 
+    /// What is left from the time without next hop objects, once there is another route or none.
+    fn leave_inline(&mut self, place: u32, table: u32, source: Option<&Prefix>, p: &Prefix) {
+        for l in self.placed.leave(place, p) {
+            self.msg_inline(Key::Delete, |m, seq| inline::put_delete6(m, seq, table, source, p, l));
+        }
+    }
+
     /// Like [`Core::encode`], for a kernel without next hop objects.
     fn encode_inline(&mut self, v: &mut VrfRib, p: Prefix) {
         let (vrf, table, v6) = (v.id, v.table_id, p.is_ipv6());
@@ -902,7 +928,7 @@ impl Core {
             }
             let (to, before, after) = if v6 { self.placed.plan(place, &p) } else { Default::default() };
             for l in before {
-                self.msg(Key::Delete, |m, seq| inline::put_delete6(m, seq, table, source.as_ref(), &p, l));
+                self.msg_inline(Key::Delete, |m, seq| inline::put_delete6(m, seq, table, source.as_ref(), &p, l));
             }
             let common = |m: &mut MsgBuf| {
                 if !p.is_default() {
@@ -929,7 +955,7 @@ impl Core {
                 };
                 let mtu = self.groups[g].key.mtu;
                 let flags = nl::NLM_F_CREATE | if v6 { 0 } else { nl::NLM_F_REPLACE };
-                self.msg(Key::Route { vrf, prefix: p, installed: Some(proto) }, |m, seq| {
+                self.msg_inline(Key::Route { vrf, prefix: p, installed: Some(proto) }, |m, seq| {
                     let mut b = nl::rtmsg(v6, p.len(), table, rtprot(proto), 0, ty, inline::flags(&hops));
                     b[2] = source.map_or(0, |s| s.len());
                     m.begin(libc::RTM_NEWROUTE, flags, seq, &b);
@@ -949,7 +975,7 @@ impl Core {
             } else {
                 slot &= !INSTALLED;
                 if !v6 {
-                    self.msg(Key::Route { vrf, prefix: p, installed: None }, |m, seq| {
+                    self.msg_inline(Key::Route { vrf, prefix: p, installed: None }, |m, seq| {
                         m.begin(libc::RTM_DELROUTE, 0, seq, &nl::rtmsg(false, p.len(), table, 0, 0, 0, 0));
                         common(m);
                         m.end();
@@ -959,7 +985,7 @@ impl Core {
             // Of a route that goes for good, one message says so.
             let mut gone = want.is_none().then_some(Key::Route { vrf, prefix: p, installed: None });
             for l in after {
-                self.msg(gone.take().unwrap_or(Key::Delete), |m, seq| inline::put_delete6(m, seq, table, source.as_ref(), &p, l));
+                self.msg_inline(gone.take().unwrap_or(Key::Delete), |m, seq| inline::put_delete6(m, seq, table, source.as_ref(), &p, l));
             }
             if v6 {
                 self.placed.set(place, &p, legs);
@@ -1046,6 +1072,7 @@ impl Core {
                     m.end();
                 });
             }
+            self.leave_inline(table, table, None, &p);
             *val = (slot & (ID | INSTALLED) != NONE).then_some(slot);
         });
     }
@@ -1294,6 +1321,8 @@ impl Rib {
                 sealed: VecDeque::new(),
                 redist_mask: 0,
                 redist: vec![],
+                report_mask: 0,
+                there: vec![],
                 generation: Default::default(),
                 fecs: Default::default(),
                 policies: HashMap::new(),
@@ -1330,9 +1359,51 @@ impl Rib {
         self.core.caps
     }
 
-    /// What the kernel really has of IPv6 routes of ours, if it has no next hop objects.
+    /// What the kernel really has of IPv6 routes of ours that have no next hop objects.
     pub fn read_placed(&mut self, routes: &[crate::net::KRoute]) {
         self.core.placed.read(routes);
+    }
+
+    /// From now on, write routes with next hop objects or without, and write all once more.
+    /// Each takes the place of the old one, so that there is always one. Nothing may be on its
+    /// way to the kernel; `have` is for `read_placed`. The objects themselves are left.
+    pub fn use_objects(&mut self, on: bool, have: &[crate::net::KRoute]) {
+        let core = &mut self.core;
+        core.caps.objects = on;
+        core.placed.read(have);
+        if on {
+            // None of them is there.
+            let old: Vec<_> = core.groups.v.iter_mut().enumerate()
+                .filter_map(|(i, g)| Some((i as u32, g.as_mut()?.kernel.take()?))).collect();
+            core.singles.v.iter_mut().flatten().for_each(|s| s.installed = false);
+            for (g, _) in &old {
+                if !core.groups[*g].rejects() {
+                    core.sync_group(*g);
+                }
+            }
+            old.into_iter().for_each(|(_, members)| core.release_singles(members));
+        }
+        for v in self.vrfs.values_mut().chain(&mut self.dying) {
+            let (id, source) = (v.id, v.source.is_some());
+            let mut q = Queue { q4: &mut v.q4, q6: &mut v.q6 };
+            v.table.for_each_mut(|p, slot| {
+                if *slot & INSTALLED == 0 {
+                    return;
+                }
+                if source && !on {
+                    core.placed.set_whole(id, &p);
+                }
+                if *slot & QUEUED == 0 {
+                    *slot |= QUEUED;
+                    q.push(p);
+                }
+            });
+        }
+    }
+
+    /// First of the ids for next hop objects of routes, and the end of them.
+    pub fn route_nexthops(&self) -> std::ops::Range<u32> {
+        self.core.id_base..self.bridge_ids()
     }
 
     // ---- VRFs ----
@@ -1876,6 +1947,9 @@ impl Rib {
 
     /// The kernel, or someone else, deleted one of our objects.
     pub fn kernel_deleted_nexthop(&mut self, kid: u32) {
+        if !self.core.caps.objects {
+            return;
+        }
         let id = kid.wrapping_sub(self.core.id_base);
         if id < GROUP_OFFSET {
             if let Some(Some(s)) = self.core.singles.v.get_mut(id as usize) {
@@ -1955,7 +2029,7 @@ impl Rib {
     pub fn kernel_changed_group(&mut self, kid: u32, members: &[(u32, u8)]) {
         let core = &mut self.core;
         let id = kid.wrapping_sub(core.id_base);
-        if !(GROUP_OFFSET..BRIDGE_OFFSET).contains(&id) {
+        if !core.caps.objects || !(GROUP_OFFSET..BRIDGE_OFFSET).contains(&id) {
             return;
         }
         let g = id - GROUP_OFFSET;
@@ -1979,6 +2053,9 @@ impl Rib {
     /// Our objects as they should be in the kernel, to compare with a dump.
     pub fn kernel_nexthops(&self) -> Vec<u32> {
         let c = &self.core;
+        if !c.caps.objects {
+            return vec![];
+        }
         let s = c.singles.iter().filter(|(_, s)| s.installed).map(|(i, _)| c.id_base + i);
         let g = c.groups.iter().filter(|(_, g)| g.kernel.is_some()).map(|(i, _)| c.id_base + GROUP_OFFSET + i);
         s.chain(g).collect()
@@ -2333,6 +2410,15 @@ impl Rib {
 
     pub fn set_redistribution(&mut self, protos: impl Iterator<Item = Proto>) {
         self.core.redist_mask = protos.fold(0, |m, p| m | 1 << p as u32);
+    }
+
+    pub fn set_reports(&mut self, protos: impl Iterator<Item = Proto>) {
+        self.core.report_mask = protos.fold(0, |m, p| m | 1 << p as u32);
+    }
+
+    /// What is as it should be already, see `Core::there`.
+    pub fn take_there(&mut self) -> Vec<Key> {
+        std::mem::take(&mut self.core.there)
     }
 
     pub fn take_redistributed(&mut self) -> Vec<(VrfId, RedistributedRoute)> {

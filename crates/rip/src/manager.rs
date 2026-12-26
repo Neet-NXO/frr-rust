@@ -2,16 +2,20 @@
 
 use crate::config::Config;
 use crate::engine::{port, Engine, Out};
-use bfd_api::{Bfd, BfdClient, BfdEvent, SessionKey, SessionParams};
+use bfd_api::{Bfd, BfdClient, BfdEvent, SessionKey, SessionParams, SessionState};
 use filter::Filters;
+use module_api::handover::{bytes, maybe_time, time, In, Out as Handover};
 use module_api::{
     debug, warn, CmdError, Command, ConfigLine, Context, Section, Stop, Subscription,
 };
-use proto_rt::{Handle, Ifaces, Protocol, Rng, SendOpt, Sock, Timers, Watch};
+use proto_rt::{Handle, Ifaces, News, Protocol, Rng, SendOpt, Sock, Timers, Watch};
 use rib_api::{Proto, RibClient, RibEvent};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::os::fd::AsFd;
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,6 +28,11 @@ const RETRY: Duration = Duration::from_secs(10);
 const PACE: (usize, Duration) = (16, Duration::from_millis(10));
 /// How long to go on like this at the end.
 const FAREWELL: Duration = Duration::from_secs(1);
+/// After a crash all neighbors have answered by then. What the RIB has from before and nobody
+/// has told us again goes.
+const SWEEP: Duration = Duration::from_secs(60);
+/// How long BFD may take to answer to a successor.
+const ANSWER: Duration = Duration::from_secs(2);
 
 const fn group(v6: bool) -> IpAddr {
     if v6 {
@@ -33,28 +42,48 @@ const fn group(v6: bool) -> IpAddr {
     }
 }
 
-/// An instance whose VRF exists.
+/// An instance whose VRF exists. Like [`Engine`], it is a format for new processes, as are
+/// [`Line`] and [`Common`]. The sockets go with it.
+#[derive(Serialize, Deserialize)]
 struct Running {
+    name: String,
     engine: Engine,
+    #[serde(skip)]
     sock: Option<Sock>,
     /// For what older kernels do not deliver to one that is bound to a VRF. This also gets
     /// what is for others, which the engine ignores.
+    #[serde(skip)]
     unbound: Option<Sock>,
+    #[serde(skip)]
     token: u64,
     joined: BTreeSet<u32>,
     /// By interface.
     lines: BTreeMap<u32, Line>,
 }
 
+/// What all instances have in common.
+#[derive(Serialize, Deserialize)]
+struct Common {
+    ifaces: Ifaces,
+    #[serde(default, with = "maybe_time")]
+    sweep: Option<Instant>,
+    #[serde(default)]
+    bfd_up: BTreeSet<SessionKey>,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Packet {
     src: Option<IpAddr>,
     to: SocketAddr,
+    #[serde(with = "bytes")]
     data: Vec<u8>,
 }
 
 /// What waits to be sent on an interface.
+#[derive(Serialize, Deserialize)]
 struct Line {
     queue: VecDeque<Packet>,
+    #[serde(with = "time")]
     since: Instant,
     /// Since then.
     sent: usize,
@@ -98,7 +127,15 @@ pub struct Manager<const V6: bool> {
     next_token: u64,
     me: Handle<Input>,
     bfd: Option<Box<dyn BfdClient>>,
+    /// For a successor: the sessions of which BFD has said something.
+    bfd_answers: Option<Receiver<SessionKey>>,
+    /// The sessions that were up last.
+    bfd_up: BTreeSet<SessionKey>,
     _bfd_watch: Option<Subscription>,
+    sweep: Option<Instant>,
+    /// Not before `go`.
+    works: bool,
+    news: Option<News>,
 }
 
 const fn c(s: Section, syntax: &'static str, help: &'static str) -> Command {
@@ -123,7 +160,7 @@ const RIP: &[Command] = {
         c(Rip, "offset-list NAME <in|out> (0-16) [IFNAME]", "Add to the metric"),
         c(Rip, "passive-interface <default|IFNAME>", "Only listen"),
         c(Rip, "distribute-list [prefix] NAME <in|out> [IFNAME]", "Filter routes"),
-        c(Rip, "redistribute <kernel|connected|static|bgp|ospf|isis|eigrp|nhrp|babel> [metric (0-16)] [route-map NAME]", "Advertise other routes"),
+        c(Rip, "redistribute <kernel|connected|static|bgp|ospf|isis|eigrp|nhrp|babel|openfabric> [metric (0-16)] [route-map NAME]", "Advertise other routes"),
         c(Rip, "route-map NAME <in|out> IFNAME", "Filter and change routes"),
         c(Rip, "route A.B.C.D/M", "Advertise a route"),
         c(Rip, "timers basic (1-32767) (1-32767) (1-32767)", "Update, timeout and garbage collection"),
@@ -155,7 +192,7 @@ const RIPNG: &[Command] = {
         c(Ripng, "offset-list NAME <in|out> (0-16) [IFNAME]", "Add to the metric"),
         c(Ripng, "passive-interface IFNAME", "Only listen"),
         c(Ripng, "ipv6 distribute-list [prefix] NAME <in|out> [IFNAME]", "Filter routes"),
-        c(Ripng, "redistribute <kernel|connected|static|bgp|ospf6|isis|nhrp|babel> [metric (0-16)] [route-map NAME]", "Advertise other routes"),
+        c(Ripng, "redistribute <kernel|connected|static|bgp|ospf6|isis|nhrp|babel|openfabric> [metric (0-16)] [route-map NAME]", "Advertise other routes"),
         c(Ripng, "route-map NAME <in|out> IFNAME", "Filter and change routes"),
         c(Ripng, "route X:X::X:X/M", "Advertise a route"),
         c(Ripng, "aggregate-address X:X::X:X/M", "Advertise a summary"),
@@ -220,6 +257,9 @@ impl<const V6: bool> Manager<V6> {
 
     /// Bring instances, sockets and engines in line with everything else.
     fn refresh(&mut self, now: Instant) {
+        if !self.works {
+            return self.subscribe(false);
+        }
         let vrfs: BTreeMap<String, _> = self
             .conf
             .instances
@@ -248,6 +288,7 @@ impl<const V6: bool> Manager<V6> {
                 self.next_token += 1;
                 fresh.push(n.clone());
                 Running {
+                    name: n.clone(),
                     engine: Engine::new(V6, id, Rng::from_system(), now),
                     sock: None,
                     unbound: None,
@@ -314,7 +355,7 @@ impl<const V6: bool> Manager<V6> {
         self.running.insert(vrf.into(), r);
     }
 
-    fn carry_out(&self, r: &mut Running, out: Vec<Out>, now: Instant) {
+    fn carry_out(&mut self, r: &mut Running, out: Vec<Out>, now: Instant) {
         let vrf = r.engine.vrf;
         let session = |peer, ifindex| SessionKey::single_hop(peer, ifindex, vrf);
         for o in out {
@@ -371,6 +412,7 @@ impl<const V6: bool> Manager<V6> {
                     }
                 }
                 Out::Unwatch { peer, ifindex } => {
+                    self.bfd_up.remove(&session(peer, ifindex));
                     if let Some(b) = &self.bfd {
                         let _ = b.deregister(&session(peer, ifindex));
                     }
@@ -415,6 +457,29 @@ impl<const V6: bool> Manager<V6> {
         }
     }
 
+    /// Have BFD watch the neighbors, as far as it does not already.
+    fn register(&self) {
+        let Some(b) = &self.bfd else { return };
+        for r in self.running.values() {
+            for ((peer, ifindex), profile) in r.engine.watched() {
+                let k = SessionKey::single_hop(*peer, *ifindex, r.engine.vrf);
+                let _ = b.register(k, SessionParams { profile: profile.clone(), ..Default::default() });
+            }
+        }
+    }
+
+    /// For a successor: from now on, what the RIB has told this process counts.
+    fn catch_up(&mut self, now: Instant) {
+        let Some(news) = self.news.take() else { return };
+        for r in self.running.values_mut() {
+            for (p, proto, a) in news.changes(r.engine.vrf, r.engine.foreign().collect::<Vec<_>>()) {
+                r.engine.redistributed(p, proto, a, now);
+            }
+        }
+        self.ifaces = news.ifaces;
+        self.refresh(now);
+    }
+
     fn instance(&self, vrf: &str) -> Result<&Running, String> {
         if !self.conf.instances.contains_key(vrf) {
             return Err(format!("% {} instance not found\n", Self::TITLE));
@@ -456,9 +521,13 @@ impl<const V6: bool> Protocol for Manager<V6> {
 
     fn new(ctx: Context, me: Handle<Input>) -> io::Result<Self> {
         let proto = if V6 { Proto::Ripng } else { Proto::Rip };
+        let works = !ctx.takes_over();
         let rib = ctx
             .connect_rib(proto, me.rib_sink())
             .map_err(io::Error::other)?;
+        if works {
+            rib.will_sweep(None).map_err(io::Error::other)?;
+        }
         let s = rib_api::Subscription {
             interfaces: true,
             vrfs: true,
@@ -485,11 +554,22 @@ impl<const V6: bool> Protocol for Manager<V6> {
             next_token: 0,
             me,
             bfd: None,
+            bfd_answers: None,
+            bfd_up: BTreeSet::new(),
             _bfd_watch: watch,
+            sweep: works.then(|| Instant::now() + SWEEP),
+            works,
+            news: (!works).then(News::default),
         })
     }
 
     fn rib(&mut self, ev: RibEvent, now: Instant) {
+        if let Some(n) = &mut self.news {
+            return match ev {
+                RibEvent::Synced(_) => self.catch_up(now),
+                ev => n.update(ev),
+            };
+        }
         match ev {
             RibEvent::Redistribute { vrf, routes } => {
                 for r in self.running.values_mut().filter(|r| r.engine.vrf == vrf) {
@@ -509,33 +589,30 @@ impl<const V6: bool> Protocol for Manager<V6> {
 
     fn input(&mut self, i: Input, now: Instant) {
         match i {
-            Input::Service(None) => self.bfd = None,
+            Input::Service(None) => {
+                self.bfd = None;
+                self.bfd_up.clear();
+            }
             Input::Service(Some(b)) => {
                 let h = self.me.clone();
-                self.bfd = b
-                    .connect(
-                        Self::NAME,
-                        Box::new(move |e| {
-                            h.send(Input::Bfd(e));
-                        }),
-                    )
-                    .ok();
-                for r in self.running.values() {
-                    for ((peer, ifindex), profile) in r.engine.watched() {
-                        let k = SessionKey::single_hop(*peer, *ifindex, r.engine.vrf);
-                        if let Some(b) = &self.bfd {
-                            let _ = b.register(
-                                k,
-                                SessionParams {
-                                    profile: profile.clone(),
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                    }
-                }
+                let (tx, rx) = channel();
+                self.bfd_answers = (!self.works).then_some(rx);
+                let sink = Box::new(move |e: BfdEvent| {
+                    let _ = tx.send(e.key);
+                    h.send(Input::Bfd(e));
+                });
+                self.bfd = b.connect(Self::NAME, sink).ok();
+                self.register();
             }
-            Input::Bfd(e) if e.failed() => {
+            Input::Bfd(e) => {
+                // The first event does not say that it was up before.
+                let was_up = self.bfd_up.remove(&e.key) || e.failed();
+                if e.state == SessionState::Up {
+                    self.bfd_up.insert(e.key);
+                }
+                if e.state != SessionState::Down || !was_up {
+                    return;
+                }
                 let vrfs: Vec<String> = self
                     .running
                     .iter()
@@ -549,7 +626,6 @@ impl<const V6: bool> Protocol for Manager<V6> {
                     self.act(&v, now);
                 }
             }
-            Input::Bfd(_) => {}
         }
     }
 
@@ -597,12 +673,17 @@ impl<const V6: bool> Protocol for Manager<V6> {
             .chain(self.running.values().flat_map(|r| r.lines.values().filter_map(Line::deadline)))
             .chain(self.dirty)
             .chain(self.retry.next())
+            .chain(self.sweep)
             .min()
     }
 
     fn tick(&mut self, now: Instant) {
         if self.dirty.take().is_some() | self.retry.pop(now).is_some() {
             self.refresh(now);
+        }
+        if self.sweep.is_some_and(|t| t <= now) {
+            self.sweep = None;
+            let _ = self.rib.sweep();
         }
         let all: Vec<String> = self.running.keys().cloned().collect();
         for v in all {
@@ -712,6 +793,69 @@ impl<const V6: bool> Protocol for Manager<V6> {
         })
     }
 
+    const HANDOVER: u32 = 1;
+    /// Neighbors wait much longer for the next update.
+    const HANDOVER_LIMIT: Duration = Duration::from_secs(10);
+    fn rib_client(&self) -> Option<&dyn RibClient> {
+        Some(&*self.rib)
+    }
+    fn export(&mut self, to: &mut Handover, now: Instant) -> Result<(), String> {
+        let e = |e: io::Error| e.to_string();
+        if self.dirty.take().is_some() {
+            self.refresh(now);
+        }
+        let all: Vec<String> = self.running.keys().cloned().collect();
+        all.iter().for_each(|v| self.act(v, now));
+        to.put("common", &Common { ifaces: self.ifaces.clone(), sweep: self.sweep, bfd_up: self.bfd_up.clone() }).map_err(e)?;
+        for r in self.running.values() {
+            let fds: Vec<_> = r.sock.iter().chain(&r.unbound).map(|s| s.as_fd()).collect();
+            to.put_with("instance", r, &fds).map_err(e)?;
+        }
+        Ok(())
+    }
+    fn adopt(&mut self, from: &mut In, now: Instant) -> Result<(), String> {
+        let e = |e: io::Error| e.to_string();
+        while let Some(mut r) = from.next().map_err(e)? {
+            match r.kind() {
+                "common" => {
+                    let c: Common = r.get().map_err(e)?;
+                    (self.ifaces, self.sweep, self.bfd_up) = (c.ifaces, c.sweep, c.bfd_up);
+                }
+                "instance" => {
+                    let mut i: Running = r.get().map_err(e)?;
+                    let conf = self.conf.instances.get(&i.name).ok_or("an instance that is not configured")?;
+                    i.engine.debug = self.debug.clone();
+                    i.engine.adopt(conf, &self.filters, &self.ifaces, &self.conf.ifs, &i.joined);
+                    let mut fds = r.fds.drain(..);
+                    i.sock = fds.next().map(|f| Sock::from_fd(f, V6, i.engine.vrf.0));
+                    i.unbound = fds.next().map(|f| Sock::from_fd(f, V6, 0));
+                    if i.sock.is_none() {
+                        self.retry.set((), now + RETRY);
+                    }
+                    self.next_token += 1;
+                    i.token = self.next_token;
+                    self.running.insert(i.name.clone(), i);
+                }
+                _ => r.unknown().map_err(e)?,
+            }
+        }
+        // Before the old one lets go of the sessions, BFD has to know that they are still wanted.
+        self.register();
+        let mut open = self.bfd_up.clone();
+        let answers = self.bfd_answers.take();
+        while !open.is_empty() {
+            let k = answers.as_ref().and_then(|a| a.recv_timeout(ANSWER).ok());
+            open.remove(&k.ok_or("BFD does not answer")?);
+        }
+        Ok(())
+    }
+    fn go(&mut self, now: Instant) {
+        self.works = true;
+        if self.running.is_empty() || self.rib.sync(0).is_err() {
+            self.catch_up(now);
+        }
+    }
+
     fn stop(&mut self, why: Stop, now: Instant) {
         if why == Stop::Restart {
             return;
@@ -726,5 +870,18 @@ impl<const V6: bool> Protocol for Manager<V6> {
                 self.drain(&mut r);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats() {
+        testnet::formats(&[include_str!("handover-1.hex")], |b| {
+            let v: (Common, Vec<Running>) = rmp_serde::from_slice(b).unwrap();
+            rmp_serde::to_vec_named(&v).unwrap()
+        });
     }
 }

@@ -9,12 +9,15 @@ use serde_json::json;
 use crate::config::DupDetect;
 use crate::wire::nlri;
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Dup {
     /// Start of the window.
+    #[serde(with = "handover::maybe_time")]
     from: Option<Instant>,
     moves: u32,
     /// Found to be used twice.
+    #[serde(with = "handover::maybe_time")]
     found: Option<Instant>,
 }
 
@@ -26,7 +29,7 @@ fn name(h: &Host) -> String {
 }
 
 impl Engine {
-    fn dup_conf(&self) -> Option<DupDetect> {
+    pub(super) fn dup_conf(&self) -> Option<DupDetect> {
         Some(self.insts[self.evpn.inst?].conf.evpn.dup).filter(|d| d.on)
     }
 

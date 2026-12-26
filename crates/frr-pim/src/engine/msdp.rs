@@ -9,7 +9,7 @@ const SA_HOLD: Ms = 210_000;
 /// Messages that wait for the route to their RP.
 const MAX_WAITING: usize = 256;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PeerState {
     /// Shut down.
     #[default]
@@ -20,8 +20,11 @@ pub enum PeerState {
     Established,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Peer {
+    /// Not to be given away: it has the password.
+    #[serde(skip)]
     pub conf: MsdpPeer,
     pub local: Option<IpAddr>,
     pub mesh: Option<String>,
@@ -31,6 +34,7 @@ pub struct Peer {
     pub ka_at: Ms,
     pub hold_at: Ms,
     pub retry_at: Ms,
+    #[serde(with = "module_api::handover::bytes")]
     input: Vec<u8>,
     pub last_reset: String,
     /// Sources learned from it.
@@ -47,8 +51,18 @@ pub struct Peer {
     pub filtered_out: u32,
 }
 
+/// Of a configured peer: options, our address, mesh group.
+type Wanted = (MsdpPeer, IpAddr, Option<String>);
+
+impl Peer {
+    /// Is the other one, `a`, to connect to us?
+    fn listens(&self, a: IpAddr) -> bool {
+        self.state == PeerState::Listen || self.state == PeerState::Established && self.local > Some(a)
+    }
+}
+
 /// An active source.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Sa {
     pub rp: IpAddr,
     /// Who told us. `None`: only we ourselves know.
@@ -58,29 +72,33 @@ pub struct Sa {
     pub expires: Ms,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MsdpState {
     pub peers: BTreeMap<IpAddr, Peer>,
     /// By group and source.
     pub sources: BTreeMap<(IpAddr, IpAddr), Sa>,
     adv_at: Ms,
     expire_at: Ms,
+    #[serde(skip)]
     queued: Ms,
     /// RPs whose routes are followed, with the time of last use.
     rps: BTreeMap<IpAddr, Ms>,
     waiting: Vec<(IpAddr, IpAddr, Vec<(IpAddr, IpAddr)>)>,
     /// Groups where the need for sources of other RPs has to be looked at.
+    #[serde(skip)]
     pub(super) groups: BTreeSet<IpAddr>,
 }
 
 impl Engine {
-    /// Follow the configuration.
-    pub fn msdp_changed(&mut self) {
-        let c = self.conf.msdp.clone();
+    /// The configured peers.
+    pub(super) fn msdp_wanted(&self) -> BTreeMap<IpAddr, Wanted> {
+        let c = &self.conf.msdp;
         let mut want: BTreeMap<IpAddr, (MsdpPeer, IpAddr, Option<String>)> = BTreeMap::new();
         for (name, m) in &c.mesh {
             for a in m.source.iter().flat_map(|s| m.members.iter().map(move |a| (*a, *s))) {
-                want.insert(a.0, (MsdpPeer::default(), a.1, Some(name.clone())));
+                // In two groups it is a member of the first.
+                want.entry(a.0).or_insert((MsdpPeer::default(), a.1, Some(name.clone())));
             }
         }
         for (a, p) in &c.peers {
@@ -88,6 +106,18 @@ impl Engine {
                 want.insert(*a, (p.clone(), s, None));
             }
         }
+        want
+    }
+
+    /// Peers that are to connect to us, with their passwords.
+    pub fn msdp_listens(&self) -> BTreeMap<IpAddr, String> {
+        self.msdp.peers.iter().filter(|(a, p)| p.listens(**a)).map(|(a, p)| (*a, p.conf.password.clone().unwrap_or_default())).collect()
+    }
+
+    /// Follow the configuration.
+    pub fn msdp_changed(&mut self) {
+        let c = self.conf.msdp.clone();
+        let want = self.msdp_wanted();
         let old: Vec<IpAddr> = self.msdp.peers.keys().filter(|a| !want.contains_key(a)).copied().collect();
         for a in old {
             self.msdp_stop(a, "peer-down");
@@ -164,7 +194,7 @@ impl Engine {
         if p.state == PeerState::Established {
             p.flaps += 1;
         }
-        let listen = p.state == PeerState::Listen || p.state == PeerState::Established && p.local > Some(a);
+        let listen = p.listens(a);
         p.last_reset = why.into();
         p.input = vec![];
         (p.ka_at, p.hold_at, p.retry_at) = (0, 0, 0);
@@ -499,7 +529,7 @@ impl Engine {
         self.msdp_arm();
     }
 
-    fn msdp_arm(&mut self) {
+    pub(super) fn msdp_arm(&mut self) {
         let m = &mut self.msdp;
         let t = m.peers.values().flat_map(|p| [p.ka_at, p.hold_at, p.retry_at]).chain([m.adv_at, m.expire_at]).filter(|t| *t != 0).min();
         if let Some(t) = t {

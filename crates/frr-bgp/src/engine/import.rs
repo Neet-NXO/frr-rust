@@ -532,6 +532,7 @@ impl Engine {
             self.down(id, Down::Sent(why.clone()));
             if self.peers[id as usize].is_some() {
                 let _ = self.ctl.send(Ctl::Stop { peer: id, why, remove: false });
+                self.peer_mut(id).given = None;
             }
         } else if n as u64 * 100 > m.max as u64 * m.threshold as u64 && !p.warned {
             module_api::info!("{}: {} prefixes, limit is {}", p.name(), n, m.max);
@@ -615,16 +616,16 @@ impl Engine {
         let l = self.peer_mut(id).orf[f as usize].get_or_insert_with(PrefixList::default);
         for o in ops {
             match o {
-                OrfOp::Clear => l.0.clear(),
+                OrfOp::Clear => l.rules_mut().clear(),
                 OrfOp::Add { seq, rule } => {
-                    l.0.insert(seq, rule);
+                    l.rules_mut().insert(seq, rule);
                 }
                 OrfOp::Remove { seq } => {
-                    l.0.remove(&seq);
+                    l.rules_mut().remove(&seq);
                 }
             }
         }
-        if l.0.is_empty() {
+        if l.rules().is_empty() {
             self.peer_mut(id).orf[f as usize] = None;
         }
         // The peer gets an update group of its own with the filter applied.
@@ -654,7 +655,7 @@ impl Engine {
         let list = name.and_then(|n| self.conf.policies.prefix_lists.get(&(v6, n)));
         // Later filters replace the earlier one ("remove all").
         let mut body = if first { vec![] } else { vec![0x80] };
-        for (seq, r) in list.iter().flat_map(|l| &l.0) {
+        for (seq, r) in list.iter().flat_map(|l| l.rules()) {
             body.push(if r.permit { 0 } else { 0x20 });
             body.extend_from_slice(&seq.to_be_bytes());
             let (min, max) = if r.any {
@@ -760,7 +761,7 @@ impl Engine {
         self.rpki_run += 1;
         let run = self.rpki_run;
         self.rpki.insert(vrf.clone(), Rpki { vrps: crate::rpki::Vrps::new(&conf), conf: conf.clone(), run });
-        let _ = self.ctl.send(Ctl::Rpki { run, conf });
+        let _ = self.ctl.send(Ctl::Rpki { run, conf, before: vec![] });
     }
 
     /// `rpki <start|stop|reset>`
@@ -771,7 +772,7 @@ impl Engine {
             "stop" => {
                 r.run = 0;
                 r.vrps = Default::default();
-                let _ = self.ctl.send(Ctl::Rpki { run: 0, conf: crate::rpki::Rpki::new(vrf.clone()) });
+                let _ = self.ctl.send(Ctl::Rpki { run: 0, conf: crate::rpki::Rpki::new(vrf.clone()), before: vec![] });
             }
             _ => self.rpki_start(&vrf),
         }

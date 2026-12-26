@@ -16,9 +16,13 @@ impl Bed {
         let events: Arc<Mutex<Vec<BfdEvent>>> = Default::default();
         let (client, sink) = (bfd.clone(), events.clone());
         let (mut e, h) = Engine::with(&spawner(), move |_| (None, Some(client.connect("bgp", Box::new(move |ev| sink.lock().unwrap().push(ev))).unwrap())));
-        std::mem::forget(h.tx);
         assert!(e.configure(&conf(&[11, 12], more)).unwrap().is_empty());
-        let n = Net { e, ctl: h.ctl, sims: BTreeMap::new(), started: BTreeMap::new(), epoch: 0, rib: None };
+        let (client, sink) = (bfd.clone(), events.clone());
+        let services = move |e: &mut Engine, _: &Sender<Event>| {
+            let sink = sink.clone();
+            e.handle(Event::BfdService(Some(client.connect("bgp", Box::new(move |ev| sink.lock().unwrap().push(ev))).unwrap())));
+        };
+        let n = Net { services: Some(Box::new(services)), ..Net::of(e, h) };
         let mut b = Bed { n, bfd, events };
         b.pump();
         b
@@ -66,6 +70,22 @@ fn failure_resets_the_session() {
 }
 
 #[test]
+fn dynamic_neighbours_fail_as_well() {
+    let mut b = Bed::new(" neighbor D peer-group\n neighbor D remote-as external\n neighbor D bfd\n bgp listen range 10.0.0.16/28 peer-group D\n");
+    let (reply, _rx) = tokio::sync::oneshot::channel();
+    b.n.e.handle(Event::Dynamic { inst: None, addr: ip(17), reply });
+    b.n.up_with(17, |o| o.asn = 65017);
+    b.pump();
+    b.set(17, SessionState::Up);
+    b.set(17, SessionState::Down);
+    let c = b.n.sims[&17].closed.clone().unwrap();
+    assert_eq!((c.code, c.sub), (6, 10));
+    assert_eq!(b.n.e.live_peers().count(), 2);
+    assert!(b.watched().is_empty());
+    b.n.finish();
+}
+
+#[test]
 fn administrative_down_is_no_failure() {
     let mut b = Bed::new(" neighbor 10.0.0.11 bfd\n");
     b.n.up(11);
@@ -87,4 +107,34 @@ fn strict_mode_waits_for_bfd() {
     b.set(11, SessionState::Down);
     assert!(b.n.sims[&11].closed.is_some());
     b.n.finish();
+}
+
+/// The process of BFD is replaced, or that of BGP: sessions stay as they are. If one failed in
+/// between, that counts, although the first event only says that it is down.
+#[test]
+fn another_process() {
+    let mut b = Bed::new(" neighbor 10.0.0.11 bfd\n neighbor 10.0.0.12 bfd strict\n");
+    b.set(12, SessionState::Up);
+    b.n.up(11);
+    b.n.up(12);
+    b.set(11, SessionState::Up);
+    b.n.hand_over();
+    b.pump();
+    let again = |b: &mut Bed, bfd: MockBfd| {
+        let sink = b.events.clone();
+        let c = bfd.connect("bgp", Box::new(move |ev| sink.lock().unwrap().push(ev))).unwrap();
+        b.n.e.handle(Event::BfdService(Some(c)));
+        b.bfd = bfd;
+    };
+    // The old one still has them: the new client hears how it is.
+    let bfd = b.bfd.clone();
+    again(&mut b, bfd);
+    b.pump();
+    assert!([11, 12].iter().all(|x| b.n.sims[x].closed.is_none() && b.n.started.contains_key(&b.n.sims[x].id)));
+    assert_eq!(b.watched(), [ip(11), ip(12)]);
+    // Nobody knows them there.
+    again(&mut b, MockBfd::new());
+    b.bfd.set(ip(12), SessionState::Up);
+    b.pump();
+    assert!([11, 12].iter().all(|x| b.n.sims[x].closed.is_some()));
 }

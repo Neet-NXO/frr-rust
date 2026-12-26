@@ -13,7 +13,7 @@ use super::*;
 /// Added to the cost of a way that leads over the other router.
 const OVER_PEER: u32 = 10;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Role {
     #[default]
     None,
@@ -32,7 +32,8 @@ impl Role {
 }
 
 /// What is known about the pair.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Pair {
     pub role: Role,
     /// The other router is there.
@@ -58,7 +59,8 @@ pub struct MlagConfig {
     pub addr: IpAddr,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Mlag {
     /// None: there is no pair, or nothing is known yet.
     pub pair: Option<Pair>,
@@ -66,12 +68,17 @@ pub struct Mlag {
     pub peers: BTreeMap<(IpAddr, IpAddr), u32>,
     /// What it was told about ours: cost, and whether we forward.
     pub told: BTreeMap<(IpAddr, IpAddr), (u32, bool)>,
+    // Computed.
     /// Links that both routers have, if somebody decides who forwards.
+    #[serde(skip)]
     pub(super) shared: VifSet,
     /// Where packets for VXLAN tunnels are taken off.
+    #[serde(skip)]
     pub(super) term: VifSet,
+    #[serde(skip)]
     peerlink: Option<u8>,
     /// It takes copies of what our VXLAN endpoint sends.
+    #[serde(skip)]
     copies: bool,
 }
 
@@ -85,10 +92,6 @@ impl Engine {
             for (s, g) in std::mem::take(&mut self.mlag.peers).into_keys() {
                 self.mlag_source(s, g, false);
             }
-        }
-        if p.is_none() || self.mlag.pair.is_none() {
-            // Nobody knows them.
-            self.mlag.told.clear();
         }
         self.mlag.pair = p;
         self.all_changed = true;

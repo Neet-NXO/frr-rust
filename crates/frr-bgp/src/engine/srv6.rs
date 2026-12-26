@@ -5,19 +5,21 @@ use super::vpn::UNICAST;
 use super::*;
 use crate::config::SidConf;
 use rib_api::{Locator, SidAction};
+use serde::{Deserialize, Serialize};
 
 /// Longest function that fits in a label.
 const LABEL_BITS: u8 = 20;
 
 /// What a segment looks up packets in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Dt {
     V4,
     V6,
     V46,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Its fields are a format: see `handover`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sid {
     pub addr: Ipv6Addr,
     pub locator: Locator,
@@ -29,13 +31,15 @@ pub struct Sid {
 }
 
 /// Service information for unicast routes of the default instance.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnicastSid {
     pub tlv: Vec<u8>,
     pub route_map: Option<String>,
 }
 
-#[derive(Default)]
+/// Its fields are a format: see `handover`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct State {
     pub locators: BTreeMap<String, Locator>,
     /// By instance.

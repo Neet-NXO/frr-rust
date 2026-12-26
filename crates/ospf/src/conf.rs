@@ -6,11 +6,12 @@ use igp::cfg::{after, dotted, num, Node, Schema, Tree};
 use igp::te::{affinity_map, AffinityMap, LinkParams};
 use igp::throttle::ThrottleConf;
 use rib_api::{Prefix, Proto};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum NetType {
     #[default]
     Broadcast,
@@ -275,7 +276,7 @@ pub struct Conf {
     pub ri: RouterInfoConf,
     /// Node protection too.
     pub ti_lfa: Option<bool>,
-    pub ldp_sync: Option<LdpSyncConf>,
+    pub ldp_sync: LdpSyncConf,
     pub fa_self: bool,
     /// By interface name; the address selects one of several networks.
     pub ifs: BTreeMap<String, BTreeMap<Option<Ipv4Addr>, IfParams>>,
@@ -328,12 +329,22 @@ impl Conf {
             te: TeConf::default(),
             ri: RouterInfoConf::default(),
             ti_lfa: None,
-            ldp_sync: None,
+            ldp_sync: LdpSyncConf::default(),
             fa_self: false,
             ifs: BTreeMap::new(),
             filters: Arc::default(),
             affinity: AffinityMap::new(),
         }
+    }
+
+    /// Protocols whose routes are needed.
+    pub fn redist_protos(&self) -> BTreeSet<Proto> {
+        let mut s: BTreeSet<Proto> = self.redist.keys().copied().collect();
+        if self.default_info.as_ref().is_some_and(|d| !d.always) {
+            // Any default route but our own.
+            s.extend(Proto::ALL.iter().copied().filter(|p| !matches!(p, Proto::Ospf | Proto::Ospf6)));
+        }
+        s
     }
 
     pub fn area(&self, id: u32) -> AreaConf {
@@ -424,8 +435,11 @@ type R = Result<(), String>;
 const INCOMPLETE: &str = "incomplete command";
 const UNKNOWN: &str = "unknown command";
 
+/// The address at the end, for the settings of one of several on an interface.
 fn addr_tail<'a>(w: &'a [&'a str]) -> (&'a [&'a str], Option<Ipv4Addr>) {
     match w {
+        // A name or a password can look like one.
+        ["authentication-key" | "neighbor-filter", _] | ["message-digest-key", _, "md5", _] | ["authentication", "key-chain", _] | ["bfd", ..] => (w, None),
         [r @ .., a] if w.len() > 1 => match a.parse() {
             Ok(a) => (r, Some(a)),
             Err(_) => (w, None),
@@ -684,10 +698,9 @@ fn router_line(c: &mut Conf, w: &[&str]) -> R {
         ["aggregation", "timer", n] => c.aggregation_delay = num::<u64>(Some(n), 5, 1800)? * 1000,
         ["fast-reroute", "ti-lfa"] => c.ti_lfa = Some(false),
         ["fast-reroute", "ti-lfa", "node-protection"] => c.ti_lfa = Some(true),
-        ["mpls", "ldp-sync"] => c.ldp_sync = Some(c.ldp_sync.unwrap_or_default()),
-        ["mpls", "ldp-sync", "holddown", n] => {
-            c.ldp_sync = Some(LdpSyncConf { enable: None, holddown: Some(num(Some(n), 0, 10000)?) })
-        }
+        ["mpls", "ldp-sync"] => c.ldp_sync.enable = Some(true),
+        // Alone it only sets the time.
+        ["mpls", "ldp-sync", "holddown", n] => c.ldp_sync.holddown = Some(num(Some(n), 0, 10000)?),
         ["flood-reduction"] => c.flood_reduction = true,
         _ => return Err(UNKNOWN.into()),
     }
@@ -865,14 +878,14 @@ fn if_line(v3: bool, inst: u16, m: &mut BTreeMap<Option<Ipv4Addr>, IfParams>, no
 
 fn bfd(p: &mut IfParams, w: &[&str], v2: bool) -> R {
     let b = p.bfd.get_or_insert_default();
-    // Only FRR's ospfd has it.
-    if let ([w @ .., "quick"], true) = (w, v2) {
-        b.quick = true;
-        return if w.first() == Some(&"profile") { Err(UNKNOWN.into()) } else { bfd(p, w, v2) };
-    }
     match w {
         [] => {}
         ["profile", n] => b.profile = Some(n.to_string()),
+        // Only FRR's ospfd has it.
+        [w @ .., "quick"] if v2 && w.first() != Some(&"profile") => {
+            b.quick = true;
+            return bfd(p, w, v2);
+        }
         [m, r, t] => b.timers = Some((num(Some(m), 2, 255)?, num(Some(r), 50, 60000)?, num(Some(t), 50, 60000)?)),
         _ => return Err(UNKNOWN.into()),
     }

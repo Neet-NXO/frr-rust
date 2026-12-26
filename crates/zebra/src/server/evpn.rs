@@ -21,7 +21,8 @@ const VALID: u16 = libc::NUD_REACHABLE | libc::NUD_STALE | libc::NUD_DELAY | lib
 /// VNI, MAC address, and IP address if it is about that as well.
 pub(super) type HostKey = (u32, Mac, Option<IpAddr>);
 
-#[derive(Clone, Debug, PartialEq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Vni {
     info: VniInfo,
     vxlan: u32,
@@ -40,7 +41,9 @@ impl Vni {
 }
 
 /// A host behind a local port, as announced.
-#[derive(Clone, Debug, Default)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Host {
     port: u32,
     sticky: bool,
@@ -50,12 +53,16 @@ struct Host {
 }
 
 /// Next hop object for a remote Ethernet segment.
+// Another process can get it as it is: see `server::handover`.
+#[derive(Serialize, Deserialize)]
 struct EsGroup {
     id: u32,
     members: Vec<IpAddr>,
 }
 
-#[derive(Default)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct Evpn {
     /// Somebody wants to know about hosts.
     on: bool,
@@ -93,6 +100,10 @@ impl Evpn {
     /// Is the control plane in charge of VXLAN devices?
     pub fn wanted(&self) -> bool {
         self.on
+    }
+    /// What has not been handed over.
+    pub fn adopted(&mut self) {
+        self.shared.adopted();
     }
     /// VLANs of a bridge and their networks.
     pub fn vnis_of(&self, bridge: u32) -> Vec<(u16, u32)> {

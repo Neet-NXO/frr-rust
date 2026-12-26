@@ -23,7 +23,8 @@ const RESTART_TIME: Duration = Duration::from_secs(300);
 
 struct Running {
     h: Handle,
-    zebra: Mutex<Option<(Zebra, [Subscription; 2])>>,
+    ctx: Context,
+    zebra: Mutex<Option<(Zebra, Vec<Subscription>)>>,
     filters: Mutex<Filters>,
 }
 
@@ -34,7 +35,6 @@ const COMMANDS: &[Command] = {
         Command::exec("show interface vrf <NAME|all> [<brief|description>] [json]", "Interfaces of a VRF"),
         Command::exec("show interface nexthop-group [json]", "Next hops by interface"),
         Command::exec("show vrf [vni] [json]", "VRFs"),
-        Command::exec("show <ip|ipv6> fib [vrf <NAME|all>] [<A.B.C.D|A.B.C.D/M|X:X::X:X|X:X::X:X/M>] [json]", "Routes in the kernel"),
         Command::exec("show <ip|ipv6> nht [vrf <NAME|all>] [<A.B.C.D|X:X::X:X>] [json]", "Next hops that protocols follow"),
         Command::exec("show <ip|ipv6> nht route-map [vrf <NAME|all>] [json]", "Route maps for next hops"),
         Command::exec("show <ip|ipv6> protocol [vrf <NAME|all>] [json]", "Route maps between protocols and the kernel"),
@@ -48,9 +48,11 @@ const COMMANDS: &[Command] = {
         Command::exec("show zebra router table summary [json]", "Sizes of the routing tables"),
         Command::exec("show debugging", "What is followed in the log"),
         Command::exec("clear fpm counters", "Count from zero"),
-        Command::exec("show ip route [vrf <NAME|all>] [table <all|(1-4294967295)>] [<summary|supernets-only|tag (1-4294967295)|kernel|connected|static|bgp|ospf|isis|openfabric|rip|eigrp|babel|nhrp|table|A.B.C.D|A.B.C.D/M [longer-prefixes]>] [json]", "IPv4 routing table"),
-        Command::exec("show ipv6 route [vrf <NAME|all>] [table <all|(1-4294967295)>] [<summary|tag (1-4294967295)|kernel|connected|static|bgp|ospf6|isis|openfabric|ripng|babel|nhrp|table|X:X::X:X|X:X::X:X/M [longer-prefixes]>] [json]", "IPv6 routing table"),
-        Command::exec("show nexthop-group rib [<singleton|kernel>] [<ip|ipv6>] [vrf NAME] [(1-4294967295)] [json]", "Next hop groups of the RIB"),
+        Command::exec("show ip <route|fib> [{vrf <NAME|all>|table <all|(1-4294967295)>|mrib}] [{tag (1-4294967295)|A.B.C.D/M longer-prefixes|supernets-only}] [<summary|kernel|connected|static|bgp|ospf|isis|openfabric|rip|eigrp|babel|nhrp|table>] [nexthop-group] [json]", "IPv4 routing table, or what the kernel has of it"),
+        Command::exec("show ip <route|fib> [{vrf <NAME|all>|table <all|(1-4294967295)>|mrib}] <A.B.C.D|A.B.C.D/M> [nexthop-group] [json]", "One IPv4 route"),
+        Command::exec("show ipv6 <route|fib> [{vrf <NAME|all>|table <all|(1-4294967295)>|mrib}] [{tag (1-4294967295)|X:X::X:X/M longer-prefixes}] [<summary|kernel|connected|static|bgp|ospf6|isis|openfabric|ripng|babel|nhrp|table>] [nexthop-group] [json]", "IPv6 routing table, or what the kernel has of it"),
+        Command::exec("show ipv6 <route|fib> [{vrf <NAME|all>|table <all|(1-4294967295)>|mrib}] <X:X::X:X|X:X::X:X/M> [nexthop-group] [json]", "One IPv6 route"),
+        Command::exec("show nexthop-group rib [singleton] [<ip|ipv6>] [<kernel|zebra>] [vrf <NAME|all>] [(1-4294967295)] [json]", "Next hop groups of the RIB"),
         Command::exec("show zebra [json]", "Size of the RIB"),
         Command::exec("show mpls table [(16-1048575)] [json]", "MPLS forwarding table"),
         Command::exec("show mpls status [json]", "Whether the kernel has MPLS"),
@@ -64,35 +66,39 @@ const COMMANDS: &[Command] = {
         Command::exec("show evpn next-hops svd [ip <A.B.C.D|X:X::X:X>] [json]", "Routers behind VXLAN devices that serve many VNIs"),
         Command::exec("show evpn <mac|arp-cache> vni <all|(1-16777215)> vtep <A.B.C.D|X:X::X:X> [json]", "What is behind one endpoint"),
         Command::exec("show evpn <mac|arp-cache> vni <all|(1-16777215)> detail [json]", "Hosts in detail"),
-        Command::exec("show evpn <es-evi|es-peer|l2-nh|access-vlan> [json]", "Segments, their networks and routers, and VLANs"),
+        Command::exec("show evpn <es-peer|l2-nh> [json]", "Routers with the same segments"),
+        Command::exec("show evpn es-evi [vni (1-16777215)] [detail] [json]", "Networks of segments"),
+        Command::exec("show evpn access-vlan [<detail|IFNAME (1-4094)>] [json]", "VLANs and their networks"),
         Command::exec("show evpn mac vni <all|(1-16777215)> [json]", "MAC addresses in VNIs"),
         Command::exec("show evpn arp-cache vni <all|(1-16777215)> [json]", "Neighbors in VNIs"),
         Command::exec("show evpn mac vni (1-16777215) mac X:X:X:X:X:X [json]", "One MAC address"),
         Command::exec("show evpn arp-cache vni (1-16777215) ip <A.B.C.D|X:X::X:X> [json]", "One neighbor"),
-        Command::exec("show evpn es [json]", "Ethernet segments"),
+        Command::exec("show evpn es [<detail|ESI>] [json]", "Ethernet segments"),
         Command::exec("show segment-routing srv6 <locator|sid> [json]", "SRv6 locators and segments"),
         Command::exec("show pbr map [NAME] [json]", "Policy routing maps"),
-        Command::exec("show pbr <interface|nexthop-groups> [json]", "Interfaces and next hop groups of policy routing"),
-        Command::exec("show ipv6 nd ra-interfaces [json]", "Router advertisements"),
+        Command::exec("show pbr <interface|nexthop-groups> [NAME] [json]", "Interfaces and next hop groups of policy routing"),
+        Command::exec("show ipv6 nd ra-interfaces [vrf <NAME|all>] [json]", "Router advertisements"),
         Command::exec("show fpm <status|counters> [json]", "Export of the forwarding table"),
         Command::exec("resync", "Compare everything with the kernel and repair differences"),
         Command::config(Top, "ip forwarding", "Forward IPv4 packets"),
         Command::config(Top, "ipv6 forwarding", "Forward IPv6 packets"),
         Command::config(Top, "<ip|ipv6> nht resolve-via-default [vrf NAME]", "Let next hops resolve through the default route"),
-        Command::config(Top, "<ip|ipv6> nht PROTOCOL route-map NAME [vrf NAME]", "Decide which next hops a protocol may use"),
-        Command::config(Top, "<ip|ipv6> protocol PROTOCOL route-map NAME [vrf NAME]", "Decide which routes of a protocol go to the kernel"),
+        Command::config(Top, "<ip|ipv6> nht <PROTOCOL|any> route-map NAME [vrf NAME]", "Decide which next hops a protocol may use"),
+        Command::config(Top, "<ip|ipv6> protocol <PROTOCOL|any> route-map NAME [vrf NAME]", "Decide which routes of a protocol go to the kernel"),
         Command::config(Top, "router-id A.B.C.D [vrf NAME]", "Router ID"),
         Command::config(Top, "ip router-id A.B.C.D [vrf NAME]", "Router ID"),
         Command::config(Top, "ipv6 router-id X:X::X:X [vrf NAME]", "Router ID"),
         Command::config(Vrf, "<ip|ipv6> nht resolve-via-default", "Let next hops resolve through the default route"),
-        Command::config(Vrf, "<ip|ipv6> nht PROTOCOL route-map NAME", "Decide which next hops a protocol may use"),
-        Command::config(Vrf, "<ip|ipv6> protocol PROTOCOL route-map NAME", "Decide which routes of a protocol go to the kernel"),
+        Command::config(Vrf, "<ip|ipv6> nht <PROTOCOL|any> route-map NAME", "Decide which next hops a protocol may use"),
+        Command::config(Vrf, "<ip|ipv6> protocol <PROTOCOL|any> route-map NAME", "Decide which routes of a protocol go to the kernel"),
         Command::config(Vrf, "router-id A.B.C.D", "Router ID"),
         Command::config(Vrf, "ip router-id A.B.C.D", "Router ID"),
         Command::config(Vrf, "ipv6 router-id X:X::X:X", "Router ID"),
         Command::config(Top, "<ip|ipv6> import-table (1-252) [mrib] [distance (1-255)] [route-map NAME]", "Use the routes that other programs have put in a table; `mrib`: only to find where multicast packets come from"),
         Command::config(Top, "zebra route-map delay-timer (0-600)", "Seconds from a change of a route map to its effect on the kernel"),
         Command::config(Top, "zebra nexthop-group keep (1-3600)", "Seconds that next hop groups stay in the kernel without a route"),
+        Command::config(Top, "zebra nexthop kernel enable", "Use next hop objects of the kernel, if it has them; without, each route in the kernel carries its next hops"),
+        Command::config(Top, "zebra nexthop proto only", "Use next hop objects of the kernel only for groups that a protocol manages; none does, so each route carries its next hops"),
         Command::config(Top, "zebra nexthop resolve-via-backup", "Next hops can use the backup of the route to them; always so"),
         Command::config(Top, "mpls fec nexthop-resolution", "Labels lead to next hops that are not neighbors as well; always so"),
         Command::config(Vrf, "mpls fec nexthop-resolution", "Labels lead to next hops that are not neighbors as well; always so"),
@@ -109,12 +115,12 @@ const COMMANDS: &[Command] = {
         Command::config(PbrMap, "set ecn (0-3)", "Change the ECN bits"),
         Command::config(Top, "allow-external-route-update", "Let other programs replace our routes in the kernel"),
         Command::config(Top, "zebra protodown reason-bit (0-31)", "Our bit among the reasons to keep an interface down"),
-        Command::config(Top, "debug zebra <events|kernel|rib|nht>", "Follow in the log"),
-        Command::config(Top, "debug <pbr|static>", "Follow in the log"),
-        Command::config(Top, "ip route A.B.C.D/M <A.B.C.D [IFNAME]|IFNAME|blackhole|reject> [tag (1-4294967295)] [(1-255)] [metric (0-4294967295)] [weight (1-65535)] [<vrf NAME|table (1-4294967295)>] [nexthop-vrf NAME] [label LABELS] [segments SIDS [encap-behavior <H_Encaps|H_Encaps_Red>]] [color (1-4294967295)] [onlink] [bfd [multi-hop] [source ADDRESS] [profile NAME]]", "Static IPv4 route"),
+        Command::config(Top, "debug zebra <events|kernel [msgdump [<recv|send>]]|rib [detailed]|nht [detailed]|pbr>", "Follow in the log"),
+        Command::config(Top, "debug <pbr [{map|zebra|nht|events}]|static [{events|route|bfd|srv6}]>", "Follow in the log"),
+        Command::config(Top, "ip route <A.B.C.D/M|A.B.C.D A.B.C.D> <A.B.C.D [IFNAME]|IFNAME|blackhole|reject> [tag (1-4294967295)] [(1-255)] [metric (0-4294967295)] [weight (1-65535)] [<vrf NAME|table (1-4294967295)>] [nexthop-vrf NAME] [label LABELS] [segments SIDS [encap-behavior <H_Encaps|H_Encaps_Red>]] [color (1-4294967295)] [onlink] [bfd [multi-hop] [source ADDRESS] [profile NAME]]", "Static IPv4 route"),
         Command::config(Top, "ipv6 route X:X::X:X/M [from X:X::X:X/M] <X:X::X:X [IFNAME]|IFNAME|blackhole|reject> [tag (1-4294967295)] [(1-255)] [metric (0-4294967295)] [weight (1-65535)] [<vrf NAME|table (1-4294967295)>] [nexthop-vrf NAME] [label LABELS] [segments SIDS [encap-behavior <H_Encaps|H_Encaps_Red>]] [color (1-4294967295)] [onlink] [bfd [multi-hop] [source ADDRESS] [profile NAME]]", "Static IPv6 route"),
         Command::config(Vrf, "table <auto|(1-4294967295)>", "Create the VRF, with this routing table"),
-        Command::config(Vrf, "ip route A.B.C.D/M <A.B.C.D [IFNAME]|IFNAME|blackhole|reject> [tag (1-4294967295)] [(1-255)] [metric (0-4294967295)] [weight (1-65535)] [nexthop-vrf NAME] [label LABELS] [segments SIDS [encap-behavior <H_Encaps|H_Encaps_Red>]] [color (1-4294967295)] [onlink] [bfd [multi-hop] [source ADDRESS] [profile NAME]]", "Static IPv4 route"),
+        Command::config(Vrf, "ip route <A.B.C.D/M|A.B.C.D A.B.C.D> <A.B.C.D [IFNAME]|IFNAME|blackhole|reject> [tag (1-4294967295)] [(1-255)] [metric (0-4294967295)] [weight (1-65535)] [nexthop-vrf NAME] [label LABELS] [segments SIDS [encap-behavior <H_Encaps|H_Encaps_Red>]] [color (1-4294967295)] [onlink] [bfd [multi-hop] [source ADDRESS] [profile NAME]]", "Static IPv4 route"),
         Command::config(Vrf, "ipv6 route X:X::X:X/M [from X:X::X:X/M] <X:X::X:X [IFNAME]|IFNAME|blackhole|reject> [tag (1-4294967295)] [(1-255)] [metric (0-4294967295)] [weight (1-65535)] [nexthop-vrf NAME] [label LABELS] [segments SIDS [encap-behavior <H_Encaps|H_Encaps_Red>]] [color (1-4294967295)] [onlink] [bfd [multi-hop] [source ADDRESS] [profile NAME]]", "Static IPv6 route"),
         Command::config(Top, "fpm address <A.B.C.D|X:X::X:X> [port (1-65535)]", "Export the forwarding table to this receiver"),
         Command::config(Top, "mpls lsp (16-1048575) <A.B.C.D|X:X::X:X> <(16-1048575)|explicit-null|implicit-null>", "Static label switched path"),
@@ -125,7 +131,7 @@ const COMMANDS: &[Command] = {
         Command::config(Top, "segment-routing", "Segment routing"),
         Command::config(NexthopGroup, "nexthop <A.B.C.D [IFNAME]|X:X::X:X [IFNAME]|IFNAME> [nexthop-vrf NAME] [label LABELS] [weight (1-255)] [onlink]", "Next hop"),
         Command::config(PbrMap, "match <src-ip|dst-ip> <A.B.C.D/M|X:X::X:X/M>", "Address of the packet"),
-        Command::config(PbrMap, "match ip-protocol PROTOCOL", "Protocol, by name or number"),
+        Command::config(PbrMap, "match ip-protocol NAME", "Protocol, by name or number"),
         Command::config(PbrMap, "match <src-port|dst-port> (1-65535)", "TCP or UDP port"),
         Command::config(PbrMap, "match dscp DSCP", "Traffic class, such as ef, cs3, af21 or a number"),
         Command::config(PbrMap, "match mark (1-4294967295)", "Mark by the packet filter"),
@@ -150,10 +156,10 @@ const COMMANDS: &[Command] = {
         Command::config(Top, "evpn mh startup-delay (0-3600)", "How long segments stay down after the start, and after all uplinks were down"),
         Command::config(Top, "evpn mh redirect-off", "Do not let the kernel send frames for a failed port to the other routers of the segment"),
         Command::config(Top, "evpn accept-bgp-seq", "Accept hosts from BGP with a lower mobility sequence number than before"),
-        Command::config(Interface, "mpls enable", "Accept labelled packets"),
+        Command::config(Interface, "mpls <enable|disable>", "Accept labelled packets"),
         Command::config(Interface, "pbr-policy NAME", "Apply a policy routing map to packets that arrive here"),
         Command::config(Interface, "evpn mh es-id ESI", "Ethernet segment, by number or ten bytes"),
-        Command::config(Interface, "evpn mh es-sys-mac MAC", "System MAC address of the Ethernet segment"),
+        Command::config(Interface, "evpn mh es-sys-mac X:X:X:X:X:X", "System MAC address of the Ethernet segment"),
         Command::config(Interface, "evpn mh es-df-pref (1-65535)", "Preference as designated forwarder"),
         Command::config(Interface, "evpn mh uplink", "Without such interfaces, segments are taken down"),
         Command::config(Interface, "evpn mh bypass", "Treat the segment as an ordinary port for now"),
@@ -180,7 +186,7 @@ const COMMANDS: &[Command] = {
         Command::config(Interface, "ipv6 address X:X::X:X/M", "IPv6 address"),
         Command::config(Interface, "shutdown", "Take the interface down"),
         Command::config(Interface, "mtu (68-65535)", "Maximum packet size"),
-        Command::config(Interface, "mac-address MAC", "Hardware address"),
+        Command::config(Interface, "mac-address X:X:X:X:X:X", "Hardware address"),
         Command::config(Interface, "description LINE...", "Description"),
         Command::config(Interface, "master IFNAME", "Join a VRF, bridge or bond"),
         Command::config(Interface, "type <dummy|bridge|bond MODE|vlan (1-4094) parent IFNAME|macvlan parent IFNAME|veth peer IFNAME|vxlan (1-16777215) [local ADDRESS] [port (1-65535)]>", "Create the interface"),
@@ -200,6 +206,9 @@ impl Module for ZebraModule {
     fn follows_system(&self) -> bool {
         true
     }
+    fn handover_format(&self) -> u32 {
+        1
+    }
     fn start(&self, ctx: Context) -> Result<Arc<dyn Instance>, String> {
         let c = ctx.clone();
         let zebra = Zebra::start(Options {
@@ -207,14 +216,18 @@ impl Module for ZebraModule {
             graceful: if ctx.restarted() { RESTART_TIME } else { self.graceful },
             retain: self.retain,
             wait: true,
+            successor: ctx.takes_over(),
             on_thread_start: ThreadStart(Arc::new(move || c.enter())),
         })
         .map_err(|e| e.to_string())?;
         let h = zebra.handle();
-        let s = ctx.services().provide::<dyn RibService>(Arc::new(h.clone()));
         let to = h.clone();
         let bfd = ctx.services().watch::<dyn Bfd>(move |b| to.set_bfd(b));
-        Ok(Arc::new(Running { h, zebra: Mutex::new(Some((zebra, [s, bfd]))), filters: Mutex::default() }))
+        let r = Running { h, zebra: Mutex::new(Some((zebra, vec![bfd]))), filters: Mutex::default(), ctx };
+        if !r.ctx.takes_over() {
+            r.provide();
+        }
+        Ok(Arc::new(r))
     }
 }
 
@@ -237,6 +250,19 @@ fn error(e: server::CmdError) -> CmdError {
         server::CmdError::Unknown => CmdError::Unknown,
         server::CmdError::Failed(e) => CmdError::Failed(e),
         server::CmdError::Absent(e) => module_api::absent(e),
+    }
+}
+
+impl Running {
+    fn provide(&self) {
+        let s = self.ctx.services().provide::<dyn RibService>(Arc::new(self.h.clone()));
+        if let Some(z) = &mut *self.zebra() {
+            // Nobody else is to connect while the rest ends.
+            z.1.insert(0, s);
+        }
+    }
+    fn zebra(&self) -> std::sync::MutexGuard<'_, Option<(Zebra, Vec<Subscription>)>> {
+        self.zebra.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -296,11 +322,28 @@ impl Instance for Running {
         Ok(())
     }
 
-    fn stop(&self, _: Stop) {
-        let z = self.zebra.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some((zebra, service)) = z {
-            drop(service);
-            drop(zebra);
+    fn export(&self, to: &mut handover::Out) -> Result<(), String> {
+        self.h.export(to)
+    }
+    fn resume(&self) {
+        self.h.resume();
+    }
+    fn release(&self) {
+        self.h.release();
+    }
+    fn adopt(&self, from: &mut handover::In) -> Result<(), String> {
+        self.h.adopt(from)
+    }
+    fn go(&self) {
+        self.h.go();
+        self.provide();
+    }
+
+    fn stop(&self, why: Stop) {
+        let z = self.zebra().take();
+        if let Some((zebra, services)) = z {
+            drop(services);
+            if why == Stop::Restart { zebra.restart() } else { drop(zebra) }
         }
     }
 }

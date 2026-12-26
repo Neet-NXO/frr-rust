@@ -1,0 +1,260 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="1298" viewBox="0 0 1120 1298" role="img" aria-label="frr-rust 与原版 FRR 对比：原版 = 100%，越低越好" font-family="-apple-system, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', 'WenQuanYi Zen Hei', sans-serif">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="88.0" y="36.0" font-size="20" fill="#191919" font-weight="600" text-anchor="start">frr-rust 与原版 FRR 对比：原版 = 100%，越低越好</text>
+<line x1="88" x2="114" y1="62" y2="62" stroke="#f47230" stroke-width="2" stroke-linecap="round"/>
+<circle cx="101" cy="62" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<text x="122.0" y="66.0" font-size="13" fill="#191919" font-weight="400" text-anchor="start">原版 FRR 10.7.1</text>
+<line x1="260.70000000000005" x2="286.70000000000005" y1="62" y2="62" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<circle cx="273.70000000000005" cy="62" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<text x="294.7" y="66.0" font-size="13" fill="#191919" font-weight="400" text-anchor="start">frr-rust</text>
+<text x="88.0" y="104.0" font-size="15" fill="#191919" font-weight="600" text-anchor="start">CPU 时间</text>
+<text x="88.0" y="124.0" font-size="12" fill="#666666" font-weight="400" text-anchor="start">18 项负载，从高到低</text>
+<line x1="88" x2="1096" y1="344.0" y2="344.0" stroke="#e6e6e6"/>
+<text x="78.0" y="348.0" font-size="12" fill="#666666" font-weight="400" text-anchor="end">0%</text>
+<line x1="88" x2="1096" y1="310.7" y2="310.7" stroke="#e6e6e6"/>
+<text x="78.0" y="314.7" font-size="12" fill="#666666" font-weight="400" text-anchor="end">25%</text>
+<line x1="88" x2="1096" y1="277.3" y2="277.3" stroke="#e6e6e6"/>
+<text x="78.0" y="281.3" font-size="12" fill="#666666" font-weight="400" text-anchor="end">50%</text>
+<line x1="88" x2="1096" y1="244.0" y2="244.0" stroke="#e6e6e6"/>
+<text x="78.0" y="248.0" font-size="12" fill="#666666" font-weight="400" text-anchor="end">75%</text>
+<line x1="88" x2="1096" y1="210.7" y2="210.7" stroke="#e6e6e6"/>
+<text x="78.0" y="214.7" font-size="12" fill="#666666" font-weight="400" text-anchor="end">100%</text>
+<line x1="88" x2="1096" y1="177.3" y2="177.3" stroke="#e6e6e6"/>
+<text x="78.0" y="181.3" font-size="12" fill="#666666" font-weight="400" text-anchor="end">125%</text>
+<line x1="88" x2="1096" y1="144.0" y2="144.0" stroke="#e6e6e6"/>
+<text x="78.0" y="148.0" font-size="12" fill="#666666" font-weight="400" text-anchor="end">150%</text>
+<polyline points="112.0,210.7 168.5,210.7 224.9,210.7 281.4,210.7 337.9,210.7 394.4,210.7 450.8,210.7 507.3,210.7 563.8,210.7 620.2,210.7 676.7,210.7 733.2,210.7 789.6,210.7 846.1,210.7 902.6,210.7 959.1,210.7 1015.5,210.7 1072.0,210.7" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="112.0" cy="210.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="168.5" cy="210.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="224.9" cy="210.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="281.4" cy="210.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="337.9" cy="210.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="394.4" cy="210.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="450.8" cy="210.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="507.3" cy="210.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="563.8" cy="210.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="620.2" cy="210.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="676.7" cy="210.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="733.2" cy="210.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="789.6" cy="210.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="846.1" cy="210.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="902.6" cy="210.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="959.1" cy="210.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="1015.5" cy="210.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="1072.0" cy="210.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<polyline points="112.0,174.2 168.5,187.2 224.9,207.6 281.4,277.5 337.9,289.6 394.4,300.4 450.8,311.5 507.3,323.5 563.8,324.8 620.2,325.5 676.7,329.6 733.2,331.2 789.6,331.8 846.1,333.2 902.6,334.0 959.1,334.5 1015.5,334.9 1072.0,337.6" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="112.0" cy="174.2" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="168.5" cy="187.2" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="224.9" cy="207.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="281.4" cy="277.5" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="337.9" cy="289.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="394.4" cy="300.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="450.8" cy="311.5" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="507.3" cy="323.5" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="563.8" cy="324.8" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="620.2" cy="325.5" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="676.7" cy="329.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="733.2" cy="331.2" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="789.6" cy="331.8" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="846.1" cy="333.2" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="902.6" cy="334.0" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="959.1" cy="334.5" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="1015.5" cy="334.9" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="1072.0" cy="337.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<text x="112.0" y="163.2" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">127%</text>
+<text x="118.0" y="362.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 118.0 362.0)">BFD 300会话 30秒</text>
+<text x="168.5" y="176.2" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">118%</text>
+<text x="174.5" y="362.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 174.5 362.0)">show bgp 100万条</text>
+<text x="224.9" y="196.6" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">102%</text>
+<text x="230.9" y="362.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 230.9 362.0)">空闲 60秒</text>
+<text x="281.4" y="297.5" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">50%</text>
+<text x="287.4" y="362.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 287.4 362.0)">RIP 1万条 75秒</text>
+<text x="337.9" y="309.6" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">41%</text>
+<text x="343.9" y="362.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 343.9 362.0)">学习内核路由 20万条</text>
+<text x="394.4" y="320.4" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">33%</text>
+<text x="400.4" y="362.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 400.4 362.0)">OSPF 20次链路变化</text>
+<text x="450.8" y="331.5" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">24%</text>
+<text x="456.8" y="362.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 456.8 362.0)">OSPF 同步 2500台路由器</text>
+<text x="507.3" y="312.5" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">15%</text>
+<text x="513.3" y="362.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 513.3 362.0)">BGP 过滤 40万条路径</text>
+<text x="563.8" y="313.8" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">14%</text>
+<text x="569.8" y="362.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 569.8 362.0)">启动并载入 4万行配置</text>
+<text x="620.2" y="314.5" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">14%</text>
+<text x="626.2" y="362.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 626.2 362.0)">IS-IS 20次链路变化</text>
+<text x="676.7" y="318.6" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">11%</text>
+<text x="682.7" y="362.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 682.7 362.0)">IS-IS 同步 2500台路由器</text>
+<text x="733.2" y="320.2" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">10%</text>
+<text x="739.2" y="362.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 739.2 362.0)">BGP 收表 140万条路径</text>
+<text x="789.6" y="320.8" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">9%</text>
+<text x="795.6" y="362.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 795.6 362.0)">BGP 撤销 40万条</text>
+<text x="846.1" y="322.2" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">8%</text>
+<text x="852.1" y="362.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 852.1 362.0)">BGP 更新 10万条</text>
+<text x="902.6" y="323.0" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">8%</text>
+<text x="908.6" y="362.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 908.6 362.0)">BGP 断开100万条的邻居</text>
+<text x="959.1" y="323.5" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">7%</text>
+<text x="965.1" y="362.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 965.1 362.0)">BGP 发表 100万条</text>
+<text x="1015.5" y="323.9" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">7%</text>
+<text x="1021.5" y="362.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 1021.5 362.0)">BGP 100个邻居互发</text>
+<text x="1072.0" y="326.6" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">5%</text>
+<text x="1078.0" y="362.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 1078.0 362.0)">100万条路由切换下一跳</text>
+<text x="88.0" y="512.0" font-size="15" fill="#191919" font-weight="600" text-anchor="start">完成时间</text>
+<text x="88.0" y="532.0" font-size="12" fill="#666666" font-weight="400" text-anchor="start">13 项负载，从高到低；另外 5 项的时长由协议定时器或测试决定，未列入</text>
+<line x1="88" x2="1096" y1="752.0" y2="752.0" stroke="#e6e6e6"/>
+<text x="78.0" y="756.0" font-size="12" fill="#666666" font-weight="400" text-anchor="end">0%</text>
+<line x1="88" x2="1096" y1="718.7" y2="718.7" stroke="#e6e6e6"/>
+<text x="78.0" y="722.7" font-size="12" fill="#666666" font-weight="400" text-anchor="end">25%</text>
+<line x1="88" x2="1096" y1="685.3" y2="685.3" stroke="#e6e6e6"/>
+<text x="78.0" y="689.3" font-size="12" fill="#666666" font-weight="400" text-anchor="end">50%</text>
+<line x1="88" x2="1096" y1="652.0" y2="652.0" stroke="#e6e6e6"/>
+<text x="78.0" y="656.0" font-size="12" fill="#666666" font-weight="400" text-anchor="end">75%</text>
+<line x1="88" x2="1096" y1="618.7" y2="618.7" stroke="#e6e6e6"/>
+<text x="78.0" y="622.7" font-size="12" fill="#666666" font-weight="400" text-anchor="end">100%</text>
+<line x1="88" x2="1096" y1="585.3" y2="585.3" stroke="#e6e6e6"/>
+<text x="78.0" y="589.3" font-size="12" fill="#666666" font-weight="400" text-anchor="end">125%</text>
+<line x1="88" x2="1096" y1="552.0" y2="552.0" stroke="#e6e6e6"/>
+<text x="78.0" y="556.0" font-size="12" fill="#666666" font-weight="400" text-anchor="end">150%</text>
+<polyline points="112.0,618.7 192.0,618.7 272.0,618.7 352.0,618.7 432.0,618.7 512.0,618.7 592.0,618.7 672.0,618.7 752.0,618.7 832.0,618.7 912.0,618.7 992.0,618.7 1072.0,618.7" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="112.0" cy="618.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="192.0" cy="618.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="272.0" cy="618.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="352.0" cy="618.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="432.0" cy="618.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="512.0" cy="618.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="592.0" cy="618.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="672.0" cy="618.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="752.0" cy="618.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="832.0" cy="618.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="912.0" cy="618.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="992.0" cy="618.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="1072.0" cy="618.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<polyline points="112.0,578.2 192.0,587.1 272.0,639.6 352.0,655.3 432.0,720.5 512.0,727.6 592.0,729.1 672.0,729.5 752.0,731.8 832.0,737.2 912.0,737.7 992.0,739.8 1072.0,741.2" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="112.0" cy="578.2" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="192.0" cy="587.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="272.0" cy="639.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="352.0" cy="655.3" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="432.0" cy="720.5" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="512.0" cy="727.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="592.0" cy="729.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="672.0" cy="729.5" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="752.0" cy="731.8" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="832.0" cy="737.2" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="912.0" cy="737.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="992.0" cy="739.8" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="1072.0" cy="741.2" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<text x="112.0" y="567.2" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">130%</text>
+<text x="118.0" y="770.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 118.0 770.0)">学习内核路由 20万条</text>
+<text x="192.0" y="576.1" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">124%</text>
+<text x="198.0" y="770.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 198.0 770.0)">show bgp 100万条</text>
+<text x="272.0" y="659.6" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">84%</text>
+<text x="278.0" y="770.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 278.0 770.0)">IS-IS 同步 2500台路由器</text>
+<text x="352.0" y="675.3" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">73%</text>
+<text x="358.0" y="770.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 358.0 770.0)">OSPF 同步 2500台路由器</text>
+<text x="432.0" y="740.5" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">24%</text>
+<text x="438.0" y="770.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 438.0 770.0)">启动并载入 4万行配置</text>
+<text x="512.0" y="716.6" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">18%</text>
+<text x="518.0" y="770.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 518.0 770.0)">BGP 过滤 40万条路径</text>
+<text x="592.0" y="718.1" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">17%</text>
+<text x="598.0" y="770.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 598.0 770.0)">BGP 更新 10万条</text>
+<text x="672.0" y="718.5" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">17%</text>
+<text x="678.0" y="770.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 678.0 770.0)">BGP 收表 140万条路径</text>
+<text x="752.0" y="720.8" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">15%</text>
+<text x="758.0" y="770.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 758.0 770.0)">BGP 撤销 40万条</text>
+<text x="832.0" y="726.2" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">11%</text>
+<text x="838.0" y="770.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 838.0 770.0)">BGP 发表 100万条</text>
+<text x="912.0" y="726.7" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">11%</text>
+<text x="918.0" y="770.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 918.0 770.0)">BGP 100个邻居互发</text>
+<text x="992.0" y="728.8" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">9%</text>
+<text x="998.0" y="770.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 998.0 770.0)">BGP 断开100万条的邻居</text>
+<text x="1072.0" y="730.2" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">8%</text>
+<text x="1078.0" y="770.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 1078.0 770.0)">100万条路由切换下一跳</text>
+<text x="88.0" y="920.0" font-size="15" fill="#191919" font-weight="600" text-anchor="start">内存占用</text>
+<text x="88.0" y="940.0" font-size="12" fill="#666666" font-weight="400" text-anchor="start">18 项负载，从高到低；负载完成后全部进程的占用</text>
+<line x1="88" x2="1096" y1="1160.0" y2="1160.0" stroke="#e6e6e6"/>
+<text x="78.0" y="1164.0" font-size="12" fill="#666666" font-weight="400" text-anchor="end">0%</text>
+<line x1="88" x2="1096" y1="1126.7" y2="1126.7" stroke="#e6e6e6"/>
+<text x="78.0" y="1130.7" font-size="12" fill="#666666" font-weight="400" text-anchor="end">25%</text>
+<line x1="88" x2="1096" y1="1093.3" y2="1093.3" stroke="#e6e6e6"/>
+<text x="78.0" y="1097.3" font-size="12" fill="#666666" font-weight="400" text-anchor="end">50%</text>
+<line x1="88" x2="1096" y1="1060.0" y2="1060.0" stroke="#e6e6e6"/>
+<text x="78.0" y="1064.0" font-size="12" fill="#666666" font-weight="400" text-anchor="end">75%</text>
+<line x1="88" x2="1096" y1="1026.7" y2="1026.7" stroke="#e6e6e6"/>
+<text x="78.0" y="1030.7" font-size="12" fill="#666666" font-weight="400" text-anchor="end">100%</text>
+<line x1="88" x2="1096" y1="993.3" y2="993.3" stroke="#e6e6e6"/>
+<text x="78.0" y="997.3" font-size="12" fill="#666666" font-weight="400" text-anchor="end">125%</text>
+<line x1="88" x2="1096" y1="960.0" y2="960.0" stroke="#e6e6e6"/>
+<text x="78.0" y="964.0" font-size="12" fill="#666666" font-weight="400" text-anchor="end">150%</text>
+<polyline points="112.0,1026.7 168.5,1026.7 224.9,1026.7 281.4,1026.7 337.9,1026.7 394.4,1026.7 450.8,1026.7 507.3,1026.7 563.8,1026.7 620.2,1026.7 676.7,1026.7 733.2,1026.7 789.6,1026.7 846.1,1026.7 902.6,1026.7 959.1,1026.7 1015.5,1026.7 1072.0,1026.7" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="112.0" cy="1026.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="168.5" cy="1026.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="224.9" cy="1026.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="281.4" cy="1026.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="337.9" cy="1026.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="394.4" cy="1026.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="450.8" cy="1026.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="507.3" cy="1026.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="563.8" cy="1026.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="620.2" cy="1026.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="676.7" cy="1026.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="733.2" cy="1026.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="789.6" cy="1026.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="846.1" cy="1026.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="902.6" cy="1026.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="959.1" cy="1026.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="1015.5" cy="1026.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="1072.0" cy="1026.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<polyline points="112.0,1060.5 168.5,1073.2 224.9,1082.8 281.4,1099.3 337.9,1107.4 394.4,1129.1 450.8,1129.3 507.3,1131.0 563.8,1146.4 620.2,1147.4 676.7,1147.4 733.2,1147.5 789.6,1147.6 846.1,1148.3 902.6,1148.8 959.1,1148.9 1015.5,1149.6 1072.0,1149.6" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="112.0" cy="1060.5" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="168.5" cy="1073.2" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="224.9" cy="1082.8" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="281.4" cy="1099.3" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="337.9" cy="1107.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="394.4" cy="1129.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="450.8" cy="1129.3" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="507.3" cy="1131.0" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="563.8" cy="1146.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="620.2" cy="1147.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="676.7" cy="1147.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="733.2" cy="1147.5" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="789.6" cy="1147.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="846.1" cy="1148.3" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="902.6" cy="1148.8" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="959.1" cy="1148.9" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="1015.5" cy="1149.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="1072.0" cy="1149.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<text x="112.0" y="1080.5" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">75%</text>
+<text x="118.0" y="1178.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 118.0 1178.0)">空闲 60秒</text>
+<text x="168.5" y="1093.2" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">65%</text>
+<text x="174.5" y="1178.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 174.5 1178.0)">BFD 300会话 30秒</text>
+<text x="224.9" y="1102.8" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">58%</text>
+<text x="230.9" y="1178.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 230.9 1178.0)">RIP 1万条 75秒</text>
+<text x="281.4" y="1119.3" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">46%</text>
+<text x="287.4" y="1178.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 287.4 1178.0)">OSPF 同步 2500台路由器</text>
+<text x="337.9" y="1127.4" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">39%</text>
+<text x="343.9" y="1178.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 343.9 1178.0)">OSPF 20次链路变化</text>
+<text x="394.4" y="1149.1" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">23%</text>
+<text x="400.4" y="1178.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 400.4 1178.0)">BGP 100个邻居互发</text>
+<text x="450.8" y="1149.3" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">23%</text>
+<text x="456.8" y="1178.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 456.8 1178.0)">学习内核路由 20万条</text>
+<text x="507.3" y="1151.0" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">22%</text>
+<text x="513.3" y="1178.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 513.3 1178.0)">BGP 过滤 40万条路径</text>
+<text x="563.8" y="1135.4" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">10%</text>
+<text x="569.8" y="1178.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 569.8 1178.0)">BGP 收表 140万条路径</text>
+<text x="620.2" y="1136.4" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">9%</text>
+<text x="626.2" y="1178.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 626.2 1178.0)">启动并载入 4万行配置</text>
+<text x="676.7" y="1136.4" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">9%</text>
+<text x="682.7" y="1178.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 682.7 1178.0)">BGP 发表 100万条</text>
+<text x="733.2" y="1136.5" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">9%</text>
+<text x="739.2" y="1178.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 739.2 1178.0)">BGP 更新 10万条</text>
+<text x="789.6" y="1136.6" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">9%</text>
+<text x="795.6" y="1178.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 795.6 1178.0)">show bgp 100万条</text>
+<text x="846.1" y="1137.3" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">9%</text>
+<text x="852.1" y="1178.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 852.1 1178.0)">IS-IS 20次链路变化</text>
+<text x="902.6" y="1137.8" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">8%</text>
+<text x="908.6" y="1178.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 908.6 1178.0)">100万条路由切换下一跳</text>
+<text x="959.1" y="1137.9" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">8%</text>
+<text x="965.1" y="1178.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 965.1 1178.0)">IS-IS 同步 2500台路由器</text>
+<text x="1015.5" y="1138.6" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">8%</text>
+<text x="1021.5" y="1178.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 1021.5 1178.0)">BGP 撤销 40万条</text>
+<text x="1072.0" y="1138.6" font-size="12" fill="#191919" font-weight="600" text-anchor="middle">8%</text>
+<text x="1078.0" y="1178.0" font-size="12" fill="#191919" font-weight="400" text-anchor="end" transform="rotate(-45 1078.0 1178.0)">BGP 断开100万条的邻居</text>
+</svg>

@@ -12,7 +12,6 @@ use zerocopy::{Immutable, IntoBytes};
 
 // Both families use the same numbers (linux/mroute.h, linux/mroute6.h).
 const MRT_INIT: i32 = 200;
-const MRT_DONE: i32 = 201;
 const MRT_ADD_VIF: i32 = 202;
 const MRT_DEL_VIF: i32 = 203;
 const MRT_ADD_MFC: i32 = 204;
@@ -167,7 +166,8 @@ pub fn join(fd: RawFd, ifindex: u32, group: IpAddr, source: Option<IpAddr>) -> i
 }
 
 /// The routing socket of one VRF and address family. The kernel gives it to one
-/// program only and forgets everything when it is closed.
+/// program only and forgets everything when it is closed. The next process can have a copy:
+/// then that is when both have closed theirs.
 pub struct MRoute {
     sock: Sock,
     v6: bool,
@@ -186,11 +186,11 @@ impl MRoute {
             // MLD has a socket of its own. What the kernel tells us passes regardless.
             s.setopt(libc::IPPROTO_ICMPV6, ICMP6_FILTER, &[u32::MAX; 8])?;
         } else {
-            // Router Alert, as in all IGMP messages that we send.
+            // Router Alert, as in all IGMP messages that we send. This system hears them too: its
+            // kernel has to answer our queries for the groups that it has joined.
             s.setopt(libc::IPPROTO_IP, libc::IP_OPTIONS, &[0x94u8, 4, 0, 0])?;
             s.setopt(libc::IPPROTO_IP, libc::IP_TOS, &0xc0i32)?;
             s.setopt(libc::IPPROTO_IP, libc::IP_MULTICAST_TTL, &1i32)?;
-            s.setopt(libc::IPPROTO_IP, libc::IP_MULTICAST_LOOP, &0i32)?;
         }
         receive_buffer(s.fd());
         s.ctl(MRT_INIT, &1i32).map_err(|e| match e.raw_os_error() {
@@ -200,6 +200,12 @@ impl MRoute {
         })?;
         s.ctl(MRT_PIM, &1i32)?;
         Ok(s)
+    }
+
+    /// One that another process has opened.
+    pub fn adopt(sock: Sock) -> io::Result<MRoute> {
+        let m = MRoute { v6: sock.is_ipv6(), sock };
+        m.vif_count(REG_VIF).map(|_| m).ok_or_else(|| io::Error::other("the kernel does not take the socket for one of multicast routing"))
     }
 
     pub fn fd(&self) -> RawFd {
@@ -302,12 +308,6 @@ impl MRoute {
             3 => Upcall::Whole(rest),
             _ => return None,
         })
-    }
-}
-
-impl Drop for MRoute {
-    fn drop(&mut self) {
-        let _ = self.ctl(MRT_DONE, &1i32);
     }
 }
 

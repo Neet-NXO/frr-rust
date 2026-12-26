@@ -346,6 +346,7 @@ impl Engine {
     fn reset_reason(&self, p: &Peer) -> (String, Option<u8>) {
         let told = |s: &str| format!("{s} (n/a)");
         match &p.last_notify {
+            _ if p.conf.shutdown.as_deref() == Some(crate::config::NO_AS) => (told("No AS number"), None),
             _ if p.conf.shutdown.is_some() => (told("Admin. shutdown"), Some(11)),
             Some((sent, n)) => (format!("Notification {} ({})", if *sent { "sent" } else { "received" }, notification(n)), Some(if *sent { 14 } else { 13 })),
             None => match &p.last_reset {
@@ -383,7 +384,7 @@ impl Engine {
     pub(super) fn show_neighbors(&self, inst: usize, fam: Option<Family>, only: Option<PeerId>, gr: bool, js: bool) -> String {
         let mut o = String::new();
         let mut all = Map::new();
-        for p in self.live_peers().filter(|p| p.inst == inst && only.is_none_or(|i| p.id == i)) {
+        for p in self.live_peers().filter(|p| p.inst == inst && only.is_none_or(|i| p.id == i) && self.up.is_none_or(|u| u == p.sess.is_some())) {
             if fam.is_some_and(|f| only.is_none() && !p.conf.families().iter().any(|x| x.afi_safi().0 == f.afi_safi().0)) {
                 continue;
             }
@@ -492,7 +493,7 @@ impl Engine {
                 let _ = writeln!(o, " Belongs to the subnet range group: {r}");
             }
         }
-        if p.conf.shutdown.is_some() || c.shutdown {
+        if p.conf.shutdown.as_deref().is_some_and(|m| m != crate::config::NO_AS) || c.shutdown {
             let _ = writeln!(o, " Administratively shut down");
         }
         let rid = p.sess.as_ref().map_or(Ipv4Addr::UNSPECIFIED, |_| Ipv4Addr::from(p.remote_id));
@@ -636,7 +637,7 @@ impl Engine {
             line(true, &format!("    {name}-mode: {}{}{}", if adv { "advertised" } else { "" }, if adv && rcv { ", " } else { "" }, if rcv { "received" } else { "" }));
         }
         if let Some(l) = &p.orf[f as usize] {
-            line(true, &format!("Outbound Route Filter (ORF): received ({} entries)", l.0.len()));
+            line(true, &format!("Outbound Route Filter (ORF): received ({} entries)", l.rules().len()));
         }
         line(p.orf_wait.contains(&f), "First update is deferred until ORF or ROUTE-REFRESH is received");
         line(a.rr_client, "Route-Reflector Client");
@@ -768,7 +769,7 @@ impl Engine {
         if p.conf.dynamic {
             put("dynamicPeer", true.into());
         }
-        if p.conf.shutdown.is_some() || c.shutdown {
+        if p.conf.shutdown.as_deref().is_some_and(|m| m != crate::config::NO_AS) || c.shutdown {
             put("adminShutDown", true.into());
         }
         put("bgpVersion", 4.into());
@@ -897,7 +898,7 @@ impl Engine {
             put("afDependentCap", json!({ "orfType": 64, "orfPrefixList": l }));
         }
         if let Some(l) = &p.orf[f as usize] {
-            put("orfRecvdCounter", l.0.len().into());
+            put("orfRecvdCounter", l.rules().len().into());
         }
         for (k, on) in [
             ("orfFirstUpdate", p.orf_wait.contains(&f)),

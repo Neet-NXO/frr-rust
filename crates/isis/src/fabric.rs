@@ -6,6 +6,7 @@ use crate::engine::*;
 use crate::tlv::*;
 use igp::timer::Ms;
 use rib_api::InterfaceAddr;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Between CSNPs after a change, in milliseconds.
@@ -16,7 +17,7 @@ const SYNC_MIN: Ms = 5000;
 pub const NO_TIER: u8 = 15;
 
 /// The database comes from one neighbour first, before there are others.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Sync {
     #[default]
     Pending,
@@ -26,7 +27,7 @@ pub(crate) enum Sync {
 }
 
 /// What became of an LSP, for `show openfabric flooding`.
-#[derive(Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Flooding {
     pub from: Option<String>,
     pub at: Ms,
@@ -45,8 +46,8 @@ pub struct Fabric {
     pub(crate) sync: Sync,
     pub(crate) hops: Hops,
     /// The computed tier; second, one that waits until it has proved stable.
-    tier: Option<u8>,
-    waiting: Option<u8>,
+    pub(crate) tier: Option<u8>,
+    pub(crate) waiting: Option<u8>,
     pub log: BTreeMap<LspId, Flooding>,
 }
 
@@ -147,12 +148,18 @@ impl Engine {
         all
     }
 
+    pub(crate) fn fabric_hops(&mut self) {
+        if self.conf.fabric {
+            self.fabric.hops = self.hops_from(&self.fabric_links(), self.conf.sys);
+        }
+    }
+
     /// After each computation of the routes.
     pub(crate) fn fabric_topology(&mut self) {
         if !self.conf.fabric {
             return;
         }
-        self.fabric.hops = self.hops_from(&self.fabric_links(), self.conf.sys);
+        self.fabric_hops();
         if self.tier() == NO_TIER && self.fabric.waiting.is_none() {
             // When the topology has settled.
             self.timers.set(T::Tier, self.now + 2 * self.tier_wait());

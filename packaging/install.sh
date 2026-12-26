@@ -22,8 +22,8 @@ case "${1:-}" in
 *) sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac
 
-# Two programs of these names cannot be told apart.
-if [ ! -f $list ] && [ -e /usr/sbin/frr ] || [ ! -f $list ] && command -v vtysh >/dev/null; then
+# Two programs of these names cannot be told apart. $list.new: this has been broken off.
+if [ ! -f $list ] && [ ! -f $list.new ] && { [ -e /usr/sbin/frr ] || command -v vtysh >/dev/null; }; then
 	echo "there is an FRR already: remove its package first (its configuration can stay)" >&2
 	exit 1
 fi

@@ -22,7 +22,7 @@ const LIMIT: Duration = Duration::from_secs(120);
 pub(super) struct Rules {
     /// When our configuration was complete, and that of the others.
     pub loaded: Option<Instant>,
-    all_loaded: Option<Instant>,
+    pub all_loaded: Option<Instant>,
     /// When the first routes were allowed.
     pub open: Option<Instant>,
     /// Who wants to know that.
@@ -63,6 +63,10 @@ impl Rules {
     /// The filters stay as they are for now.
     pub fn locked(&self) -> bool {
         self.turn != Turn::Rules
+    }
+    /// Filters of a previous run are still in effect.
+    pub fn has_old(&self) -> bool {
+        self.old.is_some()
     }
     pub fn old_marks(&self) -> impl Iterator<Item = &u32> {
         self.old.iter().flat_map(|o| &o.marks)
@@ -175,10 +179,15 @@ impl Server {
         }
     }
 
+    /// It is there, or will be back.
+    pub(super) fn has_bgp(&self) -> bool {
+        self.holds.contains_key(&Proto::Bgp) || self.clients.values().any(|c| c.proto == Proto::Bgp)
+    }
+
     /// When the old Flowspec filters go at the latest.
     fn old_flows_end(&self) -> Option<Instant> {
         let o = self.rules.old.as_ref().filter(|o| !o.replaced)?;
-        if self.holds.contains_key(&Proto::Bgp) || self.clients.values().any(|c| c.proto == Proto::Bgp) {
+        if self.has_bgp() {
             // BGP itself goes on without neighbours that do not answer. This is for when it hangs.
             return Some(o.since? + o.limit.unwrap_or(LIMIT) + Duration::from_secs(5));
         }

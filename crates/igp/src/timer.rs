@@ -1,4 +1,5 @@
-//! Timers of an engine, in milliseconds since an arbitrary start.
+//! Timers of an engine, in milliseconds since an arbitrary start, which is the same for all
+//! processes: see [`crate::rt::now`].
 
 use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
@@ -48,6 +49,10 @@ impl<K: Copy + Ord + Hash> Timers<K> {
     pub fn active(&self, k: K) -> bool {
         self.at.contains_key(&k)
     }
+    /// All that are set, the next one first.
+    pub fn iter(&self) -> impl Iterator<Item = (K, Ms)> + '_ {
+        self.queue.iter().map(|(t, k)| (*k, *t))
+    }
     pub fn next(&self) -> Option<Ms> {
         self.queue.first().map(|x| x.0)
     }
@@ -63,6 +68,13 @@ impl<K: Copy + Ord + Hash> Timers<K> {
     }
 }
 
+impl<K: Copy + Ord + Hash> FromIterator<(K, Ms)> for Timers<K> {
+    fn from_iter<I: IntoIterator<Item = (K, Ms)>>(i: I) -> Timers<K> {
+        let at: HashMap<K, Ms> = i.into_iter().collect();
+        Timers { queue: at.iter().map(|(k, t)| (*t, *k)).collect(), at }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,6 +86,8 @@ mod tests {
         t.set('a', 3);
         t.set_min('b', 7);
         assert_eq!(t.next(), Some(3));
+        assert_eq!(t.iter().collect::<Vec<_>>(), [('a', 3), ('b', 5)]);
+        assert_eq!(t.iter().collect::<Timers<_>>().queue, t.queue);
         assert_eq!(t.pop(2), None);
         assert_eq!(t.pop(9), Some('a'));
         t.cancel('b');

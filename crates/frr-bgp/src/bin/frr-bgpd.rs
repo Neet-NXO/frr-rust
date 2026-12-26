@@ -5,12 +5,17 @@
 //!           [--locator NAME,PREFIX,BLOCK,NODE,FUNCTION[,usid]]...
 //!           [--vni VNI,ADDRESS[,VRF[,l3]]]... [--host VNI,MAC[,IP]]...
 //!   frr-bgpd --socket PATH -c "show bgp summary"      send a command
+//!   frr-bgpd -f bgpd.conf --after PATH [...]          go on in the place of the one with this
+//!                                                     socket, and say how long it took
 
 use frr_bgp::daemon::{self, Bgp};
 use frr_bgp::session::Options;
+use module_api::handover::{self, In, Out};
 use rib_api::RibEvent;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -26,6 +31,7 @@ fn run() -> Result<(), String> {
     let mut file = None;
     let mut socket = "/run/frr-bgpd.sock".to_string();
     let mut opt = Options::default();
+    let mut after = None;
     let mut cmds: Vec<String> = vec![];
     let mut listen = vec![];
     let mut events = vec![];
@@ -35,6 +41,7 @@ fn run() -> Result<(), String> {
         match a.as_str() {
             "-f" => file = Some(v()?),
             "--socket" => socket = v()?,
+            "--after" => after = Some(v()?),
             "--port" | "-p" => opt.port = v()?.parse().map_err(|_| "bad port")?,
             "--listen" | "-l" => listen.push(v()?.parse().map_err(|_| "bad address")?),
             "--locator" => events.push(locator(&v()?).ok_or("bad locator")?),
@@ -62,10 +69,27 @@ fn run() -> Result<(), String> {
         Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?,
         None => String::new(),
     };
-    let (bgp, warn) = Bgp::start(daemon::Options { config, sessions: opt, events, ..Default::default() })?;
+    let (bgp, warn) = Bgp::start(daemon::Options { config, sessions: opt, events, takes_over: after.is_some(), ..Default::default() })?;
     for w in warn {
         eprintln!("not supported, ignored: {w}");
     }
+    if let Some(old) = after {
+        take_over(&bgp, &old)?;
+    }
+    let bgp = Arc::new(bgp);
+    let next = format!("{socket}.next");
+    let _ = std::fs::remove_file(&next);
+    let l = UnixListener::bind(&next).map_err(|e| format!("{next}: {e}"))?;
+    let old = bgp.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            match hand_over(&old, s) {
+                Ok(()) => std::process::exit(0),
+                Err(e) => eprintln!("hand-over: {e}"),
+            }
+            old.resume();
+        }
+    });
     let stop = bgp.stopper();
     ctrlc(stop);
     let _ = std::fs::remove_file(&socket);
@@ -89,6 +113,49 @@ fn run() -> Result<(), String> {
     let r = bgp.wait();
     let _ = std::fs::remove_file(&socket);
     r
+}
+
+/// Give everything to the one that has connected.
+fn hand_over(bgp: &Bgp, to: UnixStream) -> Result<(), String> {
+    let start = Instant::now();
+    let mut out = Out::new(to, 1).map_err(|e| e.to_string())?;
+    if let Err(e) = bgp.export(&mut out) {
+        out.give_up(&e);
+        return Err(e);
+    }
+    let mut s = out.finish().map_err(|e| e.to_string())?;
+    let written = start.elapsed();
+    match handover::answer(&mut s, Duration::from_secs(60)) {
+        Ok(Some(b'r')) => {}
+        _ => return Err("the other one has failed".into()),
+    }
+    let ready = Instant::now();
+    bgp.release();
+    let _ = s.write_all(b"g");
+    eprintln!("old: written after {written:.1?}, read after {:.1?}, released after {:.1?}; {}", ready - start, ready.elapsed(), memory());
+    Ok(())
+}
+
+fn take_over(bgp: &Bgp, socket: &str) -> Result<(), String> {
+    let e = |e: std::io::Error| e.to_string();
+    let start = Instant::now();
+    let mut from = In::new(UnixStream::connect(format!("{socket}.next")).map_err(e)?).map_err(e)?;
+    bgp.adopt(None, &mut from)?;
+    let mut s = from.finish().map_err(e)?;
+    let adopted = start.elapsed();
+    s.write_all(b"r").map_err(e)?;
+    if handover::answer(&mut s, Duration::from_secs(60)).map_err(e)? != Some(b'g') {
+        return Err("the other one goes on".into());
+    }
+    bgp.go();
+    eprintln!("new: adopted after {adopted:.1?}, goes on after {:.1?}; {}", start.elapsed(), memory());
+    Ok(())
+}
+
+/// Now and at most.
+fn memory() -> String {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    s.lines().filter(|l| l.starts_with("VmRSS") || l.starts_with("VmHWM")).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(", ")
 }
 
 /// NAME,PREFIX, then the lengths of block, node and function, and `usid`.

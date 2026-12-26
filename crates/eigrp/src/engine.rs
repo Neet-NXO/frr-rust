@@ -6,10 +6,12 @@ use crate::dual::{self, Advert, Dest, Event, From, Nbr, Path};
 use crate::mib::{LinkTraffic, Traffic};
 use crate::packet::{self, auth_of, flag, AuthMode, External, Hello, Metric, Op, Packet, Route, Signer, ROUTE_ACTIVE};
 use filter::{unix_time, Filters, KeyChain};
+use module_api::handover::{bytes, maybe_time, time};
 use module_api::{debug, info, warn};
 use proto_rt::ifaces::ipv4_of;
 use proto_rt::{Ifaces, Rng, Timers};
 use rib_api::{InterfaceInfo, NextHop, NextHopGroup, Prefix, Proto, RouteAttrs, RouteBatch, VrfId};
+use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -40,7 +42,7 @@ pub enum Out {
     Routes(RouteBatch),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 enum Timer {
     Hello(u32),
     Hold(Nbr),
@@ -83,15 +85,29 @@ impl Link {
 }
 
 /// A packet that must arrive.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Item {
+    #[serde(with = "encoded")]
     packet: Arc<Packet>,
+    #[serde(with = "maybe_time")]
     first: Option<Instant>,
     tries: u32,
 }
 
-#[derive(Clone, Debug)]
+mod encoded {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(p: &Packet, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(&p.encode(None))
+    }
+    pub fn deserialize<'a, D: Deserializer<'a>>(d: D) -> Result<Arc<Packet>, D::Error> {
+        Packet::decode(&bytes::deserialize(d)?).map(Arc::new).map_err(de::Error::custom)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Neighbor {
+    #[serde(with = "time")]
     pub since: Instant,
     pub hold: Duration,
     /// Software, and version of the route entries.
@@ -99,7 +115,7 @@ pub struct Neighbor {
     greeted: bool,
     acknowledged: bool,
     queue: VecDeque<Item>,
-    /// Number and contents of the last one received. FRR uses numbers twice.
+    /// Number and digest of the last one received. FRR uses numbers twice.
     pub last: Option<(u32, u64)>,
     pub srtt: Option<Duration>,
     rttvar: Duration,
@@ -157,7 +173,7 @@ impl Neighbor {
 }
 
 /// What the rest of the router has from us.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Installed {
     hops: Vec<NextHop>,
     metric: u32,
@@ -165,7 +181,7 @@ struct Installed {
     tag: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Foreign {
     tag: u32,
     metric: u32,
@@ -180,13 +196,21 @@ struct Work {
     replies: BTreeMap<Nbr, BTreeSet<Prefix>>,
 }
 
+/// This is what a new process gets from an old one, see [`Engine::adopt`]. So the fields that
+/// are not skipped, and those of the types in them, are a format: there can be new ones with
+/// `serde(default)`, but the others keep their names and meanings.
+#[derive(Serialize, Deserialize)]
 pub struct Engine {
     pub asn: u16,
     pub vrf: VrfId,
     pub id: Ipv4Addr,
+    #[serde(skip)]
     pub conf: Instance,
+    #[serde(skip)]
     filters: Arc<Filters>,
+    #[serde(skip)]
     pub debug: Arc<BTreeSet<String>>,
+    #[serde(skip)]
     pub links: BTreeMap<u32, Link>,
     pub neighbors: BTreeMap<Nbr, Neighbor>,
     up: BTreeSet<Nbr>,
@@ -194,17 +218,23 @@ pub struct Engine {
     connected: BTreeMap<(Prefix, u32), Metric>,
     foreign: BTreeMap<(Prefix, Proto), Foreign>,
     fib: BTreeMap<Prefix, Installed>,
+    /// Nothing, unless `redistributed` has been called without `done`.
+    #[serde(skip)]
     work: Work,
     /// Of the last reliable packet.
     seq: u32,
     serial: u64,
     timers: Timers<Timer>,
-    rng: Rng,
+    #[serde(skip, default = "Rng::from_system")]
+    pub rng: Rng,
+    #[serde(skip)]
     batch: RouteBatch,
     pub(crate) traffic: Traffic,
     pub(crate) link_traffic: BTreeMap<u32, LinkTraffic>,
     /// When we have last told that a packet was not authentic.
+    #[serde(default, with = "maybe_time")]
     complained: Option<Instant>,
+    #[serde(skip)]
     pub out: Vec<Out>,
 }
 
@@ -219,16 +249,6 @@ fn proto_number(p: Proto) -> u8 {
         Proto::Connected => 11,
         _ => 0,
     }
-}
-
-fn hash(p: &Packet) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    (p.op as u8, p.flags, p.routes.len()).hash(&mut h);
-    for r in &p.routes {
-        (r.prefix, r.nexthop, r.metric, r.tag, r.flags, r.external).hash(&mut h);
-    }
-    h.finish()
 }
 
 fn unreachable(prefix: Prefix) -> Route {
@@ -295,10 +315,7 @@ impl Engine {
         if old.weights != conf.weights {
             self.reset(|_| true, "metric changed", now);
         }
-        let mut links = BTreeMap::new();
-        for i in all.ifs.values().filter(|i| i.vrf == self.vrf) {
-            links.insert(i.ifindex, self.link(i, ifs.get(&i.name).map(|c| c.1.clone()).unwrap_or_default()));
-        }
+        let links = self.links_of(all, ifs);
         // Neighbors that we cannot or must not talk to any more. They are told through
         // the interface as it was.
         let gone = |links: &BTreeMap<u32, Link>, n: &Nbr, old: &BTreeMap<u32, Link>| {
@@ -356,6 +373,28 @@ impl Engine {
             let all: Vec<Nbr> = self.up.iter().filter(|n| n.0 == i).copied().collect();
             all.into_iter().for_each(|n| self.send_table(n, true, now));
         }
+    }
+
+    fn links_of(&self, all: &Ifaces, ifs: &BTreeMap<String, (String, IfConf)>) -> BTreeMap<u32, Link> {
+        let here = all.ifs.values().filter(|i| i.vrf == self.vrf);
+        here.map(|i| (i.ifindex, self.link(i, ifs.get(&i.name).map(|c| c.1.clone()).unwrap_or_default()))).collect()
+    }
+
+    /// Go on with what another process has written. `joined`: where it receives. Nobody is told
+    /// anything; the next [`Engine::configure`] finds out about what is different by then.
+    pub fn adopt(&mut self, conf: &Instance, filters: &Arc<Filters>, all: &Ifaces, ifs: &BTreeMap<String, (String, IfConf)>, joined: &BTreeSet<u32>) {
+        self.conf = conf.clone();
+        self.filters = filters.clone();
+        self.batch = RouteBatch::new(self.vrf);
+        self.links = self.links_of(all, ifs);
+        for (i, l) in &mut self.links {
+            l.running &= !l.speaks() || joined.contains(i);
+        }
+    }
+
+    /// What is redistributed.
+    pub fn foreign(&self) -> impl Iterator<Item = (Prefix, Proto)> + '_ {
+        self.foreign.keys().copied()
     }
 
     fn choose_id(&mut self, all: &Ifaces) {
@@ -900,6 +939,9 @@ impl Engine {
         }
         let Some(x) = self.neighbors.get_mut(&n) else { return };
         self.timers.set(Timer::Hold(n), now + x.hold);
+        // As long as it has not confirmed our first packet, its own is no new beginning. Otherwise
+        // both could go on forever to answer the other one's with another one.
+        let known = x.greeted && x.acknowledged;
         if p.ack != 0 {
             self.acked(n, p.ack, now);
         }
@@ -912,13 +954,13 @@ impl Engine {
             self.link_traffic.entry(n.0).or_default().unexpected += 1;
             return;
         }
-        let this = (p.seq, hash(p));
+        let this = (p.seq, p.digest());
         if x.last == Some(this) {
             return self.acknowledge(n, p.seq);
         }
         let first = p.op == Op::Update && p.flags & flag::INIT != 0 && p.flags & flag::RESTART == 0;
         if first {
-            if x.greeted {
+            if known {
                 info!("eigrp {}: neighbor {} ({}) is down: peer restarted", self.asn, n.1, self.name(n.0));
                 if self.up.contains(&n) {
                     self.notify_down(n);
@@ -1075,6 +1117,17 @@ impl Engine {
     }
 
     // ---- Time
+
+    pub fn next_hello(&self) -> Option<Instant> {
+        self.timers.iter().find(|t| matches!(t.0, Timer::Hello(_))).map(|t| t.1)
+    }
+    /// Only the hellos of `tick`. They have no numbers, so they can still be sent while
+    /// another process begins to go on with what this one was.
+    pub fn hellos(&mut self, now: Instant) {
+        let due = self.timers.iter().take_while(|t| t.1 <= now);
+        let due: Vec<u32> = due.filter_map(|(t, _)| if let Timer::Hello(i) = t { Some(*i) } else { None }).collect();
+        due.into_iter().for_each(|i| self.hello(i, now));
+    }
 
     pub fn tick(&mut self, now: Instant) {
         while let Some(t) = self.timers.pop(now) {

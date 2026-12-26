@@ -9,13 +9,14 @@
 use super::*;
 use crate::debug::{self, dbg_log};
 use rib_api::{Esi, Mac, NextHopStatus, Proto};
+use serde::{Deserialize, Serialize};
 
 /// For OSPF or IS-IS to become adjacent and to compute routes.
 const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Something that the RIB told and has not repeated yet.
 #[derive(PartialEq, Eq, Hash, Debug)]
-enum Known {
+pub(super) enum Known {
     Interface(u32, String),
     Vrf(VrfId, String),
     Route(VrfId, Proto, rib_api::Prefix),
@@ -26,15 +27,40 @@ enum Known {
     Segment(Esi),
 }
 
-#[derive(Default)]
+/// Its fields are a format: see `handover`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct Rejoin {
     /// Until then the RIB is still finding out.
-    until: Option<Instant>,
+    #[serde(with = "handover::maybe_time")]
+    pub(super) until: Option<Instant>,
+    /// It has had enough time already, and will say when it has told everything.
+    #[serde(skip)]
+    ready: bool,
     /// Next hops that were reachable and are not at the moment.
-    late: HashMap<(VrfId, IpAddr, u32), NextHopStatus>,
-    unseen: HashSet<Known>,
+    #[serde(with = "handover::map")]
+    pub(super) late: HashMap<(VrfId, IpAddr, u32), NextHopStatus>,
+    #[serde(skip)]
+    pub(super) unseen: HashSet<Known>,
     /// What it said last about them; it may still be reading its configuration.
-    bindings: Vec<(rib_api::Prefix, u32)>,
+    pub(super) bindings: Vec<(rib_api::Prefix, u32)>,
+}
+
+impl Known {
+    /// What an event is about.
+    pub(super) fn of(ev: &RibEvent) -> Vec<Known> {
+        vec![match ev {
+            RibEvent::Interface(i) => Known::Interface(i.ifindex, i.name.clone()),
+            RibEvent::Vrf(v) => Known::Vrf(v.id, v.name.clone()),
+            RibEvent::Redistribute { vrf, routes } => return routes.iter().map(|r| Known::Route(*vrf, r.proto, r.prefix)).collect(),
+            RibEvent::Locator(l) => Known::Locator(l.name.clone()),
+            RibEvent::StaticSid(s) => Known::StaticSid(s.sid),
+            RibEvent::Vni(v) => Known::Vni(v.vni),
+            RibEvent::LocalMac(m) => Known::Mac(m.vni, m.mac, m.ip),
+            RibEvent::Segment(s) => Known::Segment(s.esi),
+            _ => return vec![],
+        }]
+    }
 }
 
 /// What goes to the RIB in order.
@@ -43,7 +69,6 @@ pub(super) enum Fib {
     /// All routes have been sent: drop those of the process before this one.
     Sweep,
     /// Say that all before this has been sent.
-    #[cfg(test)]
     Reached(Sender<()>),
 }
 
@@ -54,7 +79,6 @@ pub(super) fn fib_thread(spawn: &Spawn, r: &Arc<dyn RibClient>) -> std::io::Resu
     let send = move |x| match x {
         Fib::Routes(b) => r.submit(b),
         Fib::Sweep => r.sweep(),
-        #[cfg(test)]
         Fib::Reached(tx) => {
             let _ = tx.send(());
             Ok(())
@@ -64,9 +88,11 @@ pub(super) fn fib_thread(spawn: &Spawn, r: &Arc<dyn RibClient>) -> std::io::Resu
     Ok(tx)
 }
 
-/// Routes that an earlier process left in the RIB.
+/// Routes that an earlier process left in the RIB. Its fields are a format: see `handover`.
+#[derive(Serialize, Deserialize)]
 pub(super) struct Left {
-    since: Instant,
+    #[serde(with = "handover::time")]
+    pub(super) since: Instant,
     /// The neighbours have sent everything. Next hops may still be looked up.
     synced: bool,
     gone: bool,
@@ -92,7 +118,7 @@ impl Engine {
         self.rib = Some(r.clone());
         self.left.limit = None;
         self.tell_limit();
-        self.rejoin = Rejoin { until: Some(Instant::now() + PATIENCE), late: HashMap::new(), unseen: self.known(), bindings: vec![] };
+        self.rejoin = Rejoin { until: Some(Instant::now() + PATIENCE), late: HashMap::new(), unseen: self.known(), ..Default::default() };
         // First what the rest refers to.
         self.subscribe();
         for i in &self.advertise {
@@ -108,6 +134,30 @@ impl Engine {
         self.gate_rejoin(&*r);
         self.resend_evpn(&*r);
         self.mark();
+    }
+
+    /// Another process has told the RIB everything, and what it knew we know as well. This is
+    /// another connection: the RIB tells everything again, and has to know who asks.
+    pub(super) fn rib_again(&mut self) {
+        let Some(r) = self.rib.clone() else { return };
+        self.rejoin.ready = self.rejoin.until.is_none();
+        self.rejoin.until.get_or_insert(Instant::now() + PATIENCE);
+        self.rejoin.unseen = self.known();
+        self.subscribe();
+        for n in self.nhs.list.iter().filter(|n| n.refs > 0 && scope::of(n.addr) == 0) {
+            let _ = r.track_colored(self.insts[n.inst as usize].vrf, n.addr, n.color);
+        }
+        if self.rejoin.ready {
+            let _ = r.sync(self.synced + 1);
+        }
+    }
+
+    /// The RIB has answered everything that it was asked before.
+    pub(super) fn rib_synced(&mut self, n: u64) {
+        self.synced = n;
+        if self.rejoin.ready {
+            self.rejoined();
+        }
     }
 
     fn known(&self) -> HashSet<Known> {
@@ -175,7 +225,9 @@ impl Engine {
         if self.rejoin.until.is_none() {
             return Some(ev);
         }
-        let unseen = &mut self.rejoin.unseen;
+        for k in Known::of(&ev) {
+            self.rejoin.unseen.remove(&k);
+        }
         match &ev {
             RibEvent::NextHop(s) => {
                 let k = (s.vrf, s.addr, s.color);
@@ -187,18 +239,6 @@ impl Engine {
                     return None;
                 }
             }
-            RibEvent::Interface(i) => drop(unseen.remove(&Known::Interface(i.ifindex, i.name.clone()))),
-            RibEvent::Vrf(v) => drop(unseen.remove(&Known::Vrf(v.id, v.name.clone()))),
-            RibEvent::Redistribute { vrf, routes } => {
-                for r in routes {
-                    unseen.remove(&Known::Route(*vrf, r.proto, r.prefix));
-                }
-            }
-            RibEvent::Locator(l) => drop(unseen.remove(&Known::Locator(l.name.clone()))),
-            RibEvent::StaticSid(s) => drop(unseen.remove(&Known::StaticSid(s.sid))),
-            RibEvent::Vni(v) => drop(unseen.remove(&Known::Vni(v.vni))),
-            RibEvent::LocalMac(m) => drop(unseen.remove(&Known::Mac(m.vni, m.mac, m.ip))),
-            RibEvent::Segment(s) => drop(unseen.remove(&Known::Segment(s.esi))),
             RibEvent::LabelBindings(l) => {
                 self.rejoin.bindings.clone_from(l);
                 return None;
@@ -217,6 +257,9 @@ impl Engine {
     /// The RIB had enough time: what is missing is gone.
     pub(super) fn rejoined(&mut self) {
         let old = std::mem::take(&mut self.rejoin);
+        if old.until.is_none() {
+            return;
+        }
         for s in old.late.into_values() {
             self.rib_event(RibEvent::NextHop(s));
         }
@@ -245,7 +288,10 @@ impl Engine {
                 Known::Segment(esi) => RibEvent::SegmentGone { esi },
             });
         }
-        self.sweep_routes();
+        // All its routes are those that we know, unless it was a RIB without any.
+        if !old.ready {
+            self.sweep_routes();
+        }
         self.mark();
     }
 

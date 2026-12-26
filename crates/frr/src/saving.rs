@@ -497,12 +497,18 @@ impl Host {
         Ok(errors)
     }
 
-    /// The end is near: save what is still to be saved, and nothing after that.
+    /// The end is near: save what is still to be saved. Nobody changes anything after that.
     pub fn finish(&self) {
+        if lock(&self.saver.s).end {
+            return;
+        }
         let end = Instant::now() + END;
         while Instant::now() < end {
             if let Some(c) = self.try_committing() {
                 self.save(&c);
+                // Never released. What would come now, or be taken back now, is neither saved
+                // nor known to the next process.
+                std::mem::forget(c);
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -510,6 +516,8 @@ impl Host {
         self.saver.on.store(false, Ordering::Relaxed);
         lock(&self.saver.s).end = true;
         self.saver.wake.notify_all();
+        // In an upgrade another process goes on from here.
+        self.last_snapshot();
     }
 
     /// What to compare the running configuration with. False: the file is not the one that

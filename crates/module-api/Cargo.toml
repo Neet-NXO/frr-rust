@@ -12,3 +12,5 @@ workspace = true
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 rib-api = { path = "../rib-api" }
+rmp-serde = "1"
+rustix = { version = "1", features = ["net", "time"] }

@@ -34,7 +34,7 @@ impl Server {
                 json!({ "dynamicStart": self.pool.dynamic.0, "dynamicEnd": self.pool.dynamic.1, "chunks": used })
             }
             ["fpm", ..] => self.json_fpm(),
-            ["ipv6", "nd", "ra-interfaces"] => self.json_ra(),
+            ["ipv6", "nd", "ra-interfaces"] => self.json_ra(&|_| true),
             ["evpn", rest @ ..] => self.json_evpn(rest)?,
             ["segment-routing", "srv6", rest @ ..] => self.json_srv6(rest)?,
             ["pbr", rest @ ..] => self.json_pbr(rest)?,
@@ -72,8 +72,8 @@ impl Server {
         j
     }
 
-    fn json_ra(&self) -> Json {
-        Json::from_iter(self.ra.sending().map(|(i, name, every)| {
+    pub(super) fn json_ra(&self, inside: &dyn Fn(&str) -> bool) -> Json {
+        Json::from_iter(self.ra.sending().filter(|s| inside(s.1)).map(|(i, name, every)| {
             let routers = self.ra.routers.iter().filter(|r| r.0 .0 == i).map(|((_, a), m)| {
                 json!({ "address": a.to_string(), "mac": m.map_or(String::new(), |m| fmt_mac(&m)) })
             }).collect::<Vec<_>>();

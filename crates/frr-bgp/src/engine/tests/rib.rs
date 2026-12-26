@@ -236,6 +236,30 @@ impl Mock {
     }
 }
 
+/// For [`Mock::end`].
+pub(super) struct Before {
+    state: Vec<String>,
+    calls: [usize; 4],
+}
+
+impl Mock {
+    fn calls(&self) -> [usize; 4] {
+        [self.order.lock().unwrap().len(), self.ranges.lock().unwrap().len(), self.swept.lock().unwrap().len(), self.limits.lock().unwrap().len()]
+    }
+    /// Another connection of BGP: what belongs to the old one goes away.
+    pub(super) fn begin(&self, e: &Engine) -> Before {
+        let b = Before { state: self.state(e), calls: self.calls() };
+        self.tracked.lock().unwrap().clear();
+        *self.sub.lock().unwrap() = None;
+        b
+    }
+    /// It wants to know the same, and has said nothing.
+    pub(super) fn end(&self, e: &Engine, b: Before) {
+        assert_eq!(b.state.join("\n"), self.state(e).join("\n"));
+        assert_eq!(b.calls, self.calls());
+    }
+}
+
 impl Net {
     /// The RIB restarts and knows nothing any more.
     pub(super) fn replace_rib(&mut self) -> Option<Arc<Mock>> {
@@ -380,6 +404,16 @@ fn suppress_fib_pending() {
     n.run();
     assert_ne!(n.adv(12, P), "-");
     n.finish();
+    // Switched on later: the RIB says nothing about what it has got before.
+    let (mut n, _m) = start(&[11, 12], "");
+    n.send(11, P, "");
+    nh(&mut n, 0, 11, true, true, 0);
+    assert_ne!(n.adv(12, P), "-");
+    n.conf(&conf(&[11, 12], " bgp suppress-fib-pending 0\n"));
+    assert_ne!(n.adv(12, P), "-");
+    n.send(11, "20.0.0.0/8", "");
+    assert_eq!(n.adv(12, "20.0.0.0/8"), "-");
+    n.finish();
 }
 
 fn iface(n: &mut Net, up: bool) {
@@ -400,6 +434,13 @@ fn interfaces_next_hops_and_failover() {
     nh(&mut n, 0, 11, true, true, 0);
     assert_eq!(n.adv(12, P), "nh=10.0.0.11 path=65000,65011");
     assert_eq!(n.adv(12, "2001:db8::/32"), "nh=fd00::1 path=65000 med=0");
+    // Another address: only what has our next hop in it is sent again.
+    for x in [11, 12, 2] {
+        n.log(x);
+    }
+    link(&mut n, 3, "eth0", &["10.0.0.1/24", "fd00::2/64", "fe80::1/64"], true);
+    assert_eq!(n.adv(12, "2001:db8::/32"), "nh=fd00::2 path=65000 med=0");
+    assert_eq!([11, 12, 2].map(|x| n.log(x).len()), [0, 1, 0]);
     // Interface down: external sessions end at once, internal ones stay.
     iface(&mut n, false);
     assert!(n.sims[&12].closed.is_none());
@@ -410,9 +451,23 @@ fn interfaces_next_hops_and_failover() {
 }
 
 #[test]
+fn a_session_before_its_interface() {
+    let m = Arc::new(Mock::default());
+    let mut n = Net::new(Some(m), &conf(&[11], " address-family ipv6 unicast\n neighbor 10.0.0.11 activate\n network 2001:db8::/32\n exit-address-family\n no bgp network import-check\n"));
+    n.up(11);
+    n.run();
+    assert_eq!(n.adv(11, "2001:db8::/32"), "nh=::ffff:10.0.0.1 path=65000 med=0");
+    iface(&mut n, true);
+    assert_eq!(n.adv(11, "2001:db8::/32"), "nh=fd00::1 path=65000 med=0");
+    iface(&mut n, false);
+    assert!(n.e.peer(n.sims[&11].id).sess.is_none());
+    n.finish();
+}
+
+#[test]
 fn vrf_instances_follow_the_kernel() {
     let m = Arc::new(Mock::default());
-    let mut n = Net::new(Some(m.clone()), "router bgp 65000 vrf RED\n bgp router-id 10.0.0.1\n no bgp ebgp-requires-policy\n neighbor 10.0.0.11 remote-as 65011\n");
+    let mut n = Net::new(Some(m.clone()), "router bgp 65000 vrf RED\n bgp router-id 10.0.0.1\n no bgp ebgp-requires-policy\n neighbor 10.0.0.11 remote-as 65011\n neighbor D peer-group\n neighbor D remote-as external\n bgp listen range 10.0.0.16/28 peer-group D\n");
     assert!(n.started.is_empty(), "waits for the VRF to exist");
     let vrf = |id| RibEvent::Vrf(VrfInfo { id: VrfId(id), name: "RED".into(), table: 100, router_id: None });
     n.e.handle(Event::Rib(vrf(7)));
@@ -420,10 +475,13 @@ fn vrf_instances_follow_the_kernel() {
     n.send(11, P, "");
     nh(&mut n, 7, 11, true, true, 0);
     assert_eq!(m.get(7, P), "10.0.0.11 [20/0]");
+    let (reply, _rx) = tokio::sync::oneshot::channel();
+    n.e.handle(Event::Dynamic { inst: Some("RED".into()), addr: ip(17), reply });
+    n.up_with(17, |o| o.asn = 65017);
     n.e.handle(Event::Rib(RibEvent::VrfGone { id: VrfId(7), name: "RED".into() }));
     n.run();
     assert!(n.started.is_empty());
-    assert_eq!(n.sims[&11].closed.as_ref().unwrap().code, 6);
+    assert!([11, 17].iter().all(|x| n.sims[x].closed.as_ref().unwrap().code == 6));
     n.finish();
 }
 
@@ -565,9 +623,9 @@ fn routes_of_an_earlier_process_go_when_all_is_there() {
         assert_eq!(swept(&mut n, &m), [1], "once");
         n.finish();
     }
-    let (mut n, m) = start(&[11, 12], " bgp graceful-restart rib-stale-time 1\n");
+    let (mut n, m) = start(&[11, 12], " bgp graceful-restart rib-stale-time 60\n");
     assert_eq!(swept(&mut n, &m), [0; 0]);
-    std::thread::sleep(Duration::from_secs(1));
+    n.e.left.since -= Duration::from_secs(60);
     assert_eq!(swept(&mut n, &m), [0], "time is up");
     n.finish();
 }
@@ -694,4 +752,23 @@ fn a_vrf_that_vanished_with_the_rib() {
     end_of_patience(&mut n);
     // The RIB has removed its routes with it.
     assert!(n.e.vrfs.is_empty() && n.sims[&11].closed.is_some());
+}
+
+/// Some neighbours close the connection as soon as they have read that we go. That is not to
+/// withdraw what stays in the kernel for the next process.
+#[test]
+fn routes_stay_at_the_end() {
+    for back in [false, true] {
+        let (mut n, m) = start(&[11], "");
+        n.send(11, P, "path=65011");
+        nh(&mut n, 0, 11, true, true, 0);
+        assert_ne!(m.get(0, P), "-");
+        let (tx, rx) = crossbeam_channel::unbounded();
+        n.e.rx = rx;
+        let (peer, epoch) = (n.sims[&11].id, n.sims[&11].epoch);
+        tx.send(Event::Stop { back }).unwrap();
+        tx.send(Event::Down { peer, epoch, why: Down::Lost("connection closed by peer") }).unwrap();
+        n.e.run();
+        assert_ne!(m.get(0, P), "-", "back: {back}");
+    }
 }

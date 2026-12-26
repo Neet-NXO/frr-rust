@@ -7,6 +7,7 @@ use module_api::snmp::{index_of, trap, Trap, Value};
 use proto_rt::cli::uptime;
 use proto_rt::mib::Objects;
 use rib_api::Prefix;
+use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 use std::time::Instant;
 
@@ -15,7 +16,7 @@ pub const ROOT: &[u32] = &[1, 3, 6, 1, 4, 1, 9, 9, 449, 1];
 const IPV4: i32 = 1;
 
 /// Packets of a process, by their kind: first sent, then received.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct Traffic([[u32; 2]; 6]);
 
 impl Traffic {
@@ -35,7 +36,7 @@ impl Traffic {
 }
 
 /// Packets of an interface.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct LinkTraffic {
     /// Sent: those that are to be acknowledged and the others, to the group and to one neighbor.
     pub sent: [[u32; 2]; 2],

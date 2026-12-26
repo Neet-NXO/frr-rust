@@ -2,6 +2,7 @@
 
 use super::*;
 use rib_api::Prefix;
+use serde::{Deserialize, Serialize};
 
 pub const PORT: u16 = 496;
 pub const ANNOUNCE: IpAddr = IpAddr::V4(Ipv4Addr::new(224, 0, 1, 39));
@@ -15,7 +16,7 @@ pub struct AutoRp {
     pub rps: Vec<RpEntry>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpEntry {
     pub addr: IpAddr,
     /// `true`: the range is excluded.

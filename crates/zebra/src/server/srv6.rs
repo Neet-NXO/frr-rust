@@ -12,7 +12,8 @@ pub const SID_METRIC: u32 = 10;
 const DEVICE: &str = "sr0";
 
 /// How a segment is to be in the kernel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Sid {
     dst: Prefix,
     dev: u32,
@@ -23,7 +24,9 @@ struct Sid {
     proto: u8,
 }
 
-#[derive(Default)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct Srv6 {
     sent: BTreeMap<String, Locator>,
     installed: BTreeMap<Ipv6Addr, (Sid, bool)>,

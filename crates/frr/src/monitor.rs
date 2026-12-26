@@ -10,12 +10,10 @@ use crate::notices::Notices;
 use crate::remote::Remote;
 use module_api::log::Level;
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
 
 /// Which modules a terminal wants to hear of. `None`: all.
 type Chosen = Option<BTreeSet<String>>;
@@ -126,30 +124,4 @@ impl State {
             logging::unfollow(id);
         }
     }
-}
-
-/// In the other processes: pass messages on until the management hangs up.
-pub fn feed(s: &mut UnixStream, level: Level, all: bool) {
-    let (id, rx) = logging::follow(level, all);
-    let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
-    // See `Remote::monitor`.
-    let _ = s.write_all(b".");
-    loop {
-        match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok((_, l)) => {
-                if s.write_all(format!("{}\n", l.replace('\n', " ")).as_bytes()).is_err() {
-                    break;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                let mut fds = [sys::watch(&*s, false)];
-                sys::poll(&mut fds, Some(Duration::ZERO));
-                if sys::hung_up(&fds[0]) {
-                    break;
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-    }
-    logging::unfollow(id);
 }

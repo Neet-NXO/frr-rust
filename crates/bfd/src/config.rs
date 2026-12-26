@@ -133,6 +133,12 @@ impl PeerKey {
         }
         Ok(k)
     }
+
+    /// Of the line in the configuration, which does not change from one version to the next.
+    pub fn number(&self) -> u64 {
+        let d = proto_rt::auth::md5(&[self.to_string().as_bytes()]);
+        u64::from_be_bytes(*d.first_chunk().expect("16 bytes"))
+    }
 }
 
 impl fmt::Display for PeerKey {
@@ -198,7 +204,7 @@ impl Settings {
             ["echo", "transmit-interval", v @ ..] => self.echo_tx = ms(no, v)?,
             ["echo", "receive-interval", "disabled"] if !no => self.echo_rx = Some(0),
             ["echo", "receive-interval", v @ ..] => self.echo_rx = ms(no, v)?,
-            ["minimum-ttl", ..] if peer.is_some() && !multihop => {
+            ["minimum-ttl", ..] if peer.is_some_and(|p| !p.multihop && p.mode == PeerMode::Bfd) => {
                 return Err("Minimum TTL is only available for multi hop sessions.".into());
             }
             ["minimum-ttl", ..] if no => self.min_ttl = None,

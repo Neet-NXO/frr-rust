@@ -1,10 +1,11 @@
 //! When to run a calculation after a change.
 
 use crate::timer::Ms;
+use serde::{Deserialize, Serialize};
 
 /// `timers throttle spf DELAY INITIAL-HOLD MAX-HOLD`: the hold time doubles while
 /// changes keep coming.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Throttle {
     hold: Ms,
     last: Option<Ms>,
@@ -61,7 +62,7 @@ pub struct IetfConf {
     pub learn: Ms,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Ietf {
     first: Ms,
     last: Option<Ms>,

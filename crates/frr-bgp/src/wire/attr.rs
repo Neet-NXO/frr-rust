@@ -2,6 +2,7 @@
 
 use super::{aspath, nlri::Family, Notification, Rd};
 use crate::blob::Blob;
+use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -57,7 +58,7 @@ pub const C_LOCAL_AS: u32 = 0xffffff03;
 pub const C_NO_PEER: u32 = 0xffffff04;
 
 /// Way to a destination in another router's VRF through VXLAN.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub struct Overlay {
     pub vni: u32,
     pub router_mac: [u8; 6],
@@ -65,8 +66,9 @@ pub struct Overlay {
     pub esi: [u8; 10],
 }
 
-/// Rarely used attributes, out of line.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+/// Rarely used attributes, out of line. Its fields are a format: see `engine::handover`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Extra {
     pub aggregator: Option<(u32, [u8; 4])>,
     pub originator: Option<[u8; 4]>,
@@ -609,6 +611,11 @@ pub fn community_str(c: u32) -> String {
         C_GSHUT => "graceful-shutdown".into(),
         C_LLGR_STALE => "llgr-stale".into(),
         C_ACCEPT_OWN => "accept-own".into(),
+        0xffff0002 => "route-filter-translated-v4".into(),
+        0xffff0003 => "route-filter-v4".into(),
+        0xffff0004 => "route-filter-translated-v6".into(),
+        0xffff0005 => "route-filter-v6".into(),
+        0xffff0008 => "accept-own-nexthop".into(),
         C_NO_LLGR => "no-llgr".into(),
         C_BLACKHOLE => "blackhole".into(),
         C_NO_EXPORT => "no-export".into(),
@@ -624,6 +631,11 @@ pub fn parse_community(s: &str) -> Option<u32> {
         "graceful-shutdown" => C_GSHUT,
         "llgr-stale" => C_LLGR_STALE,
         "accept-own" => C_ACCEPT_OWN,
+        "route-filter-translated-v4" => 0xffff0002,
+        "route-filter-v4" => 0xffff0003,
+        "route-filter-translated-v6" => 0xffff0004,
+        "route-filter-v6" => 0xffff0005,
+        "accept-own-nexthop" => 0xffff0008,
         "no-llgr" => C_NO_LLGR,
         "blackhole" => C_BLACKHOLE,
         "no-export" => C_NO_EXPORT,

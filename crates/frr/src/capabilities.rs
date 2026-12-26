@@ -180,7 +180,8 @@ impl Rule {
 /// A word, and whether it is a keyword rather than a name or number.
 pub type Word<'a> = (&'a str, bool);
 
-fn fits(pattern: &[&str], w: &[Word]) -> bool {
+/// `*` is any word, `..` any number of them.
+pub fn fits(pattern: &[&str], w: &[Word]) -> bool {
     match pattern {
         [] => true,
         ["..", rest @ ..] => (0..w.len()).any(|i| fits(rest, &w[i..])),
@@ -202,6 +203,12 @@ pub fn hits(rules: &[&'static Rule], s: Section, w: &[Word], typed: bool) -> Opt
         fits(&pattern, w)
     };
     rules.iter().find(of).map(|r| r.needs[0])
+}
+
+/// Whether the last word here hides this and all that could follow. Saves trying what that is.
+pub fn stays_hidden(rules: &[&'static Rule], s: Section, w: &[Word]) -> bool {
+    let Some((word, true)) = w.last() else { return false };
+    rules.iter().any(|r| r.unless.is_empty() && r.words.rsplit(' ').next() == Some(word) && hits(&[*r], s, w, false).is_some())
 }
 
 /// The rest of these lines is somebody's text.

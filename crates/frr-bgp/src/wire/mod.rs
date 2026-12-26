@@ -18,8 +18,9 @@ pub const MSG_KEEPALIVE: u8 = 4;
 pub const MSG_ROUTE_REFRESH: u8 = 5;
 pub const MSG_CAPABILITY: u8 = 6;
 
-/// A NOTIFICATION, either received or to be sent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A NOTIFICATION, either received or to be sent. Its fields are a format: see
+/// `engine::handover`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Notification {
     pub code: u8,
     pub sub: u8,

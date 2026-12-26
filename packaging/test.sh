@@ -152,17 +152,46 @@ kernel_has 0000090A || { vtysh -c 'show ip route' -c 'show interface brief'; fai
 vtysh -c 'show ip bgp' | grep -q 10.9.0.0/16 || fail "not in BGP"
 ok "configuration and routes"
 /usr/sbin/frr -C -f /etc/frr/frr.conf || fail "check"
+/usr/sbin/frr --version | grep -qF "$(ls "$new" | sed -n 's/^frr-rust[-_]\([0-9.]*[0-9]\).*/\1/p' | head -1) " || fail "$(/usr/sbin/frr --version)"
 
-# Nobody is brought back into the group; routes stay, also while nothing runs.
+# The processes stay: they have the same program. Nobody is brought back into the group.
 leave admin frrvty
-booted || stop
+processes() { vtysh -c 'show upgrade' | awk '/^Process/ { on = 1; next } on { print $1, $2 }'; }
+before=$(processes)
+[ "$(echo "$before" | grep -c '^bgp ')" = 1 ] || fail "show upgrade: $(vtysh -c 'show upgrade')"
 put "$next"
 kernel_has 0000090A || fail "the upgrade lost the route"
 id -nG admin | grep -qw frrvty && fail "the upgrade brought admin back"
-start
-ready
+[ "$(processes)" = "$before" ] || fail "other processes after the upgrade: $before; $(processes)"
+# Now all of them are replaced, but the main process is the same.
+main=${pid:-}
+if booted; then main=$(systemctl show -p MainPID frr | cut -d = -f 2); fi
+(while kernel_has 0000090A; do sleep 0.1 || sleep 1; done; echo lost >/tmp/lost) &
+watch=$!
+in_net /usr/sbin/frr upgrade --all || fail "upgrade of all processes"
+kill $watch 2>/dev/null || true
+[ ! -e /tmp/lost ] || fail "the route was gone for a while"
+! processes | grep -qxF "$(echo "$before" | grep '^bgp ')" || fail "bgp has not been replaced"
+kill -0 "$main" && vtysh -c 'show ip bgp' | grep -q 10.9.0.0/16 || fail "not in BGP after the upgrade"
+if booted; then [ "$(systemctl show -p MainPID frr)" = "MainPID=$main" ] && systemctl -q is-active frr || fail "the service has been restarted"; fi
+ok "all processes replaced, one after the other"
 vtysh -c 'show running-config' | grep -q '^ip route 10.9.0.0/16 192.0.2.7' || fail "configuration lost"
 ok upgraded
+
+if booted && command -v frr-upgrade >/dev/null; then
+	rm -rf /tmp/release && mkdir /tmp/release && cp "$next"/$f /tmp/release
+	(cd /tmp/release && sha256sum -- * >SHA256SUMS)
+	# Whoever has the lock and does not install anything is no reason to leave the old program.
+	echo "$$ $(awk '{ print $22 }' /proc/$$/stat)" >/run/frr-upgrade.pid
+	frr-upgrade --from /tmp/release >/tmp/upgrade.log && fail "two upgrades at once"
+	grep -q 'is going on, by process' /tmp/upgrade.log || fail "$(cat /tmp/upgrade.log)"
+	/usr/lib/frr/setup upgrade | grep -q 'this is the program that runs' || fail "the scripts of the package do nothing"
+	: >/run/frr-upgrade.pid
+	frr-upgrade --force --from /tmp/release >/tmp/upgrade.log || fail "frr-upgrade: $(cat /tmp/upgrade.log)"
+	[ "$(systemctl show -p MainPID frr)" = "MainPID=$main" ] && kernel_has 0000090A || fail "frr-upgrade has restarted the service"
+	ls /var/backups/frr-rust/packages/$f >/dev/null || fail "the package is not kept"
+	ok "frr-upgrade"
+fi
 
 if booted; then
 	systemctl reload frr
@@ -178,4 +207,9 @@ drop
 kernel_has 0000090A || fail "removal took the route"
 if booted; then systemctl is-active frr >/dev/null && fail "still running"; fi
 ok removed
+if booted; then
+	put "$new"
+	ready
+	ok "installed again, it runs again"
+fi
 echo "==== passed: $PRETTY_NAME"

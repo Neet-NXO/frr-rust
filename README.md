@@ -403,7 +403,7 @@ The comparison refers to FRR 10.7.1 on Linux. It is based on the source code and
 | Prebuilt packages | Yes, not signed | Yes |
 | Use in production | No record | Established |
 
-Of the 2119 configuration statements extracted from the FRR source code, 2069 are recognized. Unsupported statements are rejected with an error message. Because ZAPI is not supported, FRR daemons cannot be used together with frr-rust on the same system.
+All statements that the daemons of FRR 10.7.1 write to `frr.conf` are accepted, except for a small number listed in [Not implemented](docs/frr-differences.md#尚未实现) (in Chinese); these are rejected with an error message. Statements that tune internal mechanisms of FRR, such as `zebra work-queue`, are kept but have no effect, and `frr -C` reports them. Because ZAPI is not supported, FRR daemons cannot be used together with frr-rust on the same system.
 
 ### Differences in behavior
 
