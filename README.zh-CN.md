@@ -673,7 +673,7 @@ GitHub 工作流运行 Clippy、全部测试和软件包构建。对于拉取请
 
 ## 许可证
 
-frr-rust 是自由软件，采用 [GNU 通用公共许可证](LICENSE)第 2 版，或由使用者选择任何更新的版本（`GPL-2.0-or-later`）。FRR 采用相同的许可证。1.0.0、10.7.1 和 10.7.1-1 以 MIT 许可证发布。
+frr-rust 是自由软件，采用 [GNU 通用公共许可证](LICENSE)第 2 版，或由使用者选择任何更新的版本（`GPL-2.0-or-later`）。FRR 采用相同的许可证。1.0.0 和 10.7.1 以 MIT 许可证发布。
 
 程序中还包含第三方库。其中一部分仅以 Apache License 2.0 提供，该许可证与 GPL 第 3 版兼容，与第 2 版不兼容，因此编译后的程序整体按第 3 版分发。全部第三方库的声明位于软件包的 `/usr/share/doc/frr-rust` 目录下的 `third-party-licenses.txt`。
 

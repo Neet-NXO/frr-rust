@@ -673,7 +673,7 @@ The GitHub workflow runs Clippy, all tests and the package build. In a pull requ
 
 ## License
 
-frr-rust is free software under the [GNU General Public License](LICENSE), version 2 or, at your option, any later version (`GPL-2.0-or-later`). FRR is distributed under the same license. Versions 1.0.0, 10.7.1 and 10.7.1-1 were released under the MIT License.
+frr-rust is free software under the [GNU General Public License](LICENSE), version 2 or, at your option, any later version (`GPL-2.0-or-later`). FRR is distributed under the same license. Versions 1.0.0 and 10.7.1 were released under the MIT License.
 
 The programs also contain third-party libraries. Some of them are available only under the Apache License 2.0, which is compatible with version 3 of the GPL but not with version 2, so the compiled programs as a whole are distributed under version 3. The packages contain the notices of all libraries in `third-party-licenses.txt`, in the directory `/usr/share/doc/frr-rust`.
 
