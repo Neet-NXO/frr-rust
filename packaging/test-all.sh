@@ -23,8 +23,21 @@ if command -v apt-get; then apt-get update -q; DEBIAN_FRONTEND=noninteractive ap
 elif command -v zypper; then zypper -n install systemd gawk
 elif command -v dnf; then dnf -y -q install systemd; fi >/dev/null 2>&1; [ -e /sbin/init ] || [ -e /usr/lib/systemd/systemd ]'
 
+# Get the image $1. Only this is tried again: that a registry does not answer for a moment says
+# nothing about the packages.
+pull() {
+	local wait
+	docker image inspect "$1" >/dev/null 2>&1 && return
+	for wait in 5 15 45 ''; do
+		docker pull -q "$1" >/dev/null && return
+		[ -z "$wait" ] || { echo "cannot get $1, trying again in $wait s" && sleep $wait; }
+	done
+	return 1
+}
+
 failed=()
 for image in "$@"; do
+	pull "$image" || { failed+=("$image (cannot get the image)") && continue; }
 	if [ -z "$how" ]; then
 		docker run --rm "${common[@]}" "$image" sh /packaging/test.sh /dist /dist2 $kind || failed+=("$image")
 		continue
