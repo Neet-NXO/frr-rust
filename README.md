@@ -12,7 +12,7 @@ frr-rust is an independent project, maintained on a non-profit basis. This is no
 Development is continuing. Requests for new functions can be submitted as [issues](https://github.com/neet-nxo/frr-rust/issues) and are implemented as far as possible. [Functions not available in FRR](#functions-not-available-in-frr) lists the functions that frr-rust already provides in addition to those of FRR 10.7.1. The release numbers follow those of FRR (see [Version numbers](#version-numbers)).
 
 > [!IMPORTANT]
-> Version 10.7.1 has been tested in a production environment. Apart from minor differences in configuration syntax, all functions used there worked as expected. [Production testing](#production-testing) lists the functions covered. All other functions have been tested only in laboratory environments. The software has not undergone a third-party security audit.
+> frr-rust has been tested in a production environment, with the state of the code before release 10.7.1-1. Apart from minor differences in configuration syntax, all functions used there worked as expected. [Production testing](#production-testing) lists the functions covered. All other functions have been tested only in laboratory environments. The software has not undergone a third-party security audit.
 
 ## Features
 
@@ -53,9 +53,9 @@ The extent of support differs between protocols. Refer to the README of the resp
 
 ### Version numbers
 
-A release has the version number of the FRR release that it is based on. frr-rust 10.7.1 corresponds to FRR 10.7.1 in its functions and configuration syntax. Subsequent releases based on the same version of FRR add a revision number after a hyphen, for example 10.7.1-1.
+A release has the version number of the FRR release that it is based on. Revisions based on the same version of FRR add a number after a hyphen. frr-rust 10.7.1-1 and 10.7.1-2 both correspond to FRR 10.7.1 in their functions and configuration syntax.
 
-The number does not denote a release of the FRRouting project. The packages are named `frr-rust`, and `show version` displays both numbers: `frr-rust 10.7.1 (feature reference: FRR 10.7.1)`.
+The number does not denote a release of the FRRouting project. The packages are named `frr-rust`, and `show version` displays both numbers: `frr-rust 10.7.1-2 (feature reference: FRR 10.7.1)`.
 
 ### Prebuilt packages
 
@@ -389,7 +389,7 @@ By default, systemd-networkd deletes routes that were added by other programs. T
 
 ## Upgrading
 
-From version 10.7.1 on, an upgrade does not restart the service. The main process changes to the new program in place. Of the other processes, only those whose code has changed are replaced, one after the other. A new process first reads the complete configuration, including the routing policy, and then takes over the connections and the state of its predecessor. The routes, rules and packet filters in the kernel are neither withdrawn nor rewritten.
+An upgrade does not restart the service. The main process changes to the new program in place. Of the other processes, only those whose code has changed are replaced, one after the other. A new process first reads the complete configuration, including the routing policy, and then takes over the connections and the state of its predecessor. The routes, rules and packet filters in the kernel are neither withdrawn nor rewritten.
 
 ```sh
 sudo frr-upgrade --check             # show the available version and the processes to be replaced
@@ -407,8 +407,6 @@ sudo frr-upgrade --version 10.7.1-1  # change to a specific version, which may b
 | Program built from source | `frr upgrade`, called with the new program. `--check` only displays what would be done, and `--all` also replaces processes whose code has not changed |
 
 If the new version does not accept the configuration, or if a process cannot take over, the old version continues to run. `frr-upgrade` and [`install.sh`](install.sh) check the configuration before the installation and stop without changing the system if it is not accepted. If the change to the new version fails after the installation, they reinstall the previous package. With a package manager or the `.tar.gz` archive, the new version remains installed: correct the cause and run `frr upgrade`, or reinstall the previous version. Otherwise the new version is used when the service is next started.
-
-Version 1.0.0 is no longer available. An existing installation of it is upgraded with [`install.sh`](install.sh), which restarts the service once after confirmation and thereby interrupts sessions and forwarding.
 
 ### Measurements
 
@@ -525,7 +523,7 @@ The complete list of differences and unsupported functions is maintained in [doc
 
 | Item | Details |
 |---|---|
-| Version | 10.7.1 |
+| Version | State of the code before release 10.7.1-1 |
 | System and kernel | Debian 13 (amd64), Linux 6.12 |
 | Previously installed | FRR 10.7.1 |
 | Protocols and functions in use | BGP with IPv6 unicast (two route servers and one upstream) and EVPN with VXLAN (internal BGP with route reflection); OSPFv3 on point-to-multipoint interfaces with a cost for each neighbor; IPv6 static routes; prefix lists and route maps, including the source address of installed routes |
