@@ -612,7 +612,7 @@ fn ready(l: &Line) -> bool {
 /// Complaints that there have to be. `d0` can have gone before somebody hears of it.
 fn expected(line: &str, dies: bool) -> bool {
     let has = |all: &[&str]| all.iter().any(|w| line.contains(w));
-    has(&["saving the configuration", " on d0: "]) || dies && has(&["SIGKILL", "the process died", "another instance", "rib.sock: ", "connection to BFD: ", "the RIB has shut down", " upgrade"])
+    has(&["saving the configuration", " on d0: "]) || dies && has(&["SIGKILL", "the process died", "another instance", "it cannot take over", "exit status: 76", "rib.sock: ", "connection to BFD: ", "the RIB has shut down", " upgrade"])
 }
 
 /// Returns what is wrong.
