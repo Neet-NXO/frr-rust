@@ -49,7 +49,7 @@ The extent of support differs between protocols. Refer to the README of the resp
 
 ### Version numbers
 
-A release has the version number of the FRR release that it is based on. frr-rust 10.7.1 corresponds to FRR 10.7.1 in its functions and configuration syntax. Subsequent releases based on the same version of FRR add a fourth number, for example 10.7.1.1. The first release, 1.0.0, was numbered independently and precedes 10.7.1.
+A release has the version number of the FRR release that it is based on. frr-rust 10.7.1 corresponds to FRR 10.7.1 in its functions and configuration syntax. Subsequent releases based on the same version of FRR add a revision number after a hyphen, for example 10.7.1-1. The first release, 1.0.0, was numbered independently and precedes 10.7.1.
 
 The number does not denote a release of the FRRouting project. The packages are named `frr-rust`, and `show version` displays both numbers: `frr-rust 10.7.1 (feature reference: FRR 10.7.1)`.
 

@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VERSION=${VERSION:-$(packaging/version.sh)}
-export VERSION RELEASE=${RELEASE:-1}
+export RELEASE=${RELEASE:-1}
 out=${DIST:-dist}
 mkdir -p "$out"
 
@@ -23,11 +23,22 @@ for target in "${@:-x86_64-unknown-linux-gnu}"; do
 	*-musl) kinds=apk libc=musl ;;
 	*) kinds="deb rpm archlinux" libc=glibc2.17 ;;
 	esac
+	dir=$(mktemp -d)
 	for k in $kinds; do
-		nfpm package -f packaging/nfpm.yaml -p "$k" -t "$out/"
+		# 10.7.1-2 has to come after 10.7.1 everywhere. Only for Debian this is so as it is; the
+		# others allow no hyphen, and _p is what Alpine has for patches.
+		case $k in
+		deb) PACKAGE_VERSION=$VERSION ;;
+		apk) PACKAGE_VERSION=${VERSION/-/_p} ;;
+		*) PACKAGE_VERSION=${VERSION/-/_} ;;
+		esac
+		export PACKAGE_VERSION
+		nfpm package -f packaging/nfpm.yaml -p "$k" -t "$dir/"
+		# The names have what users see, also for the frr-upgrade of 10.7.1: see install.sh.
+		file=$(ls "$dir")
+		mv "$dir/$file" "$out/${file/$PACKAGE_VERSION/$VERSION}"
 	done
 	name=frr-rust-$VERSION-linux-$cpu-$libc
-	dir=$(mktemp -d)
 	mkdir "$dir/$name"
 	cp "$BIN"/{frr,vtysh,ospfclient} packaging/{install.sh,setup.sh,frr.openrc} tools/frr.service debian/{networkd.conf,copyright} crates/frr/README.md "$dir/$name"
 	tar -czf "$out/$name.tar.gz" --owner=0 --group=0 -C "$dir" "$name"

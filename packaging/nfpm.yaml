@@ -3,7 +3,7 @@
 name: frr-rust
 arch: ${NFPM_ARCH}
 platform: linux
-version: ${VERSION}
+version: ${PACKAGE_VERSION}
 version_schema: none
 release: "${RELEASE}"
 section: net
