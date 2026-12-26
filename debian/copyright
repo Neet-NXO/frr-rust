@@ -1,7 +1,7 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: frr-rust
 Source: https://github.com/neet-nxo/frr-rust
-Comment: The licence of FRR, too. Versions up to 10.7.1-1 were released under the MIT
+Comment: The licence of FRR, too. Versions before 10.7.1-1 were released under the MIT
  licence.
  .
  The programs also contain software of others: the crates in Cargo.lock, among them the C
