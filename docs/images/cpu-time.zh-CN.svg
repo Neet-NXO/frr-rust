@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="572" viewBox="0 0 960 572" role="img" aria-label="CPU 时间：frr-rust ÷ 原版 FRR 10.7.1 (小于 1 更省)" font-family="-apple-system, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', 'WenQuanYi Zen Hei', sans-serif">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="24" y="34" font-size="17" fill="#191919" font-weight="600">CPU 时间：frr-rust ÷ 原版 FRR 10.7.1<tspan dx="12" font-size="13" font-weight="400" fill="#666666">小于 1 更省</tspan></text>
+<text x="24.0" y="101.5" font-size="13" fill="#191919" font-weight="400" text-anchor="start">BFD 300会话 30秒</text>
+<path d="M200,89.0H877.0q3,0 3,3v10q0,3 -3,3H200z" fill="#257de0"/>
+<text x="936.0" y="101.5" font-size="13" fill="#191919" font-weight="600" text-anchor="end">1.27</text>
+<text x="24.0" y="127.5" font-size="13" fill="#191919" font-weight="400" text-anchor="start">show bgp 100万条</text>
+<path d="M200,115.0H824.8q3,0 3,3v10q0,3 -3,3H200z" fill="#257de0"/>
+<text x="936.0" y="127.5" font-size="13" fill="#191919" font-weight="600" text-anchor="end">1.18</text>
+<text x="24.0" y="153.5" font-size="13" fill="#191919" font-weight="400" text-anchor="start">空闲 60秒</text>
+<path d="M200,141.0H743.3q3,0 3,3v10q0,3 -3,3H200z" fill="#257de0"/>
+<text x="936.0" y="153.5" font-size="13" fill="#191919" font-weight="600" text-anchor="end">1.02</text>
+<text x="24.0" y="179.5" font-size="13" fill="#191919" font-weight="400" text-anchor="start">RIP 1万条 75秒</text>
+<path d="M200,167.0H463.3q3,0 3,3v10q0,3 -3,3H200z" fill="#257de0"/>
+<text x="936.0" y="179.5" font-size="13" fill="#191919" font-weight="600" text-anchor="end">0.50</text>
+<text x="24.0" y="205.5" font-size="13" fill="#191919" font-weight="400" text-anchor="start">学习内核路由 20万条</text>
+<path d="M200,193.0H414.9q3,0 3,3v10q0,3 -3,3H200z" fill="#257de0"/>
+<text x="936.0" y="205.5" font-size="13" fill="#191919" font-weight="600" text-anchor="end">0.41</text>
+<text x="24.0" y="231.5" font-size="13" fill="#191919" font-weight="400" text-anchor="start">OSPF 20次链路变化</text>
+<path d="M200,219.0H371.6q3,0 3,3v10q0,3 -3,3H200z" fill="#257de0"/>
+<text x="936.0" y="231.5" font-size="13" fill="#191919" font-weight="600" text-anchor="end">0.33</text>
+<text x="24.0" y="257.5" font-size="13" fill="#191919" font-weight="400" text-anchor="start">OSPF 同步 2500台路由器</text>
+<path d="M200,245.0H327.2q3,0 3,3v10q0,3 -3,3H200z" fill="#257de0"/>
+<text x="936.0" y="257.5" font-size="13" fill="#191919" font-weight="600" text-anchor="end">0.24</text>
+<text x="24.0" y="283.5" font-size="13" fill="#191919" font-weight="400" text-anchor="start">BGP 过滤 40万条路径</text>
+<path d="M200,271.0H279.0q3,0 3,3v10q0,3 -3,3H200z" fill="#257de0"/>
+<text x="936.0" y="283.5" font-size="13" fill="#191919" font-weight="600" text-anchor="end">0.15</text>
+<text x="24.0" y="309.5" font-size="13" fill="#191919" font-weight="400" text-anchor="start">启动并载入 4万行配置</text>
+<path d="M200,297.0H273.8q3,0 3,3v10q0,3 -3,3H200z" fill="#257de0"/>
+<text x="936.0" y="309.5" font-size="13" fill="#191919" font-weight="600" text-anchor="end">0.14</text>
+<text x="24.0" y="335.5" font-size="13" fill="#191919" font-weight="400" text-anchor="start">IS-IS 20次链路变化</text>
+<path d="M200,323.0H271.1q3,0 3,3v10q0,3 -3,3H200z" fill="#257de0"/>
+<text x="936.0" y="335.5" font-size="13" fill="#191919" font-weight="600" text-anchor="end">0.14</text>
+<text x="24.0" y="361.5" font-size="13" fill="#191919" font-weight="400" text-anchor="start">IS-IS 同步 2500台路由器</text>
+<path d="M200,349.0H254.5q3,0 3,3v10q0,3 -3,3H200z" fill="#257de0"/>
+<text x="936.0" y="361.5" font-size="13" fill="#191919" font-weight="600" text-anchor="end">0.11</text>
+<text x="24.0" y="387.5" font-size="13" fill="#191919" font-weight="400" text-anchor="start">BGP 收表 140万条路径</text>
+<path d="M200,375.0H248.1q3,0 3,3v10q0,3 -3,3H200z" fill="#257de0"/>
+<text x="936.0" y="387.5" font-size="13" fill="#191919" font-weight="600" text-anchor="end">0.10</text>
+<text x="24.0" y="413.5" font-size="13" fill="#191919" font-weight="400" text-anchor="start">BGP 撤销 40万条</text>
+<path d="M200,401.0H245.7q3,0 3,3v10q0,3 -3,3H200z" fill="#257de0"/>
+<text x="936.0" y="413.5" font-size="13" fill="#191919" font-weight="600" text-anchor="end">0.09</text>
+<text x="24.0" y="439.5" font-size="13" fill="#191919" font-weight="400" text-anchor="start">BGP 更新 10万条</text>
+<path d="M200,427.0H240.3q3,0 3,3v10q0,3 -3,3H200z" fill="#257de0"/>
+<text x="936.0" y="439.5" font-size="13" fill="#191919" font-weight="600" text-anchor="end">0.08</text>
+<text x="24.0" y="465.5" font-size="13" fill="#191919" font-weight="400" text-anchor="start">BGP 断开100万条的邻居</text>
+<path d="M200,453.0H237.2q3,0 3,3v10q0,3 -3,3H200z" fill="#257de0"/>
+<text x="936.0" y="465.5" font-size="13" fill="#191919" font-weight="600" text-anchor="end">0.08</text>
+<text x="24.0" y="491.5" font-size="13" fill="#191919" font-weight="400" text-anchor="start">BGP 发表 100万条</text>
+<path d="M200,479.0H235.1q3,0 3,3v10q0,3 -3,3H200z" fill="#257de0"/>
+<text x="936.0" y="491.5" font-size="13" fill="#191919" font-weight="600" text-anchor="end">0.07</text>
+<text x="24.0" y="517.5" font-size="13" fill="#191919" font-weight="400" text-anchor="start">BGP 100个邻居互发</text>
+<path d="M200,505.0H233.6q3,0 3,3v10q0,3 -3,3H200z" fill="#257de0"/>
+<text x="936.0" y="517.5" font-size="13" fill="#191919" font-weight="600" text-anchor="end">0.07</text>
+<text x="24.0" y="543.5" font-size="13" fill="#191919" font-weight="400" text-anchor="start">100万条路由切换下一跳</text>
+<path d="M200,531.0H222.5q3,0 3,3v10q0,3 -3,3H200z" fill="#257de0"/>
+<text x="936.0" y="543.5" font-size="13" fill="#191919" font-weight="600" text-anchor="end">0.05</text>
+<line x1="733.8" x2="733.8" y1="80" y2="554" stroke="#ffffff" stroke-width="5"/>
+<line x1="733.8" x2="733.8" y1="80" y2="554" stroke="#f47230" stroke-width="2"/>
+<text x="733.8" y="73.0" font-size="12" fill="#666666" font-weight="400" text-anchor="middle">原版 = 1</text>
+</svg>
