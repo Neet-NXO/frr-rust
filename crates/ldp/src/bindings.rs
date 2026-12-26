@@ -36,8 +36,9 @@ pub struct Binding {
     pub local: Option<u32>,
     pub received: SmallMap<Id, u32>,
     pub sent: SmallMap<Id, u32>,
-    /// Withdrawn, but not released yet.
-    withdrawn: SmallMap<Id, u32>,
+    /// Withdrawn, but not released yet, in this order. Each withdrawal is answered with a
+    /// release: until all are there, one may not be about what was sent since.
+    withdrawn: SmallMap<Id, Vec<u32>>,
     /// What the RIB has been told.
     fec: Vec<FecLabel>,
     cross: Option<(u32, NextHopGroup)>,
@@ -263,7 +264,7 @@ impl Ldp {
             }
             if let Some(l) = have {
                 b.sent.remove(&id);
-                b.withdrawn.insert(id, l);
+                b.withdrawn.get_or_insert(id, vec![]).push(l);
                 self.send(
                     id,
                     Body::Label(LabelMsg::new(LabelOp::Withdraw, Fec::Prefix(p), Some(l))),
@@ -314,7 +315,7 @@ impl Ldp {
             if !b
                 .sent
                 .values()
-                .chain(b.withdrawn.values())
+                .chain(b.withdrawn.values().flatten())
                 .any(|l| *l == own)
             {
                 self.return_label(own);
@@ -376,15 +377,14 @@ impl Ldp {
     /// A session has ended.
     pub(crate) fn session_gone(&mut self, id: Id, now: Instant) {
         let l = self.prefixes(|b| {
-            [&b.received, &b.sent, &b.withdrawn]
-                .iter()
-                .any(|m| m.contains_key(&id))
+            b.received.contains_key(&id) || b.sent.contains_key(&id) || b.withdrawn.contains_key(&id)
         });
         for p in l {
             let b = self.lib.map.get_mut(&p).unwrap();
-            for m in [&mut b.received, &mut b.sent, &mut b.withdrawn] {
+            for m in [&mut b.received, &mut b.sent] {
                 m.remove(&id);
             }
+            b.withdrawn.remove(&id);
             self.update(p, now);
         }
     }
@@ -515,12 +515,14 @@ impl Ldp {
                         let Some(mut b) = self.lib.map.remove(&p) else {
                             continue;
                         };
-                        let hit = |x: Option<&u32>| {
-                            x.is_some() && (m.label.is_none() || x == m.label.as_ref())
-                        };
-                        if hit(b.withdrawn.get(&id)) {
-                            b.withdrawn.remove(&id);
-                        } else if hit(b.sent.get(&id)) {
+                        let hit = |x: &u32| m.label.is_none_or(|l| l == *x);
+                        let waiting = b.withdrawn.get_mut(&id);
+                        if let Some((l, i)) = waiting.and_then(|l| l.iter().position(hit).map(|i| (l, i))) {
+                            l.remove(i);
+                            if l.is_empty() {
+                                b.withdrawn.remove(&id);
+                            }
+                        } else if b.sent.get(&id).is_some_and(hit) {
                             // It does not want the label. Do not offer it again by ourselves.
                             b.sent.remove(&id);
                         }

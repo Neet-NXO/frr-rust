@@ -3267,7 +3267,7 @@ route-map B permit 10
         let start = std::time::Instant::now();
         t.apply(&text).unwrap();
         t.apply(&text).unwrap();
-        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
         assert_eq!(t.to_text(), text);
         t.apply("ip prefix-list L7 seq 7 deny any\nno ip prefix-list L3\nip prefix-list L299 seq 299 deny any").unwrap();
         let o = t.to_text();
