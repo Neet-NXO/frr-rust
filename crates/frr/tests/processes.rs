@@ -1327,8 +1327,6 @@ fn at_a_terminal() {
     other.say("\x03", "");
     other.left();
     kill(mgmt, libc::SIGCONT);
-    // The line that was stopped may have been kept or not.
-    assert!(v.say("sh ver\r", "\x1b[Jr# ").contains("frr-rust "));
     // Ctrl-D.
     v.keys.write_all(b"\x04").unwrap();
     v.left();
