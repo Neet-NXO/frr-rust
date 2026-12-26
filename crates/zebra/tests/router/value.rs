@@ -279,6 +279,8 @@ impl Written {
         self.0.iter().any(|(r, v)| match (r.kind(), v) {
             ("routes", v) => routes(v).iter().any(|r| matches!(r, List(r) if matches!(&r[2], Bytes(b) if b[0] & 1 != 0))),
             ("labels", List(v)) => v.iter().any(|l| of(l, "dirty")),
+            // The kernel has refused it, and there is a pause before another try.
+            ("rib", v) => of(v, "failed_groups"),
             // The first ones are sent soon after each other.
             ("advertising port", Map(m)) => m.iter().any(|f| matches!(f, (Str(n), Int(..=3)) if n == "count")),
             ("pbr", v) => of(v, "stale") || of(v, "unfinished"),

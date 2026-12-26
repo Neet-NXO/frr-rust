@@ -120,8 +120,10 @@ pub trait Io {
     /// success. Then, and for connections accepted, [`Engine::msdp_data`] and
     /// [`Engine::msdp_closed`].
     fn msdp_connect(&mut self, _peer: IpAddr, _local: IpAddr, _password: Option<&str>) {}
-    /// Take connections from a peer, or stop that.
-    fn msdp_listen(&mut self, _peer: IpAddr, _local: IpAddr, _password: Option<&str>, _on: bool) {}
+    /// Take connections from a peer, or stop that. `false`: not possible for now.
+    fn msdp_listen(&mut self, _peer: IpAddr, _local: IpAddr, _password: Option<&str>, _on: bool) -> bool {
+        true
+    }
     fn msdp_send(&mut self, _peer: IpAddr, _data: &[u8]) {}
     fn msdp_close(&mut self, _peer: IpAddr) {}
     /// Middle 32 bits of the time as in NTP.

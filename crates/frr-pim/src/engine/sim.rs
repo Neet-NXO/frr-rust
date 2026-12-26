@@ -35,6 +35,8 @@ struct Kernel {
     news: Vec<IpAddr>,
     wires: Vec<Wire>,
     listening: HashSet<IpAddr>,
+    /// Nobody can listen: whom that has happened to.
+    port_taken: Option<HashSet<IpAddr>>,
     /// Our address towards each MSDP peer.
     locals: BTreeMap<IpAddr, IpAddr>,
     joined: HashSet<(u32, IpAddr, Option<IpAddr>)>,
@@ -84,10 +86,15 @@ impl Io for Hands {
         self.0.borrow_mut().locals.insert(peer, local);
         self.0.borrow_mut().wires.push(Wire::Connect(peer));
     }
-    fn msdp_listen(&mut self, peer: IpAddr, local: IpAddr, _: Option<&str>, on: bool) {
-        self.0.borrow_mut().locals.insert(peer, local);
-        let l = &mut self.0.borrow_mut().listening;
-        assert!(if on { l.insert(peer) } else { l.remove(&peer) });
+    fn msdp_listen(&mut self, peer: IpAddr, local: IpAddr, _: Option<&str>, on: bool) -> bool {
+        let mut k = self.0.borrow_mut();
+        k.locals.insert(peer, local);
+        if let Some(l) = k.port_taken.as_mut().filter(|_| on) {
+            l.insert(peer);
+            return false;
+        }
+        assert!(if on { k.listening.insert(peer) } else { k.listening.remove(&peer) });
+        true
     }
     fn msdp_send(&mut self, peer: IpAddr, data: &[u8]) {
         self.0.borrow_mut().wires.push(Wire::Data(peer, data.to_vec()));
@@ -374,7 +381,7 @@ impl Net {
                     }
                     match w {
                         Wire::Connect(a) => {
-                            if self.r[x].e.msdp_accept(me, a) {
+                            if self.r[x].k.borrow().listening.contains(&me) && self.r[x].e.msdp_accept(me, a) {
                                 self.r[x].e.msdp_connected(me);
                                 self.r[r].e.msdp_connected(a);
                             } else {
@@ -1654,6 +1661,15 @@ fn msdp_between_domains() {
     assert!(n.r[0].e.msdp.peers.values().all(|p| p.state == PeerState::Established && p.flaps == 1));
     n.stream(1, s, g, 3);
     assert_eq!(n.sas(2), [(s, g)]);
+    // Nobody can listen for a while. The one who connects tries every 30 seconds.
+    n.r.iter().for_each(|r| r.k.borrow_mut().port_taken = Some(HashSet::new()));
+    [(2, 0), (3, 2)].into_iter().for_each(|(i, x)| n.r[1].e.msdp_clear(Net::addr(i, x)));
+    n.run(40_000);
+    assert!(n.r.iter().all(|r| r.e.msdp.peers.values().all(|p| p.state != PeerState::Established)));
+    let l: usize = n.r.iter().map(|r| r.k.borrow_mut().port_taken.take().map_or(0, |l| l.len())).sum();
+    assert_eq!(l, 2);
+    n.run(31_000);
+    assert!(n.r.iter().all(|r| r.e.msdp.peers.values().all(|p| p.state == PeerState::Established)));
     // No configuration, no state.
     for r in 0..3 {
         msdp_peers(&mut n, r, &[]);

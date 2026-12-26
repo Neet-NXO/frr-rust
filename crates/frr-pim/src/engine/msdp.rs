@@ -8,6 +8,8 @@ const ADVERTISE: Ms = 60_000;
 const SA_HOLD: Ms = 210_000;
 /// Messages that wait for the route to their RP.
 const MAX_WAITING: usize = 256;
+/// Somebody else has the port, such as the process before this one, on its way out.
+const LISTEN_AGAIN: Ms = 1000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PeerState {
@@ -179,7 +181,9 @@ impl Engine {
         let password = p.conf.password.clone();
         p.retry_at = 0;
         if local > a {
-            self.io.msdp_listen(a, local, password.as_deref(), true);
+            if !self.io.msdp_listen(a, local, password.as_deref(), true) {
+                p.retry_at = self.now + LISTEN_AGAIN;
+            }
             self.msdp_state(a, PeerState::Listen);
         } else {
             p.attempts += 1;
