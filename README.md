@@ -8,7 +8,7 @@ English | [简体中文](README.zh-CN.md)
 frr-rust is a routing protocol suite for Linux, written in Rust. It reimplements the functionality of [FRRouting](https://frrouting.org) (FRR), with FRR 10.7.1 as the reference version, and uses the same `frr.conf` configuration syntax and `vtysh` command line. The release numbers follow those of FRR (see [Version numbers](#version-numbers)). frr-rust is an independent project and not a release of FRRouting.
 
 > [!IMPORTANT]
-> The software has no record of production use and has not undergone a third-party security audit. It is currently suitable for laboratories and test networks.
+> Version 10.7.1 has been tested in a production environment. Apart from minor differences in configuration syntax, all functions used there worked as expected. [Production testing](#production-testing) lists the functions covered. All other functions have been tested only in laboratory environments. The software has not undergone a third-party security audit.
 
 ## Features
 
@@ -488,7 +488,7 @@ The comparison refers to FRR 10.7.1 on Linux. It is based on the source code and
 | FPM | Netlink format | Netlink and Protocol Buffers formats |
 | Operating systems | Linux | Linux, FreeBSD, NetBSD, OpenBSD |
 | Prebuilt packages | Yes, not signed | Yes |
-| Use in production | No record | Established |
+| Use in production | Tested to a limited extent, see [Production testing](#production-testing) | Established |
 
 All statements that the daemons of FRR 10.7.1 write to `frr.conf` are accepted, except for a small number listed in [Not implemented](docs/frr-differences.md#尚未实现) (in Chinese); these are rejected with an error message. Statements without an equivalent in frr-rust are kept but have no effect. Most of them tune internal mechanisms of FRR, such as `zebra work-queue`; others are static pseudowires, additional log targets (`log extended`) and `no link-detect`. `frr -C` reports most of these statements and states the reason. Because ZAPI is not supported, FRR daemons cannot be used together with frr-rust on the same system.
 
@@ -518,6 +518,19 @@ The following defaults and meanings also differ. They can change the behavior of
 | `show ip route` | Lists the routes added by the system or the administrator | Reports only their number. `show ip route kernel` lists them |
 
 The complete list of differences and unsupported functions is maintained in [docs/frr-differences.md](docs/frr-differences.md) (in Chinese).
+
+## Production testing
+
+| Item | Details |
+|---|---|
+| Version | 10.7.1 |
+| System and kernel | Debian 13 (amd64), Linux 6.12 |
+| Previously installed | FRR 10.7.1 |
+| Protocols and functions in use | BGP with IPv6 unicast (two route servers and one upstream) and EVPN with VXLAN (internal BGP with route reflection); OSPFv3 on point-to-multipoint interfaces with a cost for each neighbor; IPv6 static routes; prefix lists and route maps, including the source address of installed routes |
+
+All functions listed worked as expected. Protocols and functions that are not listed have not been tested in production. Their support is based on the tests described under [Development](#development).
+
+The existing configuration of FRR was used. The defaults and meanings listed under [Differences in behavior](#differences-in-behavior) apply.
 
 ## Known limitations
 
