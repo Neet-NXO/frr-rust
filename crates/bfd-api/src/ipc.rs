@@ -25,8 +25,9 @@ use std::time::{Duration, Instant};
 
 /// Events that wait for a client before it is disconnected.
 const MAX_QUEUE: usize = 1 << 16;
-/// How long the last events may take to be written when BFD ends the connection.
-const LAST_WORDS: Duration = Duration::from_millis(100);
+/// How long the last events may take to be written when BFD ends the connection. Only a client
+/// that does not read needs all of it.
+const LAST_WORDS: Duration = Duration::from_millis(500);
 
 /// The number tells registrations of the same session apart, so that events of
 /// one that has ended can be recognized.
