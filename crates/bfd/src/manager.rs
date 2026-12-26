@@ -24,6 +24,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -209,7 +210,11 @@ pub struct Manager {
     rest: Option<Instant>,
     /// Sockets for control packets that had more than was read at a time.
     unread: BTreeSet<u64>,
+    /// Whether the last socket read, of any kind, had more than that.
+    more: bool,
     raw6: Option<Sock>,
+    /// Closes sockets, see [`Manager::close_echo`].
+    closer: Option<Sender<Sock>>,
     rng: Rng,
     /// Interfaces or the configuration changed.
     dirty: bool,
@@ -351,7 +356,9 @@ impl Manager {
             heard: None,
             rest: None,
             unread: BTreeSet::new(),
+            more: false,
             raw6: None,
+            closer: None,
             rng: Rng::from_system(),
             dirty: false,
             phase: Phase::Works,
@@ -598,13 +605,27 @@ impl Manager {
     }
 
     fn close(&mut self, id: u32) {
-        let e = self.sessions.get_mut(&id).unwrap();
-        for t in [e.sock.take().map(|s| s.1), e.echo.take().map(|s| s.token)]
-            .into_iter()
-            .flatten()
-        {
+        if let Some((_, t, _)) = self.sessions.get_mut(&id).unwrap().sock.take() {
             self.tokens.remove(&t);
         }
+        self.close_echo(id);
+    }
+
+    /// When the kernel closes a packet socket it waits for all processors, 10 ms and more for
+    /// each. Neighbors would not hear of us for so long, so another thread does it.
+    fn close_echo(&mut self, id: u32) {
+        let Some(x) = self.sessions.get_mut(&id).unwrap().echo.take() else { return };
+        self.tokens.remove(&x.token);
+        let closer = self.closer.get_or_insert_with(|| {
+            let (tx, rx) = channel::<Sock>();
+            let all = move || rx.into_iter().for_each(drop);
+            if let Err(e) = std::thread::Builder::new().name("bfd-close".into()).spawn(all) {
+                debug!("closing sockets: {e}");
+            }
+            tx
+        });
+        // Without that thread it comes back and is closed here.
+        let _ = closer.send(x.sock);
     }
 
     fn find(&self, key: &SessionKey) -> Option<u32> {
@@ -765,10 +786,10 @@ impl Manager {
                 .ok();
         }
         if e.echo.is_some() && (stale || !e.s.p.echo) {
-            let t = e.echo.take().unwrap().token;
-            self.tokens.remove(&t);
             e.s.set_echo_ready(false, now);
+            self.close_echo(id);
         }
+        let e = &self.sessions[&id];
         if e.s.p.echo && e.echo.is_none() && !e.key.multihop && e.s.mode == Mode::Async {
             self.open_echo(id);
         }
@@ -947,14 +968,12 @@ impl Manager {
         self.shared.iter().filter(|x| x.0.1.is_control()).map(|x| x.1.1).collect()
     }
 
-    /// All control packets that are there, but not for ever if somebody floods us.
-    fn read_all(&mut self, now: Instant) {
-        for t in self.control_sockets() {
-            for _ in 0..64 {
-                self.ready(t, now);
-                if !self.unread.contains(&t) {
-                    break;
-                }
+    /// All packets that are there, but not for ever if somebody floods us.
+    fn read_all(&mut self, token: u64, now: Instant) {
+        for _ in 0..64 {
+            self.ready(token, now);
+            if !self.more {
+                break;
             }
         }
     }
@@ -1594,6 +1613,7 @@ impl Protocol for Manager {
 
     fn ready(&mut self, token: u64, now: Instant) {
         let mut buf = [0u8; 1600];
+        self.more = false;
         for n in 0..BURST {
             match self.tokens.get(&token) {
                 Some(&Token::Shared(vrf, port, v6)) => {
@@ -1652,6 +1672,7 @@ impl Protocol for Manager {
                 None => return,
             }
         }
+        self.more = true;
         if matches!(self.tokens.get(&token), Some(Token::Shared(_, port, _)) if port.is_control()) {
             self.unread.insert(token);
             self.rest = None;
@@ -1690,10 +1711,8 @@ impl Protocol for Manager {
                 .map(|e| e.s.discr)
                 .collect::<Vec<_>>()
             {
-                let e = self.sessions.get_mut(&id).unwrap();
-                e.s.set_echo_ready(false, now);
-                let t = e.echo.take().unwrap().token;
-                self.tokens.remove(&t);
+                self.sessions.get_mut(&id).unwrap().s.set_echo_ready(false, now);
+                self.close_echo(id);
             }
             self.reconcile(now);
         }
@@ -1708,11 +1727,12 @@ impl Protocol for Manager {
             // Nobody is taken for silent whose packets are there already, after a command that took
             // long or if this process has not had its turn.
             if let Some(e) = self.sessions.get(&id).filter(|e| e.s.is_silent(now)) {
-                let own = e.sock.as_ref().map(|s| s.1);
+                let own = [e.sock.as_ref().map(|s| s.1), e.echo.as_ref().map(|x| x.token)];
                 if !std::mem::replace(&mut read, true) {
-                    self.read_all(now);
+                    let shared: Vec<u64> = self.shared.iter().filter(|x| x.0.1 != Port::Sbfd).map(|x| x.1.1).collect();
+                    shared.into_iter().for_each(|t| self.read_all(t, now));
                 }
-                own.into_iter().for_each(|t| self.ready(t, now));
+                own.into_iter().flatten().for_each(|t| self.read_all(t, now));
             }
             self.with(id, now, |s, keys, out| s.tick(now, keys, out));
         }
@@ -2139,5 +2159,82 @@ mod tests {
         assert_eq!(state(&m), (5, SessionState::Up));
         m.tick(ms(104) + 3 * long);
         assert_eq!(state(&m), (5, SessionState::Down));
+    }
+
+    /// What has come back is read before a session with echo packets ends, even if the main loop
+    /// has not come to it because a command took long.
+    #[test]
+    fn reads_echo_before_it_judges() {
+        if !testnet::available() {
+            return;
+        }
+        let (a, b) = (testnet::Ns::new("a"), testnet::Ns::new("b"));
+        testnet::link((&a, "eth0", "10.0.0.1/24"), (&b, "eth0", "10.0.0.2/24"));
+        let mac = |ns: &testnet::Ns| -> Vec<u8> {
+            ns.sh("cat /sys/class/net/eth0/address").trim().split(':').map(|x| u8::from_str_radix(x, 16).unwrap()).collect()
+        };
+        b.ip(&format!("neigh replace 10.0.0.1 lladdr {} dev eth0", a.sh("cat /sys/class/net/eth0/address").trim()));
+        let (ours, theirs, ifindex) = (mac(&a), mac(&b), a.ifindex("eth0"));
+        for (mult, by_command) in [(3, false), (1, true), (3, true)] {
+            for echo in [false, true] {
+                let (ours, theirs) = (ours.clone(), theirs.clone());
+                let r = a.run(move || {
+                    let now = Instant::now();
+                    let ms = |n| now + Duration::from_millis(n);
+                    let mut m = Manager::assemble(Arc::new(NoRib(None)), vec![]);
+                    let conf = if echo {
+                        format!("bfd\n peer 10.0.0.2 local-address 10.0.0.1 interface eth0\n  echo-mode\n  echo-interval 50\n  detect-multiplier {mult}\n")
+                    } else {
+                        format!("bfd\n peer 10.0.0.1 bfd-mode sbfd-echo bfd-name x local-address 10.0.0.1\n  transmit-interval 50\n  receive-interval 50\n  detect-multiplier {mult}\n")
+                    };
+                    for l in module_api::config::parse(&conf) {
+                        m.configure(&l, now).unwrap();
+                    }
+                    let RibEvent::Interface(i) = lo() else { unreachable!() };
+                    m.rib(RibEvent::Interface(i.clone()), now);
+                    let addrs = vec![rib_api::InterfaceAddr { addr: "10.0.0.1".parse().unwrap(), len: 24, peer: None }];
+                    m.rib(RibEvent::Interface(InterfaceInfo { ifindex, name: "eth0".into(), mac: ours, loopback: false, addrs, ..i }), now);
+                    m.tick(now);
+                    let id = *m.sessions.keys().next().unwrap();
+                    let token = if echo {
+                        let e = m.sessions.get_mut(&id).unwrap();
+                        e.echo.as_mut().unwrap().neighbor = Some(theirs[..].try_into().unwrap());
+                        e.s.set_echo_ready(true, now);
+                        for state in [SessionState::Down, SessionState::Init, SessionState::Up] {
+                            let p = Packet { diag: 0, state, flags: 0, mult: 3, my_discr: 8, your_discr: id, min_tx: 1_000_000, min_rx: 1_000_000, min_echo_rx: 50_000 };
+                            m.with(id, now, |s, k, o| s.receive(&p, None, &[], now, k, o));
+                        }
+                        m.tick(now);
+                        m.sessions[&id].echo.as_ref().unwrap().token
+                    } else {
+                        m.shared[&(VrfId::DEFAULT, Port::Echo, false)].1
+                    };
+                    let there = || std::thread::sleep(Duration::from_millis(30));
+                    there();
+                    m.ready(token, ms(20));
+                    let s = |m: &Manager| (m.sessions[&id].s.state, m.sessions[&id].s.stats.echo_tx, m.sessions[&id].s.stats.echo_rx);
+                    assert_eq!(s(&m), (SessionState::Up, 1, 1));
+                    if by_command {
+                        // One more is sent, and then something takes long.
+                        m.tick(ms(50));
+                        assert_eq!(s(&m), (SessionState::Up, 2, 1));
+                        there();
+                        m.tick(ms(400));
+                    } else {
+                        for t in 21..175 {
+                            if m.deadline().unwrap() <= ms(t) {
+                                m.tick(ms(t));
+                                there();
+                            }
+                        }
+                    }
+                    let before = s(&m);
+                    m.ready(token, ms(401));
+                    (before, s(&m).2)
+                });
+
+                assert_eq!(r.0.0, SessionState::Up, "{mult} {by_command} {echo}: {r:?}");
+            }
+        }
     }
 }
