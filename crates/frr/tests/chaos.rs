@@ -787,9 +787,8 @@ fn round(seed: u64, calm: bool) -> Vec<String> {
 #[test]
 fn chaos() {
     // Ten minutes and more where waiting takes time.
-    let quick = || std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|t| t.contains("User Mode Linux"));
     let seeds = std::env::var("UPGRADE_SEEDS");
-    if !available() || !have("kernel in which waiting takes no time (tools/uml.sh)", seeds.is_ok() || quick()) {
+    if !available() || !have("kernel in which waiting takes no time (tools/uml.sh)", seeds.is_ok() || waiting_is_free()) {
         return;
     }
     let seeds = seeds.unwrap_or("239 247".into());
