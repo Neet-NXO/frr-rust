@@ -771,7 +771,7 @@ fn round(seed: u64, calm: bool) -> Vec<String> {
     }
     // The databases of the others keep what is out of reach until it is too old.
     let far = [("ospf", "ip ospf "), ("isis", "isis database"), ("openfabric", "openfabric database")];
-    d.retain(|d| !far.iter().any(|(p, t)| !confs[1].contains(&format!("router {p}")) && d.contains(t)));
+    d.retain(|d| !far.iter().any(|(p, t)| !confs[1].lines().any(|l| l.starts_with("router ") && l.split(' ').nth(1) == Some(*p)) && d.contains(t)));
     bad.extend(d);
     bad.extend(net.complaints.into_inner().unwrap());
     if !bad.is_empty() {
