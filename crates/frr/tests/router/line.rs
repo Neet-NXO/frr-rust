@@ -17,7 +17,7 @@ fn conf(r: u8, ports: &[(&str, &str)]) -> String {
     s += &format!("interface lo\n ip address {r}.{r}.{r}.{r}/32\n ip ospf area 0\n ip router isis one\nexit\n");
     for (i, net) in ports {
         s += &format!("interface {i}\n ip address {net}.{r}/24\n ip ospf area 0\n ip ospf hello-interval 1\n ip ospf dead-interval 4\n ip ospf bfd profile quick\n");
-        s += &format!(" ip router isis one\n isis hello-interval 1\n isis hello-multiplier 4\n isis network point-to-point\n");
+        s += " ip router isis one\n isis hello-interval 1\n isis hello-multiplier 4\n isis network point-to-point\n";
         s += " ip pim\n ip pim hello 1\n ip igmp\n babel hello-interval 1000\n";
         if v6 {
             s += &format!(" ipv6 address 2001:db8:{}::{r}/64\n ipv6 ospf6 area 0\n ipv6 ospf6 hello-interval 1\n ipv6 ospf6 dead-interval 4\n", &net[5..]);
