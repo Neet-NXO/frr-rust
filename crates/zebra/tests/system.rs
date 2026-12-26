@@ -967,8 +967,12 @@ fn routes_survive_a_protocol_restart() {
     drop(c);
     wait();
     assert_eq!(ip("route").matches("via 10.0.1.2").count(), 2);
-    let (c, _r) = bgp(&h);
+    let (c, r) = bgp(&h);
+    c.subscribe(Subscription { fib_results: true, ..Default::default() }).unwrap();
     add(&*c, VrfId::DEFAULT, &["10.0.1.2"], &["20.0.0.0/8"]);
+    // Although nothing has to be written.
+    let there = |e: &RibEvent| *e == RibEvent::FibResult { vrf: VrfId::DEFAULT, installed: vec![p("20.0.0.0/8")], failed: vec![] };
+    eventually("it is installed", || r.try_iter().any(|e| there(&e)));
     wait();
     assert!(ip("route").contains("30.0.0.0/8"));
     eventually("old route swept", || !ip("route").contains("30.0.0.0/8"));

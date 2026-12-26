@@ -447,6 +447,10 @@ struct Core {
     sealed: VecDeque<Batch>,
     redist_mask: u32,
     redist: Vec<(VrfId, RedistributedRoute)>,
+    /// Protocols that want to hear which of their routes are installed.
+    report_mask: u32,
+    /// Routes that they have set again, and that did not have to be written.
+    there: Vec<Key>,
     /// The current connection of each protocol.
     generation: [bool; Proto::ALL.len()],
     fecs: FastMap<Prefix, Rc<Vec<FecLabel>>>,
@@ -666,6 +670,9 @@ impl Core {
         let mut slot = self.replace(slot, proto, sub, new);
         let after = self.best(slot, Group::active);
         self.changed(vrf, *p, &mut slot, before, after, q);
+        if new.is_some() && self.report_mask & 1 << proto as u32 != 0 && slot & FLAGS == INSTALLED && after.is_some_and(|a| a.proto == proto) {
+            self.there.push(Key::Route { vrf, prefix: *p, installed: Some(proto) });
+        }
         *val = (slot & (ID | QUEUED | INSTALLED) != NONE).then_some(slot);
     }
 
@@ -1314,6 +1321,8 @@ impl Rib {
                 sealed: VecDeque::new(),
                 redist_mask: 0,
                 redist: vec![],
+                report_mask: 0,
+                there: vec![],
                 generation: Default::default(),
                 fecs: Default::default(),
                 policies: HashMap::new(),
@@ -2401,6 +2410,15 @@ impl Rib {
 
     pub fn set_redistribution(&mut self, protos: impl Iterator<Item = Proto>) {
         self.core.redist_mask = protos.fold(0, |m, p| m | 1 << p as u32);
+    }
+
+    pub fn set_reports(&mut self, protos: impl Iterator<Item = Proto>) {
+        self.core.report_mask = protos.fold(0, |m, p| m | 1 << p as u32);
+    }
+
+    /// What is as it should be already, see `Core::there`.
+    pub fn take_there(&mut self) -> Vec<Key> {
+        std::mem::take(&mut self.core.there)
     }
 
     pub fn take_redistributed(&mut self) -> Vec<(VrfId, RedistributedRoute)> {

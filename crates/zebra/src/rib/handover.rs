@@ -187,7 +187,7 @@ impl Rib {
     /// Whether the kernel has got everything that has been said about it here, apart from
     /// routes and labels that are known to be missing, and clients have been told.
     pub fn is_written(&self) -> bool {
-        self.nh_events.is_empty() && self.policy_events.is_empty() && self.label_errors.is_empty() && self.core.redist.is_empty()
+        self.nh_events.is_empty() && self.policy_events.is_empty() && self.label_errors.is_empty() && self.core.redist.is_empty() && self.core.there.is_empty()
             && !self.core.nh_dirty && !self.core.cover_dirty && self.core.sealed.is_empty() && self.core.cur.keys.is_empty() && self.dying.is_empty()
     }
 

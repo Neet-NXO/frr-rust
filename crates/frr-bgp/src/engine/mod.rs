@@ -2444,6 +2444,10 @@ impl Engine {
         if old == 0 || new == 0 {
             x.flags &= !D_INSTALLED;
         }
+        if new != 0 && !inst.conf.suppress_fib_pending {
+            // Nobody waits for it, and if somebody does later, the RIB will not say it again.
+            x.flags |= D_INSTALLED;
+        }
         let Some(p) = tab.t.key(d).prefix(f) else { return };
         let q = rib_api::Prefix::new(p.addr, p.len);
         if debug::on(debug::ZEBRA) && debug::prefix(debug::ZEBRA, &p) {
