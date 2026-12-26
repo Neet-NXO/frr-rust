@@ -554,8 +554,8 @@ fn the_management_restarts() {
     let t = Test::new("mgmt", CONF);
     // Not in the file.
     t.run("conf t;hostname other;ip prefix-list P permit any;bfd;aa 9;end;conf transaction;bfd;bb 9;commit confirmed 1");
-    // Without this command, which stays one.
-    t.run("conf t;bfd;dd 9;debug dd in;end;debug dd out;no debug dd in");
+    // Without this command, which stays one. With `dd run`, or its process would end during this.
+    t.run("conf t;bfd;dd run;debug dd in;end;debug dd out;no debug dd in");
     let old = t.conf();
     assert!(old.contains("other") && old.contains("aa 9") && old.contains("bb 9") && old.contains("debug dd in") && !old.contains("debug dd out"), "{old}");
     let pids = t.pids();
