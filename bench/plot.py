@@ -95,7 +95,7 @@ def bars(d, lang, mode):
     text = texts(out, c)
     v = ratios(d, "cpu")
     width, left, right, top, row, bar = 960, 226 if lang == "en" else 200, 880, 84, 26, 16
-    at = lambda p: left + (right - left) * p / v[0][0]
+    at = lambda p: left + (right - left) * p / max(100, v[0][0])
     out.append(f'<text x="24" y="34" font-size="17" fill="{c["ink"]}" font-weight="600">{escape(title)}<tspan dx="12" font-size="13" font-weight="400" fill="{c["dim"]}">{escape(note)}</tspan></text>')
     bottom = top + row * len(v)
     for n, (p, k) in enumerate(v):
@@ -149,8 +149,9 @@ def chart(d, lang, mode):
         pts = [(x, at(p)) for x, (p, _) in zip(xs, v)]
         series(pts, "rust")
         for n, ((x, yy), (p, k)) in enumerate(zip(pts, v)):
-            # Above the line where it is over 100 %, or too close to the names below.
-            text(x, yy - 11 if p >= 100 or p < 20 else yy + 20, f"{p:.0f}%", 12, weight=600, anchor="middle")
+            # Above the line where it is over 100 %, or too close to the names below; just under
+            # 100 % above the line of FRR.
+            text(x, min(yy, at(100)) - 11 if p >= 90 else yy - 11 if p < 20 else yy + 20, f"{p:.0f}%", 12, weight=600, anchor="middle")
             text(x + 6, y0 + PLOT + 18, ITEMS[k][i], 12, anchor="end", more=f' transform="rotate(-45 {x + 6:.1f} {y0 + PLOT + 18:.1f})"')
         top = y0 + PLOT + names + 34
     return svg(out, c, t["font"], WIDTH, top - 30, t["title"])
@@ -158,8 +159,8 @@ def chart(d, lang, mode):
 
 def table(d):
     def cell(v, digits):
-        m, lo, hi = statistics.median(v), min(v), max(v)
-        return f"{m:.{digits}f} ({lo:.{digits}f}–{hi:.{digits}f})"
+        m = f"{statistics.median(v):.{digits}f}"
+        return f"{m} ({min(v):.{digits}f}–{max(v):.{digits}f})" if len(v) > 1 else m
     for metric, digits, name in (("cpu", 2, "CPU time (s)"), ("seconds", 2, "Completion time (s)"), ("mb", 0, "Memory (MB)"), ("peak_mb", 0, "Peak of private memory (MB)")):
         print(f"\n| {name} | FRR 10.7.1 | frr-rust | frr-rust / FRR |\n|---|---|---|---|")
         for k, x in d.items():
