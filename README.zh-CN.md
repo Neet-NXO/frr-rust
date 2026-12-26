@@ -44,7 +44,7 @@ FRR 不提供的功能见[与 FRR 的对比](#与-frr-的对比)，使用方法�
 
 - Linux 3.10 或更高版本，包括 CentOS 7 的内核。程序启动时检测内核提供的功能：对于不可用的功能，相关命令不显示，`frr.conf` 中的相应语句不读取。详见[内核版本](docs/kernels.md)。
 - `nftables`，用于 Flowspec、EVPN 多归属、MLAG 以及策略路由中的报文改写。
-- `modprobe` 和 `sg`。前者用于加载 MPLS 等内核模块；后者使 `frrvty` 组的新成员无需重新登录即可使用 `vtysh`。软件包将这两个程序和 `nftables` 作为依赖项安装。
+- `modprobe` 和 `sg`（在 Arch Linux 上为 `newgrp`）。前者用于加载 MPLS 等内核模块；后者使 `frrvty` 组的新成员无需重新登录即可使用 `vtysh`。软件包将这两个程序和 `nftables` 作为依赖项安装。
 - 编译环境：Rust 1.100 或更高版本、C 编译器、CMake 和 PCRE2 开发文件。
 
 ### 版本编号
@@ -70,7 +70,7 @@ curl -fsSL https://raw.githubusercontent.com/neet-nxo/frr-rust/main/install.sh |
 | Alpine Linux | `apk add --allow-untrusted 文件.apk`，然后为每个使用 `vtysh` 的用户执行 `addgroup 用户名 frrvty` |
 | 其他使用 systemd 或 OpenRC 的发行版 | `.tar.gz` 压缩包中的 `install.sh` |
 
-软件包提供 x86_64 和 64 位 ARM 版本，未签名。`install.sh` 要求系统使用 systemd，并支持下列选项，用法如 `curl ... | sudo sh -s -- --check`：
+软件包提供 x86_64 和 64 位 ARM 版本，未签名。`.tar.gz` 压缩包中的 `install.sh` 是另一个脚本，用于安装或升级程序，仅支持 `--remove` 选项。本仓库的 `install.sh` 要求系统使用 systemd，并支持下列选项，用法如 `curl ... | sudo sh -s -- --check`：
 
 | 选项 | 功能 |
 |---|---|
@@ -82,7 +82,7 @@ curl -fsSL https://raw.githubusercontent.com/neet-nxo/frr-rust/main/install.sh |
 | `--version X` | 安装指定版本，而非最新版本 |
 | `--from 位置` | 从指定目录或 URL 获取软件包和 `SHA256SUMS`，用于无法访问 GitHub 的系统 |
 
-安装完成后，`frr` 服务自动启动。软件包会将执行安装的用户加入 `frrvty` 组，该组成员可以使用 `vtysh` 并修改全部路由配置。如需授权其他用户，请执行 `sudo usermod -aG frrvty 用户名`。
+安装完成后，`frr` 服务自动启动。除 Alpine Linux 的软件包外，软件包会将执行安装的用户加入 `frrvty` 组，该组成员可以使用 `vtysh` 并修改全部路由配置。如需授权其他用户，请执行 `sudo usermod -aG frrvty 用户名`。
 
 ### 在 Debian 13 上编译
 
@@ -150,9 +150,9 @@ r1# show ip bgp summary
 
 `vtysh` 的操作方式与 FRR 10.7.1 相同，包括命令缩写，各配置块中的 `do`、`quit` 和 `end`，Tab 与 `?` 补全，快捷键和历史记录文件，以及 `-c`、`-f`、`-b`、`-E` 等启动参数。FRR 不具备的命令（如 `commit` 和 `rollback`）不会占用 FRR 命令的缩写。
 
-以 FRR 10.7.1 的命令列表生成约 13,000 条语句进行比较，在两者均提供的语句中，97% 的最短缩写结果相同。其余大部分为每个词仅一至两个字母的缩写，frr-rust 提示存在歧义。
+以 FRR 10.7.1 的命令列表生成约 13,000 条语句进行比较，在两者均提供的语句中，约 97% 的最短缩写结果相同。其余大部分为每个词仅一至两个字母的缩写，frr-rust 提示存在歧义。
 
-仍存在下列差异：
+仍存在的主要差异如下，完整列表见 [docs/frr-differences.md](docs/frr-differences.md#命令行vtysh)。
 
 - 在配置模式下，`show` 显示配置。查看运行状态的命令与 FRR 相同，以 `do show` 形式输入。
 - 较长的输出每 50 行暂停一次，可使用 `terminal length 0` 关闭。
@@ -190,7 +190,7 @@ r1(config-if)# end
 
 ### 查看和检查变更
 
-`show | compare` 显示待提交变更的实际效果，包括随之删除的语句。`commit check` 检查变更的有效性，但不使其生效：
+`show | compare` 显示当前配置块中待提交变更的实际效果，包括随之删除的语句；`do show | compare` 显示全部待提交的变更。`commit check` 检查变更的有效性，但不使其生效：
 
 ```
 r1# configure transaction
@@ -265,8 +265,8 @@ ExecStart=/usr/sbin/frr -f /etc/frr/frr.conf -r -g 120
 
 - BGP：所有已配置的邻居均发送 End-of-RIB 后视为恢复完成。最长等待时间为 `bgp graceful-restart restart-time` 的值。
 - OSPF：平滑重启完成后视为恢复完成；未进行平滑重启时，为启动后 60 秒。配置了 `graceful-restart` 时，最长等待时间为其 grace-period。
-- IS-IS 和 OpenFabric：启动 60 秒后视为恢复完成。
-- RIP、EIGRP、Babel 和 LDP 等不报告恢复状态的协议：等待 `-g` 选项指定的时间。没有自身重启时间的协议，其最长等待时间同样由该选项决定。
+- IS-IS、OpenFabric、RIP、RIPng、EIGRP 和 Babel：启动 60 秒后视为恢复完成。
+- LDP 和 NHRP 等不报告恢复状态的协议：等待 `-g` 选项指定的时间。没有自身重启时间的协议，其最长等待时间同样由该选项决定。
 
 ### 修改报文的策略路由
 
@@ -364,7 +364,7 @@ Subsystem netconf /usr/bin/vtysh --netconf
 
 ## 从 FRR 迁移
 
-1. 使用 `--check` 选项运行 `install.sh`。脚本列出不被接受的语句、可接受但不起作用的语句、对未定义的列表和 route-map 的引用，以及不会沿用的选项，并报告因内核缺少相应功能而不读取的语句数量。该操作不更改系统。
+1. 使用 `--check` 选项运行 `install.sh`。脚本列出不被接受的语句、大部分可接受但不起作用的语句、对未定义的列表和 route-map 的引用，以及不会沿用的选项，并报告因内核缺少相应功能而不读取的语句数量。该操作不更改系统。
 
    ```sh
    curl -fsSL https://raw.githubusercontent.com/neet-nxo/frr-rust/main/install.sh | sudo sh -s -- --check
@@ -379,7 +379,7 @@ Subsystem netconf /usr/bin/vtysh --netconf
 
 如需恢复使用 FRR，请使用 `--rollback` 选项运行 `install.sh`。该操作同时恢复替换之前的配置，此后的配置保存在备份目录中。经 frr-rust 修改的配置可能包含 FRR 无法识别的语句。
 
-服务停止后，路由和报文过滤器保留在内核中，下次启动时被替换；在各协议完成收敛之前，转发会中断（见[服务重启](#服务重启)）。从 FRR 迁移时同样如此，[升级](#升级)时则不会。卸载软件包后，不再需要的路由、策略路由规则和报文过滤器（名称以 `frr_` 开头的 nftables 表）须手动删除，或通过重启系统清除。
+服务停止后，路由和报文过滤器保留在内核中，下次启动时被替换；在各协议完成收敛之前，转发会中断（见[服务重启](#服务重启)）。从 FRR 迁移和从 1.0.0 升级时同样如此，此后的[升级](#升级)则不会。卸载软件包后，不再需要的路由、策略路由规则和报文过滤器（名称以 `frr_` 开头的 nftables 表）须手动删除，或通过重启系统清除。
 
 systemd-networkd 默认删除由其他程序添加的路由。软件包安装的 `/usr/lib/systemd/networkd.conf.d/50-frr.conf` 会关闭此行为，该设置在 systemd-networkd 重启后生效。
 
@@ -397,20 +397,20 @@ sudo frr-upgrade --version 10.7.1    # 切换到指定版本，可以是较旧�
 
 | 方式 | 操作 |
 |---|---|
-| `vtysh` | `upgrade check`、`upgrade` 或 `upgrade version X`。`show upgrade` 显示正在运行的版本、最近一次升级的结果以及每个进程的版本 |
+| `vtysh` | `upgrade check`、`upgrade` 或 `upgrade version X`。这些命令调用 `frr-upgrade`，系统要求与其相同。`show upgrade` 显示正在运行的版本、最近一次升级的结果以及每个进程的版本 |
 | 软件包管理器 | 安装新的软件包，同样适用于 openSUSE 和 Alpine Linux |
 | `.tar.gz` 压缩包 | 运行新压缩包中的 `install.sh` |
 | 从源码编译的程序 | 使用新程序执行 `frr upgrade`。`--check` 仅显示将要执行的操作，`--all` 同时替换代码没有变化的进程 |
 
-如果新版本不接受现有配置，或某个进程无法完成接管，原版本继续运行，`frr-upgrade` 和 `install.sh` 随后重新安装原软件包。使用软件包管理器时，新软件包保持已安装状态，此时应排除原因后执行 `frr upgrade`，或重新安装原软件包；否则下次启动服务时将使用新版本。
+如果新版本不接受现有配置，或某个进程无法完成接管，原版本继续运行。`frr-upgrade` 和 [`install.sh`](install.sh) 在安装之前检查配置，配置不被接受时停止执行，不更改系统；安装之后切换到新版本失败时，重新安装原软件包。使用软件包管理器或 `.tar.gz` 压缩包时，新版本保持已安装状态，此时应排除原因后执行 `frr upgrade`，或重新安装原版本；否则下次启动服务时将使用新版本。
 
 ### 从 1.0.0 升级
 
-1.0.0 版无法移交状态，因此需要重启一次服务。重启期间邻居会话中断，转发在各协议完成收敛之前中断。升级方法与首次安装相同，即运行 `install.sh`。脚本在重启前要求确认；没有终端时须指定 `-y`。使用软件包管理器时，直接重启服务，不要求确认。
+1.0.0 版无法移交状态，因此需要重启一次服务。重启期间邻居会话中断，转发在各协议完成收敛之后恢复。升级方法与首次安装相同，即运行 [`install.sh`](install.sh)。脚本在重启前要求确认；没有终端时须指定 `-y`。使用软件包管理器或 `.tar.gz` 压缩包中的 `install.sh` 时，直接重启服务，不要求确认。
 
 ### 实测结果
 
-测试中，路由器有 5 个 BGP 邻居，共收到 140 万条路由，内核中有 100 万条路由。路由器运行在虚拟机（Intel Xeon 2.1 GHz 4 核）中，每秒转发 5000 或 20000 个报文。共升级四次，每次均替换全部进程：
+测试中，路由器有 5 个 BGP 邻居，共收到 140 万条路由，内核中有 100 万条路由。路由器运行在虚拟机（Intel Xeon 2.1 GHz 4 核）中，每秒转发 5,000 或 20,000 个报文。共升级四次，每次均替换全部进程：
 
 | | 结果 |
 |---|---|
@@ -419,10 +419,10 @@ sudo frr-upgrade --version 10.7.1    # 切换到指定版本，可以是较旧�
 | BGP 暂停处理的时间 | 249 至 428 毫秒 |
 | 中断的会话 | 0 |
 | 向邻居发送的路由更新 | 0 |
-| 丢失的报文 | 236926 个中 0 个 |
+| 丢失的报文 | 236,926 个中 0 个 |
 | 升级之前、升级期间（最高值）和升级之后的内存占用 | 190 MB、319 MB、171 MB |
 
-在另一项测试中，新的 BGP 进程拒绝接管，路由器在 1.5 秒内恢复为原版本，会话没有中断，37599 个报文没有丢失。替换三台路由器中间一台的全部 17 个协议进程，以及先后升级组成 MLAG 的两台路由器，也均未丢失报文。软件包已在 Debian 13、Rocky Linux 9、Arch Linux 和 CentOS 7 上测试。
+在另一项测试中，新的 BGP 进程拒绝接管，路由器在 1.5 秒内恢复为原版本，会话没有中断，37,599 个报文无一丢失。替换三台路由器中间一台的全部 17 个协议进程，以及先后升级组成 MLAG 的两台路由器，也均未丢失报文。软件包已在 Debian 13、Rocky Linux 9、Arch Linux 和 CentOS 7 上测试。
 
 ### 升级的限制
 
@@ -444,7 +444,7 @@ sudo frr-upgrade --version 10.7.1    # 切换到指定版本，可以是较旧�
 |---|---|---|
 | `vtysh` 中的事务 | `configure transaction`、`show \| compare`、`commit check` 和 `commit`，适用于所有协议。`configure exclusive` 禁止其他用户修改配置 | 事务命令行（`--tcli`）面向开发者，`vtysh` 不支持。`mgmtd` 不涵盖 BGP、OSPF、IS-IS 等协议 |
 | 限时确认提交 | `commit confirmed` 在未经确认时撤销变更，并提前通知所有已登录用户 | 仅限上述事务命令行 |
-| 配置历史 | 保留最近 20 个版本，支持 `rollback configuration N` | 编译时可选，且仅适用于已转换至 northbound 接口的守护进程 |
+| 配置历史 | 保留最近 20 个版本，支持 `rollback configuration N` | 使用 `mgmt rollback` 恢复最近 10 个版本，仅涵盖由 `mgmtd` 管理的功能，例如接口、静态路由、RIP 和 route-map |
 | 配置保存 | 自动保存 | 需要执行 `write` |
 | 配置文件检查 | `frr -C` 在隔离的网络命名空间中，由各协议的实际代码应用该文件 | `vtysh -C` 检查语法 |
 | 协议启动 | 配置需要时启动相应进程，不再需要时停止 | 在 `/etc/frr/daemons` 中指定守护进程 |
@@ -460,14 +460,14 @@ sudo frr-upgrade --version 10.7.1    # 切换到指定版本，可以是较旧�
 | Flowspec 校验 | 遵循 RFC 8955 和 RFC 9117 | 未实现 |
 | 策略路由 | 可匹配 ECN，并可修改地址、端口、DSCP 和 ECN | 接受相应配置，但在 Linux 上忽略 |
 | 策略路由中的下一跳组 | 支持备份组和弹性组 | 策略路由忽略这两项设置 |
-| NETCONF | 内置，支持候选配置、限时确认提交和锁。与 FRR 相同，BGP、OSPF 和 LDP 没有 YANG 模块，其配置予以保留，但不能通过 NETCONF 读取或修改 | 仅可通过可选的 Sysrepo 插件使用 |
+| NETCONF | 内置，支持候选配置、限时确认提交和锁。与 FRR 相同，BGP、OSPF、LDP 等协议不能通过 YANG 配置，其配置予以保留，但不能通过 NETCONF 读取或修改 | 仅可通过可选的 Sysrepo 插件使用 |
 | BFD 认证 | 符合 RFC 5880 的 MD5 和 SHA1 | SHA1 算法与 RFC 5880 不一致，不支持 MD5 |
 | IPv6 PIM 的 BFD | `ipv6 pim bfd` | 不支持 |
 | VRRP 地址拥有者 | `priority 255` | 优先级上限为 254 |
 | IS-IS 跨自治系统流量工程 | 遵循 RFC 9346 | 执行命令后提示尚不支持 |
-| BGP-LS | 还可发布 OSPFv3 和 OpenFabric 拓扑，以及广播网络的伪节点 | 支持 IS-IS 和 OSPFv2 |
+| BGP-LS | 还可发布 OSPFv3 和 OpenFabric 拓扑，以及广播网络的伪节点 | 支持 IS-IS、OSPFv2 和仅使用 BGP 的 fabric |
 | EIGRP | 支持重分发、汇总地址、静态邻居和 MD5 认证 | 相应语句未实现或不生效；两台 FRR 路由器之间的 MD5 认证同样失败 |
-| 查看配置 | 在配置模式下使用 `show` 查看当前配置节或指定语句 | 仅可查看全部配置或单个守护进程的配置 |
+| 查看配置 | 在配置模式下使用 `show` 查看当前配置块或指定语句 | 仅可查看全部配置或单个守护进程的配置 |
 
 ### 协议和平台
 
@@ -486,7 +486,7 @@ sudo frr-upgrade --version 10.7.1    # 切换到指定版本，可以是较旧�
 | Lua 脚本 | 不支持 | 支持，编译时可选 |
 | Linux 内核以外的数据面（如 DPDK）以及分布式 BFD | 不支持 | 支持 |
 | FPM | netlink 格式 | netlink 和 Protocol Buffers 格式 |
-| 操作系统 | Linux | Linux、FreeBSD、OpenBSD |
+| 操作系统 | Linux | Linux、FreeBSD、NetBSD、OpenBSD |
 | 预编译软件包 | 有，未签名 | 有 |
 | 生产环境使用 | 无记录 | 已广泛使用 |
 
@@ -494,7 +494,7 @@ FRR 10.7.1 各守护进程写入 `frr.conf` 的语句均可接受，少数例外
 
 ### 行为差异
 
-对于 FRR 不符合相关 RFC 的行为，frr-rust 以 RFC 为准，影响互通的情况除外。示例如下：
+对于 FRR 不符合相关 RFC 或其自身文档的行为以及 FRR 的故障，frr-rust 按规定的行为实现，影响互通的情况除外。示例如下：
 
 | 功能 | FRR 10.7.1 | frr-rust |
 |---|---|---|
@@ -504,13 +504,13 @@ FRR 10.7.1 各守护进程写入 `frr.conf` 的语句均可接受，少数例外
 | BGP `addpath-tx-best-selected N` | 发送 N+1 条路径 | 发送 N 条路径 |
 | IS-IS 远程 LFA | 链路故障后 `isisd` 异常退出 | 使用备份路径 |
 | MSDP RPF 检查 | 不考虑路由由哪个邻居通告 | 遵循 RFC 3618 |
-| 删除配置 | 外层配置节删除后，删除其中的语句可能失败或重新创建该配置节 | 可按任意顺序删除语句 |
+| 删除配置 | 外层配置块删除后，删除其中的语句可能失败或重新创建该配置块 | 可按任意顺序删除语句 |
 
 下列默认值和语句含义也有所不同，可能在没有错误提示的情况下改变现有配置的行为：
 
 | 配置 | FRR 10.7.1 | frr-rust |
 |---|---|---|
-| 引用不存在的前缀列表、访问列表、AS 路径列表、团体列表或 route-map | 多个协议允许全部路由 | 不允许任何路由 |
+| 引用不存在的前缀列表、访问列表、AS 路径列表、团体列表或 route-map | 多个协议允许全部路由 | 不允许任何路由，例外情况见[服务重启](#服务重启) |
 | 来自 eBGP 邻居的 Flowspec 规则 | 不校验 | 默认校验，可通过 `no neighbor X flowspec-validation` 关闭 |
 | 未配置 `maximum-paths` 时的等价路径数量 | 官方软件包最多 256 条 | BGP 最多 16 条，OSPF 最多 64 条 |
 | 使用 `behavior usid` 和 /48 前缀且未指定 `block-len` 与 `node-len` 的 SRv6 locator | block 和 node 各 24 位 | block 32 位，node 16 位；配置 `block-len 24 node-len 24` 可保持 FRR 的划分方式 |
@@ -522,21 +522,21 @@ FRR 10.7.1 各守护进程写入 `frr.conf` 的语句均可接受，少数例外
 ## 已知限制
 
 - 不支持 VNC/RFAPI、ZAPI、Lua 脚本以及 Linux 内核以外的数据面。frr-rust 或两种实现均缺少的其他功能见[尚未实现](docs/frr-differences.md#尚未实现)。
-- NETCONF 和 gRPC 不涵盖 BGP、OSPF、LDP、策略路由和 MLAG。SNMP 仅提供读取功能。
+- NETCONF 和 gRPC 不涵盖 BGP、OSPF、LDP、OpenFabric、Babel、NHRP、PCEP、策略路由和 MLAG，所涵盖的功能见 [`crates/northbound`](crates/northbound/README.md)。SNMP 仅提供读取功能。
 - 内核拒绝某条报文过滤规则，或系统未安装 `nft` 时，该规则不生效。此情况记录在日志中，路由仍照常安装。
 - 3.10 至 5.10 的内核仅在没有硬件虚拟化支持的虚拟机中测试，64 位 ARM 软件包仅在容器中测试。
 - 服务重启、从 FRR 迁移或从 1.0.0 升级后，在各协议完成收敛之前，转发会中断（见[服务重启](#服务重启)）。此后的升级受上文所述[限制](#升级的限制)约束。
 
 ## 性能
 
-对比对象为 FRR 10.7.1 的 Ubuntu 24.04 官方软件包和 frr-rust 的 `2636a5f` 提交。两者于 2026 年 12 月 25 日在同一台虚拟机（Intel Xeon 2.1 GHz 4 核，15 GB 内存，Linux 6.18）上测试，采用相同的配置、邻居和路由。测试统计路由器的全部进程，并将路由安装到内核。该提交早于 10.7.1 版，不包含此后对 `vtysh` 的修改和升级功能。
+对比对象为 FRR 10.7.1 的 Ubuntu 24.04 官方软件包和 frr-rust 的 `2636a5f` 提交。两者于 2026 年 12 月 25 日在同一台虚拟机（Intel Xeon 2.1 GHz 4 核，15 GB 内存，Linux 6.18）上测试，采用相同的配置、邻居和路由。测试统计路由器的全部进程，并将路由安装到内核。该提交早于 10.7.1 版，不包含此后的修改，其中包括对 `vtysh` 的修改、升级功能以及对协议的修正。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/performance.zh-CN-dark.svg">
   <img src="docs/images/performance.zh-CN.svg" alt="frr-rust 的 CPU 时间、完成时间和内存占用与 FRR 10.7.1 的对比">
 </picture>
 
-图中为 CPU 时间、完成时间和内存占用与 FRR 10.7.1 的比值，FRR 为 100%，数值越低越好。测试项目在测量之前选定，并全部列出。frr-rust 运行 BFD 时的 CPU 时间高于 FRR，显示大型 BGP 表和从内核学习路由所需的时间也长于 FRR。
+图中为 CPU 时间、完成时间和内存占用与 FRR 10.7.1 的比值，FRR 为 100%，数值越低越好。测试项目在测量之前选定，并全部列出。frr-rust 运行 BFD 和显示大型 BGP 表时的 CPU 时间高于 FRR；显示该表和从内核学习路由所需的时间也长于 FRR。空闲时两者的 CPU 时间基本相同。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/cpu-time.zh-CN-dark.svg">
@@ -545,7 +545,7 @@ FRR 10.7.1 各守护进程写入 `frr.conf` 的语句均可接受，少数例外
 
 图中为各测试项目的 CPU 时间之比，即 frr-rust 除以 FRR 10.7.1，小于 1 表示 frr-rust 用时更少。数据与上图相同。
 
-下表为中位数，格式为 FRR / frr-rust。BGP 和内核项目各测试五次，其余项目各测试三次。
+下表为中位数，格式为 FRR / frr-rust。OSPF、IS-IS、RIP、BFD 和空闲项目各测试三次，其余项目各测试五次。
 
 | 测试项目 | CPU 时间（s） | 完成时间（s） | 内存（MB） |
 |---|---|---|---|
@@ -617,12 +617,12 @@ frr
 | [`srte`](crates/srte/README.md) | SR Policy 与 PCEP |
 | [`mlag`](crates/mlag/README.md) | MLAG |
 | [`northbound`](crates/northbound/README.md) | YANG、NETCONF、gRPC |
-| [`filter`](crates/filter) | 前缀列表、访问列表、路由映射、密钥链 |
+| [`filter`](crates/filter) | 前缀列表、访问列表、route-map、密钥链 |
 | `module-api`、`rib-api`、`bfd-api`、`ldp-api`、`mlag-api`、`ted-api` | 模块之间的接口，适用于进程内和进程间通信 |
 | `process` | 各协议进程的公共部分：启动与结束、调用其他模块、日志、SNMP |
 | `proto-rt`、`sys`、`testnet` | 事件循环与套接字、系统调用、测试网络 |
 
-第三方依赖可能包含 `unsafe` 代码。其中有两个 C 语言库：mimalloc 是所有进程的内存分配器；libyang 仅由 `frr-northbound` 进程使用。
+第三方依赖可能包含 `unsafe` 代码。其中有三个 C 语言库：mimalloc 是所有进程的内存分配器；libyang 仅由 `frr-northbound` 进程使用；PCRE2 是 libyang 所依赖的库。
 
 ## 开发
 
@@ -637,12 +637,12 @@ tools/ci.sh               # 推送前的检查
 
 `tools/ci.sh` 运行 Clippy 和全部测试，并在完整内核中重新运行系统测试。该内核以普通进程的形式运行（User Mode Linux），并跳过等待时间；[`tools/uml.sh`](tools/uml.sh) 在首次使用时下载并编译它。`tools/ci.sh all` 还会构建软件包，`tools/ci.sh fast` 不使用完整内核。如需使用发行版内核和多个 CPU 进行测试，请使用 [`tools/vmroot.sh`](tools/vmroot.sh)。
 
-GitHub 工作流对每个拉取请求运行 Clippy、全部测试和软件包构建。与 FRR 的对比测试不包含在工作流中。`tests/interop/run.sh` 和 `tools/commands.py` 需要已完成编译的 FRR 源码目录，其他测试需要安装在 `/opt/frr` 或 `FRR_PREFIX` 所指定目录中的 FRR：
+GitHub 工作流对每个拉取请求运行 Clippy、全部测试和软件包构建。与 FRR 的对比测试不包含在工作流中。`tests/interop/run.sh` 和 `tools/commands.py` 需要已完成编译的 FRR 源码目录。下表中的其他测试需要安装在 `/opt/frr` 或 `FRR_PREFIX` 所指定目录中的 FRR；未安装 FRR 时，`crates/*/tests/system.rs` 中的相应测试会跳过：
 
 | 测试 | 范围 |
 |---|---|
 | `tests/interop/run.sh` | 在 35 个 BGP 场景中，比较 FRR 和 frr-rust 对相同输入所通告的路由 |
-| `tools/interop*.py`、`crates/*/tests/system.rs` | 测试与 FRR 守护进程的互通性 |
+| `tools/interop*.py`、`crates/*/tests/system.rs` 中的部分测试 | 测试与 FRR 守护进程的互通性 |
 | `tools/commands.py` | 确定可识别的 FRR 命令 |
 
 [`tools/upgrade_test.py`](tools/upgrade_test.py) 用于[升级](#实测结果)一节的测量，不需要 FRR。
