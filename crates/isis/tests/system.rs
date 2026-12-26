@@ -323,7 +323,9 @@ fn in_a_vrf() {
     });
     eventually("routes", 40, || has(&row.b, "10.0.0.1") && has(&row.b, "10.0.0.3 table 10") && has(&row.c, "10.0.2.0/24"));
     pause(12_000);
-    let all = |h: &Host| [h.show("show isis vrf all neighbor"), h.show("show isis vrf all summary json"), h.show("show isis vrf all database")].map(|s| s.lines().filter(|l| l.contains("vm") || l.contains("Area") || l.contains("vrf")).map(|l| l.split_whitespace().filter(|w| !w.parse::<u32>().is_ok()).collect::<Vec<_>>().join(" ") + "\n").collect::<String>());
+    // What all three are called here, which tables cut.
+    let name: String = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap().trim().chars().take(8).collect();
+    let all = |h: &Host| [h.show("show isis vrf all neighbor"), h.show("show isis vrf all summary json"), h.show("show isis vrf all database")].map(|s| s.lines().filter(|l| l.contains(&name) || l.contains("Area") || l.contains("vrf")).map(|l| l.split_whitespace().filter(|w| !w.parse::<u32>().is_ok()).collect::<Vec<_>>().join(" ") + "\n").collect::<String>());
     let before = hosts.each_ref().map(all);
     assert_eq!((before[1][0].matches(" Up ").count(), before[1][1].contains("RED")), (4, true));
     let monitors = [&row.a, &row.b, &row.c].map(Monitor::start);

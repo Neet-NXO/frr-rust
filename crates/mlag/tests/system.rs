@@ -95,5 +95,6 @@ fn processes_are_replaced() {
     h[0].replace(&mlag::MODULE);
     h[0].conf("no mlag");
     eventually("alone", 20, || show(1).contains("MLAG: alone"));
-    assert!(!n.nft(0).contains("frr_mlag"));
+    // After it has said goodbye.
+    eventually("no filters", 5, || !n.nft(0).contains("frr_mlag"));
 }
