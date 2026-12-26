@@ -202,6 +202,8 @@ pub struct Kern {
     joins: HashMap<(u32, IpAddr, Option<IpAddr>), (Sock, Instant)>,
     pub pings: BTreeMap<IpAddr, Ping>,
     listener: Option<(u64, Sock)>,
+    /// It could not be opened; that has been said.
+    no_listener: bool,
     /// With password.
     msdp_peers: BTreeMap<IpAddr, String>,
     conns: BTreeMap<IpAddr, Conn>,
@@ -227,6 +229,7 @@ impl Kern {
             joins: HashMap::new(),
             pings: BTreeMap::new(),
             listener: None,
+            no_listener: false,
             msdp_peers: BTreeMap::new(),
             conns: BTreeMap::new(),
             broken: vec![],
@@ -544,8 +547,12 @@ impl Kern {
         } else if self.listener.is_none() {
             let r = Sock::tcp(false).and_then(|s| s.reuse()).and_then(|s| self.device(s)).and_then(|s| s.listener(MSDP_PORT));
             match r {
-                Ok(s) => self.listener = Some((self.shared.token(), s)),
-                Err(e) => warn!("MSDP: cannot listen on port {MSDP_PORT}: {e}"),
+                Ok(s) => (self.listener, self.no_listener) = (Some((self.shared.token(), s)), false),
+                Err(e) if !self.no_listener => {
+                    warn!("MSDP: cannot listen on port {MSDP_PORT}: {e}; trying again until it works");
+                    self.no_listener = true;
+                }
+                Err(_) => {}
             }
         }
     }
@@ -702,7 +709,7 @@ impl Io for IoRef {
             Err(e) => k.broken.push((peer, e.to_string())),
         }
     }
-    fn msdp_listen(&mut self, peer: IpAddr, _local: IpAddr, password: Option<&str>, on: bool) {
+    fn msdp_listen(&mut self, peer: IpAddr, _local: IpAddr, password: Option<&str>, on: bool) -> bool {
         let mut k = self.0.borrow_mut();
         let old = if on { k.msdp_peers.insert(peer, password.unwrap_or_default().into()) } else { k.msdp_peers.remove(&peer) };
         k.sync_listener();
@@ -714,6 +721,7 @@ impl Io for IoRef {
                 }
             }
         }
+        !on || k.listener.is_some()
     }
     fn msdp_send(&mut self, peer: IpAddr, data: &[u8]) {
         let mut k = self.0.borrow_mut();
