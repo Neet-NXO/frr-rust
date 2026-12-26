@@ -78,6 +78,10 @@ impl Engine {
     pub fn set_ted_wanted(&mut self, on: bool) {
         self.ted_wanted = on;
         self.ted_soon(Scope::As);
+        if self.timers.active(T::Ted) {
+            // This is no change among others.
+            self.timers.set(T::Ted, self.now);
+        }
     }
 
     pub(crate) fn ted_soon(&mut self, s: Scope) {

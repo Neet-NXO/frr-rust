@@ -11,7 +11,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Another change came in between, says the command line.
 const CHANGED: &str = "changed meanwhile";
@@ -91,9 +91,52 @@ fn checksum(text: &str) -> String {
     format!("{:016x}", text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)))
 }
 
+fn since_1970() -> Duration {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
+}
+
+/// Where to start counting what clients name by number. What a process before this one has
+/// given out must not mean something else now.
+pub fn first_number() -> u32 {
+    (since_1970().as_secs() as u32).max(1)
+}
+
 impl Store {
     pub fn new(settings: Settings) -> Store {
-        Store { line: CommandLine::new(settings.vtysh.clone()), settings, inner: Mutex::default(), order: Mutex::default() }
+        let s = Store { line: CommandLine::new(settings.vtysh.clone()), settings, inner: Mutex::default(), order: Mutex::default() };
+        let mut i = s.inner();
+        i.last = first_number();
+        // Until when, in milliseconds since 1970, and the persist-id.
+        let kept = std::fs::read_to_string(s.kept()).unwrap_or_default();
+        i.pending = kept.split_once(' ').and_then(|(until, id)| {
+            let left = Duration::from_millis(until.parse().ok()?).checked_sub(since_1970())?;
+            // It was made by a session that is no more.
+            Some(Pending { by: 0, persist: Some(id.into()), until: Instant::now().checked_add(left)? })
+        });
+        drop(i);
+        s
+    }
+
+    /// Where the persist-id is for the next process.
+    fn kept(&self) -> PathBuf {
+        self.settings.run_dir.join("northbound-commit")
+    }
+
+    fn keep(&self, p: &Option<Pending>) {
+        let p = p.as_ref().and_then(|p| Some((p.until, p.persist.as_ref()?)));
+        let r = match p {
+            Some((until, id)) => {
+                let until = since_1970() + until.saturating_duration_since(Instant::now());
+                self.file(&format!("{} {id}", until.as_millis())).and_then(|f| std::fs::rename(f, self.kept()).map_err(|e| failed(e.to_string())))
+            }
+            None => {
+                let _ = std::fs::remove_file(self.kept());
+                Ok(())
+            }
+        };
+        if let Err(e) = r {
+            eprintln!("northbound: the persist-id is lost if this process ends: {}", e.message);
+        }
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner> {
@@ -266,6 +309,7 @@ impl Store {
         let mut i = self.inner();
         i.candidate = None;
         i.pending = confirmed.map(|(d, persist)| Pending { by: s, persist, until: Instant::now() + d });
+        self.keep(&i.pending);
         Ok(())
     }
 
@@ -276,6 +320,7 @@ impl Store {
             _ => return Err(Refusal::new("invalid-value", "", "no such commit is to be confirmed")),
         }
         i.pending = None;
+        self.keep(&None);
         drop(i);
         self.line.change("commit cancel").map(drop).map_err(failed)
     }
@@ -399,5 +444,76 @@ pub fn check_form(n: &Node) -> Result<Node> {
     match bad.into_iter().next() {
         Some(b) => Err(Refusal::new("invalid-value", "", b)),
         None => Ok(Node::read(&t)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+
+    /// Another process knows the persist-id, and nobody is taken for somebody else.
+    #[test]
+    fn processes_come_and_go() {
+        let dir = std::env::temp_dir().join(format!("northbound-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vtysh = dir.join("vtysh");
+        let l = UnixListener::bind(&vtysh).unwrap();
+        // A command line that does everything, with what it was told to do.
+        let asked = Arc::new(Mutex::new(vec![]));
+        let to = asked.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut line = String::new();
+                let mut s = BufReader::new(s.unwrap());
+                while s.read_line(&mut line).is_ok_and(|n| n > 0) {
+                    if !line.starts_with("show") {
+                        to.lock().unwrap().push(line.split(['/', '\n']).next().unwrap().to_string());
+                    }
+                    line.clear();
+                    s.get_mut().write_all(b"\x000# \n").unwrap();
+                }
+            }
+        });
+        let asked = || std::mem::take(&mut *asked.lock().unwrap());
+        let start = || Store::new(Settings { vtysh: vtysh.clone(), run_dir: dir.clone(), state_dir: dir.clone(), startup: dir.join("none") });
+        let within = |secs, id: Option<&str>| Some((Duration::from_secs(secs), id.map(String::from)));
+
+        let s = start();
+        let a = s.new_session();
+        s.commit(a, within(60, Some("my id")), None).unwrap();
+        assert_eq!(std::fs::metadata(s.kept()).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(asked().len(), 1);
+        std::thread::sleep(Duration::from_millis(1100));
+        let s = start();
+        let b = s.new_session();
+        assert!(b > a);
+        let left = s.inner().pending.as_ref().unwrap().until - Instant::now();
+        assert!(left < Duration::from_secs(59) && left > Duration::from_secs(40), "{left:?}");
+        s.commit(b, None, None).unwrap_err();
+        s.commit(b, None, Some("your id")).unwrap_err();
+        assert!(s.lock(Datastore::Running, b).is_err());
+        // Its own sessions have nothing to do with it.
+        s.end_session(b);
+        assert!(asked().is_empty());
+        s.commit(b, None, Some("my id")).unwrap();
+        assert_eq!(asked(), ["commit"]);
+        // It is confirmed, for the next one as well.
+        start().commit(b, None, Some("my id")).unwrap_err();
+
+        s.commit(b, within(60, Some("other")), None).unwrap();
+        start().cancel_commit(b, Some("other")).unwrap();
+        assert_eq!(asked().last().unwrap(), "commit cancel");
+        start().cancel_commit(b, Some("other")).unwrap_err();
+
+        // Too late, or without an id.
+        start().commit(b, within(0, Some("late")), None).unwrap();
+        start().commit(b, None, Some("late")).unwrap_err();
+        start().commit(b, within(60, None), None).unwrap();
+        assert!(start().inner().pending.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

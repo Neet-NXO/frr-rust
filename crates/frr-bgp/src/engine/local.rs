@@ -15,9 +15,24 @@ pub struct Agg {
     dirty: bool,
 }
 
+/// For another process, which has the configuration.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct AggState {
+    pub prefix: Prefix,
+    active: bool,
+    count: u32,
+    dirty: bool,
+}
+
 impl Agg {
     pub fn new(conf: Aggregate) -> Agg {
         Agg { conf, active: false, count: 0, dirty: true }
+    }
+    pub(super) fn state(&self) -> AggState {
+        AggState { prefix: self.conf.prefix, active: self.active, count: self.count, dirty: self.dirty }
+    }
+    pub(super) fn restore(&mut self, s: &AggState) {
+        (self.active, self.count, self.dirty) = (s.active, s.count, s.dirty);
     }
     /// Number of routes that contribute.
     pub fn count(&self) -> u32 {

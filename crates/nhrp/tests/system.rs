@@ -122,6 +122,77 @@ fn between_ourselves() {
     assert!(a.config().contains(" ip nhrp nhs dynamic nbma 192.0.2.1\n"));
 }
 
+/// New processes take over at the hub and at the spokes, and nobody notices.
+#[test]
+fn processes_are_replaced() {
+    if !have("GRE", supported()) {
+        return;
+    }
+    let (net, all) = network();
+    let conf = HUB.replace("interface dm0\n", "nhrp multicast-nflog-group 2\ninterface dm0\n ip nhrp map multicast dynamic\n");
+    let h = Host::start(&all[0], MODULES, &conf);
+    let a = Host::start(&all[1], MODULES, SPOKE);
+    let b = Host::start(&all[2], MODULES, SPOKE);
+    eventually("registration", 15, || {
+        let t = h.show("show ip nhrp cache");
+        t.contains("10.255.0.2") && t.contains("10.255.0.3") && ping(&all[1], 2, "192.168.3.1")
+    });
+    let shortcut = |n: &Ns, r: u8| n.ip(&format!("route show 192.168.{r}.0/24")).contains(&format!("via 10.255.0.{r} dev dm0"));
+    eventually("shortcuts", 15, || {
+        ping(&all[1], 2, "192.168.3.1");
+        ping(&all[2], 3, "192.168.2.1");
+        shortcut(&all[1], 3) && shortcut(&all[2], 2)
+    });
+    // All changes of routes and neighbors, but for the moods of the kernel.
+    let watch = || all.each_ref().map(|n| {
+        std::process::Command::new("ip").args(["-n", &n.name, "monitor", "route"]).stdout(std::process::Stdio::piped()).spawn().unwrap()
+    });
+    let monitors = watch();
+    std::thread::scope(|s| {
+        let direct = s.spawn(|| all[1].sh("ping -q -i 0.01 -c 1200 -W 2 -I 192.168.2.1 192.168.3.1 | grep received"));
+        let hub = s.spawn(|| all[2].sh("ping -q -i 0.01 -c 1200 -W 2 192.168.1.1 | grep received"));
+        // Longer than the hold time in the end, so that all has been renewed by the new ones.
+        for _ in 0..5 {
+            for (host, name) in [(&h, "hub"), (&a, "a"), (&b, "b")] {
+                host.replace(&nhrp::MODULE);
+                let r = host.try_replace(&nhrp::MODULE, || {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    Err(name.into())
+                });
+                assert_eq!(r, Err(name.into()));
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        for p in [direct, hub] {
+            let t = p.join().unwrap();
+            assert!(t.contains(" 0% packet loss"), "{t}");
+        }
+    });
+    for mut m in monitors {
+        m.kill().unwrap();
+        let mut t = String::new();
+        m.stdout.take().unwrap().read_to_string(&mut t).unwrap();
+        assert_eq!(t, "");
+        m.wait().unwrap();
+    }
+    // The hub still gets what netfilter logs: its socket came along.
+    let count = || {
+        let t = all[1].sh("iptables -t mangle -nvxL PREROUTING");
+        t.lines().find(|l| l.contains("224.0.0.5")).unwrap().split_whitespace().next().unwrap().to_string()
+    };
+    all[1].sh("iptables -t mangle -A PREROUTING -i dm0 -d 224.0.0.5");
+    all[0].sh("ping -c3 -i 0.2 -W1 -I dm0 224.0.0.5 || true");
+    assert_eq!(count(), "3");
+    // And everybody still learns.
+    assert!(a.show("clear ip nhrp shortcut").contains("1 entries cleared"));
+    eventually("another shortcut", 15, || {
+        ping(&all[1], 2, "192.168.3.1");
+        shortcut(&all[1], 3)
+    });
+    net.ip("link set port1 down");
+    assert!(ping(&all[1], 2, "192.168.3.1"));
+}
+
 #[test]
 fn hub_of_frr() {
     if !have("GRE", supported()) || !have("FRR", has_frr()) {
@@ -210,6 +281,27 @@ fn ipsec_and_events() {
     e.send(format!("{id}\nresult=accept\n\n").as_bytes());
     eventually("the server is used", 5, || a.show("show ip nhrp cache").contains("nhs      10.255.0.1"));
     assert!(a.show("show dmvpn").contains("n      1    CN=192.0.2.1"), "{}", a.show("show dmvpn"));
+    // Another process goes on with both connections, and neither side notices.
+    a.replace(&nhrp::MODULE);
+    let up = |a: &Host| a.show("show ip nhrp cache").contains("nhs      10.255.0.1") && a.show("show dmvpn").contains("n      1    CN=192.0.2.1");
+    assert!(up(&a));
+    for s in [&v, &e] {
+        let mut b = [0; 64];
+        let s = s.1.as_ref().unwrap();
+        s.set_nonblocking(true).unwrap();
+        assert_eq!((&*s).read(&mut b).unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "it says something");
+        s.set_nonblocking(false).unwrap();
+    }
+    // A message of which the first part went to the old one.
+    let m = sample_event("child-state-installed", "192.0.2.2", "192.0.2.1", (1, 9), "INSTALLED");
+    v.send(&m[..20]);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    a.replace(&nhrp::MODULE);
+    v.send(&m[20..]);
+    eventually("two SAs", 5, || a.show("show dmvpn json").contains("\"sas\":2") || a.show("show dmvpn json").contains("\"sas\": 2"));
+    v.send(&sample_event("child-state-destroying", "192.0.2.2", "192.0.2.1", (1, 9), "DELETING"));
+    eventually("one SA", 5, || !a.show("show dmvpn json").replace(' ', "").contains("\"sas\":2"));
+    assert!(up(&a));
     // strongSwan ends, and starts again.
     v.1 = None;
     eventually("without IPsec", 5, || !a.show("show ip nhrp cache").contains("10.255.0.1"));

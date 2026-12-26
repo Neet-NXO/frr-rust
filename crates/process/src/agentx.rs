@@ -1,7 +1,7 @@
 //! AgentX (RFC 2741): makes what the module of this process has for SNMP a part of the
 //! system's SNMP agent, for example net-snmp's snmpd with `master agentx`.
 
-use crate::host::lock;
+use crate::lock;
 use module_api::snmp::{self, Mib, Trap, Value};
 use module_api::{debug, info, warn};
 use std::io::{self, Read, Write};

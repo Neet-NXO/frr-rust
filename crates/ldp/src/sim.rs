@@ -6,8 +6,10 @@ use crate::packet::{self, LabelOp};
 use filter::Filters;
 use ldp_api::{RemoteLabels, Tunnel};
 use module_api::config::parse;
+use module_api::handover;
 use rib_api::*;
-use std::collections::{BTreeMap, VecDeque};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -29,6 +31,12 @@ struct Net {
     nodes: Vec<Node>,
     cut: Vec<usize>,
     sent: usize,
+}
+
+thread_local! {
+    /// Whether another process goes on for each router after each step, and in the middle of
+    /// what it receives.
+    static REPLACE: Cell<bool> = const { Cell::new(false) };
 }
 
 fn ip(s: &str) -> IpAddr {
@@ -163,7 +171,9 @@ impl Net {
     /// Do what a router wants done. Everything arrives at once and in order.
     fn collect(&mut self, first: usize) {
         let mut todo = VecDeque::from([first]);
+        let mut changed = BTreeSet::new();
         while let Some(i) = todo.pop_front() {
+            changed.insert(i);
             for o in std::mem::take(&mut self.nodes[i].ldp.out) {
                 self.act(i, o, &mut todo);
             }
@@ -171,6 +181,26 @@ impl Net {
                 todo.push_back(i);
             }
         }
+        if REPLACE.get() {
+            changed.into_iter().for_each(|i| self.replace(i));
+        }
+    }
+
+    /// Another process that has heard the same from the RIB, but nothing else, goes on in
+    /// the place of a router. It does so without a word to anybody.
+    fn replace(&mut self, i: usize) {
+        let now = self.now;
+        let old = &mut self.nodes[i].ldp;
+        let out = std::mem::take(&mut old.out);
+        old.flush(now);
+        assert_eq!(old.out, []);
+        let (mut new, own) = successor(old);
+        same(old, &mut new, "after it was read");
+        new.go(own, now);
+        assert_eq!(new.out, []);
+        same(old, &mut new, "after it has begun to work");
+        new.out = out;
+        *old = new;
     }
 
     fn act(&mut self, i: usize, o: Out, todo: &mut VecDeque<usize>) {
@@ -232,8 +262,13 @@ impl Net {
                 key,
                 ..
             } => {
-                let there =
-                    owner(self, remote).filter(|j| self.nodes[*j].keys.get(&local) == key.as_ref());
+                // Keys are set at once.
+                let has = |n: &Node| {
+                    let mut new = n.ldp.out.iter().filter_map(|o| if let Out::Key { peer, key } = o { Some((peer, key)) } else { None });
+                    let old = n.keys.get(&local);
+                    new.rfind(|k| *k.0 == local).map_or(old, |k| k.1.as_ref()) == key.as_ref()
+                };
+                let there = owner(self, remote).filter(|j| has(&self.nodes[*j]));
                 let Some(j) = there else {
                     self.nodes[i].ldp.closed(conn, now);
                     return;
@@ -252,8 +287,11 @@ impl Net {
                 self.sent += 1;
                 if let Some(Some((j, c))) = self.nodes[i].peers.get(&conn).copied() {
                     // In pieces, as TCP may deliver it.
-                    for d in data.chunks(700) {
+                    for d in data.chunks(if REPLACE.get() { 33 } else { 700 }) {
                         self.nodes[j].ldp.received(c, d, now);
+                        if REPLACE.get() {
+                            self.replace(j);
+                        }
                     }
                     todo.push_back(j);
                 }
@@ -344,6 +382,55 @@ impl Net {
             label = l;
         }
         path
+    }
+}
+
+/// The engine of the process that takes the place of another one, before it goes on, and what
+/// it has heard from the RIB itself.
+fn successor(old: &Ldp) -> (Ldp, Ldp) {
+    let (mut out, input) = handover::pair(1).unwrap();
+    let (mut new, labels) = std::thread::scope(|s| {
+        s.spawn(|| {
+            out.put("ldp", old).unwrap();
+            old.bindings().iter().for_each(|b| out.put("label", &b).unwrap());
+            out.finish().unwrap();
+        });
+        let mut i = input().unwrap();
+        let new: Ldp = i.next().unwrap().unwrap().get().unwrap();
+        let labels = std::iter::from_fn(|| Some(i.next().unwrap()?.get().unwrap()));
+        (new, labels.collect::<BTreeMap<Prefix, _>>())
+    });
+    new.lib.map = labels;
+    let mut own = Ldp::default();
+    (own.ifaces, own.auto_id) = (old.ifaces.clone(), old.auto_id);
+    for (p, r) in old.bindings().iter().filter_map(|(p, b)| Some((p, b.route.as_ref()?))) {
+        let hops = r.hops.iter().map(|h| NextHop { ifindex: h.1, ..NextHop::gateway(h.0) });
+        let a = RouteAttrs::new(NextHopGroup::new(hops.collect(), false), 110);
+        own.route(*p, r.proto, Some(&a), Instant::now());
+    }
+    assert_eq!(own.out, []);
+    (new.conf, new.filters) = (old.conf.clone(), old.filters.clone());
+    (new.ifaces, new.auto_id) = (own.ifaces.clone(), own.auto_id);
+    new.debug.clone_from(&old.debug);
+    (new, own)
+}
+
+/// Two engines do not differ in anything.
+#[track_caller]
+fn same(a: &mut Ldp, b: &mut Ldp, when: &str) {
+    assert!(a.timers.iter().eq(b.timers.iter()), "{when}: {:?}\n{:?}", a.timers, b.timers);
+    let text = |l: &mut Ldp| {
+        // These are not always in the same order in there.
+        let timers = std::mem::take(&mut l.timers);
+        let all = format!("{l:?}");
+        l.timers = timers;
+        all
+    };
+    let (a, b) = (text(a), text(b));
+    if a != b {
+        let at = a.bytes().zip(b.bytes()).position(|(a, b)| a != b).unwrap_or_default();
+        let part = |s: &str| s.chars().skip(at.saturating_sub(200)).take(300).collect::<String>();
+        panic!("{when}:\n{}\n{}", part(&a), part(&b));
     }
 }
 
@@ -448,6 +535,20 @@ fn silent_neighbor() {
     assert!(!n.up(1, 2));
 }
 
+/// The end of a session does not reach the one that waits for connections.
+#[test]
+fn a_lost_goodbye() {
+    let mut n = Net::row(2, basic);
+    n.run(6);
+    let now = n.now;
+    n.nodes[1].ldp.clear(None, now);
+    n.nodes[1].ldp.out.retain(|o| !matches!(o, Out::Send { .. } | Out::Close(_)));
+    n.nodes.iter_mut().for_each(|x| x.peers.clear());
+    assert!(n.up(1, 2) && !n.up(2, 1));
+    n.run(6);
+    assert!(n.up(1, 2) && n.up(2, 1));
+}
+
 #[test]
 fn policies() {
     let mut n = Net::row(3, |r| {
@@ -533,6 +634,13 @@ fn passwords_and_backoff() {
     n.configure(1, "mpls ldp\n neighbor 2.2.2.2 password y");
     n.run(20);
     assert!(!n.up(1, 2) && !n.up(2, 1));
+    // Nor does it help to connect before the first hello.
+    let mut n = Net::row(2, |r| basic(r) + if r == 1 { "\n exit-address-family\n neighbor 2.2.2.2 password x" } else { "" });
+    let at = |a: &str, port| SocketAddr::new(ip(a), port);
+    n.nodes[0].ldp.accepted(at("1.1.1.1", 646), at("2.2.2.2", 40000), n.now);
+    assert_eq!(n.ldp(1).conns().count(), 1);
+    n.run(2);
+    assert!(n.ldp(1).nbrs.contains_key(&id(2)) && n.ldp(1).conns().count() == 0);
 }
 
 #[test]
@@ -664,7 +772,7 @@ fn garbage() {
     let mut n = Net::row(2, basic);
     n.run(12);
     let mut rng = proto_rt::Rng::new(1);
-    for round in 0..300 {
+    for round in 0..if REPLACE.get() { 30 } else { 300 } {
         let (Some(conn), true) = (n.ldp(1).nbrs.get(&id(2)).and_then(|x| x.conn), n.up(1, 2))
         else {
             n.run(130);
@@ -748,4 +856,195 @@ fn mib() {
     stats[11] = Counter32(1);
     assert_eq!(row(&o, &[1, 2, 4, 1], &us), stats);
     assert_eq!(row(&o, &[1, 3, 3, 1], &to(1))[1], Integer(1), "its hello is still valid");
+}
+
+/// Everything again, with other processes that go on in the place of the routers all the time.
+#[test]
+fn successors() {
+    REPLACE.set(true);
+    label_switched_paths();
+    loss_of_a_neighbor();
+    silent_neighbor();
+    policies();
+    ordered_control();
+    passwords_and_backoff();
+    both_families();
+    targeted_sessions();
+    labels_of_distant_routers();
+    pseudowires();
+    garbage();
+    mib();
+    REPLACE.set(false);
+}
+
+/// A router with something of everything: what a hand-over has to be able to say.
+pub(crate) fn everything() -> Ldp {
+    let pws = |v: &[(u8, u32)]| -> String {
+        let one = |(i, (peer, id)): (usize, &(u8, u32))| format!("\n member pseudowire mpw{i}\n  neighbor lsr-id {peer}.{peer}.{peer}.{peer}\n  pw-id {id}");
+        "\nl2vpn V type vpls".to_string() + &v.iter().enumerate().map(one).collect::<String>()
+    };
+    let more = |r: u8| match r {
+        2 => "\n address-family ipv4\n  discovery targeted-hello accept\n exit-address-family\n neighbor 1.1.1.1 password x\n neighbor 3.3.3.3 password y".to_string() + &pws(&[(4, 1), (4, 2)]),
+        1 => "\n exit-address-family\n neighbor 2.2.2.2 password x".into(),
+        4 => "\n address-family ipv4\n  neighbor 2.2.2.2 targeted\n  discovery targeted-hello accept".to_string() + &pws(&[(2, 1), (2, 3)]),
+        _ => String::new(),
+    };
+    let mut n = Net::row(4, |r| if r < 3 { dual(r) } else { basic(r) } + &more(r));
+    n.nodes[1].ldp.set_remote([(id(4), pfx("4.4.4.4/32"))].into(), n.now);
+    n.collect(1);
+    n.run(40);
+    assert!(n.up(2, 1) && !n.up(2, 3) && n.up(2, 4));
+
+    // It has said that there is no such route any more, and waits for labels.
+    let (l, now) = (&mut n.nodes[1].ldp, n.now);
+    l.route(pfx("4.4.4.4/32"), Proto::Ospf, None, now);
+    l.lib.pool.free.truncate(3);
+    (0..5).for_each(|i| l.route(pfx(&format!("20.0.0.{i}/32")), Proto::Ospf, Some(&hops(&[("10.0.1.1", 1)])), now));
+    l.flush(now);
+    l.out.clear();
+    // The beginning of a PDU, and somebody who is not known yet.
+    let c = l.nbrs[&id(1)].conn.unwrap();
+    l.received(c, &[0, 1, 0, 20, 1], now);
+    let c = l.accepted(SocketAddr::new(ip("2.2.2.2"), 646), SocketAddr::new(ip("9.9.9.9"), 40000), now);
+    l.received(c, &[0, 1], now);
+    assert_eq!(l.out, []);
+    std::mem::take(l)
+}
+
+/// What has changed while one process followed another is dealt with as if the first had
+/// heard of it.
+#[test]
+fn news_for_a_successor() {
+    let p = |i: u8| pfx(&format!("{i}.{i}.{i}.{i}/32"));
+    let conf = |r: u8| match r {
+        // This one has its id from the RIB.
+        3 => basic(3).replace(" router-id 3.3.3.3\n", ""),
+        r => basic(r),
+    };
+    let mut n = Net::row(4, conf);
+    n.nodes[2].ldp.auto_id = Some(id(3));
+    let now = n.now;
+    n.nodes[2].ldp.interfaces_changed(now);
+    n.run(40);
+    assert!(n.up(1, 2) && n.up(2, 3) && n.up(3, 4));
+    assert_eq!(n.trace(1, 4).len(), 4);
+
+    // Routes: one has gone, one is new, and one goes elsewhere.
+    let (now, before) = (n.now, n.sent);
+    let (mut new, mut own) = successor(&n.nodes[1].ldp);
+    own.route(p(1), Proto::Ospf, None, now);
+    own.route(p(3), Proto::Ospf, Some(&hops(&[("10.0.1.1", 1)])), now);
+    own.route(p(9), Proto::Ospf, Some(&hops(&[("10.0.2.3", 2)])), now);
+    new.go(own, now);
+    n.nodes[1].ldp = new;
+    n.collect(1);
+    assert_eq!(n.sent - before, 4, "a PDU to each neighbor, and one from each");
+    let at = |n: &Net, r: u8, i: u8| n.ldp(r).bindings().get(&p(i)).and_then(|b| b.received.get(&id(2)).copied());
+    assert!(at(&n, 1, 1).is_none() && at(&n, 1, 9).is_some() && at(&n, 3, 9).is_some());
+    assert_eq!(n.nodes[1].fecs[&p(3)][0].gateway, ip("10.0.1.1"));
+    assert!(!n.nodes[1].fecs.contains_key(&p(1)) && n.nodes[1].fecs.contains_key(&p(4)));
+    assert!(n.up(1, 2) && n.up(2, 3));
+
+    // An interface is down.
+    let (mut new, mut own) = successor(&n.nodes[1].ldp);
+    own.ifaces.update(&RibEvent::Interface(iface(2, &["10.0.2.2/24".into()], false)));
+    new.go(own, n.now);
+    n.nodes[1].ldp = new;
+    n.collect(1);
+    assert!(n.up(1, 2) && !n.up(2, 3) && !n.up(3, 2));
+    assert!(!n.nodes[1].fecs.contains_key(&p(4)));
+    n.iface(2, 2, true);
+    n.run(20);
+    assert!(n.up(2, 3) && n.nodes[1].fecs.contains_key(&p(4)));
+
+    // Another id: that is a new beginning.
+    let (mut new, mut own) = successor(&n.nodes[2].ldp);
+    own.auto_id = Some(id(33));
+    new.go(own, n.now);
+    n.nodes[2].ldp = new;
+    n.collect(2);
+    assert!(!n.up(2, 3));
+    n.run(20);
+    assert!(n.up(2, 33) && n.up(4, 33) && !n.up(2, 3));
+
+    // Labels that the old one has asked for, and did not get.
+    let (l, now) = (&mut n.nodes[0].ldp, n.now);
+    let gw = hops(&[("10.0.1.2", 2)]);
+    let many = (0..300u32).map(|i| pfx(&format!("20.0.{}.{}/32", i / 256, i % 256)));
+    many.clone().for_each(|p| l.route(p, Proto::Ospf, Some(&gw), now));
+    l.flush(now);
+    let asked = |o: &Vec<Out>| o.iter().filter(|o| matches!(o, Out::AllocateLabels(_))).count();
+    assert_eq!(asked(&l.out), 1);
+    l.out.retain(|o| !matches!(o, Out::AllocateLabels(_)));
+    n.collect(0);
+    let have = |n: &Net| many.clone().filter(|p| n.ldp(2).bindings().get(p).is_some_and(|b| b.received.contains_key(&id(1)))).count();
+    assert!((1..300).contains(&have(&n)));
+    let (mut new, own) = successor(&n.nodes[0].ldp);
+    new.go(own, now);
+    assert_eq!((asked(&new.out), new.out.len()), (1, 1));
+    n.nodes[0].ldp = new;
+    n.collect(0);
+    assert_eq!(have(&n), 300);
+}
+
+/// A route comes and goes several times before the neighbor answers, as while it is replaced.
+/// One release for each withdrawal is still to come then, and none is for the label of today.
+#[test]
+fn faster_than_the_answers() {
+    let mut n = Net::row(2, basic);
+    n.run(20);
+    let p = pfx("9.9.9.0/24");
+    let have = |n: &Net, r: u8, of: u8| n.ldp(r).bindings().get(&p).and_then(|b| if r == of { b.sent.values().next().copied() } else { b.received.get(&id(of)).copied() });
+    for times in 1..5 {
+        let l = &mut n.nodes[0].ldp;
+        for there in [true, false].into_iter().cycle().take(2 * times - 1) {
+            l.route(p, Proto::Ospf, Some(&connected(2)).filter(|_| there), n.now);
+        }
+        l.flush(n.now);
+        n.collect(0);
+        assert!(have(&n, 1, 1).is_some() && have(&n, 1, 1) == have(&n, 2, 1), "{times}");
+        n.nodes[0].ldp.route(p, Proto::Ospf, None, n.now);
+        n.nodes[0].ldp.flush(n.now);
+        n.collect(0);
+        assert_eq!((have(&n, 1, 1), have(&n, 2, 1)), (None, None), "{times}");
+        assert!(!n.ldp(1).bindings().contains_key(&p), "{times}");
+    }
+}
+
+/// Keepalives are sent before nothing can be sent for a while, hellos all the time.
+#[test]
+fn while_nobody_works() {
+    let mut n = Net::row(2, |r| basic(r) + "\n address-family ipv4\n  session holdtime 15\n  discovery hello interval 1\n  discovery hello holdtime 3");
+    n.run(30);
+    assert!(n.up(1, 2) && n.up(2, 1));
+    let up = n.ldp(2).nbrs[&id(1)].up_since;
+    let mut keepalives = 0;
+    for _ in 0..40 {
+        let l = &mut n.nodes[0].ldp;
+        l.keepalives_until(n.now + Duration::from_secs(5), n.now);
+        keepalives += l.out.len();
+        n.collect(0);
+        // It works only for a moment every five seconds. The other one does all the time.
+        let end = n.now + Duration::from_secs(5);
+        while let Some((t, i)) = [(n.nodes[0].ldp.hello_deadline(), 0), (n.nodes[1].ldp.deadline(), 1)]
+            .into_iter()
+            .filter_map(|(t, i)| Some((t.filter(|t| *t <= end)?, i)))
+            .min()
+        {
+            n.now = n.now.max(t);
+            match i {
+                0 => n.nodes[0].ldp.send_hellos(t),
+                _ => n.nodes[1].ldp.tick(t),
+            }
+            let l = &n.nodes[0].ldp;
+            assert!(i == 1 || matches!(l.out[..], [Out::LinkHello { .. }]), "{:?}", l.out);
+            n.collect(i);
+        }
+        n.now = end;
+    }
+    assert!((40..80).contains(&keepalives), "{keepalives}");
+    assert_eq!(n.ldp(2).nbrs[&id(1)].up_since, up);
+    // What it did not do in between is done now.
+    n.run(1);
+    assert!(n.up(1, 2) && n.up(2, 1));
 }

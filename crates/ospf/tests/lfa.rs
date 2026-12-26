@@ -198,6 +198,8 @@ fn backups_are_used_at_once() {
     let hops = |net: &Net| net.nodes[0].fib[&to].group.nexthops().iter().map(|h| (h.gateway.unwrap().to_string(), h.backup)).collect::<Vec<_>>();
     let (direct, round) = ("10.1.0.2".to_string(), "10.1.2.3".to_string());
     assert_eq!(hops(&net), [(direct.clone(), false), (round.clone(), true)]);
+    // Another engine would not wait with the calculation.
+    let replacing = std::mem::replace(&mut net.replacing, false);
     net.set_up(0, false, true);
     let mut waited = 0;
     while hops(&net).len() > 1 {
@@ -210,6 +212,7 @@ fn backups_are_used_at_once() {
     assert!(g.nexthops().iter().all(|h| h.backup));
     net.run(30_000);
     assert_eq!(hops(&net), [(round.clone(), false)]);
+    net.replacing = replacing;
     net.set_up(0, true, true);
     net.run(100_000);
     assert_eq!(hops(&net), [(direct, false), (round, true)]);

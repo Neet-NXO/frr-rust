@@ -13,10 +13,13 @@
 //! something has been heard over the backup address, or nothing for the hold time.
 
 use crate::config::{show_mac, Config, Pair as PairConfig};
+use crate::handover::{maybe_pairs, pairs, At, Known};
 use crate::wire::{Bond, Hello, Leaving, Message, State, Way, BATCH, MAJOR};
 use mlag_api::{Entry, EntryKey, Pair, Role};
+use module_api::handover::{maybe_time, time};
 use module_api::{info, warn};
 use rib_api::*;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
@@ -33,7 +36,7 @@ const NEIGHBOR_AGE: Duration = Duration::from_secs(600);
 
 pub type HostKey = (u16, Mac);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Verdict {
     /// Nothing is known yet.
     #[default]
@@ -61,11 +64,15 @@ pub enum Out {
     Own(BTreeMap<String, IpAddr>),
 }
 
+#[derive(Serialize, Deserialize)]
 #[cfg_attr(test, derive(Clone))]
 pub struct Session {
     pub hello: Hello,
+    #[serde(with = "time")]
     pub since: Instant,
+    #[serde(with = "time")]
     pub heard: Instant,
+    #[serde(with = "time")]
     sent: Instant,
     /// It has told all its hosts, and we ours.
     pub synced: bool,
@@ -73,11 +80,12 @@ pub struct Session {
     /// It has not told its bonds yet.
     new: bool,
     /// Our bonds that were up when it began, and since when.
+    #[serde(with = "pairs")]
     bonds: BTreeMap<u16, u32>,
 }
 
 /// One of our bonds.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default)]
 struct Own {
     up: bool,
     seq: u32,
@@ -86,29 +94,34 @@ struct Own {
 }
 
 /// PIM for one address family, here and there.
-#[derive(Default)]
+#[derive(Serialize, Deserialize, Default)]
 #[cfg_attr(test, derive(Clone))]
 pub struct Family {
     /// Connected, and has told everything since then.
     here: bool,
     pub complete: bool,
     /// Not (or no longer) there since then.
+    #[serde(with = "maybe_time")]
     gone_at: Option<Instant>,
+    #[serde(with = "pairs")]
     pub ours: BTreeMap<EntryKey, Entry>,
     /// Not repeated since PIM is back.
     old: BTreeSet<EntryKey>,
     pending: BTreeSet<EntryKey>,
     /// What this session was told about it.
     told: Option<bool>,
+    #[serde(with = "pairs")]
     pub theirs: BTreeMap<EntryKey, Entry>,
     /// Not repeated in this session.
     their_old: BTreeSet<EntryKey>,
     /// Whether PIM runs there, if that has been told.
     pub their_up: Option<bool>,
+    #[serde(skip)]
     sent: Option<Option<Pair>>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default)]
+#[serde(default)]
 pub struct Stats {
     pub sessions: u32,
     pub losses: u32,
@@ -127,7 +140,7 @@ pub struct Stats {
 }
 
 /// Something about the two configurations that does not fit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Conflict {
     /// The two cannot serve hosts at the same time.
     pub fatal: bool,
@@ -136,37 +149,49 @@ pub struct Conflict {
     pub text: String,
 }
 
+/// The names of its fields, and of those of its parts, are what the next version reads and
+/// what this one reads of the last (see [`crate::handover`]). More can be added with
+/// `#[serde(default)]`.
+#[derive(Serialize, Deserialize)]
 #[cfg_attr(test, derive(Clone))]
 pub struct Engine {
+    #[serde(skip)]
     pub conf: Config,
     me: Option<Mac>,
     pub instance: u64,
+    #[serde(with = "time")]
     started: Instant,
     /// The previous process has not ended in good order.
     restarted: bool,
     pub ports: Option<MlagPorts>,
+    #[serde(with = "time")]
     ports_at: Instant,
     pub session: Option<Session>,
+    #[serde(with = "time")]
     lost_at: Instant,
     /// Since then the peer link works.
+    #[serde(with = "time")]
     link_at: Instant,
     /// The process of the other router that was heard last, and since when over the backup
     /// address, if it was heard there before there was a session.
     known: u64,
+    #[serde(with = "time")]
     back_at: Instant,
     pub lost_why: String,
     farewell: Option<Leaving>,
-    pub backup: Option<(Instant, Hello)>,
+    pub backup: Option<At<Hello>>,
     /// Somebody at the other end that we cannot talk to, and why.
-    pub refused: Option<(Instant, Hello, String)>,
+    pub refused: Option<At<(Hello, String)>>,
     pub verdict: Verdict,
     pub role: Role,
     /// Has begun to serve hosts.
     pub serving: bool,
     /// Was held down, and waits for the hosts of the other router.
     rejoin: bool,
+    #[serde(with = "pairs")]
     bonds: BTreeMap<u16, Own>,
     pub peer_state: Option<State>,
+    #[serde(with = "maybe_pairs")]
     pub peer_bonds: Option<BTreeMap<u16, Bond>>,
     /// To be confirmed when this setup is in effect.
     owed: Vec<(u64, u16, u32)>,
@@ -179,11 +204,16 @@ pub struct Engine {
     told_bonds: Option<Vec<Bond>>,
     /// Bonds for which our filter is closed now.
     shut: BTreeSet<u16>,
+    #[serde(with = "pairs")]
     pub hosts: BTreeMap<HostKey, (MlagPlace, u32)>,
+    #[serde(with = "pairs")]
     pub peer_hosts: BTreeMap<HostKey, (MlagPlace, u32)>,
     peer_old: BTreeSet<HostKey>,
-    neighbors: BTreeMap<(u16, IpAddr), (MlagNews, Instant)>,
+    #[serde(with = "pairs")]
+    neighbors: BTreeMap<(u16, IpAddr), At<MlagNews>>,
+    #[serde(with = "pairs")]
     pending_hosts: BTreeMap<HostKey, MlagNews>,
+    #[serde(with = "pairs")]
     pending_neighbors: BTreeMap<(u16, IpAddr), MlagNews>,
     /// The RIB and PIM know that the other router is gone.
     forgotten: bool,
@@ -194,6 +224,7 @@ pub struct Engine {
     /// Of this router.
     addresses: Vec<IpAddr>,
     pub stats: Stats,
+    #[serde(skip)]
     pub out: Vec<Out>,
     conflicts_logged: Vec<Conflict>,
 }
@@ -240,6 +271,42 @@ impl Engine {
     pub fn hello(&self, way: Way) -> Option<Hello> {
         let p = self.pair()?;
         Some(Hello { way, major: MAJOR, id: self.me?, system: p.system_mac?, priority: p.priority, role: self.role, instance: self.instance, nonce: [0; 16], seq: 0, echo: (0, 0) })
+    }
+
+    // ---- another process ----
+
+    /// One that goes on for the engine of another process, with the same configuration.
+    pub(crate) fn takes_over(mut self, conf: Config, now: Instant) -> Engine {
+        self.conf = conf;
+        // PIM has to connect to this one.
+        for f in self.pim.iter_mut().filter(|f| f.here) {
+            (f.here, f.complete, f.gone_at) = (false, false, Some(now));
+        }
+        self.tell_pim(now);
+        self
+    }
+
+    /// What has changed here since the engine was handed over. `now`: the RIB has told
+    /// everything that had happened by then.
+    pub(crate) fn catch_up(&mut self, k: Known, now: Instant) {
+        if let Some(p) = k.ports {
+            self.ports(p, now);
+        }
+        let gone = self.hosts.keys().filter(|h| !k.hosts.contains_key(h));
+        let mut news: Vec<MlagNews> = gone.map(|h| MlagNews::Host { vlan: h.0, mac: h.1, at: None, failed: false }).collect();
+        news.extend(k.hosts.into_iter().filter(|(h, n)| !matches!(n, MlagNews::Host { at, .. } if self.hosts.get(h) == at.as_ref())).map(|n| n.1));
+        // Also what is the same: it may be the answer to a question of the other router.
+        news.extend(k.neighbors.into_iter().filter(|(i, n)| k.since.is_none_or(|t| n.0 >= t) || self.neighbors.get(i).is_none_or(|o| o.1 != n.1)).map(|n| n.1 .1));
+        news.extend(k.asked.into_values().filter(|n| k.since.is_none_or(|t| n.0 >= t)).map(|n| n.1));
+        self.news(news, now);
+        if let Some((generation, error)) = k.applied {
+            self.applied(generation, error, now);
+        }
+    }
+
+    /// When the other router is to get the next sign of life.
+    pub(crate) fn alive_at(&self) -> Option<Instant> {
+        Some(self.session.as_ref()?.sent + self.conf.pair.as_ref()?.keepalive)
     }
 
     // ---- input ----
@@ -333,7 +400,7 @@ impl Engine {
                     }
                 }
                 MlagNews::Neighbor { vlan, ip, .. } => {
-                    self.neighbors.insert((vlan, ip), (n, now));
+                    self.neighbors.insert((vlan, ip), At(now, n));
                     if self.session.is_some() {
                         self.pending_neighbors.insert((vlan, ip), n);
                     }
@@ -360,10 +427,10 @@ impl Engine {
             return Ok(());
         };
         self.stats.refused += 1;
-        if self.refused.as_ref().is_none_or(|r| r.2 != why) {
+        if self.refused.as_ref().is_none_or(|r| r.1 .1 != why) {
             warn!("{why}");
         }
-        self.refused = Some((now, *h, why.into()));
+        self.refused = Some(At(now, (*h, why.into())));
         self.settle(now);
         Err(why.into())
     }
@@ -382,7 +449,7 @@ impl Engine {
         self.out.push(Out::Peer(MlagPeer::Begin));
         self.peer_old = self.peer_hosts.keys().copied().collect();
         self.pending_hosts = self.hosts.iter().map(|(k, at)| (*k, MlagNews::Host { vlan: k.0, mac: k.1, at: Some(*at), failed: false })).collect();
-        self.pending_neighbors = self.neighbors.iter().map(|(k, n)| (*k, n.0)).collect();
+        self.pending_neighbors = self.neighbors.iter().map(|(k, n)| (*k, n.1)).collect();
         for f in &mut self.pim {
             f.pending = f.ours.keys().cloned().collect();
             f.their_old = f.theirs.keys().cloned().collect();
@@ -410,7 +477,7 @@ impl Engine {
         if self.known != h.instance {
             (self.known, self.back_at) = (h.instance, now);
         }
-        self.backup = Some((now, h));
+        self.backup = Some(At(now, h));
         self.settle(now);
     }
 
@@ -624,7 +691,7 @@ impl Engine {
         if p.backup.is_none() {
             add(false, None, "no backup-address: if the peer link fails, both routers go on by themselves".into());
         }
-        if let Some((_, _, why)) = &self.refused {
+        if let Some(At(_, (_, why))) = &self.refused {
             add(true, None, why.clone());
         }
         if let Some(e) = &self.filter_error {
@@ -755,7 +822,7 @@ impl Engine {
             Verdict::Alone => self.set_role(Role::Primary),
             Verdict::Apart if self.session.is_none() => {
                 // The later of the two sources.
-                let r = self.refused.as_ref().map(|r| (r.0, r.1));
+                let r = self.refused.as_ref().map(|r| At(r.0, r.1 .0));
                 let other = self.backup.into_iter().chain(r).max_by_key(|b| b.0).map(|b| b.1);
                 if let (Some(me), Some(other)) = (self.hello(Way::Backup), other) {
                     self.set_role(if elect(&me, &other) { Role::Primary } else { Role::Secondary });
@@ -1004,7 +1071,7 @@ impl Engine {
             }
         }
         if self.neighbors.first_key_value().is_some() && self.neighbors.len() > 1024 {
-            self.neighbors.retain(|_, n| now < n.1 + NEIGHBOR_AGE);
+            self.neighbors.retain(|_, n| now < n.0 + NEIGHBOR_AGE);
         }
         if self.refused.as_ref().is_some_and(|r| now >= r.0 + 3 * hold) {
             self.refused = None;

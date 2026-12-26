@@ -5,14 +5,22 @@
 //! (default `/opt/frr`), installed there from the frr-10.7.1 sources.
 
 use module_api::config::{parse, ConfigLine};
-use module_api::{CmdError, Context, Failure, Instance, Module, Services, Setup, Stop};
+use module_api::{handover, CmdError, Context, Failure, Instance, Module, Services, Setup, Stop};
+use rib_api::{NextHop, NextHopGroup, Proto, RibService, RouteAttrs, RouteBatch, VrfId};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod apart;
+mod formats;
+pub mod meanwhile;
 pub mod pair;
+
+use apart::{Apart, Front};
+pub use formats::formats;
+pub use meanwhile::{Meanwhile, Unnoticed};
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
@@ -76,6 +84,12 @@ pub fn has_frr() -> bool {
 /// (tools/vmroot.sh sets this). What has to be quick may then be slower.
 pub fn slow() -> bool {
     std::env::var_os("FRR_TEST_SLOW").is_some_and(|v| !v.is_empty())
+}
+
+/// Whether waiting takes no time (tools/uml.sh). Elsewhere a test that would go on for many
+/// minutes does so for a shorter time, or not at all.
+pub fn waiting_is_free() -> bool {
+    std::fs::read_to_string("/proc/cmdline").is_ok_and(|t| t.split_whitespace().any(|w| w == "time-travel"))
 }
 
 pub fn have(what: &str, ok: bool) -> bool {
@@ -307,9 +321,27 @@ pub struct Host {
     ns: String,
     state: PathBuf,
     /// Zebra is the first.
-    mods: Vec<Arc<dyn Instance>>,
+    mods: Mutex<Vec<Arc<dyn Instance>>>,
+    names: Vec<&'static str>,
+    /// All that has been configured.
+    text: Mutex<String>,
     pub services: Services,
+    /// If the RIB does not share them.
+    front: Option<Front>,
     failures: Arc<Mutex<Vec<Failure>>>,
+}
+
+fn context(module: &'static str, takes_over: bool, state: &Path, services: &Services, failures: &Arc<Mutex<Vec<Failure>>>) -> Context {
+    let f = failures.clone();
+    Context::new(Setup {
+        module,
+        generation: 0,
+        restarted: false,
+        takes_over,
+        state_dir: state.into(),
+        services: services.clone(),
+        on_failure: Box::new(move |x| f.lock().unwrap().push(x)),
+    })
 }
 
 fn inside<T: Send>(ns: &str, f: impl FnOnce() -> T + Send) -> T {
@@ -328,7 +360,17 @@ fn inside<T: Send>(ns: &str, f: impl FnOnce() -> T + Send) -> T {
 impl Host {
     #[track_caller]
     pub fn start(ns: &Ns, modules: &[&dyn Module], conf: &str) -> Host {
+        Host::begin(ns, modules, conf, false)
+    }
+    /// The RIB is behind a socket, as if it were another process. Then it can be replaced too.
+    #[track_caller]
+    pub fn start_apart(ns: &Ns, modules: &[&dyn Module], conf: &str) -> Host {
+        Host::begin(ns, modules, conf, true)
+    }
+    #[track_caller]
+    fn begin(ns: &Ns, modules: &[&dyn Module], conf: &str, apart: bool) -> Host {
         let services = Services::default();
+        let rib = apart.then(|| Apart::new(&services));
         let failures = Arc::new(Mutex::new(vec![]));
         let zebra = zebra::module::ZebraModule {
             graceful: Duration::ZERO,
@@ -336,32 +378,116 @@ impl Host {
         };
         let state = std::env::temp_dir().join(format!("state-{}", ns.name));
         std::fs::create_dir_all(&state).unwrap();
-        let mods = inside(&ns.name, || {
-            let start = |m: &&dyn Module| {
-                let f = failures.clone();
-                let ctx = Context::new(Setup {
-                    module: m.name(),
-                    generation: 0,
-                    restarted: false,
-                    state_dir: state.clone(),
-                    services: services.clone(),
-                    on_failure: Box::new(move |x| f.lock().unwrap().push(x)),
-                });
-                m.start(ctx).unwrap()
-            };
-            let zebra: &dyn Module = &zebra;
-            [&zebra].into_iter().chain(modules).map(start).collect()
+        let (mods, front) = inside(&ns.name, || {
+            let start = |m: &dyn Module, s: &Services| m.start(context(m.name(), false, &state, s, &failures)).unwrap();
+            let zebra = start(&zebra, rib.as_ref().map_or(&services, |r| &r.services));
+            let front = rib.map(|r| Front::new(&state, r, &services));
+            ([zebra].into_iter().chain(modules.iter().map(|m| start(*m, &services))).collect::<Vec<_>>(), front)
         });
         let h = Host {
             ns: ns.name.clone(),
             state,
-            mods,
+            mods: Mutex::new(mods),
+            names: ["zebra"].into_iter().chain(modules.iter().map(|m| m.name())).collect(),
+            text: Mutex::default(),
             services,
+            front,
             failures,
         };
         h.conf(conf);
-        h.mods.iter().for_each(|m| m.loaded(true));
+        h.mods().iter().for_each(|m| m.loaded(true));
         h
+    }
+
+    fn mods(&self) -> Vec<Arc<dyn Instance>> {
+        self.mods.lock().unwrap().clone()
+    }
+
+    /// Let a new instance take the place of the one of this module, as an upgrade does with
+    /// processes ([`module_api::handover`]). Returns for how long neither was at work.
+    ///
+    /// They share the [`Services`] here: a successor offers its own when it goes on.
+    #[track_caller]
+    pub fn replace(&self, m: &dyn Module) -> Duration {
+        self.try_replace(m, || Ok(())).unwrap()
+    }
+
+    /// The same. `between` is called when both instances have everything and neither works: to
+    /// change the network, or to let the new one fail, after which the old one goes on.
+    #[track_caller]
+    pub fn try_replace(&self, m: &dyn Module, between: impl FnOnce() -> Result<(), String>) -> Result<Duration, String> {
+        let i = self.names.iter().position(|n| *n == m.name()).expect("a module of this host");
+        let old = self.mods()[i].clone();
+        let front = self.front.as_ref().filter(|_| i == 0);
+        let rib = front.map(|_| Apart::new(&self.services));
+        let ctx = context(m.name(), true, &self.state, rib.as_ref().map_or(&self.services, |r| &r.services), &self.failures);
+        let new = inside(&self.ns, || {
+            let new = m.start(ctx.clone()).unwrap();
+            new.configure(&parse(&self.text.lock().unwrap()));
+            new.loaded(true);
+            new
+        });
+        assert_eq!(new.running_config(), old.running_config(), "the configuration of the successor");
+        let (mut out, input) = handover::pair(m.handover_format()).unwrap();
+        let start = Instant::now();
+        let r = inside(&self.ns, || {
+            // At the same time: the kernel keeps only so much between them.
+            std::thread::scope(|s| {
+                let reader = s.spawn(|| {
+                    let mut i = input().map_err(|e| e.to_string())?;
+                    new.adopt(&mut i)?;
+                    i.finish().map(drop).map_err(|e| e.to_string())
+                });
+                let written = match old.export(&mut out) {
+                    Ok(()) => out.finish().map(drop).map_err(|e| e.to_string()),
+                    Err(e) => {
+                        out.give_up(&e);
+                        Err(e)
+                    }
+                };
+                written.and(reader.join().unwrap_or(Err("a panic".into())))
+            })
+        });
+        let r = r.and_then(|()| between());
+        if let Err(e) = r {
+            inside(&self.ns, || {
+                old.resume();
+                new.stop(Stop::Restart);
+            });
+            return Err(e);
+        }
+        let ready = Instant::now();
+        inside(&self.ns, || {
+            if let Some(f) = front {
+                f.offer(None);
+            }
+            old.release();
+            ctx.goes_on();
+            new.go();
+            if let Some(f) = front {
+                f.offer(rib);
+            }
+        });
+        eprintln!("{}: replaced after {:?} and {:?}", m.name(), ready - start, ready.elapsed());
+        self.mods.lock().unwrap()[i] = new;
+        // Not stopped: a process would have ended.
+        drop(old);
+        Ok(start.elapsed())
+    }
+
+    /// The RIB has routes (prefix, gateway, interface) of a process that has crashed. The next
+    /// one of the protocol takes them over.
+    pub fn crashed(&self, proto: Proto, distance: u8, ns: &Ns, routes: &[(&str, &str, &str)]) {
+        let rib = self.services.get::<dyn RibService>().unwrap();
+        let c = rib.connect(proto, Box::new(|_| {})).unwrap();
+        let mut b = RouteBatch::new(VrfId::DEFAULT);
+        for (p, gateway, ifname) in routes {
+            let hop = NextHop { ifindex: ns.ifindex(ifname), ..NextHop::gateway(gateway.parse().unwrap()) };
+            let a = b.attrs(RouteAttrs::new(NextHopGroup::new(vec![hop], false), distance));
+            b.add(p.parse().unwrap(), a);
+        }
+        c.submit(b).unwrap();
+        c.hold_routes(Duration::from_secs(300)).unwrap();
     }
 
     pub fn inside<T: Send>(&self, f: impl FnOnce() -> T + Send) -> T {
@@ -377,8 +503,9 @@ impl Host {
     pub fn try_conf(&self, text: &str) -> Vec<String> {
         let lines = parse(text);
         let all: Vec<_> = inside(&self.ns, || {
-            self.mods.iter().map(|m| m.configure(&lines)).collect()
+            self.mods().iter().map(|m| m.configure(&lines)).collect()
         });
+        *self.text.lock().unwrap() += &format!("{text}\n");
         let verdict = |(i, l): (usize, &ConfigLine)| {
             if let Some(e) = all.iter().find_map(|r| {
                 if let Err(CmdError::Failed(e)) = &r[i] {
@@ -396,8 +523,7 @@ impl Host {
     }
     /// The configuration of all modules but zebra.
     pub fn config(&self) -> String {
-        let mods = &self.mods[1..];
-        mods.iter().map(|m| m.running_config()).collect()
+        self.mods()[1..].iter().map(|m| m.running_config()).collect()
     }
     /// Run an operational command of a module or of zebra.
     #[track_caller]
@@ -406,7 +532,7 @@ impl Host {
             .unwrap_or_else(|e| panic!("{line}: {e}"))
     }
     pub fn try_show(&self, line: &str) -> Result<String, String> {
-        for m in &self.mods {
+        for m in &self.mods() {
             let mut out = vec![];
             match inside(&self.ns, || m.command(line, &mut out)) {
                 Ok(()) => return Ok(String::from_utf8(out).unwrap()),
@@ -420,7 +546,7 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
-        for m in self.mods.drain(..).rev() {
+        for m in self.mods().into_iter().rev() {
             m.stop(Stop::Shutdown);
         }
         let _ = std::fs::remove_dir_all(&self.state);

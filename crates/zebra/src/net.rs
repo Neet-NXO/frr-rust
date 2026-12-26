@@ -5,6 +5,7 @@ use crate::nl::{self, Attrs, MsgBuf, NlError, NlSock};
 use crate::server::pbr::Rule;
 use crate::config::AddrOptions;
 use rib_api::{Mac, NextHop, Prefix};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
@@ -57,7 +58,8 @@ const IFA_F_PERMANENT: u32 = 0x80;
 const VRF_UNREACHABLE_METRIC: u32 = 4278198272;
 
 /// An address with its prefix length, host bits kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Cidr {
     pub addr: IpAddr,
     pub len: u8,
@@ -128,7 +130,9 @@ impl fmt::Display for Kind {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Link {
     pub index: u32,
     pub name: String,
@@ -161,7 +165,8 @@ pub struct Link {
     pub random: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Vxlan {
     /// 0 for a device that serves many networks.
     pub vni: u32,
@@ -194,7 +199,8 @@ impl Link {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Addr {
     pub cidr: Cidr,
     pub peer: Option<IpAddr>,
@@ -216,7 +222,9 @@ impl Addr {
     }
 }
 
-#[derive(Default)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Net {
     pub links: BTreeMap<u32, Link>,
     pub addrs: BTreeMap<u32, Vec<Addr>>,
@@ -461,7 +469,9 @@ pub fn dump_neighbors(s: &mut NlSock, bridge: bool, mut each: impl FnMut(KNeigh)
     Ok(())
 }
 
-#[derive(Default)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PortVlans {
     /// With a mark for the one of untagged frames.
     pub vlans: Vec<(u16, bool)>,
@@ -537,7 +547,9 @@ pub fn set_snooping(s: &mut NlSock, index: u32, on: bool) -> R {
 }
 
 /// What a bond says about itself with LACP.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Bond {
     /// Mode 802.3ad.
     pub lacp: bool,
@@ -774,7 +786,8 @@ pub fn parse_label_route(b: &[u8]) -> Option<(u32, u8)> {
 }
 
 /// A next hop object in the kernel.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KNexthop {
     pub id: u32,
     pub proto: u8,

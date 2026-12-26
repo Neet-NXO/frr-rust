@@ -32,10 +32,12 @@ pub(super) struct State {
     orders: RefCell<HashMap<(usize, Family), Remembered>>,
 }
 
-/// About a VRF with VPN routes.
+/// About a VRF with VPN routes. Its fields are a format: see `handover`.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct VrfStats {
     /// An interface is up. `None`: not looked at yet.
     active: Option<bool>,
+    #[serde(with = "handover::time")]
     changed: Instant,
     pub added: u32,
     pub deleted: u32,

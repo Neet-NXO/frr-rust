@@ -8,6 +8,7 @@ use crate::tlv::*;
 use igp::mib::*;
 use igp::timer::Ms;
 use module_api::snmp::{Trap, Value};
+use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
 const ROOT: [u32; 7] = [1, 3, 6, 1, 2, 1, 138];
@@ -16,7 +17,7 @@ const ROOT: [u32; 7] = [1, 3, 6, 1, 2, 1, 138];
 const QUIET: Ms = 5000;
 
 /// For SNMP only.
-#[derive(Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Counts {
     /// Number of the circuit, and of its latest adjacency.
     pub num: u32,
@@ -30,7 +31,7 @@ pub struct Counts {
 }
 
 /// The same for a level.
-#[derive(Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct LevelCounts {
     pub auth_type: u32,
     pub auth: u32,

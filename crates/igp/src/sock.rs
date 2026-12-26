@@ -4,10 +4,11 @@
 use module_api::kernel::{vrfs_are_new, vrfs_hide_interfaces};
 use proto_rt::sock::{setopt, strip_ipv4};
 use proto_rt::{SendOpt, Sock};
+use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, SockFilter, Socket, Type};
 use std::io::{self, IoSlice};
 use std::net::{IpAddr, SocketAddr};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use sys::message::{receive, send, Control};
 use sys::Link;
 use zerocopy::{Immutable, IntoBytes};
@@ -38,6 +39,22 @@ pub struct OspfSocket {
     bound: bool,
 }
 
+/// What there is to know about an [`OspfSocket`] besides the descriptor.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Origin {
+    v6: bool,
+    device: u32,
+    ifindex: u32,
+    vrf: u32,
+    bound: bool,
+}
+
+impl AsFd for OspfSocket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.sock.as_fd()
+    }
+}
+
 impl OspfSocket {
     /// `vrf`: the device of the VRF that the interface is in, 0 for the default.
     pub fn open(v6: bool, name: &str, ifindex: u32, vrf: u32) -> io::Result<OspfSocket> {
@@ -58,6 +75,15 @@ impl OspfSocket {
             setopt(s, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, &libc::IP_PMTUDISC_DONT)?;
         }
         Ok(OspfSocket { sock, ifindex, vrf, bound: bind })
+    }
+
+    /// One that another process has given to us, see [`OspfSocket::origin`].
+    pub fn from_fd(fd: OwnedFd, o: Origin) -> OspfSocket {
+        OspfSocket { sock: Sock::from_fd(fd, o.v6, o.device), ifindex: o.ifindex, vrf: o.vrf, bound: o.bound }
+    }
+
+    pub fn origin(&self) -> Origin {
+        Origin { v6: self.sock.is_ipv6(), device: self.sock.device_index(), ifindex: self.ifindex, vrf: self.vrf, bound: self.bound }
     }
 
     pub fn fd(&self) -> RawFd {
@@ -102,6 +128,12 @@ pub struct IsisSocket {
     ifindex: u32,
 }
 
+impl AsFd for IsisSocket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.s.as_fd()
+    }
+}
+
 const LLC: [u8; 3] = [0xfe, 0xfe, 0x03];
 
 /// `struct packet_mreq`
@@ -135,6 +167,11 @@ impl IsisSocket {
             setopt(&s, libc::SOL_PACKET, libc::PACKET_ADD_MEMBERSHIP, &m)?;
         }
         Ok(IsisSocket { s, ifindex })
+    }
+
+    /// One that another process has given to us.
+    pub fn from_fd(fd: OwnedFd, ifindex: u32) -> IsisSocket {
+        IsisSocket { s: fd.into(), ifindex }
     }
 
     pub fn fd(&self) -> RawFd {

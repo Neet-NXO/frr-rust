@@ -1,6 +1,7 @@
 //! OPEN message and capability negotiation.
 
 use super::{aspath::AS_TRANS, begin, finish, nlri::Family, Notification, Rd, HEADER_LEN, MSG_OPEN};
+use serde::{Deserialize, Serialize};
 
 pub const CAP_MP: u8 = 1;
 pub const CAP_REFRESH: u8 = 2;
@@ -20,7 +21,8 @@ pub const CAP_PATHS_LIMIT: u8 = 76;
 pub const CAP_LINK_LOCAL: u8 = 77;
 
 /// RFC 9234 roles, by wire value.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
 #[repr(u8)]
 pub enum Role {
     Provider = 0,
@@ -28,6 +30,18 @@ pub enum Role {
     RsClient = 2,
     Customer = 3,
     Peer = 4,
+}
+
+impl From<Role> for u8 {
+    fn from(r: Role) -> u8 {
+        r as u8
+    }
+}
+impl TryFrom<u8> for Role {
+    type Error = &'static str;
+    fn try_from(v: u8) -> Result<Role, Self::Error> {
+        Role::from_u8(v).ok_or("unknown role")
+    }
 }
 
 impl Role {
@@ -53,7 +67,9 @@ impl Role {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+/// Its fields are a format, like those of [`Negotiated`].
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GrCap {
     pub restarting: bool,
     pub notification: bool,
@@ -417,8 +433,10 @@ impl Open {
     }
 }
 
-/// Result of capability negotiation, from the local point of view.
-#[derive(Clone, Debug, Default)]
+/// Result of capability negotiation, from the local point of view. Its fields are a format:
+/// see `engine::handover`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Negotiated {
     pub remote_as: u32,
     pub remote_id: [u8; 4],
@@ -448,6 +466,7 @@ pub struct Negotiated {
     pub orf_tx: Vec<Family>,
     pub orf_rx: Vec<Family>,
     /// The OPEN messages, sent and received.
+    #[serde(skip)]
     pub opens: std::sync::Arc<(Vec<u8>, Vec<u8>)>,
 }
 

@@ -21,7 +21,7 @@ pub use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 use libc::{c_int, c_long, c_void, socklen_t};
 use std::ffi::{CStr, CString};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -67,10 +67,20 @@ pub fn getopt<T: IntoBytes + FromBytes + ?Sized>(fd: &impl AsRawFd, level: i32, 
 
 /// Smoothed round trip time of a TCP connection, in microseconds.
 pub fn tcp_rtt(fd: &impl AsRawFd) -> io::Result<u32> {
+    Ok(tcp_info(fd, [std::mem::offset_of!(libc::tcp_info, tcpi_rtt)])?[0])
+}
+
+/// Whether the other side of a TCP connection has got everything that was written.
+pub fn tcp_all_arrived(fd: &impl AsRawFd) -> io::Result<bool> {
+    use std::mem::offset_of;
+    Ok(tcp_info(fd, [offset_of!(libc::tcp_info, tcpi_unacked), offset_of!(libc::tcp_info, tcpi_notsent_bytes)])? == [0; 2])
+}
+
+/// Numbers of 32 bits at these places.
+fn tcp_info<const N: usize>(fd: &impl AsRawFd, at: [usize; N]) -> io::Result<[u32; N]> {
     let mut b = [0u8; size_of::<libc::tcp_info>()];
     getopt(fd, libc::IPPROTO_TCP, libc::TCP_INFO, &mut b)?;
-    let at = std::mem::offset_of!(libc::tcp_info, tcpi_rtt);
-    Ok(u32::from_ne_bytes(b[at..at + 4].try_into().expect("4 bytes")))
+    Ok(at.map(|at| u32::from_ne_bytes(b[at..at + 4].try_into().expect("4 bytes"))))
 }
 
 /// Bind a socket to any kind of address.
@@ -153,6 +163,12 @@ pub fn link_speed(socket: &impl AsRawFd, name: &str) -> Option<u32> {
     (speed != 0 && speed != u32::MAX && speed != 0xffff).then_some(speed)
 }
 
+/// A socket of a type that can only be made from a raw descriptor.
+pub fn from_fd<T: FromRawFd>(fd: OwnedFd) -> T {
+    // SAFETY: it is open, and nobody else has it.
+    unsafe { T::from_raw_fd(fd.into_raw_fd()) }
+}
+
 /// Take a descriptor that the parent process has left open for us. Each can be taken once.
 pub fn inherited(fd: RawFd) -> io::Result<OwnedFd> {
     static TAKEN: Mutex<Vec<RawFd>> = Mutex::new(vec![]);
@@ -172,6 +188,13 @@ pub fn inherited(fd: RawFd) -> io::Result<OwnedFd> {
     // SAFETY: no memory is involved.
     check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
     Ok(fd)
+}
+
+/// `priority`: that of RFC 5424, eight times the facility and the severity. `nix` does not
+/// have all facilities.
+pub fn syslog(priority: i32, text: &CStr) {
+    // SAFETY: both are strings, and the second one is only copied.
+    unsafe { libc::syslog(priority, c"%s".as_ptr(), text.as_ptr()) }
 }
 
 /// End the process at once, whatever other threads are doing, and without any cleaning up.

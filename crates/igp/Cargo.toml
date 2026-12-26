@@ -19,5 +19,6 @@ bfd-api = { path = "../bfd-api" }
 ted-api = { path = "../ted-api" }
 proto-rt = { path = "../proto-rt" }
 libc = "0.2"
+serde = { version = "1", features = ["derive"] }
 socket2 = { version = "0.6", features = ["all"] }
 serde_json = { version = "1", features = ["preserve_order"] }

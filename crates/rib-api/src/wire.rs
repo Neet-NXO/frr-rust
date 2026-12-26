@@ -1,8 +1,17 @@
 //! Messages between our processes, encoded by postcard, and their connections.
 //!
-//! Wrong data gives `None` or an error, never a panic. Both ends are the same
-//! program, so there is no versioning beyond what the services do in their first
-//! message.
+//! Wrong data gives `None` or an error, never a panic.
+//!
+//! During an upgrade the two ends can be of different versions, as processes are replaced
+//! one after the other, first those that offer a service and then their users. The encoding
+//! has neither names nor versions. So:
+//!
+//! - What has been in a release stays as it is: structures get no other fields, variants of
+//!   enums keep their fields and places. Whatever is new is a new variant at the end.
+//! - A service sends such a new event only to a client that has asked for it with
+//!   something new, as an older one would not understand it.
+//!
+//! [`golden`] compares this in tests with what has been released.
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -11,13 +20,14 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 // ---- messages ----
 
 /// No message is longer.
-const MAX_MESSAGE: usize = 1 << 28;
+pub(crate) const MAX_MESSAGE: usize = 1 << 28;
 
 /// Append the encoded value.
 pub fn put(v: &impl Serialize, out: &mut Vec<u8>) {
@@ -47,7 +57,9 @@ pub fn wrong_data() -> io::Error {
 pub fn read_message<T: DeserializeOwned>(r: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<Option<T>> {
     let mut n = [0; 4];
     match r.read_exact(&mut n) {
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        // Reset: it has not read all that it was told, for instance as another process has taken
+        // its place.
+        Err(e) if matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => return Ok(None),
         r => r?,
     }
     let n = u32::from_le_bytes(n) as usize;
@@ -73,7 +85,7 @@ pub const WATCH: u8 = 0;
 /// First byte from one that is going to use it. The answer is the same byte in
 /// both cases.
 pub const USE: u8 = 1;
-const WELCOME: u8 = 1;
+pub(crate) const WELCOME: u8 = 1;
 
 /// Connect to a service, and wait until it has answered.
 pub fn dial(path: &Path, purpose: u8) -> io::Result<UnixStream> {
@@ -82,6 +94,19 @@ pub fn dial(path: &Path, purpose: u8) -> io::Result<UnixStream> {
     let mut b = [0];
     s.read_exact(&mut b)?;
     if b[0] == WELCOME { Ok(s) } else { Err(wrong_data()) }
+}
+
+/// Whether another process is about to offer the services of this one.
+static FOLLOWED: AtomicBool = AtomicBool::new(false);
+
+/// From now on, those who [watch](WATCH) a service that ends are told by one byte that another
+/// process will offer it in a moment.
+pub fn successor_follows() {
+    FOLLOWED.store(true, Ordering::Release);
+}
+
+pub(crate) fn followed() -> bool {
+    FOLLOWED.load(Ordering::Acquire)
 }
 
 /// To be called first by each new thread.
@@ -139,7 +164,9 @@ impl Acceptor {
                 threads.extend(t);
             }
             for s in lock(&open).values() {
-                let _ = s.shutdown(Shutdown::Both);
+                // First only one half, so that a last word is possible.
+                let how = if followed() { Shutdown::Read } else { Shutdown::Both };
+                let _ = s.shutdown(how);
             }
             threads.into_iter().for_each(|t| drop(t.join()));
         })?;
@@ -154,8 +181,12 @@ fn welcome(mut s: UnixStream, serve: &dyn Fn(UnixStream)) {
     }
     match b[0] {
         USE => serve(s),
-        // Until it goes, or we do.
-        WATCH => drop(s.read(&mut b)),
+        // Until it goes, or we do. The other half is open still.
+        WATCH => {
+            if s.read(&mut b).is_ok() && followed() {
+                let _ = s.write_all(&[1]);
+            }
+        }
         _ => {}
     }
 }
@@ -166,5 +197,30 @@ impl Drop for Acceptor {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// For tests: each value is encoded as it was in the last release that is in `file`, which has a
+/// line of hexadecimal digits for each. New ones follow at its end; with `GOLDEN=1` in the
+/// environment they are written to it.
+#[doc(hidden)]
+pub fn golden<T: Serialize>(file: &str, all: &[T]) {
+    use std::fmt::Write;
+    let old = std::fs::read_to_string(file).unwrap_or_default();
+    let mut new = String::new();
+    for v in all {
+        let mut b = vec![];
+        put(v, &mut b);
+        b.iter().for_each(|b| write!(new, "{b:02x}").expect("a string"));
+        new.push('\n');
+    }
+    for (n, (o, w)) in old.lines().zip(new.lines()).enumerate() {
+        assert_eq!(o, w, "{file}: message {} is not encoded as before; see rib-api/src/wire.rs", n + 1);
+    }
+    assert!(old.lines().count() <= all.len(), "{file}: messages are missing");
+    if std::env::var_os("GOLDEN").is_some() {
+        std::fs::write(file, new).expect("write");
+    } else {
+        assert_eq!(old.len(), new.len(), "{file}: run this test with GOLDEN=1 to add the new messages");
     }
 }

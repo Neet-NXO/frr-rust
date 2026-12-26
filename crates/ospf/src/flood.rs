@@ -493,6 +493,8 @@ impl Engine {
             if !aged && l.own && l.body() == body && (self.v3 || l.hdr().options() == opt) {
                 if self.pending.remove(&k).is_some() {
                     self.timers.cancel(T::Pending(k));
+                    // The routes can be from the time in between: we go by our links as they are.
+                    self.schedule_spf();
                 }
                 return;
             }

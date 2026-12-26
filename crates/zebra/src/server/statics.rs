@@ -9,17 +9,22 @@ pub(super) type StaticKey = (u32, Prefix, u32);
 /// How long a route stays when BFD starts anew, so that the session can come up again.
 const BFD_HOLD: Duration = Duration::from_secs(5);
 
+// Another process can get it as it is: see `server::handover`.
+#[derive(Serialize, Deserialize)]
 struct Session {
     params: SessionParams,
     state: SessionState,
     /// The gateway may be used.
     usable: bool,
     /// When to stop using it, unless the session comes up.
+    #[serde(default, with = "maybe_time")]
     until: Option<Instant>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct Watched {
+    #[serde(skip)]
     client: Option<Box<dyn BfdClient>>,
     sessions: BTreeMap<SessionKey, Session>,
 }
@@ -28,9 +33,19 @@ impl Watched {
     pub fn next(&self) -> Option<Instant> {
         self.sessions.values().filter_map(|s| s.until).min()
     }
+
+    /// Ask for all of them, when the service does not know us yet.
+    fn register(&self) {
+        let Some(c) = &self.client else { return };
+        for (k, s) in &self.sessions {
+            let _ = c.register(*k, s.params.clone());
+        }
+    }
 }
 
-#[derive(Default)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct Statics {
     pub routes: BTreeMap<StaticKey, RouteAttrs>,
     pub bfd: Watched,
@@ -186,23 +201,30 @@ impl Server {
                 let _ = h.send(Cmd::BfdEvent(e));
             })).ok());
         let b = &mut self.statics.bfd;
-        if let Some(c) = &b.client {
-            for (k, s) in &mut b.sessions {
-                s.until = s.usable.then(|| now() + BFD_HOLD);
-                let _ = c.register(*k, s.params.clone());
-            }
+        if b.client.is_some() {
+            b.sessions.values_mut().for_each(|s| s.until = s.usable.then(|| now() + BFD_HOLD));
         }
+        b.register();
+    }
+
+    /// The sessions of the process before are there until it ends.
+    pub(super) fn adopt_statics(&mut self, mut s: Statics) {
+        s.bfd.client = self.statics.bfd.client.take();
+        self.statics = s;
+        self.statics.bfd.register();
     }
 
     pub(super) fn on_bfd(&mut self, e: BfdEvent) {
         let Some(s) = self.statics.bfd.sessions.get_mut(&e.key) else { return };
-        s.state = e.state;
+        let known = std::mem::replace(&mut s.state, e.state);
+        let first = e.previous == e.state; // It answers a registration.
         match e.state {
             SessionState::Up => (s.usable, s.until) = (true, None),
             // Somebody has switched the session off. The gateway may be well.
             SessionState::AdminDown => {}
-            // On again: give it time to come up.
-            _ if s.usable && e.previous == SessionState::AdminDown => s.until = s.until.or(Some(now() + BFD_HOLD)),
+            _ if first && known == e.state => {}
+            // On again, or new to the service: give it time to come up.
+            _ if s.usable && (first || e.previous == SessionState::AdminDown) => s.until = s.until.or(Some(now() + BFD_HOLD)),
             _ if e.previous != SessionState::Up && s.until.is_some() => {}
             _ => (s.usable, s.until) = (false, None),
         }

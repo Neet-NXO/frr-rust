@@ -4,7 +4,7 @@ use socket2::{Domain, InterfaceIndexOrAddress, Protocol, SockFilter, Socket, Typ
 use module_api::kernel::{vrfs_are_new, vrfs_hide_interfaces};
 use std::io::{self, IoSlice, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 pub use sys::setopt;
 use sys::message::{self, Control};
 use sys::{Addr, Link};
@@ -15,6 +15,12 @@ pub struct Sock {
     v6: bool,
     /// The device that it is bound to.
     device: u32,
+}
+
+impl AsFd for Sock {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.s.as_fd()
+    }
 }
 
 /// About a received packet.
@@ -165,6 +171,16 @@ impl Sock {
             i(RET, 0x40000, 0, 0),
         ];
         self.s.attach_filter(if v6 { &v6_prog } else { &v4 })
+    }
+
+    /// One that another process has given to us, with all its options, memberships and what
+    /// has arrived. `device`: see [`Sock::device_index`].
+    pub fn from_fd(fd: OwnedFd, v6: bool, device: u32) -> Sock {
+        Sock { s: fd.into(), v6, device }
+    }
+    /// The VRF or interface that it has been bound to with [`Sock::device`].
+    pub fn device_index(&self) -> u32 {
+        self.device
     }
 
     /// For options that have no method here.
@@ -400,6 +416,11 @@ impl Sock {
             Err(e) if would_block(&e) => Ok(0),
             r => r,
         }
+    }
+
+    /// Of a stream: nothing more will be sent, but what comes can still be read.
+    pub fn end_of_data(&self) {
+        let _ = self.s.shutdown(std::net::Shutdown::Write);
     }
 
     pub fn listen(&self) -> io::Result<()> {

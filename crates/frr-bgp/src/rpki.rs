@@ -1,11 +1,15 @@
 //! RPKI origin validation: VRP storage (RFC 6811) and an RTR client
 //! (RFC 8210, falling back to RFC 6810) over TCP or SSH.
 
+use crate::columns::Column;
 use crate::wire::nlri::Prefix;
+use crate::wire::Rd;
+use module_api::handover;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The caches of one VRF.
@@ -61,7 +65,8 @@ pub struct Update {
 
 #[derive(Default)]
 pub enum What {
-    Data { reset: bool, add: Vec<Vrp>, del: Vec<Vrp> },
+    /// `until`: when it runs out if there is nothing new.
+    Data { reset: bool, add: Vec<Vrp>, del: Vec<Vrp>, until: Option<Instant> },
     /// The connection ended; the data stays valid for a while.
     #[default]
     Lost,
@@ -73,7 +78,22 @@ struct Server {
     preference: u8,
     connected: bool,
     data: Option<HashSet<Vrp>>,
+    until: Option<Instant>,
 }
+
+/// What came from one cache server, for another process: PDUs of the protocol.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerState {
+    connected: bool,
+    #[serde(with = "handover::maybe_time")]
+    until: Option<Instant>,
+    /// `None`: there is no data.
+    pdus: Option<Column>,
+}
+
+/// Whether there are data from before already, until when, and from a server that still answered.
+pub type Before = Option<(Instant, bool)>;
 
 /// Validated ROA payloads of one VRF.
 #[derive(Default)]
@@ -100,8 +120,9 @@ impl Vrps {
         let Some(s) = self.servers.get_mut(server) else { return false };
         let mut changed = false;
         match w {
-            What::Data { reset, add, del } => {
+            What::Data { reset, add, del, until } => {
                 s.connected = true;
+                s.until = until;
                 let new = s.data.is_none();
                 let d = s.data.get_or_insert_with(Default::default);
                 if reset {
@@ -120,6 +141,11 @@ impl Vrps {
             What::Lost => s.connected = false,
             What::Expired => s.data = None,
         }
+        self.choose(server, changed)
+    }
+
+    /// Use the best servers. `changed`: the data of this one have.
+    fn choose(&mut self, server: usize, changed: bool) -> bool {
         // Connected ones first, then by preference.
         let rank = |s: &Server| (!s.connected, s.preference);
         let best = self.servers.iter().filter(|s| s.data.is_some()).map(rank).min();
@@ -138,6 +164,49 @@ impl Vrps {
             }
         }
         true
+    }
+
+    pub fn export(&self) -> Vec<ServerState> {
+        let pdus = |d: &HashSet<Vrp>| {
+            let mut d: Vec<&Vrp> = d.iter().collect();
+            d.sort_unstable();
+            let mut o = Column::default();
+            for v in d {
+                match v.prefix.addr {
+                    IpAddr::V4(a) => {
+                        o.put([1, 4, 0, 0, 0, 0, 0, 20, 1, v.prefix.len, v.max_len, 0]);
+                        o.put(a.octets());
+                    }
+                    IpAddr::V6(a) => {
+                        o.put([1, 6, 0, 0, 0, 0, 0, 32, 1, v.prefix.len, v.max_len, 0]);
+                        o.put(a.octets());
+                    }
+                }
+                o.put(v.asn.to_be_bytes());
+            }
+            o
+        };
+        self.servers.iter().map(|s| ServerState { connected: s.connected, until: s.until, pdus: s.data.as_ref().map(pdus) }).collect()
+    }
+
+    /// Take over what `export` has written, for the same servers. Returns what their clients
+    /// have to know.
+    pub fn restore(&mut self, all: Vec<ServerState>) -> Vec<Before> {
+        for (s, x) in self.servers.iter_mut().zip(all) {
+            (s.connected, s.until) = (x.connected, x.until);
+            s.data = x.pdus.map(|Column(b)| {
+                let mut r = Rd(&b);
+                let mut d = HashSet::new();
+                while let Some(v) = vrp(&mut r) {
+                    d.insert(v);
+                }
+                d
+            });
+        }
+        for i in 0..self.servers.len() {
+            self.choose(i, true);
+        }
+        self.servers.iter().map(|s| s.data.as_ref().and(s.until).map(|t| (t, s.connected))).collect()
     }
 
     /// Is there data of any server?
@@ -185,20 +254,32 @@ impl Vrps {
     }
 }
 
+/// A prefix PDU that `export` has written.
+fn vrp(r: &mut Rd<'_>) -> Option<Vrp> {
+    let head = r.take(12)?;
+    let addr = match head[1] {
+        4 => IpAddr::from(<[u8; 4]>::try_from(r.take(4)?).ok()?),
+        6 => IpAddr::from(<[u8; 16]>::try_from(r.take(16)?).ok()?),
+        _ => return None,
+    };
+    Some(Vrp { prefix: Prefix::new(addr, head[9])?, max_len: head[10], asn: r.u32()? })
+}
+
 /// Keep the data of one cache server up to date until `emit` returns false.
-pub async fn client(conf: Rpki, server: usize, mut emit: impl FnMut(What) -> bool) {
+pub async fn client(conf: Rpki, server: usize, before: Before, mut emit: impl FnMut(What) -> bool) {
     let c = &conf.caches[server];
     let mut version = 1u8;
     // Try again soon, then less often.
     let mut pause = 5;
-    let mut expire = None;
+    let mut expire = before.map(|b| tokio::time::Instant::from_std(b.0));
+    let mut answered = before.is_some_and(|b| b.1);
     loop {
         let had = expire;
         match session(&conf, c, &mut version, &mut expire, &mut emit).await {
             Ok(()) => return,
             Err(e) => module_api::warn!("rpki: {}:{}: {e}", c.host, c.port),
         }
-        if expire != had {
+        if expire != had || std::mem::take(&mut answered) {
             pause = 5;
             if !emit(What::Lost) {
                 return;
@@ -350,8 +431,9 @@ async fn session(
                     refresh = t(4, 86400);
                     limit = t(12, 172800);
                 }
-                *expire = Some(tokio::time::Instant::now() + limit);
-                let w = What::Data { reset, add: std::mem::take(&mut add), del: std::mem::take(&mut del) };
+                let until = tokio::time::Instant::now() + limit;
+                *expire = Some(until);
+                let w = What::Data { reset, add: std::mem::take(&mut add), del: std::mem::take(&mut del), until: Some(until.into_std()) };
                 reset = false;
                 if !emit(w) {
                     return Ok(());
@@ -393,7 +475,7 @@ mod tests {
     }
 
     fn data(reset: bool, add: Vec<Vrp>, del: Vec<Vrp>) -> What {
-        What::Data { reset, add, del }
+        What::Data { reset, add, del, until: None }
     }
     fn cache(host: &str, port: u16, preference: u8) -> Cache {
         Cache { host: host.into(), port, ssh: None, source: None, preference }
@@ -443,6 +525,24 @@ mod tests {
         assert!(!v.connected() && v.list().is_empty());
     }
 
+    #[test]
+    fn another_process() {
+        let mut c = Rpki::new(None);
+        c.caches = vec![cache("a", 1, 1), cache("b", 1, 2), cache("c", 1, 3)];
+        let mut v = Vrps::new(&c);
+        let until = Some(Instant::now() + Duration::from_secs(9));
+        v.apply(0, What::Data { reset: true, add: vec![vrp("10.0.0.0/8", 16, 1), vrp("2001:db8::/32", 48, 70000)], del: vec![], until });
+        v.apply(1, data(true, vec![vrp("11.0.0.0/8", 8, 2)], vec![]));
+        v.apply(1, What::Lost);
+        let mut w = Vrps::new(&c);
+        assert_eq!(w.restore(v.export()), [until.map(|t| (t, true)), None, None]);
+        assert_eq!((w.list(), w.group(), w.is_connected(1)), (v.list(), v.group(), false));
+        // It would be the same data again.
+        assert!(!w.apply(0, What::Data { reset: true, add: v.list(), del: vec![], until }));
+        assert!(w.apply(0, What::Expired));
+        assert_eq!(w.list(), [vrp("11.0.0.0/8", 8, 2)]);
+    }
+
     #[tokio::test]
     async fn rtr_session() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -462,7 +562,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut conf = Rpki::new(None);
         conf.caches.push(Cache { source: Some("127.0.0.9".parse().unwrap()), ..cache("localhost", port, 1) });
-        tokio::spawn(client(conf, 0, move |u| tx.send(u).is_ok()));
+        tokio::spawn(client(conf, 0, None, move |u| tx.send(u).is_ok()));
         let Some(What::Data { reset: true, add, .. }) = rx.recv().await else { panic!() };
         assert_eq!(add, vec![vrp("10.0.0.0/8", 16, 7)]);
         assert!(matches!(rx.recv().await, Some(What::Lost)));

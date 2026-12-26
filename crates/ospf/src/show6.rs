@@ -120,7 +120,7 @@ pub fn show(ms: &mut [Member], a: &[&str], now: Ms) -> Option<String> {
             ["summary-address", ..] => aggregates(e, &m.name.1, a.words.len() > 1, &mut o, &mut j),
             ["graceful-restart", "helper", ..] => helper(e, a.words.len() > 2, &mut o, &mut j),
             ["zebra"] => {
-                let l: Vec<&str> = e.redist_protos().iter().map(|p| p.name()).collect();
+                let l: Vec<&str> = e.conf.redist_protos().iter().map(|p| p.name()).collect();
                 let _ = writeln!(o, "Zebra Information\n  fail: 0\n  redistribute default: 0\n  redistribute: {}", l.join(" "));
                 j.insert("zebraInformation".into(), json!({"fail": 0, "redistributeDefault": 0, "redistribute": l}));
             }
@@ -1040,6 +1040,6 @@ fn code(p: Proto) -> char {
         Proto::Nhrp => 'N',
         Proto::Ldp => 'L',
         Proto::SrTe => 'T',
-        Proto::Table | Proto::Vrrp | Proto::Bfd | Proto::Mlag => '-',
+        Proto::Table | Proto::Vrrp | Proto::Bfd | Proto::Mlag | Proto::Pim | Proto::Pim6 => '-',
     }
 }

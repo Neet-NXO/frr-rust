@@ -14,7 +14,9 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Longest accepted line.
 const LINE: u64 = 1 << 20;
@@ -69,6 +71,17 @@ pub const NOTICE: u8 = 2;
 /// Before a command with its words in full, such as `ping 192.0.2.1`.
 pub const LOCAL: u8 = 4;
 
+/// Commands that are being executed.
+static BUSY: AtomicUsize = AtomicUsize::new(0);
+
+/// Wait until those are answered that have been asked, for so long at most.
+pub fn finish(wait: Duration) {
+    let end = Instant::now() + wait;
+    while BUSY.load(Ordering::Acquire) > 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Accept connections in the background.
 pub fn serve(l: UnixListener, host: Arc<Host>) -> io::Result<()> {
     std::thread::Builder::new().name("vty".into()).spawn(move || {
@@ -84,6 +97,13 @@ pub fn serve(l: UnixListener, host: Arc<Host>) -> io::Result<()> {
         }
     })?;
     Ok(())
+}
+
+struct Busy;
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn client(s: UnixStream, host: Arc<Host>) -> io::Result<()> {
@@ -114,6 +134,8 @@ fn client(s: UnixStream, host: Arc<Host>) -> io::Result<()> {
         if Read::take(&mut input, LINE).read_line(&mut line)? == 0 {
             break;
         }
+        BUSY.fetch_add(1, Ordering::AcqRel);
+        let _busy = Busy;
         let ok = if line.trim_end() == TERMINAL {
             session.interactive = true;
             notices = session.listen().ok();
@@ -153,6 +175,7 @@ fn client(s: UnixStream, host: Arc<Host>) -> io::Result<()> {
         };
         let status = match ok {
             _ if session.closed => LEFT,
+            _ if std::mem::take(&mut session.follow) => FOLLOW,
             true => DONE,
             false if session.warning => WARNING,
             false => FAILED,

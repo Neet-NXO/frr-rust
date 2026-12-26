@@ -4,6 +4,7 @@ use module_api::{CmdError, ConfigLine, Section};
 use proto_rt::cli::{num, parse};
 use proto_rt::{put, putln};
 use rib_api::Prefix;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
@@ -46,7 +47,7 @@ pub const SESSION_TIMEOUT: usize = 7;
 pub const DELEGATION: usize = 8;
 
 /// What names a policy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PolicyKey {
     pub endpoint: IpAddr,
     pub color: u32,
@@ -63,7 +64,7 @@ pub enum Segment {
 
 pub type SegmentList = BTreeMap<u32, Segment>;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
 pub struct Metric {
     pub value: f32,
     pub required: bool,
@@ -74,12 +75,13 @@ pub struct Metric {
 }
 
 /// What a computed path has to satisfy.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Constraints {
     /// Bytes per second, and whether it is required.
     pub bandwidth: Option<(f32, bool)>,
     /// As in [`AFFINITIES`].
     pub affinity: [Option<u32>; 3],
+    #[serde(with = "crate::handover::pairs")]
     pub metrics: BTreeMap<u8, Metric>,
     pub function: Option<(u16, bool)>,
 }

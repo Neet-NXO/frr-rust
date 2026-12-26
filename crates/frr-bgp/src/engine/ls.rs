@@ -4,6 +4,7 @@
 use super::{LOCAL, *};
 use crate::blob::Blob;
 use crate::wire::ls::{self as wire_ls, *};
+use serde::{Deserialize, Serialize};
 use std::any::Any;
 use ted_api::{Change, NodeId, Origin, Protocol, Sid};
 
@@ -20,25 +21,37 @@ pub type TedSource = Box<dyn Fn(TedSink) -> Box<dyn Any + Send> + Send>;
 
 type RouteOf = (Vec<u8>, Vec<u8>);
 
+/// For the protocols to tell their databases again when this is another process of BGP.
+const PATIENCE: Duration = Duration::from_secs(30);
+
 /// What a route comes from.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 enum Key {
     Node(NodeId),
     Link(ted_api::LinkKey),
     Prefix(ted_api::PrefixKey),
 }
 
+#[derive(Serialize, Deserialize)]
 struct Database {
     /// Tells its paths from those of others.
     pid: u32,
     /// Names of the routes.
     routes: BTreeMap<Key, Vec<Vec<u8>>>,
+    /// Known from the process before this one, since then.
+    #[serde(skip)]
+    old: Option<Instant>,
 }
 
-#[derive(Default)]
+/// Its fields are a format: see `handover`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct State {
+    #[serde(skip)]
     source: Option<(TedSource, Sender<Event>)>,
+    #[serde(skip)]
     watch: Option<Box<dyn Any + Send>>,
+    #[serde(skip)]
     run: u32,
     all: BTreeMap<Origin, Database>,
     /// Instance number in routes about BGP, if wanted.
@@ -52,6 +65,7 @@ pub struct State {
     /// Routes about this node, its links and locators.
     own: BTreeMap<Vec<u8>, Vec<u8>>,
     /// Kinds of routes, one bit each, for which there is one about a prefix.
+    #[serde(with = "handover::map")]
     prefixes: HashMap<(Family, Prefix), u8>,
 }
 
@@ -431,6 +445,27 @@ impl Engine {
         }
     }
 
+    pub(super) fn ted_tick(&mut self) {
+        let late: Vec<Origin> = self.ls.all.iter().filter(|d| d.1.old.is_some_and(|t| t.elapsed() > PATIENCE)).map(|d| d.0.clone()).collect();
+        if !late.is_empty() {
+            self.ted_forget(|o| late.contains(o));
+        }
+    }
+
+    /// What another process of BGP knew.
+    pub(super) fn ls_adopt(&mut self, s: State) {
+        let source = self.ls.source.take();
+        self.ls = State { source, ..s };
+    }
+
+    /// Watch the databases as that one did.
+    pub(super) fn ls_adopted(&mut self) {
+        let stale = self.ls.stale;
+        self.ls.all.values_mut().for_each(|d| d.old = Some(Instant::now()));
+        self.ls_configure();
+        self.ls.stale = stale;
+    }
+
     pub(super) fn ted_event(&mut self, e: TedEvent) {
         if e.run != self.ls.run || self.ls.watch.is_none() {
             return;
@@ -446,11 +481,15 @@ impl Engine {
         }
         let mut d = self.ls.all.remove(&origin).unwrap_or_else(|| {
             let free = (PID_FIRST..).find(|p| self.ls.all.values().all(|d| d.pid != *p));
-            Database { pid: free.expect("a number"), routes: BTreeMap::new() }
+            Database { pid: free.expect("a number"), routes: BTreeMap::new(), old: None }
         });
         // A route may move from one thing to another: first remove, then add.
         let mut add = vec![];
         let mut gone = HashSet::new();
+        if d.old.take().is_some() {
+            // The first one has everything there is.
+            gone.extend(std::mem::take(&mut d.routes).into_values().flatten());
+        }
         for c in changes {
             let (k, new) = routes(&origin, c);
             let names: Vec<Vec<u8>> = new.iter().map(|r| r.0.clone()).collect();

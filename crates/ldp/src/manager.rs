@@ -5,15 +5,19 @@ use crate::engine::{Conn, Ldp, Out};
 use crate::packet::PORT;
 use filter::Filters;
 use ldp_api::{Asking, LdpSync, RemoteLabels, Tunnel, TunnelSink};
+use module_api::handover::{self, bytes, time};
 use module_api::{
     debug, warn, CmdError, Command, ConfigLine, Context, Section, Stop, Subscription,
 };
 use proto_rt::ifaces::{ipv4_of, link_local_of};
 use proto_rt::{Handle, Lazy, Protocol, SendOpt, Sock, Timers, Watch};
-use rib_api::{LabelAction, Proto, RibClient, RibEvent, VrfId};
+use rib_api::{LabelAction, Prefix, Proto, RibClient, RibEvent, VrfId};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::os::fd::AsFd;
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -21,16 +25,20 @@ const GROUPS: [IpAddr; 2] = [
     IpAddr::V4(Ipv4Addr::new(224, 0, 0, 2)),
     IpAddr::V6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2)),
 ];
-/// How long to go on sending the last messages of a connection.
-const LINGER: Duration = Duration::from_secs(3);
+/// How long the other side has to hear of the end of a connection, for which there may have
+/// to be a new route first. Later it has noticed by itself.
+const LINGER: Duration = Duration::from_secs(180);
 /// Packets or pieces of a stream read before others get a turn.
 const BURST: usize = 64;
+/// How long a new process that has taken over goes on with what IGPs wanted from the old one.
+/// They ask again as soon as they have noticed.
+const WANTS: Duration = Duration::from_secs(30);
 
 type SyncSink = Arc<dyn Fn(u32, bool) + Send + Sync>;
 
 /// Tells IGPs about the state of interfaces and about labels.
 #[derive(Default)]
-struct SyncHub(Mutex<SyncState>);
+pub struct SyncHub(Mutex<SyncState>);
 #[derive(Default)]
 struct SyncState {
     up: BTreeSet<u32>,
@@ -39,7 +47,11 @@ struct SyncState {
     /// Who wants labels of distant routers, and which.
     asking: BTreeMap<u64, (TunnelSink, BTreeSet<Tunnel>)>,
     labels: BTreeMap<Tunnel, RemoteLabels>,
+    /// There is a manager that has it.
+    in_use: bool,
 }
+/// In `asking`: nobody, but see [`WANTS`].
+const BEFORE: u64 = 0;
 struct SyncWatch(Weak<SyncHub>, u64);
 
 impl SyncHub {
@@ -72,6 +84,13 @@ impl SyncHub {
         s.labels.retain(|t, _| all.contains(t));
         all
     }
+    /// Have what the hub of the old process had.
+    fn adopt(&self, ldp: &Ldp) {
+        let mut s = self.lock();
+        s.up = ldp.syncs.iter().filter(|s| s.1.up).map(|s| *s.0).collect();
+        s.labels.clone_from(ldp.remote.told());
+        s.asking.insert(BEFORE, (Box::new(|_, _| ()), ldp.remote.wanted().clone()));
+    }
 }
 impl Drop for SyncWatch {
     fn drop(&mut self) {
@@ -87,7 +106,7 @@ impl SyncService {
     /// Have the manager look at what is wanted, if it is there already.
     fn wake(l: &Weak<Lazy<Manager>>) {
         if let Some(h) = l.upgrade().and_then(|l| l.running()) {
-            h.send(());
+            h.send(Input::Wanted);
         }
     }
 }
@@ -102,9 +121,7 @@ impl Asking for Client {
             let s = &mut *g;
             let Some((sink, old)) = s.asking.get_mut(&self.1) else { return };
             for t in all.difference(old) {
-                if let Some(l) = s.labels.get(t) {
-                    sink(*t, Some(l.clone()));
-                }
+                sink(*t, s.labels.get(t).cloned());
             }
             *old = all;
         }
@@ -140,9 +157,18 @@ impl LdpSync for SyncService {
     }
 }
 
+pub enum Input {
+    /// An IGP wants other labels.
+    Wanted,
+    /// Give this one the hub.
+    Hub(Sender<Arc<SyncHub>>),
+}
+
 struct Stream {
     sock: Sock,
     connecting: bool,
+    /// Something has been sent, so the other side has to hear of the end.
+    used: bool,
     /// Still to be sent.
     backlog: Vec<u8>,
     closing: bool,
@@ -163,14 +189,48 @@ struct Family {
     joined: BTreeSet<u32>,
 }
 
+// What a new process gets, in records of these kinds:
+//
+// * "since": when LDP was started, a point of time for SNMP.
+// * "ldp": the engine, [`Ldp`].
+// * "label", for each prefix: the prefix and its `Binding`.
+// * "family": the sockets of an address family, the one for hellos and the one that listens.
+// * "stream": a connection.
+//
+// Passwords are not among them, they are in the configuration.
+
+#[derive(Serialize, Deserialize)]
+struct Since(#[serde(with = "time")] Instant);
+
+#[derive(Serialize, Deserialize)]
+struct FamilyRecord {
+    v6: bool,
+    joined: BTreeSet<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StreamRecord {
+    conn: Conn,
+    v6: bool,
+    connecting: bool,
+    #[serde(with = "bytes")]
+    backlog: Vec<u8>,
+    closing: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Timer {
     Linger(Conn),
     Reopen,
+    Wants,
 }
 
 pub struct Manager {
     ldp: Ldp,
+    /// The old process works still: `ldp` only takes note of what the RIB says.
+    waits: bool,
+    /// After `adopt`: that `ldp`, until the RIB has said all that the old process knew.
+    own: Option<Ldp>,
     conf: Config,
     filters: Filters,
     rib: Arc<dyn RibClient>,
@@ -179,7 +239,7 @@ pub struct Manager {
     dirty: Option<Instant>,
     families: [Option<Family>; 2],
     keys: BTreeMap<IpAddr, String>,
-    streams: HashMap<Conn, Stream>,
+    streams: BTreeMap<Conn, Stream>,
     tokens: HashMap<u64, Token>,
     next_token: u64,
     timers: Timers<Timer>,
@@ -247,6 +307,27 @@ const COMMANDS: &[Command] = {
 };
 
 impl Manager {
+    fn with(rib: Arc<dyn RibClient>, hub: Arc<SyncHub>, waits: bool) -> Manager {
+        Manager {
+            ldp: Ldp::default(),
+            waits,
+            own: None,
+            conf: Config::default(),
+            filters: Filters::default(),
+            rib,
+            subscribed: false,
+            dirty: None,
+            families: [None, None],
+            keys: BTreeMap::new(),
+            streams: BTreeMap::new(),
+            tokens: HashMap::new(),
+            next_token: 0,
+            timers: Timers::default(),
+            start: Instant::now(),
+            hub,
+        }
+    }
+
     fn token(&mut self, t: Token) -> u64 {
         self.next_token += 1;
         self.tokens.insert(self.next_token, t);
@@ -321,6 +402,14 @@ impl Manager {
         }
     }
 
+    /// Do what follows from the news of the RIB.
+    fn settle(&mut self, now: Instant) {
+        if self.dirty.take().is_some() {
+            self.ldp.interfaces_changed(now);
+            self.sockets(now);
+        }
+    }
+
     fn subscribe(&mut self, now: Instant) {
         if self.subscribed == self.conf.enabled {
             return;
@@ -333,6 +422,7 @@ impl Manager {
                 .collect()
         } else {
             self.ldp.forget_routes(now);
+            self.own.iter_mut().for_each(|o| o.forget_routes(now));
             vec![]
         };
         let s = rib_api::Subscription {
@@ -436,16 +526,18 @@ impl Manager {
             Out::Send { conn, data } => {
                 if let Some(s) = self.streams.get_mut(&conn) {
                     s.backlog.extend(data);
+                    s.used = true;
                     self.write(conn, now);
                 }
             }
             Out::Close(conn) => {
                 if let Some(s) = self.streams.get_mut(&conn) {
                     s.closing = true;
-                    if s.backlog.is_empty() || s.connecting {
+                    if s.connecting || !s.used {
                         self.remove(conn);
                     } else {
                         self.timers.set(Timer::Linger(conn), now + LINGER);
+                        self.write(conn, now);
                     }
                 }
             }
@@ -467,6 +559,7 @@ impl Manager {
             Stream {
                 sock,
                 connecting,
+                used: false,
                 backlog: vec![],
                 closing: false,
             },
@@ -497,8 +590,77 @@ impl Manager {
             }
         }
         if s.closing {
-            self.remove(conn);
+            // Not closed before the other side does so: if it still sends something, the system
+            // answers a closed connection with a reset, which TTL security keeps from it.
+            s.sock.end_of_data();
         }
+    }
+
+    fn write_down(&self, to: &mut handover::Out) -> io::Result<()> {
+        to.put("since", &Since(self.start))?;
+        to.put("ldp", &self.ldp)?;
+        for b in self.ldp.bindings() {
+            to.put("label", &b)?;
+        }
+        for f in self.families.iter().flatten() {
+            let r = FamilyRecord { v6: f.udp.is_ipv6(), joined: f.joined.clone() };
+            to.put_with("family", &r, &[f.udp.as_fd(), f.tcp.as_fd()])?;
+        }
+        for (conn, s) in &self.streams {
+            let r = StreamRecord {
+                conn: *conn,
+                v6: s.sock.is_ipv6(),
+                connecting: s.connecting,
+                backlog: s.backlog.clone(),
+                closing: s.closing,
+            };
+            to.put_with("stream", &r, &[s.sock.as_fd()])?;
+        }
+        Ok(())
+    }
+
+    fn take_over(&mut self, from: &mut handover::In, now: Instant) -> io::Result<()> {
+        let bad = |what: String| io::Error::new(io::ErrorKind::InvalidData, what);
+        let (mut ldp, mut labels) = (None::<Ldp>, BTreeMap::new());
+        while let Some(mut r) = from.next()? {
+            match r.kind() {
+                "since" => self.start = r.get::<Since>()?.0,
+                "ldp" => ldp = Some(r.get()?),
+                "label" => {
+                    let (p, b): (Prefix, _) = r.get()?;
+                    labels.insert(p, b);
+                }
+                "family" => {
+                    let FamilyRecord { v6, joined } = r.get()?;
+                    let tcp = Sock::from_fd(r.fd()?, v6, 0);
+                    let udp = Sock::from_fd(r.fd()?, v6, 0);
+                    let tokens = [self.token(Token::Hello(v6)), self.token(Token::Listen(v6))];
+                    self.families[v6 as usize] = Some(Family { udp, tcp, tokens, joined });
+                }
+                "stream" => {
+                    let s: StreamRecord = r.get()?;
+                    self.add(s.conn, Sock::from_fd(r.fd()?, s.v6, 0), s.connecting);
+                    let new = self.streams.get_mut(&s.conn).expect("just added");
+                    (new.backlog, new.closing, new.used) = (s.backlog, s.closing, true);
+                    if s.closing {
+                        self.timers.set(Timer::Linger(s.conn), now + LINGER);
+                    }
+                }
+                _ => r.unknown()?,
+            }
+        }
+        let mut ldp = ldp.ok_or_else(|| bad("the state of LDP is missing".into()))?;
+        ldp.lib.map = labels;
+        if let Some(c) = ldp.conns().find(|c| !self.streams.contains_key(c)) {
+            return Err(bad(format!("connection {c} is missing")));
+        }
+        let own = std::mem::take(&mut self.ldp);
+        ldp.debug.clone_from(&own.debug);
+        (ldp.ifaces, ldp.auto_id) = (own.ifaces.clone(), own.auto_id);
+        (ldp.conf, ldp.filters) = (self.conf.clone(), self.filters.clone());
+        self.keys = ldp.passwords();
+        (self.ldp, self.own) = (ldp, Some(own));
+        Ok(())
     }
 
     fn stream_ready(&mut self, conn: Conn, now: Instant) {
@@ -563,10 +725,11 @@ fn connect(local: IpAddr, remote: IpAddr, scope: u32, key: Option<String>) -> io
 }
 
 impl Protocol for Manager {
-    type Input = ();
+    type Input = Input;
     const NAME: &'static str = "ldp";
     const COMMANDS: &'static [Command] = COMMANDS;
     const MIB: Option<&'static [u32]> = Some(crate::mib::ROOT);
+    const HANDOVER: u32 = 1;
 
     fn mib(&self, now: Instant, o: &mut proto_rt::mib::Objects) {
         self.ldp.mib(self.start, now, o);
@@ -589,7 +752,13 @@ impl Protocol for Manager {
     }
 
     fn on_start(ctx: &Context, me: &Arc<Lazy<Self>>) -> Vec<Subscription> {
-        let hub = Arc::new(SyncHub::default());
+        // The manager is there first if it has taken over: then the hub knows everything.
+        let there = me.running().and_then(|h| {
+            let (tx, rx) = channel();
+            h.send(Input::Hub(tx));
+            rx.recv().ok()
+        });
+        let hub = there.unwrap_or_default();
         vec![
             ctx.services().provide::<SyncHub>(hub.clone()),
             ctx.services()
@@ -597,7 +766,7 @@ impl Protocol for Manager {
         ]
     }
 
-    fn new(ctx: Context, me: Handle<()>) -> io::Result<Manager> {
+    fn new(ctx: Context, me: Handle<Input>) -> io::Result<Manager> {
         let rib = ctx
             .connect_rib(Proto::Ldp, me.rib_sink())
             .map_err(io::Error::other)?;
@@ -607,59 +776,53 @@ impl Protocol for Manager {
             ..Default::default()
         };
         rib.subscribe(s).map_err(io::Error::other)?;
-        Ok(Manager {
-            ldp: Ldp::default(),
-            conf: Config::default(),
-            filters: Filters::default(),
-            rib,
-            subscribed: false,
-            dirty: None,
-            families: [None, None],
-            keys: BTreeMap::new(),
-            streams: HashMap::new(),
-            tokens: HashMap::new(),
-            next_token: 0,
-            timers: Timers::default(),
-            start: Instant::now(),
-            hub: ctx.services().get::<SyncHub>().unwrap_or_default(),
-        })
+        // In tests the one of the old instance is there, too.
+        let new = |h: &Arc<SyncHub>| !std::mem::replace(&mut h.lock().in_use, true);
+        let hub = ctx.services().get::<SyncHub>().filter(new).unwrap_or_default();
+        Ok(Manager::with(rib, hub, ctx.takes_over()))
     }
 
     fn rib(&mut self, ev: RibEvent, now: Instant) {
+        let ldp = self.own.as_mut().unwrap_or(&mut self.ldp);
         match ev {
             RibEvent::Redistribute { vrf, routes } if vrf == VrfId::DEFAULT && self.subscribed => {
                 for r in &routes {
-                    self.ldp.route(r.prefix, r.proto, r.route.as_ref(), now);
+                    ldp.route(r.prefix, r.proto, r.route.as_ref(), now);
                 }
-                self.dirty = Some(now);
             }
-            RibEvent::Labels { start, size } => {
-                self.ldp.labels(start, size, now);
-                self.dirty = Some(now);
+            RibEvent::Labels { start, size } => self.ldp.labels(start, size, now),
+            RibEvent::LabelFailed { label, error } => {
+                return warn!("ldp: label {label}: {error}");
             }
-            RibEvent::LabelFailed { label, error } => warn!("ldp: label {label}: {error}"),
+            RibEvent::Synced(_) => {
+                if let Some(own) = self.own.take() {
+                    self.ldp.go(own, now);
+                }
+            }
             ev => {
-                self.ldp.ifaces.update(&ev);
-                self.ldp.auto_id = self
-                    .ldp
-                    .ifaces
-                    .vrfs
-                    .get(&VrfId::DEFAULT)
-                    .and_then(|v| v.router_id);
-                self.dirty = Some(now);
+                ldp.ifaces.update(&ev);
+                let default = ldp.ifaces.vrfs.get(&VrfId::DEFAULT);
+                ldp.auto_id = default.and_then(|v| v.router_id);
             }
         }
+        self.dirty = Some(now);
     }
 
-    /// An IGP wants other labels.
-    fn input(&mut self, _: (), now: Instant) {
-        self.ldp.set_remote(self.hub.wanted(), now);
-        self.act(now);
+    fn input(&mut self, i: Input, now: Instant) {
+        match i {
+            Input::Wanted => {
+                self.ldp.set_remote(self.hub.wanted(), now);
+                self.act(now);
+            }
+            Input::Hub(tx) => drop(tx.send(self.hub.clone())),
+        }
     }
 
     fn watches(&self, out: &mut Vec<Watch>) {
         for f in self.families.iter().flatten() {
-            for (s, token) in [&f.udp, &f.tcp].into_iter().zip(f.tokens) {
+            // Connections first: one that came before the hello that says who it is, and so
+            // before there was a key for it, has to be known as such.
+            for (s, token) in [&f.udp, &f.tcp].into_iter().zip(f.tokens).rev() {
                 out.push(Watch {
                     fd: s.fd(),
                     token,
@@ -727,14 +890,15 @@ impl Protocol for Manager {
     }
 
     fn tick(&mut self, now: Instant) {
-        if self.dirty.take().is_some() {
-            self.ldp.interfaces_changed(now);
-            self.sockets(now);
-        }
+        self.settle(now);
         while let Some(t) = self.timers.pop(now) {
             match t {
                 Timer::Linger(c) => self.remove(c),
                 Timer::Reopen => self.sockets(now),
+                Timer::Wants => {
+                    self.hub.lock().asking.remove(&BEFORE);
+                    self.ldp.set_remote(self.hub.wanted(), now);
+                }
             }
         }
         self.ldp.tick(now);
@@ -770,6 +934,10 @@ impl Protocol for Manager {
     }
 
     fn apply(&mut self, now: Instant) {
+        if self.waits {
+            // To have heard of all routes in time.
+            return self.subscribe(now);
+        }
         self.ldp
             .set_config(self.conf.clone(), self.filters.clone(), now);
         // From before LDP was configured.
@@ -811,15 +979,60 @@ impl Protocol for Manager {
         }
     }
 
-    fn stop(&mut self, _why: Stop, now: Instant) {
-        self.ldp.stop(now);
+    fn rib_client(&self) -> Option<&dyn RibClient> {
+        Some(&*self.rib)
+    }
+
+    fn export(&mut self, to: &mut handover::Out, now: Instant) -> Result<(), String> {
+        if self.own.is_some() {
+            return Err("it has only just taken over itself".into());
+        }
+        // Then nothing is under way in the engine.
+        self.settle(now);
+        self.ldp.keepalives_until(now + Self::HANDOVER_LIMIT, now);
         self.act(now);
-        // Let the notifications get out.
+        self.write_down(to).map_err(|e| e.to_string())
+    }
+    /// Hellos go on. On connections nothing can be sent: if only a part of it left, the
+    /// successor would not know.
+    fn overlap(&mut self, now: Instant) {
+        self.ldp.send_hellos(now);
+        self.act(now);
+    }
+    fn overlap_deadline(&self) -> Option<Instant> {
+        self.ldp.hello_deadline()
+    }
+
+    fn adopt(&mut self, from: &mut handover::In, now: Instant) -> Result<(), String> {
+        self.take_over(from, now).map_err(|e| e.to_string())
+    }
+    fn go(&mut self, now: Instant) {
+        self.waits = false;
+        if self.own.is_some() {
+            self.hub.adopt(&self.ldp);
+            self.timers.set(Timer::Wants, now + WANTS);
+            // The last that the old one has heard may still be on its way to this one.
+            let _ = self.rib.sync(u64::MAX);
+        }
+        self.apply(now);
+    }
+
+    fn stop(&mut self, why: Stop, now: Instant) {
+        self.ldp.stop(now);
+        if why == Stop::Restart {
+            // The RIB keeps the labels until the next process has new ones.
+            self.ldp.out.retain(|o| !matches!(o, Out::Label(..) | Out::Fec(..)));
+        }
+        self.act(now);
+        // Let the notifications arrive.
         let end = Instant::now() + Duration::from_millis(500);
         while !self.streams.is_empty() && Instant::now() < end {
             let c: Vec<Conn> = self.streams.keys().copied().collect();
-            c.into_iter().for_each(|c| self.write(c, now));
+            c.into_iter().for_each(|c| self.stream_ready(c, now));
             std::thread::sleep(Duration::from_millis(5));
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

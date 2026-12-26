@@ -69,6 +69,35 @@ fn labeled_unicast_swaps() {
     n.finish();
 }
 
+/// Labeled routes are in the same table as others, but have a restart of their own.
+#[test]
+fn neighbours_restart() {
+    let (mut n, m) = start(&[12], &(labeled(&[11, 12]) + " neighbor 10.0.0.11 remote-as 65011\n bgp long-lived-graceful-restart stale-time 500\n"));
+    let gr = |o: &mut Open| {
+        o.gr = Some(GrCap { restarting: false, notification: true, time: 100, families: vec![(V4Labeled, true)] });
+        o.llgr = vec![(V4Labeled, true, 1000)];
+    };
+    n.up_with(11, gr);
+    let p: Prefix = P.parse().unwrap();
+    send(&mut n, 11, V4Labeled, p.key(), 77, Some(""));
+    nh(&mut n, 0, 11, true, true, 0);
+    let stale = |n: &mut Net| n.cmd("show bgp ipv4 labeled-unicast").contains(" S>  10.1.0.0/16");
+    let id = n.e.by_addr[&(0, ip(11))];
+    n.lost(11);
+    n.up_with(11, gr);
+    n.run();
+    assert!(stale(&mut n), "until End-of-RIB");
+    n.lost(11);
+    n.e.peer_mut(id).gr_until = Some(Instant::now());
+    n.e.tick();
+    n.run();
+    assert!(stale(&mut n), "for long");
+    n.up_with(11, gr);
+    n.eor(11, V4Labeled);
+    assert_eq!(m.get(0, P), "-");
+    n.finish();
+}
+
 #[test]
 fn label_index_uses_the_global_block() {
     let (mut n, m) = start(&[11, 12], &(labeled(&[11, 12]) + "mpls label global-block 16000 16999\n"));

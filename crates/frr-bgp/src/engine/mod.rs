@@ -10,6 +10,7 @@ pub mod evpn;
 pub mod flow;
 mod gate;
 pub mod export;
+mod handover;
 mod import;
 mod labels;
 mod local;
@@ -44,12 +45,15 @@ use crate::wire::{
 use crate::debug::{self, dbg_log, dbg_peer};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use export::Group;
+use serde::{Deserialize, Serialize};
 use rib_api::{NextHop, NextHopGroup, RibClient, RibEvent, RouteAttrs, RouteBatch, VrfId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+pub use handover::{Live, Resting, Step, Told};
 
 pub type PeerId = u16;
 /// Paths originated here.
@@ -140,10 +144,9 @@ pub struct Stats {
     pub rejects: [AtomicU32; REJECTS],
 }
 
-/// Seconds since the first call, from 1: 0 stands for never.
+/// Seconds since the system started, the same in all processes. From 1: 0 stands for never.
 pub fn clock() -> u32 {
-    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
-    START.elapsed().as_secs() as u32 + 1
+    module_api::handover::time::to_duration(Instant::now()).as_secs() as u32 + 1
 }
 
 impl Stats {
@@ -172,9 +175,11 @@ pub enum Down {
     Received(Notification),
     /// Sent, and stay down until the user acts.
     Shutdown(Notification),
-    /// Transport failure, hold timer or replaced by a new connection.
+    /// Transport failure, hold timer or [`REPLACED`].
     Lost(&'static str),
 }
+
+pub const REPLACED: &str = "replaced by a new connection";
 
 pub enum Event {
     Established { peer: PeerId, epoch: u32, neg: Box<Negotiated>, local: SocketAddr, remote: SocketAddr, out: Outbox },
@@ -189,6 +194,8 @@ pub enum Event {
     Drained,
     /// Connection from an address inside a listen range.
     Dynamic { inst: Option<String>, addr: IpAddr, reply: tokio::sync::oneshot::Sender<bool> },
+    /// The session of a dynamic neighbour has ended. Gets an answer if it stays nevertheless.
+    Stays { peer: PeerId, epoch: u32, reply: tokio::sync::oneshot::Sender<()> },
     /// `from`: where the previous part of the output ended.
     Command { line: String, from: Option<show::Cursor>, reply: Sender<show::Page> },
     Configure { text: String, reply: Sender<Result<Vec<String>, String>> },
@@ -208,6 +215,16 @@ pub enum Event {
     Mib { oid: Vec<u32>, next: bool, reply: Sender<Option<(Vec<u32>, module_api::snmp::Value)>> },
     /// `back`: this process or another one goes on soon, and packets are forwarded meanwhile.
     Stop { back: bool },
+    /// Stop where we are and write everything for another process, which has the answer.
+    Export { to: module_api::handover::Out, reply: Sender<Result<(), String>> },
+    /// It does not go on.
+    Resume,
+    /// It goes on: end, but let nobody notice. `done` is dropped when that is so.
+    Release { done: Sender<()> },
+    /// Become what another process was, which has written this. See `succeed`.
+    Adopt { conf: Option<Box<Config>>, from: module_api::handover::In, reply: Sender<(module_api::handover::In, Result<(), String>)> },
+    /// It has released everything.
+    Go,
 }
 
 #[derive(Debug, Clone)]
@@ -227,7 +244,13 @@ pub enum Ctl {
     Listen { vrf: Option<String>, on: bool },
     /// Use these RPKI cache servers in a VRF from now on. `run` is part of
     /// their updates.
-    Rpki { run: u32, conf: crate::rpki::Rpki },
+    Rpki { run: u32, conf: crate::rpki::Rpki, before: Vec<crate::rpki::Before> },
+    /// Go on with the session of another process.
+    Adopt(Box<Live>),
+    /// Use its listening sockets. `default`: also for connections in no VRF.
+    Listeners { all: Vec<(Option<String>, std::os::fd::OwnedFd)>, default: bool },
+    /// All sessions and listeners do this.
+    Rest(Step),
     /// Keep connections to these monitoring collectors, or end them.
     Bmp { run: u32, conf: Option<(Arc<crate::bmp::Targets>, crate::bmp::StatusList)> },
 }
@@ -259,7 +282,7 @@ pub struct SessionConf {
     pub tcp_keepalive: Option<(u16, u16, u8)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Serialize, Deserialize)]
 pub enum PeerKind {
     Ibgp,
     Confed,
@@ -339,6 +362,8 @@ pub struct Peer {
     pub errors: u64,
     /// BFD session asked for, and whether it was seen up.
     bfd: Option<(bfd_api::SessionKey, bool)>,
+    /// A dynamic neighbour that had no connection when the timer looked last.
+    idle: bool,
 }
 
 impl Peer {
@@ -389,12 +414,14 @@ impl Peer {
     }
 }
 
-/// Next hop tracking entry.
+/// Next hop tracking entry. Its fields are a format: see `handover`.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Nh {
     inst: u16,
     addr: IpAddr,
     /// Through the segment routing policy with this color, 0: none.
     color: u32,
+    #[serde(skip)]
     refs: u32,
     pub ok: bool,
     pub connected: bool,
@@ -408,11 +435,12 @@ pub struct Nh {
     resolved: Option<rib_api::Prefix>,
     gates: Vec<(Option<IpAddr>, u32)>,
     /// Last change.
+    #[serde(with = "handover::time")]
     at: Instant,
 }
 
-/// Flap history of a path.
-#[derive(Clone, Copy)]
+/// Flap history of a path. Its fields are a format: see `handover`.
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Flap {
     penalty: f32,
     /// When `penalty` was computed, and the first flap.
@@ -477,6 +505,26 @@ impl FibSets {
     fn retain(&mut self, i: u32) {
         self.list[i as usize].1 += 1;
     }
+    /// From another process. Then all users are counted, and in the end comes `restored`.
+    fn restore(&mut self, i: u32, a: Fib) -> Result<(), &'static str> {
+        let i = i as usize;
+        if self.list.len() <= i {
+            self.list.resize(i + 1, (None, 0));
+        }
+        self.map.insert(a.clone(), i as u32);
+        if i == 0 || self.list[i].0.replace(a).is_some() { Err("a set of next hops comes twice") } else { Ok(()) }
+    }
+    fn count(&mut self, i: u32) -> Result<(), &'static str> {
+        let e = if i == 0 { return Ok(()) } else { self.list.get_mut(i as usize).filter(|e| e.0.is_some()).ok_or("next hops of a route are missing")? };
+        e.1 += 1;
+        Ok(())
+    }
+    fn restored(&mut self) {
+        for e in self.list.iter_mut().filter(|e| e.1 == 0) {
+            e.0.take().map(|a| self.map.remove(&a));
+        }
+        self.free = (1..self.list.len() as u32).rev().filter(|i| self.list[*i as usize].0.is_none()).collect();
+    }
     fn release(&mut self, i: u32) {
         let e = &mut self.list[i as usize];
         e.1 -= 1;
@@ -511,29 +559,40 @@ pub struct Tab {
     pub version: u64,
 }
 
+/// Its fields are a format: see `handover`.
+#[derive(Serialize, Deserialize)]
 pub struct Inst {
+    #[serde(skip, default = "handover::nobody")]
     pub conf: Instance,
     pub vrf: VrfId,
     pub vrf_ready: bool,
     pub router_id: Ipv4Addr,
+    #[serde(skip)]
     pub tabs: [Option<Box<Tab>>; NFAM],
     /// Routes offered by the RIB for redistribution and import checks.
     /// (protocol, metric, gateway, distance)
+    #[serde(with = "handover::map")]
     rib_routes: HashMap<Prefix, (rib_api::Proto, u32, Option<IpAddr>, u8)>,
     /// Local routes present in the tables: (family, prefix, pseudo path id).
+    #[serde(with = "handover::set")]
     local: HashSet<(Family, Prefix, u32)>,
     /// Advertise nothing before this time (restarting speaker, update-delay).
+    #[serde(with = "handover::maybe_time")]
     hold_until: Option<Instant>,
     /// Same, counted from the first session (`advertisement-delay`).
+    #[serde(with = "handover::maybe_time")]
     adv_until: Option<Instant>,
     /// Advertise the start-up MED before this time.
+    #[serde(with = "handover::maybe_time")]
     max_med_until: Option<Instant>,
     /// When this instance was created, and whether a session ever came up.
+    #[serde(with = "handover::time")]
     since: Instant,
     started: bool,
     /// Some route had a link bandwidth.
     saw_bandwidth: bool,
     /// Installed routes, advertised after `fib_delay`.
+    #[serde(with = "handover::queue")]
     fib_wait: std::collections::VecDeque<(Instant, Family, VrfId, Vec<Prefix>)>,
     /// By which the RIB knows packets for this VRF: IPv4 and IPv6 routes.
     vpn_label: [Option<vpn::VrfLabel>; 2],
@@ -575,6 +634,7 @@ pub struct Engine {
     /// Policy has changed since the last run of the update groups.
     rules_moved: bool,
     hostname: String,
+    /// It ends, or another process has everything.
     stopping: bool,
     vpn: vpn::VpnState,
     srv6: srv6::State,
@@ -590,8 +650,13 @@ pub struct Engine {
     rejoin: rejoin::Rejoin,
     left: rejoin::Left,
     gate: gate::Gate,
+    /// The last answer of the RIB to [`RibClient::sync`].
+    synced: u64,
+    /// BFD sessions that are up.
+    bfd_known: BTreeSet<bfd_api::SessionKey>,
     /// Packets were forwarded all the time since an earlier process of BGP.
     pub kept_forwarding: bool,
+    tx_ids: export::TxIds,
     spawn: Spawn,
 }
 
@@ -662,7 +727,10 @@ impl Engine {
             rejoin: Default::default(),
             left: Default::default(),
             gate: gate::Gate::new(true),
+            synced: 0,
+            bfd_known: BTreeSet::new(),
             kept_forwarding: false,
+            tx_ids: Default::default(),
             spawn: spawn.clone(),
         };
         (e, Handle { tx, ctl: ctl_rx })
@@ -674,7 +742,7 @@ impl Engine {
 
     pub fn run(mut self) {
         let mut tick = Instant::now();
-        while !self.stopping {
+        loop {
             let wait = if self.dirty_since.is_some() {
                 Duration::from_millis(5)
             } else if self.insts.iter().any(|i| !i.fib_wait.is_empty()) {
@@ -702,6 +770,11 @@ impl Engine {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
+            }
+            // Sessions that end now are no reason to withdraw anything: the RIB does that,
+            // unless the routes are to stay.
+            if self.stopping {
+                return;
             }
             // Decide when idle; under load only every coalesce interval, which
             // lets several neighbours' copies of a route arrive first.
@@ -756,6 +829,11 @@ impl Engine {
             Event::Dynamic { inst, addr, reply } => {
                 let _ = reply.send(self.dynamic(inst, addr));
             }
+            Event::Stays { peer, epoch, reply } => {
+                if self.peers[peer as usize].as_ref().is_some_and(|p| p.epoch == epoch) {
+                    let _ = reply.send(());
+                }
+            }
             Event::Command { line, from, reply } => {
                 let _ = reply.send(self.page(&line, from));
             }
@@ -779,6 +857,15 @@ impl Engine {
                 }
             }
             Event::Stop { back } => self.stop(back),
+            Event::Export { to, reply } => {
+                if !self.hand_over(to, reply) {
+                    self.stopping = true;
+                }
+            }
+            // Only while `hand_over` waits for it.
+            Event::Resume | Event::Release { .. } => {}
+            // Only at the beginning.
+            Event::Adopt { .. } | Event::Go => {}
         }
     }
 
@@ -846,20 +933,25 @@ impl Engine {
         Ok(warn)
     }
 
-    fn apply(&mut self, mut new: Config) {
+    /// Returns the old configuration.
+    fn take_conf(&mut self, mut new: Config) -> Arc<Config> {
         self.implied(&mut new);
-        let new = Arc::new(new);
-        self.rules_moved = false;
         debug::configure(new.debug.clone());
-        let old = std::mem::replace(&mut self.conf, new.clone());
         self.hostname = new.hostname.clone().unwrap_or_else(|| {
             std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string()
         });
+        std::mem::replace(&mut self.conf, Arc::new(new))
+    }
+
+    fn apply(&mut self, new: Config) {
+        self.rules_moved = false;
+        let old = self.take_conf(new);
+        let new = self.conf.clone();
         let mut checked = vec![];
         for r in &old.rpki {
             if !new.rpki.iter().any(|n| n.vrf == r.vrf) {
                 self.rpki.remove(&r.vrf);
-                let _ = self.ctl.send(Ctl::Rpki { run: 0, conf: crate::rpki::Rpki::new(r.vrf.clone()) });
+                let _ = self.ctl.send(Ctl::Rpki { run: 0, conf: crate::rpki::Rpki::new(r.vrf.clone()), before: vec![] });
                 checked.push(r.vrf.clone());
             }
         }
@@ -874,10 +966,14 @@ impl Engine {
                 for id in ids {
                     self.remove_peer(id);
                 }
-                self.insts[i].conf.af = Default::default();
-                self.insts[i].conf.evpn = Default::default();
-                self.insts[i].conf.peers.clear();
-                let _ = self.ctl.send(Ctl::Listen { vrf: self.insts[i].conf.vrf.clone(), on: false });
+                let vrf = self.insts[i].conf.vrf.clone();
+                self.insts[i].conf = Instance { vrf: vrf.clone(), ..handover::nobody() };
+                let _ = self.ctl.send(Ctl::Listen { vrf, on: false });
+                for f in FAMILIES {
+                    if self.insts[i].tabs[f as usize].as_ref().is_some_and(|t| !t.aggs.is_empty()) {
+                        self.reset_aggregates(i, f);
+                    }
+                }
                 self.sync_local(i);
             }
         }
@@ -1169,9 +1265,16 @@ impl Engine {
             warned: false,
             errors: 0,
             bfd: None,
+            idle: false,
         });
         self.start_peer(id);
         Some(id)
+    }
+
+    /// What a session is started with.
+    fn to_start(&self, id: PeerId, kind: PeerKind) -> (PeerConf, SessionConf) {
+        let p = self.peer(id);
+        (PeerConf { addr: p.addr.unwrap_or(p.conf.addr), ..p.conf.clone() }, self.session_conf(p.inst, &p.conf, kind))
     }
 
     fn start_peer(&mut self, id: PeerId) {
@@ -1190,8 +1293,10 @@ impl Engine {
         }
         let p = self.peer(id);
         // `find_neighbours` starts the session.
-        let Some(addr) = p.addr else { return };
-        let conf = Box::new((PeerConf { addr, ..p.conf.clone() }, self.session_conf(p.inst, &p.conf, p.kind)));
+        if p.addr.is_none() {
+            return;
+        }
+        let conf = Box::new(self.to_start(id, p.kind));
         let _ = self.ctl.send(Ctl::Start { peer: id, conf: Box::new(conf.0.clone()), sess: Box::new(conf.1.clone()), stats: p.stats.clone() });
         self.peer_mut(id).given = Some(conf);
     }
@@ -1254,6 +1359,9 @@ impl Engine {
                 None => why.clone(),
             };
             self.down(id, Down::Sent(w));
+            if self.peers[id as usize].is_none() {
+                return; // a dynamic neighbour
+            }
         }
         let why = match &self.peer(id).conf.shutdown {
             Some(m) => Notification::cease(2, m),
@@ -1298,7 +1406,7 @@ impl Engine {
     fn established(&mut self, id: PeerId, epoch: u32, neg: Negotiated, local: SocketAddr, remote: SocketAddr, out: Outbox) {
         let Some(p) = self.peers[id as usize].as_mut() else { return };
         if p.sess.is_some() {
-            self.down(id, Down::Lost("replaced by a new connection"));
+            self.down(id, Down::Lost(REPLACED));
         }
         let p = self.peers[id as usize].as_mut().unwrap();
         p.epoch = epoch;
@@ -1309,12 +1417,9 @@ impl Engine {
         for c in &mut p.count {
             (c.eor, c.refused) = (false, false);
         }
-        // Families the peer did not keep forwarding for lose their stale paths.
-        let drop: Vec<Family> = FAMILIES
-            .iter()
-            .copied()
-            .filter(|f| !neg.gr.as_ref().is_some_and(|g| g.families.contains(&(*f, true))) || !neg.families.contains(f))
-            .collect();
+        // Families the peer did not keep forwarding for lose their stale paths. Labeled routes
+        // are in the same table as others.
+        let kept: Vec<Family> = neg.gr.iter().flat_map(|g| &g.families).filter(|x| x.1 && neg.families.contains(&x.0)).map(|x| x.0).collect();
         let stale = p.gr_until.take().is_some() || p.llgr.iter().any(|l| l.is_some());
         p.gr_cap = neg.gr.iter().flat_map(|g| &g.families).map(|f| f.0).collect();
         p.llgr_cap = neg.llgr.clone();
@@ -1344,8 +1449,10 @@ impl Engine {
         }
         self.bfd_register(id, Some(local.ip()));
         if stale {
-            for f in drop {
-                self.purge(id, Some(f), |x| x.flags & (P_STALE | P_LLGR) != 0);
+            for f in FAMILIES.into_iter().filter(|f| !kept.contains(f)) {
+                if !kept.iter().any(|k| k.table() == f.table()) {
+                    self.purge(id, Some(f), |x| x.flags & (P_STALE | P_LLGR) != 0);
+                }
                 self.peer_mut(id).llgr[f as usize] = None;
             }
             // The rest waits for End-of-RIB, but not forever.
@@ -1458,7 +1565,7 @@ impl Engine {
         if keep && time > 0 && !self.peer(id).gr_cap.is_empty() {
             self.peer_mut(id).gr_until = Some(Instant::now() + Duration::from_secs(time as u64));
         }
-        if self.peer(id).conf.dynamic && self.peer(id).gr_until.is_none() {
+        if self.peer(id).conf.dynamic && self.peer(id).gr_until.is_none() && !matches!(why, Down::Lost(REPLACED)) {
             // Dynamic neighbours exist only while connected.
             self.bfd_release(id);
             self.purge(id, None, |_| true);
@@ -1672,12 +1779,24 @@ impl Engine {
             }
             RibEvent::Interface(info) => {
                 let was = self.ifaces.insert(info.ifindex, info.clone());
-                let down = was.is_some_and(|w| w.oper_up) && !info.oper_up;
+                let down = was.as_ref().is_some_and(|w| w.oper_up) && !info.oper_up;
                 if down {
                     self.fast_failover(&info);
                 }
                 self.link_changed(info.ifindex);
-                self.vrf_check(Some(info.vrf), info.ifindex);
+                // A session can be there before we hear of the address that it uses.
+                for p in self.peers.iter_mut().flatten() {
+                    if let Some(s) = p.sess.as_mut().filter(|s| s.ifindex == 0 && info.addrs.iter().any(|a| a.addr == s.local.ip())) {
+                        s.ifindex = info.ifindex;
+                        p.iface = Some(info.name.as_str().into());
+                    }
+                }
+                if info.oper_up && was.as_ref().is_none_or(|w| !w.oper_up || w.addrs != info.addrs) {
+                    self.readdressed(info.ifindex);
+                }
+                if was.as_ref() != Some(&info) {
+                    self.vrf_check(Some(info.vrf), info.ifindex);
+                }
             }
             RibEvent::InterfaceGone { ifindex, .. } => {
                 self.routers.remove(&ifindex);
@@ -1790,6 +1909,7 @@ impl Engine {
             RibEvent::LocatorGone { name } => self.locator_gone(&name),
             RibEvent::SidFailed { sid, error } => module_api::info!("segment {sid} was not installed: {error}"),
             RibEvent::Closed => module_api::info!("the RIB has ended; sessions and routes stay until it is back"),
+            RibEvent::Synced(n) => self.rib_synced(n),
             RibEvent::LabelBindings(l) => self.label_bindings(l),
             RibEvent::VxlanGroups(_) | RibEvent::MulticastTable(_) | RibEvent::Policy { .. } => {}
             RibEvent::MlagPorts(_) | RibEvent::MlagApplied { .. } | RibEvent::MlagNews(_) => {}
@@ -1880,6 +2000,7 @@ impl Engine {
         self.down(id, Down::Lost(why));
         if self.peers[id as usize].is_some() {
             let _ = self.ctl.send(Ctl::Stop { peer: id, why: Notification::cease(6, ""), remove: false });
+            self.peer_mut(id).given = None;
             self.start_peer(id);
         }
     }
@@ -1926,9 +2047,22 @@ impl Engine {
 
     // ---- BFD -------------------------------------------------------------
 
+    fn bfd_params(&self, id: PeerId, multihop: bool) -> Option<bfd_api::SessionParams> {
+        let p = self.peer(id);
+        let c = p.conf.bfd.as_ref()?;
+        Some(bfd_api::SessionParams {
+            profile: c.profile.clone(),
+            detect_mult: c.timers.map(|t| t.0),
+            min_rx_ms: c.timers.map(|t| t.1),
+            min_tx_ms: c.timers.map(|t| t.2),
+            min_ttl: multihop.then(|| 255 - p.conf.ebgp_multihop.unwrap_or(254).min(254)).filter(|t| *t > 0),
+            control_plane_independent: c.check_control_plane,
+        })
+    }
+
     fn bfd_register(&mut self, id: PeerId, local: Option<IpAddr>) {
         let p = self.peer(id);
-        let (Some(client), Some(c)) = (&self.bfd, &p.conf.bfd) else { return };
+        let Some(client) = &self.bfd else { return };
         let vrf = self.insts[p.inst].vrf;
         // The neighbour is adjacent if it is on one of our subnets.
         let Some(addr) = p.addr else { return };
@@ -1946,14 +2080,7 @@ impl Engine {
             _ => bfd_api::SessionKey::single_hop(scope::bare(addr), on.map_or(0, |i| i.ifindex), vrf),
         };
         key.local = local;
-        let params = bfd_api::SessionParams {
-            profile: c.profile.clone(),
-            detect_mult: c.timers.map(|t| t.0),
-            min_rx_ms: c.timers.map(|t| t.1),
-            min_tx_ms: c.timers.map(|t| t.2),
-            min_ttl: multihop.then(|| 255 - p.conf.ebgp_multihop.unwrap_or(254).min(254)).filter(|t| *t > 0),
-            control_plane_independent: c.check_control_plane,
-        };
+        let Some(params) = self.bfd_params(id, multihop) else { return };
         // Strict mode starts before the local address is known. That session
         // stays in use.
         let early = bfd_api::SessionKey { local: None, ifindex: 0, ..key };
@@ -1967,11 +2094,18 @@ impl Engine {
         }
     }
 
-    /// The BFD service came, went or was restarted.
+    /// The BFD service came or went, or another process has it, and perhaps we are another one
+    /// ourselves. Then the sessions are still there.
     fn bfd_service(&mut self, client: Option<Box<dyn bfd_api::BfdClient>>) {
-        self.bfd = client;
+        // The old connection ends after the sessions have been registered on this one.
+        let _old = std::mem::replace(&mut self.bfd, client);
+        self.bfd_known.clear();
         let ids: Vec<PeerId> = self.live_peers().map(|p| p.id).collect();
         for id in ids {
+            if let (Some((key, _)), true) = (self.peer(id).bfd, self.bfd.is_some()) {
+                self.bfd_again(id, key);
+                continue;
+            }
             self.peer_mut(id).bfd = None;
             let p = self.peer(id);
             let strict = p.conf.bfd.as_ref().is_some_and(|b| b.strict);
@@ -1982,8 +2116,20 @@ impl Engine {
         }
     }
 
+    /// Go on with a session that BFD has from another connection.
+    fn bfd_again(&mut self, id: PeerId, key: bfd_api::SessionKey) {
+        let Some(c) = &self.bfd else { return };
+        if let Some(params) = self.bfd_params(id, key.multihop) {
+            let _ = c.register(key, params);
+        }
+        if self.peer(id).bfd.is_some_and(|b| b.1) {
+            self.bfd_known.insert(key);
+        }
+    }
+
     fn bfd_release(&mut self, id: PeerId) {
         if let (Some((k, _)), Some(c)) = (self.peer_mut(id).bfd.take(), &self.bfd) {
+            self.bfd_known.remove(&k);
             let _ = c.deregister(&k);
         }
     }
@@ -1992,11 +2138,17 @@ impl Engine {
         let up = ev.state == bfd_api::SessionState::Up;
         dbg_log!(debug::BFD, "bfd: {:?}", ev);
         let ids: Vec<PeerId> = self.live_peers().filter(|p| p.bfd.is_some_and(|b| b.0 == ev.key)).map(|p| p.id).collect();
+        // The first event of a connection only says how it is, but we may know it from another.
+        let was_up = self.bfd_known.remove(&ev.key);
+        if up && !ids.is_empty() {
+            self.bfd_known.insert(ev.key);
+        }
+        let failed = ev.failed() || was_up && ev.state == bfd_api::SessionState::Down;
         for id in ids {
             self.peer_mut(id).bfd = Some((ev.key, up));
             let p = self.peer(id);
             let strict = p.conf.bfd.as_ref().is_some_and(|b| b.strict);
-            if ev.failed() && p.sess.is_some() {
+            if failed && p.sess.is_some() {
                 // During a graceful restart BFD may only have died with the
                 // control plane, unless it runs independently of it.
                 let check = p.conf.bfd.as_ref().is_some_and(|b| b.check_control_plane);
@@ -2292,6 +2444,10 @@ impl Engine {
         if old == 0 || new == 0 {
             x.flags &= !D_INSTALLED;
         }
+        if new != 0 && !inst.conf.suppress_fib_pending {
+            // Nobody waits for it, and if somebody does later, the RIB will not say it again.
+            x.flags |= D_INSTALLED;
+        }
         let Some(p) = tab.t.key(d).prefix(f) else { return };
         let q = rib_api::Prefix::new(p.addr, p.len);
         if debug::on(debug::ZEBRA) && debug::prefix(debug::ZEBRA, &p) {
@@ -2484,6 +2640,7 @@ impl Engine {
         self.evpn_tick();
         self.mib_tick();
         self.rejoin_tick();
+        self.ted_tick();
         let now = Instant::now();
         let ids: Vec<PeerId> = self.live_peers().map(|p| p.id).collect();
         for id in ids {
@@ -2494,14 +2651,20 @@ impl Engine {
                 for f in FAMILIES {
                     if !up && self.llgr_time(id, f).is_some() && self.peer(id).count[f.table() as usize].paths > 0 {
                         self.enter_llgr(id, f);
-                    } else {
-                        self.purge(id, Some(f), |x| x.flags & P_STALE != 0 && x.flags & P_LLGR == 0);
                     }
                 }
+                self.purge(id, None, |x| x.flags & P_STALE != 0 && x.flags & P_LLGR == 0);
                 if self.peer(id).conf.dynamic && !up {
                     self.remove_peer(id);
                     continue;
                 }
+            }
+            // It has connected, but no session has come of it.
+            let p = self.peer_mut(id);
+            let idle = p.conf.dynamic && p.sess.is_none() && p.gr_until.is_none() && matches!(p.stats.state.load(Relaxed), 0 | 2);
+            if std::mem::replace(&mut p.idle, idle) && idle {
+                self.remove_peer(id);
+                continue;
             }
             for f in FAMILIES {
                 if self.peer(id).llgr[f as usize].is_some_and(|t| t <= now) {

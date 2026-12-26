@@ -102,7 +102,7 @@ impl Settings {
             length: None,
             advanced: false,
             access: [None, None],
-            banner: format!("\nHello, this is frr-rust {}.\n\n", env!("CARGO_PKG_VERSION")),
+            banner: format!("\nHello, this is frr-rust {}.\n\n", module_api::version()),
         };
         for l in conf.lines() {
             let w: Vec<&str> = l.split_whitespace().collect();
@@ -403,6 +403,10 @@ fn converse(input: &RefCell<Input>, out: &mut Output, host: Arc<Host>, from: IpA
         match session.local.take() {
             Some(c) if c == "clear" => out.write_all(CLEAR)?,
             c => length = c.and_then(|c| pager::setting(&c)).unwrap_or(length),
+        }
+        if std::mem::take(&mut session.follow) {
+            // This connection may end with it.
+            writeln!(out, "It has begun. `show upgrade` tells how it goes on.")?;
         }
         if let Some(r) = session.reminder(&line) {
             writeln!(out, "{r}")?;

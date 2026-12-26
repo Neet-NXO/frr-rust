@@ -15,7 +15,9 @@ filter = { path = "../filter" }
 module-api = { path = "../module-api" }
 proto-rt = { path = "../proto-rt" }
 rib-api = { path = "../rib-api" }
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 bfd = { path = "../bfd" }
+rmp-serde = "1"
 testnet = { path = "../testnet" }

@@ -6,12 +6,18 @@ use crate::wire::{Message, Way};
 use mlag_api::{Entry, EntryKey, Pair, Role};
 use proto_rt::Rng;
 use rib_api::*;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 mod proof;
 
 const STEP: Duration = Duration::from_millis(10);
+
+thread_local! {
+    /// Every so many steps both processes are replaced.
+    static HANDOVERS: Cell<u32> = const { Cell::new(0) };
+}
 
 #[derive(Clone)]
 struct Router {
@@ -27,6 +33,10 @@ struct Router {
     partner: Mac,
     up: bool,
     age: u64,
+    /// The process has not heard of it yet.
+    applied: Option<MlagSetup>,
+    /// It was replaced in the last step.
+    paused: bool,
     /// Sent, to arrive with the next step.
     line: VecDeque<Message>,
     hosts: BTreeMap<(u16, Mac), MlagPlace>,
@@ -41,11 +51,26 @@ struct Late {
     kernel: [bool; 2],
     line: [bool; 2],
     session: bool,
+    /// This one is replaced. Neither the old process nor the new one hears or does anything,
+    /// except that the old one sends signs of life.
+    replaced: [bool; 2],
+}
+
+/// The process that takes the place of the one with this engine.
+fn successor(e: &Engine, now: Instant) -> Engine {
+    let form = |e: &Engine| rmp_serde::to_vec_named(e).unwrap();
+    let all = form(e);
+    let new: Engine = rmp_serde::from_slice(&all).unwrap();
+    assert!(form(&new) == all, "something is lost");
+    let new = new.takes_over(e.conf.clone(), now);
+    assert_eq!(new.out, []);
+    new
 }
 
 #[derive(Clone)]
 struct Net {
     now: Instant,
+    steps: u32,
     dt: Duration,
     late: Late,
     r: [Router; 2],
@@ -64,7 +89,7 @@ struct Net {
 
 const CONF: &str = "mlag\n peer-link peer\n system-mac 02:00:00:00:00:99\n startup-delay 2\n timers 100 500\nexit\ninterface bond1\n mlag id 1\n";
 
-fn conf(extra: &str) -> Config {
+pub fn conf(extra: &str) -> Config {
     let mut c = Config::default();
     for l in module_api::config::parse(&format!("{CONF}mlag\n{extra}")).iter().filter(|l| !l.line.starts_with("interface")) {
         c.configure(l).unwrap();
@@ -76,7 +101,7 @@ fn router(n: u8, restarted: bool, c: Config, now: Instant, instance: u64) -> Rou
     let mut e = Engine::new(instance, 1000 * instance, restarted, BTreeMap::new(), now);
     e.identity(Some([2, 0, 0, 0, 0, n]), now);
     e.configure(c, now);
-    Router { e, n, alive: true, setup: None, next: None, hushed: false, cable: true, partner: [4; 6], up: false, age: 0, line: VecDeque::new(), hosts: BTreeMap::new(), old: BTreeSet::new(), pim: [None, None], entries: BTreeMap::new() }
+    Router { e, n, alive: true, setup: None, next: None, hushed: false, cable: true, partner: [4; 6], up: false, age: 0, applied: None, paused: false, line: VecDeque::new(), hosts: BTreeMap::new(), old: BTreeSet::new(), pim: [None, None], entries: BTreeMap::new() }
 }
 
 impl Router {
@@ -107,7 +132,7 @@ impl Net {
     fn new(a: &str, b: &str) -> Net {
         let now = Instant::now() + Duration::from_secs(1000);
         let r = [router(1, false, conf(a), now, 11), router(2, false, conf(b), now, 12)];
-        Net { now, dt: STEP, late: Late::default(), r, link: true, backup: true, backups: true, rng: Rng::new(5), loss: 0, twice: 0, given_up: now, contact: false }
+        Net { now, steps: 0, dt: STEP, late: Late::default(), r, link: true, backup: true, backups: true, rng: Rng::new(5), loss: 0, twice: 0, given_up: now, contact: false }
     }
 
     fn act(&mut self, i: usize) {
@@ -151,11 +176,34 @@ impl Net {
         self.r[i].line.extend(more);
     }
 
+    /// A new process takes the place of this one. PIM connects to it.
+    fn replace(&mut self, i: usize) {
+        let now = self.now;
+        let e = &mut self.r[i].e;
+        let here = e.pim_here();
+        let new = successor(e, now);
+        assert!(new.same_for_pim(e));
+        *e = new;
+        for v6 in [false, true].into_iter().filter(|v6| here[*v6 as usize]) {
+            let ours = e.pim[v6 as usize].ours.clone();
+            e.pim_connected(v6, now);
+            ours.into_iter().for_each(|(k, x)| e.pim_entry(v6, k, Some(x)));
+            e.pim_complete(v6, now);
+        }
+        assert!(!e.out.iter().any(|o| !matches!(o, Out::Pair(..) | Out::Entry(..))), "{:?}", e.out);
+        self.act(i);
+    }
+
     /// Everything that happens within one step.
     fn step(&mut self) {
+        self.steps += 1;
+        if HANDOVERS.get() != 0 && self.steps.is_multiple_of(HANDOVERS.get()) {
+            (0..2).filter(|i| self.r[*i].alive).collect::<Vec<_>>().into_iter().for_each(|i| self.replace(i));
+        }
         self.now += self.dt;
         let now = self.now;
         let late = std::mem::take(&mut self.late);
+        self.r.iter_mut().zip(late.replaced).for_each(|(r, p)| r.paused = p);
         // The port goes down if the other end has no power.
         let link = self.link && self.r.iter().all(Router::powered);
         // The kernel does what was asked for in the last step.
@@ -168,18 +216,19 @@ impl Net {
             let hold = r.bond().hold;
             // Not without power.
             r.up = r.cable && !hold && r.powered();
-            if !r.alive {
+            r.applied = done.filter(|s| !s.ask).or(r.applied.take()).filter(|_| r.alive);
+            if !r.alive || late.replaced[i] {
                 continue;
             }
             let p = r.ports(link);
             r.e.ports(MlagPorts { age: r.age, ..p }, now);
-            if let Some(s) = done.filter(|s| !s.ask) {
+            if let Some(s) = r.applied.take() {
                 r.e.applied(s.generation, None, now);
             }
             self.act(i);
         }
         // A session, as soon as the two can reach each other.
-        if self.r.iter().all(|r| r.alive && r.e.session.is_none()) && link && !late.session && self.rng.range(1, 100) > self.loss {
+        if self.r.iter().all(|r| r.alive && r.e.session.is_none()) && link && !late.session && late.replaced == [false; 2] && self.rng.range(1, 100) > self.loss {
             let h = [0, 1].map(|i| self.r[i].e.hello(Way::Session));
             if let [Some(a), Some(b)] = h {
                 let ok = [self.r[0].e.accept(&b, true, now).is_ok(), self.r[1].e.accept(&a, true, now).is_ok()];
@@ -191,7 +240,17 @@ impl Net {
             }
         }
         for i in 0..2 {
-            self.act(i);
+            if late.replaced[i] {
+                if self.r[i].e.session.is_some() {
+                    self.r[i].line.push_back(Message::Alive);
+                }
+            } else {
+                self.act(i);
+            }
+            // What the next process will read.
+            if late.replaced[1 - i] && link {
+                continue;
+            }
             let line = if late.line[i] && link { VecDeque::new() } else { std::mem::take(&mut self.r[i].line) };
             if link && self.r[1 - i].alive {
                 for m in line {
@@ -202,12 +261,12 @@ impl Net {
         }
         // One end has closed the connection.
         for i in 0..2 {
-            if self.r[i].e.session.is_some() && self.r[1 - i].e.session.is_none() && link {
+            if self.r[i].alive && self.r[i].e.session.is_some() && self.r[1 - i].e.session.is_none() && link && !late.replaced[i] {
                 self.r[i].e.closed("closed", now);
                 self.act(i);
             }
         }
-        if self.backup && self.backups {
+        if self.backup && self.backups && late.replaced == [false; 2] {
             for i in 0..2 {
                 if self.r[0].alive && self.r[1].alive {
                     if let Some(h) = self.r[1 - i].e.hello(Way::Backup) {
@@ -217,7 +276,9 @@ impl Net {
             }
         }
         for i in 0..2 {
-            if self.r[i].alive {
+            if late.replaced[i] {
+                self.r[i].e = successor(&self.r[i].e, now);
+            } else if self.r[i].alive {
                 self.r[i].e.tick(now);
                 self.act(i);
             }
@@ -581,6 +642,46 @@ fn hosts_and_entries() {
     assert!(n.r[0].entries.is_empty());
 }
 
+/// Processes are replaced all the time, and nobody notices.
+#[test]
+fn processes_come_and_go() {
+    HANDOVERS.set(1);
+    both_start();
+    bond_goes_down_on_one_side();
+    peer_link_fails();
+    both_start_without_the_link();
+    a_process_starts_again();
+    ends_in_good_order();
+    conflicts();
+    // This is much more to write.
+    HANDOVERS.set(10);
+    hosts_and_entries();
+}
+
+/// One of two that work together, with hosts and PIM.
+pub fn busy(extra: &str) -> (Engine, Instant) {
+    let mut n = Net::new(extra, extra);
+    n.run(3000);
+    let k = ("red".to_string(), "192.0.2.7".parse().unwrap(), "239.1.1.1".parse().unwrap());
+    for i in 0..2 {
+        let (now, e) = (n.now, &mut n.r[i].e);
+        let ip = "192.0.2.7".parse().unwrap();
+        e.news(vec![MlagNews::Host { vlan: 10, mac: [2, 9, 0, 0, 0, i as u8], at: Some((MlagPlace::Bond(1), 3)), failed: false }, MlagNews::Neighbor { vlan: 10, ip, mac: [2, 9, 0, 0, 0, 1], router: false, fresh: true }], now);
+        e.pim_connected(false, now);
+        e.pim_entry(false, k.clone(), Some(Entry { cost: 5, forwarder: i == 0 }));
+        e.pim_complete(false, now);
+    }
+    n.run(100);
+    let now = n.now;
+    for i in 0..2 {
+        n.r[i].e.pim_gone(false, now);
+        n.act(i);
+    }
+    // Something that is still to be said.
+    n.r[0].e.news(vec![MlagNews::Ask { vlan: 10, ip: "192.0.2.8".parse().unwrap() }], now);
+    (n.r[0].e.clone(), now)
+}
+
 /// Whatever happens: hosts get nothing twice, and in the end they are served.
 #[test]
 fn at_random() {
@@ -590,7 +691,11 @@ fn at_random() {
         n.loss = 20;
         n.run(3000);
         for _ in 0..30 {
-            match n.rng.range(0, 7) {
+            match n.rng.range(0, 8) {
+                8 => {
+                    let i = n.rng.range(0, 1) as usize;
+                    n.late.replaced[i] = n.r[i].alive;
+                }
                 0 => n.link = !n.link,
                 1 | 2 => {
                     let i = n.rng.range(0, 1) as usize;

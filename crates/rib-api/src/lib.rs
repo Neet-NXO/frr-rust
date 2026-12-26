@@ -58,7 +58,7 @@ impl VrfId {
 
 /// An IP prefix. Host bits are always zero.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[serde(try_from = "(IpAddr, u8)")]
+#[serde(into = "(IpAddr, u8)", try_from = "(IpAddr, u8)")]
 pub struct Prefix {
     addr: IpAddr,
     len: u8,
@@ -118,7 +118,14 @@ impl Prefix {
     }
 }
 
-// What comes from another process is checked.
+// What comes from another process is checked. It is written in the same form, not as a
+// structure: with the names of its fields it could not be read again.
+
+impl From<Prefix> for (IpAddr, u8) {
+    fn from(p: Prefix) -> (IpAddr, u8) {
+        (p.addr, p.len)
+    }
+}
 
 impl TryFrom<(IpAddr, u8)> for Prefix {
     type Error = &'static str;
@@ -208,14 +215,17 @@ pub enum Proto {
     Table,
     /// Has no routes either.
     Mlag,
+    /// Multicast routing, for either family. They only ask.
+    Pim,
+    Pim6,
 }
 
 impl Proto {
-    pub const ALL: [Proto; 19] = [
+    pub const ALL: [Proto; 21] = [
         Proto::Kernel, Proto::Connected, Proto::Static, Proto::Bgp, Proto::Ospf, Proto::Ospf6,
         Proto::Isis, Proto::OpenFabric, Proto::Rip, Proto::Ripng, Proto::Eigrp, Proto::Babel,
         Proto::Nhrp, Proto::Ldp, Proto::SrTe, Proto::Vrrp, Proto::Bfd, Proto::Table,
-        Proto::Mlag,
+        Proto::Mlag, Proto::Pim, Proto::Pim6,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -238,6 +248,8 @@ impl Proto {
             Proto::Bfd => "bfd",
             Proto::Table => "table",
             Proto::Mlag => "mlag",
+            Proto::Pim => "pim",
+            Proto::Pim6 => "pim6",
         }
     }
 }
@@ -834,6 +846,8 @@ pub enum RibEvent {
     MlagNews(Vec<MlagNews>),
     /// The RIB has ended or cannot be reached any more. Always the last event.
     Closed,
+    /// Answer to [`RibClient::sync`].
+    Synced(u64),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -877,11 +891,24 @@ impl std::error::Error for RibClosed {}
 /// Something that gives access to the RIB.
 pub trait RibService: Send + Sync {
     fn connect(&self, proto: Proto, sink: EventSink) -> Result<Box<dyn RibClient>, RibClosed>;
+    /// It is about to be served to other processes. Returns the connections that the RIB has
+    /// taken over from a process before this one, which are served first.
+    fn served(&self, _by: ipc::Front) -> Vec<ipc::Connection> {
+        vec![]
+    }
+    /// Go on with a client that has been taken over: [`RibClient::number`].
+    fn attach(&self, _number: u64, _proto: Proto, _sink: EventSink) -> Result<Box<dyn RibClient>, RibClosed> {
+        Err(RibClosed)
+    }
 }
 
 /// A protocol's connection to the RIB. Calls are applied in order.
 /// Dropping it withdraws the protocol's routes.
 pub trait RibClient: Send + Sync {
+    /// How the RIB calls it.
+    fn number(&self) -> Option<u64> {
+        None
+    }
     /// Blocks while the RIB's input queue is full.
     fn submit(&self, batch: RouteBatch) -> Result<(), RibClosed>;
     /// Replaces the previous subscription.
@@ -947,6 +974,21 @@ pub trait RibClient: Send + Sync {
     /// then the RIB keeps what an earlier run of the whole program has left in the kernel,
     /// for at most `limit` after its start; `None`: as long as it does for the others.
     fn will_sweep(&self, _limit: Option<std::time::Duration>) -> Result<(), RibClosed> {
+        Ok(())
+    }
+
+    /// Answered with [`RibEvent::Synced`] and the same number, after all that has been asked for
+    /// before is done and what there was to say about it has been said: for example every
+    /// interface after `subscribe`.
+    fn sync(&self, _n: u64) -> Result<(), RibClosed> {
+        Ok(())
+    }
+
+    /// This client goes on with the work of another one of the same protocol, which ends
+    /// ([`module_api::handover`](../module_api/handover/index.html)). All that the protocol has
+    /// installed stays. What this one has not submitted again by its `sweep`, or after `limit`,
+    /// is withdrawn. Not needed by one that knows exactly what there is.
+    fn renew(&self, _limit: std::time::Duration) -> Result<(), RibClosed> {
         Ok(())
     }
 

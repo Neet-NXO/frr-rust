@@ -273,7 +273,7 @@ fn rpki_state_for_internal_neighbours() {
     let mut n = net(&[11, 2], " address-family ipv4 unicast\n  neighbor 10.0.0.2 send-community extended rpki\nrpki\n rpki cache tcp a 323 preference 1\n");
     n.send(11, P, "");
     assert!(!n.adv(2, P).contains("ecomm"));
-    let rpki = |add| Event::Rpki(crate::rpki::Update { vrf: None, run: 1, server: 0, what: crate::rpki::What::Data { reset: true, add, del: vec![] } });
+    let rpki = |add| Event::Rpki(crate::rpki::Update { vrf: None, run: 1, server: 0, what: crate::rpki::What::Data { reset: true, add, del: vec![], until: None } });
     let vrp = |asn| crate::rpki::Vrp { prefix: P.parse().unwrap(), max_len: 16, asn };
     n.e.handle(rpki(vec![vrp(65011)]));
     n.run();
@@ -300,7 +300,7 @@ vrf red
     let mut n = net(&[11], RPKI);
     let vrp = |p: &str, asn| crate::rpki::Vrp { prefix: p.parse().unwrap(), max_len: 24, asn };
     let red = Some("red".to_string());
-    let up = |vrf: &Option<String>, run, server, add| Event::Rpki(Update { vrf: vrf.clone(), run, server, what: What::Data { reset: true, add, del: vec![] } });
+    let up = |vrf: &Option<String>, run, server, add| Event::Rpki(Update { vrf: vrf.clone(), run, server, what: What::Data { reset: true, add, del: vec![], until: None } });
     assert_eq!(n.cmd("show rpki prefix-table"), "No connection to RPKI cache server.\n");
     n.e.handle(up(&None, 1, 0, vec![vrp("10.0.0.0/8", 1), vrp("2001:db8::/20", 2)]));
     n.e.handle(up(&red, 2, 0, vec![vrp("10.2.0.0/16", 3)]));

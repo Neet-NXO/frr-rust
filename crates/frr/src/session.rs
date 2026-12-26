@@ -12,6 +12,7 @@ use crate::plain::{self, Plain};
 use crate::saving::Change;
 use crate::search::Filter;
 use crate::tree::{self, Tree};
+use crate::upgrade;
 use crate::values::Values;
 use module_api::*;
 use std::io::{self, Write};
@@ -77,6 +78,11 @@ pub const OURS: &[Command] = {
         Command::exec("commit [<cancel|confirmed [(1-65535)]>]", "Keep the configuration of the last `commit confirmed`, take it back at once, or wait that many minutes from now"),
         Command::exec("show configuration <running|archive>", "Configuration, or the archived ones"),
         Command::exec("show configuration compare (1-4294967295)", "Changes since an archived configuration"),
+        Command::exec("show upgrade", "The last upgrade of the program, and the version that each process was started by"),
+        Command::exec("upgrade [check]", "Get the newest release, and go over to it without interrupting the protocols; `check`: only say what there is and what would be done"),
+        Command::exec("upgrade version WORD", "Get this release, which can be an older one too, and go over to it"),
+        Command::exec("upgrade installed [<all|check>]", "Go over to the program that is installed now; `check`: only say what would be done; `all`: replace processes too whose code has not changed"),
+        Command::exec("upgrade follow (0-65535)", "What has happened after so many steps, for programs"),
         Command::exec("module restart NAME", "Restart one protocol"),
         Command::exec("terminal no monitor [DAEMON]", "Show no log messages here"),
         Command::config(Top, "commit [<confirmed [(1-65535)]|check|cancel>]", "Apply the collected changes; with `confirmed`, take them back after that many minutes (10) unless `commit` follows; with `check`, only try them out where they have no effect; `cancel`: take back at once what is not confirmed"),
@@ -228,6 +234,8 @@ pub struct Session {
     pub closed: bool,
     /// Somebody sits at a terminal.
     pub interactive: bool,
+    /// The last command has begun something that goes on: [`crate::server::FOLLOW`].
+    pub follow: bool,
     /// Has come through the socket, so may do everything without another password.
     pub trusted: bool,
     /// Only one module is asked for, `vtysh -d`.
@@ -283,7 +291,7 @@ static SESSIONS: AtomicU64 = AtomicU64::new(1);
 
 impl Session {
     pub fn new(host: Arc<Host>) -> Session {
-        Session { host, mode: Mode::Exec, cursor: Cursor::default(), candidate: vec![], held: vec![], began: None, id: SESSIONS.fetch_add(1, Ordering::Relaxed), name: "somebody".into(), level: Level::Enabled, closed: false, interactive: false, trusted: false, only: None, local: None, warning: false, notices: None }
+        Session { host, mode: Mode::Exec, cursor: Cursor::default(), candidate: vec![], held: vec![], began: None, id: SESSIONS.fetch_add(1, Ordering::Relaxed), name: "somebody".into(), level: Level::Enabled, closed: false, interactive: false, trusted: false, only: None, local: None, warning: false, follow: false, notices: None }
     }
 
     fn section(&self) -> Section {
@@ -985,8 +993,19 @@ impl Session {
                 drop(c);
                 h.restart_module(m)?;
             }
-            ["show", "version", "json"] => writeln!(out, "{{\n  \"version\": \"{}\",\n  \"name\": \"frr-rust\",\n  \"frrVersion\": \"10.7.1\"\n}}", env!("CARGO_PKG_VERSION"))?,
-            ["show", "version"] => writeln!(out, "frr-rust {} (feature reference: FRR 10.7.1)\n{}", env!("CARGO_PKG_VERSION"), capabilities::overview())?,
+            ["show", "version", "json"] => writeln!(out, "{{\n  \"version\": \"{}\",\n  \"name\": \"frr-rust\",\n  \"frrVersion\": \"10.7.1\"\n}}", module_api::version())?,
+            ["show", "version"] => writeln!(out, "{}\n{}", module_api::about(), capabilities::overview())?,
+            ["show", "upgrade"] => upgrade::command::show(h.run_dir()?, out)?,
+            ["upgrade", "follow", n] => match upgrade::command::steps(h.run_dir()?, n.parse().map_err(|_| "bad number")?, out)? {
+                Some(r) => r?,
+                None => self.follow = true,
+            },
+            ["upgrade", ref how @ ..] => {
+                // The next management process begins with what is saved.
+                h.save(&h.committing());
+                upgrade::command::from_vtysh(h.run_dir()?, how)?;
+                self.follow = true;
+            }
             ["show", "modules"] => {
                 writeln!(out, "{:<12}{:<12}{:>8}{:>12}{:>10}  Last failure", "Module", "State", "Process", "Uptime", "Restarts")?;
                 let own = std::process::id() as i32;

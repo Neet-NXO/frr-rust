@@ -15,6 +15,14 @@ impl Server {
 
     /// Bring the RIB in line with configuration, filters and names of interfaces.
     pub(super) fn sync_maps(&mut self) {
+        self.rib.set_maps(self.route_maps());
+        let vrfs = self.net.links.values().filter(|l| l.is_vrf()).map(|l| (l.index, l.name.clone())).chain([(0, "default".to_string())]);
+        let none = vrfs.flat_map(|(i, n)| [false, true].map(|v6| (i, n.clone(), v6))).filter(|(_, n, v6)| !self.conf.resolves_via_default(n, *v6)).map(|(i, _, v6)| (i, v6)).collect();
+        self.rib.set_no_default(none);
+    }
+
+    /// Those between protocols and kernel, as the RIB wants them.
+    pub(super) fn route_maps(&self) -> rib::Maps {
         let mut m = rib::Maps::default();
         for ((vrf, v6), by) in &self.conf.proto_maps {
             let Some(v) = self.vrf_named(vrf) else { continue };
@@ -24,10 +32,7 @@ impl Server {
             m.filters = self.routing.clone();
             m.ifnames = self.net.links.values().map(|l| (l.index, l.name.clone())).collect();
         }
-        self.rib.set_maps(m);
-        let vrfs = self.net.links.values().filter(|l| l.is_vrf()).map(|l| (l.index, l.name.clone())).chain([(0, "default".to_string())]);
-        let none = vrfs.flat_map(|(i, n)| [false, true].map(|v6| (i, n.clone(), v6))).filter(|(_, n, v6)| !self.conf.resolves_via_default(n, *v6)).map(|(i, _, v6)| (i, v6)).collect();
-        self.rib.set_no_default(none);
+        m
     }
 
     /// Clients whose next hops go through a route map may have to hear something else now.

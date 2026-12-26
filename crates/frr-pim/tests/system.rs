@@ -12,7 +12,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use module_api::Subscription;
 use testnet::{available, eventually, has_ipv6, have, link, Frr, Host, Ns};
+
+mod handover;
 
 fn ready() -> bool {
     available() && have("multicast routing", Path::new("/proc/net/ip_mr_vif").exists()) && has_ipv6()
@@ -104,6 +107,10 @@ const PORT: u16 = 5000;
 
 /// Send to a group, ten packets a second.
 fn sender(ns: &Ns, ifname: &str, src: &str, group: &str) -> Task {
+    stream(ns, ifname, src, group, Duration::from_millis(100))
+}
+/// The packets have numbers.
+fn stream(ns: &Ns, ifname: &str, src: &str, group: &str, every: Duration) -> Task {
     let i = ns.ifindex(ifname);
     let (src, group): (IpAddr, IpAddr) = (src.parse().unwrap(), group.parse().unwrap());
     let cell = Arc::new(Mutex::new(None::<UdpSocket>));
@@ -121,17 +128,26 @@ fn sender(ns: &Ns, ifname: &str, src: &str, group: &str) -> Task {
         }
         s
     };
+    let mut next = std::time::Instant::now();
     let f = move |n: &AtomicU64| {
-        if c2.lock().unwrap().as_ref().unwrap().send_to(&n.load(Ordering::Relaxed).to_be_bytes(), (group, PORT)).is_ok() {
-            n.fetch_add(1, Ordering::Relaxed);
+        // On average as many as asked for, however long a sleep takes.
+        while next <= std::time::Instant::now() {
+            if c2.lock().unwrap().as_ref().unwrap().send_to(&n.load(Ordering::Relaxed).to_be_bytes(), (group, PORT)).is_ok() {
+                n.fetch_add(1, Ordering::Relaxed);
+            }
+            next += every;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(every);
     };
     task(ns, f, setup, cell)
 }
 
 /// Join a group, from one source if given, and count what comes.
 fn receiver(ns: &Ns, ifname: &str, group: &str, source: Option<&str>) -> Task {
+    listener(ns, ifname, group, source, |_| ())
+}
+/// The same, and tell the number of each packet.
+fn listener(ns: &Ns, ifname: &str, group: &str, source: Option<&str>, mut got: impl FnMut(u64) + Send + 'static) -> Task {
     let i = ns.ifindex(ifname);
     let group: IpAddr = group.parse().unwrap();
     let source: Option<IpAddr> = source.map(|s| s.parse().unwrap());
@@ -140,6 +156,7 @@ fn receiver(ns: &Ns, ifname: &str, group: &str, source: Option<&str>) -> Task {
     let setup = move || {
         let s = UdpSocket::bind((group, PORT)).unwrap();
         s.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        sys::setopt(&s, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, &(4i32 << 20)).unwrap();
         frr_pim::kernel::join(s.as_raw_fd(), i, group, source).unwrap();
         s
     };
@@ -147,6 +164,7 @@ fn receiver(ns: &Ns, ifname: &str, group: &str, source: Option<&str>) -> Task {
         let mut b = [0; 100];
         if c2.lock().unwrap().as_ref().unwrap().recv_from(&mut b).is_ok() {
             n.fetch_add(1, Ordering::Relaxed);
+            got(u64::from_be_bytes(b[..8].try_into().unwrap()));
         }
     };
     task(ns, f, setup, cell)
@@ -344,28 +362,33 @@ fn msdp_with_frr() {
     }
 }
 
+fn vrf_ready(v6: bool) -> bool {
+    use module_api::kernel::Feature::{VrfMulticast, VrfMulticast6};
+    ready() && testnet::have("VRFs", testnet::sh("ip link add frrtprobe type vrf table 77 && ip link del frrtprobe").is_ok())
+        && testnet::can(if v6 { VrfMulticast6 } else { VrfMulticast })
+}
 /// The router in the middle has its interfaces in a VRF.
+fn line_with_vrf() -> Line {
+    let l = line();
+    l.ns[1].sh("ip link add red type vrf table 10; ip link set red up; sysctl -qw net.ipv6.conf.all.keep_addr_on_down=1; ip addr add 10.255.0.2/32 dev red; ip addr add 2001:db8:ff::2/128 dev red nodad; ip addr del 10.255.0.2/32 dev lo; ip addr del 2001:db8:ff::2/128 dev lo; ip link set e0 master red; ip link set e1 master red");
+    for (d, v) in [("10.0.1.0/24", "10.0.12.1"), ("10.0.3.0/24", "10.0.23.3"), ("2001:db8:1::/64", "2001:db8:12::1"), ("2001:db8:3::/64", "2001:db8:23::3")] {
+        l.ns[1].sh(&format!("ip route replace {d} via {v} table 10"));
+    }
+    l
+}
+fn vrf_conf(v6: bool, i: usize) -> String {
+    let (p, conf) = (if v6 { "pim6" } else { "pim" }, sm_conf(v6));
+    if i == 1 { conf.replace("interface lo", "interface red").replace(&format!("router {p}"), &format!("router {p} vrf red")) } else { conf }
+}
+
 #[test]
 fn vrf() {
-    if !testnet::have("VRFs", testnet::sh("ip link add frrtprobe type vrf table 77 && ip link del frrtprobe").is_ok()) {
-        return;
-    }
-    use module_api::kernel::Feature::{VrfMulticast, VrfMulticast6};
     for v6 in [false, true] {
-        if !ready() {
-            return;
-        }
-        if !testnet::can(if v6 { VrfMulticast6 } else { VrfMulticast }) {
+        if !vrf_ready(v6) {
             continue;
         }
-        let l = line();
-        l.ns[1].sh("ip link add red type vrf table 10; ip link set red up; sysctl -qw net.ipv6.conf.all.keep_addr_on_down=1; ip addr add 10.255.0.2/32 dev red; ip addr add 2001:db8:ff::2/128 dev red nodad; ip addr del 10.255.0.2/32 dev lo; ip addr del 2001:db8:ff::2/128 dev lo; ip link set e0 master red; ip link set e1 master red");
-        for (d, v) in [("10.0.1.0/24", "10.0.12.1"), ("10.0.3.0/24", "10.0.23.3"), ("2001:db8:1::/64", "2001:db8:12::1"), ("2001:db8:3::/64", "2001:db8:23::3")] {
-            l.ns[1].sh(&format!("ip route replace {d} via {v} table 10"));
-        }
-        let (p, conf) = (if v6 { "pim6" } else { "pim" }, sm_conf(v6));
-        let middle = conf.replace("interface lo", "interface red").replace(&format!("router {p}"), &format!("router {p} vrf red"));
-        let r: Vec<Router> = (0..3).map(|i| Router::start(O, &l.ns[i], if i == 1 { &middle } else { &conf })).collect();
+        let l = line_with_vrf();
+        let r: Vec<Router> = (0..3).map(|i| Router::start(O, &l.ns[i], &vrf_conf(v6, i))).collect();
         let (src, g) = if v6 { ("2001:db8:1::2", "ff0e::1234") } else { ("10.0.1.2", "239.1.1.1") };
         let _snd = sender(&l.s, "eth0", src, g);
         let rcv = receiver(&l.h, "eth0", g, None);
@@ -414,6 +437,22 @@ fn small_things() {
     assert!(!s.contains("STATIC"), "{s}");
 }
 
+/// A router that asks for members is one itself, and nobody else is there.
+#[test]
+fn own_membership() {
+    if !ready() {
+        return;
+    }
+    let l = line();
+    let fast = |ip: &str, gm: &str, g: &str| format!(" {ip} {gm} query-interval 3\n {ip} {gm} query-max-response-time 10\n {ip} {gm} join-group {g}\n");
+    let r = Router::start(O, &l.ns[0], &format!("{}{}interface e0\n{}{}exit\n", if_conf(false, ""), if_conf(true, ""), fast("ip", "igmp", "239.7.7.7"), fast("ipv6", "mld", "ff15::7")));
+    let there = || r.show("show ip igmp groups").contains("239.7.7.7") && r.show("show ipv6 mld joins").contains("ff15::7");
+    eventually("the router is a member", 10, there);
+    // Longer than a member that does not answer is remembered.
+    std::thread::sleep(Duration::from_secs(20));
+    assert!(there(), "{}{}", r.show("show ip igmp groups"), r.show("show ipv6 mld joins"));
+}
+
 /// `ip import-table N mrib`: the way to an RP is another one for multicast.
 #[test]
 fn multicast_routes_from_a_table() {
@@ -428,6 +467,10 @@ fn multicast_routes_from_a_table() {
     r.conf("ip import-table 100 mrib\n");
     eventually("for multicast", 20, || way("MRIB").contains("10.0.23.3"));
     assert!(way("URIB").contains("10.0.12.1"));
+    // A new process asks for these as well.
+    let Router::Ours(h) = &r else { unreachable!() };
+    h.replace(&frr_pim::PIM);
+    assert!(way("MRIB").contains("10.0.23.3") && way("URIB").contains("10.0.12.1"));
     l.ns[1].sh("ip route del 10.255.0.0/24 table 100");
     eventually("no longer", 20, || way("MRIB").is_empty());
 }
@@ -540,7 +583,6 @@ impl mlag_api::Client for Side {
     }
 }
 
-/// Two routers with the same links to hosts and to the source.
 #[test]
 fn mlag_pair() {
     pair_of_routers(false);
@@ -550,30 +592,52 @@ fn mlag_pair_ipv6() {
     pair_of_routers(true);
 }
 
+/// Two routers with the same links to hosts and to the source.
+struct Pairs {
+    s: Ns,
+    h: Ns,
+    src: String,
+    ip: &'static str,
+    r: [Host; 2],
+    /// The service of each.
+    keep: Vec<Subscription>,
+    between: Arc<Mutex<Between>>,
+    _ns: [Ns; 4],
+}
+impl Pairs {
+    fn new(v6: bool) -> Pairs {
+        let net = |l: u8, h: u8| if v6 { format!("2001:db8:{l}::{h}") } else { format!("10.0.{l}.{h}") };
+        let len = if v6 { 64 } else { 24 };
+        let on = |l, h| format!("{}/{len}", net(l, h));
+        let (s, h, a, b) = (Ns::new("s"), Ns::new("h"), Ns::new("a"), Ns::new("b"));
+        let up = switch("w1", &[(&s, "eth0", &on(1, 9)), (&a, "e0", &on(1, 1)), (&b, "e0", &on(1, 2))]);
+        let down = switch("w2", &[(&h, "eth0", &on(3, 9)), (&a, "e1", &on(3, 1)), (&b, "e1", &on(3, 2))]);
+        let ip = if v6 { "ipv6" } else { "ip" };
+        let conf = format!("{}interface e1\n {ip} pim active-active\nexit\n", if_conf(v6, "").replace(&format!(" {ip} pim \n"), &format!(" {ip} pim\n")));
+        let r = [&a, &b].map(|n| Host::start(n, &[&frr_pim::PIM, &frr_pim::PIM6], ""));
+        let mut p = Pairs { s, h, src: net(1, 9), ip, r, keep: vec![], between: Arc::default(), _ns: [a, b, up, down] };
+        p.keep = vec![p.serve(0), p.serve(1)];
+        p.r.iter().for_each(|r| r.conf(&conf));
+        eventually("the first knows", 20, || p.summary(0).contains("MLAG role: PRIMARY"));
+        eventually("the second knows", 20, || p.summary(1).contains("MLAG role: SECONDARY"));
+        p
+    }
+    fn serve(&self, i: usize) -> Subscription {
+        self.r[i].services.provide::<dyn mlag_api::Mlag>(Arc::new(Side(self.between.clone(), i)))
+    }
+    fn summary(&self, i: usize) -> String {
+        self.r[i].show(&format!("show {} pim mlag summary", self.ip))
+    }
+}
+
 fn pair_of_routers(v6: bool) {
     if !ready() {
         return;
     }
-    let net = |l: u8, h: u8| if v6 { format!("2001:db8:{l}::{h}") } else { format!("10.0.{l}.{h}") };
-    let len = if v6 { 64 } else { 24 };
-    let on = |l, h| format!("{}/{len}", net(l, h));
-    let (s, h, a, b) = (Ns::new("s"), Ns::new("h"), Ns::new("a"), Ns::new("b"));
-    let _up = switch("w1", &[(&s, "eth0", &on(1, 9)), (&a, "e0", &on(1, 1)), (&b, "e0", &on(1, 2))]);
-    let _down = switch("w2", &[(&h, "eth0", &on(3, 9)), (&a, "e1", &on(3, 1)), (&b, "e1", &on(3, 2))]);
-    let (ip, g) = if v6 { ("ipv6", "ff3e::1") } else { ("ip", "232.1.1.1") };
-    let conf = format!("{}interface e1\n {ip} pim active-active\nexit\n", if_conf(v6, "").replace(&format!(" {ip} pim \n"), &format!(" {ip} pim\n")));
-    let between = Arc::new(Mutex::new(Between::default()));
-    let start = |n: &Ns, i| {
-        let r = Host::start(n, &[&frr_pim::PIM, &frr_pim::PIM6], "");
-        let keep = r.services.provide::<dyn mlag_api::Mlag>(Arc::new(Side(between.clone(), i)));
-        r.conf(&conf);
-        (Router::Ours(r), keep)
-    };
-    let ((ra, ka), (rb, kb)) = (start(&a, 0), start(&b, 1));
+    let Pairs { s, h, src, ip, r, keep, _ns, .. } = Pairs::new(v6);
+    let g = if v6 { "ff3e::1" } else { "232.1.1.1" };
+    let [ra, rb] = r.map(Router::Ours);
     let summary = |r: &Router| r.show(&format!("show {ip} pim mlag summary"));
-    eventually("the first knows", 20, || summary(&ra).contains("MLAG role: PRIMARY"));
-    eventually("the second knows", 20, || summary(&rb).contains("MLAG role: SECONDARY"));
-    let src = net(1, 9);
     let snd = sender(&s, "eth0", &src, g);
     let rcv = receiver(&h, "eth0", g, Some(&src));
     let all = [&ra, &rb];
@@ -591,7 +655,7 @@ fn pair_of_routers(v6: bool) {
     let decided = || upstream(&ra).contains("\"df\":true") && upstream(&ra).contains("\"peer\"") && upstream(&rb).contains("\"df\":false");
     assert!(decided(), "{}{}", upstream(&ra), upstream(&rb));
     // The service ends. For a while nothing changes, then the designated router forwards.
-    drop((ka, kb));
+    drop(keep);
     eventually("no connection", 10, || [&ra, &rb].iter().all(|r| summary(r).contains("daemon connection: down")));
     assert!(decided());
     once("for some time after");

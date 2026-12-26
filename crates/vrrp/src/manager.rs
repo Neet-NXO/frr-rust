@@ -2,7 +2,9 @@
 
 use crate::config::Config;
 use crate::engine::{Engine, Out};
+use crate::handover::{read, write};
 use crate::packet::{GROUP4, GROUP6, PROTO, TTL};
+use module_api::handover::{In, Out as ToNext};
 use module_api::{debug, warn, CmdError, Command, ConfigLine, Context, Section, Stop};
 use proto_rt::cli::{num, show, strip};
 use proto_rt::sock::strip_ipv4;
@@ -15,6 +17,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const BURST: usize = 256;
+/// Not one of those that the event loop uses.
+const SYNC: u64 = 1 << 32;
 const DEBUGS: [&str; 7] = ["protocol", "autoconfigure", "packets", "sockets", "ndisc", "arp", "zebra"];
 
 pub struct Manager {
@@ -24,6 +28,9 @@ pub struct Manager {
     rib: Arc<dyn RibClient>,
     /// IPv4 and IPv6; opened when needed.
     socks: [Option<Sock>; 2],
+    /// Another process works still, whose place this one will take, or may have known more of
+    /// the interfaces than this one does so far.
+    waits: bool,
     debug: BTreeSet<String>,
     dirty: Option<Instant>,
 }
@@ -159,12 +166,17 @@ impl Protocol for Manager {
             ifaces: Ifaces::default(),
             rib,
             socks: [None, None],
+            waits: ctx.takes_over(),
             debug: BTreeSet::new(),
             dirty: None,
         })
     }
 
     fn rib(&mut self, ev: RibEvent, now: Instant) {
+        if let RibEvent::Synced(SYNC) = ev {
+            self.waits = false;
+            return self.apply(now);
+        }
         self.ifaces.update(&ev);
         self.dirty = self.dirty.or(Some(now));
     }
@@ -202,11 +214,11 @@ impl Protocol for Manager {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        self.engine.deadline().into_iter().chain(self.dirty).min()
+        self.engine.deadline().into_iter().chain(self.dirty.filter(|_| !self.waits)).min()
     }
 
     fn tick(&mut self, now: Instant) {
-        if self.dirty.take().is_some() {
+        if !self.waits && self.dirty.take().is_some() {
             self.engine.refresh(&self.conf, &self.ifaces, now);
         }
         self.engine.tick(now);
@@ -231,6 +243,9 @@ impl Protocol for Manager {
     }
 
     fn apply(&mut self, now: Instant) {
+        if self.waits {
+            return;
+        }
         self.engine.debug = Arc::new(self.debug.clone());
         self.engine.refresh(&self.conf, &self.ifaces, now);
         self.act(now);
@@ -273,5 +288,37 @@ impl Protocol for Manager {
         let _ = why;
         self.engine.stop(now);
         self.act(now);
+    }
+
+    const HANDOVER: u32 = 1;
+
+    fn rib_client(&self) -> Option<&dyn RibClient> {
+        Some(&*self.rib)
+    }
+
+    fn export(&mut self, to: &mut ToNext, _now: Instant) -> Result<(), String> {
+        write(to, &self.engine, &self.socks).map_err(|e| e.to_string())
+    }
+
+    fn overlap(&mut self, now: Instant) {
+        self.engine.overlap(now);
+        self.act(now);
+    }
+
+    fn overlap_deadline(&self) -> Option<Instant> {
+        self.engine.overlap_deadline()
+    }
+
+    fn adopt(&mut self, from: &mut In, _now: Instant) -> Result<(), String> {
+        read(from, &mut self.engine, &mut self.socks).map_err(|e| e.to_string())?;
+        self.engine.see(&self.ifaces);
+        Ok(())
+    }
+
+    fn go(&mut self, now: Instant) {
+        if self.rib.sync(SYNC).is_err() {
+            self.waits = false;
+            self.apply(now);
+        }
     }
 }

@@ -35,6 +35,17 @@ impl Blob {
     }
 }
 
+impl serde::Serialize for Blob {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(self)
+    }
+}
+impl<'a> serde::Deserialize<'a> for Blob {
+    fn deserialize<D: serde::Deserializer<'a>>(d: D) -> Result<Blob, D::Error> {
+        Ok(Blob::new(&module_api::handover::bytes::deserialize(d)?))
+    }
+}
+
 impl Deref for Blob {
     type Target = [u8];
     #[inline]

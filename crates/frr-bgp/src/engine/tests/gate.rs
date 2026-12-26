@@ -73,12 +73,12 @@ fn nothing_goes_out_before_the_rules_are_complete() {
 
 #[test]
 fn a_neighbour_that_does_not_answer() {
-    let (mut n, m) = fresh(&[2, 11, 12], &(" bgp graceful-restart restart-time 1\n".to_string() + AF));
+    let (mut n, m) = fresh(&[2, 11, 12], &(" bgp graceful-restart restart-time 3\n".to_string() + AF));
     n.up(12);
     n.send(12, "10.1.0.0/16", "");
     nh(&mut n, 0, 12, true, true, 0);
     assert_eq!(order(&m), [""; 0]);
-    std::thread::sleep(Duration::from_secs(1));
+    std::thread::sleep(Duration::from_secs(3));
     n.e.tick();
     n.run();
     assert_eq!(order(&m), ["complete", "+10.1.0.0/16"]);

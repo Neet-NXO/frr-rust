@@ -16,6 +16,7 @@ use crate::nl::{self, MsgBuf};
 use crate::table::{FastMap, PrefixTable};
 use filter::Filters;
 use rib_api::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -23,6 +24,7 @@ use std::net::IpAddr;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+pub mod handover;
 mod source;
 pub use source::{SourceRoute, SOURCES};
 
@@ -59,7 +61,7 @@ pub fn rtprot(p: Proto) -> u8 {
         Proto::Ldp => 193,
         Proto::SrTe => 198,
         // Without routes.
-        Proto::Table | Proto::Vrrp | Proto::Bfd | Proto::Mlag => RTPROT_ZEBRA,
+        Proto::Table | Proto::Vrrp | Proto::Bfd | Proto::Mlag | Proto::Pim | Proto::Pim6 => RTPROT_ZEBRA,
     }
 }
 /// Next hop objects and helper routes of our own.
@@ -116,7 +118,8 @@ impl<T> std::ops::IndexMut<u32> for Slab<T> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 struct PathKey {
     group: u32,
     metric: u32,
@@ -181,7 +184,7 @@ struct GroupKey {
 }
 
 /// A group whose flows stay with their next hops when others come or go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Resilient {
     pub buckets: u16,
     /// Seconds without packets after which a bucket may move.
@@ -249,7 +252,8 @@ impl Group {
 }
 
 /// A resolved next hop, as the kernel wants it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 struct Rnh {
     v6: bool,
     gw: Option<IpAddr>,
@@ -283,7 +287,8 @@ fn without_implicit_null(e: Encap) -> Encap {
 }
 
 /// The MAC addresses that go with a next hop behind a VXLAN tunnel.
-#[derive(Clone, Copy, PartialEq, Eq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Overlay {
     l3: L3Vni,
     vtep: IpAddr,
@@ -306,7 +311,8 @@ fn concerns_others(p: &Prefix) -> bool {
 }
 
 /// What to do with an incoming label.
-#[derive(Clone, Copy, PartialEq, Eq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Lfe {
     Pop(u32),
     Forward(u32),
@@ -385,7 +391,8 @@ impl Queue<'_> {
 }
 
 /// How the network looks, as far as next hops are concerned.
-#[derive(Default, PartialEq, Eq)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Topology {
     /// Interfaces that are up and have carrier.
     pub usable: HashSet<u32>,
@@ -396,7 +403,7 @@ pub struct Topology {
     pub l3vnis: HashMap<u32, L3Vni>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct L3Vni {
     pub vrf: u32,
     pub svi: u32,
@@ -440,6 +447,10 @@ struct Core {
     sealed: VecDeque<Batch>,
     redist_mask: u32,
     redist: Vec<(VrfId, RedistributedRoute)>,
+    /// Protocols that want to hear which of their routes are installed.
+    report_mask: u32,
+    /// Routes that they have set again, and that did not have to be written.
+    there: Vec<Key>,
     /// The current connection of each protocol.
     generation: [bool; Proto::ALL.len()],
     fecs: FastMap<Prefix, Rc<Vec<FecLabel>>>,
@@ -659,6 +670,9 @@ impl Core {
         let mut slot = self.replace(slot, proto, sub, new);
         let after = self.best(slot, Group::active);
         self.changed(vrf, *p, &mut slot, before, after, q);
+        if new.is_some() && self.report_mask & 1 << proto as u32 != 0 && slot & FLAGS == INSTALLED && after.is_some_and(|a| a.proto == proto) {
+            self.there.push(Key::Route { vrf, prefix: *p, installed: Some(proto) });
+        }
         *val = (slot & (ID | QUEUED | INSTALLED) != NONE).then_some(slot);
     }
 
@@ -1307,6 +1321,8 @@ impl Rib {
                 sealed: VecDeque::new(),
                 redist_mask: 0,
                 redist: vec![],
+                report_mask: 0,
+                there: vec![],
                 generation: Default::default(),
                 fecs: Default::default(),
                 policies: HashMap::new(),
@@ -2394,6 +2410,15 @@ impl Rib {
 
     pub fn set_redistribution(&mut self, protos: impl Iterator<Item = Proto>) {
         self.core.redist_mask = protos.fold(0, |m, p| m | 1 << p as u32);
+    }
+
+    pub fn set_reports(&mut self, protos: impl Iterator<Item = Proto>) {
+        self.core.report_mask = protos.fold(0, |m, p| m | 1 << p as u32);
+    }
+
+    /// What is as it should be already, see `Core::there`.
+    pub fn take_there(&mut self) -> Vec<Key> {
+        std::mem::take(&mut self.core.there)
     }
 
     pub fn take_redistributed(&mut self) -> Vec<(VrfId, RedistributedRoute)> {

@@ -9,10 +9,12 @@ use crate::pw::Pws;
 use crate::remote::Remote;
 use filter::Filters;
 use ldp_api::{RemoteLabels, Tunnel};
+use module_api::handover::{bytes, maybe_time, time};
 use module_api::{debug, info, warn};
 use proto_rt::ifaces::{ipv4_of, ipv6_of, is_link_local, link_local_of};
 use proto_rt::{Ifaces, Timers};
 use rib_api::{FecLabel, InterfaceInfo, LabelAction, Prefix, VrfId};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
@@ -31,7 +33,7 @@ pub type Conn = u64;
 pub type Id = Ipv4Addr;
 
 /// What a hello adjacency depends on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Source {
     Link { ifindex: u32, v6: bool, src: IpAddr },
     Target(IpAddr),
@@ -46,16 +48,17 @@ impl Source {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Adj {
     pub transport: IpAddr,
     pub dual: bool,
     pub gtsm: bool,
     pub hold: u16,
+    #[serde(with = "maybe_time")]
     pub expires: Option<Instant>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum State {
     /// No connection, or one that is being set up.
     Present,
@@ -78,7 +81,7 @@ impl State {
 }
 
 /// Messages of each kind, in the order of FRR's output.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct Stats {
     pub sent: [u32; 10],
     pub received: [u32; 10],
@@ -115,7 +118,7 @@ fn stat(b: &Body) -> Option<usize> {
 }
 
 /// Another router. Exists while there is a hello adjacency with it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Neighbor {
     /// Both families are used, whatever the session runs over.
     pub dual: bool,
@@ -127,8 +130,10 @@ pub struct Neighbor {
     pub state: State,
     pub conn: Option<Conn>,
     pub ports: (u16, u16),
+    #[serde(with = "maybe_time")]
     pub up_since: Option<Instant>,
     /// The last change of its state.
+    #[serde(with = "time")]
     pub since: Instant,
     /// Messages and TLVs that we do not know.
     pub unknown: (u32, u32),
@@ -138,9 +143,11 @@ pub struct Neighbor {
     pub stats: Stats,
     pub addrs: BTreeSet<IpAddr>,
     failures: usize,
-    /// Messages to go into the next PDUs.
+    /// Messages to go into the next PDUs. Empty after [`Ldp::flush`].
+    #[serde(skip)]
     queue: Vec<u8>,
     /// Where in `queue` the PDUs start.
+    #[serde(skip)]
     pdu: usize,
 }
 
@@ -161,16 +168,18 @@ impl Neighbor {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct Tcp {
     /// `None` until a hello says who this is.
     nbr: Option<Id>,
     remote: Option<SocketAddr>,
     ports: (u16, u16),
+    /// The beginning of a PDU.
+    #[serde(with = "bytes")]
     buf: Vec<u8>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) enum Timer {
     LinkHello(u32, bool),
     TargetHello(IpAddr),
@@ -234,12 +243,27 @@ pub enum Out {
     Remote(Tunnel, Option<RemoteLabels>),
 }
 
-#[derive(Clone, Copy, Debug)]
+/// [`Timers`], as a list of timers and the time when each runs out.
+mod timers {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(t: &Timers<Timer>, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(t.iter().map(|(k, at)| (k, time::to_duration(at))))
+    }
+    pub fn deserialize<'a, D: Deserializer<'a>>(d: D) -> Result<Timers<Timer>, D::Error> {
+        let all = Vec::<(Timer, Duration)>::deserialize(d)?;
+        Ok(all.into_iter().map(|(k, at)| (k, time::from_duration(at))).collect())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Link {
+    #[serde(with = "time")]
     pub since: Instant,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct Target {
     pub configured: bool,
     /// The other side asked for it.
@@ -257,19 +281,28 @@ impl Target {
 }
 
 /// LDP-IGP synchronization on an interface.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct Sync {
     pub up: bool,
     pub peer: Option<Id>,
+    #[serde(with = "maybe_time")]
     pub waiting: Option<Instant>,
 }
 
-#[derive(Default)]
+/// A new process that takes the place of this one gets it as it is, but for what is skipped
+/// here: that comes from the configuration and from the RIB, or is always empty when nothing
+/// is being done. So this is a format, with all types in it: fields may be added if they have
+/// a `#[serde(default)]`, and those that are there do not change.
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Ldp {
+    #[serde(skip)]
     pub conf: Config,
+    #[serde(skip)]
     pub filters: Filters,
+    #[serde(skip)]
     pub ifaces: Ifaces,
     /// Router id chosen by the RIB, used if none is configured.
+    #[serde(skip)]
     pub auto_id: Option<Id>,
     /// The id in use, while LDP is active.
     pub id: Option<Id>,
@@ -281,8 +314,10 @@ pub struct Ldp {
     pub(crate) lib: Lib,
     pub(crate) pws: Pws,
     pub(crate) remote: Remote,
+    #[serde(skip)]
     pub out: Vec<Out>,
     /// What to log, in the words of `debug mpls ldp ...`.
+    #[serde(skip)]
     pub debug: BTreeSet<String>,
     /// Our interface addresses, as told to neighbors.
     addrs: BTreeSet<IpAddr>,
@@ -291,10 +326,12 @@ pub struct Ldp {
     conns: BTreeMap<Conn, Tcp>,
     next_conn: Conn,
     msg_id: u32,
+    #[serde(with = "timers")]
     pub(crate) timers: Timers<Timer>,
     /// Counted for SNMP.
     pub troubles: Troubles,
     /// When the configuration was last changed.
+    #[serde(with = "maybe_time")]
     pub changed: Option<Instant>,
 }
 
@@ -333,6 +370,16 @@ impl Ldp {
 
     pub fn deadline(&self) -> Option<Instant> {
         self.timers.next()
+    }
+
+    pub(crate) fn conns(&self) -> impl Iterator<Item = &Conn> {
+        self.conns.keys()
+    }
+
+    /// What has been said with [`Out::Key`].
+    pub(crate) fn passwords(&self) -> BTreeMap<IpAddr, String> {
+        let key = |id| self.conf.nbrs.get(id)?.password.clone();
+        self.nbrs.iter().filter_map(|(id, n)| Some((n.remote, key(id)?))).collect()
     }
 
     // ---- Configuration and interfaces ----
@@ -837,18 +884,20 @@ impl Ldp {
             pdu: 0,
         };
         self.nbrs.insert(id, n);
-        if let Some(key) = self.conf.nbrs.get(&id).and_then(|c| c.password.clone()) {
-            self.out.push(Out::Key {
-                peer: remote,
-                key: Some(key),
-            });
+        let key = self.conf.nbrs.get(&id).and_then(|c| c.password.clone());
+        let signed = key.is_some();
+        if signed {
+            self.out.push(Out::Key { peer: remote, key });
         }
         let waiting = self
             .conns
             .iter()
             .find(|(_, c)| c.nbr.is_none() && c.remote.is_some_and(|r| r.ip() == remote));
-        if let Some(c) = waiting.map(|c| *c.0) {
-            self.adopt(c, id, now);
+        match waiting.map(|c| *c.0) {
+            // Without a key only connections without a signature get through.
+            Some(c) if signed => self.close_conn(c),
+            Some(c) => self.adopt(c, id, now),
+            None => {}
         }
     }
 
@@ -1013,12 +1062,18 @@ impl Ldp {
     fn adopt(&mut self, conn: Conn, id: Id, now: Instant) {
         self.timers.cancel(&Timer::Pending(conn));
         let ttl = self.nbr_gtsm(id);
-        let n = self.nbrs.get_mut(&id).unwrap();
-        if n.active() || n.conn.is_some() {
+        let n = &self.nbrs[&id];
+        if n.active() {
             debug!("ldp: unexpected connection from neighbor {id}");
             self.close_conn(conn);
             return;
         }
+        if let Some(old) = n.conn {
+            // It has only one, so that one has ended without a word that has reached us.
+            self.close_conn(old);
+            self.session_down(id, "it has connected again", now);
+        }
+        let n = self.nbrs.get_mut(&id).unwrap();
         let c = self.conns.get_mut(&conn).unwrap();
         c.nbr = Some(id);
         n.conn = Some(conn);
@@ -1541,21 +1596,60 @@ impl Ldp {
         }
     }
 
+    // ---- Another process goes on for this one ----
+
+    /// Send now what would be due by `until`, as nothing can be sent on connections then.
+    pub fn keepalives_until(&mut self, until: Instant, now: Instant) {
+        for id in self.operational() {
+            if self.timers.get(&Timer::KeepaliveSend(id)).is_some_and(|t| t <= until) {
+                self.send(id, Body::KeepAlive, now);
+            }
+        }
+        self.flush(now);
+    }
+
+    fn next_hello(&self) -> Option<(Timer, Instant)> {
+        let mut t = self.timers.iter().map(|(k, at)| (*k, at));
+        t.find(|(k, _)| matches!(k, Timer::LinkHello(..) | Timer::TargetHello(_)))
+    }
+    pub fn hello_deadline(&self) -> Option<Instant> {
+        Some(self.next_hello()?.1)
+    }
+    /// Only the hellos of [`Ldp::tick`].
+    pub fn send_hellos(&mut self, now: Instant) {
+        while let Some((t, _)) = self.next_hello().filter(|t| t.1 <= now) {
+            self.timers.cancel(&t);
+            self.hello_due(t, now);
+        }
+    }
+
+    /// Go on in the place of another process, whose state this is. `own` has what this one
+    /// has heard from the RIB. If that is the same, nothing is to be done.
+    pub fn go(&mut self, own: Ldp, now: Instant) {
+        (self.ifaces, self.auto_id) = (own.ifaces, own.auto_id);
+        self.refresh_pws(&Config::default(), now);
+        self.refresh(now);
+        self.take_routes(own.lib, now);
+        self.flush(now);
+    }
+
     // ---- Time ----
+
+    fn hello_due(&mut self, t: Timer, now: Instant) {
+        let interval = match t {
+            Timer::LinkHello(i, v6) => self.link_hello(i, v6),
+            Timer::TargetHello(a) => self.target_hello(a),
+            _ => None,
+        };
+        if let Some(s) = interval {
+            self.timers.set(t, now + secs(s));
+        }
+    }
 
     pub fn tick(&mut self, now: Instant) {
         while let Some(t) = self.timers.pop(now) {
             match t {
-                Timer::LinkHello(i, v6) => {
-                    if let Some(s) = self.link_hello(i, v6) {
-                        self.timers.set(t, now + secs(s));
-                    }
-                }
-                Timer::TargetHello(a) => {
-                    if let Some(s) = self.target_hello(a) {
-                        self.timers.set(t, now + secs(s));
-                    }
-                }
+                Timer::LinkHello(..) | Timer::TargetHello(_) => self.hello_due(t, now),
                 Timer::Adj(s, id) => {
                     debug!("ldp: no more hellos from {id}");
                     self.drop_adj((s, id), status::HOLD_TIMER, now);

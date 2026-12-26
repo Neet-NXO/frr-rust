@@ -518,6 +518,39 @@ pub(super) fn gr(o: &mut Open) {
     o.gr = Some(GrCap { restarting: false, notification: true, time: 100, families: vec![(V4Unicast, true)] });
 }
 
+/// The first neighbour of a kind sends its routes before there is a second one.
+#[test]
+fn the_second_gets_what_the_first_has_sent() {
+    let mut n = net(&[11], " neighbor 10.0.0.12 remote-as 65012\n neighbor 10.0.0.13 remote-as 65013\n");
+    n.send(11, "10.1.0.0/16", "");
+    n.run();
+    n.up(12);
+    n.run();
+    assert_eq!(n.sims[&12].adj.keys().collect::<Vec<_>>(), ["10.1.0.0/16"]);
+    assert_eq!(n.sims[&12].eor, [V4Unicast]);
+    n.send(12, "10.2.0.0/16", "");
+    n.up(13);
+    n.run();
+    assert_eq!(n.sims[&13].adj.len(), 2);
+    assert_eq!(n.sims[&11].adj.keys().collect::<Vec<_>>(), ["10.2.0.0/16"]);
+}
+
+/// Two more come at the same time, when the first has everything.
+#[test]
+fn the_third_gets_all_as_well() {
+    let mut n = net(&[11], " neighbor 10.0.0.12 remote-as 65012\n neighbor 10.0.0.13 remote-as 65013\n address-family ipv4 unicast\n  network 10.9.0.0/16\n");
+    n.send(11, "10.1.0.0/16", "");
+    n.run();
+    n.up(12);
+    let id = n.e.by_addr[&(0, ip(13))];
+    n.up_on(13, id, SocketAddr::new(ip(1), 179), SocketAddr::new(ip(13), 30000), |_| {});
+    n.run();
+    for i in [12, 13] {
+        assert_eq!(n.sims[&i].adj.keys().collect::<Vec<_>>(), ["10.1.0.0/16", "10.9.0.0/16"], "{i}");
+        assert_eq!(n.sims[&i].eor, [V4Unicast]);
+    }
+}
+
 #[test]
 fn graceful_restart_helper() {
     let mut n = net(&[12], " neighbor 10.0.0.11 remote-as 65011\n");
@@ -529,6 +562,8 @@ fn graceful_restart_helper() {
     assert_eq!(n.sims[&12].adj.len(), 2, "routes are kept");
     assert!(n.cmd("show bgp").contains("S>"));
     n.up_with(11, gr);
+    n.run();
+    assert_eq!(n.sims[&12].adj.len(), 2, "until End-of-RIB");
     n.send(11, "10.1.0.0/16", "");
     n.eor(11, V4Unicast);
     assert_eq!(n.log(12), ["-10.2.0.0/16"], "only the missing route is withdrawn");
@@ -733,7 +768,7 @@ fn rpki_changes_apply() {
     n.send(11, P, "");
     assert_ne!(n.adv(12, P), "-");
     let vrp = |asn| crate::rpki::Vrp { prefix: P.parse().unwrap(), max_len: 16, asn };
-    let up = |add: Vec<_>, del: Vec<_>| Event::Rpki(crate::rpki::Update { vrf: None, run: 1, server: 0, what: crate::rpki::What::Data { reset: false, add, del } });
+    let up = |add: Vec<_>, del: Vec<_>| Event::Rpki(crate::rpki::Update { vrf: None, run: 1, server: 0, what: crate::rpki::What::Data { reset: false, add, del, until: None } });
     n.e.handle(up(vec![vrp(1)], vec![]));
     n.run();
     assert_eq!(n.adv(12, P), "-", "invalid");
@@ -804,8 +839,7 @@ fn dynamic_neighbours() {
 #[test]
 fn slow_neighbours_do_not_block_others() {
     let mut n = net(&[11, 12, 13], "");
-    let q = n.sims[&13].queued.clone();
-    q.store(HIGH_WATER + 1, Relaxed);
+    n.sims[&13].queued.store(HIGH_WATER + 1, Relaxed);
     n.send(11, P, "");
     assert_eq!(n.adv(12, P), "-", "the group is paused");
     let old = Instant::now() - Duration::from_secs(11);
@@ -817,7 +851,7 @@ fn slow_neighbours_do_not_block_others() {
     n.run();
     assert_ne!(n.adv(12, P), "-");
     assert_eq!(n.adv(13, P), "-");
-    q.store(0, Relaxed);
+    n.sims[&13].queued.store(0, Relaxed);
     n.e.handle(Event::Drained);
     n.run();
     assert_eq!(n.adv(13, P), n.adv(12, P));

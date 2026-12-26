@@ -326,7 +326,8 @@ pub mod mock {
                 s.0 = params;
                 return Ok(());
             }
-            let state = SessionState::Down;
+            // Another client may have the same one.
+            let state = i.sessions.iter().find(|s| s.0.1 == key).map_or(SessionState::Down, |s| s.1.1);
             i.sessions.insert((self.0, key), (params, state));
             i.sinks.get_mut(&self.0).unwrap()(BfdEvent {
                 key,

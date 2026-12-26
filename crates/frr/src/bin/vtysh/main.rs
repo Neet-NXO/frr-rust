@@ -43,6 +43,7 @@ Usage: vtysh [options]
   --config_dir DIR         directory of frr.conf
   -H FILE, --histfile      lines that were entered; default ~/.history_frr
   --exec-timeout SECS      leave when nobody has typed anything for so long
+  -v, --version            print the version
   --netconf                connect standard input and output to NETCONF, for
                            sshd_config: Subsystem netconf /usr/bin/vtysh --netconf
 
@@ -78,6 +79,7 @@ struct Args {
     history: Option<String>,
     timeout: Option<u64>,
     netconf: bool,
+    version: bool,
     help: bool,
 }
 
@@ -108,6 +110,7 @@ impl Args {
                 // There is one connection anyway.
                 Long("no-fork") => {}
                 Long("netconf") => a.netconf = true,
+                Short('v') | Long("version") => a.version = true,
                 Short('h') | Long("help") => a.help = true,
                 o => return Err(o.unexpected()),
             }
@@ -141,6 +144,10 @@ fn main() -> ExitCode {
     let a = match Args::parse() {
         Ok(a) if a.help => {
             println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(a) if a.version => {
+            println!("{}", module_api::about());
             return ExitCode::SUCCESS;
         }
         Ok(a) => a,

@@ -16,6 +16,12 @@ impl Signals {
         Ok(Signals(SignalFd::with_flags(&set, SfdFlags::SFD_CLOEXEC | SfdFlags::SFD_NONBLOCK)?))
     }
 
+    /// Until there is one, or something from another descriptor, or this time is over.
+    pub fn wait(&self, other: &impl std::os::fd::AsRawFd, wait: Duration) {
+        use std::os::fd::AsFd;
+        crate::poll(&mut [crate::watch(&self.0.as_fd(), false), crate::watch(other, false)], Some(wait));
+    }
+
     /// The next one. `None`: none in this time.
     pub fn next(&self, wait: Option<Duration>) -> Option<Signal> {
         use std::os::fd::AsFd;

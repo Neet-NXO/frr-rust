@@ -1,22 +1,56 @@
 //! Several routers in simulated time.
 
-use crate::config::load;
+use crate::config::{load, IfConf, Instance};
 use crate::engine::*;
 use crate::packet::*;
 use filter::Filters;
 use proto_rt::{Ifaces, Rng};
 use rib_api::*;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+thread_local! {
+    /// Whether a new engine takes over from each old one again and again.
+    static SWITCH: Cell<bool> = const { Cell::new(false) };
+}
+
 struct Node {
     e: Engine,
     ifaces: Ifaces,
+    conf: Instance,
+    filters: Arc<Filters>,
+    ifs: BTreeMap<String, (String, IfConf)>,
     links: BTreeMap<u32, usize>,
     fib: BTreeMap<Prefix, RouteAttrs>,
     joined: BTreeSet<u32>,
+}
+
+fn state(e: &Engine) -> Vec<u8> {
+    rmp_serde::to_vec_named(e).unwrap()
+}
+
+impl Node {
+    /// One that goes on with what another one was.
+    fn successor(&self, of: &[u8]) -> Engine {
+        let mut e: Engine = rmp_serde::from_slice(of).unwrap();
+        e.rng = self.e.rng.clone();
+        e.adopt(&self.conf, &self.filters, &self.ifaces, &self.ifs, &self.joined);
+        assert!(state(&e) == of && e.out.is_empty());
+        e
+    }
+    /// Let a new engine take over. Nobody notices.
+    fn replace(&mut self, now: Instant) {
+        let before = state(&self.e);
+        let mut e = self.successor(&before);
+        assert_eq!(e.deadline(), self.e.deadline());
+        // What it finds out later is the same.
+        e.configure(&self.conf, &self.filters, &self.ifaces, &self.ifs, now);
+        assert!(state(&e) == before && e.out.is_empty(), "{:?}", e.out);
+        self.e = e;
+    }
 }
 
 /// Sender, link, addresses, data.
@@ -27,6 +61,9 @@ struct Net {
     rng: Rng,
     nodes: Vec<Node>,
     dead: BTreeSet<usize>,
+    /// Those that are being replaced, and what they get only afterwards.
+    busy: BTreeSet<usize>,
+    kept: Vec<(usize, u32, Ipv6Addr, Vec<u8>)>,
     /// Percentage of packets that get lost.
     loss: u64,
     /// How long packets take, by link.
@@ -34,6 +71,7 @@ struct Net {
     /// Sorted by the time of arrival.
     queue: BTreeMap<(Instant, u64), Packet>,
     count: u64,
+    steps: usize,
     log: Vec<(Instant, usize, usize, Option<Ipv6Addr>, Msg)>,
 }
 
@@ -74,11 +112,11 @@ const WIRED: &str = "interface eth1\n babel wired\ninterface eth2\n babel wired\
 
 impl Net {
     fn new() -> Net {
-        Net { now: Instant::now(), rng: Rng::new(5), nodes: vec![], dead: BTreeSet::new(), loss: 0, delay: BTreeMap::new(), queue: BTreeMap::new(), count: 0, log: vec![] }
+        Net { now: Instant::now(), rng: Rng::new(5), nodes: vec![], dead: BTreeSet::new(), busy: BTreeSet::new(), kept: vec![], loss: 0, delay: BTreeMap::new(), queue: BTreeMap::new(), count: 0, steps: 0, log: vec![] }
     }
     fn add(&mut self, links: &[usize], conf: &str) -> usize {
         let n = self.nodes.len();
-        let mut node = Node { e: Engine::new(VrfId::DEFAULT, Rng::new(n as u64), self.now), ifaces: Ifaces::default(), links: BTreeMap::new(), fib: BTreeMap::new(), joined: BTreeSet::new() };
+        let mut node = Node { e: Engine::new(VrfId::DEFAULT, Rng::new(n as u64), self.now), ifaces: Ifaces::default(), conf: Instance::default(), filters: Arc::default(), ifs: BTreeMap::new(), links: BTreeMap::new(), fib: BTreeMap::new(), joined: BTreeSet::new() };
         for (i, l) in links.iter().enumerate() {
             let i = i as u32 + 1;
             node.ifaces.update(&RibEvent::Interface(iface(n, i, *l)));
@@ -95,7 +133,8 @@ impl Net {
         assert_eq!(e.len(), lists, "{e:?}");
         let now = self.now;
         let node = &mut self.nodes[n];
-        node.e.configure(&c.instance.unwrap_or_default(), &Arc::new(f), &node.ifaces, &c.ifs, now);
+        (node.conf, node.filters, node.ifs) = (c.instance.unwrap_or_default(), Arc::new(f), c.ifs);
+        node.e.configure(&node.conf, &node.filters, &node.ifaces, &node.ifs, now);
         self.collect();
     }
     fn change(&mut self, n: usize, i: u32, conf: &str, f: impl FnOnce(&mut InterfaceInfo)) {
@@ -149,7 +188,11 @@ impl Net {
             let Some(i) = node.links.iter().find(|l| *l.1 == link).map(|l| *l.0) else { continue };
             let up = node.ifaces.ifs[&i].oper_up;
             if up && to.map_or(node.joined.contains(&i), |t| t == ll(n, i)) {
-                node.e.receive(src, i, &data, self.now);
+                if self.busy.contains(&n) {
+                    self.kept.push((n, i, src, data.clone()));
+                } else {
+                    node.e.receive(src, i, &data, self.now);
+                }
             }
         }
         self.collect();
@@ -159,7 +202,7 @@ impl Net {
         let end = self.now + d;
         loop {
             let packet = self.queue.first_key_value().map(|q| q.0 .0);
-            let timer = (0..self.nodes.len()).filter(|n| !self.dead.contains(n)).filter_map(|n| Some((self.nodes[n].e.deadline()?, n))).min();
+            let timer = (0..self.nodes.len()).filter(|n| !self.dead.contains(n)).filter_map(|n| Some((if self.busy.contains(&n) { self.nodes[n].e.next_hello()? } else { self.nodes[n].e.deadline()? }, n))).min();
             let next = packet.into_iter().chain(timer.map(|t| t.0)).min();
             let Some(t) = next.filter(|t| *t <= end) else { break };
             self.now = self.now.max(t);
@@ -168,8 +211,20 @@ impl Net {
                 self.deliver(q);
             } else if let Some((_, n)) = timer {
                 let now = self.now;
-                self.nodes[n].e.tick(now);
+                if self.busy.contains(&n) {
+                    self.nodes[n].e.hellos(now);
+                } else {
+                    self.nodes[n].e.tick(now);
+                }
                 self.collect();
+            }
+            if SWITCH.get() {
+                // One after the other. More often would take long.
+                self.steps += 1;
+                if self.steps.is_multiple_of(5) {
+                    let n = self.steps / 5 % self.nodes.len();
+                    self.nodes[n].replace(self.now);
+                }
             }
         }
         self.now = end;
@@ -293,6 +348,21 @@ fn neighbors_go() {
     assert_eq!((t.route(0, P6), t.route(1, P6)), ("unreachable".into(), "unreachable".into()));
 }
 
+/// What a neighbor has taken back is not kept longer because it has gone in the meantime.
+#[test]
+fn a_goodbye_and_the_end() {
+    let mut t = line(&WIRED.replace(" babel wired\n", " babel wired\n babel hello-interval 1000\n"));
+    t.run(secs(20));
+    t.nodes[2].e.stop();
+    t.collect();
+    t.dead.insert(2);
+    // 3.5 times the interval of updates
+    t.run(secs(55));
+    assert_eq!((t.route(1, P6), t.nodes[1].e.neighbors.len()), ("unreachable".into(), 1));
+    t.run(secs(2));
+    assert_eq!(t.route(1, P6), "none");
+}
+
 /// The better way breaks, and the other one is not feasible: this needs a new number.
 #[test]
 fn starvation() {
@@ -325,7 +395,7 @@ fn starvation() {
 
 #[test]
 fn random_changes() {
-    for seed in 0..8 {
+    for seed in if SWITCH.get() { 1..2 } else { 0..8 } {
         let mut t = Net::new();
         t.rng = Rng::new(seed);
         t.loss = [0, 10][seed as usize % 2];
@@ -542,5 +612,56 @@ fn nonsense() {
         }
         t.nodes[0].e.receive(ll(1, 1), 1, &b, now);
         t.nodes[0].e.out.clear();
+    }
+}
+
+#[test]
+fn everything_again_with_new_engines() {
+    SWITCH.set(true);
+    let all: [fn(); 11] = [a_line, wireless, neighbors_go, starvation, random_changes, split_horizon, filters, round_trip_times, diversity, messages, nonsense];
+    all.iter().for_each(|f| f());
+}
+
+/// While a new one begins, the old one only sends hellos, and the new one gets everything else
+/// later. Or it does not get there, and the old one goes on.
+#[test]
+fn it_takes_long() {
+    for conf in [WIRED.to_string(), WIRED.replace(" babel wired\n", " babel hello-interval 1000\n")] {
+        for ms in [0, 1, 99, 101, 700, 2500, 5000, 13000] {
+            for fails in [false, true] {
+                let mut t = line(&conf);
+                t.run(secs(70));
+                let fibs = |t: &Net| t.nodes.iter().map(|n| n.fib.clone()).collect::<Vec<_>>();
+                let costs = |t: &Net| t.nodes.iter().flat_map(|n| n.e.neighbors.values().map(|n| (n.cost, Engine::reach(n)))).collect::<Vec<_>>();
+                let before = (fibs(&t), costs(&t));
+                assert!(before.1.iter().all(|c| c.1 == 0xffff), "{:x?}", before.1);
+                t.log.clear();
+                let old = state(&t.nodes[1].e);
+                t.busy.insert(1);
+                t.run(Duration::from_millis(ms));
+                t.busy.clear();
+                if !fails {
+                    let mut e = t.nodes[1].successor(&old);
+                    e.go(t.now);
+                    t.nodes[1].e = e;
+                }
+                for (n, i, src, data) in std::mem::take(&mut t.kept) {
+                    t.nodes[n].e.receive(src, i, &data, t.now);
+                }
+                t.collect();
+                for _ in 0..40 {
+                    t.run(Duration::from_millis(500));
+                    assert!((fibs(&t), costs(&t)) == before, "{ms} {fails} {:x?}", costs(&t));
+                }
+                // No more than one number is used twice, and none is left out.
+                for link in [1, 2] {
+                    let all: Vec<u16> = t.log.iter().filter(|l| (l.1, l.2) == (1, link)).filter_map(|l| if let Msg::Hello { seqno, .. } = l.4 { Some(seqno) } else { None }).collect();
+                    let steps: Vec<u16> = all.windows(2).map(|w| w[1].wrapping_sub(w[0])).collect();
+                    assert!(steps.iter().all(|s| *s <= 1) && steps.iter().filter(|s| **s == 0).count() <= 1, "{ms} {all:?}");
+                }
+                // They are told everything again, but nothing is taken back.
+                assert_eq!(t.sent(1, |m| matches!(m, Msg::Update(u) if u.metric == INFINITY || u.prefix.is_none())), 0);
+            }
+        }
     }
 }

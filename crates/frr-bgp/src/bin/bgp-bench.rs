@@ -175,6 +175,11 @@ struct Rx {
     last: AtomicU64,
     first: AtomicU64,
     unique: AtomicU64,
+    /// The longest time between two UPDATEs, in microseconds.
+    gap: AtomicU64,
+    /// The last message of any kind, and the longest time without one.
+    heard: AtomicU64,
+    silence: AtomicU64,
 }
 
 struct Peer {
@@ -185,10 +190,10 @@ struct Peer {
     miss: Arc<Mutex<Vec<bool>>>,
 }
 
-fn connect(local: Ipv4Addr, dut: SocketAddr, asn: u32, v6: bool) -> std::io::Result<TcpStream> {
+fn connect(local: Ipv4Addr, dut: SocketAddr, asn: u32, v6: bool, hold: u16) -> std::io::Result<TcpStream> {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        match session(local, dut, asn, v6, deadline) {
+        match session(local, dut, asn, v6, hold, deadline) {
             // A neighbour that is not ready for us yet may accept and close.
             Err(e) if Instant::now() < deadline && matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof) => std::thread::sleep(Duration::from_millis(200)),
             r => return r,
@@ -196,7 +201,7 @@ fn connect(local: Ipv4Addr, dut: SocketAddr, asn: u32, v6: bool) -> std::io::Res
     }
 }
 
-fn session(local: Ipv4Addr, dut: SocketAddr, asn: u32, v6: bool, deadline: Instant) -> std::io::Result<TcpStream> {
+fn session(local: Ipv4Addr, dut: SocketAddr, asn: u32, v6: bool, hold: u16, deadline: Instant) -> std::io::Result<TcpStream> {
     use socket2::*;
     let s = loop {
         let s = Socket::new(Domain::IPV4, Type::STREAM, None)?;
@@ -215,7 +220,7 @@ fn session(local: Ipv4Addr, dut: SocketAddr, asn: u32, v6: bool, deadline: Insta
     if v6 {
         fams.push(Family::V6Unicast);
     }
-    let o = Open { asn, hold: 0, router_id: local.octets(), as4: true, families: fams, refresh: true, ..Default::default() };
+    let o = Open { asn, hold, router_id: local.octets(), as4: true, families: fams, refresh: true, ..Default::default() };
     s.write_all(&o.encode())?;
     let read_msg = |s: &mut TcpStream| -> std::io::Result<Vec<u8>> {
         let mut h = vec![0; 19];
@@ -242,7 +247,7 @@ type Index = HashMap<Key, u32>;
 fn start_rx(sock: TcpStream, t0: Instant, index: Option<Arc<Index>>) -> Peer {
     let rx = Arc::new(Rx {
         announced: 0.into(), withdrawn: 0.into(), updates: 0.into(), bytes: 0.into(),
-        last: 0.into(), first: u64::MAX.into(), unique: 0.into(),
+        last: 0.into(), first: u64::MAX.into(), unique: 0.into(), gap: 0.into(), heard: 0.into(), silence: 0.into(),
     });
     let stop = Arc::new(AtomicBool::new(false));
     let miss = Arc::new(Mutex::new(Vec::new()));
@@ -266,6 +271,8 @@ fn start_rx(sock: TcpStream, t0: Instant, index: Option<Arc<Index>>) -> Peer {
                     break;
                 }
                 let m = &buf[o..o + l];
+                let now = t0.elapsed().as_micros() as u64;
+                r2.silence.fetch_max(now - r2.heard.swap(now, Relaxed), Relaxed);
                 if m[18] == wire::MSG_UPDATE {
                     let (mut a, mut w) = (0, 0);
                     count(m, |f, data, wd| {
@@ -282,13 +289,12 @@ fn start_rx(sock: TcpStream, t0: Instant, index: Option<Arc<Index>>) -> Peer {
                             }
                         });
                     });
-                    let now = t0.elapsed().as_micros() as u64;
                     r2.announced.fetch_add(a, Relaxed);
                     r2.withdrawn.fetch_add(w, Relaxed);
                     r2.updates.fetch_add(1, Relaxed);
                     if a + w > 0 {
                         r2.first.fetch_min(now, Relaxed);
-                        r2.last.store(now, Relaxed);
+                        r2.gap.fetch_max(now - r2.last.swap(now, Relaxed).min(now), Relaxed);
                     }
                 } else if m[18] == wire::MSG_NOTIFICATION {
                     eprintln!("NOTIFICATION from DUT: {:?}", &m[19..]);
@@ -392,7 +398,7 @@ fn control(dut: SocketAddr, ip: impl Fn(usize) -> Ipv4Addr, t4: &[(u32, u8)], in
     let trickle = Arc::new(AtomicBool::new(false));
     let up = std::cell::Cell::new(0.0);
     let start = |i: usize| -> std::io::Result<Option<(Peer, Sender<Vec<u8>>)>> {
-        let sock = connect(ip(i), dut, 65001 + i as u32, false)?;
+        let sock = connect(ip(i), dut, 65001 + i as u32, false, 0)?;
         up.set(epoch());
         let p = start_rx(sock, t0, Some(index.clone()));
         let (tx, rx) = channel::<Vec<u8>>();
@@ -478,6 +484,7 @@ fn main() -> std::io::Result<()> {
     }).collect();
     let pid = num("pid", 0) as u32;
     let quiet = num("quiet", 5) as f64;
+    let hold = num("hold", 0) as u16;
     let dut: SocketAddr = get("dut", "10.0.0.1:179").parse().expect("dut");
     let base: Ipv4Addr = get("local", "10.0.0.11").parse().expect("local");
     let ip = |i: usize| Ipv4Addr::from(u32::from(base) + i as u32);
@@ -505,7 +512,7 @@ fn main() -> std::io::Result<()> {
     put("rss_idle_mb", rss_kb(pid).0 as f64 / 1024.0);
 
     // Phase 1: all neighbours announce the full table at the same time.
-    let socks: Vec<TcpStream> = (0..npeers).map(|i| connect(ip(i), dut, 65001 + i as u32, n6 > 0)).collect::<Result<_, _>>()?;
+    let socks: Vec<TcpStream> = (0..npeers).map(|i| connect(ip(i), dut, 65001 + i as u32, n6 > 0, hold)).collect::<Result<_, _>>()?;
     std::thread::sleep(Duration::from_secs(1));
     let (t0, cpu0) = (Instant::now(), cpu_s(pid));
     let peers: Vec<Peer> = socks.into_iter().map(|s| start_rx(s, t0, Some(index.clone()))).collect();
@@ -571,8 +578,50 @@ fn main() -> std::io::Result<()> {
             o += l;
         }
     }
+    if let Some(cmd) = opt.get("replace") {
+        // Another daemon goes on in the place of this one. A neighbour changes a route all the
+        // time, and another one sees when the changes arrive.
+        let mut tx = connect(ip(npeers), dut, 65001 + npeers as u32, n6 > 0, hold)?;
+        let rx = start_rx(connect(ip(npeers + 1), dut, 65002 + npeers as u32, n6 > 0, hold)?, t0, None);
+        // One that does not read would make the DUT wait.
+        let reads = start_rx(tx.try_clone()?, t0, None);
+        settle(&[&rx, &reads], pid, t0, quiet, 1800.0);
+        let heard = || all.iter().map(|p| p.rx.announced.load(Relaxed) + p.rx.withdrawn.load(Relaxed)).collect::<Vec<_>>();
+        let (mut n, mut before) = (0u32, vec![]);
+        for (what, time) in [("", 1), ("gap_before_ms", 5), ("gap_replaced_ms", 20), ("gap_after_ms", 5)] {
+            if what == "gap_replaced_ms" {
+                before = heard();
+                std::process::Command::new("sh").args(["-c", cmd]).spawn()?;
+            }
+            let start = Instant::now();
+            rx.rx.gap.store(0, Relaxed);
+            while start.elapsed().as_secs() < time {
+                n += 1;
+                let a = Attrs { nexthop: ip(npeers).into(), as_path: aspath::from_seq(&[65001 + npeers as u32, 1 + n % 60_000]), flags: F_NEXTHOP, ..Default::default() };
+                let mut o = Packed::default();
+                update::build_announce(&a, Family::V4Unicast, EncodeCtx { as4: true, ibgp: false }, 4096, false, &[Key::V4([10, 0, 0, 0], 8)],
+                    |k, o| nlri::encode(Family::V4Unicast, k.as_ref(), None, 0, None, o), &mut o);
+                tx.write_all(&o.data)?;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if !what.is_empty() {
+                put(what, rx.rx.gap.load(Relaxed) as f64 / 1e3);
+            }
+        }
+        let more = heard().iter().zip(before).map(|(a, b)| a - b).max().unwrap_or(0);
+        eprintln!("  {n} changes; since the other one started at most {more} routes for a neighbour");
+        [rx, reads].iter().for_each(|p| p.stop.store(true, Relaxed));
+    }
     if let Some(h) = opt.get("hook") {
+        // Something is done to the DUT that neighbours are not to notice.
+        let updates = || all.iter().map(|p| p.rx.updates.load(Relaxed)).sum::<u64>();
+        let before = updates();
+        all.iter().for_each(|p| p.rx.silence.store(0, Relaxed));
         let _ = std::process::Command::new("sh").args(["-c", h]).status();
+        std::thread::sleep(Duration::from_secs(1));
+        put("hook_updates", (updates() - before) as f64);
+        let now = t0.elapsed().as_micros() as u64;
+        put("hook_silence_s", all.iter().map(|p| p.rx.silence.load(Relaxed).max(now - p.rx.heard.load(Relaxed))).max().unwrap_or(0) as f64 / 1e6);
     }
     if opt.contains_key("load-only") {
         for p in &peers { p.stop.store(true, Relaxed); }
@@ -584,7 +633,7 @@ fn main() -> std::io::Result<()> {
 
     // Phase 2: a new receive-only neighbour gets the full table.
     let (t1, c1) = (Instant::now(), cpu_s(pid));
-    let col = start_rx(connect(ip(npeers), dut, 65001 + npeers as u32, n6 > 0)?, t1, Some(index.clone()));
+    let col = start_rx(connect(ip(npeers), dut, 65001 + npeers as u32, n6 > 0, hold)?, t1, Some(index.clone()));
     settle(&[&col], pid, t1, quiet, 1800.0);
     let (f, l) = (col.rx.first.load(Relaxed) as f64 / 1e6, col.rx.last.load(Relaxed) as f64 / 1e6);
     eprintln!("  collector holds {} of {total} in {} UPDATEs", col.rx.unique.load(Relaxed), col.rx.updates.load(Relaxed));

@@ -5,6 +5,7 @@ use crate::engine::{Id, Ldp, Neighbor, Source, State, Timer};
 use crate::packet::{status, MAX_PDU};
 use module_api::snmp::{index_of, trap, Trap, Value};
 use proto_rt::mib::Objects;
+use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::time::Instant;
 
@@ -14,7 +15,7 @@ const PORT: u32 = 646;
 
 /// The sessions' and the entity's troubles, by the columns of
 /// mplsLdpEntityStatsTable.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct Troubles([u32; 13]);
 
 impl Troubles {

@@ -53,7 +53,7 @@ pub enum Event {
 
 /// Takes the messages out of a stream.
 #[derive(Default)]
-pub struct Reader(Vec<u8>);
+pub struct Reader(pub Vec<u8>);
 
 impl Reader {
     /// `None`: this is not VICI.

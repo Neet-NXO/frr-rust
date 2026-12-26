@@ -6,7 +6,9 @@
 use crate::config::Config;
 use crate::engine::{spawner, Engine, Event, Services, Spawn};
 use crate::session;
+use crate::config::Tree;
 use crossbeam_channel::{Receiver, Sender};
+use module_api::handover::{In, Out};
 use rib_api::{EventSink, RibClient, RibClosed};
 use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -35,6 +37,8 @@ pub struct Options {
     pub wait_for_rules: bool,
     /// Packets were forwarded all the time since an earlier process of BGP.
     pub kept_forwarding: bool,
+    /// Do nothing but wait for [`Bgp::adopt`] and [`Bgp::go`].
+    pub takes_over: bool,
     /// Called on each thread of the session runtime.
     pub on_thread_start: Arc<dyn Fn() + Send + Sync>,
 }
@@ -52,6 +56,7 @@ impl Default for Options {
             spawn: spawner(),
             wait_for_rules: false,
             kept_forwarding: false,
+            takes_over: false,
             on_thread_start: Arc::new(|| {}),
         }
     }
@@ -100,7 +105,10 @@ impl Bgp {
         if let Some(e) = gone {
             return Err(e.to_string());
         }
-        if alone {
+        if o.takes_over {
+            engine.tree = Tree::parse(&o.config)?;
+            engine.listen_to_rib();
+        } else if alone {
             // Addresses decide about next hops on shared networks.
             for i in local_interfaces() {
                 engine.handle(Event::Rib(rib_api::RibEvent::Interface(i)));
@@ -111,7 +119,7 @@ impl Bgp {
         }
         engine.wait_for_rules(o.wait_for_rules);
         engine.kept_forwarding = o.kept_forwarding;
-        let warn = engine.configure(&o.config)?;
+        let warn = if o.takes_over { vec![] } else { engine.configure(&o.config)? };
         for e in o.events {
             engine.handle(Event::Rib(e));
         }
@@ -124,12 +132,26 @@ impl Bgp {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        let sessions = rt.spawn(session::supervise(h.ctl, h.tx.clone(), o.sessions));
+        let supervise = session::supervise(h.ctl, h.tx.clone(), o.sessions);
         let tx = h.tx;
         let (end, done) = crossbeam_channel::bounded(1);
         let run = move || {
-            engine.run();
-            let _ = rt.block_on(sessions);
+            if o.takes_over {
+                match engine.succeed() {
+                    // The sessions first: neighbours may have waited for a while.
+                    Some(later) => {
+                        let sessions = rt.spawn(supervise);
+                        engine.go(later);
+                        engine.run();
+                        let _ = rt.block_on(sessions);
+                    }
+                    None => drop(engine),
+                }
+            } else {
+                let sessions = rt.spawn(supervise);
+                engine.run();
+                let _ = rt.block_on(sessions);
+            }
             rt.shutdown_timeout(Duration::from_millis(200));
             let _ = end.send(());
         };
@@ -187,6 +209,45 @@ impl Bgp {
         rx.recv().map_err(|_| GONE)?
     }
 
+    /// Stop where it is, and write everything for another process. If that works,
+    /// [`Bgp::resume`] or [`Bgp::release`] follows; otherwise BGP has gone on already.
+    pub fn export(&self, to: &mut Out) -> Result<(), String> {
+        let (out, pieces) = to.detached();
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        self.tx.send(Event::Export { to: out, reply }).map_err(|_| GONE)?;
+        let r = to.pass_on(pieces);
+        rx.recv().map_err(|_| GONE)??;
+        r.map_err(|e| e.to_string())
+    }
+
+    /// There is no other process: go on.
+    pub fn resume(&self) {
+        let _ = self.tx.send(Event::Resume);
+    }
+
+    /// The other process goes on: from now on nothing is sent or received. What is left of this
+    /// one can be dropped.
+    pub fn release(&self) {
+        let (done, rx) = crossbeam_channel::bounded(0);
+        let _ = self.tx.send(Event::Release { done });
+        let _ = rx.recv_timeout(Duration::from_secs(3));
+    }
+
+    /// Become what another process was: see [`Options::takes_over`]. Without `conf` it has the
+    /// configuration it has started with.
+    pub fn adopt(&self, conf: Option<Config>, from: &mut In) -> Result<(), String> {
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        self.tx.send(Event::Adopt { conf: conf.map(Box::new), from: from.take(), reply }).map_err(|_| GONE)?;
+        let (back, r) = rx.recv().map_err(|_| GONE)?;
+        *from = back;
+        r
+    }
+
+    /// The other process has released everything.
+    pub fn go(&self) {
+        let _ = self.tx.send(Event::Go);
+    }
+
     /// Ask BGP to stop without waiting; safe to call from a signal handler thread.
     pub fn stopper(&self) -> impl Fn() + Send + 'static {
         let tx = self.tx.clone();
@@ -197,7 +258,7 @@ impl Bgp {
 
     /// Wait until BGP has stopped by itself or through a [`Bgp::stopper`].
     /// An error means that it crashed.
-    pub fn wait(self) -> Result<(), String> {
+    pub fn wait(&self) -> Result<(), String> {
         self.done.recv().map_err(|_| "BGP stopped unexpectedly".into())
     }
 

@@ -18,7 +18,9 @@ const LAST_MARK: u32 = 0x5f_ffff;
 pub const FIRST_TABLE: u32 = 10_000;
 
 /// A rule as it is in the kernel.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Rule {
     pub v6: bool,
     pub priority: u32,
@@ -36,7 +38,8 @@ pub struct Rule {
 }
 
 /// Where a filter sends packets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub(super) enum Redirect {
     Vrf(u32),
     /// An address reachable in a VRF.
@@ -44,14 +47,17 @@ pub(super) enum Redirect {
 }
 
 /// What a table of ours is for.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 enum Use {
     Sequence(String, u32),
     Group(String),
     Redirect(Redirect),
 }
 
-#[derive(Default)]
+// Another process can get it as it is: see `server::handover`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct Pbr {
     /// Pseudo VRF, table, and what is routed there.
     tables: BTreeMap<Use, (u32, u32, NextHopGroup, Option<rib::Resilient>)>,

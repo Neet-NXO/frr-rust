@@ -98,8 +98,11 @@ fn session(s: UnixStream, mlag: &dyn Mlag, start: &ThreadStart) -> io::Result<()
         }
         let _ = out.shutdown(Shutdown::Both);
     })?;
+    // The service may keep the sink for a while.
+    let tx = Arc::new(Mutex::new(Some(tx)));
+    let queue = tx.clone();
     let sink = move |e| {
-        if waiting.fetch_add(1, SeqCst) >= MAX_QUEUE || tx.send(e).is_err() {
+        if waiting.fetch_add(1, SeqCst) >= MAX_QUEUE || lock(&queue).as_ref().is_none_or(|q| q.send(e).is_err()) {
             let _ = end.shutdown(Shutdown::Both);
         }
     };
@@ -110,6 +113,7 @@ fn session(s: UnixStream, mlag: &dyn Mlag, start: &ThreadStart) -> io::Result<()
             }
         }
     }
+    *lock(&tx) = None;
     let _ = s.shutdown(Shutdown::Both);
     let _ = writer.join();
     Ok(())
@@ -121,6 +125,7 @@ mod tests {
     use std::time::Duration;
 
     /// Answers each entry with the same one, and keeps the sink of its client.
+    #[derive(Clone)]
     struct Echo(Arc<Mutex<Option<EventSink>>>);
     struct Conn(Arc<Mutex<Option<EventSink>>>);
     impl Mlag for Echo {
@@ -144,6 +149,52 @@ mod tests {
         fn drop(&mut self) {
             *lock(&self.0) = None;
         }
+    }
+
+    #[test]
+    fn messages_stay_as_they_are() {
+        let file = |n| format!("{}/src/{n}.hex", env!("CARGO_MANIFEST_DIR"));
+        let k = |source: &str| ("red".to_string(), source.parse().unwrap(), "ff0e::1".parse().unwrap());
+        let e = Entry { cost: 300, forwarder: true };
+        golden(&file("hello"), &[false, true]);
+        golden(&file("changes"), &[Some((k("::"), Some(e))), Some((k("192.0.2.1"), None)), Change::None]);
+        let mut all: Vec<Event> = [Role::None, Role::Primary, Role::Secondary].map(|role| Event::Pair(Some(Pair { role, ..Pair::default() }))).into();
+        all.extend([
+            Event::Pair(None),
+            Event::Pair(Some(Pair { role: Role::Primary, peer: true, ready: true, peerlink: "peer0".into(), local: Some("192.0.2.1".parse().unwrap()), anycast: Some("2001:db8::1".parse().unwrap()), addresses: vec!["10.0.0.1".parse().unwrap()] })),
+            Event::Entry(k("2001:db8::1"), Some(Entry { cost: u32::MAX, forwarder: false })),
+            Event::Entry(k("::"), None),
+            Event::Closed,
+        ]);
+        golden(&file("events"), &all);
+    }
+
+    /// As a service that hands over its work: it does not forget a client any more.
+    #[test]
+    fn ends_while_the_sink_is_kept() {
+        struct Keeps(Echo);
+        impl Mlag for Keeps {
+            fn connect(&self, ipv6: bool, sink: EventSink) -> Result<Box<dyn Client>, Closed> {
+                std::mem::forget(self.0.connect(ipv6, sink)?);
+                Ok(Box::new(Conn(Arc::default())))
+            }
+        }
+        let path = std::env::temp_dir().join(format!("mlag-ipc-keeps-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let echo = Echo(Arc::default());
+        let server = serve(UnixListener::bind(&path).unwrap(), Arc::new(Keeps(echo.clone())), Arc::new(|| {})).unwrap();
+        let (tx, rx) = channel();
+        let _c = connect(&path, false, Box::new(move |e| drop(tx.send(e)))).unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (done, ended) = channel();
+        std::thread::spawn(move || {
+            drop(server);
+            let _ = done.send(());
+        });
+        ended.recv_timeout(Duration::from_secs(5)).expect("it does not end");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Event::Closed));
+        assert!(lock(&echo.0).is_some());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

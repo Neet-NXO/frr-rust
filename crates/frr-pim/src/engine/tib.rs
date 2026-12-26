@@ -4,7 +4,7 @@
 use super::assert::Assert;
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Kind {
     #[default]
     Asm,
@@ -13,7 +13,7 @@ pub enum Kind {
 }
 
 /// A downstream router's interest on an interface.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Down {
     pub vif: u8,
     pub expires: Ms,
@@ -25,7 +25,7 @@ pub struct Down {
 }
 
 /// A local member's interest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Member {
     None,
     Include,
@@ -34,7 +34,8 @@ pub enum Member {
 }
 
 /// What (*,G) and (S,G) have in common.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Entry {
     pub joins: Vec<Down>,
     pub asserts: Vec<Assert>,
@@ -50,11 +51,14 @@ pub struct Entry {
     pub since: Ms,
     /// As installed in the kernel: incoming interface and outgoing ones.
     pub mfc: Option<(u8, VifSet)>,
+    #[serde(skip)]
     pub(super) queued: Ms,
+    #[serde(skip)]
     dirty: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Star {
     pub e: Entry,
     // Computed.
@@ -67,7 +71,7 @@ pub struct Star {
     pub mute: VifSet,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reg {
     #[default]
     NoInfo,
@@ -79,7 +83,8 @@ pub enum Reg {
     JoinPending,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Sg {
     pub e: Entry,
     pub rpf: Rpf,
@@ -120,7 +125,8 @@ pub struct Sg {
     pub mute: VifSet,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Group {
     pub kind: Kind,
     pub rp: Option<IpAddr>,
@@ -257,6 +263,10 @@ impl Engine {
     }
     pub fn find_star(&self, g: IpAddr) -> Option<&Star> {
         self.groups.get(&g)?.star.as_deref()
+    }
+    /// All (*,G) and (S,G), by group.
+    pub(super) fn entries(&self) -> Vec<(IpAddr, Option<IpAddr>)> {
+        self.groups.iter().flat_map(|(g, e)| e.star.iter().map(|_| (*g, None)).chain(e.sources.keys().map(|s| (*g, Some(*s))))).collect()
     }
     pub(super) fn find_star_mut(&mut self, g: IpAddr) -> Option<&mut Star> {
         self.groups.get_mut(&g)?.star.as_deref_mut()
@@ -567,6 +577,9 @@ impl Engine {
             return self.recompute_dense(s, g);
         }
 
+        // Members can come when the source is known already. Its next packet is to switch over, as
+        // that of a new source does by way of (*,G).
+        let ask = self.wants_spt(s, g);
         let e = self.groups.get_mut(&g).expect("exists");
         let (rp, me, kind, blocked, rp_rpf, star_up) = (e.rp, e.rp_is_me, e.kind, e.blocked, e.rpf, e.upstream());
         let none = Star::default();
@@ -610,6 +623,8 @@ impl Engine {
 
         let from_s = x.spt || kind != Kind::Asm || rp.is_none() || rpf.connected && kat;
         let iif = if from_s { rpf.vif } else if me { Some(REG_VIF) } else { rp_rpf.vif };
+        // Somebody can join a source of ours before it sends. Its first packet makes us register it.
+        let ask = ask || from_s && kind == Kind::Asm && rpf.connected && rpf.set() & dr != 0;
         let mut oifs = if from_s { x.olist } else { x.olist_rpt };
         if let Some(i) = iif {
             oifs &= !bit(i);
@@ -618,19 +633,22 @@ impl Engine {
             // The other router of an MLAG pair gets a copy, and accepts ours. Both sending
             // Registers with data would give the RP two copies.
             Some(v) => oifs |= bit(v),
-            None if x.reg == Reg::Join => oifs |= bit(REG_VIF),
+            None if x.reg == Reg::Join || ask && !kat => oifs |= bit(REG_VIF),
             None => {}
         }
 
-        // PruneDesired(S,G,rpt)
-        let prune = star.e.joined && !me && (x.olist_rpt == 0 || x.spt && star_up != up);
+        // PruneDesired(S,G,rpt). What we have on the shortest path only as others joined it, perhaps
+        // the RP itself for our (*,G), can end with this: we would join and prune in turns.
+        let prune = star.e.joined && !me && (x.olist_rpt == 0 || x.spt && kat && star_up != up);
         let was = std::mem::replace(&mut x.rpt_pruned, prune);
         let tell = (prune != was && star.e.joined).then(|| {
             // RPF'(S,G,rpt)
             let v = rp_rpf.vif?;
             Some((v, x.e.assert_winner(Some(v)).or(star_up.map(|u| u.1))?))
         });
-        x.rpt_at = 0;
+        if prune || !star.e.joined {
+            x.rpt_at = 0;
+        }
         let (all, star_mute) = (x.olist | x.olist_rpt, star.mute);
         let gone = x.is_empty();
         if gone {
@@ -776,10 +794,42 @@ impl Engine {
         self.arm(Some(s), g);
     }
 
+    /// Send now what is due during a pause of ours and is of no use after it: what we say against
+    /// a Prune of somebody else, and that we still forward to a link.
+    pub fn before_pause(&mut self, pause: Ms) {
+        let end = self.now + pause;
+        let soon = |t: Ms| t != 0 && t <= end;
+        for (g, s) in self.entries() {
+            let e = self.entry_mut(s, g).expect("listed");
+            let won: Vec<u8> = e.asserts.iter().filter(|a| a.won && soon(a.at)).map(|a| a.vif).collect();
+            if soon(e.join_at) {
+                self.refresh_join(s, g);
+            }
+            for v in won {
+                let m = self.conditions(s, g).metric;
+                self.win(v, s, g, m);
+            }
+            let Some(s) = s else { continue };
+            let x = self.find_mut(s, g).expect("listed");
+            let dense = x.dm.as_mut().filter(|d| d.to.is_some() && soon(d.join_at)).and_then(|d| {
+                d.join_at = 0;
+                d.to
+            });
+            if soon(x.rpt_at) {
+                x.rpt_at = 0;
+                self.override_rpt(s, g);
+            }
+            if let Some(to) = dense {
+                self.send_jp(to, Some(s), g, true);
+            }
+        }
+        self.settle();
+    }
+
     /// Ask the kernel whether the source has sent since the last time.
     fn poll(&mut self, s: IpAddr, g: IpAddr) {
         let now = self.now;
-        let wanted = self.wants_spt(s, g);
+        let wanted = self.wants_spt(s, g) || self.joined_for_others(s, g) && self.find(s, g).is_some_and(|x| x.spt);
         let Some(x) = self.find(s, g) else { return };
         let c = if x.e.mfc.is_some() { self.io.mfc_count(s, g) } else { None };
         let life = self.kat_time(g);
@@ -798,7 +848,7 @@ impl Engine {
             x.kat = now + life;
             self.touch(s, g);
         } else if x.idle != 0 {
-            x.idle = now + life;
+            x.idle = x.idle.max(now + life);
         }
         if dense {
             self.dense_active(s, g);
@@ -827,6 +877,13 @@ impl Engine {
         let Some(st) = &e.star else { return false };
         let exc = e.sources.get(&s).map_or(0, |x| x.exclude);
         st.include & !st.lost & !exc != 0 && self.spt_desired(g)
+    }
+
+    /// Is it on the shortest path as others have joined it, and (*,G) wants it, too? Then it stays
+    /// there when they leave.
+    fn joined_for_others(&self, s: IpAddr, g: IpAddr) -> bool {
+        let e = self.groups.get(&g).filter(|e| !e.rp_is_me);
+        e.and_then(|e| e.sources.get(&s)).is_some_and(|x| x.e.joined && x.olist_rpt != 0)
     }
 
     // ---- What the kernel tells ----
@@ -878,7 +935,7 @@ impl Engine {
                     self.touch(s, g);
                 }
             }
-            if rpf.connected {
+            if rpf.connected || self.joined_for_others(s, g) {
                 self.keep_alive(s, g, life);
             }
         }
@@ -894,12 +951,14 @@ impl Engine {
         if !self.routable(s, g) {
             return;
         }
-        if self.find(s, g).is_some_and(|x| x.reg == Reg::Join) {
-            self.send_register(s, g, packet);
-        } else if self.wants_spt(s, g) {
+        let registers = |e: &Engine| e.find(s, g).is_some_and(|x| x.reg == Reg::Join);
+        if !registers(self) && (self.wants_spt(s, g) || self.find(s, g).is_some_and(|x| x.rpf.connected)) {
             let life = self.conf.keep_alive as Ms * 1000;
             self.keep_alive(s, g, life);
             self.settle();
+        }
+        if registers(self) {
+            self.send_register(s, g, packet);
         }
     }
 }

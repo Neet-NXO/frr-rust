@@ -177,16 +177,30 @@ impl Engine {
             return;
         }
         let t0 = std::time::Instant::now();
+        if self.compute(l) {
+            // Our LSP says in which algorithms we take part.
+            self.changed(l);
+        }
+        self.sr.check = true;
+        self.fabric_topology();
+        self.ask_remote();
+        let now = self.now;
+        let x = &mut self.levels[l as usize - 1];
+        x.spf.ran(now);
+        x.spf_runs += 1;
+        x.spf_last = now;
+        x.spf_us = t0.elapsed().as_micros() as u64;
+    }
+
+    /// Paths and routes from the database as it is. Returns whether there are other
+    /// definitions of algorithms now.
+    pub(crate) fn compute(&mut self, l: u8) -> bool {
         let now = self.now;
         let caps: BTreeMap<SysId, Caps> = self.alive(l).iter().filter(|f| f.id[6] == 0).map(|f| (sys(&f.id), Caps::parse(f.list.iter().flat_map(|x| x.tlvs().of(T_CAP))))).collect();
         let fads = self.elect_fads(&caps);
         let part = fads != self.lv(l).fads;
         let x = self.lv_mut(l);
         (x.caps, x.fads) = (caps, fads);
-        if part {
-            // Our LSP says in which algorithms we take part.
-            self.changed(l);
-        }
         let mut table: BTreeMap<Prefix, Route> = BTreeMap::new();
         let frags = self.alive(l);
         let families = [(false, self.circuits.values().any(|c| c.conf.v4)), (true, self.circuits.values().any(|c| c.conf.v6))];
@@ -216,14 +230,7 @@ impl Engine {
         x.routes = table;
         x.flex = flex;
         x.trees = trees;
-        self.sr.check = true;
-        self.fabric_topology();
-        self.ask_remote();
-        let x = &mut self.levels[l as usize - 1];
-        x.spf.ran(now);
-        x.spf_runs += 1;
-        x.spf_last = now;
-        x.spf_us = t0.elapsed().as_micros() as u64;
+        part
     }
 
     /// Can the node have prefixes in the tree?

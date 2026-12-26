@@ -125,7 +125,7 @@ pub fn tlv(out: &mut Vec<u8>, typ: u16, v: &[u8]) {
 pub fn initiation(hostname: &str) -> Vec<u8> {
     let mut o = vec![];
     message(&mut o, INITIATION, None, |o| {
-        tlv(o, 1, concat!("FRRouting (Rust) ", env!("CARGO_PKG_VERSION")).as_bytes());
+        tlv(o, 1, format!("FRRouting (Rust) {}", module_api::version()).as_bytes());
         tlv(o, 2, hostname.as_bytes());
     });
     o
