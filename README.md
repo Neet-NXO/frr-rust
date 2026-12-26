@@ -8,7 +8,7 @@ English | [简体中文](README.zh-CN.md)
 frr-rust is a routing protocol suite for Linux, written in Rust. It reimplements the functionality of [FRRouting](https://frrouting.org) (FRR), with FRR 10.7.1 as the reference version, and uses the same `frr.conf` configuration syntax and `vtysh` command line. The release numbers follow those of FRR (see [Version numbers](#version-numbers)). frr-rust is an independent project and not a release of FRRouting.
 
 > [!IMPORTANT]
-> Version **TODO** has been tested in a production environment. Apart from minor differences in configuration syntax, all functions used there worked as expected. [Production testing](#production-testing) lists the functions covered. All other functions have been tested only in laboratory environments. The software has not undergone a third-party security audit.
+> Version 10.7.1 has been tested in a production environment. Apart from minor differences in configuration syntax, all functions used there worked as expected. [Production testing](#production-testing) lists the functions covered. All other functions have been tested only in laboratory environments. The software has not undergone a third-party security audit.
 
 ## Features
 
@@ -521,23 +521,16 @@ The complete list of differences and unsupported functions is maintained in [doc
 
 ## Production testing
 
-| | |
+| Item | Details |
 |---|---|
-| Version | **TODO** |
-| Period | **TODO** |
-| System and kernel | **TODO** |
-| Previously installed | **TODO** |
-| Protocols and functions in use | **TODO** |
-| Scale (neighbors, routes) | **TODO** |
-| Upgrade during operation | **TODO**: versions, effect on sessions and routes |
+| Version | 10.7.1 |
+| System and kernel | Debian 13 (amd64), Linux 6.12 |
+| Previously installed | FRR 10.7.1 |
+| Protocols and functions in use | BGP with IPv6 unicast (two route servers and one upstream) and EVPN with VXLAN (internal BGP with route reflection); OSPFv3 on point-to-multipoint interfaces with a cost for each neighbor; IPv6 static routes; prefix lists and route maps, including the source address of installed routes |
 
 All functions listed worked as expected. Protocols and functions that are not listed have not been tested in production. Their support is based on the tests described under [Development](#development).
 
-The existing configuration of FRR was used. The defaults and meanings listed under [Differences in behavior](#differences-in-behavior) apply. In addition, the following differences were found:
-
-| Statement | FRR 10.7.1 | frr-rust |
-|---|---|---|
-| **TODO** | | |
+The existing configuration of FRR was used. The defaults and meanings listed under [Differences in behavior](#differences-in-behavior) apply.
 
 ## Known limitations
 
