@@ -326,7 +326,8 @@ fn run<E: Engine>(e: &mut E, rx: Receiver<Msg<E>>, wake: &Wake, mut mode: Mode) 
                 }
             }
         }
-        for f in &fds[1..] {
+        // What is in them after `export` is for the successor.
+        for f in fds[1..].iter().filter(|_| mode == Mode::Works) {
             if f.revents != 0 {
                 e.readable(f.fd, now());
             }
@@ -437,6 +438,9 @@ mod tests {
             if let Ok((n, _)) = self.s.as_ref().unwrap().recv_from(&mut b) {
                 self.log.push(String::from_utf8_lossy(&b[..n]).into());
                 self.dead = now + HOLD;
+                if b.starts_with(b"slow") {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
         }
         fn stop(&mut self, _: Ms) {
@@ -530,5 +534,27 @@ mod tests {
             old = new;
         }
         old.handle().release();
+    }
+
+    /// A packet that comes together with the order to export is not for the old one any more.
+    #[test]
+    fn at_the_same_time() {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.set_nonblocking(true).unwrap();
+        let (to, other) = (s.local_addr().unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap());
+        let (old, new) = (start(Some(s)), start(None));
+        other.send_to(b"slow", to).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        // It is still busy, and finds both when it is done.
+        other.send_to(b"late", to).unwrap();
+        let (mut out, input) = handover::pair(1).unwrap();
+        old.handle().export(&mut out).unwrap();
+        out.finish().unwrap();
+        new.handle().adopt(&mut input().unwrap()).unwrap();
+        assert_eq!(old.handle().call(|e, _| e.log.join(",")).unwrap(), "slow,beat");
+        old.handle().release();
+        new.handle().go();
+        assert_eq!(new.handle().call(|e, _| e.log.join(",")).unwrap(), "slow,go,late");
+        new.handle().release();
     }
 }

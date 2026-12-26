@@ -939,16 +939,22 @@ get_previous() {
 
 # Also an older one.
 install_own() {
-	local v held=
+	local v was held=
 	v=$(version_of "$1")
+	was=$(installed)
 	! have apt-mark || held=$(apt-mark showhold frr-rust)
 	packages_swap install "" "$1" || true
 	[ -z "$held" ] || quiet apt-mark hold frr-rust || true
-	[ "$(installed)" != "$v" ] || return 0
+	# dnf and yum do nothing, without an error, if another build of the same version is there.
+	[ "$(installed)" != "$v" ] || [ "$was$FORMAT" = "${v}rpm" ] || return 0
 	case $FORMAT in
 	# In the place of one that is there in part, apt takes no older one.
 	deb) [ -z "$(installed)" ] && quiet dpkg -i --force-confold "$1" ;;
-	rpm) quiet rpm -U --oldpackage --replacepkgs --nosignature "$1" ;;
+	rpm)
+		# To the rpm of CentOS 7 its own files are a conflict otherwise.
+		[ "$was" != "$v" ] || set -- --replacefiles "$1"
+		quiet rpm -U --oldpackage --replacepkgs --nosignature "$@"
+		;;
 	*) return 1 ;;
 	esac
 }

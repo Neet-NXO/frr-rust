@@ -707,6 +707,9 @@ mod tests {
             if let Ok((n, _)) = self.s.as_ref().unwrap().recv_from(&mut b) {
                 self.log.push(String::from_utf8_lossy(&b[..n]).into());
                 self.dead = now + HOLD;
+                if b.starts_with(b"slow") {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
         }
         fn deadline(&self) -> Option<Instant> {
@@ -856,6 +859,30 @@ mod tests {
             new.i.go();
             assert_eq!(new.show("show"), format!("{before},go,rib 8,2"));
         }
+        new.i.stop(Stop::Shutdown);
+    }
+
+    /// A packet that comes together with the order to export is not lost.
+    #[test]
+    fn at_the_same_time() {
+        let (mut old, new) = (One::new(false), One::new(true));
+        let to = format!("127.0.0.1:{}", old.show("show port"));
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.send_to(b"slow", &to).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        // It is still busy, and finds both when it is done.
+        peer.send_to(b"late", &to).unwrap();
+        let (mut out, input) = handover::pair(1).unwrap();
+        old.export(&mut out);
+        out.finish().unwrap();
+        new.i.adopt(&mut input().unwrap()).unwrap();
+        // Later ones are for the successor.
+        peer.send_to(b"last", &to).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(old.show("show"), "slow,late,beat");
+        old.i.release();
+        new.i.go();
+        assert_eq!(new.show("show"), "slow,late,go,last");
         new.i.stop(Stop::Shutdown);
     }
 

@@ -188,8 +188,11 @@ if booted && command -v frr-upgrade >/dev/null; then
 	grep -q 'is going on, by process' /tmp/upgrade.log || fail "$(cat /tmp/upgrade.log)"
 	/usr/lib/frr/setup upgrade | grep -q 'this is the program that runs' || fail "the scripts of the package do nothing"
 	: >/run/frr-upgrade.pid
+	# The same version once more is another build, whose files replace those that are there.
+	rm /usr/lib/frr/ospfclient
 	frr-upgrade --force --from /tmp/release >/tmp/upgrade.log || fail "frr-upgrade: $(cat /tmp/upgrade.log)"
 	[ "$(systemctl show -p MainPID frr)" = "MainPID=$main" ] && kernel_has 0000090A || fail "frr-upgrade has restarted the service"
+	[ -x /usr/lib/frr/ospfclient ] || fail "frr-upgrade --force has not replaced the package"
 	ls /var/backups/frr-rust/packages/$f >/dev/null || fail "the package is not kept"
 	ok "frr-upgrade"
 fi

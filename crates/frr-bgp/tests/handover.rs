@@ -497,6 +497,8 @@ fn listeners_and_new_sessions() {
     let (mut a, mut b) = pair(52, 53, &extra(53), &extra(52));
     a.wait("show bgp neighbors", "= Established");
     b.wait("show bgp neighbors", "= Established");
+    // If both have connected, the OPEN of the other connection still counts when it is given up.
+    std::thread::sleep(Duration::from_secs(1));
     let (at, bt) = (a.about(53), b.about(52));
     a.replace();
     b.replace();
