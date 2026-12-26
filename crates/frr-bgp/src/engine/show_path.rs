@@ -3,6 +3,7 @@
 use super::show::Cursor;
 use super::*;
 use crate::decision::Ctx;
+use crate::text;
 use crate::wire::aspath;
 use crate::wire::nlri::{self, RouteDist};
 use serde_json::{json, Map, Value};
@@ -63,7 +64,8 @@ pub(super) fn rd_of(f: Family, k: KeyRef<'_>) -> Option<RouteDist> {
 
 /// Name of a route below its route distinguisher.
 pub(super) fn name_of(f: Family, k: KeyRef<'_>) -> String {
-    let s = k.display(f);
+    let mut s = String::new();
+    k.put(&mut s, f);
     match rd_of(f, k).map(|rd| format!("{rd}:")) {
         Some(rd) => s.strip_prefix(&rd).map_or(s.clone(), String::from),
         None => s,
@@ -76,8 +78,9 @@ const LS_KEYS: &str = "Prefix codes: E link, V node, T IP reachable prefix, S SR
 const EVPN_KEYS: &str = "EVPN type-1 prefix: [1]:[EthTag]:[ESI]:[IPlen]:[VTEP-IP]:[Frag-id]\nEVPN type-2 prefix: [2]:[EthTag]:[MAClen]:[MAC]:[IPlen]:[IP]\nEVPN type-3 prefix: [3]:[EthTag]:[IPlen]:[OrigIP]\nEVPN type-4 prefix: [4]:[ESI]:[IPlen]:[OrigIP]\nEVPN type-5 prefix: [5]:[EthTag]:[IPlen]:[IP]\n";
 
 impl Engine {
-    /// Call `g` with what the decision process of a table needs.
-    pub(super) fn judge<R>(&self, i: usize, f: Family, tab: &Tab, g: impl FnOnce(&dyn Fn(DestId) -> Vec<Rank>) -> R) -> R {
+    /// Call `g` with a function that says how the paths of a destination do. `why`: also the
+    /// reason, for which the decision process has to run again.
+    pub(super) fn judge<R>(&self, i: usize, f: Family, tab: &Tab, why: bool, g: impl FnOnce(&dyn Fn(DestId, &mut Vec<Rank>)) -> R) -> R {
         let infos: Vec<PeerInfo> = self.peers.iter().map(|p| p.as_ref().map_or(decision::LOCAL_PEER, |p| p.info())).collect();
         let need: Vec<bool> = (0..self.peers.len()).map(|p| self.needs_connected(p as PeerId)).collect();
         let cur: Cell<(DestId, Option<Prefix>)> = Default::default();
@@ -94,16 +97,18 @@ impl Engine {
             equal_cluster: self.insts[i].conf.af[f as usize].equal_cluster,
             mac: (f == Family::Evpn).then_some(&mac),
         };
-        g(&|d| {
-            cur.set((d, tab.t.key(d).prefix(f)));
+        g(&|d, out| {
+            let q = tab.t.key(d).prefix(f);
+            cur.set((d, q));
             let best = tab.t.dest(d).best as usize;
             let paths = tab.t.paths(d);
-            // It may be the best only because it was the first of equal ones.
-            let s = decision::select(&cx, paths, None, (1, 1), &mut vec![]);
-            let reason = if s.best == Some(best) { s.reason } else { "Older Path" };
+            let reason = match why.then(|| decision::select(&cx, paths, None, (1, 1), &mut vec![])) {
+                // It may be the best only because it was the first of equal ones.
+                Some(s) if s.best != Some(best) => "Older Path",
+                s => s.map_or("", |s| s.reason),
+            };
             let several = paths.iter().any(|p| p.flags & P_MULTIPATH != 0);
             let pol = &self.conf.policies;
-            let q = tab.t.key(d).prefix(f);
             let rank = |(i, p): (usize, &Path)| {
                 let (a, from) = origin(p).unwrap_or((p.attr, p.peer));
                 let (ok, metric) = if from == LOCAL { (true, 0) } else { nexthop(p, self.store.get(a), from) };
@@ -116,7 +121,8 @@ impl Engine {
                     multi: several && i == best || p.flags & P_MULTIPATH != 0,
                 }
             };
-            paths.iter().enumerate().map(rank).collect()
+            out.clear();
+            out.extend(paths.iter().enumerate().map(rank));
         })
     }
 
@@ -172,7 +178,7 @@ impl Engine {
         q.map_or(0, |q| self.vrps(inst).validate(&q, aspath::origin_as(&a.as_path)))
     }
 
-    pub(super) fn status(p: &Path, r: &Rank, internal: bool, rpki: u8) -> String {
+    pub(super) fn status(o: &mut String, p: &Path, r: &Rank, internal: bool, rpki: u8) {
         let a = match p.flags {
             f if f & P_STALE != 0 => 'S',
             _ if r.suppressed => 's',
@@ -186,7 +192,7 @@ impl Engine {
             crate::rpki::NOT_FOUND => 'N',
             _ => ' ',
         };
-        format!("{v}{a}{b}{}", if internal { 'i' } else { ' ' })
+        o.extend([v, a, b, if internal { 'i' } else { ' ' }]);
     }
 
     /// A neighbour's name, after the name of its host with `bgp default show-hostname`.
@@ -212,44 +218,46 @@ impl Engine {
         src.filter(|p| self.insts[p.inst].conf.show_nh_hostname).and_then(Peer::hostname).map_or(String::new(), |h| format!("({h})"))
     }
 
-    /// One line, or more if the name is long.
-    pub(super) fn short(&self, o: &mut String, f: Family, status: &str, name: &str, a: &Attrs, src: Option<&Peer>) {
-        let pad = |o: &mut String, s: &str, w: usize, col: usize| {
-            o.push_str(s);
-            match w.checked_sub(s.len()).filter(|n| *n > 0) {
-                Some(n) => o.extend(std::iter::repeat_n(' ', n)),
-                None => {
-                    o.push('\n');
-                    o.extend(std::iter::repeat_n(' ', col));
-                }
+    /// One line after the status, or more if the name is long.
+    pub(super) fn short(&self, o: &mut String, f: Family, name: &str, a: &Attrs, src: Option<&Peer>) {
+        // What was written since `start` is a column of this width.
+        let fill = |o: &mut String, start: usize, width: usize, next: usize| match width.saturating_sub(o.len() - start) {
+            0 => {
+                o.push('\n');
+                text::spaces(o, next);
             }
+            n => text::spaces(o, n),
         };
+        o.push(' ');
         if f.flowspec() {
-            let _ = write!(o, "{status} {:18}", if name.is_empty() { name.into() } else { format!(" {name:<30}") });
+            let _ = write!(o, "{:18}", if name.is_empty() { name.into() } else { format!(" {name:<30}") });
+            text::spaces(o, if name.is_empty() { 0 } else { 17 });
         } else {
-            let _ = write!(o, "{status} ");
-            pad(o, name, if self.wide { 45 } else { 17 }, 20);
-        }
-        if f.flowspec() {
-            o.extend(std::iter::repeat_n(' ', if name.is_empty() { 0 } else { 17 }));
-        } else {
+            let start = o.len();
+            o.push_str(name);
+            fill(o, start, if self.wide { 45 } else { 17 }, 20);
             // Our own IPv6 routes have no next hop yet.
             let own = f == Family::V6Unicast && a.nexthop == IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-            let nh = if own { Ipv6Addr::UNSPECIFIED.into() } else { scope::bare(a.nexthop) };
-            pad(o, &format!("{nh}{}", self.nexthop_host(src)), if self.wide { 41 } else { 16 }, 36);
+            let start = o.len();
+            text::address(o, if own { Ipv6Addr::UNSPECIFIED.into() } else { scope::bare(a.nexthop) });
+            o.push_str(&self.nexthop_host(src));
+            fill(o, start, if self.wide { 41 } else { 16 }, 36);
         }
         let (med, worst) = (a.has(attr::F_MED), src.is_some_and(|s| self.insts[s.inst].conf.med_missing_worst));
-        let opt = |on: bool, v: u32, w: usize| if on { format!("{v:>w$}") } else { " ".repeat(w) };
-        let path = self.path_text(a);
-        let _ = writeln!(
-            o,
-            "{}{}{:>7} {path}{}{}",
-            opt(med || worst, if med { a.med } else { u32::MAX }, if self.wide { 7 } else { 10 }),
-            opt(a.has(attr::F_LOCAL_PREF), a.local_pref, 7),
-            a.weight,
-            if path.is_empty() { "" } else { " " },
-            ["i", "e", "?"][a.origin.min(2) as usize]
-        );
+        let number = |o: &mut String, v: Option<u32>, w: usize| match v {
+            Some(v) => text::right(o, v, w),
+            None => text::spaces(o, w),
+        };
+        number(o, if med { Some(a.med) } else { worst.then_some(u32::MAX) }, if self.wide { 7 } else { 10 });
+        number(o, a.has(attr::F_LOCAL_PREF).then_some(a.local_pref), 7);
+        number(o, Some(a.weight), 7);
+        o.push(' ');
+        let start = o.len();
+        aspath::put(o, &a.as_path, self.conf.notation);
+        if o.len() > start {
+            o.push(' ');
+        }
+        o.push_str(["i\n", "e\n", "?\n"][a.origin.min(2) as usize]);
         if f == Family::Evpn {
             if let Some(n) = evpn::Nlri::parse(&a.x().nlri).filter(|n| n.esi != [0; 10] && matches!(n.kind, evpn::Kind::Host { .. } | evpn::Kind::Prefix { .. })) {
                 let _ = writeln!(o, "{:20}ESI:{}", "", nlri::octets(&n.esi));
@@ -260,8 +268,8 @@ impl Engine {
         }
     }
 
-    fn special(&self, o: &mut String, style: Style, status: &str, name: &str, a: &Attrs) {
-        let _ = write!(o, "{status} {name:<17}");
+    fn special(&self, o: &mut String, style: Style, name: &str, a: &Attrs) {
+        let _ = write!(o, " {name:<17}");
         if name.len() >= 17 {
             let _ = write!(o, "\n{:20}", "");
         }
@@ -733,14 +741,17 @@ impl Engine {
             return if js { "{}\n".into() } else { String::new() };
         };
         let i = &self.insts[inst];
-        let mut o = String::new();
+        let mut o = Cursor::paper(cur);
         // Rules in full: their own format, without a head.
         let rules = style == Style::Detail && matches!(f, Family::V4Flowspec | Family::V6Flowspec);
         let mut c = cur.take().unwrap_or_else(|| {
             if rules {
                 o += if js { "[" } else { "" };
             } else if !js {
-                o = self.table_head(inst, f, tab.version, style);
+                // Without routes there is no head for EVPN, so it waits for the first one.
+                if f != Family::Evpn {
+                    o = self.table_head(inst, f, tab.version, style);
+                }
             } else if f == Family::Evpn {
                 o.push('{');
             } else {
@@ -757,16 +768,20 @@ impl Engine {
         });
         let refused = style == Style::Received;
         let want = |k: KeyRef<'_>, d: DestId, p: &Path| (refused || p.flags & P_FILTERED == 0) && want(k, d, p);
-        let done = self.judge(inst, f.table(), tab, |ranks| {
+        let (mut ranks, mut name) = (vec![], String::new());
+        let done = self.judge(inst, f.table(), tab, js || style == Style::Detail, |judge| {
             c.step(tab, |c, d| {
                 let k = tab.t.key(d);
                 if !tab.t.paths(d).iter().any(|p| want(k, d, p)) {
                     return;
                 }
-                let ranks = ranks(d);
+                judge(d, &mut ranks);
                 if rd_family(f) && c.rd != rd_of(f, k).map(|r| r.0) {
                     let rd = rd_of(f, k).unwrap_or(RouteDist([0; 8]));
                     if !js {
+                        if f == Family::Evpn && c.rd.is_none() {
+                            o += &self.table_head(inst, f, tab.version, style);
+                        }
                         let _ = writeln!(o, "Route Distinguisher: {rd}");
                     } else {
                         let _ = write!(o, "{}\n\"{rd}\": {{", if c.rd.is_some() { "}," } else { "" });
@@ -777,12 +792,15 @@ impl Engine {
                     c.rd = Some(rd.0);
                     c.first = true;
                 }
-                let name = name_of(f, k);
+                name.clear();
+                match k {
+                    KeyRef::Raw(_) => name = name_of(f, k),
+                    _ => k.put(&mut name, f),
+                }
                 let flow = match k {
                     KeyRef::Raw(raw) if matches!(f, Family::V4Flowspec | Family::V6Flowspec) => Some(raw),
                     _ => None,
                 };
-                let name_js = flow.map_or(name.clone(), |r| format!("{name}/{}", r.len()));
                 let sep = if std::mem::replace(&mut c.first, false) { "" } else { "," };
                 if style == Style::Detail {
                     let Some((s, v)) = self.entry(inst, f, tab, d, &ranks, &want, js) else { return };
@@ -814,20 +832,23 @@ impl Engine {
                         list.push(if f == Family::Evpn { json!([v]) } else { v });
                         continue;
                     }
-                    let st = if refused { " *>".into() } else { Self::status(p, r, src.is_some_and(|s| s.kind == PeerKind::Ibgp), rpki) };
+                    match refused {
+                        true => o.push_str(" *>"),
+                        false => Self::status(&mut o, p, r, src.is_some_and(|s| s.kind == PeerKind::Ibgp), rpki),
+                    }
                     // `show bgp l2vpn evpn route` has it all in each line.
                     let each = c.rd.filter(|_| style == Style::Each).map(|rd| format!("{name} RD {}", RouteDist(rd)));
                     let name = each.as_deref().unwrap_or(if n == 0 { &name[..] } else { "" });
                     match style {
-                        Style::Tags | Style::Overlay => self.special(&mut o, style, &st, name, a),
-                        _ => self.short(&mut o, f, &st, name, a, src),
+                        Style::Tags | Style::Overlay => self.special(&mut o, style, name, a),
+                        _ => self.short(&mut o, f, name, a, src),
                     }
                 }
                 if js {
                     let list = Value::from(list);
                     let _ = match f {
                         Family::Evpn => write!(o, "{sep}\n{}: {}", json!(name), json!({ "prefix": name, "paths": list })),
-                        _ => write!(o, "{sep}\n{}: {list}", json!(name_js)),
+                        _ => write!(o, "{sep}\n{}: {list}", json!(flow.map_or(name.clone(), |r| format!("{name}/{}", r.len())))),
                     };
                 }
                 c.shown += 1;
@@ -855,7 +876,6 @@ impl Engine {
                 writeln!(o, "\n}}, \"totalRoutes\": {}, \"totalPaths\": {all}, \"numRoutes\": {n} }}", tab.t.len())
             }
             (_, Family::Evpn) if n == 0 => {
-                o.clear();
                 writeln!(o, "No EVPN prefixes exist{}", if tab.t.len() == 0 { "" } else { " that match" })
             }
             (_, Family::Evpn) if matches!(style, Style::Tags | Style::Overlay) => writeln!(o, "\nDisplayed {n} out of {} total prefixes", tab.t.len()),
@@ -902,9 +922,10 @@ impl Engine {
         };
         let mut out = vec![];
         let mut o = String::new();
-        self.judge(inst, f.table(), tab, |ranks| {
+        let mut ranks = vec![];
+        self.judge(inst, f.table(), tab, true, |judge| {
             for d in found {
-                let ranks = ranks(d);
+                judge(d, &mut ranks);
                 let shown: Vec<bool> = tab.t.paths(d).iter().zip(&ranks).map(|(p, r)| p.flags & P_FILTERED == 0 && match only {
                     "bestpath" => r.best,
                     "multipath" => r.best || p.flags & P_MULTIPATH != 0,
@@ -937,11 +958,15 @@ impl Engine {
         let tab = self.insts[inst].tabs[f.table() as usize].as_ref();
         let group = tab.and_then(|t| Some((t, t.groups.iter().find(|g| g.members.iter().any(|m| m.id == id))?)));
         let Some((tab, g)) = group else {
-            *cur = None;
-            return if js { "{}\n".into() } else { String::new() };
+            return match (cur.take(), js) {
+                // The session has ended since the last part.
+                (Some(_), _) => "% Nothing is advertised to this neighbor any more\n".into(),
+                (_, true) => "{}\n".into(),
+                _ => String::new(),
+            };
         };
         let i = &self.insts[inst];
-        let mut o = String::new();
+        let mut o = Cursor::paper(cur);
         let mut c = cur.take().unwrap_or_else(|| {
             if js {
                 let _ = write!(o, "{{ \"bgpTableVersion\": {}, \"bgpLocalRouterId\": \"{}\", \"defaultLocPrf\": {}, \"localAS\": {}, \"advertisedRoutes\": {{", tab.version, i.router_id, i.conf.default_local_pref, i.conf.asn);
@@ -980,7 +1005,8 @@ impl Engine {
                         let _ = writeln!(o, "Route Distinguisher: {}", RouteDist(c.rd.unwrap_or_default()));
                     }
                     let st = if e.src != LOCAL && self.peers[e.src as usize].as_ref().is_some_and(|p| p.kind == PeerKind::Ibgp) { " *>i" } else { " *> " };
-                    self.short(&mut o, f, st, if any { "" } else { &name }, &a, self.peers.get(e.src as usize).and_then(Option::as_ref));
+                    o.push_str(st);
+                    self.short(&mut o, f, if any { "" } else { &name }, &a, self.peers.get(e.src as usize).and_then(Option::as_ref));
                 }
                 any = true;
             }

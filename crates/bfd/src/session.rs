@@ -201,6 +201,12 @@ fn us(v: u32) -> Duration {
     Duration::from_micros(v as u64)
 }
 
+/// The distance of the points of time at which packets with this interval are sent: a power of
+/// two, so that those of all intervals coincide.
+fn step(interval: u32) -> u32 {
+    1 << (interval / 32).clamp(1, 1 << 13).ilog2()
+}
+
 impl Session {
     pub fn new(discr: u32, mode: Mode, p: Params, mut rng: Rng) -> Session {
         let state = if p.shutdown {
@@ -366,6 +372,8 @@ impl Session {
         if self.mode != Mode::Async {
             // Nobody to negotiate with; an initiator sends at its rate at once.
             (self.used_tx, self.used_rx) = (self.p.min_tx, rx);
+            // If that is more often now, not only from the next packet on.
+            self.gap = self.gap.min(us(self.interval()));
             return;
         }
         if self.echo_active {
@@ -485,6 +493,10 @@ impl Session {
         control.into_iter().chain(echo).min()
     }
 
+    /// Nothing has been heard for the detection time, or no echo packet has come back.
+    pub fn is_silent(&self, now: Instant) -> bool {
+        self.detect_at().into_iter().chain(self.echo_detect_at()).any(|t| t <= now)
+    }
     fn detect_at(&self) -> Option<Instant> {
         self.last_rx.map(|t| t + self.detection_time())
     }
@@ -494,7 +506,22 @@ impl Session {
             .map(|t| t + us(self.echo_interval()) * self.p.mult as u32)
     }
 
+    /// Echo packets and those of an S-BFD reflector are answers to ours. For as long as nothing
+    /// was sent although it was due, because a command took long or this process did not get
+    /// its turn, there is nothing to conclude from their absence.
+    fn allow_for_delay(&mut self, now: Instant) {
+        let later = |heard: Option<Instant>, sent: Option<Instant>, gap| {
+            let late = sent.map_or(Duration::ZERO, |t| now.saturating_duration_since(t + gap));
+            heard.map(|t| now.min(t + late))
+        };
+        self.echo_last_rx = later(self.echo_last_rx, self.echo_last_tx, self.echo_gap);
+        if self.mode != Mode::Async {
+            self.last_rx = later(self.last_rx, self.last_tx, self.gap);
+        }
+    }
+
     pub fn tick(&mut self, now: Instant, keys: &Filters, out: &mut Vec<Out>) {
+        self.allow_for_delay(now);
         if self.detect_at().is_some_and(|t| t <= now) {
             if matches!(self.state, SessionState::Init | SessionState::Up) {
                 self.go(SessionState::Down, Diag::ControlExpired, now);
@@ -516,7 +543,7 @@ impl Session {
             self.echo_last_tx = Some(now);
             // Without an answer to the first one, count from its departure.
             self.echo_last_rx.get_or_insert(now);
-            self.echo_gap = self.jitter(self.echo_interval());
+            self.echo_gap = self.jitter(self.echo_interval(), now);
             self.stats.echo_tx += 1;
             out.push(Out::Echo);
         }
@@ -534,10 +561,17 @@ impl Session {
         }
     }
 
-    fn jitter(&mut self, interval: u32) -> Duration {
+    /// How long to wait for the next packet, from now.
+    fn jitter(&mut self, interval: u32, now: Instant) -> Duration {
         // 6.8.7: reduced by up to 25 %; with a multiplier of 1 by at least 10 %.
-        self.rng
-            .jitter(us(interval), 75, if self.p.mult == 1 { 90 } else { 100 })
+        let gap = self.rng.jitter(us(interval), 75, if self.p.mult == 1 { 90 } else { 100 });
+        // With hundreds of sessions, waking up for each packet takes more time than sending
+        // it. So all send at the same points of time, which are a small part of the interval
+        // apart.
+        let step = us(step(interval));
+        let early = Duration::from_nanos((time::to_duration(now + gap).as_nanos() % step.as_nanos()) as u64);
+        let gap = gap.saturating_sub(early);
+        if gap < us(interval) * 3 / 4 { gap + step } else { gap }
     }
 
     fn auth_type(&self, k: &Key) -> AuthType {
@@ -615,7 +649,7 @@ impl Session {
         };
         // How the peer calculates digests shows in its packets. Before the first one, both
         // ways take turns, as FRR waits for its own if it is passive.
-        if !self.seq.sure {
+        if !self.seq.sure && self.p.key_chain.is_some() {
             self.seq.how = self.seq.how.other();
         }
         self.stats.tx += 1;
@@ -627,7 +661,7 @@ impl Session {
         if extra & FINAL == 0 {
             self.last_tx = Some(now);
             let i = self.interval();
-            self.gap = self.jitter(i);
+            self.gap = self.jitter(i, now);
         }
     }
 
@@ -802,6 +836,7 @@ impl Session {
             self.echo_active = want;
             self.renegotiate();
         }
+        self.echo_gap = self.echo_gap.min(us(self.echo_interval()));
     }
 }
 
@@ -1001,6 +1036,40 @@ mod tests {
         assert!((10..=14).contains(&(n.sent[0] - before)));
         n.cut = false;
         n.up();
+    }
+
+    /// Many sessions send at the same time, but no one at regular intervals.
+    #[test]
+    fn jitter() {
+        let start = Instant::now();
+        for (interval, mult) in [(1000, 1), (10_000, 3), (10_000, 1), (300_000, 3), (1_000_000, 3), (u32::MAX, 3)] {
+            let mut s = Session::new(1, Mode::Async, Params { mult, ..Default::default() }, Rng::new(1));
+            let (i, max) = (us(interval), us(interval) * if mult == 1 { 9 } else { 10 } / 10);
+            let mut all = std::collections::BTreeSet::new();
+            for n in 0..200 {
+                let now = start + Duration::from_nanos(n * 12_345_678);
+                let gap = s.jitter(interval, now);
+                assert!(gap >= i * 3 / 4 && gap <= max, "{interval} {mult}: {gap:?}");
+                let t = time::to_duration(now + gap).as_nanos();
+                assert_eq!(t % us(step(interval)).as_nanos(), 0);
+                all.insert(gap.as_micros() * 100 / i.as_micros());
+            }
+            assert!(*all.first().unwrap() < 78 && *all.last().unwrap() > max.as_micros() * 100 / i.as_micros() - 4, "{interval} {mult}: {all:?}");
+        }
+        for i in [0, 1] {
+            assert!(Session::new(1, Mode::Async, Params::default(), Rng::new(1)).jitter(i, start) <= us(2));
+        }
+        assert_eq!([0, 63, 10_000, 50_000, 300_000, u32::MAX].map(step), [1, 1, 256, 1024, 8192, 8192]);
+    }
+
+    /// What a new process would need is not another thing with every packet.
+    #[test]
+    fn little_to_save() {
+        let mut n = Net::new(fast(10, 3), fast(10, 3));
+        n.up();
+        let (saved, sent) = (n.s[0].save(), n.sent[0]);
+        n.run(1000, |_| false);
+        assert!(saved.is_some() && n.s[0].save() == saved && n.sent[0] > sent + 50);
     }
 
     #[test]
@@ -1267,6 +1336,93 @@ mod tests {
         }
     }
 
+    /// Where the other side only answers, a session does not end because we did not get our turn.
+    #[test]
+    fn own_delay_is_no_failure() {
+        let keys = Filters::default();
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        for (mode, echo) in [(Mode::SbfdInit(5), false), (Mode::SbfdEcho, false), (Mode::Async, true)] {
+            let mut s = Session::new(1, mode, Params { echo, mult: 3, min_tx: 50_000, min_rx: 50_000, ..Default::default() }, Rng::new(1));
+            s.set_echo_ready(true, start);
+            let mut p = Packet { diag: 0, state: Init, flags: 0, mult: 3, my_discr: 5, your_discr: 1, min_tx: 1_000_000, min_rx: 1_000_000, min_echo_rx: 50_000 };
+            s.receive(&p, None, &[], start, &keys, &mut vec![]);
+            p.state = Up;
+            s.receive(&p, None, &[], start, &keys, &mut vec![]);
+            assert_eq!(s.state, Up);
+            // Until `end`, called when it is due, except in `pause`. Returns when it went down.
+            let run = |s: &mut Session, begin: u64, end: u64, pause: std::ops::Range<u64>, cut: bool| {
+                (begin..end).filter(|t| !pause.contains(t)).find(|t| {
+                    let now = ms(*t);
+                    if s.deadline(now).is_some_and(|d| d <= now) {
+                        let mut out = vec![];
+                        s.tick(now, &keys, &mut out);
+                        if !cut && s.state == Up {
+                            match mode {
+                                Mode::Async if out.iter().any(|o| matches!(o, Out::Echo)) => s.echo_returned(None, now),
+                                Mode::Async => {}
+                                _ if !out.is_empty() => s.receive(&p, None, &[], now, &keys, &mut vec![]),
+                                _ => {}
+                            }
+                        }
+                    }
+                    s.state != Up
+                })
+            };
+            for (i, long) in [140, 160, 250, 700].into_iter().enumerate() {
+                let t = 1000 * i as u64;
+                assert_eq!(run(&mut s, t, t + 1000, t + 200..t + 200 + long, false), None, "{mode:?} {long}");
+                if mode == Mode::Async {
+                    s.receive(&p, None, &[], ms(t + 1000), &keys, &mut vec![]);
+                }
+            }
+            // A real failure is found as before, and later by the delay if there is one then.
+            let mut b = passed_on(&mut s);
+            let t = run(&mut b, 4000, 5000, 0..0, true).unwrap() - 4000;
+            assert!((100..=155).contains(&t), "{mode:?} {t}");
+            let t = run(&mut s, 4000, 5000, 4020..4320, true).unwrap() - 4320;
+            assert!((50..=155).contains(&t), "{mode:?} {t}");
+        }
+    }
+
+    /// They wait for an answer no longer than for the next packet that they send.
+    #[test]
+    fn shorter_intervals_at_once() {
+        let keys = Filters::default();
+        let start = Instant::now();
+        for mode in [Mode::SbfdInit(5), Mode::SbfdEcho, Mode::Async] {
+            let with = |ms: u32| Params { echo: true, echo_tx: ms * 1000, min_tx: ms * 1000, min_rx: ms * 1000, ..Default::default() };
+            let mut s = Session::new(1, mode, with(1000), Rng::new(1));
+            s.set_echo_ready(true, start);
+            let p = |state| Packet { diag: 0, state, flags: 0, mult: 3, my_discr: 5, your_discr: 1, min_tx: 1_000_000, min_rx: 1_000_000, min_echo_rx: 10_000 };
+            [Init, Up].into_iter().for_each(|x| s.receive(&p(x), None, &[], start, &keys, &mut vec![]));
+            let mut now = start;
+            let mut sent = 0;
+            while now < start + Duration::from_secs(10) {
+                if sent == 2 {
+                    now += Duration::from_millis(700);
+                    s.configure(with(50), now, &mut vec![]);
+                    sent += 1;
+                }
+                let mut out = vec![];
+                s.tick(now, &keys, &mut out);
+                assert_eq!(s.state, Up, "{mode:?} after {:?}", now - start);
+                let late = now + Duration::from_millis(5);
+                if mode == Mode::Async {
+                    let n = out.iter().filter(|o| matches!(o, Out::Echo)).count();
+                    (0..n).for_each(|_| s.echo_returned(None, late));
+                    sent += n;
+                    s.receive(&p(Up), None, &[], late, &keys, &mut vec![]);
+                } else if !out.is_empty() {
+                    s.receive(&p(Up), None, &[], late, &keys, &mut vec![]);
+                    sent += 1;
+                }
+                now = s.deadline(now).unwrap().max(late);
+            }
+            assert!(sent > 100, "{mode:?} {sent}");
+        }
+    }
+
     #[test]
     fn echo_detects_failure() {
         let p = Params {
@@ -1394,11 +1550,12 @@ mod tests {
         let (p, a, w) = Packet::parse(&r).unwrap();
         s.receive(&p, a, w, now, &keys, &mut out);
         assert_eq!(s.state, Up);
-        now += Duration::from_millis(301);
-        s.tick(now, &keys, &mut out);
-        assert_eq!(
-            (s.state, s.diag, s.remote.discr),
-            (Down, Diag::ControlExpired, 99)
-        );
+        let start = now;
+        while s.state == Up {
+            now = s.deadline(now).unwrap();
+            s.tick(now, &keys, &mut out);
+        }
+        assert_eq!(now - start, Duration::from_millis(300));
+        assert_eq!((s.diag, s.remote.discr), (Diag::ControlExpired, 99));
     }
 }

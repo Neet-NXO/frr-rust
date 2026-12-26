@@ -3,8 +3,9 @@
 use super::show_path::{Style, Want};
 use super::*;
 use crate::config::family;
+use crate::table::Order;
 use crate::wire::aspath;
-use crate::wire::nlri::{self, Key, KeyRef};
+use crate::wire::nlri::{self, KeyRef};
 use serde_json::json;
 use std::fmt::Write;
 
@@ -18,9 +19,12 @@ pub(super) fn uptime(s: u64) -> String {
 
 /// Large tables are shown in parts, so that neither the engine is held up nor
 /// all of the text is in memory at once. Changes in between are visible.
+#[derive(Default)]
 pub struct Cursor {
-    keys: Vec<Key>,
+    list: Order,
     at: usize,
+    /// Memory for the next part.
+    pub spare: String,
     /// Destinations and paths shown so far.
     pub(super) shown: usize,
     pub(super) paths: usize,
@@ -30,6 +34,12 @@ pub struct Cursor {
     pub(super) first: bool,
     /// Which of several tables this is about; `true`: not begun yet.
     stage: (usize, bool),
+    /// The instances and families of a command about several tables, and how many instances there
+    /// were at its beginning. Others can come meanwhile.
+    parts: Vec<(usize, Option<Family>)>,
+    insts: usize,
+    /// The update group this is about (`Group::since`), whose number can change meanwhile.
+    pub(super) group: Option<Instant>,
 }
 
 pub struct Page {
@@ -38,32 +48,39 @@ pub struct Page {
 }
 
 /// Destinations looked at per part.
-const PAGE: usize = 5000;
+const PAGE: usize = if cfg!(test) { 3 } else { 5000 };
 
 impl Cursor {
     pub(super) fn new(t: &Table) -> Cursor {
-        let mut keys: Vec<Key> = t.sorted().into_iter().map(|d| t.key(d).to_key()).collect();
-        if t.family == Family::Evpn {
+        let mut list = t.order();
+        if let (Family::Evpn, Order::Raw(v)) = (t.family, &mut list) {
             // By route distinguisher, then by type.
-            keys.sort_by_cached_key(|k| if let Key::Raw(b) = k { (b.get(1..9).map(<[u8]>::to_vec), b.clone()) } else { Default::default() });
+            v.sort_by(|(a, ..), (b, ..)| a.get(1..9).cmp(&b.get(1..9)));
         }
-        Cursor { keys, at: 0, shown: 0, paths: 0, rd: None, first: true, stage: (0, false) }
+        Cursor { list, first: true, ..Default::default() }
+    }
+
+    /// Where to write the next part.
+    pub(super) fn paper(cur: &mut Option<Cursor>) -> String {
+        let mut o = cur.as_mut().map_or(String::new(), |c| std::mem::take(&mut c.spare));
+        o.clear();
+        o
     }
 
     fn next(stage: usize) -> Cursor {
-        Cursor { keys: vec![], at: 0, shown: 0, paths: 0, rd: None, first: true, stage: (stage, true) }
+        Cursor { first: true, stage: (stage, true), ..Default::default() }
     }
 
     /// Call `f` for the destinations of the next part. Returns true at the end.
     pub(super) fn step(&mut self, tab: &Tab, mut f: impl FnMut(&mut Cursor, DestId)) -> bool {
-        let end = (self.at + PAGE).min(self.keys.len());
+        let end = (self.at + PAGE).min(self.list.len());
         for i in self.at..end {
-            if let Some(d) = tab.t.find(self.keys[i].as_ref()) {
+            if let Some(d) = self.list.get(&tab.t, i) {
                 f(self, d);
             }
         }
         self.at = end;
-        end == self.keys.len()
+        end == self.list.len()
     }
 }
 
@@ -76,17 +93,24 @@ impl Engine {
         loop {
             let p = self.page(line, from);
             o += &p.text;
-            if p.more.is_none() {
-                return o;
-            }
-            from = p.more;
+            let Some(mut c) = p.more else { return o };
+            c.spare = p.text;
+            from = Some(c);
         }
     }
 
     /// Execute one operational or configuration command.
     pub(super) fn page(&mut self, line: &str, from: Option<Cursor>) -> Page {
+        let insts = from.as_ref().map_or(self.insts.len(), |c| c.insts);
+        let at = from.as_ref().map(|c| (c.stage, c.at));
         let mut cur = from;
         let text = self.run_command(line, &mut cur);
+        // Each part comes a bit further. If this one does not, what it is about has gone, and it
+        // would never end.
+        cur = cur.filter(|c| at != Some((c.stage, c.at)));
+        if let Some(c) = &mut cur {
+            c.insts = insts;
+        }
         Page { text, more: cur }
     }
 
@@ -262,7 +286,7 @@ impl Engine {
         if let ["vrf" | "view", v, rest @ ..] = r {
             insts = match self.instance(v) {
                 Some(i) => vec![i],
-                None if *v == "all" => (0..self.insts.len()).collect(),
+                None if *v == "all" => (0..cur.as_ref().map_or(self.insts.len(), |c| c.insts)).collect(),
                 None => return format!("% BGP instance {v} not found\n"),
             };
             r = rest;
@@ -324,6 +348,9 @@ impl Engine {
                 false => list.push((i, fam)),
             }
         }
+        if let Some(c) = cur.as_mut().filter(|c| !c.parts.is_empty()) {
+            list = std::mem::take(&mut c.parts);
+        }
         let (stage, fresh) = cur.as_ref().map_or((0, true), |c| c.stage);
         if fresh {
             *cur = None;
@@ -353,16 +380,20 @@ impl Engine {
         }
         let part = self.show_one(i, f, r, js, cur);
         o += match js && part.starts_with("% ") {
-            // It is wrong for all of them, so this is all there is to say.
-            true if stage == 0 => {
+            // It is wrong for all of them, or it went wrong in the middle of a table. So this is
+            // all there is to say.
+            true if stage == 0 || !fresh => {
                 *cur = None;
                 return part;
             }
-            true => "{}",
+            true => {
+                *cur = None;
+                "{}"
+            }
             false => &part,
         };
         match cur {
-            Some(c) => c.stage = (stage, false),
+            Some(c) => (c.stage, c.parts) = ((stage, false), list),
             None => {
                 let last = stage + 1 == list.len();
                 if js && every && insts.len() > 1 && (last || first(stage + 1)) {
@@ -371,7 +402,7 @@ impl Engine {
                 if last {
                     o += if js { "}\n" } else { "" };
                 } else {
-                    *cur = Some(Cursor::next(stage + 1));
+                    *cur = Some(Cursor { parts: list, ..Cursor::next(stage + 1) });
                 }
             }
         }
@@ -419,7 +450,10 @@ impl Engine {
                 let addr = |a: &str| a.parse().ok().and_then(|a| self.by_addr.get(&(inst, a)).copied());
                 let by_name = || self.by_addr.get(&(inst, crate::config::unnumbered_id(a))).copied();
                 let Some(p) = addr(a).or_else(by_name).or_else(|| self.live_peers().find(|p| p.inst == inst && (p.name() == *a || p.addr.is_some_and(|x| scope::bare(x).to_string() == *a))).map(|p| p.id)) else {
-                    return if js { "{\n  \"bgpNoSuchNeighbor\": true\n}\n".into() } else { "% No such neighbor in this view/vrf\n".into() };
+                    // It can have gone since the last part. That is an error in JSON as well, which is
+                    // incomplete then.
+                    let begun = cur.take().is_some();
+                    return if js && !begun { "{\n  \"bgpNoSuchNeighbor\": true\n}\n".into() } else { "% No such neighbor in this view/vrf\n".into() };
                 };
                 match rest {
                     [] => self.show_neighbors(inst, fam, Some(p), false, js),

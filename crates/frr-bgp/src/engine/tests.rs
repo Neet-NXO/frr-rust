@@ -25,6 +25,7 @@ mod options;
 mod order;
 mod rib;
 mod rules;
+mod show;
 mod snmp;
 
 /// One simulated neighbour, 10.0.0.<n>.

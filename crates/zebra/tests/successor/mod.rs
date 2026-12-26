@@ -406,6 +406,8 @@ fn routes_in_motion() {
     let (_z, h) = start();
     conf(&h, TWO_LINKS);
     let (c, events) = asks_for_everything(&h, Proto::Bgp);
+    // Its own start has to be over, which the flood would delay.
+    eventually("the first one", || h.replace().is_ok());
     let all: Vec<Prefix> = (0..1000).map(|i| Prefix::v4(20 << 24 | i << 8, 24)).collect();
     let end = AtomicBool::new(false);
     /// Also if something fails, or the flood would go on.
@@ -439,8 +441,10 @@ fn routes_in_motion() {
             }
             (c, events)
         });
+        // While many others need the kernel, its answers can take longer than a hand-over waits.
+        let slow = |r: &Result<(), String>| r.as_ref().is_err_and(|e| e == "routes are being written");
         for _ in 0..4 {
-            h.replace().unwrap();
+            (0..10).map(|_| h.replace()).find(|r| !slow(r)).expect("it is too slow").unwrap();
             std::thread::sleep(Duration::from_millis(50));
         }
         drop(ending);

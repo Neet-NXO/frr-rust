@@ -15,7 +15,7 @@ use module_api::log::Level;
 use module_api::*;
 use rustix::io::retry_on_intr;
 use rustix::net::{recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
-use std::io::{self, BufReader, IoSlice, IoSliceMut, Read, Write};
+use std::io::{self, BufRead, BufReader, IoSlice, IoSliceMut, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
@@ -381,14 +381,24 @@ impl Instance for Remote {
         loop {
             let mut n = [0; 4];
             s.read_exact(&mut n).map_err(died)?;
-            let n = u32::from_le_bytes(n) as u64;
+            let mut n = u32::from_le_bytes(n) as usize;
             if n == 0 {
                 let mut b = vec![];
                 s.read_to_end(&mut b)?;
                 return wire::get(&b).unwrap_or_else(|| Err(died(io::ErrorKind::UnexpectedEof.into())));
             }
-            if io::copy(&mut (&mut s).take(n), out)? != n {
-                return Err(died(io::ErrorKind::UnexpectedEof.into()));
+            while n > 0 {
+                let b = match s.fill_buf() {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    b => b?,
+                };
+                if b.is_empty() {
+                    return Err(died(io::ErrorKind::UnexpectedEof.into()));
+                }
+                let k = b.len().min(n);
+                out.write_all(&b[..k])?;
+                s.consume(k);
+                n -= k;
             }
         }
     }

@@ -2,6 +2,7 @@
 
 use frr::server::{DONE, FOLLOW, LEFT, LOAD, LOCAL, NOTICE, ONLY, TERMINAL, WARNING};
 use std::collections::VecDeque;
+use std::ffi::CStr;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
@@ -156,13 +157,19 @@ impl Client {
         Ok(false)
     }
 
-    /// The next part of the text of an answer. `None` at its end.
-    pub fn text(&mut self) -> io::Result<Option<Vec<u8>>> {
+    /// The next part of the text of an answer goes to `out`. False at its end.
+    fn part(&mut self, out: &mut dyn Write) -> io::Result<bool> {
         let b = self.buffer()?;
-        let n = b.iter().position(|c| *c == 0).unwrap_or(b.len());
-        let part = b[..n].to_vec();
+        let n = CStr::from_bytes_until_nul(b).map_or(b.len(), CStr::count_bytes);
+        let r = out.write_all(&b[..n]);
         self.rx.consume(n.max(1));
-        Ok((n > 0).then_some(part))
+        r.map(|()| n > 0)
+    }
+
+    /// The same as it is. `None` at the end.
+    pub fn text(&mut self) -> io::Result<Option<Vec<u8>>> {
+        let mut v = vec![];
+        Ok(self.part(&mut v)?.then_some(v))
     }
 
     /// What follows the text.
@@ -189,9 +196,7 @@ impl Client {
             return Ok(None);
         }
         let mut v = vec![];
-        while let Some(b) = self.text()? {
-            v.extend(b);
-        }
+        while self.part(&mut v)? {}
         Ok(Some(String::from_utf8_lossy(&v[1..]).into_owned()))
     }
 
@@ -205,9 +210,7 @@ impl Client {
         while !self.begun()? {}
         let local = self.local()?;
         if local.is_none() {
-            while let Some(b) = self.text()? {
-                out.write_all(&b)?;
-            }
+            while self.part(out)? {}
         }
         out.flush()?;
         Ok(Answer { status: self.status()?, local })

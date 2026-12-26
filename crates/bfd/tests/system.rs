@@ -76,8 +76,9 @@ fn client_session_follows_the_link() {
     let e = next(&rx);
     assert!(e.state == SessionState::AdminDown && !e.failed(), "{e:?}");
     hb.conf("bfd\n peer 10.0.0.1 interface eth0\n  no shutdown");
-    assert_eq!(next(&rx).state, SessionState::Down);
-    assert_eq!(next(&rx).state, SessionState::Up);
+    // It is up at once if our packet has come to the neighbor before it has sent one.
+    let e = next(&rx);
+    assert!(e.state == SessionState::Up || e.state == SessionState::Down && next(&rx).state == SessionState::Up, "{e:?}");
 
     // A peer that is no longer configured says so.
     hb.conf("no bfd");
@@ -119,6 +120,34 @@ fn echo_between_ourselves() {
         !ha.show("show bfd peers counters")
             .contains("Session down events: 0")
     });
+}
+
+/// Closing their sockets takes the kernel 10 ms and more for each. Others hear of us meanwhile.
+#[test]
+fn peers_with_echo_go() {
+    if !available() {
+        return;
+    }
+    let (a, b) = (Ns::new("a"), Ns::new("b"));
+    let addrs: Vec<String> = (2..18).map(|i| format!("10.0.0.{i}/24")).collect();
+    link((&a, "eth0", "10.0.0.1/24"), (&b, "eth0", &addrs.join(" ")));
+    let every = if slow() { 200 } else { 50 };
+    let ordinary = format!("  transmit-interval {every}\n  receive-interval {every}\n");
+    let conf = |peer: &dyn Fn(u32) -> String| {
+        let echo: String = (3..18).map(|i| format!(" {}  echo-mode\n  echo-interval 200\n", peer(i))).collect();
+        format!("bfd\n {}{ordinary}{echo}", peer(2))
+    };
+    let there = |i| format!("peer 10.0.0.{i} interface eth0\n");
+    let ha = Host::start(&a, &[&bfd::MODULE], &conf(&there));
+    let hb = Host::start(&b, &[&bfd::MODULE], &conf(&|i| format!("peer 10.0.0.1 local-address 10.0.0.{i} interface eth0\n")));
+    eventually("echo running", 20, || {
+        ha.show("show bfd peers").matches("RTT").count() == 15 && hb.show("show bfd peers").matches("Status: up").count() == 16
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    ha.conf(&("bfd\n".to_string() + &(3..18).map(|i| format!(" no {}", there(i))).collect::<String>()));
+    std::thread::sleep(Duration::from_secs(1));
+    let c = hb.show("show bfd peer 10.0.0.1 local-address 10.0.0.2 counters");
+    assert!(c.contains("Session down events: 0"), "{c}");
 }
 
 #[test]

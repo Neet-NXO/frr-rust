@@ -90,6 +90,7 @@ impl Manager {
     /// From here on there is only this one.
     pub(super) fn go_on(&mut self, now: Instant) {
         self.phase = Phase::Works;
+        self.rest = None;
         // First those whose neighbors give up first.
         let mut ids: Vec<(u32, u32)> = self.sessions.values().map(|e| (e.s.interval(), e.s.discr)).collect();
         ids.sort_unstable();
