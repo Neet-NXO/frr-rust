@@ -21,7 +21,9 @@ impl<'a> Plain<'a> {
 impl Write for Plain<'_> {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         let harmful = |b: u8| (b < b' ' && b != b'\n' && b != b'\t') || b == 0x7f;
-        if !self.held && !b.iter().any(|b| *b == LEAD || harmful(*b)) {
+        // Without an end in the middle of a chunk, the compiler can look at many bytes at once.
+        let clean = |b: &[u8]| !b.iter().fold(false, |any, b| any | (*b == LEAD) | harmful(*b));
+        if !self.held && b.chunks(256).all(clean) {
             self.out.write_all(b)?;
             return Ok(b.len());
         }
@@ -73,6 +75,19 @@ mod tests {
         write!(Plain::new(&mut o), "name\0{}r# \n{}output file x\x1b[2J\r\u{9b}2J", '0', '\x04').unwrap();
         assert_eq!(String::from_utf8(o).unwrap(), "a\tb\u{e9}\nname.0r# \n.output file x.[2J..2J");
         assert_eq!(line("a\nb\x02c"), "a b c");
+    }
+
+    /// Also in long text, of which much is looked at at once.
+    #[test]
+    fn anywhere() {
+        for (bad, good) in [("\0", "."), ("\x7f", "."), ("\u{9b}", "."), ("\u{e9}", "\u{e9}"), ("\t\n", "\t\n")] {
+            for n in [0, 1, 254, 255, 256, 257, 511, 512, 700] {
+                let text = |c| "a ".repeat(400).split_at(n).0.to_string() + c + &"b~".repeat(400);
+                let mut o = vec![];
+                Plain::new(&mut o).write_all(text(bad).as_bytes()).unwrap();
+                assert_eq!(String::from_utf8(o).unwrap(), text(good));
+            }
+        }
     }
 
     /// Output arrives in pieces that end anywhere.

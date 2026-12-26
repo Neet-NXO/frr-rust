@@ -59,6 +59,9 @@ use std::time::{Duration, Instant};
 const GRACE: Duration = Duration::from_millis(200);
 /// The kernel shuts an interface down before it deletes it, with those on top of it.
 const ENDING: Duration = Duration::from_millis(500);
+/// How long to leave the events of the kernel alone when they come one after the other. Who adds
+/// many routes spends a third of the time on waking us up, if we wait for each.
+const REST: Duration = Duration::from_millis(1);
 /// First delay before trying a refused route again; doubles each time.
 const RETRY: Duration = Duration::from_secs(1);
 /// Batches handed to the kernel thread at a time. Few, so that routes that
@@ -524,6 +527,9 @@ struct Server {
     rx: Receiver<Cmd>,
     waker: Arc<Wake>,
     mon: NlSock,
+    /// When the kernel had last something to say, and until when we do not listen.
+    heard: Option<Instant>,
+    rest: Option<Instant>,
     ctl: NlSock,
     dp_pid: u32,
     /// The socket of the thread, for another process.
@@ -648,7 +654,7 @@ impl Server {
         let tap = Tap::default();
         ctl.tap = Some(tap.clone());
         let mut s = Server {
-            opt, rx, waker, mon, ctl, dp_pid: dp.pid, dp_fd: dp.as_fd().try_clone_to_owned()?,
+            opt, rx, waker, mon, heard: None, rest: None, ctl, dp_pid: dp.pid, dp_fd: dp.as_fd().try_clone_to_owned()?,
             dp_tx: None, dp_thread: None, in_flight: 0, written: (0, 0, 0),
             net: Net::default(), net_dirty: true, conf: Config::default(), ifs: HashMap::new(), vrf_gone: HashMap::new(), speeds: HashMap::new(),
             rib: Rib::new(range), connected: HashSet::new(), statics: Default::default(), routing: Default::default(),
@@ -730,13 +736,20 @@ impl Server {
         }
         let mut more = true;
         loop {
-            let timeout = if more || self.net_dirty || self.stopping.is_some() { 0 } else { self.timeout() };
-            let mut fds = [sys::watch(&self.mon.raw(), false), sys::watch(&*self.waker, false)];
-            sys::poll(&mut fds, u64::try_from(timeout).ok().map(Duration::from_millis));
-            if fds[0].revents != 0 || self.net_dirty {
+            let busy = more || self.net_dirty || self.stopping.is_some();
+            let mut wait = if busy { Some(Duration::ZERO) } else { self.timeout() };
+            let mut fds = [sys::watch(&*self.waker, false), sys::watch(&self.mon.raw(), false)];
+            let mut n = fds.len();
+            if let Some(t) = self.rest.map(|t| t.saturating_duration_since(now())).filter(|t| !busy && !t.is_zero()) {
+                wait = Some(wait.map_or(t, |w| w.min(t)));
+                n = 1;
+            }
+            sys::poll(&mut fds[..n], wait);
+            // A command comes after everything that has happened before.
+            if fds[1].revents != 0 || self.net_dirty || n == 1 && fds[0].revents != 0 {
                 self.settle_net();
             }
-            if fds[1].revents != 0 {
+            if fds[0].revents != 0 {
                 self.waker.clear();
                 more = true;
             }
@@ -757,29 +770,34 @@ impl Server {
             if let Some(keep) = self.stopping {
                 return self.stop(keep);
             }
-            self.timers();
-            self.settle_rib();
-            self.settle_pbr();
-            // With the marks and tables that they refer to.
-            if self.filters_dirty && self.rules.loaded.is_some() && !self.pbr.unfinished && !self.net_dirty && !self.rules.locked() && !self.is_leaving() {
-                self.filters_dirty = false;
-                self.rules.asked = true;
-                let t = self.evpn_filters() + &self.flow_filters() + &self.pbr_filters();
-                self.filters.set(t);
-            }
-            more |= self.finish_pbr();
-            self.mlag_flush();
-            let locked = self.rules.locked();
-            self.feed();
-            // It is the turn of the filters again.
-            more |= locked && !self.rules.locked();
+            more |= self.settle();
             if self.leave.is_some() && !self.try_leave() {
                 return;
             }
         }
     }
 
-    fn timeout(&self) -> i32 {
+    /// Do what follows from everything that has come. True: again at once.
+    fn settle(&mut self) -> bool {
+        self.timers();
+        self.settle_rib();
+        self.settle_pbr();
+        // With the marks and tables that they refer to.
+        if self.filters_dirty && self.rules.loaded.is_some() && !self.pbr.unfinished && !self.net_dirty && !self.rules.locked() && !self.is_leaving() {
+            self.filters_dirty = false;
+            self.rules.asked = true;
+            let t = self.evpn_filters() + &self.flow_filters() + &self.pbr_filters();
+            self.filters.set(t);
+        }
+        let more = self.finish_pbr();
+        self.mlag_flush();
+        let locked = self.rules.locked();
+        self.feed();
+        // It is the turn of the filters again.
+        more || locked && !self.rules.locked()
+    }
+
+    fn timeout(&self) -> Option<Duration> {
         let t = now();
         let soon = self.ifs.values().any(|i| !i.missing.is_empty() || i.gone.is_some() || i.lowered.is_some()) || !self.vrf_gone.is_empty();
         let hold = self.holds.values().map(|h| h.until).min();
@@ -789,7 +807,7 @@ impl Server {
             .flatten()
             .min()
             // Rounded up, or the last millisecond would be spent spinning.
-            .map_or(-1, |d| d.saturating_duration_since(t).as_millis().min(3_600_000) as i32 + 1)
+            .map(|d| d.saturating_duration_since(t) + Duration::from_millis(1))
     }
 
     fn settle_rib(&mut self) {
@@ -1143,6 +1161,8 @@ impl Server {
                 }
             }
             Cmd::Configure(filters, lines, tx) => {
+                // What has been changed on the system before comes before this.
+                self.settle_net();
                 let old = self.failures();
                 let filters = filters.and_then(|f| self.delay_filters(*f));
                 if let Some(f) = filters {
@@ -1161,6 +1181,8 @@ impl Server {
                 let _ = tx.send(r);
             }
             Cmd::Cli(line, tx) => {
+                // The same.
+                self.settle_net();
                 let r = self.command(&line);
                 let _ = tx.send(r);
             }
@@ -1380,12 +1402,19 @@ impl Server {
     /// Read all pending events.
     fn drain(&mut self) {
         let pid = self.dp_pid;
+        let mut first = true;
         loop {
             // Borrowed separately so that events can be handled while parsing.
             let mut ev = vec![];
             match self.mon.recv(false) {
                 Ok(None) => return,
-                Ok(Some(b)) => Msgs(b).for_each(|m| ev.extend(parse_event(&m, pid))),
+                Ok(Some(b)) => {
+                    if std::mem::take(&mut first) {
+                        let t = now();
+                        self.rest = self.heard.replace(t).filter(|h| t - *h < 2 * REST).map(|_| t + REST);
+                    }
+                    Msgs(b).for_each(|m| ev.extend(parse_event(&m, pid)));
+                }
                 Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
                     crate::log!("kernel events were lost; comparing everything");
                     self.resync_at = Some(now());
@@ -1874,13 +1903,15 @@ impl Server {
         // Interfaces and VRFs of ours that were deleted.
         let expired = |g: Instant| t >= g + GRACE;
         for (name, s) in &mut self.ifs {
-            if !s.gone.is_some_and(expired) {
+            let Some(gone) = s.gone else { continue };
+            let kind = self.conf.ifs.get(name).and_then(|c| c.kind.as_ref());
+            // If the parent is gone as well, come back together with it, however soon that is.
+            let orphan = kind.and_then(|k| k.parent()).is_some_and(|p| self.net.by_name(p).is_none());
+            if !orphan && !expired(gone) {
                 continue;
             }
             s.gone = None;
-            let kind = self.conf.ifs.get(name).and_then(|c| c.kind.as_ref());
-            // If the parent is gone as well, come back together with it.
-            if kind.is_some_and(|k| k.parent().is_none_or(|p| self.net.by_name(p).is_some())) {
+            if !orphan && kind.is_some() {
                 crate::log!("{name} was deleted on the system");
                 self.conf.ifs.remove(name);
             }
@@ -2216,7 +2247,7 @@ impl Server {
                 self.conf.statics.retain(|s| s.vrf != *name);
                 self.ifs.remove(*name);
                 match self.net.by_name(name) {
-                    Some(l) if l.is_vrf() => net::delete_link(&mut self.ctl, l.index).map_err(|e| e.to_string().into()),
+                    Some(l) if l.is_vrf() => self.delete_link(l.index),
                     _ => Ok(()),
                 }
             }
@@ -2236,7 +2267,7 @@ impl Server {
                 self.ifs.remove(*name);
                 let Some(l) = self.net.by_name(name) else { return Ok(()) };
                 if c.as_ref().is_some_and(|c| c.kind.is_some()) || !matches!(l.kind.as_str(), "" | "vrf") {
-                    return net::delete_link(&mut self.ctl, l.index).map_err(|e| e.to_string().into());
+                    return self.delete_link(l.index);
                 }
                 // Hardware stays; take back what was configured.
                 for a in c.into_iter().flat_map(|c| c.addrs) {
@@ -2406,6 +2437,13 @@ impl Server {
         }
     }
 
+    /// The next line may create it again. It must not take our own deletion for one on the system.
+    fn delete_link(&mut self, index: u32) -> Result<(), CmdError> {
+        let r = net::delete_link(&mut self.ctl, index);
+        self.drain();
+        r.map_err(|e| e.to_string().into())
+    }
+
     /// Try again what was refused earlier.
     fn retry(&mut self, name: &str) {
         if let Some(s) = self.ifs.get_mut(name) {
@@ -2437,6 +2475,8 @@ impl Server {
         let t = table.or(current).or(self.conf.vrfs.get(name).copied());
         let t = t.unwrap_or_else(|| (1001..).find(|t| !used(*t)).expect("a free table"));
         self.conf.vrfs.insert(name.into(), t);
+        // This is newer than its deletion on the system.
+        self.vrf_gone.remove(name);
         self.retry(name);
         Ok(())
     }
@@ -2458,6 +2498,8 @@ impl Server {
                 }
                 c.kind = Some(k);
                 c.up = c.up.or(Some(true));
+                // This is newer than its deletion on the system. The same goes for addresses.
+                s.gone = None;
                 Ok(())
             }),
             ["shutdown"] => {
@@ -2489,6 +2531,7 @@ impl Server {
             ["no", "description", ..] => {
                 c.descr = None;
                 index.map_or(Ok(()), |i| {
+                    s.seen.iter_mut().for_each(|o| o.alias.clear());
                     self.net.links.entry(i).and_modify(|l| l.alias.clear());
                     net::set_alias(ctl, i, "").map_err(text)
                 })
@@ -2554,7 +2597,11 @@ impl Server {
             ["master", m] => check_name(m).map(|m| c.master = Some(m)),
             ["no", "master" | "vrf", ..] => {
                 c.master = None;
-                index.filter(|_| master != 0).map_or(Ok(()), |i| net::set_master(ctl, i, 0).map_err(text))
+                index.filter(|_| master != 0).map_or(Ok(()), |i| {
+                    // Not to be taken for a change on the system, if another one follows.
+                    s.seen.iter_mut().for_each(|o| o.master = 0);
+                    net::set_master(ctl, i, 0).map_err(text)
+                })
             }
             ["bandwidth", b] => b.parse().ok().filter(|b| (1..=1_000_000).contains(b)).map(|b| c.bandwidth = Some(b)).ok_or("invalid bandwidth".into()),
             ["no", "bandwidth", ..] => {
@@ -2574,6 +2621,7 @@ impl Server {
                 match (a.parse::<Ipv4Addr>(), p.parse::<Cidr>()) {
                     (Ok(a), Ok(Cidr { addr: IpAddr::V4(p), len })) => {
                         let a = Cidr { addr: a.into(), len };
+                        s.applied.remove(&a);
                         c.addrs.insert(a);
                         c.addr_options.insert(a, AddrOptions { peer: Some(p), label });
                         Ok(())
@@ -2582,6 +2630,7 @@ impl Server {
                 }
             }
             ["ip", "address", a, "label", l] => a.parse::<Cidr>().map(|a| {
+                s.applied.remove(&a);
                 c.addrs.insert(a);
                 c.addr_options.insert(a, AddrOptions { peer: None, label: Some(l.to_string()) });
             }),
@@ -2589,6 +2638,7 @@ impl Server {
                 if a.addr.is_ipv6() != (w[0] == "ipv6") {
                     return Err(format!("{a} is of the wrong address family"));
                 }
+                s.applied.remove(&a);
                 c.addrs.insert(a);
                 Ok(())
             }),

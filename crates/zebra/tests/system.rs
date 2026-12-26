@@ -11,6 +11,7 @@ mod successor;
 
 use rib_api::*;
 use router::{Handle, Zebra};
+use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
@@ -1437,6 +1438,85 @@ fn evpn_multihoming() {
     ip("link set u1 up");
     eventually("bond released", || ip("link show m0").contains(",UP") && ip("link show bond1").contains("LOWER_UP"));
     assert_eq!(net_index("bond1"), bond);
+}
+
+/// Events that come one after the other are read together, a little later. But who asks something
+/// finds all that has happened before.
+#[test]
+fn many_events_at_once() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    ip("link add u0 type veth peer u1");
+    ip("address add 10.0.0.1/24 dev u0");
+    ip("link set u1 up");
+    ip("link set u0 up");
+    let batch = |lines: String| {
+        let mut c = Command::new("ip").args(["-batch", "-"]).stdin(Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all(lines.as_bytes()).unwrap();
+        assert!(c.wait().unwrap().success());
+    };
+    for i in 0..100 {
+        batch((0..5).map(|n| format!("route add 20.{i}.{n}.0/24 via 10.0.0.9\n")).collect());
+        let s = h.run("show ip route kernel").unwrap();
+        assert!(s.contains(&format!("20.{i}.0.0/24")) && s.contains(&format!("20.{i}.4.0/24")), "{i}: {s}");
+    }
+    let n = 20_000;
+    batch((0..n).map(|n| format!("route add 30.{}.{}.0/24 via 10.0.0.9\n", n / 256, n % 256)).collect());
+    assert_eq!(h.run("show ip route kernel").unwrap().matches("/24").count(), 500 + n);
+    ip("route del 20.0.0.0/24");
+    // Nobody asks for it.
+    eventually("route to go", || !h.run("show ip route kernel").unwrap().contains("20.0.0.0/24"));
+}
+
+/// What is configured counts, although the same was deleted right before: with a command, or on the
+/// system.
+#[test]
+fn deleted_and_configured_again() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    let bridge = "interface br0\ninterface br0 type bridge\ninterface br0 ip address 10.0.1.1/24\n";
+    let all = format!("{bridge}interface br1 type bridge\ninterface m0 type macvlan parent br0\ninterface m0 ip address 10.0.2.1/24
+interface a0 type veth peer a1\ninterface a0 ip address 10.0.3.1/24\ninterface a0 master br1\ninterface a0 description old");
+    conf(&h, &all);
+    let there = |dev: &str, addr: &str| ip_ok(&format!("link show {dev}")) && ip(&format!("addr show {dev}")).contains(addr);
+    let stays = |what: &str| {
+        wait();
+        let c = h.run("show running-config").unwrap();
+        for (d, a) in [("br0", "10.0.1.1/24"), ("m0", "10.0.2.1/24"), ("a0", "10.0.3.1/24")] {
+            assert!(there(d, a) && c.contains(a), "{what}: {d}\n{c}");
+        }
+        c
+    };
+    stays("at first");
+    let at_once = |l: &str| {
+        let r = h.configure(l.lines().map(String::from).collect());
+        assert!(r.iter().all(|r| *r == Ok(String::new())), "{l}: {r:?}");
+    };
+    let one_by_one = |l: &str| l.lines().for_each(|l| assert_eq!(h.run(l), Ok(String::new()), "{l}"));
+    let ways: [&dyn Fn(&str); 2] = [&at_once, &one_by_one];
+    for (i, go) in ways.into_iter().enumerate() {
+        let (old, new) = if i == 0 { ("br1", "br0") } else { ("br0", "br1") };
+        go(&format!("no interface br0\n{bridge}interface a0 no ip address 10.0.3.1/24\ninterface a0 ip address 10.0.3.1/24"));
+        stays("with commands");
+        go(&format!("interface a0 no master {old}\ninterface a0 master {new}\ninterface a0 no description\ninterface a0 description new{i}"));
+        let c = stays("settings");
+        assert!(c.contains(&format!("description new{i}")) && ip("link show a0").contains(&format!("master {new}")), "{c}");
+        ip("addr del 10.0.3.1/24 dev a0");
+        ip("link del br0");
+        go(&format!("{bridge}interface a0 ip address 10.0.3.1/24"));
+        stays("on the system");
+    }
+    // Something else is no reason to bring them back.
+    ip("link del br0");
+    ip("addr del 10.0.3.1/24 dev a0");
+    conf(&h, "interface a0 description x");
+    wait();
+    let c = h.run("show running-config").unwrap();
+    assert!(!ip_ok("link show br0") && !there("a0", "10.0.3.1") && !c.contains("10.0.3.1") && !c.contains("10.0.1.1"), "{c}");
 }
 
 /// The kernel says of some settings only that something has changed. That is no reason to set

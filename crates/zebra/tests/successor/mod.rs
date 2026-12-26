@@ -425,12 +425,16 @@ fn routes_in_motion() {
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
-        for _ in 0..4 {
-            h.replace().unwrap();
+        // While many others need the kernel, its answers can take longer than a hand-over waits.
+        let slow = |r: &Result<(), String>| r.as_ref().is_err_and(|e| e == "routes are being written");
+        let r: Result<Vec<_>, _> = (0..4).map(|_| {
+            let r = (0..10).map(|_| h.replace()).find(|r| !slow(r)).unwrap_or(Err("too slow".into()));
             std::thread::sleep(Duration::from_millis(50));
-        }
+            r
+        }).collect();
         end.store(true, Ordering::Relaxed);
         flood.join().unwrap();
+        r.unwrap();
     });
     c.sync(1).unwrap();
     while events.recv_timeout(Duration::from_secs(20)).unwrap() != RibEvent::Synced(1) {}

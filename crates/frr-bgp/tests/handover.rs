@@ -255,6 +255,16 @@ fn long_messages_cut() {
     assert_eq!(d.about(64)["connectionsEstablished"], 1);
 }
 
+/// Until all routes from the beginning have come, which may take longer than one would think.
+fn synced(m: &mut Manual) {
+    let start = Instant::now();
+    m.s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    while m.msg().expect("the session goes on") != wire::update::end_of_rib(Family::V4Unicast) {
+        assert!(start.elapsed() < Duration::from_secs(40));
+        m.s.write_all(&wire::keepalive()).unwrap();
+    }
+}
+
 /// Read messages for this time, sending KEEPALIVEs. Returns how many UPDATEs there were, and
 /// the longest pause.
 fn listen(m: &mut Manual, time: Duration) -> (usize, Duration) {
@@ -284,7 +294,7 @@ fn it_takes_longer_than_the_hold_time() {
         m.establish(&Manual::open(45));
         m.s.write_all(&announce(0, 10, "127.0.0.45")).unwrap();
         d.wait("show memory", "11 prefixes");
-        listen(&mut m, Duration::from_millis(500));
+        synced(&mut m);
         let t = std::thread::spawn(move || {
             let r = listen(&mut m, Duration::from_secs(10));
             (m, r)
@@ -318,7 +328,7 @@ fn the_successor_dies() {
         m.s.write_all(&wire::keepalive()).unwrap();
     }
     d.updates(47, 20_000);
-    listen(&mut m, Duration::from_millis(500));
+    synced(&mut m);
     for wait in [0, 50] {
         let (mut out, input) = handover::pair(1).unwrap();
         let t = std::thread::spawn(move || {
