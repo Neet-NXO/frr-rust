@@ -1,7 +1,7 @@
 # frr-rust
 
 [![CI](https://github.com/neet-nxo/frr-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/neet-nxo/frr-rust/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: GPL-2.0-or-later](https://img.shields.io/badge/license-GPL--2.0--or--later-blue.svg)](LICENSE)
 
 English | [简体中文](README.zh-CN.md)
 
@@ -673,8 +673,10 @@ The GitHub workflow runs Clippy, all tests and the package build. In a pull requ
 
 ## License
 
-frr-rust is licensed under the [MIT License](LICENSE).
+frr-rust is free software under the [GNU General Public License](LICENSE), version 2 or, at your option, any later version (`GPL-2.0-or-later`). FRR is distributed under the same license. Versions 1.0.0, 10.7.1 and 10.7.1-1 were released under the MIT License.
 
-The YANG modules in `crates/northbound/yang/` and the interface definitions in `crates/northbound/proto/` originate from FRR and the IETF and remain under their respective licenses, except for `frr-pathd`, `frr-deviations-ietf-key-chain` and `ietf-syslog-types`, which were written for this project. See [`debian/copyright`](debian/copyright) for details.
+The programs also contain third-party libraries. Some of them are available only under the Apache License 2.0, which is compatible with version 3 of the GPL but not with version 2, so the compiled programs as a whole are distributed under version 3. The packages contain the notices of all libraries in `third-party-licenses.txt`, in the directory `/usr/share/doc/frr-rust`.
+
+The YANG modules in `crates/northbound/yang/` and the interface definitions in `crates/northbound/proto/` originate from FRR and the IETF and remain under their respective licenses, except for `frr-pathd`, `frr-deviations-ietf-key-chain` and `ietf-syslog-types`, which were written for this project. The patches `tools/sharpd-prefixes.patch` and `tools/uml.patch`, which are used only for benchmarks and tests, change files of FRR and Linux and are under the licenses of those files. See [`debian/copyright`](debian/copyright) for details.
 
 This project is not affiliated with the FRRouting project.
