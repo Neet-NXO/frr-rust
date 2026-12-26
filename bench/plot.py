@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Draws docs/images/performance.*.svg from the results of compare.py.
+"""Draws docs/images/performance.*.svg and cpu-time.*.svg from the results of compare.py.
 
     plot.py [RESULTS]          the charts, in English and Chinese, for light and dark pages
     plot.py --table [RESULTS]  the numbers, as the table for README.md
 
-Each point is the median of frr-rust divided by the median of FRR.
+Each point and each bar is the median of frr-rust divided by the median of FRR.
 """
 import json, os, statistics, sys
 from html import escape
@@ -35,6 +35,7 @@ ITEMS = {
 TEXT = {
     "en": {
         "title": "frr-rust compared with FRR: FRR = 100%, lower is better",
+        "bars": ("CPU time: frr-rust ÷ FRR 10.7.1", "below 1: less CPU time", "FRR = 1"),
         "frr": "FRR 10.7.1", "rust": "frr-rust",
         "cpu": ("CPU time", "{n} workloads, highest first"),
         "seconds": ("Completion time", "{n} workloads, highest first; the duration of the other {rest} is set by timers or by the test"),
@@ -43,6 +44,7 @@ TEXT = {
     },
     "zh-CN": {
         "title": "frr-rust 与原版 FRR 对比：原版 = 100%，越低越好",
+        "bars": ("CPU 时间：frr-rust ÷ 原版 FRR 10.7.1", "小于 1 更省", "原版 = 1"),
         "frr": "原版 FRR 10.7.1", "rust": "frr-rust",
         "cpu": ("CPU 时间", "{n} 项负载，从高到低"),
         "seconds": ("完成时间", "{n} 项负载，从高到低；另外 {rest} 项的时长由协议定时器或测试决定，未列入"),
@@ -74,13 +76,47 @@ def ratios(d, metric):
     return sorted(v, reverse=True)
 
 
+def texts(out, c):
+    def text(x, y, s, size=12, fill="ink", weight=400, anchor="start", more=""):
+        out.append(f'<text x="{x:.1f}" y="{y:.1f}" font-size="{size}" fill="{c[fill]}" font-weight="{weight}" text-anchor="{anchor}"{more}>{escape(s)}</text>')
+    return text
+
+
+def svg(out, c, font, width, height, title):
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="{escape(title)}" font-family="{font}">\n'
+            f'<rect width="100%" height="100%" fill="{c["surface"]}"/>\n' + "\n".join(out) + "\n</svg>\n")
+
+
+def bars(d, lang, mode):
+    """The CPU time alone, as a ratio."""
+    t, c = TEXT[lang], COLORS[mode]
+    title, note, one = t["bars"]
+    out = []
+    text = texts(out, c)
+    v = ratios(d, "cpu")
+    width, left, right, top, row, bar = 960, 226 if lang == "en" else 200, 880, 84, 26, 16
+    at = lambda p: left + (right - left) * p / v[0][0]
+    out.append(f'<text x="24" y="34" font-size="17" fill="{c["ink"]}" font-weight="600">{escape(title)}<tspan dx="12" font-size="13" font-weight="400" fill="{c["dim"]}">{escape(note)}</tspan></text>')
+    bottom = top + row * len(v)
+    for n, (p, k) in enumerate(v):
+        y = top + row * n
+        x = at(p)
+        text(24, y + row / 2 + 4.5, ITEMS[k][list(TEXT).index(lang)], 13)
+        out.append(f'<path d="M{left},{y + (row - bar) / 2}H{x - 3:.1f}q3,0 3,3v{bar - 6}q0,3 -3,3H{left}z" fill="{c["rust"]}"/>')
+        text(width - 24, y + row / 2 + 4.5, f"{p / 100:.2f}", 13, weight=600, anchor="end")
+    # The line of FRR, over the bars with an edge in the colour of the page.
+    x = at(100)
+    out.append(f'<line x1="{x:.1f}" x2="{x:.1f}" y1="{top - 4}" y2="{bottom + 2}" stroke="{c["surface"]}" stroke-width="5"/>')
+    out.append(f'<line x1="{x:.1f}" x2="{x:.1f}" y1="{top - 4}" y2="{bottom + 2}" stroke="{c["frr"]}" stroke-width="2"/>')
+    text(x, top - 11, one, 12, "dim", anchor="middle")
+    return svg(out, c, t["font"], width, bottom + 20, f"{title} ({note})")
+
+
 def chart(d, lang, mode):
     t, c = TEXT[lang], COLORS[mode]
     i = list(TEXT).index(lang)
-    out, y = [], 0
-
-    def text(x, y, s, size=12, fill="ink", weight=400, anchor="start", more=""):
-        out.append(f'<text x="{x:.1f}" y="{y:.1f}" font-size="{size}" fill="{c[fill]}" font-weight="{weight}" text-anchor="{anchor}"{more}>{escape(s)}</text>')
+    out = []
+    text = texts(out, c)
 
     def series(points, color):
         out.append(f'<polyline points="{" ".join(f"{x:.1f},{y:.1f}" for x, y in points)}" fill="none" stroke="{c[color]}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>')
@@ -117,9 +153,7 @@ def chart(d, lang, mode):
             text(x, yy - 11 if p >= 100 or p < 20 else yy + 20, f"{p:.0f}%", 12, weight=600, anchor="middle")
             text(x + 6, y0 + PLOT + 18, ITEMS[k][i], 12, anchor="end", more=f' transform="rotate(-45 {x + 6:.1f} {y0 + PLOT + 18:.1f})"')
         top = y0 + PLOT + names + 34
-    height = top - 30
-    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{height}" viewBox="0 0 {WIDTH} {height}" role="img" aria-label="{escape(t["title"])}" font-family="{t["font"]}">\n'
-            f'<rect width="100%" height="100%" fill="{c["surface"]}"/>\n' + "\n".join(out) + "\n</svg>\n")
+    return svg(out, c, t["font"], WIDTH, top - 30, t["title"])
 
 
 def table(d):
@@ -144,8 +178,9 @@ def main():
     os.makedirs(f"{HERE}/../docs/images", exist_ok=True)
     for lang in TEXT:
         for mode in COLORS:
-            with open(f"{HERE}/../docs/images/performance.{lang}{mode}.svg", "w") as f:
-                f.write(chart(d, lang, mode))
+            for name, draw in (("performance", chart), ("cpu-time", bars)):
+                with open(f"{HERE}/../docs/images/{name}.{lang}{mode}.svg", "w") as f:
+                    f.write(draw(d, lang, mode))
 
 
 if __name__ == "__main__":
