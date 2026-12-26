@@ -1,25 +1,29 @@
-# frr-rust
+# frr-rust：FRRouting（FRR）的 Rust 重构版
 
 [![CI](https://github.com/neet-nxo/frr-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/neet-nxo/frr-rust/actions/workflows/ci.yml)
 [![License: GPL-2.0-or-later](https://img.shields.io/badge/license-GPL--2.0--or--later-blue.svg)](LICENSE)
 
 [English](README.md) | 简体中文
 
-frr-rust 是使用 Rust 编写的 Linux 路由协议套件。项目以 [FRRouting](https://frrouting.org)（FRR）10.7.1 为参照版本重新实现其功能，并沿用 `frr.conf` 配置语法和 `vtysh` 命令行。版本编号沿用 FRR 的编号（见[版本编号](#版本编号)）。frr-rust 为独立项目，不是 FRRouting 的发布版本。
+frr-rust 是 [FRRouting](https://frrouting.org/)（FRR）的 Rust 重构版，以 FRR 10.7.1 为参照版本。它是用于 Linux 的路由协议套件，支持 BGP、OSPF、IS-IS、EVPN、MPLS、SRv6、PIM 等协议。frr-rust 兼容现有的 FRR 配置，在[已进行的测试](#性能)中 CPU 时间和内存占用低于 FRR，以事务方式应用配置变更（`commit` 和回滚），并修复了 FRR 的若干缺陷。
+
+frr-rust 为独立的非盈利项目。本仓库不是 FRRouting 官方仓库，与 FRRouting 项目没有从属关系，也未获其认可。官方仓库为 [FRRouting/frr](https://github.com/FRRouting/frr)。
+
+本项目持续开发，新的功能需求可通过 [Issues](https://github.com/neet-nxo/frr-rust/issues) 提出，并将尽量实现。[FRR 不具备的功能](#frr-不具备的功能)列出 frr-rust 在 FRR 10.7.1 之外已经提供的功能。版本编号沿用 FRR 的编号（见[版本编号](#版本编号)）。
 
 > [!IMPORTANT]
 > 10.7.1 版本已在生产环境中进行测试。除配置语法略有差异外，所使用的功能均正常运行，符合预期。测试涉及的功能见[生产环境测试](#生产环境测试)，其他功能仅在实验环境中测试。本项目未经第三方安全审计。
 
 ## 特性
 
+- 现有的 `frr.conf` 无需转换即可使用，`vtysh` 的操作方式与 FRR 相同。少数语句[尚不支持](docs/frr-differences.md#尚未实现)，会被拒绝并返回错误信息，安装脚本在更改系统之前予以报告。部分[默认值](#行为差异)与 FRR 不同。
+- 在 140 万条 BGP 路径的测试中（包括将路由安装到内核），frr-rust 的收敛时间为 2.5 秒，CPU 时间为 3.2 秒，内存占用为 184 MB；FRR 分别为 15.4 秒、33.9 秒和 1750 MB。在全部 18 个测试项目中，frr-rust 的 CPU 时间为 FRR 的 5% 至 100%，仅在空闲时与 FRR 相同；内存占用为 FRR 的 8% 至 85%。详见[性能](#性能)。
+- 所有协议的配置变更均可以事务方式应用。`configure transaction` 收集变更，`show | compare` 显示差异，`commit check` 检查有效性，`commit` 一次性应用全部变更。`commit confirmed` 在未经确认时自动撤销变更，`rollback configuration N` 恢复到最近 20 个版本之一。详见[查看和检查变更](#查看和检查变更)。
+- 修复了 FRR 10.7.1 的若干缺陷。例如：EIGRP 撤销邻居通告为不可达的路由；使用远程 LFA 时，IS-IS 在链路故障后切换到备份路径，而 `isisd` 会异常退出；BFD 的 SHA1 认证符合 RFC 5880；`addpath-tx-best-selected N` 发送 N 条路径，而非 N+1 条。详见[行为差异](#行为差异)和[完整列表](docs/frr-differences.md#修复的-frr-问题)。
 - 每个协议运行在独立的进程中。协议进程异常退出后，主进程会将其重新启动并恢复配置，其间该协议的路由保留在内核中。
-- 自 10.7.1 版起，frr-rust 可在运行期间升级。各协议进程将会话和状态移交给接替的新进程，转发不中断。详见[升级](#升级)。
-- 在 140 万条 BGP 路径的测试中（包括将路由安装到内核），frr-rust 的收敛时间为 2.5 秒，内存占用为 184 MB；FRR 分别为 15.4 秒和 1750 MB。详见[性能](#性能)。
 - 报文解析全部使用安全的 Rust 代码。在本仓库中，`unsafe` 代码仅存在于 [`crates/sys`](crates/sys)，其他 crate 均由编译器禁止使用。
-- 所有协议的配置变更均支持事务方式，提供差异比较、有效性检查、限时确认和自动回滚。
 - 可通过配置创建和管理接口、地址与 VRF，并与内核双向同步。
 - 内置 MLAG，不需要 `clagd` 等外部 MLAG 守护进程。
-- 现有的 `frr.conf` 无需转换即可使用。少数[例外](docs/frr-differences.md#尚未实现)会被拒绝并返回错误信息，安装脚本在更改系统之前予以报告。
 
 FRR 不提供的功能见[与 FRR 的对比](#与-frr-的对比)，使用方法见[配置示例](#配置示例)。
 

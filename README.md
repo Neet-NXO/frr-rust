@@ -1,25 +1,29 @@
-# frr-rust
+# frr-rust: FRRouting (FRR) rewritten in Rust
 
 [![CI](https://github.com/neet-nxo/frr-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/neet-nxo/frr-rust/actions/workflows/ci.yml)
 [![License: GPL-2.0-or-later](https://img.shields.io/badge/license-GPL--2.0--or--later-blue.svg)](LICENSE)
 
 English | [简体中文](README.zh-CN.md)
 
-frr-rust is a routing protocol suite for Linux, written in Rust. It reimplements the functionality of [FRRouting](https://frrouting.org) (FRR), with FRR 10.7.1 as the reference version, and uses the same `frr.conf` configuration syntax and `vtysh` command line. The release numbers follow those of FRR (see [Version numbers](#version-numbers)). frr-rust is an independent project and not a release of FRRouting.
+frr-rust is a rewrite of [FRRouting](https://frrouting.org/) (FRR) in Rust, with FRR 10.7.1 as the reference version. It is a routing protocol suite for Linux that supports BGP, OSPF, IS-IS, EVPN, MPLS, SRv6, PIM and other protocols. It accepts existing FRR configurations, uses less CPU time and memory than FRR in the [tests performed](#performance), applies configuration changes as transactions with `commit` and rollback, and corrects a number of defects of FRR.
+
+frr-rust is an independent project, maintained on a non-profit basis. This is not the official FRRouting repository, and the project is neither affiliated with nor endorsed by the FRRouting project. The official repository is [FRRouting/frr](https://github.com/FRRouting/frr).
+
+Development is continuing. Requests for new functions can be submitted as [issues](https://github.com/neet-nxo/frr-rust/issues) and are implemented as far as possible. [Functions not available in FRR](#functions-not-available-in-frr) lists the functions that frr-rust already provides in addition to those of FRR 10.7.1. The release numbers follow those of FRR (see [Version numbers](#version-numbers)).
 
 > [!IMPORTANT]
 > Version 10.7.1 has been tested in a production environment. Apart from minor differences in configuration syntax, all functions used there worked as expected. [Production testing](#production-testing) lists the functions covered. All other functions have been tested only in laboratory environments. The software has not undergone a third-party security audit.
 
 ## Features
 
+- An existing `frr.conf` can be used without conversion, and `vtysh` is operated in the same way as that of FRR. A small number of statements are [not supported](docs/frr-differences.md#尚未实现) (in Chinese). These are rejected with an error message, and the installation script reports them before it changes the system. Some [defaults](#differences-in-behavior) differ from those of FRR.
+- In a test with 1.4 million BGP paths, including the installation of the routes in the kernel, frr-rust converged in 2.5 seconds and used 3.2 seconds of CPU time and 184 MB of memory. FRR required 15.4 seconds, 33.9 seconds of CPU time and 1750 MB. In the 18 workloads measured, frr-rust used between 5% and 100% of the CPU time of FRR, with equal CPU time only when idle, and between 8% and 85% of the memory. See [Performance](#performance).
+- Configuration changes to all protocols can be applied as transactions. `configure transaction` collects the changes, `show | compare` displays the differences, `commit check` validates the changes, and `commit` applies them together. `commit confirmed` reverts them automatically unless they are confirmed, and `rollback configuration N` returns to one of the last 20 versions. See [Reviewing and validating changes](#reviewing-and-validating-changes).
+- A number of defects of FRR 10.7.1 are corrected. For example, EIGRP withdraws routes that a neighbor reports as unreachable; IS-IS with remote LFA uses the backup path after a link failure, whereas `isisd` terminates; SHA1 authentication of BFD conforms to RFC 5880; and `addpath-tx-best-selected N` sends N paths instead of N+1. See [Differences in behavior](#differences-in-behavior) and the [complete list](docs/frr-differences.md#修复的-frr-问题) (in Chinese).
 - Each protocol runs in its own process. If a protocol process fails, the main process restarts it and restores its configuration while its routes remain in the kernel.
-- From version 10.7.1 on, frr-rust can be upgraded during operation. Each protocol process hands over its sessions and state to its successor, and forwarding continues. See [Upgrading](#upgrading).
-- In a test with 1.4 million BGP paths, including the installation of the routes in the kernel, frr-rust converged in 2.5 seconds and used 184 MB of memory, compared with 15.4 seconds and 1750 MB for FRR. See [Performance](#performance).
 - Packets are parsed entirely in safe Rust. Within this repository, `unsafe` code is confined to [`crates/sys`](crates/sys), and the compiler rejects it in all other crates.
-- Configuration changes to all protocols can be applied as transactions, with comparison, validation, confirmed commit and automatic rollback.
 - Interfaces, addresses and VRFs are created and managed from the configuration and synchronized with the kernel in both directions.
 - MLAG is built in and does not require an external MLAG daemon such as `clagd`.
-- An existing `frr.conf` can be used without conversion. The [exceptions](docs/frr-differences.md#尚未实现) (in Chinese) are rejected with an error message, and the installation script reports them before it changes the system.
 
 [Comparison with FRR](#comparison-with-frr) lists the functions that FRR does not provide, and [Configuration examples](#configuration-examples) shows how they are used.
 
