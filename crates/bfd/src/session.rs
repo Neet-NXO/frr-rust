@@ -491,6 +491,10 @@ impl Session {
         control.into_iter().chain(echo).min()
     }
 
+    /// Nothing has been heard for the detection time.
+    pub fn is_silent(&self, now: Instant) -> bool {
+        self.detect_at().is_some_and(|t| t <= now)
+    }
     fn detect_at(&self) -> Option<Instant> {
         self.last_rx.map(|t| t + self.detection_time())
     }
@@ -501,7 +505,7 @@ impl Session {
     }
 
     pub fn tick(&mut self, now: Instant, keys: &Filters, out: &mut Vec<Out>) {
-        if self.detect_at().is_some_and(|t| t <= now) {
+        if self.is_silent(now) {
             if matches!(self.state, SessionState::Init | SessionState::Up) {
                 self.go(SessionState::Down, Diag::ControlExpired, now);
             }
