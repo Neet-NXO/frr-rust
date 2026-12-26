@@ -283,7 +283,7 @@ pub fn from_vtysh(run_dir: &Path, how: &[&str]) -> Result<(), String> {
             words.extend([installed()?.into(), "upgrade".into(), "-R".into(), run_dir.into()]);
             words.extend(how.iter().map(|w| format!("--{w}").into()));
         }
-        ["version", v] if v.is_empty() || !v.chars().all(|c| c.is_ascii_digit() || c == '.') => return Err(format!("{v} is no version")),
+        ["version", v] if !v.starts_with(|c: char| c.is_ascii_digit()) || !v.chars().all(|c| c.is_ascii_digit() || ".-".contains(c)) => return Err(format!("{v} is no version")),
         ["version", v] => words.extend([script()?.into(), "--version".into(), v.into()]),
         how => {
             words.push(script()?.into());

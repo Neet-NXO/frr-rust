@@ -12,13 +12,16 @@
 # - Its files include SHA256SUMS, the output of `sha256sum` for all packages. This list is
 #   all that the script reads to choose one.
 # - Names (GitHub changes a `~`, so there is none):
-#     frr-rust_VERSION_DISTRO_ARCH.deb      frr-rust_0.1.0_debian13_amd64.deb, ..._ubuntu24.04_...
-#     frr-rust-VERSION-N.DISTRO.ARCH.rpm    frr-rust-0.1.0-1.el7.x86_64.rpm, ....fc43....
-#     frr-rust-VERSION-N-ARCH.pkg.tar.zst   frr-rust-0.1.0-1-x86_64.pkg.tar.zst
-#   Without DISTRO (and what separates it) a package is for all that use its format. The
-#   script takes the package for the newest DISTRO that is not newer than the system.
-# - VERSION is that of the FRR which has the same features, 10.7.1, and later revisions of
-#   ours on the same one have a fourth number: 10.7.1.1.
+#     frr-rust_VERSION-N_DISTRO_ARCH.deb    frr-rust_10.7.1-1_debian13_amd64.deb
+#     frr-rust-VERSION-N.DISTRO.ARCH.rpm    frr-rust-10.7.1-1.el7.x86_64.rpm
+#     frr-rust-VERSION-N-ARCH.pkg.tar.zst   frr-rust-10.7.1-1-x86_64.pkg.tar.zst
+#   N counts the packages of the same release. Without DISTRO (and what separates it) a
+#   package is for all that use its format. The script takes the package for the newest
+#   DISTRO that is not newer than the system.
+# - VERSION is that of the FRR which has the same features, 10.7.1, and that of our second
+#   revision of it is 10.7.1-2, of which the first package is frr-rust_10.7.1-2-1_amd64.deb.
+#   The names have it in this way; in the package it is another where no hyphen is allowed
+#   (see release_of below and packaging/package.sh).
 # - The package is called frr-rust, conflicts with frr, and has /usr/sbin/frr,
 #   /usr/bin/vtysh and frr.service.
 # - The payload of the rpm for CentOS 7 is not compressed with zstd, which its rpm does not
@@ -192,6 +195,10 @@ E
 
 ### The FRR that is here
 
+# The release that a package of version $1 has: 10.7.1-2 for 10.7.1-2-1 of a deb and for
+# 10.7.1_2-1 of the others, whose versions have no hyphen, and 10.7.1 for 10.7.1-1.
+release_of() { echo "${1%-*}" | tr _ -; }
+
 # Installed packages as lines "NAME VERSION", for names that begin with $1.
 packages() {
 	case $FORMAT in
@@ -231,13 +238,17 @@ processes() {
 old_packages() { packages frr | grep -Ev '^frr-rust|-(repo|selinux|doc|dbg|dbgsym|debuginfo|debugsource) ' || true; }
 
 detect_frr() {
-	local d f p
+	local d f p v
 	OLD_PKGS=$(old_packages)
 	# Of two that which runs, or else the older one.
-	OWN=$(installed | sort -V | awk -v r="$(running)-" 'NR == 1 || index($0, r) == 1 { v = $0 } END { print v }')
+	OWN=
+	for v in $(installed | sort -V); do
+		if [ -z "$OWN" ] || [ "$(release_of "$v")" = "$(running)" ]; then OWN=$v; fi
+	done
 	if [ -z "$OWN" ] && [ $FORMAT = deb ]; then
 		OWN=$(dpkg-query -W -f '${Status} ${Version}\n' frr-rust 2>/dev/null | sed -n '/ config-files \| not-installed /d; s/.* //p')
 	fi
+	WAS=$(release_of "$OWN")
 	INCOMPLETE=
 	if [ "$(installed)" != "$OWN" ]; then INCOMPLETE=1; fi
 	if [ -n "$(packages quagga)" ]; then
@@ -278,7 +289,7 @@ detect_frr() {
 	files) say "FRR:      built from source:$OLD_FILES" ;;
 	none) say "FRR:      not installed" ;;
 	esac
-	[ -z "$OWN" ] || say "frr-rust: $OWN${INCOMPLETE:+, whose installation was interrupted}"
+	[ -z "$OWN" ] || say "frr-rust: $WAS${INCOMPLETE:+, whose installation was interrupted}"
 	[ -z "$RUNNING" ] || say "Running:  $(echo "$RUNNING" | cut -d ' ' -f 2 | tr '\n' ' ')"
 	# Processes without files we know would come back at the next boot.
 	if [ $OLD = none ] && [ -n "$RUNNING" ]; then
@@ -448,28 +459,29 @@ fetch() {
 
 # Of the names on standard input the best for this system, and of version $1 if that is given.
 choose() {
-	local n tag dist
+	local n v tag dist
 	while read -r n; do
-		[ -z "$1" ] || case $n in *[-_]"$1"[-_]*) ;; *) continue ;; esac
 		case $FORMAT:$n in
 		deb:frr-rust_*_"$ARCH".deb)
-			tag=${n#frr-rust_} tag=${tag%_"$ARCH".deb}
+			tag=${n#frr-rust_} tag=${tag%_"$ARCH".deb} v=${tag%%_*}
 			case $tag in *_*) tag=${tag#*_} ;; *) tag= ;; esac
 			;;
 		rpm:frr-rust-[0-9]*."$ARCH".rpm)
-			tag=${n%."$ARCH".rpm} tag=${tag##*-}
+			v=${n#frr-rust-} tag=${n%."$ARCH".rpm} tag=${tag##*-}
 			case $tag in *.*) tag=${tag#*.} ;; *) tag= ;; esac
 			;;
-		arch:frr-rust-[0-9]*-"$ARCH".pkg.tar.*) tag= ;;
+		arch:frr-rust-[0-9]*-"$ARCH".pkg.tar.*) v=${n#frr-rust-} v=${v%-"$ARCH"*} tag= ;;
 		*) continue ;;
 		esac
+		v=$(release_of "$v")
+		[ -z "$1" ] || [ "$v" = "$1" ] || continue
 		dist=${tag%%[0-9]*} tag=${tag#"${tag%%[0-9]*}"} tag=${tag%%[!0-9.]*}
 		if [ -z "$dist" ]; then
-			echo "0 $n"
+			echo "0 $v $n"
 		elif [ "$dist" = "$DIST" ] && at_least "$DISTVER" "$tag"; then
-			echo "$tag $n"
+			echo "$tag $v $n"
 		fi
-	done | sort -V | tail -n 1 | cut -d ' ' -f 2
+	done | sort -V | tail -n 1 | cut -d ' ' -f 3
 }
 
 version_of() {
@@ -519,6 +531,7 @@ get_package() {
 	fi
 	PKG=$GOT
 	NEW=$(version_of "$PKG")
+	WILL=$(release_of "$NEW")
 	say "    ${PKG##*/}"
 }
 
@@ -836,7 +849,7 @@ replace_frr() {
 		quiet systemctl daemon-reload || true
 		put_config || true
 	fi
-	step "Installing frr-rust $NEW"
+	step "Installing frr-rust $WILL"
 	packages_swap install "$(echo "$OLD_PKGS" | cut -d ' ' -f 1)" "$PKG" || die_package "the package cannot be installed (see $LOG)"
 	[ $FORMAT != rpm ] || rpm_leftover "$(old_packages | cut -d ' ' -f 1)"
 	if [ "$(installed)" != "$NEW" ] || { [ $OLD = packages ] && [ -n "$(old_packages)" ]; }; then
@@ -912,10 +925,10 @@ get_previous() {
 		if [ -f "$f" ] && [ "$(version_of "$f")" = "$OWN" ]; then PREV=$f; fi
 	done
 	[ -z "$PREV" ] || return 0
-	step "Getting frr-rust $OWN too, for the way back"
-	for f in "$FROM" "https://github.com/$REPO/releases/download/v${OWN%-*}"; do
+	step "Getting frr-rust $WAS too, for the way back"
+	for f in "$FROM" "https://github.com/$REPO/releases/download/v$WAS"; do
 		rm -rf "$WORK/previous"
-		if get "$f" "$WORK/previous" "${OWN%-*}" && [ "$(version_of "$GOT")" = "$OWN" ] && store "$GOT"; then
+		if get "$f" "$WORK/previous" "$WAS" && [ "$(version_of "$GOT")" = "$OWN" ] && store "$GOT"; then
 			PREV=$KEPT/${GOT##*/}
 			return
 		fi
@@ -958,8 +971,9 @@ go_over() {
 
 own_program() { if [ -x /usr/sbin/frr ]; then echo /usr/sbin/frr; else echo /usr/bin/frr; fi; }
 
-# Not into the log, which can be full.
-ask() { timeout 60 vtysh -c "$1" 2>/dev/null </dev/null; }
+# Not into the log, which can be full. With FRR_UPGRADE=1 vtysh answers the script of 10.7.1,
+# which does not know release_of.
+ask() { FRR_UPGRADE='' timeout 60 vtysh -c "$1" 2>/dev/null </dev/null; }
 # The version that runs.
 running() { ask 'show version' | sed -n '1s/^frr-rust \([^ ]*\).*/\1/p'; }
 answers() { [ -n "$(running)" ]; }
@@ -975,7 +989,7 @@ restart_own() {
 back_own() {
 	local i=0 v runs=
 	if [ -n "$PREV" ]; then
-		step "Installing frr-rust $OWN again"
+		step "Installing frr-rust $WAS again"
 		install_own "$PREV" || warn "This has failed (see $LOG)."
 	fi
 	v=$(installed)
@@ -988,18 +1002,19 @@ back_own() {
 			sleep 2
 		done
 		runs=$(running)
-		if [ "$v" = "$OWN" ] && [ "$runs" != "${OWN%-*}" ] && { active || [ -n "$runs" ]; }; then
+		if [ "$v" = "$OWN" ] && [ "$runs" != "$WAS" ] && { active || [ -n "$runs" ]; }; then
 			step "Going back to it"
 			go_over "$(own_program)" upgrade
-			if [ "$STATUS" = 0 ]; then runs=${OWN%-*}; else runs=$(running); fi
+			if [ "$STATUS" = 0 ]; then runs=$WAS; else runs=$(running); fi
 		fi
 	fi
-	if [ "$v" != "$OWN" ] || [ "${runs:-${v%-*}}" != "${v%-*}" ]; then
+	v=${v:+$(release_of "$v")}
+	if [ "$v" != "$WAS" ] || [ "${runs:-$v}" != "$v" ]; then
 		warn "The package that is installed now is ${v:-damaged}: the next start of the service will be that of"
-		say "    its program. Install the right one before: frr-upgrade --version ${OWN%-*}, or --from PLACE"
+		say "    its program. Install the right one before: frr-upgrade --version $WAS, or --from PLACE"
 	fi
 	case ${RUNS:+1}:$runs in
-	1:"${OWN%-*}") say "frr-rust $OWN goes on as before. What went wrong is in $LOG" ;;
+	1:"$WAS") say "frr-rust $WAS goes on as before. What went wrong is in $LOG" ;;
 	1:?*) say "frr-rust $runs runs. What went wrong is in $LOG" ;;
 	*) say "The service does not $([ -z "$RUNS" ] || ! active && echo run || echo answer). What went wrong is in $LOG" ;;
 	esac
@@ -1028,12 +1043,12 @@ upgrade_own() {
 		esac
 	fi
 	if [ -n "$restart" ]; then
-		[ $RUNS = 1 ] || die "the version that runs cannot hand over to frr-rust $NEW, and it was not started by systemd. End it first."
-		warn "The version that runs cannot hand over to frr-rust $NEW. The service has to be restarted"
+		[ $RUNS = 1 ] || die "the version that runs cannot hand over to frr-rust $WILL, and it was not started by systemd. End it first."
+		warn "The version that runs cannot hand over to frr-rust $WILL. The service has to be restarted"
 		say "    this time, which interrupts the sessions with neighbors."
 	fi
 	if [ -n "$CHECK" ]; then
-		step "This would install $NEW in the place of $OWN. Nothing has been changed."
+		step "This would install $WILL in the place of $WAS. Nothing has been changed."
 		return
 	fi
 	[ -z "$restart" ] || confirm
@@ -1054,7 +1069,7 @@ upgrade_own() {
 	MAIN=$(main_pid)
 	CRITICAL=own
 	no_break
-	step "Installing frr-rust $NEW"
+	step "Installing frr-rust $WILL"
 	install_own "$PKG" || die_package "the package cannot be installed (see $LOG)"
 	quiet systemctl daemon-reload || true
 	if [ -n "$RUNS" ] && [ -z "$restart" ]; then
@@ -1064,12 +1079,12 @@ upgrade_own() {
 		0) ;;
 		2 | 3)
 			# Only known now if the new program could not be tried out.
-			[ -n "$YES" ] && [ $RUNS = 1 ] || die "frr-rust $OWN cannot hand over to it. With $OPTION the service is restarted instead."
+			[ -n "$YES" ] && [ $RUNS = 1 ] || die "frr-rust $WAS cannot hand over to it. With $OPTION the service is restarted instead."
 			restart=1
 			;;
 		*)
 			# Stopped by somebody just now, it stays so.
-			if [ "$STATUS" = 4 ] && ! active; then RUNS=; else die "frr-rust $NEW has not taken over"; fi
+			if [ "$STATUS" = 4 ] && ! active; then RUNS=; else die "frr-rust $WILL has not taken over"; fi
 			;;
 		esac
 	fi
@@ -1082,18 +1097,18 @@ upgrade_own() {
 	# One that was interrupted at the first installation has started it now.
 	if [ -n "$RUNS" ] || answers; then
 		case $(running) in
-		'' | "${NEW%-*}") ;;
+		'' | "$WILL") ;;
 		*) warn "Another version runs than the one that is installed. To go over to it: frr upgrade" ;;
 		esac
 		report
 	else
-		step "frr-rust $NEW is installed. The service does not run, as before."
+		step "frr-rust $WILL is installed. The service does not run, as before."
 	fi
 }
 
 # The right version is installed. It may not be the one that runs.
 same() {
-	step "frr-rust $OWN is installed already."
+	step "frr-rust $WAS is installed already."
 	# What came in another way is not kept yet.
 	[ -n "$CHECK" ] || [ -e "$KEPT/${PKG##*/}" ] || store "$PKG" || true
 	if active || answers; then
@@ -1337,7 +1352,7 @@ main() {
 			exit 0
 		fi
 		if [ -z "$version" ] && at_least "$OWN" "$NEW"; then
-			step "frr-rust $OWN is here, which is newer than $NEW. To go back: --version ${NEW%-*}"
+			step "frr-rust $WAS is here, which is newer than $WILL. To go back: --version $WILL"
 			exit 0
 		fi
 	fi
@@ -1351,7 +1366,7 @@ main() {
 		exit 0
 	fi
 	if [ -n "$CHECK" ]; then
-		step "This would install $NEW$([ $OLD = none ] || echo " in the place of FRR"). Nothing has been changed."
+		step "This would install $WILL$([ $OLD = none ] || echo " in the place of FRR"). Nothing has been changed."
 		exit 0
 	fi
 	if [ $OLD != none ]; then

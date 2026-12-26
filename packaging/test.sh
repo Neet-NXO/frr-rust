@@ -152,7 +152,8 @@ kernel_has 0000090A || { vtysh -c 'show ip route' -c 'show interface brief'; fai
 vtysh -c 'show ip bgp' | grep -q 10.9.0.0/16 || fail "not in BGP"
 ok "configuration and routes"
 /usr/sbin/frr -C -f /etc/frr/frr.conf || fail "check"
-/usr/sbin/frr --version | grep -qF "$(ls "$new" | sed -n 's/^frr-rust[-_]\([0-9.]*[0-9]\).*/\1/p' | head -1) " || fail "$(/usr/sbin/frr --version)"
+version=$(ls "$new" | sed -n 's/^frr-rust-\(.*\)-linux-.*/\1/p' | head -1)
+/usr/sbin/frr --version | grep -qF "frr-rust $version (" || fail "$(/usr/sbin/frr --version)"
 
 # The processes stay: they have the same program. Nobody is brought back into the group.
 leave admin frrvty

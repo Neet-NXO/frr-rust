@@ -8,6 +8,12 @@ use testnet::{sh, Ns};
 
 pub mod line;
 
+/// The program that is upgraded in the tests of that: this one, or a release, which has to
+/// hand over to it and back, in the variable UPGRADE_FROM.
+pub fn before() -> String {
+    std::env::var("UPGRADE_FROM").unwrap_or_else(|_| env!("CARGO_BIN_EXE_frr").into())
+}
+
 pub struct Router {
     pub ns: Ns,
     pub dir: PathBuf,
@@ -41,7 +47,7 @@ impl Router {
         let _ = std::fs::remove_file(dir.join("log"));
         let log = std::fs::File::create_new(dir.join("log")).unwrap();
         Command::new("ip")
-            .args(["netns", "exec", &ns.name, env!("CARGO_BIN_EXE_frr"), "-f"])
+            .args(["netns", "exec", &ns.name, &before(), "-f"])
             .arg(dir.join("frr.conf"))
             .arg("-R")
             .arg(&dir)

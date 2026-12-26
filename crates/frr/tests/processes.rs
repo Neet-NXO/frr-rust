@@ -2006,10 +2006,17 @@ fn upgrade_from_vtysh() {
     std::fs::write(&script, format!("#!/bin/sh\necho \"called with $*\"\n{} upgrade -s {}/v.sock", new.display(), t.dir.display())).unwrap();
     std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     install("v3", "bb");
-    let o = vtysh("upgrade version 10.7.1.2;aa count;bb count");
+    let o = vtysh("upgrade version 10.7.1-2;aa count;bb count");
     let said = text(&o);
-    assert!(o.status.success() && said.starts_with("called with --version 10.7.1.2\n") && said.ends_with("\nVersion v3 runs now instead of v2.\n3\n3\n"), "{said} {}", t.log());
+    assert!(o.status.success() && said.starts_with("called with --version 10.7.1-2\n") && said.ends_with("\nVersion v3 runs now instead of v2.\n3\n3\n"), "{said} {}", t.log());
     assert!(text(&vtysh("upgrade version ../x")).contains("../x is no version"));
+    // The script of 10.7.1 compares this with the version of a package of rpm or pacman.
+    let version = |stderr: Stdio| {
+        let mut c = Run::new(env!("CARGO_BIN_EXE_vtysh"));
+        let o = c.arg("-s").arg(t.dir.join("v.sock")).args(["-c", "show version"]).env("FRR_UPGRADE", "1").stderr(stderr).output().unwrap();
+        text(&o).split(' ').nth(1).unwrap().to_string()
+    };
+    assert_eq!([version(Stdio::null()), version(Stdio::piped())], [module_api::version().replace('-', "_"), module_api::version().into()]);
     // One at a time; and what is said when it fails.
     std::fs::write(&script, "#!/bin/sh\necho begun $*\nsleep 2\necho error: no network >&2\nexit 1").unwrap();
     std::thread::scope(|s| {

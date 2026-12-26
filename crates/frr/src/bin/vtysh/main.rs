@@ -229,6 +229,12 @@ fn run(a: &Args, socket: &str) -> io::Result<bool> {
     }
     let history = history::File::new(a.history.clone());
     s.editor = edit::Editor::with_history(history.load());
+    if let Some(v) = package_version(a) {
+        let mut text = vec![];
+        let r = s.client.ask(&a.commands[0], &mut text)?;
+        print!("{}", String::from_utf8_lossy(&text).replacen(module_api::version(), &v, 1));
+        return Ok(r.status == Status::Done);
+    }
     if !a.commands.is_empty() {
         return commands(&mut s, a);
     }
@@ -245,6 +251,15 @@ fn run(a: &Args, socket: &str) -> io::Result<bool> {
 fn read_all(f: &mut dyn Read) -> io::Result<Vec<u8>> {
     let mut v = vec![];
     f.read_to_end(&mut v).map(|_| v)
+}
+
+/// Our version as packages of rpm and pacman have it, which allow no hyphen, for the
+/// `frr-upgrade` of 10.7.1. That one compares it with the version that runs, and would say at
+/// its end that this is another one. It has this variable and no stderr when it does so, but
+/// has it when it shows the answer to users. Later ones clear the variable.
+fn package_version(a: &Args) -> Option<String> {
+    let asks = a.commands == ["show version"] && std::env::var_os("FRR_UPGRADE").is_some_and(|v| v == "1") && std::fs::read_link("/proc/self/fd/2").is_ok_and(|f| f == Path::new("/dev/null"));
+    (asks && !Path::new("/var/lib/dpkg/info/frr-rust.list").exists()).then(|| module_api::version().replace('-', "_"))
 }
 
 /// Those of `-c`. After one that is wrong the others would do something else than was meant.
