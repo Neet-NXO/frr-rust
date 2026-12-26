@@ -5,7 +5,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-frr-rust is a routing protocol suite for Linux, written in Rust. It reimplements the functionality of [FRRouting](https://frrouting.org) (FRR), with FRR 10.7.1 as the reference version, and uses the same `frr.conf` configuration syntax and `vtysh` command line.
+frr-rust is a routing protocol suite for Linux, written in Rust. It reimplements the functionality of [FRRouting](https://frrouting.org) (FRR), with FRR 10.7.1 as the reference version, and uses the same `frr.conf` configuration syntax and `vtysh` command line. The release numbers follow those of FRR (see [Version numbers](#version-numbers)). frr-rust is an independent project and not a release of FRRouting.
 
 > [!IMPORTANT]
 > The software has no record of production use and has not undergone a third-party security audit. It is currently suitable for laboratories and test networks.
@@ -13,11 +13,13 @@ frr-rust is a routing protocol suite for Linux, written in Rust. It reimplements
 ## Features
 
 - Each protocol runs in its own process. If a protocol process fails, the main process restarts it and restores its configuration while its routes remain in the kernel.
-- In a test with 1.4 million BGP paths, frr-rust converged in 1.4 seconds and used 246 MB of memory, compared with 12.7 seconds and 1212 MB for FRR. See [Performance](#performance).
+- From version 10.7.1 on, frr-rust can be upgraded during operation. Each protocol process hands over its sessions and state to its successor, and forwarding continues. See [Upgrading](#upgrading).
+- In a test with 1.4 million BGP paths, including the installation of the routes in the kernel, frr-rust converged in 2.7 seconds and used 178 MB of memory, compared with 16.0 seconds and 1750 MB for FRR. See [Performance](#performance).
 - Packets are parsed entirely in safe Rust. Within this repository, `unsafe` code is confined to [`crates/sys`](crates/sys), and the compiler rejects it in all other crates.
 - Configuration changes to all protocols can be applied as transactions, with comparison, validation, confirmed commit and automatic rollback.
 - Interfaces, addresses and VRFs are created and managed from the configuration and synchronized with the kernel in both directions.
-- MLAG is built in and does not depend on external software.
+- MLAG is built in and does not require an external MLAG daemon such as `clagd`.
+- An existing `frr.conf` can be used without conversion. The [exceptions](docs/frr-differences.md#尚未实现) (in Chinese) are rejected with an error message, and the installation script reports them before it changes the system.
 
 [Comparison with FRR](#comparison-with-frr) lists the functions that FRR does not provide, and [Configuration examples](#configuration-examples) shows how they are used.
 
@@ -34,7 +36,7 @@ frr-rust is a routing protocol suite for Linux, written in Rust. It reimplements
 | Linux networking | Interfaces, addresses, VRFs, static routes, policy routing, MPLS, EVPN, SRv6, FPM |
 | Management | `vtysh`, telnet, NETCONF, gRPC, SNMP (read-only) |
 
-The extent of support differs between protocols. Refer to the README of the respective [crate](#crates) for details.
+The extent of support differs between protocols. Refer to the README of the respective [crate](#crates) for details (partly in Chinese). OSPF, IS-IS and OpenFabric are described in the documentation of [`crates/frr`](crates/frr/README.md) and in [docs/frr-differences.md](docs/frr-differences.md) (both in Chinese).
 
 ## Installation
 
@@ -42,7 +44,14 @@ The extent of support differs between protocols. Refer to the README of the resp
 
 - Linux 3.10 or later, including the kernel of CentOS 7. At startup, the program determines which functions the kernel provides. Commands for functions that are not available are hidden, and the corresponding statements in `frr.conf` are not read. See [Kernel versions](docs/kernels.md) (in Chinese).
 - `nftables`, which is used for Flowspec, EVPN multihoming, MLAG and packet rewriting in policy routing.
+- `modprobe`, which loads kernel modules such as those for MPLS, and `sg` (on Arch Linux `newgrp`), which gives new members of the `frrvty` group access to `vtysh` without logging in again. The packages install these programs and `nftables` as dependencies.
 - For building: Rust 1.100 or later, a C compiler, CMake and the PCRE2 development files.
+
+### Version numbers
+
+A release has the version number of the FRR release that it is based on. frr-rust 10.7.1 corresponds to FRR 10.7.1 in its functions and configuration syntax. Subsequent releases based on the same version of FRR add a fourth number, for example 10.7.1.1. The first release, 1.0.0, was numbered independently and precedes 10.7.1.
+
+The number does not denote a release of the FRRouting project. The packages are named `frr-rust`, and `show version` displays both numbers: `frr-rust 10.7.1 (feature reference: FRR 10.7.1)`.
 
 ### Prebuilt packages
 
@@ -50,7 +59,7 @@ The extent of support differs between protocols. Refer to the README of the resp
 curl -fsSL https://raw.githubusercontent.com/neet-nxo/frr-rust/main/install.sh | sudo sh
 ```
 
-[`install.sh`](install.sh) determines the system, the kernel and an existing installation of FRR, downloads the package of the [latest release](https://github.com/neet-nxo/frr-rust/releases/latest), verifies its checksum and installs it. Run the same command to upgrade. If FRR is present, the script uninstalls it and keeps its configuration; see [Migrating from FRR](#migrating-from-frr).
+[`install.sh`](install.sh) identifies the system and the kernel, detects an existing installation of FRR, downloads the package of the [latest release](https://github.com/neet-nxo/frr-rust/releases/latest), verifies its checksum and installs it. If FRR is present, the script uninstalls it and keeps its configuration; see [Migrating from FRR](#migrating-from-frr). If frr-rust is already installed, the script upgrades it; see [Upgrading](#upgrading).
 
 | Systems | Installation |
 |---|---|
@@ -61,17 +70,19 @@ curl -fsSL https://raw.githubusercontent.com/neet-nxo/frr-rust/main/install.sh |
 | Alpine Linux | `apk add --allow-untrusted FILE.apk`, then `addgroup USER frrvty` for each user of `vtysh` |
 | Other distributions with systemd or OpenRC | The `install.sh` in the `.tar.gz` archive |
 
-The packages are available for x86_64 and 64-bit ARM. They are not signed. `install.sh` requires systemd and accepts the following options, for example `curl ... | sudo sh -s -- --check`:
+The packages are available for x86_64 and 64-bit ARM. They are not signed. The `install.sh` in the `.tar.gz` archive is a separate script, which installs or upgrades the program and accepts only the option `--remove`. The `install.sh` of the repository requires systemd and accepts the following options, for example `curl ... | sudo sh -s -- --check`:
 
 | Option | Function |
 |---|---|
 | `--check` | Reports what is installed and what would be done, without changing the system |
-| `-y` | Replaces FRR without asking for confirmation |
+| `-y` | Replaces FRR, or restarts frr-rust 1.0.0 during an upgrade, without asking for confirmation |
+| `--force` | Continues even if the configuration contains statements that are not accepted, or if the version is already installed |
+| `--use-running` | Takes over the configuration with which FRR is running instead of the saved file |
 | `--rollback` | Reinstalls the FRR that was replaced, with its configuration |
 | `--version X` | Installs the given version instead of the latest one |
 | `--from PLACE` | Takes the packages and `SHA256SUMS` from a directory or URL, for systems without access to GitHub |
 
-The `frr` service starts after installation. The package adds the installing user to the `frrvty` group, whose members may run `vtysh` and change the entire routing configuration. To grant this access to another user, run `sudo usermod -aG frrvty USER`.
+The `frr` service starts after installation. The package, except the one for Alpine Linux, adds the installing user to the `frrvty` group, whose members may run `vtysh` and change the entire routing configuration. To grant this access to another user, run `sudo usermod -aG frrvty USER`.
 
 ### Building on Debian 13
 
@@ -124,16 +135,33 @@ r1(config-router-af)# neighbor 192.0.2.2 prefix-list OWN out
 r1(config-router-af)# neighbor 192.0.2.2 prefix-list ANY in
 r1(config-router-af)# do show | compare
 r1(config-router-af)# commit confirmed 5
-r1(config-router-af)# commit
-r1(config-router-af)# end
+r1(config)# commit
+r1(config)# end
 r1# show ip bgp summary
 ```
 
 `do show | compare` displays all pending changes. `commit confirmed 5` applies them and reverts them after five minutes unless they are confirmed with `commit`.
 
-`configure terminal` applies each statement immediately, as in FRR. In both modes the configuration is saved automatically and `write` is not required. Restarting the service therefore does not undo a change. Use `rollback configuration N` to return to an earlier configuration.
+`configure terminal` applies each statement immediately, as in FRR, except that a route map takes effect as a whole when its section is left. In both modes the configuration is saved automatically and `write` is not required. Restarting the service therefore does not undo a change, unless the change was made with `commit confirmed` and has not yet been confirmed. Use `rollback configuration N` to return to an earlier configuration.
 
-The command line, configuration management, SNMP, NETCONF and gRPC are described in the documentation of [`crates/frr`](crates/frr/README.md) (in Chinese).
+Configuration management, SNMP, NETCONF and gRPC are described in the documentation of [`crates/frr`](crates/frr/README.md) (in Chinese).
+
+### Command line
+
+`vtysh` is operated in the same way as that of FRR 10.7.1. This applies to abbreviations, to `do`, `quit` and `end` in every section, to completion with Tab and `?`, to the key bindings and the history file, and to the command-line options such as `-c`, `-f`, `-b` and `-E`. Commands that FRR does not provide, such as `commit` and `rollback`, never take precedence over the abbreviation of an FRR command.
+
+About 13,000 statements generated from the command lists of FRR 10.7.1 were compared. For about 97% of the statements that both programs provide, the shortest abbreviation gives the same result. In most of the other cases, the abbreviation has only one or two letters per word, and frr-rust reports it as ambiguous.
+
+The main remaining differences are listed below. The complete list is contained in [docs/frr-differences.md](docs/frr-differences.md#命令行vtysh) (in Chinese).
+
+- In configuration mode, `show` displays the configuration. Commands that display the operational state are entered as `do show`, as in FRR.
+- Long output pauses every 50 lines. `terminal length 0` disables this.
+- Statements that contain passwords, and those entered with `-c`, are not written to the history file.
+- The output can be filtered with `| exclude`, `| begin` and `| count` in addition to `| include`.
+- `debug` entered outside the configuration mode does not change the configuration.
+- Commands that refer to the internal structure of FRR, such as `show watchfrr`, `show mgmt` and `show work-queues`, are not available.
+
+See [Command line (vtysh)](crates/frr/README.md#命令行vtysh) (in Chinese) for the key bindings, options and return values.
 
 ## Configuration examples
 
@@ -162,7 +190,7 @@ If the address is subsequently removed with `ip address del 10.5.0.1/24 dev br0`
 
 ### Reviewing and validating changes
 
-`show | compare` displays the effect of the pending changes, including statements that are removed implicitly. `commit check` validates them without applying them:
+`show | compare` displays the effect of the pending changes in the current section, including statements that are removed implicitly; `do show | compare` displays all pending changes. `commit check` validates them without applying them:
 
 ```
 r1# configure transaction
@@ -172,13 +200,16 @@ r1(config-router)# no neighbor 192.0.2.2
 r1(config-router)# show | compare
  router bgp 65001
 - neighbor 192.0.2.2 remote-as 65002
+  address-family ipv4 unicast
+-  neighbor 192.0.2.2 prefix-list OWN out
+-  neighbor 192.0.2.2 prefix-list ANY in
 + timers bgp 10 30
 r1(config-router)# commit check
 No errors
 r1(config-router)# discard
 ```
 
-`configure exclusive` prevents other users, including NETCONF and gRPC clients, from changing the configuration until the session ends.
+`configure exclusive` prevents other users, including NETCONF and gRPC clients, from changing the configuration until the user leaves the configuration mode or the session ends. `clear configuration lock` removes the lock.
 
 ### Recovery from a process failure
 
@@ -206,7 +237,7 @@ After a restart, routes are used only when the rules that apply to them are in e
 
 1. The configuration is read completely. Policy routing and its packet filters replace those of the previous run as a whole. The protocols receive their configuration, including all route maps and prefix lists, only after this step, and establish their sessions afterwards.
 2. The static routes are installed, and all other routes left by the previous run are withdrawn.
-3. Routes learned from BGP are installed, and routes are announced to BGP neighbors, when the Flowspec rules are complete. This is the case when every neighbor with an active Flowspec address family has sent End-of-RIB for it. The new rules replace those of the previous run as a whole. Neighbors that do not support Flowspec are not waited for. If End-of-RIB is not received within the time specified with `bgp graceful-restart restart-time` (default 120 seconds; the largest value if there are several instances), BGP continues without it and writes a message to the log.
+3. Routes learned from BGP are installed, and routes are announced to BGP neighbors, when the Flowspec rules are complete. This is the case when every neighbor with an active Flowspec address family has sent End-of-RIB for it. The new rules replace those of the previous run as a whole. Neighbors that do not support Flowspec are not waited for. If End-of-RIB is not received within the time specified with `bgp graceful-restart restart-time` (default 120 seconds; the largest value if there are several instances), BGP continues without it and writes a message to the log. For a neighbor that does not support graceful restart, BGP waits only 10 seconds after the session has been established.
 
 Static routes and routes from interior gateway protocols do not wait for Flowspec rules, because BGP sessions may depend on them.
 
@@ -214,7 +245,7 @@ Because forwarding is interrupted, BGP informs its neighbors when the service is
 
 During operation, a change to a policy or a packet filter also takes effect as a whole. The previous rules remain in effect until the new ones are, so no packet passes unfiltered in between, and no route is written to the kernel until the rules are in effect there, however long this takes. A rule that the kernel refuses is reported in the log and does not hold up the routes. Several statements that belong together should be applied with `configure transaction`.
 
-This also applies to route maps, prefix lists and the other lists that filter routes. After a change, all existing routes are evaluated again immediately, and routes that are no longer permitted are withdrawn. A route map that is entered line by line takes effect when its section is left. A reference to a list that does not exist permits no routes.
+This also applies to route maps, prefix lists and the other lists that filter routes. After a change, all existing routes are evaluated again immediately, and routes that are no longer permitted are withdrawn. A route map that is entered line by line takes effect when its section is left. A reference to a list or route map that does not exist permits no routes. As in FRR, this does not apply to a route map referenced with `call`, which is skipped, or to multicast boundaries and the prefix list for dense mode in PIM, which are then not in effect.
 
 If a single protocol process fails, its routes remain in use while it restarts (see [Recovery from a process failure](#recovery-from-a-process-failure)). The third step applies to the new BGP process as well.
 
@@ -228,12 +259,14 @@ ExecStart=
 ExecStart=/usr/sbin/frr -f /etc/frr/frr.conf -r -g 120
 ```
 
+On systems with OpenRC, such as Alpine Linux, additional options are specified in `/etc/conf.d/frr`, in this case with `frr_args="-g 120"`.
+
 The rules are replaced as described above. The old routes are removed when the last of the protocols concerned has recovered or its maximum waiting time has elapsed:
 
 - BGP has recovered when all configured neighbors have sent End-of-RIB. The maximum waiting time is the value of `bgp graceful-restart restart-time`.
 - OSPF has recovered when its graceful restart is complete, or 60 seconds after the start if none takes place. If `graceful-restart` is configured, the maximum waiting time is its grace period.
-- IS-IS and OpenFabric are considered recovered 60 seconds after the start.
-- For protocols that do not report recovery, such as RIP, EIGRP, Babel and LDP, the period specified with `-g` applies. The same applies to protocols without a restart time of their own.
+- IS-IS, OpenFabric, RIP, RIPng, EIGRP and Babel are considered recovered 60 seconds after the start.
+- For protocols that do not report recovery, such as LDP and NHRP, the period specified with `-g` applies. This period is also the maximum waiting time for protocols without a restart time of their own.
 
 ### Policy routing with packet modification
 
@@ -331,14 +364,14 @@ Clients can then connect with `ssh -s HOST netconf`. The user must be `root` or 
 
 ## Migrating from FRR
 
-1. Run `install.sh` with `--check`. It lists the statements that are not accepted, references to lists and route maps that are not defined, and options that are not taken over. It does not change the system.
+1. Run `install.sh` with `--check`. It lists the statements that are not accepted, most of those that are accepted but have no effect, references to lists and route maps that are not defined, and options that are not taken over. It also reports the number of statements that are not read because the kernel lacks the required function. It does not change the system.
 
    ```sh
    curl -fsSL https://raw.githubusercontent.com/neet-nxo/frr-rust/main/install.sh | sudo sh -s -- --check
    ```
 
-2. Review the [changes in default behavior](docs/frr-differences.md#升级前请注意). They do not cause error messages. In particular, Flowspec rules received from eBGP neighbors are validated by default.
-3. Run `install.sh` without this option. It saves FRR and its configuration in `/var/backups/frr-rust`, asks for confirmation, uninstalls FRR and installs frr-rust. If the new program does not start, FRR is restored.
+2. Review the [changes in default behavior](docs/frr-differences.md#升级前请注意) (in Chinese). They do not cause error messages. In particular, Flowspec rules received from eBGP neighbors are validated by default.
+3. Run `install.sh` without this option. After asking for confirmation, it saves FRR and its configuration in `/var/backups/frr-rust`, uninstalls FRR and installs frr-rust. If the new program does not start, FRR is restored. If the configuration contains statements that are not accepted, the script stops without changing the system. Change these statements, or use `--force` to continue without them.
 
 The configuration remains in `/etc/frr/frr.conf`. The file `/etc/frr/daemons` is no longer used, because protocol processes are started according to the configuration. Installations of FRR from distribution packages, from the FRR repositories and from source code are recognized. Later updates of the system do not reinstall FRR.
 
@@ -346,9 +379,60 @@ On Debian and Ubuntu, use the script instead of installing the `.deb` file by ha
 
 To return to FRR, run `install.sh` with `--rollback`. This also restores the configuration as it was before the replacement. The later one is kept in the backup. A configuration that has been changed with frr-rust may contain statements that FRR does not recognize.
 
-When the service is stopped, routes and packet filters remain in the kernel. The next start replaces them, which interrupts forwarding until the protocols have converged (see [Restart of the service](#restart-of-the-service)). This also applies to upgrades and to the change from FRR. After the package has been removed, routes that are no longer needed must be deleted manually or by restarting the system.
+When the service is stopped, routes and packet filters remain in the kernel. The next start replaces them, which interrupts forwarding until the protocols have converged (see [Restart of the service](#restart-of-the-service)). This also applies to the change from FRR and to an upgrade from 1.0.0, but not to later [upgrades](#upgrading). After the package has been removed, routes, policy routing rules and packet filters (the nftables tables whose names begin with `frr_`) that are no longer needed must be deleted manually or by restarting the system.
 
 By default, systemd-networkd deletes routes that were added by other programs. The package installs `/usr/lib/systemd/networkd.conf.d/50-frr.conf` to disable this behavior. The setting takes effect after systemd-networkd is restarted.
+
+## Upgrading
+
+From version 10.7.1 on, an upgrade does not restart the service. The main process changes to the new program in place. Of the other processes, only those whose code has changed are replaced, one after the other. A new process first reads the complete configuration, including the routing policy, and then takes over the connections and the state of its predecessor. The routes, rules and packet filters in the kernel are neither withdrawn nor rewritten.
+
+```sh
+sudo frr-upgrade --check             # show the available version and the processes to be replaced
+sudo frr-upgrade                     # upgrade to the latest release
+sudo frr-upgrade --version 10.7.1    # change to a specific version, which may be an older one
+```
+
+`frr-upgrade` is `install.sh` under a different name and is included in the `.deb`, `.rpm` and Arch Linux packages. It requires `apt`, `dnf`, `yum` or `pacman` and also accepts `--from` and `--force`. If one of the two versions cannot hand over its state, the script asks before it restarts the service; `--restart` omits this question. Permanent settings, such as `FROM=` for a mirror or `https_proxy=`, are specified in `/etc/default/frr-upgrade`. The following methods are equivalent:
+
+| Method | Procedure |
+|---|---|
+| `vtysh` | `upgrade check`, `upgrade` or `upgrade version X`. These commands call `frr-upgrade` and have the same requirements. `show upgrade` displays the running version, the result of the last upgrade and the version of each process |
+| Package manager | Install the new package. This also applies to openSUSE and Alpine Linux |
+| `.tar.gz` archive | Run the `install.sh` in the new archive |
+| Program built from source | `frr upgrade`, called with the new program. `--check` only displays what would be done, and `--all` also replaces processes whose code has not changed |
+
+If the new version does not accept the configuration, or if a process cannot take over, the old version continues to run. `frr-upgrade` and [`install.sh`](install.sh) check the configuration before the installation and stop without changing the system if it is not accepted. If the change to the new version fails after the installation, they reinstall the previous package. With a package manager or the `.tar.gz` archive, the new version remains installed: correct the cause and run `frr upgrade`, or reinstall the previous version. Otherwise the new version is used when the service is next started.
+
+### Upgrading from 1.0.0
+
+Version 1.0.0 cannot hand over its state. The service is restarted once, which closes the sessions with neighbors and interrupts forwarding until the protocols have converged. Run [`install.sh`](install.sh) as for the first installation. It asks for confirmation before the restart; if no terminal is available, specify `-y`. A package manager and the `install.sh` in the `.tar.gz` archive restart the service without asking.
+
+### Measurements
+
+The router had 5 BGP neighbors, 1.4 million received routes and 1 million routes in the kernel. It ran on a virtual machine with 4 cores of an Intel Xeon at 2.1 GHz and forwarded 5,000 or 20,000 packets per second. All processes were replaced in each of four upgrades:
+
+| | Result |
+|---|---|
+| Duration of the upgrade | 0.6 to 0.8 s |
+| Pause in processing by zebra | 38 to 55 ms |
+| Pause in processing by BGP | 249 to 428 ms |
+| Sessions closed | 0 |
+| Routing updates sent to neighbors | 0 |
+| Packets lost | 0 of 236,926 |
+| Memory before, during (maximum) and after the upgrade | 190 MB, 319 MB, 171 MB |
+
+In a further test, the new BGP process refused to take over. The router returned to the previous version within 1.5 seconds; no session was closed, and none of 37,599 packets was lost. The replacement of all 17 protocol processes on the middle one of three routers, and the upgrade of the two routers of an MLAG pair one after the other, were also completed without loss of packets. The packages were tested on Debian 13, Rocky Linux 9, Arch Linux and CentOS 7.
+
+### Limitations of upgrades
+
+- BMP stations, RPKI caches and FPM receivers see one reconnection. NETCONF and gRPC clients must connect again, and candidate configurations that have not been committed are lost.
+- BGP sessions that are being established start again, as does an MRT export in progress.
+- A failure in the network that occurs while a process is paused is detected after the pause.
+- The free memory must be sufficient for a second copy of the largest process. If it is not, the old version continues to run.
+- Upgrades have not been tested on systems with SELinux enabled.
+
+[docs/upgrade.md](docs/upgrade.md) (in Chinese) describes the procedure, the effects for each protocol and the cases in which an upgrade is refused.
 
 ## Comparison with FRR
 
@@ -358,14 +442,17 @@ The comparison refers to FRR 10.7.1 on Linux. It is based on the source code and
 
 | Function | frr-rust | FRR 10.7.1 |
 |---|---|---|
-| Transactions in `vtysh` | `configure transaction`, `show \| compare`, `commit check` and `commit` for all protocols | The transactional command line (`--tcli`) is intended for developers and is not supported by `vtysh`. `mgmtd` does not cover BGP, OSPF, IS-IS and other protocols |
+| Transactions in `vtysh` | `configure transaction`, `show \| compare`, `commit check` and `commit` for all protocols. `configure exclusive` prevents changes by other users | The transactional command line (`--tcli`) is intended for developers and is not supported by `vtysh`. `mgmtd` does not cover BGP, OSPF, IS-IS and other protocols |
 | Confirmed commit | `commit confirmed` reverts the change unless it is confirmed, and notifies all logged-in users beforehand | Only in the transactional command line described above |
-| Configuration history | The last 20 versions, `rollback configuration N` | Optional at build time, and only for daemons converted to the northbound interface |
+| Configuration history | The last 20 versions, `rollback configuration N` | The last 10 versions with `mgmt rollback`, only for functions managed by `mgmtd`, such as interfaces, static routes, RIP and route maps |
 | Saving the configuration | Automatic | `write` is required |
 | Validation of a configuration file | `frr -C` applies the file in an isolated network namespace, using the code of the protocols | `vtysh -C` checks the syntax |
 | Starting protocols | A process is started when the configuration requires it and stopped when it is no longer required | Daemons are selected in `/etc/frr/daemons` |
 | Failure of a protocol process | Its routes remain in the kernel, and the running configuration is restored | Its routes are removed unless graceful restart is in effect, and the saved configuration is loaded |
+| Failure of the process for interfaces and routes (zebra) | Routes remain in the kernel, and BGP sessions are retained | `watchfrr` restarts all daemons |
 | Failure of the BFD process | Sessions are retained while the process restarts | All sessions go down |
+| Upgrade to a new version | Changed processes are replaced one after the other and hand over their sessions and state, so that sessions and forwarding are not interrupted | The daemons must be restarted, which closes their sessions. Graceful restart can retain the routes during this time |
+| Changes to route policies | A route map takes effect as a whole when its section is left. Existing routes are evaluated again immediately after a change | Each statement takes effect when it is entered. BGP evaluates existing routes again after 5 seconds by default |
 | Creating interfaces | VRF, bridge, bond, VLAN, VXLAN, veth, macvlan and dummy interfaces | Must be created with other tools |
 | Changes made with system tools | Removing a configured address also removes it from the running configuration | The address remains in the configuration |
 | MLAG | Built in, for IPv4 and IPv6 | Requires the external program `clagd`; IPv4 only |
@@ -373,13 +460,13 @@ The comparison refers to FRR 10.7.1 on Linux. It is based on the source code and
 | Flowspec validation | RFC 8955 and RFC 9117 | Not implemented |
 | Policy routing | Matching ECN; changing addresses, ports, DSCP and ECN | Accepted in the configuration, but ignored on Linux |
 | Next-hop groups in policy routing | Backup groups and resilient groups | Ignored by policy routing |
-| NETCONF | Built in, with candidate configuration, confirmed commit and locking | Only through an optional plugin for Sysrepo |
+| NETCONF | Built in, with candidate configuration, confirmed commit and locking. As in FRR, BGP, OSPF, LDP and some other protocols cannot be configured through YANG. Their configuration is preserved but cannot be read or changed over NETCONF | Only through an optional plugin for Sysrepo |
 | BFD authentication | MD5 and SHA1 according to RFC 5880 | SHA1 with an algorithm that differs from RFC 5880; no MD5 |
 | BFD for PIM on IPv6 | `ipv6 pim bfd` | Not available |
 | VRRP address owner | `priority 255` | The priority is limited to 254 |
 | IS-IS inter-AS traffic engineering | RFC 9346 | The command replies that the function is not yet supported |
-| BGP-LS | Also distributes OSPFv3 and OpenFabric topologies and the pseudonodes of broadcast networks | IS-IS and OSPFv2 |
-| EIGRP | Redistribution, summary addresses and static neighbors | The statements are not implemented or have no effect |
+| BGP-LS | Also distributes OSPFv3 and OpenFabric topologies and the pseudonodes of broadcast networks | IS-IS, OSPFv2 and fabrics that use only BGP |
+| EIGRP | Redistribution, summary addresses, static neighbors and MD5 authentication | The statements are not implemented or have no effect. MD5 authentication also fails between two FRR routers |
 | Viewing the configuration | `show` in configuration mode displays the current section or selected statements | Only the entire configuration or that of one daemon |
 
 ### Protocols and platforms
@@ -399,15 +486,15 @@ The comparison refers to FRR 10.7.1 on Linux. It is based on the source code and
 | Lua scripts | No | Yes, optional at build time |
 | Data planes other than the Linux kernel, such as DPDK, and distributed BFD | No | Yes |
 | FPM | Netlink format | Netlink and Protocol Buffers formats |
-| Operating systems | Linux | Linux, FreeBSD, OpenBSD |
+| Operating systems | Linux | Linux, FreeBSD, NetBSD, OpenBSD |
 | Prebuilt packages | Yes, not signed | Yes |
 | Use in production | No record | Established |
 
-All statements that the daemons of FRR 10.7.1 write to `frr.conf` are accepted, except for a small number listed in [Not implemented](docs/frr-differences.md#尚未实现) (in Chinese); these are rejected with an error message. Statements that tune internal mechanisms of FRR, such as `zebra work-queue`, are kept but have no effect, and `frr -C` reports them. Because ZAPI is not supported, FRR daemons cannot be used together with frr-rust on the same system.
+All statements that the daemons of FRR 10.7.1 write to `frr.conf` are accepted, except for a small number listed in [Not implemented](docs/frr-differences.md#尚未实现) (in Chinese); these are rejected with an error message. Statements without an equivalent in frr-rust are kept but have no effect. Most of them tune internal mechanisms of FRR, such as `zebra work-queue`; others are static pseudowires, additional log targets (`log extended`) and `no link-detect`. `frr -C` reports most of these statements and states the reason. Because ZAPI is not supported, FRR daemons cannot be used together with frr-rust on the same system.
 
 ### Differences in behavior
 
-Where FRR deviates from the relevant RFC, frr-rust follows the RFC unless this would impair interoperability. Examples:
+Where FRR deviates from the relevant RFC or from its own documentation, or fails, frr-rust implements the specified behavior unless this would impair interoperability. Examples:
 
 | Function | FRR 10.7.1 | frr-rust |
 |---|---|---|
@@ -419,56 +506,89 @@ Where FRR deviates from the relevant RFC, frr-rust follows the RFC unless this w
 | MSDP RPF check | Does not consider which neighbor advertised the route | Follows RFC 3618 |
 | Removing configuration | Removing a statement after its enclosing section can fail or recreate the section | Statements can be removed in any order |
 
+The following defaults and meanings also differ. They can change the behavior of an existing configuration without an error message:
+
+| Configuration | FRR 10.7.1 | frr-rust |
+|---|---|---|
+| Reference to a prefix list, access list, AS path list, community list or route map that does not exist | Several protocols permit all routes | No routes are permitted, with the exceptions stated in [Restart of the service](#restart-of-the-service) |
+| Flowspec rules from eBGP neighbors | Not validated | Validated, unless `no neighbor X flowspec-validation` is configured |
+| Number of equal-cost paths without `maximum-paths` | Up to 256 in the official packages | Up to 16 for BGP and 64 for OSPF |
+| SRv6 locator with `behavior usid` and a /48 prefix, without `block-len` and `node-len` | 24-bit block and 24-bit node | 32-bit block and 16-bit node. `block-len 24 node-len 24` retains the division of FRR |
+| `hostname` | Sets the name used by FRR | Also changes the host name of the system |
+| `show ip route` | Lists the routes added by the system or the administrator | Reports only their number. `show ip route kernel` lists them |
+
 The complete list of differences and unsupported functions is maintained in [docs/frr-differences.md](docs/frr-differences.md) (in Chinese).
+
+## Known limitations
+
+- VNC/RFAPI, ZAPI, Lua scripts and data planes other than the Linux kernel are not supported. [Not implemented](docs/frr-differences.md#尚未实现) (in Chinese) lists further functions that are missing in frr-rust or in both implementations.
+- NETCONF and gRPC do not cover BGP, OSPF, LDP, OpenFabric, Babel, NHRP, PCEP, policy routing and MLAG. The functions covered are listed in [`crates/northbound`](crates/northbound/README.md) (in Chinese). SNMP provides read access only.
+- If the kernel refuses a packet filter rule, or if `nft` is not installed, the rule is not in effect. This is reported in the log, and the routes are installed nevertheless.
+- Kernels from 3.10 to 5.10 have been tested only in virtual machines without hardware support, and the packages for 64-bit ARM only in containers.
+- After a restart of the service, the change from FRR or an upgrade from 1.0.0, forwarding is interrupted until the protocols have converged (see [Restart of the service](#restart-of-the-service)). Later upgrades are subject to the [limitations](#limitations-of-upgrades) described above.
 
 ## Performance
 
-All tests compare frr-rust with FRR 10.7.1 on the same machine. The routes are generated, and the distribution of attributes in an actual Internet routing table may differ.
+The comparison refers to the official package of FRR 10.7.1 for Ubuntu 24.04 and to frr-rust at commit `2636a5f`. Both ran on 25 December 2026 on the same virtual machine (4 cores of an Intel Xeon at 2.1 GHz, 15 GB of memory, Linux 6.18) with the same configuration, neighbors and routes. All processes of the router are included, and routes are installed in the kernel. The commit precedes release 10.7.1 and does not contain the later changes, which include changes to `vtysh`, the functions for upgrading and corrections to the protocols.
 
-### BGP
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/performance.en-dark.svg">
+  <img src="docs/images/performance.en.svg" alt="CPU time, completion time and memory of frr-rust relative to FRR 10.7.1">
+</picture>
 
-Five neighbors with a total of 1.4 million paths, using the same configuration and routes, without installing routes in the kernel. The values are averages of two runs for FRR and three runs for frr-rust. The results of frr-rust vary by about 20% between runs.
+CPU time, completion time and memory relative to FRR 10.7.1 (100%); lower is better. The workloads were selected before the measurement, and all of them are shown. frr-rust requires more CPU time than FRR for BFD and for displaying a large BGP table. Displaying the table and learning routes from the kernel also take longer. When idle, both require approximately the same CPU time.
 
-| | FRR 10.7.1 | frr-rust | Ratio |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/cpu-time.en-dark.svg">
+  <img src="docs/images/cpu-time.en.svg" alt="CPU time of frr-rust divided by that of FRR 10.7.1 for each workload">
+</picture>
+
+CPU time of each workload, frr-rust divided by FRR 10.7.1. A value below 1 means that frr-rust uses less. The data are the same as in the first chart.
+
+The table contains the medians in the form FRR / frr-rust. The workloads for OSPF, IS-IS, RIP, BFD and idle operation were run three times, all others five times.
+
+| Workload | CPU time (s) | Completion time (s) | Memory (MB) |
 |---|---|---|---|
-| Time to receive and process all routes | 12.7 s | 1.4 s | 8.8 |
-| CPU time for this step | 15.9 s | 1.3 s | 12.3 |
-| Memory after convergence | 1212 MB | 246 MB | 4.9 |
-| Time to send the full table to a new neighbor | 4.9 s | 0.53 s | 9.3 |
-| Time to process the loss of a neighbor with 1 million routes | 4.6 s | 0.62 s | 7.5 |
+| BGP: receive 1.4 million paths from 5 neighbors | 35.85 / 3.43 | 16.03 / 2.71 | 1750 / 178 |
+| BGP: advertise 1 million routes to a new neighbor | 3.83 / 0.27 | 4.95 / 0.55 | 1904 / 179 |
+| BGP: 100,000 routes change | 2.58 / 0.21 | 1.01 / 0.17 | 1906 / 178 |
+| BGP: receive 400,000 paths through filters | 5.69 / 0.87 | 3.71 / 0.68 | 422 / 92 |
+| BGP: 100 neighbors with 1,000 routes each | 6.95 / 0.48 | 5.74 / 0.61 | 260 / 60 |
+| Show the BGP table with 1 million routes | 1.55 / 1.82 | 1.44 / 1.78 | 1906 / 177 |
+| BGP: loss of a neighbor with 1 million routes | 23.34 / 1.76 | 14.62 / 1.33 | 1878 / 146 |
+| BGP: withdraw 400,000 routes | 12.88 / 1.18 | 8.00 / 1.21 | 1571 / 123 |
+| 1 million routes change their next hop | 28.35 / 1.36 | 18.42 / 1.49 | 1634 / 137 |
+| Learn 200,000 routes from the kernel | 2.57 / 1.05 | 2.11 / 2.75 | 148 / 34 |
+| Start with a configuration of 40,000 lines | 28.00 / 4.03 | 14.70 / 3.47 | 649 / 61 |
+| OSPFv2: synchronize with 2,500 routers | 0.75 / 0.18 | 7.43 / 5.39 | 80 / 36 |
+| OSPFv2: 20 link changes | 2.44 / 0.80 | – | 96 / 38 |
+| IS-IS: synchronize with 2,500 routers | 1.22 / 0.13 | 27.46 / 23.15 | 594 / 50 |
+| IS-IS: 20 link changes | 9.25 / 1.28 | – | 594 / 52 |
+| RIP: 10,000 routes, 75 s | 0.22 / 0.11 | – | 41 / 24 |
+| BFD: 300 sessions at 300 ms, 30 s | 2.21 / 2.82 | – | 30 / 19 |
+| Idle for 60 s | 0.09 / 0.10 | – | 46 / 35 |
 
-### Kernel routes
+- Completion time is not stated where protocol timers or the test determine the duration. For OSPF and IS-IS, most of the completion time is that of the neighbor, which runs FRR in both cases.
+- The kernel of the test system does not support IPv6, MPLS, VRFs and multicast routing. OSPFv3, LDP, EVPN and PIM are therefore not included.
+- The routes are generated, and the distribution of attributes in an actual Internet routing table may differ.
 
-1.5 million IPv4 routes, most of them /24, submitted by another process.
+### Earlier measurements
 
-| | FRR 10.7.1 | frr-rust | Ratio |
-|---|---|---|---|
-| Time to install all routes | 20.75 s | 1.64 s | 12.7 |
-| Time to change the next hop of all routes | 19.99 s | 0.85 s | 23.7 |
-| Time to withdraw all routes | 19.39 s | 1.16 s | 16.8 |
-| Process memory used for the routes | 792 MiB | 19.5 MiB | 40.6 |
-
-### Other protocols
+The following results were obtained with versions before 1.0.0 and have not been repeated:
 
 | | FRR 10.7.1 | frr-rust |
 |---|---|---|
-| OSPFv2, 2500 routers and 20,000 external prefixes: CPU time | 0.17–0.18 s | 0.05–0.06 s |
-| OSPFv2, same network: memory | 41 MB | 14 MB |
-| IS-IS, same network: CPU time | 1.8–2.5 s | 0.07–0.09 s |
-| IS-IS, same network: memory | 560 MB | 28 MB |
-| PIM, 5000 (S,G) joins: time until installed | 48.9 s | 1.1 s |
-| PIM, after the joins: memory | 19.6 MiB | 14.7 MiB |
-| RIP, 10,000 routes: CPU time | 0.17–0.18 s | 0.04 s |
-| RIP, 10,000 routes: memory | 41.8 MB | 25.7 MB |
+| 1.5 million IPv4 routes submitted by another process: time to install | 20.75 s | 1.64 s |
+| Same routes: time to change the next hop of all routes | 19.99 s | 0.85 s |
+| Same routes: time to withdraw | 19.39 s | 1.16 s |
+| PIM, 5,000 (S,G) joins: time until installed | 48.9 s | 1.1 s |
+| PIM, after the joins: memory of the protocol process | 19.6 MiB | 14.7 MiB |
 | EIGRP, 10,000 routes: CPU time | 0.20 s | 0.08 s |
-| EIGRP, 10,000 routes: memory | 40.7 MB | 30.4 MB |
-| BFD, 300 sessions at 300 ms: CPU load | 6.4–7.0% | 7.7–8.1% |
-| BFD, 300 sessions: memory | 31 MB | 23 MB |
-| No protocol configured: memory (FRR with 18 daemons) | 91 MB | 18 MB |
+| EIGRP, 10,000 routes: memory of all processes | 40.7 MB | 30.4 MB |
 
-The PIM test ran in a virtual machine without hardware support, so its times are suitable only for comparison with each other. For OSPF, IS-IS and PIM, memory refers to the protocol process. For RIP, EIGRP and BFD, it refers to all processes of the router.
+The PIM test ran in a virtual machine without hardware support, so its times are suitable only for comparison with each other.
 
-Results and test procedures: [BGP](bench/README.md), [kernel routes](bench/zebra.md), [OSPF and IS-IS](tools/igp_bench.py), [multicast](crates/frr-pim/README.md#性能) (in Chinese), [RIP, EIGRP, BFD and idle memory usage](bench/protocols.md).
+Test procedures and all results: [comparison with FRR and BGP alone](bench/README.md), [kernel routes](bench/zebra.md), [multicast](crates/frr-pim/README.md#性能) (in Chinese), [RIP, EIGRP, BFD and idle memory usage](bench/protocols.md).
 
 ## Architecture
 
@@ -499,9 +619,10 @@ frr
 | [`northbound`](crates/northbound/README.md) | YANG, NETCONF, gRPC |
 | [`filter`](crates/filter) | Prefix lists, access lists, route maps, key chains |
 | `module-api`, `rib-api`, `bfd-api`, `ldp-api`, `mlag-api`, `ted-api` | Interfaces between modules, within a process and between processes |
+| `process` | Common parts of all protocol processes: start and end, services of other modules, logging, SNMP |
 | `proto-rt`, `sys`, `testnet` | Event loop and sockets, system calls, networks for tests |
 
-Third-party dependencies may contain `unsafe` code. One of them, libyang, is a C library and is used only by the `frr-northbound` process.
+Third-party dependencies may contain `unsafe` code. Three of them are C libraries: mimalloc, the memory allocator of all processes; libyang, which is used only by the `frr-northbound` process; and PCRE2, which libyang requires.
 
 ## Development
 
@@ -516,18 +637,20 @@ The tests require root privileges. System tests run in network namespaces and us
 
 `tools/ci.sh` runs Clippy and all tests, and repeats the system tests with a complete kernel. That kernel runs as an ordinary process (User Mode Linux) and skips waiting times; [`tools/uml.sh`](tools/uml.sh) downloads and builds it on first use. `tools/ci.sh all` also builds the package. `tools/ci.sh fast` omits the complete kernel. To test with the kernel of a distribution and several CPUs, use [`tools/vmroot.sh`](tools/vmroot.sh).
 
-The GitHub workflow runs Clippy, all tests and the package build for each pull request. Comparisons with FRR require a local FRR installation and are not part of the workflow:
+The GitHub workflow runs Clippy, all tests and the package build for each pull request. Comparisons with FRR are not part of the workflow. `tests/interop/run.sh` and `tools/commands.py` require a source tree in which FRR has been built. The other tests listed here require an installation in `/opt/frr` or in the directory specified with `FRR_PREFIX`; those in `crates/*/tests/system.rs` are skipped if FRR is not installed:
 
 | Test | Scope |
 |---|---|
 | `tests/interop/run.sh` | Compares the routes advertised by FRR and frr-rust for the same input, in 35 BGP scenarios |
-| `tools/interop*.py`, `crates/*/tests/system.rs` | Tests interoperability with FRR daemons |
+| `tools/interop*.py`, individual tests in `crates/*/tests/system.rs` | Tests interoperability with FRR daemons |
 | `tools/commands.py` | Determines which FRR commands are recognized |
+
+[`tools/upgrade_test.py`](tools/upgrade_test.py) performs the measurements described in [Upgrading](#measurements) and does not require FRR.
 
 ### Contribution guidelines
 
 - Conformance to the relevant standards takes precedence. The order in which policies are applied follows the source code of FRR 10.7.1.
-- New differences from FRR are documented in [docs/frr-differences.md](docs/frr-differences.md).
+- New differences from FRR are documented in [docs/frr-differences.md](docs/frr-differences.md) (in Chinese).
 - Maintained third-party crates are preferred to new implementations, provided that they conform to the standards and perform adequately.
 - `unsafe` code is permitted only in `crates/sys` and must be accompanied by a justification of its safety.
 - `no` statements must work in any order. This is verified by `crates/frr/tests/removal.rs`.
@@ -538,6 +661,6 @@ The GitHub workflow runs Clippy, all tests and the package build for each pull r
 
 frr-rust is licensed under the [MIT License](LICENSE).
 
-The YANG modules in `crates/northbound/yang/` and the interface definitions in `crates/northbound/proto/` originate from FRR and the IETF and remain under their respective licenses. See [`debian/copyright`](debian/copyright) for details.
+The YANG modules in `crates/northbound/yang/` and the interface definitions in `crates/northbound/proto/` originate from FRR and the IETF and remain under their respective licenses, except for `frr-pathd`, `frr-deviations-ietf-key-chain` and `ietf-syslog-types`, which were written for this project. See [`debian/copyright`](debian/copyright) for details.
 
 This project is not affiliated with the FRRouting project.
