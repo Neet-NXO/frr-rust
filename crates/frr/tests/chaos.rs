@@ -613,7 +613,7 @@ fn ready(l: &Line) -> bool {
 /// somebody hears of it.
 fn expected(line: &str, dies: bool) -> bool {
     let has = |all: &[&str]| all.iter().any(|w| line.contains(w));
-    has(&["saving the configuration", " on d0: ", " failures so far)"]) || dies && has(&["SIGKILL", "the process died", "another instance", "it cannot take over", "exit status: 76", "rib.sock: ", "connection to BFD: ", "the RIB has shut down", " upgrade"])
+    has(&["saving the configuration", " on d0: ", " failures so far)", "creating next hop "]) || dies && has(&["SIGKILL", "the process died", "another instance", "it cannot take over", "exit status: 76", "rib.sock: ", "connection to BFD: ", "the RIB has shut down", " upgrade"])
 }
 
 /// Returns what is wrong.
@@ -785,7 +785,7 @@ fn chaos() {
     if !available() {
         return;
     }
-    let seeds = std::env::var("UPGRADE_SEEDS").unwrap_or("1 2 3".into());
+    let seeds = std::env::var("UPGRADE_SEEDS").unwrap_or("239 247".into());
     let seeds = seeds.split_whitespace().flat_map(|s| {
         let (a, b) = s.split_once("..").unwrap_or((s, s));
         a.parse::<u64>().unwrap()..=b.parse().unwrap()

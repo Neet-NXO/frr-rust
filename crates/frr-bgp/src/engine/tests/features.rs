@@ -535,6 +535,22 @@ fn the_second_gets_what_the_first_has_sent() {
     assert_eq!(n.sims[&11].adj.keys().collect::<Vec<_>>(), ["10.2.0.0/16"]);
 }
 
+/// Two more come at the same time, when the first has everything.
+#[test]
+fn the_third_gets_all_as_well() {
+    let mut n = net(&[11], " neighbor 10.0.0.12 remote-as 65012\n neighbor 10.0.0.13 remote-as 65013\n address-family ipv4 unicast\n  network 10.9.0.0/16\n");
+    n.send(11, "10.1.0.0/16", "");
+    n.run();
+    n.up(12);
+    let id = n.e.by_addr[&(0, ip(13))];
+    n.up_on(13, id, SocketAddr::new(ip(1), 179), SocketAddr::new(ip(13), 30000), |_| {});
+    n.run();
+    for i in [12, 13] {
+        assert_eq!(n.sims[&i].adj.keys().collect::<Vec<_>>(), ["10.1.0.0/16", "10.9.0.0/16"], "{i}");
+        assert_eq!(n.sims[&i].eor, [V4Unicast]);
+    }
+}
+
 #[test]
 fn graceful_restart_helper() {
     let mut n = net(&[12], " neighbor 10.0.0.11 remote-as 65011\n");
