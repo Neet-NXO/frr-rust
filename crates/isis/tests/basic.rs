@@ -188,6 +188,41 @@ fn bfd_and_ldp_synchronization() {
     assert_eq!((net.adjacencies(0), net.nodes[0].bfd.len()), (2, 0));
 }
 
+/// LDP is lost and back before our LSP may say so, while others give a reason to calculate.
+#[test]
+fn a_short_break_of_ldp() {
+    let mut net = Net::new();
+    let c = |i: usize, more: &str| conf(i, "49.0001", &["lo", "eth0", "eth1"], &format!(" metric-style wide\n{more}"), P2P);
+    for i in 1..=3 {
+        let r = net.router(&c(i, if i == 1 { " mpls ldp-sync\n" } else { "" }));
+        net.iface(r, "lo", &[&format!("10.0.0.{i}/32"), &format!("2001:db8::{i}/128")]);
+    }
+    wire(&mut net, (0, "eth0"), (1, "eth0"));
+    wire(&mut net, (0, "eth1"), (2, "eth0"));
+    wire(&mut net, (1, "eth1"), (2, "eth1"));
+    net.run(30_000);
+    let links: Vec<u32> = net.nodes[0].e.circuits.iter().filter(|(_, c)| c.name != "lo").map(|(i, _)| *i).collect();
+    let ldp = |net: &mut Net, up| {
+        net.nodes[0].e.now = net.now;
+        links.iter().for_each(|i| net.nodes[0].e.ldp_synced(*i, up));
+    };
+    ldp(&mut net, true);
+    net.run(20_000);
+    for ms in (100..1500).step_by(100) {
+        for i in 0..7 {
+            net.run(ms);
+            ldp(&mut net, false);
+            if i == 6 {
+                net.configure(2, &c(3, if ms % 200 == 0 { " set-overload-bit\n" } else { "" }));
+            }
+            net.run(ms);
+            ldp(&mut net, true);
+        }
+        net.run(20_000);
+        assert_eq!(net.route(0, "10.0.0.2/32"), "10.1.2.2 [20]", "{ms}");
+    }
+}
+
 #[test]
 fn segment_routing() {
     let mut net = Net::new();

@@ -800,6 +800,7 @@ impl Engine {
         } else {
             self.ldp_start(i);
             self.changed(L12);
+            self.spf_levels(L12);
         }
     }
 
@@ -807,6 +808,8 @@ impl Engine {
         self.timers.cancel(T::Ldp(i));
         if self.circuits.get_mut(&i).is_some_and(|c| c.ldp_waiting.take().is_some()) {
             self.changed(L12);
+            // Our LSP may be the old one again, with routes from the time in between.
+            self.spf_levels(L12);
         }
     }
 
