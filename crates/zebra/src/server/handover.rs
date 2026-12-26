@@ -277,6 +277,8 @@ impl Server {
                     self.leave.take().into_iter().for_each(|l| drop(l.tell.send(Err(why.into()))));
                     self.resume_ra();
                 }
+                // What has only come up here. Nothing else would wake us for it.
+                self.feed();
                 return true;
             }
             if export && self.ra.is_running() {
@@ -638,5 +640,46 @@ mod tests {
         drop(s);
         new.waiting = false;
         assert!(within(&mut new, &|_| there()), "the route is missing");
+    }
+
+    /// What only comes up while it is about to leave goes to the kernel at once, whose answer wakes
+    /// it. Nothing else would, and the clients would wait to the end.
+    #[test]
+    fn what_comes_up_when_it_leaves() {
+        if nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).is_err() {
+            eprintln!("skipped: not root");
+            return;
+        }
+        for c in ["link set lo up", "link add a0 type veth peer a1", "link add b0 type veth peer b1", "addr add 10.0.1.1/24 dev a0", "addr add 10.0.2.1/24 dev b0", "link set a0 up", "link set a1 up", "link set b1 up"] {
+            ip(c);
+        }
+        let (mut s, h) = server(Options::default());
+        turns(&mut s, Duration::from_millis(400));
+        let c = h.connect(Proto::Bgp, Box::new(|_| {})).unwrap();
+        let mut b = RouteBatch::new(VrfId::DEFAULT);
+        let hop = |a: &str| NextHopGroup::gateway(a.parse().unwrap()).nexthops()[0].clone();
+        let a = b.attrs(RouteAttrs::new(NextHopGroup::new(vec![hop("10.0.1.2"), hop("10.0.2.2")], false), 20));
+        b.add("1.2.3.0/24".parse().unwrap(), a);
+        c.submit(b).unwrap();
+        let there = |what: &str| ip("route show proto bgp").contains(what);
+        assert!((0..100).any(|_| {
+            turns(&mut s, Duration::from_millis(100));
+            there("10.0.1.2") && s.unfinished(true).is_none()
+        }));
+        assert!(!there("10.0.2.2"));
+        let (tell, _told) = channel();
+        let (_, r) = value::Written::new(|out| {
+            s.leave = Some(Leave { end: now() + SETTLE, to: Some(out.detached().0), tell });
+            ip("link set b0 up");
+            s.net_dirty = true;
+            assert!(s.try_leave() && s.in_flight > 0);
+            Ok(())
+        });
+        r.unwrap();
+        s.leave = None;
+        assert!((0..100).any(|_| {
+            turns(&mut s, Duration::from_millis(100));
+            there("10.0.2.2")
+        }));
     }
 }

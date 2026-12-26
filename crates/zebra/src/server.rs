@@ -1903,13 +1903,15 @@ impl Server {
         // Interfaces and VRFs of ours that were deleted.
         let expired = |g: Instant| t >= g + GRACE;
         for (name, s) in &mut self.ifs {
-            if !s.gone.is_some_and(expired) {
+            let Some(gone) = s.gone else { continue };
+            let kind = self.conf.ifs.get(name).and_then(|c| c.kind.as_ref());
+            // If the parent is gone as well, come back together with it, however soon that is.
+            let orphan = kind.and_then(|k| k.parent()).is_some_and(|p| self.net.by_name(p).is_none());
+            if !orphan && !expired(gone) {
                 continue;
             }
             s.gone = None;
-            let kind = self.conf.ifs.get(name).and_then(|c| c.kind.as_ref());
-            // If the parent is gone as well, come back together with it.
-            if kind.is_some_and(|k| k.parent().is_none_or(|p| self.net.by_name(p).is_some())) {
+            if !orphan && kind.is_some() {
                 crate::log!("{name} was deleted on the system");
                 self.conf.ifs.remove(name);
             }
@@ -2245,7 +2247,7 @@ impl Server {
                 self.conf.statics.retain(|s| s.vrf != *name);
                 self.ifs.remove(*name);
                 match self.net.by_name(name) {
-                    Some(l) if l.is_vrf() => net::delete_link(&mut self.ctl, l.index).map_err(|e| e.to_string().into()),
+                    Some(l) if l.is_vrf() => self.delete_link(l.index),
                     _ => Ok(()),
                 }
             }
@@ -2265,7 +2267,7 @@ impl Server {
                 self.ifs.remove(*name);
                 let Some(l) = self.net.by_name(name) else { return Ok(()) };
                 if c.as_ref().is_some_and(|c| c.kind.is_some()) || !matches!(l.kind.as_str(), "" | "vrf") {
-                    return net::delete_link(&mut self.ctl, l.index).map_err(|e| e.to_string().into());
+                    return self.delete_link(l.index);
                 }
                 // Hardware stays; take back what was configured.
                 for a in c.into_iter().flat_map(|c| c.addrs) {
@@ -2435,6 +2437,13 @@ impl Server {
         }
     }
 
+    /// The next line may create it again. It must not take our own deletion for one on the system.
+    fn delete_link(&mut self, index: u32) -> Result<(), CmdError> {
+        let r = net::delete_link(&mut self.ctl, index);
+        self.drain();
+        r.map_err(|e| e.to_string().into())
+    }
+
     /// Try again what was refused earlier.
     fn retry(&mut self, name: &str) {
         if let Some(s) = self.ifs.get_mut(name) {
@@ -2466,6 +2475,8 @@ impl Server {
         let t = table.or(current).or(self.conf.vrfs.get(name).copied());
         let t = t.unwrap_or_else(|| (1001..).find(|t| !used(*t)).expect("a free table"));
         self.conf.vrfs.insert(name.into(), t);
+        // This is newer than its deletion on the system.
+        self.vrf_gone.remove(name);
         self.retry(name);
         Ok(())
     }
@@ -2487,6 +2498,8 @@ impl Server {
                 }
                 c.kind = Some(k);
                 c.up = c.up.or(Some(true));
+                // This is newer than its deletion on the system. The same goes for addresses.
+                s.gone = None;
                 Ok(())
             }),
             ["shutdown"] => {
@@ -2518,6 +2531,7 @@ impl Server {
             ["no", "description", ..] => {
                 c.descr = None;
                 index.map_or(Ok(()), |i| {
+                    s.seen.iter_mut().for_each(|o| o.alias.clear());
                     self.net.links.entry(i).and_modify(|l| l.alias.clear());
                     net::set_alias(ctl, i, "").map_err(text)
                 })
@@ -2583,7 +2597,11 @@ impl Server {
             ["master", m] => check_name(m).map(|m| c.master = Some(m)),
             ["no", "master" | "vrf", ..] => {
                 c.master = None;
-                index.filter(|_| master != 0).map_or(Ok(()), |i| net::set_master(ctl, i, 0).map_err(text))
+                index.filter(|_| master != 0).map_or(Ok(()), |i| {
+                    // Not to be taken for a change on the system, if another one follows.
+                    s.seen.iter_mut().for_each(|o| o.master = 0);
+                    net::set_master(ctl, i, 0).map_err(text)
+                })
             }
             ["bandwidth", b] => b.parse().ok().filter(|b| (1..=1_000_000).contains(b)).map(|b| c.bandwidth = Some(b)).ok_or("invalid bandwidth".into()),
             ["no", "bandwidth", ..] => {
@@ -2603,6 +2621,7 @@ impl Server {
                 match (a.parse::<Ipv4Addr>(), p.parse::<Cidr>()) {
                     (Ok(a), Ok(Cidr { addr: IpAddr::V4(p), len })) => {
                         let a = Cidr { addr: a.into(), len };
+                        s.applied.remove(&a);
                         c.addrs.insert(a);
                         c.addr_options.insert(a, AddrOptions { peer: Some(p), label });
                         Ok(())
@@ -2611,6 +2630,7 @@ impl Server {
                 }
             }
             ["ip", "address", a, "label", l] => a.parse::<Cidr>().map(|a| {
+                s.applied.remove(&a);
                 c.addrs.insert(a);
                 c.addr_options.insert(a, AddrOptions { peer: None, label: Some(l.to_string()) });
             }),
@@ -2618,6 +2638,7 @@ impl Server {
                 if a.addr.is_ipv6() != (w[0] == "ipv6") {
                     return Err(format!("{a} is of the wrong address family"));
                 }
+                s.applied.remove(&a);
                 c.addrs.insert(a);
                 Ok(())
             }),
