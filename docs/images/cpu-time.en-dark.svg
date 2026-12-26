@@ -1,61 +1,61 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="572" viewBox="0 0 960 572" role="img" aria-label="CPU time: frr-rust ÷ FRR 10.7.1 (below 1: less CPU time)" font-family="-apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
 <rect width="100%" height="100%" fill="#0d1117"/>
 <text x="24" y="34" font-size="17" fill="#efefef" font-weight="600">CPU time: frr-rust ÷ FRR 10.7.1<tspan dx="12" font-size="13" font-weight="400" fill="#9c9c9c">below 1: less CPU time</tspan></text>
-<text x="24.0" y="101.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">BFD: 300 sessions, 30 s</text>
-<path d="M226,89.0H877.0q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
-<text x="936.0" y="101.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">1.27</text>
-<text x="24.0" y="127.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">Show BGP table, 1M routes</text>
-<path d="M226,115.0H826.8q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
-<text x="936.0" y="127.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">1.18</text>
-<text x="24.0" y="153.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">Idle for 60 s</text>
-<path d="M226,141.0H748.4q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
-<text x="936.0" y="153.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">1.02</text>
-<text x="24.0" y="179.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">RIP: 10k routes, 75 s</text>
-<path d="M226,167.0H479.1q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
-<text x="936.0" y="179.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.50</text>
-<text x="24.0" y="205.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">Learn 200k kernel routes</text>
-<path d="M226,193.0H432.6q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
-<text x="936.0" y="205.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.41</text>
-<text x="24.0" y="231.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">OSPF: 20 link changes</text>
-<path d="M226,219.0H391.0q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
-<text x="936.0" y="231.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.33</text>
-<text x="24.0" y="257.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">OSPF: 2500 routers</text>
-<path d="M226,245.0H348.2q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
-<text x="936.0" y="257.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.24</text>
+<text x="24.0" y="101.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">Idle for 60 s</text>
+<path d="M226,89.0H855.1q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
+<text x="936.0" y="101.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.97</text>
+<text x="24.0" y="127.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">BFD: 300 sessions, 30 s</text>
+<path d="M226,115.0H540.6q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
+<text x="936.0" y="127.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.49</text>
+<text x="24.0" y="153.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">RIP: 10k routes, 75 s</text>
+<path d="M226,141.0H532.3q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
+<text x="936.0" y="153.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.47</text>
+<text x="24.0" y="179.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">OSPF: 20 link changes</text>
+<path d="M226,167.0H457.6q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
+<text x="936.0" y="179.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.36</text>
+<text x="24.0" y="205.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">Show BGP table, 1M routes</text>
+<path d="M226,193.0H446.1q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
+<text x="936.0" y="205.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.34</text>
+<text x="24.0" y="231.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">OSPF: 2500 routers</text>
+<path d="M226,219.0H342.6q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
+<text x="936.0" y="231.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.18</text>
+<text x="24.0" y="257.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">IS-IS: 20 link changes</text>
+<path d="M226,245.0H330.6q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
+<text x="936.0" y="257.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.16</text>
 <text x="24.0" y="283.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">BGP: 400k paths, filtered</text>
-<path d="M226,271.0H301.8q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
+<path d="M226,271.0H321.4q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
 <text x="936.0" y="283.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.15</text>
 <text x="24.0" y="309.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">Start with 40k lines</text>
-<path d="M226,297.0H296.8q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
+<path d="M226,297.0H311.6q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
 <text x="936.0" y="309.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.14</text>
-<text x="24.0" y="335.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">IS-IS: 20 link changes</text>
-<path d="M226,323.0H294.2q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
-<text x="936.0" y="335.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.14</text>
-<text x="24.0" y="361.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">IS-IS: 2500 routers</text>
-<path d="M226,349.0H278.3q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
-<text x="936.0" y="361.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.11</text>
+<text x="24.0" y="335.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">Learn 200k kernel routes</text>
+<path d="M226,323.0H311.1q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
+<text x="936.0" y="335.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.13</text>
+<text x="24.0" y="361.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">BGP: withdraw 400k routes</text>
+<path d="M226,349.0H286.5q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
+<text x="936.0" y="361.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.10</text>
 <text x="24.0" y="387.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">BGP: receive 1.4M paths</text>
-<path d="M226,375.0H272.2q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
+<path d="M226,375.0H285.6q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
 <text x="936.0" y="387.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.10</text>
-<text x="24.0" y="413.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">BGP: withdraw 400k routes</text>
-<path d="M226,401.0H269.8q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
+<text x="24.0" y="413.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">IS-IS: 2500 routers</text>
+<path d="M226,401.0H283.0q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
 <text x="936.0" y="413.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.09</text>
 <text x="24.0" y="439.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">BGP: 100k routes change</text>
-<path d="M226,427.0H264.6q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
+<path d="M226,427.0H275.9q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
 <text x="936.0" y="439.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.08</text>
 <text x="24.0" y="465.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">BGP: 1M-route neighbour lost</text>
-<path d="M226,453.0H261.6q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
+<path d="M226,453.0H274.9q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
 <text x="936.0" y="465.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.08</text>
 <text x="24.0" y="491.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">BGP: advertise 1M routes</text>
-<path d="M226,479.0H259.6q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
+<path d="M226,479.0H269.4q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
 <text x="936.0" y="491.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.07</text>
 <text x="24.0" y="517.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">BGP: 100 neighbours</text>
-<path d="M226,505.0H258.2q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
+<path d="M226,505.0H265.6q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
 <text x="936.0" y="517.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.07</text>
 <text x="24.0" y="543.5" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">1M routes change next hop</text>
-<path d="M226,531.0H247.6q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
+<path d="M226,531.0H255.1q3,0 3,3v10q0,3 -3,3H226z" fill="#338ced"/>
 <text x="936.0" y="543.5" font-size="13" fill="#efefef" font-weight="600" text-anchor="end">0.05</text>
-<line x1="739.4" x2="739.4" y1="80" y2="554" stroke="#0d1117" stroke-width="5"/>
-<line x1="739.4" x2="739.4" y1="80" y2="554" stroke="#e76624" stroke-width="2"/>
-<text x="739.4" y="73.0" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="middle">FRR = 1</text>
+<line x1="880.0" x2="880.0" y1="80" y2="554" stroke="#0d1117" stroke-width="5"/>
+<line x1="880.0" x2="880.0" y1="80" y2="554" stroke="#e76624" stroke-width="2"/>
+<text x="880.0" y="73.0" font-size="12" fill="#9c9c9c" font-weight="400" text-anchor="middle">FRR = 1</text>
 </svg>
