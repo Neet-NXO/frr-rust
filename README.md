@@ -8,7 +8,7 @@ English | [简体中文](README.zh-CN.md)
 frr-rust is a routing protocol suite for Linux, written in Rust. It reimplements the functionality of [FRRouting](https://frrouting.org) (FRR), with FRR 10.7.1 as the reference version, and uses the same `frr.conf` configuration syntax and `vtysh` command line.
 
 > [!IMPORTANT]
-> Version **TODO** has been tested in a production environment. Apart from minor differences in configuration syntax, all functions used there worked as expected. [Production testing](#production-testing) lists the functions covered. All other functions have been tested only in laboratory environments. The software has not undergone a third-party security audit.
+> The software has no record of production use and has not undergone a third-party security audit. It is currently suitable for laboratories and test networks.
 
 ## Features
 
@@ -401,7 +401,7 @@ The comparison refers to FRR 10.7.1 on Linux. It is based on the source code and
 | FPM | Netlink format | Netlink and Protocol Buffers formats |
 | Operating systems | Linux | Linux, FreeBSD, OpenBSD |
 | Prebuilt packages | Yes, not signed | Yes |
-| Use in production | Tested to a limited extent, see [Production testing](#production-testing) | Established |
+| Use in production | No record | Established |
 
 Of the 2119 configuration statements extracted from the FRR source code, 2069 are recognized. Unsupported statements are rejected with an error message. Because ZAPI is not supported, FRR daemons cannot be used together with frr-rust on the same system.
 
@@ -420,31 +420,6 @@ Where FRR deviates from the relevant RFC, frr-rust follows the RFC unless this w
 | Removing configuration | Removing a statement after its enclosing section can fail or recreate the section | Statements can be removed in any order |
 
 The complete list of differences and unsupported functions is maintained in [docs/frr-differences.md](docs/frr-differences.md) (in Chinese).
-
-## Production testing
-
-| | |
-|---|---|
-| Version | **TODO** |
-| Period | **TODO** |
-| System and kernel | **TODO** |
-| Previously installed | **TODO** |
-| Protocols and functions in use | **TODO** |
-| Scale (neighbors, routes) | **TODO** |
-| Upgrade while the protocols were running | **TODO**: versions, effect on sessions and routes |
-
-All functions listed worked as expected. Protocols and functions that are not listed have not been tested in production. Their support is based on the tests described under [Development](#development).
-
-The existing configuration of FRR was used. The following differences in syntax and in the meaning of statements apply:
-
-| Statement | FRR 10.7.1 | frr-rust |
-|---|---|---|
-| Reference to a prefix list, access list, AS path list, community list or route map that is not defined | Several protocols accept all routes | All routes are rejected |
-| Flowspec rules from eBGP neighbors | Not validated | Validated, unless `no neighbor X flowspec-validation` is configured |
-| `hostname` | Applies to FRR only | Also changes the host name of the system |
-| **TODO**: differences found during the test | | |
-
-[docs/frr-differences.md](docs/frr-differences.md) (in Chinese) contains the complete list.
 
 ## Performance
 
