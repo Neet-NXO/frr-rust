@@ -770,26 +770,31 @@ impl Server {
             if let Some(keep) = self.stopping {
                 return self.stop(keep);
             }
-            self.timers();
-            self.settle_rib();
-            self.settle_pbr();
-            // With the marks and tables that they refer to.
-            if self.filters_dirty && self.rules.loaded.is_some() && !self.pbr.unfinished && !self.net_dirty && !self.rules.locked() && !self.is_leaving() {
-                self.filters_dirty = false;
-                self.rules.asked = true;
-                let t = self.evpn_filters() + &self.flow_filters() + &self.pbr_filters();
-                self.filters.set(t);
-            }
-            more |= self.finish_pbr();
-            self.mlag_flush();
-            let locked = self.rules.locked();
-            self.feed();
-            // It is the turn of the filters again.
-            more |= locked && !self.rules.locked();
+            more |= self.settle();
             if self.leave.is_some() && !self.try_leave() {
                 return;
             }
         }
+    }
+
+    /// Do what follows from everything that has come. True: again at once.
+    fn settle(&mut self) -> bool {
+        self.timers();
+        self.settle_rib();
+        self.settle_pbr();
+        // With the marks and tables that they refer to.
+        if self.filters_dirty && self.rules.loaded.is_some() && !self.pbr.unfinished && !self.net_dirty && !self.rules.locked() && !self.is_leaving() {
+            self.filters_dirty = false;
+            self.rules.asked = true;
+            let t = self.evpn_filters() + &self.flow_filters() + &self.pbr_filters();
+            self.filters.set(t);
+        }
+        let more = self.finish_pbr();
+        self.mlag_flush();
+        let locked = self.rules.locked();
+        self.feed();
+        // It is the turn of the filters again.
+        more || locked && !self.rules.locked()
     }
 
     fn timeout(&self) -> Option<Duration> {
@@ -1156,6 +1161,8 @@ impl Server {
                 }
             }
             Cmd::Configure(filters, lines, tx) => {
+                // What has been changed on the system before comes before this.
+                self.settle_net();
                 let old = self.failures();
                 let filters = filters.and_then(|f| self.delay_filters(*f));
                 if let Some(f) = filters {
@@ -1174,7 +1181,7 @@ impl Server {
                 let _ = tx.send(r);
             }
             Cmd::Cli(line, tx) => {
-                // Who asks has perhaps changed something just before, after the last look.
+                // The same.
                 self.settle_net();
                 let r = self.command(&line);
                 let _ = tx.send(r);

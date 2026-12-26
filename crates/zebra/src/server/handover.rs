@@ -264,8 +264,10 @@ impl Server {
             // Each change of the rules leads to this as well.
             if self.net_dirty {
                 self.settle_net();
-                self.settle_rib();
             }
+            // Also about what a command has read of the kernel's events: the successor does not get
+            // them any more.
+            self.settle_rib();
             let Some(l) = &self.leave else { return true };
             let export = l.to.is_some();
             let busy = || (l.end <= now()).then_some("its clients do not stop");
@@ -557,5 +559,84 @@ mod tests {
         r.unwrap();
         let d = first.missing(&again);
         assert!(d.is_empty(), "{d:#?}");
+    }
+
+    fn ip(a: &str) -> String {
+        let o = std::process::Command::new("ip").args(a.split_whitespace()).output().unwrap();
+        assert!(o.status.success(), "ip {a}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    }
+
+    /// What `run` does, for some time.
+    fn turns(s: &mut Server, d: Duration) {
+        let end = now() + d;
+        while now() < end {
+            s.settle_net();
+            while let Ok(c) = s.rx.try_recv() {
+                s.handle(c);
+            }
+            s.settle();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn server(opt: Options) -> (Server, Handle) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(100);
+        let waker = Arc::new(Wake::new().unwrap());
+        let h = Handle { tx, waker: waker.clone(), next_client: Default::default(), fronts: Default::default() };
+        (Server::new(opt, h.clone(), rx, waker).unwrap(), h)
+    }
+
+    /// Somebody deletes one of our routes when all is ready for the successor, and a command is the
+    /// first to see it.
+    #[test]
+    fn what_a_command_has_read() {
+        if nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).is_err() {
+            eprintln!("skipped: not root");
+            return;
+        }
+        for c in ["link set lo up", "link add a0 type veth peer a1", "addr add 10.0.1.1/24 dev a0", "link set a0 up", "link set a1 up"] {
+            ip(c);
+        }
+        let (mut s, h) = server(Options::default());
+        turns(&mut s, Duration::from_millis(400));
+        let c = h.connect(Proto::Bgp, Box::new(|_| {})).unwrap();
+        let mut b = RouteBatch::new(VrfId::DEFAULT);
+        let a = b.attrs(RouteAttrs::new(NextHopGroup::gateway("10.0.1.2".parse().unwrap()), 20));
+        b.add("1.2.3.0/24".parse().unwrap(), a);
+        c.submit(b).unwrap();
+        let there = || ip("route show proto bgp").contains("1.2.3.0/24");
+        let within = |s: &mut Server, done: &dyn Fn(&Server) -> bool| (0..100).any(|_| {
+            turns(s, Duration::from_millis(100));
+            done(s)
+        });
+        assert!(within(&mut s, &|s| there() && s.unfinished(true).is_none()), "{:?}", s.unfinished(true));
+        let (tell, told) = channel();
+        let (w, r) = value::Written::new(|out| {
+            let (to, pieces) = out.detached();
+            s.leave = Some(Leave { end: now() + SETTLE, to: Some(to), tell });
+            ip("route del 1.2.3.0/24 proto bgp");
+            let (answer, _answer) = channel();
+            h.send(Cmd::Cli("show running-config".into(), answer)).unwrap();
+            std::thread::scope(|sc| {
+                let h = &h;
+                sc.spawn(move || {
+                    out.pass_on(pieces).unwrap();
+                    told.recv().unwrap().unwrap();
+                    h.release();
+                });
+                while s.try_leave() {
+                    turns(&mut s, Duration::from_millis(10));
+                }
+            });
+            Ok(())
+        });
+        r.unwrap();
+        assert!(s.touched.is_empty());
+        let (mut new, _h) = server(Options { wait: true, successor: true, ..Default::default() });
+        new.take_over(&mut w.read(false)).unwrap();
+        drop(s);
+        new.waiting = false;
+        assert!(within(&mut new, &|_| there()), "the route is missing");
     }
 }
