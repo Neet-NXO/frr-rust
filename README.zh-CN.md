@@ -644,13 +644,14 @@ cargo build --release
 tools/test.sh             # 编译并运行全部测试
 tools/test.sh -p zebra    # 测试单个 crate
 tools/ci.sh               # 推送前的检查
+tools/ci.sh again         # 同上，但跳过源码未变且已通过的测试
 ```
 
 测试需要 root 权限。系统测试在网络命名空间中运行，使用真实的报文和内核路由。如果当前内核缺少某项功能，相应的测试不会实际执行，`tools/test.sh` 会列出这些测试。
 
 `tools/ci.sh` 运行 Clippy 和全部测试，并在完整内核中重新运行系统测试。该内核以普通进程的形式运行（User Mode Linux），并跳过等待时间；[`tools/uml.sh`](tools/uml.sh) 在首次使用时下载并编译它。`tools/ci.sh all` 还会构建软件包，`tools/ci.sh fast` 不使用完整内核。如需使用发行版内核和多个 CPU 进行测试，请使用 [`tools/vmroot.sh`](tools/vmroot.sh)。
 
-GitHub 工作流对每个拉取请求运行 Clippy、全部测试和软件包构建。与 FRR 的对比测试不包含在工作流中。`tests/interop/run.sh` 和 `tools/commands.py` 需要已完成编译的 FRR 源码目录。下表中的其他测试需要安装在 `/opt/frr` 或 `FRR_PREFIX` 所指定目录中的 FRR；未安装 FRR 时，`crates/*/tests/system.rs` 中的相应测试会跳过：
+GitHub 工作流运行 Clippy、全部测试和软件包构建。对于拉取请求，源码未变且已通过的项目会跳过：仅修改文档时不运行测试；修改某个 crate 时，只运行依赖它的 crate 的测试；出现失败后，只重新运行尚未通过的测试程序。合并后运行全部项目。需要运行的内容由 [`tools/tests.py`](tools/tests.py) 确定。与 FRR 的对比测试不包含在工作流中。`tests/interop/run.sh` 和 `tools/commands.py` 需要已完成编译的 FRR 源码目录。下表中的其他测试需要安装在 `/opt/frr` 或 `FRR_PREFIX` 所指定目录中的 FRR；未安装 FRR 时，`crates/*/tests/system.rs` 中的相应测试会跳过：
 
 | 测试 | 范围 |
 |---|---|

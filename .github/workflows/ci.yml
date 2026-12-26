@@ -19,7 +19,35 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
+  # What has passed already with the same sources, in this pull request or on main, is not done
+  # again: see tools/tests.py. After a merge everything runs.
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      parts: ${{ steps.plan.outputs.parts }}
+      keys: ${{ steps.plan.outputs.keys }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Others cannot be read by the jobs, so they do not count.
+          REFS: ${{ github.event_name == 'pull_request' && format('["{0}","refs/heads/main"]', github.ref) || '[]' }}
+        run: |
+          set -o pipefail
+          # Without an answer everything runs.
+          { gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?key=passed-&per_page=100" \
+              --jq ".actions_caches[] | select(.ref as \$r | $REFS | index(\$r)) | .key" || echo "::warning::The caches cannot be listed." >&2; } |
+            tools/tests.py plan >>"$GITHUB_OUTPUT"
+
   clippy:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.run), 'clippy')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -28,18 +56,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Fails for errors only, not for warnings.
       - run: cargo clippy --workspace --all-targets --locked
+      - uses: ./.github/actions/passed
+        with:
+          key: ${{ fromJSON(needs.plan.outputs.keys)['clippy'] }}
 
-  # To be tried with tools/ci.sh before a push. In two parts, as building takes most of the
-  # time; `rest` has all that is not in the other.
+  # To be tried with tools/ci.sh before a push. The parts are in tools/tests.py.
   test:
+    needs: plan
+    if: needs.plan.outputs.parts != '[]'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - part: frr
-            packages: -p frr -p northbound -p module-api
-          - part: rest
-            packages: --workspace --exclude frr --exclude northbound --exclude module-api
+        part: ${{ fromJSON(needs.plan.outputs.parts) }}
     name: test (${{ matrix.part }})
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -55,15 +83,34 @@ jobs:
           sudo apt-get install -yq iproute2 iputils-ping iptables nftables snmp snmpd
           sudo systemctl disable --now snmpd
           sudo modprobe -a dummy veth vrf bonding 8021q macvlan bridge vxlan ip_gre ip6_gre mpls_router mpls_iptunnel
+      # Which programs have passed, also if others then failed: from this run, if only the failed
+      # jobs run again, or in a pull request from the ones before.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/passed
+          key: programs-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            programs-${{ matrix.part }}-${{ github.run_id }}-
+            ${{ github.event_name == 'pull_request' && format('programs-{0}-', matrix.part) || '' }}
       # The system tests need root. With ZEBRA_TEST_ALL those of zebra fail instead of
       # being skipped if the kernel lacks something. FRR is not installed, so
       # the comparisons with it are skipped.
-      - run: tools/test.sh ${{ matrix.packages }}
+      - run: PASSED=~/passed tools/test.sh --again --part ${{ matrix.part }}
         env:
           ZEBRA_TEST_ALL: 1
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always()
+        with:
+          path: ~/passed
+          key: programs-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: ./.github/actions/passed
+        with:
+          key: ${{ fromJSON(needs.plan.outputs.keys)[format('tests-{0}', matrix.part)] }}
 
   # Those that go through all states of two MLAG routers, see crates/mlag/src/sim/proof.rs.
   proofs:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.run), 'proofs')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -73,9 +120,14 @@ jobs:
       - run: cargo test --locked -p mlag --lib proof -- --ignored
         env:
           CARGO_PROFILE_DEV_OPT_LEVEL: 2
+      - uses: ./.github/actions/passed
+        with:
+          key: ${{ fromJSON(needs.plan.outputs.keys)['proofs'] }}
 
   # With Debian 13, as the Dockerfile says.
   package:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.run), 'package')
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -101,7 +153,21 @@ jobs:
             setpriv --reuid admin --regid admin --clear-groups vtysh -c "show version"
             useradd -m guest
             ! setpriv --reuid guest --regid guest --clear-groups vtysh -c "show version"'
+      - uses: ./.github/actions/passed
+        with:
+          key: ${{ fromJSON(needs.plan.outputs.keys)['package'] }}
 
   # Those of the releases, for all distributions.
   packages:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.run), 'packages')
     uses: ./.github/workflows/packages.yml
+  packages-passed:
+    needs: [plan, packages]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/passed
+        with:
+          key: ${{ fromJSON(needs.plan.outputs.keys)['packages'] }}

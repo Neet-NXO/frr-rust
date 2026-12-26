@@ -644,13 +644,14 @@ cargo build --release
 tools/test.sh             # build and run all tests
 tools/test.sh -p zebra    # test a single crate
 tools/ci.sh               # checks to run before pushing
+tools/ci.sh again         # the same, without tests that have passed with the same sources
 ```
 
 The tests require root privileges. System tests run in network namespaces and use real packets and kernel routes. Tests for functions that the running kernel lacks have no effect, and `tools/test.sh` reports them.
 
 `tools/ci.sh` runs Clippy and all tests, and repeats the system tests with a complete kernel. That kernel runs as an ordinary process (User Mode Linux) and skips waiting times; [`tools/uml.sh`](tools/uml.sh) downloads and builds it on first use. `tools/ci.sh all` also builds the package. `tools/ci.sh fast` omits the complete kernel. To test with the kernel of a distribution and several CPUs, use [`tools/vmroot.sh`](tools/vmroot.sh).
 
-The GitHub workflow runs Clippy, all tests and the package build for each pull request. Comparisons with FRR are not part of the workflow. `tests/interop/run.sh` and `tools/commands.py` require a source tree in which FRR has been built. The other tests listed here require an installation in `/opt/frr` or in the directory specified with `FRR_PREFIX`; those in `crates/*/tests/system.rs` are skipped if FRR is not installed:
+The GitHub workflow runs Clippy, all tests and the package build. In a pull request, it omits what has already passed with the same sources: a change to the documentation starts no tests, a change to one crate starts the tests of the crates that depend on it, and after a failure only the programs that have not passed run again. After a merge everything runs. [`tools/tests.py`](tools/tests.py) determines what to run. Comparisons with FRR are not part of the workflow. `tests/interop/run.sh` and `tools/commands.py` require a source tree in which FRR has been built. The other tests listed here require an installation in `/opt/frr` or in the directory specified with `FRR_PREFIX`; those in `crates/*/tests/system.rs` are skipped if FRR is not installed:
 
 | Test | Scope |
 |---|---|
