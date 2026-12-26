@@ -404,6 +404,16 @@ fn suppress_fib_pending() {
     n.run();
     assert_ne!(n.adv(12, P), "-");
     n.finish();
+    // Switched on later: the RIB says nothing about what it has got before.
+    let (mut n, _m) = start(&[11, 12], "");
+    n.send(11, P, "");
+    nh(&mut n, 0, 11, true, true, 0);
+    assert_ne!(n.adv(12, P), "-");
+    n.conf(&conf(&[11, 12], " bgp suppress-fib-pending 0\n"));
+    assert_ne!(n.adv(12, P), "-");
+    n.send(11, "20.0.0.0/8", "");
+    assert_eq!(n.adv(12, "20.0.0.0/8"), "-");
+    n.finish();
 }
 
 fn iface(n: &mut Net, up: bool) {

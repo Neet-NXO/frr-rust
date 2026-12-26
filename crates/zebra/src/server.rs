@@ -818,6 +818,10 @@ impl Server {
                 send_redistributed(c, &routes);
             }
         }
+        let keys = self.rib.take_there();
+        if !keys.is_empty() {
+            self.report_fib(&Done { keys, errors: vec![], lost: false });
+        }
     }
 
     fn feed(&mut self) {
@@ -1307,6 +1311,7 @@ impl Server {
     fn update_redistribution(&mut self) {
         let protos: Vec<Proto> = self.clients.values().flat_map(|c| c.sub.redistribute.iter().copied()).collect();
         self.rib.set_redistribution(protos.into_iter());
+        self.rib.set_reports(self.clients.values().filter(|c| c.sub.fib_results).map(|c| c.proto));
     }
 
     fn subscribe(&mut self, id: u64, sub: Subscription) {
