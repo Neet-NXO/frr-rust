@@ -160,7 +160,7 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 
 规则没有完整生效之前，不放行任何路由。
 
-- 引用的 prefix-list、access-list、as-path 或团体列表、route-map 不存在，视为拒绝全部。FRR 的多个协议在这种情况下放行全部。例外与 FRR 相同：只有 `description` 的 prefix-list，以及 route-map 中 `call` 引用的 route-map 不存在。
+- 引用的 prefix-list、access-list、as-path 或团体列表、route-map 不存在，视为拒绝全部。FRR 的多个协议在这种情况下放行全部。例外与 FRR 相同：只有 `description` 的 prefix-list；route-map 中 `call` 引用的 route-map 不存在；PIM 的组播边界（`ip multicast boundary`）和密集模式的 `dm prefix-list` 引用的列表不存在，它们不过滤路由，此时不限制任何组播组。
 - 即时模式下逐条输入 route-map 时，整段在离开它（`exit`、`end`、进入其他配置块或脚本结束）时一次生效。FRR 逐条生效：刚输入 `route-map X permit 10`、还没有输入 `match` 时，它放行全部路由。见 [修改配置](../crates/frr/README.md#修改配置)。
 - 策略或它引用的列表改变后，已有的路由立即重新判定并撤销被拒的，不等待计时器，不需要 `clear`，也不依赖邻居支持 route refresh。为此，BGP 为被策略改写过的路由保留收到时的属性；策略没有改写的路由不多占内存。收到时就被拒绝的路由不保存，规则放宽后通过 route refresh 向邻居重新索取。
 - 写入内核的 route-map（`ip protocol ... route-map` 等）与同一批提交的其他改动一起生效。
@@ -209,7 +209,7 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 - **OSPF、OSPFv3、IS-IS 的 MIB** 只显示默认 VRF 的第一个实例：这些 MIB 本身没有区分实例的办法。
 - **BMP** 的策略前路由需要 `soft-reconfiguration inbound`，否则没有保存原始属性。
 - **EVPN** 下行 VNI（本机没有的 VNI）需要一个 `external` 的 VXLAN 设备。
-- 未定义的 route-map 拒绝一切；未定义的列表按各协议在 FRR 中的规则处理，其中 telnet 的 `access-class` 是放行。
+- telnet 的 `access-class` 引用的列表不存在时放行。
 - VPN 地址族的 Flowspec 只转发不安装，因此不校验。
 
 ## 尚未实现
