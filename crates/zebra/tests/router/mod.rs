@@ -205,10 +205,14 @@ impl Changes {
     /// Their numbers, see `rtnetlink`.
     pub fn all(&mut self) -> Vec<u16> {
         let mut v = vec![];
-        while let Ok(Some(b)) = self.0.recv(false) {
-            v.extend(nl::Msgs(b).map(|m| m.ty));
+        loop {
+            match self.0.recv(false) {
+                Ok(Some(b)) => v.extend(nl::Msgs(b).map(|m| m.ty)),
+                Ok(None) => return v,
+                // There were more than it has room for. It still has those from before that.
+                Err(e) => assert_eq!(e.raw_os_error(), Some(libc::ENOBUFS), "{e}"),
+            }
         }
-        v
     }
 }
 

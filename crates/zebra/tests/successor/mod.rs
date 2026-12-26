@@ -452,9 +452,15 @@ fn routes_in_motion() {
     });
     c.sync(0).unwrap();
     while events.recv_timeout(Duration::from_secs(20)).unwrap() != RibEvent::Synced(0) {}
-    let there = || ip("route show proto bgp").lines().filter(|l| l.contains(" via 10.0.2.2 dev b0 ")).count();
-    eventually("all routes", || there() == all.len());
-    assert_eq!(ip("route show proto bgp").lines().count(), all.len());
+    // For some time, as a round before the last one can still be on its way to the kernel. It
+    // looks the same in between.
+    let mut times = 0;
+    eventually("all routes", || {
+        let now = ip("route show proto bgp");
+        let good = now.lines().filter(|l| l.contains(" via 10.0.2.2 dev b0 ")).count();
+        times = if (good, now.lines().count()) == (all.len(), all.len()) { times + 1 } else { 0 };
+        times == 5
+    });
     assert!(h.run("show memory").unwrap().contains("Failed installations   0"));
     drop(c);
     eventually("withdrawn", || ip("route show proto bgp").is_empty());
