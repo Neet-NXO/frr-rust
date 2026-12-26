@@ -59,6 +59,9 @@ use std::time::{Duration, Instant};
 const GRACE: Duration = Duration::from_millis(200);
 /// The kernel shuts an interface down before it deletes it, with those on top of it.
 const ENDING: Duration = Duration::from_millis(500);
+/// How long to leave the events of the kernel alone when they come one after the other. Who adds
+/// many routes spends a third of the time on waking us up, if we wait for each.
+const REST: Duration = Duration::from_millis(1);
 /// First delay before trying a refused route again; doubles each time.
 const RETRY: Duration = Duration::from_secs(1);
 /// Batches handed to the kernel thread at a time. Few, so that routes that
@@ -524,6 +527,9 @@ struct Server {
     rx: Receiver<Cmd>,
     waker: Arc<Wake>,
     mon: NlSock,
+    /// When the kernel had last something to say, and until when we do not listen.
+    heard: Option<Instant>,
+    rest: Option<Instant>,
     ctl: NlSock,
     dp_pid: u32,
     /// The socket of the thread, for another process.
@@ -648,7 +654,7 @@ impl Server {
         let tap = Tap::default();
         ctl.tap = Some(tap.clone());
         let mut s = Server {
-            opt, rx, waker, mon, ctl, dp_pid: dp.pid, dp_fd: dp.as_fd().try_clone_to_owned()?,
+            opt, rx, waker, mon, heard: None, rest: None, ctl, dp_pid: dp.pid, dp_fd: dp.as_fd().try_clone_to_owned()?,
             dp_tx: None, dp_thread: None, in_flight: 0, written: (0, 0, 0),
             net: Net::default(), net_dirty: true, conf: Config::default(), ifs: HashMap::new(), vrf_gone: HashMap::new(), speeds: HashMap::new(),
             rib: Rib::new(range), connected: HashSet::new(), statics: Default::default(), routing: Default::default(),
@@ -730,13 +736,20 @@ impl Server {
         }
         let mut more = true;
         loop {
-            let timeout = if more || self.net_dirty || self.stopping.is_some() { 0 } else { self.timeout() };
-            let mut fds = [sys::watch(&self.mon.raw(), false), sys::watch(&*self.waker, false)];
-            sys::poll(&mut fds, u64::try_from(timeout).ok().map(Duration::from_millis));
-            if fds[0].revents != 0 || self.net_dirty {
+            let busy = more || self.net_dirty || self.stopping.is_some();
+            let mut wait = if busy { Some(Duration::ZERO) } else { self.timeout() };
+            let mut fds = [sys::watch(&*self.waker, false), sys::watch(&self.mon.raw(), false)];
+            let mut n = fds.len();
+            if let Some(t) = self.rest.map(|t| t.saturating_duration_since(now())).filter(|t| !busy && !t.is_zero()) {
+                wait = Some(wait.map_or(t, |w| w.min(t)));
+                n = 1;
+            }
+            sys::poll(&mut fds[..n], wait);
+            // A command comes after everything that has happened before.
+            if fds[1].revents != 0 || self.net_dirty || n == 1 && fds[0].revents != 0 {
                 self.settle_net();
             }
-            if fds[1].revents != 0 {
+            if fds[0].revents != 0 {
                 self.waker.clear();
                 more = true;
             }
@@ -779,7 +792,7 @@ impl Server {
         }
     }
 
-    fn timeout(&self) -> i32 {
+    fn timeout(&self) -> Option<Duration> {
         let t = now();
         let soon = self.ifs.values().any(|i| !i.missing.is_empty() || i.gone.is_some() || i.lowered.is_some()) || !self.vrf_gone.is_empty();
         let hold = self.holds.values().map(|h| h.until).min();
@@ -789,7 +802,7 @@ impl Server {
             .flatten()
             .min()
             // Rounded up, or the last millisecond would be spent spinning.
-            .map_or(-1, |d| d.saturating_duration_since(t).as_millis().min(3_600_000) as i32 + 1)
+            .map(|d| d.saturating_duration_since(t) + Duration::from_millis(1))
     }
 
     fn settle_rib(&mut self) {
@@ -1161,6 +1174,8 @@ impl Server {
                 let _ = tx.send(r);
             }
             Cmd::Cli(line, tx) => {
+                // Who asks has perhaps changed something just before, after the last look.
+                self.settle_net();
                 let r = self.command(&line);
                 let _ = tx.send(r);
             }
@@ -1380,12 +1395,19 @@ impl Server {
     /// Read all pending events.
     fn drain(&mut self) {
         let pid = self.dp_pid;
+        let mut first = true;
         loop {
             // Borrowed separately so that events can be handled while parsing.
             let mut ev = vec![];
             match self.mon.recv(false) {
                 Ok(None) => return,
-                Ok(Some(b)) => Msgs(b).for_each(|m| ev.extend(parse_event(&m, pid))),
+                Ok(Some(b)) => {
+                    if std::mem::take(&mut first) {
+                        let t = now();
+                        self.rest = self.heard.replace(t).filter(|h| t - *h < 2 * REST).map(|_| t + REST);
+                    }
+                    Msgs(b).for_each(|m| ev.extend(parse_event(&m, pid)));
+                }
                 Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
                     crate::log!("kernel events were lost; comparing everything");
                     self.resync_at = Some(now());

@@ -11,6 +11,7 @@ mod successor;
 
 use rib_api::*;
 use router::{Handle, Zebra};
+use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
@@ -1437,6 +1438,36 @@ fn evpn_multihoming() {
     ip("link set u1 up");
     eventually("bond released", || ip("link show m0").contains(",UP") && ip("link show bond1").contains("LOWER_UP"));
     assert_eq!(net_index("bond1"), bond);
+}
+
+/// Events that come one after the other are read together, a little later. But who asks something
+/// finds all that has happened before.
+#[test]
+fn many_events_at_once() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    ip("link add u0 type veth peer u1");
+    ip("address add 10.0.0.1/24 dev u0");
+    ip("link set u1 up");
+    ip("link set u0 up");
+    let batch = |lines: String| {
+        let mut c = Command::new("ip").args(["-batch", "-"]).stdin(Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all(lines.as_bytes()).unwrap();
+        assert!(c.wait().unwrap().success());
+    };
+    for i in 0..100 {
+        batch((0..5).map(|n| format!("route add 20.{i}.{n}.0/24 via 10.0.0.9\n")).collect());
+        let s = h.run("show ip route kernel").unwrap();
+        assert!(s.contains(&format!("20.{i}.0.0/24")) && s.contains(&format!("20.{i}.4.0/24")), "{i}: {s}");
+    }
+    let n = 20_000;
+    batch((0..n).map(|n| format!("route add 30.{}.{}.0/24 via 10.0.0.9\n", n / 256, n % 256)).collect());
+    assert_eq!(h.run("show ip route kernel").unwrap().matches("/24").count(), 500 + n);
+    ip("route del 20.0.0.0/24");
+    // Nobody asks for it.
+    eventually("route to go", || !h.run("show ip route kernel").unwrap().contains("20.0.0.0/24"));
 }
 
 /// The kernel says of some settings only that something has changed. That is no reason to set
