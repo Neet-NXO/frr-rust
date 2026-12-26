@@ -958,8 +958,12 @@ impl Engine {
         let tab = self.insts[inst].tabs[f.table() as usize].as_ref();
         let group = tab.and_then(|t| Some((t, t.groups.iter().find(|g| g.members.iter().any(|m| m.id == id))?)));
         let Some((tab, g)) = group else {
-            *cur = None;
-            return if js { "{}\n".into() } else { String::new() };
+            return match (cur.take(), js) {
+                // The session has ended since the last part.
+                (Some(_), _) => "% Nothing is advertised to this neighbor any more\n".into(),
+                (_, true) => "{}\n".into(),
+                _ => String::new(),
+            };
         };
         let i = &self.insts[inst];
         let mut o = Cursor::paper(cur);

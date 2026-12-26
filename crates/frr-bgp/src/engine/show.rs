@@ -38,6 +38,8 @@ pub struct Cursor {
     /// were at its beginning. Others can come meanwhile.
     parts: Vec<(usize, Option<Family>)>,
     insts: usize,
+    /// The update group this is about (`Group::since`), whose number can change meanwhile.
+    pub(super) group: Option<Instant>,
 }
 
 pub struct Page {
@@ -378,8 +380,9 @@ impl Engine {
         }
         let part = self.show_one(i, f, r, js, cur);
         o += match js && part.starts_with("% ") {
-            // It is wrong for all of them, so this is all there is to say.
-            true if stage == 0 => {
+            // It is wrong for all of them, or it went wrong in the middle of a table. So this is
+            // all there is to say.
+            true if stage == 0 || !fresh => {
                 *cur = None;
                 return part;
             }
@@ -447,9 +450,10 @@ impl Engine {
                 let addr = |a: &str| a.parse().ok().and_then(|a| self.by_addr.get(&(inst, a)).copied());
                 let by_name = || self.by_addr.get(&(inst, crate::config::unnumbered_id(a))).copied();
                 let Some(p) = addr(a).or_else(by_name).or_else(|| self.live_peers().find(|p| p.inst == inst && (p.name() == *a || p.addr.is_some_and(|x| scope::bare(x).to_string() == *a))).map(|p| p.id)) else {
-                    // It can have gone since the last part.
-                    *cur = None;
-                    return if js { "{\n  \"bgpNoSuchNeighbor\": true\n}\n".into() } else { "% No such neighbor in this view/vrf\n".into() };
+                    // It can have gone since the last part. That is an error in JSON as well, which is
+                    // incomplete then.
+                    let begun = cur.take().is_some();
+                    return if js && !begun { "{\n  \"bgpNoSuchNeighbor\": true\n}\n".into() } else { "% No such neighbor in this view/vrf\n".into() };
                 };
                 match rest {
                     [] => self.show_neighbors(inst, fam, Some(p), false, js),

@@ -46,8 +46,9 @@ fn long_answers_end() {
                 let mut n = table();
                 n.conf("router bgp 65000 vrf RED\n neighbor 10.9.9.9 remote-as 65001");
                 let o = parts(&mut n, &line, 1, &|n| n.conf("router bgp 65000\n no neighbor 10.0.0.14"));
-                let gone = if json.is_empty() { "% No such neighbor" } else { "bgpNoSuchNeighbor" };
-                assert_eq!(o.matches(gone).count(), if all.is_empty() { 1 } else { 2 }, "{line}: {o}");
+                // As text it goes on with the next VRF here, but a command ends with an error.
+                assert_eq!(o.matches("% No such neighbor").count(), if all.is_empty() || !json.is_empty() { 1 } else { 2 }, "{line}: {o}");
+                assert!(!o.contains("bgpNoSuchNeighbor"), "{line}: {o}");
             }
         }
     }
@@ -60,7 +61,46 @@ fn long_answers_end() {
         n.send(11, &format!("10.1.{i}.0/24"), "");
     }
     let line = "show bgp vrf all neighbors 10.0.0.11 received-routes route-map RM json";
-    parts(&mut n, line, 2, &|n| n.conf("no route-map RM permit 10"));
+    let o = parts(&mut n, line, 2, &|n| n.conf("no route-map RM permit 10"));
+    assert!(o.ends_with("% RM is not a valid route-map name\n"), "{o}");
+}
+
+/// What is sent to a neighbour or a group: if that has gone, this is an error and not the end.
+#[test]
+fn advertised_to_whom() {
+    let make = || {
+        let mut n = net(&[11, 12, 13, 14], "ip prefix-list ONE permit 10.1.0.0/16 le 24\nip prefix-list TWO permit 10.2.0.0/16 le 24\n");
+        n.conf("router bgp 65000\n address-family ipv4 unicast\n  neighbor 10.0.0.11 prefix-list ONE out\n  neighbor 10.0.0.12 prefix-list TWO out\n  neighbor 10.0.0.13 prefix-list TWO out");
+        for i in 0..6 {
+            n.send(14, &format!("10.1.{i}.0/24"), "");
+            n.send(14, &format!("10.2.{i}.0/24"), "");
+        }
+        n
+    };
+    for json in ["", " json"] {
+        let ask = |what: &str, lost: &[u8]| parts(&mut make(), &format!("show bgp {what} advertised-routes{json}"), 1, &|n| lost.iter().for_each(|i| n.lost(*i)));
+        let whole = |o: &str, net: &str, not: &str| {
+            assert!((0..6).all(|i| o.contains(&format!("{net}.{i}.0/24"))) && !o.contains(not), "{o}");
+            assert!(o.contains(if json.is_empty() { "Total number of prefixes 6," } else { "\"totalPrefixCounter\": 6," }), "{o}");
+            assert!(json.is_empty() || serde_json::from_str::<serde_json::Value>(o).is_ok(), "{o}");
+        };
+        whole(&ask("neighbors 10.0.0.11", &[]), "10.1", "10.2.");
+        whole(&ask("update-groups 1", &[]), "10.1", "10.2.");
+        // Another number, or another first member.
+        whole(&ask("update-groups 2", &[11]), "10.2", "10.1.");
+        whole(&ask("update-groups 2", &[12]), "10.2", "10.1.");
+        for (what, end) in [("neighbors 10.0.0.11", "% Nothing is advertised to this neighbor any more\n"), ("update-groups 1", "% This update group does not exist any more\n"), ("update-groups", "% This update group does not exist any more\n")] {
+            let o = ask(what, &[11]);
+            assert!(o.ends_with(end) && !o.contains("10.2.") && !o.contains("otal"), "{what}: {o}");
+        }
+    }
+    // None from the beginning.
+    let mut n = make();
+    n.conf("router bgp 65000 vrf RED\n bgp router-id 10.0.0.1");
+    for line in ["show bgp vrf all update-groups advertised-routes json", "show bgp update-groups 9 advertised-routes json"] {
+        let o = n.cmd(line);
+        assert!(serde_json::from_str::<serde_json::Value>(&o).is_ok(), "{line}: {o}");
+    }
 }
 
 /// A command about all tables is about those that there were at its beginning.

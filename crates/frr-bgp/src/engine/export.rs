@@ -115,6 +115,7 @@ pub struct Group {
     /// Destinations to send although the selected path stayed the same.
     pub(super) force: HashSet<DestId>,
     pub(super) force_all: bool,
+    /// No other group has the same.
     pub(super) since: Instant,
 }
 
@@ -1399,7 +1400,13 @@ impl Engine {
                 None => parts.push((q, vec![m])),
             }
         }
-        Ok(parts.into_iter().map(|(q, members)| Group::restore(q, members, s)).collect())
+        let one = |(i, (q, members))| {
+            let mut g = Group::restore(q, members, s);
+            // No two have the same beginning: a command that shows one of them knows it by that.
+            g.since += Duration::from_nanos(i as u64);
+            g
+        };
+        Ok(parts.into_iter().enumerate().map(one).collect())
     }
 
     /// Our next hop towards a session, as encoded.

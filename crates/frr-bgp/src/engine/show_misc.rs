@@ -390,11 +390,12 @@ impl Engine {
             _ => return "% Unknown command\n".into(),
         };
         let mut n = 0;
+        let begun = cur.as_ref().and_then(|c| c.group);
         let mut list: Vec<(usize, Family, &Tab, &Group)> = vec![];
         for (f, t) in FAMILIES.into_iter().zip(&self.insts[inst].tabs).filter_map(|(f, t)| Some((f, &**t.as_ref()?))) {
             for g in &t.groups {
                 n += 1;
-                if fam.is_none_or(|x| x.table() == f) && only.is_none_or(|o| o == n) {
+                if fam.is_none_or(|x| x.table() == f) && begun.map_or(only.is_none_or(|o| o == n), |t| t == g.since) {
                     list.push((n, f, t, g));
                 }
             }
@@ -407,13 +408,19 @@ impl Engine {
         }
         if what == "advertised-routes" {
             // One after the other would need too much memory at once.
-            return match list.first().and_then(|(_, f, _, g)| Some((f, g.members.first()?.id))) {
-                Some((f, id)) => self.show_advertised(inst, self.peer(id).fam(*f), id, js, cur, &|_, _| true),
-                None => {
-                    *cur = None;
-                    String::new()
-                }
+            let Some((f, id, since)) = list.first().and_then(|(_, f, _, g)| Some((*f, g.members.first()?.id, g.since))) else {
+                return match (cur.take(), js) {
+                    // It has gone since the last part.
+                    (Some(_), _) => "% This update group does not exist any more\n".into(),
+                    (_, true) => "{}\n".into(),
+                    _ => String::new(),
+                };
             };
+            let o = self.show_advertised(inst, self.peer(id).fam(f), id, js, cur, &|_, _| true);
+            if let Some(c) = cur {
+                c.group = Some(since);
+            }
+            return o;
         }
         let mut o = String::new();
         let mut j = Map::new();
