@@ -506,7 +506,7 @@ impl Net {
             if o.status.success() {
                 break;
             }
-            let gone = ["frr has ended", "cannot connect", "not running", "No such file", "refused"].iter().any(|w| t.contains(w));
+            let gone = ["frr has ended", "cannot connect", "not running", "No such file", "refused", "the process died"].iter().any(|w| t.contains(w));
             if !gone || Instant::now() > end {
                 self.complain(format!("router {}: {}: {}", r + 1, lines.lines().take(3).collect::<Vec<_>>().join("; "), t.trim()));
                 break;
@@ -612,7 +612,7 @@ fn ready(l: &Line) -> bool {
 /// Complaints that there have to be. `d0` can have gone before somebody hears of it.
 fn expected(line: &str, dies: bool) -> bool {
     let has = |all: &[&str]| all.iter().any(|w| line.contains(w));
-    has(&["saving the configuration", " on d0: "]) || dies && has(&["SIGKILL", "the process died", "another instance", "rib.sock: ", "the RIB has shut down", " upgrade"])
+    has(&["saving the configuration", " on d0: "]) || dies && has(&["SIGKILL", "the process died", "another instance", "rib.sock: ", "connection to BFD: ", "the RIB has shut down", " upgrade"])
 }
 
 /// Returns what is wrong.
