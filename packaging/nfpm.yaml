@@ -11,7 +11,7 @@ priority: optional
 maintainer: NXO <26018576+Neet-NXO@users.noreply.github.com>
 vendor: frr-rust
 homepage: https://github.com/neet-nxo/frr-rust
-license: MIT AND BSD-2-Clause AND BSD-3-Clause
+license: GPL-2.0-or-later AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND MIT AND Unicode-3.0 AND Zlib
 description: |-
   FRR routing suite, written in Rust
   BGP, OSPF, OSPFv3, IS-IS, OpenFabric, RIP, RIPng, EIGRP, Babel, LDP, BFD, PIM,
@@ -36,6 +36,9 @@ contents:
   - { src: debian/frr-rust.logrotate, dst: /etc/logrotate.d/frr-rust, type: config|noreplace }
   - { src: crates/frr/README.md, dst: /usr/share/doc/frr-rust/README.md }
   - { src: debian/copyright, dst: /usr/share/doc/frr-rust/copyright }
+  - { src: LICENSE, dst: /usr/share/doc/frr-rust/LICENSE }
+  - { src: packaging/GPL-3.0.txt, dst: /usr/share/doc/frr-rust/GPL-3.0.txt }
+  - { src: "${BIN}/third-party-licenses.txt", dst: /usr/share/doc/frr-rust/third-party-licenses.txt, expand: true }
   - { dst: /etc/frr, type: dir, file_info: { mode: 0755 } }
   - { dst: /var/lib/frr, type: dir, file_info: { mode: 0755 } }
   - { dst: /var/log/frr, type: dir, file_info: { mode: 0755 } }

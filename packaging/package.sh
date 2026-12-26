@@ -40,7 +40,7 @@ for target in "${@:-x86_64-unknown-linux-gnu}"; do
 	done
 	name=frr-rust-$VERSION-linux-$cpu-$libc
 	mkdir "$dir/$name"
-	cp "$BIN"/{frr,vtysh,ospfclient} packaging/{install.sh,setup.sh,frr.openrc} tools/frr.service debian/{networkd.conf,copyright} crates/frr/README.md "$dir/$name"
+	cp "$BIN"/{frr,vtysh,ospfclient,third-party-licenses.txt} LICENSE packaging/{GPL-3.0.txt,install.sh,setup.sh,frr.openrc} tools/frr.service debian/{networkd.conf,copyright} crates/frr/README.md "$dir/$name"
 	tar -czf "$out/$name.tar.gz" --owner=0 --group=0 -C "$dir" "$name"
 	rm -rf "$dir"
 done

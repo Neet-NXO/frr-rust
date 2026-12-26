@@ -48,8 +48,7 @@ put 755 frr /usr/sbin/frr
 put 755 vtysh /usr/bin/vtysh
 put 755 ospfclient /usr/lib/frr/ospfclient
 put 755 setup.sh /usr/lib/frr/setup
-put 644 README.md /usr/share/doc/frr-rust/README.md
-put 644 copyright /usr/share/doc/frr-rust/copyright
+for f in README.md copyright LICENSE GPL-3.0.txt third-party-licenses.txt; do put 644 $f /usr/share/doc/frr-rust/$f; done
 if command -v systemctl >/dev/null; then
 	put 644 frr.service /etc/systemd/system/frr.service
 	put 644 networkd.conf /etc/systemd/networkd.conf.d/50-frr.conf
