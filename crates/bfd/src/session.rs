@@ -201,6 +201,12 @@ fn us(v: u32) -> Duration {
     Duration::from_micros(v as u64)
 }
 
+/// The distance of the points of time at which packets with this interval are sent: a power of
+/// two, so that those of all intervals coincide.
+fn step(interval: u32) -> u32 {
+    1 << (interval / 32).clamp(1, 1 << 13).ilog2()
+}
+
 impl Session {
     pub fn new(discr: u32, mode: Mode, p: Params, mut rng: Rng) -> Session {
         let state = if p.shutdown {
@@ -516,7 +522,7 @@ impl Session {
             self.echo_last_tx = Some(now);
             // Without an answer to the first one, count from its departure.
             self.echo_last_rx.get_or_insert(now);
-            self.echo_gap = self.jitter(self.echo_interval());
+            self.echo_gap = self.jitter(self.echo_interval(), now);
             self.stats.echo_tx += 1;
             out.push(Out::Echo);
         }
@@ -534,10 +540,17 @@ impl Session {
         }
     }
 
-    fn jitter(&mut self, interval: u32) -> Duration {
+    /// How long to wait for the next packet, from now.
+    fn jitter(&mut self, interval: u32, now: Instant) -> Duration {
         // 6.8.7: reduced by up to 25 %; with a multiplier of 1 by at least 10 %.
-        self.rng
-            .jitter(us(interval), 75, if self.p.mult == 1 { 90 } else { 100 })
+        let gap = self.rng.jitter(us(interval), 75, if self.p.mult == 1 { 90 } else { 100 });
+        // With hundreds of sessions, waking up for each packet takes more time than sending
+        // it. So all send at the same points of time, which are a small part of the interval
+        // apart.
+        let step = us(step(interval));
+        let early = Duration::from_nanos((time::to_duration(now + gap).as_nanos() % step.as_nanos()) as u64);
+        let gap = gap.saturating_sub(early);
+        if gap < us(interval) * 3 / 4 { gap + step } else { gap }
     }
 
     fn auth_type(&self, k: &Key) -> AuthType {
@@ -615,7 +628,7 @@ impl Session {
         };
         // How the peer calculates digests shows in its packets. Before the first one, both
         // ways take turns, as FRR waits for its own if it is passive.
-        if !self.seq.sure {
+        if !self.seq.sure && self.p.key_chain.is_some() {
             self.seq.how = self.seq.how.other();
         }
         self.stats.tx += 1;
@@ -627,7 +640,7 @@ impl Session {
         if extra & FINAL == 0 {
             self.last_tx = Some(now);
             let i = self.interval();
-            self.gap = self.jitter(i);
+            self.gap = self.jitter(i, now);
         }
     }
 
@@ -1001,6 +1014,40 @@ mod tests {
         assert!((10..=14).contains(&(n.sent[0] - before)));
         n.cut = false;
         n.up();
+    }
+
+    /// Many sessions send at the same time, but no one at regular intervals.
+    #[test]
+    fn jitter() {
+        let start = Instant::now();
+        for (interval, mult) in [(1000, 1), (10_000, 3), (10_000, 1), (300_000, 3), (1_000_000, 3), (u32::MAX, 3)] {
+            let mut s = Session::new(1, Mode::Async, Params { mult, ..Default::default() }, Rng::new(1));
+            let (i, max) = (us(interval), us(interval) * if mult == 1 { 9 } else { 10 } / 10);
+            let mut all = std::collections::BTreeSet::new();
+            for n in 0..200 {
+                let now = start + Duration::from_nanos(n * 12_345_678);
+                let gap = s.jitter(interval, now);
+                assert!(gap >= i * 3 / 4 && gap <= max, "{interval} {mult}: {gap:?}");
+                let t = time::to_duration(now + gap).as_nanos();
+                assert_eq!(t % us(step(interval)).as_nanos(), 0);
+                all.insert(gap.as_micros() * 100 / i.as_micros());
+            }
+            assert!(*all.first().unwrap() < 78 && *all.last().unwrap() > max.as_micros() * 100 / i.as_micros() - 4, "{interval} {mult}: {all:?}");
+        }
+        for i in [0, 1] {
+            assert!(Session::new(1, Mode::Async, Params::default(), Rng::new(1)).jitter(i, start) <= us(2));
+        }
+        assert_eq!([0, 63, 10_000, 50_000, 300_000, u32::MAX].map(step), [1, 1, 256, 1024, 8192, 8192]);
+    }
+
+    /// What a new process would need is not another thing with every packet.
+    #[test]
+    fn little_to_save() {
+        let mut n = Net::new(fast(10, 3), fast(10, 3));
+        n.up();
+        let (saved, sent) = (n.s[0].save(), n.sent[0]);
+        n.run(1000, |_| false);
+        assert!(saved.is_some() && n.s[0].save() == saved && n.sent[0] > sent + 50);
     }
 
     #[test]

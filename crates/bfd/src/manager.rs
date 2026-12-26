@@ -17,6 +17,7 @@ use proto_rt::ifaces::{ipv4_of, ipv6_of, is_link_local, link_local_of};
 use module_api::handover::{In, Out as ToNext};
 use proto_rt::{cli, Handle, Ifaces, Lazy, Protocol, Rng, SendOpt, Sock, Timers, Watch};
 use rib_api::{Mac, Prefix, Proto, RibClient, RibEvent, VrfId};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -31,6 +32,10 @@ mod handover;
 pub const SBFD_PORT: u16 = 7784;
 const SINGLE_HOP_PORT: u16 = 3784;
 const MULTIHOP_PORT: u16 = 4784;
+/// With hundreds of sessions, waking up for each packet takes more time than reading it. So when
+/// they come one after the other, what has arrived is read this often. It is less than what it
+/// can take in any case until a process gets its turn.
+const REST: Duration = Duration::from_millis(2);
 /// Packets read from a socket before other work gets a turn.
 const BURST: usize = 256;
 /// After a restart, how long the configuration, the clients and the interfaces
@@ -160,6 +165,13 @@ enum Port {
     Sbfd = SBFD_PORT,
 }
 
+impl Port {
+    /// For the packets of ordinary sessions.
+    fn is_control(self) -> bool {
+        matches!(self, Port::Single | Port::Multi)
+    }
+}
+
 /// Whether this process has the sockets.
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -188,6 +200,13 @@ pub struct Manager {
     shared: HashMap<(VrfId, Port, bool), (Sock, u64)>,
     tokens: HashMap<u64, Token>,
     next_token: u64,
+    /// What to wait for, as long as `next_token` and the number of tokens stay the same: there
+    /// can be hundreds of sessions and thousands of packets a second. The sockets for control
+    /// packets are the last, and here is how many others there are.
+    watched: RefCell<((u64, usize), Vec<Watch>, usize)>,
+    /// When control packets have been there last, and until when nobody waits for more.
+    heard: Option<Instant>,
+    rest: Option<Instant>,
     raw6: Option<Sock>,
     rng: Rng,
     /// Interfaces or the configuration changed.
@@ -326,6 +345,9 @@ impl Manager {
             shared: HashMap::new(),
             tokens: HashMap::new(),
             next_token: 0,
+            watched: Default::default(),
+            heard: None,
+            rest: None,
             raw6: None,
             rng: Rng::from_system(),
             dirty: false,
@@ -1523,25 +1545,36 @@ impl Protocol for Manager {
     }
 
     fn watches(&self, out: &mut Vec<Watch>) {
-        let w = |s: &Sock, token| Watch {
-            fd: s.fd(),
-            token,
-            write: false,
-        };
-        out.extend(self.shared.values().map(|(s, t)| w(s, *t)));
-        for e in self.sessions.values() {
-            if let (Mode::SbfdInit(_), Some((s, t, _))) = (e.s.mode, &e.sock) {
-                out.push(w(s, *t));
+        let mut list = self.watched.borrow_mut();
+        // A new token is higher than all before.
+        let now = (self.next_token, self.tokens.len());
+        if list.0 != now {
+            let w = |s: &Sock, token| Watch {
+                fd: s.fd(),
+                token,
+                write: false,
+            };
+            let shared = |control| self.shared.iter().filter(move |x| x.0.1.is_control() == control).map(|(_, (s, t))| w(s, *t));
+            list.0 = now;
+            list.1.clear();
+            list.1.extend(shared(false));
+            for e in self.sessions.values() {
+                if let (Mode::SbfdInit(_), Some((s, t, _))) = (e.s.mode, &e.sock) {
+                    list.1.push(w(s, *t));
+                }
+                if let Some(x) = &e.echo {
+                    list.1.push(w(&x.sock, x.token));
+                }
             }
-            if let Some(x) = &e.echo {
-                out.push(w(&x.sock, x.token));
-            }
+            list.2 = list.1.len();
+            list.1.extend(shared(true));
         }
+        out.extend_from_slice(if self.rest.is_some() { &list.1[..list.2] } else { &list.1 });
     }
 
     fn ready(&mut self, token: u64, now: Instant) {
         let mut buf = [0u8; 1600];
-        for _ in 0..BURST {
+        for n in 0..BURST {
             match self.tokens.get(&token) {
                 Some(&Token::Shared(vrf, port, v6)) => {
                     let Some((s, _)) = self.shared.get(&(vrf, port, v6)) else {
@@ -1552,6 +1585,10 @@ impl Protocol for Manager {
                     };
                     let d = &buf[..m.len];
                     let vrf = self.ifaces.get(m.ifindex).map_or(vrf, |i| i.vrf);
+                    if n == 0 && port.is_control() {
+                        let before = self.heard.replace(now);
+                        self.rest = before.filter(|t| now - *t < 2 * REST).map(|_| now + REST);
+                    }
                     match port {
                         Port::Single => self.control(vrf, false, &m, d, now),
                         Port::Multi => self.control(vrf, true, &m, d, now),
@@ -1602,11 +1639,17 @@ impl Protocol for Manager {
                 .into_iter()
                 .chain(self.before_until)
                 .chain(self.clients_until)
+                .chain(self.rest)
                 .min()
         }
     }
 
     fn tick(&mut self, now: Instant) {
+        // Before anybody is taken for silent.
+        if self.rest.take().is_some() {
+            let all: Vec<u64> = self.shared.iter().filter(|x| x.0.1.is_control()).map(|x| x.1.1).collect();
+            all.into_iter().for_each(|t| self.ready(t, now));
+        }
         if self.dirty {
             // An interface can get a new MAC address or index.
             let stale = |e: &Entry| {
@@ -1956,5 +1999,61 @@ mod tests {
         assert_eq!(m.sessions.len(), 1);
         let e = m.sessions.values().next().unwrap();
         assert_eq!((&e.conf, e.key.local), (&Some(conf), key.local));
+    }
+
+    /// When there are many packets they are not read one by one, but always before a session
+    /// ends because there was none.
+    #[test]
+    fn reads_before_it_judges() {
+        let now = Instant::now();
+        let ms = |n| now + Duration::from_millis(n);
+        let mut m = before(None);
+        m.rib(lo(), now);
+        m.input(Input::Connect(1, "ospf".into(), Box::new(|_| {})), now);
+        m.input(Input::Register(1, peer().1, SessionParams::default()), now);
+        m.tick(now);
+        // One that other tests do not have.
+        let sock = Sock::udp(false).unwrap().port(0).unwrap();
+        let to = SocketAddr::new(peer().1.local.unwrap(), sock.local_addr().unwrap().port());
+        let token = m.token(Token::Shared(VrfId::DEFAULT, Port::Single, false));
+        let fd = sock.fd();
+        m.shared.insert((VrfId::DEFAULT, Port::Single, false), (sock, token));
+        let s = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
+        s.set_ttl(255).unwrap();
+        let p = Packet { diag: 0, state: SessionState::Up, flags: 0, mult: 3, my_discr: 8, your_discr: 7, min_tx: 1_000_000, min_rx: 1_000_000, min_echo_rx: 0 };
+        let say = || assert_eq!(s.send_to(&p.write(), to).unwrap(), 24);
+        let waits = |m: &Manager| {
+            let mut w = vec![];
+            m.watches(&mut w);
+            w.iter().any(|w| w.fd == fd)
+        };
+        let heard = |m: &Manager| m.sessions[&7].s.stats.rx;
+        assert!(waits(&m));
+        // One now and then.
+        for t in [100, 200] {
+            say();
+            m.ready(token, ms(t));
+            assert!(waits(&m));
+        }
+        assert_eq!(heard(&m), 2);
+        say();
+        m.ready(token, ms(201));
+        assert!(!waits(&m) && m.deadline().unwrap() <= ms(203));
+        say();
+        // The process has not had its turn for a long time.
+        m.tick(ms(201) + m.sessions[&7].s.detection_time());
+        assert_eq!((heard(&m), m.sessions[&7].s.state), (4, SessionState::Up));
+        assert!(waits(&m));
+        say();
+        say();
+        m.ready(token, ms(9000));
+        say();
+        m.ready(token, ms(9001));
+        assert!(!waits(&m));
+        // Nothing more comes.
+        m.tick(ms(9003));
+        assert!(waits(&m) && m.sessions[&7].s.state == SessionState::Up);
+        m.tick(ms(9001) + m.sessions[&7].s.detection_time());
+        assert_eq!((heard(&m), m.sessions[&7].s.state), (7, SessionState::Down));
     }
 }
