@@ -243,6 +243,12 @@ fn end_to_end(what: &str, v6: bool, kinds: [Kind; 3], conf: impl Fn(usize) -> St
     let l = line();
     let r: Vec<Router> = (0..3).map(|i| if conf(i).contains("autorp") { Router::start_late(kinds[i], &l.ns[i], &conf(i)) } else { Router::start(kinds[i], &l.ns[i], &conf(i)) }).collect();
     let all: Vec<&Router> = r.iter().collect();
+    if what == "dense mode" && kinds.contains(&F) {
+        // If FRR has nobody to send to when the first packet comes, it prunes itself from the
+        // tree, and does not graft when a neighbor appears.
+        let known = |r: &Router| r.show("show ip pim neighbor").lines().filter(|l| l.contains("10.0.")).count();
+        eventually("all are neighbors", 60, || known(all[0]) == 1 && known(all[1]) == 2 && known(all[2]) == 1);
+    }
     let (src, g) = if v6 { ("2001:db8:1::2", "ff0e::1234") } else { ("10.0.1.2", "239.1.1.1") };
     let _snd = sender(&l.s, "eth0", src, g);
     let rcv = receiver(&l.h, "eth0", g, None);
