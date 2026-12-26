@@ -6,7 +6,8 @@ Build-Depends: debhelper-compat (= 13),
                dh-sequence-installsysusers,
                rustup,
                cmake,
-               libpcre2-dev
+               libpcre2-dev,
+               python3
 Standards-Version: 4.7.2
 Homepage: https://github.com/neet-nxo/frr-rust
 Rules-Requires-Root: no

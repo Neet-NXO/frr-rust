@@ -21,6 +21,7 @@ PCRE2_SHA256=47fe8c99461250d42f89e6e8fdaeba9da057855d06eb7fc08d9ca03fd08d7bc7
 # The compiler asks for rustc, in directories where rust-toolchain.toml says nothing.
 RUSTUP_TOOLCHAIN=$(rustup show active-toolchain | cut -d ' ' -f 1)
 export RUSTUP_TOOLCHAIN
+ziglang=$(python3 -c 'import os, ziglang; print(os.path.dirname(ziglang.__file__))')
 out=$(realpath -m "${CARGO_TARGET_DIR:-target}")
 mkdir -p "$out/pcre2"
 src=$out/pcre2/pcre2-$PCRE2
@@ -66,5 +67,8 @@ for target in "${@:-x86_64-unknown-linux-gnu}"; do
 		export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256 CARGO_PROFILE_RELEASE_OPT_LEVEL=0
 	fi
 	cargo zigbuild --release --locked --target "$zig" -p frr -p ospf
-	ls -l "$out/$target/release/"{frr,vtysh,ospfclient} >&2
+	others=("PCRE2 $PCRE2=$src/LICENCE.md" "Zig, its compiler-rt=$ziglang/LICENSE" "libunwind of LLVM=$ziglang/lib/libunwind/LICENSE.TXT")
+	case $target in *-musl) others+=("musl=$ziglang/lib/libc/musl/COPYRIGHT") ;; esac
+	packaging/notices.py "$target" "${others[@]}" >"$out/$target/release/third-party-licenses.txt"
+	ls -l "$out/$target/release/"{frr,vtysh,ospfclient,third-party-licenses.txt} >&2
 done

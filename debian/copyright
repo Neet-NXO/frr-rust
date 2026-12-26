@@ -1,14 +1,19 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: frr-rust
 Source: https://github.com/neet-nxo/frr-rust
-Comment: The programs also contain the crates in Cargo.lock, among them the C
- library libyang (BSD-3-Clause), each under its own licence. Those of the packages for
- all distributions also contain PCRE2 (BSD-3-Clause with the PCRE2 exception, Copyright
- University of Cambridge and others), and those for musl the C library musl (MIT).
+Comment: The licence of FRR, too. Versions up to 10.7.1-1 were released under the MIT
+ licence.
+ .
+ The programs also contain software of others: the crates in Cargo.lock, among them the C
+ libraries libyang and mimalloc, and the standard library of Rust; those of the packages
+ for all distributions also PCRE2 and parts of Zig and LLVM, and those for musl the C
+ library musl. third-party-licenses.txt, next to this file, has their notices. Some of the
+ crates are only under the Apache License 2.0. That can be combined with version 3 of the
+ GPL and not with version 2, so version 3 applies to the programs as a whole.
 
 Files: *
 Copyright: 2026 NXO
-License: Expat
+License: GPL-2+
 
 Files: crates/northbound/yang/frr-* crates/northbound/proto/*
 Copyright: FRRouting and the authors named in each file
@@ -22,26 +27,36 @@ Files: crates/northbound/yang/frr-pathd.yang
  crates/northbound/yang/frr-deviations-ietf-key-chain.yang
  crates/northbound/yang/ietf-syslog-types.yang
 Copyright: 2026 NXO
-License: Expat
+License: GPL-2+
 
-License: Expat
- Permission is hereby granted, free of charge, to any person obtaining a copy
- of this software and associated documentation files (the "Software"), to deal
- in the Software without restriction, including without limitation the rights
- to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- copies of the Software, and to permit persons to whom the Software is
- furnished to do so, subject to the following conditions:
+Files: tools/sharpd-prefixes.patch
+Copyright: FRRouting and the authors named in sharpd/sharp_zebra.c, which it changes
+ 2026 NXO
+License: GPL-2+
+
+Files: tools/uml.patch
+Copyright: the authors of Linux, which it changes
+ 2026 NXO
+License: GPL-2
+Comment: Only for the kernel that the tests run in. It is no part of the programs.
+
+License: GPL-2+
+ This program is free software; you can redistribute it and/or modify it under the terms
+ of the GNU General Public License as published by the Free Software Foundation; either
+ version 2 of the License, or (at your option) any later version.
  .
- The above copyright notice and this permission notice shall be included in all
- copies or substantial portions of the Software.
- .
- THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- SOFTWARE.
+ This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+ without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+ See the GNU General Public License for more details.
+Comment: The text of version 2 is in the file LICENSE and that of version 3 in GPL-3.0.txt,
+ or on Debian systems in /usr/share/common-licenses/GPL-2 and GPL-3.
+
+License: GPL-2
+ This program is free software; you can redistribute it and/or modify it under the terms
+ of version 2 of the GNU General Public License as published by the Free Software
+ Foundation.
+Comment: The text is in the file LICENSE, or on Debian systems in
+ /usr/share/common-licenses/GPL-2.
 
 License: BSD-2-Clause
  Redistribution and use in source and binary forms, with or without

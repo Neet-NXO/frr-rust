@@ -12,7 +12,7 @@
 
 FROM debian:trixie AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential ca-certificates cmake debhelper libpcre2-dev rustup
+    build-essential ca-certificates cmake debhelper libpcre2-dev python3 rustup
 COPY . /src/frr-rust
 WORKDIR /src/frr-rust
 # QUICK=1 is for trying the package out: built faster, but the programs are much slower.
