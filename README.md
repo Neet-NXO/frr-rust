@@ -1,25 +1,29 @@
-# frr-rust
+# frr-rust: FRRouting (FRR) rewritten in Rust
 
 [![CI](https://github.com/neet-nxo/frr-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/neet-nxo/frr-rust/actions/workflows/ci.yml)
 [![License: GPL-2.0-or-later](https://img.shields.io/badge/license-GPL--2.0--or--later-blue.svg)](LICENSE)
 
 English | [简体中文](README.zh-CN.md)
 
-frr-rust is a routing protocol suite for Linux, written in Rust. It reimplements the functionality of [FRRouting](https://frrouting.org) (FRR), with FRR 10.7.1 as the reference version, and uses the same `frr.conf` configuration syntax and `vtysh` command line. The release numbers follow those of FRR (see [Version numbers](#version-numbers)). frr-rust is an independent project and not a release of FRRouting.
+frr-rust is a rewrite of [FRRouting](https://frrouting.org/) (FRR) in Rust, with FRR 10.7.1 as the reference version. It is a routing protocol suite for Linux that supports BGP, OSPF, IS-IS, EVPN, MPLS, SRv6, PIM and other protocols. It accepts existing FRR configurations, uses less CPU time and memory than FRR in the [tests performed](#performance), applies configuration changes as transactions with `commit` and rollback, and corrects a number of defects of FRR.
+
+frr-rust is an independent project, maintained on a non-profit basis. This is not the official FRRouting repository, and the project is neither affiliated with nor endorsed by the FRRouting project. The official repository is [FRRouting/frr](https://github.com/FRRouting/frr).
+
+Development is continuing. Requests for new functions can be submitted as [issues](https://github.com/neet-nxo/frr-rust/issues) and are implemented as far as possible. [Functions not available in FRR](#functions-not-available-in-frr) lists the functions that frr-rust already provides in addition to those of FRR 10.7.1. The release numbers follow those of FRR (see [Version numbers](#version-numbers)).
 
 > [!IMPORTANT]
-> Version 10.7.1 has been tested in a production environment. Apart from minor differences in configuration syntax, all functions used there worked as expected. [Production testing](#production-testing) lists the functions covered. All other functions have been tested only in laboratory environments. The software has not undergone a third-party security audit.
+> frr-rust has been tested in a production environment, with the state of the code before release 10.7.1-1. Apart from minor differences in configuration syntax, all functions used there worked as expected. [Production testing](#production-testing) lists the functions covered. All other functions have been tested only in laboratory environments. The software has not undergone a third-party security audit.
 
 ## Features
 
+- An existing `frr.conf` can be used without conversion, and `vtysh` is operated in the same way as that of FRR. A small number of statements are [not supported](docs/frr-differences.md#尚未实现) (in Chinese). These are rejected with an error message, and the installation script reports them before it changes the system. Some [defaults](#differences-in-behavior) differ from those of FRR.
+- In a test with 1.4 million BGP paths, including the installation of the routes in the kernel, frr-rust converged in 2.5 seconds and used 3.2 seconds of CPU time and 184 MB of memory. FRR required 15.4 seconds, 33.9 seconds of CPU time and 1750 MB. In the 18 workloads measured, frr-rust used between 5% and 100% of the CPU time of FRR, with equal CPU time only when idle, and between 8% and 85% of the memory. See [Performance](#performance).
+- Configuration changes to all protocols can be applied as transactions. `configure transaction` collects the changes, `show | compare` displays the differences, `commit check` validates the changes, and `commit` applies them together. `commit confirmed` reverts them automatically unless they are confirmed, and `rollback configuration N` returns to one of the last 20 versions. See [Reviewing and validating changes](#reviewing-and-validating-changes).
+- A number of defects of FRR 10.7.1 are corrected. For example, EIGRP withdraws routes that a neighbor reports as unreachable; IS-IS with remote LFA uses the backup path after a link failure, whereas `isisd` terminates; SHA1 authentication of BFD conforms to RFC 5880; and `addpath-tx-best-selected N` sends N paths instead of N+1. See [Differences in behavior](#differences-in-behavior) and the [complete list](docs/frr-differences.md#修复的-frr-问题) (in Chinese).
 - Each protocol runs in its own process. If a protocol process fails, the main process restarts it and restores its configuration while its routes remain in the kernel.
-- From version 10.7.1 on, frr-rust can be upgraded during operation. Each protocol process hands over its sessions and state to its successor, and forwarding continues. See [Upgrading](#upgrading).
-- In a test with 1.4 million BGP paths, including the installation of the routes in the kernel, frr-rust converged in 2.5 seconds and used 184 MB of memory, compared with 15.4 seconds and 1750 MB for FRR. See [Performance](#performance).
 - Packets are parsed entirely in safe Rust. Within this repository, `unsafe` code is confined to [`crates/sys`](crates/sys), and the compiler rejects it in all other crates.
-- Configuration changes to all protocols can be applied as transactions, with comparison, validation, confirmed commit and automatic rollback.
 - Interfaces, addresses and VRFs are created and managed from the configuration and synchronized with the kernel in both directions.
 - MLAG is built in and does not require an external MLAG daemon such as `clagd`.
-- An existing `frr.conf` can be used without conversion. The [exceptions](docs/frr-differences.md#尚未实现) (in Chinese) are rejected with an error message, and the installation script reports them before it changes the system.
 
 [Comparison with FRR](#comparison-with-frr) lists the functions that FRR does not provide, and [Configuration examples](#configuration-examples) shows how they are used.
 
@@ -49,9 +53,9 @@ The extent of support differs between protocols. Refer to the README of the resp
 
 ### Version numbers
 
-A release has the version number of the FRR release that it is based on. frr-rust 10.7.1 corresponds to FRR 10.7.1 in its functions and configuration syntax. Subsequent releases based on the same version of FRR add a revision number after a hyphen, for example 10.7.1-1. The first release, 1.0.0, was numbered independently and precedes 10.7.1.
+A release has the version number of the FRR release that it is based on. Revisions based on the same version of FRR add a number after a hyphen. frr-rust 10.7.1-1 and 10.7.1-2 both correspond to FRR 10.7.1 in their functions and configuration syntax.
 
-The number does not denote a release of the FRRouting project. The packages are named `frr-rust`, and `show version` displays both numbers: `frr-rust 10.7.1 (feature reference: FRR 10.7.1)`.
+The number does not denote a release of the FRRouting project. The packages are named `frr-rust`, and `show version` displays both numbers: `frr-rust 10.7.1-2 (feature reference: FRR 10.7.1)`.
 
 ### Prebuilt packages
 
@@ -75,7 +79,7 @@ The packages are available for x86_64 and 64-bit ARM. They are not signed. The `
 | Option | Function |
 |---|---|
 | `--check` | Reports what is installed and what would be done, without changing the system |
-| `-y` | Replaces FRR, or restarts frr-rust 1.0.0 during an upgrade, without asking for confirmation |
+| `-y` | Replaces FRR, or restarts the service if an upgrade requires it, without asking for confirmation |
 | `--force` | Continues even if the configuration contains statements that are not accepted, or if the version is already installed |
 | `--use-running` | Takes over the configuration with which FRR is running instead of the saved file |
 | `--rollback` | Reinstalls the FRR that was replaced, with its configuration |
@@ -379,18 +383,18 @@ On Debian and Ubuntu, use the script instead of installing the `.deb` file by ha
 
 To return to FRR, run `install.sh` with `--rollback`. This also restores the configuration as it was before the replacement. The later one is kept in the backup. A configuration that has been changed with frr-rust may contain statements that FRR does not recognize.
 
-When the service is stopped, routes and packet filters remain in the kernel. The next start replaces them, which interrupts forwarding until the protocols have converged (see [Restart of the service](#restart-of-the-service)). This also applies to the change from FRR and to an upgrade from 1.0.0, but not to later [upgrades](#upgrading). After the package has been removed, routes, policy routing rules and packet filters (the nftables tables whose names begin with `frr_`) that are no longer needed must be deleted manually or by restarting the system.
+When the service is stopped, routes and packet filters remain in the kernel. The next start replaces them, which interrupts forwarding until the protocols have converged (see [Restart of the service](#restart-of-the-service)). This also applies to the change from FRR, but not to [upgrades](#upgrading). After the package has been removed, routes, policy routing rules and packet filters (the nftables tables whose names begin with `frr_`) that are no longer needed must be deleted manually or by restarting the system.
 
 By default, systemd-networkd deletes routes that were added by other programs. The package installs `/usr/lib/systemd/networkd.conf.d/50-frr.conf` to disable this behavior. The setting takes effect after systemd-networkd is restarted.
 
 ## Upgrading
 
-From version 10.7.1 on, an upgrade does not restart the service. The main process changes to the new program in place. Of the other processes, only those whose code has changed are replaced, one after the other. A new process first reads the complete configuration, including the routing policy, and then takes over the connections and the state of its predecessor. The routes, rules and packet filters in the kernel are neither withdrawn nor rewritten.
+An upgrade does not restart the service. The main process changes to the new program in place. Of the other processes, only those whose code has changed are replaced, one after the other. A new process first reads the complete configuration, including the routing policy, and then takes over the connections and the state of its predecessor. The routes, rules and packet filters in the kernel are neither withdrawn nor rewritten.
 
 ```sh
 sudo frr-upgrade --check             # show the available version and the processes to be replaced
 sudo frr-upgrade                     # upgrade to the latest release
-sudo frr-upgrade --version 10.7.1    # change to a specific version, which may be an older one
+sudo frr-upgrade --version 10.7.1-1  # change to a specific version, which may be an older one
 ```
 
 `frr-upgrade` is `install.sh` under a different name and is included in the `.deb`, `.rpm` and Arch Linux packages. It requires `apt`, `dnf`, `yum` or `pacman` and also accepts `--from` and `--force`. If one of the two versions cannot hand over its state, the script asks before it restarts the service; `--restart` omits this question. Permanent settings, such as `FROM=` for a mirror or `https_proxy=`, are specified in `/etc/default/frr-upgrade`. The following methods are equivalent:
@@ -403,10 +407,6 @@ sudo frr-upgrade --version 10.7.1    # change to a specific version, which may b
 | Program built from source | `frr upgrade`, called with the new program. `--check` only displays what would be done, and `--all` also replaces processes whose code has not changed |
 
 If the new version does not accept the configuration, or if a process cannot take over, the old version continues to run. `frr-upgrade` and [`install.sh`](install.sh) check the configuration before the installation and stop without changing the system if it is not accepted. If the change to the new version fails after the installation, they reinstall the previous package. With a package manager or the `.tar.gz` archive, the new version remains installed: correct the cause and run `frr upgrade`, or reinstall the previous version. Otherwise the new version is used when the service is next started.
-
-### Upgrading from 1.0.0
-
-Version 1.0.0 cannot hand over its state. The service is restarted once, which closes the sessions with neighbors and interrupts forwarding until the protocols have converged. Run [`install.sh`](install.sh) as for the first installation. It asks for confirmation before the restart; if no terminal is available, specify `-y`. A package manager and the `install.sh` in the `.tar.gz` archive restart the service without asking.
 
 ### Measurements
 
@@ -523,7 +523,7 @@ The complete list of differences and unsupported functions is maintained in [doc
 
 | Item | Details |
 |---|---|
-| Version | 10.7.1 |
+| Version | State of the code before release 10.7.1-1 |
 | System and kernel | Debian 13 (amd64), Linux 6.12 |
 | Previously installed | FRR 10.7.1 |
 | Protocols and functions in use | BGP with IPv6 unicast (two route servers and one upstream) and EVPN with VXLAN (internal BGP with route reflection); OSPFv3 on point-to-multipoint interfaces with a cost for each neighbor; IPv6 static routes; prefix lists and route maps, including the source address of installed routes |
@@ -538,11 +538,11 @@ The existing configuration of FRR was used. The defaults and meanings listed und
 - NETCONF and gRPC do not cover BGP, OSPF, LDP, OpenFabric, Babel, NHRP, PCEP, policy routing and MLAG. The functions covered are listed in [`crates/northbound`](crates/northbound/README.md) (in Chinese). SNMP provides read access only.
 - If the kernel refuses a packet filter rule, or if `nft` is not installed, the rule is not in effect. This is reported in the log, and the routes are installed nevertheless.
 - Kernels from 3.10 to 5.10 have been tested only in virtual machines without hardware support, and the packages for 64-bit ARM only in containers.
-- After a restart of the service, the change from FRR or an upgrade from 1.0.0, forwarding is interrupted until the protocols have converged (see [Restart of the service](#restart-of-the-service)). Later upgrades are subject to the [limitations](#limitations-of-upgrades) described above.
+- After a restart of the service or the change from FRR, forwarding is interrupted until the protocols have converged (see [Restart of the service](#restart-of-the-service)). Upgrades are subject to the [limitations](#limitations-of-upgrades) described above.
 
 ## Performance
 
-The comparison refers to the official package of FRR 10.7.1 for Ubuntu 24.04 and to frr-rust at commit `a1a07c9`. Both ran on 26 December 2026 on the same virtual machine (4 cores of an Intel Xeon at 2.1 GHz, 15 GB of memory, Linux 6.18) with the same configuration, neighbors and routes. All processes of the router are included, and routes are installed in the kernel. The commit follows release 10.7.1 and contains the performance improvements of release 10.7.1-1.
+The comparison refers to the official package of FRR 10.7.1 for Ubuntu 24.04 and to frr-rust at commit `a1a07c9`. Both ran on 26 December 2026 on the same virtual machine (4 cores of an Intel Xeon at 2.1 GHz, 15 GB of memory, Linux 6.18) with the same configuration, neighbors and routes. All processes of the router are included, and routes are installed in the kernel. The commit contains the performance improvements of release 10.7.1-1.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/performance.en-dark.svg">
@@ -587,7 +587,7 @@ The table contains the values in the form FRR / frr-rust. Every workload was run
 
 ### Earlier measurements
 
-The following results were obtained with versions before 1.0.0 and have not been repeated:
+The following results were obtained with development versions before the first release and have not been repeated:
 
 | | FRR 10.7.1 | frr-rust |
 |---|---|---|
@@ -673,7 +673,7 @@ The GitHub workflow runs Clippy, all tests and the package build. In a pull requ
 
 ## License
 
-frr-rust is free software under the [GNU General Public License](LICENSE), version 2 or, at your option, any later version (`GPL-2.0-or-later`). FRR is distributed under the same license. Versions 1.0.0 and 10.7.1 were released under the MIT License.
+frr-rust is free software under the [GNU General Public License](LICENSE), version 2 or, at your option, any later version (`GPL-2.0-or-later`). FRR is distributed under the same license.
 
 The programs also contain third-party libraries. Some of them are available only under the Apache License 2.0, which is compatible with version 3 of the GPL but not with version 2, so the compiled programs as a whole are distributed under version 3. The packages contain the notices of all libraries in `third-party-licenses.txt`, in the directory `/usr/share/doc/frr-rust`.
 

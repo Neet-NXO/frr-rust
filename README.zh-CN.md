@@ -1,25 +1,29 @@
-# frr-rust
+# frr-rust：FRRouting（FRR）的 Rust 重构版
 
 [![CI](https://github.com/neet-nxo/frr-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/neet-nxo/frr-rust/actions/workflows/ci.yml)
 [![License: GPL-2.0-or-later](https://img.shields.io/badge/license-GPL--2.0--or--later-blue.svg)](LICENSE)
 
 [English](README.md) | 简体中文
 
-frr-rust 是使用 Rust 编写的 Linux 路由协议套件。项目以 [FRRouting](https://frrouting.org)（FRR）10.7.1 为参照版本重新实现其功能，并沿用 `frr.conf` 配置语法和 `vtysh` 命令行。版本编号沿用 FRR 的编号（见[版本编号](#版本编号)）。frr-rust 为独立项目，不是 FRRouting 的发布版本。
+frr-rust 是 [FRRouting](https://frrouting.org/)（FRR）的 Rust 重构版，以 FRR 10.7.1 为参照版本。它是用于 Linux 的路由协议套件，支持 BGP、OSPF、IS-IS、EVPN、MPLS、SRv6、PIM 等协议。frr-rust 兼容现有的 FRR 配置，在[已进行的测试](#性能)中 CPU 时间和内存占用低于 FRR，以事务方式应用配置变更（`commit` 和回滚），并修复了 FRR 的若干缺陷。
+
+frr-rust 为独立的非盈利项目。本仓库不是 FRRouting 官方仓库，与 FRRouting 项目没有从属关系，也未获其认可。官方仓库为 [FRRouting/frr](https://github.com/FRRouting/frr)。
+
+本项目持续开发，新的功能需求可通过 [Issues](https://github.com/neet-nxo/frr-rust/issues) 提出，并将尽量实现。[FRR 不具备的功能](#frr-不具备的功能)列出 frr-rust 在 FRR 10.7.1 之外已经提供的功能。版本编号沿用 FRR 的编号（见[版本编号](#版本编号)）。
 
 > [!IMPORTANT]
-> 10.7.1 版本已在生产环境中进行测试。除配置语法略有差异外，所使用的功能均正常运行，符合预期。测试涉及的功能见[生产环境测试](#生产环境测试)，其他功能仅在实验环境中测试。本项目未经第三方安全审计。
+> frr-rust 已在生产环境中进行测试，所用代码为 10.7.1-1 发布之前的状态。除配置语法略有差异外，所使用的功能均正常运行，符合预期。测试涉及的功能见[生产环境测试](#生产环境测试)，其他功能仅在实验环境中测试。本项目未经第三方安全审计。
 
 ## 特性
 
+- 现有的 `frr.conf` 无需转换即可使用，`vtysh` 的操作方式与 FRR 相同。少数语句[尚不支持](docs/frr-differences.md#尚未实现)，会被拒绝并返回错误信息，安装脚本在更改系统之前予以报告。部分[默认值](#行为差异)与 FRR 不同。
+- 在 140 万条 BGP 路径的测试中（包括将路由安装到内核），frr-rust 的收敛时间为 2.5 秒，CPU 时间为 3.2 秒，内存占用为 184 MB；FRR 分别为 15.4 秒、33.9 秒和 1750 MB。在全部 18 个测试项目中，frr-rust 的 CPU 时间为 FRR 的 5% 至 100%，仅在空闲时与 FRR 相同；内存占用为 FRR 的 8% 至 85%。详见[性能](#性能)。
+- 所有协议的配置变更均可以事务方式应用。`configure transaction` 收集变更，`show | compare` 显示差异，`commit check` 检查有效性，`commit` 一次性应用全部变更。`commit confirmed` 在未经确认时自动撤销变更，`rollback configuration N` 恢复到最近 20 个版本之一。详见[查看和检查变更](#查看和检查变更)。
+- 修复了 FRR 10.7.1 的若干缺陷。例如：EIGRP 撤销邻居通告为不可达的路由；使用远程 LFA 时，IS-IS 在链路故障后切换到备份路径，而 `isisd` 会异常退出；BFD 的 SHA1 认证符合 RFC 5880；`addpath-tx-best-selected N` 发送 N 条路径，而非 N+1 条。详见[行为差异](#行为差异)和[完整列表](docs/frr-differences.md#修复的-frr-问题)。
 - 每个协议运行在独立的进程中。协议进程异常退出后，主进程会将其重新启动并恢复配置，其间该协议的路由保留在内核中。
-- 自 10.7.1 版起，frr-rust 可在运行期间升级。各协议进程将会话和状态移交给接替的新进程，转发不中断。详见[升级](#升级)。
-- 在 140 万条 BGP 路径的测试中（包括将路由安装到内核），frr-rust 的收敛时间为 2.5 秒，内存占用为 184 MB；FRR 分别为 15.4 秒和 1750 MB。详见[性能](#性能)。
 - 报文解析全部使用安全的 Rust 代码。在本仓库中，`unsafe` 代码仅存在于 [`crates/sys`](crates/sys)，其他 crate 均由编译器禁止使用。
-- 所有协议的配置变更均支持事务方式，提供差异比较、有效性检查、限时确认和自动回滚。
 - 可通过配置创建和管理接口、地址与 VRF，并与内核双向同步。
 - 内置 MLAG，不需要 `clagd` 等外部 MLAG 守护进程。
-- 现有的 `frr.conf` 无需转换即可使用。少数[例外](docs/frr-differences.md#尚未实现)会被拒绝并返回错误信息，安装脚本在更改系统之前予以报告。
 
 FRR 不提供的功能见[与 FRR 的对比](#与-frr-的对比)，使用方法见[配置示例](#配置示例)。
 
@@ -49,9 +53,9 @@ FRR 不提供的功能见[与 FRR 的对比](#与-frr-的对比)，使用方法�
 
 ### 版本编号
 
-每个版本采用其所依据的 FRR 版本号。frr-rust 10.7.1 的功能和配置语法对应 FRR 10.7.1。基于同一 FRR 版本的后续补丁版本在其后增加连字符和序号，例如 10.7.1-1。首个版本 1.0.0 采用独立编号，早于 10.7.1。
+每个版本采用其所依据的 FRR 版本号。基于同一 FRR 版本的补丁版本在其后增加连字符和序号。frr-rust 10.7.1-1 和 10.7.1-2 的功能和配置语法均对应 FRR 10.7.1。
 
-该编号不表示 FRRouting 项目的发布版本。软件包名称为 `frr-rust`，`show version` 同时显示两个编号：`frr-rust 10.7.1 (feature reference: FRR 10.7.1)`。
+该编号不表示 FRRouting 项目的发布版本。软件包名称为 `frr-rust`，`show version` 同时显示两个编号：`frr-rust 10.7.1-2 (feature reference: FRR 10.7.1)`。
 
 ### 预编译软件包
 
@@ -75,7 +79,7 @@ curl -fsSL https://raw.githubusercontent.com/neet-nxo/frr-rust/main/install.sh |
 | 选项 | 功能 |
 |---|---|
 | `--check` | 报告当前的安装情况和将要执行的操作，不更改系统 |
-| `-y` | 替换 FRR，或在升级过程中重启 frr-rust 1.0.0 时，不要求确认 |
+| `-y` | 替换 FRR，或在升级需要重启服务时，不要求确认 |
 | `--force` | 配置中存在不接受的语句，或该版本已经安装时，仍继续执行 |
 | `--use-running` | 采用 FRR 当前的运行配置，而非已保存的文件 |
 | `--rollback` | 重新安装被替换的 FRR，并恢复其配置 |
@@ -379,18 +383,18 @@ Subsystem netconf /usr/bin/vtysh --netconf
 
 如需恢复使用 FRR，请使用 `--rollback` 选项运行 `install.sh`。该操作同时恢复替换之前的配置，此后的配置保存在备份目录中。经 frr-rust 修改的配置可能包含 FRR 无法识别的语句。
 
-服务停止后，路由和报文过滤器保留在内核中，下次启动时被替换；在各协议完成收敛之前，转发会中断（见[服务重启](#服务重启)）。从 FRR 迁移和从 1.0.0 升级时同样如此，此后的[升级](#升级)则不会。卸载软件包后，不再需要的路由、策略路由规则和报文过滤器（名称以 `frr_` 开头的 nftables 表）须手动删除，或通过重启系统清除。
+服务停止后，路由和报文过滤器保留在内核中，下次启动时被替换；在各协议完成收敛之前，转发会中断（见[服务重启](#服务重启)）。从 FRR 迁移时同样如此，[升级](#升级)则不会。卸载软件包后，不再需要的路由、策略路由规则和报文过滤器（名称以 `frr_` 开头的 nftables 表）须手动删除，或通过重启系统清除。
 
 systemd-networkd 默认删除由其他程序添加的路由。软件包安装的 `/usr/lib/systemd/networkd.conf.d/50-frr.conf` 会关闭此行为，该设置在 systemd-networkd 重启后生效。
 
 ## 升级
 
-自 10.7.1 版起，升级不再重启服务。主进程在原地切换为新程序；其他进程中，仅替换代码有变化的进程，并逐个进行。新进程先读取全部配置（包括路由策略），再接管原进程的连接和状态。内核中的路由、规则和报文过滤器既不撤销，也不重新写入。
+升级不会重启服务。主进程在原地切换为新程序；其他进程中，仅替换代码有变化的进程，并逐个进行。新进程先读取全部配置（包括路由策略），再接管原进程的连接和状态。内核中的路由、规则和报文过滤器既不撤销，也不重新写入。
 
 ```sh
 sudo frr-upgrade --check             # 显示可用的版本和将要替换的进程
 sudo frr-upgrade                     # 升级到最新版本
-sudo frr-upgrade --version 10.7.1    # 切换到指定版本，可以是较旧的版本
+sudo frr-upgrade --version 10.7.1-1  # 切换到指定版本，可以是较旧的版本
 ```
 
 `frr-upgrade` 与 `install.sh` 是同一脚本，包含在 `.deb`、`.rpm` 和 Arch Linux 软件包中，要求系统使用 `apt`、`dnf`、`yum` 或 `pacman`，并同样支持 `--from` 和 `--force`。两个版本中有一个无法移交状态时，脚本在重启服务之前要求确认；`--restart` 选项省略该确认。固定设置写入 `/etc/default/frr-upgrade`，例如指定镜像的 `FROM=` 或 `https_proxy=`。下列方式与之等效：
@@ -403,10 +407,6 @@ sudo frr-upgrade --version 10.7.1    # 切换到指定版本，可以是较旧�
 | 从源码编译的程序 | 使用新程序执行 `frr upgrade`。`--check` 仅显示将要执行的操作，`--all` 同时替换代码没有变化的进程 |
 
 如果新版本不接受现有配置，或某个进程无法完成接管，原版本继续运行。`frr-upgrade` 和 [`install.sh`](install.sh) 在安装之前检查配置，配置不被接受时停止执行，不更改系统；安装之后切换到新版本失败时，重新安装原软件包。使用软件包管理器或 `.tar.gz` 压缩包时，新版本保持已安装状态，此时应排除原因后执行 `frr upgrade`，或重新安装原版本；否则下次启动服务时将使用新版本。
-
-### 从 1.0.0 升级
-
-1.0.0 版无法移交状态，因此需要重启一次服务。重启期间邻居会话中断，转发在各协议完成收敛之后恢复。升级方法与首次安装相同，即运行 [`install.sh`](install.sh)。脚本在重启前要求确认；没有终端时须指定 `-y`。使用软件包管理器或 `.tar.gz` 压缩包中的 `install.sh` 时，直接重启服务，不要求确认。
 
 ### 实测结果
 
@@ -523,7 +523,7 @@ FRR 10.7.1 各守护进程写入 `frr.conf` 的语句均可接受，少数例外
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | 10.7.1 |
+| 版本 | 10.7.1-1 发布之前的代码 |
 | 系统和内核 | Debian 13（amd64），Linux 6.12 |
 | 此前安装的软件 | FRR 10.7.1 |
 | 使用的协议和功能 | BGP：IPv6 单播（两台路由服务器和一个上游）、EVPN 与 VXLAN（内部 BGP，使用路由反射）；OSPFv3：点到多点接口，逐邻居设置开销；IPv6 静态路由；前缀列表和路由策略，包括设置所安装路由的源地址 |
@@ -538,11 +538,11 @@ FRR 10.7.1 各守护进程写入 `frr.conf` 的语句均可接受，少数例外
 - NETCONF 和 gRPC 不涵盖 BGP、OSPF、LDP、OpenFabric、Babel、NHRP、PCEP、策略路由和 MLAG，所涵盖的功能见 [`crates/northbound`](crates/northbound/README.md)。SNMP 仅提供读取功能。
 - 内核拒绝某条报文过滤规则，或系统未安装 `nft` 时，该规则不生效。此情况记录在日志中，路由仍照常安装。
 - 3.10 至 5.10 的内核仅在没有硬件虚拟化支持的虚拟机中测试，64 位 ARM 软件包仅在容器中测试。
-- 服务重启、从 FRR 迁移或从 1.0.0 升级后，在各协议完成收敛之前，转发会中断（见[服务重启](#服务重启)）。此后的升级受上文所述[限制](#升级的限制)约束。
+- 服务重启或从 FRR 迁移后，在各协议完成收敛之前，转发会中断（见[服务重启](#服务重启)）。升级受上文所述[限制](#升级的限制)约束。
 
 ## 性能
 
-对比对象为 FRR 10.7.1 的 Ubuntu 24.04 官方软件包和 frr-rust 的 `a1a07c9` 提交。两者于 2026 年 12 月 26 日在同一台虚拟机（Intel Xeon 2.1 GHz 4 核，15 GB 内存，Linux 6.18）上测试，采用相同的配置、邻居和路由。测试统计路由器的全部进程，并将路由安装到内核。该提交晚于 10.7.1 版，包含 10.7.1-1 版的性能优化。
+对比对象为 FRR 10.7.1 的 Ubuntu 24.04 官方软件包和 frr-rust 的 `a1a07c9` 提交。两者于 2026 年 12 月 26 日在同一台虚拟机（Intel Xeon 2.1 GHz 4 核，15 GB 内存，Linux 6.18）上测试，采用相同的配置、邻居和路由。测试统计路由器的全部进程，并将路由安装到内核。该提交包含 10.7.1-1 版的性能优化。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/performance.zh-CN-dark.svg">
@@ -587,7 +587,7 @@ FRR 10.7.1 各守护进程写入 `frr.conf` 的语句均可接受，少数例外
 
 ### 早期测试
 
-以下结果取自 1.0.0 之前的版本，此后未重新测试：
+以下结果取自首次发布之前的开发版本，此后未重新测试：
 
 | | FRR 10.7.1 | frr-rust |
 |---|---|---|
@@ -673,7 +673,7 @@ GitHub 工作流运行 Clippy、全部测试和软件包构建。对于拉取请
 
 ## 许可证
 
-frr-rust 是自由软件，采用 [GNU 通用公共许可证](LICENSE)第 2 版，或由使用者选择任何更新的版本（`GPL-2.0-or-later`）。FRR 采用相同的许可证。1.0.0 和 10.7.1 以 MIT 许可证发布。
+frr-rust 是自由软件，采用 [GNU 通用公共许可证](LICENSE)第 2 版，或由使用者选择任何更新的版本（`GPL-2.0-or-later`）。FRR 采用相同的许可证。
 
 程序中还包含第三方库。其中一部分仅以 Apache License 2.0 提供，该许可证与 GPL 第 3 版兼容，与第 2 版不兼容，因此编译后的程序整体按第 3 版分发。全部第三方库的声明位于软件包的 `/usr/share/doc/frr-rust` 目录下的 `third-party-licenses.txt`。
 
