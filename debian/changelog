@@ -1,3 +1,11 @@
+frr-rust (10.7.1.1) trixie; urgency=medium
+
+  * Faster: `show bgp`, learning routes of others from the kernel, and BFD with
+    many sessions.
+  * Corrections in BFD, BGP and zebra: see docs/releases/10.7.1.1.md.
+
+ -- NXO <26018576+Neet-NXO@users.noreply.github.com>  Sat, 26 Dec 2026 05:00:00 +0000
+
 frr-rust (10.7.1) trixie; urgency=medium
 
   * The version is now that of FRR that this release was compared with.
