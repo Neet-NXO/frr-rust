@@ -1308,6 +1308,8 @@ fn at_a_terminal() {
     t.run("aa says warn;bb says warn");
     let both = v.say("", "warning: something is odd") + &v.say("", "warning: something is odd");
     assert!(both.contains("AA: ") && both.contains("BB: "), "{both:?}");
+    // The prompt that follows them is not that after the next command.
+    v.say("", "\x1b[Jr# ");
     v.say("terminal no monitor\r", "\x1b[Jr# ");
     // While it does not answer, one is told, and can leave.
     let mgmt = t.pid("mgmt");
