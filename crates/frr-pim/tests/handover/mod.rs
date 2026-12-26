@@ -306,7 +306,7 @@ fn new_process_elections() {
     all_in_turn("elections", false, &l, &r, &no_vrf, &mut s);
     assert_eq!(rps(), before);
     // Longer than all of it lasts without a word from the new process.
-    std::thread::sleep(Duration::from_secs(200));
+    std::thread::sleep(Duration::from_secs(if testnet::waiting_is_free() { 200 } else { 1 }));
     s.iter_mut().for_each(|s| s.check("much later"));
     assert_eq!(rps(), before);
 }
@@ -337,7 +337,7 @@ fn new_process_proxy() {
         r[i].replace(&frr_pim::PIM);
         // A new querier would ask at once, and an old one forget who does not answer.
         for _ in 0..4 {
-            std::thread::sleep(Duration::from_secs(80));
+            std::thread::sleep(Duration::from_secs(if testnet::waiting_is_free() { 80 } else { 2 }));
             older(&before, &ages(&r, false, &no_vrf));
         }
         ears.check();
@@ -410,7 +410,7 @@ fn new_process_mlag() {
         s.begin();
         let mut same = |what: &str| {
             for _ in 0..3 {
-                std::thread::sleep(Duration::from_secs(3));
+                std::thread::sleep(Duration::from_secs(if testnet::waiting_is_free() { 3 } else { 1 }));
                 s.check(what);
                 assert!(decided(), "{what}: {}{}", upstream(&r[0]), upstream(&r[1]));
             }

@@ -86,6 +86,12 @@ pub fn slow() -> bool {
     std::env::var_os("FRR_TEST_SLOW").is_some_and(|v| !v.is_empty())
 }
 
+/// Whether waiting takes no time (tools/uml.sh). Elsewhere a test that would go on for many
+/// minutes does so for a shorter time, or not at all.
+pub fn waiting_is_free() -> bool {
+    std::fs::read_to_string("/proc/cmdline").is_ok_and(|t| t.split_whitespace().any(|w| w == "time-travel"))
+}
+
 pub fn have(what: &str, ok: bool) -> bool {
     skip_unless(ok, what)
 }
