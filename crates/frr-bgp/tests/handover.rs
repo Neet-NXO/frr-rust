@@ -55,6 +55,22 @@ impl Node {
         serde_json::from_str::<serde_json::Value>(&o).unwrap()[format!("127.0.0.{n}")].take()
     }
 
+    /// The same, when the session has settled: if both sides have connected, the OPEN of the other
+    /// connection still counts when that is given up.
+    fn settled(&self, n: u8) -> serde_json::Value {
+        let opens = |v: &serde_json::Value| v["messageStats"]["opensRecv"].clone();
+        let (mut last, mut t) = (self.about(n), Instant::now());
+        while t.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(50));
+            let now = self.about(n);
+            if opens(&now) != opens(&last) {
+                t = Instant::now();
+            }
+            last = now;
+        }
+        last
+    }
+
     /// It has got this many UPDATEs from a neighbour.
     #[track_caller]
     fn updates(&self, n: u8, want: u32) {
@@ -184,7 +200,7 @@ fn neighbours_do_not_notice() {
     // With End-of-RIB.
     a.updates(42, 2);
     b.updates(41, 2);
-    let (at, bt) = (a.about(42), b.about(41));
+    let (at, bt) = (a.settled(42), b.settled(41));
     for _ in 0..3 {
         a.replace();
         unnoticed(&b, 41, &bt);
@@ -497,9 +513,7 @@ fn listeners_and_new_sessions() {
     let (mut a, mut b) = pair(52, 53, &extra(53), &extra(52));
     a.wait("show bgp neighbors", "= Established");
     b.wait("show bgp neighbors", "= Established");
-    // If both have connected, the OPEN of the other connection still counts when it is given up.
-    std::thread::sleep(Duration::from_secs(1));
-    let (at, bt) = (a.about(53), b.about(52));
+    let (at, bt) = (a.settled(53), b.settled(52));
     a.replace();
     b.replace();
     std::thread::sleep(Duration::from_secs(4));
