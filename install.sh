@@ -287,9 +287,19 @@ detect_frr() {
 	case $OLD in
 	packages) say "FRR:      $(echo "$OLD_PKGS" | tr '\n' ',' | sed 's/,$//; s/,/, /g')" ;;
 	files) say "FRR:      built from source:$OLD_FILES" ;;
-	none) say "FRR:      not installed" ;;
+	# With frr-rust it would only be confusing.
+	none) [ -n "$OWN" ] || say "FRR:      not installed" ;;
 	esac
-	[ -z "$OWN" ] || say "frr-rust: $WAS${INCOMPLETE:+, whose installation was interrupted}"
+	if [ -n "$OWN" ]; then
+		v=$(running)
+		case ${v:-$(active && echo active)} in
+		"$WAS") v="and runs" ;;
+		'') v="and does not run" ;;
+		active) v="and has been started, but does not answer" ;;
+		*) v="but $v runs" ;;
+		esac
+		say "frr-rust: $WAS is installed $v${INCOMPLETE:+. Its installation was interrupted}"
+	fi
 	[ -z "$RUNNING" ] || say "Running:  $(echo "$RUNNING" | cut -d ' ' -f 2 | tr '\n' ' ')"
 	# Processes without files we know would come back at the next boot.
 	if [ $OLD = none ] && [ -n "$RUNNING" ]; then
@@ -671,13 +681,14 @@ rpm_leftover() {
 
 ### Replacing
 
+# $1: another question.
 confirm() {
 	local a
 	[ -z "$YES" ] || return 0
 	if ! (: >/dev/tty) 2>/dev/null; then
 		die "there is no terminal to ask on. Add $OPTION to go on."
 	fi
-	printf 'Go on? [y/N] ' >/dev/tty
+	printf '%s [y/N] ' "${1:-Go on?}" >/dev/tty
 	read -r a </dev/tty || a=
 	case $a in y | Y | yes) ;; *) die "nothing has been changed" ;; esac
 }
@@ -969,7 +980,13 @@ go_over() {
 	local l
 	STATUS=0
 	rm -f "$WORK/status"
-	{ "$@" 2>&1 </dev/null || echo $? >"$WORK/status"; } | while IFS= read -r l; do say "    $l"; done
+	{ "$@" 2>&1 </dev/null || echo $? >"$WORK/status"; } | while IFS= read -r l; do
+		case $l in
+		# 1.0.0 runs, which has no such socket. What that means is said by those who call this.
+		"frr upgrade: /"*"/main.sock: "* | "The version that runs "*"Restart it once"*) echo "$l" >>"$LOG" ;;
+		*) say "    $l" ;;
+		esac
+	done
 	[ ! -e "$WORK/status" ] || STATUS=$(cat "$WORK/status")
 	# Without room for this file it is empty.
 	STATUS=${STATUS:-1}
@@ -1027,13 +1044,13 @@ back_own() {
 }
 
 upgrade_own() {
-	local restart=''
+	local restart='' runs
 	RUNS=
 	if active; then RUNS=1; elif answers; then RUNS=by-hand; fi
 	if [ -n "$RUNS" ] && [ -n "$NEWFRR" ]; then
 		# An old release knows nothing of this.
 		if quiet "$NEWFRR" --codes; then
-			step "Asking the version that runs"
+			step "Asking the version that runs whether it can hand over to the new one"
 			go_over "$NEWFRR" upgrade --check
 		else
 			STATUS=2
@@ -1050,14 +1067,24 @@ upgrade_own() {
 	fi
 	if [ -n "$restart" ]; then
 		[ $RUNS = 1 ] || die "the version that runs cannot hand over to frr-rust $WILL, and it was not started by systemd. End it first."
-		warn "The version that runs cannot hand over to frr-rust $WILL. The service has to be restarted"
-		say "    this time, which interrupts the sessions with neighbors."
+		step "The service has to be restarted this time"
+		runs=$(running)
+		case $STATUS in
+		1) say "    The new version cannot take over, for the reason above." ;;
+		2) say "    Only 10.7.1 and later versions can take over while the protocols work." ;;
+		3)
+			say "    This is no error: frr-rust ${runs:-$WAS}, which runs now, cannot hand over to another version."
+			say "    10.7.1 and later versions can, so the next upgrade needs no restart."
+			;;
+		*) say "    The version that runs does not answer, and so it cannot hand over." ;;
+		esac
+		say "    Sessions with neighbors go down once and come back; their routes are missing until then."
 	fi
 	if [ -n "$CHECK" ]; then
-		step "This would install $WILL in the place of $WAS. Nothing has been changed."
+		step "This would install $WILL in the place of $WAS${restart:+ and restart the service}. Nothing has been changed."
 		return
 	fi
-	[ -z "$restart" ] || confirm
+	[ -z "$restart" ] || confirm "Install frr-rust $WILL and restart the service?"
 
 	step "Getting what the package needs"
 	if ! packages_swap fetch "" "$PKG"; then
@@ -1362,6 +1389,7 @@ main() {
 			exit 0
 		fi
 	fi
+	[ $OLD != none ] || [ -z "$OWN" ] || step "Installed now: frr-rust $WAS. To be installed: frr-rust $WILL."
 	unpack
 	try_config
 	if [ -n "$REJECTED" ] && [ -z "$FORCE" ]; then
