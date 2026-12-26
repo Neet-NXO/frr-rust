@@ -186,11 +186,11 @@ impl MRoute {
             // MLD has a socket of its own. What the kernel tells us passes regardless.
             s.setopt(libc::IPPROTO_ICMPV6, ICMP6_FILTER, &[u32::MAX; 8])?;
         } else {
-            // Router Alert, as in all IGMP messages that we send.
+            // Router Alert, as in all IGMP messages that we send. This system hears them too: its
+            // kernel has to answer our queries for the groups that it has joined.
             s.setopt(libc::IPPROTO_IP, libc::IP_OPTIONS, &[0x94u8, 4, 0, 0])?;
             s.setopt(libc::IPPROTO_IP, libc::IP_TOS, &0xc0i32)?;
             s.setopt(libc::IPPROTO_IP, libc::IP_MULTICAST_TTL, &1i32)?;
-            s.setopt(libc::IPPROTO_IP, libc::IP_MULTICAST_LOOP, &0i32)?;
         }
         receive_buffer(s.fd());
         s.ctl(MRT_INIT, &1i32).map_err(|e| match e.raw_os_error() {

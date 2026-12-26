@@ -437,6 +437,22 @@ fn small_things() {
     assert!(!s.contains("STATIC"), "{s}");
 }
 
+/// A router that asks for members is one itself, and nobody else is there.
+#[test]
+fn own_membership() {
+    if !ready() {
+        return;
+    }
+    let l = line();
+    let fast = |ip: &str, gm: &str, g: &str| format!(" {ip} {gm} query-interval 3\n {ip} {gm} query-max-response-time 10\n {ip} {gm} join-group {g}\n");
+    let r = Router::start(O, &l.ns[0], &format!("{}{}interface e0\n{}{}exit\n", if_conf(false, ""), if_conf(true, ""), fast("ip", "igmp", "239.7.7.7"), fast("ipv6", "mld", "ff15::7")));
+    let there = || r.show("show ip igmp groups").contains("239.7.7.7") && r.show("show ipv6 mld joins").contains("ff15::7");
+    eventually("the router is a member", 10, there);
+    // Longer than a member that does not answer is remembered.
+    std::thread::sleep(Duration::from_secs(20));
+    assert!(there(), "{}{}", r.show("show ip igmp groups"), r.show("show ipv6 mld joins"));
+}
+
 /// `ip import-table N mrib`: the way to an RP is another one for multicast.
 #[test]
 fn multicast_routes_from_a_table() {
