@@ -236,8 +236,11 @@ def main():
             sent = int(tx.communicate()[0])
             time.sleep(1)
             for p in sh(f"ip netns pids {FEED}").split():
-                if "receive" in open(f"/proc/{p}/cmdline").read():
-                    os.kill(int(p), signal.SIGTERM)
+                try:
+                    if "receive" in open(f"/proc/{p}/cmdline").read():
+                        os.kill(int(p), signal.SIGTERM)
+                except (FileNotFoundError, ProcessLookupError):
+                    pass  # a `sleep` that has ended
             rx.wait()
             lost, longest, slow = losses(f"{r.dir}/packets", sent, a.rate)
             print(u.stdout + u.stderr, end="")
