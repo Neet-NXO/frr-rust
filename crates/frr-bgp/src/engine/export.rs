@@ -1461,9 +1461,8 @@ impl Engine {
                     self.release(a, 1);
                 }
                 tab.groups[i].members.push(m);
-                if !tab.groups[i].full {
-                    tab.groups[i].replay(&self.view(inst, f.table(), &tab), id);
-                }
+                // Also if all are to be looked at: only what has changed since is sent then.
+                tab.groups[i].replay(&self.view(inst, f.table(), &tab), id);
                 let g = &mut tab.groups[i];
                 // The routes of the only member until now are not in `out`.
                 if g.full || g.members.len() == 2 {
