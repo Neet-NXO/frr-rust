@@ -125,7 +125,7 @@ impl Engine {
             let _ = r.set_advertise(*i, true);
         }
         self.reclaim_labels(&*r);
-        for n in self.nhs.list.iter().filter(|n| n.refs > 0 && scope::of(n.addr) == 0) {
+        for n in self.nhs.list.iter().filter(|n| n.refs > 0 && scope::of(n.addr) == 0 && !self.insts[n.inst as usize].conf.view) {
             let _ = r.track_colored(self.insts[n.inst as usize].vrf, n.addr, n.color);
         }
         for a in self.srv6.sids.values() {
@@ -144,7 +144,7 @@ impl Engine {
         self.rejoin.until.get_or_insert(Instant::now() + PATIENCE);
         self.rejoin.unseen = self.known();
         self.subscribe();
-        for n in self.nhs.list.iter().filter(|n| n.refs > 0 && scope::of(n.addr) == 0) {
+        for n in self.nhs.list.iter().filter(|n| n.refs > 0 && scope::of(n.addr) == 0 && !self.insts[n.inst as usize].conf.view) {
             let _ = r.track_colored(self.insts[n.inst as usize].vrf, n.addr, n.color);
         }
         if self.rejoin.ready {
@@ -233,7 +233,7 @@ impl Engine {
                 let k = (s.vrf, s.addr, s.color);
                 self.rejoin.late.remove(&k);
                 let up = |i: usize| self.nhs.map.get(&(i as u16, s.addr, s.color)).is_some_and(|n| self.nhs.list[*n as usize].ok);
-                if !s.reachable && (0..self.insts.len()).any(|i| self.insts[i].vrf == s.vrf && up(i)) {
+                if !s.reachable && (0..self.insts.len()).any(|i| self.insts[i].vrf == s.vrf && !self.insts[i].conf.view && up(i)) {
                     dbg_log!(debug::NHT, "nht: {} is not reachable yet after the restart of the RIB", s.addr);
                     self.rejoin.late.insert(k, s.clone());
                     return None;

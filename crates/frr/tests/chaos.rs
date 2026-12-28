@@ -285,9 +285,10 @@ const SHOW: &[&str] = &[
 /// Times, counters and numbers that depend on what has happened before, and which of several
 /// interfaces has a network that they all have.
 fn passing(key: &str) -> bool {
-    const PARTS: [&str; 35] = [
+    const PARTS: [&str; 40] = [
         "time", "msec", "age", "expire", "seq", "count", "packets", "bytes", "rcvd", "sent", "checksum", "chksum", "elapsed", "lastused", "hold", "reason", "version", "duration", "stats", "reset", "nexthopgroupid", "spf", "port",
         "index", "interfaceid", "groupid", "retrans", "memory", "loop", "uptodate", "connections", "lasterror", "pfxsnt", "querier", "pdulen",
+        "lastlink", "linkups", "linkdowns", "carrierchanges", "interval-actual",
     ];
     let k = key.to_lowercase();
     ["id", "remote-id", "nhid", "fe80::/64", "172.16.1.0/24"].contains(&&*k) || PARTS.iter().any(|x| k.contains(x))

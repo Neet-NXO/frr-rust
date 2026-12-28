@@ -30,6 +30,7 @@ ldp = { path = "../ldp" }
 rip = { path = "../rip" }
 ospf = { path = "../ospf" }
 isis = { path = "../isis" }
+igp = { path = "../igp" }
 vrrp = { path = "../vrrp" }
 mlag = { path = "../mlag" }
 mlag-api = { path = "../mlag-api" }

@@ -2,7 +2,7 @@
 //! followed by '0' (success) or '1' and a newline.
 
 use crate::config::Sections;
-use crate::rib::{RouteRow, RouteView, FIB_WRITTEN};
+use crate::rib::{seconds, RouteRow, RouteView, FIB_WRITTEN};
 use crate::server::{Handle, Reply};
 use rib_api::Proto;
 use serde_json::Value as Json;
@@ -70,6 +70,57 @@ fn code(p: Proto) -> char {
     }
 }
 
+/// How long ago, as FRR writes it.
+pub fn ago(since: u32) -> String {
+    let s = seconds().saturating_sub(since);
+    let (w, d, h, m) = (s / 604_800, s / 86_400, s / 3600 % 24, s / 60 % 60);
+    match d {
+        0 => format!("{h:02}:{m:02}:{:02}", s % 60),
+        1..=6 => format!("{d}d{h:02}h{m:02}m"),
+        _ => format!("{w:02}w{}d{h:02}h", d % 7),
+    }
+}
+
+/// One route, with the time after the first next hop.
+fn write_text(out: &mut impl Write, r: &RouteRow, v: &RouteView) -> io::Result<()> {
+    let p = &v.paths[&r.path];
+    // Our own addresses have no time.
+    let (code, ago) = if v.local { ('L', String::new()) } else { (code(p.proto), format!(", {}", ago(r.since))) };
+    let (first, more) = p.text.split_once('\n').unwrap_or((&p.text, ""));
+    write!(out, "{code}{}{} {} [{}/{}]", if r.selected { '>' } else { ' ' }, r.mark, dest(r), p.distance, p.metric)?;
+    if let Some(id) = p.group.filter(|_| v.ids) {
+        write!(out, " ({id})")?;
+    }
+    if v.counts {
+        let state = match r.mark {
+            '*' => " Status: Installed",
+            'q' => " Status: Queued",
+            'r' => " Status: Failed",
+            _ => "",
+        };
+        return writeln!(out, " NHG ID: {} ECMP/FIB count: {}/{}{state}{ago}", p.group.unwrap_or(0), p.hops.0, if r.mark == '*' { p.hops.1 } else { 0 });
+    }
+    writeln!(out, "{first}{ago}{}{more}", if more.is_empty() { "" } else { "\n" })?;
+    if !v.detail || v.local {
+        return Ok(());
+    }
+    write!(out, "      Known via \"{}\", distance {}, metric {}", p.proto.name(), p.distance, p.metric)?;
+    if p.tag != 0 {
+        write!(out, ", tag {}", p.tag)?;
+    }
+    if v.vrf.0 != 0 {
+        write!(out, ", vrf {}", v.vrf.1)?;
+    }
+    writeln!(out, "{}\n      Last update {} ago", if r.selected { ", best" } else { "" }, &ago[2..])?;
+    match (r.mark, p.group) {
+        ('*', Some(id)) => writeln!(out, "      Installed, next hop group {id}"),
+        ('*', None) => writeln!(out, "      Installed"),
+        ('q', _) => writeln!(out, "      Not yet written to the kernel"),
+        ('r', _) => writeln!(out, "      Refused by the kernel"),
+        _ => Ok(()),
+    }
+}
+
 pub fn write_routes(out: &mut impl Write, all: Vec<RouteView>) -> io::Result<()> {
     let json = all.first().is_some_and(|v| v.json);
     let titled = all.first().is_some_and(|v| v.titled);
@@ -77,7 +128,7 @@ pub fn write_routes(out: &mut impl Write, all: Vec<RouteView>) -> io::Result<()>
         write!(out, "{{")?;
     }
     if !json && all.iter().any(|v| !v.rows.is_empty()) {
-        writeln!(out, "Codes: K kernel, C connected, S static, B BGP, O OSPF, I IS-IS, F OpenFabric, R RIP, E EIGRP, A Babel, N NHRP, T SR policy, t another table")?;
+        writeln!(out, "Codes: K kernel, C connected, S static, B BGP, O OSPF, I IS-IS, F OpenFabric, R RIP, E EIGRP, A Babel, N NHRP, T SR policy, t another table{}", if all[0].local { ", L address of this router" } else { "" })?;
         writeln!(out, "       > selected, * installed, q queued, r refused by the kernel\n")?;
     }
     for (n, mut v) in all.into_iter().enumerate() {
@@ -95,8 +146,7 @@ pub fn write_routes(out: &mut impl Write, all: Vec<RouteView>) -> io::Result<()>
             writeln!(out, "VRF {name} (table {table}):")?;
         }
         for r in &v.rows {
-            let (proto, text) = &v.paths[&r.path];
-            writeln!(out, "{}{}{} {}{text}", code(*proto), if r.selected { '>' } else { ' ' }, r.mark, dest(r))?;
+            write_text(out, r, &v)?;
         }
         if v.hidden > 0 {
             writeln!(out, "\nNot shown: {} made by others (`kernel` instead of a protocol shows them)", v.hidden)?;
@@ -117,7 +167,7 @@ fn dest(r: &RouteRow) -> String {
 fn write_json(out: &mut impl Write, v: &RouteView, vrf: &str) -> io::Result<()> {
     // As text there are far fewer paths than routes: (installed, not).
     let paths: std::collections::HashMap<u32, (String, String)> =
-        v.paths.iter().map(|(i, (_, t))| (*i, (t.replace(FIB_WRITTEN, ",\"fib\":true"), t.replace(FIB_WRITTEN, "")))).collect();
+        v.paths.iter().map(|(i, p)| (*i, (p.text.replace(FIB_WRITTEN, ",\"fib\":true"), p.text.replace(FIB_WRITTEN, "")))).collect();
     write!(out, "{{")?;
     let mut last = None;
     for r in &v.rows {
@@ -128,7 +178,11 @@ fn write_json(out: &mut impl Write, v: &RouteView, vrf: &str) -> io::Result<()> 
         }
         last = Some((r.prefix, r.from));
         let (on, off) = &paths[&r.path];
-        write!(out, "{{\"prefix\":\"{}\",\"prefixLen\":{},{vrf},", dest(r), r.prefix.len())?;
+        let p = &v.paths[&r.path];
+        write!(out, "{{{vrf},")?;
+        if !v.brief {
+            write!(out, "\"prefix\":\"{}\",\"prefixLen\":{},", dest(r), r.prefix.len())?;
+        }
         let state = match r.mark {
             '*' => ",\"installed\":true",
             'q' => ",\"queued\":true",
@@ -136,7 +190,25 @@ fn write_json(out: &mut impl Write, v: &RouteView, vrf: &str) -> io::Result<()> 
             _ => "",
         };
         let selected = if r.selected { ",\"selected\":true,\"destSelected\":true" } else { "" };
-        write!(out, "{}{selected}{state}}}", if r.mark == '*' { on } else { off })?;
+        if v.brief || v.counts {
+            write!(out, "\"protocol\":\"{}\",\"distance\":{},\"metric\":{}", p.proto.name(), p.distance, p.metric)?;
+            if !v.brief {
+                write!(out, ",\"tag\":{},\"ecmpCount\":{},\"fibInstalledCount\":{}", p.tag, p.hops.0, if r.mark == '*' { p.hops.1 } else { 0 })?;
+            }
+        } else {
+            write!(out, "{}", if r.mark == '*' { on } else { off })?;
+        }
+        write!(out, "{selected}{state}")?;
+        if !v.local {
+            write!(out, ",\"uptime\":\"{}\"", ago(r.since))?;
+        }
+        if let Some(id) = p.group {
+            write!(out, ",\"nexthopGroupId\":{id}")?;
+            if r.mark == '*' {
+                write!(out, ",\"installedNexthopGroupId\":{id}")?;
+            }
+        }
+        write!(out, "}}")?;
     }
     writeln!(out, "{}}}", if last.is_some() { "]\n" } else { "" })
 }

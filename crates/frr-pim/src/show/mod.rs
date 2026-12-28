@@ -395,6 +395,7 @@ fn find<'a, 'b>(v6: bool, gm: &str, w: &'a [&'b str]) -> Option<(Show, &'a [&'b 
         ["multicast", "count"] => usual(interface::multicast_count),
         ["multicast"] => usual(interface::multicast),
         ["rib", a @ ..] if !v6 => Some((tree::rib, a, Usual)),
+        ["rpf", a @ ..] if !v6 => Some((tree::lookup, a, Usual)),
         ["ssmpingd"] => usual(interface::ssmpingd),
         ["msdp", what, ..] if !v6 => usual(match *what {
             "peer" => msdp::peers,

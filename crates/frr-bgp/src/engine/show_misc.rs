@@ -3,10 +3,10 @@
 
 use super::export::Group;
 use super::show::{uptime, Cursor};
-use super::show_path::{date, when};
+use super::show_path::{date, rd_of, when};
 use super::show_peer::{camel, epoch, ok, pretty, title};
 use super::*;
-use crate::config::{Bandwidth, Node};
+use crate::config::Bandwidth;
 use crate::wire::aspath;
 use crate::blob::Blob;
 use crate::policy::RmCtx;
@@ -74,16 +74,24 @@ impl Engine {
             }
         }
         detail |= only.is_some();
+        // Global addresses of next hops that are used by their link-local one.
+        let mut global: HashMap<u32, BTreeSet<IpAddr>> = HashMap::new();
+        for (_, e) in self.store.iter().filter(|(_, e)| e.attrs.x().nh_ll.is_some()) {
+            if self.nhs.list.get(e.nh as usize).is_some_and(|n| scope::bare(n.addr) != scope::bare(e.attrs.nexthop)) {
+                global.entry(e.nh).or_default().insert(scope::bare(e.attrs.nexthop));
+            }
+        }
+        let named = |n: usize, a: IpAddr| global.get(&(n as u32)).is_some_and(|l| l.contains(&a));
         let mut list: Vec<(usize, &Nh)> = self
             .nhs
             .list
             .iter()
             .enumerate()
-            .filter(|(_, n)| n.refs > 0 && n.inst as usize == inst && v6.is_none_or(|v| n.addr.is_ipv6() == v) && only.is_none_or(|a| scope::bare(n.addr) == a))
+            .filter(|(i, n)| n.refs > 0 && n.inst as usize == inst && v6.is_none_or(|v| n.addr.is_ipv6() == v) && only.is_none_or(|a| scope::bare(n.addr) == a || named(*i, a)))
             .collect();
         list.sort_by_key(|n| (n.1.addr, n.1.color));
         // Paths by next hop.
-        let mut paths: HashMap<u32, (usize, Vec<(usize, Family, String, u32)>)> = HashMap::new();
+        let mut paths: HashMap<u32, (usize, Vec<(usize, Family, String, Option<nlri::RouteDist>, u32)>)> = HashMap::new();
         for (i, f, t) in self.tables() {
             for d in t.t.iter() {
                 let best = t.t.best(d).copied();
@@ -97,7 +105,7 @@ impl Engine {
                     if detail {
                         let used = best.is_some_and(|b| b == *p);
                         let flags = 0x400 | (used as u32) << 3 | (self.nhs.list[nh as usize].ok as u32) << 4 | ((p.flags & P_MULTIPATH != 0) as u32) << 11;
-                        e.1.push((i, f, t.t.key(d).display(f), flags));
+                        e.1.push((i, f, t.t.key(d).display(f), rd_of(f, t.t.key(d)), flags));
                     }
                 }
             }
@@ -147,6 +155,11 @@ impl Engine {
             } else {
                 let _ = writeln!(o, " {addr} invalid, #paths {count}{from}");
             }
+            if let Some(l) = global.get(&(n as u32)) {
+                let l: Vec<String> = l.iter().map(|a| a.to_string()).collect();
+                let _ = writeln!(o, "  Global address: {}", l.join(", "));
+                v["globalAddresses"] = l.into();
+            }
             v["pathCount"] = (*count).into();
             if let Some(p) = peer {
                 v["peer"] = p.into();
@@ -158,12 +171,16 @@ impl Engine {
             if detail {
                 let _ = writeln!(o, "  Paths:");
                 let mut l = vec![];
-                for (i, f, name, flags) in used {
+                for (i, f, name, rd, flags) in used {
                     let (afi, safi) = f.afi_safi();
                     let _ = writeln!(o, "    {afi}/{safi} {name} {} flags {flags:#x}", self.pretty_name(*i));
                     let (afi, safi) = title(*f).split_once(' ').unwrap_or((title(*f), ""));
-                    l.push(json!({ "afi": afi, "safi": safi.to_lowercase(), "prefix": name, "vrf": self.vname(*i),
-                        "flags": { "bestpath": flags & 8 != 0, "valid": flags & 16 != 0, "counted": true, "multipath": flags & 0x800 != 0 } }));
+                    let mut x = json!({ "afi": afi, "safi": safi.to_lowercase(), "prefix": name, "vrf": self.vname(*i),
+                        "flags": { "bestpath": flags & 8 != 0, "valid": flags & 16 != 0, "counted": true, "multipath": flags & 0x800 != 0 } });
+                    if let Some(rd) = rd {
+                        x["rd"] = rd.to_string().into();
+                    }
+                    l.push(x);
                 }
                 v["paths"] = l.into();
             }
@@ -180,7 +197,7 @@ impl Engine {
         let mut all = Map::new();
         for (n, i) in self.insts.iter().enumerate().filter(|(n, _)| only.is_none_or(|v| self.vname(*n) == v)) {
             let c = &i.conf;
-            let kind = if c.vrf.is_none() { "DFLT" } else if c.no_rib { "VIEW" } else { "VRF" };
+            let kind = if c.vrf.is_none() { "DFLT" } else if c.view { "VIEW" } else { "VRF" };
             let peers = self.live_peers().filter(|p| p.inst == n);
             let (cfg, up) = peers.fold((0, 0), |a, p| (a.0 + 1, a.1 + p.sess.is_some() as u32));
             let l3 = self.evpn.l3.get(&n);
@@ -223,6 +240,26 @@ impl Engine {
                 "waitForFibSet": c.suppress_fib_pending, "gShutEnabled": c.graceful_shutdown, "rrAllowOutboundPolicy": c.rr_outbound_policy,
                 "noClientToClientReflection": !c.client_to_client, "dynamicNeighListen": listen, "addressFamilyInfo": fams,
             });
+            for (v6, k) in [(0, "V4"), (1, "V6")] {
+                all_of[format!("defaultOriginate{k}")] = c.evpn.default_originate[v6].into();
+                if let Some(m) = c.evpn.advertise[v6].as_ref().and_then(|a| a.route_map.as_ref()) {
+                    all_of[format!("advertise{k}UnicastRoutemap")] = m.as_str().into();
+                }
+            }
+            if let Some(rd) = c.evpn.rd {
+                all_of["rd"] = rd.to_string().into();
+            }
+            for (dir, k) in ["routeTargetImport", "routeTargetExport"].into_iter().enumerate() {
+                let t = &c.evpn.targets;
+                let mut l: Vec<String> = t.list[dir].iter().map(|t| target(t).trim_start_matches("RT:").to_string()).collect();
+                l.extend(t.any_as.iter().filter(|_| dir == 0).map(|v| format!("*:{v}")));
+                if t.auto[dir] {
+                    l.push("auto".into());
+                }
+                if !l.is_empty() {
+                    all_of[k] = l.into();
+                }
+            }
             if c.listen_limit != crate::config::LISTEN_LIMIT {
                 all_of["dynamicNeighLimit"] = c.listen_limit.into();
             }
@@ -356,18 +393,67 @@ impl Engine {
     }
 
     /// `show bgp import-check-table`: networks and whether the RIB has them.
-    pub(super) fn show_import_check(&self, inst: usize, js: bool) -> String {
+    pub(super) fn show_import_check(&self, inst: usize, detail: bool, js: bool) -> String {
         let i = &self.insts[inst];
         let mut o = String::from("Current BGP import check cache:\n");
         let mut j = [Map::new(), Map::new()];
         for f in [Family::V4Unicast, Family::V6Unicast] {
-            for n in i.conf.af[f as usize].networks.iter().filter(|_| i.conf.import_check) {
+            for n in i.conf.af[f as usize].networks.iter().filter(|n| i.conf.import_check && !n.backdoor) {
                 let r = i.rib_routes.get(&n.prefix);
+                let mut v = json!({ "valid": r.is_some(), "complete": r.is_some(), "pathCount": 1 });
                 let _ = match r {
                     Some(r) => writeln!(o, " {} valid [IGP metric {}], #paths 1", n.prefix, r.1),
                     None => writeln!(o, " {} invalid, #paths 1", n.prefix),
                 };
-                j[f as usize].insert(n.prefix.to_string(), json!({ "valid": r.is_some(), "complete": r.is_some(), "igpMetric": r.map_or(0, |r| r.1), "pathCount": 1 }));
+                if let Some((proto, metric, gateway, distance)) = r {
+                    let _ = writeln!(o, "  Resolved prefix {} from {}, distance {distance}", n.prefix, proto.name());
+                    v["igpMetric"] = (*metric).into();
+                    v["resolvedPrefix"] = n.prefix.to_string().into();
+                    v["protocol"] = proto.name().into();
+                    v["distance"] = (*distance).into();
+                    let on = i.rib_more.get(&n.prefix).and_then(|x| self.ifaces.get(&x.1));
+                    let mut hop = Map::new();
+                    let mut l = vec![];
+                    if let Some(a) = gateway {
+                        l.push(format!("gate {}", scope::bare(*a)));
+                        hop.insert("ip".into(), scope::bare(*a).to_string().into());
+                    }
+                    if let Some(x) = on {
+                        l.push(format!("if {}, ifindex {}", x.name, x.ifindex));
+                        hop.insert("interfaceName".into(), x.name.as_str().into());
+                        hop.insert("ifindex".into(), x.ifindex.into());
+                    }
+                    if !l.is_empty() {
+                        let _ = writeln!(o, "  {}", l.join(", "));
+                    }
+                    v["nexthops"] = json!([hop]);
+                }
+                // The route exists as long as the RIB has it.
+                let tab = i.tabs[f as usize].as_ref();
+                let path = tab.and_then(|t| {
+                    let d = t.t.find(n.prefix.key().as_ref())?;
+                    Some((t.t.paths(d).iter().find(|p| p.peer == LOCAL && p.path_id == PID_NETWORK)?, t.t.best(d)))
+                });
+                if let Some((p, _)) = path {
+                    let (at, text) = when((self.now() - p.time) as u64);
+                    let _ = writeln!(o, "  Last update: {}", date(at));
+                    v["lastUpdate"] = if detail { json!({ "epoch": at, "string": date(at) }) } else { at.into() };
+                    v["lastUpdateStr"] = text.into();
+                }
+                if detail {
+                    let best = path.is_some_and(|(p, b)| b == Some(p));
+                    let state = match path {
+                        Some(_) if best => "valid, best",
+                        Some(_) => "valid",
+                        None => "waits for a route in the RIB",
+                    };
+                    let (afi, safi) = f.afi_safi();
+                    let _ = writeln!(o, "  Paths:\n    {afi}/{safi} {} {} {state}", n.prefix, self.pretty_name(inst));
+                    let (afi, safi) = title(f).split_once(' ').unwrap_or((title(f), ""));
+                    v["paths"] = json!([{ "afi": afi, "safi": safi.to_lowercase(), "prefix": n.prefix.to_string(), "vrf": self.vname(inst),
+                        "flags": { "bestpath": best, "valid": path.is_some(), "counted": path.is_some(), "multipath": false } }]);
+                }
+                j[f as usize].insert(n.prefix.to_string(), v);
             }
         }
         let [a, b] = j;
@@ -416,7 +502,7 @@ impl Engine {
                     _ => String::new(),
                 };
             };
-            let o = self.show_advertised(inst, self.peer(id).fam(f), id, js, cur, &|_, _| true);
+            let o = self.show_advertised(inst, self.peer(id).fam(f), id, None, false, js, cur, &|_, _| true);
             if let Some(c) = cur {
                 c.group = Some(since);
             }
@@ -437,7 +523,7 @@ impl Engine {
             let (afi, safi) = title(f).split_once(' ').unwrap_or((title(f), ""));
             let names: Vec<String> = g.members.iter().map(|m| self.peer(m.id).name()).collect();
             let _ = writeln!(o, "Update-group {n}:\n  Created: {}", date(at));
-            let mut v = json!({ "groupCreateTime": { "epoch": at, "epochString": date(at) }, "afi": afi, "safi": safi.to_lowercase(), "grpCreateTimeStr": text });
+            let mut v = json!({ "groupCreateTime": { "epoch": at, "epochString": date(at) }, "afi": afi, "safi": safi.to_lowercase(), "grpCreateTimeStr": &text });
             if let Some(m) = af.and_then(|a| a.rmap_out.as_ref()) {
                 let _ = writeln!(o, "  Outgoing route map: {m}");
                 v["outRouteMap"] = m.as_str().into();
@@ -461,7 +547,7 @@ impl Engine {
             let _ = writeln!(o, "    Peers:");
             names.iter().for_each(|n| ok(writeln!(o, "      - {n}")));
             o.push('\n');
-            v["subGroup"] = json!([{ "subGroupId": n, "coalesceTime": coalesce, "version": t.version, "adjListCount": g.advertised, "needsRefresh": false,
+            v["subGroup"] = json!([{ "subGroupId": n, "groupCreateTime": { "epoch": at, "epochString": date(at) }, "subGrpCreateTimeStr": text, "coalesceTime": coalesce, "version": t.version, "adjListCount": g.advertised, "needsRefresh": false,
                 "packetQueueInfo": { "qeueueLen": queued }, "peers": names }]);
             j.insert(n.to_string(), v);
         }
@@ -915,7 +1001,11 @@ impl Engine {
             }
         }
         if js {
-            return pretty(&json!({ "vrfName": self.vname(inst), "routerId": i.router_id.to_string(), "routes": j }));
+            let found = j.len();
+            return pretty(&json!({
+                "vrfId": i.vrf.0, "vrfName": self.vname(inst), "tableVersion": tab.version, "routerId": i.router_id.to_string(), "defaultLocPrf": i.conf.default_local_pref,
+                "localAS": i.conf.asn, "routes": j, "totalRoutes": tab.t.len(), "totalPaths": tab.t.path_count(), "numRoutes": found,
+            }));
         }
         if n == 0 {
             return String::new();
@@ -926,7 +1016,7 @@ impl Engine {
 
     // ---- lists of the configuration ---------------------------------------
 
-    /// `kind`: words before the name, such as `community-list standard`.
+    /// `kind`: words before the name, such as `community-list`.
     pub(super) fn show_lists(&self, kind: &str, only: Option<&str>, js: bool) -> String {
         let (plain, what) = match kind {
             "as-path" => ("AS path access list", ""),
@@ -934,37 +1024,44 @@ impl Engine {
             "large-community-list" => ("Large community", "large community"),
             _ => ("Extended community", "extended community"),
         };
-        let mut o = String::new();
-        let mut last = String::new();
-        let mut j: Map<String, Value> = Map::new();
-        for Node { line, .. } in &self.tree.nodes {
+        // Those with a number come first, and rules in the order in which they are looked at.
+        let mut all: BTreeMap<(bool, u32, &str), (&str, BTreeMap<u32, String>)> = BTreeMap::new();
+        for line in self.conf.policy_text.lines() {
             let t: Vec<&str> = line.split_whitespace().collect();
+            let digits = |n: &str| n.bytes().all(|c| c.is_ascii_digit());
             let (style, name, rest) = match t[..] {
                 ["bgp", "as-path", "access-list", name, ref r @ ..] if kind == "as-path" => ("", name, r),
-                ["bgp", k, style, name, ref r @ ..] if k == kind => (style, name, r),
+                ["bgp", k, style @ ("standard" | "expanded"), name, ref r @ ..] if k == kind => (style, name, r),
+                ["bgp", k, name, ref r @ ..] if k == kind && digits(name) => (if name.len() < 3 { "standard" } else { "expanded" }, name, r),
                 _ => continue,
             };
             if only.is_some_and(|o| o != name) {
                 continue;
             }
+            let rules = &mut all.entry((!digits(name), if digits(name) { name.parse().unwrap_or(0) } else { 0 }, name)).or_insert((style, BTreeMap::new())).1;
             let (seq, rest) = match rest {
-                ["seq", s, r @ ..] => (s.parse::<u32>().unwrap_or(0), r),
-                r => (0, r),
+                ["seq", s, r @ ..] => (s.parse().unwrap_or(0), r),
+                r => (rules.last_key_value().map_or(0, |x| x.0 / 5 * 5) + 5, r),
             };
-            if last != name {
-                last = name.into();
-                let digits = name.bytes().all(|c| c.is_ascii_digit());
-                let _ = match (kind, digits) {
-                    ("as-path", _) => writeln!(o, "{plain} {name}"),
-                    (_, true) => writeln!(o, "{plain} {} list {name}", if style == "standard" { style } else { "(expanded) access" }),
-                    _ => writeln!(o, "Named {what} {style} list {name}"),
-                };
-            }
-            let _ = writeln!(o, "    {}", rest.join(" "));
-            let v = json!({ "sequenceNumber": seq, "type": rest.first().unwrap_or(&""), "regExp": rest.get(1..).unwrap_or(&[]).join(" ") });
-            if let Some(l) = j.entry(name.to_string()).or_insert_with(|| json!([])).as_array_mut() {
-                l.push(v);
-            }
+            rules.insert(seq, rest.join(" "));
+        }
+        if only.is_some() && all.is_empty() && !js && kind != "as-path" {
+            return format!("% Can't find {kind}\n");
+        }
+        let mut o = String::new();
+        let mut j: Map<String, Value> = Map::new();
+        for ((named, _, name), (style, rules)) in all {
+            let _ = match (kind, named) {
+                ("as-path", _) => writeln!(o, "{plain} {name}"),
+                (_, false) => writeln!(o, "{plain} {} list {name}", if style == "standard" { style } else { "(expanded) access" }),
+                _ => writeln!(o, "Named {what} {style} list {name}"),
+            };
+            rules.values().for_each(|r| ok(writeln!(o, "    {r}")));
+            let rules = rules.iter().map(|(seq, r)| {
+                let (action, what) = r.split_once(' ').unwrap_or((r, ""));
+                json!({ "sequenceNumber": seq, "type": action, "regExp": what })
+            });
+            j.insert(name.into(), rules.collect());
         }
         if js { pretty(&j.into()) } else { o }
     }

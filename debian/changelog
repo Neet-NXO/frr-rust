@@ -1,3 +1,15 @@
+frr-rust (10.7.1-3-1) trixie; urgency=medium
+
+  * The show commands of all protocols have been compared with those of FRR
+    10.7.1. What was missing is there now, among it the attributes of advertised
+    routes (`advertised-routes detail`).
+  * Route maps for redistributed routes: tag, next hop, interface and blackhole
+    are compared with those of the route.
+  * install.sh lists the statements that retain defaults of FRR.
+  * See docs/releases/10.7.1-3.md for everything.
+
+ -- NXO <26018576+Neet-NXO@users.noreply.github.com>  Mon, 28 Dec 2026 11:15:00 +0000
+
 frr-rust (10.7.1-2-1) trixie; urgency=medium
 
   * OSPF, OSPFv3, IS-IS and OpenFabric no longer lose a packet that arrives at

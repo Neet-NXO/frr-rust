@@ -5,12 +5,12 @@ use super::*;
 use std::fmt::Write;
 
 /// An answer that can be given both ways.
-enum Answer {
+pub(super) enum Answer {
     Text(String),
     Json(Json),
 }
 
-fn on(b: bool) -> &'static str {
+pub(super) fn on(b: bool) -> &'static str {
     if b { "on" } else { "off" }
 }
 fn family(v6: bool) -> &'static str {
@@ -21,7 +21,7 @@ impl Server {
     /// `None`: not a command from here.
     pub(super) fn show_more(&mut self, w: &[&str]) -> Option<Result<String, CmdError>> {
         let (w, json) = match w {
-            [w @ .., "json"] => (w, true),
+            [w @ .., "json"] | [w @ .., "json", "brief"] => (w, true),
             w => (w, false),
         };
         Some(self.answer(w, json)?.map(|a| match a {
@@ -31,7 +31,7 @@ impl Server {
     }
 
     /// The VRFs that a command is about: that of the name, all, or the default one.
-    fn vrfs(&self, name: Option<&str>) -> Result<Vec<VrfInfo>, CmdError> {
+    pub(super) fn vrfs(&self, name: Option<&str>) -> Result<Vec<VrfInfo>, CmdError> {
         match name {
             Some("all") => Ok(self.sent_vrfs.values().cloned().collect()),
             n => {
@@ -50,21 +50,26 @@ impl Server {
         let v6 = rest.first() == Some(&"ipv6");
         Some(match rest[..] {
             ["interface", "description"] => self.show_descriptions(vrf, json),
+            ["interface", "brief"] => self.show_addresses(vrf, json),
             ["interface", "nexthop-group"] => Ok(self.show_interface_hops(None, json)),
             ["interface", n, "nexthop-group"] => Ok(self.show_interface_hops(Some(n), json)),
-            ["interface", ..] if vrf.is_some() => self.show_interfaces_in(vrf, &rest[1..], json),
-            ["ip" | "ipv6", "nht" | "import-check", ref r @ ..] if r.first() != Some(&"route-map") => self.show_nht(v6, vrf, r.first().copied(), json),
+            ["interface"] | ["interface", _] => self.show_interfaces(vrf, rest.get(1).copied(), json),
+            ["ip" | "ipv6", "nht" | "import-check", ref r @ ..] if r.first() != Some(&"route-map") => {
+                let only = r.iter().copied().find(|x| *x != "mrib");
+                self.show_nht(v6, vrf, only, r.contains(&"mrib"), json)
+            }
             ["ip" | "ipv6", "nht", "route-map"] => self.show_maps(v6, vrf, true, json),
             ["ip" | "ipv6", "protocol"] => self.show_maps(v6, vrf, false, json),
             ["router-id"] | ["ip" | "ipv6", "router-id"] => self.show_router_id(v6, vrf, json),
             ["ip" | "ipv6", "forwarding"] => Ok(self.show_forwarding(v6, json)),
             ["ip" | "ipv6", "neighbor"] | ["neighbor"] => self.show_neighbors((rest.len() == 2).then_some(v6), json),
-            ["vrf", "vni"] => Ok(self.show_vrf_vni(json)),
+            ["vrf", "vni"] => self.show_vrf_vni("all", json),
+            ["vrf", n, "vni"] => self.show_vrf_vni(n, json),
             ["zebra", "client", ..] => Ok(self.show_clients(rest.last() == Some(&"summary"), json)),
             ["zebra", "dplane", ..] => Ok(self.show_dplane(json)),
             ["zebra", "router", "table", "summary"] => Ok(self.show_tables(json)),
             ["zebra", "metaq"] => Ok(self.show_queue(json)),
-            ["nexthop-group", "rib", ref r @ ..] if !r.is_empty() || vrf.is_some() => self.show_groups_of(vrf, r, json),
+            ["nexthop-group", "rib", ref r @ ..] | ["nexthop-group", ref r @ ..] => self.show_groups_of(vrf, r, json),
             ["mpls", "table", l] => self.show_label(l, json),
             ["mpls", "status"] => {
                 let up = std::path::Path::new("/proc/sys/net/mpls").exists();
@@ -84,41 +89,6 @@ impl Server {
             }
             _ => return None,
         })
-    }
-
-    fn links_in(&self, vrf: Option<&str>) -> Result<Vec<&Link>, CmdError> {
-        // All of them unless asked, as interfaces have names of their own.
-        let v = self.vrfs(vrf.or(Some("all")))?;
-        Ok(self.net.links.values().filter(|l| v.iter().any(|v| v.id.0 == self.net.vrf_of(l))).collect())
-    }
-
-    fn show_descriptions(&self, vrf: Option<&str>, json: bool) -> Result<Answer, CmdError> {
-        let l = self.links_in(vrf)?;
-        let st = |b| if b { "up" } else { "down" };
-        if json {
-            return Ok(Answer::Json(Json::from_iter(l.iter().map(|l| (l.name.clone(), json!({ "status": st(l.up()), "protocol": st(l.usable()), "description": self.description(l) }))))));
-        }
-        let mut s = format!("{:<16}{:<8}{:<10}Description\n", "Interface", "Status", "Protocol");
-        l.iter().for_each(|l| {
-                let _ = writeln!(s, "{:<16}{:<8}{:<10}{}", l.name, st(l.up()), st(l.usable()), self.description(l));
-            });
-        Ok(Answer::Text(s))
-    }
-
-    /// The usual text for interfaces, for those in one VRF.
-    fn show_interfaces_in(&self, vrf: Option<&str>, w: &[&str], json: bool) -> Result<Answer, CmdError> {
-        let brief = w.first() == Some(&"brief");
-        let only = w.first().filter(|_| !brief);
-        let links: Vec<&str> = self.links_in(vrf)?.into_iter().map(|l| l.name.as_str()).filter(|n| only.is_none_or(|o| o == n)).collect();
-        if json {
-            return Ok(Answer::Json(Json::from_iter(links.iter().filter_map(|n| Some((n.to_string(), self.json_interface(self.net.by_name(n)?)))))));
-        }
-        if brief {
-            let t = self.show(&["interface", "brief"])?;
-            let keep = |(i, l): &(usize, &str)| *i == 0 || l.split_whitespace().next().is_some_and(|n| links.contains(&n));
-            return Ok(Answer::Text(t.lines().enumerate().filter(keep).map(|l| format!("{}\n", l.1)).collect()));
-        }
-        links.iter().map(|n| self.show(&["interface", n])).collect::<Result<String, _>>().map(Answer::Text)
     }
 
     fn show_interface_hops(&self, only: Option<&str>, json: bool) -> Answer {
@@ -146,29 +116,48 @@ impl Server {
         Answer::Text(s)
     }
 
-    fn show_nht(&self, v6: bool, vrf: Option<&str>, only: Option<&str>, json: bool) -> Result<Answer, CmdError> {
+    /// Addresses of static routes whose interface has to be found out, as if a client had asked.
+    fn static_hops(&self, vrf: &VrfInfo) -> BTreeSet<(IpAddr, u32)> {
+        let at = |r: &&StaticRoute| r.ifname.is_none() && !r.blackhole && r.nexthop_vrf.as_ref().unwrap_or(&r.vrf) == &vrf.name;
+        self.conf.statics.iter().filter(at).filter_map(|r| Some((r.gateway?, r.color))).collect()
+    }
+
+    fn show_nht(&self, v6: bool, vrf: Option<&str>, only: Option<&str>, mrib: bool, json: bool) -> Result<Answer, CmdError> {
         let only = only.map(|a| a.parse::<IpAddr>().map_err(|_| format!("invalid address '{a}'"))).transpose()?;
         let mut all = vec![];
         let mut s = String::new();
         for v in self.vrfs(vrf)? {
             let by_default = self.conf.resolves_via_default(&v.name, v6);
-            let mut hops: Vec<&NextHopStatus> = self.rib.all_tracked()
-                .filter(|h| h.vrf == v.id && h.addr.is_ipv6() == v6 && only.is_none_or(|o| o == h.addr)).collect();
-            hops.sort_by_key(|h| (h.addr, h.color));
+            // The one for multicast belongs to the default VRF.
+            let id = if mrib { VrfId::MULTICAST } else { v.id };
+            if mrib && v.id.0 != 0 {
+                continue;
+            }
+            let of_static = if mrib { BTreeSet::new() } else { self.static_hops(&v) };
+            let mut hops: BTreeMap<(IpAddr, u32), NextHopStatus> = self.rib.all_tracked().filter(|h| h.vrf == id).map(|h| ((h.addr, h.color), h.clone())).collect();
+            for k in &of_static {
+                hops.entry(*k).or_insert_with(|| self.rib.status(id.0, k.0, k.1));
+            }
+            hops.retain(|k, _| k.0.is_ipv6() == v6 && only.is_none_or(|o| o == k.0));
+            let hops: Vec<NextHopStatus> = hops.into_values().collect();
             let clients = |h: &NextHopStatus| -> Vec<(Proto, bool)> {
                 let c = self.clients.values().filter(|c| c.tracked.contains(&(h.vrf.0, h.addr, h.color)));
-                c.map(|c| (c.proto, h.reachable && !self.mapped_status(c.proto, h).reachable)).collect()
+                let c = c.map(|c| (c.proto, h.reachable && !self.mapped_status(c.proto, h).reachable));
+                c.chain(of_static.contains(&(h.addr, h.color)).then_some((Proto::Static, false))).collect()
             };
             if json {
-                let one = |h: &&NextHopStatus| {
+                let one = |h: &NextHopStatus| {
                     let by = h.prefix.and_then(|p| self.rib.best_proto(h.vrf.0, &p));
                     let via = h.nexthops.iter().map(|n| {
-                        let mut j = json!({ "interfaceName": self.net.name(n.ifindex), "interfaceIndex": n.ifindex, "active": true });
+                        let mut j = json!({
+                            "interfaceName": self.net.name(n.ifindex), "interfaceIndex": n.ifindex, "active": true, "fib": true,
+                            "directlyConnected": n.gateway.is_none(), "vrf": v.name.as_str(), "weight": n.weight as u32,
+                        });
                         n.gateway.iter().for_each(|g| j["ip"] = json!(g.to_string()));
                         j
                     }).collect::<Vec<_>>();
                     let who = clients(h).into_iter().map(|(p, f)| json!({ "protocol": p.name(), "filtered": f })).collect::<Vec<_>>();
-                    let mut j = json!({ "nhtConnected": h.connected, "clientList": who, "nexthops": via });
+                    let mut j = json!({ "nhtConnected": h.connected, "nhtResolveViaDefault": by_default, "clientList": who, "nexthops": via });
                     if let (true, Some(p), Some(b)) = (h.reachable, h.prefix, by) {
                         j["resolvedProtocol"] = json!(b.name());
                         j["prefix"] = json!(p.to_string());
@@ -179,11 +168,13 @@ impl Server {
                     let name = if h.color == 0 { h.addr.to_string() } else { format!("{} color {}", h.addr, h.color) };
                     (name, json!({ "resolutions": vec![j] }))
                 };
-                all.push((v.name.clone(), json!({ (if v6 { "ipv6" } else { "ipv4" }): Json::from_iter(hops.iter().map(one)) })));
+                let mut of = Json::from_iter(hops.iter().map(one));
+                of["resolveViaDefault"] = json!(by_default);
+                all.push((v.name.clone(), json!({ (if v6 { "ipv6" } else { "ipv4" }): of })));
                 continue;
             }
             let _ = writeln!(s, "VRF {}:\n Resolve via default: {}", v.name, on(by_default));
-            for h in hops {
+            for h in &hops {
                 let color = if h.color == 0 { String::new() } else { format!(" color {}", h.color) };
                 let _ = write!(s, "{}{color}{}\n ", h.addr, if h.connected { "(Connected)" } else { "" });
                 match h.prefix.filter(|_| h.reachable) {
@@ -192,8 +183,8 @@ impl Server {
                         let _ = writeln!(s, "resolved via {}, prefix {p}, metric {}", self.rib.best_proto(h.vrf.0, &p).map_or("policy", |b| b.name()), h.metric);
                         for n in &h.nexthops {
                             let _ = match n.gateway {
-                                Some(g) => writeln!(s, " via {g}, {}", self.net.name(n.ifindex)),
-                                None => writeln!(s, " is directly connected, {}", self.net.name(n.ifindex)),
+                                Some(g) => writeln!(s, " via {g}, {} (vrf {}), weight {}", self.net.name(n.ifindex), v.name, n.weight),
+                                None => writeln!(s, " is directly connected, {} (vrf {}), weight {}", self.net.name(n.ifindex), v.name, n.weight),
                             };
                         }
                     }
@@ -211,7 +202,7 @@ impl Server {
         for v in self.vrfs(vrf)? {
             let maps = all.get(&(v.name.clone(), v6)).into_iter().flatten().map(|(p, m)| (p.map_or("any", |p| p.name()), m));
             if json {
-                j.push((v.name.clone(), Json::from_iter(maps.map(|(p, m)| (p.to_string(), m.as_str())))));
+                j.push((v.name.clone(), json!({ "protocols": Json::from_iter(maps.map(|(p, m)| (p.to_string(), m.as_str()))) })));
                 continue;
             }
             let _ = writeln!(s, "VRF: {}\n{:<26}: route-map\n{}", v.name, "Protocol", "-".repeat(40));
@@ -219,7 +210,8 @@ impl Server {
                 let _ = writeln!(s, "{p:<26}: {m}{}", if self.routing.route_maps.contains_key(m) { "" } else { " (does not exist)" });
             });
         }
-        Ok(if json { Answer::Json(Json::from_iter(j)) } else { Answer::Text(s) })
+        let afi = if v6 { "ipv6" } else { "ipv4" };
+        Ok(if json { Answer::Json(json!({ "afi": afi, "vrfs": Json::from_iter(j) })) } else { Answer::Text(s) })
     }
 
     fn show_router_id(&self, v6: bool, vrf: Option<&str>, json: bool) -> Result<Answer, CmdError> {
@@ -263,10 +255,14 @@ impl Server {
         Ok(Answer::Text(s))
     }
 
-    fn show_vrf_vni(&self, json: bool) -> Answer {
+    fn show_vrf_vni(&self, only: &str, json: bool) -> Result<Answer, CmdError> {
+        let known = |n: &str| self.conf.l3vnis.iter().any(|v| v.0 == n) || self.sent_vrfs.values().any(|v| v.name == n);
+        if only != "all" && !known(only) {
+            return Err(format!("no VRF {only}").into());
+        }
         let mut s = format!("{:<37} {:<10} {:<20} {:<20} {:<5} Rmac\n", "VRF", "VNI", "VxLAN IF", "L3-SVI", "State");
         let mut all = vec![];
-        for (vrf, vni) in &self.conf.l3vnis {
+        for (vrf, vni) in self.conf.l3vnis.iter().filter(|v| only == "all" || v.0 == only) {
             let (vxlan, i) = self.vni(*vni).map_or(("None".into(), None), |(d, i)| (self.net.name(d), Some(i)));
             let svi = i.as_ref().filter(|i| i.svi != 0).map_or("None".into(), |i| self.net.name(i.svi));
             let state = if i.as_ref().is_some_and(|i| i.up) { "Up" } else { "Down" };
@@ -274,7 +270,7 @@ impl Server {
             let _ = writeln!(s, "{vrf:<37} {vni:<10} {vxlan:<20} {svi:<20} {state:<5} {mac}");
             all.push(json!({ "vrf": vrf.as_str(), "vni": *vni, "vxlanIntf": vxlan, "sviIntf": svi, "state": state, "routerMac": mac }));
         }
-        if json { Answer::Json(json!({ "vrfs": all })) } else { Answer::Text(s) }
+        Ok(if json { Answer::Json(json!({ "vrfs": all })) } else { Answer::Text(s) })
     }
 
     fn show_clients(&self, summary: bool, json: bool) -> Answer {
@@ -339,68 +335,79 @@ impl Server {
         if json { Answer::Json(json!({ "currentSize": n, "batchesInFlight": self.in_flight })) } else { Answer::Text(format!("Prefixes that wait for the kernel: {n}\nBatches on the way: {}\n", self.in_flight)) }
     }
 
-    /// `[singleton] [ip|ipv6] [kernel] [ID]`
+    /// `[singleton] [ip|ipv6] [kernel|PROTOCOL] [ID]`
     fn show_groups_of(&self, vrf: Option<&str>, w: &[&str], json: bool) -> Result<Answer, CmdError> {
-        let only = match vrf {
+        let vrf = match vrf {
             None | Some("all") => None,
             Some(v) => Some(self.vrfs(Some(v))?[0].id.0),
         };
-        let mut id = None;
-        let (mut single, mut kernel, mut fam) = (false, false, None);
+        let mut q = rib::Wanted { vrf, ..Default::default() };
+        let mut kernel = false;
         for x in w {
             match *x {
-                "singleton" => single = true,
+                "singleton" => q.single = true,
                 "kernel" => kernel = true,
                 "zebra" => {}
-                "ip" => fam = Some(false),
-                "ipv6" => fam = Some(true),
-                x => id = Some(x.parse::<u32>().map_err(|_| format!("unknown word '{x}'"))?),
+                // Not here, so there are none.
+                "sharp" => q.id = Some(0),
+                "ip" => q.v6 = Some(false),
+                "ipv6" => q.v6 = Some(true),
+                x => match ::filter::parse_proto(x) {
+                    Some(p) => q.proto = Some(p),
+                    None => q.id = Some(x.parse::<u32>().map_err(|_| format!("unknown word '{x}'"))?),
+                },
             }
         }
-        let mut s = String::new();
-        if kernel || single {
-            let mut v: Vec<(u32, u32, Option<IpAddr>)> = if kernel {
-                self.foreign_nh.values().filter(|n| n.group.is_empty()).map(|n| (n.id, n.nh.ifindex, n.nh.gateway)).collect()
-            } else {
-                self.rib.singles()
-            };
-            v.retain(|n| fam.is_none_or(|f| n.2.is_some_and(|g| g.is_ipv6() == f)) && id.is_none_or(|i| i == n.0));
-            v.retain(|n| only.is_none_or(|o| self.net.links.get(&n.1).is_some_and(|l| self.net.vrf_of(l) == o)));
-            v.sort();
+        if kernel {
+            return Ok(self.show_foreign_groups(&q, json));
+        }
+        let vrf_of = |i: u32| self.net.links.get(&i).map_or(0, |l| self.net.vrf_of(l));
+        let mut a = match self.rib.show_objects(&q, &|i| self.net.name(i), &vrf_of, json) {
+            Ok(t) => Answer::Text(t),
+            Err(j) => Answer::Json(j),
+        };
+        // Those that others have made are there too.
+        match (&mut a, self.show_foreign_groups(&q, json)) {
+            _ if q.proto.is_some() => {}
+            (Answer::Text(a), Answer::Text(b)) => a.push_str(&b),
+            (Answer::Json(Json::Object(a)), Answer::Json(Json::Object(b))) => a.extend(b),
+            _ => {}
+        }
+        Ok(a)
+    }
+
+    /// Next hops that somebody else has given to the kernel.
+    fn show_foreign_groups(&self, q: &rib::Wanted, json: bool) -> Answer {
+        let vrf_of = |i: u32| self.net.links.get(&i).map_or(0, |l| self.net.vrf_of(l));
+        let mut v: Vec<&KNexthop> = self.foreign_nh.values().filter(|n| {
+            !(q.single && !n.group.is_empty()) && q.id.is_none_or(|i| i == n.id) && q.vrf.is_none_or(|v| v == vrf_of(n.nh.ifindex))
+                && q.v6.is_none_or(|f| n.nh.gateway.is_some_and(|g| g.is_ipv6() == f))
+        }).collect();
+        v.sort_by_key(|n| n.id);
+        let (mut s, mut j) = (String::new(), vec![]);
+        for n in v {
+            let members: Vec<u32> = n.group.iter().map(|m| m.0).collect();
             if json {
-                return Ok(Answer::Json(Json::from_iter(v.iter().map(|(i, dev, gw)| {
-                    let mut j = json!({ "interfaceName": self.net.name(*dev), "type": if kernel { "kernel" } else { "zebra" } });
-                    gw.iter().for_each(|g| j["ip"] = json!(g.to_string()));
-                    (i.to_string(), j)
-                }))));
+                let mut one = json!({ "type": "kernel", "valid": true, "installed": true });
+                if members.is_empty() {
+                    one["vrf"] = json!(self.net.vrf_name(vrf_of(n.nh.ifindex)));
+                    one["interfaceName"] = json!(self.net.name(n.nh.ifindex));
+                    one["interfaceIndex"] = json!(n.nh.ifindex);
+                    n.nh.gateway.iter().for_each(|g| one["ip"] = json!(g.to_string()));
+                } else {
+                    one["depends"] = members.into_iter().collect();
+                }
+                j.push((n.id.to_string(), one));
+                continue;
             }
-            for (i, dev, gw) in v {
-                let _ = writeln!(s, "ID: {i} ({})\n     {} dev {}", if kernel { "kernel" } else { "zebra" }, gw.map_or("directly connected".into(), |g| format!("via {g}")), self.net.name(dev));
-            }
-            return Ok(Answer::Text(s));
+            let _ = writeln!(s, "ID: {} (kernel)", n.id);
+            let _ = if members.is_empty() {
+                writeln!(s, "       {}, {}", n.nh.gateway.map_or("is directly connected".into(), |g| format!("via {g}")), self.net.name(n.nh.ifindex))
+            } else {
+                writeln!(s, "     Depends:{}", members.iter().map(|i| format!(" ({i})")).collect::<String>())
+            };
         }
-        // Whole groups, in the usual form.
-        let name = |i: u32| self.net.name(i);
-        let of_vrf = only.map(|o| if o == 0 { "default".to_string() } else { self.net.name(o) });
-        if json {
-            let Json::Object(all) = self.rib.json_groups(&name) else { return Err("no groups".into()) };
-            let fits = |j: &Json| of_vrf.as_ref().is_none_or(|v| j["vrf"] == v.as_str());
-            return Ok(Answer::Json(Json::Object(all.into_iter().filter(|(i, j)| id.is_none_or(|id| *i == id.to_string()) && fits(j)).collect())));
-        }
-        let mut take = false;
-        for l in self.rib.show_groups(&name).lines() {
-            if let Some(head) = l.strip_prefix("ID: ") {
-                let f: Vec<&str> = head.split(' ').collect();
-                take = id.is_none_or(|i| f[0] == i.to_string()) && of_vrf.as_ref().is_none_or(|v| f.get(3) == Some(&v.as_str()));
-            }
-            if take {
-                let _ = writeln!(s, "{l}");
-            }
-        }
-        match id {
-            Some(i) if s.is_empty() => self.show_groups_of(vrf, &["singleton", &i.to_string()], json),
-            _ => Ok(Answer::Text(s)),
-        }
+        if json { Answer::Json(Json::from_iter(j)) } else { Answer::Text(s) }
     }
 
     fn show_label(&self, l: &str, json: bool) -> Result<Answer, CmdError> {
@@ -473,12 +480,27 @@ impl Server {
                     let mut hop = json!({ "active": up, "blackhole": r.blackhole, "bfdMonitored": r.bfd.is_some() });
                     r.gateway.iter().for_each(|g| hop["gateway"] = json!(g.to_string()));
                     r.ifname.iter().for_each(|i| hop["interface"] = json!(i.as_str()));
+                    let kind = match (r.gateway, &r.ifname) {
+                        _ if r.blackhole => "blackhole",
+                        (Some(IpAddr::V4(_)), None) => "ipv4-gateway",
+                        (Some(IpAddr::V6(_)), None) => "ipv6-gateway",
+                        (Some(IpAddr::V4(_)), _) => "ipv4-gateway-ifname",
+                        (Some(IpAddr::V6(_)), _) => "ipv6-gateway-ifname",
+                        _ => "ifname",
+                    };
+                    hop["type"] = json!(kind);
+                    if r.blackhole {
+                        hop["blackholeType"] = json!(if r.reject { "reject" } else { "blackhole" });
+                    }
+                    if !r.blackhole {
+                        hop["nexthopVrf"] = json!(r.nexthop_vrf.as_deref().unwrap_or(&r.vrf));
+                    }
                     if let Some(b) = bfd {
                         hop["bfdState"] = json!(b.to_string());
                     }
                     paths.push(json!({ "distance": r.distance, "tag": r.tag, "metric": r.metric, "tableId": r.table.unwrap_or(0), "nexthops": vec![hop] }));
                 }
-                routes.push(json!({ "prefix": dest, "vrf": n, "afi": if p.is_ipv6() { "ipv6" } else { "ipv4" }, "paths": paths }));
+                routes.push(json!({ "prefix": dest, "vrf": n, "afi": if p.is_ipv6() { "ipv6" } else { "ipv4" }, "safi": "unicast", "paths": paths }));
             }
             all.push((n.to_string(), json!({ "routes": routes })));
         }
@@ -487,14 +509,16 @@ impl Server {
 
     fn show_static_bfd(&self, json: bool) -> Answer {
         let mut s = String::from("Static routes that BFD watches:\n");
-        let mut all = vec![];
+        let mut all = [vec![], vec![]];
         for r in self.conf.statics.iter().filter(|r| r.bfd.is_some()) {
             let b = self.bfd_state(r);
             let state = b.map_or("no session".into(), |b| b.1.to_string());
             let peer = r.gateway.map_or(String::new(), |g| g.to_string());
             let _ = writeln!(s, "  {} vrf {} peer {peer} (status: {state}){}", r.prefix, r.vrf, if self.in_use(r) { "" } else { " route not in use" });
-            all.push(json!({ "prefix": r.prefix.to_string(), "vrf": r.vrf.as_str(), "peer": peer, "status": state, "installed": self.in_use(r) }));
+            all[r.prefix.is_ipv6() as usize].push(json!({ "prefix": r.prefix.to_string(), "vrf": r.vrf.as_str(), "peer": peer, "status": state, "installed": self.in_use(r) }));
         }
-        if json { Answer::Json(json!({ "path-list": all })) } else { Answer::Text(s) }
+        let [v4, v6] = all;
+        // Those for multicast are routes of PIM.
+        if json { Answer::Json(json!({ "path-list": { "ipv4-unicast": v4, "ipv6-unicast": v6 } })) } else { Answer::Text(s) }
     }
 }

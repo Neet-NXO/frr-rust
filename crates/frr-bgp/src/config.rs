@@ -717,6 +717,9 @@ pub struct Instance {
     pub use_imported: bool,
     pub ipv6_auto_ra: bool,
     pub no_rib: bool,
+    /// `router bgp AS view NAME`: a table of its own without a VRF. Its sessions run in the default
+    /// VRF, all its next hops count as reachable and its routes are not installed.
+    pub view: bool,
     pub show_hostname: bool,
     pub show_nh_hostname: bool,
     pub bmp: Vec<crate::bmp::Targets>,
@@ -792,6 +795,13 @@ impl Default for Traps {
     }
 }
 
+impl Instance {
+    /// The VRF that the sessions run in.
+    pub fn device(&self) -> Option<&String> {
+        self.vrf.as_ref().filter(|_| !self.view)
+    }
+}
+
 /// VRF or view of a `router bgp` line.
 fn scope(t: &[&str]) -> Option<String> {
     t.iter().position(|x| matches!(*x, "vrf" | "view")).and_then(|p| t.get(p + 1)).map(|v| v.to_string())
@@ -860,7 +870,7 @@ fn keeps_no(t: &[&str]) -> bool {
             | ["neighbor", _, "capability", "fqdn"]
             | ["neighbor", _, "capability", "link-local" | "dynamic" | "software-version", ..]
             | ["neighbor", _, "activate" | "shutdown"]
-            | ["neighbor", _, "send-community", ..]
+            | ["neighbor", _, "send-community", "extended", "rpki"]
             | ["neighbor", _, "flowspec-validation"]
             | ["neighbor", _, "enforce-first-as"]
             | ["neighbor", _, "capability", "extended-message"]
@@ -1050,6 +1060,44 @@ fn set_direction(list: &mut Vec<Node>, t: &[&str], neg: bool) -> Result<(), Stri
     };
     list.splice(at..at, now);
     Ok(())
+}
+
+/// Which communities `send-community` with the words `o` is about: standard, extended and
+/// large ones. Without a word it is the first alone, as in FRR.
+fn communities(o: &[&str]) -> Option<[bool; 3]> {
+    Some(match o {
+        [] | ["standard"] => [true, false, false],
+        ["extended"] => [false, true, false],
+        ["large"] => [false, false, true],
+        ["both"] => [true, true, false],
+        ["all"] => [true; 3],
+        _ => return None,
+    })
+}
+
+/// What becomes of these statements about a neighbour. For each kind of community only the
+/// last one counts, and they are written as FRR does it.
+fn set_communities(list: &mut Vec<Node>, neighbor: &str, kinds: [bool; 3], neg: bool) {
+    let about = |x: &Node| {
+        let y = toks(&x.line);
+        let (no, y) = if y[0] == "no" { (true, &y[1..]) } else { (false, &y[..]) };
+        match y {
+            ["neighbor", n, "send-community", o @ ..] if *n == neighbor => Some((no, communities(o)?)),
+            _ => None,
+        }
+    };
+    let mut off: [Option<bool>; 3] = [None; 3];
+    for (no, k) in list.iter().filter_map(about).chain([(neg, kinds)]) {
+        (0..3).filter(|i| k[*i]).for_each(|i| off[i] = Some(no));
+    }
+    let at = list.iter().position(|x| about(x).is_some()).unwrap_or(list.len());
+    list.retain(|x| about(x).is_none());
+    let line = |no: bool, kind: &str| Node { line: format!("{}neighbor {neighbor} send-community{kind}", if no { "no " } else { "" }), sub: vec![] };
+    let now: Vec<Node> = match off {
+        [Some(a), Some(b), Some(c)] if a == b && b == c => vec![line(a, " all")],
+        _ => off.iter().zip(["", " extended", " large"]).filter_map(|(no, k)| Some(line((*no)?, k))).collect(),
+    };
+    list.splice(at..at, now);
 }
 
 /// A statement of several parts, of which `no` can take away some: how many words are its key,
@@ -1277,6 +1325,17 @@ impl Tree {
         if router.is_some() && directions(&t).is_some() {
             return set_direction(self.at(path), &t, neg);
         }
+        if let (Some(_), ["neighbor", name, "send-community", o @ ..]) = (router, &t[..]) {
+            if let Some(kinds) = communities(o) {
+                let mut family = path.clone();
+                if depth == 1 {
+                    // Outside of an address family it is about this one.
+                    self.statement(&mut family, "address-family ipv4 unicast")?;
+                }
+                set_communities(self.at(&family), name, kinds, neg);
+                return Ok(());
+            }
+        }
         if let (true, Some(r), ["neighbor", name, "shutdown"] | ["neighbor", name, "capability", "dynamic" | "link-local" | "software-version", ..]) = (neg, router, &t[..]) {
             // To be kept only where something else than this statement could turn it on.
             let elsewhere = |x: &Node| match toks(&x.line)[..] {
@@ -1299,7 +1358,7 @@ impl Tree {
             let list = self.at(path);
             let norm = t.join(" ");
             if neg {
-                if keeps_no(&t) || profile && !list.iter().any(|x| x.line == norm) {
+                if keeps_no(&t) || profile {
                     let more = format!("{norm} ");
                     list.retain(|x| x.line != norm && x.line != format!("no {norm}") && (!x.line.starts_with(&more) || is_apart(&t, &toks(&x.line))));
                     list.push(Node { line: format!("no {norm}"), sub: vec![] });
@@ -1351,6 +1410,10 @@ impl Tree {
                     let y = toks(&x.line);
                     t[0] == "router" && y.starts_with(&t[..3.min(t.len())]) && scope(&y) == scope(&t)
                 };
+                let kind = |t: &[&str]| t.contains(&"view");
+                if list.iter().any(|x| instance(x) && kind(&toks(&x.line)) != kind(&t)) {
+                    return Err("there cannot be a VRF and a view of the same name".into());
+                }
                 if let (Some(x), true) = (list.iter_mut().find(|x| instance(x)), t.contains(&"as-notation")) {
                     x.line = norm.clone();
                 }
@@ -1392,11 +1455,6 @@ impl Tree {
             }
             let list = self.at(path);
             match at {
-                // The last of these wins, so it must stay in order.
-                Some(i) if t.get(2) == Some(&"send-community") => {
-                    list.remove(i);
-                    list.push(node);
-                }
                 Some(i) if !member => list[i] = joined(&list[i].line, &t).map_or(node, |line| Node { line, sub: vec![] }),
                 _ => list.push(node),
             }
@@ -1510,7 +1568,11 @@ impl Tree {
                     // An instance can have the same for itself.
                     let sub = common.iter().copied().chain(&n.sub).cloned().collect();
                     let n = Node { line: n.line.clone(), sub };
-                    c.instances.push(compile_instance(&n, asn, vrf, defaults, &mut warn)?);
+                    let mut i = compile_instance(&n, asn, vrf, defaults, &mut warn)?;
+                    if t.get(3) == Some(&"view") {
+                        as_view(&mut i).map_err(|m| e(&m))?;
+                    }
+                    c.instances.push(i);
                 }
                 ["debug", "bgp", ref w @ ..] => {
                     let w = w.join(" ");
@@ -2122,6 +2184,7 @@ fn default_instance(asn: u32, vrf: Option<String>) -> Instance {
         use_imported: false,
         ipv6_auto_ra: true,
         no_rib: false,
+        view: false,
         show_hostname: false,
         show_nh_hostname: false,
         bmp: vec![],
@@ -2198,6 +2261,15 @@ fn damp(v: &[&str]) -> Result<Damp, String> {
         suppress: n.get(2).copied().unwrap_or(2000),
         max: n.get(3).copied().unwrap_or(h * 4) * 60,
     })
+}
+
+/// What `router bgp AS view NAME` makes different.
+fn as_view(i: &mut Instance) -> Result<(), String> {
+    if i.srv6.sid.is_some() || i.af.iter().any(|a| a.vpn != VpnConf::default() || !a.redirect_import.is_empty()) {
+        return Err("a view takes no part in VPNs; use 'vrf' instead of 'view'".into());
+    }
+    (i.view, i.no_rib, i.import_check, i.suppress_fib_pending) = (true, true, false, false);
+    Ok(())
 }
 
 type NbrLines = BTreeMap<String, Vec<(Option<Family>, bool, Vec<String>)>>;
@@ -2894,16 +2966,9 @@ fn compile_nbr(p: &mut PeerConf, fam: Option<Family>, no: bool, t: &[&str]) -> R
                 ["soft-reconfiguration", "inbound"] => a.soft_reconfig = true,
                 ["send-community", "extended", "rpki"] => a.send_ecomm_rpki = on,
                 ["send-community", o @ ..] => {
-                    let k = o.first().copied().unwrap_or("all");
-                    if matches!(k, "all" | "both" | "standard") {
-                        a.no_send_comm = no;
-                    }
-                    if matches!(k, "all" | "both" | "extended") {
-                        a.no_send_ecomm = no;
-                    }
-                    if matches!(k, "all" | "large") {
-                        a.no_send_lcomm = no;
-                    }
+                    let Some(kinds) = communities(o) else { return Ok(false) };
+                    let off = [&mut a.no_send_comm, &mut a.no_send_ecomm, &mut a.no_send_lcomm];
+                    off.into_iter().zip(kinds).filter(|x| x.1).for_each(|x| *x.0 = no);
                 }
                 ["allowas-in", "route-map", m, o @ ..] => {
                     a.allowas_map = Some(m.to_string());
@@ -3221,6 +3286,12 @@ route-map B permit 10
             ("distance 5 10.0.0.0/8;no distance 5 10.0.0.0/8 L", ""),
             ("N attribute-unchanged;no N attribute-unchanged med", "N attribute-unchanged as-path next-hop"),
             ("N attribute-unchanged med;N attribute-unchanged next-hop;no N attribute-unchanged", ""),
+            // One state for each kind of community, however it was reached.
+            ("N send-community;N send-community both", "N send-community;N send-community extended"),
+            ("no N send-community all;N send-community", "N send-community;no N send-community extended;no N send-community large"),
+            ("no N send-community;no N send-community extended;no N send-community large", "no N send-community all"),
+            ("no N send-community both;N send-community standard;N send-community extended;N send-community large", "N send-community all"),
+            ("no N send-community;N send-community extended rpki;no N send-community extended", "no N send-community;N send-community extended rpki;no N send-community extended"),
             // For both directions or one.
             ("N capability orf prefix-list send;N capability orf prefix-list receive", "N capability orf prefix-list both"),
             ("N capability orf prefix-list both;no N capability orf prefix-list send", "N capability orf prefix-list receive"),
@@ -3233,6 +3304,16 @@ route-map B permit 10
             let n = |l: &str| l.replace("N ", "neighbor 10.0.0.1 ");
             assert_eq!(of(af, &n(l)), of(af, &n(want)), "{l}");
         }
+        // Outside of the address family this is about IPv4 unicast, and the later one counts.
+        assert_eq!(
+            of("", "address-family ipv4 unicast;neighbor 10.0.0.1 send-community large;exit-address-family;no neighbor 10.0.0.1 send-community all"),
+            of("", "address-family ipv4 unicast;no neighbor 10.0.0.1 send-community all"),
+        );
+        // What the profile turns on stays off after a `no`.
+        assert_eq!(
+            Tree::parse("frr defaults datacenter\nrouter bgp 1\n bgp deterministic-med\n no bgp deterministic-med").unwrap().to_text(),
+            "frr defaults datacenter\nrouter bgp 1\n no bgp deterministic-med\nexit\n!\n",
+        );
         // Here it does, or it is worth keeping.
         let kept = "router bgp 1\n bgp default shutdown\n neighbor 10.0.0.1 remote-as 2\n no neighbor 10.0.0.1 shutdown\nexit\n!\n";
         assert_eq!(Tree::parse(kept).unwrap().to_text(), kept);

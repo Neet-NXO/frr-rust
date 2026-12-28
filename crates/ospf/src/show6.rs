@@ -102,8 +102,8 @@ pub fn show(ms: &mut [Member], a: &[&str], now: Ms) -> Option<String> {
         match &a.words[..] {
             [] => general(e, &mut o, &mut j),
             ["interface", "traffic", r @ ..] => traffic(e, r.first().copied(), &mut o, &mut j),
-            ["interface", "prefix", r @ ..] => connected(e, None, r, &mut o, &mut j),
-            ["interface", n, "prefix", r @ ..] => connected(e, Some(n), r, &mut o, &mut j),
+            ["interface", "prefix", r @ ..] => connected(e, None, r, &mut o, &mut j)?,
+            ["interface", n, "prefix", r @ ..] => connected(e, Some(n), r, &mut o, &mut j)?,
             ["interface", r @ ..] => interfaces(e, r.first().copied(), &mut o, &mut j),
             ["neighbor", r @ ..] => neighbors(e, r, &mut o, &mut j),
             ["route", r @ ..] => routes(e, r, &mut o, &mut j)?,
@@ -165,7 +165,12 @@ fn general(e: &Engine, o: &mut String, j: &mut Map<String, Value>) {
     if e.stats.spf_runs > 0 {
         let ago = clock(e.now.saturating_sub(e.stats.spf_last));
         let us = e.stats.spf_us;
-        let _ = write!(o, "last executed {ago} ago\n Last SPF duration {} sec {} usec\n", us / 1_000_000, us % 1_000_000);
+        let why = match &e.stats.spf_why {
+            x if x.is_empty() => String::new(),
+            x => format!(", reason {x}"),
+        };
+        j.insert("spfLastExecutedReason".into(), json!(e.stats.spf_why));
+        let _ = write!(o, "last executed {ago} ago{why}\n Last SPF duration {} sec {} usec\n", us / 1_000_000, us % 1_000_000);
         j.insert("spfLastExecutedMsecs".into(), json!(ago));
         j.insert("spfLastDurationSecs".into(), json!(us / 1_000_000));
         j.insert("spfLastDurationMsecs".into(), json!(us % 1_000_000));
@@ -224,6 +229,14 @@ fn general(e: &Engine, o: &mut String, j: &mut Map<String, Value>) {
             v.insert("areaNoSummary".into(), json!(a.conf.no_summary));
         }
         v.insert("numberOfAreaScopedLsa".into(), json!(a.db.len()));
+        // By function code of the type.
+        let mut count = [0; 12];
+        for k in a.db.0.keys() {
+            if let Some(n) = count.get_mut(k.kind as usize & 0x1fff) {
+                *n += 1;
+            }
+        }
+        v.insert("lsaStatistics".into(), json!(count));
         v.insert("interfacesAttachedToArea".into(), json!(names));
         v.insert("spfHasRun".into(), json!(a.spf_runs > 0));
         if a.spf_runs > 0 {
@@ -446,6 +459,10 @@ fn neighbor(e: &Engine, i: IfId, f: &Iface, x: NbrId, n: &Nbr, o: &mut String, j
     let auth = n.options & v3::O_AT != 0;
     let _ = writeln!(o, "    Authentication header {}present", if auth { "" } else { "not " });
     v.insert("authStatus".into(), json!(if auth { "enabled" } else { "disabled" }));
+    if let Some(b) = e.bfd_info.get(&(f.ifindex, n.addr)).filter(|_| n.bfd) {
+        let _ = writeln!(o, "{}", b.text());
+        v.insert("peerBfdInfo".into(), b.json());
+    }
     if let Some(h) = &n.helper {
         let left = h.until.saturating_sub(e.now) / 1000;
         let _ = write!(
@@ -531,18 +548,62 @@ fn route_detail(d: &Detail, o: &mut String) -> Value {
     })
 }
 
+/// The id of the LSA that a route comes from; 0 for one that many lead to.
+fn lsa_of(e: &Engine, p: &Prefix, r: &Route) -> u32 {
+    let says = |(k, l): &(&LsaKey, &Lsa)| {
+        k.adv == r.adv
+            && match k.kind {
+                v3::INTER_PREFIX => parse_summary(true, k, l.body()).is_some_and(|x| x.0 == *p),
+                _ => parse_external(true, k, 0, l.body()).is_some_and(|x| x.prefix == *p),
+            }
+    };
+    let area = || e.areas.get(&r.area).map(|a| &a.db);
+    let found = match r.kind {
+        Kind::Intra | Kind::Discard => None,
+        Kind::Inter => area().and_then(|db| db.of(v3::INTER_PREFIX).find(says)),
+        _ => e.as_db.of(v3::EXTERNAL).find(says).or_else(|| e.areas.values().find_map(|a| a.db.of(v3::NSSA).find(says))),
+    };
+    found.map_or(0, |x| x.0.id)
+}
+
 fn describe_route(e: &Engine, p: &Prefix, r: &Route, o: &mut String) -> Value {
-    let hops = hops(e, &r.nhs);
+    describe(e, p, r, hops(e, &r.nhs), o)
+}
+
+fn describe(e: &Engine, p: &Prefix, r: &Route, hops: Vec<(String, String)>, o: &mut String) -> Value {
     let d = Detail {
         dest: p.to_string(), kind: "Network", since: e.now.saturating_sub(r.since.0), area: r.area, path: path(r.kind).1,
         origin: (match r.kind {
             Kind::Intra => "Intra-Prefix",
             Kind::Inter | Kind::Discard => "Inter-Prefix",
             _ => "AS-External",
-        }, 0, r.adv),
+        }, lsa_of(e, p, r), r.adv),
         options: 0, bits: 0, prefix_options: if p.len() == 128 { v3::P_LA } else { 0 }, cost: r.cost, cost2: r.cost2, type2: r.kind == Kind::E2, hops,
     };
     json!([route_detail(&d, o)])
+}
+
+/// `ADDRESS|PREFIX [match|longer] [detail]`: which of `all` are meant.
+fn named(a: &[&str], all: &[Prefix]) -> Option<Box<dyn Fn(&Prefix) -> bool>> {
+    let [x, r @ ..] = a else { return None };
+    let addr: Option<IpAddr> = x.parse().ok();
+    let want: Prefix = match addr {
+        Some(a) => Prefix::host(a),
+        None => x.parse().ok()?,
+    };
+    if !want.is_ipv6() {
+        return None;
+    }
+    Some(match r {
+        ["longer"] | ["longer", "detail"] => Box::new(move |p| want.contains(p.addr()) && p.len() >= want.len()),
+        ["match"] | ["match", "detail"] => Box::new(move |p| p.contains(want.addr()) && p.len() <= want.len()),
+        [] | ["detail"] if addr.is_some() => {
+            let best = all.iter().filter(|p| p.contains(want.addr())).max_by_key(|p| p.len()).copied();
+            Box::new(move |p| Some(*p) == best)
+        }
+        [] | ["detail"] => Box::new(move |p| *p == want),
+        _ => return None,
+    })
 }
 
 fn routes(e: &Engine, a: &[&str], o: &mut String, j: &mut Map<String, Value>) -> Option<()> {
@@ -571,22 +632,9 @@ fn routes(e: &Engine, a: &[&str], o: &mut String, j: &mut Map<String, Value>) ->
         ["inter-area", ..] => keep = Box::new(|_, r| r.kind == Kind::Inter),
         ["external-1", ..] => keep = Box::new(|_, r| r.kind == Kind::E1),
         ["external-2", ..] => keep = Box::new(|_, r| r.kind == Kind::E2),
-        [x, r @ ..] => {
-            let addr: Option<IpAddr> = x.parse().ok();
-            let want: Prefix = match addr {
-                Some(a) => Prefix::host(a),
-                None => x.parse().ok()?,
-            };
-            keep = match r {
-                ["longer", ..] => Box::new(move |p, _| want.contains(p.addr()) && p.len() >= want.len()),
-                ["match", ..] => Box::new(move |p, _| p.contains(want.addr()) && p.len() <= want.len()),
-                [] | ["detail"] if addr.is_some() => {
-                    let best = table.keys().filter(|p| p.contains(want.addr())).max_by_key(|p| p.len()).copied();
-                    Box::new(move |p, _| Some(*p) == best)
-                }
-                [] | ["detail"] => Box::new(move |p, _| *p == want),
-                _ => return None,
-            };
+        a => {
+            let these = named(a, &table.keys().copied().collect::<Vec<_>>())?;
+            keep = Box::new(move |p, _| these(p));
         }
     }
     let mut out = Map::new();
@@ -599,18 +647,24 @@ fn routes(e: &Engine, a: &[&str], o: &mut String, j: &mut Map<String, Value>) ->
 }
 
 /// `show ipv6 ospf6 interface prefix`: what our interfaces contribute.
-fn connected(e: &Engine, only: Option<&str>, a: &[&str], o: &mut String, j: &mut Map<String, Value>) {
+fn connected(e: &Engine, only: Option<&str>, a: &[&str], o: &mut String, j: &mut Map<String, Value>) -> Option<()> {
+    let all: Vec<_> = e.ifs.values().filter(|f| f.vlink.is_none() && only.is_none_or(|n| n == f.name)).flat_map(|f| f.prefixes.iter().map(move |p| (f, *p))).collect();
+    let keep: Box<dyn Fn(&Prefix) -> bool> = match a {
+        [] | ["detail"] => Box::new(|_| true),
+        a => named(a, &all.iter().map(|x| x.1).collect::<Vec<_>>())?,
+    };
+    // A single destination is always shown in full.
+    let detail = a.contains(&"detail") || matches!(a, [_]);
     let mut out = Map::new();
-    for f in e.ifs.values().filter(|f| f.vlink.is_none() && only.is_none_or(|n| n == f.name)) {
-        for p in &f.prefixes {
-            let mut r = crate::spf::discard();
-            (r.kind, r.area, r.cost, r.since) = (Kind::Intra, f.area, f.cost, crate::spf::Since(e.started));
-            let h = [("::1".to_string(), f.name.clone())];
-            let v = if a.contains(&"detail") { describe_route(e, p, &r, o) } else { route_line(e, &p.to_string(), &r, &h, o) };
-            out.insert(p.to_string(), v);
-        }
+    for (f, p) in all.iter().filter(|x| keep(&x.1)) {
+        let mut r = crate::spf::discard();
+        (r.kind, r.area, r.cost, r.since) = (Kind::Intra, f.area, f.cost, crate::spf::Since(e.started));
+        let h = vec![("::1".to_string(), f.name.clone())];
+        let v = if detail { describe(e, p, &r, h, o) } else { route_line(e, &p.to_string(), &r, &h, o) };
+        out.insert(p.to_string(), v);
     }
     j.insert("routes".into(), Value::Object(out));
+    Some(())
 }
 
 fn router_options(e: &Engine, area: u32, r: u32) -> (u32, u8) {
@@ -660,10 +714,10 @@ fn routers(e: &Engine, a: &[&str], o: &mut String) {
     }
 }
 
-const KINDS: [(&str, u16, &str); 9] = [
+const KINDS: [(&str, u16, &str); 10] = [
     ("router", v3::ROUTER, "Rtr"), ("network", v3::NETWORK, "Net"), ("inter-prefix", v3::INTER_PREFIX, "IAP"), ("inter-router", v3::INTER_ROUTER, "IAR"),
     ("as-external", v3::EXTERNAL, "ASE"), ("type-7", v3::NSSA, "Type7"), ("link", v3::LINK, "Lnk"), ("intra-prefix", v3::INTRA_PREFIX, "INP"),
-    ("grace", v3::GRACE, "GR"),
+    ("grace", v3::GRACE, "GR"), ("group-membership", 0x2006, "MGM"),
 ];
 
 fn database(e: &Engine, a: &[&str], js: bool, o: &mut String, j: &mut Map<String, Value>) -> Option<()> {
@@ -685,7 +739,8 @@ fn database(e: &Engine, a: &[&str], js: bool, o: &mut String, j: &mut Map<String
         match w[i] {
             "self-originated" => own = true,
             "adv-router" => {
-                i += 1;
+                // `adv-router * X` is the same.
+                i += 1 + (w.get(i + 1) == Some(&"*")) as usize;
                 adv = Some(addr(w.get(i)?)?);
             }
             "linkstate-id" => {
@@ -718,17 +773,18 @@ fn database(e: &Engine, a: &[&str], js: bool, o: &mut String, j: &mut Map<String
             }
             match how {
                 Some("detail") => l.push(detail(e, k, x, o)),
+                Some("internal") => l.push(internal(e, k, x, o)),
                 Some(_) => {
-                    let _ = writeln!(o, "{} Id:{} Adv:{}:", type_name(true, k.kind), ip4(k.id), ip4(k.adv));
-                    for c in x.data.chunks(16) {
-                        for w in c.chunks(4) {
-                            for b in w {
-                                let _ = write!(o, "{b:02x}");
-                            }
-                            o.push(' ');
-                        }
-                        o.push('\n');
+                    // With its age as it is now.
+                    let mut b = x.data.to_vec();
+                    b[..2].copy_from_slice(&x.age(e.now).to_be_bytes());
+                    let words: Vec<String> = b.chunks(4).map(|w| w.iter().map(|b| format!("{b:02x}")).collect()).collect();
+                    let _ = writeln!(o, "\n[{} Id:{} Adv:{}]:\n", type_name(true, k.kind), ip4(k.id), ip4(k.adv));
+                    for l in words.chunks(4) {
+                        let _ = writeln!(o, "\t{}", l.join(" "));
                     }
+                    o.push('\n');
+                    l.push(json!({"linkStateId": ip4(k.id).to_string(), "advertisingRouter": ip4(k.adv).to_string(), "header": words.concat()}));
                 }
                 None => {
                     let t = KINDS.iter().find(|t| t.1 == k.kind).map_or_else(|| format!("0x{:04x}", k.kind), |t| t.2.to_string());
@@ -787,6 +843,28 @@ fn payloads(k: &LsaKey, l: &Lsa) -> Vec<String> {
         }),
         _ => vec!["Unknown".into()],
     }
+}
+
+/// Its header, to how many neighbors it is still to be sent, and when it is due.
+fn internal(e: &Engine, k: &LsaKey, l: &Lsa, o: &mut String) -> Value {
+    let h = l.hdr();
+    let (id, adv, age) = (ip4(k.id).to_string(), ip4(k.adv).to_string(), l.age(e.now));
+    let waits = e.ifs.values().flat_map(|f| f.nbrs.values()).filter(|n| n.rxmt.keys().any(|x| x.1 == *k)).count();
+    let _ = write!(
+        o,
+        "\nAge: {age:>4} Type: {}\nLink State ID: {id}\nAdvertising Router: {adv}\nLS Sequence Number: 0x{:08x}\nCheckSum: 0x{:04x} Length: {}\n\
+         Self-originated: {}\nReTx Count: {waits}\n",
+        type_name(true, k.kind), h.seq(), h.cksum(), h.len(), if l.own { "yes" } else { "no" }
+    );
+    let mut j = json!({
+        "age": age, "type": type_name(true, k.kind), "linkStateId": id, "advertisingRouter": adv, "lsSequenceNumber": h.seq() as u32,
+        "checksum": h.cksum(), "length": h.len(), "selfOriginated": l.own, "reTxCount": waits,
+    });
+    let left = MAX_AGE.saturating_sub(age);
+    let _ = writeln!(o, "Expires in {left} s");
+    j["expiresInSecs"] = json!(left);
+    o.push('\n');
+    j
 }
 
 fn detail(e: &Engine, k: &LsaKey, l: &Lsa, o: &mut String) -> Value {
@@ -912,8 +990,12 @@ fn redistribute(e: &Engine, o: &mut String, j: &mut Map<String, Value>) {
         let c = code(*t);
         let fwd = x.fwd.map_or("::".into(), |a| a.to_string());
         let kind = 1 + x.type2 as u8;
-        let _ = writeln!(o, "{c} {:<32} {:<15} type-{kind} {:>5} {fwd}", p.to_string(), "0.0.0.0", x.metric);
-        routes.push(json!({"routeType": c.to_string(), "destination": p.to_string(), "id": "0.0.0.0", "metricType": kind, "metric": x.metric, "forwarding": fwd}));
+        // Of the LSA that has it: of the AS, else of an NSSA.
+        let id = ip4(e.ids.of(v3::EXTERNAL, 0, *p).or_else(|| e.areas.keys().find_map(|a| e.ids.of(v3::NSSA, *a, *p))).unwrap_or(0)).to_string();
+        let _ = writeln!(o, "{c} {:<32} {id:<15} type-{kind} {:>5} {fwd}", p.to_string(), x.metric);
+        routes.push(json!({
+            "routeType": c.to_string(), "destination": p.to_string(), "id": id, "metricType": kind, "metric": x.metric, "routeCost": x.metric, "forwarding": fwd,
+        }));
     }
     j.insert("redistributedRoutes".into(), json!(l));
     j.insert("totalRoutes".into(), json!(ext.len()));

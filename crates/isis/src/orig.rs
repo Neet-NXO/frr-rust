@@ -453,6 +453,7 @@ impl Engine {
             tag: a.map_or(0, |a| a.tag),
             proto: Some(proto),
             nexthop: nh.and_then(|n| n.gateway),
+            blackhole: nh.is_some_and(|n| n.blackhole),
             ifname: nh.and_then(|n| self.links.get(&n.ifindex)).map_or("", |l| l.name.as_str()),
             ..filter::Route::new(*p)
         };

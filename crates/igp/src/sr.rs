@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Blocks {
     want: Vec<(u32, u32)>,
     held: BTreeSet<(u32, u32)>,
+    /// First and last label of one that the RIB has refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused: Option<(u32, u32)>,
 }
 
 impl Blocks {
@@ -25,6 +28,7 @@ impl Blocks {
             return None;
         }
         self.want.clone_from(&want);
+        self.refused = None;
         Some((std::mem::take(&mut self.held), want))
     }
 
@@ -33,10 +37,19 @@ impl Blocks {
     pub fn answer(&mut self, start: u32, size: u32) -> Option<Result<(), (u32, u32)>> {
         let r = *self.want.iter().find(|r| r.0 == start)?;
         if size == 0 {
-            return Some(Err((start, start + r.1 - 1)));
+            self.refused = Some((start, start + r.1 - 1));
+            return self.refused.map(Err);
         }
         self.held.insert(r);
         Some(Ok(()))
+    }
+
+    /// Why there is no segment routing although it is configured.
+    pub fn problem(&self) -> String {
+        match self.refused {
+            Some((a, b)) => format!("Segment Routing is not active: labels {a} to {b} are in use by another protocol\n"),
+            None => "Segment Routing is not active: waiting for its labels\n".into(),
+        }
     }
 
     /// Everything that we have or wait for.

@@ -17,7 +17,7 @@ pub(super) use module_api::handover::{maybe_time, time, In, Out as Writer, Recor
 /// What a route or a message looks like depends on more than the configuration. To be
 /// raised with a change of the program that lets neighbours or the RIB get something else for
 /// the same routes: everything is then worked out again after an upgrade.
-const RULES: u32 = 1;
+const RULES: u32 = 2;
 /// Rows of a table in one record.
 const PART: usize = 1 << 16;
 /// How long to wait for the RIB, and for the sessions to stop.
@@ -1005,14 +1005,14 @@ impl Engine {
 
     fn sessions_adopted(&mut self, live: Vec<Live>, listeners: Vec<Listener>) {
         let there: Vec<Option<String>> = listeners.iter().map(|l| l.0.clone()).collect();
-        let default = there.contains(&None) && self.insts.iter().any(|x| x.conf.vrf.is_none() && x.vrf_ready);
+        let default = there.contains(&None) && self.insts.iter().any(|x| x.conf.device().is_none() && x.vrf_ready);
         let _ = self.ctl.send(Ctl::Listeners { all: listeners, default });
         for l in live {
             let _ = self.ctl.send(Ctl::Adopt(Box::new(l)));
         }
         for i in 0..self.insts.len() {
             let x = &self.insts[i];
-            if x.vrf_ready && !(if x.conf.vrf.is_none() { default } else { there.contains(&x.conf.vrf) }) {
+            if x.vrf_ready && !(if x.conf.device().is_none() { default } else { there.contains(&x.conf.vrf) }) {
                 self.listen(i);
             }
         }

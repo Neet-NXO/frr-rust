@@ -117,7 +117,7 @@ pub const V2: &[Command] = &[
     o("timers throttle spf (0-600000) (0-600000) (0-600000)", "Delay, first and longest hold time of the calculation, in milliseconds"),
     o("timers throttle lsa all (0-5000)", "Milliseconds between two versions of an LSA"),
     o("timers lsa min-arrival (0-5000)", "Milliseconds between two versions that are accepted"),
-    o("maximum-paths (1-64)", "Next hops for each route"),
+    o("maximum-paths (1-256)", "Next hops for each route"),
     o("max-metric router-lsa <administrative|on-startup (5-86400)|on-shutdown (5-100)>", "Do not attract traffic that passes through"),
     o("log-adjacency-changes [detail]", "Log changes of neighbors"),
     o("capability opaque", "Exchange opaque LSAs"),
@@ -157,7 +157,7 @@ pub const V2: &[Command] = &[
 pub const V3: &[Command] = &[
     x("show ipv6 ospf6 [vrf <NAME|all>] [json]", "State of the process and its areas"),
     x("show ipv6 ospf6 [vrf <NAME|all>] interface [IFNAME] [json]", "Interfaces"),
-    x("show ipv6 ospf6 [vrf <NAME|all>] interface [IFNAME] prefix [detail] [json]", "Prefixes of interfaces"),
+    x("show ipv6 ospf6 [vrf <NAME|all>] interface [IFNAME] prefix [X:X::X:X|X:X::X:X/M [match]] [detail] [json]", "Prefixes of interfaces"),
     x("show ipv6 ospf6 [vrf <NAME|all>] interface traffic [IFNAME] [json]", "Packets by type"),
     x("show ipv6 ospf6 [vrf <NAME|all>] neighbor [<detail|drchoice|A.B.C.D>] [json]", "Neighbors"),
     x(
@@ -166,8 +166,8 @@ pub const V3: &[Command] = &[
     ),
     x("show ipv6 ospf6 [vrf <NAME|all>] border-routers [<A.B.C.D|detail>]", "Ways to area and AS border routers"),
     x(
-        "show ipv6 ospf6 [vrf <NAME|all>] database [<router|network|inter-prefix|inter-router|as-external|type-7|link|intra-prefix|*>] \
-         [{self-originated|adv-router A.B.C.D|linkstate-id A.B.C.D|*|A.B.C.D}] [<detail|dump|internal>] [json]",
+        "show ipv6 ospf6 [vrf <NAME|all>] database [<router|network|inter-prefix|inter-router|as-external|type-7|link|intra-prefix|group-membership|*>] \
+         [{self-originated|adv-router [*] A.B.C.D|linkstate-id A.B.C.D|*|A.B.C.D}] [<detail|dump|internal>] [json]",
         "Link state database",
     ),
     x("show ipv6 ospf6 [vrf <NAME|all>] redistribute [json]", "External routes we announce"),
@@ -232,7 +232,7 @@ pub const V3: &[Command] = &[
     s("auto-cost reference-bandwidth (1-4294967)", "Bandwidth in Mbit/s that costs 1"),
     s("timers throttle spf (0-600000) (0-600000) (0-600000)", "Delay, first and longest hold time of the calculation, in milliseconds"),
     s("timers lsa min-arrival (0-600000)", "Milliseconds between two versions that are accepted"),
-    s("maximum-paths (1-64)", "Next hops for each route"),
+    s("maximum-paths (1-256)", "Next hops for each route"),
     s("write-multiplier (1-100)", "A detail of how FRR sends; no effect here"),
     s("stub-router administrative", "Do not attract traffic that passes through"),
     s("log-adjacency-changes [detail]", "Log changes of neighbors"),

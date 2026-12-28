@@ -1352,6 +1352,7 @@ impl Engine {
                 tag: first.tag as u32,
                 proto: Some(first.proto),
                 nexthop,
+                blackhole: first.blackhole,
                 ifname: name,
                 ..Route::new(*p)
             };

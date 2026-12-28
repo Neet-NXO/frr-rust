@@ -102,14 +102,14 @@ impl Engine {
             module_api::error!("OSPF: labels {a} to {b} are in use, no segment routing");
         } else if self.sr_on() {
             self.dirty = true;
-            self.schedule_routes();
+            self.schedule_routes("O");
         }
     }
 
     pub fn opaque_changed(&mut self, k: &DbKey) {
         let kind = k.1.id >> 24;
         if self.sr_on() && (matches!(kind, ROUTER_INFO | EXT_PREFIX) || kind == EXT_LINK && self.conf.ti_lfa.is_some()) {
-            self.schedule_routes();
+            self.schedule_routes("O");
         }
     }
 
@@ -368,6 +368,9 @@ pub fn show(e: &Engine, a: &[&str], js: bool) -> Option<String> {
     if !e.conf.sr.on {
         return Some("Segment Routing is disabled on this router\n".into());
     }
+    if !e.sr_on() && !js {
+        return Some(if e.conf.opaque { e.sr.blocks.problem() } else { "Segment Routing is not active: it needs `capability opaque`\n".into() });
+    }
     let me = [e.rid];
     let ids: Vec<u32> = match a {
         [] => me.iter().chain(e.sr.db.keys()).copied().collect(),
@@ -442,6 +445,11 @@ fn node(e: &Engine, r: u32, n: &SrNode, o: &mut String) -> Value {
             let s = &e.conf.sr.prefixes[&p];
             let label = e.in_label(s.index).filter(|_| s.no_php && !s.explicit_null);
             prefix(&p, s.index, label, vec![(label.map(|_| Labels::IMPLICIT_NULL), name(e.ifs[&i].ifindex), "0.0.0.0".into())]);
+        }
+        // Configured, but on no loopback interface of ours in OSPF, so nobody hears of them.
+        let ours = e.own_segments();
+        for (p, s) in e.conf.sr.prefixes.iter().filter(|(p, _)| ours.iter().all(|o| o.0 != **p)) {
+            prefix(p, s.index, None, vec![]);
         }
     }
     for s in &n.prefixes {

@@ -190,7 +190,7 @@ impl Engine {
         self.nbr_changed(i, n, old);
         if (old == NbrState::Full) != (s == NbrState::Full) && !helped {
             self.dirty = true;
-            self.schedule_spf();
+            self.schedule_spf("R*");
             if s < old {
                 self.use_backups(i, n);
             }

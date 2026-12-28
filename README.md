@@ -53,9 +53,9 @@ The extent of support differs between protocols. Refer to the README of the resp
 
 ### Version numbers
 
-A release has the version number of the FRR release that it is based on. Revisions based on the same version of FRR add a number after a hyphen. frr-rust 10.7.1-1 and 10.7.1-2 both correspond to FRR 10.7.1 in their functions and configuration syntax.
+A release has the version number of the FRR release that it is based on. Revisions based on the same version of FRR add a number after a hyphen. frr-rust 10.7.1-2 and 10.7.1-3 both correspond to FRR 10.7.1 in their functions and configuration syntax.
 
-The number does not denote a release of the FRRouting project. The packages are named `frr-rust`, and `show version` displays both numbers: `frr-rust 10.7.1-2 (feature reference: FRR 10.7.1)`.
+The number does not denote a release of the FRRouting project. The packages are named `frr-rust`, and `show version` displays both numbers: `frr-rust 10.7.1-3 (feature reference: FRR 10.7.1)`.
 
 ### Prebuilt packages
 
@@ -368,13 +368,13 @@ Clients can then connect with `ssh -s HOST netconf`. The user must be `root` or 
 
 ## Migrating from FRR
 
-1. Run `install.sh` with `--check`. It lists the statements that are not accepted, most of those that are accepted but have no effect, references to lists and route maps that are not defined, and options that are not taken over. It also reports the number of statements that are not read because the kernel lacks the required function. It does not change the system.
+1. Run `install.sh` with `--check`. It lists the statements that are not accepted, most of those that are accepted but have no effect, references to lists and route maps that are not defined, options that are not taken over, and the statements that have to be added to retain the behavior of FRR. It also reports the number of statements that are not read because the kernel lacks the required function. It does not change the system.
 
    ```sh
    curl -fsSL https://raw.githubusercontent.com/neet-nxo/frr-rust/main/install.sh | sudo sh -s -- --check
    ```
 
-2. Review the [changes in default behavior](docs/frr-differences.md#升级前请注意) (in Chinese). They do not cause error messages. In particular, Flowspec rules received from eBGP neighbors are validated by default.
+2. Review the [changes in default behavior](docs/frr-differences.md#升级前请注意) (in Chinese). They do not cause error messages. In particular, Flowspec rules received from eBGP neighbors are validated by default, and with `frr defaults datacenter` next hops are not resolved through the default route. [Differences in behavior](#differences-in-behavior) lists all defaults that differ and the statements that retain the behavior of FRR.
 3. Run `install.sh` without this option. After asking for confirmation, it saves FRR and its configuration in `/var/backups/frr-rust`, uninstalls FRR and installs frr-rust. If the new program does not start, FRR is restored. If the configuration contains statements that are not accepted, the script stops without changing the system. Change these statements, or use `--force` to continue without them.
 
 The configuration remains in `/etc/frr/frr.conf`. The file `/etc/frr/daemons` is no longer used, because protocol processes are started according to the configuration. Installations of FRR from distribution packages, from the FRR repositories and from source code are recognized. Later updates of the system do not reinstall FRR.
@@ -506,18 +506,54 @@ Where FRR deviates from the relevant RFC or from its own documentation, or fails
 | MSDP RPF check | Does not consider which neighbor advertised the route | Follows RFC 3618 |
 | Removing configuration | Removing a statement after its enclosing section can fail or recreate the section | Statements can be removed in any order |
 
-The following defaults and meanings also differ. They can change the behavior of an existing configuration without an error message:
+The following defaults and meanings also differ. They can change the behavior of an existing configuration without an error message. The configuration of FRR does not show these defaults, so `frr.conf` gives no indication of the difference. To retain the behavior of FRR, add the statement in the last column to the configuration. Before it replaces FRR and after the installation, `install.sh` lists those that concern the existing configuration. It does not add them.
 
-| Configuration | FRR 10.7.1 | frr-rust |
-|---|---|---|
-| Reference to a prefix list, access list, AS path list, community list or route map that does not exist | Several protocols permit all routes | No routes are permitted, with the exceptions stated in [Restart of the service](#restart-of-the-service) |
-| Flowspec rules from eBGP neighbors | Not validated | Validated, unless `no neighbor X flowspec-validation` is configured |
-| Number of equal-cost paths without `maximum-paths` | Up to 256 in the official packages | Up to 16 for BGP and 64 for OSPF |
-| SRv6 locator with `behavior usid` and a /48 prefix, without `block-len` and `node-len` | 24-bit block and 24-bit node | 32-bit block and 16-bit node. `block-len 24 node-len 24` retains the division of FRR |
-| `hostname` | Sets the name used by FRR | Also changes the host name of the system |
-| `show ip route` | Lists the routes added by the system or the administrator | Reports only their number. `show ip route kernel` lists them |
+| Configuration | FRR 10.7.1 | frr-rust | Statement that retains the behavior of FRR |
+|---|---|---|---|
+| Reference to a prefix list, access list, AS path list, community list or route map that does not exist | Several protocols permit all routes | No routes are permitted, with the exceptions stated in [Restart of the service](#restart-of-the-service) | Define the list or route map |
+| Flowspec rules from eBGP neighbors | Not validated | Validated | `no neighbor X flowspec-validation` |
+| Resolution of next hops through the default route with `frr defaults datacenter` | On, for VRFs that exist at the start | Off | `ip nht resolve-via-default` and `ipv6 nht resolve-via-default`, for each VRF |
+| Logging of OSPF and OSPFv3 adjacency changes with `frr defaults datacenter` | On | Off | `log-adjacency-changes` |
+| Number of equal-cost paths | Up to 256 in the official packages | Up to 16 for BGP and 64 for OSPF | `maximum-paths 256`; for BGP also `maximum-paths ibgp 256`, in each address family |
+| SRv6 locator with `behavior usid` and a /48 prefix, without `block-len` and `node-len` | 24-bit block and 24-bit node | 32-bit block and 16-bit node | `block-len 24 node-len 24` in the `prefix` statement |
+| Identifier of log messages, such as `[XXXXX-XXXXX]` | Shown | Not shown | `log unique-id` |
+| Learning RPs from Auto-RP in PIM | Off after the start | On | `no autorp discovery` in `router pim` |
+| /128 prefixes in IPv6 router advertisements | Advertised | Not advertised | `ipv6 nd prefix X/128` |
+| Interval between two versions of an IS-IS LSP | 30 seconds | 50 milliseconds after the first change, increasing to 5 seconds while changes continue | `lsp-gen-interval 30` |
+| Time in which BGP collects successive changes | At least 1 second | None when idle | `coalesce-time 1000` |
+| Time until a changed route map applies to kernel routes | 5 seconds | None | `zebra route-map delay-timer 5` |
+| Time for which unused nexthop groups remain in the kernel | 180 seconds | None | `zebra nexthop-group keep 180` |
+| Command line over telnet, ports 2601–2623 | On at 127.0.0.1 | Off | No statement; use the option `-P frr` of the program |
+| `hostname` | Sets the name used by FRR | Also changes the host name of the system | None |
+| `show ip route` | Lists the routes added by the system or the administrator | Reports only their number | None; `show ip route kernel` lists them |
 
 The complete list of differences and unsupported functions is maintained in [docs/frr-differences.md](docs/frr-differences.md) (in Chinese).
+
+### Defaults that the configuration does not show
+
+FRR does not write a setting to its configuration while it has its default value, and `show running-config` does not show it either. Only the `no` form appears once the setting is off. The following table lists settings that are on by default in FRR 10.7.1 without being shown. They are on by default in frr-rust as well and need no statement.
+
+| Scope | Settings that are on by default |
+|---|---|
+| BGP neighbors | `neighbor X capability fqdn`, `neighbor X enforce-first-as`; `capability extended-nexthop` for interface neighbors; helper mode of graceful restart |
+| BGP instances | `bgp default ipv4-unicast`, `bgp ebgp-requires-policy`, `bgp network import-check`, `bgp enforce-first-as`, `bgp reject-as-sets`, `bgp suppress-duplicates`, `bgp client-to-client reflection`, `bgp fast-external-failover`, `bgp graceful-restart notification`, `bgp hard-administrative-reset`, `bgp ipv6-auto-ra` |
+| BGP VPN and SRv6 | `bgp retain route-target all`, `srv6-only` |
+| BGP EVPN | `dup-addr-detection`, `use-es-l3nhg`; `advertise-pip` in VRF instances |
+| BGP monitoring | `bmp stats send-experimental`, `bgp snmp traps rfc4273`, `bgp snmp traps rfc4382` |
+| BGP with `frr defaults datacenter` | `bgp deterministic-med`, `bgp log-neighbor-changes`, `bgp default show-hostname`, `bgp default show-nexthop-hostname`, `bgp default dynamic-capability`, `bgp default software-version-capability`; `bgp ebgp-requires-policy` is off in this mode |
+| OSPF | `ip ospf capability opaque`, `graceful-restart helper strict-lsa-checking` |
+| IS-IS | `isis hello padding`, `isis three-way-handshake`, `isis topology ipv6-unicast`, `hostname dynamic`, `attached-bit send` |
+| RIP, RIPng and Babel | `ip rip split-horizon`, `ipv6 ripng split-horizon`; `babel split-horizon` on `babel wired` interfaces |
+| PIM, IPv4 and IPv6 | `ip pim bsm`, `ip pim unicast-bsm`, `ipv6 pim bsm`, `ipv6 pim unicast-bsm`, `send-v6-secondary` |
+| VRRP | `vrrp N preempt`, `vrrp N checksum-with-ipv4-pseudoheader` |
+| Routes and interfaces | `ip nht resolve-via-default` and `ipv6 nht resolve-via-default` (with `frr defaults traditional`), `zebra nexthop kernel enable`, `zebra nexthop resolve-via-backup`, `mpls fec nexthop-resolution`, `evpn accept-bgp-seq`, `ipv6 nd ra-fast-retrans`, `link-detect` |
+| FPM | `fpm use-next-hop-groups`, `fpm use-route-replace` |
+
+The table is based on the source code with which the daemons of FRR 10.7.1 write their configuration. In addition, both programs were run with the same configuration, and their state and packets were compared for BGP, OSPF, OSPFv3, IS-IS, RIP, RIPng, EIGRP, Babel, PIM, BFD, LDP, VRRP and IPv6 router advertisements. Timers and other numeric defaults are the same, apart from those listed in the previous section. Settings without an equivalent in frr-rust are not included, for example `service cputime-stats`, `log error-category`, and `proactive-arp` and `socket-per-interface` of OSPF.
+
+As in FRR, a configuration file with a `frr version` earlier than 9.1 retains the defaults of that version. See [changes in default behavior](docs/frr-differences.md#升级前请注意) (in Chinese).
+
+Unlike FRR, frr-rust keeps and displays defaults that are stated explicitly. For example, `bgp network import-check` is shown once it has been entered. The absence of a setting from the configuration does not mean that the function is off.
 
 ## Production testing
 

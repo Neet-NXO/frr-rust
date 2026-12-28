@@ -224,6 +224,7 @@ fn neighbor(v: &View, name: &str, o: &mut Out) {
             found = true;
             let h = &n.hello;
             let (up, hold, prio, id) = (v.ago(n.since), v.left(n.expires), h.dr_priority.unwrap_or(0), h.gen_id.unwrap_or(0));
+            let bfd = x.conf.bfd.as_ref().and_then(|_| v.e.io.bfd_info(x.link.ifindex, x.addr, *a));
             let options = [
                 ("Address List", "helloOptionAddressList", !h.addresses.is_empty()),
                 ("DR Priority", "helloOptionDrPriority", h.dr_priority.is_some()),
@@ -235,6 +236,7 @@ fn neighbor(v: &View, name: &str, o: &mut Out) {
             if let Some(j) = &mut o.json {
                 let mut r = obj(json!({"interface": x.link.name, "address": a, "upTime": up, "holdtime": hold, "drPriority": prio, "generationId": id}));
                 r.extend(options.iter().filter(|p| p.2).map(|p| (p.1.to_string(), true.into())));
+                r.extend(bfd.map(|b| ("peerBfdInfo".to_string(), b.json())));
                 j.entry(&x.link.name).or_insert_with(|| v.vif_json(x).into()).as_object_mut().expect("object").insert(a.to_string(), r.into());
                 continue;
             }
@@ -248,6 +250,9 @@ fn neighbor(v: &View, name: &str, o: &mut Out) {
             out!(o, "    Propagation Delay (msec)       : {p}");
             for (text, _, on) in options {
                 out!(o, "    Hello Option - {text:<15} : {}", yes(on));
+            }
+            if let Some(b) = bfd {
+                out!(o, "{}", b.text().trim_end());
             }
             out!(o, "");
         }

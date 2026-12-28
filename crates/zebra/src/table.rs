@@ -1,7 +1,7 @@
 //! Prefix tables for millions of routes.
 //!
 //! One hash table per prefix length, so the length is not stored and a key is
-//! just the significant part of the address: 8 bytes per IPv4 route and 12 per
+//! just the significant part of the address: 12 bytes per IPv4 route and 16 per
 //! IPv6 route up to /64, plus one byte of hash metadata. Longest prefix match
 //! probes the non-empty lengths from long to short; it is only needed for next
 //! hops, not for forwarding.
@@ -98,13 +98,16 @@ fn u128k(k: K128) -> u128 {
     u64k(K64([k.0[0], k.0[1]])) | (k.0[2] as u128) << 32 | k.0[3] as u128
 }
 
-/// Maps prefixes of both families to a `u32`.
+/// The value of a prefix, and a time that goes with it.
+type Slot = (u32, u32);
+
+/// Maps prefixes of both families to a `u32` and the time of the last change.
 pub struct PrefixTable {
-    v4: Vec<FastMap<u32, u32>>,
+    v4: Vec<FastMap<u32, Slot>>,
     /// Lengths 0 to 64.
-    v6: Vec<FastMap<K64, u32>>,
+    v6: Vec<FastMap<K64, Slot>>,
     /// Lengths 65 to 128.
-    v6l: Vec<FastMap<K128, u32>>,
+    v6l: Vec<FastMap<K128, Slot>>,
 }
 
 macro_rules! on_map {
@@ -126,7 +129,7 @@ macro_rules! on_map {
     };
 }
 
-fn shrink<K: Eq + Hash>(m: &mut FastMap<K, u32>) {
+fn shrink<K: Eq + Hash>(m: &mut FastMap<K, Slot>) {
     if m.capacity() > 1024 && m.len() < m.capacity() / 8 {
         m.shrink_to(m.len() * 2);
     }
@@ -159,21 +162,28 @@ impl PrefixTable {
     pub fn get(&self, p: &Prefix) -> Option<u32> {
         let l = p.len() as usize;
         match p.addr() {
-            IpAddr::V4(a) => self.v4[l].get(&u32::from(a)).copied(),
-            IpAddr::V6(a) if l <= 64 => self.v6[l].get(&k64(u128::from(a))).copied(),
-            IpAddr::V6(a) => self.v6l[l - 65].get(&k128(u128::from(a))).copied(),
-        }
+            IpAddr::V4(a) => self.v4[l].get(&u32::from(a)),
+            IpAddr::V6(a) if l <= 64 => self.v6[l].get(&k64(u128::from(a))),
+            IpAddr::V6(a) => self.v6l[l - 65].get(&k128(u128::from(a))),
+        }.map(|v| v.0)
     }
 
-    /// Change the value of `p`, where `None` stands for "not in the table".
+    /// Change the value of `p`, where `None` stands for "not in the table". The time stays.
     #[inline]
     pub fn update<R>(&mut self, p: &Prefix, f: impl FnOnce(&mut Option<u32>) -> R) -> R {
+        self.update_at(p, |v, _| f(v))
+    }
+
+    /// The same with the time.
+    #[inline]
+    pub fn update_at<R>(&mut self, p: &Prefix, f: impl FnOnce(&mut Option<u32>, &mut u32) -> R) -> R {
         on_map!(self, p, |m, k| match m.entry(k) {
             Entry::Occupied(mut e) => {
-                let mut v = Some(*e.get());
-                let r = f(&mut v);
+                let (v, mut t) = *e.get();
+                let mut v = Some(v);
+                let r = f(&mut v, &mut t);
                 match v {
-                    Some(v) => *e.get_mut() = v,
+                    Some(v) => *e.get_mut() = (v, t),
                     None => {
                         e.remove();
                         shrink(m);
@@ -182,10 +192,10 @@ impl PrefixTable {
                 r
             }
             Entry::Vacant(e) => {
-                let mut v = None;
-                let r = f(&mut v);
+                let (mut v, mut t) = (None, 0);
+                let r = f(&mut v, &mut t);
                 if let Some(v) = v {
-                    e.insert(v);
+                    e.insert((v, t));
                 }
                 r
             }
@@ -203,7 +213,7 @@ impl PrefixTable {
                         return None;
                     }
                     let k = mask4(a, l);
-                    m.get(&k).and_then(|v| f(Prefix::v4(k, l), *v))
+                    m.get(&k).and_then(|v| f(Prefix::v4(k, l), v.0))
                 })
             }
             IpAddr::V6(a) => {
@@ -217,7 +227,7 @@ impl PrefixTable {
                         let m = &self.v6l[l as usize - 65];
                         if m.is_empty() { None } else { m.get(&k128(k)) }
                     };
-                    v.and_then(|v| f(Prefix::v6(k, l), *v))
+                    v.and_then(|v| f(Prefix::v6(k, l), v.0))
                 })
             }
         }
@@ -225,25 +235,33 @@ impl PrefixTable {
 
     /// Visit everything, in no particular order.
     pub fn for_each_mut(&mut self, mut f: impl FnMut(Prefix, &mut u32)) {
+        self.for_each_mut_at(|p, v, _| f(p, v));
+    }
+    /// The same with the times.
+    pub fn for_each_mut_at(&mut self, mut f: impl FnMut(Prefix, &mut u32, &mut u32)) {
         for (l, m) in self.v4.iter_mut().enumerate() {
-            m.iter_mut().for_each(|(k, v)| f(Prefix::v4(*k, l as u8), v));
+            m.iter_mut().for_each(|(k, v)| f(Prefix::v4(*k, l as u8), &mut v.0, &mut v.1));
         }
         for (l, m) in self.v6.iter_mut().enumerate() {
-            m.iter_mut().for_each(|(k, v)| f(Prefix::v6(u64k(*k), l as u8), v));
+            m.iter_mut().for_each(|(k, v)| f(Prefix::v6(u64k(*k), l as u8), &mut v.0, &mut v.1));
         }
         for (l, m) in self.v6l.iter_mut().enumerate() {
-            m.iter_mut().for_each(|(k, v)| f(Prefix::v6(u128k(*k), l as u8 + 65), v));
+            m.iter_mut().for_each(|(k, v)| f(Prefix::v6(u128k(*k), l as u8 + 65), &mut v.0, &mut v.1));
         }
     }
     pub fn for_each(&self, mut f: impl FnMut(Prefix, u32)) {
+        self.for_each_at(|p, v, _| f(p, v));
+    }
+    /// The same with the times.
+    pub fn for_each_at(&self, mut f: impl FnMut(Prefix, u32, u32)) {
         for (l, m) in self.v4.iter().enumerate() {
-            m.iter().for_each(|(k, v)| f(Prefix::v4(*k, l as u8), *v));
+            m.iter().for_each(|(k, v)| f(Prefix::v4(*k, l as u8), v.0, v.1));
         }
         for (l, m) in self.v6.iter().enumerate() {
-            m.iter().for_each(|(k, v)| f(Prefix::v6(u64k(*k), l as u8), *v));
+            m.iter().for_each(|(k, v)| f(Prefix::v6(u64k(*k), l as u8), v.0, v.1));
         }
         for (l, m) in self.v6l.iter().enumerate() {
-            m.iter().for_each(|(k, v)| f(Prefix::v6(u128k(*k), l as u8 + 65), *v));
+            m.iter().for_each(|(k, v)| f(Prefix::v6(u128k(*k), l as u8 + 65), v.0, v.1));
         }
     }
 
@@ -275,10 +293,10 @@ impl PrefixTable {
 
     /// Bytes held by the hash tables.
     pub fn memory(&self) -> usize {
-        fn one<K>(m: &FastMap<K, u32>) -> usize {
+        fn one<K>(m: &FastMap<K, Slot>) -> usize {
             match m.capacity() {
                 0 => 0,
-                c => (c * 8 / 7).next_power_of_two() * (std::mem::size_of::<(K, u32)>() + 1),
+                c => (c * 8 / 7).next_power_of_two() * (std::mem::size_of::<(K, Slot)>() + 1),
             }
         }
         self.v4.iter().map(one).sum::<usize>() + self.v6.iter().map(one).sum::<usize>() + self.v6l.iter().map(one).sum::<usize>()
@@ -323,8 +341,8 @@ mod tests {
 
     #[test]
     fn entries_are_small() {
-        assert_eq!(std::mem::size_of::<(u32, u32)>(), 8);
-        assert_eq!(std::mem::size_of::<(K64, u32)>(), 12);
-        assert_eq!(std::mem::size_of::<(K128, u32)>(), 20);
+        assert_eq!(std::mem::size_of::<(u32, Slot)>(), 12);
+        assert_eq!(std::mem::size_of::<(K64, Slot)>(), 16);
+        assert_eq!(std::mem::size_of::<(K128, Slot)>(), 24);
     }
 }

@@ -389,10 +389,29 @@ impl Engine {
                 continue;
             }
             if js {
-                all.insert(p.name(), self.neighbor_json(p));
+                let mut v = self.neighbor_json(p);
+                if let (true, Some(m)) = (gr, v.as_object_mut()) {
+                    // Just what is about this.
+                    m.retain(|k, _| {
+                        matches!(k.as_str(), "neighborAddr" | "remoteAs" | "localAs" | "localAsReplaceAsDualAs" | "nbrInternalLink" | "nbrConfedExternalLink" | "nbrExternalLink")
+                            || matches!(k.as_str(), "localRole" | "remoteRole" | "bgpState" | "neighborCapabilities" | "gracefulRestartInfo")
+                            || k.starts_with("bgpTimerUp")
+                    });
+                    if let Some(c) = m.get_mut("neighborCapabilities").and_then(Value::as_object_mut) {
+                        c.retain(|k, _| matches!(k.as_str(), "gracefulRestart" | "gracefulRestartRemoteTimerSec" | "rBitReceived" | "nBitReceived" | "addressFamiliesByPeer") || k.starts_with("longLived"));
+                    }
+                }
+                all.insert(p.name(), v);
             } else if gr {
-                let _ = writeln!(o, "\nBGP neighbor on {}: {}, remote AS {}, local AS {}, {} link", p.name(), p.name(), self.asn(p.remote_as), self.asn(self.local_as(p)), kind(p));
-                let _ = writeln!(o, "  BGP state = {}\n", self.state_line(p));
+                if o.is_empty() {
+                    o += "\nCodes: GR - Graceful Restart, * -  Inheriting Global GR Config,\n       Restart - GR Mode-Restarting, Helper - GR Mode-Helper,\n       Disable - GR Mode-Disable.\n\n";
+                }
+                let _ = writeln!(o, "BGP neighbor is {}, remote AS {}, local AS {}, {} link", p.name(), self.asn(p.remote_as), self.asn(self.local_as(p)), kind(p));
+                let _ = writeln!(o, "  BGP state = {}\n  Neighbor GR capabilities:", self.state_line(p));
+                if let Some((a, b)) = Self::opens(p) {
+                    graceful_capability(&mut o, &a, &b);
+                }
+                let _ = writeln!(o, "  Graceful restart information:");
                 self.graceful(&mut o, p);
             } else {
                 self.neighbor_text(&mut o, p);
@@ -446,6 +465,14 @@ impl Engine {
         let (ours, remote) = self.gr_modes(p, theirs);
         let cap = theirs.and_then(|t| t.gr.as_ref());
         let bool = |b: bool| if b { "True" } else { "False" };
+        let yes = |b: bool| if b { "Yes" } else { "No" };
+        let fams = || p.sess.iter().flat_map(|s| &s.neg.families);
+        let names = |on: &dyn Fn(Family) -> bool| fams().filter(|f| on(**f)).map(|f| title(*f)).collect::<Vec<_>>().join(", ");
+        for (what, l) in [("send", names(&|_| !c.gr_no_eor)), ("received", names(&|f| p.count[f.table() as usize].eor))] {
+            if !l.is_empty() {
+                let _ = writeln!(o, "    End-of-RIB {what}: {l}");
+            }
+        }
         let _ = writeln!(o, "    Local GR Mode: {ours}\n    Remote GR Mode: {remote}\n");
         let _ = writeln!(o, "    R bit: {}\n    N bit: {}", bool(cap.is_some_and(|g| g.restarting)), bool(p.sess.as_ref().is_some_and(|s| s.neg.gr_notification)));
         let _ = writeln!(
@@ -456,14 +483,25 @@ impl Engine {
         if let Some(t) = p.gr_until {
             let _ = writeln!(o, "      Stale routes are removed in {} seconds", t.saturating_duration_since(Instant::now()).as_secs());
         }
-        for f in p.sess.iter().flat_map(|s| &s.neg.families) {
-            let Some(x) = cap.and_then(|g| g.families.iter().find(|x| x.0 == *f)) else { continue };
+        for f in fams() {
+            let kept = cap.and_then(|g| g.families.iter().find(|x| x.0 == *f)).is_some_and(|x| x.1);
             let _ = writeln!(
                 o,
-                "    {}:\n      F bit: {}\n      End-of-RIB sent: {}\n      End-of-RIB received: {}\n      Timers:\n        Configured Stale Path Time(sec): {}",
-                title(*f), bool(x.1), if c.gr_no_eor { "No" } else { "Yes" }, if p.count[f.table() as usize].eor { "Yes" } else { "No" }, c.gr_stale_time
+                "    {}:\n      F bit: {}\n      End-of-RIB sent: {}\n      End-of-RIB sent after update: {}\n      End-of-RIB received: {}\n      Timers:\n        Configured Stale Path Time(sec): {}\n        LLGR Stale Path Time(sec): {}",
+                title(*f), bool(kept), yes(!c.gr_no_eor), yes(!c.gr_no_eor), yes(p.count[f.table() as usize].eor), c.gr_stale_time, Self::llgr_wish(theirs, *f)
             );
         }
+    }
+
+    /// How long the neighbour wants its routes of this family to be kept beyond a restart.
+    fn llgr_wish(theirs: Option<&Open>, f: Family) -> u32 {
+        theirs.and_then(|t| t.llgr.iter().find(|x| x.0 == f)).map_or(0, |x| x.2)
+    }
+
+    /// The BFD session with a neighbour.
+    fn bfd_info(&self, p: &Peer) -> Option<bfd_api::SessionInfo> {
+        let (key, _) = p.bfd?;
+        Some(self.bfd_states.info(&key, &self.bfd_params(p.id, key.multihop)?))
     }
 
     fn neighbor_text(&self, o: &mut String, p: &Peer) {
@@ -513,7 +551,8 @@ impl Engine {
         if p.conf.delay_open > 0 {
             let _ = writeln!(o, "  Configured DelayOpenTime is {} seconds", p.conf.delay_open);
         }
-        let _ = writeln!(o, "  Configured tcp-mss is {}", p.conf.tcp_mss.unwrap_or(0));
+        let mss = p.sess.as_ref().map_or(0, |_| p.stats.mss.load(Relaxed));
+        let _ = writeln!(o, "  Configured tcp-mss is {}, synced tcp-mss is {mss}", p.conf.tcp_mss.unwrap_or(0));
         if p.conf.ext_opt_params {
             let _ = writeln!(o, "  Extended Optional Parameters Length is enabled");
         }
@@ -575,13 +614,8 @@ impl Engine {
         if p.conf.password.is_some() {
             let _ = writeln!(o, "Peer Authentication Enabled");
         }
-        if let Some((_, up)) = &p.bfd {
-            let (mult, rx, tx) = p.conf.bfd.as_ref().and_then(|b| b.timers).unwrap_or((3, 300, 300));
-            let _ = writeln!(
-                o,
-                "  BFD: Type: {}\n  Detect Multiplier: {}, Min Rx interval: {}, Min Tx interval: {}\n  Status: {}",
-                if self.hops(p) > 1 || p.kind == PeerKind::Ibgp { "multi hop" } else { "single hop" }, mult, rx, tx, if *up { "Up" } else { "Down" }
-            );
+        if let Some(b) = self.bfd_info(p) {
+            *o += &b.text();
         }
         o.push('\n');
     }
@@ -801,12 +835,23 @@ impl Engine {
         let fams = |on: &dyn Fn(Family) -> bool| -> Map<String, Value> {
             p.sess.iter().flat_map(|s| &s.neg.families).filter(|f| on(**f)).map(|f| (camel(*f).into(), true.into())).collect()
         };
-        put("gracefulRestartInfo", json!({
+        let mut info = json!({
             "endOfRibSend": fams(&|_| !c.gr_no_eor), "endOfRibRecv": fams(&|f| p.count[f.table() as usize].eor),
             "localGrMode": ours, "remoteGrMode": remote,
             "rBit": cap.is_some_and(|g| g.restarting), "nBit": p.sess.as_ref().is_some_and(|s| s.neg.gr_notification),
             "timers": { "configuredRestartTimer": c.gr_restart_time, "configuredLlgrStaleTime": c.llgr_stale_time, "receivedRestartTimer": cap.map_or(0, |g| g.time) },
-        }));
+        });
+        if let Some(t) = p.gr_until {
+            info["timers"]["restartTimerRemaining"] = t.saturating_duration_since(Instant::now()).as_secs().into();
+        }
+        for f in p.sess.iter().flat_map(|s| &s.neg.families) {
+            info[camel(*f)] = json!({
+                "fBit": cap.and_then(|g| g.families.iter().find(|x| x.0 == *f)).is_some_and(|x| x.1),
+                "endOfRibStatus": { "endOfRibSend": !c.gr_no_eor, "endOfRibSentAfterUpdate": !c.gr_no_eor, "endOfRibRecv": p.count[f.table() as usize].eor },
+                "timers": { "stalePathTimer": c.gr_stale_time, "llgrStaleTime": Self::llgr_wish(theirs, *f) },
+            });
+        }
+        put("gracefulRestartInfo", info);
         let mut st = json!({ "depthInq": 0, "depthOutq": p.sess.as_ref().map_or(0, |s| s.out.queued.load(Relaxed)) });
         for (_, n, k) in MESSAGES {
             st[format!("{n}Sent")] = p.stats.tx[k as usize].load(Relaxed).into();
@@ -855,16 +900,13 @@ impl Engine {
         put("connectRetryTimer", p.conf.connect_retry.into());
         if p.sess.is_some() {
             put("estimatedRttInMsecs", p.stats.rtt.load(Relaxed).into());
+            put("bgpTcpMssSynced", p.stats.mss.load(Relaxed).into());
         }
         if p.conf.password.is_some() {
             put("authenticationEnabled", 1.into());
         }
-        if let Some((_, up)) = &p.bfd {
-            let (mult, rx, tx) = p.conf.bfd.as_ref().and_then(|b| b.timers).unwrap_or((3, 300, 300));
-            put("peerBfdInfo", json!({
-                "type": if self.hops(p) > 1 { "multi hop" } else { "single hop" }, "detectMultiplier": mult,
-                "rxMinInterval": rx, "txMinInterval": tx, "status": if *up { "Up" } else { "Down" },
-            }));
+        if let Some(b) = self.bfd_info(p) {
+            put("peerBfdInfo", b.json());
         }
         let on = if p.sess.is_some() { "on" } else { "off" };
         put("readThread", on.into());
@@ -914,7 +956,8 @@ impl Engine {
             ("addpathTxBestpathPerAS", a.addpath_tx == AddPathTx::BestPerAs),
             ("routerAlwaysNextHop", a.nh_self || a.nh_self_force),
             ("unchangedAsPathPropogatedToNbr", a.as_unchanged),
-            ("unchangedNextHopPropogatedToNbr", a.nh_unchanged),
+            // EVPN routes always keep it.
+            ("unchangedNextHopPropogatedToNbr", a.nh_unchanged || f == Family::Evpn && !a.nh_self && !a.nh_self_force),
             ("unchangedMedPropogatedToNbr", a.med_unchanged),
         ] {
             if on {
@@ -1150,14 +1193,31 @@ fn capabilities(o: &mut String, a: &Open, b: &Open) {
         let t = |v: Option<String>, w: &str, on: &str| v.map_or(format!("not {w}"), |v| format!("{w} {on}{v}"));
         let _ = writeln!(o, "    {n}: {} {}", t(x, "advertised", ""), t(y, "received", ""));
     };
-    let host = |h: &Option<String>| h.as_ref().map(|h| format!("(name: {h},domain name: n/a)"));
-    two(o, "Hostname Capability", host(&a.hostname), host(&b.hostname));
+    let host = |x: &Open| x.hostname.as_ref().map(|h| format!("(name: {h},domain name: {})", domain(x)));
+    two(o, "Hostname Capability", host(a), host(b));
     let version = |v: &Option<(String, bool)>| v.as_ref().map(|v| format!("software version ({})", v.0));
     two(o, "Version Capability", version(&a.version), version(&b.version));
     two(o, "Link-Local Next Hop Capability", a.link_local.then(|| "link-local".into()), b.link_local.then(|| "link-local".into()));
-    line(o, "Graceful Restart Capability", a.gr.is_some(), b.gr.is_some());
+    graceful_capability(o, a, b);
+}
+
+/// The domain of a neighbour, next to its name.
+fn domain(x: &Open) -> &str {
+    if x.domainname.is_empty() { "n/a" } else { &x.domainname }
+}
+
+fn graceful_capability(o: &mut String, a: &Open, b: &Open) {
+    if let Some(t) = both(a.gr.is_some(), b.gr.is_some()) {
+        let _ = writeln!(o, "    Graceful Restart Capability: {t}");
+    }
     if let Some(g) = &b.gr {
-        let _ = writeln!(o, "      Remote Restart timer is {} seconds\n      Address families by peer:", g.time);
+        let _ = writeln!(o, "      Remote Restart timer is {} seconds", g.time);
+        for (on, text) in [(g.restarting, "Peer has restarted (R-bit is set)"), (g.notification, "Peer keeps routes after a NOTIFICATION (N-bit is set)")] {
+            if on {
+                let _ = writeln!(o, "      {text}");
+            }
+        }
+        let _ = writeln!(o, "      Address families by peer:");
         if g.families.is_empty() {
             let _ = writeln!(o, "        none");
         }
@@ -1213,12 +1273,19 @@ fn capabilities_json(a: &Open, b: &Open) -> Value {
                 j.insert(v.into(), n.into());
             }
         }
+        if limit(a).is_some() && limit(b).is_some() {
+            j.insert("advertisedAndReceived".into(), true.into());
+        }
         if !j.is_empty() {
             limits.insert(camel(f).into(), j.into());
         }
         if let Some(w) = word(a.families.contains(&f), b.families.contains(&f)) {
             fams.insert(camel(f).into(), json!({ w: true }));
         }
+    }
+    if !b.llgr.is_empty() {
+        let f: Map<String, Value> = b.llgr.iter().map(|f| (camel(f.0).into(), json!({ "preserved": f.1, "staleTime": f.2 }))).collect();
+        m.insert("longLivedGracefulRestartByPeer".into(), f.into());
     }
     m.insert("addPath".into(), add.into());
     m.insert("pathsLimit".into(), limits.into());
@@ -1228,7 +1295,7 @@ fn capabilities_json(a: &Open, b: &Open) -> Value {
     for (x, k, w) in [(a, "adv", "advertised"), (b, "rcv", "received")] {
         if let Some(n) = &x.hostname {
             h.insert(format!("{k}HostName"), n.as_str().into());
-            h.insert(format!("{k}DomainName"), "n/a".into());
+            h.insert(format!("{k}DomainName"), domain(x).into());
         }
         if let Some(n) = &x.version {
             v.insert(format!("{w}SoftwareVersion"), n.0.as_str().into());
@@ -1239,6 +1306,8 @@ fn capabilities_json(a: &Open, b: &Open) -> Value {
     m.insert("linkLocalNextHop".into(), json!({ "advertised": a.link_local, "received": b.link_local }));
     if let Some(g) = &b.gr {
         m.insert("gracefulRestartRemoteTimerSec".into(), g.time.into());
+        m.insert("rBitReceived".into(), g.restarting.into());
+        m.insert("nBitReceived".into(), g.notification.into());
         let f: Map<String, Value> = g.families.iter().map(|f| (camel(f.0).into(), if f.1 { json!({ "preserved": true }) } else { json!({}) })).collect();
         m.insert("addressFamiliesByPeer".into(), if f.is_empty() { "none".into() } else { f.into() });
     }

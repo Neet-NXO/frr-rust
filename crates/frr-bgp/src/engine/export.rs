@@ -360,6 +360,9 @@ impl Group {
         let map = |m: &String| self.p.pol.uses(m, &|m| matches!(m, Match::Rpki(_)));
         self.p.af.send_ecomm_rpki || self.p.af.rmap_out.as_ref().is_some_and(map)
     }
+    pub(super) fn unsuppresses(&self) -> bool {
+        self.p.af.unsuppress.is_some()
+    }
     pub(super) fn all_paths(&self) -> bool {
         self.p.addpath
     }
@@ -518,6 +521,9 @@ impl View<'_> {
                 self.ebgp_path(p, &mut a, None);
             }
             a.nexthop = self_nh(p.nh_len);
+            if p.nh_len == 32 {
+                a.edit_extra(|x| x.nh_ll = Some([0; 16]));
+            }
             if p.fam != fam {
                 a.label = labels::field(labels::explicit_null(fam));
             }

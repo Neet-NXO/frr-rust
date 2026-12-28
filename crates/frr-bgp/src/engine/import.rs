@@ -752,7 +752,7 @@ impl Engine {
     }
 
     pub fn vrps(&self, inst: usize) -> &crate::rpki::Vrps {
-        self.rpki.get(&self.insts[inst].conf.vrf).map_or(&NO_VRPS, |r| &r.vrps)
+        self.rpki.get(&self.insts[inst].conf.device().cloned()).map_or(&NO_VRPS, |r| &r.vrps)
     }
 
     /// Start with the configured servers and without data.
@@ -789,7 +789,7 @@ impl Engine {
             // Neighbours with `rpki strict` waited for this.
             let ids: Vec<PeerId> = self
                 .live_peers()
-                .filter(|p| p.conf.rpki_strict && p.sess.is_none() && self.insts[p.inst].conf.vrf == u.vrf)
+                .filter(|p| p.conf.rpki_strict && p.sess.is_none() && self.insts[p.inst].conf.device() == u.vrf.as_ref())
                 .map(|p| p.id)
                 .collect();
             for id in ids {
@@ -803,7 +803,12 @@ impl Engine {
 
     /// The data changed: apply policies that use it again.
     pub(super) fn revalidate(&mut self, vrf: &Option<String>) {
-        let Some(i) = self.insts.iter().position(|i| i.conf.vrf == *vrf) else { return };
+        for i in (0..self.insts.len()).filter(|i| self.insts[*i].conf.device() == vrf.as_ref()).collect::<Vec<_>>() {
+            self.revalidate_in(i);
+        }
+    }
+
+    fn revalidate_in(&mut self, i: usize) {
         let pol = self.conf.policies.clone();
         let uses = |m: &String| pol.uses(m, &|m| matches!(m, crate::policy::Match::Rpki(_)));
         for g in self.insts[i].tabs.iter_mut().flatten().flat_map(|t| t.groups.iter_mut()).filter(|g| g.uses_rpki()) {

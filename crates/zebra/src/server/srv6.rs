@@ -388,12 +388,67 @@ impl Server {
         Ok(())
     }
 
+    /// Who has a segment, and where it lies.
+    fn sid_shown(&self, sid: Ipv6Addr, s: &Sid) -> ShownSid {
+        let owners = self.own.sids.owners(&sid);
+        let action = self.own.sids.get(&sid).map(|a| a.1).or(self.srv6.sent_sids.get(&sid).map(|s| s.action));
+        let context = match action {
+            Some(SidAction::EndDt4(v) | SidAction::EndDt6(v) | SidAction::EndDt46(v)) => format!("VRF {}", self.net.vrf_name(v.0)),
+            Some(SidAction::EndX { gateway, ifindex }) => format!("{} {gateway}", self.net.name(ifindex)),
+            _ => self.net.name(s.dev),
+        };
+        ShownSid {
+            owners: if owners.is_empty() { vec!["static"] } else { owners.into_iter().map(Proto::name).collect() },
+            locator: self.locator_of(sid).map_or(String::new(), |l| l.name.clone()),
+            action, context,
+        }
+    }
+
+    /// `[locator NAME] sid [X:X::X:X]`
+    fn sids_wanted(&self, w: &[&str]) -> Result<Vec<(Ipv6Addr, Sid, bool, ShownSid)>, CmdError> {
+        let (locator, one) = match w {
+            ["locator", n, "sid", a @ ..] => (Some(*n), a),
+            [_, a @ ..] => (None, a),
+            [] => (None, &[][..]),
+        };
+        if let Some(n) = locator.filter(|n| !self.conf.locators.contains_key(*n)) {
+            return Err(format!("no locator {n}").into());
+        }
+        let one: Option<Ipv6Addr> = one.first().map(|a| a.parse().map_err(|_| CmdError::from("invalid address"))).transpose()?;
+        let all = self.srv6.installed.iter().map(|(a, (s, ok))| (*a, *s, *ok, self.sid_shown(*a, s)));
+        Ok(all.filter(|x| one.is_none_or(|o| o == x.0) && locator.is_none_or(|l| l == x.3.locator)).collect())
+    }
+
+    /// `locator [NAME [detail]]`: the ones that are asked for.
+    fn locators_wanted(&self, w: &[&str]) -> Result<Vec<(&String, &LocatorConf)>, CmdError> {
+        let one = w.get(1).copied();
+        let v: Vec<_> = self.conf.locators.iter().filter(|l| one.is_none_or(|o| o == l.0)).collect();
+        if let (Some(n), true) = (one, v.is_empty()) { Err(format!("no locator {n}").into()) } else { Ok(v) }
+    }
+
     pub(super) fn show_srv6(&self, w: &[&str]) -> Result<String, CmdError> {
         let mut s = String::new();
         match w {
-            ["locator", ..] if !w.contains(&"sid") => {
+            ["locator", _, "detail"] => {
+                for (n, c) in self.locators_wanted(w)? {
+                    let l = self.srv6.sent.get(n).cloned().or(c.locator(n));
+                    let _ = writeln!(s, "Name: {n}\nPrefix: {}\nStatus: {}", c.prefix.map_or("-".into(), |p| p.to_string()), if self.srv6.sent.contains_key(n) { "Up" } else { "Down" });
+                    if let Some(f) = &c.format {
+                        let _ = writeln!(s, "Format: {f}");
+                    }
+                    if let Some(l) = l {
+                        let _ = writeln!(s, "Block-Bit-Len: {}\nNode-Bit-Len: {}\nFunction-Bit-Len: {}", l.block_len, l.node_len, l.func_len);
+                        s += if l.usid { "Behavior: uSID\n" } else { "" };
+                        s += if l.psp { "Flavor: PSP\n" } else { "" };
+                    }
+                    let sids = self.sids_wanted(&["locator", n, "sid"])?;
+                    let _ = writeln!(s, "SIDs: {}", sids.len());
+                    sids.iter().for_each(|x| s += &format!("- {}, owner: {}\n", x.1.dst, x.3.owners.join(" ")));
+                }
+            }
+            ["locator"] | ["locator", _] => {
                 let _ = writeln!(s, "{:<20}{:<28}{:<8}{:<6}{:<6}{:<6}Status", "Name", "Prefix", "Type", "Block", "Node", "Func");
-                for (n, c) in &self.conf.locators {
+                for (n, c) in self.locators_wanted(w)? {
                     match self.srv6.sent.get(n) {
                         Some(l) => {
                             let kind = if l.usid { "uSID" } else { "SRv6" };
@@ -404,42 +459,74 @@ impl Server {
                 }
             }
             ["sid", ..] | ["locator", _, "sid", ..] => {
-                let _ = writeln!(s, "{:<40}{:<32}{:<16}Status", "SID", "Behavior", "Interface");
-                for (sid, ok) in self.srv6.installed.values() {
-                    let _ = writeln!(s, "{:<40}{:<32}{:<16}{}", sid.dst.to_string(), sid.action.to_string(), self.net.name(sid.dev), if *ok { "installed" } else { "failed" });
+                let _ = writeln!(s, "{:<40}{:<32}{:<32}{:<16}{:<16}Status", "SID", "Behavior", "Context", "Owner", "Locator");
+                for (_, sid, ok, x) in self.sids_wanted(w)? {
+                    let _ = writeln!(s, "{:<40}{:<32}{:<32}{:<16}{:<16}{}", sid.dst.to_string(), sid.action.to_string(), x.context, x.owners.join(" "), if x.locator.is_empty() { "-" } else { &x.locator },
+                        if ok { "installed" } else { "failed" });
                 }
             }
-            _ => return Err("expected: show segment-routing srv6 (locator | sid)".into()),
+            ["manager"] => {
+                let _ = writeln!(s, "Parameters:\n  Encapsulation:\n    Source Address:\n      Configured: {}", self.conf.srv6_source.unwrap_or(Ipv6Addr::UNSPECIFIED));
+            }
+            _ => return Err("expected: show segment-routing srv6 (locator [NAME [detail]] | [locator NAME] sid [X:X::X:X] | manager)".into()),
         }
         Ok(s)
     }
-}
 
-impl Server {
     pub(super) fn json_srv6(&self, w: &[&str]) -> Result<Json, CmdError> {
         Ok(match w {
             ["locator", ..] if !w.contains(&"sid") => {
-                let all = self.conf.locators.iter().map(|(n, c)| {
+                let all: Vec<Json> = self.locators_wanted(w)?.into_iter().map(|(n, c)| {
                     let mut j = json!({ "name": n.as_str(), "statusUp": self.srv6.sent.contains_key(n) });
                     if let Some(p) = c.prefix {
                         j["prefix"] = json!(p.to_string());
                     }
-                    if let Some(l) = self.srv6.sent.get(n) {
+                    if let Some(l) = self.srv6.sent.get(n).cloned().or(c.locator(n)) {
                         j["blockBitsLength"] = json!(l.block_len);
                         j["nodeBitsLength"] = json!(l.node_len);
                         j["functionBitsLength"] = json!(l.func_len);
+                        j["argumentBitsLength"] = json!(0);
                         j["usid"] = json!(l.usid);
+                        j["psp"] = json!(l.psp);
                     }
+                    if let Some(f) = &c.format {
+                        j["format"] = json!(f);
+                    }
+                    let sids = self.sids_wanted(&["locator", n, "sid"]).unwrap_or_default();
+                    j["sids"] = sids.iter().map(|x| json!({ "sid": x.1.dst.to_string(), "clients": x.3.owners })).collect();
                     j
-                }).collect::<Vec<_>>();
-                json!({ "locators": all })
+                }).collect();
+                if w.len() > 1 { all.into_iter().next().unwrap_or(json!({})) } else { json!({ "locators": all }) }
             }
-            ["sid", ..] | ["locator", _, "sid", ..] => Json::from_iter(self.srv6.installed.values().map(|(sid, ok)| {
-                (sid.dst.to_string(), json!({ "behavior": sid.action.to_string(), "interface": self.net.name(sid.dev), "installed": *ok }))
+            ["sid", ..] | ["locator", _, "sid", ..] => Json::from_iter(self.sids_wanted(w)?.into_iter().map(|(a, sid, ok, x)| {
+                let mut c = json!({});
+                match x.action {
+                    Some(SidAction::EndDt4(v) | SidAction::EndDt6(v) | SidAction::EndDt46(v)) => {
+                        c = json!({ "vrfId": v.0, "vrfName": self.net.vrf_name(v.0) });
+                        if let Some(l) = self.net.links.get(&v.0).filter(|l| l.is_vrf()) {
+                            c["table"] = json!(l.table);
+                        }
+                    }
+                    Some(SidAction::EndX { gateway, ifindex }) => c = json!({ "interfaceIndex": ifindex, "interfaceName": self.net.name(ifindex), "nexthopIpv6Address": gateway.to_string() }),
+                    _ => {}
+                }
+                (sid.dst.to_string(), json!({
+                    "sid": a.to_string(), "behavior": sid.action.to_string(), "context": c, "locator": x.locator, "interface": self.net.name(sid.dev), "installed": ok,
+                    "clients": x.owners.iter().map(|o| json!({ "protocol": o })).collect::<Vec<_>>(),
+                }))
             })),
-            _ => return Err("expected: show segment-routing srv6 (locator | sid) json".into()),
+            ["manager"] => json!({ "parameters": { "encapsulation": { "sourceAddress": { "configured": self.conf.srv6_source.unwrap_or(Ipv6Addr::UNSPECIFIED).to_string() } } } }),
+            _ => return Err("expected: show segment-routing srv6 (locator [NAME] | [locator NAME] sid [X:X::X:X] | manager) json".into()),
         })
     }
+}
+
+struct ShownSid {
+    owners: Vec<&'static str>,
+    locator: String,
+    /// `None`: not wanted any more.
+    action: Option<SidAction>,
+    context: String,
 }
 
 fn delete_sid_route(ctl: &mut NlSock, p: Prefix) {

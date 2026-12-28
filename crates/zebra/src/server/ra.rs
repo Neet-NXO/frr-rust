@@ -52,9 +52,31 @@ pub(super) struct Ra {
     ports: Vec<Port>,
     sent: Vec<Advert>,
     pub routers: BTreeMap<(u32, Ipv6Addr), Option<Mac>>,
+    counts: Counts,
+}
+
+/// By interface; the thread counts.
+type Counts = Arc<std::sync::Mutex<HashMap<u32, Count>>>;
+
+fn locked(c: &Counts) -> std::sync::MutexGuard<'_, HashMap<u32, Count>> {
+    c.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Packets since we have advertised on an interface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Count {
+    pub sent: u32,
+    pub received: u32,
+    pub solicited: u32,
 }
 
 impl Ra {
+    /// How often advertisements are sent on this interface, and the packets so far.
+    pub fn on(&self, ifindex: u32) -> Option<(Duration, Count)> {
+        let a = self.sent.iter().find(|a| a.ifindex == ifindex)?;
+        Some((a.interval, locked(&self.counts).get(&ifindex).copied().unwrap_or_default()))
+    }
     pub fn is_running(&self) -> bool {
         self.thread.is_some()
     }
@@ -193,9 +215,10 @@ impl Server {
         let (w, h) = (waker.clone(), self.handle.clone());
         let start = self.opt.on_thread_start.clone();
         let ports = std::mem::take(&mut self.ra.ports);
+        let counts = self.ra.counts.clone();
         self.ra.thread = Some(std::thread::Builder::new().name("ipv6-ra".into()).spawn(move || {
             (start.0)();
-            run(ports, rx, w, |r| h.send(Cmd::Router(r)).is_ok())
+            run(ports, rx, w, &counts, |r| h.send(Cmd::Router(r)).is_ok())
         })?);
         self.ra.tx = Some((tx, waker));
         Ok(())
@@ -306,18 +329,20 @@ fn open(a: &Advert) -> io::Result<Sock> {
 }
 
 impl Port {
-    fn send(&mut self, packet: &[u8]) {
+    /// Whether it has left.
+    fn send(&mut self, packet: &[u8]) -> bool {
         let t = now();
         let to = SocketAddrV6::new(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1), 0, 0, self.a.ifindex);
         if self.sock.send(packet, to.into(), SendOpt::default()).is_err() {
             // The address may still be tentative.
             self.next = t + INITIAL_DELAY;
-            return;
+            return false;
         }
         self.count = self.count.saturating_add(1);
         self.last = Some(t);
         let fast = self.a.fast && self.count < INITIAL && self.a.interval > INITIAL_DELAY;
         self.next = t + if fast { INITIAL_DELAY } else { self.a.interval };
+        true
     }
 
     /// Our advertisement with a router lifetime of zero.
@@ -337,11 +362,14 @@ impl Port {
         Some((m.ttl == Some(255) && m.len >= 8 && buf[1] == 0).then_some((from, m.len)))
     }
 
-    fn read(&mut self, buf: &mut [u8], found: &mut Vec<Heard>) {
+    /// The numbers of solicitations and advertisements.
+    fn read(&mut self, buf: &mut [u8], found: &mut Vec<Heard>) -> (u32, u32) {
+        let (mut solicited, mut received) = (0, 0);
         while let Some(p) = self.receive(buf) {
             let Some((from, n)) = p else { continue };
             let t = now();
             if buf[0] == 133 {
+                solicited += 1;
                 // Not more often than each second, whoever asks.
                 self.next = self.next.min(self.last.map_or(t, |l| t.max(l + INITIAL_DELAY)));
                 continue;
@@ -349,6 +377,7 @@ impl Port {
             if buf[0] != 134 || n < 16 || from.segments()[0] & 0xffc0 != 0xfe80 {
                 continue;
             }
+            received += 1;
             let lifetime = u16::from_be_bytes([buf[6], buf[7]]);
             let mac = parse_mac_option(&buf[16..n]);
             let old = self.routers.get(&from);
@@ -363,6 +392,7 @@ impl Port {
             }
             self.routers.insert(from, (mac, (lifetime != 0).then(|| t + Duration::from_secs(lifetime as u64))));
         }
+        (solicited, received)
     }
 }
 
@@ -378,7 +408,7 @@ fn parse_mac_option(mut o: &[u8]) -> Option<Mac> {
 }
 
 /// Until told to stop, or `found` returns false.
-fn run(mut ports: Vec<Port>, rx: Receiver<Order>, waker: Arc<Wake>, found: impl Fn(Heard) -> bool) -> Vec<Port> {
+fn run(mut ports: Vec<Port>, rx: Receiver<Order>, waker: Arc<Wake>, counts: &Counts, found: impl Fn(Heard) -> bool) -> Vec<Port> {
     let mut buf = vec![0u8; 2048];
     loop {
         let mut fds = vec![sys::watch(&*waker, false)];
@@ -391,7 +421,10 @@ fn run(mut ports: Vec<Port>, rx: Receiver<Order>, waker: Arc<Wake>, found: impl 
         let mut news = vec![];
         for (p, f) in ports.iter_mut().zip(&fds[1..]) {
             if f.revents != 0 {
-                p.read(&mut buf, &mut news);
+                let (solicited, received) = p.read(&mut buf, &mut news);
+                let mut c = locked(counts);
+                let c = c.entry(p.a.ifindex).or_default();
+                (c.solicited, c.received) = (c.solicited.saturating_add(solicited), c.received.saturating_add(received));
             }
         }
         if fds[0].revents != 0 {
@@ -403,6 +436,7 @@ fn run(mut ports: Vec<Port>, rx: Receiver<Order>, waker: Arc<Wake>, found: impl 
                     let (keep, drop): (Vec<Port>, Vec<Port>) = ports.into_iter().partition(|p| v.iter().any(|a| (a.ifindex, &a.name) == (p.a.ifindex, &p.a.name)));
                     drop.into_iter().for_each(|mut p| p.send_last());
                     ports = keep;
+                    locked(counts).retain(|i, _| ports.iter().any(|p| p.a.ifindex == *i));
                     for a in v {
                         if let Some(p) = ports.iter_mut().find(|p| p.a.ifindex == a.ifindex) {
                             if p.a != a {
@@ -432,7 +466,11 @@ fn run(mut ports: Vec<Port>, rx: Receiver<Order>, waker: Arc<Wake>, found: impl 
         for p in &mut ports {
             if p.next <= t {
                 let packet = p.a.packet.clone();
-                p.send(&packet);
+                if p.send(&packet) {
+                    let mut c = locked(counts);
+                    let c = c.entry(p.a.ifindex).or_default();
+                    c.sent = c.sent.saturating_add(1);
+                }
             }
             let i = p.a.ifindex;
             p.routers.retain(|a, r| {
@@ -456,6 +494,8 @@ fn run(mut ports: Vec<Port>, rx: Receiver<Order>, waker: Arc<Wake>, found: impl 
 struct RaRecord {
     sent: Vec<Advert>,
     routers: BTreeMap<(u32, Ipv6Addr), Option<Mac>>,
+    #[serde(default)]
+    counts: HashMap<u32, Count>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -479,7 +519,7 @@ struct RouterRecord {
 
 impl Ra {
     pub fn export(&self, out: &mut Out) -> io::Result<()> {
-        out.put("router advertisements", &RaRecord { sent: self.sent.clone(), routers: self.routers.clone() })?;
+        out.put("router advertisements", &RaRecord { sent: self.sent.clone(), routers: self.routers.clone(), counts: locked(&self.counts).clone() })?;
         self.ports.iter().try_for_each(|p| {
             let routers = p.routers.iter().map(|(addr, (mac, until))| RouterRecord { addr: *addr, mac: *mac, until: *until }).collect();
             let r = PortRecord { advert: p.a.clone(), count: p.count, next: p.next, last: p.last, routers };
@@ -492,6 +532,7 @@ impl Ra {
             "router advertisements" => {
                 let r: RaRecord = r.get()?;
                 (self.sent, self.routers) = (r.sent, r.routers);
+                *locked(&self.counts) = r.counts;
             }
             "advertising port" => {
                 let p: PortRecord = r.get()?;

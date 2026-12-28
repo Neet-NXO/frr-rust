@@ -30,6 +30,8 @@ pub struct Cursor {
     pub(super) paths: usize,
     /// Route distinguisher of the last route.
     pub(super) rd: Option<[u8; 8]>,
+    /// `shown` before the first one with it.
+    pub(super) rd_from: usize,
     /// Nothing was shown yet (with this distinguisher).
     pub(super) first: bool,
     /// Which of several tables this is about; `true`: not begun yet.
@@ -134,21 +136,27 @@ impl Engine {
         // `json`, `json detail` or `json brief`
         let mut js = false;
         self.up = None;
+        self.brief = false;
         if let [.., "json", "brief", s @ ("established" | "failed")] = t[..] {
             self.up = Some(s == "established");
             t.pop();
         }
         if let [.., "json"] | [.., "json", "detail" | "brief"] = t[..] {
             js = true;
-            let full = t.last() == Some(&"detail");
-            t.retain(|w| !matches!(*w, "json" | "detail" | "brief"));
-            if full {
+            let how = t.pop();
+            if how != Some("json") {
+                t.pop();
+            }
+            self.brief = how == Some("brief");
+            if how == Some("detail") && t.last() != Some(&"detail") {
                 t.push("detail");
             }
         }
+        // `show bgp` is about IPv6 where it does not say it, `show ip bgp` is not.
+        self.v6_first = t.get(1) == Some(&"bgp");
         match t[..] {
             ["show", "running-config"] => self.tree.to_text(),
-            ["show", "memory"] | ["show", "bgp", "memory"] => self.show_memory(js),
+            ["show", "memory"] | ["show", "bgp", "memory"] | ["show", "ip", "bgp", "memory"] => self.show_memory(js),
             ["show", "bmp"] => self.show_bmp(),
             ["show", "debugging"] | ["show", "debugging", "bgp"] => crate::debug::show(),
             ["debug", "bgp", ref r @ ..] => debug(&r.join(" "), true),
@@ -322,6 +330,12 @@ impl Engine {
                 r = &r[n..];
             }
         }
+        // An address says itself which family is meant.
+        if fam.is_none() && r.first().is_some_and(|p| p.contains(':') && (p.parse::<Prefix>().is_ok() || p.parse::<IpAddr>().is_ok())) {
+            fam = Some(Family::V6Unicast);
+        } else if fam.is_none() && r.first().is_some_and(|p| p.parse::<Ipv4Addr>().is_ok() || p.parse::<Prefix>().is_ok()) {
+            fam = Some(Family::V4Unicast);
+        }
         // `all`: every family, or every one of this protocol.
         let mut fams = vec![fam.unwrap_or(Family::V4Unicast)];
         let mut every = false;
@@ -412,7 +426,8 @@ impl Engine {
     /// Commands about one instance, and about one family or none.
     fn show_one(&self, inst: usize, fam: Option<Family>, mut r: &[&str], js: bool, cur: &mut Option<Cursor>) -> String {
         const UNKNOWN: &str = "% Unknown command\n";
-        let f = fam.unwrap_or(Family::V4Unicast);
+        let has_v6 = self.insts[inst].tabs[Family::V6Unicast as usize].is_some();
+        let mut f = fam.unwrap_or(if self.v6_first && has_v6 { Family::V6Unicast } else { Family::V4Unicast });
         // Older form of the commands.
         let evpn = f == Family::Evpn || r.first() == Some(&"evpn") && fam.is_none();
         if evpn && fam.is_none() {
@@ -420,7 +435,7 @@ impl Engine {
         }
         // VPN routes can be limited to a route distinguisher.
         let mut rd = None;
-        if matches!(f, Family::V4Vpn | Family::V6Vpn) {
+        if let ([..], Family::V4Vpn | Family::V6Vpn) | (["rd", _, "neighbors" | "neighbor", _, "advertised-routes", ..], Family::Evpn) = (r, f) {
             if let ["all", rest @ ..] = r {
                 r = rest;
             }
@@ -438,10 +453,25 @@ impl Engine {
             Some(f) => vec![f],
             None => FAMILIES.to_vec(),
         };
-        let table = |style: Style, want: Want<'_>, cur: &mut Option<Cursor>| match rd {
+        let table_of = |f: Family, style: Style, want: Want<'_>, cur: &mut Option<Cursor>| match rd {
             Some(x) => self.show_table(inst, f, style, js, cur, &|k, d, p| super::show_path::rd_of(f, k) == Some(x) && want(k, d, p)),
             None => self.show_table(inst, f, style, js, cur, want),
         };
+        // `json detail` behind a condition is for the routes that meet it.
+        let mut full = false;
+        if let [.., "detail"] = r {
+            let words = match r[0] {
+                "cidr-only" | "self-originate" | "community" | "large-community" => 1,
+                "prefix-list" | "access-list" | "filter-list" | "community-list" | "large-community-list" | "alias" | "route-map" | "rpki" => 2,
+                _ if r.get(1) == Some(&"longer-prefixes") => 2,
+                _ => usize::MAX,
+            };
+            if js && r.len() > words {
+                (full, r) = (true, &r[..r.len() - 1]);
+            }
+        }
+        let style = if full { Style::Detail } else { Style::Short };
+        let table = |style: Style, want: Want<'_>, cur: &mut Option<Cursor>| table_of(f, style, want, cur);
         match r {
             ["summary", rest @ ..] => self.show_summary(inst, fam.or(evpn.then_some(Family::Evpn)), rest, js),
             ["neighbors" | "neighbor"] => self.show_neighbors(inst, fam, None, false, js),
@@ -455,6 +485,11 @@ impl Engine {
                     let begun = cur.take().is_some();
                     return if js && !begun { "{\n  \"bgpNoSuchNeighbor\": true\n}\n".into() } else { "% No such neighbor in this view/vrf\n".into() };
                 };
+                // Without a family it is one that they exchange.
+                let has = |f: Family| self.peer(p).conf.families().iter().any(|x| x.table() == f);
+                if fam.is_none() && !has(f) {
+                    f = super::vpn::UNICAST.into_iter().find(|f| has(*f)).unwrap_or(f);
+                }
                 match rest {
                     [] => self.show_neighbors(inst, fam, Some(p), false, js),
                     ["graceful-restart"] => self.show_neighbors(inst, fam, Some(p), true, js),
@@ -464,21 +499,22 @@ impl Engine {
                     ["dampened-routes"] | ["dampened-routes", "detail"] => self.show_flaps(inst, f, true, Some(p), js),
                     ["received", "prefix-filter"] => self.show_prefix_filter(f, p, js),
                     ["routes", d @ ..] if matches!(d, [] | ["detail"]) => {
-                        table(if d.is_empty() { Style::Short } else { Style::Detail }, &|_, _, x| x.peer == p, cur)
+                        table_of(f, if d.is_empty() { Style::Short } else { Style::Detail }, &|_, _, x| x.peer == p, cur)
                     }
                     ["bestpath-routes", d @ ..] if matches!(d, [] | ["detail"]) => {
                         let tab = self.insts[inst].tabs[f.table() as usize].as_ref();
                         let style = if d.is_empty() { Style::Short } else { Style::Detail };
-                        table(style, &|_, d, x| x.peer == p && tab.is_some_and(|t| t.t.best(d) == Some(x)), cur)
+                        table_of(f, style, &|_, d, x| x.peer == p && tab.is_some_and(|t| t.t.best(d) == Some(x)), cur)
                     }
                     [what @ ("advertised-routes" | "received-routes" | "filtered-routes"), opt @ ..] => {
                         let (map, opt) = match opt {
                             ["route-map", m, o @ ..] => (Some(*m), o),
                             o => (None, o),
                         };
-                        let prefix = match opt {
-                            [] | ["detail"] => None,
-                            [x] | [x, "detail"] => Some(*x),
+                        let (prefix, detail) = match opt {
+                            [] => (None, false),
+                            ["detail"] => (None, true),
+                            [x] | [x, "detail"] => (Some(*x), true),
                             _ => return UNKNOWN.into(),
                         };
                         let prefix = match prefix.map(|p| p.parse::<Prefix>()) {
@@ -490,15 +526,14 @@ impl Engine {
                         if let Some(m) = map.filter(|m| !pol.route_maps.contains_key(*m)) {
                             return format!("% {m} is not a valid route-map name\n");
                         }
-                        let ok = |k: KeyRef<'_>, a: &Attrs| {
-                            prefix.is_none_or(|q| k.prefix(f) == Some(q)) && map.is_none_or(|m| pol.run(m, &mut a.clone(), &mut self.rm_ctx(p, f, k, a)))
-                        };
+                        let ok = |k: KeyRef<'_>, a: &Attrs| rd.is_none_or(|x| super::show_path::rd_of(f, k) == Some(x)) && map.is_none_or(|m| pol.run(m, &mut a.clone(), &mut self.rm_ctx(p, f, k, a)));
                         if *what == "advertised-routes" {
-                            return self.show_advertised(inst, f, p, js, cur, &ok);
+                            return self.show_advertised(inst, f, p, prefix, detail, js, cur, &ok);
                         }
                         let refused = *what == "filtered-routes";
-                        self.show_table(inst, f, Style::Received, js, cur, &|k, _, x| {
-                            x.peer == p && (!refused || x.flags & P_FILTERED != 0) && ok(k, &self.store.get(x.attr).attrs)
+                        let style = if detail { Style::ReceivedDetail } else { Style::Received };
+                        self.show_table(inst, f, style, js, cur, &|k, _, x| {
+                            x.peer == p && prefix.is_none_or(|q| k.prefix(f) == Some(q)) && (!refused || x.flags & P_FILTERED != 0) && ok(k, &self.store.get(x.attr).attrs)
                         })
                     }
                     _ => UNKNOWN.into(),
@@ -508,7 +543,7 @@ impl Engine {
             ["vni", rest @ ..] if fam.is_none() && !evpn => self.evpn_show_tables(rest, true, js),
             ["update-groups", rest @ ..] => self.show_groups(inst, fam, rest, js, cur),
             ["nexthop", rest @ ..] => self.show_nexthops(inst, rest, js),
-            ["import-check-table", ..] => self.show_import_check(inst, js),
+            ["import-check-table", d @ ..] if matches!(d, [] | ["detail"]) => self.show_import_check(inst, !d.is_empty(), js),
             ["statistics"] => self.show_statistics(inst, &[f], js),
             ["statistics-all"] => {
                 let l: Vec<Family> = FAMILIES.into_iter().filter(|f| self.insts[inst].tabs[*f as usize].is_some()).collect();
@@ -528,22 +563,26 @@ impl Engine {
             ["detail" | "detail-routes", ..] => table(Style::Detail, &|_, _, _| true, cur),
             ["tags"] if !evpn => table(Style::Tags, &|_, _, _| true, cur),
             [p, "longer-prefixes"] => match p.parse::<Prefix>() {
-                Ok(q) => table(Style::Short, &|k, _, _| k.prefix(f).is_some_and(|x| q.contains(&x)), cur),
+                Ok(q) => table(style, &|k, _, _| k.prefix(f).is_some_and(|x| q.contains(&x)), cur),
                 Err(e) => format!("% {e}\n"),
+            },
+            [w @ ("community" | "large-community"), "exact-match"] => match self.path_filter(inst, f, &[w]) {
+                Ok(want) => table(style, &*want, cur),
+                Err(e) => e,
             },
             ["community", c @ .., "exact-match"] | ["community", c @ ..] if !c.is_empty() => {
                 let Some(mut l) = c.iter().map(|c| attr::parse_community(c)).collect::<Option<Vec<_>>>() else { return "% Community malformed\n".into() };
                 l.sort_unstable();
                 let exact = r.last() == Some(&"exact-match");
                 let has = |a: &Attrs| if exact { a.communities().eq(l.iter().copied()) } else { l.iter().all(|c| a.has_community(*c)) };
-                table(Style::Short, &|_, _, x| has(&self.store.get(x.attr).attrs), cur)
+                table(style, &|_, _, x| has(&self.store.get(x.attr).attrs), cur)
             }
             ["large-community", c @ .., "exact-match"] | ["large-community", c @ ..] if !c.is_empty() => {
                 let Some(mut l) = c.iter().map(|c| attr::parse_lcomm(c)).collect::<Option<Vec<_>>>() else { return "% Large-community malformed\n".into() };
                 l.sort_unstable();
                 let exact = r.last() == Some(&"exact-match");
                 let has = |a: &Attrs| if exact { *a.lcomm == *l.concat() } else { l.iter().all(|c| a.lcomm.chunks_exact(12).any(|x| x == c)) };
-                table(Style::Short, &|_, _, x| has(&self.store.get(x.attr).attrs), cur)
+                table(style, &|_, _, x| has(&self.store.get(x.attr).attrs), cur)
             }
             ["regexp", re @ ..] => match crate::policy::cisco_regex(&re.join(" ")) {
                 Ok(re) => table(Style::Short, &|_, _, x| re.is_match(&aspath::to_string(&self.store.get(x.attr).attrs.as_path)), cur),
@@ -551,19 +590,28 @@ impl Engine {
             },
             ["route", n] | [n] if f == Family::LinkState && n.starts_with('[') => self.ls_route(inst, n, js),
             [p, only @ ..] if evpn && p.contains(['.', '/', '[', ':']) && matches!(only, [] | ["internal"] | ["bestpath" | "multipath"] | ["internal", "bestpath" | "multipath"]) => {
-                self.show_route(inst, Family::Evpn, p, js, only.last().filter(|w| **w != "internal").unwrap_or(&""), None)
+                self.show_route(inst, Family::Evpn, p, js, [only.last().filter(|w| **w != "internal").unwrap_or(&""), ""], None)
             }
             [w @ ("cidr-only" | "community" | "large-community" | "self-originate" | "prefix-list" | "access-list" | "filter-list" | "community-list" | "large-community-list" | "alias" | "route-map" | "rpki"), rest @ ..] => {
                 let words: Vec<&str> = [w].into_iter().chain(rest).copied().collect();
                 match self.path_filter(inst, f, &words) {
-                    Ok(want) => table(Style::Short, &*want, cur),
+                    Ok(want) => table(style, &*want, cur),
                     Err(e) => e,
                 }
             }
             _ if evpn => self.show_evpn(inst, r, js, cur),
-            [p, "internal"] | [p] => self.show_route(inst, f, p, js, "", rd),
-            [p, only @ ("bestpath" | "multipath")] | [p, "internal", only @ ("bestpath" | "multipath")] | [p, "rpki", only @ ("valid" | "invalid" | "notfound")] => self.show_route(inst, f, p, js, only, rd),
-            _ => UNKNOWN.into(),
+            [p, rest @ ..] => {
+                let rest = rest.strip_prefix(&["internal"]).unwrap_or(rest);
+                let (which, rest) = match rest {
+                    [w @ ("bestpath" | "multipath"), rest @ ..] => (*w, rest),
+                    _ => ("", rest),
+                };
+                match rest {
+                    [] => self.show_route(inst, f, p, js, [which, ""], rd),
+                    ["rpki", state @ ("valid" | "invalid" | "notfound")] => self.show_route(inst, f, p, js, [which, state], rd),
+                    _ => UNKNOWN.into(),
+                }
+            }
         }
     }
 

@@ -465,7 +465,7 @@ impl Engine {
         x.rid = rid;
         if x.addr != src {
             x.addr = src;
-            self.schedule_spf();
+            self.schedule_spf("R*");
         }
         let Some(f) = self.ifs.get_mut(&i) else { return Ok(()) };
         let Some(x) = f.nbrs.get_mut(&n) else { return Ok(()) };

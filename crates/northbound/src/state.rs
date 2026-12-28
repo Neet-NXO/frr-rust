@@ -147,7 +147,7 @@ fn interfaces(root: &mut Node, j: &Value) {
         if v6 {
             s.copy("mtu6", i, "mtu");
         }
-        let kind = string(&i["type"]);
+        let kind = string(&i["kind"]);
         let kind = match kind.as_str() {
             "bridge" | "vlan" | "vxlan" | "vrf" | "veth" | "bond" | "macvlan" | "gre" | "ip6gre" | "gretap" | "ip6gretap" | "dummy" => &kind,
             _ => "other",
@@ -515,7 +515,7 @@ mod tests {
 "#;
         let mut r = Node::default();
         let j = |t: &str| serde_json::from_str::<Value>(t).unwrap();
-        interfaces(&mut r, &j(r#"{"eth0":{"vrfName":"default","index":2,"mtu":1500,"hardwareAddress":"b6:74:3f:a8:ab:cd","ipAddresses":[{"address":"fe80::1/64"}],"type":"veth"}}"#));
+        interfaces(&mut r, &j(r#"{"eth0":{"vrfName":"default","index":2,"mtu":1500,"hardwareAddress":"b6:74:3f:a8:ab:cd","ipAddresses":[{"address":"fe80::1/64"}],"type":"Ethernet","kind":"veth"}}"#));
         vrfs(&mut r, &j(r#"{"default":{"vrfId":0,"table":254,"active":true}}"#));
         forwarding(&mut r);
         routes(&mut r, "default", false, route);

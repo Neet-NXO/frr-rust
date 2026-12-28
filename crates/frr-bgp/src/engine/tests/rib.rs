@@ -450,6 +450,62 @@ fn interfaces_next_hops_and_failover() {
     n.finish();
 }
 
+/// On a shared link an IPv6 route has the global and the link-local address as next hop. A
+/// default route once had room for only one of them, and every neighbour refused the message.
+#[test]
+fn a_default_route_with_both_next_hops() {
+    let conf = "router bgp 65000\n bgp router-id 10.0.0.1\n no bgp ebgp-requires-policy\n no bgp network import-check\n neighbor fd00::c remote-as 65012\n neighbor fd00::2 remote-as 65000\n address-family ipv6 unicast\n  neighbor fd00::c activate\n  neighbor fd00::c default-originate\n  neighbor fd00::2 activate\n  neighbor fd00::2 default-originate\n  network 2001:db8::/32\n";
+    let mut n = Net::new(Some(Arc::new(Mock::default())), conf);
+    iface(&mut n, true);
+    let addr = |s: &str| SocketAddr::new(s.parse().unwrap(), 179);
+    for (p, a) in [(12, "fd00::c"), (2, "fd00::2")] {
+        let id = n.e.by_addr[&(0, a.parse().unwrap())];
+        n.up_on(p, id, addr("fd00::1"), addr(a), |_| {});
+    }
+    n.run();
+    for (p, rest) in [(12, "path=65000"), (2, "path=")] {
+        let a = n.adv(p, "::/0");
+        assert!(a.starts_with(&format!("nh=fd00::1 {rest} med=0")), "{a}");
+        assert_eq!(n.adv(p, "2001:db8::/32"), a);
+    }
+    n.finish();
+}
+
+/// Sessions of a view run in the default VRF, its next hops are not looked up, and its routes
+/// stay with BGP.
+#[test]
+fn views_need_no_vrf() {
+    let m = Arc::new(Mock::default());
+    let view = "router bgp 65000 view V\n bgp router-id 10.0.0.1\n no bgp ebgp-requires-policy\n neighbor 10.0.0.11 remote-as 65011\n neighbor 10.0.0.12 remote-as 65012\n neighbor D peer-group\n neighbor D remote-as external\n bgp listen range 10.0.0.16/28 peer-group D\n address-family ipv4 unicast\n  network 192.0.2.0/24\n";
+    let mut n = Net::new(Some(m.clone()), view);
+    n.up(11);
+    n.up(12);
+    n.send(11, P, "comm=65011:1");
+    assert_eq!(n.adv(12, P), "nh=10.0.0.1 path=65000,65011 comm=65011:1");
+    assert_eq!(n.adv(12, "192.0.2.0/24"), "nh=10.0.0.1 path=65000 med=0");
+    assert_eq!(m.get(0, P), "-");
+    assert!(m.tracked.lock().unwrap().is_empty());
+    assert!(n.cmd("show bgp view V neighbors 10.0.0.12 advertised-routes detail").contains("Community: 65011:1"));
+    assert!(n.cmd("show bgp vrfs").contains("VIEW"));
+    // An incoming session comes to the default VRF.
+    let (reply, _rx) = tokio::sync::oneshot::channel();
+    n.e.handle(Event::Dynamic { inst: None, addr: ip(17), reply });
+    n.up_with(17, |o| o.asn = 65017);
+    n.run();
+    assert_ne!(n.adv(17, P), "-");
+    // The same name as a VRF of the kernel, which does not matter.
+    n.e.handle(Event::Rib(RibEvent::Vrf(VrfInfo { id: VrfId(7), name: "V".into(), table: 100, router_id: None })));
+    n.e.handle(Event::Rib(RibEvent::VrfGone { id: VrfId(7), name: "V".into() }));
+    n.run();
+    assert!(n.sims.values().all(|s| s.closed.is_none()));
+    for bad in ["rd vpn export 65000:1", "import vrf RED", "label vpn export auto", "rt vpn both 65000:1"] {
+        let e = n.e.configure(&format!("router bgp 65000 view W\n address-family ipv4 unicast\n  {bad}")).unwrap_err();
+        assert!(e.contains("takes no part in VPNs"), "{bad}: {e}");
+    }
+    assert!(n.e.configure("router bgp 65000 view V\nrouter bgp 65000 vrf V").unwrap_err().contains("a VRF and a view of the same name"));
+    n.finish();
+}
+
 #[test]
 fn a_session_before_its_interface() {
     let m = Arc::new(Mock::default());
@@ -771,4 +827,42 @@ fn routes_stay_at_the_end() {
         n.e.run();
         assert_ne!(m.get(0, P), "-", "back: {back}");
     }
+}
+
+/// Route maps of `redistribute` see the tag, the next hop and the interface of the route.
+#[test]
+fn redistribution_by_what_the_route_is() {
+    let (mut n, _m) = start(&[11], "
+ address-family ipv4 unicast
+  redistribute static route-map S
+ip prefix-list HOP seq 5 permit 10.0.0.200/32
+route-map S permit 10
+ match tag 77
+ set community 1:77
+route-map S permit 20
+ match interface eth7
+ set community 1:7
+route-map S permit 30
+ match ip next-hop type blackhole
+ set community 1:6
+route-map S permit 40
+ match ip next-hop prefix-list HOP
+ set community 1:5
+");
+    n.e.handle(Event::Rib(RibEvent::Interface(link_info(0, 7, "eth7", &[], true))));
+    let mut add = |p: &str, hop: NextHop, tag: u32| {
+        let route = RouteAttrs { tag, ..RouteAttrs::new(NextHopGroup::new(vec![hop], false), 1) };
+        n.e.handle(Event::Rib(RibEvent::Redistribute { vrf: VrfId(0), routes: vec![RedistributedRoute { prefix: p.parse().unwrap(), proto: Proto::Static, route: Some(route) }] }));
+        n.run();
+        n.adv(11, p).split(' ').find(|w| w.starts_with("comm=")).unwrap_or("-").to_string()
+    };
+    assert_eq!(add("10.1.0.0/16", NextHop::gateway(ip(200)), 77), "comm=1:77");
+    assert_eq!(add("10.2.0.0/16", NextHop { ifindex: 7, ..NextHop::gateway(ip(201)) }, 0), "comm=1:7");
+    assert_eq!(add("10.3.0.0/16", NextHop::blackhole(), 0), "comm=1:6");
+    assert_eq!(add("10.4.0.0/16", NextHop::gateway(ip(200)), 0), "comm=1:5");
+    assert_eq!(add("10.5.0.0/16", NextHop::gateway(ip(201)), 0), "-", "none of all this");
+    // It is still announced with our own address.
+    assert!(n.adv(11, "10.4.0.0/16").starts_with("nh=10.0.0.1 "));
+    assert!(n.cmd("show bgp ipv4 unicast 10.1.0.0/16").contains(", tag 77,"));
+    n.finish();
 }

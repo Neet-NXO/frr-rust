@@ -172,10 +172,11 @@ fn told_again(e: &Engine) -> Vec<RibEvent> {
     v.extend(e.ifaces.values().cloned().map(RibEvent::Interface));
     let mut vrfs = BTreeSet::new();
     for x in e.insts.iter().filter(|x| vrfs.insert(x.vrf.0)) {
-        let route = |(p, r): (&Prefix, &(rib_api::Proto, u32, Option<IpAddr>, u8))| RedistributedRoute {
-            prefix: rib_api::Prefix::new(p.addr, p.len),
-            proto: r.0,
-            route: Some(RouteAttrs::new(NextHopGroup::new(r.2.map(NextHop::gateway).into_iter().collect(), false), r.3).metric(r.1)),
+        let route = |(p, r): (&Prefix, &(rib_api::Proto, u32, Option<IpAddr>, u8))| {
+            let (tag, ifindex) = x.rib_more.get(p).copied().unwrap_or_default();
+            let hop = (r.2.is_some() || ifindex != 0).then(|| NextHop { gateway: r.2, ifindex, ..NextHop::blackhole() });
+            let route = RouteAttrs::new(NextHopGroup::new(hop.into_iter().collect(), false), r.3).metric(r.1);
+            RedistributedRoute { prefix: rib_api::Prefix::new(p.addr, p.len), proto: r.0, route: Some(RouteAttrs { tag, ..route }) }
         };
         v.extend(x.rib_routes.iter().map(|r| RibEvent::Redistribute { vrf: x.vrf, routes: vec![route(r)] }));
     }
@@ -396,6 +397,11 @@ fn numbers_out_of_range() {
     n.finish();
 }
 
+fn rules(r: &mut [Seen]) -> &mut Val {
+    let Val::Map(m) = &mut r[0].1 else { panic!() };
+    &mut m.iter_mut().find(|x| x.0 == Val::Text("rules".into())).unwrap().1
+}
+
 /// What an earlier version has written. Fields may be added, but these stay as they are: this
 /// file is not to be written again (with BGP_TEST_RECORD=1) but for a new format.
 #[test]
@@ -411,7 +417,9 @@ fn the_format_stays() {
     let hex: Vec<u8> = std::fs::read(file).unwrap().into_iter().filter(|b| *b != b'\n').collect();
     let bytes: Vec<u8> = hex.chunks(2).map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap()).collect();
     let old: Vec<(String, Val, usize)> = rmp_serde::from_slice(&bytes).unwrap();
-    let old: Vec<Seen> = old.into_iter().map(|r| (r.0, r.1, Arc::new((0..r.2).map(|_| some_fd()).collect()))).collect();
+    let mut old: Vec<Seen> = old.into_iter().map(|r| (r.0, r.1, Arc::new((0..r.2).map(|_| some_fd()).collect()))).collect();
+    // Other rules are another matter (see other_rules).
+    *rules(&mut old) = rules(&mut records(&n)).clone();
     let (e, _) = adopt(&n, |r| *r = old.clone()).unwrap();
     let rest = e.live_peers().map(|p| Resting { peer: p.id, epoch: p.epoch, fd: some_fd(), read: vec![255, p.id as u8], slow: 3, queue: vec![], at: 0, more: None });
     let new = written(|to| e.export(to, rest.collect(), vec![(None, some_fd())]));
@@ -439,10 +447,7 @@ fn other_rules() {
     let mut n = rich();
     let has = |n: &Net| n.sims.values().map(|s| (s.id, s.adj.clone())).collect::<Vec<_>>();
     let all = has(&n);
-    let (e, h) = adopt(&n, |r| {
-        let Val::Map(m) = &mut r[0].1 else { panic!() };
-        m.iter_mut().find(|x| x.0 == Val::Text("rules".into())).unwrap().1 = Val::Num(0);
-    }).unwrap();
+    let (e, h) = adopt(&n, |r| *rules(r) = Val::Num(0)).unwrap();
     (n.e, n.ctl) = (e, h.ctl);
     n.log(12);
     n.e.go(Default::default());

@@ -653,7 +653,7 @@ impl Engine {
     /// `network P rd RD label N` of the VPN families.
     fn vpn_networks(&mut self, j: usize, f: Family) {
         for n in self.insts[j].conf.af[f as usize].vpn_networks.clone() {
-            let Some(mut a) = self.local_attrs(j, f, n.prefix, Attrs { origin: 0, ..Default::default() }, &n.route_map, "system") else { continue };
+            let Some((mut a, _)) = self.local_attrs(j, f, n.prefix, Attrs { origin: 0, ..Default::default() }, &n.route_map, "system", None) else { continue };
             a.label = labels::field(n.label);
             a.scope = j as u16;
             self.place_copies(j, f, vpn_key(n.rd, &n.prefix).as_ref(), PID_VPN_NETWORK, vec![Copied { attrs: a, from: None }]);

@@ -8,7 +8,6 @@ use process::settings::{level, targets};
 use filter::Filters;
 use module_api::log::Level;
 use module_api::*;
-use rib_api::Prefix;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
@@ -34,13 +33,15 @@ const COMMANDS: &[Command] = {
     const LEVELS: &str = "Log messages up to this level";
     &[
         Command::exec("show logging", "Where messages go, and the latest ones"),
-        Command::exec("show <ip|ipv6> prefix-list [NAME [seq (1-4294967295)]]", "Prefix lists"),
-        Command::exec("show <ip|ipv6> prefix-list summary [NAME]", "How long the prefix lists are"),
-        Command::exec("show <ip|ipv6> prefix-list detail [NAME]", "Prefix lists, and how long they are"),
+        // The host answers these (`crate::lists`).
+        Command::exec("show <ip|ipv6> prefix-list [NAME [seq (1-4294967295)]] [json]", "Prefix lists"),
+        Command::exec("show <ip|ipv6> prefix-list summary [NAME] [json]", "How long the prefix lists are"),
+        Command::exec("show <ip|ipv6> prefix-list detail [NAME] [json]", "Prefix lists, and how long they are"),
         Command::exec("show ip prefix-list NAME A.B.C.D/M [<longer|first-match>]", LOOK),
         Command::exec("show ipv6 prefix-list NAME X:X::X:X/M [<longer|first-match>]", LOOK),
-        Command::exec("show <ip|ipv6> access-list [NAME]", "Access lists"),
-        Command::exec("show route-map [NAME]", "Route maps"),
+        Command::exec("show <ip|ipv6|mac> access-list [NAME] [json]", "Access lists"),
+        Command::exec("show route-map [NAME] [json]", "Route maps"),
+        Command::exec("show route-map-unused [json]", "Route maps that nothing refers to"),
         Command::config(Top, "hostname NAME", "Name of this machine, also in the prompt and for neighbours"),
         Command::config(Top, "domainname NAME", "Domain name for neighbours (BGP)"),
         Command::config(Top, "frr version LINE...", "Version that wrote the configuration"),
@@ -75,7 +76,7 @@ const COMMANDS: &[Command] = {
         Command::config(LineVty, "ipv6 access-class NAME", "Access list for the IPv6 addresses of telnet users"),
     ]
 };
-const LOOK: &str = "Rules for exactly this prefix, or for those in it, or the first one that it fits";
+const LOOK: &str = "Rules that this prefix fits, or only the first one, or those for prefixes within it";
 
 /// `log monitor`
 pub fn monitor_level(conf: &str) -> Level {
@@ -225,54 +226,8 @@ impl Instance for Running {
 
     fn command(&self, line: &str, out: &mut dyn Write) -> Result<(), CmdError> {
         let w: Vec<&str> = line.split(' ').collect();
-        let mut f = lock(&self.filters).clone();
-        let shown = |v6: bool, n: &String, f: &&str, want: Option<&&str>| v6 == (*f == "ipv6") && want.is_none_or(|w| w == n);
-        match &w[..] {
-            ["show", "logging"] => {}
-            ["show", family @ ("ip" | "ipv6"), "prefix-list", how @ ("summary" | "detail"), name @ ..] if name.len() < 2 => {
-                for ((v6, n), l) in f.prefix_lists.iter().filter(|(k, _)| shown(k.0, &k.1, family, name.first())) {
-                    writeln!(out, "{family} prefix-list {n}: {} entries", l.rules().count())?;
-                    if *how == "detail" {
-                        let one = Filters { prefix_lists: [((*v6, n.clone()), l.clone())].into(), ..Filters::default() };
-                        one.config().lines().try_for_each(|l| writeln!(out, "  {}", l.splitn(4, ' ').last().unwrap_or(l)))?;
-                    }
-                }
-                return Ok(());
-            }
-            ["show", family @ ("ip" | "ipv6"), "prefix-list", name, which @ ..] if !which.is_empty() => {
-                f = Filters { prefix_lists: f.prefix_lists.into_iter().filter(|(k, _)| shown(k.0, &k.1, family, Some(name))).collect(), ..Filters::default() };
-                let text = f.config();
-                // `ip prefix-list NAME seq N permit PREFIX`
-                let entries = text.lines().filter_map(|l| Some((l, l.split(' ').nth(4)?, l.split(' ').nth(6)?.parse::<Prefix>().ok())));
-                let found: Vec<&str> = match which {
-                    ["seq", n] => entries.filter(|e| e.1 == *n).map(|e| e.0).collect(),
-                    [p, how @ ..] => {
-                        let p: Prefix = p.parse().map_err(|_| "not a prefix")?;
-                        let within = |a: Prefix, b: Prefix| a.len() <= b.len() && a.contains(b.addr());
-                        match how {
-                            [] => entries.filter(|e| e.2 == Some(p)).map(|e| e.0).collect(),
-                            ["longer"] => entries.filter(|e| e.2.is_some_and(|e| within(p, e))).map(|e| e.0).collect(),
-                            _ => entries.filter(|e| e.2.is_none_or(|e| within(e, p))).map(|e| e.0).take(1).collect(),
-                        }
-                    }
-                    [] => vec![],
-                };
-                return Ok(found.iter().try_for_each(|l| writeln!(out, "{l}"))?);
-            }
-            ["show", family @ ("ip" | "ipv6"), kind @ ("prefix-list" | "access-list"), name @ ..] if name.len() < 2 => {
-                f = Filters {
-                    prefix_lists: f.prefix_lists.into_iter().filter(|(k, _)| *kind == "prefix-list" && shown(k.0, &k.1, family, name.first())).collect(),
-                    access_lists: f.access_lists.into_iter().filter(|(k, _)| *kind == "access-list" && shown(k.0, &k.1, family, name.first())).collect(),
-                    ..Filters::default()
-                };
-                return Ok(out.write_all(f.config().as_bytes())?);
-            }
-            ["show", "route-map", name @ ..] if name.len() < 2 => {
-                f.route_maps.retain(|k, _| name.first().is_none_or(|n| n == k));
-                let f = Filters { route_maps: f.route_maps, ..Filters::default() };
-                return Ok(out.write_all(f.config().as_bytes())?);
-            }
-            _ => return Err(CmdError::Unknown),
+        if w != ["show", "logging"] {
+            return Err(CmdError::Unknown);
         }
         let t = targets(&lock(&self.lines))?;
         writeln!(out, "stdout: {}", t.stdout.map_or("off".into(), |l| l.to_string()))?;
@@ -312,13 +267,6 @@ mod tests {
         assert_eq!(r.running_config(), "");
         assert_eq!(c("ip prefix-list P permit any\nroute-map M permit 1\n set tag 5\n set community 1:1")[3], Err(CmdError::Unknown));
         assert_eq!(r.running_config(), "ip prefix-list P seq 5 permit any\nroute-map M permit 1\n set tag 5\nexit\n");
-        let show = |l| {
-            let mut o = vec![];
-            r.command(l, &mut o).map(|_| String::from_utf8(o).unwrap())
-        };
-        assert_eq!(show("show ip prefix-list P").unwrap(), "ip prefix-list P seq 5 permit any\n");
-        assert_eq!(show("show ipv6 prefix-list").unwrap(), "");
-        assert_eq!(show("show route-map M").unwrap(), "route-map M permit 1\n set tag 5\nexit\n");
         assert!(c("log monitor\nlog monitor errors\nno log unique-id\nno log monitor").iter().all(|r| r.is_ok()));
         assert!(matches!(c("log monitor loud")[0], Err(CmdError::Failed(_))));
         assert!(!r.running_config().contains("log "));

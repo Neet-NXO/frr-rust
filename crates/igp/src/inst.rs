@@ -3,7 +3,7 @@
 use crate::cfg::{Schema, Tree};
 use crate::mib::{self, Mib, Slot};
 use crate::rt::{self, Handle, Running};
-use bfd_api::{Bfd, BfdClient, BfdEvent, SessionKey, SessionParams};
+use bfd_api::{Bfd, BfdClient, BfdEvent, SessionInfo, SessionKey, SessionParams, States};
 use filter::Filters;
 use module_api::handover::{In, Out};
 use module_api::{CmdError, ConfigLine, Context, Instance, Stop};
@@ -268,6 +268,7 @@ struct Known {
     up: BTreeSet<SessionKey>,
     /// Those of them of which only the old process knows that, see [`BfdSessions::adopt`].
     adopted: BTreeSet<SessionKey>,
+    states: States,
 }
 
 impl Known {
@@ -275,6 +276,7 @@ impl Known {
     fn service(&mut self, before: bool, now: bool) {
         if !now {
             self.up.clear();
+            self.states.clear();
         }
         if before {
             self.adopted.clone_from(&self.up);
@@ -284,6 +286,7 @@ impl Known {
     /// Whether this is a failure (`false`) or a session that has come up.
     fn event(&mut self, ev: &BfdEvent) -> Option<bool> {
         let up = ev.state == bfd_api::SessionState::Up;
+        self.states.event(ev);
         // The first event says only how it is.
         let adopted = self.adopted.remove(&ev.key);
         if up {
@@ -314,6 +317,7 @@ impl BfdSessions {
                 let mut k = self.known.lock().unwrap_or_else(PoisonError::into_inner);
                 k.up.remove(&key);
                 k.adopted.remove(&key);
+                k.states.remove(&key);
                 drop(k);
                 if let Some(b) = &self.client {
                     let _ = b.deregister(&key);
@@ -340,6 +344,13 @@ impl BfdSessions {
             }
         }
     }
+
+    /// All sessions, for show commands.
+    pub fn info(&self) -> Vec<(SessionKey, SessionInfo)> {
+        let k = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sessions.iter().map(|(x, p)| (*x, k.states.info(x, p))).collect()
+    }
+
     /// The sessions that are up, for the process that takes the place of this one.
     pub fn up(&self) -> BTreeSet<SessionKey> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner).up.clone()
@@ -369,7 +380,7 @@ mod tests {
     fn sessions_of_the_old_process() {
         let key = |i| SessionKey::single_hop("10.0.0.1".parse().unwrap(), i, rib_api::VrfId(0));
         let ev = |i, state: SessionState, previous| BfdEvent { key: key(i), state, previous, diag: bfd_api::Diag::None, remote_control_plane_independent: false };
-        let mut k = Known { up: [key(1), key(2)].into(), adopted: [key(1), key(2)].into() };
+        let mut k = Known { up: [key(1), key(2)].into(), adopted: [key(1), key(2)].into(), ..Default::default() };
         // As it was; and one that has failed when nobody was told.
         assert_eq!((k.event(&ev(1, Up, Up)), k.event(&ev(2, Down, Down))), (None, Some(false)));
         // What comes later, and others, are as always.

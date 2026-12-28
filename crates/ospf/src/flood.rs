@@ -360,11 +360,20 @@ impl Engine {
             self.dirty = true;
         }
         self.gr_topology_change(k);
+        let gone = self.lsa(k).is_none_or(|l| l.max_aged(self.now));
+        let pick = |names: [Why; 2]| names[gone as usize];
+        let why = match (self.v3, k.1.kind) {
+            (true, v3::ROUTER) | (false, v2::ROUTER) => pick(["R+", "R-"]),
+            (true, v3::NETWORK) | (false, v2::NETWORK) => pick(["N+", "N-"]),
+            (true, v3::LINK) => pick(["L+", "L-"]),
+            (true, v3::EXTERNAL | v3::NSSA) | (false, v2::EXTERNAL | v2::NSSA) => "E",
+            _ => "S",
+        };
         if !self.v3 && k.1.kind >= v2::OPAQUE_LINK {
             self.opaque_changed(k);
             return;
         }
-        self.schedule_routes();
+        self.schedule_routes(why);
     }
 
     /// RFC 2328, 13.3. Returns whether it goes out where it came in.
@@ -494,7 +503,7 @@ impl Engine {
                 if self.pending.remove(&k).is_some() {
                     self.timers.cancel(T::Pending(k));
                     // The routes can be from the time in between: we go by our links as they are.
-                    self.schedule_spf();
+                    self.schedule_spf("R*");
                 }
                 return;
             }

@@ -2,7 +2,7 @@
 //! kernel changes that follows from them. Does no I/O itself.
 //!
 //! Memory: a route is one `u32` in a [`PrefixTable`], made of flags and the id of
-//! a `Path`. Paths (protocol, distance, metric, tag, next hop group) are shared
+//! a `Path`, and the time of its last change. Paths (protocol, distance, metric, tag, next hop group) are shared
 //! by all routes with the same values. Only prefixes known from several sources
 //! have a separate candidate list.
 //!
@@ -24,8 +24,10 @@ use std::net::IpAddr;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+mod groups;
 pub mod handover;
 mod source;
+pub use groups::Wanted;
 pub use source::{SourceRoute, SOURCES};
 
 /// The metric of our routes in the kernel. As in FRR, so that a route added by
@@ -232,6 +234,8 @@ struct Group {
     key: Rc<GroupKey>,
     refs: u32,
     resolved: Vec<Rnh>,
+    /// The next hops as other protocols get them, if not as they were given: see `told`.
+    told: Option<NextHopGroup>,
     was_active: bool,
     /// Members of the kernel's group object, if there is one.
     kernel: Option<Vec<(u32, u8)>>,
@@ -239,6 +243,24 @@ struct Group {
     lost: bool,
     /// Not in use any more: kept until then, in case it is needed again.
     dies: Option<Instant>,
+    /// Since when it is there.
+    since: u32,
+}
+
+/// Other protocols get to know the interface behind which a neighboring gateway is: route maps
+/// can ask for it. `None`: nothing to add.
+fn told(given: &NextHopGroup, resolved: &[Rnh]) -> Option<NextHopGroup> {
+    let behind = |n: &NextHop| {
+        let mut on = resolved.iter().filter(|r| n.ifindex == 0 && n.gateway.is_some() && r.gw == n.gateway).map(|r| r.ifindex);
+        let first = on.next()?;
+        on.all(|i| i == first).then_some(first)
+    };
+    given.nexthops().iter().any(|n| behind(n).is_some()).then(|| {
+        let hops = given.nexthops().iter().map(|n| NextHop { ifindex: behind(n).unwrap_or(n.ifindex), ..*n }).collect();
+        let mut g = NextHopGroup::new(hops, given.recursive);
+        g.underlay_weights = given.underlay_weights;
+        g
+    })
 }
 
 impl Group {
@@ -344,6 +366,7 @@ struct Single {
     overlay: Option<Overlay>,
     refs: u32,
     installed: bool,
+    since: u32,
 }
 
 pub struct VrfRib {
@@ -429,7 +452,8 @@ struct Core {
     path_ids: FastMap<PathKey, u32>,
     groups: Slab<Group>,
     group_ids: FastMap<Rc<GroupKey>, u32>,
-    multis: Slab<Vec<u32>>,
+    /// Paths for one prefix, each with the time since when it is so.
+    multis: Slab<Vec<(u32, u32)>>,
     singles: Slab<Single>,
     single_ids: FastMap<Rnh, u32>,
     dead_groups: Vec<u32>,
@@ -467,6 +491,13 @@ struct Core {
     refused: std::cell::RefCell<BTreeSet<&'static str>>,
     /// IPv6 routes in the kernel that have no next hop objects.
     placed: Placed,
+    /// Seconds of the clock that never goes back, as of the last thing that has happened.
+    now: u32,
+}
+
+/// The same clock in all processes.
+pub fn seconds() -> u32 {
+    module_api::handover::time::to_duration(Instant::now()).as_secs() as u32
 }
 
 /// Does the label distribution protocol label routes of `p`? BGP has labels of its own.
@@ -545,7 +576,7 @@ impl Core {
     fn best(&self, slot: u32, usable: impl Fn(&Group) -> bool) -> Option<PathKey> {
         let id = slot & ID;
         if slot & MULTI != 0 {
-            let c = self.multis[id].iter().map(|p| self.paths[*p].key);
+            let c = self.multis[id].iter().map(|p| self.paths[p.0].key);
             return c.filter(|k| usable(&self.groups[k.group])).min_by_key(|k| k.rank());
         }
         if id == NONE {
@@ -556,14 +587,27 @@ impl Core {
     }
 
     fn candidates(&self, slot: u32) -> Vec<u32> {
+        self.candidates_at(slot, 0).into_iter().map(|c| c.0).collect()
+    }
+
+    /// The same with the times; `since` is that of the slot.
+    fn candidates_at(&self, slot: u32, since: u32) -> Vec<(u32, u32)> {
         let id = slot & ID;
         let mut v = match () {
             _ if slot & MULTI != 0 => self.multis[id].clone(),
             _ if id == NONE => vec![],
-            _ => vec![id],
+            _ => vec![(id, since)],
         };
-        v.sort_by_key(|p| self.paths[*p].key.rank());
+        v.sort_by_key(|p| self.paths[p.0].key.rank());
         v
+    }
+
+    /// Only another connection has said the same again.
+    fn same_as(&self, a: u32, b: u32) -> bool {
+        a == b || {
+            let (a, b) = (self.paths[a].key, self.paths[b].key);
+            a == PathKey { generation: a.generation, ..b }
+        }
     }
 
     fn release_path(&mut self, id: u32) {
@@ -586,8 +630,9 @@ impl Core {
     }
 
     /// Put `new` in place of the candidate identified by (proto, sub). Takes over
-    /// the caller's reference to `new`. Flags stay as they are.
-    fn replace(&mut self, slot: u32, proto: Proto, sub: u32, new: Option<u32>) -> u32 {
+    /// the caller's reference to `new`. Flags stay as they are. `since` is the time that is
+    /// kept with the slot.
+    fn replace(&mut self, slot: u32, since: &mut u32, proto: Proto, sub: u32, new: Option<u32>) -> u32 {
         let (flags, id) = (slot & FLAGS, slot & ID);
         if slot & MULTI == 0 {
             let same = id != NONE && {
@@ -600,30 +645,43 @@ impl Core {
                     flags | NONE
                 }
                 None => slot,
-                Some(n) if id == NONE => flags | n,
+                Some(n) if id == NONE => {
+                    *since = self.now;
+                    flags | n
+                }
                 Some(n) if same => {
+                    if !self.same_as(id, n) {
+                        *since = self.now;
+                    }
                     self.release_path(id);
                     flags | n
                 }
-                Some(n) => flags | MULTI | self.multis.insert(vec![id, n]),
+                Some(n) => flags | MULTI | self.multis.insert(vec![(id, *since), (n, self.now)]),
             };
         }
         let at = self.multis[id].iter().position(|p| {
-            let k = &self.paths[*p].key;
+            let k = &self.paths[p.0].key;
             k.proto == proto && k.sub() == sub
         });
         let old = match (at, new) {
             (None, None) => return slot,
             (None, Some(n)) => {
-                self.multis[id].push(n);
+                let now = self.now;
+                self.multis[id].push((n, now));
                 return slot;
             }
-            (Some(at), Some(n)) => std::mem::replace(&mut self.multis[id][at], n),
+            (Some(at), Some(n)) => {
+                let (old, t) = self.multis[id][at];
+                let t = if self.same_as(old, n) { t } else { self.now };
+                std::mem::replace(&mut self.multis[id][at], (n, t))
+            }
             (Some(at), None) => self.multis[id].swap_remove(at),
         };
-        self.release_path(old);
-        if self.multis[id].len() == 1 {
-            return flags | self.multis.remove(id)[0];
+        self.release_path(old.0);
+        if let [(last, t)] = self.multis[id][..] {
+            self.multis.remove(id);
+            *since = t;
+            return flags | last;
         }
         slot
     }
@@ -645,8 +703,7 @@ impl Core {
                 self.redist.push((VrfId(vrf), RedistributedRoute { prefix: p, proto: b.proto, route: None }));
             }
             if let Some(a) = after.filter(wanted) {
-                let r = RedistributedRoute { prefix: p, proto: a.proto, route: Some(self.attrs(&a)) };
-                self.redist.push((VrfId(vrf), r));
+                self.tell(vrf, p, &a);
             }
         }
         self.cover_dirty |= (SOURCES..MULTICAST).contains(&vrf) || !self.covered.is_empty() && self.covered.contains(&(vrf, p));
@@ -655,19 +712,33 @@ impl Core {
         }
     }
 
+    fn tell(&mut self, vrf: u32, p: Prefix, a: &PathKey) {
+        let r = RedistributedRoute { prefix: p, proto: a.proto, route: Some(self.told(a)) };
+        self.redist.push((VrfId(vrf), r));
+    }
+
+    /// The route as other protocols get it.
+    fn told(&self, k: &PathKey) -> RouteAttrs {
+        let mut a = self.attrs(k);
+        if let Some(g) = &self.groups[k.group].told {
+            a.group.clone_from(g);
+        }
+        a
+    }
+
     fn attrs(&self, k: &PathKey) -> RouteAttrs {
         let g = &self.groups[k.group].key;
         RouteAttrs { group: g.nhs.clone(), distance: k.distance, metric: k.metric, tag: k.tag, src: k.src, mtu: g.mtu, learned: k.learned }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn set(&mut self, vrf: u32, p: &Prefix, val: &mut Option<u32>, proto: Proto, sub: u32, new: Option<u32>, q: &mut Queue) {
+    fn set(&mut self, vrf: u32, p: &Prefix, val: &mut Option<u32>, since: &mut u32, proto: Proto, sub: u32, new: Option<u32>, q: &mut Queue) {
         if val.is_none() && new.is_none() {
             return;
         }
         let slot = val.unwrap_or(NONE);
         let before = self.best(slot, Group::active);
-        let mut slot = self.replace(slot, proto, sub, new);
+        let mut slot = self.replace(slot, since, proto, sub, new);
         let after = self.best(slot, Group::active);
         self.changed(vrf, *p, &mut slot, before, after, q);
         if new.is_some() && self.report_mask & 1 << proto as u32 != 0 && slot & FLAGS == INSTALLED && after.is_some_and(|a| a.proto == proto) {
@@ -691,7 +762,7 @@ impl Core {
                     }
                     _ => None,
                 };
-                let id = self.singles.insert(Single { key, overlay, refs: 0, installed: false });
+                let id = self.singles.insert(Single { key, overlay, refs: 0, installed: false, since: self.now });
                 self.single_ids.insert(key, id);
                 id
             }
@@ -1333,6 +1404,7 @@ impl Rib {
                 caps: Caps::ALL,
                 refused: Default::default(),
                 placed: Placed::default(),
+                now: seconds(),
             },
             vrfs: Default::default(),
             dying: vec![],
@@ -1489,7 +1561,8 @@ impl Rib {
         let key = Rc::new(key);
         let was_active = !resolved.is_empty();
         self.core.watch_group(&key, true);
-        let g = Group { key: key.clone(), refs: 0, resolved, was_active, kernel: None, lost: false, dies: None };
+        let told = told(&key.nhs, &resolved);
+        let g = Group { key: key.clone(), refs: 0, resolved, told, was_active, kernel: None, lost: false, dies: None, since: self.core.now };
         let id = self.core.groups.insert(g);
         self.core.group_ids.insert(key, id);
         id
@@ -1603,6 +1676,7 @@ impl Rib {
         if !self.vrfs.contains_key(&vrf) {
             return false;
         }
+        self.core.now = seconds();
         // Look up each used set of attributes once and hold on to it.
         let mut ids: Vec<[Option<u32>; 2]> = vec![[None; 2]; b.all_attrs().len()];
         // Routes that get labels, by position.
@@ -1638,7 +1712,7 @@ impl Rib {
             if let Some(n) = new {
                 core.paths[n].refs += 1;
             }
-            v.table.update(&op.prefix, |val| core.set(vrf, &op.prefix, val, proto, sub, new, &mut q));
+            v.table.update_at(&op.prefix, |val, since| core.set(vrf, &op.prefix, val, since, proto, sub, new, &mut q));
         }
         for id in ids.into_iter().flatten().flatten().chain(labeled.into_iter().map(|l| l.1)) {
             core.release_path(id);
@@ -1656,6 +1730,7 @@ impl Rib {
         if !self.vrfs.contains_key(&vrf) {
             return;
         }
+        self.core.now = seconds();
         let (id, sub) = match new {
             Ok(a) => {
                 let fec = self.fec(vrf, &p, proto);
@@ -1667,7 +1742,7 @@ impl Rib {
         };
         let (core, v) = (&mut self.core, self.vrfs.get_mut(&vrf).expect("checked"));
         let mut q = Queue { q4: &mut v.q4, q6: &mut v.q6 };
-        v.table.update(&p, |val| core.set(vrf, &p, val, proto, sub, id, &mut q));
+        v.table.update_at(&p, |val, since| core.set(vrf, &p, val, since, proto, sub, id, &mut q));
     }
 
     fn connected_attrs(ifindex: u32) -> RouteAttrs {
@@ -1727,7 +1802,7 @@ impl Rib {
         for v in self.vrfs.values_mut().filter(|v| vrf.is_none() || vrf == Some(v.id)) {
             let id = v.id;
             let mut q = Queue { q4: &mut v.q4, q6: &mut v.q6 };
-            v.table.for_each_mut(|p, slot| {
+            v.table.for_each_mut_at(|p, slot, since| {
                 let subs = core.candidates(*slot).into_iter().map(|c| core.paths[c].key).filter(|k| doomed(k));
                 let subs: Vec<(Proto, u32)> = subs.map(|k| (k.proto, k.sub())).collect();
                 if subs.is_empty() {
@@ -1735,7 +1810,7 @@ impl Rib {
                 }
                 let before = core.best(*slot, Group::active);
                 for (proto, s) in subs {
-                    *slot = core.replace(*slot, proto, s, None);
+                    *slot = core.replace(*slot, since, proto, s, None);
                 }
                 if before.is_some_and(|b| dying[b.group as usize]) && *slot & (QUEUED | FAILED) == 0 {
                     *slot &= !INSTALLED;
@@ -1900,7 +1975,8 @@ impl Rib {
         }
     }
 
-    fn status(&self, vrf: u32, addr: IpAddr, color: u32) -> NextHopStatus {
+    /// What a client that asks for this gets to know.
+    pub fn status(&self, vrf: u32, addr: IpAddr, color: u32) -> NextHopStatus {
         let mut r = self.resolver().gateway(vrf, addr, true, &mut vec![]);
         let policy = self.resolver().policy(color, addr, &mut vec![]);
         if !policy.is_empty() {
@@ -2109,9 +2185,21 @@ impl Rib {
         } else {
             new.iter().filter(|(i, r)| core.groups[*i].resolved != *r).map(|(i, _)| *i).collect()
         };
+        // Groups with a gateway that is behind another interface now.
+        let mut elsewhere = HashSet::new();
         for (i, resolved) in new {
             let g = &mut core.groups[i];
             g.was_active = g.active();
+            if g.resolved != resolved {
+                let told = told(&g.key.nhs, &resolved);
+                if g.told != told {
+                    g.told = told;
+                    // Whoever becomes active is told anyway.
+                    if core.redist_mask != 0 && g.active() && !resolved.is_empty() {
+                        elsewhere.insert(i);
+                    }
+                }
+            }
             // Routes with the next hops in them have to be written again.
             g.lost |= !core.caps.objects && g.kernel.is_some() && g.was_active && g.resolved != resolved;
             g.resolved = resolved;
@@ -2133,17 +2221,18 @@ impl Rib {
                 core.dirty_labels.insert(*l);
             }
         }
-        if scan {
+        if scan || !elsewhere.is_empty() {
             for v in self.vrfs.values_mut() {
                 let id = v.id;
                 let mut q = Queue { q4: &mut v.q4, q6: &mut v.q6 };
                 v.table.for_each_mut(|p, slot| {
                     let hit = |c: u32| {
-                        let g = &core.groups[core.paths[c].key.group];
-                        g.lost || g.active() != g.was_active
+                        let i = core.paths[c].key.group;
+                        let g = &core.groups[i];
+                        g.lost || g.active() != g.was_active || elsewhere.contains(&i)
                     };
                     let hit = match *slot & ID {
-                        i if *slot & MULTI != 0 => core.multis[i].iter().any(|c| hit(*c)),
+                        i if *slot & MULTI != 0 => core.multis[i].iter().any(|c| hit(c.0)),
                         NONE => false,
                         i => hit(i),
                     };
@@ -2171,6 +2260,11 @@ impl Rib {
                         }
                     }
                     core.changed(id, p, slot, before, after, &mut q);
+                    if let Some(a) = after.filter(|a| before == after && elsewhere.contains(&a.group)) {
+                        if core.redist_mask & 1 << a.proto as u32 != 0 && id < INTERNAL && concerns_others(&p) {
+                            core.tell(id, p, &a);
+                        }
+                    }
                 });
             }
             for g in core.groups.v.iter_mut().flatten() {
@@ -2431,7 +2525,7 @@ impl Rib {
         for v in self.vrfs.values().filter(|v| v.id < INTERNAL) {
             v.table.for_each(|p, slot| {
                 if let Some(k) = self.core.best(slot, Group::active).filter(|k| protos.contains(&k.proto) && concerns_others(&p)) {
-                    let r = RedistributedRoute { prefix: p, proto: k.proto, route: Some(self.core.attrs(&k)) };
+                    let r = RedistributedRoute { prefix: p, proto: k.proto, route: Some(self.core.told(&k)) };
                     out.push((VrfId(v.id), r));
                 }
             });
@@ -2473,9 +2567,9 @@ impl Rib {
     pub fn view(&self, vrf: u32, want: impl Fn(&Prefix, Proto, u32) -> bool, ifname: &dyn Fn(u32) -> String, json: bool) -> RouteView {
         let mut out = RouteView::default();
         let Some(v) = self.vrfs.get(&vrf) else { return out };
-        v.table.for_each(|p, slot| {
+        v.table.for_each_at(|p, slot, since| {
             let best = self.core.best(slot, Group::active);
-            for c in self.core.candidates(slot) {
+            for (c, since) in self.core.candidates_at(slot, since) {
                 let k = self.core.paths[c].key;
                 if !want(&p, k.proto, k.tag) {
                     continue;
@@ -2488,8 +2582,13 @@ impl Rib {
                     _ if slot & QUEUED != 0 => 'q',
                     _ => '*',
                 };
-                out.rows.push(RouteRow { prefix: p, from: v.source.map(|s| s.1), path: c, selected, mark });
-                out.paths.entry(c).or_insert_with(|| if json { self.describe_json(&k, ifname) } else { self.describe(&k, ifname) });
+                out.rows.push(RouteRow { prefix: p, from: v.source.map(|s| s.1), path: c, selected, mark, since });
+                out.paths.entry(c).or_insert_with(|| {
+                    let group = self.core.groups[k.group].kernel.is_some().then_some(self.core.id_base + GROUP_OFFSET + k.group);
+                    let text = if json { self.describe_json(&k, ifname) } else { self.describe(&k, ifname) };
+                    let g = &self.core.groups[k.group];
+                    Shown { proto: k.proto, distance: k.distance, metric: k.metric, tag: k.tag, group, hops: (g.key.nhs.nexthops().len(), g.resolved.len()), text }
+                });
             }
         });
         out
@@ -2558,9 +2657,10 @@ impl Rib {
         v.table.lookup(a, |p, s| self.core.best(s, Group::active).map(|_| p))
     }
 
-    fn describe(&self, k: &PathKey, ifname: &dyn Fn(u32) -> String) -> (Proto, String) {
+    /// MTU and next hops.
+    fn describe(&self, k: &PathKey, ifname: &dyn Fn(u32) -> String) -> String {
         let g = &self.core.groups[k.group];
-        let mut s = format!(" [{}/{}]", k.distance, k.metric);
+        let mut s = String::new();
         if let Some(m) = g.key.mtu {
             let _ = write!(s, " mtu {m}");
         }
@@ -2614,12 +2714,12 @@ impl Rib {
                 s.push_str(", backup");
             }
         }
-        (k.proto, s)
+        s
     }
 
     /// The part of a route's object that is the same for all with this path.
     /// `FIB` stands where installed next hops are marked.
-    fn describe_json(&self, k: &PathKey, ifname: &dyn Fn(u32) -> String) -> (Proto, String) {
+    fn describe_json(&self, k: &PathKey, ifname: &dyn Fn(u32) -> String) -> String {
         let g = &self.core.groups[k.group];
         let mut all = vec![];
         let one = |gw: Option<IpAddr>, i: u32, encap: &Encap| {
@@ -2633,15 +2733,7 @@ impl Rib {
                 j["interfaceIndex"] = json!(i);
                 j["interfaceName"] = json!(ifname(i));
             }
-            match encap {
-                Encap::None => {}
-                Encap::Mpls(l) => j["labels"] = json!(l.as_slice()),
-                Encap::Srv6(l) => j["seg6"] = json!(l.as_slice().iter().map(ToString::to_string).collect::<Vec<_>>()),
-                Encap::Vxlan { vni, router_mac } => {
-                    j["vni"] = json!(*vni);
-                    j["rmac"] = json!(crate::config::fmt_mac(router_mac));
-                }
-            }
+            encap_json(encap, &mut j);
             j
         };
         for (i, h) in g.key.nhs.nexthops().iter().enumerate() {
@@ -2690,9 +2782,12 @@ impl Rib {
         if let Some(m) = g.key.mtu {
             j["mtu"] = json!(m);
         }
+        if k.tag != 0 {
+            j["tag"] = json!(k.tag);
+        }
         let j = j.to_string();
         // Without the braces.
-        (k.proto, j[1..j.len() - 1].into())
+        j[1..j.len() - 1].into()
     }
 
     pub fn json_labels(&self, ifname: &dyn Fn(u32) -> String) -> Json {
@@ -2706,9 +2801,16 @@ impl Rib {
                         j["vrf"] = json!(if *v == 0 { "default".into() } else { ifname(*v) });
                         all.push(j);
                     }
+                    Lfe::Forward(g) if !self.core.groups[*g].active() => {
+                        let mut j = base();
+                        j["installed"] = json!(false);
+                        all.push(j);
+                    }
                     Lfe::Forward(g) => all.extend(self.core.groups[*g].resolved.iter().map(|r| {
                         let mut j = base();
-                        let labels = if let Encap::Mpls(l) = &r.encap { l.as_slice() } else { &[] };
+                        // Without a label for the next router: implicit null.
+                        let labels = if let Encap::Mpls(l) = &r.encap { l.as_slice() } else { &[3] };
+                        j["outLabel"] = json!(labels[0]);
                         j["outLabelStack"] = json!(labels);
                         if let Some(a) = r.gw {
                             j["nexthop"] = json!(a.to_string());
@@ -2719,26 +2821,6 @@ impl Rib {
                 }
             }
             (l.to_string(), json!({ "inLabel": *l, "installed": e.installed, "nexthops": all }))
-        }))
-    }
-
-    pub fn json_groups(&self, ifname: &dyn Fn(u32) -> String) -> Json {
-        let ids = self.core.groups.iter().filter_map(|(i, g)| Some((i, g, g.kernel.as_ref()?)));
-        Json::from_iter(ids.map(|(i, g, k)| {
-            let hops = k.iter().filter_map(|(id, w)| {
-                let n = self.core.singles.v.get(*id as usize)?.as_ref()?;
-                let mut j = json!({ "id": self.core.id_base + id, "weight": *w as u32 });
-                match n.key.ifindex {
-                    0 => j["blackhole"] = json!(true),
-                    i => j["interfaceName"] = json!(ifname(i)),
-                }
-                if let Some(a) = n.key.gw {
-                    j["ip"] = json!(a.to_string());
-                }
-                Some(j)
-            }).collect::<Vec<_>>();
-            let id = self.core.id_base + GROUP_OFFSET + i;
-            (id.to_string(), json!({ "vrf": if g.key.vrf == 0 { "default".into() } else { ifname(g.key.vrf) }, "refCount": g.refs, "installed": true, "nexthops": hops }))
         }))
     }
 
@@ -2766,21 +2848,6 @@ impl Rib {
         }
         out
     }
-
-    pub fn show_groups(&self, ifname: &dyn Fn(u32) -> String) -> String {
-        let mut s = String::new();
-        for (i, g) in self.core.groups.iter() {
-            let Some(k) = &g.kernel else { continue };
-            let _ = writeln!(s, "ID: {} (kernel) VRF {} paths {}", self.core.id_base + GROUP_OFFSET + i, if g.key.vrf == 0 { "default".into() } else { ifname(g.key.vrf) }, g.refs);
-            for (id, w) in k {
-                if let Some(Some(n)) = self.core.singles.v.get(*id as usize) {
-                    let gw = n.key.gw.map_or("blackhole or attached".into(), |a| format!("via {a}"));
-                    let _ = writeln!(s, "     {} {gw} dev {} weight {w}", self.core.id_base + id, ifname(n.key.ifindex));
-                }
-            }
-        }
-        s
-    }
 }
 
 impl VrfRib {
@@ -2802,6 +2869,18 @@ fn fmt_encap(e: &Encap) -> String {
     }
 }
 
+fn encap_json(encap: &Encap, j: &mut Json) {
+    match encap {
+        Encap::None => {}
+        Encap::Mpls(l) => j["labels"] = json!(l.as_slice()),
+        Encap::Srv6(l) => j["seg6"] = json!(l.as_slice().iter().map(ToString::to_string).collect::<Vec<_>>()),
+        Encap::Vxlan { vni, router_mac } => {
+            j["vni"] = json!(*vni);
+            j["rmac"] = json!(crate::config::fmt_mac(router_mac));
+        }
+    }
+}
+
 /// Name of a member that is only true for installed routes.
 pub const FIB: &str = "\u{1}fib";
 /// How it looks when written.
@@ -2816,12 +2895,28 @@ pub struct RouteRow {
     pub selected: bool,
     /// '*' installed, 'q' queued, 'r' refused by the kernel, ' ' not selected
     pub mark: char,
+    /// See [`seconds`].
+    pub since: u32,
+}
+
+/// What routes have in common.
+pub struct Shown {
+    pub proto: Proto,
+    pub distance: u8,
+    pub metric: u32,
+    pub tag: u32,
+    /// The id of the group that the kernel has.
+    pub group: Option<u32>,
+    /// How many next hops the protocol has given, and how many there are in the end.
+    pub hops: (usize, usize),
+    /// The rest, as text or as members of an object.
+    pub text: String,
 }
 
 #[derive(Default)]
 pub struct RouteView {
     pub rows: Vec<RouteRow>,
-    pub paths: FastMap<u32, (Proto, String)>,
+    pub paths: FastMap<u32, Shown>,
     /// Id, name and table of the VRF.
     pub vrf: (u32, String, u32),
     pub json: bool,
@@ -2829,4 +2924,14 @@ pub struct RouteView {
     pub titled: bool,
     /// Routes that others have made and that were not asked for.
     pub hidden: usize,
+    /// All that there is to say about each route.
+    pub detail: bool,
+    /// With the ids of the next hop groups.
+    pub ids: bool,
+    /// Only how many next hops there are.
+    pub counts: bool,
+    /// These are addresses of this router.
+    pub local: bool,
+    /// Without next hops and prefixes, for programs.
+    pub brief: bool,
 }

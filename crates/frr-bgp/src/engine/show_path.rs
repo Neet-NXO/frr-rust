@@ -14,6 +14,8 @@ const ORIGIN: [&str; 3] = ["IGP", "EGP", "incomplete"];
 
 /// Which paths of a table to show.
 pub(super) type Want<'a> = &'a dyn Fn(KeyRef<'_>, DestId, &Path) -> bool;
+/// A path in full, with these attributes: of the table, or as they were received or sent.
+type Shown<'a> = (Path, &'a Rank, &'a Attrs);
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Style {
@@ -23,6 +25,8 @@ pub(super) enum Style {
     Detail,
     /// Paths that policy refused, and others as they were received.
     Received,
+    /// The same in full.
+    ReceivedDetail,
     /// Labels of the routes.
     Tags,
     /// Gateways and router MACs.
@@ -219,7 +223,61 @@ impl Engine {
     }
 
     /// One line after the status, or more if the name is long.
-    pub(super) fn short(&self, o: &mut String, f: Family, name: &str, a: &Attrs, src: Option<&Peer>) {
+    /// The instance to which the next hop belongs if it is not the one of the table, and whether we
+    /// announce ourselves instead of it.
+    fn leaked(&self, inst: usize, f: Family, a: &Attrs) -> (Option<usize>, bool) {
+        let other = (f != Family::Evpn && a.scope as usize != inst).then_some(a.scope as usize).filter(|i| *i < self.insts.len());
+        let own = other.is_some() && matches!(f, Family::V4Unicast | Family::V6Unicast) && !a.x().chosen_nh;
+        (other, own || a.has(attr::F_SELF))
+    }
+
+    /// All next hops. `r`: with all about each.
+    pub(super) fn hops_json(&self, f: Family, a: &Attrs, src: Option<&Peer>, r: Option<&Rank>) -> Value {
+        let ll = a.x().nh_ll.filter(|l| *l != [0; 16]).map(|l| IpAddr::V6(l.into()));
+        let via_ll = ll.is_some() && ll == Some(tracked_nexthop(a));
+        let one = |ip: IpAddr, used: bool, local: bool| {
+            let mut m = Map::new();
+            m.insert("ip".into(), ip.to_string().into());
+            let host = match src {
+                    Some(p) => p.hostname(),
+                    None => Some(self.hostname.as_str()).filter(|h| !h.is_empty()),
+                };
+                m.extend(host.map(|h| ("hostname".into(), h.into())));
+            m.insert("afi".into(), if ip.is_ipv4() { "ipv4" } else { "ipv6" }.into());
+            if ip.is_ipv6() {
+                m.insert("scope".into(), if local { "link-local" } else { "global" }.into());
+                if !local {
+                    m.insert("linkLocalOnly".into(), matches!(ip, IpAddr::V6(x) if x.is_unicast_link_local()).into());
+                }
+                m.insert("length".into(), if ll.is_some() { 32 } else { 16 }.into());
+            }
+            if let Some(r) = r {
+                m.insert("metric".into(), r.metric.into());
+                m.insert("accessible".into(), r.valid.into());
+            }
+            if used {
+                m.insert("used".into(), true.into());
+            }
+            Value::from(m)
+        };
+        let mut v = vec![one(nexthop(f, a), !via_ll, false)];
+        v.extend(ll.map(|l| one(scope::bare(l), via_ll, true)));
+        v.into()
+    }
+
+    /// The same as JSON.
+    fn leaked_json(&self, inst: usize, f: Family, a: &Attrs, m: &mut Map<String, Value>) {
+        let (vrf, own) = self.leaked(inst, f, a);
+        if let Some(v) = vrf {
+            m.insert("nhVrfId".into(), self.insts[v].vrf.0.into());
+            m.insert("nhVrfName".into(), self.vname(v).into());
+        }
+        if own {
+            m.insert("announceNexthopSelf".into(), true.into());
+        }
+    }
+
+    pub(super) fn short(&self, o: &mut String, inst: usize, f: Family, name: &str, a: &Attrs, src: Option<&Peer>) {
         // What was written since `start` is a column of this width.
         let fill = |o: &mut String, start: usize, width: usize, next: usize| match width.saturating_sub(o.len() - start) {
             0 => {
@@ -236,11 +294,14 @@ impl Engine {
             let start = o.len();
             o.push_str(name);
             fill(o, start, if self.wide { 45 } else { 17 }, 20);
-            // Our own IPv6 routes have no next hop yet.
-            let own = f == Family::V6Unicast && a.nexthop == IpAddr::V4(Ipv4Addr::UNSPECIFIED);
             let start = o.len();
-            text::address(o, if own { Ipv6Addr::UNSPECIFIED.into() } else { scope::bare(a.nexthop) });
+            text::address(o, nexthop(f, a));
             o.push_str(&self.nexthop_host(src));
+            let (vrf, own) = self.leaked(inst, f, a);
+            if let Some(v) = vrf.filter(|v| self.insts[*v].conf.vrf.is_some()) {
+                let _ = write!(o, "@{}", self.insts[v].vrf.0);
+            }
+            o.push_str(if own { "<" } else { "" });
             fill(o, start, if self.wide { 41 } else { 16 }, 36);
         }
         let (med, worst) = (a.has(attr::F_MED), src.is_some_and(|s| self.insts[s.inst].conf.med_missing_worst));
@@ -265,6 +326,13 @@ impl Engine {
             if !a.ecomm.is_empty() {
                 let _ = writeln!(o, "{:20}{}", "", attr::ecomm_string(a));
             }
+        }
+        if f.vpn() {
+            let _ = write!(o, "    UN={} EC{{{}}}", nexthop(f, a), attr::ecomm_string(a));
+            if a.label != 0 {
+                let _ = write!(o, " label={}", a.label >> 4);
+            }
+            o.push('\n');
         }
     }
 
@@ -292,12 +360,12 @@ impl Engine {
     }
 
     /// A line of an EVPN network as JSON.
-    pub(super) fn path_short_json(&self, tab: &Tab, d: DestId, name: &str, p: &Path, r: &Rank) -> Value {
-        self.short_json(Family::Evpn, name, p, r, &self.store.get(p.attr).attrs, self.source(tab, d, p), 0)
+    pub(super) fn path_short_json(&self, inst: usize, tab: &Tab, d: DestId, name: &str, p: &Path, r: &Rank) -> Value {
+        self.short_json(inst, Family::Evpn, name, p, r, &self.store.get(p.attr).attrs, self.source(tab, d, p), 0)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn short_json(&self, f: Family, name: &str, p: &Path, r: &Rank, a: &Attrs, src: Option<&Peer>, rpki: u8) -> Value {
+    fn short_json(&self, inst: usize, f: Family, name: &str, p: &Path, r: &Rank, a: &Attrs, src: Option<&Peer>, rpki: u8) -> Value {
         let mut m = Map::new();
         let flags = [
             ("valid", r.valid),
@@ -336,25 +404,20 @@ impl Engine {
         if a.label != 0 {
             m.insert("remoteLabel".into(), (a.label >> 4).into());
         }
-        let nh = scope::bare(a.nexthop);
-        let mut nh = json!({ "ip": nh.to_string(), "afi": if nh.is_ipv4() { "ipv4" } else { "ipv6" }, "used": true });
-        if let Some(h) = src.and_then(Peer::hostname) {
-            nh["hostname"] = h.into();
-        }
-        m.insert("nexthops".into(), json!([nh]));
+        self.leaked_json(inst, f, a, &mut m);
+        m.insert("nexthops".into(), self.hops_json(f, a, src, None));
         m.into()
     }
 
     /// Everything about one path.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn detail(&self, o: &mut String, inst: usize, f: Family, tab: &Tab, d: DestId, p: &Path, r: &Rank) {
-        let a = &self.store.get(p.attr).attrs;
+    pub(super) fn detail(&self, o: &mut String, inst: usize, f: Family, tab: &Tab, d: DestId, p: &Path, r: &Rank, a: &Attrs) {
         let x = a.x();
         let src = self.source(tab, d, p);
         if f == Family::Evpn {
             let _ = writeln!(o, "  Route {}{}", name_of(f, tab.t.key(d)), evpn_vni(a).map_or(String::new(), |v| format!(" VNI {v}")));
         }
-        if let Some((from, vni)) = self.imported_from(inst, p, d, tab) {
+        if let Some((from, vni)) = self.imported_from(inst, f, p) {
             let _ = writeln!(o, "  Imported from {from}{vni}");
         }
         let path = self.path_text(a);
@@ -376,16 +439,24 @@ impl Engine {
                 let _ = write!(o, ", ({s})");
             }
         }
-        let _ = write!(o, "\n    {}{}", scope::bare(a.nexthop), self.nexthop_host(src));
+        let _ = write!(o, "\n    {}{}", nexthop(f, a), self.nexthop_host(src));
         if !r.valid {
             *o += " (inaccessible)";
         } else if r.metric > 0 {
             let _ = write!(o, " (metric {})", r.metric);
         }
         let _ = match src {
-            Some(s) => writeln!(o, " from {} ({})", self.shown(s), Ipv4Addr::from(x.originator.unwrap_or(s.remote_id))),
-            None => writeln!(o, " from 0.0.0.0 ({})", self.insts[inst].router_id),
+            Some(s) => write!(o, " from {} ({})", self.shown(s), Ipv4Addr::from(x.originator.unwrap_or(s.remote_id))),
+            None => write!(o, " from 0.0.0.0 ({})", self.insts[inst].router_id),
         };
+        let (vrf, own) = self.leaked(inst, f, a);
+        if let Some(v) = vrf {
+            let _ = write!(o, " vrf {}({})", self.vname(v), self.insts[v].vrf.0);
+        }
+        *o += if own { " announce-nh-self\n" } else { "\n" };
+        if let Some(l) = x.nh_ll.filter(|l| *l != [0; 16]).map(|l| IpAddr::V6(l.into())) {
+            let _ = writeln!(o, "    ({}){}", scope::bare(l), if tracked_nexthop(a) == l { " (used)" } else { "" });
+        }
         let _ = write!(o, "      Origin {}", ORIGIN[a.origin.min(2) as usize]);
         if a.has(attr::F_MED) {
             let _ = write!(o, ", metric {}", a.med);
@@ -425,7 +496,8 @@ impl Engine {
         if r.multi {
             *o += ", multipath";
         }
-        match self.rpki_state(inst, f, tab.t.key(d), a) {
+        // Our own AS is in front of what is sent.
+        match self.rpki_state(inst, f, tab.t.key(d), &self.store.get(p.attr).attrs) {
             crate::rpki::VALID => *o += ", rpki validation-state: valid",
             crate::rpki::INVALID => *o += ", rpki validation-state: invalid",
             crate::rpki::NOT_FOUND => *o += ", rpki validation-state: not found",
@@ -450,6 +522,9 @@ impl Engine {
         }
         if a.label != 0 {
             let _ = writeln!(o, "      Remote label: {}", a.label >> 4);
+        }
+        if let Some((kind, label, id)) = pmsi(a) {
+            let _ = writeln!(o, "      PMSI Tunnel Type: {kind}, label: {label}{}", id.map_or(String::new(), |i| format!(", ID: {i}")));
         }
         if let Some((_, s)) = attr::srv6_service(a) {
             // Reserved octet, SID information (1), length, reserved, SID.
@@ -476,29 +551,27 @@ impl Engine {
     }
 
     /// Where a leaked path came from: its table or route, and its VNI.
-    fn imported_from(&self, inst: usize, p: &Path, _d: DestId, _tab: &Tab) -> Option<(String, String)> {
+    fn imported_from(&self, inst: usize, f: Family, p: &Path) -> Option<(String, String)> {
         if p.peer != LOCAL || p.path_id < PID_IMPORT {
             return None;
         }
-        let f = if p.path_id >= PID_IMPORT_EVPN {
-            Family::Evpn
-        } else if self.insts[inst].conf.vrf.is_none() {
-            return None;
-        } else {
-            return Some(("the VPN table".into(), String::new()));
+        let evpn = p.path_id >= PID_IMPORT_EVPN;
+        let (j, from) = match evpn {
+            true => (self.evpn.inst?, Family::Evpn),
+            false if self.insts[inst].conf.vrf.is_none() => return None,
+            false => (self.insts.iter().position(|x| x.conf.vrf.is_none())?, vpn::vpn_of(f)),
         };
-        let j = self.evpn.inst?;
-        let t = self.insts[j].tabs[f as usize].as_ref()?;
-        let d = p.path_id - PID_IMPORT_EVPN;
+        let t = self.insts[j].tabs[from as usize].as_ref()?;
+        let d = (p.path_id - if evpn { PID_IMPORT_EVPN } else { PID_IMPORT }) & !(0x3f << vpn::NTH);
         if t.t.paths(d).is_empty() {
             return None;
         }
         let vni = self.store.get(p.attr).attrs.x().overlay.map_or(String::new(), |o| format!(", VNI {}", o.vni));
-        Some((t.t.key(d).display(f), vni))
+        Some((t.t.key(d).display(from), vni))
     }
 
-    pub(super) fn detail_json(&self, inst: usize, f: Family, tab: &Tab, d: DestId, p: &Path, r: &Rank) -> Value {
-        let a = &self.store.get(p.attr).attrs;
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn detail_json(&self, inst: usize, f: Family, tab: &Tab, d: DestId, p: &Path, r: &Rank, a: &Attrs) -> Value {
         let x = a.x();
         let src = self.source(tab, d, p);
         let mut m = Map::new();
@@ -513,7 +586,7 @@ impl Engine {
                 put("esi", nlri::octets(&n.esi).into());
             }
         }
-        if let Some((from, _)) = self.imported_from(inst, p, d, tab) {
+        if let Some((from, _)) = self.imported_from(inst, f, p) {
             put("importedFrom", from.into());
         }
         let segments: Vec<Value> = aspath::segments(&a.as_path)
@@ -590,6 +663,16 @@ impl Engine {
         if a.label != 0 {
             put("remoteLabel", (a.label >> 4).into());
         }
+        if let Some((kind, label, id)) = pmsi(a) {
+            put("pmsi", json!({ "tunnelType": kind, "label": label, "id": id.map(|i| i.to_string()) }));
+        }
+        if let Some(sid) = attr::srv6_sid(a) {
+            put("remoteSid", std::net::Ipv6Addr::from(sid).to_string().into());
+        }
+        if let Some(v) = x.overlay {
+            put("vni", v.vni.to_string().into());
+            put("overlay", json!({ "vni": v.vni, "routerMac": nlri::octets(&v.router_mac) }));
+        }
         if let Some(v) = ls::attr_of(a) {
             put("linkStateAttrs", crate::wire::ls::attr_json(v));
         }
@@ -599,17 +682,14 @@ impl Engine {
         let (t, s) = when((self.now() - p.time) as u64);
         put("lastUpdate", json!({ "epoch": t, "string": date(t) }));
         put("lastUpdateStr", s.into());
-        let nh = scope::bare(a.nexthop);
-        let mut nh = json!({ "ip": nh.to_string(), "afi": if nh.is_ipv4() { "ipv4" } else { "ipv6" }, "metric": r.metric, "accessible": r.valid, "used": true });
+        put("nexthops", self.hops_json(f, a, src, Some(r)));
         let mut peer = match src {
             Some(s) => json!({ "peerId": s.name(), "routerId": Ipv4Addr::from(s.remote_id).to_string(), "type": Self::internal(src) }),
             None => json!({ "peerId": "0.0.0.0", "routerId": self.insts[inst].router_id.to_string() }),
         };
         if let Some(h) = src.and_then(Peer::hostname) {
-            nh["hostname"] = h.into();
             peer["hostname"] = h.into();
         }
-        put("nexthops", json!([nh]));
         put("peer", peer);
         m.into()
     }
@@ -631,16 +711,21 @@ impl Engine {
 
     /// One destination in full.
     pub(super) fn entry(&self, inst: usize, f: Family, tab: &Tab, d: DestId, ranks: &[Rank], want: Want<'_>, js: bool) -> Option<(String, Value)> {
+        let shown = tab.t.paths(d).iter().zip(ranks).filter(|(p, _)| want(tab.t.key(d), d, p));
+        self.entry_of(inst, f, tab, d, ranks, shown.map(|(p, r)| (*p, r, &self.store.get(p.attr).attrs)).collect(), js)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn entry_of(&self, inst: usize, f: Family, tab: &Tab, d: DestId, ranks: &[Rank], list: Vec<Shown<'_>>, js: bool) -> Option<(String, Value)> {
         let k = tab.t.key(d);
         let paths = tab.t.paths(d);
-        let list: Vec<(&Path, &Rank)> = paths.iter().zip(ranks).filter(|(p, _)| want(k, d, p)).collect();
         if list.is_empty() {
             return None;
         }
         if let (Family::V4Flowspec | Family::V6Flowspec, KeyRef::Raw(raw)) = (f, k) {
             let (mut o, mut v) = (String::new(), vec![]);
-            for (p, r) in list {
-                self.rule(&mut o, &mut v, f, raw, p, r);
+            for (p, r, a) in list {
+                self.rule(&mut o, &mut v, f, raw, &p, r, a);
             }
             return Some((o, v.into()));
         }
@@ -653,7 +738,7 @@ impl Engine {
                 m.insert("rd".into(), rd.to_string().into());
             }
             if f == Family::Evpn {
-                m.extend(evpn_fields(&self.store.get(list[0].0.attr).attrs, true));
+                m.extend(evpn_fields(list[0].2, true));
             }
             if let (Family::LinkState, KeyRef::Raw(raw)) = (f, k) {
                 m.insert("nlriStr".into(), k.display(f).into());
@@ -670,7 +755,7 @@ impl Engine {
             m.insert("pathCount".into(), known.into());
             m.insert("multiPathCount".into(), ranks.iter().filter(|r| r.multi || r.best).count().into());
             m.insert("flags".into(), json!({ "bestPathExists": ranks.iter().any(|r| r.best) }));
-            let v: Vec<Value> = list.iter().map(|(p, r)| self.detail_json(inst, f, tab, d, p, r)).collect();
+            let v: Vec<Value> = list.iter().map(|(p, r, a)| self.detail_json(inst, f, tab, d, p, r, a)).collect();
             m.insert("paths".into(), if f == Family::Evpn { v.into_iter().map(|x| json!([x])).collect::<Vec<_>>().into() } else { v.into() });
             return Some((String::new(), m.into()));
         }
@@ -700,16 +785,16 @@ impl Engine {
         } else {
             let _ = writeln!(o, "  Advertised to peers:\n  {}", to.iter().map(|p| self.shown(p)).collect::<Vec<_>>().join(" "));
         }
-        for (p, r) in list {
-            self.detail(&mut o, inst, f, tab, d, p, r);
+        for (p, r, a) in list {
+            self.detail(&mut o, inst, f, tab, d, &p, r, a);
         }
         Some((o, Value::Null))
     }
 
     /// One Flowspec rule.
-    fn rule(&self, o: &mut String, js: &mut Vec<Value>, f: Family, raw: &[u8], p: &Path, r: &Rank) {
+    #[allow(clippy::too_many_arguments)]
+    fn rule(&self, o: &mut String, js: &mut Vec<Value>, f: Family, raw: &[u8], p: &Path, r: &Rank, a: &Attrs) {
         let v6 = f == Family::V6Flowspec;
-        let a = &self.store.get(p.attr).attrs;
         let age = super::show::uptime(self.now().saturating_sub(p.time) as u64);
         let mut act = attr::ecomm_string(a);
         for t in flow::ipv6_targets(a) {
@@ -736,40 +821,51 @@ impl Engine {
 
     /// All routes that `want` accepts, in parts.
     pub(super) fn show_table(&self, inst: usize, f: Family, style: Style, js: bool, cur: &mut Option<Cursor>, want: Want<'_>) -> String {
-        let Some(tab) = self.insts[inst].tabs[f.table() as usize].as_ref() else {
-            *cur = None;
-            return if js { "{}\n".into() } else { String::new() };
-        };
         let i = &self.insts[inst];
+        // What begins the JSON of a table.
+        let bare = matches!(style, Style::Each | Style::Detail);
+        let head = |version: u64| match f {
+            Family::Evpn if bare => "{".into(),
+            Family::Evpn => format!("{{ \"bgpTableVersion\": {version}, \"bgpLocalRouterId\": \"{}\", \"defaultLocPrf\": {}, \"localAS\": {},", i.router_id, i.conf.default_local_pref, i.conf.asn),
+            _ => format!(
+                "{{ \"vrfId\": {}, \"vrfName\": {}, \"tableVersion\": {version}, \"routerId\": \"{}\", \"defaultLocPrf\": {}, \"localAS\": {}, \"routes\": {{{}",
+                i.vrf.0, json!(i.conf.vrf.as_deref().unwrap_or("default")), i.router_id, i.conf.default_local_pref, i.conf.asn, if rd_family(f) { "\"routeDistinguishers\": {" } else { "" }
+            ),
+        };
+        let Some(tab) = i.tabs[f.table() as usize].as_ref() else {
+            *cur = None;
+            return match js {
+                true if matches!(f, Family::V4Flowspec | Family::V6Flowspec) && style == Style::Detail => "[]\n".into(),
+                true if f == Family::Evpn => head(0) + "\"numPrefix\": 0, \"numPaths\": 0, \"totalPrefix\": 0 }\n",
+                true => head(0) + if rd_family(f) { "}" } else { "" } + "}, \"totalRoutes\": 0, \"totalPaths\": 0, \"numRoutes\": 0 }\n",
+                false => "No BGP prefixes displayed, 0 exist\n".into(),
+            };
+        };
         let mut o = Cursor::paper(cur);
         // Rules in full: their own format, without a head.
-        let rules = style == Style::Detail && matches!(f, Family::V4Flowspec | Family::V6Flowspec);
+        let detail = matches!(style, Style::Detail | Style::ReceivedDetail);
+        let rules = detail && matches!(f, Family::V4Flowspec | Family::V6Flowspec);
         let mut c = cur.take().unwrap_or_else(|| {
             if rules {
                 o += if js { "[" } else { "" };
             } else if !js {
                 // Without routes there is no head for EVPN, so it waits for the first one.
                 if f != Family::Evpn {
-                    o = self.table_head(inst, f, tab.version, style);
+                    o = self.table_head(inst, f, tab.version, if detail { Style::Detail } else { style });
                 }
-            } else if f == Family::Evpn {
-                o.push('{');
             } else {
-                let _ = write!(
-                    o,
-                    "{{ \"vrfId\": {}, \"vrfName\": {}, \"tableVersion\": {}, \"routerId\": \"{}\", \"defaultLocPrf\": {}, \"localAS\": {}, \"routes\": {{",
-                    i.vrf.0, json!(i.conf.vrf.as_deref().unwrap_or("default")), tab.version, i.router_id, i.conf.default_local_pref, i.conf.asn
-                );
-                if rd_family(f) {
-                    o += "\"routeDistinguishers\": {";
-                }
+                o += &head(tab.version);
             }
             Cursor::new(&tab.t)
         });
-        let refused = style == Style::Received;
+        let refused = matches!(style, Style::Received | Style::ReceivedDetail);
+        let attrs = |p: &Path| &self.store.get(if refused { self.store.raw(p.attr) } else { p.attr }).attrs;
         let want = |k: KeyRef<'_>, d: DestId, p: &Path| (refused || p.flags & P_FILTERED == 0) && want(k, d, p);
         let (mut ranks, mut name) = (vec![], String::new());
-        let done = self.judge(inst, f.table(), tab, js || style == Style::Detail, |judge| {
+        let brief = js && self.brief && !rules;
+        // The number of routes with a distinguisher, behind the last one.
+        let rd_end = |c: &Cursor| format!("{}\"numRoutes\": {} }}", if c.first { "" } else { ", " }, c.shown - c.rd_from);
+        let done = self.judge(inst, f.table(), tab, js || detail, |judge| {
             c.step(tab, |c, d| {
                 let k = tab.t.key(d);
                 if !tab.t.paths(d).iter().any(|p| want(k, d, p)) {
@@ -784,12 +880,17 @@ impl Engine {
                         }
                         let _ = writeln!(o, "Route Distinguisher: {rd}");
                     } else {
-                        let _ = write!(o, "{}\n\"{rd}\": {{", if c.rd.is_some() { "}," } else { "" });
+                        if c.rd.is_some() {
+                            o += &if f == Family::Evpn { rd_end(c) } else { "}".into() };
+                            o.push(',');
+                        }
+                        let _ = write!(o, "\n\"{rd}\": {{");
                         if f == Family::Evpn {
                             let _ = write!(o, "\"rd\": \"{rd}\",");
                         }
                     }
                     c.rd = Some(rd.0);
+                    c.rd_from = c.shown;
                     c.first = true;
                 }
                 name.clear();
@@ -802,8 +903,16 @@ impl Engine {
                     _ => None,
                 };
                 let sep = if std::mem::replace(&mut c.first, false) { "" } else { "," };
-                if style == Style::Detail {
-                    let Some((s, v)) = self.entry(inst, f, tab, d, &ranks, &want, js) else { return };
+                if brief {
+                    let n = tab.t.paths(d).iter().filter(|p| want(k, d, p)).count();
+                    let _ = write!(o, "{sep}\n{}: {}", json!(flow.map_or(name.clone(), |r| format!("{name}/{}", r.len()))), brief_json(&ranks, n));
+                    c.paths += n;
+                    c.shown += 1;
+                    return;
+                }
+                if detail {
+                    let shown = tab.t.paths(d).iter().zip(&ranks).filter(|(p, _)| want(k, d, p)).map(|(p, r)| (*p, r, attrs(p)));
+                    let Some((s, v)) = self.entry_of(inst, f, tab, d, &ranks, shown.collect(), js) else { return };
                     if js && flow.is_some() {
                         let _ = write!(o, "{sep}\n{v}");
                     } else if js {
@@ -817,12 +926,12 @@ impl Engine {
                 }
                 let mut list = vec![];
                 for (n, (p, r)) in tab.t.paths(d).iter().zip(&ranks).filter(|(p, _)| want(k, d, p)).enumerate() {
-                    let a = &self.store.get(if refused { self.store.raw(p.attr) } else { p.attr }).attrs;
+                    let a = attrs(p);
                     let src = self.source(tab, d, p);
                     let rpki = self.rpki_state(inst, f, k, a);
                     c.paths += 1;
                     if js {
-                        let mut v = self.short_json(f, &name, p, r, a, src, rpki);
+                        let mut v = self.short_json(inst, f, &name, p, r, a, src, rpki);
                         if let (Some(raw), Some(m)) = (flow, v.as_object_mut()) {
                             for k in ["nexthops", "prefix", "prefixLen", "network"] {
                                 m.remove(k);
@@ -841,13 +950,18 @@ impl Engine {
                     let name = each.as_deref().unwrap_or(if n == 0 { &name[..] } else { "" });
                     match style {
                         Style::Tags | Style::Overlay => self.special(&mut o, style, name, a),
-                        _ => self.short(&mut o, f, name, a, src),
+                        _ => self.short(&mut o, inst, f, name, a, src),
                     }
                 }
                 if js {
                     let list = Value::from(list);
                     let _ = match f {
-                        Family::Evpn => write!(o, "{sep}\n{}: {}", json!(name), json!({ "prefix": name, "paths": list })),
+                        Family::Evpn => {
+                            let mut v = brief_json(&ranks, list.as_array().map_or(0, Vec::len));
+                            v["prefix"] = name.as_str().into();
+                            v["paths"] = list;
+                            write!(o, "{sep}\n{}: {v}", json!(name))
+                        }
                         _ => write!(o, "{sep}\n{}: {list}", json!(flow.map_or(name.clone(), |r| format!("{name}/{}", r.len())))),
                     };
                 }
@@ -868,7 +982,14 @@ impl Engine {
             return o;
         }
         let _ = match (js, f) {
-            (true, Family::Evpn) => writeln!(o, "{}{}\"numPrefix\": {n}, \"numPaths\": {m} }}", if c.rd.is_some() { "\n}" } else { "" }, if c.rd.is_some() { "," } else { "" }),
+            (true, Family::Evpn) => {
+                if c.rd.is_some() {
+                    o += &rd_end(&c);
+                    o.push(',');
+                }
+                let total = if bare { String::new() } else { format!(", \"totalPrefix\": {}", tab.t.len()) };
+                writeln!(o, "\n\"numPrefix\": {n}, \"numPaths\": {m}{total} }}")
+            }
             (true, _) => {
                 if rd_family(f) {
                     o += if c.rd.is_some() { "}}" } else { "}" };
@@ -888,8 +1009,15 @@ impl Engine {
     }
 
     /// `show bgp A.B.C.D[/M]`, or a route by its name.
-    pub(super) fn show_route(&self, inst: usize, f: Family, p: &str, js: bool, only: &str, rd: Option<RouteDist>) -> String {
-        let none = || if js { "{}\n".into() } else { "% Network not in table\n".into() };
+    pub(super) fn show_route(&self, inst: usize, f: Family, p: &str, js: bool, only: [&str; 2], rd: Option<RouteDist>) -> String {
+        // A `network` that the RIB does not have is not in the table either.
+        let i = &self.insts[inst];
+        let waits = || p.parse::<Prefix>().is_ok_and(|q| i.conf.import_check && i.conf.af[f as usize].networks.iter().any(|n| n.prefix == q && !n.backdoor) && !i.rib_routes.contains_key(&q));
+        let none = || match js {
+            true => "{}\n".into(),
+            false if waits() => format!("% Network not in table: 'network {p}' waits for this route in the RIB (bgp network import-check)\n"),
+            false => "% Network not in table\n".into(),
+        };
         let Some(tab) = self.insts[inst].tabs[f.table() as usize].as_ref() else { return none() };
         // EVPN routes: for hosts and prefixes.
         let covers = |d: DestId| match f {
@@ -926,12 +1054,15 @@ impl Engine {
         self.judge(inst, f.table(), tab, true, |judge| {
             for d in found {
                 judge(d, &mut ranks);
-                let shown: Vec<bool> = tab.t.paths(d).iter().zip(&ranks).map(|(p, r)| p.flags & P_FILTERED == 0 && match only {
+                let state = |p: &Path| self.rpki_state(inst, f, tab.t.key(d), &self.store.get(p.attr).attrs);
+                let shown: Vec<bool> = tab.t.paths(d).iter().zip(&ranks).map(|(p, r)| p.flags & P_FILTERED == 0 && match only[0] {
                     "bestpath" => r.best,
                     "multipath" => r.best || p.flags & P_MULTIPATH != 0,
-                    "valid" => self.rpki_state(inst, f, tab.t.key(d), &self.store.get(p.attr).attrs) == 1,
-                    "notfound" => self.rpki_state(inst, f, tab.t.key(d), &self.store.get(p.attr).attrs) == 2,
-                    "invalid" => self.rpki_state(inst, f, tab.t.key(d), &self.store.get(p.attr).attrs) == 3,
+                    _ => true,
+                } && match only[1] {
+                    "valid" => state(p) == 1,
+                    "notfound" => state(p) == 2,
+                    "invalid" => state(p) == 3,
                     _ => true,
                 }).collect();
                 let paths = tab.t.paths(d);
@@ -954,7 +1085,9 @@ impl Engine {
         }
     }
 
-    pub(super) fn show_advertised(&self, inst: usize, f: Family, id: PeerId, js: bool, cur: &mut Option<Cursor>, want: &dyn Fn(KeyRef<'_>, &Attrs) -> bool) -> String {
+    /// What a neighbour gets, as it is after all policies and settings; `only`: of this prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn show_advertised(&self, inst: usize, f: Family, id: PeerId, only: Option<Prefix>, detail: bool, js: bool, cur: &mut Option<Cursor>, want: &dyn Fn(KeyRef<'_>, &Attrs) -> bool) -> String {
         let tab = self.insts[inst].tabs[f.table() as usize].as_ref();
         let group = tab.and_then(|t| Some((t, t.groups.iter().find(|g| g.members.iter().any(|m| m.id == id))?)));
         let Some((tab, g)) = group else {
@@ -971,58 +1104,137 @@ impl Engine {
             if js {
                 let _ = write!(o, "{{ \"bgpTableVersion\": {}, \"bgpLocalRouterId\": \"{}\", \"defaultLocPrf\": {}, \"localAS\": {}, \"advertisedRoutes\": {{", tab.version, i.router_id, i.conf.default_local_pref, i.conf.asn);
             } else {
-                o = self.table_head(inst, f, tab.version, Style::Short);
+                o = self.table_head(inst, f, tab.version, if detail { Style::Detail } else { Style::Short });
             }
             Cursor::new(&tab.t)
         });
         let v = self.view(inst, f.table(), tab);
-        let done = c.step(tab, |c, d| {
-            let mut any = false;
+        // Sent, but no longer in the table, or a default route that is not in it.
+        let gone = Rank { best: false, valid: true, reason: "", metric: 0, suppressed: false, multi: false };
+        let mut ranks = vec![];
+        let done = self.judge(inst, f.table(), tab, detail || self.brief, |judge| c.step(tab, |c, d| {
             let k = tab.t.key(d);
-            let name = if js && rd_family(f) { k.display(f) } else { name_of(f, k) };
-            for (_, e) in g.entries(d).into_iter().filter(|x| x.1.src != id) {
-                let Some(a) = v.export(g, &g.p, d, e).filter(|a| want(k, a)) else { continue };
-                c.paths += 1;
-                if js {
-                    if any {
-                        continue;
-                    }
-                    let mut m = json!({ "network": name, "nextHop": scope::bare(a.nexthop).to_string(), "weight": a.weight, "path": self.path_text(&a), "origin": ORIGIN[a.origin.min(2) as usize], "valid": true, "best": true });
-                    if let Some((q, l)) = name.rsplit_once('/').filter(|_| !rd_family(f)) {
-                        m["addrPrefix"] = q.into();
-                        m["prefixLen"] = l.parse::<u8>().unwrap_or(0).into();
-                    }
-                    if a.has(attr::F_MED) {
-                        m["metric"] = a.med.into();
-                    }
-                    if a.has(attr::F_LOCAL_PREF) {
-                        m["locPrf"] = a.local_pref.into();
-                    }
-                    let _ = write!(o, "{}\n{}: {m}", if std::mem::replace(&mut c.first, false) { "" } else { "," }, json!(name));
-                } else {
-                    if rd_family(f) && c.rd != rd_of(f, k).map(|r| r.0) {
-                        c.rd = rd_of(f, k).map(|r| r.0);
-                        let _ = writeln!(o, "Route Distinguisher: {}", RouteDist(c.rd.unwrap_or_default()));
-                    }
-                    let st = if e.src != LOCAL && self.peers[e.src as usize].as_ref().is_some_and(|p| p.kind == PeerKind::Ibgp) { " *>i" } else { " *> " };
-                    o.push_str(st);
-                    self.short(&mut o, f, if any { "" } else { &name }, &a, self.peers.get(e.src as usize).and_then(Option::as_ref));
-                }
-                any = true;
+            if only.is_some_and(|q| k.prefix(f) != Some(q)) {
+                return;
             }
-            c.shown += any as usize;
-        });
+            let sent = |(_, e): (u32, export::Entry)| Some((e, v.export(g, &g.p, d, e).filter(|a| want(k, a))?));
+            let sent: Vec<(export::Entry, Attrs)> = g.entries(d).into_iter().filter(|x| x.1.src != id).filter_map(sent).collect();
+            if sent.is_empty() {
+                return;
+            }
+            c.shown += 1;
+            c.paths += sent.len();
+            let name = name_of(f, k);
+            if rd_family(f) && c.rd != rd_of(f, k).map(|r| r.0) {
+                let rd = RouteDist(rd_of(f, k).map(|r| r.0).unwrap_or_default());
+                let _ = match js {
+                    true => write!(o, "{}\n\"{rd}\": {{ \"rd\": \"{rd}\"", if c.rd.is_some() { "}," } else { "" }),
+                    false => writeln!(o, "Route Distinguisher: {rd}"),
+                };
+                c.rd = Some(rd.0);
+                c.first = false;
+            }
+            let sep = if std::mem::replace(&mut c.first, false) { "" } else { "," };
+            if js && self.brief {
+                judge(d, &mut ranks);
+                let _ = write!(o, "{sep}\n{}: {}", json!(name), brief_json(&ranks, sent.len()));
+                return;
+            }
+            if detail {
+                judge(d, &mut ranks);
+                let paths = tab.t.paths(d);
+                let shown = sent.iter().map(|(e, a)| match paths.iter().position(|p| (p.peer, p.attr) == (e.src, e.attr)) {
+                    Some(n) => (paths[n], &ranks[n], a),
+                    None => (Path { attr: e.attr, path_id: 0, peer: e.src, flags: 0, time: self.now() }, &gone, a),
+                });
+                let Some((s, v)) = self.entry_of(inst, f, tab, d, &ranks, shown.collect(), js) else { return };
+                o += &s;
+                if js {
+                    let _ = write!(o, "{sep}\n{}: {v}", json!(name));
+                }
+                return;
+            }
+            if js {
+                let a = &sent[0].1;
+                let mut m = json!({ "network": name, "nextHop": nexthop(f, a).to_string(), "weight": a.weight, "path": self.path_text(a), "origin": ORIGIN[a.origin.min(2) as usize], "valid": true, "best": true });
+                if let (Family::Evpn, Some(m)) = (f, m.as_object_mut()) {
+                    m.extend(evpn_fields(a, false));
+                }
+                if let Some((q, l)) = name.rsplit_once('/').filter(|_| f != Family::Evpn) {
+                    m["addrPrefix"] = q.into();
+                    m["prefixLen"] = l.parse::<u8>().unwrap_or(0).into();
+                }
+                if a.has(attr::F_MED) {
+                    m["metric"] = a.med.into();
+                }
+                if a.has(attr::F_LOCAL_PREF) {
+                    m["locPrf"] = a.local_pref.into();
+                }
+                let _ = write!(o, "{sep}\n{}: {m}", json!(name));
+                return;
+            }
+            for (n, (e, a)) in sent.iter().enumerate() {
+                let from = self.peers[e.src as usize].as_ref();
+                o.push_str(if from.is_some_and(|p| p.kind == PeerKind::Ibgp) { " *>i" } else { " *> " });
+                self.short(&mut o, inst, f, if n == 0 { &name } else { "" }, a, from);
+            }
+        }));
         if !done {
             *cur = Some(c);
             return o;
         }
+        if !js && only.is_some() && c.paths == 0 {
+            o += "Network not in table\n";
+        }
         let _ = if js {
+            o += if c.rd.is_some() { "\n}" } else { "" };
             writeln!(o, "\n}}, \"totalPrefixCounter\": {}, \"filteredPrefixCounter\": 0, \"totalPathsCount\": {} }}", c.shown, c.paths)
         } else {
             writeln!(o, "\nTotal number of prefixes {}, total number of paths {}", c.shown, c.paths)
         };
         o
     }
+}
+
+/// The next hop. Our own IPv6 routes have none yet.
+fn nexthop(f: Family, a: &Attrs) -> IpAddr {
+    match f.afi_safi().0 == 2 && a.nexthop == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+        true => Ipv6Addr::UNSPECIFIED.into(),
+        false => scope::bare(a.nexthop),
+    }
+}
+
+/// How packets for all hosts reach the sender of an EVPN route: kind of tunnel, label or VNI, and
+/// the end of the tunnel (RFC 6514, section 5).
+fn pmsi(a: &Attrs) -> Option<(&'static str, u32, Option<IpAddr>)> {
+    let t = a.other(attr::PMSI_TUNNEL)?;
+    let (kind, l) = (*t.get(1)?, t.get(2..5)?);
+    let label = u32::from_be_bytes([0, l[0], l[1], l[2]]);
+    // With VXLAN all bits are the VNI.
+    let label = if attr::tunnel_type(a) == crate::policy::Dataplane::Mpls { label >> 4 } else { label };
+    let id = match t.len() - 5 {
+        4 => Some(IpAddr::from(<[u8; 4]>::try_from(&t[5..]).ok()?)),
+        16 => Some(IpAddr::from(<[u8; 16]>::try_from(&t[5..]).ok()?)),
+        _ => None,
+    };
+    let kind = match kind {
+        0 => "No info",
+        1 => "RSVP-TE P2MP",
+        2 => "mLDP P2MP",
+        3 => "PIM-SSM",
+        4 => "PIM-SM",
+        5 => "PIM-BIDIR",
+        6 => "Ingress Replication",
+        7 => "mLDP MP2MP",
+        _ => "Unknown",
+    };
+    Some((kind, label, id))
+}
+
+/// How many paths there are, and of these in use, for `json brief`.
+fn brief_json(ranks: &[Rank], paths: usize) -> Value {
+    let multi = ranks.iter().filter(|r| r.multi || r.best).count();
+    json!({ "pathCount": paths, "multiPathCount": multi, "flags": { "bestPathExists": ranks.iter().any(|r| r.best) } })
 }
 
 /// Are routes of this family shown by route distinguisher?
@@ -1040,12 +1252,12 @@ pub(super) fn evpn_vni(a: &Attrs) -> Option<String> {
         evpn::Kind::Host { vni, l3: 0, .. } | evpn::Kind::Prefix { vni, .. } => Some(vni.to_string()),
         evpn::Kind::Host { vni, l3, .. } => Some(format!("{vni}/{l3}")),
         evpn::Kind::Ead { label } if label != 0 => Some(label.to_string()),
-        _ => None,
+        _ => pmsi(a).filter(|p| p.1 != 0).map(|p| p.1.to_string()),
     }
 }
 
 /// Parts of the name of an EVPN route.
-fn evpn_fields(a: &Attrs, full: bool) -> Map<String, Value> {
+pub(super) fn evpn_fields(a: &Attrs, full: bool) -> Map<String, Value> {
     let mut m = Map::new();
     let Some(n) = evpn::Nlri::parse(&a.x().nlri) else { return m };
     let mut put = |k: &str, v: Value| {

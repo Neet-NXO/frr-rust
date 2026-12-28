@@ -109,22 +109,26 @@ impl Engine {
         }
     }
 
-    /// `base`: what the route map gets to see.
-    pub(super) fn local_attrs(&self, i: usize, f: Family, p: Prefix, base: Attrs, map: &Option<String>, proto: &'static str) -> Option<Attrs> {
+    /// `base`: what the route map gets to see, with the interface of the route. The result says
+    /// too whether it has set a next hop.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn local_attrs(&self, i: usize, f: Family, p: Prefix, base: Attrs, map: &Option<String>, proto: &'static str, on: Option<&str>) -> Option<(Attrs, bool)> {
         let mut a = Attrs {
             weight: 32768,
             local_pref: self.insts[i].conf.default_local_pref,
             flags: attr::F_MED | base.flags,
             ..base
         };
+        let mut hop = false;
         if let Some(m) = map {
-            let mut c = RmCtx { prefix: Some(p), family: Some(f), proto: Some(proto), local_route: true, asn: self.insts[i].conf.asn, local_as: self.insts[i].conf.asn, ..Default::default() };
+            let mut c = RmCtx { prefix: Some(p), family: Some(f), proto: Some(proto), local_route: true, asn: self.insts[i].conf.asn, local_as: self.insts[i].conf.asn, interface: on.map(Into::into), ..Default::default() };
             if !self.conf.policies.run(m, &mut a, &mut c) {
                 return None;
             }
+            hop = c.nh_mode == crate::policy::NhMode::Explicit;
         }
         self.shut_down(i, &mut a);
-        Some(a)
+        Some((a, hop))
     }
 
     /// `bgp graceful-shutdown` marks our own routes too (RFC 8326).
@@ -142,7 +146,7 @@ impl Engine {
             attr::set_label_index(&mut a, x);
         }
         // It has no source protocol for `match source-protocol`.
-        self.local_attrs(i, f, n.prefix, a, &n.route_map, "system")
+        self.local_attrs(i, f, n.prefix, a, &n.route_map, "system", None).map(|x| x.0)
     }
 
     /// Bring `network` and `redistribute` routes in line with the configuration.
@@ -179,9 +183,21 @@ impl Engine {
     fn redistributed(&self, i: usize, p: Prefix) -> Option<(Family, Attrs)> {
         let inst = &self.insts[i];
         let f = UNICAST[p.addr.is_ipv6() as usize];
-        let (proto, metric, _, dist) = inst.rib_routes.get(&p)?;
+        let (proto, metric, gateway, dist) = inst.rib_routes.get(&p)?;
         let (_, m, map) = inst.conf.af[f as usize].redistribute.iter().find(|x| x.0 == proto.name())?;
-        let mut a = self.local_attrs(i, f, p, Attrs { origin: 2, med: m.unwrap_or(*metric), ..Default::default() }, map, proto.name())?;
+        let mut a = Attrs { origin: 2, med: m.unwrap_or(*metric), ..Default::default() };
+        let own = a.nexthop;
+        let (tag, ifindex) = inst.rib_more.get(&p).copied().unwrap_or_default();
+        if tag != 0 {
+            a.edit_extra(|x| x.tag = tag);
+        }
+        // The route map sees where the route points to. Neighbours still send packets to us.
+        a.nexthop = gateway.map_or(own, crate::scope::bare);
+        let on = self.ifaces.get(&ifindex).map(|x| x.name.as_str());
+        let (mut a, hop) = self.local_attrs(i, f, p, a, map, proto.name(), on)?;
+        if !hop {
+            a.nexthop = own;
+        }
         if a.x().distance == 0 {
             a.edit_extra(|x| x.distance = *dist);
         }
@@ -228,7 +244,7 @@ impl Engine {
             tab.t.dest_mut(d).flags &= !D_AGG;
             let has = tab.t.best(d).is_some_and(|b| !(b.peer == LOCAL && b.path_id == PID_AGGREGATE));
             tab.agg_track(d, has, true);
-            tab.advertise(d);
+            tab.hidden_or_not(d);
         }
         // Until the new aggregates are active they hide nothing.
         if UNICAST.contains(&f) && self.exports(i, f) {
@@ -257,7 +273,7 @@ impl Engine {
                 if was != attrs.is_some() && (c.summary_only || c.suppress_map.is_some()) {
                     for d in 0..tab.t.slots() as u32 {
                         if tab.t.dest(d).flags & D_AGG != 0 && tab.t.key(d).prefix(f).is_some_and(|q| tab.aggs[k].covers(&q)) {
-                            tab.advertise(d);
+                            tab.hidden_or_not(d);
                             hidden.push(d);
                         }
                     }

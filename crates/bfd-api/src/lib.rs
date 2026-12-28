@@ -30,8 +30,10 @@ pub mod ipc;
 
 use serde::{Deserialize, Serialize};
 use rib_api::VrfId;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
 /// Identifies a session. Equal keys mean the same session.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -90,6 +92,72 @@ impl fmt::Display for SessionKey {
             write!(f, " vrf {}", self.vrf.0)?;
         }
         Ok(())
+    }
+}
+
+/// The last state of each session and since when it is so, for the show commands of a client.
+#[derive(Default, Debug)]
+pub struct States(BTreeMap<SessionKey, (SessionState, Instant)>);
+
+impl States {
+    pub fn event(&mut self, ev: &BfdEvent) {
+        match self.0.get(&ev.key) {
+            Some(x) if x.0 == ev.state => {}
+            _ => drop(self.0.insert(ev.key, (ev.state, Instant::now()))),
+        }
+    }
+    pub fn remove(&mut self, k: &SessionKey) {
+        self.0.remove(k);
+    }
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+    pub fn info(&self, k: &SessionKey, p: &SessionParams) -> SessionInfo {
+        SessionInfo { multihop: k.multihop, params: p.clone(), state: self.0.get(k).map(|x| (x.0, x.1.elapsed())) }
+    }
+}
+
+/// What a client says about one of its sessions.
+#[derive(Clone, Debug)]
+pub struct SessionInfo {
+    pub multihop: bool,
+    pub params: SessionParams,
+    /// `None`: BFD has not said anything.
+    pub state: Option<(SessionState, Duration)>,
+}
+
+impl SessionInfo {
+    fn parts(&self) -> (&'static str, [u32; 3], &'static str, String) {
+        let kind = if self.multihop { "multi hop" } else { "single hop" };
+        let p = &self.params;
+        let state = match self.state.map(|s| s.0) {
+            None => "Unknown",
+            Some(SessionState::Up) => "Up",
+            Some(SessionState::AdminDown) => "Admin Down",
+            Some(SessionState::Down | SessionState::Init) => "Down",
+        };
+        let s = self.state.map_or(0, |s| s.1.as_secs());
+        let ago = format!("{}:{:02}:{:02}:{:02}", s / 86400, s / 3600 % 24, s / 60 % 60, s % 60);
+        (kind, [p.detect_mult.unwrap_or(3).into(), p.min_rx_ms.unwrap_or(300), p.min_tx_ms.unwrap_or(300)], state, ago)
+    }
+
+    /// As FRR shows it.
+    pub fn text(&self) -> String {
+        let (kind, [mult, rx, tx], state, ago) = self.parts();
+        let profile = self.params.profile.as_ref().map_or(String::new(), |p| format!("  Profile: {p}\n"));
+        format!("  BFD: Type: {kind}\n  Detect Multiplier: {mult}, Min Rx interval: {rx}, Min Tx interval: {tx}\n{profile}  Status: {state}, Last update: {ago}\n")
+    }
+
+    /// FRR has it as `peerBfdInfo`.
+    pub fn json(&self) -> serde_json::Value {
+        let (kind, [mult, rx, tx], state, ago) = self.parts();
+        let mut j = serde_json::json!({ "type": kind, "detectMultiplier": mult, "rxMinInterval": rx, "txMinInterval": tx });
+        if let Some(p) = &self.params.profile {
+            j["profile"] = p.as_str().into();
+        }
+        j["status"] = state.into();
+        j["lastUpdate"] = ago.into();
+        j
     }
 }
 

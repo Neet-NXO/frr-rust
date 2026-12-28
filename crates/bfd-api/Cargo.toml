@@ -12,3 +12,4 @@ workspace = true
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 rib-api = { path = "../rib-api" }
+serde_json = { version = "1", features = ["preserve_order"] }

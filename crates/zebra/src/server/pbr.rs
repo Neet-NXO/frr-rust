@@ -436,79 +436,196 @@ impl Server {
         Ok(())
     }
 
+    /// Tables of next hops, by the names that FRR has for them.
+    fn groups_shown(&self, only: Option<&str>) -> Vec<ShownGroup> {
+        let valid = |h: &Hop| match self.hops(std::slice::from_ref(h), &[]).nexthops() {
+            [NextHop { blackhole: true, .. }] => true,
+            [n] => match n.gateway {
+                Some(a) if n.ifindex == 0 => !self.rib.reach(n.vrf.map_or(0, |v| v.0), a).is_empty(),
+                _ => self.net.links.get(&n.ifindex).is_some_and(|l| l.up()),
+            },
+            _ => false,
+        };
+        let shown = |h: &Hop| (h.to_string(), valid(h));
+        self.pbr.tables.iter().filter_map(|(u, (vrf, table, g, _))| {
+            let (name, hops) = match u {
+                Use::Group(g) => (g.clone(), self.conf.nexthop_groups.get(g).map_or(vec![], |g| g.hops.iter().map(shown).collect())),
+                Use::Sequence(m, q) => {
+                    let set = self.conf.pbr_maps.get(&(m.clone(), *q)).and_then(|r| r.set.as_ref());
+                    (format!("{m}{q}"), set.map_or(vec![], |s| if let PbrSet::Nexthop(h) = s { vec![shown(h)] } else { vec![] }))
+                }
+                Use::Redirect(Redirect::To(v, a)) => (format!("to {a}"), vec![(a.to_string(), !self.rib.reach(*v, *a).is_empty())]),
+                Use::Redirect(Redirect::Vrf(_)) => return None,
+            };
+            let ok = [false, true].iter().any(|v6| self.rib.owns(*vrf, &any(*v6)));
+            Some(ShownGroup { name, table: *table, ok, usable: !g.nexthops().is_empty(), hops })
+        }).filter(|g| only.is_none_or(|n| n == g.name)).collect()
+    }
+
+    /// Where a rule sends packets, if it is to a table of next hops.
+    fn group_of(&self, map: &str, seq: u32, r: &PbrRule) -> Option<ShownGroup> {
+        let name = match r.set.as_ref()? {
+            PbrSet::Group(g) => g.clone(),
+            PbrSet::Nexthop(_) => format!("{map}{seq}"),
+            _ => return None,
+        };
+        self.groups_shown(Some(&name)).pop()
+    }
+
+    /// The interfaces with a rule, and what was refused.
+    fn rule_state(&self, map: &str, seq: u32) -> (BTreeSet<&str>, Vec<String>) {
+        let at = priority(seq);
+        let uses = |i: &str| self.conf.ifs.get(i).is_some_and(|c| c.pbr_policy.as_deref() == Some(map));
+        let users = self.pbr.rules.iter().filter(|r| r.priority == at && uses(&r.iif)).map(|r| r.iif.as_str()).collect();
+        (users, self.pbr.failed.iter().filter(|r| r.0.priority == at && uses(&r.0.iif)).map(|r| r.1.to_string()).collect())
+    }
+
+    /// Why a rule is in force, or why not.
+    fn reason(&self, map: &str, seq: u32, r: &PbrRule) -> &'static str {
+        let used = self.conf.ifs.values().any(|c| c.pbr_policy.as_deref() == Some(map));
+        match &r.set {
+            None => "Nothing to set",
+            Some(PbrSet::Group(g)) if !self.conf.nexthop_groups.contains_key(g) => "The next hop group does not exist",
+            Some(PbrSet::Vrf(v)) if v != "default" && self.net.by_name(v).is_none_or(|l| !l.is_vrf()) => "The VRF does not exist",
+            _ if !used => "No interface uses the map",
+            _ if self.group_of(map, seq, r).is_some_and(|g| !g.ok) => "No usable next hop",
+            _ if !self.rule_state(map, seq).1.is_empty() => "Refused by the kernel",
+            _ => "Valid",
+        }
+    }
+
     pub(super) fn show_pbr(&self, w: &[&str]) -> Result<String, CmdError> {
         let mut s = String::new();
         match w {
             ["map", name @ ..] => {
-                for ((n, seq), m) in self.conf.pbr_maps.iter().filter(|m| name.first().is_none_or(|n| *n == m.0 .0)) {
+                let (name, detail) = names(name);
+                for ((n, seq), m) in self.conf.pbr_maps.iter().filter(|m| name.is_none_or(|n| *n == m.0 .0)) {
                     let _ = writeln!(s, "pbr-map {n} seq {seq} rule {}", priority(*seq));
                     s += &m.render();
-                    let at = priority(*seq);
-                    let users: Vec<&str> = self.pbr.rules.iter().filter(|r| r.priority == at && self.conf.ifs.get(&r.iif).is_some_and(|c| c.pbr_policy.as_ref() == Some(n))).map(|r| r.iif.as_str()).collect::<BTreeSet<_>>().into_iter().collect();
-                    let _ = writeln!(s, " installed for: {}", if users.is_empty() { "-".into() } else { users.join(" ") });
-                    for (_, e) in self.pbr.failed.iter().filter(|r| r.0.priority == at) {
-                        let _ = writeln!(s, " refused: {e}");
+                    let (users, refused) = self.rule_state(n, *seq);
+                    let _ = writeln!(s, " installed for: {}", if users.is_empty() { "-".into() } else { users.into_iter().collect::<Vec<_>>().join(" ") });
+                    let why = self.reason(n, *seq, m);
+                    if why != "Valid" {
+                        let _ = writeln!(s, " reason: {why}");
                     }
+                    if let Some(g) = self.group_of(n, *seq, m) {
+                        let _ = writeln!(s, " table: {}, {}", g.table, if g.ok { "installed" } else { "no usable next hop" });
+                        if detail {
+                            g.hops.iter().for_each(|(h, ok)| s += &format!("  nexthop {h}{}\n", if *ok { "" } else { " unreachable" }));
+                        }
+                    }
+                    if let Some(m) = self.pbr.sequence_marks.get(&(n.clone(), *seq)).filter(|_| detail) {
+                        let _ = writeln!(s, " packets are selected by a filter, with mark {m:#x}");
+                    }
+                    refused.iter().for_each(|e| s += &format!(" refused: {e}\n"));
                 }
             }
             ["interface", name @ ..] => {
                 for (n, p) in self.conf.ifs.iter().filter_map(|(n, c)| Some((n, c.pbr_policy.as_ref()?))).filter(|x| name.first().is_none_or(|n| n == x.0)) {
                     let known = self.conf.pbr_maps.keys().any(|k| k.0 == *p);
-                    let _ = writeln!(s, "{n} with pbr-policy {p}{}", if known { "" } else { " (map does not exist)" });
+                    let index = self.net.by_name(n).map_or(String::new(), |l| format!("({})", l.index));
+                    let _ = writeln!(s, "{n}{index} with pbr-policy {p}{}", if known { "" } else { " (map does not exist)" });
                 }
             }
             ["nexthop-groups", one @ ..] => {
-                for (u, (vrf, table, ..)) in &self.pbr.tables {
-                    let name = match u {
-                        Use::Group(g) => g.clone(),
-                        Use::Sequence(m, q) => format!("{m}{q}"),
-                        Use::Redirect(Redirect::To(_, a)) => format!("to {a}"),
-                        Use::Redirect(Redirect::Vrf(_)) => continue,
-                    };
-                    if one.first().is_some_and(|n| *n != name) {
-                        continue;
-                    }
-                    let ok = [false, true].iter().any(|v6| self.rib.owns(*vrf, &any(*v6)));
-                    let _ = writeln!(s, "{name} table {table} {}", if ok { "installed" } else { "no usable next hop" });
+                for g in self.groups_shown(one.first().copied()) {
+                    let _ = writeln!(s, "{} table {} {}", g.name, g.table, if g.ok { "installed" } else { "no usable next hop" });
+                    g.hops.iter().for_each(|(h, ok)| s += &format!("  nexthop {h}{}\n", if *ok { "" } else { " unreachable" }));
                 }
             }
-            _ => return Err("expected: show pbr (map [NAME] | interface | nexthop-groups)".into()),
+            ["rule"] => {
+                let _ = writeln!(s, "{:<10}{:<6}{:<16}{:<8}Match", "Priority", "IP", "Interface", "Table");
+                for r in &self.pbr.rules {
+                    let port = |p: Option<(u16, u16)>| p.map(|(a, b)| if a == b { a.to_string() } else { format!("{a}-{b}") });
+                    let m = [
+                        ("src", r.src.map(|p| p.to_string())), ("dst", r.dst.map(|p| p.to_string())), ("protocol", (r.proto != 0).then(|| r.proto.to_string())),
+                        ("src-port", port(r.sport)), ("dst-port", port(r.dport)), ("dscp", r.dscp.map(|d| d.to_string())), ("mark", r.mark.map(|(m, k)| format!("{m:#x}/{k:#x}"))),
+                    ];
+                    let m: Vec<String> = m.into_iter().filter_map(|(n, v)| Some(format!("{n} {}", v?))).collect();
+                    let _ = writeln!(s, "{:<10}{:<6}{:<16}{:<8}{}", r.priority, if r.v6 { "IPv6" } else { "IPv4" }, if r.iif.is_empty() { "any" } else { &r.iif }, r.table, if m.is_empty() { "any".into() } else { m.join(" ") });
+                }
+            }
+            ["ipset" | "iptable", ..] => s += "Not used: packets that rules cannot select go through filters of nftables, see 'nft list ruleset'\n",
+            [] => {
+                for part in ["map", "interface", "nexthop-groups"] {
+                    s += &self.show_pbr(&[part])?;
+                }
+            }
+            _ => return Err("expected: show pbr (map [NAME] [detail] | interface | nexthop-groups | rule)".into()),
         }
         Ok(s)
     }
 }
 
+struct ShownGroup {
+    name: String,
+    table: u32,
+    /// There is a route in the table.
+    ok: bool,
+    usable: bool,
+    /// And whether they can be used.
+    hops: Vec<(String, bool)>,
+}
+
+/// `[NAME] [detail]`
+fn names<'a>(w: &[&'a str]) -> (Option<&'a str>, bool) {
+    match w {
+        ["detail"] => (None, true),
+        [n, "detail"] => (Some(n), true),
+        w => (w.first().copied(), false),
+    }
+}
+
 impl Server {
+    fn json_rule(&self, map: &str, seq: u32, m: &PbrRule) -> Json {
+        let (users, refused) = self.rule_state(map, seq);
+        let rules: Vec<Json> = m.render().lines().map(|l| l.trim().into()).collect();
+        let mut j = json!({
+            "sequenceNumber": seq, "ruleNumber": priority(seq), "vrfUnchanged": m.set == Some(PbrSet::Unchanged), "installed": !users.is_empty(),
+            "installedReason": self.reason(map, seq, m), "interfaces": users, "refused": refused,
+        });
+        if let Some(PbrSet::Vrf(v)) = &m.set {
+            j["vrfName"] = json!(v);
+        }
+        if let Some(g) = self.group_of(map, seq, m) {
+            j["nexthopGroup"] = json!({ "tableId": g.table, "name": g.name, "installed": g.ok, "nexthops": g.hops.iter().map(|h| &h.0).collect::<Vec<_>>() });
+        }
+        let r = &m.rewrite;
+        let numbers = [
+            ("matchIpProtocol", m.proto.map(u32::from)), ("matchSrcPort", m.sport.map(u32::from)), ("matchDstPort", m.dport.map(u32::from)), ("matchDscp", m.dscp.map(u32::from)),
+            ("matchEcn", m.ecn.map(u32::from)), ("matchMark", m.mark), ("actionSetSrcPort", r.sport.map(u32::from)), ("actionSetDstPort", r.dport.map(u32::from)),
+            ("actionSetDscp", r.dscp.map(u32::from)), ("actionSetEcn", r.ecn.map(u32::from)),
+        ];
+        let texts = [
+            ("matchSrc", m.src.map(|p| p.to_string())), ("matchDst", m.dst.map(|p| p.to_string())),
+            ("actionSetSrcIpAddr", r.src.map(|a| a.to_string())), ("actionSetDstIpAddr", r.dst.map(|a| a.to_string())),
+        ];
+        numbers.into_iter().filter_map(|(k, v)| Some((k, json!(v?)))).chain(texts.into_iter().filter_map(|(k, v)| Some((k, json!(v?))))).for_each(|(k, v)| j[k] = v);
+        j["rules"] = json!(rules);
+        j
+    }
+
     pub(super) fn json_pbr(&self, w: &[&str]) -> Result<Json, CmdError> {
-        let policy = |n: &str| self.conf.ifs.get(n).and_then(|c| c.pbr_policy.as_ref());
         Ok(match w {
-            ["map", name @ ..] => Json::Array(self.conf.pbr_maps.iter().filter(|m| name.first().is_none_or(|n| *n == m.0 .0)).map(|((n, seq), m)| {
-                let at = priority(*seq);
-                let users: BTreeSet<&str> = self.pbr.rules.iter().filter(|r| r.priority == at && policy(&r.iif) == Some(n)).map(|r| r.iif.as_str()).collect();
-                let rules: Vec<Json> = m.render().lines().map(|l| l.trim().into()).collect();
-                let refused: Vec<Json> = self.pbr.failed.iter().filter(|r| r.0.priority == at).map(|r| r.1.to_string().into()).collect();
-                json!({
-                    "name": n.as_str(), "sequenceNumber": *seq, "ruleNumber": at, "rules": rules, "installed": !users.is_empty(),
-                    "interfaces": users, "refused": refused,
-                })
-            }).collect()),
-            ["interface", name @ ..] => Json::Array(self.conf.ifs.keys().filter(|x| name.first().is_none_or(|n| n == x)).filter_map(|n| {
-                let p = policy(n)?;
-                Some(json!({ "name": n.as_str(), "policy": p.as_str(), "valid": self.conf.pbr_maps.keys().any(|k| k.0 == *p) }))
-            }).collect()),
-            ["nexthop-groups", one @ ..] => Json::Array(self.pbr.tables.iter().filter_map(|(u, (vrf, table, ..))| {
-                let name = match u {
-                    Use::Group(g) => g.clone(),
-                    Use::Sequence(m, q) => format!("{m}{q}"),
-                    Use::Redirect(Redirect::To(_, a)) => format!("to {a}"),
-                    Use::Redirect(Redirect::Vrf(_)) => return None,
-                };
-                if one.first().is_some_and(|n| *n != name) {
-                    return None;
+            ["map", name @ ..] => {
+                let (name, _) = names(name);
+                let mut all: BTreeMap<&str, Vec<Json>> = BTreeMap::new();
+                for ((n, seq), m) in self.conf.pbr_maps.iter().filter(|m| name.is_none_or(|n| *n == m.0 .0)) {
+                    all.entry(n).or_default().push(self.json_rule(n, *seq, m));
                 }
-                let ok = [false, true].iter().any(|v6| self.rib.owns(*vrf, &any(*v6)));
-                Some(json!({ "name": name, "table": *table, "installed": ok }))
+                all.into_iter().map(|(n, p)| json!({ "name": n, "valid": p.iter().any(|p| p["installedReason"] == "Valid" || p["installed"] == true), "policies": p })).collect()
+            }
+            ["interface", name @ ..] => Json::Array(self.conf.ifs.iter().filter(|x| name.first().is_none_or(|n| n == x.0)).filter_map(|(n, c)| {
+                let p = c.pbr_policy.as_ref()?;
+                let mut j = json!({ "name": n.as_str(), "policy": p.as_str(), "valid": self.conf.pbr_maps.keys().any(|k| k.0 == *p) });
+                if let Some(l) = self.net.by_name(n) {
+                    j["index"] = json!(l.index);
+                }
+                Some(j)
             }).collect()),
+            ["nexthop-groups", one @ ..] => self.groups_shown(one.first().copied()).into_iter().map(|g| {
+                json!({ "id": g.table, "name": g.name, "valid": g.usable, "installed": g.ok, "nexthops": g.hops.iter().map(|(h, ok)| json!({ "nexthop": h, "valid": ok })).collect::<Vec<_>>() })
+            }).collect(),
             _ => return Err("expected: show pbr (map [NAME] | interface | nexthop-groups) json".into()),
         })
     }

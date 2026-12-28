@@ -87,6 +87,9 @@ pub(super) struct Evpn {
     /// (VNI, IP, MAC) of remote entries.
     remote_ips: BTreeSet<(u32, IpAddr, Mac)>,
 
+    /// Since when a host has been known, here (`false`) or at others, see [`crate::rib::seconds`].
+    since: BTreeMap<(bool, HostKey), u32>,
+
     pub port_vlans: BTreeMap<u32, net::PortVlans>,
     pub vlans_dirty: bool,
     segments: BTreeMap<Esi, SegmentInfo>,
@@ -181,6 +184,12 @@ impl Server {
     }
 
     // ---- networks ----
+
+    /// The networks of a VXLAN device, with their VLANs.
+    pub(super) fn networks_of(&self, l: &Link) -> Vec<(u16, u32)> {
+        let v = self.find_vnis();
+        v.values().filter(|v| v.vxlan == l.index).map(|v| (v.vlan, v.info.vni)).collect()
+    }
 
     fn find_vnis(&self) -> BTreeMap<u32, Vni> {
         let mut v = BTreeMap::new();
@@ -462,6 +471,7 @@ impl Server {
         let ips: Vec<IpAddr> = h.ips.keys().filter(|i| only.is_none_or(|o| o == **i)).copied().collect();
         for ip in ips.into_iter().map(Some).chain([None]) {
             self.evpn.shared.proxies.remove(&(vni, mac, ip));
+            self.evpn.since.entry((false, (vni, mac, ip))).or_insert_with(crate::rib::seconds);
         }
     }
 
@@ -481,6 +491,11 @@ impl Server {
         let (vni, mac, ip) = k;
         self.track(k);
         let r = self.own.macs.get(&k).copied();
+        if r.is_some() {
+            self.evpn.since.entry((true, k)).or_insert_with(crate::rib::seconds);
+        } else {
+            self.evpn.since.remove(&(true, k));
+        }
         if let Some(ip) = ip {
             if r.is_some() { self.evpn.remote_ips.insert((vni, ip, mac)) } else { self.evpn.remote_ips.remove(&(vni, ip, mac)) };
         }

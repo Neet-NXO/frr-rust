@@ -196,8 +196,15 @@ fn send_community_switches() {
   no neighbor 10.0.0.13 send-community extended
 ");
     n.send(11, P, "comm=1:1 lcomm=1:2:3 rt=5:5");
-    assert_eq!(n.adv(12, P), "nh=10.0.0.1 path=65000,65011");
+    // Without a word this is about standard communities alone.
+    assert_eq!(n.adv(12, P), "nh=10.0.0.1 path=65000,65011 lcomm=1:2:3 ecomm=RT:5:5");
     assert_eq!(n.adv(13, P), "nh=10.0.0.1 path=65000,65011 comm=1:1 lcomm=1:2:3");
+    n.conf("router bgp 65000\n address-family ipv4 unicast\n  no neighbor 10.0.0.12 send-community all\n  neighbor 10.0.0.13 send-community all");
+    assert_eq!(n.adv(12, P), "nh=10.0.0.1 path=65000,65011");
+    assert_eq!(n.adv(13, P), "nh=10.0.0.1 path=65000,65011 comm=1:1 lcomm=1:2:3 ecomm=RT:5:5");
+    n.conf("router bgp 65000\n address-family ipv4 unicast\n  neighbor 10.0.0.12 send-community");
+    assert_eq!(n.adv(12, P), "nh=10.0.0.1 path=65000,65011 comm=1:1");
+    n.conf("router bgp 65000\n address-family ipv4 unicast\n  no neighbor 10.0.0.12 send-community all");
     // Unknown transitive attributes pass with the partial bit, others do not.
     n.send(11, P, "other=99");
     assert_eq!(n.adv(12, P), "nh=10.0.0.1 path=65000,65011 other=99:0102");
