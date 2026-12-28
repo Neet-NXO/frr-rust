@@ -401,6 +401,14 @@ impl Manager {
             .and_then(|c| c.interface.clone())
             .or_else(|| (e.key.ifindex != 0).then(|| self.ifaces.name(e.key.ifindex)))
     }
+    /// Does the session go through this interface? If none was given, the one that has our address.
+    fn uses(&self, e: &Entry, name: &str) -> bool {
+        match (self.interface_of(e), e.key.local.or(e.source)) {
+            (Some(n), _) => n == name,
+            (None, Some(a)) => self.ifaces.by_name(name).is_some_and(|i| i.addrs.iter().any(|x| x.addr == a)),
+            _ => false,
+        }
+    }
     pub fn client_name(&self, id: u64) -> Option<&str> {
         self.users.get(&id).map(|u| u.name.as_str())
     }
@@ -1327,14 +1335,8 @@ impl Manager {
                 Ok((v.iter().map(|e| e.s.discr).collect(), rest))
             }
             ["bfd-name", n, rest @ ..] => {
-                let e = all()
-                    .find(|e| {
-                        e.conf
-                            .as_ref()
-                            .is_some_and(|c| c.name.as_deref() == Some(n))
-                    })
-                    .ok_or("Unable to find the peer")?;
-                Ok((vec![e.s.discr], rest))
+                let named = |e: &&Entry| e.conf.as_ref().is_some_and(|c| c.name.as_deref() == Some(n));
+                Ok((all().filter(named).map(|e| e.s.discr).collect(), rest))
             }
             ["peer", a, rest @ ..] => {
                 let peer: IpAddr = cli::parse(a, "address")?;
@@ -1352,8 +1354,8 @@ impl Manager {
                 let ok = |e: &&Entry| {
                     e.key.peer == peer
                         && (!multihop || e.key.multihop)
-                        && (local.is_none() || e.key.local == local)
-                        && (ifname.is_none() || self.interface_of(e) == ifname)
+                        && (local.is_none() || e.key.local.or(e.source) == local)
+                        && ifname.as_ref().is_none_or(|n| self.uses(e, n))
                 };
                 let e = all().find(ok).ok_or("Unable to find the peer")?;
                 Ok((vec![e.s.discr], &rest[i..]))
@@ -1783,7 +1785,8 @@ impl Protocol for Manager {
                 Ok(String::new())
             }
             ["show", "bfd", rest @ ..] => {
-                let one = !rest.contains(&"peers");
+                // There may be none of this name.
+                let one = !rest.iter().any(|x| matches!(*x, "peers" | "bfd-name"));
                 let (ids, what) = self.select(rest)?;
                 let all: Vec<&Entry> = ids.iter().map(|i| &self.sessions[i]).collect();
                 let (text, value): (Render<String>, Render<serde_json::Value>) = match what {
@@ -2159,6 +2162,36 @@ mod tests {
         assert_eq!(state(&m), (5, SessionState::Up));
         m.tick(ms(104) + 3 * long);
         assert_eq!(state(&m), (5, SessionState::Down));
+    }
+
+    /// By what a session really uses, not only by what has been configured for it.
+    #[test]
+    fn found_by_address_and_interface() {
+        let now = Instant::now();
+        let mut m = Manager::assemble(Arc::new(NoRib(None)), vec![]);
+        for l in module_api::config::parse("bfd\n peer 127.0.0.2\n peer 127.0.0.9 bfd-mode sbfd-init bfd-name x local-address 127.0.0.1 remote-discr 77\n") {
+            m.configure(&l, now).unwrap();
+        }
+        let RibEvent::Interface(i) = lo() else { unreachable!() };
+        let addrs = vec![rib_api::InterfaceAddr { addr: "127.0.0.1".parse().unwrap(), len: 8, peer: None }];
+        m.rib(RibEvent::Interface(InterfaceInfo { addrs, ..i }), now);
+        m.reconcile(now);
+        m.sessions.values_mut().filter(|e| e.key.local.is_none()).for_each(|e| e.source = Some("127.0.0.1".parse().unwrap()));
+        let mut ask = |line: &str| m.command(line, now);
+        for way in ["local-address 127.0.0.1", "interface lo", "interface lo local-address 127.0.0.1"] {
+            assert!(ask(&format!("show bfd peer 127.0.0.2 {way}")).unwrap().contains("Local address: 127.0.0.1\n"), "{way}");
+        }
+        for way in ["local-address 127.0.0.3", "interface eth0", "multihop"] {
+            assert!(ask(&format!("show bfd peer 127.0.0.2 {way}")).is_err(), "{way}");
+        }
+        let v: serde_json::Value = serde_json::from_str(&ask("show bfd peer 127.0.0.2 json").unwrap()).unwrap();
+        assert_eq!((&v["local"], &v["rtt-max"], &v["authentication"]["configured"]), (&"127.0.0.1".into(), &0.into(), &false.into()));
+        assert!(v["transmit-interval-actual"].is_u64());
+        // A list, even if there is none of this name.
+        assert_eq!(ask("show bfd bfd-name y").unwrap(), "BFD Peers:\n");
+        assert_eq!(ask("show bfd bfd-name y json").unwrap().trim(), "[]");
+        assert!(ask("show bfd bfd-name y counters").is_ok());
+        assert!(ask("show bfd bfd-name x json").unwrap().contains("127.0.0.9"));
     }
 
     /// What has come back is read before a session with echo packets ends, even if the main loop

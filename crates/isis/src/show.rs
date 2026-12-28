@@ -1165,7 +1165,10 @@ fn sr_nodes(es: &[&Engine], algos: &[u8]) -> String {
     for e in es {
         let _ = writeln!(o, "Area {}:", e.conf.tag);
         if !e.sr_on() {
-            o.push_str(" Segment Routing is disabled\n");
+            let _ = match e.conf.sr.on && e.running() {
+                true => write!(o, " {}", e.sr.blocks.problem()),
+                false => writeln!(o, " Segment Routing is disabled"),
+            };
             continue;
         }
         for (l, algo) in [L1, L2].into_iter().flat_map(|l| algos.iter().map(move |a| (l, a))) {

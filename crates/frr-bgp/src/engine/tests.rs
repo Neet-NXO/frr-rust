@@ -11,6 +11,7 @@ use crate::wire::update::{build_announce, build_withdraw, parse, Batch, Packed, 
 use std::sync::Mutex;
 use Family::*;
 
+mod anew;
 mod bfd;
 mod evpn;
 mod features;

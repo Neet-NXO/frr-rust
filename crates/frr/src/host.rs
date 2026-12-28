@@ -1756,6 +1756,21 @@ impl Host {
         if line == "show logging" {
             self.collect_log();
         }
+        if let Some(r) = crate::lists::show(line, || self.running()) {
+            return Ok(out.write_all(r?.as_bytes())?);
+        }
+        // Everybody has some to tell.
+        let owners = if line == "show debugging" { &[] } else { owners };
+        if let Some(add) = crate::lists::link_params(line, || self.running()) {
+            let mut answer = vec![];
+            let r = self.ask(line, owners, &mut answer);
+            out.write_all(add(&String::from_utf8_lossy(&answer)).as_bytes())?;
+            return r;
+        }
+        self.ask(line, owners, out)
+    }
+
+    fn ask(&self, line: &str, owners: &[usize], out: &mut dyn Write) -> Result<(), CmdError> {
         let mut result = Err(CmdError::Unknown);
         // Of the owners, one that has no process and no words of its own for it.
         let mut without = None;

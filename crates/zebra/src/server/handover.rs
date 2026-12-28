@@ -355,6 +355,7 @@ impl Server {
         put_all(out, "addresses", &self.net.addrs)?;
         put_all(out, "interfaces", &self.ifs)?;
         put_all(out, "speeds", &self.speeds)?;
+        put_all(out, "flaps", &self.flaps)?;
         put_all(out, "told interfaces", self.sent_ifs.values())?;
         put_all(out, "told vrfs", self.sent_vrfs.values())?;
         put_all(out, "connected", &self.connected)?;
@@ -449,6 +450,7 @@ impl Server {
                 "links" => self.net.links.extend(r.get::<Vec<Link>>()?.into_iter().map(|l| (l.index, l))),
                 "addresses" => self.net.addrs.extend(r.get::<Vec<(u32, Vec<Addr>)>>()?),
                 "interfaces" => self.ifs.extend(r.get::<Vec<(String, IfState)>>()?),
+                "flaps" => self.flaps.extend(r.get::<Vec<(u32, Flaps)>>()?),
                 "speeds" => self.speeds.extend(r.get::<Vec<(u32, Option<u32>)>>()?),
                 "told interfaces" => self.sent_ifs.extend(r.get::<Vec<InterfaceInfo>>()?.into_iter().map(|i| (i.ifindex, i))),
                 "told vrfs" => self.sent_vrfs.extend(r.get::<Vec<VrfInfo>>()?.into_iter().map(|v| (v.id.0, v))),

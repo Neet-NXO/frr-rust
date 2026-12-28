@@ -101,6 +101,12 @@ pub enum NbrState {
     Full,
 }
 
+/// What makes a new calculation necessary, as FRR abbreviates it: `R+`, `R-`, `N+`, `N-`, `L+` and
+/// `L-` for router, network and link LSAs that come or go, `R*` for our own, `C` for the
+/// configuration and interfaces, `A` for our role, `GR` for a restart. `S`, `E` and `O` are for
+/// summaries, external routes and opaque LSAs, for which only the routes are calculated again.
+pub type Why = &'static str;
+
 /// Why something has happened.
 pub type Reason = &'static str;
 
@@ -372,6 +378,10 @@ pub struct Engine {
     /// Links on which LDP is ready.
     pub ldp_ready: BTreeSet<u32>,
     pub stats: Stats,
+    /// The BFD sessions with neighbors, by interface and address. Only there for show commands.
+    pub bfd_info: BTreeMap<(u32, IpAddr), bfd_api::SessionInfo>,
+    /// Why the next calculation is to run.
+    pub why: BTreeSet<Why>,
     /// Numbers of version 3 LSAs, by what they describe.
     pub ids: Ids,
     /// NSSA translation: areas where another router does it.
@@ -388,6 +398,9 @@ pub struct Stats {
     pub spf_runs: u32,
     pub spf_last: Ms,
     pub spf_us: u64,
+    /// Why it ran last, see [`Why`].
+    #[serde(default)]
+    pub spf_why: String,
     pub originated: u32,
     pub received: u32,
     pub rx: [u64; 5],
@@ -406,6 +419,11 @@ pub struct Ids {
 }
 
 impl Ids {
+    /// The number that it has, if any.
+    pub fn of(&self, kind: u16, area: u32, p: Prefix) -> Option<u32> {
+        self.map.get(&(kind, area, p)).copied()
+    }
+
     pub fn get(&mut self, kind: u16, area: u32, p: Prefix) -> u32 {
         let next = self.next.entry(kind).or_default();
         *self.map.entry((kind, area, p)).or_insert_with(|| {
@@ -461,6 +479,8 @@ impl Engine {
             stopping: false,
             restarting: false,
             restart: None,
+            why: BTreeSet::new(),
+            bfd_info: BTreeMap::new(),
             prepared: None,
             last_helped: None,
             ldp_ready: BTreeSet::new(), quick: BTreeMap::new(),
@@ -556,13 +576,14 @@ impl Engine {
     }
 
     /// Interfaces or neighbors have changed: calculate everything again.
-    pub fn schedule_spf(&mut self) {
+    pub fn schedule_spf(&mut self, why: Why) {
         self.areas.values_mut().for_each(|a| a.topology = true);
-        self.schedule_routes();
+        self.schedule_routes(why);
     }
 
     /// As above, but the shortest path trees are still good.
-    pub fn schedule_routes(&mut self) {
+    pub fn schedule_routes(&mut self, why: Why) {
+        self.why.insert(why);
         if !self.timers.active(T::Spf) {
             let at = self.throttle.schedule(self.now, &self.conf.spf);
             self.timers.set(T::Spf, at);
@@ -600,7 +621,7 @@ impl Engine {
         self.ted_soon(Scope::As);
         self.dirty = true;
         self.dirty_ext = true;
-        self.schedule_spf();
+        self.schedule_spf("C");
     }
 
     fn update_rid(&mut self) {
@@ -645,7 +666,7 @@ impl Engine {
         self.sync_ifaces();
         self.dirty = true;
         self.dirty_ext = true;
-        self.schedule_spf();
+        self.schedule_spf("C");
     }
 
     fn sync_areas(&mut self) {
@@ -858,7 +879,7 @@ impl Engine {
             };
             // It comes up when the shortest path tree reaches the other end.
             self.ifs.insert(id, f);
-            self.schedule_spf();
+            self.schedule_spf("C");
         }
     }
 
@@ -868,7 +889,7 @@ impl Engine {
         let new_area = !self.areas.contains_key(&f.area);
         if new_area {
             self.areas.insert(f.area, Area { conf: self.conf.area(f.area), ..Default::default() });
-            self.schedule_spf();
+            self.schedule_spf("C");
         }
         self.ifs.insert(id, f);
         self.api_new_if(id, new_area);
@@ -930,7 +951,7 @@ impl Engine {
         self.api_del_if(id, &f);
         self.dirty = true;
         self.dirty_ext = true;
-        self.schedule_spf();
+        self.schedule_spf("C");
     }
 
     pub fn iface_down(&mut self, id: IfId) {

@@ -165,7 +165,7 @@ pub struct Session {
     #[serde(with = "maybe_time")]
     last_rx: Option<Instant>,
     /// Jittered interval, measured from `last_tx`.
-    gap: Duration,
+    pub(crate) gap: Duration,
     /// Echo packets can be sent: the neighbor's MAC address is known.
     echo_ready: bool,
     pub echo_active: bool,

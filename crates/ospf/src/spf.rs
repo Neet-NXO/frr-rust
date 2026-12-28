@@ -404,6 +404,7 @@ impl Engine {
         self.throttle.ran(self.now);
         self.stats.spf_runs += 1;
         self.stats.spf_last = self.now;
+        self.stats.spf_why = std::mem::take(&mut self.why).into_iter().collect::<Vec<_>>().join(", ");
         self.check_abr();
         // The backbone last: its virtual links need the others.
         let order: Vec<u32> = self.areas.keys().copied().filter(|a| *a != 0).chain(self.areas.contains_key(&0).then_some(0)).collect();

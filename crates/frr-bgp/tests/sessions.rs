@@ -91,6 +91,17 @@ fn two_daemons_exchange_routes() {
     b.wait("show bgp", "Displayed 1 routes");
 }
 
+/// Both sides have a view only. One of them waits for the other.
+#[test]
+fn two_views_exchange_routes() {
+    let p = port();
+    let conf = |a, b, asn, net| side(a, b, p, asn, net).replacen(&format!("router bgp {asn}"), &format!("router bgp {asn} view V"), 1);
+    let a = Daemon::start("127.0.0.61", p, &conf(61, 62, 65001, " neighbor 127.0.0.62 passive\n address-family ipv4 unicast\n network 10.1.0.0/16\n"));
+    let b = Daemon::start("127.0.0.62", p, &conf(62, 61, 65002, " address-family ipv4 unicast\n network 10.2.0.0/16\n"));
+    a.wait("show bgp view V", "10.2.0.0/16");
+    b.wait("show bgp view V 10.1.0.0/16", "127.0.0.61 from 127.0.0.61");
+}
+
 #[test]
 fn graceful_restart_between_daemons() {
     let p = port();
@@ -271,7 +282,9 @@ fn capabilities_change_during_a_session() {
         &format!("{} address-family ipv4 unicast\n network 10.1.0.0/16\n exit-address-family\n address-family ipv6 unicast\n network 2001:db8:1::/48\n", dynamic(32)),
         &format!("{} address-family ipv4 unicast\n exit-address-family\n address-family ipv6 unicast\n network 2001:db8:2::/48\n neighbor 127.0.0.31 activate\n", dynamic(31)),
     );
-    b.wait("show bgp", "10.1.0.0/16");
+    b.wait("show bgp ipv4", "10.1.0.0/16");
+    // This is of IPv6 where there is any, as in FRR.
+    assert!(b.cmd("show bgp").contains("2001:db8:2::/48"));
     assert!(!b.cmd("show bgp ipv6").contains("2001:db8:1::"));
     // Another family, on one side only so far.
     a.conf("router bgp 65001\n address-family ipv6 unicast\n neighbor 127.0.0.32 activate");

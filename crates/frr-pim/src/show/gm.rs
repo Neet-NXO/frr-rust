@@ -159,7 +159,16 @@ pub fn groups(v: &View, args: &[&str], o: &mut Out) {
         out!(o, "Interface        Group           RetTimer Counter RetSrcs");
         for (x, g, e) in chosen(v, &[]) {
             let n = e.sources.values().filter(|s| s.queries > 0).count();
-            out!(o, "{:<16} {:<15} {:<8} {:>7} {n:>7}", x.link.name, g.to_string(), v.left_short(if e.queries > 0 { e.query_at } else { 0 }), e.queries);
+            let left = v.left_short(if e.queries > 0 { e.query_at } else { 0 });
+            if let Some(j) = &mut o.json {
+                let i = j.entry(&x.link.name).or_insert_with(|| v.vif_json(x).into()).as_object_mut().expect("object");
+                push(i, "groups", obj(json!({"group": g, "timer": left, "counter": e.queries, "retransmitSources": n})));
+                continue;
+            }
+            out!(o, "{:<16} {:<15} {left:<8} {:>7} {n:>7}", x.link.name, g.to_string(), e.queries);
+        }
+        if o.json.is_some() {
+            watermark(v, o);
         }
         return;
     }
@@ -202,6 +211,11 @@ pub fn sources(v: &View, args: &[&str], o: &mut Out) {
         out!(o, "Interface        Group           Source          Counter");
         for (x, g, e) in chosen(v, &[]) {
             for (s, r) in &e.sources {
+                if let Some(j) = &mut o.json {
+                    let i = j.entry(&x.link.name).or_insert_with(|| v.vif_json(x).into()).as_object_mut().expect("object");
+                    push(i, "groups", obj(json!({"group": g, "source": s, "counter": r.queries})));
+                    continue;
+                }
                 out!(o, "{:<16} {:<15} {:<15} {:>7}", x.link.name, g.to_string(), s.to_string(), r.queries);
             }
         }
@@ -339,7 +353,7 @@ pub fn mld_interface(v: &View, args: &[&str], o: &mut Out) {
             let sg: usize = m.groups.values().map(|g| group_sources(g).len()).sum();
             let (gq, sq) = (m.groups.values().filter(|g| g.queries > 0).count(), m.groups.values().flat_map(|g| g.sources.values()).filter(|s| s.queries > 0).count());
             let hosts: std::collections::BTreeSet<_> = m.groups.values().filter_map(|g| g.last_reporter).collect();
-            out!(o, "  0 expiry timers from general queries:\n  {gq} expiry timers from *,G queries\n  {sq} expiry timers from S,G queries");
+            out!(o, "  {gq} expiry timers from *,G queries\n  {sq} expiry timers from S,G queries");
             out!(o, "  {sg} total *,G/S,G from {} hosts in {} bundles\n", hosts.len(), m.groups.len());
         } else {
             t.row(&[name, &"up", &x.addr, &ver, &if mine { "local" } else { "other" }, &by, &next, &up]);

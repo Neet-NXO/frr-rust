@@ -105,10 +105,7 @@ impl Engine {
             "opennhrp" => self.opennhrp(v6),
             _ => return None,
         };
-        let mut attr = json!({ "entriesCount": j.len() });
-        if what == "opennhrp" {
-            attr["status"] = "ok".into();
-        }
+        let attr = json!({ "entriesCount": j.len(), "status": "ok" });
         let none = if what == "opennhrp" { "Status: ok\n\n% No entries\n" } else { "% No entries\n" };
         Some((if j.is_empty() { none.into() } else { o }, json!({ "attr": attr, "table": j })))
     }

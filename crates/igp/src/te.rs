@@ -2,7 +2,9 @@
 //! traffic engineering and flexible algorithms. All protocols read the same lines.
 
 use crate::cfg::Node;
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::net::Ipv4Addr;
 
 /// Bandwidths are in bytes/s, as bits of an IEEE float: what is sent.
@@ -80,9 +82,13 @@ pub fn affinity_map(w: &[&str]) -> Option<(String, u16)> {
 impl LinkParams {
     /// The lines inside of `link-params`.
     pub fn parse(n: &Node) -> Result<LinkParams, String> {
+        Self::lines(n.kids.iter().map(|k| &k.line[..]))
+    }
+
+    pub fn lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Result<LinkParams, String> {
         let mut l = LinkParams::default();
-        for k in &n.kids {
-            l.line(&k.line.split(' ').collect::<Vec<_>>()).map_err(|e| format!("{}: {e}", k.line))?;
+        for k in lines {
+            l.line(&k.split(' ').collect::<Vec<_>>()).map_err(|e| format!("{k}: {e}"))?;
         }
         Ok(l)
     }
@@ -150,6 +156,64 @@ impl LinkAttrs {
     /// Does the link belong to any, and to all, of the groups?
     pub fn colors(&self) -> Vec<u32> {
         merge(self.admin_group, self.ext_group.iter().copied())
+    }
+
+    /// For `show interface`, as text and as JSON.
+    pub fn describe(&self) -> (String, Value) {
+        let p = &self.params;
+        let mut s = String::from("  Traffic Engineering Link Parameters:\n");
+        let mut j = Map::new();
+        let mut one = |text: String, key: &str, v: Value| {
+            let _ = writeln!(s, "    {text}");
+            j.insert(key.into(), v);
+        };
+        let bytes = |b: u32| (g(f32::from_bits(b)), json!(f32::from_bits(b) as f64));
+        if let Some(m) = p.metric {
+            one(format!("TE metric {m}"), "teMetric", json!(m));
+        }
+        let (t, v) = bytes(self.max_bw);
+        one(format!("Maximum Bandwidth {t} (Byte/s)"), "maximumBandwidth", v);
+        let (t, v) = bytes(self.max_rsv_bw);
+        one(format!("Maximum Reservable Bandwidth {t} (Byte/s)"), "maximumReservableBandwidth", v);
+        let all: Vec<(String, Value)> = self.unrsv_bw.iter().map(|b| bytes(*b)).collect();
+        let pairs: Vec<String> = [0, 2, 4, 6].map(|i| format!("\n      [{i}]: {} (Bytes/sec),\t[{}]: {} (Bytes/sec)", all[i].0, i + 1, all[i + 1].0)).into();
+        let classes = all.into_iter().enumerate().map(|(i, b)| (format!("classType{i}"), b.1)).collect();
+        one(format!("Unreserved Bandwidth per Class Type in Byte/s:{}", pairs.concat()), "unreservedBandwidth", Value::Object(classes));
+        if let Some(a) = self.admin_group {
+            one(format!("Administrative Group: 0x{a:x}"), "administrativeGroup", json!(a));
+        }
+        if !self.ext_group.is_empty() {
+            let words: Vec<String> = self.ext_group.iter().map(|w| format!("0x{w:08x}")).collect();
+            one(format!("Extended Administrative Group: {}", words.join(" ")), "extendedAdministrativeGroup", json!(words));
+        }
+        if !p.affinity.is_empty() {
+            one(format!("Affinities: {}", p.affinity.join(" ")), "affinities", json!(p.affinity));
+        }
+        if let Some((d, range)) = p.delay {
+            let more = range.map_or(String::new(), |(a, b)| format!(" Min: {a} (micro-sec.) Max: {b} (micro-sec.)"));
+            one(format!("Link Delay Average: {d} (micro-sec.){more}"), "linkDelayAverage", json!(d));
+        }
+        if let Some(v) = p.delay_variation {
+            one(format!("Link Delay Variation {v} (micro-sec.)"), "linkDelayVariation", json!(v));
+        }
+        if let Some(l) = p.loss {
+            let l = l as f64 * 0.000003;
+            one(format!("Link Packet Loss {l:.6} (in %)"), "linkPacketLoss", json!(l));
+        }
+        for (what, key, v) in [("Available", "availableBandwidth", p.ava_bw), ("Residual", "residualBandwidth", p.res_bw), ("Utilized", "utilizedBandwidth", p.use_bw)] {
+            if let Some((t, v)) = v.map(bytes) {
+                one(format!("{what} Bandwidth {t} (Byte/s)"), key, v);
+            }
+        }
+        if let Some((a, n)) = p.neighbor {
+            one(format!("Neighbor ASBR IP: {a} AS: {n}"), "neighborAsbrIp", json!(a.to_string()));
+            j.insert("neighborAsbrAs".into(), json!(n));
+        }
+        if let Some((_, Some((a, b)))) = p.delay {
+            j.insert("linkDelayMinimum".into(), json!(a));
+            j.insert("linkDelayMaximum".into(), json!(b));
+        }
+        (s, Value::Object(j))
     }
 }
 

@@ -275,8 +275,9 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
             Some(_) = tasks.join_next() => {}
             Some(a) = acc_rx.recv(), if !calm => {
                 let ip = scope::from_socket(a.from);
-                let also = |e: &&Entry| e.addr == ip && beside(&e.vrf, ip);
-                match peers.values().find(|e| e.addr == ip && e.vrf == a.vrf).or_else(|| peers.values().find(also)) {
+                // Several instances can have the same neighbour: the first one gets it.
+                let find = |same: &dyn Fn(&Entry) -> bool| peers.values().filter(|e| e.addr == ip && same(e)).min_by_key(|e| e.peer);
+                match find(&|e| e.vrf == a.vrf).or_else(|| find(&|e| beside(&e.vrf, ip))) {
                     Some(e) => { let _ = (e.peer, e.tx.send(Cmd::Incoming(a.s))); }
                     None if a.asked => {}
                     None => {
@@ -1408,8 +1409,9 @@ impl Reader {
                     }
                     wire::MSG_KEEPALIVE => {
                         dbg_peer!(debug::KEEPALIVE, self.name, "{} KEEPALIVE rcvd", self.name);
-                        let rtt = tcp_rtt(self.r.as_ref());
+                        let (rtt, mss) = tcp_state(self.r.as_ref());
                         self.stats.rtt.store(rtt, Relaxed);
+                        self.stats.mss.store(mss, Relaxed);
                         match self.rtt_limit {
                             Some((max, times)) if rtt > max => {
                                 *slow += 1;
@@ -1492,9 +1494,9 @@ fn parse_capabilities(d: &[u8]) -> Vec<(bool, u8, Vec<u8>)> {
     out
 }
 
-/// Smoothed round trip time in milliseconds.
-fn tcp_rtt(s: &TcpStream) -> u32 {
-    sys::tcp_rtt(s).map_or(0, |us| us / 1000)
+/// Round trip time in milliseconds, and size of the segments that are sent.
+fn tcp_state(s: &TcpStream) -> (u32, u32) {
+    sys::tcp_rtt_mss(s).map_or((0, 0), |(us, mss)| (us / 1000, mss))
 }
 
 /// Address-prefix ORF entries (RFC 5292).

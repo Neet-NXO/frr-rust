@@ -85,6 +85,9 @@ impl Manager {
                 None => format!("Authentication is configured (key-chain-name {c})"),
             });
         }
+        if let Some(a) = e.source.filter(|_| e.key.local.is_none()) {
+            l(format!("Local address: {a}"));
+        }
         l(format!("ID: {}", s.discr));
         l(format!("Remote ID: {}", r.discr));
         l(if s.p.passive {
@@ -137,6 +140,10 @@ impl Manager {
         l(format!("\tDetect-multiplier: {}", s.p.mult));
         l(format!("\tReceive interval: {}ms", s.p.min_rx / 1000));
         l(format!("\tTransmission interval: {}ms", s.p.min_tx / 1000));
+        l(format!(
+            "\tTransmission interval (actual with jitter): {}ms",
+            s.gap.as_millis()
+        ));
         if s.remote.heard {
             l(format!(
                 "\tDetection timeout: {}ms",
@@ -178,7 +185,7 @@ impl Manager {
         let mut m = Map::new();
         m.insert("multihop".into(), e.key.multihop.into());
         m.insert("peer".into(), e.key.peer.to_string().into());
-        if let Some(l) = e.key.local {
+        if let Some(l) = e.key.local.or(e.source) {
             m.insert("local".into(), l.to_string().into());
         }
         m.insert("vrf".into(), self.vrf_of(e).into());
@@ -199,6 +206,7 @@ impl Manager {
             "diagnostic": s.diag.to_string(), "remote-diagnostic": Diag::from_wire(r.diag).to_string(),
             "type": if e.conf.is_some() { "configured" } else { "dynamic" },
             "receive-interval": s.p.min_rx / 1000, "transmit-interval": s.p.min_tx / 1000,
+            "transmit-interval-actual": s.gap.as_millis() as u64,
             "echo-receive-interval": s.p.echo_rx / 1000, "echo-transmit-interval": if s.p.echo { s.p.echo_tx / 1000 } else { 0 },
             "detect-multiplier": s.p.mult, "detection-timeout": s.detection_time().as_millis() as u64,
             "remote-receive-interval": r.min_rx / 1000, "remote-transmit-interval": r.min_tx / 1000,
@@ -215,19 +223,19 @@ impl Manager {
             };
             m.insert(k.into(), (now - t).as_secs().into());
         }
-        if let Some((min, avg, max)) = s.rtt() {
-            m.insert("rtt-min".into(), min.into());
-            m.insert("rtt-avg".into(), avg.into());
-            m.insert("rtt-max".into(), max.into());
+        // 0 without echo packets.
+        let (min, avg, max) = s.rtt().unwrap_or_default();
+        for (k, v) in [("rtt-min", min), ("rtt-avg", avg), ("rtt-max", max)] {
+            m.insert(k.into(), v.into());
         }
         if let Some(p) = &e.profile {
             m.insert("profile".into(), p.clone().into());
         }
         let auth = match &s.p.key_chain {
-            None => json!({"enabled": false}),
+            None => json!({"enabled": false, "configured": false}),
             Some(c) => match s.auth_in_use(&self.keys) {
                 Some(a) => {
-                    json!({"enabled": true, "key-chain-name": c, "cryptoName": a, "key-algorithm-meticulous": s.p.meticulous})
+                    json!({"enabled": true, "configured": true, "key-chain-name": c, "cryptoName": a, "key-algorithm-meticulous": s.p.meticulous})
                 }
                 None => json!({"enabled": false, "configured": true, "key-chain-name": c}),
             },

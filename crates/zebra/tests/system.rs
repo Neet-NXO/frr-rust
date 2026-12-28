@@ -180,7 +180,10 @@ fn addresses_follow_the_system() {
     let c = h.run("show running-config").unwrap();
     assert!(c.contains("mtu 1300") && !c.contains("10.0.0.1"), "{c}");
     assert!(!ip("addr show a0").contains("10.0.0.1"));
+    let shown = |w: &str| h.run("show interface a0").unwrap().contains(w);
+    assert!(shown("  Link downs:     0    last: (never)\n") && shown("  Interface Type VETH\n") && shown("  flags: <UP,LOWER_UP,BROADCAST,RUNNING,MULTICAST>\n"));
     ip("link set a0 down");
+    eventually("counted", || shown("  Link downs:     1    last: 20") && shown("Interface a0 is down"));
     eventually("shutdown", || h.run("show running-config").unwrap().contains("a0\n type veth peer a1\n description to b\n mtu 1300\n shutdown"));
 
     rename("a0", "c0");
@@ -384,6 +387,41 @@ fn routes_of_others() {
     let of = |x: &str| ev.iter().filter(|r| r.prefix == p(x)).map(|r| (r.proto, r.route.is_some())).collect::<Vec<_>>();
     assert_eq!(of("20.0.0.0/8"), [(Proto::Kernel, true), (Proto::Kernel, false)]);
     assert_eq!(of("10.0.1.0/24"), [(Proto::Connected, true)]);
+}
+
+/// Others get to know the interface of a neighboring gateway, for `match interface`.
+#[test]
+fn gateways_are_told_with_their_interface() {
+    if !isolate() {
+        return;
+    }
+    let (_z, h) = start();
+    conf(&h, TWO_LINKS);
+    conf(&h, "ip route 20.0.0.0/8 10.0.1.2\nip route 30.0.0.0/8 20.0.0.1\nip route 40.0.0.0/8 10.0.1.2 a0");
+    let index = |n: &str| ip(&format!("link show dev {n}")).split(':').next().unwrap().parse::<u32>().unwrap();
+    let (a, b) = (index("a0"), index("b0"));
+    let (c, rx) = bgp(&h);
+    c.subscribe(Subscription { redistribute: vec![Proto::Static], ..Default::default() }).unwrap();
+    let mut have = std::collections::BTreeMap::new();
+    let mut on = |x: &str| {
+        for e in rx.try_iter() {
+            if let RibEvent::Redistribute { routes, .. } = e {
+                have.extend(routes.into_iter().map(|r| (r.prefix, r.route)));
+            }
+        }
+        have.get(&p(x)).cloned().flatten().map(|r| r.group.nexthops()[0].ifindex)
+    };
+    eventually("told", || (on("20.0.0.0/8"), on("40.0.0.0/8")) == (Some(a), Some(a)));
+    assert_eq!(on("30.0.0.0/8"), Some(0));
+
+    // The network with the gateway moves, all at once.
+    conf(&h, "interface b0\nip address 10.0.1.129/25");
+    eventually("moved", || on("20.0.0.0/8") == Some(a));
+    conf(&h, "interface b0\nip address 10.0.1.3/29");
+    eventually("moved", || on("20.0.0.0/8") == Some(b));
+    assert_eq!(on("40.0.0.0/8"), Some(a));
+    conf(&h, "interface b0\nno ip address 10.0.1.3/29");
+    eventually("moved back", || on("20.0.0.0/8") == Some(a));
 }
 
 #[test]
@@ -1142,6 +1180,11 @@ fn evpn_bridging() {
         ip("neigh show dev br10").contains("10.10.0.12 lladdr 02:00:00:00:00:22 extern_learn")
     });
 
+    let host = a.run("show evpn mac vni 100 mac 02:00:00:00:00:22").unwrap();
+    assert!(host.contains(" Remote VTEP: 10.0.0.2\n") && host.contains(" Uptime: 00:0") && host.contains("    10.10.0.12 Active\n"), "{host}");
+    let vni: serde_json::Value = serde_json::from_str(&a.run("show evpn vni 100 json").unwrap()).unwrap();
+    assert_eq!((&vni["bridge"], &vni["vtepIp"], &vni["remoteVteps"][0]["ip"]), (&"br10".into(), &"10.0.0.1".into(), &"10.0.0.2".into()), "{vni}");
+
     // The host moves over here.
     h2.run(|| ip("link set eth0 address 02:00:00:00:00:99"));
     h1.run(|| {
@@ -1558,9 +1601,13 @@ fn evpn_shared_segment() {
     let esi = [3, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0, 0, 7];
 
     // One of them, or none.
-    let shown = |w: &str| h.run(&format!("show evpn {w}")).map(|t| t.lines().filter(|l| !l.starts_with("Type:") && !l.starts_with("VNI") && !l.starts_with("VLAN")).count());
+    let shown = |w: &str| h.run(&format!("show evpn {w}")).map(|t| t.lines().filter(|l| l.contains("03:00:11:22:33:44:55:00:00:07") || l.contains("br10.")).count());
     eventually("one segment", || shown("es") == Ok(1));
     assert_eq!((shown("es 03:00:11:22:33:44:55:00:00:07"), shown("es detail"), shown("es-evi vni 100"), shown("es-evi vni 101")), (Ok(1), Ok(1), Ok(1), Ok(0)));
+    let es = h.run("show evpn es detail").unwrap();
+    for x in [" Type: Local\n", " Interface: p0\n", " DF preference: 32767\n", " VNI Count: 1: 100\n", " VTEPs: none\n"] {
+        assert!(es.contains(x), "{x} in {es}");
+    }
     assert!(shown("es 03:00:11:22:33:44:55:00:00:08").is_err() && shown("es 7").is_err());
     let all = shown("access-vlan").unwrap();
     assert!(all > 0 && shown("access-vlan detail") == Ok(all) && shown("access-vlan nope 1") == Ok(0));
@@ -2030,7 +2077,7 @@ fn policy_routing() {
     assert!(rules().contains("304:	from all to 99.0.0.0/24 iif p1") && rules().contains("dport 5001 lookup 10000 proto zebra"), "{}", rules());
     assert!(h.run("show pbr map").unwrap().contains("pbr-map M seq 5 rule 304"));
     let lines = |w: &str| h.run(&format!("show pbr {w}")).unwrap().lines().count();
-    assert_eq!((lines("interface p1"), lines("interface p2"), lines("nexthop-groups G"), lines("nexthop-groups X")), (1, 0, 1, 0));
+    assert_eq!((lines("interface p1"), lines("interface p2"), lines("nexthop-groups G"), lines("nexthop-groups X")), (1, 0, 2, 0));
 
     // A rule deleted by others returns.
     r.run(|| ip("rule del prio 304"));
@@ -2559,12 +2606,39 @@ fn json_output() {
     assert_eq!(get("show ipv6 route vrf default ospf json").as_object().unwrap().len(), 0);
     assert_eq!(get("show ip route summary json")["routesTotalFib"], 4);
 
+    assert_eq!((&one["distance"], &one["uptime"].as_str().unwrap()[..7]), (&20.into(), "00:00:0"), "{one}");
+    let brief = get("show ip route json brief");
+    assert!(brief["20.0.0.0/24"][0].get("nexthops").is_none(), "{brief}");
+    let route = |w: &str| {
+        let mut v = vec![];
+        let zebra::server::Reply::Routes(r) = h.command(&format!("show ip route {w}")) else { panic!("not routes") };
+        zebra::cli::write_routes(&mut v, r).unwrap();
+        String::from_utf8(v).unwrap()
+    };
+    let text = route("21.0.0.0/24");
+    for x in ["  Known via \"bgp\", distance 20, metric 0, best\n", "  Last update 00:00:0"] {
+        assert!(text.contains(x), "{x} in {text}");
+    }
+    assert!(route("").lines().any(|l| l.starts_with("B>* 20.0.0.0/24 [20/0] via 10.0.0.2, d0, ") && l.contains("00:00:0")), "{}", route(""));
+    // The object that the kernel has, and who uses it.
+    if let Some(id) = one["installedNexthopGroupId"].as_u64() {
+        let hop = h.run(&format!("show nexthop-group rib {id}")).unwrap();
+        assert!(hop.contains(&format!("ID: {id} ")) && hop.contains("Valid, Installed") && hop.contains("10.0.0.2"), "{hop}");
+    }
+
     let i = get("show interface d0 json");
+    let d0 = &i["d0"];
+    assert_eq!((&d0["interfaceType"], &d0["type"], &d0["linkDowns"], &d0["parentInterface"]), (&"VETH".into(), &"Ethernet".into(), &0.into(), &"d1".into()), "{i}");
+    assert_eq!(get("show interface brief json")["d0"]["addresses"][0], "10.0.0.1/24");
     assert_eq!((&i["d0"]["description"], &i["d0"]["operationalStatus"], i["d0"]["ipAddresses"].as_array().unwrap().iter().any(|a| a["address"] == "10.0.0.1/24")), (&"a \"quoted\" one".into(), &"up".into(), true), "{i}");
     assert_eq!(get("show vrf json")["default"]["table"], 254);
     assert!(get("show nexthop-group json").as_object().unwrap().values().any(|g| g["nexthops"][0]["interfaceName"] == "d0"));
-    assert_eq!(get("show pbr map json")[0]["interfaces"][0], "d0");
-    assert_eq!(get("show pbr nexthop-groups json")[0]["name"], "G");
+    let rule = &get("show pbr map json")[0]["policies"][0];
+    assert_eq!((&rule["interfaces"][0], &rule["matchDst"], &rule["nexthopGroup"]["name"], &rule["installedReason"]), (&"d0".into(), &"40.0.0.0/8".into(), &"G".into(), &"Valid".into()), "{rule}");
+    let pbr = h.run("show pbr rule").unwrap();
+    assert!(pbr.contains("304       IPv4  d0              10000   dst 40.0.0.0/8\n"), "{pbr}");
+    let g = &get("show pbr nexthop-groups json")[0];
+    assert_eq!((&g["name"], &g["nexthops"][0]["valid"]), (&"G".into(), &true.into()), "{g}");
     assert_eq!(get("show segment-routing srv6 locator json")["locators"][0]["nodeBitsLength"], 8);
     for cmd in [
         "interface", "interface brief", "zebra", "mpls table", "label-table", "fpm status", "ipv6 nd ra-interfaces", "evpn", "evpn vni", "evpn mac vni all",

@@ -194,7 +194,7 @@ impl Engine {
         // Whatever we no longer originate is withdrawn, also from the RIB.
         self.dirty = true;
         self.dirty_ext = true;
-        self.schedule_spf();
+        self.schedule_spf("GR");
     }
 
     /// A number that our predecessor used for a prefix.
@@ -365,7 +365,7 @@ impl Engine {
             self.elect(i);
         }
         self.dirty = true;
-        self.schedule_spf();
+        self.schedule_spf("GR");
     }
 
     /// Whether the configuration still lets us help.

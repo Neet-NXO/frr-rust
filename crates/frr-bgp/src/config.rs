@@ -717,6 +717,9 @@ pub struct Instance {
     pub use_imported: bool,
     pub ipv6_auto_ra: bool,
     pub no_rib: bool,
+    /// `router bgp AS view NAME`: a table of its own without a VRF. Its sessions run in the default
+    /// VRF, all its next hops count as reachable and its routes are not installed.
+    pub view: bool,
     pub show_hostname: bool,
     pub show_nh_hostname: bool,
     pub bmp: Vec<crate::bmp::Targets>,
@@ -789,6 +792,13 @@ pub struct Traps {
 impl Default for Traps {
     fn default() -> Traps {
         Traps { bgp4: true, bgp4v2: false, l3vpn: true }
+    }
+}
+
+impl Instance {
+    /// The VRF that the sessions run in.
+    pub fn device(&self) -> Option<&String> {
+        self.vrf.as_ref().filter(|_| !self.view)
     }
 }
 
@@ -1400,6 +1410,10 @@ impl Tree {
                     let y = toks(&x.line);
                     t[0] == "router" && y.starts_with(&t[..3.min(t.len())]) && scope(&y) == scope(&t)
                 };
+                let kind = |t: &[&str]| t.contains(&"view");
+                if list.iter().any(|x| instance(x) && kind(&toks(&x.line)) != kind(&t)) {
+                    return Err("there cannot be a VRF and a view of the same name".into());
+                }
                 if let (Some(x), true) = (list.iter_mut().find(|x| instance(x)), t.contains(&"as-notation")) {
                     x.line = norm.clone();
                 }
@@ -1554,7 +1568,11 @@ impl Tree {
                     // An instance can have the same for itself.
                     let sub = common.iter().copied().chain(&n.sub).cloned().collect();
                     let n = Node { line: n.line.clone(), sub };
-                    c.instances.push(compile_instance(&n, asn, vrf, defaults, &mut warn)?);
+                    let mut i = compile_instance(&n, asn, vrf, defaults, &mut warn)?;
+                    if t.get(3) == Some(&"view") {
+                        as_view(&mut i).map_err(|m| e(&m))?;
+                    }
+                    c.instances.push(i);
                 }
                 ["debug", "bgp", ref w @ ..] => {
                     let w = w.join(" ");
@@ -2166,6 +2184,7 @@ fn default_instance(asn: u32, vrf: Option<String>) -> Instance {
         use_imported: false,
         ipv6_auto_ra: true,
         no_rib: false,
+        view: false,
         show_hostname: false,
         show_nh_hostname: false,
         bmp: vec![],
@@ -2242,6 +2261,15 @@ fn damp(v: &[&str]) -> Result<Damp, String> {
         suppress: n.get(2).copied().unwrap_or(2000),
         max: n.get(3).copied().unwrap_or(h * 4) * 60,
     })
+}
+
+/// What `router bgp AS view NAME` makes different.
+fn as_view(i: &mut Instance) -> Result<(), String> {
+    if i.srv6.sid.is_some() || i.af.iter().any(|a| a.vpn != VpnConf::default() || !a.redirect_import.is_empty()) {
+        return Err("a view takes no part in VPNs; use 'vrf' instead of 'view'".into());
+    }
+    (i.view, i.no_rib, i.import_check, i.suppress_fib_pending) = (true, true, false, false);
+    Ok(())
 }
 
 type NbrLines = BTreeMap<String, Vec<(Option<Family>, bool, Vec<String>)>>;

@@ -133,6 +133,10 @@ pub trait Io {
     fn log(&mut self, _message: &str) {}
     /// Follow a neighbor with BFD, or stop; [`Engine::bfd_down`] tells of a failure.
     fn bfd(&mut self, _ifindex: u32, _local: IpAddr, _peer: IpAddr, _on: Option<&BfdConfig>) {}
+    /// What BFD says about a neighbor.
+    fn bfd_info(&self, _ifindex: u32, _local: IpAddr, _peer: IpAddr) -> Option<bfd_api::SessionInfo> {
+        None
+    }
     /// Follow the gateway of a static route with BFD, or stop; [`Engine::path_event`]
     /// tells what it finds.
     fn bfd_path(&mut self, _p: &Path, _profile: Option<&str>, _on: bool) {}

@@ -674,7 +674,7 @@ fn neighbors(e: &Engine, a: &[&str], o: &mut String, j: &mut Map<String, Value>)
     if a.is_empty() && (detail || !all) {
         j.insert("neighbors".into(), Value::Object(out));
     } else {
-        *j = out;
+        j.extend(out);
     }
 }
 
@@ -761,6 +761,10 @@ fn neighbor(e: &Engine, i: IfId, f: &Iface, x: NbrId, n: &Nbr, o: &mut String) -
         if b {
             j.insert(k.into(), json!("on"));
         }
+    }
+    if let Some(b) = e.bfd_info.get(&(f.ifindex, n.addr)).filter(|_| n.bfd) {
+        let _ = writeln!(o, "{}", b.text());
+        j.insert("peerBfdInfo".into(), b.json());
     }
     o.push_str("    Graceful restart Helper info:\n      Graceful Restart HELPER Status : ");
     match &n.helper {

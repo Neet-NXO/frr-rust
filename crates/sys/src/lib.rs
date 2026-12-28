@@ -65,9 +65,12 @@ pub fn getopt<T: IntoBytes + FromBytes + ?Sized>(fd: &impl AsRawFd, level: i32, 
     Ok(len as usize)
 }
 
-/// Smoothed round trip time of a TCP connection, in microseconds.
-pub fn tcp_rtt(fd: &impl AsRawFd) -> io::Result<u32> {
-    Ok(tcp_info(fd, [std::mem::offset_of!(libc::tcp_info, tcpi_rtt)])?[0])
+/// Smoothed round trip time of a TCP connection, in microseconds, and the size of the segments
+/// that it sends.
+pub fn tcp_rtt_mss(fd: &impl AsRawFd) -> io::Result<(u32, u32)> {
+    use std::mem::offset_of;
+    let [rtt, mss] = tcp_info(fd, [offset_of!(libc::tcp_info, tcpi_rtt), offset_of!(libc::tcp_info, tcpi_snd_mss)])?;
+    Ok((rtt, mss))
 }
 
 /// Whether the other side of a TCP connection has got everything that was written.
@@ -161,6 +164,17 @@ pub fn link_speed(socket: &impl AsRawFd, name: &str) -> Option<u32> {
     let half = |at: usize| u16::from_ne_bytes([b[at], b[at + 1]]) as u32;
     let speed = half(12) | half(28) << 16;
     (speed != 0 && speed != u32::MAX && speed != 0xffff).then_some(speed)
+}
+
+/// `YYYY/MM/DD hh:mm:ss` here, from seconds since 1970.
+pub fn local_time(since_1970: u64) -> String {
+    // SAFETY: all zeros is a valid value, and the call fills it in or fails.
+    let t = unsafe {
+        let mut t: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&(since_1970 as libc::time_t), &mut t);
+        t
+    };
+    format!("{:04}/{:02}/{:02} {:02}:{:02}:{:02}", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
 }
 
 /// A socket of a type that can only be made from a raw descriptor.

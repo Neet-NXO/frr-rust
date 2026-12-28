@@ -141,6 +141,7 @@ impl Server {
 
     /// A host is no longer heard here, but perhaps elsewhere on the segment.
     pub(super) fn unheard(&mut self, k: HostKey) {
+        self.evpn.since.remove(&(false, k));
         if !self.sync_proxy(k) {
             self.evpn_tell(RibEvent::LocalMacGone { vni: k.0, mac: k.1, ip: k.2 });
         }

@@ -53,9 +53,9 @@ The extent of support differs between protocols. Refer to the README of the resp
 
 ### Version numbers
 
-A release has the version number of the FRR release that it is based on. Revisions based on the same version of FRR add a number after a hyphen. frr-rust 10.7.1-1 and 10.7.1-2 both correspond to FRR 10.7.1 in their functions and configuration syntax.
+A release has the version number of the FRR release that it is based on. Revisions based on the same version of FRR add a number after a hyphen. frr-rust 10.7.1-2 and 10.7.1-3 both correspond to FRR 10.7.1 in their functions and configuration syntax.
 
-The number does not denote a release of the FRRouting project. The packages are named `frr-rust`, and `show version` displays both numbers: `frr-rust 10.7.1-2 (feature reference: FRR 10.7.1)`.
+The number does not denote a release of the FRRouting project. The packages are named `frr-rust`, and `show version` displays both numbers: `frr-rust 10.7.1-3 (feature reference: FRR 10.7.1)`.
 
 ### Prebuilt packages
 
@@ -531,11 +531,10 @@ The complete list of differences and unsupported functions is maintained in [doc
 
 ### Defaults that the configuration does not show
 
-FRR does not write a setting to its configuration while it has its default value, and `show running-config` does not show it either. Only the `no` form appears once the setting is off. The following table lists the settings that are on by default in FRR 10.7.1 without being shown. They are on by default in frr-rust as well and need no statement.
+FRR does not write a setting to its configuration while it has its default value, and `show running-config` does not show it either. Only the `no` form appears once the setting is off. The following table lists settings that are on by default in FRR 10.7.1 without being shown. They are on by default in frr-rust as well and need no statement.
 
 | Scope | Settings that are on by default |
 |---|---|
-| BGP neighbors, each address family | `neighbor X send-community all` (standard, extended and large) |
 | BGP neighbors | `neighbor X capability fqdn`, `neighbor X enforce-first-as`; `capability extended-nexthop` for interface neighbors; helper mode of graceful restart |
 | BGP instances | `bgp default ipv4-unicast`, `bgp ebgp-requires-policy`, `bgp network import-check`, `bgp enforce-first-as`, `bgp reject-as-sets`, `bgp suppress-duplicates`, `bgp client-to-client reflection`, `bgp fast-external-failover`, `bgp graceful-restart notification`, `bgp hard-administrative-reset`, `bgp ipv6-auto-ra` |
 | BGP VPN and SRv6 | `bgp retain route-target all`, `srv6-only` |
@@ -554,7 +553,7 @@ The table is based on the source code with which the daemons of FRR 10.7.1 write
 
 As in FRR, a configuration file with a `frr version` earlier than 9.1 retains the defaults of that version. See [changes in default behavior](docs/frr-differences.md#升级前请注意) (in Chinese).
 
-Unlike FRR, frr-rust keeps and displays defaults that are stated explicitly. For example, `neighbor X send-community all` is shown once it has been entered. The absence of a setting from the configuration does not mean that the function is off. `show bgp neighbors` displays the kinds of communities that are sent to each neighbor.
+Unlike FRR, frr-rust keeps and displays defaults that are stated explicitly. For example, `bgp network import-check` is shown once it has been entered. The absence of a setting from the configuration does not mean that the function is off.
 
 ## Production testing
 

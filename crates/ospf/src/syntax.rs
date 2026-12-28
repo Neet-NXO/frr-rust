@@ -157,7 +157,7 @@ pub const V2: &[Command] = &[
 pub const V3: &[Command] = &[
     x("show ipv6 ospf6 [vrf <NAME|all>] [json]", "State of the process and its areas"),
     x("show ipv6 ospf6 [vrf <NAME|all>] interface [IFNAME] [json]", "Interfaces"),
-    x("show ipv6 ospf6 [vrf <NAME|all>] interface [IFNAME] prefix [detail] [json]", "Prefixes of interfaces"),
+    x("show ipv6 ospf6 [vrf <NAME|all>] interface [IFNAME] prefix [X:X::X:X|X:X::X:X/M [match]] [detail] [json]", "Prefixes of interfaces"),
     x("show ipv6 ospf6 [vrf <NAME|all>] interface traffic [IFNAME] [json]", "Packets by type"),
     x("show ipv6 ospf6 [vrf <NAME|all>] neighbor [<detail|drchoice|A.B.C.D>] [json]", "Neighbors"),
     x(
@@ -166,8 +166,8 @@ pub const V3: &[Command] = &[
     ),
     x("show ipv6 ospf6 [vrf <NAME|all>] border-routers [<A.B.C.D|detail>]", "Ways to area and AS border routers"),
     x(
-        "show ipv6 ospf6 [vrf <NAME|all>] database [<router|network|inter-prefix|inter-router|as-external|type-7|link|intra-prefix|*>] \
-         [{self-originated|adv-router A.B.C.D|linkstate-id A.B.C.D|*|A.B.C.D}] [<detail|dump|internal>] [json]",
+        "show ipv6 ospf6 [vrf <NAME|all>] database [<router|network|inter-prefix|inter-router|as-external|type-7|link|intra-prefix|group-membership|*>] \
+         [{self-originated|adv-router [*] A.B.C.D|linkstate-id A.B.C.D|*|A.B.C.D}] [<detail|dump|internal>] [json]",
         "Link state database",
     ),
     x("show ipv6 ospf6 [vrf <NAME|all>] redistribute [json]", "External routes we announce"),

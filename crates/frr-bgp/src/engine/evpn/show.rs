@@ -3,7 +3,7 @@
 use super::*;
 use crate::engine::show::Cursor;
 use crate::wire::nlri;
-use crate::engine::show_path::{evpn_vni, name_of, Rank, Style};
+use crate::engine::show_path::{evpn_fields, evpn_vni, name_of, rd_of, Rank, Style};
 use serde_json::{json, Map, Value};
 use std::fmt::Write;
 
@@ -141,7 +141,6 @@ impl Engine {
             ["all"] => self.evpn_show_routes(inst, &[], Style::Short, js, cur),
             [rest @ .., "tags"] => self.evpn_show_routes(inst, rest, Style::Tags, js, cur),
             [rest @ .., "overlay"] => self.evpn_show_routes(inst, rest, Style::Overlay, js, cur),
-            ["rd", rd, "neighbors" | "neighbor", _, "advertised-routes"] if *rd == "all" => UNKNOWN.into(),
             ["rd", ..] => self.evpn_show_routes(inst, r, Style::Short, js, cur),
             _ => UNKNOWN.into(),
         }
@@ -263,6 +262,7 @@ impl Engine {
                     m.insert("numPaths".into(), b.into());
                 }
             }
+            m.insert("vni".into(), v.into());
             all.insert(v.to_string(), m.into());
         }
         match js {
@@ -324,21 +324,30 @@ impl Engine {
             for (i, (d, p)) in v.iter().enumerate() {
                 let r = rank(i, p);
                 if m.is_some() {
-                    list.push(json!([if detail { self.detail_json(j, F, tab, *d, p, &r) } else { self.path_short_json(tab, *d, &name, p, &r) }]));
+                    let mut x = if detail { self.detail_json(j, F, tab, *d, p, &r, &self.store.get(p.attr).attrs) } else { self.path_short_json(j, tab, *d, &name, p, &r) };
+                    if let Some(rd) = rd_of(F, tab.t.key(*d)).filter(|_| p.peer != LOCAL) {
+                        x["importedFrom"] = rd.to_string().into();
+                    }
+                    list.push(json!([x]));
                 } else if detail {
                     if p.peer != LOCAL {
                         let a = &self.store.get(p.attr).attrs;
                         let _ = writeln!(o, "  Imported from {}{}", tab.t.key(*d).display(F), evpn_vni(a).map_or(String::new(), |v| format!(", VNI {v}")));
                     }
-                    self.detail(o, j, F, tab, *d, p, &r);
+                    self.detail(o, j, F, tab, *d, p, &r, &self.store.get(p.attr).attrs);
                 } else {
                     let internal = p.peer != LOCAL && self.peer(p.peer).kind == PeerKind::Ibgp;
                     Self::status(o, p, &r, internal, 0);
-                    self.short(o, F, if i == 0 { &name } else { "" }, &self.store.get(p.attr).attrs, self.peers.get(p.peer as usize).and_then(Option::as_ref));
+                    self.short(o, j, F, if i == 0 { &name } else { "" }, &self.store.get(p.attr).attrs, self.peers.get(p.peer as usize).and_then(Option::as_ref));
                 }
             }
             if let Some(m) = m.as_deref_mut() {
-                m.insert(name.clone(), json!({ "prefix": name, "paths": list }));
+                let multi = v.iter().enumerate().filter(|(i, (_, p))| s.best == Some(*i) || p.flags & P_MULTIPATH != 0).count();
+                let mut one = Map::from_iter(evpn_fields(&self.store.get(v[s.best.unwrap_or(0)].1.attr).attrs, true));
+                for (k, x) in [("prefix", name.clone().into()), ("pathCount", v.len().into()), ("multiPathCount", multi.into()), ("flags", json!({ "bestPathExists": s.best.is_some() })), ("paths", list.into())] {
+                    one.insert(k.into(), x);
+                }
+                m.insert(name, one.into());
             }
         }
         (n, count)

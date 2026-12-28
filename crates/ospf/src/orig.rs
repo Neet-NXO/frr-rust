@@ -45,7 +45,7 @@ impl Engine {
             self.abr = abr;
             self.dirty = true;
             self.dirty_ext = true;
-            self.schedule_routes();
+            self.schedule_routes("A");
         }
     }
 
@@ -445,6 +445,7 @@ impl Engine {
             tag: a.map_or(0, |a| a.tag),
             proto: Some(proto),
             nexthop: gw,
+            blackhole: nh.is_some_and(|n| n.blackhole),
             ifname: nh.and_then(|n| self.links.get(&n.ifindex)).map_or("", |l| l.name.as_str()),
             ..filter::Route::new(*p)
         };
@@ -517,7 +518,7 @@ impl Engine {
     fn schedule_aggregates(&mut self) {
         let differs = self.conf.aggregates.iter().any(|(p, a)| !a.no_advertise && self.aggregate_active(p) != self.routes.table.contains_key(p));
         if differs {
-            self.schedule_routes();
+            self.schedule_routes("C");
         }
     }
 

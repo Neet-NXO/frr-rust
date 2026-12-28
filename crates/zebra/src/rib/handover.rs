@@ -44,6 +44,8 @@ struct GroupRecord {
     lost: bool,
     #[serde(default, with = "maybe_time")]
     dies: Option<Instant>,
+    #[serde(default = "seconds")]
+    since: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -53,6 +55,8 @@ struct SingleRecord {
     #[serde(default)]
     overlay: Option<Overlay>,
     installed: bool,
+    #[serde(default = "seconds")]
+    since: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -77,6 +81,10 @@ struct Routes {
     ipv6: bool,
     #[serde(with = "bytes")]
     routes: Vec<u8>,
+    /// Since when each candidate is there, in the same order: four bytes with the seconds
+    /// since the start of the system.
+    #[serde(default, with = "bytes")]
+    times: Vec<u8>,
 }
 const R_QUEUED: u8 = 1;
 const R_INSTALLED: u8 = 2;
@@ -146,9 +154,9 @@ impl<T> Slab<T> {
 impl VrfRib {
     fn export(&self, core: &Core, out: &mut Out) -> io::Result<()> {
         out.put("vrf", &VrfRecord { id: self.id, table: self.table_id, source: self.source, routes: self.table.sizes(), seed: Some(self.table.seed()) })?;
-        let mut blocks = [false, true].map(|ipv6| Routes { vrf: self.id, ipv6, routes: vec![] });
+        let mut blocks = [false, true].map(|ipv6| Routes { vrf: self.id, ipv6, routes: vec![], times: vec![] });
         let mut r = Ok(());
-        self.table.for_each(|p, slot| {
+        self.table.for_each_at(|p, slot, since| {
             let r6 = &mut blocks[p.is_ipv6() as usize];
             let b = &mut r6.routes;
             b.push([(QUEUED, R_QUEUED), (INSTALLED, R_INSTALLED), (FAILED, R_FAILED)].iter().filter(|f| slot & f.0 != 0).map(|f| f.1).sum());
@@ -159,18 +167,20 @@ impl VrfRib {
                 IpAddr::V6(a) => b.extend(&a.octets()[..n]),
             }
             // In their order, which decides between equals.
-            let one = [slot & ID];
-            let c: &[u32] = match () {
+            let one = [(slot & ID, since)];
+            let c: &[(u32, u32)] = match () {
                 _ if slot & MULTI != 0 => &core.multis[slot & ID],
                 _ if slot & ID == NONE => &[],
                 _ => &one,
             };
             // One of each protocol, and those of the kernel and the administrator.
             b.extend((c.len() as u16).to_le_bytes());
-            c.iter().for_each(|i| b.extend(i.to_le_bytes()));
+            c.iter().for_each(|i| b.extend(i.0.to_le_bytes()));
+            c.iter().for_each(|i| r6.times.extend(i.1.to_le_bytes()));
             if b.len() > 1 << 18 && r.is_ok() {
                 r = out.put("routes", r6);
                 r6.routes.clear();
+                r6.times.clear();
             }
         });
         r?;
@@ -218,12 +228,12 @@ impl Rib {
             failed_routes: self.failed_routes,
             failed_labels: self.failed_labels.clone(),
         })?;
-        put_all(out, "singles", c.singles.iter().map(|(id, s)| SingleRecord { id, key: s.key, overlay: s.overlay, installed: s.installed }))?;
+        put_all(out, "singles", c.singles.iter().map(|(id, s)| SingleRecord { id, key: s.key, overlay: s.overlay, installed: s.installed, since: s.since }))?;
         put_all(out, "groups", c.groups.iter().map(|(id, g)| {
             let k = &g.key;
             GroupRecord {
                 id, vrf: k.vrf, v6: k.v6, nhs: k.nhs.clone(), fec: k.fec.as_deref().cloned(), mtu: k.mtu, skip: k.skip, resilient: k.resilient,
-                resolved: g.resolved.clone(), kernel: g.kernel.clone(), lost: g.lost, dies: g.dies,
+                resolved: g.resolved.clone(), kernel: g.kernel.clone(), lost: g.lost, dies: g.dies, since: g.since,
             }
         }))?;
         put_all(out, "paths", c.paths.iter().map(|(id, p)| (id, p.key)))?;
@@ -255,7 +265,7 @@ impl Rib {
             }
             "singles" => for s in r.get::<Vec<SingleRecord>>()? {
                 core.single_ids.insert(s.key, s.id);
-                core.singles.put(s.id, Single { key: s.key, overlay: s.overlay, refs: 0, installed: s.installed })?;
+                core.singles.put(s.id, Single { key: s.key, overlay: s.overlay, refs: 0, installed: s.installed, since: s.since })?;
             },
             "groups" => for g in r.get::<Vec<GroupRecord>>()? {
                 if g.id >= BRIDGE_OFFSET - GROUP_OFFSET {
@@ -266,7 +276,8 @@ impl Rib {
                 core.by_label |= key.nhs.nexthops().iter().any(|n| by_label(n).is_some());
                 core.watch_group(&key, true);
                 let was_active = !g.resolved.is_empty();
-                core.groups.put(g.id, Group { key, refs: 0, resolved: g.resolved, was_active, kernel: g.kernel, lost: g.lost, dies: g.dies })?;
+                let told = told(&key.nhs, &g.resolved);
+                core.groups.put(g.id, Group { key, refs: 0, resolved: g.resolved, told, was_active, kernel: g.kernel, lost: g.lost, dies: g.dies, since: g.since })?;
             },
             "paths" => for (id, key) in r.get::<Vec<(u32, PathKey)>>()? {
                 core.path_ids.insert(key, id);
@@ -298,8 +309,9 @@ impl Rib {
                 let b: Routes = r.get()?;
                 let v = self.vrfs.get_mut(&b.vrf).ok_or_else(|| invalid("routes of an unknown VRF"))?;
                 let mut at = &b.routes[..];
+                let mut times = b.times.as_chunks().0.iter().map(|t| u32::from_le_bytes(*t));
                 while !at.is_empty() {
-                    at = core.adopt_route(v, b.ipv6, at).ok_or_else(|| invalid("a route that is not understood"))?;
+                    at = core.adopt_route(v, b.ipv6, at, &mut times).ok_or_else(|| invalid("a route that is not understood"))?;
                 }
             }
             _ => return Ok(false),
@@ -342,7 +354,7 @@ impl Rib {
 
 impl Core {
     /// Returns what follows.
-    fn adopt_route<'a>(&mut self, v: &mut VrfRib, ipv6: bool, b: &'a [u8]) -> Option<&'a [u8]> {
+    fn adopt_route<'a>(&mut self, v: &mut VrfRib, ipv6: bool, b: &'a [u8], times: &mut impl Iterator<Item = u32>) -> Option<&'a [u8]> {
         let (&[flags, len], b) = b.split_first_chunk()?;
         let n = len.div_ceil(8) as usize;
         let (a, b) = b.split_at_checked(n)?;
@@ -355,20 +367,25 @@ impl Core {
         };
         let (count, b) = b.split_first_chunk()?;
         let (ids, b) = b.split_at_checked(4 * u16::from_le_bytes(*count) as usize)?;
-        let mut ids = ids.as_chunks().0.iter().map(|c| u32::from_le_bytes(*c));
-        for i in ids.clone() {
-            self.paths.v.get_mut(i as usize)?.as_mut()?.refs += 1;
+        // An older version does not say since when: from now on.
+        let mut since = self.now;
+        let ids: Vec<(u32, u32)> = ids.as_chunks().0.iter().map(|c| (u32::from_le_bytes(*c), times.next().unwrap_or(since))).collect();
+        for i in &ids {
+            self.paths.v.get_mut(i.0 as usize)?.as_mut()?.refs += 1;
         }
-        let mut slot = match ids.len() {
-            0 => NONE,
-            1 => ids.next()?,
-            _ => MULTI | self.multis.insert(ids.collect()),
+        let mut slot = match ids[..] {
+            [] => NONE,
+            [(id, t)] => {
+                since = t;
+                id
+            }
+            _ => MULTI | self.multis.insert(ids),
         };
         slot |= [(QUEUED, R_QUEUED), (INSTALLED, R_INSTALLED), (FAILED, R_FAILED)].iter().filter(|f| flags & f.1 != 0).map(|f| f.0).sum::<u32>();
         if slot & QUEUED != 0 {
             Queue { q4: &mut v.q4, q6: &mut v.q6 }.push(p);
         }
-        v.table.update(&p, |s| *s = Some(slot));
+        v.table.update_at(&p, |s, t| (*s, *t) = (Some(slot), since));
         Some(b)
     }
 }

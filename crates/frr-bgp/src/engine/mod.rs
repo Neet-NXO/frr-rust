@@ -138,6 +138,8 @@ pub struct Stats {
     pub state: AtomicU32,
     /// Round trip time in ms.
     pub rtt: AtomicU32,
+    /// Size of the TCP segments that are sent.
+    pub mss: AtomicU32,
     /// Somebody wants a copy of the received messages.
     pub tap: AtomicBool,
     /// Routes refused, by reason.
@@ -573,6 +575,9 @@ pub struct Inst {
     /// (protocol, metric, gateway, distance)
     #[serde(with = "handover::map")]
     rib_routes: HashMap<Prefix, (rib_api::Proto, u32, Option<IpAddr>, u8)>,
+    /// What else route maps can ask about these: tag and interface.
+    #[serde(default, with = "handover::map")]
+    rib_more: HashMap<Prefix, (u32, u32)>,
     /// Local routes present in the tables: (family, prefix, pseudo path id).
     #[serde(with = "handover::set")]
     local: HashSet<(Family, Prefix, u32)>,
@@ -643,6 +648,10 @@ pub struct Engine {
     flows_dirty: bool,
     /// The command being answered asks for wide columns.
     wide: bool,
+    /// With `json brief`: only how many paths each route has.
+    brief: bool,
+    /// It is about IPv6 unless it says something else.
+    v6_first: bool,
     /// It asks only for neighbours that are up, or for those that are not.
     up: Option<bool>,
     pub ls: ls::State,
@@ -654,6 +663,7 @@ pub struct Engine {
     synced: u64,
     /// BFD sessions that are up.
     bfd_known: BTreeSet<bfd_api::SessionKey>,
+    bfd_states: bfd_api::States,
     /// Packets were forwarded all the time since an earlier process of BGP.
     pub kept_forwarding: bool,
     tx_ids: export::TxIds,
@@ -721,6 +731,8 @@ impl Engine {
             evpn: Default::default(),
             flows_dirty: false,
             wide: false,
+            brief: false,
+            v6_first: false,
             up: None,
             ls: Default::default(),
             snmp: Default::default(),
@@ -729,6 +741,7 @@ impl Engine {
             gate: gate::Gate::new(true),
             synced: 0,
             bfd_known: BTreeSet::new(),
+            bfd_states: Default::default(),
             kept_forwarding: false,
             tx_ids: Default::default(),
             spawn: spawn.clone(),
@@ -967,8 +980,8 @@ impl Engine {
                     self.remove_peer(id);
                 }
                 let vrf = self.insts[i].conf.vrf.clone();
-                self.insts[i].conf = Instance { vrf: vrf.clone(), ..handover::nobody() };
-                let _ = self.ctl.send(Ctl::Listen { vrf, on: false });
+                self.insts[i].conf = Instance { vrf, view: self.insts[i].conf.view, ..handover::nobody() };
+                self.listen(i);
                 for f in FAMILIES {
                     if self.insts[i].tabs[f as usize].as_ref().is_some_and(|t| !t.aggs.is_empty()) {
                         self.reset_aggregates(i, f);
@@ -991,10 +1004,11 @@ impl Engine {
                     self.insts.push(Inst {
                         conf: n.clone(),
                         vrf: VrfId::DEFAULT,
-                        vrf_ready: n.vrf.is_none(),
+                        vrf_ready: n.device().is_none(),
                         router_id: Ipv4Addr::UNSPECIFIED,
                         tabs: Default::default(),
                         rib_routes: HashMap::new(),
+                        rib_more: HashMap::new(),
                         local: HashSet::new(),
                         hold_until: None,
                         adv_until: None,
@@ -1019,6 +1033,9 @@ impl Engine {
                 }
             }
             self.pick_vrf(i);
+            if !fresh && was.view != n.view {
+                self.now_a_view(i, n.view);
+            }
             self.listen(i);
             let rid_changed = self.pick_router_id(i);
             let global = fresh || was.asn != n.asn || was.confed_id != n.confed_id || was.confed_peers != n.confed_peers || rid_changed;
@@ -1075,7 +1092,8 @@ impl Engine {
     }
 
     fn pick_vrf(&mut self, i: usize) {
-        let Some(name) = self.insts[i].conf.vrf.clone() else {
+        let Some(name) = self.insts[i].conf.device().cloned() else {
+            self.insts[i].vrf = VrfId::DEFAULT;
             // Sessions from before the router ID is known would only be ended again.
             self.insts[i].vrf_ready = !self.gate.used || self.insts[i].conf.router_id.is_some() || self.vrfs.contains_key("default");
             return;
@@ -1089,15 +1107,19 @@ impl Engine {
         }
     }
 
+    /// Open or close the socket for incoming sessions of the instance. Views share that of the
+    /// default VRF.
     fn listen(&self, i: usize) {
-        let x = &self.insts[i];
-        let _ = self.ctl.send(Ctl::Listen { vrf: x.conf.vrf.clone(), on: x.vrf_ready });
+        let vrf = self.insts[i].conf.device().cloned();
+        let there = |x: &&Inst| x.conf.device() == vrf.as_ref() && self.conf.instances.iter().any(|n| n.vrf == x.conf.vrf);
+        let on = self.insts.iter().filter(there).any(|x| x.vrf_ready);
+        let _ = self.ctl.send(Ctl::Listen { vrf, on });
     }
 
     /// Returns true if the router id changed.
     fn pick_router_id(&mut self, i: usize) -> bool {
         let inst = &self.insts[i];
-        let name = inst.conf.vrf.as_deref().unwrap_or("default");
+        let name = inst.conf.device().map_or("default", |v| v);
         let id = inst.conf.router_id
             .or_else(|| self.vrfs.get(name).and_then(|v| v.router_id))
             .or_else(|| (!inst.router_id.is_unspecified()).then_some(inst.router_id))
@@ -1117,7 +1139,7 @@ impl Engine {
             _ => n.asn,
         };
         SessionConf {
-            vrf: n.vrf.clone(),
+            vrf: n.device().cloned(),
             local_as,
             router_id: inst.router_id.octets(),
             confed: kind == PeerKind::Confed,
@@ -1387,7 +1409,13 @@ impl Engine {
     }
 
     fn dynamic(&mut self, vrf: Option<String>, addr: IpAddr) -> bool {
-        let Some(i) = self.insts.iter().position(|x| x.conf.vrf == vrf) else { return false };
+        // Views share the sockets of the default VRF, which comes first.
+        let mut of: Vec<usize> = (0..self.insts.len()).filter(|i| self.insts[*i].conf.device() == vrf.as_ref()).collect();
+        of.sort_by_key(|i| self.insts[*i].conf.view);
+        of.into_iter().any(|i| self.dynamic_in(i, addr))
+    }
+
+    fn dynamic_in(&mut self, i: usize, addr: IpAddr) -> bool {
         if self.by_addr.contains_key(&(i, addr)) {
             return true;
         }
@@ -1712,7 +1740,7 @@ impl Engine {
         match self.nhs.map.get(&key) {
             Some(&i) => i,
             None => {
-                let tracked = self.rib.is_some();
+                let tracked = self.rib.is_some() && !self.insts[scope as usize].conf.view;
                 // Link-local addresses are as good as their interface.
                 let up = match scope::of(addr) {
                     0 => !tracked,
@@ -1730,7 +1758,7 @@ impl Engine {
                     }
                 };
                 self.nhs.map.insert(key, i);
-                if let Some(r) = self.rib.as_ref().filter(|_| scope::of(addr) == 0) {
+                if let Some(r) = self.rib.as_ref().filter(|_| tracked && scope::of(addr) == 0) {
                     let _ = r.track_colored(self.insts[scope as usize].vrf, addr, color);
                 }
                 i
@@ -1744,7 +1772,7 @@ impl Engine {
         if n.refs == 0 {
             self.nhs.map.remove(&(n.inst, n.addr, n.color));
             self.nhs.free.push(i);
-            if let Some(r) = self.rib.as_ref().filter(|_| scope::of(n.addr) == 0) {
+            if let Some(r) = self.rib.as_ref().filter(|_| scope::of(n.addr) == 0 && !self.insts[n.inst as usize].conf.view) {
                 let _ = r.untrack_colored(self.insts[n.inst as usize].vrf, n.addr, n.color);
             }
         }
@@ -1755,7 +1783,7 @@ impl Engine {
         match ev {
             RibEvent::NextHop(s) => {
                 for i in 0..self.insts.len() {
-                    if self.insts[i].vrf != s.vrf {
+                    if self.insts[i].vrf != s.vrf || self.insts[i].conf.view {
                         continue;
                     }
                     let Some(&n) = self.nhs.map.get(&(i as u16, s.addr, s.color)) else { continue };
@@ -1849,7 +1877,7 @@ impl Engine {
                 self.vrfs.remove(&name);
                 self.flows_dirty = true;
                 for i in 0..self.insts.len() {
-                    if self.insts[i].conf.vrf.as_deref() == Some(&name) {
+                    if self.insts[i].conf.device() == Some(&name) {
                         self.insts[i].vrf_ready = false;
                         self.forget_fib(i);
                         self.listen(i);
@@ -1874,11 +1902,18 @@ impl Engine {
                         let Some(p) = Prefix::new(r.prefix.addr(), r.prefix.len()) else { continue };
                         match &r.route {
                             Some(a) => {
-                                let gw = a.group.nexthops().iter().find_map(|n| n.gateway);
+                                let hops = a.group.nexthops();
+                                let gw = hops.iter().find_map(|n| n.gateway);
                                 self.insts[i].rib_routes.insert(p, (r.proto, a.metric, gw, a.distance));
+                                let more = (a.tag, hops.first().map_or(0, |n| n.ifindex));
+                                match more {
+                                    (0, 0) => self.insts[i].rib_more.remove(&p),
+                                    _ => self.insts[i].rib_more.insert(p, more),
+                                };
                             }
                             None => {
                                 self.insts[i].rib_routes.remove(&p);
+                                self.insts[i].rib_more.remove(&p);
                             }
                         }
                         self.sync_rib_route(i, p);
@@ -1928,7 +1963,7 @@ impl Engine {
         let up = self.ifaces.get(&ifindex).is_some_and(|i| i.oper_up);
         for n in 0..self.nhs.list.len() {
             let e = &mut self.nhs.list[n];
-            if e.refs > 0 && scope::of(e.addr) == ifindex && e.ok != up {
+            if e.refs > 0 && scope::of(e.addr) == ifindex && e.ok != up && !self.insts[e.inst as usize].conf.view {
                 (e.ok, e.connected) = (up, up);
                 let i = e.inst as usize;
                 self.nh_changed(i, n as u32);
@@ -1937,11 +1972,23 @@ impl Engine {
         self.find_neighbours();
     }
 
+    /// The next hops of a view need no tracking.
+    fn now_a_view(&mut self, i: usize, yes: bool) {
+        for n in 0..self.nhs.list.len() {
+            let e = &mut self.nhs.list[n];
+            if e.refs > 0 && e.inst as usize == i && scope::of(e.addr) == 0 {
+                (e.ok, e.connected) = (yes, yes);
+                self.nh_changed(i, n as u32);
+            }
+        }
+        self.retrack(i);
+    }
+
     /// The VRF got a new kernel id: track next hops and install routes again.
     fn retrack(&mut self, i: usize) {
         if let Some(r) = &self.rib {
             for n in &self.nhs.list {
-                if n.refs > 0 && n.inst as usize == i && scope::of(n.addr) == 0 {
+                if n.refs > 0 && n.inst as usize == i && scope::of(n.addr) == 0 && !self.insts[i].conf.view {
                     let _ = r.track_colored(self.insts[i].vrf, n.addr, n.color);
                 }
             }
@@ -2047,7 +2094,7 @@ impl Engine {
 
     // ---- BFD -------------------------------------------------------------
 
-    fn bfd_params(&self, id: PeerId, multihop: bool) -> Option<bfd_api::SessionParams> {
+    pub(super) fn bfd_params(&self, id: PeerId, multihop: bool) -> Option<bfd_api::SessionParams> {
         let p = self.peer(id);
         let c = p.conf.bfd.as_ref()?;
         Some(bfd_api::SessionParams {
@@ -2100,6 +2147,7 @@ impl Engine {
         // The old connection ends after the sessions have been registered on this one.
         let _old = std::mem::replace(&mut self.bfd, client);
         self.bfd_known.clear();
+        self.bfd_states.clear();
         let ids: Vec<PeerId> = self.live_peers().map(|p| p.id).collect();
         for id in ids {
             if let (Some((key, _)), true) = (self.peer(id).bfd, self.bfd.is_some()) {
@@ -2130,6 +2178,7 @@ impl Engine {
     fn bfd_release(&mut self, id: PeerId) {
         if let (Some((k, _)), Some(c)) = (self.peer_mut(id).bfd.take(), &self.bfd) {
             self.bfd_known.remove(&k);
+            self.bfd_states.remove(&k);
             let _ = c.deregister(&k);
         }
     }
@@ -2137,6 +2186,7 @@ impl Engine {
     fn bfd_event(&mut self, ev: bfd_api::BfdEvent) {
         let up = ev.state == bfd_api::SessionState::Up;
         dbg_log!(debug::BFD, "bfd: {:?}", ev);
+        self.bfd_states.event(&ev);
         let ids: Vec<PeerId> = self.live_peers().filter(|p| p.bfd.is_some_and(|b| b.0 == ev.key)).map(|p| p.id).collect();
         // The first event of a connection only says how it is, but we may know it from another.
         let was_up = self.bfd_known.remove(&ev.key);
@@ -2786,6 +2836,17 @@ impl Tab {
     fn advertise(&mut self, d: DestId) {
         for g in &mut self.groups {
             g.mark(d);
+        }
+    }
+    /// An aggregate hides a route, or does not any more. The unsuppress map takes the place of the
+    /// outbound one then, so what is sent can change without the route.
+    pub(super) fn hidden_or_not(&mut self, d: DestId) {
+        for g in &mut self.groups {
+            if g.unsuppresses() {
+                g.mark_force(d);
+            } else {
+                g.mark(d);
+            }
         }
     }
     pub fn lookup_key(&self, k: KeyRef<'_>) -> Option<DestId> {

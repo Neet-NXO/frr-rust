@@ -53,9 +53,9 @@ FRR 不提供的功能见[与 FRR 的对比](#与-frr-的对比)，使用方法�
 
 ### 版本编号
 
-每个版本采用其所依据的 FRR 版本号。基于同一 FRR 版本的补丁版本在其后增加连字符和序号。frr-rust 10.7.1-1 和 10.7.1-2 的功能和配置语法均对应 FRR 10.7.1。
+每个版本采用其所依据的 FRR 版本号。基于同一 FRR 版本的补丁版本在其后增加连字符和序号。frr-rust 10.7.1-2 和 10.7.1-3 的功能和配置语法均对应 FRR 10.7.1。
 
-该编号不表示 FRRouting 项目的发布版本。软件包名称为 `frr-rust`，`show version` 同时显示两个编号：`frr-rust 10.7.1-2 (feature reference: FRR 10.7.1)`。
+该编号不表示 FRRouting 项目的发布版本。软件包名称为 `frr-rust`，`show version` 同时显示两个编号：`frr-rust 10.7.1-3 (feature reference: FRR 10.7.1)`。
 
 ### 预编译软件包
 
@@ -535,7 +535,6 @@ FRR 不会将等于默认值的设置写入配置，`show running-config` 也不
 
 | 范围 | 默认开启的设置 |
 |---|---|
-| BGP 邻居，每个地址族 | `neighbor X send-community all`（standard、extended 和 large） |
 | BGP 邻居 | `neighbor X capability fqdn`、`neighbor X enforce-first-as`；接口邻居的 `capability extended-nexthop`；作为平滑重启的协助方 |
 | BGP 实例 | `bgp default ipv4-unicast`、`bgp ebgp-requires-policy`、`bgp network import-check`、`bgp enforce-first-as`、`bgp reject-as-sets`、`bgp suppress-duplicates`、`bgp client-to-client reflection`、`bgp fast-external-failover`、`bgp graceful-restart notification`、`bgp hard-administrative-reset`、`bgp ipv6-auto-ra` |
 | BGP VPN、SRv6 | `bgp retain route-target all`、`srv6-only` |
@@ -554,7 +553,7 @@ FRR 不会将等于默认值的设置写入配置，`show running-config` 也不
 
 `frr version` 早于 9.1 的配置文件沿用当时的默认值，与 FRR 相同，见[升级前请注意](docs/frr-differences.md#升级前请注意)。
 
-与 FRR 不同，frr-rust 会保留并显示明确写出的默认值。例如，写入 `neighbor X send-community all` 后，配置中会显示该语句。配置中没有某项设置，并不表示该功能处于关闭状态。各邻居实际发送的团体类型可通过 `show bgp neighbors` 查看。
+与 FRR 不同，frr-rust 会保留并显示明确写出的默认值。例如，写入 `bgp network import-check` 后，配置中会显示该语句。配置中没有某项设置，并不表示该功能处于关闭状态。
 
 ## 生产环境测试
 

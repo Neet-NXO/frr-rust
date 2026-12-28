@@ -269,7 +269,7 @@ impl Engine {
         let old = std::mem::take(&mut self.labels.bound);
         let changed: Vec<rib_api::Prefix> = old.keys().chain(new.keys()).filter(|p| old.get(p) != new.get(p)).copied().collect();
         self.labels.bound = new;
-        let Some(i) = self.insts.iter().position(|x| x.vrf == VrfId::DEFAULT) else { return };
+        let Some(i) = self.insts.iter().position(|x| x.vrf == VrfId::DEFAULT && !x.conf.view) else { return };
         for p in changed {
             let f = if p.is_ipv6() { Family::V6Unicast } else { Family::V4Unicast };
             let Some(tab) = self.insts[i].tabs[f as usize].as_mut().filter(|t| t.labels.is_some()) else { continue };
@@ -298,7 +298,7 @@ impl Engine {
             let a = &self.store.get(b.attr).attrs;
             (!ends_here(b, a)).then(|| attr::label_index(a))
         });
-        let bound = want.is_some() && !self.labels.bound.is_empty() && self.insts[i].vrf == VrfId::DEFAULT;
+        let bound = want.is_some() && !self.labels.bound.is_empty() && self.insts[i].vrf == VrfId::DEFAULT && !self.insts[i].conf.view;
         let bound = tab.t.key(d).prefix(f).filter(|_| bound).and_then(|p| self.labels.bound.get(&rib_api::Prefix::new(p.addr, p.len)));
         let new = match want {
             None => None,

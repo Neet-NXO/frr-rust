@@ -657,7 +657,7 @@ impl Engine {
 
     /// `show bgp link-state link-state NLRI`
     pub(super) fn ls_route(&self, inst: usize, name: &str, js: bool) -> String {
-        let o = self.show_route(inst, Family::LinkState, name, js, "", None);
+        let o = self.show_route(inst, Family::LinkState, name, js, ["", ""], None);
         match o.as_str() {
             "{}\n" => "{\"error\":\"NLRI not found\"}\n".into(),
             "% Network not in table\n" => "% BGP-LS NLRI not found\n".into(),

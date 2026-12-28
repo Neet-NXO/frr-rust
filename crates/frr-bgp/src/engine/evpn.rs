@@ -572,7 +572,7 @@ impl Engine {
         let vnis: Vec<VniInfo> = self.evpn.vnis.values().filter(|v| v.up && v.local_vtep.is_some()).cloned().collect();
         let mut l3 = BTreeMap::new();
         for v in vnis.iter().filter(|v| v.l3) {
-            let Some(i) = (0..self.insts.len()).find(|&i| known[i] && self.insts[i].vrf == v.vrf && self.insts[i].vrf_ready) else { continue };
+            let Some(i) = (0..self.insts.len()).find(|&i| known[i] && self.insts[i].vrf == v.vrf && !self.insts[i].conf.view && self.insts[i].vrf_ready) else { continue };
             let c = self.insts[i].conf.evpn.clone();
             let (import, export) = targets(&c.targets, auto_target(self.insts[i].conf.asn, v.vni, e.autort_8365));
             let rd = c.rd.unwrap_or_else(|| self.auto_rd(Owner::Inst(i)));
@@ -585,7 +585,7 @@ impl Engine {
         for v in vnis.iter().filter(|v| !v.l3) {
             let c = e.vnis.get(&v.vni).cloned().unwrap_or_default();
             let (import, export) = targets(&c.targets, auto_target(conf.asn, v.vni, e.autort_8365));
-            let tenant = (0..self.insts.len()).find(|&i| known[i] && self.insts[i].vrf == v.vrf);
+            let tenant = (0..self.insts.len()).find(|&i| known[i] && self.insts[i].vrf == v.vrf && !self.insts[i].conf.view);
             let gateway = c.default_gw || e.default_gw;
             let addrs = |ifindex: u32| self.ifaces.get(&ifindex).map_or(vec![], |i| i.addrs.iter().map(|a| a.addr).filter(|a| !is_link_local(a)).collect());
             let own = [
@@ -851,7 +851,7 @@ impl Engine {
         }
         self.evpn_withdraw(j, PID_VPN_NETWORK);
         for n in self.insts[j].conf.evpn.networks.clone() {
-            let Some(mut a) = self.local_attrs(j, Family::Evpn, n.prefix, Attrs { origin: 0, ..Default::default() }, &n.route_map, "system") else { continue };
+            let Some((mut a, _)) = self.local_attrs(j, Family::Evpn, n.prefix, Attrs { origin: 0, ..Default::default() }, &n.route_map, "system", None) else { continue };
             let m = n.router_mac;
             add_communities(&mut a, &[&[ENCAP_VXLAN, [EVPN, 3, m[0], m[1], m[2], m[3], m[4], m[5]]]]);
             let kind = Kind::Prefix { prefix: n.prefix, gateway: Some(n.gateway).filter(|g| !g.is_unspecified()), vni: n.label };

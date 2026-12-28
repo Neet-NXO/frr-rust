@@ -5,7 +5,7 @@ use crate::debug::Debug;
 use crate::engine::{vifs, BfdConfig, Counters, Io, Path, SendTo, VifSet, REG_VIF};
 use crate::kernel::{self, MRoute};
 use crate::wire::{gm, pim};
-use bfd_api::{BfdClient, BfdEvent, SessionKey, SessionParams, SessionState};
+use bfd_api::{BfdClient, BfdEvent, SessionInfo, SessionKey, SessionParams, SessionState, States};
 use module_api::handover::{bytes, time, Out, Record};
 use module_api::{debug, info, warn};
 use proto_rt::{SendOpt, Sock, Watch};
@@ -65,6 +65,7 @@ pub struct BfdLink {
     /// Those that were up for the process before this one, or for the one before the present
     /// one of BFD, until we hear how they are now.
     adopted: HashSet<SessionKey>,
+    states: States,
 }
 
 impl BfdLink {
@@ -72,7 +73,7 @@ impl BfdLink {
         match (&self.client, &c) {
             // It has taken over the sessions of the last one.
             (Some(_), Some(_)) => self.adopted.clone_from(&self.up),
-            (_, None) => (self.up, self.adopted) = Default::default(),
+            (_, None) => (self.up, self.adopted, self.states) = Default::default(),
             _ => {}
         }
         let _old = std::mem::replace(&mut self.client, c);
@@ -91,6 +92,7 @@ impl BfdLink {
     /// Take note of the state of a session. True if it has failed.
     pub fn event(&mut self, e: &BfdEvent) -> bool {
         let adopted = self.adopted.remove(&e.key);
+        self.states.event(e);
         if e.state == SessionState::Up { self.up.insert(e.key) } else { self.up.remove(&e.key) };
         e.failed() || adopted && e.state == SessionState::Down
     }
@@ -106,6 +108,7 @@ impl BfdLink {
         if new.is_none() {
             self.up.remove(&k);
             self.adopted.remove(&k);
+            self.states.remove(&k);
         }
         let Some(c) = &self.client else { return };
         let _ = match new {
@@ -761,6 +764,13 @@ impl Io for IoRef {
             p
         });
         k.shared.bfd.borrow_mut().set(false, key, params);
+    }
+
+    fn bfd_info(&self, ifindex: u32, local: IpAddr, peer: IpAddr) -> Option<SessionInfo> {
+        let k = self.0.borrow();
+        let key = SessionKey::single_hop(peer, ifindex, k.vrf).local(local);
+        let b = k.shared.bfd.borrow();
+        b.sessions.get(&key).map(|p| b.states.info(&key, p))
     }
 
     fn bfd_path(&mut self, p: &Path, profile: Option<&str>, on: bool) {

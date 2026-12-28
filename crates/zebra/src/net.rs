@@ -16,10 +16,13 @@ const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
 const IFLA_LINK: u16 = 5;
 const IFLA_MASTER: u16 = 10;
+const IFLA_TXQLEN: u16 = 13;
 const IFLA_LINKINFO: u16 = 18;
 const IFLA_IFALIAS: u16 = 20;
+const IFLA_CARRIER_CHANGES: u16 = 35;
 const IFLA_PROTO_DOWN: u16 = 39;
 const IFLA_PROTO_DOWN_REASON: u16 = 55;
+const IFLA_PROTO_DOWN_REASON_VALUE: u16 = 2;
 const IFLA_INFO_KIND: u16 = 1;
 const IFLA_INFO_DATA: u16 = 2;
 const IFLA_INFO_SLAVE_KIND: u16 = 4;
@@ -43,10 +46,15 @@ const IFLA_BOND_AD_ACTOR_SYSTEM: u16 = 26;
 const IFLA_BOND_SLAVE_AD_PARTNER_OPER_PORT_STATE: u16 = 8;
 const IFLA_VXLAN_LEARNING: u16 = 7;
 const IFLA_VXLAN_GROUP: u16 = 2;
+const IFLA_VXLAN_LINK: u16 = 3;
 const IFLA_VXLAN_GROUP6: u16 = 16;
 const IFLA_VXLAN_LOCAL: u16 = 4;
 const IFLA_VXLAN_COLLECT_METADATA: u16 = 25;
 const IFLA_VXLAN_PORT: u16 = 15;
+const IFLA_GRE_LINK: u16 = 1;
+const IFLA_GRE_LOCAL: u16 = 6;
+const IFLA_GRE_REMOTE: u16 = 7;
+const IFLA_MACVLAN_MODE: u16 = 1;
 const IFLA_VXLAN_LOCAL6: u16 = 17;
 const IFA_F_NODAD: u32 = 0x02;
 const IFA_F_DADFAILED: u32 = 0x08;
@@ -216,6 +224,13 @@ impl Addr {
         }
         Some(Prefix::new(self.peer.unwrap_or(self.cidr.addr), self.cidr.len))
     }
+    pub fn no_route(&self) -> bool {
+        self.flags & IFA_F_NOPREFIXROUTE != 0
+    }
+    /// Another IPv4 address in the same subnet came first.
+    pub fn secondary(&self) -> bool {
+        self.cidr.addr.is_ipv4() && self.flags & libc::IFA_F_SECONDARY != 0
+    }
     /// Has a lifetime, so it comes from DHCP or router advertisements.
     pub fn dynamic(&self) -> bool {
         self.flags & IFA_F_PERMANENT == 0
@@ -306,6 +321,72 @@ pub fn parse_link(b: &[u8]) -> Option<Link> {
         }
     }
     Some(l)
+}
+
+/// What there is to say about an interface when somebody looks at it. Nothing depends on it, so
+/// it is read only then.
+#[derive(Default)]
+pub struct LinkDetails {
+    /// ARPHRD_...
+    pub hardware: u16,
+    pub queue: u32,
+    /// How often the kernel has seen the carrier come or go.
+    pub carrier_changes: u32,
+    /// Kind of what it is a port of.
+    pub port_of: String,
+    pub protodown_reason: u32,
+    /// Ends of a GRE tunnel.
+    pub tunnel: Option<(Option<IpAddr>, Option<IpAddr>)>,
+    /// The interface that a tunnel is bound to.
+    pub bound: u32,
+    pub macvlan: Option<&'static str>,
+}
+
+fn parse_details(b: &[u8]) -> LinkDetails {
+    let mut l = LinkDetails { hardware: nl::rd16(b, 2), ..Default::default() };
+    for (t, d) in Attrs::after(b, 16) {
+        match t {
+            IFLA_TXQLEN => l.queue = nl::rd32(d, 0),
+            IFLA_CARRIER_CHANGES => l.carrier_changes = nl::rd32(d, 0),
+            IFLA_PROTO_DOWN_REASON => l.protodown_reason = Attrs::new(d).find(|a| a.0 == IFLA_PROTO_DOWN_REASON_VALUE).map_or(0, |a| nl::rd32(a.1, 0)),
+            IFLA_LINKINFO => {
+                let get = |t: u16| Attrs::new(d).find(|a| a.0 == t).map(|a| a.1);
+                l.port_of = get(IFLA_INFO_SLAVE_KIND).map_or(String::new(), nl::get_str);
+                let data = get(IFLA_INFO_DATA).unwrap_or(&[]);
+                let value = |t: u16| Attrs::new(data).find(|a| a.0 == t).map(|a| a.1);
+                match get(IFLA_INFO_KIND).map(nl::get_str).as_deref() {
+                    Some("gre" | "gretap" | "ip6gre" | "ip6gretap") => {
+                        let end = |t| value(t).and_then(nl::get_ip).filter(|a| !a.is_unspecified());
+                        l.tunnel = Some((end(IFLA_GRE_LOCAL), end(IFLA_GRE_REMOTE)));
+                        l.bound = value(IFLA_GRE_LINK).map_or(0, |a| nl::rd32(a, 0));
+                    }
+                    Some("vxlan") => l.bound = value(IFLA_VXLAN_LINK).map_or(0, |a| nl::rd32(a, 0)),
+                    Some("macvlan") => l.macvlan = value(IFLA_MACVLAN_MODE).and_then(|a| match nl::rd32(a, 0) {
+                        1 => Some("private"),
+                        2 => Some("vepa"),
+                        4 => Some("bridge"),
+                        8 => Some("passthru"),
+                        16 => Some("source"),
+                        _ => None,
+                    }),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    l
+}
+
+/// Of all interfaces, by index.
+pub fn link_details(s: &mut NlSock) -> std::io::Result<BTreeMap<u32, LinkDetails>> {
+    let mut v = BTreeMap::new();
+    s.dump(libc::RTM_GETLINK, &nl::ifinfomsg(0, 0, 0), |_| {}, |m| {
+        if m.body.len() >= 16 {
+            v.insert(nl::rd32(m.body, 4), parse_details(m.body));
+        }
+    })?;
+    Ok(v)
 }
 
 /// RTM_NEWADDR, RTM_DELADDR

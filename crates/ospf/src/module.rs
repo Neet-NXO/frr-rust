@@ -781,6 +781,12 @@ impl Proc {
     }
 
     fn show(&mut self, a: &[&str], now: Ms) -> Option<String> {
+        if a.contains(&"neighbor") {
+            let all = self.bfd.info();
+            for m in &mut self.members {
+                m.e.bfd_info = all.iter().filter(|x| x.0.vrf == m.e.vrf).map(|(k, i)| ((k.ifindex, k.peer), i.clone())).collect();
+            }
+        }
         if self.v3 { crate::show6::show(&mut self.members, a, now) } else { crate::show::show(&mut self.members, a, now) }
     }
 

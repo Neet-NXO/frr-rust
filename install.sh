@@ -497,15 +497,13 @@ show_hidden() {
 	n=$(grep -c '^=' "$WORK/hidden") || {
 		if [ -z "${1:-}" ]; then
 			step "None of the defaults that FRR does not show has to be written out for this configuration."
-			say "    \"neighbor X send-community all\", for example, is on here as well."
 		fi
 		return 0
 	}
 	[ "$n" != 1 ] || s=' is'
 	step "IMPORTANT: $n default$s different from FRR, whose configuration does not show it"
 	say "    To keep what FRR does, write these statements out. They are not added by themselves."
-	say "    All else that is on by default in FRR is on here as well and needs no statement, for"
-	say "    example \"neighbor X send-community all\"."
+	say "    All else that is on by default in FRR is on here as well and needs no statement."
 	while IFS= read -r l; do
 		case $l in
 		=*) warn "${l#=}:" ;;
