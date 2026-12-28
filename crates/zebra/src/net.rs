@@ -20,6 +20,7 @@ const IFLA_TXQLEN: u16 = 13;
 const IFLA_LINKINFO: u16 = 18;
 const IFLA_IFALIAS: u16 = 20;
 const IFLA_CARRIER_CHANGES: u16 = 35;
+const IFLA_LINK_NETNSID: u16 = 37;
 const IFLA_PROTO_DOWN: u16 = 39;
 const IFLA_PROTO_DOWN_REASON: u16 = 55;
 const IFLA_PROTO_DOWN_REASON_VALUE: u16 = 2;
@@ -332,6 +333,8 @@ pub struct LinkDetails {
     pub queue: u32,
     /// How often the kernel has seen the carrier come or go.
     pub carrier_changes: u32,
+    /// The interface that it is on, or the other end, is in another network namespace.
+    pub parent_elsewhere: bool,
     /// Kind of what it is a port of.
     pub port_of: String,
     pub protodown_reason: u32,
@@ -348,6 +351,7 @@ fn parse_details(b: &[u8]) -> LinkDetails {
         match t {
             IFLA_TXQLEN => l.queue = nl::rd32(d, 0),
             IFLA_CARRIER_CHANGES => l.carrier_changes = nl::rd32(d, 0),
+            IFLA_LINK_NETNSID => l.parent_elsewhere = true,
             IFLA_PROTO_DOWN_REASON => l.protodown_reason = Attrs::new(d).find(|a| a.0 == IFLA_PROTO_DOWN_REASON_VALUE).map_or(0, |a| nl::rd32(a.1, 0)),
             IFLA_LINKINFO => {
                 let get = |t: u16| Attrs::new(d).find(|a| a.0 == t).map(|a| a.1);

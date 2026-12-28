@@ -101,12 +101,19 @@ impl Server {
         Ok(Answer::Text(s))
     }
 
+    /// IPv4 first, and link-local ones at the end: the kernel adds those whenever it likes.
+    fn addresses_of(&self, l: &Link) -> Vec<&Addr> {
+        let mut v: Vec<&Addr> = self.net.addrs(l.index).iter().collect();
+        v.sort_by_key(|a| (a.cidr.addr.is_ipv6(), a.cidr.is_link_local6()));
+        v
+    }
+
     /// `brief`: link-local addresses only where there is no other IPv6 address, except as JSON.
     pub(super) fn show_addresses(&self, vrf: Option<&str>, json: bool) -> Result<Answer, CmdError> {
         let mut s = format!("{:<16}{:<8}{:<16}Addresses\n", "Interface", "Status", "VRF");
         let mut all = serde_json::Map::new();
         for l in self.links_in(vrf)? {
-            let a = self.net.addrs(l.index);
+            let a = self.addresses_of(l);
             let global = a.iter().any(|a| a.cidr.addr.is_ipv6() && !a.cidr.is_link_local6());
             let shown: Vec<String> = a.iter().filter(|a| json || !global || !a.cidr.is_link_local6()).map(|a| a.cidr.to_string()).collect();
             let (st, vrf) = (updown(l.usable()), self.net.vrf_name(self.net.vrf_of(l)));
@@ -187,7 +194,7 @@ impl Server {
         if let Some(b) = conf.bandwidth {
             let _ = writeln!(s, "  bandwidth {b} Mbps");
         }
-        for a in self.net.addrs(l.index) {
+        for a in self.addresses_of(l) {
             let origin = if conf.addrs.contains(&a.cidr) { "configured" } else if a.dynamic() { "dynamic" } else { "system" };
             let peer = a.peer.map_or(String::new(), |p| format!(" peer {p}"));
             let label = conf.addr_options.get(&a.cidr).and_then(|o| o.label.as_ref()).map_or(String::new(), |l| format!(" label {l}"));
@@ -254,7 +261,9 @@ impl Server {
         if !why.is_empty() {
             let _ = writeln!(s, "  protodown reasons: {}", why.join(", "));
         }
-        if l.parent != 0 {
+        if l.parent != 0 && d.parent_elsewhere {
+            let _ = writeln!(s, "  Parent ifindex: {}, in another network namespace", l.parent);
+        } else if l.parent != 0 {
             let _ = writeln!(s, "  Parent interface: {}", name(l.parent));
         }
         if let Some((every, n)) = self.ra.on(l.index) {
@@ -345,7 +354,7 @@ impl Server {
         if let Some(b) = conf.bandwidth {
             j["bandwidth"] = json!(b);
         }
-        j["ipAddresses"] = self.net.addrs(l.index).iter().map(|a| {
+        j["ipAddresses"] = self.addresses_of(l).into_iter().map(|a| {
             let mut j = json!({
                 "address": a.cidr.to_string(), "secondary": a.secondary(), "noPrefixRoute": a.no_route(), "configured": conf.addrs.contains(&a.cidr), "dynamic": a.dynamic(),
             });
@@ -411,7 +420,9 @@ impl Server {
         if !why.is_empty() {
             j["protodownReason"] = json!(why.join(", "));
         }
-        if l.parent != 0 {
+        if l.parent != 0 && d.parent_elsewhere {
+            j["parentIfindex"] = json!(l.parent);
+        } else if l.parent != 0 {
             j["parentInterface"] = json!(name(l.parent));
         }
         if let Some((every, n)) = self.ra.on(l.index) {
