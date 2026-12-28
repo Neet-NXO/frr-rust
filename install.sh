@@ -389,6 +389,133 @@ undefined() {
 	END { for (i = 1; i <= n; i++) if (!(order[i] in defined)) print order[i] }' "$1"
 }
 
+# Defaults of FRR, which its configuration does not show, that are not those of frr-rust. For
+# each that matters to the configuration $1: a line that begins with "=", and the statements
+# that bring it back. The README has a table of all, under "Differences in behavior".
+hidden_defaults() {
+	awk '
+	function add(t) { out = out t "\n" }
+	# A section can be there several times.
+	function number(list, seen, n, what) { if (!(what in seen)) { seen[what] = n + 1; list[n + 1] = what } return seen[what] }
+	{ sub(/\r$/, ""); sub(/^[ \t]+/, "") }
+	/^[!#]/ || NF == 0 { next }
+	/^frr defaults datacenter/ { dc = 1 }
+	/^(no )?log unique-id/ { ids = 1 }
+	/^log (syslog|file|stdout)/ { logs = 1 }
+	/^(no )?autorp discovery/ { autorp = 1 }
+	/^ip pim( |$)/ && $3 !~ /^(rp|register|join|spt|ecmp|keep|packets|ssm)/ { pim = 1 }
+
+	# Which section this is in.
+	/^(router|interface|vrf|route-map|segment-routing|bfd|mpls ldp|line vty|key chain|pbr-map|nexthop-group|rpki)( |$)/ {
+		sect = $1; af = loc = ""; s = 0
+		if ($1 == "router" && $2 == "bgp") { sect = "bgp"; s = number(b, bs, nb, $0); if (s > nb) { nb = s; asn[s] = $3; v4[s] = 1 } }
+		if ($1 == "router" && $2 ~ /^ospf6?$/) { sect = "ospf"; s = number(o, os, no, $0); if (s > no) no = s }
+		if ($1 == "vrf") { s = number(vrf, vs, nv, $2); if (s > nv) nv = s }
+		next
+	}
+	/^exit-address-family/ { af = ""; next }
+	/^(no )?ip nht resolve-via-default/ { nht[sect == "vrf" ? s : 0, 4] = 1; next }
+	/^(no )?ipv6 nht resolve-via-default/ { nht[sect == "vrf" ? s : 0, 6] = 1; next }
+	sect == "ospf" && /^(no )?log-adjacency-changes/ { adj[s] = 1 }
+
+	/^locator / && sect == "segment-routing" { loc = $2; l = number(locs, ls, nl, loc); if (l > nl) nl = l; next }
+	loc != "" && $1 == "prefix" { pfx[l] = /block-len/ ? "" : $2 }
+	loc != "" && /^behavior usid/ { usid[l] = 1 }
+
+	sect != "bgp" { next }
+	/^address-family / { af = $2 " " $3; if ($3 == "") af = $2 " unicast"; next }
+	/^no bgp default ipv4-unicast/ { v4[s] = 0 }
+	/^(no )?maximum-paths/ { mp[s, af == "" ? "ipv4 unicast" : af, /ibgp/ ? "i" : "e"] = 1 }
+	/^no neighbor [^ ]+ flowspec-validation/ { fine[s, af, $3] = 1 }
+	/^bgp listen range/ { nbrs[s] += 100 }
+	/^neighbor / {
+		if (!((s, $2) in known) && !/ peer-group$/) { known[s, $2] = 1; nbrs[s]++ }
+		for (i = 3; i < NF; i++) {
+			if ($i == "remote-as") as[s, $2] = $(i + 1)
+			else if ($i == "peer-group") group[s, $2] = $(i + 1)
+		}
+		if ($3 == "activate") {
+			active[s, af] = 1
+			if (af ~ /flowspec/) { f[++nf] = $2; fb[nf] = s; fa[nf] = af }
+		}
+	}
+
+	END {
+		split("ipv4 unicast,ipv6 unicast", fam, ",")
+		# Neighbors of another AS whose Flowspec rules count.
+		last = ""
+		for (i = 1; i <= nf; i++) {
+			n = fb[i]; a = as[n, f[i]]
+			if (a == "") a = as[n, group[n, f[i]]]
+			if (a == "internal" || a == asn[n] || ((n, fa[i], f[i]) in fine)) continue
+			if (last == "") add("=Flowspec rules from these neighbors of another AS are validated; FRR takes all")
+			if (last != n) add(b[n])
+			if (last != n || fa[i] != lastaf) add(" address-family " fa[i])
+			add("  no neighbor " f[i] " flowspec-validation")
+			last = n; lastaf = fa[i]
+		}
+		if (dc) {
+			t = ""
+			for (i = 0; i <= nv; i++) {
+				s = ""
+				if (!((i, 4) in nht)) s = s (i ? " " : "") "ip nht resolve-via-default\n"
+				if (!((i, 6) in nht)) s = s (i ? " " : "") "ipv6 nht resolve-via-default\n"
+				if (s != "") t = t (i ? "vrf " vrf[i] "\n" : "") s
+			}
+			if (t != "") { add("=Next hops are not looked up through the default route; FRR does that"); out = out t }
+			t = ""
+			for (i = 1; i <= no; i++) if (!(i in adj)) t = t o[i] "\n log-adjacency-changes\n"
+			if (t != "") { add("=OSPF does not log the changes of its neighbors; FRR does"); out = out t }
+		}
+		srv6 = ""
+		for (l = 1; l <= nl; l++) if (usid[l] && pfx[l] ~ /\/48$/) srv6 = srv6 "  locator " locs[l] "\n   prefix " pfx[l] " block-len 24 node-len 24\n"
+		if (srv6 != "") { add("=uSID locators with /48 have a block of 32 and a node of 16 bits; in FRR it is 24 and 24"); out = out "segment-routing\n srv6\n  locators\n"; gsub(/\n  /, "\n   ", srv6); out = out " " srv6 }
+		t = ""
+		for (n = 1; n <= nb; n++) {
+			# With fewer there are hardly as many paths.
+			if (nbrs[n] <= 16) continue
+			s = ""
+			for (k = 1; k <= 2; k++) {
+				if (!((n, fam[k]) in active) && !(k == 1 && v4[n])) continue
+				m = ""
+				if (!((n, fam[k], "e") in mp)) m = m "  maximum-paths 256\n"
+				if (!((n, fam[k], "i") in mp)) m = m "  maximum-paths ibgp 256\n"
+				if (m != "") s = s " address-family " fam[k] "\n" m
+			}
+			if (s != "") t = t b[n] "\n" s
+		}
+		if (t != "") { add("=BGP uses up to 16 equal paths to a destination; FRR up to 256"); out = out t }
+		if (pim && !autorp) { add("=PIM learns RPs from Auto-RP; FRR does not"); add("router pim"); add(" no autorp discovery") }
+		if (logs && !ids) { add("=Messages in the log have no ID such as [XXXXX-XXXXX]; in FRR they have"); add("log unique-id") }
+		printf "%s", out
+	}' "$1"
+}
+
+# Shown before FRR is replaced, and once more at the end.
+show_hidden() {
+	local l n s='s are'
+	n=$(grep -c '^=' "$WORK/hidden") || {
+		if [ -z "${1:-}" ]; then
+			step "None of the defaults that FRR does not show has to be written out for this configuration."
+			say "    \"neighbor X send-community all\", for example, is on here as well."
+		fi
+		return 0
+	}
+	[ "$n" != 1 ] || s=' is'
+	step "IMPORTANT: $n default$s different from FRR, whose configuration does not show it"
+	say "    To keep what FRR does, write these statements out. They are not added by themselves."
+	say "    All else that is on by default in FRR is on here as well and needs no statement, for"
+	say "    example \"neighbor X send-community all\"."
+	while IFS= read -r l; do
+		case $l in
+		=*) warn "${l#=}:" ;;
+		*) say "        $l" ;;
+		esac
+	done <"$WORK/hidden"
+	[ -z "${1:-}" ] || say "    Enter them in \"vtysh\", after \"configure terminal\"."
+	say "    Timers that differ: https://github.com/$REPO#differences-in-behavior"
+}
+
 # What will be different from now on, though no statement is rejected.
 check_habits() {
 	local daemon pattern off='' name options
@@ -413,6 +540,9 @@ check_habits() {
 	name=$(sed -n 's/^hostname \([^ ]*\).*/\1/p' "$WORK/frr.conf" | tail -n 1)
 	if [ -n "$name" ] && [ "$name" != "$(uname -n)" ]; then
 		warn "\"hostname $name\" now also sets the name of the system, which is $(uname -n)"
+	fi
+	if grep -Eq '^(password |[[:space:]]*no login)' "$WORK/frr.conf"; then
+		warn "Telnet to the ports 2601 to 2623 is off here. The option \"-P frr\" of the program turns it on"
 	fi
 	[ -r "$CONF_DIR/daemons" ] || return 0
 	while read -r daemon pattern; do
@@ -906,6 +1036,7 @@ report() {
 	step "Done. The command line is \"vtysh\", the service \"frr\"."
 	if [ $OLD != none ]; then
 		say "    FRR is saved in $SAVE. Back to it: install.sh --rollback"
+		show_hidden after
 	fi
 }
 
@@ -1377,7 +1508,12 @@ main() {
 		[ ! -e /etc/frr/frr.conf ] || cat /etc/frr/frr.conf >"$WORK/frr.conf"
 	fi
 	check_kernel "$WORK/frr.conf"
-	[ $OLD = none ] || check_habits
+	hidden_defaults "$WORK/frr.conf" >"$WORK/hidden"
+	if [ $OLD != none ]; then
+		check_habits
+	elif [ -n "$CHECK" ] && [ -s "$WORK/frr.conf" ]; then
+		show_hidden
+	fi
 	get_package
 	if [ $OLD = none ] && [ -n "$OWN" ] && [ -z "$FORCE$INCOMPLETE" ]; then
 		if [ "$OWN" = "$NEW" ]; then
@@ -1399,6 +1535,7 @@ main() {
 		upgrade_own
 		exit 0
 	fi
+	[ $OLD = none ] || show_hidden
 	if [ -n "$CHECK" ]; then
 		step "This would install $WILL$([ $OLD = none ] || echo " in the place of FRR"). Nothing has been changed."
 		exit 0

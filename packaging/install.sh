@@ -58,4 +58,8 @@ else
 	echo "no systemd or OpenRC: have your init run \`/usr/sbin/frr -f /etc/frr/frr.conf -r\`" >&2
 fi
 mv $list.new $list
+if [ $how = install ] && [ -e /etc/frr/frr.conf ]; then
+	echo "note: if /etc/frr/frr.conf is from FRR, some defaults that it does not show are different here:" >&2
+	echo "      see \"Differences in behavior\" in the README for the statements to add" >&2
+fi
 /usr/lib/frr/setup $how

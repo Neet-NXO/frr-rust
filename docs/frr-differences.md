@@ -20,7 +20,8 @@
 4. **`hostname`** 会修改系统的主机名；`show ip route` 不列出系统自己的路由（见[有意不同](#有意不同)）。
 5. **配置自动保存**：改动不需要 `write` 就写入 `frr.conf`，重启不再能撤销改错的配置。用 `commit confirmed` 或 `rollback configuration N`，见[自动保存](../crates/frr/README.md#自动保存)。由其他程序生成的 `frr.conf` 不会被覆盖。
 6. **`frr version` 早于 9.1 的配置文件**：与 FRR 一样，BGP 沿用当时的默认值（9.1 以前不检查 `enforce-first-as`，8.3 以前不使用 `graceful-restart notification` 和 `hard-administrative-reset`，7.6 以前不使用 `suppress-duplicates`，7.4 以前不要求 `ebgp-requires-policy`）。手工改写或删除这一行会改变这些默认值。
-7. **引用的过滤列表不存在时，一律拒绝**，所有协议都是如此（见[路由策略](#路由策略)）。升级前确认配置中引用的 prefix-list、access-list、as-path、团体列表和 route-map 都已定义。
+7. **FRR 的配置不显示默认值，而有些默认值与这里不同**，因此看 `frr.conf` 看不出来。影响最大的一项：`frr defaults datacenter` 时，这里不经默认路由解析下一跳，下一跳只能经默认路由到达的 BGP 路由会失效，需要写明 `ip nht resolve-via-default` 和 `ipv6 nht resolve-via-default`。全部项目和保持原样所需的语句见 README 的[行为差异](../README.zh-CN.md#行为差异)；`install.sh` 会列出其中与现有配置有关的。两边都默认开启的设置见[配置中不显示的默认设置](../README.zh-CN.md#配置中不显示的默认设置)。
+8. **引用的过滤列表不存在时，一律拒绝**，所有协议都是如此（见[路由策略](#路由策略)）。升级前确认配置中引用的 prefix-list、access-list、as-path、团体列表和 route-map 都已定义。
 
 ## 修复的 FRR 问题
 
@@ -141,6 +142,8 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 - `show ip route` 不列出系统或管理员自己的路由，只在末尾提示数量；它们仍参与选路、下一跳解析和 `redistribute kernel`。用 `show ip route kernel` 或指定地址、前缀查看。
 - SNMP 只能读取。
 - 除了 FRR 的 `configure terminal`，还有事务模式：`configure transaction` 收集改动，`commit` 后生效并保存；`configure exclusive` 独占配置。见 [修改配置](../crates/frr/README.md#修改配置)。
+- 明确写出的默认值保留在配置中并照常显示，例如 `neighbor X send-community all`；FRR 不显示等于默认值的设置。配置中没有某项设置不表示它是关闭的。
+- telnet 默认关闭，用启动选项 `-P frr` 打开。FRR 的守护进程默认在 127.0.0.1 上监听。
 - 命令行默认分页，配置模式的 `show` 可以按层级查看，见 [frr 的说明](../crates/frr/README.md#查看配置与分页)。
 
 ### 命令行（vtysh）
@@ -178,6 +181,8 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 - EVPN 的重复地址检测在 BGP 而不是 zebra 里，`show evpn <mac|arp-cache> vni <all|N> duplicate` 列出；被冻结的主机会撤回。
 - BGP-LS 还发布伪节点和 OSPFv3，链路带有协议知道的全部属性。所有数据库的标识符都是 0，只包含默认 VRF。
 - BMP：包含 add-path 标识；下一跳不可达的路由仍作为策略之后的路由上报；收集器太慢时跳过中间状态；改变某个 target 的监听或目的地会重连它的所有收集器。
+- `no bgp default ipv4-unicast` 对已有的邻居同样生效；FRR 只用于此后添加的邻居，已有的保持激活。FRR 写出的配置不受影响，因为其中这条语句在邻居之前，并且写明了 `activate`。
+- 只有一个成员的 update group 不把路由发回给通告它的邻居，相当于 `neighbor X solo`。
 - 没有配置 `maximum-paths` 时最多使用 16 条等价路径；FRR 的官方软件包是 256 条，编译时没有指定则是 16 条。
 - 计时：没有配置 `coalesce-time` 时，空闲状态下的变化立即通告，FRR 至少等待 1 秒；连接失败后的重试间隔固定，FRR 逐次加倍到 120 秒；等待对方 OPEN 的时间是 RFC 4271 建议的 240 秒，FRR 用 hold time。BFD 严格模式下 hold time 为 0 的会话在 BFD 断开时立即结束，不等待 `hold-time N`。
 - 还没有 AS 号的邻居（只写了 `peer-group` 或 `interface`）保留在配置中，状态为 `Idle`，与 FRR 相同。只写了其他设置、既没有 AS 也不属于任何组的地址仍然报错。
@@ -188,17 +193,18 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 ### 其他协议
 
 - **日志**：`log unique-id` 默认关闭（FRR 默认打开），编号也与 FRR 的不同。没有错误类别，因此 `log error-category` 没有效果。`log monitor 级别` 决定 `terminal monitor` 显示哪些消息；FRR 接受这条语句但不起作用，总是全部显示。
-- **PIM**：Auto-RP 的宣告和发现从每个 PIM 接口发出。只在链路内有效的 MLD 组不转发也不显示。IPv6 PIM 支持 BFD（`ipv6 pim bfd`），FRR 没有。计数器和虚接口编号不同，直连源的表项带 T 标志。
+- **PIM**：默认从 Auto-RP 获取 RP，与 FRR 的手册相同；FRR 10.7.1 实际上在读入启动配置后没有开启，并在配置中写 `no autorp discovery`。Auto-RP 的宣告和发现从每个 PIM 接口发出。只在链路内有效的 MLD 组不转发也不显示。IPv6 PIM 支持 BFD（`ipv6 pim bfd`），FRR 没有。计数器和虚接口编号不同，直连源的表项带 T 标志。
 - **MLAG**：由本程序的 `mlag` 进程实现（[说明](../crates/mlag/README.md)），配置写在 `mlag` 和接口的 `mlag id N` 里，两台路由器之间用自己的协议。FRR 本身没有这部分，只能连接 Cumulus 的外部程序 `clagd`，而且消息里只有 IPv4；这里不连接 `clagd`，也不能与它配对。`ipv6 pim active-active` 有效，另有 `show ipv6 pim mlag ...`。
 - **NHRP**：绑定的 MTU 作为内核路由的 metric；只装入前缀的路由，不像 FRR 那样再装一条到所查询地址的路由。
 - **Babel**：运行中可以修改过滤器，重新允许的路由会立即请求；`show babel parameters` 显示这里的设置。
 - **SR policy**：`pce-config`、`pce` 的修改立即作用于已有会话；本地端口任意，本地地址取自接口（FRR 用端口 4189 和路由器 ID）；不为等待 IPv6 地址而推迟连接；服务器找不到的路径以“无路由”状态委托出去；`pce-config default` 这个名字保留给默认值；`show pathd ted database` 的排版不同。
 - **流量工程数据库**：广播网络用伪节点表示；OSPF 还列出掩码不是 /32 的末梢网段。
 - **`no zebra nexthop kernel enable`**：与 FRR 一样，路由不再引用内核的 nexthop object，而是自带下一跳，与 5.3 以前的内核上相同（见[内核版本](kernels.md)）。IPv6 路由的度量值会在 20 和 21 之间变化，使替换时没有空档；FRR 总是 20。运行中可以切换，路由不中断。`zebra nexthop proto only` 效果相同。
-- **OSPF**：没有配置 `maximum-paths` 时最多 64 条等价路径，FRR 的官方软件包是 256 条。`proactive-arp` 没有效果，邻居的地址在第一次使用时解析。`frr defaults datacenter` 不打开邻接变化的日志，需要时配置 `log-adjacency-changes`。
+- **OSPF**：没有配置 `maximum-paths` 时最多 64 条等价路径，FRR 的官方软件包是 256 条；可以配置到 256。OSPFv3 的 `redistribute connected` 不包括已经启用 OSPFv3 的接口，FRR 为它们的前缀另外发布外部 LSA。`proactive-arp` 没有效果，邻居的地址在第一次使用时解析。`frr defaults datacenter` 不打开邻接变化的日志，需要时在 `router ospf` 和 `router ospf6` 下配置 `log-adjacency-changes`。
 - **IS-IS**：没有配置 `lsp-gen-interval` 时，第一次变化 50 毫秒后就更新自己的 LSP，连续变化时间隔从 200 毫秒增加到 5 秒；FRR 固定为 30 秒。SPF 同样先快后慢，不超过 `spf-interval`。
 - **SRv6**：`behavior usid` 的 locator 没有写 `block-len` 和 `node-len` 时，/48 按 32+16 划分；FRR 不区分，总是 24+24。FRR 恰好在 24+24 时不把这两个词写进 `frr.conf`，要保持它时请写明 `block-len 24 node-len 24`。
 - **IPv6 路由通告**：没有配置 `ipv6 nd prefix` 时通告接口上各地址的前缀，但不包括 /128 的地址；FRR 也通告后者。
+- **下一跳经默认路由解析**：`frr defaults datacenter` 时默认关闭，与 FRR 的手册相同。但 FRR 在读入配置之前就为已有的 VRF 设定了这个值，因此实际上是开启的，`show running-config` 也不显示。要保持开启，配置 `ip nht resolve-via-default` 和 `ipv6 nht resolve-via-default`，每个 VRF 分别配置。
 - **下一跳**：标签路径总会经递归下一跳解析，下一跳总能使用沿途路由的备份，相当于一直启用 `mpls fec nexthop-resolution` 和 `zebra nexthop resolve-via-backup`；这两条语句可以写，但没有区别。
 - **route-map 与内核中的 nexthop group**：默认立即生效、立即删除，FRR 分别等待 5 秒和 180 秒。要等待时配置 `zebra route-map delay-timer`、`zebra nexthop-group keep`。
 - **`ip table range`** 只用于 Flowspec 重定向的路由表；策略路由用 `pbr table range`。

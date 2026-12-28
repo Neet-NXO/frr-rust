@@ -368,13 +368,13 @@ Subsystem netconf /usr/bin/vtysh --netconf
 
 ## 从 FRR 迁移
 
-1. 使用 `--check` 选项运行 `install.sh`。脚本列出不被接受的语句、大部分可接受但不起作用的语句、对未定义的列表和 route-map 的引用，以及不会沿用的选项，并报告因内核缺少相应功能而不读取的语句数量。该操作不更改系统。
+1. 使用 `--check` 选项运行 `install.sh`。脚本列出不被接受的语句、大部分可接受但不起作用的语句、对未定义的列表和 route-map 的引用、不会沿用的选项，以及为保持 FRR 的行为而需要写入配置的语句，并报告因内核缺少相应功能而不读取的语句数量。该操作不更改系统。
 
    ```sh
    curl -fsSL https://raw.githubusercontent.com/neet-nxo/frr-rust/main/install.sh | sudo sh -s -- --check
    ```
 
-2. 查阅[默认行为的变化](docs/frr-differences.md#升级前请注意)。这些变化不会产生错误提示，其中需要特别注意的是，来自 eBGP 邻居的 Flowspec 规则默认须通过校验。
+2. 查阅[默认行为的变化](docs/frr-differences.md#升级前请注意)。这些变化不会产生错误提示，其中需要特别注意的是，来自 eBGP 邻居的 Flowspec 规则默认须通过校验；使用 `frr defaults datacenter` 时，不经默认路由解析下一跳。[行为差异](#行为差异)一节列出全部不同的默认值，以及保持 FRR 行为所需的语句。
 3. 不带该选项运行 `install.sh`。经确认后，脚本将 FRR 及其配置备份至 `/var/backups/frr-rust`，卸载 FRR 并安装 frr-rust。新程序无法启动时，自动恢复 FRR。如果配置中存在不被接受的语句，脚本停止执行且不更改系统。此时应修改这些语句，或使用 `--force` 忽略这些语句并继续。
 
 配置保留在 `/etc/frr/frr.conf` 中。协议进程根据配置启动，不再使用 `/etc/frr/daemons`。脚本可识别通过发行版软件包、FRR 官方软件源和源码安装的 FRR。此后更新系统不会重新安装 FRR。
@@ -506,18 +506,55 @@ FRR 10.7.1 各守护进程写入 `frr.conf` 的语句均可接受，少数例外
 | MSDP RPF 检查 | 不考虑路由由哪个邻居通告 | 遵循 RFC 3618 |
 | 删除配置 | 外层配置块删除后，删除其中的语句可能失败或重新创建该配置块 | 可按任意顺序删除语句 |
 
-下列默认值和语句含义也有所不同，可能在没有错误提示的情况下改变现有配置的行为：
+下列默认值和语句含义也有所不同，可能在没有错误提示的情况下改变现有配置的行为。FRR 的配置不显示这些默认值，因此仅凭 `frr.conf` 无法看出差异。如需保持 FRR 的行为，应将最后一列的语句写入配置。`install.sh` 在替换 FRR 之前和安装完成后列出其中与现有配置有关的语句，但不会自动添加。
 
-| 配置 | FRR 10.7.1 | frr-rust |
-|---|---|---|
-| 引用不存在的前缀列表、访问列表、AS 路径列表、团体列表或 route-map | 多个协议允许全部路由 | 不允许任何路由，例外情况见[服务重启](#服务重启) |
-| 来自 eBGP 邻居的 Flowspec 规则 | 不校验 | 默认校验，可通过 `no neighbor X flowspec-validation` 关闭 |
-| 未配置 `maximum-paths` 时的等价路径数量 | 官方软件包最多 256 条 | BGP 最多 16 条，OSPF 最多 64 条 |
-| 使用 `behavior usid` 和 /48 前缀且未指定 `block-len` 与 `node-len` 的 SRv6 locator | block 和 node 各 24 位 | block 32 位，node 16 位；配置 `block-len 24 node-len 24` 可保持 FRR 的划分方式 |
-| `hostname` | 设置 FRR 使用的名称 | 同时修改系统的主机名 |
-| `show ip route` | 列出系统或管理员添加的路由 | 仅显示其数量，使用 `show ip route kernel` 查看 |
+| 配置 | FRR 10.7.1 | frr-rust | 保持 FRR 行为所需的语句 |
+|---|---|---|---|
+| 引用不存在的前缀列表、访问列表、AS 路径列表、团体列表或 route-map | 多个协议允许全部路由 | 不允许任何路由，例外情况见[服务重启](#服务重启) | 定义所引用的列表或 route-map |
+| 来自 eBGP 邻居的 Flowspec 规则 | 不校验 | 默认校验 | `no neighbor X flowspec-validation` |
+| 使用 `frr defaults datacenter` 时，经默认路由解析下一跳 | 开启（启动时已存在的 VRF） | 关闭 | `ip nht resolve-via-default`、`ipv6 nht resolve-via-default`，每个 VRF 分别配置 |
+| 使用 `frr defaults datacenter` 时，记录 OSPF 和 OSPFv3 的邻接变化 | 开启 | 关闭 | `log-adjacency-changes` |
+| 等价路径数量 | 官方软件包最多 256 条 | BGP 最多 16 条，OSPF 最多 64 条 | `maximum-paths 256`；BGP 另需 `maximum-paths ibgp 256`，每个地址族分别配置 |
+| 使用 `behavior usid` 和 /48 前缀且未指定 `block-len` 与 `node-len` 的 SRv6 locator | block 和 node 各 24 位 | block 32 位，node 16 位 | 在 `prefix` 语句中加入 `block-len 24 node-len 24` |
+| 日志消息的标识（如 `[XXXXX-XXXXX]`） | 显示 | 不显示 | `log unique-id` |
+| PIM 从 Auto-RP 获取 RP | 启动后关闭 | 开启 | `router pim` 下的 `no autorp discovery` |
+| IPv6 路由通告中的 /128 前缀 | 通告 | 不通告 | `ipv6 nd prefix X/128` |
+| IS-IS 两次更新 LSP 的间隔 | 30 秒 | 首次变化后 50 毫秒，连续变化时逐步增加到 5 秒 | `lsp-gen-interval 30` |
+| BGP 合并连续变化的时间 | 至少 1 秒 | 空闲时立即通告 | `coalesce-time 1000` |
+| route-map 变化后应用于内核路由的时间 | 5 秒后 | 立即 | `zebra route-map delay-timer 5` |
+| 不再使用的 nexthop group 在内核中保留的时间 | 180 秒 | 立即删除 | `zebra nexthop-group keep 180` |
+| 通过 telnet 访问命令行（端口 2601–2623） | 在 127.0.0.1 上开启 | 关闭 | 无对应语句，使用程序的启动选项 `-P frr` |
+| `hostname` | 设置 FRR 使用的名称 | 同时修改系统的主机名 | 无 |
+| `show ip route` | 列出系统或管理员添加的路由 | 仅显示其数量 | 无，使用 `show ip route kernel` 查看 |
 
 完整的差异和未支持功能列表见 [docs/frr-differences.md](docs/frr-differences.md)。
+
+### 配置中不显示的默认设置
+
+FRR 不会将等于默认值的设置写入配置，`show running-config` 也不显示这些设置，只有关闭时才出现对应的 `no` 语句。下表列出 FRR 10.7.1 中默认开启且不显示的设置。它们在 frr-rust 中同样默认开启，无需写入配置。
+
+| 范围 | 默认开启的设置 |
+|---|---|
+| BGP 邻居，每个地址族 | `neighbor X send-community all`（standard、extended 和 large） |
+| BGP 邻居 | `neighbor X capability fqdn`、`neighbor X enforce-first-as`；接口邻居的 `capability extended-nexthop`；作为平滑重启的协助方 |
+| BGP 实例 | `bgp default ipv4-unicast`、`bgp ebgp-requires-policy`、`bgp network import-check`、`bgp enforce-first-as`、`bgp reject-as-sets`、`bgp suppress-duplicates`、`bgp client-to-client reflection`、`bgp fast-external-failover`、`bgp graceful-restart notification`、`bgp hard-administrative-reset`、`bgp ipv6-auto-ra` |
+| BGP VPN、SRv6 | `bgp retain route-target all`、`srv6-only` |
+| BGP EVPN | `dup-addr-detection`、`use-es-l3nhg`；VRF 实例的 `advertise-pip` |
+| BGP 监控 | `bmp stats send-experimental`、`bgp snmp traps rfc4273`、`bgp snmp traps rfc4382` |
+| BGP，使用 `frr defaults datacenter` 时 | `bgp deterministic-med`、`bgp log-neighbor-changes`、`bgp default show-hostname`、`bgp default show-nexthop-hostname`、`bgp default dynamic-capability`、`bgp default software-version-capability`；`bgp ebgp-requires-policy` 在此模式下关闭 |
+| OSPF | `ip ospf capability opaque`、`graceful-restart helper strict-lsa-checking` |
+| IS-IS | `isis hello padding`、`isis three-way-handshake`、`isis topology ipv6-unicast`、`hostname dynamic`、`attached-bit send` |
+| RIP、RIPng、Babel | `ip rip split-horizon`、`ipv6 ripng split-horizon`；`babel wired` 接口的 `babel split-horizon` |
+| PIM，IPv4 和 IPv6 | `ip pim bsm`、`ip pim unicast-bsm`、`ipv6 pim bsm`、`ipv6 pim unicast-bsm`、`send-v6-secondary` |
+| VRRP | `vrrp N preempt`、`vrrp N checksum-with-ipv4-pseudoheader` |
+| 路由和接口 | `ip nht resolve-via-default` 和 `ipv6 nht resolve-via-default`（使用 `frr defaults traditional` 时）、`zebra nexthop kernel enable`、`zebra nexthop resolve-via-backup`、`mpls fec nexthop-resolution`、`evpn accept-bgp-seq`、`ipv6 nd ra-fast-retrans`、`link-detect` |
+| FPM | `fpm use-next-hop-groups`、`fpm use-route-replace` |
+
+该表依据 FRR 10.7.1 各守护进程写入配置的源代码整理。此外，还以相同的配置分别运行两者，比较了 BGP、OSPF、OSPFv3、IS-IS、RIP、RIPng、EIGRP、Babel、PIM、BFD、LDP、VRRP 和 IPv6 路由通告的状态及报文；除上一节所列项目外，定时器等数值的默认值均相同。在 frr-rust 中没有对应机制的设置未列入，例如 `service cputime-stats`、`log error-category`，以及 OSPF 的 `proactive-arp` 和 `socket-per-interface`。
+
+`frr version` 早于 9.1 的配置文件沿用当时的默认值，与 FRR 相同，见[升级前请注意](docs/frr-differences.md#升级前请注意)。
+
+与 FRR 不同，frr-rust 会保留并显示明确写出的默认值。例如，写入 `neighbor X send-community all` 后，配置中会显示该语句。配置中没有某项设置，并不表示该功能处于关闭状态。各邻居实际发送的团体类型可通过 `show bgp neighbors` 查看。
 
 ## 生产环境测试
 
