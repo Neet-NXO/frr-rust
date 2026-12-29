@@ -209,6 +209,8 @@ pub struct Kern {
     no_listener: bool,
     /// With password.
     msdp_peers: BTreeMap<IpAddr, String>,
+    /// Peers whose password the kernel does not check: it did not take it.
+    unchecked: BTreeSet<IpAddr>,
     conns: BTreeMap<IpAddr, Conn>,
     /// Connections that failed while the engine was at work.
     pub broken: Vec<(IpAddr, String)>,
@@ -234,6 +236,7 @@ impl Kern {
             listener: None,
             no_listener: false,
             msdp_peers: BTreeMap::new(),
+            unchecked: BTreeSet::new(),
             conns: BTreeMap::new(),
             broken: vec![],
         }
@@ -513,9 +516,14 @@ impl Kern {
 
     pub fn accept(&mut self) -> Option<(Sock, IpAddr, IpAddr)> {
         let (_, l) = self.listener.as_ref()?;
-        let (s, a) = l.accept().ok()??;
-        let local = s.local_addr().ok()?.ip();
-        Some((s, a.ip(), local))
+        loop {
+            let (s, a) = l.accept().ok()??;
+            if self.unchecked.contains(&a.ip()) {
+                continue;
+            }
+            let local = s.local_addr().ok()?.ip();
+            return Some((s, a.ip(), local));
+        }
     }
     pub fn adopt(&mut self, peer: IpAddr, sock: Sock) {
         let _ = sock.no_delay();
@@ -717,11 +725,11 @@ impl Io for IoRef {
         let old = if on { k.msdp_peers.insert(peer, password.unwrap_or_default().into()) } else { k.msdp_peers.remove(&peer) };
         k.sync_listener();
         let new = password.filter(|_| on).unwrap_or_default();
-        if let Some((_, l)) = &k.listener {
-            if !new.is_empty() || old.is_some_and(|o| !o.is_empty()) {
-                if let Err(e) = l.tcp_md5(peer, new) {
-                    warn!("MSDP peer {peer}: password: {e}");
-                }
+        k.unchecked.remove(&peer);
+        if let Some(Err(e)) = k.listener.as_ref().filter(|_| !new.is_empty() || old.is_some_and(|o| !o.is_empty())).map(|(_, l)| l.tcp_md5(peer, new)) {
+            warn!("MSDP peer {peer}: password: {e}{}", if new.is_empty() { "" } else { "; its connections are refused" });
+            if !new.is_empty() {
+                k.unchecked.insert(peer);
             }
         }
         !on || k.listener.is_some()

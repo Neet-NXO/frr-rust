@@ -239,6 +239,8 @@ pub struct Manager {
     dirty: Option<Instant>,
     families: [Option<Family>; 2],
     keys: BTreeMap<IpAddr, String>,
+    /// Neighbors whose password the kernel does not check: it did not take it.
+    unchecked: BTreeSet<IpAddr>,
     streams: BTreeMap<Conn, Stream>,
     tokens: HashMap<u64, Token>,
     next_token: u64,
@@ -319,6 +321,7 @@ impl Manager {
             dirty: None,
             families: [None, None],
             keys: BTreeMap::new(),
+            unchecked: BTreeSet::new(),
             streams: BTreeMap::new(),
             tokens: HashMap::new(),
             next_token: 0,
@@ -493,9 +496,13 @@ impl Manager {
             }
             Out::Key { peer, key } => {
                 let k = key.clone().unwrap_or_default();
+                self.unchecked.remove(&peer);
                 if let Some(f) = &self.families[peer.is_ipv6() as usize] {
                     if let Err(e) = f.tcp.tcp_md5(peer, &k) {
-                        warn!("ldp: password for {peer}: {e}");
+                        warn!("ldp: password for {peer}: {e}{}", if k.is_empty() { "" } else { "; its connections are refused" });
+                        if !k.is_empty() {
+                            self.unchecked.insert(peer);
+                        }
                     }
                 }
                 match key {
@@ -868,7 +875,7 @@ impl Protocol for Manager {
                 {
                     let Ok(local) = s.local_addr() else { continue };
                     let _ = s.no_delay();
-                    if self.conf.af[v6 as usize].transport != Some(local.ip()) {
+                    if self.conf.af[v6 as usize].transport != Some(local.ip()) || self.unchecked.contains(&remote.ip()) {
                         continue;
                     }
                     let c = self.ldp.accepted(local, remote, now);

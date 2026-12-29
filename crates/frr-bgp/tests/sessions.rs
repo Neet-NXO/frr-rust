@@ -124,17 +124,8 @@ fn graceful_restart_between_daemons() {
 fn md5_and_ttl_security() {
     let extra = |o: u8| format!(" neighbor 127.0.0.{o} password secret\n neighbor 127.0.0.{o} ttl-security hops 1\n");
     let (a, b) = pair(15, 16, &extra(16), &extra(15));
-    // Not every kernel has TCP MD5; then no session must come up without it.
-    let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-    let has_md5 = {
-        let mut buf = [0u8; 216];
-        buf[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
-        buf[4..8].copy_from_slice(&[127, 0, 0, 1]);
-        buf[130..132].copy_from_slice(&1u16.to_ne_bytes());
-        buf[136] = b'x';
-        sys::setopt(&s, libc::IPPROTO_TCP, libc::TCP_MD5SIG, &buf).is_ok()
-    };
-    if !has_md5 {
+    // Without it no session must come up.
+    if !has_md5() {
         eprintln!("kernel without TCP MD5: only checking that the session stays down");
         std::thread::sleep(Duration::from_secs(2));
         assert!(!a.cmd("show bgp summary").contains("Established") && a.cmd("show bgp neighbors").contains("never"));
@@ -144,6 +135,97 @@ fn md5_and_ttl_security() {
     b.conf(&format!("router bgp 65002\n neighbor 127.0.0.15 password other"));
     std::thread::sleep(Duration::from_secs(2));
     assert!(!b.cmd("show bgp neighbors").contains("= Established"));
+}
+
+/// Connections from these addresses, with a password or without: which of them get an OPEN?
+fn answered(from: &[(IpAddr, &str)], to: u8, port: u16) -> Vec<IpAddr> {
+    use socket2::{Domain, Socket, Type};
+    let to = std::net::SocketAddr::new([127, 0, 0, to].into(), port);
+    let all: Vec<_> = from
+        .iter()
+        .map(|(a, key)| {
+            let s = Socket::new(Domain::IPV4, Type::STREAM.nonblocking(), None).unwrap();
+            s.bind(&std::net::SocketAddr::new(*a, 0).into()).unwrap();
+            if !key.is_empty() {
+                sys::tcp_md5(&s, to.ip(), None, key).unwrap();
+            }
+            let _ = s.connect(&to.into());
+            (*a, std::net::TcpStream::from(s))
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(1500));
+    let open = |s: &std::net::TcpStream| s.peek(&mut [0; 19]).is_ok_and(|n| n == 19);
+    all.iter().filter(|x| open(&x.1)).map(|x| x.0).collect()
+}
+
+/// Not every kernel has TCP MD5.
+fn has_md5() -> bool {
+    let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    sys::tcp_md5(&s, [127, 0, 0, 1].into(), None, "x").is_ok()
+}
+
+#[test]
+fn password_of_a_listen_range() {
+    let p = port();
+    let d = Daemon::start(
+        "127.0.0.62",
+        p,
+        "router bgp 65002\n bgp router-id 127.0.0.62\n no bgp ebgp-requires-policy\n neighbor D peer-group\n neighbor D remote-as external\n neighbor D password secret\n bgp listen range 127.2.0.0/24 peer-group D\n neighbor 127.2.0.9 remote-as 65009\n neighbor 127.2.0.9 passive\n",
+    );
+    d.wait("show bgp summary", "127.2.0.9");
+    let a = |n: u8| IpAddr::from([127, 2, 0, n]);
+    let try_all = || answered(&[(a(1), "secret"), (a(2), ""), (a(3), "wrong"), (a(9), "")], 62, p);
+    if !has_md5() {
+        assert_eq!(try_all(), [a(9)], "nobody can be asked for the password");
+        return;
+    }
+    assert_eq!(try_all(), [a(1), a(9)]);
+    // Another password; then none.
+    d.conf("router bgp 65002\n neighbor D password wrong");
+    assert_eq!(try_all(), [a(3), a(9)]);
+    d.conf("router bgp 65002\n no neighbor D password");
+    assert_eq!(try_all(), [a(2), a(9)]);
+    d.conf("router bgp 65002\n neighbor D password secret\n neighbor 127.2.0.9 password other");
+    assert_eq!(try_all(), [a(1)]);
+    d.conf("router bgp 65002\n no neighbor 127.2.0.9");
+    assert_eq!(answered(&[(a(9), "other"), (a(8), "secret")], 62, p), [a(8)]);
+}
+
+/// More than the kernel has room for by default. Whoever cannot be checked is refused.
+#[test]
+fn hundreds_of_passwords() {
+    let p = port();
+    let all: Vec<IpAddr> = (0..700u32).map(|i| std::net::Ipv4Addr::from(0x7f03_0000 + i).into()).collect();
+    let peers: String = all.iter().map(|a| format!(" neighbor {a} remote-as 65009\n neighbor {a} passive\n neighbor {a} password p{a}\n")).collect();
+    let d = Daemon::start("127.0.0.63", p, &format!("router bgp 65002\n bgp router-id 127.0.0.63\n{peers}"));
+    d.wait("show bgp summary", "127.3.2.187");
+    let without: Vec<_> = all.iter().map(|a| (*a, "")).collect();
+    assert_eq!(answered(&without, 63, p), [] as [IpAddr; 0]);
+    if !has_md5() {
+        return;
+    }
+    let keys: Vec<String> = all.iter().map(|a| format!("p{a}")).collect();
+    let with: Vec<_> = all.iter().zip(&keys).map(|(a, k)| (*a, k.as_str())).step_by(7).collect();
+    let n = answered(&with, 63, p).len();
+    // Only root may raise the limit.
+    assert!(n == with.len() || n > 0 && std::fs::OpenOptions::new().write(true).open("/proc/sys/net/core/optmem_max").is_err(), "{n} of {}", with.len());
+}
+
+/// A filter that needs several messages arrives as a whole.
+#[test]
+fn long_filter_between_daemons() {
+    let nets: String = (0..1200).map(|i| format!(" network 10.{}.{}.0/24\n", i >> 8, i & 255)).collect();
+    let list: String = (0..1000).map(|i| format!("ip prefix-list L seq {} permit 10.{}.{}.0/24\n", i + 1, i >> 8, i & 255)).collect();
+    let (a, b) = pair(
+        65,
+        66,
+        &format!(" address-family ipv4 unicast\n neighbor 127.0.0.66 capability orf prefix-list receive\n{nets}"),
+        &format!(" address-family ipv4 unicast\n neighbor 127.0.0.65 capability orf prefix-list send\n neighbor 127.0.0.65 prefix-list L in\n{list}"),
+    );
+    b.wait("show bgp", "Displayed 1000 routes");
+    a.wait("show bgp neighbors 127.0.0.66 advertised-routes", "Total number of prefixes 1000");
+    b.conf("ip prefix-list L seq 2000 permit 10.4.0.0/16 le 24");
+    b.wait("show bgp", "Displayed 1176 routes");
 }
 
 fn passive(me: u8, other: u8, more: &str) -> (Daemon, u16) {

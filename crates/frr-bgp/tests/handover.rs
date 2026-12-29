@@ -151,7 +151,10 @@ fn one(i: u32, at: Option<&Attrs>) -> Vec<u8> {
     let mut pk = update::Packed::default();
     let k = Key::V4(((i << 8) | 0x1000_0000).to_be_bytes(), 24);
     match at {
-        Some(at) => update::build_announce(at, Family::V4Unicast, EncodeCtx { as4: true, ibgp: false }, 4096, false, &[k], |k, o| nlri::encode(Family::V4Unicast, k.as_ref(), None, 0, None, o), &mut pk),
+        Some(at) => {
+            let write = |k: &Key, o: &mut Vec<u8>| nlri::encode(Family::V4Unicast, k.as_ref(), None, 0, None, o);
+            assert!(update::build_announce(at, Family::V4Unicast, EncodeCtx { as4: true, ibgp: false }, 4096, false, &[k], write, &mut pk).is_empty());
+        }
         None => {
             let k = key(i);
             let mut m = vec![255; 16];

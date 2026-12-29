@@ -1202,10 +1202,11 @@ impl Engine {
             let (soft_in, soft_out) = match rest {
                 [] => {
                     self.held_clear(id);
+                    let why = Notification::cease(4, "");
                     if self.peer(id).conf.dynamic {
-                        self.remove_peer(id);
+                        self.remove_peer(id, why);
                     } else {
-                        self.restart_peer(id, Notification::cease(4, ""));
+                        self.restart_peer(id, why);
                     }
                     continue;
                 }

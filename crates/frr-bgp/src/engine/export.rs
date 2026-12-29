@@ -115,6 +115,8 @@ pub struct Group {
     /// Destinations to send although the selected path stayed the same.
     pub(super) force: HashSet<DestId>,
     pub(super) force_all: bool,
+    /// It was logged that a route cannot be sent.
+    long: AtomicBool,
     /// No other group has the same.
     pub(super) since: Instant,
 }
@@ -216,6 +218,7 @@ impl Group {
             advertised: 0,
             force: HashSet::new(),
             force_all: false,
+            long: false.into(),
             since: Instant::now(),
         }
     }
@@ -972,16 +975,78 @@ impl View<'_> {
 
 /// Add-path transmit ids: unique per source path and stable.
 #[derive(Default)]
-pub struct TxIds(pub(super) std::sync::Mutex<HashMap<(PeerId, u32), u32>>);
+pub struct TxIds(std::sync::Mutex<Ids>);
+
+/// Those that do not follow from the source path itself.
+#[derive(Default)]
+struct Ids {
+    ids: HashMap<(PeerId, u32), u32>,
+    /// Never used, counted from [`TX_IDS`].
+    next: u32,
+    free: Vec<u32>,
+    /// Look for unused ones when there are more than this.
+    limit: usize,
+}
+
+const TX_IDS: u32 = 0xf000_0000;
+
+/// Does a path get its id from the path itself?
+fn plain_id(peer: PeerId, path_id: u32) -> Option<u32> {
+    (path_id < 0x1_0000 && peer < 0xf000).then_some((peer as u32) << 16 | path_id)
+}
 
 impl TxIds {
+    fn ids(&self) -> std::sync::MutexGuard<'_, Ids> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn get(&self, peer: PeerId, path_id: u32) -> u32 {
-        if path_id < 0x1_0000 && peer < 0xf000 {
-            return (peer as u32) << 16 | path_id;
+        if let Some(n) = plain_id(peer, path_id) {
+            return n;
         }
-        let mut m = self.0.lock().unwrap();
-        let n = m.len() as u32;
-        *m.entry((peer, path_id)).or_insert(0xf000_0000 + n)
+        let Ids { ids, next, free, .. } = &mut *self.ids();
+        *ids.entry((peer, path_id)).or_insert_with(|| free.pop().unwrap_or_else(|| {
+            *next += 1;
+            TX_IDS + *next - 1
+        }))
+    }
+
+    pub(super) fn all(&self) -> Vec<(PeerId, u32, u32)> {
+        let mut v: Vec<_> = self.ids().ids.iter().map(|((p, i), t)| (*p, *i, *t)).collect();
+        v.sort_unstable();
+        v
+    }
+
+    pub(super) fn restore(&self, all: Vec<(PeerId, u32, u32)>) {
+        let next = all.iter().map(|x| x.2.saturating_sub(TX_IDS) + 1).max().unwrap_or(0);
+        let used: HashSet<u32> = all.iter().map(|x| x.2).collect();
+        let free = (0..next).map(|n| TX_IDS + n).filter(|n| !used.contains(n)).collect();
+        *self.ids() = Ids { ids: all.into_iter().map(|(p, i, t)| ((p, i), t)).collect(), next, free, limit: 0 };
+    }
+}
+
+impl Engine {
+    /// Forget transmit ids of paths that do not exist any more. Neighbours choose the ids of
+    /// their paths, and can always choose new ones.
+    pub(super) fn sweep_tx_ids(&self) {
+        let mut m = self.tx_ids.ids();
+        if m.ids.len() <= m.limit.max(1024) {
+            return;
+        }
+        let mut used = HashSet::new();
+        for t in self.insts.iter().flat_map(|i| i.tabs.iter().flatten()) {
+            for d in 0..t.t.slots() as u32 {
+                used.extend(t.t.paths(d).iter().filter(|p| plain_id(p.peer, p.path_id).is_none()).filter_map(|p| m.ids.get(&(p.peer, p.path_id))));
+            }
+            // The neighbours know these.
+            used.extend(t.groups.iter().flat_map(|g| g.multi.values().flatten()).map(|x| x.0).filter(|n| *n >= TX_IDS));
+        }
+        let Ids { ids, free, limit, .. } = &mut *m;
+        ids.retain(|_, n| used.contains(n) || {
+            free.push(*n);
+            false
+        });
+        *limit = 2 * ids.len();
     }
 }
 
@@ -1205,16 +1270,25 @@ impl Group {
             let n = items[i..].iter().take_while(|x| x.to == to && x.set == set).count();
             let run = &items[i..i + n];
             i += n;
-            let tx = |x: &Item| self.p.addpath.then_some(x.tx);
+            let addpath = self.p.addpath;
+            let tx = |x: &Item| addpath.then_some(x.tx);
+            let fam = self.p.fam;
+            let gone = |x: &Item, o: &mut Vec<u8>| nlri::encode(fam, v.t.key(x.d), tx(x), 0x800000, None, o);
+            // Not possible to announce; the neighbour must not keep what it had instead.
+            let mut long = Packed::default();
             if set == WITHDRAW {
-                let w = |x: &Item, o: &mut Vec<u8>| nlri::encode(self.p.fam, v.t.key(x.d), tx(x), 0x800000, None, o);
-                update::build_withdraw(self.p.fam, self.p.max, run, w, &mut pk);
+                update::build_withdraw(self.p.fam, self.p.max, run, gone, &mut pk);
             } else {
                 let a = &sets[set as usize];
                 let raw = (!a.x().nlri.is_empty()).then(|| &a.x().nlri[..]);
                 let own = a.nexthop.is_unspecified();
                 let w = |x: &Item, o: &mut Vec<u8>| nlri::encode(self.p.fam, v.t.key(x.d), tx(x), x.label, raw, o);
-                update::build_announce(a, self.p.fam, self.p.enc, self.p.max, own, run, w, &mut pk);
+                let left: Vec<&Item> = update::build_announce(a, self.p.fam, self.p.enc, self.p.max, own, run, w, &mut pk).into_iter().map(|i| &run[i]).collect();
+                update::build_withdraw(self.p.fam, self.p.max, &left, |x, o| gone(x, o), &mut long);
+                if let Some(x) = left.first().filter(|_| !self.long.swap(true, Relaxed)) {
+                    let to = self.members.iter().find(|m| to.includes(m.id)).and_then(|m| v.peers[m.id as usize].as_ref()).map(|p| p.name()).unwrap_or_default();
+                    module_api::warn!("{to}: {} is not sent: its attributes are too long for a message of {} octets", v.t.key(x.d).display(self.p.fam), self.p.max);
+                }
             }
             if debug::on(debug::UPDATE_OUT) {
                 self.log_sent(v, to, run, (set != WITHDRAW).then(|| &sets[set as usize]));
@@ -1225,6 +1299,7 @@ impl Group {
             if pk.data.len() >= CHUNK || ends {
                 self.deliver(v, to, std::mem::take(&mut pk), set != WITHDRAW);
             }
+            self.deliver(v, to, long, false);
         }
     }
 

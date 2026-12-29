@@ -130,6 +130,10 @@ pub fn keepalive() -> Vec<u8> {
     v
 }
 
+/// When-to-refresh of a message with outbound route filters (RFC 5291).
+pub const ORF_IMMEDIATE: u8 = 1;
+pub const ORF_DEFER: u8 = 2;
+
 /// ROUTE-REFRESH; `subtype` 0 = request, 1 = BoRR, 2 = EoRR (RFC 7313).
 pub fn route_refresh(f: nlri::Family, subtype: u8) -> Vec<u8> {
     let mut v = begin(MSG_ROUTE_REFRESH);

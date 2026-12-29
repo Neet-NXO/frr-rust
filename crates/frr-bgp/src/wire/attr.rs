@@ -325,6 +325,8 @@ pub fn parse_attrs<'a>(data: &'a [u8], ctx: &ParseCtx) -> Result<Parsed<'a>, Not
             ORIGIN if v.len() == 1 && v[0] <= 2 => a.origin = v[0],
             ORIGIN => taw = Some("invalid ORIGIN"),
             AS_PATH => match aspath::parse(v, ctx.as4) {
+                // RFC 5065 5
+                Some(path) if ctx.ebgp && aspath::confed_length(&path) > 0 => taw = Some("AS_PATH with a confederation segment from outside the confederation"),
                 Some(path) => a.as_path = Blob::new(&path),
                 None => taw = Some("malformed AS_PATH"),
             },

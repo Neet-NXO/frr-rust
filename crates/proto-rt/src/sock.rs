@@ -7,8 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 pub use sys::setopt;
 use sys::message::{self, Control};
-use sys::{Addr, Link};
-use zerocopy::{Immutable, IntoBytes};
+use sys::Link;
 
 pub struct Sock {
     s: Socket,
@@ -458,31 +457,7 @@ impl Sock {
     /// Sign and verify TCP segments to and from `peer` (RFC 2385). An empty key
     /// turns it off.
     pub fn tcp_md5(&self, peer: IpAddr, key: &str) -> io::Result<()> {
-        #[derive(IntoBytes, Immutable)]
-        #[repr(C)]
-        struct Md5Sig {
-            addr: [u8; 128],
-            flags: u8,
-            prefixlen: u8,
-            keylen: u16,
-            ifindex: i32,
-            key: [u8; 80],
-        }
-        if key.len() > 80 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the password is longer than 80 characters",
-            ));
-        }
-        let m = Md5Sig {
-            addr: Addr::from(peer).storage(),
-            flags: 0,
-            prefixlen: 0,
-            keylen: key.len() as u16,
-            ifindex: 0,
-            key: crate::cli::fixed(key),
-        };
-        match setopt(&self.s, libc::IPPROTO_TCP, libc::TCP_MD5SIG, &m) {
+        match sys::tcp_md5(&self.s, peer, None, key) {
             // There was no key to remove.
             Err(e) if key.is_empty() && e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
             r => r,

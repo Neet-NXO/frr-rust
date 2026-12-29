@@ -611,10 +611,8 @@ impl Engine {
                 let ctx = EncodeCtx { as4: true, ibgp: ibgp || a.has(attr::F_LOCAL_PREF) };
                 let raw = (!a.x().nlri.is_empty()).then(|| &a.x().nlri[..]);
                 let w = |i: &Item, o: &mut Vec<u8>| nlri::encode(f, i.key, pid(i), a.label, raw, o);
-                update::build_announce(a, f, ctx, wire::MAX_MSG, false, run, w, &mut pk);
-                if pk.data.is_empty() {
-                    update::build_announce(a, f, ctx, wire::MAX_EXT_MSG, false, run, w, &mut pk);
-                }
+                let long: Vec<&Item> = update::build_announce(a, f, ctx, wire::MAX_MSG, false, run, w, &mut pk).into_iter().map(|i| &run[i]).collect();
+                update::build_announce(a, f, ctx, wire::MAX_EXT_MSG, false, &long, |i, o| w(i, o), &mut pk);
                 (self.clock(x.time), 0)
             };
             let mut d = &pk.data[..];

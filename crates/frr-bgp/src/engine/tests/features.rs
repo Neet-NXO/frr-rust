@@ -710,14 +710,14 @@ fn outbound_route_filtering() {
     n.send(11, "20.0.0.0/8", "");
     let (id, ep) = (n.sims[&12].id, n.sims[&12].epoch);
     let rule = crate::policy::PrefixRule { permit: true, prefix: "20.0.0.0/8".parse().unwrap(), ge: 8, le: 8, any: false, wild: None };
-    n.e.handle(Event::Orf { peer: id, epoch: ep, family: V4Unicast, entries: vec![OrfOp::Add { seq: 5, rule }] });
+    n.e.handle(Event::Orf { peer: id, epoch: ep, family: V4Unicast, entries: vec![OrfOp::Add { seq: 5, rule }], defer: false });
     assert_eq!(n.sims[&12].adj.len(), 0, "waits for the filter");
     n.run();
     assert_eq!(n.sims[&12].adj.keys().collect::<Vec<_>>(), ["20.0.0.0/8"]);
     assert_eq!(n.sims[&13].adj.len(), 2);
     // Another filter: only the difference is sent.
     let rule = crate::policy::PrefixRule { permit: true, prefix: "10.0.0.0/8".parse().unwrap(), ge: 8, le: 32, any: false, wild: None };
-    n.e.handle(Event::Orf { peer: id, epoch: ep, family: V4Unicast, entries: vec![OrfOp::Clear, OrfOp::Add { seq: 5, rule }] });
+    n.e.handle(Event::Orf { peer: id, epoch: ep, family: V4Unicast, entries: vec![OrfOp::Clear, OrfOp::Add { seq: 5, rule }], defer: false });
     n.run();
     assert_eq!(n.sims[&12].adj.keys().collect::<Vec<_>>(), [P]);
     n.finish();

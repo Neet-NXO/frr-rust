@@ -56,6 +56,51 @@ pub fn setopt<T: IntoBytes + Immutable + ?Sized>(fd: &impl AsRawFd, level: i32, 
     check(unsafe { libc::setsockopt(fd.as_raw_fd(), level, name, b.as_ptr().cast(), b.len() as socklen_t) }).map(drop)
 }
 
+/// `struct tcp_md5sig` from linux/tcp.h.
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct Md5Sig {
+    addr: [u8; 128],
+    flags: u8,
+    prefixlen: u8,
+    keylen: u16,
+    ifindex: i32,
+    key: [u8; 80],
+}
+
+/// Sign and verify the segments of TCP connections with an address (RFC 2385), or with all
+/// addresses that have the same first `len` bits, which needs Linux 4.13. The longest prefix
+/// counts. An empty key removes the one of exactly this prefix.
+///
+/// A listening socket has one key per neighbor, and by default there is only room for about
+/// 140 of them in kernels before 6.8. The limit is raised when it is reached.
+pub fn tcp_md5(fd: &impl AsRawFd, addr: std::net::IpAddr, len: Option<u8>, key: &str) -> io::Result<()> {
+    const EXT: i32 = 32; // TCP_MD5SIG_EXT
+    let full = if addr.is_ipv4() { 32 } else { 128 };
+    let len = len.filter(|l| *l < full);
+    let mut m = Md5Sig { addr: Addr::from(addr).storage(), flags: len.is_some() as u8, prefixlen: len.unwrap_or(0), keylen: key.len() as u16, ifindex: 0, key: [0; 80] };
+    let Some(room) = m.key.get_mut(..key.len()) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the password is longer than 80 characters"));
+    };
+    room.copy_from_slice(key.as_bytes());
+    loop {
+        let r = setopt(fd, libc::IPPROTO_TCP, if len.is_some() { EXT } else { libc::TCP_MD5SIG }, &m);
+        let full = r.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::ENOMEM));
+        if !full || key.is_empty() || !more_option_memory() {
+            return r;
+        }
+    }
+}
+
+/// Raise what the options of one socket may need. `false`: that is not possible.
+fn more_option_memory() -> bool {
+    const FILE: &str = "/proc/sys/net/core/optmem_max";
+    let now = || std::fs::read_to_string(FILE).ok().and_then(|t| t.trim().parse::<u32>().ok());
+    let Some(old) = now() else { return false };
+    let next = [1 << 20, 16 << 20].into_iter().find(|n| *n > old);
+    next.is_some_and(|n| std::fs::write(FILE, n.to_string()).is_ok()) && now() > Some(old)
+}
+
 /// Read an option of a socket. Returns how much of `v` the kernel has filled in.
 pub fn getopt<T: IntoBytes + FromBytes + ?Sized>(fd: &impl AsRawFd, level: i32, name: i32, v: &mut T) -> io::Result<usize> {
     let b = v.as_mut_bytes();
