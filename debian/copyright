@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: frr-rust
-Source: https://github.com/neet-nxo/frr-rust
+Source: https://github.com/Router46/frr-rust
 Comment: The licence of FRR, too. Versions before 10.7.1-1 were released under the MIT
  licence.
  .

@@ -1,6 +1,6 @@
 # frr-rust: FRRouting (FRR) rewritten in Rust
 
-[![CI](https://github.com/neet-nxo/frr-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/neet-nxo/frr-rust/actions/workflows/ci.yml)
+[![CI](https://github.com/Router46/frr-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/Router46/frr-rust/actions/workflows/ci.yml)
 [![License: GPL-2.0-or-later](https://img.shields.io/badge/license-GPL--2.0--or--later-blue.svg)](LICENSE)
 
 English | [简体中文](README.zh-CN.md)
@@ -9,7 +9,7 @@ frr-rust is a rewrite of [FRRouting](https://frrouting.org/) (FRR) in Rust, with
 
 frr-rust is an independent project, maintained on a non-profit basis. This is not the official FRRouting repository, and the project is neither affiliated with nor endorsed by the FRRouting project. The official repository is [FRRouting/frr](https://github.com/FRRouting/frr).
 
-Development is continuing. Requests for new functions can be submitted as [issues](https://github.com/neet-nxo/frr-rust/issues) and are implemented as far as possible. [Functions not available in FRR](#functions-not-available-in-frr) lists the functions that frr-rust already provides in addition to those of FRR 10.7.1. The release numbers follow those of FRR (see [Version numbers](#version-numbers)).
+Development is continuing. Requests for new functions can be submitted as [issues](https://github.com/Router46/frr-rust/issues) and are implemented as far as possible. [Functions not available in FRR](#functions-not-available-in-frr) lists the functions that frr-rust already provides in addition to those of FRR 10.7.1. The release numbers follow those of FRR (see [Version numbers](#version-numbers)).
 
 > [!IMPORTANT]
 > frr-rust has been tested in a production environment, with the state of the code before release 10.7.1-1. Apart from minor differences in configuration syntax, all functions used there worked as expected. [Production testing](#production-testing) lists the functions covered. All other functions have been tested only in laboratory environments. The software has not undergone a third-party security audit.
@@ -60,10 +60,10 @@ The number does not denote a release of the FRRouting project. The packages are 
 ### Prebuilt packages
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/neet-nxo/frr-rust/main/install.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/Router46/frr-rust/main/install.sh | sudo sh
 ```
 
-[`install.sh`](install.sh) identifies the system and the kernel, detects an existing installation of FRR, downloads the package of the [latest release](https://github.com/neet-nxo/frr-rust/releases/latest), verifies its checksum and installs it. If FRR is present, the script uninstalls it and keeps its configuration; see [Migrating from FRR](#migrating-from-frr). If frr-rust is already installed, the script upgrades it; see [Upgrading](#upgrading).
+[`install.sh`](install.sh) identifies the system and the kernel, detects an existing installation of FRR, downloads the package of the [latest release](https://github.com/Router46/frr-rust/releases/latest), verifies its checksum and installs it. If FRR is present, the script uninstalls it and keeps its configuration; see [Migrating from FRR](#migrating-from-frr). If frr-rust is already installed, the script upgrades it; see [Upgrading](#upgrading).
 
 | Systems | Installation |
 |---|---|
@@ -371,7 +371,7 @@ Clients can then connect with `ssh -s HOST netconf`. The user must be `root` or 
 1. Run `install.sh` with `--check`. It lists the statements that are not accepted, most of those that are accepted but have no effect, references to lists and route maps that are not defined, options that are not taken over, and the statements that have to be added to retain the behavior of FRR. It also reports the number of statements that are not read because the kernel lacks the required function. It does not change the system.
 
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/neet-nxo/frr-rust/main/install.sh | sudo sh -s -- --check
+   curl -fsSL https://raw.githubusercontent.com/Router46/frr-rust/main/install.sh | sudo sh -s -- --check
    ```
 
 2. Review the [changes in default behavior](docs/frr-differences.md#升级前请注意) (in Chinese). They do not cause error messages. In particular, Flowspec rules received from eBGP neighbors are validated by default, and with `frr defaults datacenter` next hops are not resolved through the default route. [Differences in behavior](#differences-in-behavior) lists all defaults that differ and the statements that retain the behavior of FRR.

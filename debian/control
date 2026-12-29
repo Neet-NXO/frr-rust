@@ -9,7 +9,7 @@ Build-Depends: debhelper-compat (= 13),
                libpcre2-dev,
                python3
 Standards-Version: 4.7.2
-Homepage: https://github.com/neet-nxo/frr-rust
+Homepage: https://github.com/Router46/frr-rust
 Rules-Requires-Root: no
 
 Package: frr-rust
