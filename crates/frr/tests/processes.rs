@@ -454,6 +454,28 @@ fn sorted(t: &str) -> Vec<String> {
     v
 }
 
+/// A protocol talks to strangers, so it may do less than the superuser.
+fn rights() {
+    let t = Test::new("rights", CONF);
+    let of = |n: &str| {
+        let s = std::fs::read_to_string(format!("/proc/{}/status", t.pid(n))).unwrap();
+        ["CapInh", "CapPrm", "CapEff", "CapBnd"].map(|c| u64::from_str_radix(s.lines().find_map(|l| l.strip_prefix(c)?.strip_prefix(":\t")).unwrap(), 16).unwrap())
+    };
+    let [_, permitted, _, bounds] = of("mgmt");
+    assert_eq!(of("zebra")[1], permitted);
+    // Open files of others, use ports below 1024, and set up and use the network.
+    let network = 1 << 1 | 1 << 10 | 1 << 12 | 1 << 13;
+    for n in ["aa", "bb", "cc"] {
+        assert_eq!(of(n), [0, permitted & network, permitted & network, bounds & network], "{n}");
+    }
+    // The next one too.
+    let old = t.pid("aa");
+    t.run("module restart aa");
+    eventually("another process", || t.is_new("aa", old));
+    assert_eq!(of("aa")[1], permitted & network);
+    t.end();
+}
+
 /// Whatever way a protocol dies, the others do not notice.
 fn protocols_die_alone() {
     let t = Test::new("die", CONF);
@@ -2037,6 +2059,7 @@ fn main() -> ExitCode {
     }
     let all: &[(&str, fn())] = &[
         ("processes_on_demand", processes_on_demand),
+        ("rights", rights),
         ("protocols_die_alone", protocols_die_alone),
         ("configuration_goes_on_without_a_module", configuration_goes_on_without_a_module),
         ("one_that_cannot_start", one_that_cannot_start),

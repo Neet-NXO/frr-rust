@@ -35,8 +35,27 @@ jobs:
       cpus: '["x86_64", "aarch64"]'
       quick: false
 
+  # Signed by GitHub: these files come from this repository, commit and workflow.
+  #   gh attestation verify FILE --repo Router46/frr-rust
+  attest:
+    needs: packages
+    runs-on: ubuntu-24.04
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: packages-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/attest@v4
+        with:
+          subject-path: dist/frr-rust*
+
   publish:
-    needs: [version, packages]
+    needs: [version, packages, attest]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

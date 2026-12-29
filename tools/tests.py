@@ -37,7 +37,7 @@ PARTS = {
 # These are for everything.
 COMMON = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "tools/test.sh", "tools/tests.py", ".github/workflows/ci.yml"]
 # These are not in the packages, nor used to make them.
-NOT_PACKED = ("bench/", "docs/", "tests/", "install.sh", ".github/workflows/release.yml", "tools/interop", "tools/test", "tools/ci.sh", "tools/uml", "tools/vm")
+NOT_PACKED = ("bench/", "docs/", "tests/", "install.sh", ".github/workflows/audit.yml", ".github/workflows/release.yml", "tools/audit.py", "tools/interop", "tools/test", "tools/ci.sh", "tools/uml", "tools/vm")
 
 
 def files():

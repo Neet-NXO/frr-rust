@@ -2,7 +2,7 @@
 
 use sys::signal::Kind as Signal;
 use crate::child::{self, ServiceDef};
-use crate::guard::{self, Env, Guard, Listen, MGMT};
+use crate::guard::{self, Env, Guard, Listen, MGMT, RIB_OWNER};
 use crate::host::{notify, Options, Processes};
 use crate::code::Codes;
 use crate::{check, core, logging, server, telnet, upgrade, Host};
@@ -220,6 +220,11 @@ pub fn main(modules: impl Fn(&Args) -> Vec<Box<dyn Module>>, services: &'static 
             guard::offer_to_oom_killer(100);
             let env = Env::new(a.run_dir.clone(), a.state_dir.clone());
             title(&name);
+            // The management tries out configurations in a network of its own, and names the
+            // machine; the owner of the RIB loads modules of the kernel.
+            if name != MGMT && name != RIB_OWNER {
+                guard::only_the_network();
+            }
             if name == MGMT {
                 module_api::context::set_process_name("mgmt");
                 run_management(&a, all, env)

@@ -1,0 +1,21 @@
+# Whether something has become known about the crates in Cargo.lock: once a week, since that
+# happens without a change here, and when they change.
+name: Audit
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  pull_request:
+    paths: [Cargo.lock, tools/audit.py, .github/workflows/audit.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  crates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: tools/audit.py
