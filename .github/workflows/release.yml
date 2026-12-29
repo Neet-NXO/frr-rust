@@ -1,10 +1,17 @@
 # Publishes the version in Cargo.toml: started by hand, on main. Builds the packages, tries
 # them out in the distributions, and only then makes the tag and the release. Its text is
 # docs/releases/VERSION.md. install.sh finds the packages by SHA256SUMS.
+# With "replace" the version is published already, and gets new packages, text and tag. Who has
+# the ones from before gets these with `frr-upgrade --force` only, so this is the exception.
 name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      replace:
+        description: Replace the packages of this version, which is published already
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -21,11 +28,13 @@ jobs:
       - id: version
         env:
           GH_TOKEN: ${{ github.token }}
+          REPLACE: ${{ inputs.replace }}
         run: |
           v=$(packaging/version.sh)
           test "$GITHUB_REF" = refs/heads/main
           test -f "docs/releases/$v.md"
-          if gh release view "v$v" >/dev/null 2>&1; then echo "v$v is published already"; exit 1; fi
+          if gh release view "v$v" >/dev/null 2>&1; then there=true; else there=false; fi
+          if [ $there != "$REPLACE" ]; then echo "v$v is published already: $there"; exit 1; fi
           echo "version=$v" >>"$GITHUB_OUTPUT"
 
   packages:
@@ -69,6 +78,15 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
+          REPLACE: ${{ inputs.replace }}
         run: |
           (cd dist && sha256sum frr-rust* >SHA256SUMS && cat SHA256SUMS)
+          if [ "$REPLACE" = true ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/v$VERSION" -f sha="$GITHUB_SHA" -F force=true --jq .object.sha
+            # The checksums last: until then whoever installs is told that they do not match.
+            gh release upload "v$VERSION" dist/frr-rust* --clobber
+            gh release upload "v$VERSION" dist/SHA256SUMS --clobber
+            gh release edit "v$VERSION" --notes-file "docs/releases/$VERSION.md"
+            exit
+          fi
           gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "FRR-Rust $VERSION" --notes-file "docs/releases/$VERSION.md" --latest
