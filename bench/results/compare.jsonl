@@ -1,36 +1,36 @@
-{"item": "bgp-peers", "who": "frr", "cpu": 6.6593, "seconds": 5.585, "mb": 260.4, "peak_mb": 263.7, "kernel": 100000, "holds": [100000], "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-26T05:05:49Z"}
-{"item": "bgp-peers", "who": "rust", "cpu": 0.4334, "seconds": 0.578, "mb": 66.1, "peak_mb": 50.6, "kernel": 100000, "holds": [99000], "version": "056957f", "at": "2026-12-26T05:06:03Z"}
-{"item": "bgp-policy", "who": "frr", "cpu": 5.4501, "seconds": 3.507, "mb": 422.4, "peak_mb": 415.5, "kernel": 100000, "holds": [100000], "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-26T05:06:22Z"}
-{"item": "bgp-policy", "who": "rust", "cpu": 0.8201, "seconds": 0.671, "mb": 96.8, "peak_mb": 77.3, "kernel": 100000, "holds": [63850, 72608, 79168, 84374], "version": "056957f", "at": "2026-12-26T05:06:38Z"}
-{"item": "failover", "who": "frr", "cpu": 27.0944, "seconds": 17.836, "mb": 1635.0, "peak_mb": 1628.0, "kernel": 1000001, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-26T05:07:24Z"}
-{"item": "failover", "who": "rust", "cpu": 1.328, "seconds": 1.495, "mb": 143.6, "peak_mb": 135.1, "kernel": 1000001, "version": "056957f", "at": "2026-12-26T05:07:41Z"}
-{"item": "startup", "who": "frr", "cpu": 26.8005, "seconds": 13.554, "mb": 649.2, "peak_mb": 700.6, "kernel": 20000, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-26T05:08:06Z"}
-{"item": "startup", "who": "rust", "cpu": 3.632, "seconds": 3.093, "mb": 65.9, "peak_mb": 62.5, "kernel": 20000, "version": "056957f", "at": "2026-12-26T05:08:14Z"}
-{"item": "kernel-learn", "who": "frr", "cpu": 2.5048, "seconds": 2.077, "mb": 149.8, "peak_mb": 143.1, "kernel": 200000, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-26T05:08:23Z"}
-{"item": "kernel-learn", "who": "rust", "cpu": 0.3374, "seconds": 1.25, "mb": 38.0, "peak_mb": 19.8, "kernel": 200000, "version": "056957f", "at": "2026-12-26T05:08:31Z"}
-{"item": "bgp-receive", "who": "frr", "cpu": 33.8809, "seconds": 15.357, "mb": 1750.2, "peak_mb": 1743.6, "kernel": 1000000, "holds": [1000000], "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-26T05:09:58Z"}
-{"item": "bgp-advertise", "who": "frr", "cpu": 3.5638, "seconds": 4.803, "mb": 1903.7, "peak_mb": 1897.1, "kernel": 1000000, "holds": [1000000], "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-26T05:09:58Z"}
-{"item": "bgp-update", "who": "frr", "cpu": 2.5431, "seconds": 0.905, "mb": 1905.3, "peak_mb": 1898.7, "kernel": 1000000, "holds": [1000000], "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-26T05:09:58Z"}
-{"item": "bgp-show", "who": "frr", "cpu": 1.4429, "seconds": 1.345, "mb": 1905.5, "peak_mb": 1907.5, "kernel": 1000000, "lines": 1400011, "bytes": 126672228, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-26T05:09:58Z"}
-{"item": "bgp-loss", "who": "frr", "cpu": 22.6144, "seconds": 14.454, "mb": 1877.5, "peak_mb": 1898.7, "kernel": 400000, "holds": [400000], "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-26T05:09:58Z"}
-{"item": "bgp-withdraw", "who": "frr", "cpu": 12.1582, "seconds": 7.657, "mb": 1412.5, "peak_mb": 1870.7, "kernel": 0, "holds": [0], "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-26T05:09:58Z"}
-{"item": "bgp-receive", "who": "rust", "cpu": 3.2436, "seconds": 2.501, "mb": 184.2, "peak_mb": 230.8, "kernel": 1000000, "holds": [160373, 959454, 959950, 960006, 960217], "version": "056957f", "at": "2026-12-26T05:10:45Z"}
-{"item": "bgp-advertise", "who": "rust", "cpu": 0.2526, "seconds": 0.52, "mb": 184.6, "peak_mb": 207.5, "kernel": 1000000, "holds": [160373, 959454, 959950, 960006, 960217, 1000000], "version": "056957f", "at": "2026-12-26T05:10:45Z"}
-{"item": "bgp-update", "who": "rust", "cpu": 0.2056, "seconds": 0.171, "mb": 183.1, "peak_mb": 167.2, "kernel": 1000000, "holds": [168647, 951943, 959454, 959950, 960006, 1000000], "version": "056957f", "at": "2026-12-26T05:10:45Z"}
-{"item": "bgp-show", "who": "rust", "cpu": 0.4922, "seconds": 0.353, "mb": 182.6, "peak_mb": 176.2, "kernel": 1000000, "lines": 1400011, "bytes": 126672228, "version": "056957f", "at": "2026-12-26T05:10:45Z"}
-{"item": "bgp-loss", "who": "rust", "cpu": 1.7953, "seconds": 1.365, "mb": 149.8, "peak_mb": 228.3, "kernel": 400000, "holds": [300000, 400000], "version": "056957f", "at": "2026-12-26T05:10:45Z"}
-{"item": "bgp-withdraw", "who": "rust", "cpu": 1.1801, "seconds": 1.31, "mb": 131.7, "peak_mb": 160.3, "kernel": 0, "holds": [0], "version": "056957f", "at": "2026-12-26T05:10:45Z"}
-{"item": "ospf-sync", "who": "frr", "cpu": 0.6823, "seconds": 7.408, "mb": 80.3, "peak_mb": 77.4, "kernel": 27404, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-26T05:12:00Z"}
-{"item": "ospf-change", "who": "frr", "cpu": 2.0754, "seconds": null, "mb": 96.0, "peak_mb": 93.2, "kernel": 27404, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-26T05:12:00Z"}
-{"item": "ospf-sync", "who": "rust", "cpu": 0.1248, "seconds": 5.251, "mb": 41.5, "peak_mb": 22.7, "kernel": 27404, "version": "056957f", "at": "2026-12-26T05:13:10Z"}
-{"item": "ospf-change", "who": "rust", "cpu": 0.7445, "seconds": null, "mb": 42.6, "peak_mb": 27.5, "kernel": 27404, "version": "056957f", "at": "2026-12-26T05:13:10Z"}
-{"item": "isis-sync", "who": "frr", "cpu": 1.0905, "seconds": 27.351, "mb": 594.7, "peak_mb": 593.2, "kernel": 27404, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-26T05:15:04Z"}
-{"item": "isis-change", "who": "frr", "cpu": 11.2655, "seconds": null, "mb": 594.8, "peak_mb": 601.5, "kernel": 27404, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-26T05:15:04Z"}
-{"item": "isis-sync", "who": "rust", "cpu": 0.1001, "seconds": 23.138, "mb": 54.0, "peak_mb": 36.8, "kernel": 27404, "version": "056957f", "at": "2026-12-26T05:16:53Z"}
-{"item": "isis-change", "who": "rust", "cpu": 1.8536, "seconds": null, "mb": 57.1, "peak_mb": 54.2, "kernel": 27404, "version": "056957f", "at": "2026-12-26T05:16:53Z"}
-{"item": "rip", "who": "frr", "cpu": 0.2034, "seconds": null, "mb": 40.6, "peak_mb": 35.9, "kernel": 10000, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-26T05:18:12Z"}
-{"item": "rip", "who": "rust", "cpu": 0.0962, "seconds": null, "mb": 26.9, "peak_mb": 17.9, "kernel": 10000, "version": "056957f", "at": "2026-12-26T05:19:31Z"}
-{"item": "bfd", "who": "frr", "cpu": 1.2968, "seconds": null, "mb": 29.4, "peak_mb": 24.9, "kernel": 0, "up": 300, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-26T05:20:14Z"}
-{"item": "bfd", "who": "rust", "cpu": 0.6297, "seconds": null, "mb": 22.9, "peak_mb": 14.4, "kernel": 0, "up": 300, "version": "056957f", "at": "2026-12-26T05:20:55Z"}
-{"item": "idle", "who": "frr", "cpu": 0.0837, "seconds": null, "mb": 46.5, "peak_mb": 39.0, "kernel": 0, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-26T05:22:56Z"}
-{"item": "idle", "who": "rust", "cpu": 0.0809, "seconds": null, "mb": 38.6, "peak_mb": 26.6, "kernel": 0, "version": "056957f", "at": "2026-12-26T05:24:57Z"}
+{"item": "bgp-receive", "who": "frr", "cpu": 30.9491, "seconds": 14.64, "mb": 1802.9, "peak_mb": 1780.2, "kernel": 1000000, "holds": [1000000], "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-29T04:10:34Z"}
+{"item": "bgp-advertise", "who": "frr", "cpu": 2.8806, "seconds": 4.175, "mb": 1952.0, "peak_mb": 1929.3, "kernel": 1000000, "holds": [1000000], "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-29T04:10:34Z"}
+{"item": "bgp-update", "who": "frr", "cpu": 2.1233, "seconds": 0.748, "mb": 1953.6, "peak_mb": 1930.9, "kernel": 1000000, "holds": [1000000], "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-29T04:10:34Z"}
+{"item": "bgp-show", "who": "frr", "cpu": 1.2474, "seconds": 1.187, "mb": 1953.8, "peak_mb": 1939.7, "kernel": 1000000, "lines": 1400011, "bytes": 126672228, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-29T04:10:34Z"}
+{"item": "bgp-loss", "who": "frr", "cpu": 20.0643, "seconds": 12.953, "mb": 1876.7, "peak_mb": 1931.0, "kernel": 400000, "holds": [400000], "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-29T04:10:34Z"}
+{"item": "bgp-withdraw", "who": "frr", "cpu": 10.7466, "seconds": 6.798, "mb": 1573.5, "peak_mb": 1870.1, "kernel": 0, "holds": [0], "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-29T04:10:34Z"}
+{"item": "bgp-receive", "who": "rust", "cpu": 2.6307, "seconds": 2.167, "mb": 185.9, "peak_mb": 224.4, "kernel": 1000000, "holds": [160373, 959454, 959950, 960006, 960217], "version": "c50f84c", "at": "2026-12-29T04:11:20Z"}
+{"item": "bgp-advertise", "who": "rust", "cpu": 0.2089, "seconds": 0.431, "mb": 188.4, "peak_mb": 223.1, "kernel": 1000000, "holds": [160373, 959454, 959950, 960006, 960217, 1000000], "version": "c50f84c", "at": "2026-12-29T04:11:20Z"}
+{"item": "bgp-update", "who": "rust", "cpu": 0.211, "seconds": 0.173, "mb": 185.2, "peak_mb": 174.1, "kernel": 1000000, "holds": [168647, 951943, 959454, 959950, 960006, 1000000], "version": "c50f84c", "at": "2026-12-29T04:11:20Z"}
+{"item": "bgp-show", "who": "rust", "cpu": 0.4869, "seconds": 0.361, "mb": 184.7, "peak_mb": 181.4, "kernel": 1000000, "lines": 1400011, "bytes": 126672228, "version": "c50f84c", "at": "2026-12-29T04:11:20Z"}
+{"item": "bgp-loss", "who": "rust", "cpu": 1.9153, "seconds": 1.343, "mb": 150.7, "peak_mb": 224.0, "kernel": 400000, "holds": [300000, 400000], "version": "c50f84c", "at": "2026-12-29T04:11:20Z"}
+{"item": "bgp-withdraw", "who": "rust", "cpu": 1.014, "seconds": 0.98, "mb": 125.6, "peak_mb": 161.4, "kernel": 0, "holds": [0], "version": "c50f84c", "at": "2026-12-29T04:11:20Z"}
+{"item": "bgp-peers", "who": "frr", "cpu": 5.2635, "seconds": 4.881, "mb": 236.4, "peak_mb": 235.4, "kernel": 100000, "holds": [100000], "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-29T04:11:40Z"}
+{"item": "bgp-peers", "who": "rust", "cpu": 0.3803, "seconds": 0.547, "mb": 63.2, "peak_mb": 48.1, "kernel": 100000, "holds": [99000], "version": "c50f84c", "at": "2026-12-29T04:11:54Z"}
+{"item": "bgp-policy", "who": "frr", "cpu": 4.3307, "seconds": 2.808, "mb": 435.6, "peak_mb": 428.9, "kernel": 100000, "holds": [100000], "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-29T04:12:12Z"}
+{"item": "bgp-policy", "who": "rust", "cpu": 0.5967, "seconds": 0.475, "mb": 97.8, "peak_mb": 82.9, "kernel": 100000, "holds": [63850, 72608, 79168, 84374], "version": "c50f84c", "at": "2026-12-29T04:12:28Z"}
+{"item": "failover", "who": "frr", "cpu": 24.9289, "seconds": 16.589, "mb": 1634.3, "peak_mb": 1627.6, "kernel": 1000001, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-29T04:13:11Z"}
+{"item": "failover", "who": "rust", "cpu": 1.0799, "seconds": 1.18, "mb": 147.6, "peak_mb": 138.3, "kernel": 1000001, "version": "c50f84c", "at": "2026-12-29T04:13:27Z"}
+{"item": "startup", "who": "frr", "cpu": 22.8359, "seconds": 11.12, "mb": 677.5, "peak_mb": 729.2, "kernel": 20000, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-29T04:13:48Z"}
+{"item": "startup", "who": "rust", "cpu": 2.7277, "seconds": 2.306, "mb": 63.6, "peak_mb": 66.0, "kernel": 20000, "version": "c50f84c", "at": "2026-12-29T04:13:55Z"}
+{"item": "kernel-learn", "who": "frr", "cpu": 2.1793, "seconds": 1.826, "mb": 150.8, "peak_mb": 144.4, "kernel": 200000, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-29T04:14:04Z"}
+{"item": "kernel-learn", "who": "rust", "cpu": 0.2519, "seconds": 1.041, "mb": 37.1, "peak_mb": 20.9, "kernel": 200000, "version": "c50f84c", "at": "2026-12-29T04:14:12Z"}
+{"item": "ospf-sync", "who": "frr", "cpu": 0.608, "seconds": 7.382, "mb": 79.8, "peak_mb": 77.1, "kernel": 27404, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-29T04:15:25Z"}
+{"item": "ospf-change", "who": "frr", "cpu": 1.4727, "seconds": null, "mb": 95.5, "peak_mb": 92.8, "kernel": 27404, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-29T04:15:25Z"}
+{"item": "ospf-sync", "who": "rust", "cpu": 0.0984, "seconds": 5.199, "mb": 38.2, "peak_mb": 22.9, "kernel": 27404, "version": "c50f84c", "at": "2026-12-29T04:16:36Z"}
+{"item": "ospf-change", "who": "rust", "cpu": 0.5584, "seconds": null, "mb": 40.0, "peak_mb": 27.6, "kernel": 27404, "version": "c50f84c", "at": "2026-12-29T04:16:36Z"}
+{"item": "isis-sync", "who": "frr", "cpu": 0.902, "seconds": 27.254, "mb": 585.2, "peak_mb": 585.1, "kernel": 27404, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-29T04:18:30Z"}
+{"item": "isis-change", "who": "frr", "cpu": 4.4836, "seconds": null, "mb": 585.2, "peak_mb": 592.1, "kernel": 27404, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-29T04:18:30Z"}
+{"item": "isis-sync", "who": "rust", "cpu": 0.0788, "seconds": 22.117, "mb": 50.5, "peak_mb": 36.9, "kernel": 27404, "version": "c50f84c", "at": "2026-12-29T04:20:18Z"}
+{"item": "isis-change", "who": "rust", "cpu": 1.6621, "seconds": null, "mb": 53.6, "peak_mb": 54.4, "kernel": 27404, "version": "c50f84c", "at": "2026-12-29T04:20:18Z"}
+{"item": "rip", "who": "frr", "cpu": 0.1518, "seconds": null, "mb": 40.2, "peak_mb": 35.6, "kernel": 10000, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-29T04:21:37Z"}
+{"item": "rip", "who": "rust", "cpu": 0.0704, "seconds": null, "mb": 24.1, "peak_mb": 18.1, "kernel": 10000, "version": "c50f84c", "at": "2026-12-29T04:22:56Z"}
+{"item": "bfd", "who": "frr", "cpu": 0.6045, "seconds": null, "mb": 28.5, "peak_mb": 24.2, "kernel": 0, "up": 300, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-29T04:23:39Z"}
+{"item": "bfd", "who": "rust", "cpu": 0.355, "seconds": null, "mb": 20.4, "peak_mb": 14.3, "kernel": 0, "up": 300, "version": "c50f84c", "at": "2026-12-29T04:24:21Z"}
+{"item": "idle", "who": "frr", "cpu": 0.0594, "seconds": null, "mb": 45.6, "peak_mb": 38.4, "kernel": 0, "version": "10.7.1-0~ubuntu24.04.1", "at": "2026-12-29T04:26:22Z"}
+{"item": "idle", "who": "rust", "cpu": 0.0578, "seconds": null, "mb": 36.3, "peak_mb": 26.6, "kernel": 0, "version": "c50f84c", "at": "2026-12-29T04:28:22Z"}

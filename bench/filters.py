@@ -2,6 +2,7 @@
 """What filters cost: frr-rust against the packages of FRR.
 
     filters.py [--runs N] [--out FILE] [frr] [rust] [WORKLOAD] ...
+    filters.py --table FILE    the results, as in README.md
 
 Four neighbours announce 100,000 routes each, as in compare.py, which has the requirements and
 says what is measured. The workloads differ only in what the routes have to get through. In
@@ -145,12 +146,26 @@ def run(name, who):
     f.stop()
 
 
+def table(file):
+    rows = {}
+    for r in map(json.loads, open(file)):
+        rows.setdefault(r["item"], {}).setdefault(r["who"], []).append(r)
+    mid = lambda r: sorted(x["cpu"] for x in r)[len(r) // 2]
+    print("| Workload | FRR 10.7.1 | frr-rust | frr-rust / FRR |\n|---|---|---|---|")
+    for name, r in rows.items():
+        frr, rust = mid(r["frr"]), mid(r["rust"])
+        print(f"| `{name}` | {frr:.2f} | {rust:.2f} | {rust / frr:.0%} |")
+
+
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("--runs", type=int, default=1)
     a.add_argument("--out")
+    a.add_argument("--table", metavar="FILE")
     a.add_argument("what", nargs="*")
     a = a.parse_args()
+    if a.table:
+        return table(a.table)
     who = [w for w in a.what if w in ("frr", "rust")] or ["frr", "rust"]
     names = [w for w in a.what if w not in ("frr", "rust")] or list(WORKLOADS)
     os.makedirs(compare.RUN, exist_ok=True)

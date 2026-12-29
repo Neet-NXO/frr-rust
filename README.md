@@ -17,11 +17,11 @@ Development is continuing. Requests for new functions can be submitted as [issue
 ## Features
 
 - An existing `frr.conf` can be used without conversion, and `vtysh` is operated in the same way as that of FRR. A small number of statements are [not supported](docs/frr-differences.md#尚未实现) (in Chinese). These are rejected with an error message, and the installation script reports them before it changes the system. Some [defaults](#differences-in-behavior) differ from those of FRR.
-- In a test with 1.4 million BGP paths, including the installation of the routes in the kernel, frr-rust converged in 2.5 seconds and used 3.2 seconds of CPU time and 184 MB of memory. FRR required 15.4 seconds, 33.9 seconds of CPU time and 1750 MB. In the 18 workloads measured, frr-rust used between 5% and 100% of the CPU time of FRR, with equal CPU time only when idle, and between 8% and 85% of the memory. See [Performance](#performance).
+- In a test with 1.4 million BGP paths, including the installation of the routes in the kernel, frr-rust converged in 2.2 seconds and used 2.6 seconds of CPU time and 186 MB of memory. FRR required 14.6 seconds, 30.9 seconds of CPU time and 1803 MB. In the 18 workloads measured, frr-rust used between 4% and 97% of the CPU time of FRR, with approximately equal CPU time only when idle, and between 8% and 80% of the memory. The time for processing prefix lists and route maps depends very little on their length. See [Performance](#performance).
 - Configuration changes to all protocols can be applied as transactions. `configure transaction` collects the changes, `show | compare` displays the differences, `commit check` validates the changes, and `commit` applies them together. `commit confirmed` reverts them automatically unless they are confirmed, and `rollback configuration N` returns to one of the last 20 versions. See [Reviewing and validating changes](#reviewing-and-validating-changes).
 - A number of defects of FRR 10.7.1 are corrected. For example, EIGRP withdraws routes that a neighbor reports as unreachable; IS-IS with remote LFA uses the backup path after a link failure, whereas `isisd` terminates; SHA1 authentication of BFD conforms to RFC 5880; and `addpath-tx-best-selected N` sends N paths instead of N+1. See [Differences in behavior](#differences-in-behavior) and the [complete list](docs/frr-differences.md#修复的-frr-问题) (in Chinese).
 - Each protocol runs in its own process. If a protocol process fails, the main process restarts it and restores its configuration while its routes remain in the kernel.
-- Packets are parsed entirely in safe Rust. Within this repository, `unsafe` code is confined to [`crates/sys`](crates/sys), and the compiler rejects it in all other crates.
+- Packets are parsed entirely in safe Rust. Within this repository, `unsafe` code is confined to [`crates/sys`](crates/sys), and the compiler rejects it in all other crates. The protocol processes keep only the four Linux capabilities required for using the network and opening files.
 - Interfaces, addresses and VRFs are created and managed from the configuration and synchronized with the kernel in both directions.
 - MLAG is built in and does not require an external MLAG daemon such as `clagd`.
 
@@ -53,9 +53,9 @@ The extent of support differs between protocols. Refer to the README of the resp
 
 ### Version numbers
 
-A release has the version number of the FRR release that it is based on. Revisions based on the same version of FRR add a number after a hyphen. frr-rust 10.7.1-2 and 10.7.1-3 both correspond to FRR 10.7.1 in their functions and configuration syntax.
+A release has the version number of the FRR release that it is based on. Revisions based on the same version of FRR add a number after a hyphen. frr-rust 10.7.1-3 and 10.7.1-4 both correspond to FRR 10.7.1 in their functions and configuration syntax.
 
-The number does not denote a release of the FRRouting project. The packages are named `frr-rust`, and `show version` displays both numbers: `frr-rust 10.7.1-3 (feature reference: FRR 10.7.1)`.
+The number does not denote a release of the FRRouting project. The packages are named `frr-rust`, and `show version` displays both numbers: `frr-rust 10.7.1-4 (feature reference: FRR 10.7.1)`.
 
 ### Prebuilt packages
 
@@ -74,7 +74,7 @@ curl -fsSL https://raw.githubusercontent.com/Router46/frr-rust/main/install.sh |
 | Alpine Linux | `apk add --allow-untrusted FILE.apk`, then `addgroup USER frrvty` for each user of `vtysh` |
 | Other distributions with systemd or OpenRC | The `install.sh` in the `.tar.gz` archive |
 
-The packages are available for x86_64 and 64-bit ARM. They are not signed. The `install.sh` in the `.tar.gz` archive is a separate script, which installs or upgrades the program and accepts only the option `--remove`. The `install.sh` of the repository requires systemd and accepts the following options, for example `curl ... | sudo sh -s -- --check`:
+The packages are available for x86_64 and 64-bit ARM. They do not carry a package signature. Beginning with 10.7.1-4, GitHub attests the commit and the workflow from which each package was built; `gh attestation verify FILE --repo Router46/frr-rust` verifies this statement. The `install.sh` in the `.tar.gz` archive is a separate script, which installs or upgrades the program and accepts only the option `--remove`. The `install.sh` of the repository requires systemd and accepts the following options, for example `curl ... | sudo sh -s -- --check`:
 
 | Option | Function |
 |---|---|
@@ -487,7 +487,7 @@ The comparison refers to FRR 10.7.1 on Linux. It is based on the source code and
 | Data planes other than the Linux kernel, such as DPDK, and distributed BFD | No | Yes |
 | FPM | Netlink format | Netlink and Protocol Buffers formats |
 | Operating systems | Linux | Linux, FreeBSD, NetBSD, OpenBSD |
-| Prebuilt packages | Yes, not signed | Yes |
+| Prebuilt packages | Yes, with a build attestation, without a package signature | Yes |
 | Use in production | Tested to a limited extent, see [Production testing](#production-testing) | Established |
 
 All statements that the daemons of FRR 10.7.1 write to `frr.conf` are accepted, except for a small number listed in [Not implemented](docs/frr-differences.md#尚未实现) (in Chinese); these are rejected with an error message. Statements without an equivalent in frr-rust are kept but have no effect. Most of them tune internal mechanisms of FRR, such as `zebra work-queue`; others are static pseudowires, additional log targets (`log extended`) and `no link-detect`. `frr -C` reports most of these statements and states the reason. Because ZAPI is not supported, FRR daemons cannot be used together with frr-rust on the same system.
@@ -578,7 +578,7 @@ The existing configuration of FRR was used. The defaults and meanings listed und
 
 ## Performance
 
-The comparison refers to the official package of FRR 10.7.1 for Ubuntu 24.04 and to frr-rust at commit `a1a07c9`. Both ran on 26 December 2026 on the same virtual machine (4 cores of an Intel Xeon at 2.1 GHz, 15 GB of memory, Linux 6.18) with the same configuration, neighbors and routes. All processes of the router are included, and routes are installed in the kernel. The commit contains the performance improvements of release 10.7.1-1.
+The comparison refers to the official package of FRR 10.7.1 for Ubuntu 24.04 and to frr-rust at commit `c50f84c`. Both ran on 29 December 2026 on the same virtual machine (4 cores of an Intel Xeon at 2.1 GHz, 15 GB of memory, Linux 6.18) with the same configuration, neighbors and routes. All processes of the router are included, and routes are installed in the kernel. The commit contains the code of release 10.7.1-4.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/performance.en-dark.svg">
@@ -598,28 +598,49 @@ The table contains the values in the form FRR / frr-rust. Every workload was run
 
 | Workload | CPU time (s) | Completion time (s) | Memory (MB) |
 |---|---|---|---|
-| BGP: receive 1.4 million paths from 5 neighbors | 33.88 / 3.24 | 15.36 / 2.50 | 1750 / 184 |
-| BGP: advertise 1 million routes to a new neighbor | 3.56 / 0.25 | 4.80 / 0.52 | 1904 / 185 |
-| BGP: 100,000 routes change | 2.54 / 0.21 | 0.91 / 0.17 | 1905 / 183 |
-| BGP: receive 400,000 paths through filters | 5.45 / 0.82 | 3.51 / 0.67 | 422 / 97 |
-| BGP: 100 neighbors with 1,000 routes each | 6.66 / 0.43 | 5.58 / 0.58 | 260 / 66 |
-| Show the BGP table with 1 million routes | 1.44 / 0.49 | 1.34 / 0.35 | 1906 / 183 |
-| BGP: loss of a neighbor with 1 million routes | 22.61 / 1.80 | 14.45 / 1.36 | 1878 / 150 |
-| BGP: withdraw 400,000 routes | 12.16 / 1.18 | 7.66 / 1.31 | 1412 / 132 |
-| 1 million routes change their next hop | 27.09 / 1.33 | 17.84 / 1.50 | 1635 / 144 |
-| Learn 200,000 routes from the kernel | 2.50 / 0.34 | 2.08 / 1.25 | 150 / 38 |
-| Start with a configuration of 40,000 lines | 26.80 / 3.63 | 13.55 / 3.09 | 649 / 66 |
-| OSPFv2: synchronize with 2,500 routers | 0.68 / 0.12 | 7.41 / 5.25 | 80 / 42 |
-| OSPFv2: 20 link changes | 2.08 / 0.74 | – | 96 / 43 |
-| IS-IS: synchronize with 2,500 routers | 1.09 / 0.10 | 27.35 / 23.14 | 595 / 54 |
-| IS-IS: 20 link changes | 11.27 / 1.85 | – | 595 / 57 |
-| RIP: 10,000 routes, 75 s | 0.20 / 0.10 | – | 41 / 27 |
-| BFD: 300 sessions at 300 ms, 30 s | 1.30 / 0.63 | – | 29 / 23 |
-| Idle for 60 s | 0.08 / 0.08 | – | 46 / 39 |
+| BGP: receive 1.4 million paths from 5 neighbors | 30.95 / 2.63 | 14.64 / 2.17 | 1803 / 186 |
+| BGP: advertise 1 million routes to a new neighbor | 2.88 / 0.21 | 4.17 / 0.43 | 1952 / 188 |
+| BGP: 100,000 routes change | 2.12 / 0.21 | 0.75 / 0.17 | 1954 / 185 |
+| BGP: receive 400,000 paths through filters | 4.33 / 0.60 | 2.81 / 0.47 | 436 / 98 |
+| BGP: 100 neighbors with 1,000 routes each | 5.26 / 0.38 | 4.88 / 0.55 | 236 / 63 |
+| Show the BGP table with 1 million routes | 1.25 / 0.49 | 1.19 / 0.36 | 1954 / 185 |
+| BGP: loss of a neighbor with 1 million routes | 20.06 / 1.92 | 12.95 / 1.34 | 1877 / 151 |
+| BGP: withdraw 400,000 routes | 10.75 / 1.01 | 6.80 / 0.98 | 1574 / 126 |
+| 1 million routes change their next hop | 24.93 / 1.08 | 16.59 / 1.18 | 1634 / 148 |
+| Learn 200,000 routes from the kernel | 2.18 / 0.25 | 1.83 / 1.04 | 151 / 37 |
+| Start with a configuration of 40,000 lines | 22.84 / 2.73 | 11.12 / 2.31 | 678 / 64 |
+| OSPFv2: synchronize with 2,500 routers | 0.61 / 0.10 | 7.38 / 5.20 | 80 / 38 |
+| OSPFv2: 20 link changes | 1.47 / 0.56 | – | 96 / 40 |
+| IS-IS: synchronize with 2,500 routers | 0.90 / 0.08 | 27.25 / 22.12 | 585 / 50 |
+| IS-IS: 20 link changes | 4.48 / 1.66 | – | 585 / 54 |
+| RIP: 10,000 routes, 75 s | 0.15 / 0.07 | – | 40 / 24 |
+| BFD: 300 sessions at 300 ms, 30 s | 0.60 / 0.35 | – | 28 / 20 |
+| Idle for 60 s | 0.06 / 0.06 | – | 46 / 36 |
 
 - Completion time is not stated where protocol timers or the test determine the duration. For OSPF and IS-IS, most of the completion time is that of the neighbor, which runs FRR in both cases. For RIP, BFD and idle operation, the neighbor runs frr-rust in both cases.
 - The kernel of the test system does not support IPv6, MPLS, VRFs and multicast routing. OSPFv3, LDP, EVPN and PIM are therefore not included.
 - The routes are generated, and the distribution of attributes in an actual Internet routing table may differ.
+
+### BGP filters
+
+In these workloads, four neighbors announce the same 100,000 prefixes, and every route passes through the inbound filter shown. In the last two rows, 100,000 routes pass through the outbound filter of one neighbor. The table contains the CPU time of all processes in seconds; the difference from the row without a filter is the cost of the filter.
+
+| Filter | FRR 10.7.1 | frr-rust |
+|---|---|---|
+| None | 3.31 | 0.33 |
+| Prefix list with 100 entries | 3.35 | 0.38 |
+| Prefix list with 10,000 entries | 3.41 | 0.39 |
+| Route map with 10 entries, each with a prefix list | 3.66 | 0.43 |
+| Route map with 100 entries, each with a prefix list | 3.88 | 0.50 |
+| Route map with 1,000 entries, each with a prefix list | 3.97 | 0.48 |
+| AS path list with 100 regular expressions | 27.92 | 0.37 |
+| Community list with 1,000 entries | 6.11 | 0.36 |
+| Route map with 100 entries, each with a community list | 4.48 | 0.37 |
+| Typical filter of a provider: prefixes, AS paths and communities | 5.14 | 0.66 |
+| None, outbound | 0.27 | 0.03 |
+| Route map with 100 entries, outbound | 0.36 | 0.06 |
+
+frr-rust determines from the prefix and the communities of a route which entries can match and evaluates only these. The regular expressions of a list are evaluated together. The time therefore depends very little on the length of a prefix list or route map.
 
 ### Earlier measurements
 
