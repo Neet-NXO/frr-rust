@@ -220,9 +220,18 @@ impl ConfigLine {
 pub struct Cursor {
     path: Vec<(Section, Arc<str>)>,
     shared: Option<Arc<[(Section, Arc<str>)]>>,
+    /// How far the statements that opened the sections are indented, if that counts.
+    indents: Option<Vec<usize>>,
 }
 
 impl Cursor {
+    /// For what a module has written. What people write need not be indented; there it is, so
+    /// a section also ends before a statement that is no deeper than the one that opened it.
+    /// Older versions wrote no `exit` for some sections with nothing in them.
+    pub fn written() -> Cursor {
+        Cursor { indents: Some(vec![]), ..Default::default() }
+    }
+
     pub fn section(&self) -> Section {
         self.path.last().map_or(Section::Top, |p| p.0)
     }
@@ -264,6 +273,12 @@ impl Cursor {
             }
             _ => {}
         }
+        let indent = line.len() - line.trim_start().len();
+        if let Some(i) = &self.indents {
+            let d = i.iter().take(self.path.len()).position(|i| *i >= indent);
+            d.into_iter().for_each(|d| self.truncate(d));
+        }
+        let depth = self.path.len();
         let line = w.join(" ");
         // The innermost section that knows the statement as an opening.
         let mut open = None;
@@ -284,6 +299,10 @@ impl Cursor {
         if let Some((_, s)) = open {
             self.path.push((s, line.as_str().into()));
             self.shared = None;
+            if let Some(i) = &mut self.indents {
+                i.truncate(self.path.len() - 1);
+                i.push(indent);
+            }
         }
         Some(ConfigLine { path, line })
     }
@@ -304,6 +323,38 @@ mod tests {
             .iter()
             .map(|l| l.path.iter().map(|p| &*p.1).chain([l.line.as_str()]).collect::<Vec<_>>().join(" > "))
             .collect()
+    }
+
+    /// As BGP wrote it up to 10.7.1-3.
+    #[test]
+    fn without_exit() {
+        let t = "\
+router bgp 65000
+ bmp targets A
+  bmp monitor ipv4 unicast loc-rib
+ neighbor 10.0.0.1 remote-as 1
+ address-family l2vpn evpn
+  vni 100
+  exit-vni
+  advertise-all-vni
+ exit-address-family
+exit
+!
+route-map IN permit 10
+bgp as-path access-list 10000 seq 5 permit _65001_
+route-map IN permit 20
+ match as-path 10000
+exit
+!
+bgp as-path access-list 10001 seq 5 permit _65002_
+";
+        let read = |mut c: Cursor| t.lines().filter_map(|l| c.feed(l)).map(|l| (l.path.len(), l.line)).collect::<Vec<_>>();
+        let of = |v: &[(usize, String)], w: &str| v.iter().filter(|l| l.1.starts_with(w)).map(|l| l.0).collect::<Vec<_>>();
+        let v = read(Cursor::written());
+        assert_eq!((of(&v, "neighbor"), of(&v, "advertise"), of(&v, "bgp as-path"), of(&v, "match")), (vec![1], vec![2], vec![0, 0], vec![1]));
+        // In a file only `exit` ends a section, or the next one.
+        let v = read(Cursor::default());
+        assert_eq!((of(&v, "neighbor"), of(&v, "bgp as-path")), (vec![2], vec![1, 0]));
     }
 
     #[test]

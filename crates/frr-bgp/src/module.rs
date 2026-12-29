@@ -153,9 +153,36 @@ fn problem(e: String, l: &ConfigLine) -> CmdError {
     CmdError::Failed(e.strip_prefix(&format!("'{}': ", l.line)).unwrap_or(&e).to_string())
 }
 
+/// Apply the statements that work, whatever their order.
+fn apply(t: &mut Tree, lines: &[(usize, &ConfigLine)], out: &mut [Result<(), CmdError>]) {
+    judge(t, lines, out);
+    // Halving also separates a statement from what it needs and comes only later, as one in
+    // an address family from the neighbour that it is for.
+    let mut left = usize::MAX;
+    loop {
+        let failed = |(n, (i, l)): (usize, &(usize, &ConfigLine))| matches!(out[*i], Err(CmdError::Failed(_))) && !lines[n + 1..].iter().any(|x| takes_back(x.1, l));
+        let again: Vec<_> = lines.iter().enumerate().filter(|l| failed(*l)).map(|l| *l.1).collect();
+        if again.is_empty() || again.len() >= left {
+            return;
+        }
+        left = again.len();
+        again.iter().for_each(|l| out[l.0] = Ok(()));
+        judge(t, &again, out);
+    }
+}
+
+/// Does `no` remove what this statement sets, or the section that it is in?
+fn takes_back(no: &ConfigLine, l: &ConfigLine) -> bool {
+    let Some(what) = no.line.strip_prefix("no ") else { return false };
+    let n = no.path.len();
+    let same = l.path.len() >= n && l.path.iter().zip(no.path.iter()).all(|(a, b)| a.1 == b.1);
+    let word = |s: &str| s.strip_prefix(what).is_some_and(|r| r.is_empty() || r.starts_with(' '));
+    same && word(l.path.get(n).map_or(&l.line, |s| &s.1))
+}
+
 /// Apply the statements that work, all at once if possible. Otherwise the ones
 /// that do not are found by halving.
-fn apply(t: &mut Tree, lines: &[(usize, &ConfigLine)], out: &mut [Result<(), CmdError>]) {
+fn judge(t: &mut Tree, lines: &[(usize, &ConfigLine)], out: &mut [Result<(), CmdError>]) {
     let mut new = t.clone();
     let mut bad = None;
     let mut good = Vec::with_capacity(lines.len());
@@ -167,7 +194,7 @@ fn apply(t: &mut Tree, lines: &[(usize, &ConfigLine)], out: &mut [Result<(), Cmd
     }
     if good.len() < lines.len() {
         // These do not matter to the rest.
-        return if good.is_empty() { () } else { apply(t, &good, out) };
+        return if good.is_empty() { () } else { judge(t, &good, out) };
     }
     if bad.is_none() {
         let gone = new.settle();
@@ -189,8 +216,8 @@ fn apply(t: &mut Tree, lines: &[(usize, &ConfigLine)], out: &mut [Result<(), Cmd
         return;
     }
     let (a, b) = lines.split_at(lines.len() / 2);
-    apply(t, a, out);
-    apply(t, b, out);
+    judge(t, a, out);
+    judge(t, b, out);
 }
 
 /// Why does `no X` remove nothing: is X not set, or not a statement at all?

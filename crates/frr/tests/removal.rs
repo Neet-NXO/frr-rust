@@ -329,3 +329,38 @@ fn a_configuration_of_frr() {
     assert!(r.errors.is_empty(), "{:?}", r.errors);
     assert_eq!(again.0.running().render(), t.0.running().render());
 }
+
+/// What the process of a module writes is given to the next one, line by line: nothing may
+/// seem to be in a section that has ended, also if there is nothing in that section.
+#[test]
+fn a_module_reads_what_it_has_written() {
+    let files = [CONFIG, include_str!("from_frr.conf"), include_str!("../../northbound/tests/sample.conf")].map(|f| tree::numbered(f).0);
+    // Sections with nothing in them, down to some depth, and all else after them, since new
+    // statements are added at the end.
+    let hollow = |f: &[ConfigLine], depth: usize| {
+        let opens = |l: &ConfigLine| f.iter().any(|x| x.path.len() > l.path.len() && x.path[..l.path.len()] == *l.path && *x.path[l.path.len()].1 == *l.line);
+        let (a, b): (Vec<_>, Vec<_>) = f.iter().filter(|l| l.path.len() <= depth).cloned().partition(opens);
+        [a, b].concat()
+    };
+    for (n, f) in files.iter().flat_map(|f| [f.clone(), hollow(f, 0), hollow(f, 1), hollow(f, 2)]).enumerate() {
+        let t = Test::new(&format!("written-{n}"));
+        t.0.configure(&f);
+        let (mut all, mut lines) = (Tree::default(), vec![]);
+        for (m, text) in t.0.parts() {
+            let strictly = tree::written(&text);
+            for (a, b) in strictly.iter().zip(&tree::numbered(&text).0) {
+                assert_eq!(show(a), show(b), "{n} {m}: a section does not end\n{text}");
+                let mut lifted = a.clone();
+                t.0.lift(&mut lifted);
+                assert_eq!(show(a), show(&lifted), "{n} {m}\n{text}");
+            }
+            all.merge(&text);
+            lines.extend(strictly);
+        }
+        assert_eq!(all.render(), t.0.running().render(), "{n}");
+        // The modules accept it.
+        let again = Test::new(&format!("written-{n}-again"));
+        let r = again.0.configure(&lines).errors;
+        assert!(r.is_empty(), "{n}: {:?}", r.iter().map(|(i, e)| format!("{}: {e}", show(&lines[*i]))).collect::<Vec<_>>());
+    }
+}

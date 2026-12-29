@@ -63,6 +63,28 @@ fn members_come_before_their_as() {
     }
 }
 
+/// Neighbours that are added later on stand after the address families that name them. What is
+/// for others must not separate them, and `no` stays the last word.
+#[test]
+fn address_families_come_before_their_neighbours() {
+    for n in 1..=9 {
+        let i = start();
+        let family: String = (1..=n).map(|n| format!("  neighbor 192.0.2.{n} activate\n  neighbor 192.0.2.{n} route-map OUT out\n")).collect();
+        let each: String = (1..=n).map(|n| format!(" neighbor 192.0.2.{n} remote-as {}\n neighbor 192.0.2.{n} description {n}\n", 65010 + n)).collect();
+        let bgp = format!("router bgp 65000\n address-family ipv6 unicast\n{family} exit-address-family\n{each}");
+        let r = configure(&i, &format!("{bgp}exit\nroute-map SRC permit 10\n set src 192.0.2.9\nexit\n"));
+        let wrong: Vec<_> = r.iter().filter(|r| matches!(r, Err(CmdError::Failed(e)) if !e.contains("RIB"))).collect();
+        assert!(wrong.is_empty(), "{n}: {wrong:?}");
+        assert!(i.running_config().starts_with(&bgp), "{n}: {}", i.running_config());
+        // One that is gone in the end does not come back, nor is it an error that another is
+        // not there.
+        let r = configure(&i, "router bgp 65000\n address-family ipv4 unicast\n  neighbor 198.51.100.7 route-map OUT out\n  neighbor 198.51.100.8 route-map OUT out\n exit-address-family\n neighbor 198.51.100.7 remote-as 65077\n no neighbor 198.51.100.7\nexit\nroute-map SRC permit 10\n set src 192.0.2.10\n");
+        assert!(matches!(&r[3], Err(CmdError::Failed(e)) if e.contains("remote-as is missing")), "{r:?}");
+        assert!(!i.running_config().contains("198.51.100"), "{}", i.running_config());
+        i.stop(Stop::Shutdown);
+    }
+}
+
 #[test]
 fn without_a_rib_the_reason_is_given() {
     let i = start();
