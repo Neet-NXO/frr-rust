@@ -1,6 +1,7 @@
 //! What the main process and the others have in common: signals, exit codes, and what a
 //! process learns when it starts.
 
+use module_api::warn;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
@@ -94,6 +95,25 @@ pub fn end_with_parent(s: rustix::process::Signal) -> bool {
     let Some(p) = std::env::var(PARENT).ok().and_then(|p| p.parse().ok()) else { return true };
     let _ = rustix::process::set_parent_process_death_signal(Some(s));
     rustix::process::getppid().map(|p| p.as_raw_nonzero().get()) == Some(p)
+}
+
+/// Give up for good, and for programs that this process starts, what the superuser may do
+/// besides what routing protocols need: use the network, and open files of others. To be
+/// called before threads start.
+pub fn only_the_network() {
+    use rustix::thread::{capabilities, remove_capability_from_bounding_set as never, set_capabilities, CapabilitySet as Set};
+    let keep = Set::NET_ADMIN | Set::NET_RAW | Set::NET_BIND_SERVICE | Set::DAC_OVERRIDE;
+    let Ok(mut have) = capabilities(None) else { return };
+    // One that the kernel does not know is refused, and it is not there then.
+    for c in (0..u64::BITS).map(|n| Set::from_bits_retain(1 << n)).filter(|c| !keep.contains(*c)) {
+        let _ = never(c);
+    }
+    have.permitted &= keep;
+    have.effective &= keep;
+    have.inheritable = Set::empty();
+    if let Err(e) = set_capabilities(None, have) {
+        warn!("the rights of this process stay as they are: {e}");
+    }
 }
 
 /// Which process the kernel ends first if memory runs out: a protocol rather than the main

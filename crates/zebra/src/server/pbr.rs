@@ -67,6 +67,8 @@ pub(super) struct Pbr {
     /// For rules that need a filter, by map and sequence number.
     pub sequence_marks: BTreeMap<(String, u32), u32>,
     logged: bool,
+    #[serde(skip)]
+    no_marks: bool,
     next_mark: u32,
     /// Somebody touched the rules.
     pub check: bool,
@@ -110,14 +112,22 @@ impl Server {
         }
     }
 
-    /// One that was not in use lately either: a filter that is about to be replaced may
-    /// still set it.
-    fn free_mark(&mut self) -> u32 {
+    /// `n` of them, or as many as there are. They were not in use lately either: a filter that
+    /// is about to be replaced may still set them.
+    fn free_marks(&mut self, n: usize) -> Vec<u32> {
+        if n == 0 {
+            return vec![];
+        }
         let used: HashSet<u32> = self.pbr.marks.values().chain(self.pbr.sequence_marks.values()).chain(self.rules.old_marks()).copied().collect();
         let next = self.pbr.next_mark.clamp(FIRST_MARK, LAST_MARK);
-        let m = (next..=LAST_MARK).chain(FIRST_MARK..next).find(|m| !used.contains(m)).expect("a free mark");
-        self.pbr.next_mark = m + 1;
-        m
+        let free: Vec<u32> = (next..=LAST_MARK).chain(FIRST_MARK..next).filter(|m| !used.contains(m)).take(n).collect();
+        if let Some(m) = free.last() {
+            self.pbr.next_mark = m + 1;
+        }
+        if free.len() < n && !std::mem::replace(&mut self.pbr.no_marks, true) {
+            crate::log!("policy routing: there are no more than {} destinations for packets that a filter chooses; {} are left out", LAST_MARK - FIRST_MARK + 1, n - free.len());
+        }
+        free
     }
 
     /// The VRFs that stand for tables of policy routing.
@@ -149,21 +159,18 @@ impl Server {
             }
         }
         self.pbr.marks.retain(|r, _| redirects.contains(r));
-        for r in &redirects {
-            if !self.pbr.marks.contains_key(r) {
-                let m = self.free_mark();
-                self.pbr.marks.insert(*r, m);
-            }
-        }
+        let new: Vec<Redirect> = redirects.iter().filter(|r| !self.pbr.marks.contains_key(r)).copied().collect();
+        let marks = self.free_marks(new.len());
+        self.pbr.marks.extend(new.into_iter().zip(marks));
         let maps = &self.conf.pbr_maps;
         self.pbr.sequence_marks.retain(|k, _| maps.get(k).is_some_and(|m| m.needs_filter()));
         let new: Vec<(String, u32)> = maps.iter().filter(|m| m.1.needs_filter() && !self.pbr.sequence_marks.contains_key(m.0)).map(|m| m.0.clone()).collect();
-        for k in new {
-            let m = self.free_mark();
-            self.pbr.sequence_marks.insert(k, m);
-        }
+        let marks = self.free_marks(new.len());
+        self.pbr.sequence_marks.extend(new.into_iter().zip(marks));
 
-        // Tables.
+        // Tables. Those in use, and by where the search for a free one begins, where to go on.
+        let mut used: Option<HashSet<u32>> = None;
+        let mut next: BTreeMap<u32, u32> = BTreeMap::new();
         for (k, nhs) in self.wanted_tables() {
             let old = self.pbr.tables.get(&k).cloned();
             let resilient = if let Use::Group(g) = &k { self.conf.nexthop_groups.get(g).and_then(|g| g.resilient) } else { None };
@@ -173,8 +180,13 @@ impl Server {
             let range = self.conf.table_range.filter(|_| matches!(k, Use::Redirect(_)));
             let first = range.map(|r| r.0).or(self.conf.pbr_table).unwrap_or(FIRST_TABLE);
             let (vrf, table) = old.map_or_else(|| {
-                let used: HashSet<u32> = self.pbr.tables.values().map(|t| t.1).chain(self.net.links.values().filter(|l| l.is_vrf()).map(|l| l.table)).chain(self.rib.extra_tables()).chain(self.rules.old_tables()).collect();
-                let table = (first..).find(|t| !used.contains(t)).expect("a free table");
+                let used = used.get_or_insert_with(|| {
+                    self.pbr.tables.values().map(|t| t.1).chain(self.net.links.values().filter(|l| l.is_vrf()).map(|l| l.table)).chain(self.rib.extra_tables()).chain(self.rules.old_tables()).collect()
+                });
+                let next = next.entry(first).or_insert(first);
+                let table = (*next..).find(|t| !used.contains(t)).expect("a free table");
+                used.insert(table);
+                *next = table + 1;
                 if range.is_some_and(|r| table > r.1) {
                     crate::log!("ip table range: all tables are in use; continuing with {table}");
                 }

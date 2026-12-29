@@ -1092,22 +1092,22 @@ impl Engine {
             ["self-originate"] => Box::new(|_, _, p| p.peer == LOCAL && p.path_id < PID_IMPORT),
             ["prefix-list", n] | ["access-list", n] => {
                 let n = if words[0] == "access-list" { format!("acl:{n}") } else { n.to_string() };
-                let Some(l) = pol.prefix_lists.get(&(v6, n)) else { return missing(words[0], words[1]) };
+                let Some(l) = pol.prefix_list(v6, &n) else { return missing(words[0], words[1]) };
                 Box::new(move |k, _, _| k.prefix(f).is_some_and(|p| l.permits(&p)))
             }
             ["filter-list", n] => {
                 let Some(l) = pol.as_path_lists.get(n) else { return missing("AS-path access-list", n) };
-                Box::new(move |_, _, p| l.permits(&aspath::to_string(&attrs(p).as_path)))
+                Box::new(move |_, _, p| l.permits_text(&aspath::to_string(&attrs(p).as_path)))
             }
             ["community-list", n, ref e @ ..] if matches!(e, [] | ["exact-match"]) => {
                 let Some(l) = pol.comm_lists.get(n) else { return missing("community-list", n) };
                 let exact = !e.is_empty();
-                Box::new(move |_, _, p| l.permits(&attrs(p).comm, || attr::comm_string(attrs(p)), exact, false))
+                Box::new(move |_, _, p| l.permits(&attrs(p).comm, |r| r.permits_text(&attr::comm_string(attrs(p))), exact, false))
             }
             ["large-community-list", n, ref e @ ..] if matches!(e, [] | ["exact-match"]) => {
                 let Some(l) = pol.lcomm_lists.get(n) else { return missing("large-community-list", n) };
                 let exact = !e.is_empty();
-                Box::new(move |_, _, p| l.permits(&attrs(p).lcomm, || attr::lcomm_string(attrs(p)), exact, false))
+                Box::new(move |_, _, p| l.permits(&attrs(p).lcomm, |r| r.permits_text(&attr::lcomm_string(attrs(p))), exact, false))
             }
             ["alias", n] => {
                 let Some(l) = pol.aliases.get(n) else { return missing("community alias", n) };
@@ -1202,10 +1202,11 @@ impl Engine {
             let (soft_in, soft_out) = match rest {
                 [] => {
                     self.held_clear(id);
+                    let why = Notification::cease(4, "");
                     if self.peer(id).conf.dynamic {
-                        self.remove_peer(id);
+                        self.remove_peer(id, why);
                     } else {
-                        self.restart_peer(id, Notification::cease(4, ""));
+                        self.restart_peer(id, why);
                     }
                     continue;
                 }

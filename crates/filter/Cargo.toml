@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+foldhash = "0.1"
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 rib-api = { path = "../rib-api" }
 module-api = { path = "../module-api" }

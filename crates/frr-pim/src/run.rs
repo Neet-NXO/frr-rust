@@ -45,7 +45,7 @@ struct Lists {
 impl Filters for Lists {
     fn prefix_list(&self, name: &str, p: Prefix) -> Match {
         let f = self.f.borrow();
-        let Some(l) = f.prefix_lists.get(&(self.v6, name.to_string())) else { return Match::Missing };
+        let Some(l) = f.prefix_rules(self.v6, name) else { return Match::Missing };
         if l.rules().next().is_none() {
             return Match::Permit(0);
         }
@@ -57,7 +57,7 @@ impl Filters for Lists {
     fn prefix_list_rules(&self, name: &str) -> Vec<(Prefix, bool)> {
         let all = cli::all_groups(self.v6);
         let f = self.f.borrow();
-        f.prefix_lists.get(&(self.v6, name.to_string())).map_or(vec![], |l| l.rules().map(|r| (r.prefix.unwrap_or(all), r.permit)).collect())
+        f.prefix_rules(self.v6, name).map_or(vec![], |l| l.rules().map(|r| (r.prefix.unwrap_or(all), r.permit)).collect())
     }
     fn access_list(&self, name: &str, s: IpAddr, g: IpAddr) -> Option<bool> {
         self.f.borrow().access_list_sg(name, s, g)

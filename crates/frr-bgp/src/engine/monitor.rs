@@ -252,7 +252,7 @@ impl Engine {
                 let Some(t) = self.mon.targets.iter_mut().find(|t| t.run == run) else { return };
                 let ip = remote.ip().to_canonical();
                 if let Some(l) = &t.conf.acl[ip.is_ipv6() as usize] {
-                    if pol.prefix_lists.contains_key(&(ip.is_ipv6(), l.clone())) && !pol.prefix_permitted(l, &Prefix::host(ip)) {
+                    if pol.prefix_list(ip.is_ipv6(), l).is_some() && !pol.prefix_permitted(l, &Prefix::host(ip)) {
                         module_api::info!("bmp: {remote} refused by access list {}", &l[4..]);
                         return;
                     }
@@ -611,10 +611,8 @@ impl Engine {
                 let ctx = EncodeCtx { as4: true, ibgp: ibgp || a.has(attr::F_LOCAL_PREF) };
                 let raw = (!a.x().nlri.is_empty()).then(|| &a.x().nlri[..]);
                 let w = |i: &Item, o: &mut Vec<u8>| nlri::encode(f, i.key, pid(i), a.label, raw, o);
-                update::build_announce(a, f, ctx, wire::MAX_MSG, false, run, w, &mut pk);
-                if pk.data.is_empty() {
-                    update::build_announce(a, f, ctx, wire::MAX_EXT_MSG, false, run, w, &mut pk);
-                }
+                let long: Vec<&Item> = update::build_announce(a, f, ctx, wire::MAX_MSG, false, run, w, &mut pk).into_iter().map(|i| &run[i]).collect();
+                update::build_announce(a, f, ctx, wire::MAX_EXT_MSG, false, &long, |i, o| w(i, o), &mut pk);
                 (self.clock(x.time), 0)
             };
             let mut d = &pk.data[..];

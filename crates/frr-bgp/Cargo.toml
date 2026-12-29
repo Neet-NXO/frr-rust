@@ -13,7 +13,6 @@ workspace = true
 sys = { path = "../sys" }
 nix = { version = "0.32", features = ["net", "socket"] }
 triomphe = "0.1"
-zerocopy = { version = "0.8", features = ["derive"] }
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 rib-api = { path = "../rib-api" }
 bfd-api = { path = "../bfd-api" }
@@ -22,6 +21,7 @@ ted-api = { path = "../ted-api" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal", "process"] }
 socket2 = { version = "0.6", features = ["all"] }
 hashbrown = { version = "0.15", default-features = false, features = ["inline-more"] }
+filter = { path = "../filter" }
 foldhash = "0.1"
 crossbeam-channel = "0.5"
 regex = "1"

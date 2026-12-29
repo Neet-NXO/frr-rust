@@ -154,6 +154,8 @@ struct Input {
     timeout: Option<Duration>,
     /// When there was something from them last, or could be.
     since: Instant,
+    /// Nothing is read after this, however often something has come.
+    end: Option<Instant>,
 }
 
 impl Input {
@@ -188,6 +190,13 @@ impl Input {
     }
 
     fn raw(&mut self) -> io::Result<Option<u8>> {
+        if let Some(end) = self.end {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.s.get_ref().set_read_timeout(Some(left))?;
+        }
         let mut b = [0];
         Ok((self.s.read(&mut b)? == 1).then_some(b[0]))
     }
@@ -318,17 +327,16 @@ fn client(s: TcpStream, host: Arc<Host>) -> io::Result<()> {
     drop(conf);
     s.set_nodelay(true)?;
     s.set_write_timeout(Some(STUCK))?;
-    s.set_read_timeout(Some(LOGIN))?;
     let mut out = Output(BufWriter::with_capacity(1 << 14, s.try_clone()?));
     out.0.write_all(&HELLO)?;
-    let input = RefCell::new(Input { s: BufReader::new(s.try_clone()?), height: None, columns: None, cr: false, timeout: set.timeout, since: Instant::now() });
+    let input = RefCell::new(Input { s: BufReader::new(s.try_clone()?), height: None, columns: None, cr: false, timeout: set.timeout, since: Instant::now(), end: Some(Instant::now() + LOGIN) });
     if set.login {
         let Some(p) = &set.password else {
             // The other side has something to say too; without reading it, closing would lose this.
             out.write_all(b"Vty password is not set.\n")?;
             out.flush()?;
             s.shutdown(std::net::Shutdown::Write)?;
-            s.set_read_timeout(Some(Duration::from_secs(1)))?;
+            input.borrow_mut().end = Some(Instant::now() + Duration::from_secs(1));
             while input.borrow_mut().raw()?.is_some() {}
             return Ok(());
         };
@@ -343,6 +351,7 @@ fn client(s: TcpStream, host: Arc<Host>) -> io::Result<()> {
         out.write_all(set.banner.as_bytes())?;
     }
     info!("telnet: {from} logged in");
+    input.borrow_mut().end = None;
     s.set_read_timeout(set.timeout)?;
     let r = converse(&input, &mut out, host, from);
     if r.as_ref().is_err_and(|e| matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)) {
@@ -430,5 +439,23 @@ mod tests {
         assert!(a("10.1.1.1") && !a("11.1.1.1") && a("::1"));
         assert_eq!(Settings::read("line vty\n exec-timeout 0 0\n no login\n").timeout, None);
         assert!(ports("1,x").is_err());
+    }
+
+    #[test]
+    fn slow_login() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let s = l.accept().unwrap().0;
+        let since = Instant::now();
+        let end = Some(since + Duration::from_millis(400));
+        let input = RefCell::new(Input { s: BufReader::new(s.try_clone().unwrap()), height: None, columns: None, cr: false, timeout: None, since, end });
+        std::thread::spawn(move || {
+            while c.write_all(b"x").is_ok() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        assert!(ask_password(&input, &mut Output(BufWriter::new(s))).is_err());
+        let t = since.elapsed();
+        assert!((400..2000).contains(&t.as_millis()), "{t:?}");
     }
 }

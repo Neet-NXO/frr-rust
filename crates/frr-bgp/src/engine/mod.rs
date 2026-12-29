@@ -187,8 +187,8 @@ pub enum Event {
     Established { peer: PeerId, epoch: u32, neg: Box<Negotiated>, local: SocketAddr, remote: SocketAddr, out: Outbox },
     Down { peer: PeerId, epoch: u32, why: Down },
     Updates { peer: PeerId, epoch: u32, batch: Batch, permit: Option<tokio::sync::OwnedSemaphorePermit> },
-    /// ORF received: (family, defer, entries).
-    Orf { peer: PeerId, epoch: u32, family: Family, entries: Vec<OrfOp> },
+    /// ORF received. `defer`: more will follow before it counts.
+    Orf { peer: PeerId, epoch: u32, family: Family, entries: Vec<OrfOp>, defer: bool },
     /// CAPABILITY message: (set, code, value).
     /// `done` is dropped when the change is in effect.
     Capability { peer: PeerId, epoch: u32, caps: Vec<(bool, u8, Vec<u8>)>, done: tokio::sync::oneshot::Sender<()> },
@@ -244,6 +244,9 @@ pub enum Ctl {
     Update { peer: PeerId, conf: Box<(PeerConf, SessionConf)> },
     /// Accept connections in a VRF, or stop doing so.
     Listen { vrf: Option<String>, on: bool },
+    /// Who connects from these addresses to a VRF has to know the password. Neighbours with an
+    /// address of their own have theirs in `Start`. Takes the place of what was sent before.
+    Keys { vrf: Option<String>, keys: Vec<(Prefix, String)> },
     /// Use these RPKI cache servers in a VRF from now on. `run` is part of
     /// their updates.
     Rpki { run: u32, conf: crate::rpki::Rpki, before: Vec<crate::rpki::Before> },
@@ -360,7 +363,10 @@ pub struct Peer {
     orf: [Option<crate::policy::PrefixList>; NFAM],
     /// Nothing is advertised before the neighbour has sent its filter.
     orf_wait: Vec<Family>,
-    warned: bool,
+    /// Filters of which more is to come before they count.
+    orf_next: [Option<crate::policy::PrefixList>; NFAM],
+    /// The limit of the family was logged.
+    warned: [bool; NFAM],
     pub errors: u64,
     /// BFD session asked for, and whether it was seen up.
     bfd: Option<(bfd_api::SessionKey, bool)>,
@@ -828,9 +834,9 @@ impl Engine {
                 }
                 drop(permit);
             }
-            Event::Orf { peer, epoch, family, entries } => {
+            Event::Orf { peer, epoch, family, entries, defer } => {
                 if self.peers[peer as usize].as_ref().is_some_and(|p| p.epoch == epoch && p.sess.is_some()) {
-                    self.orf(peer, family, entries);
+                    self.orf(peer, family, entries, defer);
                 }
             }
             Event::Capability { peer, epoch, caps, done: _done } => {
@@ -977,7 +983,7 @@ impl Engine {
             if !new.instances.iter().any(|n| n.vrf == self.insts[i].conf.vrf) {
                 let ids: Vec<_> = self.live_peers().filter(|p| p.inst == i).map(|p| p.id).collect();
                 for id in ids {
-                    self.remove_peer(id);
+                    self.remove_peer(id, Notification::cease(3, ""));
                 }
                 let vrf = self.insts[i].conf.vrf.clone();
                 self.insts[i].conf = Instance { vrf, view: self.insts[i].conf.view, ..handover::nobody() };
@@ -1113,7 +1119,33 @@ impl Engine {
         let vrf = self.insts[i].conf.device().cloned();
         let there = |x: &&Inst| x.conf.device() == vrf.as_ref() && self.conf.instances.iter().any(|n| n.vrf == x.conf.vrf);
         let on = self.insts.iter().filter(there).any(|x| x.vrf_ready);
+        // Before anybody can connect.
+        let _ = self.ctl.send(Ctl::Keys { vrf: vrf.clone(), keys: self.range_keys(&vrf) });
         let _ = self.ctl.send(Ctl::Listen { vrf, on });
+    }
+
+    /// The passwords of listen ranges in a VRF. The kernel takes the longest prefix that has
+    /// one, so what belongs to nobody with a password is left out.
+    fn range_keys(&self, vrf: &Option<String>) -> Vec<(Prefix, String)> {
+        let mut keys: Vec<(Prefix, String)> = vec![];
+        for c in self.insts.iter().map(|x| &x.conf).filter(|c| c.device() == vrf.as_ref()) {
+            let password = |g: &String| c.groups.get(g).and_then(|g| g.password.as_ref());
+            let open = c.listen_ranges.iter().filter(|(_, g)| password(g).is_none()).map(|r| r.0);
+            let holes: Vec<Prefix> = open.chain(c.peers.values().filter(|p| p.password.is_none()).map(|p| Prefix::host(scope::bare(p.addr)))).collect();
+            for (r, g) in &c.listen_ranges {
+                let Some(k) = password(g) else { continue };
+                let mut parts = vec![*r];
+                for h in holes.iter().filter(|h| r.contains(h) && r != *h) {
+                    parts = parts.iter().flat_map(|p| p.without(h)).collect();
+                }
+                for p in parts {
+                    if !keys.iter().any(|k| k.0 == p) {
+                        keys.push((p, k.clone()));
+                    }
+                }
+            }
+        }
+        keys
     }
 
     /// Returns true if the router id changed.
@@ -1175,7 +1207,7 @@ impl Engine {
             .map(|p| p.id)
             .collect();
         for id in gone {
-            self.remove_peer(id);
+            self.remove_peer(id, Notification::cease(3, ""));
         }
         for c in conf.peers.values() {
             match self.by_addr.get(&(i, c.addr)).copied() {
@@ -1192,7 +1224,7 @@ impl Engine {
                 Some(t) if conf.listen_ranges.iter().any(|(r, n)| *n == g && r.contains_addr(addr)) => {
                     self.sync_peer(id, &from_group(t, &g, addr), all, was, changed)
                 }
-                _ => self.remove_peer(id),
+                _ => self.remove_peer(id, Notification::cease(3, "")),
             }
         }
     }
@@ -1218,7 +1250,7 @@ impl Engine {
         if all || differs && !told {
             if c.dynamic {
                 // The neighbour connects again and gets the new configuration.
-                return self.remove_peer(id);
+                return self.remove_peer(id, Notification::cease(6, ""));
             }
             self.held_clear(id);
             self.restart_peer(id, Notification::cease(6, ""));
@@ -1238,8 +1270,9 @@ impl Engine {
             if policy {
                 self.soft_in(id, f);
             }
-            if self.peers[id as usize].is_none() {
-                return; // maximum-prefix ended a dynamic neighbour
+            // The new limit counts for what is there, too.
+            if a.max_prefix != b.max_prefix && self.over_limit(id, f) {
+                return;
             }
         }
     }
@@ -1284,7 +1317,8 @@ impl Engine {
             held: None,
             orf: Default::default(),
             orf_wait: vec![],
-            warned: false,
+            orf_next: Default::default(),
+            warned: [false; NFAM],
             errors: 0,
             bfd: None,
             idle: false,
@@ -1396,16 +1430,27 @@ impl Engine {
 
     fn held_clear(&mut self, id: PeerId) {
         self.peer_mut(id).held = None;
-        self.peer_mut(id).warned = false;
+        self.peer_mut(id).warned = [false; NFAM];
     }
 
-    fn remove_peer(&mut self, id: PeerId) {
+    /// `why`: what its neighbour is told.
+    fn remove_peer(&mut self, id: PeerId, why: Notification) {
+        self.down(id, Down::Sent(why.clone()));
+        self.forget_peer(id, why);
+    }
+
+    /// Remove a neighbour without a session. That of a dynamic one may have been the reason why
+    /// it existed: then it is gone already.
+    fn forget_peer(&mut self, id: PeerId, why: Notification) {
+        if self.peers[id as usize].is_none() {
+            return;
+        }
         self.bfd_release(id);
-        self.down(id, Down::Sent(Notification::cease(3, "")));
         self.purge(id, None, |_| true);
-        let _ = self.ctl.send(Ctl::Stop { peer: id, why: Notification::cease(3, ""), remove: true });
-        let p = self.peers[id as usize].take().expect("live peer");
-        self.by_addr.remove(&(p.inst, p.conf.addr));
+        let _ = self.ctl.send(Ctl::Stop { peer: id, why, remove: true });
+        if let Some(p) = self.peers[id as usize].take() {
+            self.by_addr.remove(&(p.inst, p.conf.addr));
+        }
     }
 
     fn dynamic(&mut self, vrf: Option<String>, addr: IpAddr) -> bool {
@@ -1441,7 +1486,7 @@ impl Engine {
         p.remote_as = neg.remote_as;
         p.remote_id = neg.remote_id;
         let remote_as = neg.remote_as;
-        p.orf = Default::default();
+        (p.orf, p.orf_next) = Default::default();
         for c in &mut p.count {
             (c.eor, c.refused) = (false, false);
         }
@@ -1527,6 +1572,8 @@ impl Engine {
         n
     }
 
+    /// A session ends. That is also the end of a dynamic neighbour, unless its routes stay for
+    /// now: look if it is still there before doing anything else with it.
     fn down(&mut self, id: PeerId, mut why: Down) {
         if let Down::Sent(n) | Down::Shutdown(n) = &mut why {
             *n = self.hard_reset(id, n.clone());
@@ -1595,11 +1642,7 @@ impl Engine {
         }
         if self.peer(id).conf.dynamic && self.peer(id).gr_until.is_none() && !matches!(why, Down::Lost(REPLACED)) {
             // Dynamic neighbours exist only while connected.
-            self.bfd_release(id);
-            self.purge(id, None, |_| true);
-            let _ = self.ctl.send(Ctl::Stop { peer: id, why: Notification::cease(3, ""), remove: true });
-            let p = self.peers[id as usize].take().unwrap();
-            self.by_addr.remove(&(p.inst, p.conf.addr));
+            self.forget_peer(id, Notification::cease(3, ""));
         }
         self.mark();
     }
@@ -2705,7 +2748,7 @@ impl Engine {
                 }
                 self.purge(id, None, |x| x.flags & P_STALE != 0 && x.flags & P_LLGR == 0);
                 if self.peer(id).conf.dynamic && !up {
-                    self.remove_peer(id);
+                    self.forget_peer(id, Notification::cease(3, ""));
                     continue;
                 }
             }
@@ -2713,7 +2756,7 @@ impl Engine {
             let p = self.peer_mut(id);
             let idle = p.conf.dynamic && p.sess.is_none() && p.gr_until.is_none() && matches!(p.stats.state.load(Relaxed), 0 | 2);
             if std::mem::replace(&mut p.idle, idle) && idle {
-                self.remove_peer(id);
+                self.forget_peer(id, Notification::cease(3, ""));
                 continue;
             }
             for f in FAMILIES {
@@ -2748,6 +2791,7 @@ impl Engine {
         self.gate_tick();
         self.left_tick();
         self.damp_tick();
+        self.sweep_tx_ids();
         self.monitor_tick();
         self.conditional_tick();
         self.default_tick();

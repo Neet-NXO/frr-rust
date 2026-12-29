@@ -1,3 +1,17 @@
+frr-rust (10.7.1-4-1) trixie; urgency=medium
+
+  * BGP: no crash when a dynamic neighbor ends, no routes left after a
+    neighbor exceeded maximum-prefix.
+  * The password of a peer group is required from the neighbors of its
+    `bgp listen range`. Connections whose password the kernel cannot check are
+    refused.
+  * Route maps, prefix lists, AS path lists and community lists find what can
+    match a route instead of comparing it with every entry.
+  * The processes of the protocols keep only the capabilities they need.
+  * See docs/releases/10.7.1-4.md for everything.
+
+ -- NXO <26018576+Neet-NXO@users.noreply.github.com>  Tue, 29 Dec 2026 05:00:00 +0000
+
 frr-rust (10.7.1-3-1) trixie; urgency=medium
 
   * The show commands of all protocols have been compared with those of FRR

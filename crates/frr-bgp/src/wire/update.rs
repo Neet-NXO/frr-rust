@@ -164,6 +164,9 @@ pub struct Packed {
 ///
 /// `write` appends the NLRI of one item. `self_nh`: the next hop is a
 /// placeholder that is patched per session.
+///
+/// Returns the items that cannot be announced: with their attributes, not even one route fits
+/// in a message.
 pub fn build_announce<T>(
     a: &Attrs,
     fam: Family,
@@ -173,8 +176,9 @@ pub fn build_announce<T>(
     items: &[T],
     mut write: impl FnMut(&T, &mut Vec<u8>),
     out: &mut Packed,
-) {
+) -> Vec<usize> {
     let mut attrs = Vec::with_capacity(256);
+    let mut left = vec![];
     let nh_in = attr::encode_attrs(a, fam, ctx, &mut attrs);
     let classic = attr::classic(fam, a.nexthop);
     let mut i = 0;
@@ -208,7 +212,7 @@ pub fn build_announce<T>(
             let al = (out.data.len() - at) as u16;
             out.data[at - 2..at].copy_from_slice(&al.to_be_bytes());
         }
-        let budget = max - if classic { 0 } else { attrs.len() };
+        let budget = max.saturating_sub(if classic { 0 } else { attrs.len() });
         let first = i;
         while i < items.len() {
             let before = out.data.len();
@@ -229,12 +233,14 @@ pub fn build_announce<T>(
             i += 1;
         }
         if i == first {
-            // Attributes leave no room for even one NLRI: cannot be advertised.
+            // The next one may be shorter.
             out.data.truncate(start);
             while out.nh_offsets.last().is_some_and(|o| *o as usize >= start) {
                 out.nh_offsets.pop();
             }
-            return;
+            left.push(i);
+            i += 1;
+            continue;
         }
         if !classic {
             let l = (out.data.len() - mp_len) as u16;
@@ -246,6 +252,7 @@ pub fn build_announce<T>(
         finish(&mut out.data, start);
         out.messages += 1;
     }
+    left
 }
 
 /// Append UPDATEs withdrawing `items`.

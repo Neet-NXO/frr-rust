@@ -176,6 +176,33 @@ impl Prefix {
             _ => false,
         }
     }
+    /// What is left without a part of it, in as few prefixes as possible.
+    pub fn without(&self, o: &Prefix) -> Vec<Prefix> {
+        if o.contains(self) {
+            return vec![];
+        }
+        if !self.contains(o) {
+            return vec![*self];
+        }
+        // The other half at each length on the way.
+        let other = |len: u8| {
+            let (byte, bit) = ((len as usize - 1) / 8, 0x80 >> ((len - 1) % 8));
+            let addr = match o.addr {
+                IpAddr::V4(a) => {
+                    let mut b = a.octets();
+                    b[byte] ^= bit;
+                    b.into()
+                }
+                IpAddr::V6(a) => {
+                    let mut b = a.octets();
+                    b[byte] ^= bit;
+                    b.into()
+                }
+            };
+            Prefix::new(addr, len)
+        };
+        (self.len + 1..=o.len).filter_map(other).collect()
+    }
     pub fn key(&self) -> Key {
         match self.addr {
             IpAddr::V4(a) => Key::V4(a.octets(), self.len),

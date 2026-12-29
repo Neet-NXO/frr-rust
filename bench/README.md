@@ -63,14 +63,14 @@ first workload FRR therefore sends 5 million announcements, frr-rust 4 million.
 
 ## Results
 
-Measured on 26 December 2026 with FRR 10.7.1 (package `10.7.1-0~ubuntu24.04.1` from
-deb.frrouting.org) and frr-rust at commit `a1a07c9`, on a virtual machine with 4 cores of
+Measured on 29 December 2026 with FRR 10.7.1 (package `10.7.1-0~ubuntu24.04.1` from
+deb.frrouting.org) and frr-rust at commit `c50f84c`, on a virtual machine with 4 cores of
 an Intel Xeon at 2.1 GHz and 15 GB of memory, Ubuntu 24.04.5 and Linux 6.18.44. Every
 workload was run once with each program. The numbers are in
 [`results/compare.jsonl`](results/compare.jsonl), where `version` is the last commit that
 changed the programs.
 
-One run can differ from the next. In the measurement before this one, with three or five
+One run can differ from the next. In a measurement on 25 December, with three or five
 runs, four fifths of the series stayed within 10% of their median; CPU times of a few
 tenths of a second were up to 80% off.
 
@@ -81,82 +81,82 @@ former neighbour FRR took 2.21 s. With FRR as the neighbour, one run gave 1.55 s
 
 | CPU time (s) | FRR 10.7.1 | frr-rust | frr-rust / FRR |
 |---|---|---|---|
-| BGP: receive 1.4M paths | 33.88 | 3.24 | 10% |
-| BGP: advertise 1M routes | 3.56 | 0.25 | 7% |
-| BGP: 100k routes change | 2.54 | 0.21 | 8% |
-| BGP: 400k paths, filtered | 5.45 | 0.82 | 15% |
-| BGP: 100 neighbours | 6.66 | 0.43 | 7% |
-| Show BGP table, 1M routes | 1.44 | 0.49 | 34% |
-| BGP: 1M-route neighbour lost | 22.61 | 1.80 | 8% |
-| BGP: withdraw 400k routes | 12.16 | 1.18 | 10% |
-| 1M routes change next hop | 27.09 | 1.33 | 5% |
-| Learn 200k kernel routes | 2.50 | 0.34 | 13% |
-| Start with 40k lines | 26.80 | 3.63 | 14% |
-| OSPF: 2500 routers | 0.68 | 0.12 | 18% |
-| OSPF: 20 link changes | 2.08 | 0.74 | 36% |
-| IS-IS: 2500 routers | 1.09 | 0.10 | 9% |
-| IS-IS: 20 link changes | 11.27 | 1.85 | 16% |
-| RIP: 10k routes, 75 s | 0.20 | 0.10 | 47% |
-| BFD: 300 sessions, 30 s | 1.30 | 0.63 | 49% |
-| Idle for 60 s | 0.08 | 0.08 | 97% |
+| BGP: receive 1.4M paths | 30.95 | 2.63 | 9% |
+| BGP: advertise 1M routes | 2.88 | 0.21 | 7% |
+| BGP: 100k routes change | 2.12 | 0.21 | 10% |
+| BGP: 400k paths, filtered | 4.33 | 0.60 | 14% |
+| BGP: 100 neighbours | 5.26 | 0.38 | 7% |
+| Show BGP table, 1M routes | 1.25 | 0.49 | 39% |
+| BGP: 1M-route neighbour lost | 20.06 | 1.92 | 10% |
+| BGP: withdraw 400k routes | 10.75 | 1.01 | 9% |
+| 1M routes change next hop | 24.93 | 1.08 | 4% |
+| Learn 200k kernel routes | 2.18 | 0.25 | 12% |
+| Start with 40k lines | 22.84 | 2.73 | 12% |
+| OSPF: 2500 routers | 0.61 | 0.10 | 16% |
+| OSPF: 20 link changes | 1.47 | 0.56 | 38% |
+| IS-IS: 2500 routers | 0.90 | 0.08 | 9% |
+| IS-IS: 20 link changes | 4.48 | 1.66 | 37% |
+| RIP: 10k routes, 75 s | 0.15 | 0.07 | 46% |
+| BFD: 300 sessions, 30 s | 0.60 | 0.35 | 59% |
+| Idle for 60 s | 0.06 | 0.06 | 97% |
 
 | Completion time (s) | FRR 10.7.1 | frr-rust | frr-rust / FRR |
 |---|---|---|---|
-| BGP: receive 1.4M paths | 15.36 | 2.50 | 16% |
-| BGP: advertise 1M routes | 4.80 | 0.52 | 11% |
-| BGP: 100k routes change | 0.91 | 0.17 | 19% |
-| BGP: 400k paths, filtered | 3.51 | 0.67 | 19% |
-| BGP: 100 neighbours | 5.58 | 0.58 | 10% |
-| Show BGP table, 1M routes | 1.34 | 0.35 | 26% |
-| BGP: 1M-route neighbour lost | 14.45 | 1.36 | 9% |
-| BGP: withdraw 400k routes | 7.66 | 1.31 | 17% |
-| 1M routes change next hop | 17.84 | 1.50 | 8% |
-| Learn 200k kernel routes | 2.08 | 1.25 | 60% |
-| Start with 40k lines | 13.55 | 3.09 | 23% |
-| OSPF: 2500 routers | 7.41 | 5.25 | 71% |
-| IS-IS: 2500 routers | 27.35 | 23.14 | 85% |
+| BGP: receive 1.4M paths | 14.64 | 2.17 | 15% |
+| BGP: advertise 1M routes | 4.17 | 0.43 | 10% |
+| BGP: 100k routes change | 0.75 | 0.17 | 23% |
+| BGP: 400k paths, filtered | 2.81 | 0.47 | 17% |
+| BGP: 100 neighbours | 4.88 | 0.55 | 11% |
+| Show BGP table, 1M routes | 1.19 | 0.36 | 30% |
+| BGP: 1M-route neighbour lost | 12.95 | 1.34 | 10% |
+| BGP: withdraw 400k routes | 6.80 | 0.98 | 14% |
+| 1M routes change next hop | 16.59 | 1.18 | 7% |
+| Learn 200k kernel routes | 1.83 | 1.04 | 57% |
+| Start with 40k lines | 11.12 | 2.31 | 21% |
+| OSPF: 2500 routers | 7.38 | 5.20 | 70% |
+| IS-IS: 2500 routers | 27.25 | 22.12 | 81% |
 
 | Memory (MB) | FRR 10.7.1 | frr-rust | frr-rust / FRR |
 |---|---|---|---|
-| BGP: receive 1.4M paths | 1750 | 184 | 11% |
-| BGP: advertise 1M routes | 1904 | 185 | 10% |
-| BGP: 100k routes change | 1905 | 183 | 10% |
-| BGP: 400k paths, filtered | 422 | 97 | 23% |
-| BGP: 100 neighbours | 260 | 66 | 25% |
-| Show BGP table, 1M routes | 1906 | 183 | 10% |
-| BGP: 1M-route neighbour lost | 1878 | 150 | 8% |
-| BGP: withdraw 400k routes | 1412 | 132 | 9% |
-| 1M routes change next hop | 1635 | 144 | 9% |
-| Learn 200k kernel routes | 150 | 38 | 25% |
-| Start with 40k lines | 649 | 66 | 10% |
-| OSPF: 2500 routers | 80 | 42 | 52% |
-| OSPF: 20 link changes | 96 | 43 | 44% |
-| IS-IS: 2500 routers | 595 | 54 | 9% |
-| IS-IS: 20 link changes | 595 | 57 | 10% |
-| RIP: 10k routes, 75 s | 41 | 27 | 66% |
-| BFD: 300 sessions, 30 s | 29 | 23 | 78% |
-| Idle for 60 s | 46 | 39 | 83% |
+| BGP: receive 1.4M paths | 1803 | 186 | 10% |
+| BGP: advertise 1M routes | 1952 | 188 | 10% |
+| BGP: 100k routes change | 1954 | 185 | 9% |
+| BGP: 400k paths, filtered | 436 | 98 | 22% |
+| BGP: 100 neighbours | 236 | 63 | 27% |
+| Show BGP table, 1M routes | 1954 | 185 | 9% |
+| BGP: 1M-route neighbour lost | 1877 | 151 | 8% |
+| BGP: withdraw 400k routes | 1574 | 126 | 8% |
+| 1M routes change next hop | 1634 | 148 | 9% |
+| Learn 200k kernel routes | 151 | 37 | 25% |
+| Start with 40k lines | 678 | 64 | 9% |
+| OSPF: 2500 routers | 80 | 38 | 48% |
+| OSPF: 20 link changes | 96 | 40 | 42% |
+| IS-IS: 2500 routers | 585 | 50 | 9% |
+| IS-IS: 20 link changes | 585 | 54 | 9% |
+| RIP: 10k routes, 75 s | 40 | 24 | 60% |
+| BFD: 300 sessions, 30 s | 28 | 20 | 72% |
+| Idle for 60 s | 46 | 36 | 80% |
 
 | Peak of private memory (MB) | FRR 10.7.1 | frr-rust | frr-rust / FRR |
 |---|---|---|---|
-| BGP: receive 1.4M paths | 1744 | 231 | 13% |
-| BGP: advertise 1M routes | 1897 | 208 | 11% |
-| BGP: 100k routes change | 1899 | 167 | 9% |
-| BGP: 400k paths, filtered | 416 | 77 | 19% |
-| BGP: 100 neighbours | 264 | 51 | 19% |
-| Show BGP table, 1M routes | 1908 | 176 | 9% |
-| BGP: 1M-route neighbour lost | 1899 | 228 | 12% |
-| BGP: withdraw 400k routes | 1871 | 160 | 9% |
-| 1M routes change next hop | 1628 | 135 | 8% |
-| Learn 200k kernel routes | 143 | 20 | 14% |
-| Start with 40k lines | 701 | 62 | 9% |
-| OSPF: 2500 routers | 77 | 23 | 29% |
+| BGP: receive 1.4M paths | 1780 | 224 | 13% |
+| BGP: advertise 1M routes | 1929 | 223 | 12% |
+| BGP: 100k routes change | 1931 | 174 | 9% |
+| BGP: 400k paths, filtered | 429 | 83 | 19% |
+| BGP: 100 neighbours | 235 | 48 | 20% |
+| Show BGP table, 1M routes | 1940 | 181 | 9% |
+| BGP: 1M-route neighbour lost | 1931 | 224 | 12% |
+| BGP: withdraw 400k routes | 1870 | 161 | 9% |
+| 1M routes change next hop | 1628 | 138 | 8% |
+| Learn 200k kernel routes | 144 | 21 | 14% |
+| Start with 40k lines | 729 | 66 | 9% |
+| OSPF: 2500 routers | 77 | 23 | 30% |
 | OSPF: 20 link changes | 93 | 28 | 30% |
-| IS-IS: 2500 routers | 593 | 37 | 6% |
-| IS-IS: 20 link changes | 602 | 54 | 9% |
-| RIP: 10k routes, 75 s | 36 | 18 | 50% |
-| BFD: 300 sessions, 30 s | 25 | 14 | 58% |
-| Idle for 60 s | 39 | 27 | 68% |
+| IS-IS: 2500 routers | 585 | 37 | 6% |
+| IS-IS: 20 link changes | 592 | 54 | 9% |
+| RIP: 10k routes, 75 s | 36 | 18 | 51% |
+| BFD: 300 sessions, 30 s | 24 | 14 | 59% |
+| Idle for 60 s | 38 | 27 | 69% |
 
 To repeat it, on Ubuntu 24.04 as root:
 
@@ -165,6 +165,53 @@ To repeat it, on Ubuntu 24.04 as root:
     cargo build --release --workspace --bins
     bench/compare.py --out new.jsonl    # --runs N for more than one run
     bench/plot.py new.jsonl
+
+# Filters
+
+`filters.py` measures what the filters of BGP cost. Four neighbours announce the same
+100,000 prefixes each, and nearly every route goes through all entries of the filter; with
+`out` the 100,000 best routes are sent to a fifth neighbour through its outbound filter. The
+row `none` is what everything else costs, with the writing of the best routes to the kernel.
+CPU time of all processes in seconds, on the machine above, one run with each program
+([`results/filters.jsonl`](results/filters.jsonl)):
+
+| Workload | FRR 10.7.1 | frr-rust | frr-rust / FRR |
+|---|---|---|---|
+| `none` | 3.31 | 0.33 | 10% |
+| `prefix-list-10` | 3.30 | 0.38 | 12% |
+| `prefix-list-100` | 3.35 | 0.38 | 11% |
+| `prefix-list-1000` | 3.34 | 0.41 | 12% |
+| `prefix-list-10000` | 3.41 | 0.39 | 12% |
+| `route-map-10` | 3.66 | 0.43 | 12% |
+| `route-map-100` | 3.88 | 0.50 | 13% |
+| `route-map-1000` | 3.97 | 0.48 | 12% |
+| `as-path-100` | 27.92 | 0.37 | 1% |
+| `as-path-origins-100` | 79.49 | 0.40 | 1% |
+| `community-list-1000` | 6.11 | 0.36 | 6% |
+| `community-entries-100` | 4.48 | 0.37 | 8% |
+| `community-regex-20` | 4.37 | 0.48 | 11% |
+| `mixed` | 5.14 | 0.66 | 13% |
+| `out-none` | 0.27 | 0.03 | 10% |
+| `out-prefix-list-1000` | 0.26 | 0.05 | 18% |
+| `out-route-map-100` | 0.36 | 0.06 | 16% |
+
+- `prefix-list-N`: N rules that deny prefixes, and one that permits everything
+- `route-map-N`: N entries, each with a prefix list of 10 rules, as for N customers
+- `as-path-100`: 100 rules with a regular expression for an AS number that is not wanted
+- `as-path-origins-100`: 100 rules with 5 origins each, as `bgpq4` writes them
+- `community-list-1000`: one list with 1000 rules
+- `community-entries-100`: 100 entries of a route map, each with a list of one rule
+- `community-regex-20`: 20 entries of a route map, each with a regular expression
+- `mixed`: unwanted prefixes and AS numbers, communities that set the preference, and 5000
+  prefixes of customers
+
+Release 10.7.1-3 of frr-rust, which compared a route with all entries of a route map, needed
+25.2 s for `route-map-1000` and 3.1 s for `route-map-100`.
+
+To repeat it, after the build above:
+
+    bench/filters.py --out filters.jsonl
+    bench/filters.py --table filters.jsonl
 
 # BGP alone
 

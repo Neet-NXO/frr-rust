@@ -31,7 +31,10 @@ impl Engine {
         for r in b.runs {
             match r {
                 Run::Announce(f, a, range) => {
-                    self.announce(id, f, *a, &b.nlri[range.start as usize..range.end as usize], None)
+                    self.announce(id, f, *a, &b.nlri[range.start as usize..range.end as usize], None);
+                    if self.over_limit(id, f) {
+                        return;
+                    }
                 }
                 Run::Withdraw(f, range) => {
                     for n in &b.nlri[range.start as usize..range.end as usize] {
@@ -48,14 +51,20 @@ impl Engine {
                         self.peer_mut(id).gr_until = None;
                     }
                 }
-                Run::Refresh(f, 0) if self.orf_done(id, f) => {}
-                Run::Refresh(f, 0) => self.resend(id, f),
+                Run::Refresh(f, 0) => {
+                    // A filter may have waited for this.
+                    let next = self.peer_mut(id).orf_next[f as usize].take();
+                    let new = next.map(|l| self.set_orf(id, f, l)).is_some();
+                    if !self.orf_done(id, f) {
+                        if new {
+                            self.regroup(&Default::default());
+                        }
+                        self.resend(id, f);
+                    }
+                }
                 // Enhanced route refresh (RFC 7313): mark, then sweep.
                 Run::Refresh(f, 1) => self.flag_paths(id, f, P_STALE, 0),
                 Run::Refresh(f, _) => self.purge(id, Some(f), |x| x.flags & P_STALE != 0),
-            }
-            if self.peer(id).sess.is_none() {
-                return; // closed by maximum-prefix
             }
         }
         self.mark();
@@ -323,7 +332,7 @@ impl Engine {
             return false;
         }
         let list = debug::list(t, name);
-        list.is_none_or(|l| p.is_some_and(|p| self.conf.policies.prefix_lists.get(&(p.addr.is_ipv6(), l)).is_some_and(|l| l.permits(&p))))
+        list.is_none_or(|l| p.is_some_and(|p| self.conf.policies.prefix_list(p.addr.is_ipv6(), &l).is_some_and(|l| l.permits(&p))))
     }
 
     /// Apply import policy to routes and store the result. `kept`: they are in the table
@@ -353,6 +362,8 @@ impl Engine {
             }
             return;
         }
+        // What became of the last prefix: mostly the next one fares alike.
+        let mut last: Option<(Attrs, (AttrId, u16))> = None;
         for n in nlri {
             let own_key;
             let mut one = raw.clone();
@@ -378,11 +389,25 @@ impl Engine {
                 }
                 Verdict::Reject(w) => Verdict::Reject(*w),
             };
+            let accepted = match &v {
+                Verdict::Accept(a) if !per_nlri_attrs => Some(a.clone()),
+                _ => None,
+            };
+            if let Some((_, r)) = last.as_ref().filter(|l| accepted.as_ref() == Some(&l.0)) {
+                self.place(id, f, key, n.path_id, Some(*r), new);
+                continue;
+            }
             let r = self.keep(id, f, one, v, flags, 1);
             self.place(id, f, key, n.path_id, r, new);
-            if let Some((a, _)) = r {
+            let next = accepted.zip(r);
+            if next.is_none() {
+                r.into_iter().for_each(|(a, _)| self.release(a, 1));
+            } else if let Some((_, (a, _))) = std::mem::replace(&mut last, next) {
                 self.release(a, 1);
             }
+        }
+        if let Some((_, (a, _))) = last {
+            self.release(a, 1);
         }
     }
 
@@ -450,6 +475,8 @@ impl Engine {
             }
             None => {
                 if tab.t.push_path(d, p).is_err() {
+                    static LOGGED: std::sync::Once = std::sync::Once::new();
+                    LOGGED.call_once(|| module_api::warn!("{}: there is no room for more paths than 65535; the others are ignored", k.display(f)));
                     self.release(p.attr, 1);
                 } else {
                     tab.touch(d, false);
@@ -461,7 +488,6 @@ impl Engine {
                         let c = &mut self.peers[p.peer as usize].as_mut().expect("live peer").count[t];
                         c.paths += 1;
                         c.filtered += (p.flags & P_FILTERED != 0) as u32;
-                        self.check_max_prefix(p.peer, f);
                     }
                 }
             }
@@ -506,21 +532,23 @@ impl Engine {
         }
     }
 
-    fn check_max_prefix(&mut self, id: PeerId, f: Family) {
+    /// To call after routes of a neighbour have changed. Returns true if maximum-prefix has
+    /// ended the session; a dynamic neighbour does not exist any more then.
+    pub(super) fn over_limit(&mut self, id: PeerId, f: Family) -> bool {
         let p = self.peer(id);
-        let Some(m) = p.af(f).and_then(|a| a.max_prefix.clone()) else { return };
+        let Some(m) = p.af(f).and_then(|a| a.max_prefix.clone()) else { return false };
         let c = p.count[f.table() as usize];
         let n = if m.force { c.paths } else { c.paths - c.filtered };
         if n > m.max {
             if m.warning_only {
-                if !p.warned {
+                if !p.warned[f.table() as usize] {
                     module_api::info!("{}: {} prefixes exceed the limit of {}", p.name(), n, m.max);
-                    self.peer_mut(id).warned = true;
+                    self.peer_mut(id).warned[f.table() as usize] = true;
                 }
-                return;
+                return false;
             }
             if p.sess.is_none() {
-                return;
+                return false;
             }
             let (afi, safi) = f.afi_safi();
             let mut data = afi.to_be_bytes().to_vec();
@@ -534,10 +562,13 @@ impl Engine {
                 let _ = self.ctl.send(Ctl::Stop { peer: id, why, remove: false });
                 self.peer_mut(id).given = None;
             }
-        } else if n as u64 * 100 > m.max as u64 * m.threshold as u64 && !p.warned {
-            module_api::info!("{}: {} prefixes, limit is {}", p.name(), n, m.max);
-            self.peer_mut(id).warned = true;
+            return true;
         }
+        if n as u64 * 100 > m.max as u64 * m.threshold as u64 && !p.warned[f.table() as usize] {
+            module_api::info!("{}: {} prefixes, limit is {}", p.name(), n, m.max);
+            self.peer_mut(id).warned[f.table() as usize] = true;
+        }
+        false
     }
 
     /// Apply changed import policy. What is in the table obeys it at once, also without a
@@ -546,8 +577,7 @@ impl Engine {
         let refused = self.peer(id).count[f as usize].refused;
         self.rules_moved = true;
         self.reapply(id, f);
-        let Some(p) = self.peers[id as usize].as_ref() else { return };
-        let Some(s) = p.sess.as_ref().filter(|s| s.neg.families.contains(&f)) else { return };
+        let Some(s) = self.peer(id).sess.as_ref().filter(|s| s.neg.families.contains(&f)) else { return };
         if s.neg.orf_tx.contains(&f) {
             self.send_orf(id, f, false);
         } else if refused {
@@ -568,7 +598,7 @@ impl Engine {
         /// Destinations at a time, so that this needs little memory.
         const STEP: u32 = 8192;
         let p = self.peer(id);
-        let (inst, up, t) = (p.inst, p.sess.is_some(), f.table() as usize);
+        let (inst, t) = (p.inst, f.table() as usize);
         if p.fam(f.table()) != f || p.count[t].paths == 0 {
             return;
         }
@@ -586,20 +616,17 @@ impl Engine {
                 self.store.retain(w.0, 1);
             }
             for run in work.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
-                // Closed by maximum-prefix?
-                if self.peers[id as usize].as_ref().is_some_and(|p| p.sess.is_some() == up) {
-                    let raw = self.store.get(run[0].0).attrs.clone();
-                    let tab = self.insts[inst].tabs[t].as_ref().expect("table exists");
-                    let nlri: Vec<Nlri> = run
-                        .iter()
-                        .map(|w| Nlri {
-                            key: if f == Family::Evpn { Key::Raw((*raw.x().nlri).into()) } else { tab.t.key(w.2).to_key() },
-                            path_id: w.3,
-                            label: raw.label,
-                        })
-                        .collect();
-                    self.announce(id, f, raw, &nlri, Some(run[0].1));
-                }
+                let raw = self.store.get(run[0].0).attrs.clone();
+                let tab = self.insts[inst].tabs[t].as_ref().expect("table exists");
+                let nlri: Vec<Nlri> = run
+                    .iter()
+                    .map(|w| Nlri {
+                        key: if f == Family::Evpn { Key::Raw((*raw.x().nlri).into()) } else { tab.t.key(w.2).to_key() },
+                        path_id: w.3,
+                        label: raw.label,
+                    })
+                    .collect();
+                self.announce(id, f, raw, &nlri, Some(run[0].1));
                 self.release(run[0].0, run.len() as u32);
             }
             work.clear();
@@ -609,11 +636,13 @@ impl Engine {
 
     // ---- outbound route filtering (RFC 5291/5292) ------------------------
 
-    pub(super) fn orf(&mut self, id: PeerId, f: Family, ops: Vec<OrfOp>) {
+    /// `defer`: do not send anything yet.
+    pub(super) fn orf(&mut self, id: PeerId, f: Family, ops: Vec<OrfOp>, defer: bool) {
         if !self.peer(id).af(f).is_some_and(|a| a.orf_recv) {
             return;
         }
-        let l = self.peer_mut(id).orf[f as usize].get_or_insert_with(PrefixList::default);
+        let p = self.peer_mut(id);
+        let mut l = p.orf_next[f as usize].take().or_else(|| p.orf[f as usize].clone()).unwrap_or_default();
         for o in ops {
             match o {
                 OrfOp::Clear => l.rules_mut().clear(),
@@ -625,14 +654,20 @@ impl Engine {
                 }
             }
         }
-        if l.rules().is_empty() {
-            self.peer_mut(id).orf[f as usize] = None;
+        if defer {
+            self.peer_mut(id).orf_next[f as usize] = Some(l);
+            return;
         }
+        self.set_orf(id, f, l);
         // The peer gets an update group of its own with the filter applied.
         if !self.orf_done(id, f) {
             self.regroup(&Default::default());
         }
         self.mark();
+    }
+
+    fn set_orf(&mut self, id: PeerId, f: Family, l: PrefixList) {
+        self.peer_mut(id).orf[f as usize] = Some(l).filter(|l| !l.rules().is_empty());
     }
 
     /// The neighbour's filter (or a refresh without one) has arrived.
@@ -652,10 +687,12 @@ impl Engine {
         }
         let v6 = f.afi_safi().0 == 2;
         let name = p.af(f).and_then(|a| a.plist_in.clone());
-        let list = name.and_then(|n| self.conf.policies.prefix_lists.get(&(v6, n)));
+        let list = name.and_then(|n| self.conf.policies.prefix_list(v6, &n));
+        const ROOM: usize = wire::MAX_MSG - wire::HEADER_LEN - 8;
         // Later filters replace the earlier one ("remove all").
-        let mut body = if first { vec![] } else { vec![0x80] };
+        let mut parts = vec![if first { vec![] } else { vec![0x80] }];
         for (seq, r) in list.iter().flat_map(|l| l.rules()) {
+            let mut body = Vec::with_capacity(24);
             body.push(if r.permit { 0 } else { 0x20 });
             body.extend_from_slice(&seq.to_be_bytes());
             let (min, max) = if r.any {
@@ -671,18 +708,24 @@ impl Engine {
                 IpAddr::V4(a) => body.extend_from_slice(&a.octets()[..n]),
                 IpAddr::V6(a) => body.extend_from_slice(&a.octets()[..n]),
             }
+            match parts.last_mut() {
+                Some(p) if p.len() + body.len() <= ROOM => p.extend_from_slice(&body),
+                _ => parts.push(body),
+            }
         }
-        let mut m = wire::route_refresh(f, 0);
-        if body.is_empty() {
-            // The neighbour waits for a filter or a refresh.
-            return self.send(id, Out::Own(m));
-        }
-        m.push(1); // immediate
-        m.push(64);
-        m.extend_from_slice(&(body.len() as u16).to_be_bytes());
-        m.extend_from_slice(&body);
-        if m.len() <= wire::MAX_MSG {
-            wire::finish(&mut m, 0);
+        let last = parts.len() - 1;
+        for (i, body) in parts.into_iter().enumerate() {
+            let mut m = wire::route_refresh(f, 0);
+            // Without a filter, the neighbour waits for this.
+            if !body.is_empty() {
+                // The rules of the following messages can only add routes to what these permit,
+                // so that it does no harm if the neighbour begins at once.
+                m.push(if i == last { wire::ORF_IMMEDIATE } else { wire::ORF_DEFER });
+                m.push(64);
+                m.extend_from_slice(&(body.len() as u16).to_be_bytes());
+                m.extend_from_slice(&body);
+                wire::finish(&mut m, 0);
+            }
             self.send(id, Out::Own(m));
         }
     }

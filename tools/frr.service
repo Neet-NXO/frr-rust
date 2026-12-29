@@ -27,6 +27,10 @@ TimeoutStartSec=600
 WatchdogSec=900
 LimitNOFILE=1048576
 OOMScoreAdjust=-900
+# What none of the processes needs. The protocols give up more by themselves: they keep only
+# the network and access to files. No directive here needs a mount namespace, since in some
+# containers the service would not start then.
+CapabilityBoundingSet=~CAP_AUDIT_CONTROL CAP_LEASE CAP_LINUX_IMMUTABLE CAP_MAC_ADMIN CAP_MAC_OVERRIDE CAP_MKNOD CAP_SYSLOG CAP_SYS_BOOT CAP_SYS_PACCT CAP_SYS_RAWIO CAP_SYS_TIME CAP_SYS_TTY_CONFIG CAP_WAKE_ALARM
 RuntimeDirectory=frr
 RuntimeDirectoryPreserve=yes
 StateDirectory=frr

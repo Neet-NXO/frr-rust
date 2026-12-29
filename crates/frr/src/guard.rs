@@ -40,7 +40,7 @@ const STATE: &str = "main.state";
 /// whether it could.
 const BECOME: &str = "FRR_MAIN";
 /// Started first and stopped last.
-const RIB_OWNER: &str = "zebra";
+pub const RIB_OWNER: &str = "zebra";
 
 /// How long processes may take to end before they are killed.
 const STOP: Duration = Duration::from_secs(12);

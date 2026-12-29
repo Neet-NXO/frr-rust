@@ -13,11 +13,13 @@ use Family::*;
 
 mod anew;
 mod bfd;
+mod damaged;
 mod evpn;
 mod features;
 mod labels;
 mod ls;
 mod monitor;
+mod ends;
 mod families;
 mod flow;
 mod gate;
@@ -195,7 +197,7 @@ impl Net {
             nlri::encode(f, x.key.as_ref(), ap.then_some(x.path_id), x.label, raw, o)
         };
         match a {
-            Some(a) => build_announce(a, f, EncodeCtx { as4: s.neg.as4, ibgp: !s.ebgp || self.started[&s.id].0.oad }, 4096, false, items, w, &mut p),
+            Some(a) => build_announce(a, f, EncodeCtx { as4: s.neg.as4, ibgp: !s.ebgp || self.started[&s.id].0.oad }, 4096, false, items, w, &mut p).truncate(0),
             None => build_withdraw(f, 4096, items, w, &mut p),
         }
         p.data
@@ -264,7 +266,7 @@ impl Net {
                 Ctl::Update { peer, conf } => {
                     self.started.insert(peer, *conf);
                 }
-                Ctl::Listen { .. } | Ctl::Rpki { .. } | Ctl::Bmp { .. } | Ctl::Listeners { .. } => {}
+                Ctl::Listen { .. } | Ctl::Rpki { .. } | Ctl::Bmp { .. } | Ctl::Listeners { .. } | Ctl::Keys { .. } => {}
                 Ctl::Adopt(l) => self.adopted(*l),
                 Ctl::Rest(_) => unreachable!(),
                 Ctl::Stop { peer, .. } => {

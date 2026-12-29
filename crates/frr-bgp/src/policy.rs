@@ -5,10 +5,14 @@ use crate::config::PeerAf;
 use crate::wire::attr::{self, Attrs};
 use crate::wire::aspath;
 use crate::wire::nlri::{self, Family, KeyRef, Prefix, RouteDist};
+use find::{ByPrefix, ByValue, Expressions, Map, Plan};
 use regex::Regex;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
+
+mod find;
 
 #[derive(Clone, Debug)]
 pub struct PrefixRule {
@@ -62,6 +66,17 @@ impl PrefixRule {
     }
 }
 
+/// What comes after an entry of a route map.
+enum Step {
+    /// It is not about such routes.
+    Skip,
+    NoMatch,
+    /// Nothing more; is the route permitted?
+    End(bool),
+    /// It matched. Go on with the entries that have at least this number.
+    On(u32),
+}
+
 /// Rules by sequence number; the implicit end is deny.
 #[derive(Clone, Default)]
 pub struct PrefixList {
@@ -70,14 +85,10 @@ pub struct PrefixList {
     index: OnceLock<PrefixIndex>,
 }
 
-/// Where the rules of a list are that can match a prefix. Lists made from the
-/// registries have thousands, too many to compare every route with each.
-#[derive(Clone, Default)]
+/// Where the rules are that can match a prefix.
+#[derive(Clone)]
 struct PrefixIndex {
-    /// The numbers of the rules with this prefix, in order.
-    by_prefix: HashMap<Prefix, Vec<u32>, foldhash::fast::FixedState>,
-    /// The lengths of these prefixes, ascending.
-    lengths: Vec<u8>,
+    by_prefix: ByPrefix,
     /// `any` and those with wildcards.
     others: Vec<u32>,
 }
@@ -108,43 +119,90 @@ impl PrefixList {
         if self.rules.len() <= SHORT_LIST {
             return self.rules.values().find(|r| r.matches(p)).is_some_and(|r| r.permit);
         }
-        let ix = self.index.get_or_init(|| PrefixIndex::new(&self.rules));
-        let matches = |seq: &u32| self.rules[seq].matches(p);
-        let mut first = ix.others.iter().copied().find(matches);
-        for len in ix.lengths.iter().copied().take_while(|l| *l <= p.len) {
-            if let Some(seqs) = Prefix::new(p.addr, len).and_then(|p| ix.by_prefix.get(&p)) {
-                let found = seqs.iter().copied().take_while(|s| first.is_none_or(|f| *s < f)).find(matches);
-                first = found.or(first);
+        let ix = self.index.get_or_init(|| {
+            let by_itself = |r: &PrefixRule| !r.any && r.wild.is_none();
+            PrefixIndex {
+                by_prefix: ByPrefix::new(self.rules.iter().filter(|r| by_itself(r.1)).map(|(seq, r)| (r.prefix.addr, r.prefix.len, *seq))),
+                others: self.rules.iter().filter(|r| !by_itself(r.1)).map(|r| *r.0).collect(),
             }
-        }
-        first.is_some_and(|seq| self.rules[&seq].permit)
-    }
-}
-
-impl PrefixIndex {
-    fn new(rules: &BTreeMap<u32, PrefixRule>) -> PrefixIndex {
-        let mut ix = PrefixIndex::default();
-        for (seq, r) in rules {
-            if r.any || r.wild.is_some() {
-                ix.others.push(*seq);
-            } else {
-                ix.by_prefix.entry(r.prefix).or_default().push(*seq);
-            }
-        }
-        ix.lengths = ix.by_prefix.keys().map(|p| p.len).collect::<BTreeSet<_>>().into_iter().collect();
-        ix
+        });
+        let matches = |seq: u32| self.rules[&seq].matches(p);
+        let other = ix.others.iter().copied().find(|n| matches(*n));
+        ix.by_prefix.first(p.addr, p.len, other, matches).is_some_and(|seq| self.rules[&seq].permit)
     }
 }
 
 /// Rules by sequence number: permit or deny, and what they match.
 pub type Rules<T> = BTreeMap<u32, (bool, T)>;
 
-#[derive(Clone, Debug, Default)]
-pub struct RegexList(pub Rules<Regex>);
+/// Rules, and what finds the first of them that matches. This is made when it is needed.
+#[derive(Clone)]
+pub struct Indexed<T, I> {
+    rules: Rules<T>,
+    index: OnceLock<I>,
+}
+
+impl<T, I> Default for Indexed<T, I> {
+    fn default() -> Self {
+        Indexed { rules: Rules::new(), index: OnceLock::new() }
+    }
+}
+impl<T: std::fmt::Debug, I> std::fmt::Debug for Indexed<T, I> {
+    // `Changes::between` compares this text.
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.rules.fmt(f)
+    }
+}
+impl<T, I> Indexed<T, I> {
+    pub fn rules(&self) -> &Rules<T> {
+        &self.rules
+    }
+    pub fn rules_mut(&mut self) -> &mut Rules<T> {
+        self.index.take();
+        &mut self.rules
+    }
+    fn permits(&self, n: u32) -> bool {
+        self.rules[&n].0
+    }
+}
+
+pub type RegexList = Indexed<Regex, Expressions>;
 
 impl RegexList {
-    pub fn permits(&self, s: &str) -> bool {
-        self.0.values().find(|(_, r)| r.is_match(s)).is_some_and(|r| r.0)
+    /// The first rule that matches.
+    fn first(&self, s: &str) -> Option<u32> {
+        self.index.get_or_init(|| Expressions::new(self.rules.iter().map(|(n, r)| (*n, &r.1)))).first(s)
+    }
+    pub fn permits_text(&self, s: &str) -> bool {
+        self.first(s).is_some_and(|n| self.permits(n))
+    }
+}
+
+/// Of a standard community list: the communities of each rule.
+pub type ValueList = Indexed<Vec<Vec<u8>>, ByValue>;
+
+impl ValueList {
+    fn first(&self, b: &[u8], fits: impl Fn(&Vec<Vec<u8>>) -> bool) -> bool {
+        if self.rules.len() <= SHORT_LIST {
+            return self.rules.values().find(|r| fits(&r.1)).is_some_and(|r| r.0);
+        }
+        self.index().first(b, self.width(), |n| fits(&self.rules[&n].1)).is_some_and(|n| self.permits(n))
+    }
+    /// The first rule that has this community.
+    fn permits_one(&self, one: &[u8]) -> bool {
+        if self.rules.len() <= SHORT_LIST || one.len() != self.width() || find::is_wild(one) {
+            return self.rules.values().find(|(_, v)| v.iter().any(|x| x[..] == *one)).is_some_and(|r| r.0);
+        }
+        // Rules that name all communities are not in the index.
+        let others = self.index().others().iter().copied().find(|n| self.rules[n].1.iter().any(|x| x[..] == *one));
+        self.index().with(one).into_iter().chain(others).min().is_some_and(|n| self.permits(n))
+    }
+    fn index(&self) -> &ByValue {
+        self.index.get_or_init(|| ByValue::new(self.rules.iter().map(|(n, r)| (*n, &r.1))))
+    }
+    /// Octets of a community.
+    fn width(&self) -> usize {
+        self.rules.values().find_map(|r| r.1.first()).map_or(4, Vec::len)
     }
 }
 
@@ -157,7 +215,7 @@ pub fn cisco_regex(s: &str) -> Result<Regex, String> {
 /// (4, 8 or 12 octets); expanded lists match the textual form.
 #[derive(Clone, Debug)]
 pub enum CommList {
-    Standard(Rules<Vec<Vec<u8>>>),
+    Standard(ValueList),
     Expanded(RegexList),
 }
 
@@ -165,31 +223,27 @@ impl CommList {
     fn contains(b: &[u8], v: &[u8]) -> bool {
         b.chunks_exact(v.len()).any(|c| c == v)
     }
-    pub fn permits(&self, b: &[u8], text: impl Fn() -> String, exact: bool, any: bool) -> bool {
+    /// `text`: whether the communities as text are permitted by such a list.
+    pub fn permits(&self, b: &[u8], text: impl FnOnce(&RegexList) -> bool, exact: bool, any: bool) -> bool {
         match self {
-            CommList::Standard(rules) => rules
-                .values()
-                .find(|(_, vals)| {
-                    let hit = |v: &Vec<u8>| Self::contains(b, v) || (v.len() == 4 && v[..] == [0; 4]);
-                    if exact {
-                        b.len() == vals.iter().map(|v| v.len()).sum::<usize>() && vals.iter().all(hit)
-                    } else if any {
-                        vals.iter().any(hit)
-                    } else {
-                        vals.iter().all(hit)
-                    }
-                })
-                .is_some_and(|r| r.0),
-            CommList::Expanded(r) => r.permits(&text()),
+            CommList::Standard(l) => l.first(b, |vals| {
+                let hit = |v: &Vec<u8>| Self::contains(b, v) || find::is_wild(v);
+                if exact {
+                    b.len() == vals.iter().map(|v| v.len()).sum::<usize>() && vals.iter().all(hit)
+                } else if any {
+                    vals.iter().any(hit)
+                } else {
+                    vals.iter().all(hit)
+                }
+            }),
+            CommList::Expanded(r) => text(r),
         }
     }
     /// Used by `set comm-list X delete`: is this single community permitted?
     fn permits_one(&self, one: &[u8], text: String) -> bool {
         match self {
-            CommList::Standard(rules) => {
-                rules.values().find(|(_, v)| v.iter().any(|x| x[..] == *one)).is_some_and(|r| r.0)
-            }
-            CommList::Expanded(r) => r.permits(&text),
+            CommList::Standard(l) => l.permits_one(one),
+            CommList::Expanded(r) => r.permits_text(&text),
         }
     }
 }
@@ -304,7 +358,7 @@ impl Which {
         match self {
             Which::All => true,
             Which::These(v) => v.contains(&asn),
-            Which::List(l) => p.as_path_lists.get(l).is_some_and(|l| l.0.values().any(|(_, r)| r.is_match(&asn.to_string()))),
+            Which::List(l) => p.as_path_lists.get(l).is_some_and(|l| l.first(&asn.to_string()).is_some()),
         }
     }
 }
@@ -397,21 +451,46 @@ pub struct RmEntry {
     pub flow: Flow,
 }
 
-pub type RouteMap = BTreeMap<u32, RmEntry>;
+/// Entries by sequence number.
+#[derive(Clone, Default)]
+pub struct RouteMap {
+    entries: BTreeMap<u32, RmEntry>,
+    /// None if it is not worth it.
+    plan: Option<Plan>,
+}
+
+impl std::fmt::Debug for RouteMap {
+    // `Changes::between` compares this text.
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.entries.fmt(f)
+    }
+}
+impl std::ops::Deref for RouteMap {
+    type Target = BTreeMap<u32, RmEntry>;
+    fn deref(&self) -> &BTreeMap<u32, RmEntry> {
+        &self.entries
+    }
+}
+impl RouteMap {
+    pub fn insert(&mut self, seq: u32, e: RmEntry) {
+        self.plan = None;
+        self.entries.insert(seq, e);
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Policies {
-    /// (is IPv6, name). Access lists are stored as prefix lists under "acl:<name>".
-    pub prefix_lists: HashMap<(bool, String), PrefixList>,
-    pub as_path_lists: HashMap<String, RegexList>,
-    pub comm_lists: HashMap<String, CommList>,
-    pub lcomm_lists: HashMap<String, CommList>,
-    pub ecomm_lists: HashMap<String, CommList>,
-    pub route_maps: HashMap<String, RouteMap>,
+    /// For IPv4 and IPv6. Access lists are stored as prefix lists under "acl:<name>".
+    pub prefix_lists: [Map<String, PrefixList>; 2],
+    pub as_path_lists: Map<String, RegexList>,
+    pub comm_lists: Map<String, CommList>,
+    pub lcomm_lists: Map<String, CommList>,
+    pub ecomm_lists: Map<String, CommList>,
+    pub route_maps: Map<String, RouteMap>,
     /// (permit, address, mask)
-    pub mac_lists: HashMap<String, Rules<([u8; 6], [u8; 6])>>,
+    pub mac_lists: Map<String, Rules<([u8; 6], [u8; 6])>>,
     /// Alias to the communities it stands for, as text.
-    pub aliases: HashMap<String, Vec<String>>,
+    pub aliases: Map<String, Vec<String>>,
 }
 
 /// Which policies differ between two configurations. A route map counts as
@@ -425,11 +504,11 @@ pub struct Changes {
 
 impl Changes {
     pub fn between(old: &Policies, new: &Policies) -> Changes {
-        fn diff<K: Clone + Eq + std::hash::Hash, V: std::fmt::Debug>(a: &HashMap<K, V>, b: &HashMap<K, V>) -> HashSet<K> {
+        fn diff<K: Clone + Eq + std::hash::Hash, V: std::fmt::Debug>(a: &Map<K, V>, b: &Map<K, V>) -> HashSet<K> {
             let text = |v: Option<&V>| v.map(|v| format!("{v:?}"));
             a.keys().chain(b.keys()).filter(|k| text(a.get(k)) != text(b.get(k))).cloned().collect()
         }
-        let pl = diff(&old.prefix_lists, &new.prefix_lists);
+        let pl = [0, 1].map(|v6| diff(&old.prefix_lists[v6], &new.prefix_lists[v6]));
         let comm = diff(&old.comm_lists, &new.comm_lists);
         let lcomm = diff(&old.lcomm_lists, &new.lcomm_lists);
         let ecomm = diff(&old.ecomm_lists, &new.ecomm_lists);
@@ -441,7 +520,7 @@ impl Changes {
             let hit = |e: &RmEntry| {
                 e.call.as_ref().is_some_and(|c| maps.contains(c))
                     || e.matches.iter().any(|m| match m {
-                        Match::PrefixList(v6, n) | Match::NextHopList(v6, n) | Match::RouteSource(v6, n) => pl.contains(&(*v6, n.clone())),
+                        Match::PrefixList(v6, n) | Match::NextHopList(v6, n) | Match::RouteSource(v6, n) => pl[*v6 as usize].contains(n),
                         Match::AsPath(n) => paths.contains(n),
                         Match::Community(n, ..) => comm.contains(n),
                         Match::LargeCommunity(n, ..) => lcomm.contains(n),
@@ -469,7 +548,7 @@ impl Changes {
             }
             maps.extend(more);
         }
-        Changes { prefix_lists: pl.into_iter().map(|x| x.1).collect(), as_path_lists: paths, route_maps: maps }
+        Changes { prefix_lists: pl.into_iter().flatten().collect(), as_path_lists: paths, route_maps: maps }
     }
 
     fn any(&self, maps: &[&Option<String>], prefix: &[&Option<String>], paths: &Option<String>) -> bool {
@@ -564,6 +643,22 @@ pub struct RmCtx {
     pub view: Option<Attrs>,
     /// Sequence number of the last entry that matched.
     pub seq: Option<u32>,
+    pub texts: RefCell<Texts>,
+}
+
+/// What regular expressions look at, kept for the next one. For the path, the communities, the
+/// large and the extended ones: what it was made from, and the text.
+#[derive(Clone, Debug, Default)]
+pub struct Texts([Option<(Blob, String)>; 4]);
+
+impl Texts {
+    fn get(&mut self, which: usize, of: &Blob, make: impl FnOnce() -> String) -> &str {
+        let t = &mut self.0[which];
+        if !t.as_ref().is_some_and(|t| t.0.ptr_eq(of)) {
+            *t = None;
+        }
+        &t.get_or_insert_with(|| (of.clone(), make())).1
+    }
 }
 
 /// The next hop, and the link-local one if there are two.
@@ -645,8 +740,11 @@ impl Policies {
         }
         v
     }
+    pub fn prefix_list(&self, v6: bool, name: &str) -> Option<&PrefixList> {
+        self.prefix_lists[v6 as usize].get(name)
+    }
     pub fn prefix_permitted(&self, list: &str, p: &Prefix) -> bool {
-        let l = self.prefix_lists.get(&(p.addr.is_ipv6(), list.to_string()));
+        let l = self.prefix_list(p.addr.is_ipv6(), list);
         // An access list without rules denies, unlike a prefix list.
         l.is_some_and(|l| if list.starts_with("acl:") { l.first(p) } else { l.permits(p) })
     }
@@ -658,7 +756,7 @@ impl Policies {
     }
 
     pub fn as_path_permitted(&self, list: &str, a: &Attrs) -> bool {
-        self.as_path_lists.get(list).is_some_and(|l| l.permits(&aspath::to_string(&a.as_path)))
+        self.as_path_lists.get(list).is_some_and(|l| l.permits_text(&aspath::to_string(&a.as_path)))
     }
 
     /// Run a route map. Returns false when the route is denied. An undefined
@@ -667,50 +765,104 @@ impl Policies {
         self.run_depth(map, a, c, 0)
     }
 
+    /// To be called when all is there, before maps are run: long ones are much slower without.
+    pub fn prepare(&mut self) {
+        let mut maps = std::mem::take(&mut self.route_maps);
+        maps.values_mut().for_each(|m| m.plan = Plan::new(m, self));
+        self.route_maps = maps;
+    }
+
     fn run_depth(&self, map: &str, a: &mut Attrs, c: &mut RmCtx, depth: u32) -> bool {
         // FRR's limit.
         if depth > 10 {
             return false;
         }
         let Some(m) = self.route_maps.get(map).filter(|m| !m.is_empty()) else { return false };
+        if let Some(plan) = &m.plan {
+            return self.run_plan(m, plan, a, c, depth);
+        }
         // What holds at the end of the map. An entry that does not match denies, also
         // after one that did and has `on-match`; one that does not apply to such routes
         // at all changes nothing.
         let mut result = true;
         let mut from = 0;
-        for (seq, e) in m {
+        for (seq, e) in m.iter() {
             if *seq < from {
                 continue;
             }
-            match self.entry(e, a, c) {
-                None => continue,
-                Some(false) => {
-                    result = false;
-                    continue;
+            match self.step(*seq, e, a, c, depth) {
+                Step::Skip => {}
+                Step::NoMatch => result = false,
+                Step::End(permit) => return permit,
+                Step::On(n) => {
+                    result = true;
+                    from = n;
                 }
-                Some(true) => {}
-            }
-            if depth == 0 {
-                c.seq = Some(*seq);
-            }
-            if !e.permit {
-                return false;
-            }
-            for s in &e.sets {
-                self.set(s, a, c);
-            }
-            // A missing map changes nothing.
-            if e.call.as_ref().is_some_and(|n| self.route_maps.contains_key(n) && !self.run_depth(n, a, c, depth + 1)) {
-                return false;
-            }
-            result = true;
-            match e.flow {
-                Flow::Exit => return true,
-                Flow::Next => {}
-                Flow::Goto(n) => from = n,
             }
         }
         result
+    }
+
+    /// The same, but only entries that can match are looked at. The others do not match.
+    fn run_plan(&self, m: &RouteMap, plan: &Plan, a: &mut Attrs, c: &mut RmCtx, depth: u32) -> bool {
+        let mut places = vec![];
+        plan.places(c.view.as_ref().unwrap_or(a), c, &mut places);
+        let mut result = true;
+        // The first entry of which nothing is known, and where to go on in `places`.
+        let (mut next, mut i) = (0, 0);
+        while let Some(at) = places.get(i).map(|p| *p as usize) {
+            i += 1;
+            if at < next {
+                continue;
+            }
+            if at > next {
+                result = false;
+            }
+            next = at + 1;
+            let seq = plan.numbers.0[at];
+            let e = &m.entries[&seq];
+            match self.step(seq, e, a, c, depth) {
+                Step::Skip => {}
+                Step::NoMatch => result = false,
+                Step::End(permit) => return permit,
+                Step::On(n) => {
+                    result = true;
+                    next = next.max(plan.numbers.place(n));
+                    if plan.depends_on_attributes() && (!e.sets.is_empty() || e.call.is_some()) {
+                        plan.places(c.view.as_ref().unwrap_or(a), c, &mut places);
+                        i = 0;
+                    }
+                }
+            }
+        }
+        result && next == plan.numbers.len()
+    }
+
+    /// What one entry does with the route.
+    fn step(&self, seq: u32, e: &RmEntry, a: &mut Attrs, c: &mut RmCtx, depth: u32) -> Step {
+        match self.entry(e, a, c) {
+            None => return Step::Skip,
+            Some(false) => return Step::NoMatch,
+            Some(true) => {}
+        }
+        if depth == 0 {
+            c.seq = Some(seq);
+        }
+        if !e.permit {
+            return Step::End(false);
+        }
+        for s in &e.sets {
+            self.set(s, a, c);
+        }
+        // A missing map changes nothing.
+        if e.call.as_ref().is_some_and(|n| self.route_maps.contains_key(n) && !self.run_depth(n, a, c, depth + 1)) {
+            return Step::End(false);
+        }
+        match e.flow {
+            Flow::Exit => Step::End(true),
+            Flow::Next => Step::On(0),
+            Flow::Goto(n) => Step::On(n),
+        }
     }
 
     /// Do all conditions hold? `None`: none of them is about this kind of route.
@@ -748,15 +900,21 @@ impl Policies {
             Match::NextHopList(v6, n) => route_v6 == Some(*v6) && next_hops(a).any(|h| h.is_ipv6() == *v6 && self.prefix_permitted(n, &Prefix::host(h))),
             Match::NextHop(x) => next_hops(a).any(|h| h == *x),
             Match::NextHopLen(v6, n) => *n == 32 && next_hops(a).any(|h| h.is_ipv6() == *v6),
-            Match::AsPath(n) => self.as_path_permitted(n, a),
+            Match::AsPath(n) => {
+                let mut t = c.texts.borrow_mut();
+                self.as_path_lists.get(n).is_some_and(|l| l.permits_text(t.get(0, &a.as_path, || aspath::to_string(&a.as_path))))
+            }
             Match::Community(n, exact, any) => {
-                self.comm_lists.get(n).is_some_and(|l| l.permits(&a.comm, || attr::comm_string(a), *exact, *any))
+                let text = |l: &RegexList| l.permits_text(c.texts.borrow_mut().get(1, &a.comm, || attr::comm_string(a)));
+                self.comm_lists.get(n).is_some_and(|l| l.permits(&a.comm, text, *exact, *any))
             }
             Match::LargeCommunity(n, exact, any) => {
-                self.lcomm_lists.get(n).is_some_and(|l| l.permits(&a.lcomm, || attr::lcomm_string(a), *exact, *any))
+                let text = |l: &RegexList| l.permits_text(c.texts.borrow_mut().get(2, &a.lcomm, || attr::lcomm_string(a)));
+                self.lcomm_lists.get(n).is_some_and(|l| l.permits(&a.lcomm, text, *exact, *any))
             }
             Match::ExtCommunity(n, exact, any) => {
-                self.ecomm_lists.get(n).is_some_and(|l| l.permits(&a.ecomm, || attr::ecomm_string(a), *exact, *any))
+                let text = |l: &RegexList| l.permits_text(c.texts.borrow_mut().get(3, &a.ecomm, || attr::ecomm_string(a)));
+                self.ecomm_lists.get(n).is_some_and(|l| l.permits(&a.ecomm, text, *exact, *any))
             }
             // Without the attribute it is 0.
             Match::Metric(v) => *v == if a.has(attr::F_MED) { a.med } else { 0 },
@@ -1003,5 +1161,155 @@ mod tests {
             }
         }
         assert!((10_000..90_000).contains(&permitted), "{permitted}");
+    }
+
+    fn dice() -> impl FnMut(u32) -> u32 {
+        let mut x = 7u32;
+        move |n| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            (x >> 8) % n
+        }
+    }
+
+    fn compiled(text: &str) -> Policies {
+        let (c, w) = crate::config::Tree::parse(text).unwrap().compile().unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        Policies::clone(&c.policies)
+    }
+
+    /// Long lists of communities and expressions give the same answers as going through
+    /// all their rules.
+    #[test]
+    fn long_lists() {
+        let mut below = dice();
+        let mut permitted = 0;
+        for round in 0..60 {
+            let mut text = String::new();
+            for i in 0..5 + round * 2 {
+                let act = ["permit", "deny"][below(3) as usize / 2];
+                let mut some = |of: &dyn Fn(u32) -> String| (0..1 + below(3)).map(|_| of(below(40))).collect::<Vec<_>>().join(" ");
+                let c = some(&|n| format!("1:{n}"));
+                let l = some(&|n| format!("1:2:{n}"));
+                let seq = i * 7 % 200 + 1;
+                text += &format!("bgp community-list standard C seq {seq} {act} {}\n", if below(150) == 0 { "0:0" } else { &c });
+                text += &format!("bgp large-community-list standard L seq {seq} {act} {l}\n");
+                text += &format!("bgp community-list expanded E seq {seq} {act} _1:{}[0-9]_\n", below(60));
+                text += &format!("bgp as-path access-list A seq {seq} {act} {}\n", [format!("_{}_", below(90)), format!("^{}_", below(90)), format!("^[0-9]+_({}|{})$", below(90), below(90))][below(3) as usize]);
+            }
+            let p = compiled(&text);
+            for _ in 0..200 {
+                let mut a = Attrs { as_path: aspath::from_seq(&(0..below(6)).map(|_| 1 + below(90)).collect::<Vec<_>>()), ..Default::default() };
+                a.set_communities((0..below(6)).map(|_| 1 << 16 | below(40)).collect());
+                a.lcomm = attr::canon_list(&(0..below(6)).flat_map(|_| [1, 2, below(40)].map(u32::to_be_bytes).concat()).collect::<Vec<u8>>(), 12);
+                for (l, b) in [(&p.comm_lists["C"], &a.comm), (&p.lcomm_lists["L"], &a.lcomm)] {
+                    let CommList::Standard(rules) = l else { panic!() };
+                    for (exact, any) in [(false, false), (true, false), (false, true)] {
+                        let hit = |v: &Vec<u8>| CommList::contains(b, v) || v[..] == [0; 4];
+                        let fits = |v: &Vec<Vec<u8>>| if any { v.iter().any(hit) } else { v.iter().all(hit) && (!exact || v.concat().len() == b.len()) };
+                        let expected = rules.rules().values().find(|r| fits(&r.1)).is_some_and(|r| r.0);
+                        assert_eq!(l.permits(b, |_| panic!(), exact, any), expected, "{b:?} {exact} {any} in {l:?}");
+                        permitted += expected as usize;
+                    }
+                }
+                let CommList::Standard(rules) = &p.comm_lists["C"] else { panic!() };
+                for c in a.comm.chunks_exact(4) {
+                    let expected = rules.rules().values().find(|r| r.1.iter().any(|x| x == c)).is_some_and(|r| r.0);
+                    assert_eq!(rules.permits_one(c), expected);
+                }
+                let CommList::Expanded(e) = &p.comm_lists["E"] else { panic!() };
+                for (l, t) in [(e, attr::comm_string(&a)), (&p.as_path_lists["A"], aspath::to_string(&a.as_path))] {
+                    let expected = l.rules().values().find(|r| r.1.is_match(&t)).is_some_and(|r| r.0);
+                    assert_eq!(l.permits_text(&t), expected, "{t} in {l:?}");
+                    permitted += expected as usize;
+                }
+            }
+        }
+        assert!((5_000..60_000).contains(&permitted), "{permitted}");
+    }
+
+    /// Looking only at the entries that can match makes no difference.
+    #[test]
+    fn long_route_maps() {
+        let mut below = dice();
+        let (mut permitted, mut planned, mut matched) = (0, 0, HashSet::new());
+        for round in 0..100 {
+            let mut text = String::new();
+            for i in 0..12 {
+                for r in 0..below(4) {
+                    let act = ["permit", "deny"][below(4) as usize / 3];
+                    let le = ["", " le 24", " le 32"][below(3) as usize];
+                    text += &format!("ip prefix-list P{i} seq {} {act} 10.{}.0.0/16{le}\n", r + 1, below(6));
+                    text += &format!("ipv6 prefix-list P{i} seq {} {act} 2001:db8:{}::/48 le 64\n", r + 1, below(6));
+                    text += &format!("access-list P{i} seq {} {act} 10.{}.0.0/16\n", r + 1, below(6));
+                    text += &format!("bgp community-list standard C{i} seq {} {act} 1:{} 1:{}\n", r + 1, below(6), below(6));
+                    text += &format!("bgp large-community-list standard C{i} seq {} {act} 1:1:{}\n", r + 1, below(6));
+                    text += &format!("bgp extcommunity-list standard C{i} seq {} {act} rt 1:{}\n", r + 1, below(6));
+                    text += &format!("bgp as-path access-list A{i} seq {} {act} _{}_\n", r + 1, below(6));
+                }
+            }
+            text += "ip prefix-list ANY permit any\n";
+            for map in ["M", "N"] {
+                for i in 0..4 + below(20) {
+                    text += &format!("route-map {map} {} {}\n", ["permit", "deny"][below(5) as usize / 4], 10 * i + 10);
+                    for _ in 0..below(3) {
+                        let n = below(14);
+                        text += &match below(12) {
+                            0..4 => format!(" match ip address prefix-list P{n}\n"),
+                            4 => format!(" match ipv6 address prefix-list P{n}\n"),
+                            5 => format!(" match ip address P{n}\n"),
+                            6 => format!(" match community C{n}{}\n", ["", " exact-match", " any"][below(3) as usize]),
+                            7 => format!(" match large-community C{n}\n"),
+                            8 => format!(" match extcommunity C{n}\n"),
+                            9 => format!(" match as-path A{n}\n"),
+                            10 => " match ip address prefix-list ANY\n".into(),
+                            _ => format!(" match metric {}\n", below(2)),
+                        };
+                    }
+                    let n = below(6);
+                    text += &match below(7) {
+                        0 => format!(" set community 1:{n} additive\n"),
+                        1 => format!(" set community 1:{n}\n"),
+                        2 => format!(" set large-community 1:1:{n} additive\n"),
+                        3 => format!(" set comm-list C{n} delete\n"),
+                        4 => format!(" set extcommunity rt 1:{n}\n"),
+                        _ => format!(" set local-preference {i}\n"),
+                    };
+                    match below(5) {
+                        0 | 1 => text += " on-match next\n",
+                        2 => text += &format!(" on-match goto {}\n", 10 * i + 15 + below(50)),
+                        _ => {}
+                    }
+                    if map == "M" && below(8) == 0 {
+                        text += " call N\n";
+                    }
+                }
+            }
+            let p = compiled(&text);
+            planned += p.route_maps.values().filter(|m| m.plan.is_some()).count();
+            let mut all = p.clone();
+            all.route_maps.values_mut().for_each(|m| m.plan = None);
+            for i in 0..100 {
+                let mut a = Attrs { as_path: aspath::from_seq(&[below(6) + 1, below(6) + 1]), ..Default::default() };
+                a.set_communities((0..below(4)).map(|_| 1 << 16 | below(6)).collect());
+                a.lcomm = attr::canon_list(&(0..below(3)).flat_map(|_| [1, 1, below(6)].map(u32::to_be_bytes).concat()).collect::<Vec<u8>>(), 12);
+                a.ecomm = attr::canon_list(&(0..below(3)).flat_map(|_| [0, 2, 0, 1, 0, 0, 0, below(6) as u8]).collect::<Vec<u8>>(), 8);
+                let prefix = match below(5) {
+                    0 => format!("2001:db8:{}::/{}", below(6), 48 + below(20)),
+                    _ => format!("10.{}.0.0/{}", below(6), 14 + below(12)),
+                };
+                let view = (i % 10 == 0).then(|| a.clone());
+                let prefix: Option<Prefix> = (i % 15 != 1).then(|| prefix.parse().unwrap());
+                let go = |p: &Policies| {
+                    let (mut a, mut c) = (a.clone(), RmCtx { prefix, view: view.clone(), ebgp: true, ..Default::default() });
+                    let r = p.run("M", &mut a, &mut c);
+                    (r, a, c.seq)
+                };
+                let (one, other) = (go(&p), go(&all));
+                assert!(one == other, "round {round}: {prefix:?} {a:?}\n{one:?}\n{other:?}\n{text}");
+                permitted += one.0 as usize;
+                matched.insert(one.2);
+            }
+        }
+        assert!((1_000..9_000).contains(&permitted) && planned > 130 && matched.len() > 15, "{permitted} {planned} {matched:?}");
     }
 }

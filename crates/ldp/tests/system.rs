@@ -748,6 +748,8 @@ fn labels_for_an_igp_go_on() {
         known.values().flatten().count() == 2
     });
     assert!(up(&ha, "3.3.3.3") && known[&want[2]].is_none());
+    // The labels do not need the sessions of the one between, which can come up later.
+    eventually("the other sessions", 20, || up(&ha, "2.2.2.2") && up(&hb, "3.3.3.3") && up(&hc, "2.2.2.2"));
     std::thread::sleep(secs(1));
     let before = [&ha, &hb, &hc].map(sessions);
     let start = Instant::now();

@@ -15,9 +15,8 @@ use crate::wire::{self, Notification, Rd, HEADER_LEN};
 use crossbeam_channel::Sender;
 use module_api::kernel::vrfs_are_new;
 use socket2::{Domain, Socket, Type};
-use sys::{setopt, Addr};
-use zerocopy::{Immutable, IntoBytes};
-use std::collections::{HashMap, VecDeque};
+use sys::setopt;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -51,7 +50,28 @@ struct Entry {
     vrf: Option<String>,
     addr: IpAddr,
     password: Option<String>,
+    /// From a listen range, which has the password for all its neighbours.
+    dynamic: bool,
+    /// The refusal of its connections was logged.
+    refused: bool,
     tx: mpsc::UnboundedSender<Cmd>,
+}
+
+impl Entry {
+    fn new(peer: u16, c: &PeerConf, sess: &SessionConf) -> (Entry, mpsc::UnboundedReceiver<Cmd>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Entry { peer, vrf: sess.vrf.clone(), addr: c.addr, password: c.password.clone(), dynamic: c.dynamic, refused: false, tx }, rx)
+    }
+
+    /// Do connections from this neighbour come to the sockets of that VRF?
+    fn arrives(&self, vrf: &Option<String>) -> bool {
+        self.vrf == *vrf || vrf.is_none() && beside(&self.vrf, self.addr)
+    }
+
+    /// The key that the listening sockets need for this neighbour alone.
+    fn own_key(&self) -> Option<&str> {
+        self.password.as_deref().filter(|_| !self.dynamic)
+    }
 }
 
 struct Accepted {
@@ -66,6 +86,8 @@ struct Accepted {
 struct Listener {
     fds: Vec<Arc<TcpListener>>,
     tasks: JoinSet<()>,
+    /// The kernel drops what comes from here without the right password.
+    checked: HashSet<Prefix>,
 }
 
 impl Listener {
@@ -93,16 +115,45 @@ impl Listener {
         }
     }
 
-    fn set_key(&self, addr: IpAddr, key: Option<&str>) {
-        for fd in &self.fds {
-            // An IPv4 key does not fit the IPv6 socket and the other way round.
-            if fd.local_addr().is_ok_and(|a| a.is_ipv4() == addr.is_ipv4()) {
-                if let (Err(e), true) = (set_md5(&**fd, addr, key), key.is_some()) {
-                    module_api::error!("{addr}: TCP MD5: {e}");
-                }
-            }
+    /// Have the kernel check the password of who connects from these addresses.
+    fn set_key(&mut self, of: Prefix, key: Option<&str>) {
+        let of = Prefix { addr: scope::bare(of.addr), ..of };
+        let fds = self.fds.iter().filter(|fd| fd.local_addr().is_ok_and(|a| a.is_ipv4() == of.addr.is_ipv4()));
+        if key_all(fds.map(|fd| &**fd), of, key) {
+            self.checked.insert(of);
+        } else {
+            self.checked.remove(&of);
         }
     }
+
+    fn checks(&self, a: IpAddr) -> bool {
+        let a = scope::bare(a);
+        self.checked.contains(&Prefix::host(a)) || self.checked.iter().any(|p| p.contains_addr(a))
+    }
+}
+
+/// All keys that belong to the sockets of a VRF.
+fn keys(vrf: &Option<String>, peers: &HashMap<u16, Entry>, ranges: &HashMap<Option<String>, Vec<(Prefix, String)>>) -> Vec<(Prefix, String)> {
+    let own = peers.values().filter(|e| e.arrives(vrf)).filter_map(|e| Some((Prefix::host(scope::bare(e.addr)), e.own_key()?.to_string())));
+    ranges.get(vrf).into_iter().flatten().cloned().chain(own).collect()
+}
+
+/// Set a key for listening sockets, which are of the same address family. `true`: from now on
+/// the kernel drops everything from there that is not signed with it.
+fn key_all<'a, S: AsRawFd + 'a>(fds: impl Iterator<Item = &'a S>, of: Prefix, key: Option<&str>) -> bool {
+    let mut ok = key.is_some();
+    for fd in fds {
+        if let (Err(e), true) = (set_md5(fd, of, key), key.is_some()) {
+            let one = of == Prefix::host(of.addr);
+            let why = match e.raw_os_error() {
+                Some(libc::ENOPROTOOPT) if !one => "the password of a listen range needs Linux 4.13".into(),
+                _ => format!("TCP MD5: {e}"),
+            };
+            module_api::error!("{}: {why}; connections from there are refused", if one { of.addr.to_string() } else { of.to_string() });
+            ok = false;
+        }
+    }
+    ok
 }
 
 impl Drop for Listener {
@@ -136,6 +187,8 @@ pub fn listening() -> Vec<(Option<String>, i32, SocketAddr)> {
 pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Event>, opt: Options) {
     let mut peers: HashMap<u16, Entry> = HashMap::new();
     let mut listeners: HashMap<Option<String>, Listener> = HashMap::new();
+    // Passwords of listen ranges.
+    let mut ranges: HashMap<Option<String>, Vec<(Prefix, String)>> = HashMap::new();
     let mut default = false;
     let mut rpki: HashMap<Option<String>, JoinSet<()>> = HashMap::new();
     let mut bmp: HashMap<u32, JoinSet<()>> = HashMap::new();
@@ -150,21 +203,31 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                 None => break,
                 Some(Ctl::Start { peer, conf, sess, stats }) => {
                     // Incoming SYNs are checked against the listener's keys.
-                    let old = peers.get(&peer).is_some_and(|e| e.password.is_some());
-                    for v in [&sess.vrf, &None].into_iter().take(if beside(&sess.vrf, conf.addr) { 2 } else { 1 }) {
-                        if let Some(l) = listeners.get(v).filter(|_| conf.password.is_some() || old) {
-                            l.set_key(conf.addr, conf.password.as_deref());
+                    let (e, rx) = Entry::new(peer, &conf, &sess);
+                    let old = peers.get(&peer).filter(|o| o.own_key().is_some());
+                    for (v, l) in &mut listeners {
+                        if let Some(o) = old.filter(|o| o.arrives(v) && (o.addr != e.addr || e.own_key().is_none())) {
+                            l.set_key(Prefix::host(o.addr), None);
+                        }
+                        if e.own_key().is_some() && e.arrives(v) {
+                            l.set_key(Prefix::host(e.addr), e.own_key());
                         }
                     }
-                    let (tx, rx) = mpsc::unbounded_channel();
-                    peers.insert(peer, Entry { peer, vrf: sess.vrf.clone(), addr: conf.addr, password: conf.password.clone(), tx });
+                    peers.insert(peer, e);
                     let p = Task { peer, conf: *conf, sess: *sess, stats, engine: engine.clone(), other_as: false.into(), next: Default::default(), calm: calm.into(), back: acc_tx.clone() };
                     tasks.spawn(p.run(rx, None));
                 }
                 Some(Ctl::Adopt(l)) => {
                     EPOCH.fetch_max(l.epoch.saturating_add(1), Relaxed);
-                    let (tx, rx) = mpsc::unbounded_channel();
-                    peers.insert(l.peer, Entry { peer: l.peer, vrf: l.sess.vrf.clone(), addr: l.conf.addr, password: l.conf.password.clone(), tx });
+                    let (e, rx) = Entry::new(l.peer, &l.conf, &l.sess);
+                    if e.password.is_some() {
+                        // The socket has it, but maybe that process did not know if it failed. The
+                        // key of a dynamic neighbour comes from before ranges had keys.
+                        for (_, s) in listeners.iter_mut().filter(|(v, _)| e.arrives(v)) {
+                            s.set_key(Prefix::host(e.addr), e.own_key());
+                        }
+                    }
+                    peers.insert(l.peer, e);
                     let other_as = l.sess.dual_as.is_some() && l.neg.local_as != l.sess.local_as;
                     let p = Task { peer: l.peer, conf: l.conf, sess: l.sess, stats: l.stats, engine: engine.clone(), other_as: other_as.into(), next: Default::default(), calm: calm.into(), back: acc_tx.clone() };
                     let u = Up { epoch: l.epoch, neg: l.neg, fd: l.fd, families: l.families, out: l.out, queued: l.queued, before: Some((l.read, l.slow, l.at, l.more)) };
@@ -178,7 +241,24 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                             Err(e) => module_api::error!("cannot listen on port {}: {e}", opt.port),
                         }
                     }
-                    listeners.iter_mut().for_each(|(v, l)| l.accept(v, &acc_tx));
+                    for (v, l) in &mut listeners {
+                        for (of, key) in keys(v, &peers, &ranges) {
+                            l.set_key(of, Some(&key));
+                        }
+                        l.accept(v, &acc_tx);
+                    }
+                }
+                Some(Ctl::Keys { vrf, keys: new }) => {
+                    let old = ranges.insert(vrf.clone(), new).unwrap_or_default();
+                    if let Some(l) = listeners.get_mut(&vrf).filter(|_| ranges[&vrf] != old) {
+                        // That of a single address can take the place of a neighbour's own.
+                        for (of, _) in &old {
+                            l.set_key(*of, None);
+                        }
+                        for (of, key) in keys(&vrf, &peers, &ranges) {
+                            l.set_key(of, Some(&key));
+                        }
+                    }
                 }
                 Some(Ctl::Rest(step)) => {
                     calm = !matches!(step, Step::Resume);
@@ -214,13 +294,8 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                         default = on;
                     }
                     if on && opt.port != 0 && !listeners.contains_key(&vrf) {
-                        match listen(&vrf, &opt, &acc_tx) {
-                            Ok(l) => {
-                                for e in peers.values().filter(|e| (e.vrf == vrf || vrf.is_none() && beside(&e.vrf, e.addr)) && e.password.is_some()) {
-                                    l.set_key(e.addr, e.password.as_deref());
-                                }
-                                listeners.insert(vrf, l);
-                            }
+                        match listen(&vrf, &opt, keys(&vrf, &peers, &ranges), &acc_tx) {
+                            Ok(l) => drop(listeners.insert(vrf, l)),
                             Err(e) => module_api::error!("cannot listen on port {}: {e}", opt.port),
                         }
                     }
@@ -231,10 +306,7 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                             close_all(listeners.remove(&None)).await;
                         } else if let (false, std::collections::hash_map::Entry::Vacant(v)) = (default, listeners.entry(None)) {
                             let six = Options { listen: opt.listen.iter().copied().filter(IpAddr::is_ipv6).collect(), ..opt.clone() };
-                            if let (false, Ok(l)) = (six.listen.is_empty() || opt.port == 0, listen(&None, &six, &acc_tx)) {
-                                for e in peers.values().filter(|e| beside(&e.vrf, e.addr) && e.password.is_some()) {
-                                    l.set_key(e.addr, e.password.as_deref());
-                                }
+                            if let (false, Ok(l)) = (six.listen.is_empty() || opt.port == 0, listen(&None, &six, keys(&None, &peers, &ranges), &acc_tx)) {
                                 v.insert(l);
                             }
                         }
@@ -265,8 +337,8 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                 }
                 Some(Ctl::Stop { peer, why, .. }) => {
                     if let Some(e) = peers.remove(&peer) {
-                        if let (Some(l), true) = (listeners.get(&e.vrf), e.password.is_some()) {
-                            l.set_key(e.addr, None);
+                        for (_, l) in listeners.iter_mut().filter(|(v, _)| e.own_key().is_some() && e.arrives(v)) {
+                            l.set_key(Prefix::host(e.addr), None);
                         }
                         let _ = e.tx.send(Cmd::Stop(why));
                     }
@@ -276,9 +348,21 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
             Some(a) = acc_rx.recv(), if !calm => {
                 let ip = scope::from_socket(a.from);
                 // Several instances can have the same neighbour: the first one gets it.
-                let find = |same: &dyn Fn(&Entry) -> bool| peers.values().filter(|e| e.addr == ip && same(e)).min_by_key(|e| e.peer);
-                match find(&|e| e.vrf == a.vrf).or_else(|| find(&|e| beside(&e.vrf, ip))) {
-                    Some(e) => { let _ = (e.peer, e.tx.send(Cmd::Incoming(a.s))); }
+                let find = |same: &dyn Fn(&Entry) -> bool| peers.values().filter(|e| e.addr == ip && same(e)).map(|e| e.peer).min();
+                match find(&|e| e.vrf == a.vrf).or_else(|| find(&|e| beside(&e.vrf, ip))).and_then(|p| peers.get_mut(&p)) {
+                    // Nobody has checked that it knows the password.
+                    Some(e) if e.password.is_some() && !listeners.get(&a.vrf).is_some_and(|l| l.checks(ip)) => {
+                        if !std::mem::replace(&mut e.refused, true) {
+                            module_api::error!("{}: connection refused: the kernel could not check its password", scope::bare(ip));
+                        }
+                    }
+                    Some(e) => {
+                        // It can have connected just before the password was set or changed.
+                        // With this one, it gets no further without knowing it. If this fails,
+                        // there was no key to remove, or no kernel that knows any.
+                        let _ = set_md5(&a.s, Prefix::host(ip), e.password.as_deref());
+                        let _ = e.tx.send(Cmd::Incoming(a.s));
+                    }
                     None if a.asked => {}
                     None => {
                         // Maybe a dynamic neighbour: the engine decides.
@@ -317,11 +401,13 @@ async fn close_all(l: Option<Listener>) {
     }
 }
 
-fn listen(vrf: &Option<String>, opt: &Options, tx: &mpsc::UnboundedSender<Accepted>) -> io::Result<Listener> {
+/// The keys are there before anybody can connect.
+fn listen(vrf: &Option<String>, opt: &Options, keys: Vec<(Prefix, String)>, tx: &mpsc::UnboundedSender<Accepted>) -> io::Result<Listener> {
     let mut l = Listener::default();
     let mut err = None;
+    let mut bound = vec![];
     for a in &opt.listen {
-        let r = (|| {
+        let r = (|| -> io::Result<Socket> {
             let s = Socket::new(Domain::for_address(SocketAddr::new(*a, 0)), Type::STREAM.nonblocking().cloexec(), None)?;
             s.set_reuse_address(true)?;
             if a.is_ipv6() {
@@ -338,10 +424,20 @@ fn listen(vrf: &Option<String>, opt: &Options, tx: &mpsc::UnboundedSender<Accept
             } else {
                 s.bind(&SocketAddr::new(*a, opt.port).into())?;
             }
-            s.listen(128)?;
-            TcpListener::from_std(s.into())
+            Ok(s)
         })();
         match r {
+            Ok(s) => bound.push((a.is_ipv4(), s)),
+            Err(e) => err = Some(e),
+        }
+    }
+    for (of, key) in keys {
+        if key_all(bound.iter().filter(|s| s.0 == of.addr.is_ipv4()).map(|s| &s.1), of, Some(&key)) {
+            l.checked.insert(of);
+        }
+    }
+    for (_, s) in bound {
+        match s.listen(128).and_then(|()| TcpListener::from_std(s.into())) {
             Ok(s) => l.add(vrf, s),
             Err(e) => err = Some(e),
         }
@@ -353,26 +449,8 @@ fn listen(vrf: &Option<String>, opt: &Options, tx: &mpsc::UnboundedSender<Accept
     }
 }
 
-/// `struct tcp_md5sig` from linux/tcp.h.
-#[derive(IntoBytes, Immutable)]
-#[repr(C)]
-struct Md5Sig {
-    addr: [u8; 128],
-    flags: u8,
-    prefixlen: u8,
-    keylen: u16,
-    ifindex: i32,
-    key: [u8; 80],
-}
-
-fn set_md5(fd: &impl AsRawFd, peer: IpAddr, key: Option<&str>) -> io::Result<()> {
-    let k = key.unwrap_or("").as_bytes();
-    let mut m = Md5Sig { addr: Addr::from(scope::to_socket(peer, 0)).storage(), flags: 0, prefixlen: 0, keylen: k.len() as u16, ifindex: 0, key: [0; 80] };
-    let Some(room) = m.key.get_mut(..k.len()) else {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "password longer than 80 octets"));
-    };
-    room.copy_from_slice(k);
-    setopt(fd, libc::IPPROTO_TCP, libc::TCP_MD5SIG, &m)
+fn set_md5(fd: &impl AsRawFd, of: Prefix, key: Option<&str>) -> io::Result<()> {
+    sys::tcp_md5(fd, scope::bare(of.addr), Some(of.len), key.unwrap_or(""))
 }
 
 struct Task {
@@ -802,7 +880,7 @@ impl Task {
             s.bind(&SocketAddr::new(a, 0).into()).map_err(e)?;
         }
         if self.conf.password.is_some() {
-            set_md5(&s, self.conf.addr, self.conf.password.as_deref()).map_err(e)?;
+            set_md5(&s, Prefix::host(self.conf.addr), self.conf.password.as_deref()).map_err(e)?;
         }
         let s = tokio::net::TcpSocket::from_std_stream(s.into());
         let limit = Duration::from_secs(self.conf.connect_retry.clamp(1, 120) as u64);
@@ -1435,7 +1513,7 @@ impl Reader {
                         if let Some(f) = f.filter(|f| families.contains(f)) {
                             if len > 23 {
                                 let entries = parse_orf(f, &m[23..]);
-                                let _ = self.engine.send(Event::Orf { peer: self.peer, epoch: self.epoch, family: f, entries });
+                                let _ = self.engine.send(Event::Orf { peer: self.peer, epoch: self.epoch, family: f, entries, defer: m[23] == wire::ORF_DEFER });
                             } else {
                                 b.runs.push(Run::Refresh(f, m[21]));
                             }

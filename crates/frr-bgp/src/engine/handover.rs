@@ -17,7 +17,7 @@ pub(super) use module_api::handover::{maybe_time, time, In, Out as Writer, Recor
 /// What a route or a message looks like depends on more than the configuration. To be
 /// raised with a change of the program that lets neighbours or the RIB get something else for
 /// the same routes: everything is then worked out again after an upgrade.
-const RULES: u32 = 2;
+const RULES: u32 = 3;
 /// Rows of a table in one record.
 const PART: usize = 1 << 16;
 /// How long to wait for the RIB, and for the sessions to stop.
@@ -177,6 +177,12 @@ struct StatsState {
 
 /// Number, permit, prefix, and the lengths from and to.
 type OrfEntry = (u32, bool, Prefix, u8, u8);
+type Orf = [Option<crate::policy::PrefixList>; NFAM];
+
+fn orf_entries(of: &Orf) -> Vec<(Family, Vec<OrfEntry>)> {
+    let rules = |l: &crate::policy::PrefixList| l.rules().iter().map(|(n, r)| (*n, r.permit, r.prefix, r.ge, r.le)).collect();
+    FAMILIES.into_iter().filter_map(|f| Some((f, rules(of[f as usize].as_ref()?)))).collect()
+}
 
 #[derive(Serialize, Deserialize)]
 struct PeerState {
@@ -234,8 +240,14 @@ struct PeerState {
     orf: Vec<(Family, Vec<OrfEntry>)>,
     #[serde(default)]
     orf_wait: Vec<Family>,
+    /// What has arrived of a filter that is not complete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    orf_next: Vec<(Family, Vec<OrfEntry>)>,
     #[serde(default)]
     warned: bool,
+    /// The families that this is about, since 10.7.1-4.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warned_for: Vec<Family>,
     #[serde(default)]
     errors: u64,
     #[serde(default)]
@@ -429,8 +441,7 @@ impl Engine {
 
     /// Write everything. `rest`: the sessions; there must be one for each neighbour that is up.
     pub(super) fn export(&self, to: &mut Writer, rest: Vec<Resting>, listeners: Vec<Listener>) -> Result<(), Fail> {
-        let mut tx_ids: Vec<_> = self.tx_ids.0.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|((p, i), t)| (*p, *i, *t)).collect();
-        tx_ids.sort_unstable();
+        let tx_ids = self.tx_ids.all();
         let mut vrfs: Vec<_> = self.vrfs.values().cloned().collect();
         vrfs.sort_by_key(|v| v.id.0);
         to.put("bgp", &Main {
@@ -584,9 +595,11 @@ impl Engine {
                 llgr_cap: p.llgr_cap.clone(),
                 held: p.held.is_some(),
                 held_until: p.held.flatten(),
-                orf: FAMILIES.into_iter().filter_map(|f| Some((f, p.orf[f as usize].as_ref()?.rules().iter().map(|(n, r)| (*n, r.permit, r.prefix, r.ge, r.le)).collect()))).collect(),
+                orf: orf_entries(&p.orf),
                 orf_wait: p.orf_wait.clone(),
-                warned: p.warned,
+                orf_next: orf_entries(&p.orf_next),
+                warned: p.warned.contains(&true),
+                warned_for: FAMILIES.into_iter().filter(|f| p.warned[*f as usize]).collect(),
                 errors: p.errors,
                 bfd: p.bfd,
                 session,
@@ -663,7 +676,7 @@ impl Engine {
                     self.ifaces = m.ifaces.into_iter().map(|i| (i.ifindex, i)).collect();
                     self.vrfs = m.vrfs.into_iter().map(|v| (v.name.clone(), v)).collect();
                     (self.routers, self.advertise, self.flows_dirty) = (m.routers, m.advertise, m.flows_dirty);
-                    *self.tx_ids.0.lock().unwrap_or_else(|e| e.into_inner()) = m.tx_ids.into_iter().map(|(p, i, t)| ((p, i), t)).collect();
+                    self.tx_ids.restore(m.tx_ids);
                     debug::restore(m.debug);
                 }
                 "gate" => self.gate = r.get()?,
@@ -857,11 +870,17 @@ impl Engine {
         let mut count = [AfCount::default(); NFAM];
         s.eor.iter().for_each(|f| count[*f as usize].eor = true);
         s.refused.iter().for_each(|f| count[*f as usize].refused = true);
-        let mut orf: [Option<crate::policy::PrefixList>; NFAM] = Default::default();
-        for (f, rules) in s.orf {
-            let rule = |(n, permit, prefix, ge, le)| (n, crate::policy::PrefixRule { permit, prefix, ge, le, any: false, wild: None });
-            orf[f as usize].get_or_insert_default().rules_mut().extend(rules.into_iter().map(rule));
-        }
+        let filters = |of: Vec<(Family, Vec<OrfEntry>)>| {
+            let mut orf: Orf = Default::default();
+            for (f, rules) in of {
+                let rule = |(n, permit, prefix, ge, le)| (n, crate::policy::PrefixRule { permit, prefix, ge, le, any: false, wild: None });
+                orf[f as usize].get_or_insert_default().rules_mut().extend(rules.into_iter().map(rule));
+            }
+            orf
+        };
+        let old = s.warned && s.warned_for.is_empty();
+        let mut warned = [old; NFAM];
+        s.warned_for.iter().for_each(|f| warned[*f as usize] = true);
         let mut llgr = [None; NFAM];
         s.llgr.into_iter().for_each(|(f, t)| llgr[f as usize] = Some(time::from_duration(t)));
         let mut p = Peer {
@@ -890,9 +909,10 @@ impl Engine {
             gr_cap: s.gr_cap,
             llgr_cap: s.llgr_cap,
             held: s.held.then_some(s.held_until),
-            orf,
+            orf: filters(s.orf),
             orf_wait: s.orf_wait,
-            warned: s.warned,
+            orf_next: filters(s.orf_next),
+            warned,
             errors: s.errors,
             bfd: s.bfd,
             idle: false,
@@ -1006,6 +1026,9 @@ impl Engine {
     fn sessions_adopted(&mut self, live: Vec<Live>, listeners: Vec<Listener>) {
         let there: Vec<Option<String>> = listeners.iter().map(|l| l.0.clone()).collect();
         let default = there.contains(&None) && self.insts.iter().any(|x| x.conf.device().is_none() && x.vrf_ready);
+        for l in &listeners {
+            let _ = self.ctl.send(Ctl::Keys { vrf: l.0.clone(), keys: self.range_keys(&l.0) });
+        }
         let _ = self.ctl.send(Ctl::Listeners { all: listeners, default });
         for l in live {
             let _ = self.ctl.send(Ctl::Adopt(Box::new(l)));
