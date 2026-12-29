@@ -521,6 +521,8 @@ impl Kern {
             if self.unchecked.contains(&a.ip()) {
                 continue;
             }
+            // The password can be newer than the connection.
+            let _ = s.tcp_md5(a.ip(), self.msdp_peers.get(&a.ip()).map_or("", |k| k));
             let local = s.local_addr().ok()?.ip();
             return Some((s, a.ip(), local));
         }

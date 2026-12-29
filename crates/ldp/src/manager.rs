@@ -878,6 +878,8 @@ impl Protocol for Manager {
                     if self.conf.af[v6 as usize].transport != Some(local.ip()) || self.unchecked.contains(&remote.ip()) {
                         continue;
                     }
+                    // The password can be newer than the connection.
+                    let _ = s.tcp_md5(remote.ip(), self.keys.get(&remote.ip()).map_or("", |k| k));
                     let c = self.ldp.accepted(local, remote, now);
                     self.add(c, s, false);
                     self.act(now);

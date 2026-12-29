@@ -153,8 +153,12 @@ fn answered(from: &[(IpAddr, &str)], to: u8, port: u16) -> Vec<IpAddr> {
             (*a, std::net::TcpStream::from(s))
         })
         .collect();
-    std::thread::sleep(Duration::from_millis(1500));
-    let open = |s: &std::net::TcpStream| s.peek(&mut [0; 19]).is_ok_and(|n| n == 19);
+    // What arrives before the key is there is sent again after a second.
+    std::thread::sleep(Duration::from_millis(2500));
+    let open = |s: &std::net::TcpStream| {
+        let mut b = [0; 19];
+        s.peek(&mut b).is_ok_and(|n| n == 19) && b[18] == 1
+    };
     all.iter().filter(|x| open(&x.1)).map(|x| x.0).collect()
 }
 

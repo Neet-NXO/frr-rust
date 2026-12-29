@@ -356,7 +356,13 @@ pub async fn supervise(mut ctl: mpsc::UnboundedReceiver<Ctl>, engine: Sender<Eve
                             module_api::error!("{}: connection refused: the kernel could not check its password", scope::bare(ip));
                         }
                     }
-                    Some(e) => { let _ = e.tx.send(Cmd::Incoming(a.s)); }
+                    Some(e) => {
+                        // It can have connected just before the password was set or changed.
+                        // With this one, it gets no further without knowing it. If this fails,
+                        // there was no key to remove, or no kernel that knows any.
+                        let _ = set_md5(&a.s, Prefix::host(ip), e.password.as_deref());
+                        let _ = e.tx.send(Cmd::Incoming(a.s));
+                    }
                     None if a.asked => {}
                     None => {
                         // Maybe a dynamic neighbour: the engine decides.
