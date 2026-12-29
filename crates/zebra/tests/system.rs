@@ -1344,14 +1344,18 @@ fn evpn_with_one_tunnel_device() {
     }
     // One of them goes away.
     h2.run(|| ip("link del eth2"));
-    eventually("gone in one network", || !fdb().contains("22 dst 10.0.0.2 src_vni 1021") && !fdb().contains("22 vlan 20"));
-    assert!(fdb().contains("22 dst 10.0.0.2 src_vni 1010") && fdb().contains("22 vlan 10"));
+    // The whole address: that of the tunnel device, which is a random one, can end in the same way.
+    let has = |what: &str| fdb().contains(&format!("02:00:00:00:00:22 {what}"));
+    eventually("gone in one network", || !has("dst 10.0.0.2 src_vni 1021") && !has("vlan 20"));
+    assert!(has("dst 10.0.0.2 src_vni 1010") && has("vlan 10"));
     // Deleted by other hands.
     Command::new("bridge").args(["fdb", "del", "02:00:00:00:00:22", "dev", "vx0", "src_vni", "1010", "self"]).status().unwrap();
-    eventually("entry back", || fdb().contains("22 dst 10.0.0.2 src_vni 1010"));
+    eventually("entry back", || has("dst 10.0.0.2 src_vni 1010"));
     // A network is taken off the device.
     Command::new("bridge").args(["vlan", "del", "dev", "vx0", "vid", "21", "tunnel_info", "id", "1022"]).status().unwrap();
     event(&seen_a, "VNI gone", |e| matches!(e, RibEvent::VniGone { vni: 1022 }));
+    // Told before the kernel has done it.
+    eventually("no flooding there", || !fdb().contains("src_vni 1022"));
     drop(za);
     assert!(!fdb().contains("dst 10.0.0.2"), "{}", fdb());
 }
