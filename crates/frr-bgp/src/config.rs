@@ -10,6 +10,7 @@ use crate::wire::attr::{parse_community, parse_ecomm, parse_lcomm};
 use crate::wire::nlri::{Family, Prefix, RouteDist, FAMILIES, NFAM};
 use crate::wire::open::Role;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 use std::net::{IpAddr, Ipv4Addr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1517,18 +1518,17 @@ impl Tree {
     pub fn to_text(&self) -> String {
         fn go(o: &mut String, v: &[Node], d: usize) {
             for n in v {
-                o.push_str(&" ".repeat(d));
-                o.push_str(&n.line);
-                o.push('\n');
+                let _ = writeln!(o, "{:d$}{}", "", n.line);
                 go(o, &n.sub, d + 1);
-                if d == 2 && n.line.starts_with("vni ") {
-                    o.push_str("  exit-vni\n");
-                }
-                if d == 1 && n.line.starts_with("address-family") {
-                    o.push_str(" exit-address-family\n");
-                }
-                if d == 0 && !n.sub.is_empty() {
-                    o.push_str("exit\n!\n");
+                // Also if there is nothing in it: what follows would seem to be.
+                if opens_block(&n.line, d) {
+                    let end = match toks(&n.line)[0] {
+                        "address-family" => "exit-address-family",
+                        "vni" => "exit-vni",
+                        "vrf" => "exit-vrf",
+                        _ => "exit",
+                    };
+                    let _ = writeln!(o, "{:d$}{end}{}", "", if d == 0 { "\n!" } else { "" });
                 }
             }
         }
@@ -3197,7 +3197,7 @@ route-map B permit 10
         ] {
             assert_eq!(of(&format!("route-map M permit 10\n {a}\n {b}\n")), of(&format!("route-map M permit 10\n {b}\n")));
             // As in FRR the value does not matter.
-            assert_eq!(of(&format!("route-map M permit 10\n {b}\n no {a}\n")), "route-map M permit 10\n");
+            assert_eq!(of(&format!("route-map M permit 10\n {b}\n no {a}\n")), "route-map M permit 10\nexit\n!\n");
         }
         // These are not the same.
         let text = "route-map M permit 10\n match ip address A\n match ip address prefix-list A\n match ip address prefix-len 24\n match evpn vni 2\n \
@@ -3205,7 +3205,7 @@ route-map B permit 10
         assert_eq!(of(text), text);
         assert_eq!(of(&format!("{text}route-map M permit 10\n no match ip address\n")), text.replace(" match ip address A\n", ""));
         assert_eq!(of("route-map M permit 10\n on-match next\n continue 20\nroute-map M permit 11\n continue\nroute-map M permit 12\n continue 5\n no continue"),
-            "route-map M permit 10\n on-match goto 20\nexit\n!\nroute-map M permit 11\n on-match next\nexit\n!\nroute-map M permit 12\n");
+            "route-map M permit 10\n on-match goto 20\nexit\n!\nroute-map M permit 11\n on-match next\nexit\n!\nroute-map M permit 12\nexit\n!\n");
         let af = |l: &str| of(&format!("router bgp 1\n neighbor 10.0.0.1 remote-as 2\n address-family ipv4 unicast\n{l}"));
         for (l, want) in [
             ("network 10.5.0.0 mask 255.255.0.0", "  network 10.5.0.0/16\n"),

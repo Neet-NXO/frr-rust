@@ -55,7 +55,8 @@ fn conf(r: u8, ports: &[(&str, &str)]) -> String {
         let link = r.min(*n);
         s += &format!(" neighbor 10.0.{link}.{n} remote-as 6500{n}\n neighbor 10.0.{link}.{n} bfd profile quick\n");
     }
-    s + "exit\n"
+    // Before 10.7.1-4 what follows an empty section looked as if it were in there.
+    s + "exit\nroute-map ALL permit 10\nexit\nbgp as-path access-list LONG seq 5 permit _65009_\nbgp community-list standard OWN seq 5 permit 65000:1\n"
 }
 
 impl Line {

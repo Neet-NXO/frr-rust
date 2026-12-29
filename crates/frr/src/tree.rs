@@ -147,13 +147,16 @@ fn order(section: Option<Section>, line: &str) -> u32 {
 impl Tree {
     pub fn parse(text: &str) -> Tree {
         let mut t = Tree::default();
-        t.merge(text);
+        t.read(text, Cursor::default());
         t
     }
 
-    /// Add a configuration. Statements that are there already are not repeated.
+    /// Add what a module has written. Statements that are there already are not repeated.
     pub fn merge(&mut self, text: &str) {
-        let mut c = Cursor::default();
+        self.read(text, Cursor::written());
+    }
+
+    fn read(&mut self, text: &str, mut c: Cursor) {
         for l in text.lines() {
             let Some(l) = c.feed(l) else { continue };
             let opens = (c.path().len() > l.path.len()).then(|| c.section());
@@ -280,7 +283,9 @@ fn write(s: &mut String, n: &Node, depth: usize) {
     s.push_str(&n.line);
     s.push('\n');
     if let Some(sec) = n.section {
-        n.sub.iter().for_each(|c| write(s, c, depth + 1));
+        // First what is set here: the sections in it can refer to that, as an address family
+        // to neighbours.
+        n.sub.iter().filter(|c| c.section.is_none()).chain(n.sub.iter().filter(|c| c.section.is_some())).for_each(|c| write(s, c, depth + 1));
         s.push_str(&indent);
         s.push_str(sec.end());
         s.push('\n');
@@ -420,6 +425,12 @@ impl Tree {
 pub fn numbered(text: &str) -> (Vec<ConfigLine>, Vec<usize>) {
     let mut c = Cursor::default();
     text.lines().enumerate().filter_map(|(i, l)| Some((c.feed(l)?, i + 1))).unzip()
+}
+
+/// The statements that a module has written.
+pub fn written(text: &str) -> Vec<ConfigLine> {
+    let mut c = Cursor::written();
+    text.lines().filter_map(|l| c.feed(l)).collect()
 }
 
 /// Statements of `a` that `b` does not have, except those that only open a section which

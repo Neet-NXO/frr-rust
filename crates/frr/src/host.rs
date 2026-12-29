@@ -466,7 +466,7 @@ impl Host {
 
     /// Move a statement out of sections that do not know it, if one further out does: in
     /// files without `exit`, as FRR wrote them up to version 7.
-    pub(crate) fn lift(&self, l: &mut ConfigLine) {
+    pub fn lift(&self, l: &mut ConfigLine) {
         let known = |l: &ConfigLine| {
             let (no, w) = l.words();
             !matches!(self.grammar.resolve(l.section(), &w, no), Match::Unknown(_))
@@ -484,6 +484,14 @@ impl Host {
         }
     }
 
+    /// What the process of a module has written, to be given to another one. It is read like a
+    /// file, so that a check of the configuration tells whether that one will accept it.
+    fn own(&self, text: &str) -> Vec<ConfigLine> {
+        let mut lines = tree::written(text);
+        lines.iter_mut().for_each(|l| self.lift(l));
+        lines
+    }
+
     /// Modules without a process that has to judge these statements.
     fn needed(&self, lines: &[ConfigLine]) -> BTreeSet<usize> {
         let mut set = BTreeSet::new();
@@ -494,7 +502,7 @@ impl Host {
                 if !st.idle {
                     continue;
                 }
-                tree::numbered(&st.config).0
+                tree::written(&st.config)
             };
             let mut last: Option<&ConfigLine> = None;
             for l in lines {
@@ -554,7 +562,7 @@ impl Host {
         {
             let st = lock(&s.state);
             let runs = |l: &ConfigLine| !l.line.starts_with("no ") && (d.need)(l) == Need::Run;
-            let mut c = module_api::Cursor::default();
+            let mut c = module_api::Cursor::written();
             if st.config.lines().filter_map(|l| c.feed(l)).any(|l| runs(&l)) || st.pending.iter().any(|p| !p.known && runs(&p.line)) {
                 return true;
             }
@@ -562,7 +570,7 @@ impl Host {
         let Some(word) = d.word.filter(|_| others) else { return false };
         (0..self.slots.len()).filter(|j| *j != i && !self.idle(*j) && self.in_use(*j, false)).any(|j| {
             let t = lock(&self.slots[j].state).config.clone();
-            t.contains(word) && tree::numbered(&t).0.iter().any(|l| mentions(l, word))
+            t.contains(word) && tree::written(&t).iter().any(|l| mentions(l, word))
         })
     }
 
@@ -596,7 +604,7 @@ impl Host {
         let mut others = Tree::default();
         (0..self.slots.len()).filter(|n| *n != i).for_each(|n| others.merge(&self.config_of(n)));
         let mut kept = Tree::default();
-        tree::numbered(&self.config_of(i)).0.iter().filter(|l| !others.contains(l)).for_each(|l| kept.add(l));
+        tree::written(&self.config_of(i)).iter().filter(|l| !others.contains(l)).for_each(|l| kept.add(l));
         let live = {
             let mut st = lock(&slot.state);
             // Its end is no failure.
@@ -773,7 +781,7 @@ impl Host {
             // First the lists that it shares with others, which are not in its own text.
             lines = self.shared_lists(name);
             shared = lines.len();
-            lines.extend(tree::numbered(&config).0);
+            lines.extend(self.own(&config));
         }
         let own = lines.len();
         lines.extend(pending.into_iter().filter(|p| !(ready && p.old)).map(|p| p.line));
@@ -816,7 +824,7 @@ impl Host {
             return vec![];
         }
         let mut f = filter::Filters::default();
-        let (mut lines, _) = tree::numbered(&self.core_config());
+        let mut lines = tree::written(&self.core_config());
         lines.retain(|l| ["hostname ", "domainname ", "frr defaults ", "frr version "].iter().any(|p| l.line.starts_with(p)) || f.configure(l) != Err(CmdError::Unknown));
         lines
     }
@@ -1013,7 +1021,7 @@ impl Host {
         let config = old.config().ok_or(NotReplaced { why: "it has died".into(), old: Old::Died })?;
         let mut lines = self.shared_lists(name);
         let shared = lines.len();
-        lines.extend(tree::numbered(&config).0);
+        lines.extend(self.own(&config));
         let failed = |e: String| format!("the new process has failed: {}", lock(&why).take().unwrap_or(e));
         let r = self.deliver(i, &live, &lines).map_err(failed)?.0;
         for (n, r) in r.into_iter().enumerate().take(lines.len()).skip(shared) {
@@ -1034,8 +1042,9 @@ impl Host {
             return Err(failed("it does not answer".into()).into());
         }
         let now = new.config().ok_or_else(|| failed("it does not answer".into()))?;
-        let has = Tree::parse(&now);
-        let less: Vec<_> = tree::numbered(&config).0.into_iter().filter(|l| !has.contains(l)).collect();
+        let mut has = Tree::default();
+        has.merge(&now);
+        let less: Vec<_> = self.own(&config).into_iter().filter(|l| !has.contains(l)).collect();
         let note = less.first().map_or(String::new(), |l| format!("; its configuration is shown without '{}'{}", l.line, if less.len() > 1 { format!(" and {} others", less.len() - 1) } else { String::new() }));
         let start = Instant::now();
         crate::remote::replace(old, &new)?;
@@ -1701,6 +1710,11 @@ impl Host {
             None => l.ctx.guard(|| l.instance.running_config()).ok(),
         });
         now.unwrap_or(last)
+    }
+
+    /// What each module has written.
+    pub fn parts(&self) -> Vec<(&'static str, String)> {
+        self.slots.iter().enumerate().map(|(i, s)| (s.module.name(), self.config_of(i))).collect()
     }
 
     /// The configuration of one module, or of all.

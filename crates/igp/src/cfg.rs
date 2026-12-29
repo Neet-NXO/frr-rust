@@ -4,6 +4,7 @@
 //! configuration and applies the difference. So `no`, `show running-config`
 //! and reloading need no code for each command.
 
+use module_api::Section;
 use std::fmt::Write;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -165,17 +166,19 @@ impl Schema {
 
 impl Tree {
     pub fn render(&self) -> String {
-        fn go(out: &mut String, kids: &[Node], depth: usize) {
+        fn go(out: &mut String, kids: &[Node], depth: usize, section: Option<Section>) {
             for n in kids {
                 let _ = writeln!(out, "{:depth$}{}", "", n.line);
-                if !n.kids.is_empty() {
-                    go(out, &n.kids, depth + 1);
+                let opens = section.and_then(|s| s.opens(&words(&n.line)));
+                // Also if there is nothing in it: what follows would seem to be.
+                if opens.is_some() || !n.kids.is_empty() {
+                    go(out, &n.kids, depth + 1, opens);
                     let _ = writeln!(out, "{:depth$}{}", "", if depth == 0 { "exit\n!" } else { "exit" });
                 }
             }
         }
         let mut s = String::new();
-        go(&mut s, &self.0, 0);
+        go(&mut s, &self.0, 0, Some(Section::Top));
         s
     }
 }

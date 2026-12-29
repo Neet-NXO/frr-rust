@@ -418,7 +418,7 @@ fn a_window_opens_again() {
             at.set_communities((n..n + 900).collect());
             from.s.write_all(&one(n, Some(&at))).unwrap();
             // On a busy machine all of them can take longer than the hold time.
-            if n % 100 == 99 {
+            if n % 20 == 19 {
                 m.s.write_all(&wire::keepalive()).unwrap();
             }
         }
