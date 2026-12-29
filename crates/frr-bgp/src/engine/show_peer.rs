@@ -726,8 +726,8 @@ impl Engine {
         ] {
             if let Some(n) = name {
                 let there = match on {
-                    0 => q.prefix_lists.contains_key(&(v6, n.clone())),
-                    1 => q.prefix_lists.contains_key(&(v6, n.clone())),
+                    0 => q.prefix_list(v6, n).is_some(),
+                    1 => q.prefix_list(v6, n).is_some(),
                     2 => q.as_path_lists.contains_key(n),
                     _ => q.route_maps.contains_key(n),
                 };

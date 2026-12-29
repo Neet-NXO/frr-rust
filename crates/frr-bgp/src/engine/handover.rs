@@ -17,7 +17,7 @@ pub(super) use module_api::handover::{maybe_time, time, In, Out as Writer, Recor
 /// What a route or a message looks like depends on more than the configuration. To be
 /// raised with a change of the program that lets neighbours or the RIB get something else for
 /// the same routes: everything is then worked out again after an upgrade.
-const RULES: u32 = 2;
+const RULES: u32 = 3;
 /// Rows of a table in one record.
 const PART: usize = 1 << 16;
 /// How long to wait for the RIB, and for the sessions to stop.

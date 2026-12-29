@@ -23,6 +23,7 @@
 //!   get through because its rules are not there;
 //! * a missing route map denies as well.
 
+pub mod find;
 mod keychain;
 mod list;
 mod routemap;
@@ -31,6 +32,7 @@ pub use keychain::{unix_time, Algo, Key, KeyChain, Lifetime};
 pub use list::{AccessList, PrefixList, Rule};
 pub use routemap::{parse_proto, Action, MetricType, Route, RouteMap};
 
+use routemap::Plans;
 use module_api::{CmdError, Command, ConfigLine, Section};
 use rib_api::Prefix;
 use std::collections::BTreeMap;
@@ -39,13 +41,14 @@ use std::net::IpAddr;
 
 type Result<T = ()> = std::result::Result<T, CmdError>;
 
-/// Lists are kept by address family and name; the first is true for IPv6.
+/// Lists are kept by name, those for IPv4 and those for IPv6.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filters {
-    pub prefix_lists: BTreeMap<(bool, String), PrefixList>,
-    pub access_lists: BTreeMap<(bool, String), AccessList>,
+    prefix_lists: [BTreeMap<String, PrefixList>; 2],
+    access_lists: [BTreeMap<String, AccessList>; 2],
     pub route_maps: BTreeMap<String, RouteMap>,
     pub key_chains: BTreeMap<String, KeyChain>,
+    plans: Plans,
 }
 
 pub(crate) fn num<T: std::str::FromStr + PartialOrd + std::fmt::Display>(s: &str, min: T, max: T) -> Result<T> {
@@ -65,18 +68,19 @@ impl Filters {
     /// Take in a statement, or answer [`CmdError::Unknown`] if it is none of this.
     /// In a route map that includes clauses which only a certain protocol has.
     pub fn configure(&mut self, l: &ConfigLine) -> Result {
+        self.plans = Plans::default();
         let (no, w) = l.words();
         let parent: Vec<&str> = l.parent(0).unwrap_or_default().split(' ').collect();
         match (l.section(), &w[..]) {
             (Section::Top, [f @ ("ip" | "ipv6"), "prefix-list", name, rest @ ..]) => {
                 let v6 = *f == "ipv6";
-                edit(&mut self.prefix_lists, (v6, name.to_string()), no, rest, |x| x.is_empty(), |x| x.configure(v6, no, rest))
+                edit(&mut self.prefix_lists[v6 as usize], name.to_string(), no, rest, |x| x.is_empty(), |x| x.configure(v6, no, rest))
             }
             (Section::Top, ["access-list", name, rest @ ..]) => {
-                edit(&mut self.access_lists, (false, name.to_string()), no, rest, |x| x.is_empty(), |x| x.configure(false, no, rest))
+                edit(&mut self.access_lists[0], name.to_string(), no, rest, |x| x.is_empty(), |x| x.configure(false, no, rest))
             }
             (Section::Top, ["ipv6", "access-list", name, rest @ ..]) => {
-                edit(&mut self.access_lists, (true, name.to_string()), no, rest, |x| x.is_empty(), |x| x.configure(true, no, rest))
+                edit(&mut self.access_lists[1], name.to_string(), no, rest, |x| x.is_empty(), |x| x.configure(true, no, rest))
             }
             (Section::Top, ["route-map", name, rest @ ..]) => {
                 edit(&mut self.route_maps, name.to_string(), no, rest, |x| x.is_empty(), |x| x.entry(no, rest))
@@ -104,11 +108,11 @@ impl Filters {
     /// Everything in FRR's syntax.
     pub fn config(&self) -> String {
         let mut s = String::new();
-        for ((v6, name), l) in &self.access_lists {
-            l.config(&mut s, *v6, name);
+        for (v6, lists) in [false, true].into_iter().zip(&self.access_lists) {
+            lists.iter().for_each(|(name, l)| l.config(&mut s, v6, name));
         }
-        for ((v6, name), l) in &self.prefix_lists {
-            l.config(&mut s, *v6, name);
+        for (v6, lists) in [false, true].into_iter().zip(&self.prefix_lists) {
+            lists.iter().for_each(|(name, l)| l.config(&mut s, v6, name));
         }
         for (name, c) in &self.key_chains {
             let _ = writeln!(s, "key chain {name}");
@@ -121,16 +125,20 @@ impl Filters {
         s
     }
 
+    /// The list itself.
+    pub fn prefix_rules(&self, v6: bool, name: &str) -> Option<&PrefixList> {
+        self.prefix_lists[v6 as usize].get(name)
+    }
     /// Does the prefix list permit `p`? `None`: there is no such list.
     pub fn prefix_list(&self, name: &str, p: &Prefix) -> Option<bool> {
-        self.prefix_lists.get(&(p.is_ipv6(), name.to_string())).map(|l| l.permits(p))
+        self.prefix_rules(p.is_ipv6(), name).map(|l| l.permits(p))
     }
     pub fn access_list(&self, name: &str, p: &Prefix) -> Option<bool> {
-        self.access_lists.get(&(p.is_ipv6(), name.to_string())).map(|l| l.permits(p))
+        self.access_lists[p.is_ipv6() as usize].get(name).map(|l| l.permits(p))
     }
     /// For multicast: source and group.
     pub fn access_list_sg(&self, name: &str, source: IpAddr, group: IpAddr) -> Option<bool> {
-        self.access_lists.get(&(group.is_ipv6(), name.to_string())).map(|l| l.permits_sg(source, group))
+        self.access_lists[group.is_ipv6() as usize].get(name).map(|l| l.permits_sg(source, group))
     }
 
     /// Run a route map over `r`, changing it. `None`: there is no such map.
@@ -422,5 +430,70 @@ exit
         let r = change(&mut f, "key chain K\n key 3\n  cryptographic-algorithm rot13\n  send-lifetime 25:00:00 1 Jan 2020 infinite\n  what\n exit\n no key 1\nexit\nno key chain K");
         assert!(matches!(&r[2..], [Err(CmdError::Failed(_)), Err(CmdError::Failed(_)), Err(CmdError::Unknown), Ok(()), Ok(())]), "{r:?}");
         assert_eq!(f, Filters::default());
+    }
+
+    /// Looking only at the entries of a route map that can match makes no difference.
+    #[test]
+    fn long_route_maps() {
+        let mut x = 7u32;
+        let mut below = |n: u32| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            (x >> 8) % n
+        };
+        let (mut permitted, mut denied) = (0, 0);
+        for round in 0..200 {
+            let mut text = String::from("ip prefix-list ANY permit any\nip prefix-list NONE description x\n");
+            for i in 0..12 {
+                for r in 0..below(4) {
+                    let act = ["permit", "deny"][below(4) as usize / 3];
+                    text += &format!("ip prefix-list P{i} seq {} {act} 10.{}.0.0/16{}\n", r + 1, below(6), ["", " le 24", " le 32"][below(3) as usize]);
+                    text += &format!("ipv6 prefix-list P{i} seq {} {act} 2001:db8:{}::/48 le 64\n", r + 1, below(6));
+                    text += &format!("access-list P{i} seq {} {act} 10.{}.0.0/16\n", r + 1, below(6));
+                }
+            }
+            for map in ["M", "N"] {
+                for i in 0..2 + below(20) {
+                    text += &format!("route-map {map} {} {}\n", ["permit", "deny"][below(5) as usize / 4], 10 * i + 10);
+                    for _ in 0..below(3) {
+                        let n = below(14);
+                        text += &match below(9) {
+                            0..4 => format!(" match ip address prefix-list P{n}\n"),
+                            4 => format!(" match ipv6 address prefix-list P{n}\n"),
+                            5 => format!(" match ip address P{n}\n"),
+                            6 => format!(" match ip address prefix-list {}\n", ["ANY", "NONE"][below(2) as usize]),
+                            _ => format!(" match tag {}\n", below(3) + 1),
+                        };
+                    }
+                    text += &match below(4) {
+                        0 => format!(" set tag {}\n", below(3) + 1),
+                        1 => format!(" set metric +{}\n", i + 1),
+                        _ => String::new(),
+                    };
+                    match below(5) {
+                        0 | 1 => text += " on-match next\n",
+                        2 => text += &format!(" on-match goto {}\n", 10 * i + 15 + below(50)),
+                        _ => {}
+                    }
+                    if map == "M" && below(8) == 0 {
+                        text += " call N\n";
+                    }
+                }
+            }
+            let f = load(&text);
+            let mut all = f.clone();
+            all.plans = Plans::none();
+            for i in 0..60 {
+                let prefix = match below(5) {
+                    0 => format!("2001:db8:{}::/{}", below(6), 48 + below(20)),
+                    _ => format!("10.{}.0.0/{}", below(6), 14 + below(12)),
+                };
+                let mut one = Route { tag: i % 4, ..Route::new(prefix.parse().unwrap()) };
+                let mut other = one.clone();
+                let r = [f.route_map("M", &mut one), all.route_map("M", &mut other)];
+                assert!(r[0] == r[1] && one == other, "round {round}: {r:?}\n{one:?}\n{other:?}\n{text}");
+                *(if r[0] == Some(true) { &mut permitted } else { &mut denied }) += 1;
+            }
+        }
+        assert!(permitted > 2000 && denied > 2000, "{permitted} {denied}");
     }
 }

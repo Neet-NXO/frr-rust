@@ -332,7 +332,7 @@ impl Engine {
             return false;
         }
         let list = debug::list(t, name);
-        list.is_none_or(|l| p.is_some_and(|p| self.conf.policies.prefix_lists.get(&(p.addr.is_ipv6(), l)).is_some_and(|l| l.permits(&p))))
+        list.is_none_or(|l| p.is_some_and(|p| self.conf.policies.prefix_list(p.addr.is_ipv6(), &l).is_some_and(|l| l.permits(&p))))
     }
 
     /// Apply import policy to routes and store the result. `kept`: they are in the table
@@ -362,6 +362,8 @@ impl Engine {
             }
             return;
         }
+        // What became of the last prefix: mostly the next one fares alike.
+        let mut last: Option<(Attrs, (AttrId, u16))> = None;
         for n in nlri {
             let own_key;
             let mut one = raw.clone();
@@ -387,11 +389,25 @@ impl Engine {
                 }
                 Verdict::Reject(w) => Verdict::Reject(*w),
             };
+            let accepted = match &v {
+                Verdict::Accept(a) if !per_nlri_attrs => Some(a.clone()),
+                _ => None,
+            };
+            if let Some((_, r)) = last.as_ref().filter(|l| accepted.as_ref() == Some(&l.0)) {
+                self.place(id, f, key, n.path_id, Some(*r), new);
+                continue;
+            }
             let r = self.keep(id, f, one, v, flags, 1);
             self.place(id, f, key, n.path_id, r, new);
-            if let Some((a, _)) = r {
+            let next = accepted.zip(r);
+            if next.is_none() {
+                r.into_iter().for_each(|(a, _)| self.release(a, 1));
+            } else if let Some((_, (a, _))) = std::mem::replace(&mut last, next) {
                 self.release(a, 1);
             }
+        }
+        if let Some((_, (a, _))) = last {
+            self.release(a, 1);
         }
     }
 
@@ -671,7 +687,7 @@ impl Engine {
         }
         let v6 = f.afi_safi().0 == 2;
         let name = p.af(f).and_then(|a| a.plist_in.clone());
-        let list = name.and_then(|n| self.conf.policies.prefix_lists.get(&(v6, n)));
+        let list = name.and_then(|n| self.conf.policies.prefix_list(v6, &n));
         const ROOM: usize = wire::MAX_MSG - wire::HEADER_LEN - 8;
         // Later filters replace the earlier one ("remove all").
         let mut parts = vec![if first { vec![] } else { vec![0x80] }];

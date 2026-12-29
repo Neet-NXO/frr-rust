@@ -140,6 +140,8 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 - 没有 ZAPI，原版的守护进程不能接入。
 - `hostname` 同时修改系统的主机名和 `/etc/hostname`。
 - `show ip route` 不列出系统或管理员自己的路由，只在末尾提示数量；它们仍参与选路、下一跳解析和 `redistribute kernel`。用 `show ip route kernel` 或指定地址、前缀查看。
+- 各协议的进程启动后放弃超级用户的大部分权限，只保留使用网络和读写文件所需的四项（`CAP_NET_ADMIN`、`CAP_NET_RAW`、`CAP_NET_BIND_SERVICE`、`CAP_DAC_OVERRIDE`）。管理进程和 zebra 还要命名主机、装入内核模块、在单独的网络命名空间里试运行配置，权限不减。
+- 明确执行 `no interface X` 时，如果 X 是虚拟接口（VLAN、网桥、VXLAN、veth 等），会把它从系统中删除；物理接口只清除配置。从配置文件中去掉 `interface X` 再重新读入，只收回配置过的地址，不删除接口。
 - SNMP 只能读取。
 - 除了 FRR 的 `configure terminal`，还有事务模式：`configure transaction` 收集改动，`commit` 后生效并保存；`configure exclusive` 独占配置。见 [修改配置](../crates/frr/README.md#修改配置)。
 - 明确写出的默认值保留在配置中并照常显示，例如 `bgp network import-check`；FRR 不显示等于默认值的设置。配置中没有某项设置不表示它是关闭的。
@@ -171,6 +173,8 @@ FRR 的 eigrpd 有许多地方没有完成，以下在 FRR 中都不起作用：
 ### BGP
 
 - 同一方向可以同时配置 `prefix-list` 和 `distribute-list`，两者都要通过；FRR 拒绝这样配置。
+- `bgp listen range` 的邻居组设有密码时，内核对整个网段检查密码，需要 Linux 4.13 以上；内核装不上密码时拒绝这些邻居的连接，不会不加检查地放行。密码很多时自动调大 `net.core.optmem_max`。
+- `maximum-prefix` 在处理完一个 UPDATE 后检查，所以超限前的那个 UPDATE 会整个收下；会话因此结束后不保留它的任何路由。调低上限立即生效。
 - `as-override` 换成邻居看到的本地 AS（配置了 `local-as` 时是它）；使用 `local-as` 时，`allowas-in` 只计收到的路径里出现的次数，不含本机加上的。
 - Flowspec 规则变成 nftables 过滤器，顺序按 RFC 8955。能装入的比 FRR 多：任意取值集合、只有端口的规则、限速、标记、重定向到 IPv6 路由器。没有动作的规则放行报文。
 - 条件通告立即生效，它的计时器可以配置但不使用。

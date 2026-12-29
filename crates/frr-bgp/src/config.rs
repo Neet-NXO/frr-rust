@@ -1637,6 +1637,7 @@ impl Tree {
                 }
             }
         }
+        p.prepare();
         c.policies = std::sync::Arc::new(p);
         c.policy_text = text;
         Ok((c, warn))
@@ -1674,7 +1675,7 @@ fn add_rule<T>(l: &mut Rules<T>, seq: Option<u32>, permit: bool, rule: T) {
 fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String> {
     match t {
         [f @ ("ip" | "ipv6"), "prefix-list", name, rest @ ..] => {
-            let l = p.prefix_lists.entry((*f == "ipv6", name.to_string())).or_default();
+            let l = p.prefix_lists[(*f == "ipv6") as usize].entry(name.to_string()).or_default();
             let (seq, rest) = match rest {
                 ["seq", s, r @ ..] => (num(s)?, r),
                 ["description", ..] => return Ok(true),
@@ -1702,7 +1703,7 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
         }
         ["access-list", name, rest @ ..] | ["ip" | "ipv6", "access-list", name, rest @ ..] => {
             let v6 = t[0] == "ipv6";
-            let l = p.prefix_lists.entry((v6, format!("acl:{name}"))).or_default();
+            let l = p.prefix_lists[v6 as usize].entry(format!("acl:{name}")).or_default();
             let (seq, rest) = match rest {
                 ["seq", s, r @ ..] => (num(s)?, r),
                 r => (l.rules().keys().last().map_or(5, |k| k + 5), r),
@@ -1749,7 +1750,7 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
             let (seq, rest) = sequence(rest)?;
             let [act, re @ ..] = rest else { return Err("incomplete as-path list".into()) };
             let r = cisco_regex(&re.join(" "))?;
-            add_rule(&mut p.as_path_lists.entry(name.to_string()).or_default().0, seq, *act == "permit", r);
+            add_rule(&mut p.as_path_lists.entry(name.to_string()).or_default().rules_mut(), seq, *act == "permit", r);
         }
         ["bgp", kind @ ("community-list" | "large-community-list" | "extcommunity-list"), rest @ ..] => {
             let (exp, name, rest) = match rest {
@@ -1770,7 +1771,7 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
                 if exp { CommList::Expanded(Default::default()) } else { CommList::Standard(Default::default()) }
             });
             match l {
-                CommList::Expanded(r) => add_rule(&mut r.0, seq, permit, cisco_regex(&vals.join(" "))?),
+                CommList::Expanded(r) => add_rule(r.rules_mut(), seq, permit, cisco_regex(&vals.join(" "))?),
                 CommList::Standard(r) => {
                     let mut out = vec![];
                     match *kind {
@@ -1801,7 +1802,7 @@ fn compile_policy(n: &Node, t: &[&str], p: &mut Policies) -> Result<bool, String
                             }
                         }
                     }
-                    add_rule(r, seq, permit, out);
+                    add_rule(r.rules_mut(), seq, permit, out);
                 }
             }
         }

@@ -1313,7 +1313,7 @@ impl Group {
                 let k = v.t.key(x.d);
                 let p = k.prefix(f);
                 let wanted = p.is_none_or(|p| debug::update_prefix(&p));
-                let listed = list.as_ref().is_none_or(|l| p.is_some_and(|p| self.p.pol.prefix_lists.get(&(p.addr.is_ipv6(), l.clone())).is_some_and(|l| l.permits(&p))));
+                let listed = list.as_ref().is_none_or(|l| p.is_some_and(|p| self.p.pol.prefix_list(p.addr.is_ipv6(), l).is_some_and(|l| l.permits(&p))));
                 if wanted && listed {
                     match a {
                         Some(a) => module_api::debug!("{name} send UPDATE {} {} nexthop {}, path {}", k.display(f), f.name(), a.nexthop, aspath::to_string(&a.as_path)),

@@ -252,7 +252,7 @@ impl Engine {
                 let Some(t) = self.mon.targets.iter_mut().find(|t| t.run == run) else { return };
                 let ip = remote.ip().to_canonical();
                 if let Some(l) = &t.conf.acl[ip.is_ipv6() as usize] {
-                    if pol.prefix_lists.contains_key(&(ip.is_ipv6(), l.clone())) && !pol.prefix_permitted(l, &Prefix::host(ip)) {
+                    if pol.prefix_list(ip.is_ipv6(), l).is_some() && !pol.prefix_permitted(l, &Prefix::host(ip)) {
                         module_api::info!("bmp: {remote} refused by access list {}", &l[4..]);
                         return;
                     }

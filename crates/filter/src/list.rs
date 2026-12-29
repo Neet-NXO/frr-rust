@@ -1,8 +1,9 @@
 //! Prefix lists and access lists.
 
+use crate::find::ByPrefix;
 use crate::{num, Result};
 use rib_api::{mask4, mask6, Prefix};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::{Display, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;
@@ -133,27 +134,19 @@ const SHORT_LIST: usize = 8;
 
 /// Where the rules of a list are that can match a prefix. Going through thousands of them for
 /// each route takes longer than everything else that is done with it.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Index {
-    /// The numbers of the rules with this prefix, in order.
-    by_prefix: HashMap<Prefix, Vec<u32>>,
-    /// The lengths of these prefixes, ascending.
-    lengths: Vec<u8>,
+    by_prefix: ByPrefix,
     /// The first `any`.
     any: Option<u32>,
 }
 
 impl Index {
     fn new(rules: &BTreeMap<u32, (bool, PrefixRule)>) -> Index {
-        let mut x = Index::default();
-        for (seq, (_, r)) in rules {
-            match r.prefix {
-                Some(p) => x.by_prefix.entry(p).or_default().push(*seq),
-                None => drop(x.any.get_or_insert(*seq)),
-            }
+        Index {
+            by_prefix: ByPrefix::new(rules.iter().filter_map(|(n, r)| r.1.prefix.map(|p| (p.addr(), p.len(), *n)))),
+            any: rules.iter().find(|r| r.1 .1.prefix.is_none()).map(|r| *r.0),
         }
-        x.lengths = x.by_prefix.keys().map(|p| p.len()).collect::<BTreeSet<_>>().into_iter().collect();
-        x
     }
 }
 
@@ -193,14 +186,7 @@ impl PrefixList {
             return self.rules.first(|r| r.matches(p)).unwrap_or(false);
         }
         let x = self.index.get_or_init(|| Index::new(rules));
-        let mut first = x.any;
-        for len in x.lengths.iter().copied().take_while(|l| *l <= p.len()) {
-            if let Some(seqs) = x.by_prefix.get(&Prefix::new(p.addr(), len)) {
-                let found = seqs.iter().copied().take_while(|s| first.is_none_or(|f| *s < f)).find(|s| rules[s].1.matches(p));
-                first = found.or(first);
-            }
-        }
-        first.is_some_and(|s| rules[&s].0)
+        x.by_prefix.first(p.addr(), p.len(), x.any, |n| rules[&n].1.matches(p)).is_some_and(|n| rules[&n].0)
     }
 
     pub(crate) fn configure(&mut self, v6: bool, no: bool, w: &[&str]) -> Result {

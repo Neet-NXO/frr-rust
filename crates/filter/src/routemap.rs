@@ -1,11 +1,13 @@
 //! Route maps.
 
+use crate::find::{ByPrefix, Numbers};
 use crate::{num, Filters, Result};
 use module_api::CmdError;
 use rib_api::{Prefix, Proto};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::net::IpAddr;
+use std::sync::OnceLock;
 
 /// `set metric-type`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,6 +305,94 @@ impl RouteMap {
     }
 }
 
+/// What comes after an entry.
+enum Step {
+    NoMatch,
+    /// Nothing more; is the route permitted?
+    End(bool),
+    /// It matched. Go on with the entries that have at least this number.
+    On(u32),
+}
+
+/// Which entries of a map can match a prefix, for maps that are not short.
+#[derive(Clone, Debug)]
+struct Plan {
+    numbers: Numbers,
+    always: Vec<u32>,
+    prefixes: ByPrefix,
+}
+
+/// Fewer entries are gone through as fast.
+const SHORT_MAP: usize = 4;
+/// So many prefixes of lists are kept a second time to find the entries of a map; the entries
+/// with the others are always looked at. The limit is a matter of memory: 10 MB.
+const PREFIXES: usize = 300_000;
+
+impl Plan {
+    fn new(m: &RouteMap, f: &Filters) -> Option<Plan> {
+        if m.entries.len() < SHORT_MAP {
+            return None;
+        }
+        let (mut always, mut prefixes) = (vec![], vec![]);
+        for (i, e) in m.entries.values().enumerate() {
+            // With which prefixes the entry can match, if one of its conditions says so.
+            let of = |c: &Clause| match c {
+                Clause::Match(Match::PrefixList(v6, n)) => match f.prefix_rules(*v6, n) {
+                    None => Some(vec![]),
+                    // One without rules permits everything.
+                    Some(l) if l.is_empty() || l.rules().next().is_none() => None,
+                    Some(l) => l.rules().filter(|r| r.permit).map(|r| r.prefix.filter(|p| p.len() > 0)).collect::<Option<Vec<_>>>(),
+                },
+                _ => None,
+            };
+            match e.clauses.iter().filter_map(|c| of(&c.2)).min_by_key(Vec::len) {
+                Some(p) if prefixes.len() + p.len() <= PREFIXES => prefixes.extend(p.into_iter().map(|p| (p.addr(), p.len(), i as u32))),
+                _ => always.push(i as u32),
+            }
+        }
+        (always.len() < m.entries.len()).then(|| Plan { numbers: Numbers(m.entries.keys().copied().collect()), always, prefixes: ByPrefix::new(prefixes.into_iter()) })
+    }
+
+    /// The places of these entries, in order; there can be some twice.
+    fn places(&self, p: &Prefix) -> Vec<u32> {
+        let mut v = self.always.clone();
+        self.prefixes.around(p.addr(), p.len()).for_each(|n| v.extend(n));
+        v.sort_unstable();
+        v
+    }
+}
+
+/// Of all maps. They are made when the first map is used, and forgotten at every change.
+#[derive(Default)]
+pub(crate) struct Plans(OnceLock<BTreeMap<String, Plan>>);
+
+impl Plans {
+    #[cfg(test)]
+    pub(crate) fn none() -> Plans {
+        Plans(BTreeMap::new().into())
+    }
+    fn get(&self, f: &Filters, name: &str) -> Option<&Plan> {
+        self.0.get_or_init(|| f.route_maps.iter().filter_map(|(n, m)| Some((n.clone(), Plan::new(m, f)?))).collect()).get(name)
+    }
+}
+// They say nothing new, and copies are often made to be changed.
+impl Clone for Plans {
+    fn clone(&self) -> Plans {
+        Plans::default()
+    }
+}
+impl PartialEq for Plans {
+    fn eq(&self, _: &Plans) -> bool {
+        true
+    }
+}
+impl Eq for Plans {}
+impl std::fmt::Debug for Plans {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("_")
+    }
+}
+
 impl Filters {
     /// Does the result of this map depend on interfaces? Those of next hops can change
     /// without the routes.
@@ -325,40 +415,67 @@ impl Filters {
         }
         let Some(m) = self.route_maps.get(name) else { return false };
         let mut result = false;
+        if let Some(plan) = self.plans.get(self, name) {
+            // Only the entries that can match. The others do not, also after an earlier match
+            // with `on-match`. `next`: the first entry of which nothing is known.
+            let mut next = 0;
+            for at in plan.places(&r.prefix).into_iter().map(|n| n as usize) {
+                if at < next {
+                    continue;
+                }
+                next = at + 1;
+                let seq = plan.numbers.0[at];
+                match self.step(&m.entries[&seq], r, depth) {
+                    Step::NoMatch => result = false,
+                    Step::End(permit) => return permit,
+                    Step::On(n) => {
+                        result = true;
+                        next = next.max(plan.numbers.place(n));
+                    }
+                }
+            }
+            return result && next == plan.numbers.len();
+        }
         let mut from = 0;
         for (seq, e) in &m.entries {
             if *seq < from {
                 continue;
             }
-            if !e.clauses.iter().all(|c| if let Clause::Match(m) = &c.2 { self.matches(m, r) } else { true }) {
-                // Also after an earlier match with `on-match`.
-                result = false;
-                continue;
-            }
-            if !e.permit {
-                return false;
-            }
-            let (mut call, mut go) = (None, None);
-            for (_, _, c) in &e.clauses {
-                match c {
-                    Clause::Set(a) => a.apply(r),
-                    Clause::Call(n) => call = Some(n),
-                    Clause::Next => go = Some(seq + 1),
-                    Clause::Goto(n) => go = Some(*n),
-                    Clause::Match(_) | Clause::Description => {}
+            match self.step(e, r, depth) {
+                Step::NoMatch => result = false,
+                Step::End(permit) => return permit,
+                Step::On(n) => {
+                    result = true;
+                    from = n;
                 }
-            }
-            // A missing map changes nothing.
-            if call.is_some_and(|n| self.route_maps.contains_key(n) && !self.run(n, r, depth + 1)) {
-                return false;
-            }
-            result = true;
-            match go {
-                Some(n) => from = n,
-                None => break,
             }
         }
         result
+    }
+
+    /// What one entry does with the route.
+    fn step(&self, e: &Entry, r: &mut Route, depth: u32) -> Step {
+        if !e.clauses.iter().all(|c| if let Clause::Match(m) = &c.2 { self.matches(m, r) } else { true }) {
+            return Step::NoMatch;
+        }
+        if !e.permit {
+            return Step::End(false);
+        }
+        let (mut call, mut then) = (None, Step::End(true));
+        for (_, _, c) in &e.clauses {
+            match c {
+                Clause::Set(a) => a.apply(r),
+                Clause::Call(n) => call = Some(n),
+                Clause::Next => then = Step::On(0),
+                Clause::Goto(n) => then = Step::On(*n),
+                Clause::Match(_) | Clause::Description => {}
+            }
+        }
+        // A missing map changes nothing.
+        if call.is_some_and(|n| self.route_maps.contains_key(n) && !self.run(n, r, depth + 1)) {
+            return Step::End(false);
+        }
+        then
     }
 
     fn matches(&self, m: &Match, r: &Route) -> bool {
@@ -381,7 +498,7 @@ impl Filters {
             Match::Multicast(group, a) => r.sg.is_some_and(|x| *a == if *group { x.1 } else { x.0 }),
             Match::MulticastPrefixList(group, f, n) => r.sg.is_some_and(|x| {
                 let a = if *group { x.1 } else { x.0 };
-                a.is_ipv6() == *f && self.prefix_lists.get(&(*f, n.clone())).is_some_and(|l| l.address(a).is_some_and(|r| r.permit))
+                a.is_ipv6() == *f && self.prefix_rules(*f, n).is_some_and(|l| l.address(a).is_some_and(|r| r.permit))
             }),
             Match::MulticastInterface(n) => r.sg.is_some() && r.ifname == n,
             Match::MulticastSourceInterface(n) => r.sg.is_some() && r.source_ifname == n,
