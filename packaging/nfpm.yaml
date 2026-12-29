@@ -10,7 +10,7 @@ section: net
 priority: optional
 maintainer: NXO <26018576+Neet-NXO@users.noreply.github.com>
 vendor: frr-rust
-homepage: https://github.com/neet-nxo/frr-rust
+homepage: https://github.com/Router46/frr-rust
 license: GPL-2.0-or-later AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND MIT AND Unicode-3.0 AND Zlib
 description: |-
   FRR routing suite, written in Rust

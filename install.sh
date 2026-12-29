@@ -3,7 +3,7 @@
 # upgrade of the one that is installed, without interrupting the protocols. The packages
 # have this script as frr-upgrade, for the latter.
 #
-#   curl -fsSL https://raw.githubusercontent.com/neet-nxo/frr-rust/main/install.sh | sudo sh
+#   curl -fsSL https://raw.githubusercontent.com/Router46/frr-rust/main/install.sh | sudo sh
 #
 # With options: ... | sudo sh -s -- --check
 #
@@ -32,7 +32,7 @@
 # shellcheck disable=SC3043  # `local`: every shell that is /bin/sh somewhere has it.
 set -eu
 
-REPO=neet-nxo/frr-rust
+REPO=Router46/frr-rust
 MIN_KERNEL=3.10
 BACKUPS=/var/backups/frr-rust
 # Our packages: the one that is installed, and the one before.

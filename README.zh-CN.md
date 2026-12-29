@@ -1,6 +1,6 @@
 # frr-rust：FRRouting（FRR）的 Rust 重构版
 
-[![CI](https://github.com/neet-nxo/frr-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/neet-nxo/frr-rust/actions/workflows/ci.yml)
+[![CI](https://github.com/Router46/frr-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/Router46/frr-rust/actions/workflows/ci.yml)
 [![License: GPL-2.0-or-later](https://img.shields.io/badge/license-GPL--2.0--or--later-blue.svg)](LICENSE)
 
 [English](README.md) | 简体中文
@@ -9,7 +9,7 @@ frr-rust 是 [FRRouting](https://frrouting.org/)（FRR）的 Rust 重构版，�
 
 frr-rust 为独立的非盈利项目。本仓库不是 FRRouting 官方仓库，与 FRRouting 项目没有从属关系，也未获其认可。官方仓库为 [FRRouting/frr](https://github.com/FRRouting/frr)。
 
-本项目持续开发，新的功能需求可通过 [Issues](https://github.com/neet-nxo/frr-rust/issues) 提出，并将尽量实现。[FRR 不具备的功能](#frr-不具备的功能)列出 frr-rust 在 FRR 10.7.1 之外已经提供的功能。版本编号沿用 FRR 的编号（见[版本编号](#版本编号)）。
+本项目持续开发，新的功能需求可通过 [Issues](https://github.com/Router46/frr-rust/issues) 提出，并将尽量实现。[FRR 不具备的功能](#frr-不具备的功能)列出 frr-rust 在 FRR 10.7.1 之外已经提供的功能。版本编号沿用 FRR 的编号（见[版本编号](#版本编号)）。
 
 > [!IMPORTANT]
 > frr-rust 已在生产环境中进行测试，所用代码为 10.7.1-1 发布之前的状态。除配置语法略有差异外，所使用的功能均正常运行，符合预期。测试涉及的功能见[生产环境测试](#生产环境测试)，其他功能仅在实验环境中测试。本项目未经第三方安全审计。
@@ -60,10 +60,10 @@ FRR 不提供的功能见[与 FRR 的对比](#与-frr-的对比)，使用方法�
 ### 预编译软件包
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/neet-nxo/frr-rust/main/install.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/Router46/frr-rust/main/install.sh | sudo sh
 ```
 
-[`install.sh`](install.sh) 识别系统、内核和已安装的 FRR，下载[最新版本](https://github.com/neet-nxo/frr-rust/releases/latest)的软件包，核对校验和后安装。如果系统中已有 FRR，脚本将其卸载并保留配置，详见[从 FRR 迁移](#从-frr-迁移)。如果已安装 frr-rust，脚本对其进行升级，详见[升级](#升级)。
+[`install.sh`](install.sh) 识别系统、内核和已安装的 FRR，下载[最新版本](https://github.com/Router46/frr-rust/releases/latest)的软件包，核对校验和后安装。如果系统中已有 FRR，脚本将其卸载并保留配置，详见[从 FRR 迁移](#从-frr-迁移)。如果已安装 frr-rust，脚本对其进行升级，详见[升级](#升级)。
 
 | 系统 | 安装方式 |
 |---|---|
@@ -371,7 +371,7 @@ Subsystem netconf /usr/bin/vtysh --netconf
 1. 使用 `--check` 选项运行 `install.sh`。脚本列出不被接受的语句、大部分可接受但不起作用的语句、对未定义的列表和 route-map 的引用、不会沿用的选项，以及为保持 FRR 的行为而需要写入配置的语句，并报告因内核缺少相应功能而不读取的语句数量。该操作不更改系统。
 
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/neet-nxo/frr-rust/main/install.sh | sudo sh -s -- --check
+   curl -fsSL https://raw.githubusercontent.com/Router46/frr-rust/main/install.sh | sudo sh -s -- --check
    ```
 
 2. 查阅[默认行为的变化](docs/frr-differences.md#升级前请注意)。这些变化不会产生错误提示，其中需要特别注意的是，来自 eBGP 邻居的 Flowspec 规则默认须通过校验；使用 `frr defaults datacenter` 时，不经默认路由解析下一跳。[行为差异](#行为差异)一节列出全部不同的默认值，以及保持 FRR 行为所需的语句。
