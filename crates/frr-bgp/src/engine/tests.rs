@@ -13,6 +13,7 @@ use Family::*;
 
 mod anew;
 mod bfd;
+mod damaged;
 mod evpn;
 mod features;
 mod labels;
